@@ -7961,12 +7961,52 @@ priv fn mod_cfg_find_or_add_bucket(mut store: ModCfgStore, mod_id: str) -> Optio
     .Some(idx)
 }
 
+/// Returns `true` when an unprefixed mod config `subkey` starts with `"__"` and is
+/// therefore session-only (kept in memory, never written to or reloaded from `.bcfg`).
+@budget(max_heap_allocs: 0)
+pub fn rt_is_ephemeral_mod_cfg_subkey(subkey: str) -> bool {
+    let raw: [u8] = subkey
+    raw.len() >= 2u64 && raw[0u64] == '_' && raw[1u64] == '_'
+}
+
+priv fn rt_is_ephemeral_scoped_mod_cfg_key(key: str) -> bool {
+    let raw: [u8] = key
+    let n: u64 = raw.len()
+    let dot: u64 = 0u64
+    while dot < n && raw[dot] != '.' {
+        dot += 1u64
+    }
+    if dot == 0u64 || dot + 1u64 >= n {
+        return false
+    }
+    rt_is_ephemeral_mod_cfg_subkey(key[dot + 1u64..n]) && is_valid_mod_cfg_id(key[0u64..dot])
+}
+
+priv fn rt_collect_ephemeral_mod_cfg_keys(b: HostBridge) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let cfg_keys: [str] = b.config.keys_view()
+    let ci: u64 = 0u64
+    while ci < cfg_keys.len() {
+        if rt_is_ephemeral_scoped_mod_cfg_key(cfg_keys[ci])
+            && !b.mod_cfg.host_overrides.contains(cfg_keys[ci])
+        {
+            out.push(cfg_keys[ci].clone())
+        }
+        ci += 1u64
+    }
+    out
+}
+
 /// Records a `Save.cfg_set` write for `mod_id` under unprefixed `subkey` and marks the bucket dirty.
 ///
-/// Returns `false` without mutating `store` when `mod_id`, `subkey`, or `val` fails validation
-/// or exceeds the per-mod/session capacity limits.
+/// Returns `false` without mutating `store` when `mod_id`, `subkey`, or `val` fails validation,
+/// when `subkey` is ephemeral (such as `"__"`-prefixed session-only keys), or when it exceeds
+/// the per-mod/session capacity limits.
 pub fn mod_cfg_record_set(mut store: ModCfgStore, mod_id: str, subkey: str, val: str) -> bool {
     if !is_valid_mod_cfg_id(mod_id) || !is_valid_mod_cfg_key(subkey) || !is_valid_mod_cfg_val(val) {
+        return false
+    }
+    if rt_is_ephemeral_mod_cfg_subkey(subkey) {
         return false
     }
     if mod_id == "bloodstream" && rt_is_ephemeral_bs_subkey(subkey) {
@@ -8036,7 +8076,8 @@ pub fn load_mod_bcfg(game_dir: str, mod_id: str, mut b: HostBridge) -> u32 needs
     while i < doc.entries.len() {
         let k: str = doc.entries[i].key.clone()
         let v: str = doc.entries[i].value.clone()
-        let skip_ephem: bool = mod_id == "bloodstream" && rt_is_ephemeral_bs_subkey(k)
+        let skip_ephem: bool = rt_is_ephemeral_mod_cfg_subkey(k)
+            || (mod_id == "bloodstream" && rt_is_ephemeral_bs_subkey(k))
         if !skip_ephem && is_valid_mod_cfg_key(k) && is_valid_mod_cfg_val(v) {
             if !b.mod_cfg.buckets[idx].entries.contains(k)
                 && b.mod_cfg.buckets[idx].entries.len() < MOD_CFG_MAX_ENTRIES_PER_MOD
@@ -8139,7 +8180,8 @@ pub fn flush_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sy
                         while pi < prev_doc.entries.len() {
                             let pk: str = prev_doc.entries[pi].key.clone()
                             let pv: str = prev_doc.entries[pi].value.clone()
-                            if is_valid_mod_cfg_key(pk)
+                            if !rt_is_ephemeral_mod_cfg_subkey(pk)
+                                && is_valid_mod_cfg_key(pk)
                                 && is_valid_mod_cfg_val(pv)
                                 && !b.mod_cfg.buckets[i].entries.contains(pk)
                                 && b.mod_cfg.buckets[i].entries.len() < MOD_CFG_MAX_ENTRIES_PER_MOD
@@ -8222,6 +8264,12 @@ pub fn mod_cfg_reset_session(mut b: HostBridge) {
             ki += 1u64
         }
         i += 1u64
+    }
+    let ephem_keys: Vec<str> = rt_collect_ephemeral_mod_cfg_keys(b)
+    let ei: u64 = 0u64
+    while ei < ephem_keys.len() {
+        let _rm: Option<str> = b.config.remove(ephem_keys[ei])
+        ei += 1u64
     }
     rt_clear_shared_ephemeral_ui_cfg(mut b)
     b.mod_cfg.buckets.clear()

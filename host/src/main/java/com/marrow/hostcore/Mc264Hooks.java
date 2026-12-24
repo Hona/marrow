@@ -13,13 +13,15 @@ import java.util.Set;
  *
  * <p>Every hook targets a verified {@code 26.4.1} signature directly with zero {@code MVMAP},
  * zero reflection, and zero manual {@code StackMapTable} rewriting. All hooks forward into the
- * typed static entrypoints on {@code com.marrow.mc264.Mc264Adapter} and client-only helpers
- * such as {@code com.marrow.mc264.CreativeTabPages}.
+ * typed static entrypoints on {@code com.marrow.mc264.Mc264Adapter}, client-only helpers
+ * such as {@code com.marrow.mc264.CreativeTabPages}, or bootstrap-visible
+ * {@code com.marrow.bridge.MarrowBridge} helpers ({@code wrapPackSources}, {@code clampTooltipScreenWidth}).
  */
 public final class Mc264Hooks {
 
     public static final String ADAPTER = "com/marrow/mc264/Mc264Adapter";
     public static final String CREATIVE_TAB_PAGES = "com/marrow/mc264/CreativeTabPages";
+    public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
 
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
@@ -65,6 +67,10 @@ public final class Mc264Hooks {
     public static final String CLS_TAB_NAV_BAR = "net/minecraft/client/gui/components/tabs/TabNavigationBar";
     public static final String CLS_DYNAMIC_ATLAS_ALLOCATOR =
         "net/minecraft/client/gui/render/DynamicAtlasAllocator";
+    public static final String CLS_DEFAULT_TOOLTIP_POSITIONER =
+        "net/minecraft/client/gui/screens/inventory/tooltip/DefaultTooltipPositioner";
+    public static final String CLS_MENU_TOOLTIP_POSITIONER =
+        "net/minecraft/client/gui/screens/inventory/tooltip/MenuTooltipPositioner";
     public static final String CLS_ABSTRACT_CONTAINER_MENU = "net/minecraft/world/inventory/AbstractContainerMenu";
     public static final String CLS_SERVER_COMMON_NET = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
     public static final String CLS_SERVER_GAME_NET = "net/minecraft/server/network/ServerGamePacketListenerImpl";
@@ -83,6 +89,8 @@ public final class Mc264Hooks {
 
     public static final String DESC_PACK_REPO_INIT =
         "([Lnet/minecraft/server/packs/repository/RepositorySource;)V";
+
+    public static final String DESC_POSITION_TOOLTIP = "(IIIIII)Lorg/joml/Vector2ic;";
 
     public static final String DESC_BS_MAIN_PASS =
         "(Lnet/minecraft/client/renderer/LevelRenderer;"
@@ -640,6 +648,16 @@ public final class Mc264Hooks {
                 CREATIVE_TAB_PAGES, "filterReclaimSpaceFor",
                 "(ZLnet/minecraft/client/gui/render/DynamicAtlasAllocator;Ljava/util/Set;)Z",
                 Arg.THIS, Arg.aload(1))
+        )),
+        // Clamp screenWidth (arg 0, local slot 1) so vanilla tooltips flip left of right-anchored
+        // overlays (HF_OUT_RIGHT_EXCL_X). Both positioners clamp flipped x >= 4 (Default) / >= 9 (Menu).
+        Map.entry(CLS_DEFAULT_TOOLTIP_POSITIONER, List.of(
+            Hook.filterIntArg0("positionTooltip", DESC_POSITION_TOOLTIP,
+                BRIDGE, "clampTooltipScreenWidth")
+        )),
+        Map.entry(CLS_MENU_TOOLTIP_POSITIONER, List.of(
+            Hook.filterIntArg0("positionTooltip", DESC_POSITION_TOOLTIP,
+                BRIDGE, "clampTooltipScreenWidth")
         ))
     );
 
@@ -992,7 +1010,7 @@ public final class Mc264Hooks {
             throw new IllegalArgumentException("Expected single array-parameter constructor descriptor: " + initDesc);
         }
         String arrayDesc = initDesc.substring(1, initDesc.length() - 2);
-        String bridgeOwner = "com/marrow/bridge/MarrowBridge";
+        String bridgeOwner = BRIDGE;
         String wrapDesc = "([Ljava/lang/Object;I)[Ljava/lang/Object;";
         ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
         java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(

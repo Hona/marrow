@@ -428,3 +428,159 @@ test "mod_cfg_runtime_lifecycle_shutdown_reinit_and_host_overrides" {
         }
     }
 }
+
+test "mod_cfg_ephemeral_dunder_keys_session_only" {
+    // Prefix classification: only unprefixed subkeys starting with "__" are ephemeral.
+    assert !rt_is_ephemeral_mod_cfg_subkey("")
+    assert !rt_is_ephemeral_mod_cfg_subkey("_")
+    assert !rt_is_ephemeral_mod_cfg_subkey("_foo")
+    assert !rt_is_ephemeral_mod_cfg_subkey("_a_")
+    assert !rt_is_ephemeral_mod_cfg_subkey("a__b")
+    assert !rt_is_ephemeral_mod_cfg_subkey("nested.__key")
+    assert rt_is_ephemeral_mod_cfg_subkey("__")
+    assert rt_is_ephemeral_mod_cfg_subkey("___")
+    assert rt_is_ephemeral_mod_cfg_subkey("__live_state_handle")
+    assert rt_is_ephemeral_mod_cfg_subkey("__conduit_block_def_id")
+
+    // mod_cfg_record_set rejects "__*" without allocating a bucket or marking dirty.
+    let store: ModCfgStore = ModCfgStore.new()
+    assert !mod_cfg_record_set(mut store, "alpha", "__live_state_handle", "42")
+    assert !mod_cfg_record_set(mut store, "alpha", "__conduit_block_def_id", "518")
+    assert !mod_cfg_record_set(mut store, "alpha", "__", "1")
+    assert !store.any_dirty
+    assert store.buckets.len() == 0u64
+    assert mod_cfg_record_set(mut store, "alpha", "_foo", "keep")
+    assert store.any_dirty
+    assert store.buckets.len() == 1u64
+
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("rt-cfg-ephem")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        let cfg_dir: str = path_join(dir, "config")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+
+        let b0: HostBridge = HostBridge.new()
+        b0.config.insert("marrow.__host_keep", "stay")
+        b0.config.insert("alpha.__override", "cli")
+        let _ov: bool = b0.mod_cfg.host_overrides.insert("alpha.__override")
+        b0.active_mod_id = "alpha"
+        b0.active_mod_slot = 6u32
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer {
+            let _dropped: bool = rt_slot_try_drop<HostBridge>(bh)
+        }
+
+        // Ephemeral writes stay readable in-memory without dirtying or creating alpha.bcfg.
+        provide { RuntimeSave(bh) } {
+            marrow.Save.cfg_set("__live_state_handle", "42")
+            marrow.Save.cfg_set("alpha.__conduit_block_def_id", "518")
+            assert marrow.Save.cfg_get("__live_state_handle", "") == "42"
+            assert marrow.Save.cfg_get("alpha.__live_state_handle", "") == "42"
+            assert marrow.Save.cfg_get("__conduit_block_def_id", "") == "518"
+        }
+
+        let .Some(alpha_path) = mod_bcfg_path(dir, "alpha") else { assert false; return }
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b1.config.lookup("alpha.__live_state_handle") == .Some("42")
+        assert b1.config.lookup("alpha.__conduit_block_def_id") == .Some("518")
+        assert !b1.mod_cfg.any_dirty
+        assert b1.mod_cfg.buckets.len() == 0u64
+        assert flush_mod_configs(dir, mut b1) == 0u32
+        assert !cpt_exists(alpha_path)
+        rt_slot_put<HostBridge>(bh, move b1)
+
+        // Single-underscore "_foo" and normal keys persist; "__*" survives mid-session flushes in memory only.
+        cpt_set_active(bh, "other", 9u32)
+        cpt_set_active(bh, "alpha", 6u32)
+        provide { RuntimeSave(bh) } {
+            marrow.Save.cfg_set("_foo", "keep")
+            marrow.Save.cfg_set("color", "blue")
+        }
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert flush_mod_configs(dir, mut b2) == 1u32
+        assert b2.config.lookup("alpha.__live_state_handle") == .Some("42")
+        assert b2.config.lookup("alpha.__conduit_block_def_id") == .Some("518")
+        let alpha_txt: str = std.sys.Fs.read_text(alpha_path)?
+        assert alpha_txt.contains("_foo = keep")
+        assert alpha_txt.contains("color = blue")
+        assert !alpha_txt.contains("__live_state_handle")
+        assert !alpha_txt.contains("__conduit_block_def_id")
+
+        // Session reset removes non-overridden <mod>.__* keys while keeping marrow.* and host overrides.
+        mod_cfg_reset_session(mut b2)
+        assert b2.config.lookup("alpha.__live_state_handle") is .None
+        assert b2.config.lookup("alpha.__conduit_block_def_id") is .None
+        assert b2.config.lookup("alpha._foo") is .None
+        assert b2.config.lookup("alpha.color") is .None
+        assert b2.config.lookup("marrow.__host_keep") == .Some("stay")
+        assert b2.config.lookup("alpha.__override") == .Some("cli")
+        rt_slot_put<HostBridge>(bh, move b2)
+
+        // Pre-existing stale "__*" keys on disk are ignored on load_mod_bcfg and stripped on dirty flush.
+        let stale_doc: str = "__live_state_handle = 999\n__conduit_block_def_id = 518\n_foo = persisted\ntheme = dark\n"
+        let .Some(beta_path) = mod_bcfg_path(dir, "beta") else { assert false; return }
+        std.sys.write_text(beta_path, stale_doc)?
+        let b_load: HostBridge = HostBridge.new()
+        assert load_mod_bcfg(dir, "beta", mut b_load) == 2u32
+        assert b_load.config.lookup("beta.__live_state_handle") is .None
+        assert b_load.config.lookup("beta.__conduit_block_def_id") is .None
+        assert b_load.config.lookup("beta._foo") == .Some("persisted")
+        assert b_load.config.lookup("beta.theme") == .Some("dark")
+        rtw_save_cfg_set(mut b_load, "beta", "theme", "light")
+        assert flush_mod_configs(dir, mut b_load) == 1u32
+        let beta_txt: str = std.sys.Fs.read_text(beta_path)?
+        assert !beta_txt.contains("__live_state_handle")
+        assert !beta_txt.contains("__conduit_block_def_id")
+        assert beta_txt.contains("_foo = persisted")
+        assert beta_txt.contains("theme = light")
+
+        // Unloaded-bucket prev_doc merge in flush_mod_configs also strips stale "__*" keys on disk.
+        let .Some(gamma_path) = mod_bcfg_path(dir, "gamma") else { assert false; return }
+        std.sys.write_text(gamma_path, stale_doc)?
+        let b_unloaded: HostBridge = HostBridge.new()
+        rtw_save_cfg_set(mut b_unloaded, "gamma", "added", "1")
+        assert flush_mod_configs(dir, mut b_unloaded) == 1u32
+        let gamma_txt: str = std.sys.Fs.read_text(gamma_path)?
+        assert !gamma_txt.contains("__live_state_handle")
+        assert !gamma_txt.contains("__conduit_block_def_id")
+        assert gamma_txt.contains("_foo = persisted")
+        assert gamma_txt.contains("theme = dark")
+        assert gamma_txt.contains("added = 1")
+
+        // End-to-end vtable path: Core.cfg_get_str sees "__*" mid-session; rt_shutdown clears it without writing.
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+        rt_shutdown()
+        assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let live_bh: u64 = bridge_handle()
+        let slot_d: u32 = BUILTIN_MOD_COUNT + 16u32
+        let bd: HostBridge = rt_slot_take<HostBridge>(live_bh)
+        rt_slot_mod_id_set(mut bd, slot_d, "delta")
+        rt_slot_put<HostBridge>(live_bh, move bd)
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_SAVE
+        RtC.mrt_slot_caps_set(slot_d, caps, BMOD_SLOT_FLAG_ACTIVE)
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let ctx_d: marrow.VtableCallCtx = lt_mock_vctx(slot_d, caps)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(ctx_d), marrow.BmodSaveLayer(ctx_d) } {
+                marrow.Save.cfg_set("__live_state_handle", "42")
+                assert marrow.Save.cfg_get("__live_state_handle", "") == "42"
+                assert marrow.Core.cfg_get_str("delta.__live_state_handle", "") == "42"
+            }
+        }
+        RtC.mrt_slot_caps_set(slot_d, 0u64, 0u32)
+
+        rt_shutdown()
+        let .Some(delta_path) = mod_bcfg_path(dir, "delta") else { assert false; return }
+        assert !cpt_exists(delta_path)
+        let bd_after: HostBridge = rt_slot_take<HostBridge>(live_bh)
+        assert bd_after.config.lookup("delta.__live_state_handle") is .None
+        rt_slot_put<HostBridge>(live_bh, move bd_after)
+    }
+}

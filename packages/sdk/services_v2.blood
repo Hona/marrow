@@ -1962,7 +1962,9 @@ pub shareable service Save {
     /// `<game_dir>/config/<mod_id>.bcfg` (debounced by about 2 seconds on ticks and
     /// frame end, and flushed immediately on `HOOK_WORLD_SAVE`, before hot reload, and
     /// on clean shutdown). Persistence is skipped when `game_dir` is empty, for
-    /// unscoped callers, or when an entry falls outside `.bcfg` limits (valid `.bcfg`
+    /// unscoped callers, for session-only keys whose unprefixed name starts with `__`
+    /// (also ignored on reload and cleared on shutdown), or when an entry falls outside
+    /// `.bcfg` limits (valid `.bcfg`
     /// identifier key up to 1024 bytes, UTF-8 value up to 64 KiB without NUL or
     /// control bytes other than `\t`, `\n`, and `\r`, and up to 1024 entries per mod).
     fn cfg_set(key: str, val: str)

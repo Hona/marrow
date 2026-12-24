@@ -3317,7 +3317,8 @@ public final class Mc264HooksTest {
         check(cmdNameByOp.size() >= 41,
             "discovered canonical + additive CMD_* opcodes, got " + cmdNameByOp.size());
 
-        // Ensure Mc264Hooks does not route into legacy MarrowBridge hook callbacks (only wrapPackSources).
+        // Ensure Mc264Hooks does not route into legacy MarrowBridge hook callbacks
+        // (only wrapPackSources and clampTooltipScreenWidth).
         String mc264HooksRaw = Files.readString(
             mainDir.resolve("com/marrow/hostcore/Mc264Hooks.java"), StandardCharsets.UTF_8);
         check(!mc264HooksRaw.contains("\"onWorldPre\"")
@@ -4162,15 +4163,254 @@ public final class Mc264HooksTest {
             "FINALLY: throwing exit hook is not invoked twice");
     }
 
+    /** Typed invocation handle for patched tooltip positioner probes (zero java.lang.reflect calls). */
+    public interface TooltipClampProbe {
+        long position(int screenWidth, int screenHeight, int x, int y, int tooltipWidth, int tooltipHeight);
+    }
+
+    private static void putJomlVector2iStubs(Map<String, byte[]> map) {
+        ClassDesc cdVec2ic = ClassDesc.of("org.joml.Vector2ic");
+        ClassDesc cdVec2i = ClassDesc.of("org.joml.Vector2i");
+        MethodTypeDesc mtdInt = MethodTypeDesc.of(ConstantDescs.CD_int);
+        MethodTypeDesc mtdInit2 = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int, ConstantDescs.CD_int);
+        MethodTypeDesc mtdAdd = MethodTypeDesc.of(cdVec2i, ConstantDescs.CD_int, ConstantDescs.CD_int);
+        byte[] vec2ic = ClassFile.of().build(cdVec2ic, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT);
+            cb.withMethod("x", mtdInt, ClassFile.ACC_PUBLIC | ClassFile.ACC_ABSTRACT, mb -> {});
+            cb.withMethod("y", mtdInt, ClassFile.ACC_PUBLIC | ClassFile.ACC_ABSTRACT, mb -> {});
+        });
+        byte[] vec2i = ClassFile.of().build(cdVec2i, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withInterfaceSymbols(cdVec2ic);
+            cb.withField("x", ConstantDescs.CD_int, ClassFile.ACC_PUBLIC);
+            cb.withField("y", ConstantDescs.CD_int, ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("<init>", mtdInit2, ClassFile.ACC_PUBLIC, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void)
+                    .aload(0).iload(1).putfield(cdVec2i, "x", ConstantDescs.CD_int)
+                    .aload(0).iload(2).putfield(cdVec2i, "y", ConstantDescs.CD_int)
+                    .return_());
+            cb.withMethodBody("add", mtdAdd, ClassFile.ACC_PUBLIC, c ->
+                c.aload(0).dup().getfield(cdVec2i, "x", ConstantDescs.CD_int).iload(1).iadd()
+                    .putfield(cdVec2i, "x", ConstantDescs.CD_int)
+                    .aload(0).dup().getfield(cdVec2i, "y", ConstantDescs.CD_int).iload(2).iadd()
+                    .putfield(cdVec2i, "y", ConstantDescs.CD_int)
+                    .aload(0).areturn());
+            cb.withMethodBody("x", mtdInt, ClassFile.ACC_PUBLIC, c ->
+                c.aload(0).getfield(cdVec2i, "x", ConstantDescs.CD_int).ireturn());
+            cb.withMethodBody("y", mtdInt, ClassFile.ACC_PUBLIC, c ->
+                c.aload(0).getfield(cdVec2i, "y", ConstantDescs.CD_int).ireturn());
+        });
+        map.put("org.joml.Vector2ic", vec2ic);
+        map.put("org.joml.Vector2i", vec2i);
+    }
+
+    private static TooltipClampProbe instantiateTooltipProbe(ClassLoader cl, String binaryName) throws Exception {
+        Class<?> cls = cl.loadClass(binaryName);
+        try {
+            java.lang.invoke.MethodHandle ctor = java.lang.invoke.MethodHandles.publicLookup()
+                .findConstructor(cls, java.lang.invoke.MethodType.methodType(void.class));
+            return (TooltipClampProbe) ctor.invoke();
+        } catch (Exception | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new AssertionError("failed to instantiate " + binaryName, t);
+        }
+    }
+
+    private static boolean startsWithTooltipWidthClamp(byte[] classBytes) {
+        ClassModel cm = ClassFile.of().parse(classBytes);
+        for (java.lang.classfile.MethodModel mm : cm.methods()) {
+            if (!"positionTooltip".equals(mm.methodName().stringValue())
+                || !Mc264Hooks.DESC_POSITION_TOOLTIP.equals(mm.methodType().stringValue())
+                || mm.code().isEmpty()) {
+                continue;
+            }
+            List<java.lang.classfile.Instruction> insns = new ArrayList<>();
+            for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                if (el instanceof java.lang.classfile.Instruction insn) {
+                    insns.add(insn);
+                    if (insns.size() == 3) {
+                        break;
+                    }
+                }
+            }
+            if (insns.size() < 3) {
+                return false;
+            }
+            return insns.get(0) instanceof java.lang.classfile.instruction.LoadInstruction ld
+                && ld.slot() == 1
+                && insns.get(1) instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                && Mc264Hooks.BRIDGE.equals(inv.owner().asInternalName())
+                && "clampTooltipScreenWidth".equals(inv.name().stringValue())
+                && "(I)I".equals(inv.type().stringValue())
+                && insns.get(2) instanceof java.lang.classfile.instruction.StoreInstruction st
+                && st.slot() == 1;
+        }
+        return false;
+    }
+
+    private static void testTooltipScreenWidthClampHooks() throws Exception {
+        ClassDesc cdVec2ic = ClassDesc.of("org.joml.Vector2ic");
+        ClassDesc cdVec2i = ClassDesc.of("org.joml.Vector2i");
+        ClassDesc cdProbe = ClassDesc.ofInternalName("com/marrow/hostcore/Mc264HooksTest$TooltipClampProbe");
+        MethodTypeDesc mtdInt = MethodTypeDesc.of(ConstantDescs.CD_int);
+        MethodTypeDesc mtdInit2 = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int, ConstantDescs.CD_int);
+        MethodTypeDesc mtdPos = MethodTypeDesc.ofDescriptor(Mc264Hooks.DESC_POSITION_TOOLTIP);
+        MethodTypeDesc mtdProbe = MethodTypeDesc.ofDescriptor("(IIIIII)J");
+
+        Map<String, byte[]> map = new HashMap<>();
+        putJomlVector2iStubs(map);
+        List<String> targets = List.of(
+            Mc264Hooks.CLS_DEFAULT_TOOLTIP_POSITIONER,
+            Mc264Hooks.CLS_MENU_TOOLTIP_POSITIONER
+        );
+        for (String internal : targets) {
+            ClassDesc cdSelf = ClassDesc.ofInternalName(internal);
+            byte[] raw = ClassFile.of().build(cdSelf, cb -> {
+                cb.withFlags(ClassFile.ACC_PUBLIC);
+                cb.withInterfaceSymbols(cdProbe);
+                cb.withMethodBody("<init>", ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC, c ->
+                    c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void).return_());
+                // Returns Vector2i(observedScreenWidth, mix(screenHeight, x, y, tooltipWidth, tooltipHeight)).
+                cb.withMethodBody("positionTooltip", mtdPos, ClassFile.ACC_PUBLIC, c ->
+                    c.new_(cdVec2i).dup()
+                        .iload(1)
+                        .iload(2).bipush(31).imul().iload(3).iadd()
+                        .bipush(31).imul().iload(4).iadd()
+                        .bipush(31).imul().iload(5).iadd()
+                        .bipush(31).imul().iload(6).iadd()
+                        .invokespecial(cdVec2i, "<init>", mtdInit2)
+                        .areturn());
+                cb.withMethodBody("position", mtdProbe, ClassFile.ACC_PUBLIC, c ->
+                    c.aload(0).iload(1).iload(2).iload(3).iload(4).iload(5).iload(6)
+                        .invokevirtual(cdSelf, "positionTooltip", mtdPos)
+                        .astore(7)
+                        .aload(7).invokeinterface(cdVec2ic, "x", mtdInt).i2l().bipush(32).lshl()
+                        .aload(7).invokeinterface(cdVec2ic, "y", mtdInt).i2l().loadConstant(0xFFFFFFFFL).land()
+                        .lor().lreturn());
+            });
+            map.put(internal.replace('/', '.'), raw);
+        }
+
+        ClassHierarchyResolver resolver = resolverForByteMap(map);
+        for (String internal : targets) {
+            String binary = internal.replace('/', '.');
+            byte[] raw = map.get(binary);
+            check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                "dedicated server does not patch " + internal);
+            byte[] patched = Mc264Hooks.patchClass(internal, raw, false, false, false, resolver);
+            check(patched != null && patched.length > 0, "base client (agent=false) patches " + internal);
+            List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
+            check(errs.isEmpty(), "synthetic tooltip clamp verifies for " + internal + ": " + errs);
+            check(startsWithTooltipWidthClamp(patched),
+                "synthetic " + internal + ".positionTooltip starts with slot-1 clampTooltipScreenWidth");
+            map.put(binary, patched);
+        }
+
+        int prevExcl = MarrowBridge.rightExclusionX;
+        int expectedMix = (((360 * 31 + 400) * 31 + 100) * 31 + 120) * 31 + 24;
+        int[][] cases = {
+            { 0, 640 },
+            { -5, 640 },
+            { 10, 640 },   // lim = 4 (not > 4) -> unchanged
+            { 11, 5 },     // lim = 5 (> 4 and < 640) -> clamped
+            { 480, 474 },  // lim = 474 -> clamped
+            { 640, 634 },  // lim = 634 -> clamped
+            { 700, 640 },  // lim = 694 (>= 640) -> unchanged
+        };
+        try {
+            ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+            for (String internal : targets) {
+                TooltipClampProbe probe = instantiateTooltipProbe(cl, internal.replace('/', '.'));
+                for (int[] tc : cases) {
+                    MarrowBridge.setRightExclusionX(tc[0]);
+                    long packed = probe.position(640, 360, 400, 100, 120, 24);
+                    int gotW = (int) (packed >> 32);
+                    int gotMix = (int) packed;
+                    check(gotW == tc[1],
+                        internal + " excl=" + tc[0] + " expected width " + tc[1] + ", got " + gotW);
+                    check(gotMix == expectedMix,
+                        internal + " excl=" + tc[0] + " preserved remaining args");
+                }
+            }
+        } finally {
+            MarrowBridge.setRightExclusionX(prevExcl);
+        }
+    }
+
+    private static void testRealDefaultTooltipPositionerClamp(JarFile jar, byte[] patchedDefault) throws Exception {
+        String ifaceInternal = "net/minecraft/client/gui/screens/inventory/tooltip/ClientTooltipPositioner";
+        JarEntry ifaceEntry = jar.getJarEntry(ifaceInternal + ".class");
+        check(ifaceEntry != null, "26.4.1 JAR contains " + ifaceInternal);
+        byte[] ifaceBytes;
+        try (InputStream in = jar.getInputStream(ifaceEntry)) {
+            ifaceBytes = in.readAllBytes();
+        }
+        Map<String, byte[]> map = new HashMap<>();
+        putJomlVector2iStubs(map);
+        map.put(ifaceInternal.replace('/', '.'), ifaceBytes);
+        map.put(Mc264Hooks.CLS_DEFAULT_TOOLTIP_POSITIONER.replace('/', '.'), patchedDefault);
+
+        ClassDesc cdCaller = ClassDesc.of("com.marrow.test.RealDefaultTooltipCaller");
+        ClassDesc cdProbe = ClassDesc.ofInternalName("com/marrow/hostcore/Mc264HooksTest$TooltipClampProbe");
+        ClassDesc cdDef = ClassDesc.ofInternalName(Mc264Hooks.CLS_DEFAULT_TOOLTIP_POSITIONER);
+        ClassDesc cdIface = ClassDesc.ofInternalName(ifaceInternal);
+        ClassDesc cdVec2ic = ClassDesc.of("org.joml.Vector2ic");
+        MethodTypeDesc mtdInt = MethodTypeDesc.of(ConstantDescs.CD_int);
+        MethodTypeDesc mtdPos = MethodTypeDesc.ofDescriptor(Mc264Hooks.DESC_POSITION_TOOLTIP);
+        byte[] caller = ClassFile.of().build(cdCaller, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withInterfaceSymbols(cdProbe);
+            cb.withMethodBody("<init>", ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void).return_());
+            cb.withMethodBody("position", MethodTypeDesc.ofDescriptor("(IIIIII)J"), ClassFile.ACC_PUBLIC, c ->
+                c.getstatic(cdDef, "INSTANCE", cdIface)
+                    .iload(1).iload(2).iload(3).iload(4).iload(5).iload(6)
+                    .invokeinterface(cdIface, "positionTooltip", mtdPos)
+                    .astore(7)
+                    .aload(7).invokeinterface(cdVec2ic, "x", mtdInt).i2l().bipush(32).lshl()
+                    .aload(7).invokeinterface(cdVec2ic, "y", mtdInt).i2l().loadConstant(0xFFFFFFFFL).land()
+                    .lor().lreturn());
+        });
+        map.put("com.marrow.test.RealDefaultTooltipCaller", caller);
+
+        int prevExcl = MarrowBridge.rightExclusionX;
+        try {
+            ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+            TooltipClampProbe probe = instantiateTooltipProbe(cl, "com.marrow.test.RealDefaultTooltipCaller");
+            // { excl, mouseX, mouseY, tooltipW, tooltipH, expectedX, expectedY }
+            int[][] cases = {
+                { 0, 400, 100, 100, 20, 412, 88 },    // disabled: stays right of cursor
+                { 480, 400, 100, 100, 20, 288, 88 },  // 412 + 100 > 474: flips left of overlay
+                { 480, 200, 100, 100, 20, 212, 88 },  // 212 + 100 <= 474: stays right of cursor
+                { 480, 490, 100, 100, 20, 378, 88 },  // mouseX >= excl: flips left of cursor
+                { 200, 100, 100, 250, 20, 4, 88 },    // tooltipWidth > lim: clamped to x >= 4
+                { 10, 400, 100, 100, 20, 412, 88 },   // lim = 4 (not > 4): unclamped
+                { 700, 400, 355, 100, 20, 412, 337 }, // lim >= 640: unclamped X, bottom Y clamp intact
+            };
+            for (int[] tc : cases) {
+                MarrowBridge.setRightExclusionX(tc[0]);
+                long packed = probe.position(640, 360, tc[1], tc[2], tc[3], tc[4]);
+                int gotX = (int) (packed >> 32);
+                int gotY = (int) packed;
+                check(gotX == tc[5] && gotY == tc[6],
+                    "real DefaultTooltipPositioner excl=" + tc[0] + " mouseX=" + tc[1] + " tw=" + tc[3]
+                        + " expected (" + tc[5] + "," + tc[6] + "), got (" + gotX + "," + gotY + ")");
+            }
+        } finally {
+            MarrowBridge.setRightExclusionX(prevExcl);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 21, "expected 21 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 45,
-            "expected 45 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 46,
-            "expected 46 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 47, "expected 47 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 47,
+            "expected 47 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 48,
+            "expected 48 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 49, "expected 49 client target classes, got " + clientTargets.size());
         for (String cls : List.of(
             Mc264Hooks.CLS_ENTITY,
             Mc264Hooks.CLS_SERVER_PLAYER,
@@ -4219,10 +4459,28 @@ public final class Mc264HooksTest {
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATIVE_SCREEN, true), "dedicated server skips CreativeModeInventoryScreen");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DYNAMIC_ATLAS_ALLOCATOR, false), "client targets DynamicAtlasAllocator");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DYNAMIC_ATLAS_ALLOCATOR, true), "dedicated server skips DynamicAtlasAllocator");
+        for (String ttCls : List.of(
+            Mc264Hooks.CLS_DEFAULT_TOOLTIP_POSITIONER,
+            Mc264Hooks.CLS_MENU_TOOLTIP_POSITIONER
+        )) {
+            check(Mc264Hooks.isTargetClass(ttCls, false, false, false), "base client targets " + ttCls);
+            check(!Mc264Hooks.isTargetClass(ttCls, true), "dedicated server skips " + ttCls);
+            check(Mc264Hooks.hooksFor(ttCls, false, false, false).stream().anyMatch(h ->
+                h.methodName().equals("positionTooltip")
+                    && h.methodDesc().equals(Mc264Hooks.DESC_POSITION_TOOLTIP)
+                    && h.point() == ClassFileHooker.Point.HEAD_FILTER_INT_ARG0
+                    && h.targetOwner().equals(Mc264Hooks.BRIDGE)
+                    && h.targetName().equals("clampTooltipScreenWidth")
+                    && h.targetDesc().equals("(I)I")),
+                "client hooks " + ttCls + ".positionTooltip with clampTooltipScreenWidth");
+        }
+        testTooltipScreenWidthClampHooks();
         for (String internal : serverTargets) {
             for (ClassFileHooker.Hook h : Mc264Hooks.hooksFor(internal, true)) {
                 check(!Mc264Hooks.CREATIVE_TAB_PAGES.equals(h.targetOwner()),
                     "dedicated server hook must not target CreativeTabPages: " + internal + "." + h.methodName());
+                check(!"clampTooltipScreenWidth".equals(h.targetName()),
+                    "dedicated server hook must not target clampTooltipScreenWidth: " + internal + "." + h.methodName());
             }
         }
         testCreativeTabPageLayoutAndMultiClotRebase();
@@ -4654,6 +4912,18 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "reclaimSpaceFor", "(Ljava/util/Set;)Z")
                                 .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".filterReclaimSpaceFor"),
                             "patched 26.4.1 DynamicAtlasAllocator.reclaimSpaceFor calls filterReclaimSpaceFor");
+                    } else if (Mc264Hooks.CLS_DEFAULT_TOOLTIP_POSITIONER.equals(internal)
+                        || Mc264Hooks.CLS_MENU_TOOLTIP_POSITIONER.equals(internal)) {
+                        check(methodInvokes(patched, "positionTooltip", Mc264Hooks.DESC_POSITION_TOOLTIP)
+                                .contains(Mc264Hooks.BRIDGE + ".clampTooltipScreenWidth"),
+                            "patched 26.4.1 " + internal + ".positionTooltip calls clampTooltipScreenWidth");
+                        check(startsWithTooltipWidthClamp(patched),
+                            "patched 26.4.1 " + internal + ".positionTooltip filters slot 1 at HEAD");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 " + internal);
+                        if (Mc264Hooks.CLS_DEFAULT_TOOLTIP_POSITIONER.equals(internal)) {
+                            testRealDefaultTooltipPositionerClamp(jar, patched);
+                        }
                     }
                     if (Mc264Hooks.CLS_ENTITY.equals(internal)
                         || Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)
@@ -4687,6 +4957,9 @@ public final class Mc264HooksTest {
                     Set<String> exported = exportedByOwner.get(owner);
                     if (exported == null) {
                         Path ownerClass = classesRoot.resolve(owner + ".class");
+                        if (!Files.isRegularFile(ownerClass) && Mc264Hooks.BRIDGE.equals(owner)) {
+                            ownerClass = Path.of("host", "build", "core-classes-bridge").resolve(owner + ".class");
+                        }
                         check(Files.isRegularFile(ownerClass), "compiled hook target class exists: " + owner);
                         java.lang.classfile.ClassModel om = java.lang.classfile.ClassFile.of()
                             .parse(Files.readAllBytes(ownerClass));
