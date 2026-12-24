@@ -2,7 +2,7 @@
   "version": 1,
   "id": "hostcore_smoke",
   "title": "Host-Core Live Spine Smoke",
-  "description": "Verifies loopback HTTP auth (401/403), ABI schema hash parity, cold full-frame PNG capture with zero 503s, top-left vitals HUD pixel delta (d80 > 5000), DualSpscRing key/mouse/char/place dispatch with zero traps or dropped commands, and clean exit 0 across unmodified vanilla 1.7.10, 1.21.1, and 26.1.2.",
+  "description": "Verifies loopback HTTP auth (401/403), ABI schema hash parity, cold full-frame PNG capture with zero 503s, top-left vitals HUD pixel delta (d80 > 5000), DualSpscRing key/mouse/char/place dispatch with zero traps or dropped commands, and clean exit 0 on unmodified vanilla 26.4.1.",
   "gates": [
     "W5-P0-01",
     "W5-P0-02",
@@ -13,9 +13,7 @@
     "vitals"
   ],
   "mc_versions": [
-    "1.7.10",
-    "1.21.1",
-    "26.1.2"
+    "26.4.1"
   ],
   "seed": "0x6D6172726F77",
   "seed_u64": 120265299357559,

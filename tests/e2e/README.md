@@ -15,7 +15,7 @@ By default this runs `--tier all` and writes `tests/e2e/report.json` alongside a
 | Flag | Default | Purpose |
 |---|---|---|
 | `--tier <tier>` | `all` | `0` (check, docs, prop, abi-gen), `1` (workspace `blood test`, host-core, probe), `2` (`NativeE2eTest.java`, scenario validation, snapshot self-check), `3` (live headless Minecraft), or `all` |
-| `--versions <list>` / `--mc <ver>` | `26.1.2,1.21.1` | Comma-separated vanilla Minecraft versions (`1.7.10` reports `pending_standalone_1_7_10`, `BLK-009`) |
+| `--versions <list>` / `--mc <ver>` | `26.4.1` | Comma-separated vanilla Minecraft versions (only `26.4.1` is supported; older versions are archived on `archive/legacy-multi-version`) |
 | `--headless` / `--no-headless` | `--headless` | Pass `-Dmarrow.headless=true` (`GLFW_VISIBLE=GLFW_FALSE`, zero focus steal) |
 | `--update-snapshots` | off | Record new golden PNGs into `tests/e2e/snapshots/<mc-ver>/<keyframe>.png` |
 | `--filter <pat>` | none | Filter rows by substring or glob pattern |
@@ -31,11 +31,11 @@ By default this runs `--tier all` and writes `tests/e2e/report.json` alongside a
 
 1. Capture real golden frames from a built runtime:
    ```sh
-   marrow test-tiers --tier 3 --versions 26.1.2 --headless --update-snapshots
+   marrow test-tiers --tier 3 --versions 26.4.1 --headless --update-snapshots
    ```
 2. Verify subsequent runs against `tests/e2e/snapshots/<mc-ver>/<keyframe>.png`:
    ```sh
-   marrow test-tiers --tier 3 --versions 26.1.2,1.21.1,1.7.10 --headless --threshold 0.015
+   marrow test-tiers --tier 3 --versions 26.4.1 --headless --threshold 0.015
    ```
 3. On mismatch, inspect the 5x amplified diff PNG written to `%TEMP%\opencode\marrow-e2e-diffs\` (or run `marrow snapshot --actual <dir> --golden <dir>` for a directory or `marrow diff-png <actual.png> <expected.png> --diff-out <diff.png>` for two files).
 
@@ -44,7 +44,7 @@ By default this runs `--tier all` and writes `tests/e2e/report.json` alongside a
 - `marrow snapshot --actual <dir> --golden <dir> [--diff-dir <dir>] [--update] [--max-mae <f64>] [--json]`: verifies captured PNG frames against golden baselines and writes 5x diff PNGs on mismatch.
 - `marrow prop [--seed <N|0xHEX>] [--cases <N>] [--json]`: runs the seeded native Blood property-based suites (pair with `marrow check .` for workspace DAG checks).
 - `java --enable-native-access=ALL-UNNAMED tests/e2e/NativeE2eTest.java --dll <marrow.dll>`: exercises the Java 25 FFM ABI, rings, hot-reload (`v1` -> `v2`), 3-in-60 trap quarantine (`crashy`), and live `packages/agent/agent` HTTP firewall.
-- `marrow mc-driver --versions 26.1.2 --dry-run`: resolves PrismLauncher classpath and mod staging read-only without launching.
+- `marrow mc-driver --versions 26.4.1 --dry-run`: resolves PrismLauncher classpath and mod staging read-only without launching.
 
 ## Native CLI Subcommands
 

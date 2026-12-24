@@ -61,7 +61,7 @@ pub struct TestTiersOptions {
     pub filter: str
     /// Destination path for the JSON summary report (default `tests/e2e/report.json`).
     pub report_path: str
-    /// Target Minecraft versions passed to Tier 3 (default `26.1.2`, `1.21.1`).
+    /// Target Minecraft versions passed to Tier 3 (default `26.4.1`).
     pub versions: Vec<str>
     /// Root 64-bit SplitMix64 seed for Tier 0 property suites.
     pub seed: u64
@@ -232,7 +232,7 @@ pub fn test_tiers_default_options() -> TestTiersOptions {
         update_snapshots: false
         filter: ""
         report_path: TEST_TIERS_DEFAULT_REPORT
-        versions: ["26.1.2", "1.21.1"]
+        versions: [MC_DRIVER_DEFAULT_VERSION]
         seed: prim.CANONICAL_SEED
         cases: TEST_TIERS_DEFAULT_CASES
         threshold: DEFAULT_DIFF_THRESHOLD
@@ -1447,7 +1447,7 @@ pub fn cmd_test_tiers(args: [str]) -> i32 needs {
 
     let repo_root: str = eb_find_workspace_ancestor(".") ?? "."
     let prism_root: str = if opts.prism_dir.len() > 0u64 { opts.prism_dir.clone() } else { eb_default_prism_root() }
-    let (java_path, java_found) = mc_driver_find_java("26.1.2", prism_root, "")
+    let (java_path, java_found) = mc_driver_find_java(MC_DRIVER_DEFAULT_VERSION, prism_root, "")
     let agent_cand: str = pjoin(repo_root, MC_DRIVER_DEFAULT_AGENT_JAR)
     let bridge_cand: str = pjoin(repo_root, MC_DRIVER_DEFAULT_BRIDGE_JAR)
     let arts: TestTiersArtifacts = TestTiersArtifacts {

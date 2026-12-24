@@ -8,6 +8,8 @@ test "cli_test_tiers_arg_parsing_and_tier_selection" {
             assert !o.update_snapshots
             assert o.filter == ""
             assert o.report_path == TEST_TIERS_DEFAULT_REPORT
+            assert o.versions.len() == 1u64
+            assert o.versions[0u64] == "26.4.1"
             assert o.cases == TEST_TIERS_DEFAULT_CASES
             assert !o.dry_run
             assert !o.as_json
@@ -69,6 +71,8 @@ test "cli_test_tiers_arg_parsing_and_tier_selection" {
     assert parse_test_tiers_args(["--cases", "0"]) is .Err(_)
     assert parse_test_tiers_args(["--cases", "2000000"]) is .Err(_)
     assert parse_test_tiers_args(["--seed", "0x_1"]) is .Err(_)
+    assert parse_test_tiers_args(["--mc", "26.1.2"]) is .Err(_)
+    assert parse_test_tiers_args(["--versions", "1.21.1"]) is .Err(_)
 }
 
 test "cli_test_tiers_filter_parsers_and_report_json" {
@@ -182,12 +186,12 @@ test "cli_test_tiers_help_dry_run_and_strict_wiring" {
             assert out_t2.contains("tier2:e2e_validate")
             assert out_t2.contains("snapshot_selftest")
 
-            // --dry-run on tier 3 filtered to hostcore_smoke discovers the live scenario for 26.1.2 and 1.21.1.
+            // --dry-run on tier 3 filtered to hostcore_smoke discovers the live scenario for 26.4.1.
             let rc_t3: i32 = cmd_test_tiers(["--tier", "3", "--filter", "hostcore_smoke", "--report", tmp_rep.clone(), "--dry-run", "--json"])
             let out_t3: str = tt_take_buf(cap)
             assert rc_t3 == 0i32
-            assert out_t3.contains("mc:26.1.2:hostcore_smoke")
-            assert out_t3.contains("mc:1.21.1:hostcore_smoke")
+            assert out_t3.contains("mc:26.4.1:hostcore_smoke")
+            assert !out_t3.contains("mc:26.1.2:hostcore_smoke")
 
             // --filter narrows dry-run rows to matching check only.
             let rc_f: i32 = cmd_test_tiers(["--tier", "all", "--filter", "abi_gen", "--report", tmp_rep.clone(), "--dry-run", "--json"])

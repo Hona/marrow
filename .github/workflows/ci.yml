@@ -1046,7 +1046,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $env:MARROW_BIN bench-all --dry-run --skip-fps --json | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:MARROW_BIN mc-driver --mc 26.1.2 --dry-run --json | Out-Null
+          & $env:MARROW_BIN mc-driver --mc 26.4.1 --dry-run --json | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $env:MARROW_BIN test-tiers --tier 0 --dry-run --json | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -1290,5 +1290,5 @@ jobs:
           "$MARROW_BIN" capture-site --self-test
           "$MARROW_BIN" bench-ab --list-arms --json >/dev/null
           "$MARROW_BIN" bench-all --dry-run --skip-fps --json >/dev/null
-          "$MARROW_BIN" mc-driver --mc 26.1.2 --dry-run --json >/dev/null
+          "$MARROW_BIN" mc-driver --mc 26.4.1 --dry-run --json >/dev/null
           "$MARROW_BIN" test-tiers --tier 0 --dry-run --json >/dev/null

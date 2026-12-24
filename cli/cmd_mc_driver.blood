@@ -3,9 +3,9 @@ namespace cli
 // Subcommand: `mc-driver` - pure cross-platform vanilla Minecraft lifecycle driver.
 //
 // Ports `tests/e2e/mc_driver.ts` to Blood with zero JS/Bun dependency. Resolves
-// PrismLauncher metadata and LWJGL classpaths across 1.7.10, 1.21.1, and 26.1.2
+// PrismLauncher metadata and LWJGL 3 classpaths for Minecraft 26.4.1
 // using `packages/agent/launcher`, extracts native shared libraries via
-// `bab_extract_natives_from_zip` (`packages/core/zip`), selects JRE 8 vs JDK 25,
+// `bab_extract_natives_from_zip` (`packages/core/zip`), selects JDK 25,
 // defaults strictly to `marrow-agent-core.jar` + `marrow-bridge-core.jar` + `-Xss8m`,
 // writes deterministic silent `options.txt` with `ALSOFT_DRIVERS=null|wave`,
 // isolates a temporary `--gameDir` (cleaned via `defer` unless `--keep-gamedir`),
@@ -16,7 +16,7 @@ namespace cli
 // verifies clean `process_exit == 0`.
 
 /// Default Minecraft version targeted when `--mc` and `--versions` are omitted.
-pub const MC_DRIVER_DEFAULT_VERSION: str = "26.1.2"
+pub const MC_DRIVER_DEFAULT_VERSION: str = "26.4.1"
 
 /// Default per-launch timeout in seconds for `marrow mc-driver`.
 pub const MC_DRIVER_DEFAULT_TIMEOUT_SEC: u32 = 120u32
@@ -48,7 +48,7 @@ pub const MC_DRIVER_DEFAULT_STACK_ARG: str = "-Xss8m"
 /// Grace window in milliseconds to wait for clean exit after sending `quit`.
 pub const MC_DRIVER_QUIT_WAIT_MS: u64 = 10_000u64
 
-priv const MC_DRIVER_USAGE: str = "usage: marrow mc-driver [--mc <1.7.10|1.21.1|26.1.2>] [--versions <list>] [--scenario <path>] [--prism <dir>] [--world <dir>] [--clot <path>] [--dll <path>] [--agent-jar <path>] [--mvmap <path>] [--mcpt <path>] [--shaderpacks <dir>] [--audio-wav <path>] [--java <path>] [--out-dir <dir>] [--width <u32>] [--height <u32>] [--timeout-sec <u32>] [--threshold <f64>] [--headless|--no-headless] [--update-snapshots] [--require-runtime] [--keep-gamedir] [--dry-run] [--json] [-h|--help]"
+priv const MC_DRIVER_USAGE: str = "usage: marrow mc-driver [--mc <26.4.1>] [--versions <list>] [--scenario <path>] [--prism <dir>] [--world <dir>] [--clot <path>] [--dll <path>] [--agent-jar <path>] [--mvmap <path>] [--mcpt <path>] [--shaderpacks <dir>] [--audio-wav <path>] [--java <path>] [--out-dir <dir>] [--width <u32>] [--height <u32>] [--timeout-sec <u32>] [--threshold <f64>] [--headless|--no-headless] [--update-snapshots] [--require-runtime] [--keep-gamedir] [--dry-run] [--json] [-h|--help]"
 
 priv const MC_DRIVER_HTTP_TEXT_MAX: u64 = 2_097_152u64
 priv const MC_DRIVER_HTTP_SHOT_MAX: u64 = 16_777_216u64
@@ -60,7 +60,7 @@ priv const MC_DRIVER_POLL_MS: i64 = 100i64
 
 /// Parsed CLI options for `marrow mc-driver`.
 pub struct McDriverOptions {
-    /// Ordered list of target Minecraft versions (`1.7.10`, `1.21.1`, or `26.1.2`).
+    /// Ordered list of target Minecraft versions (`26.4.1`).
     pub mc_versions: Vec<str>
     /// Optional path to an E2E scenario JSON file (empty runs the built-in smoke flow).
     pub scenario_path: str
@@ -152,7 +152,7 @@ pub struct McDriverPhase {
 pub struct McDriverLaunchSpec {
     /// Target Minecraft version string.
     pub version: str
-    /// Selected Java executable path (JRE 8 for `1.7.10`, JDK 25 otherwise).
+    /// Selected JDK 25 executable path.
     pub java_exe: str
     /// True when `java_exe` was verified as an existing file on disk.
     pub java_found: bool
@@ -172,7 +172,7 @@ pub struct McDriverLaunchSpec {
     pub prism_root: str
     /// Path to `meta/net.minecraft/<version>.json`.
     pub meta_path: str
-    /// Resolved LWJGL 2 or LWJGL 3 version string.
+    /// Resolved LWJGL 3 version string (for example `3.4.3-mojang`).
     pub lwjgl_version: str
     /// Path to the LWJGL metadata JSON under `prism_root`.
     pub lwjgl_meta_path: str
@@ -182,7 +182,7 @@ pub struct McDriverLaunchSpec {
     pub natives_dir: str
     /// Read-only PrismLauncher `assets/` directory.
     pub assets_dir: str
-    /// Minecraft asset index identifier (for example `17` or `30`).
+    /// Minecraft asset index identifier (for example `36`).
     pub asset_index: str
     /// Main class declared by version metadata.
     pub main_class: str
@@ -210,7 +210,7 @@ pub struct McDriverLaunchSpec {
 
 /// One deterministic result row shared by `mc-driver` and `test-tiers` reports.
 pub struct McDriverRow {
-    /// Target version or domain (`26.1.2`, `1.21.1`, `1.7.10`, `core`, `host`, `native`).
+    /// Target version or domain (`26.4.1`, `core`, `host`, `native`).
     pub version: str
     /// Short scenario or check identifier.
     pub scenario: str
@@ -236,7 +236,7 @@ pub struct McDriverRow {
 // 2. Option defaults, validation, and argument parsing
 // ---------------------------------------------------------------------------
 
-/// Returns default `McDriverOptions` configured for `26.1.2` and `marrow-agent-core.jar`.
+/// Returns default `McDriverOptions` configured for `26.4.1` and `marrow-agent-core.jar`.
 pub fn mc_driver_default_options() -> McDriverOptions {
     McDriverOptions {
         mc_versions: [MC_DRIVER_DEFAULT_VERSION]
@@ -267,9 +267,13 @@ pub fn mc_driver_default_options() -> McDriverOptions {
     }
 }
 
-/// Returns `true` when `ver` is one of Marrow's supported vanilla Minecraft versions.
+priv fn md_unsupported_version_err(ver: str) -> str {
+    "unsupported Minecraft version '${ver}' (expected 26.4.1; older versions 1.7.10, 1.21.1, and 26.1.2 are archived on archive/legacy-multi-version)"
+}
+
+/// Returns `true` when `ver` is Marrow's supported vanilla Minecraft version (`26.4.1`).
 pub fn mc_driver_is_supported_version(ver: str) -> bool {
-    ver == "1.7.10" || ver == "1.21.1" || ver == "26.1.2"
+    ver == MC_DRIVER_DEFAULT_VERSION
 }
 
 /// Parses a comma-separated list of supported Minecraft versions without duplicates.
@@ -281,7 +285,7 @@ pub fn mc_driver_parse_versions(raw: str) -> Result<Vec<str>, str> {
         let v: str = parts[i].trim().clone()
         if v.len() > 0u64 {
             if !mc_driver_is_supported_version(v) {
-                return .Err("unsupported Minecraft version '${v}' (expected 1.7.10, 1.21.1, or 26.1.2)")
+                return .Err(md_unsupported_version_err(v))
             }
             if !str_vec_contains(out, v) {
                 out.push(move v)
@@ -290,7 +294,7 @@ pub fn mc_driver_parse_versions(raw: str) -> Result<Vec<str>, str> {
         i += 1u64
     }
     if out.len() == 0u64 {
-        return .Err("expected at least one Minecraft version (1.7.10, 1.21.1, or 26.1.2)")
+        return .Err("expected at least one Minecraft version (26.4.1)")
     }
     .Ok(move out)
 }
@@ -503,7 +507,7 @@ pub fn mc_driver_kill_tree_command(pid: u64, os: launcher.OsKind, force: bool) -
 
 /// Named inputs for `mc_driver_build_jvm_args` so path fields cannot be transposed.
 pub struct McDriverJvmSpec {
-    /// Target Minecraft version string (`1.7.10`, `1.21.1`, or `26.1.2`).
+    /// Target Minecraft version string (`26.4.1`).
     pub version: str
     /// Target operating system kind (`Windows`, `Macos`, or `Linux`).
     pub os: launcher.OsKind
@@ -529,7 +533,7 @@ pub struct McDriverJvmSpec {
 
 /// Named target coordinates for `mc_driver_resolve_launch_plan`.
 pub struct McDriverLaunchTarget {
-    /// Target Minecraft version string (`1.7.10`, `1.21.1`, or `26.1.2`).
+    /// Target Minecraft version string (`26.4.1`).
     pub version: str
     /// Repository root directory used to resolve default host-core JARs and runtime library.
     pub repo_root: str
@@ -910,13 +914,11 @@ priv fn md_resolve_prism_root(explicit: str, os: launcher.OsKind) -> str needs {
     )
 }
 
-priv fn md_default_asset_index(version: str) -> str {
-    if version == "26.1.2" {
-        "30"
-    } else if version == "1.21.1" {
-        "17"
+priv fn md_default_asset_index(version: str) -> Result<str, str> {
+    if version == MC_DRIVER_DEFAULT_VERSION {
+        .Ok("36")
     } else {
-        "1.7.10"
+        .Err("no default asset index for ${md_unsupported_version_err(version)}")
     }
 }
 
@@ -965,12 +967,14 @@ pub fn mc_driver_resolve_launch_plan(
     target: McDriverLaunchTarget,
 ) -> Result<McDriverLaunchSpec, str> needs { std.sys.Fs, std.sys.Env } {
     let version: str = target.version.clone()
+    if !mc_driver_is_supported_version(version) {
+        return .Err(md_unsupported_version_err(version))
+    }
     let repo_root: str = target.repo_root.clone()
     let game_dir: str = target.game_dir.clone()
     let world_name: str = target.world_name.clone()
     let os: launcher.OsKind = host_os()
     let arch: launcher.ArchKind = host_cpu().launcher_arch()
-    let is_1710: bool = launcher.is_mc_1_7_10(version)
     let prism_root: str = md_resolve_prism_root(opts.prism_dir, os)
     let libs_dir: str = lp_join_os(prism_root, "libraries", os)
     let assets_dir: str = lp_join_os(prism_root, "assets", os)
@@ -986,8 +990,8 @@ pub fn mc_driver_resolve_launch_plan(
     let seen_low: Vec<str> = Vec.new<str>()
 
     let main_class: str = "net.minecraft.client.main.Main"
-    let asset_index: str = md_default_asset_index(version)
-    let java_major: u32 = if is_1710 { launcher.JAVA8_MAJOR } else { LAUNCH_PLAN_JAVA_MAJOR }
+    let asset_index: str = ""
+    let java_major: u32 = LAUNCH_PLAN_JAVA_MAJOR
     let lwjgl_version: str = launcher.resolve_lwjgl_version_for_java(version, default_suggested_lwjgl(version), java_major)
     let lwjgl_uid: str = launcher.prism_lwjgl_uid(lwjgl_version)
     let lwjgl_meta_path: str = lp_join_os(prism_root, launcher.prism_meta_rel_path(lwjgl_uid, lwjgl_version), os)
@@ -1016,11 +1020,7 @@ pub fn mc_driver_resolve_launch_plan(
             match fs_read_text(lwjgl_meta_path) {
                 .Some(lw_json) => {
                     let lw_res: Result<(), str> = try {
-                        if is_1710 {
-                            launcher.parse_lwjgl_meta(lw_json, os, arch, mut parsed_plan)?
-                        } else {
-                            launcher.substitute_lwjgl_meta(lw_json, os, arch, mut parsed_plan)?
-                        }
+                        launcher.substitute_lwjgl_meta(lw_json, os, arch, mut parsed_plan)?
                         .Ok(())
                     } catch {
                         e => .Err("failed to parse ${lwjgl_meta_path}: ${format_launcher_err(e)}"),
@@ -1057,6 +1057,9 @@ pub fn mc_driver_resolve_launch_plan(
         .None => {
             warnings.push("PrismLauncher metadata missing: ${meta_path}")
         },
+    }
+    if asset_index.len() == 0u64 {
+        asset_index = md_default_asset_index(version)?
     }
 
     let (java_exe_raw, java_found) = mc_driver_find_java(version, prism_root, opts.java_exe)
@@ -1131,22 +1134,15 @@ pub fn mc_driver_resolve_launch_plan(
     game_args.push("00000000000030008000000000000001")
     game_args.push("--accessToken")
     game_args.push("0")
-    if is_1710 {
-        game_args.push("--userProperties")
-        game_args.push("{}")
-        game_args.push("--userType")
-        game_args.push("legacy")
-    } else {
-        game_args.push("--userType")
-        game_args.push("msa")
-    }
+    game_args.push("--userType")
+    game_args.push("msa")
     game_args.push("--versionType")
     game_args.push("release")
     game_args.push("--width")
     game_args.push("${opts.width}")
     game_args.push("--height")
     game_args.push("${opts.height}")
-    if !is_1710 && world_name.len() > 0u64 {
+    if world_name.len() > 0u64 {
         game_args.push("--quickPlaySingleplayer")
         game_args.push(world_name.clone())
     }
@@ -1463,18 +1459,20 @@ priv fn md_wait_for_splash(
     .Err("timed out after ${timeout_sec}s waiting for [Marrow] splash_done")
 }
 
+priv fn md_arena_config_for_version(version: str) -> Result<launcher.ArenaConfig, str> {
+    if version == MC_DRIVER_DEFAULT_VERSION {
+        .Ok(launcher.ArenaConfig.default_26_4_1())
+    } else {
+        .Err("no arena config for ${md_unsupported_version_err(version)}")
+    }
+}
+
 priv fn md_stage_superflat_world(game_dir: str, version: str, world_name: str) -> Result<(), str> needs { std.sys.Fs } {
     let wdir: str = pjoin(pjoin(game_dir, "saves"), world_name)
     if fs_exists(pjoin(wdir, "level.dat")) {
         return .Ok(())
     }
-    let cfg: launcher.ArenaConfig = if launcher.is_mc_1_7_10(version) {
-        launcher.ArenaConfig.default_1_7_10()
-    } else if version == "26.1.2" {
-        launcher.ArenaConfig.default_26_1_2()
-    } else {
-        launcher.ArenaConfig.default_1_21_1()
-    }
+    let cfg: launcher.ArenaConfig = md_arena_config_for_version(version)?
     cfg.name = world_name.clone()
     let files: Vec<launcher.ArenaFile> = launcher.build_quiet_arena_world_files(cfg)
     let i: u64 = 0u64
@@ -1612,13 +1610,11 @@ priv fn md_capture_keyframe(
     }
 }
 
-priv fn md_version_id(ver: str) -> u64 {
-    if ver == "1.7.10" {
-        10710u64
-    } else if ver == "1.21.1" {
-        12101u64
+priv fn md_version_id(ver: str) -> Option<u64> {
+    if ver == MC_DRIVER_DEFAULT_VERSION {
+        .Some(wire.MC_26_4_1.to_u64())
     } else {
-        260102u64
+        .None
     }
 }
 
@@ -1682,7 +1678,7 @@ priv fn md_run_builtin_smoke(
                 let ver_ok: bool = match eb_json_field_str(body, "mc_version") {
                     .Some(s) => s == plan.version || s.contains(plan.version),
                     .None => match eb_json_field_u64(body, "mc_version_id") {
-                        .Some(id) => id == md_version_id(plan.version),
+                        .Some(id) => md_version_id(plan.version) == .Some(id),
                         .None => false,
                     },
                 }

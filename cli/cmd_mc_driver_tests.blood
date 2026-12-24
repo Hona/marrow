@@ -13,11 +13,18 @@ priv fn md_test_create_and_defer_cleanup(dir: str, keep: bool) needs { std.sys.F
 }
 
 test "cli_mc_driver_arg_parsing_and_rejection" {
-    // Defaults: 26.1.2, marrow-agent-core.jar, headless, 1280x720, 120s.
+    // Defaults: 26.4.1, marrow-agent-core.jar, headless, 1280x720, 120s.
+    assert MC_DRIVER_DEFAULT_VERSION == "26.4.1"
+    assert mc_driver_is_supported_version("26.4.1")
+    assert !mc_driver_is_supported_version("26.1.2")
+    assert !mc_driver_is_supported_version("1.21.1")
+    assert !mc_driver_is_supported_version("1.7.10")
+    assert !mc_driver_is_supported_version("1.12.2")
+    assert !mc_driver_is_supported_version("")
     match parse_mc_driver_args([]) {
         .Ok(o) => {
             assert o.mc_versions.len() == 1u64
-            assert o.mc_versions[0u64] == MC_DRIVER_DEFAULT_VERSION
+            assert o.mc_versions[0u64] == "26.4.1"
             assert o.agent_jar == MC_DRIVER_DEFAULT_AGENT_JAR
             assert !o.agent_jar_explicit
             assert o.agent_jar.contains("marrow-agent-core.jar")
@@ -37,15 +44,15 @@ test "cli_mc_driver_arg_parsing_and_rejection" {
     // Full valid flag set with leading subcommand token.
     match parse_mc_driver_args([
         "mc-driver",
-        "--mc", "1.7.10",
+        "--mc", "26.4.1",
         "--scenario", "tests/e2e/scenarios/hostcore_smoke.json",
         "--prism", "tmp/prism",
         "--world", "tmp/world",
         "--clot", "tmp/pack.clot",
         "--dll", "tmp/marrow.dll",
         "--agent-jar", "host/build/marrow-agent-core.jar",
-        "--mvmap", "tmp/1.7.10.mvmap",
-        "--mcpt", "tmp/1.7.10.mcpt",
+        "--mvmap", "tmp/custom.mvmap",
+        "--mcpt", "tmp/custom.mcpt",
         "--shaderpacks", "tmp/shaders",
         "--audio-wav", "tmp/out.wav",
         "--timeout-sec", "240",
@@ -57,7 +64,7 @@ test "cli_mc_driver_arg_parsing_and_rejection" {
     ]) {
         .Ok(o) => {
             assert o.mc_versions.len() == 1u64
-            assert o.mc_versions[0u64] == "1.7.10"
+            assert o.mc_versions[0u64] == "26.4.1"
             assert o.scenario_path == "tests/e2e/scenarios/hostcore_smoke.json"
             assert o.prism_dir == "tmp/prism"
             assert o.world_dir == "tmp/world"
@@ -65,8 +72,8 @@ test "cli_mc_driver_arg_parsing_and_rejection" {
             assert o.dll_path == "tmp/marrow.dll"
             assert o.agent_jar == "host/build/marrow-agent-core.jar"
             assert o.agent_jar_explicit
-            assert o.mvmap_path == "tmp/1.7.10.mvmap"
-            assert o.mcpt_path == "tmp/1.7.10.mcpt"
+            assert o.mvmap_path == "tmp/custom.mvmap"
+            assert o.mcpt_path == "tmp/custom.mcpt"
             assert o.shaderpacks_dir == "tmp/shaders"
             assert o.audio_wav == "tmp/out.wav"
             assert o.timeout_sec == 240u32
@@ -80,11 +87,10 @@ test "cli_mc_driver_arg_parsing_and_rejection" {
     }
 
     // Comma-separated version list deduplicates cleanly.
-    match parse_mc_driver_args(["--versions", "26.1.2,1.21.1,26.1.2"]) {
+    match parse_mc_driver_args(["--versions", "26.4.1, 26.4.1"]) {
         .Ok(o) => {
-            assert o.mc_versions.len() == 2u64
-            assert o.mc_versions[0u64] == "26.1.2"
-            assert o.mc_versions[1u64] == "1.21.1"
+            assert o.mc_versions.len() == 1u64
+            assert o.mc_versions[0u64] == "26.4.1"
         },
         .Err(_) => assert false,
     }
@@ -102,7 +108,16 @@ test "cli_mc_driver_arg_parsing_and_rejection" {
     // Invalid versions, flags, missing values, traversal paths, retired JAR, bad bounds.
     assert parse_mc_driver_args(["--bogus"]) is .Err(_)
     assert parse_mc_driver_args(["--mc"]) is .Err(_)
-    assert parse_mc_driver_args(["--mc", "1.12.2"]) is .Err(_)
+    for bad_ver in ["26.1.2", "1.21.1", "1.7.10", "1.12.2"] {
+        match parse_mc_driver_args(["--mc", bad_ver.clone()]) {
+            .Ok(_) => assert false,
+            .Err(msg) => {
+                assert msg.contains("26.4.1")
+                assert msg.contains("archive/legacy-multi-version")
+            },
+        }
+    }
+    assert parse_mc_driver_args(["--versions", "26.4.1,26.1.2"]) is .Err(_)
     assert parse_mc_driver_args(["--mc", ""]) is .Err(_)
     assert parse_mc_driver_args(["--scenario", "../escape.json"]) is .Err(_)
     assert parse_mc_driver_args(["--prism", "a/../b"]) is .Err(_)
@@ -124,8 +139,27 @@ test "cli_mc_driver_arg_parsing_and_rejection" {
 }
 
 test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
-    // Silent options.txt contract for 1.7.10, 1.21.1, and 26.1.2.
-    let opts26: str = mc_driver_render_options_txt("26.1.2", false, 1280u32, 720u32)
+    // Version-scoped helpers accept only 26.4.1 and fail loudly without silent fallbacks.
+    match md_default_asset_index("26.4.1") {
+        .Ok(idx) => assert idx == "36",
+        .Err(_) => assert false,
+    }
+    for bad_ver in ["26.1.2", "1.21.1", "1.7.10", "99.0.0", ""] {
+        assert md_default_asset_index(bad_ver) is .Err(_)
+        assert md_arena_config_for_version(bad_ver) is .Err(_)
+        assert md_version_id(bad_ver) is .None
+    }
+    match md_arena_config_for_version("26.4.1") {
+        .Ok(cfg) => {
+            assert cfg.mc_version == "26.4.1"
+            assert cfg.data_version == launcher.DATA_VERSION_26_4_1
+        },
+        .Err(_) => assert false,
+    }
+    assert md_version_id("26.4.1") == .Some(wire.MC_26_4_1.to_u64())
+
+    // Silent options.txt contract for 26.4.1 (muted and offline WAV capture).
+    let opts26: str = mc_driver_render_options_txt("26.4.1", false, 1280u32, 720u32)
     assert opts26.contains("tutorialStep:none\n")
     assert opts26.contains("narrator:0\n")
     assert opts26.contains("soundCategory_master:0.0\n")
@@ -133,18 +167,10 @@ test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
     assert opts26.contains("fboEnable:true\n")
     assert opts26.contains("inactivityFpsLimit:\"minimized\"\n")
 
-    let opts21: str = mc_driver_render_options_txt("1.21.1", true, 1280u32, 720u32)
-    assert opts21.contains("soundCategory_master:1.0\n")
-    assert opts21.contains("soundCategory_music:0.0\n")
-    assert opts21.contains("onboardAccessibility:false\n")
-
-    let opts17: str = mc_driver_render_options_txt("1.7.10", false, 1280u32, 720u32)
-    assert opts17.contains("tutorialStep:none\n")
-    assert opts17.contains("narrator:0\n")
-    assert opts17.contains("soundCategory_master:0.0\n")
-    assert opts17.contains("onboardAccessibility:false\n")
-    assert opts17.contains("fboEnable:true\n")
-    assert !opts17.contains("inactivityFpsLimit:")
+    let opts26_wav: str = mc_driver_render_options_txt("26.4.1", true, 1280u32, 720u32)
+    assert opts26_wav.contains("soundCategory_master:1.0\n")
+    assert opts26_wav.contains("soundCategory_music:0.0\n")
+    assert opts26_wav.contains("onboardAccessibility:false\n")
 
     // Audio environment defaults to ALSOFT_DRIVERS=null and switches to wave on --audio-wav.
     match mc_driver_audio_env("") {
@@ -168,7 +194,7 @@ test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
 
     // Default JVM args include -Xss8m and marrow-agent-core.jar, never retired legacy agent JARs.
     let jvm26: Vec<str> = mc_driver_build_jvm_args(McDriverJvmSpec {
-        version: "26.1.2"
+        version: "26.4.1"
         os: .Windows
         game_dir: "tmp/gd"
         natives_dir: "tmp/gd/natives"
@@ -183,31 +209,35 @@ test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
     assert str_vec_contains(jvm26, "-Xss8m")
     assert str_vec_contains(jvm26, "-javaagent:host/build/marrow-agent-core.jar")
     assert str_vec_contains(jvm26, "--enable-native-access=ALL-UNNAMED")
-    assert str_vec_contains(jvm26, "-Dmarrow.mc=26.1.2")
+    assert str_vec_contains(jvm26, "-Dmarrow.mc=26.4.1")
     assert str_vec_contains(jvm26, "-Dmarrow.headless=true")
     assert !str_vec_contains(jvm26, "-javaagent:host/build/marrow-agent.jar")
+    // Unobfuscated 26.4.1 does not require -Dmarrow.mvmap=.
+    for tok in jvm26 {
+        assert !tok.starts_with("-Dmarrow.mvmap=")
+    }
     // Sibling bridge JAR uses manifest Boot-Class-Path, so no -Xbootclasspath/a:.
     assert !str_vec_contains(jvm26, "-Xbootclasspath/a:host/build/marrow-bridge-core.jar")
 
-    // JRE 8 (1.7.10) omits --enable-native-access and retains -Xss8m.
-    let jvm17: Vec<str> = mc_driver_build_jvm_args(McDriverJvmSpec {
-        version: "1.7.10"
-        os: .Linux
-        game_dir: "tmp/gd17"
-        natives_dir: "tmp/gd17/natives"
+    // Non-sibling bridge JAR adds -Xbootclasspath/a:, and headless=false omits -Dmarrow.headless=true.
+    let jvm_custom: Vec<str> = mc_driver_build_jvm_args(McDriverJvmSpec {
+        version: "26.4.1"
+        os: .Macos
+        game_dir: "tmp/gd_mac"
+        natives_dir: "tmp/gd_mac/natives"
         agent_jar: "custom/marrow-agent-core.jar"
         bridge_jar: "other/marrow-bridge-core.jar"
         dll_path: ""
         clot_path: ""
-        mvmap_path: "tmp/17.mvmap"
+        mvmap_path: ""
         mcpt_path: ""
         headless: false
     })
-    assert str_vec_contains(jvm17, "-Xss8m")
-    assert str_vec_contains(jvm17, "-Xbootclasspath/a:other/marrow-bridge-core.jar")
-    assert str_vec_contains(jvm17, "-Dmarrow.mvmap=tmp/17.mvmap")
-    assert !str_vec_contains(jvm17, "--enable-native-access=ALL-UNNAMED")
-    assert !str_vec_contains(jvm17, "-Dmarrow.headless=true")
+    assert str_vec_contains(jvm_custom, "-Xss8m")
+    assert str_vec_contains(jvm_custom, "-Xbootclasspath/a:other/marrow-bridge-core.jar")
+    assert str_vec_contains(jvm_custom, "--enable-native-access=ALL-UNNAMED")
+    assert str_vec_contains(jvm_custom, "-XstartOnFirstThread")
+    assert !str_vec_contains(jvm_custom, "-Dmarrow.headless=true")
 
     // Kill-tree command vectors.
     let kwin: Vec<str> = mc_driver_kill_tree_command(4321u64, .Windows, true)
@@ -287,17 +317,29 @@ test "cli_mc_driver_help_dry_run_defer_and_strict_wiring" {
             assert out_bad.contains("\"ok\":false")
             assert eb_json_is_object(out_bad.trim())
 
-            // --dry-run with synthetic nonexistent Prism root emits valid JSON plan and exits 0.
+            // --dry-run with synthetic nonexistent Prism root emits valid JSON plan for 26.4.1 and exits 0.
             let fake_prism: str = pjoin(std.sys.temp_dir(), "marrow-md-test-prism-${std.sys.Clock.now()}")
-            let rc_dry: i32 = cmd_mc_driver(["mc-driver", "--mc", "26.1.2", "--prism", fake_prism.clone(), "--dry-run", "--json"])
+            let rc_dry: i32 = cmd_mc_driver(["mc-driver", "--mc", "26.4.1", "--prism", fake_prism.clone(), "--dry-run", "--json"])
             let out_dry: str = tt_take_buf(cap)
             assert rc_dry == 0i32
             assert eb_json_is_object(out_dry.trim())
             assert out_dry.contains("\"dry_run\":true")
+            assert out_dry.contains("\"version\":\"26.4.1\"")
+            assert out_dry.contains("\"asset_index\":\"36\"")
+            assert out_dry.contains("\"lwjgl_version\":\"3.4.3-mojang\"")
             assert out_dry.contains("marrow-agent-core.jar")
             assert out_dry.contains("marrow-bridge-core.jar")
             assert out_dry.contains("-Xss8m")
             assert out_dry.contains("\"audio_mode\":\"null\"")
+
+            // Default --dry-run (without --mc) plans 26.4.1 with asset index 36.
+            let rc_def: i32 = cmd_mc_driver(["mc-driver", "--prism", fake_prism.clone(), "--dry-run", "--json"])
+            let out_def: str = tt_take_buf(cap)
+            assert rc_def == 0i32
+            assert eb_json_is_object(out_def.trim())
+            assert out_def.contains("\"version\":\"26.4.1\"")
+            assert out_def.contains("\"asset_index\":\"36\"")
+            assert out_def.contains("\"lwjgl_version\":\"3.4.3-mojang\"")
 
             // --dry-run with a relaunch scenario emits ordered lifecycle phases including verify_msav and launch_2.
             let rel_dir: str = pjoin(std.sys.temp_dir(), "marrow-md-relaunch-${std.sys.Clock.now()}")
@@ -307,49 +349,53 @@ test "cli_mc_driver_help_dry_run_defer_and_strict_wiring" {
             let rel_sc: str = pjoin(rel_dir, "relaunch.json")
             assert fs_write_text(
                 rel_sc,
-                "{\"version\":1,\"id\":\"relaunch\",\"mc_versions\":[\"1.21.1\"],\"world\":{\"name\":\"w1\",\"preset\":\"superflat\"},\"steps\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"quit\"},\"expect_exit_code\":0}],\"relaunch\":{\"reuse_game_dir\":true,\"world\":\"w1\",\"expected_msav_files\":[\"saves/w1/data/marrow/a.msav\"]},\"reload_steps\":[{\"method\":\"GET\",\"path\":\"/state\"}],\"assertions\":[]}",
+                "{\"version\":1,\"id\":\"relaunch\",\"mc_versions\":[\"26.4.1\"],\"world\":{\"name\":\"w1\",\"preset\":\"superflat\"},\"steps\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"quit\"},\"expect_exit_code\":0}],\"relaunch\":{\"reuse_game_dir\":true,\"world\":\"w1\",\"expected_msav_files\":[\"saves/w1/data/marrow/a.msav\"]},\"reload_steps\":[{\"method\":\"GET\",\"path\":\"/state\"}],\"assertions\":[]}",
             )
-            let rc_rel: i32 = cmd_mc_driver(["mc-driver", "--mc", "1.21.1", "--prism", fake_prism.clone(), "--scenario", rel_sc, "--dry-run", "--json"])
+            let rc_rel: i32 = cmd_mc_driver(["mc-driver", "--mc", "26.4.1", "--prism", fake_prism.clone(), "--scenario", rel_sc, "--dry-run", "--json"])
             let out_rel: str = tt_take_buf(cap)
             assert rc_rel == 0i32
             assert eb_json_is_object(out_rel.trim())
             assert out_rel.contains("\"verify_msav\"")
             assert out_rel.contains("\"launch_2\"")
             assert out_rel.contains("\"reload_steps\"")
-            assert out_rel.contains("\"lwjgl_version\":\"3.4.1\"")
+            assert out_rel.contains("\"lwjgl_version\":\"3.4.3-mojang\"")
 
-            // --dry-run for 1.7.10 selects LWJGL 2 (2.9.4-nightly-20150209).
-            let rc_17: i32 = cmd_mc_driver(["--mc", "1.7.10", "--prism", fake_prism, "--dry-run", "--json"])
-            let out_17: str = tt_take_buf(cap)
-            assert rc_17 == 0i32
-            assert out_17.contains("\"lwjgl_version\":\"2.9.4-nightly-20150209\"")
+            // Archived and unknown versions are refused with exit code 2 and valid JSON errors.
+            for bad_ver in ["26.1.2", "1.21.1", "1.7.10", "1.12.2"] {
+                let rc_bad: i32 = cmd_mc_driver(["--mc", bad_ver.clone(), "--prism", fake_prism.clone(), "--dry-run", "--json"])
+                let out_ref: str = tt_take_buf(cap)
+                assert rc_bad == 2i32
+                assert eb_json_is_object(out_ref.trim())
+                assert out_ref.contains("\"ok\":false")
+                assert out_ref.contains("26.4.1")
+                assert out_ref.contains("archive/legacy-multi-version")
+            }
 
-            // Synthetic PrismLauncher meta resolution: 26.1.2 picks LWJGL 3.4.1 & java-runtime-epsilon, 1.7.10 picks LWJGL 2 & jre-legacy.
+            // Synthetic PrismLauncher meta resolution: 26.4.1 picks LWJGL 3.4.3-mojang (including lwjgl-sdl) & java-runtime-epsilon.
             let syn_root: str = pjoin(std.sys.temp_dir(), "marrow-md-syn-${std.sys.Clock.now()}")
             let syn_cleanup: str = syn_root.clone()
             defer { fs_remove_tree_quiet(syn_cleanup) }
             let java_bin: str = if is_win() { "java.exe" } else { "java" }
             let _m1: bool = fs_mkdir_all(pjoin(syn_root, "meta/net.minecraft"))
             let _m2: bool = fs_mkdir_all(pjoin(syn_root, "meta/org.lwjgl3"))
-            let _m3: bool = fs_mkdir_all(pjoin(syn_root, "meta/org.lwjgl"))
-            let _m4: bool = fs_mkdir_all(pjoin(syn_root, "libraries/com/mojang/minecraft/26.1.2"))
+            let _m3: bool = fs_mkdir_all(pjoin(syn_root, "libraries/com/mojang/minecraft/26.4.1"))
+            let _m4: bool = fs_mkdir_all(pjoin(syn_root, "libraries/org/lwjgl/lwjgl-sdl/3.4.3-mojang"))
             let _m5: bool = fs_mkdir_all(pjoin(syn_root, "java/java-runtime-epsilon/bin"))
-            let _m6: bool = fs_mkdir_all(pjoin(syn_root, "java/jre-legacy/bin"))
             let _w1: bool = fs_write_text(
-                pjoin(syn_root, "meta/net.minecraft/26.1.2.json"),
-                "{\"version\":\"26.1.2\",\"mainClass\":\"net.minecraft.client.main.Main\",\"assetIndex\":{\"id\":\"30\"},\"requires\":[{\"uid\":\"org.lwjgl3\",\"suggests\":\"3.3.3\"}],\"mainJar\":{\"name\":\"com.mojang:minecraft:26.1.2\"},\"libraries\":[]}",
+                pjoin(syn_root, "meta/net.minecraft/26.4.1.json"),
+                "{\"version\":\"26.4.1\",\"mainClass\":\"net.minecraft.client.main.Main\",\"assetIndex\":{\"id\":\"36-meta\"},\"requires\":[{\"uid\":\"org.lwjgl3\",\"suggests\":\"3.4.3-mojang\"}],\"mainJar\":{\"name\":\"com.mojang:minecraft:26.4.1\"},\"libraries\":[]}",
             )
             let _w2: bool = fs_write_text(
-                pjoin(syn_root, "meta/org.lwjgl3/3.4.1.json"),
-                "{\"version\":\"3.4.1\",\"libraries\":[]}",
+                pjoin(syn_root, "meta/org.lwjgl3/3.4.3-mojang.json"),
+                "{\"version\":\"3.4.3-mojang\",\"libraries\":[{\"name\":\"org.lwjgl:lwjgl-sdl:3.4.3-mojang\"}]}",
             )
-            let _w3: bool = fs_write_text(pjoin(syn_root, "libraries/com/mojang/minecraft/26.1.2/minecraft-26.1.2.jar"), "PK")
-            let _w4: bool = fs_write_text(pjoin(syn_root, "java/java-runtime-epsilon/bin/${java_bin}"), "")
-            let _w5: bool = fs_write_text(pjoin(syn_root, "java/jre-legacy/bin/${java_bin}"), "")
+            let _w3: bool = fs_write_text(pjoin(syn_root, "libraries/com/mojang/minecraft/26.4.1/minecraft-26.4.1.jar"), "PK")
+            let _w4: bool = fs_write_text(pjoin(syn_root, "libraries/org/lwjgl/lwjgl-sdl/3.4.3-mojang/lwjgl-sdl-3.4.3-mojang.jar"), "PK")
+            let _w5: bool = fs_write_text(pjoin(syn_root, "java/java-runtime-epsilon/bin/${java_bin}"), "")
             let syn_opts: McDriverOptions = mc_driver_default_options()
             syn_opts.prism_dir = syn_root.clone()
             match mc_driver_resolve_launch_plan(syn_opts, McDriverLaunchTarget {
-                version: "26.1.2"
+                version: "26.4.1"
                 repo_root: "."
                 game_dir: pjoin(syn_root, "gd")
                 world_name: "arena"
@@ -359,18 +405,36 @@ test "cli_mc_driver_help_dry_run_defer_and_strict_wiring" {
                     if std.sys.Env.var("MARROW_JDK25_HOME") is .None {
                         assert sp.java_exe.contains("java-runtime-epsilon")
                     }
-                    assert sp.lwjgl_version == "3.4.1"
-                    assert sp.asset_index == "30"
-                    assert sp.classpath.len() == 1u64
+                    assert sp.lwjgl_version == "3.4.3-mojang"
+                    assert sp.asset_index == "36-meta"
+                    assert sp.classpath.len() == 2u64
                     assert sp.missing_jars.len() == 0u64
                     assert str_vec_contains(sp.game_args, "--quickPlaySingleplayer")
                     assert str_vec_contains(sp.game_args, "arena")
                 },
                 .Err(_) => assert false,
             }
-            let (j8_path, j8_ok) = mc_driver_find_java("1.7.10", syn_root, "")
-            assert j8_ok
-            assert j8_path.len() > 0u64
+            // When metadata omits assetIndex, 26.4.1 uses the verified default "36".
+            let _w6: bool = fs_write_text(
+                pjoin(syn_root, "meta/net.minecraft/26.4.1.json"),
+                "{\"version\":\"26.4.1\",\"mainClass\":\"net.minecraft.client.main.Main\",\"requires\":[{\"uid\":\"org.lwjgl3\",\"suggests\":\"3.4.3-mojang\"}],\"mainJar\":{\"name\":\"com.mojang:minecraft:26.4.1\"},\"libraries\":[]}",
+            )
+            match mc_driver_resolve_launch_plan(syn_opts, McDriverLaunchTarget {
+                version: "26.4.1"
+                repo_root: "."
+                game_dir: pjoin(syn_root, "gd2")
+                world_name: ""
+            }) {
+                .Ok(sp2) => assert sp2.asset_index == "36",
+                .Err(_) => assert false,
+            }
+            // Direct resolve call also refuses archived versions.
+            assert mc_driver_resolve_launch_plan(syn_opts, McDriverLaunchTarget {
+                version: "26.1.2"
+                repo_root: "."
+                game_dir: pjoin(syn_root, "gd3")
+                world_name: ""
+            }) is .Err(_)
             // Missing scenario file exits 2.
             let rc_ms: i32 = cmd_mc_driver(["--scenario", "nonexistent_scenario_xyz.json", "--dry-run"])
             let _ = tt_take_buf(cap)
@@ -495,7 +559,7 @@ test "cli_mc_driver_auto_quit_checks_forbidden_logs_before_shutdown" {
     let sc_doc: str = """
     {
       "id": "auto_quit_guard",
-      "mc_versions": ["26.1.2"],
+      "mc_versions": ["26.4.1"],
       "forbidden_log_patterns": ["VerifyError"],
       "steps": [{"method": "GET", "path": "/state"}],
       "assertions": [
@@ -510,7 +574,7 @@ test "cli_mc_driver_auto_quit_checks_forbidden_logs_before_shutdown" {
     let sc_empty_doc: str = """
     {
       "id": "auto_quit_no_patterns",
-      "mc_versions": ["26.1.2"],
+      "mc_versions": ["26.4.1"],
       "steps": [{"method": "GET", "path": "/state"}],
       "assertions": [
         {"type": "process_exit", "code": 0}
@@ -637,7 +701,7 @@ test "cli_mc_driver_summary_names_every_failed_step" {
     let sc_doc: str = """
     {
       "id": "two_waits",
-      "mc_versions": ["26.1.2"],
+      "mc_versions": ["26.4.1"],
       "steps": [
         {"method": "POST", "path": "/wait", "body": {
           "tree_has": "mod:a/first"
