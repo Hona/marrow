@@ -10373,3 +10373,104 @@ test "entity_riding_vtable_opcodes_mem1_cmd_sync_and_entity_interact_ctx" {
         assert marrow.event_target_entity(ev).bits == v_id
     }
 }
+
+test "cap_save_grants_save_only_and_denies_world_write" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
+        ensure_slots()
+        rt_gl_aux_reset_offline()
+        RtC.mrt_slot_caps_reset_all()
+        defer RtC.mrt_slot_caps_reset_all()
+
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let nb: HostBridge = HostBridge.new()
+        nb.world_borrowed = true
+        nb.is_headless_sim = false
+        nb.active_mod_id = "save_pack"
+        rt_slot_put<HostBridge>(bh, move nb)
+        defer {
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+            rt_gl_aux_reset_offline()
+        }
+
+        let spec: [FusedSiblingEntry; 3] = [
+            FusedSiblingEntry { id: "save_only", caps_mask: manifest.CAP_SAVE, hooks_mask: wire.HOOK_INIT },
+            FusedSiblingEntry { id: "ww_mod", caps_mask: manifest.CAP_WORLD_WRITE, hooks_mask: wire.HOOK_INIT },
+            FusedSiblingEntry { id: "hud_only", caps_mask: manifest.CAP_HUD, hooks_mask: wire.HOOK_INIT },
+        ]
+        let ldr: BmodLoader = BmodLoader.new()
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        let base: u32 = 20u32
+        assert activate_fused_sibling_slots(mut ldr, mut b0, base, spec, abi_vtable.SVC_ALL_MASK) == 3u32
+        rt_slot_put<HostBridge>(bh, move b0)
+        defer {
+            let bd: HostBridge = rt_slot_take<HostBridge>(bh)
+            let _ = deactivate_fused_sibling_slots(mut ldr, mut bd, base)
+            rt_slot_put<HostBridge>(bh, move bd)
+        }
+
+        let s_save: u32 = base
+        let s_ww: u32 = base + 1u32
+        let s_hud: u32 = base + 2u32
+        let caps_save: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_SAVE
+        let caps_ww: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_WRITE | abi_vtable.SVC_BIT_SAVE
+        let caps_hud: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI
+        assert RtC.mrt_slot_caps_get(s_save) == caps_save
+        assert RtC.mrt_slot_caps_get(s_ww) == caps_ww
+        assert RtC.mrt_slot_caps_get(s_hud) == caps_hud
+
+        // Vtable for a .Save-only mod exposes fn_save_call and nulls fn_world_write_call and fn_menu_write_call
+        // (CAP_SAVE is bit 12, which must not alias SVC_BIT_MENU_WRITE at bit 12).
+        let tramps: [u64; 13] = [
+            0x100u64, 0x101u64, 0x102u64, 0x103u64, 0x104u64, 0x105u64, 0x106u64,
+            0x107u64, 0x108u64, 0x109u64, 0x10Au64, 0x10Bu64, 0x10Cu64,
+        ]
+        let .Some((vt_save, _enc_save)) = build_slot_vtable(
+            s_save, caps_save, 0u64, abi_vtable.SVC_ALL_MASK, wire.MC_26_4_1, tramps, 0x200u64, 0x201u64,
+        ) else {
+            assert false
+            return
+        }
+        assert vt_save.fn_save_call == 0x109u64
+        assert vt_save.fn_world_write_call == 0u64
+        assert vt_save.fn_menu_write_call == 0u64
+
+        // .Save alone can call cfg_set, cfg_get, save_blob, load_blob, and mark_dirty;
+        // .WorldWrite keeps granting Save for backward compatibility.
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let ctx_save: marrow.VtableCallCtx = lt_mock_vctx(s_save, caps_save)
+        let ctx_ww: marrow.VtableCallCtx = lt_mock_vctx(s_ww, caps_ww)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(ctx_save), marrow.BmodSaveLayer(ctx_save) } {
+                marrow.Save.cfg_set("volume", "0.75")
+                assert marrow.Save.cfg_get("volume", "1.0") == "0.75"
+                assert marrow.Save.save_blob(0x194u64, "cfg-ok")
+                let rbuf: [u8; 16] = [0u8; 16]
+                assert marrow.Save.load_blob(0x194u64, mut rbuf) == 6i64
+                assert bytes_to_str(rbuf[0u64..6u64]) == "cfg-ok"
+                marrow.Save.mark_dirty()
+            }
+            provide { marrow.BmodCoreLayer(ctx_ww), marrow.BmodSaveLayer(ctx_ww) } {
+                marrow.Save.cfg_set("rate", "8")
+                assert marrow.Save.cfg_get("rate", "0") == "8"
+                assert marrow.Save.save_blob(0x194u64, "ww-ok")
+                let rbuf: [u8; 16] = [0u8; 16]
+                assert marrow.Save.load_blob(0x194u64, mut rbuf) == 5i64
+                assert bytes_to_str(rbuf[0u64..5u64]) == "ww-ok"
+            }
+        }
+
+        // .Save alone is denied WorldWrite (and MenuWrite); a mod with neither is denied every Save op.
+        let e_in: [u8; 0] = []
+        let e_out: [u8; 0] = []
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, s_save, marrow.OP_WW_SET_BLOCK, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, s_save, marrow.OP_MW_MENU_CLICK, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, s_hud, marrow.OP_SAVE_CFG_GET, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, s_hud, marrow.OP_SAVE_CFG_SET, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, s_hud, marrow.OP_SAVE_SAVE_BLOB, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, s_hud, marrow.OP_SAVE_LOAD_BLOB, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, s_hud, marrow.OP_SAVE_MARK_DIRTY, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+    }
+}

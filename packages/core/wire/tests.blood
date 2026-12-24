@@ -1564,8 +1564,9 @@ test "CMD_INPUT_WRITE, EV_ACTION_STATE, and ABI_CAP_INPUT_WRITE preserve ABI_SCH
     assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
     assert ABI_CAP_INPUT_WRITE == (1u64 << 10u64)
     assert ABI_CAP_MENU_WRITE == (1u64 << 11u64)
-    assert ABI_CAP_ENGINE_MASK == 0x0000_0FFFu64
-    assert ABI_CAP_VALID_MASK == 0x0007_0FFFu64
+    assert ABI_CAP_SAVE == (1u64 << 12u64)
+    assert ABI_CAP_ENGINE_MASK == 0x0000_1FFFu64
+    assert ABI_CAP_VALID_MASK == 0x0007_1FFFu64
     assert ACTION_COUNT == 9u32 && ACTION_VALID_MASK == 0x1FFu32
     assert EV_ACTION_STATE == 24u16
     assert CMD_INPUT_WRITE == 40u16 && CMD_INPUT_WRITE_BYTES == 16u64
@@ -1606,10 +1607,12 @@ test "CMD_INPUT_WRITE, EV_ACTION_STATE, and ABI_CAP_INPUT_WRITE preserve ABI_SCH
     let blood_src: str = emit_blood_abi(schema)
     let java_src: str = emit_java_host_abi(schema)
     assert blood_src.contains("pub const CAP_INPUT_WRITE: u64 = 1u64 << 10u64")
+    assert blood_src.contains("pub const CAP_SAVE: u64 = 1u64 << 12u64")
     assert blood_src.contains("pub const EV_ACTION_STATE: u16 = 24u16")
     assert blood_src.contains("pub const CMD_INPUT_WRITE: u16 = 40u16")
     assert blood_src.contains("40u16 => CAP_INPUT_WRITE,")
     assert java_src.contains("public static final long CAP_INPUT_WRITE = 1L << 10;")
+    assert java_src.contains("public static final long CAP_SAVE = 1L << 12;")
     assert java_src.contains("public static final int EV_ACTION_STATE = 24;")
     assert java_src.contains("public static final int CMD_INPUT_WRITE = 40;")
     assert java_src.contains("case 40: return CMD_INPUT_WRITE_BYTES;")

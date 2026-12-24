@@ -109,7 +109,7 @@ pub fn apply_optics(zooming: bool) -> str needs { marrow.Core, marrow.Gpu } {
 
 ## 4. @Accessor to explicit capabilities {#accessors-and-caps}
 
-A Mixin `@Accessor` lets any mod silently poke private fields in `Minecraft` or `Player`. In Marrow, every function declares the exact services it reads or mutates in `needs { ... }`, and `marrow.blood` declares the matching engine `caps` (`.Render`, `.WorldRead`, `.WorldWrite`, `.Input`, `.Hud`, `.Assets`, `.Net`, `.Gen`, `.Machine`, `.Host`, `.InputWrite`, `.MenuWrite`). Privileged OS capabilities (`.Fs`, `.NetRaw`, `.Process`) are never inherited through dependencies; only a user's root pack can grant them.
+A Mixin `@Accessor` lets any mod silently poke private fields in `Minecraft` or `Player`. In Marrow, every function declares the exact services it reads or mutates in `needs { ... }`, and `marrow.blood` declares the matching engine `caps` (`.Render`, `.WorldRead`, `.WorldWrite`, `.Input`, `.Hud`, `.Assets`, `.Net`, `.Gen`, `.Machine`, `.Host`, `.InputWrite`, `.MenuWrite`, `.Save`). Privileged OS capabilities (`.Fs`, `.NetRaw`, `.Process`) are never inherited through dependencies; only a user's root pack can grant them.
 
 ## 5. Proxy classes and VirtualPack {#proxies-and-virtualpack}
 

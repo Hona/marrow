@@ -12,7 +12,7 @@ description: Register a conflict-checked hotkey with marrow/input and a typed .C
 
 :::files
 - `ember/`
-  - `marrow.blood` Include `.Input` and `.Hud` in `caps`; hooks `.Init`, `.ClientTick`, `.Hud2d`
+  - `marrow.blood` Include `.Input`, `.Hud`, and `.Save` in `caps`; hooks `.Init`, `.ClientTick`, `.Hud2d`
   - `package.blood` Add `input`, `content`, `bcfg`, and `marrow` deps (`caps: []`)
   - `config.blood` `KeybindRegistry`, `CfgSchema`, `CfgStore`, and `.bcfg` helpers
   - `config_tests.blood` Checks hotkey conflicts, clamping, and `.bcfg` round-trips

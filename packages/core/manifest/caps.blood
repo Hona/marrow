@@ -24,6 +24,8 @@ pub const CAP_HOST: u64 = 1u64 << 9u32
 pub const CAP_INPUT_WRITE: u64 = 1u64 << 10u32
 /// Engine capability: click slots, buttons, and recipes in the open client container menu (client-only).
 pub const CAP_MENU_WRITE: u64 = 1u64 << 11u32
+/// Engine capability: persist per-world save blobs and mod config values via `marrow.Save`.
+pub const CAP_SAVE: u64 = 1u64 << 12u32
 
 /// Host capability (privileged): direct filesystem access outside `.clot` and config.
 pub const CAP_FS: u64 = 1u64 << 16u32
@@ -32,8 +34,8 @@ pub const CAP_NET_RAW: u64 = 1u64 << 17u32
 /// Host capability (privileged): spawn external OS processes.
 pub const CAP_PROCESS: u64 = 1u64 << 18u32
 
-/// Bitmask covering all engine capabilities (bits `0..11`).
-pub const CAP_ENGINE_MASK: u64 = 0x0000_0FFFu64
+/// Bitmask covering all engine capabilities (bits `0..12`).
+pub const CAP_ENGINE_MASK: u64 = 0x0000_1FFFu64
 /// Bitmask covering all privileged host capabilities (bits `16..18`).
 pub const CAP_HOST_MASK: u64 = 0x0007_0000u64
 /// Bitmask covering all assigned capability bits (engine and host).
@@ -163,6 +165,8 @@ pub fn cap_from_name(name: str) -> Option<u64> {
         .Some(CAP_INPUT_WRITE)
     } else if bytes_eq(key, "MenuWrite") {
         .Some(CAP_MENU_WRITE)
+    } else if bytes_eq(key, "Save") {
+        .Some(CAP_SAVE)
     } else if bytes_eq(key, "Fs") {
         .Some(CAP_FS)
     } else if bytes_eq(key, "NetRaw") {
@@ -189,6 +193,7 @@ pub fn cap_name(bit: u32) -> str {
         9u32 => "Host",
         10u32 => "InputWrite",
         11u32 => "MenuWrite",
+        12u32 => "Save",
         16u32 => "Fs",
         17u32 => "NetRaw",
         18u32 => "Process",
@@ -722,7 +727,7 @@ pub fn caps_to_svc_mask_for_hook(caps_mask: u64, hook_bit: u64) -> u64 {
     caps_to_svc_mask(caps_mask) & hook_allowed_svc_mask(hook_bit)
 }
 
-/// Translates a manifest `CAP_*` bitmask into the 12-bit capability-split SDK
+/// Translates a manifest `CAP_*` bitmask into the 13-bit capability-split SDK
 /// service bitmask (`SVC_BIT_*`, matching `abi_vtable.BmodHeader.caps_required`).
 ///
 /// Always includes `SVC_BIT_CORE` (`marrow.Core`) for base timing, pose, config,
@@ -754,6 +759,9 @@ pub fn caps_to_svc_mask(caps_mask: u64) -> u64 {
     }
     if (eng & CAP_WORLD_WRITE) != 0u64 {
         out = out | SVC_BIT_WORLD_WRITE | SVC_BIT_SAVE
+    }
+    if (eng & CAP_SAVE) != 0u64 {
+        out = out | SVC_BIT_SAVE
     }
     if (eng & (CAP_WORLD_READ | CAP_ASSETS | CAP_GEN | CAP_MACHINE)) != 0u64 {
         out = out | SVC_BIT_DATA
@@ -871,8 +879,10 @@ pub fn svc_required_caps_hint(svc_bit: u64) -> str {
         ".Render"
     } else if svc_bit == SVC_BIT_WORLD_READ {
         ".WorldRead"
-    } else if svc_bit == SVC_BIT_WORLD_WRITE || svc_bit == SVC_BIT_SAVE {
+    } else if svc_bit == SVC_BIT_WORLD_WRITE {
         ".WorldWrite"
+    } else if svc_bit == SVC_BIT_SAVE {
+        ".Save"
     } else if svc_bit == SVC_BIT_DATA {
         "one of .WorldRead, .Assets, .Gen, or .Machine"
     } else if svc_bit == SVC_BIT_INPUT_WRITE {
@@ -895,7 +905,7 @@ pub fn legacy_service_replacement_hint(name: str) -> Option<str> {
     } else if bytes_eq(key, "marrow.GpuV2") {
         .Some("marrow.GpuV2 was renamed to marrow.Gpu in SDK v3 (add .Render to caps in marrow.blood)")
     } else if bytes_eq(key, "marrow.World") {
-        .Some("marrow.World was removed; use marrow.WorldRead (.WorldRead), marrow.WorldWrite (.WorldWrite), or marrow.Save (.WorldWrite)")
+        .Some("marrow.World was removed; use marrow.WorldRead (.WorldRead), marrow.WorldWrite (.WorldWrite), or marrow.Save (.Save)")
     } else if bytes_eq(key, "marrow.DataV2") {
         .Some("marrow.DataV2 was renamed to marrow.Data in SDK v3 (add one of .WorldRead, .Assets, .Gen, or .Machine to caps in marrow.blood)")
     } else {

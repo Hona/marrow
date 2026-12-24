@@ -90,7 +90,7 @@ Package {
 
 ### Capability to SDK v3 service {#cap-service-map}
 
-Every mod receives `marrow.Core` automatically. Each of the other 12 SDK v3 services requires the matching capability in `marrow.blood` (`.Host` unlocks `marrow.Admin`, `.WorldWrite` unlocks both `marrow.WorldWrite` and `marrow.Save`, and any one of four capabilities unlocks `marrow.Data`):
+Every mod receives `marrow.Core` automatically. Each of the other 12 SDK v3 services requires the matching capability in `marrow.blood` (`.Host` unlocks `marrow.Admin`, `.Save` unlocks `marrow.Save` without world mutation while `.WorldWrite` continues to grant both `marrow.WorldWrite` and `marrow.Save`, and any one of four capabilities unlocks `marrow.Data`):
 
 | SDK v3 service | marrow.blood capability | What it unlocks |
 |---|---|---|
@@ -103,7 +103,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 12 SDK v3 serv
 | `marrow.Gpu` | `.Render` | FOV, camera pose and override, meshes, instanced draws, lines, beams, particles, textures |
 | `marrow.WorldRead` | `.WorldRead` | Read blocks, raycasts, light, biomes, redstone, entities, players, storage ports |
 | `marrow.WorldWrite` | `.WorldWrite` | Mutate blocks, spawn entities, damage, sound, drops, inventories, storage ports |
-| `marrow.Save` | `.WorldWrite` | Per-world binary blobs (`save_blob`, `load_blob`), dirty mark, config writes |
+| `marrow.Save` | `.Save` (or `.WorldWrite`) | Per-world binary blobs (`save_blob`, `load_blob`), dirty mark, config writes |
 | `marrow.Data` | Any of `.WorldRead`, `.Assets`, `.Gen`, `.Machine` | Tags, recipe counts, definition IDs, canonical hashes, packed `.clot` sections |
 | `marrow.InputWrite` | `.InputWrite` | Client-only logical action holds/clicks (`action_set_held`, `action_click`) and local view turning (`turn_view`) |
 | `marrow.MenuWrite` | `.MenuWrite` | Client-only open container menu clicks, buttons, recipe placement, and merchant trade selection (`menu_click`, `menu_button`, `menu_place_recipe`, `menu_select_trade`) |

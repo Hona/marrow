@@ -114,7 +114,13 @@ test "hook_required_caps covers all 45 hooks and matches canonical Cap Gate" {
     assert caps_to_svc_mask(CAP_HUD) == (SVC_BIT_CORE | SVC_BIT_UI)
     assert caps_to_svc_mask(CAP_INPUT_WRITE) == (SVC_BIT_CORE | SVC_BIT_INPUT_WRITE)
     assert caps_to_svc_mask(CAP_MENU_WRITE) == (SVC_BIT_CORE | SVC_BIT_MENU_WRITE)
+    assert caps_to_svc_mask(CAP_SAVE) == (SVC_BIT_CORE | SVC_BIT_SAVE)
+    assert caps_to_svc_mask(CAP_WORLD_WRITE) == (SVC_BIT_CORE | SVC_BIT_WORLD_WRITE | SVC_BIT_SAVE)
     assert caps_to_svc_mask(CAP_ENGINE_MASK) == 0x1FFFu64
+    let save_svcs: Vec<str> = cap_service_names(CAP_SAVE)
+    assert save_svcs.len() == 2u64
+    assert save_svcs[0u64] == "marrow.Core"
+    assert save_svcs[1u64] == "marrow.Save"
     let hud_svcs: Vec<str> = cap_service_names(CAP_HUD)
     assert hud_svcs.len() == 2u64
     assert hud_svcs[0u64] == "marrow.Core"
@@ -156,7 +162,7 @@ test "hook_required_caps covers all 45 hooks and matches canonical Cap Gate" {
     assert svc_required_caps_hint(SVC_BIT_GPU) == ".Render"
     assert svc_required_caps_hint(SVC_BIT_WORLD_READ) == ".WorldRead"
     assert svc_required_caps_hint(SVC_BIT_WORLD_WRITE) == ".WorldWrite"
-    assert svc_required_caps_hint(SVC_BIT_SAVE) == ".WorldWrite"
+    assert svc_required_caps_hint(SVC_BIT_SAVE) == ".Save"
     assert svc_required_caps_hint(SVC_BIT_DATA) == "one of .WorldRead, .Assets, .Gen, or .Machine"
     assert svc_required_caps_hint(SVC_BIT_INPUT_WRITE) == ".InputWrite"
     assert svc_required_caps_hint(0u64) == ""
@@ -164,7 +170,11 @@ test "hook_required_caps covers all 45 hooks and matches canonical Cap Gate" {
     assert legacy_service_replacement_hint("marrow.Host").is_some()
     assert legacy_service_replacement_hint("marrow.UiV2").is_some()
     assert legacy_service_replacement_hint("marrow.GpuV2").is_some()
-    assert legacy_service_replacement_hint("marrow.World").is_some()
+    if legacy_service_replacement_hint("marrow.World") is .Some(wh) {
+        assert wh.contains("marrow.Save (.Save)")
+    } else {
+        assert false
+    }
     assert legacy_service_replacement_hint("marrow.DataV2").is_some()
     assert legacy_service_replacement_hint("marrow.Core").is_none()
     assert legacy_service_replacement_hint("marrow.Ui").is_none()
@@ -1555,6 +1565,14 @@ test "hook side masks match canonical wire ABI and SDK schemas and scope generat
     assert cli_shim.contains("marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx)")
     assert !cli_shim.contains("marrow.WorldWrite =")
     assert !cli_shim.contains("marrow.Admin =")
+
+    // CAP_SAVE grants marrow.Save on both .Client and .Server hooks without WorldWrite.
+    let save_cli: str = emit_bmod_entry_shim("cfg", HOOK_HUD_2D, CAP_SAVE, [])
+    assert save_cli.contains("marrow.Save = marrow.BmodSaveLayer(ctx)")
+    assert !save_cli.contains("marrow.WorldWrite =")
+    let save_srv: str = emit_bmod_entry_shim("cfg", HOOK_SERVER_TICK, CAP_SAVE, [])
+    assert save_srv.contains("marrow.Save = marrow.BmodSaveLayer(ctx)")
+    assert !save_srv.contains("marrow.WorldWrite =")
 }
 
 test "manifest parses sdk field and check_sdk_compat rejects mismatched SDK ranges cleanly" {

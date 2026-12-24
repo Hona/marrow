@@ -85,6 +85,7 @@ export const CAP_DEFS: CapDef[] = [
   { id: "Host", bit: 9, group: "engine", service: "marrow.Admin", desc: "Run server commands, broadcast chat, and adjust weather or time." },
   { id: "InputWrite", bit: 10, group: "engine", service: "marrow.InputWrite", desc: "Hold or click logical player actions and turn the local player view (client-only)." },
   { id: "MenuWrite", bit: 11, group: "engine", service: "marrow.MenuWrite", desc: "Click slots, buttons, recipes, and merchant trades in the open client container menu (client-only)." },
+  { id: "Save", bit: 12, group: "engine", service: "marrow.Save", desc: "Read and write mod config values and per-world save blobs without world mutation." },
   { id: "Fs", bit: 16, group: "host", service: "std.sys.Fs", desc: "Direct filesystem access outside config/marrow.bcfg." },
   { id: "NetRaw", bit: 17, group: "host", service: "std.sys.Net", desc: "Arbitrary TCP/UDP sockets outside the game channel." },
   { id: "Process", bit: 18, group: "host", service: "std.sys.Process", desc: "Spawn external operating-system processes." },
@@ -160,7 +161,7 @@ export const CLOT_SECTIONS: ClotSection[] = [
     offsetHex: "0x002400",
     bytes: 1600,
     elems: "200 u64",
-    desc: "Engine (bits 0..11) and host (bits 16..18) capability masks per mod slot.",
+    desc: "Engine (bits 0..12) and host (bits 16..18) capability masks per mod slot.",
     record: "[u64; mod_count]",
   },
   {

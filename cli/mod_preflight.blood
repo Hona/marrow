@@ -557,13 +557,25 @@ test "cli_mod_preflight_hook_caps_and_examples" {
             },
         }
 
-        // 3. Missing .WorldWrite for marrow.Save.
+        // 3. Missing .Save for marrow.Save, plus .Save alone satisfies Save without granting WorldWrite.
         let d_save: str = pjoin(base, "missing-save")
         mpf_write_case(d_save, "", ".Init", "namespace demo\npub fn on_init() needs { marrow.Core, marrow.Save } {}\n")
         match check_mod_dir_manifest_hooks(d_save) {
             .Ok { .. } => assert false,
             .Err { error } => {
                 assert error.contains("marrow.Save")
+                assert error.contains("add .Save to caps")
+            },
+        }
+        let d_save_ok: str = pjoin(base, "has-save")
+        mpf_write_case(d_save_ok, ".Save", ".Init", "namespace demo\npub fn on_init() needs { marrow.Core, marrow.Save } {}\n")
+        assert check_mod_dir_manifest_hooks(d_save_ok) is .Ok { .. }
+        let d_save_no_ww: str = pjoin(base, "save-no-ww")
+        mpf_write_case(d_save_no_ww, ".Save", ".ServerTick", "namespace demo\npub fn on_server_tick() needs { marrow.Core, marrow.WorldWrite } {}\n")
+        match check_mod_dir_manifest_hooks(d_save_no_ww) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("marrow.WorldWrite")
                 assert error.contains("add .WorldWrite to caps")
             },
         }

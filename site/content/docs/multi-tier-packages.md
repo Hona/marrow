@@ -110,7 +110,7 @@ When generating dispatch code, `manifest.emit_fused_dispatch_v2` (and `manifest.
 | `marrow.Gpu` | `.Render` | `marrow.BmodGpuLayer(ctx)` |
 | `marrow.WorldRead` | `.WorldRead` | `marrow.BmodWorldReadLayer(ctx)` |
 | `marrow.WorldWrite` | `.WorldWrite` | `marrow.BmodWorldWriteLayer(ctx)` |
-| `marrow.Save` | `.WorldWrite` | `marrow.BmodSaveLayer(ctx)` |
+| `marrow.Save` | `.Save` (or `.WorldWrite`) | `marrow.BmodSaveLayer(ctx)` |
 | `marrow.Data` | Any of `.WorldRead`, `.Assets`, `.Gen`, `.Machine` | `marrow.BmodDataLayer(ctx)` |
 | `marrow.InputWrite` | `.InputWrite` (client-only) | `marrow.BmodInputWriteLayer(ctx)` |
 | `marrow.MenuWrite` | `.MenuWrite` (client-only) | `marrow.BmodMenuWriteLayer(ctx)` |
