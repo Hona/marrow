@@ -348,11 +348,12 @@
 .api-page .api-rail {
   top: calc(var(--nav-h) + 16px);
   max-height: calc(100vh - var(--nav-h) - 32px);
-  padding: 10px;
+  padding: 10px 4px 10px 10px;
   background: var(--mc-grain), #181818;
   border: 2px solid var(--mc-outline);
   box-shadow: inset 2px 2px 0 #303030, inset -2px -2px 0 #0e0e0e;
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 .api-rail-filter-wrap {
@@ -892,7 +893,7 @@ button.api-dag-chip:hover {
     top: calc(var(--nav-h) + 16px);
     z-index: auto;
     max-height: calc(100vh - var(--nav-h) - 32px);
-    padding: 10px;
+    padding: 10px 4px 10px 10px;
     overflow-y: auto;
     margin: 0;
     backdrop-filter: none;

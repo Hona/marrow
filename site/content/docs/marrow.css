@@ -948,8 +948,13 @@ pre,
   height: 8px;
 }
 
+.search ul,
+.toc-mini ul {
+  scrollbar-gutter: stable;
+}
+
 :is(.table, pre, .search ul, .toc-mini ul)::-webkit-scrollbar-track {
-  background: var(--mc-well);
+  background: transparent;
 }
 
 :is(.tree, .tablist, .toc)::-webkit-scrollbar {
@@ -1084,9 +1089,19 @@ pre,
   --mc-nav-div-hi: #f4f3ef;
 }
 
-html:has(body.has-topnav) {
+html {
+  overflow-y: scroll;
   scrollbar-gutter: stable;
+}
+
+html:has(body.has-topnav) {
   scroll-padding-top: calc(var(--nav-h) + 24px);
+}
+
+@media print {
+  html {
+    overflow-y: visible;
+  }
 }
 
 .mc-px-icon {

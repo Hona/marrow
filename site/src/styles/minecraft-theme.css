@@ -1047,6 +1047,25 @@
 }
 
 /* Reset any scrollbar-width: thin in Chromium so ::-webkit-scrollbar always wins */
+.api-rail::-webkit-scrollbar-track,
+.mc-modal-list::-webkit-scrollbar-track,
+.cmd-list::-webkit-scrollbar-track,
+.home-root .agent-stage-nodes::-webkit-scrollbar-track,
+.pg-stack .pg-textarea::-webkit-scrollbar-track,
+.pg-stack .code-pre::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Reserve inner scrollbar space so expanding lists or filtering never shifts rows sideways */
+.home-root .agent-stage-nodes,
+.pg-stack .code-pre,
+.pg-stack .pg-textarea,
+.mc-modal-list,
+.cmd-list,
+.api-rail {
+  scrollbar-gutter: stable;
+}
+
 .home-root .agent-stage-nodes,
 .pg-stack .code-pre,
 .pg-stack .pg-textarea,

@@ -21,7 +21,14 @@ html {
   text-size-adjust: 100%;
   scroll-behavior: smooth;
   scroll-padding-top: calc(var(--nav-h) + 28px);
+  overflow-y: scroll;
   scrollbar-gutter: stable;
+}
+
+@media print {
+  html {
+    overflow-y: visible;
+  }
 }
 
 body {
