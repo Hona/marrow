@@ -1242,11 +1242,23 @@ public final class Mc264HooksTest {
         collectDirectCmdMatches(onClientBody, cmdByName, clientHandled);
         collectDelegatedCmdMatches(onClientBody, mainDir, mc264Dir, cmdByName, clientHandled);
 
-        if (adapterSrc.contains("public boolean onApplyInventoryCommand(")
-            || adapterSrc.contains("public void onValidatedInventoryCommand(")) {
-            serverHandled.add(HostAbi.CMD_SET_PLAYER_SLOT);
-            serverHandled.add(HostAbi.CMD_SET_CARRIED);
-            serverHandled.add(HostAbi.CMD_DROP_ITEM);
+        for (String invSig : new String[] {
+            "public boolean onApplyInventoryCommand(",
+            "public void onValidatedInventoryCommand("
+        }) {
+            if (!adapterSrc.contains(invSig)) {
+                continue;
+            }
+            String invBody = extractBraceBody(adapterSrc, invSig);
+            if (invBody.contains("CMD_SET_PLAYER_SLOT")) {
+                serverHandled.add(HostAbi.CMD_SET_PLAYER_SLOT);
+            }
+            if (invBody.contains("CMD_SET_CARRIED")) {
+                serverHandled.add(HostAbi.CMD_SET_CARRIED);
+            }
+            if (invBody.contains("CMD_DROP_ITEM")) {
+                serverHandled.add(HostAbi.CMD_DROP_ITEM);
+            }
         }
 
         String hcrServerBody = extractBraceBody(hcrSrc, "private void dispatchServerCommandRecord(");

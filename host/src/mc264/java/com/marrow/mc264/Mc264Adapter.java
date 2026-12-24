@@ -1,6 +1,8 @@
 package com.marrow.mc264;
 
 import com.marrow.hostcore.ClientText;
+import com.marrow.hostcore.ComponentInternBridge;
+import com.marrow.hostcore.ContainerTransfer;
 import com.marrow.hostcore.DualSpscRing;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreAgent;
@@ -10,7 +12,10 @@ import com.marrow.hostcore.InputDpiNormalizer;
 import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.OffHeapRegion;
+import com.marrow.hostcore.PlayerInvSync;
+import com.marrow.hostcore.PortMirrorContainer;
 import com.marrow.hostcore.VersionPolicy;
+import com.marrow.hostcore.WorldEventGate;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.Window;
@@ -27,16 +32,24 @@ import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import java.util.WeakHashMap;
 import net.minecraft.client.Options;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import net.minecraft.client.gui.Gui;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.client.renderer.entity.NoopRenderer;
+import net.minecraft.client.resources.sounds.AbstractTickableSoundInstance;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
+import net.minecraft.client.resources.sounds.SoundInstance;
+import net.minecraft.client.sounds.SoundManager;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -44,8 +57,22 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.Registry;
 import net.minecraft.core.WritableRegistry;
+import net.minecraft.core.particles.ColorParticleOption;
+import net.minecraft.core.particles.DustParticleOptions;
+import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.core.particles.ParticleType;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.core.particles.SimpleParticleType;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.util.Prediction;
+import net.minecraft.world.Container;
+import net.minecraft.world.WorldlyContainer;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
@@ -151,7 +178,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final long TRANSIENT_ENTITY_GEN = 0x8000_0000L;
     private static final long GENERIC_DAMAGE_HASH = Xxh64.hash("minecraft:generic");
 
+    private static final int CMD_BLOCK_BATCH_HEADER_BYTES = 16;
+    private static final int CMD_BLOCK_BATCH_ENTRY_BYTES = 16;
+    private static final int CMD_DROP_ITEMS_HEADER_BYTES = 16;
+    private static final int CMD_DROP_ITEMS_ENTRY_BYTES = 16;
+    private static final int MAX_ENTITIES_PER_DROP = 256;
+    private static final int CMD_PARTICLE_BATCH_HEADER_BYTES = 8;
+    private static final int CMD_PARTICLE_BATCH_ENTRY_BYTES = 16;
+    private static final int MAX_PARTICLES_PER_BATCH = 4096;
+    private static final int CMD_CLIPBOARD_HEADER_BYTES = 4;
+    private static final int CLIPBOARD_OP_TYPE_TEXT = 2;
+    private static final int RESOURCE_KIND_ITEM = 0;
+
     private final ConcurrentHashMap<Integer, Block> registeredBlocksByDefId = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Integer, Item> registeredItemsByDefId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, EntityType<MarrowEntity>> registeredEntitiesByDefId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, McntDefs.EntityDef> registeredEntityDefsByType = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, AttributeSupplier> entityAttributes = new ConcurrentHashMap<>();
@@ -160,6 +200,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ArrayList<Entity> mirrorEntities = new ArrayList<>(256);
     private final byte[] mirrorBatchBuf = new byte[64 * 1024];
     private Map<Long, Holder.Reference<DamageType>> damageTypeByHash;
+    private Map<Long, Item> itemByHash;
+    private Map<Integer, Item> itemById28;
+    private int itemIndexRegistrySize = -1;
+    private Map<Long, SoundEvent> soundByHash;
+    private int soundIndexRegistrySize = -1;
+    private Map<Integer, ParticleType<?>> particleByHash32;
+    private int particleIndexRegistrySize = -1;
+    private final HashMap<Long, SoundInstance> activeSoundVoices = new HashMap<>();
+    private long portMirrorGen;
     private int mirrorTick;
     private final HashMap<MenuType<?>, Long> menuTypeHashes = new HashMap<>();
     private final HashMap<Item, Long> itemHashes = new HashMap<>();
@@ -288,6 +337,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (ClientText.deliver(opcode, flags, payload, offset, length, clientText, runtime.diagnostics())) {
                     return true;
                 }
+                if (opcode == HostAbi.CMD_CLIPBOARD) {
+                    handleClipboardTypeTextCommand(payload, offset, length);
+                    return true;
+                }
+                if (opcode == HostAbi.CMD_SOUND) {
+                    handleSoundCommand(flags, payload, offset, length);
+                    return true;
+                }
+                if (opcode == HostAbi.CMD_PARTICLE_BATCH) {
+                    handleParticleBatchCommand(flags, payload, offset, length);
+                    return true;
+                }
                 return opcode == HostAbi.CMD_OPEN_SCREEN;
             }
         });
@@ -322,7 +383,27 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.clearEmittedRedstone();
         warnedNonMarrowRedstoneSet = false;
         lastTagsServer = null;
+        Minecraft mc = this.client;
+        if (!activeSoundVoices.isEmpty()) {
+            SoundManager sm = mc != null ? mc.getSoundManager() : null;
+            for (SoundInstance inst : activeSoundVoices.values()) {
+                if (inst instanceof ModLoopingSound mls) {
+                    mls.requestStop();
+                }
+                if (sm != null) {
+                    sm.stop(inst);
+                }
+            }
+            activeSoundVoices.clear();
+        }
         damageTypeByHash = null;
+        itemByHash = null;
+        itemById28 = null;
+        itemIndexRegistrySize = -1;
+        soundByHash = null;
+        soundIndexRegistrySize = -1;
+        particleByHash32 = null;
+        particleIndexRegistrySize = -1;
         client = null;
         server = null;
     }
@@ -568,11 +649,47 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return Block.getId(BuiltInRegistries.BLOCK.getValue(parsed).defaultBlockState());
     }
 
-    /** Returns the canonical namespaced block ID for a runtime {@link BlockState} numeric ID. */
+    /**
+     * Resolves a wire {@code stateId} (untagged global {@link BlockState} ID or
+     * {@link HostCoreRuntime#MOD_BLOCK_STATE_BIT}-tagged 0-based {@code MCNT} block def index).
+     * Logs an {@code ERROR} diagnostic and returns {@code null} on unknown or out-of-range IDs;
+     * never falls back to {@code Blocks.AIR}.
+     */
+    BlockState resolveBlockState(int stateId, String context) {
+        return HostCoreRuntime.resolveBlockState(
+            stateId,
+            defIdx -> {
+                Block block = registeredBlocksByDefId.get(defIdx);
+                return block != null ? block.defaultBlockState() : null;
+            },
+            Block.BLOCK_STATE_REGISTRY.size(),
+            Block.BLOCK_STATE_REGISTRY::byId,
+            runtime.diagnostics(),
+            context
+        );
+    }
+
+    /**
+     * Returns the canonical namespaced block ID for a runtime or mod-tagged {@link BlockState}
+     * numeric ID, or {@code null} if the ID is unknown or out of range.
+     */
     public static String blockNameForStateId(int stateId) {
-        BlockState state = Block.stateById(stateId);
+        Mc264Adapter adapter = active;
+        BlockState state = adapter != null
+            ? adapter.resolveBlockState(stateId, "blockNameForStateId")
+            : HostCoreRuntime.resolveBlockState(
+                stateId,
+                null,
+                Block.BLOCK_STATE_REGISTRY.size(),
+                Block.BLOCK_STATE_REGISTRY::byId,
+                null,
+                "blockNameForStateId"
+            );
+        if (state == null) {
+            return null;
+        }
         Identifier key = BuiltInRegistries.BLOCK.getKey(state.getBlock());
-        return key != null ? key.toString() : "minecraft:air";
+        return key != null ? key.toString() : null;
     }
 
     static long liveEntityId(int mcId) {
@@ -886,19 +1003,26 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 ServerLevel lvl = levelForDim(dim);
                 if (lvl == null) {
-                    yield false;
+                    runtime.diagnostics().error("CMD_SET_BLOCK_NO_DIM", "CMD_SET_BLOCK unknown dim=" + dim);
+                    yield true;
                 }
-                BlockState targetState;
-                if ((stateId & HostCoreRuntime.MOD_BLOCK_STATE_BIT) != 0) {
-                    Block modBlk = registeredBlocksByDefId.get(stateId & HostCoreRuntime.MOD_BLOCK_STATE_MASK);
-                    if (modBlk == null) {
-                        yield false;
-                    }
-                    targetState = modBlk.defaultBlockState();
-                } else {
-                    targetState = Block.stateById(stateId);
+                BlockState state = resolveBlockState(stateId, "CMD_SET_BLOCK");
+                if (state == null) {
+                    yield true;
                 }
-                lvl.setBlock(new net.minecraft.core.BlockPos(x, y, z), targetState, 3, 512);
+                lvl.setBlock(new BlockPos(x, y, z), state, 3, 512);
+                yield true;
+            }
+            case HostAbi.CMD_BLOCK_BATCH -> {
+                handleBlockBatchCommand(payload, offset, length);
+                yield true;
+            }
+            case HostAbi.CMD_DROP_ITEMS -> {
+                handleDropItemsCommand(payload, offset, length);
+                yield true;
+            }
+            case HostAbi.CMD_STORAGE_TRANSFER -> {
+                handleStorageTransferCommand(flags, payload, offset, length);
                 yield true;
             }
             case HostAbi.CMD_ENTITY_SPAWN -> {
@@ -1086,6 +1210,782 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         };
     }
 
+    @Override
+    public boolean onApplyInventoryCommand(PlayerInvSync.ValidatedCommand command) {
+        if (command == null || !command.isAccepted() || command.opcode() != HostAbi.CMD_DROP_ITEM) {
+            return false;
+        }
+        if (command.isEmptyStack()) {
+            return false;
+        }
+        MinecraftServer srv = this.server;
+        if (srv == null) {
+            return false;
+        }
+        long pid = command.playerEntityId();
+        Entity target = resolveTargetEntity(srv, pid, (int) pid);
+        if (!(target instanceof ServerPlayer sp)) {
+            runtime.diagnostics().error("CMD_DROP_ITEM_NO_PLAYER", "CMD_DROP_ITEM unknown playerEntityId=" + pid);
+            return false;
+        }
+        Item item = resolveItemByHash(command.itemHash());
+        if (item == null || item == Items.AIR) {
+            runtime.diagnostics().error(
+                "CMD_DROP_ITEM_UNKNOWN_ITEM",
+                "CMD_DROP_ITEM unknown itemHash=0x" + Long.toHexString(command.itemHash())
+            );
+            return false;
+        }
+        int maxStack = Math.max(1, item.getDefaultMaxStackSize());
+        int count = Math.min(command.count(), maxStack);
+        ItemStack stack = buildItemStack(item, command.itemHash(), count, command.metaId(), "CMD_DROP_ITEM_META");
+        if (stack == null || stack.isEmpty()) {
+            return false;
+        }
+        ItemEntity dropped = sp.drop(stack, false, Prediction.SERVER_ONLY);
+        if (dropped == null) {
+            runtime.diagnostics().error(
+                "CMD_DROP_ITEM_SPAWN_FAIL",
+                "CMD_DROP_ITEM failed to spawn ItemEntity for player=" + pid
+            );
+            return false;
+        }
+        return true;
+    }
+
+    private void ensureItemIndex() {
+        int size = BuiltInRegistries.ITEM.size();
+        if (itemByHash != null && itemById28 != null && itemIndexRegistrySize == size) {
+            return;
+        }
+        HashMap<Long, Item> byHash = new HashMap<>(Math.max(64, size * 2));
+        HashMap<Integer, Item> byId28 = new HashMap<>(Math.max(64, size * 2));
+        for (Item item : BuiltInRegistries.ITEM) {
+            Identifier key = BuiltInRegistries.ITEM.getKey(item);
+            if (key == null) {
+                continue;
+            }
+            long hash = Xxh64.hash(key.toString());
+            byHash.put(hash, item);
+            byId28.putIfAbsent(HostCoreRuntime.foldResourceId28(hash), item);
+        }
+        this.itemByHash = byHash;
+        this.itemById28 = byId28;
+        this.itemIndexRegistrySize = size;
+    }
+
+    private Item resolveItemByHash(long itemHash) {
+        if (itemHash == 0L) {
+            return null;
+        }
+        ensureItemIndex();
+        return itemByHash.get(itemHash);
+    }
+
+    private ItemStack buildItemStack(Item item, long itemHash, int count, int metaId, String diagCode) {
+        if (item == null || item == Items.AIR || count <= 0) {
+            return null;
+        }
+        if (metaId == ComponentInternBridge.META_ID_EMPTY) {
+            return new ItemStack(item, count);
+        }
+        if (metaId == ComponentInternBridge.META_ID_INVALID) {
+            runtime.diagnostics().error(diagCode, "Rejected invalid metaId=0xffffffff");
+            return null;
+        }
+        byte[] mcp1 = runtime.componentBridge().lookupBytes(metaId);
+        if (mcp1 == null) {
+            runtime.diagnostics().error(diagCode, "Unknown interned metaId=0x" + Integer.toHexString(metaId));
+            return null;
+        }
+        if (Arrays.equals(mcp1, ComponentInternBridge.emptyPatchBytes())) {
+            return new ItemStack(item, count);
+        }
+        ComponentInternBridge.StackSerializer<?> serializer = runtime.componentSerializer();
+        if (serializer == null) {
+            runtime.diagnostics().error(
+                diagCode,
+                "Cannot construct ItemStack with non-empty MCP1 metaId=0x" + Integer.toHexString(metaId)
+                    + ": no 26.4.1 StackSerializer is installed"
+            );
+            return null;
+        }
+        Object decoded = serializer.decodeStack(itemHash, count, metaId, mcp1);
+        if (decoded instanceof ItemStack stack && !stack.isEmpty()) {
+            return stack;
+        }
+        runtime.diagnostics().error(
+            diagCode,
+            "StackSerializer failed to decode metaId=0x" + Integer.toHexString(metaId)
+        );
+        return null;
+    }
+
+    private void handleBlockBatchCommand(byte[] payload, int offset, int length) {
+        if (length < CMD_BLOCK_BATCH_HEADER_BYTES) {
+            runtime.diagnostics().error("CMD_BLOCK_BATCH_BAD_LEN", "CMD_BLOCK_BATCH too short: len=" + length);
+            return;
+        }
+        int dim = le32(payload, offset);
+        long countLong = Integer.toUnsignedLong(le32(payload, offset + 4));
+        int rem = length - CMD_BLOCK_BATCH_HEADER_BYTES;
+        if (countLong > rem / CMD_BLOCK_BATCH_ENTRY_BYTES
+            || countLong * CMD_BLOCK_BATCH_ENTRY_BYTES != rem) {
+            runtime.diagnostics().error(
+                "CMD_BLOCK_BATCH_BAD_LEN",
+                "CMD_BLOCK_BATCH length mismatch: count=" + countLong + " len=" + length
+            );
+            return;
+        }
+        if (countLong == 0L) {
+            return;
+        }
+        ServerLevel lvl = levelForDim(dim);
+        if (lvl == null) {
+            runtime.diagnostics().error("CMD_BLOCK_BATCH_NO_DIM", "CMD_BLOCK_BATCH unknown dim=" + dim);
+            return;
+        }
+        int count = (int) countLong;
+        boolean hasCached = false;
+        int cachedStateId = 0;
+        BlockState cachedState = null;
+        for (int i = 0; i < count; i++) {
+            int base = offset + CMD_BLOCK_BATCH_HEADER_BYTES + i * CMD_BLOCK_BATCH_ENTRY_BYTES;
+            long pos64 = le64(payload, base);
+            int stateId = le32(payload, base + 8);
+            BlockState state;
+            if (hasCached && stateId == cachedStateId) {
+                state = cachedState;
+            } else {
+                state = resolveBlockState(stateId, "CMD_BLOCK_BATCH");
+                hasCached = true;
+                cachedStateId = stateId;
+                cachedState = state;
+            }
+            if (state == null) {
+                continue;
+            }
+            int x = WorldEventGate.unpackX(pos64);
+            int y = WorldEventGate.unpackY(pos64);
+            int z = WorldEventGate.unpackZ(pos64);
+            lvl.setBlock(new BlockPos(x, y, z), state, 3, 512);
+        }
+    }
+
+    private void handleDropItemsCommand(byte[] payload, int offset, int length) {
+        if (length < CMD_DROP_ITEMS_HEADER_BYTES) {
+            runtime.diagnostics().error("CMD_DROP_ITEMS_BAD_LEN", "CMD_DROP_ITEMS too short: len=" + length);
+            return;
+        }
+        int dim = (short) le16(payload, offset);
+        int count = le16(payload, offset + 2);
+        long pos64 = le64(payload, offset + 8);
+        long expected = CMD_DROP_ITEMS_HEADER_BYTES + (long) count * CMD_DROP_ITEMS_ENTRY_BYTES;
+        if (length != expected) {
+            runtime.diagnostics().error(
+                "CMD_DROP_ITEMS_BAD_LEN",
+                "CMD_DROP_ITEMS length mismatch: count=" + count + " len=" + length
+            );
+            return;
+        }
+        if (count == 0) {
+            return;
+        }
+        ServerLevel lvl = levelForDim(dim);
+        if (lvl == null) {
+            runtime.diagnostics().error("CMD_DROP_ITEMS_NO_DIM", "CMD_DROP_ITEMS unknown dim=" + dim);
+            return;
+        }
+        ensureItemIndex();
+        ArrayList<ItemStack> toSpawn = new ArrayList<>(Math.min(count, 16));
+        for (int i = 0; i < count; i++) {
+            int base = offset + CMD_DROP_ITEMS_HEADER_BYTES + i * CMD_DROP_ITEMS_ENTRY_BYTES;
+            long keyBits = le64(payload, base);
+            long amount = le64(payload, base + 8);
+            if (keyBits == 0L || amount <= 0L || amount > Integer.MAX_VALUE) {
+                runtime.diagnostics().error(
+                    "CMD_DROP_ITEMS_INVALID",
+                    "CMD_DROP_ITEMS rejected entry=" + i + " key=0x" + Long.toHexString(keyBits) + " amount=" + amount
+                );
+                return;
+            }
+            Item item = itemByHash.get(keyBits);
+            long itemHash = keyBits;
+            int metaId = ComponentInternBridge.META_ID_EMPTY;
+            if (item == null) {
+                int rawKind = (int) (keyBits >>> 60);
+                int id28 = (int) ((keyBits >>> 32) & 0x0FFF_FFFFL);
+                metaId = (int) keyBits;
+                if (rawKind != RESOURCE_KIND_ITEM || id28 == 0 || metaId == ComponentInternBridge.META_ID_INVALID) {
+                    runtime.diagnostics().error(
+                        "CMD_DROP_ITEMS_UNKNOWN_ITEM",
+                        "CMD_DROP_ITEMS unresolved key=0x" + Long.toHexString(keyBits)
+                    );
+                    return;
+                }
+                item = registeredItemsByDefId.get(id28);
+                if (item == null) {
+                    item = itemById28.get(id28);
+                }
+                if (item != null) {
+                    Identifier key = BuiltInRegistries.ITEM.getKey(item);
+                    itemHash = key != null ? Xxh64.hash(key.toString()) : 0L;
+                }
+            }
+            if (item == null || item == Items.AIR) {
+                runtime.diagnostics().error(
+                    "CMD_DROP_ITEMS_UNKNOWN_ITEM",
+                    "CMD_DROP_ITEMS unknown item for key=0x" + Long.toHexString(keyBits)
+                );
+                return;
+            }
+            int maxStack = Math.max(1, item.getDefaultMaxStackSize());
+            long neededEntities = (amount + maxStack - 1L) / maxStack;
+            if (neededEntities > MAX_ENTITIES_PER_DROP - toSpawn.size()) {
+                runtime.diagnostics().error(
+                    "CMD_DROP_ITEMS_TOO_MANY",
+                    "CMD_DROP_ITEMS split exceeds cap=" + MAX_ENTITIES_PER_DROP
+                        + " (amount=" + amount + " maxStack=" + maxStack + ")"
+                );
+                return;
+            }
+            long rem = amount;
+            while (rem > 0L) {
+                int chunk = (int) Math.min(rem, maxStack);
+                ItemStack stack = buildItemStack(item, itemHash, chunk, metaId, "CMD_DROP_ITEMS_META");
+                if (stack == null || stack.isEmpty()) {
+                    return;
+                }
+                toSpawn.add(stack);
+                rem -= chunk;
+            }
+        }
+        double sx = WorldEventGate.unpackX(pos64) + 0.5d;
+        double sy = WorldEventGate.unpackY(pos64) + 0.5d;
+        double sz = WorldEventGate.unpackZ(pos64) + 0.5d;
+        for (ItemStack stack : toSpawn) {
+            ItemEntity entity = new ItemEntity(lvl, sx, sy, sz, stack);
+            entity.setDefaultPickUpDelay();
+            if (!lvl.addFreshEntity(entity)) {
+                runtime.diagnostics().error(
+                    "CMD_DROP_ITEMS_SPAWN_FAIL",
+                    "CMD_DROP_ITEMS addFreshEntity returned false at dim=" + dim
+                        + " pos=(" + sx + "," + sy + "," + sz + ") count=" + stack.getCount()
+                );
+            }
+        }
+    }
+
+    private static int[] accessibleSlots(Container container, Direction dir) {
+        if (container instanceof WorldlyContainer wc && dir != null) {
+            return wc.getSlotsForFace(dir);
+        }
+        int n = container.getContainerSize();
+        int[] slots = new int[n];
+        for (int i = 0; i < n; i++) {
+            slots[i] = i;
+        }
+        return slots;
+    }
+
+    private void reconcilePortMirror(int dim, int x, int y, int z, int face, Direction dir, Container container) {
+        if (!PortMirrorContainer.isValidSide(face)) {
+            return;
+        }
+        long pos64 = WorldEventGate.packBlockPos(x, y, z);
+        if (container == null) {
+            runtime.publishPortMirrorSync(
+                dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64,
+                ++portMirrorGen, HostCoreRuntime.PORT_SYNC_FLAG_REMOVE, null
+            );
+            return;
+        }
+        int[] indices = accessibleSlots(container, dir);
+        int count = Math.min(indices.length, PortMirrorContainer.MAX_SLOTS_PER_PORT);
+        PortMirrorContainer.Slot[] snap = new PortMirrorContainer.Slot[count];
+        for (int i = 0; i < count; i++) {
+            int slotIdx = indices[i];
+            ItemStack cur = container.getItem(slotIdx);
+            if (cur.isEmpty()) {
+                snap[i] = PortMirrorContainer.Slot.item(
+                    i, PortMirrorContainer.PORT_DIR_BOTH, 0L, 0L, container.getMaxStackSize(), 0
+                );
+                continue;
+            }
+            Identifier key = BuiltInRegistries.ITEM.getKey(cur.getItem());
+            long hash = key != null ? Xxh64.hash(key.toString()) : 0L;
+            int cap = Math.min(container.getMaxStackSize(cur), cur.getMaxStackSize());
+            boolean hasPatch = !cur.getComponentsPatch().isEmpty();
+            int metaId = hasPatch ? ComponentInternBridge.META_ID_INVALID : ComponentInternBridge.META_ID_EMPTY;
+            int access = PortMirrorContainer.PORT_DIR_NONE;
+            if (!hasPatch) {
+                boolean canIn = container.canPlaceItem(slotIdx, cur)
+                    && (!(container instanceof WorldlyContainer wc) || dir == null || wc.canPlaceItemThroughFace(slotIdx, cur, dir));
+                boolean canOut = !(container instanceof WorldlyContainer wc) || dir == null || wc.canTakeItemThroughFace(slotIdx, cur, dir);
+                if (canIn) access |= PortMirrorContainer.PORT_DIR_INSERT;
+                if (canOut) access |= PortMirrorContainer.PORT_DIR_EXTRACT;
+            }
+            snap[i] = PortMirrorContainer.Slot.item(i, access, hash, cur.getCount(), cap, metaId);
+        }
+        runtime.publishPortMirrorSync(
+            dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64, ++portMirrorGen, 0, snap
+        );
+    }
+
+    private void handleStorageTransferCommand(int flags, byte[] payload, int offset, int length) {
+        if (length < HostCoreRuntime.CMD_STORAGE_TRANSFER_HEADER_BYTES) {
+            runtime.diagnostics().error("CMD_STORAGE_TRANSFER_BAD_LEN", "CMD_STORAGE_TRANSFER too short: len=" + length);
+            return;
+        }
+        int dim = le32(payload, offset);
+        int x = le32(payload, offset + 4);
+        int y = le32(payload, offset + 8);
+        int z = le32(payload, offset + 12);
+        int face = payload[offset + 16] & 0xFF;
+        int modeFlags = payload[offset + 17] & 0xFF;
+        int idLen = le16(payload, offset + 18);
+        int metaId = le32(payload, offset + 20);
+        long delta = le64(payload, offset + 24);
+        if (HostCoreRuntime.CMD_STORAGE_TRANSFER_HEADER_BYTES + idLen != length) {
+            runtime.diagnostics().error(
+                "CMD_STORAGE_TRANSFER_BAD_LEN",
+                "CMD_STORAGE_TRANSFER id_len=" + idLen + " does not match len=" + length
+            );
+            return;
+        }
+        if (delta == 0L) {
+            return;
+        }
+        if (!PortMirrorContainer.isValidSide(face)) {
+            runtime.diagnostics().error("CMD_STORAGE_TRANSFER_BAD_FACE", "CMD_STORAGE_TRANSFER invalid face=" + face);
+            return;
+        }
+        boolean simulate = ((modeFlags | flags) & HostCoreRuntime.STORAGE_FLAG_SIMULATE) != 0;
+        Direction dir = face == PortMirrorContainer.FACE_NONE ? null : Direction.from3DDataValue(face);
+        ServerLevel lvl = levelForDim(dim);
+        if (lvl == null) {
+            runtime.diagnostics().error("CMD_STORAGE_TRANSFER_NO_DIM", "CMD_STORAGE_TRANSFER unknown dim=" + dim);
+            return;
+        }
+        BlockPos pos = new BlockPos(x, y, z);
+        if (!lvl.isLoaded(pos)) {
+            runtime.diagnostics().error(
+                "CMD_STORAGE_TRANSFER_UNLOADED",
+                "CMD_STORAGE_TRANSFER target chunk unloaded at (" + dim + "," + x + "," + y + "," + z + ")"
+            );
+            return;
+        }
+        Container container = HopperBlockEntity.getContainerAt(lvl, pos);
+        if (container == null && lvl.getBlockEntity(pos) instanceof Container beContainer) {
+            container = beContainer;
+        }
+        if (container == null) {
+            runtime.diagnostics().error(
+                "CMD_STORAGE_TRANSFER_NO_CONTAINER",
+                "CMD_STORAGE_TRANSFER no container at (" + dim + "," + x + "," + y + "," + z
+                    + ") face=" + face + " delta=" + delta
+            );
+            if (!simulate) {
+                reconcilePortMirror(dim, x, y, z, face, dir, null);
+            }
+            return;
+        }
+        String itemId = idLen > 0
+            ? new String(payload, offset + HostCoreRuntime.CMD_STORAGE_TRANSFER_HEADER_BYTES, idLen, StandardCharsets.UTF_8)
+            : "";
+        Identifier ident = itemId.isEmpty() ? null : Identifier.tryParse(itemId);
+        Item item = (ident != null && BuiltInRegistries.ITEM.containsKey(ident))
+            ? BuiltInRegistries.ITEM.getValue(ident)
+            : null;
+        if (item == null || item == Items.AIR) {
+            runtime.diagnostics().error(
+                "CMD_STORAGE_TRANSFER_UNKNOWN_ITEM",
+                "CMD_STORAGE_TRANSFER unresolved item='" + itemId + "' at (" + dim + "," + x + "," + y + "," + z + ")"
+            );
+            if (!simulate) {
+                reconcilePortMirror(dim, x, y, z, face, dir, container);
+            }
+            return;
+        }
+        ItemStack template = buildItemStack(item, Xxh64.hash(itemId), 1, metaId, "CMD_STORAGE_TRANSFER_META");
+        if (template == null || template.isEmpty()) {
+            if (!simulate) {
+                reconcilePortMirror(dim, x, y, z, face, dir, container);
+            }
+            return;
+        }
+        final Container target = container;
+        int[] slots = accessibleSlots(target, dir);
+        ContainerTransfer.ExternalSlotView view = new ContainerTransfer.ExternalSlotView() {
+            @Override
+            public boolean isEmpty(int slot) {
+                return target.getItem(slot).isEmpty();
+            }
+
+            @Override
+            public boolean matchesTemplate(int slot) {
+                return ItemStack.isSameItemSameComponents(target.getItem(slot), template);
+            }
+
+            @Override
+            public int count(int slot) {
+                return target.getItem(slot).getCount();
+            }
+
+            @Override
+            public int maxStack(int slot) {
+                ItemStack cur = target.getItem(slot);
+                ItemStack ref = cur.isEmpty() ? template : cur;
+                return Math.min(target.getMaxStackSize(ref), ref.getMaxStackSize());
+            }
+
+            @Override
+            public boolean canInsert(int slot) {
+                if (!target.canPlaceItem(slot, template)) {
+                    return false;
+                }
+                if (target instanceof WorldlyContainer wc && dir != null) {
+                    return wc.canPlaceItemThroughFace(slot, template, dir);
+                }
+                return true;
+            }
+
+            @Override
+            public boolean canExtract(int slot) {
+                if (target instanceof WorldlyContainer wc && dir != null) {
+                    return wc.canTakeItemThroughFace(slot, target.getItem(slot), dir);
+                }
+                return true;
+            }
+
+            @Override
+            public void grow(int slot, int amount) {
+                ItemStack cur = target.getItem(slot);
+                cur.grow(amount);
+                target.setItem(slot, cur);
+            }
+
+            @Override
+            public void setTemplate(int slot, int amount) {
+                target.setItem(slot, template.copyWithCount(amount));
+            }
+
+            @Override
+            public int remove(int slot, int amount) {
+                return target.removeItem(slot, amount).getCount();
+            }
+
+            @Override
+            public void markChanged() {
+                target.setChanged();
+            }
+        };
+        long moved = ContainerTransfer.applyDelta(view, slots, delta, simulate);
+        if (!simulate && moved != delta) {
+            runtime.diagnostics().error(
+                "CMD_STORAGE_TRANSFER_MISMATCH",
+                "CMD_STORAGE_TRANSFER diverged at (" + dim + "," + x + "," + y + "," + z
+                    + ") face=" + face + " item=" + itemId + " requested=" + delta + " moved=" + moved
+                    + "; reconciling port mirror"
+            );
+            reconcilePortMirror(dim, x, y, z, face, dir, target);
+        }
+    }
+
+    private static final class ModLoopingSound extends AbstractTickableSoundInstance {
+        ModLoopingSound(
+            SoundEvent event,
+            SoundSource source,
+            float volume,
+            float pitch,
+            boolean relative,
+            SoundInstance.Attenuation attenuation,
+            double x,
+            double y,
+            double z
+        ) {
+            super(event, source, SoundInstance.createUnseededRandom());
+            this.looping = true;
+            this.delay = 0;
+            this.relative = relative;
+            this.attenuation = attenuation;
+            update(volume, pitch, x, y, z);
+        }
+
+        void update(float volume, float pitch, double x, double y, double z) {
+            this.volume = volume;
+            this.pitch = pitch;
+            this.x = this.relative ? 0.0d : x;
+            this.y = this.relative ? 0.0d : y;
+            this.z = this.relative ? 0.0d : z;
+        }
+
+        void requestStop() {
+            stop();
+        }
+
+        @Override
+        public void tick() {
+            // Gain, pitch, and position are modulated directly via SOUND_UPDATE commands.
+        }
+    }
+
+    private SoundEvent resolveSoundByHash(long soundHash) {
+        if (soundHash == 0L) {
+            return null;
+        }
+        int size = BuiltInRegistries.SOUND_EVENT.size();
+        if (soundByHash == null || soundIndexRegistrySize != size) {
+            HashMap<Long, SoundEvent> built = new HashMap<>(Math.max(64, size * 2));
+            for (SoundEvent ev : BuiltInRegistries.SOUND_EVENT) {
+                Identifier key = BuiltInRegistries.SOUND_EVENT.getKey(ev);
+                if (key != null) {
+                    built.put(Xxh64.hash(key.toString()), ev);
+                }
+            }
+            this.soundByHash = built;
+            this.soundIndexRegistrySize = size;
+        }
+        return soundByHash.get(soundHash);
+    }
+
+    private void handleSoundCommand(int flags, byte[] payload, int offset, int length) {
+        if (payload == null || length != HostAbi.CMD_SOUND_BYTES
+            || offset < 0 || offset > payload.length - length) {
+            runtime.diagnostics().warn("CMD_SOUND_BAD", "Dropped malformed CMD_SOUND len=" + length);
+            return;
+        }
+        long soundHash = le64(payload, offset);
+        long voiceId = le64(payload, offset + 8);
+        float x = Float.intBitsToFloat(le32(payload, offset + 16));
+        float y = Float.intBitsToFloat(le32(payload, offset + 20));
+        float z = Float.intBitsToFloat(le32(payload, offset + 24));
+        float volume = le16(payload, offset + 28) / 256.0f;
+        float pitch = le16(payload, offset + 30) / 256.0f;
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
+            runtime.diagnostics().warn("CMD_SOUND_BAD", "Dropped CMD_SOUND with non-finite position");
+            return;
+        }
+        Minecraft mc = this.client;
+        SoundManager sm = mc != null ? mc.getSoundManager() : null;
+        if (sm == null) {
+            runtime.diagnostics().warn("CMD_SOUND_NO_CLIENT", "CMD_SOUND skipped: SoundManager unavailable");
+            return;
+        }
+        if ((flags & HostAbi.SOUND_STOP) != 0) {
+            SoundInstance prev = activeSoundVoices.remove(voiceId);
+            if (prev instanceof ModLoopingSound mls) {
+                mls.requestStop();
+            }
+            if (prev != null) {
+                sm.stop(prev);
+            }
+            return;
+        }
+        boolean loop = (flags & HostAbi.SOUND_LOOP) != 0;
+        if ((flags & HostAbi.SOUND_UPDATE) != 0) {
+            SoundInstance prev = activeSoundVoices.get(voiceId);
+            if (prev instanceof ModLoopingSound mls && !mls.isStopped() && sm.isActive(mls)) {
+                mls.update(volume, pitch, x, y, z);
+                return;
+            }
+            if (!loop) {
+                runtime.diagnostics().warn("CMD_SOUND_NO_VOICE", "CMD_SOUND update for inactive voiceId=" + voiceId);
+                return;
+            }
+        }
+        SoundEvent event = resolveSoundByHash(soundHash);
+        if (event == null) {
+            runtime.diagnostics().warn(
+                "CMD_SOUND_UNKNOWN",
+                "CMD_SOUND unknown soundHash=0x" + Long.toHexString(soundHash)
+            );
+            return;
+        }
+        if (voiceId != 0L) {
+            SoundInstance prev = activeSoundVoices.remove(voiceId);
+            if (prev instanceof ModLoopingSound mls) {
+                mls.requestStop();
+            }
+            if (prev != null) {
+                sm.stop(prev);
+            }
+        }
+        boolean ui2d = (flags & HostAbi.SOUND_UI_2D) != 0;
+        SoundSource source = ui2d ? SoundSource.UI : SoundSource.BLOCKS;
+        SoundInstance.Attenuation atten = ui2d ? SoundInstance.Attenuation.NONE : SoundInstance.Attenuation.LINEAR;
+        SoundInstance inst;
+        if (loop) {
+            inst = new ModLoopingSound(event, source, volume, pitch, ui2d, atten, x, y, z);
+        } else {
+            inst = new SimpleSoundInstance(
+                event.location(),
+                source,
+                volume,
+                pitch,
+                SoundInstance.createUnseededRandom(),
+                false,
+                0,
+                atten,
+                ui2d ? 0.0d : x,
+                ui2d ? 0.0d : y,
+                ui2d ? 0.0d : z,
+                ui2d
+            );
+        }
+        sm.play(inst);
+        if (voiceId != 0L) {
+            activeSoundVoices.put(voiceId, inst);
+        }
+    }
+
+    private ParticleType<?> resolveParticleByHash32(int partId) {
+        int size = BuiltInRegistries.PARTICLE_TYPE.size();
+        if (particleByHash32 == null || particleIndexRegistrySize != size) {
+            HashMap<Integer, ParticleType<?>> built = new HashMap<>(Math.max(64, size * 2));
+            for (ParticleType<?> type : BuiltInRegistries.PARTICLE_TYPE) {
+                Identifier key = BuiltInRegistries.PARTICLE_TYPE.getKey(type);
+                if (key != null) {
+                    built.putIfAbsent((int) Xxh64.hash(key.toString()), type);
+                }
+            }
+            this.particleByHash32 = built;
+            this.particleIndexRegistrySize = size;
+        }
+        return particleByHash32.get(partId);
+    }
+
+    private static ParticleOptions toParticleOptions(ParticleType<?> type, int rgba) {
+        if (type instanceof SimpleParticleType simple) {
+            return simple;
+        }
+        int rgb = (rgba >>> 8) & 0x00FF_FFFF;
+        int argb = ((rgba & 0xFF) << 24) | rgb;
+        if (type == ParticleTypes.DUST) {
+            return new DustParticleOptions(rgb, 1.0f);
+        }
+        if (type == ParticleTypes.ENTITY_EFFECT) {
+            return ColorParticleOption.create(ParticleTypes.ENTITY_EFFECT, argb);
+        }
+        if (type == ParticleTypes.TINTED_LEAVES) {
+            return ColorParticleOption.create(ParticleTypes.TINTED_LEAVES, argb);
+        }
+        if (type == ParticleTypes.FLASH) {
+            return ColorParticleOption.create(ParticleTypes.FLASH, argb);
+        }
+        return null;
+    }
+
+    private void handleParticleBatchCommand(int flags, byte[] payload, int offset, int length) {
+        if (payload == null || length < CMD_PARTICLE_BATCH_HEADER_BYTES
+            || offset < 0 || offset > payload.length - length) {
+            runtime.diagnostics().warn("CMD_PARTICLE_BAD_LEN", "Dropped malformed CMD_PARTICLE_BATCH len=" + length);
+            return;
+        }
+        int partId = le32(payload, offset);
+        long countLong = Integer.toUnsignedLong(le32(payload, offset + 4));
+        if (countLong == 0L) {
+            return;
+        }
+        int rem = length - CMD_PARTICLE_BATCH_HEADER_BYTES;
+        // runtime/world.blood spawn_particle emits a single 16-byte (x,y,z,rgba) entry with count >= 1;
+        // abi_schema.blood also permits 8 + count * 16 bytes for explicit per-particle positions.
+        boolean singleRepeated = (rem == CMD_PARTICLE_BATCH_ENTRY_BYTES && countLong > 1L);
+        if (!singleRepeated && (countLong > rem / CMD_PARTICLE_BATCH_ENTRY_BYTES
+            || countLong * CMD_PARTICLE_BATCH_ENTRY_BYTES != rem)) {
+            runtime.diagnostics().warn(
+                "CMD_PARTICLE_BAD_LEN",
+                "CMD_PARTICLE_BATCH length mismatch: count=" + countLong + " len=" + length
+            );
+            return;
+        }
+        Minecraft mc = this.client;
+        ClientLevel lvl = mc != null ? mc.level : null;
+        if (lvl == null) {
+            return;
+        }
+        int targetDim = (short) flags;
+        if ((short) dimensionId(lvl) != targetDim) {
+            return;
+        }
+        ParticleType<?> type = resolveParticleByHash32(partId);
+        if (type == null) {
+            runtime.diagnostics().warn(
+                "CMD_PARTICLE_UNKNOWN",
+                "CMD_PARTICLE_BATCH unknown partId=0x" + Integer.toHexString(partId)
+            );
+            return;
+        }
+        int count = (int) Math.min(countLong, MAX_PARTICLES_PER_BATCH);
+        if (singleRepeated) {
+            int base = offset + CMD_PARTICLE_BATCH_HEADER_BYTES;
+            float x = Float.intBitsToFloat(le32(payload, base));
+            float y = Float.intBitsToFloat(le32(payload, base + 4));
+            float z = Float.intBitsToFloat(le32(payload, base + 8));
+            int rgba = le32(payload, base + 12);
+            if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
+                return;
+            }
+            ParticleOptions opts = toParticleOptions(type, rgba);
+            if (opts == null) {
+                runtime.diagnostics().warn(
+                    "CMD_PARTICLE_UNSUPPORTED",
+                    "CMD_PARTICLE_BATCH particle type requires extra parameters: " + BuiltInRegistries.PARTICLE_TYPE.getKey(type)
+                );
+                return;
+            }
+            for (int i = 0; i < count; i++) {
+                lvl.addParticle(opts, x, y, z, 0.0d, 0.0d, 0.0d);
+            }
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            int base = offset + CMD_PARTICLE_BATCH_HEADER_BYTES + i * CMD_PARTICLE_BATCH_ENTRY_BYTES;
+            float x = Float.intBitsToFloat(le32(payload, base));
+            float y = Float.intBitsToFloat(le32(payload, base + 4));
+            float z = Float.intBitsToFloat(le32(payload, base + 8));
+            int rgba = le32(payload, base + 12);
+            if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
+                continue;
+            }
+            ParticleOptions opts = toParticleOptions(type, rgba);
+            if (opts == null) {
+                runtime.diagnostics().warn(
+                    "CMD_PARTICLE_UNSUPPORTED",
+                    "CMD_PARTICLE_BATCH particle type requires extra parameters: " + BuiltInRegistries.PARTICLE_TYPE.getKey(type)
+                );
+                return;
+            }
+            lvl.addParticle(opts, x, y, z, 0.0d, 0.0d, 0.0d);
+        }
+    }
+
+    /** Handles {@code CMD_CLIPBOARD} sub-ops not already delivered by {@link ClientText} ({@code op == 2} TypeText). */
+    private void handleClipboardTypeTextCommand(byte[] payload, int offset, int length) {
+        if (payload == null || length < CMD_CLIPBOARD_HEADER_BYTES
+            || offset < 0 || offset > payload.length - length) {
+            runtime.diagnostics().warn("CMD_CLIPBOARD_BAD", "Dropped malformed CMD_CLIPBOARD len=" + length);
+            return;
+        }
+        int op = payload[offset] & 0xFF;
+        if (op != CLIPBOARD_OP_TYPE_TEXT) {
+            runtime.diagnostics().warn("CMD_CLIPBOARD_BAD_OP", "CMD_CLIPBOARD unsupported op=" + op);
+            return;
+        }
+        Minecraft mc = this.client;
+        Screen screen = (mc != null && mc.gui != null) ? mc.gui.screen() : null;
+        if (screen == null) {
+            return;
+        }
+        String text = new String(payload, offset + CMD_CLIPBOARD_HEADER_BYTES, length - CMD_CLIPBOARD_HEADER_BYTES, StandardCharsets.UTF_8);
+        int i = 0;
+        while (i < text.length()) {
+            int cp = text.codePointAt(i);
+            screen.charTyped(new CharacterEvent(cp));
+            i += Character.charCount(cp);
+        }
+    }
+
     /** Maps a {@link Level}'s dimension key to Marrow's compact integer dimension ID. */
     public static int dimensionId(Level level) {
         if (level == null) {
@@ -1173,7 +2073,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public MarrowItem registerItem(int defId, String id, Item.Properties props) {
         ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, Identifier.parse(id));
         MarrowItem item = new MarrowItem(defId, props.setId(key), runtime);
-        return Registry.register(BuiltInRegistries.ITEM, key, item);
+        MarrowItem reg = Registry.register(BuiltInRegistries.ITEM, key, item);
+        registeredItemsByDefId.put(defId, reg);
+        return reg;
     }
 
     /** Registers a typed {@link MarrowBlockItem} paired with an already-registered {@link Block}. */
@@ -1182,6 +2084,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         MarrowBlockItem item = new MarrowBlockItem(defId, block, props.setId(key).useBlockDescriptionPrefix());
         MarrowBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, item);
         reg.registerBlocks(Item.BY_BLOCK, reg);
+        registeredItemsByDefId.put(defId, reg);
         return reg;
     }
 
@@ -1269,6 +2172,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 continue;
             }
             if (BuiltInRegistries.ITEM.containsKey(parsed)) {
+                registeredItemsByDefId.put(it.defId, BuiltInRegistries.ITEM.getValue(parsed));
                 continue;
             }
             Item.Properties props = new Item.Properties();
@@ -1296,6 +2200,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     new net.minecraft.world.item.DoubleHighBlockItem(paired, props.setId(key).useBlockDescriptionPrefix());
                 net.minecraft.world.item.DoubleHighBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, doorItem);
                 reg.registerBlocks(Item.BY_BLOCK, reg);
+                registeredItemsByDefId.put(it.defId, reg);
             } else if (paired != null) {
                 registerBlockItem(it.defId, it.id, paired, props);
             } else {

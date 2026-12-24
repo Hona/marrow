@@ -49,6 +49,7 @@ public final class HostCoreRuntimeTest {
         try {
             testServerTickUpdatesWallTimeAndRespectsStepMode(tmp);
             testIssues20And21S2cPollVanillaEffectsAndWarnOnce(tmp);
+            testIssues151And152BlockStateResolverAndCommandNames();
             testTrackV4TerrainHelpersAndFogEncoding(tmp);
             testOnWorldSaveSyncsWorldDirConfig(tmp);
             testClotSlotLimit256AndOrderIndependentPackHash(tmp);
@@ -930,14 +931,17 @@ public final class HostCoreRuntimeTest {
                     check(e.severity() == HostDiagRing.Severity.WARN, "i21: CMD_SERVER_UNHANDLED severity WARN");
                     checkEq(0L, e.suppressed(), "i21: CMD_SERVER_UNHANDLED logged once per opcode without repeat");
                     if (e.message().contains("opcode=" + HostAbi.CMD_CHAT)) {
+                        check(e.message().contains("CMD_CHAT"), "i152: server unhandled includes CMD_CHAT name");
                         srvChatWarn++;
                     } else if (e.message().contains("opcode=" + HostAbi.CMD_EXEC)) {
+                        check(e.message().contains("CMD_EXEC"), "i152: server unhandled includes CMD_EXEC name");
                         srvExecWarn++;
                     }
                 } else if ("CMD_CLIENT_UNHANDLED".equals(e.code())) {
                     check(e.severity() == HostDiagRing.Severity.WARN, "i21: CMD_CLIENT_UNHANDLED severity WARN");
                     checkEq(0L, e.suppressed(), "i21: CMD_CLIENT_UNHANDLED logged once per opcode without repeat");
                     if (e.message().contains("opcode=" + HostAbi.CMD_CHAT)) {
+                        check(e.message().contains("CMD_CHAT"), "i152: client unhandled includes CMD_CHAT name");
                         cliChatWarn++;
                     }
                 }
@@ -948,6 +952,73 @@ public final class HostCoreRuntimeTest {
         } finally {
             rt.shutdown();
         }
+    }
+
+    private static void testIssues151And152BlockStateResolverAndCommandNames() {
+        // Every known opcode in 1..CMD_INPUT_WRITE and CMD_WRAP maps to a distinct CMD_* name.
+        for (int op = HostAbi.CMD_SET_BLOCK; op <= HostAbi.CMD_INPUT_WRITE; op++) {
+            String name = HostCoreRuntime.commandName(op);
+            check(name.startsWith("CMD_") && !"CMD_UNKNOWN".equals(name), "i152: commandName(" + op + ")=" + name);
+        }
+        check("CMD_BLOCK_BATCH".equals(HostCoreRuntime.commandName(HostAbi.CMD_BLOCK_BATCH)), "i152: CMD_BLOCK_BATCH");
+        check("CMD_DROP_ITEMS".equals(HostCoreRuntime.commandName(HostAbi.CMD_DROP_ITEMS)), "i152: CMD_DROP_ITEMS");
+        check("CMD_DROP_ITEM".equals(HostCoreRuntime.commandName(HostAbi.CMD_DROP_ITEM)), "i152: CMD_DROP_ITEM");
+        check("CMD_STORAGE_TRANSFER".equals(HostCoreRuntime.commandName(HostAbi.CMD_STORAGE_TRANSFER)), "i152: CMD_STORAGE_TRANSFER");
+        check("CMD_SOUND".equals(HostCoreRuntime.commandName(HostAbi.CMD_SOUND)), "i152: CMD_SOUND");
+        check("CMD_PARTICLE_BATCH".equals(HostCoreRuntime.commandName(HostAbi.CMD_PARTICLE_BATCH)), "i152: CMD_PARTICLE_BATCH");
+        check("CMD_CLIPBOARD".equals(HostCoreRuntime.commandName(HostAbi.CMD_CLIPBOARD)), "i152: CMD_CLIPBOARD");
+        check("CMD_WRAP".equals(HostCoreRuntime.commandName(HostAbi.CMD_WRAP)), "i152: CMD_WRAP");
+        check("CMD_UNKNOWN".equals(HostCoreRuntime.commandName(0)), "i152: opcode 0 unknown");
+        check("CMD_UNKNOWN".equals(HostCoreRuntime.commandName(999)), "i152: opcode 999 unknown");
+
+        // Block state resolver: valid vanilla (including 0 = air) and valid mod-tagged IDs succeed;
+        // negative, out-of-range, unmapped-hole, and unregistered mod defIdx fail loud with null.
+        String[] vanilla = new String[] { "minecraft:air", "minecraft:stone", null, "minecraft:dirt" };
+        Map<Integer, String> modBlocks = new LinkedHashMap<Integer, String>();
+        modBlocks.put(0, "demo:machine");
+        modBlocks.put(7, "demo:cable");
+        HostDiagRing diag = new HostDiagRing(64, 0L);
+
+        check("minecraft:air".equals(HostCoreRuntime.resolveBlockState(
+            0, modBlocks::get, vanilla.length, i -> vanilla[i], diag, "test")), "i151: stateId 0 resolves to air");
+        check("minecraft:stone".equals(HostCoreRuntime.resolveBlockState(
+            1, modBlocks::get, vanilla.length, i -> vanilla[i], diag, "test")), "i151: stateId 1 resolves to stone");
+        check("demo:machine".equals(HostCoreRuntime.resolveBlockState(
+            HostCoreRuntime.MOD_BLOCK_STATE_BIT | 0, modBlocks::get, vanilla.length, i -> vanilla[i], diag, "test")),
+            "i151: mod_block_state(0) resolves to demo:machine");
+        check("demo:cable".equals(HostCoreRuntime.resolveBlockState(
+            HostCoreRuntime.MOD_BLOCK_STATE_BIT | 7, modBlocks::get, vanilla.length, i -> vanilla[i], diag, "test")),
+            "i151: mod_block_state(7) resolves to demo:cable");
+        checkEq(0, diag.size(), "i151: valid lookups emit no diagnostics");
+
+        int[] invalid = new int[] {
+            -1,
+            Integer.MIN_VALUE,
+            0xC000_0000, // bit 31 + MOD_BLOCK_STATE_BIT must NOT decode as defIdx 0
+            HostCoreRuntime.MOD_BLOCK_STATE_BIT | 1, // unregistered mod defIdx
+            HostCoreRuntime.MOD_BLOCK_STATE_BIT | HostCoreRuntime.MOD_BLOCK_STATE_MASK,
+            2, // null hole inside registry bounds
+            vanilla.length, // exact upper bound
+            0x3FFF_FFFF, // max untagged
+        };
+        for (int bad : invalid) {
+            String got = HostCoreRuntime.resolveBlockState(
+                bad, modBlocks::get, vanilla.length, i -> vanilla[i], diag, "CMD_SET_BLOCK");
+            check(got == null, "i151: invalid stateId=0x" + Integer.toHexString(bad) + " must return null, got " + got);
+        }
+        int errCount = 0;
+        for (HostDiagRing.Entry e : diag.snapshot()) {
+            if ("CMD_BLOCK_STATE_UNKNOWN".equals(e.code()) && e.severity() == HostDiagRing.Severity.ERROR) {
+                errCount++;
+            }
+        }
+        checkEq(invalid.length, errCount, "i151: every invalid stateId logs CMD_BLOCK_STATE_UNKNOWN ERROR");
+
+        // foldResourceId28 stays in 1..0x0FFFFFFF and never returns 0.
+        checkEq(1, HostCoreRuntime.foldResourceId28(0L), "i152: foldResourceId28(0) == 1");
+        checkEq(1, HostCoreRuntime.foldResourceId28(0x0000_0000_1000_0001L), "i152: cancelling fold == 1");
+        int folded = HostCoreRuntime.foldResourceId28(Xxh64.hash("minecraft:iron_ingot"));
+        check(folded > 0 && (folded & ~0x0FFF_FFFF) == 0, "i152: folded iron_ingot fits non-zero 28 bits");
     }
 
     private static void testOnWorldSaveSyncsWorldDirConfig(Path tmp) throws Exception {

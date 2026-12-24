@@ -267,6 +267,85 @@ public final class HostCoreRuntime {
     /** Low 30-bit mask extracting the 0-based {@code MCNT} block definition index when {@link #MOD_BLOCK_STATE_BIT} is set. */
     public static final int MOD_BLOCK_STATE_MASK = 0x3FFFFFFF;
 
+    /** Fixed header byte length of {@link HostAbi#CMD_STORAGE_TRANSFER} payloads (40 bytes). */
+    public static final int CMD_STORAGE_TRANSFER_HEADER_BYTES = 40;
+
+    /** {@link HostAbi#CMD_STORAGE_TRANSFER} mode flag requesting dry-run simulation with zero mutations. */
+    public static final int STORAGE_FLAG_SIMULATE = 1 << 0;
+
+    /** {@link HostAbi#CMD_STORAGE_TRANSFER} mode flag requiring strict {@code (itemId, metaId)} matching. */
+    public static final int STORAGE_FLAG_EXACT_META = 1 << 1;
+
+    /**
+     * Resolves a wire {@code stateId} (from {@code CMD_SET_BLOCK} or {@code CMD_BLOCK_BATCH})
+     * without ever silently falling back to air on an unknown or out-of-range ID.
+     *
+     * <p>Negative values (bit 31 set) are always rejected, even when {@link #MOD_BLOCK_STATE_BIT}
+     * is also set. When {@link #MOD_BLOCK_STATE_BIT} is set, {@code stateId & MOD_BLOCK_STATE_MASK}
+     * is looked up via {@code modBlockLookup}. Otherwise {@code stateId} must satisfy
+     * {@code 0 <= stateId < vanillaStateCount} and {@code vanillaStateLookup} must return a
+     * non-null state. On failure, records an {@code ERROR} diagnostic on {@code diag} (when
+     * non-null) and returns {@code null} so callers never overwrite blocks with air.
+     */
+    public static <S> S resolveBlockState(
+        int stateId,
+        java.util.function.IntFunction<S> modBlockLookup,
+        int vanillaStateCount,
+        java.util.function.IntFunction<S> vanillaStateLookup,
+        HostDiagRing diag,
+        String context
+    ) {
+        String ctx = (context == null || context.isEmpty()) ? "block state" : context;
+        if (stateId < 0) {
+            if (diag != null) {
+                diag.error(
+                    "CMD_BLOCK_STATE_UNKNOWN",
+                    ctx + " rejected negative stateId=0x" + Integer.toHexString(stateId) + " (refusing to place air)"
+                );
+            }
+            return null;
+        }
+        if ((stateId & MOD_BLOCK_STATE_BIT) != 0) {
+            int defIdx = stateId & MOD_BLOCK_STATE_MASK;
+            S state = modBlockLookup != null ? modBlockLookup.apply(defIdx) : null;
+            if (state == null && diag != null) {
+                diag.error(
+                    "CMD_BLOCK_STATE_UNKNOWN",
+                    ctx + " rejected unregistered mod block defIdx=" + defIdx
+                        + " (stateId=0x" + Integer.toHexString(stateId) + "; refusing to place air)"
+                );
+            }
+            return state;
+        }
+        if (stateId >= vanillaStateCount) {
+            if (diag != null) {
+                diag.error(
+                    "CMD_BLOCK_STATE_UNKNOWN",
+                    ctx + " rejected out-of-range stateId=" + stateId
+                        + " (registrySize=" + vanillaStateCount + "; refusing to place air)"
+                );
+            }
+            return null;
+        }
+        S state = vanillaStateLookup != null ? vanillaStateLookup.apply(stateId) : null;
+        if (state == null && diag != null) {
+            diag.error(
+                "CMD_BLOCK_STATE_UNKNOWN",
+                ctx + " rejected unmapped stateId=" + stateId + " (refusing to place air)"
+            );
+        }
+        return state;
+    }
+
+    /**
+     * Folds a 64-bit {@code XXH64("ns:path", 0)} item hash into a non-zero 28-bit
+     * {@code resource.ResourceKey} identifier.
+     */
+    public static int foldResourceId28(long idHash) {
+        int raw = (int) ((idHash ^ (idHash >>> 28)) & 0x0FFF_FFFFL);
+        return raw == 0 ? 1 : raw;
+    }
+
     /** {@code .clot} section index for tagged binary registry subtables. */
     public static final int SECT_BIN_TABLES = 5;
 
@@ -4295,7 +4374,10 @@ public final class HostCoreRuntime {
         ServerCommandListener listener = serverCommandListener;
         if (listener == null || !listener.onServerCommand(opcode, flags, buf, payloadOff, payloadLen)) {
             if (markUnhandledOpcodeWarned(true, opcode)) {
-                diagRing.warn("CMD_SERVER_UNHANDLED", "Unhandled server command opcode=" + opcode);
+                diagRing.warn(
+                    "CMD_SERVER_UNHANDLED",
+                    "Unhandled server command " + commandName(opcode) + " (opcode=" + opcode + ")"
+                );
             }
         }
     }
@@ -4513,7 +4595,10 @@ public final class HostCoreRuntime {
                         ClientCommandListener listener = clientCommandListener;
                         if (listener == null || !listener.onClientCommand(opcode, flags, buf, payloadOff, payloadLen)) {
                             if (markUnhandledOpcodeWarned(false, opcode)) {
-                                diagRing.warn("CMD_CLIENT_UNHANDLED", "Unhandled client command opcode=" + opcode);
+                                diagRing.warn(
+                                    "CMD_CLIENT_UNHANDLED",
+                                    "Unhandled client command " + commandName(opcode) + " (opcode=" + opcode + ")"
+                                );
                             }
                         }
                     } else {
@@ -5065,6 +5150,54 @@ public final class HostCoreRuntime {
 
     private static boolean isKnownCommandOpcode(int opcode) {
         return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_INPUT_WRITE;
+    }
+
+    /** Returns the canonical {@code CMD_*} name for a {@link HostAbi} command opcode, or {@code "CMD_UNKNOWN"}. */
+    public static String commandName(int opcode) {
+        return switch (opcode) {
+            case HostAbi.CMD_SET_BLOCK -> "CMD_SET_BLOCK";
+            case HostAbi.CMD_CHAT -> "CMD_CHAT";
+            case HostAbi.CMD_SOUND -> "CMD_SOUND";
+            case HostAbi.CMD_TELEPORT -> "CMD_TELEPORT";
+            case HostAbi.CMD_EXEC -> "CMD_EXEC";
+            case HostAbi.CMD_CURSOR -> "CMD_CURSOR";
+            case HostAbi.CMD_NET_SEND -> "CMD_NET_SEND";
+            case HostAbi.CMD_BLOCK_BATCH -> "CMD_BLOCK_BATCH";
+            case HostAbi.CMD_INVENTORY_DELTA -> "CMD_INVENTORY_DELTA";
+            case HostAbi.CMD_DROP_ITEMS -> "CMD_DROP_ITEMS";
+            case HostAbi.CMD_OPEN_SCREEN -> "CMD_OPEN_SCREEN";
+            case HostAbi.CMD_PARTICLE_BATCH -> "CMD_PARTICLE_BATCH";
+            case HostAbi.CMD_DIRTY_CHUNK -> "CMD_DIRTY_CHUNK";
+            case HostAbi.CMD_BAKE_ICON -> "CMD_BAKE_ICON";
+            case HostAbi.CMD_CLIPBOARD -> "CMD_CLIPBOARD";
+            case HostAbi.CMD_ENTITY_SPAWN -> "CMD_ENTITY_SPAWN";
+            case HostAbi.CMD_ENTITY_DESPAWN -> "CMD_ENTITY_DESPAWN";
+            case HostAbi.CMD_ENTITY_SYNC -> "CMD_ENTITY_SYNC";
+            case HostAbi.CMD_APPLY_DAMAGE -> "CMD_APPLY_DAMAGE";
+            case HostAbi.CMD_EFFECT_SYNC -> "CMD_EFFECT_SYNC";
+            case HostAbi.CMD_STACK_MUTATE -> "CMD_STACK_MUTATE";
+            case HostAbi.CMD_GRANT_ADVANCEMENT -> "CMD_GRANT_ADVANCEMENT";
+            case HostAbi.CMD_ADD_STAT -> "CMD_ADD_STAT";
+            case HostAbi.CMD_STORAGE_TRANSFER -> "CMD_STORAGE_TRANSFER";
+            case HostAbi.CMD_SELECT_HOTBAR -> "CMD_SELECT_HOTBAR";
+            case HostAbi.CMD_SET_PLAYER_SLOT -> "CMD_SET_PLAYER_SLOT";
+            case HostAbi.CMD_SET_CARRIED -> "CMD_SET_CARRIED";
+            case HostAbi.CMD_CONSUME_HELD -> "CMD_CONSUME_HELD";
+            case HostAbi.CMD_DROP_ITEM -> "CMD_DROP_ITEM";
+            case HostAbi.CMD_SPAWN_WORLD_ITEM -> "CMD_SPAWN_WORLD_ITEM";
+            case HostAbi.CMD_MARK_SECTION_DIRTY -> "CMD_MARK_SECTION_DIRTY";
+            case HostAbi.CMD_PLAY_SOUND_OGG -> "CMD_PLAY_SOUND_OGG";
+            case HostAbi.CMD_WORLD_MIRROR_SYNC -> "CMD_WORLD_MIRROR_SYNC";
+            case HostAbi.CMD_COMPONENT_INTERN -> "CMD_COMPONENT_INTERN";
+            case HostAbi.CMD_PORT_MIRROR_SYNC -> "CMD_PORT_MIRROR_SYNC";
+            case HostAbi.CMD_SYNTH_MOUSE -> "CMD_SYNTH_MOUSE";
+            case HostAbi.CMD_CHUNK_FORCE -> "CMD_CHUNK_FORCE";
+            case HostAbi.CMD_MRHI_SUBMIT -> "CMD_MRHI_SUBMIT";
+            case HostAbi.CMD_MRHI_RESOURCE -> "CMD_MRHI_RESOURCE";
+            case HostAbi.CMD_INPUT_WRITE -> "CMD_INPUT_WRITE";
+            case HostAbi.CMD_WRAP -> "CMD_WRAP";
+            default -> "CMD_UNKNOWN";
+        };
     }
 
     /** Encodes one 8-byte {@code CmdHeader} followed by its raw payload bytes for {@link DualSpscRing}. */
