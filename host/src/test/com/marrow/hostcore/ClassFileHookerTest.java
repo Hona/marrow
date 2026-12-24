@@ -4,10 +4,13 @@ import com.marrow.hostcore.ClassFileHooker.Arg;
 import com.marrow.hostcore.ClassFileHooker.FieldSpec;
 import com.marrow.hostcore.ClassFileHooker.Hook;
 import com.marrow.hostcore.ClassFileHooker.InvokeMatch;
+import com.marrow.hostcore.ClassFileHooker.MethodSpec;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassHierarchyResolver;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDescs;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -80,6 +83,25 @@ public final class ClassFileHookerTest {
             case 4 -> Float.NaN;
             default -> amount;
         };
+    }
+
+    public interface InjectedProbe {
+        String marrow$readSecret();
+        void marrow$setCounter(int value);
+        int marrow$getCounter();
+    }
+
+    public interface ExistingMarker {
+        String marker();
+    }
+
+    public static final class MarkedSample implements ExistingMarker {
+        private int counter = 7;
+        public MarkedSample() {}
+        @Override
+        public String marker() {
+            return "ok:" + counter;
+        }
     }
 
     public static final class Sample {
@@ -325,6 +347,96 @@ public final class ClassFileHookerTest {
         checkEq(-99.0f, lastDmgF.getFloat(inst3), "float filter negative skips body");
         checkEq(Boolean.FALSE, hurtM.invoke(inst3, 4, 4.0f), "float filter NaN vetoes");
         checkEq(-99.0f, lastDmgF.getFloat(inst3), "float filter NaN skips body");
+
+        // 7. Interface + method injection (0 prior interfaces and existing interface) + idempotency.
+        String probeInternal = InjectedProbe.class.getName().replace('.', '/');
+        ClassDesc cdSample = ClassDesc.ofInternalName(sampleOwner);
+        List<MethodSpec> sampleMethods = List.of(
+            new MethodSpec(ClassFile.ACC_PUBLIC | ClassFile.ACC_SYNTHETIC,
+                "marrow$readSecret", "()Ljava/lang/String;", cb -> {
+                    cb.aload(0);
+                    cb.getfield(cdSample, "secret", ConstantDescs.CD_String);
+                    cb.areturn();
+                }),
+            new MethodSpec(ClassFile.ACC_PUBLIC | ClassFile.ACC_SYNTHETIC,
+                "marrow$setCounter", "(I)V", cb -> {
+                    cb.aload(0);
+                    cb.iload(1);
+                    cb.putfield(cdSample, "marrow$cnt", ConstantDescs.CD_int);
+                    cb.return_();
+                }),
+            new MethodSpec(ClassFile.ACC_PUBLIC | ClassFile.ACC_SYNTHETIC,
+                "marrow$getCounter", "()I", cb -> {
+                    cb.aload(0);
+                    cb.getfield(cdSample, "marrow$cnt", ConstantDescs.CD_int);
+                    cb.ireturn();
+                })
+        );
+        byte[] patched4 = ClassFileHooker.apply(
+            raw, List.of(),
+            List.of(new FieldSpec(ClassFile.ACC_PRIVATE, "marrow$cnt", "I")),
+            List.of(probeInternal),
+            sampleMethods,
+            resolver
+        );
+        check(patched4 != null, "interface/method injection produces bytes");
+        List<VerifyError> errs4 = ClassFileHooker.verify(patched4, resolver);
+        check(errs4.isEmpty(), "ClassFile.verify clean for injected interface/methods: " + errs4);
+        check(ClassFileHooker.apply(
+            patched4, List.of(),
+            List.of(new FieldSpec(ClassFile.ACC_PRIVATE, "marrow$cnt", "I")),
+            List.of(probeInternal),
+            sampleMethods,
+            resolver
+        ) == null, "interface/method/field injection is idempotent");
+        Class<?> cls4 = new DefiningLoader(ClassFileHookerTest.class.getClassLoader())
+            .define(Sample.class.getName(), patched4);
+        InjectedProbe probe = (InjectedProbe) cls4.getDeclaredConstructor().newInstance();
+        checkEq("s42", probe.marrow$readSecret(), "injected interface reads private field");
+        checkEq(0, probe.marrow$getCounter(), "injected field starts at 0");
+        probe.marrow$setCounter(123);
+        checkEq(123, probe.marrow$getCounter(), "injected interface mutates injected field");
+
+        byte[] markedRaw = readClassBytes(MarkedSample.class);
+        String markedOwner = MarkedSample.class.getName().replace('.', '/');
+        ClassDesc cdMarked = ClassDesc.ofInternalName(markedOwner);
+        byte[] markedPatched = ClassFileHooker.apply(
+            markedRaw, List.of(), List.of(),
+            List.of(probeInternal, ExistingMarker.class.getName().replace('.', '/')),
+            List.of(
+                new MethodSpec(ClassFile.ACC_PUBLIC | ClassFile.ACC_SYNTHETIC,
+                    "marrow$readSecret", "()Ljava/lang/String;", cb -> {
+                        cb.loadConstant("marked");
+                        cb.areturn();
+                    }),
+                new MethodSpec(ClassFile.ACC_PUBLIC | ClassFile.ACC_SYNTHETIC,
+                    "marrow$setCounter", "(I)V", cb -> {
+                        cb.aload(0);
+                        cb.iload(1);
+                        cb.putfield(cdMarked, "counter", ConstantDescs.CD_int);
+                        cb.return_();
+                    }),
+                new MethodSpec(ClassFile.ACC_PUBLIC | ClassFile.ACC_SYNTHETIC,
+                    "marrow$getCounter", "()I", cb -> {
+                        cb.aload(0);
+                        cb.getfield(cdMarked, "counter", ConstantDescs.CD_int);
+                        cb.ireturn();
+                    })
+            ),
+            resolver
+        );
+        check(markedPatched != null, "marked class patched");
+        check(ClassFileHooker.verify(markedPatched, resolver).isEmpty(), "marked class verifies cleanly");
+        Class<?> markedCls = new DefiningLoader(ClassFileHookerTest.class.getClassLoader())
+            .define(MarkedSample.class.getName(), markedPatched);
+        Class<?>[] ifaces = markedCls.getInterfaces();
+        check(ifaces.length == 2 && ifaces[0] == ExistingMarker.class && ifaces[1] == InjectedProbe.class,
+            "existing interface order preserved and duplicate skipped");
+        Object markedInst = markedCls.getDeclaredConstructor().newInstance();
+        checkEq("ok:7", ((ExistingMarker) markedInst).marker(), "existing interface still works");
+        ((InjectedProbe) markedInst).marrow$setCounter(42);
+        checkEq("ok:42", ((ExistingMarker) markedInst).marker(), "injected method updates private field");
+        checkEq(42, ((InjectedProbe) markedInst).marrow$getCounter(), "injected getter reads updated field");
 
         System.out.println("[ClassFileHookerTest] PASS (" + checks + " checks)");
     }

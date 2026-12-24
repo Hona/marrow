@@ -5381,12 +5381,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 36, "expected 36 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 71,
-            "expected 71 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 72,
-            "expected 72 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 73, "expected 73 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 41, "expected 41 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 76,
+            "expected 76 base client target classes when agent=false, got "
+                + Mc264Hooks.targetClasses(false, false, false).size());
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 77,
+            "expected 77 client target classes when agent=true, headless=false, got "
+                + Mc264Hooks.targetClasses(false, true, false).size());
+        check(clientTargets.size() == 78, "expected 78 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, false),
             "client targets ParticleResources");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, true),
@@ -5397,6 +5399,16 @@ public final class Mc264HooksTest {
             "dedicated server skips AbstractContainerScreen");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_OPTIONS, false), "client targets Options");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_OPTIONS, true), "dedicated server skips Options");
+        for (String swapCls : List.of(
+            Mc264Hooks.CLS_MAPPED_REGISTRY,
+            Mc264Hooks.CLS_ID_MAPPER,
+            Mc264Hooks.CLS_DATA_COMPONENT_INITIALIZERS,
+            Mc264Hooks.CLS_STAT_TYPE,
+            Mc264Hooks.CLS_CREATIVE_MODE_TABS
+        )) {
+            check(Mc264Hooks.isTargetClass(swapCls, true), "server targets " + swapCls);
+            check(Mc264Hooks.isTargetClass(swapCls, false, false, false), "base client targets " + swapCls);
+        }
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOG_RENDERER, false), "client targets FogRenderer");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOG_RENDERER, true), "dedicated server skips FogRenderer");
         for (String cls : List.of(
@@ -6038,9 +6050,10 @@ public final class Mc264HooksTest {
                                 && !inv.contains(Mc264Hooks.CLS_STRUCTURE_TEMPLATE_POOL + ".getShuffledTemplates"),
                             "patched 26.4.1 JigsawPlacement$Placer.tryPlacingChildren redirects getShuffledTemplates");
                     } else if (Mc264Hooks.CLS_PARTICLE_RESOURCES.equals(internal)) {
-                        check(methodInvokes(patched, "bootstrap", "(Lnet/minecraft/core/WritableRegistry;)V")
-                                .contains(Mc264Hooks.PARTICLES + ".onRegisterParticleProviders"),
-                            "patched 26.4.1 ParticleResources.bootstrap calls onRegisterParticleProviders");
+                        Set<String> prInv = methodInvokes(patched, "bootstrap", "(Lnet/minecraft/core/WritableRegistry;)V");
+                        check(prInv.contains(Mc264Hooks.CLIENT_REGISTRY_SWAP + ".captureVanillaParticleProvidersOnce")
+                                && prInv.contains(Mc264Hooks.PARTICLES + ".onRegisterParticleProviders"),
+                            "patched 26.4.1 ParticleResources.bootstrap snapshots vanilla and calls onRegisterParticleProviders");
                     } else if (Mc264Hooks.CLS_LIVING_ENTITY.equals(internal)) {
                         check(methodInvokes(patched, "hurtServer",
                                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z")
@@ -6222,6 +6235,82 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "removed", "()V")
                                 .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".onRemoved"),
                             "patched 26.4.1 CreativeModeInventoryScreen.removed calls onRemoved");
+                        Set<String> resetInv = methodInvokes(patched, "marrow$resetStaticState", "()V");
+                        check(resetInv.contains(Mc264Hooks.CLS_CREATIVE_MODE_TABS + ".getDefaultTab")
+                                && resetInv.contains("net/minecraft/world/SimpleContainer.clearContent"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.marrow$resetStaticState resets tab + CONTAINER");
+                        check(methodInvokes(patched, "<clinit>", "()V")
+                                .contains(Mc264Hooks.CREATIVE_RESET + ".registerScreenResetter"),
+                            "patched 26.4.1 CreativeModeInventoryScreen.<clinit> registers screen resetter");
+                        check(Mc264Hooks.patchCreativeModeInventoryScreen(patched, resolver) == null,
+                            "CreativeModeInventoryScreen static resetter patch is idempotent");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips CreativeModeInventoryScreen");
+                    } else if (Mc264Hooks.CLS_MAPPED_REGISTRY.equals(internal)) {
+                        ClassModel cm = ClassFile.of().parse(patched);
+                        check(cm.interfaces().stream().anyMatch(
+                                ie -> Mc264Hooks.IFACE_REGISTRY_RESET.equals(ie.asInternalName())),
+                            "patched MappedRegistry implements MarrowRegistryReset");
+                        Set<String> mnames = new java.util.HashSet<>();
+                        for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                            mnames.add(mm.methodName().stringValue() + mm.methodType().stringValue());
+                        }
+                        for (String sig : List.of(
+                            "marrow$isIntrusive()Z",
+                            "marrow$isFrozen()Z",
+                            "marrow$lifecycle()Ljava/lang/Object;",
+                            "marrow$frozenTagKeys()Ljava/util/Set;",
+                            "marrow$captureBoundTags()Ljava/lang/Object;",
+                            "marrow$restoreBoundTags(Ljava/lang/Object;)V",
+                            "marrow$bindUnboundFrozenTagsToEmpty()V",
+                            "marrow$rebuildComponentLookup()V",
+                            "marrow$revertAndUnfreeze(IZLjava/lang/Object;Ljava/util/Set;)V"
+                        )) {
+                            check(mnames.contains(sig), "patched MappedRegistry defines " + sig);
+                        }
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "MappedRegistry patch is idempotent");
+                    } else if (Mc264Hooks.CLS_ID_MAPPER.equals(internal)) {
+                        ClassModel cm = ClassFile.of().parse(patched);
+                        check(cm.interfaces().stream().anyMatch(
+                                ie -> Mc264Hooks.IFACE_ID_MAPPER_RESET.equals(ie.asInternalName())),
+                            "patched IdMapper implements MarrowIdMapperReset");
+                        check(methodInvokes(patched, "marrow$truncate", "(I)V")
+                                .contains(Mc264Hooks.REGISTRY_SWAP + ".truncateIdMapperBacking"),
+                            "patched IdMapper.marrow$truncate delegates to truncateIdMapperBacking");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "IdMapper patch is idempotent");
+                    } else if (Mc264Hooks.CLS_DATA_COMPONENT_INITIALIZERS.equals(internal)) {
+                        ClassModel cm = ClassFile.of().parse(patched);
+                        check(cm.interfaces().stream().anyMatch(
+                                ie -> Mc264Hooks.IFACE_LIST_RESET.equals(ie.asInternalName())),
+                            "patched DataComponentInitializers implements MarrowListReset");
+                        check(methodInvokes(patched, "marrow$truncate", "(I)V")
+                                .contains(Mc264Hooks.REGISTRY_SWAP + ".truncateList"),
+                            "patched DataComponentInitializers.marrow$truncate delegates to truncateList");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "DataComponentInitializers patch is idempotent");
+                    } else if (Mc264Hooks.CLS_STAT_TYPE.equals(internal)) {
+                        ClassModel cm = ClassFile.of().parse(patched);
+                        check(cm.interfaces().stream().anyMatch(
+                                ie -> Mc264Hooks.IFACE_STAT_TYPE_RESET.equals(ie.asInternalName())),
+                            "patched StatType implements MarrowStatTypeReset");
+                        check(methodInvokes(patched, "marrow$pruneUnregistered", "()I")
+                                .contains(Mc264Hooks.REGISTRY_SWAP + ".pruneStatTypeMap"),
+                            "patched StatType.marrow$pruneUnregistered delegates to pruneStatTypeMap");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "StatType patch is idempotent");
+                    } else if (Mc264Hooks.CLS_CREATIVE_MODE_TABS.equals(internal)) {
+                        ClassModel cm = ClassFile.of().parse(patched);
+                        check(cm.methods().stream().anyMatch(mm ->
+                                "marrow$clearCachedParameters".equals(mm.methodName().stringValue())
+                                    && "()V".equals(mm.methodType().stringValue())),
+                            "patched CreativeModeTabs defines marrow$clearCachedParameters()V");
+                        check(methodInvokes(patched, "<clinit>", "()V")
+                                .contains(Mc264Hooks.CREATIVE_RESET + ".registerTabsResetter"),
+                            "patched CreativeModeTabs.<clinit> registers tabs resetter");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "CreativeModeTabs patch is idempotent");
                     } else if (Mc264Hooks.CLS_CLIENT_PACKET_LISTENER.equals(internal)) {
                         for (String[] spec : new String[][] {
                             { "handleLogin", "(Lnet/minecraft/network/protocol/game/ClientboundLoginPacket;)V", "onClientLogin" },
@@ -6445,7 +6534,12 @@ public final class Mc264HooksTest {
                         || Mc264Hooks.CLS_BLOCK_ENTITY.equals(internal)
                         || containerSigs != null
                         || Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS.equals(internal)
-                        || Mc264Hooks.CLS_ORE_FEATURE.equals(internal)) {
+                        || Mc264Hooks.CLS_ORE_FEATURE.equals(internal)
+                        || Mc264Hooks.CLS_MAPPED_REGISTRY.equals(internal)
+                        || Mc264Hooks.CLS_ID_MAPPER.equals(internal)
+                        || Mc264Hooks.CLS_DATA_COMPONENT_INITIALIZERS.equals(internal)
+                        || Mc264Hooks.CLS_STAT_TYPE.equals(internal)
+                        || Mc264Hooks.CLS_CREATIVE_MODE_TABS.equals(internal)) {
                         byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
                         check(srvPatched != null && srvPatched.length > 0, "server-patched " + internal);
                         List<VerifyError> srvErrs = ClassFileHooker.verify(srvPatched, resolver).stream()
@@ -6524,6 +6618,65 @@ public final class Mc264HooksTest {
                 "Mc264Adapter exports public static shouldSuppressBlockOutline()Z");
             check(adapterExported.contains("onFogUpdateBuffer" + Mc264Hooks.DESC_FOG_UPDATE_BUFFER),
                 "Mc264Adapter exports public static onFogUpdateBuffer" + Mc264Hooks.DESC_FOG_UPDATE_BUFFER);
+            // Verify Mc264RegistrySwap exports every static trampoline invoked by injected reset methods,
+            // and that neither Mc264RegistrySwap nor Mc264ClientRegistrySwap uses reflection or Unsafe.
+            Path swapClass = classesRoot.resolve(Mc264Hooks.REGISTRY_SWAP + ".class");
+            check(Files.isRegularFile(swapClass), "compiled Mc264RegistrySwap.class exists");
+            ClassModel sm = ClassFile.of().parse(Files.readAllBytes(swapClass));
+            Set<String> swapExported = new java.util.HashSet<>();
+            for (java.lang.classfile.MethodModel mm : sm.methods()) {
+                if (mm.flags().has(java.lang.reflect.AccessFlag.PUBLIC)
+                    && mm.flags().has(java.lang.reflect.AccessFlag.STATIC)) {
+                    swapExported.add(mm.methodName().stringValue() + mm.methodType().stringValue());
+                }
+            }
+            for (String sig : List.of(
+                "truncateRegistryBacking" + Mc264Hooks.DESC_TRUNCATE_REGISTRY_BACKING,
+                "truncateIdMapperBacking" + Mc264Hooks.DESC_TRUNCATE_ID_MAPPER_BACKING,
+                "truncateList" + Mc264Hooks.DESC_TRUNCATE_LIST,
+                "copyIdentityKeySet" + Mc264Hooks.DESC_COPY_IDENTITY_KEY_SET,
+                "pruneStatTypeMap" + Mc264Hooks.DESC_PRUNE_STAT_TYPE_MAP
+            )) {
+                check(swapExported.contains(sig), "Mc264RegistrySwap exports public static " + sig);
+            }
+            for (Path p : List.of(swapClass, classesRoot.resolve("com/marrow/mc264/Mc264ClientRegistrySwap.class"))) {
+                check(Files.isRegularFile(p), "compiled swap class exists: " + p.getFileName());
+                ClassModel pm = ClassFile.of().parse(Files.readAllBytes(p));
+                for (java.lang.classfile.constantpool.PoolEntry pe : pm.constantPool()) {
+                    if (pe instanceof java.lang.classfile.constantpool.ClassEntry ce) {
+                        String cn = ce.asInternalName();
+                        check(!cn.startsWith("java/lang/reflect/") && !cn.equals("sun/misc/Unsafe")
+                                && !cn.equals("jdk/internal/misc/Unsafe"),
+                            p.getFileName() + " must not reference " + cn);
+                        if (p.equals(swapClass)) {
+                            check(!cn.startsWith("net/minecraft/client/"),
+                                "Mc264RegistrySwap must not reference client class " + cn);
+                        }
+                    } else if (pe instanceof java.lang.classfile.constantpool.MemberRefEntry mre) {
+                        String mn = mre.name().stringValue();
+                        check(!"setAccessible".equals(mn) && !"privateLookupIn".equals(mn),
+                            p.getFileName() + " must not call " + mn);
+                    }
+                }
+            }
+            Path bridgeRoot = Path.of("host", "build", "core-classes-bridge");
+            for (String bName : List.of(
+                Mc264Hooks.IFACE_REGISTRY_RESET,
+                Mc264Hooks.IFACE_ID_MAPPER_RESET,
+                Mc264Hooks.IFACE_LIST_RESET,
+                Mc264Hooks.IFACE_STAT_TYPE_RESET,
+                Mc264Hooks.CREATIVE_RESET
+            )) {
+                Path bp = bridgeRoot.resolve(bName + ".class");
+                check(Files.isRegularFile(bp), "bridge class exists: " + bName);
+                ClassModel bm = ClassFile.of().parse(Files.readAllBytes(bp));
+                for (java.lang.classfile.constantpool.PoolEntry pe : bm.constantPool()) {
+                    if (pe instanceof java.lang.classfile.constantpool.ClassEntry ce) {
+                        check(!ce.asInternalName().startsWith("net/minecraft/"),
+                            bName + " must not reference net.minecraft.*: " + ce.asInternalName());
+                    }
+                }
+            }
             testMc264AdapterRegistrationContract(adapterClass, am);
             // Deferred HOOK_CHUNK_GEN writes must never invoke Level/ServerLevel.setBlock (cascading worldgen).
             boolean sawDeferredApply = false;

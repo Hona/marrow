@@ -13,10 +13,12 @@ import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeTransform;
 import java.lang.classfile.FieldModel;
 import java.lang.classfile.Instruction;
+import java.lang.classfile.Interfaces;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.MethodTransform;
 import java.lang.classfile.TypeKind;
+import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.ReturnInstruction;
 import java.lang.constant.ClassDesc;
@@ -29,6 +31,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
@@ -172,6 +175,15 @@ public final class ClassFileHooker {
         public FieldSpec {
             Objects.requireNonNull(name, "name");
             Objects.requireNonNull(desc, "desc");
+        }
+    }
+
+    /** Synthetic or extra method added to a transformed class if absent (matched by name + descriptor). */
+    public record MethodSpec(int flags, String name, String desc, Consumer<CodeBuilder> body) {
+        public MethodSpec {
+            Objects.requireNonNull(name, "name");
+            Objects.requireNonNull(desc, "desc");
+            Objects.requireNonNull(body, "body");
         }
     }
 
@@ -379,10 +391,28 @@ public final class ClassFileHooker {
         List<FieldSpec> fields,
         ClassHierarchyResolver resolver
     ) {
+        return apply(classBytes, hooks, fields, List.of(), List.of(), resolver);
+    }
+
+    /**
+     * Applies {@code hooks}, {@code fields}, extra {@code interfaces} (internal names), and extra
+     * {@code methods} using {@code resolver}. Already-present fields, interfaces, and methods are
+     * skipped so repeated calls are idempotent. Returns {@code null} if nothing changed.
+     */
+    public static byte[] apply(
+        byte[] classBytes,
+        List<Hook> hooks,
+        List<FieldSpec> fields,
+        List<String> interfaces,
+        List<MethodSpec> methods,
+        ClassHierarchyResolver resolver
+    ) {
         Objects.requireNonNull(classBytes, "classBytes");
         List<Hook> hookList = hooks == null ? List.of() : hooks;
         List<FieldSpec> fieldList = fields == null ? List.of() : fields;
-        if (hookList.isEmpty() && fieldList.isEmpty()) {
+        List<String> ifaceList = interfaces == null ? List.of() : interfaces;
+        List<MethodSpec> methodList = methods == null ? List.of() : methods;
+        if (hookList.isEmpty() && fieldList.isEmpty() && ifaceList.isEmpty() && methodList.isEmpty()) {
             return null;
         }
         ClassHierarchyResolver effResolver = resolver != null ? resolver : resolverFor(null);
@@ -400,12 +430,45 @@ public final class ClassFileHooker {
             }
         }
 
+        Set<String> existingIfaces = new HashSet<>();
+        List<ClassDesc> mergedIfaces = new ArrayList<>();
+        for (ClassEntry ie : model.interfaces()) {
+            existingIfaces.add(ie.asInternalName());
+            mergedIfaces.add(ie.asSymbol());
+        }
+        boolean addedIface = false;
+        for (String iface : ifaceList) {
+            Objects.requireNonNull(iface, "interface");
+            if (existingIfaces.add(iface)) {
+                mergedIfaces.add(ClassDesc.ofInternalName(iface));
+                addedIface = true;
+            }
+        }
+        final boolean updateIfaces = addedIface;
+
+        Set<String> existingMethods = new HashSet<>();
+        for (MethodModel mm : model.methods()) {
+            existingMethods.add(mm.methodName().stringValue() + mm.methodType().stringValue());
+        }
+        List<MethodSpec> methodsToAdd = new ArrayList<>();
+        for (MethodSpec ms : methodList) {
+            if (existingMethods.add(ms.name() + ms.desc())) {
+                methodsToAdd.add(ms);
+            }
+        }
+
         boolean[] matched = new boolean[hookList.size()];
-        boolean[] anyChanged = new boolean[] { !fieldsToAdd.isEmpty() };
+        boolean[] anyChanged = new boolean[] { !fieldsToAdd.isEmpty() || updateIfaces || !methodsToAdd.isEmpty() };
+        if (hookList.isEmpty() && !anyChanged[0]) {
+            return null;
+        }
 
         ClassTransform transform = new ClassTransform() {
             @Override
             public void accept(ClassBuilder cb, ClassElement ce) {
+                if (updateIfaces && ce instanceof Interfaces) {
+                    return;
+                }
                 if (ce instanceof MethodModel mm && mm.code().isPresent()) {
                     String mName = mm.methodName().stringValue();
                     String mDesc = mm.methodType().stringValue();
@@ -431,8 +494,14 @@ public final class ClassFileHooker {
 
             @Override
             public void atEnd(ClassBuilder cb) {
+                if (updateIfaces) {
+                    cb.withInterfaceSymbols(mergedIfaces);
+                }
                 for (FieldSpec fs : fieldsToAdd) {
                     cb.withField(fs.name(), ClassDesc.ofDescriptor(fs.desc()), fs.flags());
+                }
+                for (MethodSpec ms : methodsToAdd) {
+                    cb.withMethodBody(ms.name(), MethodTypeDesc.ofDescriptor(ms.desc()), ms.flags(), ms.body());
                 }
             }
         };

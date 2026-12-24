@@ -443,10 +443,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile Map<Long, Item> itemByHash;
     private volatile Map<Integer, Item> itemById28;
     private volatile int itemIndexRegistrySize = -1;
+    private volatile long itemIndexPackEpoch = -1L;
     private volatile Map<Long, SoundEvent> soundByHash;
     private volatile int soundIndexRegistrySize = -1;
+    private volatile long soundIndexPackEpoch = -1L;
     private Map<Integer, ParticleType<?>> particleByHash32;
     private int particleIndexRegistrySize = -1;
+    private long particleIndexPackEpoch = -1L;
     private final HashMap<Long, SoundInstance> activeSoundVoices = new HashMap<>();
     private static final int MAX_PORT_REMOVALS_PER_DRAIN = 1024;
     private static final int MAX_PORT_SYNCS_PER_DRAIN = 512;
@@ -1000,33 +1003,25 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             publishedBlockFactsStates = -1;
             publishedBlockFactsMods = -1;
             publishedBlockFactsFluidTags = false;
+            publishedBlockFactsEpoch = -1L;
         }
         resetRegistryIdsLocal();
         lastServerLocaleLanguage = null;
         if (!runtime.isDedicatedServer()) {
             Mc264HostAssets.reset();
         }
-        Minecraft mc = this.client;
-        if (!activeSoundVoices.isEmpty()) {
-            SoundManager sm = mc != null ? mc.getSoundManager() : null;
-            for (SoundInstance inst : activeSoundVoices.values()) {
-                if (inst instanceof ModLoopingSound mls) {
-                    mls.requestStop();
-                }
-                if (sm != null) {
-                    sm.stop(inst);
-                }
-            }
-            activeSoundVoices.clear();
-        }
+        stopActiveSoundVoices();
         damageTypeByHash = null;
         itemByHash = null;
         itemById28 = null;
         itemIndexRegistrySize = -1;
+        itemIndexPackEpoch = -1L;
         soundByHash = null;
         soundIndexRegistrySize = -1;
+        soundIndexPackEpoch = -1L;
         particleByHash32 = null;
         particleIndexRegistrySize = -1;
+        particleIndexPackEpoch = -1L;
         resetChunkGenState();
         client = null;
         server = null;
@@ -3178,7 +3173,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private void ensureItemIndex() {
         int size = BuiltInRegistries.ITEM.size();
-        if (itemByHash != null && itemById28 != null && itemIndexRegistrySize == size) {
+        long epoch = runtime.packEpoch();
+        if (itemByHash != null && itemById28 != null
+            && itemIndexRegistrySize == size && itemIndexPackEpoch == epoch) {
             return;
         }
         HashMap<Long, Item> byHash = new HashMap<>(Math.max(64, size * 2));
@@ -3195,6 +3192,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.itemByHash = byHash;
         this.itemById28 = byId28;
         this.itemIndexRegistrySize = size;
+        this.itemIndexPackEpoch = epoch;
     }
 
     Item resolveItemByHash(long itemHash) {
@@ -4616,13 +4614,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    private SoundEvent resolveSoundByHash(long soundHash) {
+    SoundEvent resolveSoundByHash(long soundHash) {
         if (soundHash == 0L) {
             return null;
         }
         int size = BuiltInRegistries.SOUND_EVENT.size();
+        long epoch = runtime.packEpoch();
         Map<Long, SoundEvent> map = this.soundByHash;
-        if (map == null || soundIndexRegistrySize != size) {
+        if (map == null || soundIndexRegistrySize != size || soundIndexPackEpoch != epoch) {
             HashMap<Long, SoundEvent> built = new HashMap<>(Math.max(64, size * 2));
             for (SoundEvent ev : BuiltInRegistries.SOUND_EVENT) {
                 Identifier key = BuiltInRegistries.SOUND_EVENT.getKey(ev);
@@ -4632,6 +4631,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             this.soundByHash = built;
             this.soundIndexRegistrySize = size;
+            this.soundIndexPackEpoch = epoch;
             map = built;
         }
         return map.get(soundHash);
@@ -4773,7 +4773,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private ParticleType<?> resolveParticleByHash32(int partId) {
         int size = BuiltInRegistries.PARTICLE_TYPE.size();
-        if (particleByHash32 == null || particleIndexRegistrySize != size) {
+        long epoch = runtime.packEpoch();
+        if (particleByHash32 == null || particleIndexRegistrySize != size || particleIndexPackEpoch != epoch) {
             HashMap<Integer, ParticleType<?>> built = new HashMap<>(Math.max(64, size * 2));
             for (ParticleType<?> type : BuiltInRegistries.PARTICLE_TYPE) {
                 Identifier key = BuiltInRegistries.PARTICLE_TYPE.getKey(type);
@@ -4783,6 +4784,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             this.particleByHash32 = built;
             this.particleIndexRegistrySize = size;
+            this.particleIndexPackEpoch = epoch;
         }
         return particleByHash32.get(partId);
     }
@@ -5275,8 +5277,203 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     // -----------------------------------------------------------------------
 
     private volatile boolean contentRegistered;
+    private final ConcurrentHashMap<Long, McntDefs.BlockDef> registeredBlockDefsByHash = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Block> registeredBlocksByHash = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Item> registeredItemsByHash = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, EntityType<MarrowEntity>> registeredEntitiesByHash = new ConcurrentHashMap<>();
+    private final Set<Long> registeredSoundsByHash = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<Long, CreativeModeTab> registeredTabsByHash = new ConcurrentHashMap<>();
+    private int nextBlockDefId;
+    private int nextItemDefId;
+    private int nextEntityDefId;
+    private int nextSoundDefId;
+    private int nextTabDefId;
 
-    private record RegisteredModItem(ItemDef88 def, Item item) {}
+    record RegisteredModItem(ItemDef88 def, Item item) {}
+
+    record AppendCheckpoint(
+        int nextBlockDefId,
+        int nextItemDefId,
+        int nextEntityDefId,
+        int nextSoundDefId,
+        int nextTabDefId,
+        Map<Integer, Block> blocksByDefId,
+        Map<Integer, Item> itemsByDefId,
+        Map<Integer, EntityType<MarrowEntity>> entitiesByDefId,
+        Map<EntityType<?>, McntDefs.EntityDef> entityDefsByType,
+        Map<CreativeModeTab, List<Item>> tabItems,
+        Map<Identifier, List<Item>> vanillaTabItems,
+        Map<Long, McntDefs.BlockDef> blockDefsByHash,
+        Map<Long, Block> blocksByHash,
+        Map<Long, Item> itemsByHash,
+        Map<Long, EntityType<MarrowEntity>> entitiesByHash,
+        Set<Long> soundsByHash,
+        Map<Long, CreativeModeTab> tabsByHash
+    ) {}
+
+    private void stopActiveSoundVoices() {
+        Minecraft mc = this.client;
+        if (!activeSoundVoices.isEmpty()) {
+            SoundManager sm = mc != null ? mc.getSoundManager() : null;
+            for (SoundInstance inst : activeSoundVoices.values()) {
+                if (inst instanceof ModLoopingSound mls) {
+                    mls.requestStop();
+                }
+                if (sm != null) {
+                    sm.stop(inst);
+                }
+            }
+            activeSoundVoices.clear();
+        }
+    }
+
+    Block registeredBlockByHash(long hash) { return registeredBlocksByHash.get(hash); }
+    McntDefs.BlockDef registeredBlockDefByHash(long hash) { return registeredBlockDefsByHash.get(hash); }
+    Item registeredItemByHash(long hash) { return registeredItemsByHash.get(hash); }
+    EntityType<MarrowEntity> registeredEntityByHash(long hash) { return registeredEntitiesByHash.get(hash); }
+    boolean hasRegisteredSoundHash(long hash) { return registeredSoundsByHash.contains(hash); }
+    CreativeModeTab registeredTabByHash(long hash) { return registeredTabsByHash.get(hash); }
+    List<Item> vanillaCreativeTabItemsFor(Identifier id) { return vanillaCreativeTabItems.get(id); }
+    boolean hasModCreativeTabItems(CreativeModeTab tab) { return tab != null && creativeTabItems.containsKey(tab); }
+
+    synchronized AppendCheckpoint captureAppendCheckpoint() {
+        int nb = Math.max(nextBlockDefId, runtime.blockDefs().length);
+        int ni = Math.max(nextItemDefId, runtime.itemDefs().length);
+        int ne = Math.max(nextEntityDefId, runtime.entityDefs().length);
+        int ns = Math.max(nextSoundDefId, runtime.soundDefs().length);
+        int nt = Math.max(nextTabDefId, runtime.creativeTabDefs().length);
+        return new AppendCheckpoint(
+            nb, ni, ne, ns, nt,
+            new HashMap<>(registeredBlocksByDefId),
+            new HashMap<>(registeredItemsByDefId),
+            new HashMap<>(registeredEntitiesByDefId),
+            new HashMap<>(registeredEntityDefsByType),
+            new HashMap<>(creativeTabItems),
+            new HashMap<>(vanillaCreativeTabItems),
+            new HashMap<>(registeredBlockDefsByHash),
+            new HashMap<>(registeredBlocksByHash),
+            new HashMap<>(registeredItemsByHash),
+            new HashMap<>(registeredEntitiesByHash),
+            new HashSet<>(registeredSoundsByHash),
+            new HashMap<>(registeredTabsByHash)
+        );
+    }
+
+    synchronized void restoreAppendCheckpoint(AppendCheckpoint cp) {
+        nextBlockDefId = cp.nextBlockDefId();
+        nextItemDefId = cp.nextItemDefId();
+        nextEntityDefId = cp.nextEntityDefId();
+        nextSoundDefId = cp.nextSoundDefId();
+        nextTabDefId = cp.nextTabDefId();
+        registeredBlocksByDefId.clear();
+        registeredBlocksByDefId.putAll(cp.blocksByDefId());
+        registeredItemsByDefId.clear();
+        registeredItemsByDefId.putAll(cp.itemsByDefId());
+        registeredEntitiesByDefId.clear();
+        registeredEntitiesByDefId.putAll(cp.entitiesByDefId());
+        registeredEntityDefsByType.clear();
+        registeredEntityDefsByType.putAll(cp.entityDefsByType());
+        creativeTabItems.clear();
+        creativeTabItems.putAll(cp.tabItems());
+        vanillaCreativeTabItems.clear();
+        vanillaCreativeTabItems.putAll(cp.vanillaTabItems());
+        registeredBlockDefsByHash.clear();
+        registeredBlockDefsByHash.putAll(cp.blockDefsByHash());
+        registeredBlocksByHash.clear();
+        registeredBlocksByHash.putAll(cp.blocksByHash());
+        registeredItemsByHash.clear();
+        registeredItemsByHash.putAll(cp.itemsByHash());
+        registeredEntitiesByHash.clear();
+        registeredEntitiesByHash.putAll(cp.entitiesByHash());
+        registeredSoundsByHash.clear();
+        registeredSoundsByHash.addAll(cp.soundsByHash());
+        registeredTabsByHash.clear();
+        registeredTabsByHash.putAll(cp.tabsByHash());
+    }
+
+    /** Clears all registry-derived lookup and published-region caches while keeping live-world state intact. */
+    synchronized void invalidateRegistryCachesForAppend() {
+        entityTypeHashes.clear();
+        mobEffectHashes.clear();
+        itemHashes.clear();
+        menuTypeHashes.clear();
+        damageTypeByHash = null;
+        itemByHash = null;
+        itemById28 = null;
+        itemIndexRegistrySize = -1;
+        itemIndexPackEpoch = -1L;
+        soundByHash = null;
+        soundIndexRegistrySize = -1;
+        soundIndexPackEpoch = -1L;
+        particleByHash32 = null;
+        particleIndexRegistrySize = -1;
+        particleIndexPackEpoch = -1L;
+        clearPatchMetaCache();
+        lastTagsServer = null;
+        lastTagsClientLevel = null;
+        lastToolsServer = null;
+        lastToolsClientLevel = null;
+        lastServerResourceManager = null;
+        lastRecipesManager = null;
+        clientVcatPublished = false;
+        synchronized (blockFactsPublishLock) {
+            publishedBlockFactsStates = -1;
+            publishedBlockFactsMods = -1;
+            publishedBlockFactsFluidTags = false;
+            publishedBlockFactsEpoch = -1L;
+        }
+        resetRegistryIdsLocal();
+    }
+
+    /** Clears all registered-content maps and adapter caches ahead of a {@code FULL_REBUILD} swap. */
+    synchronized void resetForFullRegistryRebuild() {
+        contentRegistered = false;
+        registeredBlocksByDefId.clear();
+        registeredItemsByDefId.clear();
+        registeredEntitiesByDefId.clear();
+        registeredEntityDefsByType.clear();
+        registeredParticles.clear();
+        entityAttributes.clear();
+        creativeTabItems.clear();
+        vanillaCreativeTabItems.clear();
+        registeredBlockDefsByHash.clear();
+        registeredBlocksByHash.clear();
+        registeredItemsByHash.clear();
+        registeredEntitiesByHash.clear();
+        registeredSoundsByHash.clear();
+        registeredTabsByHash.clear();
+        nextBlockDefId = 0;
+        nextItemDefId = 0;
+        nextEntityDefId = 0;
+        nextSoundDefId = 0;
+        nextTabDefId = 0;
+        transientToMcId.clear();
+        serverItemDetails.resetLocal();
+        clientItemDetails.resetLocal();
+        menuItemDetails.resetLocal();
+        serverEntityExtras.resetLocal();
+        clientEntityExtras.resetLocal();
+        if (clientRecipes != null) {
+            clientRecipes.clear(runtime);
+        }
+        chunkIngestQueue.reset();
+        localCrosshair = CrosshairSnapshot.NONE;
+        lastMenuInstance = null;
+        if (!runtime.isDedicatedServer()) {
+            stopActiveSoundVoices();
+            audio.onWorldClosed();
+        }
+        invalidateRegistryCachesForAppend();
+    }
+
+    /**
+     * Republishes static {@code MRG1} and {@code MBF1} regions when the runtime is initialized,
+     * without touching {@code Item.components()} or {@code VCAT} (deferred until a level loads).
+     */
+    public void republishStaticRegistryMetadata() {
+        publishStaticRegistryIdsIfNeeded();
+        publishBlockFactsIfNeeded();
+    }
 
     /**
      * Registers all loaded {@code MCNT} blocks, items, entities, sound events, and creative tabs
@@ -5292,6 +5489,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         McntDefs.BlockDef[] blocks = runtime.blockDefs();
         ItemDef88[] items = runtime.itemDefs();
         Msh2ShapeReader shapes = runtime.shapeReader();
+        nextBlockDefId = Math.max(nextBlockDefId, blocks.length);
+        nextItemDefId = Math.max(nextItemDefId, items.length);
         HashMap<String, Block> byId = new HashMap<>(Math.max(16, blocks.length * 2));
         HashMap<Integer, Block> byDefId = new HashMap<>(Math.max(16, blocks.length * 2));
         int registered = 0;
@@ -5313,81 +5512,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     byId.put(bd.id(), existing);
                     byDefId.put(bd.defId(), existing);
                     registeredBlocksByDefId.put(bd.defId(), existing);
+                    long hash = Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id());
+                    registeredBlocksByHash.putIfAbsent(hash, existing);
+                    registeredBlockDefsByHash.putIfAbsent(hash, bd);
+                    nextBlockDefId = Math.max(nextBlockDefId, bd.defId() + 1);
                     continue;
                 }
-                BlockBehaviour.Properties props = buildBlockProperties(bd);
-                Block blk;
-                if (bd.base().isNone()) {
-                    boolean signalSource = (bd.flags() & McntDefs.BLK_EMITS_REDSTONE) != 0;
-                    VoxelShape outline = Shapes.block();
-                    VoxelShape collision = Shapes.block();
-                    Msh2ShapeReader blockShapes = null;
-                    if (shapes != null && shapes.hasAnyShape(bd.defId())) {
-                        blockShapes = shapes;
-                        double[][] defOut = shapes.lookupExact(
-                            bd.defId(), Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE);
-                        double[][] defCol = shapes.lookupExact(
-                            bd.defId(), Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.COLLISION);
-                        outline = defOut != null ? MarrowBlock.toVoxelShape(defOut) : Shapes.block();
-                        collision = defCol != null ? MarrowBlock.toVoxelShape(defCol) : outline;
-                        boolean anyNonFull = !Block.isShapeFullBlock(outline) || !Block.isShapeFullBlock(collision);
-                        boolean allColEmpty = collision.isEmpty();
-                        for (int sk : shapes.stateKeysForBlock(bd.defId())) {
-                            if (sk == Msh2ShapeReader.STATE_DEFAULT) {
-                                continue;
-                            }
-                            double[][] skOut = shapes.lookup(bd.defId(), sk, Msh2ShapeReader.OUTLINE);
-                            double[][] skCol = shapes.lookup(bd.defId(), sk, Msh2ShapeReader.COLLISION);
-                            VoxelShape so = skOut != null ? MarrowBlock.toVoxelShape(skOut) : outline;
-                            VoxelShape sc = skCol != null ? MarrowBlock.toVoxelShape(skCol) : so;
-                            if (!Block.isShapeFullBlock(so) || !Block.isShapeFullBlock(sc)) {
-                                anyNonFull = true;
-                            }
-                            if (!sc.isEmpty()) {
-                                allColEmpty = false;
-                            }
-                        }
-                        if (allColEmpty) {
-                            props.noCollision();
-                        } else if (anyNonFull) {
-                            props.noOcclusion();
-                        }
-                    }
-                    boolean faceClicked = (bd.flags() & McntDefs.BLK_FACE_CLICKED) != 0;
-                    if ((bd.flags() & McntDefs.BLK_NO_COLLISION) != 0) {
-                        collision = Shapes.empty();
-                    }
-                    ResourceKey<Block> key = ResourceKey.create(Registries.BLOCK, parsed);
-                    boolean doubleTall = (bd.flags() & McntDefs.BLK_DOUBLE_TALL) != 0;
-                    MarrowBlock mb = MarrowBlock.create(
-                        bd.defId(), bd.stateBits(), faceClicked, doubleTall, bd.stateProps(),
-                        props.setId(key), signalSource, outline, collision, blockShapes, runtime);
-                    blk = registerBlockInstance(bd.defId(), key, mb);
-                } else {
-                    BlockState stairBase = null;
-                    if (isStairs) {
-                        String of = bd.base().of();
-                        if (of.equals(bd.id())) {
-                            throw new IllegalStateException("Stairs block '" + bd.id() + "' cannot reference itself");
-                        }
-                        Block target = byId.get(of);
-                        if (target == null) {
-                            Identifier ofId = Identifier.tryParse(of);
-                            if (ofId != null && BuiltInRegistries.BLOCK.containsKey(ofId)) {
-                                target = BuiltInRegistries.BLOCK.getValue(ofId);
-                            }
-                        }
-                        if (target == null) {
-                            throw new IllegalStateException("Stairs block '" + bd.id() + "' references missing base block '" + of + "'");
-                        }
-                        if (target instanceof net.minecraft.world.level.block.StairBlock) {
-                            throw new IllegalStateException("Stairs block '" + bd.id() + "' cannot reference stairs block '" + of + "'");
-                        }
-                        stairBase = target.defaultBlockState();
-                    }
-                    ResourceKey<Block> key = ResourceKey.create(Registries.BLOCK, parsed);
-                    blk = registerBlockInstance(bd.defId(), key, MarrowBlockBases.create(bd, props.setId(key), stairBase, runtime));
-                }
+                Block blk = registerBlockDef(bd, parsed, shapes, byId);
                 byId.put(bd.id(), blk);
                 byDefId.put(bd.defId(), blk);
                 registered++;
@@ -5405,32 +5536,21 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 Item existing = BuiltInRegistries.ITEM.getValue(parsed);
                 registeredItemsByDefId.put(it.defId, existing);
                 itemsByDefId.put(it.defId, existing);
+                registeredItemsByHash.putIfAbsent(Mc264RegistrySwap.effectiveHash(it.idHash, it.id), existing);
+                nextItemDefId = Math.max(nextItemDefId, it.defId + 1);
                 continue;
             }
-            Item.Properties props = Mc264ItemProps.buildItemProperties(it, runtime.itemMeta(it.defId), runtime.diagnostics());
             Block paired = byId.get(it.id);
             if (paired == null && it.category == ItemDef88.ITEM_BLOCK_ITEM) {
                 paired = byDefId.get(it.blockId);
             }
-            Item regItem;
-            if (paired instanceof net.minecraft.world.level.block.DoorBlock) {
-                ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, parsed);
-                net.minecraft.world.item.DoubleHighBlockItem doorItem =
-                    new net.minecraft.world.item.DoubleHighBlockItem(paired, props.setId(key).useBlockDescriptionPrefix());
-                net.minecraft.world.item.DoubleHighBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, doorItem);
-                reg.registerBlocks(Item.BY_BLOCK, reg);
-                registeredItemsByDefId.put(it.defId, reg);
-                regItem = reg;
-            } else if (paired != null) {
-                regItem = registerBlockItem(it.defId, it.flags, it.id, paired, props);
-            } else {
-                regItem = registerItem(it.defId, it.flags, it.id, props);
-            }
+            Item regItem = registerItemDef(it, parsed, paired, runtime.itemMeta(it.defId));
             itemsByDefId.put(it.defId, regItem);
             registeredModItems.add(new RegisteredModItem(it, regItem));
             registered++;
         }
         McntDefs.EntityDef[] entities = runtime.entityDefs();
+        nextEntityDefId = Math.max(nextEntityDefId, entities.length);
         for (McntDefs.EntityDef ed : entities) {
             Identifier parsed = Identifier.tryParse(ed.id);
             if (parsed == null) {
@@ -5438,59 +5558,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 continue;
             }
             if (BuiltInRegistries.ENTITY_TYPE.containsKey(parsed)) {
+                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
                 continue;
             }
-            MobCategory category = switch (ed.spawnGroup) {
-                case McntDefs.SPAWN_MONSTER -> MobCategory.MONSTER;
-                case McntDefs.SPAWN_CREATURE -> MobCategory.CREATURE;
-                case McntDefs.SPAWN_AMBIENT -> MobCategory.AMBIENT;
-                case McntDefs.SPAWN_WATER -> MobCategory.WATER_CREATURE;
-                default -> MobCategory.MISC;
-            };
-            float width = Float.isFinite(ed.width) && ed.width > 0.0f ? ed.width : 0.6f;
-            float height = Float.isFinite(ed.height) && ed.height > 0.0f ? ed.height : 1.8f;
-            int defId = ed.defId;
-            List<McntDefs.EntitySeat> seats = ed.seats;
-            boolean noSneak = ed.noSneakDismount;
-            boolean saveable = (ed.flags & McntDefs.ENT_SAVEABLE) != 0;
-            EntityType.Builder<MarrowEntity> builder = EntityType.Builder.<MarrowEntity>of(
-                (t, lvl) -> new MarrowEntity(t, lvl, defId, 0L, seats, noSneak, ed.flags), category).sized(width, height);
-            if (Float.isFinite(ed.eyeHeight) && ed.eyeHeight > 0.0f) {
-                builder.eyeHeight(ed.eyeHeight);
-            }
-            if (ed.trackingRange > 0) {
-                builder.clientTrackingRange(ed.trackingRange);
-            }
-            if (ed.updateInterval > 0) {
-                builder.updateInterval(ed.updateInterval);
-            }
-            if ((ed.flags & McntDefs.ENT_FIRE_IMMUNE) != 0) {
-                builder.fireImmune();
-            }
-            if ((ed.flags & McntDefs.ENT_SUMMONABLE) == 0) {
-                builder.noSummon();
-            }
-            if (!saveable) {
-                builder.noSave();
-            }
-            ResourceKey<EntityType<?>> key = ResourceKey.create(Registries.ENTITY_TYPE, parsed);
-            EntityType<MarrowEntity> built;
-            boolean prevCheckDfu = SharedConstants.CHECK_DATA_FIXER_SCHEMA;
-            SharedConstants.CHECK_DATA_FIXER_SCHEMA = false;
-            try {
-                built = builder.build(key);
-            } finally {
-                SharedConstants.CHECK_DATA_FIXER_SCHEMA = prevCheckDfu;
-            }
-            EntityType<MarrowEntity> type = Registry.register(BuiltInRegistries.ENTITY_TYPE, key, built);
-            registeredEntitiesByDefId.put(defId, type);
-            registeredEntityDefsByType.put(type, ed);
+            registerEntityDef(ed, parsed);
             registered++;
         }
         registered += registerLoadedEffects(runtime.effectDefs());
-        registered += registerLoadedSounds(runtime.soundDefs());
+        McntDefs.SoundDef[] sounds = runtime.soundDefs();
+        nextSoundDefId = Math.max(nextSoundDefId, sounds.length);
+        registered += registerLoadedSounds(sounds);
         registered += registerLoadedParticles(runtime.particleDefs());
-        registered += registerLoadedCreativeTabs(runtime.creativeTabDefs(), itemsByDefId, registeredModItems);
+        McntDefs.CreativeTabDef[] tabs = runtime.creativeTabDefs();
+        nextTabDefId = Math.max(nextTabDefId, tabs.length);
+        registered += registerLoadedCreativeTabs(tabs, itemsByDefId, registeredModItems, false);
         return registered;
     }
 
@@ -5532,7 +5613,166 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return count;
     }
 
-    private int registerLoadedSounds(McntDefs.SoundDef[] sounds) {
+    synchronized Block registerBlockDef(
+        McntDefs.BlockDef bd,
+        Identifier parsed,
+        Msh2ShapeReader shapes,
+        Map<String, Block> localById
+    ) {
+        boolean isStairs = bd.base().kind() == McntDefs.BLOCK_BASE_STAIRS;
+        BlockBehaviour.Properties props = buildBlockProperties(bd);
+        Block blk;
+        if (bd.base().isNone()) {
+            boolean signalSource = (bd.flags() & McntDefs.BLK_EMITS_REDSTONE) != 0;
+            VoxelShape outline = Shapes.block();
+            VoxelShape collision = Shapes.block();
+            Msh2ShapeReader blockShapes = null;
+            if (shapes != null && shapes.hasAnyShape(bd.defId())) {
+                blockShapes = shapes;
+                double[][] defOut = shapes.lookupExact(
+                    bd.defId(), Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE);
+                double[][] defCol = shapes.lookupExact(
+                    bd.defId(), Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.COLLISION);
+                outline = defOut != null ? MarrowBlock.toVoxelShape(defOut) : Shapes.block();
+                collision = defCol != null ? MarrowBlock.toVoxelShape(defCol) : outline;
+                boolean anyNonFull = !Block.isShapeFullBlock(outline) || !Block.isShapeFullBlock(collision);
+                boolean allColEmpty = collision.isEmpty();
+                for (int sk : shapes.stateKeysForBlock(bd.defId())) {
+                    if (sk == Msh2ShapeReader.STATE_DEFAULT) {
+                        continue;
+                    }
+                    double[][] skOut = shapes.lookup(bd.defId(), sk, Msh2ShapeReader.OUTLINE);
+                    double[][] skCol = shapes.lookup(bd.defId(), sk, Msh2ShapeReader.COLLISION);
+                    VoxelShape so = skOut != null ? MarrowBlock.toVoxelShape(skOut) : outline;
+                    VoxelShape sc = skCol != null ? MarrowBlock.toVoxelShape(skCol) : so;
+                    if (!Block.isShapeFullBlock(so) || !Block.isShapeFullBlock(sc)) {
+                        anyNonFull = true;
+                    }
+                    if (!sc.isEmpty()) {
+                        allColEmpty = false;
+                    }
+                }
+                if (allColEmpty) {
+                    props.noCollision();
+                } else if (anyNonFull) {
+                    props.noOcclusion();
+                }
+            }
+            boolean faceClicked = (bd.flags() & McntDefs.BLK_FACE_CLICKED) != 0;
+            if ((bd.flags() & McntDefs.BLK_NO_COLLISION) != 0) {
+                collision = Shapes.empty();
+            }
+            ResourceKey<Block> key = ResourceKey.create(Registries.BLOCK, parsed);
+            boolean doubleTall = (bd.flags() & McntDefs.BLK_DOUBLE_TALL) != 0;
+            MarrowBlock mb = MarrowBlock.create(
+                bd.defId(), bd.stateBits(), faceClicked, doubleTall, bd.stateProps(),
+                props.setId(key), signalSource, outline, collision, blockShapes, runtime);
+            blk = registerBlockInstance(bd.defId(), key, mb);
+        } else {
+            BlockState stairBase = null;
+            if (isStairs) {
+                String of = bd.base().of();
+                if (of.equals(bd.id())) {
+                    throw new IllegalStateException("Stairs block '" + bd.id() + "' cannot reference itself");
+                }
+                Block target = localById != null ? localById.get(of) : null;
+                if (target == null) {
+                    Identifier ofId = Identifier.tryParse(of);
+                    if (ofId != null && BuiltInRegistries.BLOCK.containsKey(ofId)) {
+                        target = BuiltInRegistries.BLOCK.getValue(ofId);
+                    }
+                }
+                if (target == null) {
+                    throw new IllegalStateException("Stairs block '" + bd.id() + "' references missing base block '" + of + "'");
+                }
+                if (target instanceof net.minecraft.world.level.block.StairBlock) {
+                    throw new IllegalStateException("Stairs block '" + bd.id() + "' cannot reference stairs block '" + of + "'");
+                }
+                stairBase = target.defaultBlockState();
+            }
+            ResourceKey<Block> key = ResourceKey.create(Registries.BLOCK, parsed);
+            blk = registerBlockInstance(bd.defId(), key, MarrowBlockBases.create(bd, props.setId(key), stairBase, runtime));
+        }
+        long hash = Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id());
+        registeredBlocksByHash.put(hash, blk);
+        registeredBlockDefsByHash.put(hash, bd);
+        nextBlockDefId = Math.max(nextBlockDefId, bd.defId() + 1);
+        return blk;
+    }
+
+    synchronized Item registerItemDef(ItemDef88 it, Identifier parsed, Block paired, McntDefs.ItemMeta meta) {
+        Item.Properties props = Mc264ItemProps.buildItemProperties(it, meta, runtime.diagnostics());
+        Item regItem;
+        if (paired instanceof net.minecraft.world.level.block.DoorBlock) {
+            ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, parsed);
+            net.minecraft.world.item.DoubleHighBlockItem doorItem =
+                new net.minecraft.world.item.DoubleHighBlockItem(paired, props.setId(key).useBlockDescriptionPrefix());
+            net.minecraft.world.item.DoubleHighBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, doorItem);
+            reg.registerBlocks(Item.BY_BLOCK, reg);
+            registeredItemsByDefId.put(it.defId, reg);
+            regItem = reg;
+        } else if (paired != null) {
+            regItem = registerBlockItem(it.defId, it.flags, it.id, paired, props);
+        } else {
+            regItem = registerItem(it.defId, it.flags, it.id, props);
+        }
+        registeredItemsByHash.put(Mc264RegistrySwap.effectiveHash(it.idHash, it.id), regItem);
+        nextItemDefId = Math.max(nextItemDefId, it.defId + 1);
+        return regItem;
+    }
+
+    synchronized EntityType<MarrowEntity> registerEntityDef(McntDefs.EntityDef ed, Identifier parsed) {
+        MobCategory category = switch (ed.spawnGroup) {
+            case McntDefs.SPAWN_MONSTER -> MobCategory.MONSTER;
+            case McntDefs.SPAWN_CREATURE -> MobCategory.CREATURE;
+            case McntDefs.SPAWN_AMBIENT -> MobCategory.AMBIENT;
+            case McntDefs.SPAWN_WATER -> MobCategory.WATER_CREATURE;
+            default -> MobCategory.MISC;
+        };
+        float width = Float.isFinite(ed.width) && ed.width > 0.0f ? ed.width : 0.6f;
+        float height = Float.isFinite(ed.height) && ed.height > 0.0f ? ed.height : 1.8f;
+        int defId = ed.defId;
+        List<McntDefs.EntitySeat> seats = ed.seats;
+        boolean noSneak = ed.noSneakDismount;
+        boolean saveable = (ed.flags & McntDefs.ENT_SAVEABLE) != 0;
+        EntityType.Builder<MarrowEntity> builder = EntityType.Builder.<MarrowEntity>of(
+            (t, lvl) -> new MarrowEntity(t, lvl, defId, 0L, seats, noSneak, ed.flags), category).sized(width, height);
+        if (Float.isFinite(ed.eyeHeight) && ed.eyeHeight > 0.0f) {
+            builder.eyeHeight(ed.eyeHeight);
+        }
+        if (ed.trackingRange > 0) {
+            builder.clientTrackingRange(ed.trackingRange);
+        }
+        if (ed.updateInterval > 0) {
+            builder.updateInterval(ed.updateInterval);
+        }
+        if ((ed.flags & McntDefs.ENT_FIRE_IMMUNE) != 0) {
+            builder.fireImmune();
+        }
+        if ((ed.flags & McntDefs.ENT_SUMMONABLE) == 0) {
+            builder.noSummon();
+        }
+        if (!saveable) {
+            builder.noSave();
+        }
+        ResourceKey<EntityType<?>> key = ResourceKey.create(Registries.ENTITY_TYPE, parsed);
+        EntityType<MarrowEntity> built;
+        boolean prevCheckDfu = SharedConstants.CHECK_DATA_FIXER_SCHEMA;
+        SharedConstants.CHECK_DATA_FIXER_SCHEMA = false;
+        try {
+            built = builder.build(key);
+        } finally {
+            SharedConstants.CHECK_DATA_FIXER_SCHEMA = prevCheckDfu;
+        }
+        EntityType<MarrowEntity> type = Registry.register(BuiltInRegistries.ENTITY_TYPE, key, built);
+        registeredEntitiesByDefId.put(defId, type);
+        registeredEntityDefsByType.put(type, ed);
+        registeredEntitiesByHash.put(Mc264RegistrySwap.effectiveHash(ed.idHash, ed.id), type);
+        nextEntityDefId = Math.max(nextEntityDefId, defId + 1);
+        return type;
+    }
+
+    synchronized int registerLoadedSounds(McntDefs.SoundDef[] sounds) {
         int count = 0;
         for (McntDefs.SoundDef sd : sounds) {
             Identifier parsed = Identifier.tryParse(sd.id());
@@ -5540,7 +5780,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 runtime.diagnostics().warn("MCNT_SOUND_ID", "Skipping invalid sound ID: " + sd.id());
                 continue;
             }
+            long hash = Mc264RegistrySwap.effectiveHash(sd.idHash(), sd.id());
             if (BuiltInRegistries.SOUND_EVENT.containsKey(parsed)) {
+                registeredSoundsByHash.add(hash);
+                nextSoundDefId = Math.max(nextSoundDefId, sd.defId() + 1);
                 continue;
             }
             SoundEvent event = sd.isFixedRange()
@@ -5548,15 +5791,31 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 : SoundEvent.createVariableRangeEvent(parsed);
             ResourceKey<SoundEvent> key = ResourceKey.create(Registries.SOUND_EVENT, parsed);
             Registry.register(BuiltInRegistries.SOUND_EVENT, key, event);
+            registeredSoundsByHash.add(hash);
+            nextSoundDefId = Math.max(nextSoundDefId, sd.defId() + 1);
             count++;
         }
         return count;
     }
 
-    private int registerLoadedCreativeTabs(
+    private void mergeItemsIntoCreativeTab(CreativeModeTab tab, Collection<Item> extra) {
+        if (tab == null || extra == null || extra.isEmpty()) {
+            return;
+        }
+        LinkedHashSet<Item> merged = new LinkedHashSet<>();
+        List<Item> prev = creativeTabItems.get(tab);
+        if (prev != null) {
+            merged.addAll(prev);
+        }
+        merged.addAll(extra);
+        creativeTabItems.put(tab, sortItemsByRegistryId(merged));
+    }
+
+    synchronized int registerLoadedCreativeTabs(
         McntDefs.CreativeTabDef[] tabs,
         Map<Integer, Item> itemsByDefId,
-        List<RegisteredModItem> modItems
+        List<RegisteredModItem> modItems,
+        boolean mergeIntoExisting
     ) {
         if (tabs.length == 0 && modItems.isEmpty()) {
             return 0;
@@ -5616,17 +5875,26 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 continue;
             }
-            if (BuiltInRegistries.CREATIVE_MODE_TAB.containsKey(parsed)) {
+            long tabHash = Mc264RegistrySwap.effectiveHash(td.idHash(), td.id());
+            CreativeModeTab existingModTab = registeredTabsByHash.get(tabHash);
+            if (BuiltInRegistries.CREATIVE_MODE_TAB.containsKey(parsed)
+                || (mergeIntoExisting && existingModTab != null)) {
                 if (assigned != null && !assigned.isEmpty()) {
-                    // Key by Identifier because vanilla CREATIVE_MODE_TAB holders remain unbound until freeze().
-                    vanillaCreativeTabItems.compute(parsed, (k, prev) -> {
-                        LinkedHashSet<Item> merged = new LinkedHashSet<>();
-                        if (prev != null) {
-                            merged.addAll(prev);
-                        }
-                        merged.addAll(assigned);
-                        return sortItemsByRegistryId(merged);
-                    });
+                    if (existingModTab != null) {
+                        // Marrow-registered mod tab: keep items in creativeTabItems.
+                        mergeItemsIntoCreativeTab(existingModTab, assigned);
+                    } else {
+                        // Vanilla tab: key by Identifier (holders remain unbound until freeze) and
+                        // avoid duplicating into creativeTabItems.
+                        vanillaCreativeTabItems.compute(parsed, (k, prev) -> {
+                            LinkedHashSet<Item> merged = new LinkedHashSet<>();
+                            if (prev != null) {
+                                merged.addAll(prev);
+                            }
+                            merged.addAll(assigned);
+                            return sortItemsByRegistryId(merged);
+                        });
+                    }
                 }
                 continue;
             }
@@ -5652,10 +5920,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ResourceKey<CreativeModeTab> key = ResourceKey.create(Registries.CREATIVE_MODE_TAB, parsed);
             Registry.register(BuiltInRegistries.CREATIVE_MODE_TAB, key, tab);
+            registeredTabsByHash.put(tabHash, tab);
+            nextTabDefId = Math.max(nextTabDefId, td.defId() + 1);
             count++;
         }
         if (!unassigned.isEmpty()) {
             Identifier fallbackId = Identifier.parse(McntDefs.DEFAULT_CREATIVE_TAB_ID);
+            long fallbackHash = Xxh64.hash(McntDefs.DEFAULT_CREATIVE_TAB_ID);
             if (!BuiltInRegistries.CREATIVE_MODE_TAB.containsKey(fallbackId)) {
                 List<Item> contents = sortItemsByRegistryId(unassigned);
                 Item icon = contents.getFirst();
@@ -5669,7 +5940,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 creativeTabItems.put(tab, contents);
                 ResourceKey<CreativeModeTab> key = ResourceKey.create(Registries.CREATIVE_MODE_TAB, fallbackId);
                 Registry.register(BuiltInRegistries.CREATIVE_MODE_TAB, key, tab);
+                registeredTabsByHash.put(fallbackHash, tab);
                 count++;
+            } else if (mergeIntoExisting) {
+                CreativeModeTab existing = registeredTabsByHash.get(fallbackHash);
+                if (existing == null) {
+                    existing = BuiltInRegistries.CREATIVE_MODE_TAB.getValue(fallbackId);
+                }
+                mergeItemsIntoCreativeTab(existing, unassigned);
             }
         }
         return count;
@@ -5784,10 +6062,50 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return new MarrowNoopRendererProvider();
     }
 
+    void registerAllEntityRenderers(WritableRegistry<EntityRendererProvider<?>> registry) {
+        if (registry == null || registeredEntitiesByDefId.isEmpty()) {
+            return;
+        }
+        ArrayList<Integer> ids = new ArrayList<>(registeredEntitiesByDefId.keySet());
+        Collections.sort(ids);
+        for (Integer id : ids) {
+            EntityType<MarrowEntity> type = registeredEntitiesByDefId.get(id);
+            if (type == null) {
+                continue;
+            }
+            Identifier key = BuiltInRegistries.ENTITY_TYPE.getKey(type);
+            if (key != null && !registry.containsKey(key)) {
+                Registry.register(registry, key, newNoopEntityRendererProvider());
+            }
+        }
+    }
+
+    void registerEntityRenderersFor(
+        WritableRegistry<EntityRendererProvider<?>> registry,
+        Iterable<EntityType<MarrowEntity>> types
+    ) {
+        if (registry == null || types == null) {
+            return;
+        }
+        for (EntityType<MarrowEntity> type : types) {
+            if (type == null) {
+                continue;
+            }
+            Identifier key = BuiltInRegistries.ENTITY_TYPE.getKey(type);
+            if (key != null && !registry.containsKey(key)) {
+                Registry.register(registry, key, newNoopEntityRendererProvider());
+            }
+        }
+    }
+
     /** Tail hook for {@code EntityRenderers.bootstrap} registering placeholder renderers for Marrow entities. */
     public static void onRegisterEntityRenderers(WritableRegistry<EntityRendererProvider<?>> registry) {
+        if (registry == null) {
+            return;
+        }
+        Mc264ClientRegistrySwap.captureVanillaEntityRenderersOnce(registry);
         Mc264Adapter ad = active;
-        if (ad == null || registry == null) {
+        if (ad == null) {
             return;
         }
         for (EntityType<MarrowEntity> type : ad.registeredEntitiesByDefId.values()) {
@@ -5807,6 +6125,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     public static void onBeforeRegistryFreeze() {
+        Mc264RegistrySwap.captureVanillaSnapshotOnce();
         Mc264Adapter ad = active;
         if (ad == null) {
             return;
@@ -9612,6 +9931,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile int publishedBlockFactsStates = -1;
     private volatile int publishedBlockFactsMods = -1;
     private volatile boolean publishedBlockFactsFluidTags;
+    private volatile long publishedBlockFactsEpoch = -1L;
     private Mc264BlockFacts.MiningScratch serverMiningScratch;
     private Mc264BlockFacts.MiningScratch clientMiningScratch;
 
@@ -9695,6 +10015,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private final Object registryIdsPublishLock = new Object();
     private volatile int[] publishedStaticRegistrySizes;
+    private volatile long publishedStaticRegistryEpoch = -1L;
     private volatile RegistryAccess publishedDynamicAccess;
     private volatile Registry<?> publishedDynamicEnch;
     private volatile Registry<?> publishedDynamicBiome;
@@ -9760,6 +10081,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private void resetRegistryIdsLocal() {
         synchronized (registryIdsPublishLock) {
             publishedStaticRegistrySizes = null;
+            publishedStaticRegistryEpoch = -1L;
             resetDynamicRegistryIdsLocal();
         }
     }
@@ -9778,15 +10100,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (BuiltInRegistries.ITEM.size() <= 0 || BuiltInRegistries.BLOCK.size() <= 0) {
             return;
         }
+        long epoch = runtime.packEpoch();
         int[] prev = publishedStaticRegistrySizes;
-        if (prev != null && runtime.hasRegistryIdsStaticRegion() && Mc264RegistryIds.staticSizesMatch(prev)) {
+        if (prev != null && publishedStaticRegistryEpoch == epoch
+            && runtime.hasRegistryIdsStaticRegion() && Mc264RegistryIds.staticSizesMatch(prev)) {
             return;
         }
         synchronized (registryIdsPublishLock) {
             if (!runtime.isInitialized()) {
                 return;
             }
+            epoch = runtime.packEpoch();
             if (publishedStaticRegistrySizes != null
+                && publishedStaticRegistryEpoch == epoch
                 && runtime.hasRegistryIdsStaticRegion()
                 && Mc264RegistryIds.staticSizesMatch(publishedStaticRegistrySizes)) {
                 return;
@@ -9795,6 +10121,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             byte[] mrg1 = Mc264RegistryIds.buildStaticMrg1(runtime.diagnostics());
             if (mrg1 != null && runtime.publishRegistryIdsStaticRegion(mrg1)) {
                 publishedStaticRegistrySizes = sizes;
+                publishedStaticRegistryEpoch = epoch;
                 runtime.diagnostics().info(
                     "REGISTRY_IDS_STATIC_OK",
                     "Published static MRG1=" + mrg1.length + " B (items=" + sizes[0]
@@ -9894,19 +10221,23 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         int modCount = registeredBlocksByDefId.size();
+        long epoch = runtime.packEpoch();
         // Vanilla 26.4.1 has 3 fluids (EMPTY, WATER, LAVA); only re-check fluid tags when extra fluids exist.
         boolean needFluidTags = BuiltInRegistries.FLUID.size() > 3
             && areFluidTagsBound();
-        if (stateCount == publishedBlockFactsStates
+        if (epoch == publishedBlockFactsEpoch
+            && stateCount == publishedBlockFactsStates
             && modCount == publishedBlockFactsMods
             && (!needFluidTags || publishedBlockFactsFluidTags)) {
             return;
         }
         synchronized (blockFactsPublishLock) {
+            epoch = runtime.packEpoch();
             stateCount = Block.BLOCK_STATE_REGISTRY.size();
             modCount = registeredBlocksByDefId.size();
             boolean fluidTagsBound = areFluidTagsBound();
-            boolean needRefresh = stateCount != publishedBlockFactsStates
+            boolean needRefresh = epoch != publishedBlockFactsEpoch
+                || stateCount != publishedBlockFactsStates
                 || modCount != publishedBlockFactsMods
                 || (BuiltInRegistries.FLUID.size() > 3 && fluidTagsBound && !publishedBlockFactsFluidTags);
             if (!needRefresh || !runtime.isInitialized()) {
@@ -9917,6 +10248,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 publishedBlockFactsStates = stateCount;
                 publishedBlockFactsMods = modCount;
                 publishedBlockFactsFluidTags = fluidTagsBound;
+                publishedBlockFactsEpoch = epoch;
                 runtime.diagnostics().info(
                     "BLOCK_FACTS_OK",
                     "Published MBF1=" + mbf1.length + " B (states=" + stateCount + ", modBlocks=" + modCount + ")"
