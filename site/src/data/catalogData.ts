@@ -22,6 +22,7 @@ import {
   SEED_MODS,
   SEED_PACKS,
   SEED_SHADERS,
+  SEED_SIGNATURE_SHADERS,
   VANILLA_SHADER_BEFORE,
   type CatalogMod,
   type CatalogPack,
@@ -29,6 +30,8 @@ import {
   type LookParams,
   type ModCategory,
   type RegistryModSide,
+  type SignatureCategory,
+  type SignatureShader,
 } from "./catalogSeed";
 
 export * from "./catalogSeed";
@@ -181,6 +184,7 @@ function mergePacks(): CatalogPack[] {
 function mergeShaders(): CatalogShader[] {
   const out: CatalogShader[] = [];
   for (const r of REGISTRY_SHADERS as readonly any[]) {
+    if (r?.kind === "signature") continue;
     const seed = seedShaderMap.get(r.id);
     const latest = latestNonYanked(r.versions);
     const params: LookParams = clampLookParams(latest?.params ?? seed?.params ?? {});
@@ -217,3 +221,68 @@ export const PACK_BY_ID: Record<string, CatalogPack> = Object.fromEntries(CATALO
 
 export const CATALOG_SHADERS: readonly CatalogShader[] = mergeShaders();
 export const SHADER_BY_ID: Record<string, CatalogShader> = Object.fromEntries(CATALOG_SHADERS.map((s) => [s.id, s]));
+
+const SIGNATURE_CATEGORIES = new Set<SignatureCategory>([
+  "Photoreal",
+  "Vanilla+",
+  "Painterly",
+  "Stylized",
+  "Retro",
+  "Film",
+  "Fast",
+]);
+const seedSignatureMap = new Map(SEED_SIGNATURE_SHADERS.map((s) => [s.id, s]));
+
+function mergeSignatureShaders(): readonly SignatureShader[] {
+  const raw = (REGISTRY_SHADERS as readonly any[]).filter((r) => r?.kind === "signature");
+  if (raw.length === 0) {
+    return SEED_SIGNATURE_SHADERS;
+  }
+  const out: SignatureShader[] = [];
+  for (const r of raw) {
+    if (typeof r.id !== "string") continue;
+    const seed = seedSignatureMap.get(r.id);
+    const name = typeof r.name === "string" && r.name.trim() ? r.name : (seed?.name ?? r.id);
+    const summary = typeof r.summary === "string" && r.summary.trim() ? r.summary : (seed?.summary ?? "");
+    const category: SignatureCategory =
+      typeof r.category === "string" && SIGNATURE_CATEGORIES.has(r.category as SignatureCategory)
+        ? (r.category as SignatureCategory)
+        : (seed?.category ?? "Stylized");
+    const beforeSrc = toLocalMedia(r.before) ?? seed?.beforeSrc ?? VANILLA_SHADER_BEFORE;
+    const afterSrc = toLocalMedia(r.after) ?? seed?.afterSrc ?? VANILLA_SHADER_BEFORE;
+    const catalogId = Number.isSafeInteger(r.preset) ? Number(r.preset) : (seed?.catalogId ?? 0);
+    const about = Array.isArray(r.about)
+      ? r.about.filter((p: unknown): p is string => typeof p === "string" && p.trim().length > 0)
+      : [];
+    out.push({
+      id: r.id,
+      catalogId,
+      name,
+      summary,
+      category,
+      style: seed?.style ?? "Built-in",
+      sky: seed?.sky ?? "Physical",
+      clouds: seed?.clouds ?? "Built-in",
+      water: seed?.water ?? "Built-in",
+      tonemap: seed?.tonemap ?? "aces",
+      beforeSrc,
+      beforeAlt: seed?.beforeAlt ?? `Vanilla Minecraft ${CATALOG_MC_VERSION} scene`,
+      afterSrc,
+      afterAlt: seed?.afterAlt ?? `${name} Signature Shader on Minecraft ${CATALOG_MC_VERSION}`,
+      overview: about.length > 0 ? about : (seed?.overview ?? [summary]),
+      ...(seed?.gallery ? { gallery: seed.gallery } : {}),
+    });
+  }
+  if (out.length === 0) return SEED_SIGNATURE_SHADERS;
+  out.sort((a, b) => {
+    const ap = a.catalogId > 0 ? a.catalogId : Number.MAX_SAFE_INTEGER;
+    const bp = b.catalogId > 0 ? b.catalogId : Number.MAX_SAFE_INTEGER;
+    return ap !== bp ? ap - bp : a.name.localeCompare(b.name);
+  });
+  return out;
+}
+
+export const SIGNATURE_SHADERS: readonly SignatureShader[] = mergeSignatureShaders();
+export const SIGNATURE_SHADER_BY_ID: Record<string, SignatureShader> = Object.fromEntries(
+  SIGNATURE_SHADERS.map((s) => [s.id, s])
+);

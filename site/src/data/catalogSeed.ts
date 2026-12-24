@@ -1054,7 +1054,10 @@ const VAN_S5_DUSK_ALT = "Vanilla Minecraft 26.4.1 showcase courtyard at dusk";
 // Built-in Bloodstream v2 Signature Shaders (IDs 31..44), kept separate from
 // installable registry Looks so players do not get duplicate rows in the B drawer.
 // Traits mirror packages/engine/gpu/shader_presets.blood and shader_styles.blood.
-export const SIGNATURE_SHADERS: readonly SignatureShader[] = [
+/** First Bloodstream mod version that includes the 14 Signature Shaders (presets 31..44). */
+export const BLOODSTREAM_SIGNATURE_SINCE = "0.0.2";
+
+export const SEED_SIGNATURE_SHADERS: readonly SignatureShader[] = [
   {
     id: "solstice",
     catalogId: 31,
@@ -1357,10 +1360,6 @@ export const SIGNATURE_SHADERS: readonly SignatureShader[] = [
     ],
   },
 ];
-
-export const SIGNATURE_SHADER_BY_ID: Record<string, SignatureShader> = Object.fromEntries(
-  SIGNATURE_SHADERS.map((s) => [s.id, s])
-);
 
 export const SEED_SHADERS: readonly CatalogShader[] = [
   {
