@@ -1,0 +1,120 @@
+---
+title: Your first entity
+description: Build the Cinder Wisp, a floating companion using EntityDef, EntityWorld, GoalRunner, AStar3D, and a bobbing anim rig, then record it following you.
+---
+
+> [!IMPORTANT] Status
+> Live on 1.7.10, 1.21.1, 26.1.2.
+
+**Goal:** Build the **Cinder Wisp** (`ember:cinder_wisp`), a floating companion. It plans flight paths with `ai.AStar3D`, switches idle and follow goals with `ai.GoalRunner`, and bobs using `anim.AnimClip`. Spawn it headlessly, walk away, and watch it follow.
+
+## 1. Where every file lives {#files}
+
+:::files
+- `ember/`
+  - `marrow.blood` Mod manifest (`caps: [.Assets, .WorldRead]`)
+  - `package.blood` Depends on `marrow`, `content`, `ai`, `anim`
+  - `wisp.blood` `EntityDef`, `GoalRunner`, `AStar3D`, and bobbing rig
+  - `assets/ember/`
+    - `textures/entity/cinder_wisp.png` 32×32 wisp sprite sheet
+    - `lang/en_us.json` Display name (`Cinder Wisp`)
+:::
+
+## 2. Define the entity, goals, and bobbing rig {#define}
+
+`ai.EntityWorld` stores positions, velocities, and HP in flat columns keyed by generational `EntityId` handles. `ai.GoalRunner` resolves exclusive goals (`GOAL_MOVE`, `GOAL_LOOK`) by priority bitmask with zero virtual dispatch.
+
+```blood title=ember/wisp.blood
+namespace ember
+
+/// Vertical bob height in blocks (tweak to change how lively the wisp feels).
+pub const WISP_BOB_HEIGHT: f32 = 0.18f32
+
+/// Builds the 56-byte `EntityDef` for `ember:cinder_wisp`.
+pub fn wisp_def() -> content.EntityDef {
+    content.EntityDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32
+        width: 0.45f32, height: 0.45f32, eye_height: 0.25f32
+        max_hp: 16.0f32, move_speed: 0.34f32
+        attack_dmg: 0.0f32, armor: 0.0f32
+        tracking_range: 48u16, update_interval: 2u8
+        spawn_group: content.SPAWN_AMBIENT
+        flags: content.ENT_FIRE_IMMUNE | content.ENT_SUMMONABLE | content.ENT_SAVEABLE
+        model_id: 10u32
+    }
+}
+
+/// Spawns one wisp into `world` and configures follow + wander goals.
+pub fn spawn_wisp(mut world: ai.EntityWorld, x: f64, y: f64, z: f64) -> (ai.EntityId, ai.GoalRunner) {
+    let id = world.spawn(10u32, 0i32, x, y, z, 0.225f32, 0.45f32, 16.0f32)
+    let goals = ai.GoalRunner.new()
+    let _g0 = goals.add(ai.goal_slot(1u16, 0u8, ai.GOAL_MOVE | ai.GOAL_LOOK)) // follow owner
+    let _g1 = goals.add(ai.goal_slot(2u16, 1u8, ai.GOAL_MOVE))                // gentle hover
+    (id, goals)
+}
+
+/// Plans a bounded 3D flying path from `start` to `goal` over a voxel passability grid.
+pub fn plan_flight(
+    mut solver: ai.AStar3D,
+    solid: [u8],
+    start: ai.BlockPos,
+    goal: ai.BlockPos,
+    mut out_path: Vec<ai.BlockPos>,
+) -> ai.PathResult {
+    solver.find_path_fly(0i32, 60i32, 0i32, 16u32, 16u32, 16u32, solid, start, goal, 512u32, mut out_path)
+}
+```
+
+:::details Show bobbing Skeleton & AnimClip snippet
+```blood title=ember/wisp_anim.blood
+namespace ember
+
+/// Builds a single-bone skeleton and looping vertical bob clip for the wisp.
+pub fn make_wisp_rig() -> (anim.Skeleton, anim.AnimClip) {
+    let core = anim.BoneDef {
+        name_hash: content.id_hash("ember", "core")
+        parent: -1i16
+        pivot_x: 0.0f32, pivot_y: 0.22f32, pivot_z: 0.0f32
+        bind_rot: anim.quat_identity()
+        bind_scale: (1.0f32, 1.0f32, 1.0f32)
+    }
+    let skel = anim.Skeleton { bones: [core] }
+    let kfs: Vec<anim.Keyframe> = [
+        anim.Keyframe { time_s: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: anim.InterpMode.CatmullRom },
+        anim.Keyframe { time_s: 0.8f32, x: 0.0f32, y: WISP_BOB_HEIGHT, z: 0.0f32, interp: anim.InterpMode.CatmullRom },
+        anim.Keyframe { time_s: 1.6f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: anim.InterpMode.Linear },
+    ]
+    let track = anim.Track { bone_hash: core.name_hash, kind: anim.ChannelKind.Position, kf_off: 0u32, kf_len: 3u32 }
+    let clip = anim.AnimClip {
+        name_hash: content.id_hash("ember", "bob")
+        length_s: 1.6f32
+        loop_mode: anim.LoopMode.Loop
+        tracks: [track]
+        keyframes: kfs
+    }
+    (skel, clip)
+}
+```
+:::
+
+## 3. Spawn headlessly and walk away {#capture}
+
+Summon the wisp right behind you, start a `fixed_step` recording via `POST /record/start`, walk 10 blocks away with `marrow drive goto`, turn around with `marrow drive look`, and watch it glide along the `AStar3D` waypoints.
+
+```sh title=Terminal
+# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
+marrow drive act '{"type":"cmd","text":"/summon ember:cinder_wisp 0 65 1"}'
+curl -sf -X POST "http://127.0.0.1:$PORT/record/start" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"path":"wisp-follow.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
+marrow drive goto 10 64 1
+marrow drive look 90 6
+marrow drive wait --frames 90
+curl -sf -X POST "http://127.0.0.1:$PORT/record/stop" -H "Authorization: Bearer $TOKEN"
+```
+
+:::compare
+![Warm ember](/media/docs/first-entity-compare-before.webm)
+
+![Sky cyan](/media/docs/first-entity-compare-after.webm)
+:::
+
+2-bone animated Cinder Wisp mesh with orbiting shards and rising embers, comparing warm ember versus sky cyan tint. Bobbing height and AStar3D pathing are verified in SimHost tests.

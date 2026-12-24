@@ -2,3 +2,4 @@ User-agent: *
 Allow: /
 
 Sitemap: https://marrowmc.com/sitemap.xml
+Sitemap: https://marrowmc.com/docs/sitemap.xml

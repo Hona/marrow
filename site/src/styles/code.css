@@ -1,0 +1,229 @@
+/* === CODE BLOCKS: COPY, TABS & COMPARE === */
+
+/* CopyButton tactile emerald confirmation */
+.copy-btn[data-copied="true"] {
+  background: var(--ok-bg);
+  color: var(--ok);
+  box-shadow: inset 0 0 0 1px rgba(107, 213, 134, 0.28);
+}
+
+/* Crisp flush filename tabs & integer 20px code baseline */
+.code-bar.is-tabbed,
+.code-bar.code-compare-bar {
+  padding: 0 10px 0 0;
+  min-height: 38px;
+}
+
+.code-tabs {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.code-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.code-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 38px;
+  padding: 0 14px;
+  font-size: 12px;
+  font-weight: 460;
+  color: var(--fg-3);
+  white-space: nowrap;
+  flex-shrink: 0;
+  border-right: 1px solid var(--line-weak);
+  transition: color 120ms var(--ease-out), background-color 120ms var(--ease-out);
+}
+
+.code-tab:hover {
+  color: var(--fg-2);
+  background: rgba(242, 242, 239, 0.03);
+}
+
+.code-tab[data-active="true"] {
+  background: var(--code-bg);
+  color: var(--fg);
+  box-shadow: inset 0 2px 0 var(--fg-2), inset 0 -1px 0 var(--code-bg);
+}
+
+.code-tab-badge {
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: inherit;
+}
+
+.code-tab-file {
+  font-size: 11.5px;
+  color: var(--fg-3);
+}
+
+/* Paired Split | Tabs CodeCompareBlock */
+.code-compare-summary {
+  display: none;
+  align-items: center;
+  gap: 7px;
+  padding-left: 14px;
+  font-size: 12px;
+  font-weight: 460;
+  color: var(--fg-3);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.code-compare-vs {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--fg-4);
+}
+
+.code-compare-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.code-compare-body {
+  display: grid;
+  min-width: 0;
+}
+
+.code-compare-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--code-bg);
+}
+
+.code-compare-pane-head {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 36px;
+  padding: 0 10px 0 14px;
+  background: rgba(255, 255, 255, 0.015);
+  box-shadow: inset 0 -1px 0 var(--line-weak);
+  min-width: 0;
+}
+
+.code-compare-pane-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding-right: 14px;
+  overflow: hidden;
+  white-space: nowrap;
+  mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
+}
+
+.code-compare-badge {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-2);
+  flex-shrink: 0;
+}
+
+.code-compare-file {
+  font-size: 11.5px;
+  color: var(--fg-3);
+}
+
+.code-compare[data-mode="split"] .code-compare-tabs,
+.code-compare[data-mode="split"] .code-compare-single-copy {
+  display: none;
+}
+
+.code-compare[data-mode="split"] .code-compare-summary {
+  display: inline-flex;
+}
+
+.code-compare[data-mode="split"] .code-compare-body {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line-weak);
+}
+
+.code-compare[data-mode="split"] .code-compare-pane-head {
+  display: flex;
+}
+
+.code-compare[data-mode="split"] .code-pre {
+  padding: 16px 18px;
+}
+
+/* Zero-CLS grid stacking for Tabs mode */
+.code-compare[data-mode="tabs"] .code-compare-body {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.code-compare[data-mode="tabs"] .code-compare-pane {
+  grid-area: 1 / 1;
+}
+
+.code-compare[data-mode="tabs"] .code-compare-pane.is-inactive {
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+@media (max-width: 899px) {
+  .code-compare-mode {
+    display: none;
+  }
+
+  .code-compare[data-mode="split"] .code-compare-summary,
+  .code-compare[data-mode="split"] .code-compare-pane-head {
+    display: none;
+  }
+
+  .code-compare[data-mode="split"] .code-compare-tabs {
+    display: flex;
+  }
+
+  .code-compare[data-mode="split"] .code-compare-single-copy {
+    display: block;
+  }
+
+  .code-compare[data-mode="split"] .code-compare-body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    background: var(--code-bg);
+  }
+
+  .code-compare[data-mode="split"] .code-compare-pane {
+    grid-area: 1 / 1;
+  }
+
+  .code-compare[data-mode="split"] .code-compare-pane.is-inactive {
+    visibility: hidden;
+    pointer-events: none;
+    user-select: none;
+  }
+
+  .code-compare[data-mode="split"] .code-pre {
+    padding: 16px;
+  }
+}
+
+@media (max-width: 480px) {
+  .code-tab {
+    padding: 0 11px;
+  }
+
+  .code-tab-file {
+    display: none;
+  }
+}

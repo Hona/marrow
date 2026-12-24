@@ -1,0 +1,26 @@
+name: Build Bloodline
+description: Builds the docs generator at the commit pinned here, and puts it in $RUNNER_TEMP/bin.
+
+inputs:
+  blood:
+    description: Path of the blood binary.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Build Bloodline
+      shell: bash
+      env:
+        BLOOD: ${{ inputs.blood }}
+        BLOODLINE_REF: 2bd6c06cbb8e4a8ea6b34a0f246ac64a88314b7a
+      run: |
+        set -euo pipefail
+        src="$RUNNER_TEMP/bloodline"
+        git init -q "$src"
+        git -C "$src" fetch -q --depth 1 https://github.com/G9Pedro/bloodline "$BLOODLINE_REF"
+        git -C "$src" checkout -q FETCH_HEAD
+        cd "$src"
+        "$BLOOD" pkg fetch
+        mkdir -p "$RUNNER_TEMP/bin"
+        "$BLOOD" --no-color --db "$RUNNER_TEMP/bloodline-db" build --opt=2 -o "$RUNNER_TEMP/bin/bloodline"

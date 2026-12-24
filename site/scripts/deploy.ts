@@ -71,6 +71,7 @@ const MIME_BY_EXT: Record<string, string> = {
   woff2: "font/woff2",
   otf: "font/otf",
   txt: "text/plain",
+  md: "text/markdown; charset=utf-8",
   xml: "application/xml",
   ico: "image/x-icon",
   ps1: "text/plain",

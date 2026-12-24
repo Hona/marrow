@@ -1,0 +1,139 @@
+---
+title: Quickstart
+description: Install the Marrow CLI onto PATH, verify your setup, attach to vanilla Minecraft, and scaffold a tested mod in a minute.
+---
+
+Marrow attaches straight to unmodified vanilla Minecraft `1.7.10`, `1.21.1`, and `26.1.2` with no other mod loader, Gradle wrapper, or mapping cache. You need Git, a JDK (Java 25 or 21, plus Java 8 for `1.7.10`), and Blood `0.0.19`.
+
+## 1. Install the CLI {#install-cli}
+
+Run the installer for your platform. It builds `marrow` from source with `blood build cli.main --opt=2` and places it in `~/.local/bin` on your `PATH` so you can run plain `marrow` from any folder.
+
+:::tabs
+```sh label=Windows
+irm https://marrowmc.com/install.ps1 | iex
+```
+
+```sh label="macOS / Linux"
+curl -fsSL https://marrowmc.com/install.sh | sh
+```
+:::
+
+:::details Build manually from source
+```sh title=Terminal
+git clone https://github.com/MarrowMC/marrow.git
+cd marrow
+blood build cli.main -o ~/.local/bin/marrow --opt=2
+```
+:::
+
+## 2. Verify your environment {#doctor}
+
+Run `marrow doctor` to confirm that `blood`, Java 25 (and Java 8 when targeting `1.7.10`), compiled host artifacts, and any running `--agent` instance are healthy. Add `--json` when scripting checks in CI.
+
+```sh title=Terminal
+marrow doctor
+```
+
+## 3. Attach to standalone vanilla Minecraft {#attach}
+
+Point `marrow install --prism` at a vanilla PrismLauncher instance directory for `1.7.10`, `1.21.1`, or `26.1.2`. It wires a single `-javaagent:` pointing at `marrow-agent-core.jar` with `-Xss8m`, leaving your game JARs and saves untouched. Pass `--build-pack`, `--assets-from`, and `--shaderpacks` to fuse mods, import upstream assets, and stage shaderpacks in one step (add `--dry-run` to preview first).
+
+:::tabs
+```sh label="MC 1.7.10"
+marrow install --prism /path/to/instance --mc 1.7.10 --dry-run
+marrow install --prism /path/to/instance --mc 1.7.10 --build-pack ./mods --assets-from ./jars --shaderpacks ./shaderpacks
+```
+
+```sh label="MC 1.21.1"
+marrow install --prism /path/to/instance --mc 1.21.1 --dry-run
+marrow install --prism /path/to/instance --mc 1.21.1 --build-pack ./mods --assets-from ./jars --shaderpacks ./shaderpacks
+```
+
+```sh label="MC 26.1.2"
+marrow install --prism /path/to/instance --mc 26.1.2 --dry-run
+marrow install --prism /path/to/instance --mc 26.1.2 --build-pack ./mods --assets-from ./jars --shaderpacks ./shaderpacks
+```
+:::
+
+## 4. Scaffold, test, and fuse a mod {#scaffold}
+
+Create a starter mod with `marrow new`, test it directly in memory with `SimHost` and `@budget(max_heap_allocs: 0)` (no Minecraft launch required), and compile it into a BLAKE3-verified `.clot` image. Both `marrow test` and `marrow fuse --compile` work out-of-tree by passing `--sdk <dir>` or setting `MARROW_SDK` (they also check `$LOCALAPPDATA\marrow\sdk` on Windows, `$HOME/.local/share/marrow/sdk` on macOS/Linux, or an enclosing workspace checkout).
+
+```sh title=Terminal
+marrow new compass-hud --ui
+marrow test compass-hud --sdk /path/to/marrow
+marrow fuse --compile compass-hud -o pack.clot --sdk /path/to/marrow
+marrow inspect pack.clot --json
+```
+
+:::files
+- `compass-hud/`
+  - `marrow.blood` Mod manifest (id, side, Minecraft versions, caps, hooks)
+  - `package.blood` Blood package descriptor (`caps: []`, `unloaded: ["marrow.blood"]`)
+  - `lib.blood` SDK v2 0-arg `needs { marrow.Core, ... }` entry hooks
+  - `tests.blood` In-memory `SimHost` test with `@budget(max_heap_allocs: 0)`
+:::
+
+## 5. Capture a first frame headlessly {#verify-headless}
+
+When you launch Minecraft with `--agent --headless`, `marrow drive` can open your HUD, advance an exact number of frames, and save a PNG without stealing focus from your editor.
+
+![Standalone vanilla 26.1.2 with Marrow agent attached](/media/docs/quickstart-title.webp)
+
+Unmodified vanilla Minecraft 26.1.2 title screen with the standalone Marrow overlay.
+
+## All 46 CLI commands {#commands}
+
+Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `-V` for the version.
+
+| Command | What it does |
+|---|---|
+| marrow new \<mod-id> | Scaffolds a starter Blood mod (`--dir`, `--ui`, `--gpu`, `--world` or `--sim`, `--json`). |
+| marrow check \[root\] | Verifies the strict `Tier 0..7` DAG and optional `--blood`, `--strict-wiring`, `--json` checks. |
+| marrow test \[dir\] | Runs `blood test` with an isolated `--db` and auto-stages the SDK (`--sdk` / `MARROW_SDK`). |
+| marrow prop | Runs all 8 deterministic property-based test suites (`800/800` checks across `pack`, `manifest`, `image`, `video`, `launcher`, `zip`, `wire`, `text`; `--seed`, `--cases`, `--json`). |
+| marrow abi-gen | Emits or `--check`s Blood, Java, and SDK v3 opcode ABI files from `wire` schema (`--out-blood`, `--out-java`, `--out-manifest`, `--out-sdk-opcodes`). |
+| marrow build-host | Builds the JDK 25 FFM-only `host-core` Java host JARs (`marrow-agent-core.jar` and `marrow-bridge-core.jar`; `--out-dir`, `--root`). |
+| marrow build \<dir> | Compiles one mod, or a folder of mods, into the same `.bmod` library that `fuse --compile` packs (`--dev\|--release`, `-o`, `--sdk`, `--json`). |
+| marrow fuse \<dir> | Packs or `--compile`s a single mod or parent mods folder into `.clot` plus `marrow.lock` v2 and `generated_dispatch.blood`. A pack is for one Minecraft version: `--mc`, or the newest one every mod lists in `mc:` when you leave it out (printed as `mc:`, and `mc` in `--json`). Defaults to `--release`, auto-harvests `MCNT` (`--no-export-content` to skip), supports `--no-vessel-patches` (emit an empty 24-byte `MCPT1` table with `0` Vessel patches; reports `vessel_patches_embedded` in `--json`), and accepts `--assets-from`, `--merge-clot`, `--mc`, `--sdk`, `--dev\|--release`, `--opt=0\|2`, `--allow-host-caps`, `--include-c-tags`, `--json`. |
+| marrow inspect \<file> | Maps a `.clot` file, verifies BLAKE3-256, and prints the Minecraft version it was fused for, sections, `bin_tables`, `class_patches`, and mods (`--json`). |
+| marrow import-assets \<mod-dir> \<zip> | Imports what the mod's `import.bcfg` allows into `.clot` (`-o`, `--policy <import.bcfg>` instead of the folder, repeatable `--extra-jar`, `--compile-sections` / `--no-compile-sections` for `MTAG`/`MRC2`/`MMDL`/`MLOC2`, `--mc`, `--inspect`, `--json`). |
+| marrow dev \<dir> | Watches files, rebuilds on save, and reloads the mod in the running game (`--game-dir`, `--sdk`, `--once`, `--poll-ms`, `--slot`). |
+| marrow install --prism \<dir\|ver> | Writes a standalone single-`-javaagent:` (`marrow-agent-core.jar`, `-Xss8m`) PrismLauncher patch (`--mc 26.4.1`, `--build-pack`, `--assets-from`, `--merge-clot`, `--shaderpacks`, `--sdk`, `--dry-run`). |
+| marrow drive \<verb> | Controls a running `--agent` instance over loopback HTTP (`state`, `tree`, `act`, `wait`, `shot`, `bench` \[`GET /bench` emits `frame_min_us` and `frame_max_us` alongside percentiles\], `logs`, `cmd`, `look`, `goto`, `place`, `interact`). |
+| marrow mcp | Starts the stdio JSON-RPC 2.0 MCP server (7 tools) for coding agents (`--game-dir`). |
+| marrow skill | Prints the self-contained `SKILL.md` guide for agents. |
+| marrow bench | Runs native fuse, mmap, SoA, and trigram benchmarks (`--mods`, `--nodes`, `--ticks`, `--warmup`, `--seed`, `--pack-dir`, `--out`, `--json`). |
+| marrow bench-ab | Runs the 3-machine A/B performance parity suite (`--list-arms`, `--dry-run`, `--check-idle`, `--summarize`, `--init-receipt`, `--run`, `--arms`, `--machine`, `--runs`, `--out`, `--json`). |
+| marrow bench-all | Runs the full cross-platform benchmark harness (`--dry-run`, `--skip-java`, `--skip-fps`, `--skip-gen`, `--skip-marrow`, `--all-prism`, `--mods`, `--runs`, `--machine`, `--out-dir`, `--json`). |
+| marrow audit-legacy \<dir> | Pure-Blood ZIP Central Directory scan of a legacy `mods/` folder (`--json`, `--verbose`). |
+| marrow audit-mods --dir \<l>=\<p> | Audits mod JAR directories for loaders, Mixins, and jar-in-jar entries (`--out`, `--json`). |
+| marrow diff-png \<a> \<b> | Compares two PNGs (MAE %, RMSE, 5x crimson diff) or prints `--info` (`--out-diff`, `--always-diff`, `--threshold`, `--threshold-pct`, `--json`). |
+| marrow parity | Validates visual parity cases and diffs reference vs. actual PNGs (`--cases`, `--mod`, `--strict`, `--ref-dir`, `--actual-dir`, `--diff-dir`, `--max-mae-full`, `--max-mae-crop`, `--json`). |
+| marrow mod-parity | Compares mod parity frames and packs against golden references (`--list`, `--compare`, `--check-missing`, `--prepare-capture`, `--compare-pack`, `--self-test`, `--mod`, `--strict`, `--json`). |
+| marrow snapshot | Compares or updates a golden PNG snapshot directory (`--actual`, `--golden`, `--diff-dir`, `--update`, `--max-mae`, `--json`). |
+| marrow sdk \<install\|path> | Installs transitive Marrow SDK packages (plus `sdk_manifest.json`) or prints the resolved SDK path (`--dest`, `--from`, `--json`). |
+| marrow docs | Extracts `///` API docs (`--root`, `--symbol`, `--pkg`, `--out`, `--json`, `--site-schema`) or verifies snippets with `--verify`. |
+| marrow arena-init | Creates a deterministic superflat arena world for `1.7.10`, `1.21.1`, or `26.1.2` (default seed `0x6D6172726F77`). |
+| marrow launch-plan | Resolves the PrismLauncher, LWJGL, `options.txt`, and silent audio launch plan for a version. |
+| marrow capture-docs | Captures docs demo frames and clips and encodes them for the web (`--slug`, `--out`, `--list`). |
+| marrow capture-site | Captures and encodes site media plan assets (`--all`, `--only`, `--list`, `--verify-plan`, `--dry-run`, `--agent-core`, `--record-audio`, `--out-dir`, `--plan`, `--self-test`, `--json`). |
+| marrow encode-web \<in> -o \<out> | Encodes PNG, MP4, or `.mvid` captures into WebP or VP9 WebM (`--audio`, `--frame`, `--json`). |
+| marrow gen-pack | Generates a deterministic 4-layer acyclic test pack (`--count`, `-o`, `--seed`, `--json`). |
+| marrow gen-200-mods | Generates a deterministic heterogeneous 4-layer benchmark pack (`--out`, `--count`, `--seed`, `--dep-format`, `--clean`, `--json`). |
+| marrow extract-baselines | Extracts read-only benchmark baseline receipts (`--out`, `--prism`, `--root`, `--dll <path>`, `--agent-jar <path>`, `--bridge-jar <path>`, `--preserve-marrow`). The artifact flags override `bundle_sizes.json` lookup paths for staged builds. |
+| marrow e2e | Runs or validates pure-Blood live end-to-end scenario specs (`--scenario`, `--dir`, `--validate`, `--dry-run`, `--control`, `--gamedir`, `--out-dir`, `--timeout-ms`, `--json`). |
+| marrow record | Records headless VP9 WebM gameplay video from a scenario (`--scenario`, `--out`, `--contact-sheet`, `--audio`, `--fps`, `--crf`, `--max-bytes`, `--validate`, `--json`). |
+| marrow mc-driver | Launches and drives headless vanilla Minecraft for versioned test runs (`--mc`, `--versions`, `--scenario`, `--prism`, `--world`, `--clot`, `--agent-jar`, `--headless\|--no-headless`, `--dry-run`, `--json`). |
+| marrow test-tiers | Runs the multi-tier verification test suite (`--tier <0\|1\|2\|3\|all>`, `--update-snapshots`, `--filter`, `--report`, `--versions`, `--mc`, `--seed`, `--cases`, `--dry-run`, `--json`). |
+| marrow doctor | Checks `blood`, Java, compiled host artifacts, and agent health (`--game-dir`, `--json`). |
+| marrow pack \[mod-dir\] | Packs a mod into a source `.marrow` layer and an assets `.zip` layer (`-o`, `--json`). |
+| marrow add \<id> | Plans or installs mods, such as `id` or `id@version`, into the shared store (`--instance`, `--plan`). |
+| marrow play \<pack> | Plans or installs a pack into the shared store (`--instance`, `--plan`). |
+| marrow sync | Fetches missing layers pinned in `marrow.lock.json` (`--instance`, `--plan`, `--json`). |
+| marrow update \[id\] | Checks for mod updates and installs them only with `--apply` (`--instance`). |
+| marrow gc | Lists unused layers in the shared store, or removes them with `--apply` (`--instance`, `--json`). |
+| marrow tree \[dir\] | Prints the resolved mod dependency tree (`--json`). |
+
+Continue with [Your first mod](first-mod.md) for the full SDK v2 walkthrough, [Live reload on save](hot-reload.md) for `marrow dev`, [Architecture](architecture.md) for runtime internals, or browse the [API reference](/api).

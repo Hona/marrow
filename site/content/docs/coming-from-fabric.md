@@ -1,0 +1,244 @@
+---
+title: Coming from Fabric
+description: Translate Fabric entrypoints, fabric.mod.json, Registry.register, HUD and tick callbacks, 81,000-droplet Transfer API math, and networking into Marrow's 11-service capability-split SDK v2.
+---
+
+← **Coming from hub:** [compare all 16 ecosystems and search concepts](coming-from.md).
+
+If you like Fabric because it stays small and explicit, Marrow will feel familiar right away. Marrow even shares Fabric Transfer API's exact **81,000** fluid units per bucket. Instead of separate Fabric API modules and Loom/Mixin glue, you write against Marrow's 11-service capability-split SDK v2 (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`) and get built-in live reload without restarting Minecraft.
+
+## At a glance
+
+| In Fabric | In Marrow | Key difference |
+|---|---|---|
+| fabric.mod.json | `marrow.blood` | Lists `side`, `mc`, `caps`, and `hooks` directly in Blood literal syntax. |
+| ModInitializer / ClientModInitializer | `side: .Both` / `.Client` + `on_init` | No interface or entrypoint class string; declare `.Init` in `hooks`. |
+| Registry.register | `content.ContentPackBuilder` | Compiles blocks and items into a `.clot` `MCNT` table read via `marrow.Data`. |
+| HudRenderCallback | `hooks: [.Hud2d]` + `marrow.Ui` | Pixel-snapped immediate-mode widgets exposed in the live UI tree. |
+| ClientTickEvents.END_CLIENT_TICK | `hooks: [.ClientTick]` + `on_client_tick` | Read keys with `marrow.Host.tapped` and world state via `marrow.World`. |
+| Fabric Transfer API | `resource.Inventory` + `World.storage_transfer` | Uses the exact same **81,000** units/bucket (`1 mB = 81`, `1 bottle = 27,000`). |
+| ServerPlayNetworking | `marrow.Host.send_server` / `recv` | Framed binary channels keyed by `marrow.channel_hash("ns:id")`. |
+| Loom + IDE hotswap | `marrow dev` (fast native reload) | Rebuilds one shadow-copied mod library on save and restores serialized state. |
+
+## 1. The 11-service capability-split SDK v2 {#sdk-v2-services}
+
+Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 11-service capability-split SDK v2 (**136 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access (legacy `Host`, `Ui`, `World`, `Data`, and `Gpu` aliases remain in `marrow` for older examples; new mods should use these 11 split services):
+
+- `marrow.Core` (17 ops): timing, Minecraft version, host capabilities, logging, mod metadata, RNG seed, `cfg_get_str`, `state_handle_get`/`set`, and `event_context`.
+- `marrow.Input` (8 ops): keyboard, pointer, scroll, typed characters, and active modifier key queries.
+- `marrow.Assets` (3 ops): read-only `.clot` pack asset reads, localization lookup, and asset existence probes.
+- `marrow.Net` (4 ops): framed channel messaging across server, player, and chunk-tracking scopes.
+- `marrow.Admin` (4 ops): privileged host command execution, weather, world time, and server broadcast control.
+- `marrow.Ui` (37 ops): capability-safe 2D UI service with kit primitives plus clip, layer, tooltip, drag-and-drop, and composition helpers, `gui_screen_open`/`id`, `set_clipboard`, and `send_chat`.
+- `marrow.Gpu` (16 ops): rendering, FOV and camera overrides, `camera_pose`, textures, instanced meshes (`mesh_upload_v32`/`mesh_unregister`), skeletal bones, particles, lines, and beams.
+- `marrow.WorldRead` (15 ops): read-only dimension-aware world queries, raycasts, lighting, entity bounds, player lists, inventory slot reads, and `PortBus` neighbor/slot reads (`port_query_neighbor`, `port_slot_get`).
+- `marrow.WorldWrite` (22 ops): mutating world, entity, damage, sound, player inventory, storage transfer, chunk-section dirtying, screens (`close_screen`), and `PortBus` endpoints (`port_register`, `port_unregister`, `port_insert`, `port_extract`, `port_transfer`, `port_sync_state`).
+- `marrow.Save` (5 ops): per-world opaque blob persistence, dirty marking, and string configuration reads and writes.
+- `marrow.Data` (5 ops): read-only tag membership, recipe count, definition ID lookup, canonical identifier hash lookup, and `read_clot_section` (`MCNT`/`MRC2`/`MMDL`/`MLOC2`).
+
+## 2. Manifest and entrypoints {#manifest-and-entry}
+
+Replace `fabric.mod.json` entrypoints (`main` and `client`) with `side` and `hooks` in `marrow.blood`. Use `.Client` for a client-only HUD mod or `.Both` when your mod runs on client and server.
+
+:::compare
+```json label=Fabric title=src/main/resources/fabric.mod.json
+{
+  "schemaVersion": 1,
+  "id": "compass",
+  "version": "0.1.0",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["dev.example.CompassClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.1"
+  }
+}
+```
+
+```blood label=Marrow title=compass/marrow.blood
+Mod {
+    id: "compass"
+    name: "Compass HUD"
+    version: "0.1.0"
+    side: .Client
+    mc: ["1.21.1", "26.1.2"]
+    caps: [.Hud, .Input, .Render]
+    hooks: [.Init, .ClientTick, .Hud2d]
+    deps: []
+}
+```
+:::
+
+## 3. Registries: Registry.register to ContentPackBuilder {#registry}
+
+Fabric calls `Registry.register(Registries.ITEM, ...)` during `onInitialize()`. Marrow records each block or item once into `content.ContentPackBuilder` and exposes the compiled read-only table through `marrow.Data`.
+
+:::compare
+```java label=Fabric
+public static final Item EMBER_CHARM = Registry.register(
+    Registries.ITEM,
+    Identifier.of("ember", "charm"),
+    new Item(new Item.Settings().maxCount(16).fireproof())
+);
+```
+
+```blood label=Marrow
+namespace ember
+
+/// Adds ember:charm to a ContentPackBuilder.
+pub fn register_charm(mut pack: content.ContentPackBuilder) {
+    let def: content.ItemDef = content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 16u16
+        durability: 0u32
+        rarity: content.RARITY_UNCOMMON
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 0.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: content.ITEM_FIREPROOF
+        block_id: 0u32
+        model_id: 4u32
+        tab_id: 1u32
+    }
+    content.ContentPackBuilder.add_item(mut pack, "ember", "charm", def)
+}
+
+/// Returns true if ember:charm exists in the fused .clot content table.
+pub fn has_charm() -> bool needs { marrow.Data } {
+    marrow.Data.find_item(content.id_hash("ember", "charm")) is .Some(_)
+}
+```
+:::
+
+## 4. HUD and tick callbacks {#hud-and-ticks}
+
+Instead of registering lambdas on `HudRenderCallback.EVENT` and `ClientTickEvents.END_CLIENT_TICK`, write `on_hud_2d` and `on_client_tick`. Here `on_client_tick` reads a key press and tweaks FOV via `marrow.Gpu.set_fov`, and `on_hud_2d` draws a compact position plate.
+
+:::compare
+```java label=Fabric
+HudRenderCallback.EVENT.register((ctx, tickCounter) -> {
+    var p = MinecraftClient.getInstance().player;
+    if (p != null) {
+        ctx.drawTextWithShadow(tr, p.getBlockX() + ", " + p.getBlockZ(), 12, 12, 0xFFFFFF);
+    }
+});
+
+ClientTickEvents.END_CLIENT_TICK.register(client -> {
+    while (zoomKey.wasPressed()) {
+        zoomed = !zoomed;
+    }
+});
+```
+
+```blood label=Marrow
+namespace compass
+
+/// Draws a pixel-snapped coordinate readout in the HUD pass.
+pub fn on_hud_2d() needs { marrow.Host, marrow.Ui, marrow.World } {
+    let p: marrow.Vec3d = marrow.Host.pos()
+    let dim: i32 = marrow.Host.dim()
+    let wet: bool = marrow.World.rain(dim) > 0.2f32
+    let label: str = if wet {
+        "${p.x.to_i64()}, ${p.z.to_i64()} (rain)"
+    } else {
+        "${p.x.to_i64()}, ${p.z.to_i64()}"
+    }
+    marrow.Ui.text("compass:xz", label, 12.0f32, 12.0f32, 0xF2F2EFFFu32)
+}
+
+/// Toggles zoom when the player taps C and applies FOV through Gpu.
+pub fn on_client_tick(zoomed: bool) -> bool needs { marrow.Host, marrow.Gpu } {
+    let next: bool = if marrow.Host.tapped(marrow.KEY_C) { !zoomed } else { zoomed }
+    let scale: f32 = if next { 0.35f32 } else { 1.0f32 }
+    marrow.Gpu.set_fov(scale)
+    next
+}
+```
+:::
+
+## 5. Fluids: 81,000 units per bucket (zero conversion) {#transfer-api}
+
+Marrow natively uses the **exact same `81,000` units per bucket** as the Fabric Transfer API (`FluidConstants.BUCKET`). Every existing bottle (`27,000`), nugget (`1,000`), ingot (`9,000`), and millibucket (`81`) constant works without a single lossy conversion.
+
+> [!NOTE] Matching droplet constants
+> `resource.FLUID_UNITS_PER_BUCKET` is `81_000i64`, `resource.FLUID_UNITS_PER_BOTTLE` is `27_000i64`, and `resource.FLUID_UNITS_PER_MB` is `81i64`. Simulation always stays in `i64` integer units and converts to `mB` or `B` only when formatting text.
+
+:::compare
+```java label=Fabric
+try (Transaction tx = Transaction.openOuter()) {
+    long moved = storage.insert(FluidVariant.of(Fluids.WATER), FluidConstants.BOTTLE, tx);
+    if (moved == FluidConstants.BOTTLE) {
+        tx.commit();
+    }
+}
+```
+
+```blood label=Marrow
+namespace ember
+
+/// Inserts one full bottle (27,000 units) only if the entire bottle fits.
+pub fn pour_bottle(mut tank: resource.Inventory, water_id: u32) -> bool {
+    let water = resource.key_new(resource.ResourceKind.Fluid, water_id, 0u32)
+    let bottle: i64 = resource.FLUID_UNITS_PER_BOTTLE
+    if resource.Inventory.insert(mut tank, water, bottle, true) < bottle {
+        return false
+    }
+    let _: i64 = resource.Inventory.insert(mut tank, water, bottle, false)
+    true
+}
+```
+:::
+
+For neighbor blocks in the world, call `marrow.World.storage_transfer(dim, x, y, z, mesh.FACE_UP, water, bottle, true)` to dry-run against a block's exposed storage port, then pass `false` to commit.
+
+## 6. Networking: ServerPlayNetworking to Host channels {#networking}
+
+Instead of defining a `PayloadTypeRegistry` entry and `ServerPlayNetworking.registerGlobalReceiver`, hash your channel name with `marrow.channel_hash`, pack bytes with `net.BitWriter`, and poll inbound packets inside `on_net_c2s`.
+
+:::compare
+```java label=Fabric
+ServerPlayNetworking.registerGlobalReceiver(PingPayload.ID, (payload, ctx) -> {
+    ctx.server().execute(() -> handlePing(ctx.player(), payload.seq()));
+});
+ClientPlayNetworking.send(new PingPayload(42));
+```
+
+```blood label=Marrow
+namespace compass
+
+/// Polls inbound client-to-server ping packets on the compass:ping channel.
+pub fn on_net_c2s() needs { marrow.Host } {
+    let ch: u64 = marrow.channel_hash("compass:ping")
+    let buf: [u8; 32] = [0u8; 32]
+    match marrow.Host.recv(ch, mut buf) {
+        .Some((sender_id, len)) => {
+            marrow.Host.log(marrow.LogLevel.Info, "ping from ${sender_id} (${len} B)")
+        },
+        .None => {},
+    }
+}
+```
+:::
+
+## 7. Dev loop: Fabric Loom vs. marrow dev {#dev-loop}
+
+With Fabric Loom, standard JVM debugger hotswap only handles edits inside existing method bodies. `marrow dev` compiles only your changed mod into a shadow-copied `--dev --cdylib`, transfers its serialized state, and swaps it between frames for fast native reload via `marrow dev` (live E2E timing benchmark in progress). Adding new blocks, items, or registry entries still requires a client restart because vanilla registries freeze on startup. Pair it with `marrow.SimHost` tests for fast in-memory feedback on logic and UI.
+
+```sh title=Terminal
+marrow test compass
+marrow dev compass --game-dir ./run
+```

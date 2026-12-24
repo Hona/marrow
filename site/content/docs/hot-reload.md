@@ -1,0 +1,115 @@
+---
+title: Live reload on save
+description: Edit code, press save, and reload mod logic live via marrow dev without closing Minecraft. Crashing mods are quarantined automatically.
+---
+
+Neither Fabric nor NeoForge ships a built-in save-to-reload mod loader workflow: both rely on IDE debugger hotswapping for code and manual vanilla reloads for assets and data. Marrow builds it straight in. `marrow dev` watches your mod folder, rebuilds the mod, and swaps its logic live while your world stays open. Adding new blocks, items, or registry entries still requires a client restart because vanilla registries freeze on startup.
+
+## 1. Start the watcher {#run-dev}
+
+Launch Minecraft with `--agent` and a pack that contains your mod, then point `marrow dev` at your mod folder and game folder. It asks the game which slot the mod runs in. If the pack fuses several mods into one library, point it at the folder you fused, because they reload together. Live E2E reload timing benchmarks are pending.
+
+```sh title=Terminal
+marrow fuse --compile coords --mc 26.1.2 -o pack.clot
+marrow dev coords --game-dir ./run
+```
+
+## 2. What happens when you save {#how-swap}
+
+:::steps
+1. **Compile the mod**
+
+   `dev`, `build` and `fuse --compile` share one compiler path, so you reload what you will ship. A compile error is printed and the game keeps the previous build.
+
+2. **Load it next to the running one**
+
+   Marrow copies the library to a versioned filename, so Windows never hits a file lock, and checks it. It may use fewer services than its pack was granted, never more.
+
+3. **Rehearse on a copy**
+
+   The old build saves its state via `SERIALIZE`. The new one runs `INIT`, then receives those exact bytes via `DESERIALIZE`, all on a copy of everything a mod can reach. If any step up to here fails, the copy is thrown away and the old build keeps running with its ports, meshes and chunks as they were. The reason appears in the `marrow dev` output, in `GET /logs` and in the `mod_reload` reply (`409`), after `the previous module keeps running`. The copy includes every loaded chunk section, so a large area makes a short pause: about 33 ms and 66 MB for 4,096 sections, about 160 ms and 322 MB for 16,384, the most Marrow keeps (runtime without the game, arm64 Linux).
+
+4. **Restart the mod**
+
+   Then the old build shuts down and the new one starts for real, in the order you get when you quit the game and start it again. If the new one fails only now, the reply is `409` too, but it says `the mod is stopped`. The library of the old build stays in memory until the game exits, because unloading it would crash threads that ran it.
+:::
+
+## 3. Preserve state across reloads {#state}
+
+A mod starts fresh after a reload unless its `marrow.blood` says `keeps_state: true`. Then it defines `on_state_save`, which returns up to 64 KiB, and `on_state_load`, which receives those bytes in the next build. Treat them as input from another version of your mod. In the example below, `on_client_tick` replaces the earlier `on_client_tick` from `coords/lib.blood` (Step 2 of the first mod guide) so the package does not hit `duplicate_definition`. Both end up behind the entry point that every mod library exports:
+
+```c title="Module ABI"
+// The one entry exported by every mod library
+int64_t bmod_entry(uint64_t op, uint64_t a0, uint64_t a1);
+// 0 = ABI_VER    1 = INIT         2 = SHUTDOWN   3 = DISPATCH
+// 4 = SERIALIZE  5 = DESERIALIZE  6 = HOOKS_MASK 7 = EXPORT_VTBL
+```
+
+:::details Show a tick counter that survives reloads
+```blood title=coords/state.blood
+namespace coords
+
+priv fn ticks() -> u64 needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    match std.hot.try_box_claim<u64>(h) {
+        .Claimed { value } => {
+            let v: u64 = value
+            let _: Option<u64> = std.hot.try_box_put<u64>(h, v)
+            v
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn set_ticks(v: u64) needs { marrow.Core } {
+    let old: u64 = marrow.Core.state_handle_get()
+    if std.hot.try_box_new_shared<u64>(v) is .Ok(h) {
+        marrow.Core.state_handle_set(h)
+        let _: bool = std.hot.try_box_drop<u64>(old)
+    }
+}
+
+/// Counts client ticks.
+/// Replaces the earlier `on_client_tick` in `coords/lib.blood` (Step 2) to avoid `duplicate_definition`.
+pub fn on_client_tick() -> bool needs { marrow.Core } {
+    set_ticks(ticks() + 1u64)
+    true
+}
+
+/// Returns the bytes the next build starts from.
+pub fn on_state_save() -> Vec<u8> needs { marrow.Core } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u64_le(ticks())
+    out.into_vec()
+}
+
+/// Takes over the bytes of the previous build, whatever version it was.
+pub fn on_state_load(raw: [u8]) needs { marrow.Core } {
+    if raw.len() == 8u64 {
+        set_ticks(std.bytes.load_u64_le(raw, 0u64))
+    }
+}
+```
+:::
+
+## 4. What a reload keeps and removes {#what-stays}
+
+What a mod sets up in the game belongs to the mod, not to one build of it. `on_init` runs twice per reload, first in the rehearsal, and only the second run counts. The rehearsal starts without the mod's ports, and what it sends reaches nobody.
+
+| What | After a good reload |
+|---|---|
+| Ports | A port that the old build leaves registered and the new one registers again in `on_init` or `on_state_load` keeps what it holds, up to its capacity, so do not fill it again. If your mod saves the contents itself, unregister the port in `on_shutdown`: it then starts empty and `on_init` can fill it. The mod's other ports are removed. |
+| Meshes, textures, forced chunks | Marrow does not track which mod owns them. Release them in `on_shutdown`, or they stay until the game exits. |
+| Open screen | Stays open unless `on_shutdown` closes it. |
+| Saved blobs and settings | Kept. The new build reads what the old one saved in `on_shutdown`. |
+| State handle | Starts at `0`. Carry memory over with `on_state_save`. |
+
+> [!WARNING] What a failed reload cannot undo
+> `on_state_save` runs in the build that keeps running, so it should only read. `on_shutdown` runs after it: do not give the player items back there that you also put in the saved state. A build that passes the rehearsal and then traps in the real `on_init` or `on_state_load` is quarantined, because the old build has already stopped. The mod is then stopped and its ports are gone. Saved blobs stay, and the state from `on_state_save` goes to the next build that starts, so save a fixed build to start the mod again. A trap in `on_shutdown` does not stop the reload: `GET /logs` gets a warning, and what the old build saves there may be missing.
+
+## 5. The 3-in-60 trap firewall {#quarantine}
+
+Every native call runs behind Blood's automatic trap boundary. An out-of-bounds index or failed `assert` never brings down the JVM or corrupts your world save.
+
+> [!WARNING] 3 traps in 60 seconds pauses that mod slot
+> On the first or second trap, Marrow records the report in `GET /logs` and finishes the frame normally. Three traps inside 60 seconds quarantine just that mod slot so your frame rate stays smooth. Fix the bug, hit save, and the next live reload brings the slot straight back online.

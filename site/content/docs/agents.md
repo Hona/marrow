@@ -1,0 +1,75 @@
+---
+title: Headless scripting, video & MCP
+description: Drive a real Minecraft client headlessly with deterministic seeds, record frame-locked .mp4 or .mvid clips, diff PNGs, and connect MCP agents.
+---
+
+> [!IMPORTANT] Status
+> Live on 1.7.10, 1.21.1, 26.1.2.
+
+Every guide in these docs can be run headlessly without touching your mouse or keyboard. Create a clean flat world with `marrow arena-init` (default seed `0x6D6172726F77`, ASCII "marrow", `120265299357559`), then launch Minecraft with `--agent --headless --seed 0x6D6172726F77` to start Marrow's loopback server on `127.0.0.1` and drive it from the terminal, CI, or an MCP client.
+
+## Locked to localhost {#security}
+
+At startup the agent generates a fresh 256-bit Bearer token and writes the bound port to `<gameDir>/.marrow/control.json`. Any request missing the Bearer token, carrying an unexpected `Host` header, or sending a browser `Origin` or `Sec-Fetch-Site` header gets rejected with `403`.
+
+## marrow drive verbs {#verbs}
+
+Under the hood, `marrow/bot` queues structured jobs onto a `BotController` and emits `VirtualInput` frames so your real OS cursor stays free.
+
+| Verb / endpoint | What it does |
+|---|---|
+| state | Reads live game, camera, clock, and loaded mod state, plus the newest host warning or error of each kind as `host_diag` (`GET /state`). |
+| tree | Reads the live semantic `UiNode` tree emitted by Marrow mods (`GET /tree`). |
+| act \<json\|shorthand> | Posts any `POST /act` JSON payload (or shorthand: `key`, `click`, `slider`, `toggle`, `cmd`, `reload`). `ok` means queued: a `click`, `slider`, or `text` that no widget takes on the next frame is a warning in `logs`. |
+| cmd \<text> | Submits a slash command or chat message via `POST /act` (`"type":"cmd"`). |
+| goto \<x> \<y> \<z> | Pathfinds to an integer block coordinate using `ai.AStar3D` with stuck detection. |
+| look \<yaw> \<pitch> | Turns the camera to the given yaw and pitch angles in degrees (or pass `{"type":"look","at":[x,y,z]}` to `act`). |
+| place \<x> \<y> \<z> | Places the held block onto the target integer coordinate (use `cmd "/setblock <x> <y> <z> <id>"` for a specific block). |
+| interact \<x> \<y> \<z> \[face\] | Right-clicks a block or entity (opens screens, toggles switches). Optional `face`: `down\|up\|north\|south\|west\|east` or `0..5`. |
+| wait --frames \<n> | Pauses wall time and advances an exact number of rendered frames (`POST /wait`). |
+| shot -o \<file.png> | Captures a PNG (`--stage final\|world\|ui`, optional `--region x,y,w,h`). |
+| bench / logs | Reads frame-time telemetry (`GET /bench`) or log ring entries (`GET /logs?since=<seq>`). |
+| POST /act (JSON) | Covers additional verbs: `dig`, `attack`, `fill_blocks`, `click_slot`, `teleport`, `give`, `spawn_entity`, `save_world`, `reload_world`, `set_time`, `set_weather`, and more. |
+| GET /events | Reads structured bot events (job done, chat, damage, stuck) via loopback HTTP. |
+| POST /record/start\|stop | Records `.mp4`, `.webm`, or lossless `.mvid` in `realtime` or `fixed_step` pacing (`GET /record/status`). |
+| GET /trace/export | Exports a Perfetto-compatible timing trace after `POST /trace/start` and `POST /trace/stop`. |
+
+## Realtime vs. fixed-step video {#recording}
+
+`marrow/video` manages a zero-stall PBO ring (`PboRing`) and deterministic frame pacer (`RecordPacer`). Pick the pacing mode and container that fit your task:
+
+- `pace: "realtime"` drops or skips frames if the GPU falls behind, matching what a live player sees.
+- `pace: "fixed_step"` locks simulation time to the recording framerate (for example 60 fps = 1 frame per step) so two runs with the same `--seed` produce frame-identical video even on different machines.
+- `.mp4` streams to `ffmpeg` for compact shareable clips; `.mvid` is Marrow's built-in pure-Blood RLE RGBA8 container with zero external encoder dependency. Convert PNG, MP4, or `.mvid` outputs to WebP or VP9 WebM with `marrow encode-web`, or run the full docs manifest with `marrow capture-docs`.
+
+## Script a capture and diff two frames {#example}
+
+```sh title=Terminal
+# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
+marrow drive goto 0 64 0
+marrow drive look 0 12
+marrow drive shot --stage final -o before.png
+curl -sf -X POST "http://127.0.0.1:$PORT/record/start" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"path":"clip.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
+marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'
+marrow drive wait --frames 30
+curl -sf -X POST "http://127.0.0.1:$PORT/record/stop" -H "Authorization: Bearer $TOKEN"
+marrow drive shot --stage final -o after.png
+marrow diff-png before.png after.png --diff-out diff.png --json
+```
+
+For CI and headless recording workflows, validate specs with `marrow e2e --validate`, run property suites with `marrow prop`, record headless clips with `marrow record`, check golden PNGs with `marrow snapshot`, and verify parity crops with `marrow parity`.
+
+## Connect an MCP client {#mcp}
+
+Run `marrow mcp` over stdio JSON-RPC 2.0 so coding agents can inspect the semantic UI tree, click widgets, step frames, read logs, and capture screenshots without scraping pixels.
+
+```json title=mcp.json
+{
+  "mcpServers": {
+    "marrow": {
+      "command": "marrow",
+      "args": ["mcp", "--game-dir", "/path/to/minecraft"]
+    }
+  }
+}
+```

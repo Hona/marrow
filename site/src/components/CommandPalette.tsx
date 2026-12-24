@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { DOC_PAGES } from "../data/docsData";
+import { DOC_PAGES } from "../generated/docs";
 import { API_MANIFEST } from "../generated/apiManifest";
 import { getCachedSearchIndex, loadSearchIndex, type ApiSearchEntry } from "../lib/apiLoader";
 import { useRoute } from "../lib/router";

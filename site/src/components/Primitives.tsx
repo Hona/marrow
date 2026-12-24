@@ -1,7 +1,16 @@
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import type { DocCodeCompare, DocCodePane } from "../data/docsTypes";
 import { highlightCode, splitHighlightedLines, type CodeLang } from "../lib/highlight";
 import { IconCheck, IconChevron, IconCopy } from "./Icons";
+import "../styles/code.css";
+
+interface CodePane {
+  badge?: string;
+  label: string;
+  lang: CodeLang;
+  code: string;
+  filename?: string;
+  highlightLines?: number[];
+}
 
 const COMPARE_MODE_KEY = "marrow:code-compare-mode";
 const COMPARE_MODE_EVENT = "marrow:code-compare-mode";
@@ -183,7 +192,7 @@ function CodeDisclosure({
   );
 }
 
-function resolvePaneMeta(pane: DocCodePane): { badge?: string; title: string; copyAria: string } {
+function resolvePaneMeta(pane: CodePane): { badge?: string; title: string; copyAria: string } {
   const badge = pane.badge ?? (pane.filename ? pane.label : undefined);
   const title = pane.filename ?? pane.label;
   const copyAria = badge ? `Copy ${badge} (${title})` : `Copy ${title}`;
@@ -191,8 +200,8 @@ function resolvePaneMeta(pane: DocCodePane): { badge?: string; title: string; co
 }
 
 export interface CodeCompareBlockProps {
-  left: DocCodePane;
-  right: DocCodePane;
+  left: CodePane;
+  right: CodePane;
   defaultMode?: "split" | "tabs";
   disclosureLabel?: string;
   disclosureCode?: { lang: CodeLang; code: string; label?: string };
@@ -376,7 +385,6 @@ export function CodeBlock({
   lang = "blood",
   label,
   tabs,
-  compare,
   highlightLines,
   disclosureLabel,
   disclosureCode,
@@ -386,25 +394,12 @@ export function CodeBlock({
   lang?: CodeLang;
   label?: string;
   tabs?: { label: string; lang: CodeLang; code: string; highlightLines?: number[] }[];
-  compare?: DocCodeCompare;
   highlightLines?: number[];
   disclosureLabel?: string;
   disclosureCode?: { lang: CodeLang; code: string; label?: string };
   compact?: boolean;
 }) {
   const [tabIdx, setTabIdx] = useState(0);
-
-  if (compare) {
-    return (
-      <CodeCompareBlock
-        left={compare.left}
-        right={compare.right}
-        defaultMode={compare.defaultMode}
-        disclosureLabel={disclosureLabel}
-        disclosureCode={disclosureCode}
-      />
-    );
-  }
 
   const hasTabs = Boolean(tabs && tabs.length > 1);
   const active =

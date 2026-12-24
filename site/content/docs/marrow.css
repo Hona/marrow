@@ -1,0 +1,8 @@
+@font-face{font-family:Geist;src:url(/fonts/geist.woff2) format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Geist Mono";src:url(/fonts/geist-mono.woff2) format("woff2");font-weight:100 900;font-display:swap}
+:root{--font:Geist,ui-sans-serif,system-ui,sans-serif;--mono:"Geist Mono",ui-monospace,Menlo,Consolas,monospace}
+/* The site's own colors, from src/styles/tokens.css and global.css. */
+:root:not([data-theme=light]){--bg:#0c0c0c;--card:#141416;--muted:#1c1c1e;--fg:#f2f2ef;--fg2:rgba(242,242,239,.66);--fg3:rgba(242,242,239,.46);--line:rgba(242,242,239,.12);
+--accent:#dc1f3a;--k:#f07b8a;--s:#d8c89c;--n:#c7b5f5;--t:#9ec5ea;--add:#6bd586;--del:#f17471;--tip:#6bd586;--warn:#f2cf76;--bad:#f17471}
+/* Six links do not fit on one line. */
+.side-foot{flex-wrap:wrap;gap:4px 16px}

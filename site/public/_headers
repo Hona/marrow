@@ -12,3 +12,7 @@
   Cache-Control: public, max-age=60, stale-while-revalidate=300
   Access-Control-Allow-Origin: *
   X-Content-Type-Options: nosniff
+/docs/_bl/*
+  Cache-Control: public, max-age=31536000, immutable
+/docs/*.md
+  X-Robots-Tag: noindex

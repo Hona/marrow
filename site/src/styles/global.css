@@ -1051,7 +1051,3 @@ dd {
   transform: translateX(2px);
   color: var(--fg);
 }
-
-.docs-article[data-slug="coming-from"] .docs-head {
-  display: none;
-}

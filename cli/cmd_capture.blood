@@ -78,7 +78,7 @@ pub struct CaptureStep {
 
 /// One concrete media capture item declared in `tests/e2e/capture_plan.json`.
 pub struct CaptureEntry {
-    /// Guide slug matching `site/src/data/docsData.ts`.
+    /// Guide slug matching `site/content/docs/bloodline.md`.
     pub slug: str
     /// Capture identifier unique within `slug`.
     pub id: str

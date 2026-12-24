@@ -127,7 +127,7 @@ jobs:
               Add-Violation 'hardcoded_user_path' "${rel}:${ln}: hardcoded local user path"
             }
 
-            if ($rel.StartsWith('site/src/') -or $rel -eq 'README.md') {
+            if ($rel.StartsWith('site/src/') -or $rel.StartsWith('site/content/') -or $rel -eq 'README.md') {
               foreach ($m in $ledgerRe.Matches($text)) {
                 $ln = Get-LineNumber $text $m.Index
                 Add-Violation 'public_ledger_leak' "${rel}:${ln}: internal ledger identifier ($($m.Value)) leaked into public file"
@@ -1092,12 +1092,20 @@ jobs:
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $smokeRoot
           }
 
-      - name: Upload Linux marrow CLI for site-check
+      - name: Build Bloodline for site-check
+        if: steps.blood-cfg.outputs.available == 'true' && runner.os == 'Linux'
+        uses: ./.github/actions/build-bloodline
+        with:
+          blood: ${{ env.MARROW_BLOOD }}
+
+      - name: Upload Linux marrow CLI and Bloodline for site-check
         if: steps.blood-cfg.outputs.available == 'true' && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: marrow-cli-linux-x86_64
-          path: ${{ runner.temp }}/bin/marrow
+          path: |
+            ${{ runner.temp }}/bin/marrow
+            ${{ runner.temp }}/bin/bloodline
           retention-days: 1
           if-no-files-found: error
 
@@ -1138,7 +1146,7 @@ jobs:
             fi
             exit 0
           fi
-          chmod +x "$CLI_PATH"
+          chmod +x "$CLI_PATH" "$RUNNER_TEMP/bin/bloodline"
           echo "MARROW_BIN=$CLI_PATH" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           echo "has_cli=true" >> "$GITHUB_OUTPUT"

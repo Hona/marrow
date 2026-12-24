@@ -1,0 +1,161 @@
+---
+title: Your first mod
+description: Scaffold an SDK v2 HUD mod with marrow new, test it in memory with SimHost and @budget, fuse and compile it into pack.clot, and inspect every section.
+---
+
+> [!IMPORTANT] Status
+> Live on 1.7.10, 1.21.1, 26.1.2.
+
+**Goal:** Scaffold a sharp pixel-native HUD mod, verify its zero-allocation tick path in memory, compile it into `pack.clot` (including out-of-tree via `--sdk` or `MARROW_SDK`), and inspect the packed sections.
+
+## 1. Scaffold with marrow new {#layout}
+
+A Marrow mod needs four files. Run `marrow new coords --ui` anywhere on disk (add `--gpu` for `marrow.Gpu` or `--world` for `marrow.WorldRead` / `marrow.WorldWrite`):
+
+:::files
+- `coords/`
+  - `marrow.blood` Declares id, Minecraft versions, caps, and hooks
+  - `package.blood` Lists dependencies (`caps: []`, `unloaded: ["marrow.blood"]`)
+  - `lib.blood` SDK v2 0-arg `needs { marrow.Core, ... }` hooks
+  - `tests.blood` In-memory `SimHost` test with `@budget(max_heap_allocs: 0)`
+:::
+
+## 2. Inspect lib.blood (SDK v2 hooks) {#code}
+
+SDK v2 hooks take **zero arguments** and declare only the split services they touch inside `needs { ... }`. The compiler provides those services inside a strict lexical `provide { ... }` sandbox derived from `marrow.blood`. Here `on_client_tick` needs only `marrow.Core`, and `on_hud_2d` draws a crisp `radius_px: 0` HUD plate with `marrow.Ui`.
+
+```blood title=coords/lib.blood
+namespace coords
+
+/// Runs once per client tick.
+pub fn on_client_tick() -> bool needs { marrow.Core } {
+    let tick: u64 = marrow.Core.tick()
+    if tick == 0u64 {
+        return false
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "coords: tick")
+    true
+}
+
+/// Draws a sharp Minecraft-style HUD plate and label.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui } {
+    let _tick: u64 = marrow.Core.tick()
+    let panel: marrow.Rect = marrow.rect(16.0f32, 16.0f32, 160.0f32, 32.0f32)
+    marrow.Ui.surface(panel, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: 0x100A12D8u32
+        rgba1: 0x100A12D8u32
+        radius_px: 0u8
+        border_half_px: 2u8
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: marrow.SURF_FLAG_BORDER
+    })
+    marrow.Ui.glyph_run("coords.lbl", "ready", 24.0f32, 26.0f32, 0u8, 1.0f32, 0xFAFAFAFFu32, marrow.GLYPH_FLAG_SHADOW)
+}
+```
+
+:::details Show marrow.blood and package.blood
+```blood title="coords/marrow.blood & coords/package.blood"
+// coords/marrow.blood
+Mod {
+    id: "coords"
+    name: "coords"
+    version: "0.1.0"
+    side: .Client
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    caps: [.Hud]
+    hooks: [.ClientTick, .Hud2d]
+    deps: []
+}
+
+// coords/package.blood
+Package {
+    name: "coords"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "marrow", caps: [] },
+    ]
+}
+```
+:::
+
+> [!NOTE] Four quick Blood syntax habits
+> `let` bindings are mutable by default (never write `let mut`), comments use `//`, numeric casts are methods like `.to_i64()`, and every top-level item starts with `pub` or `priv`.
+
+> [!WARNING] Compile-time capability rejection
+> Capabilities are checked before a single byte ships. `marrow test`, `marrow check`, and `marrow build` all verify every subscribed hook's `needs` clause against `marrow.blood` before running tests or generating dispatch code, pointing straight at your hook's file and line with the exact capability to add (and a migration hint if a hook still names a legacy SDK v1 service such as `marrow.Host`). If a call still slips past, the generated `provide` sandbox fails compilation with `rejected service_wiring`. See [Multi-tier packages](multi-tier-packages.md) for how `emit_fused_dispatch_v2` isolates each mod.
+
+### Capability to SDK v2 service {#cap-service-map}
+
+Every mod receives `marrow.Core` automatically. Each of the other 10 SDK v2 services requires the matching capability in `marrow.blood` (`.Host` unlocks `marrow.Admin`, `.WorldWrite` unlocks both `marrow.WorldWrite` and `marrow.Save`, and any one of four capabilities unlocks `marrow.Data`):
+
+| SDK v2 service | marrow.blood capability | What it unlocks |
+|---|---|---|
+| `marrow.Core` | Always granted | Tick/dt, version, logging, config reads, event context |
+| `marrow.Input` | `.Input` | Keys (`key_down`, `key_just_pressed`), pointer position, buttons, scroll, typed chars |
+| `marrow.Assets` | `.Assets` | Read-only packaged asset slices, localization lookups, existence probes |
+| `marrow.Net` | `.Net` | Framed custom channel packets (`send_server`, `send_player`, `send_tracking`, `recv`) |
+| `marrow.Admin` | `.Host` | Server commands (`exec_cmd`), weather, time, broadcast chat |
+| `marrow.Ui` | `.Hud` | 2D HUD surfaces, glyph runs, 9-slice sprites, slots, inputs, tooltips, semantic UI tree, open screen, clipboard, `send_chat` |
+| `marrow.Gpu` | `.Render` | FOV, camera pose and override, meshes, instanced draws, lines, beams, particles, textures |
+| `marrow.WorldRead` | `.WorldRead` | Read blocks, raycasts, light, biomes, redstone, entities, players, storage ports |
+| `marrow.WorldWrite` | `.WorldWrite` | Mutate blocks, spawn entities, damage, sound, drops, inventories, storage ports |
+| `marrow.Save` | `.WorldWrite` | Per-world binary blobs (`save_blob`, `load_blob`), dirty mark, config writes |
+| `marrow.Data` | Any of `.WorldRead`, `.Assets`, `.Gen`, `.Machine` | Tags, recipe counts, definition IDs, canonical hashes, packed `.clot` sections |
+
+## 3. Test in memory with SimHost {#test}
+
+`marrow.SimHost` implements all 136 opcodes across the 11 capability-split SDK v2 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
+
+```blood title=coords/tests.blood
+namespace coords
+
+@budget(max_heap_allocs: 0)
+priv fn idle_tick_zero_alloc() -> bool needs { marrow.Core } {
+    on_client_tick()
+}
+
+test "coords_smoke" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    provide { marrow.SimHost(s) } {
+        assert !idle_tick_zero_alloc()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.frame = 1u64
+    })
+    provide { marrow.SimHost(s) } {
+        assert on_client_tick()
+        on_hud_2d()
+    }
+    let ui_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        st.surfaces.len() >= 1u64 && st.tree.len() >= 1u64
+    })
+    assert ui_ok
+    marrow.sim_close(move s)
+}
+```
+
+## 4. Test, fuse --compile, and inspect {#bundle}
+
+Run the unit test, compile and fuse `coords` (or a parent `mods/` folder containing multiple mods) into a BLAKE3-verified `pack.clot`, and inspect the output JSON. Outside a Marrow checkout, pass `--sdk <dir>` or export `MARROW_SDK` pointing at a folder containing `packages/sdk/package.blood`.
+
+```sh title=Terminal
+export MARROW_SDK=/path/to/marrow
+marrow test coords
+marrow fuse --compile coords -o pack.clot --mc 26.1.2
+marrow inspect pack.clot --json
+```
+
+- **`pack.clot`:** Inspecting with `--json` lists `sections` (including `ASSET_VFS`), `bin_tables` containing `MMAP` (the `MVMAP` v1 symbol table) and the compiled host library (`BWIN` on Windows, `BMAC` on macOS, `BLNX` on Linux, plus the `BMOD` alias), and `class_patches` containing `MCPT` (`marrow/mcpt1`; pass `--no-vessel-patches` to emit an empty 24-byte table with `0` Vessel patches).
+- **`marrow.lock` (v2):** Written beside `pack.clot` (override with `--lock`). Contains `format_version: 2`, `union_hooks_mask`, `union_caps_mask`, and each `LockedMod` entry's 64-character lowercase `blake3_hex` digest, `caps_mask`, `hooks_mask`, and `deps`.
+- **`generated_dispatch.blood`:** Written beside `pack.clot` (override with `--dispatch`). Wraps each 0-arg hook call inside its capability-scoped `provide { ... }` block. `marrow fuse --compile` defaults to `--release` (pass `--dev` for faster unoptimized builds), auto-harvests `MCNT`, and supports `--assets-from` and `--merge-clot`; omit `--compile` to pack manifests and `assets/` only.
+
+## 5. Capture a screenshot headlessly {#capture}
+
+Start Minecraft with `--agent --headless` using your `pack.clot`, verify the `coords` node appears in `/tree`, and capture the final frame. See [Headless scripting, video & MCP](agents.md) for all drive verbs and [Live reload on save](hot-reload.md) for `marrow dev`.
+
+![Coordinates HUD panel (top-left)](/media/docs/first-mod-coords-hud.webp)
+
+Live Position HUD panel rendered over unmodified vanilla Minecraft 1.21.1.

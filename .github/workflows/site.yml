@@ -230,6 +230,7 @@ jobs:
           for sc in "$TC_ABS/share/blood/std-store" "$TC_ABS/std-store"; do
             if [ -d "$sc" ]; then
               export BLOOD_STD_STORE="$sc"
+              echo "BLOOD_STD_STORE=$sc" >> "$GITHUB_ENV"
               break
             fi
           done
@@ -237,8 +238,15 @@ jobs:
           rm -rf "$RUNNER_TEMP/blood-db"
           "$BLOOD_BIN" --no-color --db "$RUNNER_TEMP/blood-db" build cli.main --opt=2 -o "$RUNNER_TEMP/bin/marrow"
           chmod +x "$RUNNER_TEMP/bin/marrow"
+          echo "MARROW_BLOOD=$BLOOD_BIN" >> "$GITHUB_ENV"
           echo "MARROW_BIN=$RUNNER_TEMP/bin/marrow" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Build Bloodline for the docs
+        if: steps.blood-cfg.outputs.available == 'true'
+        uses: ./.github/actions/build-bloodline
+        with:
+          blood: ${{ env.MARROW_BLOOD }}
 
       - name: Set up Bun
         if: steps.blood-cfg.outputs.available == 'true'

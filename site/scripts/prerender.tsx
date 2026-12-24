@@ -9,10 +9,10 @@
 import { readdir, rm, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { CATALOG_MODS, CATALOG_PACKS, CATALOG_SHADERS } from "../src/data/catalogData";
-import { DOC_ALIASES, DOC_BY_SLUG, DOC_PAGES } from "../src/data/docsData";
 import { SITE_COUNTS } from "../src/data/siteData";
 import { HERO_TRAILER } from "../src/data/trailer.generated";
 import { API_MANIFEST, API_METADATA, WORKSPACE_PACKAGE_COUNT } from "../src/generated/apiManifest";
+import { DOC_PAGES } from "../src/generated/docs";
 import { RECEIPT_SUMMARY } from "../src/generated/receipts";
 
 const SITE_DIR = resolve(import.meta.dir, "..");
@@ -139,7 +139,6 @@ interface RouteSpec {
   title: string;
   description: string;
   ogImage?: string;
-  canonicalPath?: string;
   noSitemap?: boolean;
 }
 
@@ -152,32 +151,6 @@ const ROUTES: RouteSpec[] = [
       "Marrow is a free, open-source Minecraft mod loader built from scratch in Blood. Mods compile to native code and pack into a single .clot file, with shaderpacks and live reload built in.",
     ogImage: HERO_TRAILER.poster.src,
   },
-  {
-    url: "/docs",
-    outFile: "docs/index.html",
-    title: "Docs | Marrow",
-    description: "Build, test, and run Minecraft mods written in Blood.",
-    ogImage: DEFAULT_OG_IMAGE,
-  },
-  ...DOC_PAGES.map((doc) => ({
-    url: `/docs/${doc.slug}`,
-    outFile: `docs/${doc.slug}/index.html`,
-    title: `${doc.title} | Marrow Docs`,
-    description: doc.summary,
-    ogImage: DEFAULT_OG_IMAGE,
-  })),
-  ...Object.entries(DOC_ALIASES).map(([alias, target]) => {
-    const doc = DOC_BY_SLUG[target] ?? DOC_PAGES[0];
-    return {
-      url: `/docs/${target}`,
-      outFile: `docs/${alias}/index.html`,
-      title: `${doc.title} | Marrow Docs`,
-      description: doc.summary,
-      ogImage: DEFAULT_OG_IMAGE,
-      canonicalPath: `/docs/${target}`,
-      noSitemap: true,
-    };
-  }),
   {
     url: "/mods",
     outFile: "mods/index.html",
@@ -265,6 +238,13 @@ const ROUTES: RouteSpec[] = [
     ogImage: "/media/standalone-laserio-beams.webp",
   },
 ];
+
+/** Old guide addresses and where they moved. */
+const DOC_ALIASES: Record<string, string> = {
+  "worldgen-and-factories": "first-machine",
+  start: "quickstart",
+  "bloodstream-shaders": "first-shaderpack-glsl",
+};
 
 function escapeAttr(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -372,7 +352,7 @@ Derived directly from \`tests/bench/receipts/*.json\`.
 - Standalone Minecraft 1.21.1 FPS (\`RD=12\`, Java 21, LWJGL 3.3.3, preliminary 10 s unified \`bench-probe.jar\`, 3-trial receipts pending): RTX 3080 Ti Laptop 482.8 med FPS (+31.2% vs Vanilla 368.1, -71.1% vs Sodium stack 1,672.5); Apple M4 552.0 med FPS (+9.9% vs Vanilla 502.2, -23.8% vs Sodium stack 724.0). Earlier asymmetric-timer receipts were retracted.
 ## Routes
 - ${ORIGIN}/
-- ${ORIGIN}/docs/
+- ${ORIGIN}/docs/ (all guides in one file: ${ORIGIN}/docs/llms-full.txt)
 - ${ORIGIN}/api/
 - ${ORIGIN}/playground/
 - ${ORIGIN}/llms.txt
@@ -381,7 +361,7 @@ Derived directly from \`tests/bench/receipts/*.json\`.
 
 function buildSitemap(): string {
   const urls = ROUTES.filter((r) => r.url !== "/404" && !r.noSitemap)
-    .map((r) => `  <url><loc>${ORIGIN}${withTrailingSlash(r.canonicalPath ?? r.url)}</loc></url>`)
+    .map((r) => `  <url><loc>${ORIGIN}${withTrailingSlash(r.url)}</loc></url>`)
     .join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
@@ -606,7 +586,7 @@ async function main() {
       const canonical =
         route.url === "/404"
           ? ORIGIN + "/"
-          : ORIGIN + withTrailingSlash(route.canonicalPath ?? route.url);
+          : ORIGIN + withTrailingSlash(route.url);
       const ogImg = ORIGIN + (route.ogImage ?? DEFAULT_OG_IMAGE);
       const metaTags = [
         `<link rel="canonical" href="${escapeAttr(canonical)}" />`,
@@ -671,6 +651,13 @@ async function main() {
 
   await Bun.write(join(DIST_DIR, "llms.txt"), buildLlmsTxt());
   await Bun.write(join(DIST_DIR, "sitemap.xml"), buildSitemap());
+  for (const [alias, slug] of Object.entries(DOC_ALIASES)) {
+    const to = `/docs/${slug}/`;
+    await Bun.write(
+      join(DIST_DIR, "docs", alias, "index.html"),
+      `<!doctype html><title>Moved</title><link rel="canonical" href="${ORIGIN}${to}"><meta http-equiv="refresh" content="0;url=${to}"><a href="${to}">This guide moved.</a>\n`
+    );
+  }
 
   await rm(SSR_DIR, { recursive: true, force: true });
 

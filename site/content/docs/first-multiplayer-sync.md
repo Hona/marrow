@@ -1,0 +1,300 @@
+---
+title: Multiplayer sync
+description: Sync a kiln counter and container clicks between server and client with BitWriter/BitReader, ChunkTracker, and ScreenTable anti-dupe checks, and reject spoofed out-of-range clicks.
+---
+
+> [!IMPORTANT] Status
+> Live in Marrow SDK v2.
+
+**Goal:** Pack an Ember Kiln counter with `net.BitWriter` and `net.BitReader`, broadcast updates only when players watch that chunk via `net.ChunkTracker`, and guard container clicks with `net.ScreenTable` anti-dupe validation. Then verify a spoofed out-of-range click is rejected cleanly.
+
+## 1. Where every file lives {#files}
+
+:::files
+- `ember/`
+  - `marrow.blood` Add `.Net` to `caps`; hooks `.ServerTick`, `.ClientTick`, `.NetC2s`, `.NetS2c`
+  - `package.blood` Add `net` and `marrow` deps (`caps: []`)
+  - `sync.blood` Bit-packed packets, `ChunkTracker`, `DirtyFields`, and `ScreenTable`
+  - `sync_tests.blood` `SimHost` round-trip plus out-of-range and stale-revision rejections
+:::
+
+## 2. Encode packets and validate clicks {#code}
+
+Never trust coordinates or sender IDs inside a client packet. `net.validate_click` checks seven rules in zero allocations: open session, matching `container_id`, exact `revision`, matching dimension, in-bounds `slot_idx`, finite coordinates, and squared distance from block center `(bx + 0.5, by + 0.5, bz + 0.5)` within `max_dist_sq`.
+
+Pair `net.ChunkTracker` with `marrow.Net.send_tracking` so empty chunks emit zero packets and every viewer receives the update in one call. For interned item component metadata sync over `marrow:component_delta` (`MCD1`), see [Data components and legacy NBT](data-components-and-nbt.md).
+
+```blood title=ember/sync.blood
+namespace ember
+
+/// Channel name for server-to-client kiln counter updates.
+pub const CHAN_KILN_SYNC: str = "ember:kiln_sync"
+
+/// Channel name for client-to-server kiln slot clicks.
+pub const CHAN_KILN_CLICK: str = "ember:kiln_click"
+
+/// Dirty-field bit marking the kiln counter for broadcast.
+pub const FIELD_COUNTER: u8 = 0u8
+
+/// Maximum squared reach distance from kiln center (8.0 blocks).
+pub const KILN_MAX_REACH_SQ: f64 = 64.0f64
+
+/// Compact counter snapshot streamed to players watching a kiln chunk.
+@derive(Copy, Eq)
+pub struct KilnSyncMsg {
+    /// Kiln container identifier.
+    pub container_id: u32
+    /// Total items smelted so far.
+    pub smelted: u64
+    /// Whether the kiln is currently burning fuel.
+    pub lit: bool
+}
+
+/// Client request to interact with one slot in an open kiln screen.
+@derive(Copy, Eq)
+pub struct KilnClickMsg {
+    /// Target container identifier.
+    pub container_id: u32
+    /// Zero-based slot index.
+    pub slot_idx: u32
+    /// Expected server screen revision (blocks replay and stale clicks).
+    pub revision: u32
+}
+
+/// Server-side networking state for one showcase Ember Kiln at `(0, 64, 2)`.
+pub struct KilnNetServer {
+    /// Tracks which players are currently watching each chunk.
+    pub tracker: net.ChunkTracker
+    /// Tracks which fields changed since the last sync flush.
+    pub dirty: net.DirtyFields
+    /// Authoritative open container sessions for anti-dupe validation.
+    pub screens: net.ScreenTable
+    /// Reusable player ID scratch buffer for chunk viewer queries.
+    pub viewers: Vec<u32>
+    /// Current authoritative kiln counter.
+    pub state: KilnSyncMsg
+}
+
+/// Creates a server-side `KilnNetServer` ready to accept viewers and clicks.
+pub fn KilnNetServer.new() -> KilnNetServer {
+    KilnNetServer {
+        tracker: net.ChunkTracker.new()
+        dirty: net.DirtyFields.new()
+        screens: net.ScreenTable.new()
+        viewers: Vec.new<u32>()
+        state: KilnSyncMsg { container_id: 42u32, smelted: 0u64, lit: false }
+    }
+}
+
+/// Encodes `msg` into compact varints plus 1 flag bit.
+pub fn encode_kiln_sync(msg: KilnSyncMsg) -> Vec<u8> {
+    let w: net.BitWriter = net.BitWriter.new()
+    w.write_var_u32(msg.container_id)
+    w.write_var_u64(msg.smelted)
+    w.write_bit(msg.lit)
+    w.finish()
+}
+
+/// Decodes a `KilnSyncMsg` produced by `encode_kiln_sync`.
+pub fn decode_kiln_sync(raw: [u8]) -> KilnSyncMsg fails { net.NetError } {
+    let r: net.BitReader = net.BitReader.new(raw)
+    let cid: u32 = r.read_var_u32()?
+    let smelted: u64 = r.read_var_u64()?
+    let lit: bool = r.read_bit()?
+    KilnSyncMsg { container_id: cid, smelted: smelted, lit: lit }
+}
+
+/// Encodes a client container click packet.
+pub fn encode_kiln_click(msg: KilnClickMsg) -> Vec<u8> {
+    let w: net.BitWriter = net.BitWriter.new()
+    w.write_var_u32(msg.container_id)
+    w.write_var_u32(msg.slot_idx)
+    w.write_var_u32(msg.revision)
+    w.finish()
+}
+
+/// Decodes a client container click packet.
+pub fn decode_kiln_click(raw: [u8]) -> KilnClickMsg fails { net.NetError } {
+    let r: net.BitReader = net.BitReader.new(raw)
+    let cid: u32 = r.read_var_u32()?
+    let slot: u32 = r.read_var_u32()?
+    let rev: u32 = r.read_var_u32()?
+    KilnClickMsg { container_id: cid, slot_idx: slot, revision: rev }
+}
+
+/// Opens the kiln screen for `player_id` and returns the assigned revision.
+pub fn open_kiln_screen(mut srv: KilnNetServer, player_id: u32) -> u32 {
+    srv.screens.open_screen(
+        player_id,
+        1u32,
+        srv.state.container_id,
+        0i32,
+        0i32,
+        64i32,
+        2i32,
+        KILN_MAX_REACH_SQ,
+        3u32,
+    )
+}
+
+/// Validates a client click against the server's tracked player pose and dimension.
+pub fn apply_kiln_click(
+    mut srv: KilnNetServer,
+    player_id: u32,
+    click: KilnClickMsg,
+    px: f64,
+    py: f64,
+    pz: f64,
+    pdim: i32,
+) -> bool needs { marrow.Core } {
+    let ok: bool = net.validate_click(
+        srv.screens,
+        player_id,
+        click.container_id,
+        click.slot_idx,
+        click.revision,
+        px,
+        py,
+        pz,
+        pdim,
+    )
+    if !ok {
+        marrow.Core.log(marrow.LogLevel.Warn, "rejected spoofed kiln click")
+        return false
+    }
+    srv.state.smelted += 1u64
+    srv.state.lit = true
+    srv.dirty.mark(FIELD_COUNTER)
+    let _: Option<u32> = srv.screens.bump_revision(player_id)
+    true
+}
+
+/// Flushes a dirty kiln counter only when at least one player watches chunk `(0, 0)`.
+pub fn flush_kiln_sync(mut srv: KilnNetServer) -> u32 needs { marrow.Net } {
+    if !srv.dirty.any() {
+        return 0u32
+    }
+    let count: u32 = srv.tracker.viewers_of_chunk(0i32, 0i32, 0i32, mut srv.viewers)
+    if count == 0u32 {
+        return 0u32
+    }
+    let pkt: Vec<u8> = encode_kiln_sync(srv.state)
+    // Multicast server-to-client to players tracking chunk (0, 0) in dim 0.
+    // Clients send clicks via marrow.Net.send_server(ch, bytes) and poll replies via marrow.Net.recv(ch, mut buf).
+    let _: bool = marrow.Net.send_tracking(0i32, 0i32, 0i32, net.channel_hash(CHAN_KILN_SYNC), pkt.view_of())
+    srv.dirty.clear()
+    count
+}
+```
+
+:::details Show sync_tests.blood (SimHost + spoofed click rejection)
+```blood title=ember/sync_tests.blood
+namespace ember
+
+test "syncs counter to chunk viewers and rejects spoofed out-of-range clicks" {
+    let srv: KilnNetServer = KilnNetServer.new()
+    let entered: Vec<net.ChunkPos> = Vec.new<net.ChunkPos>()
+    let left: Vec<net.ChunkPos> = Vec.new<net.ChunkPos>()
+
+    // Player 7 watches chunk (0, 0); player 9 watches far chunk (5, 5).
+    let near_chunks: [net.ChunkCoord; 1] = [net.ChunkCoord { cx: 0i32, cz: 0i32 }]
+    let far_chunks: [net.ChunkCoord; 1] = [net.ChunkCoord { cx: 5i32, cz: 5i32 }]
+    srv.tracker.update_player_chunks(7u32, 0i32, near_chunks, mut entered, mut left)
+    srv.tracker.update_player_chunks(9u32, 0i32, far_chunks, mut entered, mut left)
+
+    let rev1: u32 = open_kiln_screen(mut srv, 7u32)
+    let raw_click: Vec<u8> = encode_kiln_click(KilnClickMsg {
+        container_id: 42u32,
+        slot_idx: 0u32,
+        revision: rev1,
+    })
+
+    let sim = marrow.sim_new()
+    provide { marrow.SimHost(sim) } {
+        let parsed: Result<KilnClickMsg, net.NetError> = try decode_kiln_click(raw_click.view_of())
+        match parsed {
+            .Ok { value } => {
+                // Valid in-range click (2.5 blocks away) succeeds and bumps revision.
+                assert apply_kiln_click(mut srv, 7u32, value, 2.5f64, 64.5f64, 2.5f64, 0i32)
+                assert srv.state.smelted == 1u64
+
+                // Replaying stale rev1 is rejected.
+                assert !apply_kiln_click(mut srv, 7u32, value, 2.5f64, 64.5f64, 2.5f64, 0i32)
+            },
+            .Err { error } => {
+                let _ = error
+                assert false
+            },
+        }
+
+        // Spoofed click from 90 blocks away with current rev2 is rejected.
+        let spoof: KilnClickMsg = KilnClickMsg {
+            container_id: 42u32,
+            slot_idx: 0u32,
+            revision: rev1 + 1u32,
+        }
+        assert !apply_kiln_click(mut srv, 7u32, spoof, 90.0f64, 64.5f64, 2.5f64, 0i32)
+        assert srv.state.smelted == 1u64
+
+        // Only 1 viewer (player 7) is watching chunk (0, 0).
+        assert flush_kiln_sync(mut srv) == 1u32
+    }
+    marrow.sim_close(move sim)
+}
+```
+:::
+
+## 3. Test and fuse {#build}
+
+```sh title=Terminal
+marrow test ember
+marrow fuse --compile ember -o pack.clot
+```
+
+## 4. Hot-reload reach distance with marrow dev {#tweak}
+
+Run `marrow dev ember` and tighten `KILN_MAX_REACH_SQ` from `64.0f64` (8 blocks) to `25.0f64` (5 blocks). Newly opened kiln screens enforce the tighter reach right away.
+
+```blood title=ember/sync.blood
+// Before:
+// pub const KILN_MAX_REACH_SQ: f64 = 64.0f64
+// After:
+pub const KILN_MAX_REACH_SQ: f64 = 25.0f64
+```
+
+## 5. Verify a spoofed click is rejected {#drive}
+
+Open the kiln screen, click slot `0` in range, teleport `90` blocks away, send a spoofed `click_slot` action, and confirm `marrow drive logs` prints `rejected spoofed kiln click`.
+
+:::tabs
+```sh label=CLI
+marrow drive goto 2 64 2
+marrow drive interact 0 64 2
+marrow drive act '{"type":"click_slot","screen_id":1,"rev":1,"region":"container","index":0,"action":"pickup"}'
+marrow drive wait --frames 2
+marrow drive shot --stage ui -o sync-accepted.png
+marrow drive act '{"type":"teleport","pos":[90.0,64.0,2.0],"dim":0,"yaw":0,"pitch":0}'
+marrow drive act '{"type":"click_slot","screen_id":1,"rev":2,"region":"container","index":0,"action":"pickup"}'
+marrow drive wait --frames 2
+marrow drive logs --since 0
+marrow drive shot --stage ui -o sync-rejected.png
+```
+
+```json label=MCP
+[
+  { "tool": "mc_act", "arguments": { "type": "interact", "pos": [0, 64, 2], "face": "east", "u": 0.5, "v": 0.5, "sneak": false } },
+  { "tool": "mc_act", "arguments": { "type": "teleport", "pos": [90.0, 64.0, 2.0], "dim": 0, "yaw": 0, "pitch": 0 } },
+  { "tool": "mc_act", "arguments": { "type": "click_slot", "screen_id": 1, "rev": 2, "region": "container", "index": 0, "action": "pickup" } },
+  { "tool": "mc_logs", "arguments": { "since": 0 } },
+  { "tool": "mc_screenshot", "arguments": { "stage": "ui" } }
+]
+```
+:::
+
+:::compare
+![In range](/media/docs/first-multiplayer-sync-compare-before.webp)
+
+![Out of range](/media/docs/first-multiplayer-sync-compare-after.webp)
+:::
+
+The server increments the counter only when ScreenTable.validate_click passes every check.

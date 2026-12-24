@@ -10,7 +10,7 @@ import { ModsShowcaseBeat } from "../components/ModsShowcaseBeat";
 import { NativeUiBeat } from "../components/NativeUiBeat";
 import { ShaderWipeBeat } from "../components/ShaderWipeBeat";
 import { formatMiB, formatMs, LOADER_SIZES, PIPELINE_METRICS } from "../data/benchmarks";
-import { COMING_FROM_COUNT } from "../generated/docsMeta";
+import { COMING_FROM_COUNT } from "../generated/docs";
 import { COMING_FROM_LINKS } from "../data/siteData";
 import { RECEIPT_SUMMARY } from "../generated/receipts";
 import { Link } from "../lib/router";

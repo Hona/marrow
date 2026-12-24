@@ -37,6 +37,11 @@ function normalizePath(raw: string): { path: string; hash: string; url: string }
   return { path: pathname + query, hash, url: publicPath + query + hash };
 }
 
+/** Bloodline builds the docs as their own pages, so links to them load like any other site. */
+function isDocs(to: string): boolean {
+  return /^\/docs(?:[/?#]|$)/.test(to);
+}
+
 export function RouterProvider({ initialUrl, children }: { initialUrl?: string; children: ReactNode }) {
   const [loc, setLoc] = useState<LocationState>(() => {
     if (initialUrl) {
@@ -63,6 +68,10 @@ export function RouterProvider({ initialUrl, children }: { initialUrl?: string; 
   const navigate = useCallback(
     (to: string, opts?: NavigateOptions) => {
       if (typeof window === "undefined") return;
+      if (isDocs(to)) {
+        window.location.assign(to);
+        return;
+      }
       const next = normalizePath(to);
       const prev = locRef.current;
       const samePath = next.path === prev.path;
@@ -133,7 +142,8 @@ export function Link({
       e.shiftKey ||
       e.altKey ||
       rest.target === "_blank" ||
-      /^https?:|^mailto:/.test(href)
+      /^https?:|^mailto:/.test(href) ||
+      isDocs(href)
     ) {
       return;
     }

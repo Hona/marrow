@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { resolveDocSlugLight as resolveDocSlug } from "../generated/docsMeta";
 import { Link, useRoute } from "../lib/router";
 import { useStore } from "../lib/store";
 import { IconDiscord, IconGitHub, IconSearch, IconX } from "./Icons";
@@ -18,11 +17,6 @@ export function TopNav() {
 
   const cleanPath = path.split("?", 1)[0];
   const isHome = cleanPath === "/";
-  const isDocsIndex = cleanPath === "/docs";
-  const isDocsGuide =
-    cleanPath.startsWith("/docs/") && Boolean(resolveDocSlug(cleanPath.slice("/docs/".length)));
-  const isDocs = isDocsIndex || isDocsGuide;
-  const docsCurrent = isDocsIndex ? "page" : isDocsGuide ? "location" : undefined;
   const isMods = cleanPath === "/mods" || cleanPath.startsWith("/mods/");
   const isPacks = cleanPath === "/packs" || cleanPath.startsWith("/packs/");
   const isShaders = cleanPath === "/shaders" || cleanPath.startsWith("/shaders/");
@@ -67,12 +61,7 @@ export function TopNav() {
             >
               Shaders
             </Link>
-            <Link
-              href="/docs/"
-              className="nav-link"
-              data-active={isDocs || undefined}
-              aria-current={docsCurrent}
-            >
+            <Link href="/docs/" className="nav-link">
               Docs
             </Link>
             <Link

@@ -182,6 +182,21 @@ marrow extract-baselines --dll ./marrow.dll --agent-jar ./marrow-agent-core.jar 
 # bench-ab also supports --clot-arm-b <path>, --hide-hud, --hide-hand, --ignore-zero-cpu-daemons, and --ignore-idle-process <name>
 ```
 
+### Build the site and docs
+
+The guides are Markdown in [`site/content/docs`](site/content/docs), built by [Bloodline](https://github.com/G9Pedro/bloodline). It needs Blood `v0.0.19` and Clang 16+. From the root of this repository, build it at the commit CI pins and put it on `PATH`:
+
+```sh
+ref=$(sed -n 's/.*BLOODLINE_REF: //p' .github/actions/build-bloodline/action.yml)
+git clone https://github.com/G9Pedro/bloodline ../bloodline
+(cd ../bloodline && git checkout "$ref" && blood pkg fetch && blood build --opt=2 -o bloodline)
+export PATH="$PWD/../bloodline:$PATH"
+
+cd site && bun install
+bun run dev:docs                         # the guides, with live reload
+bun run build                            # the whole site (also needs marrow on PATH)
+```
+
 ## Docs & license
 
 - [`AGENTS.md`](AGENTS.md) - repository rules, portability contract, and Definition of Done
