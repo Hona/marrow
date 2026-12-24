@@ -962,6 +962,7 @@ priv struct DevTrapLog {
     priv mod_id: str
     priv msg: str
     priv trap_msg: str
+    priv quarantined: bool
 }
 
 priv fn dev_push_mod_ids_json(mut jb: std.bytes.Bytes, mod_ids: Vec<str>) {
@@ -989,6 +990,8 @@ priv fn dev_format_trap_json(ev: DevTrapLog) -> str {
     json_push_str(mut jb, ev.msg)
     jb.push_str(",\"trap_msg\":")
     json_push_str(mut jb, ev.trap_msg)
+    jb.push_str(",\"quarantined\":")
+    jb.push_str(if ev.quarantined { "true" } else { "false" })
     jb.push_byte('}')
     bytes_to_str_lossy(jb)
 }
@@ -1013,11 +1016,8 @@ priv fn dev_collect_trap_logs(
         }
         let msg: str = eb_json_field_str(entry, "msg") ?? ""
         let trap_msg: str = eb_json_field_str(entry, "trap_msg") ?? ""
-        let is_trap: bool = trap_msg.len() > 0u64
-            || msg.contains("quarantined")
-            || msg.contains("trap")
-            || msg.contains("Trap")
-        if is_trap {
+        let quarantined: bool = eb_json_field_bool(entry, "quarantined") ?? false
+        if trap_msg.len() > 0u64 || quarantined {
             let level: u64 = eb_json_field_u64(entry, "level") ?? 2u64
             out.push(DevTrapLog {
                 seq: seq
@@ -1025,6 +1025,7 @@ priv fn dev_collect_trap_logs(
                 mod_id: move mid
                 msg: move msg
                 trap_msg: move trap_msg
+                quarantined: quarantined
             })
         }
     }
@@ -5763,7 +5764,7 @@ test "cli_issue_65_drive_mcp_and_dev_ergonomics" {
     assert traps.len() == 1u64
     let tj: str = dev_format_trap_json(traps[0u64])
     assert_valid_json_str(tj)
-    assert tj.contains("\"event\":\"trap\"") && tj.contains("\"mod_id\":\"alpha\"") && tj.contains("\"trap_msg\":\"div0\"")
+    assert tj.contains("\"event\":\"trap\"") && tj.contains("\"mod_id\":\"alpha\"") && tj.contains("\"trap_msg\":\"div0\"") && tj.contains("\"quarantined\":false")
 
     // 65.6 / 65.8 / 62.9: cmd_mcp, cmd_drive, cmd_dev help and --json errors
     let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
@@ -5809,6 +5810,67 @@ test "cli_issue_65_drive_mcp_and_dev_ergonomics" {
         assert cmd_dev(["dev", "--db", "--json"]) == 2u8
         assert install_capture_take(out_cap).contains("\"ok\":false")
     }
+}
+
+test "cli_dev_collect_trap_logs_uses_structured_fields_only" {
+    let benign_msgs: [str; 3] = ["trapdoor opened", "Trapped chest filled", "quarantined item"]
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"next_seq\":20,\"entries\":[")
+    let seq: u64 = 1u64
+    let first: bool = true
+    let lv: u64 = 0u64
+    while lv <= 2u64 {
+        let mi: u64 = 0u64
+        while mi < 3u64 {
+            if !first {
+                jb.push_byte(',')
+            }
+            first = false
+            jb.push_str("{\"seq\":")
+            jb.push_u64(seq)
+            jb.push_str(",\"level\":")
+            jb.push_u64(lv)
+            jb.push_str(",\"mod_id\":\"alpha\",\"msg\":")
+            json_push_str(mut jb, benign_msgs[mi])
+            jb.push_str(",\"trap_msg\":\"\"")
+            if lv != 1u64 {
+                jb.push_str(",\"quarantined\":false")
+            }
+            jb.push_byte('}')
+            seq += 1u64
+            mi += 1u64
+        }
+        lv += 1u64
+    }
+    // Non-boolean quarantined field must not trigger a trap event.
+    jb.push_str(",{\"seq\":10,\"level\":2,\"mod_id\":\"alpha\",\"msg\":\"trapdoor jammed\",\"trap_msg\":\"\",\"quarantined\":\"true\"}")
+    // Unwatched mod trap and quarantine are ignored.
+    jb.push_str(",{\"seq\":11,\"level\":2,\"mod_id\":\"other\",\"msg\":\"mod quarantined after 3 traps in 60s\",\"trap_msg\":\"boom\",\"quarantined\":true}")
+    // Real trap (non-quarantining), real 3-in-60s quarantine with trap_msg,
+    // and real runtime quarantine with empty trap_msg (post-rehearsal reload failure).
+    jb.push_str(",{\"seq\":12,\"level\":2,\"mod_id\":\"alpha\",\"msg\":\"mod trapped\",\"trap_msg\":\"index out of bounds\",\"quarantined\":false}")
+    jb.push_str(",{\"seq\":13,\"level\":2,\"mod_id\":\"alpha\",\"msg\":\"mod quarantined after 3 traps in 60s\",\"trap_msg\":\"boom #3\",\"quarantined\":true}")
+    jb.push_str(",{\"seq\":14,\"level\":2,\"mod_id\":\"alpha\",\"msg\":\"reload failed, the mod is stopped, it saved no state: init failed\",\"trap_msg\":\"\",\"quarantined\":true}")
+    jb.push_str("]}")
+
+    let cur_seq: u64 = 1u64
+    let traps: Vec<DevTrapLog> = dev_collect_trap_logs(bytes_to_str_lossy(jb), ["alpha"], mut cur_seq)
+    assert cur_seq == 20u64
+    assert traps.len() == 3u64
+
+    assert traps[0u64].seq == 12u64 && traps[0u64].trap_msg == "index out of bounds" && !traps[0u64].quarantined
+    assert traps[1u64].seq == 13u64 && traps[1u64].trap_msg == "boom #3" && traps[1u64].quarantined
+    assert traps[2u64].seq == 14u64 && traps[2u64].trap_msg == "" && traps[2u64].quarantined
+
+    let j0: str = dev_format_trap_json(traps[0u64])
+    let j1: str = dev_format_trap_json(traps[1u64])
+    let j2: str = dev_format_trap_json(traps[2u64])
+    assert_valid_json_str(j0)
+    assert_valid_json_str(j1)
+    assert_valid_json_str(j2)
+    assert j0.contains("\"event\":\"trap\"") && j0.contains("\"trap_msg\":\"index out of bounds\"") && j0.contains("\"quarantined\":false")
+    assert j1.contains("\"event\":\"trap\"") && j1.contains("\"trap_msg\":\"boom #3\"") && j1.contains("\"quarantined\":true")
+    assert j2.contains("\"event\":\"trap\"") && j2.contains("\"trap_msg\":\"\"") && j2.contains("\"quarantined\":true")
 }
 
 test "cli_install_prism_26_4_1_mmc_pack_cfg_defaults_and_flatworld" {

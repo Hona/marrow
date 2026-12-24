@@ -466,6 +466,7 @@ test "record_mod_trap 3-in-60 sliding window, boundary, frame-0, and clear" {
     assert srv.logs[0u64].level == 2u8
     assert srv.logs[0u64].mod_id == "m0"
     assert srv.logs[0u64].trap_msg == "t3"
+    assert srv.logs[0u64].quarantined
 
     // Repeated trap on already-quarantined slot stays true without double-counting quarantined_count.
     assert record_mod_trap(mut srv, 0u32, 1u64, "m0", "t4")
@@ -522,7 +523,9 @@ test "note_loader_trap logs every trap and recompute_quarantined_count stays exa
     assert srv.mod_enabled[5u64]
     assert srv.logs.len() == 2u64
     assert srv.logs[0u64].mod_id == "trapper" && srv.logs[0u64].msg == "mod trapped"
+    assert srv.logs[0u64].trap_msg == "boom 1" && !srv.logs[0u64].quarantined
     assert srv.logs[1u64].mod_id == "trapper" && srv.logs[1u64].msg == "mod trapped"
+    assert srv.logs[1u64].trap_msg == "boom 2" && !srv.logs[1u64].quarantined
 
     note_loader_trap(mut srv, 5u32, "trapper", "boom 3", true)
     assert srv.traps.counts[5u64] == 3u32
@@ -533,6 +536,7 @@ test "note_loader_trap logs every trap and recompute_quarantined_count stays exa
     assert srv.logs.len() == 3u64
     assert srv.logs[2u64].mod_id == "trapper"
     assert srv.logs[2u64].msg == "mod quarantined after 3 traps in 60s"
+    assert srv.logs[2u64].trap_msg == "boom 3" && srv.logs[2u64].quarantined
 
     // Out-of-range slot is ignored cleanly.
     note_loader_trap(mut srv, 256u32, "oob", "ignored", true)
@@ -586,8 +590,10 @@ test "record_log ring wrap past 512 and JSON escaping" {
             let last_msg: str = last.field("msg")?.as_str()?
             let last_mod: str = last.field("mod_id")?.as_str()?
             let last_trap: str = last.field("trap_msg")?.as_str()?
+            let last_q: bool = last.field("quarantined")?.as_bool()?
             nseq == 602u64 && first_seq == 90u64 && last_seq == 601u64
                 && last_msg == special && last_mod == "m\"1" && last_trap == "trap\\x"
+                && !last_q
         } catch {
             std.json.Bad { .. } => false,
         }
@@ -3234,4 +3240,51 @@ test "issue_65_job_done_outcome_last_job_keys_and_log_filters" {
     assert lall == 200u16 && ball.contains("slow_frame")
     let (lbad, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs?hide_slow_frame=maybe", 700u64, "")
     assert lbad == 400u16
+}
+
+test "GET /logs emits structured quarantined flag and non-empty trap_msg for traps" {
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, 40195u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Ordinary log lines mentioning trap/quarantined stay empty trap_msg and quarantined=false.
+    record_log(mut srv, 0u8, "alpha", "trapdoor opened", "")
+    record_log(mut srv, 1u8, "alpha", "Trapped chest filled", "")
+    record_log(mut srv, 2u8, "alpha", "quarantined item", "")
+
+    // Trap helpers populate a fallback trap_msg when passed an empty string.
+    note_loader_trap(mut srv, 1u32, "alpha", "", false)
+    note_loader_trap(mut srv, 1u32, "alpha", "", true)
+    assert !record_mod_trap(mut srv, 2u32, 10u64, "beta", "")
+    assert !record_mod_trap(mut srv, 2u32, 11u64, "beta", "")
+    assert record_mod_trap(mut srv, 2u32, 12u64, "beta", "")
+
+    // Explicit quarantine log without a trap_msg (for example post-rehearsal reload failure).
+    record_quarantine_log(mut srv, 2u8, "gamma", "reload failed, the mod is stopped, it saved no state: init failed", "")
+
+    let (st, body) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs", 0u64, "")
+    assert st == 200u16
+    let ok: bool = try {
+        let c: std.json.Cursor = std.json.Cursor.new(body)
+        let ents: std.json.Cursor = c.field("entries")?
+        let e0: std.json.Cursor = ents.index(0u64)?
+        let e1: std.json.Cursor = ents.index(1u64)?
+        let e2: std.json.Cursor = ents.index(2u64)?
+        let e3: std.json.Cursor = ents.index(3u64)?
+        let e4: std.json.Cursor = ents.index(4u64)?
+        let e5: std.json.Cursor = ents.index(5u64)?
+        let e6: std.json.Cursor = ents.index(6u64)?
+        c.field("next_seq")?.as_u64()? == 8u64
+            && e0.field("trap_msg")?.as_str()? == "" && !e0.field("quarantined")?.as_bool()?
+            && e1.field("trap_msg")?.as_str()? == "" && !e1.field("quarantined")?.as_bool()?
+            && e2.field("trap_msg")?.as_str()? == "" && !e2.field("quarantined")?.as_bool()?
+            && e3.field("trap_msg")?.as_str()? == "trap" && !e3.field("quarantined")?.as_bool()?
+            && e4.field("trap_msg")?.as_str()? == "trap" && e4.field("quarantined")?.as_bool()?
+            && e5.field("trap_msg")?.as_str()? == "trap" && e5.field("quarantined")?.as_bool()?
+            && e6.field("trap_msg")?.as_str()? == "" && e6.field("quarantined")?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok
 }

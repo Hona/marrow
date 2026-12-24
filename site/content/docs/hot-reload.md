@@ -113,3 +113,5 @@ Every native call runs behind Blood's automatic trap boundary. An out-of-bounds 
 
 > [!WARNING] 3 traps in 60 seconds pauses that mod slot
 > On the first or second trap, Marrow records the report in `GET /logs` and finishes the frame normally. Three traps inside 60 seconds quarantine just that mod slot so your frame rate stays smooth. Fix the bug, hit save, and the next live reload brings the slot straight back online.
+
+Each `GET /logs` entry includes `trap_msg` (non-empty for runtime traps) and `quarantined` (`true` when the entry moves a slot into quarantine). `marrow dev` (including `--json` `{"event":"trap",...}` output, which also includes `quarantined`) reports a trap only from those two fields, never by matching words inside `msg`.

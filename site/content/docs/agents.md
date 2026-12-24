@@ -36,7 +36,7 @@ Under the hood, `marrow/bot` queues structured jobs onto a `BotController` and e
 | interact \<x> \<y> \<z> \[face\] | Right-clicks a block or entity (opens screens, toggles switches). Optional `face`: `down\|up\|north\|south\|west\|east` or `0..5`. |
 | wait --frames \<n> | Pauses wall time and advances an exact number of rendered frames (`POST /wait`). |
 | shot -o \<file.png> | Captures a PNG (`--stage final\|world\|ui`, optional `--region x,y,w,h`). |
-| bench / logs | Reads frame-time telemetry (`GET /bench`) or log ring entries (`GET /logs?since=<seq>`). |
+| bench / logs | Reads frame-time telemetry (`GET /bench`) or log ring entries (`GET /logs?since=<seq>`, each with `seq`, `level`, `mod_id`, `msg`, `trap_msg`, and `quarantined`). |
 | POST /act (JSON) | Covers additional verbs: `dig`, `attack`, `fill_blocks`, `click_slot`, `teleport`, `give`, `spawn_entity`, `save_world`, `reload_world`, `set_time`, `set_weather`, and more. |
 | GET /events | Reads structured bot events (job done, chat, damage, stuck) via loopback HTTP. |
 | POST /record/start\|stop | Records `.mp4`, `.webm`, or lossless `.mvid` in `realtime` or `fixed_step` pacing (`GET /record/status`). |

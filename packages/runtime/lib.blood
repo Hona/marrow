@@ -3783,6 +3783,8 @@ priv fn reload_slot_with_dyn(
 ) -> Result<str, BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
     let root: u32 = loader_resolve_root_slot(core.loader, slot)
     let prev_sib: u32 = if root < MAX_MOD_SLOTS { core.loader.sibling_count[root.to_u64()].to_u32() } else { 0u32 }
+    let was_active: bool = loader_pack_has_active_slot(core.loader, root)
+    let was_quarantined: bool = loader_pack_has_quarantined_slot(core.loader, root)
     sync_bridge_for_bmod_init(core)
     let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
     let mod_id: str = prepare_dynamic_mod_context(core, root, wire.HOOK_INIT)
@@ -3848,7 +3850,13 @@ priv fn reload_slot_with_dyn(
             let label: str = if mod_id.len() > 0u64 { mod_id.clone() } else { "slot_${slot}" }
             let slot_i16: i16 = if root < MAX_MOD_SLOTS { root.to_i16() } else { DIAG_NO_MOD_SLOT }
             let _d: bool = rt_emit_diag(core, DIAG_SEV_ERROR, slot_i16, code, "${label} reload failed: ${msg}${hint}")
-            agent.record_log(mut core.agent, 2u8, mod_id, "reload failed, ${msg}", "")
+            let now_active: bool = loader_pack_has_active_slot(core.loader, root)
+            let now_quarantined: bool = loader_pack_has_quarantined_slot(core.loader, root)
+            if (was_active || !was_quarantined) && !now_active && now_quarantined {
+                agent.record_quarantine_log(mut core.agent, 2u8, mod_id, "reload failed, ${msg}", "")
+            } else {
+                agent.record_log(mut core.agent, 2u8, mod_id, "reload failed, ${msg}", "")
+            }
             .Err(BmodLoadError { code: error.code, msg: move msg })
         },
     }

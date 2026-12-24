@@ -183,6 +183,8 @@ pub struct LogEntry {
     pub msg: str
     /// Optional trap diagnostic message captured from a guarded mod call.
     pub trap_msg: str
+    /// `true` when this entry records a mod slot transitioning into quarantine.
+    pub quarantined: bool
 }
 
 /// Single custom structured event stored inside `AgentServer.custom_events`.
@@ -1626,14 +1628,21 @@ pub fn record_draw_calls(mut srv: AgentServer, n: u32) {
     }
 }
 
-/// Appends a structured log entry to the bounded `MAX_LOGS` (512) circular ring buffer.
-pub fn record_log(mut srv: AgentServer, level: u8, mod_id: str, msg: str, trap_msg: str) {
+priv fn push_log_entry(
+    mut srv: AgentServer,
+    level: u8,
+    mod_id: str,
+    msg: str,
+    trap_msg: str,
+    quarantined: bool,
+) {
     let entry: LogEntry = LogEntry {
         seq: srv.next_log_seq,
         level: level,
         mod_id: mod_id.clone(),
         msg: msg.clone(),
         trap_msg: trap_msg.clone(),
+        quarantined: quarantined,
     }
     if srv.next_log_seq < 18446744073709551615u64 {
         srv.next_log_seq += 1u64
@@ -1644,6 +1653,17 @@ pub fn record_log(mut srv: AgentServer, level: u8, mod_id: str, msg: str, trap_m
         srv.logs[srv.log_head] = move entry
         srv.log_head = (srv.log_head + 1u64) % MAX_LOGS
     }
+}
+
+/// Appends a structured log entry to the bounded `MAX_LOGS` (512) circular ring buffer.
+pub fn record_log(mut srv: AgentServer, level: u8, mod_id: str, msg: str, trap_msg: str) {
+    push_log_entry(mut srv, level, mod_id, msg, trap_msg, false)
+}
+
+/// Appends a structured quarantine log entry (`quarantined: true`) to the bounded `MAX_LOGS`
+/// (512) circular ring buffer.
+pub fn record_quarantine_log(mut srv: AgentServer, level: u8, mod_id: str, msg: str, trap_msg: str) {
+    push_log_entry(mut srv, level, mod_id, msg, trap_msg, true)
 }
 
 priv fn copy_slice_to_str(s: [u8]) -> str {
@@ -2030,7 +2050,8 @@ pub fn record_mod_trap(
     let newly_q: bool = record_trap_sample(mut srv.traps, slot, frame_idx)
     if newly_q {
         srv.mod_enabled[s] = false
-        record_log(mut srv, 2u8, mod_id, "mod quarantined after 3 traps in 60 frames", trap_msg)
+        let eff_trap: str = if trap_msg.len() > 0u64 { trap_msg.clone() } else { "trap" }
+        push_log_entry(mut srv, 2u8, mod_id, "mod quarantined after 3 traps in 60 frames", eff_trap, true)
         return true
     }
     was_q
@@ -2073,12 +2094,13 @@ pub fn note_loader_trap(
     if srv.traps.total_traps < 0xFFFFFFFFu32 {
         srv.traps.total_traps += 1u32
     }
+    let eff_trap: str = if trap_msg.len() > 0u64 { trap_msg.clone() } else { "trap" }
     if newly_quarantined {
         srv.traps.quarantined[s] = true
         srv.mod_enabled[s] = false
-        record_log(mut srv, 2u8, mod_id, "mod quarantined after 3 traps in 60s", trap_msg)
+        push_log_entry(mut srv, 2u8, mod_id, "mod quarantined after 3 traps in 60s", eff_trap, true)
     } else {
-        record_log(mut srv, 2u8, mod_id, "mod trapped", trap_msg)
+        push_log_entry(mut srv, 2u8, mod_id, "mod trapped", eff_trap, false)
     }
     recompute_quarantined_count(mut srv.traps)
 }
@@ -3293,7 +3315,7 @@ priv fn handle_bench_request(
 
 priv fn encode_logs_json(srv: AgentServer, since: u64, mod_filter: [u8], hide_slow_frame: bool) -> str {
     let n: u64 = srv.logs.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + n * 48u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + n * 72u64)
     out.push_str("{\"next_seq\":")
     push_dec_u64(mut out, srv.next_log_seq)
     out.push_str(",\"entries\":[")
@@ -3324,6 +3346,8 @@ priv fn encode_logs_json(srv: AgentServer, since: u64, mod_filter: [u8], hide_sl
             push_json_str(mut out, entry.msg, MAX_LOG_STR_BYTES)
             out.push_str(",\"trap_msg\":")
             push_json_str(mut out, entry.trap_msg, MAX_LOG_STR_BYTES)
+            out.push_str(",\"quarantined\":")
+            out.push_str(if entry.quarantined { "true" } else { "false" })
             out.push_byte('}')
             emitted += 1u64
         }

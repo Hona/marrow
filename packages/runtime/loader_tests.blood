@@ -3650,6 +3650,7 @@ test "reload_swaps_module_with_its_services_or_leaves_the_running_one_alone" {
                 assert mock_reload_view(slot) == "handle=6 ${grants}"
                 let last: agent.LogEntry = core.agent.logs[core.agent.logs.len() - 1u64]
                 assert last.level == 2u8 && last.msg.contains("the previous module keeps running") && last.msg.contains(why[i])
+                assert !last.quarantined && last.trap_msg == ""
                 i += 1u64
             }
             // A service the refused build missed is in the log, and a line of another mod is there once.
@@ -3693,11 +3694,13 @@ test "reload_swaps_module_with_its_services_or_leaves_the_running_one_alone" {
                 .Err { error } => assert error.msg == "the mod is stopped, the next good build gets the 8 bytes of state it saved: boom",
             }
             assert core.agent.logs[core.agent.logs.len() - 1u64].msg.contains("the mod is stopped, the next good build gets")
+            assert core.agent.logs[core.agent.logs.len() - 1u64].quarantined
             assert mock_reload_events(h).contains("stop fresh.so")
             assert core.loader.slots[idx].quarantined && core.loader.quarantined_count == 1u32
 
             // Quarantine is left through a good build only, which gets the state of the last good one.
             assert reload_slot_with_dyn(mut core, slot, "trap.so") is .Err
+            assert !core.agent.logs[core.agent.logs.len() - 1u64].quarantined
             assert core.loader.slots[idx].quarantined && !core.loader.slots[idx].active && core.loader.quarantined_count == 1u32
             assert RtC.mrt_slot_caps_get(slot) == 0u64 && RtC.mrt_slot_caps_get(slot + 1u32) == 0u64
             assert reload_slot_with_dyn(mut core, slot, "greedy.so") is .Err
@@ -10082,9 +10085,9 @@ test "per_slot_fused_pack_isolates_trapping_child_and_reports_quarantine" {
             assert state_resp.contains("\"trap_count\":3")
             assert state_resp.contains("\"quarantined_count\":1")
             let logs_resp: str = lt_agent_get(mut core.agent, mut core.frame, core.gpu, "/logs")
-            assert logs_resp.contains("\"mod_id\":\"trapper\",\"msg\":\"mod trapped\",\"trap_msg\":\"boom #1\"")
-            assert logs_resp.contains("\"mod_id\":\"trapper\",\"msg\":\"mod trapped\",\"trap_msg\":\"boom #2\"")
-            assert logs_resp.contains("\"mod_id\":\"trapper\",\"msg\":\"mod quarantined after 3 traps in 60s\",\"trap_msg\":\"boom #3\"")
+            assert logs_resp.contains("\"mod_id\":\"trapper\",\"msg\":\"mod trapped\",\"trap_msg\":\"boom #1\",\"quarantined\":false}")
+            assert logs_resp.contains("\"mod_id\":\"trapper\",\"msg\":\"mod trapped\",\"trap_msg\":\"boom #2\",\"quarantined\":false}")
+            assert logs_resp.contains("\"mod_id\":\"trapper\",\"msg\":\"mod quarantined after 3 traps in 60s\",\"trap_msg\":\"boom #3\",\"quarantined\":true}")
 
             // MOD_QUARANTINED diagnostic was emitted to HF_DIAG_RING_ADDR for slot 9.
             let dbuf: [u8; 256] = [0u8; 256]
