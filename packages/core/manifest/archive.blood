@@ -93,6 +93,22 @@ priv fn is_asset_ns_models_dir(dir_prefix: [u8]) -> bool {
     starts_with_ci(dir_prefix[i..n], "/models/")
 }
 
+priv fn is_data_ns_structure_dir(dir_prefix: [u8]) -> bool {
+    if !starts_with_ci(dir_prefix, "data/") {
+        return false
+    }
+    let n: u64 = dir_prefix.len()
+    let i: u64 = 5u64
+    while i < n && dir_prefix[i] != '/' {
+        i += 1u64
+    }
+    // Require a non-empty `<ns>` segment immediately followed by `/structure/`.
+    if i == 5u64 || i >= n {
+        return false
+    }
+    starts_with_ci(dir_prefix[i..n], "/structure/")
+}
+
 priv fn basename_start(name: [u8]) -> u64 {
     let n: u64 = name.len()
     let base: u64 = 0u64
@@ -264,7 +280,8 @@ pub fn is_allowed_marrow_entry_path(name: [u8]) -> bool {
 ///
 /// Permits `.png`, `.mcmeta`, `.json`, `.ogg`, `.md`, `.txt`, `.lang`, `.fsh`,
 /// `.vsh`, and `.glsl` files, Wavefront `.obj`/`.mtl` 3D models strictly under
-/// `assets/<ns>/models/`, and extensionless or `.md`/`.txt` license/notice files
+/// `assets/<ns>/models/`, vanilla structure `.nbt` templates strictly under
+/// `data/<ns>/structure/`, and extensionless or `.md`/`.txt` license/notice files
 /// (`LICENSE*`, `NOTICE*`, `THIRD_PARTY*`, `ATTRIBUTION*`, `COPYING*`). Rejects
 /// unsafe paths, dot-prefixed segments, `.blood` sources, scripts, and binaries.
 pub fn is_allowed_asset_entry_path(name: [u8]) -> bool {
@@ -296,6 +313,10 @@ pub fn is_allowed_asset_entry_path(name: [u8]) -> bool {
         // Restrict Wavefront models strictly to assets/<non-empty-ns>/models/...
         // so stray root, data, or nested non-model COFF .obj files cannot pass.
         return is_asset_ns_models_dir(name[0u64..bstart])
+    }
+    if has_nonempty_ext_ci(base, ".nbt") {
+        // Restrict binary NBT strictly to vanilla structure templates under data/<ns>/structure/.
+        return is_data_ns_structure_dir(name[0u64..bstart])
     }
     is_allowed_notice_basename(base)
 }

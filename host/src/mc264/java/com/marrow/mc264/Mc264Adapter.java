@@ -7668,6 +7668,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverTerrainIngestWasActive = false;
         ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.resetDynamicRegistryIdsLocal();
+        Mc264WorldgenAdditions.apply(srv, ad.runtime.getVirtualPack(), ad.runtime.diagnostics());
         ad.runtime.onBeforeWorldLoad();
         ad.clientBlockAcks.markUnpublished();
         if (ad.runtime.isInitialized()) {
@@ -9922,6 +9923,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.acts.stop(srv);
             ad.bulkNet.onServerStop();
             ad.worldQuery.onServerStop();
+            Mc264WorldgenAdditions.reset();
             EntityMoves.stop(srv);
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();
