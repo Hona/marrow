@@ -1595,6 +1595,105 @@ public final class Mc264HooksTest {
         }
     }
 
+    private static void testMetalPrimitiveTopology(Path metalDeviceClass) throws Exception {
+        check(Files.isRegularFile(metalDeviceClass),
+            "MetalBackend$MetalDeviceBackend.class compiled alongside Mc264Adapter");
+        ClassModel dm = ClassFile.of().parse(Files.readAllBytes(metalDeviceClass));
+        boolean callsMapTopology = false;
+        for (java.lang.classfile.MethodModel mm : dm.methods()) {
+            if (!"compilePipeline".equals(mm.methodName().stringValue()) || mm.code().isEmpty()) {
+                continue;
+            }
+            for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                    && "com/marrow/mc264/metal/MetalBackend".equals(inv.owner().asInternalName())
+                    && "mapTopology".equals(inv.name().stringValue())
+                    && "(Lcom/mojang/renderpearl/api/pipeline/PrimitiveTopology;)I"
+                        .equals(inv.typeSymbol().descriptorString())) {
+                    callsMapTopology = true;
+                }
+            }
+        }
+        check(callsMapTopology,
+            "MetalBackend$MetalDeviceBackend.compilePipeline delegates topology mapping to MetalBackend.mapTopology");
+
+        String cp = System.getenv("MARROW_MC264_CP");
+        if (cp == null || cp.isBlank()) {
+            return;
+        }
+        List<java.net.URL> urls = new ArrayList<>();
+        Path agentJar = Path.of("host", "build", "marrow-agent-core.jar");
+        check(Files.isRegularFile(agentJar), "marrow-agent-core.jar exists for Metal topology test");
+        urls.add(agentJar.toUri().toURL());
+        for (String part : cp.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+            if (!part.isBlank()) {
+                Path p = Path.of(part.trim());
+                if (Files.exists(p)) {
+                    urls.add(p.toUri().toURL());
+                }
+            }
+        }
+        try (java.net.URLClassLoader cl = new java.net.URLClassLoader(
+            urls.toArray(java.net.URL[]::new), ClassLoader.getPlatformClassLoader())) {
+            Class<?> topoCls = Class.forName(
+                "com.mojang.renderpearl.api.pipeline.PrimitiveTopology", true, cl);
+            Class<?> vkConstCls = Class.forName(
+                "com.mojang.renderpearl.backend.vulkan.VulkanConst", true, cl);
+            Class<?> metalCls = Class.forName(
+                "com.marrow.mc264.metal.MetalBackend", true, cl);
+            java.lang.reflect.Method toVk = vkConstCls.getMethod("toVk", topoCls);
+            java.lang.reflect.Method mapTopology = metalCls.getMethod("mapTopology", topoCls);
+            java.lang.reflect.Method indexCount = topoCls.getMethod("indexCount", int.class);
+
+            Object[] values = topoCls.getEnumConstants();
+            check(values != null && values.length == 8,
+                "expected 8 PrimitiveTopology variants in 26.4.1, got " + (values == null ? 0 : values.length));
+            Map<String, Integer> expectedByName = Map.of(
+                "LINES", 0,
+                "DEBUG_LINES", 2,
+                "DEBUG_LINE_STRIP", 3,
+                "POINTS", 4,
+                "TRIANGLES", 0,
+                "TRIANGLE_STRIP", 1,
+                "TRIANGLE_FAN", 5,
+                "QUADS", 0
+            );
+            for (Object v : values) {
+                String name = ((Enum<?>) v).name();
+                int vk = (Integer) toVk.invoke(null, v);
+                // VkPrimitiveTopology -> MsysMtlPipelineDesc.topology (metal_dispatch.h).
+                int expectedFromVk = switch (vk) {
+                    case 0 -> 4; // VK_PRIMITIVE_TOPOLOGY_POINT_LIST -> Points
+                    case 1 -> 2; // VK_PRIMITIVE_TOPOLOGY_LINE_LIST -> Lines
+                    case 2 -> 3; // VK_PRIMITIVE_TOPOLOGY_LINE_STRIP -> LineStrip
+                    case 3 -> 0; // VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST -> Triangles
+                    case 4 -> 1; // VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP -> TriangleStrip
+                    case 5 -> 5; // VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN -> TriangleFan
+                    default -> throw new AssertionError("Unexpected VkPrimitiveTopology " + vk + " for " + name);
+                };
+                int actual = (Integer) mapTopology.invoke(null, v);
+                check(actual == expectedFromVk,
+                    "MetalBackend.mapTopology(" + name + ")=" + actual
+                        + " must match VulkanConst.toVk=" + vk + " (expected Metal " + expectedFromVk + ")");
+                Integer expectedNamed = expectedByName.get(name);
+                check(expectedNamed != null && actual == expectedNamed,
+                    "MetalBackend.mapTopology(" + name + ")=" + actual + " expected " + expectedNamed);
+                if ("LINES".equals(name) || "QUADS".equals(name)) {
+                    int idx4 = (Integer) indexCount.invoke(v, 4);
+                    check(idx4 == 6 && actual == 0,
+                        name + " expands 4 vertices to 6 triangle indices (got " + idx4 + ", topo=" + actual + ")");
+                }
+            }
+            boolean threwNpe = false;
+            try {
+                mapTopology.invoke(null, new Object[] { null });
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                threwNpe = ite.getCause() instanceof NullPointerException;
+            }
+            check(threwNpe, "MetalBackend.mapTopology(null) throws NullPointerException");
+        }
+    }
+
     private static void testRenderpearlWorldBridgeSamplers(Path bridgeClass) throws Exception {
         check(Files.isRegularFile(bridgeClass), "RenderpearlWorldBridge.class compiled alongside Mc264Adapter");
         ClassModel bm = ClassFile.of().parse(Files.readAllBytes(bridgeClass));
@@ -5940,6 +6039,8 @@ public final class Mc264HooksTest {
                 "applyDeferredWritesToChunk checks isInValidBounds and writes via LevelChunk.setBlockState");
             check(sawApplyBoundsCheck, "applyServerBlockWrite checks isInValidBounds during HOOK_CHUNK_GEN");
             testRenderpearlWorldBridgeSamplers(adapterClass.resolveSibling("RenderpearlWorldBridge.class"));
+            testMetalPrimitiveTopology(
+                adapterClass.resolveSibling("metal").resolve("MetalBackend$MetalDeviceBackend.class"));
         }
         testPendingBakeQueue();
         testHostWiringMatchesSchema(adapterClass);

@@ -23,6 +23,7 @@ import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.PolygonMode;
+import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.api.pipeline.SpvModule;
@@ -95,6 +96,23 @@ public final class MetalBackend implements GpuBackend {
 
     public MetalBackend(Path dylibPath) {
         this.dylibPath = Objects.requireNonNull(dylibPath, "dylibPath");
+    }
+
+    /**
+     * Maps a Renderpearl {@link PrimitiveTopology} to {@code MsysMtlPipelineDesc.topology},
+     * matching {@code VulkanConst.toVk(PrimitiveTopology)}. Vanilla expands {@code LINES} and
+     * {@code QUADS} into indexed triangle lists (via {@code RenderSystem.getSequentialBuffer}
+     * and {@code rendertype_lines.vsh}), so only {@code DEBUG_LINES} maps to raw Metal lines.
+     */
+    public static int mapTopology(PrimitiveTopology topology) {
+        return switch (Objects.requireNonNull(topology, "topology")) {
+            case TRIANGLES, QUADS, LINES -> 0;
+            case TRIANGLE_STRIP -> 1;
+            case DEBUG_LINES -> 2;
+            case DEBUG_LINE_STRIP -> 3;
+            case POINTS -> 4;
+            case TRIANGLE_FAN -> 5;
+        };
     }
 
     /**
@@ -1133,14 +1151,7 @@ public final class MetalBackend implements GpuBackend {
                 GpuFormat dFmt = (dIdx >= 0 && dIdx < fmts.size() && dIdx != RenderPassLayout.ATTACHMENT_UNUSED) ? fmts.get(dIdx) : null;
 
                 DepthStencilState ds = ci.depthStencilState();
-                int topo = switch (ci.primitiveTopology()) {
-                    case TRIANGLES, QUADS -> 0;
-                    case TRIANGLE_FAN -> 5;
-                    case TRIANGLE_STRIP -> 1;
-                    case LINES, DEBUG_LINES -> 2;
-                    case DEBUG_LINE_STRIP -> 3;
-                    case POINTS -> 4;
-                };
+                int topo = mapTopology(ci.primitiveTopology());
                 try (Arena arena = Arena.ofConfined()) {
                     var vbList = ci.vertexBuffers();
                     var vaList = ci.attribBindings();
