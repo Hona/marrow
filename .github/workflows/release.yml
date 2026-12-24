@@ -233,6 +233,8 @@ jobs:
           cp_str="$(printf '%s:' "$mc_dir"/*.jar)"
           echo "MARROW_MC264_JAR=$mc_dir/client.jar" >> "$GITHUB_ENV"
           echo "MARROW_MC264_CP=${cp_str%:}" >> "$GITHUB_ENV"
+          echo "MARROW_LWJGL_JAR=$mc_dir/lwjgl.jar" >> "$GITHUB_ENV"
+          echo "MARROW_LWJGL_SDL_JAR=$mc_dir/lwjgl-sdl.jar" >> "$GITHUB_ENV"
       - name: Build and verify host JARs with com.marrow.mc264 bundled
         shell: bash
         env:

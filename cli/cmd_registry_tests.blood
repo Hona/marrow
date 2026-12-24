@@ -37,9 +37,14 @@ test "registry_marrow_home_resolution" {
         .Err { .. } => assert false,
     }
     match resolve_marrow_home_for(false, true, "", "", "", "/tmp/mac-home") {
-        .Ok { value } => assert value == "/tmp/mac-home/Library/Application Support/marrow",
+        .Ok { value } => assert value == "/tmp/mac-home/.local/share/marrow",
         .Err { .. } => assert false,
     }
+    match resolve_marrow_home_for(false, true, "", "", "/tmp/mac-xdg", "/tmp/mac-home") {
+        .Ok { value } => assert value == "/tmp/mac-xdg/marrow",
+        .Err { .. } => assert false,
+    }
+    assert resolve_marrow_home_for(false, true, "", "", "", "") is .Err
     match resolve_marrow_home_for(false, false, "", "", "/data/xdg", "/home/a") {
         .Ok { value } => assert value == "/data/xdg/marrow",
         .Err { .. } => assert false,
@@ -155,24 +160,30 @@ test "registry_pack_install_reuse_update_and_gc" {
         assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "starter.json"), "{\"schema\":1,\"id\":\"starter\",\"name\":\"Starter\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.1.0\",\"mods\":[{\"id\":\"alpha\",\"version\":\"0.1.0\"}]}]}")
         assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "full.json"), "{\"schema\":1,\"id\":\"full\",\"name\":\"Full\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.1.0\",\"mods\":[{\"id\":\"alpha\",\"version\":\"0.1.0\"},{\"id\":\"beta\",\"version\":\"0.1.0\"}]}]}")
 
-        // 5. --plan downloads nothing and creates no lockfile
-        assert cmd_play(["play", "starter", "--plan", "--json", "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        // 5. Source-only pack fails closed in `marrow play`; `marrow add --plan` downloads nothing.
+        let starter_inst: str = pjoin_os(pjoin_os(home, "instances"), "starter")
+        let full_inst: str = pjoin_os(pjoin_os(home, "instances"), "full")
+        assert cmd_play(["play", "starter", "--plan", "--json", "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+        let play_err: str = e2e_test_take(cap)
+        assert play_err.contains("alpha@0.1.0")
+        assert !fs_exists(pjoin_os(starter_inst, STORE_LOCK_FILENAME))
+
+        assert cmd_add(["add", "alpha@0.1.0", "--instance", starter_inst.clone(), "--plan", "--json", "--home", home.clone(), "--registry", reg.clone()]) == 0u8
         let p_out: str = e2e_test_take(cap)
         assert p_out.contains("\"plan_only\":true")
         assert p_out.contains("\"download_layers\":2")
-        assert !fs_exists(pjoin_os(pjoin_os(pjoin_os(home, "instances"), "starter"), STORE_LOCK_FILENAME))
+        assert !fs_exists(pjoin_os(starter_inst, STORE_LOCK_FILENAME))
 
-        // 6. Install starter, then plan/install full -> alpha's 2 layers are reused!
-        assert cmd_play(["play", "starter", "--json", "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        // 6. Install starter, then install full via `marrow add` -> alpha's 2 source/asset layers are reused!
+        assert cmd_add(["add", "alpha@0.1.0", "--instance", starter_inst.clone(), "--json", "--home", home.clone(), "--registry", reg.clone()]) == 0u8
         let _s_out: str = e2e_test_take(cap)
-        assert cmd_play(["play", "full", "--json", "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+        assert cmd_add(["add", "alpha@0.1.0", "beta@0.1.0", "--instance", full_inst.clone(), "--json", "--home", home.clone(), "--registry", reg.clone()]) == 0u8
         let f_out: str = e2e_test_take(cap)
         assert f_out.contains("\"mods_reused\":1")
         assert f_out.contains("\"reused_layers\":2")
         assert f_out.contains("\"download_layers\":1")
 
         // 7. PC access refused without --allow-pc-access; tampered hash refused
-        let starter_inst: str = pjoin_os(pjoin_os(home, "instances"), "starter")
         assert cmd_add(["add", "risky", "--instance", starter_inst.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
         let _r_out: str = e2e_test_take(cap)
         assert cmd_add(["add", "tampered", "--instance", starter_inst.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
@@ -425,5 +436,499 @@ test "registry_add_clot_layer_e2e_local" {
         assert cmd_add(["add", "badclot", "--instance", inst.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
         let bad_out: str = e2e_test_take(cap)
         assert bad_out.contains(".clot header validation")
+    }
+}
+
+test "registry_play_layer_selection_and_clot_join" {
+    let h_code: str = "1111111111111111111111111111111111111111111111111111111111111111"
+    let h_art: str = "2222222222222222222222222222222222222222222222222222222222222222"
+    let h_ovr: str = "3333333333333333333333333333333333333333333333333333333333333333"
+    let h_win: str = "4444444444444444444444444444444444444444444444444444444444444444"
+    let h_lin: str = "5555555555555555555555555555555555555555555555555555555555555555"
+    let want_u64: u64 = marrow.SDK_SCHEMA_HASH
+    let want_hex: str = format_sdk_schema_hash(want_u64)
+    let wrong_hex: str = format_sdk_schema_hash(want_u64 ^ 1u64)
+
+    let layers: Vec<RegLayer> = [
+        RegLayer { kind: "code", blake3: h_code.clone(), size: 100u64, sdk_schema_hash: "", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "", urls: ["files/a.marrow"] },
+        RegLayer { kind: "assets", blake3: h_art.clone(), size: 200u64, sdk_schema_hash: "", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "", urls: ["files/a.zip"] },
+        RegLayer { kind: "overrides", blake3: h_ovr, size: 50u64, sdk_schema_hash: "", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "", urls: ["files/ovr.zip"] },
+        RegLayer { kind: "clot-windows-x86_64", blake3: h_win.clone(), size: 384u64, sdk_schema_hash: want_hex.clone(), sdk_op_counts: [], bmod_abi: abi_vtable.ABI_VTABLE_VERSION, marrow_version: "0.3.5", urls: ["files/a-win.clot"] },
+        RegLayer { kind: "clot-linux-x86_64", blake3: h_lin.clone(), size: 384u64, sdk_schema_hash: want_hex.clone(), sdk_op_counts: [], bmod_abi: abi_vtable.ABI_VTABLE_VERSION, marrow_version: "0.3.5", urls: ["files/a-lin.clot"] },
+    ]
+
+    // Skips redundant code and assets when a compatible clot-* layer is selected.
+    match select_play_layers_for_host("laserio", "0.0.3", layers.view_of(), "", .Some("clot-windows-x86_64"), want_u64) {
+        .Ok { value } => {
+            assert value.len() == 2u64
+            assert value[0u64].kind == "overrides"
+            assert value[1u64].kind == "clot-windows-x86_64"
+            assert value[1u64].blake3 == h_win
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Missing target (only Windows + Linux published, asking for macOS arm64).
+    match select_play_layers_for_host("laserio", "0.0.3", layers.view_of(), "", .Some("clot-macos-arm64"), want_u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.contains("laserio@0.0.3")
+            assert error.contains("clot-macos-arm64")
+            assert error.contains("none published")
+        },
+    }
+
+    // Source-only layers fail closed naming mod, version, and target.
+    let src_only: Vec<RegLayer> = [
+        RegLayer { kind: "code", blake3: h_code.clone(), size: 100u64, sdk_schema_hash: "", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "", urls: ["files/a.marrow"] },
+        RegLayer { kind: "assets", blake3: h_art.clone(), size: 200u64, sdk_schema_hash: "", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "", urls: ["files/a.zip"] },
+    ]
+    match select_play_layers_for_host("echo", "0.0.1", src_only.view_of(), "", .Some("clot-linux-x86_64"), want_u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.contains("echo@0.0.1")
+            assert error.contains("clot-linux-x86_64")
+            assert error.contains("none published")
+        },
+    }
+
+    // Incompatible SDK schema and incompatible bmod_abi both fail closed.
+    let bad_layers: Vec<RegLayer> = [
+        RegLayer { kind: "clot-windows-x86_64", blake3: h_win.clone(), size: 384u64, sdk_schema_hash: wrong_hex, sdk_op_counts: [], bmod_abi: abi_vtable.ABI_VTABLE_VERSION, marrow_version: "0.3.3", urls: ["files/old.clot"] },
+        RegLayer { kind: "clot-windows-x86_64", blake3: h_lin.clone(), size: 384u64, sdk_schema_hash: want_hex, sdk_op_counts: [], bmod_abi: 3u32, marrow_version: "0.3.3", urls: ["files/abi3.clot"] },
+    ]
+    match select_play_layers_for_host("vessel", "0.1.2", bad_layers.view_of(), "", .Some("clot-windows-x86_64"), want_u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.contains("vessel@0.1.2")
+            assert error.contains("clot-windows-x86_64")
+            assert error.contains("2 incompatible")
+        },
+    }
+
+    // Unsupported host target fails closed.
+    match select_play_layers_for_host("vessel", "0.1.2", layers.view_of(), "", .None, want_u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.contains("vessel@0.1.2")
+            assert error.contains("unsupported host target")
+        },
+    }
+
+    // join_clot_paths_for matches HostCoreAgent.validateClotPaths (File.pathSeparator).
+    let win_paths: Vec<str> = ["C:\\inst\\mods\\alpha.clot", "C:\\inst\\mods\\beta.clot"]
+    match join_clot_paths_for(win_paths.view_of(), true) {
+        .Ok { value } => assert value == "C:/inst/mods/alpha.clot;C:/inst/mods/beta.clot",
+        .Err { .. } => assert false,
+    }
+    let unix_paths: Vec<str> = ["/tmp/inst/mods/alpha.clot", "/tmp/inst/mods/beta.clot"]
+    match join_clot_paths_for(unix_paths.view_of(), false) {
+        .Ok { value } => assert value == "/tmp/inst/mods/alpha.clot:/tmp/inst/mods/beta.clot",
+        .Err { .. } => assert false,
+    }
+    let bad_win: Vec<str> = ["C:/a;b/alpha.clot"]
+    assert join_clot_paths_for(bad_win.view_of(), true) is .Err
+    let bad_unix: Vec<str> = ["/tmp/a:b/alpha.clot"]
+    assert join_clot_paths_for(bad_unix.view_of(), false) is .Err
+    let empty_seg: Vec<str> = [""]
+    assert join_clot_paths_for(empty_seg.view_of(), true) is .Err
+
+    // recommended_shader is kept only when it is a safe registry id.
+    let ok_pack: str = "{\"schema\":1,\"id\":\"workshop\",\"name\":\"Workshop\",\"mc\":\"26.4.1\",\"recommended_shader\":\"amber-dusk\",\"versions\":[]}"
+    match parse_registry_pack_json(ok_pack) {
+        .Ok { value } => assert value.recommended_shader == "amber-dusk",
+        .Err { .. } => assert false,
+    }
+    let bad_pack: str = "{\"schema\":1,\"id\":\"workshop\",\"name\":\"Workshop\",\"mc\":\"26.4.1\",\"recommended_shader\":\"../evil\",\"versions\":[]}"
+    match parse_registry_pack_json(bad_pack) {
+        .Ok { value } => assert value.recommended_shader == "",
+        .Err { .. } => assert false,
+    }
+}
+
+priv fn play_test_env_lookup(name: str, appdata: str, local_app_data: str, home: str, xdg_data_home: str) -> std.Option<str> {
+    if name == "APPDATA" {
+        .Some(appdata.clone())
+    } else if name == "LOCALAPPDATA" {
+        .Some(local_app_data.clone())
+    } else if name == "HOME" {
+        .Some(home.clone())
+    } else if name == "XDG_DATA_HOME" {
+        .Some(xdg_data_home.clone())
+    } else {
+        .None
+    }
+}
+
+priv layer PlayTestEnv(appdata: str, local_app_data: str, home: str, xdg_data_home: str): std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        play_test_env_lookup(name, appdata, local_app_data, home, xdg_data_home)
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        match play_test_env_lookup(name, appdata, local_app_data, home, xdg_data_home) {
+            .Some(v) => .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v))),
+            .None => .None,
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new<std.sys.EnvEntryBytes>() }
+    fn arg(_i: u64) -> std.Option<str> { .None }
+    fn arg0_bytes() -> std.Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(_i: u64) -> std.Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "marrow-test" }
+}
+
+priv fn reg_test_make_clot(id: str, ver: str) -> (Vec<u8>, str) {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _mi: u32 = cb.add_mod(id, ver, 2u8, 0u64, 0u64)
+    let bytes: Vec<u8> = pack.ClotBuilder.finish(move cb)
+    let b3: str = fmt_hex_bytes(std.hash.blake3(bytes.view_of()))
+    (move bytes, move b3)
+}
+
+test "registry_play_staging_and_prism_e2e_local" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        let root: str = temp_stage_dir("marrow-play-prism-test", std.sys.Clock.now())
+        fs_remove_tree_quiet(root)
+        let cleanup: str = root.clone()
+        defer fs_remove_tree_quiet(cleanup)
+
+        let fake_la: str = pjoin_os(root, "la")
+        let fake_home: str = pjoin_os(root, "user-home")
+        let home: str = pjoin_os(root, "marrow-home")
+        let prism_root: str = pjoin_os(root, "prism")
+        let reg: str = pjoin_os(root, "reg")
+        let files_dir: str = pjoin_os(reg, "files")
+        let art_dir: str = pjoin_os(root, "artifacts")
+        assert fs_mkdir_all(pjoin_os(reg, "mods"))
+        assert fs_mkdir_all(pjoin_os(reg, "packs"))
+        assert fs_mkdir_all(files_dir)
+        assert fs_mkdir_all(art_dir)
+
+        let src_agent: str = pjoin_os(art_dir, "marrow-agent-core.jar")
+        let src_bridge: str = pjoin_os(art_dir, "marrow-bridge-core.jar")
+        let src_dll: str = pjoin_os(art_dir, runtime_lib_name())
+        let src_metal: str = pjoin_os(art_dir, PRISM_METAL_DYLIB)
+        assert fs_write_text(src_agent, "PK-play-agent")
+        assert fs_write_text(src_bridge, "PK-play-bridge")
+        assert fs_write_text(src_dll, "NATIVE-play-rt")
+        assert fs_write_text(src_metal, "METAL-play-rt")
+
+        provide {
+            ParityTestEnv(fake_la.clone(), fake_home.clone(), ""),
+            InstallCaptureStdio(out_cap, err_cap),
+        } {
+            let .Some(host_kind) = host_clot_layer_kind_for(host_os(), host_cpu()) else {
+                return
+            }
+            let want_hash: str = format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH)
+            let wrong_hash: str = format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH ^ 1u64)
+            let abi_ver: u32 = abi_vtable.ABI_VTABLE_VERSION
+            let missing_b3: str = "7777777777777777777777777777777777777777777777777777777777777777"
+
+            let (a1_bytes, a1_b3) = reg_test_make_clot("alpha", "0.1.0")
+            let (a2_bytes, a2_b3) = reg_test_make_clot("alpha", "0.2.0")
+            let (b1_bytes, b1_b3) = reg_test_make_clot("beta", "0.1.0")
+            assert fs_write_bytes(pjoin_os(files_dir, "alpha-0.1.0.clot"), a1_bytes.view_of())
+            assert fs_write_bytes(pjoin_os(files_dir, "alpha-0.2.0.clot"), a2_bytes.view_of())
+            assert fs_write_bytes(pjoin_os(files_dir, "beta-0.1.0.clot"), b1_bytes.view_of())
+
+            // code and assets layers intentionally point at missing files: marrow play MUST skip them.
+            let skip_src: str = "{\"kind\":\"code\",\"blake3\":\"${missing_b3}\",\"size\":999,\"urls\":[\"files/must-not-download.marrow\"]},{\"kind\":\"assets\",\"blake3\":\"${missing_b3}\",\"size\":999,\"urls\":[\"files/must-not-download.zip\"]}"
+            let alpha_json: str = "{\"schema\":1,\"id\":\"alpha\",\"name\":\"Alpha\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[${skip_src},{\"kind\":\"${host_kind}\",\"blake3\":\"${a1_b3}\",\"size\":${a1_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/alpha-0.1.0.clot\"]}]},{\"version\":\"0.2.0\",\"mc\":\"26.4.1\",\"layers\":[${skip_src},{\"kind\":\"${host_kind}\",\"blake3\":\"${a2_b3}\",\"size\":${a2_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/alpha-0.2.0.clot\"]}]}]}"
+            let beta_json: str = "{\"schema\":1,\"id\":\"beta\",\"name\":\"Beta\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[${skip_src},{\"kind\":\"${host_kind}\",\"blake3\":\"${b1_b3}\",\"size\":${b1_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/beta-0.1.0.clot\"]}]}]}"
+            let srcmod_json: str = "{\"schema\":1,\"id\":\"srcmod\",\"name\":\"SrcMod\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[${skip_src}]}]}"
+            let oldabi_json: str = "{\"schema\":1,\"id\":\"oldabi\",\"name\":\"OldAbi\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[{\"kind\":\"${host_kind}\",\"blake3\":\"${a1_b3}\",\"size\":${a1_bytes.len()},\"sdk_schema_hash\":\"${want_hash}\",\"bmod_abi\":3,\"urls\":[\"files/alpha-0.1.0.clot\"]}]}]}"
+            let oldsdk_json: str = "{\"schema\":1,\"id\":\"oldsdk\",\"name\":\"OldSdk\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[{\"kind\":\"${host_kind}\",\"blake3\":\"${a1_b3}\",\"size\":${a1_bytes.len()},\"sdk_schema_hash\":\"${wrong_hash}\",\"bmod_abi\":${abi_ver},\"urls\":[\"files/alpha-0.1.0.clot\"]}]}]}"
+
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "alpha.json"), alpha_json)
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "beta.json"), beta_json)
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "srcmod.json"), srcmod_json)
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "oldabi.json"), oldabi_json)
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "oldsdk.json"), oldsdk_json)
+
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "workshop.json"), "{\"schema\":1,\"id\":\"workshop\",\"name\":\"Workshop\",\"mc\":\"26.4.1\",\"recommended_shader\":\"amber-dusk\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"mods\":[{\"id\":\"beta\",\"version\":\"0.1.0\"},{\"id\":\"alpha\",\"version\":\"0.1.0\"}]},{\"version\":\"0.2.0\",\"mc\":\"26.4.1\",\"mods\":[{\"id\":\"alpha\",\"version\":\"0.2.0\"}]}]}")
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "broken-src.json"), "{\"schema\":1,\"id\":\"broken-src\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.1.0\",\"mods\":[{\"id\":\"alpha\",\"version\":\"0.1.0\"},{\"id\":\"srcmod\",\"version\":\"0.1.0\"}]}]}")
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "broken-abi.json"), "{\"schema\":1,\"id\":\"broken-abi\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.1.0\",\"mods\":[{\"id\":\"oldabi\",\"version\":\"0.1.0\"}]}]}")
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "broken-sdk.json"), "{\"schema\":1,\"id\":\"broken-sdk\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.1.0\",\"mods\":[{\"id\":\"oldsdk\",\"version\":\"0.1.0\"}]}]}")
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "legacy-mc.json"), "{\"schema\":1,\"id\":\"legacy-mc\",\"mc\":\"1.21.1\",\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"1.21.1\",\"mods\":[{\"id\":\"alpha\",\"version\":\"0.1.0\"}]}]}")
+            // `no-such-mod` sits before the duplicate `alpha` to prove duplicate checks run before fetching mod JSONs.
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "dup-pack.json"), "{\"schema\":1,\"id\":\"dup-pack\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.1.0\",\"mods\":[{\"id\":\"no-such-mod\",\"version\":\"0.1.0\"},{\"id\":\"alpha\",\"version\":\"0.1.0\"},{\"id\":\"alpha\",\"version\":\"0.1.0\"}]}]}")
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "mods"), "spoof.json"), alpha_json)
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "spoof-pack.json"), "{\"schema\":1,\"id\":\"spoof-pack\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.1.0\",\"mods\":[{\"id\":\"alpha\",\"version\":\"0.1.0\"},{\"id\":\"spoof\",\"version\":\"0.1.0\"}]}]}")
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "empty-pack.json"), "{\"schema\":1,\"id\":\"empty-pack\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.1.0\",\"mods\":[]}]}")
+            let big_b: std.bytes.Bytes = std.bytes.Bytes.new()
+            big_b.push_str("{\"schema\":1,\"id\":\"too-big\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.1.0\",\"mods\":[")
+            let bi: u64 = 0u64
+            while bi < 257u64 {
+                if bi > 0u64 { big_b.push_byte(',') }
+                big_b.push_str("{\"id\":\"mod-")
+                big_b.push_u64(bi)
+                big_b.push_str("\",\"version\":\"0.1.0\"}")
+                bi += 1u64
+            }
+            big_b.push_str("]}]}")
+            assert fs_write_text(pjoin_os(pjoin_os(reg, "packs"), "too-big.json"), bytes_to_str_lossy(big_b))
+
+            // 1. Flag validation and --help.
+            assert cmd_play(["play", "--help"]) == 0u8
+            let help_txt: str = install_capture_take(out_cap)
+            assert help_txt.contains("--prism") && help_txt.contains("--prism-dir") && help_txt.contains("--metal-dylib")
+            assert cmd_play(["play", "workshop", "--prism-dir", prism_root.clone()]) == 2u8
+            let _e0: str = install_capture_take(err_cap)
+            assert cmd_play(["play", "workshop", "--prism", "--instance", pjoin_os(root, "x"), "--prism-dir", prism_root.clone()]) == 2u8
+            let _e1: str = install_capture_take(err_cap)
+            assert cmd_play(["play", "workshop", "--prism", "--agent-jar"]) == 2u8
+            let _e2: str = install_capture_take(err_cap)
+            assert cmd_play(["play", "workshop@0.1.0", "--prism", "--prism-dir", prism_root.clone(), "--name", "NoJar", "--agent-jar", pjoin_os(art_dir, "missing.jar"), "--home", home.clone(), "--registry", reg.clone()]) == 1u8
+            let _e3: str = install_capture_take(err_cap)
+            assert !fs_exists(pjoin_os(pjoin_os(prism_root, "instances"), "NoJar"))
+
+            // 2. Fail closed when any mod has 0 compatible clot-* layers (no instance, no store writes).
+            assert cmd_play(["play", "broken-src", "--prism", "--prism-dir", prism_root.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+            let bs_out: str = install_capture_take(out_cap)
+            assert bs_out.contains("srcmod@0.1.0") && bs_out.contains(host_kind)
+            assert !fs_exists(pjoin_os(pjoin_os(prism_root, "instances"), "broken-src"))
+
+            assert cmd_play(["play", "broken-abi", "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+            let ba_out: str = install_capture_take(out_cap)
+            assert ba_out.contains("oldabi@0.1.0") && ba_out.contains(host_kind)
+
+            assert cmd_play(["play", "broken-sdk", "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+            let bk_out: str = install_capture_take(out_cap)
+            assert bk_out.contains("oldsdk@0.1.0") && bk_out.contains(host_kind)
+            assert !fs_exists(pjoin_os(home, "store"))
+
+            assert cmd_play(["play", "legacy-mc", "--prism", "--prism-dir", prism_root.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("26.4.1")
+            assert cmd_play(["play", "dup-pack", "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("duplicate")
+
+            // 3. --plan --prism previews only the 2 .clot layers and writes nothing.
+            let prism_inst: str = pjoin_os(pjoin_os(prism_root, "instances"), "Workshop Lab")
+            assert cmd_play(["play", "workshop@0.1.0", "--plan", "--prism", "--prism-dir", prism_root.clone(), "--name", "Workshop Lab", "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 0u8
+            let plan_out: str = install_capture_take(out_cap)
+            assert plan_out.contains("\"plan_only\":true")
+            assert plan_out.contains("\"prism\":true")
+            assert plan_out.contains("\"download_layers\":2")
+            assert plan_out.contains("\"staged_clots\":[]")
+            assert !plan_out.contains(missing_b3)
+            assert !fs_exists(prism_inst)
+            assert !fs_exists(pjoin_os(home, "store"))
+
+            // 4. Non---prism stages <inst>/mods/<id>.clot, skips code/assets, and prints hints.
+            let sep: str = if is_win() { ";" } else { ":" }
+            assert cmd_play(["play", "workshop@0.1.0", "--home", home.clone(), "--registry", reg.clone()]) == 0u8
+            let local_out: str = install_capture_take(out_cap)
+            let local_inst: str = pjoin_os(pjoin_os(home, "instances"), "workshop")
+            let local_a: str = pjoin_os(pjoin_os(local_inst, "mods"), "alpha.clot")
+            let local_b: str = pjoin_os(pjoin_os(local_inst, "mods"), "beta.clot")
+            let got_la: Vec<u8> = fs_read_bytes(local_a) ?? Vec.new<u8>()
+            let got_lb: Vec<u8> = fs_read_bytes(local_b) ?? Vec.new<u8>()
+            assert std.bytes.eq(got_la.view_of(), a1_bytes.view_of())
+            assert std.bytes.eq(got_lb.view_of(), b1_bytes.view_of())
+            let exp_local_clot: str = "${prism_fwd_slashes(prism_to_abs_path(local_a))}${sep}${prism_fwd_slashes(prism_to_abs_path(local_b))}"
+            assert local_out.contains("-Dmarrow.clot=${exp_local_clot}")
+            assert local_out.contains("marrow play workshop@0.1.0 --prism")
+            assert local_out.contains("amber-dusk")
+            let local_lock: str = fs_read_text(pjoin_os(local_inst, STORE_LOCK_FILENAME)) ?? ""
+            assert local_lock.contains(a1_b3) && local_lock.contains(b1_b3) && !local_lock.contains(missing_b3)
+
+            // 5. --prism creates a playable 26.4.1 PrismLauncher instance, reusing both store blobs.
+            assert cmd_play([
+                "play", "workshop@0.1.0", "--prism",
+                "--prism-dir", prism_root.clone(),
+                "--name", "Workshop Lab",
+                "--agent-jar", src_agent.clone(),
+                "--bridge-jar", src_bridge.clone(),
+                "--dll", src_dll.clone(),
+                "--metal-dylib", src_metal.clone(),
+                "--home", home.clone(),
+                "--registry", reg.clone(),
+                "--json",
+            ]) == 0u8
+            let p_json: str = install_capture_take(out_cap)
+            let _p_err: str = install_capture_take(err_cap)
+            let p_cur: std.json.Cursor = std.json.Cursor.new(p_json.trim())
+            let p_ok: bool = try { p_cur.field("ok")?.as_bool()? } catch { std.json.Bad { .. } => false }
+            let p_reused: u64 = try { p_cur.field("reused_layers")?.as_u64()? } catch { std.json.Bad { .. } => 99u64 }
+            let p_dl: u64 = try { p_cur.field("download_layers")?.as_u64()? } catch { std.json.Bad { .. } => 99u64 }
+            let p_shader: str = try { p_cur.field("recommended_shader")?.as_str()? } catch { std.json.Bad { .. } => "" }
+            assert p_ok && p_reused == 2u64 && p_dl == 0u64 && p_shader == "amber-dusk"
+
+            let mdir: str = pjoin_os(pjoin_os(prism_inst, "minecraft"), "marrow")
+            let mods_dir: str = pjoin_os(mdir, "mods")
+            let pa: str = pjoin_os(mods_dir, "alpha.clot")
+            let pb: str = pjoin_os(mods_dir, "beta.clot")
+            assert fs_exists(pjoin_os(prism_inst, "instance.cfg"))
+            assert fs_exists(pjoin_os(prism_inst, "mmc-pack.json"))
+            assert fs_exists(pjoin_os(pjoin_os(prism_inst, "patches"), "com.marrow.agent.json"))
+            assert fs_exists(pjoin_os(prism_inst, STORE_LOCK_FILENAME))
+            assert (fs_read_text(pjoin_os(mdir, PRISM_AGENT_CORE_JAR)) ?? "") == "PK-play-agent"
+            assert (fs_read_text(pjoin_os(mdir, PRISM_BRIDGE_CORE_JAR)) ?? "") == "PK-play-bridge"
+            assert (fs_read_text(pjoin_os(mdir, runtime_lib_name())) ?? "") == "NATIVE-play-rt"
+            assert (fs_read_text(pjoin_os(mdir, PRISM_METAL_DYLIB)) ?? "") == "METAL-play-rt"
+            assert !fs_exists(pjoin_os(mdir, "pack.clot"))
+            assert std.bytes.eq((fs_read_bytes(pa) ?? Vec.new<u8>()).view_of(), a1_bytes.view_of())
+            assert std.bytes.eq((fs_read_bytes(pb) ?? Vec.new<u8>()).view_of(), b1_bytes.view_of())
+
+            let cfg_path: str = pjoin_os(prism_inst, "instance.cfg")
+            let cfg1: str = fs_read_text(cfg_path) ?? ""
+            let exp_clot1: str = "${prism_fwd_slashes(prism_to_abs_path(pa))}${sep}${prism_fwd_slashes(prism_to_abs_path(pb))}"
+            assert prism_extract_existing_clot(cfg1) == exp_clot1
+            let mmc1: str = fs_read_text(pjoin_os(prism_inst, "mmc-pack.json")) ?? ""
+            assert mmc1.contains("\"26.4.1\"") && mmc1.contains("\"com.marrow.agent\"")
+
+            // 6. Re-running with workshop@0.2.0 preserves user instance.cfg keys and unmanaged files,
+            // updates alpha.clot, and removes stale managed beta.clot.
+            let cfg_user: str = cfg1.replace("MaxMemAlloc=4096", "MaxMemAlloc=8192")
+            cfg_user.push("notes=keep-me\nCustomUserKey=42\n")
+            assert fs_write_text(cfg_path, cfg_user)
+            let user_clot: str = pjoin_os(mods_dir, "user-extra.clot")
+            let user_note: str = pjoin_os(mods_dir, "readme.txt")
+            assert fs_write_text(user_clot, "USER-OWNED-CLOT")
+            assert fs_write_text(user_note, "keep")
+
+            assert cmd_play([
+                "play", "workshop@0.2.0", "--prism",
+                "--prism-dir", prism_root.clone(),
+                "--name", "Workshop Lab",
+                "--agent-jar", src_agent.clone(),
+                "--bridge-jar", src_bridge.clone(),
+                "--dll", src_dll.clone(),
+                "--metal-dylib", src_metal.clone(),
+                "--home", home.clone(),
+                "--registry", reg.clone(),
+            ]) == 0u8
+            let _u_out: str = install_capture_take(out_cap)
+            let _u_err: str = install_capture_take(err_cap)
+            let cfg2: str = fs_read_text(cfg_path) ?? ""
+            assert cfg2.contains("MaxMemAlloc=8192\n")
+            assert cfg2.contains("notes=keep-me\n")
+            assert cfg2.contains("CustomUserKey=42\n")
+            assert std.text.count(cfg2, "-javaagent:") == 1u64
+            assert std.text.count(cfg2, "-Dmarrow.clot=") == 1u64
+            assert prism_extract_existing_clot(cfg2) == prism_fwd_slashes(prism_to_abs_path(pa))
+            assert std.bytes.eq((fs_read_bytes(pa) ?? Vec.new<u8>()).view_of(), a2_bytes.view_of())
+            assert !fs_exists(pb)
+            assert (fs_read_text(user_clot) ?? "") == "USER-OWNED-CLOT"
+            assert (fs_read_text(user_note) ?? "") == "keep"
+            let lock2: str = fs_read_text(pjoin_os(prism_inst, STORE_LOCK_FILENAME)) ?? ""
+            assert lock2.contains(a2_b3) && !lock2.contains(b1_b3)
+
+            // 7. Third-party loader instance is refused before staging any .clot or lockfile.
+            let fab_inst: str = pjoin_os(pjoin_os(prism_root, "instances"), "FabricInst")
+            assert fs_write_text(pjoin_os(fab_inst, "mmc-pack.json"), "{\"components\":[{\"uid\":\"net.fabricmc.fabric-loader\",\"version\":\"0.16.0\"}],\"formatVersion\":1}")
+            assert cmd_play(["play", "workshop@0.2.0", "--prism", "--prism-dir", prism_root.clone(), "--name", "FabricInst", "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("third-party loader")
+            assert !fs_exists(pjoin_os(fab_inst, "minecraft"))
+            assert !fs_exists(pjoin_os(fab_inst, STORE_LOCK_FILENAME))
+
+            // 8. --home <dir>/lib supplies runtime artifacts when explicit artifact flags are omitted.
+            let home_lib: str = pjoin_os(home, "lib")
+            assert fs_write_text(pjoin_os(home_lib, PRISM_AGENT_CORE_JAR), "PK-home-lib-agent")
+            assert fs_write_text(pjoin_os(home_lib, PRISM_BRIDGE_CORE_JAR), "PK-home-lib-bridge")
+            assert fs_write_text(pjoin_os(home_lib, runtime_lib_name()), "NATIVE-home-lib")
+            assert cmd_play(["play", "workshop@0.2.0", "--prism", "--prism-dir", prism_root.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 0u8
+            let _h_out: str = install_capture_take(out_cap)
+            let _h_err: str = install_capture_take(err_cap)
+            let def_mdir: str = pjoin_os(pjoin_os(pjoin_os(pjoin_os(prism_root, "instances"), "workshop"), "minecraft"), "marrow")
+            assert (fs_read_text(pjoin_os(def_mdir, PRISM_AGENT_CORE_JAR)) ?? "") == "PK-home-lib-agent"
+            assert (fs_read_text(pjoin_os(def_mdir, PRISM_BRIDGE_CORE_JAR)) ?? "") == "PK-home-lib-bridge"
+            assert (fs_read_text(pjoin_os(def_mdir, runtime_lib_name())) ?? "") == "NATIVE-home-lib"
+
+            // 9. Mismatched mods/<id>.json id, empty pack, and > 256 mods all fail closed.
+            assert cmd_play(["play", "spoof-pack", "--prism", "--prism-dir", prism_root.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+            let spoof_out: str = install_capture_take(out_cap)
+            assert spoof_out.contains("mismatched id") && spoof_out.contains("spoof") && spoof_out.contains("alpha")
+            assert !fs_exists(pjoin_os(pjoin_os(prism_root, "instances"), "spoof-pack"))
+
+            assert cmd_play(["play", "empty-pack", "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+            assert install_capture_take(out_cap).contains("has no mods")
+
+            assert cmd_play(["play", "too-big", "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
+            let big_out: str = install_capture_take(out_cap)
+            assert big_out.contains("257") && big_out.contains("256") && big_out.contains("slot limit")
+
+            // 10. --prism --instance <dir> with an existing .minecraft dir stays on .minecraft across re-runs
+            // and never creates a stray minecraft/ folder.
+            let dot_inst: str = pjoin_os(root, "dot-mc-inst")
+            let dot_mc: str = pjoin_os(dot_inst, ".minecraft")
+            assert fs_mkdir_all(dot_mc)
+            assert cmd_play([
+                "play", "workshop@0.1.0", "--prism",
+                "--instance", dot_inst.clone(),
+                "--home", home.clone(),
+                "--registry", reg.clone(),
+                "--json",
+            ]) == 0u8
+            let _d1_out: str = install_capture_take(out_cap)
+            let _d1_err: str = install_capture_take(err_cap)
+            assert !fs_exists(pjoin_os(dot_inst, "minecraft"))
+            let dot_mods: str = pjoin_os(pjoin_os(dot_mc, "marrow"), "mods")
+            assert fs_exists(pjoin_os(dot_mods, "alpha.clot"))
+            assert fs_exists(pjoin_os(dot_mods, "beta.clot"))
+            let dot_mc_fwd: str = prism_fwd_slashes(prism_to_abs_path(dot_mc))
+            let dot_cfg1: str = fs_read_text(pjoin_os(dot_inst, "instance.cfg")) ?? ""
+            assert dot_cfg1.contains("-Dmarrow.gamedir=${dot_mc_fwd}")
+
+            assert cmd_play([
+                "play", "workshop@0.2.0", "--prism",
+                "--instance", dot_inst.clone(),
+                "--home", home.clone(),
+                "--registry", reg.clone(),
+                "--json",
+            ]) == 0u8
+            let _d2_out: str = install_capture_take(out_cap)
+            let _d2_err: str = install_capture_take(err_cap)
+            assert !fs_exists(pjoin_os(dot_inst, "minecraft"))
+            assert !fs_exists(pjoin_os(dot_mods, "beta.clot"))
+            let dot_a: str = pjoin_os(dot_mods, "alpha.clot")
+            assert std.bytes.eq((fs_read_bytes(dot_a) ?? Vec.new<u8>()).view_of(), a2_bytes.view_of())
+            let dot_cfg2: str = fs_read_text(pjoin_os(dot_inst, "instance.cfg")) ?? ""
+            assert dot_cfg2.contains("-Dmarrow.gamedir=${dot_mc_fwd}")
+            assert prism_extract_existing_clot(dot_cfg2) == prism_fwd_slashes(prism_to_abs_path(dot_a))
+
+            // 11. Relative version-named --instance (e.g. bare `26.4.1`) resolves to an absolute direct dir
+            // instead of being parsed as an MC version and writing to default_prism_dir().
+            let fake_appdata: str = pjoin_os(root, "appdata")
+            let fake_xdg: str = pjoin_os(root, "xdg")
+            let bare_abs: str = prism_to_abs_path("26.4.1")
+            assert !fs_exists(bare_abs)
+            let bare_cleanup: str = bare_abs.clone()
+            defer fs_remove_tree_quiet(bare_cleanup)
+            provide { PlayTestEnv(fake_appdata.clone(), fake_la.clone(), fake_home.clone(), fake_xdg.clone()) } {
+                let global_prism: str = default_prism_dir()
+                assert cmd_play([
+                    "play", "workshop@0.2.0", "--prism",
+                    "--instance", "26.4.1",
+                    "--home", home.clone(),
+                    "--registry", reg.clone(),
+                    "--json",
+                ]) == 0u8
+                let _b_out: str = install_capture_take(out_cap)
+                let _b_err: str = install_capture_take(err_cap)
+                assert !fs_exists(global_prism)
+                let bare_cfg: str = fs_read_text(pjoin_os(bare_abs, "instance.cfg")) ?? ""
+                assert bare_cfg.contains("name=26.4.1\n")
+                assert fs_exists(pjoin_os(bare_abs, "mmc-pack.json"))
+                assert fs_exists(pjoin_os(pjoin_os(bare_abs, "patches"), "com.marrow.agent.json"))
+                let bare_a: str = pjoin_os(pjoin_os(pjoin_os(pjoin_os(bare_abs, "minecraft"), "marrow"), "mods"), "alpha.clot")
+                assert fs_exists(bare_a)
+                assert prism_extract_existing_clot(bare_cfg) == prism_fwd_slashes(prism_to_abs_path(bare_a))
+            }
+        }
     }
 }

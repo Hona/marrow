@@ -359,6 +359,8 @@ jobs:
           cp_str="$(IFS=:; printf '%s' "${cp_jars[*]}")"
           echo "MARROW_MC264_JAR=$mc_dir/client.jar" >> "$GITHUB_ENV"
           echo "MARROW_MC264_CP=$cp_str" >> "$GITHUB_ENV"
+          echo "MARROW_LWJGL_JAR=$mc_dir/lwjgl.jar" >> "$GITHUB_ENV"
+          echo "MARROW_LWJGL_SDL_JAR=$mc_dir/lwjgl-sdl.jar" >> "$GITHUB_ENV"
 
       - name: Build and test unified host-core (POSIX)
         if: runner.os != 'Windows'

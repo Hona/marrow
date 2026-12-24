@@ -109,6 +109,8 @@ pub struct RegPack {
     pub name: str
     /// Target Minecraft version string.
     pub mc: str
+    /// Optional recommended Bloodstream shader preset identifier (empty when omitted).
+    pub recommended_shader: str
     /// Published pack versions in registry order (newest last).
     pub versions: Vec<RegPackVersion>
 }
@@ -216,9 +218,14 @@ priv fn clone_locked_mod(m: LockedStoreMod) -> LockedStoreMod {
 }
 
 /// Pure helper resolving `MARROW_HOME` for a given OS and environment snapshot.
+///
+/// Uses `%LOCALAPPDATA%\marrow` on Windows (matching `install.ps1`) and
+/// `${XDG_DATA_HOME:-$HOME/.local/share}/marrow` on macOS and Linux (matching
+/// `install.sh`'s `$HOME/.local/share/marrow` default when `XDG_DATA_HOME` is unset;
+/// `install.sh` itself does not read `XDG_DATA_HOME`).
 pub fn resolve_marrow_home_for(
     win: bool,
-    macos: bool,
+    _macos: bool,
     override_home: str,
     local_appdata: str,
     xdg_data_home: str,
@@ -232,12 +239,6 @@ pub fn resolve_marrow_home_for(
             return .Err("LOCALAPPDATA is not set; set MARROW_HOME")
         }
         return .Ok("${local_appdata}\\marrow")
-    }
-    if macos {
-        if home.len() == 0u64 {
-            return .Err("HOME is not set; set MARROW_HOME")
-        }
-        return .Ok(pjoin(home, "Library/Application Support/marrow"))
     }
     if xdg_data_home.len() > 0u64 {
         return .Ok(pjoin(xdg_data_home, "marrow"))
@@ -452,6 +453,93 @@ pub fn select_layers_for_host(
         i += 1u64
     }
     out
+}
+
+/// Selects the layers `marrow play` installs for one mod version on the target host.
+///
+/// Reuses `select_layers_for_host` and fails closed when no compatible `clot-<target>`
+/// layer matches `host_clot_kind`, `ABI_VTABLE_VERSION`, and `want_sdk_hash` (or a
+/// compatible `SDK1` prefix). Drops redundant `code` and `assets` layers because
+/// prebuilt `.clot` images already bundle compiled code and assets.
+pub fn select_play_layers_for_host(
+    mod_id: str,
+    mod_version: str,
+    layers: [RegLayer],
+    version_sdk_hash: str,
+    host_clot_kind: Option<str>,
+    want_sdk_hash: u64,
+) -> Result<Vec<RegLayer>, str> {
+    let .Some(target_kind) = host_clot_kind else {
+        return .Err("mod '${mod_id}@${mod_version}' has no compatible prebuilt .clot layer: unsupported host target (no clot-* target for this OS/CPU); build from source with 'marrow add ${mod_id}@${mod_version}' and 'marrow fuse --compile'")
+    }
+    let selected: Vec<RegLayer> = select_layers_for_host(
+        layers,
+        version_sdk_hash,
+        .Some(target_kind.clone()),
+        want_sdk_hash,
+    )
+    let has_clot: bool = false
+    let si: u64 = 0u64
+    while si < selected.len() {
+        if is_clot_layer_kind(selected[si].kind) {
+            has_clot = true
+            break
+        }
+        si += 1u64
+    }
+    if !has_clot {
+        let target_seen: u64 = 0u64
+        let li: u64 = 0u64
+        while li < layers.len() {
+            if layers[li].kind == target_kind {
+                target_seen += 1u64
+            }
+            li += 1u64
+        }
+        let want_hex: str = format_sdk_schema_hash(want_sdk_hash)
+        let abi_ver: u32 = abi_vtable.ABI_VTABLE_VERSION
+        let detail: str = if target_seen > 0u64 {
+            "found ${target_seen} incompatible ${target_kind} layer(s)"
+        } else {
+            "none published for ${target_kind}"
+        }
+        return .Err("mod '${mod_id}@${mod_version}' has no compatible ${target_kind} layer for ABI v${abi_ver} / SDK schema ${want_hex} (${detail}); update Marrow or the mod, or build from source with 'marrow add ${mod_id}@${mod_version}' and 'marrow fuse --compile'")
+    }
+    let out: Vec<RegLayer> = Vec.with_capacity<RegLayer>(selected.len())
+    let i: u64 = 0u64
+    while i < selected.len() {
+        let k: str = selected[i].kind.clone()
+        if k != "code" && k != "assets" {
+            out.push(clone_reg_layer(selected[i]))
+        }
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+/// Joins staged `.clot` paths with forward slashes using the host `File.pathSeparator`
+/// (`;` on Windows, `:` on Unix), matching `HostCoreAgent.validateClotPaths`.
+///
+/// Fails closed if any entry is empty or contains the target separator character.
+pub fn join_clot_paths_for(paths: [str], win: bool) -> Result<str, str> {
+    let sep: str = if win { ";" } else { ":" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let fwd: str = prism_fwd_slashes(paths[i])
+        if fwd.len() == 0u64 {
+            return .Err("staged .clot path cannot be empty")
+        }
+        if fwd.contains(sep) {
+            return .Err("staged .clot path '${fwd}' contains path list separator '${sep}'")
+        }
+        if i > 0u64 {
+            b.push_str(sep)
+        }
+        b.push_str(fwd)
+        i += 1u64
+    }
+    .Ok(bytes_to_str_lossy(b))
 }
 
 /// Returns `true` when `id` is a safe registry identifier (`[a-z][a-z0-9-]{1,62}`).
@@ -764,6 +852,8 @@ pub fn parse_registry_pack_json(raw: [u8]) -> Result<RegPack, str> {
     }
     let name: str = try { c.str_or("name", id)? } catch { std.json.Bad { .. } => id.clone() }
     let pack_mc: str = try { c.str_or("mc", "26.4.1")? } catch { std.json.Bad { .. } => "26.4.1" }
+    let rec_shader_raw: str = try { c.str_or("recommended_shader", "")? } catch { std.json.Bad { .. } => "" }
+    let recommended_shader: str = if is_safe_registry_id(rec_shader_raw) { move rec_shader_raw } else { "" }
     let vc: std.json.Cursor = try {
         let f: std.json.Cursor = c.field("versions")?
         if f.kind()? != .Array {
@@ -818,7 +908,7 @@ pub fn parse_registry_pack_json(raw: [u8]) -> Result<RegPack, str> {
             },
         }
     }
-    .Ok(RegPack { id: move id, name: move name, mc: move pack_mc, versions: move versions })
+    .Ok(RegPack { id: move id, name: move name, mc: move pack_mc, recommended_shader: move recommended_shader, versions: move versions })
 }
 
 /// Encodes a `StoreLock` as deterministic JSON for `<instance>/marrow.lock.json`.
@@ -1443,12 +1533,13 @@ priv fn save_lock(instance_dir: str, lock: StoreLock) -> Result<(), str> needs {
     .Ok(())
 }
 
-priv fn resolve_mod_spec(
+priv fn resolve_mod_spec_inner(
     home: str,
     registry: str,
     id: str,
     wanted_ver: str,
     offline: bool,
+    for_play: bool,
 ) -> Result<LockedStoreMod, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let raw: Vec<u8> = match fetch_registry_json(home, registry, "mods", id, offline) {
         .Ok { value } => move value,
@@ -1458,23 +1549,50 @@ priv fn resolve_mod_spec(
         .Ok { value } => move value,
         .Err { error } => return .Err(error),
     }
+    if m.id != id {
+        return .Err("registry mod 'mods/${id}.json' declares mismatched id '${m.id}'")
+    }
     let v: RegModVersion = match pick_mod_version(m, wanted_ver) {
         .Ok { value } => move value,
         .Err { error } => return .Err(error),
     }
     let host_kind: Option<str> = host_clot_layer_kind_for(host_os(), host_cpu())
-    let selected: Vec<RegLayer> = select_layers_for_host(
-        v.layers.view_of(),
-        v.sdk_schema_hash,
-        host_kind,
-        marrow.SDK_SCHEMA_HASH,
-    )
+    let selected: Vec<RegLayer> = if for_play {
+        match select_play_layers_for_host(
+            m.id,
+            v.version,
+            v.layers.view_of(),
+            v.sdk_schema_hash,
+            host_kind,
+            marrow.SDK_SCHEMA_HASH,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(error),
+        }
+    } else {
+        select_layers_for_host(
+            v.layers.view_of(),
+            v.sdk_schema_hash,
+            host_kind,
+            marrow.SDK_SCHEMA_HASH,
+        )
+    }
     .Ok(LockedStoreMod {
         id: m.id.clone()
         version: v.version.clone()
         needs_pc_access: v.needs_pc_access
         layers: move selected
     })
+}
+
+priv fn resolve_mod_spec(
+    home: str,
+    registry: str,
+    id: str,
+    wanted_ver: str,
+    offline: bool,
+) -> Result<LockedStoreMod, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    resolve_mod_spec_inner(home, registry, id, wanted_ver, offline, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1969,32 +2087,478 @@ priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     0u8
 }
 
-priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let opts: RegCliOpts = match parse_reg_opts(args) {
+priv const PLAY_MAX_CLOT_SLOTS: u64 = 256u64
+priv const PLAY_SUPPORTED_MC: str = "26.4.1"
+priv const PLAY_USAGE: str = "usage: marrow play <pack[@ver]> [--instance <dir>] [--prism [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--bridge-jar <path>] [--dll <path>] [--metal-dylib <path>]] [--plan] [--allow-pc-access] [--registry <url|dir>] [--home <dir>] [--offline] [--json]"
+
+priv struct PlayCliOpts {
+    priv positional: Vec<str>
+    priv instance: str
+    priv home: str
+    priv registry: str
+    priv prism: bool
+    priv prism_dir: str
+    priv name: str
+    priv agent_jar: str
+    priv bridge_jar: str
+    priv dll: str
+    priv metal_dylib: str
+    priv plan_only: bool
+    priv allow_pc: bool
+    priv offline: bool
+    priv as_json: bool
+    priv help: bool
+}
+
+priv struct PlayReport {
+    priv pack_spec: str
+    priv instance_dir: str
+    priv mods_dir: str
+    priv mc: str
+    priv prism: bool
+    priv plan_only: bool
+    priv clot_arg: str
+    priv staged_clots: Vec<str>
+    priv recommended_shader: str
+}
+
+priv fn play_take_flag_val(args: Vec<str>, idx: u64, flag: str) -> Result<str, str> {
+    if idx + 1u64 >= args.len() || args[idx + 1u64].len() == 0u64 {
+        return .Err("missing value for ${flag}")
+    }
+    .Ok(args[idx + 1u64].clone())
+}
+
+priv fn parse_play_opts(args: Vec<str>) -> Result<PlayCliOpts, str> {
+    let opts: PlayCliOpts = PlayCliOpts {
+        positional: Vec.new<str>()
+        instance: ""
+        home: ""
+        registry: DEFAULT_REGISTRY_URL
+        prism: false
+        prism_dir: ""
+        name: ""
+        agent_jar: ""
+        bridge_jar: ""
+        dll: ""
+        metal_dylib: ""
+        plan_only: false
+        allow_pc: false
+        offline: false
+        as_json: false
+        help: false
+    }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--help" || a == "-h" {
+            opts.help = true
+        } else if a == "--json" {
+            opts.as_json = true
+        } else if a == "--plan" || a == "--dry-run" {
+            opts.plan_only = true
+        } else if a == "--allow-pc-access" {
+            opts.allow_pc = true
+        } else if a == "--offline" {
+            opts.offline = true
+        } else if a == "--prism" {
+            opts.prism = true
+        } else if a == "--instance" {
+            match play_take_flag_val(args, i, a) { .Ok { value } => opts.instance = move value, .Err { error } => return .Err(error) }
+            i += 1u64
+        } else if a == "--home" {
+            match play_take_flag_val(args, i, a) { .Ok { value } => opts.home = move value, .Err { error } => return .Err(error) }
+            i += 1u64
+        } else if a == "--registry" {
+            match play_take_flag_val(args, i, a) { .Ok { value } => opts.registry = move value, .Err { error } => return .Err(error) }
+            i += 1u64
+        } else if a == "--prism-dir" {
+            match play_take_flag_val(args, i, a) { .Ok { value } => opts.prism_dir = move value, .Err { error } => return .Err(error) }
+            i += 1u64
+        } else if a == "--name" {
+            match play_take_flag_val(args, i, a) { .Ok { value } => opts.name = move value, .Err { error } => return .Err(error) }
+            i += 1u64
+        } else if a == "--agent-jar" {
+            match play_take_flag_val(args, i, a) { .Ok { value } => opts.agent_jar = move value, .Err { error } => return .Err(error) }
+            i += 1u64
+        } else if a == "--bridge-jar" {
+            match play_take_flag_val(args, i, a) { .Ok { value } => opts.bridge_jar = move value, .Err { error } => return .Err(error) }
+            i += 1u64
+        } else if a == "--dll" || a == "--runtime" {
+            match play_take_flag_val(args, i, a) { .Ok { value } => opts.dll = move value, .Err { error } => return .Err(error) }
+            i += 1u64
+        } else if a == "--metal-dylib" {
+            match play_take_flag_val(args, i, a) { .Ok { value } => opts.metal_dylib = move value, .Err { error } => return .Err(error) }
+            i += 1u64
+        } else if !a.starts_with("-") {
+            opts.positional.push(move a)
+        } else {
+            return .Err("unknown flag '${a}'")
+        }
+        i += 1u64
+    }
+    if !opts.help && !opts.prism {
+        if opts.prism_dir.len() > 0u64 { return .Err("--prism-dir requires --prism") }
+        if opts.name.len() > 0u64 { return .Err("--name requires --prism") }
+        if opts.agent_jar.len() > 0u64 { return .Err("--agent-jar requires --prism") }
+        if opts.bridge_jar.len() > 0u64 { return .Err("--bridge-jar requires --prism") }
+        if opts.dll.len() > 0u64 { return .Err("--dll requires --prism") }
+        if opts.metal_dylib.len() > 0u64 { return .Err("--metal-dylib requires --prism") }
+    }
+    if !opts.help && opts.prism && opts.instance.len() > 0u64 && opts.prism_dir.len() > 0u64 {
+        return .Err("cannot combine --instance with --prism-dir")
+    }
+    .Ok(move opts)
+}
+
+priv fn play_validate_artifact_flag(flag: str, label: str, path: str) -> Result<(), (u8, str)> needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return .Ok(())
+    }
+    if !is_safe_cfg_value(path) || !is_safe_cli_file_path(path) {
+        return .Err((2u8, "unsafe ${flag} path '${path}'"))
+    }
+    if !fs_exists(path) || fs_is_dir(path) {
+        return .Err((1u8, "${label} not found: ${path}"))
+    }
+    .Ok(())
+}
+
+priv fn play_prism_game_subdir(inst_dir: str) -> str needs { std.sys.Fs } {
+    if fs_is_dir(pjoin_os(inst_dir, "minecraft")) || fs_is_dir(pjoin_os(inst_dir, ".minecraft")) {
+        prism_default_game_subdir(inst_dir)
+    } else {
+        "minecraft"
+    }
+}
+
+priv fn play_find_clot_layer(m: LockedStoreMod) -> Option<RegLayer> {
+    let i: u64 = 0u64
+    while i < m.layers.len() {
+        if is_clot_layer_kind(m.layers[i].kind) {
+            return .Some(clone_reg_layer(m.layers[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn play_planned_clot_paths(mods_dir: str, mods: [LockedStoreMod]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.with_capacity<str>(mods.len())
+    let i: u64 = 0u64
+    while i < mods.len() {
+        let dst: str = pjoin_os(mods_dir, "${mods[i].id}.clot")
+        out.push(prism_fwd_slashes(prism_to_abs_path(dst)))
+        i += 1u64
+    }
+    out
+}
+
+priv fn stage_play_clots(
+    home: str,
+    mods_dir: str,
+    mods: [LockedStoreMod],
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if !fs_mkdir_all(mods_dir) {
+        return .Err("could not create mods directory '${mods_dir}'")
+    }
+    let staged: Vec<str> = Vec.with_capacity<str>(mods.len())
+    let i: u64 = 0u64
+    while i < mods.len() {
+        let mid: str = mods[i].id.clone()
+        if !is_safe_registry_id(mid) {
+            return .Err("invalid mod id '${mid}'")
+        }
+        let .Some(layer) = play_find_clot_layer(mods[i]) else {
+            return .Err("mod '${mid}@${mods[i].version}' has no selected .clot layer")
+        }
+        let src: str = match layer_store_path(home, layer.blake3) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(error),
+        }
+        let dst: str = pjoin_os(mods_dir, "${mid}.clot")
+        let already_ok: bool = if reg_file_len(dst) == .Some(layer.size) {
+            match fs_read_bytes(dst) {
+                .Some(existing) => verify_layer_bytes(layer, existing.view_of()) is .Ok,
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if !already_ok {
+            let .Some(data) = fs_read_bytes(src) else {
+                return .Err("missing cached .clot layer for '${mid}@${mods[i].version}' at '${src}'")
+            }
+            if verify_layer_bytes(layer, data.view_of()) is .Err { error } {
+                return .Err("${mid}: ${error}")
+            }
+            if !fs_write_bytes(dst, data.view_of()) {
+                return .Err("failed to stage '${dst}'")
+            }
+        }
+        staged.push(prism_fwd_slashes(prism_to_abs_path(dst)))
+        i += 1u64
+    }
+    .Ok(move staged)
+}
+
+priv fn remove_stale_play_clots(mods_dir: str, prev_lock: StoreLock, active_mods: [LockedStoreMod]) needs { std.sys.Fs } {
+    let active: Set<str> = Set.new<str>()
+    let i: u64 = 0u64
+    while i < active_mods.len() {
+        let _ins: bool = active.insert(active_mods[i].id.clone())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < prev_lock.mods.len() {
+        let old_id: str = prev_lock.mods[j].id.clone()
+        if is_safe_registry_id(old_id) && !active.contains(old_id) {
+            let stale: str = pjoin_os(mods_dir, "${old_id}.clot")
+            if fs_exists(stale) && !fs_is_dir(stale) {
+                fs_remove_quiet(stale)
+            }
+        }
+        j += 1u64
+    }
+}
+
+priv fn play_pick_home_lib_artifact(explicit: str, home_override: str, filename: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if explicit.len() > 0u64 || home_override.len() == 0u64 {
+        return explicit.clone()
+    }
+    let env_lib: str = std.sys.Env.var("MARROW_LIB_DIR") ?? ""
+    if env_lib.len() > 0u64 {
+        return ""
+    }
+    let cand: str = pjoin_os(pjoin_os(home_override, "lib"), filename)
+    if fs_exists(cand) && !fs_is_dir(cand) {
+        prism_to_abs_path(cand)
+    } else {
+        ""
+    }
+}
+
+priv fn run_play_prism_install(
+    install_args: Vec<str>,
+    as_json: bool,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !as_json {
+        return cmd_install(install_args)
+    }
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    let rc: u8 = provide { InstallCaptureStdio(out_cap, err_cap) } {
+        cmd_install(install_args)
+    }
+    let err_txt: str = install_capture_take(err_cap)
+    let out_txt: str = install_capture_take(out_cap)
+    if rc != 0u8 {
+        let raw_msg: str = if err_txt.trim().len() > 0u64 {
+            err_txt.trim().clone()
+        } else if out_txt.trim().len() > 0u64 {
+            out_txt.trim().clone()
+        } else {
+            "marrow install failed (exit=${rc})"
+        }
+        let msg: str = if raw_msg.starts_with("error: ") {
+            raw_msg[7u64..raw_msg.len()].clone()
+        } else {
+            raw_msg
+        }
+        cli_err_out(true, msg)
+        return rc
+    }
+    if err_txt.len() > 0u64 {
+        let raw_err: [u8] = err_txt
+        let _ = try { std.sys.Stdio.write_err_bytes(raw_err)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    0u8
+}
+
+priv fn print_play_result(as_json: bool, rep: PlayReport, plan: InstallPlan) needs { std.sys.Stdio } {
+    if as_json {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"action\":\"play\",\"plan_only\":")
+        b.push_str(if rep.plan_only { "true" } else { "false" })
+        b.push_str(",\"instance\":")
+        json_push_str(mut b, rep.instance_dir)
+        b.push_str(",\"prism\":")
+        b.push_str(if rep.prism { "true" } else { "false" })
+        b.push_str(",\"mc\":")
+        json_push_str(mut b, rep.mc)
+        b.push_str(",\"mods_dir\":")
+        json_push_str(mut b, rep.mods_dir)
+        b.push_str(",\"clot\":")
+        json_push_str(mut b, rep.clot_arg)
+        b.push_str(",\"staged_clots\":[")
+        let ci: u64 = 0u64
+        while ci < rep.staged_clots.len() {
+            if ci > 0u64 { b.push_byte(',') }
+            json_push_str(mut b, rep.staged_clots[ci])
+            ci += 1u64
+        }
+        b.push_byte(']')
+        if rep.recommended_shader.len() > 0u64 {
+            b.push_str(",\"recommended_shader\":")
+            json_push_str(mut b, rep.recommended_shader)
+        }
+        b.push_str(",\"mods_total\":")
+        b.push_u64(plan.mods_total)
+        b.push_str(",\"mods_reused\":")
+        b.push_u64(plan.mods_reused)
+        b.push_str(",\"reused_layers\":")
+        b.push_u64(plan.reused_count)
+        b.push_str(",\"reused_bytes\":")
+        b.push_u64(plan.reused_bytes)
+        b.push_str(",\"download_layers\":")
+        b.push_u64(plan.download_count)
+        b.push_str(",\"download_bytes\":")
+        b.push_u64(plan.download_bytes)
+        b.push_str(",\"layers\":[")
+        let i: u64 = 0u64
+        while i < plan.items.len() {
+            if i > 0u64 { b.push_byte(',') }
+            b.push_str("{\"mod\":")
+            json_push_str(mut b, plan.items[i].mod_id)
+            b.push_str(",\"kind\":")
+            json_push_str(mut b, plan.items[i].layer.kind)
+            b.push_str(",\"blake3\":")
+            json_push_str(mut b, plan.items[i].layer.blake3)
+            b.push_str(",\"size\":")
+            b.push_u64(plan.items[i].layer.size)
+            b.push_str(",\"reused\":")
+            b.push_str(if plan.items[i].reused { "true" } else { "false" })
+            b.push_byte('}')
+            i += 1u64
+        }
+        b.push_str("]}")
+        out_line(bytes_to_str_lossy(b))
+        return
+    }
+    print_plan_result(false, "play", rep.instance_dir, rep.plan_only, plan)
+    if rep.plan_only {
+        if rep.prism {
+            out_line("target PrismLauncher instance: ${rep.instance_dir}")
+        }
+    } else if rep.prism {
+        out_line("staged ${rep.staged_clots.len()} .clot file(s) in ${rep.mods_dir}")
+        out_line("PrismLauncher instance ready: ${rep.instance_dir}")
+    } else {
+        out_line("staged ${rep.staged_clots.len()} .clot file(s) in ${rep.mods_dir}")
+        out_line("  -Dmarrow.clot=${rep.clot_arg}")
+        out_line("hint: run 'marrow play ${rep.pack_spec} --prism' to create or update a PrismLauncher ${PLAY_SUPPORTED_MC} instance")
+    }
+    if rep.recommended_shader.len() > 0u64 {
+        out_line("note: recommended shader '${rep.recommended_shader}' (install with: marrow add shader:${rep.recommended_shader})")
+    }
+}
+
+priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let want_json_err: bool = args.contains("--json")
+    let opts: PlayCliOpts = match parse_play_opts(args) {
         .Ok { value } => move value,
-        .Err { error } => { err_line("error: ${error}"); return 2u8 },
+        .Err { error } => { cli_err_out(want_json_err, error); return 2u8 },
     }
     if opts.help {
-        out_line("usage: marrow play <pack[@ver]> [--instance <dir>] [--plan] [--allow-pc-access] [--registry <url|dir>] [--offline] [--json]")
+        out_line(PLAY_USAGE)
         return 0u8
     }
     if opts.positional.len() != 1u64 {
         cli_err_out(opts.as_json, "specify exactly one pack id")
         return 2u8
     }
-    let (pack_id, pack_ver) = match parse_pkg_spec(opts.positional[0u64]) {
+    let pack_spec: str = opts.positional[0u64].clone()
+    let (pack_id, pack_ver) = match parse_pkg_spec(pack_spec) {
         .Ok { value } => value,
         .Err { error } => { cli_err_out(opts.as_json, error); return 2u8 },
     }
-    let home: str = match opts_home(opts) {
-        .Ok { value } => move value,
-        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
-    }
-    let inst: str = if opts.instance.len() > 0u64 {
-        opts.instance.clone()
+    let home: str = if opts.home.len() > 0u64 {
+        opts.home.clone()
     } else {
-        pjoin_os(pjoin_os(home, "instances"), pack_id)
+        match resolve_marrow_home() {
+            .Ok { value } => move value,
+            .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+        }
     }
+
+    let has_direct_inst: bool = false
+    let prism_root: str = ""
+    let inst_name: str = ""
+    let inst: str = ""
+    if opts.prism {
+        if play_validate_artifact_flag("--agent-jar", "agent JAR", opts.agent_jar) is .Err { error } {
+            cli_err_out(opts.as_json, error.1)
+            return error.0
+        }
+        if play_validate_artifact_flag("--bridge-jar", "bridge JAR", opts.bridge_jar) is .Err { error } {
+            cli_err_out(opts.as_json, error.1)
+            return error.0
+        }
+        if play_validate_artifact_flag("--dll", "runtime library", opts.dll) is .Err { error } {
+            cli_err_out(opts.as_json, error.1)
+            return error.0
+        }
+        if play_validate_artifact_flag("--metal-dylib", "Metal dylib", opts.metal_dylib) is .Err { error } {
+            cli_err_out(opts.as_json, error.1)
+            return error.0
+        }
+        if opts.instance.len() > 0u64 {
+            if !is_safe_cfg_value(opts.instance) || !is_safe_cli_dir_path(opts.instance) {
+                cli_err_out(opts.as_json, "unsafe --instance directory path '${opts.instance}'")
+                return 2u8
+            }
+            // Resolve to an absolute path before staging and forwarding to `cmd_install --prism`,
+            // so a bare version-named folder (such as `26.4.1`) is never parsed as an MC version.
+            let inst_abs: str = prism_to_abs_path(opts.instance)
+            if !prism_is_abs_path(inst_abs) || !is_safe_cfg_value(inst_abs) || !is_safe_cli_dir_path(inst_abs) || prism_is_supported_mc(inst_abs) {
+                cli_err_out(opts.as_json, "unsafe resolved --instance directory path '${inst_abs}'")
+                return 2u8
+            }
+            if fs_exists(inst_abs) && !fs_is_dir(inst_abs) {
+                cli_err_out(opts.as_json, "--instance path exists and is not a directory: '${inst_abs}'")
+                return 2u8
+            }
+            if opts.name.len() > 0u64 && !is_safe_cfg_value(opts.name) {
+                cli_err_out(opts.as_json, "invalid instance name '${opts.name}'")
+                return 2u8
+            }
+            inst_name = opts.name.clone()
+            inst = move inst_abs
+            has_direct_inst = true
+        } else {
+            if opts.prism_dir.len() > 0u64 {
+                if !is_safe_cfg_value(opts.prism_dir) || !is_safe_cli_dir_path(opts.prism_dir) {
+                    cli_err_out(opts.as_json, "unsafe --prism-dir path '${opts.prism_dir}'")
+                    return 2u8
+                }
+                prism_root = opts.prism_dir.clone()
+            } else {
+                prism_root = default_prism_dir()
+            }
+            inst_name = if opts.name.len() > 0u64 { opts.name.clone() } else { pack_id.clone() }
+            if !is_safe_instance_name(inst_name) || is_windows_reserved_device_name(inst_name) {
+                cli_err_out(opts.as_json, "invalid instance name '${inst_name}'")
+                return 2u8
+            }
+            inst = pjoin_os(pjoin_os(prism_root, "instances"), inst_name)
+        }
+        let existing_pack: str = fs_read_text(pjoin_os(inst, "mmc-pack.json")) ?? ""
+        if find_third_party_loader_in_mmc_pack(existing_pack) is .Some(loader_desc) {
+            cli_err_out(opts.as_json, "refusing to install into ${inst}: mmc-pack.json contains third-party loader ${loader_desc} (Marrow runs on unmodified vanilla Minecraft only)")
+            return 1u8
+        }
+    } else {
+        inst = if opts.instance.len() > 0u64 {
+            opts.instance.clone()
+        } else {
+            pjoin_os(pjoin_os(home, "instances"), pack_id)
+        }
+    }
+
     let raw: Vec<u8> = match fetch_registry_json(home, opts.registry, "packs", pack_id, opts.offline) {
         .Ok { value } => move value,
         .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
@@ -2007,35 +2571,156 @@ priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         .Ok { value } => move value,
         .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
     }
+    if opts.prism && pv.mc != PLAY_SUPPORTED_MC {
+        cli_err_out(opts.as_json, "pack '${pack_id}@${pv.version}' targets Minecraft '${pv.mc}'; marrow play --prism supports ${PLAY_SUPPORTED_MC} only")
+        return 1u8
+    }
+    if pv.mods.is_empty() {
+        cli_err_out(opts.as_json, "pack '${pack_id}@${pv.version}' has no mods")
+        return 1u8
+    }
+    if pv.mods.len() > PLAY_MAX_CLOT_SLOTS {
+        cli_err_out(opts.as_json, "pack '${pack_id}@${pv.version}' has ${pv.mods.len()} mods, exceeding the ${PLAY_MAX_CLOT_SLOTS} .clot slot limit")
+        return 1u8
+    }
+    let seen_ids: Set<str> = Set.new<str>()
+    let di: u64 = 0u64
+    while di < pv.mods.len() {
+        let mid: str = pv.mods[di].id.clone()
+        if seen_ids.contains(mid) {
+            cli_err_out(opts.as_json, "pack '${pack_id}@${pv.version}' lists duplicate mod '${mid}'")
+            return 1u8
+        }
+        let _ins: bool = seen_ids.insert(move mid)
+        di += 1u64
+    }
     let resolved: Vec<LockedStoreMod> = Vec.with_capacity<LockedStoreMod>(pv.mods.len())
     let i: u64 = 0u64
     while i < pv.mods.len() {
-        match resolve_mod_spec(home, opts.registry, pv.mods[i].id, pv.mods[i].version, opts.offline) {
+        match resolve_mod_spec_inner(home, opts.registry, pv.mods[i].id, pv.mods[i].version, opts.offline, true) {
             .Ok { value } => resolved.push(move value),
             .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
         }
         i += 1u64
     }
     sort_locked_mods(mut resolved)
+    let mods_dir: str = if opts.prism {
+        pjoin_os(pjoin_os(pjoin_os(inst, play_prism_game_subdir(inst)), "marrow"), "mods")
+    } else {
+        pjoin_os(inst, "mods")
+    }
+    let planned_clots: Vec<str> = play_planned_clot_paths(mods_dir, resolved.view_of())
+    let planned_joined: str = match join_clot_paths_for(planned_clots.view_of(), is_win()) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 2u8 },
+    }
+    if opts.prism && !prism_is_safe_clot_list(planned_joined) {
+        cli_err_out(opts.as_json, "unsafe staged .clot path list '${planned_joined}'")
+        return 2u8
+    }
     let plan: InstallPlan = build_install_plan(home, resolved.view_of())
     if opts.plan_only {
-        print_plan_result(opts.as_json, "play", inst, true, plan)
+        print_play_result(opts.as_json, PlayReport {
+            pack_spec: move pack_spec
+            instance_dir: move inst
+            mods_dir: move mods_dir
+            mc: pv.mc.clone()
+            prism: opts.prism
+            plan_only: true
+            clot_arg: move planned_joined
+            staged_clots: Vec.new<str>()
+            recommended_shader: pack.recommended_shader.clone()
+        }, plan)
         return 0u8
     }
     if check_pc_access_gate(resolved.view_of(), opts.allow_pc) is .Err { error } {
         cli_err_out(opts.as_json, error)
         return 1u8
     }
+    let prev_lock: StoreLock = match load_or_empty_lock(inst) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
     if execute_plan_downloads(home, opts.registry, plan, opts.offline) is .Err { error } {
         cli_err_out(opts.as_json, error)
         return 1u8
     }
+    let staged_clots: Vec<str> = match stage_play_clots(home, mods_dir, resolved.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 1u8 },
+    }
+    let joined_clots: str = match join_clot_paths_for(staged_clots.view_of(), is_win()) {
+        .Ok { value } => move value,
+        .Err { error } => { cli_err_out(opts.as_json, error); return 2u8 },
+    }
+    if opts.prism {
+        let install_args: Vec<str> = Vec.new<str>()
+        install_args.push("install")
+        install_args.push("--prism")
+        if has_direct_inst {
+            install_args.push(prism_to_abs_path(inst))
+        } else {
+            install_args.push(PLAY_SUPPORTED_MC.clone())
+        }
+        install_args.push("--mc")
+        install_args.push(PLAY_SUPPORTED_MC.clone())
+        install_args.push("--create")
+        if !has_direct_inst {
+            install_args.push("--prism-dir")
+            install_args.push(prism_root.clone())
+        }
+        if inst_name.len() > 0u64 {
+            install_args.push("--name")
+            install_args.push(inst_name.clone())
+        }
+        install_args.push("--clot")
+        install_args.push(joined_clots.clone())
+        let eff_agent: str = play_pick_home_lib_artifact(opts.agent_jar, opts.home, PRISM_AGENT_CORE_JAR)
+        if eff_agent.len() > 0u64 {
+            install_args.push("--agent-jar")
+            install_args.push(move eff_agent)
+        }
+        let eff_bridge: str = play_pick_home_lib_artifact(opts.bridge_jar, opts.home, PRISM_BRIDGE_CORE_JAR)
+        if eff_bridge.len() > 0u64 {
+            install_args.push("--bridge-jar")
+            install_args.push(move eff_bridge)
+        }
+        let eff_dll: str = play_pick_home_lib_artifact(opts.dll, opts.home, runtime_lib_name())
+        if eff_dll.len() > 0u64 {
+            install_args.push("--dll")
+            install_args.push(move eff_dll)
+        }
+        let eff_metal: str = if is_macos() {
+            play_pick_home_lib_artifact(opts.metal_dylib, opts.home, PRISM_METAL_DYLIB)
+        } else {
+            opts.metal_dylib.clone()
+        }
+        if eff_metal.len() > 0u64 {
+            install_args.push("--metal-dylib")
+            install_args.push(move eff_metal)
+        }
+        let rc: u8 = run_play_prism_install(install_args, opts.as_json)
+        if rc != 0u8 {
+            return rc
+        }
+    }
+    remove_stale_play_clots(mods_dir, prev_lock, resolved.view_of())
     let lock: StoreLock = StoreLock { mc: pv.mc.clone(), mods: move resolved }
     if save_lock(inst, lock) is .Err { error } {
         cli_err_out(opts.as_json, error)
         return 1u8
     }
-    print_plan_result(opts.as_json, "play", inst, false, plan)
+    print_play_result(opts.as_json, PlayReport {
+        pack_spec: move pack_spec
+        instance_dir: move inst
+        mods_dir: move mods_dir
+        mc: pv.mc.clone()
+        prism: opts.prism
+        plan_only: false
+        clot_arg: move joined_clots
+        staged_clots: move staged_clots
+        recommended_shader: pack.recommended_shader.clone()
+    }, plan)
     0u8
 }
 

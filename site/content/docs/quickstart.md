@@ -125,7 +125,7 @@ Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `
 | marrow doctor | Checks `blood`, Java, compiled host artifacts, and agent health (`--game-dir`, `--json`). |
 | marrow pack \[mod-dir\] | Packs a mod into a source `.marrow` layer and an assets `.zip` layer (`-o`, `--json`). |
 | marrow add \<id> | Plans or installs mods, such as `id` or `id@version`, into the shared store (`--instance`, `--plan`). |
-| marrow play \<pack> | Plans or installs a pack into the shared store (`--instance`, `--plan`). |
+| marrow play \<pack> | Plans or installs a pack's compatible prebuilt `.clot` layers into the shared store, stages `<id>.clot` files, and with `--prism` creates or updates a PrismLauncher `26.4.1` instance (`--instance`, `--prism`, `--prism-dir`, `--name`, `--agent-jar`, `--bridge-jar`, `--dll`, `--metal-dylib`, `--plan`). |
 | marrow sync | Fetches missing layers pinned in `marrow.lock.json` (`--instance`, `--plan`, `--json`). |
 | marrow update \[id\] | Checks for mod updates and installs them only with `--apply` (`--instance`). |
 | marrow gc | Lists unused layers in the shared store, or removes them with `--apply` (`--instance`, `--json`). |

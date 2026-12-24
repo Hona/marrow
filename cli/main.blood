@@ -66,7 +66,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  doctor [--game-dir <dir>] [--json]            check blood, java, artifacts & agent health\n")
     b.push_str("  pack [mod-dir] [-o <dir>] [--json]            pack mod into source .marrow + assets .zip layers\n")
     b.push_str("  add <id[@ver]>... [--instance <d>] [--plan]   plan or install mods into the shared store\n")
-    b.push_str("  play <pack[@ver]> [--instance <d>] [--plan]   plan or install a pack into the shared store\n")
+    b.push_str("  play <pack[@ver]> [--prism] [--plan] [opts]   install a pack, stage .clot files, or wire Prism\n")
     b.push_str("  sync [--instance <d>] [--plan] [--json]       fetch missing layers pinned in marrow.lock.json\n")
     b.push_str("  update [id...] [--instance <d>] [--apply]     check for mod updates (never auto-updates)\n")
     b.push_str("  gc [--apply] [--instance <d>]... [--json]     list or remove unused layers from shared store\n")

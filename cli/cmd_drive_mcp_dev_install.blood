@@ -1921,6 +1921,32 @@ priv fn prism_is_safe_clot_list(clot_arg: str) -> bool {
     true
 }
 
+priv fn prism_resolve_clot_list(clot_arg: str) -> str needs { std.sys.Fs } {
+    let sep: u8 = if is_win() { ';' } else { ':' }
+    let n: u64 = clot_arg.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let first: bool = true
+    while i <= n {
+        if i == n || clot_arg.byte(i) == sep {
+            let seg: str = clot_arg[start..i].clone()
+            if !first {
+                out.push_byte(sep)
+            }
+            first = false
+            if prism_is_abs_path(seg) {
+                out.push_str(seg)
+            } else {
+                out.push_str(prism_to_abs_path(seg))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
 priv fn is_safe_cfg_value(v: str) -> bool {
     let i: u64 = 0u64
     while i < v.len() {
@@ -3717,9 +3743,8 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     }
 
     if create_inst && has_direct_inst_dir && !dry_run {
-        let mc_sub: str = pjoin_os(inst_dir, "minecraft")
-        if !fs_mkdir_all(mc_sub) {
-            err_line("error: failed to create instance directory ${mc_sub}")
+        if !fs_mkdir_all(resolved_game_dir) {
+            err_line("error: failed to create instance directory ${resolved_game_dir}")
             return 1u8
         }
     }
@@ -3806,9 +3831,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         }
         clot_path = prism_to_abs_path(default_pack_dst)
     } else if clot_path.len() > 0u64 {
-        if !clot_path.contains(";") && (is_win() || !clot_path.contains(":")) && !prism_is_abs_path(clot_path) {
-            clot_path = prism_to_abs_path(clot_path)
-        }
+        clot_path = prism_resolve_clot_list(clot_path)
     } else {
         let prev_clot: str = prism_extract_existing_clot(existing_cfg)
         if prev_clot.len() > 0u64 {
@@ -6208,6 +6231,50 @@ test "cli_install_prism_metal_dylib_canonical_names_and_clot_preserve" {
             assert is_valid_json_text(patch_txt)
             assert std.text.count(patch_txt, "-Dmarrow.metal.dylib=") == 1u64
             assert !cfg3.contains("-Dmarrow.metal.dylib=")
+        }
+    }
+}
+
+test "cli_prism_resolve_multi_clot_list" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base: str = temp_stage_dir("prism-multi-clot", std.sys.Clock.now())
+        let cleanup: str = base.clone()
+        defer fs_remove_tree_quiet(cleanup)
+
+        let sep: str = if is_win() { ";" } else { ":" }
+        let abs_a: str = prism_fwd_slashes(prism_to_abs_path(pjoin_os(base, "a.clot")))
+        let rel_b: str = "mods/b.clot"
+        let exp_b: str = prism_fwd_slashes(prism_to_abs_path(rel_b))
+        let mixed: str = "${abs_a}${sep}${rel_b}"
+        assert prism_is_safe_clot_list(mixed)
+        let resolved: str = prism_fwd_slashes(prism_resolve_clot_list(mixed))
+        assert resolved == "${abs_a}${sep}${exp_b}"
+
+        // cmd_install accepts a multi-.clot list (including relative segments) without copying it as one file.
+        let prism_root: str = pjoin_os(base, "prism")
+        let fake_la: str = pjoin_os(base, "la")
+        let fake_home: str = pjoin_os(base, "home")
+        let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+            std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move out_cap)
+        let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+            std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move err_cap)
+        provide {
+            ParityTestEnv(fake_la, fake_home, ""),
+            InstallCaptureStdio(out_cap, err_cap),
+        } {
+            assert cmd_install([
+                "install", "--prism", "26.4.1", "--create",
+                "--prism-dir", prism_root.clone(),
+                "--name", "MultiClot",
+                "--clot", mixed,
+            ]) == 0u8
+            let inst_dir: str = pjoin_os(pjoin_os(prism_root, "instances"), "MultiClot")
+            let cfg: str = fs_read_text(pjoin_os(inst_dir, "instance.cfg")) ?? ""
+            assert prism_extract_existing_clot(cfg) == "${abs_a}${sep}${exp_b}"
+            let gdir: str = pjoin_os(inst_dir, prism_default_game_subdir(inst_dir))
+            assert !fs_exists(pjoin_os(pjoin_os(gdir, "marrow"), "pack.clot"))
         }
     }
 }
