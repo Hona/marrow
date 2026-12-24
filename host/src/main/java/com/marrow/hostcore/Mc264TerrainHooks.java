@@ -15,6 +15,7 @@ import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.MethodTransform;
 import java.lang.classfile.Opcode;
+import java.lang.classfile.TypeKind;
 import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.classfile.instruction.BranchInstruction;
 import java.lang.classfile.instruction.ConstantInstruction;
@@ -345,7 +346,15 @@ public final class Mc264TerrainHooks {
             + "Lnet/minecraft/client/Camera;"
             + "Lnet/minecraft/client/color/block/BlockColors;)V";
 
-        boolean[] matched = new boolean[6];
+        String dynGpu = "net/minecraft/client/renderer/DynamicGpuData";
+        String writeTtDesc = "(Lorg/joml/Matrix4fc;II)Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;";
+        MethodTypeDesc writeTtHookDesc = MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/client/renderer/DynamicGpuData;Lorg/joml/Matrix4fc;II"
+                + "Lnet/minecraft/client/renderer/state/level/LevelRenderState;"
+                + "Lnet/minecraft/client/renderer/state/OptionsRenderState;)"
+                + "Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"
+        );
+        boolean[] matched = new boolean[8];
         byte[] out = cf.transformClass(model, (cb, ce) -> {
             if (ce instanceof MethodModel mm && mm.code().isPresent()) {
                 String name = mm.methodName().stringValue();
@@ -375,8 +384,32 @@ public final class Mc264TerrainHooks {
 
                         @Override
                         public void accept(CodeBuilder code, CodeElement el) {
+                            if (isInvoke(el, dynGpu, "writeTerrainTransform", writeTtDesc)) {
+                                matched[6] = true;
+                                code.aload(0);
+                                code.getfield(cdLr, "levelRenderState", cdLrs);
+                                code.aload(0);
+                                code.getfield(cdLr, "optionsRenderState", cdOrs);
+                                code.invokestatic(CD_ACCEL, "writeTerrainTransform", writeTtHookDesc);
+                                return;
+                            }
                             code.with(el);
                         }
+                    }));
+                    return;
+                }
+                if ("prepareChunkRenders".equals(name) && prepDesc.equals(desc)) {
+                    cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                        if (isInvoke(el, dynGpu, "writeTerrainTransform", writeTtDesc)) {
+                            matched[7] = true;
+                            code.aload(0);
+                            code.getfield(cdLr, "levelRenderState", cdLrs);
+                            code.aload(0);
+                            code.getfield(cdLr, "optionsRenderState", cdOrs);
+                            code.invokestatic(CD_ACCEL, "writeTerrainTransform", writeTtHookDesc);
+                            return;
+                        }
+                        code.with(el);
                     }));
                     return;
                 }
@@ -433,6 +466,8 @@ public final class Mc264TerrainHooks {
         require(matched[3], CLS_LEVEL_RENDERER, "resetLevelRenderData");
         require(matched[4], CLS_LEVEL_RENDERER, "invalidateCompiledGeometry");
         require(matched[5], CLS_LEVEL_RENDERER, "close");
+        require(matched[6], CLS_LEVEL_RENDERER, "prepareChunkRendersIndirect.writeTerrainTransform");
+        require(matched[7], CLS_LEVEL_RENDERER, "prepareChunkRenders.writeTerrainTransform");
         return out;
     }
 
@@ -1052,7 +1087,10 @@ public final class Mc264TerrainHooks {
             + "Lnet/minecraft/client/renderer/block/FluidRenderer$Output;"
             + "Lnet/minecraft/world/level/block/state/BlockState;"
             + "Lnet/minecraft/world/level/material/FluidState;)V";
-        MethodTypeDesc startDesc = MethodTypeDesc.ofDescriptor("(Lnet/minecraft/core/SectionPos;)V");
+        MethodTypeDesc startDesc = MethodTypeDesc.ofDescriptor("(Lnet/minecraft/core/SectionPos;)[B");
+        MethodTypeDesc opaqueDesc = MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/core/BlockPos;[BLnet/minecraft/world/level/block/state/BlockState;)V"
+        );
         MethodTypeDesc fluidDesc = MethodTypeDesc.ofDescriptor(
             "(Lnet/minecraft/client/renderer/block/FluidStateModelSet;"
                 + "Lnet/minecraft/world/level/material/FluidState;)V"
@@ -1060,22 +1098,44 @@ public final class Mc264TerrainHooks {
         MethodTypeDesc endDesc = MethodTypeDesc.ofDescriptor(
             "(Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;)V"
         );
-        boolean[] matched = new boolean[2];
+        boolean[] matched = new boolean[4];
         byte[] out = cf.transformClass(model, (cb, ce) -> {
             if (ce instanceof MethodModel mm && mm.code().isPresent()
                 && "compile".equals(mm.methodName().stringValue())
                 && compileDesc.equals(mm.methodType().stringValue())) {
                 matched[0] = true;
                 cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                    private int occSlot = -1;
+                    private int stateSlot = -1;
+
                     @Override
                     public void atStart(CodeBuilder code) {
+                        occSlot = code.allocateLocal(TypeKind.REFERENCE);
+                        stateSlot = code.allocateLocal(TypeKind.REFERENCE);
+                        code.aconst_null();
+                        code.astore(stateSlot);
                         code.aload(1);
                         code.invokestatic(CD_ACCEL, "onSectionCompileStart", startDesc);
+                        code.astore(occSlot);
                     }
 
                     @Override
                     public void accept(CodeBuilder code, CodeElement el) {
-                        if (isInvoke(el, "net/minecraft/client/renderer/block/FluidRenderer", "tesselate", fluidTessDesc)) {
+                        if (isInvoke(el, "net/minecraft/world/level/block/state/BlockState", "isSolidRender", "()Z")) {
+                            matched[2] = true;
+                            code.dup();
+                            code.astore(stateSlot);
+                        } else if (isInvoke(el, "net/minecraft/client/renderer/chunk/VisGraph", "setOpaque", "(Lnet/minecraft/core/BlockPos;)V")) {
+                            matched[3] = true;
+                            Label skipOcc = code.newLabel();
+                            code.aload(occSlot);
+                            code.ifnull(skipOcc);
+                            code.dup();
+                            code.aload(occSlot);
+                            code.aload(stateSlot);
+                            code.invokestatic(CD_ACCEL, "onSectionOpaqueBlock", opaqueDesc);
+                            code.labelBinding(skipOcc);
+                        } else if (isInvoke(el, "net/minecraft/client/renderer/block/FluidRenderer", "tesselate", fluidTessDesc)) {
                             matched[1] = true;
                             // Top of stack is FluidState; peek it without touching local slots.
                             code.dup();
@@ -1096,6 +1156,8 @@ public final class Mc264TerrainHooks {
         });
         require(matched[0], CLS_SECTION_COMPILER, "compile");
         require(matched[1], CLS_SECTION_COMPILER, "FluidRenderer.tesselate");
+        require(matched[2], CLS_SECTION_COMPILER, "BlockState.isSolidRender");
+        require(matched[3], CLS_SECTION_COMPILER, "VisGraph.setOpaque");
         return out;
     }
 

@@ -127,6 +127,14 @@ public final class Mc264RenderAccelHooks {
             + "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;"
             + D_GPU_SLICE
             + "Lnet/minecraft/client/renderer/chunk/ChunkSectionsToRender;Z)V";
+    private static final String DESC_LR_MAIN_LAMBDA =
+        "(" + D_GPU_SLICE
+            + "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;Z"
+            + "Lnet/minecraft/client/renderer/chunk/ChunkSectionsToRender;ZZ)V";
+    private static final String DESC_ENC_CREATE_RP_CD =
+        "(Ljava/util/function/Supplier;" + D_RP_LAYOUT + D_GPU_TEX_VIEW
+            + "Ljava/util/Optional;" + D_GPU_TEX_VIEW + "Ljava/util/OptionalDouble;)"
+            + "Lcom/mojang/renderpearl/api/commands/RenderPass;";
 
     private static final Arg VCE_CMDBUF = Arg.field(CLS_VK_CMD_ENCODER, "currentCommandBuffer", D_VK_CMDBUF);
 
@@ -449,6 +457,19 @@ public final class Mc264RenderAccelHooks {
                 FRAME_ACCEL, "onAddMainPass",
                 "(Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;)V",
                 Arg.aload(2)),
+            Hook.redirectInvoke("lambda$addMainPass$0", DESC_LR_MAIN_LAMBDA,
+                InvokeMatch.first(CLS_CMD_ENC, "createRenderPass", DESC_ENC_CREATE_RP_CD),
+                FRAME_ACCEL, "createMainRenderPass",
+                "(" + D_CMD_ENC + "Ljava/util/function/Supplier;" + D_RP_LAYOUT + D_GPU_TEX_VIEW
+                    + "Ljava/util/Optional;" + D_GPU_TEX_VIEW + "Ljava/util/OptionalDouble;"
+                    + "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;ZZZZ"
+                    + D_OPTS_STATE + D_LEVEL_STATE + "L" + CLS_GAME_RENDERER + ";Z)"
+                    + "Lcom/mojang/renderpearl/api/commands/RenderPass;",
+                Arg.aload(2), Arg.iload(3), Arg.iload(5), Arg.iload(6), Arg.iload(7),
+                Arg.field(CLS_LEVEL_RENDERER, "optionsRenderState", D_OPTS_STATE),
+                Arg.field(CLS_LEVEL_RENDERER, "levelRenderState", D_LEVEL_STATE),
+                Arg.field(CLS_LEVEL_RENDERER, "gameRenderer", "L" + CLS_GAME_RENDERER + ";"),
+                Arg.field(CLS_LEVEL_RENDERER, "currentFrameRendersEntityOutline", "Z")),
             Hook.redirectInvoke("lambda$addCloudsPass$0", "(" + D_GPU_SLICE + ")V",
                 InvokeMatch.first(CLS_CMD_ENC, "clearColorAndDepthTextures",
                     "(" + D_GPU_TEX + D_VEC4FC + D_GPU_TEX + "D)V"),
@@ -1013,11 +1034,6 @@ public final class Mc264RenderAccelHooks {
                 Label retFalse = b.newLabel();
                 int polledSlot = b.allocateLocal(TypeKind.LONG);
 
-                b.lload(3);
-                b.lconst_0();
-                b.lcmp();
-                b.ifne(skip);
-
                 b.aload(0);
                 b.getfield(cdSelf, "completedSubmitIndex", ConstantDescs.CD_long);
                 b.lload(1);
@@ -1032,6 +1048,11 @@ public final class Mc264RenderAccelHooks {
                 b.getfield(cdSelf, "currentSubmitIndex", ConstantDescs.CD_long);
                 b.lcmp();
                 b.ifne(doPoll);
+                // Preserve vanilla's IllegalStateException when waiting on the current submit.
+                b.lload(3);
+                b.lconst_0();
+                b.lcmp();
+                b.ifne(skip);
                 b.iconst_0();
                 b.ireturn();
 
@@ -1068,6 +1089,11 @@ public final class Mc264RenderAccelHooks {
                 b.ireturn();
 
                 b.labelBinding(retFalse);
+                // When timeoutNs != 0, fall through to blocking vkWaitSemaphores.
+                b.lload(3);
+                b.lconst_0();
+                b.lcmp();
+                b.ifne(skip);
                 b.iconst_0();
                 b.ireturn();
 

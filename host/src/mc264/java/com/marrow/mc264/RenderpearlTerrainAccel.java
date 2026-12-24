@@ -19,6 +19,7 @@ import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
@@ -43,6 +44,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import net.minecraft.client.CloudStatus;
 import net.minecraft.client.Minecraft;
@@ -82,7 +84,11 @@ import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.util.Mth;
 import net.minecraft.util.Util;
 import net.minecraft.world.level.BlockAndLightGetter;
+import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.Vec3;
@@ -165,6 +171,10 @@ public final class RenderpearlTerrainAccel {
     public static final boolean DISABLE_HEAP_SIZE = DISABLED.contains("heap_size");
     /** Ablation flag: {@code resort_skip}. */
     public static final boolean DISABLE_RESORT_SKIP = DISABLED.contains("resort_skip");
+    /** Ablation flag: {@code sw_occ}. */
+    public static final boolean DISABLE_SW_OCC = DISABLED.contains("sw_occ") || DISABLED.contains("all");
+    /** Ablation flag: {@code terrain_mvp}. */
+    public static final boolean DISABLE_TERRAIN_MVP = DISABLED.contains("terrain_mvp") || DISABLED.contains("all");
 
     /** Monotonic epoch bumped whenever {@code LevelRenderer.visibleSections} is modified. */
     public static volatile long visibleSectionsEpoch = 1L;
@@ -240,7 +250,7 @@ public final class RenderpearlTerrainAccel {
     private static final float COPLANAR_EPS = 1.0e-5f;
     private static final float AREA_EPS = 1.0e-8f;
     private static final float BASE_BUCKET_EPS = 0.05f;
-    private static final float BOUNDS_PAD = 0.1f;
+    private static final float BOUNDS_PAD = 0.05f;
     private static final float FRUSTUM_MARGIN = 0.05f;
     private static final float DEG_TO_RAD = (float) (Math.PI / 180.0);
     private static final float INV_15 = 1.0f / 15.0f;
@@ -280,6 +290,13 @@ public final class RenderpearlTerrainAccel {
     private static long lastResortMeshEpoch = -1L;
     private static int resortVisitedSinceChange;
 
+    // Strictly-opaque 16x16x16 compiled section keys (SectionPos.asLong) for empty-mesh occluders.
+    private static final Object ALL_OPAQUE_LOCK = new Object();
+    private static final LongOpenHashSet ALL_OPAQUE_SECTIONS = new LongOpenHashSet();
+    private static volatile boolean hasAnyAllOpaqueSection;
+    private static final Predicate<BlockState> NOT_STRICTLY_OPAQUE =
+        s -> !(s.canOcclude() && s.isSolidRender() && s.getRenderShape() == RenderShape.MODEL);
+
     // Thread-local compile scratch for SectionCompiler & SectionBufferBuilder.
     private static final ThreadLocal<CompileContext> TL_COMPILE = ThreadLocal.withInitial(CompileContext::new);
 
@@ -297,18 +314,26 @@ public final class RenderpearlTerrainAccel {
     private static long statSectionsNonEmpty;
     private static long statSectionsFrustumCulled;
     private static long statSectionsFogCulled;
+    private static long statSectionsOccCulled;
     private static long statSectionsHookCulled;
     private static long statSectionsDrawn;
     private static long statQuadsTotal;
     private static long statQuadsDrawn;
     private static long statQuadsBucketCulled;
+    private static long statQuadsOccCulled;
+    private static long statQuadsUnassigned;
+    private static long statQuadsUnbucketed;
     private static long statIndirectCmds;
     private static long statDrawGroups;
     private static long statLastVisSections;
     private static long statLastFrustumCulled;
     private static long statLastFogCulled;
+    private static long statLastOccCulled;
+    private static long statLastOccQuads;
+    private static long statLastOccBoxes;
     private static long statLastQuadsTotal;
     private static long statLastQuadsCulled;
+    private static long statLastQuadsUnassigned;
     private static long statLastIndirectCmds;
     private static long statLastDrawGroups;
     private static int statPeakAnimSprites;
@@ -401,6 +426,10 @@ public final class RenderpearlTerrainAccel {
         bumpMeshUploadEpoch();
         bumpDirtyMutationEpoch();
         DRAW.invalidateCache();
+        synchronized (ALL_OPAQUE_LOCK) {
+            ALL_OPAQUE_SECTIONS.clear();
+            hasAnyAllOpaqueSection = false;
+        }
         clearDeferredDirty();
         lastDirtyTracker = null;
         lastDirtyEpoch = -1L;
@@ -459,24 +488,27 @@ public final class RenderpearlTerrainAccel {
         double lightHitPct = (lHits + lMiss) > 0 ? (100.0 * lHits) / (lHits + lMiss) : 0.0;
         return String.format(
             Locale.ROOT,
-            "[MarrowTerrainAccel] rebuild=%s draw=%s compactQuad=%s shaders(vsh=%s,fsh=%s,samp=%s,earlyZ=%d) "
+            "[MarrowTerrainAccel] rebuild=%s draw=%s compactQuad=%s mvp=%s shaders(vsh=%s,fsh=%s,samp=%s,earlyZ=%d) "
                 + "prepare=%d hits=%d uboHits=%d fadeUpdates=%d rebuilds=%d fadeRebuilds=%d (hit=%.1f%%, avgRebuild=%.1fus cpu=%.1fus up=%.1fus) "
-                + "sec(vis=%d,nonEmpty=%d,frustumCulled=%d,fogCulled=%d,hookCulled=%d,drawn=%d) "
-                + "quads(total=%d,drawn=%d,bucketCulled=%d,%.1f%%) cmds=%d groups=%d "
-                + "last(vis=%d,frustum=%d,fog=%d,quads=%d,culled=%d/%.1f%%,cmds=%d,groups=%d) "
+                + "sec(vis=%d,nonEmpty=%d,frustumCulled=%d,fogCulled=%d,occCulled=%d,hookCulled=%d,drawn=%d) "
+                + "quads(total=%d,drawn=%d,bucketCulled=%d,%.1f%%,occCulled=%d,unassigned=%d,unbucketed=%d) cmds=%d groups=%d "
+                + "last(vis=%d,frustum=%d,fog=%d,occ=%d/%dq/%db,quads=%d,culled=%d/%.1f%%,unassigned=%d,cmds=%d,groups=%d) "
                 + "uploads(skip=%d,run=%d) dirtyScan(skip=%d,def=%d,full=%d) resort(skip=%d,run=%d) "
                 + "compile(sec=%d,bucketed=%d,compactQuads=%d,clamped=%d,lightHit=%.1f%%) "
                 + "heaps(v=%dMiB,i=%dMiB,stg=%dMiB) animSprites=%d disabled=%s",
             terrainRebuildEnabled, terrainDrawEnabled, TerrainShaderAccel.compactQuadActive,
+            TerrainShaderAccel.terrainMvpActive,
             TerrainShaderAccel.vshPatched, TerrainShaderAccel.fshPatched,
             TerrainShaderAccel.samplingPatched, TerrainShaderAccel.earlyZInjectedCount,
             statPrepareCalls, statCacheHits, statCacheUboOnlyHits, statFadeUpdates, statRebuilds, statFadeRebuilds, hitPct, avgRebuildUs, avgCpuUs, avgUpUs,
             statSectionsVisited, statSectionsNonEmpty, statSectionsFrustumCulled,
-            statSectionsFogCulled, statSectionsHookCulled, statSectionsDrawn,
+            statSectionsFogCulled, statSectionsOccCulled, statSectionsHookCulled, statSectionsDrawn,
             statQuadsTotal, statQuadsDrawn, statQuadsBucketCulled, quadCullPct,
+            statQuadsOccCulled, statQuadsUnassigned, statQuadsUnbucketed,
             statIndirectCmds, statDrawGroups,
             statLastVisSections, statLastFrustumCulled, statLastFogCulled,
-            statLastQuadsTotal, statLastQuadsCulled, lastQuadCullPct,
+            statLastOccCulled, statLastOccQuads, statLastOccBoxes,
+            statLastQuadsTotal, statLastQuadsCulled, lastQuadCullPct, statLastQuadsUnassigned,
             statLastIndirectCmds, statLastDrawGroups,
             statUploadsSkipped, statUploadsRun,
             statDirtyScansSkipped, statDirtyScansDeferredOnly, statDirtyScansFull,
@@ -619,10 +651,8 @@ public final class RenderpearlTerrainAccel {
         CompiledSectionMesh mesh,
         SectionCompiler.Results results
     ) {
-        if (!terrainRebuildEnabled && !terrainDrawEnabled) {
-            return;
-        }
-        if (!(mesh instanceof MetaHolder holder) || results == null) {
+        if ((!terrainRebuildEnabled && !terrainDrawEnabled)
+            || !(mesh instanceof MetaHolder holder) || results == null) {
             return;
         }
         CompileContext ctx = TL_COMPILE.get();
@@ -633,12 +663,30 @@ public final class RenderpearlTerrainAccel {
         Map<ChunkSectionLayer, MeshData> rendered = results.renderedLayers;
         if (rendered.isEmpty()) {
             if (hasCtx) {
+                if (ctx.occMask != 0 && !results.blockEntities.isEmpty()) {
+                    MeshMeta occOnly = new MeshMeta();
+                    copyOccluderMeta(ctx, occOnly);
+                    holder.marrow$setMeta(occOnly);
+                }
                 ctx.clearOutputs();
             }
             return;
         }
         MeshMeta meta = new MeshMeta();
-        if (hasCtx && ctx.hasBounds) {
+        applyMeshBounds(meta, hasCtx ? ctx : null);
+        populateMeshLayers(meta, rendered, hasCtx ? ctx : null);
+        if (hasCtx) {
+            copyOccluderMeta(ctx, meta);
+            if (!ctx.animatedSprites.isEmpty()) {
+                meta.animatedSprites = ctx.animatedSprites.toArray(new SpriteContents[0]);
+            }
+            ctx.clearOutputs();
+        }
+        holder.marrow$setMeta(meta);
+    }
+
+    private static void applyMeshBounds(MeshMeta meta, CompileContext ctx) {
+        if (ctx != null && ctx.hasBounds) {
             meta.minX = ctx.minX - BOUNDS_PAD;
             meta.minY = ctx.minY - BOUNDS_PAD;
             meta.minZ = ctx.minZ - BOUNDS_PAD;
@@ -646,32 +694,35 @@ public final class RenderpearlTerrainAccel {
             meta.maxY = ctx.maxY + BOUNDS_PAD;
             meta.maxZ = ctx.maxZ + BOUNDS_PAD;
         } else {
-            meta.minX = -2.0f;
-            meta.minY = -2.0f;
-            meta.minZ = -2.0f;
-            meta.maxX = 18.0f;
-            meta.maxY = 18.0f;
-            meta.maxZ = 18.0f;
+            meta.minX = -1.0f;
+            meta.minY = -1.0f;
+            meta.minZ = -1.0f;
+            meta.maxX = 17.0f;
+            meta.maxY = 17.0f;
+            meta.maxZ = 17.0f;
         }
+    }
+
+    private static void populateMeshLayers(
+        MeshMeta meta, Map<ChunkSectionLayer, MeshData> rendered, CompileContext ctx
+    ) {
         for (int ord = 0; ord < LAYER_COUNT; ord++) {
             MeshData md = rendered.get(LAYERS[ord]);
             if (md == null) {
                 continue;
             }
             MeshData.DrawState ds = md.drawState();
-            int indexCount = ds.indexCount();
             boolean customIdx = md.indexBuffer() != null;
-            BucketData bd = hasCtx ? ctx.layerBuckets[ord] : null;
-            LayerMeta lm = new LayerMeta(indexCount, ds.indexType(), customIdx, bd);
-            meta.setLayer(ord, lm);
+            BucketData bd = ctx != null ? ctx.layerBuckets[ord] : null;
+            meta.setLayer(ord, new LayerMeta(ds.indexCount(), ds.indexType(), customIdx, bd));
         }
-        if (hasCtx && !ctx.animatedSprites.isEmpty()) {
-            meta.animatedSprites = ctx.animatedSprites.toArray(new SpriteContents[0]);
-        }
-        if (hasCtx) {
-            ctx.clearOutputs();
-        }
-        holder.marrow$setMeta(meta);
+    }
+
+    private static void copyOccluderMeta(CompileContext ctx, MeshMeta meta) {
+        meta.occMask = ctx.occMask;
+        meta.occLo = ctx.occLo;
+        meta.occHi = ctx.occHi;
+        meta.occTouchesBottom = ctx.occTouchesBottom;
     }
 
     /** Hook at the head of {@code CompiledSectionMesh.close}. */
@@ -778,12 +829,7 @@ public final class RenderpearlTerrainAccel {
             return null;
         }
         meta = new MeshMeta();
-        meta.minX = -2.0f;
-        meta.minY = -2.0f;
-        meta.minZ = -2.0f;
-        meta.maxX = 18.0f;
-        meta.maxY = 18.0f;
-        meta.maxZ = 18.0f;
+        applyMeshBounds(meta, null);
         for (int ord = 0; ord < LAYER_COUNT; ord++) {
             ChunkSectionLayer layer = LAYERS[ord];
             SectionMesh.SectionDraw draw = mesh.getSectionDraw(layer);
@@ -819,6 +865,29 @@ public final class RenderpearlTerrainAccel {
     }
 
     /**
+     * Redirects {@code DynamicGpuData.writeTerrainTransform} in vanilla's
+     * {@code LevelRenderer.prepareChunkRenders} and fallback {@code prepareChunkRendersIndirect}
+     * so CPU and GPU stay in lockstep whenever {@link TerrainShaderAccel#terrainMvpActive} is latched.
+     */
+    public static GpuBufferSlice writeTerrainTransform(
+        DynamicGpuData dyn,
+        Matrix4fc modelView,
+        int texW,
+        int texH,
+        LevelRenderState levelRenderState,
+        OptionsRenderState optionsRenderState
+    ) {
+        if (!TerrainShaderAccel.terrainMvpActive) {
+            return dyn.writeTerrainTransform(modelView, texW, texH);
+        }
+        DrawState st = DRAW;
+        CameraRenderState cam = levelRenderState != null ? levelRenderState.cameraRenderState : null;
+        PlayerRenderState player = levelRenderState != null ? levelRenderState.playerRenderState : null;
+        computeEffectiveMvp(st.scratchProj, st.scratchMvp, cam, player, optionsRenderState, modelView);
+        return dyn.writeTerrainTransform(st.scratchMvp, texW, texH);
+    }
+
+    /**
      * Hook at the head of {@code LevelRenderer.prepareChunkRendersIndirect}.
      * Returns {@code null} to fall back to vanilla when {@link #terrainDrawEnabled} is {@code false}.
      */
@@ -838,116 +907,174 @@ public final class RenderpearlTerrainAccel {
         st.reapRetired();
 
         GpuTextureView atlasView = getBlockAtlasView(textureManager);
-        int texW = atlasView.getWidth(0);
-        int texH = atlasView.getHeight(0);
+        st.curTexW = atlasView.getWidth(0);
+        st.curTexH = atlasView.getHeight(0);
+        st.curSortTranslucent = sortTranslucent;
+        st.curDispatcher = levelRenderer.sectionRenderDispatcher();
+        initFrameParams(st, modelView, levelRenderState, optionsRenderState, sortTranslucent);
 
-        CameraRenderState cam = levelRenderState.cameraRenderState;
+        long visEpoch = visibleSectionsEpoch;
+        long meshEpoch = meshUploadEpoch;
+        ChunkSectionsToRender out = isDrawCacheHit(st, visEpoch, meshEpoch)
+            ? handleCacheHit(st)
+            : rebuildDrawLists(st, levelRenderer);
+        st.curUboMat = null;
+        return out;
+    }
+
+    private static void initFrameParams(
+        DrawState st,
+        Matrix4fc modelView,
+        LevelRenderState lrs,
+        OptionsRenderState opts,
+        boolean sortTranslucent
+    ) {
+        CameraRenderState cam = lrs.cameraRenderState;
         Vec3 camPos = cam != null && cam.pos != null ? cam.pos : Vec3.ZERO;
-        double camX = camPos.x;
-        double camY = camPos.y;
-        double camZ = camPos.z;
+        st.curCamX = camPos.x;
+        st.curCamY = camPos.y;
+        st.curCamZ = camPos.z;
 
-        long fadeDurationMs = Util.toMillis(optionsRenderState.chunkSectionFadeInTime);
-        long nowMs = fadeDurationMs > 0L ? Util.getMillis() : 0L;
+        long fadeMs = Util.toMillis(opts.chunkSectionFadeInTime);
+        st.curFadeDurationMs = fadeMs;
+        st.curNowMs = fadeMs > 0L ? Util.getMillis() : 0L;
 
-        boolean useFrustum = !DISABLE_FRUSTUM_TIGHT && cam != null && !cam.isFrustumCaptured
-            && cam.projectionMatrix != null;
+        boolean hasCamProj = cam != null && !cam.isFrustumCaptured && cam.projectionMatrix != null;
         boolean zZeroToOne = RenderSystem.getDevice().getDeviceInfo().isZZeroToOne();
-        if (useFrustum || sectionCullHook != null) {
-            computeEffectiveMvp(st.scratchProj, st.scratchMvp, cam, levelRenderState.playerRenderState,
-                optionsRenderState, modelView);
+        st.curZZeroToOne = zZeroToOne;
+        st.curUseFrustum = !DISABLE_FRUSTUM_TIGHT && hasCamProj;
+        st.curUseSwOcc = !DISABLE_SW_OCC && zZeroToOne && hasCamProj
+            && cam.smartCull && !lrs.renderWireframeTerrain;
+        boolean useMvpUbo = TerrainShaderAccel.terrainMvpActive;
+        if (st.curUseFrustum || st.curUseSwOcc || useMvpUbo || sectionCullHook != null) {
+            computeEffectiveMvp(st.scratchProj, st.scratchMvp, cam, lrs.playerRenderState, opts, modelView);
         }
+        st.curUboMat = useMvpUbo ? st.scratchMvp : modelView;
+        st.curBucketEps = computeBucketEps(cam, opts);
+        initFogParams(st, cam, lrs, opts, sortTranslucent);
+    }
 
-        float bucketEps = BASE_BUCKET_EPS;
-        if (optionsRenderState.bobView && cam != null && cam.entityRenderState != null
+    private static float computeBucketEps(CameraRenderState cam, OptionsRenderState opts) {
+        float eps = BASE_BUCKET_EPS;
+        if (opts.bobView && cam != null && cam.entityRenderState != null
             && cam.entityRenderState.isPlayer) {
             float bob = Math.abs(cam.entityRenderState.bob);
             if (bob > 0.0f) {
-                bucketEps += 1.2f * bob;
+                eps += 1.2f * bob;
             }
         }
+        return eps;
+    }
 
+    private static void initFogParams(
+        DrawState st,
+        CameraRenderState cam,
+        LevelRenderState lrs,
+        OptionsRenderState opts,
+        boolean sortTranslucent
+    ) {
         // Exact fog-end culling is 100% pixel-identical to blitSky when improvedFog is active and !OIT.
         FogData fog = cam != null ? cam.fogData : null;
-        boolean useFogCull = !DISABLE_FOG_CULL && optionsRenderState.improvedFog && sortTranslucent && fog != null;
-        float fogRdEnd = Float.POSITIVE_INFINITY;
-        float fogEnvEnd = Float.POSITIVE_INFINITY;
-        boolean cloudsActive = false;
-        float cloudHeight = 0.0f;
-        float cloudCullDist = 0.0f;
-        if (useFogCull) {
+        boolean useFog = !DISABLE_FOG_CULL && opts.improvedFog && sortTranslucent && fog != null;
+        float rdEnd = Float.POSITIVE_INFINITY;
+        float envEnd = Float.POSITIVE_INFINITY;
+        boolean clouds = false;
+        float cloudH = 0.0f;
+        float cloudDist = 0.0f;
+        if (useFog) {
             if (fog.renderDistanceEnd > 0.0f && fog.renderDistanceEnd < 1.0e6f) {
-                fogRdEnd = Math.max(fog.renderDistanceStart, fog.renderDistanceEnd) + 1.0f;
+                rdEnd = Math.max(fog.renderDistanceStart, fog.renderDistanceEnd) + 1.0f;
             }
             if (fog.environmentalEnd > 0.0f && fog.environmentalEnd < 1.0e6f) {
-                fogEnvEnd = Math.max(fog.environmentalStart, fog.environmentalEnd) + 1.0f;
+                envEnd = Math.max(fog.environmentalStart, fog.environmentalEnd) + 1.0f;
             }
-            if (Float.isInfinite(fogRdEnd) && Float.isInfinite(fogEnvEnd)) {
-                useFogCull = false;
+            if (Float.isInfinite(rdEnd) && Float.isInfinite(envEnd)) {
+                useFog = false;
             } else {
-                cloudsActive = optionsRenderState.cloudStatus != CloudStatus.OFF
-                    && ARGB.alpha(levelRenderState.cloudColor) > 0;
-                if (cloudsActive) {
-                    cloudHeight = levelRenderState.cloudHeight;
-                    cloudCullDist = Math.max(fog.cloudEnd, optionsRenderState.cloudRange * 16.0f) + 16.0f;
+                clouds = opts.cloudStatus != CloudStatus.OFF && ARGB.alpha(lrs.cloudColor) > 0;
+                if (clouds) {
+                    cloudH = lrs.cloudHeight;
+                    cloudDist = Math.max(fog.cloudEnd, opts.cloudRange * 16.0f) + 16.0f;
                 }
             }
         }
+        st.curUseFogCull = useFog;
+        st.curFogRdEnd = rdEnd;
+        st.curFogEnvEnd = envEnd;
+        st.curCloudsActive = clouds;
+        st.curCloudHeight = cloudH;
+        st.curCloudCullDist = cloudDist;
+    }
 
-        SectionRenderDispatcher dispatcher = levelRenderer.sectionRenderDispatcher();
-        long visEpoch = visibleSectionsEpoch;
-        long meshEpoch = meshUploadEpoch;
+    private static boolean isDrawCacheHit(DrawState st, long visEpoch, long meshEpoch) {
+        if (DISABLE_TERRAIN_CACHE || !st.cacheValid
+            || st.cachedDispatcher != st.curDispatcher
+            || st.cachedVisEpoch != visEpoch
+            || st.cachedMeshEpoch != meshEpoch
+            || (st.cachedUsedBelowExtend && st.cachedDirtyEpoch != dirtyMutationEpoch)
+            || st.cachedSortTranslucent != st.curSortTranslucent
+            || st.cachedFadeDurationMs != st.curFadeDurationMs
+            || st.cachedUseFrustum != st.curUseFrustum
+            || st.cachedUseSwOcc != st.curUseSwOcc
+            || st.cachedZZeroToOne != st.curZZeroToOne
+            || st.curBucketEps > st.cachedBucketEps
+            || st.cachedCullHook != sectionCullHook) {
+            return false;
+        }
+        if (st.cachedAnyFading && st.curNowMs != st.cachedFadeNowMs
+            && (DISABLE_FADE_FAST || st.curNowMs <= st.cachedFadeNowMs)) {
+            return false;
+        }
+        if (!isFogCacheMatch(st)) {
+            return false;
+        }
+        if ((st.curUseFrustum || st.curUseSwOcc) && !matrixEquals(st.scratchMvp, st.cachedMvp)) {
+            return false;
+        }
+        return st.isCameraValid(st.curCamX, st.curCamY, st.curCamZ);
+    }
 
-        // O(1) cache-hit check.
-        if (!DISABLE_TERRAIN_CACHE && st.cacheValid
-            && st.cachedDispatcher == dispatcher
-            && st.cachedVisEpoch == visEpoch
-            && st.cachedMeshEpoch == meshEpoch
-            && st.cachedSortTranslucent == sortTranslucent
-            && st.cachedFadeDurationMs == fadeDurationMs
-            && (!st.cachedAnyFading || nowMs == st.cachedFadeNowMs
-                || (!DISABLE_FADE_FAST && nowMs > st.cachedFadeNowMs))
-            && st.cachedUseFrustum == useFrustum
-            && st.cachedZZeroToOne == zZeroToOne
-            && st.cachedUseFogCull == useFogCull
-            && (!useFogCull || (st.cachedFogRdEnd == fogRdEnd
-                && st.cachedFogEnvEnd == fogEnvEnd
-                && st.cachedCloudsActive == cloudsActive
-                && (!cloudsActive || (st.cachedCloudHeight == cloudHeight
-                    && st.cachedCloudCullDist == cloudCullDist))))
-            && bucketEps <= st.cachedBucketEps
-            && st.cachedCullHook == sectionCullHook
-            && (!useFrustum || matrixEquals(st.scratchMvp, st.cachedMvp))
-            && st.isCameraValid(camX, camY, camZ)) {
+    private static boolean isFogCacheMatch(DrawState st) {
+        if (st.cachedUseFogCull != st.curUseFogCull) {
+            return false;
+        }
+        if (!st.curUseFogCull) {
+            return true;
+        }
+        if (st.cachedFogRdEnd != st.curFogRdEnd
+            || st.cachedFogEnvEnd != st.curFogEnvEnd
+            || st.cachedCloudsActive != st.curCloudsActive) {
+            return false;
+        }
+        return !st.curCloudsActive
+            || (st.cachedCloudHeight == st.curCloudHeight
+                && st.cachedCloudCullDist == st.curCloudCullDist);
+    }
 
-            if (st.cachedAnyFading && nowMs != st.cachedFadeNowMs) {
-                return updateFadeOnly(st, modelView, texW, texH, nowMs, fadeDurationMs);
-            }
-            if (st.cachedMaxIndices > 0) {
-                RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(st.cachedMaxIndices);
-            }
-            if (st.cachedTexW == texW && st.cachedTexH == texH && matrixEquals(modelView, st.cachedModelView)) {
-                statCacheHits++;
-                return st.cachedResult;
-            }
-            // Only the 72 B TerrainUniform changed (e.g. rotation with frustum_tight disabled).
-            GpuBufferSlice uboSlice = st.writeTerrainUbo(modelView, texW, texH);
-            st.cachedModelView.set(modelView);
-            st.cachedTexW = texW;
-            st.cachedTexH = texH;
-            st.cachedResult = new ChunkSectionsToRender.DrawIndirect(
-                uboSlice, st.cachedDrawMap, st.cachedMaxIndices, st.cachedSectionInfoSlice
-            );
-            statCacheUboOnlyHits++;
+    private static ChunkSectionsToRender handleCacheHit(DrawState st) {
+        Matrix4fc uboMat = st.curUboMat;
+        int texW = st.curTexW;
+        int texH = st.curTexH;
+        if (st.cachedAnyFading && st.curNowMs != st.cachedFadeNowMs) {
+            return updateFadeOnly(st, uboMat, texW, texH, st.curNowMs, st.curFadeDurationMs);
+        }
+        if (st.cachedMaxIndices > 0) {
+            RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(st.cachedMaxIndices);
+        }
+        if (st.cachedTexW == texW && st.cachedTexH == texH && matrixEquals(uboMat, st.cachedModelView)) {
+            statCacheHits++;
             return st.cachedResult;
         }
-
-        return rebuildDrawLists(
-            levelRenderer, dispatcher, modelView, sortTranslucent, texW, texH,
-            camX, camY, camZ, nowMs, fadeDurationMs,
-            useFrustum, zZeroToOne, bucketEps,
-            useFogCull, fogRdEnd, fogEnvEnd, cloudsActive, cloudHeight, cloudCullDist
+        // Only the 72 B TerrainUniform changed (e.g. rotation with frustum_tight/sw_occ disabled).
+        GpuBufferSlice uboSlice = st.writeTerrainUbo(uboMat, texW, texH);
+        st.cachedModelView.set(uboMat);
+        st.cachedTexW = texW;
+        st.cachedTexH = texH;
+        st.cachedResult = new ChunkSectionsToRender.DrawIndirect(
+            uboSlice, st.cachedDrawMap, st.cachedMaxIndices, st.cachedSectionInfoSlice
         );
+        statCacheUboOnlyHits++;
+        return st.cachedResult;
     }
 
     /**
@@ -958,12 +1085,41 @@ public final class RenderpearlTerrainAccel {
      */
     private static ChunkSectionsToRender updateFadeOnly(
         DrawState st,
-        Matrix4fc modelView,
+        Matrix4fc uboMat,
         int texW,
         int texH,
         long nowMs,
         long fadeDurationMs
     ) {
+        boolean changed = refreshFadeVisibilities(st, nowMs, fadeDurationMs);
+        if (st.cachedMaxIndices > 0) {
+            RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(st.cachedMaxIndices);
+        }
+        boolean uboSame = st.cachedUboSlice != null && st.cachedTexW == texW && st.cachedTexH == texH
+            && matrixEquals(uboMat, st.cachedModelView);
+        if (!changed && uboSame) {
+            statFadeUpdates++;
+            return st.cachedResult;
+        }
+        if (changed) {
+            int infoBytes = st.cachedInfoBytes;
+            int totalCmds = st.cachedTotalCmds;
+            GpuBuffer drawDataBuf = st.uploadDrawData(infoBytes, st.cachedIndirectBaseOffset, totalCmds);
+            st.cachedSectionInfoSlice = (drawDataBuf != null && infoBytes > 0)
+                ? drawDataBuf.slice(0L, infoBytes) : null;
+            if (totalCmds > 0 && drawDataBuf != null && st.cachedDrawMap != null) {
+                st.cachedDrawMap = remapDrawMap(st.cachedDrawMap, drawDataBuf);
+            }
+        }
+        GpuBufferSlice uboSlice = uboSame ? st.cachedUboSlice : resolveTerrainUbo(st, uboMat, texW, texH);
+        st.cachedResult = new ChunkSectionsToRender.DrawIndirect(
+            uboSlice, st.cachedDrawMap, st.cachedMaxIndices, st.cachedSectionInfoSlice
+        );
+        statFadeUpdates++;
+        return st.cachedResult;
+    }
+
+    private static boolean refreshFadeVisibilities(DrawState st, long nowMs, long fadeDurationMs) {
         int fc = st.fadeCount;
         int keep = 0;
         boolean changed = false;
@@ -989,532 +1145,569 @@ public final class RenderpearlTerrainAccel {
         st.fadeCount = keep;
         st.cachedAnyFading = keep > 0;
         st.cachedFadeNowMs = nowMs;
-
-        if (st.cachedMaxIndices > 0) {
-            RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(st.cachedMaxIndices);
+        // Once the last fading occluder reaches full opacity, rebuild once so sw_occ can use it.
+        if (keep == 0 && st.cachedHadFadingOccluder) {
+            st.cacheValid = false;
         }
+        return changed;
+    }
 
-        boolean uboSame = st.cachedUboSlice != null && st.cachedTexW == texW && st.cachedTexH == texH
-            && matrixEquals(modelView, st.cachedModelView);
-        if (!changed && uboSame) {
-            statFadeUpdates++;
-            return st.cachedResult;
-        }
-
-        if (changed) {
-            int infoBytes = st.cachedInfoBytes;
-            int indirectBaseOffset = st.cachedIndirectBaseOffset;
-            int totalCmds = st.cachedTotalCmds;
-            GpuBuffer drawDataBuf = st.uploadDrawData(infoBytes, indirectBaseOffset, totalCmds);
-            st.cachedSectionInfoSlice = (drawDataBuf != null && infoBytes > 0)
-                ? drawDataBuf.slice(0L, infoBytes) : null;
-            if (totalCmds > 0 && drawDataBuf != null && st.cachedDrawMap != null) {
-                EnumMap<ChunkSectionLayer, List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect>> nextMap =
-                    new EnumMap<>(ChunkSectionLayer.class);
-                for (int ord = 0; ord < LAYER_COUNT; ord++) {
-                    ChunkSectionLayer layer = LAYERS[ord];
-                    List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect> prevList = st.cachedDrawMap.get(layer);
-                    if (prevList == null || prevList.isEmpty()) {
-                        nextMap.put(layer, List.of());
-                        continue;
-                    }
-                    int n = prevList.size();
-                    List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect> nextList = new ArrayList<>(n);
-                    for (int g = 0; g < n; g++) {
-                        ChunkSectionsToRender.GpuMultiDrawIndexedIndirect prev = prevList.get(g);
-                        GpuBufferSlice oldInd = prev.indirectCommandBuffer();
-                        nextList.add(new ChunkSectionsToRender.GpuMultiDrawIndexedIndirect(
-                            prev.vertexBuffer(),
-                            prev.indexBuffer(),
-                            prev.indexType(),
-                            drawDataBuf.slice(oldInd.offset(), oldInd.length()),
-                            prev.drawCount()
-                        ));
-                    }
-                    nextMap.put(layer, nextList);
-                }
-                st.cachedDrawMap = nextMap;
+    private static EnumMap<ChunkSectionLayer, List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect>> remapDrawMap(
+        EnumMap<ChunkSectionLayer, List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect>> prevMap,
+        GpuBuffer drawDataBuf
+    ) {
+        EnumMap<ChunkSectionLayer, List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect>> nextMap =
+            new EnumMap<>(ChunkSectionLayer.class);
+        for (int ord = 0; ord < LAYER_COUNT; ord++) {
+            ChunkSectionLayer layer = LAYERS[ord];
+            List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect> prevList = prevMap.get(layer);
+            if (prevList == null || prevList.isEmpty()) {
+                nextMap.put(layer, List.of());
+                continue;
             }
+            int n = prevList.size();
+            List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect> nextList = new ArrayList<>(n);
+            for (int g = 0; g < n; g++) {
+                ChunkSectionsToRender.GpuMultiDrawIndexedIndirect prev = prevList.get(g);
+                GpuBufferSlice oldInd = prev.indirectCommandBuffer();
+                nextList.add(new ChunkSectionsToRender.GpuMultiDrawIndexedIndirect(
+                    prev.vertexBuffer(),
+                    prev.indexBuffer(),
+                    prev.indexType(),
+                    drawDataBuf.slice(oldInd.offset(), oldInd.length()),
+                    prev.drawCount()
+                ));
+            }
+            nextMap.put(layer, nextList);
         }
-
-        GpuBufferSlice uboSlice;
-        if (uboSame) {
-            uboSlice = st.cachedUboSlice;
-        } else {
-            uboSlice = st.writeTerrainUbo(modelView, texW, texH);
-            st.cachedModelView.set(modelView);
-            st.cachedTexW = texW;
-            st.cachedTexH = texH;
-        }
-        st.cachedResult = new ChunkSectionsToRender.DrawIndirect(
-            uboSlice, st.cachedDrawMap, st.cachedMaxIndices, st.cachedSectionInfoSlice
-        );
-        statFadeUpdates++;
-        return st.cachedResult;
+        return nextMap;
     }
 
     /**
-     * Self-contained, zero-per-section-allocation draw-list rebuild entry point.
-     * Exposed as {@code public} for direct {@link HostAbi#HOOK_TERRAIN_DRAW} integration.
+     * Zero-per-section-allocation draw-list rebuild split into compact helpers so C2 compiles each
+     * stage independently without large OSR recompilations.
      */
-    public static ChunkSectionsToRender rebuildDrawLists(
-        LevelRenderer levelRenderer,
-        SectionRenderDispatcher dispatcher,
-        Matrix4fc modelView,
-        boolean sortTranslucent,
-        int texW,
-        int texH,
-        double camX,
-        double camY,
-        double camZ,
-        long nowMs,
-        long fadeDurationMs,
-        boolean useFrustum,
-        boolean zZeroToOne,
-        float bucketEps,
-        boolean useFogCull,
-        float fogRdEnd,
-        float fogEnvEnd,
-        boolean cloudsActive,
-        float cloudHeight,
-        float cloudCullDist
-    ) {
+    private static ChunkSectionsToRender rebuildDrawLists(DrawState st, LevelRenderer levelRenderer) {
         long t0 = STATS_ENABLED ? System.nanoTime() : 0L;
-        DrawState st = DRAW;
-        st.resetGroups();
-        st.clearFading();
-        st.infoCount = 0;
-        st.animScratch.clear();
-
-        if (useFrustum || sectionCullHook != null) {
-            extractFrustumPlanes(st.scratchMvp, zZeroToOne, st.frustumPlanes);
-        }
-
-        double validMinX = Double.NEGATIVE_INFINITY;
-        double validMaxX = Double.POSITIVE_INFINITY;
-        double validMinY = Double.NEGATIVE_INFINITY;
-        double validMaxY = Double.POSITIVE_INFINITY;
-        double validMinZ = Double.NEGATIVE_INFINITY;
-        double validMaxZ = Double.POSITIVE_INFINITY;
-        double minCullSlack = Double.POSITIVE_INFINITY;
-
-        boolean anyFading = false;
-        int maxIndices = 0;
-        long visEpoch = visibleSectionsEpoch;
-        long meshEpoch = meshUploadEpoch;
-
-        int visited = 0;
-        int nonEmpty = 0;
-        int frustumCulled = 0;
-        int fogCulled = 0;
-        int hookCulled = 0;
-        int sectionsDrawn = 0;
-        long quadsTotal = 0L;
-        long quadsDrawn = 0L;
-        long quadsCulled = 0L;
-
-        float fogRdEndSq = Float.isInfinite(fogRdEnd) ? Float.POSITIVE_INFINITY : fogRdEnd * fogRdEnd;
-        float fogEnvEndSq = Float.isInfinite(fogEnvEnd) ? Float.POSITIVE_INFINITY : fogEnvEnd * fogEnvEnd;
-        boolean doBuckets = !DISABLE_FACE_BUCKETS;
-        boolean doFtb = !DISABLE_FTB_SORT;
+        st.beginRebuild();
         SectionCullHook hook = sectionCullHook;
+        if (st.curUseFrustum || hook != null) {
+            extractFrustumPlanes(st.scratchMvp, st.curZZeroToOne, st.frustumPlanes);
+        }
+        if (st.curDispatcher != null) {
+            collectAndEmitLocked(st, levelRenderer, hook);
+        }
+        long tCpu = STATS_ENABLED ? System.nanoTime() : 0L;
+        ChunkSectionsToRender.DrawIndirect result = uploadAndBuildResult(st);
+        publishAnimatedSprites(st.animScratch);
+        commitCacheState(st, hook, result);
+        recordRebuildStats(st, t0, tCpu);
+        return result;
+    }
 
-        if (dispatcher != null) {
-            dispatcher.lock();
-            try {
-                // Read epochs under copyLock so concurrent worker updates after unlock invalidate next frame.
-                visEpoch = visibleSectionsEpoch;
-                meshEpoch = meshUploadEpoch;
+    private static void collectAndEmitLocked(
+        DrawState st, LevelRenderer levelRenderer, SectionCullHook hook
+    ) {
+        SectionRenderDispatcher dispatcher = st.curDispatcher;
+        dispatcher.lock();
+        try {
+            // Read epochs under copyLock so concurrent worker updates after unlock invalidate next frame.
+            st.curVisEpoch = visibleSectionsEpoch;
+            st.curMeshEpoch = meshUploadEpoch;
+            st.curDirtyEpoch = dirtyMutationEpoch;
 
-                ObjectArrayList<SectionRenderDispatcher.RenderSection> visList = levelRenderer.visibleSections();
-                int visSize = visList.size();
-                Object[] visElems = visList.elements();
-                visited = visSize;
-                st.ensureCandidateCapacity(visSize);
+            collectCandidates(st, dispatcher, levelRenderer.visibleSections());
+            if (hook != null && st.curCandCount > 0) {
+                applyCullHook(st, hook);
+            }
+            int opaqueCount = st.opaqueCount;
+            if (!DISABLE_FTB_SORT && opaqueCount > 1 && !isSorted(st.opaqueSortKeys, opaqueCount)) {
+                Arrays.sort(st.opaqueSortKeys, 0, opaqueCount);
+            }
+            if (st.curUseSwOcc && st.curCandCount > 0) {
+                runSwOcclusion(st);
+            }
+            collectAnimatedSprites(st);
+            emitOpaqueCandidates(st);
+            emitTranslucentCandidates(st);
 
-                int candCount = 0;
-                int transCount = 0;
-                float[] planes = st.frustumPlanes;
-                double cloudBottom = cloudHeight - 1.0;
-
-                for (int i = 0; i < visSize; i++) {
-                    SectionRenderDispatcher.RenderSection sec =
-                        (SectionRenderDispatcher.RenderSection) visElems[i];
-                    SectionMesh rawMesh = sec.getSectionMesh();
-                    if (!(rawMesh instanceof CompiledSectionMesh csm)) {
-                        continue;
-                    }
-                    MeshMeta meta = getOrInitMeshMeta(dispatcher, csm);
-                    if (meta == null || meta.layerMask == 0) {
-                        continue;
-                    }
-                    nonEmpty++;
-
-                    BlockPos origin = sec.getRenderOrigin();
-                    int ox = origin.getX();
-                    int oy = origin.getY();
-                    int oz = origin.getZ();
-
-                    float relX = (float) (ox - camX);
-                    float relY = (float) (oy - camY);
-                    float relZ = (float) (oz - camZ);
-                    float bMinX = relX + meta.minX;
-                    float bMinY = relY + meta.minY;
-                    float bMinZ = relZ + meta.minZ;
-                    float bMaxX = relX + meta.maxX;
-                    float bMaxY = relY + meta.maxY;
-                    float bMaxZ = relZ + meta.maxZ;
-
-                    if (useFrustum) {
-                        float outsideDist = frustumOutsideDistance(planes, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ);
-                        if (outsideDist > 0.0f) {
-                            frustumCulled++;
-                            if (outsideDist < minCullSlack) {
-                                minCullSlack = outsideDist;
-                            }
-                            continue;
-                        }
-                    }
-
-                    if (useFogCull) {
-                        float dx = bMinX > 0.0f ? bMinX : (bMaxX < 0.0f ? -bMaxX : 0.0f);
-                        float dy = bMinY > 0.0f ? bMinY : (bMaxY < 0.0f ? -bMaxY : 0.0f);
-                        float dz = bMinZ > 0.0f ? bMinZ : (bMaxZ < 0.0f ? -bMaxZ : 0.0f);
-                        float distXZSq = dx * dx + dz * dz;
-                        boolean cylFogged = distXZSq >= fogRdEndSq || dy >= fogRdEnd;
-                        boolean sphFogged = !cylFogged && (distXZSq + dy * dy) >= fogEnvEndSq;
-                        if (cylFogged || sphFogged) {
-                            boolean cloudSafe = true;
-                            boolean usedCloudRay = false;
-                            if (cloudsActive) {
-                                double secMaxY = oy + meta.maxY;
-                                if (camY < cloudBottom && secMaxY <= camY) {
-                                    usedCloudRay = true;
-                                } else {
-                                    float distXZ = (float) Math.sqrt(distXZSq);
-                                    if (distXZ >= cloudCullDist) {
-                                        usedCloudRay = true;
-                                    } else if (camY < cloudBottom && secMaxY < cloudBottom
-                                        && distXZ * (cloudBottom - camY) >= cloudCullDist * (secMaxY - camY)) {
-                                        usedCloudRay = true;
-                                    } else {
-                                        cloudSafe = false;
-                                    }
-                                }
-                            }
-                            if (cloudSafe) {
-                                fogCulled++;
-                                if (usedCloudRay) {
-                                    minCullSlack = 0.0;
-                                } else {
-                                    float slack;
-                                    if (cylFogged) {
-                                        float cyl = Math.max((float) Math.sqrt(distXZSq), dy);
-                                        slack = Math.max(0.0f, cyl - fogRdEnd);
-                                    } else {
-                                        float sph = (float) Math.sqrt(distXZSq + dy * dy);
-                                        slack = Math.max(0.0f, sph - fogEnvEnd);
-                                    }
-                                    if (slack < minCullSlack) {
-                                        minCullSlack = slack;
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-                    }
-
-                    float vis = fadeDurationMs > 0L ? sec.getVisibility(nowMs, fadeDurationMs) : 1.0f;
-                    if (vis < 1.0f) {
-                        anyFading = true;
-                    }
-
-                    int ci = candCount++;
-                    st.candMeta[ci] = meta;
-                    st.candSec[ci] = vis < 1.0f ? sec : null;
-                    st.candOx[ci] = ox;
-                    st.candOy[ci] = oy;
-                    st.candOz[ci] = oz;
-                    st.candVis[ci] = vis;
-
-                    if (doFtb && (meta.layerMask & 0x3) != 0) {
-                        float cx = relX + 8.0f;
-                        float cy = relY + 8.0f;
-                        float cz = relZ + 8.0f;
-                        float distSq = cx * cx + cy * cy + cz * cz;
-                        if (!(distSq >= 0.0f)) {
-                            distSq = 0.0f;
-                        }
-                        st.opaqueSortKeys[st.opaqueCount++] =
-                            ((long) Float.floatToRawIntBits(distSq) << 32) | (ci & 0xFFFFFFFFL);
-                    } else if ((meta.layerMask & 0x3) != 0) {
-                        st.opaqueSortKeys[st.opaqueCount++] = ci & 0xFFFFFFFFL;
-                    }
-
-                    if ((meta.layerMask & 0x4) != 0) {
-                        st.transIndices[transCount++] = ci;
-                    }
-                }
-
-                // Optional native batch cull hook (HOOK_TERRAIN_DRAW).
-                boolean hasHookMask = false;
-                if (hook != null && candCount > 0) {
-                    st.ensureHookCapacity(candCount);
-                    for (int ci = 0; ci < candCount; ci++) {
-                        int p = ci * 3;
-                        st.hookOrigins[p] = st.candOx[ci];
-                        st.hookOrigins[p + 1] = st.candOy[ci];
-                        st.hookOrigins[p + 2] = st.candOz[ci];
-                        st.hookKeep[ci] = 1;
-                    }
-                    hasHookMask = hook.cull(candCount, st.hookOrigins, planes, camX, camY, camZ, st.hookKeep);
-                    if (hasHookMask) {
-                        minCullSlack = 0.0;
-                    }
-                }
-
-                // Collect animated sprites from surviving visible sections.
-                for (int ci = 0; ci < candCount; ci++) {
-                    if (hasHookMask && st.hookKeep[ci] == 0) {
-                        hookCulled++;
-                        continue;
-                    }
-                    SpriteContents[] anim = st.candMeta[ci].animatedSprites;
-                    if (anim != null) {
-                        for (SpriteContents sc : anim) {
-                            st.animScratch.add(sc);
-                        }
-                    }
-                }
-
-                // Front-to-back sort for SOLID and CUTOUT (maximizes early-Z).
-                int opaqueCount = st.opaqueCount;
-                if (doFtb && opaqueCount > 1 && !isSorted(st.opaqueSortKeys, opaqueCount)) {
-                    Arrays.sort(st.opaqueSortKeys, 0, opaqueCount);
-                }
-
-                // Emit SOLID and CUTOUT in front-to-back order.
-                for (int oi = 0; oi < opaqueCount; oi++) {
-                    int ci = (int) st.opaqueSortKeys[oi];
-                    if (hasHookMask && st.hookKeep[ci] == 0) {
-                        continue;
-                    }
-                    MeshMeta meta = st.candMeta[ci];
-                    int ox = st.candOx[ci];
-                    int oy = st.candOy[ci];
-                    int oz = st.candOz[ci];
-                    float vis = st.candVis[ci];
-                    boolean emittedAny = false;
-
-                    for (int ord = LAYER_SOLID; ord <= LAYER_CUTOUT; ord++) {
-                        LayerMeta lm = ord == LAYER_SOLID ? meta.solid : meta.cutout;
-                        if (lm == null || !lm.ready || lm.indexCount <= 0) {
-                            continue;
-                        }
-                        int fc = lm.faceCount;
-                        quadsTotal += fc;
-
-                        BucketData bd = (doBuckets && !lm.hasCustomIndexBuffer) ? lm.buckets : null;
-                        if (bd == null) {
-                            int infoIdx = st.pushSectionInfo(
-                                ox, oy, oz, vis, lm.vertexTexelOffset, lm.bakedTexelOffset);
-                            if (vis < 1.0f) {
-                                st.recordFading(infoIdx, st.candSec[ci]);
-                            }
-                            GroupBuilder gb = st.findOrAddGroup(
-                                ord, lm.vertexBuffer,
-                                lm.hasCustomIndexBuffer ? lm.indexBuffer : null,
-                                lm.hasCustomIndexBuffer ? lm.indexType : null,
-                                false
-                            );
-                            int firstIdx = lm.hasCustomIndexBuffer ? lm.firstIndex : 0;
-                            gb.addCmd(lm.indexCount, 1, firstIdx, 0, infoIdx);
-                            if (!lm.hasCustomIndexBuffer && lm.indexCount > maxIndices) {
-                                maxIndices = lm.indexCount;
-                            }
-                            quadsDrawn += fc;
-                            emittedAny = true;
-                            continue;
-                        }
-
-                        // Compute 7-bucket visibility mask and tighten exact camera validity box.
-                        int visMask = 0;
-                        if (bd.c0 > 0) {
-                            double t = ox + bd.maxNegX + bucketEps;
-                            if (camX < t) {
-                                visMask |= (1 << BUCKET_NEG_X);
-                                if (t < validMaxX) {
-                                    validMaxX = t;
-                                }
-                            } else if (t > validMinX) {
-                                validMinX = t;
-                            }
-                        }
-                        if (bd.c1 > 0) {
-                            double t = ox + bd.minPosX - bucketEps;
-                            if (camX > t) {
-                                visMask |= (1 << BUCKET_POS_X);
-                                if (t > validMinX) {
-                                    validMinX = t;
-                                }
-                            } else if (t < validMaxX) {
-                                validMaxX = t;
-                            }
-                        }
-                        if (bd.c2 > 0) {
-                            double t = oy + bd.maxNegY + bucketEps;
-                            if (camY < t) {
-                                visMask |= (1 << BUCKET_NEG_Y);
-                                if (t < validMaxY) {
-                                    validMaxY = t;
-                                }
-                            } else if (t > validMinY) {
-                                validMinY = t;
-                            }
-                        }
-                        if (bd.c3 > 0) {
-                            double t = oy + bd.minPosY - bucketEps;
-                            if (camY > t) {
-                                visMask |= (1 << BUCKET_POS_Y);
-                                if (t > validMinY) {
-                                    validMinY = t;
-                                }
-                            } else if (t < validMaxY) {
-                                validMaxY = t;
-                            }
-                        }
-                        if (bd.c4 > 0) {
-                            double t = oz + bd.maxNegZ + bucketEps;
-                            if (camZ < t) {
-                                visMask |= (1 << BUCKET_NEG_Z);
-                                if (t < validMaxZ) {
-                                    validMaxZ = t;
-                                }
-                            } else if (t > validMinZ) {
-                                validMinZ = t;
-                            }
-                        }
-                        if (bd.c5 > 0) {
-                            double t = oz + bd.minPosZ - bucketEps;
-                            if (camZ > t) {
-                                visMask |= (1 << BUCKET_POS_Z);
-                                if (t > validMinZ) {
-                                    validMinZ = t;
-                                }
-                            } else if (t < validMaxZ) {
-                                validMaxZ = t;
-                            }
-                        }
-                        if (bd.c6 > 0) {
-                            visMask |= (1 << BUCKET_UNASSIGNED);
-                        }
-
-                        if (visMask == 0) {
-                            quadsCulled += fc;
-                            continue;
-                        }
-
-                        int infoIdx = st.pushSectionInfo(
-                            ox, oy, oz, vis, lm.vertexTexelOffset, lm.bakedTexelOffset);
-                        if (vis < 1.0f) {
-                            st.recordFading(infoIdx, st.candSec[ci]);
-                        }
-                        GroupBuilder gb = st.findOrAddGroup(ord, lm.vertexBuffer, null, null, false);
-
-                        // Merge adjacent visible non-empty buckets in physical EMIT_ORDER.
-                        int runStart = -1;
-                        int runEnd = -1;
-                        int layerDrawn = 0;
-                        int[] pStart = bd.physStart;
-                        int[] pCount = bd.physCount;
-                        for (int p = 0; p < BUCKET_COUNT; p++) {
-                            int b = EMIT_ORDER[p];
-                            if ((visMask & (1 << b)) == 0) {
-                                continue;
-                            }
-                            int bs = pStart[p];
-                            int bc = pCount[p];
-                            if (bc == 0) {
-                                continue;
-                            }
-                            layerDrawn += bc;
-                            if (runStart < 0) {
-                                runStart = bs;
-                                runEnd = bs + bc;
-                            } else if (bs == runEnd) {
-                                runEnd = bs + bc;
-                            } else {
-                                gb.addCmd((runEnd - runStart) * 6, 1, runStart * 6, 0, infoIdx);
-                                runStart = bs;
-                                runEnd = bs + bc;
-                            }
-                        }
-                        if (runStart >= 0) {
-                            int endIdx = runEnd * 6;
-                            gb.addCmd((runEnd - runStart) * 6, 1, runStart * 6, 0, infoIdx);
-                            if (endIdx > maxIndices) {
-                                maxIndices = endIdx;
-                            }
-                        }
-                        quadsDrawn += layerDrawn;
-                        quadsCulled += (fc - layerDrawn);
-                        emittedAny = true;
-                    }
-                    if (emittedAny) {
-                        sectionsDrawn++;
-                    }
-                }
-
-                // Emit TRANSLUCENT strictly back-to-front (matching vanilla's reversed visibleSections order)
-                // when sortTranslucent is true; otherwise group by heap (OIT).
-                for (int ti = 0; ti < transCount; ti++) {
-                    int ci = st.transIndices[sortTranslucent ? (transCount - 1 - ti) : ti];
-                    if (hasHookMask && st.hookKeep[ci] == 0) {
-                        continue;
-                    }
-                    MeshMeta meta = st.candMeta[ci];
-                    LayerMeta lm = meta.translucent;
-                    if (lm == null || !lm.ready || lm.indexCount <= 0) {
-                        continue;
-                    }
-                    float tVis = st.candVis[ci];
-                    int infoIdx = st.pushSectionInfo(
-                        st.candOx[ci], st.candOy[ci], st.candOz[ci], tVis,
-                        lm.vertexTexelOffset, lm.bakedTexelOffset
-                    );
-                    if (tVis < 1.0f) {
-                        st.recordFading(infoIdx, st.candSec[ci]);
-                    }
-                    GroupBuilder gb = st.findOrAddGroup(
-                        LAYER_TRANSLUCENT,
-                        lm.vertexBuffer,
-                        lm.hasCustomIndexBuffer ? lm.indexBuffer : null,
-                        lm.hasCustomIndexBuffer ? lm.indexType : null,
-                        sortTranslucent
-                    );
-                    int firstIdx = lm.hasCustomIndexBuffer ? lm.firstIndex : 0;
-                    gb.addCmd(lm.indexCount, 1, firstIdx, 0, infoIdx);
-                    if (!lm.hasCustomIndexBuffer && lm.indexCount > maxIndices) {
-                        maxIndices = lm.indexCount;
-                    }
-                    quadsTotal += lm.faceCount;
-                    quadsDrawn += lm.faceCount;
-                    if ((meta.layerMask & 0x3) == 0) {
-                        sectionsDrawn++;
-                    }
-                }
-
-                // Clear strong references to MeshMeta/RenderSection so evicted sections can be GC'd.
+            int candCount = st.curCandCount;
+            if (candCount > 0) {
                 Arrays.fill(st.candMeta, 0, candCount, null);
                 Arrays.fill(st.candSec, 0, candCount, null);
-            } finally {
-                dispatcher.unlock();
+            }
+        } finally {
+            dispatcher.unlock();
+        }
+    }
+
+    private static void collectCandidates(
+        DrawState st,
+        SectionRenderDispatcher dispatcher,
+        ObjectArrayList<SectionRenderDispatcher.RenderSection> visList
+    ) {
+        int visSize = visList.size();
+        Object[] visElems = visList.elements();
+        st.curVisited = visSize;
+        st.ensureCandidateCapacity(visSize);
+        boolean useSwOcc = st.curUseSwOcc;
+        for (int i = 0; i < visSize; i++) {
+            SectionRenderDispatcher.RenderSection sec =
+                (SectionRenderDispatcher.RenderSection) visElems[i];
+            SectionMesh rawMesh = sec.getSectionMesh();
+            if (rawMesh instanceof CompiledSectionMesh csm) {
+                visitCompiledSection(st, dispatcher, sec, csm);
+            } else if (rawMesh == CompiledSectionMesh.UNCOMPILED) {
+                st.curAnyUncompiled = true;
+            } else if (useSwOcc && rawMesh == CompiledSectionMesh.EMPTY
+                && isAllOpaqueSection(sec.getSectionNode())) {
+                BlockPos o = sec.getRenderOrigin();
+                st.pushEmptyOccluder(o.getX(), o.getY(), o.getZ());
             }
         }
+    }
 
-        long tCpu = STATS_ENABLED ? System.nanoTime() : 0L;
-        // Upload ChunkSectionInfo (24 B each) and IndexedDraw (20 B each) into one 3-slot fenced ring
-        // so each cache miss pays only a single fence + map/unmap pair across all backends.
+    private static void visitCompiledSection(
+        DrawState st,
+        SectionRenderDispatcher dispatcher,
+        SectionRenderDispatcher.RenderSection sec,
+        CompiledSectionMesh csm
+    ) {
+        MeshMeta meta = getOrInitMeshMeta(dispatcher, csm);
+        if (meta == null) {
+            return;
+        }
+        if (meta.layerMask == 0) {
+            if (st.curUseSwOcc && meta.isAllOpaque()) {
+                BlockPos o = sec.getRenderOrigin();
+                st.pushEmptyOccluder(o.getX(), o.getY(), o.getZ());
+            }
+            return;
+        }
+        st.curNonEmpty++;
+        BlockPos origin = sec.getRenderOrigin();
+        int ox = origin.getX();
+        int oy = origin.getY();
+        int oz = origin.getZ();
+        float relX = (float) (ox - st.curCamX);
+        float relY = (float) (oy - st.curCamY);
+        float relZ = (float) (oz - st.curCamZ);
+        float bMinX = relX + meta.minX;
+        float bMinY = relY + meta.minY;
+        float bMinZ = relZ + meta.minZ;
+        float bMaxX = relX + meta.maxX;
+        float bMaxY = relY + meta.maxY;
+        float bMaxZ = relZ + meta.maxZ;
+        if (st.curUseFrustum) {
+            float out = frustumOutsideDistance(st.frustumPlanes, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ);
+            if (out > 0.0f) {
+                st.curFrustumCulled++;
+                st.curMinCullSlack = Math.min(st.curMinCullSlack, out);
+                return;
+            }
+        }
+        if (st.curUseFogCull && isFogCulled(st, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ, oy + meta.maxY)) {
+            return;
+        }
+        recordCandidate(st, sec, meta, ox, oy, oz, relX, relY, relZ);
+    }
+
+    private static boolean isFogCulled(
+        DrawState st,
+        float bMinX, float bMinY, float bMinZ,
+        float bMaxX, float bMaxY, float bMaxZ,
+        double secMaxY
+    ) {
+        float dx = Math.max(0.0f, Math.max(bMinX, -bMaxX));
+        float dy = Math.max(0.0f, Math.max(bMinY, -bMaxY));
+        float dz = Math.max(0.0f, Math.max(bMinZ, -bMaxZ));
+        float distXZSq = dx * dx + dz * dz;
+        boolean cylFogged = distXZSq >= st.curFogRdEndSq || dy >= st.curFogRdEnd;
+        if (!cylFogged && (distXZSq + dy * dy) < st.curFogEnvEndSq) {
+            return false;
+        }
+        boolean usedCloudRay = false;
+        if (st.curCloudsActive) {
+            if (!isCloudSafeForFogCull(st, distXZSq, secMaxY)) {
+                return false;
+            }
+            usedCloudRay = true;
+        }
+        st.curFogCulled++;
+        if (usedCloudRay) {
+            st.curMinCullSlack = 0.0;
+        } else {
+            float slack = cylFogged
+                ? Math.max(0.0f, Math.max((float) Math.sqrt(distXZSq), dy) - st.curFogRdEnd)
+                : Math.max(0.0f, (float) Math.sqrt(distXZSq + dy * dy) - st.curFogEnvEnd);
+            st.curMinCullSlack = Math.min(st.curMinCullSlack, slack);
+        }
+        return true;
+    }
+
+    private static boolean isCloudSafeForFogCull(DrawState st, float distXZSq, double secMaxY) {
+        double camY = st.curCamY;
+        double cloudBottom = st.curCloudHeight - 1.0;
+        if (camY < cloudBottom && secMaxY <= camY) {
+            return true;
+        }
+        float distXZ = (float) Math.sqrt(distXZSq);
+        float cullDist = st.curCloudCullDist;
+        if (distXZ >= cullDist) {
+            return true;
+        }
+        return camY < cloudBottom && secMaxY < cloudBottom
+            && distXZ * (cloudBottom - camY) >= cullDist * (secMaxY - camY);
+    }
+
+    private static void recordCandidate(
+        DrawState st,
+        SectionRenderDispatcher.RenderSection sec,
+        MeshMeta meta,
+        int ox, int oy, int oz,
+        float relX, float relY, float relZ
+    ) {
+        long fadeMs = st.curFadeDurationMs;
+        float vis = fadeMs > 0L ? sec.getVisibility(st.curNowMs, fadeMs) : 1.0f;
+        boolean fading = vis < 1.0f;
+        st.curAnyFading |= fading;
+        int ci = st.curCandCount++;
+        st.candMeta[ci] = meta;
+        st.candSec[ci] = fading ? sec : null;
+        st.candOx[ci] = ox;
+        st.candOy[ci] = oy;
+        st.candOz[ci] = oz;
+        st.candVis[ci] = vis;
+        if ((meta.layerMask & 0x3) != 0) {
+            long key = ci & 0xFFFFFFFFL;
+            if (!DISABLE_FTB_SORT) {
+                float cx = relX + 8.0f;
+                float cy = relY + 8.0f;
+                float cz = relZ + 8.0f;
+                float distSq = Math.max(0.0f, cx * cx + cy * cy + cz * cz);
+                key |= ((long) Float.floatToRawIntBits(distSq) << 32);
+            }
+            st.opaqueSortKeys[st.opaqueCount++] = key;
+        }
+        if ((meta.layerMask & 0x4) != 0) {
+            st.transIndices[st.curTransCount++] = ci;
+        }
+    }
+
+    private static void applyCullHook(DrawState st, SectionCullHook hook) {
+        int candCount = st.curCandCount;
+        st.ensureHookCapacity(candCount);
+        for (int ci = 0; ci < candCount; ci++) {
+            int p = ci * 3;
+            st.hookOrigins[p] = st.candOx[ci];
+            st.hookOrigins[p + 1] = st.candOy[ci];
+            st.hookOrigins[p + 2] = st.candOz[ci];
+            st.hookKeep[ci] = 1;
+        }
+        boolean applied = hook.cull(
+            candCount, st.hookOrigins, st.frustumPlanes,
+            st.curCamX, st.curCamY, st.curCamZ, st.hookKeep);
+        if (applied) {
+            st.curHasKeepMask = true;
+            st.curMinCullSlack = 0.0;
+            int culled = 0;
+            for (int ci = 0; ci < candCount; ci++) {
+                if (st.hookKeep[ci] == 0) {
+                    culled++;
+                }
+            }
+            st.curHookCulled = culled;
+        }
+    }
+
+    private static void runSwOcclusion(DrawState st) {
+        TerrainSwOccluder occ = st.swOcc;
+        if (!occ.begin(st.scratchMvp, st.curCamX, st.curCamY, st.curCamZ)) {
+            return;
+        }
+        feedSwOccluders(st, occ);
+        st.curOccBoxes = occ.buildAndRasterize();
+        if (!occ.hasOccluders()) {
+            return;
+        }
+        testSwOcclusionCandidates(st, occ);
+    }
+
+    private static void feedSwOccluders(DrawState st, TerrainSwOccluder occ) {
+        Minecraft mc = Minecraft.getInstance();
+        ClientLevel level = mc != null ? mc.level : null;
+        int emptyN = st.emptyOccCount;
+        int[] eXyz = st.emptyOccXyz;
+        for (int i = 0; i < emptyN; i++) {
+            int p = i * 3;
+            int ox = eXyz[p], oy = eXyz[p + 1], oz = eXyz[p + 2];
+            if (level == null || isChunkSectionAllOpaque(level, ox >> 4, oy >> 4, oz >> 4)) {
+                occ.addFullSection(ox, oy, oz);
+            }
+        }
+        boolean canExtendBelow = level != null && !st.curAnyUncompiled && !st.curAnyFading;
+        boolean hasMask = st.curHasKeepMask;
+        byte[] keep = st.hookKeep;
+        int candCount = st.curCandCount;
+        for (int ci = 0; ci < candCount; ci++) {
+            if (hasMask && keep[ci] == 0) {
+                continue;
+            }
+            MeshMeta meta = st.candMeta[ci];
+            if (meta.occMask == 0) {
+                continue;
+            }
+            if (st.candVis[ci] < 1.0f) {
+                st.curHadFadingOccluder = true;
+                continue;
+            }
+            LayerMeta solid = meta.solid;
+            if (solid != null && !solid.ready) {
+                continue;
+            }
+            int ox = st.candOx[ci], oy = st.candOy[ci], oz = st.candOz[ci];
+            int extendDown = 0;
+            if (canExtendBelow && meta.occTouchesBottom
+                && isChunkSectionAllOpaque(level, ox >> 4, (oy >> 4) - 1, oz >> 4)) {
+                extendDown = 16;
+                st.curUsedBelowExtend = true;
+            }
+            occ.addSection(ox, oy, oz, meta.occMask, meta.occLo, meta.occHi, extendDown);
+        }
+    }
+
+    private static void testSwOcclusionCandidates(DrawState st, TerrainSwOccluder occ) {
+        int candCount = st.curCandCount;
+        double camX = st.curCamX, camY = st.curCamY, camZ = st.curCamZ;
+        boolean hasMask = st.curHasKeepMask;
+        for (int ci = 0; ci < candCount; ci++) {
+            if (hasMask && st.hookKeep[ci] == 0) {
+                continue;
+            }
+            MeshMeta meta = st.candMeta[ci];
+            float rx = (float) (st.candOx[ci] - camX);
+            float ry = (float) (st.candOy[ci] - camY);
+            float rz = (float) (st.candOz[ci] - camZ);
+            if (!occ.isOccluded(rx + meta.minX, ry + meta.minY, rz + meta.minZ,
+                rx + meta.maxX, ry + meta.maxY, rz + meta.maxZ)) {
+                continue;
+            }
+            if (!hasMask) {
+                st.ensureHookCapacity(candCount);
+                Arrays.fill(st.hookKeep, 0, candCount, (byte) 1);
+                hasMask = true;
+                st.curHasKeepMask = true;
+            }
+            st.hookKeep[ci] = 0;
+            st.curOccCulled++;
+            st.curOccQuads += meta.totalFaces();
+        }
+        if (st.curOccCulled > 0) {
+            st.curMinCullSlack = 0.0;
+        }
+    }
+
+    private static boolean isChunkSectionAllOpaque(ClientLevel level, int sx, int sy, int sz) {
+        int minSy = level.getMinSectionY();
+        if (sy < minSy || sy > level.getMaxSectionY()) {
+            return false;
+        }
+        LevelChunk chunk = level.getChunkSource().getChunk(sx, sz, ChunkStatus.FULL, false);
+        if (chunk == null) {
+            return false;
+        }
+        LevelChunkSection sec = chunk.getSection(sy - minSy);
+        return sec != null && !sec.hasOnlyAir() && !sec.maybeHas(NOT_STRICTLY_OPAQUE);
+    }
+
+    private static void collectAnimatedSprites(DrawState st) {
+        int candCount = st.curCandCount;
+        boolean hasMask = st.curHasKeepMask;
+        byte[] keep = st.hookKeep;
+        for (int ci = 0; ci < candCount; ci++) {
+            if (hasMask && keep[ci] == 0) {
+                continue;
+            }
+            SpriteContents[] anim = st.candMeta[ci].animatedSprites;
+            if (anim != null) {
+                for (SpriteContents sc : anim) {
+                    st.animScratch.add(sc);
+                }
+            }
+        }
+    }
+
+    private static void emitOpaqueCandidates(DrawState st) {
+        int opaqueCount = st.opaqueCount;
+        boolean hasMask = st.curHasKeepMask;
+        byte[] keep = st.hookKeep;
+        for (int oi = 0; oi < opaqueCount; oi++) {
+            int ci = (int) st.opaqueSortKeys[oi];
+            if (hasMask && keep[ci] == 0) {
+                continue;
+            }
+            MeshMeta meta = st.candMeta[ci];
+            boolean e0 = emitOpaqueLayer(st, ci, LAYER_SOLID, meta.solid);
+            boolean e1 = emitOpaqueLayer(st, ci, LAYER_CUTOUT, meta.cutout);
+            if (e0 || e1) {
+                st.curSectionsDrawn++;
+            }
+        }
+    }
+
+    private static boolean emitOpaqueLayer(DrawState st, int ci, int ord, LayerMeta lm) {
+        if (lm == null || !lm.ready || lm.indexCount <= 0) {
+            return false;
+        }
+        int fc = lm.faceCount;
+        st.curQuadsTotal += fc;
+        BucketData bd = (!DISABLE_FACE_BUCKETS && !lm.hasCustomIndexBuffer) ? lm.buckets : null;
+        if (bd == null) {
+            st.curQuadsUnbucketed += fc;
+            emitUnbucketedLayer(st, ci, ord, lm, false);
+            return true;
+        }
+        st.curQuadsUnassigned += bd.c6;
+        int ox = st.candOx[ci], oy = st.candOy[ci], oz = st.candOz[ci];
+        int visMask = computeBucketVisMask(st, bd, ox, oy, oz);
+        if (visMask == 0) {
+            st.curQuadsCulled += fc;
+            return false;
+        }
+        float vis = st.candVis[ci];
+        int infoIdx = st.pushSectionInfo(ox, oy, oz, vis, lm.vertexTexelOffset, lm.bakedTexelOffset);
+        if (vis < 1.0f) {
+            st.recordFading(infoIdx, st.candSec[ci]);
+        }
+        GroupBuilder gb = st.findOrAddGroup(ord, lm.vertexBuffer, null, null, false);
+        int drawn = emitBucketRuns(st, gb, bd, visMask, infoIdx);
+        st.curQuadsDrawn += drawn;
+        st.curQuadsCulled += (fc - drawn);
+        return true;
+    }
+
+    /**
+     * Branchless 7-bucket visibility mask and exact camera-validity box update.
+     * Empty buckets store {@code -Inf} (neg) or {@code +Inf} (pos), making them exact no-ops
+     * without one-sided per-axis branches that trigger C2 {@code unstable_if} deopts on pan.
+     */
+    private static int computeBucketVisMask(DrawState st, BucketData bd, int ox, int oy, int oz) {
+        double eps = st.curBucketEps;
+        int mask = testNegAxis(st, 0, st.curCamX, ox + bd.maxNegX + eps, 1 << BUCKET_NEG_X);
+        mask |= testPosAxis(st, 0, st.curCamX, ox + bd.minPosX - eps, 1 << BUCKET_POS_X);
+        mask |= testNegAxis(st, 1, st.curCamY, oy + bd.maxNegY + eps, 1 << BUCKET_NEG_Y);
+        mask |= testPosAxis(st, 1, st.curCamY, oy + bd.minPosY - eps, 1 << BUCKET_POS_Y);
+        mask |= testNegAxis(st, 2, st.curCamZ, oz + bd.maxNegZ + eps, 1 << BUCKET_NEG_Z);
+        mask |= testPosAxis(st, 2, st.curCamZ, oz + bd.minPosZ - eps, 1 << BUCKET_POS_Z);
+        mask |= ((-bd.c6) >>> 31) << BUCKET_UNASSIGNED;
+        return mask;
+    }
+
+    private static int testNegAxis(DrawState st, int axis, double cam, double t, int bit) {
+        long negMask = Double.doubleToRawLongBits((cam - t) + 0.0) >> 63;
+        double curMin = st.curValidMin[axis];
+        double curMax = st.curValidMax[axis];
+        long minB = Double.doubleToRawLongBits(curMin);
+        long maxB = Double.doubleToRawLongBits(curMax);
+        long newMaxB = Double.doubleToRawLongBits(Math.min(curMax, t));
+        long newMinB = Double.doubleToRawLongBits(Math.max(curMin, t));
+        st.curValidMax[axis] = Double.longBitsToDouble((negMask & newMaxB) | (~negMask & maxB));
+        st.curValidMin[axis] = Double.longBitsToDouble((~negMask & newMinB) | (negMask & minB));
+        return ((int) negMask) & bit;
+    }
+
+    private static int testPosAxis(DrawState st, int axis, double cam, double t, int bit) {
+        long posMask = Double.doubleToRawLongBits((t - cam) + 0.0) >> 63;
+        double curMin = st.curValidMin[axis];
+        double curMax = st.curValidMax[axis];
+        long minB = Double.doubleToRawLongBits(curMin);
+        long maxB = Double.doubleToRawLongBits(curMax);
+        long newMinB = Double.doubleToRawLongBits(Math.max(curMin, t));
+        long newMaxB = Double.doubleToRawLongBits(Math.min(curMax, t));
+        st.curValidMin[axis] = Double.longBitsToDouble((posMask & newMinB) | (~posMask & minB));
+        st.curValidMax[axis] = Double.longBitsToDouble((~posMask & newMaxB) | (posMask & maxB));
+        return ((int) posMask) & bit;
+    }
+
+    private static int emitBucketRuns(
+        DrawState st, GroupBuilder gb, BucketData bd, int visMask, int infoIdx
+    ) {
+        int runStart = -1;
+        int runEnd = -1;
+        int layerDrawn = 0;
+        int[] pStart = bd.physStart;
+        int[] pCount = bd.physCount;
+        for (int p = 0; p < BUCKET_COUNT; p++) {
+            int b = EMIT_ORDER[p];
+            if ((visMask & (1 << b)) == 0) {
+                continue;
+            }
+            int bc = pCount[p];
+            if (bc == 0) {
+                continue;
+            }
+            int bs = pStart[p];
+            layerDrawn += bc;
+            if (runStart < 0) {
+                runStart = bs;
+            } else if (bs != runEnd) {
+                gb.addCmd((runEnd - runStart) * 6, 1, runStart * 6, 0, infoIdx);
+                runStart = bs;
+            }
+            runEnd = bs + bc;
+        }
+        if (runStart >= 0) {
+            int endIdx = runEnd * 6;
+            gb.addCmd((runEnd - runStart) * 6, 1, runStart * 6, 0, infoIdx);
+            st.curMaxIndices = Math.max(st.curMaxIndices, endIdx);
+        }
+        return layerDrawn;
+    }
+
+    private static void emitUnbucketedLayer(
+        DrawState st, int ci, int ord, LayerMeta lm, boolean contiguous
+    ) {
+        float vis = st.candVis[ci];
+        int infoIdx = st.pushSectionInfo(
+            st.candOx[ci], st.candOy[ci], st.candOz[ci], vis,
+            lm.vertexTexelOffset, lm.bakedTexelOffset);
+        if (vis < 1.0f) {
+            st.recordFading(infoIdx, st.candSec[ci]);
+        }
+        boolean custom = lm.hasCustomIndexBuffer;
+        GroupBuilder gb = st.findOrAddGroup(
+            ord, lm.vertexBuffer, custom ? lm.indexBuffer : null, custom ? lm.indexType : null, contiguous);
+        gb.addCmd(lm.indexCount, 1, custom ? lm.firstIndex : 0, 0, infoIdx);
+        if (!custom) {
+            st.curMaxIndices = Math.max(st.curMaxIndices, lm.indexCount);
+        }
+        st.curQuadsDrawn += lm.faceCount;
+    }
+
+    private static void emitTranslucentCandidates(DrawState st) {
+        int transCount = st.curTransCount;
+        boolean sort = st.curSortTranslucent;
+        boolean hasMask = st.curHasKeepMask;
+        byte[] keep = st.hookKeep;
+        for (int ti = 0; ti < transCount; ti++) {
+            int ci = st.transIndices[sort ? (transCount - 1 - ti) : ti];
+            if (hasMask && keep[ci] == 0) {
+                continue;
+            }
+            MeshMeta meta = st.candMeta[ci];
+            LayerMeta lm = meta.translucent;
+            if (lm == null || !lm.ready || lm.indexCount <= 0) {
+                continue;
+            }
+            st.curQuadsTotal += lm.faceCount;
+            emitUnbucketedLayer(st, ci, LAYER_TRANSLUCENT, lm, sort);
+            if ((meta.layerMask & 0x3) == 0) {
+                st.curSectionsDrawn++;
+            }
+        }
+    }
+
+    private static ChunkSectionsToRender.DrawIndirect uploadAndBuildResult(DrawState st) {
         int totalCmds = 0;
         int totalGroups = 0;
         for (int ord = 0; ord < LAYER_COUNT; ord++) {
@@ -1528,16 +1721,31 @@ public final class RenderpearlTerrainAccel {
                 }
             }
         }
-
         int infoBytes = st.infoCount * SECTION_INFO_BYTES;
         int indirectBaseOffset = (infoBytes + 15) & ~15;
         GpuBuffer drawDataBuf = st.uploadDrawData(infoBytes, indirectBaseOffset, totalCmds);
         GpuBufferSlice sectionInfoSlice = (drawDataBuf != null && infoBytes > 0)
             ? drawDataBuf.slice(0L, infoBytes) : null;
-        GpuBuffer indirectBuf = totalCmds > 0 ? drawDataBuf : null;
+        EnumMap<ChunkSectionLayer, List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect>> drawMap =
+            buildDrawMap(st, totalCmds > 0 ? drawDataBuf : null, indirectBaseOffset);
+        GpuBufferSlice uboSlice = resolveTerrainUbo(st, st.curUboMat, st.curTexW, st.curTexH);
+        if (st.curMaxIndices > 0) {
+            RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(st.curMaxIndices);
+        }
+        st.cachedInfoBytes = infoBytes;
+        st.cachedIndirectBaseOffset = indirectBaseOffset;
+        st.cachedTotalCmds = totalCmds;
+        st.curTotalGroups = totalGroups;
+        st.cachedDrawMap = drawMap;
+        st.cachedSectionInfoSlice = sectionInfoSlice;
+        return new ChunkSectionsToRender.DrawIndirect(uboSlice, drawMap, st.curMaxIndices, sectionInfoSlice);
+    }
+
+    private static EnumMap<ChunkSectionLayer, List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect>> buildDrawMap(
+        DrawState st, GpuBuffer indirectBuf, long cmdByteOffset
+    ) {
         EnumMap<ChunkSectionLayer, List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect>> drawMap =
             new EnumMap<>(ChunkSectionLayer.class);
-        long cmdByteOffset = indirectBaseOffset;
         for (int ord = 0; ord < LAYER_COUNT; ord++) {
             int gc = st.groupCounts[ord];
             if (gc == 0 || indirectBuf == null) {
@@ -1565,73 +1773,69 @@ public final class RenderpearlTerrainAccel {
             }
             drawMap.put(LAYERS[ord], list);
         }
+        return drawMap;
+    }
 
-        GpuBufferSlice uboSlice;
+    private static GpuBufferSlice resolveTerrainUbo(DrawState st, Matrix4fc uboMat, int texW, int texH) {
         if (st.cachedUboSlice != null && st.cachedTexW == texW && st.cachedTexH == texH
-            && matrixEquals(modelView, st.cachedModelView)) {
-            uboSlice = st.cachedUboSlice;
-        } else {
-            uboSlice = st.writeTerrainUbo(modelView, texW, texH);
-            st.cachedModelView.set(modelView);
-            st.cachedTexW = texW;
-            st.cachedTexH = texH;
+            && matrixEquals(uboMat, st.cachedModelView)) {
+            return st.cachedUboSlice;
         }
+        GpuBufferSlice slice = st.writeTerrainUbo(uboMat, texW, texH);
+        st.cachedModelView.set(uboMat);
+        st.cachedTexW = texW;
+        st.cachedTexH = texH;
+        return slice;
+    }
 
-        if (maxIndices > 0) {
-            RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(maxIndices);
-        }
-
-        ChunkSectionsToRender.DrawIndirect result =
-            new ChunkSectionsToRender.DrawIndirect(uboSlice, drawMap, maxIndices, sectionInfoSlice);
-
-        // Publish visible animated sprites only when the set actually changed.
-        publishAnimatedSprites(st.animScratch);
-
-        // Update O(1) cache key.
+    private static void commitCacheState(
+        DrawState st, SectionCullHook hook, ChunkSectionsToRender.DrawIndirect result
+    ) {
         st.cacheValid = !DISABLE_TERRAIN_CACHE;
-        st.cachedDispatcher = dispatcher;
-        st.cachedVisEpoch = visEpoch;
-        st.cachedMeshEpoch = meshEpoch;
-        st.cachedSortTranslucent = sortTranslucent;
-        st.cachedFadeDurationMs = fadeDurationMs;
-        st.cachedFadeNowMs = nowMs;
+        st.cachedDispatcher = st.curDispatcher;
+        st.cachedVisEpoch = st.curVisEpoch;
+        st.cachedMeshEpoch = st.curMeshEpoch;
+        st.cachedDirtyEpoch = st.curDirtyEpoch;
+        st.cachedUsedBelowExtend = st.curUsedBelowExtend;
+        st.cachedHadFadingOccluder = st.curHadFadingOccluder;
+        st.cachedSortTranslucent = st.curSortTranslucent;
+        st.cachedFadeDurationMs = st.curFadeDurationMs;
+        st.cachedFadeNowMs = st.curNowMs;
         st.cachedAnyFading = st.fadeCount > 0;
-        st.cachedInfoBytes = infoBytes;
-        st.cachedIndirectBaseOffset = indirectBaseOffset;
-        st.cachedTotalCmds = totalCmds;
-        st.cachedUseFrustum = useFrustum;
-        st.cachedZZeroToOne = zZeroToOne;
-        st.cachedUseFogCull = useFogCull;
-        st.cachedFogRdEnd = fogRdEnd;
-        st.cachedFogEnvEnd = fogEnvEnd;
-        st.cachedCloudsActive = cloudsActive;
-        st.cachedCloudHeight = cloudHeight;
-        st.cachedCloudCullDist = cloudCullDist;
-        st.cachedBucketEps = bucketEps;
+        st.cachedUseFrustum = st.curUseFrustum;
+        st.cachedUseSwOcc = st.curUseSwOcc;
+        st.cachedZZeroToOne = st.curZZeroToOne;
+        st.cachedUseFogCull = st.curUseFogCull;
+        st.cachedFogRdEnd = st.curFogRdEnd;
+        st.cachedFogEnvEnd = st.curFogEnvEnd;
+        st.cachedCloudsActive = st.curCloudsActive;
+        st.cachedCloudHeight = st.curCloudHeight;
+        st.cachedCloudCullDist = st.curCloudCullDist;
+        st.cachedBucketEps = st.curBucketEps;
         st.cachedCullHook = hook;
-        if (useFrustum) {
+        if (st.curUseFrustum || st.curUseSwOcc) {
             st.cachedMvp.set(st.scratchMvp);
         }
-        st.cachedCamX = camX;
-        st.cachedCamY = camY;
-        st.cachedCamZ = camZ;
-        st.validMinX = validMinX;
-        st.validMaxX = validMaxX;
-        st.validMinY = validMinY;
-        st.validMaxY = validMaxY;
-        st.validMinZ = validMinZ;
-        st.validMaxZ = validMaxZ;
-        st.cachedCullSlackSq = Double.isInfinite(minCullSlack)
+        st.cachedCamX = st.curCamX;
+        st.cachedCamY = st.curCamY;
+        st.cachedCamZ = st.curCamZ;
+        st.validMinX = st.curValidMin[0];
+        st.validMaxX = st.curValidMax[0];
+        st.validMinY = st.curValidMin[1];
+        st.validMaxY = st.curValidMax[1];
+        st.validMinZ = st.curValidMin[2];
+        st.validMaxZ = st.curValidMax[2];
+        double slack = st.curMinCullSlack;
+        st.cachedCullSlackSq = Double.isInfinite(slack)
             ? Double.POSITIVE_INFINITY
-            : (minCullSlack <= 0.0 ? 0.0 : minCullSlack * minCullSlack);
-        st.cachedMaxIndices = maxIndices;
-        st.cachedDrawMap = drawMap;
-        st.cachedSectionInfoSlice = sectionInfoSlice;
+            : (slack <= 0.0 ? 0.0 : slack * slack);
+        st.cachedMaxIndices = st.curMaxIndices;
         st.cachedResult = result;
+    }
 
-        // Stats.
+    private static void recordRebuildStats(DrawState st, long t0, long tCpu) {
         statRebuilds++;
-        if (anyFading) {
+        if (st.curAnyFading) {
             statFadeRebuilds++;
         }
         if (STATS_ENABLED) {
@@ -1640,26 +1844,32 @@ public final class RenderpearlTerrainAccel {
             statRebuildCpuNanos += tCpu - t0;
             statRebuildUploadNanos += tEnd - tCpu;
         }
-        statSectionsVisited += visited;
-        statSectionsNonEmpty += nonEmpty;
-        statSectionsFrustumCulled += frustumCulled;
-        statSectionsFogCulled += fogCulled;
-        statSectionsHookCulled += hookCulled;
-        statSectionsDrawn += sectionsDrawn;
-        statQuadsTotal += quadsTotal;
-        statQuadsDrawn += quadsDrawn;
-        statQuadsBucketCulled += quadsCulled;
-        statIndirectCmds += totalCmds;
-        statDrawGroups += totalGroups;
-        statLastVisSections = visited;
-        statLastFrustumCulled = frustumCulled;
-        statLastFogCulled = fogCulled;
-        statLastQuadsTotal = quadsTotal;
-        statLastQuadsCulled = quadsCulled;
-        statLastIndirectCmds = totalCmds;
-        statLastDrawGroups = totalGroups;
-
-        return result;
+        statSectionsVisited += st.curVisited;
+        statSectionsNonEmpty += st.curNonEmpty;
+        statSectionsFrustumCulled += st.curFrustumCulled;
+        statSectionsFogCulled += st.curFogCulled;
+        statSectionsOccCulled += st.curOccCulled;
+        statSectionsHookCulled += st.curHookCulled;
+        statSectionsDrawn += st.curSectionsDrawn;
+        statQuadsTotal += st.curQuadsTotal;
+        statQuadsDrawn += st.curQuadsDrawn;
+        statQuadsBucketCulled += st.curQuadsCulled;
+        statQuadsOccCulled += st.curOccQuads;
+        statQuadsUnassigned += st.curQuadsUnassigned;
+        statQuadsUnbucketed += st.curQuadsUnbucketed;
+        statIndirectCmds += st.cachedTotalCmds;
+        statDrawGroups += st.curTotalGroups;
+        statLastVisSections = st.curVisited;
+        statLastFrustumCulled = st.curFrustumCulled;
+        statLastFogCulled = st.curFogCulled;
+        statLastOccCulled = st.curOccCulled;
+        statLastOccQuads = st.curOccQuads;
+        statLastOccBoxes = st.curOccBoxes;
+        statLastQuadsTotal = st.curQuadsTotal;
+        statLastQuadsCulled = st.curQuadsCulled;
+        statLastQuadsUnassigned = st.curQuadsUnassigned;
+        statLastIndirectCmds = st.cachedTotalCmds;
+        statLastDrawGroups = st.curTotalGroups;
     }
 
     private static void publishAnimatedSprites(Set<SpriteContents> next) {
@@ -1701,9 +1911,9 @@ public final class RenderpearlTerrainAccel {
     }
 
     /**
-     * Reconstructs the exact {@code ProjMat * ModelViewMat} sent to {@code core/terrain.vsh},
-     * including {@code GameRenderer}'s {@code bobHurt}, {@code bobView}, and portal/nausea warp,
-     * with zero heap allocations and without hooking {@code GameRenderer}.
+     * Computes the exact {@code ProjMat * ModelViewMat} sent to {@code core/terrain.vsh}.
+     * Prefers the exact matrix most recently uploaded to {@link RenderSystem#getProjectionMatrixBuffer()},
+     * falling back to reconstructing {@code bobHurt}, {@code bobView}, and portal/nausea warp.
      */
     private static void computeEffectiveMvp(
         Matrix4f proj,
@@ -1713,55 +1923,70 @@ public final class RenderpearlTerrainAccel {
         OptionsRenderState opts,
         Matrix4fc modelView
     ) {
+        if (RenderpearlFrameAccel.copyCurrentProjectionMatrix(proj)) {
+            proj.mul(modelView, outMvp);
+            return;
+        }
         if (cam == null || cam.projectionMatrix == null) {
             outMvp.set(modelView);
             return;
         }
         proj.set(cam.projectionMatrix);
-        CameraEntityRenderState ent = cam.entityRenderState;
-        if (ent != null) {
-            if (ent.isLiving) {
-                if (ent.isDeadOrDying) {
-                    float dt = Math.min(ent.deathTime, 20.0f);
-                    proj.rotateZ((40.0f - 8000.0f / (dt + 200.0f)) * DEG_TO_RAD);
-                }
-                if (ent.hurtTime >= 0.0f && ent.hurtDuration > 0) {
-                    float ht = ent.hurtTime / ent.hurtDuration;
-                    ht = Mth.sin(ht * ht * ht * ht * (float) Math.PI);
-                    float dir = ent.hurtDir;
-                    float tilt = (float) (-ht * 14.0 * opts.damageTiltStrength);
-                    proj.rotateY(-dir * DEG_TO_RAD);
-                    proj.rotateZ(tilt * DEG_TO_RAD);
-                    proj.rotateY(dir * DEG_TO_RAD);
-                }
+        if (opts != null) {
+            if (cam.entityRenderState != null) {
+                applyEntityCameraEffects(proj, cam.entityRenderState, opts);
             }
-            if (opts.bobView && ent.isPlayer && ent.bob != 0.0f) {
-                float walk = ent.backwardsInterpolatedWalkDistance;
-                float bob = ent.bob;
-                float wp = walk * (float) Math.PI;
-                float s = Mth.sin(wp);
-                float c = Mth.cos(wp);
-                proj.translate(s * bob * 0.5f, -Math.abs(c * bob), 0.0f);
-                proj.rotateZ(s * bob * 3.0f * DEG_TO_RAD);
-                proj.rotateX(Math.abs(Mth.cos(wp - 0.2f) * bob) * 5.0f * DEG_TO_RAD);
-            }
-        }
-        if (player != null) {
-            float scale = opts.screenEffectScale;
-            float intensity = Math.max(player.portalEffectIntensity, player.nauseaEffectIntensity) * scale * scale;
-            if (intensity > 0.0f) {
-                float warp = 5.0f / (intensity * intensity + 5.0f) - intensity * 0.04f;
-                warp *= warp;
-                if (warp != 0.0f) {
-                    float angle = player.spinningEffectAngle * DEG_TO_RAD;
-                    float axis = Mth.SQRT_OF_TWO * 0.5f;
-                    proj.rotate(angle, 0.0f, axis, axis);
-                    proj.scale(1.0f / warp, 1.0f, 1.0f);
-                    proj.rotate(-angle, 0.0f, axis, axis);
-                }
+            if (player != null) {
+                applyPortalWarp(proj, player, opts);
             }
         }
         proj.mul(modelView, outMvp);
+    }
+
+    private static void applyEntityCameraEffects(
+        Matrix4f proj, CameraEntityRenderState ent, OptionsRenderState opts
+    ) {
+        if (ent.isLiving) {
+            if (ent.isDeadOrDying) {
+                float dt = Math.min(ent.deathTime, 20.0f);
+                proj.rotateZ((40.0f - 8000.0f / (dt + 200.0f)) * DEG_TO_RAD);
+            }
+            if (ent.hurtTime >= 0.0f && ent.hurtDuration > 0) {
+                float ht = ent.hurtTime / ent.hurtDuration;
+                ht = Mth.sin(ht * ht * ht * ht * (float) Math.PI);
+                float dir = ent.hurtDir;
+                float tilt = (float) (-ht * 14.0 * opts.damageTiltStrength);
+                proj.rotateY(-dir * DEG_TO_RAD);
+                proj.rotateZ(tilt * DEG_TO_RAD);
+                proj.rotateY(dir * DEG_TO_RAD);
+            }
+        }
+        if (opts.bobView && ent.isPlayer && ent.bob != 0.0f) {
+            float bob = ent.bob;
+            float wp = ent.backwardsInterpolatedWalkDistance * (float) Math.PI;
+            float s = Mth.sin(wp);
+            float c = Mth.cos(wp);
+            proj.translate(s * bob * 0.5f, -Math.abs(c * bob), 0.0f);
+            proj.rotateZ(s * bob * 3.0f * DEG_TO_RAD);
+            proj.rotateX(Math.abs(Mth.cos(wp - 0.2f) * bob) * 5.0f * DEG_TO_RAD);
+        }
+    }
+
+    private static void applyPortalWarp(Matrix4f proj, PlayerRenderState player, OptionsRenderState opts) {
+        float scale = opts.screenEffectScale;
+        float intensity = Math.max(player.portalEffectIntensity, player.nauseaEffectIntensity) * scale * scale;
+        if (intensity <= 0.0f) {
+            return;
+        }
+        float warp = 5.0f / (intensity * intensity + 5.0f) - intensity * 0.04f;
+        warp *= warp;
+        if (warp != 0.0f) {
+            float angle = player.spinningEffectAngle * DEG_TO_RAD;
+            float axis = Mth.SQRT_OF_TWO * 0.5f;
+            proj.rotate(angle, 0.0f, axis, axis);
+            proj.scale(1.0f / warp, 1.0f, 1.0f);
+            proj.rotate(-angle, 0.0f, axis, axis);
+        }
     }
 
     /**
@@ -1913,47 +2138,63 @@ public final class RenderpearlTerrainAccel {
         long de = dirtyMutationEpoch;
         long ve = visibleSectionsEpoch;
         if (tracker == lastDirtyTracker && de == lastDirtyEpoch && ve == lastDirtyVisEpoch) {
-            int defCount = deferredDirtyCount;
-            if (defCount == 0) {
+            if (deferredDirtyCount == 0) {
                 statDirtyScansSkipped++;
                 return true;
             }
-            statDirtyScansDeferredOnly++;
-            RenderRegionCache cache = null;
-            List<SectionUpdateRenderState> out = levelRenderState.sectionUpdateRenderStates;
-            int keep = 0;
-            for (int i = 0; i < defCount; i++) {
-                SectionRenderDispatcher.RenderSection sec = deferredDirty[i];
-                long node = sec.getSectionNode();
-                SectionUpdateTracker.SectionDirtyState ds = tracker.getDirtyState(node);
-                if (ds == null || !ds.isDirty()) {
-                    continue;
-                }
-                if (sec.sectionMesh.get() == CompiledSectionMesh.UNCOMPILED
-                    && !tracker.hasAllNeighbors(level, node)) {
-                    deferredDirty[keep++] = sec;
-                    continue;
-                }
-                if (cache == null) {
-                    cache = new RenderRegionCache();
-                }
-                out.add(new SectionUpdateRenderState(node, ds.isDirtyFromPlayer(), cache.createRegion(level, node)));
-                ds.setNotDirty();
-            }
-            if (keep < defCount) {
-                Arrays.fill(deferredDirty, keep, defCount, null);
-            }
-            deferredDirtyCount = keep;
+            extractDeferredDirty(tracker, level, levelRenderState.sectionUpdateRenderStates);
             return true;
         }
+        extractAllDirty(tracker, level, levelRenderer, levelRenderState.sectionUpdateRenderStates);
+        lastDirtyTracker = tracker;
+        lastDirtyEpoch = de;
+        lastDirtyVisEpoch = ve;
+        return true;
+    }
 
+    private static void extractDeferredDirty(
+        SectionUpdateTracker tracker, ClientLevel level, List<SectionUpdateRenderState> out
+    ) {
+        statDirtyScansDeferredOnly++;
+        int defCount = deferredDirtyCount;
+        RenderRegionCache cache = null;
+        int keep = 0;
+        for (int i = 0; i < defCount; i++) {
+            SectionRenderDispatcher.RenderSection sec = deferredDirty[i];
+            long node = sec.getSectionNode();
+            SectionUpdateTracker.SectionDirtyState ds = tracker.getDirtyState(node);
+            if (ds == null || !ds.isDirty()) {
+                continue;
+            }
+            if (sec.sectionMesh.get() == CompiledSectionMesh.UNCOMPILED
+                && !tracker.hasAllNeighbors(level, node)) {
+                deferredDirty[keep++] = sec;
+                continue;
+            }
+            if (cache == null) {
+                cache = new RenderRegionCache();
+            }
+            out.add(new SectionUpdateRenderState(node, ds.isDirtyFromPlayer(), cache.createRegion(level, node)));
+            ds.setNotDirty();
+        }
+        if (keep < defCount) {
+            Arrays.fill(deferredDirty, keep, defCount, null);
+        }
+        deferredDirtyCount = keep;
+    }
+
+    private static void extractAllDirty(
+        SectionUpdateTracker tracker,
+        ClientLevel level,
+        LevelRenderer levelRenderer,
+        List<SectionUpdateRenderState> out
+    ) {
         statDirtyScansFull++;
         clearDeferredDirty();
         ObjectArrayList<SectionRenderDispatcher.RenderSection> vis = levelRenderer.visibleSections();
         int n = vis.size();
         Object[] elems = vis.elements();
         RenderRegionCache cache = null;
-        List<SectionUpdateRenderState> out = levelRenderState.sectionUpdateRenderStates;
         for (int i = 0; i < n; i++) {
             SectionRenderDispatcher.RenderSection sec = (SectionRenderDispatcher.RenderSection) elems[i];
             long node = sec.getSectionNode();
@@ -1972,10 +2213,6 @@ public final class RenderpearlTerrainAccel {
             out.add(new SectionUpdateRenderState(node, ds.isDirtyFromPlayer(), cache.createRegion(level, node)));
             ds.setNotDirty();
         }
-        lastDirtyTracker = tracker;
-        lastDirtyEpoch = de;
-        lastDirtyVisEpoch = ve;
-        return true;
     }
 
     private static void pushDeferredDirty(SectionRenderDispatcher.RenderSection sec) {
@@ -2007,13 +2244,50 @@ public final class RenderpearlTerrainAccel {
         return ImmutableMap.copyOf(map);
     }
 
-    /** Hook at the head of {@code SectionCompiler.compile}. */
-    public static void onSectionCompileStart(SectionPos sectionPos) {
+    /**
+     * Hook at the head of {@code SectionCompiler.compile}. Returns a thread-local 256-byte
+     * opaque-block counter table when {@code sw_occ} is active, or {@code null} otherwise.
+     */
+    public static byte[] onSectionCompileStart(SectionPos sectionPos) {
         if (!terrainRebuildEnabled && !terrainDrawEnabled && !TerrainShaderAccel.compactQuadActive) {
-            return;
+            return null;
         }
         CompileContext ctx = TL_COMPILE.get();
-        ctx.begin(sectionPos);
+        boolean trackOcc = terrainDrawEnabled && !DISABLE_SW_OCC;
+        ctx.begin(sectionPos, trackOcc);
+        return trackOcc ? ctx.occCounts : null;
+    }
+
+    /** Hook before {@code VisGraph.setOpaque} inside {@code SectionCompiler.compile}. */
+    public static void onSectionOpaqueBlock(BlockPos pos, byte[] occCounts, BlockState state) {
+        if (state != null && state.canOcclude() && state.isSolidRender()
+            && state.getRenderShape() == RenderShape.MODEL) {
+            int col = (((pos.getZ() & 15) >>> 2) << 2) | ((pos.getX() & 15) >>> 2);
+            occCounts[(col << 4) | (pos.getY() & 15)]++;
+        }
+    }
+
+    private static boolean isAllOpaqueSection(long sectionKey) {
+        if (!hasAnyAllOpaqueSection) {
+            return false;
+        }
+        synchronized (ALL_OPAQUE_LOCK) {
+            return ALL_OPAQUE_SECTIONS.contains(sectionKey);
+        }
+    }
+
+    private static void setAllOpaqueSection(long sectionKey, boolean allOpaque) {
+        if (!allOpaque && !hasAnyAllOpaqueSection) {
+            return;
+        }
+        synchronized (ALL_OPAQUE_LOCK) {
+            if (allOpaque) {
+                ALL_OPAQUE_SECTIONS.add(sectionKey);
+                hasAnyAllOpaqueSection = true;
+            } else if (ALL_OPAQUE_SECTIONS.remove(sectionKey)) {
+                hasAnyAllOpaqueSection = !ALL_OPAQUE_SECTIONS.isEmpty();
+            }
+        }
     }
 
     /** Hook before {@code FluidRenderer.tesselate} inside {@code SectionCompiler.compile}. */
@@ -2060,6 +2334,10 @@ public final class RenderpearlTerrainAccel {
         CompileContext ctx = TL_COMPILE.get();
         ctx.active = false;
         ctx.lastFluid = null;
+        if (ctx.occActive) {
+            boolean allOpaque = ctx.finalizeOccluder();
+            setAllOpaqueSection(ctx.sectionKey, allOpaque);
+        }
         ctx.finishedResults = results;
         STAT_SECTIONS_COMPILED.incrementAndGet();
     }
@@ -2250,27 +2528,14 @@ public final class RenderpearlTerrainAccel {
         PrimitiveTopology topology,
         ArrayList<BakedQuad> bakedQuads
     ) {
-        boolean compact = false;
-        BuilderState bs = null;
-        if (builder instanceof MetaHolder mh) {
-            bs = (BuilderState) mh.marrow$getMeta();
-            if (bs != null) {
-                compact = bs.compact;
-                mh.marrow$setMeta(null);
-            }
-        }
+        BuilderState bs = detachBuilderState(builder);
+        boolean compact = bs != null && bs.compact;
         boolean trackMeta = terrainRebuildEnabled || terrainDrawEnabled;
         if (!compact && !trackMeta && bs == null) {
             return;
         }
         CompileContext ctx = TL_COMPILE.get();
-        if (bs != null && bs.pooledSlot >= 0) {
-            if (bs.refMap != null) {
-                bs.refMap.clear();
-            }
-            bs.compact = false;
-            ctx.builderInUse[bs.pooledSlot] = false;
-        }
+        releaseBuilderState(ctx, bs);
         ctx.lastBuiltCompact = compact;
         ctx.hasLastBuiltCompact = true;
 
@@ -2287,188 +2552,198 @@ public final class RenderpearlTerrainAccel {
             return;
         }
         long base = MemoryUtil.memAddress(vb);
-
         boolean doBuckets = terrainRebuildEnabled && !DISABLE_FACE_BUCKETS
             && !layer.translucent() && ctx.active;
         boolean doMeta = trackMeta && ctx.active;
-
         if (!doMeta && !doBuckets) {
             if (compact) {
                 stuffCompactQuadIndices(base, faceCount);
             }
             return;
         }
-
-        // Classify each UNIQUE BakedQuad once (typically 10-100x fewer than faceCount).
-        ctx.ensureQuadCapacity(quadCount);
-        byte[] qBucket = ctx.qBucket;
-        float[] qPlane = ctx.qPlane;
-        float[] qMinX = ctx.qMinX;
-        float[] qMinY = ctx.qMinY;
-        float[] qMinZ = ctx.qMinZ;
-        float[] qMaxX = ctx.qMaxX;
-        float[] qMaxY = ctx.qMaxY;
-        float[] qMaxZ = ctx.qMaxZ;
-
-        for (int q = 0; q < quadCount; q++) {
-            BakedQuad quad = bakedQuads.get(q);
-            Vector3fc p0 = quad.position0();
-            Vector3fc p1 = quad.position1();
-            Vector3fc p2 = quad.position2();
-            Vector3fc p3 = quad.position3();
-            float x0 = p0.x(), y0 = p0.y(), z0 = p0.z();
-            float x1 = p1.x(), y1 = p1.y(), z1 = p1.z();
-            float x2 = p2.x(), y2 = p2.y(), z2 = p2.z();
-            float x3 = p3.x(), y3 = p3.y(), z3 = p3.z();
-
-            float mnX = Math.min(Math.min(x0, x1), Math.min(x2, x3));
-            float mxX = Math.max(Math.max(x0, x1), Math.max(x2, x3));
-            float mnY = Math.min(Math.min(y0, y1), Math.min(y2, y3));
-            float mxY = Math.max(Math.max(y0, y1), Math.max(y2, y3));
-            float mnZ = Math.min(Math.min(z0, z1), Math.min(z2, z3));
-            float mxZ = Math.max(Math.max(z0, z1), Math.max(z2, z3));
-            qMinX[q] = mnX;
-            qMaxX[q] = mxX;
-            qMinY[q] = mnY;
-            qMaxY[q] = mxY;
-            qMinZ[q] = mnZ;
-            qMaxZ[q] = mxZ;
-
-            if (doBuckets) {
-                int b = classifyQuad(x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3,
-                    mnX, mxX, mnY, mxY, mnZ, mxZ);
-                qBucket[q] = (byte) b;
-                qPlane[q] = switch (b) {
-                    case BUCKET_NEG_X -> mxX;
-                    case BUCKET_POS_X -> mnX;
-                    case BUCKET_NEG_Y -> mxY;
-                    case BUCKET_POS_Y -> mnY;
-                    case BUCKET_NEG_Z -> mxZ;
-                    case BUCKET_POS_Z -> mnZ;
-                    default -> 0.0f;
-                };
-            }
-
-            BakedQuad.MaterialInfo mi = quad.materialInfo();
-            if (mi != null) {
-                TextureAtlasSprite sprite = mi.sprite();
-                if (sprite != null) {
-                    SpriteContents contents = sprite.contents();
-                    if (contents != null && contents.isAnimated()) {
-                        ctx.animatedSprites.add(contents);
-                    }
-                }
-            }
-        }
-
-        float sMinX = ctx.minX;
-        float sMinY = ctx.minY;
-        float sMinZ = ctx.minZ;
-        float sMaxX = ctx.maxX;
-        float sMaxY = ctx.maxY;
-        float sMaxZ = ctx.maxZ;
-
+        classifyUniqueQuads(ctx, bakedQuads, quadCount, doBuckets);
         if (!doBuckets) {
-            for (int f = 0; f < faceCount; f++) {
-                long fp = base + ((long) f << 5);
-                int posPacked = MemoryUtil.memGetInt(fp);
-                int bqIdx = MemoryUtil.memGetInt(fp + 20L);
-                if (compact) {
-                    int s = (bqIdx >= 0 && bqIdx < 0xFFFF) ? bqIdx : 0xFFFF;
-                    MemoryUtil.memPutByte(fp + 3L, (byte) s);
-                    MemoryUtil.memPutByte(fp + 4L, (byte) (s >>> 8));
-                }
-                float ox = ((posPacked & 0xFF) - 7) * INV_15;
-                float oy = (((posPacked >>> 8) & 0xFF) - 7) * INV_15;
-                float oz = (((posPacked >>> 16) & 0xFF) - 7) * INV_15;
-                float t;
-                if ((t = ox + qMinX[bqIdx]) < sMinX) sMinX = t;
-                if ((t = ox + qMaxX[bqIdx]) > sMaxX) sMaxX = t;
-                if ((t = oy + qMinY[bqIdx]) < sMinY) sMinY = t;
-                if ((t = oy + qMaxY[bqIdx]) > sMaxY) sMaxY = t;
-                if ((t = oz + qMinZ[bqIdx]) < sMinZ) sMinZ = t;
-                if ((t = oz + qMaxZ[bqIdx]) > sMaxZ) sMaxZ = t;
-            }
-            ctx.minX = sMinX;
-            ctx.minY = sMinY;
-            ctx.minZ = sMinZ;
-            ctx.maxX = sMaxX;
-            ctx.maxY = sMaxY;
-            ctx.maxZ = sMaxZ;
-            ctx.hasBounds = true;
+            scanFacesBoundsOnly(ctx, base, faceCount, compact);
             return;
         }
+        scanFacesAndBucket(ctx, base, faceCount, compact);
+        BucketData bd = partitionFacesIntoBuckets(ctx, base, faceCount);
+        int ord = layer.ordinal();
+        if (ord >= 0 && ord < LAYER_COUNT) {
+            ctx.layerBuckets[ord] = bd;
+        }
+        STAT_LAYERS_BUCKETED.incrementAndGet();
+    }
 
-        ctx.ensureFaceCapacity(faceCount);
-        byte[] fBucket = ctx.fBucket;
-        int[] counts = ctx.counts;
-        Arrays.fill(counts, 0);
-        float maxNegX = Float.NEGATIVE_INFINITY;
-        float minPosX = Float.POSITIVE_INFINITY;
-        float maxNegY = Float.NEGATIVE_INFINITY;
-        float minPosY = Float.POSITIVE_INFINITY;
-        float maxNegZ = Float.NEGATIVE_INFINITY;
-        float minPosZ = Float.POSITIVE_INFINITY;
+    private static BuilderState detachBuilderState(SectionBufferBuilder builder) {
+        if (builder instanceof MetaHolder mh) {
+            BuilderState bs = (BuilderState) mh.marrow$getMeta();
+            if (bs != null) {
+                mh.marrow$setMeta(null);
+                return bs;
+            }
+        }
+        return null;
+    }
 
+    private static void releaseBuilderState(CompileContext ctx, BuilderState bs) {
+        if (bs != null && bs.pooledSlot >= 0) {
+            if (bs.refMap != null) {
+                bs.refMap.clear();
+            }
+            bs.compact = false;
+            ctx.builderInUse[bs.pooledSlot] = false;
+        }
+    }
+
+    private static void classifyUniqueQuads(
+        CompileContext ctx, ArrayList<BakedQuad> bakedQuads, int quadCount, boolean doBuckets
+    ) {
+        ctx.ensureQuadCapacity(quadCount);
+        for (int q = 0; q < quadCount; q++) {
+            BakedQuad quad = bakedQuads.get(q);
+            classifyOneQuad(ctx, q, quad, doBuckets);
+            recordQuadSprite(ctx, quad);
+        }
+    }
+
+    private static void classifyOneQuad(CompileContext ctx, int q, BakedQuad quad, boolean doBuckets) {
+        Vector3fc p0 = quad.position0();
+        Vector3fc p1 = quad.position1();
+        Vector3fc p2 = quad.position2();
+        Vector3fc p3 = quad.position3();
+        float x0 = p0.x(), y0 = p0.y(), z0 = p0.z();
+        float x1 = p1.x(), y1 = p1.y(), z1 = p1.z();
+        float x2 = p2.x(), y2 = p2.y(), z2 = p2.z();
+        float x3 = p3.x(), y3 = p3.y(), z3 = p3.z();
+        float mnX = Math.min(Math.min(x0, x1), Math.min(x2, x3));
+        float mxX = Math.max(Math.max(x0, x1), Math.max(x2, x3));
+        float mnY = Math.min(Math.min(y0, y1), Math.min(y2, y3));
+        float mxY = Math.max(Math.max(y0, y1), Math.max(y2, y3));
+        float mnZ = Math.min(Math.min(z0, z1), Math.min(z2, z3));
+        float mxZ = Math.max(Math.max(z0, z1), Math.max(z2, z3));
+        ctx.qMinX[q] = mnX;
+        ctx.qMaxX[q] = mxX;
+        ctx.qMinY[q] = mnY;
+        ctx.qMaxY[q] = mxY;
+        ctx.qMinZ[q] = mnZ;
+        ctx.qMaxZ[q] = mxZ;
+        if (doBuckets) {
+            int b = classifyQuad(x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3,
+                mnX, mxX, mnY, mxY, mnZ, mxZ);
+            ctx.qBucket[q] = (byte) b;
+            ctx.qPlane[q] = selectQuadPlane(b, mnX, mxX, mnY, mxY, mnZ, mxZ);
+        }
+    }
+
+    private static float selectQuadPlane(
+        int b, float mnX, float mxX, float mnY, float mxY, float mnZ, float mxZ
+    ) {
+        return switch (b) {
+            case BUCKET_NEG_X -> mxX;
+            case BUCKET_POS_X -> mnX;
+            case BUCKET_NEG_Y -> mxY;
+            case BUCKET_POS_Y -> mnY;
+            case BUCKET_NEG_Z -> mxZ;
+            case BUCKET_POS_Z -> mnZ;
+            default -> 0.0f;
+        };
+    }
+
+    private static void recordQuadSprite(CompileContext ctx, BakedQuad quad) {
+        BakedQuad.MaterialInfo mi = quad.materialInfo();
+        if (mi != null) {
+            TextureAtlasSprite sprite = mi.sprite();
+            if (sprite != null) {
+                SpriteContents contents = sprite.contents();
+                if (contents != null && contents.isAnimated()) {
+                    ctx.animatedSprites.add(contents);
+                }
+            }
+        }
+    }
+
+    private static void scanFacesBoundsOnly(
+        CompileContext ctx, long base, int faceCount, boolean compact
+    ) {
+        float[] qMinX = ctx.qMinX, qMaxX = ctx.qMaxX;
+        float[] qMinY = ctx.qMinY, qMaxY = ctx.qMaxY;
+        float[] qMinZ = ctx.qMinZ, qMaxZ = ctx.qMaxZ;
+        float sMinX = ctx.minX, sMinY = ctx.minY, sMinZ = ctx.minZ;
+        float sMaxX = ctx.maxX, sMaxY = ctx.maxY, sMaxZ = ctx.maxZ;
         for (int f = 0; f < faceCount; f++) {
             long fp = base + ((long) f << 5);
             int posPacked = MemoryUtil.memGetInt(fp);
             int bqIdx = MemoryUtil.memGetInt(fp + 20L);
             if (compact) {
-                int s = (bqIdx >= 0 && bqIdx < 0xFFFF) ? bqIdx : 0xFFFF;
-                MemoryUtil.memPutByte(fp + 3L, (byte) s);
-                MemoryUtil.memPutByte(fp + 4L, (byte) (s >>> 8));
+                stuffOneCompactIndex(fp, bqIdx);
             }
             float ox = ((posPacked & 0xFF) - 7) * INV_15;
             float oy = (((posPacked >>> 8) & 0xFF) - 7) * INV_15;
             float oz = (((posPacked >>> 16) & 0xFF) - 7) * INV_15;
-            float t;
-            if ((t = ox + qMinX[bqIdx]) < sMinX) sMinX = t;
-            if ((t = ox + qMaxX[bqIdx]) > sMaxX) sMaxX = t;
-            if ((t = oy + qMinY[bqIdx]) < sMinY) sMinY = t;
-            if ((t = oy + qMaxY[bqIdx]) > sMaxY) sMaxY = t;
-            if ((t = oz + qMinZ[bqIdx]) < sMinZ) sMinZ = t;
-            if ((t = oz + qMaxZ[bqIdx]) > sMaxZ) sMaxZ = t;
+            sMinX = Math.min(sMinX, ox + qMinX[bqIdx]);
+            sMaxX = Math.max(sMaxX, ox + qMaxX[bqIdx]);
+            sMinY = Math.min(sMinY, oy + qMinY[bqIdx]);
+            sMaxY = Math.max(sMaxY, oy + qMaxY[bqIdx]);
+            sMinZ = Math.min(sMinZ, oz + qMinZ[bqIdx]);
+            sMaxZ = Math.max(sMaxZ, oz + qMaxZ[bqIdx]);
+        }
+        ctx.storeBounds(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ);
+    }
 
+    private static void scanFacesAndBucket(
+        CompileContext ctx, long base, int faceCount, boolean compact
+    ) {
+        ctx.ensureFaceCapacity(faceCount);
+        byte[] qBucket = ctx.qBucket;
+        float[] qPlane = ctx.qPlane;
+        byte[] fBucket = ctx.fBucket;
+        int[] counts = ctx.counts;
+        float[] ext = ctx.planeExt;
+        Arrays.fill(counts, 0);
+        ext[0] = Float.NEGATIVE_INFINITY; ext[1] = Float.POSITIVE_INFINITY;
+        ext[2] = Float.NEGATIVE_INFINITY; ext[3] = Float.POSITIVE_INFINITY;
+        ext[4] = Float.NEGATIVE_INFINITY; ext[5] = Float.POSITIVE_INFINITY;
+        float sMinX = ctx.minX, sMinY = ctx.minY, sMinZ = ctx.minZ;
+        float sMaxX = ctx.maxX, sMaxY = ctx.maxY, sMaxZ = ctx.maxZ;
+        for (int f = 0; f < faceCount; f++) {
+            long fp = base + ((long) f << 5);
+            int posPacked = MemoryUtil.memGetInt(fp);
+            int bqIdx = MemoryUtil.memGetInt(fp + 20L);
+            if (compact) {
+                stuffOneCompactIndex(fp, bqIdx);
+            }
+            float ox = ((posPacked & 0xFF) - 7) * INV_15;
+            float oy = (((posPacked >>> 8) & 0xFF) - 7) * INV_15;
+            float oz = (((posPacked >>> 16) & 0xFF) - 7) * INV_15;
+            sMinX = Math.min(sMinX, ox + ctx.qMinX[bqIdx]);
+            sMaxX = Math.max(sMaxX, ox + ctx.qMaxX[bqIdx]);
+            sMinY = Math.min(sMinY, oy + ctx.qMinY[bqIdx]);
+            sMaxY = Math.max(sMaxY, oy + ctx.qMaxY[bqIdx]);
+            sMinZ = Math.min(sMinZ, oz + ctx.qMinZ[bqIdx]);
+            sMaxZ = Math.max(sMaxZ, oz + ctx.qMaxZ[bqIdx]);
             int b = qBucket[bqIdx];
             fBucket[f] = (byte) b;
             counts[b]++;
-            switch (b) {
-                case BUCKET_NEG_X -> {
-                    float p = ox + qPlane[bqIdx];
-                    if (p > maxNegX) maxNegX = p;
-                }
-                case BUCKET_POS_X -> {
-                    float p = ox + qPlane[bqIdx];
-                    if (p < minPosX) minPosX = p;
-                }
-                case BUCKET_NEG_Y -> {
-                    float p = oy + qPlane[bqIdx];
-                    if (p > maxNegY) maxNegY = p;
-                }
-                case BUCKET_POS_Y -> {
-                    float p = oy + qPlane[bqIdx];
-                    if (p < minPosY) minPosY = p;
-                }
-                case BUCKET_NEG_Z -> {
-                    float p = oz + qPlane[bqIdx];
-                    if (p > maxNegZ) maxNegZ = p;
-                }
-                case BUCKET_POS_Z -> {
-                    float p = oz + qPlane[bqIdx];
-                    if (p < minPosZ) minPosZ = p;
-                }
-                default -> {}
-            }
+            updateBucketPlane(ext, b, ox, oy, oz, qPlane[bqIdx]);
         }
-        ctx.minX = sMinX;
-        ctx.minY = sMinY;
-        ctx.minZ = sMinZ;
-        ctx.maxX = sMaxX;
-        ctx.maxY = sMaxY;
-        ctx.maxZ = sMaxZ;
-        ctx.hasBounds = true;
+        ctx.storeBounds(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ);
+    }
 
+    private static void updateBucketPlane(float[] ext, int b, float ox, float oy, float oz, float qp) {
+        switch (b) {
+            case BUCKET_NEG_X -> ext[0] = Math.max(ext[0], ox + qp);
+            case BUCKET_POS_X -> ext[1] = Math.min(ext[1], ox + qp);
+            case BUCKET_NEG_Y -> ext[2] = Math.max(ext[2], oy + qp);
+            case BUCKET_POS_Y -> ext[3] = Math.min(ext[3], oy + qp);
+            case BUCKET_NEG_Z -> ext[4] = Math.max(ext[4], oz + qp);
+            case BUCKET_POS_Z -> ext[5] = Math.min(ext[5], oz + qp);
+            default -> {}
+        }
+    }
+
+    private static BucketData partitionFacesIntoBuckets(CompileContext ctx, long base, int faceCount) {
+        int[] counts = ctx.counts;
         int[] physStart = new int[BUCKET_COUNT];
         int[] physCount = new int[BUCKET_COUNT];
         int[] cursor = ctx.cursor;
@@ -2485,32 +2760,38 @@ public final class RenderpearlTerrainAccel {
             }
             offset += c;
         }
-
         if (nonEmptyBuckets > 1) {
-            int totalBytes = faceCount << 5;
-            long scratch = ctx.ensureScratchBytes(totalBytes);
-            for (int f = 0; f < faceCount; f++) {
-                int dstFace = cursor[fBucket[f]]++;
-                long sp = base + ((long) f << 5);
-                long dp = scratch + ((long) dstFace << 5);
-                MemoryUtil.memPutLong(dp, MemoryUtil.memGetLong(sp));
-                MemoryUtil.memPutLong(dp + 8L, MemoryUtil.memGetLong(sp + 8L));
-                MemoryUtil.memPutLong(dp + 16L, MemoryUtil.memGetLong(sp + 16L));
-                MemoryUtil.memPutLong(dp + 24L, MemoryUtil.memGetLong(sp + 24L));
-            }
-            MemoryUtil.memCopy(scratch, base, totalBytes);
+            scatterFaces(ctx, base, faceCount);
         }
-
-        BucketData bd = new BucketData(
+        float[] ext = ctx.planeExt;
+        return new BucketData(
             physStart, physCount,
             counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6],
-            maxNegX, minPosX, maxNegY, minPosY, maxNegZ, minPosZ
+            ext[0], ext[1], ext[2], ext[3], ext[4], ext[5]
         );
-        int ord = layer.ordinal();
-        if (ord >= 0 && ord < LAYER_COUNT) {
-            ctx.layerBuckets[ord] = bd;
+    }
+
+    private static void scatterFaces(CompileContext ctx, long base, int faceCount) {
+        int totalBytes = faceCount << 5;
+        long scratch = ctx.ensureScratchBytes(totalBytes);
+        byte[] fBucket = ctx.fBucket;
+        int[] cursor = ctx.cursor;
+        for (int f = 0; f < faceCount; f++) {
+            int dstFace = cursor[fBucket[f]]++;
+            long sp = base + ((long) f << 5);
+            long dp = scratch + ((long) dstFace << 5);
+            MemoryUtil.memPutLong(dp, MemoryUtil.memGetLong(sp));
+            MemoryUtil.memPutLong(dp + 8L, MemoryUtil.memGetLong(sp + 8L));
+            MemoryUtil.memPutLong(dp + 16L, MemoryUtil.memGetLong(sp + 16L));
+            MemoryUtil.memPutLong(dp + 24L, MemoryUtil.memGetLong(sp + 24L));
         }
-        STAT_LAYERS_BUCKETED.incrementAndGet();
+        MemoryUtil.memCopy(scratch, base, totalBytes);
+    }
+
+    private static void stuffOneCompactIndex(long fp, int bqIdx) {
+        int s = (bqIdx >= 0 && bqIdx < 0xFFFF) ? bqIdx : 0xFFFF;
+        MemoryUtil.memPutByte(fp + 3L, (byte) s);
+        MemoryUtil.memPutByte(fp + 4L, (byte) (s >>> 8));
     }
 
     private static void stuffCompactQuadIndices(long base, int faceCount) {
@@ -2707,7 +2988,25 @@ public final class RenderpearlTerrainAccel {
         LayerMeta cutout;
         LayerMeta translucent;
         float minX, minY, minZ, maxX, maxY, maxZ;
+        short occMask;
+        boolean occTouchesBottom;
+        long occLo;
+        long occHi;
         SpriteContents[] animatedSprites;
+
+        boolean isAllOpaque() {
+            return occMask == (short) 0xFFFF
+                && occLo == TerrainSwOccluder.ALL_OPAQUE_PACKED
+                && occHi == TerrainSwOccluder.ALL_OPAQUE_PACKED;
+        }
+
+        int totalFaces() {
+            int n = 0;
+            if (solid != null && solid.ready) n += solid.faceCount;
+            if (cutout != null && cutout.ready) n += cutout.faceCount;
+            if (translucent != null && translucent.ready) n += translucent.faceCount;
+            return n;
+        }
 
         LayerMeta getLayer(int ord) {
             return switch (ord) {
@@ -2747,6 +3046,8 @@ public final class RenderpearlTerrainAccel {
                 translucent.vertexBuffer = null;
                 translucent.indexBuffer = null;
             }
+            occMask = 0;
+            occTouchesBottom = false;
             animatedSprites = null;
         }
     }
@@ -2764,6 +3065,13 @@ public final class RenderpearlTerrainAccel {
     private static final class CompileContext {
         boolean active;
         int originX, originY, originZ;
+        long sectionKey;
+        boolean occActive;
+        short occMask;
+        boolean occTouchesBottom;
+        long occLo;
+        long occHi;
+        final byte[] occCounts = new byte[256];
         Fluid lastFluid;
         boolean hasBounds;
         float minX, minY, minZ, maxX, maxY, maxZ;
@@ -2790,13 +3098,19 @@ public final class RenderpearlTerrainAccel {
         byte[] fBucket = new byte[1024];
         final int[] counts = new int[BUCKET_COUNT];
         final int[] cursor = new int[BUCKET_COUNT];
+        final float[] planeExt = new float[6];
         ByteBuffer scratchBuf;
 
-        void begin(SectionPos pos) {
+        void begin(SectionPos pos, boolean trackOcc) {
             active = true;
+            sectionKey = pos.asLong();
             originX = pos.minBlockX();
             originY = pos.minBlockY();
             originZ = pos.minBlockZ();
+            occActive = trackOcc;
+            if (trackOcc) {
+                Arrays.fill(occCounts, (byte) 0);
+            }
             lastFluid = null;
             finishedResults = null;
             hasLastBuiltCompact = false;
@@ -2822,7 +3136,56 @@ public final class RenderpearlTerrainAccel {
             layerBuckets[0] = null;
             layerBuckets[1] = null;
             layerBuckets[2] = null;
+            occMask = 0;
+            occTouchesBottom = false;
+            occLo = 0L;
+            occHi = 0L;
             animatedSprites.clear();
+        }
+
+        void storeBounds(float mnX, float mnY, float mnZ, float mxX, float mxY, float mxZ) {
+            minX = mnX; minY = mnY; minZ = mnZ;
+            maxX = mxX; maxY = mxY; maxZ = mxZ;
+            hasBounds = true;
+        }
+
+        /** Packs the longest (tie-break highest) all-opaque Y run of each 4x4 column. */
+        boolean finalizeOccluder() {
+            occActive = false;
+            int mask = 0;
+            long lo = 0L;
+            long hi = 0L;
+            boolean touchesBot = false;
+            for (int col = 0; col < 16; col++) {
+                int base = col << 4;
+                int bestY0 = 0, bestLen = 0, runY0 = 0, runLen = 0;
+                for (int y = 0; y < 16; y++) {
+                    if (occCounts[base + y] == 16) {
+                        if (runLen == 0) runY0 = y;
+                        runLen++;
+                        if (runLen >= bestLen) {
+                            bestLen = runLen;
+                            bestY0 = runY0;
+                        }
+                    } else {
+                        runLen = 0;
+                    }
+                }
+                if (bestLen > 0) {
+                    mask |= (1 << col);
+                    if (bestY0 == 0) touchesBot = true;
+                    long packed = ((bestY0 + bestLen - 1) << 4) | bestY0;
+                    if (col < 8) lo |= packed << (col << 3);
+                    else hi |= packed << ((col - 8) << 3);
+                }
+            }
+            occMask = (short) mask;
+            occLo = lo;
+            occHi = hi;
+            occTouchesBottom = touchesBot;
+            return mask == 0xFFFF
+                && lo == TerrainSwOccluder.ALL_OPAQUE_PACKED
+                && hi == TerrainSwOccluder.ALL_OPAQUE_PACKED;
         }
 
         void ensureQuadCapacity(int n) {
@@ -3099,6 +3462,29 @@ public final class RenderpearlTerrainAccel {
         final Matrix4f scratchProj = new Matrix4f();
         final Matrix4f scratchMvp = new Matrix4f();
         final float[] frustumPlanes = new float[24];
+        final TerrainSwOccluder swOcc = new TerrainSwOccluder();
+        int[] emptyOccXyz = new int[64 * 3];
+        int emptyOccCount;
+
+        // Current-frame scratch parameters and per-rebuild accumulators (zero allocation).
+        SectionRenderDispatcher curDispatcher;
+        Matrix4fc curUboMat;
+        boolean curSortTranslucent;
+        int curTexW, curTexH;
+        double curCamX, curCamY, curCamZ;
+        long curNowMs, curFadeDurationMs;
+        boolean curUseFrustum, curUseSwOcc, curZZeroToOne, curUseFogCull, curCloudsActive;
+        float curBucketEps, curFogRdEnd, curFogEnvEnd, curFogRdEndSq, curFogEnvEndSq;
+        float curCloudHeight, curCloudCullDist;
+        final double[] curValidMin = new double[3];
+        final double[] curValidMax = new double[3];
+        double curMinCullSlack;
+        long curVisEpoch, curMeshEpoch, curDirtyEpoch;
+        boolean curAnyFading, curAnyUncompiled, curHasKeepMask, curUsedBelowExtend, curHadFadingOccluder;
+        int curCandCount, curTransCount, curMaxIndices, curTotalGroups;
+        int curVisited, curNonEmpty, curFrustumCulled, curFogCulled, curOccCulled, curOccBoxes;
+        int curHookCulled, curSectionsDrawn;
+        long curQuadsTotal, curQuadsDrawn, curQuadsCulled, curOccQuads, curQuadsUnassigned, curQuadsUnbucketed;
 
         // Candidate section scratch arrays (reused across rebuilds).
         MeshMeta[] candMeta = new MeshMeta[1024];
@@ -3139,11 +3525,15 @@ public final class RenderpearlTerrainAccel {
         SectionRenderDispatcher cachedDispatcher;
         long cachedVisEpoch;
         long cachedMeshEpoch;
+        long cachedDirtyEpoch;
+        boolean cachedUsedBelowExtend;
+        boolean cachedHadFadingOccluder;
         boolean cachedSortTranslucent;
         long cachedFadeDurationMs;
         long cachedFadeNowMs;
         boolean cachedAnyFading;
         boolean cachedUseFrustum;
+        boolean cachedUseSwOcc;
         boolean cachedZZeroToOne;
         boolean cachedUseFogCull;
         float cachedFogRdEnd;
@@ -3185,6 +3575,60 @@ public final class RenderpearlTerrainAccel {
             double dy = y - cachedCamY;
             double dz = z - cachedCamZ;
             return (dx * dx + dy * dy + dz * dz) < cachedCullSlackSq;
+        }
+
+        void beginRebuild() {
+            resetGroups();
+            clearFading();
+            infoCount = 0;
+            emptyOccCount = 0;
+            animScratch.clear();
+            curValidMin[0] = Double.NEGATIVE_INFINITY;
+            curValidMin[1] = Double.NEGATIVE_INFINITY;
+            curValidMin[2] = Double.NEGATIVE_INFINITY;
+            curValidMax[0] = Double.POSITIVE_INFINITY;
+            curValidMax[1] = Double.POSITIVE_INFINITY;
+            curValidMax[2] = Double.POSITIVE_INFINITY;
+            curMinCullSlack = Double.POSITIVE_INFINITY;
+            curVisEpoch = visibleSectionsEpoch;
+            curMeshEpoch = meshUploadEpoch;
+            curDirtyEpoch = dirtyMutationEpoch;
+            curAnyFading = false;
+            curAnyUncompiled = false;
+            curHasKeepMask = false;
+            curUsedBelowExtend = false;
+            curHadFadingOccluder = false;
+            curCandCount = 0;
+            curTransCount = 0;
+            curMaxIndices = 0;
+            curTotalGroups = 0;
+            curVisited = 0;
+            curNonEmpty = 0;
+            curFrustumCulled = 0;
+            curFogCulled = 0;
+            curOccCulled = 0;
+            curOccBoxes = 0;
+            curHookCulled = 0;
+            curSectionsDrawn = 0;
+            curQuadsTotal = 0L;
+            curQuadsDrawn = 0L;
+            curQuadsCulled = 0L;
+            curOccQuads = 0L;
+            curQuadsUnassigned = 0L;
+            curQuadsUnbucketed = 0L;
+            curFogRdEndSq = Float.isInfinite(curFogRdEnd) ? Float.POSITIVE_INFINITY : curFogRdEnd * curFogRdEnd;
+            curFogEnvEndSq = Float.isInfinite(curFogEnvEnd) ? Float.POSITIVE_INFINITY : curFogEnvEnd * curFogEnvEnd;
+        }
+
+        void pushEmptyOccluder(int ox, int oy, int oz) {
+            int p = emptyOccCount * 3;
+            if (p + 3 > emptyOccXyz.length) {
+                emptyOccXyz = Arrays.copyOf(emptyOccXyz, emptyOccXyz.length << 1);
+            }
+            emptyOccXyz[p] = ox;
+            emptyOccXyz[p + 1] = oy;
+            emptyOccXyz[p + 2] = oz;
+            emptyOccCount++;
         }
 
         void ensureCandidateCapacity(int n) {
@@ -3281,48 +3725,57 @@ public final class RenderpearlTerrainAccel {
             try (GpuBufferSlice.MappedView mv = buf.map(0L, totalBytes, false, true)) {
                 ByteBuffer data = mv.data();
                 if (data.isDirect()) {
-                    MemorySegment dst = MemorySegment.ofBuffer(data);
-                    if (infoBytes > 0) {
-                        MemorySegment.copy(infoInts, 0, dst, ValueLayout.JAVA_INT_UNALIGNED, 0L, infoCount * 6);
-                    }
-                    if (cmdBytes > 0) {
-                        long off = indirectBaseOffset;
-                        for (int ord = 0; ord < LAYER_COUNT; ord++) {
-                            int gc = groupCounts[ord];
-                            GroupBuilder[] gs = groups[ord];
-                            for (int g = 0; g < gc; g++) {
-                                GroupBuilder gb = gs[g];
-                                int ints = gb.cmdCount * INDIRECT_CMD_INTS;
-                                if (ints > 0) {
-                                    MemorySegment.copy(gb.cmds, 0, dst, ValueLayout.JAVA_INT_UNALIGNED, off, ints);
-                                    off += (long) ints << 2;
-                                }
-                            }
-                        }
-                    }
+                    copyDrawDataDirect(data, infoBytes, indirectBaseOffset, cmdBytes);
                 } else {
-                    data.order(ByteOrder.LITTLE_ENDIAN);
-                    int infoIntsLen = infoCount * 6;
-                    for (int i = 0; i < infoIntsLen; i++) {
-                        data.putInt(i << 2, infoInts[i]);
-                    }
-                    int pos = indirectBaseOffset;
-                    for (int ord = 0; ord < LAYER_COUNT; ord++) {
-                        int gc = groupCounts[ord];
-                        GroupBuilder[] gs = groups[ord];
-                        for (int g = 0; g < gc; g++) {
-                            GroupBuilder gb = gs[g];
-                            int ints = gb.cmdCount * INDIRECT_CMD_INTS;
-                            int[] src = gb.cmds;
-                            for (int i = 0; i < ints; i++) {
-                                data.putInt(pos, src[i]);
-                                pos += 4;
-                            }
-                        }
-                    }
+                    copyDrawDataHeap(data, indirectBaseOffset);
                 }
             }
             return buf;
+        }
+
+        private void copyDrawDataDirect(ByteBuffer data, int infoBytes, int indirectBaseOffset, int cmdBytes) {
+            MemorySegment dst = MemorySegment.ofBuffer(data);
+            if (infoBytes > 0) {
+                MemorySegment.copy(infoInts, 0, dst, ValueLayout.JAVA_INT_UNALIGNED, 0L, infoCount * 6);
+            }
+            if (cmdBytes <= 0) {
+                return;
+            }
+            long off = indirectBaseOffset;
+            for (int ord = 0; ord < LAYER_COUNT; ord++) {
+                int gc = groupCounts[ord];
+                GroupBuilder[] gs = groups[ord];
+                for (int g = 0; g < gc; g++) {
+                    GroupBuilder gb = gs[g];
+                    int ints = gb.cmdCount * INDIRECT_CMD_INTS;
+                    if (ints > 0) {
+                        MemorySegment.copy(gb.cmds, 0, dst, ValueLayout.JAVA_INT_UNALIGNED, off, ints);
+                        off += (long) ints << 2;
+                    }
+                }
+            }
+        }
+
+        private void copyDrawDataHeap(ByteBuffer data, int indirectBaseOffset) {
+            data.order(ByteOrder.LITTLE_ENDIAN);
+            int infoIntsLen = infoCount * 6;
+            for (int i = 0; i < infoIntsLen; i++) {
+                data.putInt(i << 2, infoInts[i]);
+            }
+            int pos = indirectBaseOffset;
+            for (int ord = 0; ord < LAYER_COUNT; ord++) {
+                int gc = groupCounts[ord];
+                GroupBuilder[] gs = groups[ord];
+                for (int g = 0; g < gc; g++) {
+                    GroupBuilder gb = gs[g];
+                    int ints = gb.cmdCount * INDIRECT_CMD_INTS;
+                    int[] src = gb.cmds;
+                    for (int i = 0; i < ints; i++) {
+                        data.putInt(pos, src[i]);
+                        pos += 4;
+                    }
+                }
+            }
         }
 
         GpuBufferSlice writeTerrainUbo(Matrix4fc mvMat, int texW, int texH) {
@@ -3333,22 +3786,7 @@ public final class RenderpearlTerrainAccel {
                 ByteBuffer data = mv.data();
                 if (data.isDirect()) {
                     long a = MemoryUtil.memAddress(data);
-                    MemoryUtil.memPutFloat(a, mvMat.m00());
-                    MemoryUtil.memPutFloat(a + 4L, mvMat.m01());
-                    MemoryUtil.memPutFloat(a + 8L, mvMat.m02());
-                    MemoryUtil.memPutFloat(a + 12L, mvMat.m03());
-                    MemoryUtil.memPutFloat(a + 16L, mvMat.m10());
-                    MemoryUtil.memPutFloat(a + 20L, mvMat.m11());
-                    MemoryUtil.memPutFloat(a + 24L, mvMat.m12());
-                    MemoryUtil.memPutFloat(a + 28L, mvMat.m13());
-                    MemoryUtil.memPutFloat(a + 32L, mvMat.m20());
-                    MemoryUtil.memPutFloat(a + 36L, mvMat.m21());
-                    MemoryUtil.memPutFloat(a + 40L, mvMat.m22());
-                    MemoryUtil.memPutFloat(a + 44L, mvMat.m23());
-                    MemoryUtil.memPutFloat(a + 48L, mvMat.m30());
-                    MemoryUtil.memPutFloat(a + 52L, mvMat.m31());
-                    MemoryUtil.memPutFloat(a + 56L, mvMat.m32());
-                    MemoryUtil.memPutFloat(a + 60L, mvMat.m33());
+                    putMatrixDirect(a, mvMat);
                     MemoryUtil.memPutInt(a + 64L, texW);
                     MemoryUtil.memPutInt(a + 68L, texH);
                 } else {
@@ -3361,6 +3799,25 @@ public final class RenderpearlTerrainAccel {
             GpuBufferSlice slice = buf.slice(0L, blockSize);
             cachedUboSlice = slice;
             return slice;
+        }
+
+        private static void putMatrixDirect(long a, Matrix4fc m) {
+            MemoryUtil.memPutFloat(a, m.m00());
+            MemoryUtil.memPutFloat(a + 4L, m.m01());
+            MemoryUtil.memPutFloat(a + 8L, m.m02());
+            MemoryUtil.memPutFloat(a + 12L, m.m03());
+            MemoryUtil.memPutFloat(a + 16L, m.m10());
+            MemoryUtil.memPutFloat(a + 20L, m.m11());
+            MemoryUtil.memPutFloat(a + 24L, m.m12());
+            MemoryUtil.memPutFloat(a + 28L, m.m13());
+            MemoryUtil.memPutFloat(a + 32L, m.m20());
+            MemoryUtil.memPutFloat(a + 36L, m.m21());
+            MemoryUtil.memPutFloat(a + 40L, m.m22());
+            MemoryUtil.memPutFloat(a + 44L, m.m23());
+            MemoryUtil.memPutFloat(a + 48L, m.m30());
+            MemoryUtil.memPutFloat(a + 52L, m.m31());
+            MemoryUtil.memPutFloat(a + 56L, m.m32());
+            MemoryUtil.memPutFloat(a + 60L, m.m33());
         }
 
         void reapRetired() {
@@ -3404,6 +3861,10 @@ public final class RenderpearlTerrainAccel {
         void invalidateCache() {
             cacheValid = false;
             cachedDispatcher = null;
+            curDispatcher = null;
+            curUboMat = null;
+            cachedUsedBelowExtend = false;
+            cachedHadFadingOccluder = false;
             cachedDrawMap = null;
             cachedSectionInfoSlice = null;
             cachedResult = null;

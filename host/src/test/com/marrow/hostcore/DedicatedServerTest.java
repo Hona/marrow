@@ -66,7 +66,8 @@ public final class DedicatedServerTest {
         "RenderpearlTerrainAccel",
         "RenderpearlVulkanAccel",
         "RenderpearlWorldBridge",
-        "TerrainShaderAccel"
+        "TerrainShaderAccel",
+        "TerrainSwOccluder"
     );
 
     private DedicatedServerTest() {}

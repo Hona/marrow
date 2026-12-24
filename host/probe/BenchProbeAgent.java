@@ -14,6 +14,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.jar.JarFile;
 import java.util.zip.CRC32;
 import java.util.zip.Deflater;
@@ -113,7 +114,7 @@ public final class BenchProbeAgent {
             return out;
         }
         if ("org/lwjgl/sdl/SDLVideo".equals(name)) {
-            byte[] out = patchStatic(buf, "SDL_GL_SwapWindow", "(J)Z", "onSdl");
+            byte[] out = patchStaticLongBool(buf, "SDL_GL_SwapWindow", "ON_SDL");
             if (isHeadless()) {
                 byte[] base = out != null ? out : buf;
                 byte[] h = patchSdlCreateWindowHeadless(base, "(Ljava/lang/CharSequence;IIJ)J", "cs");
@@ -514,6 +515,159 @@ public final class BenchProbeAgent {
             return null;
         }
     }
+    /**
+     * Renames a static (J)Z method (such as SDL_GL_SwapWindow) to $$probe$<name> and adds a wrapper
+     * invoking the cached bootstrap {@code Hook.<hookField>} {@link LongConsumer} with {@code arg0}.
+     * Emits only {@code java.*} class references so isolating classloaders (e.g. KnotClassLoader) succeed.
+     */
+    public static byte[] patchStaticLongBool(byte[] b, String name, String hookField) {
+        if (b == null || b.length < 24 || name == null || hookField == null || i4(b, 0) != 0xCAFEBABE) return null;
+        try {
+            int major = u2(b, 6), cpCount = u2(b, 8), p = 10, ni = 0, di = 0, ci = 0, ei = 0, si = 0;
+            String renamed = "$$probe$" + name, fieldName = "$$probe$c$" + name;
+            for (int i = 1; i < cpCount; i++) {
+                int tag = b[p++] & 0xFF;
+                if (tag == 1) {
+                    int len = u2(b, p); p += 2;
+                    if (len <= 160) {
+                        String s = new String(b, p, len, StandardCharsets.ISO_8859_1);
+                        if (renamed.equals(s) || fieldName.equals(s)) return null;
+                        if (ni == 0 && name.equals(s)) ni = i;
+                        else if (di == 0 && "(J)Z".equals(s)) di = i;
+                        else if (ci == 0 && "Code".equals(s)) ci = i;
+                        else if (ei == 0 && "Exceptions".equals(s)) ei = i;
+                        else if (si == 0 && "StackMapTable".equals(s)) si = i;
+                    }
+                    p += len;
+                } else if (tag == 5 || tag == 6) { p += 8; i++; }
+                else if (tag == 3 || tag == 4 || (tag >= 9 && tag <= 12) || tag == 17 || tag == 18) p += 4;
+                else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) p += 2;
+                else if (tag == 15) p += 3; else return null;
+            }
+            boolean emitSmt = major >= 50;
+            int cpAdd = (emitSmt && si == 0) ? 34 : 33;
+            if (ni == 0 || di == 0 || ci == 0 || cpCount + cpAdd >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
+            int cpEnd = p, thisCls = u2(b, p + 2); p += 6; p += u2(b, p) * 2 + 2;
+            int fcPos = p, fc = u2(b, p), fStart = p + 2; p = fStart;
+            for (int i = 0; i < fc; i++) p = skipMember(b, p);
+            int mcPos = p, mCount = u2(b, p), mStart = p + 2, ts = -1, te = -1, ta = 0, tac = 0; p = mStart;
+            if (fc >= 0xFFFF || mCount >= 0xFFFF) return null;
+            for (int i = 0; i < mCount; i++) {
+                int ms = p, ma = u2(b, p), mn = u2(b, p + 2), md = u2(b, p + 4), ac = u2(b, p + 6); p = skipMember(b, p);
+                if (mn == ni && md == di && (ma & 0x0508) == 0x0008) { ts = ms; te = p; ta = ma; tac = ac; break; }
+            }
+            if (ts < 0) return null;
+            int base = cpCount;
+            int oRef = base + 2, fRef = base + 6, cConsumer = base + 8, mAccept = base + 12;
+            int sHookBin = base + 14, sHookField = base + 16;
+            int mForName = base + 22, mGetField = base + 26, mFieldGet = base + 32;
+            int smtIdx = si != 0 ? si : (base + 33);
+            byte[] code = new byte[46];
+            int c = 0;
+            code[c++] = 0x1E; // lload_0
+            code[c++] = (byte) 0xB8; code[c++] = (byte) (oRef >>> 8); code[c++] = (byte) oRef;
+            code[c++] = 0x3D; // istore_2 (preserve boolean return value)
+            // 5: lazy-load and cache bootstrap Hook.<hookField> LongConsumer using only java.* classes.
+            code[c++] = (byte) 0xB2; code[c++] = (byte) (fRef >>> 8); code[c++] = (byte) fRef;
+            code[c++] = 0x59; // dup
+            code[c++] = (byte) 0xC7; code[c++] = 0x00; code[c++] = 0x1D; // ifnonnull -> 38
+            code[c++] = 0x57; // pop
+            code[c++] = 0x13; code[c++] = (byte) (sHookBin >>> 8); code[c++] = (byte) sHookBin;
+            code[c++] = 0x03; // iconst_0
+            code[c++] = 0x01; // aconst_null (bootstrap classloader)
+            code[c++] = (byte) 0xB8; code[c++] = (byte) (mForName >>> 8); code[c++] = (byte) mForName;
+            code[c++] = 0x13; code[c++] = (byte) (sHookField >>> 8); code[c++] = (byte) sHookField;
+            code[c++] = (byte) 0xB6; code[c++] = (byte) (mGetField >>> 8); code[c++] = (byte) mGetField;
+            code[c++] = 0x01; // aconst_null
+            code[c++] = (byte) 0xB6; code[c++] = (byte) (mFieldGet >>> 8); code[c++] = (byte) mFieldGet;
+            code[c++] = (byte) 0xC0; code[c++] = (byte) (cConsumer >>> 8); code[c++] = (byte) cConsumer;
+            code[c++] = 0x59; // dup
+            code[c++] = (byte) 0xB3; code[c++] = (byte) (fRef >>> 8); code[c++] = (byte) fRef;
+            // 38: stack is [LongConsumer], locals are [long, int].
+            code[c++] = 0x1E; // lload_0
+            code[c++] = (byte) 0xB9; code[c++] = (byte) (mAccept >>> 8); code[c++] = (byte) mAccept;
+            code[c++] = 0x03; code[c++] = 0x00; // count = 1 (this) + 2 (long)
+            code[c++] = 0x1C; // iload_2
+            code[c++] = (byte) 0xAC; // ireturn
+            int oAc = 0, wAc = 0, ap = ts + 8;
+            ByteArrayOutputStream oA = new ByteArrayOutputStream(), wA = new ByteArrayOutputStream(), out = new ByteArrayOutputStream(b.length + 768);
+            for (int i = 0; i < tac; i++, ap += 6 + i4(b, ap + 2)) {
+                int an = u2(b, ap), al = 6 + i4(b, ap + 2);
+                if (an == ci || an == ei) { oA.write(b, ap, al); oAc++; }
+                if (an != ci) { wA.write(b, ap, al); wAc++; }
+            }
+            DataOutputStream d = new DataOutputStream(out);
+            d.write(b, 0, 8); d.writeShort(cpCount + cpAdd); d.write(b, 10, cpEnd - 10);
+            // base + 0..2: this.$$probe$<name>
+            d.writeByte(1); d.writeUTF(renamed);
+            d.writeByte(12); d.writeShort(base); d.writeShort(di);
+            d.writeByte(10); d.writeShort(thisCls); d.writeShort(base + 1);
+            // base + 3..6: private static synthetic LongConsumer $$probe$c$<name>
+            d.writeByte(1); d.writeUTF(fieldName);
+            d.writeByte(1); d.writeUTF("Ljava/util/function/LongConsumer;");
+            d.writeByte(12); d.writeShort(base + 3); d.writeShort(base + 4);
+            d.writeByte(9); d.writeShort(thisCls); d.writeShort(base + 5);
+            // base + 7..12: java/util/function/LongConsumer.accept(J)V
+            d.writeByte(1); d.writeUTF("java/util/function/LongConsumer");
+            d.writeByte(7); d.writeShort(base + 7);
+            d.writeByte(1); d.writeUTF("accept");
+            d.writeByte(1); d.writeUTF("(J)V");
+            d.writeByte(12); d.writeShort(base + 9); d.writeShort(base + 10);
+            d.writeByte(11); d.writeShort(cConsumer); d.writeShort(base + 11);
+            // base + 13..16: String constants for HOOK_BIN and hookField (never CONSTANT_Class)
+            d.writeByte(1); d.writeUTF(HOOK_BIN);
+            d.writeByte(8); d.writeShort(base + 13);
+            d.writeByte(1); d.writeUTF(hookField);
+            d.writeByte(8); d.writeShort(base + 15);
+            // base + 17..26: java/lang/Class.forName & getField
+            d.writeByte(1); d.writeUTF("java/lang/Class");
+            d.writeByte(7); d.writeShort(base + 17);
+            d.writeByte(1); d.writeUTF("forName");
+            d.writeByte(1); d.writeUTF("(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
+            d.writeByte(12); d.writeShort(base + 19); d.writeShort(base + 20);
+            d.writeByte(10); d.writeShort(base + 18); d.writeShort(base + 21);
+            d.writeByte(1); d.writeUTF("getField");
+            d.writeByte(1); d.writeUTF("(Ljava/lang/String;)Ljava/lang/reflect/Field;");
+            d.writeByte(12); d.writeShort(base + 23); d.writeShort(base + 24);
+            d.writeByte(10); d.writeShort(base + 18); d.writeShort(base + 25);
+            // base + 27..32: java/lang/reflect/Field.get
+            d.writeByte(1); d.writeUTF("java/lang/reflect/Field");
+            d.writeByte(7); d.writeShort(base + 27);
+            d.writeByte(1); d.writeUTF("get");
+            d.writeByte(1); d.writeUTF("(Ljava/lang/Object;)Ljava/lang/Object;");
+            d.writeByte(12); d.writeShort(base + 29); d.writeShort(base + 30);
+            d.writeByte(10); d.writeShort(base + 28); d.writeShort(base + 31);
+            if (emitSmt && si == 0) { d.writeByte(1); d.writeUTF("StackMapTable"); }
+            // Fields: append private static synthetic $$probe$c$<name>
+            d.write(b, cpEnd, fcPos - cpEnd);
+            d.writeShort(fc + 1);
+            d.write(b, fStart, mcPos - fStart);
+            d.writeShort(0x100A); d.writeShort(base + 3); d.writeShort(base + 4); d.writeShort(0);
+            // Methods: rename original, emit wrapper
+            d.writeShort(mCount + 1); d.write(b, mStart, ts - mStart);
+            d.writeShort((ta & ~7) | 0x1002); d.writeShort(base); d.writeShort(di); d.writeShort(oAc); d.write(oA.toByteArray());
+            d.writeShort(ta & ~0x20); d.writeShort(ni); d.writeShort(di); d.writeShort(wAc + 1);
+            d.writeShort(ci); d.writeInt((emitSmt ? 32 : 12) + code.length);
+            d.writeShort(3); d.writeShort(3);
+            d.writeInt(code.length); d.write(code);
+            d.writeShort(0); // exception_table_length
+            if (emitSmt) {
+                d.writeShort(1); // attributes_count
+                d.writeShort(smtIdx); d.writeInt(14);
+                d.writeShort(1); // 1 frame: full_frame at offset 38
+                d.writeByte(255); d.writeShort(38);
+                d.writeShort(2); d.writeByte(4); d.writeByte(1); // locals: [long, int]
+                d.writeShort(1); d.writeByte(7); d.writeShort(cConsumer); // stack: [LongConsumer]
+            } else {
+                d.writeShort(0);
+            }
+            d.write(wA.toByteArray()); d.write(b, te, b.length - te);
+            return out.toByteArray();
+        } catch (Throwable t) {
+            System.err.println("[BenchProbe] patchStaticLongBool failed for " + name + ": " + t);
+            return null;
+        }
+    }
     /** Renames a static SDLVideo.SDL_CreateWindow overload and applies headless window flag masks. */
     public static byte[] patchSdlCreateWindowHeadless(byte[] b, String desc, String suffix) {
         return patchSdlCreateWindowHeadless(b, "SDL_CreateWindow", desc, suffix);
@@ -847,6 +1001,7 @@ public final class BenchProbeAgent {
         /** Bootstrap-visible Consumer callbacks cached by patched FrontendGpuSurface (no extra .class files). */
         public static final Consumer<Object> ON_PRESENT = Hook::onRenderpearl;
         public static final Consumer<Object> ON_BLIT = Hook::onRenderpearlBlit;
+        public static final LongConsumer ON_SDL = Hook::onSdl;
         private static final Runnable SERVER_SYNC_TASK = Hook::runServerSync;
         // Keeps Hook's CONSTANT_String literals interned so HotSpot's one-time
         // ConstantPool::resolve_string_constants on first C2 (tier 4) submission

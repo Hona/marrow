@@ -62,7 +62,8 @@ public final class Mc264TerrainHooksTest {
         Path[] files = {
             Path.of("host", "src", "main", "java", "com", "marrow", "hostcore", "Mc264TerrainHooks.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "RenderpearlTerrainAccel.java"),
-            Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainShaderAccel.java")
+            Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainShaderAccel.java"),
+            Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainSwOccluder.java")
         };
         for (Path p : files) {
             if (!Files.isRegularFile(p)) {

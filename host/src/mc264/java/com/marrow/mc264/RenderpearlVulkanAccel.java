@@ -372,7 +372,8 @@ public final class RenderpearlVulkanAccel {
 
     /**
      * Polls {@code VulkanCommandEncoder.submitSemaphore} via {@code vkGetSemaphoreCounterValue}
-     * for {@code timeoutNs == 0L} checks, avoiding {@code vkWaitSemaphores} and
+     * before {@code vkWaitSemaphores} (for both {@code timeoutNs == 0L} polls and blocking waits),
+     * avoiding {@code vkWaitSemaphores} and
      * {@code VkSemaphoreWaitInfo} setup. Returns {@code -1L} when disabled so the caller falls
      * through to vanilla {@code vkWaitSemaphores}.
      */
@@ -1720,7 +1721,7 @@ public final class RenderpearlVulkanAccel {
         try {
             while (true) {
                 if (!presentBusy) {
-                    for (int spin = 0; spin < 256 && !presentBusy && !presentStop; spin++) {
+                    for (int spin = 0; spin < RenderAccelState.ASYNC_PRESENT_WORKER_SPINS && !presentBusy && !presentStop; spin++) {
                         Thread.onSpinWait();
                     }
                     while (!presentBusy) {
@@ -1777,7 +1778,7 @@ public final class RenderpearlVulkanAccel {
                 RenderAccelState.asyncPresentWaits++;
                 waitingThread = Thread.currentThread();
                 try {
-                    for (int i = 0; i < 512 && presentBusy; i++) {
+                    for (int i = 0; i < RenderAccelState.ASYNC_PRESENT_WAIT_SPINS && presentBusy; i++) {
                         Thread.onSpinWait();
                     }
                     while (presentBusy) {
@@ -1992,7 +1993,7 @@ public final class RenderpearlVulkanAccel {
     private static void dxgiPresentLoop() {
         while (true) {
             if (!dxgiPresentBusy) {
-                for (int spin = 0; spin < 256 && !dxgiPresentBusy && !dxgiPresentStop; spin++) {
+                for (int spin = 0; spin < RenderAccelState.ASYNC_PRESENT_WORKER_SPINS && !dxgiPresentBusy && !dxgiPresentStop; spin++) {
                     Thread.onSpinWait();
                 }
                 while (!dxgiPresentBusy) {
@@ -2040,7 +2041,7 @@ public final class RenderpearlVulkanAccel {
                 RenderAccelState.asyncDxgiPresentWaits++;
                 dxgiWaitingThread = Thread.currentThread();
                 try {
-                    for (int i = 0; i < 512 && dxgiPresentBusy; i++) {
+                    for (int i = 0; i < RenderAccelState.ASYNC_PRESENT_WAIT_SPINS && dxgiPresentBusy; i++) {
                         Thread.onSpinWait();
                     }
                     while (dxgiPresentBusy) {

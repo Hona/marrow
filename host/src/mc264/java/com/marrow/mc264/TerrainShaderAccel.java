@@ -24,6 +24,8 @@ import net.minecraft.resources.Identifier;
 public final class TerrainShaderAccel {
     /** Marker comment embedded in {@code core/terrain.vsh} when compact 64 B baked quads are active. */
     public static final String COMPACT_QUAD_MARKER = "// MARROW_COMPACT_QUAD";
+    /** Marker comment embedded in {@code core/terrain.vsh} when {@code TerrainUniform.ModelViewMat} holds {@code ProjMat * ModelViewMat}. */
+    public static final String TERRAIN_MVP_MARKER = "// MARROW_TERRAIN_MVP";
     /** Marker comment embedded in {@code core/terrain.fsh} for backend-aware early-Z injection. */
     public static final String TERRAIN_FSH_MARKER = "// MARROW_TERRAIN_FSH";
 
@@ -36,6 +38,13 @@ public final class TerrainShaderAccel {
      * and the 16-bit {@code bakedQuadIndex} packed into {@code packedData1}.
      */
     public static volatile boolean compactQuadActive;
+
+    /**
+     * Latched state indicating whether the currently active {@code PipelineCache}'s
+     * {@code core/terrain.vsh} expects pre-multiplied {@code ProjMat * ModelViewMat}
+     * inside {@code TerrainUniform.ModelViewMat}.
+     */
+    public static volatile boolean terrainMvpActive;
 
     /** Diagnostic counters for {@link RenderpearlTerrainAccel#statsSummary()}. */
     public static volatile boolean vshPatched;
@@ -157,10 +166,9 @@ public final class TerrainShaderAccel {
 
         vec4 marrowSampleNearestInv(sampler2D source, vec2 uv, vec2 texSize, vec2 pixelSize, vec2 du, vec2 dv, vec2 invTexelScreenSize) {
             vec2 uvTexelCoords = uv * texSize;
-            vec2 texelCenter = round(uvTexelCoords) - 0.5f;
-            vec2 texelOffset = (uvTexelCoords - texelCenter - 0.5f) * (pixelSize * invTexelScreenSize) + 0.5f;
-            texelOffset = clamp(texelOffset, 0.0f, 1.0f);
-            uv = (texelCenter + texelOffset) * pixelSize;
+            vec2 r = round(uvTexelCoords);
+            vec2 texelOffset = clamp((uvTexelCoords - r) * (pixelSize * invTexelScreenSize) + 0.5f, 0.0f, 1.0f);
+            uv = (r - 0.5f + texelOffset) * pixelSize;
             return textureGrad(source, uv, du, dv);
         }
 
@@ -240,6 +248,36 @@ public final class TerrainShaderAccel {
             vec4 color = (UseRgss == 1 ? sampleRGSS(Sampler0, texCoord0, 1.0f / TextureSize) : sampleNearest(Sampler0, texCoord0, 1.0f / TextureSize)) * vertexColor;
             #endif""";
 
+    private static final String VANILLA_VSH_FOG_DIST =
+        "    sphericalVertexDistance = fog_spherical_distance(pos);\n"
+            + "    cylindricalVertexDistance = fog_cylindrical_distance(pos);";
+
+    private static final String FAST_VSH_FOG_DIST =
+        "    float marrowDistXZSq = dot(pos.xz, pos.xz);\n"
+            + "    sphericalVertexDistance = sqrt(marrowDistXZSq + pos.y * pos.y);\n"
+            + "    cylindricalVertexDistance = max(sqrt(marrowDistXZSq), abs(pos.y));";
+
+    private static final String VANILLA_VSH_VIS =
+        "    float dist = length(pos);\n"
+            + "    chunkVisibility = mix(1.0, ChunkVisibility, clamp((dist - chunkFullyVisibleRange) / chunkFullyVisibleRange, 0.0, 1.0));";
+
+    private static final String FAST_VSH_VIS =
+        "    chunkVisibility = ChunkVisibility >= 1.0 ? 1.0 : mix(1.0, ChunkVisibility, clamp((sphericalVertexDistance - chunkFullyVisibleRange) * (1.0 / chunkFullyVisibleRange), 0.0, 1.0));";
+
+    private static final String VANILLA_FSH_FOG_BLOCK =
+        "    float environmentalBackgroundValue = smoothstep(ENVIRONMENTAL_BACKGROUND_BLEND_START, 1.0, environmentalValue);\n\n"
+            + "    float fogValue = max(environmentalValue, renderDistanceValue);";
+
+    private static final String FAST_FSH_FOG_BLOCK =
+        "    float fogValue = max(environmentalValue, renderDistanceValue);\n"
+            + "    #ifndef OIT_ACCUMULATE\n"
+            + "    if (fogValue <= 0.0 && chunkVisibility >= 1.0) {\n"
+            + "        return color;\n"
+            + "    }\n"
+            + "    #endif\n"
+            + "    float environmentalBackgroundValue = environmentalValue <= ENVIRONMENTAL_BACKGROUND_BLEND_START "
+            + "? 0.0 : smoothstep(ENVIRONMENTAL_BACKGROUND_BLEND_START, 1.0, environmentalValue);";
+
     private static final String VANILLA_FSH_SMOOTHSTEP =
         "float environmentalBackgroundValue = smoothstep(ENVIRONMENTAL_BACKGROUND_BLEND_START, 1.0, environmentalValue);";
 
@@ -294,7 +332,8 @@ public final class TerrainShaderAccel {
         }
         if (type == ShaderType.VERTEX && TERRAIN_VSH_LOC.equals(location)) {
             boolean wantCompact = !RenderpearlTerrainAccel.DISABLE_COMPACT_QUAD;
-            String out = rewriteTerrainVertex(source, wantCompact);
+            boolean wantMvp = !RenderpearlTerrainAccel.DISABLE_TERRAIN_MVP;
+            String out = rewriteTerrainVertex(source, wantCompact, wantMvp);
             vshPatched = !out.equals(source);
             return out;
         }
@@ -322,12 +361,17 @@ public final class TerrainShaderAccel {
      * {@code core/terrain.vsh} source so CPU packing and GPU decoding can never diverge.
      */
     public static void onShaderConfigsApplied(ShaderSource configs) {
-        boolean active = false;
+        boolean compact = false;
+        boolean mvp = false;
         if (configs != null) {
             String vsh = configs.getShader(TERRAIN_SHADER_ID, ShaderType.VERTEX);
-            active = vsh != null && vsh.contains(COMPACT_QUAD_MARKER);
+            if (vsh != null) {
+                compact = vsh.contains(COMPACT_QUAD_MARKER);
+                mvp = vsh.contains(TERRAIN_MVP_MARKER);
+            }
         }
-        compactQuadActive = active;
+        compactQuadActive = compact;
+        terrainMvpActive = mvp;
     }
 
     /**
@@ -377,6 +421,11 @@ public final class TerrainShaderAccel {
 
     /** Pure string rewrite for {@code core/terrain.vsh} (exposed for testing). */
     public static String rewriteTerrainVertex(String source, boolean wantCompact) {
+        return rewriteTerrainVertex(source, wantCompact, false);
+    }
+
+    /** Pure string rewrite for {@code core/terrain.vsh} with optional pre-multiplied MVP. */
+    public static String rewriteTerrainVertex(String source, boolean wantCompact, boolean wantMvp) {
         String norm = source.indexOf('\r') >= 0 ? source.replace("\r\n", "\n") : source;
         String out = norm;
         boolean compactApplied = false;
@@ -386,27 +435,52 @@ public final class TerrainShaderAccel {
         } else {
             out = out.replace("    int lightCoordIndex = startOffset + 3 + (cornerID >> 1);\n", "");
         }
-        out = out.replace(
-            "gl_Position = ProjMat * ModelViewMat * vec4(pos, 1.0);",
-            "gl_Position = ProjMat * (ModelViewMat * vec4(pos, 1.0));"
-        );
-        if (out.contains("sphericalVertexDistance = fog_spherical_distance(pos);")) {
-            out = out.replace(
-                "float dist = length(pos);",
-                "float dist = sphericalVertexDistance;"
-            );
+        String vanillaPos = "gl_Position = ProjMat * ModelViewMat * vec4(pos, 1.0);";
+        boolean mvpApplied = false;
+        if (wantMvp && out.contains(vanillaPos) && countOccurrences(out, "ModelViewMat") == 1) {
+            out = out.replace(vanillaPos, "gl_Position = ModelViewMat * vec4(pos, 1.0);");
+            mvpApplied = true;
+        } else {
+            out = out.replace(vanillaPos, "gl_Position = ProjMat * (ModelViewMat * vec4(pos, 1.0));");
+        }
+        boolean hasSpherical = out.contains("sphericalVertexDistance = fog_spherical_distance(pos);");
+        if (out.contains(VANILLA_VSH_FOG_DIST)) {
+            out = out.replace(VANILLA_VSH_FOG_DIST, FAST_VSH_FOG_DIST);
+            hasSpherical = true;
+        }
+        if (hasSpherical) {
+            if (out.contains(VANILLA_VSH_VIS)) {
+                out = out.replace(VANILLA_VSH_VIS, FAST_VSH_VIS);
+            } else {
+                out = out.replace("float dist = length(pos);", "float dist = sphericalVertexDistance;");
+            }
         }
         if (compactApplied && !out.contains(COMPACT_QUAD_MARKER)) {
             out = out + "\n" + COMPACT_QUAD_MARKER + "\n";
         }
+        if (mvpApplied && !out.contains(TERRAIN_MVP_MARKER)) {
+            out = out + "\n" + TERRAIN_MVP_MARKER + "\n";
+        }
         return out;
+    }
+
+    private static int countOccurrences(String haystack, String needle) {
+        int count = 0;
+        for (int idx = 0; (idx = haystack.indexOf(needle, idx)) >= 0; idx += needle.length()) {
+            count++;
+        }
+        return count;
     }
 
     /** Pure string rewrite for {@code core/terrain.fsh} (exposed for testing). */
     public static String rewriteTerrainFragment(String source) {
         String norm = source.indexOf('\r') >= 0 ? source.replace("\r\n", "\n") : source;
         String out = norm;
-        out = out.replace(VANILLA_FSH_SMOOTHSTEP, FAST_FSH_SMOOTHSTEP);
+        if (out.contains(VANILLA_FSH_FOG_BLOCK)) {
+            out = out.replace(VANILLA_FSH_FOG_BLOCK, FAST_FSH_FOG_BLOCK);
+        } else {
+            out = out.replace(VANILLA_FSH_SMOOTHSTEP, FAST_FSH_SMOOTHSTEP);
+        }
         out = out.replace(VANILLA_FSH_SAMPLE, FAST_FSH_SAMPLE);
         if (!out.contains(TERRAIN_FSH_MARKER)) {
             out = out + "\n" + TERRAIN_FSH_MARKER + "\n";

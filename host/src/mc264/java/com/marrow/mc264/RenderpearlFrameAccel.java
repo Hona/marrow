@@ -1,5 +1,9 @@
 package com.marrow.mc264;
 
+import com.marrow.bridge.MarrowBridge;
+import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCoreAgent;
+import com.marrow.hostcore.HostCoreRuntime;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -7,6 +11,7 @@ import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
+import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
@@ -30,7 +35,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.WeakHashMap;
+import java.util.function.Supplier;
 import net.minecraft.client.color.block.BlockColors;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
 import net.minecraft.client.renderer.block.BlockQuadOutput;
@@ -304,6 +312,98 @@ public final class RenderpearlFrameAccel {
         frameHasWaterMask = preparedFrame == null || preparedFrame.hasAnyWaterMask();
     }
 
+    private static final long WORLD_DEPTH_HOOKS_MASK =
+        HostAbi.HOOK_WORLD_POST
+            | HostAbi.HOOK_WORLD_RENDER_INSTANCED
+            | HostAbi.HOOK_WORLD_SHADOW
+            | HostAbi.HOOK_WORLD_GBUFFER
+            | HostAbi.HOOK_WORLD_DEFERRED
+            | HostAbi.HOOK_WORLD_TRANSLUCENT;
+
+    /**
+     * {@code REDIRECT_INVOKE} on {@code CommandEncoder.createRenderPass} inside
+     * {@code LevelRenderer.lambda$addMainPass$0}. Switches the {@code main} color attachment's
+     * load op from {@code CLEAR} to {@code DONT_CARE} when {@code improvedFog && shouldRenderSky}
+     * (every pixel is overwritten by opaque geometry or {@code blitSky}), and switches the
+     * {@code main} depth attachment's store op to {@code DONT_CARE} when nothing reads world
+     * depth after the {@code main} pass closes.
+     */
+    public static RenderPass createMainRenderPass(
+        CommandEncoder encoder,
+        Supplier<String> label,
+        RenderPassLayout layout,
+        GpuTextureView colorView,
+        Optional<Vector4fc> clearColor,
+        GpuTextureView depthView,
+        OptionalDouble clearDepth,
+        FeatureRenderDispatcher.PreparedFrame preparedFrame,
+        boolean useImprovedTransparency,
+        boolean hasAlwaysOnTopGizmos,
+        boolean hasPostEffectsArg,
+        boolean shouldRenderSky,
+        OptionsRenderState opts,
+        LevelRenderState lrs,
+        GameRenderer gameRenderer,
+        boolean rendersEntityOutline
+    ) {
+        if (!RenderAccelState.stateDedup || RenderAccelState.DISABLE_MAIN_LOAD_STORE
+            || colorView == null || depthView == null) {
+            return encoder.createRenderPass(label, layout, colorView, clearColor, depthView, clearDepth);
+        }
+        boolean skipColorClear = opts != null && opts.improvedFog && shouldRenderSky
+            && (lrs == null || !lrs.renderWireframeTerrain)
+            && clearColor != null && clearColor.isPresent();
+        boolean skipDepthStore = !useImprovedTransparency
+            && !hasPostEffectsArg
+            && !rendersEntityOutline
+            && !hasAlwaysOnTopGizmos
+            && preparedFrame != null && !preparedFrame.hasAnySeeThrough()
+            && !hasActivePostEffects(gameRenderer)
+            && !hasActiveWorldDepthHooks()
+            && clearDepth != null && clearDepth.isPresent();
+        if (!skipColorClear && !skipDepthStore) {
+            return encoder.createRenderPass(label, layout, colorView, clearColor, depthView, clearDepth);
+        }
+        RenderPassDescriptor.Builder b = RenderPassDescriptor.builder(label, layout);
+        if (skipColorClear) {
+            b.withAttachmentDontLoad(colorView);
+            RenderAccelState.mainColorClearsSkipped++;
+        } else if (clearColor != null && clearColor.isPresent()) {
+            b.withAttachment(colorView, clearColor.get());
+        } else {
+            b.withAttachment(colorView);
+        }
+        if (skipDepthStore) {
+            b.withAttachmentDontStore(depthView, (float) clearDepth.getAsDouble());
+            RenderAccelState.mainDepthStoresSkipped++;
+        } else if (clearDepth != null && clearDepth.isPresent()) {
+            b.withAttachment(depthView, (float) clearDepth.getAsDouble());
+        } else {
+            b.withAttachment(depthView);
+        }
+        RenderPass.RenderArea area =
+            new RenderPass.RenderArea(0, 0, colorView.getWidth(0), colorView.getHeight(0));
+        return encoder.createRenderPass(b.build(area));
+    }
+
+    private static boolean hasActivePostEffects(GameRenderer gr) {
+        if (gr == null || GameRenderer.END_OF_FRAME_POST_EFFECT != null) {
+            return true;
+        }
+        return !gr.getAppliedPostEffects().isEmpty()
+            || !gr.getRequestedPostEffects().isEmpty()
+            || gr.spectatedEntityPostEffect() != null;
+    }
+
+    private static boolean hasActiveWorldDepthHooks() {
+        long mask = MarrowBridge.activeHooksMask;
+        HostCoreRuntime rt = HostCoreAgent.Boot.activeRuntime();
+        if (rt != null) {
+            mask |= rt.activeHooksMask();
+        }
+        return (mask & WORLD_DEPTH_HOOKS_MASK) != 0L;
+    }
+
     /** {@code REDIRECT_INVOKE} on {@code CommandEncoder.clearColorTexture} in {@code RenderTargetDescriptor.prepare}. */
     public static void maybeClearPreparedColor(CommandEncoder encoder, GpuTexture tex, Vector4fc color) {
         boolean isWaterMaskClear = tex != null && color != null
@@ -410,7 +510,8 @@ public final class RenderpearlFrameAccel {
     ) {
         boolean dedup = RenderAccelState.stateDedup && !RenderAccelState.DISABLE_UBO_DEDUP;
         boolean trackForSky = RenderAccelState.stateDedup && !RenderAccelState.DISABLE_SKY_CACHE;
-        if ((!dedup && !trackForSky) || self == null || mat == null || slice == null) {
+        boolean trackForTerrain = TerrainShaderAccel.terrainMvpActive || RenderpearlTerrainAccel.terrainDrawEnabled;
+        if ((!dedup && !trackForSky && !trackForTerrain) || self == null || mat == null || slice == null) {
             if (self != null && !PROJ_BITS.isEmpty()) {
                 onProjectionBufferClose(self, slice);
             }
@@ -439,6 +540,36 @@ public final class RenderpearlFrameAccel {
         lastProjSlice = slice;
         lastProjSliceBits = bits;
         return null;
+    }
+
+    /**
+     * Copies the exact {@code Matrix4f} most recently written to the currently bound
+     * {@link RenderSystem#getProjectionMatrixBuffer()} into {@code out}.
+     * Returns {@code false} if that slice has not been observed yet.
+     */
+    public static boolean copyCurrentProjectionMatrix(Matrix4f out) {
+        if (out == null) {
+            return false;
+        }
+        GpuBufferSlice slice = RenderSystem.getProjectionMatrixBuffer();
+        if (slice == null) {
+            return false;
+        }
+        int[] b = (slice == lastProjSlice) ? lastProjSliceBits : SLICE_PROJ_BITS.get(slice);
+        if (b == null) {
+            return false;
+        }
+        out.set(
+            Float.intBitsToFloat(b[0]), Float.intBitsToFloat(b[1]),
+            Float.intBitsToFloat(b[2]), Float.intBitsToFloat(b[3]),
+            Float.intBitsToFloat(b[4]), Float.intBitsToFloat(b[5]),
+            Float.intBitsToFloat(b[6]), Float.intBitsToFloat(b[7]),
+            Float.intBitsToFloat(b[8]), Float.intBitsToFloat(b[9]),
+            Float.intBitsToFloat(b[10]), Float.intBitsToFloat(b[11]),
+            Float.intBitsToFloat(b[12]), Float.intBitsToFloat(b[13]),
+            Float.intBitsToFloat(b[14]), Float.intBitsToFloat(b[15])
+        );
+        return true;
     }
 
     /** {@code HEAD} on {@code ProjectionMatrixBuffer.close()}. */
@@ -672,41 +803,16 @@ public final class RenderpearlFrameAccel {
         if (skyTex == null || skyTex.isClosed()) {
             return false;
         }
-        int w = skyTex.getWidth(0);
-        int h = skyTex.getHeight(0);
         FogData fog = lrs.cameraRenderState.fogData;
         Vector4f fc = fog.color;
         if (fc == null) {
             return false;
         }
-        boolean shouldRender = computeShouldRenderSky(lrs);
-        int fc0 = Float.floatToRawIntBits(fc.x);
-        int fc1 = Float.floatToRawIntBits(fc.y);
-        int fc2 = Float.floatToRawIntBits(fc.z);
-        int fc3 = Float.floatToRawIntBits(fc.w);
-
-        if (!shouldRender) {
-            if (cachedSkyTex == skyTex && cachedSkyW == w && cachedSkyH == h
-                && !cachedShouldRenderSky
-                && cachedSkyFloats[0] == fc0 && cachedSkyFloats[1] == fc1
-                && cachedSkyFloats[2] == fc2 && cachedSkyFloats[3] == fc3) {
-                RenderAccelState.skyCacheHits++;
-                return true;
-            }
-            cachedSkyTex = null;
-            cachedSkyRenderer = skyRenderer;
-            cachedSkyW = w;
-            cachedSkyH = h;
-            cachedShouldRenderSky = false;
-            cachedSkyFloats[0] = fc0;
-            cachedSkyFloats[1] = fc1;
-            cachedSkyFloats[2] = fc2;
-            cachedSkyFloats[3] = fc3;
-            pendingSkyTex = skyTex;
-            RenderAccelState.skyCacheMisses++;
-            return false;
+        int w = skyTex.getWidth(0);
+        int h = skyTex.getHeight(0);
+        if (!computeShouldRenderSky(lrs)) {
+            return checkNoSkyCache(skyTex, skyRenderer, w, h, fc);
         }
-
         if (skyRenderer == null) {
             return false;
         }
@@ -719,16 +825,50 @@ public final class RenderpearlFrameAccel {
         }
         Matrix4fc mv = RenderSystem.getModelViewStack();
         SkyRenderState s = lrs.skyRenderState;
-        Vector4fc sr = s.sunriseAndSunsetColor;
-        Vector3fc sc = s.skyColor;
-        boolean hasSr = sr != null;
-        boolean hasSc = sc != null;
+        fillSkyFloats(scratchSkyFloats, fog, fc, s);
+        if (skyCacheMatches(skyTex, skyRenderer, w, h, fog, s, projBits, mv)) {
+            RenderSystem.setShaderFog(fogBuffer);
+            RenderAccelState.skyCacheHits++;
+            return true;
+        }
+        storeSkyCache(skyTex, skyRenderer, w, h, fog, s, projBits, mv);
+        RenderAccelState.skyCacheMisses++;
+        return false;
+    }
 
-        int[] f = scratchSkyFloats;
-        f[0] = fc0;
-        f[1] = fc1;
-        f[2] = fc2;
-        f[3] = fc3;
+    private static boolean checkNoSkyCache(
+        GpuTexture skyTex, SkyRenderer skyRenderer, int w, int h, Vector4f fc
+    ) {
+        int fc0 = Float.floatToRawIntBits(fc.x);
+        int fc1 = Float.floatToRawIntBits(fc.y);
+        int fc2 = Float.floatToRawIntBits(fc.z);
+        int fc3 = Float.floatToRawIntBits(fc.w);
+        if (cachedSkyTex == skyTex && cachedSkyW == w && cachedSkyH == h
+            && !cachedShouldRenderSky
+            && cachedSkyFloats[0] == fc0 && cachedSkyFloats[1] == fc1
+            && cachedSkyFloats[2] == fc2 && cachedSkyFloats[3] == fc3) {
+            RenderAccelState.skyCacheHits++;
+            return true;
+        }
+        cachedSkyTex = null;
+        cachedSkyRenderer = skyRenderer;
+        cachedSkyW = w;
+        cachedSkyH = h;
+        cachedShouldRenderSky = false;
+        cachedSkyFloats[0] = fc0;
+        cachedSkyFloats[1] = fc1;
+        cachedSkyFloats[2] = fc2;
+        cachedSkyFloats[3] = fc3;
+        pendingSkyTex = skyTex;
+        RenderAccelState.skyCacheMisses++;
+        return false;
+    }
+
+    private static void fillSkyFloats(int[] f, FogData fog, Vector4f fc, SkyRenderState s) {
+        f[0] = Float.floatToRawIntBits(fc.x);
+        f[1] = Float.floatToRawIntBits(fc.y);
+        f[2] = Float.floatToRawIntBits(fc.z);
+        f[3] = Float.floatToRawIntBits(fc.w);
         f[4] = Float.floatToRawIntBits(fog.environmentalStart);
         f[5] = Float.floatToRawIntBits(fog.renderDistanceStart);
         f[6] = Float.floatToRawIntBits(fog.environmentalEnd);
@@ -742,18 +882,25 @@ public final class RenderpearlFrameAccel {
         f[14] = Float.floatToRawIntBits(s.starAngle);
         f[15] = Float.floatToRawIntBits(s.rainBrightness);
         f[16] = Float.floatToRawIntBits(s.starBrightness);
-        f[17] = hasSr ? Float.floatToRawIntBits(sr.x()) : 0;
-        f[18] = hasSr ? Float.floatToRawIntBits(sr.y()) : 0;
-        f[19] = hasSr ? Float.floatToRawIntBits(sr.z()) : 0;
-        f[20] = hasSr ? Float.floatToRawIntBits(sr.w()) : 0;
-        f[21] = hasSc ? Float.floatToRawIntBits(sc.x()) : 0;
-        f[22] = hasSc ? Float.floatToRawIntBits(sc.y()) : 0;
-        f[23] = hasSc ? Float.floatToRawIntBits(sc.z()) : 0;
+        Vector4fc sr = s.sunriseAndSunsetColor;
+        f[17] = sr != null ? Float.floatToRawIntBits(sr.x()) : 0;
+        f[18] = sr != null ? Float.floatToRawIntBits(sr.y()) : 0;
+        f[19] = sr != null ? Float.floatToRawIntBits(sr.z()) : 0;
+        f[20] = sr != null ? Float.floatToRawIntBits(sr.w()) : 0;
+        Vector3fc sc = s.skyColor;
+        f[21] = sc != null ? Float.floatToRawIntBits(sc.x()) : 0;
+        f[22] = sc != null ? Float.floatToRawIntBits(sc.y()) : 0;
+        f[23] = sc != null ? Float.floatToRawIntBits(sc.z()) : 0;
         f[24] = Float.floatToRawIntBits(s.endFlashIntensity);
         f[25] = Float.floatToRawIntBits(s.endFlashXAngle);
         f[26] = Float.floatToRawIntBits(s.endFlashYAngle);
+    }
 
-        if (cachedSkyTex == skyTex
+    private static boolean skyCacheMatches(
+        GpuTexture skyTex, SkyRenderer skyRenderer, int w, int h,
+        FogData fog, SkyRenderState s, int[] projBits, Matrix4fc mv
+    ) {
+        return cachedSkyTex == skyTex
             && cachedSkyRenderer == skyRenderer
             && cachedSkyW == w && cachedSkyH == h
             && cachedShouldRenderSky
@@ -761,16 +908,17 @@ public final class RenderpearlFrameAccel {
             && cachedMoonPhase == s.moonPhase
             && cachedHasOccluder == s.hasSkyOccluder
             && cachedBossFog == fog.shouldCreateBossFog
-            && cachedHasSunrise == hasSr
-            && cachedHasSkyColor == hasSc
-            && Arrays.equals(cachedSkyFloats, f)
+            && cachedHasSunrise == (s.sunriseAndSunsetColor != null)
+            && cachedHasSkyColor == (s.skyColor != null)
+            && Arrays.equals(cachedSkyFloats, scratchSkyFloats)
             && Arrays.equals(cachedSkyProj, projBits)
-            && matrixMatches(cachedSkyMv, mv)) {
-            RenderSystem.setShaderFog(fogBuffer);
-            RenderAccelState.skyCacheHits++;
-            return true;
-        }
+            && matrixMatches(cachedSkyMv, mv);
+    }
 
+    private static void storeSkyCache(
+        GpuTexture skyTex, SkyRenderer skyRenderer, int w, int h,
+        FogData fog, SkyRenderState s, int[] projBits, Matrix4fc mv
+    ) {
         cachedSkyTex = null;
         cachedSkyRenderer = skyRenderer;
         cachedSkyW = w;
@@ -780,14 +928,12 @@ public final class RenderpearlFrameAccel {
         cachedMoonPhase = s.moonPhase;
         cachedHasOccluder = s.hasSkyOccluder;
         cachedBossFog = fog.shouldCreateBossFog;
-        cachedHasSunrise = hasSr;
-        cachedHasSkyColor = hasSc;
-        System.arraycopy(f, 0, cachedSkyFloats, 0, f.length);
+        cachedHasSunrise = s.sunriseAndSunsetColor != null;
+        cachedHasSkyColor = s.skyColor != null;
+        System.arraycopy(scratchSkyFloats, 0, cachedSkyFloats, 0, scratchSkyFloats.length);
         System.arraycopy(projBits, 0, cachedSkyProj, 0, 16);
         storeMatrix(cachedSkyMv, mv);
         pendingSkyTex = skyTex;
-        RenderAccelState.skyCacheMisses++;
-        return false;
     }
 
     /** {@code TAIL} on {@code LevelRenderer.lambda$addSkyPass$0}. */

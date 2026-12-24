@@ -174,7 +174,8 @@ public final class BenchProbeSelfTest {
         check(BenchProbeAgent.Hook.count == 17000, "count matches 17000, got " + BenchProbeAgent.Hook.count);
 
         // Also verify ON_PRESENT / ON_BLIT Consumer fast path is zero-allocation (and onSdl is suppressed).
-        check(BenchProbeAgent.Hook.ON_PRESENT != null && BenchProbeAgent.Hook.ON_BLIT != null, "ON_PRESENT/ON_BLIT non-null");
+        check(BenchProbeAgent.Hook.ON_PRESENT != null && BenchProbeAgent.Hook.ON_BLIT != null
+            && BenchProbeAgent.Hook.ON_SDL != null, "ON_PRESENT/ON_BLIT/ON_SDL non-null");
         Object surf = new Object(), view = new Object();
         BenchProbeAgent.Hook.init();
         BenchProbeAgent.Hook.markRenderpearlSeen();
@@ -183,13 +184,13 @@ public final class BenchProbeSelfTest {
         check(BenchProbeAgent.Hook.state == 6, "state enters measuring Renderpearl (6)");
         for (int i = 0; i < 12000; i++) {
             BenchProbeAgent.Hook.ON_BLIT.accept(view);
-            BenchProbeAgent.Hook.onSdl(99L);
+            BenchProbeAgent.Hook.ON_SDL.accept(99L);
             BenchProbeAgent.Hook.ON_PRESENT.accept(surf);
         }
         long b2 = tmb.getThreadAllocatedBytes(tid);
         for (int i = 0; i < 5000; i++) {
             BenchProbeAgent.Hook.ON_BLIT.accept(view);
-            BenchProbeAgent.Hook.onSdl(99L);
+            BenchProbeAgent.Hook.ON_SDL.accept(99L);
             BenchProbeAgent.Hook.ON_PRESENT.accept(surf);
         }
         long a2 = tmb.getThreadAllocatedBytes(tid);
@@ -1963,12 +1964,15 @@ public final class BenchProbeSelfTest {
             "org/lwjgl/lwjgl/3.4.1-unsafe/lwjgl-3.4.1-unsafe.jar",
             "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-unsafe.jar");
         Path lwjgl343 = resolveCompanionJar(libs, "org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3.jar");
+        Path lwjgl343m = resolveCompanionJar(libs, "org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang.jar");
         PrismVerifyCase[] cases = {
             new PrismVerifyCase(libs.resolve("org/lwjgl/lwjgl-glfw/3.3.3/lwjgl-glfw-3.3.3.jar"), lwjgl333, "lwjgl-3.3.3.jar",
                 "org/lwjgl/glfw/GLFW.class", "org/lwjgl/glfw/GLFW", "glfwSwapBuffers", "(J)V", "onGlfw", true),
             new PrismVerifyCase(libs.resolve("org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1.jar"), lwjgl341, "lwjgl-3.4.1.jar",
                 "org/lwjgl/glfw/GLFW.class", "org/lwjgl/glfw/GLFW", "glfwSwapBuffers", "(J)V", "onGlfw", true),
             new PrismVerifyCase(libs.resolve("org/lwjgl/lwjgl-sdl/3.4.3/lwjgl-sdl-3.4.3.jar"), lwjgl343, "lwjgl-3.4.3.jar",
+                "org/lwjgl/sdl/SDLVideo.class", "org/lwjgl/sdl/SDLVideo", "SDL_GL_SwapWindow", "(J)Z", "onSdl", true),
+            new PrismVerifyCase(libs.resolve("org/lwjgl/lwjgl-sdl/3.4.3-mojang/lwjgl-sdl-3.4.3-mojang.jar"), lwjgl343m, "lwjgl-3.4.3-mojang.jar",
                 "org/lwjgl/sdl/SDLVideo.class", "org/lwjgl/sdl/SDLVideo", "SDL_GL_SwapWindow", "(J)Z", "onSdl", true),
             new PrismVerifyCase(libs.resolve("org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar"), null, null,
                 "org/lwjgl/opengl/Display.class", "org/lwjgl/opengl/Display", "swapBuffers", "()V", "onDisplay", false),
@@ -2972,6 +2976,13 @@ public final class BenchProbeSelfTest {
                         }
                         public static Dev tryGetDevice() { return new Dev(); }
                     }
+                    """,
+                "org/lwjgl/sdl/SDLVideo.java", """
+                    package org.lwjgl.sdl;
+                    public final class SDLVideo {
+                        public static int swaps;
+                        public static boolean SDL_GL_SwapWindow(long win) { swaps++; return (win & 1L) != 0L; }
+                    }
                     """
             ));
             // App loader also carries an uninitialized RenderSystem (tryGetDevice() == null) and SDLVideo,
@@ -3037,9 +3048,20 @@ public final class BenchProbeSelfTest {
                             Class<?> encCls = iso.loadClass("com.mojang.renderpearl.api.commands.CommandEncoder");
                             Class<?> viewCls = iso.loadClass("com.mojang.renderpearl.api.textures.GpuTextureView");
                             Object surf = surfCls.getDeclaredConstructor().newInstance();
+                            // Also load SDLVideo directly inside the isolating loader (matches Fabric Knot OpenGL)
+                            // and verify SDL_GL_SwapWindow runs without NoClassDefFoundError and preserves return values.
+                            Class<?> isoSdl = iso.loadClass("org.lwjgl.sdl.SDLVideo");
+                            Method mIsoSwap = isoSdl.getMethod("SDL_GL_SwapWindow", long.class);
+                            if (!Boolean.TRUE.equals(mIsoSwap.invoke(null, 89L))) throw new AssertionError("iso swap odd");
+                            if (!Boolean.FALSE.equals(mIsoSwap.invoke(null, 88L))) throw new AssertionError("iso swap even");
                             // Load SDLVideo AFTER FrontendGpuSurface (overwrites swapCl with AppClassLoader)
                             // and invoke SDL_GL_SwapWindow inside present() (simulating OpenGL GlSurface.present).
-                            Runnable innerSwap = () -> org.lwjgl.sdl.SDLVideo.SDL_GL_SwapWindow(77L);
+                            Runnable innerSwap = () -> {
+                                try {
+                                    if (!Boolean.TRUE.equals(mIsoSwap.invoke(null, 77L))) throw new AssertionError("iso inner");
+                                } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
+                                org.lwjgl.sdl.SDLVideo.SDL_GL_SwapWindow(77L);
+                            };
                             surfCls.getField("onInnerPresent").set(surf, innerSwap);
                             Object view = Proxy.newProxyInstance(iso, new Class<?>[] { viewCls }, (p, m, a) -> null);
                             Method mBlit = surfCls.getMethod("blitFromTexture", encCls, viewCls);
@@ -3074,6 +3096,12 @@ public final class BenchProbeSelfTest {
             var sdlErrs = ClassFile.of().verify(sdlHl);
             check(sdlErrs.isEmpty(), "headless synthetic SDLVideo verifies: " + sdlErrs);
             check(BenchProbeAgent.transformClass("org/lwjgl/sdl/SDLVideo", sdlHl) == null, "headless SDLVideo transform is idempotent");
+            assertOnlyJavaClassRefsAdded(sdlOrig, sdlHl, "synthetic SDLVideo (BenchProbe headless)", Set.of());
+            System.setProperty("marrow.headless", "false");
+            byte[] sdlNonHl = BenchProbeAgent.transformClass("org/lwjgl/sdl/SDLVideo", sdlOrig);
+            check(sdlNonHl != null && ClassFile.of().verify(sdlNonHl).isEmpty(), "non-headless synthetic SDLVideo verifies");
+            assertOnlyJavaClassRefsAdded(sdlOrig, sdlNonHl, "synthetic SDLVideo (BenchProbe non-headless)", Set.of());
+            System.setProperty("marrow.headless", "true");
 
             // 3. FrontendGpuSurface present() + blitFromTexture() transform verifies, is idempotent, and adds only java.* ClassEntries.
             byte[] surfPatched = BenchProbeAgent.transformClass("com/mojang/renderpearl/frontend/FrontendGpuSurface", surfOrig);
@@ -3183,9 +3211,61 @@ public final class BenchProbeSelfTest {
                     }
                 }
             }
+            // 6. Real Minecraft 26.4.1 SDLVideo.class verification from MARROW_MC264_CP when available.
+            verifyRealSdlVideoFromMc264Cp();
         } finally {
             if (prevHl == null) System.clearProperty("marrow.headless"); else System.setProperty("marrow.headless", prevHl);
             if (prevProbeHl == null) System.clearProperty("marrow.probe.headless"); else System.setProperty("marrow.probe.headless", prevProbeHl);
+        }
+    }
+
+    private static void verifyRealSdlVideoFromMc264Cp() throws Exception {
+        String cp = System.getenv("MARROW_MC264_CP");
+        if (cp == null || cp.isBlank()) return;
+        Path sdlJar = null;
+        Path coreJar = null;
+        for (String part : cp.split(Pattern.quote(File.pathSeparator))) {
+            String trimmed = part.trim();
+            if (trimmed.isEmpty() || !trimmed.endsWith(".jar")) continue;
+            Path p = Path.of(trimmed);
+            String fn = p.getFileName().toString();
+            if (fn.contains("natives") || !Files.isRegularFile(p)) continue;
+            if (fn.startsWith("lwjgl-sdl-")) sdlJar = p;
+            else if (fn.matches("lwjgl-[0-9].*\\.jar")) coreJar = p;
+        }
+        if (sdlJar == null || coreJar == null) return;
+        try (var ucl = new java.net.URLClassLoader(
+                new java.net.URL[] { sdlJar.toUri().toURL(), coreJar.toUri().toURL() },
+                BenchProbeSelfTest.class.getClassLoader());
+             JarFile jf = new JarFile(sdlJar.toFile())) {
+            JarEntry je = jf.getJarEntry("org/lwjgl/sdl/SDLVideo.class");
+            check(je != null, sdlJar.getFileName() + " contains SDLVideo.class");
+            byte[] raw = jf.getInputStream(je).readAllBytes();
+            ClassHierarchyResolver chr = ClassHierarchyResolver.ofResourceParsing(ucl)
+                .orElse(ClassHierarchyResolver.defaultResolver())
+                .orElse(cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(java.lang.constant.ConstantDescs.CD_Object));
+            ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(chr));
+
+            System.setProperty("marrow.headless", "false");
+            byte[] nonHl = BenchProbeAgent.transformClass("org/lwjgl/sdl/SDLVideo", raw);
+            check(nonHl != null, "BenchProbe transforms real 26.4.1 SDLVideo.class (non-headless)");
+            var nonHlErrs = cf.verify(nonHl);
+            check(nonHlErrs.isEmpty(), "real SDLVideo (non-headless) verifies: " + nonHlErrs);
+            check(BenchProbeAgent.transformClass("org/lwjgl/sdl/SDLVideo", nonHl) == null,
+                "real SDLVideo (non-headless) transform is idempotent");
+            assertOnlyJavaClassRefsAdded(raw, nonHl, "real SDLVideo (non-headless)", Set.of());
+
+            System.setProperty("marrow.headless", "true");
+            byte[] hl = BenchProbeAgent.transformClass("org/lwjgl/sdl/SDLVideo", raw);
+            check(hl != null, "BenchProbe transforms real 26.4.1 SDLVideo.class (headless)");
+            var hlErrs = cf.verify(hl);
+            check(hlErrs.isEmpty(), "real SDLVideo (headless) verifies: " + hlErrs);
+            check(BenchProbeAgent.transformClass("org/lwjgl/sdl/SDLVideo", hl) == null,
+                "real SDLVideo (headless) transform is idempotent");
+            assertOnlyJavaClassRefsAdded(raw, hl, "real SDLVideo (headless)", Set.of());
+
+            System.out.println("[BenchProbeSelfTest] OK real 26.4.1 SDLVideo verified ("
+                + sdlJar.getFileName() + ": raw=" + raw.length + " nonHl=" + nonHl.length + " hl=" + hl.length + " B)");
         }
     }
 
