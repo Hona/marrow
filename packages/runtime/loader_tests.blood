@@ -8889,3 +8889,423 @@ test "per_slot_fused_pack_root_quarantine_keeps_siblings_and_dyn_slot" {
         assert core.loader.slots[12u64].dyn_slot == NO_DYN_SLOT
     }
 }
+
+priv struct MockSavedState {
+    priv loaded: Vec<str>
+    priv save_payload: str
+    priv deserialized: Vec<str>
+    priv trap_on_tick: bool
+    priv trap_seq: u32
+}
+
+priv layer MockSavedDyn(h: u64): LoaderDyn needs { sys.SysC } {
+    fn load_slot(dyn_slot: u32, path_bytes: [u8], _shadow_bytes: [u8]) -> i32 {
+        let st: MockSavedState = std.hot.box_take<MockSavedState>(h)
+        st.loaded[dyn_slot.to_u64()] = bytes_to_str(path_bytes)
+        std.hot.box_put<MockSavedState>(h, move st)
+        0i32
+    }
+    fn call(dyn_slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        let st: MockSavedState = std.hot.box_take<MockSavedState>(h)
+        defer std.hot.box_put<MockSavedState>(h, move st)
+        let path: str = st.loaded[dyn_slot.to_u64()].clone()
+        if op == wire.BMOD_OP_ABI_VER {
+            return abi_vtable.ABI_VTABLE_VERSION.to_i64()
+        }
+        if op == wire.BMOD_OP_EXPORT_VTBL {
+            let id_hash: u64 = if path.starts_with("other") { 0x6203_0002u64 } else { 0x6203_0001u64 }
+            sys.SysC.msys_mem_write(a0, lt_make_valid_header(wire.HOOK_CLIENT_TICK, abi_vtable.SVC_BIT_CORE, id_hash))
+            return abi_vtable.BMOD_HEADER_BYTES.to_i64()
+        }
+        if op == wire.BMOD_OP_INIT {
+            if path == "bad.so" {
+                mock_write_trap(mut trap_out, "init boom")
+            }
+            return 0i64
+        }
+        if op == wire.BMOD_OP_SERIALIZE {
+            let n: u64 = st.save_payload.len()
+            if n > 0u64 {
+                sys.SysC.msys_mem_write(a0, st.save_payload)
+            }
+            return n.to_i64()
+        }
+        if op == wire.BMOD_OP_DESERIALIZE {
+            let raw: Vec<u8> = read_abi_bytes(a0, a1)
+            st.deserialized.push("${path}:${bytes_to_str(raw.view_of())}")
+            return 0i64
+        }
+        if op == wire.BMOD_OP_DISPATCH && st.trap_on_tick {
+            st.trap_seq += 1u32
+            mock_write_trap(mut trap_out, "tick boom #${st.trap_seq}")
+        }
+        0i64
+    }
+    fn retire_slot(dyn_slot: u32) -> str {
+        let st: MockSavedState = std.hot.box_take<MockSavedState>(h)
+        st.loaded[dyn_slot.to_u64()] = ""
+        std.hot.box_put<MockSavedState>(h, move st)
+        ""
+    }
+}
+
+priv fn lt_take_deserialized(h: u64) -> Vec<str> {
+    let st: MockSavedState = std.hot.box_take<MockSavedState>(h)
+    let out: Vec<str> = std.mem.take<Vec<str>>(mut st.deserialized)
+    std.hot.box_put<MockSavedState>(h, move st)
+    out
+}
+
+priv fn lt_set_save_payload(h: u64, payload: str, trap_on_tick: bool) {
+    let st: MockSavedState = std.hot.box_take<MockSavedState>(h)
+    st.save_payload = payload.clone()
+    st.trap_on_tick = trap_on_tick
+    std.hot.box_put<MockSavedState>(h, move st)
+}
+
+test "saved_state_survives_trap_quarantine_and_updates_on_clean_reload" {
+    provide { sys.SysC, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        rt_gl_aux_reset_offline()
+        RtC.mrt_slot_caps_reset_all()
+        defer {
+            RtC.mrt_slot_caps_reset_all()
+            rt_gl_aux_reset_offline()
+        }
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        defer {
+            let _mine: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+        let st_h: u64 = std.hot.box_new<MockSavedState>(MockSavedState {
+            loaded: Vec.filled<str>(256u64, ""),
+            save_payload: "good-v1",
+            deserialized: Vec.new<str>(),
+            trap_on_tick: false,
+            trap_seq: 0u32,
+        })
+        defer {
+            let _drop: MockSavedState = std.hot.box_take<MockSavedState>(st_h)
+        }
+        let now_h: u64 = std.hot.box_new<u64>(0u64)
+        defer {
+            let _drop_now: u64 = std.hot.box_take<u64>(now_h)
+        }
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.initialized = true
+        let slot: u32 = 8u32
+        let idx: u64 = slot.to_u64()
+        let empty: [FusedSiblingEntry; 0] = []
+        let caps: u64 = abi_vtable.SVC_BIT_CORE
+
+        provide { MockSavedDyn(st_h), MockVarClock(now_h) } {
+            // Initial load of v1 receives no saved state.
+            assert load_bmod_file_into_with_dyn(mut core.loader, slot, "v1.so", 0u64, caps, caps, wire.MC_26_1_2, empty) == 8i32
+            assert lt_take_deserialized(st_h).len() == 0u64
+            assert core.loader.slots[idx].saved_state.len() == 0u64
+
+            // Reload v1 -> v2 captures "good-v1", passes it to v2, and retains it in saved_state.
+            assert reload_slot_with_dyn(mut core, slot, "v2.so") is .Ok
+            let d2: Vec<str> = lt_take_deserialized(st_h)
+            assert d2.len() == 2u64 && d2[0u64] == "v2.so:good-v1" && d2[1u64] == "v2.so:good-v1"
+            assert bytes_to_str(core.loader.slots[idx].saved_state.view_of()) == "good-v1"
+
+            // A failed rehearsal leaves v2 running and does not drop the retained snapshot.
+            lt_set_save_payload(st_h, "transient-v2", true)
+            assert reload_slot_with_dyn(mut core, slot, "bad.so") is .Err
+            let _drop_bad: Vec<str> = lt_take_deserialized(st_h)
+            assert core.loader.slots[idx].active && !core.loader.slots[idx].quarantined
+            assert bytes_to_str(core.loader.slots[idx].saved_state.view_of()) == "good-v1"
+
+            // Give v2 a live state handle, then trap 3 times within 60s into quarantine.
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            rt_state_handle_set(mut b0, slot, 42u64)
+            std.hot.box_put<HostBridge>(bh, move b0)
+            lt_set_clock(now_h, 10_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            lt_set_clock(now_h, 20_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            lt_set_clock(now_h, 30_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            assert !core.loader.slots[idx].active && core.loader.slots[idx].quarantined
+            assert core.loader.quarantined_count == 1u32
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert rt_state_handle_get(b1, slot) == 0u64
+            std.hot.box_put<HostBridge>(bh, move b1)
+
+            // A failed recovery build keeps the 7-byte snapshot intact.
+            match reload_slot_with_dyn(mut core, slot, "bad.so") {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.msg.contains("7 bytes of state"),
+            }
+            assert bytes_to_str(core.loader.slots[idx].saved_state.view_of()) == "good-v1"
+
+            // Reloading fixed v3 recovers "good-v1" via BMOD_OP_DESERIALIZE and keeps it retained.
+            lt_set_save_payload(st_h, "good-v3", false)
+            assert reload_slot_with_dyn(mut core, slot, "v3.so") is .Ok
+            let d3: Vec<str> = lt_take_deserialized(st_h)
+            assert d3.len() == 1u64 && d3[0u64] == "v3.so:good-v1"
+            assert core.loader.slots[idx].active && !core.loader.slots[idx].quarantined
+            assert bytes_to_str(core.loader.slots[idx].saved_state.view_of()) == "good-v1"
+
+            // Clean reload v3 -> v4 replaces "good-v1" with "good-v3".
+            assert reload_slot_with_dyn(mut core, slot, "v4.so") is .Ok
+            let d4: Vec<str> = lt_take_deserialized(st_h)
+            assert d4.len() == 2u64 && d4[1u64] == "v4.so:good-v3"
+            assert bytes_to_str(core.loader.slots[idx].saved_state.view_of()) == "good-v3"
+
+            // Healthy reload returning 0 bytes clears the retained snapshot so stale state is not reused.
+            lt_set_save_payload(st_h, "", true)
+            assert reload_slot_with_dyn(mut core, slot, "v5.so") is .Ok
+            assert lt_take_deserialized(st_h).len() == 0u64
+            assert core.loader.slots[idx].saved_state.len() == 0u64
+            lt_set_clock(now_h, 100_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            lt_set_clock(now_h, 110_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            lt_set_clock(now_h, 120_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            assert core.loader.slots[idx].quarantined
+            lt_set_save_payload(st_h, "good-v6", false)
+            assert reload_slot_with_dyn(mut core, slot, "v6.so") is .Ok
+            assert lt_take_deserialized(st_h).len() == 0u64
+
+            // unload_bmod_slot clears saved_state.
+            assert reload_slot_with_dyn(mut core, slot, "v7.so") is .Ok
+            assert bytes_to_str(core.loader.slots[idx].saved_state.view_of()) == "good-v6"
+            let _drop_v7: Vec<str> = lt_take_deserialized(st_h)
+            assert unload_bmod_slot(mut core.loader, slot)
+            assert core.loader.slots[idx].saved_state.len() == 0u64
+
+            // Clearing quarantine clears saved_state and allows a different mod_id to load cleanly.
+            lt_set_save_payload(st_h, "good-v1", false)
+            assert load_bmod_file_into_with_dyn(mut core.loader, slot, "v1.so", 0u64, caps, caps, wire.MC_26_1_2, empty) == 8i32
+            assert reload_slot_with_dyn(mut core, slot, "v2.so") is .Ok
+            let _drop_v2b: Vec<str> = lt_take_deserialized(st_h)
+            quarantine_slot(mut core.loader, slot, "manual")
+            assert bytes_to_str(core.loader.slots[idx].saved_state.view_of()) == "good-v1"
+            clear_slot_quarantine(mut core.loader, slot)
+            assert core.loader.slots[idx].saved_state.len() == 0u64
+            lt_set_save_payload(st_h, "other-state", false)
+            assert load_bmod_file_into_with_dyn(mut core.loader, slot, "other.so", 0u64, caps, caps, wire.MC_26_1_2, empty) == 8i32
+            assert lt_take_deserialized(st_h).len() == 0u64
+            assert reload_slot_with_dyn(mut core, slot, "other2.so") is .Ok
+            assert bytes_to_str(core.loader.slots[idx].saved_state.view_of()) == "other-state"
+
+            // loader_shutdown_all clears saved_state across slots.
+            loader_shutdown_all(mut core.loader)
+            assert core.loader.slots[idx].saved_state.len() == 0u64
+        }
+    }
+}
+
+priv struct MockPerSlotSavedState {
+    priv loaded: Vec<str>
+    priv payloads: Vec<str>
+    priv serialized_offsets: Vec<u32>
+    priv last_deserialized: Vec<u8>
+    priv trap_offset: u32
+    priv trap_enabled: bool
+}
+
+priv fn lt_decode_tlv_records(raw: [u8]) -> str {
+    let out: str = ""
+    let at: u64 = 0u64
+    while at + 8u64 <= raw.len() {
+        let s: u32 = wire.get_u32_le(raw, at)
+        let n: u64 = wire.get_u32_le(raw, at + 4u64).to_u64()
+        let end: u64 = at + 8u64 + n
+        assert end <= raw.len()
+        if out.len() > 0u64 {
+            out.push(";")
+        }
+        out.push("${s}=${bytes_to_str(raw[at + 8u64..end])}")
+        at = end
+    }
+    assert at == raw.len()
+    out
+}
+
+priv layer MockPerSlotSavedDyn(h: u64): LoaderDyn needs { sys.SysC } {
+    fn load_slot(dyn_slot: u32, path_bytes: [u8], _shadow_bytes: [u8]) -> i32 {
+        let st: MockPerSlotSavedState = std.hot.box_take<MockPerSlotSavedState>(h)
+        st.loaded[dyn_slot.to_u64()] = bytes_to_str(path_bytes)
+        std.hot.box_put<MockPerSlotSavedState>(h, move st)
+        0i32
+    }
+    fn call(_dyn_slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        let st: MockPerSlotSavedState = std.hot.box_take<MockPerSlotSavedState>(h)
+        defer std.hot.box_put<MockPerSlotSavedState>(h, move st)
+        if op == wire.BMOD_OP_ABI_VER {
+            return abi_vtable.ABI_VTABLE_VERSION.to_i64()
+        }
+        if op == wire.BMOD_OP_EXPORT_VTBL {
+            sys.SysC.msys_mem_write(a0, mock_per_slot_header(wire.HOOK_CLIENT_TICK, abi_vtable.SVC_BIT_CORE, 0x6203_0003u64))
+            return abi_vtable.BMOD_HEADER_BYTES.to_i64()
+        }
+        if op == wire.BMOD_OP_SERIALIZE && (a1 & abi_vtable.BMOD_DISPATCH_SLOT_TAG) != 0u64 {
+            let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64).to_u32()
+            st.serialized_offsets.push(off)
+            if off.to_u64() >= st.payloads.len() {
+                return 0i64
+            }
+            let body: str = st.payloads[off.to_u64()]
+            if body.len() == 0u64 {
+                return 0i64
+            }
+            let rec: std.bytes.Bytes = std.bytes.Bytes.new()
+            rec.push_u32_le(off)
+            rec.push_u32_le(body.len().to_u32())
+            rec.push_str(body)
+            let v: Vec<u8> = std.bytes.Bytes.into_vec(move rec)
+            sys.SysC.msys_mem_write(a0, v.view_of())
+            return v.len().to_i64()
+        }
+        if op == wire.BMOD_OP_DESERIALIZE {
+            st.last_deserialized = read_abi_bytes(a0, a1)
+            return 0i64
+        }
+        if op == wire.BMOD_OP_DISPATCH && st.trap_enabled {
+            let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64).to_u32()
+            if off == st.trap_offset {
+                mock_write_trap(mut trap_out, "child boom")
+            }
+        }
+        0i64
+    }
+    fn retire_slot(dyn_slot: u32) -> str {
+        let st: MockPerSlotSavedState = std.hot.box_take<MockPerSlotSavedState>(h)
+        st.loaded[dyn_slot.to_u64()] = ""
+        std.hot.box_put<MockPerSlotSavedState>(h, move st)
+        ""
+    }
+}
+
+test "per_slot_fused_pack_merges_fresh_sibling_state_with_quarantined_saved_state" {
+    provide { sys.SysC, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        rt_gl_aux_reset_offline()
+        RtC.mrt_slot_caps_reset_all()
+        defer {
+            RtC.mrt_slot_caps_reset_all()
+            rt_gl_aux_reset_offline()
+        }
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        defer {
+            let _mine: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+        let init_payloads: Vec<str> = Vec.new<str>()
+        init_payloads.push("a1")
+        init_payloads.push("t1")
+        init_payloads.push("g1")
+        let st_h: u64 = std.hot.box_new<MockPerSlotSavedState>(MockPerSlotSavedState {
+            loaded: Vec.filled<str>(256u64, ""),
+            payloads: move init_payloads,
+            serialized_offsets: Vec.new<u32>(),
+            last_deserialized: Vec.new<u8>(),
+            trap_offset: 1u32,
+            trap_enabled: false,
+        })
+        defer {
+            let _drop: MockPerSlotSavedState = std.hot.box_take<MockPerSlotSavedState>(st_h)
+        }
+        let now_h: u64 = std.hot.box_new<u64>(0u64)
+        defer {
+            let _drop_now: u64 = std.hot.box_take<u64>(now_h)
+        }
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.initialized = true
+        let base: u32 = 8u32
+        let pack: [FusedSiblingEntry; 3] = [
+            FusedSiblingEntry { id: "alpha", caps_mask: 0u64, hooks_mask: wire.HOOK_CLIENT_TICK },
+            FusedSiblingEntry { id: "trapper", caps_mask: 0u64, hooks_mask: wire.HOOK_CLIENT_TICK },
+            FusedSiblingEntry { id: "gamma", caps_mask: 0u64, hooks_mask: wire.HOOK_CLIENT_TICK },
+        ]
+        let all: u64 = abi_vtable.SVC_ALL_MASK
+
+        provide { MockPerSlotSavedDyn(st_h), MockVarClock(now_h) } {
+            assert load_bmod_file_into_with_dyn(mut core.loader, base, "v1.so", 0u64, all, all, wire.MC_26_1_2, pack) == 8i32
+            assert reload_slot_with_dyn(mut core, base, "v2.so") is .Ok
+            assert lt_decode_tlv_records(core.loader.slots[8u64].saved_state.view_of()) == "0=a1;1=t1;2=g1"
+
+            // Advance healthy siblings and trap child offset 1 (slot 9) into quarantine.
+            let s1: MockPerSlotSavedState = std.hot.box_take<MockPerSlotSavedState>(st_h)
+            s1.payloads[0u64] = "a2"
+            s1.payloads[1u64] = "t-broken"
+            s1.payloads[2u64] = "g2"
+            s1.trap_offset = 1u32
+            s1.trap_enabled = true
+            std.hot.box_put<MockPerSlotSavedState>(st_h, move s1)
+            lt_set_clock(now_h, 10_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            lt_set_clock(now_h, 20_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            lt_set_clock(now_h, 30_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            assert core.loader.slots[9u64].quarantined && core.loader.slots[8u64].active && core.loader.slots[10u64].active
+
+            // Reload merges fresh state for 0 and 2 with last good saved record for quarantined 1.
+            let s2: MockPerSlotSavedState = std.hot.box_take<MockPerSlotSavedState>(st_h)
+            s2.serialized_offsets.clear()
+            s2.trap_enabled = false
+            std.hot.box_put<MockPerSlotSavedState>(st_h, move s2)
+            assert reload_slot_with_dyn(mut core, 9u32, "v3.so") is .Ok
+            let s3: MockPerSlotSavedState = std.hot.box_take<MockPerSlotSavedState>(st_h)
+            assert s3.serialized_offsets.len() == 2u64
+            assert s3.serialized_offsets[0u64] == 0u32 && s3.serialized_offsets[1u64] == 2u32
+            assert lt_decode_tlv_records(s3.last_deserialized.view_of()) == "0=a2;1=t1;2=g2"
+            std.hot.box_put<MockPerSlotSavedState>(st_h, move s3)
+            assert lt_decode_tlv_records(core.loader.slots[8u64].saved_state.view_of()) == "0=a2;1=t1;2=g2"
+
+            // Healthy child returning 0 bytes drops its stale record; root quarantine still preserves offset 0.
+            let s4: MockPerSlotSavedState = std.hot.box_take<MockPerSlotSavedState>(st_h)
+            s4.payloads[0u64] = "a3"
+            s4.payloads[1u64] = "t3"
+            s4.payloads[2u64] = ""
+            std.hot.box_put<MockPerSlotSavedState>(st_h, move s4)
+            assert reload_slot_with_dyn(mut core, base, "v4.so") is .Ok
+            assert lt_decode_tlv_records(core.loader.slots[8u64].saved_state.view_of()) == "0=a3;1=t3"
+
+            let s5: MockPerSlotSavedState = std.hot.box_take<MockPerSlotSavedState>(st_h)
+            s5.payloads[0u64] = "a-broken"
+            s5.payloads[1u64] = "t4"
+            s5.payloads[2u64] = ""
+            s5.trap_offset = 0u32
+            s5.trap_enabled = true
+            std.hot.box_put<MockPerSlotSavedState>(st_h, move s5)
+            lt_set_clock(now_h, 100_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            lt_set_clock(now_h, 110_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            lt_set_clock(now_h, 120_000_000_000u64)
+            let _ = dispatch_dynamic_mods_with(mut core, 0u64, wire.HOOK_CLIENT_TICK)
+            assert core.loader.slots[8u64].quarantined && core.loader.slots[9u64].active && core.loader.slots[10u64].active
+
+            let s6: MockPerSlotSavedState = std.hot.box_take<MockPerSlotSavedState>(st_h)
+            s6.serialized_offsets.clear()
+            s6.trap_enabled = false
+            std.hot.box_put<MockPerSlotSavedState>(st_h, move s6)
+            assert reload_slot_with_dyn(mut core, 9u32, "v5.so") is .Ok
+            let s7: MockPerSlotSavedState = std.hot.box_take<MockPerSlotSavedState>(st_h)
+            assert s7.serialized_offsets.len() == 2u64
+            assert s7.serialized_offsets[0u64] == 1u32 && s7.serialized_offsets[1u64] == 2u32
+            assert lt_decode_tlv_records(s7.last_deserialized.view_of()) == "0=a3;1=t4"
+            std.hot.box_put<MockPerSlotSavedState>(st_h, move s7)
+        }
+        assert unload_bmod_slot(mut core.loader, 9u32)
+        assert core.loader.slots[8u64].saved_state.len() == 0u64
+    }
+}

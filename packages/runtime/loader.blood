@@ -99,8 +99,8 @@ pub struct BmodSlot {
     pub mods: Vec<FusedSiblingEntry>
     /// `abi_vtable.SVC_BIT_*` services that pack was granted. A reload never gets more.
     pub pack_caps: u64
-    /// State that the stopped module saved for a next one that then did not start. The next that does
-    /// start gets it.
+    /// Last good serialized state snapshot kept across reloads so a recovery build still receives
+    /// it if the running build fails to start or traps into quarantine.
     pub saved_state: Vec<u8>
     /// Little-endian encoded 152-byte `abi_vtable.MarrowServiceVtable` snapshot for this slot.
     pub vtable_bytes: [u8; 152]
@@ -1034,6 +1034,8 @@ pub fn clear_slot_quarantine(mut ldr: BmodLoader, slot: u32) needs { RtC } {
         }
         if !loader_pack_has_active_or_quarantined_slot(ldr, root) {
             let (_droot, cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, root)
+            ldr.slots[idx].saved_state.clear()
+            ldr.slots[idx].mod_id_hash = 0u64
             if cnt > 0u32 {
                 reset_bridge_slot_range(root, cnt)
             }
@@ -1047,6 +1049,8 @@ pub fn clear_slot_quarantine(mut ldr: BmodLoader, slot: u32) needs { RtC } {
     ldr.slots[idx].trap_window_len = 0u32
     if !ldr.slots[idx].active {
         let (_droot, cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, root)
+        ldr.slots[idx].saved_state.clear()
+        ldr.slots[idx].mod_id_hash = 0u64
         if cnt == 0u32 {
             reset_bridge_slot_state(root)
             sync_slot_c_state(root, false, false, 0u64)
@@ -1448,10 +1452,38 @@ priv fn save_module_state(dyn_slot: u32) -> Result<Vec<u8>, str> needs { sys.Sys
     .Ok(move out)
 }
 
+// Copies `(slot_offset: u32, len: u32, bytes)` records for `slot_offset` from a previous
+// per-slot fused pack snapshot into `out`, stopping cleanly on truncated trailing data.
+priv fn append_saved_slot_records(
+    mut out: std.bytes.Bytes,
+    saved: [u8],
+    slot_offset: u32,
+    cap_eff: u64,
+) -> Result<(), str> {
+    let at: u64 = 0u64
+    while at + 8u64 <= saved.len() {
+        let rec_slot: u32 = wire.get_u32_le(saved, at)
+        let rec_len: u64 = wire.get_u32_le(saved, at + 4u64).to_u64()
+        let total: u64 = 8u64 + rec_len
+        if total > saved.len() - at {
+            break
+        }
+        if rec_slot == slot_offset {
+            if total > cap_eff - out.len() {
+                return .Err("bmod BMOD_OP_SERIALIZE failed (exceeded limit ${cap_eff} bytes)")
+            }
+            out.push_bytes(saved[at..at + total])
+        }
+        at += total
+    }
+    .Ok(())
+}
+
 priv fn save_module_state_for_pack(
     ldr: BmodLoader,
     root: u32,
     run_len: u32,
+    prev_saved: [u8],
 ) -> Result<Vec<u8>, str> needs { sys.SysC, RtC, LoaderDyn } {
     let ridx: u64 = root.to_u64()
     if root >= MAX_MOD_SLOTS || ridx >= ldr.slots.len() || !ldr.per_slot_dispatch[ridx] || run_len == 0u32 {
@@ -1491,6 +1523,11 @@ priv fn save_module_state_for_pack(
                 let chunk: Vec<u8> = Vec.filled<u8>(rc_u, 0u8)
                 sys.SysC.msys_mem_copy(RtC.mrt_scratch_addr(), mut chunk.view_of_mut())
                 combined.push_bytes(chunk.view_of())
+            }
+        } else {
+            match append_saved_slot_records(mut combined, prev_saved, k, cap_eff) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(move error),
             }
         }
         k += 1u32
@@ -1779,10 +1816,18 @@ priv fn install_module(
         },
     }
 
-    let state: Vec<u8> = std.mem.take<Vec<u8>>(mut ldr.slots[idx].saved_state)
+    let prev_saved: Vec<u8> = std.mem.take<Vec<u8>>(mut ldr.slots[idx].saved_state)
+    let same_mod: bool = ldr.slots[idx].mod_id_hash == next.mod_id_hash
+    let state: Vec<u8> = Vec.new<u8>()
     let state_error: str = ""
     if running {
-        match save_module_state_for_pack(ldr, slot, run_len) {
+        let empty_saved: [u8; 0] = []
+        let save_res: Result<Vec<u8>, str> = if same_mod {
+            save_module_state_for_pack(ldr, slot, run_len, prev_saved.view_of())
+        } else {
+            save_module_state_for_pack(ldr, slot, run_len, empty_saved)
+        }
+        match move save_res {
             .Ok { value } => {
                 state = move value
             },
@@ -1791,9 +1836,12 @@ priv fn install_module(
             },
         }
         if rehearse_module(mut ldr, slot, run_len, mods, next, frame_addr, state.view_of()) is .Err(error) {
+            ldr.slots[idx].saved_state = move prev_saved
             let _trap: str = LoaderDyn.retire_slot(next.dyn_slot)
             return .Err(move error)
         }
+    } else if same_mod {
+        state = move prev_saved
     }
 
     if ldr.slots[idx].dyn_slot != NO_DYN_SLOT {
@@ -1855,13 +1903,16 @@ priv fn install_module(
         ldr.slots[idx].dyn_slot = next.dyn_slot
         ldr.slots[idx].path = path.clone()
         ldr.slots[idx].vtable_bytes = next.vtable
+        ldr.slots[idx].mod_id_hash = next.mod_id_hash
         ldr.slots[idx].last_us = 0u32
         ldr.slots[idx].trap_window_ns = [0u64; 3]
         ldr.slots[idx].trap_window_len = 0u32
     }
+    let state_bytes: u64 = state.len()
+    ldr.slots[idx].saved_state = move state
     ldr.quarantined_count = loader_recompute_quarantined_count(ldr)
     ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
-    .Ok(BmodInstalled { state_bytes: state.len(), state_error: move state_error })
+    .Ok(BmodInstalled { state_bytes: state_bytes, state_error: move state_error })
 }
 
 priv fn load_bmod_file_into_with_dyn(
