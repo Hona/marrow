@@ -6928,17 +6928,7 @@ priv fn svc_dispatch_data(
         let found: Option<u32> = b_sl75[0u64].sim.def_ids.lookup(svc_def_lookup_key(table_idx, id_hash))
         if found.is_none() {
             sync_bridge_content_pack(mut b_sl75[0u64])
-            found = content.find_index(b_sl75[0u64].sim.content_pack.view_of(), table_idx.to_u64(), id_hash)
-            if found.is_none() {
-                let ei: u64 = 0u64
-                while ei < b_sl75[0u64].extra_content_packs.len() {
-                    if content.find_index(b_sl75[0u64].extra_content_packs[ei].view_of(), table_idx.to_u64(), id_hash) is .Some(id) {
-                        found = .Some(id)
-                        break
-                    }
-                    ei += 1u64
-                }
-            }
+            found = rt_bridge_find_def_id(b_sl75[0u64], table_idx, id_hash)
         }
         rt_box_put<HostBridge>(bh, move b_bx75)
         match found {
@@ -6959,17 +6949,7 @@ priv fn svc_dispatch_data(
         let found: Option<u64> = b_sl76[0u64].sim.canonical_hashes.lookup(svc_def_hash_key(table_idx, def_id))
         if found.is_none() {
             sync_bridge_content_pack(mut b_sl76[0u64])
-            found = svc_mcnt_id_hash(b_sl76[0u64].sim.content_pack.view_of(), table_idx, def_id)
-            if found.is_none() {
-                let ei: u64 = 0u64
-                while ei < b_sl76[0u64].extra_content_packs.len() {
-                    if svc_mcnt_id_hash(b_sl76[0u64].extra_content_packs[ei].view_of(), table_idx, def_id) is .Some(h) {
-                        found = .Some(h)
-                        break
-                    }
-                    ei += 1u64
-                }
-            }
+            found = rt_bridge_canonical_hash(b_sl76[0u64], table_idx, def_id)
         }
         rt_box_put<HostBridge>(bh, move b_bx76)
         match found {
@@ -7189,7 +7169,7 @@ priv fn svc_dispatch_decoded(
                 if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
                 let b_bx80: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                 let b_sl80: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx80)
-                let open: bool = b_sl80[0u64].screen_open || b_sl80[0u64].active_screen_id != 0u32
+                let open: bool = b_sl80[0u64].screen_open || rt_bridge_has_marrow_screen(b_sl80[0u64])
                 let frame_addr: u64 = b_sl80[0u64].frame_addr
                 rt_box_put<HostBridge>(bh, move b_bx80)
                 let resolved: bool = if !open && frame_addr != 0u64 {

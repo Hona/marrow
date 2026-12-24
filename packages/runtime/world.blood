@@ -447,17 +447,7 @@ priv fn rtw_resolve_canon_hash(b: HostBridge, table_idx: u8, def_id: u32) -> Opt
     if b.sim.canonical_hashes.lookup(rtw_def_hash_key(table_idx, def_id)) is .Some(h) {
         return .Some(h)
     }
-    if svc_mcnt_id_hash(b.sim.content_pack.view_of(), table_idx, def_id) is .Some(h) {
-        return .Some(h)
-    }
-    let ei: u64 = 0u64
-    while ei < b.extra_content_packs.len() {
-        if svc_mcnt_id_hash(b.extra_content_packs[ei].view_of(), table_idx, def_id) is .Some(h) {
-            return .Some(h)
-        }
-        ei += 1u64
-    }
-    .None
+    rt_bridge_canonical_hash(b, table_idx, def_id)
 }
 
 priv fn rtw_tag_has(mut b: HostBridge, tag_hash: u64, key: resource.ResourceKey) -> bool needs { sys.SysC } {
@@ -2094,6 +2084,17 @@ priv fn rtw_resolve_storage_id_name(
                 return .Some(s)
             }
         }
+        if b.extra_content_packs.len() > 0u64 {
+            if rt_bridge_canonical_hash(b, tbl, def_id) is .Some(canon_hash) {
+                if b.item_id_names.lookup(canon_hash) is .Some(s) {
+                    if s.len() > 0u64 {
+                        return .Some(s)
+                    }
+                }
+                return rtw_lookup_mcnt_hash_all(b, kind, canon_hash)
+            }
+            return .None
+        }
     }
     rtw_mcnt_name_by_def_id(b.sim.content_pack.view_of(), kind, def_id)
 }
@@ -2633,8 +2634,12 @@ priv fn rtw_open_screen(
         b.sim.gui_screen_id = screen_id.to_u32()
     }
     b.active_screen_id = screen_id.to_u32()
+    b.marrow_screen_open = true
+    b.marrow_screen_host_acked = false
     b.screen_open = true
-    let cancel_bits: u32 = if screen_id != 0u16 && b.current_event.hook_id == 22u16 {
+    // Consume vanilla handling when opening a screen from HOOK_BLOCK_INTERACT (22) or HOOK_ITEM_ACTION (35).
+    let hid: u16 = b.current_event.hook_id
+    let cancel_bits: u32 = if hid == 22u16 || hid == 35u16 {
         wire.OUT_CANCEL_INTERACT | wire.OUT_CANCEL_EVENT
     } else {
         0u32
@@ -3398,6 +3403,8 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
                 return false
             }
             b_sl33[0u64].active_screen_id = 0u32
+            b_sl33[0u64].marrow_screen_open = false
+            b_sl33[0u64].marrow_screen_host_acked = false
             b_sl33[0u64].screen_open = false
             return true
         }
@@ -3414,6 +3421,8 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             b_sl33[0u64].sim.gui_screen_open = false
             b_sl33[0u64].sim.gui_screen_id = 0u32
             b_sl33[0u64].active_screen_id = 0u32
+            b_sl33[0u64].marrow_screen_open = false
+            b_sl33[0u64].marrow_screen_host_acked = false
             b_sl33[0u64].screen_open = false
             true
         } else {
@@ -3602,9 +3611,10 @@ priv fn rtw_push_close_screen_cmd(b: HostBridge, player_id: u32, flags: u16) -> 
 
 /// Opens mod screen `screen_id` for the local client on `b`, emitting `wire.CMD_OPEN_SCREEN`
 /// (`flags = 1`, player `0`) first when a command ring is attached, and frees the cursor. Returns
-/// `false` without changing anything when `screen_id` is `0`, a screen is open, or the ring is full.
+/// `false` without changing anything when `screen_id` is `0` (reserved here, unlike
+/// `WorldWrite.open_screen`, which accepts `0`), a screen is open, or the ring is full.
 pub fn rtw_open_local_screen(mut b: HostBridge, screen_id: u16) -> bool needs { sys.SysC } {
-    if screen_id == 0u16 || b.screen_open || b.active_screen_id != 0u32 {
+    if screen_id == 0u16 || b.screen_open || rt_bridge_has_marrow_screen(b) {
         return false
     }
     if b.frame_addr != 0u64 && raw_read_u32(b.frame_addr + wire.HF_MC_SCREEN_OPEN) != 0u32 {
@@ -3622,6 +3632,8 @@ pub fn rtw_open_local_screen(mut b: HostBridge, screen_id: u16) -> bool needs { 
         b.sim.gui_screen_id = screen_id.to_u32()
     }
     b.active_screen_id = screen_id.to_u32()
+    b.marrow_screen_open = true
+    b.marrow_screen_host_acked = false
     b.screen_open = true
     b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
     true
@@ -3649,7 +3661,7 @@ pub fn rtw_close_local_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
         0u32
     }
     let container: bool = (shown & RT_MC_SCREEN_CONTAINER) != 0u32
-    let own: bool = b.active_screen_id != 0u32 || b.sim.gui_screen_open || (shown & RT_MC_SCREEN_MARROW) != 0u32
+    let own: bool = rt_bridge_has_marrow_screen(b) || b.sim.gui_screen_open || (shown & RT_MC_SCREEN_MARROW) != 0u32
     if !container && !own {
         return false
     }
@@ -3668,6 +3680,8 @@ pub fn rtw_close_local_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
 
 priv fn rtw_forget_screen(mut b: HostBridge) {
     b.active_screen_id = 0u32
+    b.marrow_screen_open = false
+    b.marrow_screen_host_acked = false
     b.screen_open = false
     b.sim.gui_screen_open = false
     b.sim.gui_screen_id = 0u32
@@ -3966,73 +3980,11 @@ priv const RT_EFFECT_FLAG_AMBIENT: u8 = 1u8 << 0u8
 /// `CMD_EFFECT_SYNC` flags bit 1: show status effect particles on the target entity.
 priv const RT_EFFECT_FLAG_SHOW_PARTICLES: u8 = 1u8 << 1u8
 
-priv fn rtw_collect_effect_hashes_from(raw: [u8], mut out: Vec<u64>) {
-    let n: u32 = content.count_of(raw, content.TBL_EFFECT)
-    let i: u32 = 0u32
-    while i < n {
-        if content.effect_at(raw, i) is .Some(d) {
-            out.push(d.id_hash)
-        }
-        i += 1u32
-    }
-}
-
 priv fn rtw_resolve_mcnt_effect_id(b: HostBridge, effect_hash: u64) -> u16 {
-    let non_empty: u32 = 0u32
-    let only_slot: u64 = 0u64
-    let primary: [u8] = b.sim.content_pack.view_of()
-    if primary.len() > 0u64 && content.count_of(primary, content.TBL_EFFECT) > 0u32 {
-        non_empty += 1u32
-        only_slot = 0u64
-    }
-    let ei: u64 = 0u64
-    while ei < b.extra_content_packs.len() {
-        let eraw: [u8] = b.extra_content_packs[ei].view_of()
-        if eraw.len() > 0u64 && content.count_of(eraw, content.TBL_EFFECT) > 0u32 {
-            non_empty += 1u32
-            only_slot = ei + 1u64
+    if rt_bridge_find_def_id(b, content.TBL_EFFECT.to_u8(), effect_hash) is .Some(idx) {
+        if idx <= RT_MCNT_EFFECT_MAX_IDX {
+            return (RT_MCNT_EFFECT_ID_BASE + idx).to_u16()
         }
-        ei += 1u64
-    }
-    if non_empty == 0u32 {
-        return 0u16
-    }
-    if non_empty == 1u32 {
-        let raw: [u8] = if only_slot == 0u64 { primary } else { b.extra_content_packs[only_slot - 1u64].view_of() }
-        if content.find_index(raw, content.TBL_EFFECT, effect_hash) is .Some(idx) {
-            if idx <= RT_MCNT_EFFECT_MAX_IDX {
-                return (RT_MCNT_EFFECT_ID_BASE + idx).to_u16()
-            }
-        }
-        return 0u16
-    }
-    let hashes: Vec<u64> = Vec.new<u64>()
-    rtw_collect_effect_hashes_from(primary, mut hashes)
-    let mi: u64 = 0u64
-    while mi < b.extra_content_packs.len() {
-        rtw_collect_effect_hashes_from(b.extra_content_packs[mi].view_of(), mut hashes)
-        mi += 1u64
-    }
-    if hashes.len() > 1u64 {
-        std.slice.sort<u64>(mut hashes.view_of_mut())
-    }
-    let distinct_idx: u32 = 0u32
-    let hi: u64 = 0u64
-    while hi < hashes.len() {
-        let cur: u64 = hashes[hi]
-        if hi == 0u64 || cur != hashes[hi - 1u64] {
-            if cur == effect_hash {
-                if distinct_idx <= RT_MCNT_EFFECT_MAX_IDX {
-                    return (RT_MCNT_EFFECT_ID_BASE + distinct_idx).to_u16()
-                }
-                return 0u16
-            }
-            if cur > effect_hash {
-                return 0u16
-            }
-            distinct_idx += 1u32
-        }
-        hi += 1u64
     }
     0u16
 }
@@ -5451,7 +5403,7 @@ priv layer RuntimeData(h: u64): RtData needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx84)
         let b_sl84: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx84)
         sync_bridge_content_pack(mut b_sl84[0u64])
-        content.count_of(b_sl84[0u64].sim.content_pack.view_of(), content.TBL_BLOCK)
+        rt_bridge_table_count(b_sl84[0u64], content.TBL_BLOCK)
     }
     fn find_block(id_hash: u64) -> Option<content.BlockDef> {
         let b_bx85: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -5475,7 +5427,7 @@ priv layer RuntimeData(h: u64): RtData needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx86)
         let b_sl86: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx86)
         sync_bridge_content_pack(mut b_sl86[0u64])
-        content.count_of(b_sl86[0u64].sim.content_pack.view_of(), content.TBL_ITEM)
+        rt_bridge_table_count(b_sl86[0u64], content.TBL_ITEM)
     }
     fn find_item(id_hash: u64) -> Option<content.ItemDef> {
         let b_bx87: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

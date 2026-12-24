@@ -11956,6 +11956,468 @@ test "issue_56_escape_closes_active_screen_and_respects_cancel_and_focus" {
     }
 }
 
+test "open_screen_id_zero_escape_cancel_sync_and_active_hooks" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+        let se: u64 = test_glue_alloc_dual_ring(4096u64)
+        let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(f_addr)
+
+        assert rt_hook_bit_to_id(wire.HOOK_BLOCK_INTERACT) == 22u16
+        assert rt_hook_bit_to_id(wire.HOOK_ITEM_ACTION) == 35u16
+
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+        raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+        raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+        raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+        raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let tok: str = "tok-screen-zero"
+        let port: u32 = 43257u32
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let pop_buf: [u8; 64] = [0u8; 64]
+
+        let slot: u32 = BUILTIN_MOD_COUNT
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_WORLD_WRITE
+        RtC.mrt_slot_caps_set(slot, caps, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64,
+            host_ctx: 0u64,
+            mod_slot: slot,
+            granted_caps: caps,
+        }
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+
+        // Start as a bare 0-mod client (mod_hooks == 0, agent.ready == false).
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent = agent.new_offline("", "26.4.1", tok, port)
+            assert !c_sl[0u64].agent.ready
+            assert c_sl[0u64].loader.active_hooks_mask == 0u64
+            assert world_mirror.ensure_player_inv_entry(mut c_sl[0u64].world_mirror.players, 7u64)
+            rt_refresh_active_hooks_mask(mut c_sl[0u64], f_addr)
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_INPUT) == 0u64
+            sync_bridge_from_core(mut c_sl[0u64], true, false, f_addr)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // 1. Opening screen_id == 0 during HOOK_BLOCK_INTERACT (22) sets OUT_CANCEL_INTERACT | OUT_CANCEL_EVENT,
+        //    marks marrow_screen_open, keeps gui_screen_open() == true / gui_screen_id() == 0, and enables HOOK_INPUT.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].current_event.hook_id = 22u16
+            b_sl[0u64].out_flags = wire.OUT_GRAB_CURSOR
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx), marrow.BmodUiLayer(vctx), marrow.BmodWorldWriteLayer(vctx) } {
+                assert marrow.WorldWrite.open_screen(7u32, 0u16, 0i32, 1i32, 64i32, 2i32)
+                assert marrow.Ui.gui_screen_open()
+                assert marrow.Ui.gui_screen_id() == 0u32
+            }
+        }
+        let .Some((op0, fl0, l0)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+        assert op0 == wire.CMD_OPEN_SCREEN && fl0 == 1u16 && l0 == 16u64
+        assert wire.get_u16_le(pop_buf, 0u64) == 7u16 && wire.get_u16_le(pop_buf, 2u64) == 0u16
+
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].marrow_screen_open && !b_sl[0u64].marrow_screen_host_acked
+            assert b_sl[0u64].screen_open && b_sl[0u64].active_screen_id == 0u32
+            let want_flags: u32 = wire.OUT_UNGRAB_CURSOR | wire.OUT_CANCEL_INTERACT | wire.OUT_CANCEL_EVENT
+            assert (b_sl[0u64].out_flags & want_flags) == want_flags
+            assert (b_sl[0u64].out_flags & wire.OUT_GRAB_CURSOR) == 0u32
+            b_sl[0u64].current_event.hook_id = 0u16
+            // Mod-held actions are suppressed while screen_id == 0 is open.
+            b_sl[0u64].mod_held_union = 1u32
+            assert rt_input_effective_actions(b_sl[0u64]) == 0u32
+            b_sl[0u64].mod_held_union = 0u32
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let _fl: u32 = flush_bridge_outputs(mut c_sl[0u64], f_addr)
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_INPUT) != 0u64
+            assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_INPUT) != 0u64
+            assert rt_has_open_marrow_panel(c_sl[0u64])
+            assert marrow_screen_consuming_keys(c_sl[0u64], 0u32)
+
+            // Recomputing active hooks (e.g. after all mods are quarantined) preserves HOOK_INPUT on client only.
+            rt_refresh_active_hooks_mask(mut c_sl[0u64], f_addr)
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_INPUT) != 0u64
+            assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_INPUT) != 0u64
+            let saved_flags: u32 = c_sl[0u64].host_flags
+            c_sl[0u64].host_flags = saved_flags | wire.HOST_FLAG_SERVER
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert (rt_compute_active_hooks_for_bridge(c_sl[0u64], b_sl[0u64]) & wire.HOOK_INPUT) == 0u64
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            c_sl[0u64].host_flags = saved_flags
+
+            // 2. Before host ack (HF_MC_SCREEN_OPEN == 0), screen_open survives both sync paths.
+            sync_bridge_from_core(mut c_sl[0u64], false, false, f_addr)
+            rt_sync_bridge_pose_and_screen(c_sl[0u64], true)
+            let _fl_sync: u32 = flush_bridge_outputs(mut c_sl[0u64], f_addr)
+            rt_sync_agent_state_telemetry(mut c_sl[0u64])
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        assert issue_56_get_state_body(ch, uh, tok, port).contains("\"mc_screen_open\":true")
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].screen_open && b_sl[0u64].marrow_screen_open && !b_sl[0u64].marrow_screen_host_acked
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // 3. Physical Escape on HOOK_INPUT (with mod_hooks == 0) closes screen 0, emits CMD_OPEN_SCREEN(flags=0)
+        //    + OUT_CANCEL_EVENT + OUT_GRAB_CURSOR, and drops HOOK_INPUT back to idle.
+        assert dual_ring_event_push(ce, wire.EventRecord {
+            kind: wire.EV_KEY,
+            mods: 0u16,
+            a: marrow.KEY_ESCAPE.to_i32(),
+            b: 1i32,
+            c: 0u32,
+        })
+        let out_esc: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+        assert (out_esc & wire.OUT_CANCEL_EVENT) != 0u32
+        assert (out_esc & wire.OUT_GRAB_CURSOR) != 0u32
+        let .Some((op_c, fl_c, _lc)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+        assert op_c == wire.CMD_OPEN_SCREEN && fl_c == 0u16
+        assert dual_ring_cmd_pop(cc, mut pop_buf).is_none()
+        assert !rt_bridge_marrow_screen_open()
+        assert issue_56_get_state_body(ch, uh, tok, port).contains("\"mc_screen_open\":false")
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert !rt_has_open_marrow_panel(c_sl[0u64])
+            assert !marrow_screen_consuming_keys(c_sl[0u64], 0u32)
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_INPUT) == 0u64
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // 4. Opening from HOOK_ITEM_ACTION (35) sets OUT_CANCEL_EVENT | OUT_CANCEL_INTERACT (both id 0 and non-zero),
+        //    and rtw_close_local_screen closes screen_id == 0 on the same tick before host ack.
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            sync_bridge_from_core(mut c_sl[0u64], true, false, f_addr)
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].current_event.hook_id = 35u16
+                assert rtw_open_screen(mut b_sl[0u64], 7u32, 0u16, 0i32, 0i32, 64i32, 0i32)
+                assert (b_sl[0u64].out_flags & (wire.OUT_CANCEL_EVENT | wire.OUT_CANCEL_INTERACT))
+                    == (wire.OUT_CANCEL_EVENT | wire.OUT_CANCEL_INTERACT)
+                let _open_ia = dual_ring_cmd_pop(cc, mut pop_buf)
+                b_sl[0u64].out_flags = 0u32
+                assert rtw_close_local_screen(mut b_sl[0u64])
+                assert !b_sl[0u64].marrow_screen_open && !b_sl[0u64].screen_open && b_sl[0u64].active_screen_id == 0u32
+                assert (b_sl[0u64].out_flags & wire.OUT_GRAB_CURSOR) != 0u32
+                let .Some((op_cl, fl_cl, _lcl)) = dual_ring_cmd_pop(cc, mut pop_buf) else {
+                    rt_box_put<HostBridge>(bh, move b_bx)
+                    rt_box_put<RuntimeCore>(ch, move c_bx)
+                    assert false
+                    return
+                }
+                assert op_cl == wire.CMD_OPEN_SCREEN && fl_cl == 0u16
+                assert !rtw_close_local_screen(mut b_sl[0u64])
+
+                // Non-zero screen id during HOOK_ITEM_ACTION (e.g. card_holder / wireless_grid) also cancels.
+                b_sl[0u64].out_flags = 0u32
+                assert rtw_open_screen(mut b_sl[0u64], 7u32, 5u16, 0i32, 0i32, 64i32, 0i32)
+                assert (b_sl[0u64].out_flags & (wire.OUT_CANCEL_EVENT | wire.OUT_CANCEL_INTERACT))
+                    == (wire.OUT_CANCEL_EVENT | wire.OUT_CANCEL_INTERACT)
+                let _open_ia2 = dual_ring_cmd_pop(cc, mut pop_buf)
+                assert rtw_close_screen(mut b_sl[0u64])
+                let _close_ia2 = dual_ring_cmd_pop(cc, mut pop_buf)
+
+                // Outside block/item interaction hooks, open_screen does not set cancel bits.
+                b_sl[0u64].current_event.hook_id = 0u16
+                b_sl[0u64].out_flags = 0u32
+                assert rtw_open_screen(mut b_sl[0u64], 7u32, 0u16, 0i32, 0i32, 64i32, 0i32)
+                assert (b_sl[0u64].out_flags & (wire.OUT_CANCEL_EVENT | wire.OUT_CANCEL_INTERACT)) == 0u32
+                let _open_ack = dual_ring_cmd_pop(cc, mut pop_buf)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            let _fl4: u32 = flush_bridge_outputs(mut c_sl[0u64], f_addr)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // 5. Host acknowledges RT_MC_SCREEN_MARROW (0 -> 1), then replaces MarrowScreen with a vanilla
+        //    screen such as DeathScreen (1 -> 0, HF_MC_SCREEN_OPEN = 1): clears marrow_screen_open without
+        //    swallowing Escape or emitting a spurious CMD_OPEN_SCREEN close, while keeping screen_open true.
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            sys.SysC.msys_mem_copy(f_addr, mut c_sl[0u64].frame.bytes)
+            sync_bridge_from_core(mut c_sl[0u64], false, false, f_addr)
+            let _fl5: u32 = flush_bridge_outputs(mut c_sl[0u64], f_addr)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].marrow_screen_open && b_sl[0u64].marrow_screen_host_acked && b_sl[0u64].screen_open
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32)
+        assert dual_ring_event_push(ce, wire.EventRecord {
+            kind: wire.EV_KEY,
+            mods: 0u16,
+            a: marrow.KEY_ESCAPE.to_i32(),
+            b: 1i32,
+            c: 0u32,
+        })
+        let out_vanilla_esc: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+        assert (out_vanilla_esc & wire.OUT_CANCEL_EVENT) == 0u32
+        assert dual_ring_cmd_pop(cc, mut pop_buf).is_none()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].marrow_screen_open && !b_sl[0u64].marrow_screen_host_acked
+            assert b_sl[0u64].active_screen_id == 0u32
+            assert b_sl[0u64].screen_open
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        // DeathScreen replacement (1 -> 0) with mod_hooks == 0 must drop HOOK_INPUT back to idle.
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_INPUT) == 0u64
+            assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_INPUT) == 0u64
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        // Release Escape and advance one tick so the next Escape press produces a fresh edge.
+        assert dual_ring_event_push(ce, wire.EventRecord {
+            kind: wire.EV_KEY,
+            mods: 0u16,
+            a: marrow.KEY_ESCAPE.to_i32(),
+            b: 0i32,
+            c: 0u32,
+        })
+        let _rel_esc: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+
+        // 5b. Escape closing a host-acked screen (HF_MC_SCREEN_OPEN still has 1 | RT_MC_SCREEN_MARROW
+        //     until the host drains CMD_OPEN_SCREEN after dispatch returns) clears RT_MC_SCREEN_MARROW
+        //     from the local frame snapshot (preserving bit 0) and drops HOOK_INPUT when mod_hooks == 0.
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            sys.SysC.msys_mem_copy(f_addr, mut c_sl[0u64].frame.bytes)
+            sync_bridge_from_core(mut c_sl[0u64], false, false, f_addr)
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert !b_sl[0u64].screen_open && !b_sl[0u64].marrow_screen_open
+                assert rtw_open_screen(mut b_sl[0u64], 7u32, 0u16, 0i32, 0i32, 64i32, 0i32)
+                let _open_5b = dual_ring_cmd_pop(cc, mut pop_buf)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            let _fl_5b: u32 = flush_bridge_outputs(mut c_sl[0u64], f_addr)
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_INPUT) != 0u64
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            sys.SysC.msys_mem_copy(f_addr, mut c_sl[0u64].frame.bytes)
+            sync_bridge_from_core(mut c_sl[0u64], false, false, f_addr)
+            rt_refresh_active_hooks_mask(mut c_sl[0u64], f_addr)
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_INPUT) != 0u64
+            let _fl_5b2: u32 = flush_bridge_outputs(mut c_sl[0u64], f_addr)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        assert dual_ring_event_push(ce, wire.EventRecord {
+            kind: wire.EV_KEY,
+            mods: 0u16,
+            a: marrow.KEY_ESCAPE.to_i32(),
+            b: 1i32,
+            c: 0u32,
+        })
+        let out_acked_esc: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+        assert (out_acked_esc & wire.OUT_CANCEL_EVENT) != 0u32
+        assert (out_acked_esc & wire.OUT_GRAB_CURSOR) != 0u32
+        let .Some((op_5b, fl_5b, _l5b)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+        assert op_5b == wire.CMD_OPEN_SCREEN && fl_5b == 0u16
+        assert !rt_bridge_marrow_screen_open()
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert wire.get_u32_le(c_sl[0u64].frame.bytes, wire.HF_MC_SCREEN_OPEN) == 1u32
+            assert (c_sl[0u64].active_hooks_mask & wire.HOOK_INPUT) == 0u64
+            assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_INPUT) == 0u64
+            // Off-heap client-owned HF_MC_SCREEN_OPEN is left untouched for the host to clear.
+            assert raw_read_u32(f_addr + wire.HF_MC_SCREEN_OPEN) == (1u32 | RT_MC_SCREEN_MARROW)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // 5c. Server hooks never latch marrow_screen_host_acked or clear marrow_screen_open on a
+        //     transient HF_MC_SCREEN_OPEN == 0 (including open-while-acked and same-tick close A -> open B).
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            sys.SysC.msys_mem_copy(f_addr, mut c_sl[0u64].frame.bytes)
+            sync_bridge_from_core(mut c_sl[0u64], false, false, f_addr)
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert rtw_open_screen(mut b_sl[0u64], 7u32, 3u16, 0i32, 0i32, 64i32, 0i32)
+                let _open_a = dual_ring_cmd_pop(cc, mut pop_buf)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            // Client hook latches ack for screen A (id 3).
+            sync_bridge_from_core(mut c_sl[0u64], false, false, f_addr)
+            let _fl_a: u32 = flush_bridge_outputs(mut c_sl[0u64], f_addr)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        // Server hook and HOOK_SERVER_TICK seeing HF_MC_SCREEN_OPEN == 0 must not clear acked screen A.
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            sys.SysC.msys_mem_copy(f_addr, mut c_sl[0u64].frame.bytes)
+            sync_bridge_from_core(mut c_sl[0u64], true, false, f_addr)
+            let _fl_srv0: u32 = flush_bridge_outputs(mut c_sl[0u64], f_addr)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _srv_tick0: u32 = rt_dispatch(f_addr, wire.HOOK_SERVER_TICK)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            sync_bridge_from_core(mut c_sl[0u64], true, false, f_addr)
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].marrow_screen_open && b_sl[0u64].marrow_screen_host_acked
+                assert b_sl[0u64].active_screen_id == 3u32 && b_sl[0u64].screen_open
+                // Opening screen B while A is already acked resets marrow_screen_host_acked to false.
+                assert rtw_open_screen(mut b_sl[0u64], 7u32, 0u16, 0i32, 0i32, 64i32, 0i32)
+                let _open_b = dual_ring_cmd_pop(cc, mut pop_buf)
+                assert b_sl[0u64].marrow_screen_open && !b_sl[0u64].marrow_screen_host_acked
+                assert b_sl[0u64].active_screen_id == 0u32
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            // Server hook seeing stale RT_MC_SCREEN_MARROW == 1 must not latch ack for screen B.
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+            sys.SysC.msys_mem_copy(f_addr, mut c_sl[0u64].frame.bytes)
+            sync_bridge_from_core(mut c_sl[0u64], true, false, f_addr)
+            rt_sync_bridge_pose_and_screen(c_sl[0u64], false)
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].marrow_screen_open && !b_sl[0u64].marrow_screen_host_acked
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            // Client acks screen B, then same-tick close B -> open C (id 0) resets ack to false.
+            sync_bridge_from_core(mut c_sl[0u64], false, false, f_addr)
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].marrow_screen_host_acked
+                assert rtw_close_screen(mut b_sl[0u64])
+                let _close_b = dual_ring_cmd_pop(cc, mut pop_buf)
+                assert rtw_open_screen(mut b_sl[0u64], 7u32, 0u16, 0i32, 0i32, 64i32, 0i32)
+                let _open_c = dual_ring_cmd_pop(cc, mut pop_buf)
+                assert b_sl[0u64].marrow_screen_open && !b_sl[0u64].marrow_screen_host_acked
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            // Stale 1 then transient 0 observed on server hooks must not latch or wipe screen C.
+            sync_bridge_from_core(mut c_sl[0u64], true, false, f_addr)
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+            sys.SysC.msys_mem_copy(f_addr, mut c_sl[0u64].frame.bytes)
+            sync_bridge_from_core(mut c_sl[0u64], true, false, f_addr)
+            let _fl_c: u32 = flush_bridge_outputs(mut c_sl[0u64], f_addr)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _srv_tick1: u32 = rt_dispatch(f_addr, wire.HOOK_SERVER_TICK)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].marrow_screen_open && !b_sl[0u64].marrow_screen_host_acked && b_sl[0u64].screen_open
+            assert rtw_close_screen(mut b_sl[0u64])
+            let _close_c = dual_ring_cmd_pop(cc, mut pop_buf)
+            b_sl[0u64].out_flags = 0u32
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+        {
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            sys.SysC.msys_mem_copy(f_addr, mut c_sl[0u64].frame.bytes)
+            sync_bridge_from_core(mut c_sl[0u64], false, false, f_addr)
+            let _fl6: u32 = flush_bridge_outputs(mut c_sl[0u64], f_addr)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].screen_open && !b_sl[0u64].marrow_screen_open
+            // 6. HOOK_WORLD_LOAD clears marrow_screen_open and marrow_screen_host_acked for screen 0.
+            b_sl[0u64].marrow_screen_open = true
+            b_sl[0u64].marrow_screen_host_acked = true
+            b_sl[0u64].screen_open = true
+            b_sl[0u64].active_screen_id = 0u32
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].marrow_screen_open && !b_sl[0u64].marrow_screen_host_acked && !b_sl[0u64].screen_open
+            // 7. rt_shutdown also clears marrow_screen_open, marrow_screen_host_acked, and merged_def_hashes cache metadata.
+            b_sl[0u64].marrow_screen_open = true
+            b_sl[0u64].marrow_screen_host_acked = true
+            b_sl[0u64].merged_def_hashes.push(Vec.new<u64>())
+            b_sl[0u64].merged_def_hashes_extras = 1u64
+            b_sl[0u64].merged_def_hashes_synced = true
+            b_sl[0u64].merged_def_hashes_valid_mcnt = 1u32
+            b_sl[0u64].merged_def_hashes_only_mcnt = 1u64
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        rt_shutdown()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].marrow_screen_open && !b_sl[0u64].marrow_screen_host_acked
+            assert b_sl[0u64].merged_def_hashes.len() == 0u64 && b_sl[0u64].merged_def_hashes_extras == 0u64
+            assert !b_sl[0u64].merged_def_hashes_synced
+            assert b_sl[0u64].merged_def_hashes_valid_mcnt == 0u32 && b_sl[0u64].merged_def_hashes_only_mcnt == 0u64
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+    }
+}
 priv fn v250_set_terrain_draw_hook(enabled: bool) needs { RtC } {
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
     let c: RuntimeCore = rt_slot_take<RuntimeCore>(ch)

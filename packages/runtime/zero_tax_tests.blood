@@ -76,6 +76,18 @@ test "zero_tax_compute_active_hooks_and_caps_gating" {
     assert (bare_srv & (wire.HOOK_FRAME_BEGIN | wire.HOOK_FRAME_END | wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK | wire.HOOK_SERVER_TICK)) == 0u64
     core.host_flags = 0u32
 
+    // An open MarrowScreen (RT_MC_SCREEN_MARROW) keeps HOOK_INPUT active on clients even with 0 mods
+    // (so Escape still closes it after quarantine); vanilla-only screens and servers stay idle.
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_MC_SCREEN_OPEN, 1u32)
+    assert (compute_active_hooks(core, empty) & wire.HOOK_INPUT) == 0u64
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+    assert (compute_active_hooks(core, empty) & wire.HOOK_INPUT) != 0u64
+    core.host_flags = wire.HOST_FLAG_SERVER
+    assert (compute_active_hooks(core, empty) & wire.HOOK_INPUT) == 0u64
+    core.host_flags = 0u32
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_MC_SCREEN_OPEN, 0u32)
+    assert (compute_active_hooks(core, empty) & wire.HOOK_INPUT) == 0u64
+
     // Agent, quit_requested, and dirty_config each re-enable HOOK_FRAME_END.
     core.agent.ready = true
     let ag: u64 = compute_active_hooks(core, empty)

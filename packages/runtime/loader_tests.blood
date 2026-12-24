@@ -2598,6 +2598,396 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
         assert content.count_of(merged_buf.view_of(), content.TBL_BLOCK) == 2u32
     }
 }
+priv fn lt_sample_fluid_def(color: u32) -> content.FluidDef {
+    content.FluidDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        color_rgba: color,
+        density: 1000i32,
+        viscosity: 1000u32,
+        temp_mk: 300000u32,
+        luminosity: 0u8,
+        is_gas: false,
+        flags: 0u32,
+        block_id: 0u32,
+        bucket_id: 0u32,
+        tex_still_id: 0u32,
+        tex_flow_id: 0u32,
+    }
+}
+
+priv fn lt_sample_keybind_def(key: u16) -> content.KeybindDef {
+    content.KeybindDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        category_off: 0u32,
+        category_len: 0u32,
+        default_key: key,
+        mod_mask: 0u16,
+        context: 0u8,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_cached_def_lookup_zero_alloc(b: HostBridge, table_idx: u8, id_hash: u64, def_id: u32) -> bool {
+    let got_id: Option<u32> = rt_bridge_find_def_id(b, table_idx, id_hash)
+    let got_h: Option<u64> = rt_bridge_canonical_hash(b, table_idx, def_id)
+    got_id == .Some(def_id) && got_h == .Some(id_hash)
+}
+
+priv fn lt_assert_bridge_matches_mcnt(
+    bh: u64,
+    vctx: marrow.VtableCallCtx,
+    seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>>,
+    expected: [u8],
+) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let tables: [u64; 4] = [content.TBL_BLOCK, content.TBL_ITEM, content.TBL_FLUID, content.TBL_KEYBIND]
+    let ti: u64 = 0u64
+    while ti < 4u64 {
+        let t: u64 = tables[ti]
+        let tu8: u8 = t.to_u8()
+        let n: u32 = content.count_of(expected, t)
+        let idx: u32 = 0u32
+        while idx < n {
+            let .Some(want_h) = svc_mcnt_id_hash(expected, tu8, idx) else {
+                assert false
+                return
+            }
+            provide { LiveMrtInvoker(seen) } {
+                provide { marrow.BmodDataLayer(vctx) } {
+                    assert marrow.Data.find_def_id(tu8, want_h) == .Some(idx)
+                    assert marrow.Data.canonical_hash(tu8, idx) == .Some(want_h)
+                }
+            }
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let canon: Option<u64> = rtw_resolve_canon_hash(b_sl[0u64], tu8, idx)
+            rt_box_put<HostBridge>(bh, move b_bx)
+            assert canon == .Some(want_h)
+            idx += 1u32
+        }
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodDataLayer(vctx) } {
+                assert marrow.Data.canonical_hash(tu8, n).is_none()
+                assert marrow.Data.find_def_id(tu8, 0xDEAD_BEEF_CAFE_0001u64).is_none()
+            }
+        }
+        let b_oob_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_oob_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_oob_bx)
+        let oob: Option<u64> = rtw_resolve_canon_hash(b_oob_sl[0u64], tu8, n)
+        rt_box_put<HostBridge>(bh, move b_oob_bx)
+        assert oob.is_none()
+        ti += 1u64
+    }
+    provide { LiveMrtInvoker(seen) } {
+        provide { marrow.BmodDataLayer(vctx) } {
+            assert marrow.Data.find_def_id(16u8, 1u64).is_none()
+            assert marrow.Data.canonical_hash(16u8, 0u32).is_none()
+        }
+    }
+    provide { RuntimeData(bh) } {
+        assert RtData.block_count() == content.count_of(expected, content.TBL_BLOCK)
+        assert RtData.item_count() == content.count_of(expected, content.TBL_ITEM)
+    }
+}
+
+priv fn lt_table_indices_shifted(single: [u8], merged: [u8], table: u64) -> bool {
+    let n: u32 = content.count_of(single, table)
+    let i: u32 = 0u32
+    while i < n {
+        if svc_mcnt_id_hash(single, table.to_u8(), i) is .Some(h) {
+            if content.find_index(merged, table, h) is .Some(mi) {
+                if mi != i {
+                    return true
+                }
+            }
+        }
+        i += 1u32
+    }
+    false
+}
+
+test "multiclot_find_def_id_and_canonical_hash_match_merged_content_pack" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let nb: HostBridge = HostBridge.new()
+        rt_slot_put<HostBridge>(bh, move nb)
+        defer {
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        // Pack 0 (enderio + shared duplicates).
+        let p0: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        p0.add_block("enderio", "conduit", test_make_block_def(1.5f32, 0u32))
+        p0.add_block("enderio", "alloy_smelter", test_make_block_def(3.0f32, 0u32))
+        p0.add_block("enderio", "sag_mill", test_make_block_def(3.0f32, 0u32))
+        p0.add_block("enderio", "capacitor_bank", test_make_block_def(2.0f32, 0u32))
+        p0.add_block("shared", "copper_block", test_make_block_def(2.5f32, 0u32))
+        p0.add_item("enderio", "gear", lt_sample_item_def())
+        p0.add_item("enderio", "capacitor", lt_sample_item_def())
+        p0.add_item("enderio", "yeta_wrench", lt_sample_item_def())
+        p0.add_item("enderio", "grains_of_infinity", lt_sample_item_def())
+        p0.add_item("shared", "copper_ingot", lt_sample_item_def())
+        p0.add_fluid("enderio", "hootch", lt_sample_fluid_def(0xAABB_CCFFu32))
+        p0.add_fluid("enderio", "vapor_of_levity", lt_sample_fluid_def(0x1122_33FFu32))
+        p0.add_keybind("enderio", "cycle_tool", "key.categories.enderio", lt_sample_keybind_def(71u16))
+        let mc0: Vec<u8> = p0.finish()
+
+        // Pack 1 (laserio + shared duplicates).
+        let p1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        p1.add_block("laserio", "laser_node", test_make_block_def(2.0f32, 0u32))
+        p1.add_block("laserio", "laser_connector", test_make_block_def(2.0f32, 0u32))
+        p1.add_block("laserio", "laser_connector_advanced", test_make_block_def(2.0f32, 0u32))
+        p1.add_block("laserio", "laser_node_aux", test_make_block_def(2.0f32, 0u32))
+        p1.add_block("shared", "copper_block", test_make_block_def(9.0f32, 0u32))
+        p1.add_item("laserio", "card_item", lt_sample_item_def())
+        p1.add_item("laserio", "card_fluid", lt_sample_item_def())
+        p1.add_item("laserio", "card_energy", lt_sample_item_def())
+        p1.add_item("laserio", "card_holder", lt_sample_item_def())
+        p1.add_item("shared", "copper_ingot", lt_sample_item_def())
+        p1.add_fluid("laserio", "coolant", lt_sample_fluid_def(0x3366_99FFu32))
+        p1.add_fluid("laserio", "flux", lt_sample_fluid_def(0x9933_66FFu32))
+        p1.add_keybind("laserio", "open_holder", "key.categories.laserio", lt_sample_keybind_def(72u16))
+        p1.add_keybind("enderio", "cycle_tool", "key.categories.laserio", lt_sample_keybind_def(73u16))
+        let mc1: Vec<u8> = p1.finish()
+
+        // Pack 2 (mekanism + shared block duplicate).
+        let p2: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        p2.add_block("mekanism", "crusher", test_make_block_def(3.5f32, 0u32))
+        p2.add_block("mekanism", "enrichment_chamber", test_make_block_def(3.5f32, 0u32))
+        p2.add_block("mekanism", "energized_smelter", test_make_block_def(3.5f32, 0u32))
+        p2.add_block("shared", "copper_block", test_make_block_def(7.0f32, 0u32))
+        p2.add_item("mekanism", "alloy_infused", lt_sample_item_def())
+        p2.add_item("mekanism", "basic_control_circuit", lt_sample_item_def())
+        p2.add_item("mekanism", "ingot_osmium", lt_sample_item_def())
+        p2.add_fluid("mekanism", "brine", lt_sample_fluid_def(0xEEDD_88FFu32))
+        p2.add_fluid("mekanism", "lithium", lt_sample_fluid_def(0xCCCC_AAFFu32))
+        p2.add_keybind("mekanism", "mode_switch", "key.categories.mekanism", lt_sample_keybind_def(77u16))
+        let mc2: Vec<u8> = p2.finish()
+
+        // Non-MCNT MTAG section sharing SECT_CONTENT_DEFS.
+        let mtag_bytes: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+        wire.put_u32_le(mut mtag_bytes.view_of_mut(), 0u64, RT_MTAG_MAGIC)
+
+        let blobs01: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        blobs01.push(mc0.clone())
+        blobs01.push(mc1.clone())
+        let .Ok(merged01) = content.merge_content_packs_keep_first(blobs01.view_of()) else { assert false; return }
+        // Confirm duplicates collapsed (5 + 5 - 1 = 9) and pack 0 and pack 1 indices genuinely interleave.
+        assert content.count_of(merged01.view_of(), content.TBL_BLOCK) == 9u32
+        assert content.count_of(merged01.view_of(), content.TBL_ITEM) == 9u32
+        assert content.count_of(merged01.view_of(), content.TBL_KEYBIND) == 2u32
+        assert lt_table_indices_shifted(mc0.view_of(), merged01.view_of(), content.TBL_BLOCK)
+        assert lt_table_indices_shifted(mc1.view_of(), merged01.view_of(), content.TBL_BLOCK)
+        assert lt_table_indices_shifted(mc0.view_of(), merged01.view_of(), content.TBL_ITEM)
+        assert lt_table_indices_shifted(mc1.view_of(), merged01.view_of(), content.TBL_ITEM)
+
+        let blobs012: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        blobs012.push(mc0.clone())
+        blobs012.push(mc1.clone())
+        blobs012.push(mc2.clone())
+        let .Ok(merged012) = content.merge_content_packs_keep_first(blobs012.view_of()) else { assert false; return }
+        assert content.count_of(merged012.view_of(), content.TBL_BLOCK) == 12u32
+        assert content.count_of(merged012.view_of(), content.TBL_ITEM) == 12u32
+
+        let blobs02: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        blobs02.push(mc0.clone())
+        blobs02.push(mc2.clone())
+        let .Ok(merged02) = content.merge_content_packs_keep_first(blobs02.view_of()) else { assert false; return }
+        assert content.count_of(merged02.view_of(), content.TBL_BLOCK) == 8u32
+
+        let rc0: Vec<u8> = lt_make_single_section_clot(pack.SECT_CONTENT_DEFS, 1u32, mc0.view_of())
+        let rc1: Vec<u8> = lt_make_single_section_clot(pack.SECT_CONTENT_DEFS, 1u32, mc1.view_of())
+        let rc2: Vec<u8> = lt_make_single_section_clot(pack.SECT_CONTENT_DEFS, 1u32, mc2.view_of())
+        let rtag: Vec<u8> = lt_make_single_section_clot(pack.SECT_CONTENT_DEFS, 1u32, mtag_bytes.view_of())
+        let a0: u64 = test_alloc_copy(rc0.view_of())
+        let a1: u64 = test_alloc_copy(rc1.view_of())
+        let a2: u64 = test_alloc_copy(rc2.view_of())
+        let atag: u64 = test_alloc_copy(rtag.view_of())
+        defer RtC.mrt_free(a0)
+        defer RtC.mrt_free(a1)
+        defer RtC.mrt_free(a2)
+        defer RtC.mrt_free(atag)
+
+        let slot: u32 = BUILTIN_MOD_COUNT
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_DATA
+        RtC.mrt_slot_caps_set(slot, caps, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64,
+            host_ctx: 0u64,
+            mod_slot: slot,
+            granted_caps: caps,
+        }
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+
+        // 1. Single pack keeps the zero-extra-copy fast path (merged_def_hashes stays empty).
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].clot_addrs[0u64] = a0
+            sl[0u64].clot_lens[0u64] = rc0.len()
+            sync_bridge_content_pack(mut sl[0u64])
+            assert sl[0u64].merged_def_hashes.len() == 0u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        lt_assert_bridge_matches_mcnt(bh, vctx, seen, mc0.view_of())
+
+        // 2. Two mounted packs: OP_DATA_FIND_DEF_ID, OP_DATA_CANONICAL_HASH, rtw_resolve_canon_hash,
+        //    and rtw_resolve_storage_id_name all match merge_content_packs_keep_first.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].clot_addrs[1u64] = a1
+            sl[0u64].clot_lens[1u64] = rc1.len()
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        lt_assert_bridge_matches_mcnt(bh, vctx, seen, merged01.view_of())
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].merged_def_hashes.len() == content.TABLE_COUNT
+            let conduit_h: u64 = content.id_hash("enderio", "conduit")
+            let .Some(conduit_id) = content.find_index(merged01.view_of(), content.TBL_BLOCK, conduit_h) else {
+                rt_box_put<HostBridge>(bh, move bx)
+                assert false
+                return
+            }
+            assert lt_cached_def_lookup_zero_alloc(sl[0u64], content.TBL_BLOCK.to_u8(), conduit_h, conduit_id)
+            let holder_h: u64 = content.id_hash("laserio", "card_holder")
+            let .Some(holder_id) = content.find_index(merged01.view_of(), content.TBL_ITEM, holder_h) else {
+                rt_box_put<HostBridge>(bh, move bx)
+                assert false
+                return
+            }
+            let holder_key: resource.ResourceKey = resource.key_new(.Item, holder_id, 0u32)
+            assert rtw_resolve_storage_id_name(mut sl[0u64], holder_key, .Item, false) == .Some("laserio:card_holder")
+            let gear_h: u64 = content.id_hash("enderio", "gear")
+            let .Some(gear_id) = content.find_index(merged01.view_of(), content.TBL_ITEM, gear_h) else {
+                rt_box_put<HostBridge>(bh, move bx)
+                assert false
+                return
+            }
+            let gear_key: resource.ResourceKey = resource.key_new(.Item, gear_id, 0u32)
+            assert rtw_resolve_storage_id_name(mut sl[0u64], gear_key, .Item, false) == .Some("enderio:gear")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // 3. Mount a third pack: cache rebuilds cleanly and sim overrides still win.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].clot_addrs[2u64] = a2
+            sl[0u64].clot_lens[2u64] = rc2.len()
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        lt_assert_bridge_matches_mcnt(bh, vctx, seen, merged012.view_of())
+        let ov_h: u64 = content.id_hash("enderio", "conduit")
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].sim.def_ids.insert(svc_def_lookup_key(0u8, ov_h), 777u32)
+            sl[0u64].sim.canonical_hashes.insert(svc_def_hash_key(0u8, 0u32), 0xBEEF_0001u64)
+            assert rtw_resolve_canon_hash(sl[0u64], 0u8, 0u32) == .Some(0xBEEF_0001u64)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodDataLayer(vctx) } {
+                assert marrow.Data.find_def_id(0u8, ov_h) == .Some(777u32)
+                assert marrow.Data.canonical_hash(0u8, 0u32) == .Some(0xBEEF_0001u64)
+            }
+        }
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            let _r0 = sl[0u64].sim.def_ids.remove(svc_def_lookup_key(0u8, ov_h))
+            let _r1 = sl[0u64].sim.canonical_hashes.remove(svc_def_hash_key(0u8, 0u32))
+            // 4. Unmount middle pack (slot 1).
+            sl[0u64].clot_addrs[1u64] = 0u64
+            sl[0u64].clot_lens[1u64] = 0u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        lt_assert_bridge_matches_mcnt(bh, vctx, seen, merged02.view_of())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodDataLayer(vctx) } {
+                assert marrow.Data.find_def_id(0u8, content.id_hash("laserio", "laser_node")).is_none()
+            }
+        }
+
+        // 5. Replace slot 0 with a non-MCNT MTAG section so slot 2 is the only readable MCNT pack;
+        //    cached (valid_mcnt = 1, only_mcnt = 1) skips per-lookup ContentPackView.open scans.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].clot_addrs[0u64] = atag
+            sl[0u64].clot_lens[0u64] = rtag.len()
+            sync_bridge_content_pack(mut sl[0u64])
+            assert sl[0u64].merged_def_hashes.len() == 0u64
+            assert sl[0u64].merged_def_hashes_synced
+            assert sl[0u64].merged_def_hashes_extras == 1u64
+            assert sl[0u64].merged_def_hashes_valid_mcnt == 1u32
+            assert sl[0u64].merged_def_hashes_only_mcnt == 1u64
+            let crusher_h: u64 = content.id_hash("mekanism", "crusher")
+            let .Some(crusher_id) = content.find_index(mc2.view_of(), content.TBL_BLOCK, crusher_h) else {
+                rt_box_put<HostBridge>(bh, move bx)
+                assert false
+                return
+            }
+            assert lt_cached_def_lookup_zero_alloc(sl[0u64], content.TBL_BLOCK.to_u8(), crusher_h, crusher_id)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        lt_assert_bridge_matches_mcnt(bh, vctx, seen, mc2.view_of())
+
+        // 5b. Two non-MCNT MTAG sections cache valid_mcnt == 0 and return .None / 0 directly.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].clot_addrs[2u64] = atag
+            sl[0u64].clot_lens[2u64] = rtag.len()
+            sync_bridge_content_pack(mut sl[0u64])
+            assert sl[0u64].merged_def_hashes_synced
+            assert sl[0u64].merged_def_hashes_valid_mcnt == 0u32
+            assert rt_bridge_find_def_id(sl[0u64], 0u8, content.id_hash("mekanism", "crusher")).is_none()
+            assert rt_bridge_canonical_hash(sl[0u64], 0u8, 0u32).is_none()
+            assert rt_bridge_table_count(sl[0u64], content.TBL_BLOCK) == 0u32
+            sl[0u64].clot_addrs[2u64] = a2
+            sl[0u64].clot_lens[2u64] = rc2.len()
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // 6. Unmount slot 0 back to a single pack in slot 2.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].clot_addrs[0u64] = 0u64
+            sl[0u64].clot_lens[0u64] = 0u64
+            sync_bridge_content_pack(mut sl[0u64])
+            assert sl[0u64].extra_content_packs.len() == 0u64
+            assert sl[0u64].merged_def_hashes.len() == 0u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        lt_assert_bridge_matches_mcnt(bh, vctx, seen, mc2.view_of())
+
+        // 7. Direct extra_content_packs population without clot_addrs still resolves merged indices.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].clot_addrs[2u64] = 0u64
+            sl[0u64].clot_lens[2u64] = 0u64
+            sync_bridge_content_pack(mut sl[0u64])
+            sl[0u64].sim.content_pack = mc0.clone()
+            sl[0u64].extra_content_packs.push(mc1.clone())
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        lt_assert_bridge_matches_mcnt(bh, vctx, seen, merged01.view_of())
+    }
+}
 priv fn lt_build_fused_mod_clot(mods: [FusedSiblingEntry], with_bmod: bool) -> Vec<u8> {
     let cb: pack.ClotBuilder = pack.ClotBuilder.new()
     let i: u64 = 0u64
@@ -7247,9 +7637,11 @@ test "open_local_screen opens a mod screen without a player or a server" {
         assert rtw_open_local_screen(mut b, 8u16)
         let _open8_cmd = dual_ring_cmd_pop(cc, mut buf)
 
-        // Live-mode close (as in RuntimeWorld.close_screen) clears active_screen_id/screen_open
+        // Live-mode close (as in RuntimeWorld.close_screen) clears active_screen_id/marrow_screen_open/screen_open
         // without touching sim; sim.gui_screen_open must not leak into rtw_close_local_screen.
         b.active_screen_id = 0u32
+        b.marrow_screen_open = false
+        b.marrow_screen_host_acked = false
         b.screen_open = false
         b.out_flags = 0u32
         assert !rtw_close_local_screen(mut b)
