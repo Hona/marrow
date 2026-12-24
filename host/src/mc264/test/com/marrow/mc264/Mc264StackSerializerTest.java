@@ -1,0 +1,1158 @@
+package com.marrow.mc264;
+
+import com.marrow.hostcore.ComponentInternBridge;
+import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
+import com.marrow.hostcore.ComponentInternBridge.EnchantmentEntry;
+import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.HostDiagRing;
+import com.marrow.hostcore.ItemDef88;
+import com.marrow.hostcore.JavaNbtMutf8;
+import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.PlayerInvSync;
+import com.marrow.hostcore.Xxh64;
+import com.mojang.serialization.DataResult;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
+import net.minecraft.ChatFormatting;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.HolderSet;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.component.DataComponentInitializers;
+import net.minecraft.core.component.DataComponentMap;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.data.registries.VanillaRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.RegistryOps;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.network.Filterable;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.TagKey;
+import net.minecraft.util.Unit;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.EquipmentSlotGroup;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.food.FoodProperties;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ItemStackTemplate;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.Rarity;
+import net.minecraft.world.item.alchemy.PotionContents;
+import net.minecraft.world.item.alchemy.Potions;
+import net.minecraft.world.item.component.Consumables;
+import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.item.component.DyedItemColor;
+import net.minecraft.world.item.component.ItemAttributeModifiers;
+import net.minecraft.world.item.component.ItemContainerContents;
+import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.item.component.Tool;
+import net.minecraft.world.item.component.Weapon;
+import net.minecraft.world.item.component.WrittenBookContent;
+import net.minecraft.world.item.enchantment.Enchantable;
+import net.minecraft.world.item.enchantment.Enchantment;
+import net.minecraft.world.item.enchantment.Enchantments;
+import net.minecraft.world.item.equipment.Equippable;
+import net.minecraft.world.level.block.Block;
+
+/**
+ * Direct-typed Minecraft {@code 26.4.1} unit tests for {@link Mc264StackSerializer},
+ * {@link Mc264ItemProps}, and {@link Mc264Adapter} inventory/drop item-safety paths.
+ *
+ * <p>Skips cleanly when {@code MARROW_MC264_CP} is a compile-only classpath without Minecraft's
+ * runtime dependencies (such as {@code slf4j} and {@code com.mojang.logging}). Pass the full
+ * runtime library classpath via {@code MARROW_MC264_RUNTIME_CP} to execute {@link Bootstrap}.
+ */
+public final class Mc264StackSerializerTest {
+    private static final String[] REQUIRED_RUNTIME_RESOURCES = {
+        "org/slf4j/LoggerFactory.class",
+        "com/mojang/logging/LogUtils.class",
+        "org/apache/logging/log4j/LogManager.class",
+        "org/apache/commons/lang3/StringUtils.class",
+        "com/mojang/authlib/GameProfile.class"
+    };
+
+    private Mc264StackSerializerTest() {
+    }
+
+    private static boolean hasBootstrapRuntimeDeps() {
+        ClassLoader cl = Mc264StackSerializerTest.class.getClassLoader();
+        for (String res : REQUIRED_RUNTIME_RESOURCES) {
+            if (cl.getResource(res) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (!hasBootstrapRuntimeDeps()) {
+            System.out.println(
+                "[Mc264StackSerializerTest] SKIPPED: compile-only MARROW_MC264_CP (set MARROW_MC264_RUNTIME_CP for Bootstrap)"
+            );
+            return;
+        }
+        int passed = Runner.runAll();
+        System.out.println("[Mc264StackSerializerTest] PASS (" + passed + " checks)");
+    }
+
+    /** Isolated holder so {@code main} can skip before verifying/initializing Minecraft classes. */
+    private static final class Runner {
+        private static int checks;
+
+        private Runner() {
+        }
+
+        private static void check(boolean cond, String msg) {
+            checks++;
+            if (!cond) {
+                throw new AssertionError("FAIL: " + msg);
+            }
+        }
+
+        private static void checkEq(Object expected, Object actual, String msg) {
+            checks++;
+            if (!java.util.Objects.equals(expected, actual)) {
+                throw new AssertionError("FAIL: " + msg + " (expected=" + expected + ", actual=" + actual + ")");
+            }
+        }
+
+        private static void checkNear(double expected, double actual, String msg) {
+            checks++;
+            if (Math.abs(expected - actual) > 1.0e-4d) {
+                throw new AssertionError("FAIL: " + msg + " (expected=" + expected + ", actual=" + actual + ")");
+            }
+        }
+
+        static int runAll() throws Exception {
+            SharedConstants.tryDetectVersion();
+            Bootstrap.bootStrap();
+
+            HolderLookup.Provider worldLookup = VanillaRegistries.createWorldLookup();
+            // Apply vanilla delayed item component initializers if not already bound by Bootstrap.
+            HolderLookup.Provider reloadableLookup = VanillaRegistries.createReloadableLookup(worldLookup);
+            for (DataComponentInitializers.PendingComponents<?> pending
+                : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadableLookup)) {
+                pending.apply();
+            }
+
+            Map<Long, Item> byHash = new HashMap<>();
+            for (Item item : BuiltInRegistries.ITEM) {
+                Identifier key = BuiltInRegistries.ITEM.getKey(item);
+                if (key != null) {
+                    byHash.put(Xxh64.hash(key.toString()), item);
+                }
+            }
+
+            testSerializerRoundTrips(worldLookup, byHash);
+            testSerializerFailClosed(worldLookup, byHash);
+            testItemProperties(reloadableLookup);
+            testAdapterLifecycleMirrorDropsAndMaxStack();
+            return checks;
+        }
+
+        private static long hashOf(Item item) {
+            return Xxh64.hash(BuiltInRegistries.ITEM.getKey(item).toString());
+        }
+
+        private static ItemStack saveReloadViaCodec(ItemStack stack, HolderLookup.Provider lookup) {
+            RegistryOps<Tag> ops = RegistryOps.create(NbtOps.INSTANCE, lookup);
+            DataResult<Tag> enc = ItemStack.CODEC.encodeStart(ops, stack);
+            Tag tag = enc.result().orElseThrow(() -> new AssertionError("ItemStack.CODEC encode failed: " + enc));
+            DataResult<ItemStack> dec = ItemStack.CODEC.parse(ops, tag);
+            return dec.result().orElseThrow(() -> new AssertionError("ItemStack.CODEC parse failed: " + dec));
+        }
+
+        private static void testSerializerRoundTrips(HolderLookup.Provider lookup, Map<Long, Item> byHash)
+            throws Exception {
+            HostDiagRing diag = new HostDiagRing(128, 0L);
+            ComponentInternBridge bridge = new ComponentInternBridge();
+            Mc264StackSerializer ser = new Mc264StackSerializer(() -> lookup, byHash::get, diag);
+
+            // 1. Null, empty, and unpatched stacks map to META_ID_EMPTY.
+            checkEq(ComponentInternBridge.META_ID_EMPTY, bridge.internStack(null, ser), "null -> EMPTY");
+            checkEq(ComponentInternBridge.META_ID_EMPTY, bridge.internStack(ItemStack.EMPTY, ser), "EMPTY -> EMPTY");
+            ItemStack freshPick = new ItemStack(Items.DIAMOND_PICKAXE);
+            check(freshPick.getComponentsPatch().isEmpty(), "fresh pickaxe patch is empty");
+            checkEq(ComponentInternBridge.META_ID_EMPTY, bridge.internStack(freshPick, ser), "unpatched -> EMPTY");
+            check(Arrays.equals(ComponentInternBridge.emptyPatchBytes(), ser.encodeComponents(freshPick)),
+                "unpatched encodes to canonical 12-byte empty MCP1");
+            checkEq(DataComponentPatch.EMPTY, ser.decodePatch(ComponentInternBridge.emptyPatchBytes()),
+                "empty MCP1 decodes to DataComponentPatch.EMPTY");
+
+            // 2. Damaged pickaxe (1 damage and 1234 damage) matches KEY_DAMAGE i32 LE and round-trips.
+            long pickHash = hashOf(Items.DIAMOND_PICKAXE);
+            for (int dmg : new int[] { 1, 1234 }) {
+                ItemStack pick = new ItemStack(Items.DIAMOND_PICKAXE);
+                pick.setDamageValue(dmg);
+                byte[] mcp1 = ser.encodeComponents(pick);
+                List<ComponentEntry> entries = ComponentInternBridge.decodePatch(mcp1, 0, mcp1.length);
+                check(entries != null && entries.size() == 1, "damaged pickaxe single MCP1 entry");
+                checkEq(ComponentInternBridge.KEY_DAMAGE, entries.get(0).keyId(), "KEY_DAMAGE key");
+                checkEq(dmg, ComponentInternBridge.decodeI32Payload(entries.get(0).payload()), "KEY_DAMAGE value");
+                int mid = bridge.internStack(pick, ser);
+                check(ComponentInternBridge.isJvmMetaId(mid), "damaged pickaxe gets JVM metaId");
+                ItemStack out = bridge.decodeStack(pickHash, 1, mid, ser);
+                check(out != null && out.getDamageValue() == dmg, "damaged pickaxe damage preserved=" + dmg);
+                check(ItemStack.isSameItemSameComponents(pick, out), "damaged pickaxe exact components");
+                ItemStack reloaded = saveReloadViaCodec(out, lookup);
+                checkEq(mid, bridge.internStack(reloaded, ser), "damaged pickaxe survives save/reload with same metaId");
+            }
+
+            // 3. Plain custom name encodes as raw UTF-8 (matching Blood mod contract).
+            ItemStack named = new ItemStack(Items.DIAMOND_PICKAXE);
+            named.set(DataComponents.CUSTOM_NAME, Component.literal("MyDisk"));
+            byte[] namedMcp1 = ser.encodeComponents(named);
+            List<ComponentEntry> namedEntries = ComponentInternBridge.decodePatch(namedMcp1, 0, namedMcp1.length);
+            check(namedEntries != null && namedEntries.size() == 1, "plain custom name single entry");
+            check(Arrays.equals("MyDisk".getBytes(StandardCharsets.UTF_8), namedEntries.get(0).payload()),
+                "plain custom name stored as raw UTF-8");
+            int namedMid = bridge.internStack(named, ser);
+            ItemStack namedOut = bridge.decodeStack(pickHash, 1, namedMid, ser);
+            check(namedOut != null && ItemStack.isSameItemSameComponents(named, namedOut),
+                "plain custom name round-trips");
+
+            // 4. Styled custom name and plain + styled lore round-trip losslessly.
+            ItemStack styled = new ItemStack(Items.DIAMOND_SWORD);
+            styled.set(DataComponents.CUSTOM_NAME,
+                Component.literal("Excalibur").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD));
+            styled.set(DataComponents.LORE, new ItemLore(List.of(
+                Component.literal("Plain line"),
+                Component.literal("Glowing").withStyle(ChatFormatting.AQUA)
+            )));
+            int styledMid = bridge.internStack(styled, ser);
+            ItemStack styledOut = bridge.decodeStack(hashOf(Items.DIAMOND_SWORD), 1, styledMid, ser);
+            check(styledOut != null && ItemStack.isSameItemSameComponents(styled, styledOut),
+                "styled name + mixed lore round-trips");
+
+            ItemStack plainLore = new ItemStack(Items.PAPER);
+            plainLore.set(DataComponents.LORE, new ItemLore(List.of(
+                Component.literal("Line 1"),
+                Component.literal("Line 2")
+            )));
+            byte[] loreMcp1 = ser.encodeComponents(plainLore);
+            List<ComponentEntry> loreEntries = ComponentInternBridge.decodePatch(loreMcp1, 0, loreMcp1.length);
+            checkEq(List.of("Line 1", "Line 2"),
+                ComponentInternBridge.decodeLorePayload(loreEntries.get(0).payload()),
+                "plain lore uses canonical encodeLorePayload");
+            ItemStack plainLoreOut = bridge.decodeStack(hashOf(Items.PAPER), 3, bridge.internStack(plainLore, ser), ser);
+            check(plainLoreOut != null && plainLoreOut.getCount() == 3
+                && ItemStack.isSameItemSameComponents(plainLore, plainLoreOut), "plain lore round-trips");
+
+            // 5. Enchantments (datapack registry) round-trip via encodeEnchantmentsPayload.
+            Holder<Enchantment> eff = lookup.lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.EFFICIENCY);
+            Holder<Enchantment> unb = lookup.lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.UNBREAKING);
+            ItemStack enchPick = new ItemStack(Items.DIAMOND_PICKAXE);
+            enchPick.setDamageValue(42);
+            enchPick.enchant(eff, 5);
+            enchPick.enchant(unb, 3);
+            int enchMid = bridge.internStack(enchPick, ser);
+            check(ComponentInternBridge.isJvmMetaId(enchMid), "enchanted pickaxe interned");
+            ItemStack enchOut = bridge.decodeStack(pickHash, 1, enchMid, ser);
+            check(enchOut != null && ItemStack.isSameItemSameComponents(enchPick, enchOut),
+                "enchanted + damaged pickaxe round-trips");
+            checkEq(enchMid, bridge.internStack(saveReloadViaCodec(enchOut, lookup), ser),
+                "enchanted pickaxe keeps metaId across save/reload");
+
+            // 6. Unbreakable, dyed leather, potion, shulker box container, and removal tombstone.
+            ItemStack tunic = new ItemStack(Items.LEATHER_CHESTPLATE);
+            tunic.set(DataComponents.UNBREAKABLE, Unit.INSTANCE);
+            tunic.set(DataComponents.DYED_COLOR, new DyedItemColor(0x336699));
+            ItemStack tunicOut = bridge.decodeStack(
+                hashOf(Items.LEATHER_CHESTPLATE), 1, bridge.internStack(tunic, ser), ser);
+            check(tunicOut != null && ItemStack.isSameItemSameComponents(tunic, tunicOut),
+                "unbreakable + dyed leather round-trips");
+
+            ItemStack potion = PotionContents.createItemStack(Items.POTION, Potions.HEALING);
+            ItemStack potionOut = bridge.decodeStack(
+                hashOf(Items.POTION), 1, bridge.internStack(potion, ser), ser);
+            check(potionOut != null && ItemStack.isSameItemSameComponents(potion, potionOut),
+                "potion contents round-trips");
+
+            ItemStack shulker = new ItemStack(Items.SHULKER_BOX);
+            shulker.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(List.of(enchPick, named, potion)));
+            int shulkerMid = bridge.internStack(shulker, ser);
+            ItemStack shulkerOut = bridge.decodeStack(hashOf(Items.SHULKER_BOX), 1, shulkerMid, ser);
+            check(shulkerOut != null && ItemStack.isSameItemSameComponents(shulker, shulkerOut),
+                "shulker box container round-trips");
+
+            ItemStack book = new ItemStack(Items.WRITTEN_BOOK);
+            book.set(DataComponents.WRITTEN_BOOK_CONTENT, new WrittenBookContent(
+                Filterable.passThrough("Field Notes"),
+                "Marrow",
+                1,
+                List.of(
+                    Filterable.passThrough(Component.literal("Page one")),
+                    Filterable.passThrough(Component.literal("Page two").withStyle(ChatFormatting.DARK_GREEN))
+                ),
+                true
+            ));
+            int bookMid = bridge.internStack(book, ser);
+            ItemStack bookOut = bridge.decodeStack(hashOf(Items.WRITTEN_BOOK), 1, bookMid, ser);
+            check(bookOut != null && ItemStack.isSameItemSameComponents(book, bookOut),
+                "written book content round-trips");
+            checkEq(bookMid, bridge.internStack(saveReloadViaCodec(bookOut, lookup), ser),
+                "written book keeps metaId across save/reload");
+
+            ItemStack stripped = new ItemStack(Items.DIAMOND_PICKAXE);
+            stripped.remove(DataComponents.ENCHANTABLE);
+            check(!stripped.getComponentsPatch().isEmpty(), "removal creates non-empty patch");
+            int strippedMid = bridge.internStack(stripped, ser);
+            ItemStack strippedOut = bridge.decodeStack(pickHash, 1, strippedMid, ser);
+            check(strippedOut != null && !strippedOut.has(DataComponents.ENCHANTABLE)
+                && ItemStack.isSameItemSameComponents(stripped, strippedOut),
+                "component removal tombstone round-trips");
+
+            // 7. Null registryAccessSupplier falls back to BuiltInRegistries without crashing.
+            Mc264StackSerializer fallbackSer = new Mc264StackSerializer(() -> null, byHash::get, diag);
+            ItemStack dmgOnly = new ItemStack(Items.IRON_PICKAXE);
+            dmgOnly.setDamageValue(7);
+            byte[] fbBytes = fallbackSer.encodeComponents(dmgOnly);
+            ItemStack fbOut = fallbackSer.decodeStack(hashOf(Items.IRON_PICKAXE), 1, 1, fbBytes);
+            check(fbOut != null && fbOut.getDamageValue() == 7, "null registry supplier fallback works");
+
+            // 8. Pre-wrapped mod MCP1 (marrow_mcp1 and legacy marrow_mek_mcp1) preserves exact Blood metaId!
+            byte[] innerMod = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present("mekanism:energy_cube", new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }),
+                ComponentEntry.present(ComponentInternBridge.KEY_ENERGY, new byte[] { 4, 16, 0, 0, 0, 0, 0, 0, 0 })
+            ));
+            for (String wrapperKey : new String[] { "marrow_mcp1", "marrow_mek_mcp1" }) {
+                JavaNbtMutf8.CompoundTag jct = new JavaNbtMutf8.CompoundTag();
+                jct.putByteArray(wrapperKey, innerMod);
+                byte[] cdNbt = JavaNbtMutf8.writeNamedCompoundCanonical(jct);
+                byte[] wireMcp1 = ComponentInternBridge.encodePatchChecked(List.of(
+                    ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_DATA, cdNbt),
+                    ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_NAME,
+                        "Charged Cube".getBytes(StandardCharsets.UTF_8))
+                ));
+                int bloodId = "marrow_mcp1".equals(wrapperKey) ? 0x8000_0042 : 0x8000_0043;
+                check(bridge.insertWithId(bloodId, wireMcp1, 0, wireMcp1.length), "insert Blood metaId " + wrapperKey);
+                ItemStack cube = bridge.decodeStack(hashOf(Items.CHEST), 1, bloodId, ser);
+                check(cube != null && !cube.isEmpty(), "decode pre-wrapped " + wrapperKey);
+                CustomData cd = cube.get(DataComponents.CUSTOM_DATA);
+                check(cd != null && cd.copyTag().contains(wrapperKey), "CustomData holds " + wrapperKey);
+                check(!cd.copyTag().contains(Mc264StackSerializer.CUSTOM_DATA_RAW_MCP1_TAG),
+                    "pre-wrapped " + wrapperKey + " does not add marrow:mcp1");
+                ItemStack cubeReloaded = saveReloadViaCodec(cube, lookup);
+                check(Arrays.equals(wireMcp1, ser.encodeComponents(cubeReloaded)),
+                    "pre-wrapped " + wrapperKey + " encodes byte-for-byte identically");
+                checkEq(bloodId, bridge.internStack(cubeReloaded, ser),
+                    "pre-wrapped " + wrapperKey + " preserves exact Blood metaId");
+            }
+
+            // 9. Raw unwrapped mod MCP1 stored under CustomData "marrow:mcp1" and preserves exact Blood metaId.
+            byte[] rawModMcp1 = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present("enderio:capacitor_bank", new byte[] { 9, 8, 7, 6 }),
+                ComponentEntry.present(ComponentInternBridge.KEY_ENERGY, new byte[] { 4, 99, 0, 0, 0, 0, 0, 0, 0 })
+            ));
+            int rawBloodId = 0x8000_0077;
+            check(bridge.insertWithId(rawBloodId, rawModMcp1, 0, rawModMcp1.length), "insert raw Blood metaId");
+            ItemStack cap = bridge.decodeStack(hashOf(Items.IRON_BLOCK), 1, rawBloodId, ser);
+            check(cap != null && cap.get(DataComponents.CUSTOM_DATA).copyTag()
+                .contains(Mc264StackSerializer.CUSTOM_DATA_RAW_MCP1_TAG), "raw MCP1 stored in marrow:mcp1");
+            ItemStack capReloaded = saveReloadViaCodec(cap, lookup);
+            check(Arrays.equals(rawModMcp1, ser.encodeComponents(capReloaded)),
+                "raw MCP1 round-trips byte-for-byte");
+            checkEq(rawBloodId, bridge.internStack(capReloaded, ser), "raw MCP1 preserves exact Blood metaId");
+
+            // 10. Combined vanilla + raw MCP1 + sibling custom_data (and explicit empty custom_data).
+            JavaNbtMutf8.CompoundTag sibling = new JavaNbtMutf8.CompoundTag();
+            sibling.putString("probe", "keep-me");
+            byte[] comboMcp1 = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(15)),
+                ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_NAME,
+                    "Hybrid".getBytes(StandardCharsets.UTF_8)),
+                ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_DATA,
+                    JavaNbtMutf8.writeNamedCompoundCanonical(sibling)),
+                ComponentEntry.present("laserio:card_cfg", new byte[] { 0x11, 0x22, 0x33 })
+            ));
+            int comboId = 0x8000_0088;
+            check(bridge.insertWithId(comboId, comboMcp1, 0, comboMcp1.length), "insert combo Blood metaId");
+            ItemStack combo = bridge.decodeStack(pickHash, 1, comboId, ser);
+            check(combo != null && combo.getDamageValue() == 15, "combo keeps damage");
+            check(Arrays.equals(comboMcp1, ser.encodeComponents(saveReloadViaCodec(combo, lookup))),
+                "combo vanilla + raw MCP1 + sibling custom_data round-trips byte-for-byte");
+
+            byte[] emptyCdCombo = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_DATA, new byte[] { 0x0A, 0, 0, 0 }),
+                ComponentEntry.present("marrow:rs_storage_disk", new byte[] { 0x55 })
+            ));
+            ItemStack emptyCdStack = ser.decodeStack(Items.PAPER, 1, 0x8000_0089, emptyCdCombo);
+            check(emptyCdStack != null && Arrays.equals(emptyCdCombo, ser.encodeComponents(emptyCdStack)),
+                "explicit empty custom_data + raw MCP1 stays distinct and round-trips");
+
+            // 11. Non-NBT minecraft:block_entity_data wraps and round-trips byte-for-byte.
+            byte[] rawBe = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_BLOCK_ENTITY_DATA, new byte[] { 0x01, 0x02, 0x03 })
+            ));
+            ItemStack rawBeStack = ser.decodeStack(Items.CHEST, 1, 0x8000_0090, rawBe);
+            check(rawBeStack != null && Arrays.equals(rawBe, ser.encodeComponents(rawBeStack)),
+                "non-NBT block_entity_data round-trips");
+
+            // 12. Deterministic canonical NBT key ordering regardless of insertion order.
+            CompoundTag a = new CompoundTag();
+            a.putString("zeta", "1");
+            a.putString("alpha", "2");
+            a.putString("mid", "3");
+            CompoundTag b = new CompoundTag();
+            b.putString("alpha", "2");
+            b.putString("mid", "3");
+            b.putString("zeta", "1");
+            ItemStack sa = new ItemStack(Items.STICK);
+            sa.set(DataComponents.CUSTOM_DATA, CustomData.of(a));
+            ItemStack sb = new ItemStack(Items.STICK);
+            sb.set(DataComponents.CUSTOM_DATA, CustomData.of(b));
+            check(Arrays.equals(ser.encodeComponents(sa), ser.encodeComponents(sb)),
+                "canonical encoding is independent of CompoundTag insertion order");
+            checkEq(bridge.internStack(sa, ser), bridge.internStack(sb, ser),
+                "identical custom_data gets identical metaId");
+        }
+
+        private static void testSerializerFailClosed(HolderLookup.Provider lookup, Map<Long, Item> byHash)
+            throws Exception {
+            HostDiagRing diag = new HostDiagRing(128, 0L);
+            Mc264StackSerializer ser = new Mc264StackSerializer(() -> lookup, byHash::get, diag);
+
+            // Oversized payload throws IllegalArgumentException (never returns null / META_ID_EMPTY).
+            CompoundTag huge = new CompoundTag();
+            huge.putByteArray("blob", new byte[ComponentInternBridge.MAX_PATCH_BYTES + 16]);
+            ItemStack hugeStack = new ItemStack(Items.PAPER);
+            hugeStack.set(DataComponents.CUSTOM_DATA, CustomData.of(huge));
+            boolean threw = false;
+            try {
+                ser.encodeComponents(hugeStack);
+            } catch (IllegalArgumentException expected) {
+                threw = true;
+            }
+            check(threw, "oversized stack throws IllegalArgumentException on encode");
+
+            // Oversized and malformed MCP1 rejected on decode.
+            check(ser.decodePatch(new byte[ComponentInternBridge.MAX_PATCH_BYTES + 1]) == null,
+                "oversized MCP1 rejected on decode");
+            check(ser.decodePatch(null) == null, "null MCP1 rejected on decode");
+            check(ser.decodePatch(new byte[] { 1, 2, 3, 4 }) == null, "garbage MCP1 rejected on decode");
+
+            // Enchantment decode fails closed when only BuiltInRegistries (no ENCHANTMENT registry) is available.
+            Mc264StackSerializer builtInOnly = new Mc264StackSerializer(
+                () -> RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY), byHash::get, diag);
+            byte[] enchPatch = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_ENCHANTMENTS,
+                    ComponentInternBridge.encodeEnchantmentsPayload(List.of(
+                        EnchantmentEntry.named("minecraft:efficiency", 5))))
+            ));
+            check(builtInOnly.decodeStack(Items.DIAMOND_PICKAXE, 1, 99, enchPatch) == null,
+                "missing enchantment registry fails closed instead of stripping");
+
+            // Legacy numeric enchantment ID rejected on 26.4.1.
+            byte[] numEnchPatch = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_ENCHANTMENTS,
+                    ComponentInternBridge.encodeEnchantmentsPayload(List.of(
+                        EnchantmentEntry.numeric(32, 5))))
+            ));
+            check(ser.decodePatch(numEnchPatch) == null, "numeric enchantment ID rejected");
+
+            // Smuggled reserved marrow:mcp1 inside minecraft:custom_data rejected on decode.
+            JavaNbtMutf8.CompoundTag smuggle = new JavaNbtMutf8.CompoundTag();
+            smuggle.putByteArray(Mc264StackSerializer.CUSTOM_DATA_RAW_MCP1_TAG, new byte[] { 1 });
+            byte[] smugglePatch = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_DATA,
+                    JavaNbtMutf8.writeNamedCompoundCanonical(smuggle))
+            ));
+            check(ser.decodePatch(smugglePatch) == null, "smuggled marrow:mcp1 rejected on decode");
+
+            // Smuggled vanilla key inside marrow:mcp1 rejected on encode.
+            byte[] vanillaInner = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(5))
+            ));
+            CompoundTag badCd = new CompoundTag();
+            badCd.putByteArray(Mc264StackSerializer.CUSTOM_DATA_RAW_MCP1_TAG, vanillaInner);
+            ItemStack badStack = new ItemStack(Items.DIAMOND_PICKAXE);
+            badStack.set(DataComponents.CUSTOM_DATA, CustomData.of(badCd));
+            boolean smuggleThrew = false;
+            try {
+                ser.encodeComponents(badStack);
+            } catch (IllegalArgumentException expected) {
+                smuggleThrew = true;
+            }
+            check(smuggleThrew, "smuggled vanilla key inside marrow:mcp1 rejected on encode");
+
+            // !minecraft:custom_data combined with unwrapped mod entry rejected.
+            byte[] conflict = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.removed(ComponentInternBridge.KEY_CUSTOM_DATA),
+                ComponentEntry.present("marrow:energy", new byte[] { 4, 1, 0, 0, 0, 0, 0, 0, 0 })
+            ));
+            check(ser.decodePatch(conflict) == null, "removed custom_data + raw mod entry rejected");
+
+            // UNBREAKABLE = false rejected.
+            byte[] unbFalse = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_UNBREAKABLE,
+                    ComponentInternBridge.encodeBoolPayload(false))
+            ));
+            check(ser.decodePatch(unbFalse) == null, "unbreakable=false rejected");
+
+            // Trailing bytes after NBT compound rejected.
+            byte[] trailing = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_DATA, new byte[] { 0x0A, 0, 0, 0, 0x7F })
+            ));
+            check(ser.decodePatch(trailing) == null, "trailing NBT byte rejected");
+
+            // Invalid stack invariant (max_damage on stackable item with max_stack_size=64) rejected.
+            byte[] badMaxDmg = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_MAX_DAMAGE,
+                    ComponentInternBridge.encodeI32Payload(100))
+            ));
+            check(ser.decodeStack(Items.STONE, 1, 100, badMaxDmg) == null,
+                "max_damage on stackable stone rejected by validateStrict");
+
+            // Negative-length NBT arrays (ByteArray=7, IntArray=11, LongArray=12) return null, never throw.
+            for (byte arrayTagId : new byte[] { Tag.TAG_BYTE_ARRAY, Tag.TAG_INT_ARRAY, Tag.TAG_LONG_ARRAY }) {
+                byte[] negCompound = new byte[] {
+                    Tag.TAG_COMPOUND, 0, 0,
+                    arrayTagId, 0, 1, 'a',
+                    (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF,
+                    Tag.TAG_END
+                };
+                byte[] negCdPatch = ComponentInternBridge.encodePatchChecked(List.of(
+                    ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_DATA, negCompound)
+                ));
+                check(ser.decodePatch(negCdPatch) == null,
+                    "negative-length array tag=" + arrayTagId + " rejected in named compound");
+
+                byte[] negAny = new byte[] {
+                    0x00, arrayTagId, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF
+                };
+                byte[] negAnyPatch = ComponentInternBridge.encodePatchChecked(List.of(
+                    ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_NAME, negAny)
+                ));
+                check(ser.decodePatch(negAnyPatch) == null,
+                    "negative-length array tag=" + arrayTagId + " rejected in readAnyTag");
+            }
+
+            // Strings > 65,535 MUTF-8 bytes fail closed (never silently truncated to "").
+            for (String longStr : new String[] { "x".repeat(65_536), "\u20AC".repeat(22_000) }) {
+                CompoundTag longTag = new CompoundTag();
+                longTag.putString("s", longStr);
+                ItemStack longStack = new ItemStack(Items.PAPER);
+                longStack.set(DataComponents.CUSTOM_DATA, CustomData.of(longTag));
+                boolean longThrew = false;
+                try {
+                    ser.encodeComponents(longStack);
+                } catch (IllegalArgumentException expected) {
+                    longThrew = true;
+                }
+                check(longThrew, "string > 65535 MUTF-8 bytes (chars=" + longStr.length() + ") throws on encode");
+            }
+
+            // encodeComponents / decodeStack validateStrict symmetry (broken items, MAX_DAMAGE on stackable).
+            for (int badDmg : new int[] { 59, 100 }) {
+                ItemStack brokenWood = new ItemStack(Items.WOODEN_PICKAXE);
+                brokenWood.setDamageValue(badDmg);
+                boolean brokenThrew = false;
+                try {
+                    ser.encodeComponents(brokenWood);
+                } catch (IllegalArgumentException expected) {
+                    brokenThrew = true;
+                }
+                check(brokenThrew, "broken wooden pickaxe damage=" + badDmg + " rejected on encode");
+            }
+            ItemStack dmgStone = new ItemStack(Items.STONE);
+            dmgStone.set(DataComponents.MAX_DAMAGE, 100);
+            boolean stoneThrew = false;
+            try {
+                ser.encodeComponents(dmgStone);
+            } catch (IllegalArgumentException expected) {
+                stoneThrew = true;
+            }
+            check(stoneThrew, "MAX_DAMAGE on stackable stone rejected on encode");
+
+            // Over-count stack with valid components passes count-1 encode validation.
+            ItemStack overNamedPearl = new ItemStack(Items.ENDER_PEARL, 20);
+            overNamedPearl.set(DataComponents.CUSTOM_NAME, Component.literal("Shiny"));
+            byte[] overPearlMcp1 = ser.encodeComponents(overNamedPearl);
+            check(overPearlMcp1.length > ComponentInternBridge.PATCH_HEADER_BYTES,
+                "count-1 validateStrict allows encoding valid components on count=20 pearl");
+
+            // Shared NbtAccounter across decodePatch: each 50,000-empty-compound list is ~50 KiB on
+            // the wire and ~2.4 MiB accounted (fits under 4 MiB alone; two together exceed 4 MiB).
+            int emptyCount = 50_000;
+            byte[] heavyCompound = new byte[3 + 1 + 2 + 1 + 1 + 4 + emptyCount + 1];
+            ByteBuffer hcb = ByteBuffer.wrap(heavyCompound).order(ByteOrder.BIG_ENDIAN);
+            hcb.put(Tag.TAG_COMPOUND).putShort((short) 0);
+            hcb.put(Tag.TAG_LIST).putShort((short) 1).put((byte) 'l');
+            hcb.put(Tag.TAG_COMPOUND).putInt(emptyCount);
+            // Remaining emptyCount bytes are 0x00 (TAG_END for each empty compound) + 0x00 root END.
+            byte[] singleHeavy = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_DATA, heavyCompound)
+            ));
+            check(ser.decodePatch(singleHeavy) != null, "single ~2.4 MiB accounted entry fits 4 MiB quota");
+
+            byte[] heavyAny = new byte[1 + 1 + 1 + 4 + emptyCount];
+            ByteBuffer hab = ByteBuffer.wrap(heavyAny).order(ByteOrder.BIG_ENDIAN);
+            hab.put((byte) 0x00).put(Tag.TAG_LIST).put(Tag.TAG_COMPOUND).putInt(emptyCount);
+            diag.clear();
+            byte[] doubleHeavy = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_DATA, heavyCompound),
+                ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_NAME, heavyAny)
+            ));
+            check(ser.decodePatch(doubleHeavy) == null,
+                "two ~2.4 MiB accounted entries exceed shared 4 MiB NbtAccounter quota");
+            check((hasDiagCode(diag, "MCP1_DECODE_ENTRY") || hasDiagCode(diag, "MCP1_DECODE_CUSTOM_DATA"))
+                && !hasDiagCode(diag, "MCP1_DECODE_CODEC"),
+                "shared NbtAccounter rejected before DataComponentPatch.CODEC");
+
+            // Same check with block_entity_data: quota overflow fails closed instead of wrapping as raw.
+            diag.clear();
+            byte[] doubleHeavyBe = ComponentInternBridge.encodePatchChecked(List.of(
+                ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_DATA, heavyCompound),
+                ComponentEntry.present(ComponentInternBridge.KEY_BLOCK_ENTITY_DATA, heavyCompound)
+            ));
+            check(ser.decodePatch(doubleHeavyBe) == null,
+                "custom_data + block_entity_data exceeding shared NbtAccounter quota fails closed");
+            check(hasDiagCode(diag, "MCP1_DECODE_BOUNDS") || hasDiagCode(diag, "MCP1_DECODE_CUSTOM_DATA"),
+                "block_entity_data quota overflow reported as bounds/custom_data failure");
+        }
+
+        private static final class RecordingProperties extends Item.Properties {
+            final DataComponentMap.Builder mapBuilder = DataComponentMap.builder();
+            final Map<DataComponentType<?>, DataComponentInitializers.SingleComponentInitializer<?>> delayed =
+                new LinkedHashMap<>();
+            ItemStackTemplate remainder;
+
+            @Override
+            public <T> Item.Properties component(DataComponentType<T> type, T value) {
+                mapBuilder.set(type, value);
+                return super.component(type, value);
+            }
+
+            @Override
+            public <T> Item.Properties delayedComponent(
+                DataComponentType<T> type,
+                DataComponentInitializers.SingleComponentInitializer<T> initializer
+            ) {
+                delayed.put(type, initializer);
+                return super.delayedComponent(type, initializer);
+            }
+
+            @Override
+            public Item.Properties craftRemainder(ItemStackTemplate template) {
+                this.remainder = template;
+                return super.craftRemainder(template);
+            }
+
+            DataComponentMap buildImmediate() {
+                return mapBuilder.build();
+            }
+
+            @SuppressWarnings("unchecked")
+            <T> T resolveDelayed(DataComponentType<T> type, HolderLookup.Provider registries) {
+                DataComponentInitializers.SingleComponentInitializer<T> init =
+                    (DataComponentInitializers.SingleComponentInitializer<T>) delayed.get(type);
+                return init != null ? init.create(registries) : null;
+            }
+        }
+
+        private static ItemDef88 itemDef(
+            String id, int maxStack, int ench, int dur, int rarity, int cat,
+            int tier, int armorSlot, float dmg, float spd, float mine,
+            float arm, float tough, float kb, int nut, float sat, int flags
+        ) {
+            return new ItemDef88(
+                0, id, Xxh64.hash(id), 0, 0,
+                maxStack, ench, dur, rarity, cat, tier, armorSlot,
+                dmg, spd, mine, arm, tough, kb, nut, 0, sat, flags,
+                0L, 0, 0, 0, 0
+            );
+        }
+
+        private static boolean hasRuleTag(Tool tool, TagKey<Block> tag) {
+            for (Tool.Rule rule : tool.rules()) {
+                if (rule.blocks() instanceof HolderSet.Named<Block> named && named.key().equals(tag)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static boolean hasDiagCode(HostDiagRing diag, String code) {
+            for (HostDiagRing.Entry e : diag.snapshot()) {
+                if (code.equals(e.code())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void testItemProperties(HolderLookup.Provider registries) {
+            HostDiagRing diag = new HostDiagRing(128, 0L);
+
+            // 1. Pickaxe (dark_steel_pickaxe stats).
+            RecordingProperties pick = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(pick, itemDef(
+                "enderio:dark_steel_pickaxe", 1, 15, 1561, ItemDef88.RARITY_UNCOMMON, ItemDef88.ITEM_TOOL,
+                3, ItemDef88.ARMOR_NONE, 5.0f, -2.8f, 8.0f, 0, 0, 0, 0, 0, ItemDef88.ITEM_FIREPROOF
+            ), diag);
+            DataComponentMap pm = pick.buildImmediate();
+            checkEq(1561, pm.get(DataComponents.MAX_DAMAGE), "pickaxe MAX_DAMAGE");
+            checkEq(1, pm.get(DataComponents.MAX_STACK_SIZE), "pickaxe MAX_STACK_SIZE");
+            checkEq(Rarity.UNCOMMON, pm.get(DataComponents.RARITY), "pickaxe RARITY");
+            check(pm.has(DataComponents.DAMAGE_RESISTANT)
+                || pick.resolveDelayed(DataComponents.DAMAGE_RESISTANT, registries) != null,
+                "pickaxe fireproof");
+            Enchantable pe = pm.get(DataComponents.ENCHANTABLE);
+            check(pe != null && pe.value() == 15, "pickaxe enchantable=15");
+            ItemAttributeModifiers pa = pm.get(DataComponents.ATTRIBUTE_MODIFIERS);
+            check(pa != null, "pickaxe has attributes");
+            checkNear(5.0d, pa.compute(Attributes.ATTACK_DAMAGE, 1.0d, EquipmentSlot.MAINHAND), "pickaxe total dmg=5");
+            checkNear(1.2d, pa.compute(Attributes.ATTACK_SPEED, 4.0d, EquipmentSlot.MAINHAND), "pickaxe total spd=1.2");
+            Weapon pw = pm.get(DataComponents.WEAPON);
+            check(pw != null && pw.itemDamagePerAttack() == 2 && pw.disableBlockingForSeconds() == 0.0f,
+                "pickaxe WEAPON(2, 0)");
+            Tool pt = pick.resolveDelayed(DataComponents.TOOL, registries);
+            check(pt != null && pt.rules().size() == 2, "pickaxe TOOL has 2 rules");
+            check(hasRuleTag(pt, BlockTags.INCORRECT_FOR_DIAMOND_TOOL), "pickaxe denies diamond-incorrect");
+            check(hasRuleTag(pt, BlockTags.MINEABLE_WITH_PICKAXE), "pickaxe mines pickaxe blocks");
+            checkNear(8.0d, pt.rules().get(1).speed().orElse(0.0f), "pickaxe mining speed=8");
+            check(pt.canDestroyBlocksInCreative(), "pickaxe destroys in creative");
+
+            // 2. Axe disables shield blocking and mines axe blocks.
+            RecordingProperties axe = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(axe, itemDef(
+                "enderio:dark_steel_axe", 1, 15, 1561, ItemDef88.RARITY_UNCOMMON, ItemDef88.ITEM_TOOL,
+                3, ItemDef88.ARMOR_NONE, 9.0f, -3.0f, 8.0f, 0, 0, 0, 0, 0, ItemDef88.ITEM_FIREPROOF
+            ), diag);
+            DataComponentMap am = axe.buildImmediate();
+            checkNear(9.0d, am.get(DataComponents.ATTRIBUTE_MODIFIERS)
+                .compute(Attributes.ATTACK_DAMAGE, 1.0d, EquipmentSlot.MAINHAND), "axe total dmg=9");
+            checkNear(Weapon.AXE_DISABLES_BLOCKING_FOR_SECONDS,
+                am.get(DataComponents.WEAPON).disableBlockingForSeconds(), "axe disables blocking");
+            Tool at = axe.resolveDelayed(DataComponents.TOOL, registries);
+            check(at != null && at.rules().size() == 2 && hasRuleTag(at, BlockTags.MINEABLE_WITH_AXE),
+                "axe mines axe blocks only");
+
+            // 3. Multi-tool (atomic_disassembler) gets all 4 mineable/* tags and netherite tier, no MAX_DAMAGE.
+            RecordingProperties multi = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(multi, itemDef(
+                "mekanism:atomic_disassembler", 1, 0, 0, ItemDef88.RARITY_RARE, ItemDef88.ITEM_TOOL,
+                4, ItemDef88.ARMOR_NONE, 20.0f, -2.4f, 20.0f, 0, 0, 0, 0, 0, 0
+            ), diag);
+            DataComponentMap mm = multi.buildImmediate();
+            check(!mm.has(DataComponents.MAX_DAMAGE), "multi-tool has no MAX_DAMAGE");
+            checkEq(1, mm.get(DataComponents.MAX_STACK_SIZE), "multi-tool MAX_STACK_SIZE=1");
+            checkNear(20.0d, mm.get(DataComponents.ATTRIBUTE_MODIFIERS)
+                .compute(Attributes.ATTACK_DAMAGE, 1.0d, EquipmentSlot.MAINHAND), "multi-tool total dmg=20");
+            Tool mt = multi.resolveDelayed(DataComponents.TOOL, registries);
+            check(mt != null && mt.rules().size() == 5, "multi-tool has 1 deny + 4 mineable rules");
+            check(hasRuleTag(mt, BlockTags.INCORRECT_FOR_NETHERITE_TOOL), "multi-tool netherite tier");
+            check(hasRuleTag(mt, BlockTags.MINEABLE_WITH_PICKAXE)
+                && hasRuleTag(mt, BlockTags.MINEABLE_WITH_AXE)
+                && hasRuleTag(mt, BlockTags.MINEABLE_WITH_SHOVEL)
+                && hasRuleTag(mt, BlockTags.MINEABLE_WITH_HOE), "multi-tool covers all 4 mineable tags");
+
+            // 4. Shears get vanilla shears tool rules (not pickaxe).
+            RecordingProperties shears = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(shears, itemDef(
+                "enderio:dark_steel_shears", 1, 15, 1561, ItemDef88.RARITY_UNCOMMON, ItemDef88.ITEM_TOOL,
+                3, ItemDef88.ARMOR_NONE, 1.0f, -2.0f, 5.0f, 0, 0, 0, 0, 0, ItemDef88.ITEM_FIREPROOF
+            ), diag);
+            Tool st = shears.resolveDelayed(DataComponents.TOOL, registries);
+            check(st != null && !hasRuleTag(st, BlockTags.MINEABLE_WITH_PICKAXE), "shears do not mine pickaxe blocks");
+            checkNear(1.0d, shears.buildImmediate().get(DataComponents.ATTRIBUTE_MODIFIERS)
+                .compute(Attributes.ATTACK_DAMAGE, 1.0d, EquipmentSlot.MAINHAND), "shears total dmg=1");
+
+            // 5. Non-mining utility tool (configurator) gets no TOOL, WEAPON, or ATTRIBUTE_MODIFIERS.
+            RecordingProperties cfg = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(cfg, itemDef(
+                "mekanism:configurator", 1, 0, 0, ItemDef88.RARITY_COMMON, ItemDef88.ITEM_TOOL,
+                0, ItemDef88.ARMOR_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ), diag);
+            DataComponentMap cm = cfg.buildImmediate();
+            check(!cm.has(DataComponents.WEAPON) && !cm.has(DataComponents.ATTRIBUTE_MODIFIERS)
+                && !cfg.delayed.containsKey(DataComponents.TOOL), "utility tool has no combat/mining components");
+
+            // 6. Weapon (dark_steel_sword).
+            RecordingProperties sword = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(sword, itemDef(
+                "enderio:dark_steel_sword", 1, 15, 1561, ItemDef88.RARITY_RARE, ItemDef88.ITEM_WEAPON,
+                3, ItemDef88.ARMOR_NONE, 7.0f, -2.4f, 1.5f, 0, 0, 0, 0, 0, ItemDef88.ITEM_FIREPROOF
+            ), diag);
+            DataComponentMap sm = sword.buildImmediate();
+            checkNear(7.0d, sm.get(DataComponents.ATTRIBUTE_MODIFIERS)
+                .compute(Attributes.ATTACK_DAMAGE, 1.0d, EquipmentSlot.MAINHAND), "sword total dmg=7");
+            checkNear(1.6d, sm.get(DataComponents.ATTRIBUTE_MODIFIERS)
+                .compute(Attributes.ATTACK_SPEED, 4.0d, EquipmentSlot.MAINHAND), "sword total spd=1.6");
+            checkEq(1, sm.get(DataComponents.WEAPON).itemDamagePerAttack(), "sword WEAPON(1)");
+            Tool swt = sword.resolveDelayed(DataComponents.TOOL, registries);
+            check(swt != null && !swt.canDestroyBlocksInCreative() && swt.damagePerBlock() == 2,
+                "sword TOOL matches vanilla creative/damagePerBlock");
+
+            // 7. Armor (mekasuit_bodyarmor + hazmat_mask + slot mapping + missing slot warning).
+            RecordingProperties chest = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(chest, itemDef(
+                "mekanism:mekasuit_bodyarmor", 1, 0, 0, ItemDef88.RARITY_EPIC, ItemDef88.ITEM_ARMOR,
+                0, ItemDef88.ARMOR_CHEST, 0, 0, 0, 8.0f, 3.0f, 0.1f, 0, 0, ItemDef88.ITEM_FIREPROOF
+            ), diag);
+            DataComponentMap chm = chest.buildImmediate();
+            Equippable eq = chm.get(DataComponents.EQUIPPABLE);
+            check(eq != null && eq.slot() == EquipmentSlot.CHEST && eq.swappable(), "chest equippable & swappable");
+            ItemAttributeModifiers cha = chm.get(DataComponents.ATTRIBUTE_MODIFIERS);
+            checkNear(8.0d, cha.compute(Attributes.ARMOR, 0.0d, EquipmentSlot.CHEST), "chest armor=8");
+            checkNear(3.0d, cha.compute(Attributes.ARMOR_TOUGHNESS, 0.0d, EquipmentSlot.CHEST), "chest tough=3");
+            checkNear(0.1d, cha.compute(Attributes.KNOCKBACK_RESISTANCE, 0.0d, EquipmentSlot.CHEST), "chest kb=0.1");
+            Identifier wantArmorId = Identifier.fromNamespaceAndPath("marrow", "armor.chest");
+            check(cha.modifiers().stream().allMatch(
+                e -> e.modifier().id().equals(wantArmorId) && e.slot() == EquipmentSlotGroup.CHEST),
+                "chest modifier ID is marrow:armor.chest");
+
+            RecordingProperties hazmat = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(hazmat, itemDef(
+                "mekanism:hazmat_mask", 1, 0, 0, ItemDef88.RARITY_COMMON, ItemDef88.ITEM_ARMOR,
+                0, ItemDef88.ARMOR_HEAD, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ), diag);
+            DataComponentMap hm = hazmat.buildImmediate();
+            check(hm.get(DataComponents.EQUIPPABLE).slot() == EquipmentSlot.HEAD
+                && !hm.has(DataComponents.ATTRIBUTE_MODIFIERS), "hazmat mask equippable with no zero-stat modifiers");
+            checkEq(EquipmentSlot.LEGS, Mc264ItemProps.resolveArmorSlot(ItemDef88.ARMOR_LEGS), "ARMOR_LEGS");
+            checkEq(EquipmentSlot.FEET, Mc264ItemProps.resolveArmorSlot(ItemDef88.ARMOR_FEET), "ARMOR_FEET");
+
+            Mc264ItemProps.buildItemProperties(itemDef(
+                "test:bad_armor", 1, 0, 0, 0, ItemDef88.ITEM_ARMOR,
+                0, ItemDef88.ARMOR_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ), diag);
+            check(hasDiagCode(diag, "MCNT_ITEM_ARMOR_SLOT"), "ARMOR_NONE on ITEM_ARMOR warns");
+
+            // 8. Food attaches both FOOD and CONSUMABLE.
+            RecordingProperties food = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(food, itemDef(
+                "test:ration", 64, 0, 0, 0, ItemDef88.ITEM_FOOD,
+                0, 0, 0, 0, 0, 0, 0, 0, 6, 0.8f, 0
+            ), diag);
+            DataComponentMap fm = food.buildImmediate();
+            FoodProperties fp = fm.get(DataComponents.FOOD);
+            check(fp != null && fp.nutrition() == 6, "food nutrition=6");
+            checkNear(6 * 0.8f * 2.0f, fp.saturation(), "food saturation=9.6");
+            checkEq(Consumables.DEFAULT_FOOD, fm.get(DataComponents.CONSUMABLE), "food attaches DEFAULT_FOOD");
+
+            // 9. Bucket craftRemainder (only when maxStack <= 1).
+            RecordingProperties bucket = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(bucket, itemDef(
+                "enderio:hootch_bucket", 1, 0, 0, 0, ItemDef88.ITEM_BUCKET,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ), diag);
+            check(bucket.remainder != null && bucket.remainder.create().is(Items.BUCKET),
+                "filled bucket craftRemainder is Items.BUCKET");
+
+            RecordingProperties emptyBucket = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(emptyBucket, itemDef(
+                "test:empty_bucket", 16, 0, 0, 0, ItemDef88.ITEM_BUCKET,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ), diag);
+            check(emptyBucket.remainder == null, "stackable bucket has no craftRemainder");
+
+            RecordingProperties defaultStackBucket = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(defaultStackBucket, itemDef(
+                "test:default_stack_bucket", 0, 0, 0, 0, ItemDef88.ITEM_BUCKET,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ), diag);
+            checkEq(64, defaultStackBucket.buildImmediate().get(DataComponents.MAX_STACK_SIZE),
+                "bucket maxStack=0 defaults to 64");
+            check(defaultStackBucket.remainder == null, "bucket maxStack=0 (clamped 64) has no craftRemainder");
+
+            // 10. Glint flag.
+            RecordingProperties glint = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(glint, itemDef(
+                "refinedstorage:debug_stick", 1, 0, 0, 0, ItemDef88.ITEM_TOOL,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ItemDef88.ITEM_GLINT
+            ), diag);
+            checkEq(Boolean.TRUE, glint.buildImmediate().get(DataComponents.ENCHANTMENT_GLINT_OVERRIDE),
+                "ITEM_GLINT sets ENCHANTMENT_GLINT_OVERRIDE");
+
+            // 11. Stackable item with durability > 0 (grinding ball) stays stackable and warns.
+            RecordingProperties ball = new RecordingProperties();
+            Mc264ItemProps.applyItemProperties(ball, itemDef(
+                "enderio:flint_grinding_ball", 64, 0, 24000, 0, ItemDef88.ITEM_PLAIN,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ), diag);
+            DataComponentMap bm = ball.buildImmediate();
+            checkEq(64, bm.get(DataComponents.MAX_STACK_SIZE), "grinding ball stays stackable to 64");
+            check(!bm.has(DataComponents.MAX_DAMAGE) && !bm.has(DataComponents.DAMAGE),
+                "grinding ball omits MAX_DAMAGE/DAMAGE");
+            check(hasDiagCode(diag, "MCNT_ITEM_STACKABLE_DURABILITY"), "grinding ball emits warning");
+
+            // 12. Harvest tier mapping 0..4+.
+            checkEq(BlockTags.INCORRECT_FOR_WOODEN_TOOL, Mc264ItemProps.incorrectForHarvestTier(0), "tier 0");
+            checkEq(BlockTags.INCORRECT_FOR_STONE_TOOL, Mc264ItemProps.incorrectForHarvestTier(1), "tier 1");
+            checkEq(BlockTags.INCORRECT_FOR_IRON_TOOL, Mc264ItemProps.incorrectForHarvestTier(2), "tier 2");
+            checkEq(BlockTags.INCORRECT_FOR_DIAMOND_TOOL, Mc264ItemProps.incorrectForHarvestTier(3), "tier 3");
+            checkEq(BlockTags.INCORRECT_FOR_NETHERITE_TOOL, Mc264ItemProps.incorrectForHarvestTier(4), "tier 4");
+            checkEq(BlockTags.INCORRECT_FOR_NETHERITE_TOOL, Mc264ItemProps.incorrectForHarvestTier(9), "tier 9");
+        }
+
+        private static void testAdapterLifecycleMirrorDropsAndMaxStack() throws Exception {
+            Path tmp = Files.createTempDirectory("marrow-mc264-stack-test-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                Mc264Adapter adapter = new Mc264Adapter(rt);
+                check(rt.componentSerializer() == null, "serializer null before install");
+                check(!rt.hasModernComponentPatchBridge(), "patch bridge false before install");
+                adapter.install();
+                check(rt.componentSerializer() instanceof Mc264StackSerializer, "serializer installed");
+                check(rt.hasModernComponentPatchBridge(), "patch bridge true after install");
+
+                // putMirrorStack interns damaged pickaxe and caches without churning refCount.
+                ItemStack dmgPick = new ItemStack(Items.DIAMOND_PICKAXE);
+                dmgPick.setDamageValue(1);
+                byte[] slotBuf = new byte[PlayerInvSync.PLAYER_SLOT_BYTES];
+                adapter.putMirrorStack(slotBuf, 0, dmgPick);
+                ByteBuffer slotView = ByteBuffer.wrap(slotBuf).order(ByteOrder.LITTLE_ENDIAN);
+                int mid = slotView.getInt(16);
+                check(ComponentInternBridge.isJvmMetaId(mid), "putMirrorStack interns damaged pickaxe");
+                int refAfterFirst = rt.componentBridge().refCount(mid);
+                adapter.putMirrorStack(slotBuf, 0, dmgPick);
+                checkEq(mid, slotView.getInt(16), "putMirrorStack returns cached metaId");
+                checkEq(refAfterFirst, rt.componentBridge().refCount(mid), "cache hit does not bump refCount");
+
+                // Oversized stack fails closed to META_ID_INVALID in putMirrorStack.
+                CompoundTag huge = new CompoundTag();
+                huge.putByteArray("blob", new byte[ComponentInternBridge.MAX_PATCH_BYTES + 16]);
+                ItemStack hugeStack = new ItemStack(Items.PAPER);
+                hugeStack.set(DataComponents.CUSTOM_DATA, CustomData.of(huge));
+                adapter.putMirrorStack(slotBuf, 0, hugeStack);
+                checkEq(ComponentInternBridge.META_ID_INVALID, slotView.getInt(16),
+                    "oversized stack mirrors as META_ID_INVALID");
+
+                // resolveInventoryCommandStack: rejects count > maxStack instead of silently clamping.
+                long pearlHash = hashOf(Items.ENDER_PEARL);
+                long pickHash = hashOf(Items.DIAMOND_PICKAXE);
+                long pid = 42L;
+                byte[] okPearlRaw = PlayerInvSync.encodeSetPlayerSlotCmd(0, 16, pearlHash, pid, 0);
+                PlayerInvSync.ValidatedCommand okPearl = PlayerInvSync.validateCommand(
+                    HostAbi.CMD_SET_PLAYER_SLOT, pid, okPearlRaw, 0, okPearlRaw.length, rt.componentBridge(), 64);
+                ItemStack okPearlStack = adapter.resolveInventoryCommandStack(okPearl, "CMD_SET_PLAYER_SLOT");
+                check(okPearlStack != null && okPearlStack.getCount() == 16, "16 ender pearls accepted");
+
+                byte[] overPearlRaw = PlayerInvSync.encodeSetPlayerSlotCmd(0, 17, pearlHash, pid, 0);
+                PlayerInvSync.ValidatedCommand overPearl = PlayerInvSync.validateCommand(
+                    HostAbi.CMD_SET_PLAYER_SLOT, pid, overPearlRaw, 0, overPearlRaw.length, rt.componentBridge(), 64);
+                check(adapter.resolveInventoryCommandStack(overPearl, "CMD_SET_PLAYER_SLOT") == null,
+                    "17 ender pearls rejected (not clamped to 16)");
+                check(hasDiagCode(rt.diagnostics(), "CMD_SET_PLAYER_SLOT_OVER_MAX_STACK"),
+                    "OVER_MAX_STACK diagnostic emitted");
+
+                byte[] overPickRaw = PlayerInvSync.encodeSetPlayerSlotCmd(0, 2, pickHash, pid, mid);
+                PlayerInvSync.ValidatedCommand overPick = PlayerInvSync.validateCommand(
+                    HostAbi.CMD_SET_PLAYER_SLOT, pid, overPickRaw, 0, overPickRaw.length, rt.componentBridge(), 64);
+                check(adapter.resolveInventoryCommandStack(overPick, "CMD_SET_PLAYER_SLOT") == null,
+                    "2 pickaxes rejected");
+
+                byte[] okPickRaw = PlayerInvSync.encodeSetCarriedCmd(1, mid, pickHash, pid);
+                PlayerInvSync.ValidatedCommand okPick = PlayerInvSync.validateCommand(
+                    HostAbi.CMD_SET_CARRIED, pid, okPickRaw, 0, okPickRaw.length, rt.componentBridge(), 64);
+                ItemStack okPickStack = adapter.resolveInventoryCommandStack(okPick, "CMD_SET_CARRIED");
+                check(okPickStack != null && okPickStack.getDamageValue() == 1,
+                    "CMD_SET_CARRIED reconstructs damaged pickaxe");
+
+                // Per-stack MAX_STACK_SIZE component override is respected.
+                ItemStack bigPearl = new ItemStack(Items.ENDER_PEARL);
+                bigPearl.set(DataComponents.MAX_STACK_SIZE, 32);
+                int bigPearlMid = adapter.internItemStackMeta(bigPearl);
+                byte[] bigPearlRaw = PlayerInvSync.encodeSetPlayerSlotCmd(0, 24, pearlHash, pid, bigPearlMid);
+                PlayerInvSync.ValidatedCommand bigPearlCmd = PlayerInvSync.validateCommand(
+                    HostAbi.CMD_SET_PLAYER_SLOT, pid, bigPearlRaw, 0, bigPearlRaw.length, rt.componentBridge(), 64);
+                ItemStack bigPearlOut = adapter.resolveInventoryCommandStack(bigPearlCmd, "CMD_SET_PLAYER_SLOT");
+                check(bigPearlOut != null && bigPearlOut.getCount() == 24,
+                    "per-stack MAX_STACK_SIZE=32 allows count=24");
+
+                // resolveDropItemsBatch: skips bad entries and preserves valid + MCP1 entries.
+                byte[] cubeMcp1 = ComponentInternBridge.encodePatchChecked(List.of(
+                    ComponentEntry.present("marrow:energy", new byte[] { 4, 42, 0, 0, 0, 0, 0, 0, 0 })
+                ));
+                int cubeMetaId = 0x8000_0123;
+                check(rt.componentBridge().insertWithId(cubeMetaId, cubeMcp1, 0, cubeMcp1.length),
+                    "insert stateful drop metaId");
+                long chestHash = hashOf(Items.CHEST);
+                int chestId28 = HostCoreRuntime.foldResourceId28(chestHash);
+                long foldedChestWithMeta = ((long) chestId28 << 32) | Integer.toUnsignedLong(cubeMetaId);
+                long foldedChestUnknownMeta = ((long) chestId28 << 32) | 0x8000_9999L;
+                long foldedChestInvalidMeta = ((long) chestId28 << 32) | 0xFFFF_FFFFL;
+                long foldedZeroId = 0x0000_0000_0000_0001L;
+                long ironHash = hashOf(Items.IRON_INGOT);
+
+                long[][] rows = {
+                    { ironHash, 5L },                     // 0: valid plain
+                    { 0L, 1L },                           // 1: invalid zero key -> skip
+                    { foldedZeroId, 1L },                 // 2: id28 == 0 -> skip
+                    { foldedChestInvalidMeta, 1L },       // 3: META_ID_INVALID -> skip
+                    { foldedChestUnknownMeta, 1L },       // 4: unknown metaId -> skip
+                    { foldedChestWithMeta, 1L },          // 5: valid stateful MCP1 drop!
+                    { ironHash, 1_000_000L },             // 6: exceeds MAX_ENTITIES_PER_DROP -> skip
+                    { pearlHash, 20L }                    // 7: valid trailing, splits into 16 + 4
+                };
+                byte[] payload = new byte[16 + rows.length * 16];
+                ByteBuffer payloadBuf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
+                payloadBuf.putShort(2, (short) rows.length);
+                for (int i = 0; i < rows.length; i++) {
+                    int base = 16 + i * 16;
+                    payloadBuf.putLong(base, rows[i][0]);
+                    payloadBuf.putLong(base + 8, rows[i][1]);
+                }
+                List<ItemStack> drops = adapter.resolveDropItemsBatch(payload, 0, rows.length);
+                checkEq(4, drops.size(), "batch kept 4 stacks (iron 5, chest 1, pearl 16, pearl 4)");
+                check(drops.get(0).is(Items.IRON_INGOT) && drops.get(0).getCount() == 5, "drop 0 iron x5");
+                check(drops.get(1).is(Items.CHEST) && drops.get(1).getCount() == 1, "drop 1 stateful chest x1");
+                checkEq(cubeMetaId, adapter.internItemStackMeta(drops.get(1)), "drop 1 keeps exact Blood metaId");
+                check(drops.get(2).is(Items.ENDER_PEARL) && drops.get(2).getCount() == 16, "drop 2 pearl x16");
+                check(drops.get(3).is(Items.ENDER_PEARL) && drops.get(3).getCount() == 4, "drop 3 pearl x4");
+
+                // Epoch reset (onDisconnect) invalidates patch cache and re-interns cleanly.
+                long epochBefore = rt.componentBridgeEpoch();
+                rt.onDisconnect();
+                check(rt.componentBridgeEpoch() > epochBefore, "onDisconnect increments componentBridgeEpoch");
+                int midAfter = adapter.internItemStackMeta(dmgPick);
+                check(ComponentInternBridge.isJvmMetaId(midAfter) && rt.componentBridge().contains(midAfter),
+                    "re-interned cleanly after epoch reset");
+
+                // validateStrict runs BEFORE patch-only cache (damage=100 valid on diamond, broken on wood).
+                ItemStack dia100 = new ItemStack(Items.DIAMOND_PICKAXE);
+                dia100.setDamageValue(100);
+                int dia100Mid = adapter.internItemStackMeta(dia100);
+                check(ComponentInternBridge.isJvmMetaId(dia100Mid), "diamond pickaxe damage=100 interned");
+                ItemStack wood100 = new ItemStack(Items.WOODEN_PICKAXE);
+                wood100.setDamageValue(100);
+                checkEq(ComponentInternBridge.META_ID_INVALID, adapter.internItemStackMeta(wood100),
+                    "wooden pickaxe damage=100 rejected despite cached diamond patch");
+
+                // Reverse order: broken wooden pickaxe damage=101 must NOT poison failedPatchCache for diamond.
+                ItemStack wood101 = new ItemStack(Items.WOODEN_PICKAXE);
+                wood101.setDamageValue(101);
+                checkEq(ComponentInternBridge.META_ID_INVALID, adapter.internItemStackMeta(wood101),
+                    "wooden pickaxe damage=101 rejected");
+                check(!adapter.isPatchCachedAsFailed(wood101.getComponentsPatch()),
+                    "item-dependent validateStrict failure not cached in failedPatchCache");
+                ItemStack dia101 = new ItemStack(Items.DIAMOND_PICKAXE);
+                dia101.setDamageValue(101);
+                check(ComponentInternBridge.isJvmMetaId(adapter.internItemStackMeta(dia101)),
+                    "diamond pickaxe damage=101 still interns after wooden rejection");
+
+                // >65,535 MUTF-8 string fails closed to META_ID_INVALID in putMirrorStack.
+                CompoundTag overUtf = new CompoundTag();
+                overUtf.putString("s", "a".repeat(65_536));
+                ItemStack overUtfStack = new ItemStack(Items.PAPER);
+                overUtfStack.set(DataComponents.CUSTOM_DATA, CustomData.of(overUtf));
+                adapter.putMirrorStack(slotBuf, 0, overUtfStack);
+                checkEq(ComponentInternBridge.META_ID_INVALID, slotView.getInt(16),
+                    "string > 65535 MUTF-8 bytes mirrors as META_ID_INVALID");
+                check(adapter.isPatchCachedAsFailed(overUtfStack.getComponentsPatch()),
+                    "encode failure cached in failedPatchCache");
+
+                // DELTA_MAX_PAYLOAD_BYTES < len <= MAX_PATCH_BYTES is cached in failedPatchCache when deltaSink is set.
+                rt.diagnostics().clear();
+                CompoundTag overDelta = new CompoundTag();
+                overDelta.putByteArray("blob", new byte[ComponentInternBridge.DELTA_MAX_PAYLOAD_BYTES + 64]);
+                ItemStack overDeltaStack = new ItemStack(Items.PAPER);
+                overDeltaStack.set(DataComponents.CUSTOM_DATA, CustomData.of(overDelta));
+                check(rt.componentBridge().hasDeltaSink(), "runtime bridge has delta sink");
+                checkEq(ComponentInternBridge.META_ID_INVALID, adapter.internItemStackMeta(overDeltaStack),
+                    "patch > DELTA_MAX_PAYLOAD_BYTES returns META_ID_INVALID");
+                check(adapter.isPatchCachedAsFailed(overDeltaStack.getComponentsPatch()),
+                    "patch > DELTA_MAX_PAYLOAD_BYTES cached in failedPatchCache");
+                check(hasDiagCode(rt.diagnostics(), "MCP1_DELTA_TOO_LARGE")
+                    && !hasDiagCode(rt.diagnostics(), "MCP1_INTERN_REJECTED"),
+                    "MCP1_DELTA_TOO_LARGE emitted without MCP1_INTERN_REJECTED");
+
+                // Post-reload CMD_COMPONENT_INTERN collision: bridge cleared, putMirrorStack pins JVM ID
+                // first, then lazy CMD_COMPONENT_INTERN arrives with identical bytes and Blood-range ID.
+                rt.onDisconnect();
+                rt.diagnostics().clear();
+                ItemStack reloadedCube = new ItemStack(Items.CHEST);
+                CompoundTag cubeCd = new CompoundTag();
+                cubeCd.putByteArray("marrow_mek_mcp1", cubeMcp1);
+                reloadedCube.set(DataComponents.CUSTOM_DATA, CustomData.of(cubeCd));
+                adapter.putMirrorStack(slotBuf, 0, reloadedCube);
+                int postReloadJvmId = slotView.getInt(16);
+                check(ComponentInternBridge.isJvmMetaId(postReloadJvmId),
+                    "post-reload putMirrorStack assigns JVM metaId");
+                byte[] cubeWire = rt.componentBridge().lookupBytes(postReloadJvmId);
+                int lazyBloodId = 0x8000_0456;
+                byte[] ciPayload = HostCoreRuntime.encodeComponentInternPayload(lazyBloodId, 0, cubeWire);
+                byte[] ciRecord = HostCoreRuntime.encodeCommandRecord(
+                    HostAbi.CMD_COMPONENT_INTERN, 0, ciPayload, 0, ciPayload.length);
+                check(rt.rings().serverCmd.tryPush(ciRecord), "push lazy CMD_COMPONENT_INTERN");
+                rt.drainServerCommands();
+                check(!hasDiagCode(rt.diagnostics(), "CMD_COMPONENT_INTERN_REJECTED"),
+                    "lazy CMD_COMPONENT_INTERN not rejected when JVM ID already pinned");
+                check(Arrays.equals(cubeWire, rt.componentBridge().lookupBytes(lazyBloodId)),
+                    "lazy Blood metaId resolves identical bytes");
+                check(Arrays.equals(cubeWire, rt.componentBridge().lookupBytes(postReloadJvmId)),
+                    "prior JVM metaId stays resolvable for in-flight commands");
+                // Subsequent CMD_DROP_ITEMS using lazyBloodId is NOT voided.
+                long lazyDropKey = ((long) chestId28 << 32) | Integer.toUnsignedLong(lazyBloodId);
+                byte[] lazyDropPayload = new byte[32];
+                ByteBuffer ldb = ByteBuffer.wrap(lazyDropPayload).order(ByteOrder.LITTLE_ENDIAN);
+                ldb.putShort(2, (short) 1);
+                ldb.putLong(16, lazyDropKey);
+                ldb.putLong(24, 1L);
+                List<ItemStack> lazyDrops = adapter.resolveDropItemsBatch(lazyDropPayload, 0, 1);
+                check(lazyDrops.size() == 1 && ItemStack.isSameItemSameComponents(reloadedCube, lazyDrops.get(0)),
+                    "post-reload CMD_DROP_ITEMS with lazy Blood metaId succeeds");
+                // Subsequent putMirrorStack upgrades cached JVM ID to the Blood-range ID.
+                adapter.putMirrorStack(slotBuf, 0, reloadedCube);
+                checkEq(lazyBloodId, slotView.getInt(16),
+                    "putMirrorStack upgrades cached JVM metaId to aliased Blood metaId");
+
+                // Transient delta-ring-full rejection stays retryable (not cached in failedPatchCache).
+                rt.onDisconnect();
+                final boolean[] rejectSink = { true };
+                rt.componentBridge().setDeltaSink((ch, id, frame, off, len) -> !rejectSink[0]);
+                ItemStack retryPick = new ItemStack(Items.IRON_PICKAXE);
+                retryPick.setDamageValue(9);
+                checkEq(ComponentInternBridge.META_ID_INVALID, adapter.internItemStackMeta(retryPick),
+                    "transient delta sink rejection returns META_ID_INVALID");
+                check(!adapter.isPatchCachedAsFailed(retryPick.getComponentsPatch()),
+                    "transient delta sink rejection is not cached in failedPatchCache");
+                rejectSink[0] = false;
+                check(ComponentInternBridge.isJvmMetaId(adapter.internItemStackMeta(retryPick)),
+                    "retry succeeds once delta sink accepts again");
+
+                adapter.uninstall();
+                check(rt.componentSerializer() == null, "serializer cleared on uninstall");
+                check(!rt.hasModernComponentPatchBridge(), "patch bridge false after uninstall");
+            } finally {
+                rt.shutdown();
+                deleteRecursive(tmp);
+            }
+        }
+
+        private static void deleteRecursive(Path root) throws IOException {
+            if (root == null || !Files.exists(root)) {
+                return;
+            }
+            try (Stream<Path> walk = Files.walk(root)) {
+                for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                    Files.deleteIfExists(p);
+                }
+            }
+        }
+    }
+}

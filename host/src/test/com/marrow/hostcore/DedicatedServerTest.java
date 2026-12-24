@@ -225,8 +225,16 @@ public final class DedicatedServerTest {
                 if (!iface.isInstance(adapter)) {
                     throw new AssertionError("Mc264Adapter must implement HostAdapter");
                 }
+                Method getSer = rtCls.getMethod("componentSerializer");
+                Method hasBridge = rtCls.getMethod("hasModernComponentPatchBridge");
                 iface.getMethod("install").invoke(adapter);
+                if (getSer.invoke(rt) == null || !Boolean.TRUE.equals(hasBridge.invoke(rt))) {
+                    throw new AssertionError("Mc264Adapter.install must register componentSerializer on dedicated server");
+                }
                 iface.getMethod("uninstall").invoke(adapter);
+                if (getSer.invoke(rt) != null || Boolean.TRUE.equals(hasBridge.invoke(rt))) {
+                    throw new AssertionError("Mc264Adapter.uninstall must clear componentSerializer");
+                }
             } finally {
                 rtCls.getMethod("shutdown").invoke(rt);
             }

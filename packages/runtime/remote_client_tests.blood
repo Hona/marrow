@@ -431,3 +431,91 @@ test "issue_199_player_inv_writes_fail_closed_and_republish_snaps_back" {
         let _drop_b: HostBridge = move b_mid
     }
 }
+
+test "player_slot_and_carried_reject_overwriting_meta_id_invalid" {
+    provide { sys.SysC, RtC } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let inv_addr: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+        let sc_addr: u64 = lt_alloc_ring(4096u64)
+        let cc_addr: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(inv_addr)
+        defer RtC.mrt_free(sc_addr)
+        defer RtC.mrt_free(cc_addr)
+
+        let p_local: u64 = (1u64 << 32u64) | 19u64
+        let pick: resource.ResourceKey = resource.key_new(.Item, 401u32, 0u32)
+        let cobble: resource.ResourceKey = resource.key_new(.Item, 402u32, 0u32)
+
+        raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc_addr)
+        raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc_addr)
+        raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, p_local)
+
+        // Slot 0: un-internable stack (RT_META_ID_INVALID).
+        // Slot 1: valid interned stack (meta_id = 7).
+        // Slot 41 (carried): un-internable stack (RT_META_ID_INVALID).
+        let local_inv: [u8; 1008] = [0u8; 1008]
+        assert world_mirror.encode_stack_le(
+            mut local_inv,
+            0u64,
+            world_mirror.MirrorStack { item_hash: pick.bits, count: 1i32, max_stack: 1i32, meta_id: RT_META_ID_INVALID },
+        )
+        assert world_mirror.encode_stack_le(
+            mut local_inv,
+            24u64,
+            world_mirror.MirrorStack { item_hash: pick.bits, count: 1i32, max_stack: 1i32, meta_id: 7u32 },
+        )
+        assert world_mirror.encode_stack_le(
+            mut local_inv,
+            41u64 * 24u64,
+            world_mirror.MirrorStack { item_hash: pick.bits, count: 1i32, max_stack: 1i32, meta_id: RT_META_ID_INVALID },
+        )
+        sys.SysC.msys_mem_write(inv_addr, local_inv)
+        raw_write_u64(f_addr + wire.HF_PLAYER_INV_ADDR, inv_addr)
+        raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 1u32)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        let b: HostBridge = HostBridge.new()
+        assert rt_sync_live_world_from_frame(mut core, mut b, f_addr)
+
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        let plain_sh: marrow.StackHandle = marrow.StackHandle {
+            key: cobble,
+            amount: 8i64,
+            aux_val: 0u64,
+        }
+        provide { RuntimeWorld(bh), RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            // Neither clearing nor replacing a slot holding RT_META_ID_INVALID may succeed.
+            assert !marrow.WorldWrite.set_player_slot(19u32, 0u16, marrow.stack_handle_empty())
+            assert !marrow.WorldWrite.set_player_slot(19u32, 0u16, plain_sh)
+            assert !marrow.WorldWrite.set_carried(19u32, marrow.stack_handle_empty())
+            assert !marrow.WorldWrite.set_carried(19u32, plain_sh)
+
+            let s0: marrow.StackHandle = marrow.WorldRead.player_slot_get(19u32, 0u16)
+            assert s0.key.bits == pick.bits && s0.amount == 1i64 && s0.aux_val == RT_META_ID_INVALID.to_u64()
+        }
+        let pop_buf: [u8; 64] = [0u8; 64]
+        assert dual_ring_cmd_pop(sc_addr, mut pop_buf) is .None
+
+        // A valid non-zero interned meta_id (7) can still be cleared and moved to an empty slot.
+        provide { RuntimeWorld(bh), RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            let moved_sh: marrow.StackHandle = marrow.StackHandle {
+                key: pick,
+                amount: 1i64,
+                aux_val: 7u64,
+            }
+            assert marrow.WorldWrite.set_player_slot(19u32, 2u16, moved_sh)
+            assert marrow.WorldWrite.set_player_slot(19u32, 1u16, marrow.stack_handle_empty())
+        }
+        let .Some((op0, _f0, n0)) = dual_ring_cmd_pop(sc_addr, mut pop_buf) else { assert false; return }
+        assert op0 == wire.CMD_SET_PLAYER_SLOT && n0 == 28u64 && wire.get_u32_le(pop_buf, 24u64) == 7u32
+        let .Some((op1, _f1, n1)) = dual_ring_cmd_pop(sc_addr, mut pop_buf) else { assert false; return }
+        assert op1 == wire.CMD_SET_PLAYER_SLOT && n1 == 28u64 && wire.get_i32_le(pop_buf, 4u64) == 0i32
+
+        let b_end: HostBridge = rt_slot_take<HostBridge>(bh)
+        let .Some(car) = world_mirror.get_player_carried(b_end.world_mirror.players, p_local) else { assert false; return }
+        assert car.item_hash == pick.bits && car.count == 1i32 && car.meta_id == RT_META_ID_INVALID
+        rt_return_live_world(mut core, mut b_end)
+        let _drop_b: HostBridge = move b_end
+    }
+}

@@ -134,11 +134,12 @@ try {
     $BridgeClasses = Join-Path $BuildDir "core-classes-bridge"
     $AgentClasses = Join-Path $BuildDir "core-classes-agent"
     $TestClasses = Join-Path $BuildDir "core-classes-test"
+    $Mc264TestClasses = Join-Path $BuildDir "core-classes-mc264-test"
     $BridgeJar = Join-Path $BuildDir "marrow-bridge-core.jar"
     $AgentJar = Join-Path $BuildDir "marrow-agent-core.jar"
     $Manifest = Join-Path $BuildDir "core-MANIFEST.MF"
 
-    foreach ($p in @($BridgeClasses, $AgentClasses, $TestClasses, $BridgeJar, $AgentJar, $Manifest)) {
+    foreach ($p in @($BridgeClasses, $AgentClasses, $TestClasses, $Mc264TestClasses, $BridgeJar, $AgentJar, $Manifest)) {
         if (Test-Path $p) { Remove-Item -Recurse -Force $p }
     }
     New-Item -ItemType Directory -Force -Path $BridgeClasses, (Join-Path $AgentClasses "META-INF"), $TestClasses | Out-Null
@@ -220,6 +221,28 @@ try {
             & $Java @JavaFlags -ea -cp $TestCp $suite
         }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+
+    # 5b. Optionally compile and run direct-typed Minecraft 26.4.1 test suites.
+    $Mc264TestDir = Join-Path $SrcDir "mc264\test"
+    if ($env:MARROW_MC264_CP -and (Test-Path $Mc264TestDir)) {
+        $Mc264TestSrc = @(Get-ChildItem -Path $Mc264TestDir -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
+        if ($Mc264TestSrc.Count -gt 0) {
+            New-Item -ItemType Directory -Force -Path $Mc264TestClasses | Out-Null
+            & $Javac --release 25 -Xlint:all,-classfile -Werror -cp "$BridgeJar;$AgentJar;$($env:MARROW_MC264_CP)" -d $Mc264TestClasses @Mc264TestSrc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $Mc264RunCp = "$BridgeJar;$AgentJar;$Mc264TestClasses;$($env:MARROW_MC264_CP)"
+            if ($env:MARROW_MC264_RUNTIME_CP) {
+                $Mc264RunCp = "$Mc264RunCp;$($env:MARROW_MC264_RUNTIME_CP)"
+            }
+            $Mc264Suites = @(Get-ChildItem -Path (Join-Path $Mc264TestDir "com\marrow\mc264") -File -Filter "*Test.java" | Sort-Object Name | Where-Object {
+                [IO.File]::ReadAllText($_.FullName, [Text.Encoding]::UTF8) -match '\bpublic\s+static\s+void\s+main\s*\('
+            } | ForEach-Object { "com.marrow.mc264." + $_.BaseName })
+            foreach ($suite in $Mc264Suites) {
+                & $Java @JavaFlags -ea -cp $Mc264RunCp $suite
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+        }
     }
 
     & $Java @JavaFlags -jar $AgentJar --self-test

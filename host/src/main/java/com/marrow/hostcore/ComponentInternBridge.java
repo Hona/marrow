@@ -403,6 +403,8 @@ public final class ComponentInternBridge {
         int refCount;
         Entry lruPrev;
         Entry lruNext;
+        /** Optional cross-range (JVM <-> Blood) alias holding identical canonical MCP1 bytes. */
+        Entry alias;
 
         Entry(int metaId, byte[] canonical, long hash, int refCount) {
             this.metaId = metaId;
@@ -523,6 +525,13 @@ public final class ComponentInternBridge {
         }
     }
 
+    /** Returns {@code true} when a {@link DeltaSink} is currently installed. */
+    public boolean hasDeltaSink() {
+        synchronized (lock) {
+            return deltaSink != null;
+        }
+    }
+
     /** Returns the configured maximum number of resident non-empty entries. */
     public int maxEntries() {
         return maxEntries;
@@ -584,6 +593,31 @@ public final class ComponentInternBridge {
     /** Alias for {@link #contains(int)} ({@code 0} is always live; {@link #META_ID_INVALID} is {@code false}). */
     public boolean containsMetaId(int metaId) {
         return contains(metaId);
+    }
+
+    /**
+     * Resolves {@code metaId} to its preferred live handle, returning {@link #META_ID_INVALID} if
+     * absent. When a JVM-range entry has been aliased by a live Blood-range entry with identical
+     * canonical bytes (for example after a world reload), returns the Blood-range {@code meta_id}.
+     */
+    public int resolveCanonicalId(int metaId) {
+        if (metaId == META_ID_EMPTY) {
+            return META_ID_EMPTY;
+        }
+        if (metaId == META_ID_INVALID) {
+            return META_ID_INVALID;
+        }
+        synchronized (lock) {
+            Entry e = byId.get(Integer.valueOf(metaId));
+            if (e == null) {
+                return META_ID_INVALID;
+            }
+            Entry peer = e.alias;
+            if (peer != null && isBloodMetaId(peer.metaId)) {
+                return peer.metaId;
+            }
+            return metaId;
+        }
     }
 
     /**
@@ -849,8 +883,35 @@ public final class ComponentInternBridge {
                 }
             }
             Entry existingByContent = byContent.get(probe);
-            if (existingByContent != null && existingByContent != existingById && existingByContent.refCount != 0) {
-                return false;
+            boolean dropContent = false;
+            Entry dropPeer = null;
+            Entry aliasTarget = null;
+            if (existingByContent != null && existingByContent != existingById) {
+                if (existingByContent.refCount != 0) {
+                    // Allow a Blood-range ID to alias an already-pinned JVM-range entry with
+                    // identical bytes (e.g. post-reload inventory mirror before lazy
+                    // CMD_COMPONENT_INTERN) while keeping same-range and JVM-over-Blood strict.
+                    if (isBloodMetaId(metaId) && isJvmMetaId(existingByContent.metaId)) {
+                        aliasTarget = existingByContent;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    Entry peer = existingByContent.alias;
+                    if (peer != null && peer != existingById) {
+                        if (isBloodMetaId(metaId) && isJvmMetaId(peer.metaId)) {
+                            dropContent = true;
+                            aliasTarget = peer;
+                        } else if (peer.refCount != 0) {
+                            return false;
+                        } else {
+                            dropContent = true;
+                            dropPeer = peer;
+                        }
+                    } else {
+                        dropContent = true;
+                    }
+                }
             }
             int dropCount = 0;
             long dropBytes = 0L;
@@ -858,9 +919,13 @@ public final class ComponentInternBridge {
                 dropCount++;
                 dropBytes += existingById.canonical.length;
             }
-            if (existingByContent != null && existingByContent != existingById) {
+            if (dropContent) {
                 dropCount++;
                 dropBytes += existingByContent.canonical.length;
+            }
+            if (dropPeer != null) {
+                dropCount++;
+                dropBytes += dropPeer.canonical.length;
             }
             if (!canMakeRoomLocked(len, dropCount, dropBytes)) {
                 return false;
@@ -868,12 +933,19 @@ public final class ComponentInternBridge {
             if (existingById != null) {
                 removeEntryLocked(existingById, true);
             }
-            if (existingByContent != null && existingByContent != existingById) {
+            if (dropContent) {
                 removeEntryLocked(existingByContent, true);
+            }
+            if (dropPeer != null) {
+                removeEntryLocked(dropPeer, true);
             }
             evictToMakeRoomLocked(len);
             byte[] copy = Arrays.copyOfRange(canonical, off, off + len);
             Entry added = new Entry(metaId, copy, hash, 1);
+            if (aliasTarget != null && byId.get(Integer.valueOf(aliasTarget.metaId)) == aliasTarget) {
+                added.alias = aliasTarget;
+                aliasTarget.alias = added;
+            }
             byId.put(Integer.valueOf(metaId), added);
             byContent.put(added.key, added);
             pinnedCount++;
@@ -993,6 +1065,7 @@ public final class ComponentInternBridge {
             for (Entry e : byId.values()) {
                 e.lruPrev = null;
                 e.lruNext = null;
+                e.alias = null;
             }
             byId.clear();
             byContent.clear();
@@ -1049,8 +1122,19 @@ public final class ComponentInternBridge {
         } else {
             pinnedCount--;
         }
+        Entry peer = e.alias;
+        if (peer != null) {
+            peer.alias = null;
+            e.alias = null;
+        }
         byId.remove(Integer.valueOf(e.metaId));
-        byContent.remove(e.key);
+        if (byContent.get(e.key) == e) {
+            if (peer != null) {
+                byContent.put(peer.key, peer);
+            } else {
+                byContent.remove(e.key);
+            }
+        }
         liveBytes -= e.canonical.length;
         if (countEviction) {
             evictedCount++;

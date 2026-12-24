@@ -907,6 +907,7 @@ public final class HostCoreRuntime {
         }
     };
     private volatile boolean modernPatchBridgeBound;
+    private volatile ComponentInternBridge.StackSerializer<?> componentSerializer;
 
     // Reusable thread-confined scratch buffers (zero allocation on hot paths).
     private final byte[] clientFrameScratch = new byte[(int) HostAbi.HOST_FRAME_BYTES];
@@ -4216,7 +4217,8 @@ public final class HostCoreRuntime {
         componentBridgeEpoch.incrementAndGet();
     }
 
-    long componentBridgeEpoch() {
+    /** Returns the monotonic epoch incremented whenever {@link #componentBridge()} is cleared. */
+    public long componentBridgeEpoch() {
         return componentBridgeEpoch.get();
     }
 
@@ -10673,12 +10675,18 @@ public final class HostCoreRuntime {
     public boolean isActiveScreenOpen() { return activeScreenOpen; }
     public VirtualPackV2 getVirtualPack() { return virtualPack; }
 
-    /** Returns the active version-matched {@link ComponentInternBridge.StackSerializer} ({@code Legacy1710Serializer} on 1.7.10, {@code ModernComponentSerializer} on 1.21.1/26.1.2). */
-    public ComponentInternBridge.StackSerializer<?> componentSerializer() {
-        return null;
+    /** Installs or clears the active host {@link ComponentInternBridge.StackSerializer}. */
+    public void setComponentSerializer(ComponentInternBridge.StackSerializer<?> serializer) {
+        this.componentSerializer = serializer;
+        this.modernPatchBridgeBound = (serializer != null);
     }
 
-    /** Returns {@code true} when a live {@link McComponentSerializers.HostPatchBridge} has been bound. */
+    /** Returns the active host {@link ComponentInternBridge.StackSerializer}, or {@code null} when unset. */
+    public ComponentInternBridge.StackSerializer<?> componentSerializer() {
+        return this.componentSerializer;
+    }
+
+    /** Returns {@code true} when a live host component {@link ComponentInternBridge.StackSerializer} is bound. */
     public boolean hasModernComponentPatchBridge() {
         return modernPatchBridgeBound;
     }

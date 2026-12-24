@@ -2364,6 +2364,9 @@ priv fn rtw_set_player_slot(
             return false
         }
         let prev: world_mirror.MirrorStack = player.slots[su]
+        if !world_mirror.mirror_stack_is_empty(prev) && prev.meta_id == RT_META_ID_INVALID {
+            return false
+        }
         let max_stack: i32 = if !world_mirror.mirror_stack_is_empty(prev)
             && prev.item_hash == stack.key.bits
             && prev.max_stack > 0i32
@@ -2422,6 +2425,9 @@ priv fn rtw_set_carried(
             return false
         }
         let prev: world_mirror.MirrorStack = player.slots[world_mirror.PLAYER_CARRIED_SLOT]
+        if !world_mirror.mirror_stack_is_empty(prev) && prev.meta_id == RT_META_ID_INVALID {
+            return false
+        }
         let max_stack: i32 = if !world_mirror.mirror_stack_is_empty(prev)
             && prev.item_hash == stack.key.bits
             && prev.max_stack > 0i32

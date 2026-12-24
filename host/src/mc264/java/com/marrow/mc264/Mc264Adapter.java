@@ -38,6 +38,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -77,7 +78,9 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
+import net.minecraft.core.component.DataComponentPatch;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.SectionPos;
@@ -158,7 +161,6 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.display.RecipeDisplayId;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.item.trading.MerchantOffers;
-import net.minecraft.world.item.Rarity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
@@ -204,6 +206,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final RenderpearlWorldBridge worldBridge;
     private final Mc264ClientRecipes clientRecipes;
     private final MarrowOpenAlAudio audio;
+    private final Mc264StackSerializer stackSerializer;
+    private static final int PATCH_META_CACHE_MAX = 2048;
+    private static final int FAILED_PATCH_CACHE_MAX = 128;
+    private final Object patchMetaCacheLock = new Object();
+    private final BoundedLruMap<DataComponentPatch, Integer> patchMetaCache =
+        new BoundedLruMap<>(PATCH_META_CACHE_MAX);
+    private final BoundedLruMap<DataComponentPatch, Boolean> failedPatchCache =
+        new BoundedLruMap<>(FAILED_PATCH_CACHE_MAX);
+    private long patchMetaCacheEpoch = -1L;
+    private HolderLookup.Provider patchMetaCacheRegistries;
+    private boolean warnedInternCapacity;
     private byte[] lightBytes;
     private LightPass lightPass;
     private boolean lightsFailed;
@@ -334,9 +347,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private Path activeRemoteServerDir;
     private int remoteSaveTickCounter;
     private Map<Long, Holder.Reference<DamageType>> damageTypeByHash;
-    private Map<Long, Item> itemByHash;
-    private Map<Integer, Item> itemById28;
-    private int itemIndexRegistrySize = -1;
+    private volatile Map<Long, Item> itemByHash;
+    private volatile Map<Integer, Item> itemById28;
+    private volatile int itemIndexRegistrySize = -1;
     private Map<Long, SoundEvent> soundByHash;
     private int soundIndexRegistrySize = -1;
     private Map<Integer, ParticleType<?>> particleByHash32;
@@ -538,6 +551,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.worldBridge = this.runtime.isDedicatedServer() ? null : new RenderpearlWorldBridge();
         this.clientRecipes = this.runtime.isDedicatedServer() ? null : new Mc264ClientRecipes();
         this.acts = new WorldActs(this.runtime);
+        this.stackSerializer = new Mc264StackSerializer(
+            this::resolveRegistryAccess,
+            this::resolveItemByHash,
+            this.runtime.diagnostics()
+        );
     }
 
     public static Mc264Adapter active() {
@@ -619,6 +637,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (!runtime.isDedicatedServer()) {
             installClientCommandListener();
         }
+        runtime.setComponentSerializer(stackSerializer);
+        runtime.setHeldStackMetaResolver(obj ->
+            obj instanceof ItemStack stack ? internItemStackMeta(stack) : ComponentInternBridge.META_ID_EMPTY);
         runtime.setServerCommandListener(this);
         runtime.installDefaultNetS2cSender(defaultNetS2cSender);
         if (!runtime.isDedicatedServer()) {
@@ -746,6 +767,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setPackSourceWrapper(null);
         runtime.setHeldItemHashResolver(null);
         runtime.clearAllHandledItemUseOn();
+        runtime.setComponentSerializer(null);
+        runtime.setHeldStackMetaResolver(null);
+        clearPatchMetaCache();
         runtime.setServerCommandListener(null);
         runtime.setClientCommandListener(null);
         audio.shutdown();
@@ -2134,6 +2158,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             // clears this.server only after runtime.onServerStop clears worldDir.
             return;
         }
+        clearPatchMetaCache();
         runtime.onDisconnect();
     }
 
@@ -2645,7 +2670,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         flushServerPlayerInvBatch(batch, 1, mirrorTick);
     }
 
-    private ItemStack resolveInventoryCommandStack(PlayerInvSync.ValidatedCommand command, String opName) {
+    ItemStack resolveInventoryCommandStack(PlayerInvSync.ValidatedCommand command, String opName) {
+        int requested = command.count();
+        if (requested <= 0) {
+            runtime.diagnostics().error(
+                opName + "_BAD_COUNT",
+                opName + " rejected non-positive count=" + requested
+            );
+            return null;
+        }
         Item item = resolveItemByHash(command.itemHash());
         if (item == null || item == Items.AIR) {
             runtime.diagnostics().error(
@@ -2654,11 +2687,21 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             );
             return null;
         }
-        int maxStack = Math.max(1, item.getDefaultMaxStackSize());
-        int count = Math.min(command.count(), maxStack);
-        ItemStack stack = buildItemStack(item, command.itemHash(), count, command.metaId(), opName + "_META");
+        ItemStack stack = buildItemStack(item, command.itemHash(), 1, command.metaId(), opName + "_META");
         if (stack == null || stack.isEmpty()) {
             return null;
+        }
+        int maxStack = Math.max(1, stack.getMaxStackSize());
+        if (requested > maxStack) {
+            runtime.diagnostics().error(
+                opName + "_OVER_MAX_STACK",
+                opName + " rejected count=" + requested + " exceeding maxStack=" + maxStack
+                    + " for itemHash=0x" + Long.toHexString(command.itemHash())
+            );
+            return null;
+        }
+        if (requested != 1) {
+            stack.setCount(requested);
         }
         return stack;
     }
@@ -2684,12 +2727,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.itemIndexRegistrySize = size;
     }
 
-    private Item resolveItemByHash(long itemHash) {
+    Item resolveItemByHash(long itemHash) {
         if (itemHash == 0L) {
             return null;
         }
         ensureItemIndex();
-        return itemByHash.get(itemHash);
+        Map<Long, Item> byHash = this.itemByHash;
+        return byHash != null ? byHash.get(itemHash) : null;
     }
 
     /** Resolves a plain {@code Xxh64} item ID hash or packed {@code ResourceKey} for UI icon baking. */
@@ -2759,7 +2803,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             );
             return null;
         }
-        Object decoded = serializer.decodeStack(itemHash, count, metaId, mcp1);
+        Object decoded = serializer instanceof Mc264StackSerializer mc264Serializer
+            ? mc264Serializer.decodeStack(item, count, metaId, mcp1)
+            : serializer.decodeStack(itemHash, count, metaId, mcp1);
         if (decoded instanceof ItemStack stack && !stack.isEmpty()) {
             return stack;
         }
@@ -2845,69 +2891,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             runtime.diagnostics().error("CMD_DROP_ITEMS_NO_DIM", "CMD_DROP_ITEMS unknown dim=" + dim);
             return;
         }
-        ensureItemIndex();
-        ArrayList<ItemStack> toSpawn = new ArrayList<>(Math.min(count, 16));
-        for (int i = 0; i < count; i++) {
-            int base = offset + CMD_DROP_ITEMS_HEADER_BYTES + i * CMD_DROP_ITEMS_ENTRY_BYTES;
-            long keyBits = le64(payload, base);
-            long amount = le64(payload, base + 8);
-            if (keyBits == 0L || amount <= 0L || amount > Integer.MAX_VALUE) {
-                runtime.diagnostics().error(
-                    "CMD_DROP_ITEMS_INVALID",
-                    "CMD_DROP_ITEMS rejected entry=" + i + " key=0x" + Long.toHexString(keyBits) + " amount=" + amount
-                );
-                return;
-            }
-            Item item = itemByHash.get(keyBits);
-            long itemHash = keyBits;
-            int metaId = ComponentInternBridge.META_ID_EMPTY;
-            if (item == null) {
-                int rawKind = (int) (keyBits >>> 60);
-                int id28 = (int) ((keyBits >>> 32) & 0x0FFF_FFFFL);
-                metaId = (int) keyBits;
-                if (rawKind != RESOURCE_KIND_ITEM || id28 == 0 || metaId == ComponentInternBridge.META_ID_INVALID) {
-                    runtime.diagnostics().error(
-                        "CMD_DROP_ITEMS_UNKNOWN_ITEM",
-                        "CMD_DROP_ITEMS unresolved key=0x" + Long.toHexString(keyBits)
-                    );
-                    return;
-                }
-                item = registeredItemsByDefId.get(id28);
-                if (item == null) {
-                    item = itemById28.get(id28);
-                }
-                if (item != null) {
-                    Identifier key = BuiltInRegistries.ITEM.getKey(item);
-                    itemHash = key != null ? Xxh64.hash(key.toString()) : 0L;
-                }
-            }
-            if (item == null || item == Items.AIR) {
-                runtime.diagnostics().error(
-                    "CMD_DROP_ITEMS_UNKNOWN_ITEM",
-                    "CMD_DROP_ITEMS unknown item for key=0x" + Long.toHexString(keyBits)
-                );
-                return;
-            }
-            int maxStack = Math.max(1, item.getDefaultMaxStackSize());
-            long neededEntities = (amount + maxStack - 1L) / maxStack;
-            if (neededEntities > MAX_ENTITIES_PER_DROP - toSpawn.size()) {
-                runtime.diagnostics().error(
-                    "CMD_DROP_ITEMS_TOO_MANY",
-                    "CMD_DROP_ITEMS split exceeds cap=" + MAX_ENTITIES_PER_DROP
-                        + " (amount=" + amount + " maxStack=" + maxStack + ")"
-                );
-                return;
-            }
-            long rem = amount;
-            while (rem > 0L) {
-                int chunk = (int) Math.min(rem, maxStack);
-                ItemStack stack = buildItemStack(item, itemHash, chunk, metaId, "CMD_DROP_ITEMS_META");
-                if (stack == null || stack.isEmpty()) {
-                    return;
-                }
-                toSpawn.add(stack);
-                rem -= chunk;
-            }
+        List<ItemStack> toSpawn = resolveDropItemsBatch(payload, offset, count);
+        if (toSpawn.isEmpty()) {
+            return;
         }
         double sx = WorldEventGate.unpackX(pos64) + 0.5d;
         double sy = WorldEventGate.unpackY(pos64) + 0.5d;
@@ -2923,6 +2909,85 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 );
             }
         }
+    }
+
+    /**
+     * Resolves and splits the {@code count} entries of a validated {@code CMD_DROP_ITEMS} payload,
+     * skipping and logging individual invalid entries instead of aborting the remaining batch.
+     */
+    List<ItemStack> resolveDropItemsBatch(byte[] payload, int offset, int count) {
+        ensureItemIndex();
+        Map<Long, Item> byHash = this.itemByHash;
+        Map<Integer, Item> byId28 = this.itemById28;
+        if (byHash == null || byId28 == null) {
+            return List.of();
+        }
+        ArrayList<ItemStack> toSpawn = new ArrayList<>(Math.min(count, 16));
+        for (int i = 0; i < count; i++) {
+            int base = offset + CMD_DROP_ITEMS_HEADER_BYTES + i * CMD_DROP_ITEMS_ENTRY_BYTES;
+            long keyBits = le64(payload, base);
+            long amount = le64(payload, base + 8);
+            if (keyBits == 0L || amount <= 0L || amount > Integer.MAX_VALUE) {
+                runtime.diagnostics().error(
+                    "CMD_DROP_ITEMS_INVALID",
+                    "CMD_DROP_ITEMS rejected entry=" + i + " key=0x" + Long.toHexString(keyBits) + " amount=" + amount
+                );
+                continue;
+            }
+            Item item = byHash.get(keyBits);
+            long itemHash = keyBits;
+            int metaId = ComponentInternBridge.META_ID_EMPTY;
+            if (item == null) {
+                int rawKind = (int) (keyBits >>> 60);
+                int id28 = (int) ((keyBits >>> 32) & 0x0FFF_FFFFL);
+                metaId = (int) keyBits;
+                if (rawKind != RESOURCE_KIND_ITEM || id28 == 0 || metaId == ComponentInternBridge.META_ID_INVALID) {
+                    runtime.diagnostics().error(
+                        "CMD_DROP_ITEMS_UNKNOWN_ITEM",
+                        "CMD_DROP_ITEMS skipped entry=" + i + " unresolved key=0x" + Long.toHexString(keyBits)
+                    );
+                    continue;
+                }
+                // Prefer folded 28-bit canonical ResourceKey IDs (packages/runtime/world.blood)
+                // so a small 0-based defId cannot shadow a folded hash; fall back to defId.
+                item = byId28.get(id28);
+                if (item == null) {
+                    item = registeredItemsByDefId.get(id28);
+                }
+                if (item != null) {
+                    Identifier key = BuiltInRegistries.ITEM.getKey(item);
+                    itemHash = key != null ? Xxh64.hash(key.toString()) : 0L;
+                }
+            }
+            if (item == null || item == Items.AIR) {
+                runtime.diagnostics().error(
+                    "CMD_DROP_ITEMS_UNKNOWN_ITEM",
+                    "CMD_DROP_ITEMS skipped entry=" + i + " unknown item for key=0x" + Long.toHexString(keyBits)
+                );
+                continue;
+            }
+            ItemStack template = buildItemStack(item, itemHash, 1, metaId, "CMD_DROP_ITEMS_META");
+            if (template == null || template.isEmpty()) {
+                continue;
+            }
+            int maxStack = Math.max(1, template.getMaxStackSize());
+            long neededEntities = (amount + maxStack - 1L) / maxStack;
+            if (neededEntities > MAX_ENTITIES_PER_DROP - toSpawn.size()) {
+                runtime.diagnostics().error(
+                    "CMD_DROP_ITEMS_TOO_MANY",
+                    "CMD_DROP_ITEMS skipped entry=" + i + " split exceeds cap=" + MAX_ENTITIES_PER_DROP
+                        + " (amount=" + amount + " maxStack=" + maxStack + ")"
+                );
+                continue;
+            }
+            long rem = amount;
+            while (rem > 0L) {
+                int chunk = (int) Math.min(rem, maxStack);
+                toSpawn.add(template.copyWithCount(chunk));
+                rem -= chunk;
+            }
+        }
+        return toSpawn;
     }
 
     private static int[] accessibleSlots(Container container, Direction dir) {
@@ -4160,21 +4225,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 itemsByDefId.put(it.defId, existing);
                 continue;
             }
-            Item.Properties props = new Item.Properties();
-            if (it.durability > 0) {
-                props.durability(it.durability);
-            } else {
-                props.stacksTo(Math.clamp(it.maxStack <= 0 ? 64 : it.maxStack, 1, 99));
-            }
-            if ((it.flags & ItemDef88.ITEM_FIREPROOF) != 0) {
-                props.fireResistant();
-            }
-            props.rarity(switch (it.rarity) {
-                case ItemDef88.RARITY_UNCOMMON -> Rarity.UNCOMMON;
-                case ItemDef88.RARITY_RARE -> Rarity.RARE;
-                case ItemDef88.RARITY_EPIC -> Rarity.EPIC;
-                default -> Rarity.COMMON;
-            });
+            Item.Properties props = Mc264ItemProps.buildItemProperties(it, runtime.diagnostics());
             Block paired = byId.get(it.id);
             if (paired == null && it.category == ItemDef88.ITEM_BLOCK_ITEM) {
                 paired = byDefId.get(it.blockId);
@@ -4900,16 +4951,194 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         putLe64(buf, off + 16, aux);
     }
 
-    private void putMirrorStack(byte[] buf, int off, ItemStack stack) {
+    /**
+     * Returns the live {@link HolderLookup.Provider} (server first, then client level when not on a
+     * dedicated server), or {@code null} when neither is loaded yet so callers fall back to
+     * built-in registries without crashing.
+     */
+    private HolderLookup.Provider resolveLiveRegistryAccess() {
+        MinecraftServer srv = this.server;
+        if (srv != null) {
+            return srv.registryAccess();
+        }
+        if (!runtime.isDedicatedServer()) {
+            return resolveClientRegistryAccess();
+        }
+        return null;
+    }
+
+    private HolderLookup.Provider resolveRegistryAccess() {
+        HolderLookup.Provider live = resolveLiveRegistryAccess();
+        return live != null ? live : RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+    }
+
+    private HolderLookup.Provider resolveClientRegistryAccess() {
+        Minecraft mc = this.client;
+        if (mc == null) {
+            return null;
+        }
+        Level lvl = asLevel(mc.level);
+        return lvl != null ? lvl.registryAccess() : null;
+    }
+
+    private void clearPatchMetaCache() {
+        synchronized (patchMetaCacheLock) {
+            patchMetaCache.clear();
+            failedPatchCache.clear();
+            patchMetaCacheEpoch = -1L;
+            patchMetaCacheRegistries = null;
+            warnedInternCapacity = false;
+        }
+    }
+
+    /**
+     * Interns {@code stack}'s {@link DataComponentPatch} into {@link HostCoreRuntime#componentBridge()},
+     * returning {@link ComponentInternBridge#META_ID_EMPTY} for empty/unpatched stacks and
+     * {@link ComponentInternBridge#META_ID_INVALID} when encoding or interning fails closed.
+     */
+    int internItemStackMeta(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
+        DataComponentPatch patch = stack.getComponentsPatch();
+        if (patch.isEmpty()) {
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
+        // Validate item + component invariants before consulting patch-only caches:
+        // e.g. damage=100 is valid on a diamond pickaxe but broken on a wooden pickaxe.
+        String invalid = Mc264StackSerializer.validateForEncode(stack);
+        if (invalid != null) {
+            runtime.diagnostics().warn(
+                "MCP1_INVALID_STACK",
+                "Refusing to intern invalid ItemStack "
+                    + BuiltInRegistries.ITEM.getKey(stack.getItem()) + ": " + invalid
+            );
+            return ComponentInternBridge.META_ID_INVALID;
+        }
+        ComponentInternBridge bridge = runtime.componentBridge();
+        if (bridge == null) {
+            return ComponentInternBridge.META_ID_INVALID;
+        }
+        long epoch = runtime.componentBridgeEpoch();
+        HolderLookup.Provider regs = resolveLiveRegistryAccess();
+        synchronized (patchMetaCacheLock) {
+            if (epoch != patchMetaCacheEpoch || regs != patchMetaCacheRegistries) {
+                patchMetaCache.clear();
+                failedPatchCache.clear();
+                patchMetaCacheEpoch = epoch;
+                patchMetaCacheRegistries = regs;
+                warnedInternCapacity = false;
+            } else {
+                Integer cached = patchMetaCache.get(patch);
+                if (cached != null) {
+                    int id = cached.intValue();
+                    int resolved = bridge.resolveCanonicalId(id);
+                    if (resolved != ComponentInternBridge.META_ID_INVALID) {
+                        if (resolved != id) {
+                            patchMetaCache.put(patch, Integer.valueOf(resolved));
+                        }
+                        return resolved;
+                    }
+                    patchMetaCache.remove(patch);
+                }
+                if (failedPatchCache.containsKey(patch)) {
+                    return ComponentInternBridge.META_ID_INVALID;
+                }
+            }
+        }
+        byte[] raw;
+        try {
+            raw = stackSerializer.encodePatch(patch);
+        } catch (IllegalArgumentException ex) {
+            if (recordFailedPatch(patch, epoch, regs)) {
+                runtime.diagnostics().warn(
+                    "MCP1_ENCODE_FAIL",
+                    "Failed encoding ItemStack components for "
+                        + BuiltInRegistries.ITEM.getKey(stack.getItem()) + ": " + ex.getMessage()
+                );
+            }
+            return ComponentInternBridge.META_ID_INVALID;
+        }
+        if (raw.length == 0 || ComponentInternBridge.isEmptyCanonicalPatch(raw, 0, raw.length)) {
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
+        if (bridge.hasDeltaSink() && raw.length > ComponentInternBridge.DELTA_MAX_PAYLOAD_BYTES) {
+            if (recordFailedPatch(patch, epoch, regs)) {
+                runtime.diagnostics().warn(
+                    "MCP1_DELTA_TOO_LARGE",
+                    "ItemStack MCP1 patch for " + BuiltInRegistries.ITEM.getKey(stack.getItem())
+                        + " exceeds DELTA_MAX_PAYLOAD_BYTES (" + raw.length + " > "
+                        + ComponentInternBridge.DELTA_MAX_PAYLOAD_BYTES + ")"
+                );
+            }
+            return ComponentInternBridge.META_ID_INVALID;
+        }
+        int metaId = bridge.internCanonical(raw, 0, raw.length);
+        if (metaId == ComponentInternBridge.META_ID_INVALID) {
+            // Keep transient capacity / delta-ring-full failures retryable (do not cache).
+            boolean shouldWarn;
+            synchronized (patchMetaCacheLock) {
+                shouldWarn = !warnedInternCapacity;
+                warnedInternCapacity = true;
+            }
+            if (shouldWarn) {
+                runtime.diagnostics().warn(
+                    "MCP1_INTERN_REJECTED",
+                    "ComponentInternBridge rejected patch for "
+                        + BuiltInRegistries.ITEM.getKey(stack.getItem())
+                        + " (capacity or delta ring full)"
+                );
+            }
+            return ComponentInternBridge.META_ID_INVALID;
+        }
+        if (metaId != ComponentInternBridge.META_ID_EMPTY && runtime.componentBridgeEpoch() == epoch) {
+            synchronized (patchMetaCacheLock) {
+                if (epoch == patchMetaCacheEpoch && regs == patchMetaCacheRegistries) {
+                    patchMetaCache.put(patch, Integer.valueOf(metaId));
+                }
+            }
+        }
+        return metaId;
+    }
+
+    private boolean recordFailedPatch(DataComponentPatch patch, long epoch, HolderLookup.Provider regs) {
+        synchronized (patchMetaCacheLock) {
+            if (epoch == patchMetaCacheEpoch && regs == patchMetaCacheRegistries) {
+                return failedPatchCache.put(patch, Boolean.TRUE) == null;
+            }
+            return true;
+        }
+    }
+
+    boolean isPatchCachedAsFailed(DataComponentPatch patch) {
+        synchronized (patchMetaCacheLock) {
+            return failedPatchCache.containsKey(patch);
+        }
+    }
+
+    private static final class BoundedLruMap<K, V> extends LinkedHashMap<K, V> {
+        private static final long serialVersionUID = 1L;
+        private final int maxEntries;
+
+        BoundedLruMap(int maxEntries) {
+            super(Math.min(64, maxEntries), 0.75f, true);
+            this.maxEntries = maxEntries;
+        }
+
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+            return size() > maxEntries;
+        }
+    }
+
+    void putMirrorStack(byte[] buf, int off, ItemStack stack) {
         if (stack == null || stack.isEmpty()) {
             PlayerInvSync.encodeStackLe(buf, off, 0L, 0, 0, 0);
             return;
         }
         long h = itemHash(stack.getItem());
         int count = stack.getCount();
-        int metaId = stack.getComponentsPatch().isEmpty()
-            ? ComponentInternBridge.META_ID_EMPTY
-            : ComponentInternBridge.META_ID_INVALID;
+        int metaId = internItemStackMeta(stack);
         PlayerInvSync.encodeStackLe(buf, off, h, count, stack.getMaxStackSize(), metaId);
     }
 
@@ -5764,6 +5993,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverPlayerInvHashes.clear();
         ad.serverPlayerInvGens.clear();
         ad.serverItemDetails.resetLocal();
+        ad.clearPatchMetaCache();
         ad.runtime.playerInvSync().clearAll();
         ad.damageTypeByHash = null;
         if (ad.runtime.isInitialized()) {
@@ -6446,6 +6676,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clientSenses.clear();
             ad.lastTagsClientLevel = null;
             ad.lastToolsClientLevel = null;
+            if (ad.server == null) {
+                ad.clearPatchMetaCache();
+            }
         }
         if (newLevel == null) {
             if (ad.clientRecipes != null) {
@@ -7345,6 +7578,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();
             ad.serverItemDetails.resetLocal();
+            ad.clearPatchMetaCache();
             ad.runtime.playerInvSync().clearAll();
             ad.watchedRedstone.clear();
             ad.runtime.clearEmittedRedstone();

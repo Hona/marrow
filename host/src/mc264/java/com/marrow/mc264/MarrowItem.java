@@ -84,7 +84,7 @@ public class MarrowItem extends Item {
     @Override
     public InteractionResult use(Level level, Player player, InteractionHand hand) {
         if (runtime == null || level.isClientSide()) {
-            return InteractionResult.PASS;
+            return super.use(level, player, hand);
         }
         if (player != null && runtime.consumeHandledItemUseOn(player.getId(), hand.ordinal(), level.getGameTime())) {
             return InteractionResult.PASS;
@@ -105,6 +105,6 @@ public class MarrowItem extends Item {
             true,
             player.isCreative()
         );
-        return handled ? InteractionResult.SUCCESS : InteractionResult.PASS;
+        return handled ? InteractionResult.SUCCESS : super.use(level, player, hand);
     }
 }

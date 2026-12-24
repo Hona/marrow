@@ -72,6 +72,7 @@ public final class HostCoreRuntimeTest {
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             testChunkGenEntityTickAndWorldSeed(tmp);
             testSurvivalBlockInteractAndSaveLifecycle(tmp);
+            testComponentSerializerBindingAndEpoch(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -4087,6 +4088,38 @@ public final class HostCoreRuntimeTest {
             rt.onDisconnect();
             checkEq(1, saves.get(), "survival: repeat onServerStop and onDisconnect do not save again");
             checkEq(cfgAfterStop, b.setConfigCalls.get(), "survival: repeat stop/disconnect skip redundant world_dir clear");
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+    private static void testComponentSerializerBindingAndEpoch(Path tmp) throws Exception {
+        Path dir = Files.createDirectory(tmp.resolve("comp-ser-bind"));
+        HostCoreRuntime rt = new HostCoreRuntime(
+            NativeBackend.create(), dir, HostAbi.MC_26_4_1, true, false, true);
+        try {
+            check(rt.componentSerializer() == null, "comp-ser: initially null");
+            check(!rt.hasModernComponentPatchBridge(), "comp-ser: initially unbound");
+            ComponentInternBridge.StackSerializer<String> dummy = new ComponentInternBridge.StackSerializer<String>() {
+                @Override
+                public byte[] encodeComponents(String stack) {
+                    return ComponentInternBridge.emptyPatchBytes();
+                }
+
+                @Override
+                public String decodeStack(long itemHash, int count, int metaId, byte[] canonicalMcp1) {
+                    return "ok";
+                }
+            };
+            rt.setComponentSerializer(dummy);
+            check(rt.componentSerializer() == dummy, "comp-ser: installed");
+            check(rt.hasModernComponentPatchBridge(), "comp-ser: bound true");
+            long e0 = rt.componentBridgeEpoch();
+            rt.onDisconnect();
+            check(rt.componentBridgeEpoch() > e0, "comp-ser: epoch advances on disconnect");
+            rt.setComponentSerializer(null);
+            check(rt.componentSerializer() == null, "comp-ser: cleared");
+            check(!rt.hasModernComponentPatchBridge(), "comp-ser: bound false after clear");
         } finally {
             rt.shutdown();
         }

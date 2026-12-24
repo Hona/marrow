@@ -171,11 +171,12 @@ done
 BRIDGE_CLASSES="$BUILD_DIR/core-classes-bridge"
 AGENT_CLASSES="$BUILD_DIR/core-classes-agent"
 TEST_CLASSES="$BUILD_DIR/core-classes-test"
+MC264_TEST_CLASSES="$BUILD_DIR/core-classes-mc264-test"
 BRIDGE_JAR="$BUILD_DIR/marrow-bridge-core.jar"
 AGENT_JAR="$BUILD_DIR/marrow-agent-core.jar"
 MANIFEST="$BUILD_DIR/core-MANIFEST.MF"
 
-rm -rf "$BRIDGE_CLASSES" "$AGENT_CLASSES" "$TEST_CLASSES" "$BRIDGE_JAR" "$AGENT_JAR" "$MANIFEST"
+rm -rf "$BRIDGE_CLASSES" "$AGENT_CLASSES" "$TEST_CLASSES" "$MC264_TEST_CLASSES" "$BRIDGE_JAR" "$AGENT_JAR" "$MANIFEST"
 mkdir -p "$BRIDGE_CLASSES" "$AGENT_CLASSES/META-INF" "$TEST_CLASSES"
 JAVAC_FLAGS=(--release 25 -Xlint:all -Werror)
 
@@ -251,6 +252,35 @@ for suite in "${SUITES[@]}"; do
         "$JAVA" "${JAVA_FLAGS[@]}" -ea -cp "$TEST_CP" "$suite"
     fi
 done
+# 5b. Optionally compile and run direct-typed Minecraft 26.4.1 test suites.
+MC264_TEST_DIR="$SRC_DIR/mc264/test"
+if [ -n "${MARROW_MC264_CP:-}" ] && [ -d "$MC264_TEST_DIR" ]; then
+    MC264_TEST_SRC=()
+    find "$MC264_TEST_DIR" -name '*.java' | sort > "$SRC_LIST_TMP"
+    while IFS= read -r f; do MC264_TEST_SRC+=("$f"); done < "$SRC_LIST_TMP"
+    if [ "${#MC264_TEST_SRC[@]}" -gt 0 ]; then
+        mkdir -p "$MC264_TEST_CLASSES"
+        "$JAVAC" --release 25 -Xlint:all,-classfile -Werror -cp "$BRIDGE_JAR:$AGENT_JAR:$MARROW_MC264_CP" -d "$MC264_TEST_CLASSES" "${MC264_TEST_SRC[@]}"
+        MC264_RUN_CP="$BRIDGE_JAR:$AGENT_JAR:$MC264_TEST_CLASSES:$MARROW_MC264_CP"
+        if [ -n "${MARROW_MC264_RUNTIME_CP:-}" ]; then
+            MC264_RUN_CP="$MC264_RUN_CP:$MARROW_MC264_RUNTIME_CP"
+        fi
+        MC264_SUITES=()
+        find "$MC264_TEST_DIR/com/marrow/mc264" -maxdepth 1 -type f -name '*Test.java' | sort > "$SRC_LIST_TMP"
+        while IFS= read -r f; do
+            if tr '\r\n' '  ' < "$f" | grep -E '(^|[^A-Za-z0-9_])public[[:space:]]+static[[:space:]]+void[[:space:]]+main[[:space:]]*\(' >/dev/null; then
+                base="$(basename "$f")"
+                MC264_SUITES+=("com.marrow.mc264.${base%.java}")
+            fi
+        done < "$SRC_LIST_TMP"
+        if [ "${#MC264_SUITES[@]}" -gt 0 ]; then
+            for suite in "${MC264_SUITES[@]}"; do
+                "$JAVA" "${JAVA_FLAGS[@]}" -ea -cp "$MC264_RUN_CP" "$suite"
+            done
+        fi
+    fi
+fi
+
 "$JAVA" "${JAVA_FLAGS[@]}" -jar "$AGENT_JAR" --self-test
 
 AGENT_BYTES="$(wc -c < "$AGENT_JAR" | tr -d '[:space:]')"

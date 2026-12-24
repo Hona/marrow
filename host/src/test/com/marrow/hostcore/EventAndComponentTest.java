@@ -3016,6 +3016,41 @@ public final class EventAndComponentTest {
         bridge.release(idA);
         check(bridge.insertWithId(idA, b, 0, b.length), "unreferenced meta_id replaced on peer reuse");
         check(Arrays.equals(bridge.lookupBytes(idA), b), "replaced bytes active");
+
+        // Cross-range aliasing: a Blood-range ID may bind identical bytes alongside a pinned JVM ID
+        // (post-reload inventory mirror before lazy CMD_COMPONENT_INTERN), while same-range and
+        // JVM-over-Blood collisions stay rejected.
+        ComponentInternBridge aliasBridge = new ComponentInternBridge();
+        int jvmId = aliasBridge.internCanonical(a);
+        int bloodId1 = 0x8000_0042;
+        int bloodId2 = 0x8000_0043;
+        check(ComponentInternBridge.isJvmMetaId(jvmId), "alias: jvmId in JVM range");
+        check(!aliasBridge.insertWithId(jvmId + 1, a, 0, a.length), "alias: JVM-vs-JVM rejected");
+        check(aliasBridge.insertWithId(bloodId1, a, 0, a.length), "alias: Blood-over-pinned-JVM accepted");
+        check(Arrays.equals(aliasBridge.lookupBytes(jvmId), a), "alias: JVM id still resolves");
+        check(Arrays.equals(aliasBridge.lookupBytes(bloodId1), a), "alias: Blood id resolves");
+        eq(aliasBridge.lookupIdByBytes(a, 0, a.length), bloodId1, "alias: byContent prefers Blood id");
+        eq(aliasBridge.resolveCanonicalId(jvmId), bloodId1, "alias: resolveCanonicalId promotes JVM->Blood");
+        eq(aliasBridge.resolveCanonicalId(bloodId1), bloodId1, "alias: resolveCanonicalId keeps Blood");
+        check(!aliasBridge.insertWithId(bloodId2, a, 0, a.length), "alias: Blood-vs-Blood rejected");
+        check(!aliasBridge.insertWithId(jvmId + 2, a, 0, a.length), "alias: JVM-over-Blood rejected");
+        // Releasing Blood alias keeps pinned JVM peer protected from a second JVM ID,
+        // allows replacing the unreferenced Blood alias, and eviction restores JVM in byContent.
+        check(aliasBridge.release(bloodId1), "alias: release Blood1");
+        check(!aliasBridge.insertWithId(jvmId + 2, a, 0, a.length), "alias: pinned JVM peer blocks new JVM id");
+        check(aliasBridge.insertWithId(bloodId2, a, 0, a.length), "alias: unreferenced Blood1 replaced by Blood2");
+        eq(aliasBridge.resolveCanonicalId(jvmId), bloodId2, "alias: JVM now resolves to Blood2");
+        check(aliasBridge.release(bloodId2), "alias: release Blood2");
+        eq(aliasBridge.evictUnreferenced(), 1, "alias: evict unreferenced Blood2");
+        eq(aliasBridge.lookupIdByBytes(a, 0, a.length), jvmId, "alias: eviction restores JVM in byContent");
+        eq(aliasBridge.resolveCanonicalId(jvmId), jvmId, "alias: resolveCanonicalId back to JVM");
+        // Evicting JVM peer keeps Blood alias intact in byContent.
+        check(aliasBridge.insertWithId(bloodId1, a, 0, a.length), "alias: re-bind Blood1");
+        check(aliasBridge.release(jvmId), "alias: release JVM");
+        eq(aliasBridge.evictUnreferenced(), 1, "alias: evict unreferenced JVM");
+        check(!aliasBridge.contains(jvmId), "alias: JVM evicted");
+        eq(aliasBridge.lookupIdByBytes(a, 0, a.length), bloodId1, "alias: Blood1 remains in byContent");
+        eq(aliasBridge.resolveCanonicalId(jvmId), ComponentInternBridge.META_ID_INVALID, "alias: evicted -> INVALID");
     }
 
     private static void testWorldEventGateServerEventParityAndMasking() {
