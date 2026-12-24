@@ -581,6 +581,9 @@ final class LightShaders {
                     vec2 on = (floor(xy * 16.0 / max(1.0, l.width)) + 0.5) / 16.0 * max(1.0, l.width) / l.width;
                     skin = r * on.x + cross(r, f) * on.y - f * sqrt(max(1.0 - dot(on, on), 0.0));
                     d = length(mix((cell.xy + 0.5) / 16.0, xy, lod));
+                    // Seen flat, a ray at a right angle to the orb looks like one through its middle.
+                    float edge = l.width + 0.05 + fw;
+                    if (dot(q, q) > 2.0 * edge * edge) d = 1e3;
                 } else {
                     vec3 ba = l.b - l.a;
                     float blen = length(ba);
