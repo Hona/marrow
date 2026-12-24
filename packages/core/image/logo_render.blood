@@ -1,0 +1,3085 @@
+namespace image
+
+// Pure-Blood orthographic ray-traced 3D Blockbench-OBB renderer for `marrow logo`.
+//
+// Features (100% deterministic, zero noise, caps: []):
+// - Exact axonometric orthographic camera (mc 45/30, iso 35.264, dimetric 26.565)
+// - Auto-fit bounding projection including grounded shadow margin
+// - Analytic ray-OBB slab intersection with 16x16 screen-space tile bins and flat BVH
+// - Crisp GL_NEAREST procedural pixel-art face textures with per-texel emission & bump
+// - Analytic edge micro-bevel normal rounding and top-left specular catchlight
+// - Exact IEC 61966-2-1 sRGB <-> linear and Bjorn Ottosson OKLab color science
+// - OKLab hue-shifted lighting (warm top-left key, cool sky fill, subtle ground bounce)
+// - PBR-Neutral / AgX-inspired filmic HDR tone mapping with white-hot highlight roll-off
+// - Deterministic Vogel-disk soft shadows + grounded y=0 shadow-catcher plane
+// - Deterministic cosine-weighted Fibonacci-hemisphere AO + crevice contact AO
+// - 1-bounce shadow-checked emissive local GI (colored light spill)
+// - Multi-layer translucent glass/crystal (Beer-Lambert + Schlick Fresnel + refraction)
+// - Linear-space separable Gaussian HDR bloom with clean premultiplied alpha
+// - Adaptive supersampling in linear premultiplied RGBA (zero edge fringing)
+// - Deterministic depth-sorted 3D projected SVG emitter
+
+// Material kinds.
+priv const LG_MAT_MATTE: u8 = 0u8
+priv const LG_MAT_METAL: u8 = 1u8
+priv const LG_MAT_SSS: u8 = 2u8
+priv const LG_MAT_GLASS: u8 = 3u8
+priv const LG_MAT_EMISSIVE: u8 = 4u8
+
+// Face indices in OBB local space.
+priv const LG_FACE_PX: u64 = 0u64 // +X (front-right at default yaw=45)
+priv const LG_FACE_NX: u64 = 1u64 // -X (back-left)
+priv const LG_FACE_PY: u64 = 2u64 // +Y (top)
+priv const LG_FACE_NY: u64 = 3u64 // -Y (bottom)
+priv const LG_FACE_PZ: u64 = 4u64 // +Z (front-left at default yaw=45)
+priv const LG_FACE_NZ: u64 = 5u64 // -Z (back-right)
+
+// Procedural GL_NEAREST pixel-art texture IDs.
+priv const LG_TEX_SOLID: u8 = 0u8
+priv const LG_TEX_STEEL: u8 = 1u8
+priv const LG_TEX_CASING: u8 = 2u8
+priv const LG_TEX_BRASS: u8 = 3u8
+priv const LG_TEX_WOOD: u8 = 4u8
+priv const LG_TEX_LEATHER: u8 = 5u8
+priv const LG_TEX_PAGES: u8 = 6u8
+priv const LG_TEX_PAGE_CRAFT: u8 = 7u8
+priv const LG_TEX_PAGE_RECIPE: u8 = 8u8
+priv const LG_TEX_SCREEN_GRID: u8 = 9u8
+priv const LG_TEX_GLASS: u8 = 10u8
+priv const LG_TEX_BONE: u8 = 11u8
+priv const LG_TEX_MARROW: u8 = 12u8
+priv const LG_TEX_CRYSTAL: u8 = 13u8
+priv const LG_TEX_QUARTZ: u8 = 14u8
+priv const LG_TEX_DEEPSLATE: u8 = 15u8
+priv const LG_TEX_PLASMA: u8 = 16u8
+priv const LG_TEX_VENT: u8 = 17u8
+priv const LG_TEX_STRIP: u8 = 18u8
+priv const LG_TEX_STONE: u8 = 19u8
+priv const LG_TEX_LEAF: u8 = 20u8
+priv const LG_TEX_CIRCUIT: u8 = 21u8
+priv const LG_TEX_PORTAL: u8 = 22u8
+priv const LG_TEX_RUNE: u8 = 23u8
+priv const LG_TEX_FURNACE_FRONT: u8 = 24u8
+priv const LG_TEX_COMPASS: u8 = 25u8
+
+// Projection & rendering constants.
+priv const LG_DEG_TO_RAD: f64 = 0.017453292519943295
+priv const LG_GOLDEN_ANGLE: f64 = 2.399963229728653
+priv const LG_PITCH_MC: f64 = 30.0
+priv const LG_PITCH_ISO: f64 = 35.264389682754654
+priv const LG_PITCH_DIMETRIC: f64 = 26.56505117707799
+priv const LG_TILE_GRID: u64 = 16u64
+priv const LG_MAX_EMITTERS: u64 = 12u64
+priv const LG_NO_HIT: u32 = 0xFFFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// 3D math primitives
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct LgVec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+@derive(Copy)
+priv struct LgMat3 {
+    // Columns are the OBB's orthonormal local axes (X, Y, Z) in world space.
+    pub cx: LgVec3,
+    pub cy: LgVec3,
+    pub cz: LgVec3,
+}
+
+priv fn lg_v3(x: f64, y: f64, z: f64) -> LgVec3 {
+    LgVec3 { x: x, y: y, z: z }
+}
+
+priv fn lg_v3_add(a: LgVec3, b: LgVec3) -> LgVec3 {
+    LgVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+priv fn lg_v3_sub(a: LgVec3, b: LgVec3) -> LgVec3 {
+    LgVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn lg_v3_mul(a: LgVec3, s: f64) -> LgVec3 {
+    LgVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+priv fn lg_v3_had(a: LgVec3, b: LgVec3) -> LgVec3 {
+    LgVec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+priv fn lg_v3_lerp(a: LgVec3, b: LgVec3, t: f64) -> LgVec3 {
+    LgVec3 {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t,
+    }
+}
+
+priv fn lg_v3_dot(a: LgVec3, b: LgVec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn lg_v3_cross(a: LgVec3, b: LgVec3) -> LgVec3 {
+    LgVec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+priv fn lg_v3_len(a: LgVec3) -> f64 {
+    std.f64.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+priv fn lg_v3_norm(a: LgVec3) -> LgVec3 {
+    let l: f64 = lg_v3_len(a)
+    if l > 1e-12 {
+        let inv: f64 = 1.0 / l
+        LgVec3 { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+    } else {
+        LgVec3 { x: 0.0, y: 1.0, z: 0.0 }
+    }
+}
+
+priv fn lg_v3_min(a: LgVec3, b: LgVec3) -> LgVec3 {
+    LgVec3 {
+        x: std.f64.min(a.x, b.x),
+        y: std.f64.min(a.y, b.y),
+        z: std.f64.min(a.z, b.z),
+    }
+}
+
+priv fn lg_v3_max(a: LgVec3, b: LgVec3) -> LgVec3 {
+    LgVec3 {
+        x: std.f64.max(a.x, b.x),
+        y: std.f64.max(a.y, b.y),
+        z: std.f64.max(a.z, b.z),
+    }
+}
+
+priv fn lg_v3_clamp01(a: LgVec3) -> LgVec3 {
+    LgVec3 {
+        x: std.f64.clamp(a.x, 0.0, 1.0),
+        y: std.f64.clamp(a.y, 0.0, 1.0),
+        z: std.f64.clamp(a.z, 0.0, 1.0),
+    }
+}
+
+priv fn lg_v3_max_comp(a: LgVec3) -> f64 {
+    std.f64.max(a.x, std.f64.max(a.y, a.z))
+}
+
+priv fn lg_v3_min_comp(a: LgVec3) -> f64 {
+    std.f64.min(a.x, std.f64.min(a.y, a.z))
+}
+
+priv fn lg_v3_reflect(i: LgVec3, n: LgVec3) -> LgVec3 {
+    lg_v3_sub(i, lg_v3_mul(n, 2.0 * lg_v3_dot(i, n)))
+}
+
+priv fn lg_m3_id() -> LgMat3 {
+    LgMat3 {
+        cx: lg_v3(1.0, 0.0, 0.0),
+        cy: lg_v3(0.0, 1.0, 0.0),
+        cz: lg_v3(0.0, 0.0, 1.0),
+    }
+}
+
+// Local -> world rotation: R * v.
+priv fn lg_m3_mul_v(m: LgMat3, v: LgVec3) -> LgVec3 {
+    LgVec3 {
+        x: m.cx.x * v.x + m.cy.x * v.y + m.cz.x * v.z,
+        y: m.cx.y * v.x + m.cy.y * v.y + m.cz.y * v.z,
+        z: m.cx.z * v.x + m.cy.z * v.y + m.cz.z * v.z,
+    }
+}
+
+// World -> local rotation: R^T * v (exact inverse for orthonormal R).
+priv fn lg_m3_mul_tv(m: LgMat3, v: LgVec3) -> LgVec3 {
+    LgVec3 {
+        x: lg_v3_dot(m.cx, v),
+        y: lg_v3_dot(m.cy, v),
+        z: lg_v3_dot(m.cz, v),
+    }
+}
+
+priv fn lg_m3_mul(a: LgMat3, b: LgMat3) -> LgMat3 {
+    LgMat3 {
+        cx: lg_m3_mul_v(a, b.cx),
+        cy: lg_m3_mul_v(a, b.cy),
+        cz: lg_m3_mul_v(a, b.cz),
+    }
+}
+
+// Euler rotation in degrees, applied as R = Ry * Rx * Rz (intuitive Blockbench order).
+priv fn lg_m3_euler_deg(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> LgMat3 {
+    if std.f64.abs(rx_deg) < 1e-9 && std.f64.abs(ry_deg) < 1e-9 && std.f64.abs(rz_deg) < 1e-9 {
+        return lg_m3_id()
+    }
+    let rx: f64 = rx_deg * LG_DEG_TO_RAD
+    let ry: f64 = ry_deg * LG_DEG_TO_RAD
+    let rz: f64 = rz_deg * LG_DEG_TO_RAD
+    let sx: f64 = std.f64.sin(rx)
+    let cx: f64 = std.f64.cos(rx)
+    let sy: f64 = std.f64.sin(ry)
+    let cy: f64 = std.f64.cos(ry)
+    let sz: f64 = std.f64.sin(rz)
+    let cz: f64 = std.f64.cos(rz)
+
+    let mx: LgMat3 = LgMat3 {
+        cx: lg_v3(1.0, 0.0, 0.0),
+        cy: lg_v3(0.0, cx, sx),
+        cz: lg_v3(0.0, -sx, cx),
+    }
+    let my: LgMat3 = LgMat3 {
+        cx: lg_v3(cy, 0.0, -sy),
+        cy: lg_v3(0.0, 1.0, 0.0),
+        cz: lg_v3(sy, 0.0, cy),
+    }
+    let mz: LgMat3 = LgMat3 {
+        cx: lg_v3(cz, sz, 0.0),
+        cy: lg_v3(-sz, cz, 0.0),
+        cz: lg_v3(0.0, 0.0, 1.0),
+    }
+    lg_m3_mul(my, lg_m3_mul(mx, mz))
+}
+
+// Rodrigues rotation around a unit axis by angle in radians.
+priv fn lg_m3_axis_angle(axis: LgVec3, rad: f64) -> LgMat3 {
+    let k: LgVec3 = lg_v3_norm(axis)
+    let s: f64 = std.f64.sin(rad)
+    let c: f64 = std.f64.cos(rad)
+    let t: f64 = 1.0 - c
+    LgMat3 {
+        cx: lg_v3(t * k.x * k.x + c, t * k.x * k.y + s * k.z, t * k.x * k.z - s * k.y),
+        cy: lg_v3(t * k.x * k.y - s * k.z, t * k.y * k.y + c, t * k.y * k.z + s * k.x),
+        cz: lg_v3(t * k.x * k.z + s * k.y, t * k.y * k.z - s * k.x, t * k.z * k.z + c),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Color science: IEC 61966-2-1 sRGB <-> linear, OKLab, and filmic tone mapping
+// ---------------------------------------------------------------------------
+
+priv fn lg_srgb_to_lin(c: f64) -> f64 {
+    let x: f64 = std.f64.clamp(c, 0.0, 1.0)
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        std.f64.pow((x + 0.055) / 1.055, 2.4)
+    }
+}
+
+priv fn lg_lin_to_srgb(c: f64) -> f64 {
+    let x: f64 = std.f64.clamp(c, 0.0, 1.0)
+    if x <= 0.0031308 {
+        12.92 * x
+    } else {
+        1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055
+    }
+}
+
+priv fn lg_rgb_u32_to_lin(rgb: u32) -> LgVec3 {
+    let r: f64 = ((rgb >> 16u32) & 0xFFu32).to_f64() / 255.0
+    let g: f64 = ((rgb >> 8u32) & 0xFFu32).to_f64() / 255.0
+    let b: f64 = (rgb & 0xFFu32).to_f64() / 255.0
+    lg_v3(lg_srgb_to_lin(r), lg_srgb_to_lin(g), lg_srgb_to_lin(b))
+}
+
+priv fn lg_lin_to_u8(c: f64) -> u8 {
+    let s: f64 = std.f64.clamp(lg_lin_to_srgb(c) * 255.0 + 0.5, 0.0, 255.0)
+    s.to_u8()
+}
+
+priv fn lg_lin_to_rgb_u32(c: LgVec3) -> u32 {
+    let r: u32 = lg_lin_to_u8(c.x).to_u32()
+    let g: u32 = lg_lin_to_u8(c.y).to_u32()
+    let b: u32 = lg_lin_to_u8(c.z).to_u32()
+    (r << 16u32) | (g << 8u32) | b
+}
+
+priv fn lg_lin_luma(c: LgVec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+// Exact Bjorn Ottosson OKLab (2020) forward transform from linear sRGB.
+priv fn lg_lin_to_oklab(c: LgVec3) -> LgVec3 {
+    let r: f64 = std.f64.max(c.x, 0.0)
+    let g: f64 = std.f64.max(c.y, 0.0)
+    let b: f64 = std.f64.max(c.z, 0.0)
+    let l: f64 = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    let m: f64 = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    let s: f64 = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    let l_: f64 = std.f64.cbrt(l)
+    let m_: f64 = std.f64.cbrt(m)
+    let s_: f64 = std.f64.cbrt(s)
+    lg_v3(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    )
+}
+
+// Exact Bjorn Ottosson OKLab (2020) inverse transform to linear sRGB.
+priv fn lg_oklab_to_lin(lab: LgVec3) -> LgVec3 {
+    let l_: f64 = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z
+    let m_: f64 = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z
+    let s_: f64 = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z
+    let l: f64 = l_ * l_ * l_
+    let m: f64 = m_ * m_ * m_
+    let s: f64 = s_ * s_ * s_
+    lg_v3(
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+    )
+}
+
+priv fn lg_oklab_mix_lin(a: LgVec3, b: LgVec3, t: f64) -> LgVec3 {
+    let la: LgVec3 = lg_lin_to_oklab(a)
+    let lb: LgVec3 = lg_lin_to_oklab(b)
+    let lm: LgVec3 = lg_v3_lerp(la, lb, std.f64.clamp(t, 0.0, 1.0))
+    lg_v3_clamp01(lg_oklab_to_lin(lm))
+}
+
+// Perceptual OKLab hue-shifting: warm highlights (+b, slight +a), cool rich shadows (-b, slight +a/indigo).
+// `shift` in [-1, 1]: negative = shadow, positive = highlight.
+priv fn lg_oklab_hue_shift(lin: LgVec3, shift: f64) -> LgVec3 {
+    let s: f64 = std.f64.clamp(shift, -1.0, 1.0)
+    if std.f64.abs(s) < 1e-4 {
+        return lin
+    }
+    let lab: LgVec3 = lg_lin_to_oklab(lin)
+    // Scale gently by lightness so near-black does not get muddy tint.
+    let w: f64 = std.f64.clamp(lab.x * 1.4, 0.0, 1.0)
+    let da: f64 = if s > 0.0 { 0.006 * s * w } else { 0.008 * (-s) * w }
+    let db: f64 = if s > 0.0 { 0.020 * s * w } else { -0.026 * (-s) * w }
+    let out: LgVec3 = lg_oklab_to_lin(lg_v3(lab.x, lab.y + da, lab.z + db))
+    lg_v3(std.f64.max(out.x, 0.0), std.f64.max(out.y, 0.0), std.f64.max(out.z, 0.0))
+}
+
+// Filmic HDR tone mapping: Khronos PBR-Neutral base with AgX-inspired highlight
+// desaturation and subtle warm-white roll-off so normal albedos stay crisp and
+// vibrant while bright HDR emissives turn naturally white-hot at the core.
+priv fn lg_tonemap(hdr: LgVec3) -> LgVec3 {
+    let r0: f64 = std.f64.max(hdr.x, 0.0)
+    let g0: f64 = std.f64.max(hdr.y, 0.0)
+    let b0: f64 = std.f64.max(hdr.z, 0.0)
+    let x: f64 = std.f64.min(r0, std.f64.min(g0, b0))
+    // Gentle toe (slightly softer than 0.04 to preserve dark deepslate detail).
+    let offset: f64 = if x < 0.06 { x - 8.333333333333334 * x * x } else { 0.03 }
+    let c: LgVec3 = lg_v3(
+        std.f64.max(r0 - offset * 0.65, 0.0),
+        std.f64.max(g0 - offset * 0.65, 0.0),
+        std.f64.max(b0 - offset * 0.65, 0.0),
+    )
+    let start_c: f64 = 0.76
+    let peak: f64 = lg_v3_max_comp(c)
+    if peak < start_c {
+        return c
+    }
+    let d: f64 = 1.0 - start_c
+    let new_peak: f64 = 1.0 - (d * d) / (peak + d - start_c)
+    let scale: f64 = new_peak / peak
+    let sc: LgVec3 = lg_v3_mul(c, scale)
+    // AgX-style highlight desaturation: keep mid-HDR emissives (1..2.5) richly
+    // saturated, and roll intense cores (3.5..7+) smoothly toward warm white-hot.
+    let excess: f64 = std.f64.max(peak - 1.15, 0.0)
+    let desat: f64 = 0.26
+    let g: f64 = 1.0 - 1.0 / (desat * excess + 1.0)
+    let white: LgVec3 = lg_v3(new_peak, new_peak * 0.992, new_peak * 0.978)
+    lg_v3_clamp01(lg_v3_lerp(sc, white, g))
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic integer hash for crisp GL_NEAREST pixel-art textures
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn lg_hash2(x: i64, y: i64, seed: u32) -> u32 {
+    let ux: u32 = (x & 0xFFFF_FFFFi64).to_u32()
+    let uy: u32 = (y & 0xFFFF_FFFFi64).to_u32()
+    let h: u32 = ux * 0x27D4_EB2Du32 ^ uy * 0x1656_67B1u32 ^ seed * 0x9E37_79B9u32
+    let h1: u32 = (h ^ (h >> 15u32)) * 0x85EB_CA6Bu32
+    let h2: u32 = (h1 ^ (h1 >> 13u32)) * 0xC2B2_AE35u32
+    h2 ^ (h2 >> 16u32)
+}
+
+priv fn lg_hash2_f(x: i64, y: i64, seed: u32) -> f64 {
+    (lg_hash2(x, y, seed) & 0xFFFFu32).to_f64() / 65535.0
+}
+
+// ---------------------------------------------------------------------------
+// OBB, Emitter, BVH, and Scene structures
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct LgObb {
+    pub center: LgVec3,
+    pub half: LgVec3,
+    pub rot: LgMat3,
+    pub axis_aligned: bool,
+    pub mat: u8,
+    pub face_tex: [u8; 6],
+    pub color: u32,
+    pub color2: u32,
+    pub col_lin: LgVec3,
+    pub col2_lin: LgVec3,
+    pub emissive: f64,
+    pub roughness: f64,
+    pub bevel: f64,
+    pub tex_scale: f64,
+    pub opacity: f64,
+    pub casts_shadow: bool,
+    pub seed: u32,
+    // Precomputed world-space AABB.
+    pub bmin: LgVec3,
+    pub bmax: LgVec3,
+    // Precomputed screen-space projected rect in [0, 1] normalized canvas coords.
+    pub smin_x: f64,
+    pub smin_y: f64,
+    pub smax_x: f64,
+    pub smax_y: f64,
+}
+
+@derive(Copy)
+priv struct LgEmitter {
+    pub pos: LgVec3,
+    pub color: LgVec3, // linear HDR power (color * intensity)
+    pub radius: f64,
+    pub obb_idx: u32,
+}
+
+@derive(Copy)
+priv struct LgBvhNode {
+    pub bmin: LgVec3,
+    pub bmax: LgVec3,
+    pub left: u32,  // child index when count == 0, else first index in bvh_order
+    pub right: u32, // right child index when count == 0
+    pub count: u32, // > 0 for leaf
+}
+
+@derive(Copy)
+priv struct LgCam {
+    pub right: LgVec3,
+    pub up: LgVec3,
+    pub fwd: LgVec3,     // ray direction (camera -> scene)
+    pub eye_dir: LgVec3, // scene -> camera (-fwd)
+    pub key_dir: LgVec3, // surface -> warm top-left key light
+    pub key_u: LgVec3,   // tangent basis for soft-shadow Vogel disk
+    pub key_v: LgVec3,
+    pub rim_dir: LgVec3, // subtle cool back-right rim light for silhouette separation
+    pub center_u: f64,   // projected center along `right`
+    pub center_v: f64,   // projected center along `up`
+    pub span: f64,       // world units spanning full canvas width/height
+    pub yaw_deg: f64,
+    pub pitch_deg: f64,
+}
+
+@derive(Copy)
+priv struct LgHit {
+    pub idx: u32,
+    pub t: f64,
+    pub t_exit: f64,
+    pub face: u64,
+    pub local_p: LgVec3,
+    pub world_p: LgVec3,
+    pub world_n: LgVec3,
+}
+
+@derive(Copy)
+priv struct LgTexSample {
+    pub rgb: LgVec3,
+    pub emit: f64,
+    pub bump: f64,
+    pub rough_mul: f64,
+    pub glint: f64,
+    pub thash: u32,
+}
+
+@derive(Copy)
+priv struct LgPxSample {
+    pub r: f64, // premultiplied linear HDR RGB (model + glass)
+    pub g: f64,
+    pub b: f64,
+    pub a: f64, // model alpha
+    pub sh: f64, // ground shadow alpha (already multiplied by 1 - model_a)
+    pub er: f64, // premultiplied emissive HDR RGB for bloom extraction
+    pub eg: f64,
+    pub eb: f64,
+    pub hit_id: u32,
+    pub face_id: u8,
+    pub thash: u32,
+    pub on_bevel: bool,
+}
+
+priv struct LgModel {
+    pub obbs: Vec<LgObb>,
+    pub emitters: Vec<LgEmitter>,
+    pub bvh: Vec<LgBvhNode>,
+    pub bvh_order: Vec<u32>,
+    pub tile_off: Vec<u32>,
+    pub tile_idx: Vec<u32>,
+    pub cam: LgCam,
+    pub shadow_mode: u8, // 0=none, 1=hard, 2=soft
+    pub style_mode: u8,  // 0=render, 1=pixel, 2=classic
+    pub ao_strength: f64,
+    pub bloom_strength: f64,
+    pub sh_min_x: f64,
+    pub sh_min_y: f64,
+    pub sh_max_x: f64,
+    pub sh_max_y: f64,
+    pub model_min: LgVec3,
+    pub model_max: LgVec3,
+    pub vogel_x: [f64; 10],
+    pub vogel_y: [f64; 10],
+    pub ao_dirs: [LgVec3; 12],
+}
+
+priv fn lg_obb_update_aabb(mut o: LgObb) {
+    let ex: f64 = std.f64.abs(o.rot.cx.x) * o.half.x + std.f64.abs(o.rot.cy.x) * o.half.y + std.f64.abs(o.rot.cz.x) * o.half.z
+    let ey: f64 = std.f64.abs(o.rot.cx.y) * o.half.x + std.f64.abs(o.rot.cy.y) * o.half.y + std.f64.abs(o.rot.cz.y) * o.half.z
+    let ez: f64 = std.f64.abs(o.rot.cx.z) * o.half.x + std.f64.abs(o.rot.cy.z) * o.half.y + std.f64.abs(o.rot.cz.z) * o.half.z
+    o.bmin = lg_v3(o.center.x - ex, o.center.y - ey, o.center.z - ez)
+    o.bmax = lg_v3(o.center.x + ex, o.center.y + ey, o.center.z + ez)
+    o.col_lin = lg_rgb_u32_to_lin(o.color)
+    o.col2_lin = lg_rgb_u32_to_lin(o.color2)
+}
+
+// Helper to construct a Blockbench-style cuboid from min/max corners with optional
+// pivot and Euler rotation (degrees).
+priv fn lg_make_obb(
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    pivot: LgVec3,
+    rx: f64, ry: f64, rz: f64,
+    mat: u8,
+    tex: u8,
+    color: u32,
+    color2: u32,
+    seed: u32,
+) -> LgObb {
+    let hx: f64 = std.f64.max(std.f64.abs(x1 - x0) * 0.5, 0.02)
+    let hy: f64 = std.f64.max(std.f64.abs(y1 - y0) * 0.5, 0.02)
+    let hz: f64 = std.f64.max(std.f64.abs(z1 - z0) * 0.5, 0.02)
+    let c0: LgVec3 = lg_v3((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5)
+    let aa: bool = std.f64.abs(rx) < 1e-6 && std.f64.abs(ry) < 1e-6 && std.f64.abs(rz) < 1e-6
+    let rot: LgMat3 = if aa { lg_m3_id() } else { lg_m3_euler_deg(rx, ry, rz) }
+    let c: LgVec3 = if aa { c0 } else { lg_v3_add(pivot, lg_m3_mul_v(rot, lg_v3_sub(c0, pivot))) }
+    let rough: f64 = if mat == LG_MAT_METAL {
+        0.30
+    } else if mat == LG_MAT_GLASS {
+        0.08
+    } else if mat == LG_MAT_SSS {
+        0.55
+    } else if mat == LG_MAT_EMISSIVE {
+        0.25
+    } else {
+        0.72
+    }
+    let min_h: f64 = std.f64.min(hx, std.f64.min(hy, hz))
+    let bev: f64 = if mat == LG_MAT_EMISSIVE {
+        std.f64.min(0.05, min_h * 0.25)
+    } else {
+        std.f64.min(0.11, min_h * 0.28)
+    }
+    let o: LgObb = LgObb {
+        center: c,
+        half: lg_v3(hx, hy, hz),
+        rot: rot,
+        axis_aligned: aa,
+        mat: mat,
+        face_tex: [tex, tex, tex, tex, tex, tex],
+        color: color,
+        color2: color2,
+        col_lin: lg_v3(0.0, 0.0, 0.0),
+        col2_lin: lg_v3(0.0, 0.0, 0.0),
+        emissive: if mat == LG_MAT_EMISSIVE { 2.6 } else { 0.0 },
+        roughness: rough,
+        bevel: bev,
+        tex_scale: 1.0,
+        opacity: if mat == LG_MAT_GLASS { 0.28 } else { 1.0 },
+        casts_shadow: mat != LG_MAT_EMISSIVE,
+        seed: seed,
+        bmin: lg_v3(0.0, 0.0, 0.0),
+        bmax: lg_v3(0.0, 0.0, 0.0),
+        smin_x: 0.0,
+        smin_y: 0.0,
+        smax_x: 1.0,
+        smax_y: 1.0,
+    }
+    lg_obb_update_aabb(mut o)
+    o
+}
+
+priv fn lg_obb_corner(o: LgObb, ci: u64) -> LgVec3 {
+    let sx: f64 = if (ci & 1u64) != 0u64 { o.half.x } else { -o.half.x }
+    let sy: f64 = if (ci & 2u64) != 0u64 { o.half.y } else { -o.half.y }
+    let sz: f64 = if (ci & 4u64) != 0u64 { o.half.z } else { -o.half.z }
+    let lp: LgVec3 = lg_v3(sx, sy, sz)
+    if o.axis_aligned {
+        lg_v3_add(o.center, lp)
+    } else {
+        lg_v3_add(o.center, lg_m3_mul_v(o.rot, lp))
+    }
+}
+
+priv fn lg_obb_face_normal(o: LgObb, face: u64) -> LgVec3 {
+    if face == LG_FACE_PX { o.rot.cx }
+    else if face == LG_FACE_NX { lg_v3_mul(o.rot.cx, -1.0) }
+    else if face == LG_FACE_PY { o.rot.cy }
+    else if face == LG_FACE_NY { lg_v3_mul(o.rot.cy, -1.0) }
+    else if face == LG_FACE_PZ { o.rot.cz }
+    else { lg_v3_mul(o.rot.cz, -1.0) }
+}
+
+// ---------------------------------------------------------------------------
+// Analytic Ray-AABB and Ray-OBB slab intersection
+// ---------------------------------------------------------------------------
+
+priv fn lg_ray_aabb(ro: LgVec3, inv_d: LgVec3, bmin: LgVec3, bmax: LgVec3, t_min: f64, t_max: f64) -> bool {
+    let tx1: f64 = (bmin.x - ro.x) * inv_d.x
+    let tx2: f64 = (bmax.x - ro.x) * inv_d.x
+    let t0: f64 = std.f64.max(t_min, std.f64.min(tx1, tx2))
+    let t1: f64 = std.f64.min(t_max, std.f64.max(tx1, tx2))
+    if t1 < t0 { return false }
+
+    let ty1: f64 = (bmin.y - ro.y) * inv_d.y
+    let ty2: f64 = (bmax.y - ro.y) * inv_d.y
+    let t0y: f64 = std.f64.max(t0, std.f64.min(ty1, ty2))
+    let t1y: f64 = std.f64.min(t1, std.f64.max(ty1, ty2))
+    if t1y < t0y { return false }
+
+    let tz1: f64 = (bmin.z - ro.z) * inv_d.z
+    let tz2: f64 = (bmax.z - ro.z) * inv_d.z
+    let t0z: f64 = std.f64.max(t0y, std.f64.min(tz1, tz2))
+    let t1z: f64 = std.f64.min(t1y, std.f64.max(tz1, tz2))
+    t1z >= t0z
+}
+
+priv fn lg_safe_inv(v: f64) -> f64 {
+    if std.f64.abs(v) < 1e-12 {
+        if v < 0.0 { -1e12 } else { 1e12 }
+    } else {
+        1.0 / v
+    }
+}
+
+priv fn lg_ray_obb(o: LgObb, idx: u32, ro: LgVec3, rd: LgVec3, t_min: f64, t_max: f64) -> Option<LgHit> {
+    let rel: LgVec3 = lg_v3_sub(ro, o.center)
+    let lo: LgVec3 = if o.axis_aligned { rel } else { lg_m3_mul_tv(o.rot, rel) }
+    let ld: LgVec3 = if o.axis_aligned { rd } else { lg_m3_mul_tv(o.rot, rd) }
+
+    let t0: f64 = t_min
+    let t1: f64 = t_max
+    let face: u64 = LG_FACE_PY
+
+    // X slab
+    if std.f64.abs(ld.x) < 1e-12 {
+        if lo.x < -o.half.x || lo.x > o.half.x { return .None }
+    } else {
+        let inv: f64 = 1.0 / ld.x
+        let ta: f64 = (-o.half.x - lo.x) * inv
+        let tb: f64 = (o.half.x - lo.x) * inv
+        let tn: f64 = if ta < tb { ta } else { tb }
+        let tf: f64 = if ta < tb { tb } else { ta }
+        if tn > t0 {
+            t0 = tn
+            face = if ld.x > 0.0 { LG_FACE_NX } else { LG_FACE_PX }
+        }
+        if tf < t1 { t1 = tf }
+        if t0 > t1 { return .None }
+    }
+
+    // Y slab
+    if std.f64.abs(ld.y) < 1e-12 {
+        if lo.y < -o.half.y || lo.y > o.half.y { return .None }
+    } else {
+        let inv: f64 = 1.0 / ld.y
+        let ta: f64 = (-o.half.y - lo.y) * inv
+        let tb: f64 = (o.half.y - lo.y) * inv
+        let tn: f64 = if ta < tb { ta } else { tb }
+        let tf: f64 = if ta < tb { tb } else { ta }
+        if tn > t0 {
+            t0 = tn
+            face = if ld.y > 0.0 { LG_FACE_NY } else { LG_FACE_PY }
+        }
+        if tf < t1 { t1 = tf }
+        if t0 > t1 { return .None }
+    }
+
+    // Z slab
+    if std.f64.abs(ld.z) < 1e-12 {
+        if lo.z < -o.half.z || lo.z > o.half.z { return .None }
+    } else {
+        let inv: f64 = 1.0 / ld.z
+        let ta: f64 = (-o.half.z - lo.z) * inv
+        let tb: f64 = (o.half.z - lo.z) * inv
+        let tn: f64 = if ta < tb { ta } else { tb }
+        let tf: f64 = if ta < tb { tb } else { ta }
+        if tn > t0 {
+            t0 = tn
+            face = if ld.z > 0.0 { LG_FACE_NZ } else { LG_FACE_PZ }
+        }
+        if tf < t1 { t1 = tf }
+        if t0 > t1 { return .None }
+    }
+
+    if t0 <= t_min + 1e-9 && t1 <= t_min + 1e-9 {
+        return .None
+    }
+    let lp: LgVec3 = lg_v3_add(lo, lg_v3_mul(ld, t0))
+    let wp: LgVec3 = lg_v3_add(ro, lg_v3_mul(rd, t0))
+    let wn: LgVec3 = lg_obb_face_normal(o, face)
+    .Some(LgHit {
+        idx: idx,
+        t: t0,
+        t_exit: t1,
+        face: face,
+        local_p: lp,
+        world_p: wp,
+        world_n: wn,
+    })
+}
+
+priv fn lg_ray_obb_t(o: LgObb, ro: LgVec3, rd: LgVec3, t_min: f64, t_max: f64) -> f64 {
+    let rel: LgVec3 = lg_v3_sub(ro, o.center)
+    let lo: LgVec3 = if o.axis_aligned { rel } else { lg_m3_mul_tv(o.rot, rel) }
+    let ld: LgVec3 = if o.axis_aligned { rd } else { lg_m3_mul_tv(o.rot, rd) }
+    let t0: f64 = t_min
+    let t1: f64 = t_max
+
+    let ix: f64 = lg_safe_inv(ld.x)
+    let tx1: f64 = (-o.half.x - lo.x) * ix
+    let tx2: f64 = (o.half.x - lo.x) * ix
+    t0 = std.f64.max(t0, std.f64.min(tx1, tx2))
+    t1 = std.f64.min(t1, std.f64.max(tx1, tx2))
+    if t0 > t1 { return -1.0 }
+
+    let iy: f64 = lg_safe_inv(ld.y)
+    let ty1: f64 = (-o.half.y - lo.y) * iy
+    let ty2: f64 = (o.half.y - lo.y) * iy
+    t0 = std.f64.max(t0, std.f64.min(ty1, ty2))
+    t1 = std.f64.min(t1, std.f64.max(ty1, ty2))
+    if t0 > t1 { return -1.0 }
+
+    let iz: f64 = lg_safe_inv(ld.z)
+    let tz1: f64 = (-o.half.z - lo.z) * iz
+    let tz2: f64 = (o.half.z - lo.z) * iz
+    t0 = std.f64.max(t0, std.f64.min(tz1, tz2))
+    t1 = std.f64.min(t1, std.f64.max(tz1, tz2))
+    if t0 > t1 || t1 <= t_min { return -1.0 }
+    t0
+}
+
+// ---------------------------------------------------------------------------
+// Flat binary BVH (for fast shadow, AO, and emissive GI rays)
+// ---------------------------------------------------------------------------
+
+priv fn lg_bvh_build_rec(
+    obbs: [LgObb],
+    mut order: Vec<u32>,
+    mut nodes: Vec<LgBvhNode>,
+    start: u64,
+    end: u64,
+) -> u32 {
+    let bmin: LgVec3 = lg_v3(1e9, 1e9, 1e9)
+    let bmax: LgVec3 = lg_v3(-1e9, -1e9, -1e9)
+    let i: u64 = start
+    while i < end {
+        let o: LgObb = obbs[order[i].to_u64()]
+        bmin = lg_v3_min(bmin, o.bmin)
+        bmax = lg_v3_max(bmax, o.bmax)
+        i += 1u64
+    }
+    let count: u64 = end - start
+    let nid: u32 = nodes.len().to_u32()
+    if count <= 2u64 {
+        nodes.push(LgBvhNode {
+            bmin: bmin,
+            bmax: bmax,
+            left: start.to_u32(),
+            right: 0u32,
+            count: count.to_u32(),
+        })
+        return nid
+    }
+    let ext: LgVec3 = lg_v3_sub(bmax, bmin)
+    let axis: u8 = if ext.x >= ext.y && ext.x >= ext.z {
+        0u8
+    } else if ext.y >= ext.z {
+        1u8
+    } else {
+        2u8
+    }
+    let mid_val: f64 = if axis == 0u8 {
+        (bmin.x + bmax.x) * 0.5
+    } else if axis == 1u8 {
+        (bmin.y + bmax.y) * 0.5
+    } else {
+        (bmin.z + bmax.z) * 0.5
+    }
+    // Partition in place.
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi {
+        let c: LgVec3 = obbs[order[lo].to_u64()].center
+        let cv: f64 = if axis == 0u8 { c.x } else if axis == 1u8 { c.y } else { c.z }
+        if cv < mid_val {
+            lo += 1u64
+        } else {
+            hi -= 1u64
+            let tmp: u32 = order[lo]
+            order[lo] = order[hi]
+            order[hi] = tmp
+        }
+    }
+    let split: u64 = if lo == start || lo == end { start + count / 2u64 } else { lo }
+    nodes.push(LgBvhNode {
+        bmin: bmin,
+        bmax: bmax,
+        left: 0u32,
+        right: 0u32,
+        count: 0u32,
+    })
+    let lc: u32 = lg_bvh_build_rec(obbs, mut order, mut nodes, start, split)
+    let rc: u32 = lg_bvh_build_rec(obbs, mut order, mut nodes, split, end)
+    nodes[nid.to_u64()].left = lc
+    nodes[nid.to_u64()].right = rc
+    nid
+}
+
+// Returns transmittance in [0, 1] along a shadow/GI ray (glass partially transmits).
+priv fn lg_trace_shadow(
+    m: LgModel,
+    ro: LgVec3,
+    rd: LgVec3,
+    t_min: f64,
+    t_max: f64,
+    ignore_a: u32,
+    ignore_b: u32,
+) -> f64 {
+    if m.bvh.len() == 0u64 { return 1.0 }
+    let inv_d: LgVec3 = lg_v3(lg_safe_inv(rd.x), lg_safe_inv(rd.y), lg_safe_inv(rd.z))
+    let stack: [u32; 48] = [0u32; 48]
+    let sp: u64 = 1u64
+    let vis: f64 = 1.0
+    while sp > 0u64 {
+        sp -= 1u64
+        let node: LgBvhNode = m.bvh[stack[sp].to_u64()]
+        if !lg_ray_aabb(ro, inv_d, node.bmin, node.bmax, t_min, t_max) {
+            continue
+        }
+        if node.count > 0u32 {
+            let s: u64 = node.left.to_u64()
+            let e: u64 = s + node.count.to_u64()
+            let i: u64 = s
+            while i < e {
+                let oi: u32 = m.bvh_order[i]
+                if oi != ignore_a && oi != ignore_b {
+                    let o: LgObb = m.obbs[oi.to_u64()]
+                    if o.casts_shadow {
+                        let th: f64 = lg_ray_obb_t(o, ro, rd, t_min, t_max)
+                        if th >= 0.0 {
+                            if o.mat == LG_MAT_GLASS {
+                                vis *= std.f64.clamp(1.0 - o.opacity * 0.55, 0.45, 0.92)
+                            } else {
+                                return 0.0
+                            }
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        } else if sp + 2u64 <= 48u64 {
+            stack[sp] = node.left
+            stack[sp + 1u64] = node.right
+            sp += 2u64
+        }
+    }
+    vis
+}
+
+// Returns closest hit distance in [t_min, t_max] for AO (or -1.0 if clear).
+priv fn lg_trace_ao_dist(m: LgModel, ro: LgVec3, rd: LgVec3, t_min: f64, t_max: f64, ignore_idx: u32) -> f64 {
+    if m.bvh.len() == 0u64 { return -1.0 }
+    let inv_d: LgVec3 = lg_v3(lg_safe_inv(rd.x), lg_safe_inv(rd.y), lg_safe_inv(rd.z))
+    let stack: [u32; 48] = [0u32; 48]
+    let sp: u64 = 1u64
+    let best: f64 = t_max
+    let found: bool = false
+    while sp > 0u64 {
+        sp -= 1u64
+        let node: LgBvhNode = m.bvh[stack[sp].to_u64()]
+        if !lg_ray_aabb(ro, inv_d, node.bmin, node.bmax, t_min, best) {
+            continue
+        }
+        if node.count > 0u32 {
+            let s: u64 = node.left.to_u64()
+            let e: u64 = s + node.count.to_u64()
+            let i: u64 = s
+            while i < e {
+                let oi: u32 = m.bvh_order[i]
+                if oi != ignore_idx {
+                    let o: LgObb = m.obbs[oi.to_u64()]
+                    if o.mat != LG_MAT_GLASS && o.mat != LG_MAT_EMISSIVE {
+                        let th: f64 = lg_ray_obb_t(o, ro, rd, t_min, best)
+                        if th >= 0.0 && th < best {
+                            best = th
+                            found = true
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        } else if sp + 2u64 <= 48u64 {
+            stack[sp] = node.left
+            stack[sp + 1u64] = node.right
+            sp += 2u64
+        }
+    }
+    if found { best } else { -1.0 }
+}
+
+// Primary ray lookup using 16x16 screen-space tile bin.
+priv fn lg_trace_primary_tile(
+    m: LgModel,
+    tile_id: u64,
+    ro: LgVec3,
+    rd: LgVec3,
+    t_min: f64,
+    ignore_idx: u32,
+) -> Option<LgHit> {
+    let s: u64 = m.tile_off[tile_id].to_u64()
+    let e: u64 = m.tile_off[tile_id + 1u64].to_u64()
+    let best_t: f64 = 1e9
+    let best: Option<LgHit> = .None
+    let i: u64 = s
+    while i < e {
+        let oi: u32 = m.tile_idx[i]
+        if oi != ignore_idx {
+            let o: LgObb = m.obbs[oi.to_u64()]
+            match lg_ray_obb(o, oi, ro, rd, t_min, best_t) {
+                .Some(h) => {
+                    if h.t < best_t {
+                        best_t = h.t
+                        best = .Some(h)
+                    }
+                },
+                .None => {},
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+// Full-BVH closest hit (used for refracted rays through glass).
+priv fn lg_trace_closest_bvh(m: LgModel, ro: LgVec3, rd: LgVec3, t_min: f64, ignore_idx: u32) -> Option<LgHit> {
+    if m.bvh.len() == 0u64 { return .None }
+    let inv_d: LgVec3 = lg_v3(lg_safe_inv(rd.x), lg_safe_inv(rd.y), lg_safe_inv(rd.z))
+    let stack: [u32; 48] = [0u32; 48]
+    let sp: u64 = 1u64
+    let best_t: f64 = 1e9
+    let best: Option<LgHit> = .None
+    while sp > 0u64 {
+        sp -= 1u64
+        let node: LgBvhNode = m.bvh[stack[sp].to_u64()]
+        if !lg_ray_aabb(ro, inv_d, node.bmin, node.bmax, t_min, best_t) {
+            continue
+        }
+        if node.count > 0u32 {
+            let s: u64 = node.left.to_u64()
+            let e: u64 = s + node.count.to_u64()
+            let i: u64 = s
+            while i < e {
+                let oi: u32 = m.bvh_order[i]
+                if oi != ignore_idx {
+                    let o: LgObb = m.obbs[oi.to_u64()]
+                    match lg_ray_obb(o, oi, ro, rd, t_min, best_t) {
+                        .Some(h) => {
+                            if h.t < best_t {
+                                best_t = h.t
+                                best = .Some(h)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                i += 1u64
+            }
+        } else if sp + 2u64 <= 48u64 {
+            stack[sp] = node.left
+            stack[sp + 1u64] = node.right
+            sp += 2u64
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Crisp GL_NEAREST procedural pixel-art face textures
+// ---------------------------------------------------------------------------
+
+// Maps a face hit to (u, v, width, height) in local model units, u right, v down.
+priv fn lg_face_uv(o: LgObb, face: u64, lp: LgVec3) -> (f64, f64, f64, f64) {
+    let hx: f64 = o.half.x
+    let hy: f64 = o.half.y
+    let hz: f64 = o.half.z
+    if face == LG_FACE_PZ {
+        (lp.x + hx, hy - lp.y, hx * 2.0, hy * 2.0)
+    } else if face == LG_FACE_NZ {
+        (hx - lp.x, hy - lp.y, hx * 2.0, hy * 2.0)
+    } else if face == LG_FACE_PX {
+        (hz - lp.z, hy - lp.y, hz * 2.0, hy * 2.0)
+    } else if face == LG_FACE_NX {
+        (lp.z + hz, hy - lp.y, hz * 2.0, hy * 2.0)
+    } else if face == LG_FACE_PY {
+        (lp.x + hx, lp.z + hz, hx * 2.0, hz * 2.0)
+    } else {
+        (lp.x + hx, hz - lp.z, hx * 2.0, hz * 2.0)
+    }
+}
+
+priv fn lg_sample_tex(o: LgObb, face: u64, u: f64, v: f64, fw: f64, fh: f64) -> LgTexSample {
+    let tex: u8 = o.face_tex[face]
+    let sc: f64 = if o.tex_scale > 0.05 { o.tex_scale } else { 1.0 }
+    let tw_f: f64 = std.f64.max(1.0, std.f64.round(fw * sc))
+    let th_f: f64 = std.f64.max(1.0, std.f64.round(fh * sc))
+    let tw: i64 = tw_f.to_i64()
+    let th: i64 = th_f.to_i64()
+    let u_n: f64 = std.f64.clamp(u / std.f64.max(fw, 1e-6), 0.0, 0.999999)
+    let v_n: f64 = std.f64.clamp(v / std.f64.max(fh, 1e-6), 0.0, 0.999999)
+    let tx: i64 = std.f64.floor(u_n * tw_f).to_i64()
+    let ty: i64 = std.f64.floor(v_n * th_f).to_i64()
+    let fseed: u32 = o.seed ^ (face.to_u32() * 97u32 + 13u32)
+    let n0: f64 = lg_hash2_f(tx, ty, fseed)
+    let n1: f64 = lg_hash2_f(tx / 2i64, ty / 2i64, fseed ^ 0x55AAu32)
+    let thash: u32 = if tex == LG_TEX_PAGE_CRAFT || tex == LG_TEX_PAGE_RECIPE || tex == LG_TEX_SCREEN_GRID || tex == LG_TEX_RUNE || tex == LG_TEX_FURNACE_FRONT { lg_hash2(std.f64.floor(u_n * 10.0).to_i64(), std.f64.floor(v_n * 12.0).to_i64(), fseed ^ 0x1357u32) } else { lg_hash2(tx, ty, fseed ^ 0x1357u32) }
+
+    let edge_l: bool = tx == 0i64
+    let edge_r: bool = tx == tw - 1i64
+    let edge_t: bool = ty == 0i64
+    let edge_b: bool = ty == th - 1i64
+    let on_edge: bool = edge_l || edge_r || edge_t || edge_b
+    let on_corner: bool = (edge_l || edge_r) && (edge_t || edge_b)
+
+    let c1: LgVec3 = o.col_lin
+    let c2: LgVec3 = o.col2_lin
+    let rgb: LgVec3 = c1
+    let emit: f64 = o.emissive
+    let bump: f64 = 0.0
+    let rmul: f64 = 1.0
+    let glint: f64 = 0.0
+
+    if tex == LG_TEX_SOLID {
+        let g: f64 = 0.94 + n0 * 0.12
+        rgb = lg_v3_mul(c1, g)
+        if (tw >= 4i64 && th >= 4i64) && (edge_t || edge_l) {
+            rgb = lg_v3_mul(rgb, 1.06)
+        } else if (tw >= 4i64 && th >= 4i64) && (edge_b || edge_r) {
+            rgb = lg_v3_mul(rgb, 0.93)
+        }
+    } else if tex == LG_TEX_STEEL {
+        let streak: f64 = lg_hash2_f(tx / 3i64, ty, fseed ^ 7u32)
+        let g: f64 = 0.86 + streak * 0.18 + (n0 - 0.5) * 0.08
+        rgb = lg_v3_mul(c1, g)
+        if tw >= 3i64 && th >= 3i64 {
+            if edge_t || edge_l {
+                rgb = lg_v3_mul(rgb, 1.18)
+                bump = 0.15
+                rmul = 0.85
+            } else if edge_b || edge_r {
+                rgb = lg_v3_mul(rgb, 0.78)
+                bump = -0.15
+            }
+        }
+    } else if tex == LG_TEX_CASING {
+        let streak: f64 = lg_hash2_f(tx / 3i64, ty, fseed ^ 19u32)
+        let inner_edge: bool = tw >= 6i64 && th >= 6i64 && (tx == 1i64 || tx == tw - 2i64 || ty == 1i64 || ty == th - 2i64)
+        let rivet: bool = tw >= 6i64 && th >= 6i64 && ((tx == 1i64 || tx == tw - 2i64) && (ty == 1i64 || ty == th - 2i64))
+        if on_edge && tw >= 4i64 && th >= 4i64 {
+            let f: f64 = if edge_t || edge_l { 1.24 } else { 0.76 }
+            rgb = lg_v3_mul(c1, f * (0.94 + n0 * 0.10))
+            bump = 0.25
+            rmul = 0.80
+        } else if rivet {
+            rgb = lg_v3_mul(c2, 1.10)
+            bump = 0.35
+            rmul = 0.65
+        } else if inner_edge {
+            rgb = lg_v3_mul(c1, 0.58)
+            bump = -0.35
+            rmul = 1.25
+        } else {
+            let g: f64 = 0.84 + streak * 0.16 + (n0 - 0.5) * 0.08
+            rgb = lg_v3_mul(c1, g)
+        }
+    } else if tex == LG_TEX_BRASS {
+        let diag: i64 = (tx + ty) % 6i64
+        let sheen: f64 = if diag == 0i64 { 1.18 } else if diag == 1i64 { 1.07 } else { 0.94 }
+        rgb = lg_v3_mul(c1, sheen * (0.92 + n0 * 0.14))
+        if tw >= 3i64 && th >= 3i64 && on_edge {
+            rgb = lg_v3_mul(rgb, if edge_t || edge_l { 1.16 } else { 0.80 })
+            rmul = 0.78
+        }
+    } else if tex == LG_TEX_WOOD {
+        let plank: i64 = ty / 4i64
+        let py: i64 = ty % 4i64
+        let joint_x: i64 = (plank * 5i64 + 3i64) % (if tw > 2i64 { tw } else { 3i64 })
+        let p_tone: f64 = 0.86 + lg_hash2_f(plank, 0i64, fseed ^ 31u32) * 0.26
+        let grain: f64 = 0.92 + lg_hash2_f(tx / 3i64, ty, fseed ^ 41u32) * 0.16
+        rgb = lg_v3_mul(c1, p_tone * grain)
+        if py == 3i64 || (tw >= 6i64 && tx == joint_x) {
+            rgb = lg_v3_mul(rgb, 0.62)
+            bump = -0.30
+        } else if py == 0i64 {
+            rgb = lg_v3_mul(rgb, 1.10)
+            bump = 0.12
+        }
+    } else if tex == LG_TEX_LEATHER {
+        let mottle: f64 = 0.82 + n1 * 0.24 + (n0 - 0.5) * 0.10
+        rgb = lg_v3_mul(c1, mottle)
+        let stitch_ring: bool = tw >= 6i64 && th >= 6i64 && (tx == 1i64 || tx == tw - 2i64 || ty == 1i64 || ty == th - 2i64)
+        if stitch_ring && ((tx + ty) % 2i64 == 0i64) {
+            rgb = lg_v3_lerp(rgb, c2, 0.55)
+            bump = 0.18
+        } else if on_edge && tw >= 4i64 && th >= 4i64 {
+            rgb = lg_v3_mul(rgb, 0.78)
+        }
+    } else if tex == LG_TEX_PAGES {
+        let stripe: f64 = if (ty % 2i64) == 0i64 { 1.02 } else { 0.82 }
+        rgb = lg_v3_mul(c1, stripe * (0.95 + n0 * 0.08))
+        bump = if (ty % 2i64) == 0i64 { 0.10 } else { -0.15 }
+    } else if tex == LG_TEX_PAGE_CRAFT {
+        // Warm cream parchment with crisp 3x3 crafting grid + tiny colorful item pixels.
+        let paper: LgVec3 = lg_v3_mul(c1, 0.94 + n0 * 0.09)
+        rgb = paper
+        // Normalize to a crisp 10x12 pixel grid.
+        let gx: i64 = std.f64.floor(u_n * 10.0).to_i64()
+        let gy: i64 = std.f64.floor(v_n * 12.0).to_i64()
+        // Spine shadow on right edge of left page.
+        if gx >= 9i64 {
+            rgb = lg_v3_mul(paper, 0.70)
+        } else if gx >= 1i64 && gx <= 7i64 && gy >= 2i64 && gy <= 8i64 {
+            let lx: i64 = gx - 1i64
+            let ly: i64 = gy - 2i64
+            if lx % 2i64 == 0i64 || ly % 2i64 == 0i64 {
+                // Grid lines (crisp warm sepia ink).
+                rgb = lg_rgb_u32_to_lin(0x6E4E2Eu32)
+            } else {
+                // 3x3 cell interior: (cx, cy) in 0..2 -> classic diamond pickaxe recipe!
+                let cx: i64 = lx / 2i64
+                let cy: i64 = ly / 2i64
+                if cy == 0i64 {
+                    rgb = lg_rgb_u32_to_lin(0x1ECBE6u32) // 3 vivid diamonds across top
+                } else if cx == 1i64 {
+                    rgb = lg_rgb_u32_to_lin(0x8F5622u32) // 2 oak sticks down center
+                } else {
+                    rgb = lg_v3_mul(paper, 0.90)
+                }
+            }
+        } else if gy == 10i64 && gx >= 2i64 && gx <= 6i64 {
+            rgb = lg_rgb_u32_to_lin(0xA68963u32)
+        }
+    } else if tex == LG_TEX_PAGE_RECIPE {
+        // Warm cream parchment with ink header, arrow, output slot, and text lines.
+        let paper: LgVec3 = lg_v3_mul(c1, 0.94 + n0 * 0.09)
+        rgb = paper
+        let gx: i64 = std.f64.floor(u_n * 10.0).to_i64()
+        let gy: i64 = std.f64.floor(v_n * 12.0).to_i64()
+        let ink: LgVec3 = lg_rgb_u32_to_lin(0x7B5D3Eu32)
+        let ink_soft: LgVec3 = lg_rgb_u32_to_lin(0xA88C68u32)
+        if gx == 0i64 {
+            rgb = lg_v3_mul(paper, 0.70)
+        } else if gy == 2i64 && gx >= 2i64 && gx <= 7i64 {
+            rgb = ink
+        } else if (gy == 5i64 && gx >= 1i64 && gx <= 3i64) || ((gy == 4i64 || gy == 6i64) && gx == 2i64) {
+            // Crisp recipe arrow pointing right.
+            rgb = lg_rgb_u32_to_lin(0xC97A2Bu32)
+        } else if gx >= 4i64 && gx <= 8i64 && gy >= 3i64 && gy <= 7i64 {
+            if gx == 4i64 || gx == 8i64 || gy == 3i64 || gy == 7i64 {
+                rgb = ink
+            } else if (gx == 5i64 && gy == 4i64) || (gx == 6i64 && gy == 4i64) || (gx == 7i64 && gy == 5i64) {
+                rgb = lg_rgb_u32_to_lin(0x38D6E8u32)
+            } else if gx == 6i64 && gy == 5i64 {
+                rgb = lg_rgb_u32_to_lin(0x9E6B38u32)
+            } else if gx == 5i64 && gy == 6i64 {
+                rgb = lg_rgb_u32_to_lin(0x7D5026u32)
+            } else {
+                rgb = lg_v3_mul(paper, 0.85)
+            }
+        } else if gy == 9i64 && gx >= 2i64 && gx <= 8i64 && gx != 5i64 {
+            rgb = ink_soft
+        } else if gy == 10i64 && gx >= 2i64 && gx <= 6i64 {
+            rgb = ink_soft
+        }
+    } else if tex == LG_TEX_SCREEN_GRID {
+        // Refined Storage glowing 3x3 pixel-art terminal screen.
+        let gx: i64 = std.f64.floor(u_n * 10.0).to_i64()
+        let gy: i64 = std.f64.floor(v_n * 10.0).to_i64()
+        let is_line: bool = gx == 0i64 || gx == 3i64 || gx == 6i64 || gx == 9i64
+            || gy == 0i64 || gy == 3i64 || gy == 6i64 || gy == 9i64
+        if is_line {
+            rgb = lg_rgb_u32_to_lin(0x0A1B42u32)
+            emit = 0.08
+        } else {
+            let cx: i64 = if gx < 3i64 { 0i64 } else if gx < 6i64 { 1i64 } else { 2i64 }
+            let cy: i64 = if gy < 3i64 { 0i64 } else if gy < 6i64 { 1i64 } else { 2i64 }
+            let cell_id: i64 = cy * 3i64 + cx
+            let lx: i64 = (gx - 1i64) % 3i64
+            let ly: i64 = (gy - 1i64) % 3i64
+            let slot_bright: f64 = if cell_id == 4i64 {
+                2.15
+            } else if cell_id == 0i64 || cell_id == 2i64 || cell_id == 5i64 || cell_id == 7i64 {
+                1.45
+            } else {
+                0.85
+            }
+            let hi: f64 = if lx == 0i64 && ly == 0i64 { 1.32 } else if lx == 1i64 && ly == 1i64 { 0.72 } else { 1.0 }
+            let mix_t: f64 = if cell_id == 4i64 { 0.85 } else if lx == 0i64 && ly == 0i64 { 0.62 } else { 0.36 }
+            rgb = lg_v3_lerp(c1, c2, mix_t)
+            emit = slot_bright * hi * (if o.emissive > 0.1 { o.emissive } else { 1.0 })
+        }
+    } else if tex == LG_TEX_GLASS {
+        rgb = c1
+        let d: i64 = tx + ty
+        let diag_a: bool = tw >= 5i64 && th >= 5i64 && d == 3i64 && tx >= 1i64 && ty >= 1i64
+        let diag_b: bool = tw >= 6i64 && th >= 6i64 && d == 5i64 && tx >= 1i64 && tx <= 2i64
+        let diag_c: bool = tw >= 7i64 && th >= 7i64 && d == tw + th - 5i64 && tx <= tw - 2i64 && ty <= th - 2i64
+        if diag_a {
+            glint = 0.62
+            rgb = c2
+        } else if diag_b || diag_c {
+            glint = 0.30
+            rgb = c2
+        } else if (edge_t || edge_l) && tw >= 4i64 && th >= 4i64 {
+            glint = 0.12
+            rgb = lg_v3_lerp(c1, c2, 0.45)
+        }
+    } else if tex == LG_TEX_BONE {
+        let grain: f64 = lg_hash2_f(tx, ty / 3i64, fseed ^ 53u32)
+        let pore: bool = n0 < 0.07
+        let g: f64 = if pore { 0.76 } else { 0.90 + grain * 0.15 + (n0 - 0.5) * 0.06 }
+        rgb = lg_v3_mul(c1, g)
+        if pore { bump = -0.25 }
+        if tw >= 3i64 && th >= 3i64 && (edge_t || edge_l) {
+            rgb = lg_v3_mul(rgb, 1.07)
+        }
+    } else if tex == LG_TEX_MARROW {
+        // Rich porous crimson marrow matching marrow-icon-256.png (deep wine, crimson, coral-amber).
+        if n0 < 0.30 {
+            rgb = lg_rgb_u32_to_lin(0x470718u32) // deep dark burgundy pore
+            bump = -0.50
+            emit = 0.0
+        } else if n0 < 0.62 {
+            rgb = lg_v3_mul(c1, 0.88 + n1 * 0.28)
+            emit = o.emissive * 0.35
+        } else if n0 < 0.86 {
+            rgb = lg_v3_lerp(c1, c2, 0.72)
+            emit = o.emissive * 0.85
+            bump = 0.14
+        } else {
+            rgb = lg_rgb_u32_to_lin(0xFF7B47u32)
+            emit = o.emissive * 1.45
+            bump = 0.22
+        }
+    } else if tex == LG_TEX_CRYSTAL {
+        let band: i64 = (tx + ty * 2i64) % 5i64
+        let t: f64 = if band == 0i64 { 0.90 } else if band == 1i64 { 0.55 } else if band == 2i64 { 0.25 } else { 0.08 }
+        rgb = lg_v3_lerp(c1, c2, t)
+        if on_edge && (edge_t || edge_l) {
+            rgb = lg_v3_lerp(rgb, lg_v3(1.0, 1.0, 1.0), 0.35)
+            glint = 0.45
+        }
+        emit = o.emissive * (0.75 + t * 0.65)
+    } else if tex == LG_TEX_QUARTZ {
+        let g: f64 = 0.93 + n0 * 0.09 + (n1 - 0.5) * 0.05
+        rgb = lg_v3_mul(c1, g)
+        if tw >= 4i64 && th >= 4i64 {
+            if edge_t || edge_l {
+                rgb = lg_v3_mul(rgb, 1.09)
+                bump = 0.12
+            } else if edge_b || edge_r {
+                rgb = lg_v3_mul(rgb, 0.83)
+                bump = -0.12
+            }
+        }
+    } else if tex == LG_TEX_DEEPSLATE {
+        let row_n: f64 = lg_hash2_f(tx / 4i64, ty, fseed ^ 71u32)
+        let g: f64 = 0.78 + row_n * 0.34 + (n0 - 0.5) * 0.10
+        rgb = lg_v3_mul(c1, g)
+        if (ty % 3i64) == 0i64 && n0 < 0.65 {
+            rgb = lg_v3_mul(rgb, 1.15)
+            bump = 0.16
+        } else if (ty % 3i64) == 2i64 {
+            rgb = lg_v3_mul(rgb, 0.82)
+            bump = -0.16
+        }
+    } else if tex == LG_TEX_PLASMA {
+        let du: f64 = u_n - 0.5
+        let dv: f64 = v_n - 0.5
+        let dist: f64 = std.f64.sqrt(du * du + dv * dv) * 2.0
+        let core: f64 = std.f64.clamp(1.0 - dist * 0.78, 0.0, 1.0)
+        let spark: f64 = if n0 > 0.78 { 0.30 } else { 0.0 }
+        rgb = lg_v3_lerp(c1, c2, std.f64.clamp(core * 0.85 + spark, 0.0, 1.0))
+        emit = o.emissive * (0.65 + core * 1.15 + spark)
+    } else if tex == LG_TEX_VENT {
+        if on_edge && tw >= 4i64 && th >= 4i64 {
+            rgb = lg_v3_mul(c1, 1.08)
+        } else if (ty % 2i64) == 1i64 {
+            rgb = lg_v3_mul(c2, 0.25)
+            bump = -0.45
+        } else {
+            rgb = lg_v3_mul(c1, 0.96 + n0 * 0.08)
+            bump = 0.20
+        }
+    } else if tex == LG_TEX_STRIP {
+        let mid_v: bool = std.f64.abs(v_n - 0.5) < 0.22
+        if mid_v {
+            rgb = c2
+            emit = if o.emissive > 0.1 { o.emissive } else { 2.2 }
+        } else {
+            rgb = lg_v3_mul(c1, 0.88 + n0 * 0.14)
+            emit = 0.0
+        }
+    } else if tex == LG_TEX_STONE {
+        let g: f64 = 0.78 + n1 * 0.28 + (n0 - 0.5) * 0.14
+        rgb = lg_v3_mul(c1, g)
+        bump = (n0 - 0.5) * 0.25
+    } else if tex == LG_TEX_LEAF {
+        let vein: bool = tx == tw / 2i64 || (std.f64.abs((tx - tw / 2i64).to_f64()) == (ty % 3i64).to_f64() && ty > 1i64 && ty < th - 1i64)
+        rgb = if vein { lg_v3_lerp(c1, c2, 0.65) } else { lg_v3_mul(c1, 0.82 + n0 * 0.30) }
+        if on_edge { rgb = lg_v3_mul(rgb, 0.78) }
+    } else if tex == LG_TEX_CIRCUIT {
+        let trace: bool = ((tx % 3i64 == 1i64) && ty >= 1i64 && ty <= th - 2i64 && n1 > 0.35)
+            || ((ty % 3i64 == 1i64) && tx >= 1i64 && tx <= tw - 2i64 && n1 < 0.65)
+        if on_corner && tw >= 4i64 {
+            rgb = c2
+            rmul = 0.6
+        } else if trace {
+            rgb = c2
+            emit = o.emissive * 0.8
+            rmul = 0.65
+        } else {
+            rgb = lg_v3_mul(c1, 0.88 + n0 * 0.14)
+            emit = 0.0
+        }
+    } else if tex == LG_TEX_PORTAL {
+        let du: f64 = (tx.to_f64() + 0.5) / tw_f - 0.5
+        let dv: f64 = (ty.to_f64() + 0.5) / th_f - 0.5
+        let r: f64 = std.f64.sqrt(du * du + dv * dv)
+        let ang: f64 = std.f64.atan2(dv, du)
+        let swirl: f64 = 0.5 + 0.5 * std.f64.sin(r * 18.0 + ang * 2.0)
+        rgb = lg_v3_lerp(c1, c2, swirl)
+        emit = o.emissive * (0.65 + swirl * 0.95)
+    } else if tex == LG_TEX_RUNE {
+        // Echo codex cover: rich indigo/violet leather with embossed gold/aqua diamond emblem.
+        let gx: i64 = std.f64.floor(u_n * 10.0).to_i64()
+        let gy: i64 = std.f64.floor(v_n * 12.0).to_i64()
+        let dx: i64 = if gx >= 5i64 { gx - 5i64 } else { 4i64 - gx }
+        let dy: i64 = if gy >= 6i64 { gy - 6i64 } else { 5i64 - gy }
+        let border: bool = (gx == 1i64 || gx == 8i64 || gy == 1i64 || gy == 10i64) && (gx >= 1i64 && gx <= 8i64 && gy >= 1i64 && gy <= 10i64)
+        let diamond: bool = dx + dy == 2i64
+        if diamond {
+            rgb = c2
+            emit = 1.15
+            bump = 0.25
+        } else if border && ((gx + gy) % 2i64 == 0i64 || (gx == 1i64 && gy == 1i64) || (gx == 8i64 && gy == 1i64) || (gx == 1i64 && gy == 10i64) || (gx == 8i64 && gy == 10i64)) {
+            rgb = lg_rgb_u32_to_lin(0xE0B458u32)
+            bump = 0.20
+            rmul = 0.65
+        } else {
+            rgb = lg_v3_mul(c1, 0.84 + n1 * 0.22 + (n0 - 0.5) * 0.08)
+            emit = 0.0
+        }
+    } else if tex == LG_TEX_FURNACE_FRONT {
+        let gx: i64 = std.f64.floor(u_n * 10.0).to_i64()
+        let gy: i64 = std.f64.floor(v_n * 10.0).to_i64()
+        if gx >= 2i64 && gx <= 7i64 && gy >= 4i64 && gy <= 7i64 {
+            if gy >= 6i64 || (gy == 5i64 && gx >= 3i64 && gx <= 6i64) {
+                rgb = c2
+                emit = if gy == 7i64 { 3.2 } else { 2.0 }
+            } else {
+                rgb = lg_v3(0.01, 0.008, 0.008)
+                emit = 0.0
+            }
+        } else if gx >= 3i64 && gx <= 6i64 && gy == 2i64 {
+            rgb = lg_v3(0.02, 0.02, 0.02)
+            emit = 0.0
+        } else {
+            rgb = lg_v3_mul(c1, 0.80 + n0 * 0.28)
+            emit = 0.0
+        }
+    } else if tex == LG_TEX_COMPASS {
+        let du: f64 = u_n - 0.5
+        let dv: f64 = v_n - 0.5
+        let r: f64 = std.f64.sqrt(du * du + dv * dv)
+        let tick: bool = r > 0.30 && r < 0.44 && (std.f64.abs(du) < 0.08 || std.f64.abs(dv) < 0.08)
+        rgb = if tick { c2 } else { lg_v3_mul(c1, 0.88 + n0 * 0.14) }
+    }
+
+    LgTexSample {
+        rgb: rgb,
+        emit: emit,
+        bump: bump,
+        rough_mul: rmul,
+        glint: glint,
+        thash: thash,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Analytic edge micro-bevel normal rounding
+// ---------------------------------------------------------------------------
+
+priv fn lg_bevel_normal(o: LgObb, face: u64, lp: LgVec3, base_n: LgVec3) -> (LgVec3, f64) {
+    let b: f64 = o.bevel
+    if b <= 1e-5 {
+        return (base_n, 0.0)
+    }
+    let dx: f64 = o.half.x - std.f64.abs(lp.x)
+    let dy: f64 = o.half.y - std.f64.abs(lp.y)
+    let dz: f64 = o.half.z - std.f64.abs(lp.z)
+    let tx: f64 = 0.0
+    let ty: f64 = 0.0
+    let tz: f64 = 0.0
+    let amt: f64 = 0.0
+
+    if face != LG_FACE_PX && face != LG_FACE_NX && dx < b {
+        let k: f64 = 1.0 - std.f64.max(dx, 0.0) / b
+        let s: f64 = if lp.x >= 0.0 { 1.0 } else { -1.0 }
+        tx = s * k * k * 0.62
+        amt = std.f64.max(amt, k)
+    }
+    if face != LG_FACE_PY && face != LG_FACE_NY && dy < b {
+        let k: f64 = 1.0 - std.f64.max(dy, 0.0) / b
+        let s: f64 = if lp.y >= 0.0 { 1.0 } else { -1.0 }
+        ty = s * k * k * 0.62
+        amt = std.f64.max(amt, k)
+    }
+    if face != LG_FACE_PZ && face != LG_FACE_NZ && dz < b {
+        let k: f64 = 1.0 - std.f64.max(dz, 0.0) / b
+        let s: f64 = if lp.z >= 0.0 { 1.0 } else { -1.0 }
+        tz = s * k * k * 0.62
+        amt = std.f64.max(amt, k)
+    }
+    if amt <= 1e-4 {
+        return (base_n, 0.0)
+    }
+    let tilt_w: LgVec3 = if o.axis_aligned {
+        lg_v3(tx, ty, tz)
+    } else {
+        lg_m3_mul_v(o.rot, lg_v3(tx, ty, tz))
+    }
+    (lg_v3_norm(lg_v3_add(base_n, tilt_w)), amt)
+}
+
+// Consistent orthonormal tangent frame for a unit normal (zero noise/flicker).
+priv fn lg_tangent_frame(n: LgVec3) -> (LgVec3, LgVec3) {
+    let ref_v: LgVec3 = if std.f64.abs(n.y) < 0.9 { lg_v3(0.0, 1.0, 0.0) } else { lg_v3(1.0, 0.0, 0.0) }
+    let t: LgVec3 = lg_v3_norm(lg_v3_cross(ref_v, n))
+    let b: LgVec3 = lg_v3_cross(n, t)
+    (t, b)
+}
+
+// ---------------------------------------------------------------------------
+// Shading: soft shadows, hemisphere AO, 1-bounce emissive GI, BRDFs, glass
+// ---------------------------------------------------------------------------
+
+priv fn lg_eval_shadow(m: LgModel, p: LgVec3, ignore_idx: u32, radius: f64, samples: u64) -> f64 {
+    if m.shadow_mode == 0u8 { return 1.0 }
+    if m.shadow_mode == 1u8 || samples <= 1u64 {
+        return lg_trace_shadow(m, p, m.cam.key_dir, 0.03, 60.0, ignore_idx, LG_NO_HIT)
+    }
+    let n: u64 = if samples > 10u64 { 10u64 } else { samples }
+    let sum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let off: LgVec3 = lg_v3_add(
+            lg_v3_mul(m.cam.key_u, m.vogel_x[i] * radius),
+            lg_v3_mul(m.cam.key_v, m.vogel_y[i] * radius),
+        )
+        let d: LgVec3 = lg_v3_norm(lg_v3_add(m.cam.key_dir, off))
+        sum += lg_trace_shadow(m, p, d, 0.03, 60.0, ignore_idx, LG_NO_HIT)
+        i += 1u64
+    }
+    sum / n.to_f64()
+}
+
+priv fn lg_eval_ao(m: LgModel, p: LgVec3, n: LgVec3, ignore_idx: u32, samples: u64) -> f64 {
+    if m.ao_strength <= 0.001 || samples == 0u64 { return 1.0 }
+    let (tu, tv) = lg_tangent_frame(n)
+    let cnt: u64 = if samples > 12u64 { 12u64 } else { samples }
+    let max_d: f64 = 4.2
+    let occ: f64 = 0.0
+    let i: u64 = 0u64
+    while i < cnt {
+        let ld: LgVec3 = m.ao_dirs[i]
+        let wd: LgVec3 = lg_v3_add(
+            lg_v3_add(lg_v3_mul(tu, ld.x), lg_v3_mul(tv, ld.y)),
+            lg_v3_mul(n, ld.z),
+        )
+        let th: f64 = lg_trace_ao_dist(m, p, wd, 0.03, max_d, ignore_idx)
+        if th >= 0.0 {
+            let f: f64 = 1.0 - th / max_d
+            occ += f * f
+        } else if wd.y < -0.05 && p.y < 2.2 {
+            // Subtle contact AO against the y=0 floor plane.
+            let tg: f64 = -p.y / wd.y
+            if tg > 0.0 && tg < 2.2 {
+                let fg: f64 = 1.0 - tg / 2.2
+                occ += fg * fg * 0.45
+            }
+        }
+        i += 1u64
+    }
+    let raw: f64 = 1.0 - (occ / cnt.to_f64()) * m.ao_strength * 0.92
+    std.f64.clamp(raw, 0.18, 1.0)
+}
+
+priv fn lg_shade_opaque(
+    m: LgModel,
+    h: LgHit,
+    sh_samples: u64,
+    ao_samples: u64,
+) -> (LgVec3, LgVec3, u32, bool) {
+    let o: LgObb = m.obbs[h.idx.to_u64()]
+    let (u, v, fw, fh) = lg_face_uv(o, h.face, h.local_p)
+    let ts: LgTexSample = lg_sample_tex(o, h.face, u, v, fw, fh)
+    let (n, bev_amt) = lg_bevel_normal(o, h.face, h.local_p, h.world_n)
+    let on_bev: bool = bev_amt > 0.05
+
+    // Pure emissive material: radiant HDR surface with subtle 3D face cue.
+    if o.mat == LG_MAT_EMISSIVE {
+        let ndl_e: f64 = std.f64.max(lg_v3_dot(n, m.cam.key_dir), 0.0)
+        let face_cue: f64 = 0.68 + 0.44 * ndl_e + bev_amt * 0.25
+        let rad: LgVec3 = lg_v3_mul(ts.rgb, std.f64.max(ts.emit, 0.8) * face_cue)
+        return (rad, rad, ts.thash, on_bev)
+    }
+
+    // Classic Minecraft GUI 3-tone shading mode (1.0 top, 0.8 front-left, 0.6 front-right, 0.5 bottom).
+    if m.style_mode == 2u8 {
+        let ny: f64 = h.world_n.y
+        let nr: f64 = lg_v3_dot(h.world_n, m.cam.right)
+        let fac: f64 = if ny > 0.5 {
+            1.0
+        } else if ny < -0.5 {
+            0.48
+        } else if nr < 0.0 {
+            0.78
+        } else {
+            0.54
+        }
+        let lit: LgVec3 = lg_v3_mul(ts.rgb, fac * (1.0 + ts.bump * 0.12))
+        let em: LgVec3 = if ts.emit > 0.01 { lg_v3_mul(ts.rgb, ts.emit) } else { lg_v3(0.0, 0.0, 0.0) }
+        return (lg_v3_add(lit, em), em, ts.thash, on_bev)
+    }
+
+    let p_bias: LgVec3 = lg_v3_add(h.world_p, lg_v3_mul(h.world_n, 0.025))
+    let ndl_raw: f64 = lg_v3_dot(n, m.cam.key_dir)
+    let ndl_geom: f64 = lg_v3_dot(h.world_n, m.cam.key_dir)
+    let sh: f64 = if ndl_geom > -0.05 {
+        lg_eval_shadow(m, p_bias, h.idx, 0.085, sh_samples)
+    } else {
+        0.0
+    }
+    let ao: f64 = lg_eval_ao(m, p_bias, h.world_n, h.idx, ao_samples)
+
+    // Warm top-left key light + cool sky hemisphere fill + subtle neutral-warm ground bounce.
+    let key_col: LgVec3 = lg_v3(1.18, 1.11, 1.00)
+    let sky_col: LgVec3 = lg_v3(0.30, 0.35, 0.44)
+    let gnd_col: LgVec3 = lg_v3(0.18, 0.16, 0.15)
+    let hemi_t: f64 = std.f64.clamp(n.y * 0.5 + 0.5, 0.0, 1.0)
+    let amb_col: LgVec3 = lg_v3_lerp(gnd_col, sky_col, hemi_t)
+
+    // Subtle directional side-fill so the shaded front-right face stays crisp and legible on #0c0c0c.
+    let right_fill: f64 = std.f64.max(lg_v3_dot(n, m.cam.right), 0.0) * 0.18
+    let rim_ndl: f64 = std.f64.max(lg_v3_dot(n, m.cam.rim_dir), 0.0)
+    let rim_col: LgVec3 = lg_v3(0.28, 0.33, 0.44)
+
+    // Diffuse term (gently wrapped for SSS materials: bone, parchment, crystal, leaf).
+    let diff_k: f64 = if o.mat == LG_MAT_SSS {
+        let wrap: f64 = 0.20
+        std.f64.max((ndl_raw + wrap) / (1.0 + wrap), 0.0) * (0.20 + 0.80 * sh) * 0.90
+    } else {
+        std.f64.max(ndl_raw, 0.0) * sh
+    }
+
+    // Subtle per-texel bump shading (makes rivets, plank seams, and recessed borders pop).
+    let bump_fac: f64 = 1.0 + ts.bump * 0.16
+
+    // OKLab hue-shift: nudge lit areas subtly warm, shadowed areas subtly cool/rich.
+    let lit_level: f64 = std.f64.clamp(diff_k * 1.15 - 0.35, -0.85, 0.85)
+    let albedo: LgVec3 = lg_oklab_hue_shift(lg_v3_mul(ts.rgb, bump_fac), lit_level * 0.65)
+
+    let rough: f64 = std.f64.clamp(o.roughness * ts.rough_mul, 0.06, 0.95)
+    let view_d: LgVec3 = m.cam.eye_dir
+    let half_v: LgVec3 = lg_v3_norm(lg_v3_add(m.cam.key_dir, view_d))
+    let ndh: f64 = std.f64.max(lg_v3_dot(n, half_v), 0.0)
+    let shininess: f64 = std.f64.clamp(2.0 / (rough * rough) - 2.0, 4.0, 180.0)
+    let spec_pow: f64 = std.f64.pow(ndh, shininess)
+
+    let total: LgVec3 = lg_v3(0.0, 0.0, 0.0)
+    if o.mat == LG_MAT_METAL {
+        // Metallic response: tinted specular + crisp directional sky-reflection gradient.
+        let refl: LgVec3 = lg_v3_reflect(m.cam.fwd, n)
+        let env_t: f64 = std.f64.clamp(refl.y * 0.5 + 0.5, 0.0, 1.0)
+        let env_col: LgVec3 = lg_v3_lerp(lg_v3(0.14, 0.15, 0.18), lg_v3(0.68, 0.74, 0.84), env_t * env_t)
+        let env_band: f64 = if refl.y > 0.05 && refl.y < 0.35 { 0.22 } else { 0.0 }
+        let diff_part: LgVec3 = lg_v3_had(
+            albedo,
+            lg_v3_add(
+                lg_v3_mul(key_col, diff_k * 0.62),
+                lg_v3_mul(lg_v3_add(amb_col, lg_v3(right_fill, right_fill * 1.05, right_fill * 1.15)), ao * 0.95),
+            ),
+        )
+        let env_part: LgVec3 = lg_v3_mul(lg_v3_had(albedo, lg_v3_add(env_col, lg_v3(env_band, env_band, env_band))), ao * 0.58)
+        let spec_tint: LgVec3 = lg_v3_lerp(albedo, lg_v3(1.0, 0.98, 0.94), 0.35)
+        let spec_part: LgVec3 = lg_v3_mul(lg_v3_had(spec_tint, key_col), spec_pow * sh * (0.48 + (1.0 - rough) * 0.55))
+        let rim_part: LgVec3 = lg_v3_mul(lg_v3_had(spec_tint, rim_col), rim_ndl * rim_ndl * 0.45 * ao)
+        total = lg_v3_add(lg_v3_add(diff_part, env_part), lg_v3_add(spec_part, rim_part))
+    } else {
+        let irr: LgVec3 = lg_v3_add(
+            lg_v3_mul(key_col, diff_k * 0.96),
+            lg_v3_mul(
+                lg_v3_add(
+                    lg_v3_add(amb_col, lg_v3(right_fill, right_fill * 1.04, right_fill * 1.12)),
+                    lg_v3_mul(rim_col, rim_ndl * rim_ndl * 0.30),
+                ),
+                ao,
+            ),
+        )
+        let diff_part: LgVec3 = lg_v3_had(albedo, irr)
+        let spec_k: f64 = (1.0 - rough) * 0.22 * spec_pow * sh
+        let spec_part: LgVec3 = lg_v3_mul(key_col, spec_k)
+        total = lg_v3_add(diff_part, spec_part)
+    }
+
+    // Delicate top-left micro-bevel specular catchlight (the Blender/Blockbench pop!).
+    if bev_amt > 0.02 {
+        let catch_k: f64 = std.f64.max(lg_v3_dot(n, m.cam.key_dir), 0.0)
+        let rim_k: f64 = std.f64.max(lg_v3_dot(n, m.cam.eye_dir), 0.0)
+        let hi: f64 = bev_amt * (catch_k * 0.22 * (0.35 + 0.65 * sh) + rim_k * 0.045) * ao
+        let hi_col: LgVec3 = if o.mat == LG_MAT_METAL {
+            lg_v3_lerp(albedo, lg_v3(1.0, 0.97, 0.92), 0.65)
+        } else {
+            lg_v3(1.0, 0.96, 0.90)
+        }
+        total = lg_v3_add(total, lg_v3_mul(hi_col, hi))
+    }
+
+    // 1-bounce emissive local GI (shadow-checked colored light spill).
+    let ei: u64 = 0u64
+    while ei < m.emitters.len() {
+        let em: LgEmitter = m.emitters[ei]
+        if em.obb_idx != h.idx {
+            let to_e: LgVec3 = lg_v3_sub(em.pos, p_bias)
+            let d2: f64 = lg_v3_dot(to_e, to_e)
+            if d2 > 0.01 && d2 < 240.0 {
+                let dist: f64 = std.f64.sqrt(d2)
+                let dir: LgVec3 = lg_v3_mul(to_e, 1.0 / dist)
+                let nd: f64 = lg_v3_dot(n, dir)
+                if nd > 0.02 {
+                    let att: f64 = 1.0 / (d2 * 0.30 + em.radius * em.radius + 1.1)
+                    if att * nd > 0.004 {
+                        let vis: f64 = lg_trace_shadow(m, p_bias, dir, 0.04, dist - 0.05, h.idx, em.obb_idx)
+                        if vis > 0.01 {
+                            let gi_diff: LgVec3 = lg_v3_mul(lg_v3_had(albedo, em.color), nd * att * vis * 1.45)
+                            total = lg_v3_add(total, gi_diff)
+                            if o.mat == LG_MAT_METAL {
+                                let hv: LgVec3 = lg_v3_norm(lg_v3_add(dir, view_d))
+                                let sp: f64 = std.f64.pow(std.f64.max(lg_v3_dot(n, hv), 0.0), 18.0)
+                                total = lg_v3_add(total, lg_v3_mul(em.color, sp * att * vis * 0.55))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ei += 1u64
+    }
+
+    // Per-texel self-emission (screens, marrow pores, glowing runes, strips).
+    let em_out: LgVec3 = if ts.emit > 0.01 {
+        lg_v3_mul(ts.rgb, ts.emit)
+    } else {
+        lg_v3(0.0, 0.0, 0.0)
+    }
+    total = lg_v3_add(total, em_out)
+
+    (total, em_out, ts.thash, on_bev)
+}
+
+// Evaluates the grounded y=0 shadow-catcher plane.
+priv fn lg_eval_ground_shadow(m: LgModel, ro: LgVec3, rd: LgVec3, samples: u64) -> f64 {
+    if m.shadow_mode == 0u8 || rd.y >= -1e-4 {
+        return 0.0
+    }
+    let tg: f64 = -ro.y / rd.y
+    if tg <= 0.0 { return 0.0 }
+    let gp: LgVec3 = lg_v3(ro.x + rd.x * tg, 0.02, ro.z + rd.z * tg)
+
+    // Directional soft-penumbra shadow toward the top-left key light.
+    let vis: f64 = lg_eval_shadow(m, gp, LG_NO_HIT, 0.072, if samples >= 8u64 { 10u64 } else { samples })
+    let dir_sh: f64 = (1.0 - vis) * 0.48
+
+    // Tight, smooth grounded contact-shadow boost directly beneath the model footprint.
+    let cx: f64 = (m.model_min.x + m.model_max.x) * 0.5
+    let cz: f64 = (m.model_min.z + m.model_max.z) * 0.5
+    let rx: f64 = std.f64.max((m.model_max.x - m.model_min.x) * 0.52, 2.0)
+    let rz: f64 = std.f64.max((m.model_max.z - m.model_min.z) * 0.52, 2.0)
+    let dx: f64 = (gp.x - cx) / rx
+    let dz: f64 = (gp.z - cz) / rz
+    let r2: f64 = dx * dx + dz * dz
+    let contact: f64 = if r2 < 1.35 {
+        let up_d: f64 = lg_trace_ao_dist(m, gp, lg_v3(0.0, 1.0, 0.0), 0.01, 4.5, LG_NO_HIT)
+        if up_d >= 0.0 {
+            let k: f64 = 1.0 - up_d / 4.5
+            k * k * 0.34
+        } else {
+            let f: f64 = 1.0 - r2 / 1.35
+            f * f * 0.08
+        }
+    } else {
+        0.0
+    }
+    std.f64.clamp(dir_sh + contact * (1.0 - dir_sh * 0.5), 0.0, 0.62)
+}
+
+// Traces one orthographic camera ray with up to 4 translucent glass/crystal layers.
+priv fn lg_trace_pixel_ray(
+    m: LgModel,
+    nx: f64,
+    ny: f64,
+    tile_id: u64,
+    sh_samples: u64,
+    ao_samples: u64,
+) -> LgPxSample {
+    let u_w: f64 = m.cam.center_u + (nx - 0.5) * m.cam.span
+    let v_w: f64 = m.cam.center_v + (0.5 - ny) * m.cam.span
+    let base_p: LgVec3 = lg_v3_add(lg_v3_mul(m.cam.right, u_w), lg_v3_mul(m.cam.up, v_w))
+    let ro: LgVec3 = lg_v3_sub(base_p, lg_v3_mul(m.cam.fwd, 60.0))
+    let rd: LgVec3 = m.cam.fwd
+
+    let acc_rgb: LgVec3 = lg_v3(0.0, 0.0, 0.0)
+    let acc_em: LgVec3 = lg_v3(0.0, 0.0, 0.0)
+    let trans: LgVec3 = lg_v3(1.0, 1.0, 1.0)
+    let rem_a: f64 = 1.0
+    let first_id: u32 = LG_NO_HIT
+    let first_face: u8 = 255u8
+    let first_hash: u32 = 0u32
+    let first_bev: bool = false
+
+    let cur_ro: LgVec3 = ro
+    let cur_t: f64 = 0.0
+    let ignore: u32 = LG_NO_HIT
+    let refracted: bool = false
+    let layer: u64 = 0u64
+
+    while layer < 4u64 && rem_a > 0.01 {
+        let hit_opt: Option<LgHit> = if !refracted {
+            lg_trace_primary_tile(m, tile_id, cur_ro, rd, cur_t, ignore)
+        } else {
+            lg_trace_closest_bvh(m, cur_ro, rd, cur_t, ignore)
+        }
+        let .Some(h) = hit_opt else {
+            break
+        }
+        let o: LgObb = m.obbs[h.idx.to_u64()]
+        if o.mat == LG_MAT_GLASS {
+            let (u, v, fw, fh) = lg_face_uv(o, h.face, h.local_p)
+            let ts: LgTexSample = lg_sample_tex(o, h.face, u, v, fw, fh)
+            let (n, bev_amt) = lg_bevel_normal(o, h.face, h.local_p, h.world_n)
+            if first_id == LG_NO_HIT {
+                first_id = h.idx
+                first_face = h.face.to_u8()
+                first_hash = ts.thash
+                first_bev = bev_amt > 0.05
+            }
+            // Schlick Fresnel (IOR ~ 1.5 -> F0 = 0.04).
+            let cos_i: f64 = std.f64.clamp(lg_v3_dot(n, m.cam.eye_dir), 0.0, 1.0)
+            let om: f64 = 1.0 - cos_i
+            let fres: f64 = 0.05 + 0.95 * om * om * om * om * om
+            // Crisp sky/key reflection + diagonal pixel-art glint streak.
+            let half_v: LgVec3 = lg_v3_norm(lg_v3_add(m.cam.key_dir, m.cam.eye_dir))
+            let spec: f64 = std.f64.pow(std.f64.max(lg_v3_dot(n, half_v), 0.0), 64.0) * 0.9
+            let is_glow_glass: bool = ts.emit > 0.25
+            let refl_col: LgVec3 = lg_v3_add(
+                lg_v3_mul(lg_v3(0.72, 0.86, 1.0), (if is_glow_glass { fres * 0.12 } else { fres * 0.24 }) + bev_amt * 0.16),
+                lg_v3_mul(lg_v3(1.0, 0.98, 0.95), spec * 0.55 + ts.glint * 0.48),
+            )
+            // Beer-Lambert exponential absorption across OBB thickness.
+            let thick: f64 = std.f64.clamp(h.t_exit - h.t, 0.05, 10.0)
+            let sigma: f64 = o.opacity * 0.42
+            let abs_r: f64 = std.f64.exp(-(1.0 - ts.rgb.x * 0.90) * sigma * thick)
+            let abs_g: f64 = std.f64.exp(-(1.0 - ts.rgb.y * 0.90) * sigma * thick)
+            let abs_b: f64 = std.f64.exp(-(1.0 - ts.rgb.z * 0.90) * sigma * thick)
+            let layer_a: f64 = std.f64.clamp(
+                fres * 0.22 + ts.glint * 0.42 + o.opacity * (if is_glow_glass { 0.58 } else { 0.18 }) + bev_amt * 0.12,
+                0.04,
+                0.82,
+            )
+            let tint_lit: LgVec3 = lg_v3_mul(ts.rgb, o.opacity * 0.08 + ts.emit * 0.62)
+            let surf: LgVec3 = lg_v3_add(refl_col, tint_lit)
+            acc_rgb = lg_v3_add(acc_rgb, lg_v3_had(trans, surf))
+            if ts.emit > 0.05 {
+                acc_em = lg_v3_add(acc_em, lg_v3_had(trans, lg_v3_mul(ts.rgb, ts.emit * 0.62)))
+            }
+            trans = lg_v3_had(trans, lg_v3(abs_r * (1.0 - fres * 0.22), abs_g * (1.0 - fres * 0.22), abs_b * (1.0 - fres * 0.22)))
+            rem_a *= 1.0 - layer_a
+
+            // Subtle internal refraction shift perpendicular to the ray.
+            let shift: f64 = std.f64.min(thick * 0.06, 0.16)
+            let n_perp: LgVec3 = lg_v3_sub(h.world_n, lg_v3_mul(rd, lg_v3_dot(h.world_n, rd)))
+            cur_ro = lg_v3_sub(cur_ro, lg_v3_mul(n_perp, shift))
+            cur_t = h.t + 0.02
+            ignore = h.idx
+            refracted = true
+            layer += 1u64
+        } else {
+            let (col, em, th, bev) = lg_shade_opaque(m, h, sh_samples, ao_samples)
+            if first_id == LG_NO_HIT {
+                first_id = h.idx
+                first_face = h.face.to_u8()
+                first_hash = th
+                first_bev = bev
+            }
+            acc_rgb = lg_v3_add(acc_rgb, lg_v3_had(trans, col))
+            acc_em = lg_v3_add(acc_em, lg_v3_had(trans, em))
+            rem_a = 0.0
+            break
+        }
+    }
+
+    let model_a: f64 = std.f64.clamp(1.0 - rem_a, 0.0, 1.0)
+    let sh_a: f64 = if rem_a > 0.02
+        && m.shadow_mode != 0u8
+        && nx >= m.sh_min_x && nx <= m.sh_max_x
+        && ny >= m.sh_min_y && ny <= m.sh_max_y
+    {
+        lg_eval_ground_shadow(m, ro, rd, sh_samples) * rem_a
+    } else {
+        0.0
+    }
+
+    LgPxSample {
+        r: acc_rgb.x,
+        g: acc_rgb.y,
+        b: acc_rgb.z,
+        a: model_a,
+        sh: sh_a,
+        er: acc_em.x,
+        eg: acc_em.y,
+        eb: acc_em.z,
+        hit_id: first_id,
+        face_id: first_face,
+        thash: first_hash,
+        on_bevel: first_bev,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Camera setup, auto-fit framing, and model acceleration build
+// ---------------------------------------------------------------------------
+
+priv fn lg_build_camera_basis(yaw_deg: f64, pitch_deg: f64) -> LgCam {
+    let yaw: f64 = yaw_deg * LG_DEG_TO_RAD
+    let pitch: f64 = pitch_deg * LG_DEG_TO_RAD
+    let sy: f64 = std.f64.sin(yaw)
+    let cy: f64 = std.f64.cos(yaw)
+    let sp: f64 = std.f64.sin(pitch)
+    let cp: f64 = std.f64.cos(pitch)
+
+    let eye_dir: LgVec3 = lg_v3_norm(lg_v3(sy * cp, sp, cy * cp))
+    let fwd: LgVec3 = lg_v3_mul(eye_dir, -1.0)
+    let right: LgVec3 = lg_v3_norm(lg_v3(cy, 0.0, -sy))
+    let up: LgVec3 = lg_v3_norm(lg_v3_cross(right, fwd))
+
+    // Single warm top-left key light (consistent with Marrow Design Bible).
+    let h_eye: LgVec3 = lg_v3(sy, 0.0, cy)
+    let key_dir: LgVec3 = lg_v3_norm(lg_v3_add(
+        lg_v3_add(lg_v3_mul(right, -0.50), lg_v3(0.0, 1.24, 0.0)),
+        lg_v3_mul(h_eye, 0.26),
+    ))
+    let (ku, kv) = lg_tangent_frame(key_dir)
+    let rim_dir: LgVec3 = lg_v3_norm(lg_v3_add(
+        lg_v3_add(lg_v3_mul(right, 0.72), lg_v3(0.0, 0.55, 0.0)),
+        lg_v3_mul(h_eye, -0.42),
+    ))
+
+    LgCam {
+        right: right,
+        up: up,
+        fwd: fwd,
+        eye_dir: eye_dir,
+        key_dir: key_dir,
+        key_u: ku,
+        key_v: kv,
+        rim_dir: rim_dir,
+        center_u: 0.0,
+        center_v: 0.0,
+        span: 24.0,
+        yaw_deg: yaw_deg,
+        pitch_deg: pitch_deg,
+    }
+}
+
+priv fn lg_prepare_model(spec: LogoSpec, move obbs: Vec<LgObb>) -> LgModel {
+    // Optional low-profile 3D isometric hex plinth when --backdrop hex is chosen.
+    if spec.backdrop == "hex" {
+        let p_col: u32 = spec.secondary
+        let p_hi: u32 = spec.primary
+        // Shift model up by 2.0 units to sit cleanly atop the plinth.
+        let si: u64 = 0u64
+        while si < obbs.len() {
+            obbs[si].center.y += 2.0
+            lg_obb_update_aabb(mut obbs[si])
+            si += 1u64
+        }
+        // Three overlapping 60-degree-rotated beveled slabs form a crisp regular 3D hexagon!
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let ang: f64 = k.to_f64() * 60.0
+            let slab: LgObb = lg_make_obb(
+                -5.6, 0.0, -9.7, 5.6, 1.5, 9.7,
+                lg_v3(0.0, 0.0, 0.0), 0.0, ang, 0.0,
+                LG_MAT_MATTE, LG_TEX_DEEPSLATE, p_col, p_hi, 900u32 + k.to_u32(),
+            )
+            obbs.push(slab)
+            let top: LgObb = lg_make_obb(
+                -5.1, 1.5, -8.85, 5.1, 2.0, 8.85,
+                lg_v3(0.0, 0.0, 0.0), 0.0, ang, 0.0,
+                LG_MAT_MATTE, LG_TEX_STONE, p_hi, spec.accent, 910u32 + k.to_u32(),
+            )
+            obbs.push(top)
+            k += 1u64
+        }
+    }
+
+    let cam: LgCam = lg_build_camera_basis(spec.yaw_deg, spec.pitch_deg)
+
+    // Optional model roll tilt around the camera view axis (keeping y=0 floor flat).
+    if spec.tilt_deg != 0i32 && obbs.len() > 0u64 {
+        let tmin: LgVec3 = lg_v3(1e9, 1e9, 1e9)
+        let tmax: LgVec3 = lg_v3(-1e9, -1e9, -1e9)
+        let ti: u64 = 0u64
+        while ti < obbs.len() {
+            tmin = lg_v3_min(tmin, obbs[ti].bmin)
+            tmax = lg_v3_max(tmax, obbs[ti].bmax)
+            ti += 1u64
+        }
+        let piv: LgVec3 = lg_v3_mul(lg_v3_add(tmin, tmax), 0.5)
+        let rm: LgMat3 = lg_m3_axis_angle(cam.eye_dir, spec.tilt_deg.to_f64() * LG_DEG_TO_RAD)
+        let rj: u64 = 0u64
+        while rj < obbs.len() {
+            let o: LgObb = obbs[rj]
+            o.center = lg_v3_add(piv, lg_m3_mul_v(rm, lg_v3_sub(o.center, piv)))
+            o.rot = lg_m3_mul(rm, o.rot)
+            o.axis_aligned = false
+            lg_obb_update_aabb(mut o)
+            obbs[rj] = o
+            rj += 1u64
+        }
+    }
+
+    // Ground the model so its lowest solid corner sits at y = 0 (unless empty).
+    let mmin: LgVec3 = lg_v3(1e9, 1e9, 1e9)
+    let mmax: LgVec3 = lg_v3(-1e9, -1e9, -1e9)
+    let gi: u64 = 0u64
+    while gi < obbs.len() {
+        lg_obb_update_aabb(mut obbs[gi])
+        mmin = lg_v3_min(mmin, obbs[gi].bmin)
+        mmax = lg_v3_max(mmax, obbs[gi].bmax)
+        gi += 1u64
+    }
+    if obbs.len() > 0u64 && std.f64.abs(mmin.y) > 1e-4 {
+        let dy: f64 = -mmin.y
+        let yi: u64 = 0u64
+        while yi < obbs.len() {
+            obbs[yi].center.y += dy
+            obbs[yi].bmin.y += dy
+            obbs[yi].bmax.y += dy
+            yi += 1u64
+        }
+        mmin.y += dy
+        mmax.y += dy
+    }
+
+    let sh_mode: u8 = if spec.shadow == "none" {
+        0u8
+    } else if spec.shadow == "hard" {
+        1u8
+    } else {
+        2u8
+    }
+    let st_mode: u8 = if spec.style == "pixel" {
+        1u8
+    } else if spec.style == "classic" {
+        2u8
+    } else {
+        0u8
+    }
+
+    // Auto-fit projected 2D bounds of the model (plus gentle grounded shadow margin).
+    let u_min: f64 = 1e9
+    let u_max: f64 = -1e9
+    let v_min: f64 = 1e9
+    let v_max: f64 = -1e9
+    let su_min: f64 = 1e9
+    let su_max: f64 = -1e9
+    let sv_min: f64 = 1e9
+    let sv_max: f64 = -1e9
+
+    let bi: u64 = 0u64
+    while bi < obbs.len() {
+        let o: LgObb = obbs[bi]
+        let ci: u64 = 0u64
+        while ci < 8u64 {
+            let p: LgVec3 = lg_obb_corner(o, ci)
+            let pu: f64 = lg_v3_dot(p, cam.right)
+            let pv: f64 = lg_v3_dot(p, cam.up)
+            u_min = std.f64.min(u_min, pu)
+            u_max = std.f64.max(u_max, pu)
+            v_min = std.f64.min(v_min, pv)
+            v_max = std.f64.max(v_max, pv)
+            if sh_mode != 0u8 && o.casts_shadow && cam.key_dir.y > 0.1 {
+                let ts: f64 = std.f64.max(p.y, 0.0) / cam.key_dir.y
+                let sp: LgVec3 = lg_v3(p.x - cam.key_dir.x * ts, 0.0, p.z - cam.key_dir.z * ts)
+                let spu: f64 = lg_v3_dot(sp, cam.right)
+                let spv: f64 = lg_v3_dot(sp, cam.up)
+                su_min = std.f64.min(su_min, spu)
+                su_max = std.f64.max(su_max, spu)
+                sv_min = std.f64.min(sv_min, spv)
+                sv_max = std.f64.max(sv_max, spv)
+            }
+            ci += 1u64
+        }
+        bi += 1u64
+    }
+
+    if obbs.len() == 0u64 {
+        u_min = -8.0
+        u_max = 8.0
+        v_min = -8.0
+        v_max = 8.0
+    }
+
+    // Blend a restrained portion of the cast shadow into the fit so the model stays
+    // optically centered and large (~78-82% of canvas) while never clipping its shadow.
+    let fit_u0: f64 = u_min
+    let fit_u1: f64 = u_max
+    let fit_v0: f64 = v_min
+    let fit_v1: f64 = v_max
+    if sh_mode != 0u8 && su_max > su_min {
+        let mw: f64 = u_max - u_min
+        let mh: f64 = v_max - v_min
+        fit_u0 = std.f64.min(fit_u0, std.f64.max(su_min, u_min - mw * 0.14))
+        let sh_pad: f64 = if spec.backdrop == "gradient" || spec.backdrop == "tile" { 0.18 } else { 0.13 }
+        fit_u1 = std.f64.max(fit_u1, std.f64.min(su_max, u_max + mw * sh_pad))
+        fit_v0 = std.f64.min(fit_v0, std.f64.max(sv_min, v_min - mh * 0.12))
+    }
+    let ext_u: f64 = std.f64.max(fit_u1 - fit_u0, 1.0)
+    let ext_v: f64 = std.f64.max(fit_v1 - fit_v0, 1.0)
+    let fill_base: f64 = if spec.backdrop == "gradient" || spec.backdrop == "tile" { 0.76 } else { 0.83 }
+    let scale_mul: f64 = std.f64.clamp(spec.scale_pct.to_f64() / 100.0, 0.50, 1.35)
+    let span: f64 = std.f64.max(ext_u, ext_v) / (fill_base * scale_mul)
+    // Keep optical center mostly on the model itself (slight shift for shadow balance).
+    cam.center_u = (u_min + u_max) * 0.38 + (fit_u0 + fit_u1) * 0.12
+    cam.center_v = (v_min + v_max) * 0.42 + (fit_v0 + fit_v1) * 0.08
+    cam.span = span
+
+    // Precompute normalized screen-space bounding rect per OBB.
+    let pi: u64 = 0u64
+    while pi < obbs.len() {
+        let o: LgObb = obbs[pi]
+        let x0: f64 = 1e9
+        let x1: f64 = -1e9
+        let y0: f64 = 1e9
+        let y1: f64 = -1e9
+        let ci: u64 = 0u64
+        while ci < 8u64 {
+            let p: LgVec3 = lg_obb_corner(o, ci)
+            let sx: f64 = 0.5 + (lg_v3_dot(p, cam.right) - cam.center_u) / cam.span
+            let sy: f64 = 0.5 - (lg_v3_dot(p, cam.up) - cam.center_v) / cam.span
+            x0 = std.f64.min(x0, sx)
+            x1 = std.f64.max(x1, sx)
+            y0 = std.f64.min(y0, sy)
+            y1 = std.f64.max(y1, sy)
+            ci += 1u64
+        }
+        obbs[pi].smin_x = x0 - 0.015
+        obbs[pi].smax_x = x1 + 0.015
+        obbs[pi].smin_y = y0 - 0.015
+        obbs[pi].smax_y = y1 + 0.015
+        pi += 1u64
+    }
+
+    // Shadow-catcher normalized screen-space bounding rect (with penumbra padding).
+    let sh_x0: f64 = if su_max > su_min { 0.5 + (su_min - cam.center_u) / cam.span - 0.14 } else { 1.0 }
+    let sh_x1: f64 = if su_max > su_min { 0.5 + (su_max - cam.center_u) / cam.span + 0.14 } else { 0.0 }
+    let sh_y0: f64 = if sv_max > sv_min { 0.5 - (sv_max - cam.center_v) / cam.span - 0.14 } else { 1.0 }
+    let sh_y1: f64 = if sv_max > sv_min { 0.5 - (sv_min - cam.center_v) / cam.span + 0.14 } else { 0.0 }
+
+    // Build 16x16 screen-space tile bins (CSR layout).
+    let n_tiles: u64 = LG_TILE_GRID * LG_TILE_GRID
+    let tile_off: Vec<u32> = Vec.with_capacity<u32>(n_tiles + 1u64)
+    let tile_idx: Vec<u32> = Vec.new<u32>()
+    let inv_tg: f64 = 1.0 / LG_TILE_GRID.to_f64()
+    let ty: u64 = 0u64
+    while ty < LG_TILE_GRID {
+        let ty0: f64 = ty.to_f64() * inv_tg
+        let ty1: f64 = (ty + 1u64).to_f64() * inv_tg
+        let tx: u64 = 0u64
+        while tx < LG_TILE_GRID {
+            tile_off.push(tile_idx.len().to_u32())
+            let tx0: f64 = tx.to_f64() * inv_tg
+            let tx1: f64 = (tx + 1u64).to_f64() * inv_tg
+            let oi: u64 = 0u64
+            while oi < obbs.len() {
+                let o: LgObb = obbs[oi]
+                if o.smax_x >= tx0 && o.smin_x <= tx1 && o.smax_y >= ty0 && o.smin_y <= ty1 {
+                    tile_idx.push(oi.to_u32())
+                }
+                oi += 1u64
+            }
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    tile_off.push(tile_idx.len().to_u32())
+
+    // Build flat binary BVH.
+    let bvh_order: Vec<u32> = Vec.with_capacity<u32>(obbs.len())
+    let oi2: u64 = 0u64
+    while oi2 < obbs.len() {
+        bvh_order.push(oi2.to_u32())
+        oi2 += 1u64
+    }
+    let bvh: Vec<LgBvhNode> = Vec.with_capacity<LgBvhNode>(obbs.len() * 2u64 + 1u64)
+    if obbs.len() > 0u64 {
+        let _root: u32 = lg_bvh_build_rec(obbs.view_of(), mut bvh_order, mut bvh, 0u64, obbs.len())
+    }
+
+    // Collect up to LG_MAX_EMITTERS emissive OBBs for 1-bounce local GI.
+    let emitters: Vec<LgEmitter> = Vec.new<LgEmitter>()
+    let ei: u64 = 0u64
+    while ei < obbs.len() && emitters.len() < LG_MAX_EMITTERS {
+        let o: LgObb = obbs[ei]
+        if o.emissive >= 0.9 {
+            let vol_r: f64 = std.f64.cbrt(std.f64.max(o.half.x * o.half.y * o.half.z * 8.0, 0.05)) * 0.5
+            let power: f64 = std.f64.clamp(o.emissive * (0.65 + vol_r * 0.85), 0.4, 8.5)
+            let ec: LgVec3 = if o.face_tex[LG_FACE_PZ] == LG_TEX_SCREEN_GRID || o.face_tex[LG_FACE_PZ] == LG_TEX_STRIP {
+                o.col2_lin
+            } else {
+                lg_v3_lerp(o.col_lin, o.col2_lin, 0.35)
+            }
+            emitters.push(LgEmitter {
+                pos: o.center,
+                color: lg_v3_mul(ec, power),
+                radius: std.f64.max(vol_r, 0.5),
+                obb_idx: ei.to_u32(),
+            })
+        }
+        ei += 1u64
+    }
+
+    // Deterministic Vogel-disk samples for soft shadows.
+    let vx: [f64; 10] = [0.0; 10]
+    let vy: [f64; 10] = [0.0; 10]
+    let vi: u64 = 0u64
+    while vi < 10u64 {
+        let r: f64 = std.f64.sqrt((vi.to_f64() + 0.5) / 10.0)
+        let theta: f64 = vi.to_f64() * LG_GOLDEN_ANGLE
+        vx[vi] = r * std.f64.cos(theta)
+        vy[vi] = r * std.f64.sin(theta)
+        vi += 1u64
+    }
+
+    // Deterministic cosine-weighted Fibonacci-hemisphere samples for AO.
+    let ao_dirs: [LgVec3; 12] = [lg_v3(0.0, 0.0, 1.0); 12]
+    let ai: u64 = 0u64
+    while ai < 12u64 {
+        let u: f64 = (ai.to_f64() + 0.5) / 12.0
+        let r: f64 = std.f64.sqrt(u)
+        let z: f64 = std.f64.sqrt(std.f64.max(1.0 - u, 0.0))
+        let phi: f64 = ai.to_f64() * LG_GOLDEN_ANGLE
+        ao_dirs[ai] = lg_v3(r * std.f64.cos(phi), r * std.f64.sin(phi), std.f64.max(z, 0.08))
+        ai += 1u64
+    }
+
+    LgModel {
+        obbs: move obbs,
+        emitters: move emitters,
+        bvh: move bvh,
+        bvh_order: move bvh_order,
+        tile_off: move tile_off,
+        tile_idx: move tile_idx,
+        cam: cam,
+        shadow_mode: sh_mode,
+        style_mode: st_mode,
+        ao_strength: std.f64.clamp(spec.ao.to_f64() / 100.0, 0.0, 1.0),
+        bloom_strength: std.f64.clamp(spec.bloom.to_f64() / 100.0, 0.0, 1.0),
+        sh_min_x: sh_x0,
+        sh_min_y: sh_y0,
+        sh_max_x: sh_x1,
+        sh_max_y: sh_y1,
+        model_min: mmin,
+        model_max: mmax,
+        vogel_x: vx,
+        vogel_y: vy,
+        ao_dirs: ao_dirs,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backdrop evaluation (none, gradient, tile, hex) + subtle optional pattern
+// ---------------------------------------------------------------------------
+
+priv fn lg_pattern_mask(pat: str, x: u64, y: u64, dim: u64) -> f64 {
+    if pat == "none" { return 0.0 }
+    let step: u64 = std.f64.max(4.0, std.f64.round(dim.to_f64() / 16.0)).to_u64()
+    if pat == "grid" {
+        if (x % step == 0u64) || (y % step == 0u64) { 1.0 } else { 0.0 }
+    } else if pat == "stripes" {
+        if ((x + y) / step) % 2u64 == 0u64 { 0.65 } else { 0.0 }
+    } else if pat == "dots" {
+        let mx: u64 = x % step
+        let my: u64 = y % step
+        if mx <= 1u64 && my <= 1u64 { 1.0 } else { 0.0 }
+    } else if pat == "scanlines" {
+        let s2: u64 = if step >= 4u64 { step / 2u64 } else { 2u64 }
+        if (y % s2) == 0u64 { 0.7 } else { 0.0 }
+    } else if pat == "chevron" {
+        let fx: i64 = (x % (step * 2u64)).to_i64() - step.to_i64()
+        let ax: u64 = (if fx < 0i64 { -fx } else { fx }).to_u64()
+        if ((y + ax) % step) <= 1u64 { 0.75 } else { 0.0 }
+    } else if pat == "radial" {
+        let nx: f64 = (x.to_f64() + 0.5) / dim.to_f64() - 0.5
+        let ny: f64 = (y.to_f64() + 0.5) / dim.to_f64() - 0.5
+        let ang: f64 = std.f64.atan2(ny, nx)
+        if std.f64.sin(ang * 8.0) > 0.0 { 0.55 } else { 0.0 }
+    } else if pat == "hex" {
+        let row: u64 = y / step
+        let ox: u64 = if (row % 2u64) == 1u64 { step / 2u64 } else { 0u64 }
+        if ((x + ox) % step == 0u64) || (y % step == 0u64) { 0.75 } else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
+priv fn lg_eval_backdrop_lin(spec: LogoSpec, x: u64, y: u64, dim: u64, g0: LgVec3, g1: LgVec3) -> (LgVec3, f64) {
+    let bw: u64 = if dim >= 64u64 { 2u64 } else { 1u64 }
+    let nx: f64 = (x.to_f64() + 0.5) / dim.to_f64()
+    let ny: f64 = (y.to_f64() + 0.5) / dim.to_f64()
+
+    if spec.backdrop == "gradient" {
+        // Modrinth-inspired rich 2-stop OKLab diagonal gradient with 0px Marrow corners
+        // and a crisp 2px top-left/bottom-right pixel bevel.
+        let t_diag: f64 = std.f64.clamp(nx * 0.45 + ny * 0.65 - 0.05, 0.0, 1.0)
+        let c: LgVec3 = lg_oklab_mix_lin(g0, g1, t_diag)
+        // Subtle top-left radial studio lift.
+        let dx: f64 = nx - 0.30
+        let dy: f64 = ny - 0.25
+        let lift: f64 = std.f64.clamp(1.0 - (dx * dx + dy * dy) * 1.15, 0.0, 1.0)
+        c = lg_v3_mul(c, 0.94 + lift * 0.20)
+        let pm: f64 = lg_pattern_mask(spec.pattern, x, y, dim)
+        if pm > 0.0 {
+            c = lg_v3_lerp(c, lg_v3(1.0, 1.0, 1.0), pm * 0.045)
+        }
+        // Subtle 2px Marrow pixel bevel (single top-left light source).
+        if x < bw || y < bw {
+            c = lg_v3_lerp(c, lg_v3(1.0, 1.0, 1.0), 0.22)
+        } else if x + bw >= dim || y + bw >= dim {
+            c = lg_v3_mul(c, 0.56)
+        }
+        return (c, 1.0)
+    }
+
+    if spec.backdrop == "tile" {
+        // Marrow Design Bible neutral deepslate raised panel (#222222, #3e3e3e hi, #121212 lo, #060606 outline).
+        let outline: u64 = if dim >= 96u64 { 2u64 } else { 1u64 }
+        if x < outline || y < outline || x + outline >= dim || y + outline >= dim {
+            return (lg_rgb_u32_to_lin(0x060606u32), 1.0)
+        }
+        if x < outline + bw || y < outline + bw {
+            return (lg_rgb_u32_to_lin(0x3E3E3Eu32), 1.0)
+        }
+        if x + outline + bw >= dim || y + outline + bw >= dim {
+            return (lg_rgb_u32_to_lin(0x121212u32), 1.0)
+        }
+        let grain: bool = ((x / 2u64) + (y / 2u64)) % 2u64 == 0u64
+        let base: LgVec3 = lg_rgb_u32_to_lin(if grain { 0x242424u32 } else { 0x202020u32 })
+        let pm: f64 = lg_pattern_mask(spec.pattern, x, y, dim)
+        let c: LgVec3 = if pm > 0.0 { lg_v3_lerp(base, lg_v3(1.0, 1.0, 1.0), pm * 0.025) } else { base }
+        return (c, 1.0)
+    }
+
+    // `none` or `hex`: use explicit `--bg` (transparent by default).
+    let ba: u32 = spec.bg & 0xFFu32
+    if ba == 0u32 {
+        (lg_v3(0.0, 0.0, 0.0), 0.0)
+    } else {
+        (lg_rgb_u32_to_lin(spec.bg >> 8u32), ba.to_f64() / 255.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Separable linear-space Gaussian bloom (fast 2-pass blur on half-res buffer)
+// ---------------------------------------------------------------------------
+
+priv fn lg_blur_1d(src: [f64], w: u64, h: u64, radius: i64, horiz: bool) -> Vec<f64> {
+    let n: u64 = w * h * 3u64
+    let dst: Vec<f64> = Vec.with_capacity<f64>(n)
+    let zi: u64 = 0u64
+    while zi < n {
+        dst.push(0.0)
+        zi += 1u64
+    }
+    let sigma: f64 = std.f64.max(radius.to_f64() * 0.48, 0.8)
+    let inv_2s2: f64 = 1.0 / (2.0 * sigma * sigma)
+    let wi: i64 = w.to_i64()
+    let hi: i64 = h.to_i64()
+    let y: i64 = 0i64
+    while y < hi {
+        let x: i64 = 0i64
+        while x < wi {
+            let sr: f64 = 0.0
+            let sg: f64 = 0.0
+            let sb: f64 = 0.0
+            let sw: f64 = 0.0
+            let k: i64 = -radius
+            while k <= radius {
+                let sx: i64 = if horiz { x + k } else { x }
+                let sy: i64 = if horiz { y } else { y + k }
+                let wt: f64 = std.f64.exp(-(k.to_f64() * k.to_f64()) * inv_2s2)
+                if sx >= 0i64 && sx < wi && sy >= 0i64 && sy < hi {
+                    let idx: u64 = (sy.to_u64() * w + sx.to_u64()) * 3u64
+                    sr += src[idx] * wt
+                    sg += src[idx + 1u64] * wt
+                    sb += src[idx + 2u64] * wt
+                }
+                sw += wt
+                k += 1i64
+            }
+            let oi: u64 = (y.to_u64() * w + x.to_u64()) * 3u64
+            let inv_w: f64 = if sw > 1e-9 { 1.0 / sw } else { 0.0 }
+            dst[oi] = sr * inv_w
+            dst[oi + 1u64] = sg * inv_w
+            dst[oi + 2u64] = sb * inv_w
+            x += 1i64
+        }
+        y += 1i64
+    }
+    dst
+}
+
+priv fn lg_compute_bloom(em_buf: [f64], dim: u64, strength: f64) -> (Vec<f64>, u64) {
+    if strength <= 0.001 || dim < 16u64 {
+        return (Vec.new<f64>(), 0u64)
+    }
+    let bw: u64 = if dim >= 64u64 { dim / 2u64 } else { dim }
+    let half: Vec<f64> = Vec.with_capacity<f64>(bw * bw * 3u64)
+    let any_em: bool = false
+    let y: u64 = 0u64
+    while y < bw {
+        let x: u64 = 0u64
+        while x < bw {
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            if bw == dim {
+                let i: u64 = (y * dim + x) * 3u64
+                r = em_buf[i]
+                g = em_buf[i + 1u64]
+                b = em_buf[i + 2u64]
+            } else {
+                let sx: u64 = x * 2u64
+                let sy: u64 = y * 2u64
+                let i0: u64 = (sy * dim + sx) * 3u64
+                let i1: u64 = (sy * dim + sx + 1u64) * 3u64
+                let i2: u64 = ((sy + 1u64) * dim + sx) * 3u64
+                let i3: u64 = ((sy + 1u64) * dim + sx + 1u64) * 3u64
+                r = (em_buf[i0] + em_buf[i1] + em_buf[i2] + em_buf[i3]) * 0.25
+                g = (em_buf[i0 + 1u64] + em_buf[i1 + 1u64] + em_buf[i2 + 1u64] + em_buf[i3 + 1u64]) * 0.25
+                b = (em_buf[i0 + 2u64] + em_buf[i1 + 2u64] + em_buf[i2 + 2u64] + em_buf[i3 + 2u64]) * 0.25
+            }
+            let pk: f64 = std.f64.max(r, std.f64.max(g, b))
+            if pk > 0.35 {
+                let k: f64 = std.f64.min((pk - 0.35) / pk, 1.0) * std.f64.min(pk, 4.0) / pk
+                half.push(r * k)
+                half.push(g * k)
+                half.push(b * k)
+                any_em = true
+            } else {
+                half.push(0.0)
+                half.push(0.0)
+                half.push(0.0)
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    if !any_em {
+        return (Vec.new<f64>(), 0u64)
+    }
+    let rad: i64 = std.f64.clamp(std.f64.round(bw.to_f64() * 0.055), 2.0, 10.0).to_i64()
+    let tmp: Vec<f64> = lg_blur_1d(half.view_of(), bw, bw, rad, true)
+    let out: Vec<f64> = lg_blur_1d(tmp.view_of(), bw, bw, rad, false)
+    (out, bw)
+}
+
+priv fn lg_sample_bloom(buf: [f64], bw: u64, nx: f64, ny: f64) -> LgVec3 {
+    if bw == 0u64 { return lg_v3(0.0, 0.0, 0.0) }
+    let fx: f64 = std.f64.clamp(nx * bw.to_f64() - 0.5, 0.0, (bw - 1u64).to_f64())
+    let fy: f64 = std.f64.clamp(ny * bw.to_f64() - 0.5, 0.0, (bw - 1u64).to_f64())
+    let x0: u64 = std.f64.floor(fx).to_u64()
+    let y0: u64 = std.f64.floor(fy).to_u64()
+    let x1: u64 = if x0 + 1u64 < bw { x0 + 1u64 } else { x0 }
+    let y1: u64 = if y0 + 1u64 < bw { y0 + 1u64 } else { y0 }
+    let tx: f64 = fx - x0.to_f64()
+    let ty: f64 = fy - y0.to_f64()
+    let i00: u64 = (y0 * bw + x0) * 3u64
+    let i10: u64 = (y0 * bw + x1) * 3u64
+    let i01: u64 = (y1 * bw + x0) * 3u64
+    let i11: u64 = (y1 * bw + x1) * 3u64
+    let r0: f64 = buf[i00] + (buf[i10] - buf[i00]) * tx
+    let g0: f64 = buf[i00 + 1u64] + (buf[i10 + 1u64] - buf[i00 + 1u64]) * tx
+    let b0: f64 = buf[i00 + 2u64] + (buf[i10 + 2u64] - buf[i00 + 2u64]) * tx
+    let r1: f64 = buf[i01] + (buf[i11] - buf[i01]) * tx
+    let g1: f64 = buf[i01 + 1u64] + (buf[i11 + 1u64] - buf[i01 + 1u64]) * tx
+    let b1: f64 = buf[i01 + 2u64] + (buf[i11 + 2u64] - buf[i01 + 2u64]) * tx
+    lg_v3(r0 + (r1 - r0) * ty, g0 + (g1 - g0) * ty, b0 + (b1 - b0) * ty)
+}
+
+// ---------------------------------------------------------------------------
+// Bayer 4x4 ordered dithering (for `--style pixel`)
+// ---------------------------------------------------------------------------
+
+priv fn lg_bayer4(x: u64, y: u64) -> f64 {
+    let m: [u8; 16] = [
+        0u8, 8u8, 2u8, 10u8,
+        12u8, 4u8, 14u8, 6u8,
+        3u8, 11u8, 1u8, 9u8,
+        15u8, 7u8, 13u8, 5u8,
+    ]
+    let idx: u64 = (y & 3u64) * 4u64 + (x & 3u64)
+    (m[idx].to_f64() + 0.5) / 16.0 - 0.5
+}
+
+priv fn lg_quantize_srgb_dither(srgb: f64, d: f64, levels: f64) -> u8 {
+    let q: f64 = std.f64.floor(std.f64.clamp(srgb + d / levels, 0.0, 1.0) * (levels - 1.0) + 0.5) / (levels - 1.0)
+    std.f64.clamp(q * 255.0 + 0.5, 0.0, 255.0).to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// Main RGBA8 renderer (adaptive supersampling + bloom + outline + compositing)
+// ---------------------------------------------------------------------------
+
+priv fn lg_render_model_rgba(spec: LogoSpec, m: LgModel, out_size: u32) -> Vec<u8> {
+    let is_pixel: bool = m.style_mode == 1u8
+    let dim: u64 = if is_pixel {
+        if out_size > 64u32 { 64u64 } else { out_size.to_u64() }
+    } else {
+        out_size.to_u64()
+    }
+    let n_px: u64 = dim * dim
+    let inv_dim: f64 = 1.0 / dim.to_f64()
+
+    let sh_n: u64 = if dim <= 32u64 { 4u64 } else { 8u64 }
+    let ao_n: u64 = if dim <= 32u64 { 6u64 } else { 10u64 }
+
+    // Pass A: 1 center sample per pixel.
+    let samples: Vec<LgPxSample> = Vec.with_capacity<LgPxSample>(n_px)
+    let y: u64 = 0u64
+    while y < dim {
+        let ny: f64 = (y.to_f64() + 0.5) * inv_dim
+        let ty: u64 = std.f64.clamp(std.f64.floor(ny * LG_TILE_GRID.to_f64()), 0.0, (LG_TILE_GRID - 1u64).to_f64()).to_u64()
+        let x: u64 = 0u64
+        while x < dim {
+            let nx: f64 = (x.to_f64() + 0.5) * inv_dim
+            let tx: u64 = std.f64.clamp(std.f64.floor(nx * LG_TILE_GRID.to_f64()), 0.0, (LG_TILE_GRID - 1u64).to_f64()).to_u64()
+            let tid: u64 = ty * LG_TILE_GRID + tx
+            samples.push(lg_trace_pixel_ray(m, nx, ny, tid, sh_n, ao_n))
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    // Pass B: Adaptive 8-sample rotated-grid supersampling on silhouette, face,
+    // texel-boundary, bevel, and shadow-edge pixels (skipped in `pixel` mode).
+    let fg_buf: Vec<f64> = Vec.with_capacity<f64>(n_px * 5u64) // r, g, b, a, sh
+    let em_buf: Vec<f64> = Vec.with_capacity<f64>(n_px * 3u64)
+
+    // 8-sample R2 / rotated-grid subpixel offsets in [0, 1).
+    let ox: [f64; 8] = [0.125, 0.625, 0.375, 0.875, 0.250, 0.750, 0.0625, 0.5625]
+    let oy: [f64; 8] = [0.375, 0.125, 0.875, 0.625, 0.1875, 0.8125, 0.6875, 0.4375]
+
+    let py: u64 = 0u64
+    while py < dim {
+        let px: u64 = 0u64
+        while px < dim {
+            let idx: u64 = py * dim + px
+            let c: LgPxSample = samples[idx]
+            let need_aa: bool = false
+            if !is_pixel {
+                if c.on_bevel {
+                    need_aa = true
+                } else {
+                    let cl: f64 = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+                    if px > 0u64 {
+                        let nb: LgPxSample = samples[idx - 1u64]
+                        if nb.hit_id != c.hit_id || nb.face_id != c.face_id || nb.thash != c.thash
+                            || std.f64.abs(nb.a - c.a) > 0.02 || std.f64.abs(nb.sh - c.sh) > 0.03
+                            || std.f64.abs((0.2126 * nb.r + 0.7152 * nb.g + 0.0722 * nb.b) - cl) > 0.04
+                        { need_aa = true }
+                    }
+                    if !need_aa && px + 1u64 < dim {
+                        let nb: LgPxSample = samples[idx + 1u64]
+                        if nb.hit_id != c.hit_id || nb.face_id != c.face_id || nb.thash != c.thash
+                            || std.f64.abs(nb.a - c.a) > 0.02 || std.f64.abs(nb.sh - c.sh) > 0.03
+                            || std.f64.abs((0.2126 * nb.r + 0.7152 * nb.g + 0.0722 * nb.b) - cl) > 0.04
+                        { need_aa = true }
+                    }
+                    if !need_aa && py > 0u64 {
+                        let nb: LgPxSample = samples[idx - dim]
+                        if nb.hit_id != c.hit_id || nb.face_id != c.face_id || nb.thash != c.thash
+                            || std.f64.abs(nb.a - c.a) > 0.02 || std.f64.abs(nb.sh - c.sh) > 0.03
+                            || std.f64.abs((0.2126 * nb.r + 0.7152 * nb.g + 0.0722 * nb.b) - cl) > 0.04
+                        { need_aa = true }
+                    }
+                    if !need_aa && py + 1u64 < dim {
+                        let nb: LgPxSample = samples[idx + dim]
+                        if nb.hit_id != c.hit_id || nb.face_id != c.face_id || nb.thash != c.thash
+                            || std.f64.abs(nb.a - c.a) > 0.02 || std.f64.abs(nb.sh - c.sh) > 0.03
+                            || std.f64.abs((0.2126 * nb.r + 0.7152 * nb.g + 0.0722 * nb.b) - cl) > 0.04
+                        { need_aa = true }
+                    }
+                }
+            }
+
+            if need_aa {
+                let sr: f64 = c.r
+                let sg: f64 = c.g
+                let sb: f64 = c.b
+                let sa: f64 = c.a
+                let ssh: f64 = c.sh
+                let ser: f64 = c.er
+                let seg: f64 = c.eg
+                let seb: f64 = c.eb
+                let sub_n: u64 = if dim <= 32u64 { 4u64 } else { 8u64 }
+                let sub_sh: u64 = if dim <= 32u64 { 2u64 } else { 4u64 }
+                let sub_ao: u64 = if dim <= 32u64 { 3u64 } else { 4u64 }
+                let k: u64 = 0u64
+                while k < sub_n {
+                    let nx: f64 = (px.to_f64() + ox[k]) * inv_dim
+                    let ny: f64 = (py.to_f64() + oy[k]) * inv_dim
+                    let tx: u64 = std.f64.clamp(std.f64.floor(nx * LG_TILE_GRID.to_f64()), 0.0, (LG_TILE_GRID - 1u64).to_f64()).to_u64()
+                    let ty: u64 = std.f64.clamp(std.f64.floor(ny * LG_TILE_GRID.to_f64()), 0.0, (LG_TILE_GRID - 1u64).to_f64()).to_u64()
+                    let sp: LgPxSample = lg_trace_pixel_ray(m, nx, ny, ty * LG_TILE_GRID + tx, sub_sh, sub_ao)
+                    sr += sp.r
+                    sg += sp.g
+                    sb += sp.b
+                    sa += sp.a
+                    ssh += sp.sh
+                    ser += sp.er
+                    seg += sp.eg
+                    seb += sp.eb
+                    k += 1u64
+                }
+                let inv_k: f64 = 1.0 / (sub_n + 1u64).to_f64()
+                fg_buf.push(sr * inv_k)
+                fg_buf.push(sg * inv_k)
+                fg_buf.push(sb * inv_k)
+                fg_buf.push(sa * inv_k)
+                fg_buf.push(ssh * inv_k)
+                em_buf.push(ser * inv_k)
+                em_buf.push(seg * inv_k)
+                em_buf.push(seb * inv_k)
+            } else {
+                fg_buf.push(c.r)
+                fg_buf.push(c.g)
+                fg_buf.push(c.b)
+                fg_buf.push(c.a)
+                fg_buf.push(c.sh)
+                em_buf.push(c.er)
+                em_buf.push(c.eg)
+                em_buf.push(c.eb)
+            }
+            px += 1u64
+        }
+        py += 1u64
+    }
+
+    // Optional 1px silhouette outline (`selout`, `dark`, `light`) applied behind the model.
+    let ol_mode: u8 = if spec.outline == "selout" {
+        1u8
+    } else if spec.outline == "dark" {
+        2u8
+    } else if spec.outline == "light" {
+        3u8
+    } else {
+        0u8
+    }
+
+    // Linear-space separable Gaussian HDR bloom.
+    let (bloom_buf, bloom_w) = lg_compute_bloom(em_buf.view_of(), dim, m.bloom_strength)
+    let bloom_k: f64 = m.bloom_strength * 0.48
+
+    let (g0_u32, g1_u32) = lg_palette_gradient(spec.palette)
+    let g0_lin: LgVec3 = lg_rgb_u32_to_lin(g0_u32)
+    let g1_lin: LgVec3 = lg_rgb_u32_to_lin(g1_u32)
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(n_px * 4u64)
+    let cy: u64 = 0u64
+    while cy < dim {
+        let ny: f64 = (cy.to_f64() + 0.5) * inv_dim
+        let cx: u64 = 0u64
+        while cx < dim {
+            let nx: f64 = (cx.to_f64() + 0.5) * inv_dim
+            let p: u64 = cy * dim + cx
+            let fi: u64 = p * 5u64
+            let fr: f64 = fg_buf[fi]
+            let fg: f64 = fg_buf[fi + 1u64]
+            let fb: f64 = fg_buf[fi + 2u64]
+            let fa: f64 = std.f64.clamp(fg_buf[fi + 3u64], 0.0, 1.0)
+            let sh: f64 = std.f64.clamp(fg_buf[fi + 4u64], 0.0, 1.0)
+
+            // Optional 1px outline sampled from 4-neighbors.
+            let ol_a: f64 = 0.0
+            let ol_col: LgVec3 = lg_v3(0.008, 0.008, 0.012)
+            if ol_mode != 0u8 && fa < 0.98 {
+                let max_na: f64 = 0.0
+                let nr: f64 = 0.0
+                let ng: f64 = 0.0
+                let nb: f64 = 0.0
+                let nw: f64 = 0.0
+                if cx > 0u64 {
+                    let ni: u64 = (p - 1u64) * 5u64
+                    let na: f64 = fg_buf[ni + 3u64]
+                    if na > max_na { max_na = na }
+                    nr += fg_buf[ni]
+                    ng += fg_buf[ni + 1u64]
+                    nb += fg_buf[ni + 2u64]
+                    nw += na
+                }
+                if cx + 1u64 < dim {
+                    let ni: u64 = (p + 1u64) * 5u64
+                    let na: f64 = fg_buf[ni + 3u64]
+                    if na > max_na { max_na = na }
+                    nr += fg_buf[ni]
+                    ng += fg_buf[ni + 1u64]
+                    nb += fg_buf[ni + 2u64]
+                    nw += na
+                }
+                if cy > 0u64 {
+                    let ni: u64 = (p - dim) * 5u64
+                    let na: f64 = fg_buf[ni + 3u64]
+                    if na > max_na { max_na = na }
+                    nr += fg_buf[ni]
+                    ng += fg_buf[ni + 1u64]
+                    nb += fg_buf[ni + 2u64]
+                    nw += na
+                }
+                if cy + 1u64 < dim {
+                    let ni: u64 = (p + dim) * 5u64
+                    let na: f64 = fg_buf[ni + 3u64]
+                    if na > max_na { max_na = na }
+                    nr += fg_buf[ni]
+                    ng += fg_buf[ni + 1u64]
+                    nb += fg_buf[ni + 2u64]
+                    nw += na
+                }
+                if max_na > fa + 0.02 {
+                    ol_a = std.f64.clamp((max_na - fa) * 0.92, 0.0, 1.0)
+                    if ol_mode == 1u8 && nw > 1e-4 {
+                        // Selective outline (selout): darkened, cool hue-shifted neighbor color.
+                        let avg: LgVec3 = lg_v3_clamp01(lg_v3(nr / nw, ng / nw, nb / nw))
+                        ol_col = lg_v3_mul(lg_oklab_hue_shift(avg, -0.75), 0.18)
+                    } else if ol_mode == 3u8 {
+                        ol_col = lg_rgb_u32_to_lin(0xF2F2EFu32)
+                    }
+                }
+            }
+
+            let bl: LgVec3 = if bloom_w > 0u64 {
+                lg_v3_mul(lg_sample_bloom(bloom_buf.view_of(), bloom_w, nx, ny), bloom_k)
+            } else {
+                lg_v3(0.0, 0.0, 0.0)
+            }
+
+            let (bg_lin, bg_a) = lg_eval_backdrop_lin(spec, cx, cy, dim, g0_lin, g1_lin)
+
+            let final_lin: LgVec3 = lg_v3(0.0, 0.0, 0.0)
+            let final_a: f64 = 0.0
+
+            if bg_a >= 0.999 {
+                // Opaque backdrop: tint shadow richly in OKLab on gradient tiles!
+                let sh_bg: LgVec3 = if sh > 0.001 {
+                    if spec.backdrop == "gradient" {
+                        let dark_bg: LgVec3 = lg_v3_mul(lg_oklab_hue_shift(bg_lin, -0.55), 0.24)
+                        lg_v3_lerp(bg_lin, dark_bg, std.f64.clamp(sh * 1.15, 0.0, 0.85))
+                    } else {
+                        lg_v3_mul(bg_lin, 1.0 - sh * 0.85)
+                    }
+                } else {
+                    bg_lin
+                }
+                let with_ol: LgVec3 = if ol_a > 0.001 {
+                    lg_v3_lerp(sh_bg, ol_col, ol_a)
+                } else {
+                    sh_bg
+                }
+                // Tone-map the HDR foreground + bloom while keeping backdrop colors exact.
+                let fg_tm_pm: LgVec3 = if fa > 1e-4 {
+                    let fg_st: LgVec3 = lg_v3(fr / fa + bl.x, fg / fa + bl.y, fb / fa + bl.z)
+                    lg_v3_mul(lg_tonemap(fg_st), fa)
+                } else {
+                    lg_v3(0.0, 0.0, 0.0)
+                }
+                let bg_with_bl: LgVec3 = if lg_v3_max_comp(bl) > 1e-5 {
+                    let b_add: LgVec3 = lg_v3_sub(
+                        lg_tonemap(lg_v3_add(with_ol, lg_v3_mul(bl, 0.72))),
+                        lg_tonemap(with_ol),
+                    )
+                    lg_v3_clamp01(lg_v3_add(with_ol, lg_v3(
+                        std.f64.max(b_add.x, 0.0),
+                        std.f64.max(b_add.y, 0.0),
+                        std.f64.max(b_add.z, 0.0),
+                    )))
+                } else {
+                    with_ol
+                }
+                final_lin = lg_v3_add(fg_tm_pm, lg_v3_mul(bg_with_bl, 1.0 - fa))
+                final_a = 1.0
+            } else {
+                // Transparent (or translucent) background: strict linear premultiplied compositing.
+                let pm_rgb: LgVec3 = lg_v3_mul(bg_lin, bg_a)
+                let pm_a: f64 = bg_a
+
+                // Grounded shadow (dark cool-neutral in premultiplied alpha).
+                if sh > 0.001 {
+                    let sh_col: LgVec3 = lg_v3(0.003, 0.003, 0.005)
+                    pm_rgb = lg_v3_add(lg_v3_mul(sh_col, sh), lg_v3_mul(pm_rgb, 1.0 - sh))
+                    pm_a = sh + pm_a * (1.0 - sh)
+                }
+                // Optional 1px outline.
+                if ol_a > 0.001 {
+                    pm_rgb = lg_v3_add(lg_v3_mul(ol_col, ol_a), lg_v3_mul(pm_rgb, 1.0 - ol_a))
+                    pm_a = ol_a + pm_a * (1.0 - ol_a)
+                }
+                // Foreground 3D model (tone-mapped in straight linear, then re-premultiplied).
+                if fa > 1e-4 {
+                    let fg_st: LgVec3 = lg_v3(fr / fa + bl.x, fg / fa + bl.y, fb / fa + bl.z)
+                    let fg_tm: LgVec3 = lg_tonemap(fg_st)
+                    pm_rgb = lg_v3_add(lg_v3_mul(fg_tm, fa), lg_v3_mul(pm_rgb, 1.0 - fa))
+                    pm_a = fa + pm_a * (1.0 - fa)
+                }
+                // Soft luminous bloom outside the model silhouette (zero boxy halo, zero fringe).
+                let bl_pk: f64 = lg_v3_max_comp(bl)
+                if bl_pk > 0.004 && fa < 0.999 {
+                    let out_w: f64 = 1.0 - fa
+                    let ga: f64 = std.f64.clamp((1.0 - std.f64.exp(-bl_pk * 1.15)) * out_w, 0.0, 0.72)
+                    if ga > 0.002 {
+                        let bl_st: LgVec3 = lg_tonemap(lg_v3_mul(bl, 1.0 / std.f64.max(bl_pk, 0.15) * std.f64.min(bl_pk * 2.2, 1.6)))
+                        pm_rgb = lg_v3_add(lg_v3_mul(bl_st, ga), lg_v3_mul(pm_rgb, 1.0 - ga))
+                        pm_a = ga + pm_a * (1.0 - ga)
+                    }
+                }
+                final_a = std.f64.clamp(pm_a, 0.0, 1.0)
+                if final_a > 1e-4 {
+                    final_lin = lg_v3_clamp01(lg_v3_mul(pm_rgb, 1.0 / final_a))
+                }
+            }
+
+            let pure_flat_bg: bool = fa <= 1e-4 && sh <= 0.001 && ol_a <= 0.001 && lg_v3_max_comp(bl) <= 0.004 && spec.backdrop == "none"
+            if is_pixel && !pure_flat_bg {
+                let d: f64 = lg_bayer4(cx, cy)
+                let a_u8: u8 = if final_a < 0.22 {
+                    0u8
+                } else if final_a > 0.72 {
+                    255u8
+                } else if final_a + d * 0.45 > 0.48 {
+                    160u8
+                } else {
+                    0u8
+                }
+                if a_u8 == 0u8 {
+                    out.push(0u8)
+                    out.push(0u8)
+                    out.push(0u8)
+                    out.push(0u8)
+                } else {
+                    out.push(lg_quantize_srgb_dither(lg_lin_to_srgb(final_lin.x), d, 10.0))
+                    out.push(lg_quantize_srgb_dither(lg_lin_to_srgb(final_lin.y), d, 10.0))
+                    out.push(lg_quantize_srgb_dither(lg_lin_to_srgb(final_lin.z), d, 10.0))
+                    out.push(a_u8)
+                }
+            } else {
+                let a_u8: u8 = std.f64.clamp(final_a * 255.0 + 0.5, 0.0, 255.0).to_u8()
+                if a_u8 == 0u8 {
+                    out.push(0u8)
+                    out.push(0u8)
+                    out.push(0u8)
+                    out.push(0u8)
+                } else {
+                    out.push(lg_lin_to_u8(final_lin.x))
+                    out.push(lg_lin_to_u8(final_lin.y))
+                    out.push(lg_lin_to_u8(final_lin.z))
+                    out.push(a_u8)
+                }
+            }
+            cx += 1u64
+        }
+        cy += 1u64
+    }
+
+    // Nearest-neighbor upscale when `--style pixel` renders at 64x64 into a larger canvas.
+    let target: u64 = out_size.to_u64()
+    if dim == target {
+        return out
+    }
+    let up: Vec<u8> = Vec.with_capacity<u8>(target * target * 4u64)
+    let uy: u64 = 0u64
+    while uy < target {
+        let sy: u64 = (uy * dim) / target
+        let ux: u64 = 0u64
+        while ux < target {
+            let sx: u64 = (ux * dim) / target
+            let si: u64 = (sy * dim + sx) * 4u64
+            up.push(out[si])
+            up.push(out[si + 1u64])
+            up.push(out[si + 2u64])
+            up.push(out[si + 3u64])
+            ux += 1u64
+        }
+        uy += 1u64
+    }
+    up
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic depth-sorted 3D projected SVG emitter
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct LgSvgQuad {
+    pub depth: f64,
+    pub x0: f64, pub y0: f64,
+    pub x1: f64, pub y1: f64,
+    pub x2: f64, pub y2: f64,
+    pub x3: f64, pub y3: f64,
+    pub rgb: u32,
+    pub alpha_pct: u32, // 0..100
+}
+
+priv fn lg_svg_push_f1(mut b: std.bytes.Bytes, v: f64) {
+    let neg: bool = v < 0.0
+    let av: f64 = if neg { -v } else { v }
+    let tenths: u64 = std.f64.round(av * 10.0).to_u64()
+    if neg && tenths > 0u64 {
+        b.push_byte('-')
+    }
+    b.push_u64(tenths / 10u64)
+    let frac: u64 = tenths % 10u64
+    if frac != 0u64 {
+        b.push_byte('.')
+        b.push_u64(frac)
+    }
+}
+
+priv fn lg_proj_256(cam: LgCam, p: LgVec3) -> (f64, f64, f64) {
+    let sx: f64 = (0.5 + (lg_v3_dot(p, cam.right) - cam.center_u) / cam.span) * 256.0
+    let sy: f64 = (0.5 - (lg_v3_dot(p, cam.up) - cam.center_v) / cam.span) * 256.0
+    let d: f64 = lg_v3_dot(p, cam.fwd) // larger = farther from camera
+    (sx, sy, d)
+}
+
+priv fn lg_face_local_pt(o: LgObb, face: u64, u_n: f64, v_n: f64) -> LgVec3 {
+    let hx: f64 = o.half.x
+    let hy: f64 = o.half.y
+    let hz: f64 = o.half.z
+    let u: f64 = u_n * 2.0 - 1.0
+    let v: f64 = v_n * 2.0 - 1.0
+    if face == LG_FACE_PZ { lg_v3(u * hx, -v * hy, hz) }
+    else if face == LG_FACE_NZ { lg_v3(-u * hx, -v * hy, -hz) }
+    else if face == LG_FACE_PX { lg_v3(hx, -v * hy, -u * hz) }
+    else if face == LG_FACE_NX { lg_v3(-hx, -v * hy, u * hz) }
+    else if face == LG_FACE_PY { lg_v3(u * hx, hy, v * hz) }
+    else { lg_v3(u * hx, -hy, -v * hz) }
+}
+
+priv fn lg_emit_model_svg_body(mut b: std.bytes.Bytes, spec: LogoSpec, m: LgModel, id_prefix: str) {
+    // Backdrop
+    if spec.backdrop == "gradient" {
+        let (g0, g1) = lg_palette_gradient(spec.palette)
+        b.push_str("<defs><linearGradient id=\"")
+        b.push_str(id_prefix)
+        b.push_str("bg\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0%\" stop-color=\"")
+        b.push_str(logo_format_rgb(g0))
+        b.push_str("\"/><stop offset=\"100%\" stop-color=\"")
+        b.push_str(logo_format_rgb(g1))
+        b.push_str("\"/></linearGradient></defs><rect width=\"256\" height=\"256\" fill=\"url(#")
+        b.push_str(id_prefix)
+        b.push_str("bg)\"/>")
+        b.push_str("<path d=\"M0 0H256V2H2V256H0Z\" fill=\"#ffffff\" fill-opacity=\"0.25\"/>")
+        b.push_str("<path d=\"M256 0V256H0V254H254V0Z\" fill=\"#000000\" fill-opacity=\"0.35\"/>")
+    } else if spec.backdrop == "tile" {
+        b.push_str("<rect width=\"256\" height=\"256\" fill=\"#060606\"/>")
+        b.push_str("<rect x=\"2\" y=\"2\" width=\"252\" height=\"252\" fill=\"#222222\"/>")
+        b.push_str("<path d=\"M2 2H254V4H4V254H2Z\" fill=\"#3e3e3e\"/>")
+        b.push_str("<path d=\"M254 2V254H2V252H252V2Z\" fill=\"#121212\"/>")
+    } else if (spec.bg & 0xFFu32) != 0u32 {
+        b.push_str("<rect width=\"256\" height=\"256\" fill=\"")
+        b.push_str(logo_format_rgb(spec.bg >> 8u32))
+        b.push_str("\"")
+        let ba: u32 = spec.bg & 0xFFu32
+        if ba < 255u32 {
+            b.push_str(" fill-opacity=\"")
+            lg_svg_push_f1(mut b, ba.to_f64() / 255.0)
+            b.push_str("\"")
+        }
+        b.push_str("/>")
+    }
+
+    // Grounded directional shadow ellipse/polygon approximation.
+    if m.shadow_mode != 0u8 && m.obbs.len() > 0u64 {
+        let cx: f64 = (m.model_min.x + m.model_max.x) * 0.5
+        let cz: f64 = (m.model_min.z + m.model_max.z) * 0.5
+        let hy: f64 = (m.model_max.y - m.model_min.y) * 0.25
+        let sp: LgVec3 = lg_v3(cx - m.cam.key_dir.x * hy, 0.0, cz - m.cam.key_dir.z * hy)
+        let (sx, sy, _sd) = lg_proj_256(m.cam, sp)
+        let rx: f64 = std.f64.clamp(((m.model_max.x - m.model_min.x) + (m.model_max.z - m.model_min.z)) * 0.36 / m.cam.span * 256.0, 16.0, 110.0)
+        let ry: f64 = rx * 0.44
+        b.push_str("<ellipse cx=\"")
+        lg_svg_push_f1(mut b, sx)
+        b.push_str("\" cy=\"")
+        lg_svg_push_f1(mut b, sy)
+        b.push_str("\" rx=\"")
+        lg_svg_push_f1(mut b, rx)
+        b.push_str("\" ry=\"")
+        lg_svg_push_f1(mut b, ry)
+        b.push_str("\" fill=\"#040406\" fill-opacity=\"0.34\"/>")
+    }
+
+    // Collect visible front-facing OBB faces, subdivided into crisp pixel-art sub-quads for detailed faces.
+    let quads: Vec<LgSvgQuad> = Vec.with_capacity<LgSvgQuad>(m.obbs.len() * 12u64)
+    let oi: u64 = 0u64
+    while oi < m.obbs.len() {
+        let o: LgObb = m.obbs[oi]
+        let f: u64 = 0u64
+        while f < 6u64 {
+            let wn: LgVec3 = lg_obb_face_normal(o, f)
+            if lg_v3_dot(wn, m.cam.eye_dir) > 0.005 {
+                let tex: u8 = o.face_tex[f]
+                let (_u0, _v0, fw, fh) = lg_face_uv(o, f, lg_v3(0.0, 0.0, 0.0))
+                let rich: bool = tex == LG_TEX_PAGE_CRAFT || tex == LG_TEX_PAGE_RECIPE
+                    || tex == LG_TEX_SCREEN_GRID || tex == LG_TEX_MARROW
+                    || tex == LG_TEX_RUNE || tex == LG_TEX_FURNACE_FRONT
+                    || tex == LG_TEX_PORTAL || tex == LG_TEX_CASING
+                let sub_u: u64 = if rich { std.f64.clamp(std.f64.round(fw), 2.0, 8.0).to_u64() } else if fw >= 5.0 { 2u64 } else { 1u64 }
+                let sub_v: u64 = if rich { std.f64.clamp(std.f64.round(fh), 2.0, 8.0).to_u64() } else if fh >= 5.0 { 2u64 } else { 1u64 }
+
+                let ndl: f64 = std.f64.max(lg_v3_dot(wn, m.cam.key_dir), 0.0)
+                let hemi: f64 = std.f64.clamp(wn.y * 0.5 + 0.5, 0.0, 1.0)
+                let light: LgVec3 = lg_v3_add(
+                    lg_v3_mul(lg_v3(1.15, 1.08, 0.98), ndl * 0.92),
+                    lg_v3_lerp(lg_v3(0.20, 0.19, 0.21), lg_v3(0.34, 0.39, 0.48), hemi),
+                )
+                let alpha_pct: u32 = if o.mat == LG_MAT_GLASS { 36u32 } else { 100u32 }
+
+                let sv: u64 = 0u64
+                while sv < sub_v {
+                    let v0: f64 = sv.to_f64() / sub_v.to_f64()
+                    let v1: f64 = (sv + 1u64).to_f64() / sub_v.to_f64()
+                    let su: u64 = 0u64
+                    while su < sub_u {
+                        let u0: f64 = su.to_f64() / sub_u.to_f64()
+                        let u1: f64 = (su + 1u64).to_f64() / sub_u.to_f64()
+                        let lp0: LgVec3 = lg_face_local_pt(o, f, u0, v0)
+                        let lp1: LgVec3 = lg_face_local_pt(o, f, u1, v0)
+                        let lp2: LgVec3 = lg_face_local_pt(o, f, u1, v1)
+                        let lp3: LgVec3 = lg_face_local_pt(o, f, u0, v1)
+                        let wp0: LgVec3 = lg_v3_add(o.center, if o.axis_aligned { lp0 } else { lg_m3_mul_v(o.rot, lp0) })
+                        let wp1: LgVec3 = lg_v3_add(o.center, if o.axis_aligned { lp1 } else { lg_m3_mul_v(o.rot, lp1) })
+                        let wp2: LgVec3 = lg_v3_add(o.center, if o.axis_aligned { lp2 } else { lg_m3_mul_v(o.rot, lp2) })
+                        let wp3: LgVec3 = lg_v3_add(o.center, if o.axis_aligned { lp3 } else { lg_m3_mul_v(o.rot, lp3) })
+                        let (x0, y0, d0) = lg_proj_256(m.cam, wp0)
+                        let (x1, y1, d1) = lg_proj_256(m.cam, wp1)
+                        let (x2, y2, d2) = lg_proj_256(m.cam, wp2)
+                        let (x3, y3, d3) = lg_proj_256(m.cam, wp3)
+                        let ts: LgTexSample = lg_sample_tex(o, f, (u0 + u1) * 0.5 * fw, (v0 + v1) * 0.5 * fh, fw, fh)
+                        let col_lin: LgVec3 = if o.mat == LG_MAT_EMISSIVE {
+                            lg_v3_mul(ts.rgb, std.f64.max(ts.emit, 1.0))
+                        } else {
+                            let base: LgVec3 = lg_v3_had(ts.rgb, light)
+                            if ts.emit > 0.01 { lg_v3_add(base, lg_v3_mul(ts.rgb, ts.emit)) } else { base }
+                        }
+                        let rgb: u32 = lg_lin_to_rgb_u32(lg_tonemap(col_lin))
+                        quads.push(LgSvgQuad {
+                            depth: (d0 + d1 + d2 + d3) * 0.25,
+                            x0: x0, y0: y0,
+                            x1: x1, y1: y1,
+                            x2: x2, y2: y2,
+                            x3: x3, y3: y3,
+                            rgb: rgb,
+                            alpha_pct: alpha_pct,
+                        })
+                        su += 1u64
+                    }
+                    sv += 1u64
+                }
+            }
+            f += 1u64
+        }
+        oi += 1u64
+    }
+
+    // Painter's algorithm sort: farthest (largest depth) first.
+    quads.sort_by { a, c =>
+        if a.depth > c.depth { .Less }
+        else if a.depth < c.depth { .Greater }
+        else { .Equal }
+    }
+
+    let qi: u64 = 0u64
+    while qi < quads.len() {
+        let q: LgSvgQuad = quads[qi]
+        let hex: str = logo_format_rgb(q.rgb)
+        b.push_str("<polygon points=\"")
+        lg_svg_push_f1(mut b, q.x0)
+        b.push_byte(',')
+        lg_svg_push_f1(mut b, q.y0)
+        b.push_byte(' ')
+        lg_svg_push_f1(mut b, q.x1)
+        b.push_byte(',')
+        lg_svg_push_f1(mut b, q.y1)
+        b.push_byte(' ')
+        lg_svg_push_f1(mut b, q.x2)
+        b.push_byte(',')
+        lg_svg_push_f1(mut b, q.y2)
+        b.push_byte(' ')
+        lg_svg_push_f1(mut b, q.x3)
+        b.push_byte(',')
+        lg_svg_push_f1(mut b, q.y3)
+        b.push_str("\" fill=\"")
+        b.push_str(hex)
+        b.push_str("\"")
+        if q.alpha_pct < 100u32 {
+            b.push_str(" fill-opacity=\"0.")
+            b.push_u64(q.alpha_pct.to_u64())
+            b.push_str("\"")
+        } else {
+            // Subtle same-color seam-closing stroke eliminates anti-aliased hairline gaps.
+            b.push_str(" stroke=\"")
+            b.push_str(hex)
+            b.push_str("\" stroke-width=\"0.45\" stroke-linejoin=\"round\"")
+        }
+        b.push_str("/>")
+        qi += 1u64
+    }
+}

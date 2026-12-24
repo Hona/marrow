@@ -1,59 +1,33 @@
 namespace image
 
-// Deterministic, embeddable Marrow mod-logo generator (pure, caps: []).
+// Deterministic, embeddable Marrow 3D isometric mod-logo generator (pure, caps: []).
 //
 // Hashes a seed with 64-bit FNV-1a (via `prim.fnv1a_u64`), draws traits from
 // `prim.SplitMix64` in a fixed order so overriding one trait never shifts the
-// rest, and builds a single 256x256 vector scene rendered to both compact SVG
-// and supersampled (or crisp pixel-grid) RGBA8 / DEFLATE-compressed PNG.
+// rest, and renders handcrafted Blockbench-style 3D OBB models via a pure-Blood
+// orthographic ray tracer (see `logo_render.blood` and `logo_models.blood`) to
+// both DEFLATE-compressed RGBA8 PNG and deterministic depth-sorted 3D SVG.
 //
-// Every badge stays strictly inside the Marrow pointy-top beveled 3D hexagon
-// family, matching `assets/brand/marrow-icon-256.png`.
+// Default output is a freestanding 3D icon on a transparent background with a
+// grounded directional shadow (`backdrop = "none"`). Opt-in backdrops include
+// Modrinth-inspired OKLab `gradient` tiles (0px corners, 2px pixel bevel),
+// Marrow neutral deepslate `tile`, and a low-profile 3D isometric `hex` plinth.
 
-priv const LG_VIEW: f64 = 256.0
-priv const LG_COS30: f64 = 0.8660254037844386
 priv const LG_MIN_SIZE: u32 = 16u32
 priv const LG_MAX_SIZE: u32 = 1024u32
 priv const LG_MIN_TILT: i32 = -30i32
 priv const LG_MAX_TILT: i32 = 30i32
 priv const LG_MAX_DEPTH: u32 = 100u32
-priv const LG_STICKER_RGBA: u32 = 0xFAF8F3FFu32
-
-// Clip region identifiers shared between the SVG emitter and PNG rasterizer.
-priv const LG_CLIP_NONE: u8 = 0u8
-priv const LG_CLIP_INNER: u8 = 1u8
-priv const LG_CLIP_WALL_L: u8 = 2u8
-priv const LG_CLIP_WALL_R: u8 = 3u8
-priv const LG_CLIP_FLOOR: u8 = 4u8
-
-// Symbol primitive layer kinds.
-priv const LG_SYM_BODY: u8 = 0u8
-priv const LG_SYM_INLAY: u8 = 1u8
-priv const LG_SYM_INLAY_DARK: u8 = 2u8
-priv const LG_SYM_DARK: u8 = 3u8
-priv const LG_SYM_HI: u8 = 4u8
-priv const LG_SYM_SHADE: u8 = 5u8
-priv const LG_SYM_FACE: u8 = 6u8
-
-// Symbol primitive geometry kinds.
-priv const LG_GEOM_POLY: u8 = 0u8
-priv const LG_GEOM_CIRCLE: u8 = 1u8
-priv const LG_GEOM_CAPSULE: u8 = 2u8
-
-// Scene draw-op kinds.
-priv const LG_OP_POLY: u8 = 0u8
-priv const LG_OP_CIRCLE: u8 = 1u8
-priv const LG_OP_CAPSULE: u8 = 2u8
-priv const LG_OP_SHADOW_BEGIN: u8 = 3u8
-priv const LG_OP_SHADOW_END: u8 = 4u8
+priv const LG_MIN_SCALE: u32 = 50u32
+priv const LG_MAX_SCALE: u32 = 135u32
 
 /// Optional per-trait overrides passed to `logo_resolve`.
-/// Any `.None` field falls back deterministically to the FNV-1a seed (and, for
-/// `symbol`, to keyword inference from `name` when a known keyword matches).
+/// Any `.None` field falls back deterministically to the FNV-1a seed or clean
+/// default (and, for `symbol`, to keyword inference from `name` when matched).
 pub struct LogoOverrides {
-    /// Optional mod display name or ID used for smart default symbol inference and sheet labels.
+    /// Optional mod display name or ID used for default symbol inference and sheet labels.
     pub name: Option<str>,
-    /// Optional symbol name (see `logo_symbols`).
+    /// Optional 3D model symbol name (see `logo_symbols`).
     pub symbol: Option<str>,
     /// Optional curated palette name (see `logo_palettes`).
     pub palette: Option<str>,
@@ -61,25 +35,43 @@ pub struct LogoOverrides {
     pub primary: Option<u32>,
     /// Optional secondary (deep shadow/frame) color packed as `0x00RRGGBB`.
     pub secondary: Option<u32>,
-    /// Optional accent (lit floor/inlay) color packed as `0x00RRGGBB`.
+    /// Optional accent (emissive/highlight) color packed as `0x00RRGGBB`.
     pub accent: Option<u32>,
-    /// Optional center symbol face color packed as `0x00RRGGBB`.
+    /// Optional main light/symbol material color packed as `0x00RRGGBB`.
     pub symbol_color: Option<u32>,
     /// Optional background color packed as `0xRRGGBBAA` (`0` means transparent).
     pub bg: Option<u32>,
-    /// Optional hexagon plate style (see `logo_plates`).
+    /// Optional backdrop mode: `"none"`, `"gradient"`, `"tile"`, or `"hex"`.
+    pub backdrop: Option<str>,
+    /// Optional legacy plate modifier kept for backward compatibility (default `"none"`).
     pub plate: Option<str>,
-    /// Optional subtle interior pattern (see `logo_patterns`).
+    /// Optional subtle backdrop pattern (see `logo_patterns`).
     pub pattern: Option<str>,
-    /// Optional rendering style: `"crisp"` or `"pixel"` (see `logo_styles`).
+    /// Optional rendering style: `"render"` (`"crisp"` alias), `"pixel"`, or `"classic"`.
     pub style: Option<str>,
-    /// Optional symbol tilt angle in degrees, clamped to `-30..=30`.
+    /// Optional axonometric projection preset: `"mc"`, `"iso"`, or `"dimetric"`.
+    pub projection: Option<str>,
+    /// Optional explicit camera yaw in degrees (`-180..=180`, default `45`).
+    pub yaw_deg: Option<f64>,
+    /// Optional explicit camera pitch in degrees (`5..=85`, default from `projection`).
+    pub pitch_deg: Option<f64>,
+    /// Optional model roll tilt angle in degrees, clamped to `-30..=30`.
     pub tilt_deg: Option<i32>,
-    /// Optional 3D extrusion depth in `0..=100`, clamped safely.
+    /// Optional framing scale percentage, clamped to `50..=135` (default `100`).
+    pub scale_pct: Option<u32>,
+    /// Optional shadow mode: `"soft"`, `"hard"`, or `"none"`.
+    pub shadow: Option<str>,
+    /// Optional ambient occlusion strength in `0..=100` (default `70`).
+    pub ao: Option<u32>,
+    /// Optional linear HDR bloom strength in `0..=100` (default `45`).
+    pub bloom: Option<u32>,
+    /// Optional 1px silhouette outline mode: `"none"`, `"selout"`, `"dark"`, or `"light"`.
+    pub outline: Option<str>,
+    /// Optional legacy 3D depth parameter in `0..=100`, clamped safely.
     pub depth: Option<u32>,
 }
 
-/// Fully resolved, deterministic specification for a single Marrow mod logo.
+/// Fully resolved, deterministic specification for a single Marrow 3D mod logo.
 pub struct LogoSpec {
     /// Seed string hashed with 64-bit FNV-1a.
     pub seed: str,
@@ -87,7 +79,7 @@ pub struct LogoSpec {
     pub name: str,
     /// Exact 64-bit FNV-1a hash of `seed`.
     pub hash: u64,
-    /// Resolved symbol name.
+    /// Resolved 3D model symbol name.
     pub symbol: str,
     /// Resolved base palette name.
     pub palette: str,
@@ -95,28 +87,40 @@ pub struct LogoSpec {
     pub primary: u32,
     /// Resolved secondary (deep shadow/frame) color packed as `0x00RRGGBB`.
     pub secondary: u32,
-    /// Resolved accent (lit floor/inlay) color packed as `0x00RRGGBB`.
+    /// Resolved accent (emissive/highlight) color packed as `0x00RRGGBB`.
     pub accent: u32,
-    /// Resolved center symbol face color packed as `0x00RRGGBB`.
+    /// Resolved main light/symbol material color packed as `0x00RRGGBB`.
     pub symbol_color: u32,
     /// Resolved background color packed as `0xRRGGBBAA` (`0` means transparent).
     pub bg: u32,
-    /// Resolved hexagon plate style.
+    /// Resolved backdrop mode (`"none"`, `"gradient"`, `"tile"`, or `"hex"`).
+    pub backdrop: str,
+    /// Resolved legacy plate modifier (`"none"` by default).
     pub plate: str,
-    /// Resolved interior pattern name.
+    /// Resolved backdrop pattern name.
     pub pattern: str,
-    /// Resolved rendering style (`"crisp"` or `"pixel"`).
+    /// Resolved rendering style (`"render"`, `"pixel"`, or `"classic"`).
     pub style: str,
-    /// Resolved symbol tilt angle in degrees (`-30..=30`).
+    /// Resolved axonometric projection preset (`"mc"`, `"iso"`, or `"dimetric"`).
+    pub projection: str,
+    /// Resolved camera yaw in degrees.
+    pub yaw_deg: f64,
+    /// Resolved camera pitch in degrees.
+    pub pitch_deg: f64,
+    /// Resolved model roll tilt angle in degrees (`-30..=30`).
     pub tilt_deg: i32,
-    /// Resolved 3D extrusion depth (`0..=100`).
+    /// Resolved framing scale percentage (`50..=135`).
+    pub scale_pct: u32,
+    /// Resolved shadow mode (`"soft"`, `"hard"`, or `"none"`).
+    pub shadow: str,
+    /// Resolved ambient occlusion strength (`0..=100`).
+    pub ao: u32,
+    /// Resolved linear HDR bloom strength (`0..=100`).
+    pub bloom: u32,
+    /// Resolved 1px silhouette outline mode (`"none"`, `"selout"`, `"dark"`, or `"light"`).
+    pub outline: str,
+    /// Resolved legacy 3D depth parameter (`0..=100`).
     pub depth: u32,
-}
-
-@derive(Copy)
-priv struct LgPt {
-    pub x: f64,
-    pub y: f64,
 }
 
 @derive(Copy)
@@ -125,53 +129,6 @@ priv struct LgPalette {
     pub secondary: u32,
     pub accent: u32,
     pub symbol_color: u32,
-}
-
-@derive(Copy)
-priv struct LgSymPrim {
-    pub layer: u8,
-    pub geom: u8,
-    pub start: u64,
-    pub count: u64,
-    pub a: f64,
-    pub b: f64,
-    pub c: f64,
-    pub d: f64,
-    pub r: f64,
-}
-
-priv struct LgSymBuf {
-    pub pts: Vec<LgPt>,
-    pub prims: Vec<LgSymPrim>,
-}
-
-@derive(Copy)
-priv struct LgOp {
-    pub kind: u8,
-    pub clip: u8,
-    pub rgba: u32,
-    pub start: u64,
-    pub count: u64,
-    pub a: f64,
-    pub b: f64,
-    pub c: f64,
-    pub d: f64,
-    pub r: f64,
-}
-
-@derive(Copy)
-priv struct LgClipPoly {
-    pub active: bool,
-    pub start: u64,
-    pub count: u64,
-}
-
-priv struct LgScene {
-    pub bg: u32,
-    pub pixel: bool,
-    pub pts: Vec<LgPt>,
-    pub ops: Vec<LgOp>,
-    pub clips: [LgClipPoly; 5],
 }
 
 /// Returns an empty `LogoOverrides` with every field set to `.None`.
@@ -185,10 +142,19 @@ pub fn logo_overrides_none() -> LogoOverrides {
         accent: .None,
         symbol_color: .None,
         bg: .None,
+        backdrop: .None,
         plate: .None,
         pattern: .None,
         style: .None,
+        projection: .None,
+        yaw_deg: .None,
+        pitch_deg: .None,
         tilt_deg: .None,
+        scale_pct: .None,
+        shadow: .None,
+        ao: .None,
+        bloom: .None,
+        outline: .None,
         depth: .None,
     }
 }
@@ -240,7 +206,7 @@ pub fn logo_parse_rgb(s: str) -> Option<u32> {
     .Some(rgba >> 8u32)
 }
 
-/// Parses `"transparent"`, `#rgb`, `#rrggbb`, or `#rrggbbaa` into packed `0xRRGGBBAA`.
+/// Parses `"transparent"`, `"none"`, `#rgb`, `#rrggbb`, or `#rrggbbaa` into packed `0xRRGGBBAA`.
 pub fn logo_parse_bg(s: str) -> Option<u32> {
     let t: str = prim.ascii_to_lower(s.trim())
     if t == "transparent" || t == "none" {
@@ -261,18 +227,20 @@ pub fn logo_clamp_size(size: u32) -> u32 {
     }
 }
 
-/// Returns all supported symbol names in canonical order.
+/// Returns all supported 3D model symbol names in canonical order.
 pub fn logo_symbols() -> Vec<str> {
     [
         "bone",
+        "prism",
+        "turbine",
+        "book",
         "laser",
         "gear",
-        "book",
-        "drop",
-        "prism",
-        "bolt",
         "conduit",
         "grid",
+        "lectern",
+        "drop",
+        "bolt",
         "disk",
         "wave",
         "flame",
@@ -284,6 +252,10 @@ pub fn logo_symbols() -> Vec<str> {
         "chip",
         "portal",
         "leaf",
+        "chest",
+        "furnace",
+        "compass",
+        "anvil",
     ]
 }
 
@@ -294,7 +266,7 @@ pub fn logo_palettes() -> Vec<str> {
         "obsidian-cyan",
         "amber-forge",
         "emerald-ender",
-        "cobalt-grid",
+        "azure-grid",
         "violet-prism",
         "slate-steel",
         "copper-ember",
@@ -303,35 +275,39 @@ pub fn logo_palettes() -> Vec<str> {
     ]
 }
 
-/// Returns all supported hexagon plate style names in canonical order.
+/// Returns all supported backdrop mode names in canonical order.
+pub fn logo_backdrops() -> Vec<str> {
+    ["none", "gradient", "tile", "hex"]
+}
+
+/// Returns all supported legacy plate modifier names in canonical order.
 pub fn logo_plates() -> Vec<str> {
-    [
-        "recessed",
-        "bevel",
-        "double",
-        "facet",
-        "riveted",
-        "flat",
-    ]
+    ["none", "recessed", "bevel", "double", "facet", "riveted", "flat"]
 }
 
-/// Returns all supported interior pattern names in canonical order.
+/// Returns all supported subtle backdrop pattern names in canonical order.
 pub fn logo_patterns() -> Vec<str> {
-    [
-        "none",
-        "grid",
-        "stripes",
-        "dots",
-        "hex",
-        "chevron",
-        "radial",
-        "scanlines",
-    ]
+    ["none", "grid", "stripes", "dots", "hex", "chevron", "radial", "scanlines"]
 }
 
-/// Returns all supported rendering style names in canonical order.
+/// Returns all supported rendering style names in canonical order (`"crisp"` is accepted as an alias for `"render"`).
 pub fn logo_styles() -> Vec<str> {
-    ["crisp", "pixel"]
+    ["render", "pixel", "classic"]
+}
+
+/// Returns all supported axonometric projection preset names in canonical order.
+pub fn logo_projections() -> Vec<str> {
+    ["mc", "iso", "dimetric"]
+}
+
+/// Returns all supported shadow mode names in canonical order.
+pub fn logo_shadows() -> Vec<str> {
+    ["soft", "hard", "none"]
+}
+
+/// Returns all supported 1px silhouette outline mode names in canonical order.
+pub fn logo_outlines() -> Vec<str> {
+    ["none", "selout", "dark", "light"]
 }
 
 priv fn lg_in_list(xs: Vec<str>, name: str) -> bool {
@@ -345,7 +321,7 @@ priv fn lg_in_list(xs: Vec<str>, name: str) -> bool {
     false
 }
 
-/// Returns `true` if `name` is a supported symbol name.
+/// Returns `true` if `name` is a supported 3D model symbol name.
 pub fn logo_is_valid_symbol(name: str) -> bool {
     lg_in_list(logo_symbols(), name)
 }
@@ -355,47 +331,94 @@ pub fn logo_is_valid_palette(name: str) -> bool {
     lg_in_list(logo_palettes(), name)
 }
 
-/// Returns `true` if `name` is a supported hexagon plate style name.
+/// Returns `true` if `name` is a supported backdrop mode name.
+pub fn logo_is_valid_backdrop(name: str) -> bool {
+    lg_in_list(logo_backdrops(), name)
+}
+
+/// Returns `true` if `name` is a supported legacy plate modifier name.
 pub fn logo_is_valid_plate(name: str) -> bool {
     lg_in_list(logo_plates(), name)
 }
 
-/// Returns `true` if `name` is a supported interior pattern name.
+/// Returns `true` if `name` is a supported backdrop pattern name.
 pub fn logo_is_valid_pattern(name: str) -> bool {
     lg_in_list(logo_patterns(), name)
 }
 
-/// Returns `true` if `name` is a supported rendering style name.
+/// Returns `true` if `name` is a supported rendering style name (including `"crisp"` alias).
 pub fn logo_is_valid_style(name: str) -> bool {
-    name == "crisp" || name == "pixel"
+    name == "render" || name == "crisp" || name == "pixel" || name == "classic"
+}
+
+/// Returns `true` if `name` is a supported axonometric projection preset name.
+pub fn logo_is_valid_projection(name: str) -> bool {
+    name == "mc" || name == "iso" || name == "dimetric"
+}
+
+/// Returns `true` if `name` is a supported shadow mode name.
+pub fn logo_is_valid_shadow(name: str) -> bool {
+    name == "soft" || name == "hard" || name == "none"
+}
+
+/// Returns `true` if `name` is a supported outline mode name.
+pub fn logo_is_valid_outline(name: str) -> bool {
+    name == "none" || name == "selout" || name == "dark" || name == "light"
 }
 
 priv fn lg_palette_colors(name: str) -> LgPalette {
     if name == "obsidian-cyan" {
-        LgPalette { primary: 0x134E63u32, secondary: 0x091E29u32, accent: 0x38D6E8u32, symbol_color: 0xD6EEF2u32 }
+        LgPalette { primary: 0x134E63u32, secondary: 0x091E29u32, accent: 0x0EC8E8u32, symbol_color: 0xD8F0F4u32 }
     } else if name == "amber-forge" {
-        LgPalette { primary: 0x8A4B14u32, secondary: 0x331906u32, accent: 0xF5A631u32, symbol_color: 0xF6E3BCu32 }
+        LgPalette { primary: 0x7A3E18u32, secondary: 0x331906u32, accent: 0xE2AA42u32, symbol_color: 0xF7EAD0u32 }
     } else if name == "emerald-ender" {
-        LgPalette { primary: 0x155C43u32, secondary: 0x07241Au32, accent: 0x43D997u32, symbol_color: 0xD7EFE2u32 }
-    } else if name == "cobalt-grid" {
-        LgPalette { primary: 0x1E3F82u32, secondary: 0x0B1736u32, accent: 0x549CFFu32, symbol_color: 0xD8E4F8u32 }
+        LgPalette { primary: 0x0D6E4Eu32, secondary: 0x07241Au32, accent: 0x12C974u32, symbol_color: 0xD7EFE2u32 }
+    } else if name == "azure-grid" {
+        LgPalette { primary: 0x1446B8u32, secondary: 0x0B1A3Bu32, accent: 0x1E7BFFu32, symbol_color: 0xDCE3ECu32 }
     } else if name == "violet-prism" {
-        LgPalette { primary: 0x562378u32, secondary: 0x210B33u32, accent: 0xC46BFFu32, symbol_color: 0xE7D6F7u32 }
+        LgPalette { primary: 0x43287Cu32, secondary: 0x1E0B33u32, accent: 0x9333EAu32, symbol_color: 0xE8DAF8u32 }
     } else if name == "slate-steel" {
-        LgPalette { primary: 0x38414Au32, secondary: 0x161A1Fu32, accent: 0x49C6B8u32, symbol_color: 0xD6DDE2u32 }
+        LgPalette { primary: 0x3A444Eu32, secondary: 0x181C22u32, accent: 0x10D4C2u32, symbol_color: 0xD8E0E6u32 }
     } else if name == "copper-ember" {
-        LgPalette { primary: 0x8C331Cu32, secondary: 0x361007u32, accent: 0xFF7838u32, symbol_color: 0xF5DEC0u32 }
+        LgPalette { primary: 0x92331Bu32, secondary: 0x361007u32, accent: 0xFF2E0Eu32, symbol_color: 0xF5DEC0u32 }
     } else if name == "crimson-laser" {
-        LgPalette { primary: 0x7D1638u32, secondary: 0x2E0614u32, accent: 0xFF4769u32, symbol_color: 0xF4DFD4u32 }
+        LgPalette { primary: 0xC80E38u32, secondary: 0x2E0614u32, accent: 0xF01E42u32, symbol_color: 0xF4DFD4u32 }
     } else if name == "moss-jade" {
-        LgPalette { primary: 0x3E5C22u32, secondary: 0x18260Bu32, accent: 0x9BE053u32, symbol_color: 0xE4EFCBu32 }
+        LgPalette { primary: 0x3E5C22u32, secondary: 0x18260Bu32, accent: 0x8CD94Cu32, symbol_color: 0xE4EFCBu32 }
     } else {
         // "marrow" canonical crimson & warm bone, matched to marrow-icon-256.png.
-        LgPalette { primary: 0x8F1826u32, secondary: 0x3B0812u32, accent: 0xF05A47u32, symbol_color: 0xF6E2B6u32 }
+        LgPalette { primary: 0xA8162Cu32, secondary: 0x3B0812u32, accent: 0xE83B32u32, symbol_color: 0xEED2A0u32 }
     }
 }
 
-/// Infers a fitting default symbol name from a mod name or ID using known
+// Modrinth-inspired rich 2-stop OKLab gradient swatches tuned for strong
+// figure-ground separation behind each palette's 3D model.
+priv fn lg_palette_gradient(name: str) -> (u32, u32) {
+    if name == "obsidian-cyan" {
+        (0x22B4CCu32, 0x0B4B66u32)
+    } else if name == "amber-forge" {
+        (0xFFD452u32, 0xE5871Cu32)
+    } else if name == "emerald-ender" {
+        (0x34C77Cu32, 0x105E40u32)
+    } else if name == "azure-grid" {
+        (0x4D7CFFu32, 0x20359Cu32)
+    } else if name == "violet-prism" {
+        (0x8D52EBu32, 0x3B1B78u32)
+    } else if name == "slate-steel" {
+        (0x5E748Cu32, 0x263342u32)
+    } else if name == "copper-ember" {
+        (0xFF943Du32, 0xB83214u32)
+    } else if name == "crimson-laser" {
+        (0x9E2662u32, 0x360E36u32)
+    } else if name == "moss-jade" {
+        (0x98DC4Eu32, 0x3F8A24u32)
+    } else {
+        // "marrow" rich crimson-coral swatch.
+        (0xD9384Eu32, 0x6B0F1Fu32)
+    }
+}
+
+/// Infers a fitting default 3D symbol name from a mod name or ID using known
 /// Marrow mod names and domain keywords. Returns `.None` when no keyword matches.
 pub fn logo_infer_symbol(name: str) -> Option<str> {
     let lo: str = prim.ascii_to_lower(name.trim())
@@ -405,34 +428,52 @@ pub fn logo_infer_symbol(name: str) -> Option<str> {
     if lo.contains("marrow") || lo.contains("bone") || lo.contains("skull") {
         return .Some("bone")
     }
+    if lo.contains("bloodstream") || lo.contains("shader") || lo.contains("prism") || lo.contains("optic") || lo.contains("lantern") || lo.contains("ray") {
+        return .Some("prism")
+    }
+    if lo.contains("vessel") || lo.contains("turbine") || lo.contains("engine") || lo.contains("perf") || lo.contains("rotor") || lo.contains("speed") || lo.contains("fast") {
+        return .Some("turbine")
+    }
+    if lo.contains("echo") || lo.contains("lectern") || lo.contains("catalog") || lo.contains("codex") || lo.contains("field") || lo.contains("library") || lo.contains("atlas") {
+        return .Some("lectern")
+    }
     if lo.contains("laserio") || lo.contains("laser") || lo.contains("beam") {
         return .Some("laser")
     }
-    if lo.contains("mekanism") || lo.contains("mech") || lo.contains("gear") || lo.contains("machine") || lo.contains("tech") || lo.contains("factory") {
+    if lo.contains("mekanism") || lo.contains("mech") || lo.contains("gear") || lo.contains("cog") || lo.contains("machine") || lo.contains("tech") || lo.contains("factory") {
         return .Some("gear")
     }
     if lo == "jei" || lo.contains("jei") || lo.contains("recipe") || lo.contains("guide") || lo.contains("book") || lo.contains("tome") || lo.contains("wiki") {
         return .Some("book")
     }
-    if lo.contains("bloodstream") || lo.contains("blood") || lo.contains("drop") || lo.contains("fluid") || lo.contains("siphon") {
-        return .Some("drop")
-    }
-    if lo.contains("shader") || lo.contains("prism") || lo.contains("optic") || lo.contains("light") || lo.contains("ray") {
-        return .Some("prism")
-    }
-    if lo.contains("vessel") || lo.contains("perf") || lo.contains("bolt") || lo.contains("fast") || lo.contains("volt") || lo.contains("power") || lo.contains("energy") || lo.contains("speed") {
-        return .Some("bolt")
-    }
     if lo.contains("enderio") || lo.contains("ender") || lo.contains("conduit") || lo.contains("pipe") || lo.contains("cable") {
         return .Some("conduit")
     }
-    if lo.contains("refinedstorage") || lo == "rs" || lo.contains("storage") || lo.contains("grid") || lo.contains("vault") || lo.contains("chest") {
+    if lo.contains("refinedstorage") || lo == "rs" || lo.contains("storage") || lo.contains("grid") || lo.contains("terminal") {
         return .Some("grid")
+    }
+    if lo.contains("chest") || lo.contains("crate") || lo.contains("vault") || lo.contains("loot") {
+        return .Some("chest")
+    }
+    if lo.contains("furnace") || lo.contains("smelt") || lo.contains("kiln") || lo.contains("oven") {
+        return .Some("furnace")
+    }
+    if lo.contains("anvil") || lo.contains("smith") || lo.contains("repair") || lo.contains("hammer") {
+        return .Some("anvil")
+    }
+    if lo.contains("compass") || lo.contains("map") || lo.contains("nav") || lo.contains("waystone") {
+        return .Some("compass")
+    }
+    if lo.contains("blood") || lo.contains("drop") || lo.contains("fluid") || lo.contains("siphon") {
+        return .Some("drop")
+    }
+    if lo.contains("bolt") || lo.contains("volt") || lo.contains("power") || lo.contains("energy") {
+        return .Some("bolt")
     }
     if lo.contains("disk") || lo.contains("drive") || lo.contains("save") || lo.contains("backup") {
         return .Some("disk")
     }
-    if lo.contains("echo") || lo.contains("audio") || lo.contains("sound") || lo.contains("voice") || lo.contains("music") || lo.contains("wave") {
+    if lo.contains("audio") || lo.contains("sound") || lo.contains("voice") || lo.contains("music") || lo.contains("wave") {
         return .Some("wave")
     }
     if lo.contains("ember") || lo.contains("fire") || lo.contains("flame") || lo.contains("forge") || lo.contains("thermo") || lo.contains("heat") {
@@ -469,8 +510,8 @@ pub fn logo_infer_symbol(name: str) -> Option<str> {
 ///
 /// Every seed-derived trait consumes a fixed `SplitMix64` draw in order so
 /// setting or changing any single override never perturbs unrelated traits.
-/// Unknown trait strings in `overrides` are ignored in favor of the resolved
-/// default (callers wanting strict CLI errors should validate with `logo_is_valid_*`).
+/// Unknown trait strings in `overrides` fall back to the resolved default
+/// (callers wanting strict CLI errors should validate with `logo_is_valid_*`).
 pub fn logo_resolve(seed: str, overrides: LogoOverrides) -> LogoSpec {
     let hash: u64 = logo_fnv1a64(seed)
     let rng: prim.SplitMix64 = prim.SplitMix64.new(hash)
@@ -480,13 +521,13 @@ pub fn logo_resolve(seed: str, overrides: LogoOverrides) -> LogoSpec {
     let plates: Vec<str> = logo_plates()
     let patterns: Vec<str> = logo_patterns()
 
-    // Fixed-order draws so overrides remain independent.
+    // Fixed-order draws so overrides remain strictly independent.
     let d_pal: u64 = rng.next_range(palettes.len())
     let d_sym: u64 = rng.next_range(symbols.len())
-    let d_plate: u64 = rng.next_range(plates.len() - 1u64) // exclude flat from random defaults for rich 3D feel
+    let _d_plate: u64 = rng.next_range(plates.len())
     let d_pat: u64 = rng.next_range(patterns.len())
-    let d_tilt: u64 = rng.next_range(21u64) // -10..=10
-    let d_depth: u64 = rng.next_range(36u64) // 50..=85
+    let _d_tilt: u64 = rng.next_range(21u64)
+    let d_depth: u64 = rng.next_range(36u64)
 
     let disp_name: str = match overrides.name {
         .Some(n) => if n.len() > 0u64 { n.clone() } else { seed.clone() },
@@ -530,9 +571,17 @@ pub fn logo_resolve(seed: str, overrides: LogoOverrides) -> LogoSpec {
     let plate_name: str = match overrides.plate {
         .Some(p) => {
             let lo: str = prim.ascii_to_lower(p.trim())
-            if logo_is_valid_plate(lo) { lo } else { plates[d_plate].clone() }
+            if logo_is_valid_plate(lo) { lo } else { "none" }
         },
-        .None => plates[d_plate].clone(),
+        .None => "none",
+    }
+
+    let backdrop_name: str = match overrides.backdrop {
+        .Some(bd) => {
+            let lo: str = prim.ascii_to_lower(bd.trim())
+            if logo_is_valid_backdrop(lo) { lo } else { "none" }
+        },
+        .None => "none",
     }
 
     let pat_name: str = match overrides.pattern {
@@ -540,15 +589,46 @@ pub fn logo_resolve(seed: str, overrides: LogoOverrides) -> LogoSpec {
             let lo: str = prim.ascii_to_lower(p.trim())
             if logo_is_valid_pattern(lo) { lo } else { patterns[d_pat].clone() }
         },
-        .None => patterns[d_pat].clone(),
+        .None => "none",
     }
 
     let style_name: str = match overrides.style {
         .Some(s) => {
             let lo: str = prim.ascii_to_lower(s.trim())
-            if logo_is_valid_style(lo) { lo } else { "crisp" }
+            if lo == "crisp" {
+                "render"
+            } else if logo_is_valid_style(lo) {
+                lo
+            } else {
+                "render"
+            }
         },
-        .None => "crisp",
+        .None => "render",
+    }
+
+    let proj_name: str = match overrides.projection {
+        .Some(pr) => {
+            let lo: str = prim.ascii_to_lower(pr.trim())
+            if logo_is_valid_projection(lo) { lo } else { "mc" }
+        },
+        .None => "mc",
+    }
+
+    let default_pitch: f64 = if proj_name == "iso" {
+        LG_PITCH_ISO
+    } else if proj_name == "dimetric" {
+        LG_PITCH_DIMETRIC
+    } else {
+        LG_PITCH_MC
+    }
+
+    let yaw_deg: f64 = match overrides.yaw_deg {
+        .Some(y) => std.f64.clamp(y, -180.0, 180.0),
+        .None => 45.0,
+    }
+    let pitch_deg: f64 = match overrides.pitch_deg {
+        .Some(p) => std.f64.clamp(p, 5.0, 85.0),
+        .None => default_pitch,
     }
 
     let primary: u32 = match overrides.primary {
@@ -574,7 +654,7 @@ pub fn logo_resolve(seed: str, overrides: LogoOverrides) -> LogoSpec {
 
     let raw_tilt: i32 = match overrides.tilt_deg {
         .Some(t) => t,
-        .None => d_tilt.to_i32() - 10i32,
+        .None => 0i32,
     }
     let tilt_deg: i32 = if raw_tilt < LG_MIN_TILT {
         LG_MIN_TILT
@@ -582,6 +662,46 @@ pub fn logo_resolve(seed: str, overrides: LogoOverrides) -> LogoSpec {
         LG_MAX_TILT
     } else {
         raw_tilt
+    }
+
+    let raw_scale: u32 = match overrides.scale_pct {
+        .Some(sc) => sc,
+        .None => 100u32,
+    }
+    let scale_pct: u32 = if raw_scale < LG_MIN_SCALE {
+        LG_MIN_SCALE
+    } else if raw_scale > LG_MAX_SCALE {
+        LG_MAX_SCALE
+    } else {
+        raw_scale
+    }
+
+    let shadow_name: str = match overrides.shadow {
+        .Some(sh) => {
+            let lo: str = prim.ascii_to_lower(sh.trim())
+            if logo_is_valid_shadow(lo) { lo } else { "soft" }
+        },
+        .None => "soft",
+    }
+
+    let raw_ao: u32 = match overrides.ao {
+        .Some(a) => a,
+        .None => 72u32,
+    }
+    let ao: u32 = if raw_ao > 100u32 { 100u32 } else { raw_ao }
+
+    let raw_bloom: u32 = match overrides.bloom {
+        .Some(bl) => bl,
+        .None => 45u32,
+    }
+    let bloom: u32 = if raw_bloom > 100u32 { 100u32 } else { raw_bloom }
+
+    let outline_name: str = match overrides.outline {
+        .Some(ol) => {
+            let lo: str = prim.ascii_to_lower(ol.trim())
+            if logo_is_valid_outline(lo) { lo } else { "none" }
+        },
+        .None => "none",
     }
 
     let raw_depth: u32 = match overrides.depth {
@@ -601,1851 +721,29 @@ pub fn logo_resolve(seed: str, overrides: LogoOverrides) -> LogoSpec {
         accent: accent,
         symbol_color: symbol_color,
         bg: bg,
+        backdrop: backdrop_name,
         plate: plate_name,
         pattern: pat_name,
         style: style_name,
+        projection: proj_name,
+        yaw_deg: yaw_deg,
+        pitch_deg: pitch_deg,
         tilt_deg: tilt_deg,
+        scale_pct: scale_pct,
+        shadow: shadow_name,
+        ao: ao,
+        bloom: bloom,
+        outline: outline_name,
         depth: depth,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Color helpers (packed 0x00RRGGBB and 0xRRGGBBAA)
-// ---------------------------------------------------------------------------
-
-priv fn lg_rgba(rgb: u32, a: u8) -> u32 {
-    ((rgb & 0x00FF_FFFFu32) << 8u32) | a.to_u32()
-}
-
-priv fn lg_clamp_u8_f64(v: f64) -> u8 {
-    if v <= 0.0 {
-        0u8
-    } else if v >= 255.0 {
-        255u8
-    } else {
-        std.f64.round(v).to_u8()
-    }
-}
-
-priv fn lg_mix_rgb(a: u32, b: u32, t: f64) -> u32 {
-    let k: f64 = std.f64.clamp(t, 0.0, 1.0)
-    let ar: f64 = ((a >> 16u32) & 0xFFu32).to_f64()
-    let ag: f64 = ((a >> 8u32) & 0xFFu32).to_f64()
-    let ab: f64 = (a & 0xFFu32).to_f64()
-    let br: f64 = ((b >> 16u32) & 0xFFu32).to_f64()
-    let bg: f64 = ((b >> 8u32) & 0xFFu32).to_f64()
-    let bb: f64 = (b & 0xFFu32).to_f64()
-    let r: u32 = lg_clamp_u8_f64(ar + (br - ar) * k).to_u32()
-    let g: u32 = lg_clamp_u8_f64(ag + (bg - ag) * k).to_u32()
-    let bl: u32 = lg_clamp_u8_f64(ab + (bb - ab) * k).to_u32()
-    (r << 16u32) | (g << 8u32) | bl
-}
-
-priv fn lg_darken(rgb: u32, t: f64) -> u32 {
-    lg_mix_rgb(rgb, 0x0A0608u32, t)
-}
-
-priv fn lg_lighten(rgb: u32, t: f64) -> u32 {
-    lg_mix_rgb(rgb, 0xFFFDF7u32, t)
-}
-
-// ---------------------------------------------------------------------------
-// Scene builder helpers
-// ---------------------------------------------------------------------------
-
-priv fn lg_pt(x: f64, y: f64) -> LgPt {
-    LgPt { x: x, y: y }
-}
-
-priv fn lg_hex_verts(cx: f64, cy: f64, r: f64) -> [LgPt; 6] {
-    let dx: f64 = r * LG_COS30
-    let dy: f64 = r * 0.5
-    [
-        lg_pt(cx, cy - r),
-        lg_pt(cx + dx, cy - dy),
-        lg_pt(cx + dx, cy + dy),
-        lg_pt(cx, cy + r),
-        lg_pt(cx - dx, cy + dy),
-        lg_pt(cx - dx, cy - dy),
-    ]
-}
-
-priv fn lg_scene_new(bg: u32, pixel: bool) -> LgScene {
-    let empty: LgClipPoly = LgClipPoly { active: false, start: 0u64, count: 0u64 }
-    LgScene {
-        bg: bg,
-        pixel: pixel,
-        pts: Vec.with_capacity<LgPt>(1024u64),
-        ops: Vec.with_capacity<LgOp>(256u64),
-        clips: [empty, empty, empty, empty, empty],
-    }
-}
-
-priv fn lg_set_clip(mut sc: LgScene, id: u8, verts: [LgPt]) {
-    let start: u64 = sc.pts.len()
-    let i: u64 = 0u64
-    while i < verts.len() {
-        sc.pts.push(verts[i])
-        i += 1u64
-    }
-    sc.clips[id.to_u64()] = LgClipPoly { active: true, start: start, count: verts.len() }
-}
-
-priv fn lg_push_poly(mut sc: LgScene, clip: u8, rgba: u32, verts: [LgPt]) {
-    if verts.len() < 3u64 || (rgba & 0xFFu32) == 0u32 {
-        return
-    }
-    let start: u64 = sc.pts.len()
-    let i: u64 = 0u64
-    while i < verts.len() {
-        sc.pts.push(verts[i])
-        i += 1u64
-    }
-    sc.ops.push(LgOp {
-        kind: LG_OP_POLY,
-        clip: clip,
-        rgba: rgba,
-        start: start,
-        count: verts.len(),
-        a: 0.0, b: 0.0, c: 0.0, d: 0.0, r: 0.0,
-    })
-}
-
-priv fn lg_push_circle(mut sc: LgScene, clip: u8, rgba: u32, cx: f64, cy: f64, r: f64) {
-    if r <= 0.0 || (rgba & 0xFFu32) == 0u32 {
-        return
-    }
-    sc.ops.push(LgOp {
-        kind: LG_OP_CIRCLE,
-        clip: clip,
-        rgba: rgba,
-        start: 0u64,
-        count: 0u64,
-        a: cx, b: cy, c: 0.0, d: 0.0, r: r,
-    })
-}
-
-priv fn lg_push_seg(mut sc: LgScene, clip: u8, rgba: u32, x0: f64, y0: f64, x1: f64, y1: f64, half_w: f64) {
-    if half_w <= 0.0 || (rgba & 0xFFu32) == 0u32 {
-        return
-    }
-    sc.ops.push(LgOp {
-        kind: LG_OP_CAPSULE,
-        clip: clip,
-        rgba: rgba,
-        start: 0u64,
-        count: 0u64,
-        a: x0, b: y0, c: x1, d: y1, r: half_w,
-    })
-}
-
-priv fn lg_push_poly_outline(mut sc: LgScene, clip: u8, rgba: u32, verts: [LgPt], half_w: f64) {
-    let n: u64 = verts.len()
-    if n < 2u64 {
-        return
-    }
-    let i: u64 = 0u64
-    while i < n {
-        let j: u64 = if i + 1u64 < n { i + 1u64 } else { 0u64 }
-        lg_push_seg(mut sc, clip, rgba, verts[i].x, verts[i].y, verts[j].x, verts[j].y, half_w)
-        i += 1u64
-    }
-}
-
-priv fn lg_push_quad(mut sc: LgScene, clip: u8, rgba: u32, p0: LgPt, p1: LgPt, p2: LgPt, p3: LgPt) {
-    let v: [LgPt; 4] = [p0, p1, p2, p3]
-    lg_push_poly(mut sc, clip, rgba, v)
-}
-
-priv fn lg_push_tri(mut sc: LgScene, clip: u8, rgba: u32, p0: LgPt, p1: LgPt, p2: LgPt) {
-    let v: [LgPt; 3] = [p0, p1, p2]
-    lg_push_poly(mut sc, clip, rgba, v)
-}
-
-priv fn lg_push_rect(mut sc: LgScene, clip: u8, rgba: u32, x: f64, y: f64, w: f64, h: f64) {
-    lg_push_quad(mut sc, clip, rgba, lg_pt(x, y), lg_pt(x + w, y), lg_pt(x + w, y + h), lg_pt(x, y + h))
-}
-
-priv fn lg_push_shadow_begin(mut sc: LgScene, clip: u8, rgba: u32) {
-    sc.ops.push(LgOp {
-        kind: LG_OP_SHADOW_BEGIN,
-        clip: clip,
-        rgba: rgba,
-        start: 0u64, count: 0u64,
-        a: 0.0, b: 0.0, c: 0.0, d: 0.0, r: 0.0,
-    })
-}
-
-priv fn lg_push_shadow_end(mut sc: LgScene, clip: u8, rgba: u32) {
-    sc.ops.push(LgOp {
-        kind: LG_OP_SHADOW_END,
-        clip: clip,
-        rgba: rgba,
-        start: 0u64, count: 0u64,
-        a: 0.0, b: 0.0, c: 0.0, d: 0.0, r: 0.0,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Symbol geometry builder (local [-1, 1] coordinates, centered at (0, 0))
-// ---------------------------------------------------------------------------
-
-priv fn lg_sym_new() -> LgSymBuf {
-    LgSymBuf {
-        pts: Vec.with_capacity<LgPt>(128u64),
-        prims: Vec.with_capacity<LgSymPrim>(32u64),
-    }
-}
-
-priv fn lg_spoly(mut sb: LgSymBuf, layer: u8, verts: [LgPt]) {
-    let start: u64 = sb.pts.len()
-    let i: u64 = 0u64
-    while i < verts.len() {
-        sb.pts.push(verts[i])
-        i += 1u64
-    }
-    sb.prims.push(LgSymPrim {
-        layer: layer, geom: LG_GEOM_POLY,
-        start: start, count: verts.len(),
-        a: 0.0, b: 0.0, c: 0.0, d: 0.0, r: 0.0,
-    })
-}
-
-priv fn lg_srect(mut sb: LgSymBuf, layer: u8, x0: f64, y0: f64, x1: f64, y1: f64) {
-    let v: [LgPt; 4] = [lg_pt(x0, y0), lg_pt(x1, y0), lg_pt(x1, y1), lg_pt(x0, y1)]
-    lg_spoly(mut sb, layer, v)
-}
-
-priv fn lg_schamfer(mut sb: LgSymBuf, layer: u8, x0: f64, y0: f64, x1: f64, y1: f64, ch: f64) {
-    let v: [LgPt; 8] = [
-        lg_pt(x0 + ch, y0),
-        lg_pt(x1 - ch, y0),
-        lg_pt(x1, y0 + ch),
-        lg_pt(x1, y1 - ch),
-        lg_pt(x1 - ch, y1),
-        lg_pt(x0 + ch, y1),
-        lg_pt(x0, y1 - ch),
-        lg_pt(x0, y0 + ch),
-    ]
-    lg_spoly(mut sb, layer, v)
-}
-
-priv fn lg_scircle(mut sb: LgSymBuf, layer: u8, cx: f64, cy: f64, r: f64) {
-    sb.prims.push(LgSymPrim {
-        layer: layer, geom: LG_GEOM_CIRCLE,
-        start: 0u64, count: 0u64,
-        a: cx, b: cy, c: 0.0, d: 0.0, r: r,
-    })
-}
-
-priv fn lg_scap(mut sb: LgSymBuf, layer: u8, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) {
-    sb.prims.push(LgSymPrim {
-        layer: layer, geom: LG_GEOM_CAPSULE,
-        start: 0u64, count: 0u64,
-        a: x0, b: y0, c: x1, d: y1, r: r,
-    })
-}
-
-priv fn lg_sngon(mut sb: LgSymBuf, layer: u8, cx: f64, cy: f64, r: f64, sides: u64, phase_rad: f64) {
-    let start: u64 = sb.pts.len()
-    let i: u64 = 0u64
-    while i < sides {
-        let ang: f64 = phase_rad + (i.to_f64() * std.f64.TAU) / sides.to_f64()
-        sb.pts.push(lg_pt(cx + std.f64.cos(ang) * r, cy + std.f64.sin(ang) * r))
-        i += 1u64
-    }
-    sb.prims.push(LgSymPrim {
-        layer: layer, geom: LG_GEOM_POLY,
-        start: start, count: sides,
-        a: 0.0, b: 0.0, c: 0.0, d: 0.0, r: 0.0,
-    })
-}
-
-priv fn lg_srot_rect(mut sb: LgSymBuf, layer: u8, cx: f64, cy: f64, hw: f64, hh: f64, deg: f64) {
-    let rad: f64 = deg * (std.f64.PI / 180.0)
-    let cs: f64 = std.f64.cos(rad)
-    let sn: f64 = std.f64.sin(rad)
-    let v: [LgPt; 4] = [
-        lg_pt(cx + (-hw) * cs - (-hh) * sn, cy + (-hw) * sn + (-hh) * cs),
-        lg_pt(cx + (hw) * cs - (-hh) * sn, cy + (hw) * sn + (-hh) * cs),
-        lg_pt(cx + (hw) * cs - (hh) * sn, cy + (hw) * sn + (hh) * cs),
-        lg_pt(cx + (-hw) * cs - (hh) * sn, cy + (-hw) * sn + (hh) * cs),
-    ]
-    lg_spoly(mut sb, layer, v)
-}
-
-priv fn lg_build_symbol(name: str) -> LgSymBuf {
-    let sb: LgSymBuf = lg_sym_new()
-    if name == "bone" {
-        // Diagonal Marrow bone-wrench echoing marrow-icon-256.png, with recessed marrow cavity.
-        lg_srot_rect(mut sb, LG_SYM_BODY, 0.0, 0.0, 0.24, 0.66, 38.0)
-        // Top-right twin condyle lobes (chamfered octagonal feel)
-        lg_sngon(mut sb, LG_SYM_BODY, 0.24, -0.56, 0.27, 8u64, 0.39)
-        lg_sngon(mut sb, LG_SYM_BODY, 0.56, -0.22, 0.27, 8u64, 0.39)
-        // Bottom-left twin condyle lobes
-        lg_sngon(mut sb, LG_SYM_BODY, -0.54, 0.24, 0.26, 8u64, 0.39)
-        lg_sngon(mut sb, LG_SYM_BODY, -0.22, 0.56, 0.26, 8u64, 0.39)
-        // Exposed marrow cavity in upper half
-        lg_srot_rect(mut sb, LG_SYM_INLAY_DARK, 0.14, -0.18, 0.12, 0.38, 38.0)
-        lg_sngon(mut sb, LG_SYM_INLAY_DARK, 0.34, -0.34, 0.21, 8u64, 0.39)
-        lg_srot_rect(mut sb, LG_SYM_INLAY, 0.10, -0.13, 0.08, 0.26, 38.0)
-        lg_srot_rect(mut sb, LG_SYM_INLAY, 0.30, -0.38, 0.11, 0.10, 38.0)
-        lg_srot_rect(mut sb, LG_SYM_INLAY, 0.42, -0.26, 0.09, 0.09, 38.0)
-        lg_srot_rect(mut sb, LG_SYM_DARK, 0.26, -0.29, 0.06, 0.07, 38.0)
-        // Lower-shaft highlight & tiny accent notch
-        lg_srot_rect(mut sb, LG_SYM_HI, -0.26, 0.18, 0.05, 0.22, 38.0)
-        lg_srot_rect(mut sb, LG_SYM_INLAY, -0.20, 0.24, 0.09, 0.06, 38.0)
-    } else if name == "laser" {
-        // Bold LaserIO-style chamfered node + twin beam crossing through a bright 4-point flare.
-        lg_srot_rect(mut sb, LG_SYM_BODY, 0.0, 0.0, 0.62, 0.19, -40.0)
-        // Two blocky chamfered emitter nodes at opposite corners
-        lg_schamfer(mut sb, LG_SYM_BODY, -0.78, 0.10, -0.18, 0.70, 0.12)
-        lg_schamfer(mut sb, LG_SYM_BODY, 0.18, -0.70, 0.78, -0.10, 0.12)
-        // Central 4-point energy star flare
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(0.0, -0.58), lg_pt(0.18, -0.18), lg_pt(0.58, 0.0), lg_pt(0.18, 0.18),
-            lg_pt(0.0, 0.58), lg_pt(-0.18, 0.18), lg_pt(-0.58, 0.0), lg_pt(-0.18, -0.18),
-        ])
-        // Dark recessed emitter node faces
-        lg_schamfer(mut sb, LG_SYM_DARK, -0.66, 0.22, -0.30, 0.58, 0.06)
-        lg_schamfer(mut sb, LG_SYM_DARK, 0.30, -0.58, 0.66, -0.22, 0.06)
-        // Glowing laser beam & dark cradle
-        lg_srot_rect(mut sb, LG_SYM_INLAY_DARK, 0.0, 0.0, 0.62, 0.14, -40.0)
-        lg_srot_rect(mut sb, LG_SYM_INLAY, 0.0, 0.0, 0.58, 0.10, -40.0)
-        // Glowing 4-point star flare core
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(0.0, -0.40), lg_pt(0.13, -0.13), lg_pt(0.40, 0.0), lg_pt(0.13, 0.13),
-            lg_pt(0.0, 0.40), lg_pt(-0.13, 0.13), lg_pt(-0.40, 0.0), lg_pt(-0.13, -0.13),
-        ])
-        lg_srot_rect(mut sb, LG_SYM_HI, 0.0, 0.0, 0.54, 0.04, -40.0)
-        lg_sngon(mut sb, LG_SYM_HI, 0.0, 0.0, 0.14, 4u64, 0.0)
-        // Glowing square emitter lenses
-        lg_srect(mut sb, LG_SYM_INLAY, -0.57, 0.31, -0.39, 0.49)
-        lg_srect(mut sb, LG_SYM_INLAY, 0.39, -0.49, 0.57, -0.31)
-        lg_srect(mut sb, LG_SYM_HI, -0.53, 0.35, -0.45, 0.43)
-        lg_srect(mut sb, LG_SYM_HI, 0.43, -0.45, 0.51, -0.37)
-    } else if name == "gear" {
-        // Bold 8-tooth industrial gear with recessed hub and glowing osmium-style core.
-        let i: u64 = 0u64
-        while i < 8u64 {
-            let deg: f64 = i.to_f64() * 45.0
-            lg_srot_rect(mut sb, LG_SYM_BODY, 0.0, 0.0, 0.15, 0.82, deg)
-            i += 1u64
-        }
-        lg_sngon(mut sb, LG_SYM_BODY, 0.0, 0.0, 0.56, 16u64, 0.0)
-        // Subtle recessed bevel ring
-        lg_sngon(mut sb, LG_SYM_SHADE, 0.0, 0.0, 0.44, 16u64, 0.0)
-        lg_sngon(mut sb, LG_SYM_DARK, 0.0, 0.0, 0.34, 8u64, 0.39)
-        lg_sngon(mut sb, LG_SYM_INLAY, 0.0, 0.0, 0.22, 8u64, 0.39)
-        lg_sngon(mut sb, LG_SYM_HI, -0.04, -0.04, 0.08, 8u64, 0.39)
-    } else if name == "book" {
-        // Crisp open recipe tome with beveled cover, dual pages, and glowing bookmark ribbon.
-        // Outer cover wings
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(-0.78, -0.44), lg_pt(-0.08, -0.30), lg_pt(0.0, -0.22),
-            lg_pt(0.08, -0.30), lg_pt(0.78, -0.44), lg_pt(0.78, 0.42),
-            lg_pt(0.08, 0.56), lg_pt(0.0, 0.62), lg_pt(-0.08, 0.56),
-            lg_pt(-0.78, 0.42),
-        ])
-        // Bookmark tail extending slightly below spine
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(0.18, 0.46), lg_pt(0.38, 0.42), lg_pt(0.38, 0.76),
-            lg_pt(0.28, 0.66), lg_pt(0.18, 0.76),
-        ])
-        // Cover frame tint (dark border around pages)
-        lg_spoly(mut sb, LG_SYM_INLAY_DARK, [
-            lg_pt(-0.70, -0.36), lg_pt(-0.04, -0.22), lg_pt(-0.04, 0.48), lg_pt(-0.70, 0.34),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY_DARK, [
-            lg_pt(0.04, -0.22), lg_pt(0.70, -0.36), lg_pt(0.70, 0.34), lg_pt(0.04, 0.48),
-        ])
-        // Bright inner pages
-        lg_spoly(mut sb, LG_SYM_HI, [
-            lg_pt(-0.62, -0.29), lg_pt(-0.07, -0.17), lg_pt(-0.07, 0.40), lg_pt(-0.62, 0.28),
-        ])
-        lg_spoly(mut sb, LG_SYM_FACE, [
-            lg_pt(0.07, -0.17), lg_pt(0.62, -0.29), lg_pt(0.62, 0.28), lg_pt(0.07, 0.40),
-        ])
-        // Left page recipe lines (2x2 mini crafting slot + bar)
-        lg_srect(mut sb, LG_SYM_INLAY, -0.50, -0.12, -0.34, 0.04)
-        lg_srect(mut sb, LG_SYM_INLAY, -0.30, -0.09, -0.14, 0.07)
-        lg_srect(mut sb, LG_SYM_INLAY, -0.50, 0.08, -0.34, 0.24)
-        lg_srect(mut sb, LG_SYM_INLAY_DARK, -0.30, 0.11, -0.14, 0.27)
-        // Right page text bars
-        lg_srot_rect(mut sb, LG_SYM_SHADE, 0.34, -0.06, 0.18, 0.045, -11.0)
-        lg_srot_rect(mut sb, LG_SYM_SHADE, 0.34, 0.10, 0.18, 0.045, -11.0)
-        lg_srot_rect(mut sb, LG_SYM_SHADE, 0.29, 0.25, 0.13, 0.045, -11.0)
-        // Center spine groove & accent bookmark
-        lg_srect(mut sb, LG_SYM_DARK, -0.045, -0.22, 0.045, 0.52)
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(0.22, 0.34), lg_pt(0.34, 0.32), lg_pt(0.34, 0.68),
-            lg_pt(0.28, 0.60), lg_pt(0.22, 0.68),
-        ])
-    } else if name == "drop" {
-        // Bold faceted shader/blood droplet with glowing inner core and crisp gleam.
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(0.0, -0.82),
-            lg_pt(0.36, -0.18),
-            lg_pt(0.56, 0.18),
-            lg_pt(0.50, 0.54),
-            lg_pt(0.24, 0.76),
-            lg_pt(-0.24, 0.76),
-            lg_pt(-0.50, 0.54),
-            lg_pt(-0.56, 0.18),
-            lg_pt(-0.36, -0.18),
-        ])
-        // Inner dark bezel + luminous accent droplet
-        lg_spoly(mut sb, LG_SYM_INLAY_DARK, [
-            lg_pt(0.0, -0.52),
-            lg_pt(0.38, 0.16),
-            lg_pt(0.33, 0.44),
-            lg_pt(0.15, 0.59),
-            lg_pt(-0.15, 0.59),
-            lg_pt(-0.33, 0.44),
-            lg_pt(-0.38, 0.16),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(0.0, -0.40),
-            lg_pt(0.0, 0.52),
-            lg_pt(-0.14, 0.52),
-            lg_pt(-0.28, 0.38),
-            lg_pt(-0.31, 0.16),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(0.0, 0.05),
-            lg_pt(0.26, 0.24),
-            lg_pt(0.20, 0.44),
-            lg_pt(0.0, 0.52),
-        ])
-        // Crisp specular highlight on left shoulder
-        lg_spoly(mut sb, LG_SYM_HI, [
-            lg_pt(-0.14, -0.02), lg_pt(-0.06, 0.02),
-            lg_pt(-0.16, 0.28), lg_pt(-0.26, 0.22),
-        ])
-        lg_sngon(mut sb, LG_SYM_HI, -0.12, 0.39, 0.06, 4u64, 0.0)
-    } else if name == "prism" {
-        // Bold optical triangle prism with refracted accent beam.
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(0.0, -0.78), lg_pt(0.76, 0.58), lg_pt(-0.76, 0.58),
-        ])
-        lg_spoly(mut sb, LG_SYM_DARK, [
-            lg_pt(0.0, -0.46), lg_pt(0.50, 0.42), lg_pt(-0.50, 0.42),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY_DARK, [
-            lg_pt(0.0, -0.46), lg_pt(0.50, 0.42), lg_pt(0.0, 0.42),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(-0.34, 0.14), lg_pt(0.0, -0.04), lg_pt(0.46, 0.20),
-            lg_pt(0.40, 0.36), lg_pt(0.0, 0.14), lg_pt(-0.26, 0.26),
-        ])
-        lg_spoly(mut sb, LG_SYM_HI, [
-            lg_pt(0.0, -0.46), lg_pt(-0.06, 0.02), lg_pt(-0.36, 0.18),
-        ])
-    } else if name == "bolt" {
-        // Sharp, chunky 3D lightning bolt for speed & performance.
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(0.16, -0.82),
-            lg_pt(0.52, -0.82),
-            lg_pt(0.14, -0.10),
-            lg_pt(0.58, -0.10),
-            lg_pt(-0.24, 0.84),
-            lg_pt(-0.04, 0.14),
-            lg_pt(-0.54, 0.14),
-        ])
-        // Bold continuous glowing accent inner bolt
-        lg_spoly(mut sb, LG_SYM_INLAY_DARK, [
-            lg_pt(0.20, -0.68),
-            lg_pt(0.38, -0.68),
-            lg_pt(0.04, -0.02),
-            lg_pt(0.39, -0.02),
-            lg_pt(-0.15, 0.62),
-            lg_pt(0.04, 0.06),
-            lg_pt(-0.35, 0.06),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(0.21, -0.62),
-            lg_pt(0.33, -0.62),
-            lg_pt(0.00, 0.00),
-            lg_pt(0.31, 0.00),
-            lg_pt(-0.12, 0.52),
-            lg_pt(0.09, 0.03),
-            lg_pt(-0.28, 0.03),
-        ])
-        lg_spoly(mut sb, LG_SYM_HI, [
-            lg_pt(0.20, -0.62), lg_pt(0.26, -0.62),
-            lg_pt(-0.20, 0.02), lg_pt(-0.28, 0.02),
-        ])
-    } else if name == "conduit" {
-        // Ender IO-inspired 4-way armored conduit hub with luminous ender-pearl core.
-        lg_srect(mut sb, LG_SYM_BODY, -0.76, -0.22, 0.76, 0.22)
-        lg_srect(mut sb, LG_SYM_BODY, -0.22, -0.76, 0.22, 0.76)
-        // Flanged end caps
-        lg_srect(mut sb, LG_SYM_BODY, -0.80, -0.32, -0.58, 0.32)
-        lg_srect(mut sb, LG_SYM_BODY, 0.58, -0.32, 0.80, 0.32)
-        lg_srect(mut sb, LG_SYM_BODY, -0.32, -0.80, 0.32, -0.58)
-        lg_srect(mut sb, LG_SYM_BODY, -0.32, 0.58, 0.32, 0.80)
-        // Central octagonal connector housing
-        lg_sngon(mut sb, LG_SYM_BODY, 0.0, 0.0, 0.48, 8u64, 0.39)
-        // Conduit glowing channels
-        lg_srect(mut sb, LG_SYM_DARK, -0.62, -0.10, 0.62, 0.10)
-        lg_srect(mut sb, LG_SYM_DARK, -0.10, -0.62, 0.10, 0.62)
-        lg_srect(mut sb, LG_SYM_INLAY, -0.58, -0.055, 0.58, 0.055)
-        lg_srect(mut sb, LG_SYM_INLAY, -0.055, -0.58, 0.055, 0.58)
-        // Central ender core
-        lg_sngon(mut sb, LG_SYM_DARK, 0.0, 0.0, 0.34, 8u64, 0.39)
-        lg_sngon(mut sb, LG_SYM_INLAY, 0.0, 0.0, 0.23, 8u64, 0.39)
-        lg_sngon(mut sb, LG_SYM_HI, -0.07, -0.07, 0.08, 4u64, 0.0)
-    } else if name == "grid" {
-        // Refined Storage-inspired chamfered 3x3 terminal grid with lit cells.
-        lg_schamfer(mut sb, LG_SYM_BODY, -0.68, -0.68, 0.68, 0.68, 0.14)
-        lg_srect(mut sb, LG_SYM_DARK, -0.52, -0.52, 0.52, 0.52)
-        // 3x3 crisp cells
-        let r: u64 = 0u64
-        while r < 3u64 {
-            let c: u64 = 0u64
-            while c < 3u64 {
-                let x0: f64 = -0.44 + c.to_f64() * 0.31
-                let y0: f64 = -0.44 + r.to_f64() * 0.31
-                let lit: bool = (r == 0u64 && c == 0u64)
-                    || (r == 0u64 && c == 1u64)
-                    || (r == 1u64 && c == 1u64)
-                    || (r == 1u64 && c == 2u64)
-                    || (r == 2u64 && c == 0u64)
-                let bright: bool = r == 1u64 && c == 1u64
-                let layer: u8 = if bright { LG_SYM_HI } else if lit { LG_SYM_INLAY } else { LG_SYM_INLAY_DARK }
-                lg_srect(mut sb, layer, x0, y0, x0 + 0.24, y0 + 0.24)
-                c += 1u64
-            }
-            r += 1u64
-        }
-    } else if name == "disk" {
-        // Chunky storage disk cartridge with notched top-right corner and glowing label strip.
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(-0.66, -0.68), lg_pt(0.42, -0.68), lg_pt(0.66, -0.44),
-            lg_pt(0.66, 0.68), lg_pt(-0.66, 0.68),
-        ])
-        // Top shutter
-        lg_srect(mut sb, LG_SYM_DARK, -0.38, -0.58, 0.32, -0.16)
-        lg_srect(mut sb, LG_SYM_HI, 0.04, -0.50, 0.22, -0.24)
-        // Lower label well
-        lg_srect(mut sb, LG_SYM_DARK, -0.48, 0.02, 0.48, 0.52)
-        lg_srect(mut sb, LG_SYM_INLAY, -0.40, 0.10, 0.40, 0.28)
-        lg_srect(mut sb, LG_SYM_INLAY_DARK, -0.40, 0.34, 0.18, 0.44)
-    } else if name == "wave" {
-        // Bold 5-bar acoustic waveform / equalizer pulse with dark slots & vivid glowing peaks.
-        lg_schamfer(mut sb, LG_SYM_BODY, -0.78, -0.26, -0.54, 0.26, 0.06)
-        lg_schamfer(mut sb, LG_SYM_BODY, -0.46, -0.54, -0.20, 0.54, 0.06)
-        lg_schamfer(mut sb, LG_SYM_BODY, -0.13, -0.80, 0.13, 0.80, 0.06)
-        lg_schamfer(mut sb, LG_SYM_BODY, 0.20, -0.54, 0.46, 0.54, 0.06)
-        lg_schamfer(mut sb, LG_SYM_BODY, 0.54, -0.26, 0.78, 0.26, 0.06)
-        // Dark recessed channels + glowing accent cores
-        lg_srect(mut sb, LG_SYM_DARK, -0.72, -0.18, -0.60, 0.18)
-        lg_srect(mut sb, LG_SYM_DARK, -0.40, -0.44, -0.26, 0.44)
-        lg_srect(mut sb, LG_SYM_DARK, -0.08, -0.68, 0.08, 0.68)
-        lg_srect(mut sb, LG_SYM_DARK, 0.26, -0.44, 0.40, 0.44)
-        lg_srect(mut sb, LG_SYM_DARK, 0.60, -0.18, 0.72, 0.18)
-        lg_srect(mut sb, LG_SYM_INLAY, -0.69, -0.13, -0.63, 0.13)
-        lg_srect(mut sb, LG_SYM_INLAY, -0.37, -0.38, -0.29, 0.38)
-        lg_srect(mut sb, LG_SYM_INLAY, -0.055, -0.62, 0.055, 0.62)
-        lg_srect(mut sb, LG_SYM_HI, -0.04, -0.56, 0.04, -0.16)
-        lg_srect(mut sb, LG_SYM_INLAY, 0.29, -0.38, 0.37, 0.38)
-        lg_srect(mut sb, LG_SYM_INLAY, 0.63, -0.13, 0.69, 0.13)
-    } else if name == "flame" {
-        // Stylized 3-tongue geometric flame with glowing inner core.
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(0.02, -0.82),
-            lg_pt(0.30, -0.34),
-            lg_pt(0.46, -0.48),
-            lg_pt(0.60, 0.06),
-            lg_pt(0.50, 0.52),
-            lg_pt(0.20, 0.76),
-            lg_pt(-0.22, 0.76),
-            lg_pt(-0.52, 0.50),
-            lg_pt(-0.58, 0.04),
-            lg_pt(-0.38, -0.38),
-            lg_pt(-0.22, -0.22),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(0.0, -0.44),
-            lg_pt(0.34, 0.12),
-            lg_pt(0.28, 0.46),
-            lg_pt(0.0, 0.62),
-            lg_pt(-0.28, 0.46),
-            lg_pt(-0.34, 0.12),
-        ])
-        lg_spoly(mut sb, LG_SYM_HI, [
-            lg_pt(0.0, 0.02),
-            lg_pt(0.16, 0.34),
-            lg_pt(0.0, 0.52),
-            lg_pt(-0.16, 0.34),
-        ])
-    } else if name == "cube" {
-        // Crisp isometric 3D Minecraft block with glowing accent face inlay.
-        let r: f64 = 0.74
-        let dx: f64 = r * LG_COS30
-        let dy: f64 = r * 0.5
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(0.0, -r), lg_pt(dx, -dy), lg_pt(dx, dy),
-            lg_pt(0.0, r), lg_pt(-dx, dy), lg_pt(-dx, -dy),
-        ])
-        let ri: f64 = 0.58
-        let dxi: f64 = ri * LG_COS30
-        let dyi: f64 = ri * 0.5
-        lg_spoly(mut sb, LG_SYM_HI, [lg_pt(0.0, -ri), lg_pt(dxi, -dyi), lg_pt(0.0, 0.0), lg_pt(-dxi, -dyi)])
-        lg_spoly(mut sb, LG_SYM_INLAY, [lg_pt(-dxi, -dyi), lg_pt(0.0, 0.0), lg_pt(0.0, ri), lg_pt(-dxi, dyi)])
-        lg_spoly(mut sb, LG_SYM_INLAY_DARK, [lg_pt(0.0, 0.0), lg_pt(dxi, -dyi), lg_pt(dxi, dyi), lg_pt(0.0, ri)])
-    } else if name == "pickaxe" {
-        // Chunky diagonal Minecraft-style pickaxe.
-        lg_srot_rect(mut sb, LG_SYM_BODY, -0.10, 0.10, 0.14, 0.72, 45.0)
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(-0.42, -0.64),
-            lg_pt(0.32, -0.66),
-            lg_pt(0.66, -0.32),
-            lg_pt(0.64, 0.42),
-            lg_pt(0.36, 0.24),
-            lg_pt(0.28, -0.18),
-            lg_pt(-0.24, -0.36),
-        ])
-        // Handle wood/dark inlay
-        lg_srot_rect(mut sb, LG_SYM_DARK, -0.22, 0.22, 0.075, 0.44, 45.0)
-        // Glowing pickaxe blade inlay
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(-0.26, -0.54),
-            lg_pt(0.26, -0.56),
-            lg_pt(0.56, -0.26),
-            lg_pt(0.54, 0.26),
-            lg_pt(0.42, 0.14),
-            lg_pt(0.36, -0.24),
-            lg_pt(-0.14, -0.42),
-        ])
-        lg_sngon(mut sb, LG_SYM_HI, 0.28, -0.28, 0.10, 4u64, 0.0)
-    } else if name == "sword" {
-        // Bold diagonal chamfered broadsword.
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(0.68, -0.68), lg_pt(0.56, -0.24), lg_pt(-0.14, 0.46),
-            lg_pt(-0.46, 0.14), lg_pt(0.24, -0.56),
-        ])
-        // Crossguard & grip + pommel
-        lg_srot_rect(mut sb, LG_SYM_BODY, -0.26, 0.26, 0.42, 0.13, 45.0)
-        lg_srot_rect(mut sb, LG_SYM_BODY, -0.48, 0.48, 0.13, 0.26, 45.0)
-        lg_sngon(mut sb, LG_SYM_BODY, -0.62, 0.62, 0.18, 4u64, 0.0)
-        // Blade fuller & guard accent
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(0.54, -0.54), lg_pt(0.44, -0.26), lg_pt(-0.12, 0.30),
-            lg_pt(-0.30, 0.12), lg_pt(0.26, -0.44),
-        ])
-        lg_srot_rect(mut sb, LG_SYM_HI, 0.18, -0.18, 0.05, 0.38, 45.0)
-        lg_srot_rect(mut sb, LG_SYM_DARK, -0.26, 0.26, 0.32, 0.07, 45.0)
-        lg_sngon(mut sb, LG_SYM_INLAY, -0.62, 0.62, 0.09, 4u64, 0.0)
-    } else if name == "flask" {
-        // Chunky alchemy flask with glowing liquid and pixel bubbles.
-        lg_srect(mut sb, LG_SYM_BODY, -0.28, -0.78, 0.28, -0.56)
-        lg_srect(mut sb, LG_SYM_BODY, -0.20, -0.60, 0.20, -0.24)
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(-0.20, -0.26), lg_pt(0.20, -0.26),
-            lg_pt(0.66, 0.48), lg_pt(0.52, 0.74),
-            lg_pt(-0.52, 0.74), lg_pt(-0.66, 0.48),
-        ])
-        // Glass interior & glowing liquid
-        lg_spoly(mut sb, LG_SYM_DARK, [
-            lg_pt(-0.11, -0.20), lg_pt(0.11, -0.20),
-            lg_pt(0.50, 0.46), lg_pt(0.40, 0.60),
-            lg_pt(-0.40, 0.60), lg_pt(-0.50, 0.46),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(-0.30, 0.12), lg_pt(0.30, 0.12),
-            lg_pt(0.48, 0.45), lg_pt(0.38, 0.58),
-            lg_pt(-0.38, 0.58), lg_pt(-0.48, 0.45),
-        ])
-        lg_srect(mut sb, LG_SYM_HI, -0.22, 0.24, -0.10, 0.36)
-        lg_srect(mut sb, LG_SYM_HI, 0.08, 0.34, 0.18, 0.44)
-        lg_srect(mut sb, LG_SYM_INLAY_DARK, -0.16, -0.72, 0.16, -0.60)
-    } else if name == "crystal" {
-        // 3-shard faceted crystal cluster.
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(-0.48, -0.34), lg_pt(-0.22, -0.10), lg_pt(-0.16, 0.68),
-            lg_pt(-0.58, 0.54), lg_pt(-0.66, 0.04),
-        ])
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(0.48, -0.28), lg_pt(0.66, 0.08), lg_pt(0.56, 0.56),
-            lg_pt(0.16, 0.68), lg_pt(0.22, -0.06),
-        ])
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(0.0, -0.82), lg_pt(0.32, -0.34), lg_pt(0.26, 0.72),
-            lg_pt(-0.26, 0.72), lg_pt(-0.32, -0.34),
-        ])
-        // Facets
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(0.0, -0.62), lg_pt(0.0, 0.58), lg_pt(-0.18, 0.58), lg_pt(-0.20, -0.28),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY_DARK, [
-            lg_pt(0.0, -0.62), lg_pt(0.20, -0.28), lg_pt(0.18, 0.58), lg_pt(0.0, 0.58),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(-0.44, -0.16), lg_pt(-0.30, 0.04), lg_pt(-0.28, 0.52), lg_pt(-0.50, 0.44),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY_DARK, [
-            lg_pt(0.44, -0.10), lg_pt(0.50, 0.44), lg_pt(0.28, 0.52), lg_pt(0.30, 0.08),
-        ])
-        lg_spoly(mut sb, LG_SYM_HI, [
-            lg_pt(0.0, -0.62), lg_pt(-0.08, -0.24), lg_pt(-0.20, -0.28),
-        ])
-    } else if name == "chip" {
-        // Chunky processor die with 3 pins per side and glowing core.
-        let i: u64 = 0u64
-        while i < 3u64 {
-            let off: f64 = -0.32 + i.to_f64() * 0.32
-            lg_srect(mut sb, LG_SYM_BODY, off - 0.09, -0.78, off + 0.09, 0.78)
-            lg_srect(mut sb, LG_SYM_BODY, -0.78, off - 0.09, 0.78, off + 0.09)
-            i += 1u64
-        }
-        lg_schamfer(mut sb, LG_SYM_BODY, -0.56, -0.56, 0.56, 0.56, 0.12)
-        lg_srect(mut sb, LG_SYM_DARK, -0.40, -0.40, 0.40, 0.40)
-        lg_schamfer(mut sb, LG_SYM_INLAY, -0.24, -0.24, 0.24, 0.24, 0.05)
-        lg_srect(mut sb, LG_SYM_HI, -0.14, -0.14, 0.02, 0.02)
-    } else if name == "portal" {
-        // Concentric octagonal portal gate with glowing vortex core.
-        lg_sngon(mut sb, LG_SYM_BODY, 0.0, 0.0, 0.76, 8u64, 0.39)
-        lg_sngon(mut sb, LG_SYM_DARK, 0.0, 0.0, 0.54, 8u64, 0.39)
-        lg_sngon(mut sb, LG_SYM_INLAY_DARK, 0.0, 0.0, 0.44, 8u64, 0.0)
-        lg_sngon(mut sb, LG_SYM_INLAY, 0.0, 0.0, 0.30, 8u64, 0.39)
-        lg_sngon(mut sb, LG_SYM_HI, 0.0, 0.0, 0.14, 4u64, 0.0)
-    } else {
-        // "leaf" (and safe fallback): crisp faceted botanical leaf with central vein.
-        lg_spoly(mut sb, LG_SYM_BODY, [
-            lg_pt(0.62, -0.66),
-            lg_pt(0.64, 0.04),
-            lg_pt(0.28, 0.48),
-            lg_pt(-0.28, 0.56),
-            lg_pt(-0.56, 0.74),
-            lg_pt(-0.68, 0.58),
-            lg_pt(-0.46, 0.34),
-            lg_pt(-0.44, -0.22),
-            lg_pt(0.02, -0.60),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY, [
-            lg_pt(0.46, -0.48), lg_pt(0.0, -0.42), lg_pt(-0.30, -0.14),
-            lg_pt(-0.30, 0.32),
-        ])
-        lg_spoly(mut sb, LG_SYM_INLAY_DARK, [
-            lg_pt(0.46, -0.48), lg_pt(0.48, 0.0), lg_pt(0.20, 0.34),
-            lg_pt(-0.30, 0.32),
-        ])
-        lg_scap(mut sb, LG_SYM_HI, -0.34, 0.36, 0.34, -0.34, 0.045)
-    }
-    sb
-}
-
-priv fn lg_xf_pt(p: LgPt, cx: f64, cy: f64, scale: f64, cs: f64, sn: f64, ox: f64, oy: f64) -> LgPt {
-    let rx: f64 = (p.x * cs - p.y * sn) * scale
-    let ry: f64 = (p.x * sn + p.y * cs) * scale
-    lg_pt(cx + rx + ox, cy + ry + oy)
-}
-
-priv fn lg_emit_sym_layer(
-    mut sc: LgScene,
-    sb: LgSymBuf,
-    layer: u8,
-    clip: u8,
-    rgba: u32,
-    cx: f64,
-    cy: f64,
-    scale: f64,
-    cs: f64,
-    sn: f64,
-    ox: f64,
-    oy: f64,
-    expand: f64,
-) {
-    let i: u64 = 0u64
-    while i < sb.prims.len() {
-        let pr: LgSymPrim = sb.prims[i]
-        if pr.layer == layer {
-            if pr.geom == LG_GEOM_POLY {
-                let start: u64 = sc.pts.len()
-                let k: u64 = 0u64
-                while k < pr.count {
-                    let tp: LgPt = lg_xf_pt(sb.pts[pr.start + k], cx, cy, scale, cs, sn, ox, oy)
-                    sc.pts.push(tp)
-                    k += 1u64
-                }
-                sc.ops.push(LgOp {
-                    kind: LG_OP_POLY, clip: clip, rgba: rgba,
-                    start: start, count: pr.count,
-                    a: 0.0, b: 0.0, c: 0.0, d: 0.0, r: 0.0,
-                })
-                if expand > 0.0 {
-                    let e: u64 = 0u64
-                    while e < pr.count {
-                        let en: u64 = if e + 1u64 < pr.count { e + 1u64 } else { 0u64 }
-                        let p0: LgPt = sc.pts[start + e]
-                        let p1: LgPt = sc.pts[start + en]
-                        lg_push_seg(mut sc, clip, rgba, p0.x, p0.y, p1.x, p1.y, expand)
-                        e += 1u64
-                    }
-                }
-            } else if pr.geom == LG_GEOM_CIRCLE {
-                let tp: LgPt = lg_xf_pt(lg_pt(pr.a, pr.b), cx, cy, scale, cs, sn, ox, oy)
-                lg_push_circle(mut sc, clip, rgba, tp.x, tp.y, pr.r * scale + expand)
-            } else {
-                let p0: LgPt = lg_xf_pt(lg_pt(pr.a, pr.b), cx, cy, scale, cs, sn, ox, oy)
-                let p1: LgPt = lg_xf_pt(lg_pt(pr.c, pr.d), cx, cy, scale, cs, sn, ox, oy)
-                lg_push_seg(mut sc, clip, rgba, p0.x, p0.y, p1.x, p1.y, pr.r * scale + expand)
-            }
-        }
-        i += 1u64
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Interior patterns (subtle, low-contrast, clipped to interior)
-// ---------------------------------------------------------------------------
-
-priv fn lg_emit_pattern(mut sc: LgScene, pattern: str, cx: f64, cy: f64, r_in: f64, has_iso_walls: bool, hi_rgb: u32, lo_rgb: u32) {
-    if pattern == "none" {
-        return
-    }
-    let lo_c: u32 = lg_rgba(lo_rgb, 56u8)
-    let hi_c: u32 = lg_rgba(hi_rgb, 28u8)
-    if pattern == "grid" {
-        if has_iso_walls {
-            // Isometric tile grid matching marrow-icon-256.png walls & floor!
-            let step: f64 = 18.0
-            let i: i32 = -6i32
-            while i <= 6i32 {
-                let off: f64 = i.to_f64() * step
-                // Vertical lines on both walls
-                let vx: f64 = cx + off
-                lg_push_seg(mut sc, LG_CLIP_WALL_L, lo_c, vx, cy - r_in, vx, cy + r_in, 1.1)
-                lg_push_seg(mut sc, LG_CLIP_WALL_R, lo_c, vx, cy - r_in, vx, cy + r_in, 1.1)
-                // Slanted 30-deg iso lines on left wall (going down-left from center)
-                let dx: f64 = r_in * LG_COS30
-                let dy: f64 = r_in * 0.5
-                lg_push_seg(mut sc, LG_CLIP_WALL_L, lo_c, cx, cy + off, cx - dx, cy + off + dy, 1.1)
-                // Slanted 30-deg iso lines on right wall (going down-right from center)
-                lg_push_seg(mut sc, LG_CLIP_WALL_R, lo_c, cx, cy + off, cx + dx, cy + off + dy, 1.1)
-                // Subtle diamond grid on floor
-                lg_push_seg(mut sc, LG_CLIP_FLOOR, lg_rgba(lo_rgb, 36u8), cx - dx, cy + off, cx + dx, cy + off + dy * 2.0, 0.9)
-                lg_push_seg(mut sc, LG_CLIP_FLOOR, lg_rgba(lo_rgb, 36u8), cx + dx, cy + off, cx - dx, cy + off + dy * 2.0, 0.9)
-                i += 1i32
-            }
-        } else {
-            let step: f64 = 18.0
-            let i: i32 = -6i32
-            while i <= 6i32 {
-                let off: f64 = i.to_f64() * step
-                lg_push_seg(mut sc, LG_CLIP_INNER, lo_c, cx + off, cy - r_in, cx + off, cy + r_in, 1.0)
-                lg_push_seg(mut sc, LG_CLIP_INNER, lo_c, cx - r_in, cy + off, cx + r_in, cy + off, 1.0)
-                i += 1i32
-            }
-        }
-    } else if pattern == "stripes" {
-        let i: i32 = -8i32
-        while i <= 8i32 {
-            let off: f64 = i.to_f64() * 20.0
-            let x0: f64 = cx - r_in - 20.0
-            let y0: f64 = cy + off + 68.0
-            let x1: f64 = cx + r_in + 20.0
-            let y1: f64 = cy + off - 68.0
-            lg_push_seg(mut sc, LG_CLIP_INNER, lo_c, x0, y0, x1, y1, 3.8)
-            i += 1i32
-        }
-    } else if pattern == "dots" {
-        let step: f64 = 16.0
-        let ry: i32 = -6i32
-        while ry <= 6i32 {
-            let y: f64 = cy + ry.to_f64() * step
-            let shift: f64 = if (ry & 1i32) != 0i32 { step * 0.5 } else { 0.0 }
-            let rx: i32 = -6i32
-            while rx <= 6i32 {
-                let x: f64 = cx + rx.to_f64() * step + shift
-                lg_push_rect(mut sc, LG_CLIP_INNER, hi_c, x - 2.0, y - 2.0, 4.0, 4.0)
-                rx += 1i32
-            }
-            ry += 1i32
-        }
-    } else if pattern == "hex" {
-        let k: u64 = 1u64
-        while k <= 4u64 {
-            let rr: f64 = r_in * (k.to_f64() * 0.22)
-            let hv: [LgPt; 6] = lg_hex_verts(cx, cy, rr)
-            lg_push_poly_outline(mut sc, LG_CLIP_INNER, hi_c, hv, 1.3)
-            k += 1u64
-        }
-    } else if pattern == "chevron" {
-        let i: i32 = -5i32
-        while i <= 6i32 {
-            let y: f64 = cy + i.to_f64() * 22.0
-            let dx: f64 = r_in * LG_COS30
-            let dy: f64 = r_in * 0.5
-            lg_push_seg(mut sc, LG_CLIP_INNER, hi_c, cx - dx, y + dy, cx, y, 2.2)
-            lg_push_seg(mut sc, LG_CLIP_INNER, hi_c, cx, y, cx + dx, y + dy, 2.2)
-            i += 1i32
-        }
-    } else if pattern == "radial" {
-        let i: u64 = 0u64
-        while i < 12u64 {
-            let a0: f64 = (i.to_f64() * std.f64.TAU) / 12.0
-            let a1: f64 = a0 + std.f64.TAU / 24.0
-            let rr: f64 = r_in * 1.15
-            lg_push_tri(
-                mut sc, LG_CLIP_INNER, lg_rgba(hi_rgb, 20u8),
-                lg_pt(cx, cy),
-                lg_pt(cx + std.f64.cos(a0) * rr, cy + std.f64.sin(a0) * rr),
-                lg_pt(cx + std.f64.cos(a1) * rr, cy + std.f64.sin(a1) * rr),
-            )
-            i += 1u64
-        }
-    } else if pattern == "scanlines" {
-        let i: i32 = -12i32
-        while i <= 12i32 {
-            let y: f64 = cy + i.to_f64() * 9.0
-            lg_push_rect(mut sc, LG_CLIP_INNER, lg_rgba(lo_rgb, 44u8), cx - r_in, y, r_in * 2.0, 3.0)
-            i += 1i32
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Complete Marrow 3D hexagon badge scene assembly
-// ---------------------------------------------------------------------------
-
-priv fn lg_build_scene(spec: LogoSpec) -> LgScene {
-    let is_pixel: bool = spec.style == "pixel"
-    let sc: LgScene = lg_scene_new(spec.bg, is_pixel)
-
-    let d_frac: f64 = spec.depth.to_f64() / 100.0
-    let ext: f64 = if spec.plate == "flat" { d_frac * 4.0 } else { d_frac * 10.0 }
-    let cx: f64 = 128.0
-    let cy: f64 = 128.0 - ext * 0.42
-
-    let r_sticker: f64 = 121.0 - ext * 0.42
-    let r_outer: f64 = r_sticker - 6.0
-    let frame_w: f64 = if spec.plate == "bevel" {
-        14.0
-    } else if spec.plate == "riveted" {
-        14.5
-    } else if spec.plate == "double" {
-        10.5
-    } else if spec.plate == "flat" {
-        8.5
-    } else {
-        10.5
-    }
-    let r_inner: f64 = r_outer - frame_w
-
-    // 1. Crisp warm-white outer die-cut sticker border (matches marrow-icon-256.png).
-    let st_top: [LgPt; 6] = lg_hex_verts(cx, cy, r_sticker)
-    if ext > 0.2 {
-        let st_bot: [LgPt; 6] = lg_hex_verts(cx, cy + ext, r_sticker)
-        lg_push_poly(mut sc, LG_CLIP_NONE, LG_STICKER_RGBA, st_bot)
-        lg_push_quad(mut sc, LG_CLIP_NONE, LG_STICKER_RGBA, st_top[4], st_top[2], st_bot[2], st_bot[4])
-    }
-    lg_push_poly(mut sc, LG_CLIP_NONE, LG_STICKER_RGBA, st_top)
-
-    // 2. Extruded 3D lower hexagon rim (controlled by depth).
-    let o: [LgPt; 6] = lg_hex_verts(cx, cy, r_outer)
-    let rim_dark: u32 = lg_darken(spec.secondary, 0.35)
-    let rim_mid: u32 = lg_mix_rgb(spec.secondary, spec.primary, 0.22)
-    if ext > 0.2 {
-        let ob: [LgPt; 6] = lg_hex_verts(cx, cy + ext, r_outer)
-        // Bottom-left extruded side
-        lg_push_quad(mut sc, LG_CLIP_NONE, lg_rgba(rim_mid, 255u8), o[4], o[3], ob[3], ob[4])
-        // Bottom-right extruded side
-        lg_push_quad(mut sc, LG_CLIP_NONE, lg_rgba(rim_dark, 255u8), o[3], o[2], ob[2], ob[3])
-        // Center bottom crease highlight
-        lg_push_seg(mut sc, LG_CLIP_NONE, lg_rgba(lg_darken(spec.secondary, 0.55), 255u8), o[3].x, o[3].y, ob[3].x, ob[3].y, 0.9)
-    }
-
-    // 3. Mitered 6-segment beveled outer hexagon frame (top-left light source).
-    let inn: [LgPt; 6] = lg_hex_verts(cx, cy, r_inner)
-    lg_set_clip(mut sc, LG_CLIP_INNER, inn)
-
-    let f_tl: u32 = lg_mix_rgb(spec.primary, spec.secondary, 0.18)
-    let f_tr: u32 = lg_mix_rgb(spec.primary, spec.secondary, 0.36)
-    let f_l: u32 = lg_mix_rgb(spec.primary, spec.secondary, 0.28)
-    let f_r: u32 = lg_mix_rgb(spec.secondary, spec.primary, 0.20)
-    let f_bl: u32 = lg_mix_rgb(spec.secondary, spec.primary, 0.30)
-    let f_br: u32 = lg_darken(spec.secondary, 0.12)
-    let seg_cols: [u32; 6] = [f_tr, f_r, f_br, f_bl, f_l, f_tl]
-    let si: u64 = 0u64
-    while si < 6u64 {
-        let sn: u64 = if si + 1u64 < 6u64 { si + 1u64 } else { 0u64 }
-        lg_push_quad(mut sc, LG_CLIP_NONE, lg_rgba(seg_cols[si], 255u8), o[si], o[sn], inn[sn], inn[si])
-        si += 1u64
-    }
-
-    // Subtle dark corner blocks on the frame (echoing marrow-icon-256.png mitered corners)
-    let warm_line: u32 = lg_mix_rgb(spec.accent, spec.symbol_color, 0.45)
-    let mi: u64 = 0u64
-    while mi < 6u64 {
-        lg_push_seg(mut sc, LG_CLIP_NONE, lg_rgba(warm_line, 120u8), o[mi].x, o[mi].y, inn[mi].x, inn[mi].y, 0.75)
-        mi += 1u64
-    }
-    // Crisp dark outer edge
-    lg_push_poly_outline(mut sc, LG_CLIP_NONE, lg_rgba(lg_darken(spec.secondary, 0.40), 255u8), o, 1.1)
-
-    // 4. Interior plate (all strictly inside the Marrow hexagon).
-    let has_iso_walls: bool = spec.plate == "recessed" || spec.plate == "double" || spec.plate == "riveted"
-    if has_iso_walls {
-        // Signature Marrow isometric hollow-cube diorama with raised lit floor slab!
-        let slab_h: f64 = 12.0 + d_frac * 9.0
-        let f_back: LgPt = lg_pt(cx, cy - slab_h)
-        let f_right: LgPt = lg_pt(inn[2].x, inn[2].y - slab_h)
-        let f_front: LgPt = lg_pt(inn[3].x, inn[3].y - slab_h)
-        let f_left: LgPt = lg_pt(inn[4].x, inn[4].y - slab_h)
-
-        let wall_l_v: [LgPt; 4] = [inn[5], inn[0], f_back, f_left]
-        let wall_r_v: [LgPt; 4] = [inn[0], inn[1], f_right, f_back]
-        let floor_v: [LgPt; 4] = [f_back, f_right, f_front, f_left]
-        lg_set_clip(mut sc, LG_CLIP_WALL_L, wall_l_v)
-        lg_set_clip(mut sc, LG_CLIP_WALL_R, wall_r_v)
-        lg_set_clip(mut sc, LG_CLIP_FLOOR, floor_v)
-
-        let wall_l_col: u32 = lg_mix_rgb(spec.primary, spec.secondary, 0.24)
-        let wall_r_col: u32 = lg_mix_rgb(spec.primary, spec.secondary, 0.42)
-        let floor_col: u32 = lg_mix_rgb(spec.primary, spec.accent, 0.56)
-        let floor_hi: u32 = lg_mix_rgb(spec.accent, spec.symbol_color, 0.30)
-        let skirt_l_col: u32 = lg_mix_rgb(spec.primary, spec.accent, 0.16)
-        let skirt_r_col: u32 = lg_mix_rgb(spec.primary, spec.secondary, 0.28)
-
-        lg_push_poly(mut sc, LG_CLIP_INNER, lg_rgba(wall_l_col, 255u8), wall_l_v)
-        lg_push_poly(mut sc, LG_CLIP_INNER, lg_rgba(wall_r_col, 255u8), wall_r_v)
-        lg_push_poly(mut sc, LG_CLIP_INNER, lg_rgba(floor_col, 255u8), floor_v)
-
-        // Subtle glowing highlight patch on the front-center of the floor
-        let fg_l: LgPt = lg_pt(cx - r_inner * 0.42, f_front.y - r_inner * 0.24)
-        let fg_r: LgPt = lg_pt(cx + r_inner * 0.42, f_front.y - r_inner * 0.24)
-        let fg_b: LgPt = lg_pt(cx, f_front.y - r_inner * 0.48)
-        lg_push_quad(mut sc, LG_CLIP_FLOOR, lg_rgba(floor_hi, 48u8), fg_b, fg_r, f_front, fg_l)
-
-        // Subtle interior pattern on walls & floor
-        lg_emit_pattern(mut sc, spec.pattern, cx, cy, r_inner, true, spec.symbol_color, spec.secondary)
-
-        // Floor front-left and front-right vertical skirt slabs
-        lg_push_quad(mut sc, LG_CLIP_INNER, lg_rgba(skirt_l_col, 255u8), f_left, f_front, inn[3], inn[4])
-        lg_push_quad(mut sc, LG_CLIP_INNER, lg_rgba(skirt_r_col, 255u8), f_front, f_right, inn[2], inn[3])
-
-        // Subtle vertical block-tile grooves along the floor skirt
-        let gk: u64 = 1u64
-        while gk <= 3u64 {
-            let t: f64 = gk.to_f64() * 0.25
-            let lx: f64 = f_left.x + (f_front.x - f_left.x) * t
-            let ly: f64 = f_left.y + (f_front.y - f_left.y) * t
-            lg_push_seg(mut sc, LG_CLIP_INNER, lg_rgba(spec.secondary, 95u8), lx, ly, lx, ly + slab_h, 0.9)
-            let rx: f64 = f_front.x + (f_right.x - f_front.x) * t
-            let ry: f64 = f_front.y + (f_right.y - f_front.y) * t
-            lg_push_seg(mut sc, LG_CLIP_INNER, lg_rgba(spec.secondary, 110u8), rx, ry, rx, ry + slab_h, 0.9)
-            gk += 1u64
-        }
-
-        // Back-corner vertical seam & crisp floor front highlight edge
-        lg_push_seg(mut sc, LG_CLIP_INNER, lg_rgba(spec.secondary, 175u8), inn[0].x, inn[0].y, f_back.x, f_back.y, 1.4)
-        lg_push_seg(mut sc, LG_CLIP_INNER, lg_rgba(warm_line, 90u8), inn[0].x - 1.2, inn[0].y, f_back.x - 1.2, f_back.y, 0.6)
-        lg_push_seg(mut sc, LG_CLIP_INNER, lg_rgba(spec.secondary, 120u8), f_left.x, f_left.y, f_back.x, f_back.y, 0.9)
-        lg_push_seg(mut sc, LG_CLIP_INNER, lg_rgba(spec.secondary, 120u8), f_back.x, f_back.y, f_right.x, f_right.y, 0.9)
-        lg_push_seg(mut sc, LG_CLIP_INNER, lg_rgba(floor_hi, 210u8), f_left.x, f_left.y, f_front.x, f_front.y, 1.3)
-        lg_push_seg(mut sc, LG_CLIP_INNER, lg_rgba(floor_hi, 155u8), f_front.x, f_front.y, f_right.x, f_right.y, 1.2)
-        lg_push_seg(mut sc, LG_CLIP_INNER, lg_rgba(floor_hi, 120u8), f_front.x, f_front.y, inn[3].x, inn[3].y, 0.9)
-    } else if spec.plate == "facet" {
-        // 6-facet gem-cut interior with subtle radial lighting.
-        let fc: [u32; 6] = [
-            lg_mix_rgb(spec.primary, spec.secondary, 0.14),
-            lg_mix_rgb(spec.primary, spec.secondary, 0.38),
-            lg_mix_rgb(spec.primary, spec.secondary, 0.52),
-            lg_mix_rgb(spec.primary, spec.accent, 0.24),
-            lg_mix_rgb(spec.primary, spec.accent, 0.10),
-            lg_mix_rgb(spec.primary, spec.accent, 0.32),
-        ]
-        let fi: u64 = 0u64
-        while fi < 6u64 {
-            let fnx: u64 = if fi + 1u64 < 6u64 { fi + 1u64 } else { 0u64 }
-            lg_push_tri(mut sc, LG_CLIP_INNER, lg_rgba(fc[fi], 255u8), lg_pt(cx, cy), inn[fi], inn[fnx])
-            fi += 1u64
-        }
-        let mid_hex: [LgPt; 6] = lg_hex_verts(cx, cy, r_inner * 0.68)
-        lg_push_poly(mut sc, LG_CLIP_INNER, lg_rgba(lg_mix_rgb(spec.primary, spec.secondary, 0.28), 185u8), mid_hex)
-        lg_emit_pattern(mut sc, spec.pattern, cx, cy, r_inner, false, spec.symbol_color, spec.secondary)
-        lg_push_poly_outline(mut sc, LG_CLIP_INNER, lg_rgba(warm_line, 95u8), mid_hex, 1.0)
-    } else if spec.plate == "bevel" {
-        // Deep 3-tone beveled hex interior with warm bottom-edge glow.
-        let base_c: u32 = lg_mix_rgb(spec.primary, spec.secondary, 0.22)
-        lg_push_poly(mut sc, LG_CLIP_INNER, lg_rgba(base_c, 255u8), inn)
-        // Subtle lower-half lit bevel plane
-        lg_push_quad(
-            mut sc, LG_CLIP_INNER,
-            lg_rgba(lg_mix_rgb(spec.primary, spec.accent, 0.50), 205u8),
-            lg_pt(cx, cy + r_inner * 0.04), inn[2], inn[3], inn[4],
-        )
-        // Subtle upper-right shade
-        lg_push_tri(
-            mut sc, LG_CLIP_INNER,
-            lg_rgba(spec.secondary, 85u8),
-            inn[0], inn[1], inn[2],
-        )
-        lg_emit_pattern(mut sc, spec.pattern, cx, cy, r_inner, false, spec.symbol_color, spec.secondary)
-        // Inner stepped bevel ring
-        let step_hex: [LgPt; 6] = lg_hex_verts(cx, cy, r_inner - 7.0)
-        lg_push_poly_outline(mut sc, LG_CLIP_INNER, lg_rgba(spec.secondary, 130u8), step_hex, 2.2)
-        lg_push_poly_outline(mut sc, LG_CLIP_INNER, lg_rgba(warm_line, 70u8), step_hex, 0.8)
-    } else {
-        // "flat": clean two-tone Marrow hex interior.
-        lg_push_poly(mut sc, LG_CLIP_INNER, lg_rgba(spec.primary, 255u8), inn)
-        lg_push_quad(mut sc, LG_CLIP_INNER, lg_rgba(spec.secondary, 70u8), inn[0], inn[1], inn[2], inn[3])
-        lg_emit_pattern(mut sc, spec.pattern, cx, cy, r_inner, false, spec.symbol_color, spec.secondary)
-    }
-
-    // Double-plate accent inner ring
-    if spec.plate == "double" {
-        let dbl: [LgPt; 6] = lg_hex_verts(cx, cy, r_inner - 6.0)
-        lg_push_poly_outline(mut sc, LG_CLIP_INNER, lg_rgba(spec.secondary, 210u8), dbl, 3.0)
-        lg_push_poly_outline(mut sc, LG_CLIP_INNER, lg_rgba(spec.accent, 215u8), dbl, 1.3)
-    }
-
-    // Crisp recessed inner-frame shadow & warm specular hairline (matches marrow-icon-256.png).
-    lg_push_poly_outline(mut sc, LG_CLIP_INNER, lg_rgba(lg_darken(spec.secondary, 0.35), 140u8), inn, 3.2)
-    lg_push_poly_outline(mut sc, LG_CLIP_NONE, lg_rgba(warm_line, 165u8), inn, 0.95)
-
-    // Riveted plate: 6 crisp beveled corner rivets along the outer frame.
-    if spec.plate == "riveted" {
-        let r_riv: f64 = r_inner + frame_w * 0.50
-        let rv: [LgPt; 6] = lg_hex_verts(cx, cy, r_riv)
-        let ri: u64 = 0u64
-        while ri < 6u64 {
-            lg_push_circle(mut sc, LG_CLIP_NONE, lg_rgba(lg_darken(spec.secondary, 0.45), 255u8), rv[ri].x + 0.8, rv[ri].y + 0.9, 3.4)
-            lg_push_circle(mut sc, LG_CLIP_NONE, lg_rgba(lg_mix_rgb(spec.symbol_color, spec.primary, 0.25), 255u8), rv[ri].x, rv[ri].y, 2.8)
-            lg_push_circle(mut sc, LG_CLIP_NONE, lg_rgba(0xFFFDF8u32, 220u8), rv[ri].x - 0.8, rv[ri].y - 0.8, 1.0)
-            ri += 1u64
-        }
-    }
-
-    // 5. Center 3D-extruded symbol with cast shadow & crisp warm-white sticker outline.
-    let sb: LgSymBuf = lg_build_symbol(spec.symbol)
-    let sym_scale: f64 = if spec.plate == "double" {
-        66.0
-    } else if spec.plate == "bevel" || spec.plate == "riveted" {
-        68.0
-    } else {
-        72.0
-    }
-    let rad: f64 = spec.tilt_deg.to_f64() * (std.f64.PI / 180.0)
-    let cs: f64 = std.f64.cos(rad)
-    let sn: f64 = std.f64.sin(rad)
-
-    let sym_ex: f64 = d_frac * 7.5
-    let sym_ey: f64 = d_frac * 9.0
-    let sym_cx: f64 = cx - sym_ex * 0.35
-    let sym_cy: f64 = cy - sym_ey * 0.35 - (if has_iso_walls { 2.0 } else { 0.0 })
-    let outline_w: f64 = if is_pixel { 5.0 } else { 5.6 }
-
-    // 5a. Union cast shadow onto the interior (no double-darkening on overlapping parts).
-    if d_frac > 0.05 {
-        let sh_x: f64 = sym_ex + 7.0 + d_frac * 7.0
-        let sh_y: f64 = sym_ey + 9.0 + d_frac * 8.0
-        let sh_col: u32 = lg_rgba(lg_darken(spec.secondary, 0.55), 115u8)
-        lg_push_shadow_begin(mut sc, LG_CLIP_INNER, sh_col)
-        lg_emit_sym_layer(mut sc, sb, LG_SYM_BODY, LG_CLIP_INNER, sh_col, sym_cx, sym_cy, sym_scale, cs, sn, sh_x, sh_y, 2.5)
-        lg_push_shadow_end(mut sc, LG_CLIP_INNER, sh_col)
-    }
-
-    // 5b. Crisp warm-white sticker outline wrapping both front and extruded symbol.
-    if d_frac > 0.05 {
-        lg_emit_sym_layer(mut sc, sb, LG_SYM_BODY, LG_CLIP_NONE, LG_STICKER_RGBA, sym_cx, sym_cy, sym_scale, cs, sn, sym_ex, sym_ey, outline_w)
-        lg_emit_sym_layer(mut sc, sb, LG_SYM_BODY, LG_CLIP_NONE, LG_STICKER_RGBA, sym_cx, sym_cy, sym_scale, cs, sn, sym_ex * 0.5, sym_ey * 0.5, outline_w)
-    }
-    lg_emit_sym_layer(mut sc, sb, LG_SYM_BODY, LG_CLIP_NONE, LG_STICKER_RGBA, sym_cx, sym_cy, sym_scale, cs, sn, 0.0, 0.0, outline_w)
-
-    // 5c. Shaded 3D extruded side face (swept smoothly from back to front).
-    let sym_side: u32 = lg_mix_rgb(spec.symbol_color, lg_mix_rgb(spec.primary, spec.secondary, 0.55), 0.42)
-    let sym_side_dark: u32 = lg_mix_rgb(sym_side, spec.secondary, 0.30)
-    if d_frac > 0.05 {
-        let steps: u64 = 7u64
-        let st: u64 = steps
-        while st >= 1u64 {
-            let frac: f64 = st.to_f64() / steps.to_f64()
-            let col: u32 = if st == steps { sym_side_dark } else { sym_side }
-            lg_emit_sym_layer(mut sc, sb, LG_SYM_BODY, LG_CLIP_NONE, lg_rgba(col, 255u8), sym_cx, sym_cy, sym_scale, cs, sn, sym_ex * frac, sym_ey * frac, 0.0)
-            st -= 1u64
-        }
-    }
-
-    // 5d. Front face + recessed dark/shade/accent/highlight details.
-    let sym_shade: u32 = lg_mix_rgb(spec.symbol_color, spec.secondary, 0.22)
-    let inlay_dark: u32 = lg_mix_rgb(spec.accent, spec.secondary, 0.48)
-    let sym_dark: u32 = lg_mix_rgb(spec.secondary, 0x0A080Au32, 0.22)
-    let sym_hi: u32 = lg_lighten(spec.symbol_color, 0.72)
-
-    let sym_key: u32 = lg_mix_rgb(spec.symbol_color, sym_side, 0.58)
-    lg_emit_sym_layer(mut sc, sb, LG_SYM_BODY, LG_CLIP_NONE, lg_rgba(sym_key, 255u8), sym_cx, sym_cy, sym_scale, cs, sn, 0.0, 0.0, 1.0)
-    lg_emit_sym_layer(mut sc, sb, LG_SYM_BODY, LG_CLIP_NONE, lg_rgba(spec.symbol_color, 255u8), sym_cx, sym_cy, sym_scale, cs, sn, 0.0, 0.0, 0.0)
-    let di: u64 = 0u64
-    while di < sb.prims.len() {
-        let pr: LgSymPrim = sb.prims[di]
-        if pr.layer != LG_SYM_BODY {
-            let dcol: u32 = if pr.layer == LG_SYM_INLAY {
-                spec.accent
-            } else if pr.layer == LG_SYM_INLAY_DARK {
-                inlay_dark
-            } else if pr.layer == LG_SYM_DARK {
-                sym_dark
-            } else if pr.layer == LG_SYM_HI {
-                sym_hi
-            } else if pr.layer == LG_SYM_FACE {
-                spec.symbol_color
-            } else {
-                sym_shade
-            }
-            let drgba: u32 = lg_rgba(dcol, 255u8)
-            if pr.geom == LG_GEOM_POLY {
-                let start: u64 = sc.pts.len()
-                let k: u64 = 0u64
-                while k < pr.count {
-                    sc.pts.push(lg_xf_pt(sb.pts[pr.start + k], sym_cx, sym_cy, sym_scale, cs, sn, 0.0, 0.0))
-                    k += 1u64
-                }
-                sc.ops.push(LgOp {
-                    kind: LG_OP_POLY, clip: LG_CLIP_NONE, rgba: drgba,
-                    start: start, count: pr.count,
-                    a: 0.0, b: 0.0, c: 0.0, d: 0.0, r: 0.0,
-                })
-            } else if pr.geom == LG_GEOM_CIRCLE {
-                let tp: LgPt = lg_xf_pt(lg_pt(pr.a, pr.b), sym_cx, sym_cy, sym_scale, cs, sn, 0.0, 0.0)
-                lg_push_circle(mut sc, LG_CLIP_NONE, drgba, tp.x, tp.y, pr.r * sym_scale)
-            } else {
-                let p0: LgPt = lg_xf_pt(lg_pt(pr.a, pr.b), sym_cx, sym_cy, sym_scale, cs, sn, 0.0, 0.0)
-                let p1: LgPt = lg_xf_pt(lg_pt(pr.c, pr.d), sym_cx, sym_cy, sym_scale, cs, sn, 0.0, 0.0)
-                lg_push_seg(mut sc, LG_CLIP_NONE, drgba, p0.x, p0.y, p1.x, p1.y, pr.r * sym_scale)
-            }
-        }
-        di += 1u64
-    }
-
-    sc
-}
-
-// ---------------------------------------------------------------------------
-// Deterministic SVG emitter
-// ---------------------------------------------------------------------------
-
-priv fn lg_push_f1(mut b: std.bytes.Bytes, v: f64) {
-    let scaled: i64 = std.f64.round(v * 10.0).to_i64()
-    if scaled == 0i64 {
-        b.push_byte('0')
-        return
-    }
-    let neg: bool = scaled < 0i64
-    let mag: u64 = if neg { (0i64 - scaled).to_u64() } else { scaled.to_u64() }
-    if neg {
-        b.push_byte('-')
-    }
-    let whole: u64 = mag / 10u64
-    let frac: u64 = mag % 10u64
-    b.push_u64(whole)
-    if frac != 0u64 {
-        b.push_byte('.')
-        b.push_u64(frac)
-    }
-}
-
-priv fn lg_push_opacity(mut b: std.bytes.Bytes, a: u32) {
-    let pct: u64 = (a.to_u64() * 1000u64 + 127u64) / 255u64
-    if pct >= 1000u64 {
-        b.push_byte('1')
-        return
-    }
-    b.push_str("0.")
-    if pct < 100u64 { b.push_byte('0') }
-    if pct < 10u64 { b.push_byte('0') }
-    b.push_u64(pct)
-}
-
-priv fn lg_push_hex_rgb(mut b: std.bytes.Bytes, rgba: u32) {
-    let s: str = logo_format_rgb(rgba >> 8u32)
-    b.push_str(s)
-}
-
-priv fn lg_push_pts_attr(mut b: std.bytes.Bytes, pts: [LgPt], start: u64, count: u64) {
-    let i: u64 = 0u64
-    while i < count {
-        if i > 0u64 {
-            b.push_byte(' ')
-        }
-        let p: LgPt = pts[start + i]
-        lg_push_f1(mut b, p.x)
-        b.push_byte(',')
-        lg_push_f1(mut b, p.y)
-        i += 1u64
-    }
-}
-
-priv fn lg_push_clip_attr(mut b: std.bytes.Bytes, clip: u8, prefix: str) {
-    if clip == LG_CLIP_NONE {
-        return
-    }
-    b.push_str(" clip-path=\"url(#")
-    b.push_str(prefix)
-    b.push_byte('c')
-    b.push_u64(clip.to_u64())
-    b.push_str(")\"")
-}
-
-priv fn lg_emit_scene_svg_body(mut b: std.bytes.Bytes, sc: LgScene, id_prefix: str) {
-    b.push_str("<defs>")
-    let ci: u64 = 1u64
-    while ci < 5u64 {
-        let cp: LgClipPoly = sc.clips[ci]
-        if cp.active {
-            b.push_str("<clipPath id=\"")
-            b.push_str(id_prefix)
-            b.push_byte('c')
-            b.push_u64(ci)
-            b.push_str("\"><polygon points=\"")
-            lg_push_pts_attr(mut b, sc.pts.view_of(), cp.start, cp.count)
-            b.push_str("\"/></clipPath>")
-        }
-        ci += 1u64
-    }
-    b.push_str("</defs>")
-
-    if (sc.bg & 0xFFu32) > 0u32 {
-        b.push_str("<rect width=\"256\" height=\"256\" fill=\"")
-        lg_push_hex_rgb(mut b, sc.bg)
-        b.push_byte('"')
-        let ba: u32 = sc.bg & 0xFFu32
-        if ba < 255u32 {
-            b.push_str(" fill-opacity=\"")
-            lg_push_opacity(mut b, ba)
-            b.push_byte('"')
-        }
-        b.push_str("/>")
-    }
-
-    let in_shadow: bool = false
-    let i: u64 = 0u64
-    while i < sc.ops.len() {
-        let op: LgOp = sc.ops[i]
-        if op.kind == LG_OP_SHADOW_BEGIN {
-            in_shadow = true
-            b.push_str("<g opacity=\"")
-            lg_push_opacity(mut b, op.rgba & 0xFFu32)
-            b.push_byte('"')
-            lg_push_clip_attr(mut b, op.clip, id_prefix)
-            b.push_byte('>')
-        } else if op.kind == LG_OP_SHADOW_END {
-            in_shadow = false
-            b.push_str("</g>")
-        } else if op.kind == LG_OP_POLY {
-            b.push_str("<polygon points=\"")
-            lg_push_pts_attr(mut b, sc.pts.view_of(), op.start, op.count)
-            b.push_str("\" fill=\"")
-            lg_push_hex_rgb(mut b, op.rgba)
-            b.push_byte('"')
-            let a: u32 = op.rgba & 0xFFu32
-            if !in_shadow && a < 255u32 {
-                b.push_str(" fill-opacity=\"")
-                lg_push_opacity(mut b, a)
-                b.push_byte('"')
-            }
-            if !in_shadow {
-                lg_push_clip_attr(mut b, op.clip, id_prefix)
-            }
-            b.push_str("/>")
-        } else if op.kind == LG_OP_CIRCLE {
-            b.push_str("<circle cx=\"")
-            lg_push_f1(mut b, op.a)
-            b.push_str("\" cy=\"")
-            lg_push_f1(mut b, op.b)
-            b.push_str("\" r=\"")
-            lg_push_f1(mut b, op.r)
-            b.push_str("\" fill=\"")
-            lg_push_hex_rgb(mut b, op.rgba)
-            b.push_byte('"')
-            let a: u32 = op.rgba & 0xFFu32
-            if !in_shadow && a < 255u32 {
-                b.push_str(" fill-opacity=\"")
-                lg_push_opacity(mut b, a)
-                b.push_byte('"')
-            }
-            if !in_shadow {
-                lg_push_clip_attr(mut b, op.clip, id_prefix)
-            }
-            b.push_str("/>")
-        } else if op.kind == LG_OP_CAPSULE {
-            b.push_str("<line x1=\"")
-            lg_push_f1(mut b, op.a)
-            b.push_str("\" y1=\"")
-            lg_push_f1(mut b, op.b)
-            b.push_str("\" x2=\"")
-            lg_push_f1(mut b, op.c)
-            b.push_str("\" y2=\"")
-            lg_push_f1(mut b, op.d)
-            b.push_str("\" stroke=\"")
-            lg_push_hex_rgb(mut b, op.rgba)
-            b.push_str("\" stroke-width=\"")
-            lg_push_f1(mut b, op.r * 2.0)
-            b.push_str("\" stroke-linecap=\"round\"")
-            let a: u32 = op.rgba & 0xFFu32
-            if !in_shadow && a < 255u32 {
-                b.push_str(" stroke-opacity=\"")
-                lg_push_opacity(mut b, a)
-                b.push_byte('"')
-            }
-            if !in_shadow {
-                lg_push_clip_attr(mut b, op.clip, id_prefix)
-            }
-            b.push_str("/>")
-        }
-        i += 1u64
-    }
-}
-
-/// Renders `spec` to a deterministic, standalone SVG string of `size x size` pixels
-/// (`size` is clamped to `16..=1024`).
-pub fn logo_render_svg(spec: LogoSpec, size: u32) -> str {
-    let sz: u32 = logo_clamp_size(size)
-    let sc: LgScene = lg_build_scene(spec)
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
-    b.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
-    b.push_u64(sz.to_u64())
-    b.push_str("\" height=\"")
-    b.push_u64(sz.to_u64())
-    b.push_str("\" viewBox=\"0 0 256 256\"")
-    if sc.pixel {
-        b.push_str(" shape-rendering=\"crispEdges\"")
-    }
-    b.push_byte('>')
-    lg_emit_scene_svg_body(mut b, sc, "m")
-    b.push_str("</svg>\n")
-    std.text.from_utf8_lossy(b.view_of())
-}
-
-// ---------------------------------------------------------------------------
-// Fast pure-Blood supersampled scanline rasterizer (premultiplied RGBA8)
-// ---------------------------------------------------------------------------
-
-priv fn lg_pt_in_convex(pts: [LgPt], start: u64, count: u64, x: f64, y: f64) -> bool {
-    if count < 3u64 {
-        return false
-    }
-    let pos: bool = false
-    let neg: bool = false
-    let i: u64 = 0u64
-    while i < count {
-        let j: u64 = if i + 1u64 < count { i + 1u64 } else { 0u64 }
-        let p0: LgPt = pts[start + i]
-        let p1: LgPt = pts[start + j]
-        let cross: f64 = (p1.x - p0.x) * (y - p0.y) - (p1.y - p0.y) * (x - p0.x)
-        if cross > 1e-9 { pos = true }
-        if cross < -1e-9 { neg = true }
-        if pos && neg {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
-priv fn lg_clip_ok(sc: LgScene, clip: u8, vx: f64, vy: f64) -> bool {
-    if clip == LG_CLIP_NONE {
-        return true
-    }
-    let cp: LgClipPoly = sc.clips[clip.to_u64()]
-    if !cp.active {
-        return true
-    }
-    lg_pt_in_convex(sc.pts.view_of(), cp.start, cp.count, vx, vy)
-}
-
-priv fn lg_blend_pm(mut buf: Vec<u8>, idx: u64, sr: u32, sg: u32, sb: u32, sa: u32) {
-    if sa == 255u32 {
-        buf[idx] = sr.to_u8()
-        buf[idx + 1u64] = sg.to_u8()
-        buf[idx + 2u64] = sb.to_u8()
-        buf[idx + 3u64] = 255u8
-        return
-    }
-    if sa == 0u32 {
-        return
-    }
-    let inv: u32 = 255u32 - sa
-    let psr: u32 = (sr * sa + 127u32) / 255u32
-    let psg: u32 = (sg * sa + 127u32) / 255u32
-    let psb: u32 = (sb * sa + 127u32) / 255u32
-    let dr: u32 = buf[idx].to_u32()
-    let dg: u32 = buf[idx + 1u64].to_u32()
-    let db: u32 = buf[idx + 2u64].to_u32()
-    let da: u32 = buf[idx + 3u64].to_u32()
-    let nr: u32 = psr + (dr * inv + 127u32) / 255u32
-    let ng: u32 = psg + (dg * inv + 127u32) / 255u32
-    let nb: u32 = psb + (db * inv + 127u32) / 255u32
-    let na: u32 = sa + (da * inv + 127u32) / 255u32
-    buf[idx] = (if nr > 255u32 { 255u32 } else { nr }).to_u8()
-    buf[idx + 1u64] = (if ng > 255u32 { 255u32 } else { ng }).to_u8()
-    buf[idx + 2u64] = (if nb > 255u32 { 255u32 } else { nb }).to_u8()
-    buf[idx + 3u64] = (if na > 255u32 { 255u32 } else { na }).to_u8()
-}
-
-priv fn lg_sort_f64(mut xs: Vec<f64>) {
-    let n: u64 = xs.len()
-    let i: u64 = 1u64
-    while i < n {
-        let key: f64 = xs[i]
-        let j: u64 = i
-        while j > 0u64 && xs[j - 1u64] > key {
-            xs[j] = xs[j - 1u64]
-            j -= 1u64
-        }
-        xs[j] = key
-        i += 1u64
-    }
-}
-
-priv fn lg_rast_poly(
-    sc: LgScene,
-    op: LgOp,
-    dim: u64,
-    to_px: f64,
-    to_view: f64,
-    to_mask: bool,
-    mut buf: Vec<u8>,
-    mut mask: Vec<u8>,
-    mut xs: Vec<f64>,
-) {
-    let min_y: f64 = 1e9
-    let max_y: f64 = -1e9
-    let i: u64 = 0u64
-    while i < op.count {
-        let py: f64 = sc.pts[op.start + i].y * to_px
-        if py < min_y { min_y = py }
-        if py > max_y { max_y = py }
-        i += 1u64
-    }
-    let y0i: i64 = std.f64.floor(min_y).to_i64()
-    let y1i: i64 = std.f64.ceil(max_y).to_i64()
-    let dim_i: i64 = dim.to_i64()
-    let y0: u64 = (if y0i < 0i64 { 0i64 } else if y0i > dim_i { dim_i } else { y0i }).to_u64()
-    let y1: u64 = (if y1i < 0i64 { 0i64 } else if y1i > dim_i { dim_i } else { y1i }).to_u64()
-    if y0 >= y1 {
-        return
-    }
-    let sr: u32 = (op.rgba >> 24u32) & 0xFFu32
-    let sg: u32 = (op.rgba >> 16u32) & 0xFFu32
-    let sb: u32 = (op.rgba >> 8u32) & 0xFFu32
-    let sa: u32 = op.rgba & 0xFFu32
-
-    let y: u64 = y0
-    while y < y1 {
-        let sy: f64 = y.to_f64() + 0.5
-        let vy: f64 = sy * to_view
-        xs.clear()
-        let e: u64 = 0u64
-        while e < op.count {
-            let en: u64 = if e + 1u64 < op.count { e + 1u64 } else { 0u64 }
-            let p0: LgPt = sc.pts[op.start + e]
-            let p1: LgPt = sc.pts[op.start + en]
-            let ey0: f64 = p0.y * to_px
-            let ey1: f64 = p1.y * to_px
-            if (ey0 <= sy && ey1 > sy) || (ey1 <= sy && ey0 > sy) {
-                let t: f64 = (sy - ey0) / (ey1 - ey0)
-                let ix: f64 = (p0.x + (p1.x - p0.x) * t) * to_px
-                xs.push(ix)
-            }
-            e += 1u64
-        }
-        lg_sort_f64(mut xs)
-        let k: u64 = 0u64
-        while k + 1u64 < xs.len() {
-            let x0i: i64 = std.f64.ceil(xs[k] - 0.5).to_i64()
-            let x1i: i64 = std.f64.ceil(xs[k + 1u64] - 0.5).to_i64()
-            let x0: u64 = (if x0i < 0i64 { 0i64 } else if x0i > dim_i { dim_i } else { x0i }).to_u64()
-            let x1: u64 = (if x1i < 0i64 { 0i64 } else if x1i > dim_i { dim_i } else { x1i }).to_u64()
-            let x: u64 = x0
-            while x < x1 {
-                if op.clip == LG_CLIP_NONE || lg_clip_ok(sc, op.clip, (x.to_f64() + 0.5) * to_view, vy) {
-                    let p: u64 = y * dim + x
-                    if to_mask {
-                        mask[p] = 1u8
-                    } else {
-                        lg_blend_pm(mut buf, p * 4u64, sr, sg, sb, sa)
-                    }
-                }
-                x += 1u64
-            }
-            k += 2u64
-        }
-        y += 1u64
-    }
-}
-
-priv fn lg_rast_circle(
-    sc: LgScene,
-    op: LgOp,
-    dim: u64,
-    to_px: f64,
-    to_view: f64,
-    to_mask: bool,
-    mut buf: Vec<u8>,
-    mut mask: Vec<u8>,
-) {
-    let cx: f64 = op.a * to_px
-    let cy: f64 = op.b * to_px
-    let r: f64 = op.r * to_px
-    let r2: f64 = r * r
-    let dim_i: i64 = dim.to_i64()
-    let y0i: i64 = std.f64.floor(cy - r).to_i64()
-    let y1i: i64 = std.f64.ceil(cy + r).to_i64()
-    let y0: u64 = (if y0i < 0i64 { 0i64 } else if y0i > dim_i { dim_i } else { y0i }).to_u64()
-    let y1: u64 = (if y1i < 0i64 { 0i64 } else if y1i > dim_i { dim_i } else { y1i }).to_u64()
-    let sr: u32 = (op.rgba >> 24u32) & 0xFFu32
-    let sg: u32 = (op.rgba >> 16u32) & 0xFFu32
-    let sb: u32 = (op.rgba >> 8u32) & 0xFFu32
-    let sa: u32 = op.rgba & 0xFFu32
-    let y: u64 = y0
-    while y < y1 {
-        let sy: f64 = y.to_f64() + 0.5
-        let dy: f64 = sy - cy
-        let rem: f64 = r2 - dy * dy
-        if rem >= 0.0 {
-            let span: f64 = std.f64.sqrt(rem)
-            let x0i: i64 = std.f64.ceil(cx - span - 0.5).to_i64()
-            let x1i: i64 = std.f64.ceil(cx + span - 0.5).to_i64()
-            let x0: u64 = (if x0i < 0i64 { 0i64 } else if x0i > dim_i { dim_i } else { x0i }).to_u64()
-            let x1: u64 = (if x1i < 0i64 { 0i64 } else if x1i > dim_i { dim_i } else { x1i }).to_u64()
-            let vy: f64 = sy * to_view
-            let x: u64 = x0
-            while x < x1 {
-                if op.clip == LG_CLIP_NONE || lg_clip_ok(sc, op.clip, (x.to_f64() + 0.5) * to_view, vy) {
-                    let p: u64 = y * dim + x
-                    if to_mask {
-                        mask[p] = 1u8
-                    } else {
-                        lg_blend_pm(mut buf, p * 4u64, sr, sg, sb, sa)
-                    }
-                }
-                x += 1u64
-            }
-        }
-        y += 1u64
-    }
-}
-
-priv fn lg_rast_capsule(
-    sc: LgScene,
-    op: LgOp,
-    dim: u64,
-    to_px: f64,
-    to_view: f64,
-    to_mask: bool,
-    mut buf: Vec<u8>,
-    mut mask: Vec<u8>,
-) {
-    let ax: f64 = op.a * to_px
-    let ay: f64 = op.b * to_px
-    let bx: f64 = op.c * to_px
-    let by: f64 = op.d * to_px
-    let r: f64 = op.r * to_px
-    let r2: f64 = r * r
-    let abx: f64 = bx - ax
-    let aby: f64 = by - ay
-    let len2: f64 = abx * abx + aby * aby
-    let dim_i: i64 = dim.to_i64()
-    let min_x: f64 = std.f64.min(ax, bx) - r
-    let max_x: f64 = std.f64.max(ax, bx) + r
-    let min_y: f64 = std.f64.min(ay, by) - r
-    let max_y: f64 = std.f64.max(ay, by) + r
-    let x0i: i64 = std.f64.floor(min_x).to_i64()
-    let x1i: i64 = std.f64.ceil(max_x).to_i64()
-    let y0i: i64 = std.f64.floor(min_y).to_i64()
-    let y1i: i64 = std.f64.ceil(max_y).to_i64()
-    let x0: u64 = (if x0i < 0i64 { 0i64 } else if x0i > dim_i { dim_i } else { x0i }).to_u64()
-    let x1: u64 = (if x1i < 0i64 { 0i64 } else if x1i > dim_i { dim_i } else { x1i }).to_u64()
-    let y0: u64 = (if y0i < 0i64 { 0i64 } else if y0i > dim_i { dim_i } else { y0i }).to_u64()
-    let y1: u64 = (if y1i < 0i64 { 0i64 } else if y1i > dim_i { dim_i } else { y1i }).to_u64()
-    if x0 >= x1 || y0 >= y1 {
-        return
-    }
-    let sr: u32 = (op.rgba >> 24u32) & 0xFFu32
-    let sg: u32 = (op.rgba >> 16u32) & 0xFFu32
-    let sb: u32 = (op.rgba >> 8u32) & 0xFFu32
-    let sa: u32 = op.rgba & 0xFFu32
-    let inv_len2: f64 = if len2 > 1e-9 { 1.0 / len2 } else { 0.0 }
-    let y: u64 = y0
-    while y < y1 {
-        let sy: f64 = y.to_f64() + 0.5
-        let vy: f64 = sy * to_view
-        let apy: f64 = sy - ay
-        let x: u64 = x0
-        while x < x1 {
-            let sx: f64 = x.to_f64() + 0.5
-            let apx: f64 = sx - ax
-            let t: f64 = if len2 > 1e-9 {
-                std.f64.clamp((apx * abx + apy * aby) * inv_len2, 0.0, 1.0)
-            } else {
-                0.0
-            }
-            let dx: f64 = apx - abx * t
-            let dy: f64 = apy - aby * t
-            if dx * dx + dy * dy <= r2 {
-                if op.clip == LG_CLIP_NONE || lg_clip_ok(sc, op.clip, sx * to_view, vy) {
-                    let p: u64 = y * dim + x
-                    if to_mask {
-                        mask[p] = 1u8
-                    } else {
-                        lg_blend_pm(mut buf, p * 4u64, sr, sg, sb, sa)
-                    }
-                }
-            }
-            x += 1u64
-        }
-        y += 1u64
-    }
-}
-
-priv fn lg_rasterize_pm(sc: LgScene, dim: u64) -> Vec<u8> {
-    let n_px: u64 = dim * dim
-    let buf: Vec<u8> = Vec.with_capacity<u8>(n_px * 4u64)
-    let ba: u32 = sc.bg & 0xFFu32
-    let br: u8 = ((((sc.bg >> 24u32) & 0xFFu32) * ba + 127u32) / 255u32).to_u8()
-    let bg: u8 = ((((sc.bg >> 16u32) & 0xFFu32) * ba + 127u32) / 255u32).to_u8()
-    let bb: u8 = ((((sc.bg >> 8u32) & 0xFFu32) * ba + 127u32) / 255u32).to_u8()
-    let bau: u8 = ba.to_u8()
-    let i: u64 = 0u64
-    while i < n_px {
-        buf.push(br)
-        buf.push(bg)
-        buf.push(bb)
-        buf.push(bau)
-        i += 1u64
-    }
-
-    let mask: Vec<u8> = Vec.new<u8>()
-    let xs: Vec<f64> = Vec.with_capacity<f64>(32u64)
-    let to_px: f64 = dim.to_f64() / LG_VIEW
-    let to_view: f64 = LG_VIEW / dim.to_f64()
-    let in_shadow: bool = false
-
-    let oi: u64 = 0u64
-    while oi < sc.ops.len() {
-        let op: LgOp = sc.ops[oi]
-        if op.kind == LG_OP_SHADOW_BEGIN {
-            if mask.len() != n_px {
-                mask = Vec.with_capacity<u8>(n_px)
-                let k: u64 = 0u64
-                while k < n_px {
-                    mask.push(0u8)
-                    k += 1u64
-                }
-            } else {
-                let k: u64 = 0u64
-                while k < n_px {
-                    mask[k] = 0u8
-                    k += 1u64
-                }
-            }
-            in_shadow = true
-        } else if op.kind == LG_OP_SHADOW_END {
-            let sr: u32 = (op.rgba >> 24u32) & 0xFFu32
-            let sg: u32 = (op.rgba >> 16u32) & 0xFFu32
-            let sb: u32 = (op.rgba >> 8u32) & 0xFFu32
-            let sa: u32 = op.rgba & 0xFFu32
-            let k: u64 = 0u64
-            while k < n_px {
-                if mask[k] != 0u8 {
-                    lg_blend_pm(mut buf, k * 4u64, sr, sg, sb, sa)
-                }
-                k += 1u64
-            }
-            in_shadow = false
-        } else if op.kind == LG_OP_POLY {
-            lg_rast_poly(sc, op, dim, to_px, to_view, in_shadow, mut buf, mut mask, mut xs)
-        } else if op.kind == LG_OP_CIRCLE {
-            lg_rast_circle(sc, op, dim, to_px, to_view, in_shadow, mut buf, mut mask)
-        } else if op.kind == LG_OP_CAPSULE {
-            lg_rast_capsule(sc, op, dim, to_px, to_view, in_shadow, mut buf, mut mask)
-        }
-        oi += 1u64
-    }
-    buf
-}
-
-priv fn lg_unpremul_push(mut out: Vec<u8>, pr: u32, pg: u32, pb: u32, pa: u32) {
-    if pa == 0u32 {
-        out.push(0u8)
-        out.push(0u8)
-        out.push(0u8)
-        out.push(0u8)
-        return
-    }
-    let r: u32 = (pr * 255u32 + (pa >> 1u32)) / pa
-    let g: u32 = (pg * 255u32 + (pa >> 1u32)) / pa
-    let b: u32 = (pb * 255u32 + (pa >> 1u32)) / pa
-    out.push((if r > 255u32 { 255u32 } else { r }).to_u8())
-    out.push((if g > 255u32 { 255u32 } else { g }).to_u8())
-    out.push((if b > 255u32 { 255u32 } else { b }).to_u8())
-    out.push((if pa > 255u32 { 255u32 } else { pa }).to_u8())
-}
-
-/// Renders `spec` to tightly packed straight-alpha RGBA8 pixels (`size * size * 4` bytes,
-/// row-major). `size` is clamped to `16..=1024`.
-///
-/// Uses 4x4 supersampling for `size <= 256` (2x2 for `257..=1024`) in `"crisp"`
-/// style, or a 64x64 integer pixel grid with nearest-neighbor scaling in `"pixel"` style.
+/// Renders `spec` to straight sRGB RGBA8 bytes (`size * size * 4`, `size` clamped to `16..=1024`).
 pub fn logo_render_rgba(spec: LogoSpec, size: u32) -> Vec<u8> {
-    let sz: u64 = logo_clamp_size(size).to_u64()
-    let sc: LgScene = lg_build_scene(spec)
-    if sc.pixel {
-        let grid: u64 = if sz < 64u64 { sz } else { 64u64 }
-        let pm: Vec<u8> = lg_rasterize_pm(sc, grid)
-        let out: Vec<u8> = Vec.with_capacity<u8>(sz * sz * 4u64)
-        let y: u64 = 0u64
-        while y < sz {
-            let gy: u64 = (y * grid) / sz
-            let x: u64 = 0u64
-            while x < sz {
-                let gx: u64 = (x * grid) / sz
-                let idx: u64 = (gy * grid + gx) * 4u64
-                lg_unpremul_push(mut out, pm[idx].to_u32(), pm[idx + 1u64].to_u32(), pm[idx + 2u64].to_u32(), pm[idx + 3u64].to_u32())
-                x += 1u64
-            }
-            y += 1u64
-        }
-        return out
-    }
-
-    let ss: u64 = if sz <= 256u64 { 4u64 } else { 2u64 }
-    let dim: u64 = sz * ss
-    let pm: Vec<u8> = lg_rasterize_pm(sc, dim)
-    let out: Vec<u8> = Vec.with_capacity<u8>(sz * sz * 4u64)
-    let cnt: u32 = (ss * ss).to_u32()
-    let half: u32 = cnt >> 1u32
-    let y: u64 = 0u64
-    while y < sz {
-        let x: u64 = 0u64
-        while x < sz {
-            let ar: u32 = 0u32
-            let ag: u32 = 0u32
-            let ab: u32 = 0u32
-            let aa: u32 = 0u32
-            let sy: u64 = 0u64
-            while sy < ss {
-                let row: u64 = (y * ss + sy) * dim + x * ss
-                let sx: u64 = 0u64
-                while sx < ss {
-                    let idx: u64 = (row + sx) * 4u64
-                    ar += pm[idx].to_u32()
-                    ag += pm[idx + 1u64].to_u32()
-                    ab += pm[idx + 2u64].to_u32()
-                    aa += pm[idx + 3u64].to_u32()
-                    sx += 1u64
-                }
-                sy += 1u64
-            }
-            lg_unpremul_push(mut out, (ar + half) / cnt, (ag + half) / cnt, (ab + half) / cnt, (aa + half) / cnt)
-            x += 1u64
-        }
-        y += 1u64
-    }
-    out
+    let sz: u32 = logo_clamp_size(size)
+    let obbs: Vec<LgObb> = lg_build_model_obbs(spec)
+    let model: LgModel = lg_prepare_model(spec, move obbs)
+    lg_render_model_rgba(spec, model, sz)
 }
 
 /// Renders `spec` to a deterministic, DEFLATE-compressed RGBA8 PNG (`size` clamped to `16..=1024`).
@@ -2455,185 +753,103 @@ pub fn logo_render_png(spec: LogoSpec, size: u32) -> Vec<u8> {
     encode_png_rgba8_compressed(sz, sz, rgba.view_of(), false)
 }
 
+/// Renders `spec` to a deterministic, standalone depth-sorted 3D SVG (`size` clamped to `16..=1024`).
+pub fn logo_render_svg(spec: LogoSpec, size: u32) -> str {
+    let sz: u32 = logo_clamp_size(size)
+    let obbs: Vec<LgObb> = lg_build_model_obbs(spec)
+    let model: LgModel = lg_prepare_model(spec, move obbs)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    b.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    b.push_u64(sz.to_u64())
+    b.push_str("\" height=\"")
+    b.push_u64(sz.to_u64())
+    b.push_str("\" viewBox=\"0 0 256 256\"")
+    if spec.style == "pixel" {
+        b.push_str(" shape-rendering=\"crispEdges\"")
+    }
+    b.push_byte('>')
+    lg_emit_model_svg_body(mut b, spec, model, "")
+    b.push_str("</svg>\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
 // ---------------------------------------------------------------------------
-// Compact 5x7 bitmap pixel font & contact sheet renderer (deepslate theme)
+// Proportional 5x8 Mojangles-rhythm bitmap pixel font (upper + lower case)
+// and clean, box-free deepslate contact sheet renderer (Design Bible compliant)
 // ---------------------------------------------------------------------------
 
-priv fn lg_glyph_row(ch: u8, row: u64) -> u8 {
-    let c: u8 = prim.ascii_upper_byte(ch)
-    if c == 'A' {
-        let r: [u8; 7] = [14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8]
-        return r[row]
-    }
-    if c == 'B' {
-        let r: [u8; 7] = [30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8]
-        return r[row]
-    }
-    if c == 'C' {
-        let r: [u8; 7] = [14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8]
-        return r[row]
-    }
-    if c == 'D' {
-        let r: [u8; 7] = [28u8, 18u8, 17u8, 17u8, 17u8, 18u8, 28u8]
-        return r[row]
-    }
-    if c == 'E' {
-        let r: [u8; 7] = [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8]
-        return r[row]
-    }
-    if c == 'F' {
-        let r: [u8; 7] = [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8]
-        return r[row]
-    }
-    if c == 'G' {
-        let r: [u8; 7] = [14u8, 17u8, 16u8, 23u8, 17u8, 17u8, 15u8]
-        return r[row]
-    }
-    if c == 'H' {
-        let r: [u8; 7] = [17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8]
-        return r[row]
-    }
-    if c == 'I' {
-        let r: [u8; 7] = [14u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8]
-        return r[row]
-    }
-    if c == 'J' {
-        let r: [u8; 7] = [7u8, 2u8, 2u8, 2u8, 18u8, 18u8, 12u8]
-        return r[row]
-    }
-    if c == 'K' {
-        let r: [u8; 7] = [17u8, 18u8, 20u8, 24u8, 20u8, 18u8, 17u8]
-        return r[row]
-    }
-    if c == 'L' {
-        let r: [u8; 7] = [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8]
-        return r[row]
-    }
-    if c == 'M' {
-        let r: [u8; 7] = [17u8, 27u8, 21u8, 21u8, 17u8, 17u8, 17u8]
-        return r[row]
-    }
-    if c == 'N' {
-        let r: [u8; 7] = [17u8, 25u8, 21u8, 19u8, 17u8, 17u8, 17u8]
-        return r[row]
-    }
-    if c == 'O' {
-        let r: [u8; 7] = [14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8]
-        return r[row]
-    }
-    if c == 'P' {
-        let r: [u8; 7] = [30u8, 17u8, 17u8, 30u8, 16u8, 16u8, 16u8]
-        return r[row]
-    }
-    if c == 'Q' {
-        let r: [u8; 7] = [14u8, 17u8, 17u8, 17u8, 21u8, 18u8, 13u8]
-        return r[row]
-    }
-    if c == 'R' {
-        let r: [u8; 7] = [30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8]
-        return r[row]
-    }
-    if c == 'S' {
-        let r: [u8; 7] = [15u8, 16u8, 16u8, 14u8, 1u8, 1u8, 30u8]
-        return r[row]
-    }
-    if c == 'T' {
-        let r: [u8; 7] = [31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8]
-        return r[row]
-    }
-    if c == 'U' {
-        let r: [u8; 7] = [17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8]
-        return r[row]
-    }
-    if c == 'V' {
-        let r: [u8; 7] = [17u8, 17u8, 17u8, 17u8, 17u8, 10u8, 4u8]
-        return r[row]
-    }
-    if c == 'W' {
-        let r: [u8; 7] = [17u8, 17u8, 17u8, 21u8, 21u8, 27u8, 17u8]
-        return r[row]
-    }
-    if c == 'X' {
-        let r: [u8; 7] = [17u8, 17u8, 10u8, 4u8, 10u8, 17u8, 17u8]
-        return r[row]
-    }
-    if c == 'Y' {
-        let r: [u8; 7] = [17u8, 17u8, 10u8, 4u8, 4u8, 4u8, 4u8]
-        return r[row]
-    }
-    if c == 'Z' {
-        let r: [u8; 7] = [31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8]
-        return r[row]
-    }
-    if c == '0' {
-        let r: [u8; 7] = [14u8, 19u8, 21u8, 21u8, 25u8, 17u8, 14u8]
-        return r[row]
-    }
-    if c == '1' {
-        let r: [u8; 7] = [4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8]
-        return r[row]
-    }
-    if c == '2' {
-        let r: [u8; 7] = [14u8, 17u8, 1u8, 6u8, 8u8, 16u8, 31u8]
-        return r[row]
-    }
-    if c == '3' {
-        let r: [u8; 7] = [30u8, 1u8, 1u8, 14u8, 1u8, 1u8, 30u8]
-        return r[row]
-    }
-    if c == '4' {
-        let r: [u8; 7] = [2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8]
-        return r[row]
-    }
-    if c == '5' {
-        let r: [u8; 7] = [31u8, 16u8, 30u8, 1u8, 1u8, 17u8, 14u8]
-        return r[row]
-    }
-    if c == '6' {
-        let r: [u8; 7] = [6u8, 8u8, 16u8, 30u8, 17u8, 17u8, 14u8]
-        return r[row]
-    }
-    if c == '7' {
-        let r: [u8; 7] = [31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8]
-        return r[row]
-    }
-    if c == '8' {
-        let r: [u8; 7] = [14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8]
-        return r[row]
-    }
-    if c == '9' {
-        let r: [u8; 7] = [14u8, 17u8, 17u8, 15u8, 1u8, 2u8, 12u8]
-        return r[row]
-    }
-    if c == '-' {
-        let r: [u8; 7] = [0u8, 0u8, 0u8, 14u8, 0u8, 0u8, 0u8]
-        return r[row]
-    }
-    if c == '_' {
-        let r: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 31u8]
-        return r[row]
-    }
-    if c == '.' {
-        let r: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 0u8, 6u8, 6u8]
-        return r[row]
-    }
-    if c == ':' {
-        let r: [u8; 7] = [0u8, 6u8, 6u8, 0u8, 6u8, 6u8, 0u8]
-        return r[row]
-    }
-    if c == '/' {
-        let r: [u8; 7] = [1u8, 2u8, 2u8, 4u8, 8u8, 8u8, 16u8]
-        return r[row]
-    }
-    if c == '#' {
-        let r: [u8; 7] = [10u8, 31u8, 10u8, 10u8, 31u8, 10u8, 0u8]
-        return r[row]
-    }
-    if c == '+' {
-        let r: [u8; 7] = [0u8, 4u8, 4u8, 31u8, 4u8, 4u8, 0u8]
-        return r[row]
-    }
-    0u8
+priv fn lg_glyph_data(c: u8) -> ([u8; 8], u64) {
+    // Uppercase A-Z (bits 4..0 left-to-right, rows 0..6, row 7 descender)
+    if c == 'A' { return ([14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8, 0u8], 5u64) }
+    if c == 'B' { return ([30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8, 0u8], 5u64) }
+    if c == 'C' { return ([14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8, 0u8], 5u64) }
+    if c == 'D' { return ([28u8, 18u8, 17u8, 17u8, 17u8, 18u8, 28u8, 0u8], 5u64) }
+    if c == 'E' { return ([31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8, 0u8], 5u64) }
+    if c == 'F' { return ([31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8, 0u8], 5u64) }
+    if c == 'G' { return ([14u8, 17u8, 16u8, 23u8, 17u8, 17u8, 15u8, 0u8], 5u64) }
+    if c == 'H' { return ([17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8, 0u8], 5u64) }
+    if c == 'I' { return ([28u8, 8u8, 8u8, 8u8, 8u8, 8u8, 28u8, 0u8], 3u64) }
+    if c == 'J' { return ([7u8, 2u8, 2u8, 2u8, 18u8, 18u8, 12u8, 0u8], 5u64) }
+    if c == 'K' { return ([17u8, 18u8, 20u8, 24u8, 20u8, 18u8, 17u8, 0u8], 5u64) }
+    if c == 'L' { return ([16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8, 0u8], 5u64) }
+    if c == 'M' { return ([17u8, 27u8, 21u8, 21u8, 17u8, 17u8, 17u8, 0u8], 5u64) }
+    if c == 'N' { return ([17u8, 25u8, 21u8, 19u8, 17u8, 17u8, 17u8, 0u8], 5u64) }
+    if c == 'O' { return ([14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8, 0u8], 5u64) }
+    if c == 'P' { return ([30u8, 17u8, 17u8, 30u8, 16u8, 16u8, 16u8, 0u8], 5u64) }
+    if c == 'Q' { return ([14u8, 17u8, 17u8, 17u8, 21u8, 18u8, 13u8, 0u8], 5u64) }
+    if c == 'R' { return ([30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8, 0u8], 5u64) }
+    if c == 'S' { return ([15u8, 16u8, 16u8, 14u8, 1u8, 1u8, 30u8, 0u8], 5u64) }
+    if c == 'T' { return ([31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 0u8], 5u64) }
+    if c == 'U' { return ([17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8, 0u8], 5u64) }
+    if c == 'V' { return ([17u8, 17u8, 17u8, 10u8, 10u8, 10u8, 4u8, 0u8], 5u64) }
+    if c == 'W' { return ([17u8, 17u8, 17u8, 21u8, 21u8, 27u8, 17u8, 0u8], 5u64) }
+    if c == 'X' { return ([17u8, 17u8, 10u8, 4u8, 10u8, 17u8, 17u8, 0u8], 5u64) }
+    if c == 'Y' { return ([17u8, 17u8, 10u8, 4u8, 4u8, 4u8, 4u8, 0u8], 5u64) }
+    if c == 'Z' { return ([31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8, 0u8], 5u64) }
+    // Lowercase a-z (crisp proportional widths, narrow i/l/t/f)
+    if c == 'a' { return ([0u8, 0u8, 14u8, 1u8, 15u8, 17u8, 15u8, 0u8], 5u64) }
+    if c == 'b' { return ([16u8, 16u8, 22u8, 25u8, 17u8, 17u8, 30u8, 0u8], 5u64) }
+    if c == 'c' { return ([0u8, 0u8, 14u8, 16u8, 16u8, 17u8, 14u8, 0u8], 5u64) }
+    if c == 'd' { return ([1u8, 1u8, 13u8, 19u8, 17u8, 17u8, 15u8, 0u8], 5u64) }
+    if c == 'e' { return ([0u8, 0u8, 14u8, 17u8, 31u8, 16u8, 14u8, 0u8], 5u64) }
+    if c == 'f' { return ([12u8, 16u8, 28u8, 16u8, 16u8, 16u8, 16u8, 0u8], 3u64) }
+    if c == 'g' { return ([0u8, 0u8, 15u8, 17u8, 17u8, 15u8, 1u8, 14u8], 5u64) }
+    if c == 'h' { return ([16u8, 16u8, 22u8, 25u8, 17u8, 17u8, 17u8, 0u8], 5u64) }
+    if c == 'i' { return ([16u8, 0u8, 16u8, 16u8, 16u8, 16u8, 16u8, 0u8], 1u64) }
+    if c == 'j' { return ([4u8, 0u8, 4u8, 4u8, 4u8, 4u8, 20u8, 8u8], 3u64) }
+    if c == 'k' { return ([16u8, 16u8, 18u8, 20u8, 24u8, 20u8, 18u8, 0u8], 4u64) }
+    if c == 'l' { return ([16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 8u8, 0u8], 2u64) }
+    if c == 'm' { return ([0u8, 0u8, 26u8, 21u8, 21u8, 17u8, 17u8, 0u8], 5u64) }
+    if c == 'n' { return ([0u8, 0u8, 22u8, 25u8, 17u8, 17u8, 17u8, 0u8], 5u64) }
+    if c == 'o' { return ([0u8, 0u8, 14u8, 17u8, 17u8, 17u8, 14u8, 0u8], 5u64) }
+    if c == 'p' { return ([0u8, 0u8, 30u8, 17u8, 17u8, 30u8, 16u8, 16u8], 5u64) }
+    if c == 'q' { return ([0u8, 0u8, 13u8, 19u8, 17u8, 15u8, 1u8, 1u8], 5u64) }
+    if c == 'r' { return ([0u8, 0u8, 22u8, 24u8, 16u8, 16u8, 16u8, 0u8], 4u64) }
+    if c == 's' { return ([0u8, 0u8, 14u8, 16u8, 14u8, 1u8, 30u8, 0u8], 5u64) }
+    if c == 't' { return ([8u8, 8u8, 28u8, 8u8, 8u8, 8u8, 4u8, 0u8], 3u64) }
+    if c == 'u' { return ([0u8, 0u8, 17u8, 17u8, 17u8, 19u8, 13u8, 0u8], 5u64) }
+    if c == 'v' { return ([0u8, 0u8, 17u8, 17u8, 17u8, 10u8, 4u8, 0u8], 5u64) }
+    if c == 'w' { return ([0u8, 0u8, 17u8, 17u8, 21u8, 21u8, 10u8, 0u8], 5u64) }
+    if c == 'x' { return ([0u8, 0u8, 17u8, 10u8, 4u8, 10u8, 17u8, 0u8], 5u64) }
+    if c == 'y' { return ([0u8, 0u8, 17u8, 17u8, 17u8, 15u8, 1u8, 14u8], 5u64) }
+    if c == 'z' { return ([0u8, 0u8, 31u8, 2u8, 4u8, 8u8, 31u8, 0u8], 5u64) }
+    // Digits & punctuation
+    if c == '0' { return ([14u8, 19u8, 21u8, 21u8, 25u8, 17u8, 14u8, 0u8], 5u64) }
+    if c == '1' { return ([8u8, 24u8, 8u8, 8u8, 8u8, 8u8, 28u8, 0u8], 3u64) }
+    if c == '2' { return ([14u8, 17u8, 1u8, 6u8, 8u8, 16u8, 31u8, 0u8], 5u64) }
+    if c == '3' { return ([30u8, 1u8, 1u8, 14u8, 1u8, 1u8, 30u8, 0u8], 5u64) }
+    if c == '4' { return ([2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8, 0u8], 5u64) }
+    if c == '5' { return ([31u8, 16u8, 30u8, 1u8, 1u8, 17u8, 14u8, 0u8], 5u64) }
+    if c == '6' { return ([6u8, 8u8, 16u8, 30u8, 17u8, 17u8, 14u8, 0u8], 5u64) }
+    if c == '7' { return ([31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8, 0u8], 5u64) }
+    if c == '8' { return ([14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8, 0u8], 5u64) }
+    if c == '9' { return ([14u8, 17u8, 17u8, 15u8, 1u8, 2u8, 12u8, 0u8], 5u64) }
+    if c == '-' { return ([0u8, 0u8, 0u8, 28u8, 0u8, 0u8, 0u8, 0u8], 3u64) }
+    if c == '+' { return ([0u8, 8u8, 8u8, 28u8, 8u8, 8u8, 0u8, 0u8], 3u64) }
+    if c == '.' { return ([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0u8], 1u64) }
+    if c == '_' { return ([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 30u8, 0u8], 4u64) }
+    if c == ' ' { return ([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 3u64) }
+    ([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 3u64)
 }
 
 priv fn lg_sheet_fill(mut px: Vec<u8>, w: u64, h: u64, x: u64, y: u64, rw: u64, rh: u64, rgb: u32) {
@@ -2646,31 +862,46 @@ priv fn lg_sheet_fill(mut px: Vec<u8>, w: u64, h: u64, x: u64, y: u64, rw: u64, 
     while cy < y1 {
         let cx: u64 = x
         while cx < x1 {
-            let idx: u64 = (cy * w + cx) * 4u64
-            px[idx] = r
-            px[idx + 1u64] = g
-            px[idx + 2u64] = b
-            px[idx + 3u64] = 255u8
+            let i: u64 = (cy * w + cx) * 4u64
+            px[i] = r
+            px[i + 1u64] = g
+            px[i + 2u64] = b
+            px[i + 3u64] = 255u8
             cx += 1u64
         }
         cy += 1u64
     }
 }
 
-priv fn lg_sheet_blit(mut dst: Vec<u8>, dw: u64, dh: u64, dx: u64, dy: u64, src: [u8], sw: u64, sh: u64) {
+priv fn lg_sheet_blit(mut px: Vec<u8>, w: u64, h: u64, dx: u64, dy: u64, src: [u8], sw: u64, sh: u64) {
     let y: u64 = 0u64
-    while y < sh && dy + y < dh {
+    while y < sh {
+        if dy + y >= h { break }
         let x: u64 = 0u64
-        while x < sw && dx + x < dw {
+        while x < sw {
+            if dx + x >= w { break }
             let si: u64 = (y * sw + x) * 4u64
             let sa: u32 = src[si + 3u64].to_u32()
             if sa > 0u32 {
-                let di: u64 = ((dy + y) * dw + (dx + x)) * 4u64
-                let inv: u32 = 255u32 - sa
-                dst[di] = ((src[si].to_u32() * sa + dst[di].to_u32() * inv + 127u32) / 255u32).to_u8()
-                dst[di + 1u64] = ((src[si + 1u64].to_u32() * sa + dst[di + 1u64].to_u32() * inv + 127u32) / 255u32).to_u8()
-                dst[di + 2u64] = ((src[si + 2u64].to_u32() * sa + dst[di + 2u64].to_u32() * inv + 127u32) / 255u32).to_u8()
-                dst[di + 3u64] = 255u8
+                let di: u64 = ((dy + y) * w + (dx + x)) * 4u64
+                if sa == 255u32 {
+                    px[di] = src[si]
+                    px[di + 1u64] = src[si + 1u64]
+                    px[di + 2u64] = src[si + 2u64]
+                    px[di + 3u64] = 255u8
+                } else {
+                    let a: f64 = sa.to_f64() / 255.0
+                    let sr: f64 = lg_srgb_to_lin(src[si].to_f64() / 255.0)
+                    let sg: f64 = lg_srgb_to_lin(src[si + 1u64].to_f64() / 255.0)
+                    let sb: f64 = lg_srgb_to_lin(src[si + 2u64].to_f64() / 255.0)
+                    let dr: f64 = lg_srgb_to_lin(px[di].to_f64() / 255.0)
+                    let dg: f64 = lg_srgb_to_lin(px[di + 1u64].to_f64() / 255.0)
+                    let db: f64 = lg_srgb_to_lin(px[di + 2u64].to_f64() / 255.0)
+                    px[di] = lg_lin_to_u8(sr * a + dr * (1.0 - a))
+                    px[di + 1u64] = lg_lin_to_u8(sg * a + dg * (1.0 - a))
+                    px[di + 2u64] = lg_lin_to_u8(sb * a + db * (1.0 - a))
+                    px[di + 3u64] = 255u8
+                }
             }
             x += 1u64
         }
@@ -2678,19 +909,32 @@ priv fn lg_sheet_blit(mut dst: Vec<u8>, dw: u64, dh: u64, dx: u64, dy: u64, src:
     }
 }
 
-priv fn lg_sheet_text(mut px: Vec<u8>, w: u64, h: u64, x: u64, y: u64, text: str, scale: u64, rgb: u32, shadow: u32) {
+priv fn lg_sheet_text_w(text: str, scale: u64) -> u64 {
+    if text.len() == 0u64 { return 0u64 }
+    let w: u64 = 0u64
     let i: u64 = 0u64
     while i < text.len() {
-        let ch: u8 = text.byte(i)
-        let gx: u64 = x + i * 6u64 * scale
+        let (_rows, gw) = lg_glyph_data(text.byte(i))
+        w += gw
+        if i + 1u64 < text.len() { w += 1u64 }
+        i += 1u64
+    }
+    w * scale
+}
+
+priv fn lg_sheet_text(mut px: Vec<u8>, w: u64, h: u64, x: u64, y: u64, text: str, scale: u64, rgb: u32, shadow: u32) {
+    let cx: u64 = x
+    let i: u64 = 0u64
+    while i < text.len() {
+        let (rows, gw) = lg_glyph_data(text.byte(i))
         let row: u64 = 0u64
-        while row < 7u64 {
-            let bits: u8 = lg_glyph_row(ch, row)
+        while row < 8u64 {
+            let bits: u8 = rows[row]
             let col: u64 = 0u64
-            while col < 5u64 {
-                let mask: u8 = (1u8 << (4u64 - col).to_u8())
+            while col < gw {
+                let mask: u8 = (16u8 >> col.to_u8())
                 if (bits & mask) != 0u8 {
-                    let px0: u64 = gx + col * scale
+                    let px0: u64 = cx + col * scale
                     let py0: u64 = y + row * scale
                     lg_sheet_fill(mut px, w, h, px0 + scale, py0 + scale, scale, scale, shadow)
                     lg_sheet_fill(mut px, w, h, px0, py0, scale, scale, rgb)
@@ -2699,35 +943,27 @@ priv fn lg_sheet_text(mut px: Vec<u8>, w: u64, h: u64, x: u64, y: u64, text: str
             }
             row += 1u64
         }
+        cx += (gw + 1u64) * scale
         i += 1u64
     }
 }
 
-priv fn lg_sheet_text_w(text: str, scale: u64) -> u64 {
-    if text.len() == 0u64 { 0u64 } else { (text.len() * 6u64 - 1u64) * scale }
+priv fn lg_pretty_label(name: str) -> str {
+    if name == "marrow" { "Marrow" }
+    else if name == "bloodstream" { "Bloodstream" }
+    else if name == "echo" { "Echo" }
+    else if name == "enderio" { "Ender IO" }
+    else if name == "jei" { "JEI" }
+    else if name == "laserio" { "LaserIO" }
+    else if name == "mekanism" { "Mekanism" }
+    else if name == "refinedstorage" { "Refined Storage" }
+    else if name == "vessel" { "Vessel" }
+    else { name.clone() }
 }
 
-priv fn lg_sheet_panel(mut px: Vec<u8>, w: u64, h: u64, x: u64, y: u64, pw: u64, ph: u64, raised: bool) {
-    if raised {
-        lg_sheet_fill(mut px, w, h, x, y, pw, ph, 0x060606u32)
-        lg_sheet_fill(mut px, w, h, x + 2u64, y + 2u64, pw - 4u64, ph - 4u64, 0x1E1E1Eu32)
-        lg_sheet_fill(mut px, w, h, x + 2u64, y + 2u64, pw - 4u64, 2u64, 0x3A3A3Au32)
-        lg_sheet_fill(mut px, w, h, x + 2u64, y + 2u64, 2u64, ph - 4u64, 0x3A3A3Au32)
-        lg_sheet_fill(mut px, w, h, x + 2u64, y + ph - 4u64, pw - 4u64, 2u64, 0x101010u32)
-        lg_sheet_fill(mut px, w, h, x + pw - 4u64, y + 2u64, 2u64, ph - 4u64, 0x101010u32)
-    } else {
-        // Recessed inventory-slot well (Design Bible Depth Law: no extra outer black trench).
-        lg_sheet_fill(mut px, w, h, x, y, pw, ph, 0x121212u32)
-        lg_sheet_fill(mut px, w, h, x, y, pw, 2u64, 0x090909u32)
-        lg_sheet_fill(mut px, w, h, x, y, 2u64, ph, 0x090909u32)
-        lg_sheet_fill(mut px, w, h, x, y + ph - 2u64, pw, 2u64, 0x343434u32)
-        lg_sheet_fill(mut px, w, h, x + pw - 2u64, y, 2u64, ph, 0x343434u32)
-    }
-}
-
-/// Renders a labeled deepslate contact sheet of `specs` showing each logo at
-/// `tile_size` (clamped to `96..=256`) plus a `48px` launcher-size preview slot
-/// along the bottom strip.
+/// Renders a clean, box-free deepslate contact sheet of `specs` showing each 3D
+/// icon freestanding at `tile_size` (clamped to `96..=256`) plus `48px` and
+/// `32px` launcher-scale preview rows along the bottom.
 pub fn logo_render_sheet_rgba(specs: [LogoSpec], tile_size: u32, cols: u32) -> RgbaImage {
     let n: u64 = specs.len()
     let ts: u64 = if tile_size < 96u32 { 96u64 } else if tile_size > 256u32 { 256u64 } else { tile_size.to_u64() }
@@ -2739,21 +975,22 @@ pub fn logo_render_sheet_rgba(specs: [LogoSpec], tile_size: u32, cols: u32) -> R
     }
     let rows: u64 = if n == 0u64 { 1u64 } else { (n + c - 1u64) / c }
 
-    let pad: u64 = 24u64
-    let gap: u64 = 16u64
-    let card_pad: u64 = 14u64
-    let label_h: u64 = 48u64
-    let card_w: u64 = ts + card_pad * 2u64
-    let card_h: u64 = ts + card_pad * 2u64 + label_h
-    let header_h: u64 = 44u64
-    let strip_h: u64 = if n > 0u64 { 96u64 } else { 0u64 }
+    let pad: u64 = 36u64
+    let gap_x: u64 = 32u64
+    let gap_y: u64 = 28u64
+    let label_h: u64 = 30u64
+    let cell_w: u64 = ts
+    let cell_h: u64 = ts + label_h
+    let header_h: u64 = 48u64
+    let strip_h: u64 = if n > 0u64 { 124u64 } else { 0u64 }
 
-    let grid_w: u64 = c * card_w + (c - 1u64) * gap
-    let strip_need: u64 = if n > 0u64 { n * 60u64 + (n - 1u64) * 10u64 + 32u64 } else { 0u64 }
+    let grid_w: u64 = c * cell_w + (c - 1u64) * gap_x
+    let strip_need: u64 = if n > 0u64 { n * 48u64 + (n - 1u64) * 20u64 } else { 0u64 }
     let inner_w: u64 = if strip_need > grid_w { strip_need } else { grid_w }
     let w: u64 = inner_w + pad * 2u64
-    let h: u64 = pad + header_h + rows * card_h + (rows - 1u64) * gap + (if strip_h > 0u64 { gap + strip_h } else { 0u64 }) + pad
+    let h: u64 = pad + header_h + rows * cell_h + (rows - 1u64) * gap_y + (if strip_h > 0u64 { 28u64 + strip_h } else { 0u64 }) + pad
 
+    // Clean #0c0c0c neutral deepslate canvas with whisper-quiet 32px grid (Design Bible Section 3).
     let px: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
     let y: u64 = 0u64
     while y < h {
@@ -2770,14 +1007,15 @@ pub fn logo_render_sheet_rgba(specs: [LogoSpec], tile_size: u32, cols: u32) -> R
         y += 1u64
     }
 
-    // Header
-    lg_sheet_text(mut px, w, h, pad, pad + 6u64, "MARROW LOGO GENERATOR", 3u64, 0xF2F2EFu32, 0x060606u32)
-    let sub: str = "${ts}PX + 48PX LAUNCHER PREVIEW"
+    // Minimal sentence-case header (no boxes, no ALL CAPS).
+    lg_sheet_text(mut px, w, h, pad, pad + 4u64, "Marrow 3D icons", 3u64, 0xF2F2EFu32, 0x060606u32)
+    let sub: str = "${ts}px  .  48px  .  32px"
     let sub_w: u64 = lg_sheet_text_w(sub, 2u64)
-    if w > pad + sub_w + 400u64 {
-        lg_sheet_text(mut px, w, h, w - pad - sub_w, pad + 12u64, sub, 2u64, 0x80807Cu32, 0x060606u32)
+    if w > pad + sub_w + 300u64 {
+        lg_sheet_text(mut px, w, h, w - pad - sub_w, pad + 10u64, sub, 2u64, 0x80807Cu32, 0x060606u32)
     }
 
+    // Freestanding icon grid (ZERO wrapping square cards or nested bevels!).
     let grid_x0: u64 = pad + (inner_w - grid_w) / 2u64
     let grid_y0: u64 = pad + header_h
 
@@ -2785,41 +1023,35 @@ pub fn logo_render_sheet_rgba(specs: [LogoSpec], tile_size: u32, cols: u32) -> R
     while i < n {
         let col: u64 = i % c
         let row: u64 = i / c
-        let cx: u64 = grid_x0 + col * (card_w + gap)
-        let cy: u64 = grid_y0 + row * (card_h + gap)
-        lg_sheet_panel(mut px, w, h, cx, cy, card_w, card_h, true)
-        lg_sheet_panel(mut px, w, h, cx + card_pad - 4u64, cy + card_pad - 4u64, ts + 8u64, ts + 8u64, false)
+        let cx: u64 = grid_x0 + col * (cell_w + gap_x)
+        let cy: u64 = grid_y0 + row * (cell_h + gap_y)
 
         let icon: Vec<u8> = logo_render_rgba(specs[i], ts.to_u32())
-        lg_sheet_blit(mut px, w, h, cx + card_pad, cy + card_pad, icon.view_of(), ts, ts)
+        lg_sheet_blit(mut px, w, h, cx, cy, icon.view_of(), ts, ts)
 
-        let title: str = specs[i].name.clone()
+        let title: str = lg_pretty_label(specs[i].name)
         let tw: u64 = lg_sheet_text_w(title, 2u64)
-        let tx: u64 = if tw < card_w { cx + (card_w - tw) / 2u64 } else { cx + 8u64 }
-        let ty: u64 = cy + card_pad + ts + 12u64
-        lg_sheet_text(mut px, w, h, tx, ty, title, 2u64, 0xF2F2EFu32, 0x060606u32)
-
-        let meta: str = "${specs[i].symbol} . ${specs[i].plate}"
-        let mw: u64 = lg_sheet_text_w(meta, 1u64)
-        let mx: u64 = if mw < card_w { cx + (card_w - mw) / 2u64 } else { cx + 8u64 }
-        lg_sheet_text(mut px, w, h, mx, ty + 20u64, meta, 1u64, 0x9A9A94u32, 0x060606u32)
+        let tx: u64 = if tw < cell_w { cx + (cell_w - tw) / 2u64 } else { cx }
+        let ty: u64 = cy + ts + 8u64
+        lg_sheet_text(mut px, w, h, tx, ty, title, 2u64, 0xB5B5B0u32, 0x060606u32)
         i += 1u64
     }
 
-    // Bottom 48px launcher-size legibility strip
+    // Bottom launcher-scale strip (48px + 32px), separated only by a quiet 2px hairline.
     if n > 0u64 {
-        let sy: u64 = grid_y0 + rows * card_h + (rows - 1u64) * gap + gap
-        lg_sheet_panel(mut px, w, h, pad, sy, inner_w, strip_h, true)
-        lg_sheet_text(mut px, w, h, pad + 16u64, sy + 12u64, "48X48 LAUNCHER SCALE", 1u64, 0x9A9A94u32, 0x060606u32)
-        let row_w: u64 = n * 60u64 + (n - 1u64) * 10u64
-        let sx0: u64 = pad + (inner_w - row_w) / 2u64
+        let sy: u64 = grid_y0 + rows * cell_h + (rows - 1u64) * gap_y + 24u64
+        lg_sheet_fill(mut px, w, h, pad, sy, inner_w, 2u64, 0x1E1E1Eu32)
+        lg_sheet_text(mut px, w, h, pad, sy + 14u64, "Launcher scale", 2u64, 0x80807Cu32, 0x060606u32)
+
+        let row48_w: u64 = n * 48u64 + (n - 1u64) * 20u64
+        let sx48: u64 = pad + (inner_w - row48_w) / 2u64
         let j: u64 = 0u64
         while j < n {
-            let bx: u64 = sx0 + j * 70u64
-            let by: u64 = sy + 28u64
-            lg_sheet_panel(mut px, w, h, bx, by, 60u64, 56u64, false)
-            let sm: Vec<u8> = logo_render_rgba(specs[j], 48u32)
-            lg_sheet_blit(mut px, w, h, bx + 6u64, by + 4u64, sm.view_of(), 48u64, 48u64)
+            let bx: u64 = sx48 + j * 68u64
+            let sm48: Vec<u8> = logo_render_rgba(specs[j], 48u32)
+            lg_sheet_blit(mut px, w, h, bx, sy + 38u64, sm48.view_of(), 48u64, 48u64)
+            let sm32: Vec<u8> = logo_render_rgba(specs[j], 32u32)
+            lg_sheet_blit(mut px, w, h, bx + 8u64, sy + 94u64, sm32.view_of(), 32u64, 32u64)
             j += 1u64
         }
     }
@@ -2831,7 +1063,7 @@ pub fn logo_render_sheet_rgba(specs: [LogoSpec], tile_size: u32, cols: u32) -> R
     }
 }
 
-/// Renders a labeled deepslate contact sheet of `specs` to a DEFLATE-compressed RGBA8 PNG.
+/// Renders a clean, box-free deepslate contact sheet of `specs` to a DEFLATE-compressed RGBA8 PNG.
 pub fn logo_render_sheet_png(specs: [LogoSpec], tile_size: u32, cols: u32) -> Vec<u8> {
     let img: RgbaImage = logo_render_sheet_rgba(specs, tile_size, cols)
     encode_png_rgba8_compressed(img.width, img.height, img.pixels.view_of(), false)
@@ -2850,7 +1082,7 @@ priv fn lg_svg_escape_push(mut b: std.bytes.Bytes, s: str) {
     }
 }
 
-/// Renders a labeled deepslate contact sheet of `specs` as a standalone deterministic SVG.
+/// Renders a clean, box-free deepslate contact sheet of `specs` as a standalone deterministic SVG.
 pub fn logo_render_sheet_svg(specs: [LogoSpec], tile_size: u32, cols: u32) -> str {
     let n: u64 = specs.len()
     let ts: u64 = if tile_size < 96u32 { 96u64 } else if tile_size > 256u32 { 256u64 } else { tile_size.to_u64() }
@@ -2861,12 +1093,12 @@ pub fn logo_render_sheet_svg(specs: [LogoSpec], tile_size: u32, cols: u32) -> st
         if cu > n { n } else { cu }
     }
     let rows: u64 = if n == 0u64 { 1u64 } else { (n + c - 1u64) / c }
-    let pad: u64 = 24u64
-    let gap: u64 = 16u64
-    let card_w: u64 = ts + 28u64
-    let card_h: u64 = ts + 68u64
-    let w: u64 = pad * 2u64 + c * card_w + (c - 1u64) * gap
-    let h: u64 = pad * 2u64 + rows * card_h + (rows - 1u64) * gap
+    let pad: u64 = 32u64
+    let gap: u64 = 28u64
+    let cell_w: u64 = ts
+    let cell_h: u64 = ts + 32u64
+    let w: u64 = pad * 2u64 + c * cell_w + (c - 1u64) * gap
+    let h: u64 = pad * 2u64 + rows * cell_h + (rows - 1u64) * gap
 
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32768u64)
     b.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
@@ -2887,34 +1119,26 @@ pub fn logo_render_sheet_svg(specs: [LogoSpec], tile_size: u32, cols: u32) -> st
     while i < n {
         let col: u64 = i % c
         let row: u64 = i / c
-        let cx: u64 = pad + col * (card_w + gap)
-        let cy: u64 = pad + row * (card_h + gap)
-        b.push_str("<rect x=\"")
+        let cx: u64 = pad + col * (cell_w + gap)
+        let cy: u64 = pad + row * (cell_h + gap)
+        b.push_str("<svg x=\"")
         b.push_u64(cx)
         b.push_str("\" y=\"")
         b.push_u64(cy)
-        b.push_str("\" width=\"")
-        b.push_u64(card_w)
-        b.push_str("\" height=\"")
-        b.push_u64(card_h)
-        b.push_str("\" fill=\"#1e1e1e\" stroke=\"#3a3a3a\" stroke-width=\"2\"/>")
-        b.push_str("<svg x=\"")
-        b.push_u64(cx + 14u64)
-        b.push_str("\" y=\"")
-        b.push_u64(cy + 14u64)
         b.push_str("\" width=\"")
         b.push_u64(ts)
         b.push_str("\" height=\"")
         b.push_u64(ts)
         b.push_str("\" viewBox=\"0 0 256 256\">")
-        let sc: LgScene = lg_build_scene(specs[i])
+        let obbs: Vec<LgObb> = lg_build_model_obbs(specs[i])
+        let model: LgModel = lg_prepare_model(specs[i], move obbs)
         let pref: str = "s${i}_"
-        lg_emit_scene_svg_body(mut b, sc, pref)
+        lg_emit_model_svg_body(mut b, specs[i], model, pref)
         b.push_str("</svg><text x=\"")
-        b.push_u64(cx + card_w / 2u64)
+        b.push_u64(cx + cell_w / 2u64)
         b.push_str("\" y=\"")
-        b.push_u64(cy + ts + 42u64)
-        b.push_str("\" fill=\"#f2f2ef\" font-family=\"monospace\" font-size=\"15\" text-anchor=\"middle\">")
+        b.push_u64(cy + ts + 22u64)
+        b.push_str("\" fill=\"#b5b5b0\" font-family=\"monospace\" font-size=\"14\" text-anchor=\"middle\">")
         lg_svg_escape_push(mut b, specs[i].name)
         b.push_str("</text>")
         i += 1u64

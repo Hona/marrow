@@ -8,6 +8,58 @@ test "logo_fnv1a64_known_vectors" {
     assert logo_hash_hex(0x0000_0000_0000_000Au64) == "000000000000000a"
 }
 
+test "logo_srgb_and_oklab_roundtrip" {
+    let vals: [f64; 7] = [0.0, 0.002, 0.04045, 0.18, 0.5, 0.85, 1.0]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let s: f64 = vals[i]
+        let lin: f64 = lg_srgb_to_lin(s)
+        let back: f64 = lg_lin_to_srgb(lin)
+        assert std.f64.abs(back - s) < 1e-6
+        i += 1u64
+    }
+
+    let cols: [u32; 6] = [0x000000u32, 0xFFFFFFu32, 0xB81D34u32, 0x32D8ECu32, 0xF5A631u32, 0x2EE090u32]
+    let j: u64 = 0u64
+    while j < 6u64 {
+        let c: LgVec3 = lg_rgb_u32_to_lin(cols[j])
+        let lab: LgVec3 = lg_lin_to_oklab(c)
+        let rt: LgVec3 = lg_oklab_to_lin(lab)
+        assert std.f64.abs(rt.x - c.x) < 1e-5
+        assert std.f64.abs(rt.y - c.y) < 1e-5
+        assert std.f64.abs(rt.z - c.z) < 1e-5
+        j += 1u64
+    }
+
+    // HDR tone mapping desaturates bright emissives toward clean white-hot without clipping > 1.
+    let hot: LgVec3 = lg_tonemap(lg_v3(6.0, 0.9, 0.1))
+    assert hot.x <= 1.0 && hot.y <= 1.0 && hot.z <= 1.0
+    assert hot.x > 0.95 && hot.y > 0.55 && hot.z > 0.50
+}
+
+test "logo_ray_obb_intersection_and_rotation" {
+    let aa: LgObb = lg_make_obb(-1.0, -1.0, -1.0, 1.0, 1.0, 1.0, lg_v3(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, LG_MAT_MATTE, LG_TEX_SOLID, 0xFFFFFFu32, 0xFFFFFFu32, 1u32)
+    match lg_ray_obb(aa, 0u32, lg_v3(0.0, 0.0, 5.0), lg_v3(0.0, 0.0, -1.0), 0.0, 100.0) {
+        .Some(h) => {
+            assert std.f64.abs(h.t - 4.0) < 1e-6
+            assert std.f64.abs(h.t_exit - 6.0) < 1e-6
+            assert h.face == LG_FACE_PZ
+        },
+        .None => assert false,
+    }
+    assert lg_ray_obb(aa, 0u32, lg_v3(3.0, 0.0, 5.0), lg_v3(0.0, 0.0, -1.0), 0.0, 100.0) is .None
+
+    // Rotated 45 deg around Y: corner at z = +sqrt(2) is closer than z = +1.
+    let rot: LgObb = lg_make_obb(-1.0, -1.0, -1.0, 1.0, 1.0, 1.0, lg_v3(0.0, 0.0, 0.0), 0.0, 45.0, 0.0, LG_MAT_MATTE, LG_TEX_SOLID, 0xFFFFFFu32, 0xFFFFFFu32, 2u32)
+    match lg_ray_obb(rot, 1u32, lg_v3(0.0, 0.0, 5.0), lg_v3(0.0, 0.0, -1.0), 0.0, 100.0) {
+        .Some(h) => {
+            let expected: f64 = 5.0 - std.f64.sqrt(2.0)
+            assert std.f64.abs(h.t - expected) < 1e-5
+        },
+        .None => assert false,
+    }
+}
+
 test "logo_determinism_and_seed_diversity" {
     let a: LogoSpec = logo_resolve("laserio", logo_overrides_none())
     let b: LogoSpec = logo_resolve("laserio", logo_overrides_none())
@@ -19,22 +71,24 @@ test "logo_determinism_and_seed_diversity" {
     assert a.accent == b.accent
     assert a.symbol_color == b.symbol_color
     assert a.bg == 0u32
-    assert a.plate == b.plate
+    assert a.backdrop == "none"
+    assert a.plate == "none"
     assert a.pattern == b.pattern
-    assert a.style == b.style
-    assert a.tilt_deg == b.tilt_deg
+    assert a.style == "render"
+    assert a.projection == "mc"
+    assert a.tilt_deg == 0i32
     assert a.depth == b.depth
 
-    let svg_a: str = logo_render_svg(a, 64u32)
-    let svg_b: str = logo_render_svg(b, 64u32)
+    let svg_a: str = logo_render_svg(a, 32u32)
+    let svg_b: str = logo_render_svg(b, 32u32)
     assert svg_a == svg_b
     assert svg_a.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"")
-    assert svg_a.contains("width=\"64\"")
+    assert svg_a.contains("width=\"32\"")
     assert svg_a.contains("viewBox=\"0 0 256 256\"")
     assert svg_a.ends_with("</svg>\n")
 
-    let png_a: Vec<u8> = logo_render_png(a, 64u32)
-    let png_b: Vec<u8> = logo_render_png(b, 64u32)
+    let png_a: Vec<u8> = logo_render_png(a, 32u32)
+    let png_b: Vec<u8> = logo_render_png(b, 32u32)
     assert png_a.len() == png_b.len()
     let i: u64 = 0u64
     while i < png_a.len() {
@@ -44,83 +98,98 @@ test "logo_determinism_and_seed_diversity" {
 
     let c: LogoSpec = logo_resolve("mekanism-different-seed", logo_overrides_none())
     assert c.hash != a.hash
-    let svg_c: str = logo_render_svg(c, 64u32)
+    let svg_c: str = logo_render_svg(c, 32u32)
     assert svg_c != svg_a
 }
 
 test "logo_overrides_win_and_are_independent" {
     let base: LogoSpec = logo_resolve("alpha-mod", logo_overrides_none())
 
-    // Overriding only palette leaves symbol, plate, pattern, tilt, and depth untouched.
     let ov_pal: LogoOverrides = logo_overrides_none()
     ov_pal.palette = .Some("emerald-ender")
     let with_pal: LogoSpec = logo_resolve("alpha-mod", ov_pal)
     assert with_pal.palette == "emerald-ender"
     assert with_pal.symbol == base.symbol
+    assert with_pal.backdrop == base.backdrop
     assert with_pal.plate == base.plate
     assert with_pal.pattern == base.pattern
     assert with_pal.tilt_deg == base.tilt_deg
     assert with_pal.depth == base.depth
 
-    // Overriding every single field wins over seed and keyword inference.
-    let ov: LogoOverrides = LogoOverrides {
-        name: .Some("laserio"),
-        symbol: .Some("flask"),
-        palette: .Some("cobalt-grid"),
-        primary: .Some(0x112233u32),
-        secondary: .Some(0x040506u32),
-        accent: .Some(0xAABBCCu32),
-        symbol_color: .Some(0xFEDCBAu32),
-        bg: .Some(0x0C0C0CFFu32),
-        plate: .Some("flat"),
-        pattern: .Some("scanlines"),
-        style: .Some("pixel"),
-        tilt_deg: .Some(99i32),
-        depth: .Some(250u32),
-    }
+    let ov: LogoOverrides = logo_overrides_none()
+    ov.name = .Some("laserio")
+    ov.symbol = .Some("flask")
+    ov.palette = .Some("azure-grid")
+    ov.primary = .Some(0x112233u32)
+    ov.secondary = .Some(0x040506u32)
+    ov.accent = .Some(0xAABBCCu32)
+    ov.symbol_color = .Some(0xFEDCBAu32)
+    ov.bg = .Some(0x0C0C0CFFu32)
+    ov.backdrop = .Some("gradient")
+    ov.plate = .Some("flat")
+    ov.pattern = .Some("scanlines")
+    ov.style = .Some("crisp")
+    ov.projection = .Some("dimetric")
+    ov.tilt_deg = .Some(99i32)
+    ov.scale_pct = .Some(999u32)
+    ov.shadow = .Some("hard")
+    ov.ao = .Some(150u32)
+    ov.bloom = .Some(200u32)
+    ov.outline = .Some("selout")
+    ov.depth = .Some(250u32)
+
     let full: LogoSpec = logo_resolve("alpha-mod", ov)
     assert full.name == "laserio"
     assert full.symbol == "flask"
-    assert full.palette == "cobalt-grid"
+    assert full.palette == "azure-grid"
     assert full.primary == 0x112233u32
     assert full.secondary == 0x040506u32
     assert full.accent == 0xAABBCCu32
     assert full.symbol_color == 0xFEDCBAu32
     assert full.bg == 0x0C0C0CFFu32
+    assert full.backdrop == "gradient"
     assert full.plate == "flat"
     assert full.pattern == "scanlines"
-    assert full.style == "pixel"
+    assert full.style == "render"
+    assert full.projection == "dimetric"
+    assert std.f64.abs(full.pitch_deg - 26.565051) < 0.001
     assert full.tilt_deg == 30i32
+    assert full.scale_pct == 135u32
+    assert full.shadow == "hard"
+    assert full.ao == 100u32
+    assert full.bloom == 100u32
+    assert full.outline == "selout"
     assert full.depth == 100u32
 
     let ov_neg: LogoOverrides = logo_overrides_none()
     ov_neg.tilt_deg = .Some(-99i32)
+    ov_neg.scale_pct = .Some(10u32)
     ov_neg.depth = .Some(0u32)
     let neg: LogoSpec = logo_resolve("alpha-mod", ov_neg)
     assert neg.tilt_deg == -30i32
+    assert neg.scale_pct == 50u32
     assert neg.depth == 0u32
 }
 
 test "logo_keyword_symbol_inference" {
     assert logo_infer_symbol("marrow") == .Some("bone")
+    assert logo_infer_symbol("bloodstream") == .Some("prism")
+    assert logo_infer_symbol("my-shader") == .Some("prism")
+    assert logo_infer_symbol("vessel") == .Some("turbine")
+    assert logo_infer_symbol("echo") == .Some("lectern")
+    assert logo_infer_symbol("jei") == .Some("book")
     assert logo_infer_symbol("laserio") == .Some("laser")
     assert logo_infer_symbol("Mekanism") == .Some("gear")
-    assert logo_infer_symbol("jei") == .Some("book")
-    assert logo_infer_symbol("bloodstream") == .Some("drop")
-    assert logo_infer_symbol("my-shader") == .Some("prism")
-    assert logo_infer_symbol("vessel") == .Some("bolt")
     assert logo_infer_symbol("enderio") == .Some("conduit")
     assert logo_infer_symbol("refinedstorage") == .Some("grid")
     assert logo_infer_symbol("rs") == .Some("grid")
-    assert logo_infer_symbol("echo") == .Some("wave")
     assert logo_infer_symbol("ember") == .Some("flame")
+    assert logo_infer_symbol("iron-chest") == .Some("chest")
+    assert logo_infer_symbol("blast-furnace") == .Some("furnace")
+    assert logo_infer_symbol("smith-anvil") == .Some("anvil")
+    assert logo_infer_symbol("way-compass") == .Some("compass")
     assert logo_infer_symbol("zzqx-unknown") is .None
     assert logo_infer_symbol("") is .None
-
-    let ov: LogoOverrides = logo_overrides_none()
-    ov.name = .Some("enderio")
-    let sp: LogoSpec = logo_resolve("enderio", ov)
-    assert sp.symbol == "conduit"
 }
 
 test "logo_color_parsing_and_size_clamping" {
@@ -133,6 +202,7 @@ test "logo_color_parsing_and_size_clamping" {
 
     assert logo_parse_bg("transparent") == .Some(0u32)
     assert logo_parse_bg("TRANSPARENT") == .Some(0u32)
+    assert logo_parse_bg("none") == .Some(0u32)
     assert logo_parse_bg("#0c0c0c") == .Some(0x0C0C0CFFu32)
     assert logo_parse_bg("#0c0c0c80") == .Some(0x0C0C0C80u32)
     assert logo_parse_bg("nope") is .None
@@ -148,11 +218,11 @@ test "logo_color_parsing_and_size_clamping" {
     assert logo_clamp_size(4096u32) == 1024u32
 }
 
-test "logo_png_header_transparency_and_pixel_style" {
+test "logo_png_transparency_no_fringe_and_pixel_style" {
     let ov: LogoOverrides = logo_overrides_none()
-    ov.name = .Some("marrow")
-    ov.palette = .Some("marrow")
-    let sp: LogoSpec = logo_resolve("marrow", ov)
+    ov.name = .Some("refinedstorage")
+    ov.palette = .Some("azure-grid")
+    let sp: LogoSpec = logo_resolve("refinedstorage", ov)
 
     let png: Vec<u8> = logo_render_png(sp, 32u32)
     assert png.len() > 64u64
@@ -163,11 +233,25 @@ test "logo_png_header_transparency_and_pixel_style" {
     let dec: RgbaImage = decode_png_rgba8(png.view_of())?
     assert dec.width == 32u32
     assert dec.height == 32u32
-    // Top-left corner is outside the hexagon, so it must be transparent by default.
+    // Top-left corner is fully transparent with zeroed RGB (no fringe garbage).
+    assert dec.pixels[0u64] == 0u8
+    assert dec.pixels[1u64] == 0u8
+    assert dec.pixels[2u64] == 0u8
     assert dec.pixels[3u64] == 0u8
-    // Center pixel is inside the badge, so it must be opaque.
+    // Center pixel hits the 3D terminal chassis, so it is opaque.
     let mid: u64 = (16u64 * 32u64 + 16u64) * 4u64
     assert dec.pixels[mid + 3u64] == 255u8
+
+    // Every fully transparent pixel must have zero RGB.
+    let pi: u64 = 0u64
+    while pi < dec.pixels.len() {
+        if dec.pixels[pi + 3u64] == 0u8 {
+            assert dec.pixels[pi] == 0u8
+            assert dec.pixels[pi + 1u64] == 0u8
+            assert dec.pixels[pi + 2u64] == 0u8
+        }
+        pi += 4u64
+    }
 
     // Clamped tiny size produces 16x16.
     let tiny: Vec<u8> = logo_render_png(sp, 4u32)
@@ -175,7 +259,7 @@ test "logo_png_header_transparency_and_pixel_style" {
     assert dec_tiny.width == 16u32
     assert dec_tiny.height == 16u32
 
-    // Opaque bg + pixel style.
+    // Opaque bg + pixel style preserves exact flat background color.
     let ov_px: LogoOverrides = logo_overrides_none()
     ov_px.style = .Some("pixel")
     ov_px.bg = .Some(0x0C0C0CFFu32)
@@ -191,25 +275,31 @@ test "logo_png_header_transparency_and_pixel_style" {
 test "logo_all_traits_render_without_panic" {
     let syms: Vec<str> = logo_symbols()
     let pals: Vec<str> = logo_palettes()
-    let plates: Vec<str> = logo_plates()
+    let bds: Vec<str> = logo_backdrops()
     let pats: Vec<str> = logo_patterns()
-    assert syms.len() >= 16u64
-    assert pals.len() >= 8u64
-    assert plates.len() >= 6u64
-    assert pats.len() >= 8u64
+    let styles: Vec<str> = logo_styles()
+    let projs: Vec<str> = logo_projections()
+    let shs: Vec<str> = logo_shadows()
+    let ols: Vec<str> = logo_outlines()
+    assert syms.len() == 26u64
+    assert pals.len() == 10u64
 
     let i: u64 = 0u64
     while i < syms.len() {
         let ov: LogoOverrides = logo_overrides_none()
         ov.symbol = .Some(syms[i].clone())
         ov.palette = .Some(pals[i % pals.len()].clone())
-        ov.plate = .Some(plates[i % plates.len()].clone())
+        ov.backdrop = .Some(bds[i % bds.len()].clone())
         ov.pattern = .Some(pats[i % pats.len()].clone())
+        ov.style = .Some(styles[i % styles.len()].clone())
+        ov.projection = .Some(projs[i % projs.len()].clone())
+        ov.shadow = .Some(shs[i % shs.len()].clone())
+        ov.outline = .Some(ols[i % ols.len()].clone())
         let sp: LogoSpec = logo_resolve(syms[i], ov)
-        let svg: str = logo_render_svg(sp, 24u32)
+        let svg: str = logo_render_svg(sp, 20u32)
         assert svg.len() > 200u64
-        let rgba: Vec<u8> = logo_render_rgba(sp, 24u32)
-        assert rgba.len() == 24u64 * 24u64 * 4u64
+        let rgba: Vec<u8> = logo_render_rgba(sp, 20u32)
+        assert rgba.len() == 20u64 * 20u64 * 4u64
         i += 1u64
     }
 

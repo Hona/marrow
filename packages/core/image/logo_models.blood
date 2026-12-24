@@ -1,0 +1,1002 @@
+namespace image
+
+// Handcrafted 3D Blockbench-style OBB models for `marrow logo`.
+//
+// Coordinate convention (right-handed Y-up, default camera at yaw=45, pitch=30):
+//   +Y = up (y = 0 is the grounded shadow-catcher plane)
+//   +Z = front-left (bright warm key-lit face)
+//   +X = front-right (cooler shaded face)
+//   -X = back-left, -Z = back-right
+//
+// Models are authored around a ~16x16x16 unit grid; `lg_prepare_model` grounds
+// the lowest corner to y = 0 and auto-fits the orthographic projection.
+
+// ---------------------------------------------------------------------------
+// Compact model-building helpers
+// ---------------------------------------------------------------------------
+
+priv fn lg_add(
+    mut out: Vec<LgObb>,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    mat: u8, tex: u8, c1: u32, c2: u32,
+) -> u64 {
+    let idx: u64 = out.len()
+    let o: LgObb = lg_make_obb(
+        x0, y0, z0, x1, y1, z1,
+        lg_v3(0.0, 0.0, 0.0), 0.0, 0.0, 0.0,
+        mat, tex, c1, c2, idx.to_u32() + 17u32,
+    )
+    out.push(o)
+    idx
+}
+
+priv fn lg_add_rot(
+    mut out: Vec<LgObb>,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    px: f64, py: f64, pz: f64,
+    rx: f64, ry: f64, rz: f64,
+    mat: u8, tex: u8, c1: u32, c2: u32,
+) -> u64 {
+    let idx: u64 = out.len()
+    let o: LgObb = lg_make_obb(
+        x0, y0, z0, x1, y1, z1,
+        lg_v3(px, py, pz), rx, ry, rz,
+        mat, tex, c1, c2, idx.to_u32() + 31u32,
+    )
+    out.push(o)
+    idx
+}
+
+priv fn lg_add_emit(
+    mut out: Vec<LgObb>,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    tex: u8, c1: u32, c2: u32, power: f64,
+) -> u64 {
+    let idx: u64 = lg_add(mut out, x0, y0, z0, x1, y1, z1, LG_MAT_EMISSIVE, tex, c1, c2)
+    out[idx].emissive = power
+    out[idx].casts_shadow = false
+    idx
+}
+
+priv fn lg_add_glass(
+    mut out: Vec<LgObb>,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    c1: u32, c2: u32, opacity: f64,
+) -> u64 {
+    let idx: u64 = lg_add(mut out, x0, y0, z0, x1, y1, z1, LG_MAT_GLASS, LG_TEX_GLASS, c1, c2)
+    out[idx].opacity = opacity
+    out[idx].bevel = 0.05
+    idx
+}
+
+priv fn lg_group_rotate(
+    mut out: Vec<LgObb>,
+    start: u64,
+    pivot: LgVec3,
+    rx: f64, ry: f64, rz: f64,
+) {
+    let rm: LgMat3 = lg_m3_euler_deg(rx, ry, rz)
+    let i: u64 = start
+    while i < out.len() {
+        let o: LgObb = out[i]
+        o.center = lg_v3_add(pivot, lg_m3_mul_v(rm, lg_v3_sub(o.center, pivot)))
+        o.rot = lg_m3_mul(rm, o.rot)
+        o.axis_aligned = false
+        lg_obb_update_aabb(mut o)
+        out[i] = o
+        i += 1u64
+    }
+}
+
+priv fn lg_group_shift(mut out: Vec<LgObb>, start: u64, dx: f64, dy: f64, dz: f64) {
+    let i: u64 = start
+    while i < out.len() {
+        out[i].center.x += dx
+        out[i].center.y += dy
+        out[i].center.z += dz
+        lg_obb_update_aabb(mut out[i])
+        i += 1u64
+    }
+}
+
+// Helper: 12-bar open-frame 3D cage block.
+priv fn lg_add_cage(
+    mut out: Vec<LgObb>,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    t: f64,
+    mat: u8, tex: u8, c1: u32, c2: u32,
+) {
+    // 4 vertical corner posts
+    let _a: u64 = lg_add(mut out, x0, y0, z0, x0 + t, y1, z0 + t, mat, tex, c1, c2)
+    let _b: u64 = lg_add(mut out, x1 - t, y0, z0, x1, y1, z0 + t, mat, tex, c1, c2)
+    let _c: u64 = lg_add(mut out, x0, y0, z1 - t, x0 + t, y1, z1, mat, tex, c1, c2)
+    let _d: u64 = lg_add(mut out, x1 - t, y0, z1 - t, x1, y1, z1, mat, tex, c1, c2)
+    // 4 X-axis rails (between posts)
+    let _e: u64 = lg_add(mut out, x0 + t, y0, z0, x1 - t, y0 + t, z0 + t, mat, tex, c1, c2)
+    let _f: u64 = lg_add(mut out, x0 + t, y0, z1 - t, x1 - t, y0 + t, z1, mat, tex, c1, c2)
+    let _g: u64 = lg_add(mut out, x0 + t, y1 - t, z0, x1 - t, y1, z0 + t, mat, tex, c1, c2)
+    let _h: u64 = lg_add(mut out, x0 + t, y1 - t, z1 - t, x1 - t, y1, z1, mat, tex, c1, c2)
+    // 4 Z-axis rails (between posts)
+    let _i: u64 = lg_add(mut out, x0, y0, z0 + t, x0 + t, y0 + t, z1 - t, mat, tex, c1, c2)
+    let _j: u64 = lg_add(mut out, x1 - t, y0, z0 + t, x1, y0 + t, z1 - t, mat, tex, c1, c2)
+    let _k: u64 = lg_add(mut out, x0, y1 - t, z0 + t, x0 + t, y1, z1 - t, mat, tex, c1, c2)
+    let _l: u64 = lg_add(mut out, x1 - t, y1 - t, z0 + t, x1, y1, z1 - t, mat, tex, c1, c2)
+}
+
+// ---------------------------------------------------------------------------
+// 9 Hero 3D Models (marrow + 8 core MarrowMC mods)
+// ---------------------------------------------------------------------------
+
+// 1. `bone` (marrow): chunky tilted 3D bone with stepped cutaway showing a rich,
+// glowing, porous crimson marrow core + floating crimson marrow voxel drops.
+priv fn lg_model_bone(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let ivory: u32 = spec.symbol_color
+    let ivory_hi: u32 = 0xFFF3D6u32
+    let crim: u32 = spec.primary
+    let coral: u32 = spec.accent
+    let s0: u64 = out.len()
+
+    // Bottom double-knuckle (condyles) with smooth, chunky stepped silhouette.
+    let _b0: u64 = lg_add(mut out, -4.3, -7.1, -2.05, -0.3, -3.3, 2.05, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _b1: u64 = lg_add(mut out, 0.3, -7.1, -2.05, 4.3, -3.3, 2.05, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _b2: u64 = lg_add(mut out, -3.5, -7.85, -1.6, -1.0, -6.95, 1.6, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _b3: u64 = lg_add(mut out, 1.0, -7.85, -1.6, 3.5, -6.95, 1.6, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _b4: u64 = lg_add(mut out, -4.85, -6.2, -1.55, -4.1, -4.15, 1.55, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _b5: u64 = lg_add(mut out, 4.1, -6.2, -1.55, 4.85, -4.15, 1.55, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _b6: u64 = lg_add(mut out, -1.2, -6.65, -1.9, 1.2, -3.1, 1.9, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+
+    // Lower solid ivory shaft.
+    let _s1: u64 = lg_add(mut out, -2.45, -3.6, -1.95, 2.45, -0.5, 1.95, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+
+    // Upper cutaway shaft: solid back wall + crisp ivory side rims (open into the Y-head!).
+    let _w0: u64 = lg_add(mut out, -2.45, -0.5, -1.95, 2.45, 3.2, -0.35, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _w1: u64 = lg_add(mut out, -2.45, -0.5, -0.35, -1.55, 2.9, 1.95, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _w2: u64 = lg_add(mut out, 1.55, -0.5, -0.35, 2.45, 2.9, 1.95, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+
+    // Upper forked double-knuckle back wall (wide continuous Y-cavity like marrow-icon-256.png!).
+    let _u0: u64 = lg_add(mut out, -4.85, 2.7, -2.05, -0.8, 7.55, -0.35, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _u1: u64 = lg_add(mut out, 0.8, 2.7, -2.05, 4.85, 7.55, -0.35, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _u2: u64 = lg_add(mut out, -1.6, 2.7, -2.0, 1.6, 5.5, -0.35, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+
+    // Crisp outer ivory rim walls framing ONE continuous, flowing Y-shaped marrow cavity!
+    // Outer left & right vertical rims.
+    let _u3: u64 = lg_add(mut out, -4.85, 2.7, -0.35, -3.9, 7.55, 1.95, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _u6: u64 = lg_add(mut out, 3.9, 2.7, -0.35, 4.85, 7.55, 1.95, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    // Lower shoulder rims (stopping cleanly at x = +-1.55 so the shaft opens straight into both lobes!).
+    let _u10: u64 = lg_add(mut out, -3.9, 2.55, -0.35, -1.55, 3.4, 1.95, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _u11: u64 = lg_add(mut out, 1.55, 2.55, -0.35, 3.9, 3.4, 1.95, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    // Top lobe rims.
+    let _u4: u64 = lg_add(mut out, -3.9, 6.65, -0.35, -0.8, 7.55, 1.95, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _u7: u64 = lg_add(mut out, 0.8, 6.65, -0.35, 3.9, 7.55, 1.95, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    // Inner U-notch rim (high at y = 4.9..5.65, leaving a wide 1.5-unit marrow bridge underneath!).
+    let _u5: u64 = lg_add(mut out, -1.6, 5.4, -0.35, -0.8, 6.65, 1.95, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _u8: u64 = lg_add(mut out, 0.8, 5.4, -0.35, 1.6, 6.65, 1.95, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _u9: u64 = lg_add(mut out, -1.6, 4.95, -0.35, 1.6, 5.65, 1.95, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    // Stepped top lobe caps for rounded bone silhouette.
+    let _u12: u64 = lg_add(mut out, -3.95, 7.55, -1.6, -1.55, 8.25, 1.6, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+    let _u13: u64 = lg_add(mut out, 1.55, 7.55, -1.6, 3.95, 8.25, 1.6, LG_MAT_SSS, LG_TEX_BONE, ivory, ivory_hi)
+
+    // ONE continuous, rich, porous crimson marrow Y-core (recessed for crisp rim shadow!).
+    let m0: u64 = lg_add(mut out, -1.56, -0.5, -0.35, 1.56, 3.42, 1.38, LG_MAT_MATTE, LG_TEX_MARROW, crim, coral)
+    out[m0].emissive = 0.65
+    out[m0].tex_scale = 2.0
+    out[m0].bevel = 0.0
+    let m_mid: u64 = lg_add(mut out, -3.92, 3.38, -0.35, 3.92, 4.96, 1.38, LG_MAT_MATTE, LG_TEX_MARROW, crim, coral)
+    out[m_mid].emissive = 0.65
+    out[m_mid].tex_scale = 2.0
+    out[m_mid].bevel = 0.0
+    let m1: u64 = lg_add(mut out, -3.92, 4.94, -0.35, -1.58, 6.66, 1.38, LG_MAT_MATTE, LG_TEX_MARROW, crim, coral)
+    out[m1].emissive = 0.65
+    out[m1].tex_scale = 2.0
+    out[m1].bevel = 0.0
+    let m2: u64 = lg_add(mut out, 1.58, 4.94, -0.35, 3.92, 6.66, 1.38, LG_MAT_MATTE, LG_TEX_MARROW, crim, coral)
+    out[m2].emissive = 0.65
+    out[m2].tex_scale = 2.0
+    out[m2].bevel = 0.0
+
+    // Glossy, saturated crimson-coral marrow drip spilling over the cutaway lip!
+    let d0: u64 = lg_add(mut out, -1.7, -1.35, 1.25, 1.7, 0.15, 2.48, LG_MAT_MATTE, LG_TEX_SOLID, coral, crim)
+    out[d0].emissive = 0.25
+    out[d0].roughness = 0.22
+    let d1: u64 = lg_add(mut out, -1.5, -2.95, 1.55, -0.3, -1.2, 2.48, LG_MAT_MATTE, LG_TEX_SOLID, coral, crim)
+    out[d1].emissive = 0.22
+    out[d1].roughness = 0.22
+    let d2: u64 = lg_add(mut out, 0.45, -2.1, 1.55, 1.45, -1.2, 2.42, LG_MAT_MATTE, LG_TEX_SOLID, coral, 0xFF7B47u32)
+    out[d2].emissive = 0.28
+    out[d2].roughness = 0.22
+
+    // Dynamic diagonal pose facing the viewer cleanly while showing chunky 3D ivory thickness!
+    lg_group_rotate(mut out, s0, lg_v3(0.0, 0.0, 0.0), -10.0, 32.0, -34.0)
+    lg_group_shift(mut out, s0, 0.0, 8.2, 0.0)
+
+    // Two crisp, glossy floating crimson marrow voxel drops in clean open air.
+    let dr1: u64 = lg_add_rot(mut out, 5.2, 5.0, -0.2, 6.7, 6.5, 1.3, 5.95, 5.75, 0.55, 18.0, 32.0, -22.0, LG_MAT_MATTE, LG_TEX_SOLID, coral, 0xFF7B47u32)
+    out[dr1].emissive = 0.42
+    out[dr1].roughness = 0.20
+    let dr2: u64 = lg_add_rot(mut out, -5.9, 10.6, 0.8, -4.75, 11.75, 1.95, -5.32, 11.18, 1.38, 25.0, -18.0, 15.0, LG_MAT_MATTE, LG_TEX_SOLID, crim, coral)
+    out[dr2].emissive = 0.45
+    out[dr2].roughness = 0.20
+}
+
+// 2. `prism` (bloodstream): sculpted 3D shader lantern / faceted crystal prism.
+priv fn lg_model_prism(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let slate: u32 = 0x3F434Eu32
+    let slate_dk: u32 = 0x2C2F38u32
+    let brass: u32 = 0xE0A244u32
+    let brass_hi: u32 = 0xFCE08Eu32
+    let ruby: u32 = spec.primary
+    let crim: u32 = spec.accent
+    let scarlet: u32 = 0xFF5A1Fu32
+    let amber: u32 = 0xFFBE2Eu32
+
+    let ls: u64 = out.len()
+
+    // Stepped deepslate & brass pedestal base.
+    let _b0: u64 = lg_add(mut out, -5.9, 0.0, -5.9, 5.9, 1.35, 5.9, LG_MAT_MATTE, LG_TEX_DEEPSLATE, slate_dk, slate)
+    let _b1: u64 = lg_add(mut out, -5.1, 1.35, -5.1, 5.1, 2.45, 5.1, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _b2: u64 = lg_add(mut out, -4.4, 2.45, -4.4, 4.4, 2.85, 4.4, LG_MAT_MATTE, LG_TEX_DEEPSLATE, slate, slate_dk)
+    // Glowing warm-crimson reflector pad in the base.
+    let _rp: u64 = lg_add_emit(mut out, -2.0, 2.75, -2.0, 2.0, 3.0, 2.0, LG_TEX_PLASMA, crim, amber, 2.0)
+    // 4 brass corner feet.
+    let _f0: u64 = lg_add(mut out, -6.35, 0.0, -6.35, -4.5, 1.65, -4.5, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _f1: u64 = lg_add(mut out, 4.5, 0.0, -6.35, 6.35, 1.65, -4.5, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _f2: u64 = lg_add(mut out, -6.35, 0.0, 4.5, -4.5, 1.65, 6.35, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _f3: u64 = lg_add(mut out, 4.5, 0.0, 4.5, 6.35, 1.65, 6.35, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+
+    // 4 slim, elegant open-corner pillars with brass collar rings (wide unobstructed view!).
+    let px_s: [f64; 4] = [-5.05, 4.0, -5.05, 4.0]
+    let pz_s: [f64; 4] = [-5.05, -5.05, 4.0, 4.0]
+    let pi: u64 = 0u64
+    while pi < 4u64 {
+        let x: f64 = px_s[pi]
+        let z: f64 = pz_s[pi]
+        let _p: u64 = lg_add(mut out, x, 2.45, z, x + 1.05, 12.6, z + 1.05, LG_MAT_METAL, LG_TEX_STEEL, slate, brass)
+        let _c0: u64 = lg_add(mut out, x - 0.22, 2.45, z - 0.22, x + 1.27, 3.3, z + 1.27, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+        let _c1: u64 = lg_add(mut out, x - 0.22, 11.75, z - 0.22, x + 1.27, 12.6, z + 1.27, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+        pi += 1u64
+    }
+
+    // Stepped lantern canopy crown + real hollow 3D brass hanging ring!
+    let _t0: u64 = lg_add(mut out, -5.8, 12.5, -5.8, 5.8, 13.7, 5.8, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _t1: u64 = lg_add(mut out, -4.8, 13.7, -4.8, 4.8, 14.95, 4.8, LG_MAT_MATTE, LG_TEX_DEEPSLATE, slate, brass)
+    let _t2: u64 = lg_add(mut out, -3.1, 14.95, -3.1, 3.1, 16.0, 3.1, LG_MAT_MATTE, LG_TEX_DEEPSLATE, slate_dk, brass)
+    let _t3: u64 = lg_add(mut out, -1.3, 16.0, -1.3, 1.3, 16.7, 1.3, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    // Hollow brass hanging ring (4 tiny bars).
+    let _r0: u64 = lg_add(mut out, -1.6, 16.7, -0.45, -0.95, 18.2, 0.45, LG_MAT_METAL, LG_TEX_BRASS, brass_hi, brass)
+    let _r1: u64 = lg_add(mut out, 0.95, 16.7, -0.45, 1.6, 18.2, 0.45, LG_MAT_METAL, LG_TEX_BRASS, brass_hi, brass)
+    let _r2: u64 = lg_add(mut out, -1.6, 17.65, -0.45, 1.6, 18.3, 0.45, LG_MAT_METAL, LG_TEX_BRASS, brass_hi, brass)
+
+    // Crystal-clear thin glass side panes (delicate diagonal specular glint only!).
+    let g0: u64 = lg_add_glass(mut out, -4.0, 2.9, 4.35, 4.0, 12.3, 4.6, 0xFFB8A8u32, 0xFFF6ECu32, 0.10)
+    out[g0].tex_scale = 1.25
+    let g1: u64 = lg_add_glass(mut out, 4.35, 2.9, -4.0, 4.6, 12.3, 4.0, 0xFFB8A8u32, 0xFFF6ECu32, 0.10)
+    out[g1].tex_scale = 1.25
+
+    // Slight yaw so the front corner pillar frames the glowing crystal instead of bisecting it!
+    lg_group_rotate(mut out, ls, lg_v3(0.0, 0.0, 0.0), 0.0, 16.0, 0.0)
+
+    // Bold, floating, tilted, sharply faceted ruby-crimson-to-amber glowing crystal prism!
+    let cs: u64 = out.len()
+    let _sh4: u64 = lg_add_emit(mut out, -0.95, 3.1, -0.95, 0.95, 4.0, 0.95, LG_TEX_CRYSTAL, ruby, crim, 1.45)
+    let _sh3: u64 = lg_add_emit(mut out, -1.75, 3.9, -1.75, 1.75, 5.3, 1.75, LG_TEX_CRYSTAL, ruby, crim, 1.65)
+    let _sh_lo: u64 = lg_add_emit(mut out, -2.35, 5.2, -2.35, 2.35, 7.6, 2.35, LG_TEX_CRYSTAL, crim, scarlet, 1.85)
+    let _sh_hi: u64 = lg_add_emit(mut out, -2.25, 7.5, -2.25, 2.25, 9.9, 2.25, LG_TEX_CRYSTAL, scarlet, amber, 2.15)
+    let _sh_fac: u64 = lg_add_rot(mut out, -1.9, 5.8, -1.9, 1.9, 9.3, 1.9, 0.0, 7.55, 0.0, 0.0, 45.0, 0.0, LG_MAT_EMISSIVE, LG_TEX_CRYSTAL, crim, amber)
+    out[_sh_fac].emissive = 2.05
+    out[_sh_fac].casts_shadow = false
+    let _sh1: u64 = lg_add_emit(mut out, -1.65, 9.8, -1.65, 1.65, 11.1, 1.65, LG_TEX_CRYSTAL, amber, 0xFFE999u32, 2.55)
+    let _sh2: u64 = lg_add_emit(mut out, -0.9, 11.0, -0.9, 0.9, 12.0, 0.9, LG_TEX_CRYSTAL, 0xFFE484u32, 0xFFFFFFu32, 3.3)
+    lg_group_rotate(mut out, cs, lg_v3(0.0, 7.5, 0.0), 10.0, 34.0, -14.0)
+
+    // 3 crisp floating glowing amber/crimson voxel motes in clean open air.
+    let _m0: u64 = lg_add_emit(mut out, -7.4, 9.4, 2.8, -6.35, 10.45, 3.85, LG_TEX_SOLID, amber, 0xFFF0B8u32, 2.4)
+    let _m1: u64 = lg_add_emit(mut out, 6.8, 10.8, -2.4, 7.8, 11.8, -1.4, LG_TEX_SOLID, crim, amber, 2.2)
+    let _m2: u64 = lg_add_emit(mut out, 6.4, 4.8, 4.2, 7.25, 5.65, 5.05, LG_TEX_SOLID, amber, 0xFFF0B8u32, 2.5)
+}
+
+// 3. `turbine` (vessel): sleek 3D overclocked performance turbine / engine core
+// with a camera-facing top-right cutaway exposing the blazing cyan rotor core!
+priv fn lg_model_turbine(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let iron: u32 = 0x45505Eu32
+    let iron_dk: u32 = 0x2C343Eu32
+    let silver: u32 = 0xA8B9C8u32
+    let copper: u32 = 0xD47B42u32
+    let copper_hi: u32 = 0xF5B076u32
+    let cyan: u32 = spec.accent
+    let cyan_hi: u32 = 0x9CF7FFu32
+    let cy: f64 = 7.4
+
+    // Sturdy mounting cradle feet on y = 0.
+    let _ft0: u64 = lg_add(mut out, -5.4, 0.0, -4.4, -2.7, 1.5, 4.4, LG_MAT_METAL, LG_TEX_STEEL, iron_dk, silver)
+    let _ft1: u64 = lg_add(mut out, 2.7, 0.0, -4.4, 5.4, 1.5, 4.4, LG_MAT_METAL, LG_TEX_STEEL, iron_dk, silver)
+    let _ft2: u64 = lg_add(mut out, -4.6, 1.3, -3.4, 4.6, 2.6, 3.4, LG_MAT_METAL, LG_TEX_STEEL, iron, silver)
+
+    // Octagonal-stepped turbine barrel (8 segments around Z axis).
+    // Note: positive rz rotates +Y toward -X, so k=7 (315 deg) and k=0 (0 deg) face
+    // the camera's TOP and TOP-RIGHT (+X, +Y)! Open k=7 (and narrow k=0) as a cutaway!
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let ang: f64 = k.to_f64() * 45.0
+        let is_cut: bool = k == 7u64 || k == 0u64
+        if is_cut {
+            // Front & rear collars only, leaving the glowing rotor chamber dramatically open!
+            let _sb: u64 = lg_add_rot(mut out, -2.4, cy + 4.3, -5.6, 2.4, cy + 5.7, -3.1, 0.0, cy, 0.0, 0.0, 0.0, ang, LG_MAT_METAL, LG_TEX_STEEL, iron, silver)
+            let _sf: u64 = lg_add_rot(mut out, -2.4, cy + 4.3, 2.7, 2.4, cy + 5.7, 4.9, 0.0, cy, 0.0, 0.0, 0.0, ang, LG_MAT_METAL, LG_TEX_STEEL, iron, silver)
+        } else {
+            let _sm: u64 = lg_add_rot(mut out, -2.45, cy + 4.3, -5.6, 2.45, cy + 5.7, 4.9, 0.0, cy, 0.0, 0.0, 0.0, ang, LG_MAT_METAL, LG_TEX_STEEL, iron, silver)
+        }
+        // Crisp copper/brass circumferential collar rings framing the cutaway!
+        let _cr0: u64 = lg_add_rot(mut out, -2.5, cy + 4.25, -3.5, 2.5, cy + 5.88, -2.7, 0.0, cy, 0.0, 0.0, 0.0, ang, LG_MAT_METAL, LG_TEX_BRASS, copper, copper_hi)
+        let _cr1: u64 = lg_add_rot(mut out, -2.5, cy + 4.25, 2.3, 2.5, cy + 5.88, 3.1, 0.0, cy, 0.0, 0.0, 0.0, ang, LG_MAT_METAL, LG_TEX_BRASS, copper, copper_hi)
+        // Bright brushed-silver front intake lip ring (+Z).
+        let _lip: u64 = lg_add_rot(mut out, -2.62, cy + 4.15, 4.7, 2.62, cy + 6.05, 6.2, 0.0, cy, 0.0, 0.0, 0.0, ang, LG_MAT_METAL, LG_TEX_STEEL, silver, 0xE6F2F8u32)
+        // Rear dark exhaust nozzle ring (-Z).
+        let _ex: u64 = lg_add_rot(mut out, -2.0, cy + 3.35, -7.2, 2.0, cy + 4.85, -5.5, 0.0, cy, 0.0, 0.0, 0.0, ang, LG_MAT_METAL, LG_TEX_STEEL, iron_dk, copper)
+        k += 1u64
+    }
+
+    // Angled warm-copper cooling fins along the lower-right (+X) and left (-X) flanks.
+    let fi: u64 = 0u64
+    while fi < 4u64 {
+        let fz: f64 = -2.4 + fi.to_f64() * 1.45
+        let _fr: u64 = lg_add_rot(mut out, 5.2, cy - 2.4, fz, 6.9, cy + 1.4, fz + 0.75, 5.8, cy, fz, 0.0, -18.0, 0.0, LG_MAT_METAL, LG_TEX_BRASS, copper, copper_hi)
+        let _fl: u64 = lg_add_rot(mut out, -6.9, cy - 2.4, fz, -5.2, cy + 1.4, fz + 0.75, -5.8, cy, fz, 0.0, 18.0, 0.0, LG_MAT_METAL, LG_TEX_BRASS, copper, copper_hi)
+        fi += 1u64
+    }
+
+    // Blazing cyan-teal inner turbine core + 2 dark-steel stator ribs visible in the cutaway!
+    let _core: u64 = lg_add_emit(mut out, -2.75, cy - 2.75, -5.6, 2.75, cy + 2.75, 4.0, LG_TEX_PLASMA, cyan, cyan_hi, 2.85)
+    let c2: u64 = lg_add_rot(mut out, -2.65, cy - 2.65, -5.0, 2.65, cy + 2.65, 3.8, 0.0, cy, 0.0, 0.0, 0.0, 45.0, LG_MAT_EMISSIVE, LG_TEX_PLASMA, cyan, cyan_hi)
+    out[c2].emissive = 2.6
+    out[c2].casts_shadow = false
+    let _st0: u64 = lg_add_rot(mut out, -2.9, cy - 2.9, -1.2, 2.9, cy + 2.9, -0.45, 0.0, cy, 0.0, 0.0, 0.0, 22.5, LG_MAT_METAL, LG_TEX_STEEL, iron_dk, silver)
+    let _st1: u64 = lg_add_rot(mut out, -2.9, cy - 2.9, 0.55, 2.9, cy + 2.9, 1.3, 0.0, cy, 0.0, 0.0, 0.0, 22.5, LG_MAT_METAL, LG_TEX_STEEL, iron_dk, silver)
+
+    // 6 angled 3D spinning rotor blades inside the front intake mouth (crisp dark-steel vs glowing cyan!).
+    let bi: u64 = 0u64
+    while bi < 6u64 {
+        let bang: f64 = bi.to_f64() * 60.0 + 18.0
+        let _bl: u64 = lg_add_rot(mut out, -0.62, cy + 1.1, 4.05, 0.62, cy + 4.25, 4.85, 0.0, cy, 4.45, 0.0, 28.0, bang, LG_MAT_METAL, LG_TEX_STEEL, 0x5A6878u32, silver)
+        bi += 1u64
+    }
+    // Protruding stepped nose-cone spinner.
+    let _nc0: u64 = lg_add(mut out, -1.65, cy - 1.65, 3.8, 1.65, cy + 1.65, 5.85, LG_MAT_METAL, LG_TEX_STEEL, iron_dk, silver)
+    let _nc1: u64 = lg_add_emit(mut out, -0.95, cy - 0.95, 5.65, 0.95, cy + 0.95, 7.0, LG_TEX_PLASMA, cyan, cyan_hi, 3.2)
+
+    // Crisp, clearly visible floating cyan speed-voxel trail streaking out behind the exhaust (-Z)!
+    let _tr0: u64 = lg_add_emit(mut out, -0.95, cy - 0.95, -11.6, 0.95, cy + 0.95, -7.4, LG_TEX_PLASMA, cyan, cyan_hi, 3.2)
+    let _tr1: u64 = lg_add_emit(mut out, 2.4, cy + 2.2, -10.8, 3.35, cy + 3.15, -7.8, LG_TEX_SOLID, cyan, cyan_hi, 2.8)
+    let _tr2: u64 = lg_add_emit(mut out, 3.2, cy - 1.6, -12.4, 4.1, cy - 0.7, -9.6, LG_TEX_SOLID, cyan, cyan_hi, 2.5)
+    let _tr3: u64 = lg_add_emit(mut out, -1.8, cy + 3.6, -10.2, -0.95, cy + 4.45, -8.2, LG_TEX_SOLID, cyan_hi, 0xFFFFFFu32, 2.8)
+}
+
+// 4. `book` (jei): classic 3D isometric open Minecraft recipe tome + floating magnifying lens.
+priv fn lg_model_book(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let leather: u32 = 0x7A3E18u32
+    let leather_dk: u32 = 0x4C240Cu32
+    let brass: u32 = 0xE2AA42u32
+    let brass_hi: u32 = 0xFCE08Bu32
+    let paper: u32 = 0xF7EAD0u32
+    let ribbon: u32 = 0xC92438u32
+    let _ = spec
+
+    let s0: u64 = out.len()
+
+    // Central ribbed leather spine (along Z).
+    let _sp: u64 = lg_add(mut out, -1.3, 0.0, -6.8, 1.3, 1.6, 6.8, LG_MAT_MATTE, LG_TEX_LEATHER, leather_dk, brass)
+    let _sr0: u64 = lg_add(mut out, -1.42, -0.05, -4.8, 1.42, 1.65, -3.8, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _sr1: u64 = lg_add(mut out, -1.42, -0.05, -0.5, 1.42, 1.65, 0.5, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _sr2: u64 = lg_add(mut out, -1.42, -0.05, 3.8, 1.42, 1.65, 4.8, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+
+    // Left cover + thick stepped parchment page block (splayed open at -18 deg around spine).
+    let ls: u64 = out.len()
+    let _lc: u64 = lg_add(mut out, -9.2, 0.15, -6.9, -0.45, 1.3, 6.9, LG_MAT_MATTE, LG_TEX_LEATHER, leather, brass)
+    let _lcl0: u64 = lg_add(mut out, -9.45, 0.0, -7.15, -7.45, 1.45, -5.15, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _lcl1: u64 = lg_add(mut out, -9.45, 0.0, 5.15, -7.45, 1.45, 7.15, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let lp0: u64 = lg_add(mut out, -8.35, 1.3, -6.05, -0.3, 2.75, 6.05, LG_MAT_SSS, LG_TEX_PAGES, paper, 0xD9C498u32)
+    out[lp0].tex_scale = 2.0
+    let lp1: u64 = lg_add(mut out, -7.95, 2.75, -5.8, -0.2, 3.55, 5.8, LG_MAT_SSS, LG_TEX_PAGES, paper, 0xD9C498u32)
+    out[lp1].face_tex[LG_FACE_PY] = LG_TEX_PAGE_CRAFT
+    out[lp1].tex_scale = 2.0
+    lg_group_rotate(mut out, ls, lg_v3(-0.4, 0.9, 0.0), 0.0, 0.0, -18.0)
+
+    // Right cover + thick stepped parchment page block (splayed open at +18 deg around spine).
+    let rs: u64 = out.len()
+    let _rc: u64 = lg_add(mut out, 0.45, 0.15, -6.9, 9.2, 1.3, 6.9, LG_MAT_MATTE, LG_TEX_LEATHER, leather, brass)
+    let _rcl0: u64 = lg_add(mut out, 7.45, 0.0, -7.15, 9.45, 1.45, -5.15, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _rcl1: u64 = lg_add(mut out, 7.45, 0.0, 5.15, 9.45, 1.45, 7.15, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let rp0: u64 = lg_add(mut out, 0.3, 1.3, -6.05, 8.35, 2.75, 6.05, LG_MAT_SSS, LG_TEX_PAGES, paper, 0xD9C498u32)
+    out[rp0].tex_scale = 2.0
+    let rp1: u64 = lg_add(mut out, 0.2, 2.75, -5.8, 7.95, 3.55, 5.8, LG_MAT_SSS, LG_TEX_PAGES, paper, 0xD9C498u32)
+    out[rp1].face_tex[LG_FACE_PY] = LG_TEX_PAGE_RECIPE
+    out[rp1].tex_scale = 2.0
+    lg_group_rotate(mut out, rs, lg_v3(0.4, 0.9, 0.0), 0.0, 0.0, 18.0)
+
+    // Crimson ribbon bookmark draping out of the spine over the front edge (+Z).
+    let _rb0: u64 = lg_add(mut out, -0.6, 2.55, 2.2, 0.6, 3.1, 6.4, LG_MAT_MATTE, LG_TEX_SOLID, ribbon, brass)
+    let _rb1: u64 = lg_add_rot(mut out, -0.6, -0.7, 6.0, 0.6, 3.0, 6.65, 0.0, 2.9, 6.3, -18.0, 0.0, 0.0, LG_MAT_MATTE, LG_TEX_SOLID, ribbon, brass)
+    let _rb2: u64 = lg_add(mut out, -0.6, -1.0, 6.65, 0.6, -0.4, 8.4, LG_MAT_MATTE, LG_TEX_SOLID, ribbon, brass)
+
+    // Tilt open tome generously toward the viewer so both crisp recipe pages fill the frame!
+    lg_group_rotate(mut out, s0, lg_v3(0.0, 2.0, 0.0), 23.0, 34.0, -4.0)
+    lg_group_shift(mut out, s0, 0.0, 3.0, 0.0)
+
+    // Crisp floating 3D brass-rimmed magnifying lens hovering above the upper-right
+    // (positioned cleanly so the right page's recipe arrow & output stay 100% readable!).
+    let ms: u64 = out.len()
+    let mk: u64 = 0u64
+    while mk < 8u64 {
+        let ang: f64 = mk.to_f64() * 45.0
+        let _mr: u64 = lg_add_rot(mut out, -1.05, 1.95, -0.52, 1.05, 2.8, 0.52, 0.0, 0.0, 0.0, 0.0, 0.0, ang, LG_MAT_METAL, LG_TEX_BRASS, 0xC48424u32, brass_hi)
+        mk += 1u64
+    }
+    // Octagonal glass lens tucked strictly inside the brass rim (no poking corners!).
+    let ml0: u64 = lg_add_glass(mut out, -1.45, -1.45, -0.18, 1.45, 1.45, 0.18, 0x7CE0FFu32, 0xFFFFFFu32, 0.28)
+    out[ml0].tex_scale = 2.0
+    let ml1: u64 = lg_add_rot(mut out, -1.45, -1.45, -0.16, 1.45, 1.45, 0.16, 0.0, 0.0, 0.0, 0.0, 0.0, 45.0, LG_MAT_GLASS, LG_TEX_SOLID, 0x7CE0FFu32, 0xFFFFFFu32)
+    out[ml1].opacity = 0.18
+    let _mh: u64 = lg_add(mut out, -0.55, -5.8, -0.5, 0.55, -2.5, 0.5, LG_MAT_MATTE, LG_TEX_WOOD, 0x542D12u32, brass)
+    let _mc: u64 = lg_add(mut out, -0.72, -3.1, -0.62, 0.72, -2.3, 0.62, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    lg_group_rotate(mut out, ms, lg_v3(0.0, 0.0, 0.0), -18.0, 42.0, 40.0)
+    lg_group_shift(mut out, ms, 5.4, 13.0, -1.8)
+}
+
+// 5. `laser` (laserio): authentic 3D LaserIO Laser Node with crystal-clear glass,
+// blazing orange-crimson suspended emitter, and an unobstructed 3D laser beam
+// firing straight out of the visible +X lens port into a compact relay node!
+priv fn lg_model_laser(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let steel: u32 = 0x454C56u32
+    let steel_hi: u32 = 0x8A95A4u32
+    let steel_dk: u32 = 0x282D34u32
+    let copper: u32 = 0xD47038u32
+    let red_or: u32 = spec.accent
+    let orange: u32 = 0xFF7A1Au32
+    let hot: u32 = 0xFFF5D6u32
+
+    // Hero Laser Node on the left (x = -8.6..+0.8, y = 0..9.4, z = -4.7..+4.7).
+    let x0: f64 = -8.6
+    let x1: f64 = 0.8
+    let y0: f64 = 0.0
+    let y1: f64 = 9.4
+    let z0: f64 = -4.7
+    let z1: f64 = 4.7
+    let cx: f64 = (x0 + x1) * 0.5
+    let cy: f64 = (y0 + y1) * 0.5
+    let cz: f64 = 0.0
+
+    // Open-frame dark-steel 12-bar cage + recessed floor plate.
+    lg_add_cage(mut out, x0, y0, z0, x1, y1, z1, 1.3, LG_MAT_METAL, LG_TEX_STEEL, steel, steel_hi)
+    let _fl: u64 = lg_add(mut out, x0 + 1.1, y0 + 0.1, z0 + 1.1, x1 - 1.1, y0 + 1.0, z1 - 1.1, LG_MAT_METAL, LG_TEX_CASING, steel_dk, steel_hi)
+
+    // Crisp lighter beveled corner bracket caps (top & bottom front).
+    let _cb0: u64 = lg_add(mut out, x0 - 0.18, y1 - 1.55, z1 - 1.55, x0 + 1.55, y1 + 0.18, z1 + 0.18, LG_MAT_METAL, LG_TEX_STEEL, steel_hi, 0xC4CEDAu32)
+    let _cb1: u64 = lg_add(mut out, x1 - 1.55, y1 - 1.55, z1 - 1.55, x1 + 0.18, y1 + 0.18, z1 + 0.18, LG_MAT_METAL, LG_TEX_STEEL, steel_hi, 0xC4CEDAu32)
+    let _cb2: u64 = lg_add(mut out, x1 - 1.55, y1 - 1.55, z0 - 0.18, x1 + 0.18, y1 + 0.18, z0 + 1.55, LG_MAT_METAL, LG_TEX_STEEL, steel_hi, 0xC4CEDAu32)
+    let _cb3: u64 = lg_add(mut out, x0 - 0.18, y1 - 1.55, z0 - 0.18, x0 + 1.55, y1 + 0.18, z0 + 1.55, LG_MAT_METAL, LG_TEX_STEEL, steel_hi, 0xC4CEDAu32)
+
+    // Crystal-clear tinted-glass panes (unobstructed view of the blazing emitter inside!).
+    let gpz: u64 = lg_add_glass(mut out, x0 + 1.25, y0 + 1.25, z1 - 0.65, x1 - 1.25, y1 - 1.25, z1 - 0.35, 0x6AA8C2u32, 0xF0FAFFu32, 0.12)
+    out[gpz].tex_scale = 1.3
+    let gpx: u64 = lg_add_glass(mut out, x1 - 0.65, y0 + 1.25, z0 + 1.25, x1 - 0.35, y1 - 1.25, z1 - 1.25, 0x6AA8C2u32, 0xF0FAFFu32, 0.12)
+    out[gpx].tex_scale = 1.3
+    let gpy: u64 = lg_add_glass(mut out, x0 + 1.25, y1 - 0.65, z0 + 1.25, x1 - 1.25, y1 - 0.35, z1 - 1.25, 0x6AA8C2u32, 0xF0FAFFu32, 0.11)
+    out[gpy].tex_scale = 1.3
+
+    // Suspended blazing orange-crimson 3D emitter crystal inside!
+    let _pin0: u64 = lg_add(mut out, cx - 0.55, y0 + 0.9, cz - 0.55, cx + 0.55, cy - 1.6, cz + 0.55, LG_MAT_METAL, LG_TEX_STEEL, steel_dk, copper)
+    let ec: u64 = lg_add_rot(mut out, cx - 2.15, cy - 2.15, cz - 2.15, cx + 2.15, cy + 2.15, cz + 2.15, cx, cy, cz, 35.0, 45.0, 0.0, LG_MAT_EMISSIVE, LG_TEX_PLASMA, red_or, orange)
+    out[ec].emissive = 2.05
+    out[ec].casts_shadow = false
+    let _ec_in: u64 = lg_add_emit(mut out, cx - 0.95, cy - 0.95, cz - 0.95, cx + 0.95, cy + 0.95, cz + 0.95, LG_TEX_SOLID, hot, 0xFFFFFFu32, 5.6)
+
+    // Beveled copper lens port collar on the visible front-right (+X) exit face!
+    let _lp_out: u64 = lg_add(mut out, x1 - 0.3, cy - 1.55, cz - 1.55, x1 + 0.75, cy + 1.55, cz + 1.55, LG_MAT_METAL, LG_TEX_BRASS, copper, hot)
+
+    // Compact secondary relay node on the right (+X, centered at rx = +8.2, y = 0..7.2, z = 0).
+    let rx: f64 = 8.2
+    let _rp: u64 = lg_add(mut out, rx - 2.35, 0.0, -2.35, rx + 2.35, 1.3, 2.35, LG_MAT_METAL, LG_TEX_STEEL, steel_dk, steel_hi)
+    let _rs: u64 = lg_add(mut out, rx - 1.0, 1.3, -1.0, rx + 1.0, cy - 2.1, 1.0, LG_MAT_METAL, LG_TEX_STEEL, steel, steel_hi)
+    lg_add_cage(mut out, rx - 2.25, cy - 2.25, -2.25, rx + 2.25, cy + 2.25, 2.25, 0.8, LG_MAT_METAL, LG_TEX_STEEL, steel, steel_hi)
+    let _rc: u64 = lg_add_emit(mut out, rx - 1.1, cy - 1.1, -1.1, rx + 1.1, cy + 1.1, 1.1, LG_TEX_PLASMA, red_or, hot, 3.6)
+    let _rl: u64 = lg_add(mut out, rx - 2.85, cy - 1.3, -1.3, rx - 2.0, cy + 1.3, 1.3, LG_MAT_METAL, LG_TEX_BRASS, copper, hot)
+
+    // 100% unobstructed blazing 3D laser beam (white-hot core + vivid orange-red glowing sheath)!
+    let _bm_in: u64 = lg_add_emit(mut out, cx + 1.0, cy - 0.34, cz - 0.34, rx - 1.2, cy + 0.34, cz + 0.34, LG_TEX_SOLID, hot, 0xFFFFFFu32, 6.6)
+    let bm_out: u64 = lg_add(mut out, x1 + 0.4, cy - 0.92, cz - 0.92, rx - 2.3, cy + 0.92, cz + 0.92, LG_MAT_GLASS, LG_TEX_SOLID, red_or, orange)
+    out[bm_out].opacity = 0.56
+    out[bm_out].emissive = 1.95
+    out[bm_out].casts_shadow = false
+    out[bm_out].bevel = 0.0
+
+    // Crisp glowing impact spark voxels at the relay lens!
+    let _sp0: u64 = lg_add_emit(mut out, rx - 3.6, cy + 1.3, 1.1, rx - 2.9, cy + 2.0, 1.8, LG_TEX_SOLID, hot, 0xFFFFFFu32, 4.2)
+    let _sp1: u64 = lg_add_emit(mut out, rx - 3.9, cy - 1.7, -1.2, rx - 3.3, cy - 1.1, -0.6, LG_TEX_SOLID, orange, hot, 3.4)
+}
+
+// 6. `gear` (mekanism): iconic chunky 3D Create-style 8-tooth cogwheel in Mekanism's
+// dark-steel + osmium-silver + glowing cyan-teal energy-core aesthetic!
+priv fn lg_model_gear(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let steel_dk: u32 = 0x2F3740u32
+    let steel: u32 = 0x4A5664u32
+    let osmium: u32 = 0xABBBCBu32
+    let osmium_hi: u32 = 0xE2ECF4u32
+    let cyan: u32 = spec.accent
+    let cyan_hi: u32 = 0x9EFFF5u32
+    let cy: f64 = 8.4
+
+    // 8 chunky beveled gear teeth + octagonal outer rim + raised osmium collar.
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let ang: f64 = k.to_f64() * 45.0 + 22.5
+        let _th: u64 = lg_add_rot(mut out, -1.45, cy + 5.75, -1.85, 1.45, cy + 8.35, 1.85, 0.0, cy, 0.0, 0.0, 0.0, ang, LG_MAT_METAL, LG_TEX_STEEL, osmium, osmium_hi)
+        let _rm: u64 = lg_add_rot(mut out, -2.65, cy + 4.35, -2.05, 2.65, cy + 6.0, 2.05, 0.0, cy, 0.0, 0.0, 0.0, ang, LG_MAT_METAL, LG_TEX_STEEL, steel, osmium)
+        let _tr: u64 = lg_add_rot(mut out, -2.2, cy + 4.8, -2.28, 2.2, cy + 5.55, 2.28, 0.0, cy, 0.0, 0.0, 0.0, ang, LG_MAT_METAL, LG_TEX_STEEL, osmium, osmium_hi)
+        k += 1u64
+    }
+
+    // 4 recessed dark-steel spokes (wider open gap for crisp see-through silhouette & deep AO!).
+    let si: u64 = 0u64
+    while si < 4u64 {
+        let sang: f64 = si.to_f64() * 90.0 + 22.5
+        let _sp: u64 = lg_add_rot(mut out, -0.95, cy + 1.8, -0.95, 0.95, cy + 4.65, 0.95, 0.0, cy, 0.0, 0.0, 0.0, sang, LG_MAT_METAL, LG_TEX_STEEL, steel_dk, steel)
+        si += 1u64
+    }
+
+    // Central octagonal dark-steel hub housing.
+    let _h0: u64 = lg_add(mut out, -2.55, cy - 2.55, -2.3, 2.55, cy + 2.55, 2.3, LG_MAT_METAL, LG_TEX_STEEL, steel_dk, osmium)
+    let _h1: u64 = lg_add_rot(mut out, -2.55, cy - 2.55, -2.26, 2.55, cy + 2.55, 2.26, 0.0, cy, 0.0, 0.0, 0.0, 45.0, LG_MAT_METAL, LG_TEX_STEEL, steel_dk, osmium)
+
+    // Rich luminous cyan-teal Mekanism energy core ring (casts vivid cyan GI onto spokes & rim!).
+    let _e0: u64 = lg_add_emit(mut out, -2.0, cy - 2.0, -2.52, 2.0, cy + 2.0, 2.52, LG_TEX_PLASMA, cyan, cyan_hi, 2.65)
+    let e1: u64 = lg_add_rot(mut out, -2.0, cy - 2.0, -2.48, 2.0, cy + 2.0, 2.48, 0.0, cy, 0.0, 0.0, 0.0, 45.0, LG_MAT_EMISSIVE, LG_TEX_PLASMA, cyan, cyan_hi)
+    out[e1].emissive = 2.5
+    out[e1].casts_shadow = false
+
+    // Protruding 3D square steel axle (slightly trimmer so the glowing cyan ring shines!).
+    let _ax: u64 = lg_add(mut out, -1.1, cy - 1.1, -4.6, 1.1, cy + 1.1, 4.6, LG_MAT_METAL, LG_TEX_STEEL, osmium, osmium_hi)
+    let _ax_cap: u64 = lg_add(mut out, -1.3, cy - 1.3, 2.9, 1.3, cy + 1.3, 3.55, LG_MAT_METAL, LG_TEX_STEEL, steel_dk, cyan)
+    let _ax_end: u64 = lg_add_emit(mut out, -0.58, cy - 0.58, 4.48, 0.58, cy + 0.58, 4.78, LG_TEX_PLASMA, cyan, cyan_hi, 2.9)
+}
+
+// 7. `conduit` (enderio): authentic 3D Ender IO modular multi-axis conduit junction
+// with bold extended stepped flanges (distinct cross/jack silhouette, NOT a cube!),
+// rich emerald-green & dark-teal channels, and a suspended glowing ender core!
+priv fn lg_model_conduit(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let steel: u32 = 0x485058u32
+    let steel_dk: u32 = 0x282E34u32
+    let steel_hi: u32 = 0x8C98A4u32
+    let teal: u32 = spec.primary
+    let emer: u32 = spec.accent
+    let emer_hi: u32 = 0x9CFFD0u32
+    let cy: f64 = 8.6
+
+    // Tight, crisp central open-frame dark-steel junction cage.
+    lg_add_cage(mut out, -3.2, cy - 3.2, -3.2, 3.2, cy + 3.2, 3.2, 0.95, LG_MAT_METAL, LG_TEX_STEEL, steel, steel_hi)
+
+    // Suspended luminous faceted emerald ender-pearl / capacitor core!
+    let c0: u64 = lg_add_rot(mut out, -1.9, cy - 1.9, -1.9, 1.9, cy + 1.9, 1.9, 0.0, cy, 0.0, 35.0, 45.0, 0.0, LG_MAT_EMISSIVE, LG_TEX_PLASMA, emer, emer_hi)
+    out[c0].emissive = 3.0
+    out[c0].casts_shadow = false
+    let _c1: u64 = lg_add_emit(mut out, -1.3, cy - 1.3, -1.3, 1.3, cy + 1.3, 1.3, LG_TEX_CRYSTAL, teal, emer_hi, 2.4)
+
+    // -Y arm (grounded base flange on y = 0).
+    let _ny_s: u64 = lg_add(mut out, -1.35, 1.5, -1.35, 1.35, cy - 3.0, 1.35, LG_MAT_METAL, LG_TEX_STEEL, steel_dk, steel_hi)
+    let _ny_g: u64 = lg_add_emit(mut out, -0.48, 1.5, -1.55, 0.48, cy - 2.9, 1.55, LG_TEX_SOLID, emer, emer_hi, 2.1)
+    let _ny_g2: u64 = lg_add_emit(mut out, -1.55, 1.5, -0.48, 1.55, cy - 2.9, 0.48, LG_TEX_SOLID, emer, emer_hi, 2.1)
+    let _ny_f: u64 = lg_add(mut out, -3.15, 0.0, -3.15, 3.15, 1.55, 3.15, LG_MAT_METAL, LG_TEX_CASING, steel, steel_hi)
+
+    // +Y arm (tall top connector flange).
+    let _py_s: u64 = lg_add(mut out, -1.35, cy + 3.0, -1.35, 1.35, cy + 7.1, 1.35, LG_MAT_METAL, LG_TEX_STEEL, steel_dk, steel_hi)
+    let _py_g: u64 = lg_add_emit(mut out, -0.48, cy + 2.9, -1.55, 0.48, cy + 7.1, 1.55, LG_TEX_SOLID, emer, emer_hi, 2.1)
+    let _py_g2: u64 = lg_add_emit(mut out, -1.55, cy + 2.9, -0.48, 1.55, cy + 7.1, 0.48, LG_TEX_SOLID, emer, emer_hi, 2.1)
+    let _py_f: u64 = lg_add(mut out, -2.75, cy + 7.0, -2.75, 2.75, cy + 8.5, 2.75, LG_MAT_METAL, LG_TEX_CASING, steel, steel_hi)
+    let _py_p: u64 = lg_add_emit(mut out, -1.25, cy + 8.35, -1.25, 1.25, cy + 8.68, 1.25, LG_TEX_PLASMA, emer, emer_hi, 2.6)
+
+    // +Z arm (front-left connector flange).
+    let _pz_s: u64 = lg_add(mut out, -1.35, cy - 1.35, 3.0, 1.35, cy + 1.35, 7.2, LG_MAT_METAL, LG_TEX_STEEL, steel_dk, steel_hi)
+    let _pz_g: u64 = lg_add_emit(mut out, -0.48, cy - 1.55, 2.9, 0.48, cy + 1.55, 7.2, LG_TEX_SOLID, emer, emer_hi, 2.1)
+    let _pz_g2: u64 = lg_add_emit(mut out, -1.55, cy - 0.48, 2.9, 1.55, cy + 0.48, 7.2, LG_TEX_SOLID, emer, emer_hi, 2.1)
+    let _pz_f: u64 = lg_add(mut out, -2.75, cy - 2.75, 7.1, 2.75, cy + 2.75, 8.6, LG_MAT_METAL, LG_TEX_CASING, steel, steel_hi)
+    let _pz_p: u64 = lg_add_emit(mut out, -1.25, cy - 1.25, 8.45, 1.25, cy + 1.25, 8.78, LG_TEX_PLASMA, emer, emer_hi, 2.6)
+
+    // +X arm (front-right connector flange).
+    let _px_s: u64 = lg_add(mut out, 3.0, cy - 1.35, -1.35, 7.2, cy + 1.35, 1.35, LG_MAT_METAL, LG_TEX_STEEL, steel_dk, steel_hi)
+    let _px_g: u64 = lg_add_emit(mut out, 2.9, cy - 1.55, -0.48, 7.2, cy + 1.55, 0.48, LG_TEX_SOLID, emer, emer_hi, 2.1)
+    let _px_g2: u64 = lg_add_emit(mut out, 2.9, cy - 0.48, -1.55, 7.2, cy + 0.48, 1.55, LG_TEX_SOLID, emer, emer_hi, 2.1)
+    let _px_f: u64 = lg_add(mut out, 7.1, cy - 2.75, -2.75, 8.6, cy + 2.75, 2.75, LG_MAT_METAL, LG_TEX_CASING, steel, steel_hi)
+    let _px_p: u64 = lg_add_emit(mut out, 8.45, cy - 1.25, -1.25, 8.78, cy + 1.25, 1.25, LG_TEX_PLASMA, emer, emer_hi, 2.6)
+
+    // -X and -Z back arms (sleek, extended for unmistakable 6-way 3D star/jack silhouette!).
+    let _nx_s: u64 = lg_add(mut out, -6.9, cy - 1.25, -1.25, -3.0, cy + 1.25, 1.25, LG_MAT_METAL, LG_TEX_STEEL, steel_dk, steel_hi)
+    let _nx_g: u64 = lg_add_emit(mut out, -6.9, cy + 1.15, -0.42, -3.0, cy + 1.42, 0.42, LG_TEX_SOLID, emer, emer_hi, 2.0)
+    let _nx_f: u64 = lg_add(mut out, -8.2, cy - 2.4, -2.4, -6.8, cy + 2.4, 2.4, LG_MAT_METAL, LG_TEX_CASING, steel, steel_hi)
+    let _nz_s: u64 = lg_add(mut out, -1.25, cy - 1.25, -6.9, 1.25, cy + 1.25, -3.0, LG_MAT_METAL, LG_TEX_STEEL, steel_dk, steel_hi)
+    let _nz_g: u64 = lg_add_emit(mut out, -0.42, cy + 1.15, -6.9, 0.42, cy + 1.42, -3.0, LG_TEX_SOLID, emer, emer_hi, 2.0)
+    let _nz_f: u64 = lg_add(mut out, -2.4, cy - 2.4, -8.2, 2.4, cy + 2.4, -6.8, LG_MAT_METAL, LG_TEX_CASING, steel, steel_hi)
+}
+
+// 8. `grid` (refinedstorage): crisp light-quartz 3D Refined Storage Grid / Controller
+// terminal with deeply recessed glowing blue 3x3 screen & protruding disk cartridge!
+priv fn lg_model_grid(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let quartz: u32 = 0xDCE3ECu32
+    let quartz_hi: u32 = 0xF2F6FAu32
+    let slate: u32 = 0x36404Fu32
+    let bezel: u32 = 0x182130u32
+    let blue: u32 = spec.accent
+    let blue_dk: u32 = spec.primary
+    let cyan_hi: u32 = 0x5CE0FFu32
+
+    // Sleek dark-slate inset base plinth.
+    let _base: u64 = lg_add(mut out, -5.8, 0.0, -5.8, 5.8, 1.0, 5.8, LG_MAT_METAL, LG_TEX_STEEL, slate, quartz)
+
+    // Main pale-quartz chassis body (leaving front-left z = 4.7..6.2 open for deep screen recess!).
+    let _body: u64 = lg_add(mut out, -6.2, 1.0, -6.2, 6.2, 12.6, 4.7, LG_MAT_MATTE, LG_TEX_QUARTZ, quartz, quartz_hi)
+
+    // 4-bar pale-quartz front-left (+Z) bezel frame (slightly slimmer -> bigger, bolder 3x3 screen!).
+    let ft: u64 = lg_add(mut out, -6.2, 11.0, 4.7, 6.2, 12.6, 6.2, LG_MAT_MATTE, LG_TEX_QUARTZ, quartz, quartz_hi)
+    let fb: u64 = lg_add(mut out, -6.2, 1.0, 4.7, 6.2, 2.75, 6.2, LG_MAT_MATTE, LG_TEX_QUARTZ, quartz, quartz_hi)
+    let fl: u64 = lg_add(mut out, -6.2, 2.75, 4.7, -4.65, 11.0, 6.2, LG_MAT_MATTE, LG_TEX_QUARTZ, quartz, quartz_hi)
+    let fr: u64 = lg_add(mut out, 4.65, 2.75, 4.7, 6.2, 11.0, 6.2, LG_MAT_MATTE, LG_TEX_QUARTZ, quartz, quartz_hi)
+    out[ft].bevel = 0.06
+    out[fb].bevel = 0.06
+    out[fl].bevel = 0.06
+    out[fr].bevel = 0.06
+
+    // Inner dark bezel lip around the screen.
+    let _bt: u64 = lg_add(mut out, -4.68, 10.4, 4.7, 4.68, 11.02, 5.55, LG_MAT_METAL, LG_TEX_SOLID, bezel, slate)
+    let _bb: u64 = lg_add(mut out, -4.68, 2.73, 4.7, 4.68, 3.35, 5.55, LG_MAT_METAL, LG_TEX_SOLID, bezel, slate)
+    let _bl: u64 = lg_add(mut out, -4.68, 3.3, 4.7, -4.05, 10.45, 5.55, LG_MAT_METAL, LG_TEX_SOLID, bezel, slate)
+    let _br: u64 = lg_add(mut out, 4.05, 3.3, 4.7, 4.68, 10.45, 5.55, LG_MAT_METAL, LG_TEX_SOLID, bezel, slate)
+
+    // Glowing electric-blue/cyan 3x3 pixel-art storage-grid screen!
+    let scr: u64 = lg_add(mut out, -4.08, 3.32, 4.7, 4.08, 10.42, 5.08, LG_MAT_MATTE, LG_TEX_SCREEN_GRID, blue_dk, cyan_hi)
+    out[scr].emissive = 1.65
+    out[scr].bevel = 0.0
+
+    // Tiny status LED + slim vent bar on the bottom front bezel.
+    let _led: u64 = lg_add_emit(mut out, -4.4, 1.6, 6.1, -3.1, 2.1, 6.38, LG_TEX_SOLID, blue, cyan_hi, 2.6)
+    let _vb: u64 = lg_add(mut out, -1.6, 1.6, 6.1, 4.3, 2.1, 6.32, LG_MAT_METAL, LG_TEX_SOLID, slate, bezel)
+
+    // Top (+Y) stepped quartz cap with dark-slate-framed illuminated blue controller cross!
+    let _tc: u64 = lg_add(mut out, -5.6, 12.6, -5.6, 5.6, 13.15, 5.6, LG_MAT_MATTE, LG_TEX_QUARTZ, quartz_hi, quartz)
+    let _ch0: u64 = lg_add(mut out, -4.6, 13.08, -0.95, 4.6, 13.28, 0.95, LG_MAT_METAL, LG_TEX_SOLID, bezel, slate)
+    let _ch1: u64 = lg_add(mut out, -0.95, 13.08, -4.6, 0.95, 13.28, 4.6, LG_MAT_METAL, LG_TEX_SOLID, bezel, slate)
+    let _ts0: u64 = lg_add_emit(mut out, -4.3, 13.2, -0.52, 4.3, 13.38, 0.52, LG_TEX_SOLID, blue, cyan_hi, 2.0)
+    let _ts1: u64 = lg_add_emit(mut out, -0.52, 13.2, -4.3, 0.52, 13.38, 4.3, LG_TEX_SOLID, blue, cyan_hi, 2.0)
+    let _ts2: u64 = lg_add(mut out, -1.65, 13.1, -1.65, 1.65, 13.5, 1.65, LG_MAT_METAL, LG_TEX_STEEL, slate, quartz)
+    let _ts3: u64 = lg_add_emit(mut out, -0.7, 13.42, -0.7, 0.7, 13.6, 0.7, LG_TEX_SOLID, cyan_hi, 0xFFFFFFu32, 2.4)
+
+    // Front-right (+X) face: dark-framed blue controller strip + vent + protruding 3D disk cartridge!
+    let _rch: u64 = lg_add(mut out, 6.08, 9.95, -4.6, 6.30, 11.15, 4.4, LG_MAT_METAL, LG_TEX_SOLID, bezel, slate)
+    let _rs0: u64 = lg_add_emit(mut out, 6.20, 10.22, -4.3, 6.42, 10.88, 4.1, LG_TEX_SOLID, blue, cyan_hi, 2.1)
+    let _rv: u64 = lg_add(mut out, 6.05, 2.2, -4.2, 6.32, 4.7, 3.6, LG_MAT_METAL, LG_TEX_VENT, slate, bezel)
+    // Recessed dark drive-bay collar + protruding 3D storage disk cartridge!
+    let _bay: u64 = lg_add(mut out, 6.0, 5.7, -3.9, 6.48, 8.85, 3.3, LG_MAT_METAL, LG_TEX_SOLID, bezel, slate)
+    let _dk0: u64 = lg_add(mut out, 6.1, 6.15, -3.3, 8.65, 8.4, 2.7, LG_MAT_METAL, LG_TEX_STEEL, slate, quartz)
+    let _dk1: u64 = lg_add(mut out, 6.8, 6.5, -2.7, 8.82, 8.05, 2.1, LG_MAT_MATTE, LG_TEX_QUARTZ, quartz_hi, quartz)
+    let _dk2: u64 = lg_add_emit(mut out, 8.68, 6.9, -2.1, 8.98, 7.65, 1.5, LG_TEX_PLASMA, blue, cyan_hi, 2.4)
+    let _dk3: u64 = lg_add(mut out, 7.0, 8.32, -1.8, 8.2, 8.52, 1.2, LG_MAT_METAL, LG_TEX_BRASS, 0xE0B04Au32, 0xFCE296u32)
+}
+
+// 9. `lectern` (echo): field-guide & catalog library (NOT an audio mod!).
+// Tall tiered dark-deepslate & brass lectern holding an angled indigo-violet
+// codex with a glowing floating amethyst/aqua echo-shard crystal above it!
+priv fn lg_model_lectern(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let slate: u32 = 0x3E424Eu32
+    let slate_dk: u32 = 0x2B2E38u32
+    let brass: u32 = 0xE0AA46u32
+    let brass_hi: u32 = 0xFCE290u32
+    let indigo: u32 = spec.primary
+    let violet: u32 = spec.accent
+    let aqua: u32 = 0x1EE6CCu32
+    let paper: u32 = 0xF4E7C8u32
+
+    // Stepped dark-deepslate & brass pedestal base (with crisp brass corner accents!).
+    let _b0: u64 = lg_add(mut out, -5.3, 0.0, -5.3, 5.3, 1.35, 5.3, LG_MAT_MATTE, LG_TEX_DEEPSLATE, slate_dk, slate)
+    let _bc_a: u64 = lg_add(mut out, -5.55, 0.0, 3.9, -3.9, 1.5, 5.55, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _bc_b: u64 = lg_add(mut out, 3.9, 0.0, 3.9, 5.55, 1.5, 5.55, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _bc_c: u64 = lg_add(mut out, 3.9, 0.0, -5.55, 5.55, 1.5, -3.9, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _bc_d: u64 = lg_add(mut out, -5.55, 0.0, -5.55, -3.9, 1.5, -3.9, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _b1: u64 = lg_add(mut out, -4.15, 1.35, -4.15, 4.15, 2.35, 4.15, LG_MAT_MATTE, LG_TEX_DEEPSLATE, slate, brass)
+    let _b2: u64 = lg_add(mut out, -3.15, 2.35, -3.15, 3.15, 2.95, 3.15, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+
+    // Slender central column with brass collar & glowing violet-aqua rune slits.
+    let _col: u64 = lg_add(mut out, -2.05, 2.95, -2.05, 2.05, 9.2, 2.05, LG_MAT_MATTE, LG_TEX_DEEPSLATE, slate, slate_dk)
+    let _cr0: u64 = lg_add(mut out, -2.4, 5.4, -2.4, 2.4, 6.15, 2.4, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _cr1: u64 = lg_add(mut out, -2.65, 8.5, -2.65, 2.65, 9.3, 2.65, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _sl0: u64 = lg_add_emit(mut out, -0.42, 3.4, 1.96, 0.42, 5.0, 2.2, LG_TEX_SOLID, aqua, violet, 1.9)
+    let _sl1: u64 = lg_add_emit(mut out, 1.96, 3.4, -0.42, 2.2, 5.0, 0.42, LG_TEX_SOLID, violet, aqua, 1.9)
+    let _sl2: u64 = lg_add_emit(mut out, -0.42, 6.5, 1.96, 0.42, 8.1, 2.2, LG_TEX_SOLID, aqua, violet, 1.9)
+
+    // Angled 3D lectern desk + closed indigo-and-violet bound codex!
+    let ds: u64 = out.len()
+    let _dk: u64 = lg_add(mut out, -5.3, 9.1, -4.3, 5.3, 10.2, 4.3, LG_MAT_MATTE, LG_TEX_DEEPSLATE, slate, brass)
+    let _lip: u64 = lg_add(mut out, -5.45, 10.0, 3.45, 5.45, 10.95, 4.45, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _tl: u64 = lg_add(mut out, -5.45, 9.0, -4.4, -4.8, 10.3, 4.4, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    let _tr: u64 = lg_add(mut out, 4.8, 9.0, -4.4, 5.45, 10.3, 4.4, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+
+    let _bc0: u64 = lg_add(mut out, -3.8, 10.2, -3.2, 3.8, 10.65, 3.25, LG_MAT_MATTE, LG_TEX_LEATHER, indigo, brass)
+    let pg: u64 = lg_add(mut out, -3.4, 10.65, -2.8, 3.45, 11.8, 2.9, LG_MAT_SSS, LG_TEX_PAGES, paper, brass)
+    out[pg].tex_scale = 2.0
+    let cov: u64 = lg_add(mut out, -3.8, 11.8, -3.2, 3.8, 12.35, 3.25, LG_MAT_MATTE, LG_TEX_LEATHER, indigo, aqua)
+    out[cov].face_tex[LG_FACE_PY] = LG_TEX_RUNE
+    out[cov].tex_scale = 2.0
+    let _bsp: u64 = lg_add(mut out, -3.95, 10.2, -3.2, -3.25, 12.35, 3.25, LG_MAT_MATTE, LG_TEX_LEATHER, 0x2C1856u32, brass)
+    let _bcl: u64 = lg_add(mut out, 3.2, 10.7, -0.8, 4.0, 11.85, 0.8, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    lg_group_rotate(mut out, ds, lg_v3(0.0, 9.6, 0.0), 22.0, 0.0, 0.0)
+
+    // Rich, faceted amethyst-to-aqua echo-shard crystal hovering cleanly above the codex!
+    let es: u64 = out.len()
+    let _e0: u64 = lg_add_emit(mut out, -1.45, 14.8, -1.45, 1.45, 17.9, 1.45, LG_TEX_CRYSTAL, violet, aqua, 1.55)
+    let _e1: u64 = lg_add_emit(mut out, -0.9, 17.8, -0.9, 0.9, 19.3, 0.9, LG_TEX_CRYSTAL, aqua, 0xB8FFF5u32, 2.15)
+    let _e2: u64 = lg_add_emit(mut out, -0.85, 13.6, -0.85, 0.85, 14.9, 0.85, LG_TEX_CRYSTAL, 0x6B18D4u32, violet, 1.45)
+    lg_group_rotate(mut out, es, lg_v3(0.0, 16.4, 0.0), 10.0, 40.0, -12.0)
+
+    // Two tiny flanking floating echo-shard slivers.
+    let fs0: u64 = lg_add_rot(mut out, -4.0, 15.1, 0.2, -3.15, 16.8, 1.05, -3.58, 15.95, 0.62, 12.0, 30.0, 18.0, LG_MAT_EMISSIVE, LG_TEX_CRYSTAL, aqua, 0xC8FFF7u32)
+    out[fs0].emissive = 2.0
+    out[fs0].casts_shadow = false
+    let fs1: u64 = lg_add_rot(mut out, 3.15, 14.5, -0.8, 4.0, 16.2, 0.05, 3.58, 15.35, -0.38, -10.0, 25.0, -20.0, LG_MAT_EMISSIVE, LG_TEX_CRYSTAL, violet, aqua)
+    out[fs1].emissive = 2.0
+    out[fs1].casts_shadow = false
+}
+
+// ---------------------------------------------------------------------------
+// 17 Additional Reusable 3D Blockbench-Style Models (all real multi-part 3D!)
+// ---------------------------------------------------------------------------
+
+priv fn lg_model_drop(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let c: u32 = spec.accent
+    let cd: u32 = spec.primary
+    let hi: u32 = spec.symbol_color
+    // Glowing inner core + stepped translucent 3D droplet shell.
+    let _ic: u64 = lg_add_emit(mut out, -2.4, 2.2, -2.4, 2.4, 6.8, 2.4, LG_TEX_PLASMA, cd, c, 2.8)
+    let _g0: u64 = lg_add_glass(mut out, -3.8, 0.8, -3.8, 3.8, 6.6, 3.8, c, hi, 0.45)
+    let _g1: u64 = lg_add_glass(mut out, -4.5, 2.0, -3.0, 4.5, 5.8, 3.0, c, hi, 0.38)
+    let _g2: u64 = lg_add_glass(mut out, -3.0, 2.0, -4.5, 3.0, 5.8, 4.5, c, hi, 0.38)
+    let _g3: u64 = lg_add_glass(mut out, -2.8, 6.5, -2.8, 2.8, 9.6, 2.8, c, hi, 0.42)
+    let _g4: u64 = lg_add_glass(mut out, -1.8, 9.5, -1.8, 1.8, 12.2, 1.8, c, hi, 0.42)
+    let _g5: u64 = lg_add_emit(mut out, -0.9, 12.0, -0.9, 0.9, 14.2, 0.9, LG_TEX_CRYSTAL, c, hi, 2.4)
+    // Tiny splash voxel droplets.
+    let _s0: u64 = lg_add_emit(mut out, 4.8, 1.0, 2.2, 6.0, 2.2, 3.4, LG_TEX_SOLID, c, hi, 2.2)
+    let _s1: u64 = lg_add_emit(mut out, -5.6, 0.6, -1.2, -4.6, 1.6, -0.2, LG_TEX_SOLID, c, hi, 2.0)
+}
+
+priv fn lg_model_bolt(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let c: u32 = spec.accent
+    let hi: u32 = 0xFFF7D6u32
+    let steel: u32 = 0x353C46u32
+    // Compact insulator pedestal.
+    let _b0: u64 = lg_add(mut out, -4.2, 0.0, -4.2, 4.2, 1.4, 4.2, LG_MAT_METAL, LG_TEX_STEEL, steel, 0x8C99A8u32)
+    let _b1: u64 = lg_add(mut out, -2.8, 1.4, -2.8, 2.8, 2.2, 2.8, LG_MAT_METAL, LG_TEX_BRASS, 0xD49B42u32, hi)
+    // Chunky 3D stepped lightning bolt.
+    let s0: u64 = out.len()
+    let _l0: u64 = lg_add_rot(mut out, -1.2, 8.2, -1.4, 1.8, 15.6, 1.4, 0.3, 11.9, 0.0, 0.0, 0.0, -24.0, LG_MAT_EMISSIVE, LG_TEX_PLASMA, c, hi)
+    let _l1: u64 = lg_add_emit(mut out, -3.4, 7.6, -1.5, 3.4, 10.0, 1.5, LG_TEX_PLASMA, c, hi, 3.4)
+    let _l2: u64 = lg_add_rot(mut out, -1.6, 2.4, -1.4, 1.2, 9.2, 1.4, -0.2, 5.8, 0.0, 0.0, 0.0, -24.0, LG_MAT_EMISSIVE, LG_TEX_PLASMA, c, hi)
+    out[_l0].emissive = 3.2
+    out[_l2].emissive = 3.2
+    lg_group_rotate(mut out, s0, lg_v3(0.0, 8.5, 0.0), 0.0, 32.0, 0.0)
+}
+
+priv fn lg_model_disk(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let body: u32 = 0x363E4Au32
+    let silver: u32 = 0xB8C4D0u32
+    let s0: u64 = out.len()
+    let _d0: u64 = lg_add(mut out, -5.8, 0.0, -5.8, 5.8, 2.6, 5.8, LG_MAT_METAL, LG_TEX_CASING, body, silver)
+    let _sh: u64 = lg_add(mut out, -3.4, 2.3, -5.6, 3.4, 2.85, -1.4, LG_MAT_METAL, LG_TEX_STEEL, silver, 0xEEF4FAu32)
+    let _lb: u64 = lg_add(mut out, -4.4, 2.4, -0.4, 4.4, 2.8, 4.6, LG_MAT_MATTE, LG_TEX_QUARTZ, spec.symbol_color, 0xFFFFFFu32)
+    let _st: u64 = lg_add_emit(mut out, -3.8, 2.65, 0.2, 3.8, 2.95, 1.6, LG_TEX_SOLID, spec.accent, 0xFFFFFFu32, 2.8)
+    let _led: u64 = lg_add_emit(mut out, 3.8, 0.9, 5.65, 5.0, 1.7, 5.95, LG_TEX_SOLID, spec.accent, 0xFFFFFFu32, 3.2)
+    lg_group_rotate(mut out, s0, lg_v3(0.0, 1.4, 0.0), 22.0, 12.0, -8.0)
+}
+
+priv fn lg_model_wave(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let base: u32 = 0x2E323Au32
+    let _b: u64 = lg_add(mut out, -6.6, 0.0, -3.2, 6.6, 2.0, 3.2, LG_MAT_METAL, LG_TEX_CASING, base, 0x8A94A2u32)
+    let hs: [f64; 5] = [5.2, 9.6, 13.4, 9.6, 5.2]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let x: f64 = -5.2 + i.to_f64() * 2.2
+        let h: f64 = hs[i]
+        let _p: u64 = lg_add(mut out, x, 2.0, -1.3, x + 1.6, h, 1.3, LG_MAT_METAL, LG_TEX_STEEL, 0x464D58u32, spec.symbol_color)
+        let _e: u64 = lg_add_emit(mut out, x + 0.2, 2.6, -1.5, x + 1.4, h - 0.5, 1.5, LG_TEX_PLASMA, spec.accent, spec.symbol_color, 2.8)
+        i += 1u64
+    }
+}
+
+priv fn lg_model_flame(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let iron: u32 = 0x2E3136u32
+    let _b0: u64 = lg_add(mut out, -4.8, 0.0, -4.8, 4.8, 1.4, 4.8, LG_MAT_METAL, LG_TEX_STEEL, iron, 0x6E7580u32)
+    let _b1: u64 = lg_add(mut out, -5.8, 1.4, -5.8, 5.8, 3.8, 5.8, LG_MAT_METAL, LG_TEX_CASING, iron, 0xC98A3Cu32)
+    let _f0: u64 = lg_add_emit(mut out, -3.8, 3.6, -3.8, 3.8, 7.6, 3.8, LG_TEX_PLASMA, spec.primary, spec.accent, 3.0)
+    let _f1: u64 = lg_add_rot(mut out, -2.6, 6.2, -2.6, 2.6, 11.2, 2.6, 0.0, 8.5, 0.0, 0.0, 45.0, 0.0, LG_MAT_EMISSIVE, LG_TEX_PLASMA, spec.accent, 0xFFE680u32)
+    out[_f1].emissive = 3.8
+    let _f2: u64 = lg_add_emit(mut out, -1.3, 10.2, -1.3, 1.3, 14.0, 1.3, LG_TEX_PLASMA, 0xFFD966u32, 0xFFFFFFu32, 4.5)
+    let _sp: u64 = lg_add_emit(mut out, 3.2, 11.8, -1.4, 4.1, 12.7, -0.5, LG_TEX_SOLID, 0xFFE680u32, 0xFFFFFFu32, 3.8)
+}
+
+priv fn lg_model_cube(mut out: Vec<LgObb>, spec: LogoSpec) {
+    lg_add_cage(mut out, -5.8, 0.0, -5.8, 5.8, 11.6, 5.8, 1.6, LG_MAT_METAL, LG_TEX_STEEL, spec.primary, spec.symbol_color)
+    let _in: u64 = lg_add(mut out, -4.6, 1.2, -4.6, 4.6, 10.4, 4.6, LG_MAT_MATTE, LG_TEX_CASING, spec.secondary, spec.symbol_color)
+    let _c0: u64 = lg_add_emit(mut out, -2.2, 3.6, 4.4, 2.2, 8.0, 4.9, LG_TEX_PLASMA, spec.accent, spec.symbol_color, 3.0)
+    let _c1: u64 = lg_add_emit(mut out, 4.4, 3.6, -2.2, 4.9, 8.0, 2.2, LG_TEX_PLASMA, spec.accent, spec.symbol_color, 3.0)
+    let _c2: u64 = lg_add_emit(mut out, -2.2, 10.2, -2.2, 2.2, 10.7, 2.2, LG_TEX_PLASMA, spec.accent, spec.symbol_color, 3.0)
+}
+
+priv fn lg_model_pickaxe(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let s0: u64 = out.len()
+    let _h: u64 = lg_add(mut out, -0.9, -7.2, -0.9, 0.9, 5.6, 0.9, LG_MAT_MATTE, LG_TEX_WOOD, 0x8F5B2Eu32, 0x5E3A1Bu32)
+    let _g: u64 = lg_add(mut out, -1.05, -6.4, -1.05, 1.05, -3.4, 1.05, LG_MAT_MATTE, LG_TEX_LEATHER, 0x4E2B14u32, 0xC99A42u32)
+    let _hd0: u64 = lg_add(mut out, -5.8, 3.8, -1.15, 5.8, 6.0, 1.15, LG_MAT_METAL, LG_TEX_CRYSTAL, spec.accent, spec.symbol_color)
+    let _hd1: u64 = lg_add_rot(mut out, -7.6, 2.2, -1.0, -4.6, 4.2, 1.0, -5.2, 4.0, 0.0, 0.0, 0.0, 32.0, LG_MAT_METAL, LG_TEX_CRYSTAL, spec.accent, spec.symbol_color)
+    let _hd2: u64 = lg_add_rot(mut out, 4.6, 2.2, -1.0, 7.6, 4.2, 1.0, 5.2, 4.0, 0.0, 0.0, 0.0, -32.0, LG_MAT_METAL, LG_TEX_CRYSTAL, spec.accent, spec.symbol_color)
+    let _col: u64 = lg_add(mut out, -1.4, 3.5, -1.35, 1.4, 6.3, 1.35, LG_MAT_METAL, LG_TEX_STEEL, 0x3D444Eu32, 0xB0BCC8u32)
+    lg_group_rotate(mut out, s0, lg_v3(0.0, 0.0, 0.0), -10.0, 28.0, -36.0)
+}
+
+priv fn lg_model_sword(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let s0: u64 = out.len()
+    let _pm: u64 = lg_add(mut out, -1.3, -7.8, -1.3, 1.3, -6.2, 1.3, LG_MAT_METAL, LG_TEX_BRASS, 0xDCA442u32, 0xFCE08Bu32)
+    let _gr: u64 = lg_add(mut out, -0.8, -6.2, -0.8, 0.8, -2.8, 0.8, LG_MAT_MATTE, LG_TEX_LEATHER, 0x5A3018u32, 0xDCA442u32)
+    let _cg: u64 = lg_add(mut out, -3.8, -2.9, -1.25, 3.8, -1.4, 1.25, LG_MAT_METAL, LG_TEX_BRASS, 0xDCA442u32, 0xFCE08Bu32)
+    let _bl: u64 = lg_add(mut out, -1.65, -1.4, -0.75, 1.65, 6.8, 0.75, LG_MAT_METAL, LG_TEX_CRYSTAL, spec.accent, spec.symbol_color)
+    let _tp: u64 = lg_add(mut out, -1.0, 6.8, -0.6, 1.0, 8.6, 0.6, LG_MAT_METAL, LG_TEX_CRYSTAL, spec.symbol_color, 0xFFFFFFu32)
+    let _fl: u64 = lg_add_emit(mut out, -0.45, -0.6, -0.88, 0.45, 5.4, 0.88, LG_TEX_SOLID, spec.accent, 0xFFFFFFu32, 2.0)
+    lg_group_rotate(mut out, s0, lg_v3(0.0, 0.0, 0.0), -10.0, 28.0, -34.0)
+}
+
+priv fn lg_model_flask(mut out: Vec<LgObb>, spec: LogoSpec) {
+    // Glowing potion liquid inside a crisp 3D glass bottle with cork stopper!
+    let _liq: u64 = lg_add_emit(mut out, -3.8, 0.8, -3.8, 3.8, 5.2, 3.8, LG_TEX_PLASMA, spec.primary, spec.accent, 3.0)
+    let _g0: u64 = lg_add_glass(mut out, -4.6, 0.0, -4.6, 4.6, 7.6, 4.6, 0xC8F0FFu32, 0xFFFFFFu32, 0.22)
+    let _g1: u64 = lg_add_glass(mut out, -3.2, 7.6, -3.2, 3.2, 9.2, 3.2, 0xC8F0FFu32, 0xFFFFFFu32, 0.22)
+    let _g2: u64 = lg_add_glass(mut out, -2.0, 9.2, -2.0, 2.0, 12.0, 2.0, 0xC8F0FFu32, 0xFFFFFFu32, 0.24)
+    let _rim: u64 = lg_add_glass(mut out, -2.6, 11.4, -2.6, 2.6, 12.4, 2.6, 0xE2F7FFu32, 0xFFFFFFu32, 0.34)
+    let _ck: u64 = lg_add(mut out, -1.55, 11.6, -1.55, 1.55, 14.0, 1.55, LG_MAT_MATTE, LG_TEX_WOOD, 0xB88450u32, 0x8C5E32u32)
+}
+
+priv fn lg_model_crystal(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let _b: u64 = lg_add(mut out, -5.2, 0.0, -5.2, 5.2, 2.4, 5.2, LG_MAT_MATTE, LG_TEX_DEEPSLATE, 0x2C2E36u32, 0x525664u32)
+    let _c0: u64 = lg_add_rot(mut out, -2.0, 1.8, -2.0, 2.0, 13.6, 2.0, 0.0, 2.0, 0.0, 4.0, 35.0, -4.0, LG_MAT_EMISSIVE, LG_TEX_CRYSTAL, spec.accent, spec.symbol_color)
+    out[_c0].emissive = 2.8
+    let _c1: u64 = lg_add_rot(mut out, -4.4, 1.6, -0.8, -1.4, 9.8, 2.2, -2.9, 1.8, 0.7, 10.0, 20.0, 24.0, LG_MAT_EMISSIVE, LG_TEX_CRYSTAL, spec.primary, spec.accent)
+    out[_c1].emissive = 2.2
+    let _c2: u64 = lg_add_rot(mut out, 1.4, 1.6, -1.6, 4.2, 10.4, 1.2, 2.8, 1.8, -0.2, -8.0, 50.0, -26.0, LG_MAT_EMISSIVE, LG_TEX_CRYSTAL, spec.accent, spec.symbol_color)
+    out[_c2].emissive = 2.4
+    let _c3: u64 = lg_add_rot(mut out, -1.2, 1.6, 1.6, 1.6, 7.8, 4.2, 0.2, 1.8, 2.9, 26.0, 15.0, -6.0, LG_MAT_EMISSIVE, LG_TEX_CRYSTAL, spec.primary, spec.accent)
+    out[_c3].emissive = 2.2
+}
+
+priv fn lg_model_chip(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let pcb: u64 = lg_add(mut out, -6.2, 0.8, -6.2, 6.2, 2.8, 6.2, LG_MAT_MATTE, LG_TEX_CIRCUIT, spec.primary, 0xE2B04Au32)
+    out[pcb].emissive = 0.6
+    let _ihs: u64 = lg_add(mut out, -3.8, 2.8, -3.8, 3.8, 5.2, 3.8, LG_MAT_METAL, LG_TEX_STEEL, 0x9AA6B4u32, 0xE0E8F0u32)
+    let _die: u64 = lg_add_emit(mut out, -1.8, 5.0, -1.8, 1.8, 5.55, 1.8, LG_TEX_PLASMA, spec.accent, spec.symbol_color, 3.2)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let p: f64 = -4.5 + i.to_f64() * 2.6
+        let _p0: u64 = lg_add(mut out, p, 0.0, 6.0, p + 1.2, 1.6, 7.2, LG_MAT_METAL, LG_TEX_BRASS, 0xE2B04Au32, 0xFCE296u32)
+        let _p1: u64 = lg_add(mut out, 6.0, 0.0, p, 7.2, 1.6, p + 1.2, LG_MAT_METAL, LG_TEX_BRASS, 0xE2B04Au32, 0xFCE296u32)
+        let _p2: u64 = lg_add(mut out, p, 0.0, -7.2, p + 1.2, 1.6, -6.0, LG_MAT_METAL, LG_TEX_BRASS, 0xE2B04Au32, 0xFCE296u32)
+        let _p3: u64 = lg_add(mut out, -7.2, 0.0, p, -6.0, 1.6, p + 1.2, LG_MAT_METAL, LG_TEX_BRASS, 0xE2B04Au32, 0xFCE296u32)
+        i += 1u64
+    }
+}
+
+priv fn lg_model_portal(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let obs: u32 = 0x221A30u32
+    let _b: u64 = lg_add(mut out, -5.8, 0.0, -2.0, 5.8, 2.2, 2.0, LG_MAT_MATTE, LG_TEX_DEEPSLATE, obs, spec.primary)
+    let _t: u64 = lg_add(mut out, -5.8, 12.6, -2.0, 5.8, 14.8, 2.0, LG_MAT_MATTE, LG_TEX_DEEPSLATE, obs, spec.primary)
+    let _l: u64 = lg_add(mut out, -5.8, 2.2, -2.0, -3.6, 12.6, 2.0, LG_MAT_MATTE, LG_TEX_DEEPSLATE, obs, spec.primary)
+    let _r: u64 = lg_add(mut out, 3.6, 2.2, -2.0, 5.8, 12.6, 2.0, LG_MAT_MATTE, LG_TEX_DEEPSLATE, obs, spec.primary)
+    let _p: u64 = lg_add_emit(mut out, -3.6, 2.2, -0.55, 3.6, 12.6, 0.55, LG_TEX_PORTAL, spec.primary, spec.accent, 3.0)
+    let _m: u64 = lg_add_emit(mut out, 5.4, 9.0, 2.6, 6.3, 9.9, 3.5, LG_TEX_SOLID, spec.accent, spec.symbol_color, 3.2)
+}
+
+priv fn lg_model_leaf(mut out: Vec<LgObb>, spec: LogoSpec) {
+    // Terracotta pot + sculpted 3D botanical sprout with two angled veined leaves!
+    let _p0: u64 = lg_add(mut out, -3.4, 0.0, -3.4, 3.4, 4.6, 3.4, LG_MAT_MATTE, LG_TEX_STONE, 0xB85D3Bu32, 0x8C3F23u32)
+    let _p1: u64 = lg_add(mut out, -4.1, 4.2, -4.1, 4.1, 5.6, 4.1, LG_MAT_MATTE, LG_TEX_STONE, 0xC96A45u32, 0x8C3F23u32)
+    let _soil: u64 = lg_add(mut out, -3.3, 5.4, -3.3, 3.3, 5.8, 3.3, LG_MAT_MATTE, LG_TEX_STONE, 0x4A311Eu32, 0x2E1D10u32)
+    let _st: u64 = lg_add(mut out, -0.65, 5.6, -0.65, 0.65, 11.4, 0.65, LG_MAT_SSS, LG_TEX_SOLID, 0x4B7A28u32, spec.accent)
+    let _l0: u64 = lg_add_rot(mut out, -5.8, 8.8, -2.2, -0.4, 10.0, 2.2, -0.4, 9.4, 0.0, 8.0, 18.0, -28.0, LG_MAT_SSS, LG_TEX_LEAF, 0x58A636u32, spec.accent)
+    let _l1: u64 = lg_add_rot(mut out, 0.4, 10.4, -2.2, 5.8, 11.6, 2.2, 0.4, 11.0, 0.0, -8.0, -18.0, 26.0, LG_MAT_SSS, LG_TEX_LEAF, 0x67BA3Fu32, spec.accent)
+}
+
+priv fn lg_model_chest(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let oak: u32 = 0xA8743Au32
+    let trim: u32 = 0x4A3018u32
+    let gold: u32 = 0xE2B044u32
+    // Base box + dark wood frame + warm glowing treasure inside!
+    let _b: u64 = lg_add(mut out, -5.8, 0.0, -5.2, 5.8, 7.6, 5.2, LG_MAT_MATTE, LG_TEX_WOOD, oak, trim)
+    lg_add_cage(mut out, -6.0, 0.0, -5.4, 6.0, 7.7, 5.4, 0.9, LG_MAT_MATTE, LG_TEX_SOLID, trim, oak)
+    let _gl: u64 = lg_add_emit(mut out, -4.6, 7.2, -4.0, 4.6, 8.0, 4.0, LG_TEX_PLASMA, spec.accent, 0xFFF0B3u32, 2.8)
+    // Slightly cracked-open lid hinged on -Z!
+    let ls: u64 = out.len()
+    let _ld: u64 = lg_add(mut out, -5.8, 7.7, -5.2, 5.8, 11.4, 5.2, LG_MAT_MATTE, LG_TEX_WOOD, oak, trim)
+    lg_add_cage(mut out, -6.0, 7.7, -5.4, 6.0, 11.5, 5.4, 0.9, LG_MAT_MATTE, LG_TEX_SOLID, trim, oak)
+    let _lt: u64 = lg_add(mut out, -1.1, 6.4, 5.2, 1.1, 9.2, 6.2, LG_MAT_METAL, LG_TEX_BRASS, gold, 0xFCE296u32)
+    lg_group_rotate(mut out, ls, lg_v3(0.0, 7.7, -5.2), -18.0, 0.0, 0.0)
+}
+
+priv fn lg_model_furnace(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let stone: u32 = 0x6E7278u32
+    let iron: u32 = 0x3A3E44u32
+    let b: u64 = lg_add(mut out, -5.8, 0.0, -5.8, 5.8, 11.6, 5.8, LG_MAT_MATTE, LG_TEX_STONE, stone, spec.accent)
+    out[b].face_tex[LG_FACE_PZ] = LG_TEX_FURNACE_FRONT
+    let _t: u64 = lg_add(mut out, -6.1, 11.0, -6.1, 6.1, 12.2, 6.1, LG_MAT_METAL, LG_TEX_STEEL, iron, 0x9AA0A8u32)
+    let _ch: u64 = lg_add(mut out, -2.2, 12.2, -2.2, 2.2, 14.8, 2.2, LG_MAT_METAL, LG_TEX_STEEL, iron, 0x9AA0A8u32)
+    let _em: u64 = lg_add_emit(mut out, -2.6, 2.2, 5.65, 2.6, 4.4, 5.95, LG_TEX_PLASMA, 0xFF6A24u32, 0xFFE28Au32, 3.4)
+}
+
+priv fn lg_model_compass(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let brass: u32 = 0xDCA442u32
+    let brass_hi: u32 = 0xFCE08Bu32
+    let s0: u64 = out.len()
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let ang: f64 = k.to_f64() * 45.0
+        let _r: u64 = lg_add_rot(mut out, -2.5, 0.0, 4.6, 2.5, 2.8, 6.0, 0.0, 0.0, 0.0, 0.0, ang, 0.0, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+        k += 1u64
+    }
+    let dl: u64 = lg_add(mut out, -4.6, 0.2, -4.6, 4.6, 1.4, 4.6, LG_MAT_MATTE, LG_TEX_COMPASS, 0x222630u32, 0xE8DEC8u32)
+    let _ = dl
+    let _n0: u64 = lg_add_rot(mut out, -0.7, 1.4, -3.6, 0.7, 2.1, 0.2, 0.0, 1.7, 0.0, 0.0, 32.0, 0.0, LG_MAT_EMISSIVE, LG_TEX_SOLID, spec.accent, 0xFFFFFFu32)
+    out[_n0].emissive = 2.4
+    let _n1: u64 = lg_add_rot(mut out, -0.65, 1.4, -0.2, 0.65, 2.0, 3.4, 0.0, 1.7, 0.0, 0.0, 32.0, 0.0, LG_MAT_METAL, LG_TEX_STEEL, 0xC8D2DCu32, 0xFFFFFFu32)
+    let _gl: u64 = lg_add_glass(mut out, -4.4, 2.2, -4.4, 4.4, 2.55, 4.4, 0xD2F2FFu32, 0xFFFFFFu32, 0.16)
+    let _rg: u64 = lg_add(mut out, -1.4, 0.6, -7.6, 1.4, 2.2, -5.8, LG_MAT_METAL, LG_TEX_BRASS, brass, brass_hi)
+    lg_group_rotate(mut out, s0, lg_v3(0.0, 1.4, 0.0), 18.0, 10.0, -6.0)
+}
+
+priv fn lg_model_anvil(mut out: Vec<LgObb>, spec: LogoSpec) {
+    let iron: u32 = 0x3D424Au32
+    let iron_hi: u32 = 0x7E8794u32
+    let _b0: u64 = lg_add(mut out, -5.8, 0.0, -4.6, 5.8, 2.2, 4.6, LG_MAT_METAL, LG_TEX_STEEL, iron, iron_hi)
+    let _b1: u64 = lg_add(mut out, -4.4, 2.2, -3.4, 4.4, 3.4, 3.4, LG_MAT_METAL, LG_TEX_STEEL, iron, iron_hi)
+    let _w: u64 = lg_add(mut out, -3.0, 3.4, -2.2, 3.0, 7.6, 2.2, LG_MAT_METAL, LG_TEX_STEEL, 0x2C3036u32, iron_hi)
+    let _t: u64 = lg_add(mut out, -6.6, 7.6, -3.8, 6.6, 11.4, 3.8, LG_MAT_METAL, LG_TEX_STEEL, iron, iron_hi)
+    let _hn: u64 = lg_add(mut out, 6.4, 8.6, -2.2, 8.6, 11.2, 2.2, LG_MAT_METAL, LG_TEX_STEEL, iron_hi, 0xB8C0CCu32)
+    // Glowing hot ingot resting on top of the anvil!
+    let _ig: u64 = lg_add_rot(mut out, -2.2, 11.4, -1.2, 2.2, 12.6, 1.2, 0.0, 12.0, 0.0, 0.0, 22.0, 0.0, LG_MAT_EMISSIVE, LG_TEX_PLASMA, spec.accent, 0xFFE8A0u32)
+    out[_ig].emissive = 2.8
+}
+
+// Dispatches `spec.symbol` to its handcrafted 3D Blockbench-style model.
+priv fn lg_build_model_obbs(spec: LogoSpec) -> Vec<LgObb> {
+    let out: Vec<LgObb> = Vec.with_capacity<LgObb>(48u64)
+    let s: str = spec.symbol
+    if s == "bone" { lg_model_bone(mut out, spec) }
+    else if s == "prism" { lg_model_prism(mut out, spec) }
+    else if s == "turbine" { lg_model_turbine(mut out, spec) }
+    else if s == "book" { lg_model_book(mut out, spec) }
+    else if s == "laser" { lg_model_laser(mut out, spec) }
+    else if s == "gear" { lg_model_gear(mut out, spec) }
+    else if s == "conduit" { lg_model_conduit(mut out, spec) }
+    else if s == "grid" { lg_model_grid(mut out, spec) }
+    else if s == "lectern" { lg_model_lectern(mut out, spec) }
+    else if s == "drop" { lg_model_drop(mut out, spec) }
+    else if s == "bolt" { lg_model_bolt(mut out, spec) }
+    else if s == "disk" { lg_model_disk(mut out, spec) }
+    else if s == "wave" { lg_model_wave(mut out, spec) }
+    else if s == "flame" { lg_model_flame(mut out, spec) }
+    else if s == "pickaxe" { lg_model_pickaxe(mut out, spec) }
+    else if s == "sword" { lg_model_sword(mut out, spec) }
+    else if s == "flask" { lg_model_flask(mut out, spec) }
+    else if s == "crystal" { lg_model_crystal(mut out, spec) }
+    else if s == "chip" { lg_model_chip(mut out, spec) }
+    else if s == "portal" { lg_model_portal(mut out, spec) }
+    else if s == "leaf" { lg_model_leaf(mut out, spec) }
+    else if s == "chest" { lg_model_chest(mut out, spec) }
+    else if s == "furnace" { lg_model_furnace(mut out, spec) }
+    else if s == "compass" { lg_model_compass(mut out, spec) }
+    else if s == "anvil" { lg_model_anvil(mut out, spec) }
+    else { lg_model_cube(mut out, spec) }
+    out
+}

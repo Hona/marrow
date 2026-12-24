@@ -1,8 +1,8 @@
 namespace cli
 
-// Subcommand: `marrow logo` - deterministic, agent-friendly Marrow mod-logo generator.
+// Subcommand: `marrow logo` - deterministic 3D isometric Marrow mod-logo generator.
 
-priv const LOGO_USAGE: str = "usage: marrow logo [--name <mod>] [--seed <str>] [trait flags] [-o <path>] [--format svg|png] [--size <px>] [--json]\n       marrow logo --sheet <id1,id2,...> -o <path> [--size <px>] [--cols <n>] [--json]\n       marrow logo --sheet-core -o <path> [--size <px>] [--cols <n>] [--json]\n       marrow logo --list-traits [--json]"
+priv const LOGO_USAGE: str = "usage: marrow logo [--name <mod>] [--seed <str>] [trait flags] [-o <path>] [--format svg|png] [--size <px>] [--json]\n       marrow logo --sheet <id1,id2,...> -o <path> [--size <px>] [--cols <n>] [trait flags] [--json]\n       marrow logo --sheet-core -o <path> [--size <px>] [--cols <n>] [trait flags] [--json]\n       marrow logo --list-traits [--json]"
 
 /// Parsed CLI options for `marrow logo`.
 pub struct LogoCliOpts {
@@ -47,30 +47,39 @@ priv fn logo_print_help() needs { std.sys.Stdio } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str(LOGO_USAGE)
     b.push_str("\n\noptions:\n")
-    b.push_str("  --name <mod-name>          mod name or ID (also infers a default symbol)\n")
+    b.push_str("  --name <mod-name>          mod name or ID (also infers a default 3D symbol)\n")
     b.push_str("  --seed <str>               deterministic FNV-1a 64-bit seed (defaults to --name)\n")
-    b.push_str("  --symbol <name>            center emblem (see --list-traits)\n")
-    b.push_str("  --palette <name>           curated Marrow-harmonized palette\n")
-    b.push_str("  --primary <#rrggbb>        override primary wall/frame color\n")
+    b.push_str("  --symbol <name>            3D Blockbench-style model (see --list-traits)\n")
+    b.push_str("  --palette <name>           curated palette (also selects gradient backdrop swatch)\n")
+    b.push_str("  --primary <#rrggbb>        override primary material color\n")
     b.push_str("  --secondary <#rrggbb>      override deep shadow/frame color\n")
-    b.push_str("  --accent <#rrggbb>         override lit floor/inlay accent color\n")
-    b.push_str("  --symbol-color <#rrggbb>   override center symbol face color\n")
-    b.push_str("  --bg <#rrggbb|transparent> background fill (default: transparent)\n")
-    b.push_str("  --plate <style>            recessed, bevel, double, facet, riveted, flat\n")
+    b.push_str("  --accent <#rrggbb>         override emissive/highlight accent color\n")
+    b.push_str("  --symbol-color <#rrggbb>   override main light material color\n")
+    b.push_str("  --bg <#rrggbb|transparent> background fill when backdrop is none/hex (default: transparent)\n")
+    b.push_str("  --backdrop <mode>          none (default), gradient, tile, hex\n")
+    b.push_str("  --plate <style>            legacy modifier alias (default: none)\n")
     b.push_str("  --pattern <name>           none, grid, stripes, dots, hex, chevron, radial, scanlines\n")
-    b.push_str("  --style <crisp|pixel>      supersampled vector (default) or 64x64 pixel grid\n")
+    b.push_str("  --style <mode>             render (default; alias: crisp), pixel, classic\n")
     b.push_str("  --pixel                    shorthand for --style pixel\n")
-    b.push_str("  --tilt <deg>               symbol tilt angle, clamped to -30..30\n")
-    b.push_str("  --depth <0..100>           3D extrusion depth, clamped to 0..100\n")
+    b.push_str("  --projection <preset>      mc (45/30, default), iso (35.264), dimetric (26.565)\n")
+    b.push_str("  --yaw <deg>                camera yaw in degrees, -180..180 (default: 45)\n")
+    b.push_str("  --pitch <deg>              camera pitch in degrees, 5..85 (default: from --projection)\n")
+    b.push_str("  --tilt <deg>               model roll tilt angle, clamped to -30..30 (default: 0)\n")
+    b.push_str("  --scale <pct>              framing scale percent, 50..135 (default: 100)\n")
+    b.push_str("  --shadow <mode>            soft (default), hard, none\n")
+    b.push_str("  --ao <0..100>              ambient occlusion strength (default: 72)\n")
+    b.push_str("  --bloom <0..100>           linear HDR emissive bloom strength (default: 45)\n")
+    b.push_str("  --outline <mode>           none (default), selout, dark, light\n")
+    b.push_str("  --depth <0..100>           legacy depth parameter, clamped to 0..100\n")
     b.push_str("  --3d                       shorthand for --depth 75\n")
-    b.push_str("  --flat                     shorthand for --depth 0 --plate flat\n")
+    b.push_str("  --flat                     shorthand for --depth 0 --style classic --shadow none\n")
     b.push_str("  --size <px>                output size in pixels, 16..1024 (default: 256)\n")
     b.push_str("  --format <svg|png>         output format (inferred from -o, default: png)\n")
     b.push_str("  -o, --out <path>           output file path (required unless --list-traits or SVG stdout)\n")
-    b.push_str("  --sheet <id1,id2,...>      render a labeled deepslate contact sheet\n")
+    b.push_str("  --sheet <id1,id2,...>      render a clean, box-free deepslate contact sheet\n")
     b.push_str("  --sheet-core               render marrow + all 8 core MarrowMC mods contact sheet\n")
     b.push_str("  --cols <n>                 contact sheet column count (default: auto)\n")
-    b.push_str("  --list-traits              list all symbols, palettes, plates, patterns, and styles\n")
+    b.push_str("  --list-traits              list all symbols, palettes, backdrops, styles, and options\n")
     b.push_str("  --json                     print resolved traits, FNV-1a hash, and rerun_cmd as JSON\n")
     out_bytes(b.view_of())
 }
@@ -95,6 +104,21 @@ priv fn logo_infer_format(out_path: str) -> str {
         "svg"
     } else {
         "png"
+    }
+}
+
+priv fn logo_push_f1(mut b: std.bytes.Bytes, v: f64) {
+    let neg: bool = v < 0.0
+    let av: f64 = if neg { -v } else { v }
+    let tenths: u64 = std.f64.round(av * 10.0).to_u64()
+    if neg && tenths > 0u64 {
+        b.push_byte('-')
+    }
+    b.push_u64(tenths / 10u64)
+    let frac: u64 = tenths % 10u64
+    if frac != 0u64 {
+        b.push_byte('.')
+        b.push_u64(frac)
     }
 }
 
@@ -132,6 +156,8 @@ pub fn parse_logo_args(args: [str]) -> Result<LogoCliOpts, str> {
         } else if a == "--flat" {
             opts.overrides.depth = .Some(0u32)
             opts.overrides.plate = .Some("flat")
+            opts.overrides.style = .Some("classic")
+            opts.overrides.shadow = .Some("none")
         } else if a == "--sheet-core" {
             opts.sheet_core = true
         } else if a == "--seed"
@@ -143,10 +169,19 @@ pub fn parse_logo_args(args: [str]) -> Result<LogoCliOpts, str> {
             || a == "--accent"
             || a == "--symbol-color"
             || a == "--bg"
+            || a == "--backdrop"
             || a == "--plate"
             || a == "--pattern"
             || a == "--style"
+            || a == "--projection"
+            || a == "--yaw"
+            || a == "--pitch"
             || a == "--tilt"
+            || a == "--scale"
+            || a == "--shadow"
+            || a == "--ao"
+            || a == "--bloom"
+            || a == "--outline"
             || a == "--depth"
             || a == "--size"
             || a == "--cols"
@@ -202,6 +237,12 @@ pub fn parse_logo_args(args: [str]) -> Result<LogoCliOpts, str> {
                     return .Err("invalid --bg '${val}' (expected #rrggbb, #rrggbbaa, or transparent)")
                 }
                 opts.overrides.bg = .Some(c)
+            } else if a == "--backdrop" {
+                let lo: str = prim.ascii_to_lower(val.trim())
+                if !image.logo_is_valid_backdrop(lo) {
+                    return .Err("unknown --backdrop '${val}' (expected none, gradient, tile, or hex)")
+                }
+                opts.overrides.backdrop = .Some(lo)
             } else if a == "--plate" {
                 let lo: str = prim.ascii_to_lower(val.trim())
                 if !image.logo_is_valid_plate(lo) {
@@ -217,9 +258,35 @@ pub fn parse_logo_args(args: [str]) -> Result<LogoCliOpts, str> {
             } else if a == "--style" {
                 let lo: str = prim.ascii_to_lower(val.trim())
                 if !image.logo_is_valid_style(lo) {
-                    return .Err("unknown --style '${val}' (expected crisp or pixel)")
+                    return .Err("unknown --style '${val}' (expected render, pixel, or classic)")
                 }
                 opts.overrides.style = .Some(lo)
+            } else if a == "--projection" {
+                let lo: str = prim.ascii_to_lower(val.trim())
+                if !image.logo_is_valid_projection(lo) {
+                    return .Err("unknown --projection '${val}' (expected mc, iso, or dimetric)")
+                }
+                opts.overrides.projection = .Some(lo)
+            } else if a == "--yaw" {
+                let parsed: f64 = try {
+                    std.num.parse_f64(val.trim())?
+                } catch {
+                    std.Malformed { .. } => return .Err("invalid --yaw '${val}' (expected degrees)"),
+                }
+                if !std.f64.is_finite(parsed) {
+                    return .Err("invalid --yaw '${val}' (expected finite degrees)")
+                }
+                opts.overrides.yaw_deg = .Some(std.f64.clamp(parsed, -180.0, 180.0))
+            } else if a == "--pitch" {
+                let parsed: f64 = try {
+                    std.num.parse_f64(val.trim())?
+                } catch {
+                    std.Malformed { .. } => return .Err("invalid --pitch '${val}' (expected degrees)"),
+                }
+                if !std.f64.is_finite(parsed) {
+                    return .Err("invalid --pitch '${val}' (expected finite degrees)")
+                }
+                opts.overrides.pitch_deg = .Some(std.f64.clamp(parsed, 5.0, 85.0))
             } else if a == "--tilt" {
                 let parsed: i64 = try {
                     std.num.parse_i64(val.trim())?
@@ -229,6 +296,43 @@ pub fn parse_logo_args(args: [str]) -> Result<LogoCliOpts, str> {
                 }
                 let clamped: i32 = if parsed < -30i64 { -30i32 } else if parsed > 30i64 { 30i32 } else { parsed.to_i32() }
                 opts.overrides.tilt_deg = .Some(clamped)
+            } else if a == "--scale" {
+                let parsed: u64 = try {
+                    std.num.parse_u64(val.trim())?
+                } catch {
+                    std.Malformed { .. } => return .Err("invalid --scale '${val}' (expected 50..135)"),
+                    std.Overflow { .. } => return .Err("invalid --scale '${val}' (out of range)"),
+                }
+                let clamped: u32 = if parsed < 50u64 { 50u32 } else if parsed > 135u64 { 135u32 } else { parsed.to_u32() }
+                opts.overrides.scale_pct = .Some(clamped)
+            } else if a == "--shadow" {
+                let lo: str = prim.ascii_to_lower(val.trim())
+                if !image.logo_is_valid_shadow(lo) {
+                    return .Err("unknown --shadow '${val}' (expected soft, hard, or none)")
+                }
+                opts.overrides.shadow = .Some(lo)
+            } else if a == "--ao" {
+                let parsed: u64 = try {
+                    std.num.parse_u64(val.trim())?
+                } catch {
+                    std.Malformed { .. } => return .Err("invalid --ao '${val}' (expected 0..100)"),
+                    std.Overflow { .. } => return .Err("invalid --ao '${val}' (out of range)"),
+                }
+                opts.overrides.ao = .Some(if parsed > 100u64 { 100u32 } else { parsed.to_u32() })
+            } else if a == "--bloom" {
+                let parsed: u64 = try {
+                    std.num.parse_u64(val.trim())?
+                } catch {
+                    std.Malformed { .. } => return .Err("invalid --bloom '${val}' (expected 0..100)"),
+                    std.Overflow { .. } => return .Err("invalid --bloom '${val}' (out of range)"),
+                }
+                opts.overrides.bloom = .Some(if parsed > 100u64 { 100u32 } else { parsed.to_u32() })
+            } else if a == "--outline" {
+                let lo: str = prim.ascii_to_lower(val.trim())
+                if !image.logo_is_valid_outline(lo) {
+                    return .Err("unknown --outline '${val}' (expected none, selout, dark, or light)")
+                }
+                opts.overrides.outline = .Some(lo)
             } else if a == "--depth" {
                 let parsed: u64 = try {
                     std.num.parse_u64(val.trim())?
@@ -328,29 +432,45 @@ priv fn logo_format_traits_json() -> str {
     logo_push_json_str_list(mut b, image.logo_symbols())
     b.push_str(",\"palettes\":")
     logo_push_json_str_list(mut b, image.logo_palettes())
+    b.push_str(",\"backdrops\":")
+    logo_push_json_str_list(mut b, image.logo_backdrops())
     b.push_str(",\"plates\":")
     logo_push_json_str_list(mut b, image.logo_plates())
     b.push_str(",\"patterns\":")
     logo_push_json_str_list(mut b, image.logo_patterns())
     b.push_str(",\"styles\":")
     logo_push_json_str_list(mut b, image.logo_styles())
-    b.push_str(",\"tilt_range\":[-30,30],\"depth_range\":[0,100],\"size_range\":[16,1024]}")
+    b.push_str(",\"projections\":")
+    logo_push_json_str_list(mut b, image.logo_projections())
+    b.push_str(",\"shadows\":")
+    logo_push_json_str_list(mut b, image.logo_shadows())
+    b.push_str(",\"outlines\":")
+    logo_push_json_str_list(mut b, image.logo_outlines())
+    b.push_str(",\"tilt_range\":[-30,30],\"scale_range\":[50,135],\"ao_range\":[0,100],\"bloom_range\":[0,100],\"depth_range\":[0,100],\"size_range\":[16,1024]}")
     bytes_to_str_lossy(b)
 }
 
 priv fn logo_format_traits_text() -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("symbols:  ")
+    b.push_str("symbols:     ")
     b.push_str(std.text.join(image.logo_symbols(), ", "))
-    b.push_str("\npalettes: ")
+    b.push_str("\npalettes:    ")
     b.push_str(std.text.join(image.logo_palettes(), ", "))
-    b.push_str("\nplates:   ")
+    b.push_str("\nbackdrops:   ")
+    b.push_str(std.text.join(image.logo_backdrops(), ", "))
+    b.push_str("\nplates:      ")
     b.push_str(std.text.join(image.logo_plates(), ", "))
-    b.push_str("\npatterns: ")
+    b.push_str("\npatterns:    ")
     b.push_str(std.text.join(image.logo_patterns(), ", "))
-    b.push_str("\nstyles:   ")
+    b.push_str("\nstyles:      ")
     b.push_str(std.text.join(image.logo_styles(), ", "))
-    b.push_str("\ntilt:     -30..30 (degrees)\ndepth:    0..100\nsize:     16..1024 (px)")
+    b.push_str("\nprojections: ")
+    b.push_str(std.text.join(image.logo_projections(), ", "))
+    b.push_str("\nshadows:     ")
+    b.push_str(std.text.join(image.logo_shadows(), ", "))
+    b.push_str("\noutlines:    ")
+    b.push_str(std.text.join(image.logo_outlines(), ", "))
+    b.push_str("\ntilt:        -30..30 (deg)\nscale:       50..135 (%)\nao/bloom:    0..100\nsize:        16..1024 (px)")
     bytes_to_str_lossy(b)
 }
 
@@ -407,16 +527,30 @@ priv fn logo_build_rerun_cmd(spec: image.LogoSpec, size: u32, format: str, out_p
     b.push_str(image.logo_format_rgb(spec.symbol_color))
     b.push_str(" --bg ")
     b.push_str(image.logo_format_bg(spec.bg))
-    b.push_str(" --plate ")
-    b.push_str(spec.plate)
+    b.push_str(" --backdrop ")
+    b.push_str(spec.backdrop)
     b.push_str(" --pattern ")
     b.push_str(spec.pattern)
     b.push_str(" --style ")
     b.push_str(spec.style)
+    b.push_str(" --projection ")
+    b.push_str(spec.projection)
+    b.push_str(" --yaw ")
+    logo_push_f1(mut b, spec.yaw_deg)
+    b.push_str(" --pitch ")
+    logo_push_f1(mut b, spec.pitch_deg)
     b.push_str(" --tilt ")
     b.push_i64(spec.tilt_deg.to_i64())
-    b.push_str(" --depth ")
-    b.push_u64(spec.depth.to_u64())
+    b.push_str(" --scale ")
+    b.push_u64(spec.scale_pct.to_u64())
+    b.push_str(" --shadow ")
+    b.push_str(spec.shadow)
+    b.push_str(" --ao ")
+    b.push_u64(spec.ao.to_u64())
+    b.push_str(" --bloom ")
+    b.push_u64(spec.bloom.to_u64())
+    b.push_str(" --outline ")
+    b.push_str(spec.outline)
     b.push_str(" --size ")
     b.push_u64(size.to_u64())
     b.push_str(" --format ")
@@ -451,14 +585,32 @@ priv fn logo_format_spec_json(spec: image.LogoSpec, size: u32, format: str, out_
     json_push_str(mut b, image.logo_format_rgb(spec.symbol_color))
     b.push_str(",\"bg\":")
     json_push_str(mut b, image.logo_format_bg(spec.bg))
+    b.push_str(",\"backdrop\":")
+    json_push_str(mut b, spec.backdrop)
     b.push_str(",\"plate\":")
     json_push_str(mut b, spec.plate)
     b.push_str(",\"pattern\":")
     json_push_str(mut b, spec.pattern)
     b.push_str(",\"style\":")
     json_push_str(mut b, spec.style)
+    b.push_str(",\"projection\":")
+    json_push_str(mut b, spec.projection)
+    b.push_str(",\"yaw\":")
+    logo_push_f1(mut b, spec.yaw_deg)
+    b.push_str(",\"pitch\":")
+    logo_push_f1(mut b, spec.pitch_deg)
     b.push_str(",\"tilt\":")
     b.push_i64(spec.tilt_deg.to_i64())
+    b.push_str(",\"scale\":")
+    b.push_u64(spec.scale_pct.to_u64())
+    b.push_str(",\"shadow\":")
+    json_push_str(mut b, spec.shadow)
+    b.push_str(",\"ao\":")
+    b.push_u64(spec.ao.to_u64())
+    b.push_str(",\"bloom\":")
+    b.push_u64(spec.bloom.to_u64())
+    b.push_str(",\"outline\":")
+    json_push_str(mut b, spec.outline)
     b.push_str(",\"depth\":")
     b.push_u64(spec.depth.to_u64())
     b.push_str(",\"size\":")
@@ -475,33 +627,6 @@ priv fn logo_format_spec_json(spec: image.LogoSpec, size: u32, format: str, out_
     bytes_to_str_lossy(b)
 }
 
-priv fn logo_core_spec(name: str, symbol: str, palette: str, plate: str, pattern: str, tilt: i32, depth: u32, style: Option<str>) -> image.LogoSpec {
-    let ov: image.LogoOverrides = image.logo_overrides_none()
-    ov.name = .Some(name.clone())
-    ov.symbol = .Some(symbol.clone())
-    ov.palette = .Some(palette.clone())
-    ov.plate = .Some(plate.clone())
-    ov.pattern = .Some(pattern.clone())
-    ov.tilt_deg = .Some(tilt)
-    ov.depth = .Some(depth)
-    ov.style = style.clone()
-    image.logo_resolve(name, ov)
-}
-
-priv fn logo_core_specs(style: Option<str>) -> Vec<image.LogoSpec> {
-    [
-        logo_core_spec("marrow", "bone", "marrow", "recessed", "grid", 0i32, 75u32, style.clone()),
-        logo_core_spec("bloodstream", "drop", "crimson-laser", "facet", "radial", 0i32, 72u32, style.clone()),
-        logo_core_spec("echo", "wave", "violet-prism", "recessed", "scanlines", 0i32, 70u32, style.clone()),
-        logo_core_spec("enderio", "conduit", "emerald-ender", "riveted", "grid", 0i32, 72u32, style.clone()),
-        logo_core_spec("jei", "book", "amber-forge", "recessed", "dots", -5i32, 70u32, style.clone()),
-        logo_core_spec("laserio", "laser", "copper-ember", "double", "grid", 0i32, 72u32, style.clone()),
-        logo_core_spec("mekanism", "gear", "slate-steel", "riveted", "stripes", 8i32, 78u32, style.clone()),
-        logo_core_spec("refinedstorage", "grid", "cobalt-grid", "double", "grid", -4i32, 70u32, style.clone()),
-        logo_core_spec("vessel", "bolt", "obsidian-cyan", "bevel", "chevron", 4i32, 76u32, style),
-    ]
-}
-
 priv fn logo_clone_overrides_for(base: image.LogoOverrides, id: str) -> image.LogoOverrides {
     image.LogoOverrides {
         name: .Some(id.clone()),
@@ -512,12 +637,42 @@ priv fn logo_clone_overrides_for(base: image.LogoOverrides, id: str) -> image.Lo
         accent: base.accent,
         symbol_color: base.symbol_color,
         bg: base.bg,
+        backdrop: base.backdrop.clone(),
         plate: base.plate.clone(),
         pattern: base.pattern.clone(),
         style: base.style.clone(),
+        projection: base.projection.clone(),
+        yaw_deg: base.yaw_deg,
+        pitch_deg: base.pitch_deg,
         tilt_deg: base.tilt_deg,
+        scale_pct: base.scale_pct,
+        shadow: base.shadow.clone(),
+        ao: base.ao,
+        bloom: base.bloom,
+        outline: base.outline.clone(),
         depth: base.depth,
     }
+}
+
+priv fn logo_core_spec(name: str, symbol: str, palette: str, base: image.LogoOverrides) -> image.LogoSpec {
+    let ov: image.LogoOverrides = logo_clone_overrides_for(base, name)
+    ov.symbol = .Some(symbol.clone())
+    ov.palette = .Some(palette.clone())
+    image.logo_resolve(name, ov)
+}
+
+priv fn logo_core_specs(base: image.LogoOverrides) -> Vec<image.LogoSpec> {
+    [
+        logo_core_spec("marrow", "bone", "marrow", base),
+        logo_core_spec("bloodstream", "prism", "crimson-laser", base),
+        logo_core_spec("echo", "lectern", "violet-prism", base),
+        logo_core_spec("enderio", "conduit", "emerald-ender", base),
+        logo_core_spec("jei", "book", "amber-forge", base),
+        logo_core_spec("laserio", "laser", "copper-ember", base),
+        logo_core_spec("mekanism", "gear", "slate-steel", base),
+        logo_core_spec("refinedstorage", "grid", "azure-grid", base),
+        logo_core_spec("vessel", "turbine", "obsidian-cyan", base),
+    ]
 }
 
 /// Runs `marrow logo` with the full CLI argument vector (`args[0]` is `"logo"`).
@@ -547,7 +702,7 @@ pub fn cmd_logo(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
 
     if opts.sheet_core || opts.sheet_ids.len() > 0u64 {
         let specs: Vec<image.LogoSpec> = if opts.sheet_core {
-            logo_core_specs(opts.overrides.style.clone())
+            logo_core_specs(opts.overrides)
         } else {
             let out: Vec<image.LogoSpec> = Vec.with_capacity<image.LogoSpec>(opts.sheet_ids.len())
             let i: u64 = 0u64
@@ -629,7 +784,7 @@ pub fn cmd_logo(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         if opts.as_json {
             out_line(logo_format_spec_json(spec, opts.size, "svg", opts.out_path, svg.len()))
         } else {
-            out_line("ok: wrote ${opts.out_path} (${spec.symbol}, ${spec.palette}, ${spec.plate}, fnv1a64=${image.logo_hash_hex(spec.hash)})")
+            out_line("ok: wrote ${opts.out_path} (${spec.symbol}, ${spec.palette}, backdrop=${spec.backdrop}, fnv1a64=${image.logo_hash_hex(spec.hash)})")
         }
         return 0u8
     }
@@ -642,7 +797,7 @@ pub fn cmd_logo(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     if opts.as_json {
         out_line(logo_format_spec_json(spec, opts.size, "png", opts.out_path, png.len()))
     } else {
-        out_line("ok: wrote ${opts.out_path} (${spec.symbol}, ${spec.palette}, ${spec.plate}, fnv1a64=${image.logo_hash_hex(spec.hash)})")
+        out_line("ok: wrote ${opts.out_path} (${spec.symbol}, ${spec.palette}, backdrop=${spec.backdrop}, fnv1a64=${image.logo_hash_hex(spec.hash)})")
     }
     0u8
 }
@@ -654,7 +809,9 @@ pub fn cmd_logo(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
 test "cli_logo_parse_args_and_validation" {
     let ok1: Result<LogoCliOpts, str> = parse_logo_args([
         "logo", "--name", "laserio", "--palette", "copper-ember",
-        "--tilt", "-45", "--depth", "150", "--size", "128", "-o", "out/laser.svg",
+        "--backdrop", "gradient", "--projection", "iso", "--yaw", "35",
+        "--shadow", "soft", "--ao", "80", "--bloom", "55", "--outline", "selout",
+        "--scale", "110", "--tilt", "-45", "--depth", "150", "--size", "128", "-o", "out/laser.svg",
     ])
     match ok1 {
         .Ok(o) => {
@@ -664,15 +821,26 @@ test "cli_logo_parse_args_and_validation" {
             assert o.overrides.tilt_deg == .Some(-30i32)
             assert o.overrides.depth == .Some(100u32)
             assert o.overrides.palette == .Some("copper-ember")
+            assert o.overrides.backdrop == .Some("gradient")
+            assert o.overrides.projection == .Some("iso")
+            assert o.overrides.outline == .Some("selout")
+            assert o.overrides.ao == .Some(80u32)
+            assert o.overrides.bloom == .Some(55u32)
+            assert o.overrides.scale_pct == .Some(110u32)
         },
         .Err(_) => assert false,
     }
 
     // SVG to stdout is allowed without -o; PNG without -o is rejected.
     assert parse_logo_args(["logo", "--seed", "abc", "--format", "svg"]) is .Ok(_)
+    assert parse_logo_args(["logo", "--seed", "abc", "--style", "crisp", "-o", "x.png"]) is .Ok(_)
     assert parse_logo_args(["logo", "--seed", "abc"]) is .Err(_)
     assert parse_logo_args(["logo", "--seed", "abc", "--format", "svg", "--json"]) is .Err(_)
     assert parse_logo_args(["logo", "--seed", "abc", "--symbol", "nope", "-o", "x.png"]) is .Err(_)
+    assert parse_logo_args(["logo", "--seed", "abc", "--backdrop", "nope", "-o", "x.png"]) is .Err(_)
+    assert parse_logo_args(["logo", "--seed", "abc", "--projection", "nope", "-o", "x.png"]) is .Err(_)
+    assert parse_logo_args(["logo", "--seed", "abc", "--shadow", "nope", "-o", "x.png"]) is .Err(_)
+    assert parse_logo_args(["logo", "--seed", "abc", "--outline", "nope", "-o", "x.png"]) is .Err(_)
     assert parse_logo_args(["logo", "--seed", "abc", "--primary", "bad", "-o", "x.png"]) is .Err(_)
     assert parse_logo_args(["logo", "--seed", "abc", "--bogus"]) is .Err(_)
     assert parse_logo_args(["logo", "--list-traits", "--json"]) is .Ok(_)
@@ -693,10 +861,15 @@ test "cli_logo_list_traits_json_and_errors" {
         assert traits_out.contains("\"ok\":true")
         assert traits_out.contains("\"symbols\":[")
         assert traits_out.contains("\"bone\"")
+        assert traits_out.contains("\"turbine\"")
+        assert traits_out.contains("\"lectern\"")
         assert traits_out.contains("\"palettes\":[")
-        assert traits_out.contains("\"plates\":[")
-        assert traits_out.contains("\"patterns\":[")
-        assert traits_out.contains("\"styles\":[\"crisp\",\"pixel\"]")
+        assert traits_out.contains("\"azure-grid\"")
+        assert traits_out.contains("\"backdrops\":[\"none\",\"gradient\",\"tile\",\"hex\"]")
+        assert traits_out.contains("\"styles\":[\"render\",\"pixel\",\"classic\"]")
+        assert traits_out.contains("\"projections\":[\"mc\",\"iso\",\"dimetric\"]")
+        assert traits_out.contains("\"shadows\":[\"soft\",\"hard\",\"none\"]")
+        assert traits_out.contains("\"outlines\":[\"none\",\"selout\",\"dark\",\"light\"]")
 
         // Bad flag & bad symbol with --json emit structured JSON error via cli_err_out.
         assert cmd_logo(["logo", "--json", "--unknown-flag"]) == 2u8
@@ -715,7 +888,8 @@ test "cli_logo_list_traits_json_and_errors" {
         assert cmd_logo(["logo", "--name", "echo", "--size", "64", "-o", out_svg.clone(), "--json"]) == 0u8
         let res: str = e2e_test_take(cap)
         assert res.contains("\"ok\":true")
-        assert res.contains("\"symbol\":\"wave\"")
+        assert res.contains("\"symbol\":\"lectern\"")
+        assert res.contains("\"backdrop\":\"none\"")
         assert res.contains("\"fnv1a64\":\"")
         assert res.contains("\"rerun_cmd\":\"marrow logo --name echo")
         assert fs_exists(out_svg)
