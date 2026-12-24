@@ -1765,11 +1765,13 @@ test "bench_ab_v13_flags_xss_min_ms_idle_errors_and_mac_thermal" {
         assert fs_mkdir_all(pjoin(scratch, "tmp"))
         assert fs_mkdir_all(pjoin(scratch, "world"))
         let fake_java: str = pjoin(scratch, "java.exe")
+        let fake_probe: str = pjoin(scratch, "bench-probe.jar")
         let fake_agent: str = pjoin(scratch, "marrow-agent-core.jar")
         let fake_dll: str = pjoin(scratch, "marrow.dll")
         let fake_clot: str = pjoin(scratch, "pack.clot")
         let fake_bare: str = pjoin(scratch, "bare.clot")
         assert fs_write_text(fake_java, "java")
+        assert fs_write_text(fake_probe, "probe")
         assert fs_write_text(fake_agent, "agent")
         assert fs_write_text(fake_dll, "dll")
         assert fs_write_text(fake_clot, "clot")
@@ -1833,6 +1835,7 @@ test "bench_ab_v13_flags_xss_min_ms_idle_errors_and_mac_thermal" {
             "--temp-root", pjoin(scratch, "tmp"),
             "--world", pjoin(scratch, "world"),
             "--java", fake_java,
+            "--probe-jar", fake_probe,
             "--agent-jar", fake_agent,
             "--dll", fake_dll,
             "--clot", fake_clot,
