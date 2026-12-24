@@ -1,0 +1,308 @@
+namespace sys
+
+// Tests for BLD-001 cdylib budget counters, aligned zero-initialized raw
+// allocations (msys_mem_alloc_zero / msys_mem_free), and the standalone
+// runtime cdylib host loader (msys_rt_*).
+
+priv const RT_TEST_MEM_MAX: u64 = 256u64 * 1024u64 * 1024u64
+priv const RT_TEST_FRAME_BYTES: u64 = 4096u64
+priv const RT_TEST_FRAME_MAGIC: u32 = 0x4D525731u32
+priv const RT_TEST_ABI_VERSION: u32 = 1u32
+priv const RT_TEST_MC_26_4_1: u32 = 260401u32
+priv const RT_TEST_HOST_FLAG_HEADLESS: u32 = 1u32
+priv const RT_TEST_QUERY_BOOT_US: u64 = 1u64
+priv const RT_TEST_QUERY_MOD_LIST_JSON: u64 = 3u64
+priv const RT_TEST_QUERY_ABI_SCHEMA_HASH: u64 = 13u64
+priv const RT_TEST_ABI_SCHEMA_HASH: u64 = 0x743CD49B553E7CC0u64
+priv const RT_TEST_HOOK_CLIENT_TICK: u64 = 1u64 << 2u64
+
+priv fn rt_test_last_error_str() -> str needs { SysC } {
+    let buf: [u8; 512] = [0u8; 512]
+    let n: u32 = SysC.msys_rt_last_error(mut buf)
+    assert n.to_u64() < buf.len()
+    assert buf[n.to_u64()] == 0u8
+    std.text.from_utf8_lossy(buf[0u64..n.to_u64()])
+}
+
+test "dynload cdylib budget limits satisfy 0 < warn < hard < os" {
+    provide { SysC, std.sys.SystemFs, std.sys.SystemEnv } {
+        let warn: u32 = SysC.msys_dyn_warn_limit()
+        let hard: u32 = SysC.msys_dyn_hard_limit()
+        let os_lim: u32 = SysC.msys_dyn_os_limit()
+        assert 0u32 < warn
+        assert warn < hard
+        assert hard < os_lim
+
+        if std.os.windows() {
+            assert warn == 1024u32
+            assert hard == 2048u32
+            assert os_lim == 4080u32
+        } else if std.os.macos() {
+            assert warn == 192u32
+            assert hard == 320u32
+            assert os_lim == 512u32
+        } else if std.os.linux() {
+            assert warn == 384u32
+            assert hard == 640u32
+            assert os_lim == 1024u32
+        }
+
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-dyn-budget")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let before: u32 = SysC.msys_dyn_total_loaded()
+        assert SysC.msys_dyn_load_slot(255u32, "${tmp.path()}/no_such_mod.bmod", "${tmp.path()}/shadow") < 0i32
+        assert SysC.msys_rt_load("${tmp.path()}/no_such_runtime.dll") == 0u64
+        let after: u32 = SysC.msys_dyn_total_loaded()
+        assert after == before
+    }
+}
+
+test "msys_mem_alloc_zero alignment, zero-init, round-trip, and bounds" {
+    provide { SysC } {
+        // Zero, over-cap, and overflow-adjacent requests fail closed with 0.
+        assert SysC.msys_mem_alloc_zero(0u64) == 0u64
+        assert SysC.msys_mem_alloc_zero(RT_TEST_MEM_MAX + 1u64) == 0u64
+        assert SysC.msys_mem_alloc_zero(std.u64.MAX) == 0u64
+        assert SysC.msys_mem_alloc_zero(std.u64.MAX - 63u64) == 0u64
+        assert SysC.msys_mem_alloc_zero(std.u64.MAX - 127u64) == 0u64
+
+        // Null and misaligned frees are safe no-ops.
+        SysC.msys_mem_free(0u64)
+        SysC.msys_mem_free(1u64)
+        SysC.msys_mem_free(64u64)
+        SysC.msys_mem_free(127u64)
+
+        let sizes: [u64; 6] = [1u64, 13u64, 127u64, 128u64, 4096u64, 65536u64]
+        let si: u64 = 0u64
+        while si < sizes.len() {
+            let sz: u64 = sizes[si]
+            let addr: u64 = SysC.msys_mem_alloc_zero(sz)
+            assert addr != 0u64
+            // 128-byte alignment satisfies both 64-byte and 128-byte callers.
+            assert (addr & 127u64) == 0u64
+
+            let read_buf: Vec<u8> = Vec.filled<u8>(sz, 0xA5u8)
+            SysC.msys_mem_copy(addr, mut read_buf.view_of_mut())
+            let i: u64 = 0u64
+            while i < sz {
+                assert read_buf[i] == 0u8
+                i += 1u64
+            }
+
+            let pattern: Vec<u8> = Vec.filled<u8>(sz, 0x5Cu8)
+            SysC.msys_mem_write(addr, pattern.view_of())
+            SysC.msys_mem_copy(addr, mut read_buf.view_of_mut())
+            assert read_buf[0u64] == 0x5Cu8
+            assert read_buf[sz - 1u64] == 0x5Cu8
+
+            if sz >= 8u64 {
+                SysC.msys_atomic_store_u64_rel(addr, 0x0123_4567_89AB_CDEFu64)
+                assert SysC.msys_atomic_load_u64_acq(addr) == 0x0123_4567_89AB_CDEFu64
+            }
+
+            SysC.msys_mem_free(addr)
+            si += 1u64
+        }
+
+        // Re-allocating after dirtying and freeing must still return all zeroes.
+        let again: u64 = SysC.msys_mem_alloc_zero(4096u64)
+        assert again != 0u64
+        defer SysC.msys_mem_free(again)
+        let check: Vec<u8> = Vec.filled<u8>(4096u64, 0xFFu8)
+        SysC.msys_mem_copy(again, mut check.view_of_mut())
+        let j: u64 = 0u64
+        while j < 4096u64 {
+            assert check[j] == 0u8
+            j += 1u64
+        }
+    }
+}
+
+test "msys_rt_load rejects invalid paths and missing libraries" {
+    provide { SysC } {
+        let before: u32 = SysC.msys_dyn_total_loaded()
+        let empty: [u8; 0] = []
+        assert SysC.msys_rt_load(empty) == 0u64
+        assert rt_test_last_error_str().len() > 0u64
+
+        // Empty output buffer returns 0; tiny buffer truncates and NUL-terminates.
+        let empty_out: [u8; 0] = []
+        assert SysC.msys_rt_last_error(mut empty_out) == 0u32
+        let tiny: [u8; 4] = [0x58u8; 4]
+        let tn: u32 = SysC.msys_rt_last_error(mut tiny)
+        assert tn == 3u32
+        assert tiny[3u64] == 0u8
+
+        let nul_path: [u8; 5] = [97u8, 0u8, 98u8, 46u8, 115u8]
+        assert SysC.msys_rt_load(nul_path) == 0u64
+        assert rt_test_last_error_str().contains("NUL")
+
+        let long_path: [u8; 4096] = [65u8; 4096]
+        assert SysC.msys_rt_load(long_path) == 0u64
+        assert rt_test_last_error_str().len() > 0u64
+
+        if std.os.windows() {
+            let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+            assert SysC.msys_rt_load(bad_utf8) == 0u64
+            assert rt_test_last_error_str().contains("UTF-8")
+        }
+
+        assert SysC.msys_rt_load("packages/engine/sys/does_not_exist_marrow_rt_999.so") == 0u64
+        assert rt_test_last_error_str().len() > 0u64
+        assert SysC.msys_dyn_total_loaded() == before
+    }
+}
+
+test "msys_rt wrappers fail closed on null and invalid handles" {
+    provide { SysC } {
+        let bad: [u64; 9] = [
+            0u64,
+            1u64,
+            2u64,
+            64u64,
+            0x4D52_5448_0000_0000u64,
+            0x4D52_5448_0000_003Fu64,
+            0x4D52_5448_0000_0041u64,
+            0xDEAD_BEEF_0000_0001u64,
+            0xFFFF_FFFF_FFFF_FFFFu64,
+        ]
+        let out: [u8; 16] = [0x77u8; 16]
+        let i: u64 = 0u64
+        while i < bad.len() {
+            let h: u64 = bad[i]
+            assert SysC.msys_rt_abi_version(h) == -1i32
+            assert SysC.msys_rt_init(h, 0u64, 0u64) == -1i32
+            SysC.msys_rt_shutdown(h)
+            assert SysC.msys_rt_dispatch(h, 0u64, 1u64) == 0u32
+            SysC.msys_rt_on_resize(h, 0u64, 800i32, 600i32)
+            assert SysC.msys_rt_poll_control(h, 0u64) == -1i32
+            assert SysC.msys_rt_reload_mod(h, 0u64, "a", "b") == -1i32
+            assert SysC.msys_rt_mmap_clot(h, 0u64, "a.clot") == -1i64
+            assert SysC.msys_rt_query(h, RT_TEST_QUERY_ABI_SCHEMA_HASH, 0u64, mut out) == -1i64
+            assert out[0u64] == 0x77u8
+            assert SysC.msys_rt_set_config(h, 0u64, "k", "v") == -1i32
+            assert SysC.msys_rt_thread_enter(h) == -1i32
+            SysC.msys_rt_thread_leave(h)
+            assert SysC.msys_rt_last_trap(h) == -1i32
+            i += 1u64
+        }
+        assert i == 9u64
+    }
+}
+
+test "msys_rt_load fails closed on cdylib missing required marrow symbols" {
+    provide { SysC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rthost-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lib_path: str = build_test_mod(tmp.path(), TEST_MOD_SOURCE)?
+        let before: u32 = SysC.msys_dyn_total_loaded()
+        let h: u64 = SysC.msys_rt_load(lib_path)
+        assert h == 0u64
+        let err: str = rt_test_last_error_str()
+        assert err.contains("missing required symbol: marrow_")
+        // The OS mapped the image and BLD-001 forbids unloading it, so the
+        // process-wide cdylib counter must still reflect the load.
+        assert SysC.msys_dyn_total_loaded() >= before + 1u32
+    }
+}
+
+test "msys_rt_load real runtime cdylib smoke (MARROW_TEST_RT_LIB)" {
+    provide { SysC, std.sys.SystemFs, std.sys.SystemEnv } {
+        let lib_path: str = match std.sys.Env.var("MARROW_TEST_RT_LIB") {
+            .Some(p) => p,
+            .None => return,
+        }
+        if lib_path.is_empty() {
+            return
+        }
+
+        // Keep host-side Blood heap state live across runtime calls to catch
+        // any blood_* allocator or TLS interposition.
+        let host_map: Map<str, u64> = Map.new<str, u64>()
+        host_map.insert("sentinel-a", 11u64)
+        host_map.insert("sentinel-b", 29u64)
+
+        let before: u32 = SysC.msys_dyn_total_loaded()
+        let h: u64 = SysC.msys_rt_load(lib_path)
+        if h == 0u64 {
+            let err: str = rt_test_last_error_str()
+            dbg(err)
+        }
+        assert h != 0u64
+        assert rt_test_last_error_str().is_empty()
+        let after_load: u32 = SysC.msys_dyn_total_loaded()
+        assert after_load >= before + 1u32
+
+        assert SysC.msys_rt_thread_enter(h) >= 0i32
+        defer SysC.msys_rt_thread_leave(h)
+
+        assert SysC.msys_rt_abi_version(h) == 1i32
+        assert SysC.msys_rt_last_trap(h) == 0i32
+
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rthost-smoke")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let frame: u64 = SysC.msys_mem_alloc_zero(RT_TEST_FRAME_BYTES)
+        assert frame != 0u64
+        assert (frame & 127u64) == 0u64
+        defer SysC.msys_mem_free(frame)
+
+        let hdr: [u8; 16] = [0u8; 16]
+        std.bytes.store_u32_le_slice(mut hdr, 0u64, RT_TEST_FRAME_MAGIC)
+        std.bytes.store_u32_le_slice(mut hdr, 4u64, RT_TEST_ABI_VERSION)
+        std.bytes.store_u32_le_slice(mut hdr, 8u64, RT_TEST_MC_26_4_1)
+        std.bytes.store_u32_le_slice(mut hdr, 12u64, RT_TEST_HOST_FLAG_HEADLESS)
+        SysC.msys_mem_write(frame, hdr)
+
+        assert SysC.msys_rt_set_config(h, 0u64, "game_dir", tmp.path()) == 0i32
+        assert SysC.msys_rt_init(h, frame, 0u64) == 0i32
+        assert SysC.msys_rt_last_trap(h) == 0i32
+
+        // Two-step (NULL, 0) sizing probe and fill for QUERY_ABI_SCHEMA_HASH.
+        let probe: [u8; 0] = []
+        assert SysC.msys_rt_query(h, RT_TEST_QUERY_ABI_SCHEMA_HASH, 0u64, mut probe) == 8i64
+        let hash_buf: [u8; 8] = [0u8; 8]
+        assert SysC.msys_rt_query(h, RT_TEST_QUERY_ABI_SCHEMA_HASH, 0u64, mut hash_buf) == 8i64
+        assert std.bytes.load_u64_le(hash_buf, 0u64) == RT_TEST_ABI_SCHEMA_HASH
+
+        // QUERY_BOOT_US must be populated by marrow_init.
+        let boot_buf: [u8; 8] = [0u8; 8]
+        assert SysC.msys_rt_query(h, RT_TEST_QUERY_BOOT_US, 0u64, mut boot_buf) == 8i64
+        assert std.bytes.load_u64_le(boot_buf, 0u64) > 0u64
+
+        // QUERY_MOD_LIST_JSON returns a JSON array (allocates inside the cdylib).
+        let list_len: i64 = SysC.msys_rt_query(h, RT_TEST_QUERY_MOD_LIST_JSON, 0u64, mut probe)
+        assert list_len >= 2i64
+        let list_buf: Vec<u8> = Vec.filled<u8>(list_len.to_u64(), 0u8)
+        assert SysC.msys_rt_query(h, RT_TEST_QUERY_MOD_LIST_JSON, 0u64, mut list_buf.view_of_mut()) == list_len
+        assert list_buf[0u64] == '['
+        assert list_buf[list_len.to_u64() - 1u64] == ']'
+
+        // Unknown query kind fails closed.
+        assert SysC.msys_rt_query(h, 999_999u64, 0u64, mut probe) == -1i64
+
+        // Exercise the remaining core marrow_* wrappers.
+        SysC.msys_rt_on_resize(h, frame, 640i32, 360i32)
+        let _poll_rc: i32 = SysC.msys_rt_poll_control(h, frame)
+        let _out_flags: u32 = SysC.msys_rt_dispatch(h, frame, RT_TEST_HOOK_CLIENT_TICK)
+        assert SysC.msys_rt_mmap_clot(h, 0u64, "${tmp.path()}/missing.clot") < 0i64
+        assert SysC.msys_rt_reload_mod(h, 0u64, "${tmp.path()}/missing.bmod", "${tmp.path()}/shadow") < 0i32
+        assert SysC.msys_rt_last_trap(h) == 0i32
+
+        SysC.msys_rt_shutdown(h)
+        assert SysC.msys_rt_last_trap(h) == 0i32
+        assert SysC.msys_dyn_total_loaded() >= after_load
+
+        // Confirm host-side Blood heap and map operations remain intact.
+        host_map.insert("sentinel-c", 47u64)
+        assert host_map.lookup("sentinel-a") == .Some(11u64)
+        assert host_map.lookup("sentinel-b") == .Some(29u64)
+        assert host_map.lookup("sentinel-c") == .Some(47u64)
+
+        if std.sys.Env.var("MARROW_TEST_RT_MARKER") is .Some(marker) {
+            if !marker.is_empty() {
+                std.sys.Fs.write(marker, std.bytes.of_str("ok\n"))?
+            }
+        }
+    }
+}

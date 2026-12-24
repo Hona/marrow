@@ -53,7 +53,10 @@ test "a thread that ran a retired module can still exit" {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-dynload")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let lib_path: str = build_test_mod(tmp.path(), TEST_MOD_SOURCE)?
+        let loaded_before: u32 = SysC.msys_dyn_total_loaded()
         assert SysC.msys_dyn_load_slot(TEST_SLOT, lib_path, "${tmp.path()}/shadow") == 0i32
+        let loaded_after: u32 = SysC.msys_dyn_total_loaded()
+        assert loaded_after >= loaded_before + 1u32
 
         // Retiring runs BMOD_OP_SHUTDOWN on the worker, which registers the module's
         // thread-exit destructor there. Destroying the pool joins the worker and runs it.
@@ -62,6 +65,7 @@ test "a thread that ran a retired module can still exit" {
         assert SysC.msys_wp_submit(worker, retire, TEST_SLOT.to_u64()) == 0i32
         assert SysC.msys_wp_drain(worker) == 0i32
         assert SysC.msys_dyn_is_loaded(TEST_SLOT) == 0i32
+        assert SysC.msys_dyn_total_loaded() >= loaded_after
         SysC.msys_wp_destroy(worker, 1i32)
     }
 }

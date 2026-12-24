@@ -1087,6 +1087,7 @@ jobs:
 
           $actualJni = @($symbols | Where-Object { $_.StartsWith('Java_com_marrow_bridge_MarrowNative_') } | Sort-Object)
           $actualMarrow = @($symbols | Where-Object { $_.StartsWith('marrow_') } | Sort-Object)
+          $actualMsysRt = @($symbols | Where-Object { $_.StartsWith('msys_rt_') } | Sort-Object)
 
           $missingMarrow = @($expectedMarrow | Where-Object { $_ -notin $actualMarrow })
           $extraMarrow = @($actualMarrow | Where-Object { $_ -notin $expectedMarrow })
@@ -1097,6 +1098,10 @@ jobs:
           $ok = $true
           if ($actualJni.Count -ne 0) {
             Write-Host "::error::Unexpected legacy JNI exports found ($($actualJni.Count)): [$($actualJni -join ', ')]"
+            $ok = $false
+          }
+          if ($actualMsysRt.Count -ne 0) {
+            Write-Host "::error::Unexpected msys_rt_* exports leaked ($($actualMsysRt.Count)): [$($actualMsysRt -join ', ')]"
             $ok = $false
           }
           if ($missingMarrow.Count -gt 0 -or $extraMarrow.Count -gt 0 -or $actualMarrow.Count -ne $expectedMarrow.Count) {
@@ -1142,6 +1147,24 @@ jobs:
               exit 1
             }
           }
+
+      - name: Smoke test runtime cdylib loader isolation
+        if: steps.blood-cfg.outputs.available == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $marker = Join-Path $env:RUNNER_TEMP 'marrow-rt-host-smoke.ok'
+          Remove-Item -Force -ErrorAction SilentlyContinue $marker
+          $env:MARROW_TEST_RT_LIB = $env:MARROW_LIB
+          $env:MARROW_TEST_RT_MARKER = $marker
+          $env:BLOOD_NO_VERDICT_CACHE = '1'
+          & $env:MARROW_BLOOD --no-color --db $env:BLOOD_DB test packages/engine/sys/rt_host_tests.blood -k 'MARROW_TEST_RT_LIB' --engine native --timeout 120 --show-output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            Write-Host "::error::Runtime cdylib loader smoke test did not execute against $($env:MARROW_LIB)."
+            exit 1
+          }
+          Remove-Item -Force -ErrorAction SilentlyContinue $marker
 
       - name: Run pure-Blood CLI harness self-tests
         if: steps.blood-cfg.outputs.available == 'true'

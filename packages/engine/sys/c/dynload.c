@@ -16,6 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(__STDC_NO_ATOMICS__)
+#include <stdatomic.h>
+#endif
+
 #ifdef _WIN32
 #include <wchar.h>
 #include <windows.h>
@@ -60,7 +64,35 @@ typedef int msys_lock_t;
 #define MSYS_DYN_DEFAULT_JOB_WAIT_MS 200u
 #define MSYS_DYN_ERR_STALE (-100)
 
+/* Process-wide BLD-001 cdylib TLS/FLS budget. Headroom below the OS limit is
+ * reserved for the JVM, LWJGL, Vulkan/Metal drivers, and OpenAL. */
+#if defined(_WIN32)
+#define MSYS_DYN_OS_LIMIT 4080u
+#define MSYS_DYN_WARN_LIMIT 1024u
+#define MSYS_DYN_HARD_LIMIT 2048u
+#elif defined(__APPLE__)
+#define MSYS_DYN_OS_LIMIT 512u
+#define MSYS_DYN_WARN_LIMIT 192u
+#define MSYS_DYN_HARD_LIMIT 320u
+#else
+#define MSYS_DYN_OS_LIMIT 1024u
+#define MSYS_DYN_WARN_LIMIT 384u
+#define MSYS_DYN_HARD_LIMIT 640u
+#endif
+
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#define MSYS_DYN_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define MSYS_DYN_HIDDEN
+#endif
+
 _Static_assert(MSYS_DYN_MAX_SLOTS > 0u, "MSYS_DYN_MAX_SLOTS must be non-zero");
+_Static_assert(
+    0u < MSYS_DYN_WARN_LIMIT &&
+    MSYS_DYN_WARN_LIMIT < MSYS_DYN_HARD_LIMIT &&
+    MSYS_DYN_HARD_LIMIT < MSYS_DYN_OS_LIMIT,
+    "cdylib budget limits must satisfy 0 < warn < hard < os"
+);
 
 typedef int64_t (*bmod_entry_fn)(uint64_t op, uint64_t a0, uint64_t a1);
 typedef int32_t (*bmod_thread_enter_fn)(void);
@@ -128,6 +160,46 @@ static MsysDynSlot g_slots[MSYS_DYN_MAX_SLOTS];
 static MsysDynRunDir g_run_dirs[MSYS_DYN_MAX_RUN_DIRS];
 static uint64_t g_run_nonce_state = 0u;
 static _Thread_local MsysDynFrame *g_tls_frames = NULL;
+#if !defined(__STDC_NO_ATOMICS__)
+static _Atomic uint32_t g_total_cdylibs_loaded = 0u;
+#elif defined(_WIN32)
+static volatile LONG g_total_cdylibs_loaded = 0;
+#else
+static uint32_t g_total_cdylibs_loaded = 0u;
+#endif
+
+/* Shared with rt_host.c: atomically counts every successful LoadLibraryW or
+ * dlopen of a Blood cdylib (saturates at UINT32_MAX, never decrements). */
+MSYS_DYN_HIDDEN void msys_dyn_record_cdylib_loaded(void) {
+#if !defined(__STDC_NO_ATOMICS__)
+    uint32_t cur = atomic_load_explicit(&g_total_cdylibs_loaded, memory_order_relaxed);
+    while (cur < UINT32_MAX) {
+        if (atomic_compare_exchange_weak_explicit(
+                &g_total_cdylibs_loaded, &cur, cur + 1u,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            break;
+        }
+    }
+#elif defined(_WIN32)
+    for (;;) {
+        LONG cur = InterlockedCompareExchange(&g_total_cdylibs_loaded, 0, 0);
+        if ((uint32_t)cur == UINT32_MAX) break;
+        LONG next = (LONG)((uint32_t)cur + 1u);
+        if (InterlockedCompareExchange(&g_total_cdylibs_loaded, next, cur) == cur) break;
+    }
+#elif defined(__GNUC__) || defined(__clang__)
+    uint32_t cur = __atomic_load_n(&g_total_cdylibs_loaded, __ATOMIC_RELAXED);
+    while (cur < UINT32_MAX) {
+        if (__atomic_compare_exchange_n(
+                &g_total_cdylibs_loaded, &cur, cur + 1u, 1,
+                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+#else
+#error "C11 atomics or platform 32-bit atomic intrinsics required"
+#endif
+}
 
 static void msys_dyn_lock(void) {
 #ifdef _WIN32
@@ -1049,6 +1121,7 @@ int32_t msys_dyn_load_slot_ex(
         msys_dyn_unlock();
         return -3;
     }
+    msys_dyn_record_cdylib_loaded();
 #define DYN_SYM(field, sym_name) do { \
     FARPROC sym_ptr = GetProcAddress(handle, sym_name); \
     memcpy(&ns.field, &sym_ptr, sizeof(ns.field)); \
@@ -1103,6 +1176,7 @@ int32_t msys_dyn_load_slot_ex(
         msys_dyn_unlock();
         return -3;
     }
+    msys_dyn_record_cdylib_loaded();
 #define DYN_SYM(field, sym_name) do { \
     void *sym_ptr = dlsym(handle, sym_name); \
     memcpy(&ns.field, &sym_ptr, sizeof(ns.field)); \
@@ -1339,4 +1413,28 @@ uint32_t msys_dyn_gen(uint32_t slot) {
     uint32_t gen = g_slots[slot].gen;
     msys_dyn_unlock();
     return gen;
+}
+
+MSYS_DYN_HIDDEN uint32_t msys_dyn_total_loaded(void) {
+#if !defined(__STDC_NO_ATOMICS__)
+    return atomic_load_explicit(&g_total_cdylibs_loaded, memory_order_acquire);
+#elif defined(_WIN32)
+    return (uint32_t)InterlockedCompareExchange(&g_total_cdylibs_loaded, 0, 0);
+#elif defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(&g_total_cdylibs_loaded, __ATOMIC_ACQUIRE);
+#else
+#error "C11 atomics or platform 32-bit atomic intrinsics required"
+#endif
+}
+
+MSYS_DYN_HIDDEN uint32_t msys_dyn_warn_limit(void) {
+    return MSYS_DYN_WARN_LIMIT;
+}
+
+MSYS_DYN_HIDDEN uint32_t msys_dyn_hard_limit(void) {
+    return MSYS_DYN_HARD_LIMIT;
+}
+
+MSYS_DYN_HIDDEN uint32_t msys_dyn_os_limit(void) {
+    return MSYS_DYN_OS_LIMIT;
 }
