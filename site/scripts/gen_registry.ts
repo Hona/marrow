@@ -92,7 +92,7 @@ const packs: any[] = useExternal
           notes: "Initial curated pack list.",
           yanked: false,
           allow_caps: [],
-          mods: p.modIds.map((id) => ({ id, version: "0.1.0" })),
+          mods: p.modIds.map((id) => ({ id, version: "0.0.1" })),
         },
       ],
     }));

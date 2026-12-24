@@ -80,7 +80,7 @@ function SubmitModForm() {
   const [summary, setSummary] = useState("");
   const [repoUrl, setRepoUrl] = useState("");
   const [downloadUrl, setDownloadUrl] = useState("");
-  const [version, setVersion] = useState("0.1.0");
+  const [version, setVersion] = useState("0.0.1");
   const [category, setCategory] = useState<ModCategory>("tech");
   const [license, setLicense] = useState("MIT");
   const [imageUrl, setImageUrl] = useState("");
@@ -110,7 +110,7 @@ function SubmitModForm() {
           versions: downloadUrl.trim()
             ? [
                 {
-                  version: version.trim() || "0.1.0",
+                  version: version.trim() || "0.0.1",
                   mc: CATALOG_MC_VERSION,
                   released: new Date().toISOString().slice(0, 10),
                   yanked: false,
@@ -195,7 +195,7 @@ function SubmitModForm() {
             className="cat-input"
             value={downloadUrl}
             onChange={(e) => setDownloadUrl(e.target.value)}
-            placeholder="https://github.com/you/vein/releases/download/v0.1.0/vein.marrow"
+            placeholder="https://github.com/you/vein/releases/download/v0.0.1/vein.marrow"
           />
           <span className="field-hint">
             Direct link from GitHub Releases, Codeberg, or GitLab. We verify and pin it on your PR.
@@ -238,7 +238,7 @@ function SubmitModForm() {
               className="cat-input"
               value={version}
               onChange={(e) => setVersion(e.target.value)}
-              placeholder="0.1.0"
+              placeholder="0.0.1"
             />
           </div>
         </div>
@@ -352,12 +352,12 @@ function BuildPackForm({ params }: { params: URLSearchParams }) {
           banner: `https://marrowmc.com${banner.src}`,
           versions: [
             {
-              version: "0.1.0",
+              version: "0.0.1",
               mc: CATALOG_MC_VERSION,
               released: new Date().toISOString().slice(0, 10),
               yanked: false,
               allow_caps: [],
-              mods: selected.map((mid) => ({ id: mid, version: MOD_BY_ID[mid]?.version ?? "0.1.0" })),
+              mods: selected.map((mid) => ({ id: mid, version: MOD_BY_ID[mid]?.version ?? "0.0.1" })),
             },
           ],
         },

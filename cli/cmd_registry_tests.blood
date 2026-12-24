@@ -32,12 +32,12 @@ test "registry_marrow_home_resolution" {
         .Ok { value } => assert value == "D:\\marrow",
         .Err { .. } => assert false,
     }
-    match resolve_marrow_home_for(true, false, "", "C:\\Users\\a\\AppData\\Local", "", "") {
-        .Ok { value } => assert value == "C:\\Users\\a\\AppData\\Local\\marrow",
+    match resolve_marrow_home_for(true, false, "", "C:\\LocalAppData", "", "") {
+        .Ok { value } => assert value == "C:\\LocalAppData\\marrow",
         .Err { .. } => assert false,
     }
-    match resolve_marrow_home_for(false, true, "", "", "", "/Users/a") {
-        .Ok { value } => assert value == "/Users/a/Library/Application Support/marrow",
+    match resolve_marrow_home_for(false, true, "", "", "", "/tmp/mac-home") {
+        .Ok { value } => assert value == "/tmp/mac-home/Library/Application Support/marrow",
         .Err { .. } => assert false,
     }
     match resolve_marrow_home_for(false, false, "", "", "/data/xdg", "/home/a") {

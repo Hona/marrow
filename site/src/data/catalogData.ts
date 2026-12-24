@@ -82,7 +82,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     official: true,
     license: "MIT",
     side: "Client only",
-    version: "0.1.0",
+    version: "0.0.1",
     mc: CATALOG_MC_VERSION,
     repoUrl: "https://github.com/MarrowMC/bloodstream",
     permissions: ["Graphics & shaders", "Read nearby world", "On-screen UI", "Keyboard shortcuts"],
@@ -136,7 +136,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     ],
     versions: [
       {
-        version: "0.1.0",
+        version: "0.0.1",
         mc: CATALOG_MC_VERSION,
         released: "Dec 2026",
         notes: "Initial preview release with 30 built-in presets and live B drawer.",
@@ -164,7 +164,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     },
     license: "MIT",
     side: "Client & server",
-    version: "0.1.0",
+    version: "0.0.1",
     mc: CATALOG_MC_VERSION,
     repoUrl: "https://github.com/MarrowMC/laserio",
     permissions: ["Machines & blocks", "Read & edit world", "Graphics & beams", "On-screen UI", "Multiplayer sync"],
@@ -209,7 +209,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     ],
     versions: [
       {
-        version: "0.1.0",
+        version: "0.0.1",
         mc: CATALOG_MC_VERSION,
         released: "Dec 2026",
         notes: "Initial preview port with nodes, cards, beams, and 5 screen families.",
@@ -237,7 +237,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     },
     license: "MIT",
     side: "Client & server",
-    version: "0.1.0",
+    version: "0.0.1",
     mc: CATALOG_MC_VERSION,
     repoUrl: "https://github.com/MarrowMC/mekanism",
     permissions: ["Machines & blocks", "Read & edit world", "Graphics & models", "On-screen UI", "Multiplayer sync"],
@@ -277,7 +277,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     ],
     versions: [
       {
-        version: "0.1.0",
+        version: "0.0.1",
         mc: CATALOG_MC_VERSION,
         released: "Dec 2026",
         notes: "Initial preview port covering core machines, chemicals, and generators.",
@@ -305,7 +305,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     },
     license: "MIT / CC0",
     side: "Client & server",
-    version: "0.1.0",
+    version: "0.0.1",
     mc: CATALOG_MC_VERSION,
     repoUrl: "https://github.com/MarrowMC/enderio",
     permissions: ["Machines & blocks", "Read & edit world", "Graphics & models", "On-screen UI", "Multiplayer sync"],
@@ -340,7 +340,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     ],
     versions: [
       {
-        version: "0.1.0",
+        version: "0.0.1",
         mc: CATALOG_MC_VERSION,
         released: "Dec 2026",
         notes: "Initial preview port of conduits, machines, and painted blocks.",
@@ -368,7 +368,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     },
     license: "MIT",
     side: "Client & server",
-    version: "0.1.0",
+    version: "0.0.1",
     mc: CATALOG_MC_VERSION,
     repoUrl: "https://github.com/MarrowMC/refinedstorage",
     permissions: ["Machines & blocks", "Read & edit world", "On-screen UI", "Multiplayer sync"],
@@ -403,7 +403,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     ],
     versions: [
       {
-        version: "0.1.0",
+        version: "0.0.1",
         mc: CATALOG_MC_VERSION,
         released: "Dec 2026",
         notes: "Initial preview port of controllers, disk drives, and grids.",
@@ -431,7 +431,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     },
     license: "MIT",
     side: "Client & server",
-    version: "0.1.0",
+    version: "0.0.1",
     mc: CATALOG_MC_VERSION,
     repoUrl: "https://github.com/MarrowMC/jei",
     permissions: ["On-screen UI", "Keyboard shortcuts", "Read recipes"],
@@ -461,7 +461,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     ],
     versions: [
       {
-        version: "0.1.0",
+        version: "0.0.1",
         mc: CATALOG_MC_VERSION,
         released: "Dec 2026",
         notes: "Initial preview port with item overlay, search, and recipe lookup.",
@@ -483,7 +483,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     official: true,
     license: "MIT",
     side: "Client & server",
-    version: "0.1.0",
+    version: "0.0.1",
     mc: CATALOG_MC_VERSION,
     repoUrl: "https://github.com/MarrowMC/vessel",
     permissions: ["Graphics & rendering", "Read nearby world"],
@@ -517,7 +517,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     ],
     versions: [
       {
-        version: "0.1.0",
+        version: "0.0.1",
         mc: CATALOG_MC_VERSION,
         released: "Dec 2026",
         notes: "Initial unified performance suite release.",
@@ -536,7 +536,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     official: true,
     license: "MIT",
     side: "Client & server",
-    version: "0.1.0",
+    version: "0.0.1",
     mc: CATALOG_MC_VERSION,
     repoUrl: "https://github.com/MarrowMC/echo",
     permissions: ["On-screen UI", "Read pack data"],
@@ -555,7 +555,7 @@ export const CATALOG_MODS: readonly CatalogMod[] = [
     ],
     versions: [
       {
-        version: "0.1.0",
+        version: "0.0.1",
         mc: CATALOG_MC_VERSION,
         released: "Dec 2026",
         notes: "Library preview with catalogs, typed observations, and field guide.",
@@ -598,7 +598,7 @@ export const CATALOG_PACKS: readonly CatalogPack[] = [
     summary: "Vanilla Minecraft, faster, with recipe search and optional shaders.",
     author: "MarrowMC",
     official: true,
-    version: "0.1.0",
+    version: "0.0.1",
     mc: CATALOG_MC_VERSION,
     banner: PACK_BANNERS[1],
     modIds: ["vessel", "jei", "bloodstream"],
@@ -613,7 +613,7 @@ export const CATALOG_PACKS: readonly CatalogPack[] = [
     summary: "Every core automation and storage mod, wired together and ready to play.",
     author: "MarrowMC",
     official: true,
-    version: "0.1.0",
+    version: "0.0.1",
     mc: CATALOG_MC_VERSION,
     banner: PACK_BANNERS[0],
     modIds: ["mekanism", "enderio", "refinedstorage", "laserio", "jei", "vessel"],
@@ -628,7 +628,7 @@ export const CATALOG_PACKS: readonly CatalogPack[] = [
     summary: "Shaders, tidy storage, laser routing, and in-game guides for builders.",
     author: "MarrowMC",
     official: true,
-    version: "0.1.0",
+    version: "0.0.1",
     mc: CATALOG_MC_VERSION,
     banner: PACK_BANNERS[2],
     modIds: ["bloodstream", "refinedstorage", "laserio", "jei", "vessel", "echo"],
