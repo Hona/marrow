@@ -2693,6 +2693,9 @@ static void msys_state_apply_baseline_if_pending(void) {
     if ((st->saved_mask & MSYS_GLS_DEPTH_MASK) == 0u) {
         msys_cache_depth_mask(GL_FALSE);
     }
+    if ((st->saved_mask & MSYS_GLS_DEPTH_FUNC) == 0u) {
+        msys_cache_depth_func(GL_LEQUAL);
+    }
     if ((st->saved_mask & MSYS_GLS_COLOR_MASK) == 0u) {
         msys_cache_color_mask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     }
@@ -4116,6 +4119,12 @@ void msys_gl_set_blend(
             (GLenum)src_alpha, (GLenum)dst_alpha,
             0
         );
+        if (g_state_depth > 0 && g_state_overflow == 0 &&
+            g_gl.draw_buffer_count > 1 && msys_has_indexed_blend_eq()) {
+            msys_cache_blend_eq_add_all_scoped();
+        } else {
+            msys_cache_blend_eq_separate(GL_FUNC_ADD, GL_FUNC_ADD);
+        }
     } else {
         msys_cache_set_cap(GL_BLEND, GL_FALSE);
     }
@@ -4124,6 +4133,9 @@ void msys_gl_set_blend(
 void msys_gl_set_depth_state(int32_t test_enabled, int32_t write_mask) {
     if (!g_gl.ready) return;
     msys_cache_set_cap(GL_DEPTH_TEST, test_enabled != 0 ? GL_TRUE : GL_FALSE);
+    if (test_enabled != 0) {
+        msys_cache_depth_func(GL_LEQUAL);
+    }
     msys_cache_depth_mask(write_mask != 0 ? GL_TRUE : GL_FALSE);
 }
 
@@ -6178,7 +6190,14 @@ void msys_gl_draw_fullscreen_blended(
         vao = g_gl.empty_vao;
         if (vao == 0u) return;
     }
-    msys_gl_set_blend(1, src_rgb, dst_rgb, src_alpha, dst_alpha);
+    /* Apply blend enable and factors without altering blend equation yet; the
+     * block below saves, resets, and restores blend equations (including at depth 0). */
+    msys_cache_set_cap(GL_BLEND, GL_TRUE);
+    msys_cache_blend_func_separate(
+        (GLenum)src_rgb, (GLenum)dst_rgb,
+        (GLenum)src_alpha, (GLenum)dst_alpha,
+        0
+    );
     int manual_restore_eq = 0;
     int manual_restore_eq_cnt = 0;
     GLint prev_eq_rgb_i[MSYS_GL_MAX_DRAW_BUFFERS];

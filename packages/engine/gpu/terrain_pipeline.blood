@@ -6857,6 +6857,7 @@ priv fn vtp_submit_encoded_batches(
         }
         gl_api.GlDispatch.set_depth_state(1i32, depth_write)
         gl_api.GlDispatch.set_cull_face(1i32)
+        gl_api.GlDispatch.set_color_mask(true, true, true, true)
         if !(pipe.shader_pack_override && pipe.override_use_pack_blend) {
             if pass.blend_enabled() {
                 gl_api.GlDispatch.set_blend(

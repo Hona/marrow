@@ -569,6 +569,8 @@ test "VesselTerrainPipeline 64-section world end-to-end: mc21 ingest, MDI draw, 
         std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
             st.call_log.clear()
             st.call_log.reserve(512u64)
+            st.color_mask_calls.clear()
+            st.color_mask_calls.reserve(16u64)
         })
         let st_w_solid: TerrainPipelineStats = vtp_t_warm_render_kernel(
             mut pipe, .Solid, 32.0f64, 32.0f64, -48.0f64, cam_fwd.2, cam_fwd.0, cam_fwd.1,
@@ -1122,6 +1124,8 @@ test "VesselTerrainPipeline RegionPassFacing and PassDistanceFacing emit identic
         std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
             st.call_log.clear()
             st.call_log.reserve(512u64)
+            st.color_mask_calls.clear()
+            st.color_mask_calls.reserve(16u64)
         })
         let rw: TerrainPipelineStats = vtp_t_warm_render_kernel(mut pipe, .Solid, 72.0f64, 8.0f64, -48.0f64, open, cam.0, cam.1)
         assert rw.draw_calls == 2u32 && rw.quads_drawn == p_solid.quads_drawn
@@ -1207,6 +1211,8 @@ test "VesselTerrainPipeline MMDL2 flower/slab and cube mixed section builds, ble
         std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
             st.call_log.clear()
             st.call_log.reserve(512u64)
+            st.color_mask_calls.clear()
+            st.color_mask_calls.reserve(16u64)
         })
         let w_solid: TerrainPipelineStats = vtp_t_warm_render_kernel(mut pipe, .Solid, 8.0f64, 70.0f64, 8.0f64, open, cam.0, cam.1)
         let w_cut: TerrainPipelineStats = vtp_t_warm_render_kernel(mut pipe, .Cutout, 8.0f64, 70.0f64, 8.0f64, open, cam.0, cam.1)
@@ -1817,6 +1823,8 @@ test "VesselTerrainPipeline resumes batches on max_cmds exhaustion in dense and 
         std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s1, |mut mst: gl_api.MockGlState| {
             mst.call_log.clear()
             mst.call_log.reserve(256u64)
+            mst.color_mask_calls.clear()
+            mst.color_mask_calls.reserve(16u64)
         })
         let st_warm: TerrainPipelineStats = vtp_t_warm_render_kernel(
             mut pipe, .Solid, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1,
@@ -2220,6 +2228,8 @@ test "VesselTerrainPipeline translucent PassDistanceFacing draws far-to-near acr
                 std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut mst: gl_api.MockGlState| {
                     mst.call_log.clear()
                     mst.call_log.reserve(256u64)
+                    mst.color_mask_calls.clear()
+                    mst.color_mask_calls.reserve(16u64)
                     mst.uniform_uploads.clear()
                 })
                 let prev_ov: bool = pipe.shader_pack_override
@@ -3093,6 +3103,8 @@ test "VesselTerrainPipeline binds atlas/lightmap units 0 and 2 and dispatches MD
         std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s4, |mut mst: gl_api.MockGlState| {
             mst.call_log.clear()
             mst.call_log.reserve(256u64)
+            mst.color_mask_calls.clear()
+            mst.color_mask_calls.reserve(16u64)
         })
         let st_w: TerrainPipelineStats = vtp_t_warm_render_kernel(
             mut pipe4, .Solid, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1,
@@ -7325,4 +7337,68 @@ test "vtp raw section store pools only non-uniform block and light pages" {
     let halos: Vec<VtpRemovedSectionHalo> = Vec.new<VtpRemovedSectionHalo>()
     assert vtp_raw_remove_chunk(mut store, 0i32, 1i32, 0i32, mut halos) == 1u32
     assert store.free_block_pages.len() == 1u64
+}
+
+test "VesselTerrainPipeline sets RGBA color mask and depth state under save_state_minimal and restores host mask" {
+    let sc: chunk.MesherScratch = chunk.MesherScratch.new()
+    vtp_t_push_scratch_quad(
+        mut sc,
+        chunk.FACE_NORTH.to_u64(),
+        vtp_t_make_quad_vertex(0xFF44_88CCu32, 1u32, chunk.FACE_NORTH),
+    )
+    let cam: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(1.0f32, 2048.0f32)
+    let open: math.Frustum = frustum_open_all()
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+        let k0: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let g0: u64 = pipe.ingest_section_data(k0, true)
+        assert pipe.commit_section_mesh(k0, g0, CAVE_VIS_ALL, sc).0
+
+        // Simulate host leaving color writes partially masked and depth test disabled.
+        gl_api.GlDispatch.set_color_mask(true, false, true, false)
+        gl_api.GlDispatch.set_depth_state(0i32, 0i32)
+        vtp_t_clear_log(s)
+
+        let st_solid: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert st_solid.draw_calls == 1u32 && st_solid.quads_drawn == 1u64
+        assert vtp_t_count_tag(s, .SetColorMask) == 1u64
+        assert vtp_t_count_tag(s, .SetDepthState) == 1u64
+        assert vtp_t_count_tag(s, .SetCullFace) == 1u64
+        assert gl_api.mock_gl_is_balanced(s)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            let n: u64 = st.color_mask_calls.len()
+            assert n >= 1u64
+            let last: gl_api.MockColorMaskRecord = st.color_mask_calls[n - 1u64]
+            assert last.r && last.g && last.b && last.a
+            assert st.color_mask == [true, false, true, false]
+            assert !st.depth_test_enabled && !st.depth_write_mask
+        })
+
+        // With override_preserve_state inside an outer save_state_minimal scope, active state is RGBA + depth on.
+        gl_api.GlDispatch.save_state_minimal()
+        pipe.override_preserve_state = true
+        let st_ov: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        pipe.override_preserve_state = false
+        assert st_ov.draw_calls == 1u32 && st_ov.quads_drawn == 1u64
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.color_mask == [true, true, true, true]
+            assert st.depth_test_enabled && st.depth_write_mask && st.cull_face_enabled
+        })
+        gl_api.GlDispatch.restore_state()
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.color_mask == [true, false, true, false]
+            assert !st.depth_test_enabled && !st.depth_write_mask
+        })
+
+        pipe.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
 }

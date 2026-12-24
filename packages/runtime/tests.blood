@@ -2738,6 +2738,32 @@ test "maybe_init_gl_zero_loader_retries_cleanly_without_context" {
     }
 }
 
+test "maybe_init_gl_skips_legacy_gl_on_mc_26_4_1" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            // HostFrame carrying MC_26_4_1 keeps legacy raw GL dispatch inactive even on final_attempt.
+            let cli_frame: RuntimeCore = RuntimeCore.new()
+            wire.put_u32_le(mut cli_frame.frame.bytes, wire.HF_MC_VERSION_ID, wire.MC_26_4_1)
+            cli_frame.gl_loader = 1u64
+            let logs0: u64 = cli_frame.agent.logs.len()
+            maybe_init_gl(mut cli_frame, false)
+            assert !cli_frame.gl_ready && !cli_frame.gl_attempted && !cli_frame.gpu.ready
+            maybe_init_gl(mut cli_frame, true)
+            assert !cli_frame.gl_ready && !cli_frame.gl_attempted && !cli_frame.gpu.ready
+            assert cli_frame.agent.logs.len() == logs0
+
+            // core.mc_version == MC_26_4_1 also suppresses legacy GL init without touching GlDispatch.
+            let cli_ver: RuntimeCore = RuntimeCore.new()
+            cli_ver.mc_version = wire.MC_26_4_1
+            cli_ver.gl_loader = 1u64
+            maybe_init_gl(mut cli_ver, true)
+            assert !cli_ver.gl_ready && !cli_ver.gl_attempted && !cli_ver.gpu.ready
+        }
+    }
+}
+
 test "clot_mount_streams_multichunk_and_rejects_tamper" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir: str = test_temp_subdir("stream")

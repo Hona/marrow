@@ -4011,6 +4011,12 @@ priv fn maybe_init_gl(mut core: RuntimeCore, final_attempt: bool) needs { gl_api
     if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
         return
     }
+    // Minecraft 26.4.1 renders through Renderpearl (MRHI); never activate legacy raw GL dispatch.
+    if core.mc_version == wire.MC_26_4_1
+        || wire.get_u32_le(core.frame.bytes, wire.HF_MC_VERSION_ID) == wire.MC_26_4_1
+    {
+        return
+    }
     // Allow core.gl_loader == 0 so gpu.init_gpu delegates to msys_gl_init's platform
     // current-context lookup (e.g. wglGetCurrentContext / wglGetProcAddress on 1.7.10).
     let cache_dir: str = if core.game_dir.len() > 0u64 {
