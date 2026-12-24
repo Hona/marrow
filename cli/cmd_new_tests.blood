@@ -1,0 +1,45 @@
+namespace cli
+
+test "cli_new_logs_once_and_prints_ui_tip" {
+    let lib_min: str = gen_new_lib("hello_world", false, false, false)
+    assert lib_min.contains("if tick != 1u64 {")
+    assert lib_min.contains("hello_world: loaded")
+    assert !lib_min.contains("if tick == 0u64 {")
+    assert !lib_min.contains("hello_world: tick")
+
+    let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move cap) }
+    provide {
+        E2eCaptureStdio(cap),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        let scratch_dir: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-new-tip") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert scratch_dir.len() > 0u64
+        defer { fs_remove_tree_quiet(scratch_dir) }
+
+        let tip: str = "tip: pass --ui to add a visible in-game HUD badge (.Hud capability)"
+
+        let d_min: str = pjoin(scratch_dir, "min-mod")
+        assert cmd_new(["new", "min-mod", "--dir", d_min.clone()]) == 0u8
+        let out_min: str = e2e_test_take(cap)
+        assert out_min.contains(tip)
+
+        let d_ui: str = pjoin(scratch_dir, "ui-mod")
+        assert cmd_new(["new", "ui-mod", "--dir", d_ui.clone(), "--ui"]) == 0u8
+        let out_ui: str = e2e_test_take(cap)
+        assert !out_ui.contains(tip)
+
+        let d_json: str = pjoin(scratch_dir, "json-mod")
+        assert cmd_new(["new", "json-mod", "--dir", d_json.clone(), "--json"]) == 0u8
+        let out_json: str = e2e_test_take(cap)
+        assert !out_json.contains(tip)
+        assert is_valid_json_text(out_json)
+    }
+}

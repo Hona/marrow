@@ -910,8 +910,17 @@ pub shareable service Save {
     /// and clean shutdown.
     fn mark_dirty()
     /// Reads a string config entry for `key`, returning `fallback` if unset.
+    ///
+    /// Keys are automatically prefixed with `<mod_id>.` unless `key` already starts
+    /// with `<mod_id>.` (so existing prefixed keys keep working and one mod cannot
+    /// read another mod's entries or host keys). Use `Core.cfg_get_str` for unscoped
+    /// host-injected keys such as `hud.hidden` or `world_dir`.
     fn cfg_get(key: str, fallback: str) -> str
     /// Stores a string config entry `val` under `key`.
+    ///
+    /// Keys are automatically prefixed with `<mod_id>.` unless `key` already starts
+    /// with `<mod_id>.`, preventing a mod from overwriting another mod's entries or
+    /// host keys such as `hud.hidden` or `world_dir`.
     fn cfg_set(key: str, val: str)
 }
 

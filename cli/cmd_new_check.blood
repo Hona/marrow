@@ -170,12 +170,12 @@ pub fn gen_new_lib(mod_ns: str, use_ui: bool, use_gpu: bool, use_world: bool) ->
     if use_world {
         b.push_str("    let _blk: u32 = marrow.WorldRead.get_block(0i32, 0i32, 64i32, 0i32)\n")
     }
-    b.push_str("    if tick == 0u64 {\n")
+    b.push_str("    if tick != 1u64 {\n")
     b.push_str("        return false\n")
     b.push_str("    }\n")
     b.push_str("    marrow.Core.log(marrow.LogLevel.Info, \"")
     b.push_str(mod_ns)
-    b.push_str(": tick\")\n")
+    b.push_str(": loaded\")\n")
     b.push_str("    true\n")
     b.push_str("}\n")
 
@@ -334,6 +334,9 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             out_line("note: package.blood sets unloaded: [\"${unloaded_manifest}\"]; add \"${member_rel}\" to workspace.blood members")
         }
         out_line("next: marrow test ${out_dir}")
+        if !use_ui {
+            out_line("tip: pass --ui to add a visible in-game HUD badge (.Hud capability)")
+        }
     }
     0u8
 }

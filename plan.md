@@ -47,6 +47,8 @@ Use the move to Minecraft `26.4.1` to remove five full problem classes before ex
   - Cache the SHA-1-verified official Mojang `26.4.1` `client.jar` (`c51ee711a01fe08367403248f57ab6be85b372ac`) and compile-only libraries outside git (`host/build/mc-cache/26.4.1/` or `MARROW_MC_JAR`).
   - Build `com.marrow.mc264` with `javac --release 25` directly against `26.4.1`: plain typed `MarrowBlock`, `MarrowItem`, `MarrowBlockItem`, `MarrowPayload`, `Mc264Hooks` (via `ClassFileHooker`), and `Mc264Adapter`.
   - Retire `ProxyBlockFactory`, `ProxyItemFactory`, `ProxyEntityFactory`, `MinecraftAdapter26`, `SymbolTable`, and `MVMAP` once `Mc264Adapter` reaches parity with the active host contract.
+  - Wire `CMD_APPLY_DAMAGE` and `EntityMirror` streaming (ref `#58`) and log `CMD_EXEC` failures via `CommandSource` / `CommandResultCallback` (ref `#65`) on `Mc264Adapter`.
+  - Expose live registry block name <-> `u32` `BlockState` lookup and logical player action/pose state on `Mc264Adapter` for the SDK v3 additions in M2.3 (ref `#62`, `#23`).
   - Exit check: `com.marrow.mc264` compiles cleanly with zero reflection against `26.4.1`, passes `ClassFile.verify` on every hooked class in the real `26.4.1` JAR, and passes host tests.
 - [x] **M1.4 Remove dead JNI exports from Blood and C shims.**
   - Remove `packages/runtime/jni_exports.blood` and unused `Java_com_marrow_*` C11 JNI bridge code.
@@ -67,6 +69,8 @@ Use the move to Minecraft `26.4.1` to remove five full problem classes before ex
   - Extend `packages/core/wire/abi_schema.blood` and `marrow abi-gen` to declare all SDK services, methods, types, side (`Common`, `Client`, `Server`), and capability bits.
   - Generate `OP_*` tables, `vtable_proxy` codecs, `bmod_layers`, and `runtime` dispatch from the schema, enforced by `marrow abi-gen --check`.
   - Provide direct typed `provide` wiring for fused `.clot` packs (zero byte-marshaling) and keep the versioned vtable strictly for standalone `.bmod`s.
+  - Add logical player action bindings on `Client`/`Input` (`jump`, `sneak`, `sprint`, `attack`, `use`, honoring the player's configured keybindings instead of raw GLFW codes) and server-side player movement/pose flags on `WorldRead` (`is_sneaking`, `is_jumping`, `on_ground`) for the M2.5 `Client`/`Server` split (ref `#62`).
+  - Add live registry block name <-> `u32` `BlockState` ID lookup (`WorldRead.block_state_id(name)` / `WorldRead.block_state_name(id)`) backed by `Mc264Adapter` so mods can resolve vanilla and mod blocks (for example `"minecraft:obsidian"`) without hardcoded numeric IDs (ref `#62`, `#23`).
   - Exit check: `marrow abi-gen --check` passes with zero drift; SDK and runtime loader tests pass.
 - [ ] **M2.4 Typed runtime-owned mod state and typed event arguments.** *(in progress: `packages/sdk/state.blood` `StateLease<T>`, `state_claim`/`state_release`/`state_drop`, `EventOutcome`, and `DamageOutcome` landed and `examples/probe` migrated; codegen-owned `State`, typed event hook args, and remaining examples remain)*
   - Update `packages/core/manifest/codegen.blood` and `packages/sdk` so the generated entrypoint shim owns each mod's `State` (removing per-mod `std.hot.try_box_*` and `state_handle_get`/`set` boilerplate).

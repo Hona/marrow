@@ -2757,7 +2757,7 @@ priv fn svc_config_find_idx(cfg: Map<str, str>, key_raw: [u8]) -> Option<u64> {
     }
 }
 
-// Dispatches `OP_CORE_CFG_GET_STR` and `OP_SAVE_CFG_GET` without copying key, fallback, value, or reply.
+// Dispatches `OP_CORE_CFG_GET_STR` without copying key, fallback, value, or reply.
 @budget(max_heap_allocs: 0)
 priv fn svc_dispatch_cfg_get(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
     if out_cap > 0u32 && out_ptr == 0u64 {
@@ -2777,6 +2777,120 @@ priv fn svc_dispatch_cfg_get(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32
     }
     std.hot.box_put<HostBridge>(bh, move b)
     rc
+}
+
+priv const SVC_CFG_OWNER_NONE: u8 = 0u8
+priv const SVC_CFG_OWNER_SLOT_ID: u8 = 1u8
+priv const SVC_CFG_OWNER_META_ID: u8 = 2u8
+priv const SVC_CFG_OWNER_ACTIVE_ID: u8 = 3u8
+
+// Resolves `mod_slot`'s config-scoping owner without cloning:
+// `b.mod_ids[slot]`, then `b.mods[mi].id`, then `b.active_mod_id` when scoped.
+priv fn svc_resolve_cfg_owner(b: HostBridge, mod_slot: u32) -> (u8, u64) {
+    let su: u64 = mod_slot.to_u64()
+    if su < b.mod_ids.len() && b.mod_ids[su].len() > 0u64 {
+        return (SVC_CFG_OWNER_SLOT_ID, su)
+    }
+    if svc_find_mod_meta_idx(b.mods, mod_slot) is .Some(mi) {
+        if b.mods[mi].id.len() > 0u64 {
+            return (SVC_CFG_OWNER_META_ID, mi)
+        }
+    }
+    if !rtw_is_unscoped_cfg_mod_id(b.active_mod_id, b.active_mod_slot) {
+        return (SVC_CFG_OWNER_ACTIVE_ID, 0u64)
+    }
+    (SVC_CFG_OWNER_NONE, 0u64)
+}
+
+priv fn svc_write_scoped_cfg_bytes(mut dst: [u8], mod_raw: [u8], key_raw: [u8]) {
+    let mlen: u64 = mod_raw.len()
+    let i: u64 = 0u64
+    while i < mlen {
+        dst[i] = mod_raw[i]
+        i += 1u64
+    }
+    dst[mlen] = '.'
+    let j: u64 = 0u64
+    while j < key_raw.len() {
+        dst[mlen + 1u64 + j] = key_raw[j]
+        j += 1u64
+    }
+}
+
+priv fn svc_config_find_scoped_idx(cfg: Map<str, str>, mod_raw: [u8], key_raw: [u8]) -> Option<u64> {
+    if mod_raw.len() == 0u64 || rtw_cfg_key_has_mod_prefix(mod_raw, key_raw) {
+        return svc_config_find_idx(cfg, key_raw)
+    }
+    let mlen: u64 = mod_raw.len()
+    let klen: u64 = key_raw.len()
+    if mlen > std.u64.MAX - 1u64 || klen > std.u64.MAX - 1u64 - mlen {
+        return .None
+    }
+    let total: u64 = mlen + 1u64 + klen
+    if total <= 256u64 {
+        let buf: [u8; 256] = [0u8; 256]
+        svc_write_scoped_cfg_bytes(mut buf, mod_raw, key_raw)
+        return svc_config_find_idx(cfg, buf[0u64..total])
+    }
+    let heap: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    svc_write_scoped_cfg_bytes(mut heap.view_of_mut(), mod_raw, key_raw)
+    svc_config_find_idx(cfg, heap.view_of())
+}
+
+// Dispatches `OP_SAVE_CFG_GET` scoped to `mod_slot`'s mod ID (zero-alloc up to 256 B scoped keys).
+priv fn svc_dispatch_save_cfg_get(
+    bh: u64,
+    mod_slot: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if out_cap > 0u32 && out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let .Some((key_start, key_end)) = svc_decode_str_pair_key_span(in_bytes) else {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let key_raw: [u8] = in_bytes[key_start..key_end]
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let (owner_kind, owner_idx): (u8, u64) = svc_resolve_cfg_owner(b, mod_slot)
+    let found: Option<u64> = if owner_kind == SVC_CFG_OWNER_SLOT_ID {
+        let mraw: [u8] = b.mod_ids[owner_idx]
+        svc_config_find_scoped_idx(b.config, mraw, key_raw)
+    } else if owner_kind == SVC_CFG_OWNER_META_ID {
+        let mraw: [u8] = b.mods[owner_idx].id
+        svc_config_find_scoped_idx(b.config, mraw, key_raw)
+    } else if owner_kind == SVC_CFG_OWNER_ACTIVE_ID {
+        let mraw: [u8] = b.active_mod_id
+        svc_config_find_scoped_idx(b.config, mraw, key_raw)
+    } else {
+        svc_config_find_idx(b.config, key_raw)
+    }
+    let rc: i32 = match found {
+        .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+        .Some(idx) => {
+            let vals: [str] = b.config.values_view()
+            svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, vals[idx])
+        },
+    }
+    std.hot.box_put<HostBridge>(bh, move b)
+    rc
+}
+
+priv fn svc_dispatch_save_cfg_set(bh: u64, mod_slot: u32, key: str, val: str) {
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    let (owner_kind, owner_idx): (u8, u64) = svc_resolve_cfg_owner(b, mod_slot)
+    let scoped: str = if owner_kind == SVC_CFG_OWNER_SLOT_ID {
+        rtw_scoped_cfg_key(b.mod_ids[owner_idx], key)
+    } else if owner_kind == SVC_CFG_OWNER_META_ID {
+        rtw_scoped_cfg_key(b.mods[owner_idx].id, key)
+    } else if owner_kind == SVC_CFG_OWNER_ACTIVE_ID {
+        rtw_scoped_cfg_key(b.active_mod_id, key)
+    } else {
+        key.clone()
+    }
+    b.config.insert(move scoped, val.clone())
 }
 
 priv fn svc_take_str(mut r: prim.ByteReader) -> Option<str> {
@@ -5462,6 +5576,7 @@ priv fn svc_dispatch_world_write(
 
 priv fn svc_dispatch_save(
     bh: u64,
+    mod_slot: u32,
     op: u32,
     in_bytes: [u8],
     out_ptr: u64,
@@ -5519,12 +5634,12 @@ priv fn svc_dispatch_save(
         std.hot.box_put<HostBridge>(bh, move b)
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_SAVE_CFG_GET {
-        svc_dispatch_cfg_get(bh, in_bytes, out_ptr, out_cap)
+        svc_dispatch_save_cfg_get(bh, mod_slot, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_SAVE_CFG_SET {
         let .Some((key, val)) = marrow.decode_str_pair_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        provide { RuntimeHost(bh) } { RtHost.set_cfg(key, val) }
+        svc_dispatch_save_cfg_set(bh, mod_slot, key, val)
         abi_vtable.SVC_ERR_OK
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
@@ -5821,7 +5936,7 @@ priv fn svc_dispatch_decoded(
     } else if svc_id == abi_vtable.SVC_WORLD_WRITE {
         svc_dispatch_world_write(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_SAVE {
-        svc_dispatch_save(bh, op, in_bytes, out_ptr, out_cap)
+        svc_dispatch_save(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_DATA {
         svc_dispatch_data(bh, op, in_bytes, out_ptr, out_cap)
     } else {

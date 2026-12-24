@@ -3560,6 +3560,29 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
     }
 }
 
+priv fn rtw_cfg_key_has_mod_prefix(mod_raw: [u8], key_raw: [u8]) -> bool {
+    mod_raw.len() > 0u64
+        && key_raw.len() > mod_raw.len()
+        && rt_bytes_starts_with(key_raw, 0u64, mod_raw)
+        && key_raw[mod_raw.len()] == '.'
+}
+
+priv fn rtw_is_unscoped_cfg_mod_id(mod_id: str, active_slot: u32) -> bool {
+    mod_id.len() == 0u64 || (mod_id == "runtime" && active_slot == NO_ACTIVE_MOD_SLOT)
+}
+
+priv fn rtw_scoped_cfg_key(mod_id: str, key: str) -> str {
+    if mod_id.len() == 0u64 {
+        return key.clone()
+    }
+    let mod_raw: [u8] = mod_id
+    let key_raw: [u8] = key
+    if rtw_cfg_key_has_mod_prefix(mod_raw, key_raw) {
+        return key.clone()
+    }
+    "${mod_id}.${key}"
+}
+
 /// Live capability-split implementation of `marrow.Save` (`SVC_SAVE`, 5 methods).
 ///
 /// Writes and reads opaque per-mod blobs directly against `WorldSaveBlobs` and
@@ -3588,7 +3611,14 @@ pub layer RuntimeSave(h: u64): marrow.Save {
     fn cfg_get(key: str, fallback: str) -> str {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        match b.config.lookup(key) {
+        if rtw_is_unscoped_cfg_mod_id(b.active_mod_id, b.active_mod_slot) {
+            return match b.config.lookup(key) {
+                .Some(v) => v,
+                .None => fallback.clone(),
+            }
+        }
+        let scoped: str = rtw_scoped_cfg_key(b.active_mod_id, key)
+        match b.config.lookup(scoped) {
             .Some(v) => v,
             .None => fallback.clone(),
         }
@@ -3596,7 +3626,12 @@ pub layer RuntimeSave(h: u64): marrow.Save {
     fn cfg_set(key: str, val: str) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        b.config.insert(key.clone(), val.clone())
+        let scoped: str = if rtw_is_unscoped_cfg_mod_id(b.active_mod_id, b.active_mod_slot) {
+            key.clone()
+        } else {
+            rtw_scoped_cfg_key(b.active_mod_id, key)
+        }
+        b.config.insert(move scoped, val.clone())
     }
 }
 

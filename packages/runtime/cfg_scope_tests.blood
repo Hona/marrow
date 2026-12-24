@@ -1,0 +1,267 @@
+namespace runtime
+
+// Targeted unit and vtable-dispatch tests for per-mod `Save.cfg_get` / `Save.cfg_set`
+// key scoping (MarrowMC/marrow#62 item 62.7).
+
+priv fn cst_make_mod_meta(slot: u32, id: str) -> ModMeta {
+    ModMeta {
+        slot: slot,
+        id: id.clone(),
+        caps_mask: abi_vtable.SVC_ALL_MASK,
+        hooks_mask: 0u64,
+        traps: 0u32,
+        enabled: true,
+        quarantined: false,
+        last_us: 0u32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cst_zero_alloc_scoped_cfg_get_probe(
+    slot: u32,
+    in_short: u64,
+    in_short_len: u32,
+    in_prefixed: u64,
+    in_prefixed_len: u32,
+    in_miss: u64,
+    in_miss_len: u32,
+    out_addr: u64,
+    uh: u64,
+    bh: u64,
+) -> bool needs { sys.SysC } {
+    let caps: u64 = abi_vtable.SVC_ALL_MASK
+    let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+    let r_short: i32 = svc_dispatch_with_handles(abi_vtable.SVC_SAVE, caps, flags, 0u64, slot, marrow.OP_SAVE_CFG_GET, in_short, in_short_len, out_addr, 256u32, uh, bh)
+    let r_pref: i32 = svc_dispatch_with_handles(abi_vtable.SVC_SAVE, caps, flags, 0u64, slot, marrow.OP_SAVE_CFG_GET, in_prefixed, in_prefixed_len, out_addr, 256u32, uh, bh)
+    let r_miss: i32 = svc_dispatch_with_handles(abi_vtable.SVC_SAVE, caps, flags, 0u64, slot, marrow.OP_SAVE_CFG_GET, in_miss, in_miss_len, out_addr, 256u32, uh, bh)
+    // "dark" encoded as tag(1) + len_u32(4) + 4 = 9 bytes; miss is tag(0) = 1 byte.
+    r_short == 9i32 && r_pref == 9i32 && r_miss == 1i32
+}
+
+test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
+    assert rtw_scoped_cfg_key("", "theme") == "theme"
+    assert rtw_scoped_cfg_key("", "hud.hidden") == "hud.hidden"
+    assert rtw_scoped_cfg_key("alpha", "theme") == "alpha.theme"
+    assert rtw_scoped_cfg_key("alpha", "alpha.theme") == "alpha.theme"
+    assert rtw_scoped_cfg_key("alpha", "alpha.") == "alpha."
+    assert rtw_scoped_cfg_key("alpha", "alpha") == "alpha.alpha"
+    assert rtw_scoped_cfg_key("alpha", "alpha2.theme") == "alpha.alpha2.theme"
+    assert rtw_scoped_cfg_key("alpha", "beta.theme") == "alpha.beta.theme"
+    assert rtw_scoped_cfg_key("alpha", "hud.hidden") == "alpha.hud.hidden"
+    assert rtw_scoped_cfg_key("alpha", "") == "alpha."
+
+    let b0: HostBridge = HostBridge.new()
+    b0.config.insert("hud.hidden", "0")
+    b0.config.insert("world_dir", "/srv/world")
+    let bh: u64 = std.hot.box_new_shared<HostBridge>(move b0)
+    defer {
+        let _dropped: bool = std.hot.try_box_drop<HostBridge>(bh)
+    }
+
+    // Default unscoped HostBridge ("runtime", NO_ACTIVE_MOD_SLOT) keeps raw keys.
+    provide { RuntimeSave(bh) } {
+        assert marrow.Save.cfg_get("hud.hidden", "fb") == "0"
+        marrow.Save.cfg_set("host.flag", "on")
+        assert marrow.Save.cfg_get("host.flag", "fb") == "on"
+    }
+
+    // Explicit empty active_mod_id also keeps raw keys.
+    let be: HostBridge = std.hot.box_take<HostBridge>(bh)
+    be.active_mod_id = ""
+    std.hot.box_put<HostBridge>(bh, move be)
+    provide { RuntimeSave(bh) } {
+        assert marrow.Save.cfg_get("host.flag", "fb") == "on"
+        marrow.Save.cfg_set("host.flag2", "ok")
+    }
+
+    // Switch to mod "alpha".
+    let ba: HostBridge = std.hot.box_take<HostBridge>(bh)
+    ba.active_mod_id = "alpha"
+    std.hot.box_put<HostBridge>(bh, move ba)
+    provide { RuntimeSave(bh) } {
+        marrow.Save.cfg_set("theme", "red")
+        assert marrow.Save.cfg_get("theme", "fb") == "red"
+        assert marrow.Save.cfg_get("alpha.theme", "fb") == "red"
+        marrow.Save.cfg_set("hud.hidden", "1")
+        assert marrow.Save.cfg_get("hud.hidden", "fb") == "1"
+        assert marrow.Save.cfg_get("world_dir", "none") == "none"
+    }
+
+    // Switch to mod "beta".
+    let bb: HostBridge = std.hot.box_take<HostBridge>(bh)
+    bb.active_mod_id = "beta"
+    std.hot.box_put<HostBridge>(bh, move bb)
+    provide { RuntimeSave(bh) } {
+        assert marrow.Save.cfg_get("theme", "fb") == "fb"
+        marrow.Save.cfg_set("theme", "blue")
+        assert marrow.Save.cfg_get("theme", "fb") == "blue"
+        assert marrow.Save.cfg_get("alpha.theme", "fb") == "fb"
+    }
+
+    // "alpha" writing "beta.theme" writes "alpha.beta.theme", leaving "beta.theme" intact;
+    // "alpha" writing "alpha.theme" does not double-prefix to "alpha.alpha.theme".
+    let ba2: HostBridge = std.hot.box_take<HostBridge>(bh)
+    ba2.active_mod_id = "alpha"
+    std.hot.box_put<HostBridge>(bh, move ba2)
+    provide { RuntimeSave(bh) } {
+        assert marrow.Save.cfg_get("beta.theme", "fb") == "fb"
+        marrow.Save.cfg_set("beta.theme", "x")
+        assert marrow.Save.cfg_get("beta.theme", "fb") == "x"
+        marrow.Save.cfg_set("alpha.theme", "y")
+        assert marrow.Save.cfg_get("theme", "fb") == "y"
+    }
+
+    // A mod literally named "runtime" with an active slot is still isolated.
+    let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+    br.active_mod_id = "runtime"
+    br.active_mod_slot = 4u32
+    std.hot.box_put<HostBridge>(bh, move br)
+    provide { RuntimeSave(bh) } {
+        marrow.Save.cfg_set("hud.hidden", "spoof")
+        assert marrow.Save.cfg_get("hud.hidden", "fb") == "spoof"
+    }
+
+    let chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+    assert chk.config.lookup("host.flag") == .Some("on")
+    assert chk.config.lookup("host.flag2") == .Some("ok")
+    assert chk.config.lookup("alpha.theme") == .Some("y")
+    assert chk.config.lookup("alpha.alpha.theme") is .None
+    assert chk.config.lookup("alpha.beta.theme") == .Some("x")
+    assert chk.config.lookup("beta.theme") == .Some("blue")
+    assert chk.config.lookup("alpha.hud.hidden") == .Some("1")
+    assert chk.config.lookup("runtime.hud.hidden") == .Some("spoof")
+    assert chk.config.lookup("hud.hidden") == .Some("0")
+    assert chk.config.lookup("world_dir") == .Some("/srv/world")
+    assert chk.config.lookup("theme") is .None
+    std.hot.box_put<HostBridge>(bh, move chk)
+}
+
+test "svc_save_cfg_vtable_per_slot_isolation_and_zero_alloc" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        defer {
+            let _drop: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        let slot_a: u32 = BUILTIN_MOD_COUNT + 8u32
+        let slot_b: u32 = BUILTIN_MOD_COUNT + 9u32
+        let slot_c: u32 = BUILTIN_MOD_COUNT + 10u32
+        let slot_r: u32 = BUILTIN_MOD_COUNT + 11u32
+        let slot_long: u32 = BUILTIN_MOD_COUNT + 12u32
+        let long_mod: str = "com_example_very_long_mod_identifier_for_scope_test"
+        assert long_mod.len() > 23u64
+
+        let nb: HostBridge = HostBridge.new()
+        nb.active_mod_id = "fused_pack"
+        nb.active_mod_slot = slot_a
+        nb.config.insert("hud.hidden", "0")
+        nb.config.insert("world_dir", "/tmp/marrow-world")
+        nb.config.insert("${long_mod}.mode", "dark")
+        rt_slot_mod_id_set(mut nb, slot_a, "alpha")
+        rt_slot_mod_id_set(mut nb, slot_b, "beta")
+        nb.mods.push(cst_make_mod_meta(slot_c, "gamma"))
+        rt_slot_mod_id_set(mut nb, slot_r, "runtime")
+        rt_slot_mod_id_set(mut nb, slot_long, long_mod)
+        std.hot.box_put<HostBridge>(bh, move nb)
+
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_SAVE
+        RtC.mrt_slot_caps_set(slot_a, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_c, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_r, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_long, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(slot_c, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(slot_r, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(slot_long, 0u64, 0u32)
+
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let ctx_a: marrow.VtableCallCtx = lt_mock_vctx(slot_a, caps)
+        let ctx_b: marrow.VtableCallCtx = lt_mock_vctx(slot_b, caps)
+        let ctx_c: marrow.VtableCallCtx = lt_mock_vctx(slot_c, caps)
+        let ctx_r: marrow.VtableCallCtx = lt_mock_vctx(slot_r, caps)
+        let long_key: str = lt_make_pattern_str(280u64)
+
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(ctx_a), marrow.BmodSaveLayer(ctx_a) } {
+                marrow.Save.cfg_set("theme", "red")
+                marrow.Save.cfg_set("hud.hidden", "1")
+                marrow.Save.cfg_set(long_key, "spilled")
+                assert marrow.Save.cfg_get("theme", "fb") == "red"
+                assert marrow.Save.cfg_get(long_key, "fb") == "spilled"
+                assert marrow.Save.cfg_get("world_dir", "none") == "none"
+                // Core.cfg_get_str stays untouched for host-injected keys.
+                assert marrow.Core.cfg_get_str("hud.hidden", "fb") == "0"
+                assert marrow.Core.cfg_get_str("world_dir", "fb") == "/tmp/marrow-world"
+                assert marrow.Core.cfg_get_str("alpha.theme", "fb") == "red"
+            }
+            provide { marrow.BmodCoreLayer(ctx_b), marrow.BmodSaveLayer(ctx_b) } {
+                assert marrow.Save.cfg_get("theme", "fb") == "fb"
+                marrow.Save.cfg_set("theme", "blue")
+                assert marrow.Save.cfg_get("theme", "fb") == "blue"
+                assert marrow.Save.cfg_get("alpha.theme", "fb") == "fb"
+            }
+            provide { marrow.BmodCoreLayer(ctx_a), marrow.BmodSaveLayer(ctx_a) } {
+                marrow.Save.cfg_set("beta.theme", "x")
+                marrow.Save.cfg_set("alpha.theme", "y")
+                assert marrow.Save.cfg_get("theme", "fb") == "y"
+                assert marrow.Save.cfg_get("beta.theme", "fb") == "x"
+            }
+            provide { marrow.BmodSaveLayer(ctx_c) } {
+                marrow.Save.cfg_set("rate", "9")
+                assert marrow.Save.cfg_get("rate", "0") == "9"
+            }
+            provide { marrow.BmodSaveLayer(ctx_r) } {
+                marrow.Save.cfg_set("hud.hidden", "spoof")
+                assert marrow.Save.cfg_get("hud.hidden", "fb") == "spoof"
+            }
+        }
+
+        let b_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_chk.active_mod_id == "fused_pack"
+        assert b_chk.config.lookup("alpha.theme") == .Some("y")
+        assert b_chk.config.lookup("alpha.alpha.theme") is .None
+        assert b_chk.config.lookup("alpha.beta.theme") == .Some("x")
+        assert b_chk.config.lookup("beta.theme") == .Some("blue")
+        assert b_chk.config.lookup("gamma.rate") == .Some("9")
+        assert b_chk.config.lookup("runtime.hud.hidden") == .Some("spoof")
+        assert b_chk.config.lookup("hud.hidden") == .Some("0")
+        assert b_chk.config.lookup("alpha.hud.hidden") == .Some("1")
+        assert b_chk.config.lookup("alpha.${long_key}") == .Some("spilled")
+        std.hot.box_put<HostBridge>(bh, move b_chk)
+
+        // Zero-allocation scoped OP_SAVE_CFG_GET for both unprefixed and already-prefixed keys.
+        let r_short: Vec<u8> = marrow.encode_str_pair_req("mode", "fb")
+        let r_pref: Vec<u8> = marrow.encode_str_pair_req("${long_mod}.mode", "fb")
+        let r_miss: Vec<u8> = marrow.encode_str_pair_req("hud.hidden", "fb")
+        let p_short: u64 = RtC.mrt_alloc_zero(r_short.len())
+        let p_pref: u64 = RtC.mrt_alloc_zero(r_pref.len())
+        let p_miss: u64 = RtC.mrt_alloc_zero(r_miss.len())
+        let p_out: u64 = RtC.mrt_alloc_zero(256u64)
+        defer RtC.mrt_free(p_short)
+        defer RtC.mrt_free(p_pref)
+        defer RtC.mrt_free(p_miss)
+        defer RtC.mrt_free(p_out)
+        sys.SysC.msys_mem_write(p_short, r_short.view_of())
+        sys.SysC.msys_mem_write(p_pref, r_pref.view_of())
+        sys.SysC.msys_mem_write(p_miss, r_miss.view_of())
+        assert cst_zero_alloc_scoped_cfg_get_probe(
+            slot_long,
+            p_short,
+            r_short.len().to_u32(),
+            p_pref,
+            r_pref.len().to_u32(),
+            p_miss,
+            r_miss.len().to_u32(),
+            p_out,
+            uh,
+            bh,
+        )
+    }
+}
