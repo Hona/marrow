@@ -67,6 +67,9 @@ pub const BENCH_AB_DEFAULT_FRAMES: u32 = 300u32
 /// warmup on both Probe and Marrow arms so initial chunk compilation completes before timing.
 pub const BENCH_AB_DEFAULT_SETTLE_MS: u32 = 4000u32
 
+/// Default wall-clock sampling window in milliseconds passed via `-Dbench.probe.durationMs`.
+pub const BENCH_AB_DEFAULT_DURATION_MS: u32 = 10000u32
+
 /// Default interleaved trials per (arm, resolution, shader pack) cell.
 pub const BENCH_AB_DEFAULT_RUNS: u32 = 3u32
 
@@ -4784,6 +4787,33 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
         .Err(e) => return .Err(e),
     }
 
+    // Every arm uses the same bench-probe.jar glfwSwapBuffers timer, chunk-settle gate, and
+    // wall-clock sampling window so Marrow and comparator arms share identical instrumentation.
+    let trial_json_path: str = bab_pjoin_plat(plat, game_dir, "trial.json")
+    let verify_png_path: str = bab_pjoin_plat(plat, game_dir, "verify.png")
+    let cam_s: str = "${fmt_f64_n(BENCH_AB_CAM_X, 1u8)},${fmt_f64_n(BENCH_AB_CAM_Y, 1u8)},${fmt_f64_n(BENCH_AB_CAM_Z, 1u8)},${fmt_f64_n(BENCH_AB_CAM_YAW, 1u8)},${fmt_f64_n(BENCH_AB_CAM_PITCH, 1u8)}"
+    jvm_args.push("-javaagent:${probe_jar}")
+    jvm_args.push("-Dbench.probe.world=${world_name}")
+    jvm_args.push("-Dbench.probe.camera=${cam_s}")
+    jvm_args.push("-Dbench.probe.time=${BENCH_AB_WORLD_TIME_TICKS}")
+    jvm_args.push("-Dbench.probe.rd=${opts.render_distance}")
+    jvm_args.push("-Dbench.probe.settleMs=${BENCH_AB_DEFAULT_SETTLE_MS}")
+    jvm_args.push("-Dbench.probe.waitChunks=true")
+    jvm_args.push("-Dbench.probe.warmup=${opts.warmup_frames}")
+    jvm_args.push("-Dbench.probe.frames=${opts.measured_frames}")
+    jvm_args.push("-Dbench.probe.durationMs=${BENCH_AB_DEFAULT_DURATION_MS}")
+    if opts.hide_hud {
+        jvm_args.push("-Dbench.probe.hideHud=true")
+    }
+    if opts.hide_hand {
+        jvm_args.push("-Dbench.probe.hideHand=true")
+    }
+    jvm_args.push("-Dbench.probe.width=${opts.width}")
+    jvm_args.push("-Dbench.probe.height=${opts.height}")
+    jvm_args.push("-Dbench.probe.out=${trial_json_path}")
+    jvm_args.push("-Dbench.probe.verifyPng=${verify_png_path}")
+    jvm_args.push("-Dbench.probe.quit=true")
+
     if arm.driver == BenchAbDriver.Marrow {
         jvm_args.push("-javaagent:${agent_jar}")
         let bridge_dir_norm: str = bab_replace_char(pparent(bridge_jar), '\\', '/')
@@ -4809,7 +4839,7 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
             "0"
         }
         jvm_args.push("-Dmarrow.gamedir=${game_dir}")
-        jvm_args.push("-Dmarrow.agent=true")
+        jvm_args.push("-Dmarrow.agent=false")
         jvm_args.push("-Dmarrow.mc=${mc_ver_s}")
         jvm_args.push("-Dmarrow.perf.enabled=${pf_s}")
         jvm_args.push("-Dmarrow.perf.idle=false")
@@ -4819,28 +4849,6 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
         jvm_args.push("-Dmarrow.clot=${clot_path}")
         warnings.push("-Dmarrow.perf.enabled, -Dmarrow.bloodstream.enabled, and -Dmarrow.bloodstream.pack are not yet forwarded via marrow_set_config; staging <gameDir>/config/marrow.bcfg instead.")
     } else {
-        let trial_json_path: str = bab_pjoin_plat(plat, game_dir, "trial.json")
-        let verify_png_path: str = bab_pjoin_plat(plat, game_dir, "verify.png")
-        let cam_s: str = "${fmt_f64_n(BENCH_AB_CAM_X, 1u8)},${fmt_f64_n(BENCH_AB_CAM_Y, 1u8)},${fmt_f64_n(BENCH_AB_CAM_Z, 1u8)},${fmt_f64_n(BENCH_AB_CAM_YAW, 1u8)},${fmt_f64_n(BENCH_AB_CAM_PITCH, 1u8)}"
-        jvm_args.push("-javaagent:${probe_jar}")
-        jvm_args.push("-Dbench.probe.world=${world_name}")
-        jvm_args.push("-Dbench.probe.camera=${cam_s}")
-        jvm_args.push("-Dbench.probe.time=${BENCH_AB_WORLD_TIME_TICKS}")
-        jvm_args.push("-Dbench.probe.rd=${opts.render_distance}")
-        jvm_args.push("-Dbench.probe.settleMs=${BENCH_AB_DEFAULT_SETTLE_MS}")
-        jvm_args.push("-Dbench.probe.warmup=${opts.warmup_frames}")
-        jvm_args.push("-Dbench.probe.frames=${opts.measured_frames}")
-        if opts.hide_hud {
-            jvm_args.push("-Dbench.probe.hideHud=true")
-        }
-        if opts.hide_hand {
-            jvm_args.push("-Dbench.probe.hideHand=true")
-        }
-        jvm_args.push("-Dbench.probe.width=${opts.width}")
-        jvm_args.push("-Dbench.probe.height=${opts.height}")
-        jvm_args.push("-Dbench.probe.out=${trial_json_path}")
-        jvm_args.push("-Dbench.probe.verifyPng=${verify_png_path}")
-        jvm_args.push("-Dbench.probe.quit=true")
         jvm_args.push("-Dmarrow.perf.idle=false")
     }
 
@@ -4920,6 +4928,7 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
     if local_host_matches {
         if !fs_exists(java_exe) { warnings.push("Java binary not found: ${java_exe}") }
         if !fs_exists(world_source) { warnings.push("World save not found: ${world_source}") }
+        if !fs_exists(probe_jar) { warnings.push("bench-probe.jar not found: ${probe_jar}") }
         if arm.driver == BenchAbDriver.Marrow {
             if !fs_exists(agent_jar) { warnings.push("marrow-agent-core.jar not found: ${agent_jar}") }
             if opts.bridge_jar is .None && opts.agent_jar is .None && !fs_exists(bridge_jar) { warnings.push("marrow-bridge-core.jar not found: ${bridge_jar}") }
@@ -4931,8 +4940,6 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
                     warnings.push("pack.clot not found: ${clot_path}")
                 }
             }
-        } else {
-            if !fs_exists(probe_jar) { warnings.push("bench-probe.jar not found: ${probe_jar}") }
         }
         if missing_jars.len() > 0u64 {
             let first_m: str = pbase(missing_jars[0u64])
@@ -9526,6 +9533,14 @@ priv fn bab_run_probe_session(
         },
     }
     bab_parse_probe_trial_payload(probe_txt, item.resolution, bab_scale_hint(plan), mut out)
+    if plan.requires_native_active {
+        let log_txt: str = match fs_read_text(stdout_log) { .Some(t) => move t, .None => "" }
+        let active: bool = log_txt.contains("[Marrow] phase_ms:") && !log_txt.contains("native_init=-1")
+        out.native_active = .Some(active)
+        if !active && out.err is .None {
+            out.err = .Some("Marrow native runtime did not report active initialization in stdout log")
+        }
+    }
     out
 }
 
@@ -9578,15 +9593,23 @@ priv struct BabTrialOutcome {
     pub warnings: Vec<str>
 }
 
-priv fn bab_find_jvm_arg_val(jvm_args: Vec<str>, prefix: str) -> str {
+priv fn bab_find_jvm_arg_val_nth(jvm_args: Vec<str>, prefix: str, skip: u64) -> str {
+    let seen: u64 = 0u64
     let i: u64 = 0u64
     while i < jvm_args.len() {
         if jvm_args[i].starts_with(prefix) {
-            return jvm_args[i][prefix.len()..jvm_args[i].len()].clone()
+            if seen == skip {
+                return jvm_args[i][prefix.len()..jvm_args[i].len()].clone()
+            }
+            seen += 1u64
         }
         i += 1u64
     }
     ""
+}
+
+priv fn bab_find_jvm_arg_val(jvm_args: Vec<str>, prefix: str) -> str {
+    bab_find_jvm_arg_val_nth(jvm_args, prefix, 0u64)
 }
 
 priv fn bab_resolve_trial_min_ms(reported: Option<f64>, computed_ns_min_ms: f64) -> (f64, Option<str>) {
@@ -9917,11 +9940,14 @@ priv fn bab_run_single_trial_pinned(
     let effective_clot_arg: Option<str> = .None
     if fail_err is .None {
         if arm.driver == BenchAbDriver.Marrow {
-            let agent_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-javaagent:")
+            let probe_arg: str = bab_find_jvm_arg_val_nth(plan.jvm_args, "-javaagent:", 0u64)
+            let agent_arg: str = bab_find_jvm_arg_val_nth(plan.jvm_args, "-javaagent:", 1u64)
             let dll_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-Dmarrow.dll=")
             let clot_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-Dmarrow.clot=")
             let use_arm_b_clot: bool = arm.id == BenchAbArm.B && opts.clot_arm_b is .Some(_)
-            if !fs_exists(agent_arg) {
+            if !fs_exists(probe_arg) {
+                fail_err = .Some("bench-probe.jar missing: ${probe_arg}")
+            } else if !fs_exists(agent_arg) {
                 fail_err = .Some("marrow-agent-core.jar missing: ${agent_arg}")
             } else if !fs_exists(dll_arg) {
                 fail_err = .Some("${profile.native_lib_name} missing: ${dll_arg}")
@@ -10103,11 +10129,7 @@ priv fn bab_run_single_trial_pinned(
         match move child_opt {
             .Some(ch) => {
                 ch.close_stdin()
-                let sout: BabRunSessionOut = if arm.driver == BenchAbDriver.Marrow {
-                    bab_run_marrow_session(move ch, plan, item, opts, stdout_log, verify_png_local, t_spawn_ns, deadline_ns)
-                } else {
-                    bab_run_probe_session(move ch, plan, item, opts, stdout_log, t_spawn_ns, deadline_ns)
-                }
+                let sout: BabRunSessionOut = bab_run_probe_session(move ch, plan, item, opts, stdout_log, t_spawn_ns, deadline_ns)
                 tr.actual_gl_res = move sout.actual_gl_res
                 tr.gl_vendor = move sout.gl_vendor
                 tr.gl_renderer = move sout.gl_renderer

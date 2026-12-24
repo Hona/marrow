@@ -577,7 +577,16 @@ public final class BenchProbeAgent {
                     }
                 }
                 Object res = mHasRenderedAll.invoke(lr);
-                return Boolean.TRUE.equals(res) ? 1 : 0;
+                if (!Boolean.TRUE.equals(res)) return 0;
+                String marrowPending = System.getProperty("marrow.probe.terrainPending");
+                if (marrowPending != null) {
+                    try {
+                        if (Long.parseLong(marrowPending.trim()) > 0L) return 0;
+                    } catch (NumberFormatException ignored) {
+                        return 0;
+                    }
+                }
+                return 1;
             } catch (Throwable t) {
                 warnOnce(524288, "waitChunks hasRenderedAllSections check failed", t);
                 return -1;

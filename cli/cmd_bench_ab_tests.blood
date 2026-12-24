@@ -1134,9 +1134,14 @@ test "bench_ab_render_clouds_core_jars_and_prism_env" {
         while mi < 5u64 {
             match bench_ab_build_launch_plan(bab_test_default_plan_opts(BenchAbMachine.Adais, marrow_arms[mi])) {
                 .Ok(p) => {
-                    let ja: str = bab_find_jvm_arg_val(p.jvm_args, "-javaagent:")
+                    let jp: str = bab_find_jvm_arg_val_nth(p.jvm_args, "-javaagent:", 0u64)
+                    let ja: str = bab_find_jvm_arg_val_nth(p.jvm_args, "-javaagent:", 1u64)
+                    assert jp.ends_with("bench-probe.jar")
                     assert ja.ends_with("marrow-agent-core.jar")
                     assert !ja.ends_with("marrow-agent.jar")
+                    assert str_vec_contains(p.jvm_args, "-Dbench.probe.waitChunks=true")
+                    assert str_vec_contains(p.jvm_args, "-Dbench.probe.durationMs=10000")
+                    assert str_vec_contains(p.jvm_args, "-Dmarrow.agent=false")
                 },
                 .Err(_) => assert false,
             }
@@ -1168,7 +1173,7 @@ test "bench_ab_render_clouds_core_jars_and_prism_env" {
                 .Ok(p) => {
                     assert !p.remote_plan
                     assert p.prism_root == prism
-                    let ja: str = bab_find_jvm_arg_val(p.jvm_args, "-javaagent:")
+                    let ja: str = bab_find_jvm_arg_val_nth(p.jvm_args, "-javaagent:", 1u64)
                     assert ja.contains("marrow-agent-core.jar")
                     let w_joined: str = bab_join_str(p.warnings, "\n")
                     assert w_joined.contains("marrow-agent-core.jar not found")
@@ -1774,6 +1779,8 @@ test "bench_ab_v13_flags_xss_min_ms_idle_errors_and_mac_thermal" {
             .Ok(p) => {
                 assert str_vec_contains(p.jvm_args, "-Xss8m")
                 assert str_vec_contains(p.jvm_args, "-Dbench.probe.settleMs=4000")
+                assert str_vec_contains(p.jvm_args, "-Dbench.probe.waitChunks=true")
+                assert str_vec_contains(p.jvm_args, "-Dbench.probe.durationMs=10000")
                 assert !str_vec_contains(p.jvm_args, "-Dbench.probe.hideHud=true")
                 assert !str_vec_contains(p.jvm_args, "-Dbench.probe.hideHand=true")
             },
@@ -5503,7 +5510,7 @@ test "bench_ab_bridge_jar_flag_and_resolution_order" {
             po_sib.agent_jar = .Some(staged_agent.clone())
             match bench_ab_build_launch_plan(po_sib) {
                 .Ok(p) => {
-                    assert bab_find_jvm_arg_val(p.jvm_args, "-javaagent:") == staged_agent
+                    assert bab_find_jvm_arg_val_nth(p.jvm_args, "-javaagent:", 1u64) == staged_agent
                     assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:").len() == 0u64
                 },
                 .Err(_) => assert false,
@@ -6546,15 +6553,17 @@ test "bench_ab_resume_records_and_checks_bridge_digest" {
         let fake_java_t: str = pjoin(scratch, "java-t")
         let fake_dll_t: str = pjoin(scratch, "marrow-t.dll")
         let fake_agent_t: str = pjoin(scratch, "agent-t.jar")
+        let fake_probe_t: str = pjoin(scratch, "probe-t.jar")
         assert fs_mkdir_all(fake_prism_t)
         assert fs_write_text(pjoin(fake_world_t, "level.dat"), "stub")
         assert fs_write_text(fake_java_t, "stub")
         assert fs_write_text(fake_dll_t, "stub")
         assert fs_write_text(fake_agent_t, "stub")
+        assert fs_write_text(fake_probe_t, "stub")
         let o_live: BenchAbOptions = match parse_bench_ab_args([
             "--run", "--arms", "C", "--machine", local_name.clone(), "--runs", "1",
             "--prism", fake_prism_t, "--temp-root", tmp_root.clone(), "--world", fake_world_t,
-            "--java", fake_java_t, "--agent-jar", fake_agent_t, "--dll", fake_dll_t,
+            "--java", fake_java_t, "--probe-jar", fake_probe_t, "--agent-jar", fake_agent_t, "--dll", fake_dll_t,
             "--bridge-jar", bridge_v1.clone(), "--out", pjoin(scratch, "live.json"),
         ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
         let sched_c1: Vec<BenchAbScheduleItem> = match bench_ab_build_schedule([BenchAbArm.C], ["1920x1080"], 1u32, .None) {
