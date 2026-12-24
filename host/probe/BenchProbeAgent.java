@@ -571,8 +571,8 @@ public final class BenchProbeAgent {
         private static String outPath, verifyPngPath, verifyPngSha256, glVendor, glRenderer, glVersion;
         private static ClassLoader swapCl, glCl;
         private static volatile Object lastSurface, lastBlitView;
-        private static Method mInst, mSetRenderHand, mHasRenderedAll;
-        private static Field fLvl, fScr, fOv, fGameThread, fOpts, fHideGui, fGameRenderer, fRenderHand, fPlayer, fLevelRenderer;
+        private static Method mInst, mSetRenderHand, mHasRenderedAll, mGuiScreen, mGuiOverlay;
+        private static Field fLvl, fScr, fOv, fGui, fGameThread, fOpts, fHideGui, fGameRenderer, fRenderHand, fPlayer, fLevelRenderer;
 
         public static synchronized void init() {
             warmCfg = pInt("warmup", 120, 0);
@@ -603,8 +603,8 @@ public final class BenchProbeAgent {
             overridesApplied = cameraApplied = timeApplied = rdApplied = false;
             verifyPngSha256 = glVendor = glRenderer = glVersion = null;
             renderThread = null;
-            mInst = mSetRenderHand = mHasRenderedAll = null;
-            fLvl = fScr = fOv = fGameThread = fOpts = fHideGui = fGameRenderer = fRenderHand = fPlayer = fLevelRenderer = null;
+            mInst = mSetRenderHand = mHasRenderedAll = mGuiScreen = mGuiOverlay = null;
+            fLvl = fScr = fOv = fGui = fGameThread = fOpts = fHideGui = fGameRenderer = fRenderHand = fPlayer = fLevelRenderer = null;
             chunkHookProbed = false;
             startNs = splashNs = prevNs = System.nanoTime();
         }
@@ -687,8 +687,8 @@ public final class BenchProbeAgent {
         public static void markEarlyDisplay() { earlyDisplaySeen = true; }
         public static synchronized void setMc(String name, ClassLoader cl) {
             mcName = name; mcCl = cl; mcState = 0; mcInspectRetries = 0; hudApplied = false; overridesApplied = false;
-            mInst = mSetRenderHand = mHasRenderedAll = null;
-            fLvl = fScr = fOv = fGameThread = fOpts = fHideGui = fGameRenderer = fRenderHand = fPlayer = fLevelRenderer = null;
+            mInst = mSetRenderHand = mHasRenderedAll = mGuiScreen = mGuiOverlay = null;
+            fLvl = fScr = fOv = fGui = fGameThread = fOpts = fHideGui = fGameRenderer = fRenderHand = fPlayer = fLevelRenderer = null;
             chunkHookProbed = false;
         }
         /** Returns true when the calling thread belongs to an earlydisplay/FML worker pool rather than the MC render thread. */
@@ -911,6 +911,10 @@ public final class BenchProbeAgent {
                     fLvl = findF(c, "level", "r", "f", "field_71441_e", "theWorld");
                     fScr = findF(c, "screen", "y", "n", "field_71462_r", "currentScreen");
                     fOv = findF(c, "overlay", "aW");
+                    if (fScr == null || fOv == null) {
+                        fGui = findF(c, "gui");
+                        makeAccessible(fGui);
+                    }
                     fGameThread = findFType(c, Thread.class, "gameThread", "aY");
                 }
                 if (fOv != null) {
@@ -950,6 +954,19 @@ public final class BenchProbeAgent {
                 Object mc = mInst.invoke(null); if (mc == null) return false;
                 if (fGameThread != null && fGameThread.get(mc) != cur) return false;
                 Object lvl = fLvl.get(mc), scr = fScr != null ? fScr.get(mc) : null, ov = fOv != null ? fOv.get(mc) : null;
+                if ((fScr == null || fOv == null) && fGui != null) {
+                    Object gui = fGui.get(mc);
+                    if (gui != null) {
+                        if (fScr == null) {
+                            if (mGuiScreen == null) mGuiScreen = optMethod(gui.getClass(), "screen");
+                            if (mGuiScreen != null) scr = mGuiScreen.invoke(gui);
+                        }
+                        if (fOv == null) {
+                            if (mGuiOverlay == null) mGuiOverlay = optMethod(gui.getClass(), "overlay");
+                            if (mGuiOverlay != null) ov = mGuiOverlay.invoke(gui);
+                        }
+                    }
+                }
                 if (!splashDone && ov == null && (scr != null || lvl != null)) emitSplash(System.nanoTime());
                 if (lvl != null && scr == null && ov == null) return ++settleCur >= settleNeed + delay;
                 settleCur = 0;
@@ -965,6 +982,25 @@ public final class BenchProbeAgent {
                 makeAccessible(fOpts);
             }
             return fOpts != null ? fOpts.get(mc) : null;
+        }
+        /** Minecraft 26.4+: hides HUD (and first-person hand) via mc.gui.hud.isHidden() / toggle(). */
+        private static boolean tryHideHud26(Object mc) {
+            try {
+                if (fGui == null) { fGui = findF(mc.getClass(), "gui"); makeAccessible(fGui); }
+                Object gui = fGui != null ? fGui.get(mc) : null;
+                if (gui == null) return false;
+                Field fHud = findF(gui.getClass(), "hud");
+                makeAccessible(fHud);
+                Object hud = fHud != null ? fHud.get(gui) : null;
+                if (hud == null) return false;
+                Method mIs = optMethod(hud.getClass(), "isHidden");
+                Method mTog = optMethod(hud.getClass(), "toggle");
+                if (mIs == null || mTog == null) return false;
+                if (!Boolean.TRUE.equals(mIs.invoke(hud))) mTog.invoke(hud);
+                return Boolean.TRUE.equals(mIs.invoke(hud));
+            } catch (Throwable t) {
+                return false;
+            }
         }
         private static void applyHideHudAndHand() {
             String name = mcName;
@@ -990,6 +1026,8 @@ public final class BenchProbeAgent {
                         }
                         if (fHideGui != null) {
                             fHideGui.setBoolean(opts, true);
+                            hudHidden = true;
+                        } else if (tryHideHud26(mc)) {
                             hudHidden = true;
                         } else {
                             warnOnce(1024, "hideHud requested but hideGui field not found on " + opts.getClass().getName(), null);
@@ -1171,7 +1209,32 @@ public final class BenchProbeAgent {
                     if (mSet != null) break;
                 }
             }
-            if (mSet == null) return false;
+            if (mSet == null) {
+                // Minecraft 26.4+: ClientLevel.clockManager() holds ClientClockInstance entries.
+                Method mCm = optMethod(lc, "clockManager");
+                if (mCm != null) {
+                    Object cm = mCm.invoke(lvl);
+                    if (cm != null) {
+                        Field fClocks = findF(cm.getClass(), "clocks");
+                        makeAccessible(fClocks);
+                        Object mapObj = fClocks != null ? fClocks.get(cm) : null;
+                        if (mapObj instanceof Map && !((Map<?, ?>) mapObj).isEmpty()) {
+                            boolean any = false;
+                            for (Object inst : ((Map<?, ?>) mapObj).values()) {
+                                if (inst == null) continue;
+                                Field fTicks = findFType(inst.getClass(), long.class, "totalTicks");
+                                Field fRate = findFType(inst.getClass(), float.class, "rate");
+                                makeAccessible(fTicks);
+                                makeAccessible(fRate);
+                                if (fTicks != null) { fTicks.setLong(inst, reqTime); any = true; }
+                                if (fRate != null) fRate.setFloat(inst, 0f);
+                            }
+                            if (any) return true;
+                        }
+                    }
+                }
+                return false;
+            }
             mSet.invoke(lvl, Long.valueOf(reqTime));
             return true;
         }
