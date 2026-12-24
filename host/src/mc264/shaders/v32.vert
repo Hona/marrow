@@ -21,14 +21,17 @@ layout(set = 0, binding = 2, std140) uniform BonesUbo {
 } u2;
 
 layout(push_constant) uniform Push {
-    mat4 model; // camera-relative translation in column 3 (f64-subtracted on CPU)
-    vec4 tint;
+    mat4 model;     // camera-relative translation in column 3 (f64-subtracted on CPU)
+    vec4 tint;      // unpacked RGBA8 instance tint
+    vec4 uvRect;    // normalized [u0, v0, u1, v1] atlas sub-rectangle
+    uvec4 flagsPad; // x = effective MESH_FLAG_* bitmask (mesh upload | instance meta[2])
 } pc;
 
 layout(location = 0) out vec2 vUv;
 layout(location = 1) out vec3 vNormal;
 layout(location = 2) out vec4 vTint;
 layout(location = 3) out vec3 vWorldRel;
+layout(location = 4) flat out uint vFlags;
 
 vec3 octDecode(vec2 e) {
     vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
@@ -64,6 +67,7 @@ void main() {
     gl_Position = u0.viewProj * worldRel;
     vWorldRel = worldRel.xyz;
     vNormal = normalize(mat3(pc.model) * sn);
-    vUv = inUv;
+    vUv = mix(pc.uvRect.xy, pc.uvRect.zw, inUv);
     vTint = pc.tint;
+    vFlags = pc.flagsPad.x;
 }

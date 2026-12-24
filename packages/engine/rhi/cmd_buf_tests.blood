@@ -151,8 +151,8 @@ test "rhi cmd_buf overflow is transactional and malformed streams fail loudly" {
     }
 }
 
-test "rhi built-in handles including repeat samplers are distinct and disjoint from user namespaces" {
-    let handles: [u64; 23] = [
+test "rhi built-in handles including repeat samplers and v32 pipelines are distinct and disjoint" {
+    let handles: [u64; 25] = [
         MRHI_HANDLE_MAIN_COLOR,
         MRHI_HANDLE_MAIN_DEPTH,
         MRHI_HANDLE_FRAME_UBO,
@@ -176,6 +176,8 @@ test "rhi built-in handles including repeat samplers are distinct and disjoint f
         MRHI_HANDLE_TEX_UI_SPRITE.to_u64(),
         MRHI_HANDLE_SAMPLER_NEAREST_REPEAT,
         MRHI_HANDLE_SAMPLER_LINEAR_REPEAT,
+        MRHI_HANDLE_PIPE_V32_CUTOUT,
+        MRHI_HANDLE_PIPE_V32_TRANSLUCENT,
     ]
     let i: u64 = 0u64
     while i < handles.len() {
@@ -191,8 +193,24 @@ test "rhi built-in handles including repeat samplers are distinct and disjoint f
     assert MRHI_HANDLE_SAMPLER_LINEAR == 5u64
     assert MRHI_HANDLE_SAMPLER_NEAREST_REPEAT == 0x4000_0007u64
     assert MRHI_HANDLE_SAMPLER_LINEAR_REPEAT == 0x4000_0008u64
+    assert MRHI_HANDLE_PIPE_V32_CUTOUT == 0x4000_0009u64
+    assert MRHI_HANDLE_PIPE_V32_TRANSLUCENT == 0x4000_000Au64
+    assert !is_reserved_mrhi_handle(MRHI_HANDLE_PIPE_V32_CUTOUT)
+    assert !is_reserved_mrhi_handle(MRHI_HANDLE_PIPE_V32_TRANSLUCENT)
     let nr_ns: u64 = MRHI_HANDLE_SAMPLER_NEAREST_REPEAT & 0xF000_0000u64
     let lr_ns: u64 = MRHI_HANDLE_SAMPLER_LINEAR_REPEAT & 0xF000_0000u64
-    assert nr_ns == 0x4000_0000u64 && lr_ns == 0x4000_0000u64
+    let vc_ns: u64 = MRHI_HANDLE_PIPE_V32_CUTOUT & 0xF000_0000u64
+    let vt_ns: u64 = MRHI_HANDLE_PIPE_V32_TRANSLUCENT & 0xF000_0000u64
+    assert nr_ns == 0x4000_0000u64 && lr_ns == 0x4000_0000u64 && vc_ns == 0x4000_0000u64 && vt_ns == 0x4000_0000u64
     assert nr_ns != MRHI_NS_MESH_VBO.to_u64() && nr_ns != MRHI_NS_MESH_IBO.to_u64() && nr_ns != MRHI_NS_TEXTURE.to_u64()
+
+    assert MRHI_V32_PUSH_BYTES == 112u64
+    assert MRHI_V32_PUSH_BYTES <= MAX_PUSH_CONSTANT_BYTES
+    assert (MRHI_V32_PUSH_BYTES & 3u64) == 0u64
+    let buf: [u8; 256] = [0u8; 256]
+    let .Some(w) = CmdWriter.begin(mut buf) else { assert false; return }
+    let pc: [u8; 112] = [0x5Au8; 112]
+    assert CmdWriter.push_constants(mut w, mut buf, pc)
+    assert w.cmd_count == 1u32
+    assert w.byte_len() == MRHI_HEADER_BYTES + MRHI_RECORD_HEADER_BYTES + MRHI_V32_PUSH_BYTES
 }

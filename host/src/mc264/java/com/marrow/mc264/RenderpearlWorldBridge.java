@@ -111,6 +111,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_SAMPLER_NEAREST_REPEAT = 0x4000_0007L;
     /** Matches {@code rhi.MRHI_HANDLE_SAMPLER_LINEAR_REPEAT} (repeating linear filtering). */
     public static final long HANDLE_SAMPLER_LINEAR_REPEAT = 0x4000_0008L;
+    /** Matches {@code rhi.MRHI_HANDLE_PIPE_V32_CUTOUT}. */
+    public static final long HANDLE_PIPE_V32_CUTOUT = 0x4000_0009L;
+    /** Matches {@code rhi.MRHI_HANDLE_PIPE_V32_TRANSLUCENT}. */
+    public static final long HANDLE_PIPE_V32_TRANSLUCENT = 0x4000_000AL;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
     /** Matches {@code rhi.MRHI_FRAME_UBO_BYTES}. */
@@ -223,6 +227,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private CompiledRenderPipeline pipeVfxAlpha;
     private CompiledRenderPipeline pipeVfxAdditive;
     private CompiledRenderPipeline pipeV32Opaque;
+    private CompiledRenderPipeline pipeV32Cutout;
+    private CompiledRenderPipeline pipeV32Translucent;
     private CompiledRenderPipeline pipeDecalAlpha;
     private CompiledRenderPipeline pipeUi48;
     private CompiledRenderPipeline pipeLookGrade;
@@ -363,14 +369,21 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         return true;
     }
 
+    private static boolean isBuiltinV32Pipeline(long handle) {
+        return handle == HANDLE_PIPE_V32_CUTOUT || handle == HANDLE_PIPE_V32_TRANSLUCENT;
+    }
+
     public void registerPipeline(long handle, CompiledRenderPipeline pipeline) {
         requireUserHandle(handle);
+        if (isBuiltinV32Pipeline(handle)) {
+            throw new IllegalArgumentException("Handle is a built-in MRHI pipeline: " + handle);
+        }
         CompiledRenderPipeline prev = pipelines.put(handle, Objects.requireNonNull(pipeline, "pipeline"));
         if (prev != null && prev != pipeline) prev.close();
     }
 
     public boolean destroyPipeline(long handle) {
-        if (Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0) return false;
+        if (Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0 || isBuiltinV32Pipeline(handle)) return false;
         CompiledRenderPipeline prev = pipelines.remove(handle);
         if (prev == null) return false;
         prev.close();
@@ -1047,6 +1060,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (pipeVfxAlpha != null) { pipeVfxAlpha.close(); pipeVfxAlpha = null; }
         if (pipeVfxAdditive != null) { pipeVfxAdditive.close(); pipeVfxAdditive = null; }
         if (pipeV32Opaque != null) { pipeV32Opaque.close(); pipeV32Opaque = null; }
+        if (pipeV32Cutout != null) { pipeV32Cutout.close(); pipeV32Cutout = null; }
+        if (pipeV32Translucent != null) { pipeV32Translucent.close(); pipeV32Translucent = null; }
         if (pipeDecalAlpha != null) { pipeDecalAlpha.close(); pipeDecalAlpha = null; }
         if (pipeUi48 != null) { pipeUi48.close(); pipeUi48 = null; }
         if (pipeLookGrade != null) { pipeLookGrade.close(); pipeLookGrade = null; }
@@ -1176,6 +1191,18 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                         pipeV32Opaque = RenderpearlBuiltinPipelines.compileV32Opaque(activeDevice, mainLayout());
                     }
                     return pipeV32Opaque;
+                }
+                if (handle == HANDLE_PIPE_V32_CUTOUT) {
+                    if (pipeV32Cutout == null) {
+                        pipeV32Cutout = RenderpearlBuiltinPipelines.compileV32Cutout(activeDevice, mainLayout());
+                    }
+                    return pipeV32Cutout;
+                }
+                if (handle == HANDLE_PIPE_V32_TRANSLUCENT) {
+                    if (pipeV32Translucent == null) {
+                        pipeV32Translucent = RenderpearlBuiltinPipelines.compileV32Translucent(activeDevice, mainLayout());
+                    }
+                    return pipeV32Translucent;
                 }
                 if (handle == HANDLE_PIPE_UI48) {
                     if (pipeUi48 == null) {

@@ -1415,6 +1415,94 @@ public final class Mc264HooksTest {
         check(closedFields.equals(samplerFields), "close() closes all 4 built-in samplers: " + closedFields);
         check(clearedFields.equals(samplerFields), "close() clears all 4 built-in sampler fields: " + clearedFields);
         check(regGuarded && destroyGuarded, "registerSampler and destroySampler guard built-in repeat samplers");
+
+        check(Long.valueOf(0x4000_0009L).equals(handles.get("HANDLE_PIPE_V32_CUTOUT")),
+            "HANDLE_PIPE_V32_CUTOUT == 0x4000_0009");
+        check(Long.valueOf(0x4000_000AL).equals(handles.get("HANDLE_PIPE_V32_TRANSLUCENT")),
+            "HANDLE_PIPE_V32_TRANSLUCENT == 0x4000_000A");
+
+        Path builtinClass = bridgeClass.resolveSibling("RenderpearlBuiltinPipelines.class");
+        check(Files.isRegularFile(builtinClass), "RenderpearlBuiltinPipelines.class compiled alongside bridge");
+        ClassModel pm = ClassFile.of().parse(Files.readAllBytes(builtinClass));
+        Integer v32PushBytes = null;
+        for (FieldModel fm : pm.fields()) {
+            if ("V32_PUSH_BYTES".equals(fm.fieldName().stringValue())) {
+                ConstantValueAttribute cv = fm.findAttribute(Attributes.constantValue()).orElse(null);
+                if (cv != null && cv.constant().constantValue() instanceof Integer iv) {
+                    v32PushBytes = iv;
+                }
+            }
+        }
+        check(Integer.valueOf(112).equals(v32PushBytes), "V32_PUSH_BYTES == 112 (got " + v32PushBytes + ")");
+
+        Set<String> v32PipeFields = Set.of("pipeV32Opaque", "pipeV32Cutout", "pipeV32Translucent");
+        Map<Long, String> v32Dispatched = new HashMap<>();
+        Set<String> v32Closed = new java.util.HashSet<>();
+        Set<String> v32Cleared = new java.util.HashSet<>();
+        boolean pipeRegGuarded = false;
+        boolean pipeDestroyGuarded = false;
+        for (java.lang.classfile.MethodModel mm : bm.methods()) {
+            if (mm.code().isEmpty()) {
+                continue;
+            }
+            String mname = mm.methodName().stringValue();
+            if ("pipeline".equals(mname)) {
+                Long lastConst = null;
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.ConstantInstruction ci
+                        && ci.constantValue() instanceof Long lv) {
+                        lastConst = lv;
+                    } else if (ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                        && fi.opcode() == java.lang.classfile.Opcode.GETFIELD
+                        && owner.equals(fi.owner().asInternalName())
+                        && v32PipeFields.contains(fi.name().stringValue())
+                        && lastConst != null) {
+                        v32Dispatched.putIfAbsent(lastConst, fi.name().stringValue());
+                        lastConst = null;
+                    }
+                }
+            } else if ("closeBuiltinPipelines".equals(mname)) {
+                String lastField = null;
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                        && owner.equals(fi.owner().asInternalName())
+                        && v32PipeFields.contains(fi.name().stringValue())) {
+                        if (fi.opcode() == java.lang.classfile.Opcode.GETFIELD) {
+                            lastField = fi.name().stringValue();
+                        } else if (fi.opcode() == java.lang.classfile.Opcode.PUTFIELD) {
+                            v32Cleared.add(fi.name().stringValue());
+                            lastField = null;
+                        }
+                    } else if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                        && "close".equals(ii.name().stringValue())
+                        && "com/mojang/renderpearl/api/pipeline/CompiledRenderPipeline".equals(ii.owner().asInternalName())
+                        && lastField != null) {
+                        v32Closed.add(lastField);
+                        lastField = null;
+                    }
+                }
+            } else if ("registerPipeline".equals(mname) || "destroyPipeline".equals(mname)) {
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                        && owner.equals(ii.owner().asInternalName())
+                        && "isBuiltinV32Pipeline".equals(ii.name().stringValue())) {
+                        if ("registerPipeline".equals(mname)) {
+                            pipeRegGuarded = true;
+                        } else {
+                            pipeDestroyGuarded = true;
+                        }
+                    }
+                }
+            }
+        }
+        check("pipeV32Opaque".equals(v32Dispatched.get(8L)), "pipeline(8) -> pipeV32Opaque");
+        check("pipeV32Cutout".equals(v32Dispatched.get(0x4000_0009L)),
+            "pipeline(0x4000_0009) -> pipeV32Cutout");
+        check("pipeV32Translucent".equals(v32Dispatched.get(0x4000_000AL)),
+            "pipeline(0x4000_000A) -> pipeV32Translucent");
+        check(v32Closed.equals(v32PipeFields), "closeBuiltinPipelines() closes all 3 V32 pipelines: " + v32Closed);
+        check(v32Cleared.equals(v32PipeFields), "closeBuiltinPipelines() clears all 3 V32 pipelines: " + v32Cleared);
+        check(pipeRegGuarded && pipeDestroyGuarded, "registerPipeline and destroyPipeline guard built-in V32 pipelines");
     }
 
     private static void testMc264AdapterRegistrationContract(Path adapterClass, ClassModel am) throws Exception {

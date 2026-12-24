@@ -207,6 +207,14 @@ priv fn rt_clear_bridge_gpu_v2_queues(mut b: HostBridge) {
     b.pending_tex_uploads.clear()
     b.pending_mesh_tex_binds.clear()
     b.pending_tex_deletes.clear()
+    b.mrhi_mesh_indices.clear()
+    b.mrhi_mesh_flags.clear()
+    b.mrhi_ready_textures.clear()
+    b.mrhi_uploads.clear()
+    b.mrhi_ui_kit_sent = false
+    b.mrhi_ui_font_sent = false
+    b.mrhi_ui_font_is_unicode = false
+    b.mrhi_ui_sprite_created = false
     b.pending_terrain_regions.clear()
     b.pending_terrain_host_pass_mask = 0u8
     b.last_terrain_host_pass = 0xFFu8

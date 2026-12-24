@@ -89,6 +89,12 @@ pub const MRHI_HANDLE_TEX_UI_SPRITE: u32 = 0x4000_0006u32
 pub const MRHI_HANDLE_SAMPLER_NEAREST_REPEAT: u64 = 0x4000_0007u64
 /// Built-in `MRHI` sampler handle for repeating linear filtering (`TEX_FLAG_LINEAR | TEX_FLAG_REPEAT`).
 pub const MRHI_HANDLE_SAMPLER_LINEAR_REPEAT: u64 = 0x4000_0008u64
+/// Built-in `MRHI` pipeline handle for 32 B `Vertex32` alpha-cutout skinned/lit meshes (`albedo.a < 0.1` discard).
+pub const MRHI_HANDLE_PIPE_V32_CUTOUT: u64 = 0x4000_0009u64
+/// Built-in `MRHI` pipeline handle for 32 B `Vertex32` alpha-blended translucent skinned/lit meshes (depth write off).
+pub const MRHI_HANDLE_PIPE_V32_TRANSLUCENT: u64 = 0x4000_000Au64
+/// Push-constant byte size for the built-in `Vertex32` pipelines (`mat4 model + vec4 tint + vec4 uvRect + uvec4 flagsPad`).
+pub const MRHI_V32_PUSH_BYTES: u64 = 112u64
 /// Push-constant byte size for `MRHI_HANDLE_PIPE_LOOK_GRADE` (two `vec4`s, 8 Look parameters).
 pub const MRHI_LOOK_GRADE_PUSH_BYTES: u64 = 32u64
 /// Disjoint user-handle namespace prefix for uploaded `Vertex32` mesh vertex buffers (`prefix | mesh_id`).
