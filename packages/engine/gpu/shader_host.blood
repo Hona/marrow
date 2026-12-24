@@ -219,6 +219,8 @@ pub struct ShaderHostState {
     pub ubo_buf: [u8; 1792]
     /// `true` when persistent settings have changed since the last config flush.
     pub dirty_config: bool
+    /// The saved Look behind one the host set for this start only, or `.None`.
+    pub start_pack: Option<StartPack>
     /// `true` when the host reports `wire.HOST_FLAG_SPLASH_DONE` (splash overlay dismissed).
     pub splash_done: bool
     /// Installed native Bloodstream Looks loaded from `<MARROW_HOME>/shaders/looks/*.json`.
@@ -434,6 +436,7 @@ pub fn ShaderHostState.new() -> ShaderHostState {
         prev_vp_pack: 0u32,
         ubo_buf: [0u8; 1792],
         dirty_config: false,
+        start_pack: .None,
         splash_done: false,
         custom_looks: Vec.new<CustomLook>(),
         active_look: .None,

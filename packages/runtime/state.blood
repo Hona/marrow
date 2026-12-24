@@ -8004,6 +8004,7 @@ pub fn load_bcfg(game_dir: str, mut sh: gpu.ShaderHostState) -> Option<bool> nee
 }
 
 /// Atomically writes `sh` to `<game_dir>/config/marrow.bcfg` and clears `dirty_config`.
+/// A Look the host set for this start only is not written.
 pub fn save_bcfg(game_dir: str, mut sh: gpu.ShaderHostState) needs { std.sys.Fs } {
     if game_dir.len() == 0u64 {
         sh.dirty_config = false
@@ -8016,7 +8017,7 @@ pub fn save_bcfg(game_dir: str, mut sh: gpu.ShaderHostState) needs { std.sys.Fs 
     } catch {
         std.sys.IoError { .. } => false,
     }
-    let encoded: str = gpu.encode_config(sh)
+    let encoded: str = gpu.encode_config_to_save(mut sh)
     let raw: [u8] = encoded
     let _ok: bool = try {
         std.sys.Fs.write_atomic(bcfg_path(game_dir), raw)?

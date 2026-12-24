@@ -29,6 +29,11 @@ priv fn cpt_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn cpt_write(path: str, txt: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: [u8] = txt
+    std.sys.Fs.write_atomic(path, raw)?
+}
+
 priv fn cpt_set_active(bh: u64, mod_id: str, slot: u32) {
     let b: HostBridge = rt_slot_take<HostBridge>(bh)
     b.active_mod_id = mod_id.clone()
@@ -426,6 +431,82 @@ test "mod_cfg_runtime_lifecycle_shutdown_reinit_and_host_overrides" {
             assert marrow.Save.cfg_get("size", "none") == "large"
             assert marrow.Save.cfg_get("extra", "none") == "yes"
         }
+    }
+}
+
+/// Starts and stops the runtime once, with `bloodstream.pack` set by the host when `start` is not empty.
+/// When `pick` is not empty, that Look is picked while it runs, and `knob` changes another setting.
+/// Returns the pack that was drawn and the text of `marrow.bcfg` afterwards.
+priv fn cpt_look_launch(dir: str, f_addr: u64, start: str, pick: str, knob: bool) -> (u32, str) needs {
+    sys.SysC,
+    RtC,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+} {
+    assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+    if !start.is_empty() {
+        assert test_set_cfg(0u64, "bloodstream.pack", start) == 0i32
+    }
+    assert rt_init(f_addr, 0u64) == 0i32
+    if !pick.is_empty() {
+        assert test_set_cfg(0u64, "bloodstream.pack", pick) == 0i32
+    }
+    let core_h: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let core: RuntimeCore = rt_slot_take<RuntimeCore>(core_h)
+    let drawn: u32 = core.shader_host.active_pack
+    if knob {
+        assert gpu.set_knob(mut core.shader_host, "exposure", 1.25f32)
+    }
+    rt_slot_put<RuntimeCore>(core_h, move core)
+    rt_shutdown()
+    let bh: u64 = bridge_handle()
+    let b: HostBridge = rt_slot_take<HostBridge>(bh)
+    let _r: Option<str> = b.config.remove("bloodstream.pack")
+    rt_slot_put<HostBridge>(bh, move b)
+    let txt: str = try {
+        std.sys.Fs.read_text(bcfg_path(dir))?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    (drawn, move txt)
+}
+
+test "a_look_set_at_start_is_not_saved" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("rt-look-start")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(path_join(dir, "config"))?
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+        rt_shutdown()
+
+        // Nothing saved: a Look for one start leaves nothing behind.
+        let (d1, t1): (u32, str) = cpt_look_launch(dir, f_addr, "solstice", "", false)
+        assert d1 == 31u32
+        assert !t1.contains("active_pack=31")
+
+        // Saved Look: "off" for one start keeps it, also when another setting is saved meanwhile.
+        cpt_write(bcfg_path(dir), "active_pack=31\nsource_kind=builtin_ldr_preset\n")?
+        let (d2, t2): (u32, str) = cpt_look_launch(dir, f_addr, "off", "", true)
+        assert d2 == 0u32
+        assert t2.contains("active_pack=31") && t2.contains("exposure_mul=1.2500")
+        let (d3, _t3): (u32, str) = cpt_look_launch(dir, f_addr, "", "", false)
+        assert d3 == 31u32
+
+        // A saved shader pack is kept as well.
+        cpt_write(bcfg_path(dir), "active_pack=0\nsource_kind=external_zip_pack\nzip_pack_id=my_pack\n")?
+        let (_d4, t4): (u32, str) = cpt_look_launch(dir, f_addr, "solstice", "", true)
+        assert t4.contains("zip_pack_id=my_pack") && t4.contains("active_pack=0")
+
+        // What the player picks later is saved.
+        let (d5, t5): (u32, str) = cpt_look_launch(dir, f_addr, "solstice", "3", false)
+        assert d5 == 3u32
+        assert t5.contains("active_pack=3\n") && !t5.contains("my_pack")
     }
 }
 

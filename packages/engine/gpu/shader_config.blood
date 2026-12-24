@@ -309,6 +309,51 @@ pub fn encode_config_parts(
     std.text.from_utf8_lossy(b.view_of())
 }
 
+/// A Look the host set for one start, with the choice in the config file that it stands in for.
+pub struct StartPack {
+    /// Pack index the host set.
+    pub pack: u32
+    /// Pack index in the config file.
+    pub saved_pack: u32
+    /// Id of the `.zip` shaderpack in the config file, or empty.
+    pub saved_zip_id: str
+}
+
+/// Selects built-in pack `idx` for this start only. The choice loaded from the config file stays saved
+/// until another one is picked. Call it after `decode_config` and before the `.zip` packs are scanned.
+pub fn select_pack_for_start(mut st: ShaderHostState, idx: u32) {
+    let was_dirty: bool = st.dirty_config
+    let saved_pack: u32 = st.committed_pack
+    let saved_zip_id: str = st.pending_zip_pack_id.clone()
+    select_pack_logical(mut st, idx, true, true)
+    st.start_pack = .Some(StartPack { pack: st.committed_pack, saved_pack, saved_zip_id: move saved_zip_id })
+    st.dirty_config = was_dirty
+}
+
+/// Encodes `st` for the config file like `encode_config`, but keeps the saved choice while a Look
+/// from `select_pack_for_start` is still the selected one. Once another is picked, that one is saved.
+pub fn encode_config_to_save(mut st: ShaderHostState) -> str {
+    if st.start_pack is .Some(sp) {
+        if st.committed_pack == sp.pack
+            && st.committed_zip_pack.is_none()
+            && st.committed_look.is_none()
+            && st.pending_zip_pack_id.is_empty()
+        {
+            return encode_config_parts(
+                st,
+                sp.saved_pack,
+                .None,
+                sp.saved_zip_id,
+                st.zip_packs.view_of(),
+                st.exposure_mul,
+                st.pass_rt.gbuffers_enabled,
+            )
+        }
+    }
+    st.start_pack = .None
+    encode_config(st)
+}
+
 /// Encodes `st`'s persistent settings into canonical `bloodstream.bcfg` / `marrow.bcfg` `key=value` text.
 /// Writes `st.committed_pack` and `committed_source_kind(st)` so uncommitted hover previews are not saved.
 pub fn encode_config(st: ShaderHostState) -> str {

@@ -8275,6 +8275,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     }
 
     core_sl56[0u64].shader_host.splash_done = (core_sl56[0u64].host_flags & wire.HOST_FLAG_SPLASH_DONE) != 0u32
+    core_sl56[0u64].shader_host.start_pack = .None
     let init_bcfg_dir: str = core_sl56[0u64].game_dir.clone()
     if load_bcfg(init_bcfg_dir, mut core_sl56[0u64].shader_host) is .Some(bcfg_en) {
         core_sl56[0u64].shader_host_enabled = bcfg_en
@@ -8285,6 +8286,10 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         let p: i32 = core_sl56[0u64].init_pack
         core_sl56[0u64].init_pack = -1i32
         let ks: Vec<(str, f32)> = std.mem.replace<Vec<(str, f32)>>(mut core_sl56[0u64].init_knobs, Vec.new<(str, f32)>())
+        if p >= 0i32 && p.to_u32() < gpu.BS_LOOK_PACK_ID_BASE {
+            gpu.select_pack_for_start(mut core_sl56[0u64].shader_host, p.to_u32())
+            p = -1i32
+        }
         apply_pack_and_knobs(mut core_sl56[0u64], p, true, ks)
     }
 
