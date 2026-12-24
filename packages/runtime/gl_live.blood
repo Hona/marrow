@@ -1251,6 +1251,10 @@ priv struct RtGlAux {
     pub msfu_apply_count: u64
     /// Total number of identical `shader.msfu_hex` packets skipped via `xxh64` deduplication.
     pub msfu_skip_count: u64
+    /// Optional zero-copy off-heap `shader.msfu_region` base address (`u64 seq` + `992 B` MSFU).
+    pub msfu_region_addr: u64
+    /// Last consumed sequence number from `msfu_region_addr`.
+    pub msfu_region_seq: u64
     /// Cached `mc_screen_open` and `hud_hidden` state pushed to `agent.set_extra_state_json`
     /// (`0` = unset; low 2 bits `1` = closed, `2` = open; bits 2..3 `0` = unset, `1` = false, `2` = true).
     pub cached_mc_screen_open: u8
@@ -1371,6 +1375,8 @@ priv fn RtGlAux.new() -> RtGlAux {
         msfu_hex_xxh64: 0u64,
         msfu_apply_count: 0u64,
         msfu_skip_count: 0u64,
+        msfu_region_addr: 0u64,
+        msfu_region_seq: 0u64,
         cached_mc_screen_open: 0u8,
         icon_migrate_blocked: false,
         icon_migrate_blocked_slots: 0u64,
@@ -1616,6 +1622,8 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.msfu_hex_xxh64 = 0u64
     aux.msfu_apply_count = 0u64
     aux.msfu_skip_count = 0u64
+    aux.msfu_region_addr = 0u64
+    aux.msfu_region_seq = 0u64
     aux.cached_mc_screen_open = 0u8
     aux.icon_migrate_blocked = false
     aux.icon_migrate_blocked_slots = 0u64
@@ -5575,6 +5583,53 @@ priv fn rt_gl_aux_apply_msfu_hex_decoded(hex: [u8], mut out_raw: [u8]) -> i32 ne
     aux.msfu_hex_xxh64 = digest
     aux.msfu_apply_count = std.u64.saturating_add(aux.msfu_apply_count, 1u64)
     1i32
+}
+
+priv const RT_MSFU_REGION_HEADER_BYTES: u64 = 8u64
+priv const RT_MSFU_REGION_BYTES: u64 = 1000u64
+
+priv fn rt_gl_aux_set_msfu_region(addr: u64) needs { RtC } {
+    if addr == 0u64 && RtC.mrt_slot_get(SLOT_GL_AUX) == 0u64 {
+        return
+    }
+    let h: u64 = rt_gl_aux_ensure_slot()
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    aux.msfu_region_addr = addr
+    aux.msfu_region_seq = 0u64
+    std.hot.box_put<RtGlAux>(h, move aux)
+}
+
+/// Polls the registered off-heap `shader.msfu_region` (`u64 seq` at offset 0, `992 B` MSFU at
+/// offset 8). Copies and applies into `sh` only when `seq` advances. Zero heap allocations.
+priv fn rt_poll_msfu_region(mut sh: gpu.ShaderHostState) needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return
+    }
+    let aux_r: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    let addr: u64 = aux_r.msfu_region_addr
+    let last_seq: u64 = aux_r.msfu_region_seq
+    std.hot.box_put<RtGlAux>(h, move aux_r)
+    if addr == 0u64 {
+        return
+    }
+    let seq_buf: [u8; 8] = [0u8; 8]
+    sys.SysC.msys_mem_copy(addr, mut seq_buf)
+    let seq: u64 = wire.get_u64_le(seq_buf, 0u64)
+    if seq == 0u64 || seq == last_seq {
+        return
+    }
+    let raw: [u8; 992] = [0u8; 992]
+    sys.SysC.msys_mem_copy(addr + RT_MSFU_REGION_HEADER_BYTES, mut raw)
+    let .Some(parsed) = gpu.parse_msfu_uniforms(raw) else {
+        return
+    }
+    let aux_w: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    aux_w.pending_msfu = .Some(parsed)
+    aux_w.msfu_region_seq = seq
+    aux_w.msfu_apply_count = std.u64.saturating_add(aux_w.msfu_apply_count, 1u64)
+    std.hot.box_put<RtGlAux>(h, move aux_w)
+    let _ok: bool = gpu.bs_apply_msfu_bytes(mut sh, raw)
 }
 
 priv fn rt_gl_aux_reset_mc_screen_open_cache() needs { RtC } {

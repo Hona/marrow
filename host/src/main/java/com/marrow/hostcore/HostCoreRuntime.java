@@ -489,23 +489,12 @@ public final class HostCoreRuntime {
     private boolean hasShaderStageFbos;
     static final long QUERY_SHADER_SHADOW_CFG = 18L;
     static final int SHADER_SHADOW_CFG_BYTES = 12;
-    private static final float FIXED_SHADER_FRAME_TIME_SEC = parseFixedShaderFrameTimeSec();
-
-    private static float parseFixedShaderFrameTimeSec() {
-        String raw = System.getProperty("marrow.shader.fixedFrameTimeSec");
-        if (raw == null || raw.trim().isEmpty()) {
-            return -1.0f;
-        }
-        try {
-            double v = Double.parseDouble(raw.trim());
-            if (Double.isFinite(v) && v >= 0.0d) {
-                double wrapped = v - Math.floor(v / 3600.0d) * 3600.0d;
-                return (float) wrapped;
-            }
-        } catch (NumberFormatException ignored) {
-        }
-        return -1.0f;
-    }
+    static final String CFG_SHADER_MSFU_REGION = "shader.msfu_region";
+    static final int MSFU_REGION_HEADER_BYTES = 8;
+    static final int MSFU_REGION_BYTES = MSFU_REGION_HEADER_BYTES + NativeShaderBridge.MSFU_BYTES;
+    private OffHeapRegion shaderMsfuRegion;
+    private boolean shaderMsfuRegionPublished;
+    private long shaderMsfuRegionSeq;
     private final byte[] shaderPackMetaBytesScratch = new byte[HostAbi.SHADER_PACK_META_BYTES];
     private final byte[] shaderShadowCfgBytesScratch = new byte[SHADER_SHADOW_CFG_BYTES];
     private long lastShaderPackMetaApplyCount = Long.MIN_VALUE;
@@ -544,7 +533,6 @@ public final class HostCoreRuntime {
      * Lock order: {@code eventContextLock} / {@code this} -> {@code chunkIngestConsumerLock} -> {@code chunkIngestLock}.
      */
     private final Object chunkIngestConsumerLock = new Object();
-    private final Object serverCmdDrainLock = new Object();
     private final Object chunkIngestLock = new Object();
     private volatile OffHeapRegion chunkIngestRing;
     private volatile boolean pendingWorldLoadChunkIngest;
@@ -1817,7 +1805,66 @@ public final class HostCoreRuntime {
                 applyOldLightingStateFlag(oldLightingDisabled);
             }
         });
+        bridge.setMsfuSink(new NativeShaderBridge.MsfuSink() {
+            @Override
+            public boolean writeMsfu(byte[] bytes, int offset, int length, ByteBuffer directView, long offHeapAddr) {
+                return writeShaderMsfuRegion(bytes, offset, length);
+            }
+        });
         return bridge;
+    }
+
+    private synchronized boolean writeShaderMsfuRegion(byte[] bytes, int offset, int length) {
+        if (shutdownDone || !backend.isBound() || bytes == null || length != NativeShaderBridge.MSFU_BYTES) {
+            return false;
+        }
+        OffHeapRegion reg = this.shaderMsfuRegion;
+        if (reg == null) {
+            reg = backend.allocAligned(MSFU_REGION_BYTES, HostAbi.ALIGNMENT);
+            if (reg == null || reg.address() == 0L || reg.byteSize() < MSFU_REGION_BYTES) {
+                return false;
+            }
+            reg.fillZero(0L, MSFU_REGION_BYTES);
+            this.shaderMsfuRegion = reg;
+            this.shaderMsfuRegionPublished = false;
+            this.shaderMsfuRegionSeq = 0L;
+        }
+        if (!this.shaderMsfuRegionPublished) {
+            int rc = backend.setConfig(0L, CFG_SHADER_MSFU_REGION,
+                Long.toUnsignedString(reg.address()) + ":" + MSFU_REGION_BYTES);
+            if (rc < 0) {
+                return false;
+            }
+            this.shaderMsfuRegionPublished = true;
+        }
+        reg.putBytes(MSFU_REGION_HEADER_BYTES, bytes, offset, length);
+        long nextSeq = this.shaderMsfuRegionSeq + 1L;
+        if (nextSeq == 0L) {
+            nextSeq = 1L;
+        }
+        this.shaderMsfuRegionSeq = nextSeq;
+        reg.storeLongRelease(0L, nextSeq);
+        return true;
+    }
+
+    private void clearShaderMsfuRegionOnShutdown() {
+        if (this.shaderMsfuRegionPublished && backend != null && backend.isBound()) {
+            try {
+                backend.setConfig(0L, CFG_SHADER_MSFU_REGION, "");
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diagRing.warn("SHADER_MSFU_REGION_CLEAR_FAIL", "Failed clearing shader.msfu_region: " + t);
+            }
+        }
+        this.shaderMsfuRegionPublished = false;
+        this.shaderMsfuRegionSeq = 0L;
+        this.shaderMsfuRegion = null;
+    }
+
+    OffHeapRegion shaderMsfuRegionForTest() {
+        return this.shaderMsfuRegion;
     }
 
     private void applyOldLightingStateFlag(boolean disable) {
@@ -3739,9 +3786,6 @@ public final class HostCoreRuntime {
             dispatchClientHookWithDimension(HostAbi.HOOK_NET_S2C);
         }
         drainClientCommands();
-        if (!dedicatedServer) {
-            drainServerCommands();
-        }
         drainSoundQueueIfPlayerAttached(mc);
         return out;
     }
@@ -4640,6 +4684,7 @@ public final class HostCoreRuntime {
         clearComponentDeltaRingOnShutdown();
         clearPortMirrorRingOnShutdown();
         clearShaderBlockStatesRegionOnShutdown();
+        clearShaderMsfuRegionOnShutdown();
         synchronized (chunkIngestConsumerLock) {
             synchronized (chunkIngestLock) {
                 this.pendingWorldLoadChunkIngest = false;
@@ -5091,14 +5136,8 @@ public final class HostCoreRuntime {
         return true;
     }
 
-    /** Drains pending commands from {@code rings.serverCmd} (serialized via {@code serverCmdDrainLock}). */
+    /** Drains pending commands from {@code rings.serverCmd} (server thread only). */
     public int drainServerCommands() {
-        synchronized (serverCmdDrainLock) {
-            return drainServerCommandsLocked();
-        }
-    }
-
-    private int drainServerCommandsLocked() {
         int processed = 0;
         boolean rootDrain = (serverCmdDrainDepth == 0);
         serverCmdDrainDepth++;
@@ -6282,9 +6321,6 @@ public final class HostCoreRuntime {
                 } else {
                     gbufferBridge.beginFrame();
                 }
-                if (FIXED_SHADER_FRAME_TIME_SEC >= 0.0f) {
-                    gbufferBridge.getUniforms().frameTimeCounter = FIXED_SHADER_FRAME_TIME_SEC;
-                }
             } finally {
                 syncGbufferInterceptActive();
             }
@@ -6856,9 +6892,7 @@ public final class HostCoreRuntime {
             }
             long vns = frame.getLong(HostAbi.HF_VIRTUAL_TIME_NS);
             long tns = vns > 0L ? vns : ((dtSec <= 0.0f && u.frameTimeCounter == 0.0f) ? frame.getLong(HostAbi.HF_WALL_TIME_NS) : 0L);
-            if (FIXED_SHADER_FRAME_TIME_SEC >= 0.0f) {
-                u.frameTimeCounter = FIXED_SHADER_FRAME_TIME_SEC;
-            } else if (tns > 0L) {
+            if (tns > 0L) {
                 double secs = (double) tns * 1.0e-9d;
                 double wrapped = secs - Math.floor(secs / 3600.0d) * 3600.0d;
                 u.frameTimeCounter = (float) wrapped;

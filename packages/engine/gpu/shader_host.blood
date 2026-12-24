@@ -2355,24 +2355,26 @@ priv fn bs_decode_msfu_hex(hex: str, mut out: [u8; 992]) -> bool {
     true
 }
 
-/// Decodes and validates a hex-encoded `992`-byte `MSFU` v1 shader-frame uniform packet
-/// (`1,984` hexadecimal ASCII characters), stages it onto `st.pass_rt` via
-/// `pr_apply_msfu_bytes`, and retains the decoded bytes on `st` so `legacy_on_world_post`
-/// replays them if `pass_rt` initializes or resizes before execution. Returns `false`
-/// without mutating any previously stored packet or `st.pass_rt` when `hex` has the
-/// wrong length, contains a non-hex byte, or fails `gpu.parse_msfu_uniforms`
-/// header/payload validation. Performs zero heap allocations.
+/// Validates a raw `992`-byte `MSFU` v1 shader-frame uniform packet, stages it onto
+/// `st.pass_rt` via `pr_apply_msfu_bytes`, and retains the bytes on `st` for replay across
+/// init or resize. Returns `false` without mutating state when validation fails.
+/// Performs zero heap allocations.
+pub fn bs_apply_msfu_bytes(mut st: ShaderHostState, raw: [u8; 992]) -> bool {
+    if !pr_apply_msfu_bytes(mut st.pass_rt, raw) {
+        return false
+    }
+    st.pending_msfu_bytes = raw
+    st.has_pending_msfu = true
+    true
+}
+
+/// Decodes and validates a hex-encoded `992`-byte `MSFU` v1 packet and delegates to `bs_apply_msfu_bytes`.
 pub fn bs_apply_msfu_config_hex(mut st: ShaderHostState, hex: str) -> bool {
     let decoded: [u8; 992] = [0u8; 992]
     if !bs_decode_msfu_hex(hex, mut decoded) {
         return false
     }
-    if !pr_apply_msfu_bytes(mut st.pass_rt, decoded) {
-        return false
-    }
-    st.pending_msfu_bytes = decoded
-    st.has_pending_msfu = true
-    true
+    bs_apply_msfu_bytes(mut st, decoded)
 }
 
 /// Decodes and validates a hex-encoded `992`-byte `MSFU` v1 packet, stages it via

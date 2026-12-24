@@ -336,8 +336,8 @@ test "VesselTerrainPipeline lifecycle handles unready GL, partial alloc failures
 
         // Init MDI (GLSL 430) succeeds.
         assert p.init(true)
-        assert p.initialized && p.use_mdi && p.shader_program != 0u32 && p.shared_ebo.buf != 0u32 && p.indirect_buf != 0u32
-        assert gl_api.mock_gl_live_count(s) == 3u64
+        assert p.initialized && p.use_mdi && p.shader_program != 0u32 && p.solid_shader_program != 0u32 && p.shared_ebo.buf != 0u32 && p.indirect_buf != 0u32
+        assert gl_api.mock_gl_live_count(s) == 4u64
 
         // Empty world (active_sections == 0) returns immediately with 0 GL calls.
         vtp_t_clear_log(s)
@@ -346,8 +346,8 @@ test "VesselTerrainPipeline lifecycle handles unready GL, partial alloc failures
 
         // Re-init in GLSL 410 macOS BaseVertex mode retires indirect_buf cleanly.
         assert p.init(false)
-        assert p.initialized && !p.use_mdi && p.indirect_buf == 0u32 && p.shader_program != 0u32 && p.shared_ebo.buf != 0u32
-        assert gl_api.mock_gl_live_count(s) == 2u64
+        assert p.initialized && !p.use_mdi && p.indirect_buf == 0u32 && p.shader_program != 0u32 && p.solid_shader_program != 0u32 && p.shared_ebo.buf != 0u32
+        assert gl_api.mock_gl_live_count(s) == 3u64
 
         // Idempotent double destroy.
         p.destroy()
@@ -588,7 +588,7 @@ test "VesselTerrainPipeline 64-section world end-to-end: mc21 ingest, MDI draw, 
         assert pipe.stats.vram_used_bytes == 0u64
         assert pipe.stats.vram_cap_bytes == 0u64
         assert vtp_t_live_vaos(s) == 0u64
-        assert gl_api.mock_gl_live_count(s) == 3u64
+        assert gl_api.mock_gl_live_count(s) == 4u64
 
         // destroy frees remaining shader program, SharedQuadEbo, and indirect buffer (0 leaked handles).
         pipe.destroy()
@@ -795,6 +795,8 @@ test "VesselTerrainPipeline handles RegionArena growth, compaction ArenaCopyOps,
     let su2 = gl_api.mock_gl_new()
     gl_api.mock_gl_set_uniform_loc(su2, 1u32, "u_RegionCameraRel", 7i32)
     gl_api.mock_gl_set_uniform_loc(su2, 1u32, "u_RegionOrigin", 8i32)
+    gl_api.mock_gl_set_uniform_loc(su2, 4u32, "u_RegionCameraRel", 7i32)
+    gl_api.mock_gl_set_uniform_loc(su2, 4u32, "u_RegionOrigin", 8i32)
     provide { gl_api.MockGlDispatch(su2) } {
         let p2: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
         assert p2.init(true) && p2.shader_program == 1u32

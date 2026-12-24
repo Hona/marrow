@@ -274,6 +274,10 @@ public final class BenchProbeAgent {
         public static int count;
         private static final long MAX_WORLD_TIME = 4_294_967_295L;
         private static final long MAX_SETTLE_MS = 600_000L;
+        private static final long MAX_DURATION_MS = 600_000L;
+        private static final int DURATION_SAMPLE_CAP = 200_000;
+        private static final long CHUNK_QUIET_NS = 1_500_000_000L;
+        private static final long CHUNK_POLL_NS = 50_000_000L;
         private static final int MIN_RENDER_DIST = 2, MAX_RENDER_DIST = 64;
         private static final double MAX_CAM_XZ = 30_000_000.0, MAX_CAM_Y = 4096.0, MAX_CAM_YAW = 360.0, MAX_CAM_PITCH = 90.0;
         private static final int GL_READ_FRAMEBUFFER = 0x8CA8, GL_READ_FRAMEBUFFER_BINDING = 0x8CAA;
@@ -281,23 +285,35 @@ public final class BenchProbeAgent {
 
         private static int kind, warmLeft, warmCfg, reqW, reqH, reqRd, glW, glH, startGlW, startGlH, delay, settleNeed, settleCur, boot, mcState, mcInspectRetries, glInfoState, warnMask;
         private static long startNs, splashNs, lastWin, reqTime, rssSteady, rssPeak, heapUsed, heapTotal, commitVm, settleMsCfg, settleDelayNs, settleDeadlineNs;
-        private static double coldMs, joinMs;
+        private static long durationMsCfg, sampleDurationNs, sampleDeadlineNs, chunkWaitTimeoutNs, chunkWaitStartNs, chunkWaitDeadlineNs, chunkQuietSinceNs, chunkNextPollNs;
+        private static double coldMs, joinMs, chunkWaitMs;
         private static double[] reqCamera;
         private static volatile boolean earlyDisplaySeen;
         private static boolean splashDone, finished, quit, waitWorld, verifyPngWritten, hideHud, hideHand, hudApplied, hudHidden, handHidden, settlePending;
+        private static boolean waitChunks, chunkWaitPending, chunkHookProbed, chunksSettled;
         private static boolean overridesApplied, cameraApplied, timeApplied, rdApplied;
         private static volatile String mcName;
         private static volatile ClassLoader mcCl;
         private static volatile Thread renderThread;
         private static String outPath, verifyPngPath, verifyPngSha256, glVendor, glRenderer, glVersion;
         private static ClassLoader swapCl, glCl;
-        private static Method mInst, mSetRenderHand;
-        private static Field fLvl, fScr, fOv, fGameThread, fOpts, fHideGui, fGameRenderer, fRenderHand, fPlayer;
+        private static Method mInst, mSetRenderHand, mHasRenderedAll;
+        private static Field fLvl, fScr, fOv, fGameThread, fOpts, fHideGui, fGameRenderer, fRenderHand, fPlayer, fLevelRenderer;
 
         public static synchronized void init() {
-            warmCfg = pInt("warmup", 120, 0); samples = new long[pInt("frames", 300, 1)];
+            warmCfg = pInt("warmup", 120, 0);
+            durationMsCfg = pLong("durationMs", 0L, 0L, MAX_DURATION_MS);
+            sampleDurationNs = durationMsCfg * 1_000_000L;
+            sampleDeadlineNs = 0L;
+            int reqFrames = pInt("frames", 300, 1);
+            samples = new long[durationMsCfg > 0L ? Math.max(reqFrames, DURATION_SAMPLE_CAP) : reqFrames];
             reqW = pInt("width", 0, 0); reqH = pInt("height", 0, 0); delay = pInt("delayFrames", 0, 0); settleNeed = pInt("settle", 5, 1);
             settleMsCfg = pLong("settleMs", 0L, 0L, MAX_SETTLE_MS); settleDelayNs = settleMsCfg * 1_000_000L; settleDeadlineNs = 0L;
+            waitChunks = Boolean.parseBoolean(System.getProperty("bench.probe.waitChunks", "false"));
+            chunkWaitTimeoutNs = pLong("waitChunksTimeoutMs", 45_000L, 0L, MAX_SETTLE_MS) * 1_000_000L;
+            chunkWaitStartNs = chunkWaitDeadlineNs = chunkQuietSinceNs = chunkNextPollNs = 0L;
+            chunkWaitMs = 0.0;
+            chunkWaitPending = chunkHookProbed = chunksSettled = false;
             reqCamera = parseCamera(System.getProperty("bench.probe.camera"));
             reqTime = parseTime(System.getProperty("bench.probe.time"));
             reqRd = parseRd(System.getProperty("bench.probe.rd"));
@@ -313,8 +329,9 @@ public final class BenchProbeAgent {
             overridesApplied = cameraApplied = timeApplied = rdApplied = false;
             verifyPngSha256 = glVendor = glRenderer = glVersion = null;
             renderThread = null;
-            mInst = mSetRenderHand = null;
-            fLvl = fScr = fOv = fGameThread = fOpts = fHideGui = fGameRenderer = fRenderHand = fPlayer = null;
+            mInst = mSetRenderHand = mHasRenderedAll = null;
+            fLvl = fScr = fOv = fGameThread = fOpts = fHideGui = fGameRenderer = fRenderHand = fPlayer = fLevelRenderer = null;
+            chunkHookProbed = false;
             startNs = splashNs = prevNs = System.nanoTime();
         }
         /** Parses bench.probe.camera ("x,y,z,yaw,pitch") defensively, returning null when unset or invalid. */
@@ -396,8 +413,9 @@ public final class BenchProbeAgent {
         public static void markEarlyDisplay() { earlyDisplaySeen = true; }
         public static synchronized void setMc(String name, ClassLoader cl) {
             mcName = name; mcCl = cl; mcState = 0; mcInspectRetries = 0; hudApplied = false; overridesApplied = false;
-            mInst = mSetRenderHand = null;
-            fLvl = fScr = fOv = fGameThread = fOpts = fHideGui = fGameRenderer = fRenderHand = fPlayer = null;
+            mInst = mSetRenderHand = mHasRenderedAll = null;
+            fLvl = fScr = fOv = fGameThread = fOpts = fHideGui = fGameRenderer = fRenderHand = fPlayer = fLevelRenderer = null;
+            chunkHookProbed = false;
         }
         /** Returns true when the calling thread belongs to an earlydisplay/FML worker pool rather than the MC render thread. */
         public static boolean isIgnoredThread(Thread t) {
@@ -431,7 +449,12 @@ public final class BenchProbeAgent {
         public static void onDisplay() { if (state == 4 && Thread.currentThread() == renderThread) recordFrame(); else slow(3, 0L); }
         public static void recordFrame() {
             long now = System.nanoTime(), d = now - prevNs; prevNs = now; int i = count; long[] buf = samples;
-            if (i < buf.length) { buf[i++] = d > 0L ? d : 1L; count = i; if (i == buf.length) finish(); }
+            if (i < buf.length) {
+                buf[i++] = d > 0L ? d : 1L;
+                count = i;
+                long dl = sampleDeadlineNs;
+                if (i == buf.length || (dl != 0L && now - dl >= 0L)) finish();
+            }
         }
         private static synchronized void slow(int k, long win) {
             if (finished || state < 0 || state >= 2) return;
@@ -464,18 +487,100 @@ public final class BenchProbeAgent {
                     settlePending = true;
                 } else {
                     settlePending = false;
-                    if (warmLeft == 0) beginSampling();
+                    if (waitChunks) beginChunkWait(System.nanoTime());
+                    else if (warmLeft == 0) beginSampling();
                 }
             } else if (state == 1) {
                 if (win != 0L) lastWin = win;
                 if (glInfoState == 0) captureGlInfo(false);
                 if (settlePending) {
-                    if (System.nanoTime() - settleDeadlineNs < 0L) return;
+                    long now = System.nanoTime();
+                    if (now - settleDeadlineNs < 0L) return;
                     settlePending = false;
+                    if (waitChunks) beginChunkWait(now);
+                    else if (warmLeft == 0) beginSampling();
+                    return;
+                }
+                if (chunkWaitPending) {
+                    if (!pollChunkWait(System.nanoTime())) return;
+                    chunkWaitPending = false;
                     if (warmLeft == 0) beginSampling();
                     return;
                 }
                 if (--warmLeft <= 0) beginSampling();
+            }
+        }
+        private static void beginChunkWait(long now) {
+            chunkWaitStartNs = now;
+            chunkWaitDeadlineNs = now + chunkWaitTimeoutNs;
+            chunkQuietSinceNs = 0L;
+            chunkNextPollNs = now;
+            chunkWaitPending = true;
+        }
+        private static boolean pollChunkWait(long now) {
+            if (now - chunkNextPollNs < 0L) return false;
+            chunkNextPollNs = now + CHUNK_POLL_NS;
+            int st = checkChunksRendered();
+            if (st < 0) {
+                chunksSettled = false;
+                chunkWaitMs = (now - chunkWaitStartNs) * 1e-6;
+                System.out.println("[BenchProbe] chunks_settled=unavailable");
+                System.out.flush();
+                return true;
+            }
+            if (st == 1) {
+                if (chunkQuietSinceNs == 0L) chunkQuietSinceNs = now;
+                if (now - chunkQuietSinceNs >= CHUNK_QUIET_NS) {
+                    chunksSettled = true;
+                    chunkWaitMs = (now - chunkWaitStartNs) * 1e-6;
+                    System.out.println("[BenchProbe] chunks_settled=true wait_ms=" + fmt(chunkWaitMs, 1));
+                    System.out.flush();
+                    return true;
+                }
+            } else {
+                chunkQuietSinceNs = 0L;
+            }
+            if (now - chunkWaitDeadlineNs >= 0L) {
+                chunksSettled = false;
+                chunkWaitMs = (now - chunkWaitStartNs) * 1e-6;
+                warn("waitChunks timed out after " + fmt(chunkWaitMs, 1) + " ms; proceeding with pending chunks", null);
+                return true;
+            }
+            return false;
+        }
+        /** Returns 1 if all sections finished compiling, 0 if still busy, -1 if hook unavailable. */
+        private static int checkChunksRendered() {
+            String name = mcName;
+            if (name == null || mInst == null) return -1;
+            try {
+                Object mc = mInst.invoke(null);
+                if (mc == null) return 0;
+                boolean obf21 = "fgo".equals(name);
+                if (!chunkHookProbed) {
+                    chunkHookProbed = true;
+                    if (obf21) fLevelRenderer = findFTypeName(mc.getClass(), "gex", "f");
+                    else if ("net.minecraft.class_310".equals(name)) fLevelRenderer = findIntermediaryField(mc.getClass(), "net.minecraft.class_761", "field_1769");
+                    else fLevelRenderer = findF(mc.getClass(), "levelRenderer");
+                    makeAccessible(fLevelRenderer);
+                }
+                if (fLevelRenderer == null) return -1;
+                Object lr = fLevelRenderer.get(mc);
+                if (lr == null) return 0;
+                if (mHasRenderedAll == null) {
+                    Method cand = obf21
+                        ? optMethod(lr.getClass(), "q")
+                        : optMethod(lr.getClass(), "hasRenderedAllSections");
+                    if (cand != null && cand.getReturnType() == boolean.class) {
+                        mHasRenderedAll = cand;
+                    } else {
+                        return -1;
+                    }
+                }
+                Object res = mHasRenderedAll.invoke(lr);
+                return Boolean.TRUE.equals(res) ? 1 : 0;
+            } catch (Throwable t) {
+                warnOnce(524288, "waitChunks hasRenderedAllSections check failed", t);
+                return -1;
             }
         }
         private static void beginSampling() {
@@ -483,7 +588,10 @@ public final class BenchProbeAgent {
             startGlW = glW;
             startGlH = glH;
             sampleMem();
+            System.out.println("[BenchProbe] sampling_start");
+            System.out.flush();
             prevNs = System.nanoTime();
+            sampleDeadlineNs = sampleDurationNs > 0L ? (prevNs + sampleDurationNs) : 0L;
             state = 1 + kind;
         }
         private static void emitSplash(long now) { splashDone = true; splashNs = now; coldMs = (now - startNs) * 1e-6; System.out.println("[BenchProbe] splash_done"); System.out.flush(); }
@@ -1237,7 +1345,10 @@ public final class BenchProbeAgent {
                     .append(",\"cold_startup_ms\":").append(fmt(coldMs, 2)).append(",\"world_join_ms\":").append(fmt(joinMs, 2))
                     .append(",\"draw_calls_per_frame\":null,\"rss_mb_steady\":").append(mb(rssSteady)).append(",\"rss_mb_peak\":").append(mb(rssPeak))
                     .append(",\"heap_used_mb\":").append(mb(heapUsed)).append(",\"heap_total_mb\":").append(mb(heapTotal)).append(",\"committed_vm_mb\":").append(mb(commitVm))
-                    .append(",\"settle_ms\":").append(settleMsCfg).append(",\"warmup_frames\":").append(warmCfg).append(",\"measured_frames\":").append(count)
+                    .append(",\"settle_ms\":").append(settleMsCfg).append(",\"duration_ms\":").append(durationMsCfg)
+                    .append(",\"chunks_settled\":").append(waitChunks ? Boolean.toString(chunksSettled) : "null")
+                    .append(",\"chunk_wait_ms\":").append(waitChunks ? fmt(chunkWaitMs, 2) : "null")
+                    .append(",\"warmup_frames\":").append(warmCfg).append(",\"measured_frames\":").append(count)
                     .append(",\"min_ms\":").append(minMsJson)
                     .append(",\"verify_png_written\":").append(verifyPngWritten).append(",\"verify_png_sha256\":").append(jsonEscape(verifyPngSha256))
                     .append(",\"hud_hidden\":").append(hudHidden).append(",\"hand_hidden\":").append(handHidden)

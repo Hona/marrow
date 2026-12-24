@@ -1651,6 +1651,8 @@ pub struct VesselTerrainPipeline {
     pub encoder: MdiCommandEncoder,
     /// Compiled `VSH_TERRAIN_MDI_*` / `FSH_TERRAIN_MDI_*` program handle (`0` when uninitialized).
     pub shader_program: u32,
+    /// Compiled zero-`discard` opaque `Solid` program handle (`0` falls back to `shader_program`).
+    pub solid_shader_program: u32,
     /// `GL_DRAW_INDIRECT_BUFFER` holding encoded `20 B` commands when `use_mdi` is `true`.
     pub indirect_buf: u32,
     /// Byte capacity of `indirect_buf` (`0` when `use_mdi` is `false` or uninitialized).
@@ -1720,6 +1722,8 @@ pub struct VesselTerrainPipeline {
     priv cam_sz: i32,
     /// Cached link-time uniform locations for `shader_program`.
     priv locs: VtpUniformLocs,
+    /// Cached link-time uniform locations for `solid_shader_program`.
+    priv solid_locs: VtpUniformLocs,
     /// Host-owned terrain block atlas texture handle bound to unit `0` during `render_pass` (`0` skips binding).
     priv atlas_tex: u32,
     /// Host-owned lightmap texture handle bound to unit `2` during `render_pass` (`0` skips binding).
@@ -2209,6 +2213,7 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
         sorter: TranslucentSubCellSorter.with_capacity(cfg.max_translucent_quads),
         encoder: move enc,
         shader_program: 0u32,
+        solid_shader_program: 0u32,
         indirect_buf: 0u32,
         indirect_cap_bytes: 0u64,
         use_mdi: false,
@@ -2243,6 +2248,7 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
         cam_sy: 0i32,
         cam_sz: 0i32,
         locs: vtp_empty_locs(),
+        solid_locs: vtp_empty_locs(),
         atlas_tex: 0u32,
         lightmap_tex: 0u32,
         section_scratch: move sec_scratch,
@@ -2490,11 +2496,18 @@ pub fn VesselTerrainPipeline.init(
         }
     }
 
+    let solid_shaders: (str, str) = select_terrain_mdi_solid_shaders(shader_caps)
+    let solid_prog: u32 = gl_api.GlDispatch.compile_program(solid_shaders.0, solid_shaders.1, mut err_buf)
+    if solid_prog != 0u32 {
+        bind_program_terrain_mdi(solid_prog)
+    }
     pipe.shader_program = prog
+    pipe.solid_shader_program = solid_prog
     pipe.indirect_buf = ind_buf
     pipe.indirect_cap_bytes = ind_cap
     pipe.use_mdi = use_mdi
     pipe.locs = vtp_query_uniform_locs(prog)
+    pipe.solid_locs = if solid_prog != 0u32 { vtp_query_uniform_locs(solid_prog) } else { vtp_empty_locs() }
     pipe.encoder.index_bytes = pipe.shared_ebo.index_bytes
     pipe.encoder.max_shared_quads = pipe.shared_ebo.quad_count
     pipe.tl_encoder.index_bytes = pipe.shared_ebo.index_bytes
@@ -2524,6 +2537,10 @@ pub fn VesselTerrainPipeline.destroy(mut pipe: VesselTerrainPipeline) needs { gl
     }
     pipe.indirect_cap_bytes = 0u64
     SharedQuadEbo.destroy_gpu(mut pipe.shared_ebo)
+    if pipe.solid_shader_program != 0u32 {
+        gl_api.GlDispatch.delete_program(pipe.solid_shader_program)
+        pipe.solid_shader_program = 0u32
+    }
     if pipe.shader_program != 0u32 {
         gl_api.GlDispatch.delete_program(pipe.shader_program)
         pipe.shader_program = 0u32
@@ -2546,6 +2563,7 @@ pub fn VesselTerrainPipeline.destroy(mut pipe: VesselTerrainPipeline) needs { gl
     pipe.active_region_count = 0u32
     pipe.active_sections = 0u32
     pipe.locs = vtp_empty_locs()
+    pipe.solid_locs = vtp_empty_locs()
     pipe.atlas_tex = 0u32
     pipe.lightmap_tex = 0u32
     pipe.use_mdi = false
@@ -6638,9 +6656,15 @@ priv fn vtp_submit_encoded_batches(
             }
         }
         if !pipe.shader_pack_override && pipe.shader_program != 0u32 {
-            gl_api.GlDispatch.use_program(pipe.shader_program)
+            let use_solid_prog: bool = pass == TerrainRenderPass.Solid && pipe.solid_shader_program != 0u32
+            let active_prog: u32 = if use_solid_prog { pipe.solid_shader_program } else { pipe.shader_program }
+            gl_api.GlDispatch.use_program(active_prog)
             let vp: math.M4 = math.m4_mul(proj_mat, mv_mat)
-            vtp_upload_pass_uniforms(pipe.locs, pipe.use_mdi, pass, vp, fog_params)
+            if use_solid_prog {
+                vtp_upload_pass_uniforms(pipe.solid_locs, pipe.use_mdi, pass, vp, fog_params)
+            } else {
+                vtp_upload_pass_uniforms(pipe.locs, pipe.use_mdi, pass, vp, fog_params)
+            }
         }
         if pipe.atlas_tex != 0u32 {
             gl_api.GlDispatch.bind_tex2d(SAMPLER_ATLAS_UNIT.to_u32(), pipe.atlas_tex)
@@ -6692,7 +6716,11 @@ priv fn vtp_submit_encoded_batches(
                         ubo_bound = true
                     }
                     if !pipe.shader_pack_override {
-                        vtp_upload_region_origin_uniforms(pipe.locs, rel)
+                        if pass == TerrainRenderPass.Solid && pipe.solid_shader_program != 0u32 {
+                            vtp_upload_region_origin_uniforms(pipe.solid_locs, rel)
+                        } else {
+                            vtp_upload_region_origin_uniforms(pipe.locs, rel)
+                        }
                     } else if pipe.override_region_camera_rel_loc >= 0i32 || pipe.override_region_origin_loc >= 0i32 {
                         let vec_v: [f32; 4] = [rel.0, rel.1, rel.2, 0.0f32]
                         if pipe.override_region_camera_rel_loc >= 0i32 {

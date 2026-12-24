@@ -1012,7 +1012,7 @@ test "4,096-section (RD=12) synthetic world visibility + MDI encode runs in zero
     assert st.vram_capacity_bytes == 4_194_304u64
     assert st.regions_culled == 8u32
     assert st.draw_calls_mdi == 33u32
-    assert st.draw_calls_base_vertex == 4578u32
+    assert st.draw_calls_base_vertex == 4551u32
     assert st.quads_submitted == 253_152u64
 
     // Malformed arrays must reset encoder state instead of retaining previous-frame commands.

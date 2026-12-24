@@ -3282,8 +3282,8 @@ priv fn bab_explicit_java_lwjgl_mismatch_note(
     .Some("Explicit --java does not align LWJGL across 1.21.1 arms (${desc}).")
 }
 
-/// Aligns Arm A (vanilla 1.21.1) with NeoForge 1.21.1 (Arm D/F: Java 21 + LWJGL 3.3.3)
-/// when paired without Marrow 1.21.1 arms (B/C/E) and when the local runtime is available.
+/// Aligns 1.21.1 vanilla and Marrow arms (A, B, C, E) with NeoForge 1.21.1 (Arm D/F:
+/// Java 21 + LWJGL 3.3.3) whenever paired together and the local runtime is available.
 pub fn bench_ab_resolve_paired_runtime_overrides(
     arms: [BenchAbArm],
     avail: BenchAbRuntimeAvail,
@@ -3294,7 +3294,7 @@ pub fn bench_ab_resolve_paired_runtime_overrides(
     let (has_a, has_df, has_bce): (bool, bool, bool) = bab_classify_1211_pairing_arms(arms)
     let overrides: Vec<BenchAbRuntimeOverride> = Vec.new<BenchAbRuntimeOverride>()
     let notes: Vec<str> = Vec.new<str>()
-    if !has_a || !has_df || has_bce {
+    if (!has_a && !has_bce) || !has_df {
         match bab_explicit_java_lwjgl_mismatch_note(arms, overrides, explicit_java) {
             .Some(n) => notes.push(move n),
             .None => (),
@@ -3304,16 +3304,16 @@ pub fn bench_ab_resolve_paired_runtime_overrides(
     let java_ov: Option<BenchAbJavaSlot> = .None
     let lwjgl_ov: Option<str> = .None
     if explicit_java {
-        notes.push("Explicit --java supplied; skipped automatic Java 21 pairing between Arm A and Arm D/F.")
+        notes.push("Explicit --java supplied; skipped automatic Java 21 pairing between 1.21.1 arms and Arm D/F.")
     } else if has_java21 {
         java_ov = .Some(BenchAbJavaSlot.Java21)
     } else {
-        notes.push("Could not auto-match Arm A to Java 21 (java-runtime-delta not installed).")
+        notes.push("Could not auto-match 1.21.1 arms to Java 21 (java-runtime-delta not installed).")
     }
     if has_lwjgl333 {
         lwjgl_ov = .Some("3.3.3")
     } else {
-        notes.push("Could not auto-match Arm A to LWJGL 3.3.3 (org.lwjgl3/3.3.3.json not installed).")
+        notes.push("Could not auto-match 1.21.1 arms to LWJGL 3.3.3 (org.lwjgl3/3.3.3.json not installed).")
     }
     if java_ov is .Some(_) || lwjgl_ov is .Some(_) {
         let parts: Vec<str> = Vec.new<str>()
@@ -3325,12 +3325,21 @@ pub fn bench_ab_resolve_paired_runtime_overrides(
             .None => (),
         }
         let joined: str = bab_join_str(parts, " and ")
-        notes.push("Matched Arm A (vanilla 1.21.1) to ${joined} to align with paired NeoForge 21.1.250 arm(s) D/F.")
-        overrides.push(BenchAbRuntimeOverride {
-            arm: BenchAbArm.A
-            java_slot: java_ov
-            lwjgl_version: move lwjgl_ov
-        })
+        let ai: u64 = 0u64
+        while ai < arms.len() {
+            let a: BenchAbArm = arms[ai]
+            if a == BenchAbArm.A || a == BenchAbArm.B || a == BenchAbArm.C || a == BenchAbArm.E {
+                if bab_find_override(overrides, a).is_none() {
+                    overrides.push(BenchAbRuntimeOverride {
+                        arm: a
+                        java_slot: java_ov
+                        lwjgl_version: bab_clone_opt_str(lwjgl_ov)
+                    })
+                }
+            }
+            ai += 1u64
+        }
+        notes.push("Matched 1.21.1 arms (A/B/C/E) to ${joined} to align with paired NeoForge 21.1.250 arm(s) D/F.")
     }
     match bab_explicit_java_lwjgl_mismatch_note(arms, overrides, explicit_java) {
         .Some(n) => notes.push(move n),

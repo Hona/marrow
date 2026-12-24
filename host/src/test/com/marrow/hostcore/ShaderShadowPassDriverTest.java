@@ -2598,10 +2598,13 @@ public final class ShaderShadowPassDriverTest {
             rt1.renderFrameSync().setModelView(mvB);
             rt1.flushRenderToHostFrame();
             rt1.syncShaderUniforms();
-            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            byte[] msfuBuf = new byte[NativeShaderBridge.MSFU_BYTES];
+            rt1.shaderMsfuRegionForTest().getBytes(HostCoreRuntime.MSFU_REGION_HEADER_BYTES, msfuBuf, 0, msfuBuf.length);
+            dec.deserializeFromLittleEndian(msfuBuf, 0);
             check(Arrays.equals(mvB, dec.gbufferModelView), "MSFU after frame-B matrix flush carries mvB");
             rt1.onWorldPost(null, null, null, HostAbi.MC_1_21_1);
-            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            rt1.shaderMsfuRegionForTest().getBytes(HostCoreRuntime.MSFU_REGION_HEADER_BYTES, msfuBuf, 0, msfuBuf.length);
+            dec.deserializeFromLittleEndian(msfuBuf, 0);
             check(Arrays.equals(mvB, dec.gbufferModelView), "MSFU at world-post matches mvB");
             rt1.onShaderFrameEnd();
         } finally {

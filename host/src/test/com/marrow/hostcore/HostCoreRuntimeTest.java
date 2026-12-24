@@ -576,8 +576,10 @@ public final class HostCoreRuntimeTest {
             check(!b.configs.containsKey(NativeShaderBridge.CFG_SHADER_MSFU_HEX),
                 "onShaderFrameBegin does not prematurely upload MSFU before syncShaderUniforms");
             check(rt.syncShaderUniforms(), "syncShaderUniforms uploads MSFU once projection is populated");
-            String hex = b.configs.get(NativeShaderBridge.CFG_SHADER_MSFU_HEX);
-            check(hex != null && hex.length() == NativeShaderBridge.MSFU_HEX_CHARS, "MSFU hex uploaded (1984 chars)");
+            check(!b.configs.containsKey(NativeShaderBridge.CFG_SHADER_MSFU_HEX), "MSFU bypasses hex setConfig");
+            check(b.configs.containsKey(HostCoreRuntime.CFG_SHADER_MSFU_REGION), "MSFU off-heap region registered once");
+            OffHeapRegion msfuReg = rt.shaderMsfuRegionForTest();
+            check(msfuReg != null && msfuReg.getLong(0L) == 1L, "MSFU off-heap region seq == 1");
             ShaderGbufferBridge.ShaderFrameUniforms su = rt.gbufferBridge().getUniforms();
             check(Math.abs(su.gbufferProjection[11] - (-1.0f)) < 1.0e-5f, "synced real gbufferProjection");
             check(Math.abs(su.gbufferModelView[13] - (-1.62f)) < 1.0e-5f, "synced real gbufferModelView");
@@ -3004,8 +3006,9 @@ public final class HostCoreRuntimeTest {
             check(rt.syncShaderUniforms(), "v46: frame B syncShaderUniforms pushes mvB");
             checkEq(2L, rt.nativeShaderBridge().uniformPushCount(), "v46: frame B pushCount == 2");
             ShaderGbufferBridge.ShaderFrameUniforms dec = new ShaderGbufferBridge.ShaderFrameUniforms();
-            dec.deserializeFromLittleEndian(
-                NativeShaderBridge.decodeHex(b.configs.get(NativeShaderBridge.CFG_SHADER_MSFU_HEX)), 0);
+            byte[] msfuRaw = new byte[NativeShaderBridge.MSFU_BYTES];
+            rt.shaderMsfuRegionForTest().getBytes(HostCoreRuntime.MSFU_REGION_HEADER_BYTES, msfuRaw, 0, msfuRaw.length);
+            dec.deserializeFromLittleEndian(msfuRaw, 0);
             check(Arrays.equals(mvB, dec.gbufferModelView), "v46: uploaded MSFU contains mvB");
             rt.onShaderFrameEnd();
 

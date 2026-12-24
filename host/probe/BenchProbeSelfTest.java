@@ -1984,6 +1984,9 @@ public final class BenchProbeSelfTest {
         System.clearProperty("bench.probe.delayFrames");
         System.clearProperty("bench.probe.settle");
         System.clearProperty("bench.probe.settleMs");
+        System.clearProperty("bench.probe.durationMs");
+        System.clearProperty("bench.probe.waitChunks");
+        System.clearProperty("bench.probe.waitChunksTimeoutMs");
         System.clearProperty("bench.probe.waitWorld");
         System.clearProperty("bench.probe.world");
         System.clearProperty("bench.probe.hideHud");

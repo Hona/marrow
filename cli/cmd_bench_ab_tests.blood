@@ -513,7 +513,10 @@ test "bench_ab_runtime_pairing_and_mismatch_warnings" {
 
     let abcd: [BenchAbArm; 4] = [BenchAbArm.A, BenchAbArm.B, BenchAbArm.C, BenchAbArm.D]
     let p_abcd: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(abcd, BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: true, explicit_java: false })
-    assert p_abcd.overrides.len() == 0u64
+    assert p_abcd.overrides.len() == 3u64
+    assert p_abcd.overrides[0u64].lwjgl_version == .Some("3.3.3")
+    assert p_abcd.overrides[1u64].lwjgl_version == .Some("3.3.3")
+    assert p_abcd.overrides[2u64].lwjgl_version == .Some("3.3.3")
 
     let p_exp: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(ad, BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: true, explicit_java: true })
     assert p_exp.overrides.len() == 1u64
@@ -4190,18 +4193,26 @@ test "bench_ab_dry_run_java_override_and_paired_alignment" {
         abcd,
         BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: true, explicit_java: false },
     )
-    assert p_abcd_no_java.overrides.len() == 0u64 && p_abcd_no_java.notes.len() == 0u64
+    assert p_abcd_no_java.overrides.len() == 3u64 && p_abcd_no_java.notes.len() == 1u64
 
     let p_abcd_java: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(
         abcd,
         BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: true, explicit_java: true },
     )
-    assert p_abcd_java.overrides.len() == 0u64 && p_abcd_java.notes.len() == 1u64
-    let abcd_note: str = p_abcd_java.notes[0u64]
+    assert p_abcd_java.overrides.len() == 3u64
+    assert p_abcd_java.overrides[0u64].java_slot is .None
+    assert p_abcd_java.overrides[0u64].lwjgl_version == .Some("3.3.3")
+    assert p_abcd_java.overrides[1u64].lwjgl_version == .Some("3.3.3")
+    assert p_abcd_java.overrides[2u64].lwjgl_version == .Some("3.3.3")
+
+    let p_abcd_no_lwjgl: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(
+        abcd,
+        BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: false, explicit_java: true },
+    )
+    assert p_abcd_no_lwjgl.overrides.len() == 0u64
+    let abcd_note: str = p_abcd_no_lwjgl.notes[p_abcd_no_lwjgl.notes.len() - 1u64]
     assert abcd_note.contains("Explicit --java does not align LWJGL across 1.21.1 arms")
     assert abcd_note.contains("Arm A: 3.4.1")
-    assert abcd_note.contains("Arm B: 3.4.1")
-    assert abcd_note.contains("Arm C: 3.4.1")
     assert abcd_note.contains("Arm D: 3.3.3")
 
     let abc: [BenchAbArm; 3] = [BenchAbArm.A, BenchAbArm.B, BenchAbArm.C]
@@ -4274,7 +4285,7 @@ test "bench_ab_dry_run_java_override_and_paired_alignment" {
             assert cmd_bench_ab(["--dry-run", "--arms", "A,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
             let ad_out: str = bab_test_take(out_cap)
             let _ad_err: str = bab_test_take(err_cap)
-            assert ad_out.contains("[bench-ab] NOTE: Matched Arm A (vanilla 1.21.1) to Java 21 (java-runtime-delta) and LWJGL 3.3.3")
+            assert ad_out.contains("[bench-ab] NOTE: Matched 1.21.1 arms (A/B/C/E) to Java 21 (java-runtime-delta) and LWJGL 3.3.3")
             assert ad_out.contains("Loader:         vanilla (LWJGL 3.3.3, Java slot java21)")
             assert ad_out.contains("Loader:         neoforge-21.1.250 (LWJGL 3.3.3, Java slot java21)")
             assert !ad_out.contains("Java slot java25")
@@ -4301,7 +4312,7 @@ test "bench_ab_dry_run_java_override_and_paired_alignment" {
             assert cmd_bench_ab(["--dry-run", "--arms", "A,B,C,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone(), "--java", custom_java.clone()]) == 0i32
             let abcd_out: str = bab_test_take(out_cap)
             let _abcd_err: str = bab_test_take(err_cap)
-            assert abcd_out.contains("[bench-ab] NOTE: Explicit --java does not align LWJGL across 1.21.1 arms (Arm A: 3.4.1, Arm B: 3.4.1, Arm C: 3.4.1, Arm D: 3.3.3).")
+            assert abcd_out.contains("[bench-ab] NOTE: Matched 1.21.1 arms (A/B/C/E) to LWJGL 3.3.3")
             assert abcd_out.contains("Java slot java25 (overridden by --java ${custom_java})")
             assert abcd_out.contains("Java slot java21 (overridden by --java ${custom_java})")
 
@@ -5637,8 +5648,8 @@ test "bench_ab_java_path_mismatch_warning" {
         assert fs_write_text(pjoin(prism_with_j21, java21_rel), "stub")
         assert fs_write_text(custom_java, "stub")
 
-        provide { BabTestEnv(prism_with_j21, "", repo.clone(), local_host.clone()) } {
-            // A,B,C (Java 25) vs D (Java 21) emits a clear mismatch warning on stderr and in dry-run output.
+        provide { BabTestEnv(prism_no_j21, "", repo.clone(), local_host.clone()) } {
+            // Without java-runtime-delta installed, A,B,C (Java 25) vs D (Java 21) emits a clear mismatch warning.
             assert cmd_bench_ab(["--dry-run", "--arms", "A,B,C,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
             let abcd_out: str = bab_test_take(out_cap)
             let abcd_err: str = bab_test_take(err_cap)
@@ -5667,9 +5678,14 @@ test "bench_ab_java_path_mismatch_warning" {
             let _ = bab_test_take(out_cap)
             assert !bab_test_take(err_cap).contains("Resolved Java runtime paths differ")
 
-            assert cmd_bench_ab(["--dry-run", "--arms", "A,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
-            let _ = bab_test_take(out_cap)
-            assert !bab_test_take(err_cap).contains("Resolved Java runtime paths differ")
+            provide { BabTestEnv(prism_with_j21, "", repo.clone(), local_host.clone()) } {
+                assert cmd_bench_ab(["--dry-run", "--arms", "A,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
+                let _ = bab_test_take(out_cap)
+                assert !bab_test_take(err_cap).contains("Resolved Java runtime paths differ")
+                assert cmd_bench_ab(["--dry-run", "--arms", "A,B,C,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
+                let _ = bab_test_take(out_cap)
+                assert !bab_test_take(err_cap).contains("Resolved Java runtime paths differ")
+            }
 
             assert cmd_bench_ab(["--dry-run", "--arm", "A", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
             let _ = bab_test_take(out_cap)

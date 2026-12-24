@@ -13391,6 +13391,7 @@ test "v123_rt_terrain_ingest_mc21_mc17_rebuild_draw_unload_and_arm_b_zero_gl" {
             assert rt_init(f_addr, 0u64) == 0i32
             defer rt_shutdown()
 
+            worker_pool_shutdown()
             // Warm up core GL once (no MMDL2 staged) so subsequent Arm B assertions count only terrain GL work.
             assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
             let bh: u64 = bridge_handle()
@@ -14011,6 +14012,7 @@ test "v142_rt_terrain_pre_gl_server_tick_queue_and_mmdl2_clear" {
             rt_shutdown()
             assert rt_init(f_addr, 0u64) == 0i32
             defer rt_shutdown()
+            worker_pool_shutdown()
             v250_set_terrain_draw_hook(true)
             let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
             let bh: u64 = bridge_handle()
@@ -14119,6 +14121,7 @@ test "v142_rt_terrain_pre_gl_server_tick_queue_and_mmdl2_clear" {
             raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 0u64)
             raw_write_u64(ring_addr + wire.RING_OFF_TAIL, 0u64)
             assert rt_init(f_addr, 0u64) == 0i32
+            worker_pool_shutdown()
             v250_set_terrain_draw_hook(true)
             assert test_set_cfg(0u64, "vessel.mmdl2_region", pack_cfg) == 0i32
             let p0: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 0i32, 0i32, 0i32, 1u16, true)
@@ -14144,6 +14147,7 @@ test "v142_rt_terrain_pre_gl_server_tick_queue_and_mmdl2_clear" {
             raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 0u64)
             raw_write_u64(ring_addr + wire.RING_OFF_TAIL, 0u64)
             assert rt_init(f_addr, 0u64) == 0i32
+            worker_pool_shutdown()
             v250_set_terrain_draw_hook(true)
             assert test_set_cfg(0u64, "vessel.mmdl2_region", pack_cfg) == 0i32
             let p_old: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 3i32, 0i32, 0i32, 1u16, false)
@@ -15275,6 +15279,7 @@ test "v250_rt_terrain_v1_gate_budget_fog_event_ctx_shader_bypass_and_cancel" {
             assert rt_init(f_addr, 0u64) == 0i32
             defer rt_shutdown()
 
+            worker_pool_shutdown()
             // Warm core GL once with HOOK_VESSEL_TERRAIN_DRAW == 0.
             assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
             let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
@@ -15331,9 +15336,13 @@ test "v250_rt_terrain_v1_gate_budget_fog_event_ctx_shader_bypass_and_cancel" {
             let tp_prog_guess: u32 = std.sync.Shared.with_mutex<gl_api.MockGlState, u32>(mock, |mut mst: gl_api.MockGlState| -> u32 {
                 mst.next_handle
             })
-            gl_api.mock_gl_set_uniform_loc(mock, tp_prog_guess, "u_FogShape", 21i32)
-            gl_api.mock_gl_set_uniform_loc(mock, tp_prog_guess, "u_FogColor", 22i32)
-            gl_api.mock_gl_set_uniform_loc(mock, tp_prog_guess, "u_FogRange", 23i32)
+            let fog_off: u32 = 0u32
+            while fog_off <= 3u32 {
+                gl_api.mock_gl_set_uniform_loc(mock, tp_prog_guess + fog_off, "u_FogShape", 21i32)
+                gl_api.mock_gl_set_uniform_loc(mock, tp_prog_guess + fog_off, "u_FogColor", 22i32)
+                gl_api.mock_gl_set_uniform_loc(mock, tp_prog_guess + fog_off, "u_FogRange", 23i32)
+                fog_off += 1u32
+            }
             v250_set_terrain_draw_hook(true)
             assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
             // Push 20 async sections (exceeds both tight cap 3 and steady RT_TERRAIN_REBUILD_BUDGET 8).

@@ -12,6 +12,7 @@ priv const I32_MAX_U32: u32 = 0x7FFF_FFFFu32
 priv const RT_SERVER_EVENT_DRAIN_LIMIT: u32 = 4096u32
 priv const RT_MAX_BLOCK_EVENTS_PER_TICK: u32 = 64u32
 priv const CFG_SHADER_MSFU_HEX: str = "shader.msfu_hex"
+priv const CFG_SHADER_MSFU_REGION: str = "shader.msfu_region"
 priv const CFG_SHADER_BLOCK_STATES_REGION: str = "shader.block_states_region"
 priv const SHADER_BLOCK_STATES_REGION_MAX_BYTES: u64 = 16_777_216u64
 priv const CFG_BLOODSTREAM_GEOM_DRAWN: str = "bloodstream.geom_drawn"
@@ -3644,6 +3645,7 @@ priv fn drain_agent_actions(
         let cv: str = configs[cfg_i].value.clone()
         let want_reload: bool = core.initialized
             && ck != CFG_SHADER_MSFU_HEX
+            && ck != CFG_SHADER_MSFU_REGION
             && ck != CFG_SHADER_BLOCK_STATES_REGION
             && ck != CFG_BLOODSTREAM_GEOM_DRAWN
             && ck != CFG_GL_HOST_SHADOW_ADDR
@@ -7065,9 +7067,6 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 math.damp_exp(core.agent.fps_ewma, inst_fps, 8.0f32, dt_frame)
             }
         }
-        if core.agent.pending_world_actions.len() > 0u64 {
-            let _world_fb: bool = drain_world_actions(mut core)
-        }
         rt_sync_bridge_pose_and_screen(core)
         rt_sync_agent_state_telemetry(mut core)
     } else if hook_bit == wire.HOOK_CLIENT_TICK {
@@ -7240,10 +7239,21 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
             let lightmap_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_LIGHTMAP_TEX_ID)
             gl_api.GlDispatch.save_state()
-            if has_core_3d && mfbo == 0u32 && mcol != 0u32 && fbw > 0i32 && fbh > 0i32 {
+            let gbuf_fbo: u32 = if rt_bloodstream_gbuffer_active(core) {
+                core.shader_host.pass_rt.gbuffer_fbo
+            } else {
+                0u32
+            }
+            if gbuf_fbo == 0u32 && has_core_3d && mfbo == 0u32 && mcol != 0u32 && fbw > 0i32 && fbh > 0i32 {
                 gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
             }
-            let draw_fbo: u32 = if mfbo == 0u32 && core.gpu.wrap_fbo != 0u32 { core.gpu.wrap_fbo } else { mfbo }
+            let draw_fbo: u32 = if gbuf_fbo != 0u32 {
+                gbuf_fbo
+            } else if mfbo == 0u32 && core.gpu.wrap_fbo != 0u32 {
+                core.gpu.wrap_fbo
+            } else {
+                mfbo
+            }
             gpu.pack_ubo(mut core.shader_host, core.frame.bytes)
             gpu.upload_blood_ubo(mut core.gpu, core.shader_host.ubo_buf, gpu.BLOOD_UBO_ALT_SLOT)
             let bones_up: bool = drain_bridge_bones(bh, has_meshes || has_batch3d, core.meshes)
@@ -7326,8 +7336,12 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     lightmap_tex: lightmap_tex,
                     main_fbo: if draw_fbo != 0u32 { draw_fbo } else { mfbo },
                     main_color_tex: if draw_fbo != 0u32 { 0u32 } else { mcol },
-                    main_depth_tex: mdep,
-                    depth_is_rbo: drbo,
+                    main_depth_tex: if gbuf_fbo != 0u32 && core.shader_host.pass_rt.pool.depthtex[0u64] != 0u32 {
+                        core.shader_host.pass_rt.pool.depthtex[0u64]
+                    } else {
+                        mdep
+                    },
+                    depth_is_rbo: if gbuf_fbo != 0u32 { false } else { drbo },
                     width: fbw,
                     height: fbh,
                 }
@@ -7451,6 +7465,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 let proj_ok: bool = rt_m4_is_finite(raw_proj) && !rt_is_zero_mat4(raw_proj)
                 let mv_mat: math.M4 = if mv_ok { raw_mv } else { math.m4_identity() }
                 let proj_mat: math.M4 = if proj_ok { raw_proj } else { math.m4_identity() }
+                if shaded_gb_ready {
+                    rt_poll_msfu_region(mut core.shader_host)
+                }
                 let frustum: math.Frustum = if is_shadow_req {
                     rt_resolve_shadow_frustum(core.shader_host, core.frame.bytes, mv_mat, proj_mat)
                 } else if mv_ok && proj_ok {
@@ -7633,6 +7650,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
     } else if hook_bit == wire.HOOK_WORLD_GBUFFER {
         if rt_bloodstream_gbuffer_active(core) {
+            rt_poll_msfu_region(mut core.shader_host)
             if !rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN) && !rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) {
                 rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
                 rt_sync_bloodstream_geometry_frame(mut core.shader_host, core.frame.bytes)
@@ -7644,10 +7662,12 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
     } else if hook_bit == wire.HOOK_WORLD_DEFERRED {
         if rt_bloodstream_gbuffer_active(core) {
+            rt_poll_msfu_region(mut core.shader_host)
             let _def_ran: bool = gpu.bs_run_deferred_before_water(mut core.shader_host)
         }
     } else if hook_bit == wire.HOOK_WORLD_TRANSLUCENT {
         if rt_bloodstream_gbuffer_active(core) {
+            rt_poll_msfu_region(mut core.shader_host)
             let _def_ran: bool = gpu.bs_run_deferred_before_water(mut core.shader_host)
             if rt_resolve_gbuffer_stage_program(core.shader_host.pass_rt, "gbuffers_water") != 0u32 {
                 if (!rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN) && !rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN))
@@ -7694,7 +7714,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             } else {
                 core.gpu.native_shadow_valid = false
             }
-            // gpu.bs_apply_msfu_config_hex and sh_run_world_post_fs stage pending MSFU bytes into pass_rt.
+            rt_poll_msfu_region(mut core.shader_host)
+            // sh_run_world_post_fs stages pending MSFU bytes (from shader.msfu_region or hex) into pass_rt.
             let gpu_ns: u64 = gpu.sh_run_world_post_fs(
                 mut core.shader_host,
                 mut core.gpu,
@@ -8852,12 +8873,25 @@ priv fn apply_config_inner(
         }
         sys.SysC.msys_gl_set_host_shadow_addr(addr)
         return 0i32
+    } else if key == CFG_SHADER_MSFU_REGION {
+        if val.len() == 0u64 || val == "0" {
+            rt_gl_aux_set_msfu_region(0u64)
+            return 0i32
+        }
+        let .Some((addr, slen)) = rt_parse_ring_desc(val) else {
+            return -2i32
+        }
+        if slen < RT_MSFU_REGION_BYTES {
+            return -2i32
+        }
+        rt_gl_aux_set_msfu_region(addr)
+        return 0i32
     } else if key == CFG_SHADER_MSFU_HEX {
         let raw_hex: [u8] = val
         let raw_buf: [u8; 992] = [0u8; 992]
         let rc: i32 = rt_gl_aux_apply_msfu_hex_decoded(raw_hex, mut raw_buf)
         if rc == 1i32 {
-            let _bs_ok: bool = gpu.bs_apply_msfu_config_hex(mut core.shader_host, val)
+            let _bs_ok: bool = gpu.bs_apply_msfu_bytes(mut core.shader_host, raw_buf)
             return 0i32
         }
         if rc == 0i32 && !gpu.bs_has_pending_msfu(core.shader_host) {
@@ -9138,8 +9172,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
             if ch_msfu != 0u64 {
                 let core_msfu: RuntimeCore = std.hot.box_take<RuntimeCore>(ch_msfu)
                 defer std.hot.box_put<RuntimeCore>(ch_msfu, move core_msfu)
-                let hex_str: str = bytes_to_str(hex_buf)
-                let _bs_ok: bool = gpu.bs_apply_msfu_config_hex(mut core_msfu.shader_host, hex_str)
+                let _bs_ok: bool = gpu.bs_apply_msfu_bytes(mut core_msfu.shader_host, raw_buf)
             }
             return 0i32
         }
@@ -9181,6 +9214,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
     defer std.hot.box_put<RuntimeCore>(ch, move core)
     let want_reload: bool = core.initialized
         && key != CFG_SHADER_MSFU_HEX
+        && key != CFG_SHADER_MSFU_REGION
         && key != CFG_SHADER_BLOCK_STATES_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
         && key != CFG_GL_HOST_SHADOW_ADDR

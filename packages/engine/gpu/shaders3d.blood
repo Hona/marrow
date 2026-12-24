@@ -1356,6 +1356,94 @@ void main() {
 }
 """
 
+/// `#version 430 core` opaque-only fragment shader for `TerrainRenderPass.Solid` (zero `discard`
+/// so Early-Z and hardware Hidden Surface Removal stay active on all opaque terrain).
+pub const FSH_TERRAIN_MDI_SOLID_430: str = """
+#version 430 core
+
+layout(binding = 0) uniform sampler2D u_TerrainAtlas;
+layout(binding = 2) uniform sampler2D u_Lightmap;
+uniform vec4 u_FogColor;
+uniform vec2 u_FogRange;
+uniform float u_MipBias;
+
+in vec2 vUv0;
+in vec4 vColor;
+in vec2 vLightUv;
+in float vFogDist;
+flat in uint vMaterialBits;
+
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+    bool useMip = (vMaterialBits & 0x10u) != 0u;
+    vec4 tex = useMip
+        ? texture(u_TerrainAtlas, vUv0, u_MipBias)
+        : textureLod(u_TerrainAtlas, vUv0, 0.0);
+
+    vec4 color = tex * vColor;
+    vec3 lm = texture(u_Lightmap, vLightUv).rgb;
+    vec3 shaded = color.rgb * lm;
+    vec3 lit = shaded;
+    if ((vMaterialBits & 0x20u) != 0u) {
+        float fogSpan = u_FogRange.y - u_FogRange.x;
+        float fogFactor = (fogSpan > 0.0)
+            ? clamp((vFogDist - u_FogRange.x) / fogSpan, 0.0, 1.0)
+            : 0.0;
+        lit = mix(shaded, u_FogColor.rgb, fogFactor * clamp(u_FogColor.a, 0.0, 1.0));
+    }
+    fragColor = vec4(lit, 1.0);
+}
+"""
+
+/// `#version 410 core` opaque-only fragment shader for `TerrainRenderPass.Solid` (macOS Apple
+/// Silicon safe, zero `discard` so TBDR hardware Hidden Surface Removal stays active).
+pub const FSH_TERRAIN_MDI_SOLID_410: str = """
+#version 410 core
+
+uniform sampler2D u_TerrainAtlas;
+uniform sampler2D u_Lightmap;
+uniform vec4 u_FogColor;
+uniform vec2 u_FogRange;
+uniform float u_MipBias;
+
+in vec2 vUv0;
+in vec4 vColor;
+in vec2 vLightUv;
+in float vFogDist;
+flat in uint vMaterialBits;
+
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+    bool useMip = (vMaterialBits & 0x10u) != 0u;
+    vec4 tex = useMip
+        ? texture(u_TerrainAtlas, vUv0, u_MipBias)
+        : textureLod(u_TerrainAtlas, vUv0, 0.0);
+
+    vec4 color = tex * vColor;
+    vec3 lm = texture(u_Lightmap, vLightUv).rgb;
+    vec3 shaded = color.rgb * lm;
+    vec3 lit = shaded;
+    if ((vMaterialBits & 0x20u) != 0u) {
+        float fogSpan = u_FogRange.y - u_FogRange.x;
+        float fogFactor = (fogSpan > 0.0)
+            ? clamp((vFogDist - u_FogRange.x) / fogSpan, 0.0, 1.0)
+            : 0.0;
+        lit = mix(shaded, u_FogColor.rgb, fogFactor * clamp(u_FogColor.a, 0.0, 1.0));
+    }
+    fragColor = vec4(lit, 1.0);
+}
+"""
+
+/// Returns the zero-`discard` opaque `Solid` shader pair matching `caps_mask` (GLSL 430 or 410 Core).
+pub fn select_terrain_mdi_solid_shaders(caps_mask: u32) -> (str, str) {
+    if (caps_mask & MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT) != 0u32 {
+        (VSH_TERRAIN_MDI_430, FSH_TERRAIN_MDI_SOLID_430)
+    } else {
+        (VSH_TERRAIN_MDI_410, FSH_TERRAIN_MDI_SOLID_410)
+    }
+}
 /// Returns `(VSH_TERRAIN_MDI_430, FSH_TERRAIN_MDI_430)` when `caps_mask` exposes
 /// `MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT`, otherwise returns the macOS GL 4.1 Core safe
 /// `(VSH_TERRAIN_MDI_410, FSH_TERRAIN_MDI_410)` pair.
