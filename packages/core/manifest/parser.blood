@@ -125,7 +125,7 @@ priv fn consume_opt_comma(src: str, mut pos: u64, mut line: u32) {
     }
 }
 
-priv fn parse_side(src: str, mut pos: u64, line: u32) -> Side fails { ManifestError } {
+priv fn parse_side(src: str, mut pos: u64, line: u32, collect: bool, mut detail: str) -> Side fails { ManifestError } {
     let variant: str = read_dot_variant(src, mut pos, line)?
     if variant == "Client" {
         Side.Client
@@ -134,15 +134,28 @@ priv fn parse_side(src: str, mut pos: u64, line: u32) -> Side fails { ManifestEr
     } else if variant == "Both" {
         Side.Both
     } else {
+        if collect {
+            detail = "unknown side '.${variant}' at line ${line} (valid: ${VALID_SIDE_VARIANTS})"
+        }
         fail ManifestError.Syntax { line: line }
     }
 }
 
 priv fn parse_pkg_kind(src: str, mut pos: u64, line: u32) -> PkgKind fails { ManifestError } {
+    let unused: str = ""
+    parse_pkg_kind_impl(src, mut pos, line, false, mut unused)?
+}
+
+priv fn parse_pkg_kind_impl(src: str, mut pos: u64, line: u32, collect: bool, mut detail: str) -> PkgKind fails { ManifestError } {
     let variant: str = read_dot_variant(src, mut pos, line)?
     match pkg_kind_from_name(variant) {
         .Some(k) => k,
-        .None => fail ManifestError.Syntax { line: line },
+        .None => {
+            if collect {
+                detail = "unknown kind '.${variant}' at line ${line} (valid: ${VALID_KIND_VARIANTS})"
+            }
+            fail ManifestError.Syntax { line: line }
+        },
     }
 }
 
@@ -267,7 +280,7 @@ priv fn parse_str_list(src: str, mut pos: u64, mut line: u32) -> Vec<str> fails 
     out
 }
 
-priv fn parse_caps_list(src: str, mut pos: u64, mut line: u32) -> u64 fails { ManifestError } {
+priv fn parse_caps_list(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> u64 fails { ManifestError } {
     expect_byte(src, mut pos, line, '[')?
     let mask: u64 = 0u64
     loop {
@@ -285,6 +298,9 @@ priv fn parse_caps_list(src: str, mut pos: u64, mut line: u32) -> u64 fails { Ma
         if bit_opt is .Some(bit) {
             mask = mask | bit
         } else {
+            if collect {
+                detail = "unknown capability '.${variant}' at line ${item_line} (valid: ${valid_caps_csv()})"
+            }
             fail ManifestError.UnknownCap { line: item_line }
         }
         consume_opt_comma(src, mut pos, mut line)
@@ -292,7 +308,7 @@ priv fn parse_caps_list(src: str, mut pos: u64, mut line: u32) -> u64 fails { Ma
     mask
 }
 
-priv fn parse_hooks_list(src: str, mut pos: u64, mut line: u32) -> u64 fails { ManifestError } {
+priv fn parse_hooks_list(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> u64 fails { ManifestError } {
     expect_byte(src, mut pos, line, '[')?
     let mask: u64 = 0u64
     loop {
@@ -310,6 +326,9 @@ priv fn parse_hooks_list(src: str, mut pos: u64, mut line: u32) -> u64 fails { M
         if bit_opt is .Some(bit) {
             mask = mask | bit
         } else {
+            if collect {
+                detail = "unknown hook '.${variant}' at line ${item_line} (valid: ${valid_hooks_csv()})"
+            }
             fail ManifestError.Syntax { line: item_line }
         }
         consume_opt_comma(src, mut pos, mut line)
@@ -317,10 +336,13 @@ priv fn parse_hooks_list(src: str, mut pos: u64, mut line: u32) -> u64 fails { M
     mask
 }
 
-priv fn parse_dep_struct(src: str, mut pos: u64, mut line: u32) -> DepSpec fails { ManifestError } {
+priv fn parse_dep_struct(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> DepSpec fails { ManifestError } {
     let dep_line: u32 = line
     let head: str = read_ident(src, mut pos)
     if head != "Dep" {
+        if collect && head.len() > 0u64 {
+            detail = "unexpected dependency entry '${head}' at line ${dep_line} (expected Dep { ... } or quoted id)"
+        }
         fail ManifestError.Syntax { line: dep_line }
     }
     skip_trivia(src, mut pos, mut line)
@@ -348,25 +370,34 @@ priv fn parse_dep_struct(src: str, mut pos: u64, mut line: u32) -> DepSpec fails
         skip_trivia(src, mut pos, mut line)
         if key == "id" {
             if has_id {
-                fail ManifestError.Syntax { line: key_line }
+                fail_dup_field(collect, mut detail, "Dep", "id", key_line)?
             }
             dep_id = read_string(src, mut pos, line)?
             has_id = true
         } else if key == "req" {
             if has_req {
-                fail ManifestError.Syntax { line: key_line }
+                fail_dup_field(collect, mut detail, "Dep", "req", key_line)?
             }
             dep_req = read_string(src, mut pos, line)?
             has_req = true
         } else {
+            if collect {
+                detail = "unknown Dep field '${key}' at line ${key_line} (valid: ${VALID_DEP_FIELDS})"
+            }
             fail ManifestError.Syntax { line: key_line }
         }
         consume_opt_comma(src, mut pos, mut line)
     }
     if !has_id || dep_id.len() == 0u64 {
+        if collect {
+            detail = "missing required Dep field 'id' at line ${dep_line}"
+        }
         fail ManifestError.MissingField { line: dep_line }
     }
     if !is_safe_pkg_id(dep_id) {
+        if collect {
+            detail = format_bad_pkg_id("dependency", dep_id, dep_line)
+        }
         fail ManifestError.Syntax { line: dep_line }
     }
     if dep_req.len() == 0u64 {
@@ -375,7 +406,7 @@ priv fn parse_dep_struct(src: str, mut pos: u64, mut line: u32) -> DepSpec fails
     DepSpec { id: dep_id, req: dep_req }
 }
 
-priv fn parse_deps_list(src: str, mut pos: u64, mut line: u32) -> Vec<DepSpec> fails { ManifestError } {
+priv fn parse_deps_list(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> Vec<DepSpec> fails { ManifestError } {
     expect_byte(src, mut pos, line, '[')?
     let out: Vec<DepSpec> = []
     let seen: Set<str> = Set.new<str>()
@@ -392,20 +423,32 @@ priv fn parse_deps_list(src: str, mut pos: u64, mut line: u32) -> Vec<DepSpec> f
             let item_line: u32 = line
             let dep_id: str = read_string(src, mut pos, item_line)?
             if dep_id.len() == 0u64 {
+                if collect {
+                    detail = "empty dependency id at line ${item_line}"
+                }
                 fail ManifestError.MissingField { line: item_line }
             }
             if !is_safe_pkg_id(dep_id) {
+                if collect {
+                    detail = format_bad_pkg_id("dependency", dep_id, item_line)
+                }
                 fail ManifestError.Syntax { line: item_line }
             }
             if seen.contains(dep_id) {
+                if collect {
+                    detail = "duplicate dependency '${dep_id}' at line ${item_line}"
+                }
                 fail ManifestError.Syntax { line: item_line }
             }
             let _ins: bool = seen.insert(dep_id.clone())
             out.push(DepSpec { id: dep_id, req: "*" })
         } else {
             let item_line: u32 = line
-            let spec: DepSpec = parse_dep_struct(src, mut pos, mut line)?
+            let spec: DepSpec = parse_dep_struct(src, mut pos, mut line, collect, mut detail)?
             if seen.contains(spec.id) {
+                if collect {
+                    detail = "duplicate dependency '${spec.id}' at line ${item_line}"
+                }
                 fail ManifestError.Syntax { line: item_line }
             }
             let _ins: bool = seen.insert(spec.id.clone())
@@ -425,6 +468,11 @@ priv fn parse_deps_list(src: str, mut pos: u64, mut line: u32) -> Vec<DepSpec> f
 /// `side` defaults to `Side.Both`, and all remaining optional fields default to
 /// empty (or `0` for `allow_caps` and `false` for `keeps_state`).
 pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
+    let unused: str = ""
+    parse_manifest_impl(src, false, mut unused)?
+}
+
+priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModManifest fails { ManifestError } {
     let pos: u64 = 0u64
     let line: u32 = 1u32
     if src.len() >= 3u64 && src.byte(0u64) == 0xEFu8 && src.byte(1u64) == 0xBBu8 && src.byte(2u64) == 0xBFu8 {
@@ -442,6 +490,9 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
     } else if head == "Pack" {
         PkgKind.Pack
     } else {
+        if collect && head.len() > 0u64 {
+            detail = "unknown manifest heading '${head}' at line ${start_line} (valid: ${VALID_HEADINGS})"
+        }
         fail ManifestError.Syntax { line: start_line }
     }
     skip_trivia(src, mut pos, mut line)
@@ -509,121 +560,133 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
 
         if key == "id" {
             if has_id {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "id", field_line)?
             }
             id = read_string(src, mut pos, line)?
             id_line = field_line
             has_id = true
         } else if key == "name" {
             if has_name {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "name", field_line)?
             }
             name = read_string(src, mut pos, line)?
             has_name = true
         } else if key == "version" {
             if has_version {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "version", field_line)?
             }
             version = read_string(src, mut pos, line)?
             version_line = field_line
             has_version = true
         } else if key == "side" {
             if has_side {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "side", field_line)?
             }
-            side = parse_side(src, mut pos, line)?
+            side = parse_side(src, mut pos, line, collect, mut detail)?
             has_side = true
         } else if key == "mc" {
             if has_mc {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "mc", field_line)?
             }
             mc = parse_str_list(src, mut pos, mut line)?
             has_mc = true
         } else if key == "caps" {
             if has_caps {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "caps", field_line)?
             }
-            caps_mask = parse_caps_list(src, mut pos, mut line)?
+            caps_mask = parse_caps_list(src, mut pos, mut line, collect, mut detail)?
             has_caps = true
         } else if key == "hooks" {
             if has_hooks {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "hooks", field_line)?
             }
-            hooks_mask = parse_hooks_list(src, mut pos, mut line)?
+            hooks_mask = parse_hooks_list(src, mut pos, mut line, collect, mut detail)?
             has_hooks = true
         } else if key == "deps" {
             if has_deps {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "deps", field_line)?
             }
-            deps = parse_deps_list(src, mut pos, mut line)?
+            deps = parse_deps_list(src, mut pos, mut line, collect, mut detail)?
             has_deps = true
         } else if key == "kind" {
             if has_kind {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "kind", field_line)?
             }
-            let parsed_kind: PkgKind = parse_pkg_kind(src, mut pos, line)?
+            let parsed_kind: PkgKind = parse_pkg_kind_impl(src, mut pos, line, collect, mut detail)?
             if head != "Mod" && parsed_kind != head_kind {
+                if collect {
+                    detail = "kind '.${pkg_kind_name(parsed_kind)}' does not match heading '${head}' at line ${field_line}"
+                }
                 fail ManifestError.Syntax { line: field_line }
             }
             kind = parsed_kind
             has_kind = true
         } else if key == "provides" {
             if has_provides {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "provides", field_line)?
             }
             provides = parse_str_list(src, mut pos, mut line)?
             has_provides = true
         } else if key == "optional_deps" {
             if has_optional_deps {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "optional_deps", field_line)?
             }
-            optional_deps = parse_deps_list(src, mut pos, mut line)?
+            optional_deps = parse_deps_list(src, mut pos, mut line, collect, mut detail)?
             opt_deps_line = field_line
             has_optional_deps = true
         } else if key == "breaks" {
             if has_breaks {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "breaks", field_line)?
             }
-            breaks = parse_deps_list(src, mut pos, mut line)?
+            breaks = parse_deps_list(src, mut pos, mut line, collect, mut detail)?
             has_breaks = true
         } else if key == "license" {
             if has_license {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "license", field_line)?
             }
             license = read_string(src, mut pos, line)?
             has_license = true
         } else if key == "authors" {
             if has_authors {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "authors", field_line)?
             }
             authors = parse_str_list(src, mut pos, mut line)?
             has_authors = true
         } else if key == "repo" {
             if has_repo {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "repo", field_line)?
             }
             repo = read_string(src, mut pos, line)?
             has_repo = true
         } else if key == "exports" {
             if has_exports {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "exports", field_line)?
             }
             exports = parse_str_list(src, mut pos, mut line)?
             has_exports = true
         } else if key == "allow_caps" {
             if has_allow_caps {
-                fail ManifestError.Syntax { line: field_line }
+                fail_dup_field(collect, mut detail, head, "allow_caps", field_line)?
             }
-            allow_caps = parse_caps_list(src, mut pos, mut line)?
+            allow_caps = parse_caps_list(src, mut pos, mut line, collect, mut detail)?
             has_allow_caps = true
         } else if key == "keeps_state" {
             let word: str = read_ident(src, mut pos)
-            if has_keeps_state || (word != "true" && word != "false") {
+            if has_keeps_state {
+                fail_dup_field(collect, mut detail, head, "keeps_state", field_line)?
+            }
+            if word != "true" && word != "false" {
+                if collect {
+                    detail = "invalid keeps_state value at line ${field_line} (expected true or false)"
+                }
                 fail ManifestError.Syntax { line: field_line }
             }
             keeps_state = word == "true"
             has_keeps_state = true
         } else {
+            if collect {
+                detail = "unknown ${head} field '${key}' at line ${field_line} (valid: ${VALID_MOD_FIELDS})"
+            }
             fail ManifestError.Syntax { line: field_line }
         }
         consume_opt_comma(src, mut pos, mut line)
@@ -634,21 +697,39 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
         fail ManifestError.Syntax { line: line }
     }
     if !has_id {
+        if collect {
+            detail = "missing required field 'id' at line ${start_line}"
+        }
         fail ManifestError.MissingField { line: start_line }
     }
     if id.len() == 0u64 {
+        if collect {
+            detail = "missing required field 'id' (empty) at line ${id_line}"
+        }
         fail ManifestError.MissingField { line: id_line }
     }
     if !is_safe_pkg_id(id) {
+        if collect {
+            detail = format_bad_pkg_id("package", id, id_line)
+        }
         fail ManifestError.Syntax { line: id_line }
     }
     if !has_version {
+        if collect {
+            detail = "missing required field 'version' at line ${start_line}"
+        }
         fail ManifestError.MissingField { line: start_line }
     }
     if version.len() == 0u64 {
+        if collect {
+            detail = "missing required field 'version' (empty) at line ${version_line}"
+        }
         fail ManifestError.MissingField { line: version_line }
     }
     if has_ctrl_or_ws(version) {
+        if collect {
+            detail = "invalid version at line ${version_line} (must not contain whitespace or control characters)"
+        }
         fail ManifestError.Syntax { line: version_line }
     }
     if deps.len() > 0u64 && optional_deps.len() > 0u64 {
@@ -661,6 +742,9 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
         let oi: u64 = 0u64
         while oi < optional_deps.len() {
             if req_ids.contains(optional_deps[oi].id) {
+                if collect {
+                    detail = "dependency '${optional_deps[oi].id}' listed in both deps and optional_deps at line ${opt_deps_line}"
+                }
                 fail ManifestError.Syntax { line: opt_deps_line }
             }
             oi += 1u64
@@ -751,4 +835,172 @@ pub fn format_manifest(m: ModManifest) -> str {
     }
     b.push_str("\n}\n")
     finish_utf8(b)
+}
+
+priv const VALID_HEADINGS: str = "Mod, Library, Kit, Pack"
+priv const VALID_SIDE_VARIANTS: str = ".Client, .Server, .Both"
+priv const VALID_KIND_VARIANTS: str = ".Mod, .Library, .Kit, .Pack"
+priv const VALID_DEP_FIELDS: str = "id, req"
+priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state"
+priv const MAX_ERROR_SNIPPET_LEN: u64 = 120u64
+
+priv fn strip_outer_brackets(s: str) -> str {
+    let n: u64 = s.len()
+    if n >= 2u64 && s.byte(0u64) == '[' && s.byte(n - 1u64) == ']' {
+        s[1u64..(n - 1u64)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn valid_caps_csv() -> str {
+    strip_outer_brackets(format_caps(CAP_VALID_MASK))
+}
+
+priv fn valid_hooks_csv() -> str {
+    strip_outer_brackets(format_hooks(HOOK_VALID_MASK))
+}
+
+priv fn fail_dup_field(collect: bool, mut detail: str, head: str, key: str, line: u32) fails { ManifestError } {
+    if collect {
+        detail = "duplicate ${head} field '${key}' at line ${line}"
+    }
+    fail ManifestError.Syntax { line: line }
+}
+
+priv fn format_bad_pkg_id(kind: str, id: str, line: u32) -> str {
+    if has_ctrl_or_ws(id) {
+        "invalid ${kind} id at line ${line} (must not contain whitespace or control characters)"
+    } else {
+        "invalid ${kind} id '${id}' at line ${line}"
+    }
+}
+
+priv fn format_manifest_error(err: ManifestError) -> str {
+    match err {
+        ManifestError.Syntax { line } => "syntax error at line ${line}",
+        ManifestError.UnknownCap { line } => "unknown capability at line ${line}",
+        ManifestError.MissingField { line } => "missing required field at line ${line}",
+        ManifestError.MissingDep { mod_idx } => "mod #${mod_idx} declares a missing dependency",
+        ManifestError.DuplicateId { mod_idx } => "mod #${mod_idx} duplicates an earlier mod id",
+        ManifestError.Cycle { mod_idx } => "dependency cycle involving mod #${mod_idx}",
+        ManifestError.HostCapDenied { mod_idx } => "mod #${mod_idx} requests host caps (pass --allow-host-caps to permit)",
+    }
+}
+
+priv fn extract_trimmed_line(src: str, target_line: u32) -> str {
+    if target_line == 0u32 {
+        return ""
+    }
+    let n: u64 = src.len()
+    let pos: u64 = 0u64
+    if n >= 3u64 && src.byte(0u64) == 0xEFu8 && src.byte(1u64) == 0xBBu8 && src.byte(2u64) == 0xBFu8 {
+        pos = 3u64
+    }
+    let cur: u32 = 1u32
+    while pos < n && cur < target_line {
+        let c: u8 = src.byte(pos)
+        pos += 1u64
+        if c == '\n' {
+            cur += 1u32
+        } else if c == '\r' {
+            if pos < n && src.byte(pos) == '\n' {
+                pos += 1u64
+            }
+            cur += 1u32
+        }
+    }
+    if cur != target_line || pos >= n {
+        return ""
+    }
+    let start: u64 = pos
+    let end: u64 = pos
+    let in_str: bool = false
+    let escaped: bool = false
+    while end < n {
+        let c: u8 = src.byte(end)
+        if c == '\n' || c == '\r' {
+            break
+        }
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_str = false
+            }
+        } else if c == '"' {
+            in_str = true
+        } else if c == '/' && end + 1u64 < n && src.byte(end + 1u64) == '/' {
+            break
+        }
+        end += 1u64
+    }
+    while start < end && (src.byte(start) == ' ' || src.byte(start) == '\t') {
+        start += 1u64
+    }
+    while end > start && (src.byte(end - 1u64) == ' ' || src.byte(end - 1u64) == '\t') {
+        end -= 1u64
+    }
+    if start >= end {
+        return ""
+    }
+    let truncated: bool = false
+    let limit: u64 = end
+    if limit - start > MAX_ERROR_SNIPPET_LEN {
+        limit = start + MAX_ERROR_SNIPPET_LEN
+        while limit > start && (src.byte(limit) & 0xC0u8) == 0x80u8 {
+            limit -= 1u64
+        }
+        truncated = true
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < limit {
+        let c: u8 = src.byte(i)
+        if c < 0x20u8 || c == 0x7Fu8 {
+            b.push_byte(' ')
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    if truncated {
+        b.push_str("...")
+    }
+    finish_utf8(b)
+}
+
+/// Formats `err` as a user-facing diagnostic by re-parsing `src` to name the
+/// offending field, capability, hook, or variant alongside valid names.
+/// Falls back to the base error message plus the trimmed offending line snippet.
+pub fn explain_manifest_error(src: str, err: ManifestError) -> str {
+    let err_line: u32 = match err {
+        ManifestError.Syntax { line } => line,
+        ManifestError.UnknownCap { line } => line,
+        ManifestError.MissingField { line } => line,
+        _ => 0u32,
+    }
+    if err_line > 0u32 {
+        let detail: str = ""
+        let matched: str = try {
+            let _m: ModManifest = parse_manifest_impl(src, true, mut detail)?
+            ""
+        } catch {
+            e => if e == err && detail.len() > 0u64 {
+                detail.clone()
+            } else {
+                ""
+            },
+        }
+        if matched.len() > 0u64 {
+            return matched
+        }
+        let snippet: str = extract_trimmed_line(src, err_line)
+        if snippet.len() > 0u64 {
+            return "${format_manifest_error(err)}: ${snippet}"
+        }
+    }
+    format_manifest_error(err)
 }

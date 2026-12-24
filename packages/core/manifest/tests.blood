@@ -2099,3 +2099,78 @@ test "hook bits and terrain aliases match wire abi_schema parity" {
     assert has_unknown_hooks(1u64 << 45u64)
     assert has_unknown_hooks(1u64 << 63u64)
 }
+
+priv fn explain_of(src: str) -> str {
+    try {
+        let _m: ModManifest = parse_manifest(src)?
+        ""
+    } catch {
+        e => explain_manifest_error(src, e),
+    }
+}
+
+test "explain_manifest_error names offending fields hooks caps and variants" {
+    // Unknown top-level Mod field.
+    let bad_field: str = "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    author: \"alice\"\n}\n"
+    let msg_field: str = explain_of(bad_field)
+    assert msg_field.contains("unknown Mod field 'author' at line 4")
+    assert msg_field.contains("authors")
+    assert msg_field.contains("keeps_state")
+
+    // Unknown top-level heading.
+    let msg_head: str = explain_of("Addon { id: \"demo\", version: \"0.1.0\" }")
+    assert msg_head.contains("unknown manifest heading 'Addon' at line 1")
+    assert msg_head.contains("Mod, Library, Kit, Pack")
+
+    // Unknown Dep field (range instead of req), both inline and multi-line.
+    let bad_dep: str = "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    deps: [Dep { id: \"core\", range: \">=0.1.0\" }]\n}\n"
+    let msg_dep: str = explain_of(bad_dep)
+    assert msg_dep == "unknown Dep field 'range' at line 4 (valid: id, req)"
+
+    let bad_dep_ml: str = "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    deps: [\n        Dep {\n            id: \"core\"\n            range: \">=0.1.0\"\n        }\n    ]\n}\n"
+    let msg_dep_ml: str = explain_of(bad_dep_ml)
+    assert msg_dep_ml == "unknown Dep field 'range' at line 7 (valid: id, req)"
+
+    // Unknown hook (both inline and multi-line).
+    let bad_hook: str = "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    hooks: [.ClientTick, .NoSuchHook]\n}\n"
+    let msg_hook: str = explain_of(bad_hook)
+    assert msg_hook.contains("unknown hook '.NoSuchHook' at line 4")
+    assert msg_hook.contains(".ClientTick")
+    assert msg_hook.contains(".VesselStateDedup")
+
+    let bad_hook_ml: str = "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    hooks: [\n        .Init,\n        .MissingHook\n    ]\n}\n"
+    assert explain_of(bad_hook_ml).contains("unknown hook '.MissingHook' at line 6")
+
+    // Unknown capability in caps and allow_caps.
+    let bad_cap: str = "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    caps: [.Hud, .Laser]\n}\n"
+    let msg_cap: str = explain_of(bad_cap)
+    assert msg_cap.contains("unknown capability '.Laser' at line 4")
+    assert msg_cap.contains(".Render")
+    assert msg_cap.contains(".Process")
+
+    let bad_allow: str = "Pack { id: \"p\", version: \"0.1.0\", allow_caps: [.Bogus] }"
+    assert explain_of(bad_allow).contains("unknown capability '.Bogus' at line 1")
+
+    // Unknown Side and PkgKind variants, plus heading mismatch and bad keeps_state.
+    assert explain_of("Mod { id: \"a\", version: \"1\", side: .Proxy }") == "unknown side '.Proxy' at line 1 (valid: .Client, .Server, .Both)"
+    assert explain_of("Mod { id: \"a\", version: \"1\", kind: .Plugin }") == "unknown kind '.Plugin' at line 1 (valid: .Mod, .Library, .Kit, .Pack)"
+    assert explain_of("Library { id: \"a\", version: \"1\", kind: .Mod }") == "kind '.Mod' does not match heading 'Library' at line 1"
+    assert explain_of("Mod { id: \"a\", version: \"1\", keeps_state: yes }").contains("invalid keeps_state value at line 1")
+
+    // Duplicate fields, missing required fields, and duplicate/overlapping deps.
+    assert explain_of("Mod {\n    id: \"a\"\n    id: \"b\"\n    version: \"1\"\n}") == "duplicate Mod field 'id' at line 3"
+    assert explain_of("Mod { version: \"1\" }") == "missing required field 'id' at line 1"
+    assert explain_of("Mod { id: \"a\" }") == "missing required field 'version' at line 1"
+    assert explain_of("Mod { id: \"a\", version: \"1\", deps: [Dep { req: \">=1\" }] }") == "missing required Dep field 'id' at line 1"
+    assert explain_of("Mod { id: \"a\", version: \"1\", deps: [\"b\", \"b\"] }") == "duplicate dependency 'b' at line 1"
+    assert explain_of("Mod { id: \"a\", version: \"1\", deps: [\"b\"], optional_deps: [\"b\"] }") == "dependency 'b' listed in both deps and optional_deps at line 1"
+
+    // Generic syntax error fallback strips trailing // comments and preserves // inside strings.
+    assert explain_of("Mod { id: \"ok\", version: \"1\" }\n    extra // trailing note\n") == "syntax error at line 2: extra"
+    assert explain_of("Mod { repo: \"https://example.com") == "syntax error at line 1: Mod { repo: \"https://example.com"
+
+    // EOF/line-0 and solver-only variants return clean base messages without trailing colon.
+    assert explain_of("Mod {\n    id: \"ok\"\n    version: \"1\"\n") == "syntax error at line 4"
+    assert explain_manifest_error("", ManifestError.Syntax { line: 0u32 }) == "syntax error at line 0"
+    assert explain_manifest_error("", ManifestError.Cycle { mod_idx: 2u32 }) == "dependency cycle involving mod #2"
+}

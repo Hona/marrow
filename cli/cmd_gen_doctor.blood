@@ -496,7 +496,7 @@ priv fn cmd_gen_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             manifest.parse_manifest(src)?
         } catch {
             e => {
-                err_line("error: generated invalid manifest for ${specs[si].id}: ${format_manifest_err(e)}")
+                err_line("error: generated invalid manifest for ${specs[si].id}: ${manifest.explain_manifest_error(src, e)}")
                 return 1u8
             },
         }
@@ -1518,7 +1518,7 @@ priv fn cmd_tree(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
                         manifest.parse_manifest(src)?
                     } catch {
                         e => {
-                            let msg: str = "${mp}: ${format_manifest_err(e)}"
+                            let msg: str = "${mp}: ${manifest.explain_manifest_error(src, e)}"
                             if as_json {
                                 let jb: std.bytes.Bytes = std.bytes.Bytes.new()
                                 jb.push_str("{\"ok\":false,\"error\":")

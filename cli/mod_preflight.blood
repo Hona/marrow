@@ -497,7 +497,7 @@ pub fn check_mod_dir_manifest_hooks(mod_dir: str) -> Result<(), str> needs { std
     let parsed: Result<manifest.ModManifest, str> = try {
         .Ok(manifest.parse_manifest(src)?)
     } catch {
-        e => .Err("${mp}: ${format_manifest_err(e)}"),
+        e => .Err("${mp}: ${manifest.explain_manifest_error(src, e)}"),
     }
     match parsed {
         .Ok { value } => {

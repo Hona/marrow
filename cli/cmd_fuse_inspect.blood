@@ -699,7 +699,7 @@ priv fn fuse_load_mod_dir(
                 mod_dirs.push(mdir.clone())
                 .Ok(())
             } catch {
-                e => .Err("${mp}: ${format_manifest_err(e)}"),
+                e => .Err("${mp}: ${manifest.explain_manifest_error(src, e)}"),
             }
         },
         .None => .Err("cannot read ${mp}"),
