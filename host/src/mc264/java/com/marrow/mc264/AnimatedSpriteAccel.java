@@ -16,6 +16,8 @@ import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.GuiPipeline;
@@ -29,19 +31,26 @@ import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.Holder;
 import net.minecraft.core.particles.BlockParticleOption;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.attribute.AmbientParticle;
+import net.minecraft.world.attribute.EnvironmentAttributeSystem;
 import net.minecraft.world.attribute.EnvironmentAttributes;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.levelgen.LegacyRandomSource;
+import net.minecraft.world.level.levelgen.SingleThreadedRandomSource;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Visible-only, pipeline-sorted animated sprite uploads and cached {@code ClientLevel.animateTick}
@@ -85,6 +94,15 @@ public final class AnimatedSpriteAccel {
     private static final VarHandle VH_ATLAS_MIP_VIEWS;
     private static final VarHandle VH_ATLAS_MAX_MIP;
     private static final MethodHandle MH_TRY_SPAWN_DRIP;
+    private static final VarHandle VH_LEGACY_SEED;
+    private static final VarHandle VH_ST_SEED;
+    private static final VarHandle VH_ENV_SAMPLERS;
+    private static final VarHandle VH_VS_BASE;
+    private static final VarHandle VH_VS_LAYERS;
+    private static final VarHandle VH_VS_POSITIONAL;
+    private static final VarHandle VH_BL_RESOLVER;
+    private static final Class<?> CLS_BIOME_LAYER;
+    private static final boolean ENV_HANDLES_OK;
     private static final boolean SPRITE_HANDLES_OK;
 
     // Visibility tracking state (block atlas only).
@@ -113,7 +131,14 @@ public final class AnimatedSpriteAccel {
     private static boolean animateTickActive;
     private static ClientLevel animLevel;
     private static ClientChunkCache animChunkSource;
+    private static final SingleThreadedRandomSource ANIM_FAST_RANDOM = new SingleThreadedRandomSource(0L);
     private static RandomSource animLevelRandom;
+    private static AtomicLong animLegacySeed;
+    private static List<AmbientParticle> animAmbientConst;
+    private static List<AmbientParticle> animAmbientBase;
+    private static BiomeResolver animAmbientBiomeResolver;
+    private static Biome animLastBiome;
+    private static List<AmbientParticle> animLastBiomeParticles;
     private static int animBaseCx;
     private static int animBaseCz;
     private static int animMinSectionY;
@@ -206,6 +231,46 @@ public final class AnimatedSpriteAccel {
             drip = null;
         }
         MH_TRY_SPAWN_DRIP = drip;
+
+        VarHandle legSeed = null;
+        VarHandle stSeed = null;
+        try {
+            legSeed = MethodHandles.privateLookupIn(LegacyRandomSource.class, self)
+                .findVarHandle(LegacyRandomSource.class, "seed", AtomicLong.class);
+            stSeed = MethodHandles.privateLookupIn(SingleThreadedRandomSource.class, self)
+                .findVarHandle(SingleThreadedRandomSource.class, "seed", long.class);
+        } catch (ReflectiveOperationException ignored) {
+            legSeed = null;
+            stSeed = null;
+        }
+        VH_LEGACY_SEED = legSeed;
+        VH_ST_SEED = stSeed;
+
+        VarHandle envSamplers = null, vsBase = null, vsLayers = null, vsPos = null, blRes = null;
+        Class<?> blCls = null;
+        boolean envOk = false;
+        try {
+            Class<?> vsCls = Class.forName("net.minecraft.world.attribute.EnvironmentAttributeSystem$ValueSampler");
+            blCls = Class.forName("net.minecraft.world.attribute.EnvironmentAttributeSystem$BiomeLayer");
+            envSamplers = MethodHandles.privateLookupIn(EnvironmentAttributeSystem.class, self)
+                .findVarHandle(EnvironmentAttributeSystem.class, "attributeSamplers", Map.class);
+            MethodHandles.Lookup vsl = MethodHandles.privateLookupIn(vsCls, self);
+            vsBase = vsl.findVarHandle(vsCls, "baseValue", Object.class);
+            vsLayers = vsl.findVarHandle(vsCls, "layers", List.class);
+            vsPos = vsl.findVarHandle(vsCls, "isAffectedByPosition", boolean.class);
+            blRes = MethodHandles.privateLookupIn(blCls, self)
+                .findVarHandle(blCls, "biomeResolver", BiomeResolver.class);
+            envOk = true;
+        } catch (ReflectiveOperationException ignored) {
+            envOk = false;
+        }
+        VH_ENV_SAMPLERS = envSamplers;
+        VH_VS_BASE = vsBase;
+        VH_VS_LAYERS = vsLayers;
+        VH_VS_POSITIONAL = vsPos;
+        VH_BL_RESOLVER = blRes;
+        CLS_BIOME_LAYER = blCls;
+        ENV_HANDLES_OK = envOk;
 
         if (STATS) {
             Runtime.getRuntime().addShutdownHook(new Thread(
@@ -629,7 +694,20 @@ public final class AnimatedSpriteAccel {
         }
         animLevel = level;
         animChunkSource = level.getChunkSource();
-        animLevelRandom = level.getRandom();
+        RandomSource rawRandom = level.getRandom();
+        if (rawRandom != null && rawRandom.getClass() == LegacyRandomSource.class
+            && VH_LEGACY_SEED != null && VH_ST_SEED != null) {
+            // Mirror LegacyRandomSource's exact 48-bit LCG state into a single-threaded
+            // instance to eliminate ~8,000 AtomicLong CAS operations per 20 Hz tick.
+            AtomicLong seedRef = (AtomicLong) VH_LEGACY_SEED.get(rawRandom);
+            VH_ST_SEED.set(ANIM_FAST_RANDOM, seedRef.get());
+            animLegacySeed = seedRef;
+            animLevelRandom = ANIM_FAST_RANDOM;
+        } else {
+            animLegacySeed = null;
+            animLevelRandom = rawRandom;
+        }
+        prepareAmbientParticleLookup(level);
         animBaseCx = (x - 32) >> 4;
         animBaseCz = (z - 32) >> 4;
         animMinSectionY = level.getMinSectionY();
@@ -637,15 +715,58 @@ public final class AnimatedSpriteAccel {
         animateTicks++;
     }
 
+    @SuppressWarnings("unchecked")
+    private static void prepareAmbientParticleLookup(ClientLevel level) {
+        animAmbientConst = null;
+        animAmbientBase = null;
+        animAmbientBiomeResolver = null;
+        animLastBiome = null;
+        animLastBiomeParticles = null;
+        if (!ENV_HANDLES_OK) {
+            return;
+        }
+        if (!(level.environmentAttributes() instanceof EnvironmentAttributeSystem env)) {
+            return;
+        }
+        Map<?, ?> samplers = (Map<?, ?>) VH_ENV_SAMPLERS.get(env);
+        Object sampler = samplers != null ? samplers.get(EnvironmentAttributes.AMBIENT_PARTICLES) : null;
+        if (sampler == null) {
+            animAmbientConst = EnvironmentAttributes.AMBIENT_PARTICLES.defaultValue();
+            return;
+        }
+        boolean positional = (boolean) VH_VS_POSITIONAL.get(sampler);
+        List<?> layers = (List<?>) VH_VS_LAYERS.get(sampler);
+        if (!positional || layers == null || layers.isEmpty()) {
+            animAmbientConst = env.getValue(EnvironmentAttributes.AMBIENT_PARTICLES, Vec3.ZERO, null);
+            return;
+        }
+        if (layers.size() == 1) {
+            Object layer = layers.get(0);
+            if (CLS_BIOME_LAYER.isInstance(layer)) {
+                animAmbientBase = (List<AmbientParticle>) VH_VS_BASE.get(sampler);
+                animAmbientBiomeResolver = (BiomeResolver) VH_BL_RESOLVER.get(layer);
+            }
+        }
+    }
+
     /** Hooked at {@code ClientLevel.animateTick} tail; clears cached chunk-section references. */
     public static void endAnimateTick() {
         if (!animateTickActive) {
             return;
         }
+        if (animLegacySeed != null) {
+            animLegacySeed.set((long) VH_ST_SEED.get(ANIM_FAST_RANDOM));
+            animLegacySeed = null;
+        }
         Arrays.fill(animSections, null);
         animLevel = null;
         animChunkSource = null;
         animLevelRandom = null;
+        animAmbientConst = null;
+        animAmbientBase = null;
+        animAmbientBiomeResolver = null;
+        animLastBiome = null;
+        animLastBiomeParticles = null;
         animateTickActive = false;
     }
 
@@ -771,8 +892,10 @@ public final class AnimatedSpriteAccel {
     }
 
     private static void spawnAmbientParticles(ClientLevel level, RandomSource lr, BlockPos.MutableBlockPos pos) {
-        List<AmbientParticle> list = level.environmentAttributes()
-            .getValue(EnvironmentAttributes.AMBIENT_PARTICLES, pos);
+        List<AmbientParticle> list = resolveAmbientParticles(level, pos);
+        if (list == null) {
+            return;
+        }
         int n = list.size();
         if (n == 0) {
             return;
@@ -792,6 +915,31 @@ public final class AnimatedSpriteAccel {
                 );
             }
         }
+    }
+
+    private static List<AmbientParticle> resolveAmbientParticles(ClientLevel level, BlockPos.MutableBlockPos pos) {
+        List<AmbientParticle> c = animAmbientConst;
+        if (c != null) {
+            return c;
+        }
+        BiomeResolver resolver = animAmbientBiomeResolver;
+        if (resolver != null) {
+            // Avoids Vec3.atCenterOf(pos) and ValueSampler's immutable-list iterator allocation;
+            // Mth.floor(pos + 0.5) equals pos for every integer coordinate.
+            Holder<Biome> holder = resolver.getBiome(pos.getX(), pos.getY(), pos.getZ());
+            if (holder != null) {
+                Biome biome = holder.value();
+                if (biome == animLastBiome) {
+                    return animLastBiomeParticles;
+                }
+                List<AmbientParticle> out = biome.getAttributes()
+                    .applyModifier(EnvironmentAttributes.AMBIENT_PARTICLES, animAmbientBase);
+                animLastBiome = biome;
+                animLastBiomeParticles = out;
+                return out;
+            }
+        }
+        return level.environmentAttributes().getValue(EnvironmentAttributes.AMBIENT_PARTICLES, pos);
     }
 
     /** Resets all telemetry counters. */

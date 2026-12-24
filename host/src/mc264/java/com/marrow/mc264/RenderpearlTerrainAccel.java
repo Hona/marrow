@@ -431,6 +431,7 @@ public final class RenderpearlTerrainAccel {
         bumpMeshUploadEpoch();
         bumpDirtyMutationEpoch();
         DRAW.invalidateCache();
+        DRAW.resetAnimIds();
         synchronized (ALL_OPAQUE_LOCK) {
             ALL_OPAQUE_SECTIONS.clear();
             hasAnyAllOpaqueSection = false;
@@ -1228,7 +1229,7 @@ public final class RenderpearlTerrainAccel {
         }
         long tCpu = STATS_ENABLED ? System.nanoTime() : 0L;
         ChunkSectionsToRender.DrawIndirect result = uploadAndBuildResult(st);
-        publishAnimatedSprites(st.animScratch);
+        publishAnimatedSprites(st);
         commitCacheState(st, hook, result);
         recordRebuildStats(st, t0, tCpu);
         return result;
@@ -1250,8 +1251,8 @@ public final class RenderpearlTerrainAccel {
                 applyCullHook(st, hook);
             }
             int opaqueCount = st.opaqueCount;
-            if (!DISABLE_FTB_SORT && opaqueCount > 1 && !isSorted(st.opaqueSortKeys, opaqueCount)) {
-                Arrays.sort(st.opaqueSortKeys, 0, opaqueCount);
+            if (!DISABLE_FTB_SORT && opaqueCount > 1 && st.curOpaqueUnsorted) {
+                sortOpaqueKeys(st.opaqueSortKeys, opaqueCount);
             }
             if (st.curUseSwOcc && st.curCandCount > 0) {
                 runSwOcclusion(st);
@@ -1415,6 +1416,10 @@ public final class RenderpearlTerrainAccel {
                 float cz = relZ + 8.0f;
                 float distSq = Math.max(0.0f, cx * cx + cy * cy + cz * cz);
                 key |= ((long) Float.floatToRawIntBits(distSq) << 32);
+                if (st.opaqueCount > 0 && key < st.curPrevOpaqueKey) {
+                    st.curOpaqueUnsorted = true;
+                }
+                st.curPrevOpaqueKey = key;
             }
             st.opaqueSortKeys[st.opaqueCount++] = key;
         }
@@ -1561,14 +1566,28 @@ public final class RenderpearlTerrainAccel {
         int candCount = st.curCandCount;
         boolean hasMask = st.curHasKeepMask;
         byte[] keep = st.hookKeep;
+        int stamp = st.nextAnimStamp();
+        int gen = st.animIdGen;
+        int[] seen = st.animSeenStamp;
         for (int ci = 0; ci < candCount; ci++) {
             if (hasMask && keep[ci] == 0) {
                 continue;
             }
-            SpriteContents[] anim = st.candMeta[ci].animatedSprites;
-            if (anim != null) {
-                for (SpriteContents sc : anim) {
-                    st.animScratch.add(sc);
+            MeshMeta meta = st.candMeta[ci];
+            SpriteContents[] anim = meta.animatedSprites;
+            if (anim == null) {
+                continue;
+            }
+            int[] ids = meta.animSpriteIds;
+            if (ids == null || meta.animIdGen != gen) {
+                ids = st.assignAnimIds(meta, anim);
+                seen = st.animSeenStamp;
+            }
+            for (int j = 0, n = ids.length; j < n; j++) {
+                int id = ids[j];
+                if (seen[id] != stamp) {
+                    seen[id] = stamp;
+                    st.pushAnimSprite(anim[j], id);
                 }
             }
         }
@@ -1616,7 +1635,7 @@ public final class RenderpearlTerrainAccel {
         if (vis < 1.0f) {
             st.recordFading(infoIdx, st.candSec[ci]);
         }
-        GroupBuilder gb = st.findOrAddGroup(ord, lm.vertexBuffer, null, null, false);
+        GroupBuilder gb = st.findOrAddOpaqueGroup(ord, lm.vertexBuffer);
         int drawn = emitBucketRuns(st, gb, bd, visMask, infoIdx, ox, oy, oz);
         st.curQuadsDrawn += drawn;
         st.curQuadsCulled += (fc - drawn);
@@ -1957,10 +1976,11 @@ public final class RenderpearlTerrainAccel {
         statLastDrawGroups = st.curTotalGroups;
     }
 
-    private static void publishAnimatedSprites(Set<SpriteContents> next) {
-        Set<SpriteContents> prev = visibleAnimatedSpriteSet;
-        if (next.isEmpty()) {
-            if (!prev.isEmpty() || visibleAnimatedSpritesEpoch == 0L) {
+    private static void publishAnimatedSprites(DrawState st) {
+        int count = st.animCount;
+        if (count == 0) {
+            if (st.prevAnimCount != 0 || visibleAnimatedSpritesEpoch == 0L) {
+                st.prevAnimCount = 0;
                 Object[] empty = new Object[0];
                 visibleAnimatedSpriteSet = Set.of();
                 visibleAnimatedSprites = empty;
@@ -1969,28 +1989,63 @@ public final class RenderpearlTerrainAccel {
             }
             return;
         }
-        if (prev.size() == next.size() && prev.containsAll(next)) {
+        if (count == st.prevAnimCount && st.prevAnimIdsAllStamped()) {
+            Arrays.fill(st.animList, 0, count, null);
             return;
         }
-        ReferenceOpenHashSet<SpriteContents> copy = new ReferenceOpenHashSet<>(next);
+        Object[] arr = new Object[count];
+        ReferenceOpenHashSet<SpriteContents> copy = new ReferenceOpenHashSet<>(count);
+        if (st.prevAnimIds.length < count) {
+            st.prevAnimIds = new int[Math.max(count, st.prevAnimIds.length << 1)];
+        }
+        for (int i = 0; i < count; i++) {
+            SpriteContents sc = st.animList[i];
+            st.animList[i] = null;
+            arr[i] = sc;
+            copy.add(sc);
+            st.prevAnimIds[i] = st.animListIds[i];
+        }
+        st.prevAnimCount = count;
         visibleAnimatedSpriteSet = Collections.unmodifiableSet(copy);
-        Object[] arr = copy.toArray(new Object[0]);
         visibleAnimatedSprites = arr;
-        if (arr.length > statPeakAnimSprites) {
-            statPeakAnimSprites = arr.length;
+        if (count > statPeakAnimSprites) {
+            statPeakAnimSprites = count;
         }
         long ep = ++visibleAnimatedSpritesEpoch;
         AnimatedSpriteAccel.updateVisibleTerrainSprites(arr, ep);
     }
 
-    private static boolean isSorted(long[] arr, int len) {
-        long prev = arr[0];
+    /**
+     * Sorts front-to-back opaque section keys. Uses insertion sort for small or nearly-sorted
+     * arrays (with a bounded shift budget) and falls back to {@link Arrays#sort} otherwise.
+     */
+    private static void sortOpaqueKeys(long[] arr, int len) {
+        if (len <= 48) {
+            insertionSortKeys(arr, len, Integer.MAX_VALUE);
+            return;
+        }
+        if (!insertionSortKeys(arr, len, len << 2)) {
+            Arrays.sort(arr, 0, len);
+        }
+    }
+
+    private static boolean insertionSortKeys(long[] arr, int len, int maxShifts) {
+        int shifts = 0;
         for (int i = 1; i < len; i++) {
-            long cur = arr[i];
-            if (cur < prev) {
+            long v = arr[i];
+            if (v >= arr[i - 1]) {
+                continue;
+            }
+            int j = i - 1;
+            do {
+                arr[j + 1] = arr[j];
+                j--;
+                shifts++;
+            } while (j >= 0 && arr[j] > v);
+            arr[j + 1] = v;
+            if (shifts > maxShifts) {
                 return false;
             }
-            prev = cur;
         }
         return true;
     }
@@ -2786,11 +2841,7 @@ public final class RenderpearlTerrainAccel {
         int[] counts = ctx.counts;
         int[] subCounts = ctx.subCounts;
         float[] ext = ctx.planeExt;
-        Arrays.fill(counts, 0);
-        Arrays.fill(subCounts, 0);
-        ext[0] = Float.NEGATIVE_INFINITY; ext[1] = Float.POSITIVE_INFINITY;
-        ext[2] = Float.NEGATIVE_INFINITY; ext[3] = Float.POSITIVE_INFINITY;
-        ext[4] = Float.NEGATIVE_INFINITY; ext[5] = Float.POSITIVE_INFINITY;
+        ctx.resetBucketScan();
         float sMinX = ctx.minX, sMinY = ctx.minY, sMinZ = ctx.minZ;
         float sMaxX = ctx.maxX, sMaxY = ctx.maxY, sMaxZ = ctx.maxZ;
         for (int f = 0; f < faceCount; f++) {
@@ -3106,6 +3157,8 @@ public final class RenderpearlTerrainAccel {
         long occLo;
         long occHi;
         SpriteContents[] animatedSprites;
+        int[] animSpriteIds;
+        int animIdGen;
 
         boolean isAllOpaque() {
             return occMask == (short) 0xFFFF
@@ -3162,6 +3215,7 @@ public final class RenderpearlTerrainAccel {
             occMask = 0;
             occTouchesBottom = false;
             animatedSprites = null;
+            animSpriteIds = null;
         }
     }
 
@@ -3255,6 +3309,14 @@ public final class RenderpearlTerrainAccel {
             occLo = 0L;
             occHi = 0L;
             animatedSprites.clear();
+        }
+
+        void resetBucketScan() {
+            Arrays.fill(counts, 0);
+            Arrays.fill(subCounts, 0);
+            planeExt[0] = Float.NEGATIVE_INFINITY; planeExt[1] = Float.POSITIVE_INFINITY;
+            planeExt[2] = Float.NEGATIVE_INFINITY; planeExt[3] = Float.POSITIVE_INFINITY;
+            planeExt[4] = Float.NEGATIVE_INFINITY; planeExt[5] = Float.POSITIVE_INFINITY;
         }
 
         void storeBounds(float mnX, float mnY, float mnZ, float mxX, float mxY, float mxZ) {
@@ -3597,6 +3659,8 @@ public final class RenderpearlTerrainAccel {
         double curMinCullSlack;
         long curVisEpoch, curMeshEpoch, curDirtyEpoch;
         boolean curAnyFading, curAnyUncompiled, curHasKeepMask, curUsedBelowExtend, curHadFadingOccluder;
+        boolean curOpaqueUnsorted;
+        long curPrevOpaqueKey;
         int curCandCount, curTransCount, curMaxIndices, curTotalGroups;
         int curVisited, curNonEmpty, curFrustumCulled, curFogCulled, curOccCulled, curOccBoxes;
         int curHookCulled, curSectionsDrawn;
@@ -3633,8 +3697,20 @@ public final class RenderpearlTerrainAccel {
             new GroupBuilder[4], new GroupBuilder[4], new GroupBuilder[4]
         };
         final int[] groupCounts = new int[LAYER_COUNT];
+        GroupBuilder lastSolidGroup;
+        GroupBuilder lastCutoutGroup;
+        GroupBuilder lastTransGroup;
 
-        final ReferenceOpenHashSet<SpriteContents> animScratch = new ReferenceOpenHashSet<>(32);
+        // O(1) stamp-based animated sprite dedup (zero hashing per section on rebuild).
+        final Reference2IntOpenHashMap<SpriteContents> animIdMap = new Reference2IntOpenHashMap<>(32);
+        int[] animSeenStamp = new int[64];
+        int animStamp;
+        int animIdGen = 1;
+        SpriteContents[] animList = new SpriteContents[32];
+        int[] animListIds = new int[32];
+        int animCount;
+        int[] prevAnimIds = new int[32];
+        int prevAnimCount;
 
         // O(1) cache fields.
         boolean cacheValid;
@@ -3699,7 +3775,8 @@ public final class RenderpearlTerrainAccel {
             infoCount = 0;
             emptyOccCount = 0;
             extendedBelowCount = 0;
-            animScratch.clear();
+            animCount = 0;
+            curOpaqueUnsorted = false;
             curValidMin[0] = Double.NEGATIVE_INFINITY;
             curValidMin[1] = Double.NEGATIVE_INFINITY;
             curValidMin[2] = Double.NEGATIVE_INFINITY;
@@ -3782,7 +3859,79 @@ public final class RenderpearlTerrainAccel {
             }
         }
 
+        int nextAnimStamp() {
+            int s = ++animStamp;
+            if (s == 0) {
+                Arrays.fill(animSeenStamp, 0);
+                s = ++animStamp;
+            }
+            return s;
+        }
+
+        int[] assignAnimIds(MeshMeta meta, SpriteContents[] anim) {
+            int n = anim.length;
+            int[] ids = meta.animSpriteIds;
+            if (ids == null || ids.length != n) {
+                ids = new int[n];
+            }
+            animIdMap.defaultReturnValue(-1);
+            for (int i = 0; i < n; i++) {
+                SpriteContents sc = anim[i];
+                int id = animIdMap.getInt(sc);
+                if (id < 0) {
+                    id = animIdMap.size();
+                    animIdMap.put(sc, id);
+                    if (id >= animSeenStamp.length) {
+                        animSeenStamp = Arrays.copyOf(animSeenStamp, animSeenStamp.length << 1);
+                    }
+                }
+                ids[i] = id;
+            }
+            meta.animSpriteIds = ids;
+            meta.animIdGen = animIdGen;
+            return ids;
+        }
+
+        void pushAnimSprite(SpriteContents sc, int id) {
+            int n = animCount;
+            if (n == animList.length) {
+                int cap = n << 1;
+                animList = Arrays.copyOf(animList, cap);
+                animListIds = Arrays.copyOf(animListIds, cap);
+            }
+            animList[n] = sc;
+            animListIds[n] = id;
+            animCount = n + 1;
+        }
+
+        boolean prevAnimIdsAllStamped() {
+            int s = animStamp;
+            int[] seen = animSeenStamp;
+            int[] prev = prevAnimIds;
+            for (int i = 0, n = prevAnimCount; i < n; i++) {
+                if (seen[prev[i]] != s) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void resetAnimIds() {
+            animIdMap.clear();
+            Arrays.fill(animSeenStamp, 0);
+            Arrays.fill(animList, null);
+            animStamp = 0;
+            animCount = 0;
+            prevAnimCount = 0;
+            if (++animIdGen == 0) {
+                animIdGen = 1;
+            }
+        }
+
         void resetGroups() {
+            lastSolidGroup = null;
+            lastCutoutGroup = null;
+            lastTransGroup = null;
             for (int ord = 0; ord < LAYER_COUNT; ord++) {
                 int gc = groupCounts[ord];
                 GroupBuilder[] gs = groups[ord];
@@ -3793,22 +3942,30 @@ public final class RenderpearlTerrainAccel {
             }
         }
 
+        /** O(1) fast path for bucketed SOLID/CUTOUT layers (no custom index buffer). */
+        GroupBuilder findOrAddOpaqueGroup(int ord, GpuBuffer vb) {
+            GroupBuilder g = ord == LAYER_SOLID ? lastSolidGroup : lastCutoutGroup;
+            if (g != null && g.vb == vb && g.ib == null) {
+                return g;
+            }
+            return findOrAddGroup(ord, vb, null, null, false);
+        }
+
         GroupBuilder findOrAddGroup(
             int ord, GpuBuffer vb, GpuBuffer ib, IndexType it, boolean contiguousOnly
         ) {
+            GroupBuilder last = ord == LAYER_SOLID ? lastSolidGroup
+                : (ord == LAYER_CUTOUT ? lastCutoutGroup : lastTransGroup);
+            if (last != null && last.vb == vb && last.ib == ib && last.it == it) {
+                return last;
+            }
             GroupBuilder[] gs = groups[ord];
             int gc = groupCounts[ord];
-            if (contiguousOnly) {
-                if (gc > 0) {
-                    GroupBuilder last = gs[gc - 1];
-                    if (last.vb == vb && last.ib == ib && last.it == it) {
-                        return last;
-                    }
-                }
-            } else {
+            if (!contiguousOnly) {
                 for (int i = 0; i < gc; i++) {
                     GroupBuilder g = gs[i];
                     if (g.vb == vb && g.ib == ib && g.it == it) {
+                        cacheLastGroup(ord, g);
                         return g;
                     }
                 }
@@ -3824,7 +3981,14 @@ public final class RenderpearlTerrainAccel {
             }
             g.reset(vb, ib, it);
             groupCounts[ord] = gc + 1;
+            cacheLastGroup(ord, g);
             return g;
+        }
+
+        private void cacheLastGroup(int ord, GroupBuilder g) {
+            if (ord == LAYER_SOLID) lastSolidGroup = g;
+            else if (ord == LAYER_CUTOUT) lastCutoutGroup = g;
+            else lastTransGroup = g;
         }
 
         int pushSectionInfo(int x, int y, int z, float vis, int vOff, int bOff) {

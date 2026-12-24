@@ -653,9 +653,28 @@ final class TerrainSwOccluder {
         scanOut[1] = hi;
     }
 
+    private boolean fillSpanTwo(int iy, int sx, int ex) {
+        double a0 = pA[0], a1 = pA[1];
+        double z0 = pCMin[0] + pB[0] * iy + a0 * sx;
+        double z1 = pCMin[1] + pB[1] * iy + a1 * sx;
+        int row = iy << W_SHIFT;
+        boolean wrote = false;
+        for (int ix = sx; ix <= ex; ix++) {
+            float z = (float) Math.min(z0, z1);
+            int idx = row + ix;
+            if (z > zbuf[idx]) {
+                zbuf[idx] = z;
+                wrote = true;
+            }
+            z0 += a0; z1 += a1;
+        }
+        return wrote;
+    }
+
     private boolean fillSpan(int iy, int sx, int ex, boolean anyClipped) {
-        if (!anyClipped && planeCount == 1) {
-            return fillSpanOne(iy, sx, ex);
+        if (!anyClipped) {
+            if (planeCount == 1) return fillSpanOne(iy, sx, ex);
+            if (planeCount == 2) return fillSpanTwo(iy, sx, ex);
         }
         double a0 = pA[0], a1 = pA[1], a2 = pA[2];
         double z0 = pCMin[0] + pB[0] * iy + a0 * sx;
