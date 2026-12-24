@@ -338,7 +338,7 @@ function buildLlmsTxt(): string {
 - Runtime metadata & release list: ${ORIGIN}/registry/v1/runtime.json
 
 ## Public SDK v3 (\`packages/sdk\`, package \`marrow\`)
-16-service capability-split, side-scoped mod SDK v3 (214 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
+16-service capability-split, side-scoped mod SDK v3 (216 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
 1. \`marrow.Core\`: timing, Minecraft version, host capabilities, logging, mod metadata, and deterministic RNG seed queries.
 2. \`marrow.Input\`: keyboard, pointer, buttons, scroll, typed characters, and active modifier keys.
 3. \`marrow.Assets\`: read-only pack assets, localization lookup, and asset existence probes.
@@ -350,7 +350,7 @@ function buildLlmsTxt(): string {
 9. \`marrow.WorldWrite\`: mutating blocks, fills, entities, damage, audio, player inventory, storage transfers, dirty chunk sections, and screens.
 10. \`marrow.Save\`: per-world opaque blob persistence, dirty flags, and string config key/value storage.
 11. \`marrow.Data\`: tag checks, recipe counts, definition IDs, and canonical hashes.
-12. \`marrow.InputWrite\` (client-only): logical player action holds/clicks and local view turning.
+12. \`marrow.InputWrite\` (client-only): logical player action holds/clicks, local view turning, and death/sleeping screen button presses.
 13. \`marrow.MenuWrite\` (client-only): queued open-menu slot clicks, buttons, recipe placement, and merchant trade selection.
 14. \`marrow.Audio\` (client-only): streamed 48 kHz mono i16 PCM playback scaled by vanilla Master and Voice/Speech sliders.
 15. \`marrow.Mic\` (client-only): 48 kHz mono i16 PCM microphone capture with per-mod holds and independent read cursors.

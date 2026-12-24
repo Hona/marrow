@@ -116,8 +116,8 @@ pub const SVC_SAVE: u32 = 9u32
 /// Service group ID 10: read-only `.clot` `Data` tables, tags, recipes, localization, and binary subtables.
 pub const SVC_DATA: u32 = 10u32
 
-/// Service group ID 11: client-only logical player action actuation and local view turning
-/// (`action_set_held`, `action_click`, `turn_view`).
+/// Service group ID 11: client-only logical player action actuation, local view turning,
+/// and death/sleeping screen button presses (`action_set_held`, `action_click`, `turn_view`, `respawn`, `leave_bed`).
 pub const SVC_INPUT_WRITE: u32 = 11u32
 
 /// Service group ID 12: client-only open container menu clicks, buttons, and recipe placement.

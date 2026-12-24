@@ -1258,6 +1258,8 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         InputWrite.action_set_held(ACTION_FORWARD, true)
                         InputWrite.action_click(ACTION_ATTACK)
                         InputWrite.turn_view(5.0f32, -2.0f32)
+                        assert !InputWrite.respawn()
+                        assert !InputWrite.leave_bed()
                     },
                     12u32 => {
                         assert !MenuWrite.menu_click(1i32, 0i32, 0i32, MENU_CLICK_PICKUP)
@@ -1614,6 +1616,8 @@ priv layer ZeroAllocInvoker(): VtableInvoker {
                 }
                 (12u64 + cn).to_i32()
             },
+            0x0B04u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
+            0x0B05u32 => { let _ = encode_bool_resp(mut out, false); 1i32 },
             _ => abi_vtable.SVC_ERR_OK,
         }
     }
@@ -1634,6 +1638,7 @@ priv fn bmod_zero_alloc_hot_paths() -> bool {
             marrow.WorldRead = BmodWorldReadLayer(ctx_all),
             marrow.WorldWrite = BmodWorldWriteLayer(ctx_all),
             marrow.Data = BmodDataLayer(ctx_all),
+            marrow.InputWrite = BmodInputWriteLayer(ctx_all),
         } {
             if Core.tick() != 77u64 { ok = false }
             if Core.state_handle_get() != 0xABCDu64 { ok = false }
@@ -1695,6 +1700,8 @@ priv fn bmod_zero_alloc_hot_paths() -> bool {
             if Data.read_clot_section(10u8, mut empty_sec) != 4i64 { ok = false }
             let small_sec: [u8; 8] = [0u8; 8]
             if Data.read_clot_section(10u8, mut small_sec) != 4i64 || small_sec[0u64] != 0x54u8 { ok = false }
+            if !InputWrite.respawn() { ok = false }
+            if InputWrite.leave_bed() { ok = false }
         }
         // Denied variable-length calls must return before allocating request buffers.
         provide {

@@ -105,7 +105,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 12 SDK v3 serv
 | `marrow.WorldWrite` | `.WorldWrite` | Mutate blocks, spawn entities, damage, sound, drops, inventories, storage ports |
 | `marrow.Save` | `.Save` (or `.WorldWrite`) | Per-world binary blobs (`save_blob`, `load_blob`), dirty mark, config writes |
 | `marrow.Data` | Any of `.WorldRead`, `.Assets`, `.Gen`, `.Machine` | Tags, recipe counts, definition IDs, canonical hashes, packed `.clot` sections |
-| `marrow.InputWrite` | `.InputWrite` | Client-only logical action holds/clicks (`action_set_held`, `action_click`) and local view turning (`turn_view`) |
+| `marrow.InputWrite` | `.InputWrite` | Client-only logical action holds/clicks (`action_set_held`, `action_click`), local view turning (`turn_view`), and death/sleeping screen buttons (`respawn`, `leave_bed`) |
 | `marrow.MenuWrite` | `.MenuWrite` | Client-only open container menu clicks, buttons, recipe placement, and merchant trade selection (`menu_click`, `menu_button`, `menu_place_recipe`, `menu_select_trade`) |
 | `marrow.Audio` | `.Audio` | Client-only 48 kHz mono `i16` PCM streamed playback (`stream_open`, `stream_write`, `stream_place`, `stream_spread`, `stream_queued`, `stream_close`) |
 | `marrow.Mic` | `.Mic` | Client-only 48 kHz mono `i16` PCM microphone capture (`mic_open`, `mic_close`, `mic_state`, `mic_read`, `mic_device`) |
@@ -113,7 +113,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 12 SDK v3 serv
 
 ## 3. Test in memory with SimHost {#test}
 
-`marrow.SimHost` implements all 214 opcodes across the 16 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
+`marrow.SimHost` implements all 216 opcodes across the 16 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
 
 ```blood title=coords/tests.blood
 namespace coords

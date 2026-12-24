@@ -2013,6 +2013,13 @@ pub shareable service InputWrite {
     /// applied like mouse look with pitch clamped to `[-90, 90]`.
     /// Fails with `SVC_ERR_BAD_ARG` when either delta is non-finite.
     fn turn_view(delta_yaw: f32, delta_pitch: f32)
+    /// Queues a press of the death screen's respawn button (in hardcore: "Spectate World") for the next
+    /// client tick. Returns `false` and does nothing unless that screen is open and the button is active
+    /// (20 ticks after death in vanilla). Never presses "Title Screen".
+    fn respawn() -> bool
+    /// Queues a press of the sleeping screen's "Leave Bed" button for the next client tick.
+    /// Returns `false` and does nothing unless that screen is open and the button is active.
+    fn leave_bed() -> bool
 }
 
 /// Service `12` (`abi_vtable.SVC_MENU_WRITE`, client-only, `.MenuWrite`): queued player-like

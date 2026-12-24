@@ -2333,6 +2333,7 @@ priv fn rt_reset_live_world_mirror(mut core: RuntimeCore, bh: u64) needs { RtC }
         b_sl17[0u64].marrow_screen_open = false
         b_sl17[0u64].marrow_screen_host_acked = false
         b_sl17[0u64].screen_open = false
+        rt_input_write_clear_screen_presses(mut b_sl17[0u64])
         b_sl17[0u64].sim.gui_screen_open = false
         b_sl17[0u64].sim.gui_screen_id = 0u32
     }

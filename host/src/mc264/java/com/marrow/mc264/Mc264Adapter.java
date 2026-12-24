@@ -47,13 +47,19 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import java.util.WeakHashMap;
 import net.minecraft.client.Options;
 import java.nio.charset.StandardCharsets;
 import net.minecraft.client.gui.Gui;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.screens.DeathScreen;
+import net.minecraft.client.gui.screens.InBedChatScreen;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.MenuAccess;
 import net.minecraft.client.input.CharacterEvent;
@@ -506,6 +512,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private boolean closingMarrowScreen;
     /** A mod asked to close the container screen; done on the next client tick, outside rendering. */
     private volatile boolean closeContainerPending;
+    /** Screen buttons mods asked to press ({@code OPEN_SCREEN_FLAG_*}); pressed on the next client tick. */
+    private final AtomicInteger pendingScreenPresses = new AtomicInteger();
     private int lastFbWidth;
     private int lastFbHeight;
     private final String[] cachedActionKeyNames = new String[HostAbi.ACTION_COUNT];
@@ -759,7 +767,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     return true;
                 }
                 if (opcode == HostAbi.CMD_OPEN_SCREEN) {
-                    if (HostCoreRuntime.closesContainerScreen(flags)) {
+                    int presses = HostCoreRuntime.pressedScreenButtons(flags);
+                    if (presses != 0) {
+                        pendingScreenPresses.accumulateAndGet(presses, (cur, add) -> cur | add);
+                    } else if (HostCoreRuntime.closesContainerScreen(flags)) {
                         closeContainerPending = true;
                     }
                     return true;
@@ -781,6 +792,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public void uninstall() {
         releaseModHolds(this.client, true);
         desiredModHoldMask = 0;
+        pendingScreenPresses.set(0);
         physicalMouseButtons = 0;
         hasSentActionState = false;
         runtime.clearDefaultNetS2cSender(defaultNetS2cSender);
@@ -1024,8 +1036,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean marrowOpen = marrowScreenOpen;
         OffHeapRegion frame = runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
+            boolean canPress = onClientThread && vanillaOpen && !marrowOpen
+                && mc.player != null && mc.player.connection != null;
+            int buttonBits = canPress
+                ? HostCoreRuntime.screenButtonBits(
+                    screenButton(screen, HostCoreRuntime.OPEN_SCREEN_FLAG_RESPAWN) != null,
+                    screenButton(screen, HostCoreRuntime.OPEN_SCREEN_FLAG_LEAVE_BED) != null)
+                : 0;
             frame.putInt(HostAbi.HF_MC_SCREEN_OPEN,
-                HostCoreRuntime.screenOpenWord(vanillaOpen, containerOpen, marrowOpen));
+                HostCoreRuntime.screenOpenWord(vanillaOpen, containerOpen, marrowOpen) | buttonBits);
             int grabbed = (mc != null && mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed()) ? 1 : 0;
             frame.putInt(HostAbi.HF_CURSOR_GRABBED, grabbed);
         }
@@ -1040,6 +1059,50 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 (screenFlags & Mc264ScreenFlags.FLAG_CREATIVE_SEARCH) != 0);
             pubMarrowScreenOpen = publishBoolConfig(CFG_UI_MARROW_SCREEN_OPEN, pubMarrowScreenOpen,
                 marrowOpen);
+        }
+    }
+
+    /** Returns the active, visible button matching {@code press} on {@code screen}, or {@code null}. */
+    private static Button screenButton(Screen screen, int press) {
+        if (press == HostCoreRuntime.OPEN_SCREEN_FLAG_RESPAWN && screen instanceof DeathScreen) {
+            return activeButton(screen, "deathScreen.respawn", "deathScreen.spectate");
+        }
+        if (press == HostCoreRuntime.OPEN_SCREEN_FLAG_LEAVE_BED && screen instanceof InBedChatScreen) {
+            return activeButton(screen, "multiplayer.stopSleeping", null);
+        }
+        return null;
+    }
+
+    private static Button activeButton(Screen screen, String key, String altKey) {
+        for (GuiEventListener child : screen.children()) {
+            if (child instanceof Button button && button.isActive()
+                && button.getMessage().getContents() instanceof TranslatableContents text) {
+                String msgKey = text.getKey();
+                if (key.equals(msgKey) || (altKey != null && altKey.equals(msgKey))) {
+                    return button;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Presses queued screen buttons on the client tick if the matching button is still active. */
+    private void pressScreenButtons(Minecraft mc) {
+        int presses = pendingScreenPresses.getAndSet(0);
+        if (presses == 0 || mc == null || mc.player == null || mc.player.connection == null
+            || mc.gui == null || marrowScreenOpen) {
+            return;
+        }
+        Screen screen = mc.gui.screen();
+        Button button = screenButton(screen, presses & HostCoreRuntime.OPEN_SCREEN_FLAG_RESPAWN);
+        if (button == null) {
+            button = screenButton(screen, presses & HostCoreRuntime.OPEN_SCREEN_FLAG_LEAVE_BED);
+        }
+        if (button != null) {
+            // Deliver Enter directly to the button so AbstractButton plays its click sound and invokes
+            // onPress. Avoid calling onPress(InputWithModifiers) directly so the bytecode verifier on
+            // a dedicated server never has to load InputWithModifiers to check KeyEvent assignability.
+            button.keyPressed(new KeyEvent(InputConstants.KEY_RETURN, 0, 0, false));
         }
     }
 
@@ -4849,6 +4912,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         ad.closeContainerScreen(mc);
+        ad.pressScreenButtons(mc);
         ad.syncScreenOpenFlag(mc);
         ad.syncMenuMirror(mc);
         ad.syncHudMirror(mc);
@@ -5750,6 +5814,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 0L);
         }
         ad.marrowScreenOpen = false;
+        ad.pendingScreenPresses.set(0);
         if (ad.textInputOwned && mc != null) {
             mc.textInputManager().onTextInputFocusChange(ad, false);
         }
@@ -5790,6 +5855,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.releaseModHolds(mc, false);
         ad.desiredModHoldMask = 0;
+        ad.pendingScreenPresses.set(0);
         ad.syncTextInput(mc, false);
         ad.drawerCursorOwned = false;
         ad.textInputScreen = null;

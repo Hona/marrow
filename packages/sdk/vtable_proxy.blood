@@ -5020,6 +5020,16 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.pitch = if raw_pitch < -90.0f32 { -90.0f32 } else if raw_pitch > 90.0f32 { 90.0f32 } else { raw_pitch }
         })
     }
+    fn respawn() -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_press_screen_button_locked(mut st, PLAYER_FLAG_DEAD)
+        })
+    }
+    fn leave_bed() -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_press_screen_button_locked(mut st, PLAYER_FLAG_SLEEPING)
+        })
+    }
 
     // --- 12: MenuWrite ---
     fn menu_click(container_id: i32, slot: i32, button: i32, kind: u32) -> bool {

@@ -490,10 +490,29 @@ public final class HostCoreRuntime {
     public static final int OPEN_SCREEN_FLAG_OPEN = 1 << 0;
     /** Flag bit on a closing {@link HostAbi#CMD_OPEN_SCREEN}: also close the vanilla container screen. */
     public static final int OPEN_SCREEN_FLAG_CLOSE_CONTAINER = 1 << 1;
+    /** Flag bit on a {@link HostAbi#CMD_OPEN_SCREEN} without the open bit: press the death screen respawn button. */
+    public static final int OPEN_SCREEN_FLAG_RESPAWN = 1 << 2;
+    /** Flag bit on a {@link HostAbi#CMD_OPEN_SCREEN} without the open bit: press the sleeping screen Leave Bed button. */
+    public static final int OPEN_SCREEN_FLAG_LEAVE_BED = 1 << 3;
+
+    /** Returns the screen button flags a {@link HostAbi#CMD_OPEN_SCREEN} asks to press, or {@code 0}. */
+    public static int pressedScreenButtons(int flags) {
+        if ((flags & OPEN_SCREEN_FLAG_OPEN) != 0) {
+            return 0;
+        }
+        return flags & (OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED);
+    }
+
+    /** Returns {@link HostAbi#HF_MC_SCREEN_OPEN} bit 3 (active respawn button) and bit 4 (active Leave Bed button). */
+    public static int screenButtonBits(boolean respawn, boolean leaveBed) {
+        return (respawn ? (1 << 3) : 0) | (leaveBed ? (1 << 4) : 0);
+    }
 
     /** Whether a {@link HostAbi#CMD_OPEN_SCREEN} with these flags asks to close the vanilla container screen. */
     public static boolean closesContainerScreen(int flags) {
-        return (flags & (OPEN_SCREEN_FLAG_OPEN | OPEN_SCREEN_FLAG_CLOSE_CONTAINER)) == OPEN_SCREEN_FLAG_CLOSE_CONTAINER;
+        int mask = OPEN_SCREEN_FLAG_OPEN | OPEN_SCREEN_FLAG_CLOSE_CONTAINER
+            | OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED;
+        return (flags & mask) == OPEN_SCREEN_FLAG_CLOSE_CONTAINER;
     }
 
     /** The {@link HostAbi#HF_MC_SCREEN_OPEN} word: bit 0 any screen, bit 1 vanilla container, bit 2 Marrow screen. */
@@ -5708,6 +5727,14 @@ public final class HostCoreRuntime {
                 "CMD_SHORT_PAYLOAD",
                 "CMD_OPEN_SCREEN payload=" + len + " < min=" + CMD_OPEN_SCREEN_BYTES
             );
+            return;
+        }
+        if (pressedScreenButtons(flags) != 0) {
+            // A screen button press does not open or close host-tracked Marrow screens.
+            ClientCommandListener pressListener = clientCommandListener;
+            if (pressListener != null) {
+                pressListener.onClientCommand(HostAbi.CMD_OPEN_SCREEN, flags, buf, off, len);
+            }
             return;
         }
         int player = readU16Le(buf, off);

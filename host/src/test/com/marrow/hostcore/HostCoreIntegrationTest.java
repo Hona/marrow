@@ -1051,6 +1051,62 @@ public final class HostCoreIntegrationTest {
             check(!rt.isActiveScreenOpen(), "bit 0 = 0 closes even when bit 1 set");
             checkEq("42:4660:-1:" + pos1 + ":false", events.get(4), "close preserves decoded wire args for listener");
 
+            // 5b. Screen button presses (bits 2 and 3 without bit 0) leave active screen state untouched
+            //     (including screenId 0) and forward only to onClientCommand.
+            byte[] openZero = HostCoreRuntime.encodeOpenScreenPayload(42, 0, 0, 0L);
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, HostCoreRuntime.OPEN_SCREEN_FLAG_OPEN, openZero, 0, openZero.length)),
+                "open screen 0 before button press");
+            checkEq(1, rt.drainClientCommands(), "drained open screen 0 before press");
+            check(rt.isActiveScreenOpen() && rt.activeScreenId() == 0, "screen 0 active before press");
+            int screenEvents = events.size();
+            int commands = legacyCalls.get();
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, HostCoreRuntime.OPEN_SCREEN_FLAG_RESPAWN, close1, 0, close1.length)),
+                "push respawn press");
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, HostCoreRuntime.OPEN_SCREEN_FLAG_LEAVE_BED, close1, 0, close1.length)),
+                "push leave bed press");
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN,
+                HostCoreRuntime.OPEN_SCREEN_FLAG_CLOSE_CONTAINER | HostCoreRuntime.OPEN_SCREEN_FLAG_RESPAWN,
+                close1, 0, close1.length)),
+                "push combined close-container + respawn press");
+            checkEq(3, rt.drainClientCommands(), "drained screen button presses");
+            check(rt.isActiveScreenOpen() && rt.activeScreenId() == 0, "a button press closes no screen");
+            checkEq(screenEvents, events.size(), "a button press emits no onOpenScreen event");
+            checkEq(commands + 3, legacyCalls.get(), "button presses reach onClientCommand");
+            checkEq(4, HostCoreRuntime.pressedScreenButtons(4), "respawn press");
+            checkEq(8, HostCoreRuntime.pressedScreenButtons(8), "leave bed press");
+            checkEq(12, HostCoreRuntime.pressedScreenButtons(12), "both presses");
+            checkEq(4, HostCoreRuntime.pressedScreenButtons(6), "combined flag still returns respawn press");
+            checkEq(0, HostCoreRuntime.pressedScreenButtons(5), "open + respawn never presses");
+            checkEq(0, HostCoreRuntime.pressedScreenButtons(9), "open + leave bed never presses");
+            checkEq(0, HostCoreRuntime.pressedScreenButtons(2), "container close never presses");
+            checkEq(0, HostCoreRuntime.pressedScreenButtons(0), "plain close never presses");
+            check(!HostCoreRuntime.closesContainerScreen(4), "respawn press closes no container");
+            check(!HostCoreRuntime.closesContainerScreen(8), "leave bed press closes no container");
+            check(!HostCoreRuntime.closesContainerScreen(6), "combined respawn + bit 1 closes no container");
+            check(!HostCoreRuntime.closesContainerScreen(10), "combined leave bed + bit 1 closes no container");
+            checkEq(0, HostCoreRuntime.screenButtonBits(false, false), "no button");
+            checkEq(8, HostCoreRuntime.screenButtonBits(true, false), "death screen button bit");
+            checkEq(16, HostCoreRuntime.screenButtonBits(false, true), "sleeping screen button bit");
+            checkEq(24, HostCoreRuntime.screenButtonBits(true, true), "both button bits");
+            int deathWord = HostCoreRuntime.screenOpenWord(true, false, false)
+                | HostCoreRuntime.screenButtonBits(true, false);
+            int bedWord = HostCoreRuntime.screenOpenWord(true, false, false)
+                | HostCoreRuntime.screenButtonBits(false, true);
+            checkEq(1, deathWord & 5, "death screen preserves vanilla-only (word & 5) == 1");
+            checkEq(1, bedWord & 5, "sleeping screen preserves vanilla-only (word & 5) == 1");
+            checkEq(0, deathWord & 2, "death screen is not a container screen");
+            checkEq(0, bedWord & 2, "sleeping screen is not a container screen");
+            // Short press payload is rejected and does not reach the listener.
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, HostCoreRuntime.OPEN_SCREEN_FLAG_RESPAWN, new byte[8], 0, 8)),
+                "push short respawn press");
+            checkEq(1, rt.drainClientCommands(), "drained short respawn press");
+            checkEq(commands + 3, legacyCalls.get(), "short press payload dropped");
+
             // 6. Works with null listener and clears state on shutdown.
             rt.setClientCommandListener(null);
             check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(

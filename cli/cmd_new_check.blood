@@ -2151,7 +2151,7 @@ pub fn skill_markdown() -> str {
     b.push_str("9. **`marrow.WorldWrite`** *(`.WorldWrite`)*: `set_block`, `fill_box`, `spawn_entity`, `apply_damage`, `play_sound`, `drop_item`, `storage_transfer`, `mark_section_dirty`, `act`.\n")
     b.push_str("10. **`marrow.Save`** *(`.Save`, Common)*: `save_blob`, `load_blob`, `mark_dirty`, `cfg_get`, `cfg_set`.\n")
     b.push_str("11. **`marrow.Data`** *(`.WorldRead`, `.Assets`, `.Gen`, or `.Machine`)*: `tag_has`, `recipe_count`, `find_def_id`, `canonical_hash`, `read_clot_section`.\n")
-    b.push_str("12. **`marrow.InputWrite`** *(`.InputWrite`, Client)*: `action_set_held`, `action_click`, `turn_view` (drives vanilla `KeyMapping`s and local player turn; never provided to `.Server` hooks).\n")
+    b.push_str("12. **`marrow.InputWrite`** *(`.InputWrite`, Client)*: `action_set_held`, `action_click`, `turn_view`, `respawn`, `leave_bed` (drives vanilla `KeyMapping`s, local player turn, and death/sleeping screen buttons; never provided to `.Server` hooks).\n")
     b.push_str("13. **`marrow.MenuWrite`** *(`.MenuWrite`, Client)*: `menu_click`, `menu_button`, `menu_place_recipe`, `menu_select_trade` (queued open-menu actions via `MultiPlayerGameMode`; never provided to `.Server` hooks).\n")
     b.push_str("14. **`marrow.Audio`** *(`.Audio`, Client)*: `stream_open`, `stream_write`, `stream_place`, `stream_spread`, `stream_queued`, `stream_close` (48 kHz mono `i16` PCM streaming; never provided to `.Server` hooks).\n")
     b.push_str("15. **`marrow.Mic`** *(`.Mic`, Client)*: `mic_open`, `mic_close`, `mic_state`, `mic_read`, `mic_device` (48 kHz mono `i16` PCM capture; never provided to `.Server` hooks).\n")

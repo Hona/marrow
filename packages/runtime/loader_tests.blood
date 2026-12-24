@@ -664,7 +664,13 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 214u32
+        assert total_ops == 216u32
+
+        // Contiguous InputWrite opcodes through OP_INPUT_WRITE_LEAVE_BED (0x0B05) and bounds check at 0x0B06.
+        let iw_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_INPUT_WRITE)
+        assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_RESPAWN) == iw_bit
+        assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, marrow.OP_INPUT_WRITE_LEAVE_BED) == iw_bit
+        assert required_cap_for_op(abi_vtable.SVC_INPUT_WRITE, 0x0B06u32) == 0u64
 
         // Contiguous Audio opcodes through OP_AUDIO_STREAM_SPREAD (0x0D06) and bounds check at 0x0D07.
         let au_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_AUDIO)
@@ -7612,9 +7618,9 @@ test "open_local_screen opens a mod screen without a player or a server" {
 
         // Nothing changes for id 0, over any open screen (vanilla, container, or Marrow), or when the ring is full.
         assert !rtw_open_local_screen(mut b, 0u16)
-        let shown_states: [u32; 3] = [1u32, 3u32, 5u32]
+        let shown_states: [u32; 5] = [1u32, 3u32, 5u32, 9u32, 17u32]
         let si: u64 = 0u64
-        while si < 3u64 {
+        while si < 5u64 {
             raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, shown_states[si])
             assert !rtw_open_local_screen(mut b, 7u16)
             assert dual_ring_cmd_pop(cc, mut buf).is_none()
@@ -7939,9 +7945,9 @@ test "close_local_screen closes only a container or Marrow screen and says wheth
         let buf: [u8; 32] = [0u8; 32]
 
         // Nothing open, then a vanilla screen that is no container (pause, chat, death, sleeping).
-        let others: [u32; 2] = [0u32, 1u32]
+        let others: [u32; 4] = [0u32, 1u32, 9u32, 17u32]
         let i: u64 = 0u64
-        while i < 2u64 {
+        while i < 4u64 {
             raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, others[i])
             provide { LiveMrtInvoker(seen) } {
                 provide { marrow.BmodUiLayer(vctx) } {
@@ -10890,6 +10896,8 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         // 1. Capability denial when mod lacks .InputWrite.
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_fwd_on, mut empty_out) == abi_vtable.SVC_ERR_DENIED
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_CLICK, req_fwd, mut empty_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_RESPAWN, "", mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_LEAVE_BED, "", mut out1) == abi_vtable.SVC_ERR_DENIED
 
         // 2. Grant .InputWrite to slot_a; verify .Server hook denial (both mask and is_server_hook guard).
         RtC.mrt_slot_caps_set(slot_a, rw_caps, BMOD_SLOT_FLAG_ACTIVE)
@@ -10901,6 +10909,8 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
             rt_slot_put<HostBridge>(bh, move bs)
         }
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_fwd_on, mut empty_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_RESPAWN, "", mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_LEAVE_BED, "", mut out1) == abi_vtable.SVC_ERR_DENIED
         {
             let bs: HostBridge = rt_slot_take<HostBridge>(bh)
             bs.is_server_hook = false
@@ -10923,6 +10933,9 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         wire.put_f32_le(mut bad_turn, 0u64, 1.0f32)
         wire.put_u32_le(mut bad_turn, 4u64, 0x7F80_0000u32)
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_TURN_VIEW, bad_turn, mut empty_out) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_RESPAWN, req_fwd, mut out1) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_LEAVE_BED, req_fwd, mut out1) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot_a, marrow.OP_INPUT_WRITE_LEAVE_BED, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_TOO_SMALL
 
         // 4. view_angles returns published local player (yaw, pitch).
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT, slot_a, marrow.OP_INPUT_VIEW_ANGLES, "", mut out8) >= 0i32
@@ -11014,6 +11027,87 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         }
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_9_off, mut empty_out) == abi_vtable.SVC_ERR_OK
 
+        // 6c. Respawn and Leave Bed: gated on HF_MC_SCREEN_OPEN bits 3/4 with vanilla screen (word & 5) == 1,
+        //     re-checked on flush, retained when dual client ring is unbound, and cleared on cleanup.
+        let pressed: [u8; 1] = [9u8]
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_RESPAWN, "", mut pressed) == 1i32 && pressed[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_LEAVE_BED, "", mut pressed) == 1i32 && pressed[0u64] == 0u8
+        let fr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert fr != 0u64
+        defer RtC.mrt_free(fr)
+        {
+            let bf: HostBridge = rt_slot_take<HostBridge>(bh)
+            bf.frame_addr = fr
+            rt_slot_put<HostBridge>(bh, move bf)
+        }
+        let refused_words: [u32; 6] = [0u32, 1u32, 3u32, 5u32, 8u32, 13u32]
+        let ri: u64 = 0u64
+        while ri < 6u64 {
+            raw_write_u32(fr + wire.HF_MC_SCREEN_OPEN, refused_words[ri])
+            assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_RESPAWN, "", mut pressed) == 1i32 && pressed[0u64] == 0u8
+            assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_LEAVE_BED, "", mut pressed) == 1i32 && pressed[0u64] == 0u8
+            ri += 1u64
+        }
+        // Death screen with active respawn button (bit 0 | bit 3 = 9).
+        raw_write_u32(fr + wire.HF_MC_SCREEN_OPEN, 9u32)
+        // Too-small or null output buffer fails before queueing a press.
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot_b, marrow.OP_INPUT_WRITE_RESPAWN, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot_b, marrow.OP_INPUT_WRITE_RESPAWN, 0u64, 0u32, 0u64, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        {
+            let bf: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert bf.mod_screen_presses[slot_b.to_u64()] == 0u16
+            assert !rt_input_write_press_screen(mut bf, slot_b, 0u16)
+            assert !rt_input_write_press_screen(mut bf, slot_b, 1u16)
+            assert !rt_input_write_press_screen(mut bf, slot_b, 5u16)
+            assert !rt_input_write_press_screen(mut bf, MAX_MOD_SLOTS, RT_SCREEN_PRESS_RESPAWN)
+            rt_slot_put<HostBridge>(bh, move bf)
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_LEAVE_BED, "", mut pressed) == 1i32 && pressed[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_RESPAWN, "", mut pressed) == 1i32 && pressed[0u64] == 1u8
+        {
+            let bf: HostBridge = rt_slot_take<HostBridge>(bh)
+            bf.screen_open = true
+            // Unbound dual client ring retains the still-shown press and reports false.
+            bf.ring_routes.client_cmd = 0u64
+            assert !rt_flush_pending_input_write(mut bf)
+            assert bf.mod_screen_presses[slot_b.to_u64()] == RT_SCREEN_PRESS_RESPAWN
+            bf.ring_routes.client_cmd = cc
+            assert rt_flush_pending_input_write(mut bf)
+            assert rt_flush_pending_input_write(mut bf)
+            assert bf.mod_screen_presses[slot_b.to_u64()] == 0u16
+            rt_slot_put<HostBridge>(bh, move bf)
+        }
+        let .Some((op_r, fl_r, n_r)) = dual_ring_cmd_pop(cc, mut cbuf) else { assert false; return }
+        assert op_r == wire.CMD_OPEN_SCREEN && fl_r == 4u16 && n_r == 16u32
+        assert dual_ring_cmd_pop(cc, mut cbuf).is_none()
+        // If the button disappears before flush, the queued press is dropped without sending.
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_RESPAWN, "", mut pressed) == 1i32 && pressed[0u64] == 1u8
+        raw_write_u32(fr + wire.HF_MC_SCREEN_OPEN, 1u32)
+        {
+            let bf: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert rt_flush_pending_input_write(mut bf)
+            assert bf.mod_screen_presses[slot_b.to_u64()] == 0u16
+            rt_slot_put<HostBridge>(bh, move bf)
+        }
+        assert dual_ring_cmd_pop(cc, mut cbuf).is_none()
+        // Sleeping screen with active Leave Bed button (bit 0 | bit 4 = 17).
+        raw_write_u32(fr + wire.HF_MC_SCREEN_OPEN, 17u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_RESPAWN, "", mut pressed) == 1i32 && pressed[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_LEAVE_BED, "", mut pressed) == 1i32 && pressed[0u64] == 1u8
+        {
+            let bf: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert rt_flush_pending_input_write(mut bf)
+            bf.screen_open = false
+            rt_slot_put<HostBridge>(bh, move bf)
+        }
+        let .Some((op_l, fl_l, n_l)) = dual_ring_cmd_pop(cc, mut cbuf) else { assert false; return }
+        assert op_l == wire.CMD_OPEN_SCREEN && fl_l == 8u16 && n_l == 16u32
+        assert dual_ring_cmd_pop(cc, mut cbuf).is_none()
+        // Queue respawn for both slot_a and slot_b to verify per-slot quarantine and reload cleanup below.
+        raw_write_u32(fr + wire.HF_MC_SCREEN_OPEN, 9u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_RESPAWN, "", mut pressed) == 1i32 && pressed[0u64] == 1u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_b, marrow.OP_INPUT_WRITE_RESPAWN, "", mut pressed) == 1i32 && pressed[0u64] == 1u8
+
         // 7. Quarantine clears stuck holds, queued clicks, and queued turns for slot_b only.
         let ldr: BmodLoader = BmodLoader.new()
         ldr.slots[slot_a.to_u64()].active = true
@@ -11029,6 +11123,8 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
             let bc: HostBridge = rt_slot_take<HostBridge>(bh)
             assert bc.mod_held_actions[slot_b.to_u64()] == 0u32
             assert bc.mod_click_actions[slot_b.to_u64()] == 0u32
+            assert bc.mod_screen_presses[slot_b.to_u64()] == 0u16
+            assert bc.mod_screen_presses[slot_a.to_u64()] == RT_SCREEN_PRESS_RESPAWN
             assert bc.mod_turn_dyaw[slot_b.to_u64()] == 0.0f32
             assert bc.mod_turn_dpitch[slot_b.to_u64()] == 0.0f32
             assert bc.mod_held_union == (1u32 << 4u32)
@@ -11043,15 +11139,23 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
             let bc: HostBridge = rt_slot_take<HostBridge>(bh)
             assert bc.mod_held_union == 0u32
             assert bc.mod_click_actions[slot_a.to_u64()] == 0u32
+            assert bc.mod_screen_presses[slot_a.to_u64()] == 0u16
             assert bc.mod_turn_dyaw[slot_a.to_u64()] == 0.0f32
             bc.raw_actions = 1u32 << 4u32
             rt_slot_put<HostBridge>(bh, move bc)
         }
+        raw_write_u32(fr + wire.HF_MC_SCREEN_OPEN, 17u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_LEAVE_BED, "", mut pressed) == 1i32 && pressed[0u64] == 1u8
         assert lt_raw_mrt_call(abi_vtable.SVC_INPUT_WRITE, slot_a, marrow.OP_INPUT_WRITE_ACTION_SET_HELD, hold_jump_on, mut empty_out) == abi_vtable.SVC_ERR_OK
         assert unload_bmod_slot(mut ldr, slot_a)
         {
             let bc: HostBridge = rt_slot_take<HostBridge>(bh)
             assert bc.mod_held_union == 0u32
+            assert bc.mod_screen_presses[slot_a.to_u64()] == 0u16
+            assert rt_input_write_press_screen(mut bc, slot_a, RT_SCREEN_PRESS_LEAVE_BED)
+            rt_input_write_clear_all(mut bc)
+            assert bc.mod_screen_presses[slot_a.to_u64()] == 0u16
+            bc.frame_addr = 0u64
             assert rt_input_effective_actions(bc) == (1u32 << 4u32)
             rt_slot_put<HostBridge>(bh, move bc)
         }

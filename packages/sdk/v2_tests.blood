@@ -2155,6 +2155,37 @@ test "SimHost Input logical actions and InputWrite actuation" {
     }
 }
 
+test "SimHost InputWrite respawn and leave_bed clear only matching local player flag" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+    provide { SimHost(s) } {
+        assert !InputWrite.respawn()
+        assert !InputWrite.leave_bed()
+    }
+    let v: PlayerVitals = player_vitals_empty()
+    v.flags = PLAYER_FLAG_DEAD | PLAYER_FLAG_SNEAKING
+    sim_set_player_vitals(s, LOCAL_PLAYER_ID, .Some(v))
+    provide { SimHost(s) } {
+        assert !InputWrite.leave_bed()
+        assert InputWrite.respawn()
+        assert !InputWrite.respawn()
+        let .Some(after_dead) = WorldRead.player_vitals(LOCAL_PLAYER_ID) else { assert false; return }
+        assert after_dead.flags == PLAYER_FLAG_SNEAKING
+    }
+    let vs: PlayerVitals = player_vitals_empty()
+    vs.flags = PLAYER_FLAG_SLEEPING | PLAYER_FLAG_SNEAKING
+    sim_set_player_vitals(s, LOCAL_PLAYER_ID, .Some(vs))
+    provide { SimHost(s) } {
+        assert !InputWrite.respawn()
+        assert InputWrite.leave_bed()
+        assert !InputWrite.leave_bed()
+        let .Some(after_sleep) = WorldRead.player_vitals(LOCAL_PLAYER_ID) else { assert false; return }
+        assert after_sleep.flags == PLAYER_FLAG_SNEAKING
+    }
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0xF500312FC3B2E8B3u64)
+}
+
 test "issue_123_sim_host_menu_read_and_write" {
     let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
     defer sim_close(move s)

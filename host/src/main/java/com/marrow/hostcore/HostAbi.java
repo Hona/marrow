@@ -492,7 +492,7 @@ public final class HostAbi {
     public static final long HF_MOUSE_BUTTONS = 0x180L;
     /** cursor_grabbed: u32 (1 when Minecraft currently grabs the mouse cursor). */
     public static final long HF_CURSOR_GRABBED = 0x184L;
-    /** mc_screen_open: u32 (bit 0: a screen is open; bit 1: a vanilla container screen; bit 2: a Marrow screen). */
+    /** mc_screen_open: u32 (bit 0: a screen is open; bit 1: a vanilla container screen; bit 2: a Marrow screen; bit 3: a death screen whose respawn button is active; bit 4: a sleeping screen whose Leave Bed button is active). */
     public static final long HF_MC_SCREEN_OPEN = 0x188L;
     /** chunk_dirty: u32 (non-zero when chunks rebuilt since previous frame). */
     public static final long HF_CHUNK_DIRTY = 0x18CL;
@@ -875,7 +875,7 @@ public final class HostAbi {
     public static final int CMD_INVENTORY_DELTA = 9;
     /** 16 B header + count * 16 B ResourceStack: dim:i16, count:u16, vel_packed:u32, pos64:u64. */
     public static final int CMD_DROP_ITEMS = 10;
-    /** 16 B: player:u16, screen:u16, dim:i32, pos64:u64. Flags: bit 0 open, bit 1 also close the vanilla container screen. */
+    /** 16 B: player:u16, screen:u16, dim:i32, pos64:u64. Flags: bit 0 open, bit 1 also close the vanilla container screen; without bit 0, bit 2 presses Respawn and bit 3 presses Leave Bed without changing screen state. */
     public static final int CMD_OPEN_SCREEN = 11;
     /** 8 B header + count * 16 B (x,y,z,rgba): part_id:u32, count:u32. */
     public static final int CMD_PARTICLE_BATCH = 12;

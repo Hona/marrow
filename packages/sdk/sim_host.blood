@@ -2941,6 +2941,25 @@ pub fn sim_set_player_vitals(
     })
 }
 
+/// Simulates pressing the death or sleeping screen button for the local player: when
+/// `st.local_player_vitals` has `flag` set, clears `flag` (keeping any `LOCAL_PLAYER_ID` entry in
+/// `st.players` aligned) and returns `true`.
+pub fn sim_press_screen_button_locked(mut st: SimState, flag: u32) -> bool {
+    let .Some(v) = st.local_player_vitals else {
+        return false
+    }
+    if (v.flags & flag) == 0u32 {
+        return false
+    }
+    let next: PlayerVitals = v
+    next.flags = v.flags & (~flag)
+    st.local_player_vitals = .Some(next)
+    if find_player_idx(st, LOCAL_PLAYER_ID) is .Some(i) {
+        st.players[i].vitals = .Some(next)
+    }
+    true
+}
+
 /// Replaces the simulated active status effects returned by `WorldRead.player_effects(player_id, ..)`
 /// on `SimHost` (clamped to `PLAYER_MAX_EFFECTS` = `64`). Pass `LOCAL_PLAYER_ID` (`0`) to set the
 /// local player's effects (even without `sim_add_player`). Ignored for non-zero `player_id` when
