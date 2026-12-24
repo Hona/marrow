@@ -1,0 +1,247 @@
+{
+  "schema_version": "marrow.mc264_receipt/1",
+  "generated_at": "2026-12-24T04:55:00Z",
+  "repo_head": "2b8c1d757f95499f2465be394a5c335da4c85414",
+  "minecraft_version": "26.4.1",
+  "client_jar_sha1": "c51ee711a01fe08367403248f57ab6be85b372ac",
+  "machine": {
+    "id": "air",
+    "os": "macOS 27.0.1 (26A434)",
+    "cpu_gpu": "Apple M4 (fanless MacBook Air)",
+    "memory_bytes": 25769803776,
+    "display": "2560x1664 Retina (60 Hz, 2x scale)",
+    "jdk": "25.0.5.1 (Mojang)"
+  },
+  "protocol": {
+    "world": "bench264",
+    "seed": 2641,
+    "camera": [
+      -329.5,
+      70,
+      92.5,
+      0,
+      0
+    ],
+    "world_time_ticks": 4500,
+    "resolution_physical": [
+      1280,
+      720
+    ],
+    "resolution_logical": [
+      640,
+      360
+    ],
+    "render_distance": 12,
+    "simulation_distance": 12,
+    "settle_ms": 8000,
+    "wait_chunks": true,
+    "warmup_frames": 300,
+    "duration_ms": 10000,
+    "runs_per_arm": 3,
+    "interleaved": true,
+    "vsync": false,
+    "max_fps_option": 260,
+    "clouds": false,
+    "hide_hud": true,
+    "hide_hand": true,
+    "audio_driver": "null",
+    "heap_mb": 4096,
+    "gc": "G1GC"
+  },
+  "cametallayer_swapchain_single_trial": {
+    "note": "On macOS 27.0.1, standalone CAMetalLayer probes confirm WindowServer paces nextDrawable at 120 Hz (hidden/unfocused) and 60 Hz (visible/key) even with displaySyncEnabled=NO and maximumDrawableCount=3. Both native Metal 3 and MoltenVK hit the 120 Hz ceiling; OpenGL uses CGLFlushDrawable and is uncapped.",
+    "metal_native": {
+      "frames": 1198,
+      "avg_fps": 119.8,
+      "med_fps": 122.3,
+      "p1_low_fps": 105.6,
+      "min_ms": 2.04,
+      "capped": true,
+      "backend": "Metal 3 (Marrow native)"
+    },
+    "vulkan_moltenvk": {
+      "frames": 1200,
+      "avg_fps": 120,
+      "med_fps": 121.1,
+      "p1_low_fps": 105.5,
+      "min_ms": 1.91,
+      "capped": true,
+      "backend": "Vulkan 1.2.350 MoltenVK 1.4.2"
+    },
+    "opengl": {
+      "frames": 1984,
+      "avg_fps": 198.3,
+      "med_fps": 207.2,
+      "p1_low_fps": 115.1,
+      "min_ms": 3.46,
+      "capped": false,
+      "backend": "OpenGL 4.1 Metal - 91.7"
+    }
+  },
+  "offscreen_fence_in_flight_3": {
+    "note": "Uses host/probe/OffscreenSurfaceAgent.java (-Dbench.offscreen.inFlight=3) wrapping FrontendGpuSurface.backend identically on all 3 backends: skips CAMetalLayer.nextDrawable and awaits the 3-frame-old GpuFence after CommandEncoderBackend.submit(). Do NOT publish as a public headline on marrowmc.com until (a) METAL's 1414 -> 1054 -> 698 drift is re-run with thermal cooldowns and GPU timestamp telemetry, and (b) MoltenVK's MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS / pipelining limit is checked.",
+    "metal_native": {
+      "backend": "Metal 3 (Marrow native)",
+      "median_of_3": {
+        "avg_fps": 1053.9,
+        "med_fps": 1122.2,
+        "p1_low_fps": 394.7
+      },
+      "trials": [
+        {
+          "id": "METAL_t1",
+          "frames": 14145,
+          "avg_fps": 1414.4,
+          "med_fps": 1371.3,
+          "p1_low_fps": 741.5,
+          "p01_low_fps": 570,
+          "chunks_settled": true,
+          "verify_png_bytes": 691371
+        },
+        {
+          "id": "METAL_t4",
+          "frames": 10540,
+          "avg_fps": 1053.9,
+          "med_fps": 1122.2,
+          "p1_low_fps": 394.7,
+          "p01_low_fps": 228.2,
+          "chunks_settled": true,
+          "verify_png_bytes": 690748
+        },
+        {
+          "id": "METAL_t7",
+          "frames": 6980,
+          "avg_fps": 698,
+          "med_fps": 772.5,
+          "p1_low_fps": 225.9,
+          "p01_low_fps": 136.3,
+          "chunks_settled": true,
+          "verify_png_bytes": 691168
+        }
+      ],
+      "strict_fence_assert_5s_check": {
+        "id": "METAL_if3_chk",
+        "frames": 3682,
+        "avg_fps": 736.4,
+        "med_fps": 822.7,
+        "p1_low_fps": 201.8,
+        "p01_low_fps": 82.5,
+        "chunks_settled": true,
+        "verify_png_bytes": 690976
+      }
+    },
+    "vulkan_moltenvk": {
+      "backend": "Vulkan 1.2.350 MoltenVK 1.4.2",
+      "median_of_3": {
+        "avg_fps": 286.8,
+        "med_fps": 296.8,
+        "p1_low_fps": 150.8
+      },
+      "trials": [
+        {
+          "id": "VULKAN_t2",
+          "frames": 2783,
+          "avg_fps": 278.3,
+          "med_fps": 280.7,
+          "p1_low_fps": 132.1,
+          "p01_low_fps": 100.3,
+          "chunks_settled": true,
+          "verify_png_bytes": 691006
+        },
+        {
+          "id": "VULKAN_t5",
+          "frames": 2868,
+          "avg_fps": 286.8,
+          "med_fps": 296.8,
+          "p1_low_fps": 150.8,
+          "p01_low_fps": 113.9,
+          "chunks_settled": true,
+          "verify_png_bytes": 691066
+        },
+        {
+          "id": "VULKAN_t8",
+          "frames": 2869,
+          "avg_fps": 286.9,
+          "med_fps": 301.5,
+          "p1_low_fps": 157.2,
+          "p01_low_fps": 112.3,
+          "chunks_settled": true,
+          "verify_png_bytes": 690797
+        }
+      ]
+    },
+    "opengl": {
+      "backend": "OpenGL 4.1 Metal - 91.7",
+      "median_of_3": {
+        "avg_fps": 244.8,
+        "med_fps": 267,
+        "p1_low_fps": 130.1
+      },
+      "trials": [
+        {
+          "id": "OPENGL_t3",
+          "frames": 2448,
+          "avg_fps": 244.8,
+          "med_fps": 267,
+          "p1_low_fps": 113.4,
+          "p01_low_fps": 94,
+          "chunks_settled": true,
+          "verify_png_bytes": 691119
+        },
+        {
+          "id": "OPENGL_t6",
+          "frames": 2265,
+          "avg_fps": 226.4,
+          "med_fps": 234.4,
+          "p1_low_fps": 135.6,
+          "p01_low_fps": 97.5,
+          "chunks_settled": true,
+          "verify_png_bytes": 691061
+        },
+        {
+          "id": "OPENGL_t9",
+          "frames": 2652,
+          "avg_fps": 265.1,
+          "med_fps": 273.5,
+          "p1_low_fps": 130.1,
+          "p01_low_fps": 78,
+          "chunks_settled": true,
+          "verify_png_bytes": 691300
+        }
+      ]
+    }
+  },
+  "offscreen_fence_in_flight_1_5s_check": {
+    "note": "Strict synchronous 1-frame-in-flight GpuFence check (5 s, throws if awaitCompletion returns false). Zero CPU/GPU overlap.",
+    "metal_native": {
+      "frames": 1359,
+      "avg_fps": 271.6,
+      "med_fps": 285.5,
+      "p1_low_fps": 151.6,
+      "p01_low_fps": 95.9,
+      "min_ms": 2.849,
+      "chunks_settled": true,
+      "verify_png_bytes": 690959
+    },
+    "vulkan_moltenvk": {
+      "frames": 1368,
+      "avg_fps": 273.5,
+      "med_fps": 283.6,
+      "p1_low_fps": 173.7,
+      "p01_low_fps": 100.2,
+      "min_ms": 2.483,
+      "chunks_settled": true,
+      "verify_png_bytes": 691159
+    },
+    "opengl": {
+      "frames": 1338,
+      "avg_fps": 267.6,
+      "med_fps": 281.2,
+      "p1_low_fps": 173.1,
+      "p01_low_fps": 106.1,
+      "min_ms": 2.03,
+      "chunks_settled": true,
+      "verify_png_bytes": 690828
+    }
+  }
+}

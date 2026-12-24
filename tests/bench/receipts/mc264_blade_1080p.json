@@ -1,0 +1,130 @@
+{
+  "schema_version": "marrow.mc264_receipt/1",
+  "generated_at": "2026-12-24T04:30:00Z",
+  "repo_head": "2b8c1d757f95499f2465be394a5c335da4c85414",
+  "minecraft_version": "26.4.1",
+  "client_jar_sha1": "c51ee711a01fe08367403248f57ab6be85b372ac",
+  "machine": {
+    "id": "blade",
+    "os": "Windows",
+    "gpu": "NVIDIA GeForce RTX 3080 Ti Laptop GPU",
+    "driver": "NVIDIA 621.47",
+    "jdk": "25 (java-runtime-epsilon)"
+  },
+  "protocol": {
+    "world": "bench264",
+    "seed": 2641,
+    "camera": [
+      -329.5,
+      70,
+      92.5,
+      0,
+      0
+    ],
+    "world_time_ticks": 4500,
+    "resolution": [
+      1920,
+      1080
+    ],
+    "render_distance": 12,
+    "simulation_distance": 12,
+    "settle_ms": 10000,
+    "wait_chunks": true,
+    "warmup_frames": 300,
+    "duration_ms": 10000,
+    "runs_per_arm": 3,
+    "interleaved": true,
+    "present_mode": "swapchain_headless_sdl3",
+    "vsync": false,
+    "max_fps_option": 260,
+    "clouds": false,
+    "hide_hud": true,
+    "hide_hand": true,
+    "audio_driver": "null",
+    "heap_mb": 4096,
+    "gc": "G1GC"
+  },
+  "arms": {
+    "vulkan": {
+      "backend": "Vulkan 1.4.357 NVIDIA 621.47",
+      "renderer": "NVIDIA GeForce RTX 3080 Ti Laptop GPU",
+      "median_of_3": {
+        "avg_fps": 620.6,
+        "med_fps": 657.5,
+        "p1_low_fps": 335.7
+      },
+      "trials": [
+        {
+          "id": "VULKAN_t3",
+          "frames": 6079,
+          "avg_fps": 607.8,
+          "med_fps": 645.3,
+          "p1_low_fps": 318,
+          "chunks_settled": true,
+          "verify_png_bytes": 1289472
+        },
+        {
+          "id": "VULKAN_t5",
+          "frames": 6207,
+          "avg_fps": 620.6,
+          "med_fps": 657.5,
+          "p1_low_fps": 335.7,
+          "chunks_settled": true,
+          "verify_png_bytes": 1288421
+        },
+        {
+          "id": "VULKAN_t7",
+          "frames": 6313,
+          "avg_fps": 631.3,
+          "med_fps": 668.9,
+          "p1_low_fps": 354,
+          "chunks_settled": true,
+          "verify_png_bytes": 1290451
+        }
+      ]
+    },
+    "opengl": {
+      "backend": "OpenGL 3.3.0 NVIDIA 621.47",
+      "renderer": "NVIDIA GeForce RTX 3080 Ti Laptop GPU/PCIe/SSE2",
+      "median_of_3": {
+        "avg_fps": 369.2,
+        "med_fps": 384.3,
+        "p1_low_fps": 242.5
+      },
+      "trials": [
+        {
+          "id": "OPENGL_t4",
+          "frames": 3684,
+          "avg_fps": 368.4,
+          "med_fps": 379.8,
+          "p1_low_fps": 246.3,
+          "chunks_settled": true,
+          "verify_png_bytes": 1289636
+        },
+        {
+          "id": "OPENGL_t6",
+          "frames": 3732,
+          "avg_fps": 373.1,
+          "med_fps": 386.4,
+          "p1_low_fps": 242.5,
+          "chunks_settled": true,
+          "verify_png_bytes": 1290133
+        },
+        {
+          "id": "OPENGL_t8",
+          "frames": 3693,
+          "avg_fps": 369.2,
+          "med_fps": 384.3,
+          "p1_low_fps": 228,
+          "chunks_settled": true,
+          "verify_png_bytes": 1287453
+        }
+      ]
+    }
+  },
+  "notes": [
+    "Baseline unmodified Minecraft 26.4.1 Renderpearl comparison (no Marrow mods loaded).",
+    "Vulkan vs OpenGL median-of-3 delta: +68.1% avg, +71.1% median, +38.4% 1% low.",
+    "Initial t1/t2 trials did not produce JSON and were replaced by interleaved t7/t8 for 3/3 valid settled trials per arm."
+  ]
+}
