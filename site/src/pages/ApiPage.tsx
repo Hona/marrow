@@ -31,7 +31,7 @@ const FALLBACK_TIER_META: readonly TierMeta[] = [
   { tier: 0, short: "Bedrock", label: "Universal Bedrock", desc: "Zero-dependency primitives and zero-allocation helpers (caps: [], deps: [])." },
   { tier: 1, short: "Core", label: "OS Shim, Core Codecs & Algebra", desc: "Wire codecs, math, imaging, NBT, compression, config, text, and pure-Blood GL contracts." },
   { tier: 2, short: "Foundations", label: "Engine, Compiler & Game Foundations", desc: "Content, manifests, GLSL pass graphs, AOT patches, mappings, components, and datapacks." },
-  { tier: 3, short: "SDK & GPU", label: "SDK, GPU & World Pipelines", desc: "The 12-service capability-split marrow mod SDK, GPU backend, world mirrors, spatial pools, and worldgen." },
+  { tier: 3, short: "SDK & GPU", label: "SDK, GPU & World Pipelines", desc: "The 13-service capability-split marrow mod SDK, GPU backend, world mirrors, spatial pools, and worldgen." },
   { tier: 4, short: "UI", label: "Immediate-Mode UI Kernel", desc: "Integer-snapped UI kernel emitting semantic trees for native Minecraft rendering." },
   { tier: 5, short: "Kits & CLI", label: "Widget Kits, Agent & CLI", desc: "Vanilla and studio widget kits, headless automation agent, and the marrow CLI." },
   { tier: 6, short: "Mods", label: "Standalone Mods & Examples", desc: "First-party mods, clean-room ports, and starter examples." },

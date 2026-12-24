@@ -1062,6 +1062,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                 marrow.Save = BmodSaveLayer(ctx),
                 marrow.Data = BmodDataLayer(ctx),
                 marrow.InputWrite = BmodInputWriteLayer(ctx),
+                marrow.MenuWrite = BmodMenuWriteLayer(ctx),
             } {
                 match svc {
                     0u32 => {
@@ -1112,6 +1113,12 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert Ui.gui_screen_id() == 0u32
                         assert !Ui.set_clipboard("blocked")
                         assert !Ui.send_chat("blocked")
+                        assert Ui.menu_info().is_none()
+                        let ms: [StackHandle; 2] = [stack_handle_empty(); 2]
+                        assert Ui.menu_slots(mut ms) == 0u32
+                        assert stack_handle_is_empty(Ui.menu_carried())
+                        let md: [i32; 2] = [0i32; 2]
+                        assert Ui.menu_data(mut md) == 0u32
                         assert Ui.tokens() == theme.vanilla_light()
                         assert !Ui.hit_test(r0)
                         assert Ui.text_edit("e", "keep", "", 8u32, r0, 0u8).value == "keep"
@@ -1185,6 +1192,11 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         InputWrite.action_set_held(ACTION_FORWARD, true)
                         InputWrite.action_click(ACTION_ATTACK)
                         InputWrite.turn_view(5.0f32, -2.0f32)
+                    },
+                    12u32 => {
+                        assert !MenuWrite.menu_click(1i32, 0i32, 0i32, MENU_CLICK_PICKUP)
+                        assert !MenuWrite.menu_button(1i32, 0i32)
+                        assert !MenuWrite.menu_place_recipe(1i32, 1u32, false)
                     },
                     _ => { assert false },
                 }

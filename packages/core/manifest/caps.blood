@@ -22,6 +22,8 @@ pub const CAP_MACHINE: u64 = 1u64 << 8u32
 pub const CAP_HOST: u64 = 1u64 << 9u32
 /// Engine capability: press logical player actions and turn the local player view (client-only).
 pub const CAP_INPUT_WRITE: u64 = 1u64 << 10u32
+/// Engine capability: click slots, buttons, and recipes in the open client container menu (client-only).
+pub const CAP_MENU_WRITE: u64 = 1u64 << 11u32
 
 /// Host capability (privileged): direct filesystem access outside `.clot` and config.
 pub const CAP_FS: u64 = 1u64 << 16u32
@@ -30,8 +32,8 @@ pub const CAP_NET_RAW: u64 = 1u64 << 17u32
 /// Host capability (privileged): spawn external OS processes.
 pub const CAP_PROCESS: u64 = 1u64 << 18u32
 
-/// Bitmask covering all engine capabilities (bits `0..10`).
-pub const CAP_ENGINE_MASK: u64 = 0x0000_07FFu64
+/// Bitmask covering all engine capabilities (bits `0..11`).
+pub const CAP_ENGINE_MASK: u64 = 0x0000_0FFFu64
 /// Bitmask covering all privileged host capabilities (bits `16..18`).
 pub const CAP_HOST_MASK: u64 = 0x0007_0000u64
 /// Bitmask covering all assigned capability bits (engine and host).
@@ -159,6 +161,8 @@ pub fn cap_from_name(name: str) -> Option<u64> {
         .Some(CAP_HOST)
     } else if bytes_eq(key, "InputWrite") {
         .Some(CAP_INPUT_WRITE)
+    } else if bytes_eq(key, "MenuWrite") {
+        .Some(CAP_MENU_WRITE)
     } else if bytes_eq(key, "Fs") {
         .Some(CAP_FS)
     } else if bytes_eq(key, "NetRaw") {
@@ -184,6 +188,7 @@ pub fn cap_name(bit: u32) -> str {
         8u32 => "Machine",
         9u32 => "Host",
         10u32 => "InputWrite",
+        11u32 => "MenuWrite",
         16u32 => "Fs",
         17u32 => "NetRaw",
         18u32 => "Process",
@@ -638,6 +643,8 @@ pub const SVC_BIT_SAVE: u64 = 1u64 << 9u32
 pub const SVC_BIT_DATA: u64 = 1u64 << 10u32
 /// Service group bitmask for `marrow.InputWrite` (matches `abi_vtable.SVC_BIT_INPUT_WRITE`).
 pub const SVC_BIT_INPUT_WRITE: u64 = 1u64 << 11u32
+/// Service group bitmask for `marrow.MenuWrite` (matches `abi_vtable.SVC_BIT_MENU_WRITE`).
+pub const SVC_BIT_MENU_WRITE: u64 = 1u64 << 12u32
 
 /// Services available on both client and server (matches `wire.SdkSide.Common`).
 pub const SVC_MASK_COMMON: u64 = SVC_BIT_CORE
@@ -648,7 +655,7 @@ pub const SVC_MASK_COMMON: u64 = SVC_BIT_CORE
     | SVC_BIT_DATA
 
 /// Client-only services (matches `wire.SdkSide.Client`). Never provided to `.Server` hooks.
-pub const SVC_MASK_CLIENT_ONLY: u64 = SVC_BIT_INPUT | SVC_BIT_UI | SVC_BIT_GPU | SVC_BIT_INPUT_WRITE
+pub const SVC_MASK_CLIENT_ONLY: u64 = SVC_BIT_INPUT | SVC_BIT_UI | SVC_BIT_GPU | SVC_BIT_INPUT_WRITE | SVC_BIT_MENU_WRITE
 
 /// Server-only services (matches `wire.SdkSide.Server`). Never provided to `.Client` hooks.
 pub const SVC_MASK_SERVER_ONLY: u64 = SVC_BIT_ADMIN | SVC_BIT_WORLD_WRITE
@@ -684,7 +691,7 @@ pub const HOOK_SERVER_MASK: u64 = HOOK_VALID_MASK & (~(HOOK_SHARED_MASK | HOOK_C
 
 /// Returns the SDK service bitmask allowed inside `hook_bit` according to its canonical side.
 ///
-/// `.Server` hooks cannot receive `Input`, `InputWrite`, `Ui`, or `Gpu`; `.Client` hooks cannot receive
+/// `.Server` hooks cannot receive `Input`, `InputWrite`, `MenuWrite`, `Ui`, or `Gpu`; `.Client` hooks cannot receive
 /// `Admin` or `WorldWrite`; `.Shared` lifecycle hooks keep all declared services.
 pub fn hook_allowed_svc_mask(hook_bit: u64) -> u64 {
     if (hook_bit & HOOK_SERVER_MASK) != 0u64 && (hook_bit & (HOOK_CLIENT_MASK | HOOK_SHARED_MASK)) == 0u64 {
@@ -740,6 +747,9 @@ pub fn caps_to_svc_mask(caps_mask: u64) -> u64 {
     if (eng & CAP_INPUT_WRITE) != 0u64 {
         out = out | SVC_BIT_INPUT_WRITE
     }
+    if (eng & CAP_MENU_WRITE) != 0u64 {
+        out = out | SVC_BIT_MENU_WRITE
+    }
     out
 }
 
@@ -750,7 +760,7 @@ pub fn caps_to_svc_mask(caps_mask: u64) -> u64 {
 /// `["marrow.Core", "marrow.Ui"]` and never `"marrow.WorldWrite"` or `"marrow.Admin"`.
 pub fn cap_service_names(caps_mask: u64) -> Vec<str> {
     let svc: u64 = caps_to_svc_mask(caps_mask)
-    let out: Vec<str> = Vec.with_capacity<str>(12u64)
+    let out: Vec<str> = Vec.with_capacity<str>(13u64)
     if (svc & SVC_BIT_CORE) != 0u64 {
         out.push("marrow.Core")
     }
@@ -787,11 +797,14 @@ pub fn cap_service_names(caps_mask: u64) -> Vec<str> {
     if (svc & SVC_BIT_INPUT_WRITE) != 0u64 {
         out.push("marrow.InputWrite")
     }
+    if (svc & SVC_BIT_MENU_WRITE) != 0u64 {
+        out.push("marrow.MenuWrite")
+    }
     out
 }
 
 /// Maps a canonical SDK v2 `marrow.*` service name to its `SVC_BIT_*` constant,
-/// or `.None` if `name` is not one of the 12 SDK v3 services.
+/// or `.None` if `name` is not one of the 13 SDK v3 services.
 pub fn svc_bit_from_name(name: str) -> Option<u64> {
     let key: [u8] = name
     if bytes_eq(key, "marrow.Core") {
@@ -818,6 +831,8 @@ pub fn svc_bit_from_name(name: str) -> Option<u64> {
         .Some(SVC_BIT_DATA)
     } else if bytes_eq(key, "marrow.InputWrite") {
         .Some(SVC_BIT_INPUT_WRITE)
+    } else if bytes_eq(key, "marrow.MenuWrite") {
+        .Some(SVC_BIT_MENU_WRITE)
     } else {
         .None
     }
@@ -848,6 +863,8 @@ pub fn svc_required_caps_hint(svc_bit: u64) -> str {
         "one of .WorldRead, .Assets, .Gen, or .Machine"
     } else if svc_bit == SVC_BIT_INPUT_WRITE {
         ".InputWrite"
+    } else if svc_bit == SVC_BIT_MENU_WRITE {
+        ".MenuWrite"
     } else {
         ""
     }

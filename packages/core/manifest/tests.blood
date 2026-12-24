@@ -74,7 +74,8 @@ test "capability bits and helpers" {
     assert CAP_MACHINE == 0x0000_0100u64
     assert CAP_HOST == 0x0000_0200u64
     assert CAP_INPUT_WRITE == 0x0000_0400u64
-    assert CAP_ENGINE_MASK == 0x0000_07FFu64
+    assert CAP_MENU_WRITE == 0x0000_0800u64
+    assert CAP_ENGINE_MASK == 0x0000_0FFFu64
     assert CAP_FS == 0x0001_0000u64
     assert CAP_NET_RAW == 0x0002_0000u64
     assert CAP_PROCESS == 0x0004_0000u64
@@ -94,6 +95,8 @@ test "capability bits and helpers" {
     assert cap_from_name("Host") == .Some(CAP_HOST)
     assert cap_from_name("InputWrite") == .Some(CAP_INPUT_WRITE)
     assert cap_from_name(".InputWrite") == .Some(CAP_INPUT_WRITE)
+    assert cap_from_name("MenuWrite") == .Some(CAP_MENU_WRITE)
+    assert cap_from_name(".MenuWrite") == .Some(CAP_MENU_WRITE)
     assert cap_from_name("Fs") == .Some(CAP_FS)
     assert cap_from_name(".NetRaw") == .Some(CAP_NET_RAW)
     assert cap_from_name("Process") == .Some(CAP_PROCESS)
@@ -104,7 +107,8 @@ test "capability bits and helpers" {
     assert cap_name(0u32) == "Render"
     assert cap_name(9u32) == "Host"
     assert cap_name(10u32) == "InputWrite"
-    assert cap_name(11u32) == ""
+    assert cap_name(11u32) == "MenuWrite"
+    assert cap_name(12u32) == ""
     assert cap_name(16u32) == "Fs"
     assert cap_name(17u32) == "NetRaw"
     assert cap_name(18u32) == "Process"
@@ -1350,7 +1354,8 @@ test "semver overflow integer suffixes and lockfile_v2 digest tamper checks" {
     // Slot mismatch and unknown cap/hook mask bits rejected in lockfile_v2.
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { slot: 1, id: \"a\", version: \"1.0.0\", blake3_hex: \"${valid_hex}\" }] }") == .Some(ManifestError.Syntax { line: 1u32 })
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x0400u64 }] }") == .None
-    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x0800u64 }] }") == .Some(ManifestError.UnknownCap { line: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x0800u64 }] }") == .None
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x1000u64 }] }") == .Some(ManifestError.UnknownCap { line: 1u32 })
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0000_1F00_0000_0000u64 }] }") == .None
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0000_2000_0000_0000u64 }] }") == .Some(ManifestError.Syntax { line: 1u32 })
 
@@ -1999,6 +2004,8 @@ test "hook bits and terrain aliases match wire abi_schema parity" {
     assert CAP_MACHINE == wire.ABI_CAP_MACHINE
     assert CAP_HOST == wire.ABI_CAP_HOST
     assert CAP_INPUT_WRITE == wire.ABI_CAP_INPUT_WRITE
+    assert CAP_MENU_WRITE == wire.ABI_CAP_MENU_WRITE
+    assert CAP_MENU_WRITE == (1u64 << 11u32)
     assert CAP_ENGINE_MASK == wire.ABI_CAP_ENGINE_MASK
     assert CAP_FS == wire.ABI_CAP_FS
     assert CAP_NET_RAW == wire.ABI_CAP_NET_RAW

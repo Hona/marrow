@@ -18,21 +18,22 @@ Marrow is a 100% standalone native Minecraft mod loader in Blood for unmodified 
 Three public concepts: **Marrow** (loader, CLI, SDK), **Bloodstream** (shaders), **`.clot`** (fused `mmap` pack image).
 Mods set `caps: []` in `package.blood` (zero raw OS syscalls) and declare engine caps in `marrow.blood`.
 
-## 1. Capability-Split SDK v3 (`namespace marrow`, 12 Services, Side-Scoped)
+## 1. Capability-Split SDK v3 (`namespace marrow`, 13 Services, Side-Scoped)
 
 1. **`marrow.Core`** *(always granted, Common)*: `tick`, `dt`, `wall_time_ns`, `mc_code`, `log`, `rng_seed`, `cfg_get_str`, `event_context`, `cancel_event`, plus `state_claim`/`state_release`/`state_drop`.
 2. **`marrow.Input`** *(`.Input`, Client)*: `key_down`, `key_just_pressed`, `key_just_released`, `mouse_pos`, `mouse_buttons`, `scroll_delta`, `typed_chars`, `mods_mask`, `action_down`, `action_raw_down`, `action_just_pressed`, `view_angles`.
 3. **`marrow.Assets`** *(`.Assets`)*: `read_asset`, `localize`, `asset_exists`.
 4. **`marrow.Net`** *(`.Net`)*: `send_server`, `send_player`, `send_tracking`, `recv`.
 5. **`marrow.Admin`** *(`.Host`)*: `exec_cmd`, `set_weather`, `set_time`, `broadcast`.
-6. **`marrow.Ui`** *(`.Hud`, Client)*: `viewport`, `surface`, `glyph_run`, `nine_slice`, `item`, `slot`, `sense`, `text_edit`, `tooltip`, `push_clip`, `pop_clip`, `gui_screen_open`, `gui_screen_id`, `set_clipboard`, `send_chat`.
+6. **`marrow.Ui`** *(`.Hud`, Client)*: `viewport`, `surface`, `glyph_run`, `nine_slice`, `item`, `slot`, `sense`, `text_edit`, `tooltip`, `push_clip`, `pop_clip`, `gui_screen_open`, `gui_screen_id`, `set_clipboard`, `send_chat`, `close_local_screen`, `menu_info`, `menu_slots`, `menu_carried`, `menu_data`.
 7. **`marrow.Gpu`** *(`.Render`, Client)*: `camera_pose`, `set_fov`, `set_camera`, `mesh_register`, `mesh_draw_instanced`, `line_draw`, `beam_draw`, `particles_draw`.
 8. **`marrow.WorldRead`** *(`.WorldRead`, Common)*: `get_block`, `is_loaded`, `raycast`, `light_at`, `biome_at`, `redstone_get`, `player_pos(player_id)`, `player_dim(player_id)`, `entity_query_box`.
 9. **`marrow.WorldWrite`** *(`.WorldWrite`)*: `set_block`, `fill_box`, `spawn_entity`, `apply_damage`, `play_sound`, `drop_item`, `storage_transfer`, `mark_section_dirty`.
 10. **`marrow.Save`** *(`.WorldWrite`)*: `save_blob`, `load_blob`, `mark_dirty`, `cfg_get`, `cfg_set`.
 11. **`marrow.Data`** *(`.WorldRead`, `.Assets`, `.Gen`, or `.Machine`)*: `tag_has`, `recipe_count`, `find_def_id`, `canonical_hash`, `read_clot_section`.
 12. **`marrow.InputWrite`** *(`.InputWrite`, Client)*: `action_set_held`, `action_click`, `turn_view` (drives vanilla `KeyMapping`s and local player turn; never provided to `.Server` hooks).
-Test layer **`marrow.SimHost(s)`**: deterministic `< 10 ms` in-memory layer providing all 12 services (zero JVM, zero GL).
+13. **`marrow.MenuWrite`** *(`.MenuWrite`, Client)*: `menu_click`, `menu_button`, `menu_place_recipe` (queued open-menu actions via `MultiPlayerGameMode`; never provided to `.Server` hooks).
+Test layer **`marrow.SimHost(s)`**: deterministic `< 10 ms` in-memory layer providing all 13 services (zero JVM, zero GL).
 Helpers: `sim_new`, `sim_close`, `sim_tap_key`, `sim_set_key`, `sim_click`, `sim_set_slider`, `sim_push_packet`, `sim_advance_frame`.
 
 ## 2. Minimal Mod

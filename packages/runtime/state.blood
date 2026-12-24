@@ -44,6 +44,14 @@ pub const CFG_PORT_MIRROR_RING: str = "marrow.port_mirror_ring"
 /// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_ENTITY_MIRROR_RING: str = "marrow.entity_mirror_ring"
 
+/// Config key carrying the host-published off-heap open client menu mirror (`MMN1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_MENU_MIRROR_RING: str = "marrow.menu_mirror_ring"
+
+/// Config key carrying the host-published off-heap queued client menu action (`MMA1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_MENU_ACTION_RING: str = "marrow.menu_action_ring"
+
 /// Optional `OP_NET_RECV` flag bit (`16 B` request payload) requesting a non-destructive peek
 /// without advancing `RING_READ_OFF` (leaving the queued packet for subsequent readers).
 pub const NET_RECV_FLAG_PEEK: u32 = 1u32 << 0u32
@@ -189,7 +197,7 @@ pub shareable extern service RtC {
     fn mrt_free(addr: u64) = "mrt_free"
     /// Copies `len` bytes from raw address `src_addr` to `dst_addr` (null-checked).
     fn mrt_mem_copy_raw(dst_addr: u64, src_addr: u64, len: u64) = "mrt_mem_copy_raw"
-    /// Returns the 8-byte-aligned off-heap base address of the 152-byte vtable for `slot` (`0..255`).
+    /// Returns the 8-byte-aligned off-heap base address of the 168-byte vtable for `slot` (`0..255`).
     fn mrt_vtable_addr(slot: u32) -> u64 = "mrt_vtable_addr"
     /// Updates the lock-free capability bitmask and active/quarantine flags for `slot` (`0..255`).
     fn mrt_slot_caps_set(slot: u32, caps: u64, flags: u32) = "mrt_slot_caps_set"
@@ -544,6 +552,20 @@ pub struct HostBridge {
     pub entity_mirror_ring_len: u64
     /// Cached raw `CFG_ENTITY_MIRROR_RING` descriptor matching `(entity_mirror_ring_addr, entity_mirror_ring_len)`.
     pub entity_mirror_ring_cfg: str
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_MENU_MIRROR_RING` (`0` when unset).
+    pub menu_mirror_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_MENU_MIRROR_RING`.
+    pub menu_mirror_ring_len: u64
+    /// Cached raw `CFG_MENU_MIRROR_RING` descriptor matching `(menu_mirror_ring_addr, menu_mirror_ring_len)`.
+    pub menu_mirror_ring_cfg: str
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_MENU_ACTION_RING` (`0` when unset).
+    pub menu_action_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_MENU_ACTION_RING`.
+    pub menu_action_ring_len: u64
+    /// Cached raw `CFG_MENU_ACTION_RING` descriptor matching `(menu_action_ring_addr, menu_action_ring_len)`.
+    pub menu_action_ring_cfg: str
+    /// Mirrored open client container menu snapshot and bounded FIFO `MenuWrite` action queue.
+    pub menu: MenuMirrorState
 }
 
 /// Active in-memory `.mvid` (`MVID1`) lossless stream accumulator flushed atomically on stop.
@@ -929,6 +951,13 @@ pub fn HostBridge.new() -> HostBridge {
         entity_mirror_ring_addr: 0u64,
         entity_mirror_ring_len: 0u64,
         entity_mirror_ring_cfg: "",
+        menu_mirror_ring_addr: 0u64,
+        menu_mirror_ring_len: 0u64,
+        menu_mirror_ring_cfg: "",
+        menu_action_ring_addr: 0u64,
+        menu_action_ring_len: 0u64,
+        menu_action_ring_cfg: "",
+        menu: rt_menu_state_new(),
     }
 }
 

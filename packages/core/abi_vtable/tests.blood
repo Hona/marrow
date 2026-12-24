@@ -44,8 +44,9 @@ priv fn sample_vtable() -> MarrowServiceVtable {
         fn_save_call: 0x100Au64
         fn_data_call: 0x100Bu64
         fn_input_write_call: 0x100Cu64
-        fn_log_call: 0x100Du64
-        fn_alloc_scratch: 0x100Eu64
+        fn_menu_write_call: 0x100Du64
+        fn_log_call: 0x100Eu64
+        fn_alloc_scratch: 0x100Fu64
     }
 }
 
@@ -92,27 +93,27 @@ test "BmodHeader puts every field at the offset compiled mods write it" {
 }
 
 test "MarrowServiceVtable puts every field at the offset compiled mods read it" {
-    assert std.mem.size_of<MarrowServiceVtable>() == 160u64
+    assert std.mem.size_of<MarrowServiceVtable>() == 168u64
     assert std.mem.align_of<MarrowServiceVtable>() == 8u64
     let vt: MarrowServiceVtable = sample_vtable()
     vt.host_caps_mask = 0x8182_8384_8586_8788u64
     vt.reserved = 0x7172_7374u32
-    let buf: [u8; 168] = [0x5Au8; 168]
+    let buf: [u8; 176] = [0x5Au8; 176]
     assert vtable_encode(vt, mut buf)
 
     assert wire.get_u32_le(buf, 0u64) == 0x4D56_5431u32
     assert wire.get_u32_le(buf, 4u64) == 3u32
-    assert wire.get_u32_le(buf, 8u64) == 160u32
+    assert wire.get_u32_le(buf, 8u64) == 168u32
     assert wire.get_u32_le(buf, 12u64) == 7u32
-    assert wire.get_u64_le(buf, 16u64) == 0x0FFFu64
+    assert wire.get_u64_le(buf, 16u64) == 0x1FFFu64
     assert wire.get_u64_le(buf, 24u64) == vt.host_ctx
     assert wire.get_u64_le(buf, 32u64) == vt.host_caps_mask
     assert wire.get_u32_le(buf, 40u64) == wire.MC_26_1_2
     assert wire.get_u32_le(buf, 44u64) == 0x7172_7374u32
-    for slot in 0u64..14u64 {
+    for slot in 0u64..15u64 {
         std.r#test.assert_msg(wire.get_u64_le(buf, 48u64 + slot * 8u64) == 0x1001u64 + slot, "trampoline slot ${slot} moved")
     }
-    assert wire.get_u64_le(buf, 160u64) == 0x5A5A_5A5A_5A5A_5A5Au64
+    assert wire.get_u64_le(buf, 168u64) == 0x5A5A_5A5A_5A5A_5A5Au64
 
     assert vtable_decode(buf) == .Some(vtable_clone(vt))
     assert vtable_clone(vt) == vt
@@ -124,8 +125,8 @@ test "a buffer shorter than the struct is never read or written" {
         assert !bmod_header_encode(sample_bmod_header(), mut header[0u64..n])
         assert bmod_header_validate_bytes(header[0u64..n], SVC_ALL_MASK, VALID_HOOKS_MASK) == .Truncated
     }
-    let vtable: [u8; 160] = [0u8; 160]
-    for n in 0u64..160u64 {
+    let vtable: [u8; 168] = [0u8; 168]
+    for n in 0u64..168u64 {
         assert !vtable_encode(sample_vtable(), mut vtable[0u64..n])
         assert vtable_validate_bytes(vtable[0u64..n]) == .Truncated
     }
@@ -207,22 +208,22 @@ test "the first broken rule names the refusal" {
 }
 
 test "each capability opens exactly its own service" {
-    let bits: [u64; 12] = [
+    let bits: [u64; 13] = [
         SVC_BIT_CORE, SVC_BIT_INPUT, SVC_BIT_ASSETS, SVC_BIT_NET, SVC_BIT_ADMIN, SVC_BIT_UI,
         SVC_BIT_GPU, SVC_BIT_WORLD_READ, SVC_BIT_WORLD_WRITE, SVC_BIT_SAVE, SVC_BIT_DATA,
-        SVC_BIT_INPUT_WRITE
+        SVC_BIT_INPUT_WRITE, SVC_BIT_MENU_WRITE
     ]
-    let ids: [u32; 12] = [
+    let ids: [u32; 13] = [
         SVC_CORE, SVC_INPUT, SVC_ASSETS, SVC_NET, SVC_ADMIN, SVC_UI,
         SVC_GPU, SVC_WORLD_READ, SVC_WORLD_WRITE, SVC_SAVE, SVC_DATA,
-        SVC_INPUT_WRITE
+        SVC_INPUT_WRITE, SVC_MENU_WRITE
     ]
     let vt: MarrowServiceVtable = sample_vtable()
-    for i in 0u64..12u64 {
+    for i in 0u64..13u64 {
         assert bits[i] == 1u64 << i
         assert ids[i] == i.to_u32()
         vt.granted_caps = bits[i]
-        for other in 0u32..13u32 {
+        for other in 0u32..14u32 {
             let own: bool = other == ids[i]
             assert op_is_allowed(other, bits[i]) == own
             assert vtable_checked_fn(vt, other) == (if own { 0x1001u64 + i } else { 0u64 })
@@ -231,12 +232,13 @@ test "each capability opens exactly its own service" {
     assert svc_name(SVC_WORLD_READ) == "world_read"
     assert svc_name(SVC_WORLD_WRITE) == "world_write"
     assert svc_name(SVC_INPUT_WRITE) == "input_write"
+    assert svc_name(SVC_MENU_WRITE) == "menu_write"
 }
 
 test "unknown service ids stay closed when every bit is granted" {
     let vt: MarrowServiceVtable = sample_vtable()
     vt.granted_caps = std.u64.MAX
-    let unknown: [u32; 4] = [12u32, 63u32, 64u32, 0xFFFF_FFFFu32]
+    let unknown: [u32; 4] = [13u32, 63u32, 64u32, 0xFFFF_FFFFu32]
     for i in 0u64..4u64 {
         assert !op_is_allowed(unknown[i], std.u64.MAX)
         assert vtable_checked_fn(vt, unknown[i]) == 0u64
@@ -279,8 +281,8 @@ test "a service table is refused when it is malformed or over-granted" {
 }
 
 test "a granted service without a trampoline is refused, an ungranted one is not" {
-    for svc in 0u64..12u64 {
-        let buf: [u8; 160] = [0u8; 160]
+    for svc in 0u64..13u64 {
+        let buf: [u8; 168] = [0u8; 168]
         assert vtable_encode(sample_vtable(), mut buf)
         wire.put_u64_le(mut buf, 48u64 + svc * 8u64, 0u64)
         std.r#test.assert_msg(vtable_validate_bytes(buf) == .NullServiceSlot, "service ${svc} granted without a trampoline")
@@ -324,6 +326,6 @@ priv fn validates_without_allocating(mut header: [u8], mut vtable: [u8]) -> bool
 
 test "validating a header, a service table and a call allocates nothing" {
     let header: [u8; 88] = [0u8; 88]
-    let vtable: [u8; 160] = [0u8; 160]
+    let vtable: [u8; 168] = [0u8; 168]
     assert validates_without_allocating(mut header, mut vtable)
 }

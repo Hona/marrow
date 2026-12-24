@@ -37,7 +37,7 @@ priv fn world_reader_only() -> u32 needs { Core, WorldRead } {
 
 test "sdk_v2_capability_isolation_and_narrow_provide" {
     assert SDK_V2_SERVICE_COUNT == abi_vtable.SVC_COUNT
-    assert SDK_V2_SERVICE_COUNT == 12u32
+    assert SDK_V2_SERVICE_COUNT == 13u32
 
     let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
     defer sim_close(move s)
@@ -422,7 +422,8 @@ test "a vtable call reaches only granted services and known operations" {
     assert vtable_call_ctx_allows(ctx, abi_vtable.SVC_DATA)
     assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_ADMIN)
     assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_INPUT_WRITE)
-    assert !vtable_call_ctx_allows(ctx, 12u32)
+    assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_MENU_WRITE)
+    assert !vtable_call_ctx_allows(ctx, 13u32)
 
     let null_ctx: VtableCallCtx = VtableCallCtx { vtable_addr: 0u64, host_ctx: 1u64, mod_slot: 0u32, granted_caps: abi_vtable.SVC_ALL_MASK }
     assert vtable_call_ctx_check(null_ctx, abi_vtable.SVC_CORE, OP_CORE_TICK) == abi_vtable.SVC_ERR_BAD_ARG
@@ -2110,4 +2111,103 @@ test "SimHost Input logical actions and InputWrite actuation" {
     provide { SimHost(s) } {
         assert !Input.action_down(ACTION_FORWARD)
     }
+}
+
+test "issue_123_sim_host_menu_read_and_write" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    // Closed menu defaults.
+    provide { SimHost(s) } {
+        assert Ui.menu_info().is_none()
+        let empty_slots: [StackHandle; 4] = [stack_handle_empty(); 4]
+        assert Ui.menu_slots(mut empty_slots) == 0u32
+        assert stack_handle_is_empty(Ui.menu_carried())
+        let empty_data: [i32; 4] = [0i32; 4]
+        assert Ui.menu_data(mut empty_data) == 0u32
+        assert !MenuWrite.menu_click(1i32, 0i32, 0i32, MENU_CLICK_PICKUP)
+        assert !MenuWrite.menu_button(1i32, 0i32)
+        assert !MenuWrite.menu_place_recipe(1i32, 5u32, false)
+    }
+
+    let chest_hash: u64 = std.hash.xxh64("minecraft:generic_9x3", 0u64)
+    let iron: StackHandle = StackHandle { key: resource.key_from_bits(std.hash.xxh64("minecraft:iron_ingot", 0u64)), amount: 32i64, aux_val: 0u64 }
+    let pick: StackHandle = StackHandle { key: resource.key_from_bits(std.hash.xxh64("minecraft:iron_pickaxe", 0u64)), amount: 1i64, aux_val: 12u64 }
+    let coal: StackHandle = StackHandle { key: resource.key_from_bits(std.hash.xxh64("minecraft:coal", 0u64)), amount: 8i64, aux_val: 0u64 }
+    let slots: [StackHandle; 3] = [iron, stack_handle_empty(), pick]
+    let data: [i32; 2] = [120i32, 200i32]
+    sim_set_menu(s, chest_hash, 7i32, 42i32, 1u32, slots, coal, data)
+
+    // MenuInfo wire round-trip.
+    let raw_info: [u8; 28] = [0u8; 28]
+    let exp_info: MenuInfo = MenuInfo {
+        menu_type_hash: chest_hash
+        container_id: 7i32
+        state_id: 42i32
+        slot_count: 3u32
+        player_slot_count: 1u32
+        data_count: 2u32
+    }
+    assert encode_menu_info(mut raw_info, exp_info)
+    assert decode_menu_info(raw_info) == .Some(exp_info)
+    assert decode_menu_info(raw_info[0u64..27u64]).is_none()
+
+    provide { SimHost(s) } {
+        assert Ui.menu_info() == .Some(exp_info)
+        let trunc: [StackHandle; 2] = [stack_handle_empty(); 2]
+        assert Ui.menu_slots(mut trunc) == 2u32
+        assert trunc[0u64] == iron && stack_handle_is_empty(trunc[1u64])
+        let full: [StackHandle; 5] = [stack_handle_empty(); 5]
+        assert Ui.menu_slots(mut full) == 3u32
+        assert full[2u64] == pick
+        assert Ui.menu_carried() == coal
+        let d_out: [i32; 4] = [0i32; 4]
+        assert Ui.menu_data(mut d_out) == 2u32
+        assert d_out[0u64] == 120i32 && d_out[1u64] == 200i32
+
+        // Stale container_id returns false cleanly.
+        assert !MenuWrite.menu_click(6i32, 99i32, 0i32, MENU_CLICK_PICKUP)
+        assert !MenuWrite.menu_button(6i32, 1i32)
+        assert !MenuWrite.menu_place_recipe(6i32, 9u32, true)
+
+        // Valid clicks including MENU_SLOT_OUTSIDE (-999), button, and recipe placement.
+        assert MenuWrite.menu_click(7i32, 0i32, 0i32, MENU_CLICK_QUICK_MOVE)
+        assert MenuWrite.menu_click(7i32, MENU_SLOT_OUTSIDE, 0i32, MENU_CLICK_THROW)
+        assert MenuWrite.menu_button(7i32, 2i32)
+        assert MenuWrite.menu_place_recipe(7i32, 17u32, true)
+
+        // Out-of-range slot and invalid kind fail with SVC_ERR_BAD_ARG recorded.
+        assert !MenuWrite.menu_click(7i32, 3i32, 0i32, MENU_CLICK_PICKUP)
+        assert !MenuWrite.menu_click(7i32, -1i32, 0i32, MENU_CLICK_PICKUP)
+        assert !MenuWrite.menu_click(7i32, 0i32, 0i32, MENU_CLICK_KIND_COUNT)
+    }
+
+    let ok_q: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.active_mod_slot = 3u16
+        st.menu_actions.len() == 4u64
+            && st.menu_actions[0u64].op == SIM_MENU_ACT_CLICK
+            && st.menu_actions[1u64].slot == MENU_SLOT_OUTSIDE
+            && st.menu_actions[2u64].op == SIM_MENU_ACT_BUTTON
+            && st.menu_actions[3u64].op == SIM_MENU_ACT_PLACE_RECIPE
+            && st.menu_actions[3u64].use_max_items
+            && st.menu_last_error == abi_vtable.SVC_ERR_BAD_ARG
+    })
+    assert ok_q
+
+    provide { SimHost(s) } {
+        assert MenuWrite.menu_button(7i32, 4i32)
+    }
+    assert sim_drop_menu_actions_for_slot(s, 0u32) == 4u32
+    assert std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.menu_actions.len() }) == 1u64
+
+    // Changing container_id drops queued actions; closing also drops.
+    sim_set_menu(s, 0u64, 8i32, 1i32, 0u32, slots, stack_handle_empty(), data)
+    assert std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.menu_actions.len() }) == 0u64
+    provide { SimHost(s) } {
+        assert MenuWrite.menu_button(8i32, 0i32)
+    }
+    sim_close_menu(s)
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.menu_info.is_none() && st.menu_actions.len() == 0u64
+    })
 }

@@ -298,19 +298,21 @@ priv fn as_cg_push_blood_cap_expr(mut out: std.bytes.Bytes, mask: u64) {
         return
     }
     let first: bool = true
-    let bits: [u64; 14] = [
+    let bits: [u64; 15] = [
         ABI_CAP_RENDER, ABI_CAP_WORLD_READ, ABI_CAP_WORLD_WRITE, ABI_CAP_INPUT,
         ABI_CAP_HUD, ABI_CAP_ASSETS, ABI_CAP_NET, ABI_CAP_GEN,
-        ABI_CAP_MACHINE, ABI_CAP_HOST, ABI_CAP_INPUT_WRITE, ABI_CAP_FS, ABI_CAP_NET_RAW, ABI_CAP_PROCESS
+        ABI_CAP_MACHINE, ABI_CAP_HOST, ABI_CAP_INPUT_WRITE, ABI_CAP_MENU_WRITE,
+        ABI_CAP_FS, ABI_CAP_NET_RAW, ABI_CAP_PROCESS
     ]
-    let names: [str; 14] = [
+    let names: [str; 15] = [
         "CAP_RENDER", "CAP_WORLD_READ", "CAP_WORLD_WRITE", "CAP_INPUT",
         "CAP_HUD", "CAP_ASSETS", "CAP_NET", "CAP_GEN",
-        "CAP_MACHINE", "CAP_HOST", "CAP_INPUT_WRITE", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
+        "CAP_MACHINE", "CAP_HOST", "CAP_INPUT_WRITE", "CAP_MENU_WRITE",
+        "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
     ]
     let rem: u64 = mask
     let i: u64 = 0u64
-    while i < 14u64 {
+    while i < 15u64 {
         if (rem & bits[i]) != 0u64 {
             if !first {
                 out.push_str(" | ")
@@ -336,19 +338,21 @@ priv fn as_cg_push_java_cap_expr(mut out: std.bytes.Bytes, mask: u64) {
         return
     }
     let first: bool = true
-    let bits: [u64; 14] = [
+    let bits: [u64; 15] = [
         ABI_CAP_RENDER, ABI_CAP_WORLD_READ, ABI_CAP_WORLD_WRITE, ABI_CAP_INPUT,
         ABI_CAP_HUD, ABI_CAP_ASSETS, ABI_CAP_NET, ABI_CAP_GEN,
-        ABI_CAP_MACHINE, ABI_CAP_HOST, ABI_CAP_INPUT_WRITE, ABI_CAP_FS, ABI_CAP_NET_RAW, ABI_CAP_PROCESS
+        ABI_CAP_MACHINE, ABI_CAP_HOST, ABI_CAP_INPUT_WRITE, ABI_CAP_MENU_WRITE,
+        ABI_CAP_FS, ABI_CAP_NET_RAW, ABI_CAP_PROCESS
     ]
-    let names: [str; 14] = [
+    let names: [str; 15] = [
         "CAP_RENDER", "CAP_WORLD_READ", "CAP_WORLD_WRITE", "CAP_INPUT",
         "CAP_HUD", "CAP_ASSETS", "CAP_NET", "CAP_GEN",
-        "CAP_MACHINE", "CAP_HOST", "CAP_INPUT_WRITE", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
+        "CAP_MACHINE", "CAP_HOST", "CAP_INPUT_WRITE", "CAP_MENU_WRITE",
+        "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
     ]
     let rem: u64 = mask
     let i: u64 = 0u64
-    while i < 14u64 {
+    while i < 15u64 {
         if (rem & bits[i]) != 0u64 {
             if !first {
                 out.push_str(" | ")
@@ -476,14 +480,15 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
     // Capability bits
     out.push_str("\n// Engine and host capability bitmasks\n")
     as_cg_blood_const_u64_dec(mut out, "No capability bits required.", "CAP_NONE", ABI_CAP_NONE)
-    let cap_bits: [u8; 14] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 16u8, 17u8, 18u8]
-    let cap_names: [str; 14] = [
+    let cap_bits: [u8; 15] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 16u8, 17u8, 18u8]
+    let cap_names: [str; 15] = [
         "CAP_RENDER", "CAP_WORLD_READ", "CAP_WORLD_WRITE", "CAP_INPUT",
         "CAP_HUD", "CAP_ASSETS", "CAP_NET", "CAP_GEN",
-        "CAP_MACHINE", "CAP_HOST", "CAP_INPUT_WRITE", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
+        "CAP_MACHINE", "CAP_HOST", "CAP_INPUT_WRITE", "CAP_MENU_WRITE",
+        "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
     ]
     let i: u64 = 0u64
-    while i < 14u64 {
+    while i < 15u64 {
         out.push_str("/// Capability bit ")
         out.push_u64(cap_bits[i].to_u64())
         out.push_str(" (")
@@ -495,7 +500,7 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
         out.push_str("u64\n")
         i += 1u64
     }
-    as_cg_blood_const_u64_hex(mut out, "Bitmask covering engine capabilities (0..10).", "CAP_ENGINE_MASK", ABI_CAP_ENGINE_MASK, 16u64)
+    as_cg_blood_const_u64_hex(mut out, "Bitmask covering engine capabilities (0..11).", "CAP_ENGINE_MASK", ABI_CAP_ENGINE_MASK, 16u64)
     as_cg_blood_const_u64_hex(mut out, "Bitmask covering privileged host capabilities (16..18).", "CAP_HOST_MASK", ABI_CAP_HOST_MASK, 16u64)
     as_cg_blood_const_u64_hex(mut out, "Bitmask covering all assigned capabilities.", "CAP_VALID_MASK", ABI_CAP_VALID_MASK, 16u64)
 
@@ -1059,14 +1064,15 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     // Capabilities
     out.push_str("\n    // Engine and host capability bitmasks\n")
     as_cg_java_long_dec(mut out, "No capability bits required.", "CAP_NONE", ABI_CAP_NONE)
-    let cap_bits: [u8; 14] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 16u8, 17u8, 18u8]
-    let cap_names: [str; 14] = [
+    let cap_bits: [u8; 15] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 16u8, 17u8, 18u8]
+    let cap_names: [str; 15] = [
         "CAP_RENDER", "CAP_WORLD_READ", "CAP_WORLD_WRITE", "CAP_INPUT",
         "CAP_HUD", "CAP_ASSETS", "CAP_NET", "CAP_GEN",
-        "CAP_MACHINE", "CAP_HOST", "CAP_INPUT_WRITE", "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
+        "CAP_MACHINE", "CAP_HOST", "CAP_INPUT_WRITE", "CAP_MENU_WRITE",
+        "CAP_FS", "CAP_NET_RAW", "CAP_PROCESS"
     ]
     let i: u64 = 0u64
-    while i < 14u64 {
+    while i < 15u64 {
         out.push_str("    public static final long ")
         out.push_str(cap_names[i])
         out.push_str(" = 1L << ")
@@ -1074,7 +1080,7 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
         out.push_str(";\n")
         i += 1u64
     }
-    as_cg_java_long_hex(mut out, "Bitmask covering engine capabilities (0..10).", "CAP_ENGINE_MASK", ABI_CAP_ENGINE_MASK, 16u64)
+    as_cg_java_long_hex(mut out, "Bitmask covering engine capabilities (0..11).", "CAP_ENGINE_MASK", ABI_CAP_ENGINE_MASK, 16u64)
     as_cg_java_long_hex(mut out, "Bitmask covering privileged host capabilities (16..18).", "CAP_HOST_MASK", ABI_CAP_HOST_MASK, 16u64)
     as_cg_java_long_hex(mut out, "Bitmask covering all assigned capabilities.", "CAP_VALID_MASK", ABI_CAP_VALID_MASK, 16u64)
 

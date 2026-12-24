@@ -24,12 +24,15 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import java.util.WeakHashMap;
 import net.minecraft.client.Options;
 import net.minecraft.client.gui.Gui;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
+import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.client.renderer.entity.NoopRenderer;
 import net.minecraft.commands.CommandSourceStack;
@@ -61,8 +64,16 @@ import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
 import net.minecraft.world.entity.player.Abilities;
+import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.inventory.DataSlot;
+import net.minecraft.world.inventory.MenuType;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.crafting.display.RecipeDisplayId;
 import net.minecraft.world.item.Rarity;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
@@ -99,6 +110,21 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MEM1_MAX_ENTITIES_PER_BATCH = 400;
     private static final int MEM1_TARGET_BATCH_BYTES = 61440;
 
+    private static final int MMN1_MAGIC = 0x314E_4D4D;
+    private static final int MMN1_FLAG_OPEN = 1 << 0;
+    private static final int MMN1_HEADER_BYTES = 36;
+    private static final int MMN1_OPEN_PREFIX_BYTES = 60;
+    private static final int MENU_MAX_SLOTS = 512;
+    private static final int MENU_MAX_DATA_SLOTS = 256;
+    private static final int MMN1_MAX_RECORD_BYTES = MMN1_OPEN_PREFIX_BYTES + MENU_MAX_SLOTS * 24 + MENU_MAX_DATA_SLOTS * 4;
+    private static final int MMA1_MAGIC = 0x3141_4D4D;
+    private static final int MMA1_RECORD_BYTES = 24;
+    private static final int MMA1_OP_CLICK = 1;
+    private static final int MMA1_OP_BUTTON = 2;
+    private static final int MMA1_OP_PLACE_RECIPE = 3;
+    private static final int MENU_MAX_ACTIONS_PER_TICK = 256;
+    private static final ContainerInput[] CONTAINER_INPUTS = ContainerInput.values();
+
     private static final int SYNC_PLAYER_LOCOMOTION = 0x4000;
     private static final int MOVE_ALLOW_FLIGHT = 1 << 0;
     private static final int MOVE_FLYING = 1 << 1;
@@ -119,6 +145,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final byte[] mirrorBatchBuf = new byte[64 * 1024];
     private Map<Long, Holder.Reference<DamageType>> damageTypeByHash;
     private int mirrorTick;
+    private final HashMap<MenuType<?>, Long> menuTypeHashes = new HashMap<>();
+    private final HashMap<Item, Long> itemHashes = new HashMap<>();
+    private final WeakHashMap<AbstractContainerMenu, ArrayList<DataSlot>> menuDataSlots = new WeakHashMap<>();
+    private final byte[] menuSnapBuf = new byte[MMN1_MAX_RECORD_BYTES];
+    private final byte[] menuActionBuf = new byte[MMA1_RECORD_BYTES];
+    private boolean lastMenuOpen;
+    private int lastMenuSnapLen;
+    private long lastMenuSnapHash;
 
     /** Vanilla {@code Entity.turn(double, double)} multiplies both inputs by {@code 0.15f}. */
     private static final double ENTITY_TURN_DEG_PER_UNIT = 0.15d;
@@ -236,6 +270,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             active = null;
         }
         transientToMcId.clear();
+        menuDataSlots.clear();
+        lastMenuOpen = false;
+        lastMenuSnapLen = 0;
+        lastMenuSnapHash = 0L;
         damageTypeByHash = null;
         client = null;
         server = null;
@@ -1340,6 +1378,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.syncViewport(mc);
         ad.syncScreenOpenFlag(mc);
+        ad.syncMenuMirror(mc);
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, mc.player != null ? liveEntityId(mc.player.getId()) : 0L);
@@ -1347,6 +1386,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.syncLogicalInput(mc);
         int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
         ad.applyModInput(mc);
+        ad.drainMenuActions(mc);
         if (mc.player != null && frame != null && frame.address() != 0L
             && ((out | ad.runtime.lastOutFlags()) & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0) {
             int moveFlags = frame.getInt(HostAbi.HF_OUT_MOVE_FLAGS);
@@ -1363,6 +1403,220 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 frame.putFloat(HostAbi.HF_OUT_MOVE_WALK_MULT, 0.0f);
                 frame.putFloat(HostAbi.HF_OUT_MOVE_STEP_H, 0.0f);
             }
+        }
+    }
+
+    /**
+     * Tail hook on {@code AbstractContainerMenu.addDataSlot(DataSlot)} recording client-thread
+     * {@link DataSlot} references with zero reflection so {@code Ui.menu_data} can read live values.
+     */
+    public static void onMenuAddDataSlot(AbstractContainerMenu menu, DataSlot slot) {
+        Mc264Adapter ad = active;
+        if (ad == null || menu == null || slot == null) {
+            return;
+        }
+        Minecraft mc = ad.client;
+        if (mc == null || !mc.isSameThread()) {
+            return;
+        }
+        ArrayList<DataSlot> list = ad.menuDataSlots.computeIfAbsent(menu, k -> new ArrayList<>(4));
+        if (list.size() < MENU_MAX_DATA_SLOTS) {
+            list.add(slot);
+        }
+    }
+
+    private static AbstractContainerMenu openClientMenu(Minecraft mc) {
+        if (mc == null || mc.player == null || mc.gui == null) {
+            return null;
+        }
+        if (mc.gui.screen() instanceof AbstractContainerScreen<?> screen) {
+            return screen.getMenu();
+        }
+        return null;
+    }
+
+    private long menuTypeHash(AbstractContainerMenu menu) {
+        MenuType<?> type;
+        try {
+            type = menu.getType();
+        } catch (UnsupportedOperationException ignored) {
+            // Vanilla InventoryMenu and other unregistered menus leave menuType null.
+            return 0L;
+        }
+        if (type == null) {
+            return 0L;
+        }
+        Long cached = menuTypeHashes.get(type);
+        if (cached != null) {
+            return cached.longValue();
+        }
+        Identifier key = BuiltInRegistries.MENU.getKey(type);
+        long h = key != null ? Xxh64.hash(key.toString()) : 0L;
+        menuTypeHashes.put(type, Long.valueOf(h));
+        return h;
+    }
+
+    private long itemHash(Item item) {
+        if (item == null) {
+            return 0L;
+        }
+        Long cached = itemHashes.get(item);
+        if (cached != null) {
+            return cached.longValue();
+        }
+        Identifier key = BuiltInRegistries.ITEM.getKey(item);
+        long h = key != null ? Xxh64.hash(key.toString()) : 0L;
+        itemHashes.put(item, Long.valueOf(h));
+        return h;
+    }
+
+    private void putStackHandle(byte[] buf, int off, ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            putLe64(buf, off, 0L);
+            putLe64(buf, off + 8, 0L);
+            putLe64(buf, off + 16, 0L);
+            return;
+        }
+        long h = itemHash(stack.getItem());
+        int count = stack.getCount();
+        if (h == 0L || count <= 0) {
+            putLe64(buf, off, 0L);
+            putLe64(buf, off + 8, 0L);
+            putLe64(buf, off + 16, 0L);
+            return;
+        }
+        long aux = stack.isDamageableItem() ? Integer.toUnsignedLong(stack.getDamageValue()) : 0L;
+        putLe64(buf, off, h);
+        putLe64(buf, off + 8, count);
+        putLe64(buf, off + 16, aux);
+    }
+
+    private void pruneMenuDataSlots(AbstractContainerMenu activeMenu, AbstractContainerMenu invMenu) {
+        if (menuDataSlots.isEmpty()) {
+            return;
+        }
+        menuDataSlots.keySet().removeIf(k -> k != activeMenu && k != invMenu);
+    }
+
+    private void syncMenuMirror(Minecraft mc) {
+        AbstractContainerMenu menu = openClientMenu(mc);
+        AbstractContainerMenu invMenu = (mc != null && mc.player != null) ? mc.player.inventoryMenu : null;
+        pruneMenuDataSlots(menu, invMenu);
+        if (menu == null) {
+            if (lastMenuOpen) {
+                java.util.Arrays.fill(menuSnapBuf, 0, MMN1_HEADER_BYTES, (byte) 0);
+                putLe32(menuSnapBuf, 0, MMN1_MAGIC);
+                if (runtime.publishMenuMirrorSnapshot(menuSnapBuf, 0, MMN1_HEADER_BYTES)) {
+                    lastMenuOpen = false;
+                    lastMenuSnapLen = 0;
+                    lastMenuSnapHash = 0L;
+                }
+                runtime.clearMenuActionRing();
+            }
+            return;
+        }
+        // Ensure the return action ring is allocated and published whenever a menu is open.
+        runtime.menuActionRing();
+        Inventory playerInv = mc.player.getInventory();
+        int rawSlots = menu.slots.size();
+        int slotCount = Math.min(rawSlots, MENU_MAX_SLOTS);
+        int playerSlotCount = 0;
+        for (int i = slotCount - 1; i >= 0; i--) {
+            Slot s = menu.slots.get(i);
+            if (s != null && s.container == playerInv) {
+                playerSlotCount++;
+            } else {
+                break;
+            }
+        }
+        ArrayList<DataSlot> dataList = menuDataSlots.get(menu);
+        int dataCount = dataList != null ? Math.min(dataList.size(), MENU_MAX_DATA_SLOTS) : 0;
+        int total = MMN1_OPEN_PREFIX_BYTES + slotCount * 24 + dataCount * 4;
+        byte[] buf = menuSnapBuf;
+        putLe32(buf, 0, MMN1_MAGIC);
+        putLe32(buf, 4, MMN1_FLAG_OPEN);
+        putLe64(buf, 8, menuTypeHash(menu));
+        putLe32(buf, 16, menu.containerId);
+        putLe32(buf, 20, menu.getStateId());
+        putLe32(buf, 24, slotCount);
+        putLe32(buf, 28, playerSlotCount);
+        putLe32(buf, 32, dataCount);
+        putStackHandle(buf, 36, menu.getCarried());
+        for (int i = 0; i < slotCount; i++) {
+            Slot s = menu.slots.get(i);
+            putStackHandle(buf, MMN1_OPEN_PREFIX_BYTES + i * 24, s != null ? s.getItem() : null);
+        }
+        int dataBase = MMN1_OPEN_PREFIX_BYTES + slotCount * 24;
+        for (int i = 0; i < dataCount; i++) {
+            putLe32(buf, dataBase + i * 4, dataList.get(i).get());
+        }
+        long snapHash = Xxh64.hash(buf, 0, total, 0L);
+        if (!lastMenuOpen || total != lastMenuSnapLen || snapHash != lastMenuSnapHash) {
+            if (runtime.publishMenuMirrorSnapshot(buf, 0, total)) {
+                lastMenuOpen = true;
+                lastMenuSnapLen = total;
+                lastMenuSnapHash = snapHash;
+            }
+        }
+    }
+
+    private void drainMenuActions(Minecraft mc) {
+        if (mc == null || !mc.isSameThread()) {
+            return;
+        }
+        byte[] buf = menuActionBuf;
+        int executed = 0;
+        for (int step = 0; step < MENU_MAX_ACTIONS_PER_TICK; step++) {
+            int n = runtime.pollMenuAction(buf);
+            if (n < 0) {
+                break;
+            }
+            if (n != MMA1_RECORD_BYTES || le32(buf, 0) != MMA1_MAGIC) {
+                runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped malformed MMA1 record len=" + n);
+                continue;
+            }
+            AbstractContainerMenu menu = openClientMenu(mc);
+            MultiPlayerGameMode gm = mc.gameMode;
+            Player player = mc.player;
+            if (menu == null || gm == null || player == null) {
+                runtime.clearMenuActionRing();
+                break;
+            }
+            int op = le32(buf, 4);
+            int containerId = le32(buf, 8);
+            if (containerId != menu.containerId) {
+                continue;
+            }
+            int arg0 = le32(buf, 12);
+            int arg1 = le32(buf, 16);
+            int arg2 = le32(buf, 20);
+            switch (op) {
+                case MMA1_OP_CLICK -> {
+                    if (arg2 < 0 || arg2 >= CONTAINER_INPUTS.length) {
+                        runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped menu_click with invalid kind=" + arg2);
+                        continue;
+                    }
+                    if (arg0 != AbstractContainerMenu.SLOT_CLICKED_OUTSIDE
+                        && (arg0 < 0 || arg0 >= menu.slots.size())) {
+                        runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped menu_click with out-of-range slot=" + arg0);
+                        continue;
+                    }
+                    gm.handleContainerInput(containerId, arg0, arg1, CONTAINER_INPUTS[arg2], player);
+                    executed++;
+                }
+                case MMA1_OP_BUTTON -> {
+                    gm.handleInventoryButtonClick(containerId, arg0);
+                    executed++;
+                }
+                case MMA1_OP_PLACE_RECIPE -> {
+                    gm.handlePlaceRecipe(containerId, new RecipeDisplayId(arg2), arg1 != 0);
+                    executed++;
+                }
+                default -> runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped unknown MMA1 op=" + op);
+            }
+        }
+        if (executed > 0) {
+            syncMenuMirror(mc);
         }
     }
 

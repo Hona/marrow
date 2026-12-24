@@ -34,6 +34,7 @@ public final class Mc264Hooks {
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
     public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
+    public static final String CLS_ABSTRACT_CONTAINER_MENU = "net/minecraft/world/inventory/AbstractContainerMenu";
     public static final String CLS_SERVER_COMMON_NET = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
     public static final String CLS_CLIENT_COMMON_NET = "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl";
     public static final String CLS_CLIENTBOUND_CUSTOM_PAYLOAD =
@@ -212,6 +213,14 @@ public final class Mc264Hooks {
             Hook.head(
                 "show", "()V",
                 ADAPTER, "onBeforeWindowShow", "()V")
+        ),
+        CLS_ABSTRACT_CONTAINER_MENU, List.of(
+            Hook.tail(
+                "addDataSlot",
+                "(Lnet/minecraft/world/inventory/DataSlot;)Lnet/minecraft/world/inventory/DataSlot;",
+                ADAPTER, "onMenuAddDataSlot",
+                "(Lnet/minecraft/world/inventory/AbstractContainerMenu;Lnet/minecraft/world/inventory/DataSlot;)V",
+                Arg.THIS, Arg.aload(1))
         )
     );
 

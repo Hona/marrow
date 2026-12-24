@@ -102,8 +102,8 @@ pub struct BmodSlot {
     /// Last good serialized state snapshot kept across reloads so a recovery build still receives
     /// it if the running build fails to start or traps into quarantine.
     pub saved_state: Vec<u8>
-    /// Little-endian encoded 152-byte `abi_vtable.MarrowServiceVtable` snapshot for this slot.
-    pub vtable_bytes: [u8; 160]
+    /// Little-endian encoded 168-byte `abi_vtable.MarrowServiceVtable` snapshot for this slot.
+    pub vtable_bytes: [u8; 168]
     /// Duration of the most recent hook dispatch in microseconds (saturated to `u32.MAX`).
     pub last_us: u32
     /// Monotonic timestamps (nanoseconds) of recent traps inside `BMOD_TRAP_WINDOW_NS`.
@@ -161,7 +161,7 @@ pub fn bmod_slot_empty() -> BmodSlot {
         mods: Vec.new<FusedSiblingEntry>(),
         pack_caps: 0u64,
         saved_state: Vec.new<u8>(),
-        vtable_bytes: [0u8; 160],
+        vtable_bytes: [0u8; 168],
         last_us: 0u32,
         trap_window_ns: [0u64; 3],
         trap_window_len: 0u32,
@@ -581,7 +581,7 @@ pub fn validate_bmod_header_for_slot(
     .Ok(move hdr)
 }
 
-/// Builds and encodes a 152-byte `abi_vtable.MarrowServiceVtable` for `mod_slot`,
+/// Builds and encodes a 168-byte `abi_vtable.MarrowServiceVtable` for `mod_slot`,
 /// nulling (`0`) every `fn_*_call` trampoline whose `SVC_BIT_*` bit is absent from
 /// `granted_caps & host_caps_mask & abi_vtable.SVC_ALL_MASK`.
 ///
@@ -593,10 +593,10 @@ pub fn build_slot_vtable(
     host_ctx: u64,
     host_caps_mask: u64,
     mc_code: u32,
-    trampolines: [u64; 12],
+    trampolines: [u64; 13],
     fn_log_call: u64,
     fn_alloc_scratch: u64,
-) -> Option<(abi_vtable.MarrowServiceVtable, [u8; 160])> {
+) -> Option<(abi_vtable.MarrowServiceVtable, [u8; 168])> {
     if mod_slot >= MAX_MOD_SLOTS {
         return .None
     }
@@ -620,13 +620,14 @@ pub fn build_slot_vtable(
     vt.fn_save_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_SAVE, eff) { trampolines[9u64] } else { 0u64 }
     vt.fn_data_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_DATA, eff) { trampolines[10u64] } else { 0u64 }
     vt.fn_input_write_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_INPUT_WRITE, eff) { trampolines[11u64] } else { 0u64 }
+    vt.fn_menu_write_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_MENU_WRITE, eff) { trampolines[12u64] } else { 0u64 }
     vt.fn_log_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_CORE, eff) { fn_log_call } else { 0u64 }
     vt.fn_alloc_scratch = fn_alloc_scratch
 
     if abi_vtable.check_service_vtable(vt) != abi_vtable.VtableErr.Ok {
         return .None
     }
-    let encoded: [u8; 160] = [0u8; 160]
+    let encoded: [u8; 168] = [0u8; 168]
     if !abi_vtable.vtable_encode(vt, mut encoded) {
         return .None
     }
@@ -653,6 +654,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     let _evicted: u64 = rtw_port_unregister_all_for_slot(mut b, slot)
     let _bones: u32 = marrow.SimGpuVfxState.free_bones_for_owner(mut b.sim.vfx, slot)
     rt_input_write_clear_slot(mut b, slot)
+    let _menu_drop: u32 = rt_menu_actions_drop_slot(mut b, slot)
     rt_slot_mod_id_clear(mut b, slot)
 }
 
@@ -700,6 +702,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     let _evicted: u64 = rtw_port_unregister_all_for_slot(mut b, slot)
     let _bones: u32 = marrow.SimGpuVfxState.free_bones_for_owner(mut b.sim.vfx, slot)
     rt_input_write_clear_slot(mut b, slot)
+    let _menu_drop: u32 = rt_menu_actions_drop_slot(mut b, slot)
 }
 
 priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC } {
@@ -717,6 +720,7 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
     let i: u32 = 0u32
     while i < lim {
         rt_input_write_clear_slot(mut b, base_slot + i)
+        let _mdrop: u32 = rt_menu_actions_drop_slot(mut b, base_slot + i)
         i += 1u32
     }
 }
@@ -741,6 +745,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_pending_ui_focus_clear(mut b)
     rt_pending_clipboard_clear(mut b)
     rt_pending_chats_clear(mut b)
+    rt_menu_actions_clear(mut b)
     rt_pending_component_interns_clear(mut b)
     b.sim.interned_components.clear()
     b.sim.interned_component_bytes = 0u64
@@ -815,7 +820,7 @@ priv fn quarantine_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u
             ldr.slots[su].quarantined = false
             ldr.slots[su].hooks_mask = 0u64
             ldr.slots[su].granted_caps = 0u64
-            ldr.slots[su].vtable_bytes = [0u8; 160]
+            ldr.slots[su].vtable_bytes = [0u8; 168]
         }
         i += 1u32
     }
@@ -955,7 +960,7 @@ priv fn quarantine_pack_slots(mut ldr: BmodLoader, slot: u32, reason: str) needs
     ldr.slots[idx].quarantined = true
     ldr.slots[idx].hooks_mask = 0u64
     ldr.slots[idx].granted_caps = 0u64
-    ldr.slots[idx].vtable_bytes = [0u8; 160]
+    ldr.slots[idx].vtable_bytes = [0u8; 168]
     ldr.last_error = reason.clone()
     let (_qroot, cnt): (u32, u32) = quarantine_fused_siblings_c_and_loader(mut ldr, root)
     if cnt == 0u32 {
@@ -995,7 +1000,7 @@ pub fn quarantine_slot(mut ldr: BmodLoader, slot: u32, reason: str) needs { RtC 
     ldr.slots[in_idx].hooks_mask = 0u64
     ldr.slots[in_idx].granted_caps = 0u64
     if slot != root {
-        ldr.slots[in_idx].vtable_bytes = [0u8; 160]
+        ldr.slots[in_idx].vtable_bytes = [0u8; 168]
     }
     ldr.last_error = reason.clone()
     sync_slot_c_state(slot, false, true, 0u64)
@@ -1180,7 +1185,7 @@ priv struct StagedModule {
     priv hooks_mask: u64
     priv granted: u64
     priv mod_id_hash: u64
-    priv vtable: [u8; 160]
+    priv vtable: [u8; 168]
     priv per_slot_dispatch: bool
 }
 
@@ -1386,7 +1391,7 @@ priv fn check_staged_module(
     }
 
     let granted: u64 = hdr.caps_required & allowed_caps & host_caps_mask & abi_vtable.SVC_ALL_MASK
-    let tramps: [u64; 12] = [0u64; 12]
+    let tramps: [u64; 13] = [0u64; 13]
     let si: u32 = 0u32
     while si < abi_vtable.SVC_COUNT {
         tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)
@@ -1463,7 +1468,7 @@ priv fn bind_module(
     slot: u32,
     mods: [FusedSiblingEntry],
     granted: u64,
-    vtable: [u8; 160],
+    vtable: [u8; 168],
 ) -> Result<(), BmodLoadError> needs { sys.SysC, RtC } {
     sys.SysC.msys_mem_write(RtC.mrt_vtable_addr(slot), vtable)
     if grant_slot_run(mut ldr, slot, mods, granted) {
@@ -1694,7 +1699,7 @@ priv fn rehearse_module(
         .Ok { .. } => start_module(slot, run_len, next.dyn_slot, frame_addr, state),
         .Err { error } => .Err(move error),
     }
-    let old_vtable: [u8; 160] = ldr.slots[slot.to_u64()].vtable_bytes
+    let old_vtable: [u8; 168] = ldr.slots[slot.to_u64()].vtable_bytes
     if was_per_slot {
         sys.SysC.msys_mem_write(RtC.mrt_vtable_addr(slot), old_vtable)
         let rk: u32 = 0u32
@@ -1922,7 +1927,7 @@ priv fn install_module(
             if k > 0u64 {
                 ldr.slots[su].dyn_slot = NO_DYN_SLOT
                 ldr.slots[su].path = ""
-                ldr.slots[su].vtable_bytes = [0u8; 160]
+                ldr.slots[su].vtable_bytes = [0u8; 168]
             }
             k += 1u64
         }
@@ -2035,7 +2040,7 @@ pub fn load_bmod_file_into_with_clot_siblings(
 /// Loads, validates, and initializes a `.bmod` shared library into explicit `slot` (`0..255`).
 ///
 /// Steps: `msys_dyn_load_slot` -> `BMOD_OP_ABI_VER` (`== 1`) -> `BMOD_OP_EXPORT_VTBL`
-/// (88-byte `BmodHeader`) -> `abi_vtable.check_bmod_load` -> build 152-byte
+/// (88-byte `BmodHeader`) -> `abi_vtable.check_bmod_load` -> build 168-byte
 /// `MarrowServiceVtable` with ungranted trampolines nulled -> `BMOD_OP_INIT`.
 /// Returns `slot` (`>= 0`) on success, or a negative `LOADER_ERR_*` code (quarantining
 /// `slot` and retiring the loaded handle on post-load mismatch or trap).
@@ -6189,12 +6194,22 @@ priv fn svc_dispatch_decoded(
             || op == marrow.OP_UI_SET_CLIPBOARD
             || op == marrow.OP_UI_SEND_CHAT
             || op == marrow.OP_UI_CLOSE_LOCAL_SCREEN
+            || op == marrow.OP_UI_MENU_INFO
+            || op == marrow.OP_UI_MENU_SLOTS
+            || op == marrow.OP_UI_MENU_CARRIED
+            || op == marrow.OP_UI_MENU_DATA
         {
             if bh == 0u64 {
                 return abi_vtable.SVC_ERR_UNSUPPORTED
             }
             return if false {
                 abi_vtable.SVC_ERR_UNKNOWN_OP
+            } else if op == marrow.OP_UI_MENU_INFO
+                || op == marrow.OP_UI_MENU_SLOTS
+                || op == marrow.OP_UI_MENU_CARRIED
+                || op == marrow.OP_UI_MENU_DATA
+            {
+                svc_dispatch_ui_menu(bh, op, in_bytes, out_ptr, out_cap)
             } else if op == marrow.OP_UI_CLOSE_LOCAL_SCREEN {
                 if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
                 if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
@@ -6328,6 +6343,189 @@ priv fn svc_dispatch_decoded(
         svc_dispatch_data(bh, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_INPUT_WRITE {
         svc_dispatch_input_write(bh, mod_slot, op, in_bytes)
+    } else if svc_id == abi_vtable.SVC_MENU_WRITE {
+        svc_dispatch_menu_write(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_ui_menu(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_UI_MENU_INFO {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 29u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
+        let info_opt: Option<marrow.MenuInfo> = b.menu.info
+        std.hot.box_put<HostBridge>(bh, move b)
+        let out_buf: [u8; 29] = [0u8; 29]
+        if info_opt is .Some(info) {
+            out_buf[0u64] = 1u8
+            let _ok: bool = marrow.encode_menu_info(mut out_buf[1u64..29u64], info)
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_MENU_CARRIED {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 24u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
+        let carried: marrow.StackHandle = if b.menu.info.is_some() {
+            b.menu.carried
+        } else {
+            marrow.stack_handle_empty()
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        let out_buf: [u8; 24] = [0u8; 24]
+        let _ok: bool = marrow.encode_stack_handle(mut out_buf, carried)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_MENU_SLOTS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
+        let avail: u64 = if b.menu.info.is_some() { b.menu.slots.len() } else { 0u64 }
+        let req_n: u64 = max_u32.to_u64()
+        let fit_n: u64 = (out_cap.to_u64() - 4u64) / marrow.STACK_HANDLE_WIRE_BYTES
+        let n0: u64 = if avail < req_n { avail } else { req_n }
+        let n: u64 = if n0 < fit_n { n0 } else { fit_n }
+        let total: u64 = 4u64 + n * marrow.STACK_HANDLE_WIRE_BYTES
+        if n <= 96u64 {
+            let out_buf: [u8; 2308] = [0u8; 2308]
+            wire.put_u32_le(mut out_buf, 0u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                let off: u64 = 4u64 + i * marrow.STACK_HANDLE_WIRE_BYTES
+                let _ok: bool = marrow.encode_stack_handle(
+                    mut out_buf[off..(off + marrow.STACK_HANDLE_WIRE_BYTES)],
+                    b.menu.slots[i],
+                )
+                i += 1u64
+            }
+            std.hot.box_put<HostBridge>(bh, move b)
+            return svc_reply_bytes(out_ptr, out_cap, out_buf[0u64..total])
+        }
+        let out_vec: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let ov = out_vec.view_of_mut()
+        wire.put_u32_le(mut ov, 0u64, n.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = 4u64 + i * marrow.STACK_HANDLE_WIRE_BYTES
+            let _ok: bool = marrow.encode_stack_handle(
+                mut ov[off..(off + marrow.STACK_HANDLE_WIRE_BYTES)],
+                b.menu.slots[i],
+            )
+            i += 1u64
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bytes(out_ptr, out_cap, out_vec.view_of())
+    } else if op == marrow.OP_UI_MENU_DATA {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
+        let avail: u64 = if b.menu.info.is_some() { b.menu.data.len() } else { 0u64 }
+        let req_n: u64 = max_u32.to_u64()
+        let fit_n: u64 = (out_cap.to_u64() - 4u64) / 4u64
+        let n0: u64 = if avail < req_n { avail } else { req_n }
+        let n: u64 = if n0 < fit_n { n0 } else { fit_n }
+        let total: u64 = 4u64 + n * 4u64
+        if n <= 64u64 {
+            let out_buf: [u8; 260] = [0u8; 260]
+            wire.put_u32_le(mut out_buf, 0u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                wire.put_i32_le(mut out_buf, 4u64 + i * 4u64, b.menu.data[i])
+                i += 1u64
+            }
+            std.hot.box_put<HostBridge>(bh, move b)
+            return svc_reply_bytes(out_ptr, out_cap, out_buf[0u64..total])
+        }
+        let out_vec: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let ov = out_vec.view_of_mut()
+        wire.put_u32_le(mut ov, 0u64, n.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            wire.put_i32_le(mut ov, 4u64 + i * 4u64, b.menu.data[i])
+            i += 1u64
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bytes(out_ptr, out_cap, out_vec.view_of())
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_menu_write(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_MW_MENU_CLICK {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let container_id: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let slot: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let button: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let kind: u32 = wire.get_u32_le(in_bytes, 12u64)
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        if b.is_server_hook {
+            std.hot.box_put<HostBridge>(bh, move b)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
+        let res: Result<bool, i32> = rt_menu_enqueue_click(mut b, mod_slot, container_id, slot, button, kind)
+        std.hot.box_put<HostBridge>(bh, move b)
+        match res {
+            .Ok { value } => svc_reply_bool(out_ptr, out_cap, value),
+            .Err { error } => error,
+        }
+    } else if op == marrow.OP_MW_MENU_BUTTON {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let container_id: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let button: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        if b.is_server_hook {
+            std.hot.box_put<HostBridge>(bh, move b)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
+        let ok: bool = rt_menu_enqueue_button(mut b, mod_slot, container_id, button)
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_MW_MENU_PLACE_RECIPE {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let container_id: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let recipe_id: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let use_max_raw: u32 = wire.get_u32_le(in_bytes, 8u64)
+        if use_max_raw > 1u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        if b.is_server_hook {
+            std.hot.box_put<HostBridge>(bh, move b)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b)
+        let ok: bool = rt_menu_enqueue_place_recipe(mut b, mod_slot, container_id, recipe_id, use_max_raw == 1u32)
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -6571,7 +6769,7 @@ pub fn svc_dispatch_checked(
     )
 }
 
-/// Exported C-ABI service dispatch hub invoked by the 11 per-service vtable trampolines.
+/// Exported C-ABI service dispatch hub invoked by the 13 per-service vtable trampolines.
 ///
 /// Re-checks `abi_vtable.op_is_allowed(svc_id, slot.granted_caps)` against the
 /// runtime C-side capability table (avoiding re-entrant acquisition of `RtC.mrt_lock`

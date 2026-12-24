@@ -85,7 +85,7 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
 ];
 
 // Counts verified against cli/main.blood (registered_cli_subcommands), cli/cmd_new_check.blood (package_tier),
-// packages/core/wire/lib.blood (HOOK_ACTIVE_COUNT), packages/sdk (12-service SDK v3 opcodes),
+// packages/core/wire/lib.blood (HOOK_ACTIVE_COUNT), packages/sdk (13-service SDK v3 opcodes),
 // packages/core/mappings/builtin.blood (MVMAP entries), packages/core/patch/spec.blood (MCPT1 targets),
 // host/src/build-core.ps1 (host-core suites), CrossLangWireTest.java (wire checks),
 // packages/core/pack/lib.blood (MAX_SECTIONS), and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
@@ -94,7 +94,7 @@ export const SITE_COUNTS = {
   workspacePackages: 67,
   workspaceEdges: 264,
   hooks: 45,
-  sdkV2Opcodes: 160,
+  sdkV2Opcodes: 167,
   mvmapEntries: 3339,
   mcptTargets: 34,
   hostCoreSuites: 13,
@@ -245,13 +245,14 @@ export const CAP_DEFS: CapDef[] = [
   { id: "WorldRead", bit: 1, group: "engine", service: "marrow.WorldRead, marrow.Data", desc: "Read block state IDs, entities, and packed data tables." },
   { id: "WorldWrite", bit: 2, group: "engine", service: "marrow.WorldWrite, marrow.Save", desc: "Mutate blocks, entities, inventories, and per-world save blobs." },
   { id: "Input", bit: 3, group: "engine", service: "marrow.Input", desc: "Read keys, logical player actions, view angles, pointer, scroll, and typed chars." },
-  { id: "Hud", bit: 4, group: "engine", service: "marrow.Ui", desc: "Emit 2D HUD surfaces, glyph runs, controls, and semantic UI tree nodes." },
+  { id: "Hud", bit: 4, group: "engine", service: "marrow.Ui", desc: "Emit 2D HUD surfaces, glyph runs, controls, semantic UI tree nodes, and read the open client menu." },
   { id: "Assets", bit: 5, group: "engine", service: "marrow.Assets, marrow.Data", desc: "Read packaged mod assets, localization, and packed data tables." },
   { id: "Net", bit: 6, group: "engine", service: "marrow.Net", desc: "Send and receive framed packets over PacketArena / blood:raw." },
   { id: "Gen", bit: 7, group: "engine", service: "marrow.Data", desc: "Emit chunk column heights, biomes, and ores during generation." },
   { id: "Machine", bit: 8, group: "engine", service: "marrow.Data", desc: "Register data-driven machine pools, storage ports, and transport graphs." },
   { id: "Host", bit: 9, group: "engine", service: "marrow.Admin", desc: "Run server commands, broadcast chat, and adjust weather or time." },
   { id: "InputWrite", bit: 10, group: "engine", service: "marrow.InputWrite", desc: "Hold or click logical player actions and turn the local player view (client-only)." },
+  { id: "MenuWrite", bit: 11, group: "engine", service: "marrow.MenuWrite", desc: "Click slots, buttons, and recipes in the open client container menu (client-only)." },
   { id: "Fs", bit: 16, group: "host", service: "std.sys.Fs", desc: "Direct filesystem access outside config/marrow.bcfg." },
   { id: "NetRaw", bit: 17, group: "host", service: "std.sys.Net", desc: "Arbitrary TCP/UDP sockets outside the game channel." },
   { id: "Process", bit: 18, group: "host", service: "std.sys.Process", desc: "Spawn external operating-system processes." },
@@ -911,7 +912,7 @@ export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   {
     tier: 3,
     name: "SDK & Engine Pools",
-    role: "12-service capability-split mod SDK v3, GPU backend (HudFbo, IconBaker, MDI), world mirrors/pools, storage, worldgen, bot, and asset importer.",
+    role: "13-service capability-split mod SDK v3, GPU backend (HudFbo, IconBaker, MDI), world mirrors/pools, storage, worldgen, bot, and asset importer.",
     ceiling: "Depends on Tiers 0..2",
     packages: [
       "marrow", "storage", "progress", "worldgen", "bot", "importer", "gpu",

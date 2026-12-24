@@ -275,8 +275,8 @@ test "bmod_loader_header_validation_vtable_nulling_and_quarantine" {
         assert validate_bmod_header_for_slot(bad_cap, allowed, abi_vtable.VALID_HOOKS_MASK) is .Err(e7)
             && e7 == abi_vtable.VtableErr.CapsDenied
 
-        // Build 160 B vtable and verify ungranted fn_*_call pointers are strictly nulled.
-        let tramps: [u64; 12] = [0u64; 12]
+        // Build 168 B vtable and verify ungranted fn_*_call pointers are strictly nulled.
+        let tramps: [u64; 13] = [0u64; 13]
         let si: u32 = 0u32
         while si < abi_vtable.SVC_COUNT {
             tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)
@@ -314,10 +314,11 @@ test "bmod_loader_header_validation_vtable_nulling_and_quarantine" {
         assert vt.fn_save_call == 0u64
         assert vt.fn_data_call == 0u64
         assert vt.fn_input_write_call == 0u64
+        assert vt.fn_menu_write_call == 0u64
         assert vt.fn_log_call == 0x9999u64
 
         // Null trampoline for a granted service fails closed.
-        let bad_tramps: [u64; 12] = tramps
+        let bad_tramps: [u64; 13] = tramps
         bad_tramps[abi_vtable.SVC_UI.to_u64()] = 0u64
         assert build_slot_vtable(3u32, granted, 0u64, abi_vtable.SVC_ALL_MASK, wire.MC_26_1_2, bad_tramps, 0u64, 0u64).is_none()
 
@@ -752,7 +753,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 160u32
+        assert total_ops == 167u32
 
         // Contiguous OP_WR_PLAYER_SELECTED_SLOT (0x070F) and bounds check at 0x0710.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -3126,7 +3127,7 @@ priv struct MockReloadState {
 }
 
 priv fn mock_reload_view(slot: u32) -> str needs { sys.SysC, RtC } {
-    let vt: [u8; 160] = [0u8; 160]
+    let vt: [u8; 168] = [0u8; 168]
     sys.SysC.msys_mem_copy(RtC.mrt_vtable_addr(slot), mut vt)
     let none: [u8; 0] = []
     let out: [u8; 8] = [0u8; 8]
@@ -6068,8 +6069,8 @@ priv fn lt_zero_alloc_chunk_force(
 
 test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
     provide { sys.SysC, RtC } {
-        assert abi_vtable.VTABLE_BYTES == 160u64
-        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 160u64
+        assert abi_vtable.VTABLE_BYTES == 168u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 168u64
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
         assert marrow.OP_WW_CHUNK_FORCE == 0x0814u32
         assert marrow.CHUNK_FORCE_REQ_WIRE_BYTES == 16u64
@@ -6421,8 +6422,8 @@ priv fn lt_make_len_prefixed(body: [u8]) -> Vec<u8> {
 
 test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
     provide { sys.SysC, RtC } {
-        assert abi_vtable.VTABLE_BYTES == 160u64
-        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 160u64
+        assert abi_vtable.VTABLE_BYTES == 168u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 168u64
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
 
         ensure_slots()
@@ -6714,8 +6715,8 @@ priv fn lt_zero_alloc_drops_and_ci_dispatch(
 
 test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
     provide { sys.SysC, RtC } {
-        assert abi_vtable.VTABLE_BYTES == 160u64
-        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 160u64
+        assert abi_vtable.VTABLE_BYTES == 168u64
+        assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 168u64
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
         assert wire.OUT_SUPPRESS_VANILLA_DROPS == (1u32 << 12u32)
         assert wire.CMD_COMPONENT_INTERN == 34u16
@@ -9662,5 +9663,254 @@ test "input_actions_and_input_write_isolation_flush_denial_and_cleanup" {
         }, true)
         assert core.raw_actions == 0x01u32
         assert core.view_yaw == -90.5f32 && core.view_pitch == 22.25f32
+    }
+}
+
+priv layer LtMrtInvoker: marrow.VtableInvoker needs { sys.SysC, RtC } {
+    fn on_error(_ctx: marrow.VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(ctx: marrow.VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        lt_raw_mrt_call(svc_id, ctx.mod_slot, op, in_bytes, mut out_buf)
+    }
+}
+
+test "issue_123_menu_mirror_and_menu_write_vtable" {
+    provide { sys.SysC, RtC } {
+        let mm_len: u64 = dual_ring_total_bytes(4096u64)
+        let mm_addr: u64 = RtC.mrt_alloc_zero(mm_len)
+        let ma_len: u64 = dual_ring_total_bytes(1024u64)
+        let ma_addr: u64 = RtC.mrt_alloc_zero(ma_len)
+        let dg_len: u64 = dual_ring_total_bytes(1024u64)
+        let dg_addr: u64 = RtC.mrt_alloc_zero(dg_len)
+        assert mm_addr != 0u64 && ma_addr != 0u64 && dg_addr != 0u64
+        defer RtC.mrt_free(mm_addr)
+        defer RtC.mrt_free(ma_addr)
+        defer RtC.mrt_free(dg_addr)
+        assert dual_ring_init(mm_addr, 4096u64)
+        assert dual_ring_init(ma_addr, 1024u64)
+        assert dual_ring_init(dg_addr, 1024u64)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.diag_ring_addr = dg_addr
+        b0.config.insert(CFG_MENU_MIRROR_RING.clone(), "${mm_addr}:${mm_len}")
+        b0.config.insert(CFG_MENU_ACTION_RING.clone(), "${ma_addr}:${ma_len}")
+        let bh: u64 = std.hot.box_new<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        }
+
+        let slot_a: u32 = 4u32
+        let slot_b: u32 = 5u32
+        let full_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_MENU_WRITE
+        RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+        }
+
+        let ctx_a: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64,
+            host_ctx: 0u64,
+            mod_slot: slot_a,
+            granted_caps: full_caps,
+        }
+        let ctx_b: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64,
+            host_ctx: 0u64,
+            mod_slot: slot_b,
+            granted_caps: full_caps,
+        }
+
+        // 1. Closed menu defaults (even with uh == 0).
+        let none_in: [u8; 0] = []
+        let info_out: [u8; 29] = [0u8; 29]
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_MENU_INFO, none_in, mut info_out) == 29i32
+        assert info_out[0u64] == 0u8
+
+        // 2. Malformed MMN1 record is discarded without blocking the following valid snapshot.
+        assert dual_ring_push(mm_addr, [1u8, 2u8, 3u8, 4u8])
+        let furnace_hash: u64 = std.hash.xxh64("minecraft:furnace", 0u64)
+        let ore: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(std.hash.xxh64("minecraft:raw_iron", 0u64)),
+            amount: 16i64,
+            aux_val: 0u64,
+        }
+        let coal: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(std.hash.xxh64("minecraft:coal", 0u64)),
+            amount: 4i64,
+            aux_val: 0u64,
+        }
+        let pick: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(std.hash.xxh64("minecraft:iron_pickaxe", 0u64)),
+            amount: 1i64,
+            aux_val: 9u64,
+        }
+        let carried: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(std.hash.xxh64("minecraft:stick", 0u64)),
+            amount: 2i64,
+            aux_val: 0u64,
+        }
+        let slots: [marrow.StackHandle; 3] = [ore, coal, pick]
+        let data: [i32; 4] = [100i32, 1600i32, 50i32, 200i32]
+        let exp_info: marrow.MenuInfo = marrow.MenuInfo {
+            menu_type_hash: furnace_hash,
+            container_id: 12i32,
+            state_id: 3i32,
+            slot_count: 3u32,
+            player_slot_count: 1u32,
+            data_count: 4u32,
+        }
+        let snap_buf: [u8; 256] = [0u8; 256]
+        let snap_n: u64 = rt_menu_encode_open(mut snap_buf, exp_info, carried, slots, data)
+        assert snap_n == 60u64 + 3u64 * 24u64 + 4u64 * 4u64
+        assert dual_ring_push(mm_addr, snap_buf[0u64..snap_n])
+
+        // 3. Read snapshot through BmodUiLayer (info, truncated/full slots, carried, data).
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide {
+                marrow.Ui = marrow.BmodUiLayer(ctx_a),
+                marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_a),
+            } {
+                assert marrow.Ui.menu_info() == .Some(exp_info)
+                let s_trunc: [marrow.StackHandle; 2] = [marrow.stack_handle_empty(); 2]
+                assert marrow.Ui.menu_slots(mut s_trunc) == 2u32
+                assert s_trunc[0u64] == ore && s_trunc[1u64] == coal
+                let s_full: [marrow.StackHandle; 6] = [marrow.stack_handle_empty(); 6]
+                assert marrow.Ui.menu_slots(mut s_full) == 3u32
+                assert s_full[2u64] == pick
+                assert marrow.Ui.menu_carried() == carried
+                let d_trunc: [i32; 2] = [0i32; 2]
+                assert marrow.Ui.menu_data(mut d_trunc) == 2u32
+                assert d_trunc[0u64] == 100i32 && d_trunc[1u64] == 1600i32
+                let d_full: [i32; 6] = [0i32; 6]
+                assert marrow.Ui.menu_data(mut d_full) == 4u32
+                assert d_full[2u64] == 50i32 && d_full[3u64] == 200i32
+
+                // Stale container_id returns false cleanly (even with slot >= slot_count).
+                assert !marrow.MenuWrite.menu_click(11i32, 99i32, 0i32, marrow.MENU_CLICK_PICKUP)
+                assert !marrow.MenuWrite.menu_button(11i32, 0i32)
+                assert !marrow.MenuWrite.menu_place_recipe(11i32, 7u32, false)
+
+                // Valid FIFO actions including MENU_SLOT_OUTSIDE (-999).
+                assert marrow.MenuWrite.menu_click(12i32, 0i32, 1i32, marrow.MENU_CLICK_QUICK_MOVE)
+                assert marrow.MenuWrite.menu_click(12i32, marrow.MENU_SLOT_OUTSIDE, 0i32, marrow.MENU_CLICK_THROW)
+                assert marrow.MenuWrite.menu_button(12i32, 2i32)
+                assert marrow.MenuWrite.menu_place_recipe(12i32, 42u32, true)
+            }
+        }
+
+        // 4. Out-of-range slot, invalid kind, and invalid use_max_items fail loudly with SVC_ERR_BAD_ARG.
+        let click_req: [u8; 16] = [0u8; 16]
+        let bool_out: [u8; 1] = [0u8; 1]
+        wire.put_i32_le(mut click_req, 0u64, 12i32)
+        wire.put_i32_le(mut click_req, 4u64, 3i32)
+        wire.put_i32_le(mut click_req, 8u64, 0i32)
+        wire.put_u32_le(mut click_req, 12u64, marrow.MENU_CLICK_PICKUP)
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_CLICK, click_req, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_i32_le(mut click_req, 4u64, -1i32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_CLICK, click_req, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_i32_le(mut click_req, 4u64, 0i32)
+        wire.put_u32_le(mut click_req, 12u64, marrow.MENU_CLICK_KIND_COUNT)
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_CLICK, click_req, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
+        let rec_req: [u8; 12] = [0u8; 12]
+        wire.put_i32_le(mut rec_req, 0u64, 12i32)
+        wire.put_u32_le(mut rec_req, 4u64, 1u32)
+        wire.put_u32_le(mut rec_req, 8u64, 2u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_PLACE_RECIPE, rec_req, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // 5. Capability denial and .Server-side denial return SVC_ERR_DENIED.
+        wire.put_u32_le(mut click_req, 12u64, marrow.MENU_CLICK_PICKUP)
+        RtC.mrt_slot_caps_set(slot_a, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_CLICK, click_req, mut bool_out) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        let b_srv: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b_srv.is_server_hook = true
+        std.hot.box_put<HostBridge>(bh, move b_srv)
+        assert lt_raw_mrt_call(abi_vtable.SVC_MENU_WRITE, slot_a, marrow.OP_MW_MENU_CLICK, click_req, mut bool_out) == abi_vtable.SVC_ERR_DENIED
+        let b_cli: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b_cli.is_server_hook = false
+        // Flush the 4 valid FIFO actions to MMA1 ring and verify exact order and encoding.
+        assert rt_flush_pending_menu_actions(mut b_cli) == 4u64
+        assert b_cli.menu.pending.len() == 0u64
+        std.hot.box_put<HostBridge>(bh, move b_cli)
+
+        let act_buf: [u8; 24] = [0u8; 24]
+        assert dual_ring_pop(ma_addr, mut act_buf) == 24i64
+        assert wire.get_u32_le(act_buf, 0u64) == MMA1_MAGIC && wire.get_u32_le(act_buf, 4u64) == MMA1_OP_CLICK
+        assert wire.get_i32_le(act_buf, 8u64) == 12i32 && wire.get_i32_le(act_buf, 12u64) == 0i32
+        assert wire.get_i32_le(act_buf, 16u64) == 1i32 && wire.get_u32_le(act_buf, 20u64) == marrow.MENU_CLICK_QUICK_MOVE
+
+        assert dual_ring_pop(ma_addr, mut act_buf) == 24i64
+        assert wire.get_u32_le(act_buf, 4u64) == MMA1_OP_CLICK && wire.get_i32_le(act_buf, 12u64) == marrow.MENU_SLOT_OUTSIDE
+        assert wire.get_u32_le(act_buf, 20u64) == marrow.MENU_CLICK_THROW
+
+        assert dual_ring_pop(ma_addr, mut act_buf) == 24i64
+        assert wire.get_u32_le(act_buf, 4u64) == MMA1_OP_BUTTON && wire.get_i32_le(act_buf, 12u64) == 2i32
+
+        assert dual_ring_pop(ma_addr, mut act_buf) == 24i64
+        assert wire.get_u32_le(act_buf, 4u64) == MMA1_OP_PLACE_RECIPE
+        assert wire.get_i32_le(act_buf, 16u64) == 1i32 && wire.get_u32_le(act_buf, 20u64) == 42u32
+        assert dual_ring_peek_len(ma_addr) == DUAL_RING_EMPTY
+
+        // 6. Queue drops per-mod on quarantine and unload while preserving other mods.
+        let ldr: BmodLoader = BmodLoader.new()
+        ldr.slots[slot_a.to_u64()].active = true
+        ldr.slots[slot_a.to_u64()].enabled = true
+        ldr.slots[slot_b.to_u64()].active = true
+        ldr.slots[slot_b.to_u64()].enabled = true
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_a) } {
+                assert marrow.MenuWrite.menu_button(12i32, 10i32)
+            }
+            provide { marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_b) } {
+                assert marrow.MenuWrite.menu_button(12i32, 20i32)
+            }
+        }
+        quarantine_slot(mut ldr, slot_a, "test trap")
+        let b_q: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_q.menu.pending.len() == 1u64 && b_q.menu.pending[0u64].mod_slot == slot_b
+        std.hot.box_put<HostBridge>(bh, move b_q)
+
+        assert unload_bmod_slot(mut ldr, slot_b)
+        let b_u: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_u.menu.pending.len() == 0u64
+
+        // 7. Queue drops on container_id change and on menu close (MMN1 closed record).
+        assert rt_menu_enqueue_button(mut b_u, slot_b, 12i32, 30i32)
+        let next_info: marrow.MenuInfo = marrow.MenuInfo {
+            menu_type_hash: 0u64,
+            container_id: 13i32,
+            state_id: 1i32,
+            slot_count: 3u32,
+            player_slot_count: 1u32,
+            data_count: 4u32,
+        }
+        let next_n: u64 = rt_menu_encode_open(mut snap_buf, next_info, marrow.stack_handle_empty(), slots, data)
+        assert dual_ring_push(mm_addr, snap_buf[0u64..next_n])
+        assert rt_sync_menu_mirror_from_bridge(mut b_u) == 1u32
+        assert b_u.menu.pending.len() == 0u64
+
+        assert rt_menu_enqueue_button(mut b_u, slot_b, 13i32, 31i32)
+        let closed_buf: [u8; 36] = [0u8; 36]
+        assert rt_menu_encode_closed(mut closed_buf)
+        assert dual_ring_push(mm_addr, closed_buf)
+        assert rt_flush_pending_menu_actions(mut b_u) == 0u64
+        assert b_u.menu.info.is_none() && b_u.menu.pending.len() == 0u64
+
+        // 8. Reload drop helper and config unbind.
+        assert rt_menu_apply_snapshot(mut b_u.menu, snap_buf[0u64..next_n])
+        assert rt_menu_enqueue_button(mut b_u, slot_a, 13i32, 1i32)
+        assert rt_menu_enqueue_button(mut b_u, slot_b, 13i32, 2i32)
+        assert rt_menu_actions_drop_range(mut b_u, slot_a, 1u32) == 1u32
+        assert b_u.menu.pending.len() == 1u64 && b_u.menu.pending[0u64].mod_slot == slot_b
+        assert rtw_close_screen(mut b_u)
+        assert b_u.menu.info.is_none() && b_u.menu.pending.len() == 0u64
+        b_u.config.insert(CFG_MENU_MIRROR_RING.clone(), "")
+        assert rt_sync_menu_mirror_from_bridge(mut b_u) == 0u32
+        assert b_u.menu_mirror_ring_addr == 0u64
+        std.hot.box_put<HostBridge>(bh, move b_u)
     }
 }

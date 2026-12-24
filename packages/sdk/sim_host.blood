@@ -1800,6 +1800,46 @@ pub struct SimState {
     pub last_terrain_host_pass: u8
     /// Recorded terrain region batch submissions emitted via `Gpu.terrain_region_submit` this frame (cleared on `sim_advance_frame`).
     pub terrain_region_submits: Vec<TerrainRegionSubmit>
+    /// Currently open simulated client container menu metadata (`.None` when closed).
+    pub menu_info: Option<MenuInfo>
+    /// Slot stacks of the currently open simulated client container menu.
+    pub menu_slots: Vec<StackHandle>
+    /// Cursor-carried stack of the currently open simulated client container menu.
+    pub menu_carried: StackHandle
+    /// `DataSlot` integer values of the currently open simulated client container menu.
+    pub menu_data: Vec<i32>
+    /// Ordered FIFO queue of accepted `MenuWrite` actions recorded by `SimHost`.
+    pub menu_actions: Vec<SimMenuAction>
+    /// Last `abi_vtable.SVC_ERR_*` recorded by `SimHost` for an invalid `MenuWrite` call (`0` when none).
+    pub menu_last_error: i32
+}
+
+/// Discriminant for a queued `MenuWrite.menu_click` action in `SimMenuAction.op`.
+pub const SIM_MENU_ACT_CLICK: u32 = 1u32
+/// Discriminant for a queued `MenuWrite.menu_button` action in `SimMenuAction.op`.
+pub const SIM_MENU_ACT_BUTTON: u32 = 2u32
+/// Discriminant for a queued `MenuWrite.menu_place_recipe` action in `SimMenuAction.op`.
+pub const SIM_MENU_ACT_PLACE_RECIPE: u32 = 3u32
+
+/// One queued `MenuWrite` action recorded by `SimHost`.
+@derive(Copy, Eq)
+pub struct SimMenuAction {
+    /// Action discriminant (`SIM_MENU_ACT_CLICK`, `SIM_MENU_ACT_BUTTON`, or `SIM_MENU_ACT_PLACE_RECIPE`).
+    pub op: u32
+    /// Owning mod slot captured from `SimState.active_mod_slot`.
+    pub mod_slot: u32
+    /// Target `AbstractContainerMenu.containerId`.
+    pub container_id: i32
+    /// Slot index for `SIM_MENU_ACT_CLICK` (otherwise `0`).
+    pub slot: i32
+    /// Button index for `SIM_MENU_ACT_CLICK` and `SIM_MENU_ACT_BUTTON` (otherwise `0`).
+    pub button: i32
+    /// `MENU_CLICK_*` kind for `SIM_MENU_ACT_CLICK` (otherwise `0`).
+    pub kind: u32
+    /// `RecipeDisplayId` index for `SIM_MENU_ACT_PLACE_RECIPE` (otherwise `0`).
+    pub recipe_id: u32
+    /// Whether to place the maximum craftable count for `SIM_MENU_ACT_PLACE_RECIPE`.
+    pub use_max_items: bool
 }
 
 /// Creates a fresh `SimState` with clean defaults (`mc_version = 12101`, `dt = 1/60`,
@@ -1953,6 +1993,12 @@ pub fn SimState.new() -> SimState {
         terrain_host_pass_calls: 0u32
         last_terrain_host_pass: 0xFFu8
         terrain_region_submits: Vec.new<TerrainRegionSubmit>()
+        menu_info: .None
+        menu_slots: Vec.new<StackHandle>()
+        menu_carried: stack_handle_empty()
+        menu_data: Vec.new<i32>()
+        menu_actions: Vec.new<SimMenuAction>()
+        menu_last_error: 0i32
     }
 }
 

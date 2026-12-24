@@ -521,6 +521,9 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         let idx: u64 = slot.to_u64()
         if idx < b.mods.len() {
             b.mods[idx].enabled = on
+            if !on {
+                let _d: u32 = rt_menu_actions_drop_slot(mut b, slot)
+            }
             b.pending_toggles.push((slot, on))
         }
     }

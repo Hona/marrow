@@ -19,7 +19,7 @@ namespace marrow
 // remain intact during Wave 2A so existing mods, examples, and runtime layers
 // continue compiling cleanly until Wave 2B migrates them.
 
-/// Total number of capability-split SDK v2 services (`abi_vtable.SVC_COUNT`, `11`).
+/// Total number of capability-split SDK services (`abi_vtable.SVC_COUNT`, `13`).
 pub const SDK_V2_SERVICE_COUNT: u32 = abi_vtable.SVC_COUNT
 
 /// Sentinel `player_id` selecting the local client player in `WorldRead.player_pos`,
@@ -624,6 +624,90 @@ pub shareable service Ui {
     /// Closes the local client's currently open Marrow or vanilla GUI screen and restores cursor grab.
     /// Use `WorldWrite.close_screen(player_id)` from `.Server` hooks to close a specific player's screen.
     fn close_local_screen() -> bool
+    /// Returns metadata for the local client's currently open container menu screen,
+    /// or `.None` when no container menu screen is open.
+    fn menu_info() -> Option<MenuInfo>
+    /// Copies up to `out.len()` slot stacks from the open client container menu into `out`
+    /// and returns the number of slots written (`0` when no menu is open or `out` is empty).
+    fn menu_slots(mut out: [StackHandle]) -> u32
+    /// Returns the item stack currently carried on the cursor in the open client container menu,
+    /// or `stack_handle_empty()` when empty or when no menu is open.
+    fn menu_carried() -> StackHandle
+    /// Copies up to `out.len()` `DataSlot` integer values (such as furnace progress) from the
+    /// open client container menu into `out` and returns the number of values written
+    /// (`0` when no menu is open or `out` is empty).
+    fn menu_data(mut out: [i32]) -> u32
+}
+
+/// Menu click kind matching Minecraft `ContainerInput.PICKUP` (left/right click pickup or place).
+pub const MENU_CLICK_PICKUP: u32 = 0u32
+/// Menu click kind matching Minecraft `ContainerInput.QUICK_MOVE` (shift-click transfer).
+pub const MENU_CLICK_QUICK_MOVE: u32 = 1u32
+/// Menu click kind matching Minecraft `ContainerInput.SWAP` (hotbar or offhand swap).
+pub const MENU_CLICK_SWAP: u32 = 2u32
+/// Menu click kind matching Minecraft `ContainerInput.CLONE` (creative middle-click clone).
+pub const MENU_CLICK_CLONE: u32 = 3u32
+/// Menu click kind matching Minecraft `ContainerInput.THROW` (drop single item or full stack).
+pub const MENU_CLICK_THROW: u32 = 4u32
+/// Menu click kind matching Minecraft `ContainerInput.QUICK_CRAFT` (drag-split start, add, or end).
+pub const MENU_CLICK_QUICK_CRAFT: u32 = 5u32
+/// Menu click kind matching Minecraft `ContainerInput.PICKUP_ALL` (double-click collect to cursor).
+pub const MENU_CLICK_PICKUP_ALL: u32 = 6u32
+/// Total number of valid `MENU_CLICK_*` constants (`0..MENU_CLICK_KIND_COUNT`).
+pub const MENU_CLICK_KIND_COUNT: u32 = 7u32
+/// Sentinel slot index for clicks outside the open container menu window (`AbstractContainerMenu.SLOT_CLICKED_OUTSIDE`).
+pub const MENU_SLOT_OUTSIDE: i32 = -999i32
+/// Maximum number of container slots mirrored in a single open-menu snapshot.
+pub const MENU_MAX_SLOTS: u32 = 512u32
+/// Maximum number of `DataSlot` integer values mirrored in a single open-menu snapshot.
+pub const MENU_MAX_DATA_SLOTS: u32 = 256u32
+/// Maximum number of queued `MenuWrite` actions retained before new calls return `false`.
+pub const MENU_MAX_PENDING_ACTIONS: u64 = 256u64
+
+/// Snapshot metadata for the local client's currently open container menu screen.
+@derive(Copy, Eq)
+pub struct MenuInfo {
+    /// Canonical `xxh64("ns:path", 0)` hash of the registered menu type (for example `"minecraft:generic_9x3"`),
+    /// or `0` for the player inventory and other unregistered menus.
+    pub menu_type_hash: u64
+    /// Minecraft `AbstractContainerMenu.containerId` identifying this open menu instance.
+    pub container_id: i32
+    /// Minecraft `AbstractContainerMenu.getStateId()` synchronization revision.
+    pub state_id: i32
+    /// Total number of slots in `menu.slots` (clamped to `MENU_MAX_SLOTS`).
+    pub slot_count: u32
+    /// Number of trailing slots belonging to the local player's own inventory.
+    pub player_slot_count: u32
+    /// Number of `DataSlot` integer values exposed by the menu (clamped to `MENU_MAX_DATA_SLOTS`).
+    pub data_count: u32
+}
+
+/// Returns a zeroed `MenuInfo` value.
+@budget(max_heap_allocs: 0)
+pub fn menu_info_empty() -> MenuInfo {
+    MenuInfo {
+        menu_type_hash: 0u64
+        container_id: 0i32
+        state_id: 0i32
+        slot_count: 0u32
+        player_slot_count: 0u32
+        data_count: 0u32
+    }
+}
+
+/// Returns `true` when `kind` is a valid `MENU_CLICK_*` constant (`0..MENU_CLICK_KIND_COUNT`).
+@budget(max_heap_allocs: 0)
+pub fn menu_click_kind_valid(kind: u32) -> bool {
+    kind < MENU_CLICK_KIND_COUNT
+}
+
+/// Returns `true` when `slot` is either `MENU_SLOT_OUTSIDE` (`-999`) or within `0..slot_count`.
+@budget(max_heap_allocs: 0)
+pub fn menu_slot_valid(slot: i32, slot_count: u32) -> bool {
+    if slot == MENU_SLOT_OUTSIDE {
+        return true
+    }
+    slot >= 0i32 && slot.to_u32() < slot_count
 }
 
 /// Maximum raw vertex byte payload accepted by `Gpu.mesh_upload_v32` (`16 MiB`).
@@ -1034,4 +1118,28 @@ pub shareable service InputWrite {
     /// applied like mouse look with pitch clamped to `[-90, 90]`.
     /// Fails with `SVC_ERR_BAD_ARG` when either delta is non-finite.
     fn turn_view(delta_yaw: f32, delta_pitch: f32)
+}
+
+/// Service `12` (`abi_vtable.SVC_MENU_WRITE`, client-only, `.MenuWrite`): queued player-like
+/// interactions with the local client's currently open container menu via `MultiPlayerGameMode`.
+///
+/// Never provided to `.Server` hooks. Actions are validated, tagged with the calling mod slot,
+/// executed in FIFO order on the client thread, and dropped if the menu closes, `container_id`
+/// changes, or the owning mod is quarantined, hot-reloaded, disabled, or unloaded.
+/// Villager trades and merchant offers are not part of this service yet.
+pub shareable service MenuWrite {
+    /// Queues a `MultiPlayerGameMode.handleContainerInput` click against `container_id`.
+    ///
+    /// Returns `false` cleanly when no menu is open, `container_id` no longer matches the open menu,
+    /// or the bounded action queue is full. Fails loudly (`SVC_ERR_BAD_ARG`) when `kind` is not a
+    /// valid `MENU_CLICK_*` constant or when `slot` is outside `0..slot_count` and not `MENU_SLOT_OUTSIDE`.
+    fn menu_click(container_id: i32, slot: i32, button: i32, kind: u32) -> bool
+    /// Queues a `MultiPlayerGameMode.handleInventoryButtonClick` action (for example enchanting,
+    /// stonecutter, or lectern buttons) against `container_id`. Returns `false` when no menu is
+    /// open, `container_id` does not match, or the bounded action queue is full.
+    fn menu_button(container_id: i32, button: i32) -> bool
+    /// Queues a `MultiPlayerGameMode.handlePlaceRecipe` action for `RecipeDisplayId(recipe_id)`
+    /// against `container_id`. Returns `false` when no menu is open, `container_id` does not
+    /// match, or the bounded action queue is full.
+    fn menu_place_recipe(container_id: i32, recipe_id: u32, use_max_items: bool) -> bool
 }

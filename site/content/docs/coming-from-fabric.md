@@ -1,11 +1,11 @@
 ---
 title: Coming from Fabric
-description: Translate Fabric entrypoints, fabric.mod.json, Registry.register, HUD and tick callbacks, 81,000-droplet Transfer API math, and networking into Marrow's 12-service capability-split SDK v3.
+description: Translate Fabric entrypoints, fabric.mod.json, Registry.register, HUD and tick callbacks, 81,000-droplet Transfer API math, and networking into Marrow's 13-service capability-split SDK v3.
 ---
 
 ← **Coming from hub:** [compare all 16 ecosystems and search concepts](coming-from.md).
 
-If you like Fabric because it stays small and explicit, Marrow will feel familiar right away. Marrow even shares Fabric Transfer API's exact **81,000** fluid units per bucket. Instead of separate Fabric API modules and Loom/Mixin glue, you write against Marrow's 12-service capability-split SDK v3 (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`) and get built-in live reload without restarting Minecraft.
+If you like Fabric because it stays small and explicit, Marrow will feel familiar right away. Marrow even shares Fabric Transfer API's exact **81,000** fluid units per bucket. Instead of separate Fabric API modules and Loom/Mixin glue, you write against Marrow's 13-service capability-split SDK v3 (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`) and get built-in live reload without restarting Minecraft.
 
 ## At a glance
 
@@ -20,22 +20,23 @@ If you like Fabric because it stays small and explicit, Marrow will feel familia
 | ServerPlayNetworking | `marrow.Host.send_server` / `recv` | Framed binary channels keyed by `marrow.channel_hash("ns:id")`. |
 | Loom + IDE hotswap | `marrow dev` (fast native reload) | Rebuilds one shadow-copied mod library on save and restores serialized state. |
 
-## 1. The 12-service capability-split SDK v3 {#sdk-v2-services}
+## 1. The 13-service capability-split SDK v3 {#sdk-v2-services}
 
-Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 12-service capability-split SDK v3 (**160 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access:
+Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 13-service capability-split SDK v3 (**167 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access:
 
 - `marrow.Core` (17 ops): timing, Minecraft version, host capabilities, logging, mod metadata, RNG seed, `cfg_get_str`, `state_handle_get`/`set`, and `event_context`.
 - `marrow.Input` (12 ops): keyboard, pointer, scroll, typed characters, active modifier keys, logical player action reads, and local player view angles.
 - `marrow.Assets` (3 ops): read-only `.clot` pack asset reads, localization lookup, and asset existence probes.
 - `marrow.Net` (4 ops): framed channel messaging across server, player, and chunk-tracking scopes.
 - `marrow.Admin` (4 ops): privileged host command execution, weather, world time, and server broadcast control.
-- `marrow.Ui` (37 ops): capability-safe 2D UI service with kit primitives plus clip, layer, tooltip, drag-and-drop, and composition helpers, `gui_screen_open`/`id`, `set_clipboard`, and `send_chat`.
+- `marrow.Ui` (42 ops): capability-safe 2D UI service with kit primitives plus clip, layer, tooltip, drag-and-drop, and composition helpers, `gui_screen_open`/`id`, `set_clipboard`, `send_chat`, `close_local_screen`, and read-only open-menu queries (`menu_info`, `menu_slots`, `menu_carried`, `menu_data`).
 - `marrow.Gpu` (16 ops): rendering, FOV and camera overrides, `camera_pose`, textures, instanced meshes (`mesh_upload_v32`/`mesh_unregister`), skeletal bones, particles, lines, and beams.
 - `marrow.WorldRead` (15 ops): read-only dimension-aware world queries, raycasts, lighting, entity bounds, player lists, inventory slot reads, and `PortBus` neighbor/slot reads (`port_query_neighbor`, `port_slot_get`).
 - `marrow.WorldWrite` (22 ops): mutating world, entity, damage, sound, player inventory, storage transfer, chunk-section dirtying, screens (`close_screen`), and `PortBus` endpoints (`port_register`, `port_unregister`, `port_insert`, `port_extract`, `port_transfer`, `port_sync_state`).
 - `marrow.Save` (5 ops): per-world opaque blob persistence, dirty marking, and string configuration reads and writes.
 - `marrow.Data` (5 ops): read-only tag membership, recipe count, definition ID lookup, canonical identifier hash lookup, and `read_clot_section` (`MCNT`/`MRC2`/`MMDL`/`MLOC2`).
 - `marrow.InputWrite` (3 ops, client-only): logical player action holds and clicks (`action_set_held`, `action_click`) and local player view turning (`turn_view`), gated by `.InputWrite`.
+- `marrow.MenuWrite` (3 ops, client-only): queued open container menu clicks, buttons, and recipe placement (`menu_click`, `menu_button`, `menu_place_recipe`) via `MultiPlayerGameMode`, gated by `.MenuWrite`.
 
 ## 2. Manifest and entrypoints {#manifest-and-entry}
 

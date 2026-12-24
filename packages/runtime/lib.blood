@@ -3387,10 +3387,12 @@ priv fn reload_slot_with_dyn(
         commit_bridge_live_world(mut core)
     }
     clear_dynamic_mod_context_with_scope(wire.HOOK_INIT, clip_scope)
+    let reload_drop_len: u32 = 0u32
     if res is .Ok {
         let cur_sib: u32 = if root < MAX_MOD_SLOTS { core.loader.sibling_count[root.to_u64()].to_u32() } else { 0u32 }
         let span: u32 = if cur_sib > prev_sib { cur_sib } else { prev_sib }
         let run_len: u32 = if span > 0u32 { span } else { 1u32 }
+        reload_drop_len = run_len
         let ri: u32 = 0u32
         while ri < run_len && root + ri < MAX_MOD_SLOTS {
             agent.clear_mod_quarantine(mut core.agent, root + ri)
@@ -3402,6 +3404,9 @@ priv fn reload_slot_with_dyn(
     if bh != 0u64 {
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         defer std.hot.box_put<HostBridge>(bh, move b)
+        if reload_drop_len > 0u32 {
+            let _mdrop: u32 = rt_menu_actions_drop_range(mut b, root, reload_drop_len)
+        }
         sync_loader_mods_into_tables(mut core, mut b)
         sync_clot_mod_tables(mut core, mut b)
         flush_pending_logs_from_bridge(mut core, mut b)
@@ -3733,6 +3738,7 @@ priv fn drain_agent_actions(
                 if tbh != 0u64 {
                     let tb: HostBridge = std.hot.box_take<HostBridge>(tbh)
                     rt_input_write_clear_slot(mut tb, slot)
+                    let _md: u32 = rt_menu_actions_drop_slot(mut tb, slot)
                     let _iw_ok: bool = rt_flush_pending_input_write(mut tb)
                     std.hot.box_put<HostBridge>(tbh, move tb)
                 }
@@ -3949,6 +3955,14 @@ priv fn flush_bridge_outputs(
     let _intern_n: u64 = rt_flush_pending_component_interns(mut b)
     let _cf_n: u64 = rt_flush_pending_chunk_forces(mut b)
     let _iw_ok: bool = rt_flush_pending_input_write(mut b)
+    let mti: u64 = 0u64
+    while mti < toggles.len() {
+        if !toggles[mti].1 {
+            let _md: u32 = rt_menu_actions_drop_slot(mut b, toggles[mti].0)
+        }
+        mti += 1u64
+    }
+    let _menu_n: u64 = rt_flush_pending_menu_actions(mut b)
     rt_commit_live_world_to_core(mut core, mut b)
     std.hot.box_put<HostBridge>(bh, move b)
 
@@ -7154,6 +7168,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     rt_pending_ui_focus_clear(mut b)
     rt_pending_clipboard_clear(mut b)
     rt_pending_chats_clear(mut b)
+    rt_menu_close_local(mut b)
     rt_pending_component_interns_clear(mut b)
     rt_pending_chunk_forces_clear(mut b)
     rt_input_write_clear_all(mut b)

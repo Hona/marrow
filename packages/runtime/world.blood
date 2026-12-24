@@ -2914,6 +2914,7 @@ pub fn rtw_close_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
     b.screen_open = false
     b.sim.gui_screen_open = false
     b.sim.gui_screen_id = 0u32
+    rt_menu_close_local(mut b)
     b.out_flags = (b.out_flags & (~wire.OUT_UNGRAB_CURSOR)) | wire.OUT_GRAB_CURSOR
     true
 }

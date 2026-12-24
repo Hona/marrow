@@ -720,7 +720,15 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 10, "expected 10 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 19, "expected 19 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 20, "expected 20 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, false), "client targets AbstractContainerMenu");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, true), "dedicated server skips AbstractContainerMenu");
+        check("marrow.menu_mirror_ring".equals(HostCoreRuntime.CFG_MENU_MIRROR_RING), "menu mirror config key");
+        check(HostCoreRuntime.MENU_MIRROR_RING_CAPACITY == 64L * 1024L, "menu mirror ring capacity is 64 KiB");
+        check("marrow.menu_action_ring".equals(HostCoreRuntime.CFG_MENU_ACTION_RING), "menu action config key");
+        check(HostCoreRuntime.MENU_ACTION_RING_CAPACITY == 16L * 1024L, "menu action ring capacity is 16 KiB");
+        check(HostAbi.CAP_MENU_WRITE == (1L << 11), "CAP_MENU_WRITE is bit 11");
+        check((HostAbi.CAP_ENGINE_MASK & HostAbi.CAP_MENU_WRITE) != 0L, "CAP_ENGINE_MASK includes CAP_MENU_WRITE");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WINDOW, false), "client targets Window");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WINDOW, true), "dedicated server skips Window");
         check(clientTargets.containsAll(serverTargets), "client targets include all server targets");
@@ -792,6 +800,25 @@ public final class Mc264HooksTest {
             mem1[0] = 'M'; mem1[1] = 'E'; mem1[2] = 'M'; mem1[3] = '1';
             check(rt.publishEntityMirrorBatch(mem1, 0, mem1.length), "publishEntityMirrorBatch enqueued");
             check(rt.entityMirrorRing() != null, "entityMirrorRing allocated");
+            byte[] mmn1 = new byte[36];
+            mmn1[0] = 'M'; mmn1[1] = 'M'; mmn1[2] = 'N'; mmn1[3] = '1';
+            check(rt.publishMenuMirrorSnapshot(mmn1, 0, mmn1.length), "publishMenuMirrorSnapshot enqueued");
+            check(rt.menuMirrorRing() != null, "menuMirrorRing allocated");
+            OffHeapRegion maRegion = rt.menuActionRing();
+            check(maRegion != null, "menuActionRing allocated");
+            DualSpscRing maRing = DualSpscRing.attach(maRegion);
+            byte[] mma1 = new byte[24];
+            mma1[0] = 'M'; mma1[1] = 'M'; mma1[2] = 'A'; mma1[3] = '1';
+            mma1[4] = 2; // MMA1_OP_BUTTON
+            mma1[8] = 7; // container_id
+            mma1[12] = 3; // button
+            check(maRing.tryPush(mma1), "menuActionRing push");
+            byte[] popped = new byte[24];
+            check(rt.pollMenuAction(popped) == 24 && popped[4] == 2 && popped[8] == 7 && popped[12] == 3, "pollMenuAction FIFO");
+            check(rt.pollMenuAction(popped) == -1, "pollMenuAction empty");
+            check(maRing.tryPush(mma1), "menuActionRing push before clear");
+            rt.clearMenuActionRing();
+            check(rt.pollMenuAction(popped) == -1, "clearMenuActionRing discards unread");
         } finally {
             rt.shutdown();
             Files.walk(tmpGame).sorted(java.util.Comparator.reverseOrder()).forEach(p -> {

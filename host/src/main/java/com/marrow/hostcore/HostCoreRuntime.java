@@ -141,6 +141,24 @@ public final class HostCoreRuntime {
     public static final long ENTITY_MIRROR_RING_CAPACITY = 512L * 1024L;
 
     /**
+     * Native config key publishing the off-heap open client menu mirror ({@code MMN1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_MENU_MIRROR_RING = "marrow.menu_mirror_ring";
+
+    /** Circular data byte capacity of the off-heap open client menu mirror ring ({@code 64 KiB}). */
+    public static final long MENU_MIRROR_RING_CAPACITY = 64L * 1024L;
+
+    /**
+     * Native config key publishing the off-heap queued client menu action ({@code MMA1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_MENU_ACTION_RING = "marrow.menu_action_ring";
+
+    /** Circular data byte capacity of the off-heap queued client menu action ring ({@code 16 KiB}). */
+    public static final long MENU_ACTION_RING_CAPACITY = 16L * 1024L;
+
+    /**
      * Native config key publishing the retained dense UTF-8 LF-delimited
      * {@code Block.BLOCK_STATE_REGISTRY} off-heap region formatted as {@code "<addr>:<len>"}.
      */
@@ -413,6 +431,10 @@ public final class HostCoreRuntime {
     private long entityMirrorPublishedAddr;
     private long entityMirrorPublishedLen;
     private boolean entityMirrorFullWarned;
+    private final SidebandRing menuMirror =
+        new SidebandRing(CFG_MENU_MIRROR_RING, "MENU_MIRROR", MENU_MIRROR_RING_CAPACITY);
+    private final SidebandRing menuAction =
+        new SidebandRing(CFG_MENU_ACTION_RING, "MENU_ACTION", MENU_ACTION_RING_CAPACITY);
     private final Object blockStatesRegionLock = new Object();
     private OffHeapRegion blockStatesRegion;
     private long blockStatesPublishedAddr;
@@ -1144,6 +1166,10 @@ public final class HostCoreRuntime {
                     }
                 }
             }
+            int mmRb = menuMirror.rebindIfZeroLocked();
+            if (mmRb > 0) { reboundAny = true; } else if (mmRb < 0) { allNonZero = false; }
+            int maRb = menuAction.rebindIfZeroLocked();
+            if (maRb > 0) { reboundAny = true; } else if (maRb < 0) { allNonZero = false; }
         }
 
         synchronized (chunkIngestLock) {
@@ -1186,6 +1212,12 @@ public final class HostCoreRuntime {
         }
         if (initialized && this.entityMirrorRing != null) {
             publishEntityMirrorRingIfNeeded();
+        }
+        if (initialized && menuMirror.isAllocated()) {
+            menuMirror.publishIfNeeded();
+        }
+        if (initialized && menuAction.isAllocated()) {
+            menuAction.publishIfNeeded();
         }
     }
 
@@ -1394,6 +1426,12 @@ public final class HostCoreRuntime {
         }
         if (this.entityMirrorRing != null) {
             publishEntityMirrorRingIfNeeded();
+        }
+        if (menuMirror.isAllocated()) {
+            menuMirror.publishIfNeeded();
+        }
+        if (menuAction.isAllocated()) {
+            menuAction.publishIfNeeded();
         }
         if (!hasContentDefs) {
             contentLoaded = false;
@@ -3103,6 +3141,12 @@ public final class HostCoreRuntime {
             if (this.entityMirrorRing != null) {
                 publishEntityMirrorRingIfNeeded();
             }
+            if (menuMirror.isAllocated()) {
+                menuMirror.publishIfNeeded();
+            }
+            if (menuAction.isAllocated()) {
+                menuAction.publishIfNeeded();
+            }
         }
         // Do not discard unread ChunkIngestRing records at loadLevel completion: spawn chunks
         // published during loadLevel must survive for the first tick (stale records from a prior
@@ -3258,6 +3302,8 @@ public final class HostCoreRuntime {
         clearComponentDeltaRing();
         clearPortMirrorRing();
         clearEntityMirrorRing();
+        menuMirror.clear();
+        menuAction.clear();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
         }
@@ -3313,6 +3359,8 @@ public final class HostCoreRuntime {
         clearComponentDeltaRingOnShutdown();
         clearPortMirrorRingOnShutdown();
         clearEntityMirrorRingOnShutdown();
+        menuMirror.clearOnShutdown();
+        menuAction.clearOnShutdown();
         clearShaderBlockStatesRegionOnShutdown();
         clearShaderMsfuRegionOnShutdown();
         synchronized (chunkIngestConsumerLock) {
@@ -3459,6 +3507,12 @@ public final class HostCoreRuntime {
         }
         if (entityMirrorPublishPending && hookBit != HostAbi.HOOK_SHUTDOWN) {
             publishEntityMirrorRingIfNeeded();
+        }
+        if (menuMirror.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            menuMirror.publishIfNeeded();
+        }
+        if (menuAction.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            menuAction.publishIfNeeded();
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
@@ -5756,6 +5810,329 @@ public final class HostCoreRuntime {
         }
         if (prev != null) {
             prev.reset();
+        }
+    }
+
+    /**
+     * Returns the off-heap open client menu mirror ({@code MMN1}) {@link DualSpscRing}
+     * backing region ({@value #MENU_MIRROR_RING_CAPACITY} bytes of circular data capacity),
+     * lazily allocating it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion menuMirrorRing() {
+        DualSpscRing ring = menuMirror.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            menuMirror.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the menu mirror ring, or {@code 0L} when unallocated. */
+    public long menuMirrorRingAddress() {
+        return menuMirror.address();
+    }
+
+    /**
+     * Pushes one raw {@code MMN1} open-menu snapshot record into the off-heap
+     * {@value #CFG_MENU_MIRROR_RING} ring for native runtime ingestion.
+     */
+    public boolean publishMenuMirrorSnapshot(byte[] buf, int off, int len) {
+        return menuMirror.push(buf, off, len);
+    }
+
+    /**
+     * Returns the off-heap queued client menu action ({@code MMA1}) {@link DualSpscRing}
+     * backing region ({@value #MENU_ACTION_RING_CAPACITY} bytes of circular data capacity),
+     * lazily allocating it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion menuActionRing() {
+        DualSpscRing ring = menuAction.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            menuAction.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the menu action ring, or {@code 0L} when unallocated. */
+    public long menuActionRingAddress() {
+        return menuAction.address();
+    }
+
+    /**
+     * Pops one raw {@code MMA1} menu action record from {@value #CFG_MENU_ACTION_RING} into
+     * {@code dst} (client thread only), returning the original record length or {@code -1} when
+     * empty or unallocated.
+     */
+    public int pollMenuAction(byte[] dst) {
+        return menuAction.poll(dst);
+    }
+
+    /** Discards all unread {@code MMA1} records from {@value #CFG_MENU_ACTION_RING}. */
+    public void clearMenuActionRing() {
+        menuAction.clear();
+    }
+
+    private final class SidebandRing {
+        private final String cfgKey;
+        private final String tag;
+        private final long capacity;
+        private final Object publishLock = new Object();
+        private final Object lock = new Object();
+        private volatile DualSpscRing ring;
+        private volatile boolean publishPending;
+        private long publishedAddr;
+        private long publishedLen;
+        private boolean fullWarned;
+
+        SidebandRing(String cfgKey, String tag, long capacity) {
+            this.cfgKey = cfgKey;
+            this.tag = tag;
+            this.capacity = capacity;
+        }
+
+        boolean isAllocated() {
+            return this.ring != null;
+        }
+
+        boolean isPublishPending() {
+            return this.publishPending;
+        }
+
+        long address() {
+            DualSpscRing r = this.ring;
+            return r != null ? r.address() : 0L;
+        }
+
+        /** Returns {@code 1} if rebound, {@code 0} if unchanged, {@code -1} if rebind failed. */
+        int rebindIfZeroLocked() {
+            synchronized (lock) {
+                DualSpscRing cur = this.ring;
+                if (cur != null && cur.address() == 0L) {
+                    DualSpscRing fresh = allocate();
+                    if (fresh != null && fresh.address() != 0L) {
+                        migrateRingRecords(cur, fresh);
+                        this.ring = fresh;
+                        this.publishPending = true;
+                        return 1;
+                    }
+                    return -1;
+                }
+                return 0;
+            }
+        }
+
+        DualSpscRing ensure() {
+            if (shutdownDone) {
+                return null;
+            }
+            if (offHeapAddressesReady || offHeapRebindFailed) {
+                DualSpscRing existing = this.ring;
+                if (existing != null) {
+                    return existing;
+                }
+                synchronized (lock) {
+                    return ensureLocked();
+                }
+            }
+            synchronized (ringRebindLock) {
+                synchronized (lock) {
+                    return ensureLocked();
+                }
+            }
+        }
+
+        private DualSpscRing ensureLocked() {
+            if (shutdownDone) {
+                return null;
+            }
+            DualSpscRing existing = this.ring;
+            if (existing != null) {
+                return existing;
+            }
+            DualSpscRing created = allocate();
+            if (created != null) {
+                this.ring = created;
+                this.publishPending = true;
+            }
+            return created;
+        }
+
+        private DualSpscRing allocate() {
+            long total = DualSpscRing.totalBytesForCapacity(capacity);
+            OffHeapRegion region = backend.allocAligned(total, HostAbi.ALIGNMENT);
+            if (region == null || region.byteSize() < total) {
+                diagRing.warn(tag + "_RING_ALLOC_FAIL", "Failed allocating " + cfgKey + " bytes=" + total);
+                return null;
+            }
+            return DualSpscRing.initialize(region, capacity);
+        }
+
+        boolean push(byte[] buf, int off, int len) {
+            if (shutdownDone || buf == null || off < 0 || len <= 0 || off > buf.length - len) {
+                return false;
+            }
+            boolean pushed;
+            if (!offHeapAddressesReady && !offHeapRebindFailed) {
+                synchronized (ringRebindLock) {
+                    pushed = pushLocked(buf, off, len);
+                }
+            } else {
+                pushed = pushLocked(buf, off, len);
+            }
+            if (pushed && initialized && backend.isBound() && publishPending) {
+                publishIfNeeded();
+            }
+            return pushed;
+        }
+
+        private boolean pushLocked(byte[] buf, int off, int len) {
+            synchronized (lock) {
+                if (shutdownDone) {
+                    return false;
+                }
+                DualSpscRing r = ensureLocked();
+                if (r == null) {
+                    return false;
+                }
+                boolean pushed = r.tryPush(buf, off, len);
+                if (!pushed) {
+                    if (!fullWarned) {
+                        fullWarned = true;
+                        diagRing.warn(tag + "_RING_FULL", "Dropped " + cfgKey + " record len=" + len);
+                    }
+                } else {
+                    fullWarned = false;
+                }
+                return pushed;
+            }
+        }
+
+        int poll(byte[] dst) {
+            if (shutdownDone || dst == null) {
+                return -1;
+            }
+            synchronized (lock) {
+                DualSpscRing r = this.ring;
+                if (r == null) {
+                    return -1;
+                }
+                try {
+                    return r.tryPop(dst);
+                } catch (IllegalStateException ex) {
+                    diagRing.warn(tag + "_RING_CORRUPT", "Resetting corrupt " + cfgKey + ": " + ex.getMessage());
+                    r.reset();
+                    return -1;
+                }
+            }
+        }
+
+        void publishIfNeeded() {
+            if (shutdownDone || !initialized || !backend.isBound()) {
+                return;
+            }
+            synchronized (publishLock) {
+                if (shutdownDone || !initialized || !backend.isBound()) {
+                    return;
+                }
+                DualSpscRing r = this.ring;
+                if (r == null) {
+                    this.publishPending = false;
+                    return;
+                }
+                long addr = r.address();
+                long len = r.region().byteSize();
+                if (addr == 0L || len <= 0L) {
+                    if (offHeapRebindFailed) {
+                        this.publishPending = false;
+                    }
+                    return;
+                }
+                boolean hadDifferent;
+                synchronized (lock) {
+                    if (shutdownDone || this.ring != r) {
+                        return;
+                    }
+                    if (this.publishedAddr == addr && this.publishedLen == len) {
+                        this.publishPending = false;
+                        return;
+                    }
+                    hadDifferent = (this.publishedAddr != 0L);
+                }
+                this.publishPending = false;
+                if (hadDifferent) {
+                    try {
+                        backend.setConfig(0L, cfgKey, "");
+                    } catch (Throwable t) {
+                        rethrowIfVmError(t);
+                        diagRing.warn(tag + "_CLEAR_CONFIG_FAIL", "Failed clearing " + cfgKey + " before rebind: " + t);
+                    }
+                }
+                String descriptor = Long.toUnsignedString(addr) + ":" + Long.toUnsignedString(len);
+                int rc;
+                try {
+                    rc = backend.setConfig(0L, cfgKey, descriptor);
+                } catch (Throwable t) {
+                    rethrowIfVmError(t);
+                    diagRing.warn(tag + "_PUBLISH_FAIL", "Failed publishing " + cfgKey + ": " + t);
+                    return;
+                }
+                if (rc < 0) {
+                    diagRing.warn(tag + "_PUBLISH_FAIL", "setConfig rejected " + cfgKey + " rc=" + rc);
+                    return;
+                }
+                synchronized (lock) {
+                    if (!shutdownDone && this.ring == r) {
+                        this.publishedAddr = addr;
+                        this.publishedLen = len;
+                    }
+                }
+            }
+        }
+
+        void clear() {
+            synchronized (lock) {
+                fullWarned = false;
+                DualSpscRing r = this.ring;
+                if (r == null) {
+                    return;
+                }
+                OffHeapRegion region = r.region();
+                long cap = r.capacity();
+                long head = region.loadLongAcquire(DualSpscRing.RING_OFF_HEAD);
+                long tail = region.loadLongAcquire(DualSpscRing.RING_OFF_TAIL);
+                long used = head - tail;
+                if (used != 0L && Long.compareUnsigned(used, cap) <= 0) {
+                    region.storeLongRelease(DualSpscRing.RING_OFF_TAIL, head);
+                } else if (Long.compareUnsigned(used, cap) > 0) {
+                    r.reset();
+                }
+            }
+        }
+
+        void clearOnShutdown() {
+            DualSpscRing prev;
+            synchronized (publishLock) {
+                boolean wasPublished;
+                synchronized (lock) {
+                    prev = this.ring;
+                    wasPublished = (this.publishedAddr != 0L);
+                    this.ring = null;
+                    this.publishPending = false;
+                    this.publishedAddr = 0L;
+                    this.publishedLen = 0L;
+                    this.fullWarned = false;
+                }
+                if (wasPublished && backend.isBound()) {
+                    try {
+                        backend.setConfig(0L, cfgKey, "");
+                    } catch (Throwable t) {
+                        rethrowIfVmError(t);
+                        diagRing.warn(tag + "_CLEAR_CONFIG_FAIL", "Failed clearing " + cfgKey + ": " + t);
+                    }
+                }
+            }
+            if (prev != null) {
+                prev.reset();
+            }
         }
     }
 
