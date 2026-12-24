@@ -112,7 +112,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 12 SDK v3 serv
 
 ## 3. Test in memory with SimHost {#test}
 
-`marrow.SimHost` implements all 188 opcodes across the 15 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
+`marrow.SimHost` implements all 189 opcodes across the 15 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
 
 ```blood title=coords/tests.blood
 namespace coords

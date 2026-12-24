@@ -2649,6 +2649,8 @@ test "sim_host_world_read_player_vitals_and_effects_and_codecs" {
 
     // All prior ABI v4 SDK schema hashes remain compatible.
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x57A83DF823EDF11Fu64)
+    assert is_compatible_sdk_schema_hash(0x445ABFAD2B0A9CFAu64)
     assert is_compatible_sdk_schema_hash(0x0E35FF827C5260FDu64)
     assert is_compatible_sdk_schema_hash(0xD4CB3CDF305D6FB0u64)
     assert is_compatible_sdk_schema_hash(0xB0DCC11B2FC9317Au64)

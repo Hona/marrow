@@ -6566,6 +6566,10 @@ priv fn svc_dispatch_decoded(
                 if raw_id > 0xFFFFu32 { return abi_vtable.SVC_ERR_BAD_ARG }
                 let b_bx78: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                 let b_sl78: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx78)
+                if b_sl78[0u64].is_server_hook {
+                    rt_box_put<HostBridge>(bh, move b_bx78)
+                    return abi_vtable.SVC_ERR_DENIED
+                }
                 let ok: bool = rtw_open_local_screen(mut b_sl78[0u64], raw_id.to_u16())
                 rt_box_put<HostBridge>(bh, move b_bx78)
                 svc_reply_bool(out_ptr, out_cap, ok)
