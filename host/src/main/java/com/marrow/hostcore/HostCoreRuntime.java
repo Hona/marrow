@@ -3380,6 +3380,9 @@ public final class HostCoreRuntime {
     }
 
     private int dispatchClientHookWithDimension(long hookBit) {
+        if ((activeHooksMask & hookBit) == 0L) {
+            return 0;
+        }
         synchronized (eventContextLock) {
             if (clientDimensionSet) {
                 hostFrame.putInt(HostAbi.HF_DIMENSION_ID, clientDimensionId);
@@ -3475,10 +3478,18 @@ public final class HostCoreRuntime {
         hostFrame.putLong(HostAbi.HF_FRAME_INDEX, frameIdx);
         hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, nowFrameNs - startNs);
         hostFrame.putFloat(HostAbi.HF_DT_SEC, dtSec);
-        flushInputToHostFrame();
-        flushRenderToHostFrame();
-        int out = dispatchClientHookWithDimension(HostAbi.HOOK_FRAME_BEGIN);
-        syncClientOutputs(out);
+        boolean renderActive = isRenderFrameActive() || agentEnabled;
+        if (renderActive || (activeHooksMask & HostAbi.HOOK_INPUT) != 0L) {
+            flushInputToHostFrame();
+        }
+        if (renderActive) {
+            flushRenderToHostFrame();
+        }
+        int out = 0;
+        if ((activeHooksMask & HostAbi.HOOK_FRAME_BEGIN) != 0L) {
+            out = dispatchClientHookWithDimension(HostAbi.HOOK_FRAME_BEGIN);
+            syncClientOutputs(out);
+        }
         if (pollPendingNetS2cNotify()) {
             dispatchClientHookWithDimension(HostAbi.HOOK_NET_S2C);
         }
@@ -3493,7 +3504,20 @@ public final class HostCoreRuntime {
 
     /** Runs the post-world 3D render hook on the client/render thread. */
     public int onWorldPost(Object target, Object mv, Object proj, int versionTag) {
-        flushRenderToHostFrame();
+        return onWorldPost(true);
+    }
+
+    /**
+     * Runs the post-world 3D render hook on the client/render thread, optionally skipping
+     * {@link #flushRenderToHostFrame()} when the caller just flushed the current camera state.
+     */
+    public int onWorldPost(boolean flushRender) {
+        if ((activeHooksMask & HostAbi.HOOK_WORLD_POST) == 0L) {
+            return 0;
+        }
+        if (flushRender) {
+            flushRenderToHostFrame();
+        }
         int out = dispatchClientHookWithDimension(HostAbi.HOOK_WORLD_POST);
         syncClientOutputs(out);
         return out;
@@ -3508,6 +3532,9 @@ public final class HostCoreRuntime {
     public int onHud2d(Object target, float partialTick, int versionTag) {
         renderFrameSync.setPartialTick(partialTick);
         hostFrame.putFloat(HostAbi.HF_PARTIAL_TICK, partialTick);
+        if ((activeHooksMask & HostAbi.HOOK_HUD_2D) == 0L) {
+            return 0;
+        }
         boolean hudDispatched;
         int out;
         synchronized (eventContextLock) {
@@ -3527,6 +3554,9 @@ public final class HostCoreRuntime {
 
     /** Runs the end-of-frame render hook on the client/render thread. */
     public int onFrameEnd(Object mc) {
+        if ((activeHooksMask & HostAbi.HOOK_FRAME_END) == 0L) {
+            return 0;
+        }
         int out = dispatchIfActive(HostAbi.HOOK_FRAME_END);
         syncClientOutputs(out);
         return out;
@@ -4109,7 +4139,8 @@ public final class HostCoreRuntime {
     }
 
     private int dispatchCore(long hookBit) {
-        boolean serializeIngest = (hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L
+        boolean serializeIngest = ((hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L
+                && (chunkIngestRing != null || isTerrainIngestActive()))
             || ((activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L
                 && !isTerrainDrawActive()
                 && chunkIngestRing != null
@@ -5931,7 +5962,42 @@ public final class HostCoreRuntime {
     public int clientDimension() { return clientDimensionId; }
     public int serverDimension() { return serverDimensionId; }
     public boolean isBridgeInstalled() { return bridgeInstalled; }
+    private static final long RENDER_FRAME_HOOKS_MASK =
+        HostAbi.HOOK_FRAME_BEGIN
+            | HostAbi.HOOK_WORLD_SHADOW
+            | HostAbi.HOOK_WORLD_GBUFFER
+            | HostAbi.HOOK_WORLD_DEFERRED
+            | HostAbi.HOOK_WORLD_TRANSLUCENT
+            | HostAbi.HOOK_WORLD_RENDER_INSTANCED
+            | HostAbi.HOOK_WORLD_POST
+            | HostAbi.HOOK_TERRAIN_REBUILD
+            | HostAbi.HOOK_TERRAIN_DRAW
+            | HostAbi.HOOK_ENTITY_CULL
+            | HostAbi.HOOK_HUD_CACHE
+            | HostAbi.HOOK_HUD_2D
+            | HostAbi.HOOK_STATE_DEDUP
+            | HostAbi.HOOK_FRAME_END;
+
     public long activeHooksMask() { return activeHooksMask; }
+
+    /** Returns the cached union of active engine capability bits ({@code HostAbi.CAP_*}) published by native. */
+    public long activeCapsMask() { return activeCapsMask; }
+
+    /** Returns {@code true} when any enabled, non-quarantined mod holds {@link HostAbi#CAP_WORLD_READ}. */
+    public boolean isWorldReadActive() {
+        return (activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L;
+    }
+
+    /** Returns {@code true} when any active mod reads or mutates mirrored entities/players or subscribes to entity culling. */
+    public boolean isEntityMirrorActive() {
+        return (activeCapsMask & (HostAbi.CAP_WORLD_READ | HostAbi.CAP_WORLD_WRITE)) != 0L
+            || (activeHooksMask & HostAbi.HOOK_ENTITY_CULL) != 0L;
+    }
+
+    /** Returns {@code true} when any per-frame render, HUD, or frame-lifecycle hook is currently active. */
+    public boolean isRenderFrameActive() {
+        return (activeHooksMask & RENDER_FRAME_HOOKS_MASK) != 0L;
+    }
 
     /** Returns {@code true} when native terrain draw dispatch ({@link HostAbi#HOOK_TERRAIN_DRAW}) is active. */
     boolean isTerrainDrawActive() {
@@ -5939,7 +6005,7 @@ public final class HostCoreRuntime {
     }
 
     /** Returns {@code true} when a mod reads chunk sections (terrain hook or {@link HostAbi#CAP_WORLD_READ}), so changed ones must be ingested. */
-    boolean isTerrainIngestActive() {
+    public boolean isTerrainIngestActive() {
         return (activeHooksMask
             & (HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_TERRAIN_DRAW | HostAbi.HOOK_ENTITY_CULL)) != 0L
             || (activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L;

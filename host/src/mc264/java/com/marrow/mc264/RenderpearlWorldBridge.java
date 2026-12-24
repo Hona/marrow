@@ -426,7 +426,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             iconBaker.drain(mc, device, this, runtime);
         }
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
-        int cmds = flushQueue(pendingUiStreams, device, rt.getColorTextureView(), rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, true);
+        // Defer encoder.submit() to Minecraft.renderFrame() to avoid a mid-frame GPU drain on the singleton encoder.
+        int cmds = flushQueue(pendingUiStreams, device, rt.getColorTextureView(), rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, true, false);
         if (!pendingScreenshots.isEmpty() && runtime != null && runtime.gameDir() != null) {
             serviceScreenshots(device, rt.getColorTextureView().texture(), rt.width, rt.height, runtime);
         }
@@ -445,6 +446,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             CommandEncoder enc = device.createCommandEncoder();
             enc.copyTextureToBuffer(colorTex, rb, 0L, 0, 0, 0, w, h);
             var fence = enc.createFence();
+            // Keep submit() here because fence.awaitCompletion() blocks synchronously for this readback.
             enc.submit();
             boolean ok;
             try { ok = fence.awaitCompletion(5_000_000_000L); } finally { fence.close(); }
@@ -694,7 +696,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     int usage = bb.getInt();
                     long size = Integer.toUnsignedLong(bb.getInt());
                     if (size == 0L || size > 64L * 1024L * 1024L) continue;
-                    int safeUsage = (usage & (GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_INDEX | GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_SRC))
+                    int safeUsage = (usage & (GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_INDEX | GpuBuffer.USAGE_UNIFORM
+                        | GpuBuffer.USAGE_COPY_SRC | GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER
+                        | GpuBuffer.USAGE_INDIRECT_PARAMETERS))
                         | GpuBuffer.USAGE_COPY_DST;
                     registerBuffer(handle, device.createBuffer(() -> "marrow_buf_" + handle, safeUsage, size));
                 } else if (subop == RES_WRITE_BUFFER) {
@@ -836,12 +840,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             return 0;
         }
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
-        return flushQueued(device, color, rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime);
+        // Defer encoder.submit() to Minecraft.renderFrame() so world-post does not stall the GPU pipeline.
+        return flushQueue(pendingStreams, device, color, rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, false, false);
     }
 
     /**
-     * Replays all queued {@code MRHI} v1 streams against explicit {@code color}/{@code depth} views.
-     * Package-visible for headless {@link GpuDevice} verification without booting a full client.
+     * Replays all queued {@code MRHI} v1 streams against explicit {@code color}/{@code depth} views
+     * and submits the encoder. Intended for standalone headless {@link GpuDevice} verification
+     * without booting a full client.
      */
     public int flushQueued(
         GpuDevice device,
@@ -852,14 +858,31 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         RenderFrameSync rfs,
         HostCoreRuntime runtime
     ) {
-        return flushQueue(pendingStreams, device, color, depth, width, height, rfs, runtime, false);
+        return flushQueued(device, color, depth, width, height, rfs, runtime, true);
+    }
+
+    /**
+     * Replays all queued {@code MRHI} v1 streams against explicit {@code color}/{@code depth} views,
+     * optionally calling {@link CommandEncoder#submit()} when {@code submit} is {@code true}.
+     */
+    public int flushQueued(
+        GpuDevice device,
+        GpuTextureView color,
+        GpuTextureView depth,
+        int width,
+        int height,
+        RenderFrameSync rfs,
+        HostCoreRuntime runtime,
+        boolean submit
+    ) {
+        return flushQueue(pendingStreams, device, color, depth, width, height, rfs, runtime, false, submit);
     }
 
     private int flushQueue(
         ConcurrentLinkedQueue<QueuedStream> queue,
         GpuDevice device, GpuTextureView color, GpuTextureView depth,
         int width, int height, RenderFrameSync rfs, HostCoreRuntime runtime,
-        boolean isUi
+        boolean isUi, boolean submit
     ) {
         if (queue.isEmpty() && pendingResources.isEmpty()) return 0;
         activeDevice = device;
@@ -875,7 +898,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 resEncoded = drainResourceCommands(device, encoder, runtime);
             }
             if (queue.isEmpty()) {
-                if (resEncoded) encoder.submit();
+                if (resEncoded && submit) encoder.submit();
                 return 0;
             }
             if (isUi) {
@@ -892,7 +915,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     if (qs.copySceneColor()) {
                         copyMainColorToSceneCopy(device, encoder, color, width, height);
                     }
-                    int n = RenderpearlMrhiReplayer.replay(qs.segment(), encoder, this);
+                    int n = RenderpearlMrhiReplayer.replay(qs.segment(), encoder, this, submit);
                     replayedStreams++;
                     replayedCommands += n;
                     totalCmds += n;
@@ -908,7 +931,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     markArenaConsumed(qs.segment());
                 }
             }
-            encoder.submit();
+            if (submit) {
+                encoder.submit();
+            }
         } finally {
             activeDevice = null;
             mainColorView = null;

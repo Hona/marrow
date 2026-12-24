@@ -117,6 +117,19 @@ public final class RenderpearlMrhiReplayer {
      * @return number of executed command records
      */
     public static int replay(MemorySegment stream, CommandEncoder encoder, ResourceTable resources) {
+        return replay(stream, encoder, resources, true);
+    }
+
+    /**
+     * Validates and replays an {@code MRHI} v1 stream into {@code encoder}.
+     *
+     * <p>When {@code allowSubmit} is {@code false} (live replay inside {@code Minecraft.renderFrame}),
+     * {@link #CMD_SUBMIT} is still validated for framing and pass state, but {@link CommandEncoder#submit()}
+     * is deferred to the host's single end-of-frame submit to avoid a mid-frame GPU drain.
+     *
+     * @return number of executed command records
+     */
+    public static int replay(MemorySegment stream, CommandEncoder encoder, ResourceTable resources, boolean allowSubmit) {
         Objects.requireNonNull(stream, "stream");
         Objects.requireNonNull(encoder, "encoder");
         Objects.requireNonNull(resources, "resources");
@@ -323,7 +336,9 @@ public final class RenderpearlMrhiReplayer {
                     case CMD_SUBMIT -> {
                         requireNoPass(pass, op, seen);
                         if (plen != 0L) throw badLen(op, plen, seen);
-                        encoder.submit();
+                        if (allowSubmit) {
+                            encoder.submit();
+                        }
                     }
                     default -> throw new MrhiException("Unknown MRHI opcode: " + op, seen);
                 }

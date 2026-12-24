@@ -252,9 +252,9 @@ pub fn has_unknown_hooks(mask: u64) -> bool {
 
 /// Resolves a hook variant name (with or without a single leading `.`) to its bitmask.
 ///
-/// Accepts `TerrainRebuild` and `TerrainDraw` as parse aliases for
-/// `HOOK_VESSEL_TERRAIN_REBUILD` (bit 40) and `HOOK_VESSEL_TERRAIN_DRAW` (bit 41)
-/// while `hook_name` and `format_hooks` keep the canonical `Vessel*` spellings.
+/// Accepts `TerrainRebuild`, `TerrainDraw`, `EntityCull`, `HudCache`, and
+/// `StateDedup` as parse aliases for the matching `HOOK_VESSEL_*` bits (40..44)
+/// while `hook_name`, `hook_fn_name`, and `format_hooks` keep the canonical `Vessel*` spellings.
 pub fn hook_from_name(name: str) -> Option<u64> {
     let raw: [u8] = name
     let key: [u8] = if raw.len() > 0u64 && raw[0u64] == '.' { raw[1u64..] } else { raw }
@@ -342,11 +342,11 @@ pub fn hook_from_name(name: str) -> Option<u64> {
         .Some(HOOK_VESSEL_TERRAIN_REBUILD)
     } else if bytes_eq(key, "VesselTerrainDraw") || bytes_eq(key, "TerrainDraw") {
         .Some(HOOK_VESSEL_TERRAIN_DRAW)
-    } else if bytes_eq(key, "VesselEntityCull") {
+    } else if bytes_eq(key, "VesselEntityCull") || bytes_eq(key, "EntityCull") {
         .Some(HOOK_VESSEL_ENTITY_CULL)
-    } else if bytes_eq(key, "VesselHudCache") {
+    } else if bytes_eq(key, "VesselHudCache") || bytes_eq(key, "HudCache") {
         .Some(HOOK_VESSEL_HUD_CACHE)
-    } else if bytes_eq(key, "VesselStateDedup") {
+    } else if bytes_eq(key, "VesselStateDedup") || bytes_eq(key, "StateDedup") {
         .Some(HOOK_VESSEL_STATE_DEDUP)
     } else {
         .None

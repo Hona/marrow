@@ -949,6 +949,7 @@ pub fn sync_loader_mods_into_tables(mut core: RuntimeCore, mut b: HostBridge) {
         }
         j += 1u32
     }
+    rt_rebuild_active_dyn_slots(mut core)
 }
 
 priv struct ClotModEntry {
@@ -1318,6 +1319,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
     core.mod_count = new_count
     agent.recompute_quarantined_count(mut core.agent.traps)
     sync_mod_tables(mut core, mut b)
+    rt_rebuild_active_dyn_slots(mut core)
 }
 
 priv fn sync_clot_mod_tables_locked(mut core: RuntimeCore) needs { sys.SysC, RtC } {
@@ -1473,6 +1475,7 @@ priv fn rt_load_clot_bmod_slot_with_dyn(
     if loaded_slot >= 0i32 || loaded_slot < LOADER_ERR_DLOPEN {
         rt_gl_aux_set_clot_bmod(clot_slot, next_slot, pre_label, is_fused)
     }
+    core.active_dyn_slots_valid = false
     loaded_slot
 }
 
@@ -3339,7 +3342,7 @@ priv fn sync_bridge_from_core(
     b_sl21[0u64].clot_gens = core.clot_gens
     b_sl21[0u64].fov_dirty = false
     b_sl21[0u64].cam_dirty = false
-    let _inv_updated: bool = rt_sync_live_world_from_frame(mut core, mut b_sl21[0u64], frame_addr)
+    let _inv_updated: bool = rt_sync_live_world_from_cached_frame(mut core, mut b_sl21[0u64], frame_addr)
 }
 
 priv fn commit_bridge_live_world(mut core: RuntimeCore) needs { RtC } {
@@ -3446,6 +3449,86 @@ priv fn clear_dynamic_mod_context_with_scope(hook_bit: u64, scope: ui.ClipScope)
 
 priv fn clear_dynamic_mod_context(hook_bit: u64) needs { RtC } {
     clear_dynamic_mod_context_with_scope(hook_bit, ui.ClipScope.none())
+}
+
+priv fn rt_ensure_active_dyn_slots(mut core: RuntimeCore) {
+    if !core.active_dyn_slots_valid
+        || core.active_dyn_slots_mask != core.loader.active_hooks_mask
+        || core.active_dyn_slots_quarantined != core.loader.quarantined_count
+    {
+        rt_rebuild_active_dyn_slots(mut core)
+    }
+}
+
+priv fn rt_enter_dynamic_mod_context_cached(
+    mut core: RuntimeCore,
+    ai: u64,
+    slot: u32,
+    hook_bit: u64,
+) -> bool needs { RtC } {
+    if core.active_dyn_labels[ai].len() == 0u64 {
+        let resolved: str = resolve_dynamic_mod_label(core, slot)
+        let lbl_init: [str] = core.active_dyn_labels.view_of_mut()
+        lbl_init[ai] = move resolved
+    }
+    if hook_bit == wire.HOOK_HUD_2D {
+        set_ui_owner(core.active_dyn_labels[ai])
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].active_mod_slot = slot
+    let lbl_sl: [str] = core.active_dyn_labels.view_of_mut()
+    std.mem.swap<str>(mut b_sl[0u64].active_mod_id, mut lbl_sl[ai])
+    true
+}
+
+priv fn rt_leave_dynamic_mod_context_cached(
+    mut core: RuntimeCore,
+    ai: u64,
+    slot: u32,
+    swapped: bool,
+    hook_bit: u64,
+    scope: ui.ClipScope,
+    invalidate_label: bool,
+) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot_changed: bool = b_sl[0u64].active_mod_slot != slot
+        if swapped && ai < core.active_dyn_labels.len() {
+            let lbl_sl: [str] = core.active_dyn_labels.view_of_mut()
+            std.mem.swap<str>(mut b_sl[0u64].active_mod_id, mut lbl_sl[ai])
+            if invalidate_label || slot_changed {
+                lbl_sl[ai] = ""
+            }
+        }
+        b_sl[0u64].active_mod_slot = NO_ACTIVE_MOD_SLOT
+        if !std.bytes.eq(b_sl[0u64].active_mod_id, "runtime") {
+            b_sl[0u64].active_mod_id = "runtime"
+        }
+    } else if invalidate_label && ai < core.active_dyn_labels.len() {
+        let lbl_sl: [str] = core.active_dyn_labels.view_of_mut()
+        lbl_sl[ai] = ""
+    }
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return
+    }
+    let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    defer rt_box_put<ui.UiContext>(uh, move ctx_bx)
+    let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
+    if hook_bit == wire.HOOK_HUD_2D && ctx_sl[0u64].owner_mod.len() > 0u64 {
+        ui.set_owner_mod(mut ctx_sl[0u64], "")
+    }
+    ui.reset_layer(mut ctx_sl[0u64])
+    ui.restore_clip_scope(mut ctx_sl[0u64], scope)
 }
 
 // Focus can outlive a removed widget. Only the current HUD can own text input.
@@ -3595,6 +3678,7 @@ priv fn reload_slot_with_dyn(
     let lent: bool = lend_live_world_to_bridge(mut core)
     let res: Result<BmodInstalled, BmodLoadError> =
         reload_bmod_slot_with_dyn(mut core.loader, root, path, core.frame_addr, core.host_svc_caps_mask, core.mc_version)
+    core.active_dyn_slots_valid = false
     if lent {
         commit_bridge_live_world(mut core)
     }
@@ -3949,6 +4033,7 @@ priv fn drain_agent_actions(
             if slot.to_u64() < core.loader.slots.len() && core.loader.slots[slot.to_u64()].active {
                 core.loader.slots[slot.to_u64()].enabled = on
                 core.loader.active_hooks_mask = loader_active_hooks_mask(core.loader)
+                rt_rebuild_active_dyn_slots(mut core)
             }
             if !on {
                 let tbh: u64 = bridge_handle()
@@ -4196,6 +4281,7 @@ priv fn flush_bridge_outputs(
             if s.to_u64() < core.loader.slots.len() && core.loader.slots[s.to_u64()].active {
                 core.loader.slots[s.to_u64()].enabled = toggles[ti].1
                 core.loader.active_hooks_mask = loader_active_hooks_mask(core.loader)
+                rt_rebuild_active_dyn_slots(mut core)
             }
             if !toggles[ti].1 {
                 let tb_bx38: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -4353,6 +4439,7 @@ priv fn rt_compute_active_hooks(core: RuntimeCore, mods_meta: Vec<ModMeta>) -> u
         mask | wire.HOOK_WORLD_POST
             | wire.HOOK_CLIENT_TICK
             | wire.HOOK_FRAME_BEGIN
+            | wire.HOOK_FRAME_END
     } else {
         mask
     }
@@ -4600,22 +4687,27 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
     clear_dynamic_mod_context(hook_bit)
 
     if (core.loader.active_hooks_mask & hook_bit) != 0u64 {
-        let ln: u64 = core.loader.slots.len()
-        let li: u64 = 0u64
-        while li < ln {
-            if core.loader.slots[li].active
+        rt_ensure_active_dyn_slots(mut core)
+        let an: u64 = core.active_dyn_slots.len()
+        let ai: u64 = 0u64
+        while ai < an {
+            let slot_u: u32 = core.active_dyn_slots[ai]
+            let li: u64 = slot_u.to_u64()
+            if li < core.loader.slots.len()
+                && core.loader.slots[li].active
                 && core.loader.slots[li].enabled
                 && !core.loader.slots[li].quarantined
                 && (core.loader.slots[li].hooks_mask & hook_bit) != 0u64
             {
-                let slot_u: u32 = li.to_u32()
                 let (dslot, dispatch_a1): (u32, u64) = loader_dispatch_target(core.loader, slot_u, hook_bit)
                 let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
-                let mid: str = prepare_dynamic_mod_context(core, slot_u, hook_bit)
+                let swapped: bool = rt_enter_dynamic_mod_context_cached(mut core, ai, slot_u, hook_bit)
                 trap_buf[0u64] = 0u8
                 let _rc: i64 = LoaderDyn.call(dslot, wire.BMOD_OP_DISPATCH, frame_addr, dispatch_a1, mut trap_buf)
-                clear_dynamic_mod_context_with_scope(hook_bit, clip_scope)
-                if trap_buf[0u64] != 0u8 {
+                let trapped: bool = trap_buf[0u64] != 0u8
+                rt_leave_dynamic_mod_context_cached(mut core, ai, slot_u, swapped, hook_bit, clip_scope, trapped)
+                if trapped {
+                    let mid: str = resolve_dynamic_mod_label(core, slot_u)
                     let msg: str = cbuf_to_str(trap_buf)
                     core.last_error = msg.clone()
                     let was_q: bool = core.loader.slots[li].quarantined
@@ -4632,10 +4724,11 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
                     }
                 }
             }
-            li += 1u64
+            ai += 1u64
         }
     }
     if core.loader.quarantined_count != q_before {
+        rt_rebuild_active_dyn_slots(mut core)
         mask_dirty = true
     }
 
@@ -4734,6 +4827,9 @@ priv fn dispatch_dynamic_mods_with(
     frame_addr: u64,
     hook_bit: u64,
 ) -> u32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    if hook_bit == 0u64 || (core.loader.active_hooks_mask & hook_bit) == 0u64 {
+        return 0u32
+    }
     let saved_status_len: u32 = rt_hide_status_len_for_hook(hook_bit, frame_addr)
     let saved_combat: (bool, marrow.CombatEventInfo) = rt_hide_combat_info_for_hook(hook_bit)
     defer {
@@ -4754,82 +4850,86 @@ priv fn dispatch_dynamic_mods_with(
     let dyn_ns: u64 = 0u64
     let trap_buf: [u8; 256] = [0u8; 256]
 
-    if hook_bit != 0u64 && (core.loader.active_hooks_mask & hook_bit) != 0u64 {
-        let ln: u64 = core.loader.slots.len()
-        let li: u64 = 0u64
-        while li < ln {
-            if core.loader.slots[li].active
-                && core.loader.slots[li].enabled
-                && !core.loader.slots[li].quarantined
-                && (core.loader.slots[li].hooks_mask & hook_bit) != 0u64
-            {
-                let slot_u: u32 = li.to_u32()
-                let (dslot, dispatch_a1): (u32, u64) = loader_dispatch_target(core.loader, slot_u, hook_bit)
-                let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
-                let mid: str = prepare_dynamic_mod_context(core, slot_u, hook_bit)
-                trap_buf[0u64] = 0u8
-                let t0: u64 = std.sys.Clock.now()
-                let rc: i64 = LoaderDyn.call(
-                    dslot,
-                    wire.BMOD_OP_DISPATCH,
-                    frame_addr,
-                    dispatch_a1,
-                    mut trap_buf,
-                )
-                let t1: u64 = std.sys.Clock.now()
-                if t1 > t0 {
-                    dyn_ns = std.u64.saturating_add(dyn_ns, t1 - t0)
+    rt_ensure_active_dyn_slots(mut core)
+    let an: u64 = core.active_dyn_slots.len()
+    let ai: u64 = 0u64
+    while ai < an {
+        let slot_u: u32 = core.active_dyn_slots[ai]
+        let li: u64 = slot_u.to_u64()
+        if li < core.loader.slots.len()
+            && core.loader.slots[li].active
+            && core.loader.slots[li].enabled
+            && !core.loader.slots[li].quarantined
+            && (core.loader.slots[li].hooks_mask & hook_bit) != 0u64
+        {
+            let (dslot, dispatch_a1): (u32, u64) = loader_dispatch_target(core.loader, slot_u, hook_bit)
+            let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
+            let swapped: bool = rt_enter_dynamic_mod_context_cached(mut core, ai, slot_u, hook_bit)
+            trap_buf[0u64] = 0u8
+            let t0: u64 = std.sys.Clock.now()
+            let rc: i64 = LoaderDyn.call(
+                dslot,
+                wire.BMOD_OP_DISPATCH,
+                frame_addr,
+                dispatch_a1,
+                mut trap_buf,
+            )
+            let t1: u64 = std.sys.Clock.now()
+            if t1 > t0 {
+                dyn_ns = std.u64.saturating_add(dyn_ns, t1 - t0)
+            }
+            let trapped: bool = trap_buf[0u64] != 0u8
+            rt_leave_dynamic_mod_context_cached(mut core, ai, slot_u, swapped, hook_bit, clip_scope, trapped)
+            let dur: u64 = elapsed_us(t0, t1)
+            let dur_u32: u32 = if dur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { dur.to_u32() }
+            core.loader.slots[li].last_us = dur_u32
+            if li < MAX_MOD_SLOTS.to_u64() {
+                core.agent.mod_last_us[li] = dur_u32
+            }
+            if trapped {
+                let mid: str = resolve_dynamic_mod_label(core, slot_u)
+                let msg: str = cbuf_to_str(trap_buf)
+                core.last_error = msg.clone()
+                let was_q: bool = core.loader.slots[li].quarantined
+                let newly_q: bool = !was_q && record_slot_trap(mut core.loader, slot_u, t1, msg.clone())
+                agent.note_loader_trap(mut core.agent, slot_u, mid, msg, newly_q)
+                if newly_q {
+                    let _d: bool = rt_emit_diag(
+                        core,
+                        DIAG_SEV_ERROR,
+                        slot_u.to_i16(),
+                        "MOD_QUARANTINED",
+                        "${mid} quarantined after 3 traps in 60s: ${msg}",
+                    )
                 }
-                clear_dynamic_mod_context_with_scope(hook_bit, clip_scope)
-                let dur: u64 = elapsed_us(t0, t1)
-                let dur_u32: u32 = if dur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { dur.to_u32() }
-                core.loader.slots[li].last_us = dur_u32
-                if li < MAX_MOD_SLOTS.to_u64() {
-                    core.agent.mod_last_us[li] = dur_u32
-                }
-                if trap_buf[0u64] != 0u8 {
-                    let msg: str = cbuf_to_str(trap_buf)
-                    core.last_error = msg.clone()
-                    let was_q: bool = core.loader.slots[li].quarantined
-                    let newly_q: bool = !was_q && record_slot_trap(mut core.loader, slot_u, t1, msg.clone())
-                    agent.note_loader_trap(mut core.agent, slot_u, mid, msg, newly_q)
-                    if newly_q {
-                        let _d: bool = rt_emit_diag(
-                            core,
-                            DIAG_SEV_ERROR,
-                            slot_u.to_i16(),
-                            "MOD_QUARANTINED",
-                            "${mid} quarantined after 3 traps in 60s: ${msg}",
-                        )
-                    }
+            } else {
+                let rc_flags: u32 = if rc > 0i64 {
+                    (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()
                 } else {
-                    let rc_flags: u32 = if rc > 0i64 {
-                        (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()
-                    } else {
-                        0u32
+                    0u32
+                }
+                out_flags = out_flags | rc_flags
+                if track_cancel {
+                    let bc_now: bool = rt_bridge_cancel_event_set()
+                    let mod_cancelled: bool = (rc_flags & wire.OUT_CANCEL_EVENT) != 0u32
+                        || (!bridge_cancel_seen && bc_now)
+                    if bc_now {
+                        bridge_cancel_seen = true
                     }
-                    out_flags = out_flags | rc_flags
-                    if track_cancel {
-                        let bc_now: bool = rt_bridge_cancel_event_set()
-                        let mod_cancelled: bool = (rc_flags & wire.OUT_CANCEL_EVENT) != 0u32
-                            || (!bridge_cancel_seen && bc_now)
-                        if bc_now {
-                            bridge_cancel_seen = true
-                        }
-                        if mod_cancelled {
-                            rt_clear_consumed_escape_keys(mut core)
-                            if hook_bit == wire.HOOK_INPUT {
-                                break
-                            }
+                    if mod_cancelled {
+                        rt_clear_consumed_escape_keys(mut core)
+                        if hook_bit == wire.HOOK_INPUT {
+                            break
                         }
                     }
                 }
             }
-            li += 1u64
         }
+        ai += 1u64
     }
 
     if core.loader.quarantined_count != q_before {
+        rt_rebuild_active_dyn_slots(mut core)
         let bh: u64 = bridge_handle()
         if bh != 0u64 {
             let b_bx49: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -4908,6 +5008,7 @@ priv fn clear_clot_slot_state(mut core: RuntimeCore, slot: u32) needs { sys.SysC
     set_clot_slot(mut core, slot, 0u64, 0u64)
     clear_clot_path(mut core, slot)
     rt_gl_aux_clear_clot_bmod(slot)
+    core.active_dyn_slots_valid = false
     if core.initialized {
         sync_clot_mod_tables_locked(mut core)
     }
@@ -7425,6 +7526,11 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].active_caps_mask = 0u64
     core_sl59[0u64].mod_count = BUILTIN_MOD_COUNT
     core_sl59[0u64].loader.failed_mod_ids.clear()
+    core_sl59[0u64].active_dyn_slots.clear()
+    core_sl59[0u64].active_dyn_labels.clear()
+    core_sl59[0u64].active_dyn_slots_mask = 0u64
+    core_sl59[0u64].active_dyn_slots_quarantined = 0u32
+    core_sl59[0u64].active_dyn_slots_valid = false
     core_sl59[0u64].agent.active_mods = 0u32
     core_sl59[0u64].agent.failed_mods = 0u32
     core_sl59[0u64].bot_driving = false
@@ -7639,6 +7745,8 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         || hook_bit == wire.HOOK_HUD_2D
         || hook_bit == wire.HOOK_HUD_CACHE
         || hook_bit == wire.HOOK_TERRAIN_DRAW
+        || hook_bit == wire.HOOK_ENTITY_CULL
+        || hook_bit == wire.HOOK_STATE_DEDUP
         || hook_bit == wire.HOOK_FRAME_END
     let allow_non_tick_ingest: bool = !terrain_hook_on
         && world_read_on
@@ -7895,19 +8003,21 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         rt_box_put<HostBridge>(bh, move b_clr_bx64)
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_VESSEL_TERRAIN_DRAW {
-        // Legacy OpenGL VesselTerrainPipeline is retired on Minecraft 26.4.1 (Renderpearl).
-        dyn_dispatched = true
-        if bh != 0u64 {
-            let b_skip_bx65: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
-            let b_skip_sl65: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_skip_bx65)
-            b_skip_sl65[0u64].terrain_host_pass_active = false
-            b_skip_sl65[0u64].pending_terrain_host_pass_mask = 0u8
-            b_skip_sl65[0u64].out_flags = b_skip_sl65[0u64].out_flags & (~wire.OUT_CANCEL_EVENT)
-            if b_skip_sl65[0u64].pending_terrain_regions.len() > 0u64 {
-                b_skip_sl65[0u64].pending_terrain_regions.clear()
-            }
-            rt_box_put<HostBridge>(bh, move b_skip_bx65)
+        // Dispatch Renderpearl terrain draw requests to subscribed dynamic mods with the
+        // requested pass mask in EventContext.flags (legacy OpenGL pipeline is retired).
+        if has_subscribed_dyn_mods_with(core, hook_bit) {
+            let host_req_mask: u32 = core.frame.bytes[wire.HF_TERRAIN_REQ_PASS_MASK].to_u32() & 0x1Fu32
+            let ev_ctx: marrow.EventContext = marrow.event_context_empty()
+            ev_ctx.hook_id = 41u16
+            ev_ctx.flags = host_req_mask
+            ev_ctx.dim = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
+            sync_bridge_from_core(mut core, false, false, frame_addr)
+            rt_set_bridge_current_event(ev_ctx)
+            out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+            rt_set_bridge_current_event(marrow.event_context_empty())
+            out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
         }
+        dyn_dispatched = true
     } else if hook_bit == wire.HOOK_WORLD_POST {
         maybe_init_gl(mut core, false)
         if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && rt_shader_host_active(core) {
@@ -8242,17 +8352,12 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         record_frame_end_timing(mut core, t_start, std.sys.Clock.now())
     }
 
-    if !dyn_dispatched {
-        let has_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
-        if has_dyn {
-            let is_srv: bool = rt_is_server_hook(hook_bit)
-            let use_frame_taps: bool = hook_bit == wire.HOOK_FRAME_BEGIN || hook_bit == wire.HOOK_FRAME_END
-            sync_bridge_from_core(mut core, is_srv, use_frame_taps, frame_addr)
-        }
+    if !dyn_dispatched && has_subscribed_dyn_mods_with(core, hook_bit) {
+        let is_srv: bool = rt_is_server_hook(hook_bit)
+        let use_frame_taps: bool = hook_bit == wire.HOOK_FRAME_BEGIN || hook_bit == wire.HOOK_FRAME_END
+        sync_bridge_from_core(mut core, is_srv, use_frame_taps, frame_addr)
         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
-        if has_dyn {
-            out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
-        }
+        out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
     }
 
     if (hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CLIENT_TICK)

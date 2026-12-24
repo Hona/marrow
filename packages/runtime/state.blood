@@ -926,6 +926,16 @@ pub struct RuntimeCore {
     pub save_blobs: WorldSaveBlobs
     /// Generic 256-slot `abi_vtable` dynamic `.bmod` loader.
     pub loader: BmodLoader
+    /// Compact sorted list of active, enabled, non-quarantined `loader.slots` indices for fast dispatch.
+    pub active_dyn_slots: Vec<u32>
+    /// Cached mod labels parallel to `active_dyn_slots`, swapped into `HostBridge.active_mod_id` with zero clones.
+    pub active_dyn_labels: Vec<str>
+    /// Snapshot of `loader.active_hooks_mask` when `active_dyn_slots` was last rebuilt.
+    pub active_dyn_slots_mask: u64
+    /// Snapshot of `loader.quarantined_count` when `active_dyn_slots` was last rebuilt.
+    pub active_dyn_slots_quarantined: u32
+    /// `true` when `active_dyn_slots` matches the current `loader.slots` table.
+    pub active_dyn_slots_valid: bool
     /// Active loopback agent control server.
     pub agent: agent.AgentServer
     /// Resolved v2 dual-domain or legacy v1 ring routing addresses for the latest `HostFrame`.
@@ -1849,6 +1859,11 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         dirty_save_since_ns: 0u64,
         save_blobs: WorldSaveBlobs.new(),
         loader: BmodLoader.new(),
+        active_dyn_slots: Vec.new<u32>(),
+        active_dyn_labels: Vec.new<str>(),
+        active_dyn_slots_mask: 0u64,
+        active_dyn_slots_quarantined: 0u32,
+        active_dyn_slots_valid: false,
         agent: agent.new_offline("", "26.1.2", "", 0u32),
         ring_routes: ring_routes_empty(),
         diag_ring_addr: 0u64,
@@ -7574,21 +7589,52 @@ pub fn compute_active_caps(
             if core.loader.slots[idx].active
                 && core.loader.slots[idx].enabled
                 && !core.loader.slots[idx].quarantined
-                && (core.loader.slots[idx].granted_caps & abi_vtable.SVC_BIT_WORLD_READ) != 0u64
             {
-                caps = caps | wire.ABI_CAP_WORLD_READ
+                let gc: u64 = core.loader.slots[idx].granted_caps
+                if (gc & abi_vtable.SVC_BIT_WORLD_READ) != 0u64 {
+                    caps = caps | wire.ABI_CAP_WORLD_READ
+                }
+                if (gc & abi_vtable.SVC_BIT_WORLD_WRITE) != 0u64 {
+                    caps = caps | wire.ABI_CAP_WORLD_WRITE
+                }
             }
         } else if loader_slot_parent(core.loader, i).is_none()
             && core.agent.mod_enabled[idx]
             && !agent.is_mod_quarantined(core.agent, i)
             && idx < mods_meta.len()
-            && (mods_meta[idx].caps_mask & manifest.CAP_WORLD_READ) != 0u64
         {
-            caps = caps | wire.ABI_CAP_WORLD_READ
+            let mc: u64 = mods_meta[idx].caps_mask
+            if (mc & manifest.CAP_WORLD_READ) != 0u64 {
+                caps = caps | wire.ABI_CAP_WORLD_READ
+            }
+            if (mc & manifest.CAP_WORLD_WRITE) != 0u64 {
+                caps = caps | wire.ABI_CAP_WORLD_WRITE
+            }
         }
         i += 1u32
     }
     caps
+}
+
+/// Rebuilds `core.active_dyn_slots` in ascending slot order and clears cached dispatch labels.
+pub fn rt_rebuild_active_dyn_slots(mut core: RuntimeCore) {
+    core.active_dyn_slots.clear()
+    core.active_dyn_labels.clear()
+    let n: u64 = core.loader.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        if core.loader.slots[i].active
+            && core.loader.slots[i].enabled
+            && !core.loader.slots[i].quarantined
+        {
+            core.active_dyn_slots.push(i.to_u32())
+            core.active_dyn_labels.push("")
+        }
+        i += 1u64
+    }
+    core.active_dyn_slots_mask = core.loader.active_hooks_mask
+    core.active_dyn_slots_quarantined = core.loader.quarantined_count
+    core.active_dyn_slots_valid = true
 }
 
 /// Returns `true` when `core` has at least one dirty world save slot with a writable, non-load-blocked target directory.
@@ -7618,38 +7664,49 @@ pub fn compute_active_hooks(
     core: RuntimeCore,
     mods_meta: Vec<ModMeta>,
 ) -> u64 {
-    let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_FRAME_END | wire.HOOK_INPUT | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE | core.loader.active_hooks_mask
+    let mod_hooks: u64 = core.loader.active_hooks_mask
+    let has_input_cap: bool = false
     let i: u32 = 0u32
     while i < MAX_MOD_SLOTS {
         let idx: u64 = i.to_u64()
-        let enabled: bool = core.agent.mod_enabled[idx]
-        let quarantined: bool = agent.is_mod_quarantined(core.agent, i)
-        if enabled && !quarantined && !loader_slot_active_or_quarantined(core.loader, i) && idx < mods_meta.len() {
-            mask = mask | mods_meta[idx].hooks_mask
+        if idx < core.loader.slots.len() && loader_slot_active_or_quarantined(core.loader, i) {
+            if core.loader.slots[idx].active
+                && core.loader.slots[idx].enabled
+                && !core.loader.slots[idx].quarantined
+                && (core.loader.slots[idx].granted_caps & (abi_vtable.SVC_BIT_INPUT | abi_vtable.SVC_BIT_INPUT_WRITE)) != 0u64
+            {
+                has_input_cap = true
+            }
+        } else {
+            let enabled: bool = core.agent.mod_enabled[idx]
+            let quarantined: bool = agent.is_mod_quarantined(core.agent, i)
+            if enabled && !quarantined && idx < mods_meta.len() {
+                mod_hooks = mod_hooks | mods_meta[idx].hooks_mask
+                if loader_slot_parent(core.loader, i).is_none()
+                    && (mods_meta[idx].caps_mask & (manifest.CAP_INPUT | manifest.CAP_INPUT_WRITE)) != 0u64
+                {
+                    has_input_cap = true
+                }
+            }
         }
         i += 1u32
     }
+    let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE | mod_hooks
+    let is_client: bool = (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
     if (compute_active_caps(core, mods_meta) & wire.ABI_CAP_WORLD_READ) != 0u64 {
-        if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        if !is_client {
             mask = mask | wire.HOOK_SERVER_TICK
         } else {
             mask = mask | wire.HOOK_CLIENT_TICK
         }
     }
-    // Keep HOOK_FRAME_BEGIN active for real players (agent=false) whenever any client render/HUD
-    // hook is subscribed so CameraRig, fps_ewma, and draw_calls reset never depend on agent.ready.
-    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
-        && (mask & (wire.HOOK_HUD_2D | wire.HOOK_WORLD_RENDER_INSTANCED | wire.HOOK_WORLD_POST)) != 0u64
-    {
-        mask = mask | wire.HOOK_FRAME_BEGIN
-    }
     if core.agent.ready {
-        mask = mask | wire.HOOK_CLIENT_TICK | wire.HOOK_FRAME_BEGIN | wire.HOOK_HUD_2D
+        mask = mask | wire.HOOK_CLIENT_TICK | wire.HOOK_FRAME_BEGIN | wire.HOOK_HUD_2D | wire.HOOK_FRAME_END | wire.HOOK_INPUT
     }
     let p_count: u64 = (core.particle_cutout.len() / gpu.PARTICLE_INSTANCE_BYTES)
         + (core.particle_alpha.len() / gpu.PARTICLE_INSTANCE_BYTES)
         + (core.particle_additive.len() / gpu.PARTICLE_INSTANCE_BYTES)
-    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+    if is_client
         && (gpu.BeamRenderer.count(core.beams) > 0u32
             || gpu.BeamRenderer.count(core.beams_alpha) > 0u32
             || gpu.MeshRenderer.count(core.meshes) > 0u32
@@ -7658,9 +7715,35 @@ pub fn compute_active_hooks(
     {
         mask = mask | wire.HOOK_WORLD_RENDER_INSTANCED
     }
+    // Keep HOOK_FRAME_BEGIN active for real players (agent=false) whenever any client render/HUD
+    // hook is subscribed so CameraRig, fps_ewma, and draw_calls reset never depend on agent.ready.
+    if is_client
+        && (mask & (wire.HOOK_HUD_2D | wire.HOOK_WORLD_RENDER_INSTANCED | wire.HOOK_WORLD_POST)) != 0u64
+    {
+        mask = mask | wire.HOOK_FRAME_BEGIN
+    }
+    // Enable HOOK_INPUT only when a client mod, input capability, agent, or drawer is active
+    // (including physical Escape closing an open mod screen), leaving bare 0-mod runs idle.
+    if is_client && (mod_hooks != 0u64 || has_input_cap || core.shader_host.drawer_open) {
+        mask = mask | wire.HOOK_INPUT
+    }
+    // Enable HOOK_FRAME_END only when a frame/HUD/input consumer, agent, quit, trace, or dirty
+    // shader config needs end-of-frame cleanup (edge advance, frame taps, scroll, typed chars, bcfg).
+    if is_client
+        && ((mask & (wire.HOOK_FRAME_BEGIN | wire.HOOK_HUD_2D | wire.HOOK_WORLD_RENDER_INSTANCED | wire.HOOK_WORLD_POST)) != 0u64
+            || (mod_hooks & wire.HOOK_INPUT) != 0u64
+            || has_input_cap
+            || core.agent.quit_requested
+            || core.agent.trace_active
+            || core.shader_host.dirty_config)
+    {
+        mask = mask | wire.HOOK_FRAME_END
+    } else if core.agent.quit_requested || core.shader_host.dirty_config {
+        mask = mask | wire.HOOK_FRAME_END
+    }
     if rt_has_pending_dirty_saves(core) {
         mask = mask | wire.HOOK_SERVER_TICK
-        if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+        if is_client {
             mask = mask | wire.HOOK_CLIENT_TICK
         }
     }
@@ -7866,4 +7949,3 @@ pub struct MrhiPendingUpload {
     /// Raw payload bytes.
     pub data: Vec<u8>,
 }
-

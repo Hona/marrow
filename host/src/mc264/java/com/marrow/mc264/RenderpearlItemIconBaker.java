@@ -83,7 +83,6 @@ final class RenderpearlItemIconBaker implements AutoCloseable {
             GpuTextureView atlasView = device.createTextureView(atlasTex);
             CommandEncoder initEnc = device.createCommandEncoder();
             initEnc.clearColorTexture(atlasTex, CLEAR_TRANSPARENT);
-            initEnc.submit();
             bridge.registerTexture(RenderpearlWorldBridge.HANDLE_TEX_UI_ITEM, atlasTex, atlasView);
         }
         if (scratchColor == null) {
@@ -117,7 +116,6 @@ final class RenderpearlItemIconBaker implements AutoCloseable {
             projection.setupOrtho(-1000f, 1000f, (float) CELL_PX, (float) CELL_PX, true);
             RenderSystem.setProjectionMatrix(projBuf.getBuffer(projection), ProjectionType.ORTHOGRAPHIC);
             CommandEncoder encoder = device.createCommandEncoder();
-            boolean anyEncoded = false;
             BakeReq req;
             while (baked < MAX_BAKES_PER_FRAME && (req = pending.poll()) != null) {
                 int dx = (req.slot() & (COLS - 1)) * CELL_PX;
@@ -127,7 +125,6 @@ final class RenderpearlItemIconBaker implements AutoCloseable {
                     if (stack == null || stack.isEmpty()) {
                         encoder.clearColorTexture(scratchColor, CLEAR_TRANSPARENT);
                         encoder.copyTextureToTexture(scratchColor, atlasTex, 0, dx, dy, 0, 0, CELL_PX, CELL_PX);
-                        anyEncoded = true;
                         baked++;
                         continue;
                     }
@@ -153,7 +150,6 @@ final class RenderpearlItemIconBaker implements AutoCloseable {
                         poseStack.popPose();
                     }
                     encoder.copyTextureToTexture(scratchColor, atlasTex, 0, dx, dy, 0, 0, CELL_PX, CELL_PX);
-                    anyEncoded = true;
                     baked++;
                 } catch (RuntimeException ex) {
                     if (runtime != null) {
@@ -163,9 +159,7 @@ final class RenderpearlItemIconBaker implements AutoCloseable {
                     }
                 }
             }
-            if (anyEncoded) {
-                encoder.submit();
-            }
+            // No synchronous readback follows; Minecraft.renderFrame() submits the singleton encoder.
         } finally {
             RenderSystem.restoreProjectionMatrix();
         }

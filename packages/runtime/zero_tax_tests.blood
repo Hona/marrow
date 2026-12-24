@@ -1,0 +1,237 @@
+namespace runtime
+
+// Targeted unit tests for zero-tax hook/cap gating, cached HostFrame sync,
+// compact active_dyn_slots dispatch, zero-alloc mod_id swapping, and perf hooks 40..44.
+
+@derive(Copy)
+priv struct ZeroTaxDynState {
+    pub seen_mask: u64
+    pub calls: u32
+    pub td_hook_id: u16
+    pub td_flags: u32
+    pub td_dim: i32
+    pub saw_long_id: bool
+    pub should_trap: bool
+}
+
+priv const ZERO_TAX_LONG_MOD_ID: str = "vessel_long_non_sso_mod_identifier_42"
+
+priv layer ZeroTaxMockDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 {
+            trap_out[0u64] = 0u8
+        }
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st: ZeroTaxDynState = std.hot.box_take<ZeroTaxDynState>(sh)
+        st.calls += 1u32
+        st.seen_mask = st.seen_mask | a1
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            if slot == 200u32 && std.bytes.eq(b_sl[0u64].active_mod_id, ZERO_TAX_LONG_MOD_ID) {
+                st.saw_long_id = true
+            }
+            if a1 == wire.HOOK_VESSEL_TERRAIN_DRAW {
+                st.td_hook_id = b_sl[0u64].current_event.hook_id
+                st.td_flags = b_sl[0u64].current_event.flags
+                st.td_dim = b_sl[0u64].current_event.dim
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        let do_trap: bool = st.should_trap && slot == 200u32
+        std.hot.box_put<ZeroTaxDynState>(sh, move st)
+        if do_trap {
+            mock_write_trap(mut trap_out, "boom")
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_tax_warm_dispatch(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+    hook_bit: u64,
+) -> u32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+}
+
+test "zero_tax_compute_active_hooks_and_caps_gating" {
+    let core: RuntimeCore = RuntimeCore.new()
+    let empty: Vec<ModMeta> = Vec.new<ModMeta>()
+
+    // Bare 0-mod client and server omit per-frame, input, and tick hooks.
+    let bare_cli: u64 = compute_active_hooks(core, empty)
+    assert (bare_cli & (wire.HOOK_FRAME_BEGIN | wire.HOOK_FRAME_END | wire.HOOK_INPUT | wire.HOOK_HUD_2D | wire.HOOK_CLIENT_TICK | wire.HOOK_SERVER_TICK)) == 0u64
+    assert (bare_cli & (wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE))
+        == (wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE)
+
+    core.host_flags = wire.HOST_FLAG_SERVER
+    let bare_srv: u64 = compute_active_hooks(core, empty)
+    assert (bare_srv & (wire.HOOK_FRAME_BEGIN | wire.HOOK_FRAME_END | wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK | wire.HOOK_SERVER_TICK)) == 0u64
+    core.host_flags = 0u32
+
+    // Agent, quit_requested, and dirty_config each re-enable HOOK_FRAME_END.
+    core.agent.ready = true
+    let ag: u64 = compute_active_hooks(core, empty)
+    assert (ag & (wire.HOOK_FRAME_BEGIN | wire.HOOK_FRAME_END | wire.HOOK_HUD_2D | wire.HOOK_CLIENT_TICK | wire.HOOK_INPUT))
+        == (wire.HOOK_FRAME_BEGIN | wire.HOOK_FRAME_END | wire.HOOK_HUD_2D | wire.HOOK_CLIENT_TICK | wire.HOOK_INPUT)
+    core.agent.ready = false
+
+    core.agent.quit_requested = true
+    assert (compute_active_hooks(core, empty) & wire.HOOK_FRAME_END) != 0u64
+    core.agent.quit_requested = false
+
+    core.shader_host.dirty_config = true
+    assert (compute_active_hooks(core, empty) & wire.HOOK_FRAME_END) != 0u64
+    core.shader_host.dirty_config = false
+
+    // WorldRead-only command mod gets CLIENT_TICK, not HOOK_FRAME_END.
+    core.loader.slots[0u64].active = true
+    core.loader.slots[0u64].enabled = true
+    core.loader.slots[0u64].hooks_mask = wire.HOOK_COMMAND_EXEC
+    core.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_WORLD_READ
+    core.loader.active_hooks_mask = wire.HOOK_COMMAND_EXEC
+    let wr_only: u64 = compute_active_hooks(core, empty)
+    assert (wr_only & wire.HOOK_CLIENT_TICK) != 0u64
+    assert (wr_only & wire.HOOK_FRAME_END) == 0u64
+
+    // WorldWrite cap propagates into compute_active_caps without setting WORLD_READ.
+    core.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_WORLD_WRITE
+    assert compute_active_caps(core, empty) == wire.ABI_CAP_WORLD_WRITE
+    core.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_WORLD_WRITE
+    assert compute_active_caps(core, empty) == (wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_WORLD_WRITE)
+
+    // Input cap and HUD hook each enable HOOK_FRAME_END on clients.
+    core.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_INPUT
+    assert (compute_active_hooks(core, empty) & wire.HOOK_FRAME_END) != 0u64
+    core.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_UI
+    core.loader.slots[0u64].hooks_mask = wire.HOOK_HUD_2D
+    core.loader.active_hooks_mask = wire.HOOK_HUD_2D
+    let hud_m: u64 = compute_active_hooks(core, empty)
+    assert (hud_m & (wire.HOOK_FRAME_BEGIN | wire.HOOK_FRAME_END | wire.HOOK_INPUT))
+        == (wire.HOOK_FRAME_BEGIN | wire.HOOK_FRAME_END | wire.HOOK_INPUT)
+}
+
+test "zero_tax_cached_frame_sync_compact_slots_and_perf_hooks_40_44" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert f_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, 111u64)
+
+        rt_shutdown()
+        assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+
+        // 1. rt_sync_live_world_from_cached_frame avoids re-copying from frame_addr.
+        raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, 222u64)
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        let _u0: bool = rt_sync_live_world_from_cached_frame(mut c0, mut b0, f_addr)
+        assert b0.local_player_entity_id == 111u64
+        let _u1: bool = rt_sync_live_world_from_frame(mut c0, mut b0, f_addr)
+        assert b0.local_player_entity_id == 222u64
+        rt_slot_put<HostBridge>(bh, move b0)
+
+        // 2. Compact active_dyn_slots + zero-alloc warm dispatch for >23B mod_id.
+        let perf_mask: u64 = wire.HOOK_TERRAIN_REBUILD
+            | wire.HOOK_VESSEL_TERRAIN_DRAW
+            | wire.HOOK_ENTITY_CULL
+            | wire.HOOK_HUD_CACHE
+            | wire.HOOK_STATE_DEDUP
+        test_mount_module(mut c0, 3u32, wire.HOOK_ENTITY_CULL)
+        test_mount_module(mut c0, 200u32, perf_mask)
+        if c0.agent.mod_ids.len() <= 200u64 {
+            c0.agent.mod_ids.reserve(201u64 - c0.agent.mod_ids.len())
+            while c0.agent.mod_ids.len() <= 200u64 {
+                c0.agent.mod_ids.push("")
+            }
+        }
+        c0.agent.mod_ids[200u64] = ZERO_TAX_LONG_MOD_ID.clone()
+        rt_rebuild_active_dyn_slots(mut c0)
+        assert c0.active_dyn_slots.len() == 2u64
+        assert c0.active_dyn_slots[0u64] == 3u32
+        assert c0.active_dyn_slots[1u64] == 200u32
+
+        let sh: u64 = std.hot.box_new<ZeroTaxDynState>(ZeroTaxDynState {
+            seen_mask: 0u64,
+            calls: 0u32,
+            td_hook_id: 0u16,
+            td_flags: 0u32,
+            td_dim: 0i32,
+            saw_long_id: false,
+            should_trap: false,
+        })
+        defer {
+            let _drop: ZeroTaxDynState = std.hot.box_take<ZeroTaxDynState>(sh)
+        }
+
+        provide { ZeroTaxMockDyn(sh) } {
+            // First dispatch populates the cached label once.
+            let _w0: u32 = dispatch_dynamic_mods_with(mut c0, f_addr, wire.HOOK_STATE_DEDUP)
+            // Second (warm) dispatch swaps the >23B label with zero heap allocations.
+            let _w1: u32 = zero_tax_warm_dispatch(mut c0, f_addr, wire.HOOK_STATE_DEDUP)
+        }
+        let b_after: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b_after.active_mod_id == "runtime"
+        assert b_after.active_mod_slot == NO_ACTIVE_MOD_SLOT
+        rt_slot_put<HostBridge>(bh, move b_after)
+
+        let st_warm: ZeroTaxDynState = std.hot.box_take<ZeroTaxDynState>(sh)
+        assert st_warm.calls == 2u32
+        assert st_warm.saw_long_id
+        st_warm.calls = 0u32
+        st_warm.seen_mask = 0u64
+        std.hot.box_put<ZeroTaxDynState>(sh, move st_warm)
+
+        // 3. rt_dispatch_inner dispatches all 5 perf hooks (bits 40..44) including HOOK_VESSEL_TERRAIN_DRAW.
+        let req_byte: [u8; 1] = [0x2Bu8]
+        sys.SysC.msys_mem_write(f_addr + wire.HF_TERRAIN_REQ_PASS_MASK, req_byte)
+        let dim_bytes: [u8; 4] = [0u8; 4]
+        wire.put_i32_le(mut dim_bytes, 0u64, -1i32)
+        sys.SysC.msys_mem_write(f_addr + wire.HF_DIMENSION_ID, dim_bytes)
+        rt_slot_put<RuntimeCore>(ch, move c0)
+
+        provide { ZeroTaxMockDyn(sh) } {
+            let _d0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_TERRAIN_REBUILD)
+            let _d1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_VESSEL_TERRAIN_DRAW)
+            let _d2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_ENTITY_CULL)
+            let _d3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_CACHE)
+            let _d4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_STATE_DEDUP)
+        }
+        let st_perf: ZeroTaxDynState = std.hot.box_take<ZeroTaxDynState>(sh)
+        assert st_perf.seen_mask == perf_mask
+        assert st_perf.calls == 6u32
+        assert st_perf.td_hook_id == 41u16
+        assert st_perf.td_flags == 0x0Bu32
+        assert st_perf.td_dim == -1i32
+        st_perf.should_trap = true
+        std.hot.box_put<ZeroTaxDynState>(sh, move st_perf)
+
+        // 4. Cold trap path still resolves the full mod_id and restores runtime context.
+        let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        provide { ZeroTaxMockDyn(sh) } {
+            let _dt: u32 = dispatch_dynamic_mods_with(mut c1, f_addr, wire.HOOK_STATE_DEDUP)
+        }
+        assert c1.last_error == "boom"
+        assert c1.active_dyn_labels[1u64].len() == 0u64
+        assert c1.agent.traps.total_traps == 1u32
+        rt_slot_put<RuntimeCore>(ch, move c1)
+
+        let b_trap: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b_trap.active_mod_id == "runtime"
+        assert b_trap.active_mod_slot == NO_ACTIVE_MOD_SLOT
+        rt_slot_put<HostBridge>(bh, move b_trap)
+    }
+}

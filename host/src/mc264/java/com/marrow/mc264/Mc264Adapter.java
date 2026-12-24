@@ -333,6 +333,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final java.util.concurrent.ConcurrentHashMap<java.util.UUID, Long> pendingHandshakes =
         new java.util.concurrent.ConcurrentHashMap<>();
     private final ChunkIngestQueue chunkIngestQueue = new ChunkIngestQueue();
+    // Lock-free fast-path guard: stays false until a chunk event is actually enqueued.
+    private volatile boolean chunkIngestTouched;
     // Scratch buffers below are only accessed inside chunkIngestQueue.drain (serialized by its drainLock).
     private final ChunkIngestBridge.SectionEncoder chunkEncoder = new ChunkIngestBridge.SectionEncoder();
     private final short[] chunkStatesScratch = new short[ChunkIngestBridge.SECTION_VOLUME];
@@ -3576,7 +3578,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.syncLocalCrosshair(mc);
         if (ad.runtime.isInitialized() && remoteOnly && mc.player != null) {
             ad.syncClientPlayerInventory(mc.player);
-            if (ad.runtime.activeHooksMask() != 0L) {
+            if (ad.runtime.isEntityMirrorActive()) {
                 ad.streamClientEntityMirror(mc);
             }
         }
@@ -3584,7 +3586,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.isClientChunkOwner()) {
             if (mc.level != null) {
                 ad.drainClientChunkIngest(mc.level);
-            } else if (ad.chunkIngestQueue.pendingUnloadCount() > 0) {
+            } else if (ad.chunkIngestTouched && ad.chunkIngestQueue.pendingUnloadCount() > 0) {
                 ad.drainChunkUnloadsOnly();
             }
         }
@@ -3946,6 +3948,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.desiredModHoldMask = 0;
         ad.syncTextInput(mc, false);
         ad.chunkIngestQueue.reset();
+        ad.chunkIngestTouched = false;
         ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.lastClientLevel = null;
         ad.audio.shutdown();
@@ -3965,10 +3968,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264Adapter ad = active;
         if (ad != null) {
             ad.syncViewport(ad.client);
-            ad.syncScreenOpenFlag(ad.client);
-            ad.audio.syncBeforeHooks(ad.client);
-            ad.syncLogicalInput(ad.client);
-            ad.worldBridge.syncCamera(ad.client, ad.runtime.renderFrameSync());
+            boolean renderActive = ad.runtime.isRenderFrameActive() || ad.runtime.isAgentEnabled();
+            if (renderActive || (ad.runtime.activeHooksMask() & (HostAbi.HOOK_INPUT | HostAbi.HOOK_CLIENT_TICK)) != 0L) {
+                ad.syncScreenOpenFlag(ad.client);
+                ad.syncLogicalInput(ad.client);
+            }
+            if (renderActive) {
+                ad.audio.syncBeforeHooks(ad.client);
+                ad.worldBridge.syncCamera(ad.client, ad.runtime.renderFrameSync());
+            }
             ad.runtime.onFrameBegin(ad.client);
         }
     }
@@ -3977,14 +3985,23 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264Adapter ad = active;
         if (ad != null) {
             Minecraft mc = ad.client;
-            ad.worldBridge.syncCamera(mc, ad.runtime.renderFrameSync());
-            ad.runtime.flushRenderToHostFrame();
-            int instOut = ad.runtime.dispatchIfActive(HostAbi.HOOK_WORLD_RENDER_INSTANCED);
-            if (instOut != 0) {
-                ad.runtime.syncClientOutputs(instOut);
+            long mask = ad.runtime.activeHooksMask();
+            boolean wantInst = (mask & HostAbi.HOOK_WORLD_RENDER_INSTANCED) != 0L;
+            boolean wantPost = (mask & HostAbi.HOOK_WORLD_POST) != 0L;
+            if (wantInst || wantPost) {
+                ad.worldBridge.syncCamera(mc, ad.runtime.renderFrameSync());
+                if (wantInst) {
+                    ad.runtime.flushRenderToHostFrame();
+                    int instOut = ad.runtime.dispatchIfActive(HostAbi.HOOK_WORLD_RENDER_INSTANCED);
+                    if (instOut != 0) {
+                        ad.runtime.syncClientOutputs(instOut);
+                    }
+                }
+                if (wantPost) {
+                    ad.runtime.onWorldPost(!wantInst);
+                }
+                ad.runtime.drainClientCommands();
             }
-            ad.runtime.onWorldPost();
-            ad.runtime.drainClientCommands();
             ad.worldBridge.flushWorldPost(mc, ad.runtime);
         }
     }
@@ -3992,10 +4009,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public static void onFrameEnd() {
         Mc264Adapter ad = active;
         if (ad != null) {
-            ad.runtime.drainClientCommands();
+            boolean wantFrameEnd = (ad.runtime.activeHooksMask() & HostAbi.HOOK_FRAME_END) != 0L;
+            if (wantFrameEnd || ad.runtime.isRenderFrameActive() || ad.runtime.isAgentEnabled()) {
+                ad.runtime.drainClientCommands();
+            }
             ad.worldBridge.flushPostGui(ad.client, ad.runtime);
-            ad.runtime.onFrameEnd(ad.client);
-            ad.runtime.drainClientCommands();
+            if (wantFrameEnd) {
+                ad.runtime.onFrameEnd(ad.client);
+                ad.runtime.drainClientCommands();
+            }
             ad.applyModInput(ad.client);
             ad.audio.drainAfterTick(ad.client);
         }
@@ -4008,8 +4030,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
      */
     public static void onGuiExtract(Gui gui, boolean renderLevel, boolean renderGui) {
         Mc264Adapter ad = active;
+        if (ad == null) {
+            return;
+        }
+        boolean wantHud = (ad.runtime.activeHooksMask() & HostAbi.HOOK_HUD_2D) != 0L || ad.runtime.isAgentEnabled();
         boolean hudHidden = gui != null && gui.hud != null && gui.hud.isHidden();
-        if (ad != null && ((renderLevel && !hudHidden) || (renderGui && ad.marrowScreenOpen))) {
+        if (wantHud && ((renderLevel && !hudHidden) || (renderGui && ad.marrowScreenOpen))) {
             Minecraft mc = ad.client;
             ad.syncViewport(mc);
             ad.runtime.flushInputToHostFrame();
@@ -4018,7 +4044,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 : 0.0f;
             int flags = ad.runtime.onHud2d(gui, pt, HostAbi.MC_26_4_1);
             ad.syncTextInput(mc, (flags & HostAbi.OUT_TEXT_INPUT) != 0);
-        } else if (ad != null) {
+        } else {
             ad.syncTextInput(ad.client, false);
         }
     }
@@ -4121,6 +4147,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.server = srv;
         ad.chunkIngestQueue.reset();
+        ad.chunkIngestTouched = false;
         ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.runtime.onBeforeWorldLoad();
     }
@@ -4204,9 +4231,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    private boolean shouldEnqueueChunkIngest() {
+        return runtime.isTerrainIngestActive()
+            || (!runtime.isInitialized() && !runtime.isShutdown() && runtime.backend().isBound());
+    }
+
     public static void onLevelChunkSetLoaded(LevelChunk chunk, boolean loaded) {
         Mc264Adapter ad = active;
         if (ad == null || chunk == null || chunk.isEmpty()) {
+            return;
+        }
+        if (loaded ? !ad.shouldEnqueueChunkIngest() : (!ad.chunkIngestTouched && !ad.runtime.isTerrainIngestActive())) {
             return;
         }
         Level level = chunk.getLevel();
@@ -4216,6 +4251,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ChunkPos pos = chunk.getPos();
         int dim = dimensionId(level);
         if (loaded) {
+            ad.chunkIngestTouched = true;
             if (!ad.chunkIngestQueue.enqueueColumnLoad(
                 dim, pos.x(), pos.z(), chunk.getMinSectionY(), chunk.getMaxSectionY()
             )) {
@@ -4229,7 +4265,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public static void onLevelChunkBlockChanged(LevelChunk chunk, BlockPos pos) {
         Mc264Adapter ad = active;
-        if (ad == null || chunk == null || pos == null || chunk.isEmpty()) {
+        if (ad == null || chunk == null || pos == null || chunk.isEmpty() || !ad.shouldEnqueueChunkIngest()) {
             return;
         }
         Level level = chunk.getLevel();
@@ -4239,6 +4275,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (level.isClientSide() && !ad.isClientChunkOwner()) {
             return;
         }
+        ad.chunkIngestTouched = true;
         ad.chunkIngestQueue.enqueueSection(
             dimensionId(level),
             pos.getX() >> 4,
@@ -4251,20 +4288,21 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public static void onServerLightUpdate(ServerChunkCache cache, SectionPos pos) {
         Mc264Adapter ad = active;
-        if (ad == null || cache == null || pos == null) {
+        if (ad == null || cache == null || pos == null || !ad.shouldEnqueueChunkIngest()) {
             return;
         }
         Level level = cache.getLevel();
         if (level == null) {
             return;
         }
+        ad.chunkIngestTouched = true;
         ad.chunkIngestQueue.enqueueSection(dimensionId(level), pos.x(), pos.y(), pos.z(), false);
         ad.warnIfChunkQueueOverflowed();
     }
 
     public static void onServerBiomesChanged(List<? extends ChunkAccess> chunks) {
         Mc264Adapter ad = active;
-        if (ad == null || chunks == null || chunks.isEmpty()) {
+        if (ad == null || chunks == null || chunks.isEmpty() || !ad.shouldEnqueueChunkIngest()) {
             return;
         }
         for (ChunkAccess ca : chunks) {
@@ -4272,6 +4310,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 Level level = lc.getLevel();
                 if (level != null && !level.isClientSide()) {
                     ChunkPos pos = lc.getPos();
+                    ad.chunkIngestTouched = true;
                     ad.chunkIngestQueue.enqueueColumnLoad(
                         dimensionId(level), pos.x(), pos.z(), lc.getMinSectionY(), lc.getMaxSectionY()
                     );
@@ -4306,9 +4345,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public static void onClientChunkLoaded(ClientLevel level, ChunkPos pos) {
         Mc264Adapter ad = active;
-        if (ad == null || level == null || pos == null || !ad.isClientChunkOwner()) {
+        if (ad == null || level == null || pos == null || !ad.shouldEnqueueChunkIngest() || !ad.isClientChunkOwner()) {
             return;
         }
+        ad.chunkIngestTouched = true;
         if (!ad.chunkIngestQueue.enqueueColumnLoad(
             dimensionId(level), pos.x(), pos.z(), level.getMinSectionY(), level.getMaxSectionY()
         )) {
@@ -4318,7 +4358,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public static void onClientChunkUnloaded(ClientLevel level, LevelChunk chunk) {
         Mc264Adapter ad = active;
-        if (ad == null || level == null || chunk == null || chunk.isEmpty() || !ad.isClientChunkOwner()) {
+        if (ad == null || level == null || chunk == null || chunk.isEmpty()
+            || (!ad.chunkIngestTouched && !ad.runtime.isTerrainIngestActive())
+            || !ad.isClientChunkOwner()) {
             return;
         }
         ChunkPos pos = chunk.getPos();
@@ -4328,10 +4370,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public static void onClientLightUpdate(ClientChunkCache cache, SectionPos pos) {
         Mc264Adapter ad = active;
-        if (ad == null || cache == null || pos == null || !ad.isClientChunkOwner()) {
+        if (ad == null || cache == null || pos == null || !ad.shouldEnqueueChunkIngest() || !ad.isClientChunkOwner()) {
             return;
         }
         if (cache.getLevel() instanceof ClientLevel level) {
+            ad.chunkIngestTouched = true;
             ad.chunkIngestQueue.enqueueSection(dimensionId(level), pos.x(), pos.y(), pos.z(), false);
             ad.warnIfChunkQueueOverflowed();
         }
@@ -4339,7 +4382,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public static void onClientViewRadiusChanged(ClientChunkCache cache) {
         Mc264Adapter ad = active;
-        if (ad == null || cache == null || !ad.isClientChunkOwner()) {
+        if (ad == null || cache == null
+            || (!ad.chunkIngestTouched && !ad.runtime.isTerrainIngestActive())
+            || !ad.isClientChunkOwner()) {
             return;
         }
         if (cache.getLevel() instanceof ClientLevel level) {
@@ -4385,11 +4430,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private void drainServerChunkIngest(MinecraftServer srv) {
-        if (srv == null || (chunkIngestQueue.isIdle() && chunkIngestQueue.deferredColumnCount() == 0)) {
+        if (srv == null || (!chunkIngestTouched && !runtime.isTerrainIngestActive())) {
             return;
         }
-        if (runtime.activeHooksMask() == 0L) {
-            drainChunkUnloadsOnly();
+        if (!runtime.isTerrainIngestActive()) {
+            if (!runtime.isInitialized()) {
+                return;
+            }
+            if (runtime.chunkIngestRingIfAllocated() == null) {
+                chunkIngestQueue.reset();
+                chunkIngestTouched = false;
+            } else {
+                drainChunkUnloadsOnly();
+            }
+            return;
+        }
+        if (chunkIngestQueue.isIdle() && chunkIngestQueue.deferredColumnCount() == 0) {
             return;
         }
         OffHeapRegion ring = chunkIngestRingForDrain(true);
@@ -4427,11 +4483,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private void drainClientChunkIngest(ClientLevel level) {
-        if (level == null || (chunkIngestQueue.isIdle() && chunkIngestQueue.deferredColumnCount() == 0)) {
+        if (level == null || (!chunkIngestTouched && !runtime.isTerrainIngestActive())) {
             return;
         }
-        if (runtime.activeHooksMask() == 0L) {
-            drainChunkUnloadsOnly();
+        if (!runtime.isTerrainIngestActive()) {
+            if (!runtime.isInitialized()) {
+                return;
+            }
+            if (runtime.chunkIngestRingIfAllocated() == null) {
+                chunkIngestQueue.reset();
+                chunkIngestTouched = false;
+            } else {
+                drainChunkUnloadsOnly();
+            }
+            return;
+        }
+        if (chunkIngestQueue.isIdle() && chunkIngestQueue.deferredColumnCount() == 0) {
             return;
         }
         OffHeapRegion ring = chunkIngestRingForDrain(true);
@@ -4896,19 +4963,23 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.publishHostServiceCapsMask(
                 HostCoreRuntime.computeHostServiceCapsMask(ad.runtime.isDedicatedServer(), true)
             );
-            ad.runtime.redstoneMirrorRing();
-            ad.runtime.redstoneActionRing();
+            if ((ad.runtime.activeCapsMask() & (HostAbi.CAP_WORLD_READ | HostAbi.CAP_WORLD_WRITE)) != 0L) {
+                ad.runtime.redstoneMirrorRing();
+                ad.runtime.redstoneActionRing();
+            }
             ad.publishVanillaTagsIfNeeded(srv);
             ad.publishVanillaCatalogAndRecipesIfNeeded(srv);
             ad.syncWatchedRedstone();
-            if (ad.runtime.activeHooksMask() != 0L) {
+            if (ad.runtime.isEntityMirrorActive()) {
                 ad.streamEntityMirror(srv);
             }
             ad.drainServerChunkIngest(srv);
         }
         ad.runtime.onServerTick(srv);
         if (ad.runtime.isInitialized()) {
-            ad.drainRedstoneActions();
+            if (ad.runtime.redstoneActionRingAddress() != 0L) {
+                ad.drainRedstoneActions();
+            }
             ad.syncServerWorldProbes();
         }
     }

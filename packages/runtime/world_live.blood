@@ -685,6 +685,19 @@ pub fn rt_sync_live_world_from_frame(
         core.frame_addr = frame_addr
         sys.SysC.msys_mem_copy(frame_addr, mut core.frame.bytes)
     }
+    rt_sync_live_world_from_cached_frame(mut core, mut b, frame_addr)
+}
+
+/// Synchronizes `core` and `b` using the `HostFrame` snapshot already copied into
+/// `core.frame.bytes`, avoiding a duplicate 4 KiB `msys_mem_copy` on dispatch hot paths.
+pub fn rt_sync_live_world_from_cached_frame(
+    mut core: RuntimeCore,
+    mut b: HostBridge,
+    frame_addr: u64,
+) -> bool needs { sys.SysC } {
+    if frame_addr != 0u64 {
+        core.frame_addr = frame_addr
+    }
     let routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
     core.ring_routes = routes
     core.diag_ring_addr = routes.diag
