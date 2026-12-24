@@ -29,6 +29,7 @@ jobs:
       prerelease: ${{ steps.ver.outputs.prerelease }}
       sdk_schema_hash: ${{ steps.ver.outputs.sdk_schema_hash }}
       sdk_op_counts: ${{ steps.ver.outputs.sdk_op_counts }}
+      compatible_sdk_schema_hashes: ${{ steps.ver.outputs.compatible_sdk_schema_hashes }}
       bmod_abi: ${{ steps.ver.outputs.bmod_abi }}
     steps:
       - uses: actions/checkout@v4
@@ -55,8 +56,71 @@ jobs:
           sdk_hash="$(sed -n 's/^pub const SDK_SCHEMA_HASH: u64 = \(0x[0-9A-Fa-f]*\)u64.*/\1/p' packages/sdk/opcodes_gen.blood | head -n1)"
           sdk_counts="$(sed -n 's/^pub const SDK_OP_COUNTS_JSON: str = "\(\[[0-9,]*\]\)".*/\1/p' packages/sdk/opcodes_gen.blood | head -n1)"
           bmod_abi="$(sed -n 's/^pub const ABI_VTABLE_VERSION: u32 = \([0-9]*\)u32.*/\1/p' packages/core/abi_vtable/lib.blood | head -n1)"
-          if [ -z "$sdk_hash" ] || [ -z "$sdk_counts" ] || [ -z "$bmod_abi" ]; then
+          if [[ ! "$sdk_hash" =~ ^0x[0-9A-Fa-f]{16}$ ]] || [ -z "$sdk_counts" ] || [ -z "$bmod_abi" ]; then
             echo "::error::Failed to extract sdk_hash='$sdk_hash' sdk_counts='$sdk_counts' bmod_abi='$bmod_abi'"
+            exit 1
+          fi
+          sdk_hash="0x$(printf '%s' "${sdk_hash#0x}" | tr '[:lower:]' '[:upper:]')"
+          # Extract older compatible SDK schema hashes from is_compatible_sdk_schema_hash,
+          # excluding SDK_SCHEMA_HASH itself to match runtime.json's allowlist contract
+          # (so [] disables older-build matching when only the current schema is accepted).
+          # Uses POSIX/mawk-safe regexes and fails closed if the function is missing,
+          # unclosed, omits SDK_SCHEMA_HASH, contains a zero hash, exceeds 256 entries,
+          # or has an unexpected `=> true` arm.
+          if ! sdk_compat="$(awk -v cur="$sdk_hash" '
+            BEGIN {
+              in_fn = 0; found = 0; seen_self = 0; n = 0; bad = 0
+              cur_up = "0x" toupper(substr(cur, 3))
+            }
+            { sub(/\r$/, "") }
+            /^pub fn is_compatible_sdk_schema_hash\(hash: u64\) -> bool \{$/ {
+              if (found) {
+                print "duplicate is_compatible_sdk_schema_hash" > "/dev/stderr"
+                bad = 1; exit 2
+              }
+              in_fn = 1; found = 1; next
+            }
+            in_fn && /^\}$/ { in_fn = 0; next }
+            in_fn && /=>[ \t]*true/ {
+              if ($0 !~ /^[ \t]*0x[0-9A-Fa-f]+u64[ \t]*=>[ \t]*true,?[ \t]*$/) {
+                print "unexpected match arm: " $0 > "/dev/stderr"
+                bad = 1; exit 2
+              }
+              match($0, /0x[0-9A-Fa-f]+/)
+              if (RLENGTH != 18) {
+                print "schema hash is not 16 hex digits: " $0 > "/dev/stderr"
+                bad = 1; exit 2
+              }
+              h = "0x" toupper(substr($0, RSTART + 2, 16))
+              if (h == "0x0000000000000000") {
+                print "zero schema hash in is_compatible_sdk_schema_hash" > "/dev/stderr"
+                bad = 1; exit 2
+              }
+              if (h == cur_up) { seen_self = 1; next }
+              if (!(h in seen)) {
+                seen[h] = 1
+                items[++n] = h
+              }
+            }
+            END {
+              if (bad) exit 2
+              if (!found || in_fn || !seen_self) {
+                print "missing, unclosed, or self-omitting is_compatible_sdk_schema_hash" > "/dev/stderr"
+                exit 1
+              }
+              if (n > 256) {
+                print "compatible_sdk_schema_hashes exceeds 256 entries: " n > "/dev/stderr"
+                exit 2
+              }
+              printf "["
+              for (i = 1; i <= n; i++) {
+                if (i > 1) printf ","
+                printf "\"%s\"", items[i]
+              }
+              printf "]\n"
+            }
+          ' packages/sdk/opcodes_gen.blood)" || [ -z "$sdk_compat" ]; then
+            echo "::error::Failed to extract compatible_sdk_schema_hashes from packages/sdk/opcodes_gen.blood"
             exit 1
           fi
           pre="false"
@@ -67,9 +131,10 @@ jobs:
             echo "prerelease=$pre"
             echo "sdk_schema_hash=$sdk_hash"
             echo "sdk_op_counts=$sdk_counts"
+            echo "compatible_sdk_schema_hashes=$sdk_compat"
             echo "bmod_abi=$bmod_abi"
           } >> "$GITHUB_OUTPUT"
-          echo "Verified release $tag (version=$ver, prerelease=$pre, bmod_abi=$bmod_abi, sdk_schema_hash=$sdk_hash, sdk_op_counts=$sdk_counts)"
+          echo "Verified release $tag (version=$ver, prerelease=$pre, bmod_abi=$bmod_abi, sdk_schema_hash=$sdk_hash, sdk_op_counts=$sdk_counts, compatible_sdk_schema_hashes=$sdk_compat)"
       - name: Verify mandatory changelog entry
         shell: bash
         env:
@@ -346,6 +411,7 @@ jobs:
           PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
           SDK_SCHEMA_HASH: ${{ needs.verify-tag.outputs.sdk_schema_hash }}
           SDK_OP_COUNTS: ${{ needs.verify-tag.outputs.sdk_op_counts }}
+          COMPATIBLE_SDK_SCHEMA_HASHES: ${{ needs.verify-tag.outputs.compatible_sdk_schema_hashes }}
           BMOD_ABI: ${{ needs.verify-tag.outputs.bmod_abi }}
         run: |
           set -euo pipefail
@@ -385,9 +451,11 @@ jobs:
             "net_abi": 1,
             "sdk_version": 3,
             "sdk_schema_hash": "${SDK_SCHEMA_HASH}",
-            "sdk_op_counts": ${SDK_OP_COUNTS}
+            "sdk_op_counts": ${SDK_OP_COUNTS},
+            "compatible_sdk_schema_hashes": ${COMPATIBLE_SDK_SCHEMA_HASHES}
           }
           EOF
+          jq -e . dist/release.json >/dev/null
           (cd dist && sha256sum * > SHA256SUMS)
           cat dist/SHA256SUMS
       - name: Publish GitHub Release

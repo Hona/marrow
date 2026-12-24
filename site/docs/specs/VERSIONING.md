@@ -91,7 +91,7 @@ $MARROW_HOME/
       lib/marrow-agent-core.jar
       lib/marrow-bridge-core.jar
       sdk/                      # optional, for mod authors / source builds
-      release.json              # version, mc, blood, abi, sdk_schema_hash, sha256
+      release.json              # version, mc, blood, bmod_abi, sdk_schema_hash, sdk_op_counts, compatible_sdk_schema_hashes
   hosts/
     26.4.1-1/                   # used once adapters split from agent-core at 27.1
   toolchains/
@@ -193,9 +193,9 @@ Every `v*` tag push runs `.github/workflows/release.yml`:
 1. **Verify version and changelog (fail-closed):** Confirms tag `vX.Y.Z` matches `wire.MARROW_VERSION` and `VersionPolicy.MARROW_VERSION`, and extracts and validates the mandatory `## YYYY-MM-DD vX.Y.Z` entry from `CHANGELOG.md` (Section 9.1). Fails fast if missing, empty, or malformed.
 2. **Build host JARs (with `com.marrow.mc264` bundled):** Downloads the official Mojang `26.4.1` `client.jar` (verified against SHA-1 `c51ee711a01fe08367403248f57ab6be85b372ac`) and compile-only libraries from Mojang's version manifest into a scratch directory (never committed or redistributed), runs `host/src/build-core.sh` with `MARROW_MC264_CP`, validates both JARs, and confirms `com/marrow/mc264/Mc264Adapter.class` is inside `marrow-agent-core.jar`.
 3. **Build native CLI + runtime (`--opt=2`):** Matrix across `linux-x86_64`, `macos-arm64`, and `windows-x86_64` using the pinned Blood toolchain (`0.0.22`). Packages `marrow-<tag>-<target>.{tar.gz,zip}` containing `bin/marrow(.exe)` and `lib/<runtime-lib>` (plus `lib/libmarrow_metal.dylib` on `macos-arm64`).
-4. **Package SDK and metadata:** Produces `marrow-sdk-<tag>.tar.gz`, `marrow-sdk-<tag>.zip`, `marrow-agent-core.jar`, `marrow-bridge-core.jar`, `release.json`, and `SHA256SUMS`.
+4. **Package SDK and metadata:** Produces `marrow-sdk-<tag>.tar.gz`, `marrow-sdk-<tag>.zip`, `marrow-agent-core.jar`, `marrow-bridge-core.jar`, `release.json` (including `bmod_abi`, `sdk_schema_hash`, `sdk_op_counts`, and `compatible_sdk_schema_hashes` extracted from `packages/sdk/opcodes_gen.blood`), and `SHA256SUMS`.
 5. **Publish GitHub Release:** Uploads the extracted changelog entry via `--notes-file` on both `gh release create` and `gh release edit` (title `vX.Y.Z`). Marks tags containing `-` as prerelease; stable tags become `releases/latest`.
-6. **Sync docs and registry:** Update `MarrowMC/registry/runtime.json` with the new release entry and dispatch `site.yml` so `marrowmc.com/download`, `marrowmc.com/changelog`, `marrowmc.com/docs`, `install.{sh,ps1}`, and `llms.txt` match the exact same `stable` release.
+6. **Sync docs and registry:** Update `MarrowMC/registry/runtime.json` with the new release entry (copying `bmod_abi`, `sdk_schema_hash`, `sdk_op_counts`, and `compatible_sdk_schema_hashes` from `release.json`) and dispatch `site.yml` so `marrowmc.com/download`, `marrowmc.com/changelog`, `marrowmc.com/docs`, `install.{sh,ps1}`, and `llms.txt` match the exact same `stable` release.
 
 ### 9.1 Mandatory Release Changelogs (Hard Rule)
 
