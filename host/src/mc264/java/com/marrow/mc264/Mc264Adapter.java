@@ -72,6 +72,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.multiplayer.prediction.BlockStatePredictionHandler;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
@@ -402,6 +403,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MAX_SIGN_SYNCS_PER_DRAIN = 512;
     private final WorldMetaCodec.SignSyncTracker serverSignSync = new WorldMetaCodec.SignSyncTracker();
     private final WorldMetaCodec.SignSyncTracker clientSignSync = new WorldMetaCodec.SignSyncTracker();
+    private final WorldMetaCodec.BlockAckTracker clientBlockAcks = new WorldMetaCodec.BlockAckTracker();
     private final HashMap<Integer, Long> serverWorldInfoHashes = new HashMap<>();
     private final HashSet<Integer> serverWorldInfoSeen = new HashSet<>();
     private boolean serverWorldMetaWasActive;
@@ -898,6 +900,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lastTagsClientLevel = null;
         lastToolsServer = null;
         lastToolsClientLevel = null;
+        resetClientBlockAcksAndPublish(null);
+        clientBlockAcks.resetAll();
         lastRecipesManager = null;
         clientVcatPublished = false;
         synchronized (blockFactsPublishLock) {
@@ -2380,6 +2384,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.lastClientWorldInfoSet = false;
         this.lastClientWorldInfoHash = 0L;
         this.clientSignSync.requestFullScanAfterWorldLoad();
+        this.clientBlockAcks.markUnpublished();
     }
 
     private void leaveRemoteServer() {
@@ -2395,6 +2400,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.menuItemDetails.resetLocal();
         this.clientEntityExtras.resetLocal();
         this.resetClientWorldMetaLocal();
+        this.resetClientBlockAcksAndPublish(null);
         if (this.clientRecipes != null) {
             this.clientRecipes.resetLocal();
         }
@@ -2406,6 +2412,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         clearPatchMetaCache();
         resetDynamicRegistryIdsLocal();
         runtime.onDisconnect();
+        this.clientBlockAcks.markUnpublished();
     }
 
     @Override
@@ -3967,6 +3974,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 warnedSignSyncOverflow = false;
                 warnedSignBudgetFull = false;
                 runtime.clearWorldMetaMirror();
+                clientBlockAcks.markUnpublished();
             }
             return;
         }
@@ -4002,6 +4010,95 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private void clearServerWorldMetaOnStop() {
         resetServerWorldMetaLocal();
         runtime.clearWorldMetaMirror();
+        clientBlockAcks.markUnpublished();
+    }
+
+    /** Head hook on {@code ClientLevel.getBlockStatePredictionHandler()}; weakly binds the active level's handler. */
+    public static void onClientPredictionHandler(ClientLevel level, BlockStatePredictionHandler handler) {
+        Mc264Adapter ad = active;
+        if (ad == null || level == null || handler == null) {
+            return;
+        }
+        Minecraft mc = ad.client;
+        if (mc != null && mc.level != level) {
+            return;
+        }
+        ad.clientBlockAcks.bindHandler(level, handler);
+    }
+
+    /**
+     * Tail hook on {@code ClientLevel.handleBlockChangedAck(int)}; runs after
+     * {@code BlockStatePredictionHandler.endPredictionsUpTo} has applied any predicted block-state
+     * reverts to the level (and pushed their {@code block_change_ring} / chunk-ingest updates).
+     * Publishing is deferred to {@link #syncClientBlockAcks(Minecraft)} after
+     * {@link #drainClientChunkIngest(Level)} on the same client tick so mods never observe an
+     * advanced {@code confirmed} sequence before the reverted block state is queued.
+     */
+    public static void onClientBlockChangedAck(
+        ClientLevel level,
+        int sequence,
+        BlockStatePredictionHandler handler
+    ) {
+        Mc264Adapter ad = active;
+        if (ad == null || level == null) {
+            return;
+        }
+        Minecraft mc = ad.client;
+        if (mc != null && mc.level != level) {
+            return;
+        }
+        int curSent = handler != null ? handler.currentSequence() : 0;
+        ad.clientBlockAcks.recordAck(level, handler, curSent, sequence);
+    }
+
+    private void syncClientBlockAcks(Minecraft mc) {
+        if (runtime.isDedicatedServer() || !runtime.isInitialized() || runtime.isShutdown()) {
+            return;
+        }
+        ClientLevel level = mc != null ? mc.level : null;
+        if (level == null) {
+            clientBlockAcks.reset();
+        } else {
+            clientBlockAcks.observeLevel(level);
+            Object rawHandler = clientBlockAcks.handlerFor(level);
+            if (rawHandler != null) {
+                BlockStatePredictionHandler handler = (BlockStatePredictionHandler) rawHandler;
+                clientBlockAcks.updateSent(level, handler.currentSequence());
+            }
+        }
+        if (!runtime.isBlockAckMirrorActive()) {
+            if (clientBlockAcks.hasPublishedNonZero() && runtime.clearBlockAcksMirror()) {
+                clientBlockAcks.markUnpublished();
+            }
+            return;
+        }
+        if (!clientBlockAcks.needsPublish()) {
+            return;
+        }
+        long snap = clientBlockAcks.snapshot();
+        int sent = (int) (snap >>> 32);
+        int confirmed = (int) snap;
+        if (runtime.publishBlockAcks(sent, confirmed)) {
+            clientBlockAcks.markPublished(sent, confirmed);
+        }
+    }
+
+    private void resetClientBlockAcksAndPublish(Object newLevel) {
+        if (newLevel == null) {
+            clientBlockAcks.reset();
+        } else {
+            clientBlockAcks.observeLevel(newLevel);
+        }
+        if (runtime.isDedicatedServer() || runtime.isShutdown()) {
+            clientBlockAcks.markUnpublished();
+            return;
+        }
+        if (clientBlockAcks.hasPublishedNonZero()
+            && clientBlockAcks.sent() == 0
+            && clientBlockAcks.confirmed() == 0
+            && runtime.clearBlockAcksMirror()) {
+            clientBlockAcks.markUnpublished();
+        }
     }
 
     private void resetClientWorldMetaLocal() {
@@ -4031,6 +4128,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 warnedSignSyncOverflow = false;
                 warnedSignBudgetFull = false;
                 runtime.clearWorldMetaMirror();
+                clientBlockAcks.markUnpublished();
             }
             return;
         }
@@ -5535,6 +5633,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.resetClientWorldMetaLocal();
                 if (hadPublished && ad.server == null && !mc.isLocalServer() && !mc.hasSingleplayerServer()) {
                     ad.runtime.clearWorldMetaMirror();
+                    ad.clientBlockAcks.markUnpublished();
                 }
             }
         }
@@ -5545,6 +5644,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.drainChunkUnloadsOnly();
             }
         }
+        // Publish block acks after block_change_ring writes and client chunk-ingest drain so
+        // mods seeing confirmed >= sent also observe reverted/updated block state on this tick.
+        ad.syncClientBlockAcks(mc);
         ad.syncPerfAccelHooks();
         int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
         ad.dispatchPerfHooksOnTick();
@@ -6485,7 +6587,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.lastMenuInstance = null;
         ad.resetClientWorldMetaLocal();
         if (ad.server == null) {
+            ad.clientBlockAcks.resetAll();
             ad.runtime.clearWorldMetaMirror();
+        } else {
+            ad.resetClientBlockAcksAndPublish(null);
         }
         if (ad.clientRecipes != null) {
             ad.clientRecipes.clear(ad.runtime);
@@ -6529,6 +6634,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.clientSenses.clear();
         ad.resetHudMirrorLocal();
         ad.resetClientWorldMetaLocal();
+        ad.clientBlockAcks.resetAll();
         if (ad.clientRecipes != null) {
             ad.clientRecipes.resetLocal();
         }
@@ -7075,6 +7181,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.lastWarnedMirrorBudgetEvents = 0L;
         ad.resetDynamicRegistryIdsLocal();
         ad.runtime.onBeforeWorldLoad();
+        ad.clientBlockAcks.markUnpublished();
         if (ad.runtime.isInitialized()) {
             ad.publishBlockFactsIfNeeded();
             ad.publishStaticRegistryIdsIfNeeded();
@@ -7113,6 +7220,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean worldLoaded = false;
         try {
             ad.runtime.onWorldLoad(worldDir);
+            ad.clientBlockAcks.markUnpublished();
             worldLoaded = true;
         } finally {
             ad.serverLevelLoading = false;
@@ -8033,6 +8141,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             boolean hadClientMeta = ad.clientWorldMetaWasActive || ad.lastClientWorldInfoSet
                 || ad.clientSignSync.hasPublished() || ad.clientSignSync.hasPending();
             ad.resetClientWorldMetaLocal();
+            ad.resetClientBlockAcksAndPublish(null);
             if (ad.isClientChunkOwner()
                 && (prev != null
                     || hadClientMeta
@@ -8059,8 +8168,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.clientEntityExtras.requestResync();
                 ad.runtime.clearBlockChangeMirror();
                 ad.runtime.clearWorldMetaMirror();
+                ad.clientBlockAcks.observeLevel(newLevel);
+                ad.clientBlockAcks.markUnpublished();
                 ad.chunkIngestQueue.unloadAllTracked();
                 ad.drainChunkUnloadsOnly();
+            } else {
+                ad.resetClientBlockAcksAndPublish(newLevel);
             }
         }
     }

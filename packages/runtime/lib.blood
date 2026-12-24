@@ -8251,6 +8251,16 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     if init_routes.diag != 0u64 {
         core_sl56[0u64].diag_ring_addr = init_routes.diag
     }
+    let init_bh: u64 = bridge_handle()
+    if init_bh != 0u64 {
+        let b_init_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(init_bh)
+        let b_init_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_init_bx)
+        b_init_sl[0u64].world_meta.block_acks_sent = 0u32
+        b_init_sl[0u64].world_meta.block_acks_confirmed = 0u32
+        b_init_sl[0u64].sim.block_acks_sent = 0u32
+        b_init_sl[0u64].sim.block_acks_confirmed = 0u32
+        rt_box_put<HostBridge>(init_bh, move b_init_bx)
+    }
     sync_bridge_for_bmod_init(core_sl56[0u64])
 
     if core_sl56[0u64].game_dir.len() > 0u64 {
@@ -8594,6 +8604,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_registry_ids_reset_shutdown(mut b_sl62[0u64])
     rt_block_changes_clear_local(mut b_sl62[0u64])
     rt_world_meta_clear_local(mut b_sl62[0u64])
+    b_sl62[0u64].sim.block_acks_sent = 0u32
+    b_sl62[0u64].sim.block_acks_confirmed = 0u32
     b_sl62[0u64].hud_mirror_ring_addr = 0u64
     b_sl62[0u64].hud_mirror_ring_len = 0u64
     b_sl62[0u64].hud_mirror_ring_cfg = ""

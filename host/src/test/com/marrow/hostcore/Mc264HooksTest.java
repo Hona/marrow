@@ -5375,6 +5375,10 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHUNK_MAP, true), "server targets ChunkMap");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, false), "client targets ClientLevel");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, true), "dedicated server skips ClientLevel");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, false, false, false).size() == 5,
+            "ClientLevel has 5 client hooks (incl. block-ack prediction hooks)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, true, false, false).isEmpty(),
+            "dedicated server has 0 ClientLevel hooks");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, false), "client targets ClientChunkCache");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, true), "dedicated server skips ClientChunkCache");
         for (String method : List.of("updateViewRadius", "updateViewCenter")) {
@@ -5747,6 +5751,31 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "removed", "()V")
                                 .contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".onRemoved"),
                             "patched 26.4.1 CreativeModeInventoryScreen.removed calls onRemoved");
+                    } else if (Mc264Hooks.CLS_CLIENT_LEVEL.equals(internal)) {
+                        check(methodInvokes(patched, "getBlockStatePredictionHandler",
+                                "()Lnet/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler;")
+                                .contains(Mc264Hooks.ADAPTER + ".onClientPredictionHandler"),
+                            "patched 26.4.1 ClientLevel.getBlockStatePredictionHandler calls onClientPredictionHandler");
+                        java.util.List<String> ackOrder = new java.util.ArrayList<>();
+                        for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
+                            if ("handleBlockChangedAck".equals(mm.methodName().stringValue())
+                                && "(I)V".equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                        ackOrder.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                                    }
+                                }
+                            }
+                        }
+                        int endIdx = ackOrder.indexOf(
+                            "net/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler.endPredictionsUpTo");
+                        int hookIdx = ackOrder.indexOf(Mc264Hooks.ADAPTER + ".onClientBlockChangedAck");
+                        check(endIdx >= 0 && hookIdx > endIdx,
+                            "patched 26.4.1 ClientLevel.handleBlockChangedAck calls onClientBlockChangedAck after endPredictionsUpTo: "
+                                + ackOrder);
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ClientLevel");
                     } else if (Mc264Hooks.CLS_ABSTRACT_SIGN_EDIT_SCREEN.equals(internal)) {
                         check(methodInvokes(patched, "init", "()V")
                                 .contains(Mc264Hooks.SCREEN_TEXT + ".onSignEditInit"),

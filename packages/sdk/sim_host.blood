@@ -1872,6 +1872,10 @@ pub struct SimState {
     pub hud: SimHudState
     /// Simulated bounded block-change ring read by `WorldRead.block_changes`.
     pub block_changes: SimBlockChangeRing
+    /// Simulated last sent block-action prediction sequence read by `WorldRead.block_acks`.
+    pub block_acks_sent: u32
+    /// Simulated highest server-confirmed block-action sequence read by `WorldRead.block_acks`.
+    pub block_acks_confirmed: u32
     /// Simulated client-only per-mod read-only `Files` folder state for `SimHost`.
     pub files: SimFilesState
     /// Simulated client-only unlocked recipe book state for `SimHost`.
@@ -2379,6 +2383,8 @@ pub fn SimState.new() -> SimState {
         audio: SimAudioState.new()
         hud: SimHudState.new()
         block_changes: SimBlockChangeRing.new()
+        block_acks_sent: 0u32
+        block_acks_confirmed: 0u32
         files: SimFilesState.new()
         recipes: SimRecipesState.new()
         world_info: Vec.new<SimWorldInfoEntry>()
@@ -2416,6 +2422,12 @@ priv fn get_block_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> u32 
         return 0u32
     }
     st.dims[idx].blocks.lookup(pack_block_pos(x, y, z)) ?? 0u32
+}
+
+/// Reads the simulated `(sent, confirmed)` block-action ack pair from an already-locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_block_acks_locked(st: SimState) -> (u32, u32) {
+    (st.block_acks_sent, st.block_acks_confirmed)
 }
 
 /// Reads the simulated `WorldInfo` for `dim` from an already-locked `SimState`.

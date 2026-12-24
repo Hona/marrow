@@ -6101,6 +6101,20 @@ priv fn svc_dispatch_world_read(
                 svc_reply_bytes(out_ptr, out_cap, out_buf)
             },
         }
+    } else if op == marrow.OP_WR_BLOCK_ACKS {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.BLOCK_ACKS_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let (sent, confirmed): (u32, u32) = rtw_block_acks(mut b_sl[0u64])
+        let out_buf: [u8; 8] = [0u8; 8]
+        let _ok: bool = marrow.encode_block_acks(mut out_buf, sent, confirmed)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

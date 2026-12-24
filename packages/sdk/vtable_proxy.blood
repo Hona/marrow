@@ -1325,6 +1325,26 @@ pub fn decode_raycast_shapes_req(src: [u8]) -> Option<(i32, Vec3d, Vec3d, f32, u
     .Some((wire.get_i32_le(src, 0u64), origin, dir, wire.get_f32_le(src, 52u64), wire.get_u32_le(src, 56u64)))
 }
 
+/// Encodes a `WorldRead.block_acks` reply `(sent, confirmed)` into `out` (`8` bytes, LE).
+@budget(max_heap_allocs: 0)
+pub fn encode_block_acks(mut out: [u8], sent: u32, confirmed: u32) -> bool {
+    if !prim.has_range(out.len(), 0u64, BLOCK_ACKS_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, sent)
+    wire.put_u32_le(mut out, 4u64, confirmed)
+    true
+}
+
+/// Decodes a `WorldRead.block_acks` reply `(sent, confirmed)` from `src` (`8` bytes, LE).
+@budget(max_heap_allocs: 0)
+pub fn decode_block_acks(src: [u8]) -> Option<(u32, u32)> {
+    if !prim.has_range(src.len(), 0u64, BLOCK_ACKS_WIRE_BYTES) {
+        return .None
+    }
+    .Some((wire.get_u32_le(src, 0u64), wire.get_u32_le(src, 4u64)))
+}
+
 /// Decoded `WorldWrite.storage_transfer` request payload.
 @derive(Copy, Eq)
 pub struct StorageTransferReq {
@@ -4070,6 +4090,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_raycast_shapes_locked(st, dim, origin, dir, max_dist, flags)
         })
     }
+    fn block_acks() -> (u32, u32) {
+        std.sync.Shared.with_mutex<SimState, (u32, u32)>(s, |mut st: SimState| -> (u32, u32) {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return (0u32, 0u32)
+            }
+            sim_block_acks_locked(st)
+        })
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -6461,6 +6489,14 @@ pub fn sim_set_world_info(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32
 pub fn sim_clear_world_info(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.world_info.clear()
+    })
+}
+
+/// Sets the simulated `(sent, confirmed)` block-action sequence pair returned by `WorldRead.block_acks`.
+pub fn sim_set_block_acks(s: std.sync.Shared<std.sync.Mutex<SimState>>, sent: u32, confirmed: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.block_acks_sent = sent
+        st.block_acks_confirmed = confirmed
     })
 }
 

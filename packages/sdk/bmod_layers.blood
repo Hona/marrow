@@ -3684,6 +3684,20 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         decode_block_hit(out[1u64..53u64])
     }
+    fn block_acks() -> (u32, u32) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return (0u32, 0u32)
+        }
+        let req: [u8; 0] = []
+        let out: [u8; 8] = [0u8; 8]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_ACKS, req, mut out) else {
+            return (0u32, 0u32)
+        }
+        if n < BLOCK_ACKS_WIRE_BYTES {
+            return (0u32, 0u32)
+        }
+        decode_block_acks(out[0u64..BLOCK_ACKS_WIRE_BYTES]) ?? (0u32, 0u32)
+    }
 }
 
 @budget(max_heap_allocs: 0)

@@ -512,7 +512,21 @@ public final class Mc264Hooks {
                 Arg.THIS, Arg.aload(1)),
             Hook.head("setSkyFlashTime", "(I)V",
                 ADAPTER, "onClientSkyFlash", "(I)V",
-                Arg.iload(1))
+                Arg.iload(1)),
+            Hook.head("getBlockStatePredictionHandler",
+                "()Lnet/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler;",
+                ADAPTER, "onClientPredictionHandler",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler;)V",
+                Arg.THIS,
+                Arg.field(CLS_CLIENT_LEVEL, "blockStatePredictionHandler",
+                    "Lnet/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler;")),
+            Hook.tail("handleBlockChangedAck", "(I)V",
+                ADAPTER, "onClientBlockChangedAck",
+                "(Lnet/minecraft/client/multiplayer/ClientLevel;ILnet/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler;)V",
+                Arg.THIS,
+                Arg.iload(1),
+                Arg.field(CLS_CLIENT_LEVEL, "blockStatePredictionHandler",
+                    "Lnet/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler;"))
         )),
         Map.entry(CLS_CLIENT_CHUNK_CACHE, List.of(
             Hook.tail("onLightUpdate",

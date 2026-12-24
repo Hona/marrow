@@ -3995,3 +3995,57 @@ test "issue_344_screen_text_validators_and_sim_host" {
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert is_compatible_sdk_schema_hash(0x67E8573C303F5493u64)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn ba351_sim_zero_alloc_probe() -> (u32, u32) needs { WorldRead } {
+    WorldRead.block_acks()
+}
+
+test "issue_351_sim_host_block_acks_and_codec" {
+    let buf: [u8; 8] = [0u8; 8]
+    let short_buf: [u8; 7] = [0u8; 7]
+    assert !encode_block_acks(mut short_buf, 1u32, 0u32)
+    assert decode_block_acks(short_buf) is .None
+    assert encode_block_acks(mut buf, 0u32, 0u32)
+    assert decode_block_acks(buf) == .Some((0u32, 0u32))
+    assert encode_block_acks(mut buf, 0x7FFF_FFFFu32, 0x1234_5678u32)
+    assert decode_block_acks(buf) == .Some((0x7FFF_FFFFu32, 0x1234_5678u32))
+    assert encode_block_acks(mut buf, std.u32.MAX, std.u32.MAX - 1u32)
+    assert decode_block_acks(buf) == .Some((std.u32.MAX, std.u32.MAX - 1u32))
+
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    provide { SimHost(s) } {
+        assert ba351_sim_zero_alloc_probe() == (0u32, 0u32)
+    }
+    sim_set_block_acks(s, 7u32, 4u32)
+    provide { SimHost(s) } {
+        assert ba351_sim_zero_alloc_probe() == (7u32, 4u32)
+    }
+    sim_set_block_acks(s, 7u32, 7u32)
+    provide { SimHost(s) } {
+        let (sent, confirmed): (u32, u32) = WorldRead.block_acks()
+        assert sent == 7u32 && confirmed == 7u32 && confirmed >= sent
+    }
+    // Dedicated-server host_caps_mask (no SVC_BIT_UI) returns (0, 0).
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+    })
+    provide { SimHost(s) } {
+        assert WorldRead.block_acks() == (0u32, 0u32)
+    }
+    // Restoring client host caps and resetting to (0, 0).
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    })
+    sim_set_block_acks(s, 0u32, 0u32)
+    provide { SimHost(s) } {
+        assert WorldRead.block_acks() == (0u32, 0u32)
+    }
+
+    assert OP_WR_BLOCK_ACKS == 0x072Bu32
+    assert SDK_OP_COUNT == 234u32
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0xF8D420A21541E146u64)
+    assert is_compatible_sdk_schema_hash(0x67E8573C303F5493u64)
+}

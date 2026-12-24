@@ -1573,7 +1573,21 @@ pub shareable service WorldRead {
     /// when `flags` sets bits outside `RAYCAST_VALID_MASK`, or `.None` when `max_dist <= 0.0`,
     /// `dir` is zero, or any input is non-finite.
     fn raycast_shapes(dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32, flags: u32) -> Option<BlockHit>
+    /// Returns `(sent, confirmed)`: the sequence number of the last block action or item use sent
+    /// by this client (`BlockStatePredictionHandler.currentSequence()`), and the highest sequence
+    /// number confirmed by the server (`ClientboundBlockChangedAckPacket`).
+    ///
+    /// When `confirmed >= sent`, the server has processed every sent action, and any predicted
+    /// block-state reverts for those sequences have already been queued ahead of the update.
+    /// Client-only: denied with `SVC_ERR_DENIED` on `.Server` hooks, and returns `(0, 0)` on a
+    /// dedicated server, before the first action, and after disconnect, world reset, or switching
+    /// to a new `ClientLevel` (join, dimension change, or cross-dimension respawn; same-dimension
+    /// respawn reuses the same `ClientLevel` and keeps its sequence).
+    fn block_acks() -> (u32, u32)
 }
+
+/// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
+pub const BLOCK_ACKS_WIRE_BYTES: u64 = 8u64
 
 /// `WorldRead.raycast_shapes` flag selecting collision boxes (`ClipContext.Block.COLLIDER`, default `0`).
 pub const RAYCAST_COLLISION: u32 = 0u32

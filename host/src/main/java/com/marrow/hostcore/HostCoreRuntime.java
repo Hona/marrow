@@ -828,6 +828,7 @@ public final class HostCoreRuntime {
     private final SidebandRing worldMetaMirror =
         new SidebandRing(CFG_WORLD_META_RING, "WORLD_META", WORLD_META_RING_CAPACITY);
     private final Object worldMetaLock = new Object();
+    private final byte[] blockAcksScratch = new byte[WorldMetaCodec.BLOCK_ACKS_SET_BYTES];
     private final Object hudMsgSeqLock = new Object();
     private long hudMsgSeq;
     private byte[] hudMsgScratch;
@@ -8348,6 +8349,11 @@ public final class HostCoreRuntime {
         return (activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L;
     }
 
+    /** Returns {@code true} on a client when any enabled, non-quarantined mod holds {@link HostAbi#CAP_WORLD_READ}. */
+    public boolean isBlockAckMirrorActive() {
+        return !isDedicatedServer() && isWorldReadActive();
+    }
+
     /**
      * Returns {@code true} when any enabled, non-quarantined mod holds {@link HostAbi#CAP_WORLD_READ}
      * or {@link HostAbi#CAP_WORLD_WRITE}, so vanilla container ports must be mirrored.
@@ -10068,6 +10074,41 @@ public final class HostCoreRuntime {
         }
         synchronized (worldMetaLock) {
             return worldMetaMirror.push(buf, off, len);
+        }
+    }
+
+    /**
+     * Pushes one 16-byte {@link WorldMetaCodec#OP_BLOCK_ACKS_SET} record into
+     * {@value #CFG_WORLD_META_RING} without touching {@value #CFG_HUD_MIRROR_RING}.
+     * Returns {@code false} after shutdown, on a dedicated server, or when no active mod holds
+     * {@link HostAbi#CAP_WORLD_READ}.
+     */
+    public boolean publishBlockAcks(int sent, int confirmed) {
+        if (shutdownDone || !isBlockAckMirrorActive()) {
+            return false;
+        }
+        synchronized (worldMetaLock) {
+            int len = WorldMetaCodec.encodeBlockAcksSet(blockAcksScratch, 0, sent, confirmed);
+            return len > 0 && worldMetaMirror.push(blockAcksScratch, 0, len);
+        }
+    }
+
+    /**
+     * Enqueues {@code OP_BLOCK_ACKS_SET(0, 0)} on {@value #CFG_WORLD_META_RING} when the ring is
+     * already allocated, without wiping mirrored {@code WorldInfo} or signs (for example on a
+     * singleplayer dimension change or when {@link HostAbi#CAP_WORLD_READ} is released).
+     * Returns {@code false} after shutdown, on a dedicated server, or if the ring rejected the push.
+     */
+    public boolean clearBlockAcksMirror() {
+        if (shutdownDone || isDedicatedServer()) {
+            return false;
+        }
+        synchronized (worldMetaLock) {
+            if (!worldMetaMirror.isAllocated()) {
+                return true;
+            }
+            int len = WorldMetaCodec.encodeBlockAcksSet(blockAcksScratch, 0, 0, 0);
+            return len > 0 && worldMetaMirror.push(blockAcksScratch, 0, len);
         }
     }
 

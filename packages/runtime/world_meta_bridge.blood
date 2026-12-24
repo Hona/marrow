@@ -9,7 +9,7 @@ namespace runtime
 pub const MWM1_MAGIC: u32 = 0x314D_574Du32
 /// Fixed byte size of the common `MWM1` record header (`magic: u32`, `op: u32`).
 pub const MWM1_HEADER_BYTES: u64 = 8u64
-/// `MWM1` opcode: clear all mirrored `WorldInfo` entries and signs (`8 B`).
+/// `MWM1` opcode: clear all mirrored `WorldInfo` entries, signs, and block acks (`8 B`).
 pub const MWM1_OP_CLEAR_ALL: u32 = 0u32
 /// `MWM1` opcode: insert or replace one dimension's `WorldInfo` (`48 B`).
 pub const MWM1_OP_WORLD_INFO_SET: u32 = 1u32
@@ -23,6 +23,8 @@ pub const MWM1_OP_SIGN_REMOVE: u32 = 4u32
 pub const MWM1_OP_SIGN_CLEAR_CHUNK: u32 = 5u32
 /// `MWM1` opcode: remove all mirrored signs while keeping `WorldInfo` (`8 B`).
 pub const MWM1_OP_SIGN_CLEAR_ALL: u32 = 6u32
+/// `MWM1` opcode: replace the client's `(sent, confirmed)` block-action ack pair (`16 B`).
+pub const MWM1_OP_BLOCK_ACKS_SET: u32 = 7u32
 
 /// Exact byte size of one `MWM1_OP_WORLD_INFO_SET` record (`8 + 4 + 36`).
 pub const MWM1_WORLD_INFO_SET_BYTES: u64 = 48u64
@@ -34,6 +36,8 @@ pub const MWM1_SIGN_SET_HEADER_BYTES: u64 = 40u64
 pub const MWM1_SIGN_REMOVE_BYTES: u64 = 24u64
 /// Exact byte size of one `MWM1_OP_SIGN_CLEAR_CHUNK` record (`8 + 12`).
 pub const MWM1_SIGN_CLEAR_CHUNK_BYTES: u64 = 20u64
+/// Exact byte size of one `MWM1_OP_BLOCK_ACKS_SET` record (`8 + 4 + 4`).
+pub const MWM1_BLOCK_ACKS_SET_BYTES: u64 = 16u64
 /// Total number of lines stored per sign (`4` front + `4` back).
 pub const MWM1_SIGN_TOTAL_LINES: u64 = 8u64
 /// Maximum byte size of a single `MWM1` record (`40 + 8 * 512 = 4136`).
@@ -93,6 +97,10 @@ pub struct WorldMetaState {
     pub chunk_count: u64
     /// Sum of `text.len()` across all entries in `signs` (capped at `marrow.SIGN_MIRROR_MAX_BYTES`).
     pub total_text_bytes: u64
+    /// Latest mirrored client block-action prediction sequence sent (`WorldRead.block_acks`).
+    pub block_acks_sent: u32
+    /// Highest mirrored server-confirmed block-action sequence (`WorldRead.block_acks`).
+    pub block_acks_confirmed: u32
     /// `true` once at least one `MWM1` record has been applied (cleared on local reset).
     pub touched: bool
 }
@@ -106,6 +114,8 @@ pub fn rt_world_meta_state_new() -> WorldMetaState {
         chunk_buckets: Vec.new<u32>(),
         chunk_count: 0u64,
         total_text_bytes: 0u64,
+        block_acks_sent: 0u32,
+        block_acks_confirmed: 0u32,
         touched: false,
     }
 }
@@ -119,10 +129,12 @@ pub fn rt_world_meta_clear_signs(mut st: WorldMetaState) {
     st.total_text_bytes = 0u64
 }
 
-/// Clears all mirrored `WorldInfo` entries and signs on `b`.
+/// Clears all mirrored `WorldInfo` entries, signs, and block-action acks on `b`.
 pub fn rt_world_meta_clear_local(mut b: HostBridge) {
     b.world_meta.world_info.clear()
     rt_world_meta_clear_signs(mut b.world_meta)
+    b.world_meta.block_acks_sent = 0u32
+    b.world_meta.block_acks_confirmed = 0u32
     b.world_meta.touched = false
 }
 
@@ -564,6 +576,19 @@ pub fn rt_world_meta_encode_sign_clear_all(mut out: [u8]) -> bool {
     true
 }
 
+/// Encodes a 16-byte `MWM1_OP_BLOCK_ACKS_SET` record (`sent: u32, confirmed: u32`) into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_encode_block_acks_set(mut out: [u8], sent: u32, confirmed: u32) -> bool {
+    if out.len() < MWM1_BLOCK_ACKS_SET_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MWM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MWM1_OP_BLOCK_ACKS_SET)
+    wire.put_u32_le(mut out, 8u64, sent)
+    wire.put_u32_le(mut out, 12u64, confirmed)
+    true
+}
+
 /// Validates and applies one `MWM1` record to `st`, enforcing `WORLD_INFO_MAX_DIMS`,
 /// `SIGN_LINE_MAX_BYTES`, `SIGN_MIRROR_MAX_SIGNS`, `SIGN_MIRROR_MAX_BYTES`, and valid UTF-8.
 /// Returns `false` when malformed or rejected by a capacity cap.
@@ -578,6 +603,8 @@ pub fn rt_world_meta_apply_record(mut st: WorldMetaState, src: [u8]) -> bool {
         }
         st.world_info.clear()
         rt_world_meta_clear_signs(mut st)
+        st.block_acks_sent = 0u32
+        st.block_acks_confirmed = 0u32
         st.touched = true
         return true
     }
@@ -586,6 +613,15 @@ pub fn rt_world_meta_apply_record(mut st: WorldMetaState, src: [u8]) -> bool {
             return false
         }
         rt_world_meta_clear_signs(mut st)
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_BLOCK_ACKS_SET {
+        if src.len() != MWM1_BLOCK_ACKS_SET_BYTES {
+            return false
+        }
+        st.block_acks_sent = wire.get_u32_le(src, 8u64)
+        st.block_acks_confirmed = wire.get_u32_le(src, 12u64)
         st.touched = true
         return true
     }
@@ -758,6 +794,12 @@ pub fn rt_world_meta_apply_record(mut st: WorldMetaState, src: [u8]) -> bool {
         return true
     }
     false
+}
+
+/// Returns the mirrored `(sent, confirmed)` client block-action ack pair.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_block_acks(st: WorldMetaState) -> (u32, u32) {
+    (st.block_acks_sent, st.block_acks_confirmed)
 }
 
 /// Returns the mirrored `WorldInfo` for `dim`, or `.None` when absent.

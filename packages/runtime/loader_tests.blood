@@ -664,7 +664,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 233u32
+        assert total_ops == 234u32
 
         // Contiguous Data opcodes through OP_DATA_REGISTRY_IDS (0x0A06) and bounds check at 0x0A07.
         let data_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA)
@@ -707,7 +707,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOOK_EDITOR) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, 0x0539u32) == 0u64
 
-        // Contiguous WorldRead opcodes through OP_WR_RAYCAST_SHAPES (0x072A) and bounds check at 0x072B.
+        // Contiguous WorldRead opcodes through OP_WR_BLOCK_ACKS (0x072B) and bounds check at 0x072C.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
@@ -735,7 +735,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_ITEM) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_ITEM_DETAILS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_RAYCAST_SHAPES) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x072Bu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_ACKS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x072Cu32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_VELOCITY (0x0820) and bounds check at 0x0821.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -15360,5 +15361,255 @@ test "issue_344_screen_text_and_anvil_rename_vtable" {
         assert dual_ring_pop(ma_addr, mut mbuf) == DUAL_RING_EMPTY
 
         assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt351_read_acks_zero_alloc(st: WorldMetaState) -> (u32, u32) {
+    rt_world_meta_block_acks(st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt351_encode_acks_zero_alloc(mut out: [u8], sent: u32, confirmed: u32) -> bool {
+    rt_world_meta_encode_block_acks_set(mut out, sent, confirmed)
+}
+
+test "issue_351_world_read_block_acks_mwm1_and_vtable" {
+    provide { sys.SysC, RtC } {
+        let wm_cap: u64 = 16384u64
+        let wm_len: u64 = dual_ring_total_bytes(wm_cap)
+        let wm_addr: u64 = RtC.mrt_alloc_zero(wm_len)
+        let hm_cap: u64 = 16384u64
+        let hm_len: u64 = dual_ring_total_bytes(hm_cap)
+        let hm_addr: u64 = RtC.mrt_alloc_zero(hm_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert wm_addr != 0u64 && hm_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(wm_addr)
+        defer RtC.mrt_free(hm_addr)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(wm_addr, wm_cap)
+        assert dual_ring_init(hm_addr, hm_cap)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = f_addr
+        // Bind ONLY world_meta_ring first (no hud_mirror_ring needed for .WorldRead-only mods).
+        b0.config.insert(CFG_WORLD_META_RING.clone(), "${wm_addr}:${wm_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_wr: u32 = 17u32
+        let slot_nocap: u32 = 18u32
+        let wr_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_wr, wr_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_wr, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+        let ctx_wr: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_wr, granted_caps: wr_caps,
+        }
+
+        // 1. Capability gating, bad arg length, and undersized output buffer.
+        let req0: [u8; 0] = []
+        let req1: [u8; 1] = [0u8]
+        let req4: [u8; 4] = [0u8; 4]
+        let req12: [u8; 12] = [0u8; 12]
+        let out7: [u8; 7] = [0u8; 7]
+        let out8: [u8; 8] = [0u8; 8]
+        let out64: [u8; 64] = [0u8; 64]
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_BLOCK_ACKS, req0, mut out8) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_BLOCK_ACKS, req1, mut out8) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_BLOCK_ACKS, req0, mut out7) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // 2. Encoder bounds and zero-alloc read/encode.
+        let short_rec: [u8; 15] = [0u8; 15]
+        assert !lt351_encode_acks_zero_alloc(mut short_rec, 1u32, 1u32)
+        let rec: [u8; 16] = [0u8; 16]
+        assert lt351_encode_acks_zero_alloc(mut rec, 5u32, 3u32)
+        assert wire.get_u32_le(rec, 0u64) == MWM1_MAGIC
+        assert wire.get_u32_le(rec, 4u64) == MWM1_OP_BLOCK_ACKS_SET
+
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                // Default before first action is (0, 0).
+                assert marrow.WorldRead.block_acks() == (0u32, 0u32)
+
+                // 3. Apply MWM1_OP_BLOCK_ACKS_SET records and verify monotonic/updated reads.
+                assert dual_ring_push(wm_addr, rec)
+                assert marrow.WorldRead.block_acks() == (5u32, 3u32)
+
+                assert lt351_encode_acks_zero_alloc(mut rec, 5u32, 5u32) && dual_ring_push(wm_addr, rec)
+                assert marrow.WorldRead.block_acks() == (5u32, 5u32)
+
+                assert lt351_encode_acks_zero_alloc(mut rec, 0x7FFF_FFFFu32, 0x7FFF_FFFEu32) && dual_ring_push(wm_addr, rec)
+                assert marrow.WorldRead.block_acks() == (0x7FFF_FFFFu32, 0x7FFF_FFFEu32)
+
+                // 4. Malformed records (15 B, 17 B, bad magic) are ignored without clobbering state.
+                let bad15: [u8; 15] = [0u8; 15]
+                wire.put_u32_le(mut bad15, 0u64, MWM1_MAGIC)
+                wire.put_u32_le(mut bad15, 4u64, MWM1_OP_BLOCK_ACKS_SET)
+                let bad17: [u8; 17] = [0u8; 17]
+                wire.put_u32_le(mut bad17, 0u64, MWM1_MAGIC)
+                wire.put_u32_le(mut bad17, 4u64, MWM1_OP_BLOCK_ACKS_SET)
+                let bad_magic: [u8; 16] = [0u8; 16]
+                wire.put_u32_le(mut bad_magic, 0u64, 0xDEAD_BEEFu32)
+                wire.put_u32_le(mut bad_magic, 4u64, MWM1_OP_BLOCK_ACKS_SET)
+                assert dual_ring_push(wm_addr, bad15)
+                assert dual_ring_push(wm_addr, bad17)
+                assert dual_ring_push(wm_addr, bad_magic)
+                assert marrow.WorldRead.block_acks() == (0x7FFF_FFFFu32, 0x7FFF_FFFEu32)
+
+                // 5. No chat/HUD leak to a .WorldRead-only mod even when hud_mirror_ring is bound.
+                let arec: [u8; 64] = [0u8; 64]
+                let alen: u64 = rt_hud_encode_server_address(mut arec, "secret.example.com")
+                assert alen > 0u64 && dual_ring_push(hm_addr, arec[0u64..alen])
+                {
+                    let bh_cfg: HostBridge = rt_slot_take<HostBridge>(bh)
+                    assert lt351_read_acks_zero_alloc(bh_cfg.world_meta) == (0x7FFF_FFFFu32, 0x7FFF_FFFEu32)
+                    assert bh_cfg.hud_mirror_ring_addr == 0u64
+                    bh_cfg.config.insert(CFG_HUD_MIRROR_RING.clone(), "${hm_addr}:${hm_len}")
+                    rt_slot_put<HostBridge>(bh, move bh_cfg)
+                }
+                assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_wr, marrow.OP_UI_SERVER_ADDRESS, req4, mut out64) == abi_vtable.SVC_ERR_DENIED
+                assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_wr, marrow.OP_UI_CLIENT_MESSAGE_NEXT, req12, mut out64) == abi_vtable.SVC_ERR_DENIED
+                assert marrow.WorldRead.block_acks() == (0x7FFF_FFFFu32, 0x7FFF_FFFEu32)
+
+                // 6. SIGN_CLEAR_ALL and WORLD_INFO_REMOVE preserve block_acks; (0, 0) preserves WorldInfo.
+                let wi_rec: [u8; 48] = [0u8; 48]
+                assert rt_world_meta_encode_world_info_set(mut wi_rec, 0i32, marrow.WorldInfo {
+                    game_time: 100i64, day_time: 50i64, rain: 0.0f32, thunder: 0.0f32,
+                    min_y: -64i32, height: 384i32, difficulty: 2u8, hardcore: false,
+                }) && dual_ring_push(wm_addr, wi_rec)
+                let sclr: [u8; 8] = [0u8; 8]
+                assert rt_world_meta_encode_sign_clear_all(mut sclr) && dual_ring_push(wm_addr, sclr)
+                let wrm: [u8; 12] = [0u8; 12]
+                assert rt_world_meta_encode_world_info_remove(mut wrm, -1i32) && dual_ring_push(wm_addr, wrm)
+                assert marrow.WorldRead.block_acks() == (0x7FFF_FFFFu32, 0x7FFF_FFFEu32)
+
+                // 7. .Server hook denies OP_WR_BLOCK_ACKS with SVC_ERR_DENIED; WorldInfo stays readable.
+                {
+                    let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+                    bs.is_server_hook = true
+                    rt_slot_put<HostBridge>(bh, move bs)
+                }
+                assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_BLOCK_ACKS, req0, mut out8) == abi_vtable.SVC_ERR_DENIED
+                assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.block_acks() }) == (0u32, 0u32)
+                assert marrow.WorldRead.world_info(0i32) is .Some(_)
+                {
+                    let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+                    bc.is_server_hook = false
+                    rt_slot_put<HostBridge>(bh, move bc)
+                }
+
+                // 8. Dedicated server (HostFrame flag, bridge host_flags, or missing SVC_BIT_UI) returns (0, 0).
+                raw_write_u32(f_addr + wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
+                assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_BLOCK_ACKS, req0, mut out8) == 8i32
+                assert marrow.decode_block_acks(out8) == .Some((0u32, 0u32))
+                raw_write_u32(f_addr + wire.HF_HOST_FLAGS, 0u32)
+                {
+                    let bd: HostBridge = rt_slot_take<HostBridge>(bh)
+                    bd.host_flags = wire.HOST_FLAG_SERVER
+                    rt_slot_put<HostBridge>(bh, move bd)
+                }
+                assert marrow.WorldRead.block_acks() == (0u32, 0u32)
+                {
+                    let bd2: HostBridge = rt_slot_take<HostBridge>(bh)
+                    bd2.host_flags = 0u32
+                    bd2.sim.host_caps_mask = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+                    rt_slot_put<HostBridge>(bh, move bd2)
+                }
+                assert marrow.WorldRead.block_acks() == (0u32, 0u32)
+                {
+                    let bd3: HostBridge = rt_slot_take<HostBridge>(bh)
+                    bd3.sim.host_caps_mask = abi_vtable.SVC_ALL_MASK
+                    rt_slot_put<HostBridge>(bh, move bd3)
+                }
+                assert marrow.WorldRead.block_acks() == (0x7FFF_FFFFu32, 0x7FFF_FFFEu32)
+
+                // 9. Explicit (0, 0) clears block_acks without clearing WorldInfo; CLEAR_ALL clears both.
+                assert lt351_encode_acks_zero_alloc(mut rec, 0u32, 0u32) && dual_ring_push(wm_addr, rec)
+                assert marrow.WorldRead.block_acks() == (0u32, 0u32)
+                assert marrow.WorldRead.world_info(0i32) is .Some(_)
+
+                assert lt351_encode_acks_zero_alloc(mut rec, 12u32, 9u32) && dual_ring_push(wm_addr, rec)
+                assert marrow.WorldRead.block_acks() == (12u32, 9u32)
+                assert rt_world_meta_encode_clear_all(mut sclr) && dual_ring_push(wm_addr, sclr)
+                assert marrow.WorldRead.block_acks() == (0u32, 0u32)
+                assert marrow.WorldRead.world_info(0i32) is .None
+            }
+        }
+        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+    }
+}
+
+test "issue_351_block_acks_reset_on_world_load_disconnect_and_shutdown" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("lt-351-acks")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        let world_dir: str = path_join(dir, "world")
+        std.sys.Fs.make_dir_all(world_dir)?
+
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        raw_write_u32(f_addr + wire.HF_MAGIC, wire.FRAME_MAGIC)
+        raw_write_u32(f_addr + wire.HF_ABI_VERSION, wire.ABI_VERSION.to_u32())
+        raw_write_u32(f_addr + wire.HF_MC_VERSION_ID, wire.MC_26_4_1)
+
+        rt_shutdown()
+        assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+        assert test_set_cfg(0u64, "world_dir", world_dir) == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        assert bh != 0u64
+        let rec: [u8; 16] = [0u8; 16]
+        assert rt_world_meta_encode_block_acks_set(mut rec, 11u32, 8u32)
+
+        // Fresh rt_init starts at (0, 0).
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.block_acks() }) == (0u32, 0u32)
+
+        // HOOK_WORLD_LOAD resets block_acks to (0, 0).
+        {
+            let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert rt_world_meta_apply_record(mut b1.world_meta, rec)
+            rt_slot_put<HostBridge>(bh, move b1)
+        }
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.block_acks() }) == (11u32, 8u32)
+        let _wl: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD)
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.block_acks() }) == (0u32, 0u32)
+
+        // Clearing world_dir (disconnect) resets block_acks to (0, 0).
+        {
+            let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert rt_world_meta_apply_record(mut b2.world_meta, rec)
+            rt_slot_put<HostBridge>(bh, move b2)
+        }
+        assert test_set_cfg(0u64, "world_dir", "") == 0i32
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.block_acks() }) == (0u32, 0u32)
+
+        // rt_shutdown resets both mirrored and sim block_acks to (0, 0).
+        {
+            let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert rt_world_meta_apply_record(mut b3.world_meta, rec)
+            b3.sim.block_acks_sent = 99u32
+            b3.sim.block_acks_confirmed = 77u32
+            rt_slot_put<HostBridge>(bh, move b3)
+        }
+        rt_shutdown()
+        let bh_after: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        if bh_after != 0u64 {
+            let b4: HostBridge = rt_slot_take<HostBridge>(bh_after)
+            assert rt_world_meta_block_acks(b4.world_meta) == (0u32, 0u32)
+            assert b4.sim.block_acks_sent == 0u32 && b4.sim.block_acks_confirmed == 0u32
+            rt_slot_put<HostBridge>(bh_after, move b4)
+        }
     }
 }

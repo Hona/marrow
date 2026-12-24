@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -23,7 +24,7 @@ public final class WorldMetaCodec {
     /** Common {@code MWM1} header size ({@code magic: u32, op: u32}). */
     public static final int MWM1_HEADER_BYTES = 8;
 
-    /** {@code MWM1} opcode: clear all mirrored {@code WorldInfo} entries and signs ({@code 8 B}). */
+    /** {@code MWM1} opcode: clear all mirrored {@code WorldInfo} entries, signs, and block acks ({@code 8 B}). */
     public static final int OP_CLEAR_ALL = 0;
     /** {@code MWM1} opcode: insert or replace one dimension's {@code WorldInfo} ({@code 48 B}). */
     public static final int OP_WORLD_INFO_SET = 1;
@@ -37,6 +38,8 @@ public final class WorldMetaCodec {
     public static final int OP_SIGN_CLEAR_CHUNK = 5;
     /** {@code MWM1} opcode: remove all mirrored signs while keeping {@code WorldInfo} ({@code 8 B}). */
     public static final int OP_SIGN_CLEAR_ALL = 6;
+    /** {@code MWM1} opcode: replace the client's {@code (sent, confirmed)} block-action ack pair ({@code 16 B}). */
+    public static final int OP_BLOCK_ACKS_SET = 7;
 
     /** Fixed wire size of one {@code WorldInfo} payload ({@code 36 B}). */
     public static final int WORLD_INFO_WIRE_BYTES = 36;
@@ -50,6 +53,8 @@ public final class WorldMetaCodec {
     public static final int SIGN_REMOVE_BYTES = 24;
     /** Exact byte size of one {@link #OP_SIGN_CLEAR_CHUNK} record ({@code 8 + 12}). */
     public static final int SIGN_CLEAR_CHUNK_BYTES = 20;
+    /** Exact byte size of one {@link #OP_BLOCK_ACKS_SET} record ({@code 8 + 4 + 4}). */
+    public static final int BLOCK_ACKS_SET_BYTES = 16;
 
     /** {@code WorldInfo.difficulty}: Peaceful ({@code 0}). */
     public static final int DIFFICULTY_PEACEFUL = 0;
@@ -165,6 +170,23 @@ public final class WorldMetaCodec {
         putLe32(dst, off + 4, OP_WORLD_INFO_REMOVE);
         putLe32(dst, off + 8, dim);
         return WORLD_INFO_REMOVE_BYTES;
+    }
+
+    /**
+     * Encodes a 16-byte {@link #OP_BLOCK_ACKS_SET} record ({@code sent: u32, confirmed: u32}) into
+     * {@code dst} at {@code off}. Negative sequence numbers are clamped to {@code 0} to match
+     * vanilla's non-negative block-prediction sequence contract. Returns {@code 0} when {@code dst}
+     * is {@code null}, {@code off < 0}, or fewer than {@link #BLOCK_ACKS_SET_BYTES} bytes remain.
+     */
+    public static int encodeBlockAcksSet(byte[] dst, int off, int sent, int confirmed) {
+        if (dst == null || off < 0 || dst.length - off < BLOCK_ACKS_SET_BYTES) {
+            return 0;
+        }
+        putLe32(dst, off, MWM1_MAGIC);
+        putLe32(dst, off + 4, OP_BLOCK_ACKS_SET);
+        putLe32(dst, off + 8, Math.max(0, sent));
+        putLe32(dst, off + 12, Math.max(0, confirmed));
+        return BLOCK_ACKS_SET_BYTES;
     }
 
     /**
@@ -671,6 +693,182 @@ public final class WorldMetaCodec {
             needsFullScan = false;
             overflowed = false;
             clearTrackedSignsLocked();
+        }
+    }
+
+    /**
+     * Thread-safe, zero-idle-allocation tracker for the active client level's
+     * {@code (sent, confirmed)} block-action prediction sequence numbers.
+     *
+     * <p>Holds the active level and prediction handler via {@link WeakReference} so unloaded
+     * {@code ClientLevel} instances are never retained. Resets {@code (sent, confirmed)} to
+     * {@code (0, 0)} whenever the level identity changes or becomes {@code null}, clamps negative
+     * values to {@code 0}, and clamps {@code confirmed} to {@code <= sent} so a stale ack from a
+     * previous dimension cannot mark future actions in a new level as confirmed.
+     */
+    public static final class BlockAckTracker {
+        private WeakReference<Object> levelRef;
+        private WeakReference<Object> handlerRef;
+        private int sent;
+        private int confirmed;
+        private int publishedSent;
+        private int publishedConfirmed;
+
+        /** Creates an empty tracker at {@code (0, 0)} with nothing pending to publish. */
+        public BlockAckTracker() {}
+
+        private Object currentLevelLocked() {
+            return levelRef != null ? levelRef.get() : null;
+        }
+
+        private Object currentHandlerLocked() {
+            return handlerRef != null ? handlerRef.get() : null;
+        }
+
+        private boolean observeLevelLocked(Object level) {
+            if (level == null) {
+                boolean changed = levelRef != null || handlerRef != null || sent != 0 || confirmed != 0;
+                levelRef = null;
+                handlerRef = null;
+                sent = 0;
+                confirmed = 0;
+                return changed;
+            }
+            if (currentLevelLocked() == level) {
+                return false;
+            }
+            levelRef = new WeakReference<>(level);
+            handlerRef = null;
+            sent = 0;
+            confirmed = 0;
+            return true;
+        }
+
+        /**
+         * Binds the tracker to {@code level}, resetting {@code (sent, confirmed)} to {@code (0, 0)}
+         * when the level identity changes or becomes {@code null}. Returns {@code true} if changed.
+         */
+        public synchronized boolean observeLevel(Object level) {
+            return observeLevelLocked(level);
+        }
+
+        /** Weakly associates {@code handler} with {@code level}, resetting if {@code level} changed. */
+        public synchronized void bindHandler(Object level, Object handler) {
+            if (level == null || handler == null) {
+                return;
+            }
+            observeLevelLocked(level);
+            if (currentHandlerLocked() != handler) {
+                handlerRef = new WeakReference<>(handler);
+            }
+        }
+
+        /** Returns the weakly bound handler for {@code level}, or {@code null} if absent or mismatched. */
+        public synchronized Object handlerFor(Object level) {
+            if (level == null || currentLevelLocked() != level) {
+                return null;
+            }
+            return currentHandlerLocked();
+        }
+
+        /** Advances {@code sent} for {@code level} (clamping negative values to {@code 0}). */
+        public synchronized void updateSent(Object level, int currentSent) {
+            observeLevelLocked(level);
+            if (level == null) {
+                return;
+            }
+            int s = Math.max(0, currentSent);
+            if (s > sent) {
+                sent = s;
+            }
+        }
+
+        /**
+         * Records a server confirmation for {@code level} after prediction cleanup has finished.
+         * Advances {@code sent} to at least {@code max(0, currentSent)} and advances
+         * {@code confirmed} monotonically, clamped to {@code [0, sent]}.
+         */
+        public synchronized void recordAck(Object level, Object handler, int currentSent, int ackSequence) {
+            if (level == null) {
+                return;
+            }
+            observeLevelLocked(level);
+            if (handler != null && currentHandlerLocked() != handler) {
+                handlerRef = new WeakReference<>(handler);
+            }
+            int s = Math.max(0, currentSent);
+            if (s > sent) {
+                sent = s;
+            }
+            int ack = Math.min(Math.max(0, ackSequence), sent);
+            if (ack > confirmed) {
+                confirmed = ack;
+            }
+        }
+
+        /** Returns the latest observed {@code sent} sequence for the active level. */
+        public synchronized int sent() {
+            return sent;
+        }
+
+        /** Returns the highest confirmed sequence for the active level. */
+        public synchronized int confirmed() {
+            return confirmed;
+        }
+
+        /** Returns the last published {@code sent} sequence. */
+        public synchronized int publishedSent() {
+            return publishedSent;
+        }
+
+        /** Returns the last published {@code confirmed} sequence. */
+        public synchronized int publishedConfirmed() {
+            return publishedConfirmed;
+        }
+
+        /** Returns {@code (sent, confirmed)} packed as {@code ((long) sent << 32) | (confirmed & 0xFFFFFFFFL)}. */
+        public synchronized long snapshot() {
+            return (((long) sent) << 32) | (confirmed & 0xFFFF_FFFFL);
+        }
+
+        /** Returns {@code true} when {@code (sent, confirmed)} differs from the last published pair. */
+        public synchronized boolean needsPublish() {
+            return sent != publishedSent || confirmed != publishedConfirmed;
+        }
+
+        /** Returns {@code true} when the last published pair is not {@code (0, 0)}. */
+        public synchronized boolean hasPublishedNonZero() {
+            return publishedSent != 0 || publishedConfirmed != 0;
+        }
+
+        /** Records that {@code (s, c)} was accepted into the {@code MWM1} ring. */
+        public synchronized void markPublished(int s, int c) {
+            publishedSent = Math.max(0, s);
+            publishedConfirmed = Math.max(0, c);
+        }
+
+        /**
+         * Resets the last published pair to {@code (0, 0)} after native {@code MWM1} state was
+         * cleared, so a non-zero active pair is republished on the next sync.
+         */
+        public synchronized void markUnpublished() {
+            publishedSent = 0;
+            publishedConfirmed = 0;
+        }
+
+        /** Clears weak references and resets {@code (sent, confirmed)} to {@code (0, 0)}, keeping published state. */
+        public synchronized void reset() {
+            levelRef = null;
+            handlerRef = null;
+            sent = 0;
+            confirmed = 0;
+        }
+
+        /** Clears weak references, active counters, and published counters to {@code (0, 0)}. */
+        public synchronized void resetAll() {
+            reset();
+            publishedSent = 0;
+            publishedConfirmed = 0;
         }
     }
 }

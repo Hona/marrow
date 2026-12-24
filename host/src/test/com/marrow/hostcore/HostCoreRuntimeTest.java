@@ -74,6 +74,7 @@ public final class HostCoreRuntimeTest {
             testIssue286ClientRecipesCodecAndRegion(tmp);
             testIssue306RegistryIdsCodecAndRegions(tmp);
             testIssue314WorldMetaAndServerAddress(tmp);
+            testIssue351BlockAcksCodecTrackerAndGating(tmp);
             testIssue336ClientCommandHookAndIsolation(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
@@ -5737,6 +5738,169 @@ public final class HostCoreRuntimeTest {
                     rt.onDisconnect();
                     checkEq(8, ring.tryPop(pop), "i314: onDisconnect pushes 8 B clear");
                     checkEq(WorldMetaCodec.OP_CLEAR_ALL, Xxh64.le32(pop, 4), "i314: OP_CLEAR_ALL on disconnect");
+                }
+            } finally {
+                rt.shutdown();
+            }
+        }
+    }
+
+    private static void testIssue351BlockAcksCodecTrackerAndGating(Path tmp) throws Exception {
+        // 1. WorldMetaCodec OP_BLOCK_ACKS_SET (16 B) encoding and bounds.
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i351: ABI_SCHEMA_HASH preserved");
+        checkEq(7, WorldMetaCodec.OP_BLOCK_ACKS_SET, "i351: OP_BLOCK_ACKS_SET == 7");
+        checkEq(16, WorldMetaCodec.BLOCK_ACKS_SET_BYTES, "i351: BLOCK_ACKS_SET_BYTES == 16");
+        checkEq(4136, WorldMetaCodec.MAX_RECORD_BYTES, "i351: MAX_RECORD_BYTES unchanged");
+        byte[] buf = new byte[32];
+        checkEq(0, WorldMetaCodec.encodeBlockAcksSet(null, 0, 1, 1), "i351: null dst rejected");
+        checkEq(0, WorldMetaCodec.encodeBlockAcksSet(buf, -1, 1, 1), "i351: neg off rejected");
+        checkEq(0, WorldMetaCodec.encodeBlockAcksSet(new byte[15], 0, 1, 1), "i351: short dst rejected");
+        checkEq(0, WorldMetaCodec.encodeBlockAcksSet(buf, 17, 1, 1), "i351: short tail rejected");
+        checkEq(16, WorldMetaCodec.encodeBlockAcksSet(buf, 4, 42, 39), "i351: encode 16 B at off 4");
+        checkEq(WorldMetaCodec.MWM1_MAGIC, Xxh64.le32(buf, 4), "i351: MWM1 magic");
+        checkEq(WorldMetaCodec.OP_BLOCK_ACKS_SET, Xxh64.le32(buf, 8), "i351: OP_BLOCK_ACKS_SET");
+        checkEq(42, Xxh64.le32(buf, 12), "i351: sent LE");
+        checkEq(39, Xxh64.le32(buf, 16), "i351: confirmed LE");
+        checkEq(16, WorldMetaCodec.encodeBlockAcksSet(buf, 0, -5, Integer.MIN_VALUE), "i351: neg clamped");
+        checkEq(0, Xxh64.le32(buf, 8), "i351: neg sent -> 0");
+        checkEq(0, Xxh64.le32(buf, 12), "i351: neg confirmed -> 0");
+
+        // 2. BlockAckTracker lifecycle, clamping, idle dedup, and weak-reference retention.
+        WorldMetaCodec.BlockAckTracker tr = new WorldMetaCodec.BlockAckTracker();
+        checkEq(0, tr.sent(), "i351: init sent 0");
+        checkEq(0, tr.confirmed(), "i351: init confirmed 0");
+        check(!tr.needsPublish() && !tr.hasPublishedNonZero(), "i351: init idle");
+        Object lvl1 = new Object();
+        Object h1 = new Object();
+        check(tr.observeLevel(lvl1), "i351: first level observed");
+        check(!tr.observeLevel(lvl1), "i351: same level idempotent");
+        check(!tr.needsPublish(), "i351: still idle at (0, 0)");
+        tr.bindHandler(lvl1, h1);
+        check(tr.handlerFor(lvl1) == h1, "i351: handler bound to lvl1");
+        tr.updateSent(lvl1, -3);
+        checkEq(0, tr.sent(), "i351: negative sent ignored");
+        tr.updateSent(lvl1, 5);
+        check(tr.needsPublish() && tr.sent() == 5 && tr.confirmed() == 0, "i351: sent 5 pending");
+        tr.recordAck(lvl1, h1, 5, 3);
+        tr.recordAck(lvl1, h1, 5, 2); // out-of-order lower ack ignored
+        tr.recordAck(lvl1, h1, 5, -1); // negative ack ignored
+        checkEq((5L << 32) | 3L, tr.snapshot(), "i351: snapshot (5, 3)");
+        tr.markPublished(5, 3);
+        check(!tr.needsPublish() && tr.hasPublishedNonZero(), "i351: idle after publish");
+        tr.updateSent(lvl1, 5);
+        check(!tr.needsPublish(), "i351: no churn when unchanged");
+
+        // Dimension change / new ClientLevel resets to (0, 0) and marks publish needed.
+        Object lvl2 = new Object();
+        Object h2 = new Object();
+        check(tr.observeLevel(lvl2), "i351: new level changes identity");
+        check(tr.handlerFor(lvl1) == null && tr.handlerFor(lvl2) == null, "i351: old handler dropped");
+        checkEq(0L, tr.snapshot(), "i351: reset to (0, 0) on new level");
+        check(tr.needsPublish(), "i351: (0, 0) reset needs publish after (5, 3)");
+        tr.markPublished(0, 0);
+        check(!tr.needsPublish() && !tr.hasPublishedNonZero(), "i351: idle after (0, 0) publish");
+
+        // Stale ack from previous dimension is clamped to current level's sent.
+        tr.recordAck(lvl2, h2, 0, 50);
+        checkEq(0L, tr.snapshot(), "i351: stale ack at sent=0 clamped to 0");
+        tr.recordAck(lvl2, h2, 1, 50);
+        checkEq((1L << 32) | 1L, tr.snapshot(), "i351: stale/merged ack at sent=1 clamped to 1");
+        tr.updateSent(lvl2, 2);
+        checkEq((2L << 32) | 1L, tr.snapshot(), "i351: next action 2 stays unconfirmed");
+        tr.markPublished(2, 1);
+        tr.markUnpublished();
+        check(tr.needsPublish() && !tr.hasPublishedNonZero(), "i351: markUnpublished triggers republish");
+        tr.markPublished(2, 1);
+        check(tr.observeLevel(null), "i351: null level resets");
+        checkEq(0L, tr.snapshot(), "i351: null level -> (0, 0)");
+        check(tr.needsPublish(), "i351: null level needs (0, 0) publish");
+        tr.resetAll();
+        check(!tr.needsPublish() && !tr.hasPublishedNonZero(), "i351: resetAll clears published");
+
+        // WeakReference does not strongly retain an abandoned level/handler.
+        Object ephemeralLevel = new Object();
+        Object ephemeralHandler = new Object();
+        java.lang.ref.WeakReference<Object> weakLvl = new java.lang.ref.WeakReference<>(ephemeralLevel);
+        java.lang.ref.WeakReference<Object> weakHdl = new java.lang.ref.WeakReference<>(ephemeralHandler);
+        tr.bindHandler(ephemeralLevel, ephemeralHandler);
+        ephemeralLevel = null;
+        ephemeralHandler = null;
+        for (int i = 0; i < 10 && (weakLvl.get() != null || weakHdl.get() != null); i++) {
+            System.gc();
+            Thread.sleep(10L);
+        }
+        check(weakLvl.get() == null && weakHdl.get() == null, "i351: level and handler weakly held");
+
+        // 3. HostCoreRuntime gating: CAP_WORLD_READ-only on client, zero HUD leak, blocked on dedicated server.
+        byte[] addrRec = new byte[64];
+        int addrLen = HudBridgeCodec.encodeServerAddress(addrRec, 0, "mc.example.com");
+        byte[] wiRec = new byte[WorldMetaCodec.WORLD_INFO_SET_BYTES];
+        WorldMetaCodec.encodeWorldInfoSet(wiRec, 0, 0, 10L, 20L, 0.0f, 0.0f, 1, false, -64, 384);
+        for (boolean dedicated : new boolean[] { false, true }) {
+            MockBackend b = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(
+                b, tmp.resolve(dedicated ? "i351-srv" : "i351-cli"), HostAbi.MC_26_4_1, true, false, dedicated
+            );
+            try {
+                rt.init(1L);
+                check(!rt.isBlockAckMirrorActive(), "i351: inactive without CAP_WORLD_READ");
+                check(!rt.publishBlockAcks(1, 0), "i351: publish blocked without CAP_WORLD_READ");
+                checkEq(0L, rt.worldMetaRingAddress(), "i351: worldMeta ring unallocated when inactive");
+                checkEq(0L, rt.hudMirrorRingAddress(), "i351: hudMirror ring unallocated when inactive");
+                check(rt.clearBlockAcksMirror() == !dedicated, "i351: clear no-op when unallocated on client");
+                checkEq(0L, rt.worldMetaRingAddress(), "i351: clear does not allocate ring");
+
+                // Grant CAP_WORLD_READ ONLY (no CAP_HUD).
+                rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+                rt.syncHooksMask();
+                check(!rt.isHudMirrorActive(), "i351: HUD mirror stays off for .WorldRead-only");
+                check(!rt.publishHudMirrorRecord(addrRec, 0, addrLen), "i351: HUD record blocked without CAP_HUD");
+                checkEq(0L, rt.hudMirrorRingAddress(), "i351: no HUD ring allocated for .WorldRead-only");
+                if (dedicated) {
+                    check(!rt.isBlockAckMirrorActive(), "i351: inactive on dedicated server");
+                    check(!rt.publishBlockAcks(7, 4), "i351: blocked on dedicated server");
+                    check(!rt.clearBlockAcksMirror(), "i351: clear blocked on dedicated server");
+                    checkEq(0L, rt.worldMetaRingAddress(), "i351: no ring allocated on dedicated server");
+                } else {
+                    check(rt.isBlockAckMirrorActive(), "i351: active on client with CAP_WORLD_READ");
+                    check(rt.publishBlockAcks(7, 4), "i351: publish (7, 4)");
+                    checkEq(0L, rt.hudMirrorRingAddress(), "i351: HUD ring still unallocated after publish");
+                    DualSpscRing ring = DualSpscRing.attach(rt.worldMetaRing());
+                    byte[] pop = new byte[64];
+                    checkEq(16, ring.tryPop(pop), "i351: popped 16 B record");
+                    checkEq(WorldMetaCodec.MWM1_MAGIC, Xxh64.le32(pop, 0), "i351: ring magic");
+                    checkEq(WorldMetaCodec.OP_BLOCK_ACKS_SET, Xxh64.le32(pop, 4), "i351: ring op");
+                    checkEq(7, Xxh64.le32(pop, 8), "i351: ring sent");
+                    checkEq(4, Xxh64.le32(pop, 12), "i351: ring confirmed");
+
+                    // clearBlockAcksMirror keeps unread WorldInfo intact and works even after CAP_WORLD_READ drops.
+                    check(rt.publishWorldMetaRecord(wiRec, 0, wiRec.length), "i351: push WorldInfo");
+                    rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, 0);
+                    rt.syncHooksMask();
+                    check(!rt.publishBlockAcks(8, 8), "i351: publish blocked after cap drop");
+                    check(rt.clearBlockAcksMirror(), "i351: clearBlockAcksMirror works after cap drop");
+                    checkEq(WorldMetaCodec.WORLD_INFO_SET_BYTES, ring.tryPop(pop), "i351: WorldInfo preserved");
+                    checkEq(16, ring.tryPop(pop), "i351: clear (0, 0) popped");
+                    checkEq(WorldMetaCodec.OP_BLOCK_ACKS_SET, Xxh64.le32(pop, 4), "i351: clear op");
+                    checkEq(0, Xxh64.le32(pop, 8), "i351: clear sent 0");
+                    checkEq(0, Xxh64.le32(pop, 12), "i351: clear confirmed 0");
+
+                    // Sign bursts cannot starve OP_BLOCK_ACKS_SET (16 KiB headroom).
+                    rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+                    rt.syncHooksMask();
+                    byte[] sbuf = new byte[WorldMetaCodec.MAX_RECORD_BYTES];
+                    String full512 = "y".repeat(512);
+                    String[] big8 = new String[] { full512, full512, full512, full512, full512, full512, full512, full512 };
+                    int bigLen = WorldMetaCodec.encodeSignSet(sbuf, 0, 0, 1, 2, 3, big8);
+                    while (rt.tryPublishWorldMetaSignRecord(sbuf, 0, bigLen)) {
+                        // fill until reserve stops sign pushes
+                    }
+                    check(rt.publishBlockAcks(9, 9), "i351: block acks fit inside reserved headroom");
+
+                    // Disconnect clears ring and pushes OP_CLEAR_ALL.
+                    rt.onDisconnect();
+                    checkEq(8, ring.tryPop(pop), "i351: onDisconnect pushes 8 B clear");
+                    checkEq(WorldMetaCodec.OP_CLEAR_ALL, Xxh64.le32(pop, 4), "i351: OP_CLEAR_ALL");
                 }
             } finally {
                 rt.shutdown();

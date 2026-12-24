@@ -4790,3 +4790,72 @@ test "issue_344_bmod_screen_text_wire_and_zero_alloc" {
     assert std.sync.Shared.with_mutex<St344MockState, u32>(ms, |mut st: St344MockState| -> u32 { st.calls }) == 8u32
     assert std.sync.Shared.with_mutex<St344MockState, u32>(ms, |mut st: St344MockState| -> u32 { st.denied }) == 7u32
 }
+
+priv struct Ba351MockState {
+    priv calls: u32
+    priv denied: u32
+    priv mode: u32
+}
+
+priv layer Ba351MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Ba351MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        if code == abi_vtable.SVC_ERR_DENIED {
+            std.sync.Shared.with_mutex<Ba351MockState, ()>(ms, |mut st: Ba351MockState| {
+                st.denied += 1u32
+            })
+        }
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_WORLD_READ
+        assert op == OP_WR_BLOCK_ACKS
+        assert in_bytes.len() == 0u64 && out_buf.len() == BLOCK_ACKS_WIRE_BYTES
+        let mode: u32 = std.sync.Shared.with_mutex<Ba351MockState, u32>(ms, |mut st: Ba351MockState| -> u32 {
+            st.calls += 1u32
+            st.mode
+        })
+        if mode == 1u32 {
+            return 7i32
+        }
+        if mode == 2u32 {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        assert encode_block_acks(mut out_buf, 19u32, 14u32)
+        8i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ba351_zero_alloc_probe(ctx: VtableCallCtx) -> bool needs { VtableInvoker } {
+    provide { WorldRead = BmodWorldReadLayer(ctx) } {
+        let (sent, confirmed): (u32, u32) = WorldRead.block_acks()
+        sent == 19u32 && confirmed == 14u32
+    }
+}
+
+test "issue_351_bmod_block_acks_wire_and_zero_alloc" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms: std.sync.Shared<std.sync.Mutex<Ba351MockState>> = std.sync.Shared.new_mutex<Ba351MockState>(
+        Ba351MockState { calls: 0u32, denied: 0u32, mode: 0u32 }
+    )
+    defer std.sync.Shared.release_mutex<Ba351MockState>(move ms)
+    provide { VtableInvoker = Ba351MockInvoker(ms) } {
+        assert ba351_zero_alloc_probe(ctx)
+        provide { WorldRead = BmodWorldReadLayer(ctx) } {
+            // Truncated reply (7 B) returns (0, 0).
+            std.sync.Shared.with_mutex<Ba351MockState, ()>(ms, |mut st: Ba351MockState| { st.mode = 1u32 })
+            assert WorldRead.block_acks() == (0u32, 0u32)
+            // Host-side SVC_ERR_DENIED (for example on a .Server hook) returns (0, 0) and reports error.
+            std.sync.Shared.with_mutex<Ba351MockState, ()>(ms, |mut st: Ba351MockState| { st.mode = 2u32 })
+            assert WorldRead.block_acks() == (0u32, 0u32)
+        }
+        let before: u32 = std.sync.Shared.with_mutex<Ba351MockState, u32>(ms, |mut st: Ba351MockState| -> u32 { st.calls })
+        assert before == 3u32
+        provide { WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert WorldRead.block_acks() == (0u32, 0u32)
+        }
+        let after: u32 = std.sync.Shared.with_mutex<Ba351MockState, u32>(ms, |mut st: Ba351MockState| -> u32 { st.calls })
+        assert before == after
+    }
+    assert std.sync.Shared.with_mutex<Ba351MockState, u32>(ms, |mut st: Ba351MockState| -> u32 { st.denied }) == 2u32
+}

@@ -4383,6 +4383,27 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_raycast_shapes(b_sl[0u64], dim, origin, dir, max_dist, flags)
     }
+    fn block_acks() -> (u32, u32) {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_acks(mut b_sl[0u64])
+    }
+}
+
+priv fn rtw_block_acks(mut b: HostBridge) -> (u32, u32) needs { sys.SysC } {
+    if b.is_server_hook || svc_recipes_is_dedicated_server(b) {
+        return (0u32, 0u32)
+    }
+    if b.world_meta_ring_addr != 0u64 {
+        let _drained: u32 = rt_drain_world_meta_if_bound(mut b)
+    } else {
+        let _synced: u32 = rt_sync_world_meta_from_bridge(mut b)
+    }
+    if rt_bridge_uses_live_world(b) || b.world_meta_ring_addr != 0u64 || b.world_meta.touched {
+        return rt_world_meta_block_acks(b.world_meta)
+    }
+    marrow.sim_block_acks_locked(b.sim)
 }
 
 priv fn rtw_world_info(mut b: HostBridge, dim: i32) -> Option<marrow.WorldInfo> needs { sys.SysC } {
