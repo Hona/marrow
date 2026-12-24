@@ -32,6 +32,7 @@ public final class Mc264Hooks {
     public static final String ENTITY_MOVES = "com/marrow/mc264/EntityMoves";
     public static final String BULK_NET = "com/marrow/mc264/Mc264BulkNet";
     public static final String WORLD_QUERY = "com/marrow/mc264/Mc264WorldQuery";
+    public static final String WORLDGEN_ADDITIONS = "com/marrow/mc264/Mc264WorldgenAdditions";
 
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
@@ -86,6 +87,19 @@ public final class Mc264Hooks {
     public static final String CLS_SERVER_ENTITY_CALLBACKS =
         "net/minecraft/server/level/ServerLevel$EntityCallbacks";
     public static final String CLS_ORE_FEATURE = "net/minecraft/world/level/levelgen/feature/OreFeature";
+    public static final String CLS_STRUCTURE_TEMPLATE_POOL =
+        "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool";
+    public static final String CLS_STRUCTURE_PROCESSOR_LIST =
+        "net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorList";
+    public static final String CLS_JIGSAW_PLACER =
+        "net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement$Placer";
+    public static final String DESC_JIGSAW_TRY_PLACING =
+        "(Lnet/minecraft/world/level/levelgen/structure/PoolElementStructurePiece;"
+            + "Lorg/apache/commons/lang3/mutable/MutableObject;IZ"
+            + "Lnet/minecraft/world/level/LevelHeightAccessor;"
+            + "Lnet/minecraft/world/level/levelgen/RandomState;"
+            + "Lnet/minecraft/world/level/levelgen/structure/pools/alias/PoolAliasLookup;"
+            + "Lnet/minecraft/world/level/levelgen/structure/templatesystem/LiquidSettings;)V";
     public static final String CLS_ENTITY_TYPE = "net/minecraft/world/entity/EntityType";
     public static final String CLS_ENTITY_STORAGE = "net/minecraft/world/level/chunk/storage/EntityStorage";
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
@@ -374,6 +388,36 @@ public final class Mc264Hooks {
                 ENTITY_MOVES, "onOrePlace",
                 "(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;)V",
                 Arg.aload(1), Arg.aload(4))
+        )),
+        // Additive marrow_worldgen jigsaw pool & processor list views and per-structure piece caps.
+        Map.entry(CLS_STRUCTURE_TEMPLATE_POOL, List.of(
+            Hook.tailFilterReturn(
+                "getTemplates",
+                "()Ljava/util/List;",
+                WORLDGEN_ADDITIONS, "filterRawTemplates",
+                "(Ljava/util/List;Lnet/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool;)Ljava/util/List;",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_STRUCTURE_PROCESSOR_LIST, List.of(
+            Hook.tailFilterReturn(
+                "list",
+                "()Ljava/util/List;",
+                WORLDGEN_ADDITIONS, "filterProcessorList",
+                "(Ljava/util/List;Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorList;)Ljava/util/List;",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_JIGSAW_PLACER, List.of(
+            Hook.redirectInvoke(
+                "tryPlacingChildren",
+                DESC_JIGSAW_TRY_PLACING,
+                InvokeMatch.all(
+                    CLS_STRUCTURE_TEMPLATE_POOL,
+                    "getShuffledTemplates",
+                    "(Lnet/minecraft/util/RandomSource;)Ljava/util/List;"),
+                WORLDGEN_ADDITIONS, "getShuffledTemplates",
+                "(Lnet/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool;"
+                    + "Lnet/minecraft/util/RandomSource;Ljava/util/List;)Ljava/util/List;",
+                Arg.field(CLS_JIGSAW_PLACER, "pieces", "Ljava/util/List;"))
         )),
         Map.entry(CLS_SERVER_ENTITY_CALLBACKS, List.of(
             Hook.head("onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V",

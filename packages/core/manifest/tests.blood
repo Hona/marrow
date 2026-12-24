@@ -2380,6 +2380,17 @@ test "archive strict allowlists and ratio and overlap checks" {
         "assets/mekanism/models/block/pipe.obj",
         "evil.obj",
     ) == 15u64
+    assert zero_alloc_allowlist_probe(
+        "src/lib.blood",
+        "data/farmersdelight/structure/house.nbt",
+        "data/farmersdelight/structure/village/houses/plains_compost_pile.nbt",
+        "evil.nbt",
+    ) == 15u64
+    assert !is_allowed_asset_entry_path("data/structure/house.nbt")
+    assert !is_allowed_asset_entry_path("data//structure/house.nbt")
+    assert !is_allowed_asset_entry_path("data/farmersdelight/other/house.nbt")
+    assert !is_allowed_asset_entry_path("assets/farmersdelight/structure/house.nbt")
+    assert is_allowed_asset_entry_path("data/farmersdelight/marrow_worldgen/pool_additions.json")
 
     let good_man: str = "Mod { id: \"ok\", version: \"1.0.0\" }\n"
 

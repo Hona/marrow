@@ -5342,12 +5342,12 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 32, "expected 32 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 65,
-            "expected 65 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 66,
-            "expected 66 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 67, "expected 67 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 35, "expected 35 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 68,
+            "expected 68 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 69,
+            "expected 69 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 70, "expected 70 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, false),
             "client targets AbstractContainerScreen");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, true),
@@ -5360,7 +5360,10 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE,
             Mc264Hooks.CLS_ENTITY_STORAGE,
             Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS,
-            Mc264Hooks.CLS_ORE_FEATURE
+            Mc264Hooks.CLS_ORE_FEATURE,
+            Mc264Hooks.CLS_STRUCTURE_TEMPLATE_POOL,
+            Mc264Hooks.CLS_STRUCTURE_PROCESSOR_LIST,
+            Mc264Hooks.CLS_JIGSAW_PLACER
         )) {
             check(Mc264Hooks.isTargetClass(cls, true), "server targets " + cls);
             check(Mc264Hooks.isTargetClass(cls, false), "client targets " + cls);
@@ -5935,6 +5938,19 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z")
                                 .contains(Mc264Hooks.ENTITY_MOVES + ".onOrePlace"),
                             "patched 26.4.1 OreFeature.place calls EntityMoves");
+                    } else if (Mc264Hooks.CLS_STRUCTURE_TEMPLATE_POOL.equals(internal)) {
+                        check(methodInvokes(patched, "getTemplates", "()Ljava/util/List;")
+                                .contains(Mc264Hooks.WORLDGEN_ADDITIONS + ".filterRawTemplates"),
+                            "patched 26.4.1 StructureTemplatePool.getTemplates calls filterRawTemplates");
+                    } else if (Mc264Hooks.CLS_STRUCTURE_PROCESSOR_LIST.equals(internal)) {
+                        check(methodInvokes(patched, "list", "()Ljava/util/List;")
+                                .contains(Mc264Hooks.WORLDGEN_ADDITIONS + ".filterProcessorList"),
+                            "patched 26.4.1 StructureProcessorList.list calls filterProcessorList");
+                    } else if (Mc264Hooks.CLS_JIGSAW_PLACER.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "tryPlacingChildren", Mc264Hooks.DESC_JIGSAW_TRY_PLACING);
+                        check(inv.contains(Mc264Hooks.WORLDGEN_ADDITIONS + ".getShuffledTemplates")
+                                && !inv.contains(Mc264Hooks.CLS_STRUCTURE_TEMPLATE_POOL + ".getShuffledTemplates"),
+                            "patched 26.4.1 JigsawPlacement$Placer.tryPlacingChildren redirects getShuffledTemplates");
                     } else if (Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "saveParentVehicle",
                             "(Lnet/minecraft/world/level/storage/ValueOutput;)V");
