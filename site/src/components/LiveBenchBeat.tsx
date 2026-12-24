@@ -1,55 +1,63 @@
 import { useId, useRef, useState, type KeyboardEvent } from "react";
 import {
-  M4_SHADED_BENCH,
+  formatPctDelta,
+  MC264_SHADER_RES_ORDER,
+  MC264_SHADER_SUITES,
+  RECEIPTS_REPO_URL,
   UNSHADED_MACHINE_SUITES,
   type BenchMachineId,
+  type ShaderArmMetrics,
+  type ShaderBenchResId,
+  type ShaderZipPackId,
 } from "../data/benchmarks";
+import { mediaSrcSet, mediaThumb } from "../data/catalogSeed";
 import { SplitCompare, type SplitMedia } from "./SplitCompare";
 
 type BenchTab = "unshaded" | "shaders";
-type ShaderPackId = "bsl" | "makeup";
+type ShaderView = "zip" | "native";
+type NativeCompareMode = "vanilla" | "compu";
 
 const BENCH_TABS: readonly { id: BenchTab; label: string }[] = [
   { id: "unshaded", label: "Unshaded" },
   { id: "shaders", label: "Shaders" },
 ];
 
-const SHADER_PACK_TABS: readonly { id: ShaderPackId; label: string; note: string }[] = [
-  { id: "bsl", label: "BSL v10.1.1", note: "Volumetric clouds · MAE 0.0266 vs Iris" },
-  { id: "makeup", label: "MakeUp 9.6b", note: "Shadows and clouds · MAE 0.0526 vs Iris" },
+const SHADER_VIEWS: readonly { id: ShaderView; label: string }[] = [
+  { id: "zip", label: "Same-pack .zip" },
+  { id: "native", label: "Native HDR" },
 ];
 
-const SHADED_MAX_FPS = Math.max(...M4_SHADED_BENCH.map((p) => Math.max(p.irisFps, p.marrowFps)));
+const STAGE_SIZES = "(min-width: 1120px) 1056px, calc(100vw - 48px)";
 
-const VANILLA_PANE: SplitMedia = {
-  src: "/media/bench-vanilla.webp",
-  alt: "Unmodified vanilla Minecraft 1.21.1 forest and ocean benchmark scene (blood_bench, RD 12)",
-};
+function pane(src: string, alt: string): SplitMedia {
+  return { src: mediaThumb(src), srcSet: mediaSrcSet(src), sizes: STAGE_SIZES, alt };
+}
 
-const MARROW_MDI_PANE: SplitMedia = {
-  src: "/media/bench-marrow-mdi.webp",
-  alt: "Standalone Marrow with Vessel MDI on unmodified vanilla Minecraft 1.21.1 (blood_bench, RD 12, 47 draws/frame)",
-};
+const LEGACY_VANILLA_PANE = pane(
+  "/media/bench-vanilla.webp",
+  "Archived unmodified vanilla Minecraft 1.21.1 forest and ocean benchmark scene (blood_bench, RD 12)"
+);
 
-const BSL_IRIS_PANE: SplitMedia = {
-  src: "/media/shader-bsl-iris.webp",
-  alt: "BSL v10.1.1 volumetric clouds and shadows running on Iris and Sodium in Minecraft 1.21.1",
-};
+const LEGACY_MARROW_MDI_PANE = pane(
+  "/media/bench-marrow-mdi.webp",
+  "Archived standalone Marrow with Vessel MDI on unmodified vanilla Minecraft 1.21.1 (blood_bench, RD 12)"
+);
 
-const BSL_MARROW_PANE: SplitMedia = {
-  src: "/media/shader-bsl-marrow.webp",
-  alt: "BSL v10.1.1 volumetric clouds and shadows running on standalone Marrow and Bloodstream in Minecraft 1.21.1",
-};
+const MC264_VANILLA_SRC = "/media/bs-v2-van-s1-day.webp";
+const MC264_VANILLA_PANE = pane(
+  MC264_VANILLA_SRC,
+  "Unmodified vanilla Minecraft 26.4.1 S1_water benchmark scene (seed 2641, RD 12, Vulkan)"
+);
 
-const MAKEUP_IRIS_PANE: SplitMedia = {
-  src: "/media/shader-makeup-iris.webp",
-  alt: "MakeUp-UltraFast 9.6b running on Iris and Sodium in Minecraft 1.21.1",
-};
+const MC264_SOLSTICE_PANE = pane(
+  "/media/bs-v2-solstice.webp",
+  "Bloodstream v2 Solstice Crimson on Minecraft 26.4.1 S1_water (seed 2641, RD 12, Vulkan)"
+);
 
-const MAKEUP_MARROW_PANE: SplitMedia = {
-  src: "/media/shader-makeup-marrow.webp",
-  alt: "MakeUp-UltraFast 9.6b running on standalone Marrow and Bloodstream in Minecraft 1.21.1",
-};
+const MC264_COMPU_IRIS_PANE = pane(
+  "/media/bs-264-compu-iris.webp",
+  "Complementary Unbound r5.10.1 on Iris 1.12.5 and Sodium 0.9.4 in Minecraft 26.4.1 S1_water (Vulkan)"
+);
 
 function formatGb(mb: number): string {
   return `${(mb / 1000).toFixed(1)} GB`;
@@ -65,19 +73,40 @@ function pctWidth(value: number, max: number): string {
   return `${Math.max(2, Math.min(100, (value / max) * 100)).toFixed(2)}%`;
 }
 
+function formatShaderMeta(m: ShaderArmMetrics, mae: number | null = null): string {
+  const parts = [
+    `P1 ${m.p1LowFps.toFixed(1)}`,
+    `${Math.round(m.vramPeakMib).toLocaleString("en-US")} MiB`,
+    `${m.fpsPerWatt.toFixed(2)} FPS/W`,
+  ];
+  if (mae !== null) parts.push(`MAE ${mae.toFixed(4)}`);
+  if (m.validTrials < m.totalTrials) parts.push(`${m.validTrials}/${m.totalTrials} trials`);
+  return parts.join(" · ");
+}
+
 export function LiveBenchBeat() {
   const uid = useId();
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [tab, setTab] = useState<BenchTab>("unshaded");
-  const [machineId, setMachineId] = useState<BenchMachineId>("blade");
-  const [shaderPack, setShaderPack] = useState<ShaderPackId>("bsl");
+  const [machineId, setMachineId] = useState<BenchMachineId>("adais");
+  const [shaderView, setShaderView] = useState<ShaderView>("zip");
+  const [shaderRes, setShaderRes] = useState<ShaderBenchResId>("1080p");
+  const [shaderPack, setShaderPack] = useState<ShaderZipPackId>("compr");
+  const [nativeCmp, setNativeCmp] = useState<NativeCompareMode>("vanilla");
 
   const isUnshaded = tab === "unshaded";
-  const isBsl = shaderPack === "bsl";
+  const isZipView = shaderView === "zip";
   const activeMachine =
     UNSHADED_MACHINE_SUITES.find((m) => m.id === machineId) ?? UNSHADED_MACHINE_SUITES[0];
   const unshadedMaxFps = Math.max(...activeMachine.rows.map((r) => r.medianFps));
-  const activeShaderPack = SHADER_PACK_TABS.find((p) => p.id === shaderPack) ?? SHADER_PACK_TABS[0];
+
+  const suite = MC264_SHADER_SUITES[shaderRes];
+  const zipMaxFps = Math.max(...suite.zipPairs.map((p) => Math.max(p.iris.avgFps, p.marrow.avgFps)));
+  const nativeMaxFps = Math.max(...suite.nativeRows.map((r) => r.avgFps));
+  const activeZip = suite.zipPairs.find((p) => p.id === shaderPack) ?? suite.zipPairs[0];
+  const solsticeRow = suite.nativeRows.find((r) => r.id === "bs-solstice-crimson");
+  const compuIrisRow = suite.nativeRows.find((r) => r.id === "iris-compu");
+  const captureNote = shaderRes === "1440p-uw" ? " · 1080p capture" : "";
 
   const onTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     let next: number | null = null;
@@ -122,8 +151,10 @@ export function LiveBenchBeat() {
         </div>
         <span className="stage-meta-quiet">
           {isUnshaded
-            ? "Higher is better · 10 s unified probe · delta vs Vanilla"
-            : "Higher is better · 3/3 cool trials · delta vs Iris"}
+            ? "Higher is better · median FPS · delta vs Vanilla"
+            : isZipView
+              ? "Higher is better · avg FPS (median of valid trials) · delta vs Iris"
+              : "Higher is better · avg FPS (median of valid trials) · bright = Bloodstream"}
         </span>
       </div>
 
@@ -135,18 +166,18 @@ export function LiveBenchBeat() {
       >
         <div className="bench-compare-bar">
           <div className="whispers" role="group" aria-label="Hardware machine">
-            {UNSHADED_MACHINE_SUITES.map((suite) => {
-              const active = activeMachine.id === suite.id;
+            {UNSHADED_MACHINE_SUITES.map((s) => {
+              const active = activeMachine.id === s.id;
               return (
                 <button
-                  key={suite.id}
+                  key={s.id}
                   type="button"
                   className="whisper"
                   aria-pressed={active}
                   data-active={active}
-                  onClick={() => setMachineId(suite.id)}
+                  onClick={() => setMachineId(s.id)}
                 >
-                  {suite.chipLabel}
+                  {s.chipLabel}
                 </button>
               );
             })}
@@ -164,6 +195,8 @@ export function LiveBenchBeat() {
                   <span className="bench-row-label">{row.label}</span>
                   <span className="bench-row-meta">
                     P1 {Math.round(row.p1LowFps).toLocaleString("en-US")}
+                    {row.avgFps !== undefined ? ` · avg ${formatFps(row.avgFps)}` : ""}
+                    {row.vramPeakMib !== undefined ? ` · ${Math.round(row.vramPeakMib)} MiB` : ""}
                     {row.rssPeakMb !== null ? ` · ${formatGb(row.rssPeakMb)}` : ""}
                     {row.deltaVsSodium ? ` · ${row.deltaVsSodium} vs Sodium` : ""}
                   </span>
@@ -183,17 +216,45 @@ export function LiveBenchBeat() {
           })}
         </div>
 
-        <SplitCompare
-          framed
-          active={isUnshaded}
-          left={VANILLA_PANE}
-          right={MARROW_MDI_PANE}
-          leftLabel={`Vanilla · ${formatFps(activeMachine.vanillaFps)} FPS`}
-          rightLabel={`Marrow + Vessel · ${formatFps(activeMachine.vesselFps)} FPS`}
-          ariaLabel={`Compare Vanilla Minecraft at ${formatFps(activeMachine.vanillaFps)} FPS and Marrow with Vessel at ${formatFps(activeMachine.vesselFps)} FPS on ${activeMachine.chipLabel}. Drag or press arrow keys.`}
-        />
+        {activeMachine.archived ? (
+          <SplitCompare
+            framed
+            active={isUnshaded}
+            left={LEGACY_VANILLA_PANE}
+            right={LEGACY_MARROW_MDI_PANE}
+            leftLabel={`Vanilla 1.21.1 · ${formatFps(activeMachine.vanillaFps)} FPS`}
+            rightLabel={`Marrow + Vessel · ${formatFps(activeMachine.vesselFps)} FPS`}
+            ariaLabel={`Compare archived Vanilla Minecraft 1.21.1 at ${formatFps(activeMachine.vanillaFps)} FPS and Marrow with Vessel at ${formatFps(activeMachine.vesselFps)} FPS on ${activeMachine.chipLabel}. Drag or press arrow keys.`}
+          />
+        ) : (
+          <div className="stage-frame">
+            <img
+              className="stage-media"
+              src={mediaThumb(MC264_VANILLA_SRC)}
+              srcSet={mediaSrcSet(MC264_VANILLA_SRC)}
+              sizes={STAGE_SIZES}
+              alt={MC264_VANILLA_PANE.alt}
+              width={1280}
+              height={720}
+              loading="lazy"
+              decoding="async"
+              draggable={false}
+            />
+          </div>
+        )}
 
-        <p className="hero-caption">{activeMachine.caption}</p>
+        <p className="hero-caption">
+          {activeMachine.caption}
+          {!activeMachine.archived && (
+            <>
+              {" "}
+              <a href={RECEIPTS_REPO_URL} target="_blank" rel="noopener noreferrer">
+                Receipt JSON
+              </a>
+              .
+            </>
+          )}
+        </p>
       </div>
 
       <div
@@ -202,110 +263,224 @@ export function LiveBenchBeat() {
         aria-labelledby={`${uid}-tab-shaders`}
         hidden={isUnshaded}
       >
-        <div className="bench-groups">
-          {M4_SHADED_BENCH.map((pair) => (
-            <div key={pair.id} className="bench-group">
-              <div className="bench-group-label">{pair.pack}</div>
-              <div className="bench-rows">
-                <div className="bench-row is-peak">
-                  <div className="bench-row-head">
-                    <span className="bench-row-label">Iris + Sodium</span>
-                    <span className="bench-row-meta">
-                      P1 {pair.irisP1.toFixed(1)} · avg {pair.irisAvgFps.toFixed(1)}
-                    </span>
-                  </div>
-                  <div className="bench-track" aria-hidden="true">
-                    <span
-                      className="bench-fill is-peak"
-                      style={{ width: pctWidth(pair.irisFps, SHADED_MAX_FPS) }}
-                    />
-                  </div>
-                  <div className="bench-row-val">
-                    <span className="bench-fps">{pair.irisFps.toFixed(1)} FPS</span>
-                    <span className="bench-delta">base</span>
-                  </div>
-                </div>
-
-                <div className="bench-row">
-                  <div className="bench-row-head">
-                    <span className="bench-row-label">Marrow + Bloodstream</span>
-                    <span className="bench-row-meta">
-                      P1 {pair.marrowP1.toFixed(1)} · avg {pair.marrowAvgFps.toFixed(1)} · MAE{" "}
-                      {pair.maeVsIris.toFixed(4)}
-                    </span>
-                  </div>
-                  <div className="bench-track" aria-hidden="true">
-                    <span
-                      className="bench-fill"
-                      style={{ width: pctWidth(pair.marrowFps, SHADED_MAX_FPS) }}
-                    />
-                  </div>
-                  <div className="bench-row-val">
-                    <span className="bench-fps">{pair.marrowFps.toFixed(1)} FPS</span>
-                    <span className="bench-delta">{pair.delta}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-
         <div className="bench-compare-bar">
-          <div className="whispers" role="group" aria-label="Shader pack comparison">
-            {SHADER_PACK_TABS.map((item) => {
-              const active = shaderPack === item.id;
+          <div className="whispers" role="group" aria-label="Shader benchmark view">
+            {SHADER_VIEWS.map((v) => {
+              const active = shaderView === v.id;
               return (
                 <button
-                  key={item.id}
+                  key={v.id}
                   type="button"
                   className="whisper"
                   aria-pressed={active}
                   data-active={active}
-                  onClick={() => setShaderPack(item.id)}
+                  onClick={() => setShaderView(v.id)}
                 >
-                  {item.label}
+                  {v.label}
                 </button>
               );
             })}
           </div>
-          <span className="stage-meta-quiet">{activeShaderPack.note}</span>
-        </div>
-
-        <div className="stage-frame">
-          <div className="media-stack">
-            <div
-              className={`media-layer ${isBsl ? "" : "is-hidden"}`}
-              aria-hidden={!isBsl || undefined}
-            >
-              <SplitCompare
-                active={!isUnshaded && isBsl}
-                left={BSL_IRIS_PANE}
-                right={BSL_MARROW_PANE}
-                leftLabel="Iris + Sodium · 117.1 FPS"
-                rightLabel="Marrow · 63.8 FPS"
-                ariaLabel="Compare BSL v10.1.1 on Iris and Sodium versus Marrow and Bloodstream. Drag or press arrow keys."
-              />
-            </div>
-            <div
-              className={`media-layer ${!isBsl ? "" : "is-hidden"}`}
-              aria-hidden={isBsl || undefined}
-            >
-              <SplitCompare
-                active={!isUnshaded && !isBsl}
-                left={MAKEUP_IRIS_PANE}
-                right={MAKEUP_MARROW_PANE}
-                leftLabel="Iris + Sodium · 160.5 FPS"
-                rightLabel="Marrow · 82.7 FPS"
-                ariaLabel="Compare MakeUp 9.6b on Iris and Sodium versus Marrow and Bloodstream. Drag or press arrow keys."
-              />
-            </div>
+          <div className="whispers is-end" role="group" aria-label="Resolution">
+            {MC264_SHADER_RES_ORDER.map((resId) => {
+              const s = MC264_SHADER_SUITES[resId];
+              const active = shaderRes === resId;
+              return (
+                <button
+                  key={resId}
+                  type="button"
+                  className="whisper"
+                  aria-pressed={active}
+                  data-active={active}
+                  onClick={() => setShaderRes(resId)}
+                >
+                  {s.label}
+                </button>
+              );
+            })}
           </div>
         </div>
 
+        {isZipView ? (
+          <>
+            <div className="bench-groups">
+              {suite.zipPairs.map((pair) => {
+                const marrowFaster = pair.marrow.avgFps >= pair.iris.avgFps;
+                const irisFaster = !marrowFaster;
+                const delta = formatPctDelta(pair.marrow.avgFps, pair.iris.avgFps);
+                return (
+                  <div key={pair.id} className="bench-group">
+                    <div className="bench-group-label">{pair.pack}</div>
+                    <div className="bench-rows">
+                      <div className={`bench-row${irisFaster ? " is-peak" : ""}`}>
+                        <div className="bench-row-head">
+                          <span className="bench-row-label">Iris 1.12.5 + Sodium 0.9.4</span>
+                          <span className="bench-row-meta">{formatShaderMeta(pair.iris)}</span>
+                        </div>
+                        <div className="bench-track" aria-hidden="true">
+                          <span
+                            className={`bench-fill${irisFaster ? " is-peak" : ""}`}
+                            style={{ width: pctWidth(pair.iris.avgFps, zipMaxFps) }}
+                          />
+                        </div>
+                        <div className="bench-row-val">
+                          <span className="bench-fps">{formatFps(pair.iris.avgFps)} FPS</span>
+                          <span className="bench-delta">base</span>
+                        </div>
+                      </div>
+
+                      <div className={`bench-row${marrowFaster ? " is-peak" : ""}`}>
+                        <div className="bench-row-head">
+                          <span className="bench-row-label">Marrow + Vessel + Bloodstream</span>
+                          <span className="bench-row-meta">
+                            {formatShaderMeta(pair.marrow, pair.maeVsIris)}
+                          </span>
+                        </div>
+                        <div className="bench-track" aria-hidden="true">
+                          <span
+                            className={`bench-fill${marrowFaster ? " is-peak" : ""}`}
+                            style={{ width: pctWidth(pair.marrow.avgFps, zipMaxFps) }}
+                          />
+                        </div>
+                        <div className="bench-row-val">
+                          <span className="bench-fps">{formatFps(pair.marrow.avgFps)} FPS</span>
+                          <span className="bench-delta">{delta}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="bench-compare-bar">
+              <div className="whispers" role="group" aria-label="Shader pack comparison">
+                {suite.zipPairs.map((item) => {
+                  const active = activeZip.id === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="whisper"
+                      aria-pressed={active}
+                      data-active={active}
+                      onClick={() => setShaderPack(item.id)}
+                    >
+                      {item.short}
+                    </button>
+                  );
+                })}
+              </div>
+              <span className="stage-meta-quiet">
+                {activeZip.parityNote}
+                {captureNote}
+              </span>
+            </div>
+
+            <SplitCompare
+              key={activeZip.id}
+              framed
+              active={!isUnshaded && isZipView}
+              left={pane(
+                activeZip.irisSrc,
+                `${activeZip.pack} on Iris 1.12.5 and Sodium 0.9.4 in Minecraft 26.4.1 (Vulkan)`
+              )}
+              right={pane(
+                activeZip.marrowSrc,
+                `${activeZip.pack} on standalone Marrow, Vessel, and Bloodstream in Minecraft 26.4.1 (Vulkan)`
+              )}
+              leftLabel={`Iris 1.12.5 · ${formatFps(activeZip.iris.avgFps)} FPS`}
+              rightLabel={`Marrow · ${formatFps(activeZip.marrow.avgFps)} FPS`}
+              ariaLabel={`Compare ${activeZip.pack} on Iris 1.12.5 and Sodium 0.9.4 versus Marrow, Vessel, and Bloodstream on Minecraft 26.4.1 Vulkan. Drag or press arrow keys.`}
+            />
+          </>
+        ) : (
+          <>
+            <div className="bench-rows">
+              {suite.nativeRows.map((row) => {
+                const isBs = row.stack === "bloodstream";
+                return (
+                  <div key={row.id} className={`bench-row is-ranked${isBs ? " is-peak" : ""}`}>
+                    <div className="bench-row-head">
+                      <span className="bench-row-label">{row.label}</span>
+                      <span className="bench-row-meta">{formatShaderMeta(row)}</span>
+                    </div>
+                    <div className="bench-track" aria-hidden="true">
+                      <span
+                        className={`bench-fill${isBs ? " is-peak" : ""}`}
+                        style={{ width: pctWidth(row.avgFps, nativeMaxFps) }}
+                      />
+                    </div>
+                    <div className="bench-row-val">
+                      <span className="bench-fps">{formatFps(row.avgFps)} FPS</span>
+                      <span className="bench-delta">{isBs ? "Bloodstream" : "Iris 1.12.5"}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="bench-compare-bar">
+              <div className="whispers" role="group" aria-label="Solstice comparison baseline">
+                <button
+                  type="button"
+                  className="whisper"
+                  aria-pressed={nativeCmp === "vanilla"}
+                  data-active={nativeCmp === "vanilla"}
+                  onClick={() => setNativeCmp("vanilla")}
+                >
+                  vs Vanilla 26.4.1
+                </button>
+                <button
+                  type="button"
+                  className="whisper"
+                  aria-pressed={nativeCmp === "compu"}
+                  data-active={nativeCmp === "compu"}
+                  onClick={() => setNativeCmp("compu")}
+                >
+                  vs Iris Comp. Unbound
+                </button>
+              </div>
+              <span className="stage-meta-quiet">
+                Solstice Crimson includes 64x32x64 colored blocklight and Auto-PBR{captureNote}
+              </span>
+            </div>
+
+            <SplitCompare
+              key={nativeCmp}
+              framed
+              active={!isUnshaded && !isZipView}
+              left={nativeCmp === "vanilla" ? MC264_VANILLA_PANE : MC264_COMPU_IRIS_PANE}
+              right={MC264_SOLSTICE_PANE}
+              leftLabel={
+                nativeCmp === "vanilla"
+                  ? "Vanilla 26.4.1"
+                  : `Iris Comp. Unbound · ${compuIrisRow ? formatFps(compuIrisRow.avgFps) : ""} FPS`
+              }
+              rightLabel={`Solstice Crimson · ${solsticeRow ? formatFps(solsticeRow.avgFps) : ""} FPS`}
+              ariaLabel={
+                nativeCmp === "vanilla"
+                  ? "Compare Vanilla Minecraft 26.4.1 and Bloodstream Solstice Crimson. Drag or press arrow keys."
+                  : "Compare Complementary Unbound r5.10.1 on Iris 1.12.5 and Bloodstream Solstice Crimson. Drag or press arrow keys."
+              }
+            />
+          </>
+        )}
+
         <p className="hero-caption">
-          Apple M4 · 1280x720 · RD 12 · Java 21 · cool-chassis median of 3 idle trials · live
-          G-buffer parity verified across BSL, Complementary Reimagined, MakeUp-UltraFast, and
-          Bliss.
+          RTX 5070 Ti (NVIDIA 617.42) · Ryzen 9 9950X3D · MC 26.4.1 Vulkan · S1_water (seed 2641) ·{" "}
+          {suite.label} · RD 12 · 10 s sample · 3-trial interleaved snake ({suite.validSummary}) ·
+          strict idle gate · ZGC 4 GiB · PDH peak VRAM · commit ef6011b6 (built from af2c591b). All
+          7 Iris packs default colored blocklight OFF; Mellow defaults shadows/SSAO/TAA/god rays
+          OFF; BSZP v1 .zip runner omits entity shadows and behind-camera shadow compilation
+          (Complementary skips 5-MRT gbuffers_entities_translucent).{" "}
+          <a
+            href={`${RECEIPTS_REPO_URL.replace("/tree/", "/blob/")}/${suite.receiptFile}`}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            tests/bench/receipts/{suite.receiptFile}
+          </a>
         </p>
       </div>
     </div>

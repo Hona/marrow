@@ -196,6 +196,21 @@
   color: var(--fg-3);
 }
 
+.home-shader-note > span:first-child,
+.home-stats-note > span:first-child {
+  flex: 1 1 420px;
+}
+
+.bench-live .hero-caption a {
+  color: var(--fg-2);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.bench-live .hero-caption a:hover {
+  color: var(--fg);
+}
+
 .home-shader-note strong {
   color: var(--fg-2);
   font-weight: 500;
@@ -451,7 +466,7 @@
 
 .bench-row {
   display: grid;
-  grid-template-columns: minmax(190px, 248px) minmax(0, 1fr) minmax(136px, auto);
+  grid-template-columns: minmax(210px, 312px) minmax(0, 1fr) minmax(148px, auto);
   grid-template-areas: "head track val";
   align-items: center;
   gap: 8px 20px;
@@ -544,6 +559,10 @@
   color: var(--fg-2);
 }
 
+.bench-row.is-ranked .bench-delta {
+  min-width: 78px;
+}
+
 .bench-compare-bar {
   display: flex;
   align-items: center;
@@ -555,6 +574,11 @@
 
 .bench-compare-bar .whispers {
   margin-left: -8px;
+}
+
+.bench-compare-bar .whispers.is-end {
+  margin-left: 0;
+  margin-right: -8px;
 }
 
 /* Mods gallery single-line caption */

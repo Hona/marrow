@@ -95,10 +95,6 @@ const THUMB_FILES = new Set([
   "mod-jei-overlay.webp",
   "factory-cross-mod-poster.webp",
   "workshop-dolly-poster.webp",
-  "shader-bsl-iris.webp",
-  "shader-bsl-marrow.webp",
-  "shader-makeup-iris.webp",
-  "shader-makeup-marrow.webp",
   "standalone-showcase-light.webp",
   "standalone-showcase-dark.webp",
   "bs-v2-van-s1-day.webp",
@@ -160,10 +156,10 @@ export const SEED_MODS: readonly CatalogMod[] = [
     official: true,
     license: "MIT",
     side: "Client only",
-    version: "0.0.1",
+    version: "0.0.2",
     mc: CATALOG_MC_VERSION,
     repoUrl: "https://github.com/MarrowMC/bloodstream",
-    permissions: ["Graphics & shaders", "Read nearby world", "On-screen UI", "Keyboard shortcuts"],
+    permissions: ["Graphics & shaders", "Read nearby world", "On-screen UI", "Keyboard shortcuts", "Save mod settings"],
     needsPcAccess: false,
     cover: {
       src: "/media/bs-v2-solstice.webp",
@@ -232,9 +228,19 @@ export const SEED_MODS: readonly CatalogMod[] = [
     ],
     versions: [
       {
+        version: "0.0.2",
+        mc: CATALOG_MC_VERSION,
+        released: "2026-12-25",
+        notes: "Interactive 5-tab SDK v3 B drawer (Packs, Tune, FX, Photo, Perf), 14 Signature Shaders, 30 classic presets, Looks, and .zip packs, live split-screen and peek, Photo Mode, and 20 Hz GPU profiler. Adds Save capability for bloodstream.* config sync; pairs with Marrow v0.3.6+.",
+        sourceUrl: "https://github.com/MarrowMC/bloodstream",
+        parts: [
+          { label: "Mod code", kind: "code", note: "Updated on bugfixes" },
+        ],
+      },
+      {
         version: "0.0.1",
         mc: CATALOG_MC_VERSION,
-        released: "Dec 2026",
+        released: "2026-12-24",
         notes: "Initial preview release with 30 built-in presets and live B drawer.",
         sourceUrl: "https://github.com/MarrowMC/bloodstream",
         parts: [

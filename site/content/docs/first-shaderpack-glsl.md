@@ -151,7 +151,7 @@ On selection, Bloodstream lowers paired stages to Vulkan GLSL `450`, writes an a
 | Bliss `2.1.2` | Fail closed | n/a | Vanilla fallback (`highp` builtin overload) |
 | photon `v1.4` | Fail closed | n/a | Vanilla fallback (struct varyings) |
 
-On macOS, Metal 3 `UNORM16` (`R16`, `RG16`, `RGBA16`) and `SNORM` (`R8`, `RG8`, `RGBA8`, `R16`, `RG16`, `RGBA16`) pixel formats are compiled on Apple M4; live macOS capture is pending. Offline, `1,020/1,020` stages across 5 packs and 3 draw-uniform modes compile to Vulkan GLSL `450` SPIR-V and translate to Metal 3 MSL `3.0`, and `1,200/1,200` pass pairs pass `glslangValidator` at GLSL `330`/`410` Core.
+On macOS, Metal 3 `UNORM16` and `SNORM` pixel formats are supported via `#317`; live macOS Bloodstream capture is pending. For measured RTX 5070 Ti frame rates, swap times, and default feature parity against Iris `1.12.5`, see [Measured 26.4.1 Vulkan results](coming-from-sodium-iris.md#si-bench). Offline, `1,020/1,020` stages across 5 packs and 3 draw-uniform modes compile to Vulkan GLSL `450` SPIR-V and translate to Metal 3 MSL `3.0`, and `1,200/1,200` pass pairs pass `glslangValidator` at GLSL `330`/`410` Core.
 
 When targeting GLSL `410 Core` (where `layout(binding = N)` is rejected on samplers and UBOs), `glsl.UpgradeOpts.new(410u16)` enables `strip_layout_binding` automatically whenever `target_version <= 410` and returns the stripped `(uniform_name, binding)` pairs in `UpgradeResult.bindings` for explicit host binding.
 
