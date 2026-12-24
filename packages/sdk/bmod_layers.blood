@@ -4603,6 +4603,111 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         decode_terrain_preview_info(out[0u64..n]) ?? terrain_preview_info_empty()
     }
+    fn player_exhaustion(player_id: u32) -> Option<f32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        let resp: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_EXHAUSTION, req, mut resp) else {
+            return .None
+        }
+        if n < 5u64 || resp[0u64] == 0u8 { return .None }
+        let v: f32 = f32.from_bits(wire.get_u32_le(resp, 1u64))
+        .Some(if std.f32.is_finite(v) && v >= 0.0f32 { v } else { 0.0f32 })
+    }
+    fn game_rule_bool(dim: i32, rule_hash: u64) -> Option<bool> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_u64_le(mut req, 4u64, rule_hash)
+        let resp: [u8; 2] = [0u8; 2]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_GAME_RULE_BOOL, req, mut resp) else {
+            return .None
+        }
+        if n < 2u64 || resp[0u64] == 0u8 { return .None }
+        .Some(resp[1u64] != 0u8)
+    }
+    fn game_rule_int(dim: i32, rule_hash: u64) -> Option<i32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_u64_le(mut req, 4u64, rule_hash)
+        let resp: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_GAME_RULE_INT, req, mut resp) else {
+            return .None
+        }
+        if n < 5u64 || resp[0u64] == 0u8 { return .None }
+        .Some(wire.get_i32_le(resp, 1u64))
+    }
+    fn player_perm_level(player_id: u32) -> u8 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return 0u8 }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        let lvl: u8 = bmod_call_u8(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_PERM_LEVEL, req)
+        if lvl > 4u8 { 4u8 } else { lvl }
+    }
+    fn player_eye_height(player_id: u32) -> Option<f32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        let resp: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_EYE_HEIGHT, req, mut resp) else {
+            return .None
+        }
+        if n < 5u64 || resp[0u64] == 0u8 { return .None }
+        let v: f32 = f32.from_bits(wire.get_u32_le(resp, 1u64))
+        .Some(if std.f32.is_finite(v) && v >= 0.0f32 { v } else { 0.0f32 })
+    }
+    fn player_can_eat(player_id: u32, ignore_hunger: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return false }
+        let req: [u8; 5] = [0u8; 5]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        req[4u64] = if ignore_hunger { 1u8 } else { 0u8 }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_CAN_EAT, req)
+    }
+    fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return false }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, dim)
+        wire.put_i32_le(mut req, 8u64, x)
+        wire.put_i32_le(mut req, 12u64, y)
+        wire.put_i32_le(mut req, 16u64, z)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_MAY_INTERACT, req)
+    }
+    fn player_ender_chest_revision(player_id: u32) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return 0u64 }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        bmod_call_u64(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_ENDER_CHEST_REV, req)
+    }
+    fn player_ender_chest_slots(player_id: u32, mut out: [ContainerSlot]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return 0u32 }
+        let want: u64 = if out.len() < ENDER_CHEST_SLOTS.to_u64() { out.len() } else { ENDER_CHEST_SLOTS.to_u64() }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        let resp: [u8; 872] = [0u8; 872]
+        let need: u64 = 8u64 + want * CONTAINER_SLOT_WIRE_BYTES
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_ENDER_CHEST_SLOTS, req, mut resp[0u64..need]) else {
+            return 0u32
+        }
+        if n < 8u64 { return 0u32 }
+        let total: u32 = wire.get_u32_le(resp, 0u64)
+        let written: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+        let avail: u64 = (n - 8u64) / CONTAINER_SLOT_WIRE_BYTES
+        let cnt: u64 = if written < want { written } else { want }
+        let lim: u64 = if cnt < avail { cnt } else { avail }
+        let i: u64 = 0u64
+        while i < lim {
+            let at: u64 = 8u64 + i * CONTAINER_SLOT_WIRE_BYTES
+            if decode_container_slot(resp[at..(at + CONTAINER_SLOT_WIRE_BYTES)]) is .Some(cs) {
+                out[i] = cs
+            }
+            i += 1u64
+        }
+        if total > ENDER_CHEST_SLOTS { ENDER_CHEST_SLOTS } else { total }
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -5748,6 +5853,125 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u32_le(mut req, 12u64, vy.to_bits())
         wire.put_u32_le(mut req, 16u64, vz.to_bits())
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_VELOCITY, req)
+    }
+    fn player_add_exhaustion(player_id: u32, amount: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u32_le(mut req, 4u64, amount.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_ADD_EXHAUSTION, req)
+    }
+    fn player_set_food(player_id: u32, food: i32, saturation: f32, exhaustion: f32, mask: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 17] = [0u8; 17]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, food)
+        wire.put_u32_le(mut req, 8u64, saturation.to_bits())
+        wire.put_u32_le(mut req, 12u64, exhaustion.to_bits())
+        req[16u64] = mask
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SET_FOOD, req)
+    }
+    fn player_heal(player_id: u32, amount: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u32_le(mut req, 4u64, amount.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_HEAL, req)
+    }
+    fn player_set_health(player_id: u32, health: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u32_le(mut req, 4u64, health.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SET_HEALTH, req)
+    }
+    fn player_clear_effects(player_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_CLEAR_EFFECTS, req)
+    }
+    fn player_clear_fire(player_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_CLEAR_FIRE, req)
+    }
+    fn damage_player_item(player_id: u32, slot: u16, amount: u32) -> ItemDamageResult {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return item_damage_result_none() }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u16_le(mut req, 4u64, slot)
+        wire.put_u16_le(mut req, 6u64, 0u16)
+        wire.put_u32_le(mut req, 8u64, amount)
+        let resp: [u8; 12] = [0u8; 12]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_DAMAGE_PLAYER_ITEM, req, mut resp) else {
+            return item_damage_result_none()
+        }
+        decode_item_damage_result(resp[0u64..n]) ?? item_damage_result_none()
+    }
+    fn player_swing(player_id: u32, hand: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 5] = [0u8; 5]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        req[4u64] = hand
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SWING, req)
+    }
+    fn player_award_stat(player_id: u32, stat_type: u8, target_hash: u64, amount: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        req[4u64] = stat_type
+        wire.put_i32_le(mut req, 8u64, amount)
+        wire.put_u64_le(mut req, 12u64, target_hash)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_AWARD_STAT, req)
+    }
+    fn send_player_message(player_id: u32, kind: u8, text: str) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let raw: [u8] = text
+        let n: u64 = raw.len()
+        if !player_msg_kind_valid(kind) || n > CLIENT_MESSAGE_MAX_BYTES.to_u64() {
+            return false
+        }
+        if n <= 256u64 {
+            let sreq: [u8; 264] = [0u8; 264]
+            wire.put_u32_le(mut sreq, 0u64, player_id)
+            sreq[4u64] = kind
+            sreq[5u64] = 0u8
+            wire.put_u16_le(mut sreq, 6u64, n.to_u16())
+            if n > 0u64 {
+                let _: u64 = copy_bytes_into(raw, mut sreq[8u64..(8u64 + n)])
+            }
+            return bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SEND_PLAYER_MESSAGE, sreq[0u64..(8u64 + n)])
+        }
+        let req: Vec<u8> = Vec.filled<u8>(8u64 + n, 0u8)
+        let rv = req.view_of_mut()
+        wire.put_u32_le(mut rv, 0u64, player_id)
+        rv[4u64] = kind
+        rv[5u64] = 0u8
+        wire.put_u16_le(mut rv, 6u64, n.to_u16())
+        let _: u64 = copy_bytes_into(raw, mut rv[8u64..(8u64 + n)])
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SEND_PLAYER_MESSAGE, req.view_of())
+    }
+    fn grant_advancement(player_id: u32, adv_id: str, criterion: str) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let ab: [u8] = adv_id
+        let cb: [u8] = criterion
+        if ab.len() == 0u64
+            || ab.len() > ADVANCEMENT_ID_MAX_BYTES.to_u64()
+            || cb.len() > ADVANCEMENT_CRITERION_MAX_BYTES.to_u64()
+        {
+            return false
+        }
+        let sreq: [u8; 520] = [0u8; 520]
+        wire.put_u32_le(mut sreq, 0u64, player_id)
+        wire.put_u16_le(mut sreq, 4u64, ab.len().to_u16())
+        wire.put_u16_le(mut sreq, 6u64, cb.len().to_u16())
+        let _: u64 = copy_bytes_into(ab, mut sreq[8u64..(8u64 + ab.len())])
+        if cb.len() > 0u64 {
+            let _: u64 = copy_bytes_into(cb, mut sreq[(8u64 + ab.len())..(8u64 + ab.len() + cb.len())])
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_GRANT_ADVANCEMENT, sreq[0u64..(8u64 + ab.len() + cb.len())])
     }
 }
 

@@ -1446,6 +1446,7 @@ priv fn sync_bridge_for_bmod_init(core: RuntimeCore) needs { sys.SysC, RtC } {
     b_sl6[0u64].mc_version = core.mc_version
     b_sl6[0u64].host_flags = core.host_flags
     b_sl6[0u64].sim.host_caps_mask = core.host_svc_caps_mask
+    b_sl6[0u64].host_sync_call_fn = core.host_sync_call_fn
     b_sl6[0u64].sim.rng_seed = core.world_seed
     if core.world_seed_explicit {
         b_sl6[0u64].sim.seed = core.world_seed
@@ -3914,6 +3915,7 @@ priv fn sync_bridge_from_core(
     }
     b_sl21[0u64].host_flags = core.host_flags
     b_sl21[0u64].sim.host_caps_mask = core.host_svc_caps_mask
+    b_sl21[0u64].host_sync_call_fn = core.host_sync_call_fn
     b_sl21[0u64].sim.rng_seed = core.world_seed
     if core.world_seed_explicit {
         b_sl21[0u64].sim.seed = core.world_seed
@@ -6014,6 +6016,7 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
     // Host diagnostics are for GET /state readers, not a setting mods should reload for.
     if key == CFG_HOST_DIAG
         || key == CFG_HOST_SVC_CAPS_MASK
+        || key == CFG_HOST_SYNC_CALL
         || key == CFG_WORLD_SEED
         || key == CFG_AGENT_CLIENT_STATE_JSON
         || key == CFG_AGENT_SERVER_STATE_JSON
@@ -9216,6 +9219,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].pending_server_events.clear()
     core_sl59[0u64].host_svc_caps_mask = abi_vtable.SVC_ALL_MASK
     core_sl59[0u64].host_svc_caps_explicit = false
+    core_sl59[0u64].host_sync_call_fn = 0u64
     core_sl59[0u64].world_seed = prim.CANONICAL_SEED
     core_sl59[0u64].world_seed_explicit = false
     core_sl59[0u64].last_control_poll_ns = 0u64
@@ -9279,6 +9283,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_acts_cancel_all(mut b_sl62[0u64], false)
     world_mirror.sense_clear(mut b_sl62[0u64].world_mirror.senses)
     world_mirror.sense_clear(mut core_sl59[0u64].world_mirror.senses)
+    b_sl62[0u64].host_sync_call_fn = 0u64
     b_sl62[0u64].frame_addr = 0u64
     b_sl62[0u64].is_headless_sim = true
     b_sl62[0u64].ring_routes = ring_routes_empty()
@@ -11929,6 +11934,30 @@ priv fn apply_config_inner(
         }
         core.mc_jar_path = val.clone()
         core.ui_icons_dirty = true
+    } else if key == CFG_HOST_SYNC_CALL {
+        let fn_addr: u64 = if val.len() == 0u64 {
+            0u64
+        } else {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(val)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            let .Some(addr) = parsed else {
+                return -2i32
+            }
+            addr
+        }
+        core.host_sync_call_fn = fn_addr
+        let bh_sc: u64 = bridge_handle()
+        if bh_sc != 0u64 {
+            let b_bx_sc: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_sc)
+            let b_sl_sc: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_sc)
+            b_sl_sc[0u64].host_sync_call_fn = fn_addr
+            rt_box_put<HostBridge>(bh_sc, move b_bx_sc)
+        }
+        return 0i32
     } else if key == CFG_HOST_SVC_CAPS_MASK {
         if val.len() == 0u64 {
             core.host_svc_caps_explicit = false

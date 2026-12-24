@@ -447,6 +447,29 @@ pub const PLAYER_XP_MODE_LEVELS: u32 = 1u32
 /// Exact byte size of one `CMD_SERVER_SOUND` (`opcode = 44`) payload: `sound_hash:u64@0, dim:i32@8, reserved:u32@12, pos:[f32;3]@16, vol_q8:u16@28, pitch_q8:u16@30`.
 pub const CMD_SERVER_SOUND_BYTES: u64 = 32u64
 
+/// Minimum header byte size of one `CMD_PLAYER_OP` (`opcode = 45`) payload: `sub_op: u16 @ 0, flags: u16 @ 2, player_id: u32 @ 4`.
+pub const CMD_PLAYER_OP_MIN_BYTES: u64 = 8u64
+/// `CMD_PLAYER_OP` sub-op: add food exhaustion via `Player.causeFoodExhaustion` (`12 B`: header + `delta: f32`).
+pub const PLAYER_OP_ADD_EXHAUSTION: u16 = 1u16
+/// `CMD_PLAYER_OP` sub-op: set or add player food, saturation, and exhaustion (`20 B`: header + `food: i32, saturation: f32, exhaustion: f32`; `flags` = `FOOD_MASK_*`).
+pub const PLAYER_OP_SET_FOOD: u16 = 2u16
+/// `CMD_PLAYER_OP` sub-op: heal a player via `LivingEntity.heal` (`12 B`: header + `amount: f32`).
+pub const PLAYER_OP_HEAL: u16 = 3u16
+/// `CMD_PLAYER_OP` sub-op: set a player's health clamped to `0..=max_health` (`12 B`: header + `health: f32`).
+pub const PLAYER_OP_SET_HEALTH: u16 = 4u16
+/// `CMD_PLAYER_OP` sub-op: remove all active status effects from a player (`8 B`: header only).
+pub const PLAYER_OP_CLEAR_EFFECTS: u16 = 5u16
+/// `CMD_PLAYER_OP` sub-op: extinguish a player via `Entity.clearFire` (`8 B`: header only).
+pub const PLAYER_OP_CLEAR_FIRE: u16 = 6u16
+/// `CMD_PLAYER_OP` sub-op: play a player arm swing animation (`12 B`: header + `hand: u8, pad: [u8; 3]`).
+pub const PLAYER_OP_SWING: u16 = 7u16
+/// `CMD_PLAYER_OP` sub-op: award a vanilla or custom player statistic (`24 B`: header + `stat_type: u8, pad: [u8; 3], amount: i32, target_hash: u64`).
+pub const PLAYER_OP_AWARD_STAT: u16 = 8u16
+/// `CMD_PLAYER_OP` sub-op: send a system or actionbar message to one player (`12 + len B`: header + `kind: u8, fmt: u8, text_len: u16, utf8[len]`).
+pub const PLAYER_OP_MESSAGE: u16 = 9u16
+/// `CMD_PLAYER_OP` sub-op: award an advancement criterion or all remaining criteria (`12 + adv_len + crit_len B`: header + `adv_len: u16, crit_len: u16, adv_utf8, crit_utf8`).
+pub const PLAYER_OP_GRANT_ADVANCEMENT: u16 = 10u16
+
 /// Number of dense `stage_programs` slots in `ShaderStateWire` (matches `ShaderGbufferBridge.STAGE_TABLE_SIZE`).
 pub const SHADER_STATE_STAGE_COUNT: u64 = 27u64
 
@@ -1580,6 +1603,10 @@ pub const CMD_PLAYER_XP: u16 = 43u16
 /// Command opcode: broadcast a one-shot positional sound in `dim` via `ServerLevel.playSound` (`32 B` payload, server-only).
 /// Additive constant using opcode `44` (first free after `CMD_PLAYER_XP = 43`); preserves `ABI_SCHEMA_HASH`.
 pub const CMD_SERVER_SOUND: u16 = 44u16
+
+/// Command opcode: execute a targeted server-side player operation (`>= 8 B` payload, server-only).
+/// Additive constant using opcode `45` (first free after `CMD_SERVER_SOUND = 44`); preserves `ABI_SCHEMA_HASH`.
+pub const CMD_PLAYER_OP: u16 = 45u16
 
 /// Internal wrap-pad sentinel indicating remaining tail bytes are skipped to offset `0`.
 pub const CMD_WRAP: u16 = 0xFFFFu16

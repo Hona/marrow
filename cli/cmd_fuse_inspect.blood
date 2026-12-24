@@ -435,7 +435,7 @@ priv fn fuse_mcnt_total_records(raw: [u8]) -> u64 {
                 total += value.count(t).to_u64()
                 t += 1u64
             }
-            total
+            total + value.custom_stat_count().to_u64()
         },
         .Err { .. } => 0u64,
     }
@@ -5061,6 +5061,9 @@ priv fn gen_content_exporter_source(
         b.push_str("    while t < content.TABLE_COUNT {\n")
         b.push_str("        total += content.count_of(mcnt.view_of(), t)\n")
         b.push_str("        t += 1u64\n")
+        b.push_str("    }\n")
+        b.push_str("    if content.ContentPackView.open_fast(mcnt.view_of()) is .Ok { value: mv } {\n")
+        b.push_str("        total += mv.custom_stat_count()\n")
         b.push_str("    }\n")
         b.push_str("    let cb: pack.ClotBuilder = pack.ClotBuilder.new()\n")
         b.push_str("    let _: u32 = cb.add_mod(mod_id, \"0.1.0\", 2u8, 0u64, 0u64)\n")

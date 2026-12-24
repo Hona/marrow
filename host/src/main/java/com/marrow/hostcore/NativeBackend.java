@@ -237,6 +237,25 @@ public interface NativeBackend {
         return new FfmNativeBackend();
     }
 
+    /** Synchronous native-to-host callback invoked on the calling thread during a hook dispatch. */
+    @FunctionalInterface
+    interface HostSyncCallHandler {
+        /**
+         * Handles synchronous operation {@code op} reading {@code in[0..inLen)} and writing up to
+         * {@code outCap} bytes into {@code out}. Returns bytes written ({@code >= 0}) or negative on error.
+         */
+        int onHostSyncCall(int op, byte[] in, int inLen, byte[] out, int outCap);
+    }
+
+    /**
+     * Installs (or clears when {@code null}) the synchronous host upcall handler and returns the
+     * C-ABI function pointer address to publish via {@link HostCoreRuntime#CFG_HOST_SYNC_CALL},
+     * or {@code 0L} when unsupported (for example in-memory test backends) or cleared.
+     */
+    default long bindHostSyncCall(HostSyncCallHandler handler) {
+        return 0L;
+    }
+
     /** Parses the running JVM feature version (for example, {@code 8} for {@code "1.8"}, {@code 25} for {@code "25"}). */
     static int javaFeatureVersion() {
         String spec = System.getProperty("java.specification.version", "1.8").trim();

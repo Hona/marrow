@@ -31,6 +31,88 @@ pub const MWM1_OP_WORLD_IDENTITY_SET: u32 = 8u32
 pub const MWM1_OP_DIM_NAME_SET: u32 = 9u32
 /// `MWM1` opcode: clear all mirrored dimension names while keeping other metadata (`8 B`).
 pub const MWM1_OP_DIM_NAME_CLEAR: u32 = 10u32
+/// `MWM1` opcode: insert or replace a batch of mirrored `GameRule` entries for one dimension (`16 + count * 16 B`).
+pub const MWM1_OP_GAME_RULES_SET: u32 = 11u32
+/// `MWM1` opcode: remove all mirrored `GameRule` entries for one dimension (`12 B`).
+pub const MWM1_OP_GAME_RULES_REMOVE: u32 = 12u32
+/// `MWM1` opcode: insert or replace one dimension's world border, build height, and spawn-protection bounds (`72 B`).
+pub const MWM1_OP_DIM_BOUNDS_SET: u32 = 13u32
+/// `MWM1` opcode: set (`rev >= 1`) or remove (`rev == 0`) a player's server-side Ender Chest revision (`24 B`).
+pub const MWM1_OP_ENDER_CHEST_REV: u32 = 14u32
+
+/// Header size of `MWM1_OP_GAME_RULES_SET` (`magic: u32, op: u32, dim: i32, count: u16, flags: u16`).
+pub const MWM1_GAME_RULES_SET_HEADER_BYTES: u64 = 16u64
+/// Byte stride of one `GameRule` entry inside `MWM1_OP_GAME_RULES_SET` (`rule_hash: u64, value: i32, kind: u8, pad: [u8; 3]`).
+pub const MWM1_GAME_RULE_ENTRY_BYTES: u64 = 16u64
+/// Maximum `GameRule` entries in a single `MWM1_OP_GAME_RULES_SET` record (`16 + 250 * 16 = 4016 <= 4136`).
+pub const MWM1_GAME_RULES_MAX_BATCH: u64 = 250u64
+/// `MWM1_OP_GAME_RULES_SET` flag bit 0: clear existing entries for `dim` before applying this batch.
+pub const MWM1_GAME_RULES_FLAG_REPLACE: u16 = 1u16
+/// `GameRule` entry kind: boolean (`0` or `1`).
+pub const GAME_RULE_KIND_BOOL: u8 = 1u8
+/// `GameRule` entry kind: signed 32-bit integer.
+pub const GAME_RULE_KIND_INT: u8 = 2u8
+/// Exact byte size of `MWM1_OP_GAME_RULES_REMOVE`.
+pub const MWM1_GAME_RULES_REMOVE_BYTES: u64 = 12u64
+/// Exact byte size of `MWM1_OP_DIM_BOUNDS_SET`.
+pub const MWM1_DIM_BOUNDS_SET_BYTES: u64 = 72u64
+/// `DimBoundsEntry.flags` bit 0: dedicated-server spawn protection is active for this dimension.
+pub const DIM_BOUNDS_FLAG_SPAWN_PROT_ACTIVE: u32 = 1u32
+/// Exact byte size of `MWM1_OP_ENDER_CHEST_REV`.
+pub const MWM1_ENDER_CHEST_REV_BYTES: u64 = 24u64
+/// Maximum total mirrored `GameRule` entries across all dimensions.
+pub const GAME_RULES_MAX_TOTAL: u64 = 8192u64
+/// Maximum mirrored per-player Ender Chest revision entries.
+pub const ENDER_CHEST_REV_MAX_PLAYERS: u64 = 256u64
+
+/// One mirrored per-dimension `GameRule` value inside `WorldMetaState`.
+@derive(Copy, Eq)
+pub struct GameRuleEntry {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// `xxh64("ns:path", 0)` identifier hash.
+    pub rule_hash: u64
+    /// Value kind (`GAME_RULE_KIND_BOOL` or `GAME_RULE_KIND_INT`).
+    pub kind: u8
+    /// Encoded value (`0`/`1` for bool, signed `i32` for int).
+    pub value: i32
+}
+
+/// One mirrored per-dimension world border, build height, and spawn-protection snapshot.
+@derive(Copy, Eq)
+pub struct DimBoundsEntry {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Bitmask of `DIM_BOUNDS_FLAG_*`.
+    pub flags: u32
+    /// World border inclusive minimum X.
+    pub min_x: f64
+    /// World border inclusive minimum Z.
+    pub min_z: f64
+    /// World border exclusive maximum X.
+    pub max_x: f64
+    /// World border exclusive maximum Z.
+    pub max_z: f64
+    /// Lowest buildable block Y.
+    pub min_y: i32
+    /// Total buildable height in blocks.
+    pub height: i32
+    /// Spawn-protection center block X.
+    pub spawn_x: i32
+    /// Spawn-protection center block Z.
+    pub spawn_z: i32
+    /// Spawn-protection Chebyshev radius in blocks.
+    pub spawn_radius: i32
+}
+
+/// One mirrored per-player server-side Ender Chest revision counter.
+@derive(Copy, Eq)
+pub struct EnderChestRevEntry {
+    /// Mirrored player entity ID (`liveEntityId`).
+    pub entity_id: u64
+    /// Monotonic revision counter (`>= 1`).
+    pub rev: u64
+}
 
 /// Exact byte size of one `MWM1_OP_WORLD_INFO_SET` record (`8 + 4 + 36`).
 pub const MWM1_WORLD_INFO_SET_BYTES: u64 = 48u64
@@ -123,6 +205,12 @@ pub struct WorldMetaState {
     pub world_identity: marrow.WorldIdentity
     /// Mirrored canonical dimension names sorted by ascending `dim` (capped at `WORLD_INFO_MAX_DIMS`).
     pub dim_names: Vec<DimNameEntry>
+    /// Mirrored per-dimension server `GameRule` values (capped at `GAME_RULES_MAX_TOTAL`).
+    pub game_rules: Vec<GameRuleEntry>
+    /// Mirrored per-dimension world border and spawn-protection bounds (capped at `WORLD_INFO_MAX_DIMS`).
+    pub dim_bounds: Vec<DimBoundsEntry>
+    /// Mirrored per-player server-side Ender Chest revision counters (capped at `ENDER_CHEST_REV_MAX_PLAYERS`).
+    pub ender_chest_revs: Vec<EnderChestRevEntry>
     /// `true` once at least one `MWM1` record has been applied (cleared on local reset).
     pub touched: bool
 }
@@ -140,6 +228,9 @@ pub fn rt_world_meta_state_new() -> WorldMetaState {
         block_acks_confirmed: 0u32,
         world_identity: marrow.world_identity_empty(),
         dim_names: Vec.new<DimNameEntry>(),
+        game_rules: Vec.new<GameRuleEntry>(),
+        dim_bounds: Vec.new<DimBoundsEntry>(),
+        ender_chest_revs: Vec.new<EnderChestRevEntry>(),
         touched: false,
     }
 }
@@ -161,6 +252,9 @@ pub fn rt_world_meta_clear_local(mut b: HostBridge) {
     b.world_meta.block_acks_confirmed = 0u32
     b.world_meta.world_identity = marrow.world_identity_empty()
     b.world_meta.dim_names.clear()
+    b.world_meta.game_rules.clear()
+    b.world_meta.dim_bounds.clear()
+    b.world_meta.ender_chest_revs.clear()
     b.world_meta.touched = false
     rt_chunk_events_clear_local(mut b.chunk_events)
 }
@@ -733,6 +827,9 @@ pub fn rt_world_meta_apply_record(mut st: WorldMetaState, src: [u8]) -> bool {
         st.block_acks_confirmed = 0u32
         st.world_identity = marrow.world_identity_empty()
         st.dim_names.clear()
+        st.game_rules.clear()
+        st.dim_bounds.clear()
+        st.ender_chest_revs.clear()
         st.touched = true
         return true
     }
@@ -835,6 +932,132 @@ pub fn rt_world_meta_apply_record(mut st: WorldMetaState, src: [u8]) -> bool {
                 break
             }
             i += 1u64
+        }
+        wmb_remove_game_rules_dim(mut st, dim)
+        wmb_remove_dim_bounds(mut st, dim)
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_GAME_RULES_SET {
+        if src.len() < MWM1_GAME_RULES_SET_HEADER_BYTES {
+            return false
+        }
+        let dim: i32 = wire.get_i32_le(src, 8u64)
+        let count: u64 = wire.get_u16_le(src, 12u64).to_u64()
+        let flags: u16 = wire.get_u16_le(src, 14u64)
+        if count > MWM1_GAME_RULES_MAX_BATCH
+            || (flags & (0xFFFFu16 ^ MWM1_GAME_RULES_FLAG_REPLACE)) != 0u16
+            || src.len() != MWM1_GAME_RULES_SET_HEADER_BYTES + count * MWM1_GAME_RULE_ENTRY_BYTES
+        {
+            return false
+        }
+        let vi: u64 = 0u64
+        while vi < count {
+            let at: u64 = MWM1_GAME_RULES_SET_HEADER_BYTES + vi * MWM1_GAME_RULE_ENTRY_BYTES
+            let kind: u8 = src[at + 12u64]
+            if kind != GAME_RULE_KIND_BOOL && kind != GAME_RULE_KIND_INT {
+                return false
+            }
+            vi += 1u64
+        }
+        if (flags & MWM1_GAME_RULES_FLAG_REPLACE) != 0u16 {
+            wmb_remove_game_rules_dim(mut st, dim)
+        }
+        let i: u64 = 0u64
+        while i < count {
+            let at: u64 = MWM1_GAME_RULES_SET_HEADER_BYTES + i * MWM1_GAME_RULE_ENTRY_BYTES
+            let rh: u64 = wire.get_u64_le(src, at)
+            let val: i32 = wire.get_i32_le(src, at + 8u64)
+            let kind: u8 = src[at + 12u64]
+            let clean_val: i32 = if kind == GAME_RULE_KIND_BOOL { if val != 0i32 { 1i32 } else { 0i32 } } else { val }
+            wmb_upsert_game_rule(mut st, dim, rh, kind, clean_val)
+            i += 1u64
+        }
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_GAME_RULES_REMOVE {
+        if src.len() != MWM1_GAME_RULES_REMOVE_BYTES {
+            return false
+        }
+        let dim: i32 = wire.get_i32_le(src, 8u64)
+        wmb_remove_game_rules_dim(mut st, dim)
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_DIM_BOUNDS_SET {
+        if src.len() != MWM1_DIM_BOUNDS_SET_BYTES {
+            return false
+        }
+        let entry: DimBoundsEntry = DimBoundsEntry {
+            dim: wire.get_i32_le(src, 8u64),
+            flags: wire.get_u32_le(src, 12u64) & DIM_BOUNDS_FLAG_SPAWN_PROT_ACTIVE,
+            min_x: wire.get_f64_le(src, 16u64),
+            min_z: wire.get_f64_le(src, 24u64),
+            max_x: wire.get_f64_le(src, 32u64),
+            max_z: wire.get_f64_le(src, 40u64),
+            min_y: wire.get_i32_le(src, 48u64),
+            height: wire.get_i32_le(src, 52u64),
+            spawn_x: wire.get_i32_le(src, 56u64),
+            spawn_z: wire.get_i32_le(src, 60u64),
+            spawn_radius: wire.get_i32_le(src, 64u64),
+        }
+        if !std.f64.is_finite(entry.min_x)
+            || !std.f64.is_finite(entry.min_z)
+            || !std.f64.is_finite(entry.max_x)
+            || !std.f64.is_finite(entry.max_z)
+            || entry.height < 0i32
+            || entry.spawn_radius < 0i32
+        {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < st.dim_bounds.len() {
+            if st.dim_bounds[i].dim == entry.dim {
+                st.dim_bounds[i] = entry
+                st.touched = true
+                return true
+            }
+            i += 1u64
+        }
+        if st.dim_bounds.len() >= WORLD_INFO_MAX_DIMS {
+            return false
+        }
+        st.dim_bounds.push(entry)
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_ENDER_CHEST_REV {
+        if src.len() != MWM1_ENDER_CHEST_REV_BYTES {
+            return false
+        }
+        let eid: u64 = wire.get_u64_le(src, 8u64)
+        let rev: u64 = wire.get_u64_le(src, 16u64)
+        if eid == 0u64 {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < st.ender_chest_revs.len() {
+            if st.ender_chest_revs[i].entity_id == eid {
+                if rev == 0u64 {
+                    let last: u64 = st.ender_chest_revs.len() - 1u64
+                    let popped: Option<EnderChestRevEntry> = try { .Some(st.ender_chest_revs.pop()?) } catch { std.NotFound { .. } => .None }
+                    if popped is .Some(tail) && i < last {
+                        st.ender_chest_revs[i] = tail
+                    }
+                } else {
+                    st.ender_chest_revs[i].rev = rev
+                }
+                st.touched = true
+                return true
+            }
+            i += 1u64
+        }
+        if rev != 0u64 {
+            if st.ender_chest_revs.len() >= ENDER_CHEST_REV_MAX_PLAYERS {
+                return false
+            }
+            st.ender_chest_revs.push(EnderChestRevEntry { entity_id: eid, rev: rev })
         }
         st.touched = true
         return true
@@ -959,6 +1182,104 @@ pub fn rt_world_meta_apply_record(mut st: WorldMetaState, src: [u8]) -> bool {
         return true
     }
     false
+}
+
+priv fn wmb_remove_game_rules_dim(mut st: WorldMetaState, dim: i32) {
+    let i: u64 = 0u64
+    while i < st.game_rules.len() {
+        if st.game_rules[i].dim == dim {
+            let last: u64 = st.game_rules.len() - 1u64
+            let popped: Option<GameRuleEntry> = try { .Some(st.game_rules.pop()?) } catch { std.NotFound { .. } => .None }
+            if popped is .Some(tail) && i < last {
+                st.game_rules[i] = tail
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn wmb_upsert_game_rule(mut st: WorldMetaState, dim: i32, rule_hash: u64, kind: u8, value: i32) {
+    let i: u64 = 0u64
+    while i < st.game_rules.len() {
+        if st.game_rules[i].dim == dim && st.game_rules[i].rule_hash == rule_hash {
+            st.game_rules[i] = GameRuleEntry { dim, rule_hash, kind, value }
+            return
+        }
+        i += 1u64
+    }
+    if st.game_rules.len() < GAME_RULES_MAX_TOTAL {
+        st.game_rules.push(GameRuleEntry { dim, rule_hash, kind, value })
+    }
+}
+
+priv fn wmb_remove_dim_bounds(mut st: WorldMetaState, dim: i32) {
+    let i: u64 = 0u64
+    while i < st.dim_bounds.len() {
+        if st.dim_bounds[i].dim == dim {
+            let last: u64 = st.dim_bounds.len() - 1u64
+            let popped: Option<DimBoundsEntry> = try { .Some(st.dim_bounds.pop()?) } catch { std.NotFound { .. } => .None }
+            if popped is .Some(tail) && i < last {
+                st.dim_bounds[i] = tail
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Looks up a mirrored boolean `GameRule` for `(dim, rule_hash)` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_game_rule_bool(st: WorldMetaState, dim: i32, rule_hash: u64) -> Option<bool> {
+    let i: u64 = 0u64
+    while i < st.game_rules.len() {
+        let e: GameRuleEntry = st.game_rules[i]
+        if e.dim == dim && e.rule_hash == rule_hash {
+            return if e.kind == GAME_RULE_KIND_BOOL { .Some(e.value != 0i32) } else { .None }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Looks up a mirrored integer `GameRule` for `(dim, rule_hash)` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_game_rule_int(st: WorldMetaState, dim: i32, rule_hash: u64) -> Option<i32> {
+    let i: u64 = 0u64
+    while i < st.game_rules.len() {
+        let e: GameRuleEntry = st.game_rules[i]
+        if e.dim == dim && e.rule_hash == rule_hash {
+            return if e.kind == GAME_RULE_KIND_INT { .Some(e.value) } else { .None }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Looks up the mirrored `DimBoundsEntry` for `dim` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_dim_bounds(st: WorldMetaState, dim: i32) -> Option<DimBoundsEntry> {
+    let i: u64 = 0u64
+    while i < st.dim_bounds.len() {
+        if st.dim_bounds[i].dim == dim {
+            return .Some(st.dim_bounds[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Looks up the mirrored server-side Ender Chest revision for `entity_id` (`0` when absent).
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_ender_chest_rev(st: WorldMetaState, entity_id: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < st.ender_chest_revs.len() {
+        if st.ender_chest_revs[i].entity_id == entity_id {
+            return st.ender_chest_revs[i].rev
+        }
+        i += 1u64
+    }
+    0u64
 }
 
 /// Returns the mirrored `(sent, confirmed)` client block-action ack pair.

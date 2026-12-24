@@ -1,0 +1,52 @@
+namespace content
+
+test "mcst custom stats roundtrip, deterministic sort, dedup, validation, and merge" {
+    assert EFF_FLAG_ALLOW_ALWAYS_EAT == 1u32
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_custom_stat("demo", "use_wand", STAT_FMT_DEFAULT)
+    b1.add_custom_stat("demo", "play_time", STAT_FMT_TIME)
+    b1.add_custom_stat("demo", "use_wand", STAT_FMT_DISTANCE)
+    let .Ok { value: raw1 } = ContentPackBuilder.finish_checked(move b1) else {
+        assert false
+        return
+    }
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_custom_stat("demo", "play_time", STAT_FMT_TIME)
+    b2.add_custom_stat("demo", "use_wand", STAT_FMT_DEFAULT)
+    let .Ok { value: raw2 } = ContentPackBuilder.finish_checked(move b2) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(raw1.view_of(), raw2.view_of())
+    assert (wire.get_u32_le(raw1.view_of(), 8u64) & CONTENT_FLAG_CUSTOM_STATS) != 0u32
+
+    let .Ok { value: v1 } = ContentPackView.open(raw1.view_of()) else {
+        assert false
+        return
+    }
+    assert v1.custom_stat_count() == 2u32
+    let .Some(s0) = v1.custom_stat_at(raw1.view_of(), 0u32) else { assert false; return }
+    let .Some(s1) = v1.custom_stat_at(raw1.view_of(), 1u32) else { assert false; return }
+    assert s0.id_hash < s1.id_hash
+    assert v1.custom_stat_at(raw1.view_of(), 2u32) is .None
+
+    // Invalid formatter fails finish_checked.
+    let bad: ContentPackBuilder = ContentPackBuilder.new()
+    bad.add_custom_stat("demo", "bad", 9u8)
+    assert ContentPackBuilder.finish_checked(move bad) is .Err { .. }
+
+    // Merge disjoint and duplicate custom stats.
+    let b3: ContentPackBuilder = ContentPackBuilder.new()
+    b3.add_custom_stat("other", "walked", STAT_FMT_DISTANCE)
+    let .Ok { value: raw3 } = ContentPackBuilder.finish_checked(move b3) else { assert false; return }
+    let pair: Vec<Vec<u8>> = [raw1.clone(), raw3]
+    let .Ok { value: merged } = merge_content_packs_strict(pair.view_of()) else { assert false; return }
+    let .Ok { value: vm } = ContentPackView.open(merged.view_of()) else { assert false; return }
+    assert vm.custom_stat_count() == 3u32
+
+    let dup: Vec<Vec<u8>> = [raw1.clone(), raw2]
+    assert merge_content_packs_strict(dup.view_of()) is .Err { .. }
+    let .Ok { value: kf } = merge_content_packs_keep_first(dup.view_of()) else { assert false; return }
+    let .Ok { value: vkf } = ContentPackView.open(kf.view_of()) else { assert false; return }
+    assert vkf.custom_stat_count() == 2u32
+}

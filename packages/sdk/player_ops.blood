@@ -1,0 +1,1205 @@
+namespace marrow
+
+// Shared player vitals, game rules, tool wear, messaging, statistics,
+// Ender Chest, interaction-guard, and advancement types, codecs, and SimHost
+// helpers for `WorldRead` (ops 61..69) and `WorldWrite` (ops 33..43).
+
+/// `WorldWrite.player_set_food` mask bit 0: update `food` (`0..=20`).
+pub const FOOD_MASK_FOOD: u8 = 1u8 << 0u8
+/// `WorldWrite.player_set_food` mask bit 1: update `saturation` (`0.0..=20.0`, or `0.0..=food` when adding).
+pub const FOOD_MASK_SATURATION: u8 = 1u8 << 1u8
+/// `WorldWrite.player_set_food` mask bit 2: update `exhaustion` (`0.0..=40.0`).
+pub const FOOD_MASK_EXHAUSTION: u8 = 1u8 << 2u8
+/// `WorldWrite.player_set_food` mask bit 3: treat selected fields as signed deltas added to current values.
+pub const FOOD_MASK_ADD: u8 = 1u8 << 3u8
+/// Bitmask of the three selectable `FoodData` field bits in `WorldWrite.player_set_food`.
+pub const FOOD_MASK_FIELDS: u8 = FOOD_MASK_FOOD | FOOD_MASK_SATURATION | FOOD_MASK_EXHAUSTION
+/// Bitmask of all valid `FOOD_MASK_*` bits in `WorldWrite.player_set_food`.
+pub const FOOD_MASK_ALL: u8 = FOOD_MASK_FIELDS | FOOD_MASK_ADD
+
+/// Sentinel `slot` selecting the player's currently held main-hand hotbar slot in `WorldWrite.damage_player_item`.
+pub const PLAYER_SLOT_MAIN_HAND: u16 = 0xFFFEu16
+/// Sentinel `slot` selecting the player's offhand slot (`40`) in `WorldWrite.damage_player_item`.
+pub const PLAYER_SLOT_OFF_HAND: u16 = 0xFFFDu16
+
+/// Hand discriminant for the player's main hand (`InteractionHand.MAIN_HAND`).
+pub const HAND_MAIN: u8 = 0u8
+/// Hand discriminant for the player's offhand (`InteractionHand.OFF_HAND`).
+pub const HAND_OFF: u8 = 1u8
+
+/// `WorldWrite.player_award_stat` type: `Stats.BLOCK_MINED` (target is a block registry ID hash).
+pub const STAT_BLOCK_MINED: u8 = 0u8
+/// `WorldWrite.player_award_stat` type: `Stats.ITEM_USED` (target is an item registry ID hash).
+pub const STAT_ITEM_USED: u8 = 1u8
+/// `WorldWrite.player_award_stat` type: `Stats.ITEM_CRAFTED` (target is an item registry ID hash).
+pub const STAT_ITEM_CRAFTED: u8 = 2u8
+/// `WorldWrite.player_award_stat` type: `Stats.ITEM_BROKEN` (target is an item registry ID hash).
+pub const STAT_ITEM_BROKEN: u8 = 3u8
+/// `WorldWrite.player_award_stat` type: `Stats.ITEM_PICKED_UP` (target is an item registry ID hash).
+pub const STAT_ITEM_PICKED_UP: u8 = 4u8
+/// `WorldWrite.player_award_stat` type: `Stats.ITEM_DROPPED` (target is an item registry ID hash).
+pub const STAT_ITEM_DROPPED: u8 = 5u8
+/// `WorldWrite.player_award_stat` type: `Stats.CUSTOM` (target is a `BuiltInRegistries.CUSTOM_STAT` ID hash).
+pub const STAT_CUSTOM: u8 = 6u8
+/// Highest valid `STAT_*` discriminant accepted by `WorldWrite.player_award_stat`.
+pub const STAT_TYPE_MAX: u8 = 6u8
+
+/// Low-nibble mask extracting `MSG_KIND_SYSTEM` or `MSG_KIND_ACTIONBAR` from `send_player_message`'s `kind`.
+pub const MSG_KIND_MASK: u8 = 0x0Fu8
+/// `WorldWrite.send_player_message` format flag: parse `text` as a Minecraft JSON text component
+/// (click events are rejected so `.WorldWrite` cannot spoof clickable commands).
+pub const MSG_FLAG_JSON: u8 = 0x40u8
+/// `WorldWrite.send_player_message` format flag: treat `text` as a translation key (`Component.translatable`).
+pub const MSG_FLAG_TRANSLATABLE: u8 = 0x80u8
+/// Bitmask of valid format flags in `WorldWrite.send_player_message` (mutually exclusive).
+pub const MSG_FLAG_MASK: u8 = MSG_FLAG_JSON | MSG_FLAG_TRANSLATABLE
+
+/// Maximum UTF-8 byte length of `adv_id` in `WorldWrite.grant_advancement`.
+pub const ADVANCEMENT_ID_MAX_BYTES: u32 = 256u32
+/// Maximum UTF-8 byte length of `criterion` in `WorldWrite.grant_advancement`.
+pub const ADVANCEMENT_CRITERION_MAX_BYTES: u32 = 256u32
+
+/// Number of slots in a vanilla `PlayerEnderChestContainer` (`27`).
+pub const ENDER_CHEST_SLOTS: u32 = 27u32
+/// Fixed little-endian wire size in bytes of one serialized `ContainerSlot` (`32` bytes).
+pub const CONTAINER_SLOT_WIRE_BYTES: u64 = 32u64
+/// `ContainerSlot.flags` bit 0: stack renders an enchantment glint (`ItemStack.hasFoil`).
+pub const CONTAINER_SLOT_FLAG_GLINT: u16 = 1u16 << 0u16
+/// `ContainerSlot.flags` bit 1: stack carries `minecraft:unbreakable`.
+pub const CONTAINER_SLOT_FLAG_UNBREAKABLE: u16 = 1u16 << 1u16
+/// `ContainerSlot.flags` bit 2: stack carries `minecraft:container`.
+pub const CONTAINER_SLOT_FLAG_HAS_CONTAINER: u16 = 1u16 << 2u16
+/// `ContainerSlot.flags` bit 3: stack carries `minecraft:bundle_contents`.
+pub const CONTAINER_SLOT_FLAG_HAS_BUNDLE: u16 = 1u16 << 3u16
+/// `ContainerSlot.flags` bit 4: stack carries `minecraft:container_loot`.
+pub const CONTAINER_SLOT_FLAG_HAS_LOOT_TABLE: u16 = 1u16 << 4u16
+/// `ContainerSlot.flags` bit 5: stack carries `minecraft:tooltip_display` with `hide_tooltip = true`.
+pub const CONTAINER_SLOT_FLAG_HIDE_TOOLTIP: u16 = 1u16 << 5u16
+/// Bitmask of all defined `CONTAINER_SLOT_FLAG_*` bits.
+pub const CONTAINER_SLOT_FLAG_MASK: u16 = 0x003Fu16
+
+/// Fixed little-endian wire size in bytes of one serialized `ItemDamageResult` (`12` bytes).
+pub const ITEM_DAMAGE_RESULT_WIRE_BYTES: u64 = 12u64
+
+/// Default standing vanilla player eye height in blocks (`1.62`).
+pub const DEFAULT_PLAYER_EYE_HEIGHT: f32 = 1.62f32
+
+/// Fixed 32-byte snapshot of one container slot (such as a player's Ender Chest slot),
+/// preserving the lazily interned `meta_id` and durability/display flags.
+@repr(C)
+@derive(Copy, Eq)
+pub struct ContainerSlot {
+    /// Zero-based slot index inside the container.
+    pub slot: u16
+    /// Bitmask of `CONTAINER_SLOT_FLAG_*` bits.
+    pub flags: u16
+    /// Stack item count (`0` when empty).
+    pub count: u32
+    /// Canonical `xxh64("ns:path", 0)` item registry key (`0` when empty).
+    pub item_hash: u64
+    /// Interned `ComponentInternTable` metadata ID (`0` when empty patch, `0xFFFF_FFFF` when invalid).
+    pub meta_id: u32
+    /// Current durability damage (`0` when undamaged or undamageable).
+    pub damage: u32
+    /// Maximum durability (`0` when undamageable).
+    pub max_damage: u32
+    /// Explicit reserved alignment padding; always `0`.
+    pub pad0: u32
+}
+
+/// Returns an empty `ContainerSlot` at slot index `0`.
+@budget(max_heap_allocs: 0)
+pub fn container_slot_empty() -> ContainerSlot {
+    ContainerSlot {
+        slot: 0u16,
+        flags: 0u16,
+        count: 0u32,
+        item_hash: 0u64,
+        meta_id: 0u32,
+        damage: 0u32,
+        max_damage: 0u32,
+        pad0: 0u32,
+    }
+}
+
+/// Encodes `s` into `dst[0..32]` in little-endian order; returns `false` if `dst.len() < 32`.
+@budget(max_heap_allocs: 0)
+pub fn encode_container_slot(s: ContainerSlot, mut dst: [u8]) -> bool {
+    if dst.len() < CONTAINER_SLOT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, s.slot)
+    wire.put_u16_le(mut dst, 2u64, s.flags & CONTAINER_SLOT_FLAG_MASK)
+    wire.put_u32_le(mut dst, 4u64, s.count)
+    wire.put_u64_le(mut dst, 8u64, s.item_hash)
+    wire.put_u32_le(mut dst, 16u64, s.meta_id)
+    wire.put_u32_le(mut dst, 20u64, s.damage)
+    wire.put_u32_le(mut dst, 24u64, s.max_damage)
+    wire.put_u32_le(mut dst, 28u64, 0u32)
+    true
+}
+
+/// Decodes one 32-byte little-endian `ContainerSlot` from `src[0..32]`, or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_container_slot(src: [u8]) -> Option<ContainerSlot> {
+    if src.len() < CONTAINER_SLOT_WIRE_BYTES {
+        return .None
+    }
+    let count: u32 = wire.get_u32_le(src, 4u64)
+    let item_hash: u64 = wire.get_u64_le(src, 8u64)
+    if count == 0u32 || item_hash == 0u64 {
+        return .Some(ContainerSlot {
+            slot: wire.get_u16_le(src, 0u64),
+            flags: 0u16,
+            count: 0u32,
+            item_hash: 0u64,
+            meta_id: 0u32,
+            damage: 0u32,
+            max_damage: 0u32,
+            pad0: 0u32,
+        })
+    }
+    .Some(ContainerSlot {
+        slot: wire.get_u16_le(src, 0u64),
+        flags: wire.get_u16_le(src, 2u64) & CONTAINER_SLOT_FLAG_MASK,
+        count: count,
+        item_hash: item_hash,
+        meta_id: wire.get_u32_le(src, 16u64),
+        damage: wire.get_u32_le(src, 20u64),
+        max_damage: wire.get_u32_le(src, 24u64),
+        pad0: 0u32,
+    })
+}
+
+/// Synchronous outcome of `WorldWrite.damage_player_item` (`ItemStack.hurtAndBreak`).
+@derive(Copy, Eq)
+pub struct ItemDamageResult {
+    /// `true` when `hurtAndBreak` ran on a damageable stack for a non-Creative player
+    /// (including when Unbreaking absorbed the durability loss).
+    pub applied: bool
+    /// `true` when the stack reached zero durability and broke (slot cleared or shrunk).
+    pub broke: bool
+    /// Remaining durability (`max_damage - damage`, or `0` when broken/undamageable).
+    pub remaining: u32
+    /// Maximum durability of the stack (`0` when empty, undamageable, or rejected).
+    pub max_damage: u32
+}
+
+/// Returns an unapplied `ItemDamageResult` (`applied = false, broke = false, remaining = 0, max_damage = 0`).
+@budget(max_heap_allocs: 0)
+pub fn item_damage_result_none() -> ItemDamageResult {
+    ItemDamageResult {
+        applied: false,
+        broke: false,
+        remaining: 0u32,
+        max_damage: 0u32,
+    }
+}
+
+/// Encodes `r` into `dst[0..12]` in little-endian order; returns `false` if `dst.len() < 12`.
+@budget(max_heap_allocs: 0)
+pub fn encode_item_damage_result(r: ItemDamageResult, mut dst: [u8]) -> bool {
+    if dst.len() < ITEM_DAMAGE_RESULT_WIRE_BYTES {
+        return false
+    }
+    dst[0u64] = if r.applied { 1u8 } else { 0u8 }
+    dst[1u64] = if r.broke { 1u8 } else { 0u8 }
+    wire.put_u16_le(mut dst, 2u64, 0u16)
+    wire.put_u32_le(mut dst, 4u64, r.remaining)
+    wire.put_u32_le(mut dst, 8u64, r.max_damage)
+    true
+}
+
+/// Decodes one 12-byte little-endian `ItemDamageResult` from `src[0..12]`, or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_item_damage_result(src: [u8]) -> Option<ItemDamageResult> {
+    if src.len() < ITEM_DAMAGE_RESULT_WIRE_BYTES {
+        return .None
+    }
+    .Some(ItemDamageResult {
+        applied: src[0u64] != 0u8,
+        broke: src[1u64] != 0u8,
+        remaining: wire.get_u32_le(src, 4u64),
+        max_damage: wire.get_u32_le(src, 8u64),
+    })
+}
+
+/// Returns `true` when `kind` is a valid `WorldWrite.send_player_message` discriminant
+/// (`MSG_KIND_SYSTEM` or `MSG_KIND_ACTIONBAR`, optionally OR-ed with at most one of
+/// `MSG_FLAG_JSON` or `MSG_FLAG_TRANSLATABLE`).
+@budget(max_heap_allocs: 0)
+pub fn player_msg_kind_valid(kind: u8) -> bool {
+    if (kind & (0xFFu8 ^ (MSG_KIND_MASK | MSG_FLAG_MASK))) != 0u8 {
+        return false
+    }
+    let base: u8 = kind & MSG_KIND_MASK
+    if base != MSG_KIND_SYSTEM && base != MSG_KIND_ACTIONBAR {
+        return false
+    }
+    let flags: u8 = kind & MSG_FLAG_MASK
+    flags != MSG_FLAG_MASK
+}
+
+/// Returns `true` when `slot` is a valid `WorldWrite.damage_player_item` slot (`0..=40`,
+/// `PLAYER_SLOT_MAIN_HAND`, or `PLAYER_SLOT_OFF_HAND`).
+@budget(max_heap_allocs: 0)
+pub fn damage_player_slot_valid(slot: u16) -> bool {
+    slot <= 40u16 || slot == PLAYER_SLOT_MAIN_HAND || slot == PLAYER_SLOT_OFF_HAND
+}
+
+/// Sets `player_id`'s `FoodData.exhaustionLevel` directly (clamped to `0.0..=40.0`).
+pub fn player_set_exhaustion(player_id: u32, exhaustion: f32) -> bool needs { WorldWrite } {
+    WorldWrite.player_set_food(player_id, 0i32, 0.0f32, exhaustion, FOOD_MASK_EXHAUSTION)
+}
+
+/// Adds signed `food_delta` and `saturation_delta` to `player_id`'s `FoodData`, clamping
+/// `food` to `0..=20` and `saturation` to `0.0..=new_food`.
+pub fn player_add_food(player_id: u32, food_delta: i32, saturation_delta: f32) -> bool needs { WorldWrite } {
+    WorldWrite.player_set_food(
+        player_id,
+        food_delta,
+        saturation_delta,
+        0.0f32,
+        FOOD_MASK_FOOD | FOOD_MASK_SATURATION | FOOD_MASK_ADD,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// SimHost state & helpers
+// ---------------------------------------------------------------------------
+
+/// Simulated per-player extended state kept in `SimState.player_ops`.
+@derive(Copy, Eq)
+pub struct SimPlayerExt {
+    /// Target player ID (`LOCAL_PLAYER_ID` or `SimPlayer.id`).
+    pub player_id: u32
+    /// Simulated `FoodData.exhaustionLevel` (`0.0..=40.0`).
+    pub exhaustion: Option<f32>
+    /// Simulated `Entity.getEyeHeight()`.
+    pub eye_height: Option<f32>
+    /// Simulated command permission level (`0..=4`).
+    pub perm_level: u8
+    /// Simulated `EFF_FLAG_ALLOW_ALWAYS_EAT` override.
+    pub can_always_eat: bool
+    /// Simulated remaining fire ticks (`0` when not burning).
+    pub fire_ticks: i32
+}
+
+/// Simulated per-dimension `GameRule` entry (`kind`: `1` = bool, `2` = int).
+@derive(Copy, Eq)
+pub struct SimGameRuleEntry {
+    /// Dimension identifier.
+    pub dim: i32
+    /// `xxh64("ns:path", 0)` game-rule key.
+    pub rule_hash: u64
+    /// Value kind (`1` = bool, `2` = int).
+    pub kind: u8
+    /// Stored value (`0`/`1` for bool, signed `i32` for int).
+    pub value: i32
+}
+
+/// Simulated axis-aligned protected region denied by `WorldRead.player_may_interact`.
+@derive(Copy, Eq)
+pub struct SimProtectedBox {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Inclusive minimum X.
+    pub x0: i32
+    /// Inclusive minimum Y.
+    pub y0: i32
+    /// Inclusive minimum Z.
+    pub z0: i32
+    /// Inclusive maximum X.
+    pub x1: i32
+    /// Inclusive maximum Y.
+    pub y1: i32
+    /// Inclusive maximum Z.
+    pub z1: i32
+    /// When `true`, players with `perm_level >= 2` bypass this box (like spawn protection).
+    pub ops_bypass: bool
+}
+
+/// Simulated per-player 27-slot Ender Chest snapshot and monotonic revision.
+pub struct SimEnderChest {
+    /// Owning player ID.
+    pub player_id: u32
+    /// Monotonic revision (`>= 1` once set).
+    pub revision: u64
+    /// All 27 slots.
+    pub slots: Vec<ContainerSlot>
+}
+
+/// Recorded `WorldWrite.send_player_message` call in `SimHost`.
+pub struct SimPlayerMessage {
+    /// Target player ID (`0` for local/console).
+    pub player_id: u32
+    /// Raw `kind` passed to `send_player_message` (including `MSG_FLAG_*`).
+    pub kind: u8
+    /// Message text, JSON component, or translation key.
+    pub text: str
+}
+
+/// Recorded `WorldWrite.player_swing` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimPlayerSwing {
+    /// Target player ID.
+    pub player_id: u32
+    /// Hand discriminant (`HAND_MAIN` or `HAND_OFF`).
+    pub hand: u8
+}
+
+/// Recorded `WorldWrite.player_award_stat` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimStatAward {
+    /// Target player ID.
+    pub player_id: u32
+    /// Stat type (`STAT_*`).
+    pub stat_type: u8
+    /// Target block, item, or custom stat registry ID hash.
+    pub target_hash: u64
+    /// Positive increment awarded.
+    pub amount: i32
+}
+
+/// Recorded `WorldWrite.damage_player_item` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimItemDamage {
+    /// Target player ID.
+    pub player_id: u32
+    /// Resolved inventory slot (`0..=40`).
+    pub slot: u16
+    /// Requested durability damage amount.
+    pub amount: u32
+    /// Returned outcome.
+    pub result: ItemDamageResult
+}
+
+/// Recorded `WorldWrite.grant_advancement` call in `SimHost`.
+pub struct SimAdvancementGrant {
+    /// Target player ID.
+    pub player_id: u32
+    /// Advancement identifier (`"ns:path"`).
+    pub adv_id: str
+    /// Criterion name (empty string means all remaining criteria).
+    pub criterion: str
+}
+
+/// Grouped `SimHost` state for player vitals extensions, game rules, Ender Chests, and player write logs.
+pub struct SimPlayerOpsState {
+    /// Per-player extended attributes (exhaustion, eye height, perm level, fire ticks, always-eat).
+    pub player_ext: Vec<SimPlayerExt>
+    /// Per-dimension simulated `GameRules`.
+    pub game_rules: Vec<SimGameRuleEntry>
+    /// Protected boxes rejected by `WorldRead.player_may_interact`.
+    pub protected_boxes: Vec<SimProtectedBox>
+    /// Per-player simulated Ender Chest inventories.
+    pub ender_chests: Vec<SimEnderChest>
+    /// Recorded `WorldWrite.send_player_message` calls.
+    pub messages: Vec<SimPlayerMessage>
+    /// Recorded `WorldWrite.player_swing` calls.
+    pub swings: Vec<SimPlayerSwing>
+    /// Recorded `WorldWrite.player_award_stat` calls.
+    pub stats: Vec<SimStatAward>
+    /// Recorded `WorldWrite.damage_player_item` calls.
+    pub item_damages: Vec<SimItemDamage>
+    /// Recorded `WorldWrite.grant_advancement` calls.
+    pub advancements: Vec<SimAdvancementGrant>
+}
+
+/// Creates an empty `SimPlayerOpsState` with zero heap allocations.
+pub fn SimPlayerOpsState.new() -> SimPlayerOpsState {
+    SimPlayerOpsState {
+        player_ext: Vec.new<SimPlayerExt>(),
+        game_rules: Vec.new<SimGameRuleEntry>(),
+        protected_boxes: Vec.new<SimProtectedBox>(),
+        ender_chests: Vec.new<SimEnderChest>(),
+        messages: Vec.new<SimPlayerMessage>(),
+        swings: Vec.new<SimPlayerSwing>(),
+        stats: Vec.new<SimStatAward>(),
+        item_damages: Vec.new<SimItemDamage>(),
+        advancements: Vec.new<SimAdvancementGrant>(),
+    }
+}
+
+priv fn spo_find_ext(st: SimState, player_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.player_ops.player_ext.len() {
+        if st.player_ops.player_ext[i].player_id == player_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn spo_ensure_ext(mut st: SimState, player_id: u32) -> u64 {
+    if spo_find_ext(st, player_id) is .Some(i) {
+        return i
+    }
+    let idx: u64 = st.player_ops.player_ext.len()
+    st.player_ops.player_ext.push(SimPlayerExt {
+        player_id: player_id,
+        exhaustion: .None,
+        eye_height: .None,
+        perm_level: 0u8,
+        can_always_eat: false,
+        fire_ticks: 0i32,
+    })
+    idx
+}
+
+priv fn spo_player_known(st: SimState, player_id: u32) -> bool {
+    if find_player_idx(st, player_id).is_some() {
+        return true
+    }
+    player_id == LOCAL_PLAYER_ID && st.local_player_vitals.is_some()
+}
+
+priv fn spo_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn spo_default_vitals(hp: f32, max_hp: f32) -> PlayerVitals {
+    let v: PlayerVitals = player_vitals_empty()
+    v.health = hp
+    v.max_health = max_hp
+    v.food = 20u32
+    v.saturation = 5.0f32
+    v
+}
+
+priv fn spo_get_or_init_vitals(st: SimState, player_id: u32) -> Option<PlayerVitals> {
+    if sim_player_vitals_locked(st, player_id) is .Some(v) {
+        return .Some(v)
+    }
+    if find_player_idx(st, player_id) is .Some(i) {
+        return .Some(spo_default_vitals(st.players[i].hp, st.players[i].max_hp))
+    }
+    .None
+}
+
+priv fn spo_store_vitals(mut st: SimState, player_id: u32, v: PlayerVitals) {
+    if player_id == LOCAL_PLAYER_ID && (st.local_player_vitals.is_some() || find_player_idx(st, player_id).is_none()) {
+        st.local_player_vitals = .Some(v)
+    }
+    if find_player_idx(st, player_id) is .Some(i) {
+        st.players[i].vitals = .Some(v)
+        st.players[i].hp = v.health
+    }
+}
+
+/// Reads simulated `FoodData.exhaustionLevel` for `player_id` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_player_exhaustion_locked(st: SimState, player_id: u32) -> Option<f32> {
+    if spo_find_ext(st, player_id) is .Some(i) {
+        if st.player_ops.player_ext[i].exhaustion is .Some(e) {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+/// Reads a simulated boolean `GameRule` for `(dim, rule_hash)` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_game_rule_bool_locked(st: SimState, dim: i32, rule_hash: u64) -> Option<bool> {
+    let i: u64 = 0u64
+    while i < st.player_ops.game_rules.len() {
+        let e: SimGameRuleEntry = st.player_ops.game_rules[i]
+        if e.dim == dim && e.rule_hash == rule_hash {
+            return if e.kind == 1u8 { .Some(e.value != 0i32) } else { .None }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Reads a simulated integer `GameRule` for `(dim, rule_hash)` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_game_rule_int_locked(st: SimState, dim: i32, rule_hash: u64) -> Option<i32> {
+    let i: u64 = 0u64
+    while i < st.player_ops.game_rules.len() {
+        let e: SimGameRuleEntry = st.player_ops.game_rules[i]
+        if e.dim == dim && e.rule_hash == rule_hash {
+            return if e.kind == 2u8 { .Some(e.value) } else { .None }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Reads simulated permission level (`0..=4`) for `player_id` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_player_perm_level_locked(st: SimState, player_id: u32) -> u8 {
+    if spo_find_ext(st, player_id) is .Some(i) {
+        return st.player_ops.player_ext[i].perm_level
+    }
+    0u8
+}
+
+/// Reads simulated eye height for `player_id` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_player_eye_height_locked(st: SimState, player_id: u32) -> Option<f32> {
+    if spo_find_ext(st, player_id) is .Some(i) {
+        if st.player_ops.player_ext[i].eye_height is .Some(h) {
+            return .Some(h)
+        }
+    }
+    if spo_player_known(st, player_id) {
+        return .Some(DEFAULT_PLAYER_EYE_HEIGHT)
+    }
+    .None
+}
+
+/// Evaluates simulated `Player.canEat(ignore_hunger)` for `player_id` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_player_can_eat_locked(st: SimState, player_id: u32, ignore_hunger: bool) -> bool {
+    let .Some(v) = spo_get_or_init_vitals(st, player_id) else {
+        return false
+    }
+    if (v.flags & PLAYER_FLAG_INVULNERABLE) != 0u32 || ignore_hunger || v.food < 20u32 {
+        return true
+    }
+    if spo_find_ext(st, player_id) is .Some(i) {
+        return st.player_ops.player_ext[i].can_always_eat
+    }
+    false
+}
+
+/// Evaluates simulated `ServerLevel.mayInteract` for `player_id` at `(dim, x, y, z)` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_player_may_interact_locked(st: SimState, player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    if !spo_player_known(st, player_id) {
+        return false
+    }
+    let min_y: i32 = -64i32
+    let height: i32 = 384i32
+    if sim_world_info_locked(st, dim) is .Some(wi) {
+        if wi.height > 0i32 {
+            min_y = wi.min_y
+            height = wi.height
+        }
+    }
+    let y64: i64 = y.to_i64()
+    if y64 < min_y.to_i64() || y64 >= min_y.to_i64() + height.to_i64() {
+        return false
+    }
+    let perm: u8 = sim_player_perm_level_locked(st, player_id)
+    let i: u64 = 0u64
+    while i < st.player_ops.protected_boxes.len() {
+        let bx: SimProtectedBox = st.player_ops.protected_boxes[i]
+        if bx.dim == dim
+            && x >= bx.x0 && x <= bx.x1
+            && y >= bx.y0 && y <= bx.y1
+            && z >= bx.z0 && z <= bx.z1
+        {
+            if !(bx.ops_bypass && perm >= 2u8) {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Reads the simulated Ender Chest revision for `player_id` (`0` when absent).
+@budget(max_heap_allocs: 0)
+pub fn sim_player_ender_chest_rev_locked(st: SimState, player_id: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < st.player_ops.ender_chests.len() {
+        if st.player_ops.ender_chests[i].player_id == player_id {
+            return st.player_ops.ender_chests[i].revision
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Copies up to `min(out.len(), 27)` simulated Ender Chest slots for `player_id`, returning `27` or `0` when absent.
+@budget(max_heap_allocs: 0)
+pub fn sim_player_ender_chest_slots_locked(st: SimState, player_id: u32, mut out: [ContainerSlot]) -> u32 {
+    let i: u64 = 0u64
+    while i < st.player_ops.ender_chests.len() {
+        if st.player_ops.ender_chests[i].player_id == player_id {
+            let total: u64 = ENDER_CHEST_SLOTS.to_u64()
+            let n: u64 = if out.len() < total { out.len() } else { total }
+            let k: u64 = 0u64
+            while k < n {
+                out[k] = if k < st.player_ops.ender_chests[i].slots.len() {
+                    st.player_ops.ender_chests[i].slots[k]
+                } else {
+                    let e: ContainerSlot = container_slot_empty()
+                    e.slot = k.to_u16()
+                    e
+                }
+                k += 1u64
+            }
+            return ENDER_CHEST_SLOTS
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+/// Applies simulated `WorldWrite.player_add_exhaustion` on a locked `SimState`.
+pub fn sim_player_add_exhaustion_locked(mut st: SimState, player_id: u32, amount: f32) -> bool {
+    if !std.f32.is_finite(amount) || amount < 0.0f32 {
+        return false
+    }
+    let .Some(v) = spo_get_or_init_vitals(st, player_id) else {
+        return false
+    }
+    if amount == 0.0f32 {
+        return true
+    }
+    if (v.flags & PLAYER_FLAG_INVULNERABLE) != 0u32
+        || v.game_mode == GAME_MODE_CREATIVE
+        || v.game_mode == GAME_MODE_SPECTATOR
+    {
+        return true
+    }
+    let ei: u64 = spo_ensure_ext(mut st, player_id)
+    let cur: f32 = st.player_ops.player_ext[ei].exhaustion ?? 0.0f32
+    st.player_ops.player_ext[ei].exhaustion = .Some(spo_clamp_f32(cur + amount, 0.0f32, 40.0f32))
+    true
+}
+
+/// Applies simulated `WorldWrite.player_set_food` on a locked `SimState`.
+pub fn sim_player_set_food_locked(
+    mut st: SimState,
+    player_id: u32,
+    food: i32,
+    saturation: f32,
+    exhaustion: f32,
+    mask: u8,
+) -> bool {
+    if (mask & (0xFFu8 ^ FOOD_MASK_ALL)) != 0u8 || (mask & FOOD_MASK_FIELDS) == 0u8 {
+        return false
+    }
+    let do_food: bool = (mask & FOOD_MASK_FOOD) != 0u8
+    let do_sat: bool = (mask & FOOD_MASK_SATURATION) != 0u8
+    let do_exh: bool = (mask & FOOD_MASK_EXHAUSTION) != 0u8
+    let is_add: bool = (mask & FOOD_MASK_ADD) != 0u8
+    if do_sat && !std.f32.is_finite(saturation) {
+        return false
+    }
+    if do_exh && !std.f32.is_finite(exhaustion) {
+        return false
+    }
+    if !is_add {
+        if do_food && (food < 0i32 || food > 20i32) { return false }
+        if do_sat && saturation < 0.0f32 { return false }
+        if do_exh && exhaustion < 0.0f32 { return false }
+    }
+    let .Some(v0) = spo_get_or_init_vitals(st, player_id) else {
+        return false
+    }
+    let v: PlayerVitals = v0
+    if do_food {
+        let nf: i64 = if is_add { v.food.to_i64() + food.to_i64() } else { food.to_i64() }
+        v.food = if nf < 0i64 { 0u32 } else if nf > 20i64 { 20u32 } else { nf.to_u32() }
+    }
+    if do_sat {
+        if is_add {
+            v.saturation = spo_clamp_f32(v.saturation + saturation, 0.0f32, v.food.to_f32())
+        } else {
+            v.saturation = spo_clamp_f32(saturation, 0.0f32, 20.0f32)
+        }
+    }
+    if do_food || do_sat {
+        spo_store_vitals(mut st, player_id, v)
+    }
+    if do_exh {
+        let ei: u64 = spo_ensure_ext(mut st, player_id)
+        let cur: f32 = st.player_ops.player_ext[ei].exhaustion ?? 0.0f32
+        let next: f32 = if is_add { cur + exhaustion } else { exhaustion }
+        st.player_ops.player_ext[ei].exhaustion = .Some(spo_clamp_f32(next, 0.0f32, 40.0f32))
+    }
+    true
+}
+
+/// Applies simulated `WorldWrite.player_heal` on a locked `SimState`.
+pub fn sim_player_heal_locked(mut st: SimState, player_id: u32, amount: f32) -> bool {
+    if !std.f32.is_finite(amount) || amount < 0.0f32 {
+        return false
+    }
+    let .Some(v0) = spo_get_or_init_vitals(st, player_id) else {
+        return false
+    }
+    if amount == 0.0f32 || v0.health <= 0.0f32 {
+        return true
+    }
+    let v: PlayerVitals = v0
+    let cap: f32 = if v.max_health > 0.0f32 { v.max_health } else { 20.0f32 }
+    let add: f32 = if amount > cap { cap } else { amount }
+    v.health = spo_clamp_f32(v.health + add, 0.0f32, cap)
+    spo_store_vitals(mut st, player_id, v)
+    true
+}
+
+/// Applies simulated `WorldWrite.player_set_health` on a locked `SimState`.
+pub fn sim_player_set_health_locked(mut st: SimState, player_id: u32, health: f32) -> bool {
+    if !std.f32.is_finite(health) || health < 0.0f32 {
+        return false
+    }
+    let .Some(v0) = spo_get_or_init_vitals(st, player_id) else {
+        return false
+    }
+    let v: PlayerVitals = v0
+    let cap: f32 = if v.max_health > 0.0f32 { v.max_health } else { 20.0f32 }
+    v.health = spo_clamp_f32(health, 0.0f32, cap)
+    spo_store_vitals(mut st, player_id, v)
+    true
+}
+
+/// Applies simulated `WorldWrite.player_clear_effects` on a locked `SimState`.
+pub fn sim_player_clear_effects_locked(mut st: SimState, player_id: u32) -> bool {
+    if !spo_player_known(st, player_id) {
+        return false
+    }
+    if player_id == LOCAL_PLAYER_ID {
+        st.local_player_effects.clear()
+    }
+    let eid_bits: u64 = player_id.to_u64()
+    if find_player_idx(st, player_id) is .Some(pi) {
+        st.players[pi].active_effects.clear()
+        st.players[pi].effects = combat.EffectMap.new()
+        if !ai.EntityId.is_null(st.players[pi].entity_id) {
+            eid_bits = st.players[pi].entity_id.bits
+        }
+    }
+    let kept: Vec<SimPlayerEffect> = Vec.new<SimPlayerEffect>()
+    let i: u64 = 0u64
+    while i < st.player_effects.len() {
+        let pe: SimPlayerEffect = st.player_effects[i]
+        if pe.player_entity_id != eid_bits && pe.player_entity_id != player_id.to_u64() {
+            kept.push(pe)
+        }
+        i += 1u64
+    }
+    st.player_effects = move kept
+    true
+}
+
+/// Applies simulated `WorldWrite.player_clear_fire` on a locked `SimState`.
+pub fn sim_player_clear_fire_locked(mut st: SimState, player_id: u32) -> bool {
+    if !spo_player_known(st, player_id) {
+        return false
+    }
+    let ei: u64 = spo_ensure_ext(mut st, player_id)
+    st.player_ops.player_ext[ei].fire_ticks = 0i32
+    true
+}
+
+/// Applies simulated `WorldWrite.damage_player_item` on a locked `SimState`.
+pub fn sim_damage_player_item_locked(
+    mut st: SimState,
+    player_id: u32,
+    slot: u16,
+    amount: u32,
+) -> ItemDamageResult {
+    if amount == 0u32 || !damage_player_slot_valid(slot) {
+        return item_damage_result_none()
+    }
+    let .Some(pi) = find_player_idx(st, player_id) else {
+        return item_damage_result_none()
+    }
+    let resolved: u16 = if slot == PLAYER_SLOT_MAIN_HAND {
+        let sel: u32 = if st.players[pi].selected_slot <= 8u32 { st.players[pi].selected_slot } else { 0u32 }
+        sel.to_u16()
+    } else if slot == PLAYER_SLOT_OFF_HAND {
+        40u16
+    } else {
+        slot
+    }
+    let su: u64 = resolved.to_u64()
+    if su >= st.players[pi].inv.len() || stack_handle_is_empty(st.players[pi].inv[su]) {
+        return item_damage_result_none()
+    }
+    let key: u64 = (player_id.to_u64() << 16u64) | su
+    let .Some(det_view) = st.player_item_details.get_view(key) else {
+        return item_damage_result_none()
+    }
+    let det: ItemDetails = det_view.details
+    if det.max_damage == 0u32 || (det.flags & ITEM_FLAG_UNBREAKABLE) != 0u32 {
+        return item_damage_result_none()
+    }
+    let cur_rem: u32 = if det.damage >= det.max_damage { 0u32 } else { det.max_damage - det.damage }
+    if sim_player_vitals_locked(st, player_id) is .Some(v) {
+        if v.game_mode == GAME_MODE_CREATIVE {
+            let res: ItemDamageResult = ItemDamageResult {
+                applied: false,
+                broke: false,
+                remaining: cur_rem,
+                max_damage: det.max_damage,
+            }
+            st.player_ops.item_damages.push(SimItemDamage { player_id, slot: resolved, amount, result: res })
+            return res
+        }
+    }
+    let next_dmg_u64: u64 = det.damage.to_u64() + amount.to_u64()
+    if next_dmg_u64 >= det.max_damage.to_u64() {
+        st.players[pi].inv[su] = stack_handle_empty()
+        let _rm: Option<SimItemDetails> = st.player_item_details.remove(key)
+        let res: ItemDamageResult = ItemDamageResult {
+            applied: true,
+            broke: true,
+            remaining: 0u32,
+            max_damage: det.max_damage,
+        }
+        st.player_ops.item_damages.push(SimItemDamage { player_id, slot: resolved, amount, result: res })
+        return res
+    }
+    let next_dmg: u32 = next_dmg_u64.to_u32()
+    if st.player_item_details.remove(key) is .Some(old) {
+        let updated: SimItemDetails = move old
+        updated.details.damage = next_dmg
+        st.player_item_details.insert(key, move updated)
+    }
+    let res: ItemDamageResult = ItemDamageResult {
+        applied: true,
+        broke: false,
+        remaining: det.max_damage - next_dmg,
+        max_damage: det.max_damage,
+    }
+    st.player_ops.item_damages.push(SimItemDamage { player_id, slot: resolved, amount, result: res })
+    res
+}
+
+/// Applies simulated `WorldWrite.player_swing` on a locked `SimState`.
+pub fn sim_player_swing_locked(mut st: SimState, player_id: u32, hand: u8) -> bool {
+    if hand > HAND_OFF || !spo_player_known(st, player_id) {
+        return false
+    }
+    st.player_ops.swings.push(SimPlayerSwing { player_id, hand })
+    true
+}
+
+/// Applies simulated `WorldWrite.player_award_stat` on a locked `SimState`.
+pub fn sim_player_award_stat_locked(
+    mut st: SimState,
+    player_id: u32,
+    stat_type: u8,
+    target_hash: u64,
+    amount: i32,
+) -> bool {
+    if stat_type > STAT_TYPE_MAX || target_hash == 0u64 || amount <= 0i32 || !spo_player_known(st, player_id) {
+        return false
+    }
+    st.player_ops.stats.push(SimStatAward { player_id, stat_type, target_hash, amount })
+    true
+}
+
+/// Applies simulated `WorldWrite.send_player_message` on a locked `SimState`.
+pub fn sim_send_player_message_locked(mut st: SimState, player_id: u32, kind: u8, text: str) -> bool {
+    if !player_msg_kind_valid(kind) || text.len() > CLIENT_MESSAGE_MAX_BYTES.to_u64() {
+        return false
+    }
+    if player_id != LOCAL_PLAYER_ID && !spo_player_known(st, player_id) {
+        return false
+    }
+    st.player_ops.messages.push(SimPlayerMessage {
+        player_id: player_id,
+        kind: kind,
+        text: text.clone(),
+    })
+    if player_id == LOCAL_PLAYER_ID {
+        let _seq: u64 = sim_push_client_message_locked(mut st, kind & MSG_KIND_MASK, 0u64, 0u64, text)
+    }
+    true
+}
+
+/// Applies simulated `WorldWrite.grant_advancement` on a locked `SimState`.
+pub fn sim_grant_advancement_locked(mut st: SimState, player_id: u32, adv_id: str, criterion: str) -> bool {
+    if adv_id.len() == 0u64
+        || adv_id.len() > ADVANCEMENT_ID_MAX_BYTES.to_u64()
+        || criterion.len() > ADVANCEMENT_CRITERION_MAX_BYTES.to_u64()
+        || !spo_player_known(st, player_id)
+    {
+        return false
+    }
+    st.player_ops.advancements.push(SimAdvancementGrant {
+        player_id: player_id,
+        adv_id: adv_id.clone(),
+        criterion: criterion.clone(),
+    })
+    true
+}
+
+/// Sets or clears simulated `FoodData.exhaustionLevel` for `player_id` on `s`.
+pub fn sim_set_player_exhaustion(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    exhaustion: Option<f32>,
+) {
+    let clean: Option<f32> = match exhaustion {
+        .Some(v) => .Some(if std.f32.is_finite(v) && v >= 0.0f32 { v } else { 0.0f32 }),
+        .None => .None,
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let ei: u64 = spo_ensure_ext(mut st, player_id)
+        st.player_ops.player_ext[ei].exhaustion = clean
+    })
+}
+
+/// Sets or clears simulated `Entity.getEyeHeight()` for `player_id` on `s`.
+pub fn sim_set_player_eye_height(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    eye_height: Option<f32>,
+) {
+    let clean: Option<f32> = match eye_height {
+        .Some(v) => .Some(if std.f32.is_finite(v) && v >= 0.0f32 { v } else { 0.0f32 }),
+        .None => .None,
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let ei: u64 = spo_ensure_ext(mut st, player_id)
+        st.player_ops.player_ext[ei].eye_height = clean
+    })
+}
+
+/// Sets simulated command permission level (`0..=4`, clamped) for `player_id` on `s`.
+pub fn sim_set_player_perm_level(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    level: u8,
+) {
+    let clamped: u8 = if level > 4u8 { 4u8 } else { level }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let ei: u64 = spo_ensure_ext(mut st, player_id)
+        st.player_ops.player_ext[ei].perm_level = clamped
+    })
+}
+
+/// Sets simulated `EFF_FLAG_ALLOW_ALWAYS_EAT` state for `player_id` on `s`.
+pub fn sim_set_player_can_always_eat(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    allow: bool,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let ei: u64 = spo_ensure_ext(mut st, player_id)
+        st.player_ops.player_ext[ei].can_always_eat = allow
+    })
+}
+
+/// Sets simulated remaining fire ticks for `player_id` on `s`.
+pub fn sim_set_player_fire_ticks(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    ticks: i32,
+) {
+    let clean: i32 = if ticks < 0i32 { 0i32 } else { ticks }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let ei: u64 = spo_ensure_ext(mut st, player_id)
+        st.player_ops.player_ext[ei].fire_ticks = clean
+    })
+}
+
+/// Returns simulated remaining fire ticks for `player_id` on `s`.
+pub fn sim_player_fire_ticks(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u32) -> i32 {
+    std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
+        if spo_find_ext(st, player_id) is .Some(i) {
+            st.player_ops.player_ext[i].fire_ticks
+        } else {
+            0i32
+        }
+    })
+}
+
+priv fn spo_set_game_rule_locked(mut st: SimState, dim: i32, rule_hash: u64, kind: u8, value: i32, present: bool) {
+    let i: u64 = 0u64
+    while i < st.player_ops.game_rules.len() {
+        if st.player_ops.game_rules[i].dim == dim && st.player_ops.game_rules[i].rule_hash == rule_hash {
+            if present {
+                st.player_ops.game_rules[i] = SimGameRuleEntry { dim, rule_hash, kind, value }
+            } else {
+                let last: u64 = st.player_ops.game_rules.len() - 1u64
+                let popped: Option<SimGameRuleEntry> = try { .Some(st.player_ops.game_rules.pop()?) } catch { std.NotFound { .. } => .None }
+                if popped is .Some(tail) && i < last {
+                    st.player_ops.game_rules[i] = tail
+                }
+            }
+            return
+        }
+        i += 1u64
+    }
+    if present {
+        st.player_ops.game_rules.push(SimGameRuleEntry { dim, rule_hash, kind, value })
+    }
+}
+
+/// Sets or clears a simulated boolean `GameRule` for `(dim, rule_hash)` on `s`.
+pub fn sim_set_game_rule_bool(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    rule_hash: u64,
+    val: Option<bool>,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        match val {
+            .Some(b) => spo_set_game_rule_locked(mut st, dim, rule_hash, 1u8, if b { 1i32 } else { 0i32 }, true),
+            .None => spo_set_game_rule_locked(mut st, dim, rule_hash, 1u8, 0i32, false),
+        }
+    })
+}
+
+/// Sets or clears a simulated integer `GameRule` for `(dim, rule_hash)` on `s`.
+pub fn sim_set_game_rule_int(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    rule_hash: u64,
+    val: Option<i32>,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        match val {
+            .Some(n) => spo_set_game_rule_locked(mut st, dim, rule_hash, 2u8, n, true),
+            .None => spo_set_game_rule_locked(mut st, dim, rule_hash, 2u8, 0i32, false),
+        }
+    })
+}
+
+/// Adds an inclusive protected box rejected by `WorldRead.player_may_interact` on `s`.
+pub fn sim_set_protected_box(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    ops_bypass: bool,
+) {
+    let bx: SimProtectedBox = SimProtectedBox {
+        dim: dim,
+        x0: if x0 <= x1 { x0 } else { x1 },
+        y0: if y0 <= y1 { y0 } else { y1 },
+        z0: if z0 <= z1 { z0 } else { z1 },
+        x1: if x0 <= x1 { x1 } else { x0 },
+        y1: if y0 <= y1 { y1 } else { y0 },
+        z1: if z0 <= z1 { z1 } else { z0 },
+        ops_bypass: ops_bypass,
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.player_ops.protected_boxes.push(bx)
+    })
+}
+
+/// Denies `WorldRead.player_may_interact` at a single block `(dim, x, y, z)` for all players on `s`.
+pub fn sim_deny_interact(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32) {
+    sim_set_protected_box(s, dim, x, y, z, x, y, z, false)
+}
+
+/// Clears all simulated protected boxes on `s`.
+pub fn sim_clear_protected_boxes(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.player_ops.protected_boxes.clear()
+    })
+}
+
+/// Replaces `player_id`'s simulated 27-slot Ender Chest and bumps its monotonic revision (`>= 1`).
+/// Returns the new revision.
+pub fn sim_set_player_ender_chest(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    slots: [ContainerSlot],
+) -> u64 {
+    let total: u64 = ENDER_CHEST_SLOTS.to_u64()
+    let copy: Vec<ContainerSlot> = Vec.with_capacity<ContainerSlot>(total)
+    let k: u64 = 0u64
+    while k < total {
+        let e: ContainerSlot = if k < slots.len() { slots[k] } else { container_slot_empty() }
+        e.slot = k.to_u16()
+        e.flags = e.flags & CONTAINER_SLOT_FLAG_MASK
+        e.pad0 = 0u32
+        copy.push(e)
+        k += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        let i: u64 = 0u64
+        while i < st.player_ops.ender_chests.len() {
+            if st.player_ops.ender_chests[i].player_id == player_id {
+                let next_rev: u64 = st.player_ops.ender_chests[i].revision + 1u64
+                st.player_ops.ender_chests[i].revision = next_rev
+                st.player_ops.ender_chests[i].slots = move copy
+                return next_rev
+            }
+            i += 1u64
+        }
+        st.player_ops.ender_chests.push(SimEnderChest {
+            player_id: player_id,
+            revision: 1u64,
+            slots: move copy,
+        })
+        1u64
+    })
+}
+
+/// Returns the accumulated simulated stat total awarded to `(player_id, stat_type, target_hash)`.
+pub fn sim_player_stat_total(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    stat_type: u8,
+    target_hash: u64,
+) -> i64 {
+    std.sync.Shared.with_mutex<SimState, i64>(s, |mut st: SimState| -> i64 {
+        let sum: i64 = 0i64
+        let i: u64 = 0u64
+        while i < st.player_ops.stats.len() {
+            let a: SimStatAward = st.player_ops.stats[i]
+            if a.player_id == player_id && a.stat_type == stat_type && a.target_hash == target_hash {
+                sum += a.amount.to_i64()
+            }
+            i += 1u64
+        }
+        sum
+    })
+}
+
+/// Returns a cloned copy of all `WorldWrite.send_player_message` calls recorded on `s`.
+pub fn sim_player_messages(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimPlayerMessage> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimPlayerMessage>>(s, |mut st: SimState| -> Vec<SimPlayerMessage> {
+        let out: Vec<SimPlayerMessage> = Vec.with_capacity<SimPlayerMessage>(st.player_ops.messages.len())
+        let i: u64 = 0u64
+        while i < st.player_ops.messages.len() {
+            out.push(SimPlayerMessage {
+                player_id: st.player_ops.messages[i].player_id,
+                kind: st.player_ops.messages[i].kind,
+                text: st.player_ops.messages[i].text.clone(),
+            })
+            i += 1u64
+        }
+        out
+    })
+}
+
+/// Returns a copy of all `WorldWrite.player_swing` calls recorded on `s`.
+pub fn sim_player_swings(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimPlayerSwing> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimPlayerSwing>>(s, |mut st: SimState| -> Vec<SimPlayerSwing> {
+        st.player_ops.swings.clone()
+    })
+}
+
+/// Returns a copy of all `WorldWrite.damage_player_item` calls recorded on `s`.
+pub fn sim_item_damages(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimItemDamage> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimItemDamage>>(s, |mut st: SimState| -> Vec<SimItemDamage> {
+        st.player_ops.item_damages.clone()
+    })
+}
+
+/// Returns a cloned copy of all `WorldWrite.grant_advancement` calls recorded on `s`.
+pub fn sim_advancement_grants(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimAdvancementGrant> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimAdvancementGrant>>(s, |mut st: SimState| -> Vec<SimAdvancementGrant> {
+        let out: Vec<SimAdvancementGrant> = Vec.with_capacity<SimAdvancementGrant>(st.player_ops.advancements.len())
+        let i: u64 = 0u64
+        while i < st.player_ops.advancements.len() {
+            out.push(SimAdvancementGrant {
+                player_id: st.player_ops.advancements[i].player_id,
+                adv_id: st.player_ops.advancements[i].adv_id.clone(),
+                criterion: st.player_ops.advancements[i].criterion.clone(),
+            })
+            i += 1u64
+        }
+        out
+    })
+}

@@ -42,6 +42,8 @@ public final class Mc264Hooks {
     public static final String IFACE_LIST_RESET = "com/marrow/bridge/MarrowListReset";
     public static final String IFACE_STAT_TYPE_RESET = "com/marrow/bridge/MarrowStatTypeReset";
     public static final String CREATIVE_RESET = "com/marrow/bridge/MarrowCreativeReset";
+    public static final String PLAYER_OPS = "com/marrow/mc264/Mc264PlayerOps";
+    public static final String IFACE_FOOD_DATA_ACCESS = "com/marrow/bridge/MarrowFoodDataAccess";
 
     public static final String CLS_BOOTSTRAP = "net/minecraft/server/Bootstrap";
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
@@ -121,6 +123,8 @@ public final class Mc264Hooks {
     public static final String CLS_ENTITY_STORAGE = "net/minecraft/world/level/chunk/storage/EntityStorage";
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
     public static final String CLS_PLAYER = "net/minecraft/world/entity/player/Player";
+    public static final String CLS_FOOD_DATA = "net/minecraft/world/food/FoodData";
+    public static final String CLS_SIMPLE_CONTAINER = "net/minecraft/world/SimpleContainer";
     public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
     public static final String CLS_PARTICLE_RESOURCES = "net/minecraft/client/particle/ParticleResources";
@@ -555,7 +559,25 @@ public final class Mc264Hooks {
                 Arg.THIS),
             Hook.exit(
                 "attack", "(Lnet/minecraft/world/entity/Entity;)V",
-                ADAPTER, "onPlayerAttackEnd", "()V")
+                ADAPTER, "onPlayerAttackEnd", "()V"),
+            Hook.headVeto(
+                "canEat", "(Z)Z",
+                PLAYER_OPS, "shouldAllowAlwaysEat",
+                "(Lnet/minecraft/world/entity/player/Player;)Z",
+                false, true,
+                Arg.THIS)
+        )),
+        Map.entry(CLS_SIMPLE_CONTAINER, List.of(
+            Hook.tail(
+                "setChanged", "()V",
+                PLAYER_OPS, "onSimpleContainerChanged",
+                "(Lnet/minecraft/world/SimpleContainer;)V",
+                Arg.THIS),
+            Hook.tail(
+                "removeItemNoUpdate", "(I)Lnet/minecraft/world/item/ItemStack;",
+                PLAYER_OPS, "onSimpleContainerChanged",
+                "(Lnet/minecraft/world/SimpleContainer;)V",
+                Arg.THIS)
         )),
         Map.entry(CLS_DEFAULT_ATTRIBUTES, List.of(
             Hook.headVeto(
@@ -1164,6 +1186,7 @@ public final class Mc264Hooks {
         srv.add(CLS_DATA_COMPONENT_INITIALIZERS);
         srv.add(CLS_STAT_TYPE);
         srv.add(CLS_CREATIVE_MODE_TABS);
+        srv.add(CLS_FOOD_DATA);
         SERVER_TARGETS = Set.copyOf(srv);
 
         java.util.Set<String> cli = new java.util.LinkedHashSet<>(srv);
@@ -1317,6 +1340,15 @@ public final class Mc264Hooks {
         }
         if (!dedicatedServer && CLS_PLAYER_TAB_OVERLAY.equals(internalName)) {
             return patchPlayerTabAccess(classBytes, resolver);
+        }
+        if (CLS_FOOD_DATA.equals(internalName)) {
+            return ClassFileHooker.implementFieldAccessors(
+                classBytes,
+                IFACE_FOOD_DATA_ACCESS,
+                List.of(new ClassFileHooker.FieldAccessor(
+                    "exhaustionLevel", "F", "marrow$getExhaustion", "marrow$setExhaustion")),
+                resolver
+            );
         }
         List<Hook> hooks = hooksFor(internalName, dedicatedServer, agentEnabled, headless);
         if (hooks.isEmpty()) {

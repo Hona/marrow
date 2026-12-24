@@ -421,6 +421,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final byte[] mirrorBatchBuf = new byte[64 * 1024];
     /** Does {@code WorldWrite.act}; server thread only. */
     private final WorldActs acts;
+    private final Mc264PlayerOps playerOps;
     /** Server-safe {@code marrow:bulk} ({@code MBL1}) bridge with isolated server/client schedulers. */
     private final Mc264BulkNet bulkNet;
     /** Server-safe {@code MWQ1} async saved-chunk and ephemeral terrain-preview executor (#363, #364). */
@@ -691,6 +692,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.clientRecipes = this.runtime.isDedicatedServer() ? null : new Mc264ClientRecipes();
         this.playerTab = this.runtime.isDedicatedServer() ? null : new Mc264PlayerTab();
         this.acts = new WorldActs(this.runtime);
+        this.playerOps = new Mc264PlayerOps(this.runtime);
         this.bulkNet = new Mc264BulkNet(this.runtime);
         this.worldQuery = new Mc264WorldQuery(this.runtime);
         this.stackSerializer = new Mc264StackSerializer(
@@ -702,6 +704,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public static Mc264Adapter active() {
         return active;
+    }
+
+    MinecraftServer currentServer() {
+        return this.server;
+    }
+
+    Mc264PlayerOps playerOps() {
+        return this.playerOps;
     }
 
     public HostCoreRuntime runtime() {
@@ -803,6 +813,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setHeldStackMetaResolver(obj ->
             obj instanceof ItemStack stack ? internItemStackMeta(stack) : ComponentInternBridge.META_ID_EMPTY);
         runtime.setServerCommandListener(this);
+        runtime.setHostSyncCallHandler((op, in, inLen, out, outCap) ->
+            playerOps.handleSyncCall(this.server, this, op, in, inLen, out, outCap));
         runtime.installDefaultNetS2cSender(defaultNetS2cSender);
         if (!runtime.isDedicatedServer()) {
             runtime.installDefaultNetC2sSender(defaultNetC2sSender);
@@ -943,6 +955,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setHeldStackMetaResolver(null);
         clearPatchMetaCache();
         runtime.setClientResourceReloader(null);
+        runtime.setHostSyncCallHandler(null);
+        playerOps.onDetach();
         runtime.setServerCommandListener(null);
         runtime.setClientCommandListener(null);
         audio.shutdown();
@@ -1913,6 +1927,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             serverMiningScratch = new Mc264BlockFacts.MiningScratch();
         }
         publishPlayerMining(players, mirrorBatchBuf, serverMiningScratch, tick);
+        playerOps.publishPlayerExt(players, mirrorBatchBuf, tick, 0, this.server);
     }
 
     private void streamClientEntityMirror(Minecraft mc) {
@@ -1947,6 +1962,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 clientMiningScratch = new Mc264BlockFacts.MiningScratch();
             }
             publishPlayerMining(clientMirrorPlayers, clientMirrorBatchBuf, clientMiningScratch, tick);
+            playerOps.publishPlayerExt(clientMirrorPlayers, clientMirrorBatchBuf, tick, 0, null);
             if (runtime.isWorldReadActive()) {
                 clientEntityExtras.sync(clientMirrorEntities, this, runtime, tick);
             } else {
@@ -1985,6 +2001,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 fallbackMode, MEM1_FLAG_OWN_PLAYER);
             publishPlayerVitals(clientMirrorPlayers, clientMirrorBatchBuf, tick, local, fallbackMode,
                 jumpHeld(mc), this.localCrosshair, MEM1_FLAG_OWN_PLAYER);
+            playerOps.publishPlayerExt(clientMirrorPlayers, clientMirrorBatchBuf, tick, MEM1_FLAG_OWN_PLAYER, null);
         } finally {
             clientMirrorPlayers.clear();
         }
@@ -2235,7 +2252,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     | (abilities != null && abilities.flying ? PlayerInvSync.PLAYER_FLAG_FLYING : 0)
                     | (p.isSleeping() ? PlayerInvSync.PLAYER_FLAG_SLEEPING : 0)
                     | (p.isDeadOrDying() ? PlayerInvSync.PLAYER_FLAG_DEAD : 0)
-                    | (jumping ? PlayerInvSync.PLAYER_FLAG_JUMPING : 0);
+                    | (jumping ? PlayerInvSync.PLAYER_FLAG_JUMPING : 0)
+                    | (abilities != null && abilities.invulnerable ? PlayerInvSync.PLAYER_FLAG_INVULNERABLE : 0)
+                    | (p.isFullyFrozen() ? PlayerInvSync.PLAYER_FLAG_FULLY_FROZEN : 0);
                 GameType gm;
                 if (p instanceof ServerPlayer sp && sp.gameMode != null) {
                     gm = sp.gameMode.getGameModeForPlayer();
@@ -2916,6 +2935,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         boolean ok = sp.teleportTo(dst, x, y, z, java.util.Set.of(), yaw, pitch, false);
                         if (ok) {
                             sp.resetFallDistance();
+                            if (runtime.isEntityMirrorActive()) {
+                                streamJoinedPlayer(sp);
+                            }
                         }
                         yield ok;
                     }
@@ -2971,6 +2993,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 yield false;
             }
             case HostAbi.CMD_SERVER_SOUND -> handleServerSoundCommand(flags, payload, offset, length);
+            case HostAbi.CMD_PLAYER_OP -> playerOps.handlePlayerOp(srv, this, payload, offset, length);
             case HostAbi.CMD_CHUNK_FORCE -> {
                 if (length < HostAbi.CMD_CHUNK_FORCE_BYTES) {
                     yield false;
@@ -3112,7 +3135,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    private void forceRepublishServerPlayerInventory(ServerPlayer sp, long eid) {
+    void forceRepublishServerPlayerInventory(ServerPlayer sp, long eid) {
         Long key = Long.valueOf(eid);
         serverPlayerInvHashes.remove(key);
         encodePlayerInventory(sp, serverInvBuf, 0);
@@ -4183,6 +4206,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 serverWorldMetaWasActive = false;
                 warnedSignSyncOverflow = false;
                 warnedSignBudgetFull = false;
+                playerOps.resetPublishedMeta();
                 runtime.clearWorldMetaMirror();
                 clientBlockAcks.markUnpublished();
             }
@@ -4190,6 +4214,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         serverWorldMetaWasActive = true;
         syncServerWorldInfo(srv);
+        playerOps.syncServerMeta(srv);
         if (tr == WorldMetaCodec.SignSyncTracker.ActiveTransition.SCAN) {
             scanLoadedServerSigns(srv);
         }
@@ -4215,6 +4240,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         serverWorldMetaWasActive = false;
         warnedSignSyncOverflow = false;
         warnedSignBudgetFull = false;
+        playerOps.resetPublishedMeta();
     }
 
     private void clearServerWorldMetaOnStop() {
@@ -5575,6 +5601,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         nextSoundDefId = Math.max(nextSoundDefId, sounds.length);
         registered += registerLoadedSounds(sounds);
         registered += registerLoadedParticles(runtime.particleDefs());
+        registered += playerOps.registerCustomStats(runtime.customStatDefs());
+        playerOps.refreshAlwaysEatEffects(runtime.effectDefs());
         McntDefs.CreativeTabDef[] tabs = runtime.creativeTabDefs();
         nextTabDefId = Math.max(nextTabDefId, tabs.length);
         registered += registerLoadedCreativeTabs(tabs, itemsByDefId, registeredModItems, false);
@@ -6549,7 +6577,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return h;
     }
 
-    private long itemHash(Item item) {
+    long itemHash(Item item) {
         if (item == null) {
             return 0L;
         }
@@ -10646,6 +10674,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.worldQuery.onServerStop();
             ad.xraySync.onServerStop(ad.runtime);
             Mc264WorldgenAdditions.reset();
+            ad.playerOps.onServerStop();
             EntityMoves.stop(srv);
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();
@@ -11507,6 +11536,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.runtime.isEntityMirrorActive()) {
             ad.streamJoinedPlayer(player);
         }
+        ad.playerOps.onPlayerJoin(player);
         ad.pushPlayerEvent(HostAbi.EV_PLAYER_JOIN, player);
         ad.runtime.dispatchIfActive(HostAbi.HOOK_PLAYER_JOIN);
     }
@@ -11765,6 +11795,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.playerInvSync().removePlayer(eid);
             ad.bulkNet.onPlayerLeave(player);
             ad.xraySync.onPlayerLeave(player.getUUID(), ad.runtime);
+            ad.playerOps.onPlayerLeave(player);
         }
         // Dismount before PlayerList.remove saves playerdata or applies UNLOADED_WITH_PLAYER so a
         // non-saveable MarrowEntity (even nested under a saveable root vehicle) is never written

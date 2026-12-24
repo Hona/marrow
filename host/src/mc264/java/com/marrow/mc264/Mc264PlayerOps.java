@@ -1,0 +1,1045 @@
+package com.marrow.mc264;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
+import com.google.gson.JsonParser;
+import com.marrow.bridge.MarrowFoodDataAccess;
+import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.HudBridgeCodec;
+import com.marrow.hostcore.McntDefs;
+import com.marrow.hostcore.PlayerInvSync;
+import com.marrow.hostcore.PlayerOpsCodec;
+import com.marrow.hostcore.WorldMetaCodec;
+import com.marrow.hostcore.Xxh64;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JsonOps;
+import it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import net.minecraft.advancements.AdvancementHolder;
+import net.minecraft.advancements.AdvancementProgress;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Registry;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.ComponentSerialization;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.dedicated.DedicatedServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.permissions.PermissionSet;
+import net.minecraft.server.permissions.Permissions;
+import net.minecraft.server.players.PlayerList;
+import net.minecraft.stats.StatFormatter;
+import net.minecraft.stats.Stats;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.food.FoodData;
+import net.minecraft.world.inventory.PlayerEnderChestContainer;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.SwingAnimation;
+import net.minecraft.world.item.component.TooltipDisplay;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.border.WorldBorder;
+import net.minecraft.world.level.gamerules.GameRule;
+import net.minecraft.world.level.gamerules.GameRuleTypeVisitor;
+import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.level.storage.LevelData;
+
+/**
+ * Common (dedicated-server-safe) Minecraft {@code 26.4.1} bridge for extended player vitals,
+ * {@code GameRules}, world-border/spawn-protection bounds, Ender Chest revision/slot reads,
+ * custom statistics, {@code EFF_FLAG_ALLOW_ALWAYS_EAT}, and {@link HostAbi#CMD_PLAYER_OP}.
+ *
+ * <p>Contains zero client-only references so {@code DedicatedServerTest} passes cleanly.
+ */
+public final class Mc264PlayerOps {
+    private static final int MEM1_MAGIC = 0x314D_454D;
+    private static final int MEM1_HEADER_BYTES = 16;
+    private static final int MEM1_PLAYER_EXT_HEADER_BYTES = 4;
+    private static final int MEM1_TARGET_BATCH_BYTES = 61440;
+
+    private static volatile Set<Identifier> alwaysEatEffects = Collections.emptySet();
+
+    private final HostCoreRuntime runtime;
+    private final Int2LongOpenHashMap gameRuleHashes = new Int2LongOpenHashMap();
+    private final Int2LongOpenHashMap dimBoundsHashes = new Int2LongOpenHashMap();
+    private final IntOpenHashSet seenDims = new IntOpenHashSet();
+    private final IdentityHashMap<PlayerEnderChestContainer, Long> enderChestOwners = new IdentityHashMap<>();
+    private final Long2LongOpenHashMap enderChestRevs = new Long2LongOpenHashMap();
+    private final Long2LongOpenHashMap publishedEnderChestRevs = new Long2LongOpenHashMap();
+    private final Long2ObjectOpenHashMap<Block> blocksByHash = new Long2ObjectOpenHashMap<>();
+    private final Long2ObjectOpenHashMap<Identifier> customStatsByHash = new Long2ObjectOpenHashMap<>();
+    private final ArrayList<RuleEntry> ruleScratch = new ArrayList<>(64);
+    private byte[] metaScratch;
+    private int cachedBlockRegSize = -1;
+    private int cachedCustomStatRegSize = -1;
+
+    private record RuleEntry(long hash, int value, int kind) {}
+
+    Mc264PlayerOps(HostCoreRuntime runtime) {
+        this.runtime = runtime;
+    }
+
+    private byte[] ensureMetaScratch() {
+        if (metaScratch == null) {
+            metaScratch = new byte[WorldMetaCodec.MAX_RECORD_BYTES];
+        }
+        return metaScratch;
+    }
+
+    /** Registers loaded {@code MCST} custom statistics into {@code BuiltInRegistries.CUSTOM_STAT} before freeze. */
+    int registerCustomStats(McntDefs.CustomStatDef[] defs) {
+        if (defs == null || defs.length == 0) {
+            return 0;
+        }
+        int count = 0;
+        for (McntDefs.CustomStatDef sd : defs) {
+            Identifier parsed = Identifier.tryParse(sd.id());
+            if (parsed == null) {
+                runtime.diagnostics().warn("MCNT_STAT_ID", "Skipping invalid custom stat ID: " + sd.id());
+                continue;
+            }
+            StatFormatter fmt = switch (sd.formatter()) {
+                case McntDefs.STAT_FMT_DIVIDE_BY_TEN -> StatFormatter.DIVIDE_BY_TEN;
+                case McntDefs.STAT_FMT_DISTANCE -> StatFormatter.DISTANCE;
+                case McntDefs.STAT_FMT_TIME -> StatFormatter.TIME;
+                default -> StatFormatter.DEFAULT;
+            };
+            if (!BuiltInRegistries.CUSTOM_STAT.containsKey(parsed)) {
+                Registry.register(BuiltInRegistries.CUSTOM_STAT, parsed, parsed);
+                count++;
+            }
+            Stats.CUSTOM.get(parsed, fmt);
+        }
+        if (count > 0) {
+            cachedCustomStatRegSize = -1;
+        }
+        return count;
+    }
+
+    /** Rebuilds the zero-tax set of {@code EffectDef} IDs carrying {@link McntDefs#EFF_FLAG_ALLOW_ALWAYS_EAT}. */
+    void refreshAlwaysEatEffects(McntDefs.EffectDef[] defs) {
+        if (defs == null || defs.length == 0) {
+            alwaysEatEffects = Collections.emptySet();
+            return;
+        }
+        Set<Identifier> next = null;
+        for (McntDefs.EffectDef ed : defs) {
+            if (ed != null && (ed.flags & McntDefs.EFF_FLAG_ALLOW_ALWAYS_EAT) != 0) {
+                Identifier id = Identifier.tryParse(ed.id);
+                if (id != null) {
+                    if (next == null) {
+                        next = new HashSet<>();
+                    }
+                    next.add(id);
+                }
+            }
+        }
+        alwaysEatEffects = next != null ? Set.copyOf(next) : Collections.emptySet();
+    }
+
+    /**
+     * Head-veto hook on {@code Player.canEat(boolean)}. Returns {@code true} (forcing {@code canEat}
+     * to return {@code true}) when the player has any active effect with {@code EFF_FLAG_ALLOW_ALWAYS_EAT}.
+     */
+    public static boolean shouldAllowAlwaysEat(Player player) {
+        Set<Identifier> allowed = alwaysEatEffects;
+        if (allowed.isEmpty() || player == null) {
+            return false;
+        }
+        for (MobEffectInstance inst : player.getActiveEffects()) {
+            Optional<ResourceKey<MobEffect>> key = inst.getEffect().unwrapKey();
+            if (key.isPresent() && allowed.contains(key.get().identifier())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Tail hook on {@code SimpleContainer.setChanged()} and {@code SimpleContainer.removeItemNoUpdate(int)}.
+     * Fast-exits on non-Ender-Chest containers and bumps the owning player's monotonic revision.
+     */
+    public static void onSimpleContainerChanged(SimpleContainer container) {
+        if (!(container instanceof PlayerEnderChestContainer ec)) {
+            return;
+        }
+        Mc264Adapter ad = Mc264Adapter.active();
+        if (ad == null) {
+            return;
+        }
+        MinecraftServer srv = ad.currentServer();
+        if (srv == null || !srv.isSameThread()) {
+            return;
+        }
+        ad.playerOps().bumpEnderChest(ec);
+    }
+
+    private void bumpEnderChest(PlayerEnderChestContainer ec) {
+        Long eidObj = enderChestOwners.get(ec);
+        if (eidObj == null) {
+            return;
+        }
+        long eid = eidObj.longValue();
+        long prev = enderChestRevs.get(eid);
+        long next = prev <= 0L ? 1L : prev + 1L;
+        enderChestRevs.put(eid, next);
+    }
+
+    /** Reads {@code FoodData.exhaustionLevel} via the injected {@link MarrowFoodDataAccess} interface. */
+    public static float readExhaustion(FoodData foodData) {
+        if (foodData instanceof MarrowFoodDataAccess acc) {
+            float v = acc.marrow$getExhaustion();
+            return Float.isFinite(v) && v >= 0.0f ? v : 0.0f;
+        }
+        return 0.0f;
+    }
+
+    /** Writes {@code FoodData.exhaustionLevel} via the injected {@link MarrowFoodDataAccess} interface. */
+    public static boolean writeExhaustion(FoodData foodData, float value) {
+        if (!(foodData instanceof MarrowFoodDataAccess acc) || !Float.isFinite(value)) {
+            return false;
+        }
+        float clamped = Math.max(0.0f, Math.min(40.0f, value));
+        acc.marrow$setExhaustion(clamped);
+        return true;
+    }
+
+    /** Maps a {@link PermissionSet} to vanilla's {@code 0..=4} command permission level. */
+    public static int permissionLevel(PermissionSet permissions) {
+        if (permissions == null) {
+            return 0;
+        }
+        return permissions.hasPermission(Permissions.COMMANDS_OWNER) ? 4
+            : permissions.hasPermission(Permissions.COMMANDS_ADMIN) ? 3
+            : permissions.hasPermission(Permissions.COMMANDS_GAMEMASTER) ? 2
+            : permissions.hasPermission(Permissions.COMMANDS_MODERATOR) ? 1
+            : 0;
+    }
+
+    /** Publishes {@code MEM1_FLAG_HAS_PLAYER_EXT} records for {@code players}. */
+    void publishPlayerExt(
+        List<? extends Player> players,
+        byte[] buf,
+        int tick,
+        int sourceFlags,
+        MinecraftServer srv
+    ) {
+        int pCount = Math.min(players.size(), PlayerInvSync.MAX_PLAYERS);
+        if (pCount <= 0) {
+            return;
+        }
+        int maxPerBatch = (MEM1_TARGET_BATCH_BYTES - MEM1_HEADER_BYTES - MEM1_PLAYER_EXT_HEADER_BYTES)
+            / PlayerInvSync.PLAYER_EXT_RECORD_BYTES;
+        if (maxPerBatch <= 0) {
+            return;
+        }
+        PlayerList playerList = srv != null ? srv.getPlayerList() : null;
+        int idx = 0;
+        while (idx < pCount) {
+            int n = Math.min(maxPerBatch, pCount - idx);
+            int pos = MEM1_HEADER_BYTES + MEM1_PLAYER_EXT_HEADER_BYTES;
+            int written = 0;
+            for (int i = 0; i < n; i++) {
+                Player p = players.get(idx + i);
+                if (p == null) {
+                    continue;
+                }
+                long eid = Mc264Adapter.liveEntityId(p.getId());
+                FoodData fd = p.getFoodData();
+                boolean hasExh = fd instanceof MarrowFoodDataAccess;
+                float exh = hasExh ? readExhaustion(fd) : 0.0f;
+                float eye = p.getEyeHeight();
+                int perm = permissionLevel(p.permissions());
+                int extFlags = 0;
+                if (hasExh) {
+                    extFlags |= PlayerInvSync.PLAYER_EXT_FLAG_HAS_EXHAUSTION;
+                }
+                if (playerList != null && p instanceof ServerPlayer sp && playerList.isOp(sp.nameAndId())) {
+                    extFlags |= PlayerInvSync.PLAYER_EXT_FLAG_IS_OP;
+                }
+                if (shouldAllowAlwaysEat(p)) {
+                    extFlags |= PlayerInvSync.PLAYER_EXT_FLAG_CAN_ALWAYS_EAT;
+                }
+                int w = PlayerInvSync.encodePlayerExtRecord(buf, pos, eid, exh, eye, perm, extFlags);
+                if (w > 0) {
+                    pos += w;
+                    written++;
+                }
+            }
+            if (written > 0) {
+                PlayerOpsCodec.putLe32(buf, 0, MEM1_MAGIC);
+                PlayerOpsCodec.putLe16(buf, 4, sourceFlags | PlayerInvSync.MEM1_FLAG_HAS_PLAYER_EXT);
+                PlayerOpsCodec.putLe16(buf, 6, 0);
+                PlayerOpsCodec.putLe32(buf, 8, 0);
+                PlayerOpsCodec.putLe32(buf, 12, tick);
+                PlayerOpsCodec.putLe16(buf, MEM1_HEADER_BYTES, written);
+                PlayerOpsCodec.putLe16(buf, MEM1_HEADER_BYTES + 2, 0);
+                runtime.publishEntityMirrorBatch(buf, 0, pos);
+            }
+            idx += n;
+        }
+    }
+
+    /** Tracks a joining player's Ender Chest and publishes its initial revision ({@code >= 1}). */
+    void onPlayerJoin(ServerPlayer player) {
+        if (player == null) {
+            return;
+        }
+        long eid = Mc264Adapter.liveEntityId(player.getId());
+        PlayerEnderChestContainer ec = player.getEnderChestInventory();
+        if (ec != null) {
+            enderChestOwners.put(ec, Long.valueOf(eid));
+            if (enderChestRevs.get(eid) <= 0L) {
+                enderChestRevs.put(eid, 1L);
+            }
+            if (runtime.isWorldReadActive()) {
+                publishEnderChestRevIfDirty(eid);
+            }
+        }
+    }
+
+    /** Untracks a leaving player's Ender Chest and clears its mirrored revision. */
+    void onPlayerLeave(ServerPlayer player) {
+        if (player == null) {
+            return;
+        }
+        long eid = Mc264Adapter.liveEntityId(player.getId());
+        PlayerEnderChestContainer ec = player.getEnderChestInventory();
+        if (ec != null) {
+            enderChestOwners.remove(ec);
+        }
+        enderChestRevs.remove(eid);
+        if (publishedEnderChestRevs.remove(eid) != 0L && runtime.isWorldReadActive()) {
+            byte[] buf = ensureMetaScratch();
+            int len = WorldMetaCodec.encodeEnderChestRev(buf, 0, eid, 0L);
+            if (len > 0) {
+                runtime.publishWorldMetaRecord(buf, 0, len);
+            }
+        }
+    }
+
+    /** Resets change-tracking hashes when {@code WorldRead} deactivates or world meta is cleared. */
+    void resetPublishedMeta() {
+        gameRuleHashes.clear();
+        dimBoundsHashes.clear();
+        seenDims.clear();
+        publishedEnderChestRevs.clear();
+    }
+
+    /** Clears all server-scoped state on server stop. */
+    void onServerStop() {
+        resetPublishedMeta();
+        enderChestOwners.clear();
+        enderChestRevs.clear();
+    }
+
+    /** Clears static hooks when the adapter detaches. */
+    void onDetach() {
+        onServerStop();
+        alwaysEatEffects = Collections.emptySet();
+    }
+
+    /** Synchronizes change-tracked per-dimension {@code GameRules}, bounds, and Ender Chest revisions. */
+    void syncServerMeta(MinecraftServer srv) {
+        if (srv == null || !runtime.isWorldReadActive()) {
+            return;
+        }
+        byte[] buf = ensureMetaScratch();
+        seenDims.clear();
+        DedicatedServer ded = srv instanceof DedicatedServer d ? d : null;
+        boolean dedHasOps = ded != null && !ded.getPlayerList().getOps().isEmpty();
+        int dedRadius = ded != null ? Math.max(0, ded.spawnProtectionRadius()) : 0;
+
+        for (ServerLevel level : srv.getAllLevels()) {
+            int dim = Mc264Adapter.dimensionId(level);
+            seenDims.add(dim);
+            syncDimGameRules(level, dim, buf);
+            syncDimBounds(level, dim, dedHasOps, dedRadius, buf);
+        }
+        // Prune unloaded dimensions from local hash caches (WorldInfo remove already clears native side).
+        gameRuleHashes.keySet().removeIf(d -> !seenDims.contains(d));
+        dimBoundsHashes.keySet().removeIf(d -> !seenDims.contains(d));
+        seenDims.clear();
+
+        // Bind any newly respawned/joined ServerPlayer Ender Chest and publish dirty revisions.
+        for (ServerPlayer sp : srv.getPlayerList().getPlayers()) {
+            long eid = Mc264Adapter.liveEntityId(sp.getId());
+            PlayerEnderChestContainer ec = sp.getEnderChestInventory();
+            if (ec == null) {
+                continue;
+            }
+            Long prevOwner = enderChestOwners.get(ec);
+            if (prevOwner == null || prevOwner.longValue() != eid) {
+                enderChestOwners.put(ec, Long.valueOf(eid));
+                long prevRev = enderChestRevs.get(eid);
+                enderChestRevs.put(eid, prevRev <= 0L ? 1L : prevRev + 1L);
+            }
+            publishEnderChestRevIfDirty(eid);
+        }
+    }
+
+    private void publishEnderChestRevIfDirty(long eid) {
+        long rev = enderChestRevs.get(eid);
+        if (rev <= 0L || publishedEnderChestRevs.get(eid) == rev) {
+            return;
+        }
+        byte[] buf = ensureMetaScratch();
+        int len = WorldMetaCodec.encodeEnderChestRev(buf, 0, eid, rev);
+        if (len > 0 && runtime.publishWorldMetaRecord(buf, 0, len)) {
+            publishedEnderChestRevs.put(eid, rev);
+        }
+    }
+
+    private void syncDimGameRules(ServerLevel level, int dim, byte[] buf) {
+        GameRules rules = level.getGameRules();
+        if (rules == null) {
+            return;
+        }
+        ruleScratch.clear();
+        rules.visitGameRuleTypes(new GameRuleTypeVisitor() {
+            @Override
+            public void visitBoolean(GameRule<Boolean> rule) {
+                Identifier id = rule.getIdentifier();
+                if (id == null) {
+                    return;
+                }
+                Boolean v = rules.get(rule);
+                ruleScratch.add(new RuleEntry(
+                    Xxh64.hash(id.toString()),
+                    Boolean.TRUE.equals(v) ? 1 : 0,
+                    WorldMetaCodec.GAME_RULE_KIND_BOOL
+                ));
+            }
+
+            @Override
+            public void visitInteger(GameRule<Integer> rule) {
+                Identifier id = rule.getIdentifier();
+                if (id == null) {
+                    return;
+                }
+                Integer v = rules.get(rule);
+                ruleScratch.add(new RuleEntry(
+                    Xxh64.hash(id.toString()),
+                    v != null ? v.intValue() : 0,
+                    WorldMetaCodec.GAME_RULE_KIND_INT
+                ));
+            }
+        });
+        long digest = 0x9E37_79B9_7F4A_7C15L ^ ruleScratch.size();
+        for (int i = 0; i < ruleScratch.size(); i++) {
+            RuleEntry e = ruleScratch.get(i);
+            long mix = e.hash() ^ (Integer.toUnsignedLong(e.value()) * 0xBF58_476D_1CE4_E5B9L) ^ ((long) e.kind() << 56);
+            digest = Long.rotateLeft(digest ^ mix, 27) * 0x94D0_49BB_1331_11EBL + 0x52DCE729L;
+        }
+        if (gameRuleHashes.containsKey(dim) && gameRuleHashes.get(dim) == digest) {
+            return;
+        }
+        int total = ruleScratch.size();
+        int idx = 0;
+        boolean first = true;
+        boolean allOk = true;
+        do {
+            int n = Math.min(WorldMetaCodec.GAME_RULES_MAX_BATCH, total - idx);
+            int flags = first ? WorldMetaCodec.GAME_RULES_FLAG_REPLACE : 0;
+            WorldMetaCodec.encodeGameRulesHeader(buf, 0, dim, n, flags);
+            for (int i = 0; i < n; i++) {
+                RuleEntry e = ruleScratch.get(idx + i);
+                WorldMetaCodec.encodeGameRuleEntry(
+                    buf,
+                    WorldMetaCodec.GAME_RULES_SET_HEADER_BYTES + i * WorldMetaCodec.GAME_RULE_ENTRY_BYTES,
+                    e.hash(),
+                    e.value(),
+                    e.kind()
+                );
+            }
+            int len = WorldMetaCodec.GAME_RULES_SET_HEADER_BYTES + n * WorldMetaCodec.GAME_RULE_ENTRY_BYTES;
+            if (!runtime.publishWorldMetaRecord(buf, 0, len)) {
+                allOk = false;
+                break;
+            }
+            first = false;
+            idx += n;
+        } while (idx < total);
+        if (allOk) {
+            gameRuleHashes.put(dim, digest);
+        }
+    }
+
+    private void syncDimBounds(ServerLevel level, int dim, boolean dedHasOps, int dedRadius, byte[] buf) {
+        WorldBorder wb = level.getWorldBorder();
+        if (wb == null) {
+            return;
+        }
+        int flags = 0;
+        int sx = 0;
+        int sz = 0;
+        int radius = 0;
+        if (dedHasOps && dedRadius > 0) {
+            LevelData.RespawnData rd = level.getRespawnData();
+            if (rd != null && level.dimension() == rd.dimension()) {
+                BlockPos sp = rd.pos();
+                if (sp != null) {
+                    flags = WorldMetaCodec.DIM_BOUNDS_FLAG_SPAWN_PROT_ACTIVE;
+                    sx = sp.getX();
+                    sz = sp.getZ();
+                    radius = dedRadius;
+                }
+            }
+        }
+        int len = WorldMetaCodec.encodeDimBoundsSet(
+            buf, 0, dim, flags,
+            wb.getMinX(), wb.getMinZ(), wb.getMaxX(), wb.getMaxZ(),
+            level.getMinY(), level.getHeight(),
+            sx, sz, radius
+        );
+        if (len <= 0) {
+            return;
+        }
+        long h = Xxh64.hash(buf, 0, len, 0L);
+        if (dimBoundsHashes.containsKey(dim) && dimBoundsHashes.get(dim) == h) {
+            return;
+        }
+        if (runtime.publishWorldMetaRecord(buf, 0, len)) {
+            dimBoundsHashes.put(dim, h);
+        }
+    }
+
+    private static ServerPlayer findPlayerByMcId(MinecraftServer srv, int mcId) {
+        if (srv == null || mcId == 0) {
+            return null;
+        }
+        for (ServerPlayer sp : srv.getPlayerList().getPlayers()) {
+            if (sp.getId() == mcId) {
+                return sp;
+            }
+        }
+        return null;
+    }
+
+    /** Executes one {@link HostAbi#CMD_PLAYER_OP} record on the server thread. */
+    boolean handlePlayerOp(MinecraftServer srv, Mc264Adapter adapter, byte[] payload, int offset, int length) {
+        if (srv == null || length < HostAbi.CMD_PLAYER_OP_MIN_BYTES) {
+            return false;
+        }
+        int subOp = PlayerOpsCodec.le16(payload, offset);
+        int subFlags = PlayerOpsCodec.le16(payload, offset + 2);
+        int mcId = PlayerOpsCodec.le32(payload, offset + 4);
+        if (subOp == PlayerOpsCodec.SUB_MESSAGE) {
+            return handleMessage(srv, mcId, payload, offset, length);
+        }
+        ServerPlayer sp = findPlayerByMcId(srv, mcId);
+        if (sp == null) {
+            // Player disconnected between hook emission and drain; treat as consumed.
+            return true;
+        }
+        return switch (subOp) {
+            case PlayerOpsCodec.SUB_ADD_EXHAUSTION -> {
+                if (length != 12) {
+                    yield false;
+                }
+                float delta = Float.intBitsToFloat(PlayerOpsCodec.le32(payload, offset + 8));
+                if (Float.isFinite(delta) && delta > 0.0f) {
+                    sp.causeFoodExhaustion(delta);
+                }
+                yield true;
+            }
+            case PlayerOpsCodec.SUB_SET_FOOD -> {
+                if (length != 20) {
+                    yield false;
+                }
+                int mask = subFlags;
+                if ((mask & ~PlayerOpsCodec.FOOD_MASK_ALL) != 0 || (mask & PlayerOpsCodec.FOOD_MASK_FIELDS) == 0) {
+                    yield false;
+                }
+                int food = PlayerOpsCodec.le32(payload, offset + 8);
+                float sat = Float.intBitsToFloat(PlayerOpsCodec.le32(payload, offset + 12));
+                float exh = Float.intBitsToFloat(PlayerOpsCodec.le32(payload, offset + 16));
+                boolean isAdd = (mask & PlayerOpsCodec.FOOD_MASK_ADD) != 0;
+                FoodData fd = sp.getFoodData();
+                if ((mask & PlayerOpsCodec.FOOD_MASK_FOOD) != 0) {
+                    long nf = isAdd ? ((long) fd.getFoodLevel() + food) : food;
+                    if (isAdd || (food >= 0 && food <= 20)) {
+                        fd.setFoodLevel((int) Math.max(0L, Math.min(20L, nf)));
+                    }
+                }
+                if ((mask & PlayerOpsCodec.FOOD_MASK_SATURATION) != 0 && Float.isFinite(sat)) {
+                    if (isAdd) {
+                        float cap = fd.getFoodLevel();
+                        fd.setSaturation(Math.max(0.0f, Math.min(cap, fd.getSaturationLevel() + sat)));
+                    } else if (sat >= 0.0f) {
+                        fd.setSaturation(Math.min(20.0f, sat));
+                    }
+                }
+                if ((mask & PlayerOpsCodec.FOOD_MASK_EXHAUSTION) != 0 && Float.isFinite(exh)) {
+                    float next = isAdd ? (readExhaustion(fd) + exh) : exh;
+                    if (isAdd || exh >= 0.0f) {
+                        writeExhaustion(fd, next);
+                    }
+                }
+                yield true;
+            }
+            case PlayerOpsCodec.SUB_HEAL -> {
+                if (length != 12) {
+                    yield false;
+                }
+                float amount = Float.intBitsToFloat(PlayerOpsCodec.le32(payload, offset + 8));
+                if (Float.isFinite(amount) && amount > 0.0f) {
+                    sp.heal(Math.min(amount, sp.getMaxHealth()));
+                }
+                yield true;
+            }
+            case PlayerOpsCodec.SUB_SET_HEALTH -> {
+                if (length != 12) {
+                    yield false;
+                }
+                float health = Float.intBitsToFloat(PlayerOpsCodec.le32(payload, offset + 8));
+                if (Float.isFinite(health) && health >= 0.0f) {
+                    sp.setHealth(Math.min(health, sp.getMaxHealth()));
+                }
+                yield true;
+            }
+            case PlayerOpsCodec.SUB_CLEAR_EFFECTS -> {
+                if (length != 8) {
+                    yield false;
+                }
+                sp.removeAllEffects();
+                yield true;
+            }
+            case PlayerOpsCodec.SUB_CLEAR_FIRE -> {
+                if (length != 8) {
+                    yield false;
+                }
+                sp.clearFire();
+                yield true;
+            }
+            case PlayerOpsCodec.SUB_SWING -> {
+                if (length != 12) {
+                    yield false;
+                }
+                int handCode = payload[offset + 8] & 0xFF;
+                if (handCode > PlayerOpsCodec.HAND_OFF) {
+                    yield false;
+                }
+                InteractionHand hand = handCode == PlayerOpsCodec.HAND_OFF
+                    ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+                ItemStack held = sp.getItemInHand(hand);
+                SwingAnimation anim = held != null ? held.getInteractAnimation() : null;
+                sp.swing(hand, anim != null ? anim : SwingAnimation.DEFAULT, true);
+                yield true;
+            }
+            case PlayerOpsCodec.SUB_AWARD_STAT -> {
+                if (length != 24) {
+                    yield false;
+                }
+                int statType = payload[offset + 8] & 0xFF;
+                int amount = PlayerOpsCodec.le32(payload, offset + 12);
+                long targetHash = PlayerOpsCodec.le64(payload, offset + 16);
+                if (amount > 0 && targetHash != 0L) {
+                    awardStat(sp, adapter, statType, targetHash, amount);
+                }
+                yield true;
+            }
+            case PlayerOpsCodec.SUB_GRANT_ADVANCEMENT -> {
+                if (length < 12) {
+                    yield false;
+                }
+                int advLen = PlayerOpsCodec.le16(payload, offset + 8);
+                int critLen = PlayerOpsCodec.le16(payload, offset + 10);
+                if (advLen == 0
+                    || advLen > PlayerOpsCodec.ADVANCEMENT_STR_MAX_BYTES
+                    || critLen > PlayerOpsCodec.ADVANCEMENT_STR_MAX_BYTES
+                    || 12 + advLen + critLen != length) {
+                    yield false;
+                }
+                String advId = new String(payload, offset + 12, advLen, StandardCharsets.UTF_8);
+                String crit = critLen > 0
+                    ? new String(payload, offset + 12 + advLen, critLen, StandardCharsets.UTF_8)
+                    : "";
+                Identifier ident = Identifier.tryParse(advId);
+                if (ident == null) {
+                    yield true;
+                }
+                AdvancementHolder holder = srv.getAdvancements().get(ident);
+                if (holder == null) {
+                    yield true;
+                }
+                if (crit.isEmpty()) {
+                    AdvancementProgress prog = sp.getAdvancements().getOrStartProgress(holder);
+                    if (!prog.isDone()) {
+                        List<String> rem = new ArrayList<>();
+                        for (String c : prog.getRemainingCriteria()) {
+                            rem.add(c);
+                        }
+                        for (String c : rem) {
+                            sp.getAdvancements().award(holder, c);
+                        }
+                    }
+                } else {
+                    sp.getAdvancements().award(holder, crit);
+                }
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
+    private boolean handleMessage(MinecraftServer srv, int mcId, byte[] payload, int offset, int length) {
+        if (length < 12) {
+            return false;
+        }
+        int kind = payload[offset + 8] & 0xFF;
+        int fmt = payload[offset + 9] & 0xFF;
+        int textLen = PlayerOpsCodec.le16(payload, offset + 10);
+        if (textLen > PlayerOpsCodec.MSG_MAX_BYTES || 12 + textLen != length) {
+            return false;
+        }
+        if (kind != HudBridgeCodec.MSG_KIND_SYSTEM && kind != HudBridgeCodec.MSG_KIND_ACTIONBAR) {
+            return false;
+        }
+        String text = new String(payload, offset + 12, textLen, StandardCharsets.UTF_8);
+        Component comp = buildComponent(srv, fmt, text);
+        if (comp == null) {
+            return true;
+        }
+        if (mcId == 0) {
+            if (kind == HudBridgeCodec.MSG_KIND_SYSTEM) {
+                srv.sendSystemMessage(comp);
+            }
+            return true;
+        }
+        ServerPlayer sp = findPlayerByMcId(srv, mcId);
+        if (sp == null) {
+            return true;
+        }
+        boolean overlay = kind == HudBridgeCodec.MSG_KIND_ACTIONBAR;
+        sp.sendSystemMessage(comp, overlay);
+        return true;
+    }
+
+    private Component buildComponent(MinecraftServer srv, int fmt, String text) {
+        return switch (fmt) {
+            case PlayerOpsCodec.MSG_FMT_LITERAL -> Component.literal(text);
+            case PlayerOpsCodec.MSG_FMT_TRANSLATABLE -> Component.translatable(text);
+            case PlayerOpsCodec.MSG_FMT_JSON -> {
+                try {
+                    JsonElement elem = JsonParser.parseString(text);
+                    if (!isSafeJsonComponent(elem, 0)) {
+                        runtime.diagnostics().warn(
+                            "PLAYER_MSG_JSON_REJECTED",
+                            "Rejected JSON player message containing click_event or exceeding depth limit"
+                        );
+                        yield null;
+                    }
+                    DataResult<Component> res = ComponentSerialization.CODEC.parse(
+                        srv.registryAccess().createSerializationContext(JsonOps.INSTANCE),
+                        elem
+                    );
+                    yield res.result().orElse(null);
+                } catch (JsonParseException e) {
+                    runtime.diagnostics().warn("PLAYER_MSG_JSON_BAD", "Malformed JSON player message: " + e.getMessage());
+                    yield null;
+                }
+            }
+            default -> null;
+        };
+    }
+
+    /** Rejects JSON components with {@code click_event}/{@code clickEvent} or excessive nesting depth. */
+    static boolean isSafeJsonComponent(JsonElement elem, int depth) {
+        if (depth > PlayerOpsCodec.JSON_COMPONENT_MAX_DEPTH) {
+            return false;
+        }
+        if (elem == null || elem.isJsonNull() || elem.isJsonPrimitive()) {
+            return true;
+        }
+        if (elem.isJsonArray()) {
+            JsonArray arr = elem.getAsJsonArray();
+            for (int i = 0; i < arr.size(); i++) {
+                if (!isSafeJsonComponent(arr.get(i), depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (elem.isJsonObject()) {
+            JsonObject obj = elem.getAsJsonObject();
+            for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
+                String k = entry.getKey();
+                if ("click_event".equals(k) || "clickEvent".equals(k)) {
+                    return false;
+                }
+                if (!isSafeJsonComponent(entry.getValue(), depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private void awardStat(ServerPlayer sp, Mc264Adapter adapter, int statType, long targetHash, int amount) {
+        switch (statType) {
+            case PlayerOpsCodec.STAT_BLOCK_MINED -> {
+                Block b = resolveBlockByHash(targetHash);
+                if (b != null && b != Blocks.AIR) {
+                    sp.awardStat(Stats.BLOCK_MINED.get(b), amount);
+                }
+            }
+            case PlayerOpsCodec.STAT_ITEM_USED,
+                 PlayerOpsCodec.STAT_ITEM_CRAFTED,
+                 PlayerOpsCodec.STAT_ITEM_BROKEN,
+                 PlayerOpsCodec.STAT_ITEM_PICKED_UP,
+                 PlayerOpsCodec.STAT_ITEM_DROPPED -> {
+                Item item = adapter.resolveItemByHash(targetHash);
+                if (item == null || item == Items.AIR) {
+                    return;
+                }
+                switch (statType) {
+                    case PlayerOpsCodec.STAT_ITEM_USED -> sp.awardStat(Stats.ITEM_USED.get(item), amount);
+                    case PlayerOpsCodec.STAT_ITEM_CRAFTED -> sp.awardStat(Stats.ITEM_CRAFTED.get(item), amount);
+                    case PlayerOpsCodec.STAT_ITEM_BROKEN -> sp.awardStat(Stats.ITEM_BROKEN.get(item), amount);
+                    case PlayerOpsCodec.STAT_ITEM_PICKED_UP -> sp.awardStat(Stats.ITEM_PICKED_UP.get(item), amount);
+                    case PlayerOpsCodec.STAT_ITEM_DROPPED -> sp.awardStat(Stats.ITEM_DROPPED.get(item), amount);
+                    default -> {}
+                }
+            }
+            case PlayerOpsCodec.STAT_CUSTOM -> {
+                Identifier id = resolveCustomStatByHash(targetHash);
+                if (id != null) {
+                    sp.awardStat(Stats.CUSTOM.get(id), amount);
+                }
+            }
+            default -> {}
+        }
+    }
+
+    private Block resolveBlockByHash(long hash) {
+        int size = BuiltInRegistries.BLOCK.size();
+        if (size != cachedBlockRegSize) {
+            blocksByHash.clear();
+            for (Identifier key : BuiltInRegistries.BLOCK.keySet()) {
+                blocksByHash.put(Xxh64.hash(key.toString()), BuiltInRegistries.BLOCK.getValue(key));
+            }
+            cachedBlockRegSize = size;
+        }
+        return blocksByHash.get(hash);
+    }
+
+    private Identifier resolveCustomStatByHash(long hash) {
+        int size = BuiltInRegistries.CUSTOM_STAT.size();
+        if (size != cachedCustomStatRegSize) {
+            customStatsByHash.clear();
+            for (Identifier key : BuiltInRegistries.CUSTOM_STAT.keySet()) {
+                Identifier val = BuiltInRegistries.CUSTOM_STAT.getValue(key);
+                if (val != null) {
+                    customStatsByHash.put(Xxh64.hash(key.toString()), val);
+                }
+            }
+            cachedCustomStatRegSize = size;
+        }
+        return customStatsByHash.get(hash);
+    }
+
+    /** Dispatches a synchronous server-thread host upcall from native code. */
+    int handleSyncCall(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        int op,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (srv == null || !srv.isSameThread()) {
+            return -1;
+        }
+        return switch (op) {
+            case PlayerOpsCodec.SYNC_OP_DAMAGE_PLAYER_ITEM ->
+                syncDamagePlayerItem(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_ENDER_CHEST_SLOTS ->
+                syncEnderChestSlots(srv, adapter, in, inLen, out, outCap);
+            default -> -1;
+        };
+    }
+
+    private int syncDamagePlayerItem(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (inLen != PlayerOpsCodec.SYNC_DAMAGE_REQ_BYTES || outCap < PlayerOpsCodec.SYNC_DAMAGE_RESP_BYTES) {
+            return -1;
+        }
+        int mcId = PlayerOpsCodec.le32(in, 0);
+        int rawSlot = PlayerOpsCodec.le16(in, 4);
+        long amountU = Integer.toUnsignedLong(PlayerOpsCodec.le32(in, 8));
+        if (amountU == 0L) {
+            return PlayerOpsCodec.encodeDamageResponse(out, 0, false, false, 0, 0, 0, 0L, 0, 0, 0);
+        }
+        int amount = (int) Math.min(amountU, Integer.MAX_VALUE);
+        ServerPlayer sp = findPlayerByMcId(srv, mcId);
+        if (sp == null) {
+            return PlayerOpsCodec.encodeDamageResponse(out, 0, false, false, 0, 0, 0, 0L, 0, 0, 0);
+        }
+        Inventory inv = sp.getInventory();
+        int selected = inv.getSelectedSlot();
+        int slot;
+        if (rawSlot == PlayerOpsCodec.SLOT_MAIN_HAND) {
+            slot = selected;
+        } else if (rawSlot == PlayerOpsCodec.SLOT_OFF_HAND) {
+            slot = Inventory.SLOT_OFFHAND;
+        } else if (rawSlot >= 0 && rawSlot < PlayerInvSync.PLAYER_INV_SLOTS) {
+            slot = rawSlot;
+        } else {
+            return PlayerOpsCodec.encodeDamageResponse(out, 0, false, false, 0, 0, 0, 0L, 0, 0, 0);
+        }
+        ItemStack stack = inv.getItem(slot);
+        if (stack == null || stack.isEmpty() || !stack.isDamageableItem()) {
+            return PlayerOpsCodec.encodeDamageResponse(out, 0, false, false, slot, 0, 0, 0L, 0, 0, 0);
+        }
+        int maxDmg = Math.max(0, stack.getMaxDamage());
+        if (maxDmg == 0) {
+            return PlayerOpsCodec.encodeDamageResponse(out, 0, false, false, slot, 0, 0, 0L, 0, 0, 0);
+        }
+        if (sp.hasInfiniteMaterials()) {
+            int rem = Math.max(0, maxDmg - stack.getDamageValue());
+            return PlayerOpsCodec.encodeDamageResponse(
+                out, 0, false, false, slot, rem, maxDmg,
+                adapter.itemHash(stack.getItem()), stack.getCount(), stack.getMaxStackSize(),
+                adapter.internItemStackMeta(stack)
+            );
+        }
+        EquipmentSlot eq = null;
+        if (slot == selected) {
+            eq = EquipmentSlot.MAINHAND;
+        } else if (slot == Inventory.SLOT_OFFHAND) {
+            eq = EquipmentSlot.OFFHAND;
+        } else {
+            eq = Inventory.EQUIPMENT_SLOT_MAPPING.get(slot);
+        }
+        if (eq != null) {
+            stack.hurtAndBreak(amount, sp, eq);
+        } else {
+            stack.hurtAndBreak(amount, sp.level(), sp, broken -> {
+                if (broken != null && !broken.isEmpty()) {
+                    sp.awardStat(Stats.ITEM_BROKEN.get(broken.getItem()));
+                }
+            });
+        }
+        ItemStack after = inv.getItem(slot);
+        boolean broke = after == null || after.isEmpty();
+        if (broke) {
+            inv.setItem(slot, ItemStack.EMPTY);
+        } else {
+            inv.setChanged();
+        }
+        adapter.forceRepublishServerPlayerInventory(sp, Mc264Adapter.liveEntityId(sp.getId()));
+        if (broke) {
+            return PlayerOpsCodec.encodeDamageResponse(out, 0, true, true, slot, 0, maxDmg, 0L, 0, 0, 0);
+        }
+        int afterMax = Math.max(0, after.getMaxDamage());
+        int rem = Math.max(0, afterMax - after.getDamageValue());
+        return PlayerOpsCodec.encodeDamageResponse(
+            out, 0, true, false, slot, rem, afterMax,
+            adapter.itemHash(after.getItem()), after.getCount(), after.getMaxStackSize(),
+            adapter.internItemStackMeta(after)
+        );
+    }
+
+    private int syncEnderChestSlots(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (inLen != PlayerOpsCodec.SYNC_ENDER_REQ_BYTES || outCap < 8) {
+            return -1;
+        }
+        int mcId = PlayerOpsCodec.le32(in, 0);
+        int reqMax = PlayerOpsCodec.le32(in, 4);
+        ServerPlayer sp = findPlayerByMcId(srv, mcId);
+        if (sp == null) {
+            PlayerOpsCodec.putLe32(out, 0, 0);
+            PlayerOpsCodec.putLe32(out, 4, 0);
+            return 8;
+        }
+        PlayerEnderChestContainer ec = sp.getEnderChestInventory();
+        if (ec == null) {
+            PlayerOpsCodec.putLe32(out, 0, 0);
+            PlayerOpsCodec.putLe32(out, 4, 0);
+            return 8;
+        }
+        int total = Math.min(PlayerOpsCodec.ENDER_CHEST_SLOTS, ec.getContainerSize());
+        int want = Math.max(0, Math.min(total, reqMax));
+        int fit = (outCap - 8) / PlayerOpsCodec.CONTAINER_SLOT_BYTES;
+        int written = Math.min(want, fit);
+        PlayerOpsCodec.putLe32(out, 0, total);
+        PlayerOpsCodec.putLe32(out, 4, written);
+        for (int i = 0; i < written; i++) {
+            ItemStack st = ec.getItem(i);
+            int at = 8 + i * PlayerOpsCodec.CONTAINER_SLOT_BYTES;
+            if (st == null || st.isEmpty()) {
+                PlayerOpsCodec.encodeContainerSlot(out, at, i, 0, 0, 0L, 0, 0, 0);
+                continue;
+            }
+            int flags = 0;
+            if (st.hasFoil()) {
+                flags |= PlayerOpsCodec.CONTAINER_SLOT_FLAG_GLINT;
+            }
+            if (st.has(DataComponents.UNBREAKABLE)) {
+                flags |= PlayerOpsCodec.CONTAINER_SLOT_FLAG_UNBREAKABLE;
+            }
+            if (st.has(DataComponents.CONTAINER)) {
+                flags |= PlayerOpsCodec.CONTAINER_SLOT_FLAG_HAS_CONTAINER;
+            }
+            if (st.has(DataComponents.BUNDLE_CONTENTS)) {
+                flags |= PlayerOpsCodec.CONTAINER_SLOT_FLAG_HAS_BUNDLE;
+            }
+            if (st.has(DataComponents.CONTAINER_LOOT)) {
+                flags |= PlayerOpsCodec.CONTAINER_SLOT_FLAG_HAS_LOOT_TABLE;
+            }
+            TooltipDisplay td = st.get(DataComponents.TOOLTIP_DISPLAY);
+            if (td != null && td.hideTooltip()) {
+                flags |= PlayerOpsCodec.CONTAINER_SLOT_FLAG_HIDE_TOOLTIP;
+            }
+            int maxDmg = st.getMaxDamage();
+            int dmg = maxDmg > 0 ? st.getDamageValue() : 0;
+            int metaId = adapter.internItemStackMeta(st);
+            PlayerOpsCodec.encodeContainerSlot(
+                out, at, i, flags, st.getCount(), adapter.itemHash(st.getItem()), metaId, dmg, maxDmg
+            );
+        }
+        return 8 + written * PlayerOpsCodec.CONTAINER_SLOT_BYTES;
+    }
+}

@@ -380,6 +380,32 @@ void msys_mem_write(uint64_t dst_addr, const uint8_t *src, size_t src_len) {
     memmove((void *)(uintptr_t)dst_addr, src, src_len);
 }
 
+/* Invokes a host-registered synchronous FFM upcall on the calling thread:
+ *   int32_t (*fn)(int32_t op, uint64_t in_addr, int32_t in_len, uint64_t out_addr, int32_t out_cap)
+ * Bounded to 1 MiB per buffer; returns -1 when unbound or out of bounds. */
+int32_t msys_host_sync_call(
+    uint64_t fn_addr,
+    uint32_t op,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_cap
+) {
+    const size_t max_bytes = 1024u * 1024u;
+    if (fn_addr == 0u || (uint64_t)(uintptr_t)fn_addr != fn_addr) return -1;
+    if (in_len > max_bytes || out_cap > max_bytes) return -1;
+    if (in_len > 0u && in_ptr == NULL) return -1;
+    if (out_cap > 0u && out_ptr == NULL) return -1;
+    typedef int32_t (*msys_sync_fn_t)(int32_t, uint64_t, int32_t, uint64_t, int32_t);
+    msys_sync_fn_t fn = NULL;
+    uintptr_t raw = (uintptr_t)fn_addr;
+    memcpy(&fn, &raw, sizeof(fn));
+    if (fn == NULL) return -1;
+    uint64_t in_addr = in_len > 0u ? (uint64_t)(uintptr_t)in_ptr : 0u;
+    uint64_t out_addr = out_cap > 0u ? (uint64_t)(uintptr_t)out_ptr : 0u;
+    return fn((int32_t)op, in_addr, (int32_t)in_len, out_addr, (int32_t)out_cap);
+}
+
 /* Acquire-ordered atomic 64-bit load from an 8-byte-aligned address.
  * Uses only read-only loads so it is safe on read-only mapped pages.
  * Fails closed by returning 0 when addr is null, misaligned, or unrepresentable. */

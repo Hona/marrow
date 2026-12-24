@@ -1632,6 +1632,9 @@ test "CMD_ACT is a server command that preserves ABI_SCHEMA_HASH" {
     let java_src: str = emit_java_host_abi(schema)
     assert blood_src.contains("pub const CMD_ACT: u16 = 41u16") && blood_src.contains("41u16 => CAP_WORLD_WRITE,") && blood_src.contains("41u16 => 96u16,")
     assert java_src.contains("public static final int CMD_ACT = 41;") && java_src.contains("case 41: return CMD_ACT_BYTES;")
+    assert CMD_PLAYER_OP == 45u16 && CMD_PLAYER_OP_MIN_BYTES == 8u64 && additive_cmd_host_status(CMD_PLAYER_OP) == .Some(.Wired)
+    assert blood_src.contains("pub const CMD_PLAYER_OP: u16 = 45u16") && blood_src.contains("45u16 => CAP_WORLD_WRITE,") && blood_src.contains("45u16 => 8u16,")
+    assert java_src.contains("public static final int CMD_PLAYER_OP = 45;") && java_src.contains("case 45: return CMD_PLAYER_OP_MIN_BYTES;")
 }
 
 @budget(max_heap_allocs: 0)

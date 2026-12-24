@@ -272,6 +272,33 @@ pub const PART_FLAG_PHYSICS: u32 = 1u32 << 1u32
 /// `ParticleDef.flags`: render at full brightness regardless of world light.
 pub const PART_FLAG_FULLBRIGHT: u32 = 1u32 << 2u32
 
+/// `EffectDef.flags` bit 0: allows players with this active effect to eat even when hunger is full (`Player.canEat`).
+pub const EFF_FLAG_ALLOW_ALWAYS_EAT: u32 = 1u32 << 0u32
+
+/// `CustomStatDef.formatter`: plain integer (`StatFormatter.DEFAULT`).
+pub const STAT_FMT_DEFAULT: u8 = 0u8
+/// `CustomStatDef.formatter`: value divided by ten (`StatFormatter.DIVIDE_BY_TEN`).
+pub const STAT_FMT_DIVIDE_BY_TEN: u8 = 1u8
+/// `CustomStatDef.formatter`: distance in centimeters (`StatFormatter.DISTANCE`).
+pub const STAT_FMT_DISTANCE: u8 = 2u8
+/// `CustomStatDef.formatter`: duration in ticks (`StatFormatter.TIME`).
+pub const STAT_FMT_TIME: u8 = 3u8
+/// Highest valid `CustomStatDef.formatter` value.
+pub const STAT_FMT_MAX: u8 = 3u8
+
+/// Declarative definition for a custom player statistic stored in the optional trailing `MCST` table.
+@derive(Copy, Eq)
+pub struct CustomStatDef {
+    /// `xxh64("ns:path", 0)` lookup key.
+    pub id_hash: u64
+    /// Byte offset of UTF-8 `"ns:path"` inside the string pool.
+    pub name_off: u32
+    /// Byte length of UTF-8 `"ns:path"` inside the string pool.
+    pub name_len: u32
+    /// Display formatter (`STAT_FMT_*`).
+    pub formatter: u8
+}
+
 /// `DamageTypeDef.scaling`: never scales with world difficulty.
 pub const DMG_SCALE_NEVER: u8 = 0u8
 /// `DamageTypeDef.scaling`: scales when caused by a living non-player attacker.

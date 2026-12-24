@@ -46,6 +46,35 @@ public final class WorldMetaCodec {
     public static final int OP_DIM_NAME_SET = 9;
     /** {@code MWM1} opcode: clear all mirrored dimension names while keeping other metadata ({@code 8 B}). */
     public static final int OP_DIM_NAME_CLEAR = 10;
+    /** {@code MWM1} opcode: insert or replace a batch of {@code GameRule} entries for one dimension ({@code 16 + count * 16 B}). */
+    public static final int OP_GAME_RULES_SET = 11;
+    /** {@code MWM1} opcode: remove all mirrored {@code GameRule} entries for one dimension ({@code 12 B}). */
+    public static final int OP_GAME_RULES_REMOVE = 12;
+    /** {@code MWM1} opcode: insert or replace one dimension's world border and spawn-protection bounds ({@code 72 B}). */
+    public static final int OP_DIM_BOUNDS_SET = 13;
+    /** {@code MWM1} opcode: set ({@code rev >= 1}) or remove ({@code rev == 0}) a player's Ender Chest revision ({@code 24 B}). */
+    public static final int OP_ENDER_CHEST_REV = 14;
+
+    /** Fixed header byte size of {@link #OP_GAME_RULES_SET}. */
+    public static final int GAME_RULES_SET_HEADER_BYTES = 16;
+    /** Byte stride of one {@code GameRule} entry inside {@link #OP_GAME_RULES_SET}. */
+    public static final int GAME_RULE_ENTRY_BYTES = 16;
+    /** Maximum {@code GameRule} entries per {@link #OP_GAME_RULES_SET} record. */
+    public static final int GAME_RULES_MAX_BATCH = 250;
+    /** {@link #OP_GAME_RULES_SET} flag bit 0: replace existing entries for {@code dim}. */
+    public static final int GAME_RULES_FLAG_REPLACE = 1;
+    /** {@code GameRule} entry kind: boolean. */
+    public static final int GAME_RULE_KIND_BOOL = 1;
+    /** {@code GameRule} entry kind: signed 32-bit integer. */
+    public static final int GAME_RULE_KIND_INT = 2;
+    /** Exact byte size of {@link #OP_GAME_RULES_REMOVE}. */
+    public static final int GAME_RULES_REMOVE_BYTES = 12;
+    /** Exact byte size of {@link #OP_DIM_BOUNDS_SET}. */
+    public static final int DIM_BOUNDS_SET_BYTES = 72;
+    /** {@link #OP_DIM_BOUNDS_SET} flag bit 0: dedicated-server spawn protection is active. */
+    public static final int DIM_BOUNDS_FLAG_SPAWN_PROT_ACTIVE = 1;
+    /** Exact byte size of {@link #OP_ENDER_CHEST_REV}. */
+    public static final int ENDER_CHEST_REV_BYTES = 24;
 
     /** Fixed wire size of one {@code WorldInfo} payload ({@code 36 B}). */
     public static final int WORLD_INFO_WIRE_BYTES = 36;
@@ -288,6 +317,96 @@ public final class WorldMetaCodec {
     /** Encodes an 8-byte {@link #OP_DIM_NAME_CLEAR} record into {@code dst} at {@code off}. */
     public static int encodeDimNameClear(byte[] dst, int off) {
         return encodeHeaderOnly(dst, off, OP_DIM_NAME_CLEAR);
+    }
+
+    /** Encodes the 16-byte header of an {@link #OP_GAME_RULES_SET} record. */
+    public static int encodeGameRulesHeader(byte[] dst, int off, int dim, int count, int flags) {
+        if (dst == null || off < 0 || count < 0 || count > GAME_RULES_MAX_BATCH
+            || dst.length - off < GAME_RULES_SET_HEADER_BYTES + count * GAME_RULE_ENTRY_BYTES) {
+            return 0;
+        }
+        putLe32(dst, off, MWM1_MAGIC);
+        putLe32(dst, off + 4, OP_GAME_RULES_SET);
+        putLe32(dst, off + 8, dim);
+        putLe16(dst, off + 12, count);
+        putLe16(dst, off + 14, flags & GAME_RULES_FLAG_REPLACE);
+        return GAME_RULES_SET_HEADER_BYTES;
+    }
+
+    /** Encodes one 16-byte {@code GameRule} entry inside {@link #OP_GAME_RULES_SET}. */
+    public static int encodeGameRuleEntry(byte[] dst, int off, long ruleHash, int value, int kind) {
+        if (dst == null || off < 0 || dst.length - off < GAME_RULE_ENTRY_BYTES
+            || (kind != GAME_RULE_KIND_BOOL && kind != GAME_RULE_KIND_INT)) {
+            return 0;
+        }
+        putLe64(dst, off, ruleHash);
+        putLe32(dst, off + 8, kind == GAME_RULE_KIND_BOOL ? (value != 0 ? 1 : 0) : value);
+        dst[off + 12] = (byte) kind;
+        dst[off + 13] = 0;
+        putLe16(dst, off + 14, 0);
+        return GAME_RULE_ENTRY_BYTES;
+    }
+
+    /** Encodes a 12-byte {@link #OP_GAME_RULES_REMOVE} record. */
+    public static int encodeGameRulesRemove(byte[] dst, int off, int dim) {
+        if (dst == null || off < 0 || dst.length - off < GAME_RULES_REMOVE_BYTES) {
+            return 0;
+        }
+        putLe32(dst, off, MWM1_MAGIC);
+        putLe32(dst, off + 4, OP_GAME_RULES_REMOVE);
+        putLe32(dst, off + 8, dim);
+        return GAME_RULES_REMOVE_BYTES;
+    }
+
+    /** Encodes a 72-byte {@link #OP_DIM_BOUNDS_SET} record. */
+    public static int encodeDimBoundsSet(
+        byte[] dst,
+        int off,
+        int dim,
+        int flags,
+        double minX,
+        double minZ,
+        double maxX,
+        double maxZ,
+        int minY,
+        int height,
+        int spawnX,
+        int spawnZ,
+        int spawnRadius
+    ) {
+        if (dst == null || off < 0 || dst.length - off < DIM_BOUNDS_SET_BYTES
+            || !Double.isFinite(minX) || !Double.isFinite(minZ)
+            || !Double.isFinite(maxX) || !Double.isFinite(maxZ)
+            || height < 0 || spawnRadius < 0) {
+            return 0;
+        }
+        putLe32(dst, off, MWM1_MAGIC);
+        putLe32(dst, off + 4, OP_DIM_BOUNDS_SET);
+        putLe32(dst, off + 8, dim);
+        putLe32(dst, off + 12, flags & DIM_BOUNDS_FLAG_SPAWN_PROT_ACTIVE);
+        putLe64(dst, off + 16, Double.doubleToRawLongBits(minX));
+        putLe64(dst, off + 24, Double.doubleToRawLongBits(minZ));
+        putLe64(dst, off + 32, Double.doubleToRawLongBits(maxX));
+        putLe64(dst, off + 40, Double.doubleToRawLongBits(maxZ));
+        putLe32(dst, off + 48, minY);
+        putLe32(dst, off + 52, height);
+        putLe32(dst, off + 56, spawnX);
+        putLe32(dst, off + 60, spawnZ);
+        putLe32(dst, off + 64, spawnRadius);
+        putLe32(dst, off + 68, 0);
+        return DIM_BOUNDS_SET_BYTES;
+    }
+
+    /** Encodes a 24-byte {@link #OP_ENDER_CHEST_REV} record ({@code rev == 0} removes). */
+    public static int encodeEnderChestRev(byte[] dst, int off, long entityId, long rev) {
+        if (dst == null || off < 0 || dst.length - off < ENDER_CHEST_REV_BYTES || entityId == 0L) {
+            return 0;
+        }
+        putLe32(dst, off, MWM1_MAGIC);
+        putLe32(dst, off + 4, OP_ENDER_CHEST_REV);
+        putLe64(dst, off + 8, entityId);
+        putLe64(dst, off + 16, rev);
+        return ENDER_CHEST_REV_BYTES;
     }
 
     /**

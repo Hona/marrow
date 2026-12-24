@@ -5022,6 +5022,60 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_wq_terrain_preview_info(mut b_sl[0u64], dim)
     }
+    fn player_exhaustion(player_id: u32) -> Option<f32> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_exhaustion(mut b_sl[0u64], player_id)
+    }
+    fn game_rule_bool(dim: i32, rule_hash: u64) -> Option<bool> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_game_rule_bool(mut b_sl[0u64], dim, rule_hash)
+    }
+    fn game_rule_int(dim: i32, rule_hash: u64) -> Option<i32> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_game_rule_int(mut b_sl[0u64], dim, rule_hash)
+    }
+    fn player_perm_level(player_id: u32) -> u8 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_perm_level(mut b_sl[0u64], player_id)
+    }
+    fn player_eye_height(player_id: u32) -> Option<f32> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_eye_height(mut b_sl[0u64], player_id)
+    }
+    fn player_can_eat(player_id: u32, ignore_hunger: bool) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_can_eat(mut b_sl[0u64], player_id, ignore_hunger)
+    }
+    fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_may_interact(mut b_sl[0u64], player_id, dim, x, y, z)
+    }
+    fn player_ender_chest_revision(player_id: u32) -> u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_ender_chest_revision(mut b_sl[0u64], player_id)
+    }
+    fn player_ender_chest_slots(player_id: u32, mut out: [marrow.ContainerSlot]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_ender_chest_slots(mut b_sl[0u64], player_id, mut out)
+    }
 }
 
 priv fn rtw_block_acks(mut b: HostBridge) -> (u32, u32) needs { sys.SysC } {
@@ -6085,6 +6139,72 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_set_velocity(mut b_sl[0u64], entity, vx, vy, vz)
+    }
+    fn player_add_exhaustion(player_id: u32, amount: f32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_add_exhaustion(mut b_sl[0u64], player_id, amount)
+    }
+    fn player_set_food(player_id: u32, food: i32, saturation: f32, exhaustion: f32, mask: u8) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_set_food(mut b_sl[0u64], player_id, food, saturation, exhaustion, mask)
+    }
+    fn player_heal(player_id: u32, amount: f32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_heal(mut b_sl[0u64], player_id, amount)
+    }
+    fn player_set_health(player_id: u32, health: f32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_set_health(mut b_sl[0u64], player_id, health)
+    }
+    fn player_clear_effects(player_id: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_clear_effects(mut b_sl[0u64], player_id)
+    }
+    fn player_clear_fire(player_id: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_clear_fire(mut b_sl[0u64], player_id)
+    }
+    fn damage_player_item(player_id: u32, slot: u16, amount: u32) -> marrow.ItemDamageResult {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_damage_player_item(mut b_sl[0u64], player_id, slot, amount)
+    }
+    fn player_swing(player_id: u32, hand: u8) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_swing(mut b_sl[0u64], player_id, hand)
+    }
+    fn player_award_stat(player_id: u32, stat_type: u8, target_hash: u64, amount: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_award_stat(mut b_sl[0u64], player_id, stat_type, target_hash, amount)
+    }
+    fn send_player_message(player_id: u32, kind: u8, text: str) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_send_player_message(mut b_sl[0u64], player_id, kind, text)
+    }
+    fn grant_advancement(player_id: u32, adv_id: str, criterion: str) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_grant_advancement(mut b_sl[0u64], player_id, adv_id, criterion)
     }
 }
 

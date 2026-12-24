@@ -1,0 +1,174 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn po_codecs_zero_alloc(cs: ContainerSlot, dr: ItemDamageResult) -> bool {
+    let cb: [u8; 32] = [0u8; 32]
+    let db: [u8; 12] = [0u8; 12]
+    if !encode_container_slot(cs, mut cb) || !encode_item_damage_result(dr, mut db) {
+        return false
+    }
+    decode_container_slot(cb) == .Some(cs) && decode_item_damage_result(db) == .Some(dr)
+}
+
+test "player_ops codecs, flags, and validators" {
+    assert PLAYER_FLAG_INVULNERABLE == (1u32 << 11u32)
+    assert PLAYER_FLAG_FULLY_FROZEN == (1u32 << 12u32)
+    assert PLAYER_VITALS_WIRE_BYTES == 120u64
+    assert CONTAINER_SLOT_WIRE_BYTES == 32u64
+    assert ITEM_DAMAGE_RESULT_WIRE_BYTES == 12u64
+    assert ENDER_CHEST_SLOTS == 27u32
+
+    let cs: ContainerSlot = ContainerSlot {
+        slot: 7u16,
+        flags: CONTAINER_SLOT_FLAG_GLINT | CONTAINER_SLOT_FLAG_HAS_CONTAINER,
+        count: 1u32,
+        item_hash: 0xDEAD_BEEF_1234_5678u64,
+        meta_id: 99u32,
+        damage: 10u32,
+        max_damage: 250u32,
+        pad0: 0u32,
+    }
+    let dr: ItemDamageResult = ItemDamageResult {
+        applied: true,
+        broke: false,
+        remaining: 240u32,
+        max_damage: 250u32,
+    }
+    assert po_codecs_zero_alloc(cs, dr)
+
+    let short_c: [u8; 31] = [0u8; 31]
+    assert !encode_container_slot(cs, mut short_c)
+    assert decode_container_slot(short_c) is .None
+    let short_d: [u8; 11] = [0u8; 11]
+    assert !encode_item_damage_result(dr, mut short_d)
+    assert decode_item_damage_result(short_d) is .None
+
+    assert player_msg_kind_valid(MSG_KIND_SYSTEM)
+    assert player_msg_kind_valid(MSG_KIND_ACTIONBAR)
+    assert player_msg_kind_valid(MSG_KIND_SYSTEM | MSG_FLAG_JSON)
+    assert player_msg_kind_valid(MSG_KIND_ACTIONBAR | MSG_FLAG_TRANSLATABLE)
+    assert !player_msg_kind_valid(MSG_KIND_CHAT)
+    assert !player_msg_kind_valid(MSG_KIND_SYSTEM | MSG_FLAG_JSON | MSG_FLAG_TRANSLATABLE)
+    assert !player_msg_kind_valid(MSG_KIND_SYSTEM | 0x10u8)
+
+    assert damage_player_slot_valid(0u16)
+    assert damage_player_slot_valid(40u16)
+    assert !damage_player_slot_valid(41u16)
+    assert damage_player_slot_valid(PLAYER_SLOT_MAIN_HAND)
+    assert damage_player_slot_valid(PLAYER_SLOT_OFF_HAND)
+}
+
+test "player_ops SimHost vitals, gamerules, tools, stats, messages, ender chest, and may_interact" {
+    let s = sim_new()
+    let pid: u32 = 7u32
+    let _ = sim_add_player(s, pid, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let v0: PlayerVitals = player_vitals_empty()
+    v0.health = 10.0f32
+    v0.max_health = 20.0f32
+    v0.food = 20u32
+    v0.saturation = 5.0f32
+    v0.game_mode = GAME_MODE_SURVIVAL
+    sim_set_player_vitals(s, pid, .Some(v0))
+
+    let gr_regen: u64 = std.hash.xxh64("minecraft:natural_health_regeneration", 0u64)
+    let gr_cram: u64 = std.hash.xxh64("minecraft:max_entity_cramming", 0u64)
+    sim_set_game_rule_bool(s, 0i32, gr_regen, .Some(false))
+    sim_set_game_rule_int(s, 0i32, gr_cram, .Some(24i32))
+    sim_set_player_eye_height(s, pid, .Some(1.27f32))
+    sim_set_player_fire_ticks(s, pid, 100i32)
+    sim_set_protected_box(s, 0i32, -16i32, -64i32, -16i32, 16i32, 319i32, 16i32, true)
+    sim_deny_interact(s, 0i32, 50i32, 64i32, 50i32)
+
+    let ec_in: [ContainerSlot; 2] = [
+        ContainerSlot { slot: 0u16, flags: CONTAINER_SLOT_FLAG_GLINT, count: 3u32, item_hash: 0xAAAu64, meta_id: 12u32, damage: 0u32, max_damage: 0u32, pad0: 0u32 },
+        container_slot_empty(),
+    ]
+    assert sim_set_player_ender_chest(s, pid, ec_in) == 1u64
+    assert sim_set_player_ender_chest(s, pid, ec_in) == 2u64
+
+    // Seed a 2-durability hoe in slot 0 (selected).
+    let hoe: StackHandle = StackHandle { key: resource.key_from_bits(0x555u64), amount: 1i64, aux_val: 0u64 }
+    let det: SimItemDetails = sim_item_details_new(1u32, 0u32, 2u32, 0u64, 0u32, "Hoe", "", [], [], "", "", [])
+    sim_set_player_item_details(s, pid, 0u16, move det)
+
+    provide { SimHost(s) } {
+        assert WorldRead.game_rule_bool(0i32, gr_regen) == .Some(false)
+        assert WorldRead.game_rule_int(0i32, gr_regen) is .None
+        assert WorldRead.game_rule_int(0i32, gr_cram) == .Some(24i32)
+        assert WorldRead.game_rule_bool(0i32, gr_cram) is .None
+        assert WorldRead.game_rule_bool(-1i32, gr_regen) is .None
+
+        assert WorldRead.player_exhaustion(pid) is .None
+        assert WorldWrite.player_add_exhaustion(pid, 1.5f32)
+        assert WorldRead.player_exhaustion(pid) == .Some(1.5f32)
+        assert !WorldWrite.player_add_exhaustion(pid, -1.0f32)
+        assert player_set_exhaustion(pid, 0.25f32)
+        assert WorldRead.player_exhaustion(pid) == .Some(0.25f32)
+        assert player_add_food(pid, -4i32, 20.0f32)
+        let .Some(vf) = WorldRead.player_vitals(pid) else { assert false; return }
+        assert vf.food == 16u32 && vf.saturation == 16.0f32
+        assert WorldRead.player_can_eat(pid, false)
+        assert WorldWrite.player_set_food(pid, 20i32, 5.0f32, 0.0f32, FOOD_MASK_FOOD | FOOD_MASK_SATURATION)
+        assert !WorldRead.player_can_eat(pid, false)
+        assert WorldRead.player_can_eat(pid, true)
+
+        assert WorldWrite.player_heal(pid, 6.0f32)
+        let .Some(vh) = WorldRead.player_vitals(pid) else { assert false; return }
+        assert vh.health == 16.0f32
+        assert WorldWrite.player_set_health(pid, 999.0f32)
+        let .Some(vh2) = WorldRead.player_vitals(pid) else { assert false; return }
+        assert vh2.health == 20.0f32
+        assert WorldWrite.player_clear_fire(pid)
+        assert WorldWrite.player_clear_effects(pid)
+
+        assert WorldRead.player_eye_height(pid) == .Some(1.27f32)
+        assert WorldRead.player_eye_height(999u32) is .None
+        assert WorldRead.player_perm_level(pid) == 0u8
+        assert !WorldRead.player_may_interact(pid, 0i32, 0i32, 64i32, 0i32)
+        assert WorldRead.player_may_interact(pid, 0i32, 20i32, 64i32, 20i32)
+        assert !WorldRead.player_may_interact(pid, 0i32, 20i32, 320i32, 20i32)
+        assert !WorldRead.player_may_interact(999u32, 0i32, 20i32, 64i32, 20i32)
+
+        assert WorldRead.player_ender_chest_revision(pid) == 2u64
+        assert WorldRead.player_ender_chest_revision(999u32) == 0u64
+        let ec_out: [ContainerSlot; 27] = [container_slot_empty(); 27]
+        assert WorldRead.player_ender_chest_slots(pid, mut ec_out) == 27u32
+        assert ec_out[0u64].item_hash == 0xAAAu64 && ec_out[0u64].meta_id == 12u32 && ec_out[0u64].count == 3u32
+        assert ec_out[26u64].slot == 26u16 && ec_out[26u64].count == 0u32
+
+        assert WorldWrite.set_player_slot(pid, 0u16, hoe)
+        let r1: ItemDamageResult = WorldWrite.damage_player_item(pid, PLAYER_SLOT_MAIN_HAND, 1u32)
+        assert r1.applied && !r1.broke && r1.remaining == 1u32 && r1.max_damage == 2u32
+        let r2: ItemDamageResult = WorldWrite.damage_player_item(pid, PLAYER_SLOT_MAIN_HAND, 1u32)
+        assert r2.applied && r2.broke && r2.remaining == 0u32 && r2.max_damage == 2u32
+        assert stack_handle_is_empty(WorldRead.player_slot_get(pid, 0u16))
+
+        assert WorldWrite.player_swing(pid, HAND_MAIN)
+        assert !WorldWrite.player_swing(pid, 2u8)
+        assert WorldWrite.player_award_stat(pid, STAT_CUSTOM, 0x777u64, 3i32)
+        assert WorldWrite.player_award_stat(pid, STAT_CUSTOM, 0x777u64, 2i32)
+        assert !WorldWrite.player_award_stat(pid, STAT_CUSTOM, 0x777u64, 0i32)
+        assert WorldWrite.send_player_message(pid, MSG_KIND_ACTIONBAR, "Mode: Row")
+        assert WorldWrite.send_player_message(LOCAL_PLAYER_ID, MSG_KIND_SYSTEM, "Console hi")
+        assert !WorldWrite.send_player_message(pid, MSG_KIND_CHAT, "nope")
+        assert WorldWrite.grant_advancement(pid, "demo:main/root", "done")
+        assert !WorldWrite.grant_advancement(pid, "", "done")
+    }
+
+    sim_set_player_perm_level(s, pid, 2u8)
+    sim_set_player_can_always_eat(s, pid, true)
+    provide { SimHost(s) } {
+        assert WorldRead.player_perm_level(pid) == 2u8
+        assert WorldRead.player_may_interact(pid, 0i32, 0i32, 64i32, 0i32)
+        assert !WorldRead.player_may_interact(pid, 0i32, 50i32, 64i32, 50i32)
+        assert WorldRead.player_can_eat(pid, false)
+    }
+
+    assert sim_player_fire_ticks(s, pid) == 0i32
+    assert sim_player_stat_total(s, pid, STAT_CUSTOM, 0x777u64) == 5i64
+    assert sim_player_swings(s).len() == 1u64
+    assert sim_player_messages(s).len() == 2u64
+    assert sim_item_damages(s).len() == 2u64
+    assert sim_advancement_grants(s).len() == 1u64
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

@@ -1,0 +1,286 @@
+package com.marrow.hostcore;
+
+import com.marrow.bridge.MarrowFoodDataAccess;
+import java.lang.classfile.ClassFile;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDescs;
+import java.lang.constant.MethodTypeDesc;
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+/**
+ * Unit tests for {@link ClassFileHooker#implementFieldAccessors}, {@link PlayerOpsCodec},
+ * {@link PlayerInvSync#encodePlayerExtRecord}, {@link WorldMetaCodec} ops 11..14,
+ * {@link McntDefs#parseCustomStats}, and {@link FfmNativeBackend#bindHostSyncCall}.
+ */
+public final class PlayerOpsTest {
+    private PlayerOpsTest() {}
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) {
+            throw new AssertionError("FAIL: " + msg);
+        }
+    }
+
+    private static void checkEq(long expected, long actual, String msg) {
+        if (expected != actual) {
+            throw new AssertionError("FAIL: " + msg + " (expected=" + expected + ", actual=" + actual + ")");
+        }
+    }
+
+    private static final class BytesLoader extends ClassLoader {
+        BytesLoader(ClassLoader parent) {
+            super(parent);
+        }
+
+        Class<?> define(String name, byte[] bytes) {
+            return defineClass(name, bytes, 0, bytes.length);
+        }
+    }
+
+    private static void testFieldAccessorInjection() throws Exception {
+        String internal = "com/marrow/testgen/FakeFoodData";
+        ClassDesc cd = ClassDesc.ofInternalName(internal);
+        byte[] raw = ClassFile.of().build(cd, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withField("exhaustionLevel", ConstantDescs.CD_float, ClassFile.ACC_PRIVATE);
+            cb.withMethodBody(ConstantDescs.INIT_NAME, ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0);
+                code.invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void);
+                code.aload(0);
+                code.loadConstant(1.25f);
+                code.putfield(cd, "exhaustionLevel", ConstantDescs.CD_float);
+                code.return_();
+            });
+            cb.withMethodBody("raw", MethodTypeDesc.ofDescriptor("()F"), ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0);
+                code.getfield(cd, "exhaustionLevel", ConstantDescs.CD_float);
+                code.freturn();
+            });
+        });
+
+        List<ClassFileHooker.FieldAccessor> accs = List.of(
+            new ClassFileHooker.FieldAccessor("exhaustionLevel", "F", "marrow$getExhaustion", "marrow$setExhaustion")
+        );
+        byte[] patched = ClassFileHooker.implementFieldAccessors(
+            raw, Mc264Hooks.IFACE_FOOD_DATA_ACCESS, accs, ClassFileHooker.resolverFor(PlayerOpsTest.class.getClassLoader())
+        );
+        check(patched != null, "implementFieldAccessors returns patched bytes");
+        List<VerifyError> errs = ClassFileHooker.verify(
+            patched, ClassFileHooker.resolverFor(PlayerOpsTest.class.getClassLoader())
+        );
+        check(errs.isEmpty(), "patched FakeFoodData verifies cleanly: " + errs);
+
+        // Idempotent second pass returns null.
+        byte[] again = ClassFileHooker.implementFieldAccessors(
+            patched, Mc264Hooks.IFACE_FOOD_DATA_ACCESS, accs, ClassFileHooker.resolverFor(PlayerOpsTest.class.getClassLoader())
+        );
+        check(again == null, "second implementFieldAccessors pass is a no-op");
+
+        // Missing field fails loudly.
+        boolean threw = false;
+        try {
+            ClassFileHooker.implementFieldAccessors(
+                raw, Mc264Hooks.IFACE_FOOD_DATA_ACCESS,
+                List.of(new ClassFileHooker.FieldAccessor("nope", "F", "marrow$getExhaustion", null)),
+                null
+            );
+        } catch (IllegalArgumentException expected) {
+            threw = true;
+        }
+        check(threw, "missing field throws IllegalArgumentException");
+
+        // Load and invoke through MarrowFoodDataAccess.
+        BytesLoader loader = new BytesLoader(PlayerOpsTest.class.getClassLoader());
+        Class<?> cls = loader.define("com.marrow.testgen.FakeFoodData", patched);
+        Object inst = cls.getDeclaredConstructor().newInstance();
+        check(inst instanceof MarrowFoodDataAccess, "implements MarrowFoodDataAccess");
+        MarrowFoodDataAccess access = (MarrowFoodDataAccess) inst;
+        check(access.marrow$getExhaustion() == 1.25f, "reads initial exhaustionLevel=1.25");
+        access.marrow$setExhaustion(3.75f);
+        check(access.marrow$getExhaustion() == 3.75f, "writes exhaustionLevel=3.75");
+        float direct = (Float) cls.getMethod("raw").invoke(inst);
+        check(direct == 3.75f, "underlying private field updated to 3.75");
+    }
+
+    private static void testCodecs() {
+        byte[] buf = new byte[128];
+        checkEq(0, PlayerInvSync.encodePlayerExtRecord(buf, 0, 0L, 1.0f, 1.62f, 2, 7), "reject eid=0");
+        checkEq(24, PlayerInvSync.encodePlayerExtRecord(buf, 0, 0x1_0000_002AL, Float.NaN, -2.0f, 9, 0xFF), "encode ext");
+        checkEq(0x1_0000_002AL, PlayerOpsCodec.le64(buf, 0), "ext eid");
+        check(Float.intBitsToFloat(PlayerOpsCodec.le32(buf, 8)) == 0.0f, "ext NaN exhaustion sanitized");
+        check(Float.intBitsToFloat(PlayerOpsCodec.le32(buf, 12)) == 0.0f, "ext negative eye sanitized");
+        checkEq(4, buf[16] & 0xFF, "ext perm clamped to 4");
+        checkEq(PlayerInvSync.PLAYER_EXT_FLAG_MASK, buf[17] & 0xFF, "ext flags masked");
+
+        checkEq(32, PlayerOpsCodec.encodeContainerSlot(buf, 0, 5, 0xFFFF, 12, 0x1234L, 77, 3, 250), "encode slot");
+        checkEq(5, PlayerOpsCodec.le16(buf, 0), "slot idx");
+        checkEq(PlayerOpsCodec.CONTAINER_SLOT_FLAG_MASK, PlayerOpsCodec.le16(buf, 2), "slot flags masked");
+        checkEq(12, PlayerOpsCodec.le32(buf, 4), "slot count");
+        checkEq(0x1234L, PlayerOpsCodec.le64(buf, 8), "slot hash");
+        checkEq(77, PlayerOpsCodec.le32(buf, 16), "slot meta_id");
+        checkEq(3, PlayerOpsCodec.le32(buf, 20), "slot damage");
+        checkEq(250, PlayerOpsCodec.le32(buf, 24), "slot max_damage");
+        checkEq(0, PlayerOpsCodec.le32(buf, 28), "slot pad0");
+
+        checkEq(32, PlayerOpsCodec.encodeContainerSlot(buf, 0, 9, 0x3F, 0, 0x1234L, 77, 3, 250), "encode empty slot");
+        checkEq(9, PlayerOpsCodec.le16(buf, 0), "empty slot idx preserved");
+        checkEq(0, PlayerOpsCodec.le64(buf, 8), "empty slot hash zeroed");
+        checkEq(0, PlayerOpsCodec.le32(buf, 16), "empty slot meta zeroed");
+
+        checkEq(36, PlayerOpsCodec.encodeDamageResponse(buf, 0, true, false, 2, 19, 20, 0xABCL, 1, 1, 42), "damage resp");
+        checkEq(1, buf[0], "damage applied");
+        checkEq(0, buf[1], "damage not broke");
+        checkEq(2, PlayerOpsCodec.le16(buf, 2), "damage slot");
+        checkEq(19, PlayerOpsCodec.le32(buf, 4), "damage remaining");
+        checkEq(20, PlayerOpsCodec.le32(buf, 8), "damage max");
+        checkEq(42, PlayerOpsCodec.le32(buf, 28), "damage meta");
+
+        checkEq(16, WorldMetaCodec.encodeGameRulesHeader(buf, 0, -1, 2, WorldMetaCodec.GAME_RULES_FLAG_REPLACE), "gr hdr");
+        checkEq(16, WorldMetaCodec.encodeGameRuleEntry(buf, 16, 0x111L, 99, WorldMetaCodec.GAME_RULE_KIND_BOOL), "gr bool");
+        checkEq(1, PlayerOpsCodec.le32(buf, 24), "gr bool normalized to 1");
+        checkEq(16, WorldMetaCodec.encodeGameRuleEntry(buf, 32, 0x222L, -7, WorldMetaCodec.GAME_RULE_KIND_INT), "gr int");
+        checkEq(-7, PlayerOpsCodec.le32(buf, 40), "gr int preserved");
+        checkEq(0, WorldMetaCodec.encodeGameRuleEntry(buf, 48, 0x333L, 0, 9), "gr bad kind rejected");
+        checkEq(12, WorldMetaCodec.encodeGameRulesRemove(buf, 0, -1), "gr remove");
+        checkEq(72, WorldMetaCodec.encodeDimBoundsSet(buf, 0, 0, 1, -100.0, -100.0, 100.0, 100.0, -64, 384, 0, 0, 16), "dim bounds");
+        checkEq(0, WorldMetaCodec.encodeDimBoundsSet(buf, 0, 0, 0, Double.NaN, 0, 1, 1, -64, 384, 0, 0, 0), "dim bounds NaN");
+        checkEq(24, WorldMetaCodec.encodeEnderChestRev(buf, 0, 42L, 3L), "ec rev");
+        checkEq(0, WorldMetaCodec.encodeEnderChestRev(buf, 0, 0L, 3L), "ec rev eid=0");
+    }
+
+    private static byte[] buildMcntWithStats(String id1, long h1, int fmt1, String id2, long h2, int fmt2, int version, byte padByte) {
+        byte[] b1 = id1.getBytes(StandardCharsets.UTF_8);
+        byte[] b2 = id2.getBytes(StandardCharsets.UTF_8);
+        int poolOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int poolLen = b1.length + b2.length;
+        int mcstOff = (poolOff + poolLen + 7) & ~7;
+        int total = mcstOff + McntDefs.MCST_HEADER_BYTES + 2 * McntDefs.STRIDE_CUSTOM_STAT;
+        byte[] raw = new byte[total];
+        PlayerOpsCodec.putLe32(raw, 0, ItemDef88.MCNT_MAGIC);
+        PlayerOpsCodec.putLe32(raw, 4, 1);
+        PlayerOpsCodec.putLe32(raw, 8, 1 | McntDefs.MCNT_FLAG_CUSTOM_STATS);
+        PlayerOpsCodec.putLe32(raw, 12, ItemDef88.MCNT_TABLE_COUNT);
+        PlayerOpsCodec.putLe64(raw, 16, total);
+        PlayerOpsCodec.putLe32(raw, 24, poolOff);
+        PlayerOpsCodec.putLe32(raw, 28, poolLen);
+        PlayerOpsCodec.putLe32(raw, McntDefs.MCNT_MCST_DIR_EXT_OFF, mcstOff);
+        System.arraycopy(b1, 0, raw, poolOff, b1.length);
+        System.arraycopy(b2, 0, raw, poolOff + b1.length, b2.length);
+        PlayerOpsCodec.putLe32(raw, mcstOff, McntDefs.MCST_MAGIC);
+        PlayerOpsCodec.putLe32(raw, mcstOff + 4, 2);
+        PlayerOpsCodec.putLe32(raw, mcstOff + 8, McntDefs.STRIDE_CUSTOM_STAT);
+        PlayerOpsCodec.putLe32(raw, mcstOff + 12, version);
+        int r0 = mcstOff + McntDefs.MCST_HEADER_BYTES;
+        PlayerOpsCodec.putLe64(raw, r0, h1);
+        PlayerOpsCodec.putLe32(raw, r0 + 8, 0);
+        PlayerOpsCodec.putLe32(raw, r0 + 12, b1.length);
+        raw[r0 + 16] = (byte) fmt1;
+        raw[r0 + 17] = padByte;
+        int r1 = r0 + McntDefs.STRIDE_CUSTOM_STAT;
+        PlayerOpsCodec.putLe64(raw, r1, h2);
+        PlayerOpsCodec.putLe32(raw, r1 + 8, b1.length);
+        PlayerOpsCodec.putLe32(raw, r1 + 12, b2.length);
+        raw[r1 + 16] = (byte) fmt2;
+        return raw;
+    }
+
+    private static void expectBadMcst(byte[] raw, String label) {
+        boolean threw = false;
+        try {
+            McntDefs.parseCustomStats(raw);
+        } catch (IllegalArgumentException expected) {
+            threw = true;
+        }
+        check(threw, "parseCustomStats rejects " + label);
+    }
+
+    private static void testMcstParser() {
+        // Unsigned ordering: 10 < 0xFFFF_FFFF_FFFF_0000L.
+        byte[] ok = buildMcntWithStats("demo:use_wand", 10L, McntDefs.STAT_FMT_DEFAULT,
+            "demo:walked", 0xFFFF_FFFF_FFFF_0000L, McntDefs.STAT_FMT_DISTANCE, 1, (byte) 0);
+        McntDefs.CustomStatDef[] defs = McntDefs.parseCustomStats(ok);
+        checkEq(2, defs.length, "parsed 2 custom stats");
+        check("demo:use_wand".equals(defs[0].id()) && defs[0].formatter() == McntDefs.STAT_FMT_DEFAULT, "stat 0");
+        check("demo:walked".equals(defs[1].id()) && defs[1].formatter() == McntDefs.STAT_FMT_DISTANCE, "stat 1");
+
+        expectBadMcst(buildMcntWithStats("a:b", 20L, 0, "a:c", 10L, 0, 1, (byte) 0), "unsorted");
+        expectBadMcst(buildMcntWithStats("a:b", 10L, 0, "a:c", 10L, 0, 1, (byte) 0), "duplicate");
+        expectBadMcst(buildMcntWithStats("a:b", 10L, 4, "a:c", 20L, 0, 1, (byte) 0), "bad formatter");
+        expectBadMcst(buildMcntWithStats("a:b", 10L, 0, "a:c", 20L, 0, 2, (byte) 0), "bad version");
+        expectBadMcst(buildMcntWithStats("a:b", 10L, 0, "a:c", 20L, 0, 1, (byte) 1), "non-zero pad");
+
+        byte[] noFlag = new byte[ItemDef88.MCNT_HEADER_AND_DIR_BYTES];
+        PlayerOpsCodec.putLe32(noFlag, 0, ItemDef88.MCNT_MAGIC);
+        checkEq(0, McntDefs.parseCustomStats(noFlag).length, "absent MCST returns empty");
+    }
+
+    @SuppressWarnings("restricted")
+    private static void testFfmSyncUpcall() throws Throwable {
+        FfmNativeBackend ffm = new FfmNativeBackend();
+        final MethodHandle[] callRef = new MethodHandle[1];
+        long addr = ffm.bindHostSyncCall((op, in, inLen, out, outCap) -> {
+            if (op == 99) {
+                throw new RuntimeException("boom");
+            }
+            if (op == 77) {
+                // Re-entrant call on same thread must fail closed with -1.
+                try {
+                    int nested = (int) callRef[0].invokeExact(1, 0L, 0, 0L, 0);
+                    out[0] = (byte) (nested == -1 ? 1 : 0);
+                    return 1;
+                } catch (Throwable t) {
+                    return -1;
+                }
+            }
+            if (op == 1 && inLen == 4 && outCap >= 4) {
+                int v = PlayerOpsCodec.le32(in, 0);
+                PlayerOpsCodec.putLe32(out, 0, v + 5);
+                return 4;
+            }
+            return -1;
+        });
+        check(addr != 0L, "bindHostSyncCall returns non-zero stub address");
+        FunctionDescriptor fd = FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT
+        );
+        MethodHandle down = Linker.nativeLinker().downcallHandle(MemorySegment.ofAddress(addr), fd);
+        callRef[0] = down;
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment inSeg = arena.allocate(16);
+            MemorySegment outSeg = arena.allocate(16);
+            inSeg.set(ValueLayout.JAVA_INT_UNALIGNED.withOrder(java.nio.ByteOrder.LITTLE_ENDIAN), 0, 37);
+            int rc = (int) down.invokeExact(1, inSeg.address(), 4, outSeg.address(), 16);
+            checkEq(4, rc, "upcall returns 4 bytes");
+            int got = outSeg.get(ValueLayout.JAVA_INT_UNALIGNED.withOrder(java.nio.ByteOrder.LITTLE_ENDIAN), 0);
+            checkEq(42, got, "upcall round-trip 37+5=42");
+
+            int errRc = (int) down.invokeExact(99, 0L, 0, 0L, 0);
+            checkEq(-1, errRc, "upcall catches exception and returns -1");
+
+            int reRc = (int) down.invokeExact(77, 0L, 0, outSeg.address(), 16);
+            checkEq(1, reRc, "re-entrant outer returns 1");
+            checkEq(1, outSeg.get(ValueLayout.JAVA_BYTE, 0), "re-entrant inner rejected with -1");
+
+            checkEq(0L, ffm.bindHostSyncCall(null), "clearing handler returns 0");
+            int afterClear = (int) down.invokeExact(1, inSeg.address(), 4, outSeg.address(), 16);
+            checkEq(-1, afterClear, "upcall after clear returns -1");
+        }
+    }
+
+    public static void main(String[] args) throws Throwable {
+        testFieldAccessorInjection();
+        testCodecs();
+        testMcstParser();
+        testFfmSyncUpcall();
+        System.out.println("PlayerOpsTest: OK");
+    }
+}

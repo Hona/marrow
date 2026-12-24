@@ -141,6 +141,10 @@ pub const CFG_RENDERED_SECTIONS_REGION: str = "marrow.rendered_sections_region"
 /// active host adapter for `Core.host_caps_mask` (empty resets to the `host_flags` default).
 pub const CFG_HOST_SVC_CAPS_MASK: str = "marrow.host_svc_caps_mask"
 
+/// Host-only config key carrying the unsigned decimal C-ABI function pointer address of the
+/// synchronous server-thread FFM upcall (`0` or empty clears it; never stored in `b.config`).
+pub const CFG_HOST_SYNC_CALL: str = "marrow.host_sync_call"
+
 /// Config key carrying the unsigned decimal server world seed for `Core.rng_seed()`
 /// (empty resets to `prim.CANONICAL_SEED`; never written to mod `.bcfg` files).
 pub const CFG_WORLD_SEED: str = "marrow.world_seed"
@@ -1016,6 +1020,8 @@ pub struct HostBridge {
     pub world_meta_ring_cfg: str
     /// Bounded mirrored per-dimension `WorldInfo` and chunk-indexed sign text state.
     pub world_meta: WorldMetaState
+    /// Host-registered synchronous FFM upcall address (`0` when unbound; never exposed to mods).
+    pub host_sync_call_fn: u64
     /// Cached off-heap `DualSpscRing` address parsed from `CFG_LOD_CMD_RING` (`0` when unset).
     pub lod_cmd_ring_addr: u64
     /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_LOD_CMD_RING`.
@@ -1125,6 +1131,8 @@ pub struct RuntimeCore {
     pub host_svc_caps_mask: u64
     /// `true` when `CFG_HOST_SVC_CAPS_MASK` was explicitly set by the host adapter.
     pub host_svc_caps_explicit: bool
+    /// Host-registered synchronous FFM upcall address (`0` when unbound; never exposed to mods).
+    pub host_sync_call_fn: u64
     /// Absolute path to the Minecraft game directory.
     pub game_dir: str
     /// Absolute path to the active Minecraft world save directory (for `.msav` persistence).
@@ -1652,6 +1660,7 @@ pub fn HostBridge.new() -> HostBridge {
         world_meta_ring_len: 0u64,
         world_meta_ring_cfg: "",
         world_meta: rt_world_meta_state_new(),
+        host_sync_call_fn: 0u64,
         lod_cmd_ring_addr: 0u64,
         lod_cmd_ring_len: 0u64,
         lod_cmd_ring_cfg: "",
@@ -2462,6 +2471,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         host_flags: 0u32,
         host_svc_caps_mask: abi_vtable.SVC_ALL_MASK,
         host_svc_caps_explicit: false,
+        host_sync_call_fn: 0u64,
         game_dir: "",
         world_dir: "",
         world_seed: prim.CANONICAL_SEED,

@@ -6566,6 +6566,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_loaded_chunks(bh, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_SAVED_REGIONS_REQ && op <= marrow.OP_WR_TERRAIN_PREVIEW_INFO {
         svc_wr_world_query(bh, jh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WR_PLAYER_EXHAUSTION && op <= marrow.OP_WR_PLAYER_ENDER_CHEST_SLOTS {
+        svc_wr_player_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -7521,6 +7523,8 @@ priv fn svc_dispatch_world_write(
         let ok: bool = rtw_entity_set_velocity(mut b_sl[0u64], entity, vx, vy, vz)
         rt_box_put<HostBridge>(bh, move b_bx)
         svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op >= marrow.OP_WW_PLAYER_ADD_EXHAUSTION && op <= marrow.OP_WW_GRANT_ADVANCEMENT {
+        svc_ww_player_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

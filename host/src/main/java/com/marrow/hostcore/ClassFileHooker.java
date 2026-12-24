@@ -519,6 +519,136 @@ public final class ClassFileHooker {
         return anyChanged[0] ? out : null;
     }
 
+    /**
+     * Descriptor for a zero-reflection getter and optional setter generated for an instance field.
+     *
+     * @param fieldName existing non-static field name on the target class
+     * @param fieldDesc JVM field descriptor (for example {@code "F"} or {@code "I"})
+     * @param getterName public getter method name, or {@code null} to omit
+     * @param setterName public setter method name, or {@code null} to omit
+     */
+    public record FieldAccessor(String fieldName, String fieldDesc, String getterName, String setterName) {
+        public FieldAccessor {
+            Objects.requireNonNull(fieldName, "fieldName");
+            Objects.requireNonNull(fieldDesc, "fieldDesc");
+            if (getterName == null && setterName == null) {
+                throw new IllegalArgumentException("FieldAccessor requires getterName or setterName");
+            }
+        }
+    }
+
+    /**
+     * Adds {@code interfaceInternalName} and direct {@code getfield}/{@code putfield} accessor
+     * methods to {@code classBytes} at class-load time with zero reflection. Fails loudly when a
+     * requested non-static field is missing or has a different descriptor.
+     */
+    public static byte[] implementFieldAccessors(
+        byte[] classBytes,
+        String interfaceInternalName,
+        List<FieldAccessor> accessors,
+        ClassHierarchyResolver resolver
+    ) {
+        Objects.requireNonNull(classBytes, "classBytes");
+        Objects.requireNonNull(interfaceInternalName, "interfaceInternalName");
+        Objects.requireNonNull(accessors, "accessors");
+        ClassHierarchyResolver effResolver = resolver != null ? resolver : resolverFor(null);
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(effResolver));
+        ClassModel model = cf.parse(classBytes);
+        String ownerInternal = model.thisClass().asInternalName();
+        ClassDesc ownerDesc = ClassDesc.ofInternalName(ownerInternal);
+        ClassDesc ifaceDesc = ClassDesc.ofInternalName(interfaceInternalName);
+
+        for (FieldAccessor acc : accessors) {
+            boolean found = false;
+            for (FieldModel fm : model.fields()) {
+                if (fm.fieldName().stringValue().equals(acc.fieldName())
+                    && fm.fieldType().stringValue().equals(acc.fieldDesc())
+                    && !fm.flags().has(AccessFlag.STATIC)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                throw new IllegalArgumentException(
+                    "Required instance field not found: " + ownerInternal + "." + acc.fieldName() + ":" + acc.fieldDesc()
+                );
+            }
+        }
+
+        boolean hasIface = false;
+        List<ClassDesc> ifaces = new ArrayList<>();
+        for (java.lang.classfile.constantpool.ClassEntry ce : model.interfaces()) {
+            if (ce.asInternalName().equals(interfaceInternalName)) {
+                hasIface = true;
+            }
+            ifaces.add(ClassDesc.ofInternalName(ce.asInternalName()));
+        }
+        if (!hasIface) {
+            ifaces.add(ifaceDesc);
+        }
+
+        Set<String> existingMethods = new HashSet<>();
+        for (MethodModel mm : model.methods()) {
+            existingMethods.add(mm.methodName().stringValue() + mm.methodType().stringValue());
+        }
+        boolean addIface = !hasIface;
+        boolean[] anyMethod = new boolean[] { false };
+        for (FieldAccessor acc : accessors) {
+            if (acc.getterName() != null && !existingMethods.contains(acc.getterName() + "()" + acc.fieldDesc())) {
+                anyMethod[0] = true;
+            }
+            if (acc.setterName() != null && !existingMethods.contains(acc.setterName() + "(" + acc.fieldDesc() + ")V")) {
+                anyMethod[0] = true;
+            }
+        }
+        if (!addIface && !anyMethod[0]) {
+            return null;
+        }
+
+        ClassTransform tx = new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (addIface && ce instanceof java.lang.classfile.Interfaces) {
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(ClassBuilder cb) {
+                if (addIface) {
+                    cb.withInterfaceSymbols(ifaces);
+                }
+                for (FieldAccessor acc : accessors) {
+                    ClassDesc fDesc = ClassDesc.ofDescriptor(acc.fieldDesc());
+                    TypeKind tk = TypeKind.fromDescriptor(acc.fieldDesc());
+                    if (acc.getterName() != null) {
+                        String gDesc = "()" + acc.fieldDesc();
+                        if (existingMethods.add(acc.getterName() + gDesc)) {
+                            cb.withMethodBody(acc.getterName(), MethodTypeDesc.ofDescriptor(gDesc), ClassFile.ACC_PUBLIC, code -> {
+                                code.aload(0);
+                                code.getfield(ownerDesc, acc.fieldName(), fDesc);
+                                code.return_(tk);
+                            });
+                        }
+                    }
+                    if (acc.setterName() != null) {
+                        String sDesc = "(" + acc.fieldDesc() + ")V";
+                        if (existingMethods.add(acc.setterName() + sDesc)) {
+                            cb.withMethodBody(acc.setterName(), MethodTypeDesc.ofDescriptor(sDesc), ClassFile.ACC_PUBLIC, code -> {
+                                code.aload(0);
+                                code.loadLocal(tk, 1);
+                                code.putfield(ownerDesc, acc.fieldName(), fDesc);
+                                code.return_();
+                            });
+                        }
+                    }
+                }
+            }
+        };
+        return cf.transformClass(model, tx);
+    }
+
     /** Verifies {@code classBytes} using JDK 25 {@link ClassFile#verify}. */
     public static List<VerifyError> verify(byte[] classBytes, ClassHierarchyResolver resolver) {
         Objects.requireNonNull(classBytes, "classBytes");

@@ -164,6 +164,11 @@ pub shareable extern service SysC {
     /// `src` is empty).
     fn msys_mem_write(dst_addr: u64, src: [u8]) = "msys_mem_write"
 
+    /// Invokes a host-registered synchronous C-ABI upcall (`fn_addr`) on the calling thread,
+    /// passing `in_buf` and writing at most `out_buf.len()` response bytes. Returns the byte
+    /// count written (`>= 0`) or a negative status code when unbound, rejected, or over 1 MiB.
+    fn msys_host_sync_call(fn_addr: u64, op: u32, in_buf: [u8], mut out_buf: [u8]) -> i32 = "msys_host_sync_call"
+
     /// Allocates `bytes` of 128-byte-aligned, zero-initialized memory (suitable
     /// for `HostFrame`, `ChunkBuf`, and 64-byte-aligned `DualSpscRing` buffers).
     /// Bounded to `256 MiB` and overflow-safe; returns `0` when `bytes == 0`,

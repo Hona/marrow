@@ -1051,6 +1051,127 @@ public final class McntDefs {
     public static final int EFF_HARMFUL = 1;
     /** {@code EffectDef.category}: neutral status effect. */
     public static final int EFF_NEUTRAL = 2;
+    /** {@code EffectDef.flags} bit 0: allows eating while hunger is full ({@code Player.canEat}). */
+    public static final int EFF_FLAG_ALLOW_ALWAYS_EAT = 1;
+
+    /** Table directory index for {@code AdvancementDef} (14); its {@code +12} slot points to {@code MCST}. */
+    public static final int TBL_ADVANCEMENT = 14;
+    /** {@code MCNT} header flag indicating an optional trailing {@code MCST} custom statistic table. */
+    public static final int MCNT_FLAG_CUSTOM_STATS = 1 << 7;
+    /** Little-endian {@code "MCST"} magic word ({@code 0x5453434D}). */
+    public static final int MCST_MAGIC = 0x5453434D;
+    /** {@code MCST} format version ({@code 1}). */
+    public static final int MCST_VERSION = 1;
+    /** Fixed {@code MCST} header size in bytes ({@code 16}). */
+    public static final int MCST_HEADER_BYTES = 16;
+    /** Fixed {@code MCST} record stride in bytes ({@code 24}). */
+    public static final int STRIDE_CUSTOM_STAT = 24;
+    /** Maximum custom statistics allowed in one {@code MCST} table ({@code 4096}). */
+    public static final int CUSTOM_STAT_MAX_COUNT = 4096;
+    /** Byte offset of the {@code MCST} extension offset field inside {@code MCNT} ({@code 0x12C}). */
+    public static final int MCNT_MCST_DIR_EXT_OFF =
+        ItemDef88.MCNT_HEADER_BYTES + TBL_ADVANCEMENT * ItemDef88.MCNT_DIR_ENTRY_BYTES + 12;
+    /** {@link CustomStatDef#formatter()}: {@code StatFormatter.DEFAULT}. */
+    public static final int STAT_FMT_DEFAULT = 0;
+    /** {@link CustomStatDef#formatter()}: {@code StatFormatter.DIVIDE_BY_TEN}. */
+    public static final int STAT_FMT_DIVIDE_BY_TEN = 1;
+    /** {@link CustomStatDef#formatter()}: {@code StatFormatter.DISTANCE}. */
+    public static final int STAT_FMT_DISTANCE = 2;
+    /** {@link CustomStatDef#formatter()}: {@code StatFormatter.TIME}. */
+    public static final int STAT_FMT_TIME = 3;
+    /** Highest valid {@link CustomStatDef#formatter()} value. */
+    public static final int STAT_FMT_MAX = 3;
+
+    /** Decoded 24-byte {@code MCST} custom player-statistic definition. */
+    public record CustomStatDef(String id, long idHash, int formatter) {}
+
+    /** Parses the optional trailing {@code MCST} custom player-statistic table from an {@code MCNT} v1 image. */
+    public static CustomStatDef[] parseCustomStats(byte[] mcnt) {
+        if (mcnt == null || mcnt.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
+            throw new IllegalArgumentException("MCNT truncated for MCST");
+        }
+        if (Xxh64.le32(mcnt, 0) != ItemDef88.MCNT_MAGIC) {
+            throw new IllegalArgumentException("bad MCNT magic");
+        }
+        int hdrFlags = Xxh64.le32(mcnt, 8);
+        if ((hdrFlags & MCNT_FLAG_CUSTOM_STATS) == 0) {
+            return new CustomStatDef[0];
+        }
+        long total = le64(mcnt, 16);
+        if (total < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || total > mcnt.length) {
+            throw new IllegalArgumentException("MCNT total_bytes out of bounds");
+        }
+        long poolOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, 24));
+        long poolLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, 28));
+        boolean poolOk = poolLen == 0L
+            ? (poolOff == 0L || (poolOff >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES && poolOff <= total))
+            : (poolOff >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES && poolOff <= total && poolLen <= total - poolOff);
+        if (!poolOk) {
+            throw new IllegalArgumentException("MCNT string pool out of bounds");
+        }
+        long maxEnd = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        if (poolLen > 0L && poolOff + poolLen > maxEnd) {
+            maxEnd = poolOff + poolLen;
+        }
+        for (int t = 0; t < ItemDef88.MCNT_TABLE_COUNT; t++) {
+            int db = ItemDef88.MCNT_HEADER_BYTES + t * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+            long tOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, db));
+            long tCnt = Integer.toUnsignedLong(Xxh64.le32(mcnt, db + 4));
+            long tStr = Integer.toUnsignedLong(Xxh64.le32(mcnt, db + 8));
+            if (tCnt > 0L && tStr > 0L && tOff <= total && tCnt <= (total - tOff) / tStr) {
+                long end = tOff + tCnt * tStr;
+                if (end > maxEnd) {
+                    maxEnd = end;
+                }
+            }
+        }
+        long extOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, MCNT_MCST_DIR_EXT_OFF));
+        if (extOff < maxEnd || (extOff & 7L) != 0L || extOff > total || MCST_HEADER_BYTES > total - extOff) {
+            throw new IllegalArgumentException("MCST table offset out of bounds or unaligned: " + extOff);
+        }
+        int eo = (int) extOff;
+        if (Xxh64.le32(mcnt, eo) != MCST_MAGIC) {
+            throw new IllegalArgumentException("bad MCST magic");
+        }
+        long entryCount = Integer.toUnsignedLong(Xxh64.le32(mcnt, eo + 4));
+        int stride = Xxh64.le32(mcnt, eo + 8);
+        int version = Xxh64.le32(mcnt, eo + 12);
+        if (stride != STRIDE_CUSTOM_STAT) {
+            throw new IllegalArgumentException("bad MCST stride: " + stride);
+        }
+        if (version != MCST_VERSION) {
+            throw new IllegalArgumentException("unsupported MCST version: " + version);
+        }
+        long rem = total - extOff - MCST_HEADER_BYTES;
+        if (entryCount > CUSTOM_STAT_MAX_COUNT || entryCount > rem / STRIDE_CUSTOM_STAT) {
+            throw new IllegalArgumentException("MCST entry count out of bounds: " + entryCount);
+        }
+        int cnt = (int) entryCount;
+        CustomStatDef[] out = new CustomStatDef[cnt];
+        long prevHash = 0L;
+        int entriesOff = eo + MCST_HEADER_BYTES;
+        for (int i = 0; i < cnt; i++) {
+            int at = entriesOff + i * STRIDE_CUSTOM_STAT;
+            long h = le64(mcnt, at);
+            if (i > 0 && Long.compareUnsigned(h, prevHash) <= 0) {
+                throw new IllegalArgumentException("MCST id_hash unsorted or duplicate at index " + i);
+            }
+            int nOff = le32(mcnt, at + 8);
+            int nLen = le32(mcnt, at + 12);
+            if (nLen <= 0) {
+                throw new IllegalArgumentException("MCST empty stat ID at index " + i);
+            }
+            int fmt = mcnt[at + 16] & 0xFF;
+            if (fmt > STAT_FMT_MAX || mcnt[at + 17] != 0
+                || mcnt[at + 18] != 0 || mcnt[at + 19] != 0 || le32(mcnt, at + 20) != 0) {
+                throw new IllegalArgumentException("MCST invalid formatter or non-zero padding at index " + i);
+            }
+            String id = readUtf8Checked(mcnt, (int) poolOff, (int) poolLen, nOff, nLen);
+            out[i] = new CustomStatDef(id, h, fmt);
+            prevHash = h;
+        }
+        return out;
+    }
 
     /** Tool kind bitmask values matching {@code packages/game/content/defs.blood}. */
     public static final int TOOL_PICKAXE = 1 << 0;
