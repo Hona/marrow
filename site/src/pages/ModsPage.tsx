@@ -7,6 +7,7 @@ import {
   type CatalogMod,
   type ModCategory,
 } from "../data/catalogData";
+import { IconGitHub } from "../components/Icons";
 import { InstallModal, type InstallTarget } from "../components/InstallModal";
 import { PxBook, PxCheck, PxCopy, PxPlay, PxSearch } from "../components/PixelIcons";
 import { Link } from "../lib/router";
@@ -366,7 +367,8 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                             {showParts ? "Hide files" : "Files"}
                           </button>
                           <a href={v.sourceUrl} target="_blank" rel="noopener noreferrer" className="mc-link-btn">
-                            GitHub
+                            <IconGitHub size={12} />
+                            <span>GitHub</span>
                           </a>
                         </div>
                       </div>
@@ -427,8 +429,9 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                 )}
                 <dt>Source</dt>
                 <dd>
-                  <a href={mod.repoUrl} target="_blank" rel="noopener noreferrer">
-                    GitHub
+                  <a href={mod.repoUrl} target="_blank" rel="noopener noreferrer" className="rail-icon-link">
+                    <IconGitHub size={13} />
+                    <span>GitHub</span>
                   </a>
                 </dd>
               </dl>

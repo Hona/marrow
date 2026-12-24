@@ -1063,6 +1063,27 @@ a.mod-card:hover {
   text-decoration-color: var(--mc-ink);
 }
 
+.rail-dl a.rail-icon-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+}
+
+.rail-dl a.rail-icon-link svg {
+  flex-shrink: 0;
+}
+
+.rail-dl a.rail-icon-link span {
+  text-decoration: underline;
+  text-decoration-color: var(--mc-ink-3);
+  text-underline-offset: 3px;
+}
+
+.rail-dl a.rail-icon-link:hover span {
+  text-decoration-color: var(--mc-ink);
+}
+
 /* ---------- Flat rows inside a single recessed .mc-well ---------- */
 
 .mc-row {
