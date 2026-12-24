@@ -569,9 +569,23 @@ priv fn e2e_is_valid_field_path(field: str) -> bool {
     true
 }
 
+priv fn e2e_fmt_hex_u8(b: u8, upper: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    let hi: u64 = (b >> 4u8).to_u64()
+    let lo: u64 = (b & 0x0Fu8).to_u64()
+    if upper {
+        out.push_byte(std.enc.hex_digit_upper(hi))
+        out.push_byte(std.enc.hex_digit_upper(lo))
+    } else {
+        out.push_byte(std.enc.hex_digit_lower(hi))
+        out.push_byte(std.enc.hex_digit_lower(lo))
+    }
+    bytes_to_str_lossy(out)
+}
+
 /// Validates a `cmd` step command string against `packages/runtime/bridge.blood` rules.
-/// Rejects empty or oversized (`> 4096 B`) strings, ASCII and C1 control bytes,
-/// double quotes (`"`), single quotes (`'`), backslashes (`\`), semicolons (`;`), and `..`.
+/// Rejects empty or oversized (`> 4096 B`) strings and ASCII or C1 control characters.
+/// Quotes, semicolons, backslashes, and `..` ranges are allowed.
 pub fn validate_e2e_cmd_text(text: str) -> Result<(), str> {
     let raw: [u8] = text
     let n: u64 = raw.len()
@@ -579,31 +593,17 @@ pub fn validate_e2e_cmd_text(text: str) -> Result<(), str> {
         return .Err("cmd text must be non-empty")
     }
     if n > E2E_MAX_CMD_BYTES {
-        return .Err("cmd text exceeds ${E2E_MAX_CMD_BYTES} bytes")
+        return .Err("cmd text exceeds ${E2E_MAX_CMD_BYTES} bytes (${n} bytes)")
     }
     let i: u64 = 0u64
     while i < n {
         let c: u8 = raw[i]
-        if c == '"' {
-            return .Err("cmd text contains forbidden double quote (\")")
-        }
-        if c == '\'' {
-            return .Err("cmd text contains forbidden single quote (')")
-        }
-        if c == '\\' {
-            return .Err("cmd text contains forbidden backslash (\\)")
-        }
-        if c == ';' {
-            return .Err("cmd text contains forbidden semicolon (;)")
-        }
         if c < 32u8 || c == 127u8 {
-            return .Err("cmd text contains forbidden ASCII control byte ${c}")
+            return .Err("cmd text contains forbidden ASCII control byte 0x${e2e_fmt_hex_u8(c, false)} at byte offset ${i}")
         }
         if c == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
-            return .Err("cmd text contains forbidden C1 control byte")
-        }
-        if c == '.' && i + 1u64 < n && raw[i + 1u64] == '.' {
-            return .Err("cmd text contains forbidden '..' sequence")
+            let cp: u8 = raw[i + 1u64]
+            return .Err("cmd text contains forbidden C1 control character U+00${e2e_fmt_hex_u8(cp, true)} at byte offset ${i}")
         }
         i += 1u64
     }
@@ -8328,18 +8328,24 @@ test "cli_e2e_step_parsing_and_forbidden_cmd_bytes" {
     assert validate_e2e_cmd_text("/time set 6000") is .Ok
     assert validate_e2e_cmd_text("/give @p minecraft:stone 1") is .Ok
     assert validate_e2e_cmd_text("") is .Err
-    assert validate_e2e_cmd_text("/say \"hi\"") is .Err
-    assert validate_e2e_cmd_text("/say 'hi'") is .Err
-    assert validate_e2e_cmd_text("/say a\\b") is .Err
-    assert validate_e2e_cmd_text("/time set 0; /stop") is .Err
-    assert validate_e2e_cmd_text("/tp @p 0..10 64 0") is .Err
-    assert validate_e2e_cmd_text("/say a\nb") is .Err
+    assert validate_e2e_cmd_text("/say \"hi\"") is .Ok
+    assert validate_e2e_cmd_text("/say 'hi'") is .Ok
+    assert validate_e2e_cmd_text("/say a\\b") is .Ok
+    assert validate_e2e_cmd_text("/time set 0; /stop") is .Ok
+    assert validate_e2e_cmd_text("/tp @p 0..10 64 0") is .Ok
+    match validate_e2e_cmd_text("/say a\nb") {
+        .Err(msg) => assert msg.contains("0x0a") && msg.contains("offset 6"),
+        .Ok(_) => assert false,
+    }
 
     let c1: std.bytes.Bytes = std.bytes.Bytes.new()
     c1.push_str("/say ")
     c1.push_byte(0xC2u8)
     c1.push_byte(0x85u8)
-    assert validate_e2e_cmd_text(bytes_to_str_lossy(c1)) is .Err
+    match validate_e2e_cmd_text(bytes_to_str_lossy(c1)) {
+        .Err(msg) => assert msg.contains("U+0085") && msg.contains("offset 5"),
+        .Ok(_) => assert false,
+    }
 
     // Parse full scenario mixing HTTP and shorthand step forms plus assertions.
     let valid: str = """
@@ -8402,11 +8408,14 @@ test "cli_e2e_step_parsing_and_forbidden_cmd_bytes" {
     assert parse_e2e_scenario_json("{\"id\":\"bad\",\"mc_versions\":[\"26.1.2\"],\"steps\":[],\"assertions\":[]}") is .Err
     assert parse_e2e_scenario_json("{\"id\":\"bad\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"state\"}]}") is .Err
     assert parse_e2e_scenario_json("{\"id\":\"../evil\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[]}") is .Err
-    // Forbidden cmd bytes in both HTTP and shorthand forms.
-    assert parse_e2e_scenario_json("{\"id\":\"q\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"cmd\",\"text\":\"/say \\\"x\\\"\"}}],\"assertions\":[]}") is .Err
-    assert parse_e2e_scenario_json("{\"id\":\"s\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"cmd\",\"text\":\"/a; /b\"}],\"assertions\":[]}") is .Err
-    // Unicode-escaped forbidden command byte (\u003b == ';') is rejected after decoding.
-    assert parse_e2e_scenario_json("{\"id\":\"u3b\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"cmd\",\"text\":\"/a\\u003b/b\"}],\"assertions\":[]}") is .Err
+    // Quotes and semicolons pass; control bytes are rejected in HTTP, shorthand, and Unicode-escaped forms.
+    assert parse_e2e_scenario_json("{\"id\":\"q\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"cmd\",\"text\":\"/say \\\"x\\\"\"}}],\"assertions\":[]}") is .Ok
+    assert parse_e2e_scenario_json("{\"id\":\"s\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"cmd\",\"text\":\"/a; /b\"}],\"assertions\":[]}") is .Ok
+    assert parse_e2e_scenario_json("{\"id\":\"u3b\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"cmd\",\"text\":\"/a\\u003b/b\"}],\"assertions\":[]}") is .Ok
+    assert parse_e2e_scenario_json("{\"id\":\"lf\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"cmd\",\"text\":\"/say a\\nb\"}}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"cr\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"cmd\",\"text\":\"/a\\rb\"}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"u0a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"cmd\",\"text\":\"/a\\u000a/b\"}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"u85\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"cmd\",\"text\":\"/a\\u0085/b\"}],\"assertions\":[]}") is .Err
     // Disallowed screenshot query param, mixed path+region, & traversal save filename.
     assert parse_e2e_scenario_json("{\"id\":\"p\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"method\":\"GET\",\"path\":\"/screenshot?path=x.png\"}],\"assertions\":[]}") is .Err
     assert parse_e2e_scenario_json("{\"id\":\"mr\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"screenshot\",\"path\":\"/screenshot?stage=final\",\"region\":\"0,0,4,4\"}],\"assertions\":[]}") is .Err
@@ -8521,7 +8530,7 @@ test "cli_e2e_validate_cmd_and_control_lookup" {
         let bad_cmd_path: str = pjoin(base, "bad_cmd.json")
         assert fs_write_text(
             bad_cmd_path,
-            "{\"id\":\"bad_cmd\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"cmd\",\"text\":\"/say \\\"quoted\\\"\"}],\"assertions\":[]}",
+            "{\"id\":\"bad_cmd\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"cmd\",\"text\":\"/say bad\\nline\"}],\"assertions\":[]}",
         )
         let bad_schema_path: str = pjoin(base, "bad_schema.json")
         assert fs_write_text(bad_schema_path, "{\"id\":\"missing_steps\",\"mc_versions\":[\"26.1.2\"]}")
@@ -8864,7 +8873,8 @@ test "cli_e2e_events_route_and_http_status" {
     assert parse_e2e_scenario_json("{\"id\":\"e4\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"method\":\"GET\",\"path\":\"/state\",\"expect_status\":99}],\"assertions\":[]}") is .Err
     assert parse_e2e_scenario_json("{\"id\":\"e5\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[{\"type\":\"http_status\",\"path\":\"/state\",\"expected\":600}]}") is .Err
     assert parse_e2e_scenario_json("{\"id\":\"e6\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[{\"type\":\"http_status\",\"expected\":200}]}") is .Err
-    assert parse_e2e_scenario_json("{\"id\":\"e7\",\"mc_versions\":[\"26.1.2\"],\"preamble\":[{\"type\":\"cmd\",\"text\":\"/a; /b\"}],\"steps\":[{\"type\":\"state\"}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"e7_ok\",\"mc_versions\":[\"26.1.2\"],\"preamble\":[{\"type\":\"cmd\",\"text\":\"/a; /b\"}],\"steps\":[{\"type\":\"state\"}],\"assertions\":[]}") is .Ok
+    assert parse_e2e_scenario_json("{\"id\":\"e7\",\"mc_versions\":[\"26.1.2\"],\"preamble\":[{\"type\":\"cmd\",\"text\":\"/a\\nb\"}],\"steps\":[{\"type\":\"state\"}],\"assertions\":[]}") is .Err
 
     // HTTP request builder and Content-Type extraction.
     match build_e2e_http_request(E2eHttpRequest { port: 41234u32, token: "tok1", method: "GET", path: "/state", body: "", origin: "https://example.invalid" }) {

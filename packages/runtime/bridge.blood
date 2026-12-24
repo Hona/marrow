@@ -343,16 +343,33 @@ priv fn has_cmd_forbidden_bytes(raw: [u8]) -> bool {
     false
 }
 
-/// Returns `true` when `text` is safe to dispatch over `wire.CMD_EXEC`.
-/// Rejects empty or oversized (`> 4096 B`) strings, ASCII/C1 control characters
-/// (including NUL and newlines), semicolons, quotes, backslashes, and `..`.
+priv fn has_cmd_control_bytes(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 32u8 || c == 127u8 {
+            return true
+        }
+        if c == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `text` is safe to dispatch over `wire.CMD_EXEC` (or `wire.CMD_CHAT`).
+/// Rejects empty or oversized (`> 4096 B`) strings and ASCII/C1 control characters
+/// (including NUL and newlines). Quotes, semicolons, backslashes, and `..` are allowed
+/// because commands travel length-prefixed directly to Minecraft's Brigadier dispatcher.
 pub fn is_safe_exec_cmd(text: str) -> bool {
     let raw: [u8] = text
     let n: u64 = raw.len()
     if n == 0u64 || n > MAX_ACT_TEXT_BYTES {
         return false
     }
-    !has_cmd_forbidden_bytes(raw)
+    !has_cmd_control_bytes(raw)
 }
 
 priv fn is_safe_block_props(raw: [u8], start: u64, end: u64) -> bool {

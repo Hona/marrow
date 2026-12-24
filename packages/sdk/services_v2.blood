@@ -488,6 +488,17 @@ pub shareable service Net {
 /// world time, and server broadcast control.
 pub shareable service Admin {
     /// Submits a Minecraft slash command or chat line to the host.
+    ///
+    /// Valid input is `1..=4096` UTF-8 bytes with no ASCII (`0x00..=0x1F`, `0x7F`) or C1
+    /// (`U+0080..=U+009F`) control characters; quotes, semicolons, backslashes, and `..`
+    /// ranges are allowed. Invalid or oversized strings are rejected and logged by the host.
+    ///
+    /// Sender context: when a local integrated or dedicated `MinecraftServer` is running,
+    /// `/...` runs asynchronously on the server thread as the console source (`[Server]`,
+    /// permission level 4, command output suppressed), where `@s` binds no entity (use `@p`,
+    /// `@a`, a player name, `execute positioned x y z ...`, or `execute as <player> at @s run ...`).
+    /// On a remote client with no local `MinecraftServer`, `/...` is sent over the client
+    /// connection as the local player.
     fn exec_cmd(text: str)
     /// Sets rain and thunder intensities (each clamped to `[0.0, 1.0]`) for dimension `dim`.
     fn set_weather(dim: i32, rain: f32, thunder: f32)

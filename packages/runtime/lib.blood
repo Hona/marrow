@@ -3566,13 +3566,8 @@ priv fn drain_agent_actions(
     while ci < cmds.len() {
         let txt: str = cmds[ci].clone()
         let is_exec: bool = txt.starts_with("/")
-        let valid: bool = if is_exec {
-            is_safe_exec_cmd(txt)
-        } else {
-            txt.len() > 0u64 && txt.len() <= MAX_ACT_TEXT_BYTES && !has_ctrl_char(txt)
-        }
-        if !valid {
-            core.last_error = "pending command rejected: invalid or oversized"
+        if !is_safe_exec_cmd(txt) {
+            core.last_error = "pending command rejected: command must be 1..4096 UTF-8 bytes with no control characters"
             agent.record_log(mut core.agent, 2u8, "runtime", core.last_error.clone(), "")
         } else if has_cmd_ring {
             let op: u16 = if is_exec { wire.CMD_EXEC } else { wire.CMD_CHAT }

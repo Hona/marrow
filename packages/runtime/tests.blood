@@ -406,9 +406,22 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
                 },
                 .None => assert false,
             }
-            marrow.Host.cmd("/time set day; op evil")
-            marrow.Host.cmd("/place template ../evil 0 0 0")
+            marrow.Host.cmd("/time set day\nop evil")
+            let nul_host_cmd: [u8; 7] = ['/', 's', 'a', 'y', ' ', 0u8, 'x']
+            marrow.Host.cmd(bytes_to_str(nul_host_cmd))
+            let c1_host_chat: [u8; 7] = ['h', 'i', ' ', 0xC2u8, 0x85u8, 'o', 'k']
+            marrow.Host.cmd(bytes_to_str(c1_host_chat))
             assert test_pop_cmd_raw(cmd_addr) is .None
+
+            let rich_cmd: str = "/say \"hi\"; it's a\\b ..10"
+            marrow.Host.cmd(rich_cmd)
+            match test_pop_cmd(cmd_addr) {
+                .Some((op, _fl, txt)) => {
+                    assert op == wire.CMD_EXEC
+                    assert txt == rich_cmd
+                },
+                .None => assert false,
+            }
 
             // Asset lookup via Host.asset.
             let abuf: [u8; 32] = [0u8; 32]
@@ -1258,19 +1271,24 @@ priv fn test_verify_pending_config_drain_singleton(f_addr: u64) needs {
     let cp_bad: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
     let logs_p0: u64 = cp_bad.agent.logs.len()
     cp_bad.last_error = ""
-    cp_bad.agent.pending_cmds.push("/time set day; op evil")
+    cp_bad.agent.pending_cmds.push("/time set day\nop evil")
+    let c1_pending_chat: [u8; 6] = ['c', 'h', 'a', 't', 0xC2u8, 0x85u8]
+    cp_bad.agent.pending_cmds.push(bytes_to_str(c1_pending_chat))
     std.hot.box_put<RuntimeCore>(ch, move cp_bad)
     let _tp: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
     let saw_bad_exec: bool = false
     while test_pop_cmd(cmd_addr_p) is .Some((op, _fl, txt)) {
-        if op == wire.CMD_EXEC && txt.contains("op evil") {
+        if (op == wire.CMD_EXEC && txt.contains("op evil"))
+            || (op == wire.CMD_CHAT && txt.contains("chat"))
+        {
             saw_bad_exec = true
         }
     }
     assert !saw_bad_exec
     let cp_after: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
     assert cp_after.last_error.contains("pending command rejected")
-    assert cp_after.agent.logs.len() >= logs_p0 + 1u64
+    assert cp_after.last_error.contains("control characters")
+    assert cp_after.agent.logs.len() >= logs_p0 + 2u64
     std.hot.box_put<RuntimeCore>(ch, move cp_after)
 
     // Restore shader_host_enabled via pending_configs on next tick.
@@ -2474,11 +2492,16 @@ test "bridge_overflow_f64_to_f32_and_world_action_hardening" {
         let nul_cmd_b: [u8; 7] = ['/', 's', 'a', 'y', ' ', 0u8, 'x']
         assert !is_safe_exec_cmd(bytes_to_str(nul_cmd_b))
         assert !is_safe_exec_cmd("/time set day\nop evil")
-        assert !is_safe_exec_cmd("/time set day; op evil")
-        assert !is_safe_exec_cmd("/say \"hi\"")
-        assert !is_safe_exec_cmd("/say 'hi'")
-        assert !is_safe_exec_cmd("/say a\\b")
-        assert !is_safe_exec_cmd("/place template ../evil 0 0 0")
+        let c1_cmd_b: [u8; 7] = ['/', 's', 'a', 'y', ' ', 0xC2u8, 0x85u8]
+        assert !is_safe_exec_cmd(bytes_to_str(c1_cmd_b))
+        assert !is_safe_exec_cmd("")
+        assert is_safe_exec_cmd("/time set day; op evil")
+        assert is_safe_exec_cmd("/say \"hi\"")
+        assert is_safe_exec_cmd("/say 'hi'")
+        assert is_safe_exec_cmd("/say a\\b")
+        assert is_safe_exec_cmd("/execute if entity @a[distance=..10] run say near")
+        assert is_safe_exec_cmd("/execute if score x matches 1..5 run say hi")
+        assert is_safe_exec_cmd("/tellraw @a {\"text\":\"hi\"}")
         assert !is_safe_exec_cmd(test_repeat_byte('x', MAX_ACT_TEXT_BYTES + 1u64))
         assert is_safe_exec_cmd("/setblock 0 -60 -1 ember:forge[facing=south,lit=true] replace")
 

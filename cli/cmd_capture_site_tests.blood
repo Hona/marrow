@@ -109,8 +109,10 @@ test "cli_capture_site_args_crop_zoom_and_gates" {
     assert site_media_validate_safe_rel_path(" docs/a.webp", "t") is .Err(_)
     assert site_media_find_forbidden_cmd("/summon minecraft:armor_stand 0 0 0 {Tags:[a]}") is .None
     assert site_media_find_forbidden_cmd("/summon minecraft:armor_stand 0 0 0 {id:\"x\"}") is .Some(_)
-    assert site_media_find_forbidden_cmd("say hi; kill @a") is .Some(_)
-    assert site_media_find_forbidden_cmd("say a..b") is .Some(_)
+    assert site_media_find_forbidden_cmd("say hi; kill @a") is .None
+    assert site_media_find_forbidden_cmd("say a..b") is .None
+    assert site_media_find_forbidden_cmd("say hi\nkill @a") is .Some(_)
+    assert site_media_find_forbidden_cmd("") is .Some(_)
 
     // ffmpeg arg builders & pattern matching.
     let codec: SiteMediaCodec = SiteMediaCodec {

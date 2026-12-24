@@ -242,16 +242,11 @@ pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
         let is_exec: bool = text.starts_with("/")
-        let valid: bool = if is_exec {
-            is_safe_exec_cmd(text)
-        } else {
-            text.len() > 0u64 && text.len() <= MAX_ACT_TEXT_BYTES && !has_ctrl_char(text)
-        }
-        if !valid {
+        if !is_safe_exec_cmd(text) {
             b.pending_logs.push(PendingLog {
                 level: 2u8,
                 mod_id: b.active_mod_id.clone(),
-                msg: "Host.cmd rejected: invalid or oversized command",
+                msg: "Host.cmd rejected: command must be 1..4096 UTF-8 bytes with no control characters",
             })
             return
         }

@@ -468,34 +468,45 @@ priv fn has_nul_byte(s: str) -> bool {
     false
 }
 
-// Mirrors `runtime/bridge.blood` `has_cmd_forbidden_bytes` so `POST /act` (`type: "cmd"`)
-// rejects unsafe command strings immediately with HTTP 400 instead of queueing and dropping later.
-priv fn has_cmd_forbidden_bytes(raw: [u8]) -> bool {
+priv fn fmt_hex_u8(b: u8, upper: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    let hi: u64 = (b >> 4u8).to_u64()
+    let lo: u64 = (b & 0x0Fu8).to_u64()
+    if upper {
+        out.push_byte(std.enc.hex_digit_upper(hi))
+        out.push_byte(std.enc.hex_digit_upper(lo))
+    } else {
+        out.push_byte(std.enc.hex_digit_lower(hi))
+        out.push_byte(std.enc.hex_digit_lower(lo))
+    }
+    finish_utf8(out)
+}
+
+// Mirrors `runtime/bridge.blood` `is_safe_exec_cmd` so `POST /act` (`type: "cmd"`)
+// rejects empty, oversized, or control-character command strings immediately with HTTP 400
+// and a clear reason instead of queueing and dropping later.
+priv fn check_exec_cmd(text: str) -> Option<str> {
+    let raw: [u8] = text
     let n: u64 = raw.len()
+    if n == 0u64 {
+        return .Some("command must be non-empty")
+    }
+    if n > MAX_ACT_TEXT_BYTES {
+        return .Some("command exceeds ${MAX_ACT_TEXT_BYTES} bytes (${n} bytes)")
+    }
     let i: u64 = 0u64
     while i < n {
         let c: u8 = raw[i]
-        if c < 32u8 || c == 127u8 || c == ';' || c == '"' || c == '\'' || c == '\\' {
-            return true
+        if c < 32u8 || c == 127u8 {
+            return .Some("command contains forbidden ASCII control byte 0x${fmt_hex_u8(c, false)} at byte offset ${i}")
         }
         if c == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
-            return true
-        }
-        if c == '.' && i + 1u64 < n && raw[i + 1u64] == '.' {
-            return true
+            let cp: u8 = raw[i + 1u64]
+            return .Some("command contains forbidden C1 control character U+00${fmt_hex_u8(cp, true)} at byte offset ${i}")
         }
         i += 1u64
     }
-    false
-}
-
-priv fn is_safe_exec_cmd(text: str) -> bool {
-    let raw: [u8] = text
-    let n: u64 = raw.len()
-    if n == 0u64 || n > MAX_ACT_TEXT_BYTES {
-        return false
-    }
-    !has_cmd_forbidden_bytes(raw)
+    .None
 }
 
 priv fn has_dotdot_segment(raw: [u8]) -> bool {
@@ -2311,14 +2322,14 @@ pub fn parse_action_json(body: str) -> Option<AgentAction> {
     let raw: [u8] = body
     match parse_action_bytes(raw) {
         .Parsed(act) => .Some(move act),
-        .InvalidCommand => .None,
+        .InvalidCommand(_) => .None,
         .NotCore => .None,
     }
 }
 
 priv enum ActionParse {
     Parsed(AgentAction),
-    InvalidCommand,
+    InvalidCommand(str),
     NotCore,
 }
 
@@ -2511,7 +2522,9 @@ priv fn parse_action_bytes(raw: [u8]) -> ActionParse {
         } catch {
             std.json.Bad { .. } => return .NotCore,
         }
-        if !is_safe_exec_cmd(text) { return .InvalidCommand }
+        if check_exec_cmd(text) is .Some(reason) {
+            return .InvalidCommand(move reason)
+        }
         return .Parsed(.Cmd(move text))
     }
 
@@ -3957,7 +3970,13 @@ priv fn dispatch_http_core(
                     return .Reply(build_json_response(200u16, "{\"ok\":true}"))
                 },
             },
-            .InvalidCommand => return .Reply(build_json_response(400u16, "{\"error\":\"invalid_command\"}")),
+            .InvalidCommand(reason) => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                out.push_str("{\"error\":\"invalid_command\",\"message\":")
+                push_json_str(mut out, reason, MAX_LOG_STR_BYTES)
+                out.push_byte('}')
+                return .Reply(build_json_response(400u16, finish_utf8(out)))
+            },
             .NotCore => return .Reply(handle_bot_media_action(mut srv, frame, mut ui_ctx, body)),
         }
     }

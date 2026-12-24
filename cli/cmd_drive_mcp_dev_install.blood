@@ -213,8 +213,9 @@ priv fn build_cmd_act_json(parts: Vec<str>, start_idx: u64) -> Result<str, str> 
         i += 1u64
     }
     let cmd_text: str = bytes_to_str_lossy(tb)
-    if cmd_text.len() == 0u64 {
-        return .Err("usage: marrow drive cmd <slash-cmd>")
+    match validate_e2e_cmd_text(cmd_text) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
     }
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
     jb.push_str("{\"type\":\"cmd\",\"text\":")
@@ -3749,7 +3750,45 @@ test "cli_drive_arg_parsing_and_http_utf8_framing" {
         .Ok { value } => assert value.body == "{\"type\":\"cmd\",\"text\":\"/tp @s -10 64 -20\"}",
         .Err { .. } => assert false,
     }
-    assert parse_drive_args(["drive", "cmd"], ".") is .Err { .. }
+    match parse_drive_args(["drive", "cmd", "/say it's"], ".") {
+        .Ok { value } => assert value.body == "{\"type\":\"cmd\",\"text\":\"/say it's\"}",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "cmd", "/say a;b"], ".") {
+        .Ok { value } => assert value.body == "{\"type\":\"cmd\",\"text\":\"/say a;b\"}",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "cmd", "/execute if entity @a[distance=..10] run say near"], ".") {
+        .Ok { value } => assert value.body == "{\"type\":\"cmd\",\"text\":\"/execute if entity @a[distance=..10] run say near\"}",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "cmd", "/tellraw @a {\"text\":\"hi\"}"], ".") {
+        .Ok { value } => assert value.body == "{\"type\":\"cmd\",\"text\":\"/tellraw @a {\\\"text\\\":\\\"hi\\\"}\"}",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "cmd", ""], ".") {
+        .Err { error } => assert error.contains("non-empty"),
+        .Ok { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "cmd", "/say a\nb"], ".") {
+        .Err { error } => assert error.contains("0x0a") && error.contains("offset 6"),
+        .Ok { .. } => assert false,
+    }
+    let big_cmd_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(E2E_MAX_CMD_BYTES + 1u64)
+    big_cmd_b.push_byte('/')
+    let bi: u64 = 0u64
+    while bi < E2E_MAX_CMD_BYTES {
+        big_cmd_b.push_byte('a')
+        bi += 1u64
+    }
+    match parse_drive_args(["drive", "cmd", bytes_to_str_lossy(big_cmd_b)], ".") {
+        .Err { error } => assert error.contains("exceeds 4096") && error.contains("4097"),
+        .Ok { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "cmd"], ".") {
+        .Err { error } => assert error.contains("usage:"),
+        .Ok { .. } => assert false,
+    }
 
     // look (including negative angles)
     match parse_drive_args(["drive", "look", "-90.5", "15"], ".") {

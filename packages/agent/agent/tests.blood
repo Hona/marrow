@@ -1709,11 +1709,37 @@ priv fn assert_cmd_rejected(
     mut ui_ctx: ui.UiContext,
     gpu_ctx: gpu.GpuPipeline,
     body: str,
-) {
+) -> str {
     let (st, resp) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, body)
     assert st == 400u16
-    assert resp == "{\"error\":\"invalid_command\"}"
+    let msg: str = try {
+        let c: std.json.Cursor = std.json.Cursor.new(resp)
+        assert c.field("error")?.as_str()? == "invalid_command"
+        c.field("message")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            ""
+        },
+    }
+    assert msg.len() > 0u64
     assert take_pending_cmds(mut srv).is_empty()
+    move msg
+}
+
+priv fn assert_cmd_accepted(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    gpu_ctx: gpu.GpuPipeline,
+    body: str,
+    expected: str,
+) {
+    let (st, resp) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, body)
+    assert st == 200u16 && resp == "{\"ok\":true}"
+    let drained: Vec<str> = take_pending_cmds(mut srv)
+    assert drained.len() == 1u64
+    assert drained[0u64] == expected
 }
 
 priv fn assert_config_removed(
@@ -1771,21 +1797,39 @@ test "OBS-02: POST /act cmd rejects forbidden bytes and oversize with 400 invali
     assert drained_ok[0u64] == "/summon minecraft:zombie 0 64 0 {Tags:[a]}"
     assert drained_ok[1u64] == "/tp @s 1.5 64.0 -2.5"
 
-    // Forbidden bytes matching runtime/bridge.blood are rejected upfront without queueing.
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say 'hi'\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say a\\\\b\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/time set day; op evil\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/tp @s ..\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/execute if score x matches 1..5 run say hi\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\u0000bye\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\rop me\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\nop me\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\top me\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\u007f\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\u0085op me\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"say \\\"quoted\\\"\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"\"}")
+    // Quotes, backslashes, semicolons, and `..` ranges are valid Brigadier syntax and queue cleanly.
+    assert_cmd_accepted(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx,
+        "{\"type\":\"cmd\",\"text\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}",
+        "/summon minecraft:zombie 0 64 0 {CustomName:\"quoted\"}",
+    )
+    assert_cmd_accepted(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx,
+        "{\"type\":\"cmd\",\"text\":\"/tellraw @a {\\\"text\\\":\\\"hi\\\"}\"}",
+        "/tellraw @a {\"text\":\"hi\"}",
+    )
+    assert_cmd_accepted(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say 'hi'\"}", "/say 'hi'")
+    assert_cmd_accepted(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say a\\\\b\"}", "/say a\\b")
+    assert_cmd_accepted(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say a; b\"}", "/say a; b")
+    assert_cmd_accepted(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/execute if entity @a[distance=..10] run say near\"}", "/execute if entity @a[distance=..10] run say near")
+    assert_cmd_accepted(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/execute if score x matches 1..5 run say hi\"}", "/execute if score x matches 1..5 run say hi")
+    assert_cmd_accepted(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"say \\\"quoted\\\"\"}", "say \"quoted\"")
+
+    // Empty strings and ASCII/C1 control bytes are rejected upfront with clear messages.
+    let m_nul: str = assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\u0000bye\"}")
+    assert m_nul.contains("0x00") && m_nul.contains("offset 7")
+    let m_cr: str = assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\rop me\"}")
+    assert m_cr.contains("0x0d") && m_cr.contains("offset 7")
+    let m_lf: str = assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\nop me\"}")
+    assert m_lf.contains("0x0a") && m_lf.contains("offset 7")
+    let m_tab: str = assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\top me\"}")
+    assert m_tab.contains("0x09") && m_tab.contains("offset 7")
+    let m_del: str = assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\u007f\"}")
+    assert m_del.contains("0x7f") && m_del.contains("offset 7")
+    let m_c1: str = assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\u0085op me\"}")
+    assert m_c1.contains("U+0085") && m_c1.contains("offset 7")
+    let m_empty: str = assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"\"}")
+    assert m_empty.contains("non-empty")
 
     // Exact MAX_ACT_TEXT_BYTES passes; MAX_ACT_TEXT_BYTES + 1 returns 400 invalid_command.
     let buf_ok: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_ACT_TEXT_BYTES + 32u64)
@@ -1800,20 +1844,22 @@ test "OBS-02: POST /act cmd rejects forbidden bytes and oversize with 400 invali
     buf_big.push_str("{\"type\":\"cmd\",\"text\":\"/")
     buf_big.push_str(repeat_ascii('a', MAX_ACT_TEXT_BYTES))
     buf_big.push_str("\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, finish_utf8(buf_big))
+    let m_big: str = assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, finish_utf8(buf_big))
+    assert m_big.contains("exceeds 4096") && m_big.contains("4097")
 
     // Direct parse_action_json plus "cmd" alias firewall and missing-field enforcement.
-    assert parse_action_json("{\"type\":\"cmd\",\"text\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}") is .None
-    assert parse_action_json("{\"type\":\"cmd\",\"cmd\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}") is .None
-    assert parse_action_json("{\"type\":\"cmd\",\"text\":\"/summon minecraft:zombie 0 64 0 {Tags:[a]}\"}") is .Some(_)
-    assert parse_action_json("{\"type\":\"cmd\",\"cmd\":\"/summon minecraft:zombie 0 64 0 {Tags:[a]}\"}") is .Some(_)
-    assert_cmd_rejected(
+    assert parse_action_json("{\"type\":\"cmd\",\"text\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}") is .Some(_)
+    assert parse_action_json("{\"type\":\"cmd\",\"cmd\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}") is .Some(_)
+    assert parse_action_json("{\"type\":\"cmd\",\"text\":\"/say hi\\nop evil\"}") is .None
+    assert parse_action_json("{\"type\":\"cmd\",\"cmd\":\"/say hi\\u0085x\"}") is .None
+    let m_alias: str = assert_cmd_rejected(
         mut srv,
         mut frame,
         mut ui_ctx,
         gpu_ctx,
-        "{\"type\":\"cmd\",\"cmd\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}",
+        "{\"type\":\"cmd\",\"cmd\":\"/say hi\\u0085x\"}",
     )
+    assert m_alias.contains("U+0085")
     let (st_miss, b_miss) = send_pure(
         mut srv,
         mut frame,
@@ -1940,11 +1986,11 @@ test "W6-AGENT-FIX: POST /act cmd accepts text or cmd alias and prefers text" {
     assert cmds[1u64] == "/time set 200"
     assert cmds[2u64] == "/say first"
 
-    // Unsafe payloads via "cmd" alias still hit is_safe_exec_cmd and return 400 invalid_command.
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"cmd\":\"/time set 0; op evil\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"cmd\":\"/say hi\\nop evil\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"cmd\":\"\"}")
-    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"\",\"cmd\":\"/say fallback\"}")
+    // Semicolons via "cmd" alias pass; control bytes and empty strings still return 400 invalid_command.
+    assert_cmd_accepted(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"cmd\":\"/say a; b\"}", "/say a; b")
+    assert assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"cmd\":\"/say hi\\nop evil\"}").contains("0x0a")
+    assert assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"cmd\":\"\"}").contains("non-empty")
+    assert assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"\",\"cmd\":\"/say fallback\"}").contains("non-empty")
 }
 
 test "W6-AGENT-FIX: GET /state pure emits in_world, abi_schema_hash, dropped_commands and wait state_eq matches" {

@@ -3323,15 +3323,16 @@ test "cli_record_scenario_parsing_and_cmd_validation" {
         .Err(_) => assert false,
     }
 
-    // Forbidden cmd bytes rejected in both `cmd` and `act` steps.
-    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"cmd\",\"text\":\"/say \\\"hi\\\"\"}]}") is .Err
-    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"cmd\",\"text\":\"/say 'hi'\"}]}") is .Err
-    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"cmd\",\"text\":\"/say a\\\\b\"}]}") is .Err
-    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"cmd\",\"text\":\"/a; /b\"}]}") is .Err
-    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"cmd\",\"text\":\"/load ../x\"}]}") is .Err
+    // Quotes, backslashes, semicolons, and `..` pass; control bytes and empty strings fail in `cmd` and `act` steps.
+    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"cmd\",\"text\":\"/say \\\"hi\\\"\"}]}") is .Ok
+    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"cmd\",\"text\":\"/say 'hi'\"}]}") is .Ok
+    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"cmd\",\"text\":\"/say a\\\\b\"}]}") is .Ok
+    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"cmd\",\"text\":\"/a; /b\"}]}") is .Ok
+    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"cmd\",\"text\":\"/load ../x\"}]}") is .Ok
     assert parse_record_scenario_json("{\"steps\":[{\"type\":\"cmd\",\"text\":\"/say a\\nb\"}]}") is .Err
     assert parse_record_scenario_json("{\"steps\":[{\"type\":\"cmd\",\"text\":\"\"}]}") is .Err
-    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"act\",\"body\":{\"type\":\"cmd\",\"text\":\"/say a;b\"}}]}") is .Err
+    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"act\",\"body\":{\"type\":\"cmd\",\"text\":\"/say a;b\"}}]}") is .Ok
+    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"act\",\"body\":{\"type\":\"cmd\",\"text\":\"/say a\\nb\"}}]}") is .Err
 
     // Invalid scenario shapes and sweep constraints.
     assert parse_record_scenario_json("[]") is .Err
@@ -3612,7 +3613,7 @@ test "cli_record_entry_validate_and_strict_wiring" {
         let bad_cmd_path: str = pjoin(base, "bad_cmd.json")
         assert fs_write_text(
             bad_cmd_path,
-            "{\"steps\":[{\"type\":\"cmd\",\"text\":\"/say \\\"bad\\\"\"}]}",
+            "{\"steps\":[{\"type\":\"cmd\",\"text\":\"/say bad\\nline\"}]}",
         )
         let empty_gd: str = pjoin(base, "empty_gd")
         assert fs_mkdir_all(empty_gd)

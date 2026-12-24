@@ -3601,8 +3601,10 @@ priv fn cs_run_self_test(plan_path: str) -> Result<str, str> needs { std.sys.Fs,
     let sum_ok: bool = match bad_sum { .Some(m) => m.contains("quoted /summon"), .None => false }
     if !sum_ok
         || site_media_find_forbidden_cmd("/summon minecraft:armor_stand 0 0 0 {Tags:[tastand]}") is .Some(_)
-        || site_media_find_forbidden_cmd("say hi; kill @a") is .None
-        || site_media_find_forbidden_cmd("say a..b") is .None
+        || site_media_find_forbidden_cmd("say hi; kill @a") is .Some(_)
+        || site_media_find_forbidden_cmd("say a..b") is .Some(_)
+        || site_media_find_forbidden_cmd("say hi\nkill @a") is .None
+        || site_media_find_forbidden_cmd("") is .None
     {
         return .Err("forbidden command validation mismatch")
     }
