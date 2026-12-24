@@ -43,3 +43,42 @@ test "cli_new_logs_once_and_prints_ui_tip" {
         assert is_valid_json_text(out_json)
     }
 }
+
+test "cli_new_keeps_existing_files" {
+    provide {
+        std.sys.SystemStdio,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        let scratch_dir: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-new-keep") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert scratch_dir.len() > 0u64
+        defer { fs_remove_tree_quiet(scratch_dir) }
+
+        // Running `new` twice keeps the work done in between.
+        let d: str = pjoin(scratch_dir, "mine")
+        assert cmd_new(["new", "mine", "--dir", d.clone()]) == 0u8
+        assert fs_write_text(pjoin(d, "lib.blood"), "// my own work\n")
+        assert cmd_new(["new", "mine", "--dir", d.clone()]) == 1u8
+        assert cmd_new(["new", "mine", "--dir", d.clone(), "--json"]) == 1u8
+        assert (fs_read_text(pjoin(d, "lib.blood")) ?? "") == "// my own work\n"
+
+        // One of the four files is enough to stop, and nothing else is written.
+        let part: str = pjoin(scratch_dir, "part")
+        assert fs_mkdir_all(part)
+        assert fs_write_text(pjoin(part, "tests.blood"), "// a test\n")
+        assert cmd_new(["new", "part", "--dir", part.clone()]) == 1u8
+        assert !fs_exists(pjoin(part, "package.blood"))
+
+        // Other files, such as a README, don't stop it.
+        let repo: str = pjoin(scratch_dir, "repo")
+        assert fs_mkdir_all(repo)
+        assert fs_write_text(pjoin(repo, "README.md"), "# repo\n")
+        assert cmd_new(["new", "repo", "--dir", repo.clone()]) == 0u8
+    }
+}

@@ -331,6 +331,13 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let p_man: str = pjoin(out_dir, "marrow.blood")
     let p_lib: str = pjoin(out_dir, "lib.blood")
     let p_tst: str = pjoin(out_dir, "tests.blood")
+    // Never write over a mod that is already there.
+    for p in [p_pkg.clone(), p_man.clone(), p_lib.clone(), p_tst.clone()] {
+        if fs_exists(p) {
+            cli_err_out(as_json, "${p} already exists; choose another mod id or --dir")
+            return 1u8
+        }
+    }
 
     let unloaded_manifest: str = resolve_unloaded_manifest_path(out_dir)
     let pkg_text: str = if unloaded_manifest == "marrow.blood" {
