@@ -1148,8 +1148,8 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssues151And152BlockStateResolverAndCommandNames() {
-        // Every known opcode in 1..CMD_SYNTH_KEY and CMD_WRAP maps to a distinct CMD_* name.
-        for (int op = HostAbi.CMD_SET_BLOCK; op <= HostAbi.CMD_SYNTH_KEY; op++) {
+        // Every known opcode in 1..CMD_SERVER_SOUND and CMD_WRAP maps to a distinct CMD_* name.
+        for (int op = HostAbi.CMD_SET_BLOCK; op <= HostAbi.CMD_SERVER_SOUND; op++) {
             String name = HostCoreRuntime.commandName(op);
             check(name.startsWith("CMD_") && !"CMD_UNKNOWN".equals(name), "i152: commandName(" + op + ")=" + name);
         }
@@ -1172,6 +1172,19 @@ public final class HostCoreRuntimeTest {
         check(HostAbi.isCmdWired(HostAbi.CMD_SYNTH_MOUSE), "CMD_SYNTH_MOUSE marked Wired");
         check(HostAbi.isCmdWired(HostAbi.CMD_SELECT_HOTBAR), "CMD_SELECT_HOTBAR marked Wired");
         checkEq(16, HostAbi.cmdMinPayloadBytes(HostAbi.CMD_SYNTH_KEY), "CMD_SYNTH_KEY min payload 16 B");
+        check("CMD_PLAYER_XP".equals(HostCoreRuntime.commandName(HostAbi.CMD_PLAYER_XP)), "CMD_PLAYER_XP name");
+        check(HostAbi.CMD_PLAYER_XP == 43 && HostAbi.CMD_PLAYER_XP_BYTES == 12, "CMD_PLAYER_XP opcode and size");
+        check(HostAbi.isCmdWired(HostAbi.CMD_PLAYER_XP), "CMD_PLAYER_XP marked Wired");
+        check((HostAbi.CMD_DOMAIN_SERVER_MASK & (1L << HostAbi.CMD_PLAYER_XP)) != 0L, "CMD_PLAYER_XP server domain");
+        check((HostAbi.CMD_DOMAIN_CLIENT_MASK & (1L << HostAbi.CMD_PLAYER_XP)) == 0L, "CMD_PLAYER_XP not client domain");
+        checkEq(12, HostAbi.cmdMinPayloadBytes(HostAbi.CMD_PLAYER_XP), "CMD_PLAYER_XP min payload 12 B");
+        check("CMD_SERVER_SOUND".equals(HostCoreRuntime.commandName(HostAbi.CMD_SERVER_SOUND)), "CMD_SERVER_SOUND name");
+        check(HostAbi.CMD_SERVER_SOUND == 44 && HostAbi.CMD_SERVER_SOUND_BYTES == 32, "CMD_SERVER_SOUND opcode and size");
+        check(HostAbi.isCmdWired(HostAbi.CMD_SERVER_SOUND), "CMD_SERVER_SOUND marked Wired");
+        check((HostAbi.CMD_DOMAIN_SERVER_MASK & (1L << HostAbi.CMD_SERVER_SOUND)) != 0L, "CMD_SERVER_SOUND server domain");
+        check((HostAbi.CMD_DOMAIN_CLIENT_MASK & (1L << HostAbi.CMD_SERVER_SOUND)) == 0L, "CMD_SERVER_SOUND not client domain");
+        checkEq(32, HostAbi.cmdMinPayloadBytes(HostAbi.CMD_SERVER_SOUND), "CMD_SERVER_SOUND min payload 32 B");
+        checkEq(16, HostAbi.SOUND_SRC_PLAYERS, "SOUND_SRC_PLAYERS bit 4");
         check("CMD_WRAP".equals(HostCoreRuntime.commandName(HostAbi.CMD_WRAP)), "i152: CMD_WRAP");
         check("CMD_UNKNOWN".equals(HostCoreRuntime.commandName(0)), "i152: opcode 0 unknown");
         check("CMD_UNKNOWN".equals(HostCoreRuntime.commandName(999)), "i152: opcode 999 unknown");
@@ -5227,6 +5240,20 @@ public final class HostCoreRuntimeTest {
             rt.clearHandledItemUseOn(10);
             check(!rt.consumeHandledItemUseOn(10, 0, 500L) && !rt.consumeHandledItemUseOn(10, 1, 500L),
                 "survival: clearHandledItemUseOn clears both hands");
+
+            // Offhand suppression latches are isolated, consume-once, expire at +2 ticks, and clear with player.
+            rt.recordSuppressedOffhandUse(10, 600L);
+            check(!rt.consumeSuppressedOffhandUseOn(11, 600L), "offhand latch isolated by player");
+            check(rt.consumeSuppressedOffhandUseOn(10, 600L), "offhand useItemOn suppressed same tick");
+            check(!rt.consumeSuppressedOffhandUseOn(10, 600L), "offhand useItemOn consume-once");
+            check(rt.consumeSuppressedOffhandUseItem(10, 601L), "offhand useItem suppressed +1 tick");
+            check(!rt.consumeSuppressedOffhandUseItem(10, 601L), "offhand useItem consume-once");
+            rt.recordSuppressedOffhandUse(10, 610L);
+            check(!rt.consumeSuppressedOffhandUseOn(10, 612L), "offhand useItemOn expires at +2 ticks");
+            rt.recordSuppressedOffhandUse(10, 620L);
+            rt.clearHandledItemUseOn(10);
+            check(!rt.consumeSuppressedOffhandUseOn(10, 620L) && !rt.consumeSuppressedOffhandUseItem(10, 620L),
+                "clearHandledItemUseOn clears offhand suppression latches");
 
             for (int i = 0; i < 300; i++) {
                 rt.recordHandledItemUseOn(1000 + i, 0, 600L);

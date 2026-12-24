@@ -116,6 +116,8 @@ public final class HostAbi {
     public static final int SOUND_STOP = 4;
     /** Sound flag: play as a non-positional 2D UI sound. */
     public static final int SOUND_UI_2D = 8;
+    /** Sound flag: route through SoundSource.PLAYERS instead of BLOCKS. */
+    public static final int SOUND_SRC_PLAYERS = 16;
     // Additive wire codec constants (excluded from ABI_SCHEMA_HASH)
     /** Exact byte size of one CMD_SYNTH_MOUSE (opcode 36) payload. */
     public static final int CMD_SYNTH_MOUSE_BYTES = 16;
@@ -247,6 +249,14 @@ public final class HostAbi {
     public static final int SYNTH_KEY_ACTION_REPEAT = 2;
     /** Bitmask of valid GLFW modifier bits in CMD_SYNTH_KEY mods. */
     public static final int SYNTH_KEY_MODS_MASK = 15;
+    /** Exact byte size of one CMD_PLAYER_XP (opcode 43) payload. */
+    public static final int CMD_PLAYER_XP_BYTES = 12;
+    /** CMD_PLAYER_XP mode: signed raw experience points. */
+    public static final int PLAYER_XP_MODE_POINTS = 0;
+    /** CMD_PLAYER_XP mode: signed experience levels. */
+    public static final int PLAYER_XP_MODE_LEVELS = 1;
+    /** Exact byte size of one CMD_SERVER_SOUND (opcode 44) payload. */
+    public static final int CMD_SERVER_SOUND_BYTES = 32;
     /** std140 binding slot for BonePaletteUbo. */
     public static final int BONE_PALETTE_UBO_BINDING = 6;
     /** std140 binding slot for BloodUbo. */
@@ -851,13 +861,13 @@ public final class HostAbi {
 
     // CmdHeader.opcode discriminants
     /** Bitmask of command opcodes (< 64) marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long CMD_WIRED_MASK = 0x000007FCBF1FBDBEL;
+    public static final long CMD_WIRED_MASK = 0x00001FFCBF1FBDBEL;
     /** Bitmask of command opcodes (< 64) owned by the Shared domain. */
     public static final long CMD_DOMAIN_SHARED_MASK = 0x0000000000000080L;
     /** Bitmask of command opcodes (< 64) owned by the Client domain. */
     public static final long CMD_DOMAIN_CLIENT_MASK = 0x000005D18200F84CL;
     /** Bitmask of command opcodes (< 64) owned by the Server domain. */
-    public static final long CMD_DOMAIN_SERVER_MASK = 0x0000022E7DFF0732L;
+    public static final long CMD_DOMAIN_SERVER_MASK = 0x00001A2E7DFF0732L;
     /** v2 (20 B + optional UTF-8 block ID): dim:i32, x:i32, y:i32, z:i32, state_id:u32. */
     public static final int CMD_SET_BLOCK = 1;
     /** Variable UTF-8 chat message printed to client chat. */
@@ -942,6 +952,10 @@ public final class HostAbi {
     public static final int CMD_ACT = 41;
     /** 16 B: key:u32@0, action:u8@4, mods:u8@5, flags:u16@6, hold_ticks:u32@8, reserved:u32@12 (opcode 42, additive). */
     public static final int CMD_SYNTH_KEY = 42;
+    /** 12 B: player_id:u32@0, delta:i32@4, mode:u32@8 (opcode 43, additive). */
+    public static final int CMD_PLAYER_XP = 43;
+    /** 32 B: sound_hash:u64@0, dim:i32@8, reserved:u32@12, pos:[f32;3]@16, vol_q8:u16@28, pitch_q8:u16@30 (opcode 44, additive). */
+    public static final int CMD_SERVER_SOUND = 44;
     /** 0 B internal wrap-pad sentinel indicating remaining tail bytes skip to offset 0. */
     public static final int CMD_WRAP = 0xFFFF;
 
@@ -1233,6 +1247,8 @@ public final class HostAbi {
             case 40: return CMD_INPUT_WRITE_BYTES;
             case 41: return CMD_ACT_BYTES;
             case 42: return CMD_SYNTH_KEY_BYTES;
+            case 43: return CMD_PLAYER_XP_BYTES;
+            case 44: return CMD_SERVER_SOUND_BYTES;
             case 0xFFFF: return 0;
             default: return 0;
         }

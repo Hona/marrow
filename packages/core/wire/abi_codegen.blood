@@ -211,6 +211,12 @@ priv fn as_cg_cmd_wired_mask(schema: AbiSchema) -> u64 {
     if !as_cg_has_cmd(schema, "CMD_SYNTH_KEY", CMD_SYNTH_KEY) && additive_cmd_host_status(CMD_SYNTH_KEY) == .Some(.Wired) {
         mask = mask | (1u64 << CMD_SYNTH_KEY.to_u64())
     }
+    if !as_cg_has_cmd(schema, "CMD_PLAYER_XP", CMD_PLAYER_XP) && additive_cmd_host_status(CMD_PLAYER_XP) == .Some(.Wired) {
+        mask = mask | (1u64 << CMD_PLAYER_XP.to_u64())
+    }
+    if !as_cg_has_cmd(schema, "CMD_SERVER_SOUND", CMD_SERVER_SOUND) && additive_cmd_host_status(CMD_SERVER_SOUND) == .Some(.Wired) {
+        mask = mask | (1u64 << CMD_SERVER_SOUND.to_u64())
+    }
     mask
 }
 
@@ -238,6 +244,12 @@ priv fn as_cg_cmd_domain_mask(schema: AbiSchema, domain: AbiDomain) -> u64 {
         }
         if !as_cg_has_cmd(schema, "CMD_ACT", CMD_ACT) {
             mask = mask | (1u64 << CMD_ACT.to_u64())
+        }
+        if !as_cg_has_cmd(schema, "CMD_PLAYER_XP", CMD_PLAYER_XP) {
+            mask = mask | (1u64 << CMD_PLAYER_XP.to_u64())
+        }
+        if !as_cg_has_cmd(schema, "CMD_SERVER_SOUND", CMD_SERVER_SOUND) {
+            mask = mask | (1u64 << CMD_SERVER_SOUND.to_u64())
         }
     }
     mask
@@ -511,6 +523,7 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
     as_cg_blood_const_u16_dec(mut out, "Sound flag: modulate an active looping voice.", "SOUND_UPDATE", SOUND_UPDATE)
     as_cg_blood_const_u16_dec(mut out, "Sound flag: stop an active voice.", "SOUND_STOP", SOUND_STOP)
     as_cg_blood_const_u16_dec(mut out, "Sound flag: play as a non-positional 2D UI sound.", "SOUND_UI_2D", SOUND_UI_2D)
+    as_cg_blood_const_u16_dec(mut out, "Sound flag: route through SoundSource.PLAYERS instead of BLOCKS.", "SOUND_SRC_PLAYERS", SOUND_SRC_PLAYERS)
     as_cg_blood_const_u64_dec(mut out, "Number of dense u32 stage FBO handles in a QUERY_SHADER_STAGE_FBOS payload.", "SHADER_STAGE_FBOS_COUNT", SHADER_STAGE_FBOS_COUNT)
     as_cg_blood_const_u64_dec(mut out, "Exact byte size of one QUERY_SHADER_STAGE_FBOS payload (27 * 4 = 108).", "SHADER_STAGE_FBOS_BYTES", SHADER_STAGE_FBOS_BYTES)
     as_cg_blood_const_u64_dec(mut out, "Exact byte size of one QUERY_SHADER_PACK_META payload (4 * 4 = 16).", "SHADER_PACK_META_BYTES", SHADER_PACK_META_BYTES)
@@ -540,6 +553,10 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
     as_cg_blood_const_u64_dec(mut out, "Byte offset of flags: u16 inside a CMD_SYNTH_KEY payload.", "CMD_SYNTH_KEY_OFF_FLAGS", CMD_SYNTH_KEY_OFF_FLAGS)
     as_cg_blood_const_u64_dec(mut out, "Byte offset of hold_ticks: u32 inside a CMD_SYNTH_KEY payload.", "CMD_SYNTH_KEY_OFF_HOLD_TICKS", CMD_SYNTH_KEY_OFF_HOLD_TICKS)
     as_cg_blood_const_u64_dec(mut out, "Byte offset of reserved zero reserved: u32 inside a CMD_SYNTH_KEY payload.", "CMD_SYNTH_KEY_OFF_RESERVED", CMD_SYNTH_KEY_OFF_RESERVED)
+    as_cg_blood_const_u64_dec(mut out, "Exact byte size of one CMD_PLAYER_XP (opcode 43) payload.", "CMD_PLAYER_XP_BYTES", CMD_PLAYER_XP_BYTES)
+    as_cg_blood_const_u32_dec(mut out, "CMD_PLAYER_XP mode: signed raw experience points.", "PLAYER_XP_MODE_POINTS", PLAYER_XP_MODE_POINTS)
+    as_cg_blood_const_u32_dec(mut out, "CMD_PLAYER_XP mode: signed experience levels.", "PLAYER_XP_MODE_LEVELS", PLAYER_XP_MODE_LEVELS)
+    as_cg_blood_const_u64_dec(mut out, "Exact byte size of one CMD_SERVER_SOUND (opcode 44) payload.", "CMD_SERVER_SOUND_BYTES", CMD_SERVER_SOUND_BYTES)
     as_cg_blood_const_u32_dec(mut out, "std140 binding slot for BonePaletteUbo.", "BONE_PALETTE_UBO_BINDING", BONE_PALETTE_UBO_BINDING)
     as_cg_blood_const_u32_dec(mut out, "std140 binding slot for BloodUbo.", "BLOOD_UBO_BINDING", BLOOD_UBO_BINDING)
     as_cg_blood_const_u64_dec(mut out, "Per-frame scissor clip table capacity.", "UI_MAX_CLIPS", UI_MAX_CLIPS)
@@ -805,6 +822,18 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             out.push_u64(CMD_SYNTH_KEY.to_u64())
             out.push_str("u16\n")
         }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_PLAYER_XP", CMD_PLAYER_XP) {
+            out.push_str("/// [Server, min 12 B] 12 B: player_id:u32@0, delta:i32@4, mode:u32@8 (opcode 43, additive).\n")
+            out.push_str("pub const CMD_PLAYER_XP: u16 = ")
+            out.push_u64(CMD_PLAYER_XP.to_u64())
+            out.push_str("u16\n")
+        }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_SERVER_SOUND", CMD_SERVER_SOUND) {
+            out.push_str("/// [Server, min 32 B] 32 B: sound_hash:u64@0, dim:i32@8, reserved:u32@12, pos:[f32;3]@16, vol_q8:u16@28, pitch_q8:u16@30 (opcode 44, additive).\n")
+            out.push_str("pub const CMD_SERVER_SOUND: u16 = ")
+            out.push_u64(CMD_SERVER_SOUND.to_u64())
+            out.push_str("u16\n")
+        }
         out.push_str("/// [")
         out.push_str(abi_domain_name(schema.cmds[i].domain))
         out.push_str(", min ")
@@ -968,6 +997,20 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             as_cg_push_blood_cap_expr(mut out, ABI_CAP_WORLD_WRITE)
             out.push_str(",\n")
         }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_PLAYER_XP", CMD_PLAYER_XP) {
+            out.push_str("        ")
+            out.push_u64(CMD_PLAYER_XP.to_u64())
+            out.push_str("u16 => ")
+            as_cg_push_blood_cap_expr(mut out, ABI_CAP_WORLD_WRITE)
+            out.push_str(",\n")
+        }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_SERVER_SOUND", CMD_SERVER_SOUND) {
+            out.push_str("        ")
+            out.push_u64(CMD_SERVER_SOUND.to_u64())
+            out.push_str("u16 => ")
+            as_cg_push_blood_cap_expr(mut out, ABI_CAP_WORLD_WRITE)
+            out.push_str(",\n")
+        }
         out.push_str("        ")
         if schema.cmds[i].opcode == 0xFFFFu16 {
             out.push_str("0xFFFFu16")
@@ -1031,6 +1074,20 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             out.push_u64(CMD_SYNTH_KEY.to_u64())
             out.push_str("u16 => ")
             out.push_u64(CMD_SYNTH_KEY_BYTES)
+            out.push_str("u16,\n")
+        }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_PLAYER_XP", CMD_PLAYER_XP) {
+            out.push_str("        ")
+            out.push_u64(CMD_PLAYER_XP.to_u64())
+            out.push_str("u16 => ")
+            out.push_u64(CMD_PLAYER_XP_BYTES)
+            out.push_str("u16,\n")
+        }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_SERVER_SOUND", CMD_SERVER_SOUND) {
+            out.push_str("        ")
+            out.push_u64(CMD_SERVER_SOUND.to_u64())
+            out.push_str("u16 => ")
+            out.push_u64(CMD_SERVER_SOUND_BYTES)
             out.push_str("u16,\n")
         }
         out.push_str("        ")
@@ -1122,6 +1179,7 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     as_cg_java_int_dec(mut out, "Sound flag: modulate an active looping voice.", "SOUND_UPDATE", SOUND_UPDATE.to_u64())
     as_cg_java_int_dec(mut out, "Sound flag: stop an active voice.", "SOUND_STOP", SOUND_STOP.to_u64())
     as_cg_java_int_dec(mut out, "Sound flag: play as a non-positional 2D UI sound.", "SOUND_UI_2D", SOUND_UI_2D.to_u64())
+    as_cg_java_int_dec(mut out, "Sound flag: route through SoundSource.PLAYERS instead of BLOCKS.", "SOUND_SRC_PLAYERS", SOUND_SRC_PLAYERS.to_u64())
     out.push_str("    // Additive wire codec constants (excluded from ABI_SCHEMA_HASH)\n")
     as_cg_java_int_dec(mut out, "Exact byte size of one CMD_SYNTH_MOUSE (opcode 36) payload.", "CMD_SYNTH_MOUSE_BYTES", CMD_SYNTH_MOUSE_BYTES)
     as_cg_java_int_dec(mut out, "Byte offset of x: f32 inside a CMD_SYNTH_MOUSE payload.", "CMD_SYNTH_MOUSE_OFF_X", CMD_SYNTH_MOUSE_OFF_X)
@@ -1188,6 +1246,10 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     as_cg_java_int_dec(mut out, "CMD_SYNTH_KEY action code for a key press.", "SYNTH_KEY_ACTION_DOWN", SYNTH_KEY_ACTION_DOWN.to_u64())
     as_cg_java_int_dec(mut out, "CMD_SYNTH_KEY action code for a key repeat.", "SYNTH_KEY_ACTION_REPEAT", SYNTH_KEY_ACTION_REPEAT.to_u64())
     as_cg_java_int_dec(mut out, "Bitmask of valid GLFW modifier bits in CMD_SYNTH_KEY mods.", "SYNTH_KEY_MODS_MASK", SYNTH_KEY_MODS_MASK.to_u64())
+    as_cg_java_int_dec(mut out, "Exact byte size of one CMD_PLAYER_XP (opcode 43) payload.", "CMD_PLAYER_XP_BYTES", CMD_PLAYER_XP_BYTES)
+    as_cg_java_int_dec(mut out, "CMD_PLAYER_XP mode: signed raw experience points.", "PLAYER_XP_MODE_POINTS", PLAYER_XP_MODE_POINTS.to_u64())
+    as_cg_java_int_dec(mut out, "CMD_PLAYER_XP mode: signed experience levels.", "PLAYER_XP_MODE_LEVELS", PLAYER_XP_MODE_LEVELS.to_u64())
+    as_cg_java_int_dec(mut out, "Exact byte size of one CMD_SERVER_SOUND (opcode 44) payload.", "CMD_SERVER_SOUND_BYTES", CMD_SERVER_SOUND_BYTES)
     as_cg_java_int_dec(mut out, "std140 binding slot for BonePaletteUbo.", "BONE_PALETTE_UBO_BINDING", BONE_PALETTE_UBO_BINDING.to_u64())
     as_cg_java_int_dec(mut out, "std140 binding slot for BloodUbo.", "BLOOD_UBO_BINDING", BLOOD_UBO_BINDING.to_u64())
     as_cg_java_long_dec(mut out, "Per-frame scissor clip table capacity.", "UI_MAX_CLIPS", UI_MAX_CLIPS)
@@ -1402,6 +1464,12 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
             if !as_cg_has_cmd(schema, "CMD_SYNTH_KEY", CMD_SYNTH_KEY) {
                 as_cg_java_int_dec(mut out, "16 B: key:u32@0, action:u8@4, mods:u8@5, flags:u16@6, hold_ticks:u32@8, reserved:u32@12 (opcode 42, additive).", "CMD_SYNTH_KEY", CMD_SYNTH_KEY.to_u64())
             }
+            if !as_cg_has_cmd(schema, "CMD_PLAYER_XP", CMD_PLAYER_XP) {
+                as_cg_java_int_dec(mut out, "12 B: player_id:u32@0, delta:i32@4, mode:u32@8 (opcode 43, additive).", "CMD_PLAYER_XP", CMD_PLAYER_XP.to_u64())
+            }
+            if !as_cg_has_cmd(schema, "CMD_SERVER_SOUND", CMD_SERVER_SOUND) {
+                as_cg_java_int_dec(mut out, "32 B: sound_hash:u64@0, dim:i32@8, reserved:u32@12, pos:[f32;3]@16, vol_q8:u16@28, pitch_q8:u16@30 (opcode 44, additive).", "CMD_SERVER_SOUND", CMD_SERVER_SOUND.to_u64())
+            }
         }
         as_cg_push_java_doc(mut out, schema.cmds[i].doc)
         out.push_str("    public static final int ")
@@ -1556,6 +1624,16 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
                 out.push_str("            case ")
                 out.push_u64(CMD_SYNTH_KEY.to_u64())
                 out.push_str(": return CMD_SYNTH_KEY_BYTES;\n")
+            }
+            if !as_cg_has_cmd(schema, "CMD_PLAYER_XP", CMD_PLAYER_XP) {
+                out.push_str("            case ")
+                out.push_u64(CMD_PLAYER_XP.to_u64())
+                out.push_str(": return CMD_PLAYER_XP_BYTES;\n")
+            }
+            if !as_cg_has_cmd(schema, "CMD_SERVER_SOUND", CMD_SERVER_SOUND) {
+                out.push_str("            case ")
+                out.push_u64(CMD_SERVER_SOUND.to_u64())
+                out.push_str(": return CMD_SERVER_SOUND_BYTES;\n")
             }
         }
         out.push_str("            case ")

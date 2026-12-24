@@ -2831,15 +2831,28 @@ priv fn rtw_play_sound(
         b.sim.sounds.push(marrow.SoundEvent { sound_hash, voice_id, dim, pos, volume, pitch, flags })
     }
     if rt_bridge_has_cmd_ring(b) {
+        let client_only_mask: u16 = wire.SOUND_UI_2D | wire.SOUND_LOOP | wire.SOUND_UPDATE | wire.SOUND_STOP
+        let is_oneshot_world: bool = (flags & client_only_mask) == 0u16
+            && (voice_id == 0u64 || (b.ring_routes.is_dual && b.ring_routes.client_cmd == 0u64))
+        let route_server: bool = b.is_server_hook
+            && is_oneshot_world
+            && b.ring_routes.is_dual
+            && b.ring_routes.server_cmd != 0u64
         let payload: [u8; 32] = [0u8; 32]
         wire.put_u64_le(mut payload, 0u64, sound_hash)
-        wire.put_u64_le(mut payload, 8u64, voice_id)
+        if route_server {
+            wire.put_i32_le(mut payload, 8u64, dim)
+            wire.put_u32_le(mut payload, 12u64, 0u32)
+        } else {
+            wire.put_u64_le(mut payload, 8u64, voice_id)
+        }
         wire.put_u32_le(mut payload, 16u64, pos.x.to_f32().to_bits())
         wire.put_u32_le(mut payload, 20u64, pos.y.to_f32().to_bits())
         wire.put_u32_le(mut payload, 24u64, pos.z.to_f32().to_bits())
         wire.put_u16_le(mut payload, 28u64, rt_q8_u16(volume))
         wire.put_u16_le(mut payload, 30u64, rt_q8_u16(pitch))
-        let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_SOUND, flags, payload)
+        let op: u16 = if route_server { wire.CMD_SERVER_SOUND } else { wire.CMD_SOUND }
+        let _ok: bool = rt_bridge_cmd_push(b, op, flags, payload)
     }
 }
 
@@ -3370,7 +3383,31 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx27)
         let b_sl27: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx27)
         if rt_bridge_uses_live_world(b_sl27[0u64]) {
-            return 0i32
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b_sl27[0u64])
+            let eid: u64 = rt_resolve_player_entity_id(b_sl27[0u64], player_id)
+            let .Some(p) = world_mirror.get_player(b_sl27[0u64].world_mirror.players, eid) else {
+                return -1i32
+            }
+            if delta_points == 0i32 {
+                return p.xp_total
+            }
+            if rt_bridge_has_cmd_ring(b_sl27[0u64]) {
+                let target_pid: u32 = if player_id != 0u32 { player_id } else { (eid & 0xFFFF_FFFFu64).to_u32() }
+                let payload: [u8; 12] = [0u8; 12]
+                wire.put_u32_le(mut payload, 0u64, target_pid)
+                wire.put_i32_le(mut payload, 4u64, delta_points)
+                wire.put_u32_le(mut payload, 8u64, wire.PLAYER_XP_MODE_POINTS)
+                if !rt_bridge_cmd_push(b_sl27[0u64], wire.CMD_PLAYER_XP, 0u16, payload) {
+                    return -1i32
+                }
+            } else {
+                return -1i32
+            }
+            let sum: i64 = p.xp_total.to_i64() + delta_points.to_i64()
+            let clamped: i32 = rt_clamp_i64_to_i32_pos(sum)
+            let (lvl, prog, tot): (i32, f32, i32) = rt_recompute_xp(clamped)
+            let _xp_ok: bool = world_mirror.set_player_xp(mut b_sl27[0u64].world_mirror.players, eid, lvl, prog, tot)
+            return tot
         }
         let .Some(idx) = rt_find_player_idx(b_sl27[0u64].sim, player_id) else {
             return 0i32

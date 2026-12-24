@@ -148,9 +148,14 @@ public final class MarrowBlockBases {
             flags
         );
         if ((rc & MarrowBlock.INTERACT_CANCEL_MASK) != 0) {
-            if (!level.isClientSide() && player != null && stack != null && !stack.isEmpty()
-                && stack.getItem() instanceof MarrowItem) {
-                runtime.recordHandledItemUseOn(player.getId(), hand, level.getGameTime());
+            if (!level.isClientSide() && player != null) {
+                long gt = level.getGameTime();
+                if (stack != null && !stack.isEmpty()) {
+                    runtime.recordHandledItemUseOn(player.getId(), hand, gt);
+                }
+                if (hand == 0) {
+                    runtime.recordSuppressedOffhandUse(player.getId(), gt);
+                }
             }
             return true;
         }
@@ -265,11 +270,11 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
             if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
-                return InteractionResult.SUCCESS;
+                return InteractionResult.SUCCESS_SERVER;
             }
             return super.useItemOn(st, s, l, p, pl, hd, h);
         }
@@ -299,11 +304,11 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
             if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
-                return InteractionResult.SUCCESS;
+                return InteractionResult.SUCCESS_SERVER;
             }
             return super.useItemOn(st, s, l, p, pl, hd, h);
         }
@@ -333,11 +338,11 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
             if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
-                return InteractionResult.SUCCESS;
+                return InteractionResult.SUCCESS_SERVER;
             }
             return super.useItemOn(st, s, l, p, pl, hd, h);
         }
@@ -367,11 +372,11 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
             if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
-                return InteractionResult.SUCCESS;
+                return InteractionResult.SUCCESS_SERVER;
             }
             return super.useItemOn(st, s, l, p, pl, hd, h);
         }
@@ -401,11 +406,11 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
             if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
-                return InteractionResult.SUCCESS;
+                return InteractionResult.SUCCESS_SERVER;
             }
             return super.useItemOn(st, s, l, p, pl, hd, h);
         }
@@ -435,11 +440,11 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
             if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
-                return InteractionResult.SUCCESS;
+                return InteractionResult.SUCCESS_SERVER;
             }
             return super.useItemOn(st, s, l, p, pl, hd, h);
         }
@@ -469,11 +474,11 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
             if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
-                return InteractionResult.SUCCESS;
+                return InteractionResult.SUCCESS_SERVER;
             }
             return super.useItemOn(st, s, l, p, pl, hd, h);
         }
@@ -503,11 +508,11 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
             if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
-                return InteractionResult.SUCCESS;
+                return InteractionResult.SUCCESS_SERVER;
             }
             return super.useItemOn(st, s, l, p, pl, hd, h);
         }
@@ -537,11 +542,11 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
             if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
-                return InteractionResult.SUCCESS;
+                return InteractionResult.SUCCESS_SERVER;
             }
             return super.useItemOn(st, s, l, p, pl, hd, h);
         }
@@ -571,11 +576,11 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
             if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
-                return InteractionResult.SUCCESS;
+                return InteractionResult.SUCCESS_SERVER;
             }
             return super.useItemOn(st, s, l, p, pl, hd, h);
         }
@@ -605,11 +610,11 @@ public final class MarrowBlockBases {
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
         @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
-            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS : super.useWithoutItem(s, l, p, pl, h);
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
         }
         @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
             if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
-                return InteractionResult.SUCCESS;
+                return InteractionResult.SUCCESS_SERVER;
             }
             return super.useItemOn(st, s, l, p, pl, hd, h);
         }

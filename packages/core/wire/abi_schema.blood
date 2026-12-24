@@ -765,7 +765,7 @@ pub fn canonical_hook_wired_mask() -> u64 {
     mask
 }
 
-/// Returns the live host wiring status for additive command opcodes (`36..=42`)
+/// Returns the live host wiring status for additive command opcodes (`36..=44`)
 /// kept outside `AbiSchema.cmds` to preserve `ABI_SCHEMA_HASH`.
 pub fn additive_cmd_host_status(opcode: u16) -> Option<HostStatus> {
     if opcode == CMD_SYNTH_MOUSE {
@@ -781,6 +781,10 @@ pub fn additive_cmd_host_status(opcode: u16) -> Option<HostStatus> {
     } else if opcode == CMD_ACT {
         .Some(.Wired)
     } else if opcode == CMD_SYNTH_KEY {
+        .Some(.Wired)
+    } else if opcode == CMD_PLAYER_XP {
+        .Some(.Wired)
+    } else if opcode == CMD_SERVER_SOUND {
         .Some(.Wired)
     } else {
         .None

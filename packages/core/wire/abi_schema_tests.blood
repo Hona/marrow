@@ -1068,6 +1068,8 @@ test "HostStatus metadata tracks MC_LATEST and is excluded from ABI_SCHEMA_HASH"
     assert schema_cmd_is_wired(s, CMD_ACT)
     assert schema_cmd_is_wired(s, CMD_SYNTH_MOUSE)
     assert schema_cmd_is_wired(s, CMD_SYNTH_KEY)
+    assert schema_cmd_is_wired(s, CMD_PLAYER_XP)
+    assert schema_cmd_is_wired(s, CMD_SERVER_SOUND)
     assert schema_cmd_is_wired(s, CMD_SELECT_HOTBAR)
     assert schema_cmd_is_wired(s, CMD_DIRTY_CHUNK)
     assert schema_cmd_is_wired(s, CMD_CONSUME_HELD)

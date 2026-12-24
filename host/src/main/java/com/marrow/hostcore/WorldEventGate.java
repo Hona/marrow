@@ -22,6 +22,13 @@ public final class WorldEventGate {
     public static final int DEDUP_SLOTS = 256;
     private static final int ACQUIRE_UPGRADED_FLAG = 1 << 30;
     private static final int ACQUIRE_SLOT_MASK = ACQUIRE_UPGRADED_FLAG - 1;
+    private static final int DEDUP_OFFHAND_BIT = 1 << 16;
+
+    private static int dedupKindFor(int eventKind, int handOrdinal) {
+        return (eventKind == EV_BLOCK_INTERACT && (handOrdinal & 1) != 0)
+            ? (eventKind | DEDUP_OFFHAND_BIT)
+            : eventKind;
+    }
 
     /** Wire event kind for block break ({@code wire.EV_BLOCK_BREAK}). */
     public static final int EV_BLOCK_BREAK = 5;
@@ -431,13 +438,14 @@ public final class WorldEventGate {
             droppedPassiveCount++;
             return 0;
         }
-        int slot = findDedupSlot(serverTick, eventKind, playerEntityId, blockPos64);
+        int dedupKind = dedupKindFor(eventKind, handOrdinal);
+        int slot = findDedupSlot(serverTick, dedupKind, playerEntityId, blockPos64);
         if (slot >= 0 && !canUpgradeSlot(eventKind, ringDefId[slot])) {
             droppedDedupCount++;
             return 0;
         }
         if (slot < 0 && fromPassiveRemoval && playerEntityId == 0L
-                && hasAnyDedupSlot(serverTick, eventKind, blockPos64)) {
+                && hasAnyDedupSlot(serverTick, dedupKind, blockPos64)) {
             droppedDedupCount++;
             return 0;
         }
@@ -445,7 +453,7 @@ public final class WorldEventGate {
                 ? resolver.resolveDefId(blockStateOrBlock)
                 : 0;
         int acquireResult = acquireSlotWithDefId(
-                isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, defId);
+                isClientSide, fromPassiveRemoval, serverTick, dedupKind, playerEntityId, blockPos64, defId);
         if (acquireResult < 0) {
             return 0;
         }
@@ -461,7 +469,7 @@ public final class WorldEventGate {
                     && ringSeq[acquiredSlot] == acquiredSeq;
             if (!reservationIntact) {
                 if (!tryAcquireWithDefId(
-                        isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, defId)) {
+                        isClientSide, fromPassiveRemoval, serverTick, dedupKind, playerEntityId, blockPos64, defId)) {
                     return 0;
                 }
             } else if (fromPassiveRemoval && activeDestroyDepth > 0) {
@@ -642,7 +650,7 @@ public final class WorldEventGate {
             int extraFlags) {
         Objects.requireNonNull(sink, "sink");
         if (!tryAcquireWithDefId(
-                isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, defId)) {
+                isClientSide, fromPassiveRemoval, serverTick, dedupKindFor(eventKind, handOrdinal), playerEntityId, blockPos64, defId)) {
             return 0;
         }
         int normalizedMeta = (defId == 0 && eventKind != EV_NEIGHBOR_CHANGED) ? 0 : (stateMeta & 0xFFFF);

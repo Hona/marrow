@@ -2208,6 +2208,13 @@ priv fn rt_decode_server_event(
             ctx.meta_id = state_meta_12
         }
         ctx.block_hash = rt_resolve_block_hash(clot_addrs, clot_lens, clot_gens, ctx.block_state_id)
+        if ctx.block_hash == 0u64
+            && frame_bytes.len() >= wire.HF_COMBAT_LOOT_TARGET + 8u64
+            && frame_bytes.len() >= wire.HF_COMBAT_LOOT_POS64 + 8u64
+            && wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_POS64) == pos64
+        {
+            ctx.block_hash = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_TARGET)
+        }
         return (hook_bit, ctx)
     }
     if ev.kind == wire.EV_CHUNK_LOAD || ev.kind == wire.EV_CHUNK_UNLOAD {

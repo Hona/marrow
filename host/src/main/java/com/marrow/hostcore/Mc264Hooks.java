@@ -428,7 +428,23 @@ public final class Mc264Hooks {
                 "destroyBlock",
                 "(Lnet/minecraft/core/BlockPos;)Z",
                 ADAPTER, "onAfterDestroyBlock",
-                "()V")
+                "()V"),
+            // Dispatch HOOK_BLOCK_INTERACT for vanilla blocks and suppress same-tick offhand
+            // fallthrough after a server-handled main-hand interaction.
+            Hook.headOverrideRef(
+                "useItemOn",
+                "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;",
+                ADAPTER, "onBeforeUseItemOn",
+                "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;Lnet/minecraft/world/level/GameType;)Lnet/minecraft/world/InteractionResult;",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4), Arg.aload(5),
+                Arg.field(CLS_SERVER_PLAYER_GAME_MODE, "gameModeForPlayer", "Lnet/minecraft/world/level/GameType;")),
+            // Suppress back-to-back client-predicted useItem packets after a handled useItemOn.
+            Hook.headOverrideRef(
+                "useItem",
+                "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;",
+                ADAPTER, "onBeforeUseItem",
+                "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4))
         )),
         Map.entry(CLS_ENTITY_STORAGE, List.of(
             // Persist saveable non-player passengers riding a non-saveable MarrowEntity as

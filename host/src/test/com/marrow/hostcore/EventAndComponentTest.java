@@ -221,6 +221,15 @@ public final class EventAndComponentTest {
                 1L, 0, WorldEventGate.packBlockPos(1, 2, 3), 0, proxy, 0, false, null);
         eq(sink.count, 4, "null resolver still fires");
         eq(sink.lastDefId, 0, "null resolver yields defId == 0");
+
+        // OFF_HAND interact at the same (tick, player, pos) is tracked separately from MAIN_HAND,
+        // and still deduplicates duplicate OFF_HAND callbacks on the same tick.
+        long handPos = WorldEventGate.packBlockPos(1, 2, 3);
+        gate.fire(sink, null, false, false, 100L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, handPos, 0, proxy, 1, false, null);
+        gate.fire(sink, null, false, false, 100L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, handPos, 0, proxy, 1, false, null);
+        eq(sink.count, 5, "OFF_HAND interact fires once independently of MAIN_HAND");
     }
 
     private static void testWorldEventGateDefIdUpgradeAndDedup() {

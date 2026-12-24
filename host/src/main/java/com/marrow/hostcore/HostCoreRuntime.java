@@ -1351,6 +1351,7 @@ public final class HostCoreRuntime {
     private final AtomicBoolean lastBlockBreakSuppressVanillaDrops = new AtomicBoolean();
     private static final int MAX_HANDLED_USE_ON_LATCHES = 256;
     private final ConcurrentHashMap<Long, Long> handledUseOnTicks = new ConcurrentHashMap<>();
+    private final ThreadLocal<long[]> pendingBlockEventHash = ThreadLocal.withInitial(() -> new long[1]);
     private final ThreadLocal<Long> activeServerCommandActor = new ThreadLocal<>();
 
     private volatile long lastHudPollNanos;
@@ -1521,6 +1522,8 @@ public final class HostCoreRuntime {
                     long prevPos64 = carryStackMeta ? hostFrame.getLong(HostAbi.HF_COMBAT_LOOT_POS64) : 0L;
                     long prevHeldItemHash = carryStackMeta ? hostFrame.getLong(HostAbi.HF_HELD_ITEM_HASH) : 0L;
                     long prevActor = carryStackMeta ? hostFrame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR) : 0L;
+                    long prevTarget = carryStackMeta ? hostFrame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET) : 0L;
+                    long explicitBlockHash = carryStackMeta ? pendingBlockEventHash.get()[0] : 0L;
                     serverDimensionDispatchActive = true;
                     try {
                         hostFrame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
@@ -1530,6 +1533,7 @@ public final class HostCoreRuntime {
                             hostFrame.putLong(HostAbi.HF_HELD_ITEM_HASH, heldItemHash);
                             hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, playerEntityId);
                             hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, blockPos64);
+                            hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, explicitBlockHash);
                             hostFrame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, stackMetaId != 0 ? (byte) 1 : (byte) 0);
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS, stackMetaId);
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS + 4L, stateMeta & 0x0FFF);
@@ -1540,6 +1544,7 @@ public final class HostCoreRuntime {
                             hostFrame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, (byte) 0);
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS, 0);
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS + 4L, 0);
+                            hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, prevTarget);
                             hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, prevPos64);
                             hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, prevActor);
                             hostFrame.putLong(HostAbi.HF_HELD_ITEM_HASH, prevHeldItemHash);
@@ -4609,6 +4614,41 @@ public final class HostCoreRuntime {
         );
     }
 
+    /**
+     * Overload of {@link #onBlockEvent} forwarding both {@code extraFlags} and an explicit
+     * {@code xxh64} registry-ID {@code blockHash} (used for vanilla blocks whose {@code defId} is
+     * {@code 0}, placed in {@link HostAbi#HF_COMBAT_LOOT_TARGET} and restored after dispatch).
+     */
+    public int onBlockEvent(
+        boolean isClientSide,
+        boolean fromPassiveRemoval,
+        int eventKind,
+        long playerEntityId,
+        int dimId,
+        int x,
+        int y,
+        int z,
+        int face,
+        Object blockStateOrBlock,
+        int handOrdinal,
+        boolean sneaking,
+        Object heldStack,
+        int extraFlags,
+        long blockHash
+    ) {
+        long[] slot = pendingBlockEventHash.get();
+        long prev = slot[0];
+        slot[0] = blockHash;
+        try {
+            return onBlockEvent(
+                isClientSide, fromPassiveRemoval, eventKind, playerEntityId, dimId,
+                x, y, z, face, blockStateOrBlock, handOrdinal, sneaking, heldStack, extraFlags
+            );
+        } finally {
+            slot[0] = prev;
+        }
+    }
+
     /** Authoritative single-fire block event entry point when the caller already holds {@code (defId, stateMeta)}. */
     public int onBlockEvent(
         boolean isClientSide,
@@ -6545,6 +6585,8 @@ public final class HostCoreRuntime {
                 case HostAbi.CMD_PORT_MIRROR_SYNC:
                 case HostAbi.CMD_ENTITY_SYNC:
                 case HostAbi.CMD_ACT:
+                case HostAbi.CMD_PLAYER_XP:
+                case HostAbi.CMD_SERVER_SOUND:
                     diagRing.warn(
                         "CMD_WRONG_DOMAIN",
                         "Server-only opcode=" + opcode + " arrived on clientCmd ring"
@@ -8728,7 +8770,7 @@ public final class HostCoreRuntime {
     }
 
     private static boolean isKnownCommandOpcode(int opcode) {
-        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_SYNTH_KEY;
+        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_SERVER_SOUND;
     }
 
     /** Returns the canonical {@code CMD_*} name for a {@link HostAbi} command opcode, or {@code "CMD_UNKNOWN"}. */
@@ -8776,6 +8818,8 @@ public final class HostCoreRuntime {
             case HostAbi.CMD_INPUT_WRITE -> "CMD_INPUT_WRITE";
             case HostAbi.CMD_ACT -> "CMD_ACT";
             case HostAbi.CMD_SYNTH_KEY -> "CMD_SYNTH_KEY";
+            case HostAbi.CMD_PLAYER_XP -> "CMD_PLAYER_XP";
+            case HostAbi.CMD_SERVER_SOUND -> "CMD_SERVER_SOUND";
             case HostAbi.CMD_WRAP -> "CMD_WRAP";
             default -> "CMD_UNKNOWN";
         };
@@ -9147,17 +9191,14 @@ public final class HostCoreRuntime {
         }
         g.overflowDepth = 0;
     }
-    private static long useOnLatchKey(int playerId, int handOrdinal) {
-        return (Integer.toUnsignedLong(playerId) << 1) | (handOrdinal & 1L);
+    private static final int USE_ON_SLOT_OFFHAND_USE_ON = 2;
+    private static final int USE_ON_SLOT_OFFHAND_USE_ITEM = 3;
+
+    private static long useOnLatchKey(int playerId, int slot) {
+        return (Integer.toUnsignedLong(playerId) << 2) | (slot & 3L);
     }
 
-    /**
-     * Records a server-handled block {@code useOn} (or block {@code useItemOn}) for
-     * {@code (playerId, handOrdinal)} at {@code gameTime} so the client's back-to-back fallback
-     * {@code ServerboundUseItemPacket} (sent when client-side {@code useOn} returns {@code PASS})
-     * is suppressed once within {@code 0..1} ticks (inside Minecraft's 4-tick {@code rightClickDelay}).
-     */
-    public void recordHandledItemUseOn(int playerId, int handOrdinal, long gameTime) {
+    private void putUseOnLatch(int playerId, int slot, long gameTime) {
         if (shutdownDone) {
             return;
         }
@@ -9170,15 +9211,11 @@ public final class HostCoreRuntime {
                 handledUseOnTicks.clear();
             }
         }
-        handledUseOnTicks.put(Long.valueOf(useOnLatchKey(playerId, handOrdinal)), Long.valueOf(gameTime));
+        handledUseOnTicks.put(Long.valueOf(useOnLatchKey(playerId, slot)), Long.valueOf(gameTime));
     }
 
-    /**
-     * Atomically consumes a pending {@link #recordHandledItemUseOn} latch for
-     * {@code (playerId, handOrdinal)} and returns {@code true} when {@code 0 <= gameTime - lastTick <= 1}.
-     */
-    public boolean consumeHandledItemUseOn(int playerId, int handOrdinal, long gameTime) {
-        Long prev = handledUseOnTicks.remove(Long.valueOf(useOnLatchKey(playerId, handOrdinal)));
+    private boolean consumeUseOnLatch(int playerId, int slot, long gameTime) {
+        Long prev = handledUseOnTicks.remove(Long.valueOf(useOnLatchKey(playerId, slot)));
         if (prev == null) {
             return false;
         }
@@ -9186,10 +9223,49 @@ public final class HostCoreRuntime {
         return dt >= 0L && dt <= 1L;
     }
 
-    /** Clears any pending {@code useOn} suppression latches for {@code playerId} (both hands). */
+    /**
+     * Records a server-handled block {@code useOn} (or block {@code useItemOn}) for
+     * {@code (playerId, handOrdinal)} at {@code gameTime} so the client's back-to-back fallback
+     * {@code ServerboundUseItemPacket} (sent when client-side {@code useOn} returns {@code PASS})
+     * is suppressed once within {@code 0..1} ticks (inside Minecraft's 4-tick {@code rightClickDelay}).
+     */
+    public void recordHandledItemUseOn(int playerId, int handOrdinal, long gameTime) {
+        putUseOnLatch(playerId, handOrdinal & 1, gameTime);
+    }
+
+    /**
+     * Records that a main-hand interaction was handled on the server at {@code gameTime} so a
+     * same-tick ({@code 0..1} tick) client-predicted {@code OFF_HAND} {@code useItemOn} or
+     * {@code useItem} packet is suppressed once.
+     */
+    public void recordSuppressedOffhandUse(int playerId, long gameTime) {
+        putUseOnLatch(playerId, USE_ON_SLOT_OFFHAND_USE_ON, gameTime);
+        putUseOnLatch(playerId, USE_ON_SLOT_OFFHAND_USE_ITEM, gameTime);
+    }
+
+    /** Consumes a pending same-tick {@code OFF_HAND} {@code useItemOn} suppression latch. */
+    public boolean consumeSuppressedOffhandUseOn(int playerId, long gameTime) {
+        return consumeUseOnLatch(playerId, USE_ON_SLOT_OFFHAND_USE_ON, gameTime);
+    }
+
+    /** Consumes a pending same-tick {@code OFF_HAND} {@code useItem} suppression latch. */
+    public boolean consumeSuppressedOffhandUseItem(int playerId, long gameTime) {
+        return consumeUseOnLatch(playerId, USE_ON_SLOT_OFFHAND_USE_ITEM, gameTime);
+    }
+
+    /**
+     * Atomically consumes a pending {@link #recordHandledItemUseOn} latch for
+     * {@code (playerId, handOrdinal)} and returns {@code true} when {@code 0 <= gameTime - lastTick <= 1}.
+     */
+    public boolean consumeHandledItemUseOn(int playerId, int handOrdinal, long gameTime) {
+        return consumeUseOnLatch(playerId, handOrdinal & 1, gameTime);
+    }
+
+    /** Clears any pending {@code useOn} and offhand suppression latches for {@code playerId}. */
     public void clearHandledItemUseOn(int playerId) {
-        handledUseOnTicks.remove(Long.valueOf(useOnLatchKey(playerId, 0)));
-        handledUseOnTicks.remove(Long.valueOf(useOnLatchKey(playerId, 1)));
+        for (int slot = 0; slot < 4; slot++) {
+            handledUseOnTicks.remove(Long.valueOf(useOnLatchKey(playerId, slot)));
+        }
     }
 
     /** Clears all pending {@code useOn} suppression latches across all players. */
