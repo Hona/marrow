@@ -6962,7 +6962,7 @@ public final class ProxyFactoryTest {
     private static void testHostNetPayloadBridge() throws Exception {
         ClassLoader cl = ProxyFactoryTest.class.getClassLoader();
         eq(256, HostNetPayloadBridge.MAX_CHANNELS, "MAX_CHANNELS is 256");
-        eq(130_800, HostNetPayloadBridge.MAX_PAYLOAD_BYTES, "MAX_PAYLOAD_BYTES matches MarrowPayloadFactory");
+        eq(130_816, HostNetPayloadBridge.MAX_PAYLOAD_BYTES, "MAX_PAYLOAD_BYTES matches MarrowPayloadFactory");
 
         List<MvEntry> full21 = buildNetEntries21(internalName(NetBuf21.class), true, true);
         SymbolTable sym21 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, full21));
@@ -7054,8 +7054,8 @@ public final class ProxyFactoryTest {
             }
             // Null/oversized payload must not consume a channel cache slot.
             check(b21.wrapClientboundPacket("marrow:unused_null", null) == null, "null cb data rejected");
-            check(b21.wrapServerboundPacket("marrow:unused_big", new byte[130_801]) == null, "130801 B sb rejected");
-            check(b21.wrapClientboundPacket("marrow:unused_big2", new byte[130_801]) == null, "130801 B cb rejected");
+            check(b21.wrapServerboundPacket("marrow:unused_big", new byte[130_817]) == null, "130817 B sb rejected");
+            check(b21.wrapClientboundPacket("marrow:unused_big2", new byte[130_817]) == null, "130817 B cb rejected");
             check(!b21.registerCodecIntoMap(null, "marrow:unused_map"), "null map rejected");
             eq(0, b21.cachedChannelCount(), "rejected channels/payloads do not consume cache slots");
 
@@ -7090,7 +7090,7 @@ public final class ProxyFactoryTest {
             check(diagContains(mapDiag, HostNetPayloadBridge.DIAG_CODEC_MAP_FAIL),
                     "unmodifiable map logs DIAG_CODEC_MAP_FAIL");
 
-            // 5. Byte-exact wrap/unwrap round-trip (0 B, sample, 130,800 B) + immutability + codec wire round-trip.
+            // 5. Byte-exact wrap/unwrap round-trip (0 B, sample, 130,816 B) + immutability + codec wire round-trip.
             byte[] empty = new byte[0];
             byte[] sample = new byte[256];
             for (int i = 0; i < sample.length; i++) {
@@ -7137,7 +7137,7 @@ public final class ProxyFactoryTest {
             NetClientbound21 wrapped21 = (NetClientbound21) b21.wrapClientboundPacket("marrow:raw", maxBuf);
             NetBuf21 wireBuf21 = new NetBuf21();
             wireCodec21.encode(wireBuf21, wrapped21.body());
-            eq(maxBuf.length, wireBuf21.readableBytes(), "encoded 130,800 B payload size");
+            eq(maxBuf.length, wireBuf21.readableBytes(), "encoded 130,816 B payload size");
             NetPayload21 decodedPay21 = (NetPayload21) wireCodec21.decode(wireBuf21);
             assertDecodedEquals(b21.unwrapPacket(new NetServerbound21(decodedPay21)),
                     "marrow:raw", maxBuf, "1.21.1 codec wire round-trip");
@@ -7166,7 +7166,7 @@ public final class ProxyFactoryTest {
             try { new DecodedPayload("marrow:raw", null); } catch (IllegalArgumentException ex) { dpRejected = true; }
             check(dpRejected, "DecodedPayload rejects null data");
             dpRejected = false;
-            try { new DecodedPayload("marrow:raw", new byte[130_801]); } catch (IllegalArgumentException ex) { dpRejected = true; }
+            try { new DecodedPayload("marrow:raw", new byte[130_817]); } catch (IllegalArgumentException ex) { dpRejected = true; }
             check(dpRejected, "DecodedPayload rejects oversized data");
 
             // 7. Non-Marrow / unknown / null packets unwrap to null without warning spam.

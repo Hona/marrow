@@ -9063,7 +9063,7 @@ public final class HostCoreRuntime {
 
     static byte[] encodeMarrowRawFrame(long chanHash, int peerOrTarget, byte[] body) {
         int len = body != null ? body.length : 0;
-        if ((long) len > (long) HostNetPayloadBridge.MAX_PAYLOAD_BYTES - HostAbi.PACKET_HEADER_BYTES) {
+        if ((long) len > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
             return null;
         }
         byte[] frame = new byte[(int) HostAbi.PACKET_HEADER_BYTES + len];
@@ -9203,6 +9203,46 @@ public final class HostCoreRuntime {
         return drained;
     }
 
+    private static void ringWriteBytes(
+        OffHeapRegion arena, long dataBase, long dataBytes, long pos, byte[] src, int srcOff, int len
+    ) {
+        if (len <= 0) {
+            return;
+        }
+        int first = (int) Math.min((long) len, dataBytes - pos);
+        arena.putBytes(dataBase + pos, src, srcOff, first);
+        int rem = len - first;
+        if (rem > 0) {
+            arena.putBytes(dataBase, src, srcOff + first, rem);
+        }
+    }
+
+    private static void ringReadBytes(
+        OffHeapRegion arena, long dataBase, long dataBytes, long pos, byte[] dst, int dstOff, int len
+    ) {
+        if (len <= 0) {
+            return;
+        }
+        int first = (int) Math.min((long) len, dataBytes - pos);
+        arena.getBytes(dataBase + pos, dst, dstOff, first);
+        int rem = len - first;
+        if (rem > 0) {
+            arena.getBytes(dataBase, dst, dstOff + first, rem);
+        }
+    }
+
+    private static void ringZeroBytes(OffHeapRegion arena, long dataBase, long dataBytes, long pos, long len) {
+        if (len <= 0L) {
+            return;
+        }
+        long first = Math.min(len, dataBytes - pos);
+        arena.fillZero(dataBase + pos, first);
+        long rem = len - first;
+        if (rem > 0L) {
+            arena.fillZero(dataBase, rem);
+        }
+    }
+
     private static boolean tryPushPacketArena(
         OffHeapRegion arena, long halfOff, long chanHash, int senderId, byte[] payload, int off, int len
     ) {
@@ -9212,38 +9252,35 @@ public final class HostCoreRuntime {
         long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
         long w = arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF);
         long r = arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF);
-        if (Long.compareUnsigned(w, dataBytes) >= 0 || Long.compareUnsigned(r, dataBytes) >= 0) {
+        if ((w & 7L) != 0L || (r & 7L) != 0L || Long.compareUnsigned(w, r) < 0) {
             return false;
         }
-        long step = HostAbi.PACKET_HEADER_BYTES + ((((long) len) + 7L) & ~7L);
-        if (w < r) {
-            if (w + step >= r) {
-                return false;
-            }
-        } else if (w + step > dataBytes) {
-            if (r == 0L || step >= r) {
-                return false;
-            }
-            if (w + HostAbi.PACKET_HEADER_BYTES <= dataBytes) {
-                long wrapBase = halfOff + HostAbi.RING_DATA_OFF + w;
-                arena.putLong(wrapBase, 0L);
-                arena.putInt(wrapBase + 8L, 0);
-                arena.putInt(wrapBase + 12L, HostAbi.PACKET_WRAP_LEN);
-            }
-            w = 0L;
-        }
-        long nextW = (w + step >= dataBytes) ? 0L : (w + step);
-        if (nextW == r) {
+        long used = w - r;
+        if (Long.compareUnsigned(used, dataBytes) > 0) {
             return false;
         }
-        long base = halfOff + HostAbi.RING_DATA_OFF + w;
-        arena.putLong(base, chanHash);
-        arena.putInt(base + 8L, senderId);
-        arena.putInt(base + 12L, len);
+        long padded = (((long) len) + 7L) & ~7L;
+        long step = HostAbi.PACKET_HEADER_BYTES + padded;
+        if (dataBytes - used < step || Long.compareUnsigned(step, -1L - w) > 0) {
+            return false;
+        }
+        long dataBase = halfOff + HostAbi.RING_DATA_OFF;
+        long wPos = Long.remainderUnsigned(w, dataBytes);
+        // wPos and dataBytes are 8-byte aligned, so a 16-byte header wraps only at dataBytes - 8.
+        long secondOff = (wPos + 8L == dataBytes) ? 0L : (wPos + 8L);
+        arena.putLong(dataBase + wPos, chanHash);
+        arena.putInt(dataBase + secondOff, senderId);
+        arena.putInt(dataBase + secondOff + 4L, len);
+        long payloadPos = (secondOff + 8L == dataBytes) ? 0L : (secondOff + 8L);
         if (len > 0) {
-            arena.putBytes(base + HostAbi.PACKET_HEADER_BYTES, payload, off, len);
+            ringWriteBytes(arena, dataBase, dataBytes, payloadPos, payload, off, len);
         }
-        arena.storeLongRelease(halfOff + HostAbi.RING_WRITE_OFF, nextW);
+        long pad = padded - (long) len;
+        if (pad > 0L) {
+            long padPos = (payloadPos + (long) len) % dataBytes;
+            ringZeroBytes(arena, dataBase, dataBytes, padPos, pad);
+        }
+        arena.storeLongRelease(halfOff + HostAbi.RING_WRITE_OFF, w + step);
         return true;
     }
 
@@ -9251,98 +9288,79 @@ public final class HostCoreRuntime {
         long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
         long r = arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF);
         long w = arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF);
-        for (int guard = 0; guard < 4 && r != w; guard++) {
-            if (Long.compareUnsigned(r, dataBytes) >= 0 || Long.compareUnsigned(w, dataBytes) >= 0) {
-                return false;
-            }
-            if (r + HostAbi.PACKET_HEADER_BYTES > dataBytes) {
-                r = 0L;
-                continue;
-            }
-            long base = halfOff + HostAbi.RING_DATA_OFF + r;
-            int plen = arena.getInt(base + 12L);
-            if (plen == HostAbi.PACKET_WRAP_LEN) {
-                r = 0L;
-                continue;
-            }
-            long plenU = Integer.toUnsignedLong(plen);
-            if (r + HostAbi.PACKET_HEADER_BYTES + plenU > dataBytes) {
-                return false;
-            }
-            if (metaOut != null && metaOut.length >= 3) {
-                metaOut[0] = Integer.toUnsignedLong(arena.getInt(base + 8L));
-                metaOut[1] = plenU;
-                metaOut[2] = arena.getLong(base);
-            }
-            return true;
+        if ((r & 7L) != 0L || (w & 7L) != 0L || Long.compareUnsigned(w, r) <= 0) {
+            return false;
         }
-        return false;
+        long avail = w - r;
+        if (Long.compareUnsigned(avail, dataBytes) > 0 || avail < HostAbi.PACKET_HEADER_BYTES) {
+            return false;
+        }
+        long dataBase = halfOff + HostAbi.RING_DATA_OFF;
+        long rPos = Long.remainderUnsigned(r, dataBytes);
+        long secondOff = (rPos + 8L == dataBytes) ? 0L : (rPos + 8L);
+        long ch = arena.getLong(dataBase + rPos);
+        int sender = arena.getInt(dataBase + secondOff);
+        int plen = arena.getInt(dataBase + secondOff + 4L);
+        long plenU = Integer.toUnsignedLong(plen);
+        if (plenU > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
+            return false;
+        }
+        long step = HostAbi.PACKET_HEADER_BYTES + ((plenU + 7L) & ~7L);
+        if (step > avail) {
+            return false;
+        }
+        if (metaOut != null && metaOut.length >= 3) {
+            metaOut[0] = Integer.toUnsignedLong(sender);
+            metaOut[1] = plenU;
+            metaOut[2] = ch;
+        }
+        return true;
     }
 
     private static long peekPacketArenaChannel(OffHeapRegion arena, long halfOff) {
-        long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
-        long r = arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF);
-        long w = arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF);
-        for (int guard = 0; guard < 4 && r != w; guard++) {
-            if (Long.compareUnsigned(r, dataBytes) >= 0 || Long.compareUnsigned(w, dataBytes) >= 0) {
-                return 0L;
-            }
-            if (r + HostAbi.PACKET_HEADER_BYTES > dataBytes) {
-                r = 0L;
-                continue;
-            }
-            long base = halfOff + HostAbi.RING_DATA_OFF + r;
-            int plen = arena.getInt(base + 12L);
-            if (plen == HostAbi.PACKET_WRAP_LEN) {
-                r = 0L;
-                continue;
-            }
-            return arena.getLong(base);
-        }
-        return 0L;
+        long[] meta = new long[3];
+        return peekPacketArenaMeta(arena, halfOff, meta) ? meta[2] : 0L;
     }
 
     private static byte[] tryPopPacketArena(OffHeapRegion arena, long halfOff, long wantChanHash, long[] metaOut) {
         long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
         long r = arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF);
         long w = arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF);
-        for (int guard = 0; guard < 4 && r != w; guard++) {
-            if (Long.compareUnsigned(r, dataBytes) >= 0 || Long.compareUnsigned(w, dataBytes) >= 0) {
-                return null;
-            }
-            if (r + HostAbi.PACKET_HEADER_BYTES > dataBytes) {
-                r = 0L;
-                continue;
-            }
-            long base = halfOff + HostAbi.RING_DATA_OFF + r;
-            int plen = arena.getInt(base + 12L);
-            if (plen == HostAbi.PACKET_WRAP_LEN) {
-                r = 0L;
-                continue;
-            }
-            long ch = arena.getLong(base);
-            long plenU = Integer.toUnsignedLong(plen);
-            if (r + HostAbi.PACKET_HEADER_BYTES + plenU > dataBytes) {
-                return null;
-            }
-            if (ch != wantChanHash) {
-                return null;
-            }
-            int sender = arena.getInt(base + 8L);
-            byte[] out = new byte[plen];
-            if (plen > 0) {
-                arena.getBytes(base + HostAbi.PACKET_HEADER_BYTES, out, 0, plen);
-            }
-            long step = HostAbi.PACKET_HEADER_BYTES + ((plenU + 7L) & ~7L);
-            long nextR = (r + step >= dataBytes) ? 0L : (r + step);
-            arena.storeLongRelease(halfOff + HostAbi.RING_READ_OFF, nextR);
-            if (metaOut != null && metaOut.length >= 2) {
-                metaOut[0] = sender;
-                metaOut[1] = plenU;
-            }
-            return out;
+        if ((r & 7L) != 0L || (w & 7L) != 0L || Long.compareUnsigned(w, r) <= 0) {
+            return null;
         }
-        return null;
+        long avail = w - r;
+        if (Long.compareUnsigned(avail, dataBytes) > 0 || avail < HostAbi.PACKET_HEADER_BYTES) {
+            return null;
+        }
+        long dataBase = halfOff + HostAbi.RING_DATA_OFF;
+        long rPos = Long.remainderUnsigned(r, dataBytes);
+        long secondOff = (rPos + 8L == dataBytes) ? 0L : (rPos + 8L);
+        long ch = arena.getLong(dataBase + rPos);
+        int sender = arena.getInt(dataBase + secondOff);
+        int plen = arena.getInt(dataBase + secondOff + 4L);
+        long plenU = Integer.toUnsignedLong(plen);
+        if (plenU > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
+            return null;
+        }
+        long step = HostAbi.PACKET_HEADER_BYTES + ((plenU + 7L) & ~7L);
+        if (step > avail) {
+            return null;
+        }
+        if (ch != wantChanHash) {
+            return null;
+        }
+        byte[] out = new byte[plen];
+        if (plen > 0) {
+            long payloadPos = (secondOff + 8L == dataBytes) ? 0L : (secondOff + 8L);
+            ringReadBytes(arena, dataBase, dataBytes, payloadPos, out, 0, plen);
+        }
+        arena.storeLongRelease(halfOff + HostAbi.RING_READ_OFF, r + step);
+        if (metaOut != null && metaOut.length >= 2) {
+            metaOut[0] = sender;
+            metaOut[1] = plenU;
+        }
+        return out;
     }
 
     /**

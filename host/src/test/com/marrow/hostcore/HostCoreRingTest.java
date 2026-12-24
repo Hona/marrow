@@ -101,6 +101,7 @@ public final class HostCoreRingTest {
         testPlayerInvSyncRejectsNestedScan();
         testPlayerInvSyncAbortsCommitWhenRemovedOrReplacedDuringScan();
         testCustomPayloadCodecMap();
+        testPacketArenaSeamlessWrap(backend);
 
         backend.shutdown();
         System.out.println("[HostCoreRingTest] ALL PASS (" + backend.backendName() + ")");
@@ -3082,8 +3083,9 @@ public final class HostCoreRingTest {
         checkEq("vanilla", decodedBrand.brand, "vanilla brand round-trips through dispatcher");
         checkEq(0L, fallbackCount21.get(), "brand does not hit fallback");
 
-        // marrow:raw 16 B header round-trip (0 B, 137 B, max 130,784 B body).
+        // marrow:raw 16 B header round-trip (0 B, 137 B, max 130,800 B body).
         int maxBody = HostNetPayloadBridge.MAX_PAYLOAD_BYTES - (int) HostAbi.PACKET_HEADER_BYTES;
+        checkEq(HostAbi.PACKET_MAX_PAYLOAD_BYTES, maxBody, "marrow:raw max body matches PACKET_MAX_PAYLOAD_BYTES");
         byte[] sampleBody = new byte[137];
         for (int i = 0; i < sampleBody.length; i++) {
             sampleBody[i] = (byte) ((i * 73 + 19) & 0xFF);
@@ -3989,6 +3991,148 @@ public final class HostCoreRingTest {
         raw.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, -16L);
         raw.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 16L);
         checkEq(32L, ChunkIngestBridge.usedBytes(raw), "usedBytes across unsigned 64-bit wraparound == 32");
+    }
+
+    private static void testPacketArenaSeamlessWrap(NativeBackend allocator) {
+        Path gameDir = Paths.get(System.getProperty("java.io.tmpdir", ".")).resolve("marrow-pkt-wrap-test");
+        StubBoundBackend backend = new StubBoundBackend(allocator);
+        HostCoreRuntime rt = new HostCoreRuntime(backend, gameDir, HostAbi.MC_1_21_1, true, false, false);
+        try {
+            check(rt.init(0L), "pkt wrap runtime init");
+            OffHeapRegion arena = rt.packetArena();
+            check(arena != null, "packetArena allocated");
+            final long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
+            final int maxPayload = (int) HostAbi.PACKET_MAX_PAYLOAD_BYTES;
+
+            byte[] p20k = new byte[20_000];
+            Arrays.fill(p20k, (byte) 0x07);
+            byte[] p100k = new byte[100_000];
+            byte[] pMax = new byte[maxPayload];
+            for (int i = 0; i < maxPayload; i++) {
+                byte b = (byte) ((i * 53) ^ (i >>> 8) ^ 0xA5);
+                pMax[i] = b;
+                if (i < p100k.length) {
+                    p100k[i] = (byte) (b ^ 0x3C);
+                }
+            }
+
+            long[] meta = new long[3];
+            long[] starts = new long[] { 8L, 40_032L, 65_408L, dataBytes - 8L, dataBytes * 2L + 8L };
+            String chan = "ring_repro:x";
+            long chanHash = Xxh64.hash(chan);
+
+            // 1. Issue #27 repro on both C2S and S2C halves: 2 x 20,000 B -> w == r == 40,032, then 100 KB and max.
+            for (int dir = 0; dir < 2; dir++) {
+                boolean s2c = (dir == 1);
+                long halfOff = s2c ? HostAbi.PACKET_S2C_OFF : HostAbi.PACKET_C2S_OFF;
+                for (int k = 0; k < 2; k++) {
+                    boolean pushed = s2c
+                        ? rt.sendNetS2c(1L, chan, p20k)
+                        : rt.pushNetC2s(1L, chan, p20k, 0, p20k.length);
+                    check(pushed, "20k push k=" + k + " s2c=" + s2c);
+                    byte[] got = rt.popAnyPacketArena(s2c, meta);
+                    check(got != null && got.length == p20k.length, "20k pop k=" + k + " s2c=" + s2c);
+                }
+                checkEq(40_032L, arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF), "w after 2x20k s2c=" + s2c);
+                checkEq(40_032L, arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF), "r after 2x20k s2c=" + s2c);
+
+                for (int rep = 0; rep < 4; rep++) {
+                    boolean pushed = s2c
+                        ? rt.sendNetS2c(rep, chan, p100k)
+                        : rt.pushNetC2s(rep, chan, p100k, 0, p100k.length);
+                    check(pushed, "100k push rep=" + rep + " s2c=" + s2c);
+                    check(rt.peekPacketArenaMeta(s2c, meta), "100k peek rep=" + rep + " s2c=" + s2c);
+                    checkEq(chanHash, meta[2], "100k peek hash");
+                    checkEq(100_000L, meta[1], "100k peek len");
+                    byte[] got = rt.popAnyPacketArena(s2c, meta);
+                    check(Arrays.equals(p100k, got), "100k payload exact rep=" + rep + " s2c=" + s2c);
+                }
+
+                // 2. Exact 130,800 B max payload from non-zero drained cursors including split header at 130,808.
+                for (int si = 0; si < starts.length; si++) {
+                    long st = starts[si];
+                    arena.storeLongRelease(halfOff + HostAbi.RING_WRITE_OFF, st);
+                    arena.storeLongRelease(halfOff + HostAbi.RING_READ_OFF, st);
+                    boolean pushed = s2c
+                        ? rt.sendNetS2c(si + 10L, chan, pMax)
+                        : rt.pushNetC2s(si + 10L, chan, pMax, 0, pMax.length);
+                    check(pushed, "max push st=" + st + " s2c=" + s2c);
+                    checkEq(st + dataBytes, arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF), "max w st=" + st);
+                    boolean extra = s2c
+                        ? rt.sendNetS2c(0L, chan, new byte[0])
+                        : rt.pushNetC2s(0L, chan, new byte[0], 0, 0);
+                    check(!extra, "full ring rejects empty packet st=" + st + " s2c=" + s2c);
+                    byte[] got = rt.popAnyPacketArena(s2c, meta);
+                    check(Arrays.equals(pMax, got), "max payload exact st=" + st + " s2c=" + s2c);
+                    checkEq(st + dataBytes, arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF), "max r st=" + st);
+                }
+            }
+
+            // 3. Split 16-byte header at 130,808 raw layout and trailing zero-padding.
+            long c2s = HostAbi.PACKET_C2S_OFF;
+            long dataBase = c2s + HostAbi.RING_DATA_OFF;
+            long tail8 = dataBytes - 8L;
+            arena.storeLongRelease(c2s + HostAbi.RING_WRITE_OFF, tail8);
+            arena.storeLongRelease(c2s + HostAbi.RING_READ_OFF, tail8);
+            arena.putLong(dataBase + 8L, 0xDDDD_DDDD_DDDD_DDDDL);
+            byte[] five = new byte[] { 11, 22, 33, 44, 55 };
+            check(rt.pushNetC2s(77L, chan, five, 0, five.length), "split header push");
+            checkEq(chanHash, arena.getLong(dataBase + tail8), "split header chanHash at tail8");
+            checkEq(77, arena.getInt(dataBase), "split header sender at 0");
+            checkEq(5, arena.getInt(dataBase + 4L), "split header len at 4");
+            checkEq((byte) 0, arena.getByte(dataBase + 13L), "split header pad byte 13 zeroed");
+            checkEq((byte) 0, arena.getByte(dataBase + 15L), "split header pad byte 15 zeroed");
+            checkEq(tail8 + 24L, arena.loadLongAcquire(c2s + HostAbi.RING_WRITE_OFF), "split header w");
+            check(rt.peekPacketArenaMeta(false, meta), "split header peek");
+            checkEq(77L, meta[0], "split header peek sender");
+            checkEq(5L, meta[1], "split header peek len");
+            checkEq(chanHash, meta[2], "split header peek chanHash");
+            check(Arrays.equals(five, rt.popAnyPacketArena(false, meta)), "split header pop");
+
+            // 4. Corrupt cursors, u64 overflow near -1L, and legacy PACKET_WRAP_LEN rejected without advancing r.
+            arena.storeLongRelease(c2s + HostAbi.RING_WRITE_OFF, -16L);
+            arena.storeLongRelease(c2s + HostAbi.RING_READ_OFF, -16L);
+            check(!rt.pushNetC2s(1L, chan, new byte[0], 0, 0), "u64 overflow rejected at -16L");
+            arena.storeLongRelease(c2s + HostAbi.RING_WRITE_OFF, -24L);
+            arena.storeLongRelease(c2s + HostAbi.RING_READ_OFF, -24L);
+            check(rt.pushNetC2s(1L, chan, new byte[0], 0, 0), "u64 exact push at -24L");
+            checkEq(-8L, arena.loadLongAcquire(c2s + HostAbi.RING_WRITE_OFF), "u64 w == -8L");
+            byte[] emptyGot = rt.popAnyPacketArena(false, meta);
+            check(emptyGot != null && emptyGot.length == 0, "u64 pop at -24L");
+            checkEq(-8L, arena.loadLongAcquire(c2s + HostAbi.RING_READ_OFF), "u64 r == -8L");
+
+            arena.storeLongRelease(c2s + HostAbi.RING_READ_OFF, 16L);
+            arena.storeLongRelease(c2s + HostAbi.RING_WRITE_OFF, 8L);
+            check(!rt.pushNetC2s(1L, chan, new byte[0], 0, 0), "reversed cursors reject push");
+            check(!rt.peekPacketArenaMeta(false, meta), "reversed cursors reject peek");
+
+            arena.storeLongRelease(c2s + HostAbi.RING_READ_OFF, 1L);
+            arena.storeLongRelease(c2s + HostAbi.RING_WRITE_OFF, 17L);
+            check(!rt.pushNetC2s(1L, chan, new byte[0], 0, 0), "misaligned cursors reject push");
+            check(!rt.peekPacketArenaMeta(false, meta), "misaligned cursors reject peek");
+
+            arena.storeLongRelease(c2s + HostAbi.RING_READ_OFF, 0L);
+            arena.storeLongRelease(c2s + HostAbi.RING_WRITE_OFF, 16L);
+            arena.putInt(dataBase + 12L, HostAbi.PACKET_WRAP_LEN);
+            check(!rt.peekPacketArenaMeta(false, meta), "PACKET_WRAP_LEN rejected as oversized");
+            checkEq(0L, arena.loadLongAcquire(c2s + HostAbi.RING_READ_OFF), "r unchanged on PACKET_WRAP_LEN");
+
+            // 5. Full 130,800 B marrow:raw encode/decode frame (130,816 B wire) into wrapped ring.
+            arena.storeLongRelease(c2s + HostAbi.RING_READ_OFF, 40_032L);
+            arena.storeLongRelease(c2s + HostAbi.RING_WRITE_OFF, 40_032L);
+            byte[] fullFrame = HostCoreRuntime.encodeMarrowRawFrame(chanHash, 99, pMax);
+            check(fullFrame != null && fullFrame.length == maxPayload + (int) HostAbi.PACKET_HEADER_BYTES,
+                "encodeMarrowRawFrame accepts full 130,800 B body");
+            check(HostCoreRuntime.encodeMarrowRawFrame(chanHash, 99, new byte[maxPayload + 1]) == null,
+                "encodeMarrowRawFrame rejects 130,801 B body");
+            check(rt.decodeAndEnqueueRemotePayload(false, 42L, HostCoreRuntime.CHANNEL_MARROW_RAW, fullFrame),
+                "decodeAndEnqueueRemotePayload accepts full 130,816 B marrow:raw frame at 40,032");
+            byte[] decodedMax = rt.popAnyPacketArena(false, meta);
+            check(Arrays.equals(pMax, decodedMax), "decoded max marrow:raw body exact across wrap");
+            checkEq(42L, meta[0], "decoded max marrow:raw sender authoritative");
+        } finally {
+            rt.shutdown();
+        }
     }
 
     private static void checkEq(Object exp, Object got, String msg) {

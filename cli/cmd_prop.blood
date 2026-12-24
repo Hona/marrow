@@ -2000,6 +2000,7 @@ priv fn prop_wire_step(
     mut cmd_ring: std.bytes.Bytes,
     mut pkt_arena: std.bytes.Bytes,
     mut scratch: std.bytes.Bytes,
+    large_src: std.bytes.Bytes,
 ) -> Option<str> {
     // LE scalar round-trips in safe scratch region (0xD10..0xF10).
     let off: u64 = 0xD10u64 + prop_rng_range(mut rng, 0u64, 512u64)
@@ -2127,6 +2128,56 @@ priv fn prop_wire_step(
         .None => return .Some("wire packet_pop_into returned None"),
     }
 
+    // Every 64th case, exercise large wrap-crossing payloads up to CMD_MAX_PAYLOAD_BYTES and
+    // PACKET_MAX_PAYLOAD_BYTES starting from the non-zero cursor left by earlier small cases.
+    if (c & 63u64) == 0u64 {
+        let large_cmd_len: u64 = if (c & 128u64) == 0u64 {
+            wire.CMD_MAX_PAYLOAD_BYTES
+        } else {
+            prop_rng_range(mut rng, 32640u64, wire.CMD_MAX_PAYLOAD_BYTES)
+        }
+        let lcs: [u8] = cmd_ring.slice_mut(0u64, wire.CMD_RING_BYTES)
+        if !wire.cmd_push(mut lcs, opcode, 5u16, large_src.view_of()[0u64..large_cmd_len]) {
+            return .Some("wire large cmd_push returned false for len=${large_cmd_len}")
+        }
+        let lcs2: [u8] = cmd_ring.slice_mut(0u64, wire.CMD_RING_BYTES)
+        let lout_c: [u8] = scratch.slice_mut(0u64, large_cmd_len)
+        match wire.cmd_pop_into(mut lcs2, mut lout_c) {
+            .Some(hdr) => {
+                if hdr.opcode != opcode || hdr.flags != 5u16 || hdr.payload_len.to_u64() != large_cmd_len {
+                    return .Some("wire large cmd_pop_into header mismatch")
+                }
+                if !std.bytes.eq(scratch.view_of()[0u64..large_cmd_len], large_src.view_of()[0u64..large_cmd_len]) {
+                    return .Some("wire large cmd_pop_into payload mismatch")
+                }
+            },
+            .None => return .Some("wire large cmd_pop_into returned None"),
+        }
+
+        let large_pkt_len: u64 = if (c & 128u64) == 0u64 {
+            wire.PACKET_MAX_PAYLOAD_BYTES
+        } else {
+            prop_rng_range(mut rng, 65400u64, wire.PACKET_MAX_PAYLOAD_BYTES)
+        }
+        let lph: [u8] = pkt_arena.slice_mut(half_off, half_off + wire.PACKET_HALF_BYTES)
+        if !wire.packet_push(mut lph, chan ^ 0x55AAu64, sender, large_src.view_of()[0u64..large_pkt_len]) {
+            return .Some("wire large packet_push returned false for len=${large_pkt_len}")
+        }
+        let lph2: [u8] = pkt_arena.slice_mut(half_off, half_off + wire.PACKET_HALF_BYTES)
+        let lout_p: [u8] = scratch.slice_mut(0u64, large_pkt_len)
+        match wire.packet_pop_into(mut lph2, mut lout_p) {
+            .Some((gc, gs, gl)) => {
+                if gc != (chan ^ 0x55AAu64) || gs != sender || gl.to_u64() != large_pkt_len {
+                    return .Some("wire large packet_pop_into header mismatch")
+                }
+                if !std.bytes.eq(scratch.view_of()[0u64..large_pkt_len], large_src.view_of()[0u64..large_pkt_len]) {
+                    return .Some("wire large packet_pop_into payload mismatch")
+                }
+            },
+            .None => return .Some("wire large packet_pop_into returned None"),
+        }
+    }
+
     .None
 }
 
@@ -2136,7 +2187,14 @@ priv fn prop_run_wire_suite(root_seed: u64, cases: u64) -> PropSuiteResult {
     let ev_ring: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.EVENT_RING_BYTES)
     let cmd_ring: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.CMD_RING_BYTES)
     let pkt_arena: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.PACKET_ARENA_BYTES)
-    let scratch: std.bytes.Bytes = std.bytes.Bytes.zeroed(256u64)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.PACKET_MAX_PAYLOAD_BYTES)
+    let large_src: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.PACKET_MAX_PAYLOAD_BYTES)
+    let ls: [u8] = large_src.slice_mut(0u64, wire.PACKET_MAX_PAYLOAD_BYTES)
+    let li: u64 = 0u64
+    while li < wire.PACKET_MAX_PAYLOAD_BYTES {
+        ls[li] = ((li * 131u64) ^ (li >> 8u64) ^ 0x5Au64).to_u8()
+        li += 1u64
+    }
 
     let init_slice: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
     wire.host_frame_init(mut init_slice, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_AGENT)
@@ -2161,7 +2219,7 @@ priv fn prop_run_wire_suite(root_seed: u64, cases: u64) -> PropSuiteResult {
     let first_msg: str = ""
     let c: u64 = 0u64
     while c < cases {
-        match prop_wire_step(mut rng, c, mut frame, mut ev_ring, mut cmd_ring, mut pkt_arena, mut scratch) {
+        match prop_wire_step(mut rng, c, mut frame, mut ev_ring, mut cmd_ring, mut pkt_arena, mut scratch, large_src) {
             .None => { passed += 1u64 },
             .Some(msg) => {
                 if failed == 0u64 {

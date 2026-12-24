@@ -4157,8 +4157,8 @@ public final class VanillaJeiTransferBridgeTest {
     }
 
     private static void testPayloadFactoryRoundTripAndIdentity() throws Exception {
-        checkEq(130_800, MarrowPayloadFactory.MAX_PAYLOAD_BYTES, "MAX_PAYLOAD_BYTES constant");
-        checkEq(HostAbi.PACKET_MAX_PAYLOAD_BYTES, MarrowPayloadFactory.MAX_PAYLOAD_BYTES, "matches HostAbi");
+        checkEq(130_816, MarrowPayloadFactory.MAX_PAYLOAD_BYTES, "MAX_PAYLOAD_BYTES constant");
+        checkEq(HostAbi.PACKET_MAX_PAYLOAD_BYTES + HostAbi.PACKET_HEADER_BYTES, MarrowPayloadFactory.MAX_PAYLOAD_BYTES, "matches HostAbi max payload + header");
 
         PayloadClasses pc = defineFakePayloadClasses();
         PayloadClasses cached = defineFakePayloadClasses();
@@ -4237,15 +4237,15 @@ public final class VanillaJeiTransferBridgeTest {
         FakeStreamCodec codec = (FakeStreamCodec) pc.newCodec(type);
         byte[] over = new byte[MarrowPayloadFactory.MAX_PAYLOAD_BYTES + 1];
 
-        // 130,801 B rejected on construction (zero copy).
-        expectIae("newPayload 130801", new TestBody() {
+        // 130,817 B rejected on construction (zero copy).
+        expectIae("newPayload 130817", new TestBody() {
             @Override public void run() { pc.newPayload(type, over); }
         });
-        expectIae("static newPayload 130801", new TestBody() {
+        expectIae("static newPayload 130817", new TestBody() {
             @Override public void run() { MarrowPayloadFactory.newPayload(type, over); }
         });
 
-        // 130,801 B, Integer.MAX_VALUE, -1, Integer.MIN_VALUE rejected on decode with zero read/allocation.
+        // 130,817 B, Integer.MAX_VALUE, -1, Integer.MIN_VALUE rejected on decode with zero read/allocation.
         int[] badSizes = new int[] {
                 MarrowPayloadFactory.MAX_PAYLOAD_BYTES + 1,
                 Integer.MAX_VALUE,
@@ -4262,17 +4262,17 @@ public final class VanillaJeiTransferBridgeTest {
             checkEq(0, buf.readBytesCalls, "decode rejected without calling readBytes size=" + sz);
         }
 
-        // 130,801 B rejected directly inside encode when bypassing ctor.
+        // 130,817 B rejected directly inside encode when bypassing ctor.
         final Object valid = pc.newPayload(type, new byte[0]);
         Field dataField = pc.payloadClass.getField(MarrowPayloadFactory.FIELD_DATA);
         dataField.setAccessible(true);
         dataField.set(valid, over);
         final FakeByteBuf outBuf = new FakeByteBuf();
-        expectIae("encode 130801", new TestBody() {
+        expectIae("encode 130817", new TestBody() {
             @Override public void run() { codec.encode(outBuf, valid); }
         });
         checkEq(0, outBuf.writeBytesCalls, "encode rejected without calling writeBytes");
-        expectIae("extractData 130801", new TestBody() {
+        expectIae("extractData 130817", new TestBody() {
             @Override public void run() { MarrowPayloadFactory.extractData(valid); }
         });
 

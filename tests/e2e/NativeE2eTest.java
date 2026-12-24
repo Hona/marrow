@@ -88,7 +88,6 @@ public final class NativeE2eTest {
     private static final int CMD_CHAT = 2;
     private static final int CMD_SELECT_HOTBAR = 25;
     private static final int CMD_WRAP = 0xFFFF;
-    private static final int PACKET_WRAP_LEN = 0xFFFFFFFF;
 
     private static final long QUERY_BOOT_US = 1L;
     private static final long QUERY_MOD_LIST_JSON = 3L;
@@ -1297,17 +1296,30 @@ public final class NativeE2eTest {
         long r = ring.get(LONG_LE, RING_READ_OFF);
         long w = ring.get(LONG_LE, RING_WRITE_OFF);
         String found = null;
-        for (int g = 0; r != w && r >= 0L && r + 8L <= CMD_DATA_BYTES && g < 256; g++) {
-            long off = RING_DATA_OFF + r;
+        for (int g = 0; Long.compareUnsigned(w, r) > 0 && (r & 7L) == 0L && (w & 7L) == 0L && g < 256; g++) {
+            long avail = w - r;
+            if (Long.compareUnsigned(avail, CMD_DATA_BYTES) > 0 || avail < 8L) break;
+            long rPos = Long.remainderUnsigned(r, CMD_DATA_BYTES);
+            long off = RING_DATA_OFF + rPos;
             int op = Short.toUnsignedInt(ring.get(SHORT_LE, off));
-            int len = ring.get(INT_LE, off + 4L);
-            if (op == CMD_WRAP) { r = 0L; continue; }
-            if (len < 0 || r + 8L + len > CMD_DATA_BYTES) { r = w; break; }
+            long lenU = Integer.toUnsignedLong(ring.get(INT_LE, off + 4L));
+            if (op == CMD_WRAP || lenU > CMD_DATA_BYTES - 8L) break;
+            long step = 8L + ((lenU + 7L) & ~7L);
+            if (step > avail) break;
             if (op == CMD_CHAT && found == null) {
-                found = new String(ring.asSlice(off + 8L, len).toArray(JAVA_BYTE), StandardCharsets.UTF_8);
+                int len = (int) lenU;
+                byte[] buf = new byte[len];
+                if (len > 0) {
+                    long pPos = (rPos + 8L == CMD_DATA_BYTES) ? 0L : (rPos + 8L);
+                    int first = (int) Math.min(lenU, CMD_DATA_BYTES - pPos);
+                    MemorySegment.copy(ring, JAVA_BYTE, RING_DATA_OFF + pPos, buf, 0, first);
+                    if (len > first) {
+                        MemorySegment.copy(ring, JAVA_BYTE, RING_DATA_OFF, buf, first, len - first);
+                    }
+                }
+                found = new String(buf, StandardCharsets.UTF_8);
             }
-            r += 8L + ((len + 7L) & ~7L);
-            if (r >= CMD_DATA_BYTES) r = 0L;
+            r += step;
         }
         ring.set(LONG_LE, RING_READ_OFF, r);
         return found;
@@ -1317,37 +1329,55 @@ public final class NativeE2eTest {
 
     private static void pushPacketC2S(MemorySegment arena, long channel, int sender, byte[] payload) {
         long w = arena.get(LONG_LE, RING_WRITE_OFF);
+        long r = arena.get(LONG_LE, RING_READ_OFF);
         long step = 16L + ((payload.length + 7L) & ~7L);
-        if (w + step > PACKET_DATA_BYTES) {
-            arena.set(INT_LE, RING_DATA_OFF + w + 12L, PACKET_WRAP_LEN);
-            w = 0L;
+        long used = w - r;
+        req((w & 7L) == 0L && (r & 7L) == 0L && Long.compareUnsigned(w, r) >= 0, "PacketArena C2S corrupt cursors");
+        req(Long.compareUnsigned(used, PACKET_DATA_BYTES) <= 0 && PACKET_DATA_BYTES - used >= step, "PacketArena C2S full");
+        req(Long.compareUnsigned(step, -1L - w) <= 0, "PacketArena C2S cursor overflow");
+        long wPos = Long.remainderUnsigned(w, PACKET_DATA_BYTES);
+        long secondOff = (wPos + 8L == PACKET_DATA_BYTES) ? 0L : (wPos + 8L);
+        arena.set(LONG_LE, RING_DATA_OFF + wPos, channel);
+        arena.set(INT_LE, RING_DATA_OFF + secondOff, sender);
+        arena.set(INT_LE, RING_DATA_OFF + secondOff + 4L, payload.length);
+        if (payload.length > 0) {
+            long pPos = (secondOff + 8L == PACKET_DATA_BYTES) ? 0L : (secondOff + 8L);
+            int first = (int) Math.min((long) payload.length, PACKET_DATA_BYTES - pPos);
+            MemorySegment.copy(payload, 0, arena, JAVA_BYTE, RING_DATA_OFF + pPos, first);
+            if (payload.length > first) {
+                MemorySegment.copy(payload, first, arena, JAVA_BYTE, RING_DATA_OFF, payload.length - first);
+            }
         }
-        long off = RING_DATA_OFF + w;
-        arena.set(LONG_LE, off, channel);
-        arena.set(INT_LE, off + 8L, sender);
-        arena.set(INT_LE, off + 12L, payload.length);
-        MemorySegment.copy(payload, 0, arena, JAVA_BYTE, off + 16L, payload.length);
-        arena.set(LONG_LE, RING_WRITE_OFF, w + step >= PACKET_DATA_BYTES ? 0L : w + step);
+        arena.set(LONG_LE, RING_WRITE_OFF, w + step);
     }
 
     private static Packet popPacketS2C(MemorySegment arena) {
         MemorySegment half = arena.asSlice(PACKET_HALF_BYTES, PACKET_HALF_BYTES);
         long r = half.get(LONG_LE, RING_READ_OFF);
         long w = half.get(LONG_LE, RING_WRITE_OFF);
-        for (int g = 0; r != w && r >= 0L && r + 16L <= PACKET_DATA_BYTES && g < 256; g++) {
-            long off = RING_DATA_OFF + r;
-            int len = half.get(INT_LE, off + 12L);
-            if (len == PACKET_WRAP_LEN) { r = 0L; continue; }
-            if (len < 0 || r + 16L + len > PACKET_DATA_BYTES) break;
-            long ch = half.get(LONG_LE, off);
-            int sender = half.get(INT_LE, off + 8L);
-            byte[] data = half.asSlice(off + 16L, len).toArray(JAVA_BYTE);
-            long step = 16L + ((len + 7L) & ~7L);
-            r = (r + step >= PACKET_DATA_BYTES) ? 0L : r + step;
-            half.set(LONG_LE, RING_READ_OFF, r);
-            return new Packet(ch, sender, data);
+        if ((r & 7L) != 0L || (w & 7L) != 0L || Long.compareUnsigned(w, r) <= 0) return null;
+        long avail = w - r;
+        if (Long.compareUnsigned(avail, PACKET_DATA_BYTES) > 0 || avail < 16L) return null;
+        long rPos = Long.remainderUnsigned(r, PACKET_DATA_BYTES);
+        long secondOff = (rPos + 8L == PACKET_DATA_BYTES) ? 0L : (rPos + 8L);
+        long ch = half.get(LONG_LE, RING_DATA_OFF + rPos);
+        int sender = half.get(INT_LE, RING_DATA_OFF + secondOff);
+        long lenU = Integer.toUnsignedLong(half.get(INT_LE, RING_DATA_OFF + secondOff + 4L));
+        if (lenU > PACKET_DATA_BYTES - 16L) return null;
+        long step = 16L + ((lenU + 7L) & ~7L);
+        if (step > avail) return null;
+        int len = (int) lenU;
+        byte[] data = new byte[len];
+        if (len > 0) {
+            long pPos = (secondOff + 8L == PACKET_DATA_BYTES) ? 0L : (secondOff + 8L);
+            int first = (int) Math.min(lenU, PACKET_DATA_BYTES - pPos);
+            MemorySegment.copy(half, JAVA_BYTE, RING_DATA_OFF + pPos, data, 0, first);
+            if (len > first) {
+                MemorySegment.copy(half, JAVA_BYTE, RING_DATA_OFF, data, first, len - first);
+            }
         }
-        return null;
+        half.set(LONG_LE, RING_READ_OFF, r + step);
+        return new Packet(ch, sender, data);
     }
 
     private static long parseBootUs(byte[] raw) {

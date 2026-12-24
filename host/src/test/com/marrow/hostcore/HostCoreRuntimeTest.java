@@ -2372,7 +2372,7 @@ public final class HostCoreRuntimeTest {
                 check(!b.configs.containsKey("bad."), "blocks trailing dot");
                 check(!b.configs.containsKey(".bad"), "blocks empty namespace");
 
-                // PacketArena 8-byte implicit tail wrap (130808 of 130816) without sentinel.
+                // PacketArena split 16-byte header wrap (130808 of 130816) without sentinel.
                 OffHeapRegion arena = rt.packetArena();
                 long tail = HostAbi.PACKET_RING_DATA_BYTES - 8L;
                 arena.storeLongRelease(HostAbi.PACKET_C2S_OFF + HostAbi.RING_WRITE_OFF, tail);

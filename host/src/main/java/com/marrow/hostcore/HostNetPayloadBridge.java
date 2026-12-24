@@ -39,8 +39,8 @@ import java.util.stream.Stream;
  * This bridge instead instantiates the loader-scoped {@code MarrowRawPayload} and
  * {@code MarrowRawPayloadCodec} pair created by
  * {@link MarrowPayloadFactory#definePayloadClasses(ClassLoader, SymbolTable)}, preserving raw
- * bytes up to {@link #MAX_PAYLOAD_BYTES} ({@code 130,800} bytes, matching
- * {@link HostAbi#PACKET_MAX_PAYLOAD_BYTES}).
+ * bytes up to {@link #MAX_PAYLOAD_BYTES} ({@code 130,816} bytes, matching
+ * {@link HostAbi#PACKET_MAX_PAYLOAD_BYTES} plus the 16-byte {@code marrow:raw} header).
  *
  * <h2>Vanilla {@code STREAM_CODEC} Registration Notes ({@code 1.21.1} &amp; {@code 26.1.2})</h2>
  * <p>Verified via read-only {@code javap} against the official {@code 1.21.1} and {@code 26.1.2}
@@ -1034,7 +1034,7 @@ public final class HostNetPayloadBridge {
      * {@link MarrowPayloadFactory} payload for {@code channelId}.
      *
      * <p>Defensively copies {@code data}. Rejects {@code null} {@code data}, lengths exceeding
-     * {@link #MAX_PAYLOAD_BYTES} ({@code 130,800}), invalid channels, and uncached channels beyond
+     * {@link #MAX_PAYLOAD_BYTES} ({@code 130,816}), invalid channels, and uncached channels beyond
      * {@link #MAX_CHANNELS} by returning {@code null} without consuming a channel cache slot for
      * invalid payloads.
      */
@@ -1047,7 +1047,7 @@ public final class HostNetPayloadBridge {
      * {@link MarrowPayloadFactory} payload for {@code channelId}.
      *
      * <p>Defensively copies {@code data}. Rejects {@code null} {@code data}, lengths exceeding
-     * {@link #MAX_PAYLOAD_BYTES} ({@code 130,800}), invalid channels, and uncached channels beyond
+     * {@link #MAX_PAYLOAD_BYTES} ({@code 130,816}), invalid channels, and uncached channels beyond
      * {@link #MAX_CHANNELS} by returning {@code null} without consuming a channel cache slot for
      * invalid payloads.
      */

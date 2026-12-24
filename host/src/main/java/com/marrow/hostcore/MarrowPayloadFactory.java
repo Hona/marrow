@@ -47,8 +47,12 @@ import static com.marrow.hostcore.ProxyBlockFactory.toInternal;
  * </ul>
  */
 public final class MarrowPayloadFactory {
-    /** Maximum raw payload length in bytes, matching {@link HostAbi#PACKET_MAX_PAYLOAD_BYTES}. */
-    public static final int MAX_PAYLOAD_BYTES = 130_800;
+    /**
+     * Maximum raw payload length in bytes ({@link HostAbi#PACKET_MAX_PAYLOAD_BYTES} plus
+     * {@link HostAbi#PACKET_HEADER_BYTES}), sized so a 16-byte {@code marrow:raw} header and a
+     * full {@code 130,800}-byte packet payload fit.
+     */
+    public static final int MAX_PAYLOAD_BYTES = 130_816;
 
     /** Classfile major version emitted by this factory (Java SE 8 = 52). */
     public static final int CLASS_MAJOR_JAVA_8 = ProxyBlockFactory.CLASS_MAJOR_JAVA_8;

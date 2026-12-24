@@ -59,27 +59,34 @@ priv fn split_nul_paths(raw: [u8]) -> Vec<str> {
 }
 
 priv fn test_pop_cmd_raw(cmd_addr: u64) -> Option<(u16, u16, Vec<u8>)> needs { sys.SysC } {
-    let r: u64 = raw_read_u64(cmd_addr + wire.RING_READ_OFF)
-    let w: u64 = raw_read_u64(cmd_addr + wire.RING_WRITE_OFF)
-    if r == w {
+    let r: u64 = sys.SysC.msys_atomic_load_u64_acq(cmd_addr + wire.RING_READ_OFF)
+    let w: u64 = sys.SysC.msys_atomic_load_u64_acq(cmd_addr + wire.RING_WRITE_OFF)
+    let data_bytes: u64 = wire.CMD_RING_DATA_BYTES
+    if w <= r || (r & 7u64) != 0u64 || (w & 7u64) != 0u64 {
         return .None
     }
+    let avail: u64 = w - r
+    if avail > data_bytes || avail < wire.CMD_HEADER_BYTES {
+        return .None
+    }
+    let data_base: u64 = cmd_addr + wire.RING_DATA_OFF
     let hdr: [u8; 8] = [0u8; 8]
-    sys.SysC.msys_mem_copy(cmd_addr + wire.RING_DATA_OFF + r, mut hdr)
+    let p: u64 = legacy_ring_read_bytes(data_base, data_bytes, r % data_bytes, mut hdr)
     let op: u16 = wire.get_u16_le(hdr, 0u64)
     let fl: u16 = wire.get_u16_le(hdr, 2u64)
     let plen: u64 = wire.get_u32_le(hdr, 4u64).to_u64()
-    if op == wire.CMD_WRAP {
-        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 0u64)
-        return test_pop_cmd_raw(cmd_addr)
+    if op == wire.CMD_WRAP || plen > wire.CMD_MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    let step: u64 = wire.CMD_HEADER_BYTES + ((plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    if step > avail {
+        return .None
     }
     let buf: Vec<u8> = Vec.filled<u8>(plen, 0u8)
     if plen > 0u64 {
-        sys.SysC.msys_mem_copy(cmd_addr + wire.RING_DATA_OFF + r + 8u64, mut buf.view_of_mut())
+        let _ep: u64 = legacy_ring_read_bytes(data_base, data_bytes, p, mut buf.view_of_mut())
     }
-    let step: u64 = 8u64 + ((plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
-    let next_r: u64 = if r + step >= wire.CMD_RING_DATA_BYTES { 0u64 } else { r + step }
-    raw_write_u64(cmd_addr + wire.RING_READ_OFF, next_r)
+    sys.SysC.msys_atomic_store_u64_rel(cmd_addr + wire.RING_READ_OFF, r + step)
     .Some((op, fl, buf))
 }
 
@@ -136,30 +143,14 @@ priv fn test_push_key_event(ev_addr: u64, key: u32, action: i32) needs { sys.Sys
 }
 
 priv fn test_pop_cmd(cmd_addr: u64) -> Option<(u16, u16, str)> needs { sys.SysC } {
-    let r: u64 = raw_read_u64(cmd_addr + wire.RING_READ_OFF)
-    let w: u64 = raw_read_u64(cmd_addr + wire.RING_WRITE_OFF)
-    if r == w {
+    let .Some((op, fl, buf)) = test_pop_cmd_raw(cmd_addr) else {
         return .None
     }
-    let hdr: [u8; 8] = [0u8; 8]
-    sys.SysC.msys_mem_copy(cmd_addr + wire.RING_DATA_OFF + r, mut hdr)
-    let op: u16 = wire.get_u16_le(hdr, 0u64)
-    let fl: u16 = wire.get_u16_le(hdr, 2u64)
-    let plen: u64 = wire.get_u32_le(hdr, 4u64).to_u64()
-    if op == wire.CMD_WRAP {
-        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 0u64)
-        return test_pop_cmd(cmd_addr)
-    }
-    let payload_str: str = if plen > 0u64 {
-        let buf: Vec<u8> = Vec.filled<u8>(plen, 0u8)
-        sys.SysC.msys_mem_copy(cmd_addr + wire.RING_DATA_OFF + r + 8u64, mut buf.view_of_mut())
+    let payload_str: str = if buf.len() > 0u64 {
         bytes_to_str(buf.view_of())
     } else {
         ""
     }
-    let step: u64 = 8u64 + ((plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
-    let next_r: u64 = if r + step >= wire.CMD_RING_DATA_BYTES { 0u64 } else { r + step }
-    raw_write_u64(cmd_addr + wire.RING_READ_OFF, next_r)
     .Some((op, fl, payload_str))
 }
 
@@ -1817,33 +1808,39 @@ test "raw_ring_wrap_around_and_packet_head_of_line" {
         let pkt_addr: u64 = RtC.mrt_alloc_zero(wire.PACKET_HALF_BYTES)
         defer RtC.mrt_free(pkt_addr)
 
-        // Null and out-of-range wrapped cursors are rejected without mutation.
+        // Null, full, reversed, misaligned, and overflowing cursors are rejected without mutation.
         let empty: [u8; 0] = []
         assert !raw_cmd_push(0u64, wire.CMD_CHAT, 0u16, empty)
+        assert !raw_cmd_push(cmd_addr + 1u64, wire.CMD_CHAT, 0u16, empty)
+        assert !raw_cmd_push(cmd_addr, wire.CMD_WRAP, 0u16, "bad")
         raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, wire.CMD_RING_DATA_BYTES)
         raw_write_u64(cmd_addr + wire.RING_READ_OFF, 0u64)
-        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "x")
+        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "")
         raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, 0u64)
         raw_write_u64(cmd_addr + wire.RING_READ_OFF, wire.CMD_RING_DATA_BYTES)
         assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "x")
+        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, 1u64)
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 0u64)
+        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "")
+        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, std.u64.MAX - 7u64)
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, std.u64.MAX - 7u64)
+        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "")
 
-        // CmdRing wrap at tail == 16 writes CMD_WRAP with flags = 0, payload_len = 0,
-        // places the record at offset 0, and stores write_off = 24 in [0, data_bytes).
+        // CmdRing seamless wrap at tail == 16: header at tail16, payload splits across 0, cursor is monotonic.
         let tail16: u64 = wire.CMD_RING_DATA_BYTES - 16u64
         raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, tail16)
         raw_write_u64(cmd_addr + wire.RING_READ_OFF, tail16)
         assert raw_cmd_push(cmd_addr, wire.CMD_CHAT, 3u16, "wrap-cmd-1")
-        assert raw_read_u16(cmd_addr + wire.RING_DATA_OFF + tail16) == wire.CMD_WRAP
-        assert raw_read_u16(cmd_addr + wire.RING_DATA_OFF + tail16 + 2u64) == 0u16
-        assert raw_read_u32(cmd_addr + wire.RING_DATA_OFF + tail16 + 4u64) == 0u32
-        assert raw_read_u64(cmd_addr + wire.RING_WRITE_OFF) == 24u64
+        assert raw_read_u16(cmd_addr + wire.RING_DATA_OFF + tail16) == wire.CMD_CHAT
+        assert raw_read_u32(cmd_addr + wire.RING_DATA_OFF + tail16 + 4u64) == 10u32
+        assert raw_read_u64(cmd_addr + wire.RING_WRITE_OFF) == tail16 + 24u64
         match test_pop_cmd(cmd_addr) {
             .Some((op, fl, body)) => assert op == wire.CMD_CHAT && fl == 3u16 && body == "wrap-cmd-1",
             .None => assert false,
         }
-        assert raw_read_u64(cmd_addr + wire.RING_READ_OFF) == 24u64
+        assert raw_read_u64(cmd_addr + wire.RING_READ_OFF) == tail16 + 24u64
 
-        // CmdRing wrap rejection when r == 0 or step >= r leaves write_off and tail untouched.
+        // CmdRing exact-fit at tail8 when free == 8 fills the ring completely without wrap sentinel.
         let tail8: u64 = wire.CMD_RING_DATA_BYTES - 8u64
         raw_write_u32(cmd_addr + wire.RING_DATA_OFF + tail8, 0x1234_5678u32)
         raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, tail8)
@@ -1851,56 +1848,52 @@ test "raw_ring_wrap_around_and_packet_head_of_line" {
         assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "a")
         assert raw_read_u64(cmd_addr + wire.RING_WRITE_OFF) == tail8
         assert raw_read_u32(cmd_addr + wire.RING_DATA_OFF + tail8) == 0x1234_5678u32
-        // Exact-fit at tail8 (step == 8) also rejects when r == 0 (next_w == r).
-        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, empty)
-        // With r == 16, step == 16 still rejects; empty exact-fit succeeds and wraps write_off to 0.
-        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 16u64)
-        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "a")
-        assert raw_read_u32(cmd_addr + wire.RING_DATA_OFF + tail8) == 0x1234_5678u32
         assert raw_cmd_push(cmd_addr, wire.CMD_CHAT, 9u16, empty)
         assert raw_read_u16(cmd_addr + wire.RING_DATA_OFF + tail8) == wire.CMD_CHAT
-        assert raw_read_u64(cmd_addr + wire.RING_WRITE_OFF) == 0u64
-
-        // CmdRing wrap at tail8 succeeds when r == 24 (> step 16), and non-wrap rejects w + step >= r.
-        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, tail8)
-        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 24u64)
-        assert raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "z")
-        assert raw_read_u16(cmd_addr + wire.RING_DATA_OFF + tail8) == wire.CMD_WRAP
-        assert raw_read_u32(cmd_addr + wire.RING_DATA_OFF + tail8 + 4u64) == 0u32
-        assert raw_read_u64(cmd_addr + wire.RING_WRITE_OFF) == 16u64
+        assert raw_read_u64(cmd_addr + wire.RING_WRITE_OFF) == wire.CMD_RING_DATA_BYTES
         assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, empty)
 
-        // PacketArena half-ring: null and out-of-range cursors rejected.
+        // CmdRing wrap at tail8 with free == 16 (w = tail8, r = 8) fits a 1-byte payload seamlessly.
+        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, tail8)
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 8u64)
+        raw_write_u32(cmd_addr + wire.RING_DATA_OFF + 4u64, 0xEEEE_EEEEu32)
+        assert raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "z")
+        assert raw_read_u16(cmd_addr + wire.RING_DATA_OFF + tail8) == wire.CMD_CHAT
+        assert raw_read_u32(cmd_addr + wire.RING_DATA_OFF + 4u64) == 0u32
+        assert raw_read_u64(cmd_addr + wire.RING_WRITE_OFF) == wire.CMD_RING_DATA_BYTES + 8u64
+        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, empty)
+
+        // PacketArena half-ring: null, misaligned, full, reversed, and overflowing cursors rejected.
         let ch_a: u64 = 0xAAAA_1111_2222_3333u64
         let ch_b: u64 = 0xBBBB_4444_5555_6666u64
         assert !raw_packet_push(0u64, ch_a, 1u32, empty)
+        assert !raw_packet_push(pkt_addr + 1u64, ch_a, 1u32, empty)
         raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, wire.PACKET_RING_DATA_BYTES)
         raw_write_u64(pkt_addr + wire.RING_READ_OFF, 0u64)
-        assert !raw_packet_push(pkt_addr, ch_a, 1u32, "x")
+        assert !raw_packet_push(pkt_addr, ch_a, 1u32, empty)
         raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, 0u64)
         raw_write_u64(pkt_addr + wire.RING_READ_OFF, wire.PACKET_RING_DATA_BYTES)
         assert !raw_packet_push(pkt_addr, ch_a, 1u32, "x")
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, std.u64.MAX - 15u64)
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, std.u64.MAX - 15u64)
+        assert !raw_packet_push(pkt_addr, ch_a, 1u32, empty)
 
-        // PacketArena wrap rejection at tail == 16 leaves sentinel slot untouched.
+        // PacketArena wrap at tail == 16: rejection when free == 16 leaves slot untouched; push succeeds when drained.
         let ptail16: u64 = wire.PACKET_RING_DATA_BYTES - 16u64
         raw_write_u32(pkt_addr + wire.RING_DATA_OFF + ptail16 + 12u64, 0xCAFE_BABEu32)
         raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, ptail16)
         raw_write_u64(pkt_addr + wire.RING_READ_OFF, 0u64)
         assert !raw_packet_push(pkt_addr, ch_a, 11u32, "hi-wrap")
-        assert !raw_packet_push(pkt_addr, ch_a, 11u32, empty)
-        raw_write_u64(pkt_addr + wire.RING_READ_OFF, 24u64)
-        assert !raw_packet_push(pkt_addr, ch_a, 11u32, "hi-wrap")
         assert raw_read_u32(pkt_addr + wire.RING_DATA_OFF + ptail16 + 12u64) == 0xCAFE_BABEu32
 
-        // Wrap write emits PACKET_WRAP_LEN sentinel with zeroed chan/sender; pop is head-of-line.
         raw_write_u64(pkt_addr + wire.RING_READ_OFF, ptail16)
         assert raw_packet_push(pkt_addr, ch_a, 11u32, "hi-wrap")
-        assert raw_read_u64(pkt_addr + wire.RING_DATA_OFF + ptail16) == 0u64
-        assert raw_read_u32(pkt_addr + wire.RING_DATA_OFF + ptail16 + 8u64) == 0u32
-        assert raw_read_u32(pkt_addr + wire.RING_DATA_OFF + ptail16 + 12u64) == wire.PACKET_WRAP_LEN
-        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == 24u64
+        assert raw_read_u64(pkt_addr + wire.RING_DATA_OFF + ptail16) == ch_a
+        assert raw_read_u32(pkt_addr + wire.RING_DATA_OFF + ptail16 + 8u64) == 11u32
+        assert raw_read_u32(pkt_addr + wire.RING_DATA_OFF + ptail16 + 12u64) == 7u32
+        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == wire.PACKET_RING_DATA_BYTES + 8u64
         assert raw_packet_push(pkt_addr, ch_b, 22u32, "second")
-        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == 48u64
+        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == wire.PACKET_RING_DATA_BYTES + 32u64
 
         let out: [u8; 16] = [0u8; 16]
         assert raw_packet_pop_channel(pkt_addr, ch_b, mut out) is .None
@@ -1909,54 +1902,57 @@ test "raw_ring_wrap_around_and_packet_head_of_line" {
             .Some((sender, plen)) => assert sender == 11u32 && plen == 7u32 && bytes_to_str(out[0u64..7u64]) == "hi-wrap",
             .None => assert false,
         }
-        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 24u64
+        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == wire.PACKET_RING_DATA_BYTES + 8u64
         match raw_packet_pop_channel(pkt_addr, ch_b, mut out) {
             .Some((sender, plen)) => assert sender == 22u32 && plen == 6u32 && bytes_to_str(out[0u64..6u64]) == "second",
             .None => assert false,
         }
-        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 48u64
+        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == wire.PACKET_RING_DATA_BYTES + 32u64
 
-        // PacketArena exact-fit at tail == 16 wraps both write_off and read_off to 0.
+        // PacketArena exact-fit at tail == 16 advances both cursors to PACKET_RING_DATA_BYTES.
         raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, ptail16)
         raw_write_u64(pkt_addr + wire.RING_READ_OFF, ptail16)
         assert raw_packet_push(pkt_addr, ch_a, 33u32, empty)
-        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == 0u64
+        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == wire.PACKET_RING_DATA_BYTES
         assert raw_read_u32(pkt_addr + wire.RING_DATA_OFF + ptail16 + 12u64) == 0u32
         match raw_packet_pop_channel(pkt_addr, ch_a, mut out) {
             .Some((sender, plen)) => assert sender == 33u32 && plen == 0u32,
             .None => assert false,
         }
-        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 0u64
+        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == wire.PACKET_RING_DATA_BYTES
 
-        // PacketArena implicit 8-byte tail skip (130808 of 130816): push skips writing a 16-byte wrap header,
-        // and pop wraps before checking remaining tail < 16 while preserving head-of-line semantics.
+        // Split 16-byte header at 130808 (tail == 8): chan_hash at 130808, sender+len at 0..8, payload at 8..13.
         let ptail8: u64 = wire.PACKET_RING_DATA_BYTES - 8u64
-        raw_write_u64(pkt_addr + wire.RING_DATA_OFF + ptail8, 0x1122_3344_5566_7788u64)
         raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, ptail8)
         raw_write_u64(pkt_addr + wire.RING_READ_OFF, ptail8)
         assert raw_packet_push(pkt_addr, ch_a, 44u32, "tail8")
-        assert raw_read_u64(pkt_addr + wire.RING_DATA_OFF + ptail8) == 0x1122_3344_5566_7788u64
-        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == 24u64
+        assert raw_read_u64(pkt_addr + wire.RING_DATA_OFF + ptail8) == ch_a
+        assert raw_read_u32(pkt_addr + wire.RING_DATA_OFF) == 44u32
+        assert raw_read_u32(pkt_addr + wire.RING_DATA_OFF + 4u64) == 5u32
+        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == wire.PACKET_RING_DATA_BYTES + 16u64
         assert raw_packet_pop_channel(pkt_addr, ch_b, mut out) is .None
         assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == ptail8
         match raw_packet_pop_channel(pkt_addr, ch_a, mut out) {
             .Some((sender, plen)) => assert sender == 44u32 && plen == 5u32 && bytes_to_str(out[0u64..5u64]) == "tail8",
             .None => assert false,
         }
-        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 24u64
+        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == wire.PACKET_RING_DATA_BYTES + 16u64
 
-        // Implicit tail skip with w == 0 and out-of-range cursors return .None cleanly.
+        // Truncated split header (avail == 8), reversed cursors, and legacy PACKET_WRAP_LEN return .None cleanly.
         raw_write_u64(pkt_addr + wire.RING_READ_OFF, ptail8)
-        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, 0u64)
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, wire.PACKET_RING_DATA_BYTES)
         assert raw_packet_pop_channel(pkt_addr, ch_a, mut out) is .None
         raw_write_u64(pkt_addr + wire.RING_READ_OFF, wire.PACKET_RING_DATA_BYTES)
         raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, 0u64)
         assert raw_packet_pop_channel(pkt_addr, ch_a, mut out) is .None
         raw_write_u64(pkt_addr + wire.RING_READ_OFF, 0u64)
-        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, wire.PACKET_RING_DATA_BYTES)
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, 16u64)
+        raw_write_u64(pkt_addr + wire.RING_DATA_OFF, ch_a)
+        raw_write_u32(pkt_addr + wire.RING_DATA_OFF + 12u64, wire.PACKET_WRAP_LEN)
         assert raw_packet_pop_channel(pkt_addr, ch_a, mut out) is .None
+        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 0u64
 
-        // Regression: w < r with w + step > data_bytes must reject without wrapping or mutating buf[0..step) or buf[w..].
+        // Reversed monotonic cursors must reject without mutating buf[0..8) or buf[w..].
         let cmd_big: Vec<u8> = Vec.filled<u8>(9992u64, 0x5Au8)
         raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, 60000u64)
         raw_write_u64(cmd_addr + wire.RING_READ_OFF, 64000u64)
@@ -1978,12 +1974,131 @@ test "raw_ring_wrap_around_and_packet_head_of_line" {
         assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 129000u64
         assert raw_read_u64(pkt_addr + wire.RING_DATA_OFF) == 0x1111_2222_3333_4444u64
         assert raw_read_u64(pkt_addr + wire.RING_DATA_OFF + 125000u64) == 0x5555_6666_7777_8888u64
-        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, 60000u64)
-        raw_write_u64(pkt_addr + wire.RING_READ_OFF, 64000u64)
-        raw_write_u64(pkt_addr + wire.RING_DATA_OFF + 60000u64, 0x9999_AAAA_BBBB_CCCCu64)
-        assert !raw_packet_push(pkt_addr, ch_a, 9u32, pkt_big.view_of())
-        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == 60000u64
-        assert raw_read_u64(pkt_addr + wire.RING_DATA_OFF + 60000u64) == 0x9999_AAAA_BBBB_CCCCu64
+    }
+}
+
+test "raw_packet_issue_27_large_payloads_and_targeted_wrap_compaction" {
+    provide { sys.SysC, RtC } {
+        let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        defer RtC.mrt_free(arena)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+
+        let p20k: Vec<u8> = Vec.filled<u8>(20000u64, 0x07u8)
+        let p100k: Vec<u8> = Vec.filled<u8>(100000u64, 0u8)
+        let pmax: Vec<u8> = Vec.filled<u8>(wire.PACKET_MAX_PAYLOAD_BYTES, 0u8)
+        let out: Vec<u8> = Vec.filled<u8>(wire.PACKET_MAX_PAYLOAD_BYTES, 0u8)
+        let i: u64 = 0u64
+        while i < wire.PACKET_MAX_PAYLOAD_BYTES {
+            let b: u8 = ((i * 41u64) ^ (i >> 8u64) ^ 0x5Au64).to_u8()
+            pmax[i] = b
+            if i < 100000u64 {
+                p100k[i] = b ^ 0x33u8
+            }
+            i += 1u64
+        }
+
+        // Exact issue #27 sequence on both C2S and S2C halves.
+        let ch: u64 = 0x55AA_1234_5678_9ABCu64
+        let half_idx: u64 = 0u64
+        while half_idx < 2u64 {
+            let half: u64 = arena + if half_idx == 0u64 { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+            let k: u64 = 0u64
+            while k < 2u64 {
+                assert raw_packet_push(half, ch, 1u32, p20k.view_of())
+                let .Some((s, n)) = raw_packet_pop_channel(half, ch, mut out.view_of_mut()) else { assert false; return }
+                assert s == 1u32 && n == 20000u32
+                k += 1u64
+            }
+            assert raw_read_u64(half + wire.RING_WRITE_OFF) == 40032u64
+            assert raw_read_u64(half + wire.RING_READ_OFF) == 40032u64
+
+            let rep: u64 = 0u64
+            while rep < 4u64 {
+                assert raw_packet_push(half, ch, rep.to_u32(), p100k.view_of())
+                let .Some((s, n)) = raw_packet_pop_channel(half, ch, mut out.view_of_mut()) else { assert false; return }
+                assert s == rep.to_u32() && n == 100000u32
+                assert std.bytes.eq(out.view_of()[0u64..100000u64], p100k.view_of())
+                rep += 1u64
+            }
+
+            let starts: [u64; 4] = [8u64, 40032u64, 65408u64, wire.PACKET_RING_DATA_BYTES - 8u64]
+            let si: u64 = 0u64
+            while si < 4u64 {
+                let st: u64 = starts[si]
+                raw_write_u64(half + wire.RING_WRITE_OFF, st)
+                raw_write_u64(half + wire.RING_READ_OFF, st)
+                assert raw_packet_push(half, ch + si, si.to_u32(), pmax.view_of())
+                assert !raw_packet_push(half, ch, 0u32, "")
+                let .Some((s, n)) = raw_packet_pop_channel(half, ch + si, mut out.view_of_mut()) else { assert false; return }
+                assert s == si.to_u32() && n == wire.PACKET_MAX_PAYLOAD_BYTES.to_u32()
+                assert std.bytes.eq(out.view_of(), pmax.view_of())
+                si += 1u64
+            }
+            half_idx += 1u64
+        }
+
+        // Legacy CmdRing full max payload from non-zero drained cursor including tail8.
+        let cmax: Vec<u8> = Vec.filled<u8>(wire.CMD_MAX_PAYLOAD_BYTES, 0xC3u8)
+        cmax[0] = 0x11u8
+        cmax[wire.CMD_MAX_PAYLOAD_BYTES - 1u64] = 0x99u8
+        let cstarts: [u64; 3] = [8u64, 40032u64, wire.CMD_RING_DATA_BYTES - 8u64]
+        let ci: u64 = 0u64
+        while ci < 3u64 {
+            let st: u64 = cstarts[ci]
+            raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, st)
+            raw_write_u64(cmd_addr + wire.RING_READ_OFF, st)
+            assert raw_cmd_push(cmd_addr, wire.CMD_EXEC, ci.to_u16(), cmax.view_of())
+            let .Some((op, fl, got)) = test_pop_cmd_raw(cmd_addr) else { assert false; return }
+            assert op == wire.CMD_EXEC && fl == ci.to_u16() && std.bytes.eq(got.view_of(), cmax.view_of())
+            ci += 1u64
+        }
+
+        // Targeted pop with overlapping prefix across wrap boundary and split header on matched packet.
+        // RING_WRITE_OFF must remain strictly untouched (only RING_READ_OFF advances).
+        let c2s: u64 = arena + wire.PACKET_C2S_OFF
+        let ch1: u64 = 0x101u64
+        let ch2: u64 = 0x202u64
+        let ch3: u64 = 0x303u64
+        let ch4: u64 = 0x404u64
+        let start_pos: u64 = wire.PACKET_RING_DATA_BYTES - 48u64
+        raw_write_u64(c2s + wire.RING_READ_OFF, start_pos)
+        raw_write_u64(c2s + wire.RING_WRITE_OFF, start_pos)
+        assert raw_packet_push(c2s, ch1, 1u32, "alpha-12") // step 24 -> [tail-48, tail-24)
+        assert raw_packet_push(c2s, ch2, 2u32, "beta-123") // step 24 -> [tail-24, tail)
+        assert raw_packet_push(c2s, ch3, 3u32, "")         // step 16 -> [tail, tail+16)
+        assert raw_packet_push(c2s, ch4, 4u32, "delta")    // step 24 -> [tail+16, tail+40)
+        // Prefix is 48 B > matched step 16 B (overlapping shift across wrap boundary).
+        let w_before: u64 = raw_read_u64(c2s + wire.RING_WRITE_OFF)
+        let small_out: [u8; 32] = [0u8; 32]
+        let .Some((s3, n3)) = raw_packet_pop_channel_targeted(c2s, ch3, mut small_out) else { assert false; return }
+        assert s3 == 3u32 && n3 == 0u32
+        assert raw_read_u64(c2s + wire.RING_WRITE_OFF) == w_before
+        assert raw_read_u64(c2s + wire.RING_READ_OFF) == start_pos + 16u64
+        let .Some((s1, n1)) = raw_packet_pop_channel(c2s, ch1, mut small_out) else { assert false; return }
+        assert s1 == 1u32 && n1 == 8u32 && bytes_to_str(small_out[0u64..8u64]) == "alpha-12"
+        let .Some((s2, n2)) = raw_packet_pop_channel(c2s, ch2, mut small_out) else { assert false; return }
+        assert s2 == 2u32 && n2 == 8u32 && bytes_to_str(small_out[0u64..8u64]) == "beta-123"
+        let .Some((s4, n4)) = raw_packet_pop_channel(c2s, ch4, mut small_out) else { assert false; return }
+        assert s4 == 4u32 && n4 == 5u32 && bytes_to_str(small_out[0u64..5u64]) == "delta"
+        assert raw_packet_peek_head(c2s, mut small_out) is .None
+
+        // Prefix itself crosses 130,816 and target lies past wrap.
+        let cross_pos: u64 = wire.PACKET_RING_DATA_BYTES - 8u64
+        raw_write_u64(c2s + wire.RING_READ_OFF, cross_pos)
+        raw_write_u64(c2s + wire.RING_WRITE_OFF, cross_pos)
+        assert raw_packet_push(c2s, ch1, 10u32, "split-hdr-prefix-payload") // header split at 130808, step 40
+        assert raw_packet_push(c2s, ch2, 20u32, "target-after-wrap")        // step 40
+        assert raw_packet_push(c2s, ch3, 30u32, "keeper")                   // step 24
+        let w_before2: u64 = raw_read_u64(c2s + wire.RING_WRITE_OFF)
+        let .Some((ts2, tn2)) = raw_packet_pop_channel_targeted(c2s, ch2, mut small_out) else { assert false; return }
+        assert ts2 == 20u32 && tn2 == 17u32 && bytes_to_str(small_out[0u64..17u64]) == "target-after-wrap"
+        assert raw_read_u64(c2s + wire.RING_WRITE_OFF) == w_before2
+        let .Some((ts1, tn1)) = raw_packet_pop_channel(c2s, ch1, mut small_out) else { assert false; return }
+        assert ts1 == 10u32 && tn1 == 24u32 && bytes_to_str(small_out[0u64..24u64]) == "split-hdr-prefix-payload"
+        let .Some((ts3, tn3)) = raw_packet_pop_channel(c2s, ch3, mut small_out) else { assert false; return }
+        assert ts3 == 30u32 && tn3 == 6u32 && bytes_to_str(small_out[0u64..6u64]) == "keeper"
+        assert raw_packet_peek_head(c2s, mut small_out) is .None
     }
 }
 
@@ -3790,8 +3905,8 @@ test "cmd_ring_full_reports_drops" {
         wire.put_u64_le(mut core.frame.bytes, wire.HF_CMD_RING_ADDR, cmd_addr)
 
         // Position cursors so the ring has zero free space for even an 8-byte header.
-        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, 8u64)
-        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 16u64)
+        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, wire.CMD_RING_DATA_BYTES)
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 0u64)
 
         core.agent.pending_cmds.push("/say hi")
         core.agent.pending_cmds.push("hello")
@@ -3811,9 +3926,9 @@ test "cmd_ring_full_reports_drops" {
         assert core.cmd_ring_dropped == 5u64
         assert core.last_error.contains("command ring full")
 
-        // Multi-chunk FillBlocks exec reports false when ring fits only the first chunk.
-        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, 0u64)
-        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 64u64)
+        // Multi-chunk FillBlocks exec reports false when ring fits only the first chunk (56 B free).
+        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, wire.CMD_RING_DATA_BYTES - 56u64)
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 0u64)
         core.last_error = ""
         let dropped_before: u64 = core.cmd_ring_dropped
         core.agent.pending_world_actions.push(.FillBlocks {
@@ -5337,9 +5452,9 @@ test "w6_get_state_telemetry_abi_hash_and_dropped_commands" {
             let port: u32 = 43211u32
             let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
             defer RtC.mrt_free(cmd_addr)
-            // Full legacy ring (write=8, read=16 -> zero free bytes for an 8B header).
-            raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, 8u64)
-            raw_write_u64(cmd_addr + wire.RING_READ_OFF, 16u64)
+            // Full legacy ring (write=CMD_RING_DATA_BYTES, read=0 -> zero free bytes).
+            raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, wire.CMD_RING_DATA_BYTES)
+            raw_write_u64(cmd_addr + wire.RING_READ_OFF, 0u64)
 
             let core: RuntimeCore = RuntimeCore.new()
             let ctx: ui.UiContext = ui.UiContext.new()

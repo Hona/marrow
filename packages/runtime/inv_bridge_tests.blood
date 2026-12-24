@@ -27,27 +27,34 @@ priv fn ib_test_write_raw_slot(
 }
 
 priv fn ib_test_pop_cmd(cmd_addr: u64) -> Option<(u16, u16, Vec<u8>)> needs { sys.SysC } {
-    let r: u64 = raw_read_u64(cmd_addr + wire.RING_READ_OFF)
-    let w: u64 = raw_read_u64(cmd_addr + wire.RING_WRITE_OFF)
-    if r == w {
+    let r: u64 = sys.SysC.msys_atomic_load_u64_acq(cmd_addr + wire.RING_READ_OFF)
+    let w: u64 = sys.SysC.msys_atomic_load_u64_acq(cmd_addr + wire.RING_WRITE_OFF)
+    let data_bytes: u64 = wire.CMD_RING_DATA_BYTES
+    if w <= r || (r & 7u64) != 0u64 || (w & 7u64) != 0u64 {
         return .None
     }
+    let avail: u64 = w - r
+    if avail > data_bytes || avail < wire.CMD_HEADER_BYTES {
+        return .None
+    }
+    let data_base: u64 = cmd_addr + wire.RING_DATA_OFF
     let hdr: [u8; 8] = [0u8; 8]
-    sys.SysC.msys_mem_copy(cmd_addr + wire.RING_DATA_OFF + r, mut hdr)
+    let p: u64 = legacy_ring_read_bytes(data_base, data_bytes, r % data_bytes, mut hdr)
     let op: u16 = wire.get_u16_le(hdr, 0u64)
     let fl: u16 = wire.get_u16_le(hdr, 2u64)
     let plen: u64 = wire.get_u32_le(hdr, 4u64).to_u64()
-    if op == wire.CMD_WRAP {
-        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 0u64)
-        return ib_test_pop_cmd(cmd_addr)
+    if op == wire.CMD_WRAP || plen > wire.CMD_MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    let step: u64 = wire.CMD_HEADER_BYTES + ((plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    if step > avail {
+        return .None
     }
     let buf: Vec<u8> = Vec.filled<u8>(plen, 0u8)
     if plen > 0u64 {
-        sys.SysC.msys_mem_copy(cmd_addr + wire.RING_DATA_OFF + r + 8u64, mut buf.view_of_mut())
+        let _ep: u64 = legacy_ring_read_bytes(data_base, data_bytes, p, mut buf.view_of_mut())
     }
-    let step: u64 = 8u64 + ((plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
-    let next_r: u64 = if r + step >= wire.CMD_RING_DATA_BYTES { 0u64 } else { r + step }
-    raw_write_u64(cmd_addr + wire.RING_READ_OFF, next_r)
+    sys.SysC.msys_atomic_store_u64_rel(cmd_addr + wire.RING_READ_OFF, r + step)
     .Some((op, fl, buf))
 }
 

@@ -2349,53 +2349,95 @@ pub fn rt_drain_events_from_frame(mut core: RuntimeCore) -> u32 needs { sys.SysC
     total
 }
 
+priv fn legacy_ring_valid_addr(ring_addr: u64, ring_bytes: u64) -> bool {
+    ring_addr != 0u64
+        && (ring_addr & 7u64) == 0u64
+        && ring_addr <= std.u64.MAX - ring_bytes
+}
+
+priv fn legacy_ring_write_bytes(
+    data_base: u64,
+    data_bytes: u64,
+    pos: u64,
+    src: [u8],
+) -> u64 needs { sys.SysC } {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return pos
+    }
+    let tail_room: u64 = data_bytes - pos
+    let first: u64 = if n < tail_room { n } else { tail_room }
+    sys.SysC.msys_mem_write(data_base + pos, src[0u64..first])
+    if n > first {
+        sys.SysC.msys_mem_write(data_base, src[first..n])
+    }
+    if n < tail_room { pos + n } else { n - tail_room }
+}
+
+priv fn legacy_ring_read_bytes(
+    data_base: u64,
+    data_bytes: u64,
+    pos: u64,
+    mut dst: [u8],
+) -> u64 needs { sys.SysC } {
+    let n: u64 = dst.len()
+    if n == 0u64 {
+        return pos
+    }
+    let tail_room: u64 = data_bytes - pos
+    let first: u64 = if n < tail_room { n } else { tail_room }
+    sys.SysC.msys_mem_copy(data_base + pos, mut dst[0u64..first])
+    if n > first {
+        sys.SysC.msys_mem_copy(data_base, mut dst[first..n])
+    }
+    if n < tail_room { pos + n } else { n - tail_room }
+}
+
 /// Pushes a single framed command into a legacy Wave 1 256-byte-header `CmdRing` at `ring_addr`.
 ///
-/// Uses wrapped byte offsets in `[0, wire.CMD_RING_DATA_BYTES)` for `RING_WRITE_OFF` (`0x00`)
-/// and `RING_READ_OFF` (`0x80`), emitting `CMD_WRAP` with zeroed flags and `payload_len`
-/// when an 8-byte-aligned record crosses the tail. Retained strictly for legacy callers
-/// when `HF_CLIENT_EVENT_RING_ADDR`..`HF_SERVER_CMD_RING_ADDR` are all `0`.
+/// Uses monotonic 8-byte-aligned `u64` byte offsets for `RING_WRITE_OFF` (`0x00`) and
+/// `RING_READ_OFF` (`0x80`) with seamless circular byte wrap across `wire.CMD_RING_DATA_BYTES`
+/// (no `CMD_WRAP` sentinel), using acquire/release atomic cursor accesses. Rejects
+/// `opcode == wire.CMD_WRAP`, null/misaligned/overflowing addresses, oversized payloads, invalid
+/// cursors, insufficient free space, or writes that would overflow `u64`.
+/// Retained strictly for legacy callers when `HF_CLIENT_EVENT_RING_ADDR`..`HF_SERVER_CMD_RING_ADDR`
+/// are all `0`.
 pub fn legacy_cmd_push(ring_addr: u64, opcode: u16, flags: u16, payload: [u8]) -> bool needs { sys.SysC } {
-    if ring_addr == 0u64 || payload.len() > wire.CMD_MAX_PAYLOAD_BYTES {
+    if !legacy_ring_valid_addr(ring_addr, wire.CMD_RING_BYTES) || opcode == wire.CMD_WRAP {
         return false
     }
-    let w: u64 = raw_read_u64(ring_addr + wire.RING_WRITE_OFF)
-    let r: u64 = raw_read_u64(ring_addr + wire.RING_READ_OFF)
-    if w >= wire.CMD_RING_DATA_BYTES || r >= wire.CMD_RING_DATA_BYTES {
+    let plen: u64 = payload.len()
+    if plen > wire.CMD_MAX_PAYLOAD_BYTES {
         return false
     }
-    let step: u64 = wire.CMD_HEADER_BYTES + ((payload.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
-    if w < r {
-        if w + step >= r {
-            return false
-        }
-    } else if w + step > wire.CMD_RING_DATA_BYTES {
-        if r == 0u64 || step >= r {
-            return false
-        }
-        if w + wire.CMD_HEADER_BYTES <= wire.CMD_RING_DATA_BYTES {
-            let wrap_hdr: [u8; 8] = [0u8; 8]
-            wire.put_u16_le(mut wrap_hdr, 0u64, wire.CMD_WRAP)
-            wire.put_u16_le(mut wrap_hdr, 2u64, 0u16)
-            wire.put_u32_le(mut wrap_hdr, 4u64, 0u32)
-            sys.SysC.msys_mem_write(ring_addr + wire.RING_DATA_OFF + w, wrap_hdr)
-        }
-        w = 0u64
+    let w: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_WRITE_OFF)
+    let r: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_READ_OFF)
+    if w < r || (w & 7u64) != 0u64 || (r & 7u64) != 0u64 {
+        return false
     }
-    let next_w: u64 = if w + step >= wire.CMD_RING_DATA_BYTES { 0u64 } else { w + step }
-    if next_w == r {
+    let data_bytes: u64 = wire.CMD_RING_DATA_BYTES
+    let used: u64 = w - r
+    if used > data_bytes {
+        return false
+    }
+    let padded: u64 = (plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+    let step: u64 = wire.CMD_HEADER_BYTES + padded
+    if data_bytes - used < step || step > std.u64.MAX - w {
         return false
     }
     let hdr: [u8; 8] = [0u8; 8]
     wire.put_u16_le(mut hdr, 0u64, opcode)
     wire.put_u16_le(mut hdr, 2u64, flags)
-    wire.put_u32_le(mut hdr, 4u64, payload.len().to_u32())
-    let base: u64 = ring_addr + wire.RING_DATA_OFF + w
-    sys.SysC.msys_mem_write(base, hdr)
-    if payload.len() > 0u64 {
-        sys.SysC.msys_mem_write(base + wire.CMD_HEADER_BYTES, payload)
+    wire.put_u32_le(mut hdr, 4u64, plen.to_u32())
+    let data_base: u64 = ring_addr + wire.RING_DATA_OFF
+    let p: u64 = legacy_ring_write_bytes(data_base, data_bytes, w % data_bytes, hdr)
+    p = legacy_ring_write_bytes(data_base, data_bytes, p, payload)
+    let pad: u64 = padded - plen
+    if pad > 0u64 {
+        let zeros: [u8; 8] = [0u8; 8]
+        let _end: u64 = legacy_ring_write_bytes(data_base, data_bytes, p, zeros[0u64..pad])
     }
-    raw_write_u64(ring_addr + wire.RING_WRITE_OFF, next_w)
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_WRITE_OFF, w + step)
     true
 }
 
@@ -2420,132 +2462,60 @@ pub fn record_cmd_ring_drop(mut core: RuntimeCore, context: str) {
 
 /// Pushes a single framed packet into one 128 KiB half-ring (`c2s` or `s2c`) of `PacketArena`.
 ///
-/// Uses the wrapped byte-offset convention in `[0, wire.PACKET_RING_DATA_BYTES)`
-/// (`[0, data_bytes)`) shared with `raw_cmd_push` and `host/NativeRuntime.java` (unlike
-/// `wire.packet_push`, which stores monotonic offsets). Reserves `write_off == read_off` for
-/// empty, rejecting any push whose next offset would equal or pass `read_off`.
-///
-/// When an 8-byte-aligned packet crosses the tail and at least `wire.PACKET_HEADER_BYTES`
-/// (16 bytes) remain, writes a zeroed sentinel header with `payload_len = wire.PACKET_WRAP_LEN`
-/// at `write_off` before placing the packet at data offset `0`. When fewer than 16 bytes
-/// remain, no sentinel header is written. A packet ending flush at `data_bytes` omits the
-/// sentinel and wraps `write_off` to `0`. Returns `false` without mutating the half-ring on a
-/// null `half_addr`, oversized payload, out-of-range cursor (`>= data_bytes`), or insufficient
-/// free space.
+/// Uses monotonic 8-byte-aligned `u64` byte offsets matching `wire.packet_push` and
+/// `HostCoreRuntime`, wrapping both the 16-byte header (when starting at `130808`) and payload
+/// seamlessly across `wire.PACKET_RING_DATA_BYTES` (`130816`) without wrap sentinel headers.
+/// Any payload up to `wire.PACKET_MAX_PAYLOAD_BYTES` (`130800`) fits whenever
+/// `16 + align8(payload.len()) <= free`. Uses acquire/release atomic cursor accesses.
+/// Returns `false` without mutating the half-ring on a null/misaligned/overflowing `half_addr`,
+/// oversized payload, invalid cursors, insufficient free space, or `u64` cursor overflow.
 pub fn raw_packet_push(half_addr: u64, chan_hash: u64, sender: u32, payload: [u8]) -> bool needs { sys.SysC } {
-    if half_addr == 0u64 || payload.len() > wire.PACKET_MAX_PAYLOAD_BYTES {
+    if !legacy_ring_valid_addr(half_addr, wire.PACKET_HALF_BYTES) {
         return false
     }
-    let w: u64 = raw_read_u64(half_addr + wire.RING_WRITE_OFF)
-    let r: u64 = raw_read_u64(half_addr + wire.RING_READ_OFF)
-    if w >= wire.PACKET_RING_DATA_BYTES || r >= wire.PACKET_RING_DATA_BYTES {
+    let plen: u64 = payload.len()
+    if plen > wire.PACKET_MAX_PAYLOAD_BYTES {
         return false
     }
-    let step: u64 = wire.PACKET_HEADER_BYTES + ((payload.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
-    if w < r {
-        if w + step >= r {
-            return false
-        }
-    } else if w + step > wire.PACKET_RING_DATA_BYTES {
-        if r == 0u64 || step >= r {
-            return false
-        }
-        if w + wire.PACKET_HEADER_BYTES <= wire.PACKET_RING_DATA_BYTES {
-            let wrap_hdr: [u8; 16] = [0u8; 16]
-            wire.put_u32_le(mut wrap_hdr, 12u64, wire.PACKET_WRAP_LEN)
-            sys.SysC.msys_mem_write(half_addr + wire.RING_DATA_OFF + w, wrap_hdr)
-        }
-        w = 0u64
+    let w: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_WRITE_OFF)
+    let r: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_READ_OFF)
+    if w < r || (w & 7u64) != 0u64 || (r & 7u64) != 0u64 {
+        return false
     }
-    let next_w: u64 = if w + step >= wire.PACKET_RING_DATA_BYTES { 0u64 } else { w + step }
-    if next_w == r {
+    let data_bytes: u64 = wire.PACKET_RING_DATA_BYTES
+    let used: u64 = w - r
+    if used > data_bytes {
+        return false
+    }
+    let padded: u64 = (plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+    let step: u64 = wire.PACKET_HEADER_BYTES + padded
+    if data_bytes - used < step || step > std.u64.MAX - w {
         return false
     }
     let hdr: [u8; 16] = [0u8; 16]
     wire.put_u64_le(mut hdr, 0u64, chan_hash)
     wire.put_u32_le(mut hdr, 8u64, sender)
-    wire.put_u32_le(mut hdr, 12u64, payload.len().to_u32())
-    let base: u64 = half_addr + wire.RING_DATA_OFF + w
-    sys.SysC.msys_mem_write(base, hdr)
-    if payload.len() > 0u64 {
-        sys.SysC.msys_mem_write(base + wire.PACKET_HEADER_BYTES, payload)
+    wire.put_u32_le(mut hdr, 12u64, plen.to_u32())
+    let data_base: u64 = half_addr + wire.RING_DATA_OFF
+    let p: u64 = legacy_ring_write_bytes(data_base, data_bytes, w % data_bytes, hdr)
+    p = legacy_ring_write_bytes(data_base, data_bytes, p, payload)
+    let pad: u64 = padded - plen
+    if pad > 0u64 {
+        let zeros: [u8; 8] = [0u8; 8]
+        let _end: u64 = legacy_ring_write_bytes(data_base, data_bytes, p, zeros[0u64..pad])
     }
-    raw_write_u64(half_addr + wire.RING_WRITE_OFF, next_w)
+    sys.SysC.msys_atomic_store_u64_rel(half_addr + wire.RING_WRITE_OFF, w + step)
     true
-}
-
-/// Peeks the head packet of a `PacketArena` half-ring and pops it only when its
-/// `channel_hash` equals `want_channel` (leaving unrelated channels untouched).
-///
-/// Uses the wrapped byte-offset convention in `[0, wire.PACKET_RING_DATA_BYTES)`
-/// (`[0, data_bytes)`) shared with `raw_packet_push`, `raw_cmd_push`, and
-/// `host/NativeRuntime.java`. Skips both implicit `< wire.PACKET_HEADER_BYTES` tail gaps
-/// (when `raw_packet_push` cannot fit a 16-byte wrap header) and explicit
-/// `wire.PACKET_WRAP_LEN` sentinel headers by resetting the scan offset to `0`
-/// (up to 4 iterations per call).
-///
-/// Head-of-line: checks only the head packet and never scans past unrelated channels. If the
-/// head packet belongs to a different channel, returns `.None` without advancing
-/// `RING_READ_OFF` (even after skipping a wrap sentinel), so later queued packets for
-/// `want_channel` stay blocked until the head packet is drained.
-pub fn raw_packet_pop_channel(
-    half_addr: u64,
-    want_channel: u64,
-    mut out: [u8],
-) -> Option<(u32, u32)> needs { sys.SysC } {
-    if half_addr == 0u64 {
-        return .None
-    }
-    let r: u64 = raw_read_u64(half_addr + wire.RING_READ_OFF)
-    let w: u64 = raw_read_u64(half_addr + wire.RING_WRITE_OFF)
-    if r >= wire.PACKET_RING_DATA_BYTES || w >= wire.PACKET_RING_DATA_BYTES {
-        return .None
-    }
-    let guard: u32 = 0u32
-    while r != w && guard < 4u32 {
-        guard += 1u32
-        if r + wire.PACKET_HEADER_BYTES > wire.PACKET_RING_DATA_BYTES {
-            r = 0u64
-            continue
-        }
-        let base: u64 = half_addr + wire.RING_DATA_OFF + r
-        let hdr: [u8; 16] = [0u8; 16]
-        sys.SysC.msys_mem_copy(base, mut hdr)
-        let ch: u64 = wire.get_u64_le(hdr, 0u64)
-        let sender: u32 = wire.get_u32_le(hdr, 8u64)
-        let plen_u32: u32 = wire.get_u32_le(hdr, 12u64)
-        if plen_u32 == wire.PACKET_WRAP_LEN {
-            r = 0u64
-            continue
-        }
-        let plen: u64 = plen_u32.to_u64()
-        if r + wire.PACKET_HEADER_BYTES + plen > wire.PACKET_RING_DATA_BYTES {
-            return .None
-        }
-        if ch != want_channel {
-            return .None
-        }
-        let copy_n: u64 = if plen < out.len() { plen } else { out.len() }
-        if copy_n > 0u64 {
-            sys.SysC.msys_mem_copy(base + wire.PACKET_HEADER_BYTES, mut out[0u64..copy_n])
-        }
-        let step: u64 = wire.PACKET_HEADER_BYTES + ((plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
-        let next_r: u64 = if r + step >= wire.PACKET_RING_DATA_BYTES { 0u64 } else { r + step }
-        raw_write_u64(half_addr + wire.RING_READ_OFF, next_r)
-        return .Some((sender, plen_u32))
-    }
-    .None
 }
 
 @derive(Copy, Eq)
 priv struct PacketScanHit {
     pub start_r: u64
-    pub match_off: u64
+    pub match_cur: u64
     pub step: u64
     pub channel: u64
     pub sender: u32
     pub plen: u32
-    pub wrapped: bool
 }
 
 priv fn raw_packet_scan_find(
@@ -2554,105 +2524,90 @@ priv fn raw_packet_scan_find(
     want_channel: u64,
     scan_all: bool,
 ) -> Option<PacketScanHit> needs { sys.SysC } {
-    if half_addr == 0u64 {
+    if !legacy_ring_valid_addr(half_addr, wire.PACKET_HALF_BYTES) {
         return .None
     }
     let data_bytes: u64 = wire.PACKET_RING_DATA_BYTES
-    let r0: u64 = raw_read_u64(half_addr + wire.RING_READ_OFF)
-    let w: u64 = raw_read_u64(half_addr + wire.RING_WRITE_OFF)
-    if r0 >= data_bytes || w >= data_bytes || r0 == w {
+    let r0: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_READ_OFF)
+    let w: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_WRITE_OFF)
+    if w < r0 || (r0 & 7u64) != 0u64 || (w & 7u64) != 0u64 {
+        return .None
+    }
+    let total: u64 = w - r0
+    if total == 0u64 || total > data_bytes {
         return .None
     }
     let data_base: u64 = half_addr + wire.RING_DATA_OFF
     let hdr: [u8; 16] = [0u8; 16]
-    let start_r: u64 = r0
-    let wguard: u32 = 0u32
-    while start_r != w && wguard < 4u32 {
-        wguard += 1u32
-        if start_r + wire.PACKET_HEADER_BYTES > data_bytes {
-            if start_r < w {
-                return .None
-            }
-            start_r = 0u64
-            continue
-        }
-        sys.SysC.msys_mem_copy(data_base + start_r, mut hdr)
-        let plen_u32: u32 = wire.get_u32_le(hdr, 12u64)
-        if plen_u32 == wire.PACKET_WRAP_LEN {
-            if start_r < w {
-                return .None
-            }
-            start_r = 0u64
-            continue
-        }
-        break
-    }
-    if start_r == w {
-        return .None
-    }
-    let cur: u64 = start_r
-    let wrapped: bool = false
+    let cur: u64 = r0
     let guard: u32 = 0u32
-    while cur != w && guard < 8192u32 {
+    while cur < w && guard < 8192u32 {
         guard += 1u32
-        if cur + wire.PACKET_HEADER_BYTES > data_bytes {
-            if cur < w || wrapped {
-                return .None
-            }
-            wrapped = true
-            cur = 0u64
-            continue
+        let avail: u64 = w - cur
+        if avail < wire.PACKET_HEADER_BYTES {
+            return .None
         }
-        sys.SysC.msys_mem_copy(data_base + cur, mut hdr)
+        let _hp: u64 = legacy_ring_read_bytes(data_base, data_bytes, cur % data_bytes, mut hdr)
         let ch: u64 = wire.get_u64_le(hdr, 0u64)
         let sender: u32 = wire.get_u32_le(hdr, 8u64)
         let plen_u32: u32 = wire.get_u32_le(hdr, 12u64)
-        if plen_u32 == wire.PACKET_WRAP_LEN {
-            if cur < w || wrapped {
-                return .None
-            }
-            wrapped = true
-            cur = 0u64
-            continue
-        }
         let plen: u64 = plen_u32.to_u64()
-        if plen > wire.PACKET_MAX_PAYLOAD_BYTES || cur + wire.PACKET_HEADER_BYTES + plen > data_bytes {
+        if plen > wire.PACKET_MAX_PAYLOAD_BYTES {
             return .None
         }
         let step: u64 = wire.PACKET_HEADER_BYTES + ((plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
-        if cur < w {
-            if cur + step > w {
-                return .None
-            }
-        } else if cur + step > data_bytes {
+        if step > avail {
             return .None
         }
         if want_any || ch == want_channel {
             return .Some(PacketScanHit {
-                start_r: start_r,
-                match_off: cur,
+                start_r: r0,
+                match_cur: cur,
                 step: step,
                 channel: ch,
                 sender: sender,
                 plen: plen_u32,
-                wrapped: wrapped,
             })
         }
         if !scan_all {
             return .None
         }
-        let next_cur: u64 = cur + step
-        if next_cur >= data_bytes {
-            if cur < w || wrapped {
-                return .None
-            }
-            wrapped = true
-            cur = 0u64
-        } else {
-            cur = next_cur
-        }
+        cur += step
     }
     .None
+}
+
+priv fn raw_packet_copy_hit(half_addr: u64, hit: PacketScanHit, mut out: [u8]) needs { sys.SysC } {
+    let plen: u64 = hit.plen.to_u64()
+    let copy_n: u64 = if plen < out.len() { plen } else { out.len() }
+    if copy_n > 0u64 {
+        let data_bytes: u64 = wire.PACKET_RING_DATA_BYTES
+        let data_base: u64 = half_addr + wire.RING_DATA_OFF
+        let payload_pos: u64 = (hit.match_cur + wire.PACKET_HEADER_BYTES) % data_bytes
+        let _ep: u64 = legacy_ring_read_bytes(data_base, data_bytes, payload_pos, mut out[0u64..copy_n])
+    }
+}
+
+/// Peeks the head packet of a `PacketArena` half-ring and pops it only when its
+/// `channel_hash` equals `want_channel` (leaving unrelated channels untouched).
+///
+/// Uses monotonic 8-byte-aligned `u64` byte offsets with seamless circular byte wrap matching
+/// `wire.packet_pop_into` and `HostCoreRuntime`, with acquire/release atomic cursor accesses.
+///
+/// Head-of-line: checks only the head packet and never scans past unrelated channels. If the
+/// head packet belongs to a different channel, returns `.None` without advancing `RING_READ_OFF`,
+/// so later queued packets for `want_channel` stay blocked until the head packet is drained.
+pub fn raw_packet_pop_channel(
+    half_addr: u64,
+    want_channel: u64,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, false) else {
+        return .None
+    }
+    raw_packet_copy_hit(half_addr, hit, mut out)
+    sys.SysC.msys_atomic_store_u64_rel(half_addr + wire.RING_READ_OFF, hit.start_r + hit.step)
+    .Some((hit.sender, hit.plen))
 }
 
 /// Non-destructively inspects the head packet of a `PacketArena` half-ring without advancing
@@ -2665,12 +2620,7 @@ pub fn raw_packet_peek_head(
     let .Some(hit) = raw_packet_scan_find(half_addr, true, 0u64, false) else {
         return .None
     }
-    let plen: u64 = hit.plen.to_u64()
-    let copy_n: u64 = if plen < out.len() { plen } else { out.len() }
-    if copy_n > 0u64 {
-        let src: u64 = half_addr + wire.RING_DATA_OFF + hit.match_off + wire.PACKET_HEADER_BYTES
-        sys.SysC.msys_mem_copy(src, mut out[0u64..copy_n])
-    }
+    raw_packet_copy_hit(half_addr, hit, mut out)
     .Some((hit.channel, hit.sender, hit.plen))
 }
 
@@ -2685,12 +2635,7 @@ pub fn raw_packet_peek_channel(
     let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, false) else {
         return .None
     }
-    let plen: u64 = hit.plen.to_u64()
-    let copy_n: u64 = if plen < out.len() { plen } else { out.len() }
-    if copy_n > 0u64 {
-        let src: u64 = half_addr + wire.RING_DATA_OFF + hit.match_off + wire.PACKET_HEADER_BYTES
-        sys.SysC.msys_mem_copy(src, mut out[0u64..copy_n])
-    }
+    raw_packet_copy_hit(half_addr, hit, mut out)
     .Some((hit.sender, hit.plen))
 }
 
@@ -2705,23 +2650,17 @@ pub fn raw_packet_peek_channel_scan(
     let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, true) else {
         return .None
     }
-    let plen: u64 = hit.plen.to_u64()
-    let copy_n: u64 = if plen < out.len() { plen } else { out.len() }
-    if copy_n > 0u64 {
-        let src: u64 = half_addr + wire.RING_DATA_OFF + hit.match_off + wire.PACKET_HEADER_BYTES
-        sys.SysC.msys_mem_copy(src, mut out[0u64..copy_n])
-    }
+    raw_packet_copy_hit(half_addr, hit, mut out)
     .Some((hit.sender, hit.plen))
 }
 
 /// Pops the first packet matching `want_channel` from a `PacketArena` half-ring, scanning past
 /// unrelated head-of-line channels while preserving exact FIFO order of every remaining packet.
 ///
-/// When the match is at the head (including after a leading wrap sentinel), behaves identically
-/// to `raw_packet_pop_channel` with zero compaction. When the match lies later in the same
-/// contiguous segment, shifts the preceding packets right and updates only `RING_READ_OFF`.
-/// When the match lies past a wrap boundary, shifts trailing wrapped packets left and updates
-/// `RING_WRITE_OFF` (assumes serialized dispatch with no concurrent producer write).
+/// When the match is at the head, behaves identically to `raw_packet_pop_channel` with zero
+/// compaction. Otherwise shifts the preceding prefix `[start_r, match_cur)` forward by `step`
+/// bytes across the circular buffer and advances only `RING_READ_OFF` with release ordering,
+/// leaving `RING_WRITE_OFF` strictly monotonic and producer-owned.
 pub fn raw_packet_pop_channel_targeted(
     half_addr: u64,
     want_channel: u64,
@@ -2732,36 +2671,15 @@ pub fn raw_packet_pop_channel_targeted(
     }
     let data_bytes: u64 = wire.PACKET_RING_DATA_BYTES
     let data_base: u64 = half_addr + wire.RING_DATA_OFF
-    let plen: u64 = hit.plen.to_u64()
-    let copy_n: u64 = if plen < out.len() { plen } else { out.len() }
-    if copy_n > 0u64 {
-        sys.SysC.msys_mem_copy(data_base + hit.match_off + wire.PACKET_HEADER_BYTES, mut out[0u64..copy_n])
-    }
-    if hit.match_off == hit.start_r {
-        let next_r: u64 = if hit.match_off + hit.step >= data_bytes { 0u64 } else { hit.match_off + hit.step }
-        raw_write_u64(half_addr + wire.RING_READ_OFF, next_r)
-    } else if !hit.wrapped {
-        let prefix_len: u64 = hit.match_off - hit.start_r
+    raw_packet_copy_hit(half_addr, hit, mut out)
+    let new_r: u64 = hit.start_r + hit.step
+    if hit.match_cur > hit.start_r {
+        let prefix_len: u64 = hit.match_cur - hit.start_r
         let tmp: Vec<u8> = Vec.filled<u8>(prefix_len, 0u8)
-        sys.SysC.msys_mem_copy(data_base + hit.start_r, mut tmp.view_of_mut())
-        let new_r: u64 = hit.start_r + hit.step
-        sys.SysC.msys_mem_write(data_base + new_r, tmp.view_of())
-        let pub_r: u64 = if new_r >= data_bytes { 0u64 } else { new_r }
-        raw_write_u64(half_addr + wire.RING_READ_OFF, pub_r)
-    } else {
-        let w: u64 = raw_read_u64(half_addr + wire.RING_WRITE_OFF)
-        let match_end: u64 = hit.match_off + hit.step
-        if w < match_end || w >= data_bytes {
-            return .None
-        }
-        let tail_len: u64 = w - match_end
-        if tail_len > 0u64 {
-            let tmp: Vec<u8> = Vec.filled<u8>(tail_len, 0u8)
-            sys.SysC.msys_mem_copy(data_base + match_end, mut tmp.view_of_mut())
-            sys.SysC.msys_mem_write(data_base + hit.match_off, tmp.view_of())
-        }
-        raw_write_u64(half_addr + wire.RING_WRITE_OFF, hit.match_off + tail_len)
+        let _rp: u64 = legacy_ring_read_bytes(data_base, data_bytes, hit.start_r % data_bytes, mut tmp.view_of_mut())
+        let _wp: u64 = legacy_ring_write_bytes(data_base, data_bytes, new_r % data_bytes, tmp.view_of())
     }
+    sys.SysC.msys_atomic_store_u64_rel(half_addr + wire.RING_READ_OFF, new_r)
     .Some((hit.sender, hit.plen))
 }
 
