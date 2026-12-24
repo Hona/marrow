@@ -587,6 +587,10 @@ public final class BenchProbeAgent {
         public static final Consumer<Object> ON_PRESENT = Hook::onRenderpearl;
         public static final Consumer<Object> ON_BLIT = Hook::onRenderpearlBlit;
         private static final Runnable SERVER_SYNC_TASK = Hook::runServerSync;
+        // Keeps Hook's CONSTANT_String literals interned so HotSpot's one-time
+        // ConstantPool::resolve_string_constants on first C2 (tier 4) submission
+        // allocates zero bytes on the render thread during sampling.
+        private static String[] pinnedStrings;
 
         public static volatile int state;
         public static long[] samples = new long[300];
@@ -684,7 +688,58 @@ public final class BenchProbeAgent {
             verifyPngSha256 = glVendor = glRenderer = glVersion = null;
             renderThread = null;
             clearMcHandles();
+            preInternHookStrings();
             startNs = splashNs = prevNs = System.nanoTime();
+        }
+        /**
+         * Pre-interns all CONSTANT_String entries in BenchProbeAgent$Hook once per JVM.
+         * HotSpot calls ConstantPool::resolve_string_constants on the calling Java thread
+         * when the first method of a class is enqueued for C2 (tier 4) compilation;
+         * pinning them during init() prevents that one-time ~27 KB allocation mid-sampling.
+         */
+        private static void preInternHookStrings() {
+            if (pinnedStrings != null) return;
+            pinnedStrings = new String[0];
+            InputStream raw = Hook.class.getResourceAsStream("BenchProbeAgent$Hook.class");
+            if (raw == null) {
+                raw = ClassLoader.getSystemResourceAsStream("com/marrow/probe/BenchProbeAgent$Hook.class");
+            }
+            if (raw == null) return;
+            try (DataInputStream in = new DataInputStream(new BufferedInputStream(raw, 8192))) {
+                if (in.readInt() != 0xCAFEBABE) return;
+                in.readUnsignedShort(); // minor
+                in.readUnsignedShort(); // major
+                int cpCount = in.readUnsignedShort();
+                String[] utf8 = new String[cpCount];
+                int[] strIdx = new int[cpCount];
+                int strN = 0;
+                for (int i = 1; i < cpCount; i++) {
+                    int tag = in.readUnsignedByte();
+                    if (tag == 1) {
+                        utf8[i] = in.readUTF();
+                    } else if (tag == 8) {
+                        strIdx[strN++] = in.readUnsignedShort();
+                    } else if (tag == 5 || tag == 6) {
+                        in.readLong(); i++;
+                    } else if (tag == 3 || tag == 4 || (tag >= 9 && tag <= 12) || tag == 17 || tag == 18) {
+                        in.readInt();
+                    } else if (tag == 7 || tag == 16 || tag == 19 || tag == 20) {
+                        in.readUnsignedShort();
+                    } else if (tag == 15) {
+                        in.readUnsignedByte(); in.readUnsignedShort();
+                    } else {
+                        return;
+                    }
+                }
+                String[] pinned = new String[strN];
+                for (int i = 0; i < strN; i++) {
+                    int idx = strIdx[i];
+                    if (idx > 0 && idx < cpCount && utf8[idx] != null) {
+                        pinned[i] = utf8[idx].intern();
+                    }
+                }
+                pinnedStrings = pinned;
+            } catch (Throwable ignored) {}
         }
         private static void clearMcHandles() {
             mInst = mSetRenderHand = mHasRenderedAll = mGuiScreen = mGuiOverlay = null;

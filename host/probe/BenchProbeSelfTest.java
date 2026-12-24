@@ -191,6 +191,16 @@ public final class BenchProbeSelfTest {
         long a2 = tmb.getThreadAllocatedBytes(tid);
         check(a2 - b2 == 0L, "ON_BLIT/ON_PRESENT/onSdl allocated bytes: " + (a2 - b2));
         check(BenchProbeAgent.Hook.count == 17000, "Renderpearl count matches 17000, got " + BenchProbeAgent.Hook.count);
+
+        // Verify Hook.init() pre-interned Hook's CONSTANT_String pool to avoid C2 resolve_string_constants allocs.
+        try {
+            var fPinned = BenchProbeAgent.Hook.class.getDeclaredField("pinnedStrings");
+            fPinned.setAccessible(true);
+            String[] pinned = (String[]) fPinned.get(null);
+            check(pinned != null && pinned.length > 100, "Hook.pinnedStrings populated: " + (pinned == null ? "null" : pinned.length));
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
     }
 
     private static void testWarmupCountAndJsonFormat(Path tmp) throws Exception {
@@ -3028,7 +3038,14 @@ public final class BenchProbeSelfTest {
                             int presents = (Integer) surfCls.getField("presents").get(surf);
                             int blits = (Integer) surfCls.getField("blits").get(surf);
                             if (presents != 6 || blits != 6) throw new AssertionError("counts=" + presents + "/" + blits);
-                            System.out.println("ISO_RP_OK");
+                            Class<?> bootHook = Class.forName("com.marrow.probe.BenchProbeAgent$Hook", false, null);
+                            Field fPin = bootHook.getDeclaredField("pinnedStrings");
+                            fPin.setAccessible(true);
+                            String[] pin = (String[]) fPin.get(null);
+                            if (pin == null || pin.length <= 100) {
+                                throw new AssertionError("bootstrap Hook.pinnedStrings missing: " + (pin == null ? "null" : pin.length));
+                            }
+                            System.out.println("ISO_RP_OK pinned=" + pin.length);
                         }
                     }
                     """
