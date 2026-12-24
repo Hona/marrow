@@ -7756,6 +7756,239 @@ test "a pack or loose mod that does not start at boot says why in the log" {
     }
 }
 
+priv fn test_build_mmet_bytes(marrow_ver: [u8]) -> Vec<u8> {
+    let m: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wire.MMET_HEADER_BYTES + marrow_ver.len())
+    m.push_u32_le(wire.FOURCC_MMET)
+    m.push_u32_le(wire.MMET_FORMAT_VERSION)
+    m.push_u32_le(wire.MC_26_4_1)
+    m.push_u32_le(abi_vtable.ABI_VTABLE_VERSION)
+    m.push_u32_le(marrow.SDK_VERSION)
+    m.push_u32_le(wire.NET_ABI_VERSION)
+    m.push_u64_le(0x1122_3344_5566_7788u64)
+    m.push_u64_le(0u64)
+    m.push_u32_le(5141u32)
+    m.push_u32_le(marrow_ver.len().to_u32())
+    m.push_bytes(marrow_ver)
+    m.into_vec()
+}
+
+priv fn test_build_bmod_clot_with_mmet(mod_id: str, marrow_ver: str) -> Vec<u8> {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _idx: u32 = pack.ClotBuilder.add_mod(mut cb, mod_id, "0.0.1", 2u8, manifest.CAP_HUD, wire.HOOK_INIT)
+    let payload: [u8] = "fake-newer-sdk-bmod"
+    let ver_b: [u8] = marrow_ver
+    let mmet: Vec<u8> = test_build_mmet_bytes(ver_b)
+    let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+    bt.push_u32_le(2u32)
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(0u32)
+    let bmod_off: u32 = 48u32
+    let mmet_off: u32 = bmod_off + payload.len().to_u32()
+    bt.push_u32_le(FOURCC_BMOD)
+    bt.push_u32_le(bmod_off)
+    bt.push_u32_le(payload.len().to_u32())
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(wire.FOURCC_MMET)
+    bt.push_u32_le(mmet_off)
+    bt.push_u32_le(mmet.len().to_u32())
+    bt.push_u32_le(0u32)
+    bt.push_bytes(payload)
+    bt.push_bytes(mmet.view_of())
+    pack.ClotBuilder.set_bin_tables(mut cb, bt.view_of())
+    pack.ClotBuilder.finish(move cb)
+}
+
+priv fn test_pop_diag_record(dg: u64) -> Option<(u8, u16, str, str)> needs { sys.SysC } {
+    let dbuf: [u8; 1024] = [0u8; 1024]
+    let dn: i64 = dual_ring_pop(dg, mut dbuf)
+    if dn < 8i64 {
+        return .None
+    }
+    let sev: u8 = dbuf[0u64]
+    let slot_u: u16 = wire.get_u16_le(dbuf, 2u64)
+    let clen: u64 = wire.get_u16_le(dbuf, 4u64).to_u64()
+    let mlen: u64 = wire.get_u16_le(dbuf, 6u64).to_u64()
+    if 8u64 + clen + mlen != dn.to_u64() {
+        return .None
+    }
+    let code: str = bytes_to_str(dbuf[8u64..8u64 + clen])
+    let msg: str = bytes_to_str(dbuf[8u64 + clen..8u64 + clen + mlen])
+    .Some((sev, slot_u, move code, move msg))
+}
+
+test "issue 254: decode_mmet_marrow_version and load failure formatting edge cases" {
+    let good: Vec<u8> = test_build_mmet_bytes("0.3.6")
+    assert decode_mmet_marrow_version(good.view_of(), good.len()) == "0.3.6"
+    // Truncated total_len and short buffer
+    assert decode_mmet_marrow_version(good.view_of(), 47u64) == ""
+    assert decode_mmet_marrow_version(good.view_of(), good.len() - 1u64) == ""
+    assert decode_mmet_marrow_version(good.view_of()[0u64..48u64], good.len()) == ""
+    // Bad magic and bad format version
+    let bad_magic: Vec<u8> = test_build_mmet_bytes("0.3.6")
+    bad_magic[0u64] = 0u8
+    assert decode_mmet_marrow_version(bad_magic.view_of(), bad_magic.len()) == ""
+    let bad_fmt: Vec<u8> = test_build_mmet_bytes("0.3.6")
+    bad_fmt[4u64] = 2u8
+    assert decode_mmet_marrow_version(bad_fmt.view_of(), bad_fmt.len()) == ""
+    // Empty and overlong (> 64 bytes) version
+    let empty_v: Vec<u8> = test_build_mmet_bytes("")
+    assert decode_mmet_marrow_version(empty_v.view_of(), empty_v.len()) == ""
+    let long_raw: [u8; 65] = ['1'; 65]
+    let long_v: Vec<u8> = test_build_mmet_bytes(long_raw)
+    assert decode_mmet_marrow_version(long_v.view_of(), long_v.len()) == ""
+    // Invalid UTF-8 and control characters (newline, DEL)
+    let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+    let utf8_v: Vec<u8> = test_build_mmet_bytes(bad_utf8)
+    assert decode_mmet_marrow_version(utf8_v.view_of(), utf8_v.len()) == ""
+    let nl_v: Vec<u8> = test_build_mmet_bytes("0.3.6\nspoof")
+    assert decode_mmet_marrow_version(nl_v.view_of(), nl_v.len()) == ""
+    let del_raw: [u8; 3] = ['0', 127u8, '1']
+    let del_v: Vec<u8> = test_build_mmet_bytes(del_raw)
+    assert decode_mmet_marrow_version(del_v.view_of(), del_v.len()) == ""
+
+    let req: str = "bmod SDK schema requires Gpu op count 25, host provides 24"
+    assert load_failure_diag_code(req) == "MOD_SDK_MISMATCH"
+    assert load_failure_diag_code("bmod SDK schema hash mismatch: got 1, expected 2") == "MOD_SDK_MISMATCH"
+    assert load_failure_diag_code("bmod ABI version mismatch: got 3") == "MOD_LOAD_FAILED"
+    assert load_failure_diag_code("bmod header rejected: CapsDenied") == "MOD_LOAD_FAILED"
+
+    let m_diff: str = format_load_failure_msg("lightprobe", req, "0.3.99")
+    assert m_diff.contains("lightprobe did not start: ${req}")
+    assert m_diff.contains("built with Marrow 0.3.99")
+    assert m_diff.contains("Update Marrow to 0.3.99 or newer")
+    assert m_diff.contains("rebuild the mod for Marrow ${wire.MARROW_VERSION}")
+
+    let m_same: str = format_load_failure_msg("lightprobe", req, wire.MARROW_VERSION)
+    assert m_same.contains("built from a newer SDK")
+    assert m_same.contains("Update to a newer Marrow build")
+
+    let m_none: str = format_load_failure_msg("lightprobe.bmod.dll", req, "")
+    assert m_none.contains("Update to a newer Marrow version")
+
+    let m_abi: str = format_load_failure_msg("oldmod", "bmod ABI version mismatch: got 3", "0.3.3")
+    assert m_abi.contains("expected ABI v${abi_vtable.ABI_VTABLE_VERSION}")
+    assert m_abi.contains("switch to Marrow 0.3.3")
+
+    let m_dot: str = format_load_failure_msg("swap", "fuse it again.", "")
+    assert m_dot == "swap did not start: fuse it again."
+    assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+}
+
+test "issue 254: load and reload failures emit MOD_SDK_MISMATCH and MOD_LOAD_FAILED to native diag ring without agent" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        {
+            let dir: str = test_temp_subdir("issue-254-diag")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(path_join(dir, BMOD_MODS_LEAF))?
+
+            let pack1_path: str = path_join(dir, "lightprobe.clot")
+            std.sys.Fs.write_atomic(pack1_path, test_build_bmod_clot_with_mmet("lightprobe", "0.3.99").view_of())?
+            let pack2_path: str = path_join(dir, "mainprobe.clot")
+            std.sys.Fs.write_atomic(pack2_path, test_build_bmod_clot_with_mmet("mainprobe", wire.MARROW_VERSION).view_of())?
+            let pack3_path: str = path_join(dir, "hashprobe.clot")
+            std.sys.Fs.write_atomic(pack3_path, test_build_bmod_clot_with_mmet("hashprobe", "0.3.98").view_of())?
+
+            let loose: str = "broken${loader_host_bmod_ext()}"
+            let garbage: str = "not a library"
+            std.sys.Fs.write_atomic(path_join(path_join(dir, BMOD_MODS_LEAF), loose), garbage)?
+
+            let dg: u64 = test_glue_alloc_dual_ring(8192u64)
+            defer RtC.mrt_free(dg)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            // HOST_FLAG_AGENT intentionally omitted (-Dmarrow.agent=false).
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+
+            rt_shutdown()
+            ensure_slots()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert test_set_cfg(0u64, "clot_path", pack1_path) == 0i32
+            defer rt_shutdown()
+
+            // Boot: lightprobe needs newer Ui op count (999); loose mod fails dlopen.
+            provide { MockSdkPrefixDyn(2u32) } {
+                assert rt_init_with_loader_dyn(f_addr, 0u64) == 0i32
+            }
+
+            let .Some((s1, slot1, c1, m1)) = test_pop_diag_record(dg) else { assert false; return }
+            assert s1 == DIAG_SEV_ERROR
+            assert slot1.to_u32() < MAX_MOD_SLOTS
+            assert c1 == "MOD_SDK_MISMATCH"
+            assert m1.contains("lightprobe did not start: bmod SDK schema requires Ui op count 999")
+            assert m1.contains("built with Marrow 0.3.99")
+            assert m1.contains("Update Marrow to 0.3.99 or newer")
+            assert m1.contains("rebuild the mod for Marrow ${wire.MARROW_VERSION}")
+
+            let .Some((s2, slot2, c2, m2)) = test_pop_diag_record(dg) else { assert false; return }
+            assert s2 == DIAG_SEV_ERROR
+            assert slot2 == 0xFFFFu16
+            assert c2 == "MOD_LOAD_FAILED"
+            assert m2.contains("${loose} did not start: load_bmod_file: msys_dyn_load_slot failed")
+            assert test_pop_diag_record(dg) is .None
+
+            // Both failures are also retained in the agent log buffer for `marrow drive logs`.
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let core: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            let saw_lp: bool = false
+            let saw_loose: bool = false
+            for e in core.agent.logs {
+                if e.mod_id == "lightprobe" && e.msg.contains("Ui op count 999") && e.msg.contains("0.3.99") {
+                    saw_lp = true
+                }
+                if e.msg.contains(loose) && e.msg.contains("msys_dyn_load_slot failed") {
+                    saw_loose = true
+                }
+            }
+            assert saw_lp && saw_loose
+
+            // Post-init mount: same MMET version as host, newer SDK op count.
+            let p2_b: [u8] = pack2_path
+            assert mount_clot_inner(mut core, 1u32, p2_b) > 0i64
+            provide { MockSdkPrefixDyn(2u32) } {
+                try_load_clot_bmod_post_init_with_dyn(mut core, 1u32)
+            }
+            let .Some((s3, _slot3, c3, m3)) = test_pop_diag_record(dg) else {
+                rt_slot_put<RuntimeCore>(ch, move core)
+                assert false
+                return
+            }
+            assert s3 == DIAG_SEV_ERROR && c3 == "MOD_SDK_MISMATCH"
+            assert m3.contains("mainprobe did not start:") && m3.contains("built from a newer SDK")
+            assert m3.contains("Update to a newer Marrow build")
+
+            // Post-init mount: incompatible SDK_SCHEMA_HASH (valid op counts, mutated hash).
+            let p3_b: [u8] = pack3_path
+            assert mount_clot_inner(mut core, 2u32, p3_b) > 0i64
+            provide { MockSdkPrefixDyn(4u32) } {
+                try_load_clot_bmod_post_init_with_dyn(mut core, 2u32)
+            }
+            let .Some((s4, _slot4, c4, m4)) = test_pop_diag_record(dg) else {
+                rt_slot_put<RuntimeCore>(ch, move core)
+                assert false
+                return
+            }
+            assert s4 == DIAG_SEV_ERROR && c4 == "MOD_SDK_MISMATCH"
+            assert m4.contains("hashprobe did not start: bmod SDK schema hash mismatch")
+            assert m4.contains("0.3.98")
+
+            // Hot reload failure on the quarantined slot also emits MOD_SDK_MISMATCH to the diag ring.
+            provide { MockSdkPrefixDyn(2u32) } {
+                assert reload_slot_with_dyn(mut core, slot1.to_u32(), "newer.bmod") is .Err
+            }
+            rt_slot_put<RuntimeCore>(ch, move core)
+            let .Some((s5, slot5, c5, m5)) = test_pop_diag_record(dg) else { assert false; return }
+            assert s5 == DIAG_SEV_ERROR
+            assert slot5 == slot1
+            assert c5 == "MOD_SDK_MISMATCH"
+            assert m5.contains("reload failed:") && m5.contains("Ui op count 999")
+            assert test_pop_diag_record(dg) is .None
+        }
+    }
+}
+
 test "w9_int1_synth_mouse_emission_and_panel_gate" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         {

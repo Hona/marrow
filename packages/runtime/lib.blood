@@ -1362,6 +1362,14 @@ priv fn sync_bridge_for_bmod_init(core: RuntimeCore) needs { sys.SysC, RtC } {
     b_sl6[0u64].clot_addrs = core.clot_addrs
     b_sl6[0u64].clot_lens = core.clot_lens
     b_sl6[0u64].clot_gens = core.clot_gens
+    let diag_addr: u64 = if core.diag_ring_addr != 0u64 {
+        core.diag_ring_addr
+    } else {
+        ring_routes_from_frame(core.frame.bytes).diag
+    }
+    if diag_addr != 0u64 {
+        b_sl6[0u64].diag_ring_addr = diag_addr
+    }
     sync_bridge_content_pack(mut b_sl6[0u64])
 }
 
@@ -1464,6 +1472,7 @@ priv fn rt_load_clot_bmod_slot_with_dyn(
     let next_slot: u32 = find_free_clot_bmod_base_slot(core, clot_slot)
     let (pre_label, is_fused): (str, bool) = compute_clot_dispatch_label(core, clot_slot, next_slot)
     set_active_mod_id(pre_label)
+    let prev_err: str = std.mem.replace<str>(mut core.loader.last_error, "")
     let loaded_slot: i32 = extract_and_load_clot_bmod_with_dyn(
         mut core.loader,
         clot_slot,
@@ -1475,8 +1484,26 @@ priv fn rt_load_clot_bmod_slot_with_dyn(
     )
     if loaded_slot >= 0i32 {
         clear_failed_mod_id(mut core.loader, pre_label)
-    } else if loaded_slot != LOADER_ERR_NOT_FOUND {
-        log_load_failure(mut core.loader, pre_label)
+    } else if loaded_slot != LOADER_ERR_NOT_FOUND || core.loader.last_error.len() > 0u64 {
+        let pack_ver: str = if clot_slot < MAX_MMAP_SLOTS {
+            let ci: u64 = clot_slot.to_u64()
+            read_clot_mmet_marrow_version(clot_slot, core.clot_addrs[ci], core.clot_lens[ci], core.clot_gens[ci])
+        } else {
+            ""
+        }
+        let mod_slot: i16 = if loaded_slot < LOADER_ERR_DLOPEN && next_slot < MAX_MOD_SLOTS {
+            next_slot.to_i16()
+        } else {
+            DIAG_NO_MOD_SLOT
+        }
+        let diag_addr: u64 = if core.diag_ring_addr != 0u64 {
+            core.diag_ring_addr
+        } else {
+            ring_routes_from_frame(core.frame.bytes).diag
+        }
+        log_load_failure(mut core.loader, pre_label, mod_slot, pack_ver, diag_addr)
+    } else {
+        core.loader.last_error = move prev_err
     }
     // A pack whose module was rejected or failed to start still owns its quarantined slot, so the
     // mod can be found and reloaded there.
@@ -1497,9 +1524,10 @@ priv fn try_load_clot_bmod_post_init_with_dyn(
     sync_bridge_for_bmod_init(core)
     let _loaded_cfg: u32 = rt_load_all_mod_configs(core.game_dir)
     let cache_dir: str = path_join(core.game_dir, BMOD_CACHE_LEAF)
+    let prev_failed: u64 = core.loader.failed_mod_ids.len()
     let loaded_slot: i32 = rt_load_clot_bmod_slot_with_dyn(mut core, slot, cache_dir, core.frame_addr)
     set_active_mod_id("runtime")
-    if loaded_slot != LOADER_ERR_NOT_FOUND {
+    if loaded_slot != LOADER_ERR_NOT_FOUND || core.loader.failed_mod_ids.len() != prev_failed {
         let bh: u64 = bridge_handle()
         if bh != 0u64 {
             let b_bx8: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -3740,6 +3768,11 @@ priv fn reload_slot_with_dyn(
         .Err { error } => {
             core.last_error = error.msg.clone()
             let msg: str = "${slot_after_failed_reload(core.loader, root)}${error.msg}"
+            let code: str = load_failure_diag_code(error.msg)
+            let hint: str = format_load_failure_hint(error.msg, "")
+            let label: str = if mod_id.len() > 0u64 { mod_id.clone() } else { "slot_${slot}" }
+            let slot_i16: i16 = if root < MAX_MOD_SLOTS { root.to_i16() } else { DIAG_NO_MOD_SLOT }
+            let _d: bool = rt_emit_diag(core, DIAG_SEV_ERROR, slot_i16, code, "${label} reload failed: ${msg}${hint}")
             agent.record_log(mut core.agent, 2u8, mod_id, "reload failed, ${msg}", "")
             .Err(BmodLoadError { code: error.code, msg: move msg })
         },
@@ -7330,6 +7363,10 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         ms += 1u32
     }
 
+    let init_routes: RingRoutes = ring_routes_from_frame(core_sl56[0u64].frame.bytes)
+    if init_routes.diag != 0u64 {
+        core_sl56[0u64].diag_ring_addr = init_routes.diag
+    }
     sync_bridge_for_bmod_init(core_sl56[0u64])
 
     if core_sl56[0u64].game_dir.len() > 0u64 {

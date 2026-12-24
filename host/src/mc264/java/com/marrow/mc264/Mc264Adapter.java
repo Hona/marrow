@@ -3726,6 +3726,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             mc.stop();
             return;
         }
+        if (ad.runtime.hasPendingLoadFailureNotices()) {
+            ClientNotices.flushLoadFailures(mc, ad.runtime);
+        }
         ad.applyModInput(mc);
         ad.drainMenuActions(mc);
         ad.audio.drainAfterTick(mc);
@@ -3751,6 +3754,33 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 frame.putFloat(HostAbi.HF_OUT_MOVE_FLY_SPEED, 0.0f);
                 frame.putFloat(HostAbi.HF_OUT_MOVE_WALK_MULT, 0.0f);
                 frame.putFloat(HostAbi.HF_OUT_MOVE_STEP_H, 0.0f);
+            }
+        }
+    }
+
+    /**
+     * Client-only helper that prints queued mod/pack load failures once into local chat after
+     * the player enters a world. Kept in a nested class with exact-type signatures and no
+     * client-class widening so dedicated-server class verification never loads client GUI classes.
+     */
+    private static final class ClientNotices {
+        private ClientNotices() {}
+
+        static void flushLoadFailures(Minecraft mc, HostCoreRuntime runtime) {
+            if (mc == null || mc.level == null || mc.player == null || mc.gui == null
+                || mc.gui.hud == null || mc.gui.overlay() != null || !mc.isGameLoadFinished()) {
+                return;
+            }
+            net.minecraft.client.gui.components.ChatComponent chat = mc.gui.hud.getChat();
+            if (chat == null) {
+                return;
+            }
+            List<String> notices = runtime.drainPendingLoadFailureNotices();
+            for (int i = 0; i < notices.size(); i++) {
+                Component line = Component.literal("[Marrow] ")
+                    .withStyle(net.minecraft.ChatFormatting.RED)
+                    .append(Component.literal(notices.get(i)).withStyle(net.minecraft.ChatFormatting.YELLOW));
+                chat.addClientSystemMessage(line);
             }
         }
     }

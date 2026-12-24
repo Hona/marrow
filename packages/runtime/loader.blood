@@ -2349,20 +2349,149 @@ priv fn clear_failed_mod_id(mut ldr: BmodLoader, mod_name: str) {
     }
 }
 
-priv fn log_load_failure(mut ldr: BmodLoader, mod_name: str) needs { RtC } {
-    record_failed_mod_id(mut ldr, mod_name)
-    let bh: u64 = bridge_handle()
-    if bh == 0u64 {
-        return
+priv const MMET_MAX_VER_BYTES: u64 = 64u64
+
+priv fn decode_mmet_marrow_version(buf: [u8], total_len: u64) -> str {
+    if total_len < wire.MMET_HEADER_BYTES || buf.len() < wire.MMET_HEADER_BYTES {
+        return ""
     }
-    let b_bx14: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
-    defer rt_box_put<HostBridge>(bh, move b_bx14)
-    let b_sl14: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx14)
-    b_sl14[0u64].pending_logs.push(PendingLog {
-        level: 2u8,
-        mod_id: mod_name.clone(),
-        msg: "${mod_name} did not start: ${ldr.last_error}",
-    })
+    if std.bytes.load_u32_le(buf, 0u64) != wire.FOURCC_MMET
+        || std.bytes.load_u32_le(buf, 4u64) != wire.MMET_FORMAT_VERSION
+    {
+        return ""
+    }
+    let ver_len: u64 = std.bytes.load_u32_le(buf, 44u64).to_u64()
+    if ver_len == 0u64 || ver_len > MMET_MAX_VER_BYTES {
+        return ""
+    }
+    let end: u64 = wire.MMET_HEADER_BYTES + ver_len
+    if end > total_len || end > buf.len() {
+        return ""
+    }
+    let raw: [u8] = buf[wire.MMET_HEADER_BYTES..end]
+    if !std.bytes.is_valid_utf8(raw) {
+        return ""
+    }
+    let ver: str = bytes_to_str(raw)
+    if has_ctrl_char(ver) {
+        return ""
+    }
+    ver
+}
+
+priv fn read_clot_mmet_marrow_version(
+    clot_slot: u32,
+    clot_addr: u64,
+    clot_len: u64,
+    clot_gen: u64,
+) -> str needs { sys.SysC } {
+    if clot_slot >= MAX_MMAP_SLOTS {
+        return ""
+    }
+    let buf: [u8; 112] = [0u8; 112]
+    let total_len: u64 = if clot_gen != 0u64 {
+        let rc: i64 = clot_copy_bin_subtable_slot_mmap(clot_slot, clot_gen, clot_len, wire.FOURCC_MMET, mut buf)
+        if rc < 0i64 {
+            return ""
+        }
+        rc.to_u64()
+    } else if clot_addr != 0u64 && clot_len != 0u64 {
+        let .Some((src, dlen)) = clot_locate_bin_subtable(clot_addr, clot_len, wire.FOURCC_MMET) else {
+            return ""
+        }
+        let copy_n: u64 = if dlen < buf.len() { dlen } else { buf.len() }
+        if copy_n > 0u64 {
+            sys.SysC.msys_mem_copy(src, mut buf[0u64..copy_n])
+        }
+        dlen
+    } else {
+        return ""
+    }
+    decode_mmet_marrow_version(buf, total_len)
+}
+
+priv fn load_failure_diag_code(reason: str) -> str {
+    if reason.starts_with("bmod SDK schema ") {
+        "MOD_SDK_MISMATCH"
+    } else {
+        "MOD_LOAD_FAILED"
+    }
+}
+
+priv fn format_load_failure_hint(reason: str, pack_marrow_ver: str) -> str {
+    let host_ver: str = wire.MARROW_VERSION.clone()
+    let has_ver: bool = pack_marrow_ver.len() > 0u64
+    let diff_ver: bool = has_ver && pack_marrow_ver != host_ver
+    if reason.starts_with("bmod SDK schema requires ") {
+        if diff_ver {
+            return " (built with Marrow ${pack_marrow_ver}; this host is Marrow ${host_ver}). Update Marrow to ${pack_marrow_ver} or newer, or rebuild the mod for Marrow ${host_ver}."
+        }
+        if has_ver {
+            return " (pack lists Marrow ${pack_marrow_ver}, built from a newer SDK; this host is Marrow ${host_ver}). Update to a newer Marrow build, or rebuild the mod for Marrow ${host_ver}."
+        }
+        return " (this host is Marrow ${host_ver}). Update to a newer Marrow version, or rebuild the mod for Marrow ${host_ver}."
+    }
+    if reason.starts_with("bmod SDK schema hash mismatch") {
+        if diff_ver {
+            return " (built with Marrow ${pack_marrow_ver}; this host is Marrow ${host_ver}). Update Marrow to ${pack_marrow_ver}, or rebuild the mod for Marrow ${host_ver}."
+        }
+        if has_ver {
+            return " (pack lists Marrow ${pack_marrow_ver}; this host is Marrow ${host_ver}). Update to a matching Marrow build, or rebuild the mod for Marrow ${host_ver}."
+        }
+        return " (this host is Marrow ${host_ver}). Update to a matching Marrow version, or rebuild the mod for Marrow ${host_ver}."
+    }
+    if reason.starts_with("bmod ABI version mismatch") {
+        if diff_ver {
+            return " (expected ABI v${abi_vtable.ABI_VTABLE_VERSION}, built with Marrow ${pack_marrow_ver}; this host is Marrow ${host_ver}). Rebuild the mod for Marrow ${host_ver} or switch to Marrow ${pack_marrow_ver}."
+        }
+        return " (expected ABI v${abi_vtable.ABI_VTABLE_VERSION}; this host is Marrow ${host_ver}). Rebuild the mod for Marrow ${host_ver} or switch to a matching Marrow version."
+    }
+    if reason.ends_with(".") {
+        if diff_ver {
+            return " (Built with Marrow ${pack_marrow_ver}; this host is Marrow ${host_ver}.)"
+        }
+        return ""
+    }
+    if diff_ver {
+        return " (built with Marrow ${pack_marrow_ver}; this host is Marrow ${host_ver}). Rebuild the mod for Marrow ${host_ver} or remove it."
+    }
+    ". Rebuild the mod for Marrow ${host_ver} or remove it."
+}
+
+priv fn format_load_failure_msg(mod_name: str, reason: str, pack_marrow_ver: str) -> str {
+    let why: str = if reason.len() > 0u64 { reason.clone() } else { "unknown loader error" }
+    let hint: str = format_load_failure_hint(why, pack_marrow_ver)
+    "${mod_name} did not start: ${why}${hint}"
+}
+
+priv fn log_load_failure(
+    mut ldr: BmodLoader,
+    mod_name: str,
+    mod_slot: i16,
+    pack_marrow_ver: str,
+    diag_ring_hint: u64,
+) needs { sys.SysC, RtC } {
+    record_failed_mod_id(mut ldr, mod_name)
+    let code: str = load_failure_diag_code(ldr.last_error)
+    let msg: str = format_load_failure_msg(mod_name, ldr.last_error, pack_marrow_ver)
+    let diag_addr: u64 = diag_ring_hint
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx14: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx14)
+        let b_sl14: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx14)
+        if diag_addr == 0u64 {
+            diag_addr = b_sl14[0u64].diag_ring_addr
+        }
+        b_sl14[0u64].pending_logs.push(PendingLog {
+            level: DIAG_SEV_ERROR,
+            mod_id: mod_name.clone(),
+            msg: msg.clone(),
+        })
+    }
+    if diag_addr != 0u64 {
+        let _d: bool = dual_ring_diag_push(diag_addr, DIAG_SEV_ERROR, mod_slot, code, msg)
+    }
 }
 
 /// Scans `<game_dir>/mods/*.{bmod.dll,bmod.dylib,bmod.so}` in sorted order and loads
@@ -2398,7 +2527,7 @@ pub fn scan_and_load_mods_dir(
                 clear_failed_mod_id(mut ldr, names[i])
                 loaded += 1u32
             } else {
-                log_load_failure(mut ldr, names[i])
+                log_load_failure(mut ldr, names[i], DIAG_NO_MOD_SLOT, "", 0u64)
             }
         }
         i += 1u64

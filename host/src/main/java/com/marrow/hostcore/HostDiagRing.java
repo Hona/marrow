@@ -276,6 +276,16 @@ public final class HostDiagRing {
      * @return {@code true} if a new entry was inserted, {@code false} if rate-limited.
      */
     public boolean record(Severity severity, String code, int modSlot, String message) {
+        return record(severity, code, modSlot, message, false);
+    }
+
+    /**
+     * Records a diagnostic entry with optional per-insertion stderr echoing for {@link Severity#ERROR}.
+     *
+     * <p>When {@code echoEachInserted} is {@code true}, every newly inserted (non-deduplicated)
+     * error is echoed to {@code System.err} once, instead of only the first error sharing {@code code}.
+     */
+    boolean record(Severity severity, String code, int modSlot, String message, boolean echoEachInserted) {
         Objects.requireNonNull(severity, "severity");
         String rawCode = code == null ? "" : code;
         String rawMsg = message == null ? "" : message;
@@ -335,11 +345,13 @@ public final class HostDiagRing {
                 }
                 inserted = true;
             }
-            if (severity == Severity.ERROR
-                && !echoedErrorCodes.contains(safeCode)
-                && echoedErrorCodes.size() < MAX_ECHOED_ERROR_CODES
-                && echoedErrorCodes.add(safeCode)) {
-                echoStderr = true;
+            if (severity == Severity.ERROR) {
+                boolean firstForCode = !echoedErrorCodes.contains(safeCode)
+                    && echoedErrorCodes.size() < MAX_ECHOED_ERROR_CODES
+                    && echoedErrorCodes.add(safeCode);
+                if (firstForCode || (echoEachInserted && inserted)) {
+                    echoStderr = true;
+                }
             }
         }
         if (echoStderr) {
@@ -539,7 +551,7 @@ public final class HostDiagRing {
         return md.digest();
     }
 
-    private static String toSingleLine(String s) {
+    static String toSingleLine(String s) {
         if (s.indexOf('\n') < 0 && s.indexOf('\r') < 0) {
             return s;
         }

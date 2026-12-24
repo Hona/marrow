@@ -66,6 +66,7 @@ public final class HostCoreRuntimeTest {
             testIssue200Mem1PlayerVitalsAndEffectsEncoding();
             testIssue228BlockFactsAndToolTableRegions(tmp);
             testIssue195ImmediateC2sDrain(tmp);
+            testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -345,6 +346,9 @@ public final class HostCoreRuntimeTest {
         volatile String rejectConfigKey;
         volatile int rejectConfigRc = -2;
         volatile Runnable onDispatch;
+        volatile Runnable onInit;
+        volatile Runnable onMmapClot;
+        volatile Runnable onPollControl;
 
         @Override public String backendName() { return "mock"; }
         @Override public long hostCapBit() { return HostAbi.HCAP_JNI_8; }
@@ -365,6 +369,10 @@ public final class HostCoreRuntimeTest {
             if (f != null && hooksMask != 0L) {
                 f.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, hooksMask);
             }
+            Runnable cb = onInit;
+            if (cb != null) {
+                cb.run();
+            }
             return 0;
         }
         @Override public void shutdown() {}
@@ -380,9 +388,22 @@ public final class HostCoreRuntimeTest {
             }
             return nextDispatchRc;
         }
-        @Override public int pollControl(long frameAddr) { pollControlCalls.incrementAndGet(); return 0; }
+        @Override public int pollControl(long frameAddr) {
+            pollControlCalls.incrementAndGet();
+            Runnable cb = onPollControl;
+            if (cb != null) {
+                cb.run();
+            }
+            return 0;
+        }
         @Override public void onResize(long frameAddr, int width, int height) {}
-        @Override public long mmapClot(long slot, String clotPath) { return 4096L; }
+        @Override public long mmapClot(long slot, String clotPath) {
+            Runnable cb = onMmapClot;
+            if (cb != null) {
+                cb.run();
+            }
+            return 4096L;
+        }
         @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
         @Override public int setConfig(long flags, String key, String val) {
             setConfigCalls.incrementAndGet();
@@ -2876,6 +2897,238 @@ public final class HostCoreRuntimeTest {
             concRt.shutdown();
         }
     }
+    private static byte[] buildBmodClotWithMmet(int mcCode, int bmodAbi, long sdkSchemaHash, String marrowVer)
+        throws IOException {
+        byte[] ver = marrowVer.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer mmet = ByteBuffer.allocate(VersionPolicy.MMET_HEADER_BYTES + ver.length)
+            .order(ByteOrder.LITTLE_ENDIAN);
+        mmet.putInt(0, VersionPolicy.FOURCC_MMET);
+        mmet.putInt(4, VersionPolicy.MMET_FORMAT_VERSION);
+        mmet.putInt(8, mcCode);
+        mmet.putInt(12, bmodAbi);
+        mmet.putInt(16, 3);
+        mmet.putInt(20, VersionPolicy.NET_ABI_VERSION);
+        mmet.putLong(24, sdkSchemaHash);
+        mmet.putLong(32, 0L);
+        mmet.putInt(40, 5141);
+        mmet.putInt(44, ver.length);
+        mmet.position(VersionPolicy.MMET_HEADER_BYTES);
+        mmet.put(ver);
+        byte[] mmetBytes = mmet.array();
+        byte[] bmodBytes = "fake-bmod".getBytes(StandardCharsets.US_ASCII);
+
+        int mmetOff = 48;
+        int bmodOff = mmetOff + mmetBytes.length;
+        byte[] binSec = new byte[bmodOff + bmodBytes.length];
+        Xxh64.putLe32(binSec, 0, 2);
+        Xxh64.putLe32(binSec, 16, VersionPolicy.FOURCC_MMET);
+        Xxh64.putLe32(binSec, 20, mmetOff);
+        Xxh64.putLe32(binSec, 24, mmetBytes.length);
+        Xxh64.putLe32(binSec, 32, VersionPolicy.FOURCC_BMOD);
+        Xxh64.putLe32(binSec, 36, bmodOff);
+        Xxh64.putLe32(binSec, 40, bmodBytes.length);
+        System.arraycopy(mmetBytes, 0, binSec, mmetOff, mmetBytes.length);
+        System.arraycopy(bmodBytes, 0, binSec, bmodOff, bmodBytes.length);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(new byte[HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES]);
+        pad64(out);
+        int offGran = out.size() >>> 6;
+        out.write(binSec);
+        pad64(out);
+        byte[] img = out.toByteArray();
+        System.arraycopy("CLOTIMG1".getBytes(StandardCharsets.US_ASCII), 0, img, 0, 8);
+        Xxh64.putLe32(img, 8, 1);
+        Xxh64.putLe32(img, 12, 1);
+        HostCoreRuntime.putLe64(img, 16, img.length);
+        Xxh64.putLe32(img, 24, 0);
+        Xxh64.putLe32(img, 28, HostCoreRuntime.CLOT_MIN_SECTIONS);
+        int base = HostCoreRuntime.CLOT_HEADER_BYTES + HostCoreRuntime.SECT_BIN_TABLES * 16;
+        Xxh64.putLe32(img, base, offGran);
+        Xxh64.putLe32(img, base + 4, 2);
+        HostCoreRuntime.putLe64(img, base + 8, binSec.length);
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(img, 0, 32);
+        h.update(img, HostCoreRuntime.CLOT_HEADER_BYTES, img.length - HostCoreRuntime.CLOT_HEADER_BYTES);
+        System.arraycopy(h.digest(), 0, img, 32, 32);
+        return img;
+    }
+
+    private static int countOccurrences(String haystack, String needle) {
+        int count = 0;
+        int idx = 0;
+        while ((idx = haystack.indexOf(needle, idx)) >= 0) {
+            count++;
+            idx += needle.length();
+        }
+        return count;
+    }
+
+    private static void testIssue254LoadFailureDiagnosticsAndNotices(Path tmp) throws Exception {
+        Path dir = Files.createDirectories(tmp.resolve("i254"));
+        String msgLp = "lightprobe did not start: bmod SDK schema requires Gpu op count 25, host provides 24"
+            + " (built with Marrow 0.3.6; this host is Marrow 0.3.5)."
+            + " Update Marrow to 0.3.6 or newer, or rebuild the mod for Marrow 0.3.5.";
+        String msgOther = "otherprobe did not start: bmod SDK schema requires Ui op count 99, host provides 40.";
+        String msgBroken = "broken.bmod.dll did not start: load_bmod_file: msys_dyn_load_slot failed (-3).";
+
+        // 1. Client with agentEnabled=false (-Dmarrow.agent=false): init drains every distinct load failure
+        //    to diagRing, stderr (once per distinct failure, no duplicates), and client notice queue.
+        MockBackend bOff = new MockBackend();
+        HostCoreRuntime rtOff = new HostCoreRuntime(bOff, dir.resolve("client-no-agent"), HostAbi.MC_26_4_1, true, false, false);
+        java.io.PrintStream prevErr = System.err;
+        try {
+            bOff.onInit = () -> {
+                rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.ERROR, 0, "MOD_SDK_MISMATCH", msgLp));
+                rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.ERROR, 0, "MOD_SDK_MISMATCH", msgLp));
+                rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.ERROR, 1, "MOD_SDK_MISMATCH", msgOther));
+                rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.ERROR, -1, "MOD_LOAD_FAILED", msgBroken));
+                // Non-load-failure errors keep echo-once-per-code behavior.
+                rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.ERROR, 2, "MOD_OOM", "first oom"));
+                rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.ERROR, 2, "MOD_OOM", "second oom"));
+            };
+            ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+            try {
+                check(rtOff.init(0L), "i254: init succeeds with agentEnabled=false");
+            } finally {
+                System.setErr(prevErr);
+            }
+            String errText = errBuf.toString(StandardCharsets.UTF_8);
+            checkEq(2, countDiag(rtOff.diagnostics(), "MOD_SDK_MISMATCH"), "i254: 2 distinct MOD_SDK_MISMATCH, dup dropped");
+            checkEq(1, countDiag(rtOff.diagnostics(), "MOD_LOAD_FAILED"), "i254: 1 MOD_LOAD_FAILED");
+            check(hasDiag(rtOff.diagnostics(), HostDiagRing.Severity.ERROR, "MOD_SDK_MISMATCH"), "i254: MOD_SDK_MISMATCH ERROR");
+            check(hasDiag(rtOff.diagnostics(), HostDiagRing.Severity.ERROR, "MOD_LOAD_FAILED"), "i254: MOD_LOAD_FAILED ERROR");
+            checkEq(1, countOccurrences(errText, "[Marrow ERROR] MOD_SDK_MISMATCH: " + msgLp),
+                "i254: lightprobe echoed to stderr exactly once: " + errText);
+            checkEq(1, countOccurrences(errText, "[Marrow ERROR] MOD_SDK_MISMATCH: " + msgOther),
+                "i254: second MOD_SDK_MISMATCH also echoed to stderr once: " + errText);
+            checkEq(1, countOccurrences(errText, "[Marrow ERROR] MOD_LOAD_FAILED: " + msgBroken),
+                "i254: MOD_LOAD_FAILED echoed to stderr once: " + errText);
+            checkEq(1, countOccurrences(errText, "[Marrow ERROR] MOD_OOM:"),
+                "i254: non-load-failure ERROR still echoes once per code: " + errText);
+            check(!bOff.configs.containsKey(HostCoreRuntime.CFG_HOST_DIAG),
+                "i254: host.diag not pushed when agentEnabled=false");
+
+            check(rtOff.hasPendingLoadFailureNotices(), "i254: client notices queued");
+            List<String> notices = rtOff.drainPendingLoadFailureNotices();
+            check(Arrays.asList(msgLp, msgOther, msgBroken).equals(notices),
+                "i254: notices drained in order without duplicates or MOD_OOM, got " + notices);
+            check(!rtOff.hasPendingLoadFailureNotices(), "i254: notices flag cleared after drain");
+            check(rtOff.drainPendingLoadFailureNotices().isEmpty(), "i254: second drain is empty");
+        } finally {
+            System.setErr(prevErr);
+            rtOff.shutdown();
+        }
+
+        // 2. Client with agentEnabled=true: init, post-init mountClots, CLOT_ABI_MISMATCH, and hot reload
+        //    all drain immediately and publish host.diag; older ABI 4 prefix schema hash is still accepted.
+        Path oldPrefixClot = dir.resolve("older-abi4.clot");
+        Files.write(oldPrefixClot, buildBmodClotWithMmet(
+            HostAbi.MC_26_4_1, VersionPolicy.BMOD_ABI_VERSION, 0x57A83DF823EDF11FL, "0.3.4"));
+        Path oldAbiClot = dir.resolve("jei-abi3.clot");
+        Files.write(oldAbiClot, buildBmodClotWithMmet(HostAbi.MC_26_4_1, 3, 0L, "0.3.3"));
+
+        MockBackend bOn = new MockBackend();
+        HostCoreRuntime rtOn = new HostCoreRuntime(bOn, dir.resolve("client-agent"), HostAbi.MC_26_4_1, true, true, false);
+        try {
+            bOn.onInit = () -> rtOn.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                HostDiagRing.Severity.ERROR, 0, "MOD_SDK_MISMATCH", msgLp));
+            ByteArrayOutputStream initErr = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(initErr, true, StandardCharsets.UTF_8));
+            try {
+                check(rtOn.init(0L), "i254-on: init succeeds");
+            } finally {
+                System.setErr(prevErr);
+            }
+            String initDiag = String.valueOf(bOn.configs.get(HostCoreRuntime.CFG_HOST_DIAG));
+            check(initDiag.contains("\"MOD_SDK_MISMATCH\"") && initDiag.contains("lightprobe"),
+                "i254-on: init publishes MOD_SDK_MISMATCH to host.diag before first tick: " + initDiag);
+            checkEq(1, rtOn.drainPendingLoadFailureNotices().size(), "i254-on: init notice queued");
+
+            String postMsg = "postprobe did not start: bmod SDK schema hash mismatch: got 1, expected 2.";
+            bOn.onMmapClot = () -> rtOn.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                HostDiagRing.Severity.ERROR, 1, "MOD_SDK_MISMATCH", postMsg));
+            ByteArrayOutputStream mountErr = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(mountErr, true, StandardCharsets.UTF_8));
+            int mounted;
+            try {
+                mounted = rtOn.mountClots(Arrays.asList(oldPrefixClot, oldAbiClot));
+            } finally {
+                System.setErr(prevErr);
+            }
+            checkEq(1, mounted, "i254-on: ABI 4 older-schema clot accepted, ABI 3 clot refused");
+            String mountErrText = mountErr.toString(StandardCharsets.UTF_8);
+            checkEq(1, countOccurrences(mountErrText, "[Marrow ERROR] MOD_SDK_MISMATCH: " + postMsg),
+                "i254-on: mountClots drains post-init MOD_SDK_MISMATCH immediately to stderr: " + mountErrText);
+            checkEq(1, countOccurrences(mountErrText, "[Marrow ERROR] CLOT_ABI_MISMATCH:"),
+                "i254-on: CLOT_ABI_MISMATCH echoed once: " + mountErrText);
+            String mountDiag = String.valueOf(bOn.configs.get(HostCoreRuntime.CFG_HOST_DIAG));
+            check(mountDiag.contains("postprobe") && mountDiag.contains("\"CLOT_ABI_MISMATCH\""),
+                "i254-on: mountClots publishes host.diag immediately: " + mountDiag);
+            List<String> mountNotices = rtOn.drainPendingLoadFailureNotices();
+            checkEq(2, mountNotices.size(), "i254-on: both CLOT_ABI_MISMATCH and post-init MOD_SDK_MISMATCH queued");
+            check(mountNotices.get(0).contains("jei-abi3.clot") && mountNotices.get(1).equals(postMsg),
+                "i254-on: mount notice contents: " + mountNotices);
+
+            // Hot reload failure emitted during pollControl is drained on the same client tick.
+            String reloadMsg = "lightprobe reload failed: the mod is stopped, it saved no state: bmod SDK schema requires Gpu op count 26, host provides 25.";
+            bOn.onPollControl = () -> rtOn.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                HostDiagRing.Severity.ERROR, 0, "MOD_SDK_MISMATCH", reloadMsg));
+            ByteArrayOutputStream reloadErr = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(reloadErr, true, StandardCharsets.UTF_8));
+            try {
+                rtOn.onClientTick();
+            } finally {
+                System.setErr(prevErr);
+            }
+            String reloadErrText = reloadErr.toString(StandardCharsets.UTF_8);
+            checkEq(1, countOccurrences(reloadErrText, "[Marrow ERROR] MOD_SDK_MISMATCH: " + reloadMsg),
+                "i254-on: hot reload failure echoed once on client tick: " + reloadErrText);
+            check(String.valueOf(bOn.configs.get(HostCoreRuntime.CFG_HOST_DIAG)).contains("Gpu op count 26"),
+                "i254-on: hot reload failure published to host.diag");
+            check(Collections.singletonList(reloadMsg).equals(rtOn.drainPendingLoadFailureNotices()),
+                "i254-on: hot reload failure queued as one-time notice");
+        } finally {
+            System.setErr(prevErr);
+            rtOn.shutdown();
+        }
+
+        // 3. Dedicated server with agentEnabled=false: drains to diagRing + stderr, never queues client notices.
+        MockBackend bSrv = new MockBackend();
+        HostCoreRuntime rtSrv = new HostCoreRuntime(bSrv, dir.resolve("ded-srv"), HostAbi.MC_26_4_1, true, false, true);
+        try {
+            bSrv.onInit = () -> rtSrv.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                HostDiagRing.Severity.ERROR, 0, "MOD_SDK_MISMATCH", msgLp));
+            ByteArrayOutputStream srvErr = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(srvErr, true, StandardCharsets.UTF_8));
+            try {
+                check(rtSrv.init(0L), "i254-srv: init succeeds");
+                rtSrv.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.ERROR, -1, "MOD_LOAD_FAILED", msgBroken));
+                rtSrv.onServerTick();
+            } finally {
+                System.setErr(prevErr);
+            }
+            String srvErrText = srvErr.toString(StandardCharsets.UTF_8);
+            checkEq(1, countOccurrences(srvErrText, "[Marrow ERROR] MOD_SDK_MISMATCH: " + msgLp),
+                "i254-srv: init MOD_SDK_MISMATCH echoed once: " + srvErrText);
+            checkEq(1, countOccurrences(srvErrText, "[Marrow ERROR] MOD_LOAD_FAILED: " + msgBroken),
+                "i254-srv: tick MOD_LOAD_FAILED echoed once: " + srvErrText);
+            check(!rtSrv.hasPendingLoadFailureNotices(), "i254-srv: dedicated server skips client notices");
+            check(rtSrv.drainPendingLoadFailureNotices().isEmpty(), "i254-srv: drain returns empty");
+        } finally {
+            System.setErr(prevErr);
+            rtSrv.shutdown();
+        }
+    }
+
     private static void deleteRecursive(Path root) throws IOException {
         if (root == null || !Files.exists(root)) return;
         Files.walkFileTree(root, new SimpleFileVisitor<Path>() {

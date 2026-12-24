@@ -89,6 +89,7 @@ public final class HostCoreRuntime {
     /** Config key carrying {@link HostDiagRing#problemsJson} to the runtime, which serves it as {@code host_diag} in {@code GET /state}. */
     static final String CFG_HOST_DIAG = "host.diag";
     private static final int MAX_PUBLISHED_DIAG_CODES = 16;
+    private static final int MAX_PENDING_LOAD_FAILURE_NOTICES = 64;
 
     /** Native config key toggling vanilla directional block shading bypass ({@code "1"} = disabled). */
     public static final String CFG_SHADER_OLD_LIGHTING_DISABLED = "shader.old_lighting_disabled";
@@ -930,6 +931,8 @@ public final class HostCoreRuntime {
     private volatile long clientTickCount;
     private long publishedDiagCount;
     private String publishedDiagJson = "[]";
+    private final ArrayList<String> pendingLoadFailureNotices = new ArrayList<String>();
+    private volatile boolean hasPendingLoadFailureNotices;
     private volatile long serverTickCount;
     private volatile long frameCount;
     private long lastFrameBeginNs;
@@ -1862,6 +1865,7 @@ public final class HostCoreRuntime {
                 + " clots=" + mountedClotCount
                 + " hooks=0x" + Long.toHexString(activeHooksMask)
         );
+        publishDiagnostics();
         Object initClient = this.lastClientInstance;
         if (!dedicatedServer && (glLoaderAddr != 0L || initClient != null)) {
             if (initClient != null) {
@@ -2850,7 +2854,7 @@ public final class HostCoreRuntime {
                     String fn = abs.getFileName() != null ? abs.getFileName().toString() : abs.toString();
                     VersionPolicy.Verdict v = VersionPolicy.checkClotCompat(fn, meta, this.mcVersion, hasBmod);
                     if (!v.ok()) {
-                        diagRing.error(v.code(), v.message());
+                        recordLoadFailure(v.code(), HostDiagRing.NO_MOD_SLOT, v.message());
                         continue;
                     }
                     if (meta != null) {
@@ -2877,8 +2881,9 @@ public final class HostCoreRuntime {
                     mountedClots[mounted++] = abs;
                     mountVirtualPackSlot(slot, abs);
                 } else {
-                    diagRing.error(
+                    recordLoadFailure(
                         "CLOT_MOUNT_FAIL",
+                        HostDiagRing.NO_MOD_SLOT,
                         "Failed to mount clot slot " + mounted + ": " + abs + " rc=" + mapped
                     );
                 }
@@ -2892,6 +2897,10 @@ public final class HostCoreRuntime {
         if (mounted > 0) {
             hostFrame.putLong(HostAbi.HF_CLOT_MMAP_US, Math.max(1L, (System.nanoTime() - t0) / 1000L));
             syncHooksMask();
+        }
+        if (backend.isBound()) {
+            drainNativeDiag();
+            publishDiagnostics();
         }
         return backend.isBound() ? mounted : disc;
     }
@@ -5270,16 +5279,71 @@ public final class HostCoreRuntime {
         return ctx != null ? ctx : HostCoreRuntime.class.getClassLoader();
     }
 
-    private void publishDiagnostics() {
-        long recorded = diagRing.totalRecorded();
-        if (!initialized || !agentEnabled || recorded == publishedDiagCount) {
+    /** Returns {@code true} for diagnostic codes representing a refused or failed pack or mod load. */
+    static boolean isModLoadFailureCode(String code) {
+        return "MOD_SDK_MISMATCH".equals(code)
+            || "MOD_LOAD_FAILED".equals(code)
+            || "CLOT_ABI_MISMATCH".equals(code)
+            || "CLOT_MC_MISMATCH".equals(code)
+            || "CLOT_MOUNT_FAIL".equals(code);
+    }
+
+    private void recordLoadFailure(String code, int modSlot, String message) {
+        boolean inserted = diagRing.record(HostDiagRing.Severity.ERROR, code, modSlot, message, true);
+        if (inserted && !dedicatedServer) {
+            enqueueLoadFailureNotice(message);
+        }
+    }
+
+    private void enqueueLoadFailureNotice(String message) {
+        if (message == null || message.isEmpty()) {
             return;
         }
-        String json = diagRing.problemsJson(MAX_PUBLISHED_DIAG_CODES);
-        // A busy runtime rejects the call; the count stays behind so the next tick tries again.
-        if (json.equals(publishedDiagJson) || backend.setConfig(0L, CFG_HOST_DIAG, json) == 0) {
-            publishedDiagCount = recorded;
-            publishedDiagJson = json;
+        String line = HostDiagRing.toSingleLine(message);
+        synchronized (pendingLoadFailureNotices) {
+            if (pendingLoadFailureNotices.size() >= MAX_PENDING_LOAD_FAILURE_NOTICES
+                || pendingLoadFailureNotices.contains(line)) {
+                return;
+            }
+            pendingLoadFailureNotices.add(line);
+            hasPendingLoadFailureNotices = true;
+        }
+    }
+
+    /** Returns {@code true} when at least one unshown mod or pack load failure notice is queued for the client player. */
+    public boolean hasPendingLoadFailureNotices() {
+        return hasPendingLoadFailureNotices;
+    }
+
+    /** Drains and returns queued client-side mod or pack load failure notices once, oldest first. */
+    public List<String> drainPendingLoadFailureNotices() {
+        if (!hasPendingLoadFailureNotices) {
+            return Collections.emptyList();
+        }
+        synchronized (pendingLoadFailureNotices) {
+            if (pendingLoadFailureNotices.isEmpty()) {
+                hasPendingLoadFailureNotices = false;
+                return Collections.emptyList();
+            }
+            List<String> out = new ArrayList<String>(pendingLoadFailureNotices);
+            pendingLoadFailureNotices.clear();
+            hasPendingLoadFailureNotices = false;
+            return Collections.unmodifiableList(out);
+        }
+    }
+
+    private void publishDiagnostics() {
+        synchronized (diagDrainLock) {
+            long recorded = diagRing.totalRecorded();
+            if (!initialized || !agentEnabled || recorded == publishedDiagCount) {
+                return;
+            }
+            String json = diagRing.problemsJson(MAX_PUBLISHED_DIAG_CODES);
+            // A busy runtime rejects the call; the count stays behind so the next tick tries again.
+            if (json.equals(publishedDiagJson) || backend.setConfig(0L, CFG_HOST_DIAG, json) == 0) {
+                publishedDiagCount = recorded;
+                publishedDiagJson = json;
+            }
         }
     }
 
@@ -5309,10 +5373,14 @@ public final class HostCoreRuntime {
                             : (sevRaw == 1 ? HostDiagRing.Severity.WARN : HostDiagRing.Severity.ERROR);
                         String code = new String(buf, NATIVE_DIAG_HEADER_BYTES, codeLen, StandardCharsets.UTF_8);
                         String msg = new String(buf, NATIVE_DIAG_HEADER_BYTES + codeLen, msgLen, StandardCharsets.UTF_8);
-                        diagRing.record(sev, code, modSlot, msg);
-                        if (sev == HostDiagRing.Severity.WARN
-                            && ("AGENT_PORT_FALLBACK".equals(code) || "CHUNK_MIRROR_FULL".equals(code))) {
-                            System.err.println("[Marrow] WARN: " + code + ": " + msg);
+                        if (sev == HostDiagRing.Severity.ERROR && isModLoadFailureCode(code)) {
+                            recordLoadFailure(code, modSlot, msg);
+                        } else {
+                            diagRing.record(sev, code, modSlot, msg);
+                            if (sev == HostDiagRing.Severity.WARN
+                                && ("AGENT_PORT_FALLBACK".equals(code) || "CHUNK_MIRROR_FULL".equals(code))) {
+                                System.err.println("[Marrow] WARN: " + code + ": " + msg);
+                            }
                         }
                         continue;
                     }
