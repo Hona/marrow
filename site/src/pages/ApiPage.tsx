@@ -22,7 +22,8 @@ import { highlightBlood } from "../lib/highlight";
 import { useRoute } from "../lib/router";
 import "../styles/api-v2.css";
 
-const DEFAULT_VISIBLE = 120;
+const DEFAULT_VISIBLE = 40;
+const LOAD_MORE_STEP = 80;
 const INITIAL_USED_BY_LIMIT = 10;
 const TIER_FOLD_STORAGE_KEY = "marrow:api-tiers";
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
@@ -1531,7 +1532,7 @@ export function ApiPage() {
                     <button
                       type="button"
                       className="whisper"
-                      onClick={() => setVisibleLimit((n) => n + DEFAULT_VISIBLE)}
+                      onClick={() => setVisibleLimit((n) => n + LOAD_MORE_STEP)}
                     >
                       Show more
                     </button>
@@ -1622,7 +1623,7 @@ export function ApiPage() {
                   <button
                     type="button"
                     className="whisper"
-                    onClick={() => setVisibleLimit((n) => n + DEFAULT_VISIBLE)}
+                    onClick={() => setVisibleLimit((n) => n + LOAD_MORE_STEP)}
                   >
                     Show more
                   </button>

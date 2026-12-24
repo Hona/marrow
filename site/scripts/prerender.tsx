@@ -550,7 +550,12 @@ async function findApiRouteHeadTags(template: string): Promise<string> {
     const href = `/assets/${escapeAttr(f)}`;
     if (template.includes(href)) continue;
     if (/^ApiPage-[^/]+\.css$/.test(f)) {
-      tags.push(`<link rel="stylesheet" crossorigin href="${href}" />`);
+      const apiCss = await Bun.file(join(assetsDir, f)).text();
+      if (!/<\/style/i.test(apiCss)) {
+        tags.push(`<style>${apiCss}</style>`);
+      } else {
+        tags.push(`<link rel="stylesheet" crossorigin href="${href}" />`);
+      }
     } else if (/^(ApiPage|apiLoader|data-api-manifest)-[^/]+\.js$/.test(f)) {
       tags.push(`<link rel="modulepreload" crossorigin href="${href}" />`);
     }
@@ -821,8 +826,19 @@ async function main() {
         } else {
           html = html.replace("</head>", () => `    ${apiScriptTag}\n  </head>`);
         }
+        const monoAnchor = html.search(/<link\b[^>]*\bhref=["']\/fonts\/geist\.woff2["'][^>]*>/i);
+        if (monoAnchor >= 0) {
+          html = html.slice(0, monoAnchor) + `${DOCS_MONO_PRELOAD}\n    ` + html.slice(monoAnchor);
+        } else {
+          html = html.replace("</head>", () => `    ${DOCS_MONO_PRELOAD}\n  </head>`);
+        }
         if (apiHeadTags) {
           html = html.replace("</head>", () => `    ${apiHeadTags}\n  </head>`);
+        }
+      } else if (route.url === "/playground") {
+        const monoAnchor = html.search(/<link\b[^>]*\bhref=["']\/fonts\/geist\.woff2["'][^>]*>/i);
+        if (monoAnchor >= 0) {
+          html = html.slice(0, monoAnchor) + `${DOCS_MONO_PRELOAD}\n    ` + html.slice(monoAnchor);
         }
       } else if ((route.url === "/docs" || route.url.startsWith("/docs/")) && docsHeadTags) {
         html = html.replace("</head>", () => `    ${docsHeadTags}\n  </head>`);

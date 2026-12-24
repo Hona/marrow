@@ -91,6 +91,7 @@ function PacksCatalog() {
                     height={360}
                     loading={i === 0 ? "eager" : "lazy"}
                     fetchPriority={i === 0 ? "high" : "low"}
+                    decoding={i === 0 ? "sync" : "async"}
                     style={{
                       objectPosition: pack.banner.focus ?? "50% 50%",
                       ["--card-zoom" as string]: String(pack.banner.zoom ?? 1),
