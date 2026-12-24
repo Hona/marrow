@@ -86,6 +86,79 @@ test "retiring a module tells why its shutdown trapped" {
     }
 }
 
+priv const ECHO_MOD_SOURCE: str = r#"namespace tinymod
+
+@export("bmod_entry")
+pub fn bmod_entry(op: u64, a0: u64, _a1: u64) -> i64 {
+    if op == 1u64 && a0 == 99u64 {
+        return -7i64
+    }
+    if op == 3u64 {
+        return (a0 + 1u64).to_i64()
+    }
+    0i64
+}
+"#
+
+priv const ECHO_MOD_V2_SOURCE: str = r#"namespace tinymod
+
+@export("bmod_entry")
+pub fn bmod_entry(op: u64, a0: u64, _a1: u64) -> i64 {
+    if op == 3u64 {
+        return (a0 + 100u64).to_i64()
+    }
+    0i64
+}
+"#
+
+test "msys_dyn_call fast path handles empty, load, reload, init failure, and retire" {
+    provide { SysC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-dyn-fast")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d1: str = "${tmp.path()}/v1"
+        let d2: str = "${tmp.path()}/v2"
+        std.sys.Fs.make_dir_all(d1)?
+        std.sys.Fs.make_dir_all(d2)?
+        let lib1: str = build_test_mod(d1, ECHO_MOD_SOURCE)?
+        let lib2: str = build_test_mod(d2, ECHO_MOD_V2_SOURCE)?
+        let shadow: str = "${tmp.path()}/shadow"
+        let slot: u32 = 241u32
+        let trap: [u8; 256] = [0u8; 256]
+
+        // Empty slot fails closed on fast path.
+        assert SysC.msys_dyn_call(slot, 3u64, 41u64, 0u64, mut trap) == -1i64
+
+        // Load v1, invoke fast path repeatedly, verify BMOD_OP_SHUTDOWN (2) is rejected.
+        assert SysC.msys_dyn_load_slot(slot, lib1, shadow) == 0i32
+        let i: u64 = 0u64
+        while i < 64u64 {
+            assert SysC.msys_dyn_call(slot, 3u64, i, 0u64, mut trap) == (i + 1u64).to_i64()
+            assert trap[0u64] == 0u8
+            i += 1u64
+        }
+        assert SysC.msys_dyn_call(slot, 2u64, 0u64, 0u64, mut trap) == -1i64
+        assert SysC.msys_dyn_is_loaded(slot) == 1i32
+
+        // Reload with v2 updates fast_mod and reopens the fast path.
+        assert SysC.msys_dyn_load_slot(slot, lib2, shadow) == 0i32
+        assert SysC.msys_dyn_call(slot, 3u64, 5u64, 0u64, mut trap) == 105i64
+
+        // Reload v1 and fail BMOD_OP_INIT (1): slot must detach and subsequent fast-path calls return -1.
+        assert SysC.msys_dyn_load_slot(slot, lib1, shadow) == 0i32
+        assert SysC.msys_dyn_call(slot, 1u64, 99u64, 0u64, mut trap) == -7i64
+        assert SysC.msys_dyn_is_loaded(slot) == 0i32
+        assert SysC.msys_dyn_call(slot, 3u64, 5u64, 0u64, mut trap) == -1i64
+
+        // Reload after init failure works and retire closes fast_mod again.
+        assert SysC.msys_dyn_load_slot(slot, lib2, shadow) == 0i32
+        assert SysC.msys_dyn_call(slot, 3u64, 7u64, 0u64, mut trap) == 107i64
+        SysC.msys_dyn_retire_slot_ex(slot, mut trap)
+        assert trap[0u64] == 0u8
+        assert SysC.msys_dyn_is_loaded(slot) == 0i32
+        assert SysC.msys_dyn_call(slot, 3u64, 7u64, 0u64, mut trap) == -1i64
+    }
+}
+
 test "msys_monotonic_ns is non-zero, monotonic, and advances" {
     provide { SysC } {
         let t0: u64 = SysC.msys_monotonic_ns()

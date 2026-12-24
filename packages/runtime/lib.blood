@@ -4254,8 +4254,10 @@ priv fn clear_dynamic_mod_context(hook_bit: u64) needs { RtC } {
 
 priv fn rt_ensure_active_dyn_slots(mut core: RuntimeCore) {
     if !core.active_dyn_slots_valid
+        || !core.loader.hook_subs_valid
         || core.active_dyn_slots_mask != core.loader.active_hooks_mask
         || core.active_dyn_slots_quarantined != core.loader.quarantined_count
+        || core.active_dyn_slots_subs_gen != core.loader.hook_subs_gen
     {
         rt_rebuild_active_dyn_slots(mut core)
     }
@@ -5158,7 +5160,7 @@ priv fn drain_agent_actions(
             core.agent.mod_enabled[slot.to_u64()] = on
             if slot.to_u64() < core.loader.slots.len() && core.loader.slots[slot.to_u64()].active {
                 core.loader.slots[slot.to_u64()].enabled = on
-                core.loader.active_hooks_mask = loader_active_hooks_mask(core.loader)
+                loader_refresh_hooks(mut core.loader)
                 rt_rebuild_active_dyn_slots(mut core)
             }
             if !on {
@@ -5495,7 +5497,7 @@ priv fn flush_bridge_outputs(
             core.agent.mod_enabled[s.to_u64()] = toggles[ti].1
             if s.to_u64() < core.loader.slots.len() && core.loader.slots[s.to_u64()].active {
                 core.loader.slots[s.to_u64()].enabled = toggles[ti].1
-                core.loader.active_hooks_mask = loader_active_hooks_mask(core.loader)
+                loader_refresh_hooks(mut core.loader)
                 rt_rebuild_active_dyn_slots(mut core)
             }
             if !toggles[ti].1 {
@@ -6081,7 +6083,18 @@ priv fn dispatch_dynamic_mods_mode(
     let trap_buf: [u8; 256] = [0u8; 256]
 
     rt_ensure_active_dyn_slots(mut core)
-    let an: u64 = core.active_dyn_slots.len()
+    let use_csr: bool = loader_is_single_indexed_hook(hook_bit)
+    let hook_idx: u64 = if use_csr { std.u64.trailing_zeros(hook_bit) } else { 0u64 }
+    let sub_range: (u64, u64) = if use_csr {
+        loader_hook_subscribers_range(core.loader, hook_idx)
+    } else {
+        (0u64, core.active_dyn_slots.len())
+    }
+    let sub_start: u64 = sub_range.0
+    let an: u64 = sub_range.1 - sub_range.0
+    let sub_gen: u64 = core.loader.hook_subs_gen
+    let has_t_prev: bool = false
+    let t_prev: u64 = 0u64
     // On HOOK_INPUT, dispatch focused widget owner first (pass 0), then mods that emitted
     // UiLayer.Popover content on the last HOOK_HUD_2D in reverse draw order (pass 1), then
     // remaining active slots in ascending order (pass 2), without duplicates or heap allocs.
@@ -6103,9 +6116,13 @@ priv fn dispatch_dynamic_mods_mode(
             }
             continue
         }
-        let ai: u64 = if pass == 1u8 { an - 1u64 - step } else { step }
+        let pos: u64 = if pass == 1u8 { an - 1u64 - step } else { step }
         step += 1u64
-        let slot_u: u32 = core.active_dyn_slots[ai]
+        let slot_u: u32 = if use_csr {
+            core.loader.hook_sub_slots[sub_start + pos].to_u32()
+        } else {
+            core.active_dyn_slots[pos]
+        }
         if use_prio {
             let take: bool = if pass == 0u8 {
                 slot_u == focus_slot
@@ -6119,7 +6136,17 @@ priv fn dispatch_dynamic_mods_mode(
             }
         }
         let li: u64 = slot_u.to_u64()
+        let ai: u64 = if use_csr {
+            if li < core.active_dyn_slot_pos.len() {
+                core.active_dyn_slot_pos[li].to_u64()
+            } else {
+                0xFFFFu64
+            }
+        } else {
+            pos
+        }
         if li < core.loader.slots.len()
+            && ai < core.active_dyn_labels.len()
             && core.loader.slots[li].active
             && core.loader.slots[li].enabled
             && !core.loader.slots[li].quarantined
@@ -6155,7 +6182,8 @@ priv fn dispatch_dynamic_mods_mode(
                 false
             }
             trap_buf[0u64] = 0u8
-            let t0: u64 = std.sys.Clock.now()
+            // Reuse the previous mod's end timestamp as the next mod's start (N+1 vs 2N reads).
+            let t0: u64 = if has_t_prev { t_prev } else { std.sys.Clock.now() }
             let rc: i64 = LoaderDyn.call(
                 dslot,
                 wire.BMOD_OP_DISPATCH,
@@ -6164,6 +6192,8 @@ priv fn dispatch_dynamic_mods_mode(
                 mut trap_buf,
             )
             let t1: u64 = std.sys.Clock.now()
+            t_prev = t1
+            has_t_prev = true
             if masked_keys {
                 rt_restore_bridge_captured_keys(saved_down, saved_tap, saved_prev, saved_prev_tick)
             }
@@ -6205,6 +6235,7 @@ priv fn dispatch_dynamic_mods_mode(
                         "${mid} quarantined after 3 traps in 60s: ${msg}",
                     )
                 }
+                has_t_prev = false
             } else {
                 let rc_flags: u32 = if rc > 0i64 {
                     (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()
@@ -6228,6 +6259,22 @@ priv fn dispatch_dynamic_mods_mode(
                                 break
                             }
                         }
+                    }
+                }
+            }
+            if use_csr && core.loader.hook_subs_gen != sub_gen {
+                let nr: (u64, u64) = loader_hook_subscribers_range(core.loader, hook_idx)
+                sub_start = nr.0
+                an = nr.1 - nr.0
+                sub_gen = core.loader.hook_subs_gen
+                step = 0u64
+                if pass == 1u8 {
+                    while step < an && core.loader.hook_sub_slots[sub_start + (an - 1u64 - step)].to_u32() >= slot_u {
+                        step += 1u64
+                    }
+                } else {
+                    while step < an && core.loader.hook_sub_slots[sub_start + step].to_u32() <= slot_u {
+                        step += 1u64
                     }
                 }
             }
@@ -9043,8 +9090,10 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].loader.failed_mod_ids.clear()
     core_sl59[0u64].active_dyn_slots.clear()
     core_sl59[0u64].active_dyn_labels.clear()
+    core_sl59[0u64].active_dyn_slot_pos.clear()
     core_sl59[0u64].active_dyn_slots_mask = 0u64
     core_sl59[0u64].active_dyn_slots_quarantined = 0u32
+    core_sl59[0u64].active_dyn_slots_subs_gen = 0u64
     core_sl59[0u64].active_dyn_slots_valid = false
     core_sl59[0u64].hud_popover_slots = [0u64; 4]
     core_sl59[0u64].hud_focus_slot = NO_ACTIVE_MOD_SLOT
@@ -9312,6 +9361,49 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     rt_dispatch_with_core(mut core_sl63[0u64], frame_addr, hook_bit)
 }
 
+// Base HostFrame prefix (0x000..0x440, 1088 B) covering header, timing, camera, input,
+// matrices, frustum, outputs, ring addresses, clock mode, and scalar telemetry.
+// Excludes HF_PER_MOD_US_TOP32 (0x440..0x540, write-only), HF_COMBAT_LOOT_MAILBOX
+// (0x540..0x600, copied only for event hooks), HF_UBO (0x600..0xD00, not read from
+// core.frame.bytes during dispatch), and HF_STATUS_* (0xD00..0x1000, copied only for
+// HOOK_COMMAND_EXEC).
+priv const RT_HOST_FRAME_BASE_BYTES: u64 = wire.HF_PER_MOD_US_TOP32
+
+priv fn rt_hook_reads_combat_mailbox(hook_bit: u64) -> bool {
+    hook_bit == wire.HOOK_CHUNK_GEN
+        || hook_bit == wire.HOOK_CLIENT_COMMAND
+        || rt_is_frame_event_hook(hook_bit)
+        || rt_server_event_kind_for_hook(hook_bit) != 0u16
+}
+
+priv fn rt_copy_combat_mailbox(mut core: RuntimeCore, frame_addr: u64) needs { sys.SysC } {
+    sys.SysC.msys_mem_copy(
+        frame_addr + wire.HF_COMBAT_LOOT_MAILBOX,
+        mut core.frame.bytes[wire.HF_COMBAT_LOOT_MAILBOX..wire.HF_UBO],
+    )
+}
+
+priv fn rt_copy_host_frame_for_hook(mut core: RuntimeCore, frame_addr: u64, hook_bit: u64) needs { sys.SysC } {
+    sys.SysC.msys_mem_copy(frame_addr, mut core.frame.bytes[0u64..RT_HOST_FRAME_BASE_BYTES])
+    if rt_hook_reads_combat_mailbox(hook_bit) {
+        rt_copy_combat_mailbox(mut core, frame_addr)
+    }
+    if hook_bit == wire.HOOK_COMMAND_EXEC {
+        sys.SysC.msys_mem_copy(
+            frame_addr + wire.HF_STATUS_LEN,
+            mut core.frame.bytes[wire.HF_STATUS_LEN..wire.HF_STATUS_DATA],
+        )
+        let raw_len: u64 = wire.get_u32_le(core.frame.bytes, wire.HF_STATUS_LEN).to_u64()
+        let copy_n: u64 = if raw_len > wire.STATUS_MAX_BYTES { wire.STATUS_MAX_BYTES } else { raw_len }
+        if copy_n > 0u64 {
+            sys.SysC.msys_mem_copy(
+                frame_addr + wire.HF_STATUS_DATA,
+                mut core.frame.bytes[wire.HF_STATUS_DATA..(wire.HF_STATUS_DATA + copy_n)],
+            )
+        }
+    }
+}
+
 priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: u64) -> u32 needs {
     sys.SysC,
     RtC,
@@ -9338,7 +9430,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
     }
     let t_start: u64 = std.sys.Clock.now()
     core.frame_addr = frame_addr
-    sys.SysC.msys_mem_copy(frame_addr, mut core.frame.bytes)
+    rt_copy_host_frame_for_hook(mut core, frame_addr, hook_bit)
     let _ws_ok: bool = world_mirror.sync_frame_scalars(mut core.world_mirror, core.frame.bytes)
     let live_flags: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_HOST_FLAGS)
     core.host_flags = (core.host_flags & (~wire.HOST_FLAG_SPLASH_DONE)) | (live_flags & wire.HOST_FLAG_SPLASH_DONE)
@@ -9670,6 +9762,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let ran_srv: bool = false
         rt_drain_server_event_ring(mut core)
         if core.pending_server_events.len() > 0u64 {
+            rt_copy_combat_mailbox(mut core, frame_addr)
             let srv_events: Vec<wire.EventRecord> = std.mem.replace<Vec<wire.EventRecord>>(
                 mut core.pending_server_events,
                 Vec.new<wire.EventRecord>(),

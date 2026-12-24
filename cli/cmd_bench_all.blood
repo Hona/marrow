@@ -157,6 +157,7 @@ priv struct BenchRunMetrics {
     pub avg_us_per_tick: f64,
     pub vals: [f64; 17],
     pub nodes_per_sec: f64,
+    pub dispatch_200_mods_ns: Option<f64>,
     pub parity_verified: bool,
     pub seed_raw: str,
     pub mod_count: u64,
@@ -608,10 +609,16 @@ priv fn ba_parse_run_metrics(raw: str, run_idx: u64) -> Result<BenchRunMetrics, 
     let v14: f64 = ba_req_f64(ss, "nodes_per_sec", ctx)?
     let v15: f64 = ba_req_f64(tr, "build_us", ctx)?
     let v16: f64 = ba_req_f64(tr, "ns_per_query", ctx)?
+    let disp_opt: Option<f64> = match eb_json_field_f64(sp, "dispatch_200_mods_ns") {
+        .Some(dv) if std.f64.is_finite(dv) && dv >= 0.0f64 => .Some(dv),
+        .Some(_) => return .Err("${ctx}.dispatch_200_mods_ns: invalid number"),
+        .None => .None,
+    }
     .Ok(BenchRunMetrics {
         avg_us_per_tick: v8,
         vals: [v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16],
         nodes_per_sec: v14,
+        dispatch_200_mods_ns: disp_opt,
         parity_verified: eb_json_field_bool(ss, "parity_verified") ?? false,
         seed_raw: eb_json_field_raw(raw, "seed") ?? "0",
         mod_count: eb_json_field_u64(sp, "mod_count") ?? 0u64,
@@ -713,6 +720,19 @@ priv fn ba_encode_stats_obj(runs: [BenchRunMetrics], is_best: bool) -> str {
         }
         mi += 1u64
     }
+    let disp_col: Vec<f64> = Vec.with_capacity<f64>(runs.len())
+    let di: u64 = 0u64
+    while di < runs.len() {
+        if runs[di].dispatch_200_mods_ns is .Some(dv) {
+            disp_col.push(dv)
+        }
+        di += 1u64
+    }
+    if disp_col.len() == runs.len() && disp_col.len() > 0u64 {
+        ba_sort_f64(mut disp_col)
+        let dc: f64 = if is_best { disp_col[0u64] } else { disp_col[disp_col.len() / 2u64] }
+        eb_obj_set_opt_f64_rounded(mut obj, "dispatch_200_mods_ns", .Some(dc), 2u8)
+    }
     eb_obj_encode(obj)
 }
 
@@ -758,7 +778,7 @@ pub fn merge_marrow_200_runs(
     let primary_sp: EbObj = eb_obj_from_raw(parsed[med_idx].synth_raw)
     eb_obj_set(mut primary_sp, "fuse_incremental_ms", "null")
     eb_obj_set(mut primary_sp, "dll_bytes", "null")
-    eb_obj_set(mut primary_sp, "dispatch_200_mods_ns", "null")
+    eb_obj_set_opt_f64_rounded(mut primary_sp, "dispatch_200_mods_ns", parsed[med_idx].dispatch_200_mods_ns, 2u8)
 
     let host_obj: EbObj = eb_obj_new()
     eb_obj_set_str(mut host_obj, "platform", parsed[med_idx].platform)
@@ -776,7 +796,7 @@ pub fn merge_marrow_200_runs(
     let notes: Vec<str> = [
         "Measured across ${parsed.len()} consecutive run(s) of marrow bench --mods ${parsed[med_idx].mod_count} --nodes 10000 --ticks 1000 --json.",
         "Top-level synthetic_pack_200, siphon_10k_soa, and trigram_1k record run ${med_idx + 1u64} (median by siphon_10k_soa.avg_us_per_tick); trial_summary holds per-metric median and best.",
-        "fuse_incremental_ms, dll_bytes, and dispatch_200_mods_ns are not emitted by marrow bench and remain null.",
+        "fuse_incremental_ms and dll_bytes are not emitted by marrow bench and remain null; dispatch_200_mods_ns is populated when marrow bench runs with --runtime and --mods 200 (otherwise null).",
     ]
 
     let ts_obj: EbObj = eb_obj_new()
@@ -930,6 +950,7 @@ pub fn validate_bench_receipt_json(filename: str, raw: str) -> Result<BenchRecei
         let sp_st: str = eb_json_field_str(sp, "status") ?? ""
         let ss_st: str = eb_json_field_str(ss, "status") ?? ""
         ba_check_null_when_pending(sp, ba_is_pending_status(sp_st), "fuse_cold_ms", "synthetic_pack_200")?
+        ba_check_null_when_pending(sp, ba_is_pending_status(sp_st), "dispatch_200_mods_ns", "synthetic_pack_200")?
         ba_check_null_when_pending(ss, ba_is_pending_status(ss_st), "avg_us_per_tick", "siphon_10k_soa")?
     } else if rtype == "bundle_sizes" {
         let ma: str = ba_require_obj_field(raw, "marrow_artifacts")?
@@ -1248,7 +1269,7 @@ priv fn ba_run_gen(args: Vec<str>, quiet: bool) -> u8 needs {
 }
 
 priv fn ba_run_bench(args: Vec<str>, quiet: bool) -> u8 needs {
-    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, sys.SysC
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC
 } {
     if quiet {
         provide { BenchAllNullStdio } {

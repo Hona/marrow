@@ -162,6 +162,21 @@ test "cli_bench_all_receipt_validation_and_honesty" {
     // Fabricated pending_fuse metric must be rejected.
     let bad_pending: str = "{\"schema_version\":\"marrow.receipt/1\",\"receipt_type\":\"marrow_200mod\",\"generated_at\":\"2026-12-22T00:00:00Z\",\"generator\":\"marrow bench\",\"synthetic_pack_200\":{\"status\":\"pending_fuse\",\"fuse_cold_ms\":1.5},\"siphon_10k_soa\":{\"status\":\"pending_fuse\",\"avg_us_per_tick\":null}}"
     assert validate_bench_receipt_json("marrow_200mod.json", bad_pending) is .Err(_)
+    let bad_pending_disp: str = "{\"schema_version\":\"marrow.receipt/1\",\"receipt_type\":\"marrow_200mod\",\"generated_at\":\"2026-12-22T00:00:00Z\",\"generator\":\"marrow bench\",\"synthetic_pack_200\":{\"status\":\"pending_fuse\",\"fuse_cold_ms\":null,\"dispatch_200_mods_ns\":1234.5},\"siphon_10k_soa\":{\"status\":\"pending_fuse\",\"avg_us_per_tick\":null}}"
+    assert validate_bench_receipt_json("marrow_200mod.json", bad_pending_disp) is .Err(_)
+
+    // Measured dispatch_200_mods_ns is preserved in merged receipt and trial_summary.
+    let r1: str = ba_test_make_run_json(10.0f64, 1000000u64, true).replace("\"asset_lookup_ns\":42.0", "\"asset_lookup_ns\":42.0,\"dispatch_200_mods_ns\":9500.5")
+    let r2: str = ba_test_make_run_json(20.0f64, 900000u64, true).replace("\"asset_lookup_ns\":42.0", "\"asset_lookup_ns\":42.0,\"dispatch_200_mods_ns\":9100.25")
+    let r3: str = ba_test_make_run_json(30.0f64, 800000u64, true).replace("\"asset_lookup_ns\":42.0", "\"asset_lookup_ns\":42.0,\"dispatch_200_mods_ns\":9800.0")
+    match merge_marrow_200_runs([r1, r2, r3], .None, "2026-12-25T00:00:00Z", .None, "x64", "adais", "", .None, .None) {
+        .Ok(doc) => {
+            assert doc.contains("\"dispatch_200_mods_ns\":9100.25")
+            assert doc.contains("\"dispatch_200_mods_ns\":9500.5")
+            assert validate_bench_receipt_json("marrow_200mod.json", doc) is .Ok(_)
+        },
+        .Err(_) => assert false,
+    }
 
     // Fabricated pending_build bytes in bundle_sizes must be rejected.
     let bad_bundle: str = "{\"schema_version\":\"marrow.receipt/1\",\"receipt_type\":\"bundle_sizes\",\"generated_at\":\"2026-12-22T00:00:00Z\",\"generator\":\"marrow\",\"marrow_artifacts\":{\"pack_clot\":{\"status\":\"pending_build\",\"bytes\":42}}}"
