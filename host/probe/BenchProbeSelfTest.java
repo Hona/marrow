@@ -55,6 +55,7 @@ public final class BenchProbeSelfTest {
             testMissingCompanionJarSkip(tmp);
             testRealPrismClasses();
             testHeadlessGlfwCreateWindowTransform(tmp);
+            testRenderpearlAndSdlHeadlessTransform(tmp);
             System.out.println("[BenchProbeSelfTest] ALL " + passed + " CHECKS PASSED");
         } finally {
             try (var s = Files.walk(tmp)) {
@@ -2749,6 +2750,168 @@ public final class BenchProbeSelfTest {
                     check(realErrs.isEmpty(), "headless probe real GLFW 3.3.3 verifies: " + realErrs);
                     System.out.println("[BenchProbeSelfTest] OK headless GLFW 3.3.3 verified ("
                         + raw.length + " -> " + patched.length + " B)");
+                }
+            }
+        } finally {
+            if (prevHl == null) System.clearProperty("marrow.headless"); else System.setProperty("marrow.headless", prevHl);
+            if (prevProbeHl == null) System.clearProperty("marrow.probe.headless"); else System.setProperty("marrow.probe.headless", prevProbeHl);
+        }
+    }
+
+    private static void testRenderpearlAndSdlHeadlessTransform(Path tmp) throws Exception {
+        String prevHl = System.getProperty("marrow.headless");
+        String prevProbeHl = System.getProperty("marrow.probe.headless");
+        try {
+            // 1. Compile synthetic SDLVideo and FrontendGpuSurface + RenderSystem stubs.
+            Path srcDir = Files.createDirectories(tmp.resolve("rp-src"));
+            Path clsDir = Files.createDirectories(tmp.resolve("rp-cls"));
+            Path sdlSrc = srcDir.resolve("org/lwjgl/sdl/SDLVideo.java");
+            Files.createDirectories(sdlSrc.getParent());
+            Files.writeString(sdlSrc, """
+                package org.lwjgl.sdl;
+                import java.nio.ByteBuffer;
+                public final class SDLVideo {
+                    public static long lastFlags;
+                    public static int showCalls;
+                    public static boolean SDL_GL_SwapWindow(long win) { return true; }
+                    public static long SDL_CreateWindow(CharSequence title, int w, int h, long flags) { lastFlags = flags; return 303L; }
+                    public static long SDL_CreateWindow(ByteBuffer title, int w, int h, long flags) { lastFlags = flags; return 404L; }
+                    public static boolean SDL_ShowWindow(long win) { showCalls++; return false; }
+                }
+                """);
+            Path surfSrc = srcDir.resolve("com/mojang/renderpearl/frontend/FrontendGpuSurface.java");
+            Files.createDirectories(surfSrc.getParent());
+            Files.writeString(surfSrc, """
+                package com.mojang.renderpearl.frontend;
+                import java.util.Optional;
+                public class FrontendGpuSurface {
+                    public record Config(int width, int height) {}
+                    public int presents;
+                    public int w = 1280, h = 720;
+                    public Optional<Config> currentConfiguration() { return Optional.of(new Config(w, h)); }
+                    public void present() { presents++; }
+                }
+                """);
+            Path rsSrc = srcDir.resolve("com/mojang/blaze3d/systems/RenderSystem.java");
+            Files.createDirectories(rsSrc.getParent());
+            Files.writeString(rsSrc, """
+                package com.mojang.blaze3d.systems;
+                public final class RenderSystem {
+                    public record Info(String name, String vendorName, String backendName, String driverInfo) {}
+                    public static final class Dev {
+                        public Info getDeviceInfo() { return new Info("Apple M4", "Apple", "Metal", "3.2"); }
+                    }
+                    public static Dev tryGetDevice() { return new Dev(); }
+                }
+                """);
+            javax.tools.JavaCompiler jc = javax.tools.ToolProvider.getSystemJavaCompiler();
+            check(jc != null, "system JavaCompiler available for Renderpearl/SDL3 test");
+            int rc = jc.run(null, null, null, "--release", "25", "-d", clsDir.toString(),
+                sdlSrc.toString(), surfSrc.toString(), rsSrc.toString());
+            check(rc == 0, "compile synthetic SDLVideo/FrontendGpuSurface/RenderSystem");
+
+            byte[] sdlOrig = Files.readAllBytes(clsDir.resolve("org/lwjgl/sdl/SDLVideo.class"));
+            byte[] surfOrig = Files.readAllBytes(clsDir.resolve("com/mojang/renderpearl/frontend/FrontendGpuSurface.class"));
+            byte[] surfCfg = Files.readAllBytes(clsDir.resolve("com/mojang/renderpearl/frontend/FrontendGpuSurface$Config.class"));
+            byte[] rsOrig = Files.readAllBytes(clsDir.resolve("com/mojang/blaze3d/systems/RenderSystem.class"));
+            byte[] rsDev = Files.readAllBytes(clsDir.resolve("com/mojang/blaze3d/systems/RenderSystem$Dev.class"));
+            byte[] rsInfo = Files.readAllBytes(clsDir.resolve("com/mojang/blaze3d/systems/RenderSystem$Info.class"));
+
+            // 2. Headless SDL3 transform verifies, is idempotent, ORs SDL_WINDOW_HIDDEN (8L), and suppresses SDL_ShowWindow.
+            System.setProperty("marrow.headless", "true");
+            byte[] sdlHl = BenchProbeAgent.transformClass("org/lwjgl/sdl/SDLVideo", sdlOrig);
+            check(sdlHl != null, "headless transformClass patches SDLVideo");
+            var sdlErrs = ClassFile.of().verify(sdlHl);
+            check(sdlErrs.isEmpty(), "headless synthetic SDLVideo verifies: " + sdlErrs);
+            check(BenchProbeAgent.transformClass("org/lwjgl/sdl/SDLVideo", sdlHl) == null, "headless SDLVideo transform is idempotent");
+
+            // 3. FrontendGpuSurface.present() transform verifies and is idempotent.
+            byte[] surfPatched = BenchProbeAgent.transformClass("com/mojang/renderpearl/frontend/FrontendGpuSurface", surfOrig);
+            check(surfPatched != null, "transformClass patches FrontendGpuSurface");
+            var surfErrs = ClassFile.of().verify(surfPatched);
+            check(surfErrs.isEmpty(), "synthetic FrontendGpuSurface verifies: " + surfErrs);
+            check(BenchProbeAgent.transformClass("com/mojang/renderpearl/frontend/FrontendGpuSurface", surfPatched) == null,
+                "FrontendGpuSurface transform is idempotent");
+
+            Map<String, byte[]> classes = Map.of(
+                "org.lwjgl.sdl.SDLVideo", sdlHl,
+                "com.mojang.renderpearl.frontend.FrontendGpuSurface", surfPatched,
+                "com.mojang.renderpearl.frontend.FrontendGpuSurface$Config", surfCfg,
+                "com.mojang.blaze3d.systems.RenderSystem", rsOrig,
+                "com.mojang.blaze3d.systems.RenderSystem$Dev", rsDev,
+                "com.mojang.blaze3d.systems.RenderSystem$Info", rsInfo
+            );
+            ClassLoader cl = new ClassLoader(BenchProbeSelfTest.class.getClassLoader()) {
+                @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
+                    byte[] bytes = classes.get(name);
+                    if (bytes != null) return defineClass(name, bytes, 0, bytes.length);
+                    throw new ClassNotFoundException(name);
+                }
+            };
+
+            Class<?> sdl = cl.loadClass("org.lwjgl.sdl.SDLVideo");
+            long w1 = (Long) sdl.getMethod("SDL_CreateWindow", CharSequence.class, int.class, int.class, long.class)
+                .invoke(null, "mc", 1280, 720, 0x10000000L);
+            check(w1 == 303L, "SDL_CreateWindow CharSequence returns 303");
+            check(((Long) sdl.getField("lastFlags").get(null)).longValue() == 0x10000008L, "SDL_CreateWindow ORs SDL_WINDOW_HIDDEN (8L)");
+            long w2 = (Long) sdl.getMethod("SDL_CreateWindow", ByteBuffer.class, int.class, int.class, long.class)
+                .invoke(null, null, 1280, 720, 2L);
+            check(w2 == 404L, "SDL_CreateWindow ByteBuffer returns 404");
+            check(((Long) sdl.getField("lastFlags").get(null)).longValue() == 10L, "SDL_CreateWindow ByteBuffer ORs SDL_WINDOW_HIDDEN");
+            boolean shown = (Boolean) sdl.getMethod("SDL_ShowWindow", long.class).invoke(null, 303L);
+            check(shown, "headless SDL_ShowWindow returns true");
+            check(((Integer) sdl.getField("showCalls").get(null)).intValue() == 0, "headless SDL_ShowWindow does not invoke original");
+
+            // 4. End-to-end Renderpearl present() sampling records 1280x720 and Metal DeviceInfo without GL11.
+            Path outJson = tmp.resolve("rp-trial.json");
+            System.setProperty("bench.probe.warmup", "1");
+            System.setProperty("bench.probe.frames", "3");
+            System.setProperty("bench.probe.durationMs", "0");
+            System.setProperty("bench.probe.settleMs", "0");
+            System.setProperty("bench.probe.waitChunks", "false");
+            System.setProperty("bench.probe.waitWorld", "false");
+            System.setProperty("bench.probe.delayFrames", "0");
+            System.setProperty("bench.probe.width", "1280");
+            System.setProperty("bench.probe.height", "720");
+            System.setProperty("bench.probe.out", outJson.toString());
+            System.setProperty("bench.probe.verifyPng", "");
+            System.setProperty("bench.probe.quit", "false");
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.setSwapLoader(cl);
+            Class<?> surfCls = cl.loadClass("com.mojang.renderpearl.frontend.FrontendGpuSurface");
+            Object surf = surfCls.getDeclaredConstructor().newInstance();
+            Method mPresent = surfCls.getMethod("present");
+            for (int i = 0; i < 6; i++) mPresent.invoke(surf);
+            check(((Integer) surfCls.getField("presents").get(surf)).intValue() == 6, "wrapped present() calls original every frame");
+            check(BenchProbeAgent.Hook.state == 5, "Renderpearl trial finishes with state=5, got " + BenchProbeAgent.Hook.state);
+            check(BenchProbeAgent.Hook.count == 3, "Renderpearl trial records 3 frames");
+            String json = Files.readString(outJson);
+            check(json.contains("\"gl_width\":1280") && json.contains("\"gl_height\":720"), "Renderpearl viewport read from currentConfiguration(): " + json);
+            check(json.contains("\"gl_vendor\":\"Apple\"") && json.contains("\"gl_renderer\":\"Apple M4\"") && json.contains("\"gl_version\":\"Metal 3.2\""),
+                "Renderpearl DeviceInfo captured: " + json);
+
+            // 5. Real Minecraft 26.4.1 client.jar FrontendGpuSurface.class verification when MARROW_MC_JAR is set.
+            String mcJarEnv = System.getenv("MARROW_MC_JAR");
+            if (mcJarEnv != null && !mcJarEnv.isBlank()) {
+                Path mcJar = Path.of(mcJarEnv);
+                if (Files.isRegularFile(mcJar)) {
+                    try (var ucl = new java.net.URLClassLoader(
+                            new java.net.URL[] { mcJar.toUri().toURL() },
+                            BenchProbeSelfTest.class.getClassLoader());
+                         JarFile jf = new JarFile(mcJar.toFile())) {
+                        var entry = jf.getJarEntry("com/mojang/renderpearl/frontend/FrontendGpuSurface.class");
+                        check(entry != null, "MARROW_MC_JAR contains FrontendGpuSurface.class");
+                        byte[] raw = jf.getInputStream(entry).readAllBytes();
+                        byte[] patched = BenchProbeAgent.transformClass("com/mojang/renderpearl/frontend/FrontendGpuSurface", raw);
+                        check(patched != null, "transforms real 26.4.1 FrontendGpuSurface.class");
+                        ClassHierarchyResolver chr = ClassHierarchyResolver.ofResourceParsing(ucl)
+                            .orElse(ClassHierarchyResolver.defaultResolver())
+                            .orElse(cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(java.lang.constant.ConstantDescs.CD_Object));
+                        var realErrs = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(chr)).verify(patched);
+                        check(realErrs.isEmpty(), "real 26.4.1 FrontendGpuSurface verifies: " + realErrs);
+                        System.out.println("[BenchProbeSelfTest] OK real 26.4.1 FrontendGpuSurface verified ("
+                            + raw.length + " -> " + patched.length + " B)");
+                    }
                 }
             }
         } finally {

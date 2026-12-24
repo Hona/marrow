@@ -18,6 +18,7 @@ import java.util.zip.DeflaterOutputStream;
 public final class BenchProbeAgent {
     private static final String HOOK_BIN = "com.marrow.probe.BenchProbeAgent$Hook", HOOK_INT = "com/marrow/probe/BenchProbeAgent$Hook";
     private static final int GLFW_FOCUSED = 0x00020001, GLFW_VISIBLE = 0x00020004, GLFW_AUTO_ICONIFY = 0x00020006, GLFW_FOCUS_ON_SHOW = 0x0002000C;
+    private static final long SDL_WINDOW_HIDDEN = 0x0000000000000008L;
     private static Class<?> hookClass;
     private static Method mSetSwap, mSetGl, mSetMc, mSetEarly;
     private BenchProbeAgent() {}
@@ -64,7 +65,22 @@ public final class BenchProbeAgent {
             }
             return out;
         }
-        if ("org/lwjgl/sdl/SDLVideo".equals(name)) return patchStatic(buf, "SDL_GL_SwapWindow", "(J)Z", "onSdl");
+        if ("org/lwjgl/sdl/SDLVideo".equals(name)) {
+            byte[] out = patchStatic(buf, "SDL_GL_SwapWindow", "(J)Z", "onSdl");
+            if (isHeadless()) {
+                byte[] base = out != null ? out : buf;
+                byte[] h1 = patchSdlCreateWindowHeadless(base, "(Ljava/lang/CharSequence;IIJ)J", "cs");
+                if (h1 != null) { out = h1; base = h1; }
+                byte[] h2 = patchSdlCreateWindowHeadless(base, "(Ljava/nio/ByteBuffer;IIJ)J", "bb");
+                if (h2 != null) { out = h2; base = h2; }
+                byte[] h3 = patchStaticReturnTrueJZ(base, "SDL_ShowWindow");
+                if (h3 != null) { out = h3; }
+            }
+            return out;
+        }
+        if ("com/mojang/renderpearl/frontend/FrontendGpuSurface".equals(name)) {
+            return patchInstanceVoid(buf, "present", "onRenderpearl");
+        }
         return "org/lwjgl/opengl/Display".equals(name) ? patchStatic(buf, "swapBuffers", "()V", "onDisplay") : null;
     }
     /** Returns true when internalName identifies a supported Minecraft client entry class. */
@@ -255,6 +271,191 @@ public final class BenchProbeAgent {
             return null;
         }
     }
+    /** Renames a non-static ()V method to $$probe$<name> and adds a branchless wrapper calling Hook.<hook>(this). */
+    public static byte[] patchInstanceVoid(byte[] b, String name, String hook) {
+        if (b == null || b.length < 24 || name == null || hook == null || i4(b, 0) != 0xCAFEBABE) return null;
+        try {
+            int cpCount = u2(b, 8), p = 10, ni = 0, di = 0, ci = 0, ei = 0;
+            String renamed = "$$probe$" + name;
+            for (int i = 1; i < cpCount; i++) {
+                int tag = b[p++] & 0xFF;
+                if (tag == 1) {
+                    int len = u2(b, p); p += 2;
+                    if (len <= 64) {
+                        String s = new String(b, p, len, StandardCharsets.ISO_8859_1);
+                        if (renamed.equals(s)) return null;
+                        if (ni == 0 && name.equals(s)) ni = i;
+                        else if (di == 0 && "()V".equals(s)) di = i;
+                        else if (ci == 0 && "Code".equals(s)) ci = i;
+                        else if (ei == 0 && "Exceptions".equals(s)) ei = i;
+                    }
+                    p += len;
+                } else if (tag == 5 || tag == 6) { p += 8; i++; }
+                else if (tag == 3 || tag == 4 || (tag >= 9 && tag <= 12) || tag == 17 || tag == 18) p += 4;
+                else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) p += 2;
+                else if (tag == 15) p += 3; else return null;
+            }
+            if (ni == 0 || di == 0 || ci == 0 || cpCount + 9 >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
+            int cpEnd = p, thisCls = u2(b, p + 2); p += 6; p += u2(b, p) * 2 + 2;
+            int fc = u2(b, p); p += 2; for (int i = 0; i < fc; i++) p = skipMember(b, p);
+            int mcPos = p, mCount = u2(b, p), mStart = p + 2, ts = -1, te = -1, ta = 0, tac = 0; p = mStart;
+            for (int i = 0; i < mCount; i++) {
+                int ms = p, ma = u2(b, p), mn = u2(b, p + 2), md = u2(b, p + 4), ac = u2(b, p + 6); p = skipMember(b, p);
+                if (mn == ni && md == di && (ma & 0x0508) == 0) { ts = ms; te = p; ta = ma; tac = ac; break; }
+            }
+            if (ts < 0) return null;
+            int base = cpCount, oRef = base + 2, hRef = base + 8, oAc = 0, wAc = 0, ap = ts + 8;
+            byte[] code = new byte[] {
+                0x2A, (byte) 0xB7, (byte) (oRef >>> 8), (byte) oRef,
+                0x2A, (byte) 0xB8, (byte) (hRef >>> 8), (byte) hRef,
+                (byte) 0xB1
+            };
+            ByteArrayOutputStream oA = new ByteArrayOutputStream(), wA = new ByteArrayOutputStream(), out = new ByteArrayOutputStream(b.length + 256);
+            for (int i = 0; i < tac; i++, ap += 6 + i4(b, ap + 2)) {
+                int an = u2(b, ap), al = 6 + i4(b, ap + 2);
+                if (an == ci || an == ei) { oA.write(b, ap, al); oAc++; }
+                if (an != ci) { wA.write(b, ap, al); wAc++; }
+            }
+            DataOutputStream d = new DataOutputStream(out);
+            d.write(b, 0, 8); d.writeShort(cpCount + 9); d.write(b, 10, cpEnd - 10);
+            d.writeByte(1); d.writeUTF(renamed);
+            d.writeByte(12); d.writeShort(base); d.writeShort(di);
+            d.writeByte(10); d.writeShort(thisCls); d.writeShort(base + 1);
+            d.writeByte(1); d.writeUTF(HOOK_INT); d.writeByte(7); d.writeShort(base + 3);
+            d.writeByte(1); d.writeUTF(hook); d.writeByte(1); d.writeUTF("(Ljava/lang/Object;)V");
+            d.writeByte(12); d.writeShort(base + 5); d.writeShort(base + 6);
+            d.writeByte(10); d.writeShort(base + 4); d.writeShort(base + 7);
+            d.write(b, cpEnd, mcPos - cpEnd); d.writeShort(mCount + 1); d.write(b, mStart, ts - mStart);
+            d.writeShort((ta & ~7) | 0x1002); d.writeShort(base); d.writeShort(di); d.writeShort(oAc); d.write(oA.toByteArray());
+            d.writeShort(ta & ~0x20); d.writeShort(ni); d.writeShort(di); d.writeShort(wAc + 1);
+            d.writeShort(ci); d.writeInt(12 + code.length); d.writeShort(1); d.writeShort(1);
+            d.writeInt(code.length); d.write(code); d.writeInt(0); d.write(wA.toByteArray()); d.write(b, te, b.length - te);
+            return out.toByteArray();
+        } catch (Throwable t) {
+            System.err.println("[BenchProbe] patchInstanceVoid failed for " + name + ": " + t);
+            return null;
+        }
+    }
+    /** Renames a static SDLVideo.SDL_CreateWindow overload and ORs SDL_WINDOW_HIDDEN into its flags argument. */
+    public static byte[] patchSdlCreateWindowHeadless(byte[] b, String desc, String suffix) {
+        boolean okDesc = "(Ljava/lang/CharSequence;IIJ)J".equals(desc) || "(Ljava/nio/ByteBuffer;IIJ)J".equals(desc);
+        if (b == null || b.length < 24 || !okDesc || suffix == null || suffix.isEmpty() || i4(b, 0) != 0xCAFEBABE) return null;
+        try {
+            int cpCount = u2(b, 8), p = 10, ni = 0, di = 0, ci = 0, ei = 0;
+            String renamed = "$$probe$SDL_CreateWindow$" + suffix;
+            for (int i = 1; i < cpCount; i++) {
+                int tag = b[p++] & 0xFF;
+                if (tag == 1) {
+                    int len = u2(b, p); p += 2;
+                    if (len <= 64) {
+                        String s = new String(b, p, len, StandardCharsets.ISO_8859_1);
+                        if (renamed.equals(s)) return null;
+                        if (ni == 0 && "SDL_CreateWindow".equals(s)) ni = i;
+                        else if (di == 0 && desc.equals(s)) di = i;
+                        else if (ci == 0 && "Code".equals(s)) ci = i;
+                        else if (ei == 0 && "Exceptions".equals(s)) ei = i;
+                    }
+                    p += len;
+                } else if (tag == 5 || tag == 6) { p += 8; i++; }
+                else if (tag == 3 || tag == 4 || (tag >= 9 && tag <= 12) || tag == 17 || tag == 18) p += 4;
+                else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) p += 2;
+                else if (tag == 15) p += 3; else return null;
+            }
+            if (ni == 0 || di == 0 || ci == 0 || cpCount + 5 >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
+            int cpEnd = p, thisCls = u2(b, p + 2); p += 6; p += u2(b, p) * 2 + 2;
+            int fc = u2(b, p); p += 2; for (int i = 0; i < fc; i++) p = skipMember(b, p);
+            int mcPos = p, mCount = u2(b, p), mStart = p + 2, ts = -1, te = -1, ta = 0, tac = 0; p = mStart;
+            for (int i = 0; i < mCount; i++) {
+                int ms = p, ma = u2(b, p), mn = u2(b, p + 2), md = u2(b, p + 4), ac = u2(b, p + 6); p = skipMember(b, p);
+                if (mn == ni && md == di && (ma & 0x0508) == 0x0008) { ts = ms; te = p; ta = ma; tac = ac; break; }
+            }
+            if (ts < 0) return null;
+            int base = cpCount, oRef = base + 2, flagIdx = base + 3, oAc = 0, wAc = 0, ap = ts + 8;
+            byte[] code = new byte[] {
+                0x2A, 0x1B, 0x1C, 0x21,
+                0x14, (byte) (flagIdx >>> 8), (byte) flagIdx,
+                (byte) 0x81,
+                (byte) 0xB8, (byte) (oRef >>> 8), (byte) oRef,
+                (byte) 0xAD
+            };
+            ByteArrayOutputStream oA = new ByteArrayOutputStream(), wA = new ByteArrayOutputStream(), out = new ByteArrayOutputStream(b.length + 256);
+            for (int i = 0; i < tac; i++, ap += 6 + i4(b, ap + 2)) {
+                int an = u2(b, ap), al = 6 + i4(b, ap + 2);
+                if (an == ci || an == ei) { oA.write(b, ap, al); oAc++; }
+                if (an != ci) { wA.write(b, ap, al); wAc++; }
+            }
+            DataOutputStream d = new DataOutputStream(out);
+            d.write(b, 0, 8); d.writeShort(cpCount + 5); d.write(b, 10, cpEnd - 10);
+            d.writeByte(1); d.writeUTF(renamed);
+            d.writeByte(12); d.writeShort(base); d.writeShort(di);
+            d.writeByte(10); d.writeShort(thisCls); d.writeShort(base + 1);
+            d.writeByte(5); d.writeLong(SDL_WINDOW_HIDDEN);
+            d.write(b, cpEnd, mcPos - cpEnd); d.writeShort(mCount + 1); d.write(b, mStart, ts - mStart);
+            d.writeShort((ta & ~7) | 0x1002); d.writeShort(base); d.writeShort(di); d.writeShort(oAc); d.write(oA.toByteArray());
+            d.writeShort(ta & ~0x20); d.writeShort(ni); d.writeShort(di); d.writeShort(wAc + 1);
+            d.writeShort(ci); d.writeInt(12 + code.length); d.writeShort(7); d.writeShort(5);
+            d.writeInt(code.length); d.write(code); d.writeInt(0); d.write(wA.toByteArray()); d.write(b, te, b.length - te);
+            return out.toByteArray();
+        } catch (Throwable t) {
+            System.err.println("[BenchProbe] patchSdlCreateWindowHeadless failed for " + desc + ": " + t);
+            return null;
+        }
+    }
+    /** Renames a static (J)Z method (such as SDL_ShowWindow) and replaces it with a branchless return true in headless mode. */
+    public static byte[] patchStaticReturnTrueJZ(byte[] b, String name) {
+        if (b == null || b.length < 24 || name == null || i4(b, 0) != 0xCAFEBABE) return null;
+        try {
+            int cpCount = u2(b, 8), p = 10, ni = 0, di = 0, ci = 0, ei = 0;
+            String renamed = "$$probe$" + name;
+            for (int i = 1; i < cpCount; i++) {
+                int tag = b[p++] & 0xFF;
+                if (tag == 1) {
+                    int len = u2(b, p); p += 2;
+                    if (len <= 64) {
+                        String s = new String(b, p, len, StandardCharsets.ISO_8859_1);
+                        if (renamed.equals(s)) return null;
+                        if (ni == 0 && name.equals(s)) ni = i;
+                        else if (di == 0 && "(J)Z".equals(s)) di = i;
+                        else if (ci == 0 && "Code".equals(s)) ci = i;
+                        else if (ei == 0 && "Exceptions".equals(s)) ei = i;
+                    }
+                    p += len;
+                } else if (tag == 5 || tag == 6) { p += 8; i++; }
+                else if (tag == 3 || tag == 4 || (tag >= 9 && tag <= 12) || tag == 17 || tag == 18) p += 4;
+                else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) p += 2;
+                else if (tag == 15) p += 3; else return null;
+            }
+            if (ni == 0 || di == 0 || ci == 0 || cpCount + 1 >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
+            int cpEnd = p; p += 6; p += u2(b, p) * 2 + 2;
+            int fc = u2(b, p); p += 2; for (int i = 0; i < fc; i++) p = skipMember(b, p);
+            int mcPos = p, mCount = u2(b, p), mStart = p + 2, ts = -1, te = -1, ta = 0, tac = 0; p = mStart;
+            for (int i = 0; i < mCount; i++) {
+                int ms = p, ma = u2(b, p), mn = u2(b, p + 2), md = u2(b, p + 4), ac = u2(b, p + 6); p = skipMember(b, p);
+                if (mn == ni && md == di && (ma & 0x0508) == 0x0008) { ts = ms; te = p; ta = ma; tac = ac; break; }
+            }
+            if (ts < 0) return null;
+            int base = cpCount, oAc = 0, wAc = 0, ap = ts + 8;
+            byte[] code = new byte[] { 0x04, (byte) 0xAC };
+            ByteArrayOutputStream oA = new ByteArrayOutputStream(), wA = new ByteArrayOutputStream(), out = new ByteArrayOutputStream(b.length + 128);
+            for (int i = 0; i < tac; i++, ap += 6 + i4(b, ap + 2)) {
+                int an = u2(b, ap), al = 6 + i4(b, ap + 2);
+                if (an == ci || an == ei) { oA.write(b, ap, al); oAc++; }
+                if (an != ci) { wA.write(b, ap, al); wAc++; }
+            }
+            DataOutputStream d = new DataOutputStream(out);
+            d.write(b, 0, 8); d.writeShort(cpCount + 1); d.write(b, 10, cpEnd - 10);
+            d.writeByte(1); d.writeUTF(renamed);
+            d.write(b, cpEnd, mcPos - cpEnd); d.writeShort(mCount + 1); d.write(b, mStart, ts - mStart);
+            d.writeShort((ta & ~7) | 0x1002); d.writeShort(base); d.writeShort(di); d.writeShort(oAc); d.write(oA.toByteArray());
+            d.writeShort(ta & ~0x20); d.writeShort(ni); d.writeShort(di); d.writeShort(wAc + 1);
+            d.writeShort(ci); d.writeInt(12 + code.length); d.writeShort(1); d.writeShort(2);
+            d.writeInt(code.length); d.write(code); d.writeInt(0); d.write(wA.toByteArray()); d.write(b, te, b.length - te);
+            return out.toByteArray();
+        } catch (Throwable t) {
+            System.err.println("[BenchProbe] patchStaticReturnTrueJZ failed for " + name + ": " + t);
+            return null;
+        }
+    }
     private static int skipMember(byte[] b, int p) { int c = u2(b, p + 6); p += 8; for (int i = 0; i < c; i++) p += 6 + i4(b, p + 2); return p; }
     private static int u2(byte[] b, int p) { return ((b[p] & 0xFF) << 8) | (b[p + 1] & 0xFF); }
     private static int i4(byte[] b, int p) { return ((b[p] & 0xFF) << 24) | ((b[p + 1] & 0xFF) << 16) | ((b[p + 2] & 0xFF) << 8) | (b[p + 3] & 0xFF); }
@@ -297,6 +498,7 @@ public final class BenchProbeAgent {
         private static volatile Thread renderThread;
         private static String outPath, verifyPngPath, verifyPngSha256, glVendor, glRenderer, glVersion;
         private static ClassLoader swapCl, glCl;
+        private static volatile Object lastSurface;
         private static Method mInst, mSetRenderHand, mHasRenderedAll;
         private static Field fLvl, fScr, fOv, fGameThread, fOpts, fHideGui, fGameRenderer, fRenderHand, fPlayer, fLevelRenderer;
 
@@ -324,7 +526,7 @@ public final class BenchProbeAgent {
             hideHud = Boolean.parseBoolean(System.getProperty("bench.probe.hideHud", "false"));
             hideHand = Boolean.parseBoolean(System.getProperty("bench.probe.hideHand", "false"));
             state = kind = count = glW = glH = startGlW = startGlH = settleCur = boot = mcState = mcInspectRetries = glInfoState = warnMask = 0; warmLeft = warmCfg;
-            lastWin = 0L; rssSteady = rssPeak = commitVm = -1L; coldMs = joinMs = 0.0;
+            lastWin = 0L; lastSurface = null; rssSteady = rssPeak = commitVm = -1L; coldMs = joinMs = 0.0;
             splashDone = finished = verifyPngWritten = earlyDisplaySeen = hudApplied = hudHidden = handHidden = settlePending = false;
             overridesApplied = cameraApplied = timeApplied = rdApplied = false;
             verifyPngSha256 = glVendor = glRenderer = glVersion = null;
@@ -447,6 +649,10 @@ public final class BenchProbeAgent {
         public static void onGlfw(long win) { if (state == 2 && Thread.currentThread() == renderThread) recordFrame(); else slow(1, win); }
         public static void onSdl(long win) { if (state == 3 && Thread.currentThread() == renderThread) recordFrame(); else slow(2, win); }
         public static void onDisplay() { if (state == 4 && Thread.currentThread() == renderThread) recordFrame(); else slow(3, 0L); }
+        public static void onRenderpearl(Object surface) {
+            if (state == 6 && Thread.currentThread() == renderThread) recordFrame();
+            else { if (surface != null) lastSurface = surface; slow(4, 0L); }
+        }
         public static void recordFrame() {
             long now = System.nanoTime(), d = now - prevNs; prevNs = now; int i = count; long[] buf = samples;
             if (i < buf.length) {
@@ -601,7 +807,7 @@ public final class BenchProbeAgent {
             System.out.flush();
             prevNs = System.nanoTime();
             sampleDeadlineNs = sampleDurationNs > 0L ? (prevNs + sampleDurationNs) : 0L;
-            state = 1 + kind;
+            state = kind == 4 ? 6 : (1 + kind);
         }
         private static void emitSplash(long now) { splashDone = true; splashNs = now; coldMs = (now - startNs) * 1e-6; System.out.println("[BenchProbe] splash_done"); System.out.flush(); }
         private static void inspectMcClass() {
@@ -952,7 +1158,49 @@ public final class BenchProbeAgent {
             }
             return null;
         }
+        private static boolean captureRenderpearlDeviceInfo() {
+            ClassLoader[] cls = new ClassLoader[] { swapCl, mcCl, Thread.currentThread().getContextClassLoader() };
+            for (ClassLoader cl : cls) {
+                if (cl == null) continue;
+                try {
+                    Class<?> rs = Class.forName("com.mojang.blaze3d.systems.RenderSystem", false, cl);
+                    Method mTry = optMethod(rs, "tryGetDevice");
+                    if (mTry == null) continue;
+                    Object dev = mTry.invoke(null);
+                    if (dev == null) return false;
+                    Method mInfo = optMethod(dev.getClass(), "getDeviceInfo");
+                    if (mInfo == null) return false;
+                    Object info = mInfo.invoke(dev);
+                    if (info == null) return false;
+                    Class<?> ic = info.getClass();
+                    Method mVendor = optMethod(ic, "vendorName");
+                    Method mName = optMethod(ic, "name");
+                    Method mBackend = optMethod(ic, "backendName");
+                    Method mDriver = optMethod(ic, "driverInfo");
+                    glVendor = mVendor != null ? (String) mVendor.invoke(info) : null;
+                    glRenderer = mName != null ? (String) mName.invoke(info) : null;
+                    String be = mBackend != null ? (String) mBackend.invoke(info) : null;
+                    String dr = mDriver != null ? (String) mDriver.invoke(info) : null;
+                    if (be != null && dr != null && !dr.isEmpty()) glVersion = be + " " + dr;
+                    else glVersion = be != null ? be : dr;
+                    if (glVendor != null || glRenderer != null || glVersion != null) {
+                        glInfoState = 2;
+                        System.out.println("[BenchProbe] gl_renderer=" + cleanLine(glRenderer != null ? glRenderer : "unknown"));
+                        System.out.flush();
+                        return true;
+                    }
+                    return false;
+                } catch (ClassNotFoundException ignored) {
+                    continue;
+                } catch (Throwable t) {
+                    warnOnce(1048576, "Renderpearl DeviceInfo query failed", t);
+                    return false;
+                }
+            }
+            return false;
+        }
         private static void captureGlInfo(boolean finalAttempt) {
+            if (kind == 4 && captureRenderpearlDeviceInfo()) return;
             Class<?> gl = findGl11();
             if (gl == null) {
                 if (finalAttempt) {
@@ -999,6 +1247,24 @@ public final class BenchProbeAgent {
                     Class.forName("org.lwjgl.sdl.SDLVideo", false, cl).getMethod("SDL_GetWindowSizeInPixels", long.class, IntBuffer.class, IntBuffer.class).invoke(null, Long.valueOf(lastWin), w, h);
                     int sw = w.get(0), sh = h.get(0);
                     if (sw > 0 && sh > 0) { glW = sw; glH = sh; }
+                    return;
+                }
+                if (kind == 4 && lastSurface != null) {
+                    Object surf = lastSurface;
+                    Method mCfg = optMethod(surf.getClass(), "currentConfiguration");
+                    if (mCfg != null) {
+                        Object opt = mCfg.invoke(surf);
+                        if (opt instanceof Optional && ((Optional<?>) opt).isPresent()) {
+                            Object cfg = ((Optional<?>) opt).get();
+                            Method mW = optMethod(cfg.getClass(), "width");
+                            Method mH = optMethod(cfg.getClass(), "height");
+                            if (mW != null && mH != null) {
+                                int cw = ((Number) mW.invoke(cfg)).intValue();
+                                int ch = ((Number) mH.invoke(cfg)).intValue();
+                                if (cw > 0 && ch > 0) { glW = cw; glH = ch; }
+                            }
+                        }
+                    }
                     return;
                 }
                 if (kind == 3) {
