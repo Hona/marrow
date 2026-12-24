@@ -140,9 +140,18 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 9, "expected 9 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 16, "expected 16 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 10, "expected 10 dedicated-server target classes, got " + serverTargets.size());
+        check(clientTargets.size() == 18, "expected 18 client target classes, got " + clientTargets.size());
         check(clientTargets.containsAll(serverTargets), "client targets include all server targets");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DEFAULT_ATTRIBUTES, true), "server targets DefaultAttributes");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ENTITY_RENDERERS, false), "client targets EntityRenderers");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ENTITY_RENDERERS, true), "dedicated server skips EntityRenderers");
+        check("marrow.entity_mirror_ring".equals(HostCoreRuntime.CFG_ENTITY_MIRROR_RING), "entity mirror config key");
+        check(HostCoreRuntime.ENTITY_MIRROR_RING_CAPACITY == 512L * 1024L, "entity mirror ring capacity is 512 KiB");
+        check("minecraft:speed".equals(HostCoreRuntime.canonicalVanillaEffectId(1)), "canonicalVanillaEffectId(1)");
+        check(HostCoreRuntime.canonicalVanillaEffectId(0) == null, "canonicalVanillaEffectId(0) is null");
+        McntDefs.EnchantmentDef enc = new McntDefs.EnchantmentDef(0, "marrow:test", 1L, 0, 11, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0);
+        check(McntDefs.synthesizeEnchantmentJson(enc, HostAbi.MC_26_4_1, "marrow:test") != null, "McntDefs accepts MC_26_4_1");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER_LIST, true), "server targets PlayerList");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MINECRAFT, true), "dedicated server skips Minecraft client");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MINECRAFT, false), "client targets Minecraft");
@@ -152,6 +161,61 @@ public final class Mc264HooksTest {
         check(HostAbi.MC_26_4_1 == 260401, "MC_26_4_1 == 260401");
         testDecodeBlocksFromMcnt();
         testVersionPolicy();
+        Path tmpGame = Files.createTempDirectory("marrow-mc264-test-");
+        HostCoreRuntime rt = new HostCoreRuntime(new FfmNativeBackend(), tmpGame, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            byte[] eName = "marrow:drone".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] fName = "marrow:haste".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            int entOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+            int effOff = entOff + McntDefs.STRIDE_ENTITY;
+            int poolOff = effOff + McntDefs.STRIDE_EFFECT;
+            int total = poolOff + eName.length + fName.length;
+            java.nio.ByteBuffer mb = java.nio.ByteBuffer.allocate(total).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            mb.putInt(0, ItemDef88.MCNT_MAGIC);
+            mb.putInt(4, ItemDef88.MCNT_VERSION);
+            mb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+            mb.putLong(16, total);
+            mb.putInt(24, poolOff);
+            mb.putInt(28, eName.length + fName.length);
+            int dEnt = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_ENTITY * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+            mb.putInt(dEnt, entOff);
+            mb.putInt(dEnt + 4, 1);
+            mb.putInt(dEnt + 8, McntDefs.STRIDE_ENTITY);
+            mb.putLong(entOff, Xxh64.hash("marrow:drone"));
+            mb.putInt(entOff + 8, 0);
+            mb.putInt(entOff + 12, eName.length);
+            mb.putFloat(entOff + 16, 0.8f);
+            mb.putFloat(entOff + 20, 0.8f);
+            mb.putFloat(entOff + 24, 0.4f);
+            mb.putFloat(entOff + 28, 30.0f);
+            mb.putFloat(entOff + 32, 0.25f);
+            mb.putFloat(entOff + 36, 4.0f);
+            mb.putFloat(entOff + 40, 2.0f);
+            int dEff = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_EFFECT * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+            mb.putInt(dEff, effOff);
+            mb.putInt(dEff + 4, 1);
+            mb.putInt(dEff + 8, McntDefs.STRIDE_EFFECT);
+            mb.putLong(effOff, Xxh64.hash("marrow:haste"));
+            mb.putInt(effOff + 8, eName.length);
+            mb.putInt(effOff + 12, fName.length);
+            mb.position(poolOff);
+            mb.put(eName);
+            mb.put(fName);
+            rt.loadContentDefs(mb.array());
+            McntDefs.EntityDef[] eds = rt.entityDefs();
+            McntDefs.EffectDef[] fds = rt.effectDefs();
+            check(eds.length == 1 && "marrow:drone".equals(eds[0].id) && eds[0].maxHp == 30.0f, "loadContentDefs parsed EntityDef");
+            check(fds.length == 1 && "marrow:haste".equals(fds[0].id), "loadContentDefs parsed EffectDef");
+            byte[] mem1 = new byte[16];
+            mem1[0] = 'M'; mem1[1] = 'E'; mem1[2] = 'M'; mem1[3] = '1';
+            check(rt.publishEntityMirrorBatch(mem1, 0, mem1.length), "publishEntityMirrorBatch enqueued");
+            check(rt.entityMirrorRing() != null, "entityMirrorRing allocated");
+        } finally {
+            rt.shutdown();
+            Files.walk(tmpGame).sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (java.io.IOException ignored) {}
+            });
+        }
 
         Path jarPath = findMc264Jar();
         int verified = 0;

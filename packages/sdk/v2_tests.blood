@@ -1990,3 +1990,53 @@ test "sim_host_v2_read_clot_section_oversized_leaves_buffer_untouched" {
             && out4[3u64] == 0xCCu8
     }
 }
+
+test "sdk_player_movement_helpers_encode_flags_and_vectors" {
+    assert MOVE_ADD_IMPULSE == (1u32 << 4u32)
+    assert MOVE_UPDATE_FLIGHT == (1u32 << 5u32)
+    assert (MOVE_ADD_IMPULSE & (MOVE_ALLOW_FLIGHT | MOVE_FLYING | MOVE_SET_THRUST | MOVE_NO_FALL_DAMAGE)) == 0u32
+    assert (MOVE_UPDATE_FLIGHT & (MOVE_ALLOW_FLIGHT | MOVE_FLYING | MOVE_SET_THRUST | MOVE_NO_FALL_DAMAGE | MOVE_ADD_IMPULSE)) == 0u32
+
+    let s = sim_new()
+    defer sim_close(move s)
+    let _ = sim_add_player(s, 7u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+
+    provide { SimHost(s) } {
+        assert player_set_velocity(7u32, 1.5f32, -0.5f32, 2.25f32)
+        assert !player_set_velocity(999u32, 1.0f32, 0.0f32, 0.0f32)
+    }
+    let ok_vel: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let p = st.players[0u64]
+        p.move_flags == MOVE_SET_THRUST
+            && p.thrust_x == 1.5f32 && p.thrust_y == -0.5f32 && p.thrust_z == 2.25f32
+            && p.fly_speed == 0.0f32 && p.walk_mult == 0.0f32 && p.step_h == 0.0f32
+    })
+    assert ok_vel
+
+    provide { SimHost(s) } {
+        assert player_add_impulse(7u32, -0.25f32, 0.75f32, 0.0f32)
+    }
+    let ok_imp: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let p = st.players[0u64]
+        p.move_flags == MOVE_ADD_IMPULSE && p.thrust_x == -0.25f32 && p.thrust_y == 0.75f32 && p.thrust_z == 0.0f32
+    })
+    assert ok_imp
+
+    provide { SimHost(s) } {
+        assert player_set_flight(7u32, true, true, 0.125f32)
+    }
+    let ok_fly_on: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let p = st.players[0u64]
+        p.move_flags == (MOVE_UPDATE_FLIGHT | MOVE_ALLOW_FLIGHT | MOVE_FLYING) && p.fly_speed == 0.125f32
+    })
+    assert ok_fly_on
+
+    provide { SimHost(s) } {
+        assert player_set_flight(7u32, false, false, 0.0f32)
+    }
+    let ok_fly_off: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let p = st.players[0u64]
+        p.move_flags == MOVE_UPDATE_FLIGHT && p.fly_speed == 0.0f32
+    })
+    assert ok_fly_off
+}

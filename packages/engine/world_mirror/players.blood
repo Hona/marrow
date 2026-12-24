@@ -816,6 +816,72 @@ pub fn decode_player_snapshot_at(mut pm: PlayerMirror, raw: [u8], off: u64) -> b
     true
 }
 
+/// Updates a player's pose, identity, selected hotbar slot, and game mode without
+/// overwriting existing mirrored inventory `slots`, `inv_gen`, or `name` unless the
+/// player's non-zero UUID changed. Always sets `has_pose = true`.
+///
+/// Rejects `entity_id == 0`, non-finite pose values, or inserting past `MAX_PLAYERS`.
+@budget(max_heap_allocs: 0)
+pub fn upsert_player_pose(
+    mut pm: PlayerMirror,
+    entity_id: u64,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    dim: i32,
+    selected_slot: u8,
+    game_mode: u8,
+) -> bool {
+    if entity_id == 0u64 || !player_pose_finite(x, y, z, yaw, pitch) {
+        return false
+    }
+    let .Some(got) = player_obtain_dense(mut pm, entity_id) else {
+        return false
+    }
+    let du: u64 = got.0
+    let is_new: bool = got.1
+    let prev_hi: u64 = pm.players[du].uuid_hi
+    let prev_lo: u64 = pm.players[du].uuid_lo
+    let prev_known: bool = prev_hi != 0u64 || prev_lo != 0u64
+    let next_known: bool = uuid_hi != 0u64 || uuid_lo != 0u64
+    let identity_changed: bool = !is_new
+        && prev_known
+        && next_known
+        && (prev_hi != uuid_hi || prev_lo != uuid_lo)
+    if identity_changed {
+        pm.players[du].inv_gen = 0u32
+        pm.players[du].name_len = 0u8
+        let ni: u64 = 0u64
+        while ni < PLAYER_NAME_MAX_BYTES {
+            pm.players[du].name[ni] = 0u8
+            ni += 1u64
+        }
+        let ci: u64 = 0u64
+        while ci < PLAYER_TOTAL_SLOTS {
+            pm.players[du].slots[ci] = mirror_stack_empty()
+            ci += 1u64
+        }
+    }
+    if is_new || next_known {
+        pm.players[du].uuid_hi = uuid_hi
+        pm.players[du].uuid_lo = uuid_lo
+    }
+    pm.players[du].dim = dim
+    pm.players[du].x = x
+    pm.players[du].y = y
+    pm.players[du].z = z
+    pm.players[du].yaw = yaw
+    pm.players[du].pitch = pitch
+    pm.players[du].has_pose = true
+    pm.players[du].selected_slot = if selected_slot > PLAYER_MAX_HOTBAR_SLOT { PLAYER_MAX_HOTBAR_SLOT } else { selected_slot }
+    pm.players[du].game_mode = if game_mode > GAME_MODE_SPECTATOR { GAME_MODE_SURVIVAL } else { game_mode }
+    true
+}
+
 /// Decodes a little-endian `PlayerSnapshot` starting at offset `0` in `raw`.
 @budget(max_heap_allocs: 0)
 pub fn decode_player_snapshot(mut pm: PlayerMirror, raw: [u8]) -> bool {

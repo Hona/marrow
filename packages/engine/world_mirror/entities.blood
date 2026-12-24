@@ -884,3 +884,314 @@ pub fn entity_query_box(
     }
     written.to_u32()
 }
+
+/// Intersects a ray starting at `(ox, oy, oz)` in direction `(dx, dy, dz)` (normalized
+/// internally) up to `max_dist` (inclusive) against all mirrored entity AABBs in `dim`,
+/// skipping `ignore_id` when non-zero.
+///
+/// Returns `.Some((entity_id, distance, face))` for the nearest hit (breaking exact distance
+/// ties by lowest `entity_id`), or `.None` for misses, zero-length/non-finite directions,
+/// negative/non-finite `max_dist`, or non-finite origins.
+@budget(max_heap_allocs: 0)
+pub fn entity_raycast(
+    em: EntityMirror,
+    dim: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_dist: f64,
+    ignore_id: u64,
+) -> Option<(u64, f64, u8)> {
+    if em.count == 0u64
+        || !std.f64.is_finite(ox)
+        || !std.f64.is_finite(oy)
+        || !std.f64.is_finite(oz)
+        || !std.f64.is_finite(max_dist)
+        || !(max_dist >= 0.0f64)
+    {
+        return .None
+    }
+    let .Some((ndx, ndy, ndz)) = normalize_dir_f64(dx, dy, dz) else {
+        return .None
+    }
+    let found: bool = false
+    let best_id: u64 = 0u64
+    let best_t: f64 = max_dist
+    let best_face: u8 = FACE_NONE
+    let i: u64 = 0u64
+    while i < em.count {
+        let e: MirroredEntity = em.entities[i]
+        if e.dim == dim && (ignore_id == 0u64 || e.entity_id != ignore_id) {
+            let box_b: SubBox = SubBox {
+                min_x: e.bb_min_x,
+                min_y: e.bb_min_y,
+                min_z: e.bb_min_z,
+                max_x: e.bb_max_x,
+                max_y: e.bb_max_y,
+                max_z: e.bb_max_z,
+            }
+            if intersect_ray_aabb(ox, oy, oz, ndx, ndy, ndz, best_t, box_b) is .Some(sh) {
+                if !found || sh.t < best_t || (sh.t == best_t && e.entity_id < best_id) {
+                    found = true
+                    best_id = e.entity_id
+                    best_t = sh.t
+                    best_face = sh.face
+                }
+            }
+        }
+        i += 1u64
+    }
+    if found { .Some((best_id, best_t, best_face)) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Live MEM1 entity + player-pose batch wire codec (DualSpscRing payload)
+// ---------------------------------------------------------------------------
+
+/// Little-endian magic identifier for a live entity/player mirror batch (`"MEM1"`).
+pub const MEM1_MAGIC: u32 = 0x314D_454Du32
+
+/// `MEM1` header flag bit 0: clear `EntityMirror` before applying this batch's entities.
+pub const MEM1_FLAG_BEGIN_TICK_CLEAR: u16 = 1u16 << 0u16
+
+/// `MEM1` header flag bit 1: remove mirrored players absent from this batch's player list.
+pub const MEM1_FLAG_COMMIT_PLAYERS: u16 = 1u16 << 1u16
+
+/// Fixed little-endian byte size of a `MEM1` batch header (`16` bytes).
+///
+/// Layout: `magic: u32 @ 0`, `flags: u16 @ 4`, `player_count: u16 @ 6`,
+/// `entity_count: u32 @ 8`, `tick: u32 @ 12`.
+pub const MEM1_HEADER_BYTES: u64 = 16u64
+
+/// Fixed little-endian byte size of one `MEM1` player pose record (`64` bytes).
+///
+/// Layout: `entity_id: u64 @ 0`, `uuid_hi: u64 @ 8`, `uuid_lo: u64 @ 16`,
+/// `x: f64 @ 24`, `y: f64 @ 32`, `z: f64 @ 40`, `yaw: f32 @ 48`, `pitch: f32 @ 52`,
+/// `dim: i32 @ 56`, `selected_slot: u8 @ 60`, `game_mode: u8 @ 61`, `pad: u16 @ 62`.
+pub const MEM1_PLAYER_BYTES: u64 = 64u64
+
+/// Fixed little-endian byte size of one `MEM1` entity record (`136` bytes).
+///
+/// Layout: `entity_id: u64 @ 0`, `type_hash: u64 @ 8`, `dim: i32 @ 16`, `flags: u32 @ 20`,
+/// `x: f64 @ 24`, `y: f64 @ 32`, `z: f64 @ 40`, `vx: f64 @ 48`, `vy: f64 @ 56`,
+/// `vz: f64 @ 64`, `bb_min_x: f64 @ 72`, `bb_min_y: f64 @ 80`, `bb_min_z: f64 @ 88`,
+/// `bb_max_x: f64 @ 96`, `bb_max_y: f64 @ 104`, `bb_max_z: f64 @ 112`,
+/// `yaw: f32 @ 120`, `pitch: f32 @ 124`, `health: f32 @ 128`, `pad: u32 @ 132`.
+pub const MEM1_ENTITY_BYTES: u64 = 136u64
+
+/// Maximum accepted `MEM1` batch payload size in bytes (`65,536` bytes, bounded for safe ring draining).
+pub const MEM1_MAX_BATCH_BYTES: u64 = 65536u64
+
+/// Decoded `MEM1` batch header summary.
+@derive(Copy, Eq)
+pub struct EntityMirrorBatchHeader {
+    /// Bitmask of `MEM1_FLAG_*` bits.
+    pub flags: u16
+    /// Number of 64-byte player pose records in the batch.
+    pub player_count: u16
+    /// Number of 136-byte entity records in the batch.
+    pub entity_count: u32
+    /// Monotonic host server tick counter for this batch.
+    pub tick: u32
+}
+
+/// Writes a 16-byte little-endian `MEM1` batch header at `off` in `dst`.
+/// Returns `false` if `dst` is too short.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_header(
+    mut dst: [u8],
+    off: u64,
+    flags: u16,
+    player_count: u16,
+    entity_count: u32,
+    tick: u32,
+) -> bool {
+    if off > dst.len() || dst.len() - off < MEM1_HEADER_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut dst, off + 0u64, MEM1_MAGIC)
+    wire.put_u16_le(mut dst, off + 4u64, flags)
+    wire.put_u16_le(mut dst, off + 6u64, player_count)
+    wire.put_u32_le(mut dst, off + 8u64, entity_count)
+    wire.put_u32_le(mut dst, off + 12u64, tick)
+    true
+}
+
+/// Writes one 64-byte little-endian `MEM1` player pose record at `off` in `dst`.
+/// Returns `false` if `dst` is too short.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_player(
+    mut dst: [u8],
+    off: u64,
+    entity_id: u64,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    dim: i32,
+    selected_slot: u8,
+    game_mode: u8,
+) -> bool {
+    if off > dst.len() || dst.len() - off < MEM1_PLAYER_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, off + 0u64, entity_id)
+    wire.put_u64_le(mut dst, off + 8u64, uuid_hi)
+    wire.put_u64_le(mut dst, off + 16u64, uuid_lo)
+    wire.put_f64_le(mut dst, off + 24u64, x)
+    wire.put_f64_le(mut dst, off + 32u64, y)
+    wire.put_f64_le(mut dst, off + 40u64, z)
+    wire.put_f32_le(mut dst, off + 48u64, yaw)
+    wire.put_f32_le(mut dst, off + 52u64, pitch)
+    wire.put_i32_le(mut dst, off + 56u64, dim)
+    dst[off + 60u64] = selected_slot
+    dst[off + 61u64] = game_mode
+    wire.put_u16_le(mut dst, off + 62u64, 0u16)
+    true
+}
+
+/// Writes one 136-byte little-endian `MEM1` entity record at `off` in `dst`.
+/// Returns `false` if `dst` is too short.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_entity(mut dst: [u8], off: u64, e: MirroredEntity) -> bool {
+    if off > dst.len() || dst.len() - off < MEM1_ENTITY_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, off + 0u64, e.entity_id)
+    wire.put_u64_le(mut dst, off + 8u64, e.type_hash)
+    wire.put_i32_le(mut dst, off + 16u64, e.dim)
+    wire.put_u32_le(mut dst, off + 20u64, e.flags)
+    wire.put_f64_le(mut dst, off + 24u64, e.x)
+    wire.put_f64_le(mut dst, off + 32u64, e.y)
+    wire.put_f64_le(mut dst, off + 40u64, e.z)
+    wire.put_f64_le(mut dst, off + 48u64, e.vx)
+    wire.put_f64_le(mut dst, off + 56u64, e.vy)
+    wire.put_f64_le(mut dst, off + 64u64, e.vz)
+    wire.put_f64_le(mut dst, off + 72u64, e.bb_min_x)
+    wire.put_f64_le(mut dst, off + 80u64, e.bb_min_y)
+    wire.put_f64_le(mut dst, off + 88u64, e.bb_min_z)
+    wire.put_f64_le(mut dst, off + 96u64, e.bb_max_x)
+    wire.put_f64_le(mut dst, off + 104u64, e.bb_max_y)
+    wire.put_f64_le(mut dst, off + 112u64, e.bb_max_z)
+    wire.put_f32_le(mut dst, off + 120u64, e.yaw)
+    wire.put_f32_le(mut dst, off + 124u64, e.pitch)
+    wire.put_f32_le(mut dst, off + 128u64, e.health)
+    wire.put_u32_le(mut dst, off + 132u64, 0u32)
+    true
+}
+
+/// Validates and decodes one `MEM1` batch frame into `em` and `pm`.
+///
+/// Rejects malformed magic, truncated/trailing bytes, or counts exceeding `MAX_PLAYERS` /
+/// `MAX_ENTITIES`. Individual records with `entity_id == 0` or non-finite floats are skipped
+/// cleanly without aborting the batch. Existing player inventory `slots`, `inv_gen`, and
+/// `name` are preserved when updating poses for the same UUID.
+pub fn decode_entity_mirror_batch(
+    mut em: EntityMirror,
+    mut pm: PlayerMirror,
+    raw: [u8],
+) -> Option<EntityMirrorBatchHeader> {
+    if raw.len() < MEM1_HEADER_BYTES || raw.len() > MEM1_MAX_BATCH_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != MEM1_MAGIC {
+        return .None
+    }
+    let flags: u16 = wire.get_u16_le(raw, 4u64)
+    let player_count: u16 = wire.get_u16_le(raw, 6u64)
+    let entity_count: u32 = wire.get_u32_le(raw, 8u64)
+    let tick: u32 = wire.get_u32_le(raw, 12u64)
+    let pc: u64 = player_count.to_u64()
+    let ec: u64 = entity_count.to_u64()
+    if pc > MAX_PLAYERS || ec > MAX_ENTITIES {
+        return .None
+    }
+    let expected: u64 = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES
+    if raw.len() != expected {
+        return .None
+    }
+    if (flags & MEM1_FLAG_BEGIN_TICK_CLEAR) != 0u16 {
+        clear_entities_all(mut em)
+    }
+    let seen_players: [u64; 256] = [0u64; 256]
+    let seen_count: u64 = 0u64
+    let cur: u64 = MEM1_HEADER_BYTES
+    let pi: u64 = 0u64
+    while pi < pc {
+        let eid: u64 = wire.get_u64_le(raw, cur + 0u64)
+        let uuid_hi: u64 = wire.get_u64_le(raw, cur + 8u64)
+        let uuid_lo: u64 = wire.get_u64_le(raw, cur + 16u64)
+        let x: f64 = wire.get_f64_le(raw, cur + 24u64)
+        let y: f64 = wire.get_f64_le(raw, cur + 32u64)
+        let z: f64 = wire.get_f64_le(raw, cur + 40u64)
+        let yaw: f32 = wire.get_f32_le(raw, cur + 48u64)
+        let pitch: f32 = wire.get_f32_le(raw, cur + 52u64)
+        let dim: i32 = wire.get_i32_le(raw, cur + 56u64)
+        let selected_slot: u8 = raw[cur + 60u64]
+        let game_mode: u8 = raw[cur + 61u64]
+        if upsert_player_pose(mut pm, eid, uuid_hi, uuid_lo, x, y, z, yaw, pitch, dim, selected_slot, game_mode) {
+            if seen_count < MAX_PLAYERS {
+                seen_players[seen_count] = eid
+                seen_count += 1u64
+            }
+        }
+        cur += MEM1_PLAYER_BYTES
+        pi += 1u64
+    }
+    if (flags & MEM1_FLAG_COMMIT_PLAYERS) != 0u16 {
+        let existing: [u64; 256] = [0u64; 256]
+        let ex_n: u64 = list_player_ids(pm, mut existing).to_u64()
+        let ei: u64 = 0u64
+        while ei < ex_n {
+            let pid: u64 = existing[ei]
+            let keep: bool = false
+            let si: u64 = 0u64
+            while si < seen_count {
+                if seen_players[si] == pid {
+                    keep = true
+                    break
+                }
+                si += 1u64
+            }
+            if !keep {
+                let _rm: bool = remove_player(mut pm, pid)
+            }
+            ei += 1u64
+        }
+    }
+    let ki: u64 = 0u64
+    while ki < ec {
+        let ent: MirroredEntity = MirroredEntity {
+            entity_id: wire.get_u64_le(raw, cur + 0u64),
+            type_hash: wire.get_u64_le(raw, cur + 8u64),
+            dim: wire.get_i32_le(raw, cur + 16u64),
+            flags: wire.get_u32_le(raw, cur + 20u64),
+            x: wire.get_f64_le(raw, cur + 24u64),
+            y: wire.get_f64_le(raw, cur + 32u64),
+            z: wire.get_f64_le(raw, cur + 40u64),
+            vx: wire.get_f64_le(raw, cur + 48u64),
+            vy: wire.get_f64_le(raw, cur + 56u64),
+            vz: wire.get_f64_le(raw, cur + 64u64),
+            bb_min_x: wire.get_f64_le(raw, cur + 72u64),
+            bb_min_y: wire.get_f64_le(raw, cur + 80u64),
+            bb_min_z: wire.get_f64_le(raw, cur + 88u64),
+            bb_max_x: wire.get_f64_le(raw, cur + 96u64),
+            bb_max_y: wire.get_f64_le(raw, cur + 104u64),
+            bb_max_z: wire.get_f64_le(raw, cur + 112u64),
+            yaw: wire.get_f32_le(raw, cur + 120u64),
+            pitch: wire.get_f32_le(raw, cur + 124u64),
+            health: wire.get_f32_le(raw, cur + 128u64),
+            generation: 0u32,
+        }
+        let _up: bool = upsert_entity(mut em, ent)
+        cur += MEM1_ENTITY_BYTES
+        ki += 1u64
+    }
+    .Some(EntityMirrorBatchHeader { flags, player_count, entity_count, tick })
+}

@@ -40,6 +40,10 @@ pub const RT_DISPATCH_ERR_REENTRANT: u32 = 0x8000_0000u32
 /// descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears the binding).
 pub const CFG_PORT_MIRROR_RING: str = "marrow.port_mirror_ring"
 
+/// Config key carrying the host-published off-heap live entity/player mirror (`MEM1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_ENTITY_MIRROR_RING: str = "marrow.entity_mirror_ring"
+
 /// Optional `OP_NET_RECV` flag bit (`16 B` request payload) requesting a non-destructive peek
 /// without advancing `RING_READ_OFF` (leaving the queued packet for subsequent readers).
 pub const NET_RECV_FLAG_PEEK: u32 = 1u32 << 0u32
@@ -508,6 +512,12 @@ pub struct HostBridge {
     pub port_mirror_ring_len: u64
     /// Cached raw `CFG_PORT_MIRROR_RING` descriptor matching `(port_mirror_ring_addr, port_mirror_ring_len)`.
     pub port_mirror_ring_cfg: str
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_ENTITY_MIRROR_RING` (`0` when unset).
+    pub entity_mirror_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_ENTITY_MIRROR_RING`.
+    pub entity_mirror_ring_len: u64
+    /// Cached raw `CFG_ENTITY_MIRROR_RING` descriptor matching `(entity_mirror_ring_addr, entity_mirror_ring_len)`.
+    pub entity_mirror_ring_cfg: str
 }
 
 /// Active in-memory `.mvid` (`MVID1`) lossless stream accumulator flushed atomically on stop.
@@ -865,6 +875,9 @@ pub fn HostBridge.new() -> HostBridge {
         port_mirror_ring_addr: 0u64,
         port_mirror_ring_len: 0u64,
         port_mirror_ring_cfg: "",
+        entity_mirror_ring_addr: 0u64,
+        entity_mirror_ring_len: 0u64,
+        entity_mirror_ring_cfg: "",
     }
 }
 

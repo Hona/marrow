@@ -320,12 +320,16 @@ priv fn rt_clamp_i64_to_i32_pos(v: i64) -> i32 {
 }
 
 priv fn rt_resolve_player_entity_id(b: HostBridge, player_id: u32) -> u64 {
-    let raw: u64 = player_id.to_u64()
-    if raw == 0u64 {
-        return 0u64
+    if player_id == marrow.LOCAL_PLAYER_ID {
+        return b.local_player_entity_id
     }
+    let raw: u64 = player_id.to_u64()
     if world_mirror.player_exists(b.world_mirror.players, raw) {
         return raw
+    }
+    let gen1: u64 = (1u64 << 32u64) | raw
+    if world_mirror.player_exists(b.world_mirror.players, gen1) {
+        return gen1
     }
     if b.local_player_entity_id != 0u64
         && (b.local_player_entity_id & 0xFFFF_FFFFu64) == raw
@@ -672,7 +676,10 @@ priv fn rtw_sees_sky(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> bool {
 }
 
 priv fn rtw_warn_entity_mirror_unwired(mut b: HostBridge) needs { sys.SysC } {
-    if b.warned_entity_mirror_unwired || world_mirror.entity_count(b.world_mirror.entities) != 0u64 {
+    if b.warned_entity_mirror_unwired
+        || b.entity_mirror_ring_addr != 0u64
+        || world_mirror.entity_count(b.world_mirror.entities) != 0u64
+    {
         return
     }
     b.warned_entity_mirror_unwired = true
@@ -714,6 +721,7 @@ priv fn rtw_entity_query_box(
     let lz: f64 = if min_p.z <= max_p.z { min_p.z } else { max_p.z }
     let hz: f64 = if min_p.z <= max_p.z { max_p.z } else { min_p.z }
     if rt_bridge_uses_live_world(b) {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
         rtw_warn_entity_mirror_unwired(mut b)
         let ids: Vec<u64> = Vec.filled<u64>(cap, 0u64)
         let got: u32 = world_mirror.entity_query_box(
@@ -802,6 +810,8 @@ priv fn rtw_player_slot_get(b: HostBridge, player_id: u32, slot: u16) -> marrow.
 }
 
 priv const RT_PORT_MIRROR_DRAIN_MAX: u32 = 256u32
+priv const RT_ENTITY_MIRROR_DRAIN_MAX: u32 = 256u32
+priv const RT_SYNC_PLAYER_LOCOMOTION: u16 = 0x4000u16
 priv const RT_VCAT_CFG_KEY: str = "ui.vanilla_catalog_vcat_hex"
 priv const RT_VCAT_MAGIC: u32 = 0x54414356u32
 priv const RT_VCAT_HEADER_BYTES: u64 = 16u64
@@ -1035,6 +1045,139 @@ pub fn rt_sync_port_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.Sys
             DIAG_NO_MOD_SLOT,
             "PORT_MIRROR_RING_CORRUPT",
             "corrupt header or record framing in marrow.port_mirror_ring",
+        )
+    }
+    applied
+}
+
+/// Drains up to `max_records` host-published `MEM1` entity and player-pose batches from the
+/// off-heap `DualSpscRing` at `(ring_addr, ring_len)` into `wm`.
+///
+/// Returns `0` with zero heap allocations when the ring is empty, invalid, or corrupt.
+/// Malformed or oversized records are popped and discarded to prevent head-of-line deadlock.
+pub fn rt_drain_entity_mirror_ring(
+    mut wm: world_mirror.WorldMirror,
+    ring_addr: u64,
+    ring_len: u64,
+    max_records: u32,
+) -> u32 needs { sys.SysC } {
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || max_records == 0u32
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u32
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u32
+    }
+    let first_len: i64 = dual_ring_peek_len(ring_addr)
+    if first_len == DUAL_RING_EMPTY || first_len == DUAL_RING_CORRUPT {
+        return 0u32
+    }
+    let buf: Vec<u8> = Vec.new<u8>()
+    let applied: u32 = 0u32
+    let seen: u32 = 0u32
+    let cur_len: i64 = first_len
+    while seen < max_records && cur_len >= 0i64 {
+        seen += 1u32
+        let rec_len: u64 = cur_len.to_u64()
+        let framed_ok: bool = rec_len >= world_mirror.MEM1_HEADER_BYTES
+            && rec_len <= world_mirror.MEM1_MAX_BATCH_BYTES
+        if !framed_ok {
+            let drop_buf: [u8; 0] = []
+            let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
+        } else {
+            while buf.len() < rec_len {
+                buf.push(0u8)
+            }
+            let bv = buf.view_of_mut()
+            let got: i64 = dual_ring_pop(ring_addr, mut bv[0u64..rec_len])
+            if got == cur_len {
+                if world_mirror.decode_entity_mirror_batch(
+                    mut wm.entities,
+                    mut wm.players,
+                    buf.view_of()[0u64..rec_len],
+                ).is_some() {
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        }
+        cur_len = dual_ring_peek_len(ring_addr)
+    }
+    applied
+}
+
+/// Synchronizes `b.world_mirror` entities and player poses from the host-published
+/// `CFG_ENTITY_MIRROR_RING` (`"marrow.entity_mirror_ring"`) `DualSpscRing` in live mode.
+///
+/// Caches the parsed `(addr, len)` descriptor on `HostBridge` and clears it when removed or
+/// empty. Also refreshes `b.local_player_entity_id` from `HF_LOCAL_PLAYER_ENTITY` when unset.
+/// Returns the number of `MEM1` batches applied.
+pub fn rt_sync_entity_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if !rt_bridge_uses_live_world(b) {
+        return 0u32
+    }
+    if b.local_player_entity_id == 0u64 && b.frame_addr != 0u64 {
+        b.local_player_entity_id = raw_read_u64(b.frame_addr + wire.HF_LOCAL_PLAYER_ENTITY)
+    }
+    let cfg_opt: Option<str> = b.config.lookup(CFG_ENTITY_MIRROR_RING)
+    match cfg_opt {
+        .None => {
+            if b.entity_mirror_ring_addr != 0u64 || b.entity_mirror_ring_cfg.len() > 0u64 {
+                b.entity_mirror_ring_addr = 0u64
+                b.entity_mirror_ring_len = 0u64
+                b.entity_mirror_ring_cfg = ""
+            }
+            return 0u32
+        },
+        .Some(raw_cfg) => {
+            if raw_cfg.len() == 0u64 {
+                if b.entity_mirror_ring_addr != 0u64 || b.entity_mirror_ring_cfg.len() > 0u64 {
+                    b.entity_mirror_ring_addr = 0u64
+                    b.entity_mirror_ring_len = 0u64
+                    b.entity_mirror_ring_cfg = ""
+                }
+                return 0u32
+            }
+            if raw_cfg != b.entity_mirror_ring_cfg {
+                b.entity_mirror_ring_cfg = raw_cfg.clone()
+                match rt_parse_ring_desc(raw_cfg) {
+                    .Some((addr, len)) => {
+                        b.entity_mirror_ring_addr = addr
+                        b.entity_mirror_ring_len = len
+                    },
+                    .None => {
+                        b.entity_mirror_ring_addr = 0u64
+                        b.entity_mirror_ring_len = 0u64
+                    },
+                }
+            }
+        },
+    }
+    if b.entity_mirror_ring_addr == 0u64 {
+        return 0u32
+    }
+    let applied: u32 = rt_drain_entity_mirror_ring(
+        mut b.world_mirror,
+        b.entity_mirror_ring_addr,
+        b.entity_mirror_ring_len,
+        RT_ENTITY_MIRROR_DRAIN_MAX,
+    )
+    if applied == 0u32
+        && b.diag_ring_addr != 0u64
+        && dual_ring_peek_len(b.entity_mirror_ring_addr) == DUAL_RING_CORRUPT
+    {
+        let _d: bool = dual_ring_diag_push(
+            b.diag_ring_addr,
+            DIAG_SEV_WARN,
+            DIAG_NO_MOD_SLOT,
+            "ENTITY_MIRROR_RING_CORRUPT",
+            "corrupt header or record framing in marrow.entity_mirror_ring",
         )
     }
     applied
@@ -2086,12 +2229,16 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
     fn player_list(mut out: [u32]) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        }
         rtw_player_list(b, mut out)
     }
     fn player_pose(player_id: u32) -> Option<(marrow.Vec3d, f32, f32)> {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
         if rt_bridge_uses_live_world(b) {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
             let eid: u64 = rt_resolve_player_entity_id(b, player_id)
             let .Some(p) = world_mirror.get_player(b.world_mirror.players, eid) else {
                 return .None
@@ -2113,6 +2260,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
         if rt_bridge_uses_live_world(b) {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
             let eid: u64 = rt_resolve_player_entity_id(b, player_id)
             let .Some(p) = world_mirror.get_player(b.world_mirror.players, eid) else {
                 return .None
@@ -2134,6 +2282,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
         if rt_bridge_uses_live_world(b) {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
             let eid: u64 = rt_resolve_player_entity_id(b, player_id)
             let .Some(p) = world_mirror.get_player(b.world_mirror.players, eid) else {
                 return .None
@@ -2301,6 +2450,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         defer std.hot.box_put<HostBridge>(h, move b)
         let live: bool = rt_bridge_uses_live_world(b)
         if live {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
             let eid: u64 = rt_resolve_player_entity_id(b, player_id)
             if world_mirror.get_player(b.world_mirror.players, eid) is .None {
                 return false
@@ -2374,14 +2524,50 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         vy: f32,
         vz: f32,
     ) -> bool {
+        if !std.f32.is_finite(fly_speed)
+            || !std.f32.is_finite(walk_mult)
+            || !std.f32.is_finite(step_h)
+            || !std.f32.is_finite(vx)
+            || !std.f32.is_finite(vy)
+            || !std.f32.is_finite(vz)
+        {
+            return false
+        }
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
         if rt_bridge_uses_live_world(b) {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
             let eid: u64 = rt_resolve_player_entity_id(b, player_id)
-            if !world_mirror.player_exists(b.world_mirror.players, eid) {
+            let is_local: bool = player_id == marrow.LOCAL_PLAYER_ID
+                || (b.local_player_entity_id != 0u64 && eid == b.local_player_entity_id)
+            let known: bool = world_mirror.player_exists(b.world_mirror.players, eid)
+                || (is_local && eid != 0u64)
+            if !known {
                 return false
             }
-            b.out_flags = b.out_flags | wire.OUT_MOVEMENT_OVERRIDE
+            if b.frame_addr != 0u64 && is_local {
+                raw_write_u32(b.frame_addr + wire.HF_OUT_MOVE_FLAGS, flags)
+                raw_write_f32(b.frame_addr + wire.HF_OUT_MOVE_FLY_SPEED, fly_speed)
+                raw_write_f32(b.frame_addr + wire.HF_OUT_MOVE_WALK_MULT, walk_mult)
+                raw_write_f32(b.frame_addr + wire.HF_OUT_MOVE_STEP_H, step_h)
+                raw_write_f32(b.frame_addr + wire.HF_OUT_MOVE_THRUST, vx)
+                raw_write_f32(b.frame_addr + wire.HF_OUT_MOVE_THRUST + 4u64, vy)
+                raw_write_f32(b.frame_addr + wire.HF_OUT_MOVE_THRUST + 8u64, vz)
+                b.out_flags = b.out_flags | wire.OUT_MOVEMENT_OVERRIDE
+            }
+            if rt_bridge_has_cmd_ring(b) {
+                let payload: [u8; 34] = [0u8; 34]
+                wire.put_u32_le(mut payload, 0u64, (eid & 0xFFFF_FFFFu64).to_u32())
+                wire.put_u16_le(mut payload, 4u64, RT_SYNC_PLAYER_LOCOMOTION)
+                wire.put_u32_le(mut payload, 6u64, flags)
+                wire.put_f32_le(mut payload, 10u64, fly_speed)
+                wire.put_f32_le(mut payload, 14u64, walk_mult)
+                wire.put_f32_le(mut payload, 18u64, step_h)
+                wire.put_f32_le(mut payload, 22u64, vx)
+                wire.put_f32_le(mut payload, 26u64, vy)
+                wire.put_f32_le(mut payload, 30u64, vz)
+                let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_ENTITY_SYNC, 0u16, payload)
+            }
             return true
         }
         let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
@@ -2401,6 +2587,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
         if rt_bridge_uses_live_world(b) {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
             let eid: u64 = rt_resolve_player_entity_id(b, player_id)
             let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
             if !world_mirror.player_exists(b.world_mirror.players, eid) || safe_in <= 0.0f32 {
@@ -2562,7 +2749,10 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
         let ok: bool = if rt_bridge_uses_live_world(b) {
-            world_mirror.remove_entity(mut b.world_mirror.entities, id.bits)
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+            let removed: bool = world_mirror.remove_entity(mut b.world_mirror.entities, id.bits)
+            let is_transient: bool = (id.bits >> 32u64).to_u32() == RT_TRANSIENT_ENTITY_GEN
+            removed || (is_transient && (id.bits & 0xFFFF_FFFFu64) != 0u64)
         } else {
             ai.EntityWorld.despawn(mut b.sim.entities, id)
         }
@@ -3246,11 +3436,17 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
     fn player_list(mut out: [u32]) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        }
         rtw_player_list(b, mut out)
     }
     fn player_slot_get(player_id: u32, slot: u16) -> marrow.StackHandle {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) && b.local_player_entity_id == 0u64 && b.frame_addr != 0u64 {
+            b.local_player_entity_id = raw_read_u64(b.frame_addr + wire.HF_LOCAL_PLAYER_ENTITY)
+        }
         rtw_player_slot_get(b, player_id, slot)
     }
     fn port_slot_get(dim: i32, x: i32, y: i32, z: i32, face: u8, slot: u16) -> marrow.StackHandle {
@@ -3261,6 +3457,9 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
     fn player_pos(player_id: u32) -> marrow.Vec3d {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        }
         if player_id == marrow.LOCAL_PLAYER_ID {
             return rtw_player_pos(b)
         }
@@ -3283,6 +3482,9 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
     fn player_dim(player_id: u32) -> i32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
+        if rt_bridge_uses_live_world(b) {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        }
         if player_id == marrow.LOCAL_PLAYER_ID {
             return rtw_player_dim(b)
         }
@@ -3345,6 +3547,7 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer std.hot.box_put<HostBridge>(h, move b)
         let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
         if rt_bridge_uses_live_world(b) {
+            let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
             let is_player: bool = target.bits != 0u64
                 && world_mirror.player_exists(b.world_mirror.players, target.bits)
             let exists: bool = is_player

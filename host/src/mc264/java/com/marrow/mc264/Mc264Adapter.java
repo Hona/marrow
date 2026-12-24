@@ -9,18 +9,30 @@ import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.OffHeapRegion;
 import com.marrow.hostcore.VersionPolicy;
+import com.marrow.hostcore.Xxh64;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.Window;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
+import net.minecraft.client.renderer.entity.EntityRendererProvider;
+import net.minecraft.client.renderer.entity.NoopRenderer;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
+import net.minecraft.core.WritableRegistry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
@@ -33,15 +45,30 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.damagesource.DamageType;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
+import net.minecraft.world.entity.player.Abilities;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.Rarity;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.LevelResource;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
@@ -59,6 +86,37 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final RenderpearlWorldBridge worldBridge = new RenderpearlWorldBridge();
     private volatile Minecraft client;
     private volatile MinecraftServer server;
+    private static final int MEM1_MAGIC = 0x314D_454D;
+    private static final int MEM1_FLAG_BEGIN_TICK_CLEAR = 1 << 0;
+    private static final int MEM1_FLAG_COMMIT_PLAYERS = 1 << 1;
+    private static final int MEM1_HEADER_BYTES = 16;
+    private static final int MEM1_PLAYER_BYTES = 64;
+    private static final int MEM1_ENTITY_BYTES = 136;
+    private static final int MEM1_MAX_PLAYERS = 256;
+    private static final int MEM1_MAX_ENTITIES_PER_BATCH = 400;
+    private static final int MEM1_TARGET_BATCH_BYTES = 61440;
+
+    private static final int SYNC_PLAYER_LOCOMOTION = 0x4000;
+    private static final int MOVE_ALLOW_FLIGHT = 1 << 0;
+    private static final int MOVE_FLYING = 1 << 1;
+    private static final int MOVE_SET_THRUST = 1 << 2;
+    private static final int MOVE_NO_FALL_DAMAGE = 1 << 3;
+    private static final int MOVE_ADD_IMPULSE = 1 << 4;
+    private static final int MOVE_UPDATE_FLIGHT = 1 << 5;
+    private static final float DEFAULT_WALKING_SPEED = 0.1f;
+    private static final long TRANSIENT_ENTITY_GEN = 0x8000_0000L;
+    private static final long GENERIC_DAMAGE_HASH = Xxh64.hash("minecraft:generic");
+
+    private final ConcurrentHashMap<Integer, EntityType<MarrowEntity>> registeredEntitiesByDefId = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<EntityType<?>, McntDefs.EntityDef> registeredEntityDefsByType = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<EntityType<?>, AttributeSupplier> entityAttributes = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Integer> transientToMcId = new ConcurrentHashMap<>();
+    private final HashMap<EntityType<?>, Long> entityTypeHashes = new HashMap<>();
+    private final ArrayList<Entity> mirrorEntities = new ArrayList<>(256);
+    private final byte[] mirrorBatchBuf = new byte[64 * 1024];
+    private Map<Long, Holder.Reference<DamageType>> damageTypeByHash;
+    private int mirrorTick;
+
     private volatile boolean marrowScreenOpen;
     private int lastFbWidth;
     private int lastFbHeight;
@@ -144,6 +202,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (active == this) {
             active = null;
         }
+        transientToMcId.clear();
+        damageTypeByHash = null;
         client = null;
         server = null;
     }
@@ -202,12 +262,267 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return key != null ? key.toString() : "minecraft:air";
     }
 
+    static long liveEntityId(int mcId) {
+        return (1L << 32) | Integer.toUnsignedLong(mcId);
+    }
+
+    private static int le16(byte[] b, int i) {
+        return (b[i] & 0xFF) | ((b[i + 1] & 0xFF) << 8);
+    }
+
     private static int le32(byte[] b, int i) {
         return (b[i] & 0xFF) | ((b[i + 1] & 0xFF) << 8) | ((b[i + 2] & 0xFF) << 16) | ((b[i + 3] & 0xFF) << 24);
     }
 
     private static long le64(byte[] b, int i) {
         return (le32(b, i) & 0xFFFF_FFFFL) | ((le32(b, i + 4) & 0xFFFF_FFFFL) << 32);
+    }
+
+    private static void putLe16(byte[] b, int i, int v) {
+        b[i] = (byte) v;
+        b[i + 1] = (byte) (v >>> 8);
+    }
+
+    private static void putLe32(byte[] b, int i, int v) {
+        b[i] = (byte) v;
+        b[i + 1] = (byte) (v >>> 8);
+        b[i + 2] = (byte) (v >>> 16);
+        b[i + 3] = (byte) (v >>> 24);
+    }
+
+    private static void putLe64(byte[] b, int i, long v) {
+        putLe32(b, i, (int) v);
+        putLe32(b, i + 4, (int) (v >>> 32));
+    }
+
+    private static Entity findEntityByMcId(MinecraftServer srv, int mcId) {
+        for (ServerLevel lvl : srv.getAllLevels()) {
+            Entity e = lvl.getEntity(mcId);
+            if (e != null) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    private Entity resolveTargetEntity(MinecraftServer srv, long rawIdBits, int lowId) {
+        if (srv == null) {
+            return null;
+        }
+        if ((rawIdBits >>> 32) == TRANSIENT_ENTITY_GEN) {
+            Integer mapped = transientToMcId.get(rawIdBits);
+            if (mapped == null) {
+                return null;
+            }
+            Entity e = findEntityByMcId(srv, mapped);
+            if (e == null || e.isRemoved()) {
+                transientToMcId.remove(rawIdBits, mapped);
+                return null;
+            }
+            return e;
+        }
+        return findEntityByMcId(srv, lowId);
+    }
+
+    private Map<Long, Holder.Reference<DamageType>> ensureDamageTypes(MinecraftServer srv) {
+        Map<Long, Holder.Reference<DamageType>> cached = this.damageTypeByHash;
+        if (cached != null) {
+            return cached;
+        }
+        HashMap<Long, Holder.Reference<DamageType>> built = new HashMap<>(64);
+        Optional<Registry<DamageType>> regOpt = srv.registryAccess().lookup(Registries.DAMAGE_TYPE);
+        if (regOpt.isPresent()) {
+            regOpt.get().listElements().forEach(ref ->
+                built.put(Xxh64.hash(ref.key().identifier().toString()), ref));
+        }
+        this.damageTypeByHash = built;
+        return built;
+    }
+
+    private static void applyPlayerLocomotion(
+        Entity target,
+        int moveFlags,
+        float flySpeed,
+        float walkMult,
+        float stepH,
+        float vx,
+        float vy,
+        float vz
+    ) {
+        if (target == null
+            || !Float.isFinite(flySpeed)
+            || !Float.isFinite(walkMult)
+            || !Float.isFinite(stepH)
+            || !Float.isFinite(vx)
+            || !Float.isFinite(vy)
+            || !Float.isFinite(vz)) {
+            return;
+        }
+        if (target instanceof Player player) {
+            Abilities ab = player.getAbilities();
+            boolean abilitiesChanged = false;
+            if ((moveFlags & MOVE_UPDATE_FLIGHT) != 0) {
+                boolean allow = (moveFlags & MOVE_ALLOW_FLIGHT) != 0;
+                boolean flying = allow && (moveFlags & MOVE_FLYING) != 0;
+                if (ab.mayfly != allow || ab.flying != flying) {
+                    ab.mayfly = allow;
+                    ab.flying = flying;
+                    abilitiesChanged = true;
+                }
+            } else {
+                if ((moveFlags & MOVE_ALLOW_FLIGHT) != 0 && !ab.mayfly) {
+                    ab.mayfly = true;
+                    abilitiesChanged = true;
+                }
+                if ((moveFlags & MOVE_FLYING) != 0) {
+                    if (!ab.mayfly) {
+                        ab.mayfly = true;
+                        abilitiesChanged = true;
+                    }
+                    if (!ab.flying) {
+                        ab.flying = true;
+                        abilitiesChanged = true;
+                    }
+                }
+            }
+            if (flySpeed > 0.0f && ab.getFlyingSpeed() != flySpeed) {
+                ab.setFlyingSpeed(flySpeed);
+                abilitiesChanged = true;
+            }
+            if (walkMult > 0.0f) {
+                float targetWalk = DEFAULT_WALKING_SPEED * walkMult;
+                if (ab.getWalkingSpeed() != targetWalk) {
+                    ab.setWalkingSpeed(targetWalk);
+                    abilitiesChanged = true;
+                }
+            }
+            if (abilitiesChanged) {
+                player.onUpdateAbilities();
+            }
+            if (stepH > 0.0f) {
+                AttributeInstance stepAttr = player.getAttribute(Attributes.STEP_HEIGHT);
+                if (stepAttr != null) {
+                    stepAttr.setBaseValue(stepH);
+                }
+            }
+            if ((moveFlags & MOVE_NO_FALL_DAMAGE) != 0) {
+                player.resetFallDistance();
+            }
+        }
+        if ((moveFlags & MOVE_SET_THRUST) != 0) {
+            target.setDeltaMovement(vx, vy, vz);
+            target.syncVelocity = true;
+        } else if ((moveFlags & MOVE_ADD_IMPULSE) != 0) {
+            target.push(vx, vy, vz);
+            target.syncVelocity = true;
+        }
+    }
+
+    private long entityTypeHash(EntityType<?> type) {
+        Long cached = entityTypeHashes.get(type);
+        if (cached != null) {
+            return cached;
+        }
+        Identifier key = BuiltInRegistries.ENTITY_TYPE.getKey(type);
+        long h = key != null ? Xxh64.hash(key.toString()) : 0L;
+        entityTypeHashes.put(type, h);
+        return h;
+    }
+
+    private void streamEntityMirror(MinecraftServer srv) {
+        List<ServerPlayer> players = srv.getPlayerList().getPlayers();
+        int pCount = Math.min(players.size(), MEM1_MAX_PLAYERS);
+        mirrorEntities.clear();
+        for (ServerLevel lvl : srv.getAllLevels()) {
+            for (Entity e : lvl.getAllEntities()) {
+                if (e != null && !e.isRemoved()) {
+                    mirrorEntities.add(e);
+                }
+            }
+        }
+        int totalEntities = mirrorEntities.size();
+        int tick = ++mirrorTick;
+        int cursor = 0;
+        boolean first = true;
+        byte[] buf = mirrorBatchBuf;
+        try {
+            do {
+                int pc = first ? pCount : 0;
+                int maxE = Math.min(
+                    MEM1_MAX_ENTITIES_PER_BATCH,
+                    Math.max(0, (MEM1_TARGET_BATCH_BYTES - MEM1_HEADER_BYTES - pc * MEM1_PLAYER_BYTES) / MEM1_ENTITY_BYTES)
+                );
+                int ec = Math.min(maxE, totalEntities - cursor);
+                int batchFlags = first ? (MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS) : 0;
+                int totalLen = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES;
+                putLe32(buf, 0, MEM1_MAGIC);
+                putLe16(buf, 4, batchFlags);
+                putLe16(buf, 6, pc);
+                putLe32(buf, 8, ec);
+                putLe32(buf, 12, tick);
+                int pos = MEM1_HEADER_BYTES;
+                for (int i = 0; i < pc; i++) {
+                    ServerPlayer sp = players.get(i);
+                    UUID uuid = sp.getUUID();
+                    putLe64(buf, pos, liveEntityId(sp.getId()));
+                    putLe64(buf, pos + 8, uuid != null ? uuid.getMostSignificantBits() : 0L);
+                    putLe64(buf, pos + 16, uuid != null ? uuid.getLeastSignificantBits() : 0L);
+                    putLe64(buf, pos + 24, Double.doubleToRawLongBits(sp.getX()));
+                    putLe64(buf, pos + 32, Double.doubleToRawLongBits(sp.getY()));
+                    putLe64(buf, pos + 40, Double.doubleToRawLongBits(sp.getZ()));
+                    putLe32(buf, pos + 48, Float.floatToRawIntBits(sp.getYRot()));
+                    putLe32(buf, pos + 52, Float.floatToRawIntBits(sp.getXRot()));
+                    putLe32(buf, pos + 56, dimensionId(sp.level()));
+                    buf[pos + 60] = sp.getInventory() != null ? (byte) sp.getInventory().getSelectedSlot() : 0;
+                    GameType gm = sp.gameMode();
+                    buf[pos + 61] = gm != null ? (byte) gm.getId() : 0;
+                    putLe16(buf, pos + 62, 0);
+                    pos += MEM1_PLAYER_BYTES;
+                }
+                for (int i = 0; i < ec; i++) {
+                    Entity e = mirrorEntities.get(cursor + i);
+                    Vec3 vel = e.getDeltaMovement();
+                    AABB bb = e.getBoundingBox();
+                    int eFlags = (e.onGround() ? (1 << 0) : 0)
+                        | (e.isCrouching() ? (1 << 1) : 0)
+                        | (e.isSprinting() ? (1 << 2) : 0)
+                        | (e.isSwimming() ? (1 << 3) : 0)
+                        | (e.isInvisible() ? (1 << 4) : 0)
+                        | (e.isCurrentlyGlowing() ? (1 << 5) : 0)
+                        | (e.isOnFire() ? (1 << 6) : 0)
+                        | (!e.isAlive() ? (1 << 7) : 0);
+                    float hp = e instanceof LivingEntity le ? le.getHealth() : 0.0f;
+                    putLe64(buf, pos, liveEntityId(e.getId()));
+                    putLe64(buf, pos + 8, entityTypeHash(e.getType()));
+                    putLe32(buf, pos + 16, dimensionId(e.level()));
+                    putLe32(buf, pos + 20, eFlags);
+                    putLe64(buf, pos + 24, Double.doubleToRawLongBits(e.getX()));
+                    putLe64(buf, pos + 32, Double.doubleToRawLongBits(e.getY()));
+                    putLe64(buf, pos + 40, Double.doubleToRawLongBits(e.getZ()));
+                    putLe64(buf, pos + 48, Double.doubleToRawLongBits(vel != null ? vel.x : 0.0));
+                    putLe64(buf, pos + 56, Double.doubleToRawLongBits(vel != null ? vel.y : 0.0));
+                    putLe64(buf, pos + 64, Double.doubleToRawLongBits(vel != null ? vel.z : 0.0));
+                    putLe64(buf, pos + 72, Double.doubleToRawLongBits(bb != null ? bb.minX : e.getX()));
+                    putLe64(buf, pos + 80, Double.doubleToRawLongBits(bb != null ? bb.minY : e.getY()));
+                    putLe64(buf, pos + 88, Double.doubleToRawLongBits(bb != null ? bb.minZ : e.getZ()));
+                    putLe64(buf, pos + 96, Double.doubleToRawLongBits(bb != null ? bb.maxX : e.getX()));
+                    putLe64(buf, pos + 104, Double.doubleToRawLongBits(bb != null ? bb.maxY : e.getY()));
+                    putLe64(buf, pos + 112, Double.doubleToRawLongBits(bb != null ? bb.maxZ : e.getZ()));
+                    putLe32(buf, pos + 120, Float.floatToRawIntBits(e.getYRot()));
+                    putLe32(buf, pos + 124, Float.floatToRawIntBits(e.getXRot()));
+                    putLe32(buf, pos + 128, Float.floatToRawIntBits(hp));
+                    putLe32(buf, pos + 132, 0);
+                    pos += MEM1_ENTITY_BYTES;
+                }
+                if (!runtime.publishEntityMirrorBatch(buf, 0, totalLen)) {
+                    break;
+                }
+                cursor += ec;
+                first = false;
+            } while (cursor < totalEntities);
+        } finally {
+            mirrorEntities.clear();
+        }
     }
 
     @Override
@@ -263,23 +578,130 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 lvl.setBlock(new net.minecraft.core.BlockPos(x, y, z), Block.stateById(stateId), 3, 512);
                 yield true;
             }
+            case HostAbi.CMD_ENTITY_SPAWN -> {
+                if (length < 40) {
+                    yield false;
+                }
+                int wireDefId = le32(payload, offset);
+                int dim = le32(payload, offset + 4);
+                double x = Double.longBitsToDouble(le64(payload, offset + 8));
+                double y = Double.longBitsToDouble(le64(payload, offset + 16));
+                double z = Double.longBitsToDouble(le64(payload, offset + 24));
+                long transientId = le64(payload, offset + 32);
+                if (wireDefId <= 0 || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+                    yield false;
+                }
+                ServerLevel lvl = levelForDim(dim);
+                if (lvl == null) {
+                    yield false;
+                }
+                int defId = wireDefId - 1;
+                EntityType<MarrowEntity> type = registeredEntitiesByDefId.get(defId);
+                if (type == null) {
+                    yield false;
+                }
+                MarrowEntity ent = new MarrowEntity(type, lvl, defId, transientId);
+                ent.setPos(x, y, z);
+                if (!lvl.addFreshEntity(ent)) {
+                    yield false;
+                }
+                if (transientId != 0L) {
+                    transientToMcId.put(transientId, ent.getId());
+                }
+                yield true;
+            }
+            case HostAbi.CMD_ENTITY_SYNC -> {
+                if (length < 34) {
+                    yield false;
+                }
+                int mcId = le32(payload, offset);
+                int mask = le16(payload, offset + 4);
+                if ((mask & SYNC_PLAYER_LOCOMOTION) == 0) {
+                    yield false;
+                }
+                int moveFlags = le32(payload, offset + 6);
+                float flySpeed = Float.intBitsToFloat(le32(payload, offset + 10));
+                float walkMult = Float.intBitsToFloat(le32(payload, offset + 14));
+                float stepH = Float.intBitsToFloat(le32(payload, offset + 18));
+                float vx = Float.intBitsToFloat(le32(payload, offset + 22));
+                float vy = Float.intBitsToFloat(le32(payload, offset + 26));
+                float vz = Float.intBitsToFloat(le32(payload, offset + 30));
+                Entity target = resolveTargetEntity(srv, Integer.toUnsignedLong(mcId), mcId);
+                if (target == null) {
+                    yield false;
+                }
+                applyPlayerLocomotion(target, moveFlags, flySpeed, walkMult, stepH, vx, vy, vz);
+                yield true;
+            }
             case HostAbi.CMD_APPLY_DAMAGE -> {
                 if (length < 24) {
                     yield false;
                 }
                 int targetId = le32(payload, offset);
                 float amount = Float.intBitsToFloat(le32(payload, offset + 4));
+                long damageTypeHash = le64(payload, offset + 8);
+                long attackerBits = le64(payload, offset + 16);
                 if (!Float.isFinite(amount) || amount <= 0.0f) {
                     yield true;
                 }
-                for (ServerLevel lvl : srv.getAllLevels()) {
-                    Entity target = lvl.getEntity(targetId);
-                    if (target instanceof LivingEntity living) {
-                        living.hurtServer(lvl, lvl.damageSources().generic(), amount);
-                        yield true;
-                    }
+                Entity target = resolveTargetEntity(srv, Integer.toUnsignedLong(targetId), targetId);
+                if (target == null || !(target.level() instanceof ServerLevel lvl)) {
+                    yield false;
                 }
-                yield false;
+                Entity attacker = attackerBits != 0L ? resolveTargetEntity(srv, attackerBits, (int) attackerBits) : null;
+                Map<Long, Holder.Reference<DamageType>> dtMap = ensureDamageTypes(srv);
+                Holder.Reference<DamageType> dt = damageTypeHash != 0L ? dtMap.get(damageTypeHash) : null;
+                if (dt == null && attacker != null) {
+                    dt = dtMap.get(GENERIC_DAMAGE_HASH);
+                }
+                DamageSource src = dt != null
+                    ? (attacker != null ? new DamageSource(dt, attacker) : new DamageSource(dt))
+                    : lvl.damageSources().generic();
+                target.hurtServer(lvl, src, amount);
+                yield true;
+            }
+            case HostAbi.CMD_EFFECT_SYNC -> {
+                if (length < 16) {
+                    yield false;
+                }
+                int targetId = le32(payload, offset);
+                int effectId = le16(payload, offset + 4);
+                int amplifier = payload[offset + 6] & 0xFF;
+                int effFlags = payload[offset + 7] & 0xFF;
+                int duration = le32(payload, offset + 8);
+                String idStr;
+                if (effectId >= 1 && effectId < McntDefs.EFFECT_WIRE_ID_BASE) {
+                    idStr = HostCoreRuntime.canonicalVanillaEffectId(effectId);
+                } else if (effectId >= McntDefs.EFFECT_WIRE_ID_BASE) {
+                    McntDefs.EffectDef[] effDefs = runtime.effectDefs();
+                    int idx = effectId - McntDefs.EFFECT_WIRE_ID_BASE;
+                    idStr = (idx >= 0 && idx < effDefs.length) ? effDefs[idx].id : null;
+                } else {
+                    idStr = null;
+                }
+                if (idStr == null) {
+                    yield false;
+                }
+                Identifier effIdent = Identifier.tryParse(idStr);
+                if (effIdent == null) {
+                    yield false;
+                }
+                Optional<Holder.Reference<MobEffect>> holderOpt = BuiltInRegistries.MOB_EFFECT.get(effIdent);
+                if (holderOpt.isEmpty()) {
+                    yield false;
+                }
+                Entity target = resolveTargetEntity(srv, Integer.toUnsignedLong(targetId), targetId);
+                if (!(target instanceof LivingEntity living)) {
+                    yield false;
+                }
+                if (duration <= 0) {
+                    living.removeEffect(holderOpt.get());
+                } else {
+                    boolean ambient = (effFlags & 1) != 0;
+                    boolean showParticles = (effFlags & 2) != 0;
+                    living.addEffect(new MobEffectInstance(holderOpt.get(), duration, amplifier, ambient, showParticles));
+                }
+                yield true;
             }
             case HostAbi.CMD_TELEPORT -> {
                 if (length < 40) {
@@ -311,13 +733,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (length < 8) {
                     yield false;
                 }
-                int entityId = le32(payload, offset);
-                for (ServerLevel lvl : srv.getAllLevels()) {
-                    Entity target = lvl.getEntity(entityId);
-                    if (target != null && !(target instanceof ServerPlayer)) {
-                        target.discard();
-                        yield true;
-                    }
+                long rawId = le64(payload, offset);
+                Entity target = resolveTargetEntity(srv, rawId, (int) rawId);
+                if ((rawId >>> 32) == TRANSIENT_ENTITY_GEN) {
+                    transientToMcId.remove(rawId);
+                }
+                if (target != null && !(target instanceof ServerPlayer)) {
+                    target.discard();
+                    yield true;
                 }
                 yield false;
             }
@@ -480,7 +903,112 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             registered++;
         }
+        McntDefs.EntityDef[] entities = runtime.entityDefs();
+        for (McntDefs.EntityDef ed : entities) {
+            Identifier parsed = Identifier.tryParse(ed.id);
+            if (parsed == null) {
+                runtime.diagnostics().warn("MCNT_ENTITY_ID", "Skipping invalid entity ID: " + ed.id);
+                continue;
+            }
+            if (BuiltInRegistries.ENTITY_TYPE.containsKey(parsed)) {
+                continue;
+            }
+            MobCategory category = switch (ed.spawnGroup) {
+                case McntDefs.SPAWN_MONSTER -> MobCategory.MONSTER;
+                case McntDefs.SPAWN_CREATURE -> MobCategory.CREATURE;
+                case McntDefs.SPAWN_AMBIENT -> MobCategory.AMBIENT;
+                case McntDefs.SPAWN_WATER -> MobCategory.WATER_CREATURE;
+                default -> MobCategory.MISC;
+            };
+            float width = Float.isFinite(ed.width) && ed.width > 0.0f ? ed.width : 0.6f;
+            float height = Float.isFinite(ed.height) && ed.height > 0.0f ? ed.height : 1.8f;
+            int defId = ed.defId;
+            EntityType.Builder<MarrowEntity> builder = EntityType.Builder.<MarrowEntity>of(
+                (t, lvl) -> new MarrowEntity(t, lvl, defId, 0L), category).sized(width, height);
+            if (Float.isFinite(ed.eyeHeight) && ed.eyeHeight > 0.0f) {
+                builder.eyeHeight(ed.eyeHeight);
+            }
+            if (ed.trackingRange > 0) {
+                builder.clientTrackingRange(ed.trackingRange);
+            }
+            if (ed.updateInterval > 0) {
+                builder.updateInterval(ed.updateInterval);
+            }
+            if ((ed.flags & McntDefs.ENT_FIRE_IMMUNE) != 0) {
+                builder.fireImmune();
+            }
+            if ((ed.flags & McntDefs.ENT_SUMMONABLE) == 0) {
+                builder.noSummon();
+            }
+            if ((ed.flags & McntDefs.ENT_SAVEABLE) == 0) {
+                builder.noSave();
+            }
+            ResourceKey<EntityType<?>> key = ResourceKey.create(Registries.ENTITY_TYPE, parsed);
+            EntityType<MarrowEntity> type = Registry.register(BuiltInRegistries.ENTITY_TYPE, key, builder.build(key));
+            registeredEntitiesByDefId.put(defId, type);
+            registeredEntityDefsByType.put(type, ed);
+            registered++;
+        }
         return registered;
+    }
+
+    private AttributeSupplier attributesFor(EntityType<?> type) {
+        AttributeSupplier cached = entityAttributes.get(type);
+        if (cached != null) {
+            return cached;
+        }
+        McntDefs.EntityDef ed = registeredEntityDefsByType.get(type);
+        if (ed == null) {
+            return null;
+        }
+        AttributeSupplier.Builder builder = Mob.createMobAttributes();
+        if (Float.isFinite(ed.maxHp) && ed.maxHp > 0.0f) {
+            builder.add(Attributes.MAX_HEALTH, ed.maxHp);
+        }
+        if (Float.isFinite(ed.moveSpeed) && ed.moveSpeed > 0.0f) {
+            builder.add(Attributes.MOVEMENT_SPEED, ed.moveSpeed);
+        }
+        if (Float.isFinite(ed.attackDmg) && ed.attackDmg > 0.0f) {
+            builder.add(Attributes.ATTACK_DAMAGE, ed.attackDmg);
+        }
+        if (Float.isFinite(ed.armor) && ed.armor > 0.0f) {
+            builder.add(Attributes.ARMOR, ed.armor);
+        }
+        AttributeSupplier built = builder.build();
+        AttributeSupplier prev = entityAttributes.putIfAbsent(type, built);
+        return prev != null ? prev : built;
+    }
+
+    /** Redirect target for {@link DefaultAttributes#getSupplier(EntityType)} inside {@link LivingEntity}. */
+    public static AttributeSupplier resolveEntityAttributes(EntityType<? extends LivingEntity> type) {
+        Mc264Adapter ad = active;
+        if (ad != null && type != null) {
+            AttributeSupplier supplier = ad.attributesFor(type);
+            if (supplier != null) {
+                return supplier;
+            }
+        }
+        return DefaultAttributes.getSupplier(type);
+    }
+
+    /** Head-veto target for {@link DefaultAttributes#hasSupplier(EntityType)} returning {@code true} for Marrow entities. */
+    public static boolean hasMarrowEntityAttributes(EntityType<?> type) {
+        Mc264Adapter ad = active;
+        return ad != null && type != null && ad.registeredEntityDefsByType.containsKey(type);
+    }
+
+    /** Tail hook for {@code EntityRenderers.bootstrap} registering placeholder renderers for Marrow entities. */
+    public static void onRegisterEntityRenderers(WritableRegistry<EntityRendererProvider<?>> registry) {
+        Mc264Adapter ad = active;
+        if (ad == null || registry == null) {
+            return;
+        }
+        for (EntityType<MarrowEntity> type : ad.registeredEntitiesByDefId.values()) {
+            Identifier key = BuiltInRegistries.ENTITY_TYPE.getKey(type);
+            if (key != null && !registry.containsKey(key)) {
+                Registry.register(registry, key, (EntityRendererProvider<MarrowEntity>) NoopRenderer::new);
+            }
+        }
     }
 
     public static void onBeforeRegistryFreeze() {
@@ -524,7 +1052,28 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         ad.syncScreenOpenFlag(mc);
-        ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
+        OffHeapRegion frame = ad.runtime.hostFrame();
+        if (frame != null && frame.address() != 0L) {
+            frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, mc.player != null ? liveEntityId(mc.player.getId()) : 0L);
+        }
+        int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
+        if (mc.player != null && frame != null && frame.address() != 0L
+            && ((out | ad.runtime.lastOutFlags()) & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0) {
+            int moveFlags = frame.getInt(HostAbi.HF_OUT_MOVE_FLAGS);
+            float flySpeed = frame.getFloat(HostAbi.HF_OUT_MOVE_FLY_SPEED);
+            float walkMult = frame.getFloat(HostAbi.HF_OUT_MOVE_WALK_MULT);
+            float stepH = frame.getFloat(HostAbi.HF_OUT_MOVE_STEP_H);
+            if (moveFlags != 0 || flySpeed > 0.0f || walkMult > 0.0f || stepH > 0.0f) {
+                float vx = frame.getFloat(HostAbi.HF_OUT_MOVE_THRUST);
+                float vy = frame.getFloat(HostAbi.HF_OUT_MOVE_THRUST + 4L);
+                float vz = frame.getFloat(HostAbi.HF_OUT_MOVE_THRUST + 8L);
+                applyPlayerLocomotion(mc.player, moveFlags, flySpeed, walkMult, stepH, vx, vy, vz);
+                frame.putInt(HostAbi.HF_OUT_MOVE_FLAGS, 0);
+                frame.putFloat(HostAbi.HF_OUT_MOVE_FLY_SPEED, 0.0f);
+                frame.putFloat(HostAbi.HF_OUT_MOVE_WALK_MULT, 0.0f);
+                frame.putFloat(HostAbi.HF_OUT_MOVE_STEP_H, 0.0f);
+            }
+        }
     }
 
     public static void onClientClose(Minecraft mc) {
@@ -652,6 +1201,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         ad.server = srv;
+        ad.transientToMcId.clear();
+        ad.damageTypeByHash = null;
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
         ad.runtime.onWorldLoad(worldDir);
     }
@@ -689,6 +1240,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         ad.server = srv;
+        if (ad.runtime.isInitialized() && ad.runtime.activeHooksMask() != 0L) {
+            ad.streamEntityMirror(srv);
+        }
         ad.runtime.onServerTick(srv);
     }
 
@@ -707,6 +1261,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.runtime.onWorldSave(srv != null ? srv.getWorldPath(LevelResource.ROOT) : null);
         ad.runtime.onServerStop();
+        ad.transientToMcId.clear();
+        ad.damageTypeByHash = null;
         ad.server = null;
     }
 
@@ -726,8 +1282,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         Entity attacker = source != null ? source.getEntity() : null;
         return ad.runtime.dispatchCombatDamage(
-            attacker != null ? attacker.getId() : 0L,
-            victim.getId(),
+            attacker != null ? liveEntityId(attacker.getId()) : 0L,
+            liveEntityId(victim.getId()),
             0L,
             amount,
             0
@@ -848,7 +1404,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private void pushPlayerEvent(int kind, ServerPlayer player) {
-        long entityId = Integer.toUnsignedLong(player.getId());
+        long entityId = liveEntityId(player.getId());
         int dim = dimensionId(player.level());
         byte[] rec = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
         HostCoreRuntime.encodeEventRecord(rec, 0, kind, 0, (int) entityId, (int) (entityId >>> 32), dim);

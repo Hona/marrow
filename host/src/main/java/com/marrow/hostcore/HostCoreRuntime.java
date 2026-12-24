@@ -132,6 +132,15 @@ public final class HostCoreRuntime {
     public static final long PORT_MIRROR_RING_CAPACITY = 256L * 1024L;
 
     /**
+     * Native config key publishing the off-heap live entity/player mirror ({@code MEM1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_ENTITY_MIRROR_RING = "marrow.entity_mirror_ring";
+
+    /** Circular data byte capacity of the off-heap live entity mirror ring ({@code 512 KiB}). */
+    public static final long ENTITY_MIRROR_RING_CAPACITY = 512L * 1024L;
+
+    /**
      * Native config key publishing the retained dense UTF-8 LF-delimited
      * {@code Block.BLOCK_STATE_REGISTRY} off-heap region formatted as {@code "<addr>:<len>"}.
      */
@@ -397,6 +406,13 @@ public final class HostCoreRuntime {
     private volatile boolean portMirrorPublishPending;
     private long portMirrorPublishedAddr;
     private long portMirrorPublishedLen;
+    private final Object entityMirrorPublishLock = new Object();
+    private final Object entityMirrorLock = new Object();
+    private volatile DualSpscRing entityMirrorRing;
+    private volatile boolean entityMirrorPublishPending;
+    private long entityMirrorPublishedAddr;
+    private long entityMirrorPublishedLen;
+    private boolean entityMirrorFullWarned;
     private final Object blockStatesRegionLock = new Object();
     private OffHeapRegion blockStatesRegion;
     private long blockStatesPublishedAddr;
@@ -524,6 +540,8 @@ public final class HostCoreRuntime {
     private volatile long requiredPackHash;
     private volatile McntDefs.BlockDef[] blockDefs = new McntDefs.BlockDef[0];
     private volatile ItemDef88[] itemDefs = new ItemDef88[0];
+    private volatile McntDefs.EntityDef[] entityDefs = new McntDefs.EntityDef[0];
+    private volatile McntDefs.EffectDef[] effectDefs = new McntDefs.EffectDef[0];
     private volatile Map<Long, ItemDef88> itemDefsByHash = Collections.emptyMap();
 
     private volatile Path worldDir;
@@ -1111,6 +1129,20 @@ public final class HostCoreRuntime {
                     }
                 }
             }
+            synchronized (entityMirrorLock) {
+                DualSpscRing curEntity = this.entityMirrorRing;
+                if (curEntity != null && curEntity.address() == 0L) {
+                    DualSpscRing freshEntity = allocateEntityMirrorRing();
+                    if (freshEntity != null && freshEntity.address() != 0L) {
+                        migrateRingRecords(curEntity, freshEntity);
+                        this.entityMirrorRing = freshEntity;
+                        this.entityMirrorPublishPending = true;
+                        reboundAny = true;
+                    } else {
+                        allNonZero = false;
+                    }
+                }
+            }
         }
 
         synchronized (chunkIngestLock) {
@@ -1150,6 +1182,9 @@ public final class HostCoreRuntime {
         }
         if (initialized && this.portMirrorRing != null) {
             publishPortMirrorRingIfNeeded();
+        }
+        if (initialized && this.entityMirrorRing != null) {
+            publishEntityMirrorRingIfNeeded();
         }
     }
 
@@ -1355,6 +1390,9 @@ public final class HostCoreRuntime {
         }
         if (this.portMirrorRing != null) {
             publishPortMirrorRingIfNeeded();
+        }
+        if (this.entityMirrorRing != null) {
+            publishEntityMirrorRingIfNeeded();
         }
         if (!hasContentDefs) {
             contentLoaded = false;
@@ -2432,6 +2470,32 @@ public final class HostCoreRuntime {
             diagRing.warn("MCNT_ITEM_PARSE_FAIL", "Failed parsing MCNT item table: " + e.getMessage());
         }
         try {
+            McntDefs.EntityDef[] prevEntities = baseDefIndex == 0 ? new McntDefs.EntityDef[0] : this.entityDefs;
+            McntDefs.EntityDef[] decodedEntities = McntDefs.parseEntities(mcntRaw, prevEntities.length);
+            if (prevEntities.length == 0) {
+                this.entityDefs = decodedEntities;
+            } else if (decodedEntities.length > 0) {
+                McntDefs.EntityDef[] merged = java.util.Arrays.copyOf(prevEntities, prevEntities.length + decodedEntities.length);
+                System.arraycopy(decodedEntities, 0, merged, prevEntities.length, decodedEntities.length);
+                this.entityDefs = merged;
+            }
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_ENTITY_PARSE_FAIL", "Failed parsing MCNT entity table: " + e.getMessage());
+        }
+        try {
+            McntDefs.EffectDef[] prevEffects = baseDefIndex == 0 ? new McntDefs.EffectDef[0] : this.effectDefs;
+            McntDefs.EffectDef[] decodedEffects = McntDefs.parseEffects(mcntRaw, prevEffects.length);
+            if (prevEffects.length == 0) {
+                this.effectDefs = decodedEffects;
+            } else if (decodedEffects.length > 0) {
+                McntDefs.EffectDef[] merged = java.util.Arrays.copyOf(prevEffects, prevEffects.length + decodedEffects.length);
+                System.arraycopy(decodedEffects, 0, merged, prevEffects.length, decodedEffects.length);
+                this.effectDefs = merged;
+            }
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_EFFECT_PARSE_FAIL", "Failed parsing MCNT effect table: " + e.getMessage());
+        }
+        try {
             Msh2ShapeReader shapes = Msh2ShapeReader.parseFromMcnt(mcntRaw);
             if (shapes != null) {
                 this.shapeReader = shapes;
@@ -3029,6 +3093,9 @@ public final class HostCoreRuntime {
             if (this.portMirrorRing != null) {
                 publishPortMirrorRingIfNeeded();
             }
+            if (this.entityMirrorRing != null) {
+                publishEntityMirrorRingIfNeeded();
+            }
         }
         // Do not discard unread ChunkIngestRing records at loadLevel completion: spawn chunks
         // published during loadLevel must survive for the first tick (stale records from a prior
@@ -3183,6 +3250,7 @@ public final class HostCoreRuntime {
         }
         clearComponentDeltaRing();
         clearPortMirrorRing();
+        clearEntityMirrorRing();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
         }
@@ -3237,6 +3305,7 @@ public final class HostCoreRuntime {
         }
         clearComponentDeltaRingOnShutdown();
         clearPortMirrorRingOnShutdown();
+        clearEntityMirrorRingOnShutdown();
         clearShaderBlockStatesRegionOnShutdown();
         clearShaderMsfuRegionOnShutdown();
         synchronized (chunkIngestConsumerLock) {
@@ -3380,6 +3449,9 @@ public final class HostCoreRuntime {
         }
         if (portMirrorPublishPending && hookBit != HostAbi.HOOK_SHUTDOWN) {
             publishPortMirrorRingIfNeeded();
+        }
+        if (entityMirrorPublishPending && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            publishEntityMirrorRingIfNeeded();
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
@@ -4990,6 +5062,8 @@ public final class HostCoreRuntime {
     public long requiredPackHash() { return requiredPackHash; }
     public McntDefs.BlockDef[] blockDefs() { return blockDefs.clone(); }
     public ItemDef88[] itemDefs() { return itemDefs.clone(); }
+    public McntDefs.EntityDef[] entityDefs() { return entityDefs.clone(); }
+    public McntDefs.EffectDef[] effectDefs() { return effectDefs.clone(); }
     public PortMirrorContainer.Store portStore() { return portStore; }
     public InputDpiNormalizer inputNormalizer() { return inputNormalizer; }
     public RenderFrameSync renderFrameSync() { return renderFrameSync; }
@@ -5440,6 +5514,229 @@ public final class HostCoreRuntime {
                     diagRing.warn(
                         "PORT_MIRROR_CLEAR_CONFIG_FAIL",
                         "Failed clearing " + CFG_PORT_MIRROR_RING + ": " + t
+                    );
+                }
+            }
+        }
+        if (prev != null) {
+            prev.reset();
+        }
+    }
+
+    /**
+     * Returns the off-heap live entity/player mirror ({@code MEM1}) {@link DualSpscRing}
+     * backing region ({@value #ENTITY_MIRROR_RING_CAPACITY} bytes of circular data capacity),
+     * lazily allocating it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion entityMirrorRing() {
+        DualSpscRing ring = ensureEntityMirrorRing();
+        if (ring != null && initialized && backend.isBound()) {
+            publishEntityMirrorRingIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the live entity mirror ring, or {@code 0L} when unallocated. */
+    public long entityMirrorRingAddress() {
+        DualSpscRing ring = this.entityMirrorRing;
+        return ring != null ? ring.address() : 0L;
+    }
+
+    /**
+     * Pushes one raw {@code MEM1} entity/player-pose batch frame into the off-heap
+     * {@value #CFG_ENTITY_MIRROR_RING} ring for native {@code world_mirror} ingestion.
+     */
+    public boolean publishEntityMirrorBatch(byte[] buf, int off, int len) {
+        if (shutdownDone || buf == null || off < 0 || len <= 0 || off > buf.length - len) {
+            return false;
+        }
+        boolean pushed;
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            synchronized (ringRebindLock) {
+                pushed = enqueueEntityMirrorLocked(buf, off, len);
+            }
+        } else {
+            pushed = enqueueEntityMirrorLocked(buf, off, len);
+        }
+        if (pushed && initialized && backend.isBound() && entityMirrorPublishPending) {
+            publishEntityMirrorRingIfNeeded();
+        }
+        return pushed;
+    }
+
+    private DualSpscRing ensureEntityMirrorRing() {
+        if (shutdownDone) {
+            return null;
+        }
+        if (offHeapAddressesReady || offHeapRebindFailed) {
+            DualSpscRing existing = this.entityMirrorRing;
+            if (existing != null) {
+                return existing;
+            }
+            synchronized (entityMirrorLock) {
+                return ensureEntityMirrorRingLocked();
+            }
+        }
+        synchronized (ringRebindLock) {
+            synchronized (entityMirrorLock) {
+                return ensureEntityMirrorRingLocked();
+            }
+        }
+    }
+
+    private DualSpscRing ensureEntityMirrorRingLocked() {
+        if (shutdownDone) {
+            return null;
+        }
+        DualSpscRing existing = this.entityMirrorRing;
+        if (existing != null) {
+            return existing;
+        }
+        DualSpscRing created = allocateEntityMirrorRing();
+        if (created != null) {
+            this.entityMirrorRing = created;
+            this.entityMirrorPublishPending = true;
+        }
+        return created;
+    }
+
+    private DualSpscRing allocateEntityMirrorRing() {
+        long total = DualSpscRing.totalBytesForCapacity(ENTITY_MIRROR_RING_CAPACITY);
+        OffHeapRegion region = backend.allocAligned(total, HostAbi.ALIGNMENT);
+        if (region == null || region.byteSize() < total) {
+            diagRing.warn("ENTITY_MIRROR_RING_ALLOC_FAIL", "Failed allocating entity mirror ring bytes=" + total);
+            return null;
+        }
+        return DualSpscRing.initialize(region, ENTITY_MIRROR_RING_CAPACITY);
+    }
+
+    private boolean enqueueEntityMirrorLocked(byte[] buf, int off, int len) {
+        synchronized (entityMirrorLock) {
+            if (shutdownDone) {
+                return false;
+            }
+            DualSpscRing ring = ensureEntityMirrorRingLocked();
+            if (ring == null) {
+                return false;
+            }
+            boolean pushed = ring.tryPush(buf, off, len);
+            if (!pushed) {
+                if (!entityMirrorFullWarned) {
+                    entityMirrorFullWarned = true;
+                    diagRing.warn("ENTITY_MIRROR_RING_FULL", "Dropped MEM1 entity mirror batch len=" + len);
+                }
+            } else {
+                entityMirrorFullWarned = false;
+            }
+            return pushed;
+        }
+    }
+
+    private void publishEntityMirrorRingIfNeeded() {
+        if (shutdownDone || !initialized || !backend.isBound()) {
+            return;
+        }
+        synchronized (entityMirrorPublishLock) {
+            if (shutdownDone || !initialized || !backend.isBound()) {
+                return;
+            }
+            DualSpscRing ring = this.entityMirrorRing;
+            if (ring == null) {
+                this.entityMirrorPublishPending = false;
+                return;
+            }
+            long addr = ring.address();
+            long len = ring.region().byteSize();
+            if (addr == 0L || len <= 0L) {
+                if (offHeapRebindFailed) {
+                    this.entityMirrorPublishPending = false;
+                }
+                return;
+            }
+            boolean hadDifferentPublished;
+            synchronized (entityMirrorLock) {
+                if (shutdownDone || this.entityMirrorRing != ring) {
+                    return;
+                }
+                if (this.entityMirrorPublishedAddr == addr && this.entityMirrorPublishedLen == len) {
+                    this.entityMirrorPublishPending = false;
+                    return;
+                }
+                hadDifferentPublished = (this.entityMirrorPublishedAddr != 0L);
+            }
+            this.entityMirrorPublishPending = false;
+            if (hadDifferentPublished) {
+                try {
+                    backend.setConfig(0L, CFG_ENTITY_MIRROR_RING, "");
+                } catch (Throwable t) {
+                    rethrowIfVmError(t);
+                    diagRing.warn("ENTITY_MIRROR_CLEAR_CONFIG_FAIL",
+                        "Failed clearing " + CFG_ENTITY_MIRROR_RING + " before rebind: " + t);
+                }
+            }
+            String descriptor = Long.toUnsignedString(addr) + ":" + Long.toUnsignedString(len);
+            int rc;
+            try {
+                rc = backend.setConfig(0L, CFG_ENTITY_MIRROR_RING, descriptor);
+            } catch (Throwable t) {
+                rethrowIfVmError(t);
+                diagRing.warn("ENTITY_MIRROR_PUBLISH_FAIL", "Failed publishing " + CFG_ENTITY_MIRROR_RING + ": " + t);
+                return;
+            }
+            if (rc < 0) {
+                diagRing.warn("ENTITY_MIRROR_PUBLISH_FAIL", "setConfig rejected " + CFG_ENTITY_MIRROR_RING + " rc=" + rc);
+                return;
+            }
+            synchronized (entityMirrorLock) {
+                if (!shutdownDone && this.entityMirrorRing == ring) {
+                    this.entityMirrorPublishedAddr = addr;
+                    this.entityMirrorPublishedLen = len;
+                }
+            }
+        }
+    }
+
+    private void clearEntityMirrorRing() {
+        synchronized (entityMirrorLock) {
+            entityMirrorFullWarned = false;
+            DualSpscRing ring = this.entityMirrorRing;
+            if (ring == null) {
+                return;
+            }
+            OffHeapRegion region = ring.region();
+            long cap = ring.capacity();
+            long head = region.loadLongAcquire(DualSpscRing.RING_OFF_HEAD);
+            long tail = region.loadLongAcquire(DualSpscRing.RING_OFF_TAIL);
+            long used = head - tail;
+            if (used != 0L && Long.compareUnsigned(used, cap) <= 0) {
+                region.storeLongRelease(DualSpscRing.RING_OFF_TAIL, head);
+            } else if (Long.compareUnsigned(used, cap) > 0) {
+                ring.reset();
+            }
+        }
+    }
+
+    private void clearEntityMirrorRingOnShutdown() {
+        DualSpscRing prev;
+        synchronized (entityMirrorPublishLock) {
+            boolean wasPublished;
+            synchronized (entityMirrorLock) {
+                prev = this.entityMirrorRing;
+                wasPublished = (this.entityMirrorPublishedAddr != 0L);
+                this.entityMirrorRing = null;
+                this.entityMirrorPublishPending = false;
+                this.entityMirrorPublishedAddr = 0L;
+                this.entityMirrorPublishedLen = 0L;
+                this.entityMirrorFullWarned = false;
+            }
+            if (wasPublished && backend.isBound()) {
+                try {
+                    backend.setConfig(0L, CFG_ENTITY_MIRROR_RING, "");
+                } catch (Throwable t) {
+                    rethrowIfVmError(t);
+                    diagRing.warn(
+                        "ENTITY_MIRROR_CLEAR_CONFIG_FAIL",
+                        "Failed clearing " + CFG_ENTITY_MIRROR_RING + ": " + t
                     );
                 }
             }
@@ -6807,7 +7104,7 @@ public final class HostCoreRuntime {
      * vanilla resource key (for example {@code 1 -> "minecraft:speed"}). Returns {@code null} for
      * {@code EFFECT_NONE} ({@code 0}) and any unknown or out-of-range ID.
      */
-    static String canonicalVanillaEffectId(int effectId) {
+    public static String canonicalVanillaEffectId(int effectId) {
         if (effectId <= 0 || effectId >= CANONICAL_VANILLA_EFFECTS.length) {
             return null;
         }

@@ -2195,3 +2195,117 @@ test "chunk mirror stores uniform sections without consuming dense pages" {
     assert unload_section(mut cm, 0i32, 0i32, 10i32, 0i32)
     assert cm.free_state_len == 1u64
 }
+
+test "mem1 batch round-trip preserves player inventory and sweeps entities on tick clear" {
+    let em: EntityMirror = EntityMirror.new()
+    let pm: PlayerMirror = PlayerMirror.new()
+
+    // Seed player 7 (gen 1) with an inventory item, name, and inv_gen = 9, plus stale player 99.
+    let p7_id: u64 = (1u64 << 32u64) | 7u64
+    let p99_id: u64 = (1u64 << 32u64) | 99u64
+    let seed: MirroredPlayer = mirrored_player_new(p7_id, 0x1111u64, 0x2222u64, "Steve")
+    assert upsert_player(mut pm, seed)
+    let stick: MirrorStack = MirrorStack { item_hash: 0xDEADu64, count: 12i32, max_stack: 64i32, meta_id: 3u32 }
+    assert set_player_slot(mut pm, p7_id, 0u8, stick, 9u32)
+    assert ensure_player_inv_entry(mut pm, p99_id)
+
+    // Seed stale entity 500 from an earlier tick.
+    assert upsert_entity(mut em, mirrored_entity_box(500u64, 0xAAu64, 0i32, 1.0f64, 64.0f64, 1.0f64, 0.3f64, 1.8f64, 20.0f32))
+
+    // Verify exact byte sizes: 16 + 1*64 + 1*136 = 216 bytes.
+    assert MEM1_HEADER_BYTES == 16u64 && MEM1_PLAYER_BYTES == 64u64 && MEM1_ENTITY_BYTES == 136u64
+    let buf: [u8; 216] = [0u8; 216]
+    assert encode_entity_mirror_header(mut buf, 0u64, MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS, 1u16, 1u32, 42u32)
+    assert encode_entity_mirror_player(mut buf, 16u64, p7_id, 0x1111u64, 0x2222u64, 10.5f64, 70.0f64, -4.25f64, 90.0f32, -15.0f32, -1i32, 4u8, GAME_MODE_CREATIVE)
+    let mob1: MirroredEntity = MirroredEntity {
+        entity_id: (1u64 << 32u64) | 12u64,
+        type_hash: 0xBEEFu64,
+        dim: 0i32,
+        x: 3.0f64,
+        y: 65.0f64,
+        z: 8.0f64,
+        vx: 0.1f64,
+        vy: -0.2f64,
+        vz: 0.3f64,
+        yaw: 12.5f32,
+        pitch: -3.5f32,
+        bb_min_x: 2.7f64,
+        bb_min_y: 65.0f64,
+        bb_min_z: 7.7f64,
+        bb_max_x: 3.3f64,
+        bb_max_y: 66.95f64,
+        bb_max_z: 8.3f64,
+        health: 18.5f32,
+        flags: ENTITY_FLAG_ON_GROUND | ENTITY_FLAG_ON_FIRE,
+        generation: 0u32,
+    }
+    assert encode_entity_mirror_entity(mut buf, 80u64, mob1)
+
+    let .Some(hdr) = decode_entity_mirror_batch(mut em, mut pm, buf) else { assert false; return }
+    assert hdr.tick == 42u32 && hdr.player_count == 1u16 && hdr.entity_count == 1u32
+    // Stale entity 500 and stale player 99 swept.
+    assert get_entity(em, 500u64) is .None
+    assert !player_exists(pm, p99_id)
+    assert entity_count(em) == 1u64 && player_count(pm) == 1u64
+
+    // Player 7 pose updated while preserving inventory, inv_gen, and name.
+    let .Some(p7) = get_player(pm, p7_id) else { assert false; return }
+    assert p7.has_pose && p7.x == 10.5f64 && p7.y == 70.0f64 && p7.z == -4.25f64
+    assert p7.yaw == 90.0f32 && p7.pitch == -15.0f32 && p7.dim == -1i32
+    assert p7.selected_slot == 4u8 && p7.game_mode == GAME_MODE_CREATIVE
+    assert p7.inv_gen == 9u32 && p7.slots[0u64].item_hash == 0xDEADu64 && p7.slots[0u64].count == 12i32
+    assert player_name_eq(p7, "Steve")
+
+    // Mob 12 fields round-tripped.
+    let .Some(got_m1) = get_entity(em, mob1.entity_id) else { assert false; return }
+    assert got_m1.type_hash == 0xBEEFu64 && got_m1.health == 18.5f32
+    assert got_m1.flags == (ENTITY_FLAG_ON_GROUND | ENTITY_FLAG_ON_FIRE)
+    assert got_m1.vx == 0.1f64 && got_m1.vy == -0.2f64 && got_m1.vz == 0.3f64
+    assert got_m1.yaw == 12.5f32 && got_m1.pitch == -3.5f32
+
+    // Follow-up batch without BEGIN_TICK_CLEAR appends mob 13.
+    let buf2: [u8; 152] = [0u8; 152]
+    assert encode_entity_mirror_header(mut buf2, 0u64, 0u16, 0u16, 1u32, 42u32)
+    let mob2_id: u64 = (1u64 << 32u64) | 13u64
+    assert encode_entity_mirror_entity(mut buf2, 16u64, mirrored_entity_box(mob2_id, 0xCAFEu64, 0i32, 9.0f64, 65.0f64, 8.0f64, 0.5f64, 1.0f64, 10.0f32))
+    assert decode_entity_mirror_batch(mut em, mut pm, buf2).is_some()
+    assert entity_count(em) == 2u64
+
+    // Bad magic or wrong length rejected without mutating mirrors.
+    let bad: [u8; 16] = [0u8; 16]
+    assert decode_entity_mirror_batch(mut em, mut pm, bad) is .None
+    assert decode_entity_mirror_batch(mut em, mut pm, buf[0u64..200u64]) is .None
+    assert entity_count(em) == 2u64
+}
+
+test "entity_raycast handles hits, misses, ignore_id, and non-finite inputs" {
+    let em: EntityMirror = EntityMirror.new()
+    assert entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 20.0f64, 0u64) is .None
+
+    assert upsert_entity(mut em, mirrored_entity_box(10u64, 1u64, 0i32, 5.0f64, 64.0f64, 0.0f64, 0.5f64, 2.0f64, 20.0f32))
+    assert upsert_entity(mut em, mirrored_entity_box(20u64, 1u64, 0i32, 10.0f64, 64.0f64, 0.0f64, 0.5f64, 2.0f64, 20.0f32))
+    assert upsert_entity(mut em, mirrored_entity_box(30u64, 1u64, -1i32, 2.0f64, 64.0f64, 0.0f64, 0.5f64, 2.0f64, 20.0f32))
+
+    // Unnormalized +X ray hits nearest entity 10 at x = 4.5 (west face).
+    let .Some((id1, t1, f1)) = entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, 3.0f64, 0.0f64, 0.0f64, 20.0f64, 0u64) else {
+        assert false
+        return
+    }
+    assert id1 == 10u64 && std.f64.abs(t1 - 4.5f64) < 1.0e-9f64 && f1 == FACE_WEST
+
+    // Ignoring entity 10 hits entity 20 at x = 9.5.
+    let .Some((id2, t2, f2)) = entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 20.0f64, 10u64) else {
+        assert false
+        return
+    }
+    assert id2 == 20u64 && std.f64.abs(t2 - 9.5f64) < 1.0e-9f64 && f2 == FACE_WEST
+
+    // Shorter max_dist, opposite direction, zero direction, and NaN all miss.
+    assert entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 4.0f64, 0u64) is .None
+    assert entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, -1.0f64, 0.0f64, 0.0f64, 20.0f64, 0u64) is .None
+    assert entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 20.0f64, 0u64) is .None
+    let nan: f64 = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    assert entity_raycast(em, 0i32, nan, 65.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 20.0f64, 0u64) is .None
+    assert entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, nan, 0.0f64, 0.0f64, 20.0f64, 0u64) is .None
+    assert entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, -1.0f64, 0u64) is .None
+}

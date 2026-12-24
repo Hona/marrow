@@ -66,6 +66,10 @@ pub const MOVE_FLYING: u32 = 1u32 << 1u32
 pub const MOVE_SET_THRUST: u32 = 1u32 << 2u32
 /// `World.player_set_move` flag suppressing fall damage while active.
 pub const MOVE_NO_FALL_DAMAGE: u32 = 1u32 << 3u32
+/// `World.player_set_move` flag adding `(vx, vy, vz)` to current velocity instead of replacing it.
+pub const MOVE_ADD_IMPULSE: u32 = 1u32 << 4u32
+/// `World.player_set_move` flag updating `mayfly`/`flying` even when disabling flight with `0` bits, so pure velocity or impulse calls never strip creative flight.
+pub const MOVE_UPDATE_FLIGHT: u32 = 1u32 << 5u32
 
 // ---------------------------------------------------------------------------
 // Core orthogonal value types
@@ -716,4 +720,25 @@ pub fn cfg_bool(key: str, fallback: bool) -> bool needs { Save } {
         return false
     }
     fallback
+}
+
+/// Replaces `player_id`'s velocity with `(vx, vy, vz)` blocks/tick without altering flight flags.
+/// Pass `LOCAL_PLAYER_ID` (`0`) to target the local player on client or integrated-server runs.
+pub fn player_set_velocity(player_id: u32, vx: f32, vy: f32, vz: f32) -> bool needs { WorldWrite } {
+    WorldWrite.player_set_move(player_id, MOVE_SET_THRUST, 0.0f32, 0.0f32, 0.0f32, vx, vy, vz)
+}
+
+/// Adds impulse `(ix, iy, iz)` blocks/tick to `player_id`'s current velocity without altering flight flags.
+/// Pass `LOCAL_PLAYER_ID` (`0`) to target the local player on client or integrated-server runs.
+pub fn player_add_impulse(player_id: u32, ix: f32, iy: f32, iz: f32) -> bool needs { WorldWrite } {
+    WorldWrite.player_set_move(player_id, MOVE_ADD_IMPULSE, 0.0f32, 0.0f32, 0.0f32, ix, iy, iz)
+}
+
+/// Explicitly updates `player_id`'s flight capability (`allow_flight`), active `flying` state,
+/// and optional `fly_speed` (applied when `> 0.0`). Pass `LOCAL_PLAYER_ID` (`0`) for the local player.
+pub fn player_set_flight(player_id: u32, allow_flight: bool, flying: bool, fly_speed: f32) -> bool needs { WorldWrite } {
+    let flags: u32 = MOVE_UPDATE_FLIGHT
+        | (if allow_flight { MOVE_ALLOW_FLIGHT } else { 0u32 })
+        | (if flying { MOVE_FLYING } else { 0u32 })
+    WorldWrite.player_set_move(player_id, flags, fly_speed, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
 }

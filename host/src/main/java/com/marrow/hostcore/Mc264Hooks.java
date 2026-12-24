@@ -31,6 +31,8 @@ public final class Mc264Hooks {
     public static final String CLS_PLAYER_LIST = "net/minecraft/server/players/PlayerList";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
+    public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
+    public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
     public static final String CLS_SERVER_COMMON_NET = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
     public static final String CLS_CLIENT_COMMON_NET = "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl";
     public static final String CLS_CLIENTBOUND_CUSTOM_PAYLOAD =
@@ -71,12 +73,30 @@ public final class Mc264Hooks {
                 Arg.aload(1), Arg.aload(2))
         ),
         CLS_LIVING_ENTITY, List.of(
+            Hook.redirectInvoke(
+                "<init>",
+                "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V",
+                InvokeMatch.first(
+                    CLS_DEFAULT_ATTRIBUTES,
+                    "getSupplier",
+                    "(Lnet/minecraft/world/entity/EntityType;)Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier;"),
+                ADAPTER, "resolveEntityAttributes",
+                "(Lnet/minecraft/world/entity/EntityType;)Lnet/minecraft/world/entity/ai/attributes/AttributeSupplier;"),
             Hook.headVeto(
                 "hurtServer",
                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
                 ADAPTER, "onLivingHurt",
                 "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
                 Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
+        ),
+        CLS_DEFAULT_ATTRIBUTES, List.of(
+            Hook.headVeto(
+                "hasSupplier",
+                "(Lnet/minecraft/world/entity/EntityType;)Z",
+                ADAPTER, "hasMarrowEntityAttributes",
+                "(Lnet/minecraft/world/entity/EntityType;)Z",
+                false, true,
+                Arg.aload(0))
         ),
         CLS_CLIENTBOUND_CUSTOM_PAYLOAD, List.of(
             Hook.redirectInvoke(
@@ -174,6 +194,14 @@ public final class Mc264Hooks {
                 ADAPTER, "onClientCustomPayload",
                 "(Lnet/minecraft/client/multiplayer/ClientCommonPacketListenerImpl;Lnet/minecraft/network/protocol/common/ClientboundCustomPayloadPacket;)Z",
                 Arg.THIS, Arg.aload(1))
+        ),
+        CLS_ENTITY_RENDERERS, List.of(
+            Hook.tail(
+                "bootstrap",
+                "(Lnet/minecraft/core/WritableRegistry;)V",
+                ADAPTER, "onRegisterEntityRenderers",
+                "(Lnet/minecraft/core/WritableRegistry;)V",
+                Arg.aload(0))
         )
     );
 

@@ -1009,7 +1009,10 @@ public final class McntDefs {
     }
 
     private static void validateMcCode(int mcCode) {
-        if (mcCode != HostAbi.MC_1_7_10 && mcCode != HostAbi.MC_1_21_1 && mcCode != HostAbi.MC_26_1_2) {
+        if (mcCode != HostAbi.MC_1_7_10
+            && mcCode != HostAbi.MC_1_21_1
+            && mcCode != HostAbi.MC_26_1_2
+            && mcCode != HostAbi.MC_26_4_1) {
             throw new IllegalArgumentException("unsupported Minecraft version code: " + mcCode);
         }
     }

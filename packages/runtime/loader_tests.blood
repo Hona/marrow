@@ -9317,3 +9317,138 @@ test "per_slot_fused_pack_merges_fresh_sibling_state_with_quarantined_saved_stat
         assert core.loader.slots[8u64].saved_state.len() == 0u64
     }
 }
+
+test "issue_101_entity_mirror_ring_and_locomotion" {
+    provide { sys.SysC, RtC } {
+        let em_len: u64 = dual_ring_total_bytes(4096u64)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_len)
+        let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(2048u64))
+        let dg: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(1024u64))
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert em_addr != 0u64 && sc != 0u64 && dg != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(em_addr, 4096u64)
+        assert dual_ring_init(sc, 2048u64)
+        assert dual_ring_init(dg, 1024u64)
+
+        let p_local: u64 = (1u64 << 32u64) | 7u64
+        let p_remote: u64 = (1u64 << 32u64) | 11u64
+        let z_eid: u64 = (1u64 << 32u64) | 42u64
+        raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, p_local)
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.frame_addr = f_addr
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.diag_ring_addr = dg
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_len}")
+
+        // Seed inventory on local player to confirm MEM1 preserves slots + inv_gen.
+        assert world_mirror.ensure_player_inv_entry(mut b.world_mirror.players, p_local)
+        let gem: world_mirror.MirrorStack = world_mirror.MirrorStack { item_hash: 0xABCDu64, count: 5i32, max_stack: 64i32, meta_id: 2u32 }
+        assert world_mirror.set_player_slot(mut b.world_mirror.players, p_local, 1u8, gem, 4u32)
+
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        defer {
+            let _dropped: bool = std.hot.try_box_drop<HostBridge>(bh)
+        }
+
+        let bmin: marrow.Vec3d = marrow.Vec3d { x: -10.0f64, y: 60.0f64, z: -10.0f64 }
+        let bmax: marrow.Vec3d = marrow.Vec3d { x: 20.0f64, y: 80.0f64, z: 20.0f64 }
+        let ebuf: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+        let pbuf: [u32; 4] = [0u32; 4]
+
+        // Empty ring does NOT emit WORLD_ENTITY_MIRROR_UNWIRED when CFG_ENTITY_MIRROR_RING is bound.
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldRead.entity_query_box(0i32, bmin, bmax, mut ebuf) == 0u32
+        }
+        let dbuf: [u8; 256] = [0u8; 256]
+        assert dual_ring_pop(dg, mut dbuf) == DUAL_RING_EMPTY
+
+        // Push malformed record (discarded) + MEM1 batch (2 players + 1 zombie = 16 + 128 + 136 = 280 B).
+        assert dual_ring_push(em_addr, [1u8, 2u8, 3u8])
+        let batch: [u8; 280] = [0u8; 280]
+        let fl: u16 = world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR | world_mirror.MEM1_FLAG_COMMIT_PLAYERS
+        assert world_mirror.encode_entity_mirror_header(mut batch, 0u64, fl, 2u16, 1u32, 100u32)
+        assert world_mirror.encode_entity_mirror_player(mut batch, 16u64, p_local, 1u64, 2u64, 4.0f64, 64.0f64, -2.0f64, 45.0f32, 10.0f32, 0i32, 2u8, 1u8)
+        assert world_mirror.encode_entity_mirror_player(mut batch, 80u64, p_remote, 3u64, 4u64, 12.0f64, 65.0f64, 6.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        let zombie: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(z_eid, 0x5555u64, 0i32, 6.0f64, 64.0f64, 0.0f64, 0.3f64, 1.95f64, 20.0f32)
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 144u64, zombie)
+        assert dual_ring_push(em_addr, batch)
+
+        let transient_id: ai.EntityId = ai.ENTITY_NULL
+        let nan32: f32 = std.f32.from_bits(0x7FC0_0000u32)
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.WorldRead.entity_query_box(0i32, bmin, bmax, mut ebuf) == 1u32
+            assert ebuf[0u64].bits == z_eid
+
+            assert marrow.WorldRead.player_list(mut pbuf) == 2u32
+            let lp: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+            assert lp.x == 4.0f64 && lp.y == 64.0f64 && lp.z == -2.0f64
+            let rp: marrow.Vec3d = marrow.WorldRead.player_pos(11u32)
+            assert rp.x == 12.0f64 && rp.y == 65.0f64 && rp.z == 6.0f64
+            assert marrow.WorldRead.player_dim(0u32) == 0i32
+            assert marrow.WorldRead.player_uuid(0u32) == .Some((1u64, 2u64))
+
+            let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(0u32, 1u16)
+            assert sh.key.bits == 0xABCDu64 && sh.amount == 5i64
+
+            let dmg: marrow.DamageEvent = marrow.WorldWrite.apply_damage(
+                ai.EntityId { bits: z_eid }, 0x7788u64, 6.0f32, ai.EntityId { bits: p_local },
+            )
+            assert !dmg.cancelled && dmg.final_damage == 6.0f32
+
+            assert !marrow.WorldWrite.player_set_move(0u32, marrow.MOVE_SET_THRUST, nan32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            assert marrow.player_set_velocity(marrow.LOCAL_PLAYER_ID, 0.5f32, 1.25f32, -0.75f32)
+            // Remote player move does not stomp local HostFrame move block.
+            assert marrow.player_add_impulse(11u32, 2.0f32, 0.0f32, 0.0f32)
+
+            assert marrow.WorldWrite.entity_despawn(ai.EntityId { bits: z_eid })
+            transient_id = marrow.WorldWrite.spawn_entity(3u32, 0i32, marrow.Vec3d { x: 1.0f64, y: 64.0f64, z: 1.0f64 }, 0.4f32, 1.0f32, 10.0f32)
+            assert marrow.WorldWrite.entity_despawn(transient_id)
+        }
+
+        // Verify local HostFrame move block still reflects local player's velocity.
+        assert raw_read_u32(f_addr + wire.HF_OUT_MOVE_FLAGS) == marrow.MOVE_SET_THRUST
+        assert raw_read_u32(f_addr + wire.HF_OUT_MOVE_THRUST) == 0.5f32.to_bits()
+        assert raw_read_u32(f_addr + wire.HF_OUT_MOVE_THRUST + 4u64) == 1.25f32.to_bits()
+        assert raw_read_u32(f_addr + wire.HF_OUT_MOVE_THRUST + 8u64) == (-0.75f32).to_bits()
+
+        let cbuf: [u8; 64] = [0u8; 64]
+        // 1. CMD_APPLY_DAMAGE
+        let .Some((op1, _f1, n1)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+        assert op1 == wire.CMD_APPLY_DAMAGE && n1 == 24u32
+        assert wire.get_u32_le(cbuf, 0u64) == 42u32 && wire.get_u64_le(cbuf, 8u64) == 0x7788u64 && wire.get_u64_le(cbuf, 16u64) == p_local
+        // 2. CMD_ENTITY_SYNC (local player 7)
+        let .Some((op2, _f2, n2)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+        assert op2 == wire.CMD_ENTITY_SYNC && n2 == 34u32
+        assert wire.get_u32_le(cbuf, 0u64) == 7u32 && wire.get_u16_le(cbuf, 4u64) == 0x4000u16
+        assert wire.get_u32_le(cbuf, 6u64) == marrow.MOVE_SET_THRUST
+        assert wire.get_f32_le(cbuf, 22u64) == 0.5f32 && wire.get_f32_le(cbuf, 26u64) == 1.25f32 && wire.get_f32_le(cbuf, 30u64) == -0.75f32
+        // 3. CMD_ENTITY_SYNC (remote player 11)
+        let .Some((op3, _f3, n3)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+        assert op3 == wire.CMD_ENTITY_SYNC && n3 == 34u32
+        assert wire.get_u32_le(cbuf, 0u64) == 11u32 && wire.get_u32_le(cbuf, 6u64) == marrow.MOVE_ADD_IMPULSE
+        // 4. CMD_ENTITY_DESPAWN (mirrored zombie)
+        let .Some((op4, _f4, n4)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+        assert op4 == wire.CMD_ENTITY_DESPAWN && n4 == 8u32 && wire.get_u64_le(cbuf, 0u64) == z_eid
+        // 5. CMD_ENTITY_SPAWN
+        let .Some((op5, _f5, n5)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+        assert op5 == wire.CMD_ENTITY_SPAWN && n5 == 40u32 && wire.get_u32_le(cbuf, 0u64) == 4u32 && wire.get_u64_le(cbuf, 32u64) == transient_id.bits
+        // 6. CMD_ENTITY_DESPAWN (transient handle before mirror round-trip)
+        let .Some((op6, _f6, n6)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+        assert op6 == wire.CMD_ENTITY_DESPAWN && n6 == 8u32 && wire.get_u64_le(cbuf, 0u64) == transient_id.bits
+
+        let b_done: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert (b_done.out_flags & wire.OUT_MOVEMENT_OVERRIDE) != 0u32
+        b_done.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "")
+        assert rt_sync_entity_mirror_from_bridge(mut b_done) == 0u32
+        assert b_done.entity_mirror_ring_addr == 0u64 && b_done.entity_mirror_ring_len == 0u64
+        std.hot.box_put<HostBridge>(bh, move b_done)
+    }
+}
