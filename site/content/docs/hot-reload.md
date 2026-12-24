@@ -14,6 +14,15 @@ marrow fuse --compile coords --mc 26.4.1 -o pack.clot
 marrow dev coords --game-dir ./run
 ```
 
+By default, `marrow dev` listens for native OS file-watch events (`ReadDirectoryChangesW` on Windows, `inotify` on Linux, and `FSEvents` on macOS) with a 25 ms debounce window (capped at 250 ms during a continuous burst). While idle, it wakes once per second only to check runtime trap logs and performs zero directory `stat` walks. Dot-prefixed entries (such as `.git`, `.marrow`, and `.blood`), plus `build` and `target` outside `assets/` and `data/`, are ignored before triggering a scan, and every change still runs the same deterministic snapshot diff.
+
+Pass `--poll` to force directory polling every `--poll-ms` (default 200 ms, minimum 20 ms), for example on a network filesystem that does not deliver watch events. If native watching cannot start or fails at runtime (such as hitting the Linux `inotify` watch limit), `marrow dev` prints a single warning to `stderr` and falls back to polling every `--poll-ms`, keeping `--json` `stdout` strictly valid JSON. Run `marrow bench --watch` to measure local save-to-detect latency (native watch vs. 200 ms polling); live end-to-end Minecraft reload timing remains pending.
+
+```sh title=Terminal
+marrow dev coords --game-dir ./run --poll --poll-ms 200
+marrow bench --watch --json
+```
+
 ## 2. What happens when you save {#how-swap}
 
 :::steps
@@ -42,7 +51,7 @@ marrow dev coords --game-dir ./run
 - **Server data (`data/<ns>/...`):** Changes are reported with `"reloaded": false` and listed in `needs_restart` because `data/` files still require a restart (or re-fusing the pack). When both `assets/` and `data/` change together, `marrow dev` reloads the `assets/` files and still reports `"reloaded": false` with `"assets_reloaded": true` and the `data/` paths in `needs_restart`.
 - **Broken assets (`failed`):** Before swapping an override in, the host checks `.json` and `.mcmeta` files for valid UTF-8 and strict JSON syntax (plus a root object for `.mcmeta`, `models/`, `blockstates/`, `items/`, `lang/`, `sounds.json`, `font/`, `atlases/`, `particles/`, `equipment/`, and `post_effect/`, and primitive values in `lang/*.json`) and checks `.png` files for a valid PNG signature, `IHDR` dimensions, chunk framing, `IDAT`, and `IEND`. A file that fails this check is rejected without overwriting the previous good override. During `Minecraft.reloadResourcePacks()`, the host also scans the new `logs/latest.log` slice for vanilla 26.4.1 load errors naming a changed asset (such as `Failed to load model`, a missing referenced parent model, a bad blockstate or item model, a corrupt PNG `IDAT`, or an invalid `sounds.json` or `lang` file), ignoring unrelated mods and unchanged files. In a mixed batch, valid files still reload (`"assets_reloaded": true`), while any broken file forces `"reloaded": false` and appears sorted and deduplicated in `"failed"` with a single-line `"reason"`. Fixable asset errors stay out of `"needs_restart"` (`[]` when no `data/` or unreloaded valid files remain), because saving a fixed file recovers without restarting.
 - **Dedicated servers and offline runs:** If no game is running, the client is not ready, a file is rejected, or the target is a dedicated server, `marrow dev` reports `"reloaded": false` with a plain `reason`.
-- **Machine-readable events (`--json`):** `marrow dev --json` prints one JSON object per line, including `{"event":"building",...}` when a code build starts, `{"event":"assets","reloaded":true,"ms":...,"files":[...]}` after a clean asset reload, `{"event":"assets","reloaded":false,"assets_reloaded":false,"ms":...,"files":[...],"failed":[...],"reason":"...","needs_restart":[...]}` when one or more changed assets could not be loaded (with `"assets_reloaded":true` if other valid assets in the same batch reloaded), and `{"event":"assets","reloaded":false,"files":[...],"reason":"...","needs_restart":[...]}` when changed files could not be reloaded live (such as `data/` edits, an offline game, or a dedicated server).
+- **Machine-readable events (`--json`):** `marrow dev --json` prints one JSON object per line, including `{"event":"watching","dir":...,"poll_ms":200,"mode":"watch","debounce_ms":25}` (or `"mode":"poll"` when polling), `{"event":"building",...}` when a code build starts, `{"event":"assets","reloaded":true,"ms":...,"files":[...]}` after a clean asset reload, `{"event":"assets","reloaded":false,"assets_reloaded":false,"ms":...,"files":[...],"failed":[...],"reason":"...","needs_restart":[...]}` when one or more changed assets could not be loaded (with `"assets_reloaded":true` if other valid assets in the same batch reloaded), and `{"event":"assets","reloaded":false,"files":[...],"reason":"...","needs_restart":[...]}` when changed files could not be reloaded live (such as `data/` edits, an offline game, or a dedicated server).
 
 ## 4. Preserve state across reloads {#state}
 

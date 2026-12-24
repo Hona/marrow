@@ -1,0 +1,1183 @@
+namespace cli
+
+// Pure-Blood native OS directory watcher for `marrow dev`, built on Blood's
+// `std.sys.pal_watch_*` primitives (zero C11 shim, zero extra FFI or link flags):
+//   - Windows: overlapped `ReadDirectoryChangesW` (`bWatchSubtree = TRUE`) + IOCP
+//   - Linux:   `inotify` (`IN_NONBLOCK | IN_CLOEXEC`) + `epoll`, bounded recursive
+//              directory watches with `IN_ONLYDIR | IN_DONT_FOLLOW` (no symlink escape)
+//   - macOS:   `FSEvents` (`NoDefer | WatchRoot | FileEvents`, 10 ms latency,
+//              dynamically resolved by `std.sys`, 1 stream, no fd exhaustion)
+//
+// Callers keep the existing deterministic snapshot diff (`fingerprint_blood_sources`
+// and `dev_scan_resources`) as the single source of truth; this module only wakes
+// on non-ignored changes (or queue overflow) so idle time does zero `stat` walks.
+
+/// Default quiet window (ms) used by `marrow dev` to coalesce rapid OS file-watch events.
+pub const DEV_WATCH_DEFAULT_DEBOUNCE_MS: i64 = 25i64
+
+/// Maximum total coalesce window (ms) before `marrow dev` flushes a continuous burst of edits.
+pub const DEV_WATCH_MAX_DEBOUNCE_MS: i64 = 250i64
+
+/// Idle wake interval (ms) in native watch mode for checking runtime trap logs with zero directory scans.
+pub const DEV_WATCH_IDLE_WAKE_MS: u32 = 1000u32
+
+/// Maximum recursive Linux `inotify` directory watches held by one `DevWatcher`.
+pub const DEV_WATCH_MAX_DIRS: u64 = 4096u64
+
+priv const DEV_WATCH_MAX_DEPTH: u32 = 64u32
+priv const DEV_WATCH_MAX_TIMEOUT_MS: u32 = 0x7FFF_FFFFu32
+priv const DEV_WATCH_WIN_ERROR_NOTIFY_ENUM_DIR: u32 = 1022u32
+priv const DEV_WATCH_WIN_CLOSE_DRAIN_ROUNDS: u32 = 10u32
+priv const DEV_WATCH_WIN_CLOSE_POLL_MS: u32 = 50u32
+priv const DEV_WATCH_LINUX_READ_CAP: u64 = 65536u64
+priv const DEV_WATCH_DARWIN_HISTORY_DONE: u32 = 0x0000_0010u32
+
+// Linux `include/uapi/linux/inotify.h` constants (identical on x86_64 and arm64).
+priv const DEV_IN_MODIFY: u32 = 0x0000_0002u32
+priv const DEV_IN_ATTRIB: u32 = 0x0000_0004u32
+priv const DEV_IN_CLOSE_WRITE: u32 = 0x0000_0008u32
+priv const DEV_IN_MOVED_FROM: u32 = 0x0000_0040u32
+priv const DEV_IN_MOVED_TO: u32 = 0x0000_0080u32
+priv const DEV_IN_CREATE: u32 = 0x0000_0100u32
+priv const DEV_IN_DELETE: u32 = 0x0000_0200u32
+priv const DEV_IN_DELETE_SELF: u32 = 0x0000_0400u32
+priv const DEV_IN_MOVE_SELF: u32 = 0x0000_0800u32
+priv const DEV_IN_UNMOUNT: u32 = 0x0000_2000u32
+priv const DEV_IN_Q_OVERFLOW: u32 = 0x0000_4000u32
+priv const DEV_IN_IGNORED: u32 = 0x0000_8000u32
+priv const DEV_IN_ONLYDIR: u32 = 0x0100_0000u32
+priv const DEV_IN_DONT_FOLLOW: u32 = 0x0200_0000u32
+priv const DEV_IN_EXCL_UNLINK: u32 = 0x0400_0000u32
+priv const DEV_IN_ISDIR: u32 = 0x4000_0000u32
+
+priv const DEV_IN_CHANGE_MASK: u32 = 0x0000_0FCEu32
+priv const DEV_IN_WATCH_MASK: u32 = 0x0700_0FCEu32
+
+/// Outcome of one `dev_watch_wait` or `dev_watch_wait_debounced` call.
+@derive(Copy, Eq)
+pub enum DevWatchEvent {
+    /// No non-ignored change arrived before the timeout expired.
+    Timeout,
+    /// At least one non-ignored file or directory event arrived.
+    Changed,
+    /// The OS event queue overflowed or the watched root changed; caller must rescan.
+    Overflow,
+    /// The watcher hit an unrecoverable error or watch limit; inspect `dev_watch_last_error`.
+    Error,
+}
+
+priv struct DevWatchWin {
+    priv dir: std.sys.WinWatchDir
+    priv port: std.sys.WinWatchPort
+    priv cell: std.sys.WinWatchCell
+    priv armed: bool
+    priv scratch: std.bytes.Bytes
+    priv completions: Vec<std.sys.WinWatchCompletion>
+}
+
+priv struct DevLinuxDir {
+    priv path: Vec<u8>
+    priv in_resources: bool
+    priv depth: u32
+}
+
+priv struct DevWatchLinux {
+    priv ifd: i32
+    priv ep: i32
+    priv root_wd: i32
+    priv root: Vec<u8>
+    priv wd_to_dir: Map<i32, DevLinuxDir>
+    priv read_buf: std.bytes.Bytes
+}
+
+priv struct DevWatchDarwin {
+    priv handles: std.sys.DarwinWatchHandles
+    priv ctx: std.sys.DarwinWatchCtx
+    priv root: str
+    priv path_buf: std.bytes.Bytes
+}
+
+priv enum DevWatchBackend {
+    Closed,
+    Win { state: DevWatchWin },
+    Linux { state: DevWatchLinux },
+    Darwin { state: DevWatchDarwin },
+}
+
+/// Opaque handle to a native OS recursive directory watcher.
+/// Always release with `dev_watch_close` (safe and idempotent to call more than once).
+pub struct DevWatcher {
+    priv backend: DevWatchBackend
+    priv last_error: str
+}
+
+priv struct DevInotifyRecord {
+    priv wd: i32
+    priv mask: u32
+    priv name: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Shared pure path-filtering, deadline, and event-buffer helpers
+// ---------------------------------------------------------------------------
+
+priv fn dev_watch_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn dev_watch_bytes_starts_with(hay: [u8], prefix: [u8]) -> bool {
+    if hay.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if hay[i] != prefix[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn dev_watch_has_nul(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dev_watch_trim_trailing_slash_posix(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn dev_watch_trim_root_for_lstat(s: str) -> str {
+    let end: u64 = s.len()
+    let min_len: u64 = if std.os.target() is .Windows && end >= 3u64 && s.byte(1u64) == ':' {
+        3u64
+    } else {
+        1u64
+    }
+    while end > min_len {
+        let ch: u8 = s.byte(end - 1u64)
+        if ch == '/' || (std.os.target() is .Windows && ch == '\\') {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+priv fn dev_watch_is_resource_root_seg(seg: [u8]) -> bool {
+    dev_watch_bytes_eq(seg, "assets") || dev_watch_bytes_eq(seg, "data")
+}
+
+/// Returns `true` when a single relative path segment should be skipped as noise.
+/// Dot-prefixed entries (`.git`, `.marrow`, `.blood`, hidden editor temp files) are
+/// always skipped, matching `fingerprint_blood_sources` and `dev_scan_resources`.
+/// `build` and `target` are skipped outside `assets/` and `data/` so legitimate
+/// resource folders such as `assets/<ns>/models/target/` still trigger reloads.
+priv fn dev_watch_is_ignored_seg(seg: [u8], in_resources: bool) -> bool {
+    if seg.len() == 0u64 {
+        return false
+    }
+    if seg[0u64] == '.' {
+        return true
+    }
+    if !in_resources && (dev_watch_bytes_eq(seg, "build") || dev_watch_bytes_eq(seg, "target")) {
+        return true
+    }
+    false
+}
+
+/// Returns `true` when a path relative to the watched root touches an ignored noise segment.
+priv fn dev_watch_is_ignored_rel_bytes(rel: [u8]) -> bool {
+    let n: u64 = rel.len()
+    if n == 0u64 {
+        return false
+    }
+    let in_resources: bool = false
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || rel[i] == '/' || rel[i] == '\\' {
+            if i > start {
+                let seg: [u8] = rel[start..i]
+                if dev_watch_is_ignored_seg(seg, in_resources) {
+                    return true
+                }
+                if dev_watch_is_resource_root_seg(seg) {
+                    in_resources = true
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dev_watch_u16_seg_eq_ascii(raw: [u8], start: u64, end: u64, ascii: str) -> bool {
+    let ab: [u8] = ascii
+    if end < start || (end - start) != ab.len() * 2u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ab.len() {
+        let cu: u16 = std.bytes.load_u16_le(raw, start + i * 2u64)
+        if cu != ab[i].to_u16() {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation UTF-16LE counterpart of `dev_watch_is_ignored_rel_bytes` for
+/// Win32 `FILE_NOTIFY_INFORMATION.FileName` slices. Odd-length slices return `false`.
+priv fn dev_watch_is_ignored_rel_utf16le(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 || (n & 1u64) != 0u64 {
+        return false
+    }
+    let in_resources: bool = false
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let is_sep: bool = if i == n {
+            true
+        } else {
+            let cu: u16 = std.bytes.load_u16_le(raw, i)
+            cu == 0x005Cu16 || cu == 0x002Fu16
+        }
+        if is_sep {
+            if i > start {
+                let first: u16 = std.bytes.load_u16_le(raw, start)
+                if first == 0x002Eu16 {
+                    return true
+                }
+                if !in_resources
+                    && (dev_watch_u16_seg_eq_ascii(raw, start, i, "build")
+                        || dev_watch_u16_seg_eq_ascii(raw, start, i, "target"))
+                {
+                    return true
+                }
+                if dev_watch_u16_seg_eq_ascii(raw, start, i, "assets")
+                    || dev_watch_u16_seg_eq_ascii(raw, start, i, "data")
+                {
+                    in_resources = true
+                }
+            }
+            start = i + 2u64
+        }
+        i += 2u64
+    }
+    false
+}
+
+/// Parses a Win32 `FILE_NOTIFY_INFORMATION` buffer into `.Changed`, `.Timeout`
+/// (all records ignored), or `.Overflow` (empty or malformed buffer).
+priv fn dev_watch_parse_win_notify(buf: [u8]) -> DevWatchEvent {
+    let n: u64 = buf.len()
+    if n == 0u64 {
+        return .Overflow
+    }
+    let saw_change: bool = false
+    let off: u64 = 0u64
+    loop {
+        if n - off < 12u64 {
+            return .Overflow
+        }
+        let next_off: u64 = std.bytes.load_u32_le(buf, off).to_u64()
+        let name_bytes: u64 = std.bytes.load_u32_le(buf, off + 8u64).to_u64()
+        let after_hdr: u64 = off + 12u64
+        if name_bytes > n - after_hdr || (name_bytes & 1u64) != 0u64 {
+            return .Overflow
+        }
+        let name_slice: [u8] = buf[after_hdr..after_hdr + name_bytes]
+        if !dev_watch_is_ignored_rel_utf16le(name_slice) {
+            saw_change = true
+        }
+        if next_off == 0u64 {
+            break
+        }
+        if next_off < 12u64 + name_bytes || next_off > n - off {
+            return .Overflow
+        }
+        off += next_off
+    }
+    if saw_change { .Changed } else { .Timeout }
+}
+
+/// Decodes one `read()` slice of Linux `struct inotify_event` records into `out`.
+/// Returns `true` if the buffer was truncated/malformed (caller should treat as overflow).
+priv fn dev_watch_parse_inotify_buf(buf: [u8], mut out: Vec<DevInotifyRecord>) -> bool {
+    out.clear()
+    let n: u64 = buf.len()
+    let off: u64 = 0u64
+    while off < n {
+        if n - off < 16u64 {
+            return true
+        }
+        let wd: i32 = std.bytes.load_i32_le(buf, off)
+        let mask: u32 = std.bytes.load_u32_le(buf, off + 4u64)
+        let name_len: u64 = std.bytes.load_u32_le(buf, off + 12u64).to_u64()
+        let after_hdr: u64 = off + 16u64
+        if name_len > n - after_hdr {
+            return true
+        }
+        let actual_len: u64 = 0u64
+        while actual_len < name_len && buf[after_hdr + actual_len] != 0u8 {
+            actual_len += 1u64
+        }
+        let name: Vec<u8> = Vec.with_capacity<u8>(actual_len)
+        let k: u64 = 0u64
+        while k < actual_len {
+            name.push(buf[after_hdr + k])
+            k += 1u64
+        }
+        out.push(DevInotifyRecord { wd: wd, mask: mask, name: move name })
+        off = after_hdr + name_len
+    }
+    false
+}
+
+/// Classifies one macOS `FSEvents` record against the canonical watched `root`.
+priv fn dev_watch_darwin_classify(root: str, path: [u8], flags: u32) -> DevWatchEvent {
+    if (flags & std.sys.PAL_WATCH_DARWIN_LOST) != 0u32 {
+        return .Overflow
+    }
+    if flags == DEV_WATCH_DARWIN_HISTORY_DONE {
+        return .Timeout
+    }
+    let rb: [u8] = root
+    if dev_watch_bytes_eq(path, rb) {
+        let root_change_mask: u32 = std.sys.PAL_WATCH_DARWIN_ITEM_MODIFIED
+            | std.sys.PAL_WATCH_DARWIN_ITEM_REMOVED
+            | std.sys.PAL_WATCH_DARWIN_ITEM_RENAMED
+        if (flags & root_change_mask) != 0u32 {
+            return .Changed
+        }
+        return .Timeout
+    }
+    let rel_start: u64 = if rb.len() == 1u64 && rb[0u64] == '/' {
+        if path.len() > 1u64 && path[0u64] == '/' { 1u64 } else { return .Timeout }
+    } else if path.len() > rb.len() && path[rb.len()] == '/' && dev_watch_bytes_starts_with(path, rb) {
+        rb.len() + 1u64
+    } else {
+        return .Timeout
+    }
+    if rel_start >= path.len() {
+        return .Timeout
+    }
+    let rel: [u8] = path[rel_start..path.len()]
+    if dev_watch_is_ignored_rel_bytes(rel) {
+        .Timeout
+    } else {
+        .Changed
+    }
+}
+
+priv fn dev_watch_clamp_timeout(timeout_ms: u32) -> u32 {
+    if timeout_ms > DEV_WATCH_MAX_TIMEOUT_MS { DEV_WATCH_MAX_TIMEOUT_MS } else { timeout_ms }
+}
+
+priv fn dev_watch_deadline_ns(now_ns: u64, timeout_ms: u32) -> u64 {
+    let add_ns: u64 = dev_watch_clamp_timeout(timeout_ms).to_u64() * 1_000_000u64
+    if std.u64.MAX - now_ns < add_ns { std.u64.MAX } else { now_ns + add_ns }
+}
+
+priv fn dev_watch_rem_ms(deadline_ns: u64, now_ns: u64) -> u32 {
+    if now_ns >= deadline_ns {
+        return 0u32
+    }
+    let rem_ns: u64 = deadline_ns - now_ns
+    let ms: u64 = (rem_ns + 999_999u64) / 1_000_000u64
+    if ms > DEV_WATCH_MAX_TIMEOUT_MS.to_u64() {
+        DEV_WATCH_MAX_TIMEOUT_MS
+    } else {
+        ms.to_u32()
+    }
+}
+
+priv fn dev_watch_join_posix_bytes(parent: [u8], child: [u8]) -> Vec<u8> {
+    let need_slash: bool = parent.len() > 0u64 && parent[parent.len() - 1u64] != '/'
+    let cap: u64 = parent.len() + child.len() + (if need_slash { 1u64 } else { 0u64 })
+    let out: Vec<u8> = Vec.with_capacity<u8>(cap)
+    let i: u64 = 0u64
+    while i < parent.len() {
+        out.push(parent[i])
+        i += 1u64
+    }
+    if need_slash {
+        out.push('/')
+    }
+    let j: u64 = 0u64
+    while j < child.len() {
+        out.push(child[j])
+        j += 1u64
+    }
+    out
+}
+
+priv fn dev_watch_io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .NotDir => "not a directory",
+        .Invalid => "invalid argument",
+        .Other { code } => "os error ${code}",
+        _ => "I/O error",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows backend (`ReadDirectoryChangesW` + IOCP)
+// ---------------------------------------------------------------------------
+
+priv fn dev_watch_win_open(root: str) -> Result<DevWatchWin, str> needs { std.sys.Fs } {
+    let .Some(dir) = std.sys.pal_watch_win_open_dir(root) else {
+        return .Err("failed to open directory for ReadDirectoryChangesW")
+    }
+    let port_res: Result<std.sys.WinWatchPort, str> = try {
+        .Ok(std.sys.pal_watch_win_iocp_create()?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("failed to create IOCP (${dev_watch_io_kind_label(kind)})"),
+    }
+    let port: std.sys.WinWatchPort = match port_res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            std.sys.pal_watch_win_close_dir(move dir)
+            return .Err(move error)
+        },
+    }
+    if !std.sys.pal_watch_win_iocp_associate(dir, port, 1u64) {
+        std.sys.pal_watch_win_close_dir(move dir)
+        std.sys.pal_watch_win_close_port(move port)
+        return .Err("failed to associate directory handle with IOCP")
+    }
+    let .Some(cell) = std.sys.pal_watch_win_cell_alloc() else {
+        std.sys.pal_watch_win_close_dir(move dir)
+        std.sys.pal_watch_win_close_port(move port)
+        return .Err("failed to allocate overlapped watch buffer")
+    }
+    let arm: std.sys.WinWatchArmResult = std.sys.pal_watch_win_arm(
+        dir,
+        cell,
+        std.sys.PAL_WATCH_WIN_BUF_CAP,
+        std.sys.WinWatchInfoClass.Basic,
+    )
+    if !arm.armed {
+        std.sys.pal_watch_win_cell_free(move cell)
+        std.sys.pal_watch_win_close_dir(move dir)
+        std.sys.pal_watch_win_close_port(move port)
+        return .Err("ReadDirectoryChangesW failed (win32 error ${arm.gle})")
+    }
+    .Ok(DevWatchWin {
+        dir: move dir,
+        port: move port,
+        cell: move cell,
+        armed: true,
+        scratch: std.bytes.Bytes.new(),
+        completions: Vec.new<std.sys.WinWatchCompletion>(),
+    })
+}
+
+priv fn dev_watch_win_rearm(mut win: DevWatchWin, mut err_out: str) -> bool needs { std.sys.Fs } {
+    let arm: std.sys.WinWatchArmResult = std.sys.pal_watch_win_arm(
+        win.dir,
+        win.cell,
+        std.sys.PAL_WATCH_WIN_BUF_CAP,
+        std.sys.WinWatchInfoClass.Basic,
+    )
+    if !arm.armed {
+        win.armed = false
+        err_out = "ReadDirectoryChangesW re-arm failed (win32 error ${arm.gle})"
+        return false
+    }
+    win.armed = true
+    true
+}
+
+priv fn dev_watch_win_wait(
+    mut win: DevWatchWin,
+    timeout_ms: u32,
+    mut err_out: str,
+) -> DevWatchEvent needs { std.sys.Fs, std.sys.Clock } {
+    if !win.armed {
+        err_out = "Windows directory watcher is not armed"
+        return .Error
+    }
+    let clamped: u32 = dev_watch_clamp_timeout(timeout_ms)
+    let deadline_ns: u64 = dev_watch_deadline_ns(std.sys.Clock.now(), clamped)
+    let wait_ms: u32 = clamped
+    loop {
+        let pr: std.sys.WinWatchPollResult = std.sys.pal_watch_win_poll(win.port, wait_ms, mut win.completions)
+        if !pr.ok {
+            err_out = "GetQueuedCompletionStatusEx failed (win32 error ${pr.gle})"
+            return .Error
+        }
+        if pr.timed_out || win.completions.is_empty() {
+            return .Timeout
+        }
+        let saw_ours: bool = false
+        let i: u64 = 0u64
+        while i < win.completions.len() {
+            if win.cell.owns(win.completions[i].ov_ptr) {
+                saw_ours = true
+            }
+            i += 1u64
+        }
+        if saw_ours {
+            win.armed = false
+            let ov: std.sys.WinWatchOverlapped = std.sys.pal_watch_win_overlapped_result(win.dir, win.cell)
+            if !ov.ok {
+                if ov.gle == DEV_WATCH_WIN_ERROR_NOTIFY_ENUM_DIR {
+                    if !dev_watch_win_rearm(mut win, mut err_out) {
+                        return .Error
+                    }
+                    return .Overflow
+                }
+                err_out = "ReadDirectoryChangesW completion failed (win32 error ${ov.gle})"
+                return .Error
+            }
+            let n: u64 = ov.transferred.to_u64()
+            if n == 0u64 {
+                if !dev_watch_win_rearm(mut win, mut err_out) {
+                    return .Error
+                }
+                return .Overflow
+            }
+            std.sys.pal_watch_win_cell_copy(win.cell, n, mut win.scratch)
+            if !dev_watch_win_rearm(mut win, mut err_out) {
+                return .Error
+            }
+            let ev: DevWatchEvent = dev_watch_parse_win_notify(win.scratch.view_of())
+            if ev == .Changed || ev == .Overflow {
+                return ev
+            }
+        }
+        if clamped == 0u32 {
+            return .Timeout
+        }
+        wait_ms = dev_watch_rem_ms(deadline_ns, std.sys.Clock.now())
+        if wait_ms == 0u32 {
+            return .Timeout
+        }
+    }
+}
+
+priv fn dev_watch_win_drain_once(
+    port: std.sys.WinWatchPort,
+    cell: std.sys.WinWatchCell,
+    timeout_ms: u32,
+    mut completions: Vec<std.sys.WinWatchCompletion>,
+) -> bool needs { std.sys.Fs } {
+    let pr: std.sys.WinWatchPollResult = std.sys.pal_watch_win_poll(port, timeout_ms, mut completions)
+    if !pr.ok || pr.timed_out {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < completions.len() {
+        if cell.owns(completions[i].ov_ptr) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dev_watch_win_close(move win: DevWatchWin) needs { std.sys.Fs } {
+    let DevWatchWin { dir, port, cell, armed, scratch: _scratch, completions } = move win
+    let still_armed: bool = armed
+    let comps: Vec<std.sys.WinWatchCompletion> = move completions
+    if still_armed {
+        let _ = std.sys.pal_watch_win_cancel(dir, cell)
+        let round: u32 = 0u32
+        while still_armed && round < DEV_WATCH_WIN_CLOSE_DRAIN_ROUNDS {
+            if dev_watch_win_drain_once(port, cell, DEV_WATCH_WIN_CLOSE_POLL_MS, mut comps) {
+                still_armed = false
+            }
+            round += 1u32
+        }
+    }
+    std.sys.pal_watch_win_close_dir(move dir)
+    if still_armed {
+        let _ = dev_watch_win_drain_once(port, cell, DEV_WATCH_WIN_CLOSE_POLL_MS, mut comps)
+    }
+    // `pal_watch_win_cell_free` checks the atomic in-flight flag, so it never frees
+    // memory the kernel still owns if a stuck driver did not post the cancel packet.
+    std.sys.pal_watch_win_cell_free(move cell)
+    std.sys.pal_watch_win_close_port(move port)
+}
+
+// ---------------------------------------------------------------------------
+// Linux backend (`inotify` + `epoll`, bounded recursive watches)
+// ---------------------------------------------------------------------------
+
+priv fn dev_watch_linux_add_tree(
+    mut lin: DevWatchLinux,
+    start_path: [u8],
+    start_in_res: bool,
+    start_depth: u32,
+    is_root: bool,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let stack: Vec<DevLinuxDir> = Vec.new<DevLinuxDir>()
+    let init_vec: Vec<u8> = Vec.with_capacity<u8>(start_path.len())
+    let si: u64 = 0u64
+    while si < start_path.len() {
+        init_vec.push(start_path[si])
+        si += 1u64
+    }
+    stack.push(DevLinuxDir { path: move init_vec, in_resources: start_in_res, depth: start_depth })
+    let names: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>()
+    let first: bool = true
+
+    while !stack.is_empty() {
+        let cur: DevLinuxDir = match try { stack.pop()? } {
+            .Ok { value } => move value,
+            .Err { .. } => break,
+        }
+        let cur_is_root: bool = is_root && first
+        first = false
+
+        let add: std.sys.LinuxWatchAdd = std.sys.pal_watch_linux_add_watch_checked(
+            lin.ifd,
+            cur.path.view_of(),
+            DEV_IN_WATCH_MASK,
+        )
+        match add.kind {
+            .Created | .Existing | .ExistingUnpinned => {
+                if add.wd < 0i32 {
+                    return .Err("inotify_add_watch returned an invalid descriptor")
+                }
+                let already: bool = lin.wd_to_dir.contains(add.wd)
+                if !already && lin.wd_to_dir.len() >= DEV_WATCH_MAX_DIRS {
+                    std.sys.pal_watch_linux_rm_watch(lin.ifd, add.wd)
+                    return .Err("inotify watch limit reached (${DEV_WATCH_MAX_DIRS} directories)")
+                }
+                if cur_is_root {
+                    lin.root_wd = add.wd
+                }
+                let _ = lin.wd_to_dir.insert(add.wd, DevLinuxDir {
+                    path: cur.path.clone(),
+                    in_resources: cur.in_resources,
+                    depth: cur.depth,
+                })
+            },
+            .Displaced => {
+                if cur_is_root {
+                    return .Err("watched directory disappeared or is a symlink")
+                }
+                continue
+            },
+            .PinFailed | .Ambiguous | .Failed => {
+                return .Err("inotify_add_watch failed (check fs.inotify.max_user_watches and permissions)")
+            },
+        }
+
+        if cur.depth < DEV_WATCH_MAX_DEPTH {
+            if std.sys.pal_watch_linux_list_subdirs(cur.path.view_of(), false, mut names) {
+                let ni: u64 = 0u64
+                while ni < names.len() {
+                    let nb: [u8] = names[ni].view_of()
+                    if !dev_watch_is_ignored_seg(nb, cur.in_resources) {
+                        let child_in_res: bool = cur.in_resources || dev_watch_is_resource_root_seg(nb)
+                        let child_path: Vec<u8> = dev_watch_join_posix_bytes(cur.path.view_of(), nb)
+                        stack.push(DevLinuxDir {
+                            path: move child_path,
+                            in_resources: child_in_res,
+                            depth: cur.depth + 1u32,
+                        })
+                    }
+                    ni += 1u64
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn dev_watch_linux_prune_subtree(mut lin: DevWatchLinux, prefix: [u8]) needs { std.sys.Fs } {
+    let to_drop: Vec<i32> = Vec.new<i32>()
+    let keys: [i32] = lin.wd_to_dir.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let wd: i32 = keys[i]
+        if wd != lin.root_wd {
+            if lin.wd_to_dir.get_view(wd) is .Some(entry) {
+                let ep: [u8] = entry.path.view_of()
+                let is_match: bool = dev_watch_bytes_eq(ep, prefix)
+                    || (ep.len() > prefix.len()
+                        && ep[prefix.len()] == '/'
+                        && dev_watch_bytes_starts_with(ep, prefix))
+                if is_match {
+                    to_drop.push(wd)
+                }
+            }
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < to_drop.len() {
+        let wd: i32 = to_drop[j]
+        std.sys.pal_watch_linux_rm_watch(lin.ifd, wd)
+        let _ = lin.wd_to_dir.remove(wd)
+        j += 1u64
+    }
+}
+
+priv fn dev_watch_linux_open(root: str) -> Result<DevWatchLinux, str> needs { std.sys.Fs } {
+    let handles: std.sys.LinuxWatchHandles = try {
+        std.sys.pal_watch_linux_open()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("failed to open inotify (${dev_watch_io_kind_label(kind)})")
+        },
+    }
+    let trimmed: str = dev_watch_trim_trailing_slash_posix(root)
+    let root_bytes: Vec<u8> = std.bytes.of_str(trimmed)
+    let lin: DevWatchLinux = DevWatchLinux {
+        ifd: handles.ifd,
+        ep: handles.ep,
+        root_wd: -1i32,
+        root: root_bytes.clone(),
+        wd_to_dir: Map.new<i32, DevLinuxDir>(),
+        read_buf: std.bytes.Bytes.zeroed(DEV_WATCH_LINUX_READ_CAP),
+    }
+    match dev_watch_linux_add_tree(mut lin, root_bytes.view_of(), false, 0u32, true) {
+        .Ok { .. } => .Ok(move lin),
+        .Err { error } => {
+            std.sys.pal_watch_linux_close(lin.ifd, lin.ep)
+            .Err(move error)
+        },
+    }
+}
+
+priv fn dev_watch_linux_wait(
+    mut lin: DevWatchLinux,
+    timeout_ms: u32,
+    mut err_out: str,
+) -> DevWatchEvent needs { std.sys.Fs, std.sys.Clock } {
+    let clamped: u32 = dev_watch_clamp_timeout(timeout_ms)
+    let deadline_ns: u64 = dev_watch_deadline_ns(std.sys.Clock.now(), clamped)
+    let wait_ms: u32 = clamped
+    let recs: Vec<DevInotifyRecord> = Vec.new<DevInotifyRecord>()
+    let to_add: Vec<DevLinuxDir> = Vec.new<DevLinuxDir>()
+    let to_prune: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+
+    loop {
+        let ready: bool = try {
+            std.sys.pal_watch_linux_wait(lin.ep, wait_ms.to_i32())?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                err_out = "inotify epoll_wait failed (${dev_watch_io_kind_label(kind)})"
+                return .Error
+            },
+        }
+        if ready {
+            let read_any: bool = false
+            let saw_change: bool = false
+            let saw_overflow: bool = false
+            to_add.clear()
+            to_prune.clear()
+
+            loop {
+                let n: i64 = std.sys.pal_watch_linux_read(
+                    lin.ifd,
+                    mut lin.read_buf.slice_mut(0u64, DEV_WATCH_LINUX_READ_CAP),
+                )
+                if n <= 0i64 {
+                    break
+                }
+                read_any = true
+                let chunk: [u8] = lin.read_buf.view_range(0u64, n.to_u64())
+                if dev_watch_parse_inotify_buf(chunk, mut recs) {
+                    saw_overflow = true
+                }
+                let ri: u64 = 0u64
+                while ri < recs.len() {
+                    let wd: i32 = recs[ri].wd
+                    let mask: u32 = recs[ri].mask
+                    let nb: [u8] = recs[ri].name.view_of()
+                    if (mask & DEV_IN_Q_OVERFLOW) != 0u32 {
+                        saw_overflow = true
+                        ri += 1u64
+                        continue
+                    }
+                    if (mask & DEV_IN_IGNORED) != 0u32 {
+                        let _ = lin.wd_to_dir.remove(wd)
+                        if wd == lin.root_wd {
+                            lin.root_wd = -1i32
+                            err_out = "watched root directory watch was removed"
+                            return .Error
+                        }
+                        ri += 1u64
+                        continue
+                    }
+                    if wd == lin.root_wd && (mask & (DEV_IN_DELETE_SELF | DEV_IN_MOVE_SELF | DEV_IN_UNMOUNT)) != 0u32 {
+                        err_out = "watched root directory was moved, deleted, or unmounted"
+                        return .Error
+                    }
+                    let has_parent: bool = false
+                    let parent_in_res: bool = false
+                    let parent_depth: u32 = 0u32
+                    let parent_path: Vec<u8> = Vec.new<u8>()
+                    if lin.wd_to_dir.get_view(wd) is .Some(pe) {
+                        has_parent = true
+                        parent_in_res = pe.in_resources
+                        parent_depth = pe.depth
+                        if (mask & DEV_IN_ISDIR) != 0u32
+                            && (mask & (DEV_IN_CREATE | DEV_IN_MOVED_TO | DEV_IN_MOVED_FROM)) != 0u32
+                            && nb.len() > 0u64
+                        {
+                            parent_path = pe.path.clone()
+                        }
+                    }
+                    if nb.len() > 0u64 && dev_watch_is_ignored_seg(nb, parent_in_res) {
+                        ri += 1u64
+                        continue
+                    }
+                    if has_parent && (mask & DEV_IN_ISDIR) != 0u32 && nb.len() > 0u64 {
+                        if (mask & (DEV_IN_CREATE | DEV_IN_MOVED_TO)) != 0u32 && parent_depth < DEV_WATCH_MAX_DEPTH {
+                            let child_in_res: bool = parent_in_res || dev_watch_is_resource_root_seg(nb)
+                            let child_path: Vec<u8> = dev_watch_join_posix_bytes(parent_path.view_of(), nb)
+                            to_add.push(DevLinuxDir {
+                                path: move child_path,
+                                in_resources: child_in_res,
+                                depth: parent_depth + 1u32,
+                            })
+                        }
+                        if (mask & DEV_IN_MOVED_FROM) != 0u32 {
+                            to_prune.push(dev_watch_join_posix_bytes(parent_path.view_of(), nb))
+                        }
+                    }
+                    if (mask & DEV_IN_CHANGE_MASK) != 0u32 {
+                        saw_change = true
+                    }
+                    ri += 1u64
+                }
+            }
+
+            if !read_any {
+                err_out = "inotify read failed after epoll wakeup"
+                return .Error
+            }
+
+            // Add/refresh created and moved-to subtrees BEFORE pruning moved-from paths so
+            // in-tree directory renames update their existing `wd` path in place.
+            let ai: u64 = 0u64
+            while ai < to_add.len() {
+                match dev_watch_linux_add_tree(
+                    mut lin,
+                    to_add[ai].path.view_of(),
+                    to_add[ai].in_resources,
+                    to_add[ai].depth,
+                    false,
+                ) {
+                    .Ok { .. } => (),
+                    .Err { error } => {
+                        err_out = move error
+                        return .Error
+                    },
+                }
+                ai += 1u64
+            }
+            let pi: u64 = 0u64
+            while pi < to_prune.len() {
+                dev_watch_linux_prune_subtree(mut lin, to_prune[pi].view_of())
+                pi += 1u64
+            }
+
+            if saw_overflow {
+                let root_copy: Vec<u8> = lin.root.clone()
+                match dev_watch_linux_add_tree(mut lin, root_copy.view_of(), false, 0u32, true) {
+                    .Ok { .. } => return .Overflow,
+                    .Err { error } => {
+                        err_out = move error
+                        return .Error
+                    },
+                }
+            }
+            if saw_change {
+                return .Changed
+            }
+        }
+
+        if clamped == 0u32 {
+            return .Timeout
+        }
+        wait_ms = dev_watch_rem_ms(deadline_ns, std.sys.Clock.now())
+        if wait_ms == 0u32 {
+            return .Timeout
+        }
+    }
+}
+
+priv fn dev_watch_linux_close(move lin: DevWatchLinux) needs { std.sys.Fs } {
+    std.sys.pal_watch_linux_close(lin.ifd, lin.ep)
+}
+
+// ---------------------------------------------------------------------------
+// macOS backend (`FSEvents` via `std.sys.pal_watch_darwin_*`)
+// ---------------------------------------------------------------------------
+
+priv fn dev_watch_darwin_open(root: str) -> Result<DevWatchDarwin, str> needs { std.sys.Fs } {
+    let .Some(canon_raw) = std.sys.pal_watch_darwin_canonical(root) else {
+        return .Err("failed to resolve canonical directory path for FSEvents")
+    }
+    let canon: str = dev_watch_trim_trailing_slash_posix(canon_raw)
+    let handles: std.sys.DarwinWatchHandles = try {
+        std.sys.pal_watch_darwin_open()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("failed to initialize FSEvents (${dev_watch_io_kind_label(kind)})")
+        },
+    }
+    let .Some(ctx) = std.sys.pal_watch_darwin_stream_open(handles, canon) else {
+        std.sys.pal_watch_darwin_close(move handles)
+        return .Err("failed to start FSEvents stream")
+    }
+    .Ok(DevWatchDarwin {
+        handles: move handles,
+        ctx: move ctx,
+        root: move canon,
+        path_buf: std.bytes.Bytes.new(),
+    })
+}
+
+priv fn dev_watch_darwin_drain(mut dar: DevWatchDarwin) -> DevWatchEvent needs { std.sys.Fs } {
+    let saw_overflow: bool = std.sys.pal_watch_darwin_take_overrun(dar.ctx) > 0u64
+    let saw_change: bool = false
+    loop {
+        let .Some(rec) = std.sys.pal_watch_darwin_next(dar.ctx, mut dar.path_buf) else {
+            break
+        }
+        match dev_watch_darwin_classify(dar.root, dar.path_buf.view_of(), rec.flags) {
+            .Overflow => saw_overflow = true,
+            .Changed => saw_change = true,
+            .Timeout | .Error => (),
+        }
+    }
+    if saw_overflow {
+        .Overflow
+    } else if saw_change {
+        .Changed
+    } else {
+        .Timeout
+    }
+}
+
+priv fn dev_watch_darwin_wait(
+    mut dar: DevWatchDarwin,
+    timeout_ms: u32,
+    mut err_out: str,
+) -> DevWatchEvent needs { std.sys.Fs, std.sys.Clock } {
+    let pending: DevWatchEvent = dev_watch_darwin_drain(mut dar)
+    if pending != .Timeout {
+        return pending
+    }
+    let clamped: u32 = dev_watch_clamp_timeout(timeout_ms)
+    let deadline_ns: u64 = dev_watch_deadline_ns(std.sys.Clock.now(), clamped)
+    let wait_ms: u32 = clamped
+    loop {
+        let woke: bool = try {
+            std.sys.pal_watch_darwin_wait(dar.handles, wait_ms.to_i32())?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                err_out = "FSEvents wait failed (${dev_watch_io_kind_label(kind)})"
+                return .Error
+            },
+        }
+        if woke {
+            let ev: DevWatchEvent = dev_watch_darwin_drain(mut dar)
+            if ev != .Timeout {
+                return ev
+            }
+        }
+        if clamped == 0u32 {
+            return .Timeout
+        }
+        wait_ms = dev_watch_rem_ms(deadline_ns, std.sys.Clock.now())
+        if wait_ms == 0u32 {
+            return .Timeout
+        }
+    }
+}
+
+priv fn dev_watch_darwin_close(move dar: DevWatchDarwin) needs { std.sys.Fs } {
+    let DevWatchDarwin { handles, ctx, root: _root, path_buf: _path_buf } = move dar
+    std.sys.pal_watch_darwin_stream_stop(handles, ctx)
+    std.sys.pal_watch_darwin_queue_barrier(handles)
+    std.sys.pal_watch_darwin_ctx_free(move ctx)
+    std.sys.pal_watch_darwin_close(move handles)
+}
+
+// ---------------------------------------------------------------------------
+// Public watcher API
+// ---------------------------------------------------------------------------
+
+/// Returns an already-closed `DevWatcher` placeholder (safe to pass to `dev_watch_close`).
+pub fn dev_watch_closed() -> DevWatcher {
+    DevWatcher { backend: .Closed, last_error: "" }
+}
+
+/// Opens a native recursive OS watcher on `root`.
+/// Rejects empty paths, embedded NUL bytes, missing paths, regular files, and
+/// symlink/junction roots, and returns `.Err` when the active `std.sys.Fs` layer
+/// or OS does not support native file watching.
+pub fn dev_watch_open(root: str) -> Result<DevWatcher, str> needs { std.sys.Fs } {
+    if root.len() == 0u64 || dev_watch_has_nul(root) {
+        return .Err("invalid watch directory path")
+    }
+    let clean_root: str = dev_watch_trim_root_for_lstat(root)
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(clean_root)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("cannot stat watch directory (${dev_watch_io_kind_label(kind)})")
+        },
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        return .Err("refusing to watch a symlink or junction root")
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        return .Err("watch path is not a directory")
+    }
+    if !std.sys.allows_native_watch() {
+        return .Err("active filesystem layer does not support native file watching")
+    }
+    match std.os.target() {
+        .Windows => match dev_watch_win_open(clean_root) {
+            .Ok { value } => .Ok(DevWatcher { backend: .Win { state: move value }, last_error: "" }),
+            .Err { error } => .Err(move error),
+        },
+        .Linux => match dev_watch_linux_open(clean_root) {
+            .Ok { value } => .Ok(DevWatcher { backend: .Linux { state: move value }, last_error: "" }),
+            .Err { error } => .Err(move error),
+        },
+        .MacOs => match dev_watch_darwin_open(clean_root) {
+            .Ok { value } => .Ok(DevWatcher { backend: .Darwin { state: move value }, last_error: "" }),
+            .Err { error } => .Err(move error),
+        },
+        .Wasm => .Err("native file watching is not supported on this platform"),
+    }
+}
+
+priv fn dev_watch_is_open(w: DevWatcher) -> bool {
+    !(w.backend is .Closed)
+}
+
+/// Returns the human-readable backend name (`ReadDirectoryChangesW`, `inotify`, `FSEvents`, or `closed`).
+pub fn dev_watch_backend_name(w: DevWatcher) -> str {
+    match w.backend {
+        .Closed => "closed",
+        .Win { .. } => "ReadDirectoryChangesW",
+        .Linux { .. } => "inotify",
+        .Darwin { .. } => "FSEvents",
+    }
+}
+
+/// Returns the last error message recorded by `dev_watch_wait`, or `""` when healthy.
+pub fn dev_watch_last_error(w: DevWatcher) -> str {
+    w.last_error.clone()
+}
+
+/// Waits up to `timeout_ms` for a non-ignored filesystem change under the watched root.
+/// Ignored noise (dot-prefixed entries such as `.git`, `.marrow`, `.blood`, plus `build`
+/// and `target` outside `assets/` and `data/`) is skipped without resetting the deadline.
+pub fn dev_watch_wait(mut w: DevWatcher, timeout_ms: u32) -> DevWatchEvent needs { std.sys.Fs, std.sys.Clock } {
+    let backend: DevWatchBackend = std.mem.replace(mut w.backend, DevWatchBackend.Closed)
+    let err_msg: str = ""
+    let ev: DevWatchEvent = match move backend {
+        .Closed => {
+            err_msg = "watcher is closed"
+            DevWatchEvent.Error
+        },
+        .Win { state } => {
+            let st: DevWatchWin = move state
+            let r: DevWatchEvent = dev_watch_win_wait(mut st, timeout_ms, mut err_msg)
+            w.backend = DevWatchBackend.Win { state: move st }
+            r
+        },
+        .Linux { state } => {
+            let st: DevWatchLinux = move state
+            let r: DevWatchEvent = dev_watch_linux_wait(mut st, timeout_ms, mut err_msg)
+            w.backend = DevWatchBackend.Linux { state: move st }
+            r
+        },
+        .Darwin { state } => {
+            let st: DevWatchDarwin = move state
+            let r: DevWatchEvent = dev_watch_darwin_wait(mut st, timeout_ms, mut err_msg)
+            w.backend = DevWatchBackend.Darwin { state: move st }
+            r
+        },
+    }
+    if ev == .Error {
+        w.last_error = move err_msg
+    } else {
+        w.last_error = ""
+    }
+    ev
+}
+
+/// Waits up to `idle_timeout_ms` for the first non-ignored event, then coalesces rapid
+/// follow-up events until `debounce_ms` passes quietly or `max_debounce_ms` elapses.
+pub fn dev_watch_wait_debounced(
+    mut w: DevWatcher,
+    idle_timeout_ms: u32,
+    debounce_ms: u32,
+    max_debounce_ms: u32,
+) -> DevWatchEvent needs { std.sys.Fs, std.sys.Clock } {
+    let first: DevWatchEvent = dev_watch_wait(mut w, idle_timeout_ms)
+    if first == .Timeout || first == .Error || debounce_ms == 0u32 {
+        return first
+    }
+    let saw_overflow: bool = first == .Overflow
+    let cap_ms: u32 = if max_debounce_ms < debounce_ms { debounce_ms } else { max_debounce_ms }
+    let cap_deadline: u64 = dev_watch_deadline_ns(std.sys.Clock.now(), cap_ms)
+    loop {
+        let rem_cap: u32 = dev_watch_rem_ms(cap_deadline, std.sys.Clock.now())
+        if rem_cap == 0u32 {
+            break
+        }
+        let step_ms: u32 = if debounce_ms < rem_cap { debounce_ms } else { rem_cap }
+        match dev_watch_wait(mut w, step_ms) {
+            .Timeout => break,
+            .Changed => (),
+            .Overflow => saw_overflow = true,
+            .Error => return .Error,
+        }
+    }
+    if saw_overflow { .Overflow } else { .Changed }
+}
+
+/// Closes `w` and releases all OS watcher handles. Fast and idempotent.
+pub fn dev_watch_close(mut w: DevWatcher) needs { std.sys.Fs } {
+    let backend: DevWatchBackend = std.mem.replace(mut w.backend, DevWatchBackend.Closed)
+    match move backend {
+        .Closed => (),
+        .Win { state } => dev_watch_win_close(move state),
+        .Linux { state } => dev_watch_linux_close(move state),
+        .Darwin { state } => dev_watch_darwin_close(move state),
+    }
+}
