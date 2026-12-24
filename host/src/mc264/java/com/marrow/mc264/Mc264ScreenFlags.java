@@ -4,6 +4,8 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.events.ContainerEventHandler;
 import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.screens.ChatScreen;
+import net.minecraft.client.gui.screens.InBedChatScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
 import net.minecraft.client.gui.screens.inventory.MenuAccess;
@@ -51,6 +53,20 @@ final class Mc264ScreenFlags {
     /** Returns {@code true} when Marrow may own SDL3 text input over {@code screenObj}. */
     static boolean allowsTextInput(Object screenObj) {
         return screenObj == null || MarrowScreen.isInstance(screenObj) || screenObj instanceof MenuAccess<?>;
+    }
+
+    /**
+     * Returns {@code true} for a plain {@link ChatScreen} (excluding {@link InBedChatScreen},
+     * which stays open after submitting chat).
+     */
+    static boolean isPlainChatScreen(Class<?> screenClass) {
+        return screenClass != null
+            && ChatScreen.class.isAssignableFrom(screenClass)
+            && !InBedChatScreen.class.isAssignableFrom(screenClass);
+    }
+
+    static boolean isPlainChatScreen(Object screenObj) {
+        return screenObj != null && isPlainChatScreen(screenObj.getClass());
     }
 
     /**

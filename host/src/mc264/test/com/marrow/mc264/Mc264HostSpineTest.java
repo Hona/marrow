@@ -32,6 +32,8 @@ import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.network.protocol.common.custom.DiscardedPayload;
+import net.minecraft.client.gui.screens.ChatScreen;
+import net.minecraft.client.gui.screens.InBedChatScreen;
 import net.minecraft.resources.Identifier;
 
 /**
@@ -102,6 +104,19 @@ public final class Mc264HostSpineTest {
             testWrapPayloadCodecC2sAndS2c();
             testMarrowPackResourcesKnownPackVersion();
             testOnServerCustomPayloadRejectsNullPlayer();
+            testPlainChatScreenClassification();
+        }
+
+        private static void testPlainChatScreenClassification() {
+            check(!Mc264ScreenFlags.isPlainChatScreen((Object) null), "null is not a plain ChatScreen");
+            check(!Mc264ScreenFlags.isPlainChatScreen((Class<?>) null), "null class is not a plain ChatScreen");
+            check(!Mc264ScreenFlags.isPlainChatScreen("chat"), "non-Screen is not a plain ChatScreen");
+            check(Mc264ScreenFlags.isPlainChatScreen(ChatScreen.class),
+                "ChatScreen is classified as a plain ChatScreen");
+            check(!Mc264ScreenFlags.isPlainChatScreen(InBedChatScreen.class),
+                "InBedChatScreen is excluded so sleeping chat stays open");
+            check(!Mc264ScreenFlags.isPlainChatScreen(MarrowScreen.class),
+                "MarrowScreen is not a plain ChatScreen");
         }
 
         private static void testMarrowPayloadCodecBounds() {

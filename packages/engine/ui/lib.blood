@@ -5442,10 +5442,10 @@ pub fn glyph_run(
     let rich: bool = (flags & marrow.GLYPH_FLAG_RICH) != 0u8
     let measured_w: f32 = if rich {
         draw_rich_text_styled(mut ctx, content, sx, sy, sc, rgba, shadow, bold, italic)
-        measure_rich_width_ctx(ctx, content, rgba, sc)
+        measure_rich_width_styled_ctx(ctx, content, sc, bold)
     } else if bold || italic {
         draw_text_plain_styled(mut ctx, content, sx, sy, sc, rgba, shadow, bold, italic)
-        measure_text_ctx(ctx, content, sc)
+        measure_text_styled_ctx(ctx, content, sc, flags)
     } else if shadow {
         draw_text_shadow(mut ctx, content, sx, sy, sc, rgba)
         measure_text_ctx(ctx, content, sc)

@@ -4726,11 +4726,11 @@ priv fn svc_dispatch_ui_bytes_aux(
         let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
         let .Some(content) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(_font_page) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
-        let .Some(_flags) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(flags) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(_pad) = r.read_u16_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(scale) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
         if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-        let w: f32 = ui.measure_text_ctx(ctx, content, svc_safe_ui_scale(scale))
+        let w: f32 = ui.measure_text_styled_ctx(ctx, content, svc_safe_ui_scale(scale), flags)
         svc_reply_f32(out_ptr, out_cap, w)
     } else if op == marrow.OP_UI_LINE_HEIGHT {
         if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -4837,7 +4837,8 @@ priv fn svc_dispatch_ui_bytes_aux(
                 ui.text_field_set_text(mut ctx, id, val)
             }
             let max_chars: u32 = if max_bytes == 0u32 { 1024u32 } else { max_bytes }
-            let ev: ui.TextFieldEvent = ui.draw_text_field(mut ctx, id, rect, placeholder, max_chars)
+            let borderless: bool = (opts & marrow.EDIT_FLAG_BORDERLESS) != 0u8
+            let ev: ui.TextFieldEvent = ui.draw_text_field_ex(mut ctx, id, rect, placeholder, max_chars, false, borderless)
             let clipped: str = svc_trunc_utf8(ev.text, max_bytes)
             let changed: bool = clipped != val
             marrow.InputResult {
