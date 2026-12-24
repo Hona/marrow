@@ -49,6 +49,72 @@ public final class InputDpiNormalizer {
     public static final int MOD_SUPER = 1 << 3;
     public static final int MOD_MASK = MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER;
 
+    /** SDL uses USB scancodes. The SDK and agent use GLFW key numbers, not typed characters. */
+    public static int sdlKey(int scan) {
+        if (scan >= 4 && scan <= 29) return 'A' + scan - 4;
+        if (scan >= 30 && scan <= 38) return '1' + scan - 30;
+        if (scan >= 58 && scan <= 69) return 290 + scan - 58;    // F1..F12
+        if (scan >= 89 && scan <= 97) return 321 + scan - 89;    // keypad 1..9
+        if (scan >= 104 && scan <= 115) return 302 + scan - 104; // F13..F24
+        return switch (scan) {
+            case 39 -> '0';
+            case 40 -> 257; // Return
+            case 41 -> KEY_ESCAPE;
+            case 42 -> 259; // Backspace
+            case 43 -> 258; // Tab
+            case 44 -> ' ';
+            case 45 -> '-';
+            case 46 -> '=';
+            case 47 -> '[';
+            case 48 -> ']';
+            case 49 -> '\\';
+            case 51 -> ';';
+            case 52 -> '\'';
+            case 53 -> '`';
+            case 54 -> ',';
+            case 55 -> '.';
+            case 56 -> '/';
+            case 57 -> 280; // Caps Lock
+            case 70 -> 283; // Print Screen
+            case 71 -> 281; // Scroll Lock
+            case 72 -> 284; // Pause
+            case 73 -> 260; // Insert
+            case 74 -> 268; // Home
+            case 75 -> 266; // Page Up
+            case 76 -> 261; // Delete
+            case 77 -> 269; // End
+            case 78 -> 267; // Page Down
+            case 79, 80, 81, 82 -> 262 + scan - 79; // right, left, down, up
+            case 83 -> 282; // Num Lock
+            case 84, 85, 86, 87, 88 -> 331 + scan - 84; // keypad operators and Enter
+            case 98 -> 320;
+            case 99 -> 330;
+            case 101 -> 348; // Menu
+            case 103 -> 336;
+            case 224, 228 -> 341 + scan - 224; // Control
+            case 225, 229 -> 340 + scan - 225; // Shift
+            case 226, 227, 230, 231 -> 342 + scan - 226; // Alt and Super
+            default -> -1;
+        };
+    }
+
+    /** Collapse SDL's separate left/right bits into the SDK's four modifier flags. */
+    public static int sdlMods(int mods) {
+        return ((mods & 0x003) != 0 ? MOD_SHIFT : 0)
+            | ((mods & 0x0c0) != 0 ? MOD_CTRL : 0)
+            | ((mods & 0x300) != 0 ? MOD_ALT : 0)
+            | ((mods & 0xc00) != 0 ? MOD_SUPER : 0);
+    }
+
+    /** SDL buttons start at one and order middle before right. */
+    public static int sdlButton(int button) {
+        return switch (button) {
+            case 2 -> 2;
+            case 3 -> 1;
+            default -> button >= 1 && button <= 32 ? button - 1 : -1;
+        };
+    }
+
     // Minecraft GUI scale bounds and minimum logical viewport (0 = Auto, 1..6 explicit).
     public static final int GUI_SCALE_AUTO = 0;
     public static final int MIN_GUI_SCALE = 1;

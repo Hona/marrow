@@ -7,6 +7,29 @@ namespace runtime
 // Off-heap buffers are allocated via `RtC.mrt_alloc_zero` / `mrt_free` so they
 // match the real Java FFM `Arena` lifetime and never dangle after a Blood borrow ends.
 
+test "text input request follows only the visible focused field in this frame" {
+    let ctx = ui.UiContext.new()
+    ui.begin_frame_logical(mut ctx, 320, 240, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let rect = marrow.rect(10.0f32, 10.0f32, 50.0f32, 20.0f32)
+    let _ = ui.sense(mut ctx, "other", .Button, "Other", rect)
+    ctx.focused_id = ctx.nodes[0].id.clone()
+    assert !rt_wants_text_input(ctx)
+    let _ = ui.sense(mut ctx, "field", .Input, "", rect)
+    ctx.focused_id = ctx.nodes[1].id.clone()
+    assert rt_wants_text_input(ctx)
+    ctx.nodes[1].visible = false
+    assert !rt_wants_text_input(ctx)
+    ctx.nodes[1].visible = true
+    ctx.nodes[1].enabled = false
+    assert !rt_wants_text_input(ctx)
+    ctx.nodes[1].enabled = true
+    ui.clear_focus(mut ctx)
+    assert !rt_wants_text_input(ctx)
+    ctx.focused_id = ctx.nodes[1].id.clone()
+    ui.begin_frame_logical(mut ctx, 320, 240, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert !rt_wants_text_input(ctx)
+}
+
 priv fn test_alloc_copy(data: [u8]) -> u64 needs { sys.SysC, RtC } {
     if data.len() == 0u64 {
         return 0u64

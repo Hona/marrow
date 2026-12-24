@@ -989,6 +989,9 @@ pub const OUT_CANCEL_INTERACT: u32 = 1u32 << 11u32
 /// Request that the host suppress vanilla drops for the current event. Additive constant: preserves `ABI_SCHEMA_HASH`.
 pub const OUT_SUPPRESS_VANILLA_DROPS: u32 = 1u32 << 12u32
 
+/// Request platform text input while a visible HUD editor has focus (additive).
+pub const OUT_TEXT_INPUT: u32 = 1u32 << 13u32
+
 // ---------------------------------------------------------------------------
 // Hook mask bits (HF_ACTIVE_HOOKS_MASK, bits 0..39 core; 40..44 Vessel; 45..63 reserved)
 // ---------------------------------------------------------------------------

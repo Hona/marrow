@@ -82,6 +82,7 @@ pub fn has_overlapping_field(schema: AbiSchema, offset: u64, size: u64) -> bool 
 }
 
 priv const AS_CG_OUT_SUPPRESS_VANILLA_DROPS_BIT: u8 = 12u8
+priv const AS_CG_OUT_TEXT_INPUT_BIT: u8 = 13u8
 
 priv fn as_cg_has_query(schema: AbiSchema, name: str, value: u64) -> bool {
     let i: u64 = 0u64
@@ -602,6 +603,12 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
         as_cg_push_blood_doc(mut out, "Request that the host suppress vanilla drops for the current event (additive).")
         out.push_str("pub const OUT_SUPPRESS_VANILLA_DROPS: u32 = 1u32 << ")
         out.push_u64(AS_CG_OUT_SUPPRESS_VANILLA_DROPS_BIT.to_u64())
+        out.push_str("u32\n")
+    }
+    if !as_cg_has_out_flag(schema, "OUT_TEXT_INPUT", AS_CG_OUT_TEXT_INPUT_BIT) {
+        as_cg_push_blood_doc(mut out, "Request platform text input while a visible HUD editor has focus (additive).")
+        out.push_str("pub const OUT_TEXT_INPUT: u32 = 1u32 << ")
+        out.push_u64(AS_CG_OUT_TEXT_INPUT_BIT.to_u64())
         out.push_str("u32\n")
     }
 
@@ -1166,6 +1173,12 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
         as_cg_push_java_doc(mut out, "Request that the host suppress vanilla drops for the current event (additive).")
         out.push_str("    public static final int OUT_SUPPRESS_VANILLA_DROPS = 1 << ")
         out.push_u64(AS_CG_OUT_SUPPRESS_VANILLA_DROPS_BIT.to_u64())
+        out.push_str(";\n")
+    }
+    if !as_cg_has_out_flag(schema, "OUT_TEXT_INPUT", AS_CG_OUT_TEXT_INPUT_BIT) {
+        as_cg_push_java_doc(mut out, "Request platform text input while a visible HUD editor has focus (additive).")
+        out.push_str("    public static final int OUT_TEXT_INPUT = 1 << ")
+        out.push_u64(AS_CG_OUT_TEXT_INPUT_BIT.to_u64())
         out.push_str(";\n")
     }
 

@@ -3265,6 +3265,18 @@ priv fn clear_dynamic_mod_context(hook_bit: u64) needs { RtC } {
     clear_dynamic_mod_context_with_scope(hook_bit, ui.ClipScope.none())
 }
 
+// Focus can outlive a removed widget. Only the current HUD can own text input.
+@budget(max_heap_allocs: 0)
+priv fn rt_wants_text_input(ctx: ui.UiContext) -> bool {
+    if ctx.focused_id.is_empty() { return false }
+    for node in ctx.nodes {
+        if node.role is .Input {
+            if node.enabled && node.visible && node.id == ctx.focused_id { return true }
+        }
+    }
+    false
+}
+
 priv fn ui_has_focused_input() -> bool needs { RtC } {
     let uh: u64 = ui_handle()
     if uh == 0u64 {
@@ -8122,6 +8134,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
             let ctx_cur: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
             if !hud_hidden {
+                if rt_wants_text_input(ctx_cur) { out_flags = out_flags | wire.OUT_TEXT_INPUT }
                 rt_inv_draw_core_carried(mut ctx_cur, core)
             }
             let right_excl_x: i32 = if hud_hidden || (ctx_cur.nodes.len() == 0u64 && !ui.has_pending_draws(ctx_cur)) {

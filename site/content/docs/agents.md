@@ -8,6 +8,12 @@ description: Drive a real Minecraft client headlessly with deterministic seeds, 
 
 Every guide in these docs can be run headlessly without touching your mouse or keyboard. Create a clean flat world with `marrow arena-init` (default seed `0x6D6172726F77`, ASCII "marrow", `120265299357559`), then launch Minecraft with `--agent --headless --seed 0x6D6172726F77` to start Marrow's loopback server on `127.0.0.1` and drive it from the terminal, CI, or an MCP client.
 
+## Physical input and injected actions {#physical-input}
+
+An agent action can test a widget without testing the player's keyboard. On Minecraft 26.4.1 the host translates SDL scancodes, modifiers and mouse buttons into SDK input events. Logical actions still use the player's Minecraft bindings. Use character events for text, not the name of the physical key.
+
+To test a HUD editor, focus it with the keyboard, type, then close it. The host requests native text input only for a visible, enabled field with focus in the current HUD. A vanilla screen takes precedence. Check that closing the editor restores normal game controls.
+
 ## Locked to localhost {#security}
 
 At startup the agent generates a fresh 256-bit Bearer token and writes the bound port to `<gameDir>/.marrow/control.json`. Any request missing the Bearer token, carrying an unexpected `Host` header, or sending a browser `Origin` or `Sec-Fetch-Site` header gets rejected with `403`.

@@ -1426,7 +1426,7 @@ public final class CrossLangWireTest {
         p = checkHostAbiConstants(c, p, 4, "TERRAIN_PASS_BIT_SOLID", "TERRAIN_PASS_BIT_CUTOUT", "TERRAIN_PASS_BIT_CUTOUT_MIPPED",
             "TERRAIN_PASS_BIT_TRANSLUCENT", "TERRAIN_PASS_BIT_TRIPWIRE");
         p = checkHostAbiConstants(c, p, 8, "QUERY_SHADER_STAGE_FBOS", "SHADER_STAGE_FBOS_COUNT", "SHADER_STAGE_FBOS_BYTES");
-        p = checkHostAbiConstants(c, p, 4, "OUT_CANCEL_INTERACT", "OUT_SUPPRESS_VANILLA_DROPS");
+        p = checkHostAbiConstants(c, p, 4, "OUT_CANCEL_INTERACT", "OUT_SUPPRESS_VANILLA_DROPS", "OUT_TEXT_INPUT");
         p = checkHostAbiConstants(c, p, 2, "CMD_COMPONENT_INTERN", "CMD_CHUNK_FORCE");
         p = checkHostAbiConstants(c, p, 8, "CMD_CHUNK_FORCE_BYTES", "CMD_CHUNK_FORCE_OFF_DIM", "CMD_CHUNK_FORCE_OFF_CX",
             "CMD_CHUNK_FORCE_OFF_CZ", "CMD_CHUNK_FORCE_OFF_FORCE", "CMD_CHUNK_FORCE_OFF_PAD", "ABI_SCHEMA_HASH");
@@ -2218,6 +2218,7 @@ public final class CrossLangWireTest {
         s.append("    prim.push_u64_le(mut c7, wire.SHADER_STAGE_FBOS_BYTES)\n");
         s.append("    prim.push_u32_le(mut c7, wire.OUT_CANCEL_INTERACT)\n");
         s.append("    prim.push_u32_le(mut c7, wire.OUT_SUPPRESS_VANILLA_DROPS)\n");
+        s.append("    prim.push_u32_le(mut c7, wire.OUT_TEXT_INPUT)\n");
         s.append("    prim.push_u16_le(mut c7, wire.CMD_COMPONENT_INTERN)\n");
         s.append("    prim.push_u16_le(mut c7, wire.CMD_CHUNK_FORCE)\n");
         s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_BYTES)\n");

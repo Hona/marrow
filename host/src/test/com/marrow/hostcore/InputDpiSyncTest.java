@@ -45,6 +45,7 @@ public final class InputDpiSyncTest {
         testAutoAndExplicitGuiScale();
         testLwjgl2WheelAndScrollEncoding();
         testCharAndKeyEventEncoding();
+        testSdlInput();
         testEscapeSinglePressConsume();
         testInputHostFrameWrite();
         testLogicalActionAndInputWriteAbi();
@@ -52,6 +53,27 @@ public final class InputDpiSyncTest {
         testCameraOverrideAndFiniteGuards();
         testRejectedHostFrameClearsStaleCameraOverride();
         System.out.println("[InputDpiSyncTest] ALL " + passed + " CHECKS PASSED");
+    }
+
+    private static void testSdlInput() {
+        for (int i = 0; i < 26; i++) {
+            eq(InputDpiNormalizer.sdlKey(4 + i), 'A' + i, "SDL letter " + i);
+        }
+        eq(InputDpiNormalizer.sdlKey(39), '0', "SDL zero");
+        eq(InputDpiNormalizer.sdlKey(40), 257, "SDL Return");
+        eq(InputDpiNormalizer.sdlKey(41), InputDpiNormalizer.KEY_ESCAPE, "SDL Escape");
+        eq(InputDpiNormalizer.sdlKey(43), 258, "SDL Tab");
+        eq(InputDpiNormalizer.sdlKey(63), 295, "SDL F6");
+        eq(InputDpiNormalizer.sdlKey(66), 298, "SDL F9");
+        eq(InputDpiNormalizer.sdlKey(79), 262, "SDL right arrow");
+        eq(InputDpiNormalizer.sdlKey(224), 341, "SDL left control");
+        eq(InputDpiNormalizer.sdlKey(500), -1, "unknown scan must not alias a shortcut");
+        eq(InputDpiNormalizer.sdlMods(0x82), InputDpiNormalizer.MOD_CTRL | InputDpiNormalizer.MOD_SHIFT, "right modifiers");
+        eq(InputDpiNormalizer.sdlMods(0x3000), 0, "lock flags are not modifiers");
+        eq(InputDpiNormalizer.sdlButton(1), 0, "SDL left button");
+        eq(InputDpiNormalizer.sdlButton(2), 2, "SDL middle button");
+        eq(InputDpiNormalizer.sdlButton(3), 1, "SDL right button");
+        eq(InputDpiNormalizer.sdlButton(0), -1, "invalid SDL button");
     }
 
     private static void testRetinaViewportAndMouse() {

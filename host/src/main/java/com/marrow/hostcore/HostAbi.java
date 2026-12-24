@@ -633,6 +633,8 @@ public final class HostAbi {
     public static final int OUT_CANCEL_INTERACT = 1 << 11;
     /** Request that the host suppress vanilla drops for the current event (additive). */
     public static final int OUT_SUPPRESS_VANILLA_DROPS = 1 << 12;
+    /** Request platform text input while a visible HUD editor has focus (additive). */
+    public static final int OUT_TEXT_INPUT = 1 << 13;
 
     // Hook mask bits (HF_ACTIVE_HOOKS_MASK)
     /** Number of active canonical HOOK_* bits. */

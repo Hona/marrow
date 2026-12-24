@@ -88,6 +88,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final HostCoreRuntime runtime;
     private final RenderpearlWorldBridge worldBridge = new RenderpearlWorldBridge();
     private volatile Minecraft client;
+    private boolean textInputOwned;
     private volatile MinecraftServer server;
     private static final int MEM1_MAGIC = 0x314D_454D;
     private static final int MEM1_FLAG_BEGIN_TICK_CLEAR = 1 << 0;
@@ -1343,9 +1344,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, mc.player != null ? liveEntityId(mc.player.getId()) : 0L);
+            int flags = frame.getInt(HostAbi.HF_HOST_FLAGS);
+            if ((flags & HostAbi.HOST_FLAG_SPLASH_DONE) == 0 && mc.isGameLoadFinished()) {
+                frame.putInt(HostAbi.HF_HOST_FLAGS, flags | HostAbi.HOST_FLAG_SPLASH_DONE);
+            }
         }
         ad.syncLogicalInput(mc);
         int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
+        if (((out | ad.runtime.lastOutFlags()) & HostAbi.OUT_QUIT) != 0) {
+            mc.stop();
+            return;
+        }
         ad.applyModInput(mc);
         if (mc.player != null && frame != null && frame.address() != 0L
             && ((out | ad.runtime.lastOutFlags()) & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0) {
@@ -1373,6 +1382,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.releaseModHolds(mc, false);
         ad.desiredModHoldMask = 0;
+        ad.syncTextInput(mc, false);
         ad.worldBridge.close();
         ad.runtime.shutdown();
     }
@@ -1438,8 +1448,29 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             float pt = (mc != null && mc.getDeltaTracker() != null)
                 ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
                 : 0.0f;
-            ad.runtime.onHud2d(gui, pt, HostAbi.MC_26_4_1);
+            int flags = ad.runtime.onHud2d(gui, pt, HostAbi.MC_26_4_1);
+            ad.syncTextInput(mc, (flags & HostAbi.OUT_TEXT_INPUT) != 0);
+        } else if (ad != null) {
+            ad.syncTextInput(ad.client, false);
         }
+    }
+
+    private void syncTextInput(Minecraft mc, boolean requested) {
+        if (mc == null) return;
+        boolean wanted = requested && mc.gui != null && mc.gui.screen() == null;
+        if (wanted == textInputOwned) return;
+        // Release only our own session. A vanilla text field may have taken it over.
+        mc.textInputManager().onTextInputFocusChange(this, wanted);
+        textInputOwned = wanted;
+    }
+
+    private boolean dispatchInput(int kind, int mods, int a, int b, int c) {
+        runtime.pushClientEvent(kind, mods, a, b, c);
+        int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
+        runtime.syncClientOutputs(out);
+        runtime.drainClientCommands();
+        applyModInput(client);
+        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
     public static boolean onKeyPress(long window, int action, KeyEvent event) {
@@ -1447,18 +1478,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || event == null) {
             return false;
         }
-        int wireKey = event.isEscape() ? InputDpiNormalizer.KEY_ESCAPE : event.key();
+        int key = InputDpiNormalizer.sdlKey(event.key());
+        int mods = InputDpiNormalizer.sdlMods(event.modifiers());
+        ad.runtime.inputNormalizer().setKeyModsMask(mods);
         int wireAction = action == InputConstants.REPEAT
             ? InputDpiNormalizer.KEY_ACTION_REPEAT
             : (action == InputConstants.PRESS
                 ? InputDpiNormalizer.KEY_ACTION_PRESS
                 : InputDpiNormalizer.KEY_ACTION_RELEASE);
-        ad.runtime.pushClientEvent(HostAbi.EV_KEY, event.modifiers(), wireKey, wireAction, event.keycode());
-        int out = ad.runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
-        ad.runtime.syncClientOutputs(out);
-        ad.runtime.drainClientCommands();
-        ad.applyModInput(ad.client);
-        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+        return ad.dispatchInput(HostAbi.EV_KEY, mods, key, wireAction, event.key());
     }
 
     public static boolean onCharTyped(long window, CharacterEvent event) {
@@ -1466,8 +1494,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || event == null) {
             return false;
         }
-        ad.runtime.pushClientEvent(HostAbi.EV_CHAR, 0, event.codepoint(), 0, 0);
-        return false;
+        return ad.dispatchInput(HostAbi.EV_CHAR, ad.runtime.inputNormalizer().getKeyModsMask(), event.codepoint(), 0, 0);
     }
 
     public static boolean onMouseButton(long window, MouseButtonInfo info, int action) {
@@ -1475,6 +1502,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || info == null) {
             return false;
         }
+        // KeyMapping uses SDL button numbers. Only the SDK event and frame use GLFW order.
         int btn = info.button();
         if (btn >= 0 && btn < 32) {
             if (action == InputConstants.PRESS && !ad.isScreenOpen(ad.client)) {
@@ -1483,8 +1511,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.physicalMouseButtons &= ~(1 << btn);
             }
         }
-        ad.runtime.pushClientEvent(HostAbi.EV_MOUSE_BTN, info.modifiers(), btn, action, 0);
-        return false;
+        int button = InputDpiNormalizer.sdlButton(btn);
+        if (button < 0) return false;
+        int mods = InputDpiNormalizer.sdlMods(info.modifiers());
+        ad.runtime.inputNormalizer().setKeyModsMask(mods);
+        OffHeapRegion frame = ad.runtime.hostFrame();
+        if (frame != null && frame.address() != 0L) {
+            int held = frame.getInt(HostAbi.HF_MOUSE_BUTTONS);
+            int mask = 1 << button;
+            frame.putInt(HostAbi.HF_MOUSE_BUTTONS, action == InputConstants.PRESS ? held | mask : held & ~mask);
+        }
+        return ad.dispatchInput(HostAbi.EV_MOUSE_BTN, mods, button, action, 0);
     }
 
     public static boolean onMouseScroll(long window, double dx, double dy) {
@@ -1492,9 +1529,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null) {
             return false;
         }
-        ad.runtime.pushClientEvent(
-            HostAbi.EV_SCROLL, 0, Float.floatToRawIntBits((float) dx), Float.floatToRawIntBits((float) dy), 0);
-        return false;
+        return ad.dispatchInput(HostAbi.EV_SCROLL, ad.runtime.inputNormalizer().getKeyModsMask(),
+            Float.floatToRawIntBits((float) dx), Float.floatToRawIntBits((float) dy), 0);
     }
 
     public static void onMouseMove(long window, double x, double y, double dx, double dy) {
