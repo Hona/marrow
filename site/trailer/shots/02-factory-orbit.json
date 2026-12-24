@@ -1,0 +1,43 @@
+{
+  "title": "02 Factory Orbit (5-Mod Workshop)",
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "crf": 15,
+  "steps": [
+    {
+      "type": "wait_ready",
+      "timeout_ms": 30000,
+      "poll_ms": 100,
+      "splash_done": true
+    },
+    {
+      "type": "cmd",
+      "text": "/time set 12100"
+    },
+    {
+      "type": "config",
+      "key": "bloodstream.gbuffers_enabled",
+      "value": "true"
+    },
+    {
+      "type": "sleep",
+      "ms": 150
+    },
+    {
+      "type": "orbit",
+      "center": [
+        0,
+        69,
+        0
+      ],
+      "radius": 11.5,
+      "from_yaw": -35,
+      "to_yaw": 55,
+      "pitch": 20,
+      "easing": "ease_in_out",
+      "frames": 150,
+      "dim": 0
+    }
+  ]
+}

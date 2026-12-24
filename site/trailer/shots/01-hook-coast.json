@@ -1,0 +1,57 @@
+{
+  "title": "01 Hook Coast (Golden Hour Reveal)",
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "crf": 15,
+  "steps": [
+    {
+      "type": "wait_ready",
+      "timeout_ms": 30000,
+      "poll_ms": 100,
+      "splash_done": true
+    },
+    {
+      "type": "cmd",
+      "text": "/weather clear"
+    },
+    {
+      "type": "cmd",
+      "text": "/time set 11800"
+    },
+    {
+      "type": "config",
+      "key": "bloodstream.gbuffers_enabled",
+      "value": "true"
+    },
+    {
+      "type": "sleep",
+      "ms": 250
+    },
+    {
+      "type": "camera_sweep",
+      "frames": 180,
+      "mode": "tp",
+      "dim": 0,
+      "from": {
+        "pos": [
+          -28,
+          84,
+          34
+        ],
+        "yaw": -140,
+        "pitch": 14
+      },
+      "to": {
+        "pos": [
+          -10,
+          74,
+          14
+        ],
+        "yaw": -145,
+        "pitch": 10
+      },
+      "easing": "ease_in_out"
+    }
+  ]
+}

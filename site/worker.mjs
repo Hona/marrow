@@ -1,6 +1,8 @@
 const VIDEO_PATH_RE = /^\/media\/.*\.(?:webm|mp4)$/i;
+const IMMUTABLE_TRAILER_RE = /^\/media\/trailer\/trailer-[a-z0-9-]+\.[0-9a-f]{8}\.(?:webm|mp4)$/i;
 const SINGLE_BYTE_RANGE_RE = /^(\d*)-(\d*)$/;
 const VIDEO_CACHE_CONTROL = "public, max-age=86400";
+const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
 
 function defaultVideoContentType(pathname) {
   return pathname.toLowerCase().endsWith(".mp4") ? "video/mp4" : "video/webm";
@@ -64,7 +66,7 @@ function ifRangeMatches(request, assetRes) {
 function buildVideoHeaders(sourceHeaders, pathname) {
   const headers = new Headers(sourceHeaders);
   headers.set("Accept-Ranges", "bytes");
-  headers.set("Cache-Control", VIDEO_CACHE_CONTROL);
+  headers.set("Cache-Control", IMMUTABLE_TRAILER_RE.test(pathname) ? IMMUTABLE_CACHE_CONTROL : VIDEO_CACHE_CONTROL);
   if (!headers.has("content-type")) {
     headers.set("Content-Type", defaultVideoContentType(pathname));
   }
@@ -112,6 +114,24 @@ export default {
         });
       }
       return assetRes;
+    }
+
+    // Stream open-ended full-file Range (bytes=0-) directly without buffering when size is known.
+    const rawLen = Number(assetRes.headers.get("content-length"));
+    if (
+      !assetRes.headers.has("content-encoding") &&
+      Number.isSafeInteger(rawLen) &&
+      rawLen > 0 &&
+      /^bytes=0-$/i.test(rangeHeader.trim()) &&
+      ifRangeMatches(request, assetRes)
+    ) {
+      const headers = buildVideoHeaders(assetRes.headers, url.pathname);
+      headers.set("Content-Range", `bytes 0-${rawLen - 1}/${rawLen}`);
+      headers.set("Content-Length", String(rawLen));
+      if (isHead && assetRes.body) {
+        await assetRes.body.cancel().catch(() => {});
+      }
+      return new Response(isHead ? null : assetRes.body, { status: 206, headers });
     }
 
     const body = new Uint8Array(await assetRes.arrayBuffer());

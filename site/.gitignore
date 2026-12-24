@@ -4,4 +4,7 @@ dist-ssr/
 src/generated/
 .wrangler/
 !public/media/*.mp4
+!public/media/trailer/*.mp4
+trailer/.cache/
+trailer/preview/
 public/media/bloodstream-demo.mp4

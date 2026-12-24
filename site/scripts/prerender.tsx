@@ -9,7 +9,8 @@
 import { readdir, rm, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { DOC_ALIASES, DOC_BY_SLUG, DOC_PAGES } from "../src/data/docsData";
-import { HERO_SLIDES, SITE_COUNTS } from "../src/data/siteData";
+import { SITE_COUNTS } from "../src/data/siteData";
+import { HERO_TRAILER } from "../src/data/trailer.generated";
 import { API_MANIFEST, API_METADATA, WORKSPACE_PACKAGE_COUNT } from "../src/generated/apiManifest";
 import { RECEIPT_SUMMARY } from "../src/generated/receipts";
 
@@ -19,7 +20,7 @@ const DIST_DIR = join(SITE_DIR, "dist");
 const SSR_DIR = join(SITE_DIR, "dist-ssr");
 const ORIGIN = "https://marrowmc.com";
 const DEFAULT_OG_IMAGE = "/media/standalone-sunset-comp.webp";
-const LCP_HERO_IMAGE = HERO_SLIDES[0]?.src ?? DEFAULT_OG_IMAGE;
+const LCP_HERO_IMAGE = HERO_TRAILER.poster.src;
 // React 19 renderToString hoists <link rel="preload" as="image"> for every eager <img>.
 const IMAGE_PRELOAD_LINK_RE = /<link\b(?=[^>]*\brel=["']preload["'])(?=[^>]*\bas=["']image["'])[^>]*\/?>/gi;
 const ROOT_PLACEHOLDER = '<div id="root"><!--app-html--></div>';
@@ -141,8 +142,8 @@ const ROUTES: RouteSpec[] = [
     outFile: "index.html",
     title: "Marrow",
     description:
-      "Standalone native mod loader for unmodified vanilla Minecraft 26.1.2 and 1.21.1 (1.7.10 standalone Java 8 host live). Built in Blood with capability-based mods.",
-    ogImage: DEFAULT_OG_IMAGE,
+      "A standalone Minecraft mod loader built from scratch in Blood. Single-file .clot modpacks, explicit mod permissions, live code reload, and built-in headless testing.",
+    ogImage: HERO_TRAILER.poster.src,
   },
   {
     url: "/docs",

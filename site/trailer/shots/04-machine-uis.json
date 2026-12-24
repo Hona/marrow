@@ -1,0 +1,75 @@
+{
+  "title": "04 Machine UIs (Ender IO, JEI, RS2)",
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "crf": 15,
+  "steps": [
+    {
+      "type": "wait_ready",
+      "timeout_ms": 30000,
+      "poll_ms": 100,
+      "splash_done": true
+    },
+    {
+      "type": "cmd",
+      "text": "/time set 12300"
+    },
+    {
+      "type": "config",
+      "key": "bloodstream.gbuffers_enabled",
+      "value": "true"
+    },
+    {
+      "type": "camera_sweep",
+      "frames": 1,
+      "mode": "tp",
+      "dim": 0,
+      "from": {
+        "pos": [
+          -1.5,
+          69,
+          2.5
+        ],
+        "yaw": 180,
+        "pitch": 12
+      },
+      "to": {
+        "pos": [
+          -1.5,
+          69,
+          2.5
+        ],
+        "yaw": 180,
+        "pitch": 12
+      },
+      "easing": "linear",
+      "capture": false
+    },
+    {
+      "type": "sleep",
+      "ms": 150
+    },
+    {
+      "type": "capture",
+      "frames": 52,
+      "stage": "final"
+    },
+    {
+      "type": "act",
+      "body": {
+        "type": "key",
+        "key": "ESCAPE"
+      }
+    },
+    {
+      "type": "sleep",
+      "ms": 120
+    },
+    {
+      "type": "capture",
+      "frames": 53,
+      "stage": "final"
+    }
+  ]
+}

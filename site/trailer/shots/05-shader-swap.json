@@ -1,0 +1,88 @@
+{
+  "title": "05 Live Shader Swap (Bloodstream Drawer)",
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "crf": 15,
+  "steps": [
+    {
+      "type": "wait_ready",
+      "timeout_ms": 30000,
+      "poll_ms": 100,
+      "splash_done": true
+    },
+    {
+      "type": "cmd",
+      "text": "/time set 12650"
+    },
+    {
+      "type": "config",
+      "key": "bloodstream.gbuffers_enabled",
+      "value": "true"
+    },
+    {
+      "type": "camera_sweep",
+      "frames": 45,
+      "mode": "tp",
+      "dim": 0,
+      "from": {
+        "pos": [
+          -9,
+          72.5,
+          11
+        ],
+        "yaw": -142,
+        "pitch": 11
+      },
+      "to": {
+        "pos": [
+          -8.2,
+          72.5,
+          10.6
+        ],
+        "yaw": -140,
+        "pitch": 11
+      },
+      "easing": "linear"
+    },
+    {
+      "type": "act",
+      "body": {
+        "type": "key",
+        "key": "B"
+      }
+    },
+    {
+      "type": "capture",
+      "frames": 65,
+      "stage": "final"
+    },
+    {
+      "type": "config",
+      "key": "bloodstream.pack",
+      "value": "2"
+    },
+    {
+      "type": "capture",
+      "frames": 65,
+      "stage": "final"
+    },
+    {
+      "type": "config",
+      "key": "bloodstream.pack",
+      "value": "3"
+    },
+    {
+      "type": "capture",
+      "frames": 65,
+      "stage": "final"
+    },
+    {
+      "type": "act",
+      "body": {
+        "type": "key",
+        "key": "B"
+      }
+    }
+  ]
+}

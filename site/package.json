@@ -11,7 +11,11 @@
     "preview": "vite preview",
     "check": "bun scripts/gen_docs.ts && tsc --noEmit",
     "media": "cd .. && marrow capture-site --all",
-    "media:only": "cd .. && marrow capture-site --only"
+    "media:only": "cd .. && marrow capture-site --only",
+    "trailer": "bun scripts/build_trailer.ts",
+    "trailer:validate": "bun scripts/build_trailer.ts --validate",
+    "trailer:edit": "bun scripts/build_trailer.ts --edit-only",
+    "trailer:social": "bun scripts/build_trailer.ts --edit-only --social"
   },
   "dependencies": {
     "react": "^19.2.7",

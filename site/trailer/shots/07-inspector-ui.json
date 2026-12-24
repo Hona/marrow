@@ -1,0 +1,47 @@
+{
+  "title": "07 Native Pixel UI and Inspector",
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "crf": 15,
+  "steps": [
+    {
+      "type": "wait_ready",
+      "timeout_ms": 30000,
+      "poll_ms": 100,
+      "splash_done": true
+    },
+    {
+      "type": "cmd",
+      "text": "/time set 12800"
+    },
+    {
+      "type": "config",
+      "key": "bloodstream.gbuffers_enabled",
+      "value": "true"
+    },
+    {
+      "type": "act",
+      "body": {
+        "type": "key",
+        "key": "F8"
+      }
+    },
+    {
+      "type": "sleep",
+      "ms": 120
+    },
+    {
+      "type": "capture",
+      "frames": 120,
+      "stage": "final"
+    },
+    {
+      "type": "act",
+      "body": {
+        "type": "key",
+        "key": "F8"
+      }
+    }
+  ]
+}

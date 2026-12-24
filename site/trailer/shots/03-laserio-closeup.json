@@ -1,0 +1,53 @@
+{
+  "title": "03 LaserIO Beams Closeup",
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "crf": 15,
+  "steps": [
+    {
+      "type": "wait_ready",
+      "timeout_ms": 30000,
+      "poll_ms": 100,
+      "splash_done": true
+    },
+    {
+      "type": "cmd",
+      "text": "/time set 12300"
+    },
+    {
+      "type": "config",
+      "key": "bloodstream.gbuffers_enabled",
+      "value": "true"
+    },
+    {
+      "type": "sleep",
+      "ms": 150
+    },
+    {
+      "type": "camera_sweep",
+      "frames": 105,
+      "mode": "tp",
+      "dim": 0,
+      "from": {
+        "pos": [
+          -3.5,
+          69.4,
+          3.2
+        ],
+        "yaw": -135,
+        "pitch": 8
+      },
+      "to": {
+        "pos": [
+          2.8,
+          69.2,
+          2.8
+        ],
+        "yaw": 140,
+        "pitch": 6
+      },
+      "easing": "ease_in_out"
+    }
+  ]
+}

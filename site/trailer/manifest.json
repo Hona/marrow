@@ -1,0 +1,217 @@
+{
+  "version": 1,
+  "id": "marrow-launch-v1",
+  "title": "Marrow Launch Trailer",
+  "seed": "0x6D6172726F77",
+  "mc_version": "1.21.1",
+  "always_shaders_on": true,
+  "shaderpack": {
+    "primary": "BSL_v10.1.1.zip",
+    "fallback": "Bliss_v2.1.2_(Chocapic13_Shaders_edit).zip",
+    "note": "External shaderpack zips are local-only and never committed."
+  },
+  "capture": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "gui_scale": 3,
+    "render_distance": 12,
+    "intermediate_crf": 15
+  },
+  "audio": {
+    "enabled": false,
+    "music_path": null,
+    "voiceover_path": null,
+    "sfx_from_shots": false,
+    "opus_kbps": 96,
+    "aac_kbps": 128
+  },
+  "poster": {
+    "shot_id": "01-hook-coast",
+    "time_sec": 0,
+    "width": 1280,
+    "height": 720,
+    "quality": 88,
+    "compression_level": 6,
+    "max_bytes": 184320
+  },
+  "social": {
+    "width": 1920,
+    "height": 1080,
+    "crf": 19,
+    "end_card_sec": 2.5,
+    "end_card_title": "Marrow",
+    "end_card_subtitle": "marrowmc.com",
+    "out_file": "site/trailer/.cache/marrow-launch-social-1080p.mp4"
+  },
+  "outputs": {
+    "dir": "site/public/media/trailer",
+    "public_prefix": "/media/trailer",
+    "generated_ts": "site/src/data/trailer.generated.ts",
+    "max_cloudflare_bytes": 26214399,
+    "tiers": [
+      {
+        "id": "1080p-av1",
+        "label": "Desktop AV1",
+        "codec": "av1",
+        "container": "webm",
+        "mime": "video/webm; codecs=av01.0.08M.08",
+        "width": 1920,
+        "height": 1080,
+        "crf": 32,
+        "preset": "5",
+        "max_bytes": 6815744,
+        "media": "(min-width: 769px)"
+      },
+      {
+        "id": "1080p-vp9",
+        "label": "Desktop VP9",
+        "codec": "vp9",
+        "container": "webm",
+        "mime": "video/webm; codecs=vp9",
+        "width": 1920,
+        "height": 1080,
+        "crf": 31,
+        "preset": "2",
+        "max_bytes": 9961472,
+        "media": "(min-width: 769px)"
+      },
+      {
+        "id": "1080p-h264",
+        "label": "Desktop H.264",
+        "codec": "h264",
+        "container": "mp4",
+        "mime": "video/mp4; codecs=avc1.640028",
+        "width": 1920,
+        "height": 1080,
+        "crf": 23,
+        "preset": "slow",
+        "max_bytes": 12582912,
+        "media": "(min-width: 769px)"
+      },
+      {
+        "id": "720p-av1",
+        "label": "Mobile AV1",
+        "codec": "av1",
+        "container": "webm",
+        "mime": "video/webm; codecs=av01.0.05M.08",
+        "width": 1280,
+        "height": 720,
+        "crf": 34,
+        "preset": "5",
+        "max_bytes": 3670016,
+        "media": "(max-width: 768px)"
+      },
+      {
+        "id": "720p-h264",
+        "label": "Mobile H.264",
+        "codec": "h264",
+        "container": "mp4",
+        "mime": "video/mp4; codecs=avc1.64001f",
+        "width": 1280,
+        "height": 720,
+        "crf": 24,
+        "preset": "slow",
+        "max_bytes": 5767168,
+        "media": "(max-width: 768px)"
+      }
+    ]
+  },
+  "chapters": [
+    { "id": "world", "label": "World" },
+    { "id": "mods", "label": "Mods" },
+    { "id": "shaders", "label": "Shaders" },
+    { "id": "build", "label": "Build" },
+    { "id": "marrow", "label": "Marrow" }
+  ],
+  "shots": [
+    {
+      "id": "01-hook-coast",
+      "chapter": "world",
+      "scenario": "shots/01-hook-coast.json",
+      "duration_sec": 6.0,
+      "trim_start_sec": 0,
+      "caption": "Standalone on vanilla Minecraft. Shaders on.",
+      "shaders_on": true,
+      "hud_hidden": true,
+      "transition_out": "cut"
+    },
+    {
+      "id": "02-factory-orbit",
+      "chapter": "mods",
+      "scenario": "shots/02-factory-orbit.json",
+      "duration_sec": 5.0,
+      "trim_start_sec": 0,
+      "caption": "Five classic mods, rebuilt in Blood.",
+      "shaders_on": true,
+      "hud_hidden": true,
+      "transition_out": "cut"
+    },
+    {
+      "id": "03-laserio-closeup",
+      "chapter": "mods",
+      "scenario": "shots/03-laserio-closeup.json",
+      "duration_sec": 3.5,
+      "trim_start_sec": 0,
+      "caption": "Ender IO, Mekanism, Refined Storage 2, LaserIO, and JEI.",
+      "shaders_on": true,
+      "hud_hidden": true,
+      "transition_out": "cut"
+    },
+    {
+      "id": "04-machine-uis",
+      "chapter": "mods",
+      "scenario": "shots/04-machine-uis.json",
+      "duration_sec": 3.5,
+      "trim_start_sec": 0,
+      "caption": "Real screens. One shared runtime.",
+      "shaders_on": true,
+      "hud_hidden": false,
+      "transition_out": "cut"
+    },
+    {
+      "id": "05-shader-swap",
+      "chapter": "shaders",
+      "scenario": "shots/05-shader-swap.json",
+      "duration_sec": 8.0,
+      "trim_start_sec": 0,
+      "caption": "Switch shaders live. No Iris. No reload screen.",
+      "shaders_on": true,
+      "hud_hidden": false,
+      "transition_out": "cut"
+    },
+    {
+      "id": "06-ember-reload",
+      "chapter": "build",
+      "scenario": "shots/06-ember-reload.json",
+      "duration_sec": 5.0,
+      "trim_start_sec": 0,
+      "caption": "Edit in Blood. Reload live without restarting.",
+      "shaders_on": true,
+      "hud_hidden": true,
+      "transition_out": "cut"
+    },
+    {
+      "id": "07-inspector-ui",
+      "chapter": "build",
+      "scenario": "shots/07-inspector-ui.json",
+      "duration_sec": 4.0,
+      "trim_start_sec": 0,
+      "caption": "Native pixel UI. Isolated mods. Zero Mixins.",
+      "shaders_on": true,
+      "hud_hidden": false,
+      "transition_out": "cut"
+    },
+    {
+      "id": "08-finale-pullback",
+      "chapter": "marrow",
+      "scenario": "shots/08-finale-pullback.json",
+      "duration_sec": 7.0,
+      "trim_start_sec": 0,
+      "caption": "No Forge. No Fabric. No Mixin. One .clot file.",
+      "shaders_on": true,
+      "hud_hidden": true,
+      "transition_out": "cut"
+    }
+  ]
+}

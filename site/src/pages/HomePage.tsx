@@ -4,7 +4,7 @@ import { Ember3dBeat } from "../components/Ember3dBeat";
 import { ErasBeat } from "../components/ErasBeat";
 import { GameplaySwipesBeat } from "../components/GameplaySwipesBeat";
 import { GlslCompilerBeat } from "../components/GlslCompilerBeat";
-import { HeroComparator } from "../components/HeroComparator";
+import { HeroTrailer } from "../components/HeroTrailer";
 import { IconArrowRight } from "../components/Icons";
 import { InstallMatrix } from "../components/InstallMatrix";
 import { LiveBenchBeat } from "../components/LiveBenchBeat";
@@ -58,20 +58,20 @@ export function HomePage() {
             <div className="hero-lead">
               <h1 className="hero-title">One mod loader. Built in Blood.</h1>
               <p className="hero-sub">
-                Standalone on vanilla Minecraft. No Forge, Fabric, or Mixin.
+                A standalone Minecraft mod loader written from scratch. Free and open source.
               </p>
             </div>
             <div className="hero-actions">
-              <Link href="/docs/first-mod/" className="btn btn-primary">
-                Your first mod
-              </Link>
-              <a href="#install" className="btn">
+              <a href="#install" className="btn btn-primary">
                 Install
               </a>
+              <Link href="/docs/first-mod/" className="btn">
+                Build a mod
+              </Link>
             </div>
           </div>
 
-          <HeroComparator />
+          <HeroTrailer />
 
           <div className="cf-band" aria-label="Migration guides">
             <div className="cf-strip">

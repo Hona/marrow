@@ -45,7 +45,7 @@ const NOT_FOUND_HANDLING = "404-page";
 const WORKER_MAIN_MODULE = "worker.mjs";
 const DEFAULT_WORKER_PATH = join(SITE_DIR, WORKER_MAIN_MODULE);
 const WORKER_ASSETS_BINDING = "ASSETS";
-const WORKER_RUN_FIRST_PATTERNS = ["/media/*.webm", "/media/*.mp4"] as const;
+const WORKER_RUN_FIRST_PATTERNS = ["/media/*.webm", "/media/*.mp4", "/media/trailer/*.webm", "/media/trailer/*.mp4"] as const;
 const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 
 const BYTES_PER_MIB = 1024 * 1024;
@@ -1433,14 +1433,14 @@ async function runSelfTest(): Promise<void> {
     const metaWithWorker = buildWorkerMetadata("jwt-worker", expectedHeaders, true);
     assert.equal(metaWithWorker.main_module, "worker.mjs");
     assert.deepEqual(metaWithWorker.bindings, [{ type: "assets", name: "ASSETS" }]);
-    assert.deepEqual(metaWithWorker.assets.config.run_worker_first, ["/media/*.webm", "/media/*.mp4"]);
+    assert.deepEqual(metaWithWorker.assets.config.run_worker_first, ["/media/*.webm", "/media/*.mp4", "/media/trailer/*.webm", "/media/trailer/*.mp4"]);
     assert.equal(metaWithWorker.assets.config._headers, expectedHeaders);
 
     const loadedWorker = await readWorkerScript(DEFAULT_WORKER_PATH);
     assert.notEqual(loadedWorker, null, "Expected site/worker.mjs to exist.");
     assert.equal(drySummary.hasWorker, true);
     assert.equal(drySummary.workerModule, "worker.mjs");
-    assert.deepEqual(drySummary.runWorkerFirst, ["/media/*.webm", "/media/*.mp4"]);
+    assert.deepEqual(drySummary.runWorkerFirst, ["/media/*.webm", "/media/*.mp4", "/media/trailer/*.webm", "/media/trailer/*.mp4"]);
 
     const formWithWorker = buildWorkerUploadForm(metaWithWorker, loadedWorker);
     const workerPart = formWithWorker.get(WORKER_MAIN_MODULE);

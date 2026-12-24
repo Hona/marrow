@@ -134,6 +134,14 @@ export function IconFile({ size = 13, ...p }: P) {
   );
 }
 
+export function IconMaximize({ size = 13, ...p }: P) {
+  return (
+    <svg {...base(size)} {...p}>
+      <path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5L9 7M2.5 13.5L7 9" />
+    </svg>
+  );
+}
+
 export function IconMenu({ size = 15, ...p }: P) {
   return (
     <svg {...base(size)} {...p}>
