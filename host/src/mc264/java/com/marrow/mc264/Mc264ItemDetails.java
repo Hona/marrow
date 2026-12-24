@@ -49,7 +49,7 @@ final class Mc264ItemDetails {
     private Mc264ItemDetails() {}
 
     /** Reusable per-thread encoding scratch buffers, allocated lazily on the first changed stack. */
-    private static final class EncodeScratch {
+    static final class EncodeScratch {
         private byte[] recBuf;
         private final byte[] ctrlBuf = new byte[ItemDetailsCodec.MID1_HEADER_BYTES];
         private long[] enchHashes;
@@ -141,7 +141,7 @@ final class Mc264ItemDetails {
         return count;
     }
 
-    private static String componentPlain(Component comp, int maxBytes) {
+    static String componentPlain(Component comp, int maxBytes) {
         if (comp == null) {
             return "";
         }
@@ -302,7 +302,20 @@ final class Mc264ItemDetails {
         return len;
     }
 
-    private static boolean sameStackDetails(ItemStack prev, ItemStack cur) {
+    /**
+     * Encodes the 36-byte {@code ItemDetails} summary for {@code stack} into {@code dst[off..off+36]}
+     * by reusing {@link #encodeStack} so counts and {@code FLAG_HAS_OTHER} match {@code MID1} identically.
+     */
+    static boolean encodeSummary(EncodeScratch sc, ItemStack stack, byte[] dst, int off) {
+        if (sc == null || stack == null || stack.isEmpty()) {
+            return false;
+        }
+        int len = encodeStack(sc, 0L, 0, stack);
+        return len > 0
+            && ItemDetailsCodec.copySummaryFromMid1Set(sc.recBuf, len, dst, off) == ItemDetailsCodec.SUMMARY_BYTES;
+    }
+
+    static boolean sameStackDetails(ItemStack prev, ItemStack cur) {
         boolean prevEmpty = prev == null || prev.isEmpty();
         boolean curEmpty = cur == null || cur.isEmpty();
         if (prevEmpty || curEmpty) {

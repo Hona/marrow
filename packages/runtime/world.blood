@@ -1473,7 +1473,7 @@ priv fn rt_sync_port_mirror_into(
     applied
 }
 
-/// Drains up to `max_records` host-published `MEM1` entity and `SNS1` sense batches from the
+/// Drains up to `max_records` host-published `MEM1` entity, `EEX1` entity-extras, and `SNS1` sense batches from the
 /// off-heap `DualSpscRing` at `(ring_addr, ring_len)` into `wm`.
 ///
 /// Returns `0` with zero heap allocations when the ring is empty, invalid, or corrupt.
@@ -1519,12 +1519,15 @@ pub fn rt_drain_entity_mirror_ring(
             let bv = buf.view_of_mut()
             let got: i64 = dual_ring_pop(ring_addr, mut bv[0u64..rec_len])
             if got == cur_len {
-                if world_mirror.decode_sense_batch(mut wm.senses, buf.view_of()[0u64..rec_len]).is_some() {
+                let frame: [u8] = buf.view_of()[0u64..rec_len]
+                if world_mirror.decode_sense_batch(mut wm.senses, frame).is_some() {
+                    applied += 1u32
+                } else if world_mirror.decode_entity_extras_batch(mut wm.entities, frame).is_some() {
                     applied += 1u32
                 } else if world_mirror.decode_entity_mirror_batch(
                     mut wm.entities,
                     mut wm.players,
-                    buf.view_of()[0u64..rec_len],
+                    frame,
                 ).is_some() {
                     applied += 1u32
                 }
@@ -3465,6 +3468,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             let rm: bool = ai.EntityWorld.despawn(mut b_sl35[0u64].sim.entities, id)
             if rm {
                 marrow.sim_remove_ride_links_for_locked(mut b_sl35[0u64].sim, id)
+                marrow.sim_remove_entity_extras_locked(mut b_sl35[0u64].sim, id)
             }
             rm
         }
@@ -4428,6 +4432,30 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_sign_text(mut b_sl[0u64], dim, x, y, z, front, line, mut out)
     }
+    fn entity_uuid(entity: ai.EntityId) -> Option<(u64, u64)> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_uuid(mut b_sl[0u64], entity)
+    }
+    fn entity_custom_name(entity: ai.EntityId, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_custom_name(mut b_sl[0u64], entity, mut out)
+    }
+    fn entity_item(entity: ai.EntityId, hand: u8) -> marrow.StackHandle {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_item(mut b_sl[0u64], entity, hand)
+    }
+    fn entity_item_details(entity: ai.EntityId, hand: u8) -> Option<marrow.ItemDetails> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_item_details(mut b_sl[0u64], entity, hand)
+    }
 }
 
 priv fn rtw_world_info(mut b: HostBridge, dim: i32) -> Option<marrow.WorldInfo> needs { sys.SysC } {
@@ -4611,6 +4639,53 @@ priv fn rtw_block_changes(mut b: HostBridge, after_seq: u64, mut out: [marrow.Bl
         return rt_block_changes_read(b.block_changes, after_seq, mut out)
     }
     marrow.sim_block_changes_locked(b.sim, after_seq, mut out)
+}
+
+priv fn rtw_entity_uuid(mut b: HostBridge, entity: ai.EntityId) -> Option<(u64, u64)> needs { sys.SysC } {
+    if entity.bits == 0u64 {
+        return .None
+    }
+    if !rt_bridge_uses_live_world(b) {
+        return marrow.sim_entity_uuid_locked(b.sim, entity)
+    }
+    let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+    world_mirror.get_entity_uuid(b.world_mirror.entities, entity.bits)
+}
+
+priv fn rtw_entity_custom_name(mut b: HostBridge, entity: ai.EntityId, mut out: [u8]) -> i64 needs { sys.SysC } {
+    if entity.bits == 0u64 {
+        return -1i64
+    }
+    if !rt_bridge_uses_live_world(b) {
+        return marrow.sim_entity_custom_name_locked(b.sim, entity, mut out)
+    }
+    let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+    world_mirror.get_entity_custom_name(b.world_mirror.entities, entity.bits, mut out)
+}
+
+priv fn rtw_entity_item(mut b: HostBridge, entity: ai.EntityId, hand: u8) -> marrow.StackHandle needs { sys.SysC } {
+    if entity.bits == 0u64 || hand >= marrow.ENTITY_HAND_COUNT {
+        return marrow.stack_handle_empty()
+    }
+    if !rt_bridge_uses_live_world(b) {
+        return marrow.sim_entity_item_locked(b.sim, entity, hand)
+    }
+    let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+    rt_mirror_stack_to_handle(world_mirror.get_entity_item(b.world_mirror.entities, entity.bits, hand))
+}
+
+priv fn rtw_entity_item_details(mut b: HostBridge, entity: ai.EntityId, hand: u8) -> Option<marrow.ItemDetails> needs { sys.SysC } {
+    if entity.bits == 0u64 || hand >= marrow.ENTITY_HAND_COUNT {
+        return .None
+    }
+    if !rt_bridge_uses_live_world(b) {
+        return marrow.sim_entity_item_details_locked(b.sim, entity, hand)
+    }
+    let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+    let .Some(d) = world_mirror.get_entity_item_details(b.world_mirror.entities, entity.bits, hand) else {
+        return .None
+    }
+    .Some(rt_mirrored_item_details_to_sdk(d))
 }
 
 priv fn rtw_entity_get(mut b: HostBridge, entity: ai.EntityId) -> Option<marrow.EntityInfo> needs { sys.SysC } {

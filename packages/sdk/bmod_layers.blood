@@ -3566,6 +3566,63 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let _w: u64 = copy_bytes_into(resp[9u64..(9u64 + copied)], mut out)
         .Some(full_len)
     }
+    fn entity_uuid(entity: ai.EntityId) -> Option<(u64, u64)> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || entity.bits == 0u64 {
+            return .None
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let out: [u8; 17] = [0u8; 17]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_UUID, req, mut out) else {
+            return .None
+        }
+        if n < 17u64 || out[0u64] != 1u8 {
+            return .None
+        }
+        .Some((wire.get_u64_le(out, 1u64), wire.get_u64_le(out, 9u64)))
+    }
+    fn entity_custom_name(entity: ai.EntityId, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || entity.bits == 0u64 {
+            return -1i64
+        }
+        let hard: u64 = ENTITY_CUSTOM_NAME_MAX_BYTES.to_u64()
+        let capped: u64 = if out.len() < hard { out.len() } else { hard }
+        let max_bytes: u64 = bmod_clamp_items(capped, 12u64, 1u64)
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u32_le(mut req, 8u64, max_bytes.to_u32())
+        let need: u64 = 12u64 + max_bytes
+        let resp: [u8; 524] = [0u8; 524]
+        bmod_poison_read_i64_hdr(mut resp[0u64..12u64])
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_CUSTOM_NAME, req, mut resp[0u64..need]) else {
+            return -1i64
+        }
+        if n >= 8u64 {
+            let raw_total: i64 = wire.get_i64_le(resp, 0u64)
+            if raw_total > hard.to_i64() || raw_total < -1i64 {
+                return -1i64
+            }
+        }
+        bmod_decode_read_i64_slice(resp[0u64..n], mut out, max_bytes, -1i64, 0u64)
+    }
+    fn entity_item(entity: ai.EntityId, hand: u8) -> StackHandle {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT {
+            return stack_handle_empty()
+        }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        req[8u64] = hand
+        bmod_call_stack_handle(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_ITEM, req)
+    }
+    fn entity_item_details(entity: ai.EntityId, hand: u8) -> Option<ItemDetails> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT {
+            return .None
+        }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        req[8u64] = hand
+        bmod_call_item_details(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_ITEM_DETAILS, req)
+    }
 }
 
 @budget(max_heap_allocs: 0)

@@ -5942,6 +5942,61 @@ priv fn svc_dispatch_world_read(
         wire.put_u32_le(mut hdr, 1u64, full_len)
         wire.put_u32_le(mut hdr, 5u64, copied.to_u32())
         svc_reply_hdr_payload(out_ptr, out_cap, hdr, tmp[0u64..copied])
+    } else if op == marrow.OP_WR_ENTITY_UUID {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 17u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let out_buf: [u8; 17] = [0u8; 17]
+        if (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.entity_uuid(eid) }) is .Some((hi, lo)) {
+            out_buf[0u64] = 1u8
+            wire.put_u64_le(mut out_buf, 1u64, hi)
+            wire.put_u64_le(mut out_buf, 9u64, lo)
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_WR_ENTITY_CUSTOM_NAME {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let hard: u64 = marrow.ENTITY_CUSTOM_NAME_MAX_BYTES.to_u64()
+        let rm: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        let cap: u64 = svc_clamp_resp_cap(rm.to_u32(), 12u64, 1u64, out_cap)
+        let tmp: [u8; 512] = [0u8; 512]
+        let total: i64 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.entity_custom_name(eid, mut tmp[0u64..cap])
+        }
+        let want: u64 = if total <= 0i64 { 0u64 } else { let tu: u64 = total.to_u64(); if tu < rm { tu } else { rm } }
+        if out_cap.to_u64() < 12u64 + want { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let copy_n: u64 = if total <= 0i64 { 0u64 } else { let tu: u64 = total.to_u64(); if tu < cap { tu } else { cap } }
+        let hdr: [u8; 12] = [0u8; 12]
+        wire.put_i64_le(mut hdr, 0u64, total)
+        wire.put_u32_le(mut hdr, 8u64, copy_n.to_u32())
+        svc_reply_hdr_payload(out_ptr, out_cap, hdr, tmp[0u64..copy_n])
+    } else if op == marrow.OP_WR_ENTITY_ITEM {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 24u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let hand: u8 = in_bytes[8u64]
+        let sh: marrow.StackHandle = if hand >= marrow.ENTITY_HAND_COUNT {
+            marrow.stack_handle_empty()
+        } else {
+            provide { RuntimeWorldRead(bh) } { marrow.WorldRead.entity_item(eid, hand) }
+        }
+        let out_buf: [u8; 24] = [0u8; 24]
+        let _ok: bool = marrow.encode_stack_handle(mut out_buf, sh)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_WR_ENTITY_ITEM_DETAILS {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 37u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let hand: u8 = in_bytes[8u64]
+        let det_opt: Option<marrow.ItemDetails> = if hand >= marrow.ENTITY_HAND_COUNT {
+            .None
+        } else {
+            provide { RuntimeWorldRead(bh) } { marrow.WorldRead.entity_item_details(eid, hand) }
+        }
+        svc_reply_item_details(out_ptr, out_cap, det_opt)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

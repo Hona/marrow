@@ -1,0 +1,830 @@
+namespace world_mirror
+
+// Bounded `EEX1` v1 entity-extras codec and O(1) sparse store owned by
+// `EntityMirror` (`WorldRead.entity_uuid`, `entity_custom_name`, `entity_item`,
+// and `entity_item_details`).
+//
+// Frames travel on `marrow.entity_mirror_ring` alongside `MEM1` and `SNS1`.
+// Unnamed, empty-handed entities take 28 bytes once on spawn/load and 0 bytes
+// on unchanged ticks. Every read, removal, and clear performs zero heap
+// allocations.
+
+/// Four-byte little-endian magic `"EEX1"` (`0x31584545`) for entity-extras batch frames.
+pub const EEX1_MAGIC: u32 = 0x3158_4545u32
+
+/// Supported `EEX1` wire format version (`1`).
+pub const EEX1_VERSION: u8 = 1u8
+
+/// Fixed little-endian byte length of an `EEX1` batch header (`16` bytes).
+pub const EEX1_HEADER_BYTES: u64 = 16u64
+
+/// Fixed little-endian byte length of each `EEX1` record prefix (`12` bytes).
+pub const EEX1_RECORD_HEADER_BYTES: u64 = 12u64
+
+/// Byte length of an encoded `(uuid_hi, uuid_lo)` pair (`16` bytes).
+pub const EEX1_UUID_BYTES: u64 = 16u64
+
+/// Byte length of an encoded `MirroredItemDetails` summary (`36` bytes).
+///
+/// Layout: `max_stack: u32 @ 0`, `damage: u32 @ 4`, `max_damage: u32 @ 8`,
+/// `flags: u32 @ 12`, `potion_hash: u64 @ 16`, `enchant_count: u32 @ 24`,
+/// `lore_lines: u32 @ 28`, `book_pages: u32 @ 32`.
+pub const EEX1_ITEM_DETAILS_BYTES: u64 = 36u64
+
+/// Byte length of one encoded entity hand entry (`24` B `MirrorStack` + `36` B summary = `60` B).
+pub const EEX1_ITEM_BYTES: u64 = PLAYER_SLOT_BYTES + EEX1_ITEM_DETAILS_BYTES
+
+/// Maximum retained UTF-8 bytes for one entity's plain-text custom name (`512`).
+pub const ENTITY_CUSTOM_NAME_MAX_BYTES: u64 = 512u64
+
+/// Hard upper bound on one encoded `EEX1` record (`12 + 16 + 60 + 60 + 512 = 660` bytes).
+pub const EEX1_MAX_RECORD_BYTES: u64 = EEX1_RECORD_HEADER_BYTES + EEX1_UUID_BYTES + EEX1_ITEM_BYTES * 2u64 + ENTITY_CUSTOM_NAME_MAX_BYTES
+
+/// Maximum number of records accepted in one `EEX1` batch (`4096`).
+pub const EEX1_MAX_RECORDS_PER_BATCH: u64 = 4096u64
+
+/// `EEX1` batch header flag bit 0: clear all stored entity extras before applying records.
+pub const EEX1_FLAG_CLEAR_ALL: u8 = 1u8 << 0u8
+
+/// Bitmask of all valid `EEX1_FLAG_*` bits.
+pub const EEX1_FLAG_MASK: u8 = 1u8
+
+/// `EEX1` record opcode: remove the stored extras entry for `entity_id`.
+pub const EEX1_OP_REMOVE: u8 = 0u8
+
+/// `EEX1` record opcode: insert or replace the stored extras entry for `entity_id`.
+pub const EEX1_OP_SET: u8 = 1u8
+
+/// `EEX1_OP_SET` presence bit 0: `16`-byte `(uuid_hi, uuid_lo)` is present.
+pub const EEX1_HAS_UUID: u8 = 1u8 << 0u8
+
+/// `EEX1_OP_SET` presence bit 1: `name_len` UTF-8 custom name bytes are present.
+pub const EEX1_HAS_CUSTOM_NAME: u8 = 1u8 << 1u8
+
+/// `EEX1_OP_SET` presence bit 2: main-hand (or dropped-item) `60`-byte stack and summary are present.
+pub const EEX1_HAS_MAIN_ITEM: u8 = 1u8 << 2u8
+
+/// `EEX1_OP_SET` presence bit 3: off-hand `60`-byte stack and summary are present.
+pub const EEX1_HAS_OFF_ITEM: u8 = 1u8 << 3u8
+
+/// Bitmask of all valid `EEX1_HAS_*` presence bits.
+pub const EEX1_MASK_ALL: u8 = 0x0Fu8
+
+/// Hand selector for a living entity's main hand or a dropped item entity's stack (`0`).
+pub const ENTITY_HAND_MAIN: u8 = 0u8
+
+/// Hand selector for a living entity's off hand (`1`).
+pub const ENTITY_HAND_OFF: u8 = 1u8
+
+/// Number of valid `ENTITY_HAND_*` selectors (`2`).
+pub const ENTITY_HAND_COUNT: u8 = 2u8
+
+/// Maximum combined UTF-8 bytes retained for entity custom names inside one `EntityMirror` (`4 MiB`).
+pub const ENTITY_EXTRAS_MAX_NAME_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+/// Decoded header returned by `decode_entity_extras_batch`.
+@derive(Copy, Eq)
+pub struct EntityExtrasBatchHeader {
+    /// Bitmask of `EEX1_FLAG_*` bits.
+    pub flags: u8
+    /// Number of records in the batch.
+    pub record_count: u32
+    /// Host mirror tick stamped on the batch.
+    pub tick: u32
+}
+
+priv struct EntityExtrasEntry {
+    priv entity_id: u64
+    priv mask: u8
+    priv uuid_hi: u64
+    priv uuid_lo: u64
+    priv main_stack: MirrorStack
+    priv main_details: MirroredItemDetails
+    priv off_stack: MirrorStack
+    priv off_details: MirroredItemDetails
+    priv custom_name: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv struct EntityExtrasBucket {
+    priv entity_id: u64
+    priv dense_idx: u32
+    priv occupied: u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_extras_bucket() -> EntityExtrasBucket {
+    EntityExtrasBucket { entity_id: 0u64, dense_idx: 0u32, occupied: 0u8 }
+}
+
+/// Bounded, lazily allocated sparse table mapping `entity_id` to mirrored UUID,
+/// custom name, and held or dropped item summaries.
+///
+/// Allocates zero heap bytes on construction, reads, removals, and clears.
+pub struct EntityExtrasStore {
+    priv entries: Vec<EntityExtrasEntry>
+    priv buckets: Vec<EntityExtrasBucket>
+    priv name_bytes: u64
+    priv max_entries: u64
+    priv max_name_bytes: u64
+}
+
+/// Constructs an empty `EntityExtrasStore` bounded by `max_entries` and `max_name_bytes`.
+@budget(max_heap_allocs: 0)
+pub fn EntityExtrasStore.new(max_entries: u64, max_name_bytes: u64) -> EntityExtrasStore {
+    EntityExtrasStore {
+        entries: Vec.new<EntityExtrasEntry>(),
+        buckets: Vec.new<EntityExtrasBucket>(),
+        name_bytes: 0u64,
+        max_entries,
+        max_name_bytes,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn entity_extras_find_bucket(store: EntityExtrasStore, entity_id: u64) -> Option<u64> {
+    let cap: u64 = store.buckets.len()
+    if entity_id == 0u64 || cap == 0u64 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let idx: u64 = wm_hash_u64(entity_id) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let b: EntityExtrasBucket = store.buckets[idx]
+        if b.occupied == 0u8 {
+            return .None
+        }
+        if b.entity_id == entity_id {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn entity_extras_rehash(mut store: EntityExtrasStore, new_cap: u64) {
+    let cap: u64 = wm_next_pow2(new_cap, 16u64, MAX_ENTITIES * 2u64)
+    let mask: u64 = cap - 1u64
+    let next: Vec<EntityExtrasBucket> = Vec.filled<EntityExtrasBucket>(cap, empty_extras_bucket())
+    let i: u64 = 0u64
+    let n: u64 = store.entries.len()
+    while i < n {
+        let eid: u64 = store.entries[i].entity_id
+        let idx: u64 = wm_hash_u64(eid) & mask
+        while next[idx].occupied != 0u8 {
+            idx = (idx + 1u64) & mask
+        }
+        next[idx] = EntityExtrasBucket {
+            entity_id: eid,
+            dense_idx: i.to_u32(),
+            occupied: 1u8,
+        }
+        i += 1u64
+    }
+    store.buckets = move next
+}
+
+@budget(max_heap_allocs: 0)
+priv fn entity_extras_bucket_remove_at(mut store: EntityExtrasStore, start: u64) {
+    let cap: u64 = store.buckets.len()
+    if cap == 0u64 {
+        return
+    }
+    let mask: u64 = cap - 1u64
+    let hole: u64 = start
+    let cur: u64 = (hole + 1u64) & mask
+    let steps: u64 = 0u64
+    while steps < cap {
+        let b: EntityExtrasBucket = store.buckets[cur]
+        if b.occupied == 0u8 {
+            break
+        }
+        let home: u64 = wm_hash_u64(b.entity_id) & mask
+        if wm_cyclic_dist(cur, home, cap, mask) >= wm_cyclic_dist(cur, hole, cap, mask) {
+            store.buckets[hole] = b
+            hole = cur
+        }
+        cur = (cur + 1u64) & mask
+        steps += 1u64
+    }
+    store.buckets[hole] = empty_extras_bucket()
+}
+
+/// Removes all stored entity extras while performing zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn entity_extras_clear_all(mut store: EntityExtrasStore) {
+    store.entries.clear()
+    store.buckets.clear()
+    store.name_bytes = 0u64
+}
+
+/// Removes the extras entry for `entity_id`, returning `true` when one existed.
+@budget(max_heap_allocs: 0)
+pub fn entity_extras_remove(mut store: EntityExtrasStore, entity_id: u64) -> bool {
+    let .Some(bi) = entity_extras_find_bucket(store, entity_id) else {
+        return false
+    }
+    let du: u64 = store.buckets[bi].dense_idx.to_u64()
+    entity_extras_bucket_remove_at(mut store, bi)
+    let old_name: u64 = store.entries[du].custom_name.len()
+    store.name_bytes = if store.name_bytes >= old_name { store.name_bytes - old_name } else { 0u64 }
+    let last: u64 = store.entries.len() - 1u64
+    let tail_opt: Option<EntityExtrasEntry> = try {
+        .Some(store.entries.pop()?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if tail_opt is .Some(tail) {
+        if du != last {
+            let moved_id: u64 = tail.entity_id
+            if entity_extras_find_bucket(store, moved_id) is .Some(mbi) {
+                store.buckets[mbi].dense_idx = du.to_u32()
+            }
+            store.entries[du] = move tail
+        }
+    }
+    if store.entries.len() == 0u64 {
+        store.buckets.clear()
+        store.name_bytes = 0u64
+    }
+    true
+}
+
+priv fn entity_extras_put(
+    mut store: EntityExtrasStore,
+    entity_id: u64,
+    raw_mask: u8,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    main_stack: MirrorStack,
+    main_details: MirroredItemDetails,
+    off_stack: MirrorStack,
+    off_details: MirroredItemDetails,
+    name_src: [u8],
+) -> bool {
+    if entity_id == 0u64 {
+        return false
+    }
+    let mask: u8 = raw_mask & EEX1_MASK_ALL
+    let ms: MirrorStack = if (mask & EEX1_HAS_MAIN_ITEM) != 0u8 { mirror_stack_normalize(main_stack) } else { mirror_stack_empty() }
+    let md: MirroredItemDetails = if mirror_stack_is_empty(ms) {
+        mask = mask & (0xFFu8 ^ EEX1_HAS_MAIN_ITEM)
+        mirrored_item_details_empty()
+    } else {
+        main_details
+    }
+    let os: MirrorStack = if (mask & EEX1_HAS_OFF_ITEM) != 0u8 { mirror_stack_normalize(off_stack) } else { mirror_stack_empty() }
+    let od: MirroredItemDetails = if mirror_stack_is_empty(os) {
+        mask = mask & (0xFFu8 ^ EEX1_HAS_OFF_ITEM)
+        mirrored_item_details_empty()
+    } else {
+        off_details
+    }
+    if mask == 0u8 {
+        let _rm: bool = entity_extras_remove(mut store, entity_id)
+        return true
+    }
+    let existing: Option<u64> = entity_extras_find_bucket(store, entity_id)
+    let prev_name_len: u64 = match existing {
+        .Some(bi) => store.entries[store.buckets[bi].dense_idx.to_u64()].custom_name.len(),
+        .None => 0u64,
+    }
+    let base_name_bytes: u64 = if store.name_bytes >= prev_name_len { store.name_bytes - prev_name_len } else { 0u64 }
+    let keep_name: bool = (mask & EEX1_HAS_CUSTOM_NAME) != 0u8
+        && name_src.len() <= ENTITY_CUSTOM_NAME_MAX_BYTES
+        && name_src.len() <= (if store.max_name_bytes >= base_name_bytes { store.max_name_bytes - base_name_bytes } else { 0u64 })
+    if !keep_name {
+        mask = mask & (0xFFu8 ^ EEX1_HAS_CUSTOM_NAME)
+    }
+    if mask == 0u8 {
+        let _rm: bool = entity_extras_remove(mut store, entity_id)
+        return true
+    }
+    let name_buf: Vec<u8> = if keep_name && name_src.len() > 0u64 {
+        let v: Vec<u8> = Vec.with_capacity<u8>(name_src.len())
+        let i: u64 = 0u64
+        while i < name_src.len() {
+            v.push(name_src[i])
+            i += 1u64
+        }
+        v
+    } else {
+        Vec.new<u8>()
+    }
+    let new_name_len: u64 = name_buf.len()
+    let entry: EntityExtrasEntry = EntityExtrasEntry {
+        entity_id,
+        mask,
+        uuid_hi: if (mask & EEX1_HAS_UUID) != 0u8 { uuid_hi } else { 0u64 },
+        uuid_lo: if (mask & EEX1_HAS_UUID) != 0u8 { uuid_lo } else { 0u64 },
+        main_stack: ms,
+        main_details: md,
+        off_stack: os,
+        off_details: od,
+        custom_name: move name_buf,
+    }
+    if existing is .Some(bi) {
+        let du: u64 = store.buckets[bi].dense_idx.to_u64()
+        store.entries[du] = move entry
+        store.name_bytes = base_name_bytes + new_name_len
+        return true
+    }
+    if store.entries.len() >= store.max_entries {
+        return false
+    }
+    let cap: u64 = store.buckets.len()
+    if cap == 0u64 {
+        entity_extras_rehash(mut store, 64u64)
+    } else if (store.entries.len() + 1u64) * 2u64 > cap {
+        entity_extras_rehash(mut store, cap * 2u64)
+    }
+    let du: u64 = store.entries.len()
+    store.entries.push(move entry)
+    let bmask: u64 = store.buckets.len() - 1u64
+    let idx: u64 = wm_hash_u64(entity_id) & bmask
+    while store.buckets[idx].occupied != 0u8 {
+        idx = (idx + 1u64) & bmask
+    }
+    store.buckets[idx] = EntityExtrasBucket {
+        entity_id,
+        dense_idx: du.to_u32(),
+        occupied: 1u8,
+    }
+    store.name_bytes = base_name_bytes + new_name_len
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_eex1_item_details(raw: [u8], off: u64) -> Option<MirroredItemDetails> {
+    if off > raw.len() || raw.len() - off < EEX1_ITEM_DETAILS_BYTES {
+        return .None
+    }
+    let max_stack: u32 = wire.get_u32_le(raw, off + 0u64)
+    let raw_damage: u32 = wire.get_u32_le(raw, off + 4u64)
+    let max_damage: u32 = wire.get_u32_le(raw, off + 8u64)
+    let flags: u32 = wire.get_u32_le(raw, off + 12u64)
+    let potion_hash: u64 = wire.get_u64_le(raw, off + 16u64)
+    let enchant_count: u32 = wire.get_u32_le(raw, off + 24u64)
+    let lore_lines: u32 = wire.get_u32_le(raw, off + 28u64)
+    let book_pages: u32 = wire.get_u32_le(raw, off + 32u64)
+    if (flags & (0xFFFF_FFFFu32 ^ ITEM_FLAG_MASK)) != 0u32
+        || enchant_count.to_u64() > MID1_MAX_ENCHANTMENTS
+        || lore_lines.to_u64() > MID1_MAX_LORE_LINES
+        || book_pages.to_u64() > MID1_MAX_BOOK_PAGES
+    {
+        return .None
+    }
+    let damage: u32 = if max_damage == 0u32 {
+        0u32
+    } else if raw_damage > max_damage {
+        max_damage
+    } else {
+        raw_damage
+    }
+    .Some(MirroredItemDetails {
+        max_stack,
+        damage,
+        max_damage,
+        potion_hash,
+        enchant_count,
+        lore_lines,
+        book_pages,
+        flags,
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_eex1_item_details(mut dst: [u8], off: u64, d: MirroredItemDetails) -> bool {
+    if off > dst.len() || dst.len() - off < EEX1_ITEM_DETAILS_BYTES {
+        return false
+    }
+    let damage: u32 = if d.max_damage == 0u32 {
+        0u32
+    } else if d.damage > d.max_damage {
+        d.max_damage
+    } else {
+        d.damage
+    }
+    wire.put_u32_le(mut dst, off + 0u64, d.max_stack)
+    wire.put_u32_le(mut dst, off + 4u64, damage)
+    wire.put_u32_le(mut dst, off + 8u64, d.max_damage)
+    wire.put_u32_le(mut dst, off + 12u64, d.flags & ITEM_FLAG_MASK)
+    wire.put_u64_le(mut dst, off + 16u64, d.potion_hash)
+    wire.put_u32_le(mut dst, off + 24u64, d.enchant_count)
+    wire.put_u32_le(mut dst, off + 28u64, d.lore_lines)
+    wire.put_u32_le(mut dst, off + 32u64, d.book_pages)
+    true
+}
+
+/// Encodes a 16-byte `EEX1` batch header at `dst[off..off + 16]`.
+///
+/// Returns `false` when `dst` is too small, `flags` has unknown bits, or
+/// `record_count` exceeds `EEX1_MAX_RECORDS_PER_BATCH`.
+@budget(max_heap_allocs: 0)
+pub fn encode_eex1_header(mut dst: [u8], off: u64, flags: u8, record_count: u32, tick: u32) -> bool {
+    if off > dst.len()
+        || dst.len() - off < EEX1_HEADER_BYTES
+        || (flags & (0xFFu8 ^ EEX1_FLAG_MASK)) != 0u8
+        || record_count.to_u64() > EEX1_MAX_RECORDS_PER_BATCH
+    {
+        return false
+    }
+    wire.put_u32_le(mut dst, off + 0u64, EEX1_MAGIC)
+    dst[off + 4u64] = EEX1_VERSION
+    dst[off + 5u64] = flags
+    wire.put_u16_le(mut dst, off + 6u64, 0u16)
+    wire.put_u32_le(mut dst, off + 8u64, record_count)
+    wire.put_u32_le(mut dst, off + 12u64, tick)
+    true
+}
+
+/// Encodes a 12-byte `EEX1_OP_REMOVE` record at `dst[off..off + 12]`.
+///
+/// Returns `12` on success, or `0` when `entity_id == 0` or `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_eex1_remove(mut dst: [u8], off: u64, entity_id: u64) -> u64 {
+    if entity_id == 0u64 || off > dst.len() || dst.len() - off < EEX1_RECORD_HEADER_BYTES {
+        return 0u64
+    }
+    wire.put_u64_le(mut dst, off + 0u64, entity_id)
+    dst[off + 8u64] = EEX1_OP_REMOVE
+    dst[off + 9u64] = 0u8
+    wire.put_u16_le(mut dst, off + 10u64, 0u16)
+    EEX1_RECORD_HEADER_BYTES
+}
+
+/// Encodes one variable-length `EEX1_OP_SET` record at `dst[off..]`.
+///
+/// Pass `has_name = true` with an empty `name_utf8` for an explicit empty custom name,
+/// or `has_name = false` when the entity has no custom name. Returns the number of bytes
+/// written, or `0` when arguments are invalid or `dst` cannot hold the record.
+@budget(max_heap_allocs: 0)
+pub fn encode_eex1_set(
+    mut dst: [u8],
+    off: u64,
+    entity_id: u64,
+    uuid: Option<(u64, u64)>,
+    has_name: bool,
+    name_utf8: [u8],
+    main_item: Option<(MirrorStack, MirroredItemDetails)>,
+    off_item: Option<(MirrorStack, MirroredItemDetails)>,
+) -> u64 {
+    if entity_id == 0u64 || off > dst.len() {
+        return 0u64
+    }
+    let nlen: u64 = if has_name { name_utf8.len() } else { 0u64 }
+    if nlen > ENTITY_CUSTOM_NAME_MAX_BYTES || (has_name && !mid1_is_valid_utf8(name_utf8)) {
+        return 0u64
+    }
+    let mask: u8 = 0u8
+    let need: u64 = EEX1_RECORD_HEADER_BYTES
+    if uuid is .Some(_) {
+        mask = mask | EEX1_HAS_UUID
+        need += EEX1_UUID_BYTES
+    }
+    if main_item is .Some((ms, md)) {
+        if !mirror_stack_is_empty(ms) {
+            if md.enchant_count.to_u64() > MID1_MAX_ENCHANTMENTS
+                || md.lore_lines.to_u64() > MID1_MAX_LORE_LINES
+                || md.book_pages.to_u64() > MID1_MAX_BOOK_PAGES
+            {
+                return 0u64
+            }
+            mask = mask | EEX1_HAS_MAIN_ITEM
+            need += EEX1_ITEM_BYTES
+        }
+    }
+    if off_item is .Some((os, od)) {
+        if !mirror_stack_is_empty(os) {
+            if od.enchant_count.to_u64() > MID1_MAX_ENCHANTMENTS
+                || od.lore_lines.to_u64() > MID1_MAX_LORE_LINES
+                || od.book_pages.to_u64() > MID1_MAX_BOOK_PAGES
+            {
+                return 0u64
+            }
+            mask = mask | EEX1_HAS_OFF_ITEM
+            need += EEX1_ITEM_BYTES
+        }
+    }
+    if has_name {
+        mask = mask | EEX1_HAS_CUSTOM_NAME
+        need += nlen
+    }
+    if dst.len() - off < need {
+        return 0u64
+    }
+    wire.put_u64_le(mut dst, off + 0u64, entity_id)
+    dst[off + 8u64] = EEX1_OP_SET
+    dst[off + 9u64] = mask
+    wire.put_u16_le(mut dst, off + 10u64, nlen.to_u16())
+    let cur: u64 = off + EEX1_RECORD_HEADER_BYTES
+    if uuid is .Some((hi, lo)) {
+        wire.put_u64_le(mut dst, cur, hi)
+        wire.put_u64_le(mut dst, cur + 8u64, lo)
+        cur += EEX1_UUID_BYTES
+    }
+    if (mask & EEX1_HAS_MAIN_ITEM) != 0u8 {
+        if main_item is .Some((ms, md)) {
+            let _s: bool = encode_stack_le(mut dst, cur, ms)
+            let _d: bool = encode_eex1_item_details(mut dst, cur + PLAYER_SLOT_BYTES, md)
+            cur += EEX1_ITEM_BYTES
+        }
+    }
+    if (mask & EEX1_HAS_OFF_ITEM) != 0u8 {
+        if off_item is .Some((os, od)) {
+            let _s: bool = encode_stack_le(mut dst, cur, os)
+            let _d: bool = encode_eex1_item_details(mut dst, cur + PLAYER_SLOT_BYTES, od)
+            cur += EEX1_ITEM_BYTES
+        }
+    }
+    if nlen > 0u64 {
+        let i: u64 = 0u64
+        while i < nlen {
+            dst[cur + i] = name_utf8[i]
+            i += 1u64
+        }
+        cur += nlen
+    }
+    cur - off
+}
+
+/// Validates and applies one `EEX1` v1 entity-extras batch into `em`.
+///
+/// Performs a complete bounds, opcode, flag, summary, and UTF-8 validation pass
+/// before mutating `em`, so malformed, truncated, or trailing-byte frames leave
+/// existing mirrored extras untouched and return `.None`.
+pub fn decode_entity_extras_batch(mut em: EntityMirror, raw: [u8]) -> Option<EntityExtrasBatchHeader> {
+    decode_entity_extras_into(mut em.extras, raw)
+}
+
+/// Validates and applies one `EEX1` v1 batch directly into `store`.
+pub fn decode_entity_extras_into(mut store: EntityExtrasStore, raw: [u8]) -> Option<EntityExtrasBatchHeader> {
+    if raw.len() < EEX1_HEADER_BYTES || raw.len() > MEM1_MAX_BATCH_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != EEX1_MAGIC {
+        return .None
+    }
+    if raw[4u64] != EEX1_VERSION {
+        return .None
+    }
+    let flags: u8 = raw[5u64]
+    if (flags & (0xFFu8 ^ EEX1_FLAG_MASK)) != 0u8 || wire.get_u16_le(raw, 6u64) != 0u16 {
+        return .None
+    }
+    let record_count: u32 = wire.get_u32_le(raw, 8u64)
+    let tick: u32 = wire.get_u32_le(raw, 12u64)
+    let rc: u64 = record_count.to_u64()
+    if rc > EEX1_MAX_RECORDS_PER_BATCH {
+        return .None
+    }
+
+    // Pass 1: validate every record before touching `store`.
+    let vcur: u64 = EEX1_HEADER_BYTES
+    let vi: u64 = 0u64
+    while vi < rc {
+        if raw.len() - vcur < EEX1_RECORD_HEADER_BYTES {
+            return .None
+        }
+        let eid: u64 = wire.get_u64_le(raw, vcur)
+        let op: u8 = raw[vcur + 8u64]
+        let mask: u8 = raw[vcur + 9u64]
+        let nlen: u64 = wire.get_u16_le(raw, vcur + 10u64).to_u64()
+        if eid == 0u64 {
+            return .None
+        }
+        vcur += EEX1_RECORD_HEADER_BYTES
+        if op == EEX1_OP_REMOVE {
+            if mask != 0u8 || nlen != 0u64 {
+                return .None
+            }
+        } else if op == EEX1_OP_SET {
+            if (mask & (0xFFu8 ^ EEX1_MASK_ALL)) != 0u8 || nlen > ENTITY_CUSTOM_NAME_MAX_BYTES {
+                return .None
+            }
+            let has_name: bool = (mask & EEX1_HAS_CUSTOM_NAME) != 0u8
+            if !has_name && nlen != 0u64 {
+                return .None
+            }
+            if (mask & EEX1_HAS_UUID) != 0u8 {
+                if raw.len() - vcur < EEX1_UUID_BYTES {
+                    return .None
+                }
+                vcur += EEX1_UUID_BYTES
+            }
+            if (mask & EEX1_HAS_MAIN_ITEM) != 0u8 {
+                if raw.len() - vcur < EEX1_ITEM_BYTES {
+                    return .None
+                }
+                if decode_eex1_item_details(raw, vcur + PLAYER_SLOT_BYTES) is .None {
+                    return .None
+                }
+                vcur += EEX1_ITEM_BYTES
+            }
+            if (mask & EEX1_HAS_OFF_ITEM) != 0u8 {
+                if raw.len() - vcur < EEX1_ITEM_BYTES {
+                    return .None
+                }
+                if decode_eex1_item_details(raw, vcur + PLAYER_SLOT_BYTES) is .None {
+                    return .None
+                }
+                vcur += EEX1_ITEM_BYTES
+            }
+            if has_name {
+                if raw.len() - vcur < nlen {
+                    return .None
+                }
+                if !mid1_is_valid_utf8(raw[vcur..vcur + nlen]) {
+                    return .None
+                }
+                vcur += nlen
+            }
+        } else {
+            return .None
+        }
+        vi += 1u64
+    }
+    if vcur != raw.len() {
+        return .None
+    }
+
+    // Pass 2: apply validated mutations.
+    if (flags & EEX1_FLAG_CLEAR_ALL) != 0u8 {
+        entity_extras_clear_all(mut store)
+    }
+    let cur: u64 = EEX1_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < rc {
+        let eid: u64 = wire.get_u64_le(raw, cur)
+        let op: u8 = raw[cur + 8u64]
+        let mask: u8 = raw[cur + 9u64]
+        let nlen: u64 = wire.get_u16_le(raw, cur + 10u64).to_u64()
+        cur += EEX1_RECORD_HEADER_BYTES
+        if op == EEX1_OP_REMOVE {
+            let _rm: bool = entity_extras_remove(mut store, eid)
+        } else {
+            let uuid_hi: u64 = 0u64
+            let uuid_lo: u64 = 0u64
+            if (mask & EEX1_HAS_UUID) != 0u8 {
+                uuid_hi = wire.get_u64_le(raw, cur)
+                uuid_lo = wire.get_u64_le(raw, cur + 8u64)
+                cur += EEX1_UUID_BYTES
+            }
+            let ms: MirrorStack = mirror_stack_empty()
+            let md: MirroredItemDetails = mirrored_item_details_empty()
+            if (mask & EEX1_HAS_MAIN_ITEM) != 0u8 {
+                ms = decode_stack_le(raw, cur)
+                md = decode_eex1_item_details(raw, cur + PLAYER_SLOT_BYTES) ?? mirrored_item_details_empty()
+                cur += EEX1_ITEM_BYTES
+            }
+            let os: MirrorStack = mirror_stack_empty()
+            let od: MirroredItemDetails = mirrored_item_details_empty()
+            if (mask & EEX1_HAS_OFF_ITEM) != 0u8 {
+                os = decode_stack_le(raw, cur)
+                od = decode_eex1_item_details(raw, cur + PLAYER_SLOT_BYTES) ?? mirrored_item_details_empty()
+                cur += EEX1_ITEM_BYTES
+            }
+            let name_start: u64 = cur
+            let name_end: u64 = if (mask & EEX1_HAS_CUSTOM_NAME) != 0u8 { cur + nlen } else { cur }
+            cur = name_end
+            let _ok: bool = entity_extras_put(
+                mut store,
+                eid,
+                mask,
+                uuid_hi,
+                uuid_lo,
+                ms,
+                md,
+                os,
+                od,
+                raw[name_start..name_end],
+            )
+        }
+        i += 1u64
+    }
+    .Some(EntityExtrasBatchHeader { flags, record_count, tick })
+}
+
+/// Returns the number of stored extras entries inside `em`.
+@budget(max_heap_allocs: 0)
+pub fn entity_extras_len(em: EntityMirror) -> u64 {
+    em.extras.entries.len()
+}
+
+/// Returns the total retained UTF-8 custom-name bytes inside `em`.
+@budget(max_heap_allocs: 0)
+pub fn entity_extras_name_bytes(em: EntityMirror) -> u64 {
+    em.extras.name_bytes
+}
+
+/// Returns the number of stored extras entries in `store`.
+@budget(max_heap_allocs: 0)
+pub fn entity_extras_store_len(store: EntityExtrasStore) -> u64 {
+    store.entries.len()
+}
+
+/// Returns the total retained UTF-8 custom-name bytes in `store`.
+@budget(max_heap_allocs: 0)
+pub fn entity_extras_store_name_bytes(store: EntityExtrasStore) -> u64 {
+    store.name_bytes
+}
+
+/// Clears all stored entity extras inside `em` without removing live `MEM1` entities.
+@budget(max_heap_allocs: 0)
+pub fn clear_entity_extras_all(mut em: EntityMirror) {
+    entity_extras_clear_all(mut em.extras)
+}
+
+/// Returns `(uuid_hi, uuid_lo)` (`(most_sig, least_sig)`) for a currently mirrored entity,
+/// or `.None` when `entity_id` is absent or has no mirrored UUID.
+@budget(max_heap_allocs: 0)
+pub fn get_entity_uuid(em: EntityMirror, entity_id: u64) -> Option<(u64, u64)> {
+    if entity_id_find(em, entity_id) is .None {
+        return .None
+    }
+    let .Some(bi) = entity_extras_find_bucket(em.extras, entity_id) else {
+        return .None
+    }
+    let du: u64 = em.extras.buckets[bi].dense_idx.to_u64()
+    if (em.extras.entries[du].mask & EEX1_HAS_UUID) == 0u8 {
+        return .None
+    }
+    .Some((em.extras.entries[du].uuid_hi, em.extras.entries[du].uuid_lo))
+}
+
+/// Copies up to `out.len()` plain UTF-8 bytes of `entity_id`'s mirrored custom name into `out`
+/// and returns the full retained byte length (`0..=ENTITY_CUSTOM_NAME_MAX_BYTES`), or `-1` when
+/// `entity_id` is absent or has no custom name. Pass an empty `out` to query the length.
+@budget(max_heap_allocs: 0)
+pub fn get_entity_custom_name(em: EntityMirror, entity_id: u64, mut out: [u8]) -> i64 {
+    if entity_id_find(em, entity_id) is .None {
+        return -1i64
+    }
+    let .Some(bi) = entity_extras_find_bucket(em.extras, entity_id) else {
+        return -1i64
+    }
+    let du: u64 = em.extras.buckets[bi].dense_idx.to_u64()
+    if (em.extras.entries[du].mask & EEX1_HAS_CUSTOM_NAME) == 0u8 {
+        return -1i64
+    }
+    let src: [u8] = em.extras.entries[du].custom_name.view_of()
+    let total: u64 = src.len()
+    let n: u64 = if total < out.len() { total } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = src[i]
+        i += 1u64
+    }
+    total.to_i64()
+}
+
+/// Returns the mirrored `MirrorStack` for `entity_id` and `hand` (`ENTITY_HAND_MAIN` = `0` for
+/// main hand or dropped item, `ENTITY_HAND_OFF` = `1` for off hand), or `mirror_stack_empty()`
+/// when absent, empty, or `hand >= ENTITY_HAND_COUNT`.
+@budget(max_heap_allocs: 0)
+pub fn get_entity_item(em: EntityMirror, entity_id: u64, hand: u8) -> MirrorStack {
+    if hand >= ENTITY_HAND_COUNT || entity_id_find(em, entity_id) is .None {
+        return mirror_stack_empty()
+    }
+    let .Some(bi) = entity_extras_find_bucket(em.extras, entity_id) else {
+        return mirror_stack_empty()
+    }
+    let du: u64 = em.extras.buckets[bi].dense_idx.to_u64()
+    if hand == ENTITY_HAND_MAIN {
+        if (em.extras.entries[du].mask & EEX1_HAS_MAIN_ITEM) == 0u8 {
+            return mirror_stack_empty()
+        }
+        em.extras.entries[du].main_stack
+    } else {
+        if (em.extras.entries[du].mask & EEX1_HAS_OFF_ITEM) == 0u8 {
+            return mirror_stack_empty()
+        }
+        em.extras.entries[du].off_stack
+    }
+}
+
+/// Returns the mirrored `MirroredItemDetails` for `entity_id` and `hand`, or `.None` when
+/// `entity_id` is absent, the hand is empty, or `hand >= ENTITY_HAND_COUNT`.
+@budget(max_heap_allocs: 0)
+pub fn get_entity_item_details(em: EntityMirror, entity_id: u64, hand: u8) -> Option<MirroredItemDetails> {
+    if hand >= ENTITY_HAND_COUNT || entity_id_find(em, entity_id) is .None {
+        return .None
+    }
+    let .Some(bi) = entity_extras_find_bucket(em.extras, entity_id) else {
+        return .None
+    }
+    let du: u64 = em.extras.buckets[bi].dense_idx.to_u64()
+    if hand == ENTITY_HAND_MAIN {
+        if (em.extras.entries[du].mask & EEX1_HAS_MAIN_ITEM) == 0u8 {
+            return .None
+        }
+        .Some(em.extras.entries[du].main_details)
+    } else {
+        if (em.extras.entries[du].mask & EEX1_HAS_OFF_ITEM) == 0u8 {
+            return .None
+        }
+        .Some(em.extras.entries[du].off_details)
+    }
+}

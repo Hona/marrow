@@ -1314,6 +1314,25 @@ pub shareable service WorldRead {
     /// `(dim, x, y, z)` (on a remote client, only the active dimension answers, and lines respect
     /// the client's text-filtering setting).
     fn sign_text(dim: i32, x: i32, y: i32, z: i32, front: bool, line: u32, mut out: [u8]) -> Option<u32>
+    /// Returns `(uuid_hi, uuid_lo)` (`(most_sig, least_sig)`, matching `player_uuid`) for a
+    /// currently mirrored entity (including players and dropped items), or `.None` when `entity`
+    /// is null, unknown, or not mirrored.
+    fn entity_uuid(entity: ai.EntityId) -> Option<(u64, u64)>
+    /// Copies up to `out.len()` plain UTF-8 bytes of `entity`'s custom name into `out` and
+    /// returns the full retained byte length (up to `ENTITY_CUSTOM_NAME_MAX_BYTES`, truncated on
+    /// a UTF-8 code-point boundary), or `-1` when `entity` is null, unknown, or has no custom
+    /// name. An explicit empty custom name returns `0`. Pass an empty `out` to query the length.
+    fn entity_custom_name(entity: ai.EntityId, mut out: [u8]) -> i64
+    /// Returns the mirrored `StackHandle` (same encoding as `player_slot_get`) held by or
+    /// dropped as `entity` for `hand`: `ENTITY_HAND_MAIN` (`0`) selects a living entity's main
+    /// hand or an item entity's dropped stack, and `ENTITY_HAND_OFF` (`1`) selects a living
+    /// entity's off hand. Returns `stack_handle_empty()` when `entity` is unknown,
+    /// `hand >= ENTITY_HAND_COUNT`, or the stack is empty.
+    fn entity_item(entity: ai.EntityId, hand: u8) -> StackHandle
+    /// Returns the mirrored `ItemDetails` summary for `entity`'s stack in `hand`
+    /// (`ENTITY_HAND_MAIN` or `ENTITY_HAND_OFF`, matching `entity_item`), or `.None` when
+    /// `entity` is unknown, `hand >= ENTITY_HAND_COUNT`, or the stack is empty.
+    fn entity_item_details(entity: ai.EntityId, hand: u8) -> Option<ItemDetails>
 }
 
 /// `ItemDetails.flags` bit 0: stack has an explicit custom name (`DataComponents.CUSTOM_NAME`).
@@ -1692,6 +1711,16 @@ pub const ENTITY_FLAG_HOSTILE: u32 = 1u32 << 8u32
 pub const ENTITY_FLAG_TAMED: u32 = 1u32 << 9u32
 /// `EntityInfo.flags` bit 10: the entity was hurt a moment ago.
 pub const ENTITY_FLAG_HURT: u32 = 1u32 << 10u32
+
+/// Hand selector for `WorldRead.entity_item` and `entity_item_details`: living entity main hand
+/// or item entity dropped stack (`0`).
+pub const ENTITY_HAND_MAIN: u8 = 0u8
+/// Hand selector for `WorldRead.entity_item` and `entity_item_details`: living entity off hand (`1`).
+pub const ENTITY_HAND_OFF: u8 = 1u8
+/// Number of valid `ENTITY_HAND_*` selectors (`2`).
+pub const ENTITY_HAND_COUNT: u8 = 2u8
+/// Maximum retained plain UTF-8 bytes for `WorldRead.entity_custom_name` (`512`).
+pub const ENTITY_CUSTOM_NAME_MAX_BYTES: u32 = 512u32
 
 /// Latest mirrored state of one entity, returned by `WorldRead.entity_get`.
 @derive(Copy)

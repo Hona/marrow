@@ -23,6 +23,8 @@ public final class ItemDetailsCodec {
     public static final int MID1_SET_FIXED_BYTES = 40;
     /** Fixed byte length of one encoded enchantment entry ({@code 12}). */
     public static final int MID1_ENCHANT_BYTES = 12;
+    /** Fixed byte length of a standalone {@code ItemDetails} summary ({@code 36}). */
+    public static final int SUMMARY_BYTES = 36;
 
     /** {@code MID1} opcode: clear all stored entries in the target store. */
     public static final byte OP_CLEAR_ALL = 0;
@@ -109,12 +111,100 @@ public final class ItemDetailsCodec {
         return cut;
     }
 
+    /**
+     * Encodes {@code s} as UTF-8 truncated on a valid code-point boundary to at most
+     * {@code maxBytes} bytes (dropping any trailing unpaired high surrogate before encoding).
+     */
+    public static byte[] encodeBoundedUtf8(String s, int maxBytes) {
+        return toBoundedUtf8(s, maxBytes, null);
+    }
+
+    /**
+     * Encodes a 36-byte standalone {@code ItemDetails} summary at {@code dst[off..off+36]},
+     * matching {@code marrow.encode_item_details} and {@code EEX1}'s per-hand summary layout.
+     *
+     * @return {@link #SUMMARY_BYTES} ({@code 36}), or {@code 0} when {@code dst} is null/too small
+     */
+    public static int encodeSummary(
+        byte[] dst,
+        int off,
+        int maxStack,
+        int damage,
+        int maxDamage,
+        int flags,
+        long potionHash,
+        int enchantCount,
+        int loreLines,
+        int bookPages
+    ) {
+        if (dst == null || off < 0 || dst.length - off < SUMMARY_BYTES) {
+            return 0;
+        }
+        int cleanMaxStack = Math.max(0, maxStack);
+        int cleanMaxDamage = Math.max(0, maxDamage);
+        int cleanDamage = cleanMaxDamage > 0 ? Math.max(0, Math.min(damage, cleanMaxDamage)) : 0;
+        int cleanFlags = flags & FLAG_MASK;
+        int ec = Math.max(0, enchantCount);
+        if (ec > MAX_ENCHANTMENTS) {
+            ec = MAX_ENCHANTMENTS;
+            cleanFlags |= FLAG_HAS_OTHER;
+        }
+        int lc = Math.max(0, loreLines);
+        if (lc > MAX_LORE_LINES) {
+            lc = MAX_LORE_LINES;
+            cleanFlags |= FLAG_HAS_OTHER;
+        }
+        int pc = Math.max(0, bookPages);
+        if (pc > MAX_BOOK_PAGES) {
+            pc = MAX_BOOK_PAGES;
+            cleanFlags |= FLAG_HAS_OTHER;
+        }
+        ComponentInternBridge.putI32Le(dst, off, cleanMaxStack);
+        ComponentInternBridge.putI32Le(dst, off + 4, cleanDamage);
+        ComponentInternBridge.putI32Le(dst, off + 8, cleanMaxDamage);
+        ComponentInternBridge.putI32Le(dst, off + 12, cleanFlags);
+        ComponentInternBridge.putI64Le(dst, off + 16, potionHash);
+        ComponentInternBridge.putI32Le(dst, off + 24, ec);
+        ComponentInternBridge.putI32Le(dst, off + 28, lc);
+        ComponentInternBridge.putI32Le(dst, off + 32, pc);
+        return SUMMARY_BYTES;
+    }
+
+    /**
+     * Extracts the 36-byte {@code ItemDetails} summary from an already-encoded
+     * {@link #OP_SET} {@code MID1} record in {@code mid1[0..mid1Len)} into {@code dst[off..off+36]}.
+     *
+     * @return {@link #SUMMARY_BYTES} ({@code 36}), or {@code 0} when inputs are invalid
+     */
+    public static int copySummaryFromMid1Set(byte[] mid1, int mid1Len, byte[] dst, int off) {
+        if (mid1 == null || mid1Len < MID1_HEADER_BYTES + MID1_SET_FIXED_BYTES
+            || mid1Len > mid1.length
+            || Xxh64.le32(mid1, 0) != MID1_MAGIC
+            || mid1[4] != MID1_VERSION
+            || mid1[5] != OP_SET) {
+            return 0;
+        }
+        int p = MID1_HEADER_BYTES;
+        int maxStack = Xxh64.le32(mid1, p);
+        int damage = Xxh64.le32(mid1, p + 4);
+        int maxDamage = Xxh64.le32(mid1, p + 8);
+        int flags = Xxh64.le32(mid1, p + 12);
+        long potionHash = (Xxh64.le32(mid1, p + 16) & 0xFFFF_FFFFL)
+            | (((long) Xxh64.le32(mid1, p + 20)) << 32);
+        int ec = (mid1[p + 24] & 0xFF) | ((mid1[p + 25] & 0xFF) << 8);
+        int lc = (mid1[p + 26] & 0xFF) | ((mid1[p + 27] & 0xFF) << 8);
+        int pc = (mid1[p + 28] & 0xFF) | ((mid1[p + 29] & 0xFF) << 8);
+        return encodeSummary(dst, off, maxStack, damage, maxDamage, flags, potionHash, ec, lc, pc);
+    }
+
     private static byte[] toBoundedUtf8(String s, int maxBytes, boolean[] truncated) {
         if (s == null || s.isEmpty()) {
             return EMPTY_BYTES;
         }
         if (maxBytes <= 0) {
-            truncated[0] = true;
+            if (truncated != null) {
+                truncated[0] = true;
+            }
             return EMPTY_BYTES;
         }
         String src = s;
@@ -124,13 +214,17 @@ public final class ItemDetailsCodec {
                 cut--;
             }
             src = src.substring(0, cut);
-            truncated[0] = true;
+            if (truncated != null) {
+                truncated[0] = true;
+            }
         }
         byte[] raw = src.getBytes(StandardCharsets.UTF_8);
         if (raw.length <= maxBytes) {
             return raw;
         }
-        truncated[0] = true;
+        if (truncated != null) {
+            truncated[0] = true;
+        }
         int keep = utf8FloorBoundary(raw, raw.length, maxBytes);
         if (keep == 0) {
             return EMPTY_BYTES;

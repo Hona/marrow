@@ -8592,6 +8592,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     mod_cfg_reset_session(mut b_sl62[0u64])
     world_mirror.clear_player_item_details_all(mut core_sl59[0u64].world_mirror.players)
     world_mirror.clear_player_item_details_all(mut b_sl62[0u64].world_mirror.players)
+    world_mirror.clear_entity_extras_all(mut core_sl59[0u64].world_mirror.entities)
+    world_mirror.clear_entity_extras_all(mut b_sl62[0u64].world_mirror.entities)
     world_mirror.clear_block_facts(mut core_sl59[0u64].world_mirror)
     world_mirror.clear_tool_table(mut core_sl59[0u64].world_mirror)
     world_mirror.clear_block_facts(mut b_sl62[0u64].world_mirror)

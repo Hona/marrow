@@ -267,6 +267,8 @@ pub struct EntityMirror {
     priv next_gen: u32
     /// Ordered `(vehicle_id, passenger_id)` links mirrored from `MEM1` or queued locally.
     priv passenger_links: Vec<PassengerLink>
+    /// Lazily allocated sparse UUID, custom name, and held/dropped item store fed by `EEX1`.
+    priv extras: EntityExtrasStore
 }
 
 @derive(Copy, Eq)
@@ -301,6 +303,7 @@ pub fn EntityMirror.with_capacity(cap: u64) -> EntityMirror {
         oversized_len: 0u64,
         next_gen: 0u32,
         passenger_links: Vec.new<PassengerLink>(),
+        extras: EntityExtrasStore.new(MAX_ENTITIES, ENTITY_EXTRAS_MAX_NAME_BYTES),
     }
 }
 
@@ -690,6 +693,7 @@ priv fn entity_remove_dense(mut em: EntityMirror, di: u32) {
     if entity_id_find(em, victim_id) is .Some(ti) {
         entity_id_remove_at(mut em, ti)
     }
+    let _ex_rm: bool = entity_extras_remove(mut em.extras, victim_id)
     em.count -= 1u64
     let last_u: u64 = em.count
     if du != last_u {
@@ -733,9 +737,15 @@ pub fn clear_entities_dim(mut em: EntityMirror, dim: i32) -> u32 {
     removed
 }
 
-/// Removes all entities across every dimension while preserving allocated storage.
+/// Removes all entities and mirrored entity extras across every dimension while preserving allocated storage.
 @budget(max_heap_allocs: 0)
 pub fn clear_entities_all(mut em: EntityMirror) {
+    clear_entities_snapshot(mut em)
+    entity_extras_clear_all(mut em.extras)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clear_entities_snapshot(mut em: EntityMirror) {
     let i: u64 = 0u64
     while i < em.id_table.len() {
         em.id_table[i] = empty_entity_id_slot()
@@ -1721,7 +1731,9 @@ pub fn decode_entity_mirror_batch(
         return .Some(EntityMirrorBatchHeader { flags, player_count, entity_count, tick })
     }
     if (flags & MEM1_FLAG_BEGIN_TICK_CLEAR) != 0u16 {
-        clear_entities_all(mut em)
+        // Keep delta-tracked EEX1 extras across per-tick MEM1 snapshots; reads gate on live
+        // entity membership, EEX1 removes despawned IDs, and clear_entities_all wipes both.
+        clear_entities_snapshot(mut em)
     }
     let player_eids: [u64; 256] = [0u64; 256]
     let seen_players: [u64; 256] = [0u64; 256]

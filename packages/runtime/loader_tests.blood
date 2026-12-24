@@ -664,7 +664,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 221u32
+        assert total_ops == 225u32
 
         // Contiguous Data opcodes through OP_DATA_REGISTRY_IDS (0x0A06) and bounds check at 0x0A07.
         let data_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA)
@@ -696,7 +696,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SERVER_ADDRESS) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, 0x0537u32) == 0u64
 
-        // Contiguous WorldRead opcodes through OP_WR_SIGN_TEXT (0x0725) and bounds check at 0x0726.
+        // Contiguous WorldRead opcodes through OP_WR_ENTITY_ITEM_DETAILS (0x0729) and bounds check at 0x072A.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
@@ -719,7 +719,11 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_SENSES) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_WORLD_INFO) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_SIGN_TEXT) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0726u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_UUID) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_CUSTOM_NAME) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_ITEM) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_ITEM_DETAILS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x072Au32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_VELOCITY (0x0820) and bounds check at 0x0821.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -14472,5 +14476,181 @@ test "svc_ui_exclusions_swaps_fused_child_owner_mod_without_self_exclusion" {
         let bx: HostBridge = rt_slot_take<HostBridge>(bh)
         assert bx.mod_ids[1u64] == "jei"
         rt_slot_put<HostBridge>(bh, move bx)
+    }
+}
+
+test "issue_329_entity_extras_ring_and_vtable" {
+    provide { sys.SysC, RtC } {
+        let em_cap: u64 = 65536u64
+        let em_len: u64 = dual_ring_total_bytes(em_cap)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert em_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(em_addr, em_cap)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = f_addr
+        b0.is_headless_sim = false
+        b0.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_ok: u32 = 17u32
+        let slot_no: u32 = 18u32
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_ok, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_no, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_ok, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_no, 0u64, 0u32)
+        }
+        let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_ok, granted_caps: caps,
+        }
+
+        // 1. Vtable error paths: denied, bad arg length, undersized out buffer.
+        let req7: [u8; 7] = [0u8; 7]
+        let req8: [u8; 8] = [0u8; 8]
+        let req12: [u8; 12] = [0u8; 12]
+        let out64: [u8; 64] = [0u8; 64]
+        let out11: [u8; 11] = [0u8; 11]
+        let out16: [u8; 16] = [0u8; 16]
+        let out23: [u8; 23] = [0u8; 23]
+        let out36: [u8; 36] = [0u8; 36]
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_no, marrow.OP_WR_ENTITY_UUID, req8, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_no, marrow.OP_WR_ENTITY_CUSTOM_NAME, req12, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_no, marrow.OP_WR_ENTITY_ITEM, req12, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_no, marrow.OP_WR_ENTITY_ITEM_DETAILS, req12, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_UUID, req7, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_CUSTOM_NAME, req8, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_ITEM, req8, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_ITEM_DETAILS, req8, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_UUID, req8, mut out16) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_CUSTOM_NAME, req12, mut out11) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_ITEM, req12, mut out23) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_ITEM_DETAILS, req12, mut out36) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // 2. Push MEM1 (player + mob + dropped item), EEX1, and MEM1_FLAG_OWN_PLAYER onto entity_mirror_ring.
+        let p_id: u64 = (1u64 << 32u64) | 101u64
+        let m_id: u64 = (1u64 << 32u64) | 102u64
+        let d_id: u64 = (1u64 << 32u64) | 103u64
+        let mem1: [u8; 488] = [0u8; 488]
+        assert world_mirror.encode_entity_mirror_header(mut mem1, 0u64, world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR | world_mirror.MEM1_FLAG_COMMIT_PLAYERS, 1u16, 3u32, 1u32)
+        assert world_mirror.encode_entity_mirror_player(mut mem1, 16u64, p_id, 0x1001u64, 0x2002u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        let eo: u64 = 16u64 + world_mirror.MEM1_PLAYER_BYTES
+        assert world_mirror.encode_entity_mirror_entity(mut mem1, eo, world_mirror.mirrored_entity_box(p_id, 1u64, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32))
+        assert world_mirror.encode_entity_mirror_entity(mut mem1, eo + 136u64, world_mirror.mirrored_entity_box(m_id, 2u64, 0i32, 4.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32))
+        assert world_mirror.encode_entity_mirror_entity(mut mem1, eo + 272u64, world_mirror.mirrored_entity_box(d_id, 3u64, 0i32, 5.0f64, 64.0f64, 0.0f64, 0.125f64, 0.25f64, 0.0f32))
+        assert dual_ring_push(em_addr, mem1)
+
+        let axe: world_mirror.MirrorStack = world_mirror.MirrorStack { item_hash: 0xABCD_EF01u64, count: 1i32, max_stack: 1i32, meta_id: 33u32 }
+        let axe_d: world_mirror.MirroredItemDetails = world_mirror.MirroredItemDetails {
+            max_stack: 1u32, damage: 15u32, max_damage: 1561u32, potion_hash: 0u64,
+            enchant_count: 2u32, lore_lines: 0u32, book_pages: 0u32, flags: world_mirror.ITEM_FLAG_CUSTOM_NAME,
+        }
+        let gem: world_mirror.MirrorStack = world_mirror.MirrorStack { item_hash: 0xD1A0u64, count: 12i32, max_stack: 64i32, meta_id: 0u32 }
+        let gem_d: world_mirror.MirroredItemDetails = world_mirror.MirroredItemDetails {
+            max_stack: 64u32, damage: 0u32, max_damage: 0u32, potion_hash: 0u64,
+            enchant_count: 0u32, lore_lines: 0u32, book_pages: 0u32, flags: 0u32,
+        }
+        let empty_b: [u8; 0] = []
+        let eex: [u8; 512] = [0u8; 512]
+        let ep: u64 = world_mirror.EEX1_HEADER_BYTES
+        ep += world_mirror.encode_eex1_set(mut eex, ep, p_id, .Some((0x1001u64, 0x2002u64)), false, empty_b, .Some((axe, axe_d)), .None)
+        ep += world_mirror.encode_eex1_set(mut eex, ep, m_id, .Some((0x3003u64, 0x4004u64)), true, "Captain", .None, .Some((axe, axe_d)))
+        ep += world_mirror.encode_eex1_set(mut eex, ep, d_id, .Some((0x5005u64, 0x6006u64)), false, empty_b, .Some((gem, gem_d)), .None)
+        assert world_mirror.encode_eex1_header(mut eex, 0u64, 0u8, 3u32, 1u32)
+        assert dual_ring_push(em_addr, eex[0u64..ep])
+
+        let own: [u8; 80] = [0u8; 80]
+        assert world_mirror.encode_entity_mirror_header(mut own, 0u64, world_mirror.MEM1_FLAG_OWN_PLAYER, 1u16, 0u32, 1u32)
+        assert world_mirror.encode_entity_mirror_player(mut own, 16u64, p_id, 0x1001u64, 0x2002u64, 1.0f64, 64.0f64, 1.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        assert dual_ring_push(em_addr, own)
+
+        // 3. Read through BmodWorldReadLayer -> mrt_svc_dispatch -> RuntimeWorldRead.
+        let pe: ai.EntityId = ai.EntityId { bits: p_id }
+        let me: ai.EntityId = ai.EntityId { bits: m_id }
+        let de: ai.EntityId = ai.EntityId { bits: d_id }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx) } {
+                assert marrow.WorldRead.entity_uuid(pe) == .Some((0x1001u64, 0x2002u64))
+                assert marrow.WorldRead.entity_uuid(pe) == marrow.WorldRead.player_uuid(101u32)
+                assert marrow.WorldRead.entity_uuid(me) == .Some((0x3003u64, 0x4004u64))
+                assert marrow.WorldRead.entity_uuid(de) == .Some((0x5005u64, 0x6006u64))
+                let probe: [u8; 0] = []
+                assert marrow.WorldRead.entity_custom_name(me, mut probe) == 7i64
+                assert marrow.WorldRead.entity_custom_name(de, mut probe) == -1i64
+                let nb: [u8; 16] = [0u8; 16]
+                assert marrow.WorldRead.entity_custom_name(me, mut nb) == 7i64
+                assert nb[0u64] == 'C' && nb[6u64] == 'n'
+                let short: [u8; 3] = [0u8; 3]
+                assert marrow.WorldRead.entity_custom_name(me, mut short) == 7i64
+                assert short[0u64] == 'C' && short[2u64] == 'p'
+
+                let p_main: marrow.StackHandle = marrow.WorldRead.entity_item(pe, marrow.ENTITY_HAND_MAIN)
+                assert p_main.key.bits == 0xABCD_EF01u64 && p_main.amount == 1i64 && p_main.aux_val == 33u64
+                assert marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(me, marrow.ENTITY_HAND_MAIN))
+                let m_off: marrow.StackHandle = marrow.WorldRead.entity_item(me, marrow.ENTITY_HAND_OFF)
+                assert m_off == p_main
+                let .Some(m_det) = marrow.WorldRead.entity_item_details(me, marrow.ENTITY_HAND_OFF) else { assert false; return }
+                assert m_det.damage == 15u32 && m_det.max_damage == 1561u32 && m_det.enchant_count == 2u32
+                let d_main: marrow.StackHandle = marrow.WorldRead.entity_item(de, marrow.ENTITY_HAND_MAIN)
+                assert d_main.key.bits == 0xD1A0u64 && d_main.amount == 12i64 && d_main.aux_val == 0u64
+                assert marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(de, marrow.ENTITY_HAND_OFF))
+                assert marrow.WorldRead.entity_item_details(de, marrow.ENTITY_HAND_OFF) is .None
+                assert marrow.WorldRead.entity_item_details(de, 2u8) is .None
+            }
+        }
+
+        // Raw vtable call with hand >= 2 returns empty StackHandle / absent ItemDetails.
+        wire.put_u64_le(mut req12, 0u64, p_id)
+        req12[8u64] = 2u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_ITEM, req12, mut out64) == 24i32
+        assert wire.get_u64_le(out64, 0u64) == 0u64 && wire.get_i64_le(out64, 8u64) == 0i64
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_ITEM_DETAILS, req12, mut out64) == 37i32
+        assert out64[0u64] == 0u8
+        // Raw OP_WR_ENTITY_CUSTOM_NAME with max_bytes=7 and out_cap=14 (< 12+7) -> SVC_ERR_TOO_SMALL.
+        wire.put_u64_le(mut req12, 0u64, m_id)
+        wire.put_u32_le(mut req12, 8u64, 7u32)
+        let out14: [u8; 14] = [0u8; 14]
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_CUSTOM_NAME, req12, mut out14) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // 4. Despawn mob on tick 2 + EEX1 REMOVE, then EEX1_FLAG_CLEAR_ALL.
+        let mem2: [u8; 152] = [0u8; 152]
+        assert world_mirror.encode_entity_mirror_header(mut mem2, 0u64, world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR, 0u16, 1u32, 2u32)
+        assert world_mirror.encode_entity_mirror_entity(mut mem2, 16u64, world_mirror.mirrored_entity_box(p_id, 1u64, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32))
+        assert dual_ring_push(em_addr, mem2)
+        let rm: [u8; 40] = [0u8; 40]
+        let rp: u64 = 16u64
+        rp += world_mirror.encode_eex1_remove(mut rm, rp, m_id)
+        rp += world_mirror.encode_eex1_remove(mut rm, rp, d_id)
+        assert world_mirror.encode_eex1_header(mut rm, 0u64, 0u8, 2u32, 2u32)
+        assert dual_ring_push(em_addr, rm[0u64..rp])
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx) } {
+                assert marrow.WorldRead.entity_uuid(me) is .None
+                assert marrow.WorldRead.entity_uuid(de) is .None
+                assert marrow.WorldRead.entity_uuid(pe) == .Some((0x1001u64, 0x2002u64))
+            }
+        }
+        let clr: [u8; 16] = [0u8; 16]
+        assert world_mirror.encode_eex1_header(mut clr, 0u64, world_mirror.EEX1_FLAG_CLEAR_ALL, 0u32, 3u32)
+        assert dual_ring_push(em_addr, clr)
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx) } {
+                assert marrow.WorldRead.entity_uuid(pe) is .None
+            }
+        }
+        let bx: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert world_mirror.entity_extras_len(bx.world_mirror.entities) == 0u64
+        rt_slot_put<HostBridge>(bh, move bx)
+        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
     }
 }

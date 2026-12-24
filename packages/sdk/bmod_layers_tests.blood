@@ -4396,3 +4396,170 @@ test "issue_319_bmod_entity_set_velocity_wire_and_zero_alloc" {
     }
     assert std.sync.Shared.with_mutex<Vel319MockState, i32>(ms, |mut st: Vel319MockState| -> i32 { st.last_err }) == abi_vtable.SVC_ERR_DENIED
 }
+
+priv struct Eex329MockState {
+    priv calls: u32
+    priv denied: u32
+    priv mode: u32
+}
+
+priv layer Eex329MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Eex329MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        if code == abi_vtable.SVC_ERR_DENIED {
+            std.sync.Shared.with_mutex<Eex329MockState, ()>(ms, |mut st: Eex329MockState| {
+                st.denied += 1u32
+            })
+        }
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_WORLD_READ
+        let mode: u32 = std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 {
+            st.calls += 1u32
+            st.mode
+        })
+        let expected_eid: u64 = (1u64 << 32u64) | 77u64
+        if op == OP_WR_ENTITY_UUID {
+            assert in_bytes.len() == 8u64 && out_buf.len() == 17u64
+            assert wire.get_u64_le(in_bytes, 0u64) == expected_eid
+            if mode == 1u32 {
+                out_buf[0u64] = 0u8
+                return 17i32
+            }
+            out_buf[0u64] = 1u8
+            wire.put_u64_le(mut out_buf, 1u64, 0x0123_4567_89AB_CDEFu64)
+            wire.put_u64_le(mut out_buf, 9u64, 0xFEDC_BA98_7654_3210u64)
+            return 17i32
+        }
+        if op == OP_WR_ENTITY_CUSTOM_NAME {
+            assert in_bytes.len() == 12u64
+            assert wire.get_u64_le(in_bytes, 0u64) == expected_eid
+            let max_b: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+            assert max_b <= ENTITY_CUSTOM_NAME_MAX_BYTES.to_u64()
+            assert out_buf.len() == 12u64 + max_b
+            if mode == 1u32 {
+                wire.put_i64_le(mut out_buf, 0u64, -1i64)
+                wire.put_u32_le(mut out_buf, 8u64, 0u32)
+                return 12i32
+            }
+            if mode == 2u32 {
+                wire.put_i64_le(mut out_buf, 0u64, 0i64)
+                wire.put_u32_le(mut out_buf, 8u64, 0u32)
+                return 12i32
+            }
+            if mode == 3u32 {
+                // Corrupt oversized total (> 512) must fail closed to -1.
+                wire.put_i64_le(mut out_buf, 0u64, 600i64)
+                wire.put_u32_le(mut out_buf, 8u64, 0u32)
+                return 12i32
+            }
+            let name: [u8] = "Barnaby"
+            let cn: u64 = if name.len() < max_b { name.len() } else { max_b }
+            wire.put_i64_le(mut out_buf, 0u64, name.len().to_i64())
+            wire.put_u32_le(mut out_buf, 8u64, cn.to_u32())
+            let i: u64 = 0u64
+            while i < cn {
+                out_buf[12u64 + i] = name[i]
+                i += 1u64
+            }
+            return (12u64 + cn).to_i32()
+        }
+        if op == OP_WR_ENTITY_ITEM {
+            assert in_bytes.len() == 12u64 && out_buf.len() == 24u64
+            assert wire.get_u64_le(in_bytes, 0u64) == expected_eid
+            let hand: u8 = in_bytes[8u64]
+            assert hand < ENTITY_HAND_COUNT
+            let sh: StackHandle = if mode == 1u32 || hand == ENTITY_HAND_OFF {
+                stack_handle_empty()
+            } else {
+                StackHandle { key: resource.key_from_bits(0xBEEFu64), amount: 5i64, aux_val: 19u64 }
+            }
+            assert encode_stack_handle(mut out_buf, sh)
+            return 24i32
+        }
+        if op == OP_WR_ENTITY_ITEM_DETAILS {
+            assert in_bytes.len() == 12u64 && out_buf.len() == 37u64
+            assert wire.get_u64_le(in_bytes, 0u64) == expected_eid
+            let hand: u8 = in_bytes[8u64]
+            assert hand < ENTITY_HAND_COUNT
+            if mode == 1u32 || hand == ENTITY_HAND_OFF {
+                out_buf[0u64] = 0u8
+                return 37i32
+            }
+            out_buf[0u64] = 1u8
+            assert encode_item_details(mut out_buf[1u64..37u64], ItemDetails {
+                max_stack: 1u32, damage: 7u32, max_damage: 100u32, potion_hash: 0u64,
+                enchant_count: 3u32, lore_lines: 1u32, book_pages: 0u32, flags: ITEM_FLAG_UNBREAKABLE,
+            })
+            return 37i32
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eex329_zero_alloc_probe(ctx: VtableCallCtx, eid: ai.EntityId, mut big_out: [u8]) -> bool needs { VtableInvoker } {
+    provide { WorldRead = BmodWorldReadLayer(ctx) } {
+        let u: Option<(u64, u64)> = WorldRead.entity_uuid(eid)
+        let n: i64 = WorldRead.entity_custom_name(eid, mut big_out)
+        let st: StackHandle = WorldRead.entity_item(eid, ENTITY_HAND_MAIN)
+        let det: Option<ItemDetails> = WorldRead.entity_item_details(eid, ENTITY_HAND_MAIN)
+        u == .Some((0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64))
+            && n == 7i64 && big_out[0u64] == 'B' && big_out[6u64] == 'y'
+            && st.key.bits == 0xBEEFu64 && st.amount == 5i64 && st.aux_val == 19u64
+            && det.is_some()
+    }
+}
+
+test "issue_329_bmod_entity_extras_wire_and_zero_alloc" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms: std.sync.Shared<std.sync.Mutex<Eex329MockState>> = std.sync.Shared.new_mutex<Eex329MockState>(
+        Eex329MockState { calls: 0u32, denied: 0u32, mode: 0u32 }
+    )
+    defer std.sync.Shared.release_mutex<Eex329MockState>(move ms)
+    let eid: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 77u64 }
+    provide { VtableInvoker = Eex329MockInvoker(ms) } {
+        let big: [u8; 600] = [0u8; 600]
+        assert eex329_zero_alloc_probe(ctx, eid, mut big)
+        provide { WorldRead = BmodWorldReadLayer(ctx) } {
+            let empty: [u8; 0] = []
+            assert WorldRead.entity_custom_name(eid, mut empty) == 7i64
+            let short: [u8; 4] = [0u8; 4]
+            assert WorldRead.entity_custom_name(eid, mut short) == 7i64
+            assert short[0u64] == 'B' && short[3u64] == 'n'
+            assert stack_handle_is_empty(WorldRead.entity_item(eid, ENTITY_HAND_OFF))
+            assert WorldRead.entity_item_details(eid, ENTITY_HAND_OFF) is .None
+            // Null entity and invalid hand >= 2 short-circuit without calling host.
+            let c0: u32 = std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.calls })
+            assert WorldRead.entity_uuid(ai.ENTITY_NULL) is .None
+            assert WorldRead.entity_custom_name(ai.ENTITY_NULL, mut empty) == -1i64
+            assert stack_handle_is_empty(WorldRead.entity_item(ai.ENTITY_NULL, 0u8))
+            assert stack_handle_is_empty(WorldRead.entity_item(eid, 2u8))
+            assert WorldRead.entity_item_details(ai.ENTITY_NULL, 0u8) is .None
+            assert WorldRead.entity_item_details(eid, 2u8) is .None
+            let c1: u32 = std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.calls })
+            assert c0 == c1
+            // Absent, explicit empty, and corrupt oversized name replies.
+            std.sync.Shared.with_mutex<Eex329MockState, ()>(ms, |mut st: Eex329MockState| { st.mode = 1u32 })
+            assert WorldRead.entity_uuid(eid) is .None
+            assert WorldRead.entity_custom_name(eid, mut short) == -1i64
+            assert stack_handle_is_empty(WorldRead.entity_item(eid, 0u8))
+            assert WorldRead.entity_item_details(eid, 0u8) is .None
+            std.sync.Shared.with_mutex<Eex329MockState, ()>(ms, |mut st: Eex329MockState| { st.mode = 2u32 })
+            assert WorldRead.entity_custom_name(eid, mut empty) == 0i64
+            std.sync.Shared.with_mutex<Eex329MockState, ()>(ms, |mut st: Eex329MockState| { st.mode = 3u32 })
+            assert WorldRead.entity_custom_name(eid, mut empty) == -1i64
+        }
+        let before: u32 = std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.calls })
+        provide { WorldRead = BmodWorldReadLayer(ctx_no) } {
+            let empty: [u8; 0] = []
+            assert WorldRead.entity_uuid(eid) is .None
+            assert WorldRead.entity_custom_name(eid, mut empty) == -1i64
+            assert stack_handle_is_empty(WorldRead.entity_item(eid, 0u8))
+            assert WorldRead.entity_item_details(eid, 0u8) is .None
+        }
+        let after: u32 = std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.calls })
+        assert before == after
+    }
+    assert std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.denied }) == 4u32
+}

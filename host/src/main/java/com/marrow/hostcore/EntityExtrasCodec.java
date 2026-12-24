@@ -1,0 +1,215 @@
+package com.marrow.hostcore;
+
+/**
+ * Pure-JDK little-endian encoder for bounded {@code EEX1} v1 entity-extras batch frames
+ * published on {@link HostCoreRuntime#CFG_ENTITY_MIRROR_RING} and consumed by
+ * {@code world_mirror} ({@code WorldRead.entity_uuid}, {@code entity_custom_name},
+ * {@code entity_item}, and {@code entity_item_details}).
+ *
+ * <p>Unnamed, empty-handed entities encode in 28 bytes (12-byte record header plus 16-byte
+ * UUID). Held or dropped item stacks and custom names are omitted when absent.
+ */
+public final class EntityExtrasCodec {
+    /** Four-byte little-endian magic {@code "EEX1"} ({@code 0x31584545}). */
+    public static final int EEX1_MAGIC = 0x3158_4545;
+    /** Supported {@code EEX1} wire format version ({@code 1}). */
+    public static final byte EEX1_VERSION = 1;
+    /** Fixed byte length of an {@code EEX1} batch header ({@code 16}). */
+    public static final int HEADER_BYTES = 16;
+    /** Fixed byte length of each {@code EEX1} record header ({@code 12}). */
+    public static final int RECORD_HEADER_BYTES = 12;
+    /** Byte length of an encoded {@code (uuid_hi, uuid_lo)} pair ({@code 16}). */
+    public static final int UUID_BYTES = 16;
+    /** Byte length of one encoded hand entry ({@code 24} B stack + {@code 36} B summary = {@code 60}). */
+    public static final int ITEM_BYTES = PlayerInvSync.PLAYER_SLOT_BYTES + ItemDetailsCodec.SUMMARY_BYTES;
+    /** Maximum retained plain UTF-8 bytes for one entity custom name ({@code 512}). */
+    public static final int MAX_CUSTOM_NAME_BYTES = 512;
+    /** Hard upper bound on one {@code EEX1} record ({@code 660} bytes). */
+    public static final int MAX_RECORD_BYTES =
+        RECORD_HEADER_BYTES + UUID_BYTES + ITEM_BYTES * 2 + MAX_CUSTOM_NAME_BYTES;
+    /** Maximum records allowed in a single {@code EEX1} batch ({@code 4096}). */
+    public static final int MAX_RECORDS_PER_BATCH = 4096;
+    /** Target maximum byte size of one {@code EEX1} batch frame ({@code 61,440} bytes, matching {@code MEM1}). */
+    public static final int TARGET_BATCH_BYTES = 61_440;
+
+    /** Batch header flag bit 0: clear all stored entity extras before applying records. */
+    public static final int FLAG_CLEAR_ALL = 1;
+    /** Bitmask of all defined {@code FLAG_*} bits. */
+    public static final int FLAG_MASK = 1;
+
+    /** Record opcode: remove the stored extras entry for {@code entity_id}. */
+    public static final byte OP_REMOVE = 0;
+    /** Record opcode: insert or replace the stored extras entry for {@code entity_id}. */
+    public static final byte OP_SET = 1;
+
+    /** {@link #OP_SET} mask bit 0: 16-byte {@code (mostSigBits, leastSigBits)} UUID present. */
+    public static final int HAS_UUID = 1;
+    /** {@link #OP_SET} mask bit 1: {@code name_len} UTF-8 custom name bytes present. */
+    public static final int HAS_CUSTOM_NAME = 2;
+    /** {@link #OP_SET} mask bit 2: main-hand (or dropped-item) 60-byte stack and summary present. */
+    public static final int HAS_MAIN_ITEM = 4;
+    /** {@link #OP_SET} mask bit 3: off-hand 60-byte stack and summary present. */
+    public static final int HAS_OFF_ITEM = 8;
+
+    private EntityExtrasCodec() {}
+
+    /**
+     * Encodes {@code plain} as UTF-8 truncated on a valid code-point boundary to at most
+     * {@link #MAX_CUSTOM_NAME_BYTES} bytes. Returns {@code null} when {@code plain} is {@code null}.
+     */
+    public static byte[] encodeCustomName(String plain) {
+        if (plain == null) {
+            return null;
+        }
+        return ItemDetailsCodec.encodeBoundedUtf8(plain, MAX_CUSTOM_NAME_BYTES);
+    }
+
+    /**
+     * Returns the exact encoded byte length of an {@link #OP_SET} record, where
+     * {@code nameLen < 0} means no custom name is present.
+     */
+    public static int setRecordSize(boolean hasUuid, int nameLen, boolean hasMain, boolean hasOff) {
+        int n = RECORD_HEADER_BYTES;
+        if (hasUuid) {
+            n += UUID_BYTES;
+        }
+        if (hasMain) {
+            n += ITEM_BYTES;
+        }
+        if (hasOff) {
+            n += ITEM_BYTES;
+        }
+        if (nameLen > 0) {
+            n += Math.min(nameLen, MAX_CUSTOM_NAME_BYTES);
+        }
+        return n;
+    }
+
+    /**
+     * Encodes a 16-byte {@code EEX1} batch header at {@code dst[off..off+16]}.
+     *
+     * @return {@link #HEADER_BYTES} ({@code 16}), or {@code 0} when arguments are invalid
+     */
+    public static int encodeHeader(byte[] dst, int off, int flags, int recordCount, int tick) {
+        if (dst == null || off < 0 || dst.length - off < HEADER_BYTES
+            || (flags & ~FLAG_MASK) != 0
+            || recordCount < 0 || recordCount > MAX_RECORDS_PER_BATCH) {
+            return 0;
+        }
+        ComponentInternBridge.putI32Le(dst, off, EEX1_MAGIC);
+        dst[off + 4] = EEX1_VERSION;
+        dst[off + 5] = (byte) flags;
+        ComponentInternBridge.putU16Le(dst, off + 6, 0);
+        ComponentInternBridge.putI32Le(dst, off + 8, recordCount);
+        ComponentInternBridge.putI32Le(dst, off + 12, tick);
+        return HEADER_BYTES;
+    }
+
+    /**
+     * Encodes a 12-byte {@link #OP_REMOVE} record at {@code dst[off..off+12]}.
+     *
+     * @return {@link #RECORD_HEADER_BYTES} ({@code 12}), or {@code 0} when arguments are invalid
+     */
+    public static int encodeRemove(byte[] dst, int off, long entityId) {
+        if (dst == null || entityId == 0L || off < 0 || dst.length - off < RECORD_HEADER_BYTES) {
+            return 0;
+        }
+        ComponentInternBridge.putI64Le(dst, off, entityId);
+        dst[off + 8] = OP_REMOVE;
+        dst[off + 9] = 0;
+        ComponentInternBridge.putU16Le(dst, off + 10, 0);
+        return RECORD_HEADER_BYTES;
+    }
+
+    /** Returns {@code true} when a 24-byte {@link PlayerInvSync#encodeStackLe} buffer is non-empty. */
+    public static boolean isEncodedStackNonEmpty(byte[] stack24) {
+        if (stack24 == null || stack24.length < PlayerInvSync.PLAYER_SLOT_BYTES) {
+            return false;
+        }
+        int lo = Xxh64.le32(stack24, 0);
+        int hi = Xxh64.le32(stack24, 4);
+        int count = Xxh64.le32(stack24, 8);
+        return (lo != 0 || hi != 0) && count > 0;
+    }
+
+    /**
+     * Encodes one {@link #OP_SET} record at {@code dst[off..]}.
+     *
+     * <p>Pass {@code customNameUtf8 == null} when the entity has no custom name, or a zero-length
+     * array for an explicit empty custom name. Names longer than {@link #MAX_CUSTOM_NAME_BYTES} are
+     * clamped on a valid UTF-8 code-point boundary. Pass {@code null} (or an empty encoded stack)
+     * for absent hands; when a non-empty stack is passed, its matching 36-byte summary is required.
+     *
+     * @return exact number of bytes written, or {@code 0} when arguments are invalid or {@code dst}
+     *     is too small
+     */
+    public static int encodeSet(
+        byte[] dst,
+        int off,
+        long entityId,
+        boolean hasUuid,
+        long uuidHi,
+        long uuidLo,
+        byte[] customNameUtf8,
+        byte[] mainStack24,
+        byte[] mainSummary36,
+        byte[] offStack24,
+        byte[] offSummary36
+    ) {
+        if (dst == null || entityId == 0L || off < 0 || off > dst.length) {
+            return 0;
+        }
+        boolean hasMain = isEncodedStackNonEmpty(mainStack24);
+        if (hasMain && (mainSummary36 == null || mainSummary36.length < ItemDetailsCodec.SUMMARY_BYTES)) {
+            return 0;
+        }
+        boolean hasOff = isEncodedStackNonEmpty(offStack24);
+        if (hasOff && (offSummary36 == null || offSummary36.length < ItemDetailsCodec.SUMMARY_BYTES)) {
+            return 0;
+        }
+        boolean hasName = customNameUtf8 != null;
+        int nameLen = 0;
+        if (hasName && customNameUtf8.length > 0) {
+            nameLen = ItemDetailsCodec.utf8FloorBoundary(
+                customNameUtf8, customNameUtf8.length, MAX_CUSTOM_NAME_BYTES
+            );
+        }
+        int need = setRecordSize(hasUuid, hasName ? nameLen : -1, hasMain, hasOff);
+        if (dst.length - off < need) {
+            return 0;
+        }
+        int mask = (hasUuid ? HAS_UUID : 0)
+            | (hasName ? HAS_CUSTOM_NAME : 0)
+            | (hasMain ? HAS_MAIN_ITEM : 0)
+            | (hasOff ? HAS_OFF_ITEM : 0);
+        ComponentInternBridge.putI64Le(dst, off, entityId);
+        dst[off + 8] = OP_SET;
+        dst[off + 9] = (byte) mask;
+        ComponentInternBridge.putU16Le(dst, off + 10, nameLen);
+        int cur = off + RECORD_HEADER_BYTES;
+        if (hasUuid) {
+            ComponentInternBridge.putI64Le(dst, cur, uuidHi);
+            ComponentInternBridge.putI64Le(dst, cur + 8, uuidLo);
+            cur += UUID_BYTES;
+        }
+        if (hasMain) {
+            System.arraycopy(mainStack24, 0, dst, cur, PlayerInvSync.PLAYER_SLOT_BYTES);
+            System.arraycopy(
+                mainSummary36, 0, dst, cur + PlayerInvSync.PLAYER_SLOT_BYTES, ItemDetailsCodec.SUMMARY_BYTES
+            );
+            cur += ITEM_BYTES;
+        }
+        if (hasOff) {
+            System.arraycopy(offStack24, 0, dst, cur, PlayerInvSync.PLAYER_SLOT_BYTES);
+            System.arraycopy(
+                offSummary36, 0, dst, cur + PlayerInvSync.PLAYER_SLOT_BYTES, ItemDetailsCodec.SUMMARY_BYTES
+            );
+            cur += ITEM_BYTES;
+        }
+        if (nameLen > 0) {
+            System.arraycopy(customNameUtf8, 0, dst, cur, nameLen);
+            cur += nameLen;
+        }
+        return cur - off;
+    }
+}

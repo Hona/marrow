@@ -428,6 +428,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final Mc264ItemDetails.PlayerTracker serverItemDetails = new Mc264ItemDetails.PlayerTracker();
     private final Mc264ItemDetails.PlayerTracker clientItemDetails = new Mc264ItemDetails.PlayerTracker();
     private final Mc264ItemDetails.MenuTracker menuItemDetails = new Mc264ItemDetails.MenuTracker();
+    private final Mc264EntityExtras.Tracker serverEntityExtras = new Mc264EntityExtras.Tracker();
+    private final Mc264EntityExtras.Tracker clientEntityExtras = new Mc264EntityExtras.Tracker();
 
     private static final int BOSS_BAR_TRACK_CAP = 256;
     private static final java.util.Comparator<net.minecraft.world.scores.PlayerScoreEntry> SIDEBAR_SCORE_ORDER =
@@ -863,6 +865,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         serverItemDetails.resetLocal();
         clientItemDetails.resetLocal();
         menuItemDetails.resetLocal();
+        serverEntityExtras.resetLocal();
+        clientEntityExtras.resetLocal();
         if (clientRecipes != null) {
             clientRecipes.resetLocal();
         }
@@ -1726,6 +1730,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             publishPlayerMining(players, mirrorBatchBuf, serverMiningScratch, tick);
             publishPassengerLinks(mirrorBatchBuf, tick);
+            if (runtime.isWorldReadActive()) {
+                serverEntityExtras.sync(mirrorEntities, this, runtime, tick);
+            } else {
+                serverEntityExtras.onInactive(runtime);
+            }
         } finally {
             mirrorEntities.clear();
         }
@@ -1769,6 +1778,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 clientMiningScratch = new Mc264BlockFacts.MiningScratch();
             }
             publishPlayerMining(clientMirrorPlayers, clientMirrorBatchBuf, clientMiningScratch, tick);
+            if (runtime.isWorldReadActive()) {
+                clientEntityExtras.sync(clientMirrorEntities, this, runtime, tick);
+            } else {
+                clientEntityExtras.onInactive(runtime);
+            }
         } finally {
             clientMirrorPlayers.clear();
             clientMirrorEntities.clear();
@@ -2341,6 +2355,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.activeRemoteServerDir = dir;
         this.remoteSaveTickCounter = 0;
         runtime.onWorldLoad(dir);
+        this.clientEntityExtras.resetLocal();
         this.lastClientWorldInfoSet = false;
         this.lastClientWorldInfoHash = 0L;
         this.clientSignSync.requestFullScanAfterWorldLoad();
@@ -2357,6 +2372,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.lastToolsClientLevel = null;
         this.clientItemDetails.resetLocal();
         this.menuItemDetails.resetLocal();
+        this.clientEntityExtras.resetLocal();
         this.resetClientWorldMetaLocal();
         if (this.clientRecipes != null) {
             this.clientRecipes.resetLocal();
@@ -2737,7 +2753,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if ((rawId >>> 32) == TRANSIENT_ENTITY_GEN) {
                     transientToMcId.remove(rawId);
                 }
-                if (target != null && !(target instanceof ServerPlayer)) {
+                if (target instanceof ServerPlayer) {
+                    // Runtime optimistically drops the entity from EntityMirror; resend its EEX1 extras.
+                    serverEntityExtras.invalidate(liveEntityId(target.getId()));
+                } else if (target != null) {
                     target.discard();
                     yield true;
                 }
@@ -5469,6 +5488,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.streamClientEntityMirror(mc);
             } else {
                 ad.clientItemDetails.onInactive(ad.runtime);
+                ad.clientEntityExtras.onInactive(ad.runtime);
             }
             if (mc.level != null && ad.runtime.isWorldReadActive()) {
                 Player local = asPlayer(mc.player);
@@ -7016,6 +7036,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverPlayerInvHashes.clear();
         ad.serverPlayerInvGens.clear();
         ad.serverItemDetails.resetLocal();
+        ad.serverEntityExtras.resetLocal();
         ad.clearPatchMetaCache();
         ad.runtime.playerInvSync().clearAll();
         ad.damageTypeByHash = null;
@@ -7908,6 +7929,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.clearDynamicRegistryIds();
             }
             ad.clientItemDetails.resetLocal();
+            ad.clientEntityExtras.resetLocal();
             ad.menuItemDetails.onClosedOrInactive(ad.runtime);
             boolean hadClientMeta = ad.clientWorldMetaWasActive || ad.lastClientWorldInfoSet
                 || ad.clientSignSync.hasPublished() || ad.clientSignSync.hasPending();
@@ -7933,6 +7955,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ad.resetClientWorldMetaLocal();
             if (ad.isClientChunkOwner()) {
+                ad.clientEntityExtras.requestResync();
                 ad.runtime.clearBlockChangeMirror();
                 ad.runtime.clearWorldMetaMirror();
                 ad.chunkIngestQueue.unloadAllTracked();
@@ -8897,6 +8920,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.streamEntityMirror(srv);
             } else {
                 ad.serverItemDetails.onInactive(ad.runtime);
+                ad.serverEntityExtras.onInactive(ad.runtime);
             }
             if (hasWorldRead || hasWorldWrite) {
                 if (!hasWorldWrite) {
@@ -9029,6 +9053,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();
             ad.serverItemDetails.resetLocal();
+            ad.serverEntityExtras.resetLocal();
             ad.clearPatchMetaCache();
             ad.runtime.playerInvSync().clearAll();
             ad.watchedRedstone.clear();

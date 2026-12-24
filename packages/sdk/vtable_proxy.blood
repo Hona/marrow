@@ -3986,6 +3986,55 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         .Some(full_len)
     }
+    fn entity_uuid(entity: ai.EntityId) -> Option<(u64, u64)> {
+        if entity.bits == 0u64 {
+            return .None
+        }
+        std.sync.Shared.with_mutex<SimState, Option<(u64, u64)>>(s, |mut st: SimState| -> Option<(u64, u64)> {
+            sim_entity_uuid_locked(st, entity)
+        })
+    }
+    fn entity_custom_name(entity: ai.EntityId, mut out: [u8]) -> i64 {
+        if entity.bits == 0u64 {
+            return -1i64
+        }
+        let hard: u64 = ENTITY_CUSTOM_NAME_MAX_BYTES.to_u64()
+        let want: u64 = if out.len() < hard { out.len() } else { hard }
+        let (total, buf): (i64, [u8; 512]) = std.sync.Shared.with_mutex<SimState, (i64, [u8; 512])>(
+            s,
+            |mut st: SimState| -> (i64, [u8; 512]) {
+                let tmp: [u8; 512] = [0u8; 512]
+                let n: i64 = sim_entity_custom_name_locked(st, entity, mut tmp[0u64..want])
+                (n, tmp)
+            },
+        )
+        if total <= 0i64 {
+            return total
+        }
+        let cn: u64 = if total.to_u64() < want { total.to_u64() } else { want }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = buf[i]
+            i += 1u64
+        }
+        total
+    }
+    fn entity_item(entity: ai.EntityId, hand: u8) -> StackHandle {
+        if entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT {
+            return stack_handle_empty()
+        }
+        std.sync.Shared.with_mutex<SimState, StackHandle>(s, |mut st: SimState| -> StackHandle {
+            sim_entity_item_locked(st, entity, hand)
+        })
+    }
+    fn entity_item_details(entity: ai.EntityId, hand: u8) -> Option<ItemDetails> {
+        if entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT {
+            return .None
+        }
+        std.sync.Shared.with_mutex<SimState, Option<ItemDetails>>(s, |mut st: SimState| -> Option<ItemDetails> {
+            sim_entity_item_details_locked(st, entity, hand)
+        })
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -4929,6 +4978,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             let ok: bool = ai.EntityWorld.despawn(mut st.entities, id)
             if ok {
                 sim_remove_ride_links_for_locked(mut st, id)
+                sim_remove_entity_extras_locked(mut st, id)
             }
             ok
         })

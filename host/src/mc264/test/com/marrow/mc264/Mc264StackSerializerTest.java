@@ -1135,6 +1135,29 @@ public final class Mc264StackSerializerTest {
                 check(ComponentInternBridge.isJvmMetaId(adapter.internItemStackMeta(retryPick)),
                     "retry succeeds once delta sink accepts again");
 
+                // Issue #329: Mc264ItemDetails.encodeSummary reuses MID1 extraction for entity stacks.
+                Mc264ItemDetails.EncodeScratch eexScratch = new Mc264ItemDetails.EncodeScratch();
+                byte[] sumBuf = new byte[com.marrow.hostcore.ItemDetailsCodec.SUMMARY_BYTES];
+                check(!Mc264ItemDetails.encodeSummary(eexScratch, ItemStack.EMPTY, sumBuf, 0),
+                    "i329: empty stack summary returns false");
+                ItemStack namedPick = new ItemStack(Items.IRON_PICKAXE);
+                namedPick.setDamageValue(17);
+                namedPick.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+                    net.minecraft.network.chat.Component.literal("Digger"));
+                check(Mc264ItemDetails.encodeSummary(eexScratch, namedPick, sumBuf, 0),
+                    "i329: named damaged pickaxe summary encodes");
+                ByteBuffer sv = ByteBuffer.wrap(sumBuf).order(ByteOrder.LITTLE_ENDIAN);
+                checkEq(1, sv.getInt(0), "i329: pickaxe maxStack");
+                checkEq(17, sv.getInt(4), "i329: pickaxe damage");
+                checkEq(namedPick.getMaxDamage(), sv.getInt(8), "i329: pickaxe maxDamage");
+                checkEq(com.marrow.hostcore.ItemDetailsCodec.FLAG_CUSTOM_NAME, sv.getInt(12),
+                    "i329: pickaxe FLAG_CUSTOM_NAME");
+                String plain = Mc264ItemDetails.componentPlain(
+                    net.minecraft.network.chat.Component.literal("Wolfie").withStyle(ChatFormatting.GOLD),
+                    com.marrow.hostcore.EntityExtrasCodec.MAX_CUSTOM_NAME_BYTES
+                );
+                checkEq("Wolfie", plain, "i329: componentPlain strips style");
+
                 adapter.uninstall();
                 check(rt.componentSerializer() == null, "serializer cleared on uninstall");
                 check(!rt.hasModernComponentPatchBridge(), "patch bridge false after uninstall");

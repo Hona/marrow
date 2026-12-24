@@ -3726,3 +3726,262 @@ test "issue_255_mid1_codec_store_bounds_and_player_mirror" {
     clear_all(mut wm)
     assert get_player_item_details(wm.players, 99u64, 0u16) is .None
 }
+
+@budget(max_heap_allocs: 0)
+priv fn eex1_zero_alloc_read_probe(em: EntityMirror, eid: u64, mut name_out: [u8]) -> bool {
+    let u: Option<(u64, u64)> = get_entity_uuid(em, eid)
+    let n: i64 = get_entity_custom_name(em, eid, mut name_out)
+    let m: MirrorStack = get_entity_item(em, eid, ENTITY_HAND_MAIN)
+    let o: MirrorStack = get_entity_item(em, eid, ENTITY_HAND_OFF)
+    let md: Option<MirroredItemDetails> = get_entity_item_details(em, eid, ENTITY_HAND_MAIN)
+    let od: Option<MirroredItemDetails> = get_entity_item_details(em, eid, ENTITY_HAND_OFF)
+    let bad: MirrorStack = get_entity_item(em, eid, 2u8)
+    let badd: Option<MirroredItemDetails> = get_entity_item_details(em, eid, 2u8)
+    u.is_some() && n > 0i64 && !mirror_stack_is_empty(m) && !mirror_stack_is_empty(o)
+        && md.is_some() && od.is_some() && mirror_stack_is_empty(bad) && badd is .None
+}
+
+test "issue_329_eex1_entity_extras_codec_lifecycle_and_zero_alloc" {
+    let wm: WorldMirror = WorldMirror.new()
+    assert entity_extras_len(wm.entities) == 0u64
+    assert entity_extras_name_bytes(wm.entities) == 0u64
+
+    let eid_cow: u64 = (1u64 << 32u64) | 10u64
+    let eid_zombie: u64 = (1u64 << 32u64) | 11u64
+    let eid_drop: u64 = (1u64 << 32u64) | 12u64
+    let eid_empty_name: u64 = (1u64 << 32u64) | 13u64
+    let eid_player: u64 = (1u64 << 32u64) | 14u64
+
+    // Tick 1 MEM1 snapshot with 5 live entities (including a player and a dropped item).
+    let mem1: [u8; 760] = [0u8; 760]
+    assert encode_entity_mirror_header(mut mem1, 0u64, MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS, 1u16, 5u32, 1u32)
+    assert encode_entity_mirror_player(mut mem1, 16u64, eid_player, 0xAAAAu64, 0xBBBBu64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, DIM_OVERWORLD, 0u8, 0u8)
+    let eoff: u64 = 16u64 + MEM1_PLAYER_BYTES
+    assert encode_entity_mirror_entity(mut mem1, eoff + 0u64 * MEM1_ENTITY_BYTES, mirrored_entity_box(eid_cow, 1u64, DIM_OVERWORLD, 1.0f64, 64.0f64, 0.0f64, 0.45f64, 1.4f64, 10.0f32))
+    assert encode_entity_mirror_entity(mut mem1, eoff + 1u64 * MEM1_ENTITY_BYTES, mirrored_entity_box(eid_zombie, 2u64, DIM_OVERWORLD, 2.0f64, 64.0f64, 0.0f64, 0.3f64, 1.95f64, 20.0f32))
+    assert encode_entity_mirror_entity(mut mem1, eoff + 2u64 * MEM1_ENTITY_BYTES, mirrored_entity_box(eid_drop, 3u64, DIM_NETHER, 3.0f64, 64.0f64, 0.0f64, 0.125f64, 0.25f64, 0.0f32))
+    assert encode_entity_mirror_entity(mut mem1, eoff + 3u64 * MEM1_ENTITY_BYTES, mirrored_entity_box(eid_empty_name, 4u64, DIM_OVERWORLD, 4.0f64, 64.0f64, 0.0f64, 0.3f64, 1.0f64, 5.0f32))
+    assert encode_entity_mirror_entity(mut mem1, eoff + 4u64 * MEM1_ENTITY_BYTES, mirrored_entity_box(eid_player, 5u64, DIM_OVERWORLD, 0.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32))
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, mem1).is_some()
+
+    // Encode EEX1 batch: unnamed empty-handed cow is strictly 28 bytes.
+    let sword: MirrorStack = MirrorStack { item_hash: 0x1122_3344_5566_7788u64, count: 1i32, max_stack: 1i32, meta_id: 77u32 }
+    let sword_det: MirroredItemDetails = MirroredItemDetails {
+        max_stack: 1u32, damage: 999u32, max_damage: 250u32, potion_hash: 0u64,
+        enchant_count: 2u32, lore_lines: 1u32, book_pages: 0u32,
+        flags: ITEM_FLAG_CUSTOM_NAME | ITEM_FLAG_UNBREAKABLE,
+    }
+    let shield: MirrorStack = MirrorStack { item_hash: 0x9988_7766u64, count: 1i32, max_stack: 1i32, meta_id: 0u32 }
+    let shield_det: MirroredItemDetails = MirroredItemDetails {
+        max_stack: 1u32, damage: 12u32, max_damage: 336u32, potion_hash: 0u64,
+        enchant_count: 0u32, lore_lines: 0u32, book_pages: 0u32, flags: 0u32,
+    }
+    let potion: MirrorStack = MirrorStack { item_hash: 0xCAFE_BABEu64, count: 3i32, max_stack: 16i32, meta_id: 9u32 }
+    let potion_det: MirroredItemDetails = MirroredItemDetails {
+        max_stack: 16u32, damage: 5u32, max_damage: 0u32, potion_hash: 0xDEAD_BEEF_0102_0304u64,
+        enchant_count: 0u32, lore_lines: 2u32, book_pages: 0u32, flags: ITEM_FLAG_HAS_OTHER,
+    }
+    let zname: [u8] = "Sir Brains \u{00E9}"
+    let empty_bytes: [u8; 0] = []
+    let eex: [u8; 1024] = [0u8; 1024]
+    let pos: u64 = EEX1_HEADER_BYTES
+    let w_cow: u64 = encode_eex1_set(mut eex, pos, eid_cow, .Some((0x0102u64, 0x0304u64)), false, empty_bytes, .None, .None)
+    assert w_cow == 28u64
+    pos += w_cow
+    let w_z: u64 = encode_eex1_set(mut eex, pos, eid_zombie, .Some((0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64)), true, zname, .Some((sword, sword_det)), .Some((shield, shield_det)))
+    assert w_z == 12u64 + 16u64 + 60u64 + 60u64 + zname.len()
+    pos += w_z
+    let w_d: u64 = encode_eex1_set(mut eex, pos, eid_drop, .Some((0xF00Du64, 0xBAADu64)), false, empty_bytes, .Some((potion, potion_det)), .None)
+    assert w_d == 88u64
+    pos += w_d
+    let w_en: u64 = encode_eex1_set(mut eex, pos, eid_empty_name, .Some((7u64, 8u64)), true, empty_bytes, .None, .None)
+    assert w_en == 28u64
+    pos += w_en
+    let w_p: u64 = encode_eex1_set(mut eex, pos, eid_player, .Some((0xAAAAu64, 0xBBBBu64)), false, empty_bytes, .Some((sword, sword_det)), .None)
+    assert w_p == 88u64
+    pos += w_p
+    assert encode_eex1_header(mut eex, 0u64, 0u8, 5u32, 1u32)
+
+    let .Some(hdr) = decode_entity_extras_batch(mut wm.entities, eex[0u64..pos]) else {
+        assert false
+        return
+    }
+    assert hdr.flags == 0u8 && hdr.record_count == 5u32 && hdr.tick == 1u32
+    assert entity_extras_len(wm.entities) == 5u64
+    assert entity_extras_name_bytes(wm.entities) == zname.len()
+
+    // Zero-allocation read probe.
+    let nbuf: [u8; 64] = [0u8; 64]
+    assert eex1_zero_alloc_read_probe(wm.entities, eid_zombie, mut nbuf)
+    assert get_entity_uuid(wm.entities, eid_zombie) == .Some((0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64))
+    assert get_entity_uuid(wm.entities, eid_player) == .Some((0xAAAAu64, 0xBBBBu64))
+    assert get_entity_uuid(wm.entities, 0u64) is .None
+    assert get_entity_uuid(wm.entities, 999999u64) is .None
+
+    // Custom name: empty out queries length, short out copies prefix, absent -> -1, explicit empty -> 0.
+    let probe: [u8; 0] = []
+    assert get_entity_custom_name(wm.entities, eid_zombie, mut probe) == zname.len().to_i64()
+    let short: [u8; 3] = [0u8; 3]
+    assert get_entity_custom_name(wm.entities, eid_zombie, mut short) == zname.len().to_i64()
+    assert short[0u64] == 'S' && short[1u64] == 'i' && short[2u64] == 'r'
+    assert get_entity_custom_name(wm.entities, eid_cow, mut nbuf) == -1i64
+    assert get_entity_custom_name(wm.entities, eid_empty_name, mut probe) == 0i64
+    assert get_entity_custom_name(wm.entities, 0u64, mut probe) == -1i64
+
+    // Items and details (damage clamped to max_damage; 0 when max_damage == 0).
+    let got_sw: MirrorStack = get_entity_item(wm.entities, eid_zombie, ENTITY_HAND_MAIN)
+    assert got_sw.item_hash == sword.item_hash && got_sw.count == 1i32 && got_sw.meta_id == 77u32
+    let .Some(got_swd) = get_entity_item_details(wm.entities, eid_zombie, ENTITY_HAND_MAIN) else { assert false; return }
+    assert got_swd.damage == 250u32 && got_swd.max_damage == 250u32 && got_swd.enchant_count == 2u32
+    assert got_swd.flags == (ITEM_FLAG_CUSTOM_NAME | ITEM_FLAG_UNBREAKABLE)
+    let .Some(got_pd) = get_entity_item_details(wm.entities, eid_drop, ENTITY_HAND_MAIN) else { assert false; return }
+    assert got_pd.damage == 0u32 && got_pd.potion_hash == 0xDEAD_BEEF_0102_0304u64 && got_pd.lore_lines == 2u32
+    assert mirror_stack_is_empty(get_entity_item(wm.entities, eid_drop, ENTITY_HAND_OFF))
+    assert get_entity_item_details(wm.entities, eid_drop, ENTITY_HAND_OFF) is .None
+    assert mirror_stack_is_empty(get_entity_item(wm.entities, eid_cow, ENTITY_HAND_MAIN))
+
+    // MEM1_FLAG_OWN_PLAYER must NOT clobber entities or extras.
+    let own: [u8; 80] = [0u8; 80]
+    assert encode_entity_mirror_header(mut own, 0u64, MEM1_FLAG_OWN_PLAYER, 1u16, 0u32, 2u32)
+    assert encode_entity_mirror_player(mut own, 16u64, eid_player, 0xAAAAu64, 0xBBBBu64, 9.0f64, 65.0f64, 9.0f64, 10.0f32, 0.0f32, DIM_OVERWORLD, 0u8, 0u8)
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, own).is_some()
+    assert get_entity_uuid(wm.entities, eid_zombie).is_some()
+    assert get_entity_uuid(wm.entities, eid_player) == .Some((0xAAAAu64, 0xBBBBu64))
+    assert entity_extras_len(wm.entities) == 5u64
+
+    // Malformed EEX1 frames are rejected atomically (even with CLEAR_ALL set).
+    let bad: [u8; 64] = [0u8; 64]
+    assert encode_eex1_header(mut bad, 0u64, EEX1_FLAG_CLEAR_ALL, 1u32, 2u32)
+    wire.put_u64_le(mut bad, 16u64, eid_cow)
+    bad[24u64] = EEX1_OP_SET
+    bad[25u64] = EEX1_HAS_CUSTOM_NAME
+    wire.put_u16_le(mut bad, 26u64, 2u16)
+    bad[28u64] = 0xC3u8
+    bad[29u64] = 0x28u8 // invalid UTF-8
+    assert decode_entity_extras_batch(mut wm.entities, bad[0u64..30u64]) is .None
+    assert entity_extras_len(wm.entities) == 5u64
+    // Truncated / trailing / bad version / bad flag / bad reserved / zero eid / remove with mask.
+    assert decode_entity_extras_batch(mut wm.entities, eex[0u64..pos - 1u64]) is .None
+    assert decode_entity_extras_batch(mut wm.entities, eex[0u64..pos + 1u64]) is .None
+    let hdr_bad: [u8; 28] = [0u8; 28]
+    assert encode_eex1_header(mut hdr_bad, 0u64, 0u8, 0u32, 2u32)
+    hdr_bad[4u64] = 2u8
+    assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..16u64]) is .None
+    hdr_bad[4u64] = EEX1_VERSION
+    hdr_bad[5u64] = 0x02u8
+    assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..16u64]) is .None
+    hdr_bad[5u64] = 0u8
+    hdr_bad[6u64] = 1u8
+    assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..16u64]) is .None
+    hdr_bad[6u64] = 0u8
+    wire.put_u32_le(mut hdr_bad, 8u64, 1u32)
+    wire.put_u64_le(mut hdr_bad, 16u64, 0u64) // zero entity_id
+    hdr_bad[24u64] = EEX1_OP_REMOVE
+    assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..28u64]) is .None
+    wire.put_u64_le(mut hdr_bad, 16u64, eid_cow)
+    hdr_bad[25u64] = EEX1_HAS_UUID // non-zero mask on REMOVE
+    assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..28u64]) is .None
+    hdr_bad[24u64] = 9u8 // unknown op
+    hdr_bad[25u64] = 0u8
+    assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..28u64]) is .None
+    hdr_bad[24u64] = EEX1_OP_SET
+    hdr_bad[25u64] = 0x10u8 // unknown mask bit
+    assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..28u64]) is .None
+    // Invalid ItemDetails flags rejected.
+    let bad_det: [u8; 128] = [0u8; 128]
+    let bd_w: u64 = encode_eex1_set(mut bad_det, 16u64, eid_cow, .None, false, empty_bytes, .Some((sword, sword_det)), .None)
+    assert bd_w == 72u64
+    assert encode_eex1_header(mut bad_det, 0u64, 0u8, 1u32, 2u32)
+    wire.put_u32_le(mut bad_det, 16u64 + 12u64 + 24u64 + 12u64, 0x80u32)
+    assert decode_entity_extras_batch(mut wm.entities, bad_det[0u64..16u64 + bd_w]) is .None
+    assert entity_extras_len(wm.entities) == 5u64
+
+    // Tick 2 MEM1 snapshot keeps zombie + drop + player, omits cow & empty_name.
+    // Zombie keeps its delta-tracked extras; cow is immediately hidden even before EEX1 REMOVE.
+    let mem2: [u8; 424] = [0u8; 424]
+    assert encode_entity_mirror_header(mut mem2, 0u64, MEM1_FLAG_BEGIN_TICK_CLEAR, 0u16, 3u32, 2u32)
+    assert encode_entity_mirror_entity(mut mem2, 16u64 + 0u64 * MEM1_ENTITY_BYTES, mirrored_entity_box(eid_zombie, 2u64, DIM_OVERWORLD, 2.5f64, 64.0f64, 0.0f64, 0.3f64, 1.95f64, 18.0f32))
+    assert encode_entity_mirror_entity(mut mem2, 16u64 + 1u64 * MEM1_ENTITY_BYTES, mirrored_entity_box(eid_drop, 3u64, DIM_NETHER, 3.0f64, 64.0f64, 0.0f64, 0.125f64, 0.25f64, 0.0f32))
+    assert encode_entity_mirror_entity(mut mem2, 16u64 + 2u64 * MEM1_ENTITY_BYTES, mirrored_entity_box(eid_player, 5u64, DIM_OVERWORLD, 0.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32))
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, mem2).is_some()
+    assert get_entity_uuid(wm.entities, eid_cow) is .None
+    assert get_entity_custom_name(wm.entities, eid_empty_name, mut probe) == -1i64
+    assert get_entity_uuid(wm.entities, eid_zombie) == .Some((0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64))
+
+    // EEX1 REMOVE frees cow & empty_name, and empty SET (mask == 0) frees player's extras.
+    let rm: [u8; 64] = [0u8; 64]
+    let rp: u64 = EEX1_HEADER_BYTES
+    rp += encode_eex1_remove(mut rm, rp, eid_cow)
+    rp += encode_eex1_remove(mut rm, rp, eid_empty_name)
+    rp += encode_eex1_set(mut rm, rp, eid_player, .None, false, empty_bytes, .None, .None)
+    assert encode_eex1_header(mut rm, 0u64, 0u8, 3u32, 2u32)
+    assert decode_entity_extras_batch(mut wm.entities, rm[0u64..rp]).is_some()
+    assert entity_extras_len(wm.entities) == 2u64
+    assert get_entity_uuid(wm.entities, eid_player) is .None
+
+    // clear_entities_dim removes drop (Nether) and its extras; remove_entity removes zombie and its extras.
+    assert clear_entities_dim(mut wm.entities, DIM_NETHER) == 1u32
+    assert entity_extras_len(wm.entities) == 1u64
+    assert remove_entity(mut wm.entities, eid_zombie)
+    assert entity_extras_len(wm.entities) == 0u64
+    assert entity_extras_name_bytes(wm.entities) == 0u64
+    // Re-inserting same ID does not resurrect stale extras.
+    assert upsert_entity(mut wm.entities, mirrored_entity_box(eid_zombie, 2u64, DIM_OVERWORLD, 0.0f64, 64.0f64, 0.0f64, 0.3f64, 1.95f64, 20.0f32))
+    assert get_entity_uuid(wm.entities, eid_zombie) is .None
+
+    // Re-populate, verify EEX1_FLAG_CLEAR_ALL and clear_all wipe extras.
+    let one: [u8; 64] = [0u8; 64]
+    let ow: u64 = encode_eex1_set(mut one, 16u64, eid_zombie, .Some((1u64, 2u64)), true, "Bob", .None, .None)
+    assert encode_eex1_header(mut one, 0u64, 0u8, 1u32, 3u32)
+    assert decode_entity_extras_batch(mut wm.entities, one[0u64..16u64 + ow]).is_some()
+    assert entity_extras_len(wm.entities) == 1u64
+    let clr: [u8; 16] = [0u8; 16]
+    assert encode_eex1_header(mut clr, 0u64, EEX1_FLAG_CLEAR_ALL, 0u32, 4u32)
+    assert decode_entity_extras_batch(mut wm.entities, clr).is_some()
+    assert entity_extras_len(wm.entities) == 0u64 && entity_extras_name_bytes(wm.entities) == 0u64
+    assert decode_entity_extras_batch(mut wm.entities, one[0u64..16u64 + ow]).is_some()
+    clear_all(mut wm)
+    assert entity_extras_len(wm.entities) == 0u64 && entity_extras_name_bytes(wm.entities) == 0u64
+
+    // Rehash + backward-shift deletion stress (200 entries) and bounded store limits.
+    let em2: EntityMirror = EntityMirror.new()
+    let sbuf: [u8; 64] = [0u8; 64]
+    let k: u64 = 1u64
+    while k <= 200u64 {
+        assert upsert_entity(mut em2, mirrored_entity_box(k, 1u64, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.3f64, 1.0f64, 1.0f32))
+        let sw: u64 = encode_eex1_set(mut sbuf, 16u64, k, .Some((k * 3u64, k * 7u64)), false, empty_bytes, .None, .None)
+        assert encode_eex1_header(mut sbuf, 0u64, 0u8, 1u32, k.to_u32())
+        assert decode_entity_extras_batch(mut em2, sbuf[0u64..16u64 + sw]).is_some()
+        k += 1u64
+    }
+    let d: u64 = 1u64
+    while d <= 200u64 {
+        assert remove_entity(mut em2, d)
+        d += 2u64
+    }
+    assert entity_extras_len(em2) == 100u64
+    let c: u64 = 1u64
+    while c <= 200u64 {
+        if (c & 1u64) == 1u64 {
+            assert get_entity_uuid(em2, c) is .None
+        } else {
+            assert get_entity_uuid(em2, c) == .Some((c * 3u64, c * 7u64))
+        }
+        c += 1u64
+    }
+
+    // Store max_entries and max_name_bytes caps.
+    let tiny: EntityExtrasStore = EntityExtrasStore.new(2u64, 5u64)
+    let t1: u64 = encode_eex1_set(mut sbuf, 16u64, 1u64, .Some((1u64, 1u64)), true, "abc", .None, .None)
+    assert encode_eex1_header(mut sbuf, 0u64, 0u8, 1u32, 1u32)
+    assert decode_entity_extras_into(mut tiny, sbuf[0u64..16u64 + t1]).is_some()
+    assert entity_extras_store_name_bytes(tiny) == 3u64
+    // Second entity's 4-byte name exceeds remaining 2 bytes: UUID kept, name dropped (no stale/overflow).
+    let t2: u64 = encode_eex1_set(mut sbuf, 16u64, 2u64, .Some((2u64, 2u64)), true, "wxyz", .None, .None)
+    assert decode_entity_extras_into(mut tiny, sbuf[0u64..16u64 + t2]).is_some()
+    assert entity_extras_store_len(tiny) == 2u64 && entity_extras_store_name_bytes(tiny) == 3u64
+    // Third entity exceeds max_entries == 2.
+    let t3: u64 = encode_eex1_set(mut sbuf, 16u64, 3u64, .Some((3u64, 3u64)), false, empty_bytes, .None, .None)
+    assert decode_entity_extras_into(mut tiny, sbuf[0u64..16u64 + t3]).is_some()
+    assert entity_extras_store_len(tiny) == 2u64
+}

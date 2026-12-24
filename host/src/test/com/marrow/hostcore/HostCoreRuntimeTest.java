@@ -68,6 +68,7 @@ public final class HostCoreRuntimeTest {
             testIssue200Mem1PlayerVitalsAndEffectsEncoding();
             testIssue228BlockFactsAndToolTableRegions(tmp);
             testIssue255ItemDetailsCodecAndRings(tmp);
+            testIssue329EntityExtrasCodecAndSummary(tmp);
             testIssue286ClientRecipesCodecAndRegion(tmp);
             testIssue306RegistryIdsCodecAndRegions(tmp);
             testIssue314WorldMetaAndServerAddress(tmp);
@@ -2102,6 +2103,113 @@ public final class HostCoreRuntimeTest {
         checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i255: ABI_SCHEMA_HASH preserved");
     }
 
+    private static void testIssue329EntityExtrasCodecAndSummary(Path tmp) throws Exception {
+        // 1. Header and remove validation.
+        byte[] hdr = new byte[EntityExtrasCodec.HEADER_BYTES];
+        checkEq(0, EntityExtrasCodec.encodeHeader(new byte[15], 0, 0, 0, 1), "i329: short header rejected");
+        checkEq(0, EntityExtrasCodec.encodeHeader(hdr, 0, 2, 0, 1), "i329: unknown flag rejected");
+        checkEq(0, EntityExtrasCodec.encodeHeader(hdr, 0, 0, EntityExtrasCodec.MAX_RECORDS_PER_BATCH + 1, 1),
+            "i329: excess record count rejected");
+        checkEq(16, EntityExtrasCodec.encodeHeader(hdr, 0, EntityExtrasCodec.FLAG_CLEAR_ALL, 0, 7), "i329: clear header");
+        checkEq(EntityExtrasCodec.EEX1_MAGIC, Xxh64.le32(hdr, 0), "i329: EEX1 magic");
+        checkEq(EntityExtrasCodec.EEX1_VERSION, hdr[4], "i329: EEX1 version");
+        checkEq(EntityExtrasCodec.FLAG_CLEAR_ALL, hdr[5], "i329: EEX1 flags");
+        checkEq(7, Xxh64.le32(hdr, 12), "i329: EEX1 tick");
+
+        byte[] rm = new byte[EntityExtrasCodec.RECORD_HEADER_BYTES];
+        checkEq(0, EntityExtrasCodec.encodeRemove(rm, 0, 0L), "i329: zero eid remove rejected");
+        checkEq(0, EntityExtrasCodec.encodeRemove(new byte[11], 0, 5L), "i329: short remove rejected");
+        checkEq(12, EntityExtrasCodec.encodeRemove(rm, 0, 0x1_0000_002AL), "i329: remove 12B");
+        checkEq(EntityExtrasCodec.OP_REMOVE, rm[8], "i329: remove op");
+
+        // 2. ItemDetailsCodec.copySummaryFromMid1Set and encodeSummary clamping.
+        byte[] mid1 = new byte[ItemDetailsCodec.MID1_MAX_RECORD_BYTES];
+        int mLen = ItemDetailsCodec.encodeSet(
+            mid1, 0L, 0, 1, 42, 250,
+            ItemDetailsCodec.FLAG_CUSTOM_NAME | ItemDetailsCodec.FLAG_UNBREAKABLE,
+            0x0102_0304_0506_0708L,
+            new long[] { 11L, 22L }, new int[] { 1, 5 }, 2,
+            "Blade", "Blade", "", "", java.util.List.of("line1"), java.util.List.of(), false
+        );
+        check(mLen >= 60, "i329: mid1 encoded");
+        byte[] sum = new byte[ItemDetailsCodec.SUMMARY_BYTES];
+        checkEq(0, ItemDetailsCodec.copySummaryFromMid1Set(mid1, 59, sum, 0), "i329: short mid1 rejected");
+        checkEq(36, ItemDetailsCodec.copySummaryFromMid1Set(mid1, mLen, sum, 0), "i329: summary 36B");
+        checkEq(1, Xxh64.le32(sum, 0), "i329: summary maxStack");
+        checkEq(42, Xxh64.le32(sum, 4), "i329: summary damage");
+        checkEq(250, Xxh64.le32(sum, 8), "i329: summary maxDamage");
+        checkEq(ItemDetailsCodec.FLAG_CUSTOM_NAME | ItemDetailsCodec.FLAG_UNBREAKABLE, Xxh64.le32(sum, 12), "i329: summary flags");
+        checkEq(0x0506_0708, Xxh64.le32(sum, 16), "i329: summary potion lo");
+        checkEq(0x0102_0304, Xxh64.le32(sum, 20), "i329: summary potion hi");
+        checkEq(2, Xxh64.le32(sum, 24), "i329: summary ench count");
+        checkEq(1, Xxh64.le32(sum, 28), "i329: summary lore lines");
+        checkEq(0, Xxh64.le32(sum, 32), "i329: summary book pages");
+
+        byte[] clamped = new byte[ItemDetailsCodec.SUMMARY_BYTES];
+        checkEq(36, ItemDetailsCodec.encodeSummary(clamped, 0, 64, 999, 100, 0xFF, 0L, 99, 0, 0), "i329: clamped summary");
+        checkEq(100, Xxh64.le32(clamped, 4), "i329: damage clamped");
+        checkEq(ItemDetailsCodec.MAX_ENCHANTMENTS, Xxh64.le32(clamped, 24), "i329: ench clamped");
+        checkEq(ItemDetailsCodec.FLAG_MASK, Xxh64.le32(clamped, 12), "i329: flags masked + HAS_OTHER");
+
+        // 3. UTF-8 boundary-safe custom name encoding (including surrogate pair at offset 511).
+        check(EntityExtrasCodec.encodeCustomName(null) == null, "i329: null custom name stays null");
+        checkEq(0, EntityExtrasCodec.encodeCustomName("").length, "i329: empty custom name is 0B");
+        String surr = "a".repeat(511) + "\uD83D\uDE00";
+        byte[] surrBytes = EntityExtrasCodec.encodeCustomName(surr);
+        checkEq(511, surrBytes.length, "i329: surrogate pair at 511 dropped cleanly");
+        String threeByte = "\u4E2D".repeat(200); // 600 UTF-8 bytes -> 170 * 3 = 510 bytes
+        byte[] tbBytes = EntityExtrasCodec.encodeCustomName(threeByte);
+        checkEq(510, tbBytes.length, "i329: 3-byte UTF-8 truncated on boundary");
+
+        // 4. Compact 28B unnamed/empty-handed record + full record with stack & summary.
+        byte[] batch = new byte[1024];
+        int pos = EntityExtrasCodec.HEADER_BYTES;
+        int wCompact = EntityExtrasCodec.encodeSet(
+            batch, pos, 0x1_0000_0001L, true, 0x11L, 0x22L, null, null, null, null, null
+        );
+        checkEq(28, wCompact, "i329: unnamed empty-handed is 28B");
+        checkEq(EntityExtrasCodec.HAS_UUID, batch[pos + 9], "i329: compact mask is HAS_UUID only");
+        pos += wCompact;
+
+        byte[] stack24 = new byte[PlayerInvSync.PLAYER_SLOT_BYTES];
+        check(PlayerInvSync.encodeStackLe(stack24, 0, 0xABCDL, 1, 1, 55), "i329: encodeStackLe");
+        checkEq(0, EntityExtrasCodec.encodeSet(batch, pos, 0x1_0000_0002L, false, 0L, 0L, null, stack24, null, null, null),
+            "i329: missing summary rejected for non-empty stack");
+        int wFull = EntityExtrasCodec.encodeSet(
+            batch, pos, 0x1_0000_0002L, true, 0x33L, 0x44L,
+            tbBytes, stack24, sum, new byte[24], null
+        );
+        checkEq(12 + 16 + 60 + 510, wFull, "i329: full record omits empty off-hand");
+        checkEq(EntityExtrasCodec.HAS_UUID | EntityExtrasCodec.HAS_CUSTOM_NAME | EntityExtrasCodec.HAS_MAIN_ITEM,
+            batch[pos + 9], "i329: full record mask");
+        pos += wFull;
+
+        int wEmptyName = EntityExtrasCodec.encodeSet(
+            batch, pos, 0x1_0000_0003L, false, 0L, 0L, new byte[0], null, null, null, null
+        );
+        checkEq(12, wEmptyName, "i329: explicit empty name is 12B");
+        checkEq(EntityExtrasCodec.HAS_CUSTOM_NAME, batch[pos + 9], "i329: explicit empty name sets HAS_CUSTOM_NAME");
+        pos += wEmptyName;
+        checkEq(16, EntityExtrasCodec.encodeHeader(batch, 0, 0, 3, 9), "i329: batch header");
+
+        // 5. Publish onto entity_mirror_ring and verify disconnect clears ring & bumps componentBridgeEpoch.
+        MockBackend be = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(be, tmp.resolve("i329-srv"), HostAbi.MC_26_4_1, true, false, true);
+        check(rt.init(0L), "i329: init");
+        try {
+            long ep0 = rt.componentBridgeEpoch();
+            check(rt.publishEntityMirrorBatch(batch, 0, pos), "i329: publish EEX1 batch");
+            OffHeapRegion reg = rt.entityMirrorRing();
+            check(reg != null, "i329: entity mirror ring allocated");
+            rt.onDisconnect();
+            check(rt.componentBridgeEpoch() > ep0, "i329: disconnect bumps componentBridgeEpoch");
+            DualSpscRing ring = DualSpscRing.attach(reg);
+            checkEq(-1, ring.tryPop(new byte[64]), "i329: disconnect clears entity mirror ring");
+        } finally {
+            rt.shutdown();
+        }
+        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i329: ABI_SCHEMA_HASH preserved");
+    }
     private static void testIssue306RegistryIdsCodecAndRegions(Path tmp) throws Exception {
         checkEq("marrow.registry_ids_static_region", HostCoreRuntime.CFG_REGISTRY_IDS_STATIC_REGION,
             "i306: static cfg key");

@@ -3575,3 +3575,91 @@ test "issue_314_world_info_sign_text_and_server_address_sim_and_codec" {
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert is_compatible_sdk_schema_hash(0xA6D59BC456BDCE2Cu64)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn sim_eex329_zero_alloc_probe(s: std.sync.Shared<std.sync.Mutex<SimState>>, eid: ai.EntityId, mut out: [u8]) -> bool {
+    provide { SimHost(s) } {
+        let u: Option<(u64, u64)> = WorldRead.entity_uuid(eid)
+        let n: i64 = WorldRead.entity_custom_name(eid, mut out)
+        let m: StackHandle = WorldRead.entity_item(eid, ENTITY_HAND_MAIN)
+        let d: Option<ItemDetails> = WorldRead.entity_item_details(eid, ENTITY_HAND_MAIN)
+        u == .Some((0x1234u64, 0x5678u64)) && n == 5i64 && m.amount == 2i64 && d.is_some()
+    }
+}
+
+test "issue_329_sim_host_entity_extras_and_compat_hash" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let mob: ai.EntityId = provide { SimHost(s) } {
+        WorldWrite.spawn_entity(1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.8f32, 20.0f32)
+    }
+    let unknown: ai.EntityId = ai.EntityId { bits: (99u64 << 32u64) | 555u64 }
+    let det: ItemDetails = ItemDetails {
+        max_stack: 16u32, damage: 0u32, max_damage: 0u32, potion_hash: 0x99u64,
+        enchant_count: 1u32, lore_lines: 2u32, book_pages: 0u32, flags: ITEM_FLAG_CUSTOM_NAME,
+    }
+    let st: StackHandle = StackHandle { key: resource.key_from_bits(0x42u64), amount: 2i64, aux_val: 7u64 }
+    let off_st: StackHandle = StackHandle { key: resource.key_from_bits(0x43u64), amount: 1i64, aux_val: 0u64 }
+
+    sim_set_entity_uuid(s, mob, .Some((0x1234u64, 0x5678u64)))
+    sim_set_entity_custom_name(s, mob, .Some("Mochi"))
+    sim_set_entity_item(s, mob, ENTITY_HAND_MAIN, st)
+    sim_set_entity_item_details(s, mob, ENTITY_HAND_MAIN, .Some(det))
+    sim_set_entity_item(s, mob, ENTITY_HAND_OFF, off_st)
+    sim_set_entity_item(s, mob, 2u8, st) // ignored
+    sim_set_entity_uuid(s, unknown, .Some((1u64, 2u64))) // not alive -> ignored on read
+
+    let buf: [u8; 600] = [0u8; 600]
+    assert sim_eex329_zero_alloc_probe(s, mob, mut buf)
+    assert buf[0u64] == 'M' && buf[4u64] == 'i'
+
+    provide { SimHost(s) } {
+        let probe: [u8; 0] = []
+        assert WorldRead.entity_custom_name(mob, mut probe) == 5i64
+        let short: [u8; 2] = [0u8; 2]
+        assert WorldRead.entity_custom_name(mob, mut short) == 5i64
+        assert short[0u64] == 'M' && short[1u64] == 'o'
+        assert WorldRead.entity_item(mob, ENTITY_HAND_OFF) == off_st
+        assert WorldRead.entity_item_details(mob, ENTITY_HAND_OFF) is .None
+        assert stack_handle_is_empty(WorldRead.entity_item(mob, 2u8))
+        assert WorldRead.entity_item_details(mob, 2u8) is .None
+        assert WorldRead.entity_uuid(unknown) is .None
+        assert WorldRead.entity_uuid(ai.ENTITY_NULL) is .None
+        assert WorldRead.entity_custom_name(unknown, mut probe) == -1i64
+    }
+
+    // UTF-8 boundary-safe truncation: 511 'a' + 2-byte 'é' (513 B) -> 511 B.
+    let long_name: str = ""
+    let i: u64 = 0u64
+    while i < 511u64 {
+        long_name.push("a")
+        i += 1u64
+    }
+    long_name.push("\u{00E9}")
+    sim_set_entity_custom_name(s, mob, .Some(long_name))
+    provide { SimHost(s) } {
+        let probe: [u8; 0] = []
+        assert WorldRead.entity_custom_name(mob, mut probe) == 511i64
+    }
+    // Explicit empty custom name returns 0; .None returns -1.
+    sim_set_entity_custom_name(s, mob, .Some(""))
+    provide { SimHost(s) } {
+        let probe: [u8; 0] = []
+        assert WorldRead.entity_custom_name(mob, mut probe) == 0i64
+    }
+    sim_set_entity_custom_name(s, mob, .None)
+    // Clearing item stack also clears its ItemDetails.
+    sim_set_entity_item(s, mob, ENTITY_HAND_MAIN, stack_handle_empty())
+    provide { SimHost(s) } {
+        let probe: [u8; 0] = []
+        assert WorldRead.entity_custom_name(mob, mut probe) == -1i64
+        assert stack_handle_is_empty(WorldRead.entity_item(mob, ENTITY_HAND_MAIN))
+        assert WorldRead.entity_item_details(mob, ENTITY_HAND_MAIN) is .None
+        assert WorldWrite.entity_despawn(mob)
+        assert WorldRead.entity_uuid(mob) is .None
+        assert stack_handle_is_empty(WorldRead.entity_item(mob, ENTITY_HAND_OFF))
+    }
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0xA4A286F2EE2BEE32u64)
+}
