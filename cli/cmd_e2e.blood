@@ -8016,6 +8016,10 @@ priv fn e2e_line_is_allowed(line: str, allow_patterns: [str]) -> bool {
 }
 
 priv fn e2e_first_strict_hit(line: str, patterns: [str]) -> Option<str> {
+    // The host's summary of rate-limited warnings names none of them, so no allow pattern could match it.
+    if line.contains(": (suppressed ") && line.trim().ends_with(" in the last 10s)") {
+        return .None
+    }
     let i: u64 = 0u64
     while i < patterns.len() {
         if line.contains(patterns[i]) {
@@ -12138,6 +12142,11 @@ test "cli_e2e_playtest_sanity_image_compare_strict_logs_and_contact_sheet" {
         // Allowed msg substring suppresses a plain level=2 msg, but NEVER swallows a non-empty trap_msg.
         assert eval_e2e_strict_logs("{\"entries\":[{\"level\":2,\"msg\":\"Failed to fetch user properties\"}]}", "{}", tmp, allow.view_of(), .None) is .Ok
         assert eval_e2e_strict_logs("{\"entries\":[{\"level\":0,\"msg\":\"Failed to fetch user properties\",\"trap_msg\":\"index out of bounds\"}]}", "{}", tmp, allow.view_of(), .None) is .Err
+        // The host's summary of rate-limited warnings passes; a warning it prints in full does not.
+        let _ = fs_write_text(pjoin(tmp, "logs/latest.log"), "[Marrow WARN] CMD_EXEC_FAIL: Command failed (result=0): /clear @p\n[Marrow WARN] CMD_EXEC_FAIL: (suppressed 31 warnings in the last 10s)\n")
+        assert eval_e2e_strict_logs("{\"entries\":[]}", "{}", tmp, allow_cmd.view_of(), .None) is .Ok
+        let _ = fs_write_text(pjoin(tmp, "logs/latest.log"), "[Marrow WARN] CMD_EXEC_FAIL: Command failed (result=0): /give @p bogus:item\n[Marrow WARN] CMD_EXEC_FAIL: (suppressed 1 warning in the last 10s)\n")
+        assert eval_e2e_strict_logs("{\"entries\":[]}", "{}", tmp, allow_cmd.view_of(), .None) is .Err
         // Unallowed latest.log hit fails (including Too many items).
         let _ = fs_write_text(pjoin(tmp, "logs/latest.log"), "[WARN]: Too many items (62) in UI\n")
         assert eval_e2e_strict_logs("{\"entries\":[]}", "{}", tmp, allow.view_of(), .None) is .Err

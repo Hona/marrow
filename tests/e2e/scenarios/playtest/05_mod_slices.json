@@ -39,7 +39,8 @@
     "Command failed (result=0): /kill @e[type=!minecraft:player]",
     "Command failed (result=0): /kill @e[type=minecraft:item]",
     "Command failed (result=0): fill -16 63 -16 16 63 16 minecraft:smooth_stone",
-    "Command failed (result=0): fill -16 64 -16 16 76 16 minecraft:air"
+    "Command failed (result=0): fill -16 64 -16 16 76 16 minecraft:air",
+    "Command failed (result=0): setblock 0 64 2 minecraft:air"
   ],
   "seed": "0x6D6172726F77",
   "seed_u64": 120265299357559,
