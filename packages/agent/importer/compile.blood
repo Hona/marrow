@@ -69,8 +69,83 @@ priv struct MultiImportPlan {
     pub report: ImportReport,
 }
 
+/// One raw PNG texture input supplied to `pack_scoped_atlas` or `pack_namespace_block_atlas`.
+pub struct AtlasPngInput {
+    /// Canonical resource path recorded in `sprites[].path` or `standalone[].path`
+    /// (for example `"assets/enderio/textures/block/conduit/energy.png"`).
+    pub path: str,
+    /// Optional `SECT_ASSET_VFS` key for the staged raw PNG when it differs from `path`
+    /// (for example legacy `"<ns>:textures/block/..."` mod-directory keys). Empty means `path`.
+    pub asset_path: str,
+    /// Raw PNG-encoded bytes.
+    pub png_bytes: Vec<u8>,
+}
+
+/// Creates an `AtlasPngInput` whose staged `SECT_ASSET_VFS` key matches `path`.
+pub fn AtlasPngInput.new(move path: str, move png_bytes: Vec<u8>) -> AtlasPngInput {
+    AtlasPngInput {
+        path: move path,
+        asset_path: "",
+        png_bytes: move png_bytes,
+    }
+}
+
+/// Creates an `AtlasPngInput` with an explicit staged `SECT_ASSET_VFS` key `asset_path`
+/// used when the texture is recorded in `standalone[]`.
+pub fn AtlasPngInput.with_asset_path(move path: str, move asset_path: str, move png_bytes: Vec<u8>) -> AtlasPngInput {
+    AtlasPngInput {
+        path: move path,
+        asset_path: move asset_path,
+        png_bytes: move png_bytes,
+    }
+}
+
+/// One DEFLATE-compressed RGBA8 atlas page produced by `pack_scoped_atlas`.
+pub struct PackedAtlasPageAsset {
+    /// Destination `SECT_ASSET_VFS` path (for example `"marrow/enderio/atlas_main.png"`).
+    pub asset_path: str,
+    /// Packed page width in pixels (`1..=ATLAS_GPU_MAX_DIM`).
+    pub width: u32,
+    /// Packed page height in pixels (`1..=ATLAS_GPU_MAX_DIM`).
+    pub height: u32,
+    /// DEFLATE-compressed straight-alpha RGBA8 PNG bytes.
+    pub png_bytes: Vec<u8>,
+}
+
+/// Packed atlas pages, JSON manifest, counts, and non-fatal warnings produced by
+/// `pack_scoped_atlas` and `pack_namespace_block_atlas`.
+pub struct ScopedAtlasOutput {
+    /// Encoded atlas PNG pages in ascending page-index order.
+    pub pages: Vec<PackedAtlasPageAsset>,
+    /// Destination `SECT_ASSET_VFS` path for `manifest_json`, or `""` when nothing was emitted.
+    pub manifest_path: str,
+    /// UTF-8 JSON bytes for `atlas_manifest.json`, or empty when no sprites or standalone entries exist.
+    pub manifest_json: Vec<u8>,
+    /// Number of sprites packed into `pages`.
+    pub sprite_count: u32,
+    /// Number of oversized (`> ATLAS_MAX_SPRITE_DIM`) or overflow sprites recorded in `standalone[]`.
+    pub standalone_count: u32,
+    /// Number of malformed, empty-path, or undecodable PNG inputs skipped with a warning.
+    pub failed_pngs: u32,
+    /// Non-fatal diagnostics (for example skipped corrupt PNGs or overflow notices).
+    pub warnings: Vec<str>,
+}
+
+priv fn empty_scoped_atlas_output(move warnings: Vec<str>, failed_pngs: u32) -> ScopedAtlasOutput {
+    ScopedAtlasOutput {
+        pages: Vec.new<PackedAtlasPageAsset>(),
+        manifest_path: "",
+        manifest_json: Vec.new<u8>(),
+        sprite_count: 0u32,
+        standalone_count: 0u32,
+        failed_pngs: failed_pngs,
+        warnings: move warnings,
+    }
+}
+
 priv struct DecodedSprite {
     pub canon: str,
+    pub asset: str,
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
@@ -78,6 +153,7 @@ priv struct DecodedSprite {
 
 priv struct StandaloneSprite {
     pub canon: str,
+    pub asset: str,
     pub width: u32,
     pub height: u32,
 }
@@ -244,13 +320,14 @@ priv fn build_atlas_manifest_json(
     sprites: [DecodedSprite],
     pages: [PackedPage],
     standalone: [StandaloneSprite],
+    vfs_prefix: str,
 ) -> Vec<u8> {
     let page_count: u32 = saturating_u32(pages.len())
     let first_w: u32 = if pages.len() > 0u64 { pages[0u64].packed.width } else { 0u32 }
     let first_h: u32 = if pages.len() > 0u64 { pages[0u64].packed.height } else { 0u32 }
     let first_pad: u32 = if pages.len() > 0u64 { pages[0u64].padding } else { 0u32 }
     let first_ext: u32 = if pages.len() > 0u64 { pages[0u64].extrude } else { 0u32 }
-    let first_asset: str = if pages.len() > 0u64 { atlas_page_asset_path(0u32, page_count) } else { "" }
+    let first_asset: str = if pages.len() > 0u64 { atlas_page_asset_path_with_prefix(vfs_prefix, 0u32, page_count) } else { "" }
 
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
         160u64 + pages.len() * 128u64 + sprites.len() * 144u64 + standalone.len() * 112u64,
@@ -274,7 +351,7 @@ priv fn build_atlas_manifest_json(
         }
         let pidx: u32 = pi.to_u32()
         let pname: str = atlas_page_name(pidx, page_count)
-        let passet: str = atlas_page_asset_path(pidx, page_count)
+        let passet: str = atlas_page_asset_path_with_prefix(vfs_prefix, pidx, page_count)
         out.push_str("{\"index\":")
         push_u64_dec(mut out, pi)
         out.push_str(",\"name\":")
@@ -364,8 +441,9 @@ priv fn build_atlas_manifest_json(
         push_u64_dec(mut out, standalone[si].width.to_u64())
         out.push_str(",\"height\":")
         push_u64_dec(mut out, standalone[si].height.to_u64())
+        let st_asset: str = if standalone[si].asset.len() > 0u64 { standalone[si].asset } else { standalone[si].canon }
         out.push_str(",\"asset\":")
-        push_json_escaped(mut out, standalone[si].canon)
+        push_json_escaped(mut out, st_asset)
         out.push_byte('}')
         si += 1u64
     }
@@ -502,19 +580,14 @@ priv fn pack_sprites_multipage(
     }
 }
 
-priv fn pack_and_attach_sprites(
-    mut clot: pack.ClotBuilder,
+priv fn encode_packed_atlas_pages(
     sprites: [DecodedSprite],
-    specs: [mesh.SpriteSpec],
-    standalone: [StandaloneSprite],
-    max_atlas_dim: u32,
+    pages: [PackedPage],
+    vfs_prefix: str,
     mut warnings: Vec<str>,
-) -> (u32, u32) {
-    let pages: Vec<PackedPage> = Vec.new<PackedPage>()
-    let overflow: Vec<u64> = Vec.new<u64>()
-    pack_sprites_multipage(specs, max_atlas_dim, mut pages, mut overflow)
-
+) -> Vec<PackedAtlasPageAsset> {
     let page_count: u32 = saturating_u32(pages.len())
+    let out: Vec<PackedAtlasPageAsset> = Vec.with_capacity<PackedAtlasPageAsset>(pages.len())
     let pi: u64 = 0u64
     while pi < pages.len() {
         let aw: u32 = pages[pi].packed.width
@@ -543,8 +616,40 @@ priv fn pack_and_attach_sprites(
             ri += 1u64
         }
         let png_bytes: Vec<u8> = encode_atlas_png_rgba8(aw, ah, atlas_buf.view_of())
-        let asset_path: str = atlas_page_asset_path(pi.to_u32(), page_count)
-        clot.add_asset(asset_path, png_bytes.view_of())
+        let asset_path: str = atlas_page_asset_path_with_prefix(vfs_prefix, pi.to_u32(), page_count)
+        out.push(PackedAtlasPageAsset {
+            asset_path: move asset_path,
+            width: aw,
+            height: ah,
+            png_bytes: move png_bytes,
+        })
+        pi += 1u64
+    }
+    out
+}
+
+priv fn pack_and_attach_sprites(
+    mut clot: pack.ClotBuilder,
+    sprites: [DecodedSprite],
+    specs: [mesh.SpriteSpec],
+    standalone: [StandaloneSprite],
+    max_atlas_dim: u32,
+    vfs_prefix: str,
+    mut warnings: Vec<str>,
+) -> (u32, u32) {
+    let pages: Vec<PackedPage> = Vec.new<PackedPage>()
+    let overflow: Vec<u64> = Vec.new<u64>()
+    pack_sprites_multipage(specs, max_atlas_dim, mut pages, mut overflow)
+
+    let encoded: Vec<PackedAtlasPageAsset> = encode_packed_atlas_pages(
+        sprites,
+        pages.view_of(),
+        vfs_prefix,
+        mut warnings,
+    )
+    let pi: u64 = 0u64
+    while pi < encoded.len() {
+        clot.add_asset(encoded[pi].asset_path, encoded[pi].png_bytes.view_of())
         pi += 1u64
     }
 
@@ -570,8 +675,9 @@ priv fn pack_and_attach_sprites(
             sprites,
             pages.view_of(),
             standalone,
+            vfs_prefix,
         )
-        clot.add_asset(ATLAS_MANIFEST_PATH, manifest.view_of())
+        clot.add_asset(atlas_manifest_asset_path(vfs_prefix), manifest.view_of())
     }
 
     if pages.len() > 0u64 {
@@ -579,6 +685,213 @@ priv fn pack_and_attach_sprites(
     } else {
         (0u32, 0u32)
     }
+}
+
+priv fn sort_atlas_input_indices(inputs: [AtlasPngInput]) -> Vec<u64> {
+    let n: u64 = inputs.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = order.view_of_mut()
+        std.slice.sort_by(mut sl, |a: u64, b: u64| -> Ordering {
+            let c: Ordering = std.bytes.cmp(inputs[a].path, inputs[b].path)
+            if c is .Equal { cmp_u64_ord(a, b) } else { c }
+        })
+    }
+    order
+}
+
+priv fn sort_standalone_by_canon(items: [StandaloneSprite]) -> Vec<StandaloneSprite> {
+    let n: u64 = items.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = order.view_of_mut()
+        std.slice.sort_by(mut sl, |a: u64, b: u64| -> Ordering {
+            let c: Ordering = std.bytes.cmp(items[a].canon, items[b].canon)
+            if c is .Equal { cmp_u64_ord(a, b) } else { c }
+        })
+    }
+    let out: Vec<StandaloneSprite> = Vec.with_capacity<StandaloneSprite>(n)
+    i = 0u64
+    while i < n {
+        let idx: u64 = order[i]
+        out.push(StandaloneSprite {
+            canon: items[idx].canon.clone(),
+            asset: items[idx].asset.clone(),
+            width: items[idx].width,
+            height: items[idx].height,
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Deterministically decodes and packs `inputs` into DEFLATE-compressed RGBA8 atlas PNG pages and
+/// an `atlas_manifest.json` rooted under `vfs_prefix` (for example `"marrow/enderio/"`; an empty
+/// prefix defaults to `ATLAS_VFS_PREFIX`).
+///
+/// Inputs are sorted lexicographically by `path` (first-wins on duplicate paths) so output bytes
+/// are reproducible regardless of input order. `max_dim` is strictly capped at `ATLAS_GPU_MAX_DIM`
+/// (`2048`). Sprites up to `ATLAS_MAX_SPRITE_DIM` (`256x256`) are packed unmodified into
+/// `atlas_main.png` (or `atlas_0.png`, `atlas_1.png`, ... when multiple pages are needed); larger
+/// textures (including tall animated vertical strips) and any sprites that exceed `max_dim` are
+/// recorded in `standalone[]` pointing at their already-staged raw PNG in `SECT_ASSET_VFS`.
+/// Malformed PNGs are skipped with a non-fatal warning. When no valid sprites or standalone
+/// entries remain, no pages or manifest are emitted.
+pub fn pack_scoped_atlas(vfs_prefix: str, inputs: [AtlasPngInput], max_dim: u32) -> ScopedAtlasOutput {
+    if inputs.len() == 0u64 {
+        return empty_scoped_atlas_output(Vec.new<str>(), 0u32)
+    }
+    let eff_max_dim: u32 = if max_dim > ATLAS_GPU_MAX_DIM { ATLAS_GPU_MAX_DIM } else { max_dim }
+    let order: Vec<u64> = sort_atlas_input_indices(inputs)
+    let sprites: Vec<DecodedSprite> = Vec.with_capacity<DecodedSprite>(inputs.len())
+    let specs: Vec<mesh.SpriteSpec> = Vec.with_capacity<mesh.SpriteSpec>(inputs.len())
+    let standalone: Vec<StandaloneSprite> = Vec.new<StandaloneSprite>()
+    let warnings: Vec<str> = Vec.new<str>()
+    let failed_pngs: u32 = 0u32
+    let has_prev: bool = false
+    let prev_idx: u64 = 0u64
+
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let idx: u64 = order[oi]
+        let p: str = inputs[idx].path
+        if p.len() == 0u64 {
+            failed_pngs = saturating_u32(failed_pngs.to_u64() + 1u64)
+            warnings.push("skipped PNG: <empty path>")
+            oi += 1u64
+            continue
+        }
+        if has_prev && std.bytes.eq(inputs[prev_idx].path, p) {
+            oi += 1u64
+            continue
+        }
+        has_prev = true
+        prev_idx = idx
+        let raw_png: [u8] = inputs[idx].png_bytes.view_of()
+        match try_decode_png(raw_png) {
+            .Some(img) => {
+                if img.width == 0u32 || img.height == 0u32 {
+                    failed_pngs = saturating_u32(failed_pngs.to_u64() + 1u64)
+                    let safe_p: str = sanitize_path_for_warning(p)
+                    warnings.push("skipped PNG: ${safe_p} (zero dimension)")
+                } else if img.width > ATLAS_MAX_SPRITE_DIM || img.height > ATLAS_MAX_SPRITE_DIM {
+                    standalone.push(StandaloneSprite {
+                        canon: p.clone(),
+                        asset: inputs[idx].asset_path.clone(),
+                        width: img.width,
+                        height: img.height,
+                    })
+                } else {
+                    let sid: u32 = saturating_u32(sprites.len())
+                    specs.push(mesh.SpriteSpec {
+                        id: sid,
+                        w: img.width,
+                        h: img.height,
+                    })
+                    sprites.push(DecodedSprite {
+                        canon: p.clone(),
+                        asset: inputs[idx].asset_path.clone(),
+                        width: img.width,
+                        height: img.height,
+                        pixels: move img.pixels,
+                    })
+                }
+            },
+            .None => {
+                failed_pngs = saturating_u32(failed_pngs.to_u64() + 1u64)
+                let safe_p: str = sanitize_path_for_warning(p)
+                let reason: str = image.decode_png_reason(raw_png)
+                warnings.push("skipped PNG: ${safe_p} (${reason})")
+            },
+        }
+        oi += 1u64
+    }
+
+    if sprites.len() == 0u64 && standalone.len() == 0u64 {
+        return empty_scoped_atlas_output(move warnings, failed_pngs)
+    }
+
+    let pages: Vec<PackedPage> = Vec.new<PackedPage>()
+    let overflow: Vec<u64> = Vec.new<u64>()
+    pack_sprites_multipage(specs.view_of(), eff_max_dim, mut pages, mut overflow)
+
+    if overflow.len() > 0u64 {
+        let ov_n: u64 = overflow.len()
+        warnings.push("atlas packing overflow: recorded ${ov_n} sprite(s) as standalone")
+        let vi: u64 = 0u64
+        while vi < ov_n {
+            let sid: u64 = overflow[vi]
+            if sid < sprites.len() {
+                standalone.push(StandaloneSprite {
+                    canon: sprites[sid].canon.clone(),
+                    asset: sprites[sid].asset.clone(),
+                    width: sprites[sid].width,
+                    height: sprites[sid].height,
+                })
+            }
+            vi += 1u64
+        }
+        if standalone.len() > 1u64 {
+            standalone = sort_standalone_by_canon(standalone.view_of())
+        }
+    }
+
+    let packed_sprites: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < pages.len() {
+        packed_sprites += pages[pi].packed.rects.len()
+        pi += 1u64
+    }
+
+    let encoded: Vec<PackedAtlasPageAsset> = encode_packed_atlas_pages(
+        sprites.view_of(),
+        pages.view_of(),
+        vfs_prefix,
+        mut warnings,
+    )
+    if pages.len() == 0u64 && standalone.len() == 0u64 {
+        return empty_scoped_atlas_output(move warnings, failed_pngs)
+    }
+    let manifest_json: Vec<u8> = build_atlas_manifest_json(
+        sprites.view_of(),
+        pages.view_of(),
+        standalone.view_of(),
+        vfs_prefix,
+    )
+    let manifest_path: str = atlas_manifest_asset_path(vfs_prefix)
+    ScopedAtlasOutput {
+        pages: move encoded,
+        manifest_path: move manifest_path,
+        manifest_json: move manifest_json,
+        sprite_count: saturating_u32(packed_sprites),
+        standalone_count: saturating_u32(standalone.len()),
+        failed_pngs: failed_pngs,
+        warnings: move warnings,
+    }
+}
+
+/// Packs a single mod namespace's block texture PNGs under `"marrow/<ns>/"` using
+/// `pack_scoped_atlas`, capping `max_dim` at `ATLAS_GPU_MAX_DIM` (`2048`). Returns an empty
+/// `ScopedAtlasOutput` with a warning when `ns` fails `is_valid_atlas_namespace`.
+pub fn pack_namespace_block_atlas(ns: str, inputs: [AtlasPngInput], max_dim: u32) -> ScopedAtlasOutput {
+    if !is_valid_atlas_namespace(ns) {
+        let warnings: Vec<str> = Vec.new<str>()
+        let safe_ns: str = sanitize_path_for_warning(ns)
+        warnings.push("skipped block atlas for invalid namespace: ${safe_ns}")
+        return empty_scoped_atlas_output(move warnings, 0u32)
+    }
+    let prefix: str = atlas_namespace_vfs_prefix(ns)
+    pack_scoped_atlas(prefix, inputs, max_dim)
 }
 
 priv fn split_item_model_canon(canon: [u8]) -> Option<(u64, u64, u64)> {
@@ -1414,6 +1727,7 @@ priv fn process_texture_png_entry(
                 }
                 standalone.push(StandaloneSprite {
                     canon: move canon,
+                    asset: "",
                     width: img.width,
                     height: img.height,
                 })
@@ -1431,6 +1745,7 @@ priv fn process_texture_png_entry(
                 })
                 sprites.push(DecodedSprite {
                     canon: move canon,
+                    asset: "",
                     width: img.width,
                     height: img.height,
                     pixels: move img.pixels,
@@ -1805,6 +2120,7 @@ priv fn compile_planned_body_inner(
         specs.view_of(),
         standalone.view_of(),
         max_atlas_dim,
+        ATLAS_VFS_PREFIX,
         mut report.warnings,
     )
     report.atlas_w = atlas_dims.0
@@ -2670,6 +2986,7 @@ pub fn import_multi_jars_with_policy_and_loaded_mods(
         specs.view_of(),
         standalone.view_of(),
         max_atlas_dim,
+        ATLAS_VFS_PREFIX,
         mut report.warnings,
     )
     report.atlas_w = atlas_dims.0

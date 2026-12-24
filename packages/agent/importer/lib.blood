@@ -56,6 +56,9 @@ pub fn ImportCompileOptions.compiled(seed_conventional_tags: bool) -> ImportComp
 /// Logical texture name for a single-page packed sprite atlas (`atlas/0`, `atlas/1`, ... when multi-page).
 pub const ATLAS_TEX_NAME: str = "atlas/main"
 
+/// Default `SECT_ASSET_VFS` directory prefix for unscoped packed sprite atlases.
+pub const ATLAS_VFS_PREFIX: str = "marrow/"
+
 /// Asset path registered in `.clot` `SECT_ASSET_VFS` for the DEFLATE-compressed single-page atlas PNG.
 pub const ATLAS_PNG_PATH: str = "marrow/atlas_main.png"
 
@@ -66,14 +69,63 @@ pub const ATLAS_MANIFEST_PATH: str = "marrow/atlas_manifest.json"
 pub const LICENSE_ASSET_PATH: str = "THIRD_PARTY_LICENSES.md"
 
 /// Maximum sprite width or height (pixels) eligible for packing into the main sprite atlas.
-/// Larger textures (such as standalone GUI sheets) are kept out of the atlas and stored as PNGs in `SECT_ASSET_VFS`.
+/// Larger textures (such as standalone GUI sheets or tall animated strips) are kept out of the atlas
+/// and referenced as standalone PNGs in `SECT_ASSET_VFS`.
 pub const ATLAS_MAX_SPRITE_DIM: u32 = 256u32
+
+/// Maximum page width or height (pixels) for GPU-uploadable scoped atlases, matching
+/// `marrow.GPU_TEX_MAX_DIM` (`2048`).
+pub const ATLAS_GPU_MAX_DIM: u32 = 2048u32
 
 /// Default pixel padding between extruded sprites in the packed RGBA8 atlas.
 pub const ATLAS_PADDING: u32 = 1u32
 
 /// Default edge-texel extrusion radius (pixels) around each sprite in the packed atlas.
 pub const ATLAS_EXTRUDE: u32 = 1u32
+
+priv fn push_normalized_atlas_prefix(mut out: std.bytes.Bytes, vfs_prefix: str) {
+    if vfs_prefix.len() == 0u64 {
+        out.push_str(ATLAS_VFS_PREFIX)
+        return
+    }
+    out.push_str(vfs_prefix)
+    if vfs_prefix.byte(vfs_prefix.len() - 1u64) != '/' {
+        out.push_byte('/')
+    }
+}
+
+/// Returns `true` when `ns` is a valid, safe Minecraft resource namespace (`[a-z0-9._-]+`,
+/// excluding `"."` and `".."`), suitable for use under `marrow/<ns>/`.
+pub fn is_valid_atlas_namespace(ns: str) -> bool {
+    let raw: [u8] = ns
+    let n: u64 = raw.len()
+    if n == 0u64 || ns == "." || ns == ".." {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+            || c == '.'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the canonical per-namespace `SECT_ASSET_VFS` atlas prefix `"marrow/<ns>/"`.
+pub fn atlas_namespace_vfs_prefix(ns: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ATLAS_VFS_PREFIX.len() + ns.len() + 1u64)
+    out.push_str(ATLAS_VFS_PREFIX)
+    out.push_str(ns)
+    out.push_byte('/')
+    bytes_to_str_lossy(out)
+}
 
 /// Returns the logical texture name for atlas page `page_idx` out of `page_count` pages.
 /// Single-page atlases use `ATLAS_TEX_NAME` (`"atlas/main"`); multi-page atlases use `"atlas/<idx>"`.
@@ -87,16 +139,43 @@ pub fn atlas_page_name(page_idx: u32, page_count: u32) -> str {
     bytes_to_str_lossy(out)
 }
 
+/// Returns the `SECT_ASSET_VFS` PNG asset path under `vfs_prefix` for atlas page `page_idx` out of
+/// `page_count` pages. An empty `vfs_prefix` defaults to `ATLAS_VFS_PREFIX` (`"marrow/"`), and a
+/// missing trailing `'/'` is appended. Single-page atlases use `"<prefix>atlas_main.png"`;
+/// multi-page atlases use `"<prefix>atlas_<idx>.png"`.
+pub fn atlas_page_asset_path_with_prefix(vfs_prefix: str, page_idx: u32, page_count: u32) -> str {
+    let is_single: bool = page_count <= 1u32 && page_idx == 0u32
+    if is_single && (vfs_prefix.len() == 0u64 || vfs_prefix == ATLAS_VFS_PREFIX) {
+        return ATLAS_PNG_PATH
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vfs_prefix.len() + 24u64)
+    push_normalized_atlas_prefix(mut out, vfs_prefix)
+    if is_single {
+        out.push_str("atlas_main.png")
+    } else {
+        out.push_str("atlas_")
+        push_u64_dec(mut out, page_idx.to_u64())
+        out.push_str(".png")
+    }
+    bytes_to_str_lossy(out)
+}
+
 /// Returns the `SECT_ASSET_VFS` PNG asset path for atlas page `page_idx` out of `page_count` pages.
 /// Single-page atlases use `ATLAS_PNG_PATH` (`"marrow/atlas_main.png"`); multi-page atlases use `"marrow/atlas_<idx>.png"`.
 pub fn atlas_page_asset_path(page_idx: u32, page_count: u32) -> str {
-    if page_count <= 1u32 && page_idx == 0u32 {
-        return ATLAS_PNG_PATH
+    atlas_page_asset_path_with_prefix(ATLAS_VFS_PREFIX, page_idx, page_count)
+}
+
+/// Returns the `SECT_ASSET_VFS` manifest JSON asset path under `vfs_prefix`
+/// (`"<prefix>atlas_manifest.json"`). An empty `vfs_prefix` defaults to `ATLAS_VFS_PREFIX`
+/// (`"marrow/"`), and a missing trailing `'/'` is appended.
+pub fn atlas_manifest_asset_path(vfs_prefix: str) -> str {
+    if vfs_prefix.len() == 0u64 || vfs_prefix == ATLAS_VFS_PREFIX {
+        return ATLAS_MANIFEST_PATH
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
-    out.push_str("marrow/atlas_")
-    push_u64_dec(mut out, page_idx.to_u64())
-    out.push_str(".png")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vfs_prefix.len() + 24u64)
+    push_normalized_atlas_prefix(mut out, vfs_prefix)
+    out.push_str("atlas_manifest.json")
     bytes_to_str_lossy(out)
 }
 

@@ -1985,3 +1985,277 @@ test "the pin for the target version is stamped in the mod version and the embed
     let jei_26: ImportOutput = compile_archive_to_clot_for_mc(.Jei, "26.1.2", zj.view_of(), 64u32, 16u32, 65536u64)?
     assert std.bytes.eq(jei_def.clot_bytes.view_of(), jei_26.clot_bytes.view_of())
 }
+
+test "scoped_atlas_prefix_determinism_standalone_and_non_pot" {
+    // Prefix helpers keep unscoped defaults and normalize trailing slashes.
+    assert atlas_page_asset_path(0u32, 1u32) == "marrow/atlas_main.png"
+    assert atlas_page_asset_path(0u32, 2u32) == "marrow/atlas_0.png"
+    assert atlas_page_asset_path(1u32, 2u32) == "marrow/atlas_1.png"
+    assert atlas_page_asset_path_with_prefix("", 0u32, 1u32) == "marrow/atlas_main.png"
+    assert atlas_page_asset_path_with_prefix("marrow/demo/", 0u32, 1u32) == "marrow/demo/atlas_main.png"
+    assert atlas_page_asset_path_with_prefix("marrow/demo", 0u32, 2u32) == "marrow/demo/atlas_0.png"
+    assert atlas_page_asset_path_with_prefix("marrow/demo", 1u32, 2u32) == "marrow/demo/atlas_1.png"
+    assert atlas_manifest_asset_path("") == "marrow/atlas_manifest.json"
+    assert atlas_manifest_asset_path("marrow/") == "marrow/atlas_manifest.json"
+    assert atlas_manifest_asset_path("marrow/demo/") == "marrow/demo/atlas_manifest.json"
+    assert atlas_manifest_asset_path("marrow/demo") == "marrow/demo/atlas_manifest.json"
+    assert atlas_namespace_vfs_prefix("demo") == "marrow/demo/"
+
+    // Namespace validator matches Minecraft Identifier rules and rejects traversal.
+    assert is_valid_atlas_namespace("demo")
+    assert is_valid_atlas_namespace("mekanism_gen-1.0")
+    assert !is_valid_atlas_namespace("")
+    assert !is_valid_atlas_namespace(".")
+    assert !is_valid_atlas_namespace("..")
+    assert !is_valid_atlas_namespace("Demo")
+    assert !is_valid_atlas_namespace("a/b")
+    assert !is_valid_atlas_namespace("a:b")
+    assert !is_valid_atlas_namespace("a\\b")
+    assert !is_valid_atlas_namespace("a b")
+
+    // Empty input emits nothing.
+    let empty_in: Vec<AtlasPngInput> = Vec.new<AtlasPngInput>()
+    let empty_out: ScopedAtlasOutput = pack_namespace_block_atlas("demo", empty_in.view_of(), ATLAS_GPU_MAX_DIM)
+    assert empty_out.pages.len() == 0u64
+    assert empty_out.manifest_path == ""
+    assert empty_out.manifest_json.len() == 0u64
+    assert empty_out.sprite_count == 0u32
+    assert empty_out.standalone_count == 0u32
+    assert empty_out.failed_pngs == 0u32
+    assert empty_out.warnings.len() == 0u64
+
+    // Invalid namespace emits nothing and reports a warning.
+    let p16: Vec<u8> = make_compressed_solid_png(16u32, 16u32, 220u8, 20u8, 30u8, 255u8)
+    let bad_ns_in: Vec<AtlasPngInput> = [
+        AtlasPngInput.new("assets/Bad/textures/block/a.png", clone_bytes_vec(p16.view_of())),
+    ]
+    let bad_ns_out: ScopedAtlasOutput = pack_namespace_block_atlas("../Bad", bad_ns_in.view_of(), ATLAS_GPU_MAX_DIM)
+    assert bad_ns_out.pages.len() == 0u64
+    assert bad_ns_out.manifest_json.len() == 0u64
+    assert bad_ns_out.warnings.len() == 1u64
+
+    // Corrupt-only input emits nothing and records failed_pngs + warning.
+    let corrupt_in: Vec<AtlasPngInput> = [
+        AtlasPngInput.new("assets/demo/textures/block/bad.png", std.bytes.of_str("not-a-png")),
+        AtlasPngInput.new("", clone_bytes_vec(p16.view_of())),
+    ]
+    let corrupt_out: ScopedAtlasOutput = pack_namespace_block_atlas("demo", corrupt_in.view_of(), ATLAS_GPU_MAX_DIM)
+    assert corrupt_out.pages.len() == 0u64
+    assert corrupt_out.manifest_path == ""
+    assert corrupt_out.manifest_json.len() == 0u64
+    assert corrupt_out.failed_pngs == 2u32
+    assert corrupt_out.warnings.len() == 2u64
+    assert corrupt_out.warnings[0u64].contains("skipped PNG:")
+
+    // Mixed batch: 16x16, non-POT 24x24, 64x64, two >256 animated strips, and 1 corrupt PNG.
+    let p24: Vec<u8> = make_compressed_solid_png(24u32, 24u32, 12u8, 200u8, 90u8, 255u8)
+    let p64: Vec<u8> = make_compressed_solid_png(64u32, 64u32, 40u8, 80u8, 230u8, 255u8)
+    let strip_rs: Vec<u8> = make_compressed_solid_png(16u32, 384u32, 255u8, 128u8, 0u8, 255u8)
+    let strip_eio: Vec<u8> = make_compressed_solid_png(64u32, 320u32, 10u8, 240u8, 180u8, 255u8)
+
+    let fwd: Vec<AtlasPngInput> = [
+        AtlasPngInput.new("assets/demo/textures/block/a.png", clone_bytes_vec(p16.view_of())),
+        AtlasPngInput.new("assets/demo/textures/block/item_conduit_in.png", clone_bytes_vec(p24.view_of())),
+        AtlasPngInput.new("assets/demo/textures/block/conduit/energy.png", clone_bytes_vec(p64.view_of())),
+        AtlasPngInput.new("assets/demo/textures/block/destructor/active.png", clone_bytes_vec(strip_rs.view_of())),
+        AtlasPngInput.with_asset_path(
+            "assets/demo/textures/block/conduit/item.png",
+            "demo:textures/block/conduit/item.png",
+            clone_bytes_vec(strip_eio.view_of()),
+        ),
+        AtlasPngInput.new("assets/demo/textures/block/broken.png", std.bytes.of_str("corrupt")),
+    ]
+    let rev: Vec<AtlasPngInput> = [
+        AtlasPngInput.new("assets/demo/textures/block/broken.png", std.bytes.of_str("corrupt")),
+        AtlasPngInput.with_asset_path(
+            "assets/demo/textures/block/conduit/item.png",
+            "demo:textures/block/conduit/item.png",
+            clone_bytes_vec(strip_eio.view_of()),
+        ),
+        AtlasPngInput.new("assets/demo/textures/block/destructor/active.png", clone_bytes_vec(strip_rs.view_of())),
+        AtlasPngInput.new("assets/demo/textures/block/conduit/energy.png", clone_bytes_vec(p64.view_of())),
+        AtlasPngInput.new("assets/demo/textures/block/item_conduit_in.png", clone_bytes_vec(p24.view_of())),
+        AtlasPngInput.new("assets/demo/textures/block/a.png", clone_bytes_vec(p16.view_of())),
+    ]
+
+    let out_fwd: ScopedAtlasOutput = pack_namespace_block_atlas("demo", fwd.view_of(), ATLAS_GPU_MAX_DIM)
+    let out_rev: ScopedAtlasOutput = pack_namespace_block_atlas("demo", rev.view_of(), ATLAS_GPU_MAX_DIM)
+    assert out_fwd.pages.len() == 1u64
+    assert out_fwd.pages[0u64].asset_path == "marrow/demo/atlas_main.png"
+    assert out_fwd.manifest_path == "marrow/demo/atlas_manifest.json"
+    assert out_fwd.sprite_count == 3u32
+    assert out_fwd.standalone_count == 2u32
+    assert out_fwd.failed_pngs == 1u32
+    assert out_fwd.warnings.len() == 1u64
+    assert out_fwd.warnings[0u64].contains("assets/demo/textures/block/broken.png")
+
+    // Reproducible byte-for-byte regardless of input order.
+    assert out_rev.pages.len() == 1u64
+    assert std.bytes.eq(out_fwd.manifest_json.view_of(), out_rev.manifest_json.view_of())
+    assert std.bytes.eq(out_fwd.pages[0u64].png_bytes.view_of(), out_rev.pages[0u64].png_bytes.view_of())
+
+    // Decode packed page and validate JSON schema, UVs, and 24x24 non-POT pixel placement.
+    let .Some(page_img) = try_decode_png(out_fwd.pages[0u64].png_bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert page_img.width == out_fwd.pages[0u64].width
+    assert page_img.height == out_fwd.pages[0u64].height
+    let root: std.json.Cursor = std.json.Cursor.new(out_fwd.manifest_json.view_of())
+    assert root.field("asset")?.as_str()? == "marrow/demo/atlas_main.png"
+    assert root.field("width")?.as_u64()? == page_img.width.to_u64()
+    assert root.field("height")?.as_u64()? == page_img.height.to_u64()
+
+    let sp_it: std.json.Cursor = root.field("sprites")?
+    let saw_24: bool = false
+    let sp_seen: u64 = 0u64
+    loop {
+        let .Some(el) = sp_it.next_elem()? else { break }
+        let sp_path: str = el.field("path")?.as_str()?
+        let sx: u64 = el.field("x")?.as_u64()?
+        let sy: u64 = el.field("y")?.as_u64()?
+        let sw: u64 = el.field("w")?.as_u64()?
+        let sh: u64 = el.field("h")?.as_u64()?
+        let u0: f64 = el.field("u0")?.as_f64()?
+        let v0: f64 = el.field("v0")?.as_f64()?
+        let u1: f64 = el.field("u1")?.as_f64()?
+        let v1: f64 = el.field("v1")?.as_f64()?
+        assert u0 >= 0.0f64 && u1 <= 1.0f64 && u0 < u1
+        assert v0 >= 0.0f64 && v1 <= 1.0f64 && v0 < v1
+        assert sx + sw <= page_img.width.to_u64()
+        assert sy + sh <= page_img.height.to_u64()
+        if sp_path == "assets/demo/textures/block/item_conduit_in.png" {
+            assert sw == 24u64 && sh == 24u64
+            let off: u64 = ((sy + 23u64) * page_img.width.to_u64() + (sx + 23u64)) * 4u64
+            assert page_img.pixels[off] == 12u8
+            assert page_img.pixels[off + 1u64] == 200u8
+            assert page_img.pixels[off + 2u64] == 90u8
+            assert page_img.pixels[off + 3u64] == 255u8
+            saw_24 = true
+        }
+        sp_seen += 1u64
+    }
+    assert sp_seen == 3u64 && saw_24
+
+    let st_it: std.json.Cursor = root.field("standalone")?
+    let .Some(st0) = st_it.next_elem()? else { assert false; return }
+    assert st0.field("path")?.as_str()? == "assets/demo/textures/block/conduit/item.png"
+    assert st0.field("asset")?.as_str()? == "demo:textures/block/conduit/item.png"
+    assert st0.field("width")?.as_u64()? == 64u64
+    assert st0.field("height")?.as_u64()? == 320u64
+    let .Some(st1) = st_it.next_elem()? else { assert false; return }
+    assert st1.field("path")?.as_str()? == "assets/demo/textures/block/destructor/active.png"
+    assert st1.field("asset")?.as_str()? == "assets/demo/textures/block/destructor/active.png"
+    assert st1.field("width")?.as_u64()? == 16u64
+    assert st1.field("height")?.as_u64()? == 384u64
+    assert st_it.next_elem()? is .None
+
+    // Duplicate paths are first-wins.
+    let p16_alt: Vec<u8> = make_compressed_solid_png(16u32, 16u32, 1u8, 2u8, 3u8, 255u8)
+    let dup_in: Vec<AtlasPngInput> = [
+        AtlasPngInput.new("assets/demo/textures/block/same.png", clone_bytes_vec(p16.view_of())),
+        AtlasPngInput.new("assets/demo/textures/block/same.png", clone_bytes_vec(p16_alt.view_of())),
+    ]
+    let dup_out: ScopedAtlasOutput = pack_namespace_block_atlas("demo", dup_in.view_of(), ATLAS_GPU_MAX_DIM)
+    assert dup_out.sprite_count == 1u32 && dup_out.pages.len() == 1u64
+    let .Some(dup_img) = try_decode_png(dup_out.pages[0u64].png_bytes.view_of()) else { assert false; return }
+    let dup_root: std.json.Cursor = std.json.Cursor.new(dup_out.manifest_json.view_of())
+    let dup_sp_it: std.json.Cursor = dup_root.field("sprites")?
+    let .Some(dup_sp) = dup_sp_it.next_elem()? else { assert false; return }
+    let dx: u64 = dup_sp.field("x")?.as_u64()?
+    let dy: u64 = dup_sp.field("y")?.as_u64()?
+    let doff: u64 = (dy * dup_img.width.to_u64() + dx) * 4u64
+    assert dup_img.pixels[doff] == 220u8 && dup_img.pixels[doff + 1u64] == 20u8
+
+    // Standalone-only input emits a manifest with zero PNG pages.
+    let st_only_in: Vec<AtlasPngInput> = [
+        AtlasPngInput.new("assets/demo/textures/block/tall.png", clone_bytes_vec(strip_rs.view_of())),
+    ]
+    let st_only_out: ScopedAtlasOutput = pack_namespace_block_atlas("demo", st_only_in.view_of(), ATLAS_GPU_MAX_DIM)
+    assert st_only_out.pages.len() == 0u64
+    assert st_only_out.sprite_count == 0u32
+    assert st_only_out.standalone_count == 1u32
+    assert st_only_out.manifest_path == "marrow/demo/atlas_manifest.json"
+    let st_only_root: std.json.Cursor = std.json.Cursor.new(st_only_out.manifest_json.view_of())
+    assert st_only_root.field("asset")?.as_str()? == ""
+}
+
+test "scoped_atlas_gpu_dim_cap_multipage_and_non_collision" {
+    // 1. Multi-page naming + overflow promotion to standalone when max_dim is tight.
+    let p24_a: Vec<u8> = make_compressed_solid_png(24u32, 24u32, 100u8, 0u8, 0u8, 255u8)
+    let p24_b: Vec<u8> = make_compressed_solid_png(24u32, 24u32, 0u8, 100u8, 0u8, 255u8)
+    let p40: Vec<u8> = make_compressed_solid_png(40u32, 40u32, 0u8, 0u8, 100u8, 255u8)
+    let tight_in: Vec<AtlasPngInput> = [
+        AtlasPngInput.new("assets/demo/textures/block/a.png", clone_bytes_vec(p24_a.view_of())),
+        AtlasPngInput.new("assets/demo/textures/block/b.png", clone_bytes_vec(p24_b.view_of())),
+        AtlasPngInput.new("assets/demo/textures/block/z_big.png", clone_bytes_vec(p40.view_of())),
+    ]
+    let tight_out: ScopedAtlasOutput = pack_namespace_block_atlas("demo", tight_in.view_of(), 32u32)
+    assert tight_out.pages.len() == 2u64
+    assert tight_out.pages[0u64].asset_path == "marrow/demo/atlas_0.png"
+    assert tight_out.pages[1u64].asset_path == "marrow/demo/atlas_1.png"
+    assert tight_out.sprite_count == 2u32
+    assert tight_out.standalone_count == 1u32
+    assert tight_out.warnings.len() == 1u64
+    assert contains_bytes(tight_out.manifest_json.view_of(), "\"asset\":\"marrow/demo/atlas_0.png\"")
+    assert contains_bytes(tight_out.manifest_json.view_of(), "\"asset\":\"marrow/demo/atlas_1.png\"")
+    assert contains_bytes(tight_out.manifest_json.view_of(), "assets/demo/textures/block/z_big.png")
+
+    // 2. Passing max_dim > ATLAS_GPU_MAX_DIM (4096 / u32::MAX) clamps strictly to 2048:
+    //    65 sprites of 256x256 exceed 2048x2048 (64 tiles max) so they must split across >= 2 pages.
+    let tile256: Vec<u8> = make_compressed_solid_png(256u32, 256u32, 77u8, 88u8, 99u8, 255u8)
+    let big_in: Vec<AtlasPngInput> = Vec.with_capacity<AtlasPngInput>(65u64)
+    let i: u64 = 0u64
+    while i < 65u64 {
+        big_in.push(AtlasPngInput.new("assets/big/textures/block/t_${i}.png", clone_bytes_vec(tile256.view_of())))
+        i += 1u64
+    }
+    let big_out: ScopedAtlasOutput = pack_scoped_atlas("marrow/big/", big_in.view_of(), 4096u32)
+    assert big_out.pages.len() >= 2u64
+    assert big_out.sprite_count == 65u32
+    assert big_out.standalone_count == 0u32
+    let pi: u64 = 0u64
+    while pi < big_out.pages.len() {
+        assert big_out.pages[pi].width <= ATLAS_GPU_MAX_DIM
+        assert big_out.pages[pi].height <= ATLAS_GPU_MAX_DIM
+        pi += 1u64
+    }
+    assert big_out.pages[0u64].asset_path == "marrow/big/atlas_0.png"
+    assert big_out.pages[1u64].asset_path == "marrow/big/atlas_1.png"
+
+    let umax_in: Vec<AtlasPngInput> = [
+        AtlasPngInput.new("assets/cap/textures/block/a.png", clone_bytes_vec(p24_a.view_of())),
+    ]
+    let umax_out: ScopedAtlasOutput = pack_namespace_block_atlas("cap", umax_in.view_of(), std.u32.MAX)
+    assert umax_out.pages.len() == 1u64
+    assert umax_out.pages[0u64].width <= ATLAS_GPU_MAX_DIM
+    assert umax_out.pages[0u64].height <= ATLAS_GPU_MAX_DIM
+
+    // 3. Multi-namespace non-collision inside a single .clot alongside unscoped marrow/atlas_manifest.json.
+    let alpha_in: Vec<AtlasPngInput> = [
+        AtlasPngInput.new("assets/alpha/textures/block/core.png", clone_bytes_vec(p24_a.view_of())),
+    ]
+    let beta_in: Vec<AtlasPngInput> = [
+        AtlasPngInput.new("assets/beta/textures/block/core.png", clone_bytes_vec(p24_b.view_of())),
+    ]
+    let alpha_out: ScopedAtlasOutput = pack_namespace_block_atlas("alpha", alpha_in.view_of(), ATLAS_GPU_MAX_DIM)
+    let beta_out: ScopedAtlasOutput = pack_namespace_block_atlas("beta", beta_in.view_of(), ATLAS_GPU_MAX_DIM)
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _ = cb.add_mod("alpha", "1.0.0", 2u8, 0u64, 0u64)
+    cb.add_asset(ATLAS_MANIFEST_PATH, "{\"shared\":true}")
+    cb.add_asset(alpha_out.pages[0u64].asset_path, alpha_out.pages[0u64].png_bytes.view_of())
+    cb.add_asset(alpha_out.manifest_path, alpha_out.manifest_json.view_of())
+    cb.add_asset(beta_out.pages[0u64].asset_path, beta_out.pages[0u64].png_bytes.view_of())
+    cb.add_asset(beta_out.manifest_path, beta_out.manifest_json.view_of())
+    let clot_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb)
+    let raw: [u8] = clot_bytes.view_of()
+    assert pack.lookup_asset(raw, ATLAS_MANIFEST_PATH) is .Some(sh) && std.bytes.eq(sh, "{\"shared\":true}")
+    assert load_atlas_page_rgba8(raw, "marrow/alpha/atlas_main.png").is_some()
+    assert load_atlas_page_rgba8(raw, "marrow/beta/atlas_main.png").is_some()
+    assert pack.lookup_asset(raw, "marrow/alpha/atlas_manifest.json") is .Some(am)
+        && contains_bytes(am, "assets/alpha/textures/block/core.png")
+        && !contains_bytes(am, "assets/beta/")
+    assert pack.lookup_asset(raw, "marrow/beta/atlas_manifest.json") is .Some(bm)
+        && contains_bytes(bm, "assets/beta/textures/block/core.png")
+        && !contains_bytes(bm, "assets/alpha/")
+}

@@ -2409,6 +2409,11 @@ priv struct FuseClientAssetKey {
     pub id: str
 }
 
+priv struct FuseBlockPngBucket {
+    pub ns: str
+    pub inputs: Vec<importer.AtlasPngInput>
+}
+
 priv struct FuseAssetStage {
     /// Total unique asset entries written to `SECT_ASSET_VFS`.
     pub asset_count: u64
@@ -2502,6 +2507,15 @@ priv struct FuseAssetStage {
     pub seen_tag_checks: Map<u64, bool>
     /// Accumulated byte totals per `assets/<ns>/<cat>` and `data/<ns>/<cat>` folder.
     pub folder_bytes: Map<str, u64>
+    /// Staged non-`minecraft` block texture PNGs grouped by namespace for scoped atlas packing.
+    pub block_png_buckets: Vec<FuseBlockPngBucket>
+    /// Lookup from namespace string to index in `block_png_buckets`.
+    pub block_png_ns_idx: Map<str, u64>
+    /// Deduplication set of `xxh64("assets/<ns>/textures/block/...", 0)` (first-wins across
+    /// `assets/<ns>/...` and legacy `<ns>:...` keys).
+    pub seen_block_pngs: Map<u64, bool>
+    /// Non-fatal warnings emitted while packing per-namespace block texture atlases.
+    pub atlas_warnings: Vec<str>
 }
 
 priv struct FuseStageFinal {
@@ -2575,6 +2589,10 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         staged_tag_checks: Vec.new<StagedTagCheck>()
         seen_tag_checks: Map.new<u64, bool>()
         folder_bytes: Map.new<str, u64>()
+        block_png_buckets: Vec.new<FuseBlockPngBucket>()
+        block_png_ns_idx: Map.new<str, u64>()
+        seen_block_pngs: Map.new<u64, bool>()
+        atlas_warnings: Vec.new<str>()
     }
 }
 
@@ -2838,6 +2856,170 @@ priv fn fuse_stage_flush_deferred_synth(mut st: FuseAssetStage, mut cb: pack.Clo
     }
 }
 
+priv fn fuse_is_safe_block_png_rel(rel: [u8]) -> bool {
+    let n: u64 = rel.len()
+    // Require "textures/block/" (15 B), non-empty stem, and ".png" (4 B).
+    if n <= 19u64 {
+        return false
+    }
+    if !std.bytes.eq(rel[0u64..15u64], "textures/block/") || !std.bytes.eq(rel[n - 4u64..n], ".png") {
+        return false
+    }
+    if rel[n - 5u64] == '/' {
+        return false
+    }
+    let seg_start: u64 = 15u64
+    let i: u64 = 15u64
+    while i <= n {
+        if i == n || rel[i] == '/' {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 0u64 {
+                return false
+            }
+            if seg_len == 1u64 && rel[seg_start] == '.' {
+                return false
+            }
+            if seg_len == 2u64 && rel[seg_start] == '.' && rel[seg_start + 1u64] == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        } else {
+            let c: u8 = rel[i]
+            if c < 0x20u8 || c == 0x7Fu8 || c == '\\' || c == ':' {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fuse_stage_track_block_png(mut st: FuseAssetStage, ns_path: str, data: [u8]) {
+    let raw: [u8] = ns_path
+    let .Some((ns_s, ns_e, rel_s)) = fuse_split_client_ns_rel(raw) else {
+        return
+    }
+    let rel: [u8] = raw[rel_s..raw.len()]
+    if !fuse_is_safe_block_png_rel(rel) {
+        return
+    }
+    let ns: str = slice_to_str_lossy(raw[ns_s..ns_e])
+    if ns == "minecraft" || !importer.is_valid_atlas_namespace(ns) {
+        return
+    }
+    let canon: str = if ns_s == 7u64 {
+        ns_path.clone()
+    } else {
+        let rel_s_str: str = slice_to_str_lossy(rel)
+        "assets/${ns}/${rel_s_str}"
+    }
+    let ch: u64 = std.hash.xxh64(canon, 0u64)
+    if st.seen_block_pngs.contains(ch) {
+        return
+    }
+    st.seen_block_pngs.insert(ch, true)
+    let mf_path: str = importer.atlas_manifest_asset_path(importer.atlas_namespace_vfs_prefix(ns))
+    if st.seen_assets.contains(std.hash.xxh64(mf_path, 0u64)) {
+        return
+    }
+    let inp: importer.AtlasPngInput = if ns_s == 7u64 {
+        importer.AtlasPngInput.new(move canon, fuse_clone_slice(data))
+    } else {
+        importer.AtlasPngInput.with_asset_path(move canon, ns_path.clone(), fuse_clone_slice(data))
+    }
+    match st.block_png_ns_idx.lookup(ns) {
+        .Some(idx) => {
+            st.block_png_buckets[idx].inputs.push(move inp)
+        },
+        .None => {
+            let idx: u64 = st.block_png_buckets.len()
+            let inputs: Vec<importer.AtlasPngInput> = Vec.new<importer.AtlasPngInput>()
+            inputs.push(move inp)
+            st.block_png_ns_idx.insert(ns.clone(), idx)
+            st.block_png_buckets.push(FuseBlockPngBucket {
+                ns: move ns
+                inputs: move inputs
+            })
+        },
+    }
+}
+
+priv fn fuse_stage_build_namespace_atlases(mut st: FuseAssetStage, mut cb: pack.ClotBuilder) {
+    let buckets: Vec<FuseBlockPngBucket> = std.mem.replace(mut st.block_png_buckets, Vec.new<FuseBlockPngBucket>())
+    st.block_png_ns_idx.clear()
+    st.seen_block_pngs.clear()
+    let n: u64 = buckets.len()
+    if n == 0u64 {
+        return
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = order.view_of_mut()
+        std.slice.sort_by(mut sl, |a: u64, b: u64| -> Ordering {
+            let c: Ordering = std.bytes.cmp(buckets[a].ns, buckets[b].ns)
+            if c is .Equal {
+                if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+            } else {
+                c
+            }
+        })
+    }
+    let oi: u64 = 0u64
+    while oi < n {
+        let bidx: u64 = order[oi]
+        if buckets[bidx].inputs.len() > 0u64 {
+            let ns: str = buckets[bidx].ns
+            let mf_path: str = importer.atlas_manifest_asset_path(importer.atlas_namespace_vfs_prefix(ns))
+            if !st.seen_assets.contains(std.hash.xxh64(mf_path, 0u64)) {
+                let packed: importer.ScopedAtlasOutput = importer.pack_namespace_block_atlas(
+                    ns,
+                    buckets[bidx].inputs.view_of(),
+                    importer.ATLAS_GPU_MAX_DIM,
+                )
+                fuse_append_warnings(mut st.atlas_warnings, packed.warnings)
+                let conflict_path: str = ""
+                let pi: u64 = 0u64
+                while pi < packed.pages.len() {
+                    let ap: str = packed.pages[pi].asset_path
+                    if st.seen_assets.contains(std.hash.xxh64(ap, 0u64)) {
+                        conflict_path = ap.clone()
+                        break
+                    }
+                    pi += 1u64
+                }
+                if conflict_path.len() > 0u64 {
+                    st.atlas_warnings.push("skipped generated block atlas for '${ns}': '${conflict_path}' is already staged without '${mf_path}'")
+                } else {
+                    pi = 0u64
+                    while pi < packed.pages.len() {
+                        let _ = fuse_stage_add_vfs(
+                            mut st,
+                            mut cb,
+                            packed.pages[pi].asset_path,
+                            packed.pages[pi].png_bytes.view_of(),
+                        )
+                        pi += 1u64
+                    }
+                    if packed.manifest_path.len() > 0u64 && packed.manifest_json.len() > 0u64 {
+                        let _ = fuse_stage_add_vfs(
+                            mut st,
+                            mut cb,
+                            packed.manifest_path,
+                            packed.manifest_json.view_of(),
+                        )
+                    }
+                }
+            }
+        }
+        oi += 1u64
+    }
+}
+
 priv fn fuse_stage_add_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, ns_path: str, data: [u8]) -> bool {
     let h: u64 = std.hash.xxh64(ns_path, 0u64)
     if st.seen_assets.contains(h) {
@@ -2845,6 +3027,7 @@ priv fn fuse_stage_add_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, ns_
     }
     st.seen_assets.insert(h, true)
     fuse_stage_track_client_asset(mut st, ns_path)
+    fuse_stage_track_block_png(mut st, ns_path, data)
     fuse_record_vfs_folder_bytes(mut st.folder_bytes, ns_path, data.len())
     cb.add_asset(ns_path, data)
     st.asset_hashes.push(h)
@@ -3618,6 +3801,7 @@ priv fn fuse_stage_ingest_extra(
         i += 1u64
     }
     fuse_stage_flush_deferred_synth(mut st, mut cb)
+    fuse_stage_build_namespace_atlases(mut st, mut cb)
     .Ok(())
 }
 
@@ -3692,6 +3876,7 @@ priv fn fuse_stage_finalize_sections(
         Vec.new<u8>()
     }
     let item_warnings: Vec<str> = Vec.new<str>()
+    fuse_append_warnings(mut item_warnings, st.atlas_warnings)
     match fuse_run_staged_data_checks(st.staged_recipe_checks, st.staged_tag_checks, mc_code, mcnt_bytes.view_of(), mut item_warnings) {
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
@@ -9251,5 +9436,198 @@ test "cli_issue_65_fuse_inspect_errors_json_and_db_flag" {
         assert install_capture_take(out_cap).contains("\"ok\":false")
         assert cmd_fuse(["fuse", "--help"]) == 0u8
         assert install_capture_take(out_cap).contains("--db <dir>")
+    }
+}
+
+priv fn fuse_test_solid_png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let count: u64 = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity<u8>(count * 4u64)
+    let i: u64 = 0u64
+    while i < count {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(a)
+        i += 1u64
+    }
+    importer.encode_atlas_png_rgba8(w, h, px.view_of())
+}
+
+test "cli_fuse_builds_per_namespace_block_atlases" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-ns-atlas-tmp-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let red16: Vec<u8> = fuse_test_solid_png(16u32, 16u32, 230u8, 30u8, 30u8, 255u8)
+        let green24: Vec<u8> = fuse_test_solid_png(24u32, 24u32, 30u8, 210u8, 60u8, 255u8)
+        let blue_strip: Vec<u8> = fuse_test_solid_png(16u32, 384u32, 30u8, 80u8, 240u8, 255u8)
+        let yellow16: Vec<u8> = fuse_test_solid_png(16u32, 16u32, 240u8, 220u8, 20u8, 255u8)
+        let cyan16: Vec<u8> = fuse_test_solid_png(16u32, 16u32, 20u8, 220u8, 220u8, 255u8)
+        let mag16: Vec<u8> = fuse_test_solid_png(16u32, 16u32, 220u8, 20u8, 220u8, 255u8)
+
+        // Mod dir with its own assets/ (staged under legacy `<ns>:<rel>` keys).
+        let mod_dir: str = pjoin(base, "hostmod")
+        assert fs_mkdir_all(pjoin(mod_dir, "assets/hostmod/textures/block"))
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"hostmod\"\n    name: \"HostMod\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_bytes(pjoin(mod_dir, "assets/hostmod/textures/block/brick.png"), red16.view_of())
+        assert fs_write_bytes(pjoin(mod_dir, "assets/hostmod/textures/block/tall.png"), blue_strip.view_of())
+
+        // --assets-dir A: alpha (block + non-POT + >256 strip + corrupt + gui), minecraft, guionly, itemonly, BadNs.
+        let dir_a: str = pjoin(base, "dir_a")
+        assert fs_mkdir_all(pjoin(dir_a, "assets/alpha/textures/block/sub"))
+        assert fs_mkdir_all(pjoin(dir_a, "assets/alpha/textures/gui"))
+        assert fs_mkdir_all(pjoin(dir_a, "assets/minecraft/textures/block"))
+        assert fs_mkdir_all(pjoin(dir_a, "assets/guionly/textures/gui"))
+        assert fs_mkdir_all(pjoin(dir_a, "assets/itemonly/textures/item"))
+        assert fs_mkdir_all(pjoin(dir_a, "assets/BadNs/textures/block"))
+        assert fs_write_bytes(pjoin(dir_a, "assets/alpha/textures/block/core.png"), red16.view_of())
+        assert fs_write_bytes(pjoin(dir_a, "assets/alpha/textures/block/sub/pipe_in.png"), green24.view_of())
+        assert fs_write_bytes(pjoin(dir_a, "assets/alpha/textures/block/strip.png"), blue_strip.view_of())
+        assert fs_write_text(pjoin(dir_a, "assets/alpha/textures/block/bad.png"), "not-a-valid-png")
+        assert fs_write_bytes(pjoin(dir_a, "assets/alpha/textures/gui/panel.png"), yellow16.view_of())
+        assert fs_write_bytes(pjoin(dir_a, "assets/minecraft/textures/block/stone.png"), red16.view_of())
+        assert fs_write_bytes(pjoin(dir_a, "assets/guionly/textures/gui/bg.png"), red16.view_of())
+        assert fs_write_bytes(pjoin(dir_a, "assets/itemonly/textures/item/wand.png"), red16.view_of())
+        assert fs_write_bytes(pjoin(dir_a, "assets/BadNs/textures/block/x.png"), red16.view_of())
+
+        // --assets-dir B: beta, prebuilt, orphan.
+        let dir_b: str = pjoin(base, "dir_b")
+        assert fs_mkdir_all(pjoin(dir_b, "assets/beta/textures/block"))
+        assert fs_mkdir_all(pjoin(dir_b, "assets/prebuilt/textures/block"))
+        assert fs_mkdir_all(pjoin(dir_b, "assets/orphan/textures/block"))
+        assert fs_write_bytes(pjoin(dir_b, "assets/beta/textures/block/node.png"), yellow16.view_of())
+        assert fs_write_bytes(pjoin(dir_b, "assets/prebuilt/textures/block/tile.png"), cyan16.view_of())
+        assert fs_write_bytes(pjoin(dir_b, "assets/orphan/textures/block/t.png"), cyan16.view_of())
+
+        // --merge-clot: unscoped manifest, prebuilt namespace manifest+png, orphan page without manifest, and gamma block PNG.
+        let pcb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = pcb.add_mod("pre", "0.1.0", 2u8, 0u64, 0u64)
+        pcb.add_asset("marrow/atlas_manifest.json", "{\"shared\":true}")
+        pcb.add_asset("marrow/prebuilt/atlas_manifest.json", "{\"prebuilt\":true}")
+        pcb.add_asset("marrow/prebuilt/atlas_main.png", "keep-prebuilt-png")
+        pcb.add_asset("marrow/orphan/atlas_main.png", "keep-orphan-png")
+        pcb.add_asset("assets/gamma/textures/block/from_clot.png", mag16.view_of())
+        let pre_clot: str = pjoin(base, "pre.clot")
+        assert fs_write_bytes(pre_clot, pack.ClotBuilder.finish(move pcb).view_of())
+
+        let extra: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: [pre_clot.clone()]
+            assets_dirs: [dir_a.clone(), dir_b.clone()]
+            upstream_dirs: Vec.new<str>()
+            auto_clots: Vec.new<str>()
+            no_export_content: false
+            no_vessel_patches: false
+        }
+        let run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, extra)
+        assert run.summary.err.len() == 0u64
+        let raw: [u8] = run.summary.image.view_of()
+        assert pack.verify_header(raw) is .Ok { .. }
+        assert pack.verify_digest(raw) is .Ok { .. }
+        assert_vfs_hashes_strictly_sorted(raw)
+
+        // Raw PNGs stay untouched in SECT_ASSET_VFS.
+        assert pack.lookup_asset(raw, "assets/alpha/textures/block/core.png") is .Some(rc) && std.bytes.eq(rc, red16.view_of())
+        assert pack.lookup_asset(raw, "assets/alpha/textures/block/sub/pipe_in.png") is .Some(rg) && std.bytes.eq(rg, green24.view_of())
+        assert pack.lookup_asset(raw, "assets/alpha/textures/block/strip.png") is .Some(rs) && std.bytes.eq(rs, blue_strip.view_of())
+
+        // Alpha atlas: block PNGs packed, >256 strip in standalone, gui and corrupt PNG excluded.
+        let .Some(alpha_mf) = pack.lookup_asset(raw, "marrow/alpha/atlas_manifest.json") else { assert false; return }
+        let alpha_str: str = slice_to_str_lossy(alpha_mf)
+        assert_valid_json_str(alpha_str)
+        assert alpha_str.contains("\"asset\":\"marrow/alpha/atlas_main.png\"")
+        assert alpha_str.contains("assets/alpha/textures/block/core.png")
+        assert alpha_str.contains("assets/alpha/textures/block/sub/pipe_in.png")
+        assert alpha_str.contains("\"path\":\"assets/alpha/textures/block/strip.png\",\"width\":16,\"height\":384,\"asset\":\"assets/alpha/textures/block/strip.png\"")
+        assert !alpha_str.contains("textures/gui/panel.png")
+        assert !alpha_str.contains("bad.png")
+        assert importer.load_atlas_page_rgba8(raw, "marrow/alpha/atlas_main.png").is_some()
+
+        // Beta and merged-clot gamma atlases exist even though unscoped marrow/atlas_manifest.json is present.
+        assert pack.lookup_asset(raw, "marrow/beta/atlas_manifest.json") is .Some(bm)
+            && slice_to_str_lossy(bm).contains("assets/beta/textures/block/node.png")
+        assert importer.load_atlas_page_rgba8(raw, "marrow/beta/atlas_main.png").is_some()
+        assert pack.lookup_asset(raw, "marrow/gamma/atlas_manifest.json") is .Some(gm)
+            && slice_to_str_lossy(gm).contains("assets/gamma/textures/block/from_clot.png")
+        assert importer.load_atlas_page_rgba8(raw, "marrow/gamma/atlas_main.png").is_some()
+
+        // Mod-dir legacy `<ns>:<rel>` block PNGs also produce a scoped atlas with matching standalone VFS asset key.
+        let .Some(hm_mf) = pack.lookup_asset(raw, "marrow/hostmod/atlas_manifest.json") else { assert false; return }
+        let hm_str: str = slice_to_str_lossy(hm_mf)
+        assert hm_str.contains("assets/hostmod/textures/block/brick.png")
+        assert hm_str.contains("\"path\":\"assets/hostmod/textures/block/tall.png\",\"width\":16,\"height\":384,\"asset\":\"hostmod:textures/block/tall.png\"")
+        assert importer.load_atlas_page_rgba8(raw, "marrow/hostmod/atlas_main.png").is_some()
+
+        // Existing unscoped and prebuilt scoped manifests are preserved untouched.
+        assert pack.lookup_asset(raw, "marrow/atlas_manifest.json") is .Some(sm) && std.bytes.eq(sm, "{\"shared\":true}")
+        assert pack.lookup_asset(raw, "marrow/prebuilt/atlas_manifest.json") is .Some(pm) && std.bytes.eq(pm, "{\"prebuilt\":true}")
+        assert pack.lookup_asset(raw, "marrow/prebuilt/atlas_main.png") is .Some(pp) && std.bytes.eq(pp, "keep-prebuilt-png")
+
+        // Orphan pre-staged atlas_main.png without a manifest is preserved without emitting a mismatched manifest.
+        assert pack.lookup_asset(raw, "marrow/orphan/atlas_main.png") is .Some(op) && std.bytes.eq(op, "keep-orphan-png")
+        assert pack.lookup_asset(raw, "marrow/orphan/atlas_manifest.json") is .None
+
+        // minecraft, gui-only, item-only, and invalid namespaces are skipped.
+        assert pack.lookup_asset(raw, "marrow/minecraft/atlas_manifest.json") is .None
+        assert pack.lookup_asset(raw, "marrow/minecraft/atlas_main.png") is .None
+        assert pack.lookup_asset(raw, "marrow/guionly/atlas_manifest.json") is .None
+        assert pack.lookup_asset(raw, "marrow/itemonly/atlas_manifest.json") is .None
+        assert pack.lookup_asset(raw, "marrow/BadNs/atlas_manifest.json") is .None
+
+        // Corrupt PNG and orphan page warnings are surfaced.
+        let saw_bad: bool = false
+        let saw_orphan: bool = false
+        let wi: u64 = 0u64
+        while wi < run.warnings.len() {
+            if run.warnings[wi].contains("skipped PNG: assets/alpha/textures/block/bad.png") { saw_bad = true }
+            if run.warnings[wi].contains("marrow/orphan/atlas_main.png") { saw_orphan = true }
+            wi += 1u64
+        }
+        assert saw_bad && saw_orphan
+
+        // Reversed disjoint --assets-dir order produces identical scoped atlas payloads.
+        let extra_rev: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: [pre_clot.clone()]
+            assets_dirs: [dir_b.clone(), dir_a.clone()]
+            upstream_dirs: Vec.new<str>()
+            auto_clots: Vec.new<str>()
+            no_export_content: false
+            no_vessel_patches: false
+        }
+        let run_rev: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, extra_rev)
+        assert run_rev.summary.err.len() == 0u64
+        let raw_rev: [u8] = run_rev.summary.image.view_of()
+        assert pack.lookup_asset(raw_rev, "marrow/alpha/atlas_manifest.json") is .Some(amr) && std.bytes.eq(amr, alpha_mf)
+        assert pack.lookup_asset(raw_rev, "marrow/alpha/atlas_main.png") is .Some(apr)
+            && pack.lookup_asset(raw, "marrow/alpha/atlas_main.png") is .Some(ap)
+            && std.bytes.eq(apr, ap)
+
+        // Compiled fuse assembly path also emits per-namespace block atlases.
+        let extra_c: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: [pre_clot]
+            assets_dirs: [dir_a, dir_b]
+            upstream_dirs: Vec.new<str>()
+            auto_clots: Vec.new<str>()
+            no_export_content: false
+            no_vessel_patches: false
+        }
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x01u8, 0x02u8]
+        match assemble_compiled_clot_with_opts(mod_dir, "26.4.1", "", false, false, fake_bmod, extra_c) {
+            .Ok { value } => {
+                let raw_c: [u8] = value.summary.image.view_of()
+                assert pack.lookup_asset(raw_c, "marrow/alpha/atlas_manifest.json").is_some()
+                assert pack.lookup_asset(raw_c, "marrow/beta/atlas_manifest.json").is_some()
+                assert pack.lookup_asset(raw_c, "marrow/gamma/atlas_manifest.json").is_some()
+                assert pack.lookup_asset(raw_c, "marrow/prebuilt/atlas_manifest.json") is .Some(pmc)
+                    && std.bytes.eq(pmc, "{\"prebuilt\":true}")
+            },
+            .Err { error } => {
+                err_line(error)
+                assert false
+            },
+        }
     }
 }
