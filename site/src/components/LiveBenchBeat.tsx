@@ -122,7 +122,7 @@ export function LiveBenchBeat() {
         </div>
         <span className="stage-meta-quiet">
           {isUnshaded
-            ? "Higher is better · 3/3 trials · delta vs Vanilla"
+            ? "Higher is better · 10 s unified probe · delta vs Vanilla"
             : "Higher is better · 3/3 cool trials · delta vs Iris"}
         </span>
       </div>
@@ -163,7 +163,8 @@ export function LiveBenchBeat() {
                 <div className="bench-row-head">
                   <span className="bench-row-label">{row.label}</span>
                   <span className="bench-row-meta">
-                    P1 {Math.round(row.p1LowFps).toLocaleString("en-US")} · {formatGb(row.rssPeakMb)}
+                    P1 {Math.round(row.p1LowFps).toLocaleString("en-US")}
+                    {row.rssPeakMb !== null ? ` · ${formatGb(row.rssPeakMb)}` : ""}
                     {row.deltaVsSodium ? ` · ${row.deltaVsSodium} vs Sodium` : ""}
                   </span>
                 </div>

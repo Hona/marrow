@@ -117,14 +117,14 @@ export const LOADER_SIZES: readonly LoaderSizeRow[] = [
   },
 ];
 
-export type BenchMachineId = "blade" | "adais" | "air";
+export type BenchMachineId = "blade" | "air";
 
 export interface UnshadedBenchRow {
   readonly id: string;
   readonly label: string;
   readonly medianFps: number;
   readonly p1LowFps: number;
-  readonly rssPeakMb: number;
+  readonly rssPeakMb: number | null;
   readonly draws?: number;
   readonly deltaVsSodium?: string;
   readonly deltaVsVanilla?: string;
@@ -150,148 +150,102 @@ export const M4_BENCH_META = {
   renderDistance: 12,
   java: "Java 21",
   lwjgl: "3.3.3",
-  trials: 3,
-  warmupFrames: 2000,
-  measuredFrames: 300,
-  commit: "6a13f406",
+  trials: 1,
+  warmupFrames: 500,
+  durationMs: 10_000,
 } as const;
 
 export const M4_UNSHADED_BENCH: readonly UnshadedBenchRow[] = [
   {
     id: "sodium-stack",
     label: "Sodium stack",
-    medianFps: 663.1,
-    p1LowFps: 125.3,
-    rssPeakMb: 2928,
-    deltaVsVanilla: "+39.2%",
-    maeVsVanilla: 0.0055,
+    medianFps: 724.0,
+    p1LowFps: 287.1,
+    rssPeakMb: 3100,
+    deltaVsVanilla: "+44.2%",
     highlight: true,
-  },
-  {
-    id: "vanilla",
-    label: "Vanilla",
-    medianFps: 476.4,
-    p1LowFps: 119.8,
-    rssPeakMb: 3717,
   },
   {
     id: "marrow-mdi",
     label: "Marrow + Vessel (GL 4.1)",
-    medianFps: 445.9,
-    p1LowFps: 123.9,
-    rssPeakMb: 4284,
-    draws: 47,
-    deltaVsVanilla: "-6.4%",
-    maeVsVanilla: 0.0062,
+    medianFps: 552.0,
+    p1LowFps: 176.2,
+    rssPeakMb: 5200,
+    deltaVsSodium: "-23.8%",
+    deltaVsVanilla: "+9.9%",
+  },
+  {
+    id: "vanilla",
+    label: "Vanilla",
+    medianFps: 502.2,
+    p1LowFps: 216.0,
+    rssPeakMb: null,
   },
   {
     id: "marrow-bare",
     label: "Marrow (bare)",
-    medianFps: 444.2,
-    p1LowFps: 119.4,
-    rssPeakMb: 3786,
-    deltaVsVanilla: "-6.8%",
-    maeVsVanilla: 0.0007,
+    medianFps: 454.3,
+    p1LowFps: 206.1,
+    rssPeakMb: null,
+    deltaVsVanilla: "-9.5%",
   },
 ];
 
-// Idle-gated 3-trial interleaved marrow.ab_receipt/1 runs across blade, adais, and air (6a13f406).
+// Preliminary 10 s unified bench-probe.jar runs (glfwSwapBuffers, Java 21, LWJGL 3.3.3, waitChunks=true).
+// Formal 3-trial interleaved receipts are pending; earlier asymmetric-timer receipts were retracted.
 export const UNSHADED_MACHINE_SUITES: readonly MachineBenchSuite[] = [
   {
     id: "blade",
     chipLabel: "RTX 3080 Ti",
     metaLine: "1920x1080 · RD 12 · OpenGL 4.6",
-    vanillaFps: 696.1,
-    vesselFps: 1118.7,
+    vanillaFps: 368.1,
+    vesselFps: 482.8,
     caption:
-      "RTX 3080 Ti Laptop · 1920x1080 · RD 12 · Java 21 · 3/3 settled trials (60 s cooldown) · 47 draws/frame · Sodium stack = Sodium + ImmediatelyFast + FerriteCore + ModernFix.",
+      "RTX 3080 Ti Laptop · 1920x1080 · RD 12 · Java 21 · LWJGL 3.3.3 · preliminary 10 s unified bench-probe run (waitChunks=true; 3-trial receipt pending) · Sodium stack = Sodium + ImmediatelyFast + FerriteCore + ModernFix.",
     rows: [
-      {
-        id: "marrow-mdi",
-        label: "Marrow + Vessel MDI",
-        medianFps: 1118.7,
-        p1LowFps: 419.5,
-        rssPeakMb: 4723,
-        draws: 47,
-        deltaVsSodium: "+46.3%",
-        deltaVsVanilla: "+60.7%",
-        maeVsVanilla: 0.0067,
-        highlight: true,
-      },
-      {
-        id: "marrow-bare",
-        label: "Marrow (bare)",
-        medianFps: 892.1,
-        p1LowFps: 323.7,
-        rssPeakMb: 3629,
-        deltaVsSodium: "+16.7%",
-        deltaVsVanilla: "+28.2%",
-        maeVsVanilla: 0.0006,
-      },
       {
         id: "sodium-stack",
         label: "Sodium stack",
-        medianFps: 764.5,
-        p1LowFps: 217.4,
-        rssPeakMb: 3083,
-        deltaVsVanilla: "+9.8%",
-        maeVsVanilla: 0.0039,
+        medianFps: 1672.5,
+        p1LowFps: 523.5,
+        rssPeakMb: null,
+        deltaVsVanilla: "+354.4%",
+        highlight: true,
+      },
+      {
+        id: "marrow-mdi",
+        label: "Marrow + Vessel MDI",
+        medianFps: 482.8,
+        p1LowFps: 264.8,
+        rssPeakMb: null,
+        deltaVsSodium: "-71.1%",
+        deltaVsVanilla: "+31.2%",
       },
       {
         id: "vanilla",
         label: "Vanilla",
-        medianFps: 696.1,
-        p1LowFps: 140.0,
-        rssPeakMb: 3020,
-      },
-    ],
-  },
-  {
-    id: "adais",
-    chipLabel: "RTX 5070 Ti",
-    metaLine: "1920x1080 · RD 12 · OpenGL 4.6",
-    vanillaFps: 1098.5,
-    vesselFps: 3935.5,
-    caption:
-      "Desktop RTX 5070 Ti · 1920x1080 · RD 12 · Java 21 · 3/3 settled trials · 47 draws/frame · 0.25 ms p50 frame time (standalone Arms A, B, and C).",
-    rows: [
-      {
-        id: "marrow-mdi",
-        label: "Marrow + Vessel MDI",
-        medianFps: 3935.5,
-        p1LowFps: 1740.6,
-        rssPeakMb: 4073,
-        draws: 47,
-        deltaVsVanilla: "+258.3%",
-        maeVsVanilla: 0.0067,
-        highlight: true,
+        medianFps: 368.1,
+        p1LowFps: 267.8,
+        rssPeakMb: null,
       },
       {
         id: "marrow-bare",
         label: "Marrow (bare)",
-        medianFps: 1673.6,
-        p1LowFps: 567.8,
-        rssPeakMb: 3330,
-        deltaVsVanilla: "+52.4%",
-        maeVsVanilla: 0.0007,
-      },
-      {
-        id: "vanilla",
-        label: "Vanilla",
-        medianFps: 1098.5,
-        p1LowFps: 302.6,
-        rssPeakMb: 3226,
+        medianFps: 364.1,
+        p1LowFps: 263.8,
+        rssPeakMb: null,
+        deltaVsVanilla: "-1.1%",
       },
     ],
   },
   {
     id: "air",
     chipLabel: "Apple M4",
-    metaLine: "1280x720 Retina · RD 12 · OpenGL 4.1",
-    vanillaFps: 476.4,
-    vesselFps: 445.9,
+    metaLine: "1280x720 · RD 12 · OpenGL 4.1",
+    vanillaFps: 502.2,
+    vesselFps: 552.0,
     caption:
-      "MacBook Air (Apple M4, fanless) · 1280x720 Retina · RD 12 · Java 21 · 3/3 settled trials (180 s cooldown) · 47 draws/frame on macOS OpenGL 4.1 Core fallback (no GL 4.3 MDI).",
+      "MacBook Air (Apple M4, fanless) · 1280x720 · RD 12 · Java 21 · LWJGL 3.3.3 · preliminary 10 s unified bench-probe run (waitChunks=true; 3-trial receipt pending) · OpenGL 4.1 Core over Metal.",
     rows: M4_UNSHADED_BENCH,
   },
 ];
@@ -321,7 +275,7 @@ export const M4_SHADED_BENCH: readonly ShadedBenchPair[] = [
     marrowP1: 37.9,
     marrowAvgFps: 64.7,
     delta: "-45.5%",
-    maeVsIris: 0.0372,
+    maeVsIris: 0.0266,
   },
   {
     id: "makeup",
@@ -333,6 +287,6 @@ export const M4_SHADED_BENCH: readonly ShadedBenchPair[] = [
     marrowP1: 47.0,
     marrowAvgFps: 81.0,
     delta: "-48.5%",
-    maeVsIris: 0.0424,
+    maeVsIris: 0.0526,
   },
 ];

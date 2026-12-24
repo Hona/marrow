@@ -39,6 +39,11 @@ A task is **not done** until all applicable items below pass against the real co
   - **Bold chunky proportional pixel font with hard 1px drop shadow:** Narrow `i`/`l`, sturdy `2px` stems matching Minecraft's `Mojangles` rhythm, hard 1px pixel-offset shadow on dark backgrounds, crisp flat dark ink on light stone panels.
   - **Sharp HUD overlays:** Jade/F3/Sodium-style flat sharp-cornered translucent plates (`rgba(16, 10, 18, 0.85)` or `rgba(0, 0, 0, 0.58)`) with a crisp 1px pixel border, never rounded pill capsules.
 
+## Version Policy (Latest Stable Minecraft Only)
+- **Always target `VLatest`:** Marrow targets the latest stable Minecraft Java Edition release only (`26.4.1` as of December 2026). We ship for the newest release first, and Marrow's version is tied to its #1 supported Minecraft version.
+- **Older versions are best-effort:** `1.7.10` is frozen, and `1.21.1` / `26.1.2` receive minimal maintenance only. Direct all new engineering effort to Minecraft `VLatest`.
+- **Renderer direction:** Do not invest in new OpenGL 4.1 micro-optimizations. Build the next `GpuDispatch` RHI around Vulkan and native Metal targeting Mojang's `Renderpearl` (`GpuBackend`).
+
 ## Standalone Ecosystem Only (Zero Fallbacks)
 - **No legacy screenshots/videos at release (`BLK-010`):** Every screenshot, video, demo, comparison, and benchmark shipped publicly on `marrowmc.com` or `README.md` must be captured directly from **standalone Marrow running on unmodified vanilla Minecraft**. Label any temporary pre-Marrow prototype captures explicitly as placeholders and never ship a release until all of them are replaced.
 - **Web media framing and compression (`site/`):** Encode stills as WebP (`q=86-90`, effort/method 6) and videos as VP9/AV1 WebM (with H.264 MP4 fallback when needed, all strictly under 25 MiB) targeting the top-left of the quality-vs-size Pareto frontier. Keep full hero videos at 100% scale; frame compact gallery grid cards tightly around 150% zoom focused on the subject (no wasted outer HUD or empty sky).

@@ -95,9 +95,9 @@ export function HomePage() {
       <section className="sec" id="benchmarks">
         <div className="wrap">
           <div className="sec-head">
-            <h2 className="sec-title">Up to 3,935 FPS on vanilla 1.21.1.</h2>
+            <h2 className="sec-title">Live benchmarks on vanilla 1.21.1.</h2>
             <p className="sec-sub">
-              Idle-gated 3-trial runs across RTX 3080 Ti, RTX 5070 Ti, and Apple M4.
+              Preliminary 10 s unified-probe runs on RTX 3080 Ti and Apple M4 (3-trial receipts pending).
             </p>
           </div>
           <LiveBenchBeat />
