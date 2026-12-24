@@ -4417,3 +4417,59 @@ test "port_at, port_fill_summary, clone_ports, and restore_ports round-trip clea
     assert port_count(drained_clone) == 0u64 && drained_clone.slots_used == 0u64 && drained_clone.dead_slots == 0u64
     assert drained_clone.next_gen == arena.next_gen && port_check_invariants(drained_clone)
 }
+
+test "set_player_slot drops stale MID1 item details on clear or identity change" {
+    let wm: WorldMirror = WorldMirror.new()
+    assert ensure_player_inv_entry(mut wm.players, 42u64)
+    assert ensure_player_inv_entry(mut wm.players, 99u64)
+
+    let .Some(r_s1) = encode_mid1_set(42u64, 1u32, 16u32, 0u32, 0u32, 0u32, 0u64, [], "Pearl", "", "", "", [], []) else {
+        assert false
+        return
+    }
+    let .Some(r_s41) = encode_mid1_set(42u64, 41u32, 1u32, 5u32, 1561u32, 0u32, 0u64, [], "Pick", "", "", "", [], []) else {
+        assert false
+        return
+    }
+    let .Some(r_other) = encode_mid1_set(99u64, 1u32, 1u32, 0u32, 1561u32, 0u32, 0u64, [], "Other", "", "", "", [], []) else {
+        assert false
+        return
+    }
+
+    let pearl_a: MirrorStack = MirrorStack { item_hash: 100u64, count: 4i32, max_stack: 16i32, meta_id: 0u32 }
+    let pearl_b: MirrorStack = MirrorStack { item_hash: 100u64, count: 12i32, max_stack: 16i32, meta_id: 0u32 }
+    let pearl_m: MirrorStack = MirrorStack { item_hash: 100u64, count: 4i32, max_stack: 16i32, meta_id: 7u32 }
+    let cobble: MirrorStack = MirrorStack { item_hash: 200u64, count: 64i32, max_stack: 64i32, meta_id: 0u32 }
+    let pick: MirrorStack = MirrorStack { item_hash: 300u64, count: 1i32, max_stack: 1i32, meta_id: 0u32 }
+
+    // Pre-seeded details on an empty slot survive the initial write.
+    assert apply_player_item_details_mid1(mut wm.players, r_s1.view_of())
+    assert apply_player_item_details_mid1(mut wm.players, r_other.view_of())
+    assert set_player_slot(mut wm.players, 42u64, 1u8, pearl_a, 1u32)
+    assert get_player_item_details(wm.players, 42u64, 1u16).is_some()
+
+    // Same (item_hash, meta_id) count change keeps details.
+    assert set_player_slot(mut wm.players, 42u64, 1u8, pearl_b, 2u32)
+    assert get_player_item_details(wm.players, 42u64, 1u16).is_some()
+
+    // Different meta_id clears details.
+    assert set_player_slot(mut wm.players, 42u64, 1u8, pearl_m, 3u32)
+    assert get_player_item_details(wm.players, 42u64, 1u16) is .None
+
+    // Different item_hash clears details.
+    assert apply_player_item_details_mid1(mut wm.players, r_s1.view_of())
+    assert set_player_slot(mut wm.players, 42u64, 1u8, cobble, 4u32)
+    assert get_player_item_details(wm.players, 42u64, 1u16) is .None
+
+    // Clearing to empty clears details.
+    assert apply_player_item_details_mid1(mut wm.players, r_s1.view_of())
+    assert set_player_slot(mut wm.players, 42u64, 1u8, mirror_stack_empty(), 5u32)
+    assert get_player_item_details(wm.players, 42u64, 1u16) is .None
+
+    // Carried slot (41) replacement clears details while leaving other players untouched.
+    assert set_player_slot(mut wm.players, 42u64, PLAYER_CARRIED_SLOT.to_u8(), pick, 6u32)
+    assert apply_player_item_details_mid1(mut wm.players, r_s41.view_of())
+    assert set_player_slot(mut wm.players, 42u64, PLAYER_CARRIED_SLOT.to_u8(), cobble, 7u32)
+    assert get_player_item_details(wm.players, 42u64, 41u16) is .None
+    assert get_player_item_details(wm.players, 99u64, 1u16).is_some()
+}

@@ -1038,7 +1038,9 @@ pub fn get_player_carried(pm: PlayerMirror, entity_id: u64) -> Option<MirrorStac
 }
 
 /// Writes `stack` (normalized) into `slot` (`0..=41`) for `entity_id` and updates `inv_gen`.
-/// Returns `false` if `entity_id` is absent or `slot >= 42`.
+/// Removes cached `MID1` item details for `(entity_id, slot)` when a non-empty slot is cleared
+/// or replaced with a different `(item_hash, meta_id)`. Returns `false` if `entity_id` is absent
+/// or `slot >= 42`.
 @budget(max_heap_allocs: 0)
 pub fn set_player_slot(mut pm: PlayerMirror, entity_id: u64, slot: u8, stack: MirrorStack, inv_gen: u32) -> bool {
     let su: u64 = slot.to_u64()
@@ -1049,7 +1051,14 @@ pub fn set_player_slot(mut pm: PlayerMirror, entity_id: u64, slot: u8, stack: Mi
         return false
     }
     let du: u64 = pm.table[ti].dense_idx.to_u64()
-    pm.players[du].slots[su] = mirror_stack_normalize(stack)
+    let prev: MirrorStack = pm.players[du].slots[su]
+    let next: MirrorStack = mirror_stack_normalize(stack)
+    if !mirror_stack_is_empty(prev)
+        && (mirror_stack_is_empty(next) || prev.item_hash != next.item_hash || prev.meta_id != next.meta_id)
+    {
+        let _rm: bool = item_details_remove(mut pm.item_details, entity_id, slot.to_u32())
+    }
+    pm.players[du].slots[su] = next
     pm.players[du].inv_gen = inv_gen
     true
 }
