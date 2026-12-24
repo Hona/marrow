@@ -4134,6 +4134,21 @@ pub fn sim_entity_get_locked(st: SimState, entity: ai.EntityId) -> Option<Entity
     })
 }
 
+/// Stands for the death or sleeping screen's button: when the simulated local player's vitals have
+/// `flag` set, clears it and returns `true`.
+pub fn sim_press_screen_button_locked(mut st: SimState, flag: u32) -> bool {
+    let .Some(v) = st.local_player_vitals else {
+        return false
+    }
+    if (v.flags & flag) == 0u32 {
+        return false
+    }
+    let next: PlayerVitals = v
+    next.flags = v.flags & (~flag)
+    st.local_player_vitals = .Some(next)
+    true
+}
+
 /// Updates the simulated position and rotation of `entity` in `st`, rejecting null IDs,
 /// non-finite values, and unknown entities.
 pub fn sim_entity_set_pose_locked(

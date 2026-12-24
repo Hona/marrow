@@ -1258,6 +1258,8 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         InputWrite.action_set_held(ACTION_FORWARD, true)
                         InputWrite.action_click(ACTION_ATTACK)
                         InputWrite.turn_view(5.0f32, -2.0f32)
+                        assert !InputWrite.respawn()
+                        assert !InputWrite.leave_bed()
                     },
                     12u32 => {
                         assert !MenuWrite.menu_click(1i32, 0i32, 0i32, MENU_CLICK_PICKUP)

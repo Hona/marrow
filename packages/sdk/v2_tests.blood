@@ -2033,6 +2033,22 @@ test "sim_host_entity_get_and_helpers_read_a_spawned_entity" {
     }
 }
 
+test "sim_host_respawn_and_leave_bed_press_only_when_there_is_a_screen" {
+    let s = sim_new()
+    defer sim_close(move s)
+    provide { SimHost(s) } {
+        assert !InputWrite.respawn() && !InputWrite.leave_bed()
+    }
+    let v: PlayerVitals = player_vitals_empty()
+    v.flags = PLAYER_FLAG_DEAD
+    sim_set_player_vitals(s, LOCAL_PLAYER_ID, .Some(v))
+    provide { SimHost(s) } {
+        assert !InputWrite.leave_bed()
+        assert InputWrite.respawn()
+        assert !InputWrite.respawn()
+    }
+}
+
 test "sdk_player_movement_helpers_encode_flags_and_vectors" {
     assert MOVE_ADD_IMPULSE == (1u32 << 4u32)
     assert MOVE_UPDATE_FLIGHT == (1u32 << 5u32)

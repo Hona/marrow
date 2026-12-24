@@ -463,6 +463,8 @@ pub struct HostBridge {
     pub mod_held_actions: Vec<u32>
     /// Per-mod-slot (`MAX_MOD_SLOTS`) queued one-shot logical action click bitmask (`InputWrite.action_click`).
     pub mod_click_actions: Vec<u32>
+    /// Screen buttons each mod asked to press (`CMD_OPEN_SCREEN` press flags), until the next flush.
+    pub mod_screen_presses: Vec<u16>
     /// Per-mod-slot (`MAX_MOD_SLOTS`) queued yaw delta in degrees (`InputWrite.turn_view`).
     pub mod_turn_dyaw: Vec<f32>
     /// Per-mod-slot (`MAX_MOD_SLOTS`) queued pitch delta in degrees (`InputWrite.turn_view`).
@@ -1093,6 +1095,7 @@ pub fn HostBridge.new() -> HostBridge {
         has_view_angles: false,
         mod_held_actions: Vec.filled<u32>(MAX_MOD_SLOTS.to_u64(), 0u32),
         mod_click_actions: Vec.filled<u32>(MAX_MOD_SLOTS.to_u64(), 0u32),
+        mod_screen_presses: Vec.filled<u16>(MAX_MOD_SLOTS.to_u64(), 0u16),
         mod_turn_dyaw: Vec.filled<f32>(MAX_MOD_SLOTS.to_u64(), 0.0f32),
         mod_turn_dpitch: Vec.filled<f32>(MAX_MOD_SLOTS.to_u64(), 0.0f32),
         mod_held_union: 0u32,
@@ -1579,6 +1582,7 @@ pub fn rt_input_write_clear_slot(mut b: HostBridge, slot: u32) {
     let had_hold: bool = idx < b.mod_held_actions.len() && b.mod_held_actions[idx] != 0u32
     if idx < b.mod_held_actions.len() { b.mod_held_actions[idx] = 0u32 }
     if idx < b.mod_click_actions.len() { b.mod_click_actions[idx] = 0u32 }
+    if idx < b.mod_screen_presses.len() { b.mod_screen_presses[idx] = 0u16 }
     if idx < b.mod_turn_dyaw.len() { b.mod_turn_dyaw[idx] = 0.0f32 }
     if idx < b.mod_turn_dpitch.len() { b.mod_turn_dpitch[idx] = 0.0f32 }
     if had_hold {
@@ -1594,6 +1598,7 @@ pub fn rt_input_write_clear_all(mut b: HostBridge) {
     while i < n {
         if i < b.mod_held_actions.len() { b.mod_held_actions[i] = 0u32 }
         if i < b.mod_click_actions.len() { b.mod_click_actions[i] = 0u32 }
+        if i < b.mod_screen_presses.len() { b.mod_screen_presses[i] = 0u16 }
         if i < b.mod_turn_dyaw.len() { b.mod_turn_dyaw[i] = 0.0f32 }
         if i < b.mod_turn_dpitch.len() { b.mod_turn_dpitch[i] = 0.0f32 }
         i += 1u64
@@ -1640,6 +1645,62 @@ pub fn rt_input_write_click(mut b: HostBridge, slot: u32, action: u32) -> bool {
     true
 }
 
+/// `CMD_OPEN_SCREEN` flag: press the death screen's respawn button.
+pub const RT_SCREEN_PRESS_RESPAWN: u16 = 4u16
+/// `CMD_OPEN_SCREEN` flag: press the sleeping screen's Leave Bed button.
+pub const RT_SCREEN_PRESS_LEAVE_BED: u16 = 8u16
+
+/// The buttons the game shows right now, from `HF_MC_SCREEN_OPEN` bits 3 and 4.
+priv fn rt_screen_buttons_shown(b: HostBridge) -> u16 needs { sys.SysC } {
+    if b.frame_addr == 0u64 {
+        return 0u16
+    }
+    let shown: u32 = raw_read_u32(b.frame_addr + wire.HF_MC_SCREEN_OPEN)
+    let respawn: u16 = if (shown & 8u32) != 0u32 { RT_SCREEN_PRESS_RESPAWN } else { 0u16 }
+    let leave: u16 = if (shown & 16u32) != 0u32 { RT_SCREEN_PRESS_LEAVE_BED } else { 0u16 }
+    respawn | leave
+}
+
+/// Queues a press of screen button `press` for `slot`. Returns `false`, queueing nothing, when the game
+/// does not show that button.
+pub fn rt_input_write_press_screen(mut b: HostBridge, slot: u32, press: u16) -> bool needs { sys.SysC } {
+    if slot >= MAX_MOD_SLOTS || slot.to_u64() >= b.mod_screen_presses.len() || (rt_screen_buttons_shown(b) & press) == 0u16 {
+        return false
+    }
+    b.mod_screen_presses[slot.to_u64()] = b.mod_screen_presses[slot.to_u64()] | press
+    true
+}
+
+/// Sends the queued presses whose button is still shown and forgets the others. Keeps them when the
+/// client ring cannot take the command.
+priv fn rt_flush_screen_presses(mut b: HostBridge) -> bool needs { sys.SysC } {
+    let queued: u16 = 0u16
+    let i: u64 = 0u64
+    while i < b.mod_screen_presses.len() {
+        queued = queued | b.mod_screen_presses[i]
+        i += 1u64
+    }
+    if queued == 0u16 {
+        return true
+    }
+    let press: u16 = queued & rt_screen_buttons_shown(b)
+    if press != 0u16 {
+        if b.ring_routes.is_dual && b.ring_routes.client_cmd == 0u64 {
+            return false
+        }
+        let payload: [u8; 16] = [0u8; 16]
+        if !rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, press, payload) {
+            return false
+        }
+    }
+    let j: u64 = 0u64
+    while j < b.mod_screen_presses.len() {
+        b.mod_screen_presses[j] = 0u16
+        j += 1u64
+    }
+    true
+}
+
 /// Accumulates a finite relative view turn `(dyaw, dpitch)` in degrees for `slot`.
 /// Returns `false` when `slot` is out of range, either delta is non-finite, or the sum overflows to non-finite.
 @budget(max_heap_allocs: 0)
@@ -1669,6 +1730,8 @@ pub fn rt_input_write_turn(mut b: HostBridge, slot: u32, dyaw: f32, dpitch: f32)
 /// or unbound in dual-domain mode.
 @budget(max_heap_allocs: 0)
 pub fn rt_flush_pending_input_write(mut b: HostBridge) -> bool needs { sys.SysC } {
+    // Screen buttons are pressed while a screen is open, so they go out on their own.
+    let _presses_ok: bool = rt_flush_screen_presses(mut b)
     let screen_blocked: bool = b.screen_open || b.active_screen_id != 0u32
     let eff_hold: u32 = if screen_blocked { 0u32 } else { b.mod_held_union & wire.ACTION_VALID_MASK }
     let click_mask: u32 = 0u32

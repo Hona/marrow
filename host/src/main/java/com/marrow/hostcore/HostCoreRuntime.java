@@ -481,6 +481,21 @@ public final class HostCoreRuntime {
     /** Flag bit on a closing {@link HostAbi#CMD_OPEN_SCREEN}: also close the vanilla container screen. */
     public static final int OPEN_SCREEN_FLAG_CLOSE_CONTAINER = 1 << 1;
 
+    /** Flag bit on a {@link HostAbi#CMD_OPEN_SCREEN} without the open bit: press the respawn button. */
+    public static final int OPEN_SCREEN_FLAG_RESPAWN = 1 << 2;
+    /** Flag bit on a {@link HostAbi#CMD_OPEN_SCREEN} without the open bit: press Leave Bed. */
+    public static final int OPEN_SCREEN_FLAG_LEAVE_BED = 1 << 3;
+
+    /** The screen buttons a {@link HostAbi#CMD_OPEN_SCREEN} with these flags asks to press, or 0. */
+    public static int pressedScreenButtons(int flags) {
+        return (flags & OPEN_SCREEN_FLAG_OPEN) != 0 ? 0 : flags & (OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED);
+    }
+
+    /** {@link HostAbi#HF_MC_SCREEN_OPEN} bit 3: the respawn button can be pressed; bit 4: Leave Bed can. */
+    public static int screenButtonBits(boolean respawn, boolean leaveBed) {
+        return (respawn ? 8 : 0) | (leaveBed ? 16 : 0);
+    }
+
     /** Whether a {@link HostAbi#CMD_OPEN_SCREEN} with these flags asks to close the vanilla container screen. */
     public static boolean closesContainerScreen(int flags) {
         return (flags & (OPEN_SCREEN_FLAG_OPEN | OPEN_SCREEN_FLAG_CLOSE_CONTAINER)) == OPEN_SCREEN_FLAG_CLOSE_CONTAINER;
@@ -5389,6 +5404,14 @@ public final class HostCoreRuntime {
                 "CMD_SHORT_PAYLOAD",
                 "CMD_OPEN_SCREEN payload=" + len + " < min=" + CMD_OPEN_SCREEN_BYTES
             );
+            return;
+        }
+        if (pressedScreenButtons(flags) != 0) {
+            // A button press opens and closes nothing here; only the game's adapter acts on it.
+            ClientCommandListener presser = clientCommandListener;
+            if (presser != null) {
+                presser.onClientCommand(HostAbi.CMD_OPEN_SCREEN, flags, buf, off, len);
+            }
             return;
         }
         int player = readU16Le(buf, off);

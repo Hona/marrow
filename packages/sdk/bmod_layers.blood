@@ -4263,6 +4263,20 @@ pub layer BmodInputWriteLayer(ctx: VtableCallCtx): InputWrite needs { VtableInvo
         wire.put_u32_le(mut req, 0u64, action)
         bmod_call_void(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_ACTION_CLICK, req)
     }
+    fn respawn() -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return false
+        }
+        let req: [u8; 0] = []
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_RESPAWN, req)
+    }
+    fn leave_bed() -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return false
+        }
+        let req: [u8; 0] = []
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_LEAVE_BED, req)
+    }
     fn turn_view(delta_yaw: f32, delta_pitch: f32) {
         if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
             return

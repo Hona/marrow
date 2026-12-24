@@ -4036,7 +4036,9 @@ priv fn svc_dispatch_input_write(
     mod_slot: u32,
     op: u32,
     in_bytes: [u8],
-) -> i32 {
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
     if bh == 0u64 {
         return abi_vtable.SVC_ERR_UNSUPPORTED
     }
@@ -4070,6 +4072,12 @@ priv fn svc_dispatch_input_write(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_INPUT_WRITE_RESPAWN || op == marrow.OP_INPUT_WRITE_LEAVE_BED {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let press: u16 = if op == marrow.OP_INPUT_WRITE_RESPAWN { RT_SCREEN_PRESS_RESPAWN } else { RT_SCREEN_PRESS_LEAVE_BED }
+        let queued: bool = rt_input_write_press_screen(mut b_sl36[0u64], mod_slot, press)
+        svc_reply_u8(out_ptr, out_cap, if queued { 1u8 } else { 0u8 })
     } else if op == marrow.OP_INPUT_WRITE_TURN_VIEW {
         if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let dyaw: f32 = wire.get_f32_le(in_bytes, 0u64)
@@ -7318,7 +7326,7 @@ priv fn svc_dispatch_decoded(
     } else if svc_id == abi_vtable.SVC_DATA {
         svc_dispatch_data(bh, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_INPUT_WRITE {
-        svc_dispatch_input_write(bh, mod_slot, op, in_bytes)
+        svc_dispatch_input_write(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_MENU_WRITE {
         svc_dispatch_menu_write(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_AUDIO {

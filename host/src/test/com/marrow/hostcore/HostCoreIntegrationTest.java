@@ -1051,6 +1051,28 @@ public final class HostCoreIntegrationTest {
             check(!rt.isActiveScreenOpen(), "bit 0 = 0 closes even when bit 1 set");
             checkEq("42:4660:-1:" + pos1 + ":false", events.get(4), "close preserves decoded wire args for listener");
 
+            // 5b. A button press leaves an open Marrow screen alone and reaches only the command listener.
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, 1, open1, 0, open1.length)), "open before press");
+            checkEq(1, rt.drainClientCommands(), "drained open before press");
+            int screenEvents = events.size();
+            int commands = legacyCalls.get();
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, HostCoreRuntime.OPEN_SCREEN_FLAG_RESPAWN, close1, 0, close1.length)),
+                "push respawn press");
+            checkEq(1, rt.drainClientCommands(), "drained respawn press");
+            check(rt.isActiveScreenOpen(), "a button press closes no screen");
+            checkEq(screenEvents, events.size(), "a button press is no screen event");
+            checkEq(commands + 1, legacyCalls.get(), "a button press reaches the command listener");
+            checkEq(4, HostCoreRuntime.pressedScreenButtons(4), "respawn press");
+            checkEq(8, HostCoreRuntime.pressedScreenButtons(8), "leave bed press");
+            checkEq(0, HostCoreRuntime.pressedScreenButtons(5), "an open never presses");
+            checkEq(0, HostCoreRuntime.pressedScreenButtons(2), "a container close never presses");
+            check(!HostCoreRuntime.closesContainerScreen(4), "a press closes no container");
+            checkEq(8, HostCoreRuntime.screenButtonBits(true, false), "death screen");
+            checkEq(16, HostCoreRuntime.screenButtonBits(false, true), "sleeping screen");
+            checkEq(0, HostCoreRuntime.screenButtonBits(false, false), "no button");
+
             // 6. Works with null listener and clears state on shutdown.
             rt.setClientCommandListener(null);
             check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(

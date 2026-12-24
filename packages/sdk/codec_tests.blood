@@ -511,6 +511,7 @@ test "every operation keeps its number" {
     ])
     check_opcodes(abi_vtable.SVC_INPUT_WRITE, [
         OP_INPUT_WRITE_ACTION_SET_HELD, OP_INPUT_WRITE_ACTION_CLICK, OP_INPUT_WRITE_TURN_VIEW,
+        OP_INPUT_WRITE_RESPAWN, OP_INPUT_WRITE_LEAVE_BED,
     ])
     check_opcodes(abi_vtable.SVC_MENU_WRITE, [
         OP_MW_MENU_CLICK, OP_MW_MENU_BUTTON, OP_MW_MENU_PLACE_RECIPE, OP_MW_MENU_SELECT_TRADE,
