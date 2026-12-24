@@ -1157,6 +1157,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         let mo: [MenuOffer; 2] = [menu_offer_empty(); 2]
                         assert Ui.menu_offers(mut mo) == 0u32
                         let hb: [u8; 8] = [0u8; 8]
+                        assert Ui.menu_title(mut hb) == 0u32
                         assert Ui.client_message_next(0u64, mut hb) is .None
                         assert Ui.boss_bar(0u32, mut hb) is .None
                         assert Ui.sidebar_line(0u32, mut hb) is .None
@@ -4345,6 +4346,44 @@ test "issue_314_bmod_world_info_sign_text_and_server_address" {
         assert calls_before_deny == calls_after_deny
     }
     assert std.sync.Shared.with_mutex<Meta314MockState, u32>(ms, |mut st: Meta314MockState| -> u32 { st.denied }) == 3u32
+}
+
+priv layer MenuTitleMockInvoker(claimed: u32): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_UI && op == OP_UI_MENU_TITLE
+        assert in_bytes.len() == 4u64
+        let max_b: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        assert out_buf.len() == 8u64 + max_b && max_b <= MENU_TITLE_MAX_BYTES.to_u64()
+        let title: [u8] = "Large Chest"
+        let n: u64 = copy_bytes_into(title, mut out_buf[8u64..(8u64 + max_b)])
+        wire.put_u32_le(mut out_buf, 0u64, title.len().to_u32())
+        wire.put_u32_le(mut out_buf, 4u64, n.to_u32() + claimed)
+        (8u64 + n).to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn menu_title_probe(ctx: VtableCallCtx, mut out: [u8]) -> u32 needs { VtableInvoker } {
+    provide { Ui = BmodUiLayer(ctx) } { Ui.menu_title(mut out) }
+}
+
+test "bmod_menu_title_truncates_and_fails_closed_without_allocating" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_UI)
+    let none: [u8; 0] = []
+    let buf: [u8; 600] = [0u8; 600]
+    provide { VtableInvoker = MenuTitleMockInvoker(0u32) } {
+        assert menu_title_probe(ctx, mut none) == 11u32
+        assert menu_title_probe(ctx, mut buf[0u64..5u64]) == 11u32
+        assert std.bytes.eq(buf[0u64..5u64], "Large") && buf[5u64] == 0u8
+        assert menu_title_probe(ctx, mut buf) == 11u32
+        assert std.bytes.eq(buf[0u64..11u64], "Large Chest")
+        assert menu_title_probe(mock_ctx(abi_vtable.SVC_BIT_CORE), mut buf) == 0u32
+    }
+    // A reply that claims more bytes than it carries is refused.
+    provide { VtableInvoker = MenuTitleMockInvoker(1u32) } {
+        assert menu_title_probe(ctx, mut buf) == 0u32
+    }
 }
 
 priv struct Vel319MockState {

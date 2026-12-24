@@ -665,7 +665,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 283u32
+        assert total_ops == 284u32
 
         // Contiguous Data opcodes through OP_DATA_REGISTRY_IDS (0x0A06) and bounds check at 0x0A07.
         let data_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA)
@@ -692,7 +692,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_SPREAD) == au_bit
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, 0x0D07u32) == 0u64
 
-        // Contiguous Ui opcodes through OP_UI_BOOK_EDITOR (0x0538) and bounds check at 0x0539.
+        // Contiguous Ui opcodes through OP_UI_MENU_TITLE (0x0539) and bounds check at 0x053A.
         let ui_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_UI)
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_CLIENT_MESSAGE_NEXT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOSS_BAR) == ui_bit
@@ -700,13 +700,14 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_DETAILS) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_ENCHANTMENTS) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_TEXT) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_TITLE) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_RECIPES_REVISION) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_RECIPES) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_RECIPE_INGREDIENT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SERVER_ADDRESS) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SIGN_EDITOR) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOOK_EDITOR) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0539u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x053Au32) == 0u64
 
         // Contiguous WorldRead opcodes through OP_WR_TERRAIN_SAMPLE_REQ (0x073B) and bounds check at 0x073C.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -11812,7 +11813,7 @@ test "issue_123_menu_mirror_and_menu_write_vtable" {
             offer_count: 0u32,
         }
         let snap_buf: [u8; 256] = [0u8; 256]
-        let snap_n: u64 = rt_menu_encode_open(mut snap_buf, exp_info, carried, slots, data, no_offers)
+        let snap_n: u64 = rt_menu_encode_open(mut snap_buf, exp_info, carried, slots, data, no_offers, "")
         assert snap_n == 64u64 + 3u64 * 24u64 + 4u64 * 4u64
         assert dual_ring_push(mm_addr, snap_buf[0u64..snap_n])
 
@@ -11937,7 +11938,7 @@ test "issue_123_menu_mirror_and_menu_write_vtable" {
             data_count: 4u32,
             offer_count: 0u32,
         }
-        let next_n: u64 = rt_menu_encode_open(mut snap_buf, next_info, marrow.stack_handle_empty(), slots, data, no_offers)
+        let next_n: u64 = rt_menu_encode_open(mut snap_buf, next_info, marrow.stack_handle_empty(), slots, data, no_offers, "")
         assert dual_ring_push(mm_addr, snap_buf[0u64..next_n])
         assert rt_sync_menu_mirror_from_bridge(mut b_u) == 1u32
         assert b_u.menu.pending.len() == 0u64
@@ -11964,10 +11965,118 @@ test "issue_123_menu_mirror_and_menu_write_vtable" {
     }
 }
 
+test "menu_title_follows_the_mirrored_menu" {
+    provide { sys.SysC, RtC } {
+        let mm_len: u64 = dual_ring_total_bytes(8192u64)
+        let mm_addr: u64 = RtC.mrt_alloc_zero(mm_len)
+        assert mm_addr != 0u64
+        defer RtC.mrt_free(mm_addr)
+        assert dual_ring_init(mm_addr, 8192u64)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.config.insert(CFG_MENU_MIRROR_RING.clone(), "${mm_addr}:${mm_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_a: u32 = 4u32
+        let slot_nocap: u32 = 5u32
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI
+        RtC.mrt_slot_caps_set(slot_a, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+        let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_a, granted_caps: caps,
+        }
+
+        let req4: [u8; 4] = [0u8; 4]
+        let out8: [u8; 8] = [0u8; 8]
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_nocap, marrow.OP_UI_MENU_TITLE, req4, mut out8) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_MENU_TITLE, req4[0u64..3u64], mut out8) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_MENU_TITLE, req4, mut out8[0u64..7u64]) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        let info: marrow.MenuInfo = marrow.MenuInfo {
+            menu_type_hash: 0u64, container_id: 3i32, state_id: 1i32,
+            slot_count: 0u32, player_slot_count: 0u32, data_count: 1u32, offer_count: 1u32,
+        }
+        let empty: marrow.StackHandle = marrow.stack_handle_empty()
+        let no_slots: [marrow.StackHandle; 0] = []
+        let offers: [marrow.MenuOffer; 1] = [marrow.menu_offer_empty()]
+        let rec: [u8; 1024] = [0u8; 1024]
+        let none: [u8; 0] = []
+        let buf: [u8; 600] = [0u8; 600]
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Ui = marrow.BmodUiLayer(ctx) } {
+                assert marrow.Ui.menu_title(mut buf) == 0u32
+
+                let n1: u64 = rt_menu_encode_open(mut rec, info, empty, no_slots, [5i32], offers, "Shop 1/9")
+                assert n1 == 64u64 + 4u64 + 104u64 + 8u64
+                assert dual_ring_push(mm_addr, rec[0u64..n1])
+                assert marrow.Ui.menu_title(mut none) == 8u32
+                assert marrow.Ui.menu_title(mut buf[0u64..4u64]) == 8u32
+                assert std.bytes.eq(buf[0u64..5u64], [0x53u8, 0x68u8, 0x6Fu8, 0x70u8, 0u8])
+                assert marrow.Ui.menu_info() == .Some(info)
+
+                // Reopened under the same container_id: the old title is gone.
+                let n2: u64 = rt_menu_encode_open(mut rec, info, empty, no_slots, [5i32], offers, "Page 2")
+                assert dual_ring_push(mm_addr, rec[0u64..n2])
+                assert marrow.Ui.menu_title(mut buf) == 6u32
+                assert std.bytes.eq(buf[0u64..6u64], "Page 2")
+
+                // Refused without touching the menu: a wrong length, invalid UTF-8, a title on a closed menu.
+                assert dual_ring_push(mm_addr, rec[0u64..(n2 - 1u64)])
+                rec[n2 - 1u64] = 0xFFu8
+                assert dual_ring_push(mm_addr, rec[0u64..n2])
+                let closed: [u8; 40] = [0u8; 40]
+                assert rt_menu_encode_closed(mut closed)
+                closed[6u64] = 1u8
+                assert dual_ring_push(mm_addr, closed)
+                assert marrow.Ui.menu_title(mut buf) == 6u32
+                assert std.bytes.eq(buf[0u64..6u64], "Page 2")
+
+                // The longest title fits, a longer one is not encoded.
+                let max: Vec<u8> = Vec.filled<u8>(marrow.MENU_TITLE_MAX_BYTES.to_u64() + 1u64, 0x41u8)
+                assert rt_menu_encode_open(mut rec, info, empty, no_slots, [5i32], offers, max.view_of()) == 0u64
+                let n3: u64 = rt_menu_encode_open(mut rec, info, empty, no_slots, [5i32], offers, max.view_of()[0u64..512u64])
+                assert dual_ring_push(mm_addr, rec[0u64..n3])
+                assert marrow.Ui.menu_title(mut buf) == 512u32
+                assert buf[511u64] == 0x41u8 && buf[512u64] == 0u8
+
+                let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+                bs.is_server_hook = true
+                rt_slot_put<HostBridge>(bh, move bs)
+                assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_MENU_TITLE, req4, mut out8) == abi_vtable.SVC_ERR_DENIED
+                let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+                bc.is_server_hook = false
+                rt_slot_put<HostBridge>(bh, move bc)
+
+                assert rt_menu_encode_closed(mut closed)
+                assert dual_ring_push(mm_addr, closed)
+                assert marrow.Ui.menu_title(mut buf) == 0u32
+
+                // Closing from a mod drops the title before the host reports the closed screen.
+                assert dual_ring_push(mm_addr, rec[0u64..n3])
+                assert marrow.Ui.menu_title(mut none) == 512u32
+                let bl: HostBridge = rt_slot_take<HostBridge>(bh)
+                rt_menu_close_local(mut bl)
+                rt_slot_put<HostBridge>(bh, move bl)
+                assert marrow.Ui.menu_title(mut none) == 0u32
+            }
+        }
+    }
+}
+
 test "issue_123_merchant_offers_and_select_trade_vtable" {
     provide { sys.SysC, RtC } {
-        assert MMN1_MAX_RECORD_BYTES == 64u64 + 512u64 * 24u64 + 256u64 * 4u64 + 128u64 * 104u64
-        assert MMN1_MAX_RECORD_BYTES == 26688u64
+        assert MMN1_MAX_RECORD_BYTES == 64u64 + 512u64 * 24u64 + 256u64 * 4u64 + 128u64 * 104u64 + 512u64
+        assert MMN1_MAX_RECORD_BYTES == 27200u64
 
         let mm_len: u64 = dual_ring_total_bytes(8192u64)
         let mm_addr: u64 = RtC.mrt_alloc_zero(mm_len)
@@ -12027,7 +12136,7 @@ test "issue_123_merchant_offers_and_select_trade_vtable" {
             offer_count: 0u32,
         }
         let small_buf: [u8; 512] = [0u8; 512]
-        let cn: u64 = rt_menu_encode_open(mut small_buf, chest_info, marrow.stack_handle_empty(), no_slots, no_data, no_offers)
+        let cn: u64 = rt_menu_encode_open(mut small_buf, chest_info, marrow.stack_handle_empty(), no_slots, no_data, no_offers, "")
         assert cn == 64u64
         assert dual_ring_push(mm_addr, small_buf[0u64..cn])
 
@@ -12089,7 +12198,7 @@ test "issue_123_merchant_offers_and_select_trade_vtable" {
             data_count: 0u32,
             offer_count: 2u32,
         }
-        let mn: u64 = rt_menu_encode_open(mut small_buf, merch_info, marrow.stack_handle_empty(), no_slots, no_data, offers)
+        let mn: u64 = rt_menu_encode_open(mut small_buf, merch_info, marrow.stack_handle_empty(), no_slots, no_data, offers, "")
         assert mn == 64u64 + 2u64 * 104u64
 
         // Corrupt offer flags bit must be rejected without mutating existing state.
@@ -12163,7 +12272,7 @@ test "issue_123_merchant_offers_and_select_trade_vtable" {
             offer_count: 20u32,
         }
         let big_buf: Vec<u8> = Vec.filled<u8>(64u64 + 20u64 * 104u64, 0u8)
-        let bn: u64 = rt_menu_encode_open(mut big_buf.view_of_mut(), many_info, marrow.stack_handle_empty(), no_slots, no_data, many)
+        let bn: u64 = rt_menu_encode_open(mut big_buf.view_of_mut(), many_info, marrow.stack_handle_empty(), no_slots, no_data, many, "")
         assert bn == 64u64 + 20u64 * 104u64
         assert dual_ring_push(mm_addr, big_buf.view_of()[0u64..bn])
 
@@ -13848,7 +13957,7 @@ test "issue_255_player_and_menu_item_details_rings_and_vtable" {
             slot_count: 2u32, player_slot_count: 0u32, data_count: 0u32, offer_count: 0u32,
         }
         let snap: [u8; 256] = [0u8; 256]
-        let sn: u64 = rt_menu_encode_open(mut snap, info12, marrow.stack_handle_empty(), [sh, sh], [], [])
+        let sn: u64 = rt_menu_encode_open(mut snap, info12, marrow.stack_handle_empty(), [sh, sh], [], [], "")
         assert sn > 0u64 && dual_ring_push(mm_addr, snap[0u64..sn])
 
         // Push a stale cid=11 record, then a fresh cid=12 record for slot 0 and slot 1.
@@ -13911,7 +14020,7 @@ test "issue_255_player_and_menu_item_details_rings_and_vtable" {
                 assert std.text.from_utf8_lossy(mbuf.view_of()[0u64..320u64]) == long_page
 
                 // Emptying slot 1 in MMN1 clears its details immediately.
-                let sn2: u64 = rt_menu_encode_open(mut snap, info12, marrow.stack_handle_empty(), [sh, marrow.stack_handle_empty()], [], [])
+                let sn2: u64 = rt_menu_encode_open(mut snap, info12, marrow.stack_handle_empty(), [sh, marrow.stack_handle_empty()], [], [], "")
                 assert dual_ring_push(mm_addr, snap[0u64..sn2])
                 assert marrow.Ui.menu_item_details(1u32) is .None
                 assert marrow.Ui.menu_item_details(0u32).is_some()
@@ -15569,7 +15678,7 @@ test "issue_344_screen_text_and_anvil_rename_vtable" {
             menu_type_hash: std.hash.xxh64("minecraft:generic_9x3", 0u64),
             container_id: 30i32, state_id: 1i32, slot_count: 1u32, player_slot_count: 0u32, data_count: 0u32, offer_count: 0u32,
         }
-        let cn: u64 = rt_menu_encode_open(mut snap, chest_info, marrow.stack_handle_empty(), [pick], no_data, no_offers)
+        let cn: u64 = rt_menu_encode_open(mut snap, chest_info, marrow.stack_handle_empty(), [pick], no_data, no_offers, "")
         assert dual_ring_push(mm_addr, snap[0u64..cn])
         provide { marrow.VtableInvoker = LtMrtInvoker } {
             provide { marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_a) } {
@@ -15581,7 +15690,7 @@ test "issue_344_screen_text_and_anvil_rename_vtable" {
             container_id: 31i32, state_id: 1i32, slot_count: 3u32, player_slot_count: 0u32, data_count: 0u32, offer_count: 0u32,
         }
         let empty_slots: [marrow.StackHandle; 3] = [marrow.stack_handle_empty(), marrow.stack_handle_empty(), marrow.stack_handle_empty()]
-        let an0: u64 = rt_menu_encode_open(mut snap, anvil_info, marrow.stack_handle_empty(), empty_slots, no_data, no_offers)
+        let an0: u64 = rt_menu_encode_open(mut snap, anvil_info, marrow.stack_handle_empty(), empty_slots, no_data, no_offers, "")
         assert dual_ring_push(mm_addr, snap[0u64..an0])
         provide { marrow.VtableInvoker = LtMrtInvoker } {
             provide { marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_a) } {
@@ -15589,7 +15698,7 @@ test "issue_344_screen_text_and_anvil_rename_vtable" {
             }
         }
         let full_slots: [marrow.StackHandle; 3] = [pick, marrow.stack_handle_empty(), marrow.stack_handle_empty()]
-        let an1: u64 = rt_menu_encode_open(mut snap, anvil_info, marrow.stack_handle_empty(), full_slots, no_data, no_offers)
+        let an1: u64 = rt_menu_encode_open(mut snap, anvil_info, marrow.stack_handle_empty(), full_slots, no_data, no_offers, "")
         assert dual_ring_push(mm_addr, snap[0u64..an1])
         provide { marrow.VtableInvoker = LtMrtInvoker } {
             provide { marrow.MenuWrite = marrow.BmodMenuWriteLayer(ctx_a) } {

@@ -294,14 +294,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private static final int MMN1_MAGIC = 0x314E_4D4D;
     private static final int MMN1_FLAG_OPEN = 1 << 0;
+    private static final int MMN1_TITLE_LEN_SHIFT = 16;
     private static final int MMN1_HEADER_BYTES = 40;
     private static final int MMN1_OPEN_PREFIX_BYTES = 64;
     private static final int MENU_MAX_SLOTS = 512;
     private static final int MENU_MAX_DATA_SLOTS = 256;
     private static final int MENU_MAX_OFFERS = 128;
     private static final int MENU_OFFER_BYTES = 104;
+    private static final int MENU_TITLE_MAX_BYTES = 512;
     private static final int MMN1_MAX_RECORD_BYTES =
-        MMN1_OPEN_PREFIX_BYTES + MENU_MAX_SLOTS * 24 + MENU_MAX_DATA_SLOTS * 4 + MENU_MAX_OFFERS * MENU_OFFER_BYTES;
+        MMN1_OPEN_PREFIX_BYTES + MENU_MAX_SLOTS * 24 + MENU_MAX_DATA_SLOTS * 4 + MENU_MAX_OFFERS * MENU_OFFER_BYTES
+            + MENU_TITLE_MAX_BYTES;
     private static final int MMA1_MAGIC = 0x3141_4D4D;
     private static final int MMA1_RECORD_BYTES = 24;
     private static final int MMA1_OP_CLICK = 1;
@@ -6593,10 +6596,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         int offerCount = offers != null ? Math.min(offers.size(), MENU_MAX_OFFERS) : 0;
         int dataBase = MMN1_OPEN_PREFIX_BYTES + slotCount * 24;
         int offerBase = dataBase + dataCount * 4;
-        int total = offerBase + offerCount * MENU_OFFER_BYTES;
+        // The title shares the record with the slots, so a reopened menu never shows its old title.
+        byte[] title = runtime.isHudMirrorActive()
+            ? plainHudText(mc.gui.screen().getTitle()).getBytes(StandardCharsets.UTF_8)
+            : null;
+        int titleLen = com.marrow.hostcore.HudBridgeCodec.utf8TruncateLen(title, MENU_TITLE_MAX_BYTES);
+        int titleBase = offerBase + offerCount * MENU_OFFER_BYTES;
+        int total = titleBase + titleLen;
         byte[] buf = menuSnapBuf;
         putLe32(buf, 0, MMN1_MAGIC);
-        putLe32(buf, 4, MMN1_FLAG_OPEN);
+        putLe32(buf, 4, MMN1_FLAG_OPEN | titleLen << MMN1_TITLE_LEN_SHIFT);
         putLe64(buf, 8, menuTypeHash(menu));
         putLe32(buf, 16, menu.containerId);
         putLe32(buf, 20, menu.getStateId());
@@ -6614,6 +6623,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         for (int i = 0; i < offerCount; i++) {
             putMenuOffer(buf, offerBase + i * MENU_OFFER_BYTES, offers.get(i));
+        }
+        if (titleLen > 0) {
+            System.arraycopy(title, 0, buf, titleBase, titleLen);
         }
         long snapHash = Xxh64.hash(buf, 0, total, 0L);
         boolean menuSnapSynced = true;

@@ -772,6 +772,16 @@ pub shareable service Ui {
     /// Returns metadata for the local client's currently open container menu screen,
     /// or `.None` when no container menu screen is open.
     fn menu_info() -> Option<MenuInfo>
+    /// Copies up to `out.len()` plain UTF-8 bytes of the open client container screen's title (such as
+    /// `Large Chest`, or the name a server gave its menu) into `out` and returns the full retained
+    /// byte length (up to `MENU_TITLE_MAX_BYTES`), even when `out` is smaller. Pass an empty `out` to
+    /// query the required length.
+    ///
+    /// The text is in the player's language, with legacy formatting codes stripped. It changes together
+    /// with `menu_info` and `menu_slots`, also when a server reopens a menu under the same
+    /// `container_id`. The player's own inventory is titled `Crafting`. Returns `0` when no menu is
+    /// open or its title is empty. Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn menu_title(mut out: [u8]) -> u32
     /// Copies up to `out.len()` slot stacks from the open client container menu into `out`
     /// and returns the number of slots written (`0` when no menu is open or `out` is empty).
     fn menu_slots(mut out: [StackHandle]) -> u32
@@ -1052,6 +1062,8 @@ pub const MENU_MAX_SLOTS: u32 = 512u32
 pub const MENU_MAX_DATA_SLOTS: u32 = 256u32
 /// Maximum number of merchant trade offers mirrored in a single open-menu snapshot.
 pub const MENU_MAX_OFFERS: u32 = 128u32
+/// Maximum plain UTF-8 bytes retained for the open menu's title (`Ui.menu_title`, clamped on a UTF-8 boundary).
+pub const MENU_TITLE_MAX_BYTES: u32 = 512u32
 /// Maximum number of queued `MenuWrite` actions retained before new calls return `false`.
 pub const MENU_MAX_PENDING_ACTIONS: u64 = 256u64
 /// Maximum UTF-16 code units allowed in `MenuWrite.menu_rename` (`AnvilMenu.MAX_NAME_LENGTH`).

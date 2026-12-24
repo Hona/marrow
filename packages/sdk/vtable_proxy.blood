@@ -5124,6 +5124,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.menu_carried = stack_handle_empty()
             st.menu_data.clear()
             st.menu_offers.clear()
+            st.menu_title.clear()
             st.menu_item_details.clear()
             st.menu_actions.clear()
             true
@@ -5253,6 +5254,21 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, Option<MenuInfo>>(s, |mut st: SimState| -> Option<MenuInfo> {
             st.menu_info
         })
+    }
+    fn menu_title(mut out: [u8]) -> u32 {
+        let hard: u64 = MENU_TITLE_MAX_BYTES.to_u64()
+        let want: u64 = if out.len() < hard { out.len() } else { hard }
+        let (full_len, buf): (u32, [u8; 512]) = std.sync.Shared.with_mutex<SimState, (u32, [u8; 512])>(
+            s,
+            |mut st: SimState| -> (u32, [u8; 512]) {
+                let tmp: [u8; 512] = [0u8; 512]
+                let _n: u64 = copy_bytes_into(st.menu_title.view_of(), mut tmp)
+                (st.menu_title.len().to_u32(), tmp)
+            },
+        )
+        let n: u64 = if full_len.to_u64() < want { full_len.to_u64() } else { want }
+        let _w: u64 = copy_bytes_into(buf[0u64..n], mut out)
+        full_len
     }
     fn menu_slots(mut out: [StackHandle]) -> u32 {
         let cap: u64 = out.len()
@@ -6984,6 +7000,7 @@ pub fn sim_set_menu(
         st.menu_carried = carried
         st.menu_data = move d_copy
         st.menu_offers.clear()
+        st.menu_title.clear()
         st.menu_item_details.clear()
         st.gui_screen_open = true
     })
@@ -7014,6 +7031,17 @@ pub fn sim_set_menu_offers(
                 offer_count: oc.to_u32()
             })
             st.menu_offers = move o_copy
+        }
+    })
+}
+
+/// Sets the title of the currently open simulated client menu, truncated on a UTF-8 boundary to
+/// `MENU_TITLE_MAX_BYTES`. Does nothing when no menu is open; `sim_set_menu` clears it.
+pub fn sim_set_menu_title(s: std.sync.Shared<std.sync.Mutex<SimState>>, title: str) {
+    let bytes: Vec<u8> = sim_copy_utf8_clamped(title, MENU_TITLE_MAX_BYTES)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if st.menu_info.is_some() {
+            st.menu_title = move bytes
         }
     })
 }
@@ -7376,6 +7404,7 @@ pub fn sim_close_menu(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.menu_carried = stack_handle_empty()
         st.menu_data.clear()
         st.menu_offers.clear()
+        st.menu_title.clear()
         st.menu_item_details.clear()
         st.menu_actions.clear()
         st.menu_renamed = .None

@@ -7604,6 +7604,7 @@ priv fn svc_dispatch_decoded(
             || op == marrow.OP_UI_MENU_ITEM_DETAILS
             || op == marrow.OP_UI_MENU_ITEM_ENCHANTMENTS
             || op == marrow.OP_UI_MENU_ITEM_TEXT
+            || op == marrow.OP_UI_MENU_TITLE
             || op == marrow.OP_UI_RECIPES_REVISION
             || op == marrow.OP_UI_RECIPES
             || op == marrow.OP_UI_RECIPE_INGREDIENT
@@ -7624,6 +7625,7 @@ priv fn svc_dispatch_decoded(
                 || op == marrow.OP_UI_MENU_ITEM_DETAILS
                 || op == marrow.OP_UI_MENU_ITEM_ENCHANTMENTS
                 || op == marrow.OP_UI_MENU_ITEM_TEXT
+                || op == marrow.OP_UI_MENU_TITLE
             {
                 svc_dispatch_ui_menu(bh, op, in_bytes, out_ptr, out_cap)
             } else if op == marrow.OP_UI_CLIENT_MESSAGE_NEXT
@@ -8373,6 +8375,26 @@ priv fn svc_dispatch_ui_menu(
         }
         rt_box_put<HostBridge>(bh, move b_bx)
         svc_reply_item_text(out_ptr, out_cap, total, rm, tmp.view_of())
+    } else if op == marrow.OP_UI_MENU_TITLE {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let max_bytes: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl[0u64])
+        let avail: u64 = b_sl[0u64].menu.title.len()
+        let fit: u64 = out_cap.to_u64() - 8u64
+        let n0: u64 = if avail < max_bytes { avail } else { max_bytes }
+        let copied: u64 = if n0 < fit { n0 } else { fit }
+        let hdr: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut hdr, 0u64, avail.to_u32())
+        wire.put_u32_le(mut hdr, 4u64, copied.to_u32())
+        svc_reply_hdr_payload(out_ptr, out_cap, hdr, b_sl[0u64].menu.title.view_of()[0u64..copied])
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

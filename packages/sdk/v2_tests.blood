@@ -2339,6 +2339,40 @@ test "issue_123_sim_host_menu_read_and_write" {
     })
 }
 
+test "sim_host_menu_title" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+    let none: [u8; 0] = []
+    let buf: [u8; 600] = [0u8; 600]
+
+    // No open menu: nothing to read, and a title cannot be set.
+    sim_set_menu_title(s, "Shop")
+    provide { SimHost(s) } { assert Ui.menu_title(mut none) == 0u32 }
+
+    sim_set_menu(s, 0u64, 7i32, 1i32, 0u32, [], stack_handle_empty(), [])
+    provide { SimHost(s) } { assert Ui.menu_title(mut buf) == 0u32 }
+    sim_set_menu_title(s, "Shop 2/9")
+    provide { SimHost(s) } {
+        assert Ui.menu_title(mut none) == 8u32
+        assert Ui.menu_title(mut buf[0u64..4u64]) == 8u32
+        assert std.bytes.eq(buf[0u64..5u64], [0x53u8, 0x68u8, 0x6Fu8, 0x70u8, 0u8])
+        assert Ui.menu_title(mut buf) == 8u32
+        assert std.bytes.eq(buf[0u64..8u64], "Shop 2/9")
+    }
+
+    // 171 snowmen are 513 bytes: cut before the last one, not inside it.
+    let long: str = ""
+    for _i in 0u32..171u32 { long.push("\u{2603}") }
+    sim_set_menu_title(s, long)
+    provide { SimHost(s) } {
+        assert Ui.menu_title(mut buf) == 510u32
+        assert std.bytes.is_valid_utf8(buf[0u64..510u64])
+    }
+
+    sim_close_menu(s)
+    provide { SimHost(s) } { assert Ui.menu_title(mut none) == 0u32 }
+}
+
 test "issue_123_sim_host_merchant_offers_and_select_trade" {
     let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
     defer sim_close(move s)
@@ -4095,7 +4129,7 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 283u32
+    assert SDK_OP_COUNT == 284u32
     assert is_compatible_sdk_schema_hash(0x3D717BA9B4839787u64)
     assert is_compatible_sdk_schema_hash(0x4E4334C41CCFC5A3u64)
     assert is_compatible_sdk_schema_hash(0x6FD2F79DE4293254u64)

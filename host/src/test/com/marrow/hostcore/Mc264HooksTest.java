@@ -5768,19 +5768,20 @@ public final class Mc264HooksTest {
             check(rt.publishMenuMirrorSnapshot(mmn1, 0, mmn1.length), "publishMenuMirrorSnapshot enqueued");
             OffHeapRegion mmRegion = rt.menuMirrorRing();
             check(mmRegion != null, "menuMirrorRing allocated");
-            int mmn1MaxBytes = 64 + 512 * 24 + 256 * 4 + 128 * 104;
-            check(mmn1MaxBytes == 26688 && mmn1MaxBytes * 2L < HostCoreRuntime.MENU_MIRROR_RING_CAPACITY,
-                "max MMN1 snapshot (with 128 offers) fits twice inside 64 KiB ring");
+            int mmn1MaxBytes = 64 + 512 * 24 + 256 * 4 + 128 * 104 + 512;
+            check(mmn1MaxBytes == 27200 && mmn1MaxBytes * 2L < HostCoreRuntime.MENU_MIRROR_RING_CAPACITY,
+                "max MMN1 snapshot (with 128 offers and a 512 B title) fits twice inside 64 KiB ring");
             byte[] mmn1Max = new byte[mmn1MaxBytes];
             mmn1Max[0] = 'M'; mmn1Max[1] = 'M'; mmn1Max[2] = 'N'; mmn1Max[3] = '1';
             mmn1Max[4] = 1; // MMN1_FLAG_OPEN
+            mmn1Max[7] = 2; // title_len = 512
             mmn1Max[36] = (byte) 128; // offer_count = 128
             check(rt.publishMenuMirrorSnapshot(mmn1Max, 0, mmn1Max.length), "publishMenuMirrorSnapshot max-size enqueued");
             DualSpscRing mmRing = DualSpscRing.attach(mmRegion);
             byte[] mmPop = new byte[mmn1MaxBytes];
             check(mmRing.tryPop(mmPop) == 40, "menuMirrorRing pops 40 B closed MMN1");
             check(mmRing.tryPop(mmPop) == mmn1MaxBytes && (mmPop[36] & 0xFF) == 128,
-                "menuMirrorRing pops 26688 B max MMN1 with offer_count=128");
+                "menuMirrorRing pops 27200 B max MMN1 with offer_count=128");
             OffHeapRegion maRegion = rt.menuActionRing();
             check(maRegion != null, "menuActionRing allocated");
             DualSpscRing maRing = DualSpscRing.attach(maRegion);

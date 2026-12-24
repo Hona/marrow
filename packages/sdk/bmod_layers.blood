@@ -2561,6 +2561,20 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         }
         decode_menu_info(out[1u64..33u64])
     }
+    fn menu_title(mut out: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return 0u32
+        }
+        let hard: u64 = MENU_TITLE_MAX_BYTES.to_u64()
+        let max_bytes: u64 = if out.len() < hard { out.len() } else { hard }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, max_bytes.to_u32())
+        let resp: [u8; 520] = [0u8; 520]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_MENU_TITLE, req, mut resp[0u64..(8u64 + max_bytes)]) else {
+            return 0u32
+        }
+        bmod_decode_item_text_slice(resp[0u64..n], max_bytes, mut out)
+    }
     fn menu_slots(mut out: [StackHandle]) -> u32 {
         bmod_call_stack_handle_list(ctx, abi_vtable.SVC_UI, OP_UI_MENU_SLOTS, mut out)
     }

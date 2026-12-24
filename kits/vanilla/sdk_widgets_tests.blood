@@ -887,6 +887,7 @@ priv layer VtestFracUi(
     fn open_local_screen(screen_id: u16) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.open_local_screen(screen_id) } }
     fn close_local_screen() -> bool { provide { marrow.SimHost(s) } { marrow.Ui.close_local_screen() } }
     fn menu_info() -> Option<marrow.MenuInfo> { provide { marrow.SimHost(s) } { marrow.Ui.menu_info() } }
+    fn menu_title(mut out: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_title(mut out) } }
     fn menu_slots(mut out: [marrow.StackHandle]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_slots(mut out) } }
     fn menu_carried() -> marrow.StackHandle { provide { marrow.SimHost(s) } { marrow.Ui.menu_carried() } }
     fn menu_data(mut out: [i32]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_data(mut out) } }
@@ -1204,6 +1205,7 @@ priv layer VtestClipUi(
     fn open_local_screen(screen_id: u16) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.open_local_screen(screen_id) } }
     fn close_local_screen() -> bool { provide { marrow.SimHost(s) } { marrow.Ui.close_local_screen() } }
     fn menu_info() -> Option<marrow.MenuInfo> { provide { marrow.SimHost(s) } { marrow.Ui.menu_info() } }
+    fn menu_title(mut out: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_title(mut out) } }
     fn menu_slots(mut out: [marrow.StackHandle]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_slots(mut out) } }
     fn menu_carried() -> marrow.StackHandle { provide { marrow.SimHost(s) } { marrow.Ui.menu_carried() } }
     fn menu_data(mut out: [i32]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_data(mut out) } }
