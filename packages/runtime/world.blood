@@ -504,6 +504,7 @@ priv fn rtw_is_loaded(b: HostBridge, dim: i32, cx: i32, cz: i32) -> bool {
 
 priv fn rtw_set_block(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, state_id: u32) needs { sys.SysC } {
     if rt_bridge_uses_live_world(b) {
+        world_mirror.ensure_spare_pages(mut b.world_mirror.chunks, 1u64)
         let _ok: bool = world_mirror.set_block(mut b.world_mirror.chunks, dim, x, y, z, state_id)
     } else {
         let idx: u64 = rt_ensure_dim_idx(mut b.sim, dim)
@@ -569,6 +570,7 @@ priv fn rtw_fill_box(
                 let yi: i32 = yy.to_i32()
                 let zi: i32 = zz.to_i32()
                 if live {
+                    world_mirror.ensure_spare_pages(mut b.world_mirror.chunks, 1u64)
                     let _ok: bool = world_mirror.set_block(mut b.world_mirror.chunks, dim, xi, yi, zi, state_id)
                 } else {
                     let pos: u64 = marrow.pack_block_pos(xi, yi, zi)

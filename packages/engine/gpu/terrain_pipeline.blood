@@ -388,9 +388,7 @@ pub struct VesselRegionSlot {
     pub active_mesh_count: u32,
     /// Number of translucent sections exceeding `sorter.max_quads` (forces `shared_ebo` fallback).
     pub tl_overflow_sections: u32,
-    /// CPU-side byte mirror matching `arena.capacity_bytes` for growth and `ArenaCopyOp` replay.
-    priv cpu_vbo: Vec<u8>,
-    /// CPU-side byte mirror for parallel 2 B/vertex `mc_Entity` IDs (1/10 of `cpu_vbo`).
+    /// CPU-side byte mirror for parallel 2 B/vertex `mc_Entity` IDs (1/10 of region VBO, empty when unshaded).
     priv cpu_entity_vbo: Vec<u8>,
     /// Per-slot (`0..256`) tracked presence flag.
     priv sec_tracked: Vec<bool>,
@@ -471,50 +469,125 @@ priv fn vtp_empty_locs() -> VtpUniformLocs {
 }
 
 /// Compact interior-only voxel snapshot stored for `chunk`-free raw section ingestion.
+/// Uniform block and light planes store only a scalar value and consume zero pooled page bytes.
 priv struct VtpRawSection {
     /// Dimension-qualified section coordinate key.
     pub key: chunk.SectionKey,
-    /// Interior `16x16x16` resolved block state IDs in `YZX` order (`0 = air`).
-    pub block_id: [u16; 4096],
-    /// Interior `16x16x16` packed light nibbles (low = block, high = sky) in `YZX` order.
-    pub light: [u8; 4096],
-    /// Optional `4x4x4` `YZX` biome IDs resolved against `Mmdl2Pack.biomes` during rebuild.
-    pub biome_ids: [u32; 64],
+    /// Index into `VtpRawSectionStore.block_pages` (`4,096` `u16` per page), or `VTP_RAW_EMPTY` when uniform.
+    pub block_page: u32,
+    /// Index into `VtpRawSectionStore.light_pages` (`4,096` `u8` per page), or `VTP_RAW_EMPTY` when uniform.
+    pub light_page: u32,
+    /// Uniform block state ID when `block_page == VTP_RAW_EMPTY`.
+    pub uniform_block: u16,
+    /// Uniform packed light byte (low = block, high = sky) when `light_page == VTP_RAW_EMPTY`.
+    pub uniform_light: u8,
     /// True when `biome_ids` contains valid biome IDs from the ingested section.
     pub has_biomes: bool,
-    /// Count of non-zero interior block states in `block_id` (`0` marks an all-air section).
+    /// Count of non-zero interior block states (`0` marks an all-air section).
     pub non_air_count: u16,
+    /// Optional `4x4x4` `YZX` biome IDs resolved against `Mmdl2Pack.biomes` during rebuild.
+    pub biome_ids: [u32; 64],
 }
 
 /// Lazily allocated open-addressed store of staged raw sections keyed by `chunk.SectionKey`.
 priv struct VtpRawSectionStore {
-    /// Dense array of live staged sections.
+    /// Dense array of live staged section headers.
     pub entries: Vec<VtpRawSection>,
     /// Power-of-two linear-probing index table mapping `SectionKey` to `entries` index (or `VTP_RAW_EMPTY`).
     pub buckets: Vec<u32>,
+    /// Flat pooled `16x16x16` `u16` block-state pages for non-uniform sections only.
+    pub block_pages: Vec<u16>,
+    /// Recycled `block_pages` page indices.
+    pub free_block_pages: Vec<u32>,
+    /// Flat pooled `16x16x16` `u8` packed-light pages for non-uniform sections only.
+    pub light_pages: Vec<u8>,
+    /// Recycled `light_pages` page indices.
+    pub free_light_pages: Vec<u32>,
 }
 
 priv fn vtp_raw_store_new() -> VtpRawSectionStore {
     VtpRawSectionStore {
         entries: Vec.new<VtpRawSection>(),
         buckets: Vec.new<u32>(),
+        block_pages: Vec.new<u16>(),
+        free_block_pages: Vec.new<u32>(),
+        light_pages: Vec.new<u8>(),
+        free_light_pages: Vec.new<u32>(),
     }
 }
 
 priv fn vtp_raw_section_empty(key: chunk.SectionKey) -> VtpRawSection {
     VtpRawSection {
         key: key,
-        block_id: [0u16; 4096],
-        light: [0u8; 4096],
-        biome_ids: [0u32; 64],
+        block_page: VTP_RAW_EMPTY,
+        light_page: VTP_RAW_EMPTY,
+        uniform_block: 0u16,
+        uniform_light: 0u8,
         has_biomes: false,
         non_air_count: 0u16,
+        biome_ids: [0u32; 64],
     }
 }
 
 priv fn vtp_raw_clear(mut store: VtpRawSectionStore) {
     store.entries.clear()
     store.buckets.clear()
+    store.block_pages.clear()
+    store.free_block_pages.clear()
+    store.light_pages.clear()
+    store.free_light_pages.clear()
+}
+
+priv fn vtp_raw_alloc_block_page(mut store: VtpRawSectionStore) -> u32 {
+    if !store.free_block_pages.is_empty() {
+        let p: u32 = try {
+            store.free_block_pages.pop()?
+        } catch {
+            std.NotFound { .. } => VTP_RAW_EMPTY,
+        }
+        if p != VTP_RAW_EMPTY {
+            return p
+        }
+    }
+    let page: u32 = (store.block_pages.len() / VTP_RAW_SECTION_VOL).to_u32()
+    store.block_pages.reserve(VTP_RAW_SECTION_VOL)
+    let i: u64 = 0u64
+    while i < VTP_RAW_SECTION_VOL {
+        store.block_pages.push(0u16)
+        i += 1u64
+    }
+    page
+}
+
+priv fn vtp_raw_alloc_light_page(mut store: VtpRawSectionStore) -> u32 {
+    if !store.free_light_pages.is_empty() {
+        let p: u32 = try {
+            store.free_light_pages.pop()?
+        } catch {
+            std.NotFound { .. } => VTP_RAW_EMPTY,
+        }
+        if p != VTP_RAW_EMPTY {
+            return p
+        }
+    }
+    let page: u32 = (store.light_pages.len() / VTP_RAW_SECTION_VOL).to_u32()
+    store.light_pages.reserve(VTP_RAW_SECTION_VOL)
+    let i: u64 = 0u64
+    while i < VTP_RAW_SECTION_VOL {
+        store.light_pages.push(0u8)
+        i += 1u64
+    }
+    page
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_raw_read_block(store: VtpRawSectionStore, bp: u32, ub: u16, di: u64) -> u16 {
+    if bp == VTP_RAW_EMPTY { ub } else { store.block_pages[(bp.to_u64() << 12u64) | di] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_raw_read_light(store: VtpRawSectionStore, lp: u32, ul: u8, di: u64) -> u8 {
+    if lp == VTP_RAW_EMPTY { ul } else { store.light_pages[(lp.to_u64() << 12u64) | di] }
 }
 
 priv fn vtp_raw_find(store: VtpRawSectionStore, key: chunk.SectionKey) -> u64 {
@@ -1125,7 +1198,14 @@ priv fn vtp_halo_voxel_mask(x: u64, y: u64, z: u64) -> u32 {
     mxyz & VTP_HALO_ALL_MASK
 }
 
-priv fn vtp_raw_entry_nonzero_halo_mask(entry: VtpRawSection) -> u32 {
+priv fn vtp_raw_entry_nonzero_halo_mask(store: VtpRawSectionStore, idx: u64) -> u32 {
+    let bp: u32 = store.entries[idx].block_page
+    let lp: u32 = store.entries[idx].light_page
+    let ub: u16 = store.entries[idx].uniform_block
+    let ul: u8 = store.entries[idx].uniform_light
+    if bp == VTP_RAW_EMPTY && lp == VTP_RAW_EMPTY {
+        return if ub != 0u16 || ul != 0u8 { VTP_HALO_ALL_MASK } else { 0u32 }
+    }
     let dirty_mask: u32 = 0u32
     let y: u64 = 0u64
     while y < 16u64 {
@@ -1138,17 +1218,17 @@ priv fn vtp_raw_entry_nonzero_halo_mask(entry: VtpRawSection) -> u32 {
                 let x: u64 = 0u64
                 while x < 16u64 {
                     let di: u64 = dst_z | x
-                    if entry.block_id[di] != 0u16 || entry.light[di] != 0u8 {
+                    if vtp_raw_read_block(store, bp, ub, di) != 0u16 || vtp_raw_read_light(store, lp, ul, di) != 0u8 {
                         dirty_mask = dirty_mask | vtp_halo_voxel_mask(x, y, z)
                     }
                     x += 1u64
                 }
             } else {
-                if entry.block_id[dst_z] != 0u16 || entry.light[dst_z] != 0u8 {
+                if vtp_raw_read_block(store, bp, ub, dst_z) != 0u16 || vtp_raw_read_light(store, lp, ul, dst_z) != 0u8 {
                     dirty_mask = dirty_mask | vtp_halo_voxel_mask(0u64, y, z)
                 }
                 let d15: u64 = dst_z | 15u64
-                if entry.block_id[d15] != 0u16 || entry.light[d15] != 0u8 {
+                if vtp_raw_read_block(store, bp, ub, d15) != 0u16 || vtp_raw_read_light(store, lp, ul, d15) != 0u8 {
                     dirty_mask = dirty_mask | vtp_halo_voxel_mask(15u64, y, z)
                 }
             }
@@ -1167,14 +1247,23 @@ priv fn vtp_raw_can_insert(store: VtpRawSectionStore, key: chunk.SectionKey, max
 }
 
 priv fn vtp_raw_write_entry(
-    mut entry: VtpRawSection,
+    mut store: VtpRawSectionStore,
+    idx: u64,
     key: chunk.SectionKey,
     src: chunk.PaddedSection18,
     biome_ids_64: [u32],
     has_biomes: bool,
     had_existing: bool,
 ) -> u32 {
-    entry.key = key
+    let old_bp: u32 = store.entries[idx].block_page
+    let old_lp: u32 = store.entries[idx].light_page
+    let old_ub: u16 = store.entries[idx].uniform_block
+    let old_ul: u8 = store.entries[idx].uniform_light
+    let first_off: u64 = VTP_PADDED_STRIDE_Y + VTP_PADDED_STRIDE_Z + 1u64
+    let first_sid: u16 = src.block_id[first_off]
+    let first_lt: u8 = src.light[first_off]
+    let uni_b: bool = true
+    let uni_l: bool = true
     let dirty_mask: u32 = 0u32
     let non_air: u16 = 0u16
     let y: u64 = 0u64
@@ -1192,9 +1281,16 @@ priv fn vtp_raw_write_entry(
                 let di: u64 = dst_z | x
                 let sid: u16 = src.block_id[src_z + x]
                 let lt: u8 = src.light[src_z + x]
+                if sid != first_sid {
+                    uni_b = false
+                }
+                if lt != first_lt {
+                    uni_l = false
+                }
                 if yz_edge || x == 0u64 || x == 15u64 {
                     let changed: bool = if had_existing {
-                        entry.block_id[di] != sid || entry.light[di] != lt
+                        vtp_raw_read_block(store, old_bp, old_ub, di) != sid
+                            || vtp_raw_read_light(store, old_lp, old_ul, di) != lt
                     } else {
                         sid != 0u16 || lt != 0u8
                     }
@@ -1205,20 +1301,74 @@ priv fn vtp_raw_write_entry(
                 if sid != 0u16 {
                     non_air += 1u16
                 }
-                entry.block_id[di] = sid
-                entry.light[di] = lt
                 x += 1u64
             }
             z += 1u64
         }
         y += 1u64
     }
-    entry.non_air_count = non_air
-    entry.has_biomes = has_biomes
+
+    let new_bp: u32 = if uni_b {
+        if old_bp != VTP_RAW_EMPTY {
+            store.free_block_pages.push(old_bp)
+        }
+        VTP_RAW_EMPTY
+    } else if old_bp != VTP_RAW_EMPTY {
+        old_bp
+    } else {
+        vtp_raw_alloc_block_page(mut store)
+    }
+
+    let new_lp: u32 = if uni_l {
+        if old_lp != VTP_RAW_EMPTY {
+            store.free_light_pages.push(old_lp)
+        }
+        VTP_RAW_EMPTY
+    } else if old_lp != VTP_RAW_EMPTY {
+        old_lp
+    } else {
+        vtp_raw_alloc_light_page(mut store)
+    }
+
+    if new_bp != VTP_RAW_EMPTY || new_lp != VTP_RAW_EMPTY {
+        let b_base: u64 = if new_bp != VTP_RAW_EMPTY { new_bp.to_u64() << 12u64 } else { 0u64 }
+        let l_base: u64 = if new_lp != VTP_RAW_EMPTY { new_lp.to_u64() << 12u64 } else { 0u64 }
+        let cy: u64 = 0u64
+        while cy < 16u64 {
+            let src_y: u64 = (cy + 1u64) * VTP_PADDED_STRIDE_Y
+            let dst_y: u64 = cy << 8u64
+            let cz: u64 = 0u64
+            while cz < 16u64 {
+                let src_z: u64 = src_y + (cz + 1u64) * VTP_PADDED_STRIDE_Z + 1u64
+                let dst_z: u64 = dst_y | (cz << 4u64)
+                let cx: u64 = 0u64
+                while cx < 16u64 {
+                    let di: u64 = dst_z | cx
+                    if new_bp != VTP_RAW_EMPTY {
+                        store.block_pages[b_base | di] = src.block_id[src_z + cx]
+                    }
+                    if new_lp != VTP_RAW_EMPTY {
+                        store.light_pages[l_base | di] = src.light[src_z + cx]
+                    }
+                    cx += 1u64
+                }
+                cz += 1u64
+            }
+            cy += 1u64
+        }
+    }
+
+    store.entries[idx].key = key
+    store.entries[idx].block_page = new_bp
+    store.entries[idx].light_page = new_lp
+    store.entries[idx].uniform_block = if uni_b { first_sid } else { 0u16 }
+    store.entries[idx].uniform_light = if uni_l { first_lt } else { 0u8 }
+    store.entries[idx].non_air_count = non_air
+    store.entries[idx].has_biomes = has_biomes
     if has_biomes {
         let bi: u64 = 0u64
         while bi < 64u64 {
-            entry.biome_ids[bi] = biome_ids_64[bi]
+            store.entries[idx].biome_ids[bi] = biome_ids_64[bi]
             bi += 1u64
         }
     }
@@ -1234,14 +1384,7 @@ priv fn vtp_raw_upsert(
 ) -> u32 {
     let existing: u64 = vtp_raw_find(store, key)
     if existing != VTP_RAW_NONE {
-        return vtp_raw_write_entry(
-            mut store.entries[existing],
-            key,
-            src,
-            biome_ids_64,
-            has_biomes,
-            true,
-        )
+        return vtp_raw_write_entry(mut store, existing, key, src, biome_ids_64, has_biomes, true)
     }
     let need_buckets: u64 = (store.entries.len() + 1u64) << 1u64
     if store.buckets.len() < need_buckets {
@@ -1254,14 +1397,7 @@ priv fn vtp_raw_upsert(
     }
     let new_idx: u64 = store.entries.len()
     store.entries.push(vtp_raw_section_empty(key))
-    let halo_mask: u32 = vtp_raw_write_entry(
-        mut store.entries[new_idx],
-        key,
-        src,
-        biome_ids_64,
-        has_biomes,
-        false,
-    )
+    let halo_mask: u32 = vtp_raw_write_entry(mut store, new_idx, key, src, biome_ids_64, has_biomes, false)
     let mask: u64 = store.buckets.len() - 1u64
     let slot: u64 = chunk.SectionKey.hash_u64(key) & mask
     while store.buckets[slot] != VTP_RAW_EMPTY {
@@ -1272,6 +1408,14 @@ priv fn vtp_raw_upsert(
 }
 
 priv fn vtp_raw_swap_remove(mut store: VtpRawSectionStore, idx: u64) {
+    let bp: u32 = store.entries[idx].block_page
+    if bp != VTP_RAW_EMPTY {
+        store.free_block_pages.push(bp)
+    }
+    let lp: u32 = store.entries[idx].light_page
+    if lp != VTP_RAW_EMPTY {
+        store.free_light_pages.push(lp)
+    }
     let last_idx: u64 = store.entries.len() - 1u64
     let fallback_key: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
     let last_val: VtpRawSection = try {
@@ -1299,7 +1443,7 @@ priv fn vtp_raw_remove_chunk(
     while i < store.entries.len() {
         let k: chunk.SectionKey = store.entries[i].key
         if k.dim == dim && k.sx == cx && k.sz == cz {
-            let halo_mask: u32 = vtp_raw_entry_nonzero_halo_mask(store.entries[i])
+            let halo_mask: u32 = vtp_raw_entry_nonzero_halo_mask(store, i)
             if halo_mask != 0u32 {
                 removed_halos.push(VtpRemovedSectionHalo {
                     sy: k.sy,
@@ -1438,13 +1582,18 @@ priv fn vtp_raw_halo_axis(d: i32) -> (u64, u64, u64) {
 }
 
 priv fn vtp_raw_copy_neighbor_halo(
-    nb: VtpRawSection,
+    store: VtpRawSectionStore,
+    nb_idx: u64,
     dx: i32,
     dy: i32,
     dz: i32,
     flags_lut: [u8],
     mut dst: chunk.PaddedSection18,
 ) {
+    let bp: u32 = store.entries[nb_idx].block_page
+    let lp: u32 = store.entries[nb_idx].light_page
+    let ub: u16 = store.entries[nb_idx].uniform_block
+    let ul: u8 = store.entries[nb_idx].uniform_light
     let sx_sp: (u64, u64, u64) = vtp_raw_halo_axis(dx)
     let sy_sp: (u64, u64, u64) = vtp_raw_halo_axis(dy)
     let sz_sp: (u64, u64, u64) = vtp_raw_halo_axis(dz)
@@ -1458,11 +1607,12 @@ priv fn vtp_raw_copy_neighbor_halo(
             let nz_off: u64 = ny_off | ((sz_sp.1 + tz) << 4u64) | sx_sp.1
             let tx: u64 = 0u64
             while tx < sx_sp.2 {
-                let sid: u16 = nb.block_id[nz_off + tx]
+                let ni: u64 = nz_off + tx
+                let sid: u16 = vtp_raw_read_block(store, bp, ub, ni)
                 let di: u64 = dz_off + tx
                 dst.block_id[di] = sid
                 dst.flags[di] = vtp_lookup_mmdl2_flag(flags_lut, true, sid)
-                dst.light[di] = nb.light[nz_off + tx]
+                dst.light[di] = vtp_raw_read_light(store, lp, ul, ni)
                 tx += 1u64
             }
             tz += 1u64
@@ -1478,6 +1628,10 @@ priv fn vtp_raw_fill_padded_with_halos(
     flags_lut: [u8],
     mut dst: chunk.PaddedSection18,
 ) {
+    let bp: u32 = store.entries[idx].block_page
+    let lp: u32 = store.entries[idx].light_page
+    let ub: u16 = store.entries[idx].uniform_block
+    let ul: u8 = store.entries[idx].uniform_light
     let non_air: u16 = 0u16
     let opaque: u16 = 0u16
     let y: u64 = 0u64
@@ -1490,12 +1644,13 @@ priv fn vtp_raw_fill_padded_with_halos(
             let src_z: u64 = src_y | (z << 4u64)
             let x: u64 = 0u64
             while x < 16u64 {
-                let sid: u16 = store.entries[idx].block_id[src_z | x]
+                let si: u64 = src_z | x
+                let sid: u16 = vtp_raw_read_block(store, bp, ub, si)
                 let fl: u8 = vtp_lookup_mmdl2_flag(flags_lut, true, sid)
                 let di: u64 = dst_z + x
                 dst.block_id[di] = sid
                 dst.flags[di] = fl
-                dst.light[di] = store.entries[idx].light[src_z | x]
+                dst.light[di] = vtp_raw_read_light(store, lp, ul, si)
                 if sid != 0u16 {
                     non_air += 1u16
                 }
@@ -1533,7 +1688,8 @@ priv fn vtp_raw_fill_padded_with_halos(
                             let nb_idx: u64 = vtp_raw_find(store, nb_key)
                             if nb_idx != VTP_RAW_NONE {
                                 vtp_raw_copy_neighbor_halo(
-                                    store.entries[nb_idx],
+                                    store,
+                                    nb_idx,
                                     dx,
                                     dy,
                                     dz,
@@ -2150,7 +2306,6 @@ priv fn vtp_new_region_slot(cfg: TerrainPipelineConfig) -> VesselRegionSlot {
         tracked_sections: 0u32,
         active_mesh_count: 0u32,
         tl_overflow_sections: 0u32,
-        cpu_vbo: Vec.new<u8>(),
         cpu_entity_vbo: Vec.new<u8>(),
         sec_tracked: Vec.filled<bool>(VTP_SECTIONS_PER_REGION, false),
         sec_has_mesh: Vec.filled<bool>(VTP_SECTIONS_PER_REGION, false),
@@ -2385,7 +2540,6 @@ priv fn vtp_reset_region_slot_cpu(mut reg: VesselRegionSlot, cfg: TerrainPipelin
     reg.tracked_sections = 0u32
     reg.active_mesh_count = 0u32
     reg.tl_overflow_sections = 0u32
-    reg.cpu_vbo.clear()
     reg.cpu_entity_vbo.clear()
     let s: u64 = 0u64
     while s < VTP_SECTIONS_PER_REGION {
@@ -3056,7 +3210,7 @@ priv fn vtp_evict_raw_section(
     if raw_idx == VTP_RAW_NONE {
         return false
     }
-    let halo_mask: u32 = vtp_raw_entry_nonzero_halo_mask(pipe.raw_sections.entries[raw_idx])
+    let halo_mask: u32 = vtp_raw_entry_nonzero_halo_mask(pipe.raw_sections, raw_idx)
     vtp_raw_swap_remove(mut pipe.raw_sections, raw_idx)
     if pipe.raw_sections.entries.is_empty() {
         pipe.raw_sections.buckets.clear()
@@ -3670,7 +3824,6 @@ priv fn vtp_ensure_region_gpu(
             let _: i32 = gl_api.GlDispatch.bind_terrain_entity_vbo(vao, reg.entity_vbo)
         }
     }
-    vtp_ensure_u8_len(mut reg.cpu_vbo, reg.arena.capacity_bytes.to_u64())
     true
 }
 
@@ -3949,8 +4102,7 @@ priv fn vtp_free_section_mesh(
     }
     if reg.active_mesh_count == 0u32 {
         vtp_destroy_region_gpu(mut reg)
-        reg.cpu_vbo.clear()
-    reg.cpu_entity_vbo.clear()
+        reg.cpu_entity_vbo.clear()
     }
     true
 }
@@ -3983,28 +4135,99 @@ priv fn vtp_discard_staged_region_vbo_gpu(
     }
 }
 
+priv fn vtp_replay_copy_ops_gpu(
+    src_buf: u32,
+    dst_buf: u32,
+    copy_ops: [ArenaCopyOp],
+    op_count: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    if op_count == 0u32 {
+        return true
+    }
+    if src_buf == 0u32 || dst_buf == 0u32 {
+        return false
+    }
+    let on: u64 = op_count.to_u64()
+    if src_buf != dst_buf {
+        // Distinct buffers allow coalescing contiguous split chunks back into one copy.
+        let oi: u64 = 0u64
+        while oi < on {
+            let op0: ArenaCopyOp = copy_ops[oi]
+            let s_off: u64 = op0.src_offset.to_u64()
+            let d_off: u64 = op0.dst_offset.to_u64()
+            let run_len: u64 = op0.len.to_u64()
+            oi += 1u64
+            while oi < on {
+                let opn: ArenaCopyOp = copy_ops[oi]
+                if opn.src_offset.to_u64() == s_off + run_len && opn.dst_offset.to_u64() == d_off + run_len {
+                    run_len += opn.len.to_u64()
+                    oi += 1u64
+                } else {
+                    break
+                }
+            }
+            if run_len > 0u64 && gl_api.GlDispatch.copy_buffer_sub_data(src_buf, dst_buf, s_off, d_off, run_len) == 0i32 {
+                return false
+            }
+        }
+        return true
+    }
+    // Same-buffer compaction: RegionArena.compact_into emits non-overlapping forward chunks.
+    let oi: u64 = 0u64
+    while oi < on {
+        let op: ArenaCopyOp = copy_ops[oi]
+        let len_u: u64 = op.len.to_u64()
+        if len_u > 0u64 && gl_api.GlDispatch.copy_buffer_sub_data(
+            src_buf,
+            dst_buf,
+            op.src_offset.to_u64(),
+            op.dst_offset.to_u64(),
+            len_u,
+        ) == 0i32 {
+            return false
+        }
+        oi += 1u64
+    }
+    true
+}
+
 priv fn vtp_commit_staged_region_vbo_gpu(
     mut reg: VesselRegionSlot,
     new_vbo: u32,
     new_vao: u32,
     new_cap: u32,
-    upload_end: u64,
-) needs { gl_api.GlDispatch } {
-    let clamped_end: u64 = std.num.min<u64>(upload_end, reg.cpu_vbo.len())
-    if clamped_end > 0u64 {
+    prev_live_end: u64,
+    copy_ops: [ArenaCopyOp],
+    op_count: u32,
+    write_off: u64,
+    write_data: [u8],
+) -> bool needs { gl_api.GlDispatch } {
+    let old_vbo: u32 = if reg.arena.gpu_buf != 0u32 { reg.arena.gpu_buf } else { reg.region_vbo }
+    let old_cap: u64 = reg.arena.gpu_capacity_bytes.to_u64()
+    if old_vbo != 0u32 && old_cap > 0u64 {
+        let raw_prefix: u64 = if op_count > 0u32 {
+            copy_ops[0u64].dst_offset.to_u64()
+        } else {
+            prev_live_end
+        }
+        let prefix_len: u64 = std.num.min<u64>(raw_prefix, std.num.min<u64>(old_cap, new_cap.to_u64()))
+        if prefix_len > 0u64 {
+            if gl_api.GlDispatch.copy_buffer_sub_data(old_vbo, new_vbo, 0u64, 0u64, prefix_len) == 0i32 {
+                return false
+            }
+        }
+        if !vtp_replay_copy_ops_gpu(old_vbo, new_vbo, copy_ops, op_count) {
+            return false
+        }
+    }
+    if !write_data.is_empty() {
         gl_api.GlDispatch.save_state_minimal()
-        gl_api.GlDispatch.update_buffer(
-            new_vbo,
-            gl_api.GL_ARRAY_BUFFER,
-            0u64,
-            reg.cpu_vbo.view_of()[0u64..clamped_end],
-        )
+        gl_api.GlDispatch.update_buffer(new_vbo, gl_api.GL_ARRAY_BUFFER, write_off, write_data)
         gl_api.GlDispatch.restore_state()
     }
     if reg.region_vao != 0u32 {
         gl_api.GlDispatch.delete_vao(reg.region_vao)
     }
-    let old_vbo: u32 = if reg.arena.gpu_buf != 0u32 { reg.arena.gpu_buf } else { reg.region_vbo }
     if old_vbo != 0u32 {
         gl_api.GlDispatch.delete_buffer(old_vbo)
     }
@@ -4014,6 +4237,7 @@ priv fn vtp_commit_staged_region_vbo_gpu(
     if reg.entity_vbo != 0u32 && new_vao != 0u32 {
         let _: i32 = gl_api.GlDispatch.bind_terrain_entity_vbo(new_vao, reg.entity_vbo)
     }
+    true
 }
 
 @budget(max_heap_allocs: 0)
@@ -4204,11 +4428,12 @@ priv fn vtp_upload_section_bytes_with_entities(
     }
     let total_bytes: u32 = total_bytes_u64.to_u32()
     let old_slice: ArenaSlice = if reg.sec_has_mesh[slot] { reg.sec_slices[slot] } else { ArenaSlice.invalid() }
+    let prev_hi: u64 = vtp_region_max_live_end(reg, ArenaSlice.invalid())
+    let empty_bytes: [u8; 0] = []
 
-    // Stage the replacement GPU VBO and TV20 VAO before mutating live arena spans or overwriting
-    // reg.cpu_vbo bytes whenever the GPU VBO is undersized (e.g. after a prior failed growth).
-    // If allocation fails here, the CPU mirror and arena stay untouched so a later commit for a
-    // different section cannot publish rejected bytes under the old generation and bucket metadata.
+    // Stage the replacement GPU VBO and TV20 VAO before mutating live arena spans whenever the
+    // GPU VBO is undersized (e.g. after a prior failed growth). Live bytes are copied on the GPU
+    // via glCopyBufferSubData so no full-region CPU shadow VBO is retained.
     let staged_vbo: u32 = 0u32
     let staged_vao: u32 = 0u32
     let staged_cap: u32 = 0u32
@@ -4229,38 +4454,31 @@ priv fn vtp_upload_section_bytes_with_entities(
             || (reg.arena.gpu_buf != 0u32 && reg.arena.gpu_capacity_bytes >= reg.arena.capacity_bytes)
         if can_try_inplace {
             if RegionArena.reupload_same_size(mut reg.arena, old_slice, total_bytes) is .Some(updated) {
-                vtp_ensure_u8_len(mut reg.cpu_vbo, reg.arena.capacity_bytes.to_u64())
                 if staged_vbo != 0u32 {
-                    vtp_copy_bytes_into(mut reg.cpu_vbo.view_of_mut(), updated.offset.to_u64(), data, total_bytes_u64)
+                    let ok_c: bool = vtp_commit_staged_region_vbo_gpu(
+                        mut reg, staged_vbo, staged_vao, staged_cap, prev_hi, copy_ops, 0u32, updated.offset.to_u64(), data,
+                    )
+                    if !ok_c {
+                        vtp_discard_staged_region_vbo_gpu(staged_vbo, staged_vao)
+                        return (false, 0u32, 0u32)
+                    }
                     let hi_pre: u64 = vtp_region_max_live_end(reg, updated)
-                    vtp_commit_staged_region_vbo_gpu(mut reg, staged_vbo, staged_vao, staged_cap, hi_pre)
                     reg.sec_slices[slot] = updated
-                    // vtp_commit_staged_region_vbo_gpu already bound any existing entity_vbo to staged_vao.
                     vtp_sync_region_entity_after_upload(mut reg, updated.offset.to_u64(), total_bytes_u64, entity_data, emit_entity, true, false, hi_pre)
                     return (true, 1u32, 0u32)
                 }
                 if reg.arena.gpu_sync_pending {
-                    vtp_copy_bytes_into(mut reg.cpu_vbo.view_of_mut(), updated.offset.to_u64(), data, total_bytes_u64)
-                    let hi_sync: u64 = vtp_region_max_live_end(reg, updated)
-                    let clamped_sync: u64 = std.num.min<u64>(hi_sync, reg.cpu_vbo.len())
-                    if clamped_sync > 0u64 && reg.region_vbo != 0u32 {
-                        gl_api.GlDispatch.save_state_minimal()
-                        gl_api.GlDispatch.update_buffer(
-                            reg.region_vbo,
-                            gl_api.GL_ARRAY_BUFFER,
-                            0u64,
-                            reg.cpu_vbo.view_of()[0u64..clamped_sync],
-                        )
-                        gl_api.GlDispatch.restore_state()
-                    }
+                    gl_api.GlDispatch.save_state_minimal()
+                    gl_api.GlDispatch.update_buffer(reg.region_vbo, gl_api.GL_ARRAY_BUFFER, updated.offset.to_u64(), data)
+                    gl_api.GlDispatch.restore_state()
                     RegionArena.record_gpu_buffer(mut reg.arena, reg.region_vbo, reg.arena.gpu_capacity_bytes)
+                    let hi_sync: u64 = vtp_region_max_live_end(reg, updated)
                     reg.sec_slices[slot] = updated
                     vtp_sync_region_entity_after_upload(mut reg, updated.offset.to_u64(), total_bytes_u64, entity_data, emit_entity, true, false, hi_sync)
                     return (true, 0u32, 0u32)
                 }
                 let ok_up: bool = RegionArena.upload_slice_gpu(reg.arena, updated, gl_api.GL_ARRAY_BUFFER, data)
                 if ok_up {
-                    vtp_copy_bytes_into(mut reg.cpu_vbo.view_of_mut(), updated.offset.to_u64(), data, total_bytes_u64)
                     reg.sec_slices[slot] = updated
                     let hi_ip: u64 = vtp_region_max_live_end(reg, updated)
                     vtp_sync_region_entity_after_upload(mut reg, updated.offset.to_u64(), total_bytes_u64, entity_data, emit_entity, false, false, hi_ip)
@@ -4302,25 +4520,19 @@ priv fn vtp_upload_section_bytes_with_entities(
     let needs_vbo_replace: bool = did_grow || reg.arena.gpu_capacity_bytes < reg.arena.capacity_bytes
 
     if op_count > 0u32 {
-        let oi: u64 = 0u64
-        let on: u64 = op_count.to_u64()
-        while oi < on {
-            let op: ArenaCopyOp = copy_ops[oi]
-            vtp_copy_bytes_overlap(
-                mut reg.cpu_vbo.view_of_mut(),
-                op.src_offset.to_u64(),
-                op.dst_offset.to_u64(),
-                op.len.to_u64(),
-            )
-            if !reg.cpu_entity_vbo.is_empty() {
+        if !reg.cpu_entity_vbo.is_empty() {
+            let oi: u64 = 0u64
+            let on: u64 = op_count.to_u64()
+            while oi < on {
+                let op: ArenaCopyOp = copy_ops[oi]
                 vtp_copy_bytes_overlap(
                     mut reg.cpu_entity_vbo.view_of_mut(),
                     op.src_offset.to_u64() / 10u64,
                     op.dst_offset.to_u64() / 10u64,
                     op.len.to_u64() / 10u64,
                 )
+                oi += 1u64
             }
-            oi += 1u64
         }
         vtp_refresh_region_slices(mut reg)
     }
@@ -4336,6 +4548,9 @@ priv fn vtp_upload_section_bytes_with_entities(
         if staged_vbo == 0u32 {
             let pair2: (u32, u32) = vtp_stage_region_vbo_gpu(shared_ebo_buf, target_cap)
             if pair2.0 == 0u32 {
+                if op_count > 0u32 && reg.region_vbo != 0u32 {
+                    let _: bool = vtp_replay_copy_ops_gpu(reg.region_vbo, reg.region_vbo, copy_ops, op_count)
+                }
                 if opt_slice is .Some(fresh_fail) {
                     let _: bool = RegionArena.free(mut reg.arena, fresh_fail)
                 }
@@ -4345,23 +4560,35 @@ priv fn vtp_upload_section_bytes_with_entities(
             staged_vao = pair2.1
             staged_cap = target_cap
         }
-        vtp_ensure_u8_len(mut reg.cpu_vbo, target_cap.to_u64())
         match opt_slice {
             .Some(fresh) => {
-                vtp_copy_bytes_into(mut reg.cpu_vbo.view_of_mut(), fresh.offset.to_u64(), data, total_bytes_u64)
+                let ok_c: bool = vtp_commit_staged_region_vbo_gpu(
+                    mut reg, staged_vbo, staged_vao, staged_cap, prev_hi, copy_ops, op_count, fresh.offset.to_u64(), data,
+                )
+                if !ok_c {
+                    vtp_discard_staged_region_vbo_gpu(staged_vbo, staged_vao)
+                    if op_count > 0u32 && reg.region_vbo != 0u32 {
+                        let _: bool = vtp_replay_copy_ops_gpu(reg.region_vbo, reg.region_vbo, copy_ops, op_count)
+                    }
+                    let _: bool = RegionArena.free(mut reg.arena, fresh)
+                    return (false, 0u32, op_count)
+                }
                 let hi: u64 = vtp_region_max_live_end(reg, fresh)
-                vtp_commit_staged_region_vbo_gpu(mut reg, staged_vbo, staged_vao, staged_cap, hi)
                 if old_slice.is_valid() {
                     let _: bool = RegionArena.free(mut reg.arena, old_slice)
                 }
                 reg.sec_slices[slot] = fresh
-                // vtp_commit_staged_region_vbo_gpu already bound any existing entity_vbo to staged_vao.
                 vtp_sync_region_entity_after_upload(mut reg, fresh.offset.to_u64(), total_bytes_u64, entity_data, emit_entity, true, false, hi)
                 return (true, 1u32, op_count)
             },
             .None => {
-                let hi: u64 = vtp_region_max_live_end(reg, ArenaSlice.invalid())
-                vtp_commit_staged_region_vbo_gpu(mut reg, staged_vbo, staged_vao, staged_cap, hi)
+                let ok_c: bool = vtp_commit_staged_region_vbo_gpu(
+                    mut reg, staged_vbo, staged_vao, staged_cap, prev_hi, copy_ops, op_count, 0u64, empty_bytes,
+                )
+                if !ok_c {
+                    vtp_discard_staged_region_vbo_gpu(staged_vbo, staged_vao)
+                    return (false, 0u32, op_count)
+                }
                 return (false, 1u32, op_count)
             },
         }
@@ -4372,19 +4599,15 @@ priv fn vtp_upload_section_bytes_with_entities(
     }
 
     let had_full_sync: bool = op_count > 0u32 || reg.arena.gpu_sync_pending
-    if had_full_sync {
-        let hi: u64 = vtp_region_max_live_end(reg, ArenaSlice.invalid())
-        let clamped_hi: u64 = std.num.min<u64>(hi, reg.cpu_vbo.len())
-        if clamped_hi > 0u64 && reg.region_vbo != 0u32 {
-            gl_api.GlDispatch.save_state_minimal()
-            gl_api.GlDispatch.update_buffer(
-                reg.region_vbo,
-                gl_api.GL_ARRAY_BUFFER,
-                0u64,
-                reg.cpu_vbo.view_of()[0u64..clamped_hi],
-            )
-            gl_api.GlDispatch.restore_state()
+    if op_count > 0u32 && reg.region_vbo != 0u32 {
+        if !vtp_replay_copy_ops_gpu(reg.region_vbo, reg.region_vbo, copy_ops, op_count) {
+            if opt_slice is .Some(fresh_fail) {
+                let _: bool = RegionArena.free(mut reg.arena, fresh_fail)
+            }
+            return (false, 0u32, op_count)
         }
+    }
+    if had_full_sync {
         RegionArena.record_gpu_buffer(mut reg.arena, reg.region_vbo, reg.arena.gpu_capacity_bytes)
     }
 
@@ -4395,8 +4618,6 @@ priv fn vtp_upload_section_bytes_with_entities(
                 let _: bool = RegionArena.free(mut reg.arena, fresh)
                 return (false, 0u32, op_count)
             }
-            vtp_ensure_u8_len(mut reg.cpu_vbo, reg.arena.capacity_bytes.to_u64())
-            vtp_copy_bytes_into(mut reg.cpu_vbo.view_of_mut(), fresh.offset.to_u64(), data, total_bytes_u64)
             if old_slice.is_valid() {
                 let _: bool = RegionArena.free(mut reg.arena, old_slice)
             }

@@ -1243,7 +1243,8 @@ test "VesselTerrainPipeline MMDL2 flower/slab and cube mixed section builds, ble
         assert pipe.regions[0u64].bucket_quad_counts[chunk.fast_bucket_index(chunk.FAST_PASS_CUTOUT, chunk.FACE_NORTH)] == 0u32
         let fl_off: u64 = pipe.regions[0u64].sec_slices[0u64].offset.to_u64()
             + pipe.regions[0u64].bucket_first_verts[fl_bucket].to_u64() * VTP_VERTEX_BYTES
-        match terrain_vertex20_read_le(pipe.regions[0u64].cpu_vbo.view_of(), fl_off) {
+        let fl_bytes: Vec<u8> = gl_api.mock_gl_read_buffer(s, pipe.regions[0u64].region_vbo, fl_off, VTP_VERTEX_BYTES)
+        match terrain_vertex20_read_le(fl_bytes.view_of(), 0u64) {
             .Some(tv_fl) => {
                 assert tv_fl.color_abgr8 == green
                 assert tv_fl.pos_pad == exp_fl_pad
@@ -1667,9 +1668,10 @@ test "VesselTerrainPipeline preserves live CPU mirror bytes when replacement VBO
         assert pipe.regions[0u64].sec_slices[slot_a].len == a_slice.len
         assert pipe.regions[0u64].arena.used_bytes == used_before
         assert pipe.regions[0u64].arena.gpu_capacity_bytes == 960u32
+        let cur_a1: Vec<u8> = gl_api.mock_gl_read_buffer(s, pipe.regions[0u64].region_vbo, a_off, a_len)
         let i: u64 = 0u64
         while i < a_len {
-            assert pipe.regions[0u64].cpu_vbo[a_off + i] == orig_a[i]
+            assert cur_a1[i] == orig_a[i]
             i += 1u64
         }
 
@@ -1688,9 +1690,10 @@ test "VesselTerrainPipeline preserves live CPU mirror bytes when replacement VBO
         assert !up_tiny.0
         assert pipe.regions[0u64].arena.used_bytes == used_before
         assert pipe.regions[0u64].sec_slices[slot_a].len == a_slice.len
+        let cur_a2: Vec<u8> = gl_api.mock_gl_read_buffer(s, pipe.regions[0u64].region_vbo, a_off, a_len)
         let j: u64 = 0u64
         while j < a_len {
-            assert pipe.regions[0u64].cpu_vbo[a_off + j] == orig_a[j]
+            assert cur_a2[j] == orig_a[j]
             j += 1u64
         }
 
@@ -2126,9 +2129,10 @@ test "VesselTerrainPipeline preserves B at byte 80 when 160/240 compact-and-grow
         assert pipe.regions[0u64].arena.gpu_capacity_bytes == 160u32
         assert pipe.regions[0u64].sec_slices[slot_b].offset == 80u32
         assert pipe.regions[0u64].sec_slices[slot_b].len == 80u32
+        let cur_b: Vec<u8> = gl_api.mock_gl_read_buffer(s, pipe.regions[0u64].region_vbo, 80u64, 80u64)
         let bi: u64 = 0u64
         while bi < 80u64 {
-            assert pipe.regions[0u64].cpu_vbo[80u64 + bi] == orig_b[bi]
+            assert cur_b[bi] == orig_b[bi]
             bi += 1u64
         }
 
@@ -6545,7 +6549,7 @@ test "VesselTerrainPipeline enables cull_face, honors typed base-vertex index_ty
     vox_mid[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
     let packed_mid: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_mid.view_of())
 
-    let s = gl_api.mock_gl_with_caps(gl_api.GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX)
+    let s = gl_api.mock_gl_with_caps(gl_api.GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX | gl_api.GL_CAP_COPY_BUFFER_SUB_DATA)
     provide { gl_api.MockGlDispatch(s) } {
         let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
         assert pipe.init(false)
@@ -6891,9 +6895,10 @@ test "VesselTerrainPipeline async extract execute commit matches sync CPU VBO, m
         let sl_off: u64 = p_sync.regions[ri_s.to_u64()].sec_slices[slot2].offset.to_u64()
         let sl_len: u64 = p_sync.regions[ri_s.to_u64()].sec_slices[slot2].len.to_u64()
         assert sl_len == r2.total_bytes
+        let sync_bytes: Vec<u8> = gl_api.mock_gl_read_buffer(s, p_sync.regions[ri_s.to_u64()].region_vbo, sl_off, sl_len)
         let bi: u64 = 0u64
         while bi < sl_len {
-            assert p_sync.regions[ri_s.to_u64()].cpu_vbo[sl_off + bi] == r2.scratch.upload_bytes[bi]
+            assert sync_bytes[bi] == r2.scratch.upload_bytes[bi]
             bi += 1u64
         }
         let eo: u64 = sl_off / 10u64
@@ -7260,4 +7265,64 @@ test "VesselTerrainPipeline persistent multi-pass MDI cache and in-place cull-gr
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
+}
+test "vtp raw section store pools only non-uniform block and light pages" {
+    let store: VtpRawSectionStore = vtp_raw_store_new()
+    let sec: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    let empty_bio: [u32; 0] = []
+
+    // Uniform all-air, zero-light section allocates zero dense pages.
+    let k0: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 10i32, 0i32)
+    let m0: u32 = vtp_raw_upsert(mut store, k0, sec, empty_bio, false)
+    assert m0 == 0u32
+    assert store.block_pages.is_empty() && store.light_pages.is_empty()
+    assert store.entries[0u64].block_page == VTP_RAW_EMPTY
+    assert store.entries[0u64].light_page == VTP_RAW_EMPTY
+
+    // Uniform non-zero sky-lit section still allocates zero dense pages and reports full halo mask.
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let sy: u64 = (y + 1u64) * VTP_PADDED_STRIDE_Y
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let sz: u64 = sy + (z + 1u64) * VTP_PADDED_STRIDE_Z + 1u64
+            let x: u64 = 0u64
+            while x < 16u64 {
+                sec.light[sz + x] = 0xF0u8
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+    let k1: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 11i32, 0i32)
+    let m1: u32 = vtp_raw_upsert(mut store, k1, sec, empty_bio, false)
+    assert m1 == VTP_HALO_ALL_MASK
+    assert store.block_pages.is_empty() && store.light_pages.is_empty()
+    assert vtp_raw_entry_nonzero_halo_mask(store, 1u64) == VTP_HALO_ALL_MASK
+
+    // One non-air voxel promotes only block_page (light stays uniform).
+    let mid: u64 = 5u64 * VTP_PADDED_STRIDE_Y + 5u64 * VTP_PADDED_STRIDE_Z + 5u64
+    sec.block_id[mid] = 7u16
+    let _m2: u32 = vtp_raw_upsert(mut store, k1, sec, empty_bio, false)
+    assert store.block_pages.len() == VTP_RAW_SECTION_VOL
+    assert store.light_pages.is_empty()
+    assert store.entries[1u64].non_air_count == 1u16
+
+    // Reverting to uniform recycles the block page onto the freelist and reuses it for k2.
+    sec.block_id[mid] = 0u16
+    let _m3: u32 = vtp_raw_upsert(mut store, k1, sec, empty_bio, false)
+    assert store.entries[1u64].block_page == VTP_RAW_EMPTY
+    assert store.free_block_pages.len() == 1u64
+
+    sec.block_id[mid] = 9u16
+    let k2: chunk.SectionKey = chunk.SectionKey.new(0i32, 1i32, 4i32, 0i32)
+    let _m4: u32 = vtp_raw_upsert(mut store, k2, sec, empty_bio, false)
+    assert store.block_pages.len() == VTP_RAW_SECTION_VOL
+    assert store.free_block_pages.is_empty()
+
+    // Removing the chunk recycles k2's page cleanly.
+    let halos: Vec<VtpRemovedSectionHalo> = Vec.new<VtpRemovedSectionHalo>()
+    assert vtp_raw_remove_chunk(mut store, 0i32, 1i32, 0i32, mut halos) == 1u32
+    assert store.free_block_pages.len() == 1u64
 }

@@ -2172,3 +2172,26 @@ test "inventory-only player entries leave has_pose false and preserve authoritat
     }
     assert !ensure_player_inv_entry(mut full, MAX_PLAYERS + 1u64)
 }
+test "chunk mirror stores uniform sections without consuming dense pages" {
+    let cm: ChunkMirror = ChunkMirror.new()
+    let i: i32 = 0i32
+    while i < 200i32 {
+        assert load_section_empty(mut cm, 0i32, i, 10i32, 0i32, 15u8)
+        i += 1i32
+    }
+    assert section_count(cm) == 200u64
+    assert cm.state_page_alloc == 0u64
+    assert cm.bl_page_alloc == 0u64
+    assert cm.sl_page_alloc == 0u64
+    assert cm.state_page_cap == WM_SPARE_PAGES
+    assert sky_light_at(cm, 0i32, 5i32, 165i32, 5i32) == 15u8
+    assert get_block(cm, 0i32, 5i32, 165i32, 5i32) == 0u32
+
+    // Promoting one uniform section via set_block consumes one spare page and recycles on unload.
+    assert set_block(mut cm, 0i32, 5i32, 165i32, 5i32, 42u32)
+    assert get_block(cm, 0i32, 5i32, 165i32, 5i32) == 42u32
+    assert get_block(cm, 0i32, 6i32, 165i32, 5i32) == 0u32
+    assert cm.state_page_alloc == 1u64
+    assert unload_section(mut cm, 0i32, 0i32, 10i32, 0i32)
+    assert cm.free_state_len == 1u64
+}
