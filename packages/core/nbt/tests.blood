@@ -2214,3 +2214,33 @@ test "nbt rejects oversized mutf8 compound names while keeping string value clam
     let sv_wire: Vec<u8> = encode_nbt(sdoc_val)
     assert read_u16_be(sv_wire.view_of(), 7u64) == 65534u16
 }
+
+test "parse_snbt reads custom data as the host writes it" {
+    // The same text is expected from the game by `testCustomDataSnbt` in Mc264StackSerializerTest.java.
+    let doc: NbtDoc = parse_snbt("{\"a b\":[B;1b,-2b],\"i\":[I;1,-2],\"id\":\"say \\\"hi\\\" \\\\ 剑 \\u0001\",\"l\":[L;3L],\"mixed\":[{\"\":1},{\"\":\"two\"},{\"k\":2s}],\"n\":{\"d\":1.5d,\"f\":0.1f}}")?
+    let root: u32 = doc.root
+    assert doc.compound_len(root) == 6u32
+    assert doc.as_str(doc.get_field(root, "id") ?? NO_NODE) == .Some("say \"hi\" \\ 剑 \u{1}")
+    if doc.as_bytes(doc.get_field(root, "a b") ?? NO_NODE) is .Some(bytes) {
+        assert bytes.len() == 2u64 && bytes[1u64] == 254u8
+    } else {
+        assert false
+    }
+    if doc.as_ints(doc.get_field(root, "i") ?? NO_NODE) is .Some(ints) {
+        assert ints.len() == 2u64 && ints[1u64] == -2i32
+    } else {
+        assert false
+    }
+    if doc.as_longs(doc.get_field(root, "l") ?? NO_NODE) is .Some(longs) {
+        assert longs.len() == 1u64 && longs[0u64] == 3i64
+    } else {
+        assert false
+    }
+    let mixed: u32 = doc.get_field(root, "mixed") ?? NO_NODE
+    assert doc.list_len(mixed) == 3u32
+    assert doc.as_i64(doc.get_field(doc.list_at(mixed, 0u32) ?? NO_NODE, "") ?? NO_NODE) == .Some(1i64)
+    assert doc.as_str(doc.get_field(doc.list_at(mixed, 1u32) ?? NO_NODE, "") ?? NO_NODE) == .Some("two")
+    let n: u32 = doc.get_field(root, "n") ?? NO_NODE
+    assert doc.as_f64(doc.get_field(n, "d") ?? NO_NODE) == .Some(1.5f64)
+    assert doc.as_f32(doc.get_field(n, "f") ?? NO_NODE) == .Some(0.1f32)
+}

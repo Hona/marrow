@@ -66,6 +66,8 @@ public final class ItemDetailsCodec {
     public static final int MAX_BOOK_PAGE_BYTES = 1024;
     /** Maximum combined UTF-8 text bytes across all text fields of one stack ({@code 32 KiB}). */
     public static final int MAX_TOTAL_TEXT_BYTES = 32_768;
+    /** Custom data length marking data that did not fit in {@link #MAX_TOTAL_TEXT_BYTES}; no bytes follow it. */
+    public static final int CUSTOM_DATA_TOO_LARGE = 0xFFFF;
     /** Hard upper bound on one {@code MID1} record ({@code 36 KiB}). */
     public static final int MID1_MAX_RECORD_BYTES = 36_864;
 
@@ -243,6 +245,10 @@ public final class ItemDetailsCodec {
      * {@code true} or any enchantment list, lore list, book page list, or UTF-8 text field is
      * truncated to fit the {@code MID1} limits.
      *
+     * <p>{@code customData} is written whole or not at all, because a cut compound could pass for a
+     * complete one. When it does not fit in the text budget the other fields leave, its length is
+     * {@link #CUSTOM_DATA_TOO_LARGE}. {@code null} means the stack has none.
+     *
      * @return exact number of bytes written, or {@code 0} if {@code dst} is null/too small or
      *     {@code slot < 0}
      */
@@ -264,6 +270,7 @@ public final class ItemDetailsCodec {
         String bookAuthor,
         List<String> lore,
         List<String> pages,
+        String customData,
         boolean alreadyTruncated
     ) {
         if (dst == null || slot < 0 || dst.length < MID1_HEADER_BYTES + MID1_SET_FIXED_BYTES) {
@@ -386,6 +393,20 @@ public final class ItemDetailsCodec {
             }
         }
 
+        byte[] dataBytes = EMPTY_BYTES;
+        int dataLen = 0;
+        if (customData != null) {
+            byte[] raw = customData.length() <= rem ? customData.getBytes(StandardCharsets.UTF_8) : null;
+            if (raw != null && raw.length <= rem) {
+                dataBytes = raw;
+                dataLen = raw.length;
+                rem -= dataLen;
+            } else {
+                dataLen = CUSTOM_DATA_TOO_LARGE;
+                trunc[0] = true;
+            }
+        }
+
         int totalText = MAX_TOTAL_TEXT_BYTES - rem;
         int total = MID1_HEADER_BYTES
             + MID1_SET_FIXED_BYTES
@@ -424,7 +445,7 @@ public final class ItemDetailsCodec {
         ComponentInternBridge.putU16Le(dst, p + 32, custBytes.length);
         ComponentInternBridge.putU16Le(dst, p + 34, titleBytes.length);
         ComponentInternBridge.putU16Le(dst, p + 36, authBytes.length);
-        ComponentInternBridge.putU16Le(dst, p + 38, 0);
+        ComponentInternBridge.putU16Le(dst, p + 38, dataLen);
 
         int cur = p + MID1_SET_FIXED_BYTES;
         for (int i = 0; i < ec; i++) {
@@ -450,7 +471,7 @@ public final class ItemDetailsCodec {
         for (int i = 0; i < pc; i++) {
             cur = copyInto(dst, cur, pageBytes[i]);
         }
-        return cur;
+        return copyInto(dst, cur, dataBytes);
     }
 
     private static int copyInto(byte[] dst, int off, byte[] src) {

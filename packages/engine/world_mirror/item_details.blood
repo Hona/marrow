@@ -53,8 +53,10 @@ pub const ITEM_TEXT_BOOK_TITLE: u8 = 3u8
 pub const ITEM_TEXT_BOOK_AUTHOR: u8 = 4u8
 /// Text selector: written or writable book page (`0..book_pages`).
 pub const ITEM_TEXT_BOOK_PAGE: u8 = 5u8
+/// Text selector: `minecraft:custom_data` as SNBT (`index == 0`).
+pub const ITEM_TEXT_CUSTOM_DATA: u8 = 6u8
 /// Total number of valid `ITEM_TEXT_*` selectors.
-pub const ITEM_TEXT_KIND_COUNT: u8 = 6u8
+pub const ITEM_TEXT_KIND_COUNT: u8 = 7u8
 
 /// Maximum enchantments accepted in one `MID1_OP_SET` record (`64`).
 pub const MID1_MAX_ENCHANTMENTS: u64 = 64u64
@@ -74,6 +76,8 @@ pub const MID1_MAX_LORE_LINE_BYTES: u64 = 512u64
 pub const MID1_MAX_BOOK_PAGE_BYTES: u64 = 1024u64
 /// Maximum combined UTF-8 text bytes across all text fields of one stack (`32 KiB`).
 pub const MID1_MAX_TOTAL_TEXT_BYTES: u64 = 32_768u64
+/// Custom data length marking data that did not fit in `MID1_MAX_TOTAL_TEXT_BYTES`; no bytes follow it.
+pub const MID1_CUSTOM_DATA_TOO_LARGE: u64 = 0xFFFFu64
 /// Hard upper bound on a single `MID1` record (`36 KiB`, strictly above `60 + 64*12 + 164*2 + 32768 = 33924`).
 pub const MID1_MAX_RECORD_BYTES: u64 = 36_864u64
 
@@ -410,9 +414,9 @@ priv fn mid1_validate_set_payload(payload: [u8]) -> Option<MirroredItemDetails> 
     let cust_len: u64 = wire.get_u16_le(payload, 32u64).to_u64()
     let title_len: u64 = wire.get_u16_le(payload, 34u64).to_u64()
     let auth_len: u64 = wire.get_u16_le(payload, 36u64).to_u64()
-    let reserved: u16 = wire.get_u16_le(payload, 38u64)
-    if reserved != 0u16
-        || ench_cnt > MID1_MAX_ENCHANTMENTS
+    let raw_data_len: u64 = wire.get_u16_le(payload, 38u64).to_u64()
+    let data_len: u64 = if raw_data_len == MID1_CUSTOM_DATA_TOO_LARGE { 0u64 } else { raw_data_len }
+    if ench_cnt > MID1_MAX_ENCHANTMENTS
         || lore_cnt > MID1_MAX_LORE_LINES
         || page_cnt > MID1_MAX_BOOK_PAGES
         || disp_len > MID1_MAX_NAME_BYTES
@@ -428,7 +432,7 @@ priv fn mid1_validate_set_payload(payload: [u8]) -> Option<MirroredItemDetails> 
     if payload.len() < text_off {
         return .None
     }
-    let total_text: u64 = disp_len + cust_len + title_len + auth_len
+    let total_text: u64 = disp_len + cust_len + title_len + auth_len + data_len
     let li: u64 = 0u64
     while li < lore_cnt {
         let ll: u64 = wire.get_u16_le(payload, lore_lens_off + li * 2u64).to_u64()
@@ -474,6 +478,7 @@ priv fn mid1_validate_set_payload(payload: [u8]) -> Option<MirroredItemDetails> 
         cur += pl
         pv += 1u64
     }
+    if !mid1_is_valid_utf8(payload[cur..cur + data_len]) { return .None }
     .Some(MirroredItemDetails {
         max_stack,
         damage,
@@ -620,7 +625,19 @@ pub fn item_details_apply_mid1(
         if filter_owner && (!accept_owner || owner_id != expected_owner) {
             return true
         }
-        return item_details_put_validated(mut store, owner_id, slot, summary, payload)
+        if item_details_put_validated(mut store, owner_id, slot, summary, payload) {
+            return true
+        }
+        // A full store gives up the custom data before the name, lore, and the rest of the stack.
+        let data_len: u64 = wire.get_u16_le(payload, 38u64).to_u64()
+        if data_len == 0u64 || data_len == MID1_CUSTOM_DATA_TOO_LARGE {
+            return false
+        }
+        let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() - data_len)
+        rest.push_bytes(payload[0u64..38u64])
+        rest.push_u16_le(MID1_CUSTOM_DATA_TOO_LARGE.to_u16())
+        rest.push_bytes(payload[MID1_SET_FIXED_BYTES..payload.len() - data_len])
+        return item_details_put_validated(mut store, owner_id, slot, summary, rest.view_of())
     }
     false
 }
@@ -667,7 +684,8 @@ pub fn item_details_get_enchantments(
 
 /// Copies up to `out.len()` plain UTF-8 bytes of the requested `ITEM_TEXT_*` field for
 /// `(owner_id, slot)` into `out`, returning the full stored byte length (even when `out`
-/// is smaller) or `0` when absent or out of range.
+/// is smaller) or `0` when absent or out of range. Custom data that was too large to store
+/// returns `MID1_MAX_TOTAL_TEXT_BYTES + 1` and leaves `out` untouched.
 @budget(max_heap_allocs: 0)
 pub fn item_details_get_text(
     store: ItemDetailsStore,
@@ -724,6 +742,14 @@ pub fn item_details_get_text(
         }
         seg_off = cur
         seg_len = wire.get_u16_le(payload, lore_lens_off + idx * 2u64).to_u64()
+    } else if kind == ITEM_TEXT_CUSTOM_DATA {
+        if index != 0u32 { return 0u32 }
+        seg_len = wire.get_u16_le(payload, 38u64).to_u64()
+        if seg_len == MID1_CUSTOM_DATA_TOO_LARGE {
+            return MID1_MAX_TOTAL_TEXT_BYTES.to_u32() + 1u32
+        }
+        // Custom data is the last text of the record.
+        seg_off = payload.len() - seg_len
     } else {
         let idx: u64 = index.to_u64()
         if idx >= page_cnt { return 0u32 }

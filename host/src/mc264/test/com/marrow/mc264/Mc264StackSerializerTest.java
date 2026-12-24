@@ -1192,6 +1192,7 @@ public final class Mc264StackSerializerTest {
                 checkEq(namedPick.getMaxDamage(), sv.getInt(8), "i329: pickaxe maxDamage");
                 checkEq(com.marrow.hostcore.ItemDetailsCodec.FLAG_CUSTOM_NAME, sv.getInt(12),
                     "i329: pickaxe FLAG_CUSTOM_NAME");
+                testCustomDataSnbt();
                 String plain = Mc264ItemDetails.componentPlain(
                     net.minecraft.network.chat.Component.literal("Wolfie").withStyle(ChatFormatting.GOLD),
                     com.marrow.hostcore.EntityExtrasCodec.MAX_CUSTOM_NAME_BYTES
@@ -1205,6 +1206,31 @@ public final class Mc264StackSerializerTest {
                 rt.shutdown();
                 deleteRecursive(tmp);
             }
+        }
+
+        private static String snbtOf(String customData) throws Exception {
+            ItemStack stack = new ItemStack(Items.STICK);
+            stack.set(DataComponents.CUSTOM_DATA,
+                CustomData.of(net.minecraft.nbt.TagParser.parseCompoundFully(customData)));
+            return Mc264ItemDetails.customDataSnbt(stack);
+        }
+
+        private static void testCustomDataSnbt() throws Exception {
+            check(Mc264ItemDetails.customDataSnbt(new ItemStack(Items.STICK)) == null, "no custom data");
+            checkEq("{}", snbtOf("{}"), "empty compound stays apart from none");
+            // The same text is parsed by "parse_snbt reads custom data as the host writes it" in packages/core/nbt.
+            checkEq(
+                "{\"a b\":[B;1b,-2b],\"i\":[I;1,-2],\"id\":\"say \\\"hi\\\" \\\\ \u5251 \\u0001\","
+                    + "\"l\":[L;3L],\"mixed\":[{\"\":1},{\"\":\"two\"},{\"k\":2s}],\"n\":{\"d\":1.5d,\"f\":0.1f}}",
+                snbtOf("{n:{f:0.1f,d:1.5d},id:'say \"hi\" \\\\ \u5251 \\x01',mixed:[1,'two',{k:2s}],"
+                    + "l:[L;3L],i:[I;1,-2],'a b':[B;1b,-2b]}"),
+                "keys sorted, strings escaped, mixed list wrapped");
+            checkEq(null, snbtOf("{'marrow:mcp1':[B;1b],marrow_mcp1:[B;1b],marrow_eio_mcp1:[B;1b]}"),
+                "Marrow's own entries are not the server's");
+            checkEq("{\"id\":\"X\"}", snbtOf("{'marrow:mcp1':[B;1b],id:X}"), "server entry beside Marrow's own");
+            int max = com.marrow.hostcore.ItemDetailsCodec.MAX_TOTAL_TEXT_BYTES;
+            int cut = snbtOf("{big:[I;" + "1,".repeat(200_000) + "1]}").length();
+            check(cut > max && cut < max + 100, "writing stops soon after the limit: " + cut);
         }
 
         private static void deleteRecursive(Path root) throws IOException {

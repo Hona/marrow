@@ -4465,6 +4465,8 @@ pub struct SimItemDetails {
     pub lore: Vec<str>
     /// Written or writable book pages (plain UTF-8), capped at `ITEM_MAX_BOOK_PAGES`.
     pub pages: Vec<str>
+    /// `minecraft:custom_data` as SNBT (empty when absent). Set it with `sim_item_set_custom_data`.
+    pub custom_data: str
 }
 
 /// Builds a `SimItemDetails` snapshot, clamping counts to `ITEM_MAX_*` and setting
@@ -4530,6 +4532,16 @@ pub fn sim_item_details_new(
         book_author: book_author.clone()
         lore: move lv
         pages: move pv
+        custom_data: ""
+    }
+}
+
+/// Gives `item` the `minecraft:custom_data` SNBT that `ITEM_TEXT_CUSTOM_DATA` reads and sets
+/// `ITEM_FLAG_HAS_OTHER`, as the game does. An empty `snbt` stands for a stack without custom data.
+pub fn sim_item_set_custom_data(mut item: SimItemDetails, snbt: str) {
+    item.custom_data = snbt.clone()
+    if snbt.len() > 0u64 {
+        item.details.flags = item.details.flags | ITEM_FLAG_HAS_OTHER
     }
 }
 
@@ -4641,6 +4653,13 @@ priv fn sim_copy_item_text(item: SimItemDetails, kind: u8, index: u32, mut out: 
         let idx: u64 = index.to_u64()
         if idx >= item.pages.len() { return 0u32 }
         return sim_copy_str_bytes(item.pages[idx], mut out)
+    }
+    if kind == ITEM_TEXT_CUSTOM_DATA {
+        if index != 0u32 { return 0u32 }
+        if item.custom_data.len() > ITEM_MAX_TOTAL_TEXT_BYTES.to_u64() {
+            return ITEM_MAX_TOTAL_TEXT_BYTES + 1u32
+        }
+        return sim_copy_str_bytes(item.custom_data, mut out)
     }
     0u32
 }

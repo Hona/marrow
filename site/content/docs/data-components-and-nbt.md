@@ -188,3 +188,34 @@ marrow test packages/game/component
 marrow test packages/core/nbt
 marrow test packages/game/storage
 ```
+
+## 7. Read a server's custom_data from a client mod {#comp-read-custom-data}
+
+Servers often keep the real identity of an item (a custom item id, a unique id, upgrade levels) in `minecraft:custom_data` and send it to every client. Read it as SNBT with `marrow.ITEM_TEXT_CUSTOM_DATA` through `marrow.WorldRead.player_item_text` for an inventory slot, or `marrow.Ui.menu_item_text` for a slot of the open menu.
+
+```blood title=server_item_id.blood
+namespace my_hud
+
+/// Returns the `id` a server keeps in the custom data of the local player's inventory slot `slot`.
+pub fn server_item_id(slot: u16) -> Option<str> needs { marrow.WorldRead } {
+    let buf: Vec<u8> = Vec.filled<u8>(marrow.ITEM_MAX_TOTAL_TEXT_BYTES.to_u64(), 0u8)
+    let n: u64 = marrow.WorldRead.player_item_text(
+        marrow.LOCAL_PLAYER_ID, slot, marrow.ITEM_TEXT_CUSTOM_DATA, 0u32, mut buf.view_of_mut(),
+    ).to_u64()
+    if n == 0u64 || n > buf.len() {
+        return .None // No custom data, or too much of it.
+    }
+    try {
+        let doc: nbt.NbtDoc = nbt.parse_snbt(std.text.from_utf8_slice(buf.view_of()[0u64..n])?)?
+        let .Some(node) = nbt.NbtDoc.get_field(doc, doc.root, "id") else { return .None }
+        nbt.NbtDoc.as_str(doc, node)
+    } catch {
+        _ => .None,
+    }
+}
+```
+
+- **Never cut:** Marrow keeps up to `ITEM_MAX_TOTAL_TEXT_BYTES` (32 KiB) of text per stack. Custom data that does not fit next to the name, lore, and book pages returns a length above that limit and no text.
+- **Only the server's data:** the entries Marrow keeps in `custom_data` for its own item components are left out.
+- **Read on change:** cache the parsed result. `ITEM_FLAG_HAS_OTHER` in `ItemDetails.flags` is always set on a stack with custom data, so skip the read when it is clear.
+- **Tests:** give a `SimHost` item custom data with `marrow.sim_item_set_custom_data`.
