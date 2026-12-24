@@ -1573,6 +1573,7 @@ priv fn compile_planned_body(
     mod_version: str,
     synthesize_26_items: bool,
     normalize_recipes_26: bool,
+    normalize_26_4: bool,
     zip_bytes: [u8],
     max_atlas_dim: u32,
     max_total_uncomp: u64,
@@ -1585,6 +1586,7 @@ priv fn compile_planned_body(
         mod_version,
         synthesize_26_items,
         normalize_recipes_26,
+        normalize_26_4,
         false,
         empty_mods[0u64..0u64],
         zip_bytes,
@@ -1600,6 +1602,7 @@ priv fn compile_planned_body_inner(
     mod_version: str,
     synthesize_26_items: bool,
     normalize_recipes_26: bool,
+    normalize_26_4: bool,
     stage_datapack: bool,
     extra_loaded_mods: [str],
     zip_bytes: [u8],
@@ -1777,11 +1780,17 @@ priv fn compile_planned_body_inner(
                 mut report,
             )
         } else {
-            clot.add_asset(canon, data.view_of())
-            if stage_datapack && is_datapack_stageable(ak, canon) {
-                staged_paths.push(move canon)
-                staged_payloads.push(move data)
-            }
+            emit_other_asset_with_264_norm(
+                normalize_26_4,
+                ak,
+                move canon,
+                move data,
+                mut clot,
+                mut report,
+                stage_datapack,
+                mut staged_paths,
+                mut staged_payloads,
+            )
         }
         i += 1u64
     }
@@ -1957,6 +1966,7 @@ pub fn compile_archive_with_policy_and_loaded_mods(
         resolved_sha,
         policy.synthesize_26_items || targets_mc_1_21_4_plus(mc_version),
         policy.normalize_recipes_26 || targets_mc_26_1_plus(mc_version),
+        targets_mc_26_4_plus(mc_version),
         options.compile_pack_sections,
         extra_loaded_mods,
         zip_bytes,
@@ -2455,6 +2465,7 @@ pub fn import_multi_jars_with_policy_and_loaded_mods(
     }
     let resolved_sha: str = policy_sha_for_mc(policy, mc_version)
     let normalize_recipes_26: bool = policy.normalize_recipes_26 || targets_mc_26_1_plus(mc_version)
+    let normalize_26_4: bool = targets_mc_26_4_plus(mc_version)
     let stage_datapack: bool = options.compile_pack_sections
     let max_entry_bytes: u64 = if max_total_uncomp < DEFAULT_MAX_ENTRY_BYTES {
         max_total_uncomp
@@ -2634,11 +2645,17 @@ pub fn import_multi_jars_with_policy_and_loaded_mods(
                 mut report,
             )
         } else {
-            clot.add_asset(canon, data.view_of())
-            if stage_datapack && is_datapack_stageable(ak, canon) {
-                staged_paths.push(move canon)
-                staged_payloads.push(move data)
-            }
+            emit_other_asset_with_264_norm(
+                normalize_26_4,
+                ak,
+                move canon,
+                move data,
+                mut clot,
+                mut report,
+                stage_datapack,
+                mut staged_paths,
+                mut staged_payloads,
+            )
         }
         i += 1u64
     }

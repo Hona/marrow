@@ -71,6 +71,8 @@ public final class VirtualPackV2Test {
             testMc26ClientItemDefSynthesis();
             testMc26BlockBaseSynthesis();
             testUnloadedServerDataReasonsAndReport();
+            testMc264AdvancementNormalizationAndDeferral();
+            testMc264BlockstateAdaptation();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -6389,6 +6391,191 @@ public final class VirtualPackV2Test {
             // Best-effort temp cleanup.
         }
     }
+    private static byte[] buildMcntWithBlockStates(String[] blockIds, int[] stateBits) {
+        byte[] mcnt = buildMcntWithBlocks(blockIds);
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        for (int i = 0; i < blockIds.length; i++) {
+            int rec = blkOff + i * McntDefs.STRIDE_BLOCK;
+            int bits = stateBits[i];
+            mcnt[rec + 30] = (byte) (bits & 0xFF);
+            mcnt[rec + 31] = (byte) ((bits >>> 8) & 0xFF);
+        }
+        return mcnt;
+    }
+
+    private static void testMc264AdvancementNormalizationAndDeferral() {
+        String okRecipe = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stone\"],"
+            + "\"result\":{\"id\":\"minecraft:cobblestone\",\"count\":1}}";
+        String badRecipe = "{\"type\":\"demo:custom_machine\",\"input\":\"minecraft:stone\"}";
+        String advOk = "{\"parent\":\"minecraft:recipes/root\",\"criteria\":{\"has_the_recipe\":{"
+            + "\"trigger\":\"minecraft:recipe_unlocked\",\"conditions\":{\"recipe\":\"demo:wrench\"}}},"
+            + "\"requirements\":[[\"has_the_recipe\"]],\"rewards\":{\"recipes\":[\"demo:wrench\"]}}";
+        String advVanilla = "{\"parent\":\"minecraft:recipes/root\",\"criteria\":{\"has_the_recipe\":{"
+            + "\"trigger\":\"minecraft:recipe_unlocked\",\"conditions\":{\"recipe\":\"minecraft:stick\"}}}}";
+        String advMissingRec = "{\"parent\":\"minecraft:recipes/root\",\"criteria\":{\"has_the_recipe\":{"
+            + "\"trigger\":\"minecraft:recipe_unlocked\",\"conditions\":{\"recipe\":\"demo:deferred_rec\"}}}}";
+        String advChildOfMissing = "{\"parent\":\"demo:recipes/missing\",\"criteria\":{\"c\":{"
+            + "\"trigger\":\"minecraft:inventory_changed\",\"conditions\":{\"items\":[{\"items\":\"minecraft:stone\"}]}}}}";
+        String advPlaced = "{\"parent\":\"minecraft:adventure/root\",\"criteria\":{\"place\":{"
+            + "\"trigger\":\"minecraft:placed_block\",\"conditions\":{\"location\":[{"
+            + "\"condition\":\"minecraft:any_of\",\"terms\":["
+            + "{\"condition\":\"minecraft:block_state_property\",\"block\":\"demo:bank_a\"},"
+            + "{\"condition\":\"minecraft:block_state_property\",\"block\":\"demo:bank_b\",\"properties\":{\"lit\":\"true\"}}"
+            + "]}]}}}}";
+        String advMultiLoc = "{\"criteria\":{\"place\":{\"trigger\":\"minecraft:placed_block\",\"conditions\":{"
+            + "\"location\":["
+            + "{\"condition\":\"minecraft:block_state_property\",\"block\":\"demo:bank_a\"},"
+            + "{\"condition\":\"minecraft:weather_check\",\"raining\":true}"
+            + "]}}}}";
+        String advUntranslatable = "{\"criteria\":{\"summon\":{\"trigger\":\"minecraft:summoned_entity\","
+            + "\"conditions\":{\"entity\":[{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\","
+            + "\"predicate\":{\"type\":\"minecraft:iron_golem\"}}]}}}}";
+        String advEmptyLoc = "{\"criteria\":{\"place\":{\"trigger\":\"minecraft:placed_block\","
+            + "\"conditions\":{\"location\":[]}}}}";
+
+        VfsSection vfs = buildVfs(
+            entry("data/demo/recipe/wrench.json", okRecipe),
+            entry("data/demo/recipe/deferred_rec.json", badRecipe),
+            entry("data/demo/advancement/recipes/wrench.json", advOk),
+            entry("data/demo/advancement/recipes/stick.json", advVanilla),
+            entry("data/demo/advancement/recipes/missing.json", advMissingRec),
+            entry("data/demo/advancement/recipes/missing_child.json", advChildOfMissing),
+            entry("data/demo/advancement/place_bank.json", advPlaced),
+            entry("data/demo/advancement/place_multi.json", advMultiLoc),
+            entry("data/demo/advancement/summon_bad.json", advUntranslatable),
+            entry("data/demo/advancement/empty_loc.json", advEmptyLoc)
+        );
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountSlot(0, vfs.vfs, vfs.arena);
+
+        String gotWrench = new String(vp.getResource(true, "demo", "advancement/recipes/wrench.json"), StandardCharsets.UTF_8);
+        check(gotWrench.contains("\"recipes\":\"demo:wrench\""), "26.4 rewrites recipe -> recipes: " + gotWrench);
+        check(!gotWrench.contains("\"recipe\":"), "26.4 removes legacy recipe key: " + gotWrench);
+
+        String gotStick = new String(vp.getResource(true, "demo", "advancement/recipes/stick.json"), StandardCharsets.UTF_8);
+        check(gotStick.contains("\"recipes\":\"minecraft:stick\""), "26.4 keeps vanilla recipe_unlocked: " + gotStick);
+
+        String gotPlaced = new String(vp.getResource(true, "demo", "advancement/place_bank.json"), StandardCharsets.UTF_8);
+        check(gotPlaced.contains("\"location\":{\"type\":\"minecraft:any_of\""), "26.4 unwraps single location list: " + gotPlaced);
+        check(gotPlaced.contains("\"type\":\"minecraft:match_block\",\"blocks\":\"demo:bank_a\""), "26.4 maps block_state_property -> match_block: " + gotPlaced);
+        check(gotPlaced.contains("\"state\":{\"lit\":\"true\"}"), "26.4 maps properties -> state: " + gotPlaced);
+        check(!gotPlaced.contains("\"condition\":"), "26.4 removes legacy condition key: " + gotPlaced);
+
+        String gotMulti = new String(vp.getResource(true, "demo", "advancement/place_multi.json"), StandardCharsets.UTF_8);
+        check(gotMulti.contains("\"location\":{\"type\":\"minecraft:all_of\",\"terms\":["), "26.4 wraps multi location in all_of: " + gotMulti);
+
+        // Verify listResources serves rewritten bytes too.
+        Map<String, String> listed = new java.util.HashMap<String, String>();
+        vp.listResources(true, "demo", "advancement", (rel, bytes) -> listed.put(rel, new String(bytes, StandardCharsets.UTF_8)));
+        checkEq(4, listed.size(), "26.4 lists only 4 valid advancements");
+        check(listed.get("advancement/recipes/wrench.json").contains("\"recipes\":\"demo:wrench\""),
+            "listResources serves rewritten advancement");
+
+        // Deferred advancements must be absent and recorded with exact reasons.
+        check(vp.getResource(true, "demo", "advancement/recipes/missing.json") == null, "missing recipe adv excluded");
+        check(vp.getResource(true, "demo", "advancement/recipes/missing_child.json") == null, "child of missing recipe adv excluded");
+        check(vp.getResource(true, "demo", "advancement/summon_bad.json") == null, "untranslatable entity adv excluded");
+        check(vp.getResource(true, "demo", "advancement/empty_loc.json") == null, "empty location adv excluded");
+        Map<String, String> unloaded = vp.unloadedServerData();
+        check(unloaded.get("data/demo/advancement/recipes/missing.json").contains("demo:deferred_rec"),
+            "unloaded reason names deferred recipe");
+        check(unloaded.get("data/demo/advancement/recipes/missing_child.json").contains("parent advancement"),
+            "unloaded reason records cascade parent");
+        check(unloaded.get("data/demo/advancement/summon_bad.json").contains("untranslatable"),
+            "unloaded reason records untranslatable condition");
+        check(unloaded.get("data/demo/advancement/empty_loc.json").contains("untranslatable"),
+            "unloaded reason records empty location list");
+    }
+
+    private static void testMc264BlockstateAdaptation() {
+        String[] ids = {
+            "demo:plain_box",
+            "demo:monitor",
+            "demo:horiz_detector",
+            "demo:connector6",
+            "demo:bars",
+            "demo:controller"
+        };
+        int[] bits = {
+            0,
+            McntDefs.STATE_ACTIVE,
+            McntDefs.STATE_FACING | McntDefs.STATE_LIT,
+            McntDefs.STATE_FACING_6 | McntDefs.STATE_FACING,
+            0,
+            0
+        };
+        byte[] mcnt = buildMcntWithBlockStates(ids, bits);
+
+        String plainBs = "{\"variants\":{"
+            + "\"facing=east,powered=true\":{\"model\":\"demo:block/box_on\",\"y\":90},"
+            + "\"facing=north,powered=false\":{\"model\":\"demo:block/box_off\"},"
+            + "\"facing=south,powered=false\":{\"model\":\"demo:block/box_off\",\"y\":180}}}";
+        String monitorBs = "{\"variants\":{"
+            + "\"active=false,direction=east\":{\"model\":\"demo:block/mon_off\",\"y\":90},"
+            + "\"active=false,direction=north\":{\"model\":\"demo:block/mon_off\"},"
+            + "\"active=true,direction=east\":{\"model\":\"demo:block/mon_on\",\"y\":90},"
+            + "\"active=true,direction=north\":{\"model\":\"demo:block/mon_on\"}}}";
+        String horizBs = "{\"variants\":{"
+            + "\"facing=up,powered=false\":{\"model\":\"demo:block/det_up\"},"
+            + "\"facing=north,powered=false\":{\"model\":\"demo:block/det_n\"},"
+            + "\"facing=north,powered=true\":{\"model\":\"demo:block/det_n_on\"},"
+            + "\"facing=south,powered=false\":{\"model\":\"demo:block/det_s\",\"y\":180}}}";
+        String conn6Bs = "{\"variants\":{"
+            + "\"facing=down\":{\"model\":\"demo:block/conn\"},"
+            + "\"facing=up\":{\"model\":\"demo:block/conn\",\"x\":180},"
+            + "\"facing=north\":{\"model\":\"demo:block/conn\",\"x\":-90}}}";
+        String barsBs = "{\"multipart\":["
+            + "{\"apply\":{\"model\":\"demo:block/bars_post\"}},"
+            + "{\"when\":{\"north\":\"true\"},\"apply\":{\"model\":\"demo:block/bars_side\"}},"
+            + "{\"when\":{\"north\":\"false\"},\"apply\":{\"model\":\"demo:block/bars_noside\"}}]}";
+        String ctrlBs = "{\"multipart\":["
+            + "{\"when\":{\"energy_type\":\"off\"},\"apply\":{\"model\":\"demo:block/ctrl_off\"}},"
+            + "{\"when\":{\"energy_type\":\"on\"},\"apply\":{\"model\":\"demo:block/ctrl_on\"}}]}";
+
+        VfsSection vfs = buildVfs(
+            entry("assets/demo/blockstates/plain_box.json", plainBs),
+            entry("assets/demo/blockstates/monitor.json", monitorBs),
+            entry("assets/demo/blockstates/horiz_detector.json", horizBs),
+            entry("assets/demo/blockstates/connector6.json", conn6Bs),
+            entry("assets/demo/blockstates/bars.json", barsBs),
+            entry("assets/demo/blockstates/controller.json", ctrlBs)
+        );
+        byte[] clot = buildClotImageWithMcnt(vfs.vfs, vfs.count, vfs.arena, mcnt);
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountClotImage(0, clot, true);
+
+        checkStr(
+            "{\"variants\":{\"\":{\"model\":\"demo:block/box_off\"}}}",
+            vp.getResource(false, "demo", "blockstates/plain_box.json"),
+            "0-bit block projects to north/false default variant"
+        );
+        checkStr(
+            "{\"variants\":{\"active=false\":{\"model\":\"demo:block/mon_off\"},\"active=true\":{\"model\":\"demo:block/mon_on\"}}}",
+            vp.getResource(false, "demo", "blockstates/monitor.json"),
+            "STATE_ACTIVE block keeps active and drops unknown direction (preferring north)"
+        );
+        String gotHoriz = new String(vp.getResource(false, "demo", "blockstates/horiz_detector.json"), StandardCharsets.UTF_8);
+        check(!gotHoriz.contains("facing=up"), "horizontal facing drops facing=up: " + gotHoriz);
+        check(gotHoriz.contains("\"facing=north\":{\"model\":\"demo:block/det_n\"}"), "horizontal facing keeps north/false: " + gotHoriz);
+        check(gotHoriz.contains("\"facing=south\":{\"model\":\"demo:block/det_s\",\"y\":180}"), "horizontal facing keeps south: " + gotHoriz);
+
+        checkStr(
+            conn6Bs,
+            vp.getResource(false, "demo", "blockstates/connector6.json"),
+            "STATE_FACING_6 blockstate passes through unchanged"
+        );
+        checkStr(
+            "{\"multipart\":[{\"apply\":{\"model\":\"demo:block/bars_post\"}},{\"apply\":{\"model\":\"demo:block/bars_noside\"}}]}",
+            vp.getResource(false, "demo", "blockstates/bars.json"),
+            "multipart drops north=true and unwraps north=false on 0-bit block"
+        );
+        checkStr(
+            "{\"multipart\":[{\"apply\":{\"model\":\"demo:block/ctrl_off\"}}]}",
+            vp.getResource(false, "demo", "blockstates/controller.json"),
+            "multipart keeps energy_type=off default on 0-bit block"
+        );
+    }
+
     private static void checkEq(Object expected, Object actual, String msg) {
         if (expected == null ? actual != null : !expected.equals(actual)) {
             throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);

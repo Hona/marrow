@@ -1,0 +1,1282 @@
+namespace importer
+
+// Pure-Blood, zero-capability (`caps: []`) Minecraft 26.4+ asset and datapack
+// normalization helpers. Contains no mod-specific namespaces.
+// - `data/<ns>/advancement[s]/*.json`: translates 1.21 `recipe_unlocked`
+//   `conditions.recipe` -> `conditions.recipes` and legacy `location`/`player`/`entity`
+//   loot-condition lists -> 26.4 `type`-tagged objects; skips untranslatable shapes.
+// - `assets/<ns>/blockstates/*.json`: unwraps non-vanilla custom-loader variant/apply
+//   objects (or top-level objects lacking `variants`/`multipart`) when they carry a
+//   plain model reference field; reports unconvertible ones.
+// - `assets/<ns>/items/*.json`: unwraps `minecraft:condition`, `minecraft:select`, and
+//   `minecraft:range_dispatch` nodes that reference a non-vanilla `property`, and
+//   unwraps non-vanilla `type` nodes carrying a plain model reference field.
+
+priv const MAX_NORM_264_DEPTH: u64 = 32u64
+
+priv enum Norm264Result {
+    Unchanged,
+    Rewritten(Vec<u8>),
+    Skip(str),
+}
+
+priv fn targets_mc_26_4_plus(mc_version: str) -> bool {
+    parse_mc_version_code(mc_version) >= 260400u32
+}
+
+priv fn assets_tail_offset(raw: [u8]) -> Option<u64> {
+    let n: u64 = raw.len()
+    if !starts_with_bytes(raw, "assets/") {
+        return .None
+    }
+    let ns_end: u64 = 7u64
+    while ns_end < n && raw[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    if ns_end <= 7u64 || ns_end + 1u64 >= n {
+        return .None
+    }
+    .Some(ns_end + 1u64)
+}
+
+priv fn is_advancement_json_path(canon: [u8]) -> bool {
+    if !ends_with_ascii_ci(canon, ".json") {
+        return false
+    }
+    let off: u64 = match data_tail_offset(canon) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let tail: [u8] = canon[off..canon.len()]
+    (starts_with_ascii_ci(tail, "advancement/") && tail.len() > 17u64)
+        || (starts_with_ascii_ci(tail, "advancements/") && tail.len() > 18u64)
+}
+
+priv fn is_blockstate_json_path(canon: [u8]) -> bool {
+    if !ends_with_ascii_ci(canon, ".json") {
+        return false
+    }
+    let off: u64 = match assets_tail_offset(canon) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let tail: [u8] = canon[off..canon.len()]
+    starts_with_ascii_ci(tail, "blockstates/") && tail.len() > 17u64
+}
+
+priv fn is_client_item_json_path(canon: [u8]) -> bool {
+    if !ends_with_ascii_ci(canon, ".json") {
+        return false
+    }
+    let off: u64 = match assets_tail_offset(canon) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let tail: [u8] = canon[off..canon.len()]
+    starts_with_ascii_ci(tail, "items/") && tail.len() > 11u64
+}
+
+priv fn is_non_mc_id(raw: [u8]) -> bool {
+    if raw.len() == 0u64 || !contains_byte(raw, ':') {
+        return false
+    }
+    !starts_with_bytes(raw, "minecraft:")
+}
+
+priv fn is_mc_id_eq(raw: [u8], short_name: [u8], full_name: [u8]) -> bool {
+    std.bytes.eq(raw, full_name) || std.bytes.eq(raw, short_name)
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(raw[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn format_norm_skip_warning(prefix: str, canon: str, reason: str) -> str {
+    let wb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + canon.len() + reason.len() + 4u64)
+    wb.push_str(prefix)
+    wb.push_str(canon)
+    wb.push_str(" (")
+    wb.push_str(reason)
+    wb.push_byte(')')
+    bytes_to_str_lossy(wb)
+}
+
+priv fn json_to_str(cur: std.json.Cursor, depth: u64) -> Option<str> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !canonicalize_json(cur, depth, mut b) {
+        return .None
+    }
+    .Some(bytes_to_str_lossy(b))
+}
+
+priv fn json_kind(cur: std.json.Cursor) -> Option<std.json.Kind> {
+    try {
+        .Some(cur.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn json_as_str(cur: std.json.Cursor) -> Option<str> {
+    try {
+        .Some(cur.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn json_emit_obj(keys: [str], vals: [str]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        push_json_escaped(mut out, keys[i])
+        out.push_byte(':')
+        out.push_str(vals[i])
+        i += 1u64
+    }
+    out.push_byte('}')
+    bytes_to_str_lossy(out)
+}
+
+priv fn json_contains_condition_key(cur: std.json.Cursor, depth: u64) -> bool {
+    if depth > MAX_NORM_264_DEPTH {
+        return true
+    }
+    let .Some(k) = json_kind(cur) else {
+        return true
+    }
+    if k is .Object {
+        let it: std.json.Cursor = cur
+        loop {
+            let f_opt: Option<std.json.Field> = try {
+                it.next_field()?
+            } catch {
+                std.json.Bad { .. } => return true,
+            }
+            match f_opt {
+                .None => break,
+                .Some(f) => {
+                    let fk: str = try {
+                        f.key_str()?
+                    } catch {
+                        std.json.Bad { .. } => return true,
+                    }
+                    if std.bytes.eq(fk, "condition") || json_contains_condition_key(f.value, depth + 1u64) {
+                        return true
+                    }
+                },
+            }
+        }
+        return false
+    }
+    if k is .Array {
+        let it: std.json.Cursor = cur
+        loop {
+            let el_opt: Option<std.json.Cursor> = try {
+                it.next_elem()?
+            } catch {
+                std.json.Bad { .. } => return true,
+            }
+            match el_opt {
+                .None => break,
+                .Some(el) => {
+                    if json_contains_condition_key(el, depth + 1u64) {
+                        return true
+                    }
+                },
+            }
+        }
+    }
+    false
+}
+
+priv fn is_passthrough_loot_cond_264(t: [u8]) -> Option<str> {
+    if is_mc_id_eq(t, "location_check", "minecraft:location_check") { return .Some("minecraft:location_check") }
+    if is_mc_id_eq(t, "match_tool", "minecraft:match_tool") { return .Some("minecraft:match_tool") }
+    if is_mc_id_eq(t, "match_block", "minecraft:match_block") { return .Some("minecraft:match_block") }
+    if is_mc_id_eq(t, "survives_explosion", "minecraft:survives_explosion") { return .Some("minecraft:survives_explosion") }
+    if is_mc_id_eq(t, "weather_check", "minecraft:weather_check") { return .Some("minecraft:weather_check") }
+    if is_mc_id_eq(t, "time_check", "minecraft:time_check") { return .Some("minecraft:time_check") }
+    if is_mc_id_eq(t, "random_chance", "minecraft:random_chance") { return .Some("minecraft:random_chance") }
+    if is_mc_id_eq(t, "killed_by_player", "minecraft:killed_by_player") { return .Some("minecraft:killed_by_player") }
+    .None
+}
+
+priv fn translate_loot_cond_obj_264(cur: std.json.Cursor, depth: u64) -> Option<str> {
+    if depth > MAX_NORM_264_DEPTH {
+        return .None
+    }
+    let .Some(kind) = json_kind(cur) else { return .None }
+    if !(kind is .Object) {
+        return .None
+    }
+    let type_str: str = ""
+    let cond_str: str = ""
+    let block_str: str = ""
+    let props_json: str = ""
+    let has_props: bool = false
+    let has_terms: bool = false
+    let terms_json: str = ""
+    let has_term: bool = false
+    let term_json: str = ""
+    let extra_keys: Vec<str> = Vec.new<str>()
+    let extra_vals: Vec<str> = Vec.new<str>()
+    let extra_has_cond: bool = false
+    let has_other_bsp_key: bool = false
+
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .None,
+                }
+                if std.bytes.eq(k, "type") {
+                    let .Some(s) = json_as_str(f.value) else { return .None }
+                    type_str = s
+                } else if std.bytes.eq(k, "condition") {
+                    let .Some(s) = json_as_str(f.value) else { return .None }
+                    cond_str = s
+                } else {
+                    if std.bytes.eq(k, "block") {
+                        if json_as_str(f.value) is .Some(s) {
+                            block_str = s
+                        }
+                    } else if std.bytes.eq(k, "properties") {
+                        let .Some(pk) = json_kind(f.value) else { return .None }
+                        if pk is .Object {
+                            let .Some(pj) = json_to_str(f.value, depth + 1u64) else { return .None }
+                            props_json = pj
+                            has_props = true
+                        } else {
+                            has_other_bsp_key = true
+                        }
+                    } else {
+                        has_other_bsp_key = true
+                    }
+                    if json_contains_condition_key(f.value, depth + 1u64) {
+                        extra_has_cond = true
+                    }
+                    let .Some(vj) = json_to_str(f.value, depth + 1u64) else { return .None }
+                    if std.bytes.eq(k, "terms") {
+                        has_terms = true
+                        terms_json = vj.clone()
+                    } else if std.bytes.eq(k, "term") {
+                        has_term = true
+                        term_json = vj.clone()
+                    }
+                    extra_keys.push(move k)
+                    extra_vals.push(move vj)
+                }
+            },
+        }
+    }
+
+    let eff: str = if type_str.len() > 0u64 { type_str } else { cond_str }
+    if eff.len() == 0u64 || is_non_mc_id(eff) {
+        return .None
+    }
+    if is_mc_id_eq(eff, "block_state_property", "minecraft:block_state_property") {
+        if block_str.len() == 0u64 || has_other_bsp_key {
+            return .None
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"type\":\"minecraft:match_block\",\"blocks\":")
+        push_json_escaped(mut out, block_str)
+        if has_props {
+            out.push_str(",\"state\":")
+            out.push_str(props_json)
+        }
+        out.push_byte('}')
+        return .Some(bytes_to_str_lossy(out))
+    }
+    if is_mc_id_eq(eff, "any_of", "minecraft:any_of") || is_mc_id_eq(eff, "all_of", "minecraft:all_of") {
+        if !has_terms {
+            return .None
+        }
+        let terms_cur: std.json.Cursor = std.json.Cursor.new(terms_json)
+        let .Some(tk) = json_kind(terms_cur) else { return .None }
+        if !(tk is .Array) {
+            return .None
+        }
+        let canon_type: str = if is_mc_id_eq(eff, "any_of", "minecraft:any_of") {
+            "minecraft:any_of"
+        } else {
+            "minecraft:all_of"
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"type\":\"")
+        out.push_str(canon_type)
+        out.push_str("\",\"terms\":[")
+        let ti: std.json.Cursor = terms_cur
+        let first: bool = true
+        loop {
+            let el_opt: Option<std.json.Cursor> = try {
+                ti.next_elem()?
+            } catch {
+                std.json.Bad { .. } => return .None,
+            }
+            match el_opt {
+                .None => break,
+                .Some(el) => {
+                    let .Some(tj) = translate_loot_cond_obj_264(el, depth + 1u64) else { return .None }
+                    if !first {
+                        out.push_byte(',')
+                    }
+                    first = false
+                    out.push_str(tj)
+                },
+            }
+        }
+        out.push_str("]}")
+        return .Some(bytes_to_str_lossy(out))
+    }
+    if is_mc_id_eq(eff, "inverted", "minecraft:inverted") {
+        if !has_term {
+            return .None
+        }
+        let .Some(tj) = translate_loot_cond_obj_264(std.json.Cursor.new(term_json), depth + 1u64) else { return .None }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"type\":\"minecraft:inverted\",\"term\":")
+        out.push_str(tj)
+        out.push_byte('}')
+        return .Some(bytes_to_str_lossy(out))
+    }
+    if is_passthrough_loot_cond_264(eff) is .Some(canon_type) {
+        if extra_has_cond {
+            return .None
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"type\":\"")
+        out.push_str(canon_type)
+        out.push_byte('"')
+        let i: u64 = 0u64
+        while i < extra_keys.len() {
+            out.push_byte(',')
+            push_json_escaped(mut out, extra_keys[i])
+            out.push_byte(':')
+            out.push_str(extra_vals[i])
+            i += 1u64
+        }
+        out.push_byte('}')
+        return .Some(bytes_to_str_lossy(out))
+    }
+    .None
+}
+
+priv fn translate_loot_cond_list_264(cur: std.json.Cursor, depth: u64) -> Option<str> {
+    if depth > MAX_NORM_264_DEPTH {
+        return .None
+    }
+    let items: Vec<str> = Vec.new<str>()
+    let it: std.json.Cursor = cur
+    loop {
+        let el_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        match el_opt {
+            .None => break,
+            .Some(el) => {
+                let .Some(tj) = translate_loot_cond_obj_264(el, depth + 1u64) else { return .None }
+                items.push(move tj)
+            },
+        }
+    }
+    if items.len() == 0u64 {
+        return .None
+    }
+    if items.len() == 1u64 {
+        return .Some(items[0u64].clone())
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"minecraft:all_of\",\"terms\":[")
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str(items[i])
+        i += 1u64
+    }
+    out.push_str("]}")
+    .Some(bytes_to_str_lossy(out))
+}
+
+priv fn obj_has_legacy_condition_only(cur: std.json.Cursor) -> bool {
+    let has_cond: bool = false
+    let has_type: bool = false
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return false,
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                if std.bytes.eq(k, "condition") { has_cond = true }
+                if std.bytes.eq(k, "type") { has_type = true }
+            },
+        }
+    }
+    has_cond && !has_type
+}
+
+priv fn normalize_adv_conditions_264(cur: std.json.Cursor, is_recipe_unlocked: bool) -> Result<(str, bool), str> {
+    let .Some(kind) = json_kind(cur) else { return .Err("malformed conditions") }
+    if !(kind is .Object) {
+        return .Err("conditions is not an object")
+    }
+    let has_recipes: bool = false
+    let scan: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            scan.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed conditions"),
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("malformed conditions key"),
+                }
+                if std.bytes.eq(k, "recipes") {
+                    has_recipes = true
+                }
+            },
+        }
+    }
+
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<str> = Vec.new<str>()
+    let changed: bool = false
+    let saw_recipe_out: bool = has_recipes
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed conditions"),
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("malformed conditions key"),
+                }
+                if is_recipe_unlocked && !has_recipes && std.bytes.eq(k, "recipe") {
+                    let .Some(rs) = json_as_str(f.value) else {
+                        return .Err("invalid legacy conditions.recipe")
+                    }
+                    if rs.len() == 0u64 {
+                        return .Err("empty legacy conditions.recipe")
+                    }
+                    let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+                    push_json_escaped(mut vb, rs)
+                    keys.push("recipes")
+                    vals.push(bytes_to_str_lossy(vb))
+                    changed = true
+                    saw_recipe_out = true
+                } else if std.bytes.eq(k, "location") || std.bytes.eq(k, "player") || std.bytes.eq(k, "entity") {
+                    let .Some(vk) = json_kind(f.value) else { return .Err("malformed condition field") }
+                    if vk is .Array {
+                        let .Some(tj) = translate_loot_cond_list_264(f.value, 1u64) else {
+                            return .Err("untranslatable legacy 1.21 loot condition list")
+                        }
+                        keys.push(move k)
+                        vals.push(move tj)
+                        changed = true
+                    } else if vk is .Object && obj_has_legacy_condition_only(f.value) {
+                        let .Some(tj) = translate_loot_cond_obj_264(f.value, 1u64) else {
+                            return .Err("untranslatable legacy 1.21 loot condition object")
+                        }
+                        keys.push(move k)
+                        vals.push(move tj)
+                        changed = true
+                    } else {
+                        let .Some(vj) = json_to_str(f.value, 2u64) else { return .Err("malformed condition value") }
+                        keys.push(move k)
+                        vals.push(move vj)
+                    }
+                } else {
+                    let .Some(vj) = json_to_str(f.value, 2u64) else { return .Err("malformed condition value") }
+                    keys.push(move k)
+                    vals.push(move vj)
+                }
+            },
+        }
+    }
+    if is_recipe_unlocked && !saw_recipe_out {
+        return .Err("missing conditions.recipes")
+    }
+    .Ok((json_emit_obj(keys.view_of(), vals.view_of()), changed))
+}
+
+priv fn normalize_adv_criterion_264(cur: std.json.Cursor) -> Result<(str, bool), str> {
+    let .Some(kind) = json_kind(cur) else { return .Err("malformed criterion") }
+    if !(kind is .Object) {
+        let .Some(s) = json_to_str(cur, 2u64) else { return .Err("malformed criterion") }
+        return .Ok((s, false))
+    }
+    let trigger: str = ""
+    let has_conditions: bool = false
+    let scan: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            scan.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed criterion"),
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("malformed criterion key"),
+                }
+                if std.bytes.eq(k, "trigger") {
+                    if json_as_str(f.value) is .Some(ts) {
+                        trigger = ts
+                    }
+                } else if std.bytes.eq(k, "conditions") {
+                    has_conditions = true
+                }
+            },
+        }
+    }
+    let is_ru: bool = is_mc_id_eq(trigger, "recipe_unlocked", "minecraft:recipe_unlocked")
+    if is_ru && !has_conditions {
+        return .Err("missing conditions.recipes")
+    }
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<str> = Vec.new<str>()
+    let changed: bool = false
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed criterion"),
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("malformed criterion key"),
+                }
+                if std.bytes.eq(k, "conditions") {
+                    match normalize_adv_conditions_264(f.value, is_ru) {
+                        .Err(e) => return .Err(e),
+                        .Ok(res) => {
+                            if res.1 { changed = true }
+                            keys.push(move k)
+                            vals.push(res.0)
+                        },
+                    }
+                } else {
+                    let .Some(vj) = json_to_str(f.value, 2u64) else { return .Err("malformed criterion field") }
+                    keys.push(move k)
+                    vals.push(move vj)
+                }
+            },
+        }
+    }
+    .Ok((json_emit_obj(keys.view_of(), vals.view_of()), changed))
+}
+
+priv fn normalize_advancement_264(raw: [u8]) -> Norm264Result {
+    let body: [u8] = strip_utf8_bom(raw)
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    let .Some(rk) = json_kind(root) else { return .Skip("malformed JSON") }
+    if !(rk is .Object) {
+        return .Skip("expected JSON object")
+    }
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<str> = Vec.new<str>()
+    let changed: bool = false
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Skip("malformed JSON"),
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Skip("malformed JSON key"),
+                }
+                if std.bytes.eq(k, "criteria") {
+                    let .Some(ck) = json_kind(f.value) else { return .Skip("malformed criteria") }
+                    if ck is .Object {
+                        let ckeys: Vec<str> = Vec.new<str>()
+                        let cvals: Vec<str> = Vec.new<str>()
+                        let ci: std.json.Cursor = f.value
+                        loop {
+                            let cf_opt: Option<std.json.Field> = try {
+                                ci.next_field()?
+                            } catch {
+                                std.json.Bad { .. } => return .Skip("malformed criteria"),
+                            }
+                            match cf_opt {
+                                .None => break,
+                                .Some(cf) => {
+                                    let cname: str = try {
+                                        cf.key_str()?
+                                    } catch {
+                                        std.json.Bad { .. } => return .Skip("malformed criterion name"),
+                                    }
+                                    match normalize_adv_criterion_264(cf.value) {
+                                        .Err(e) => return .Skip(e),
+                                        .Ok(res) => {
+                                            if res.1 { changed = true }
+                                            ckeys.push(move cname)
+                                            cvals.push(res.0)
+                                        },
+                                    }
+                                },
+                            }
+                        }
+                        keys.push(move k)
+                        vals.push(json_emit_obj(ckeys.view_of(), cvals.view_of()))
+                    } else {
+                        return .Skip("criteria is not an object")
+                    }
+                } else {
+                    let .Some(vj) = json_to_str(f.value, 1u64) else { return .Skip("malformed JSON field") }
+                    keys.push(move k)
+                    vals.push(move vj)
+                }
+            },
+        }
+    }
+    if !changed {
+        return .Unchanged
+    }
+    .Rewritten(str_to_vec_u8(json_emit_obj(keys.view_of(), vals.view_of())))
+}
+
+priv fn extract_fallback_model_ref(cur: std.json.Cursor) -> Option<str> {
+    let model_s: str = ""
+    let part_s: str = ""
+    let inactive_s: str = ""
+    let active_s: str = ""
+    let base_s: str = ""
+    let default_s: str = ""
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .None,
+                }
+                if json_as_str(f.value) is .Some(s) {
+                    if s.len() > 0u64 {
+                        if std.bytes.eq(k, "model") { model_s = s }
+                        else if std.bytes.eq(k, "part_model") { part_s = s }
+                        else if std.bytes.eq(k, "inactive_part_model") { inactive_s = s }
+                        else if std.bytes.eq(k, "active_part_model") { active_s = s }
+                        else if std.bytes.eq(k, "base_model") || std.bytes.eq(k, "base") { base_s = s }
+                        else if std.bytes.eq(k, "default_model") { default_s = s }
+                    }
+                }
+            },
+        }
+    }
+    if model_s.len() > 0u64 { return .Some(model_s) }
+    if part_s.len() > 0u64 { return .Some(part_s) }
+    if inactive_s.len() > 0u64 { return .Some(inactive_s) }
+    if active_s.len() > 0u64 { return .Some(active_s) }
+    if base_s.len() > 0u64 { return .Some(base_s) }
+    if default_s.len() > 0u64 { return .Some(default_s) }
+    .None
+}
+
+priv fn obj_custom_loader_type(cur: std.json.Cursor) -> Option<str> {
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .None,
+                }
+                if std.bytes.eq(k, "type") || std.bytes.eq(k, "loader") {
+                    if json_as_str(f.value) is .Some(s) {
+                        if is_non_mc_id(s) {
+                            return .Some(s)
+                        }
+                    }
+                }
+            },
+        }
+    }
+    .None
+}
+
+priv fn emit_plain_variant_json(model_ref: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    push_json_escaped(mut out, model_ref)
+    out.push_byte('}')
+    bytes_to_str_lossy(out)
+}
+
+priv fn normalize_bs_variant_val_264(cur: std.json.Cursor) -> Result<(str, bool), str> {
+    let .Some(kind) = json_kind(cur) else { return .Err("malformed variant") }
+    if kind is .Object {
+        if obj_custom_loader_type(cur) is .Some(loader) {
+            if extract_fallback_model_ref(cur) is .Some(mref) {
+                return .Ok((emit_plain_variant_json(mref), true))
+            }
+            return .Err(loader)
+        }
+        let .Some(s) = json_to_str(cur, 2u64) else { return .Err("malformed variant object") }
+        return .Ok((s, false))
+    }
+    if kind is .Array {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_byte('[')
+        let changed: bool = false
+        let first: bool = true
+        let it: std.json.Cursor = cur
+        loop {
+            let el_opt: Option<std.json.Cursor> = try {
+                it.next_elem()?
+            } catch {
+                std.json.Bad { .. } => return .Err("malformed variant array"),
+            }
+            match el_opt {
+                .None => break,
+                .Some(el) => {
+                    match normalize_bs_variant_val_264(el) {
+                        .Err(e) => return .Err(e),
+                        .Ok(res) => {
+                            if res.1 { changed = true }
+                            if !first { out.push_byte(',') }
+                            first = false
+                            out.push_str(res.0)
+                        },
+                    }
+                },
+            }
+        }
+        out.push_byte(']')
+        return .Ok((bytes_to_str_lossy(out), changed))
+    }
+    let .Some(s) = json_to_str(cur, 2u64) else { return .Err("malformed variant value") }
+    .Ok((s, false))
+}
+
+priv fn normalize_blockstate_264(raw: [u8]) -> Norm264Result {
+    let body: [u8] = strip_utf8_bom(raw)
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    let .Some(rk) = json_kind(root) else { return .Unchanged }
+    if !(rk is .Object) {
+        return .Unchanged
+    }
+    let has_variants: bool = false
+    let has_multipart: bool = false
+    let scan: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            scan.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Unchanged,
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Unchanged,
+                }
+                if std.bytes.eq(k, "variants") { has_variants = true }
+                if std.bytes.eq(k, "multipart") { has_multipart = true }
+            },
+        }
+    }
+    if !has_variants && !has_multipart {
+        if obj_custom_loader_type(root) is .Some(loader) {
+            if extract_fallback_model_ref(root) is .Some(mref) {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                out.push_str("{\"variants\":{\"\":{\"model\":")
+                push_json_escaped(mut out, mref)
+                out.push_str("}}}")
+                return .Rewritten(str_to_vec_u8(bytes_to_str_lossy(out)))
+            }
+            return .Skip(loader)
+        }
+        return .Unchanged
+    }
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<str> = Vec.new<str>()
+    let changed: bool = false
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Unchanged,
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Unchanged,
+                }
+                if std.bytes.eq(k, "variants") {
+                    let .Some(vk) = json_kind(f.value) else { return .Unchanged }
+                    if vk is .Object {
+                        let vkeys: Vec<str> = Vec.new<str>()
+                        let vvals: Vec<str> = Vec.new<str>()
+                        let vi: std.json.Cursor = f.value
+                        loop {
+                            let vf_opt: Option<std.json.Field> = try {
+                                vi.next_field()?
+                            } catch {
+                                std.json.Bad { .. } => return .Unchanged,
+                            }
+                            match vf_opt {
+                                .None => break,
+                                .Some(vf) => {
+                                    let vname: str = try {
+                                        vf.key_str()?
+                                    } catch {
+                                        std.json.Bad { .. } => return .Unchanged,
+                                    }
+                                    match normalize_bs_variant_val_264(vf.value) {
+                                        .Err(e) => return .Skip(e),
+                                        .Ok(res) => {
+                                            if res.1 { changed = true }
+                                            vkeys.push(move vname)
+                                            vvals.push(res.0)
+                                        },
+                                    }
+                                },
+                            }
+                        }
+                        keys.push(move k)
+                        vals.push(json_emit_obj(vkeys.view_of(), vvals.view_of()))
+                    } else {
+                        let .Some(vj) = json_to_str(f.value, 1u64) else { return .Unchanged }
+                        keys.push(move k)
+                        vals.push(move vj)
+                    }
+                } else if std.bytes.eq(k, "multipart") {
+                    let .Some(mk) = json_kind(f.value) else { return .Unchanged }
+                    if mk is .Array {
+                        let mb: std.bytes.Bytes = std.bytes.Bytes.new()
+                        mb.push_byte('[')
+                        let first: bool = true
+                        let mi: std.json.Cursor = f.value
+                        loop {
+                            let el_opt: Option<std.json.Cursor> = try {
+                                mi.next_elem()?
+                            } catch {
+                                std.json.Bad { .. } => return .Unchanged,
+                            }
+                            match el_opt {
+                                .None => break,
+                                .Some(el) => {
+                                    let .Some(ek) = json_kind(el) else { return .Unchanged }
+                                    let part_s: str = if ek is .Object {
+                                        let pkeys: Vec<str> = Vec.new<str>()
+                                        let pvals: Vec<str> = Vec.new<str>()
+                                        let pi: std.json.Cursor = el
+                                        loop {
+                                            let pf_opt: Option<std.json.Field> = try {
+                                                pi.next_field()?
+                                            } catch {
+                                                std.json.Bad { .. } => return .Unchanged,
+                                            }
+                                            match pf_opt {
+                                                .None => break,
+                                                .Some(pf) => {
+                                                    let pk: str = try {
+                                                        pf.key_str()?
+                                                    } catch {
+                                                        std.json.Bad { .. } => return .Unchanged,
+                                                    }
+                                                    if std.bytes.eq(pk, "apply") {
+                                                        match normalize_bs_variant_val_264(pf.value) {
+                                                            .Err(e) => return .Skip(e),
+                                                            .Ok(res) => {
+                                                                if res.1 { changed = true }
+                                                                pkeys.push(move pk)
+                                                                pvals.push(res.0)
+                                                            },
+                                                        }
+                                                    } else {
+                                                        let .Some(pv) = json_to_str(pf.value, 2u64) else { return .Unchanged }
+                                                        pkeys.push(move pk)
+                                                        pvals.push(move pv)
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        json_emit_obj(pkeys.view_of(), pvals.view_of())
+                                    } else {
+                                        let .Some(es) = json_to_str(el, 2u64) else { return .Unchanged }
+                                        es
+                                    }
+                                    if !first { mb.push_byte(',') }
+                                    first = false
+                                    mb.push_str(part_s)
+                                },
+                            }
+                        }
+                        mb.push_byte(']')
+                        keys.push(move k)
+                        vals.push(bytes_to_str_lossy(mb))
+                    } else {
+                        let .Some(vj) = json_to_str(f.value, 1u64) else { return .Unchanged }
+                        keys.push(move k)
+                        vals.push(move vj)
+                    }
+                } else {
+                    let .Some(vj) = json_to_str(f.value, 1u64) else { return .Unchanged }
+                    keys.push(move k)
+                    vals.push(move vj)
+                }
+            },
+        }
+    }
+    if !changed {
+        return .Unchanged
+    }
+    .Rewritten(str_to_vec_u8(json_emit_obj(keys.view_of(), vals.view_of())))
+}
+
+priv fn first_nested_model_in_array(cur: std.json.Cursor, depth: u64) -> Option<str> {
+    let .Some(kind) = json_kind(cur) else { return .None }
+    if !(kind is .Array) {
+        return .None
+    }
+    let it: std.json.Cursor = cur
+    loop {
+        let el_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        match el_opt {
+            .None => break,
+            .Some(el) => {
+                let .Some(ek) = json_kind(el) else { continue }
+                if !(ek is .Object) { continue }
+                let fi: std.json.Cursor = el
+                loop {
+                    let f_opt: Option<std.json.Field> = try {
+                        fi.next_field()?
+                    } catch {
+                        std.json.Bad { .. } => break,
+                    }
+                    match f_opt {
+                        .None => break,
+                        .Some(f) => {
+                            let k: str = try {
+                                f.key_str()?
+                            } catch {
+                                std.json.Bad { .. } => break,
+                            }
+                            if std.bytes.eq(k, "model") {
+                                if normalize_item_model_node_264(f.value, depth + 1u64) is .Ok(res) {
+                                    return .Some(res.0)
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+    .None
+}
+
+priv fn normalize_item_model_node_264(cur: std.json.Cursor, depth: u64) -> Result<(str, bool), str> {
+    if depth > MAX_NORM_264_DEPTH {
+        return .Err("item model nesting too deep")
+    }
+    let .Some(kind) = json_kind(cur) else { return .Err("malformed item model") }
+    if !(kind is .Object) {
+        let .Some(s) = json_to_str(cur, depth) else { return .Err("malformed item model") }
+        return .Ok((s, false))
+    }
+    let type_s: str = ""
+    let prop_s: str = ""
+    let has_on_false: bool = false
+    let on_false_json: str = ""
+    let has_on_true: bool = false
+    let on_true_json: str = ""
+    let has_fallback: bool = false
+    let fallback_json: str = ""
+    let has_entries: bool = false
+    let entries_json: str = ""
+    let has_cases: bool = false
+    let cases_json: str = ""
+
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed item model"),
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("malformed item model key"),
+                }
+                if std.bytes.eq(k, "type") {
+                    if json_as_str(f.value) is .Some(s) { type_s = s }
+                } else if std.bytes.eq(k, "property") {
+                    if json_as_str(f.value) is .Some(s) { prop_s = s }
+                } else if std.bytes.eq(k, "on_false") {
+                    if json_to_str(f.value, depth + 1u64) is .Some(s) {
+                        has_on_false = true
+                        on_false_json = s
+                    }
+                } else if std.bytes.eq(k, "on_true") {
+                    if json_to_str(f.value, depth + 1u64) is .Some(s) {
+                        has_on_true = true
+                        on_true_json = s
+                    }
+                } else if std.bytes.eq(k, "fallback") {
+                    if json_to_str(f.value, depth + 1u64) is .Some(s) {
+                        has_fallback = true
+                        fallback_json = s
+                    }
+                } else if std.bytes.eq(k, "entries") {
+                    if json_to_str(f.value, depth + 1u64) is .Some(s) {
+                        has_entries = true
+                        entries_json = s
+                    }
+                } else if std.bytes.eq(k, "cases") {
+                    if json_to_str(f.value, depth + 1u64) is .Some(s) {
+                        has_cases = true
+                        cases_json = s
+                    }
+                }
+            },
+        }
+    }
+
+    if is_non_mc_id(type_s) {
+        if extract_fallback_model_ref(cur) is .Some(mref) {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str("{\"type\":\"minecraft:model\",\"model\":")
+            push_json_escaped(mut out, mref)
+            out.push_byte('}')
+            return .Ok((bytes_to_str_lossy(out), true))
+        }
+        return .Err(type_s)
+    }
+
+    if is_non_mc_id(prop_s) {
+        if is_mc_id_eq(type_s, "condition", "minecraft:condition") {
+            if has_on_false {
+                if normalize_item_model_node_264(std.json.Cursor.new(on_false_json), depth + 1u64) is .Ok(res) {
+                    return .Ok((res.0, true))
+                }
+            }
+            if has_on_true {
+                if normalize_item_model_node_264(std.json.Cursor.new(on_true_json), depth + 1u64) is .Ok(res) {
+                    return .Ok((res.0, true))
+                }
+            }
+            return .Err(prop_s)
+        }
+        if is_mc_id_eq(type_s, "select", "minecraft:select")
+            || is_mc_id_eq(type_s, "range_dispatch", "minecraft:range_dispatch")
+        {
+            if has_fallback {
+                if normalize_item_model_node_264(std.json.Cursor.new(fallback_json), depth + 1u64) is .Ok(res) {
+                    return .Ok((res.0, true))
+                }
+            }
+            if has_cases {
+                if first_nested_model_in_array(std.json.Cursor.new(cases_json), depth + 1u64) is .Some(ms) {
+                    return .Ok((ms, true))
+                }
+            }
+            if has_entries {
+                if first_nested_model_in_array(std.json.Cursor.new(entries_json), depth + 1u64) is .Some(ms) {
+                    return .Ok((ms, true))
+                }
+            }
+            return .Err(prop_s)
+        }
+        return .Err(prop_s)
+    }
+
+    let .Some(s) = json_to_str(cur, depth) else { return .Err("malformed item model") }
+    .Ok((s, false))
+}
+
+priv fn normalize_client_item_264(raw: [u8]) -> Norm264Result {
+    let body: [u8] = strip_utf8_bom(raw)
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    let .Some(rk) = json_kind(root) else { return .Unchanged }
+    if !(rk is .Object) {
+        return .Unchanged
+    }
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<str> = Vec.new<str>()
+    let changed: bool = false
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Unchanged,
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Unchanged,
+                }
+                if std.bytes.eq(k, "model") {
+                    match normalize_item_model_node_264(f.value, 1u64) {
+                        .Err(e) => return .Skip(e),
+                        .Ok(res) => {
+                            if res.1 { changed = true }
+                            keys.push(move k)
+                            vals.push(res.0)
+                        },
+                    }
+                } else {
+                    let .Some(vj) = json_to_str(f.value, 1u64) else { return .Unchanged }
+                    keys.push(move k)
+                    vals.push(move vj)
+                }
+            },
+        }
+    }
+    if !changed {
+        return .Unchanged
+    }
+    .Rewritten(str_to_vec_u8(json_emit_obj(keys.view_of(), vals.view_of())))
+}
+
+priv fn emit_other_asset_with_264_norm(
+    normalize_26_4: bool,
+    ak: AssetKind,
+    move canon: str,
+    move data: Vec<u8>,
+    mut clot: pack.ClotBuilder,
+    mut report: ImportReport,
+    stage_datapack: bool,
+    mut staged_paths: Vec<str>,
+    mut staged_payloads: Vec<Vec<u8>>,
+) {
+    if normalize_26_4 && is_advancement_json_path(canon) {
+        match normalize_advancement_264(data.view_of()) {
+            .Unchanged => clot.add_asset(canon, data.view_of()),
+            .Rewritten(norm) => clot.add_asset(canon, norm.view_of()),
+            .Skip(reason) => {
+                report.warnings.push(format_norm_skip_warning("skipped untranslatable 26.4 advancement: ", canon, reason))
+            },
+        }
+        return
+    }
+    if normalize_26_4 && is_blockstate_json_path(canon) {
+        match normalize_blockstate_264(data.view_of()) {
+            .Unchanged => {
+                clot.add_asset(canon, data.view_of())
+                if stage_datapack && is_datapack_stageable(ak, canon) {
+                    staged_paths.push(move canon)
+                    staged_payloads.push(move data)
+                }
+            },
+            .Rewritten(norm) => {
+                clot.add_asset(canon, norm.view_of())
+                if stage_datapack && is_datapack_stageable(ak, canon) {
+                    staged_paths.push(move canon)
+                    staged_payloads.push(move norm)
+                }
+            },
+            .Skip(reason) => {
+                report.warnings.push(format_norm_skip_warning("skipped unconvertible custom-loader blockstate: ", canon, reason))
+            },
+        }
+        return
+    }
+    if normalize_26_4 && is_client_item_json_path(canon) {
+        match normalize_client_item_264(data.view_of()) {
+            .Unchanged => clot.add_asset(canon, data.view_of()),
+            .Rewritten(norm) => clot.add_asset(canon, norm.view_of()),
+            .Skip(reason) => {
+                report.warnings.push(format_norm_skip_warning("skipped unconvertible custom-loader item model: ", canon, reason))
+            },
+        }
+        return
+    }
+    clot.add_asset(canon, data.view_of())
+    if stage_datapack && is_datapack_stageable(ak, canon) {
+        staged_paths.push(move canon)
+        staged_payloads.push(move data)
+    }
+}

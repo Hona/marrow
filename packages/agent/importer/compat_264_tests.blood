@@ -1,0 +1,92 @@
+namespace importer
+
+test "compat_264 version gate" {
+    assert !targets_mc_26_4_plus("")
+    assert !targets_mc_26_4_plus("1.21.1")
+    assert !targets_mc_26_4_plus("26.1.2")
+    assert !targets_mc_26_4_plus("26.3.9")
+    assert targets_mc_26_4_plus("26.4")
+    assert targets_mc_26_4_plus("26.4.1")
+    assert targets_mc_26_4_plus("27.0")
+}
+
+test "compat_264 advancement recipe_unlocked and location translation" {
+    let adv_ru: str = "{\"criteria\":{\"r\":{\"trigger\":\"minecraft:recipe_unlocked\",\"conditions\":{\"recipe\":\"demo:wrench\"}}}}"
+    match normalize_advancement_264(adv_ru) {
+        .Rewritten(out) => {
+            assert contains_bytes(out.view_of(), "\"recipes\":\"demo:wrench\"")
+            assert !contains_bytes(out.view_of(), "\"recipe\":")
+        },
+        _ => assert false,
+    }
+
+    let adv_already: str = "{\"criteria\":{\"r\":{\"trigger\":\"minecraft:recipe_unlocked\",\"conditions\":{\"recipes\":\"demo:wrench\"}}}}"
+    assert normalize_advancement_264(adv_already) is .Unchanged
+
+    let adv_loc: str = "{\"criteria\":{\"p\":{\"trigger\":\"minecraft:placed_block\",\"conditions\":{\"location\":[{\"condition\":\"minecraft:any_of\",\"terms\":[{\"condition\":\"minecraft:block_state_property\",\"block\":\"demo:a\"},{\"condition\":\"minecraft:block_state_property\",\"block\":\"demo:b\",\"properties\":{\"lit\":\"true\"}}]}]}}}}"
+    match normalize_advancement_264(adv_loc) {
+        .Rewritten(out) => {
+            assert contains_bytes(out.view_of(), "\"location\":{\"type\":\"minecraft:any_of\"")
+            assert contains_bytes(out.view_of(), "\"type\":\"minecraft:match_block\",\"blocks\":\"demo:a\"")
+            assert contains_bytes(out.view_of(), "\"state\":{\"lit\":\"true\"}")
+            assert !contains_bytes(out.view_of(), "\"condition\":")
+        },
+        _ => assert false,
+    }
+
+    let adv_multi: str = "{\"criteria\":{\"p\":{\"trigger\":\"minecraft:placed_block\",\"conditions\":{\"location\":[{\"condition\":\"minecraft:block_state_property\",\"block\":\"demo:a\"},{\"condition\":\"minecraft:weather_check\",\"raining\":true}]}}}}"
+    match normalize_advancement_264(adv_multi) {
+        .Rewritten(out) => {
+            assert contains_bytes(out.view_of(), "\"location\":{\"type\":\"minecraft:all_of\",\"terms\":[")
+        },
+        _ => assert false,
+    }
+
+    let adv_bad: str = "{\"criteria\":{\"s\":{\"trigger\":\"minecraft:summoned_entity\",\"conditions\":{\"entity\":[{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\"}]}}}}"
+    assert normalize_advancement_264(adv_bad) is .Skip(_)
+}
+
+test "compat_264 custom-loader blockstate and item model normalization" {
+    let bs_part: str = "{\"variants\":{\"\":{\"type\":\"demo:cable_part\",\"color\":\"pink\",\"part_model\":\"demo:block/ext/base\"}}}"
+    match normalize_blockstate_264(bs_part) {
+        .Rewritten(out) => {
+            assert std.bytes.eq(out.view_of(), "{\"variants\":{\"\":{\"model\":\"demo:block/ext/base\"}}}")
+        },
+        _ => assert false,
+    }
+
+    let bs_top: str = "{\"type\":\"demo:custom\",\"base_model\":\"demo:block/core\"}"
+    match normalize_blockstate_264(bs_top) {
+        .Rewritten(out) => {
+            assert std.bytes.eq(out.view_of(), "{\"variants\":{\"\":{\"model\":\"demo:block/core\"}}}")
+        },
+        _ => assert false,
+    }
+
+    let bs_unconv: str = "{\"variants\":{\"\":{\"type\":\"demo:cable\",\"color\":\"black\"}}}"
+    assert normalize_blockstate_264(bs_unconv) is .Skip(_)
+
+    let bs_ok: str = "{\"variants\":{\"\":{\"model\":\"demo:block/node\"}}}"
+    assert normalize_blockstate_264(bs_ok) is .Unchanged
+
+    let it_cond: str = "{\"model\":{\"type\":\"minecraft:condition\",\"property\":\"demo:active\",\"on_false\":{\"type\":\"minecraft:model\",\"model\":\"demo:item/off\"},\"on_true\":{\"type\":\"minecraft:model\",\"model\":\"demo:item/on\"}}}"
+    match normalize_client_item_264(it_cond) {
+        .Rewritten(out) => {
+            assert contains_bytes(out.view_of(), "\"model\":\"demo:item/off\"")
+            assert !contains_bytes(out.view_of(), "demo:active")
+        },
+        _ => assert false,
+    }
+
+    let it_range: str = "{\"model\":{\"type\":\"minecraft:range_dispatch\",\"property\":\"demo:energy\",\"entries\":[{\"threshold\":0.5,\"model\":{\"type\":\"minecraft:model\",\"model\":\"demo:block/on\"}}],\"fallback\":{\"type\":\"minecraft:model\",\"model\":\"demo:block/off\"}}}"
+    match normalize_client_item_264(it_range) {
+        .Rewritten(out) => {
+            assert contains_bytes(out.view_of(), "\"model\":\"demo:block/off\"")
+            assert !contains_bytes(out.view_of(), "demo:energy")
+        },
+        _ => assert false,
+    }
+
+    let it_unconv: str = "{\"model\":{\"type\":\"demo:disk_drive\"}}"
+    assert normalize_client_item_264(it_unconv) is .Skip(_)
+}

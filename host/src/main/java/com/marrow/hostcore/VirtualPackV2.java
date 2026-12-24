@@ -886,16 +886,18 @@ public final class VirtualPackV2 {
         Set<String> contentBlocks = extractContentBlockIds(mcnt);
         McntDefs.EnchantmentDef[] contentEnchantments =
             isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
+        Map<String, McntDefs.BlockDef> contentBlockDefs =
+            isModernMcVersion(mcVersion) ? extractContentBlockDefs(mcnt) : null;
         McntDefs.BlockDef[] contentBlockBases =
-            isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt) : null;
+            isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt, contentBlockDefs) : null;
         if (vfsSpan == null) {
-            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEnchantments, contentBlockBases));
+            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEnchantments, contentBlockBases, contentBlockDefs));
             return;
         }
         validateVfsAndArenaSpans(vfsSpan, arenaSpan);
         byte[] vfs = Arrays.copyOfRange(clotBytes, (int) vfsSpan.offset, (int) (vfsSpan.offset + vfsSpan.byteLen));
         byte[] arena = Arrays.copyOfRange(clotBytes, (int) arenaSpan.offset, (int) (arenaSpan.offset + arenaSpan.byteLen));
-        Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEnchantments, contentBlockBases);
+        Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEnchantments, contentBlockBases, contentBlockDefs);
         mounted.verifySortedHashes();
         installSlot(slot, mounted);
     }
@@ -942,16 +944,18 @@ public final class VirtualPackV2 {
             Set<String> contentBlocks = extractContentBlockIds(mcnt);
             McntDefs.EnchantmentDef[] contentEnchantments =
                 isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
+            Map<String, McntDefs.BlockDef> contentBlockDefs =
+                isModernMcVersion(mcVersion) ? extractContentBlockDefs(mcnt) : null;
             McntDefs.BlockDef[] contentBlockBases =
-                isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt) : null;
+                isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt, contentBlockDefs) : null;
             if (vfsSpan == null) {
-                installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEnchantments, contentBlockBases));
+                installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEnchantments, contentBlockBases, contentBlockDefs));
                 return;
             }
             validateVfsAndArenaSpans(vfsSpan, arenaSpan);
             byte[] vfs = readFullyAt(raf, vfsSpan.offset, (int) vfsSpan.byteLen);
             byte[] arena = readFullyAt(raf, arenaSpan.offset, (int) arenaSpan.byteLen);
-            Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEnchantments, contentBlockBases);
+            Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEnchantments, contentBlockBases, contentBlockDefs);
             mounted.verifySortedHashes();
             installSlot(slot, mounted);
         }
@@ -1876,6 +1880,10 @@ public final class VirtualPackV2 {
             // generated #marrow:enchantable/mask_XX tags without requiring an explicit tag file.
             Set<String> vfsItemTags = mcVersion >= HostAbi.MC_26_1_2 ? collectVfsItemTags(serverMap) : null;
 
+            boolean adaptAdv264 = mcVersion >= HostAbi.MC_26_4_1;
+            Set<String> keptRecipeIds = adaptAdv264 ? new HashSet<String>() : null;
+            List<AdvancementRecipeRef> advRecipeRefs = adaptAdv264 ? new ArrayList<AdvancementRecipeRef>() : null;
+
             // Evaluate recipe/advancement/loot_table JSON payloads against the winning slot (root load conditions only for minecraft recipes).
             Iterator<Map.Entry<String, TreeSet<String>>> nsIt = serverMap.entrySet().iterator();
             while (nsIt.hasNext()) {
@@ -1892,7 +1900,12 @@ public final class VirtualPackV2 {
                     String fullKey = PFX_DATA + ns + "/" + rel;
                     byte[] payload = lookupExactAcrossSlots(snap, fullKey);
                     String[] outAdvParent = kind == SD_KIND_ADVANCEMENT ? new String[1] : null;
-                    String skipReason = serverDataSkipReason(kind, payload, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, outAdvParent);
+                    byte[][] outAdvRewritten = (adaptAdv264 && kind == SD_KIND_ADVANCEMENT) ? new byte[1][] : null;
+                    List<String> outAdvRecipes = (adaptAdv264 && kind == SD_KIND_ADVANCEMENT) ? new ArrayList<String>(1) : null;
+                    String skipReason = serverDataSkipReason(
+                        kind, payload, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags,
+                        outAdvParent, outAdvRewritten, outAdvRecipes
+                    );
                     if (skipReason != null) {
                         if (kind == SD_KIND_RECIPE && allowCustomEnchantments && rel.startsWith(PFX_RECIPE)) {
                             byte[] synthesized = VanillaRecipeSynthesizer.trySynthesizeVanilla(fullKey, payload, mcVersion);
@@ -1902,6 +1915,12 @@ public final class VirtualPackV2 {
                                     synthesizedServerData = new HashMap<String, byte[]>();
                                 }
                                 synthesizedServerData.put(fullKey, synthesized.clone());
+                                if (keptRecipeIds != null) {
+                                    String recId = extractRegistryId(ns, rel, PFX_RECIPE);
+                                    if (recId != null) {
+                                        keptRecipeIds.add(recId);
+                                    }
+                                }
                                 continue;
                             }
                         }
@@ -1919,18 +1938,70 @@ public final class VirtualPackV2 {
                         } else {
                             deferredLoot++;
                         }
-                    } else if (outAdvParent != null && outAdvParent[0] != null) {
-                        String parentId = normalizeResourceId(outAdvParent[0]);
-                        if (parentId != null && !parentId.startsWith(NS_MINECRAFT + ":")) {
+                    } else {
+                        if (keptRecipeIds != null && kind == SD_KIND_RECIPE && rel.startsWith(PFX_RECIPE)) {
+                            String recId = extractRegistryId(ns, rel, PFX_RECIPE);
+                            if (recId != null) {
+                                keptRecipeIds.add(recId);
+                            }
+                        }
+                        if (outAdvRewritten != null && outAdvRewritten[0] != null) {
+                            if (synthesizedServerData == null) {
+                                synthesizedServerData = new HashMap<String, byte[]>();
+                            }
+                            synthesizedServerData.put(fullKey, outAdvRewritten[0]);
+                        }
+                        if (outAdvRecipes != null && !outAdvRecipes.isEmpty()) {
                             String advId = extractAdvancementId(ns, rel);
-                            if (advId != null) {
-                                keptAdvancements.add(new AdvancementRef(ns, rel, fullKey, advId, parentId));
+                            advRecipeRefs.add(new AdvancementRecipeRef(ns, rel, fullKey, advId, outAdvRecipes));
+                        }
+                        if (outAdvParent != null && outAdvParent[0] != null) {
+                            String parentId = normalizeResourceId(outAdvParent[0]);
+                            if (parentId != null && !parentId.startsWith(NS_MINECRAFT + ":")) {
+                                String advId = extractAdvancementId(ns, rel);
+                                if (advId != null) {
+                                    keptAdvancements.add(new AdvancementRef(ns, rel, fullKey, advId, parentId));
+                                }
                             }
                         }
                     }
                 }
                 if (rels.isEmpty()) {
                     nsIt.remove();
+                }
+            }
+
+            // On 26.4+, recipe_unlocked.conditions.recipes is a HolderSet<Recipe<?>> bound during
+            // RegistryDataLoader freeze; defer advancements pointing at missing or deferred mod recipes
+            // so unbound recipe holders cannot abort world loading.
+            if (advRecipeRefs != null && !advRecipeRefs.isEmpty()) {
+                for (int i = 0; i < advRecipeRefs.size(); i++) {
+                    AdvancementRecipeRef ref = advRecipeRefs.get(i);
+                    String missing = null;
+                    for (int j = 0; j < ref.recipeIds.size(); j++) {
+                        String recId = ref.recipeIds.get(j);
+                        if (!keptRecipeIds.contains(recId)) {
+                            missing = recId;
+                            break;
+                        }
+                    }
+                    if (missing == null) {
+                        continue;
+                    }
+                    if (ref.id != null) {
+                        excludedAdvancements.add(ref.id);
+                    }
+                    if (synthesizedServerData != null) {
+                        synthesizedServerData.remove(ref.fullKey);
+                    }
+                    TreeSet<String> rels = serverMap.get(ref.namespace);
+                    if (rels != null && rels.remove(ref.rel) && rels.isEmpty()) {
+                        serverMap.remove(ref.namespace);
+                    }
+                    if (excludedServerKeys.add(ref.fullKey)) {
+                        unloadedReasons.put(ref.fullKey, "references unloaded recipe '" + missing + "'");
+                        deferredAdvancement++;
+                    }
                 }
             }
 
@@ -1946,6 +2017,9 @@ public final class VirtualPackV2 {
                         }
                         keptAdvancements.set(i, null);
                         excludedAdvancements.add(ref.id);
+                        if (synthesizedServerData != null) {
+                            synthesizedServerData.remove(ref.fullKey);
+                        }
                         TreeSet<String> rels = serverMap.get(ref.namespace);
                         if (rels != null && rels.remove(ref.rel) && rels.isEmpty()) {
                             serverMap.remove(ref.namespace);
@@ -2789,12 +2863,11 @@ public final class VirtualPackV2 {
         return defs.length == 0 ? null : defs;
     }
 
-    private static McntDefs.BlockDef[] extractContentBlockBases(byte[] mcnt) {
+    private static Map<String, McntDefs.BlockDef> extractContentBlockDefs(byte[] mcnt) {
         if (mcnt == null || mcnt.length < McntDefs.MCNT_HEADER_AND_DIR_BYTES) {
             return null;
         }
-        if (Xxh64.le32(mcnt, 0) != McntDefs.MCNT_MAGIC
-            || (Xxh64.le32(mcnt, 8) & McntDefs.MCNT_FLAG_BLOCK_BASES) == 0) {
+        if (Xxh64.le32(mcnt, 0) != McntDefs.MCNT_MAGIC) {
             return null;
         }
         McntDefs.BlockDef[] defs;
@@ -2803,12 +2876,35 @@ public final class VirtualPackV2 {
         } catch (IllegalArgumentException e) {
             PrintStream out = System.out;
             if (out != null) {
-                out.println("[Marrow] [WARN] VirtualPackV2: ignoring malformed MCNT MBLB table: " + e.getMessage());
+                out.println("[Marrow] [WARN] VirtualPackV2: ignoring malformed MCNT block defs: " + e.getMessage());
             }
             return null;
         }
-        int n = 0;
+        if (defs.length == 0) {
+            return null;
+        }
+        LinkedHashMap<String, McntDefs.BlockDef> map = new LinkedHashMap<String, McntDefs.BlockDef>(defs.length * 2);
         for (McntDefs.BlockDef bd : defs) {
+            String id = bd.id();
+            if (id != null && !id.isEmpty() && id.indexOf(':') > 0) {
+                map.putIfAbsent(id, bd);
+            }
+        }
+        return map.isEmpty() ? null : Collections.unmodifiableMap(map);
+    }
+
+    private static McntDefs.BlockDef[] extractContentBlockBases(
+        byte[] mcnt,
+        Map<String, McntDefs.BlockDef> decoded
+    ) {
+        if (decoded == null || mcnt == null || mcnt.length < McntDefs.MCNT_HEADER_AND_DIR_BYTES) {
+            return null;
+        }
+        if ((Xxh64.le32(mcnt, 8) & McntDefs.MCNT_FLAG_BLOCK_BASES) == 0) {
+            return null;
+        }
+        int n = 0;
+        for (McntDefs.BlockDef bd : decoded.values()) {
             if (!bd.base().isNone()) {
                 n++;
             }
@@ -2818,7 +2914,7 @@ public final class VirtualPackV2 {
         }
         McntDefs.BlockDef[] out = new McntDefs.BlockDef[n];
         int w = 0;
-        for (McntDefs.BlockDef bd : defs) {
+        for (McntDefs.BlockDef bd : decoded.values()) {
             if (!bd.base().isNone()) {
                 out[w++] = bd;
             }
@@ -3089,6 +3185,23 @@ public final class VirtualPackV2 {
         Set<String> vfsItemTags,
         String[] outAdvancementParent
     ) {
+        return serverDataSkipReason(
+            kind, rawBytes, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags,
+            outAdvancementParent, null, null
+        );
+    }
+
+    private static String serverDataSkipReason(
+        int kind,
+        byte[] rawBytes,
+        int mcVersion,
+        Set<String> knownItemIds,
+        Set<String> knownItemNamespaces,
+        Set<String> vfsItemTags,
+        String[] outAdvancementParent,
+        byte[][] outAdvancementRewritten,
+        List<String> outAdvancementRecipes
+    ) {
         String text = decodeStrictUtf8(rawBytes);
         if (text == null) {
             return "invalid UTF-8 or empty file";
@@ -3114,6 +3227,16 @@ public final class VirtualPackV2 {
             String reason = advancementSkipReason(root, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags);
             if (reason != null) {
                 return reason;
+            }
+            if (mcVersion >= HostAbi.MC_26_4_1) {
+                boolean[] changed = new boolean[1];
+                String normReason = normalizeAdvancementFor264(root, changed, outAdvancementRecipes);
+                if (normReason != null) {
+                    return normReason;
+                }
+                if (changed[0] && outAdvancementRewritten != null && outAdvancementRewritten.length > 0) {
+                    outAdvancementRewritten[0] = serializeJson(root);
+                }
             }
             if (outAdvancementParent != null && outAdvancementParent.length > 0) {
                 outAdvancementParent[0] = root.getString("parent");
@@ -5540,6 +5663,268 @@ public final class VirtualPackV2 {
         }
     }
 
+    private static final class AdvancementRecipeRef {
+        final String namespace;
+        final String rel;
+        final String fullKey;
+        final String id;
+        final List<String> recipeIds;
+
+        AdvancementRecipeRef(String namespace, String rel, String fullKey, String id, List<String> recipeIds) {
+            this.namespace = namespace;
+            this.rel = rel;
+            this.fullKey = fullKey;
+            this.id = id;
+            this.recipeIds = recipeIds;
+        }
+    }
+
+    /**
+     * Translates unambiguous 1.21 advancement criterion shapes to Minecraft 26.4+ in place:
+     * {@code minecraft:recipe_unlocked} {@code conditions.recipe} becomes {@code conditions.recipes},
+     * and legacy {@code location}/{@code player}/{@code entity} loot-condition lists become a single
+     * {@code type}-tagged loot-condition object (wrapping multiple entries in {@code minecraft:all_of}
+     * and converting {@code minecraft:block_state_property} to {@code minecraft:match_block}).
+     * Returns a non-null skip reason when an advancement uses an untranslatable shape.
+     */
+    private static String normalizeAdvancementFor264(
+        JsonObj root,
+        boolean[] outChanged,
+        List<String> outRecipeRefs
+    ) {
+        JsonObj criteria = root.getObject("criteria");
+        if (criteria == null) {
+            return null;
+        }
+        for (Map.Entry<String, JsonVal> e : criteria.fields.entrySet()) {
+            String critName = e.getKey();
+            if (!(e.getValue() instanceof JsonObj)) {
+                continue;
+            }
+            JsonObj crit = (JsonObj) e.getValue();
+            String trigger = normalizeResourceId(crit.getString("trigger"));
+            JsonObj conditions = crit.getObject("conditions");
+            if ("minecraft:recipe_unlocked".equals(trigger)) {
+                if (conditions == null) {
+                    return "criteria." + critName + ": missing conditions.recipes";
+                }
+                if (!conditions.fields.containsKey("recipes") && conditions.fields.containsKey("recipe")) {
+                    JsonVal legacy = conditions.fields.remove("recipe");
+                    if (!(legacy instanceof JsonStr) || ((JsonStr) legacy).value.isEmpty()) {
+                        return "criteria." + critName + ": invalid legacy conditions.recipe";
+                    }
+                    conditions.put("recipes", legacy);
+                    outChanged[0] = true;
+                }
+                JsonVal recipesVal = conditions.get("recipes");
+                if (recipesVal instanceof JsonStr) {
+                    String r = ((JsonStr) recipesVal).value;
+                    if (r.isEmpty()) {
+                        return "criteria." + critName + ": empty conditions.recipes";
+                    }
+                    recordModRecipeRef(r, outRecipeRefs);
+                } else if (recipesVal instanceof JsonArr) {
+                    JsonArr arr = (JsonArr) recipesVal;
+                    for (int i = 0; i < arr.items.size(); i++) {
+                        JsonVal item = arr.items.get(i);
+                        if (item instanceof JsonStr) {
+                            String r = ((JsonStr) item).value;
+                            if (r.isEmpty()) {
+                                return "criteria." + critName + ": empty entry in conditions.recipes";
+                            }
+                            recordModRecipeRef(r, outRecipeRefs);
+                        } else if (!(item instanceof JsonObj)) {
+                            return "criteria." + critName + ": invalid entry in conditions.recipes";
+                        }
+                    }
+                } else {
+                    return "criteria." + critName + ": missing conditions.recipes";
+                }
+            }
+            if (conditions != null) {
+                String[] condFields = { "location", "player", "entity" };
+                for (int i = 0; i < condFields.length; i++) {
+                    String field = condFields[i];
+                    JsonVal fv = conditions.get(field);
+                    if (fv instanceof JsonArr) {
+                        JsonObj translated = translateLegacyLootConditionList((JsonArr) fv, 0);
+                        if (translated == null) {
+                            return "criteria." + critName + ".conditions." + field
+                                + ": untranslatable legacy 1.21 loot condition list";
+                        }
+                        conditions.put(field, translated);
+                        outChanged[0] = true;
+                    } else if (fv instanceof JsonObj) {
+                        JsonObj fo = (JsonObj) fv;
+                        if (fo.fields.containsKey("condition") && !fo.fields.containsKey("type")) {
+                            JsonObj translated = translateLegacyLootCondition(fo, 0);
+                            if (translated == null) {
+                                return "criteria." + critName + ".conditions." + field
+                                    + ": untranslatable legacy 1.21 loot condition object";
+                            }
+                            conditions.put(field, translated);
+                            outChanged[0] = true;
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void recordModRecipeRef(String raw, List<String> out) {
+        if (out == null || raw == null || raw.isEmpty() || raw.charAt(0) == '#') {
+            return;
+        }
+        String norm = normalizeResourceId(raw);
+        if (norm != null && !norm.startsWith(NS_MINECRAFT + ":")) {
+            out.add(norm);
+        }
+    }
+
+    private static JsonObj translateLegacyLootConditionList(JsonArr arr, int depth) {
+        if (arr == null || arr.items.isEmpty() || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return null;
+        }
+        if (arr.items.size() == 1) {
+            JsonVal only = arr.items.get(0);
+            return only instanceof JsonObj ? translateLegacyLootCondition((JsonObj) only, depth + 1) : null;
+        }
+        JsonArr terms = new JsonArr();
+        for (int i = 0; i < arr.items.size(); i++) {
+            JsonVal item = arr.items.get(i);
+            if (!(item instanceof JsonObj)) {
+                return null;
+            }
+            JsonObj t = translateLegacyLootCondition((JsonObj) item, depth + 1);
+            if (t == null) {
+                return null;
+            }
+            terms.add(t);
+        }
+        JsonObj allOf = new JsonObj();
+        allOf.put("type", new JsonStr("minecraft:all_of"));
+        allOf.put("terms", terms);
+        return allOf;
+    }
+
+    private static JsonObj translateLegacyLootCondition(JsonObj obj, int depth) {
+        if (obj == null || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return null;
+        }
+        String rawType = obj.getString("type");
+        if (rawType == null) {
+            rawType = obj.getString("condition");
+        }
+        String type = normalizeResourceId(rawType);
+        if (type == null || !type.startsWith(NS_MINECRAFT + ":")) {
+            return null;
+        }
+        if ("minecraft:block_state_property".equals(type)) {
+            String block = obj.getString("block");
+            if (block == null || block.isEmpty()) {
+                return null;
+            }
+            for (String k : obj.fields.keySet()) {
+                if (!"condition".equals(k) && !"type".equals(k) && !"block".equals(k) && !"properties".equals(k)) {
+                    return null;
+                }
+            }
+            JsonObj out = new JsonObj();
+            out.put("type", new JsonStr("minecraft:match_block"));
+            out.put("blocks", new JsonStr(block));
+            JsonVal props = obj.get("properties");
+            if (props != null) {
+                if (!(props instanceof JsonObj)) {
+                    return null;
+                }
+                out.put("state", props);
+            }
+            return out;
+        }
+        if ("minecraft:any_of".equals(type) || "minecraft:all_of".equals(type)) {
+            JsonArr inTerms = obj.getArray("terms");
+            if (inTerms == null) {
+                return null;
+            }
+            JsonArr outTerms = new JsonArr();
+            for (int i = 0; i < inTerms.items.size(); i++) {
+                JsonVal item = inTerms.items.get(i);
+                if (!(item instanceof JsonObj)) {
+                    return null;
+                }
+                JsonObj t = translateLegacyLootCondition((JsonObj) item, depth + 1);
+                if (t == null) {
+                    return null;
+                }
+                outTerms.add(t);
+            }
+            JsonObj out = new JsonObj();
+            out.put("type", new JsonStr(type));
+            out.put("terms", outTerms);
+            return out;
+        }
+        if ("minecraft:inverted".equals(type)) {
+            JsonObj term = obj.getObject("term");
+            JsonObj t = translateLegacyLootCondition(term, depth + 1);
+            if (t == null) {
+                return null;
+            }
+            JsonObj out = new JsonObj();
+            out.put("type", new JsonStr(type));
+            out.put("term", t);
+            return out;
+        }
+        if ("minecraft:location_check".equals(type)
+            || "minecraft:match_tool".equals(type)
+            || "minecraft:match_block".equals(type)
+            || "minecraft:survives_explosion".equals(type)
+            || "minecraft:weather_check".equals(type)
+            || "minecraft:time_check".equals(type)
+            || "minecraft:random_chance".equals(type)
+            || "minecraft:killed_by_player".equals(type)) {
+            JsonObj out = new JsonObj();
+            out.put("type", new JsonStr(type));
+            for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
+                String k = e.getKey();
+                if ("condition".equals(k) || "type".equals(k)) {
+                    continue;
+                }
+                if (containsLegacyConditionKey(e.getValue(), depth + 1)) {
+                    return null;
+                }
+                out.put(k, e.getValue());
+            }
+            return out;
+        }
+        return null;
+    }
+
+    private static boolean containsLegacyConditionKey(JsonVal val, int depth) {
+        if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        if (val instanceof JsonObj) {
+            JsonObj o = (JsonObj) val;
+            if (o.fields.containsKey("condition")) {
+                return true;
+            }
+            for (JsonVal v : o.fields.values()) {
+                if (containsLegacyConditionKey(v, depth + 1)) {
+                    return true;
+                }
+            }
+        } else if (val instanceof JsonArr) {
+            JsonArr a = (JsonArr) val;
+            for (int i = 0; i < a.items.size(); i++) {
+                if (containsLegacyConditionKey(a.items.get(i), depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /** Minimal RFC 8259 scanner extracting codec type references and top-level {@code "feature"}. */
     private static final class JsonCodecScanner {
         private final String s;
@@ -5916,6 +6301,7 @@ public final class VirtualPackV2 {
     private static final class PublishedSlots {
         final Slot[] slots;
         final ConcurrentHashMap<String, byte[]> modelCache = new ConcurrentHashMap<String, byte[]>();
+        final ConcurrentHashMap<String, byte[]> blockstateCache = new ConcurrentHashMap<String, byte[]>();
         final ConcurrentHashMap<String, byte[]> legacySoundsJsonCache = new ConcurrentHashMap<String, byte[]>();
         final Object legacySoundsLock = new Object();
         volatile boolean legacySoundsReady;
@@ -7359,7 +7745,508 @@ public final class VirtualPackV2 {
         if (mcVersion == HostAbi.MC_1_7_10 && PATH_SOUNDS_JSON.equals(path)) {
             return maybeFilterLegacySoundsJson(pub, namespace, raw);
         }
+        if (mcVersion >= HostAbi.MC_26_4_1
+            && path.startsWith(PFX_BLOCKSTATES)
+            && path.endsWith(SFX_JSON)) {
+            return maybeAdaptBlockstate(pub, namespace, path, raw);
+        }
         return maybeNormalizeClientModel(pub, mcVersion, namespace, path, raw);
+    }
+
+    private static final Set<String> PROP_BOOL = Set.of("false", "true");
+    private static final Set<String> PROP_FACING_4 = Set.of("north", "south", "west", "east");
+    private static final Set<String> PROP_FACING_6 = Set.of("down", "up", "north", "south", "west", "east");
+    private static final Set<String> PROP_AXIS = Set.of("x", "y", "z");
+    private static final Set<String> PROP_TIER = Set.of("0", "1", "2", "3");
+    private static final Set<String> PROP_HALF_TB = Set.of("top", "bottom");
+    private static final Set<String> PROP_HALF_UL = Set.of("upper", "lower");
+    private static final Set<String> PROP_STAIR_SHAPE = Set.of(
+        "straight", "inner_left", "inner_right", "outer_left", "outer_right"
+    );
+    private static final Set<String> PROP_SLAB_TYPE = Set.of("top", "bottom", "double");
+    private static final Set<String> PROP_WALL_SIDE = Set.of("none", "low", "tall");
+    private static final Set<String> PROP_HINGE = Set.of("left", "right");
+    private static final Set<String> PROP_ATTACH_FACE = Set.of("floor", "wall", "ceiling");
+
+    private static final JsonObj WHEN_TRUE = new JsonObj();
+    private static final JsonObj WHEN_FALSE = new JsonObj();
+
+    /**
+     * Projects a {@code blockstates/<id>.json} payload's {@code variants} and {@code multipart}
+     * selectors down to the properties actually registered by the matching {@code MCNT}
+     * {@link McntDefs.BlockDef}, selecting the highest-preference default variant (preferring
+     * {@code north}, {@code false}, and {@code default}) when extra properties are dropped.
+     */
+    private static byte[] maybeAdaptBlockstate(
+        PublishedSlots pub,
+        String namespace,
+        String path,
+        byte[] raw
+    ) {
+        if (raw == null || raw.length == 0 || path.length() <= PFX_BLOCKSTATES.length() + SFX_JSON.length()) {
+            return raw;
+        }
+        String blockId = namespace + ":" + path.substring(PFX_BLOCKSTATES.length(), path.length() - SFX_JSON.length());
+        McntDefs.BlockDef bd = findContentBlockDef(pub.slots, blockId);
+        if (bd == null) {
+            return raw;
+        }
+        ConcurrentHashMap<String, byte[]> cache = pub.blockstateCache;
+        byte[] cached = cache.get(blockId);
+        if (cached != null) {
+            return cached == MODEL_UNMODIFIED ? raw : cached.clone();
+        }
+        byte[] adapted = adaptBlockstateForDef(raw, bd);
+        if (cache.size() < MAX_MODEL_CACHE_ENTRIES) {
+            cache.putIfAbsent(blockId, adapted != null ? adapted : MODEL_UNMODIFIED);
+        }
+        return adapted != null ? adapted.clone() : raw;
+    }
+
+    private static McntDefs.BlockDef findContentBlockDef(Slot[] slots, String blockId) {
+        for (int i = 0; i < MAX_SLOTS; i++) {
+            Slot s = slots[i];
+            if (s == null || s.contentBlockDefs == null) {
+                continue;
+            }
+            McntDefs.BlockDef bd = s.contentBlockDefs.get(blockId);
+            if (bd != null) {
+                return bd;
+            }
+        }
+        return null;
+    }
+
+    private static Map<String, Set<String>> allowedBlockProperties(McntDefs.BlockDef bd) {
+        Map<String, Set<String>> out = new HashMap<String, Set<String>>();
+        if (!bd.base().isNone()) {
+            switch (bd.base().kind()) {
+                case McntDefs.BLOCK_BASE_STAIRS:
+                    out.put("facing", PROP_FACING_4);
+                    out.put("half", PROP_HALF_TB);
+                    out.put("shape", PROP_STAIR_SHAPE);
+                    out.put("waterlogged", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_SLAB:
+                    out.put("type", PROP_SLAB_TYPE);
+                    out.put("waterlogged", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_WALL:
+                    out.put("up", PROP_BOOL);
+                    out.put("north", PROP_WALL_SIDE);
+                    out.put("east", PROP_WALL_SIDE);
+                    out.put("south", PROP_WALL_SIDE);
+                    out.put("west", PROP_WALL_SIDE);
+                    out.put("waterlogged", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_FENCE:
+                case McntDefs.BLOCK_BASE_PANE:
+                    out.put("north", PROP_BOOL);
+                    out.put("east", PROP_BOOL);
+                    out.put("south", PROP_BOOL);
+                    out.put("west", PROP_BOOL);
+                    out.put("waterlogged", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_FENCE_GATE:
+                    out.put("facing", PROP_FACING_4);
+                    out.put("open", PROP_BOOL);
+                    out.put("powered", PROP_BOOL);
+                    out.put("in_wall", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_DOOR:
+                    out.put("facing", PROP_FACING_4);
+                    out.put("half", PROP_HALF_UL);
+                    out.put("hinge", PROP_HINGE);
+                    out.put("open", PROP_BOOL);
+                    out.put("powered", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_TRAPDOOR:
+                    out.put("facing", PROP_FACING_4);
+                    out.put("half", PROP_HALF_TB);
+                    out.put("open", PROP_BOOL);
+                    out.put("powered", PROP_BOOL);
+                    out.put("waterlogged", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_BUTTON:
+                    out.put("face", PROP_ATTACH_FACE);
+                    out.put("facing", PROP_FACING_4);
+                    out.put("powered", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_PRESSURE_PLATE:
+                    out.put("powered", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_PILLAR:
+                    out.put("axis", PROP_AXIS);
+                    break;
+                default:
+                    break;
+            }
+            return out;
+        }
+        int bits = bd.stateBits();
+        if ((bits & McntDefs.STATE_FACING_6) != 0) {
+            out.put("facing", PROP_FACING_6);
+        } else if ((bits & McntDefs.STATE_FACING) != 0) {
+            out.put("facing", PROP_FACING_4);
+        }
+        if ((bits & McntDefs.STATE_LIT) != 0) {
+            out.put("lit", PROP_BOOL);
+        }
+        if ((bits & McntDefs.STATE_TIER) != 0) {
+            out.put("tier", PROP_TIER);
+        }
+        if ((bits & McntDefs.STATE_AXIS) != 0) {
+            out.put("axis", PROP_AXIS);
+        }
+        if ((bits & McntDefs.STATE_OPEN) != 0) {
+            out.put("open", PROP_BOOL);
+        }
+        if ((bits & McntDefs.STATE_POWERED) != 0) {
+            out.put("powered", PROP_BOOL);
+        }
+        if ((bits & McntDefs.STATE_WATERLOGGED) != 0) {
+            out.put("waterlogged", PROP_BOOL);
+        }
+        if ((bits & McntDefs.STATE_ACTIVE) != 0) {
+            out.put("active", PROP_BOOL);
+        }
+        return out;
+    }
+
+    private static byte[] adaptBlockstateForDef(byte[] raw, McntDefs.BlockDef bd) {
+        String text = decodeStrictUtf8(raw);
+        if (text == null) {
+            return null;
+        }
+        JsonVal parsed = new StrictJsonParser(text, MAX_REGISTRY_JSON_DEPTH).parse();
+        if (!(parsed instanceof JsonObj)) {
+            return null;
+        }
+        JsonObj root = (JsonObj) parsed;
+        Map<String, Set<String>> allowed = allowedBlockProperties(bd);
+        boolean changed = false;
+
+        JsonObj variants = root.getObject("variants");
+        if (variants != null && !variants.fields.isEmpty()) {
+            JsonObj adapted = adaptBlockstateVariants(variants, allowed);
+            if (adapted != null) {
+                root.put("variants", adapted);
+                changed = true;
+            }
+        }
+        JsonArr multipart = root.getArray("multipart");
+        if (multipart != null && !multipart.items.isEmpty()) {
+            JsonArr adapted = adaptBlockstateMultipart(multipart, allowed);
+            if (adapted != null) {
+                root.put("multipart", adapted);
+                changed = true;
+            }
+        }
+        return changed ? serializeJson(root) : null;
+    }
+
+    private static JsonObj adaptBlockstateVariants(JsonObj variants, Map<String, Set<String>> allowed) {
+        boolean needsAdapt = false;
+        for (String key : variants.fields.keySet()) {
+            if (key.isEmpty()) {
+                continue;
+            }
+            String[] parts = key.split(",", -1);
+            for (int i = 0; i < parts.length; i++) {
+                int eq = parts[i].indexOf('=');
+                if (eq <= 0) {
+                    needsAdapt = true;
+                    break;
+                }
+                String pk = parts[i].substring(0, eq);
+                String pv = parts[i].substring(eq + 1);
+                Set<String> vals = allowed.get(pk);
+                if (vals == null || !vals.contains(pv)) {
+                    needsAdapt = true;
+                    break;
+                }
+            }
+            if (needsAdapt) {
+                break;
+            }
+        }
+        if (!needsAdapt) {
+            return null;
+        }
+        LinkedHashMap<String, JsonVal> bestVal = new LinkedHashMap<String, JsonVal>();
+        HashMap<String, Integer> bestScore = new HashMap<String, Integer>();
+        JsonVal fallbackVal = null;
+        int fallbackScore = Integer.MIN_VALUE;
+
+        for (Map.Entry<String, JsonVal> e : variants.fields.entrySet()) {
+            String key = e.getKey();
+            JsonVal val = e.getValue();
+            TreeMap<String, String> kept = new TreeMap<String, String>();
+            int score = isUnrotatedVariant(val) ? 1 : 0;
+            boolean invalidAllowedVal = false;
+            if (!key.isEmpty()) {
+                String[] parts = key.split(",", -1);
+                for (int i = 0; i < parts.length; i++) {
+                    int eq = parts[i].indexOf('=');
+                    if (eq <= 0) {
+                        continue;
+                    }
+                    String pk = parts[i].substring(0, eq);
+                    String pv = parts[i].substring(eq + 1);
+                    Set<String> vals = allowed.get(pk);
+                    if (vals != null) {
+                        if (vals.contains(pv)) {
+                            kept.put(pk, pv);
+                        } else {
+                            invalidAllowedVal = true;
+                        }
+                    } else {
+                        score += defaultPropertyValueScore(pv);
+                    }
+                }
+            }
+            if (score > fallbackScore) {
+                fallbackScore = score;
+                fallbackVal = val;
+            }
+            if (invalidAllowedVal) {
+                continue;
+            }
+            StringBuilder kb = new StringBuilder();
+            for (Map.Entry<String, String> ke : kept.entrySet()) {
+                if (kb.length() > 0) {
+                    kb.append(',');
+                }
+                kb.append(ke.getKey()).append('=').append(ke.getValue());
+            }
+            String projKey = kb.toString();
+            Integer prev = bestScore.get(projKey);
+            if (prev == null || score > prev.intValue()) {
+                bestScore.put(projKey, Integer.valueOf(score));
+                bestVal.put(projKey, val);
+            }
+        }
+        JsonObj out = new JsonObj();
+        if (bestVal.isEmpty()) {
+            if (fallbackVal == null) {
+                return null;
+            }
+            out.put("", fallbackVal);
+            return out;
+        }
+        for (Map.Entry<String, JsonVal> e : bestVal.entrySet()) {
+            out.put(e.getKey(), e.getValue());
+        }
+        return out;
+    }
+
+    private static JsonArr adaptBlockstateMultipart(JsonArr multipart, Map<String, Set<String>> allowed) {
+        boolean changed = false;
+        JsonArr out = new JsonArr();
+        JsonVal firstApply = null;
+        for (int i = 0; i < multipart.items.size(); i++) {
+            JsonVal item = multipart.items.get(i);
+            if (!(item instanceof JsonObj)) {
+                out.add(item);
+                continue;
+            }
+            JsonObj part = (JsonObj) item;
+            if (firstApply == null && part.get("apply") != null) {
+                firstApply = part.get("apply");
+            }
+            JsonObj when = part.getObject("when");
+            if (when == null) {
+                out.add(part);
+                continue;
+            }
+            boolean[] partChanged = new boolean[1];
+            JsonObj simplified = simplifyMultipartWhen(when, allowed, partChanged, 0);
+            if (simplified == WHEN_FALSE) {
+                changed = true;
+                continue;
+            }
+            if (simplified == WHEN_TRUE) {
+                changed = true;
+                JsonObj copy = new JsonObj();
+                for (Map.Entry<String, JsonVal> e : part.fields.entrySet()) {
+                    if (!"when".equals(e.getKey())) {
+                        copy.put(e.getKey(), e.getValue());
+                    }
+                }
+                out.add(copy);
+            } else if (partChanged[0]) {
+                changed = true;
+                JsonObj copy = new JsonObj();
+                for (Map.Entry<String, JsonVal> e : part.fields.entrySet()) {
+                    copy.put(e.getKey(), "when".equals(e.getKey()) ? simplified : e.getValue());
+                }
+                out.add(copy);
+            } else {
+                out.add(part);
+            }
+        }
+        if (!changed) {
+            return null;
+        }
+        if (out.items.isEmpty() && firstApply != null) {
+            JsonObj fallback = new JsonObj();
+            fallback.put("apply", firstApply);
+            out.add(fallback);
+        }
+        return out;
+    }
+
+    private static JsonObj simplifyMultipartWhen(
+        JsonObj when,
+        Map<String, Set<String>> allowed,
+        boolean[] outChanged,
+        int depth
+    ) {
+        if (depth > MAX_REGISTRY_JSON_DEPTH) {
+            return when;
+        }
+        JsonObj out = new JsonObj();
+        for (Map.Entry<String, JsonVal> e : when.fields.entrySet()) {
+            String k = e.getKey();
+            JsonVal v = e.getValue();
+            if (("OR".equals(k) || "AND".equals(k)) && v instanceof JsonArr) {
+                boolean isOr = "OR".equals(k);
+                JsonArr arr = (JsonArr) v;
+                JsonArr kept = new JsonArr();
+                boolean shortCircuit = false;
+                for (int i = 0; i < arr.items.size(); i++) {
+                    JsonVal child = arr.items.get(i);
+                    if (!(child instanceof JsonObj)) {
+                        kept.add(child);
+                        continue;
+                    }
+                    JsonObj sc = simplifyMultipartWhen((JsonObj) child, allowed, outChanged, depth + 1);
+                    if (sc == WHEN_TRUE) {
+                        outChanged[0] = true;
+                        if (isOr) {
+                            shortCircuit = true;
+                            break;
+                        }
+                    } else if (sc == WHEN_FALSE) {
+                        outChanged[0] = true;
+                        if (!isOr) {
+                            return WHEN_FALSE;
+                        }
+                    } else {
+                        kept.add(sc);
+                    }
+                }
+                if (shortCircuit) {
+                    continue;
+                }
+                if (kept.items.isEmpty()) {
+                    outChanged[0] = true;
+                    if (isOr) {
+                        return WHEN_FALSE;
+                    }
+                    continue;
+                }
+                if (kept.items.size() == 1 && when.fields.size() == 1 && kept.items.get(0) instanceof JsonObj) {
+                    outChanged[0] = true;
+                    return (JsonObj) kept.items.get(0);
+                }
+                out.put(k, kept);
+                continue;
+            }
+            String rawVal = multipartLeafString(v);
+            if (rawVal == null) {
+                out.put(k, v);
+                continue;
+            }
+            String[] alts = rawVal.split("\\|", -1);
+            Set<String> allowedVals = allowed.get(k);
+            if (allowedVals == null) {
+                outChanged[0] = true;
+                boolean matchesDefault = false;
+                for (int i = 0; i < alts.length; i++) {
+                    if (isDefaultMultipartValue(alts[i])) {
+                        matchesDefault = true;
+                        break;
+                    }
+                }
+                if (!matchesDefault) {
+                    return WHEN_FALSE;
+                }
+                continue;
+            }
+            StringBuilder keptAlts = new StringBuilder();
+            int keptCount = 0;
+            for (int i = 0; i < alts.length; i++) {
+                if (allowedVals.contains(alts[i])) {
+                    if (keptCount > 0) {
+                        keptAlts.append('|');
+                    }
+                    keptAlts.append(alts[i]);
+                    keptCount++;
+                }
+            }
+            if (keptCount == 0) {
+                outChanged[0] = true;
+                return WHEN_FALSE;
+            }
+            if (keptCount != alts.length) {
+                outChanged[0] = true;
+                out.put(k, new JsonStr(keptAlts.toString()));
+            } else {
+                out.put(k, v);
+            }
+        }
+        if (out.fields.isEmpty()) {
+            outChanged[0] = true;
+            return WHEN_TRUE;
+        }
+        return out;
+    }
+
+    private static String multipartLeafString(JsonVal v) {
+        if (v instanceof JsonStr) {
+            return ((JsonStr) v).value;
+        }
+        if (v instanceof JsonBool) {
+            return ((JsonBool) v).value ? "true" : "false";
+        }
+        if (v instanceof JsonNum) {
+            return ((JsonNum) v).raw;
+        }
+        return null;
+    }
+
+    private static int defaultPropertyValueScore(String v) {
+        if ("north".equals(v) || "false".equals(v) || "default".equals(v)) {
+            return 20;
+        }
+        if ("normal".equals(v) || "off".equals(v) || "none".equals(v) || "0".equals(v)
+            || "y".equals(v) || "bottom".equals(v) || "lower".equals(v) || "wall".equals(v)
+            || "left".equals(v) || "straight".equals(v) || "inactive".equals(v) || "idle".equals(v)) {
+            return 10;
+        }
+        if ("down".equals(v) || "floor".equals(v)) {
+            return 5;
+        }
+        return 0;
+    }
+
+    private static boolean isDefaultMultipartValue(String v) {
+        return "false".equals(v) || "none".equals(v) || "off".equals(v) || "default".equals(v)
+            || "normal".equals(v) || "north".equals(v) || "0".equals(v) || "y".equals(v)
+            || "bottom".equals(v) || "lower".equals(v) || "inactive".equals(v);
+    }
+
+    private static boolean isUnrotatedVariant(JsonVal val) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj o = (JsonObj) val;
+        return isZeroOrAbsent(o.get("x")) && isZeroOrAbsent(o.get("y")) && isZeroOrAbsent(o.get("z"));
+    }
+
+    private static boolean isZeroOrAbsent(JsonVal v) {
+        return v == null || (v instanceof JsonNum && "0".equals(((JsonNum) v).raw));
     }
 
     /**
@@ -10355,13 +11242,15 @@ public final class VirtualPackV2 {
         final Set<String> contentBlockIds;
         final McntDefs.EnchantmentDef[] contentEnchantments;
         final McntDefs.BlockDef[] contentBlockBases;
+        final Map<String, McntDefs.BlockDef> contentBlockDefs;
 
         Slot(
             int count,
             Set<String> contentItemIds,
             Set<String> contentBlockIds,
             McntDefs.EnchantmentDef[] contentEnchantments,
-            McntDefs.BlockDef[] contentBlockBases
+            McntDefs.BlockDef[] contentBlockBases,
+            Map<String, McntDefs.BlockDef> contentBlockDefs
         ) {
             this.count = count;
             long n = count;
@@ -10373,6 +11262,7 @@ public final class VirtualPackV2 {
             this.contentBlockIds = contentBlockIds;
             this.contentEnchantments = contentEnchantments;
             this.contentBlockBases = contentBlockBases;
+            this.contentBlockDefs = contentBlockDefs;
         }
 
         abstract long hashAt(int idx);
@@ -10469,7 +11359,7 @@ public final class VirtualPackV2 {
         private final byte[] arena;
 
         ByteArraySlot(byte[] vfs, byte[] arena, int count) {
-            this(vfs, arena, count, null, null, null, null);
+            this(vfs, arena, count, null, null, null, null, null);
         }
 
         ByteArraySlot(
@@ -10479,9 +11369,10 @@ public final class VirtualPackV2 {
             Set<String> contentItemIds,
             Set<String> contentBlockIds,
             McntDefs.EnchantmentDef[] contentEnchantments,
-            McntDefs.BlockDef[] contentBlockBases
+            McntDefs.BlockDef[] contentBlockBases,
+            Map<String, McntDefs.BlockDef> contentBlockDefs
         ) {
-            super(count, contentItemIds, contentBlockIds, contentEnchantments, contentBlockBases);
+            super(count, contentItemIds, contentBlockIds, contentEnchantments, contentBlockBases, contentBlockDefs);
             this.vfs = vfs;
             this.arena = arena;
         }
@@ -10541,7 +11432,7 @@ public final class VirtualPackV2 {
         private final OffHeapRegion arena;
 
         OffHeapSlot(OffHeapRegion vfs, OffHeapRegion arena, int count) {
-            super(count, null, null, null, null);
+            super(count, null, null, null, null, null);
             this.vfs = vfs;
             this.arena = arena;
         }

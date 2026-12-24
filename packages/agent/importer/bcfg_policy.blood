@@ -986,6 +986,7 @@ pub fn compile_archive_with_policy(
         resolved_sha,
         policy.synthesize_26_items || targets_mc_1_21_4_plus(mc_version),
         policy.normalize_recipes_26 || targets_mc_26_1_plus(mc_version),
+        targets_mc_26_4_plus(mc_version),
         zip_bytes,
         max_atlas_dim,
         max_total_uncomp,
