@@ -3043,11 +3043,57 @@ priv fn rtw_resolve_mcnt_effect_id(b: HostBridge, effect_hash: u64) -> u16 {
     0u16
 }
 
+/// Maps a canonical vanilla status effect `content.id_hash("minecraft", name)` to its
+/// 1-based wire ID (`1..=39`, matching `HostCoreRuntime.CANONICAL_VANILLA_EFFECTS`), or `0`.
+priv fn rtw_resolve_vanilla_effect_id(effect_hash: u64) -> u16 {
+    if effect_hash == 0x85ED_A809_A2B2_E4ADu64 { return 1u16 } // minecraft:speed
+    if effect_hash == 0x19D4_8844_8C02_545Eu64 { return 2u16 } // minecraft:slowness
+    if effect_hash == 0x4C5F_7A56_FD38_FFD5u64 { return 3u16 } // minecraft:haste
+    if effect_hash == 0x8411_1246_0E99_B7F3u64 { return 4u16 } // minecraft:mining_fatigue
+    if effect_hash == 0x865D_E742_730F_FFF8u64 { return 5u16 } // minecraft:strength
+    if effect_hash == 0x777F_FB32_5B31_87E8u64 { return 6u16 } // minecraft:instant_health
+    if effect_hash == 0x6B6F_0C76_1ECC_E137u64 { return 7u16 } // minecraft:instant_damage
+    if effect_hash == 0x6177_DA75_A779_0EC4u64 { return 8u16 } // minecraft:jump_boost
+    if effect_hash == 0x18D7_B142_BC15_F392u64 { return 9u16 } // minecraft:nausea
+    if effect_hash == 0x236D_4E2D_CADC_71B2u64 { return 10u16 } // minecraft:regeneration
+    if effect_hash == 0x70CC_A203_95D7_B34Eu64 { return 11u16 } // minecraft:resistance
+    if effect_hash == 0x4ECC_D136_66D8_B135u64 { return 12u16 } // minecraft:fire_resistance
+    if effect_hash == 0x57D0_4660_4CE2_0608u64 { return 13u16 } // minecraft:water_breathing
+    if effect_hash == 0xB5EA_CB02_A0BF_AAD7u64 { return 14u16 } // minecraft:invisibility
+    if effect_hash == 0xF674_8CF6_489D_0310u64 { return 15u16 } // minecraft:blindness
+    if effect_hash == 0x1098_5314_0B6E_ED0Bu64 { return 16u16 } // minecraft:night_vision
+    if effect_hash == 0xE5B8_F1CB_1E09_674Du64 { return 17u16 } // minecraft:hunger
+    if effect_hash == 0x68BE_9FF5_2543_CCF1u64 { return 18u16 } // minecraft:weakness
+    if effect_hash == 0x4C77_7840_8E37_1A05u64 { return 19u16 } // minecraft:poison
+    if effect_hash == 0xE8E1_1E23_35EF_99B3u64 { return 20u16 } // minecraft:wither
+    if effect_hash == 0xF06F_DE72_F55E_D241u64 { return 21u16 } // minecraft:health_boost
+    if effect_hash == 0xD3E5_D794_89C0_ABC8u64 { return 22u16 } // minecraft:absorption
+    if effect_hash == 0xAE5E_EFBB_1385_A6D5u64 { return 23u16 } // minecraft:saturation
+    if effect_hash == 0xF928_A208_43CA_DB2Au64 { return 24u16 } // minecraft:glowing
+    if effect_hash == 0xB96C_F65A_4539_DEA3u64 { return 25u16 } // minecraft:levitation
+    if effect_hash == 0x2DD0_80E4_BD8C_BA1Eu64 { return 26u16 } // minecraft:luck
+    if effect_hash == 0xB8E6_401E_5BF6_7DDDu64 { return 27u16 } // minecraft:unluck
+    if effect_hash == 0x763D_9752_6627_D91Au64 { return 28u16 } // minecraft:slow_falling
+    if effect_hash == 0xA6A3_2F17_7573_8E73u64 { return 29u16 } // minecraft:conduit_power
+    if effect_hash == 0x2ECA_F5B5_3863_08FFu64 { return 30u16 } // minecraft:dolphins_grace
+    if effect_hash == 0x6264_C8B4_667D_9C3Bu64 { return 31u16 } // minecraft:bad_omen
+    if effect_hash == 0x7E8A_0D6C_6DF2_8E93u64 { return 32u16 } // minecraft:hero_of_the_village
+    if effect_hash == 0x6872_285D_0596_FA6Eu64 { return 33u16 } // minecraft:darkness
+    if effect_hash == 0xAD79_EEF9_E2C2_1BF7u64 { return 34u16 } // minecraft:wind_charged
+    if effect_hash == 0x694E_AAAE_4A25_B64Du64 { return 35u16 } // minecraft:weaving
+    if effect_hash == 0x7961_D5F9_8AD7_9E57u64 { return 36u16 } // minecraft:oozing
+    if effect_hash == 0x8916_688D_2708_FAA4u64 { return 37u16 } // minecraft:infested
+    if effect_hash == 0x269A_B8D0_B15A_6D52u64 { return 38u16 } // minecraft:raid_omen
+    if effect_hash == 0x25EA_940D_8CB5_4F62u64 { return 39u16 } // minecraft:trial_omen
+    0u16
+}
+
 /// Applies (`duration_ticks > 0`) or removes (`duration_ticks <= 0`) status effect `effect_hash`
 /// on any non-zero target entity `player_entity_id` (players and mobs), mirroring into
 /// `b.sim.player_effects` and emitting `wire.CMD_EFFECT_SYNC` (`20`, `16 B`) when a numeric
-/// effect ID resolves via `b.sim.def_ids` or mounted `MCNT` `TBL_EFFECT` (`1000 + idx`) and a
-/// command ring is attached.
+/// effect ID resolves via `b.sim.def_ids`, mounted `MCNT` `TBL_EFFECT` (`1000 + idx`), or the
+/// canonical vanilla effect table (`1..=39`) and a command ring is attached. In live world mode,
+/// unresolved hashes and dropped command pushes return `false`.
 priv fn rtw_player_effect(
     mut b: HostBridge,
     player_entity_id: u64,
@@ -3069,9 +3115,16 @@ priv fn rtw_player_effect(
         sync_bridge_content_pack(mut b)
         resolved_eff_id = rtw_resolve_mcnt_effect_id(b, effect_hash)
     }
+    if resolved_eff_id == 0u16 {
+        resolved_eff_id = rtw_resolve_vanilla_effect_id(effect_hash)
+    }
+    let live: bool = rt_bridge_uses_live_world(b)
+    if live && resolved_eff_id == 0u16 {
+        return false
+    }
     let cmd_entity_id: u32 = (player_entity_id & 0xFFFF_FFFFu64).to_u32()
     let combat_changed: bool = false
-    if !rt_bridge_uses_live_world(b) {
+    if !live {
         let found_pi: Option<u64> = .None
         let pi: u64 = 0u64
         while pi < b.sim.players.len() {
@@ -3117,7 +3170,10 @@ priv fn rtw_player_effect(
         payload[6u64] = amplifier
         payload[7u64] = flags
         wire.put_i32_le(mut payload, 8u64, duration_ticks)
-        let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_EFFECT_SYNC, 0u16, payload)
+        let pushed: bool = rt_bridge_cmd_push(b, wire.CMD_EFFECT_SYNC, 0u16, payload)
+        if live {
+            return pushed
+        }
     }
     ok
 }

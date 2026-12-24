@@ -3484,13 +3484,37 @@ priv fn svc_dispatch_admin(
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_ADMIN_BROADCAST {
         let .Some(msg) = svc_decode_str_only(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if msg.len() == 0u64 || msg.len() > MAX_ACT_TEXT_BYTES || has_ctrl_char(msg) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        defer std.hot.box_put<HostBridge>(bh, move b)
         b.sim.broadcasts.push(msg.clone())
-        let ring: u64 = b.cmd_ring_addr
-        std.hot.box_put<HostBridge>(bh, move b)
-        if ring != 0u64 && msg.len() > 0u64 && msg.len() <= MAX_ACT_TEXT_BYTES && !has_ctrl_char(msg) {
-            let raw: [u8] = msg
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_CHAT, 0u16, raw)
+        let raw: [u8] = msg
+        if b.ring_routes.is_dual {
+            let target: u64 = b.ring_routes.server_cmd
+            if target == 0u64 {
+                let _d: bool = dual_ring_diag_push(
+                    b.diag_ring_addr,
+                    DIAG_SEV_WARN,
+                    DIAG_NO_MOD_SLOT,
+                    "CMD_RING_UNBOUND",
+                    "command opcode=${wire.CMD_CHAT} has no bound domain ring",
+                )
+            } else if !dual_ring_cmd_push(target, wire.CMD_CHAT, 1u16, raw) {
+                let _d: bool = dual_ring_diag_push(
+                    b.diag_ring_addr,
+                    DIAG_SEV_ERROR,
+                    DIAG_NO_MOD_SLOT,
+                    "CMD_RING_FULL",
+                    "command ring full: dropped opcode=${wire.CMD_CHAT}",
+                )
+            }
+        } else {
+            let ring: u64 = if b.ring_routes.legacy_cmd != 0u64 { b.ring_routes.legacy_cmd } else { b.cmd_ring_addr }
+            if ring != 0u64 {
+                let _ok: bool = legacy_cmd_push(ring, wire.CMD_CHAT, 1u16, raw)
+            }
         }
         abi_vtable.SVC_ERR_OK
     } else {

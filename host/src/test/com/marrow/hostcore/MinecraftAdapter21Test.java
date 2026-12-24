@@ -4525,10 +4525,20 @@ public final class MinecraftAdapter21Test {
         public V46Pos21(long packed) { this.packed = packed; }
         public long asLong() { return packed; }
     }
+    public static final class V46Pl21 {
+        public final List<String> messages = new ArrayList<String>();
+        public final List<Boolean> overlays = new ArrayList<Boolean>();
+        public void broadcastSystemMessage(V46Comp21 msg, boolean overlay) {
+            messages.add(msg != null ? msg.text : null);
+            overlays.add(Boolean.valueOf(overlay));
+        }
+    }
     public static final class V46Srv21 {
         public final V46Lvl21 level;
+        public final V46Pl21 playerList = new V46Pl21();
         public V46Srv21(V46Lvl21 level) { this.level = level; }
         public Iterable<V46Lvl21> getAllLevels() { return Collections.singletonList(level); }
+        public V46Pl21 getPlayerList() { return playerList; }
     }
     public static final class V46Css21 {
         public final V46Ent21 entity;
@@ -4689,6 +4699,9 @@ public final class MinecraftAdapter21Test {
             ee.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, iname(V46Srv21.class)));
             ee.add(rawClass(Mc21PatchPlan.MOJANG_BLOCK_POS, iname(V46Pos21.class)));
             ee.add(rawClass("net/minecraft/commands/CommandSourceStack", iname(V46Css21.class)));
+            ee.add(rawClass(Mc21PatchPlan.MOJANG_PLAYER_LIST, iname(V46Pl21.class)));
+            ee.add(rawClass("net/minecraft/network/chat/Component", iname(V46Comp21.class)));
+            ee.add(rawClass("net/minecraft/network/chat/MutableComponent", iname(V46Comp21.class)));
             ee.add(rawMethod("net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I"));
             ee.add(rawMethod("net/minecraft/world/entity/LivingEntity", "addEffect",
                 "(Lnet/minecraft/world/effect/MobEffectInstance;)Z", "addEffect", "(" + ldesc(V46Mei21.class) + ")Z"));
@@ -4713,6 +4726,14 @@ public final class MinecraftAdapter21Test {
                 "()Ljava/lang/Iterable;", "getAllLevels", "()Ljava/lang/Iterable;"));
             ee.add(rawMethod("net/minecraft/commands/CommandSourceStack", "getEntity",
                 "()Lnet/minecraft/world/entity/Entity;", "getEntity", "()" + ldesc(V46Ent21.class)));
+            ee.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getPlayerList",
+                "()L" + Mc21PatchPlan.MOJANG_PLAYER_LIST + ";", "getPlayerList", "()" + ldesc(V46Pl21.class)));
+            ee.add(rawMethod(Mc21PatchPlan.MOJANG_PLAYER_LIST, "broadcastSystemMessage",
+                "(Lnet/minecraft/network/chat/Component;Z)V", "broadcastSystemMessage",
+                "(" + ldesc(V46Comp21.class) + "Z)V"));
+            ee.add(rawMethod("net/minecraft/network/chat/Component", "literal",
+                "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;", "literal",
+                "(Ljava/lang/String;)" + ldesc(V46Comp21.class)));
 
             MockBackend b = new MockBackend();
             b.hooksMask = HostAbi.HOOK_COMMAND_EXEC | HostAbi.HOOK_BLOCK_BREAK;
@@ -4809,6 +4830,15 @@ public final class MinecraftAdapter21Test {
                 check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, pRem, 0, 16), "v46-21: remove effect handled");
                 checkEq(1, liv.removed.size(), "v46-21: effect removed");
                 checkEq(speedObj, liv.removed.get(0).val, "v46-21: removed speed");
+
+                byte[] bcPayload = "PROBE_BROADCAST".getBytes(StandardCharsets.UTF_8);
+                byte[] bcRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_CHAT, 1, bcPayload, 0, bcPayload.length);
+                rt.rings().serverCmd.tryPush(bcRec, 0, bcRec.length);
+                rt.drainServerCommands();
+                checkEq(0, countDiag(rt.diagnostics(), "CMD_SERVER_UNHANDLED"), "i21-21: CMD_CHAT server broadcast handled");
+                checkEq(1, srv.playerList.messages.size(), "i21-21: broadcastSystemMessage called once");
+                check("PROBE_BROADCAST".equals(srv.playerList.messages.get(0)), "i21-21: broadcast text matches");
+                check(!srv.playerList.overlays.get(0).booleanValue(), "i21-21: broadcast overlay is false");
             } finally {
                 rt.shutdown();
             }
@@ -6176,6 +6206,35 @@ public final class MinecraftAdapter21Test {
                     "21 local client receives broadcast copy from inbound queue");
                 check(rtLan.popNetS2c(VanillaJeiTransferBridge.UTILITY_CHANNEL) == null,
                     "21 local broadcast copy consumed once");
+
+                // Singleplayer (!hasRemote) CMD_NET_SEND sets pendingS2cNotify and triggers HOOK_NET_S2C.
+                MockBackend bSp = new MockBackend();
+                bSp.hooksMask = HostAbi.HOOK_NET_S2C;
+                final AtomicInteger s2cHits = new AtomicInteger();
+                bSp.onDispatch = new MockBackend.DispatchCallback() {
+                    @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                        if (hookBit == HostAbi.HOOK_NET_S2C) {
+                            s2cHits.incrementAndGet();
+                        }
+                        return 0;
+                    }
+                };
+                HostCoreRuntime rtSp = new HostCoreRuntime(bSp, tmp.resolve("sp-net"), HostAbi.MC_1_21_1, true, false, false);
+                rtSp.init(0L);
+                MinecraftAdapter21 adSp = new MinecraftAdapter21(rtSp);
+                try {
+                    check(rtSp.enqueueNetS2cLocal(0L, "demo:sp", new byte[] { 9 }, 0, 1), "21 sp enqueue S2C");
+                    rtSp.onClientTick(null, HostAbi.MC_1_21_1);
+                    checkEq(1, s2cHits.get(), "21 sp initial HOOK_NET_S2C fired");
+                    rtSp.onClientTick(null, HostAbi.MC_1_21_1);
+                    checkEq(1, s2cHits.get(), "21 sp unread packet does not re-fire without doorbell");
+                    check(adSp.onServerCommand(HostAbi.CMD_NET_SEND, 0, new byte[0], 0, 0),
+                        "21 sp CMD_NET_SEND returns true");
+                    rtSp.onClientTick(null, HostAbi.MC_1_21_1);
+                    checkEq(2, s2cHits.get(), "21 sp CMD_NET_SEND sets pendingS2cNotify and fires HOOK_NET_S2C");
+                } finally {
+                    rtSp.shutdown();
+                }
             } finally {
                 adLan.uninstall();
                 rtLan.shutdown();

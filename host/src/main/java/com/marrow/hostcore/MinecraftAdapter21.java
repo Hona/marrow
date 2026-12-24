@@ -4979,6 +4979,9 @@ public final class MinecraftAdapter21
             }
         }
         if (!hasRemote) {
+            if (!dedicated && runtime.peekPacketArenaMeta(true, new long[3])) {
+                runtime.notifyNetS2cPending();
+            }
             return !dedicated;
         }
         HostNetPayloadBridge bridge = ensureNetPayloadBridge(remoteCl);
@@ -4996,6 +4999,7 @@ public final class MinecraftAdapter21
             boolean isBroadcast = (targetRaw == 0 || targetRaw == HostCoreRuntime.NET_TARGET_BROADCAST);
             if (!dedicated && !isBroadcast && targetRaw != HostCoreRuntime.NET_TARGET_TRACKING
                 && isLocalPrimaryPlayer21(targetId)) {
+                runtime.notifyNetS2cPending();
                 break;
             }
             byte[] body = runtime.popAnyPacketArena(true, meta);
@@ -5003,9 +5007,9 @@ public final class MinecraftAdapter21
                 break;
             }
             if (targetRaw == HostCoreRuntime.NET_TARGET_TRACKING) {
-                logOnceInfo("MC21_NET_S2C_TRACKING_UNSUPPORTED",
-                    "Skipped CMD_NET_SEND tracking-chunk packet: chunk watcher bitset unbound");
-                continue;
+                logOnceInfo("MC21_NET_S2C_TRACKING_FALLBACK",
+                    "CMD_NET_SEND tracking-chunk fallback to broadcast: chunk watcher bitset unbound");
+                isBroadcast = true;
             }
             String channel = HostCoreRuntime.resolvePacketChannelName(chanHash);
             byte[] wireData = HostCoreRuntime.CHANNEL_MARROW_RAW.equals(channel)
@@ -6853,6 +6857,8 @@ public final class MinecraftAdapter21
                 return handleStorageTransfer(flags, payload, offset, length);
             case HostAbi.CMD_PORT_MIRROR_SYNC:
                 return handlePortMirrorSync(flags, payload, offset, length);
+            case HostAbi.CMD_CHAT:
+                return handleServerChatBroadcast(payload, offset, length);
             case HostAbi.CMD_EXEC:
                 return handleExecCommand(payload, offset, length);
             case HostAbi.CMD_DROP_ITEMS:
@@ -7744,6 +7750,64 @@ public final class MinecraftAdapter21
             diag.warn("MC21_CHAT_NO_CONN", "CMD_CHAT skipped: no active client connection");
         }
         return true;
+    }
+
+    private boolean handleServerChatBroadcast(byte[] payload, int offset, int length) {
+        if (payload == null || offset < 0 || length <= 0 || offset > payload.length - length) {
+            return true;
+        }
+        String raw = trimNull(new String(payload, offset, length, StandardCharsets.UTF_8));
+        final String text = stripControlChars(raw);
+        if (text.isEmpty()) {
+            return true;
+        }
+        final Handles hnd = ensureHandles(activeServerOrMc());
+        final Object srv = activeServer(hnd);
+        if (srv == null || hnd == null || hnd.mSrvPlayerList == null
+            || hnd.mPlBroadcastSystemMsg == null || hnd.mCompLiteral == null) {
+            diag.warn("MC21_CHAT_BROADCAST_NO_TARGET",
+                "CMD_CHAT server broadcast skipped: no active server or PlayerList handles");
+            return true;
+        }
+        runOnServer(hnd, srv, new Runnable() {
+            @Override
+            public void run() {
+                broadcastServerChat(hnd, srv, text);
+            }
+        });
+        return true;
+    }
+
+    private void broadcastServerChat(Handles hnd, Object srv, String text) {
+        try {
+            Object plist = hnd.mSrvPlayerList.invoke(srv);
+            if (plist == null) {
+                return;
+            }
+            Object comp = hnd.mCompLiteral.invoke(text);
+            if (comp != null) {
+                hnd.mPlBroadcastSystemMsg.invoke(plist, comp, false);
+            }
+        } catch (Throwable t) {
+            handleInvokeError("PlayerList.broadcastSystemMessage", t);
+        }
+    }
+
+    private static String stripControlChars(String s) {
+        int n = s.length();
+        StringBuilder sb = null;
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                if (sb == null) {
+                    sb = new StringBuilder(n);
+                    sb.append(s, 0, i);
+                }
+            } else if (sb != null) {
+                sb.append(c);
+            }
+        }
+        return sb == null ? s : sb.toString();
     }
 
     private void executeServerCommand(Handles hnd, Object srv, String cmd) {
@@ -14122,6 +14186,8 @@ public final class MinecraftAdapter21
         final MethodHandle mCmdPerformPrefixed;
         final MethodHandle mLoopIsSameThread;
         final MethodHandle mPlGetPlayers;
+        final MethodHandle mPlBroadcastSystemMsg;
+        final MethodHandle mCompLiteral;
         final MethodHandle mLevelDayTime;
         final MethodHandle mLevelSunAngle;
         final MethodHandle mLevelTimeOfDay;
@@ -14604,6 +14670,10 @@ public final class MinecraftAdapter21
             mLoopIsSameThread = a.bindMethod(cl, s, MOJANG_BLOCKABLE_EVENT_LOOP, "isSameThread", "()Z", false);
             mPlGetPlayers = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_PLAYER_LIST, "getPlayers",
                 "()Ljava/util/List;", false);
+            mPlBroadcastSystemMsg = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_PLAYER_LIST,
+                "broadcastSystemMessage", "(Lnet/minecraft/network/chat/Component;Z)V", false);
+            mCompLiteral = a.bindMethod(cl, s, "net/minecraft/network/chat/Component",
+                "literal", "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;", true);
 
             mLevelDayTime = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "getDayTime", "()J", false);
             mLevelSunAngle = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "getSunAngle", "(F)F", false);

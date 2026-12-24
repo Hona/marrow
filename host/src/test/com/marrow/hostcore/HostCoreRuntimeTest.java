@@ -66,6 +66,7 @@ public final class HostCoreRuntimeTest {
             testV29ShaderUniformsRenderDistAndMrcpAtomic(tmp);
             testV46StageFbosGeomDrawnCommandExecAndInPlaceRebind(tmp);
             testV60ShaderEnvColorsRenderTypeAndEffectHelpers(tmp);
+            testIssues20And21S2cPollVanillaEffectsAndWarnOnce(tmp);
             testV79CombatDamageNetSendCreativeAndGbufferResolved(tmp);
             testOldLightingHeldMetaAndItemAction(tmp);
             testSuppressDropsOldLightingBit4ThreadLocalItemActionAndSoundUnload(tmp);
@@ -3434,6 +3435,14 @@ public final class HostCoreRuntimeTest {
             checkEq("minecraft:slowness", HostCoreRuntime.canonicalVanillaEffectId(2), "v60: 2 -> slowness");
             checkEq("minecraft:haste", HostCoreRuntime.canonicalVanillaEffectId(3), "v60: 3 -> haste");
             checkEq("minecraft:absorption", HostCoreRuntime.canonicalVanillaEffectId(22), "v60: 22 -> absorption");
+            checkEq("minecraft:darkness", HostCoreRuntime.canonicalVanillaEffectId(33), "v60: 33 -> darkness");
+            checkEq("minecraft:wind_charged", HostCoreRuntime.canonicalVanillaEffectId(34), "v60: 34 -> wind_charged");
+            checkEq("minecraft:weaving", HostCoreRuntime.canonicalVanillaEffectId(35), "v60: 35 -> weaving");
+            checkEq("minecraft:oozing", HostCoreRuntime.canonicalVanillaEffectId(36), "v60: 36 -> oozing");
+            checkEq("minecraft:infested", HostCoreRuntime.canonicalVanillaEffectId(37), "v60: 37 -> infested");
+            checkEq("minecraft:raid_omen", HostCoreRuntime.canonicalVanillaEffectId(38), "v60: 38 -> raid_omen");
+            checkEq("minecraft:trial_omen", HostCoreRuntime.canonicalVanillaEffectId(39), "v60: 39 -> trial_omen");
+            check(HostCoreRuntime.canonicalVanillaEffectId(40) == null, "v60: 40 rejected");
 
             // mergeMcntEffectsInRuntimeOrder: single pack preserves index order; multi-pack sorts unsigned & deduplicates.
             byte[] pSingle = buildMcntWithEffects(
@@ -6505,6 +6514,90 @@ public final class HostCoreRuntimeTest {
             VesselMmdl2ExporterTest.V285SynBlock.BLOCK_STATE_REGISTRY = prevStates;
             VesselMmdl2ExporterTest.V285SynBuiltIn.BLOCK = prevReg;
             VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout = prevCutout;
+        }
+    }
+
+    private static void testIssues20And21S2cPollVanillaEffectsAndWarnOnce(Path tmp) throws Exception {
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_NET_S2C;
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("i2021-sp"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rt.init(0L);
+            OffHeapRegion arena = rt.packetArena();
+            check(arena != null, "i20: packetArena allocated");
+            checkEq(0, countHook(b, HostAbi.HOOK_NET_S2C), "i20: no dispatch when S2C ring empty");
+            rt.onClientTick(null, HostAbi.MC_1_21_1);
+            checkEq(0, countHook(b, HostAbi.HOOK_NET_S2C), "i20: client tick idle on empty S2C ring");
+
+            // Push packet 1 directly to PACKET_S2C_OFF without setting pendingS2cNotify.
+            long ch = Xxh64.hash("demo:sp_raw");
+            long base0 = HostAbi.PACKET_S2C_OFF + HostAbi.RING_DATA_OFF;
+            arena.putLong(base0, ch);
+            arena.putInt(base0 + 8L, 0);
+            arena.putInt(base0 + 12L, 3);
+            arena.putBytes(base0 + HostAbi.PACKET_HEADER_BYTES, new byte[] { 1, 2, 3 }, 0, 3);
+            long step = HostAbi.PACKET_HEADER_BYTES + 8L;
+            arena.storeLongRelease(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF, step);
+
+            rt.onClientTick(null, HostAbi.MC_1_21_1);
+            checkEq(1, countHook(b, HostAbi.HOOK_NET_S2C), "i20: raw S2C write triggers HOOK_NET_S2C on client tick");
+            rt.onFrameBegin();
+            rt.onClientTick(null, HostAbi.MC_1_21_1);
+            checkEq(1, countHook(b, HostAbi.HOOK_NET_S2C), "i20: unread S2C packet does not spin HOOK_NET_S2C");
+
+            // Push packet 2 directly to PACKET_S2C_OFF; fires again on next frame.
+            long base1 = base0 + step;
+            arena.putLong(base1, ch);
+            arena.putInt(base1 + 8L, 0);
+            arena.putInt(base1 + 12L, 2);
+            arena.putBytes(base1 + HostAbi.PACKET_HEADER_BYTES, new byte[] { 4, 5 }, 0, 2);
+            arena.storeLongRelease(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF, step * 2L);
+            rt.onFrameBegin();
+            checkEq(2, countHook(b, HostAbi.HOOK_NET_S2C), "i20: second raw S2C write triggers HOOK_NET_S2C again");
+
+            check(rt.popNetS2c("demo:sp_raw") != null, "i20: pop packet 1");
+            check(rt.popNetS2c("demo:sp_raw") != null, "i20: pop packet 2");
+            rt.onClientTick(null, HostAbi.MC_1_21_1);
+            checkEq(2, countHook(b, HostAbi.HOOK_NET_S2C), "i20: drained S2C ring does not fire");
+
+            // Unhandled server and client opcodes warn once per opcode (suppressed == 0, not repeated).
+            rt.setServerCommandListener(null);
+            rt.setClientCommandListener(null);
+            byte[] chat = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_CHAT, 0, new byte[] { 'h', 'i' }, 0, 2);
+            byte[] exec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_EXEC, 0, new byte[] { 'o', 'k' }, 0, 2);
+            rt.rings().serverCmd.tryPush(chat, 0, chat.length);
+            rt.rings().serverCmd.tryPush(chat, 0, chat.length);
+            rt.rings().serverCmd.tryPush(exec, 0, exec.length);
+            rt.drainServerCommands();
+            rt.rings().clientCmd.tryPush(chat, 0, chat.length);
+            rt.rings().clientCmd.tryPush(chat, 0, chat.length);
+            rt.drainClientCommands();
+
+            int srvChatWarn = 0;
+            int srvExecWarn = 0;
+            int cliChatWarn = 0;
+            for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                if ("CMD_SERVER_UNHANDLED".equals(e.code())) {
+                    check(e.severity() == HostDiagRing.Severity.WARN, "i21: CMD_SERVER_UNHANDLED severity WARN");
+                    checkEq(0L, e.suppressed(), "i21: CMD_SERVER_UNHANDLED logged once per opcode without repeat");
+                    if (e.message().contains("opcode=" + HostAbi.CMD_CHAT)) {
+                        srvChatWarn++;
+                    } else if (e.message().contains("opcode=" + HostAbi.CMD_EXEC)) {
+                        srvExecWarn++;
+                    }
+                } else if ("CMD_CLIENT_UNHANDLED".equals(e.code())) {
+                    check(e.severity() == HostDiagRing.Severity.WARN, "i21: CMD_CLIENT_UNHANDLED severity WARN");
+                    checkEq(0L, e.suppressed(), "i21: CMD_CLIENT_UNHANDLED logged once per opcode without repeat");
+                    if (e.message().contains("opcode=" + HostAbi.CMD_CHAT)) {
+                        cliChatWarn++;
+                    }
+                }
+            }
+            checkEq(1, srvChatWarn, "i21: server CMD_CHAT unhandled warned once");
+            checkEq(1, srvExecWarn, "i21: server CMD_EXEC unhandled warned once");
+            checkEq(1, cliChatWarn, "i21: client CMD_CHAT unhandled warned once");
+        } finally {
+            rt.shutdown();
         }
     }
 

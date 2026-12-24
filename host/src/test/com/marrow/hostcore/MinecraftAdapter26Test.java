@@ -4355,10 +4355,20 @@ public final class MinecraftAdapter26Test {
             return null;
         }
     }
+    public static final class V46Pl26 {
+        public final List<String> messages = new ArrayList<String>();
+        public final List<Boolean> overlays = new ArrayList<Boolean>();
+        public void broadcastSystemMessage(V46Comp26 msg, boolean overlay) {
+            messages.add(msg != null ? msg.text : null);
+            overlays.add(Boolean.valueOf(overlay));
+        }
+    }
     public static final class V46Srv26 {
         public final V46Lvl26 level;
+        public final V46Pl26 playerList = new V46Pl26();
         public V46Srv26(V46Lvl26 level) { this.level = level; }
         public Iterable<V46Lvl26> getAllLevels() { return Collections.singletonList(level); }
+        public V46Pl26 getPlayerList() { return playerList; }
     }
     public static final class V46Css26 {
         public final V46Ent26 entity;
@@ -4534,6 +4544,8 @@ public final class MinecraftAdapter26Test {
         String cLvl = V46Lvl26.class.getName().replace('.', '/');
         String cSrv = V46Srv26.class.getName().replace('.', '/');
         String cCss = V46Css26.class.getName().replace('.', '/');
+        String cPl = V46Pl26.class.getName().replace('.', '/');
+        String cCmp = V46Comp26.class.getName().replace('.', '/');
         byte[] mvEff = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { "net/minecraft/world/entity/Entity", cEnt },
@@ -4548,6 +4560,9 @@ public final class MinecraftAdapter26Test {
                 { Mc26PatchPlan.CLS_SERVER_LEVEL, cLvl },
                 { Mc26PatchPlan.CLS_MINECRAFT_SERVER, cSrv },
                 { "net/minecraft/commands/CommandSourceStack", cCss },
+                { Mc26PatchPlan.CLS_PLAYER_LIST, cPl },
+                { "net/minecraft/network/chat/Component", cCmp },
+                { "net/minecraft/network/chat/MutableComponent", cCmp },
             },
             new String[][] {
                 { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, "MOB_EFFECT", "MOB_EFFECT", "L" + cEreg + ";" },
@@ -4564,6 +4579,9 @@ public final class MinecraftAdapter26Test {
                 { Mc26PatchPlan.CLS_LEVEL, "getEntity", "(I)Lnet/minecraft/world/entity/Entity;", "getEntity", "(I)L" + cEnt + ";" },
                 { Mc26PatchPlan.CLS_MINECRAFT_SERVER, "getAllLevels", "()Ljava/lang/Iterable;", "getAllLevels", "()Ljava/lang/Iterable;" },
                 { "net/minecraft/commands/CommandSourceStack", "getEntity", "()Lnet/minecraft/world/entity/Entity;", "getEntity", "()L" + cEnt + ";" },
+                { Mc26PatchPlan.CLS_MINECRAFT_SERVER, "getPlayerList", "()Lnet/minecraft/server/players/PlayerList;", "getPlayerList", "()L" + cPl + ";" },
+                { Mc26PatchPlan.CLS_PLAYER_LIST, "broadcastSystemMessage", "(Lnet/minecraft/network/chat/Component;Z)V", "broadcastSystemMessage", "(L" + cCmp + ";Z)V" },
+                { "net/minecraft/network/chat/Component", "literal", "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;", "literal", "(Ljava/lang/String;)L" + cCmp + ";" },
             }
         );
         MockBackend b = new MockBackend();
@@ -4591,8 +4609,9 @@ public final class MinecraftAdapter26Test {
             V46Lvl26 lvl = new V46Lvl26();
             V46Liv26 liv = new V46Liv26(88);
             lvl.ents.add(liv);
+            V46Srv26 srv = new V46Srv26(lvl);
             Field fSrv = HostSuite.privateField(MinecraftAdapter26.class, "serverInstance");
-            fSrv.set(ad, new V46Srv26(lvl));
+            fSrv.set(ad, srv);
 
             ad.onCommandExec(new V46Css26(liv), "/ember status", HostAbi.MC_26_1_2);
             checkEq(88L, seenActor[0], "v46-26: CommandSourceStack senderId == 88");
@@ -4634,6 +4653,15 @@ public final class MinecraftAdapter26Test {
             check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, pRem, 0, 16), "v46-26: remove effect handled");
             checkEq(1L, liv.removed.size(), "v46-26: effect removed");
             check(hasteObj.equals(liv.removed.get(0).val), "v46-26: removed haste");
+
+            byte[] bcPayload = "PROBE_BROADCAST".getBytes(StandardCharsets.UTF_8);
+            byte[] bcRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_CHAT, 1, bcPayload, 0, bcPayload.length);
+            rt.rings().serverCmd.tryPush(bcRec, 0, bcRec.length);
+            rt.drainServerCommands();
+            checkEq(0L, countDiag26(rt.diagnostics(), "CMD_SERVER_UNHANDLED"), "i21-26: CMD_CHAT server broadcast handled");
+            checkEq(1L, srv.playerList.messages.size(), "i21-26: broadcastSystemMessage called once");
+            check("PROBE_BROADCAST".equals(srv.playerList.messages.get(0)), "i21-26: broadcast text matches");
+            check(!srv.playerList.overlays.get(0).booleanValue(), "i21-26: broadcast overlay is false");
         } finally {
             rt.shutdown();
         }
@@ -5816,6 +5844,34 @@ public final class MinecraftAdapter26Test {
                 "26 local client receives broadcast copy from inbound queue");
             check(rtLan.popNetS2c(VanillaJeiTransferBridge.UTILITY_CHANNEL) == null,
                 "26 local broadcast copy consumed once");
+
+            MockBackend bSp = new MockBackend();
+            bSp.hooksMask = HostAbi.HOOK_NET_S2C;
+            final AtomicInteger s2cHits = new AtomicInteger();
+            bSp.onDispatch = new MockBackend.DispatchCallback() {
+                @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                    if (hookBit == HostAbi.HOOK_NET_S2C) {
+                        s2cHits.incrementAndGet();
+                    }
+                    return 0;
+                }
+            };
+            HostCoreRuntime rtSp = new HostCoreRuntime(bSp, tmp.resolve("sp-net26"), HostAbi.MC_26_1_2, true, false, false);
+            rtSp.init(0L);
+            MinecraftAdapter26 adSp = new MinecraftAdapter26(rtSp);
+            try {
+                check(rtSp.enqueueNetS2cLocal(0L, "demo:sp", new byte[] { 9 }, 0, 1), "26 sp enqueue S2C");
+                rtSp.onClientTick(null, HostAbi.MC_26_1_2);
+                checkEq(1L, s2cHits.get(), "26 sp initial HOOK_NET_S2C fired");
+                rtSp.onClientTick(null, HostAbi.MC_26_1_2);
+                checkEq(1L, s2cHits.get(), "26 sp unread packet does not re-fire without doorbell");
+                check(adSp.onServerCommand(HostAbi.CMD_NET_SEND, 0, new byte[0], 0, 0),
+                    "26 sp CMD_NET_SEND returns true");
+                rtSp.onClientTick(null, HostAbi.MC_26_1_2);
+                checkEq(2L, s2cHits.get(), "26 sp CMD_NET_SEND sets pendingS2cNotify and fires HOOK_NET_S2C");
+            } finally {
+                rtSp.shutdown();
+            }
         } finally {
             adLan.uninstall();
             rtLan.shutdown();

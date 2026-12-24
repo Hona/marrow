@@ -195,6 +195,7 @@ public final class MinecraftAdapter26
     private static final MethodType MT_V_II = MethodType.methodType(void.class, int.class, int.class);
     private static final MethodType MT_V_JII = MethodType.methodType(void.class, long.class, int.class, int.class);
     private static final MethodType MT_V_OZ = MethodType.methodType(void.class, Object.class, boolean.class);
+    private static final MethodType MT_V_OOZ = MethodType.methodType(void.class, Object.class, Object.class, boolean.class);
     private static final MethodType MT_V_OJIO =
         MethodType.methodType(void.class, Object.class, long.class, int.class, Object.class);
 
@@ -4267,6 +4268,9 @@ public final class MinecraftAdapter26
             }
         }
         if (!hasRemote) {
+            if (!dedicated && runtime.peekPacketArenaMeta(true, new long[3])) {
+                runtime.notifyNetS2cPending();
+            }
             return !dedicated;
         }
         HostNetPayloadBridge bridge = ensureNetPayloadBridge(remoteCl);
@@ -4284,6 +4288,7 @@ public final class MinecraftAdapter26
             boolean isBroadcast = (targetRaw == 0 || targetRaw == HostCoreRuntime.NET_TARGET_BROADCAST);
             if (!dedicated && !isBroadcast && targetRaw != HostCoreRuntime.NET_TARGET_TRACKING
                 && isLocalPrimaryPlayer26(targetId)) {
+                runtime.notifyNetS2cPending();
                 break;
             }
             byte[] body = runtime.popAnyPacketArena(true, meta);
@@ -4291,9 +4296,9 @@ public final class MinecraftAdapter26
                 break;
             }
             if (targetRaw == HostCoreRuntime.NET_TARGET_TRACKING) {
-                logOnceInfo("AD26_NET_S2C_TRACKING_UNSUPPORTED",
-                    "Skipped CMD_NET_SEND tracking-chunk packet: chunk watcher bitset unbound");
-                continue;
+                logOnceInfo("AD26_NET_S2C_TRACKING_FALLBACK",
+                    "CMD_NET_SEND tracking-chunk fallback to broadcast: chunk watcher bitset unbound");
+                isBroadcast = true;
             }
             String channel = HostCoreRuntime.resolvePacketChannelName(chanHash);
             byte[] wireData = HostCoreRuntime.CHANNEL_MARROW_RAW.equals(channel)
@@ -6752,6 +6757,8 @@ public final class MinecraftAdapter26
                     return handleCmdStorageTransfer(flags, payload, offset, length);
                 case HostAbi.CMD_PORT_MIRROR_SYNC:
                     return handleCmdPortMirrorSync(flags, payload, offset, length);
+                case HostAbi.CMD_CHAT:
+                    return handleCmdServerChatBroadcast(payload, offset, length);
                 case HostAbi.CMD_EXEC:
                     return handleCmdExec(payload, offset, length);
                 case HostAbi.CMD_DROP_ITEMS: {
@@ -7492,6 +7499,69 @@ public final class MinecraftAdapter26
             diag.warn("AD26_CMD_CHAT_NO_CONN", "CMD_CHAT skipped: no active client connection");
         }
         return true;
+    }
+
+    private boolean handleCmdServerChatBroadcast(byte[] payload, int offset, int length) {
+        if (payload == null || offset < 0 || length <= 0 || offset > payload.length - length) {
+            return true;
+        }
+        String raw = trimTrailingNuls(new String(payload, offset, length, StandardCharsets.UTF_8)).trim();
+        final String text = stripControlChars(raw);
+        if (text.isEmpty()) {
+            return true;
+        }
+        final Object srv = resolveActiveServer();
+        final ServerHandles sh = srv != null ? ensureServerHandles(srv) : null;
+        if (srv == null || sh == null || sh.serverGetPlayerList == null
+            || sh.playerListBroadcastSystemMessage == null || sh.componentLiteral == null) {
+            diag.warn("AD26_CMD_CHAT_BROADCAST_NO_TARGET",
+                "CMD_CHAT server broadcast skipped: no active server or PlayerList handles");
+            return true;
+        }
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                broadcastServerChat(sh, srv, text);
+            }
+        };
+        if (!isSameServerThread26(sh, srv) && srv instanceof Executor) {
+            ((Executor) srv).execute(task);
+        } else {
+            task.run();
+        }
+        return true;
+    }
+
+    private void broadcastServerChat(ServerHandles sh, Object srv, String text) {
+        try {
+            Object plist = sh.serverGetPlayerList.invokeExact(srv);
+            if (plist == null) {
+                return;
+            }
+            Object comp = sh.componentLiteral.invokeExact((Object) text);
+            if (comp != null) {
+                sh.playerListBroadcastSystemMessage.invokeExact(plist, comp, false);
+            }
+        } catch (Throwable t) {
+            reportHookError("PlayerList.broadcastSystemMessage", t);
+        }
+    }
+
+    private static String stripControlChars(String s) {
+        int n = s.length();
+        StringBuilder sb = null;
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                if (sb == null) {
+                    sb = new StringBuilder(n);
+                    sb.append(s, 0, i);
+                }
+            } else if (sb != null) {
+                sb.append(c);
+            }
+        }
+        return sb == null ? s : sb.toString();
     }
 
     private void executeServerCommand(ServerHandles sh, Object srv, String cmd) {
@@ -13229,6 +13299,8 @@ public final class MinecraftAdapter26
         final MethodHandle loopIsSameThread;
         final Object levelResourceRoot;
         final MethodHandle playerListGetPlayers;
+        final MethodHandle playerListBroadcastSystemMessage;
+        final MethodHandle componentLiteral;
         final MethodHandle serverLevelGetServer;
 
         final MethodHandle levelIsClientSide;
@@ -13450,6 +13522,10 @@ public final class MinecraftAdapter26
             levelResourceRoot = readStaticOpt(sym, cl, diag, "net/minecraft/world/level/storage/LevelResource", "ROOT");
             playerListGetPlayers = bindMethod(sym, cl, pub, diag, Mc26PatchPlan.CLS_PLAYER_LIST,
                 "getPlayers", "()Ljava/util/List;", false, MT_O_O, false);
+            playerListBroadcastSystemMessage = bindMethod(sym, cl, pub, diag, Mc26PatchPlan.CLS_PLAYER_LIST,
+                "broadcastSystemMessage", "(Lnet/minecraft/network/chat/Component;Z)V", false, MT_V_OOZ, false);
+            componentLiteral = bindMethod(sym, cl, pub, diag, "net/minecraft/network/chat/Component",
+                "literal", "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;", true, MT_O_O, false);
             serverLevelGetServer = bindMethod(sym, cl, pub, diag, Mc26PatchPlan.CLS_SERVER_LEVEL,
                 "getServer", "()Lnet/minecraft/server/MinecraftServer;", false, MT_O_O, false);
 

@@ -447,6 +447,9 @@ public final class HostCoreRuntime {
     private volatile OffHeapRegion packetArena;
     private final ArrayDeque<LocalS2cPacket> localS2cQueue = new ArrayDeque<LocalS2cPacket>();
     private volatile boolean pendingS2cNotify;
+    private volatile long lastNotifiedS2cWriteOff = -1L;
+    private volatile long warnedUnhandledServerOpcodes;
+    private volatile long warnedUnhandledClientOpcodes;
     private final Object queryLock = new Object();
     private volatile OffHeapRegion queryBuf;
     private volatile boolean offHeapAddressesReady;
@@ -3714,8 +3717,7 @@ public final class HostCoreRuntime {
             }
             syncHooksMask();
         }
-        if (pendingS2cNotify) {
-            pendingS2cNotify = false;
+        if (pollPendingNetS2cNotify()) {
             dispatchClientHookWithDimension(HostAbi.HOOK_NET_S2C);
         }
         drainClientCommands();
@@ -3791,8 +3793,7 @@ public final class HostCoreRuntime {
         flushRenderToHostFrame();
         int out = dispatchClientHookWithDimension(HostAbi.HOOK_FRAME_BEGIN);
         syncClientOutputs(out);
-        if (pendingS2cNotify) {
-            pendingS2cNotify = false;
+        if (pollPendingNetS2cNotify()) {
             dispatchClientHookWithDimension(HostAbi.HOOK_NET_S2C);
         }
         drainClientCommands();
@@ -4221,6 +4222,7 @@ public final class HostCoreRuntime {
         synchronized (packetArenaLock) {
             localS2cQueue.clear();
             pendingS2cNotify = false;
+            lastNotifiedS2cWriteOff = -1L;
         }
         clearComponentInterns();
         boolean skipChunkDiscard = false;
@@ -4690,6 +4692,7 @@ public final class HostCoreRuntime {
             }
             localS2cQueue.clear();
             pendingS2cNotify = false;
+            lastNotifiedS2cWriteOff = -1L;
         }
         clearComponentDeltaRingOnShutdown();
         clearPortMirrorRingOnShutdown();
@@ -4718,6 +4721,8 @@ public final class HostCoreRuntime {
         }
         activeHooksMask = 0L;
         activeCapsMask = 0L;
+        warnedUnhandledServerOpcodes = 0L;
+        warnedUnhandledClientOpcodes = 0L;
         hudActive = false;
         lastHudPollNanos = 0L;
         framebufferMinimized = false;
@@ -5394,10 +5399,31 @@ public final class HostCoreRuntime {
         }
     }
 
+    private boolean markUnhandledOpcodeWarned(boolean server, int opcode) {
+        if (opcode < 0 || opcode >= 64) {
+            return true;
+        }
+        long bit = 1L << opcode;
+        if (server) {
+            if ((warnedUnhandledServerOpcodes & bit) != 0L) {
+                return false;
+            }
+            warnedUnhandledServerOpcodes |= bit;
+            return true;
+        }
+        if ((warnedUnhandledClientOpcodes & bit) != 0L) {
+            return false;
+        }
+        warnedUnhandledClientOpcodes |= bit;
+        return true;
+    }
+
     private void forwardToServerCommandListener(int opcode, int flags, byte[] buf, int payloadOff, int payloadLen) {
         ServerCommandListener listener = serverCommandListener;
         if (listener == null || !listener.onServerCommand(opcode, flags, buf, payloadOff, payloadLen)) {
-            diagRing.info("CMD_SERVER_UNHANDLED", "Unhandled server command opcode=" + opcode);
+            if (markUnhandledOpcodeWarned(true, opcode)) {
+                diagRing.warn("CMD_SERVER_UNHANDLED", "Unhandled server command opcode=" + opcode);
+            }
         }
     }
 
@@ -5649,7 +5675,9 @@ public final class HostCoreRuntime {
                     if (isKnownCommandOpcode(opcode)) {
                         ClientCommandListener listener = clientCommandListener;
                         if (listener == null || !listener.onClientCommand(opcode, flags, buf, payloadOff, payloadLen)) {
-                            diagRing.info("CMD_CLIENT_UNHANDLED", "Unhandled client command opcode=" + opcode);
+                            if (markUnhandledOpcodeWarned(false, opcode)) {
+                                diagRing.warn("CMD_CLIENT_UNHANDLED", "Unhandled client command opcode=" + opcode);
+                            }
                         }
                     } else {
                         diagRing.warn("CMD_UNKNOWN_OPCODE", "Unknown client command opcode=" + opcode);
@@ -8728,6 +8756,7 @@ public final class HostCoreRuntime {
         OffHeapRegion created = backend.allocAligned(HostAbi.PACKET_ARENA_BYTES, HostAbi.ALIGNMENT);
         created.fillZero(HostAbi.PACKET_C2S_OFF, HostAbi.RING_DATA_OFF);
         created.fillZero(HostAbi.PACKET_S2C_OFF, HostAbi.RING_DATA_OFF);
+        this.lastNotifiedS2cWriteOff = -1L;
         this.packetArena = created;
         OffHeapRegion frame = this.hostFrame;
         if (frame != null) {
@@ -9111,6 +9140,36 @@ public final class HostCoreRuntime {
         long r = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_READ_OFF);
         long w = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_WRITE_OFF);
         return r != w;
+    }
+
+    void notifyNetS2cPending() {
+        this.pendingS2cNotify = true;
+    }
+
+    boolean pollPendingNetS2cNotify() {
+        if (shutdownDone) {
+            return false;
+        }
+        boolean notify = this.pendingS2cNotify;
+        if (notify) {
+            this.pendingS2cNotify = false;
+        }
+        if (!dedicatedServer) {
+            OffHeapRegion arena = this.packetArena;
+            if (arena != null) {
+                long r = arena.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF);
+                long w = arena.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
+                if (r == w) {
+                    this.lastNotifiedS2cWriteOff = -1L;
+                } else if (notify) {
+                    this.lastNotifiedS2cWriteOff = w;
+                } else if (w != this.lastNotifiedS2cWriteOff) {
+                    this.lastNotifiedS2cWriteOff = w;
+                    notify = true;
+                }
+            }
+        }
+        return notify;
     }
 
     private boolean allowsVanillaRecipeTransfer(long senderPlayerId) {
@@ -10810,7 +10869,13 @@ public final class HostCoreRuntime {
         "minecraft:dolphins_grace",
         "minecraft:bad_omen",
         "minecraft:hero_of_the_village",
-        "minecraft:darkness"
+        "minecraft:darkness",
+        "minecraft:wind_charged",
+        "minecraft:weaving",
+        "minecraft:oozing",
+        "minecraft:infested",
+        "minecraft:raid_omen",
+        "minecraft:trial_omen"
     };
 
     /**

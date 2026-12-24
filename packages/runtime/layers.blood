@@ -264,7 +264,12 @@ pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
         if arena == 0u64 {
             return false
         }
-        raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, player_id, payload)
+        let ok: bool = raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, player_id, payload)
+        if ok && rt_bridge_has_cmd_ring(b) {
+            let empty: [u8; 0] = []
+            let _d: bool = rt_bridge_cmd_push(b, wire.CMD_NET_SEND, 0u16, empty)
+        }
+        ok
     }
     fn send_all(channel: u64, payload: [u8]) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
@@ -273,7 +278,12 @@ pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
         if arena == 0u64 {
             return false
         }
-        raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, 0u32, payload)
+        let ok: bool = raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, 0u32, payload)
+        if ok && rt_bridge_has_cmd_ring(b) {
+            let empty: [u8; 0] = []
+            let _d: bool = rt_bridge_cmd_push(b, wire.CMD_NET_SEND, 0u16, empty)
+        }
+        ok
     }
     fn send_tracking(_dim: i32, _cx: i32, _cz: i32, channel: u64, payload: [u8]) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
@@ -282,7 +292,12 @@ pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
         if arena == 0u64 {
             return false
         }
-        raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, 0u32, payload)
+        let ok: bool = raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, 0u32, payload)
+        if ok && rt_bridge_has_cmd_ring(b) {
+            let empty: [u8; 0] = []
+            let _d: bool = rt_bridge_cmd_push(b, wire.CMD_NET_SEND, 0u16, empty)
+        }
+        ok
     }
     fn send_server(channel: u64, payload: [u8]) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
@@ -292,7 +307,12 @@ pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
             return false
         }
         let sender: u32 = rt_net_local_sender_id(b)
-        raw_packet_push(arena + wire.PACKET_C2S_OFF, channel, sender, payload)
+        let ok: bool = raw_packet_push(arena + wire.PACKET_C2S_OFF, channel, sender, payload)
+        if ok && rt_bridge_has_cmd_ring(b) {
+            let empty: [u8; 0] = []
+            let _d: bool = rt_bridge_cmd_push(b, wire.CMD_NET_SEND, 0u16, empty)
+        }
+        ok
     }
     fn recv(channel: u64, mut out: [u8]) -> Option<(u32, u32)> {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
