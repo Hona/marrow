@@ -1282,6 +1282,10 @@ pub const CMD_SYNTH_MOUSE: u16 = 36u16
 /// Additive constant using opcode `37` (first free after `CMD_SYNTH_MOUSE = 36`); preserves `ABI_SCHEMA_HASH`.
 pub const CMD_CHUNK_FORCE: u16 = 37u16
 
+/// Command opcode: submit an inline `MRHI` v1 binary command stream (`16..=CMD_MAX_PAYLOAD_BYTES`, client-only, zero raw pointers).
+/// Additive constant using opcode `38` (first free after `CMD_CHUNK_FORCE = 37`); preserves `ABI_SCHEMA_HASH`.
+pub const CMD_MRHI_SUBMIT: u16 = 38u16
+
 /// Internal wrap-pad sentinel indicating remaining tail bytes are skipped to offset `0`.
 pub const CMD_WRAP: u16 = 0xFFFFu16
 

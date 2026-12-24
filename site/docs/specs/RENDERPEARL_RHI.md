@@ -82,6 +82,7 @@ To avoid one FFM upcall per draw into Java `Renderpearl`, `CmdWriter` records a 
 ## Cutover Sequence (Aligned with `plan.md`)
 
 1. **After M1.3 (`com.marrow.mc264`):** Wire a live `RenderpearlGpuDispatch` layer backed by `RenderSystem.getDevice()` for Vulkan (Windows/Linux) and add `FrontendGpuSurface.present()` timing to `BenchProbeAgent.java`.
-2. **macOS native Metal backend:** Implement `MetalBackend` (`GpuBackend` + the 5 `backend.api` interfaces) using `lwjgl-spvc` for SPIR-V to MSL and SDL3 `CAMetalLayer` presentation.
-3. **With M3.4 (evict `Vessel` and `Bloodstream` from core):** Move shaderpack and terrain-renderer extensions behind `rhi.GpuDispatch`, migrate `packages/engine/ui` and `packages/engine/gpu` off `gl_api`, and retire `gl_api` and `gl_dispatch.c`.
-4. **Benchmarks:** Record 3-trial `26.4.1` unified-probe receipts on real hardware (status: `pending`).
+2. **macOS native Metal backend (done):** `MetalBackend` (`host/src/mc264/java/com/marrow/mc264/metal/`) and `packages/engine/sys/c/metal_dispatch.{h,m}` run unmodified Minecraft `26.4.1` on Apple M4 with `0` `MTL_DEBUG_LAYER=1` errors, `0..8` MRT, depth-only passes, `depthBias`, front/back `StencilTest`, `TRIANGLE_FAN` expansion, fence-gated 4 MiB transient slabs, and `HostCoreAgent` wiring (no silent fallback).
+3. **World-render bridge & `CMD_MRHI_SUBMIT` (done):** `RenderpearlWorldBridge` exposes reserved `MRHI` handles `1` (`MAIN_COLOR`), `2` (`MAIN_DEPTH`), `3` (`FRAME_UBO`, 128 B `std140`), `4` (`SAMPLER_NEAREST`), and `5` (`SAMPLER_LINEAR`), with user handles starting at `16`. Blood submits inline `MRHI` v1 streams over the client command ring via `CMD_MRHI_SUBMIT` (opcode `38`, `16..=CMD_MAX_PAYLOAD_BYTES`, zero raw pointers), drained and replayed on the same frame in `Mc264Adapter.onWorldPost()`.
+4. **With M3.4 (in progress):** Migrate `packages/engine/ui` and `packages/engine/gpu` off `gl_api` onto `rhi.GpuDispatch` / `MRHI` v1, and retire `gl_api` and `gl_dispatch.c`.
+5. **Benchmarks (recorded):** Initial 3-trial pinned-camera `26.4.1` receipts live in `tests/bench/receipts/mc264_blade_1080p.json` and `tests/bench/receipts/mc264_air_720p.json`.

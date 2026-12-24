@@ -851,6 +851,8 @@ public final class HostAbi {
     public static final int CMD_SYNTH_MOUSE = 36;
     /** 16 B: dim:i32@0, cx:i32@4, cz:i32@8, force:u8@12, pad:[u8;3]@13 (opcode 37, additive). */
     public static final int CMD_CHUNK_FORCE = 37;
+    /** Inline MRHI v1 command stream (16..=CMD_MAX_PAYLOAD_BYTES, opcode 38, additive). */
+    public static final int CMD_MRHI_SUBMIT = 38;
     /** 0 B internal wrap-pad sentinel indicating remaining tail bytes skip to offset 0. */
     public static final int CMD_WRAP = 0xFFFF;
 
@@ -1116,6 +1118,7 @@ public final class HostAbi {
             case 35: return 24;
             case 36: return CMD_SYNTH_MOUSE_BYTES;
             case 37: return CMD_CHUNK_FORCE_BYTES;
+            case 38: return 16;
             case 0xFFFF: return 0;
             default: return 0;
         }

@@ -655,6 +655,12 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             out.push_u64(CMD_CHUNK_FORCE.to_u64())
             out.push_str("u16\n")
         }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_MRHI_SUBMIT", CMD_MRHI_SUBMIT) {
+            out.push_str("/// [Client, min 16 B] Inline MRHI v1 command stream (16..=CMD_MAX_PAYLOAD_BYTES, opcode 38, additive).\n")
+            out.push_str("pub const CMD_MRHI_SUBMIT: u16 = ")
+            out.push_u64(CMD_MRHI_SUBMIT.to_u64())
+            out.push_str("u16\n")
+        }
         out.push_str("/// [")
         out.push_str(abi_domain_name(schema.cmds[i].domain))
         out.push_str(", min ")
@@ -790,6 +796,13 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             as_cg_push_blood_cap_expr(mut out, ABI_CAP_WORLD_WRITE)
             out.push_str(",\n")
         }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_MRHI_SUBMIT", CMD_MRHI_SUBMIT) {
+            out.push_str("        ")
+            out.push_u64(CMD_MRHI_SUBMIT.to_u64())
+            out.push_str("u16 => ")
+            as_cg_push_blood_cap_expr(mut out, ABI_CAP_RENDER)
+            out.push_str(",\n")
+        }
         out.push_str("        ")
         if schema.cmds[i].opcode == 0xFFFFu16 {
             out.push_str("0xFFFFu16")
@@ -823,6 +836,11 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             out.push_str("u16 => ")
             out.push_u64(CMD_CHUNK_FORCE_BYTES)
             out.push_str("u16,\n")
+        }
+        if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_MRHI_SUBMIT", CMD_MRHI_SUBMIT) {
+            out.push_str("        ")
+            out.push_u64(CMD_MRHI_SUBMIT.to_u64())
+            out.push_str("u16 => 16u16,\n")
         }
         out.push_str("        ")
         if schema.cmds[i].opcode == 0xFFFFu16 {
@@ -1133,6 +1151,9 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
             if !as_cg_has_cmd(schema, "CMD_CHUNK_FORCE", CMD_CHUNK_FORCE) {
                 as_cg_java_int_dec(mut out, "16 B: dim:i32@0, cx:i32@4, cz:i32@8, force:u8@12, pad:[u8;3]@13 (opcode 37, additive).", "CMD_CHUNK_FORCE", CMD_CHUNK_FORCE.to_u64())
             }
+            if !as_cg_has_cmd(schema, "CMD_MRHI_SUBMIT", CMD_MRHI_SUBMIT) {
+                as_cg_java_int_dec(mut out, "Inline MRHI v1 command stream (16..=CMD_MAX_PAYLOAD_BYTES, opcode 38, additive).", "CMD_MRHI_SUBMIT", CMD_MRHI_SUBMIT.to_u64())
+            }
         }
         as_cg_push_java_doc(mut out, schema.cmds[i].doc)
         out.push_str("    public static final int ")
@@ -1247,6 +1268,11 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
                 out.push_str("            case ")
                 out.push_u64(CMD_CHUNK_FORCE.to_u64())
                 out.push_str(": return CMD_CHUNK_FORCE_BYTES;\n")
+            }
+            if !as_cg_has_cmd(schema, "CMD_MRHI_SUBMIT", CMD_MRHI_SUBMIT) {
+                out.push_str("            case ")
+                out.push_u64(CMD_MRHI_SUBMIT.to_u64())
+                out.push_str(": return 16;\n")
             }
         }
         out.push_str("            case ")

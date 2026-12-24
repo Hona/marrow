@@ -105,6 +105,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
             @Override
             public boolean onClientCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                if (opcode == HostAbi.CMD_MRHI_SUBMIT) {
+                    if (payload == null || length < RenderpearlMrhiReplayer.HEADER_BYTES
+                        || offset < 0 || offset + length > payload.length) {
+                        runtime.diagnostics().warn("MRHI_SUBMIT_BAD", "Dropped malformed CMD_MRHI_SUBMIT len=" + length);
+                        return true;
+                    }
+                    byte[] copy = java.util.Arrays.copyOfRange(payload, offset, offset + length);
+                    worldBridge.enqueueStream(java.lang.foreign.MemorySegment.ofArray(copy));
+                    return true;
+                }
                 return opcode == HostAbi.CMD_OPEN_SCREEN;
             }
         });
@@ -487,6 +497,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.runtime.syncClientOutputs(instOut);
             }
             ad.runtime.onWorldPost();
+            ad.runtime.drainClientCommands();
             ad.worldBridge.flushWorldPost(mc, ad.runtime);
         }
     }
