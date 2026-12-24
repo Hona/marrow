@@ -884,6 +884,7 @@ priv layer VtestFracUi(
     fn gui_screen_id() -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.gui_screen_id() } }
     fn set_clipboard(text: str) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.set_clipboard(text) } }
     fn send_chat(text: str) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.send_chat(text) } }
+    fn open_local_screen(screen_id: u16) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.open_local_screen(screen_id) } }
     fn close_local_screen() -> bool { provide { marrow.SimHost(s) } { marrow.Ui.close_local_screen() } }
     fn menu_info() -> Option<marrow.MenuInfo> { provide { marrow.SimHost(s) } { marrow.Ui.menu_info() } }
     fn menu_slots(mut out: [marrow.StackHandle]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_slots(mut out) } }
@@ -1188,6 +1189,7 @@ priv layer VtestClipUi(
     fn gui_screen_id() -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.gui_screen_id() } }
     fn set_clipboard(text: str) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.set_clipboard(text) } }
     fn send_chat(text: str) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.send_chat(text) } }
+    fn open_local_screen(screen_id: u16) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.open_local_screen(screen_id) } }
     fn close_local_screen() -> bool { provide { marrow.SimHost(s) } { marrow.Ui.close_local_screen() } }
     fn menu_info() -> Option<marrow.MenuInfo> { provide { marrow.SimHost(s) } { marrow.Ui.menu_info() } }
     fn menu_slots(mut out: [marrow.StackHandle]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_slots(mut out) } }

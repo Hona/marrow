@@ -7165,6 +7165,46 @@ test "world_read_player_selected_slot_dispatch_live_sim_and_zero_alloc" {
     }
 }
 
+test "open_local_screen opens a mod screen without a player or a server" {
+    provide { sys.SysC, RtC } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let tiny_cc: u64 = lt_alloc_ring(16u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(tiny_cc)
+        let b: HostBridge = HostBridge.new()
+        b.is_headless_sim = false
+        b.frame_addr = f_addr
+        b.ring_routes.is_dual = true
+        b.ring_routes.client_cmd = tiny_cc
+        b.out_flags = wire.OUT_GRAB_CURSOR
+
+        // Nothing changes for id 0, over a vanilla screen, or when the host cannot be told.
+        assert !rtw_open_local_screen(mut b, 0u16)
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32)
+        assert !rtw_open_local_screen(mut b, 7u16)
+        raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+        assert !rtw_open_local_screen(mut b, 7u16)
+        assert b.active_screen_id == 0u32 && b.out_flags == wire.OUT_GRAB_CURSOR
+
+        b.ring_routes.client_cmd = cc
+        assert rtw_open_local_screen(mut b, 7u16)
+        assert b.active_screen_id == 7u32 && b.screen_open
+        assert b.out_flags == wire.OUT_UNGRAB_CURSOR
+        let buf: [u8; 32] = [0u8; 32]
+        let .Some((op, flags, len)) = dual_ring_cmd_pop(cc, mut buf) else { assert false; return }
+        assert op == wire.CMD_OPEN_SCREEN && flags == 1u16 && len == 16u64
+        assert wire.get_u16_le(buf, 0u64) == 0u16 && wire.get_u16_le(buf, 2u64) == 7u16
+
+        // One at a time; closing makes room for the next.
+        assert !rtw_open_local_screen(mut b, 8u16)
+        assert dual_ring_cmd_pop(cc, mut buf).is_none()
+        assert rtw_close_screen(mut b)
+        assert rtw_open_local_screen(mut b, 8u16)
+    }
+}
+
 test "rtw_open_screen_updates_active_screen_and_fails_closed_on_ring_full" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
         ensure_slots()

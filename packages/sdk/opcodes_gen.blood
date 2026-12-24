@@ -169,6 +169,8 @@ pub const OP_UI_MENU_CARRIED: u32 = 0x0529u32
 pub const OP_UI_MENU_DATA: u32 = 0x052Au32
 /// Generated SDK vtable opcode for `OP_UI_MENU_OFFERS`.
 pub const OP_UI_MENU_OFFERS: u32 = 0x052Bu32
+/// Generated SDK vtable opcode for `OP_UI_OPEN_LOCAL_SCREEN`.
+pub const OP_UI_OPEN_LOCAL_SCREEN: u32 = 0x052Cu32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -393,7 +395,7 @@ pub const SDK_OP_COUNT: u32 = 188u32
 pub const SDK_SCHEMA_HASH: u64 = 0x57A83DF823EDF11Fu64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,43,24,24,30,5,5,3,4,5,5]"
+pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,44,24,24,30,5,5,3,4,5,5]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
@@ -426,7 +428,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 3u32,
         3u32 => 4u32,
         4u32 => 4u32,
-        5u32 => 43u32,
+        5u32 => 44u32,
         6u32 => 24u32,
         7u32 => 24u32,
         8u32 => 30u32,

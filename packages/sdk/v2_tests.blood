@@ -2359,6 +2359,20 @@ test "issue_123_sim_host_merchant_offers_and_select_trade" {
     })
 }
 
+test "open_local_screen opens one screen at a time in SimHost" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    provide { SimHost(s) } {
+        assert !Ui.open_local_screen(0u16)
+        assert Ui.open_local_screen(7u16)
+        assert Ui.gui_screen_open() && Ui.gui_screen_id() == 7u32
+        assert !Ui.open_local_screen(8u16)
+        assert Ui.gui_screen_id() == 7u32
+        assert Ui.close_local_screen()
+        assert Ui.open_local_screen(8u16)
+    }
+    sim_close(move s)
+}
+
 test "entity riding, seats, rider_input codec, entity_set_pose, and event_target_entity in SimHost" {
     // RiderInput 4-byte wire codec round-trip.
     let ri: RiderInput = RiderInput { forward: -1i8, strafe: 1i8, jump: true, sneak: false, sprint: true }

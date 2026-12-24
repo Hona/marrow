@@ -6540,6 +6540,7 @@ priv fn svc_dispatch_decoded(
             || op == marrow.OP_UI_SET_CLIPBOARD
             || op == marrow.OP_UI_SEND_CHAT
             || op == marrow.OP_UI_CLOSE_LOCAL_SCREEN
+            || op == marrow.OP_UI_OPEN_LOCAL_SCREEN
             || op == marrow.OP_UI_MENU_INFO
             || op == marrow.OP_UI_MENU_SLOTS
             || op == marrow.OP_UI_MENU_CARRIED
@@ -6558,6 +6559,16 @@ priv fn svc_dispatch_decoded(
                 || op == marrow.OP_UI_MENU_OFFERS
             {
                 svc_dispatch_ui_menu(bh, op, in_bytes, out_ptr, out_cap)
+            } else if op == marrow.OP_UI_OPEN_LOCAL_SCREEN {
+                if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+                if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+                let raw_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+                if raw_id > 0xFFFFu32 { return abi_vtable.SVC_ERR_BAD_ARG }
+                let b_bx78: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl78: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx78)
+                let ok: bool = rtw_open_local_screen(mut b_sl78[0u64], raw_id.to_u16())
+                rt_box_put<HostBridge>(bh, move b_bx78)
+                svc_reply_bool(out_ptr, out_cap, ok)
             } else if op == marrow.OP_UI_CLOSE_LOCAL_SCREEN {
                 if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
                 if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }

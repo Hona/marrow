@@ -2156,6 +2156,14 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         }
         bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_CLOSE_LOCAL_SCREEN, "")
     }
+    fn open_local_screen(screen_id: u16) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return false
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, screen_id.to_u32())
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_OPEN_LOCAL_SCREEN, req)
+    }
     fn menu_info() -> Option<MenuInfo> {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
             return .None

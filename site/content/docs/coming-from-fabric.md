@@ -29,7 +29,7 @@ Instead of hunting across dozens of Fabric API callback interfaces, every runtim
 - `marrow.Assets` (3 ops): read-only `.clot` pack asset reads, localization lookup, and asset existence probes.
 - `marrow.Net` (4 ops): framed channel messaging across server, player, and chunk-tracking scopes.
 - `marrow.Admin` (4 ops): privileged host command execution, weather, world time, and server broadcast control.
-- `marrow.Ui` (43 ops): capability-safe 2D UI service with kit primitives plus clip, layer, tooltip, drag-and-drop, and composition helpers, `gui_screen_open`/`id`, `set_clipboard`, `send_chat`, `close_local_screen`, and read-only open-menu queries (`menu_info`, `menu_slots`, `menu_carried`, `menu_data`, `menu_offers`).
+- `marrow.Ui` (44 ops): capability-safe 2D UI service with kit primitives plus clip, layer, tooltip, drag-and-drop, and composition helpers, `gui_screen_open`/`id`, `set_clipboard`, `send_chat`, `open_local_screen`, `close_local_screen`, and read-only open-menu queries (`menu_info`, `menu_slots`, `menu_carried`, `menu_data`, `menu_offers`).
 - `marrow.Gpu` (24 ops): rendering, FOV and camera overrides, `camera_pose`, textures, instanced meshes (`mesh_upload_v32`/`mesh_unregister`), skeletal bones, particles, lines, and beams.
 - `marrow.WorldRead` (24 ops): read-only dimension-aware world queries, raycasts, lighting, entity bounds, player lists, inventory slot reads, and `PortBus` neighbor/slot reads (`port_query_neighbor`, `port_slot_get`).
 - `marrow.WorldWrite` (30 ops): mutating world, entity, damage, sound, player inventory, storage transfer, chunk-section dirtying, screens (`close_screen`), and `PortBus` endpoints (`port_register`, `port_unregister`, `port_insert`, `port_extract`, `port_transfer`, `port_sync_state`).

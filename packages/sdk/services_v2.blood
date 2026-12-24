@@ -718,6 +718,11 @@ pub shareable service Ui {
     /// into `out` and returns the number of offers written (`0` when no menu is open, when
     /// the open menu is not a merchant menu, or when `out` is empty).
     fn menu_offers(mut out: [MenuOffer]) -> u32
+    /// Opens a mod screen on this client only, without a server or `.WorldWrite`: the cursor is freed
+    /// and world input stops until the player presses Escape or a mod calls `close_local_screen`.
+    /// `gui_screen_id` then returns `screen_id`; draw the screen from `.Hud2d` while it does.
+    /// Returns `false` when `screen_id` is `0` or any screen is already open.
+    fn open_local_screen(screen_id: u16) -> bool
 }
 
 /// Menu click kind matching Minecraft `ContainerInput.PICKUP` (left/right click pickup or place).

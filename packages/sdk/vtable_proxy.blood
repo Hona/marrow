@@ -4011,6 +4011,17 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             SimPortBus.sync_state(mut st.port_bus, key, owner, resource_hash, meta_id, amount)
         })
     }
+    fn open_local_screen(screen_id: u16) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if screen_id == 0u16 || st.gui_screen_open || st.gui_screen_id != 0u32 {
+                return false
+            }
+            st.gui_screen_open = true
+            st.gui_screen_id = screen_id.to_u32()
+            st.cursor_grabbed = false
+            true
+        })
+    }
     fn close_local_screen() -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.gui_screen_open = false

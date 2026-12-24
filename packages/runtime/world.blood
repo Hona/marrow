@@ -3398,6 +3398,31 @@ priv fn rtw_push_close_screen_cmd(b: HostBridge, player_id: u32, flags: u16) -> 
     rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, flags, payload)
 }
 
+/// Opens mod screen `screen_id` for the local client on `b`, emitting `wire.CMD_OPEN_SCREEN`
+/// (`flags = 1`, player `0`) first when a command ring is attached, and frees the cursor. Returns
+/// `false` without changing anything when `screen_id` is `0`, a screen is open, or the ring is full.
+pub fn rtw_open_local_screen(mut b: HostBridge, screen_id: u16) -> bool needs { sys.SysC } {
+    if screen_id == 0u16 || b.screen_open || b.active_screen_id != 0u32 {
+        return false
+    }
+    if b.frame_addr != 0u64 && raw_read_u32(b.frame_addr + wire.HF_MC_SCREEN_OPEN) != 0u32 {
+        return false
+    }
+    if rt_bridge_has_cmd_ring(b) {
+        let payload: [u8; 16] = [0u8; 16]
+        wire.put_u16_le(mut payload, 2u64, screen_id)
+        if !rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, 1u16, payload) {
+            return false
+        }
+    }
+    b.active_screen_id = screen_id.to_u32()
+    b.screen_open = true
+    b.sim.gui_screen_open = true
+    b.sim.gui_screen_id = screen_id.to_u32()
+    b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
+    true
+}
+
 /// Closes the active local GUI screen on `b`, emitting `wire.CMD_OPEN_SCREEN` (`flags = 0`,
 /// 16-byte payload) first when a command ring is attached. On ring rejection, returns `false`
 /// without modifying screen state or cursor flags; otherwise clears `screen_open`,
