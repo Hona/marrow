@@ -388,6 +388,8 @@ pub struct ParsedPkg {
     pub name: str
     /// Declared dependency package names from `deps: [...]`.
     pub deps: Vec<str>
+    /// Directories named by `.Path` dependencies, relative to the package.
+    pub path_deps: Vec<str>
 }
 
 priv fn pkg_skip_trivia(src: str, mut pos: u64) {
@@ -474,7 +476,16 @@ priv fn pkg_skip_balanced(src: str, mut pos: u64, open_c: u8, close_c: u8) {
     }
 }
 
-priv fn pkg_parse_dep_struct(src: str, mut pos: u64) -> str {
+/// First quoted string of a `source` value when it is a `.Path`, or `""`.
+priv fn pkg_source_path(value: str) -> str {
+    let at: u64 = 0u64
+    while at < value.len() && value.byte(at) != '"' {
+        at += 1u64
+    }
+    if at == value.len() || !value[0u64..at].contains(".Path") { "" } else { pkg_read_str(value, mut at) }
+}
+
+priv fn pkg_parse_dep_struct(src: str, mut pos: u64, mut path: str) -> str {
     let n: u64 = src.len()
     let dep_name: str = ""
     let has_external_source: bool = false
@@ -502,12 +513,15 @@ priv fn pkg_parse_dep_struct(src: str, mut pos: u64) -> str {
             }
             pos += 1u64
             pkg_skip_trivia(src, mut pos)
+            let value_at: u64 = pos
             if pos < n {
                 let vc: u8 = src.byte(pos)
                 if vc == '"' {
                     let v: str = pkg_read_str(src, mut pos)
                     if key == "name" {
                         dep_name = v
+                    } else if key == "path" {
+                        path = v
                     }
                 } else if vc == '{' {
                     pkg_skip_balanced(src, mut pos, '{', '}')
@@ -531,6 +545,9 @@ priv fn pkg_parse_dep_struct(src: str, mut pos: u64) -> str {
                     }
                 }
             }
+            if key == "source" {
+                path = pkg_source_path(src[value_at..pos])
+            }
         }
         pkg_skip_trivia(src, mut pos)
         if pos < n && src.byte(pos) == ',' { pos += 1u64 }
@@ -545,6 +562,7 @@ priv fn pkg_parse_dep_struct(src: str, mut pos: u64) -> str {
 pub fn parse_package_blood(src: str) -> ParsedPkg {
     let name: str = ""
     let deps: Vec<str> = Vec.new<str>()
+    let path_deps: Vec<str> = Vec.new<str>()
     let n: u64 = src.len()
     let pos: u64 = 0u64
     if n >= 3u64 && src.byte(0u64) == 0xEFu8 && src.byte(1u64) == 0xBBu8 && src.byte(2u64) == 0xBFu8 {
@@ -553,11 +571,11 @@ pub fn parse_package_blood(src: str) -> ParsedPkg {
     pkg_skip_trivia(src, mut pos)
     let head: str = pkg_read_ident(src, mut pos)
     if head != "Package" {
-        return ParsedPkg { name: name, deps: deps }
+        return ParsedPkg { name, deps, path_deps }
     }
     pkg_skip_trivia(src, mut pos)
     if pos >= n || src.byte(pos) != '{' {
-        return ParsedPkg { name: name, deps: deps }
+        return ParsedPkg { name, deps, path_deps }
     }
     pos += 1u64
     while pos < n {
@@ -596,8 +614,10 @@ pub fn parse_package_blood(src: str) -> ParsedPkg {
                         let _ty: str = pkg_read_ident(src, mut pos)
                         pkg_skip_trivia(src, mut pos)
                         if pos < n && src.byte(pos) == '{' {
-                            let d: str = pkg_parse_dep_struct(src, mut pos)
+                            let path: str = ""
+                            let d: str = pkg_parse_dep_struct(src, mut pos, mut path)
                             if d.len() > 0u64 { deps.push(move d) }
+                            if path.len() > 0u64 { path_deps.push(move path) }
                         } else if pos < n {
                             pos += 1u64
                         }
@@ -628,7 +648,7 @@ pub fn parse_package_blood(src: str) -> ParsedPkg {
         pkg_skip_trivia(src, mut pos)
         if pos < n && src.byte(pos) == ',' { pos += 1u64 }
     }
-    ParsedPkg { name: name, deps: deps }
+    ParsedPkg { name, deps, path_deps }
 }
 
 /// Returns the canonical Marrow architecture tier (`0..6`) for package `name`, or `.None`.

@@ -849,6 +849,58 @@ priv struct StageModParsed {
     pub pkg_name: str
     /// Original workspace-relative member path when inside `sdk_root` (or `""`).
     pub src_member_rel: str
+    /// Packages inside the mod directory that it depends on by path, relative to it.
+    pub inner: Vec<str>
+}
+
+/// Resolves `path` against directory `at`, both relative to a mod, or returns `""` when it leaves the mod.
+priv fn stage_resolve_inner(at: str, path: str) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    for seg in "${at}/${doc_normalize_path(path)}".split("/") {
+        if seg == ".." {
+            if parts.len() == 0u64 {
+                return ""
+            }
+            parts.truncate(parts.len() - 1u64)
+        } else if seg.len() > 0u64 && seg != "." {
+            parts.push(seg.clone())
+        }
+    }
+    std.text.join(parts, "/")
+}
+
+/// Collects the packages under `mdir` that `pkg` depends on by path, and the names they need.
+priv fn stage_collect_inner_pkgs(
+    mdir: str,
+    at: str,
+    pkg: ParsedPkg,
+    mut inner: Vec<str>,
+    mut deps: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    for path in pkg.path_deps {
+        let rel: str = stage_resolve_inner(at, path)
+        if str_vec_contains(inner, rel) {
+            continue
+        }
+        // A package beside the mod is staged only when the caller lists it, so leave it to `blood`.
+        if !is_confined_rel_file_path(rel) {
+            continue
+        }
+        let file: str = pjoin(pjoin(mdir, rel), "package.blood")
+        let .Some(src) = fs_read_text(file) else {
+            return .Err("${pjoin(pjoin(mdir, at), "package.blood")}: path dependency '${path}' has no package.blood")
+        }
+        let parsed: ParsedPkg = parse_package_blood(src)
+        for dep in parsed.deps {
+            deps.push(dep.clone())
+        }
+        inner.push(rel.clone())
+        match stage_collect_inner_pkgs(mdir, rel, parsed, mut inner, mut deps) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(move e),
+        }
+    }
+    .Ok(())
 }
 
 priv fn stage_copy_package_dir(
@@ -1024,6 +1076,11 @@ priv fn stage_sdk_and_mods_workspace_impl(
         if src_member_rel.len() > 0u64 {
             staged_rels.insert(src_member_rel.clone(), true)
         }
+        let inner: Vec<str> = Vec.new<str>()
+        match stage_collect_inner_pkgs(mdir, "", parsed, mut inner, mut parsed.deps) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(move e),
+        }
         let di: u64 = 0u64
         while di < parsed.deps.len() {
             seed_deps.push(parsed.deps[di].clone())
@@ -1035,6 +1092,7 @@ priv fn stage_sdk_and_mods_workspace_impl(
             parsed: move parsed
             pkg_name: move pkg_name
             src_member_rel: move src_member_rel
+            inner: move inner
         })
         pmi += 1u64
     }
@@ -1130,6 +1188,9 @@ priv fn stage_sdk_and_mods_workspace_impl(
             .Err { error } => return .Err(move error),
         }
         members.push(member_rel.clone())
+        for rel in pm.inner {
+            members.push(pjoin(member_rel, rel))
+        }
         staged_mods.push(StagedModInfo {
             pkg_name: pm.pkg_name.clone()
             member_rel: move member_rel
@@ -2384,6 +2445,7 @@ test "util_sdk_dep_names_and_missing_dep_diagnostics" {
     assert parsed_mixed.deps.len() == 2u64
     assert parsed_mixed.deps[0u64] == "marrow"
     assert parsed_mixed.deps[1u64] == "particle"
+    assert parsed_mixed.path_deps == ["../by_path", "../rev", "../src_path", "../tuple"]
 
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let base: str = pjoin(std.sys.temp_dir(), "marrow-util-missing-dep-tmp")
@@ -2449,5 +2511,35 @@ test "util_sdk_dep_names_and_missing_dep_diagnostics" {
         )
         assert fs_write_text(pjoin(mod_b, "lib.blood"), "namespace mod_b\n")
         assert stage_sdk_and_mods_workspace(pjoin(base, "stage_pair"), sdk, [mod_a, mod_b]) is .Ok { .. }
+
+        // (d) Packages inside the mod that it depends on by path become workspace members.
+        let mod_c: str = pjoin(base, "mod_c")
+        assert fs_write_text(
+            pjoin(mod_c, "package.blood"),
+            "Package { name: \"mod_c\" caps: [] deps: [Dep { name: \"marrow\", caps: [] }, Dep { name: \"codec\", source: .Path { path: \"codec\" }, caps: [] }] }\n",
+        )
+        assert fs_write_text(
+            pjoin(pjoin(mod_c, "codec"), "package.blood"),
+            "Package { name: \"codec\" caps: [] deps: [Dep { name: \"bits\", source: .Path { path: \"../bits\" }, caps: [] }] }\n",
+        )
+        assert fs_write_text(pjoin(pjoin(mod_c, "bits"), "package.blood"), "Package { name: \"bits\" caps: [] deps: [] }\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_inner"), sdk, [mod_c]) {
+            .Ok(staged) => {
+                assert str_vec_contains(staged.members, "mods/mod_c/codec")
+                assert str_vec_contains(staged.members, "mods/mod_c/bits")
+            },
+            .Err { .. } => assert false,
+        }
+
+        // (e) A path that leads nowhere is named in the error.
+        let mod_d: str = pjoin(base, "mod_d")
+        assert fs_write_text(
+            pjoin(mod_d, "package.blood"),
+            "Package { name: \"mod_d\" caps: [] deps: [Dep { name: \"gone\", source: .Path { path: \"gone\" }, caps: [] }] }\n",
+        )
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_gone"), sdk, [mod_d]) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("path dependency 'gone' has no package.blood"),
+        }
     }
 }
