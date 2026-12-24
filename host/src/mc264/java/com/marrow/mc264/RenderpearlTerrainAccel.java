@@ -123,6 +123,9 @@ public final class RenderpearlTerrainAccel {
     public static final int BUCKET_UNASSIGNED = 6;
     /** Total number of face-direction buckets. */
     public static final int BUCKET_COUNT = 7;
+    private static final int SLABS_PER_BUCKET = 16;
+    private static final int SUB_BUCKET_UNASSIGNED = 6 * SLABS_PER_BUCKET;
+    private static final int SUB_BUCKET_COUNT = SUB_BUCKET_UNASSIGNED + 1;
 
     /**
      * Physical emission order in the section vertex buffer. Placing the three negative faces,
@@ -175,6 +178,8 @@ public final class RenderpearlTerrainAccel {
     public static final boolean DISABLE_SW_OCC = DISABLED.contains("sw_occ") || DISABLED.contains("all");
     /** Ablation flag: {@code terrain_mvp}. */
     public static final boolean DISABLE_TERRAIN_MVP = DISABLED.contains("terrain_mvp") || DISABLED.contains("all");
+    /** Ablation flag: {@code bucket_slabs}. */
+    public static final boolean DISABLE_BUCKET_SLABS = DISABLED.contains("bucket_slabs") || DISABLED.contains("all");
 
     /** Monotonic epoch bumped whenever {@code LevelRenderer.visibleSections} is modified. */
     public static volatile long visibleSectionsEpoch = 1L;
@@ -1011,7 +1016,6 @@ public final class RenderpearlTerrainAccel {
             || st.cachedDispatcher != st.curDispatcher
             || st.cachedVisEpoch != visEpoch
             || st.cachedMeshEpoch != meshEpoch
-            || (st.cachedUsedBelowExtend && st.cachedDirtyEpoch != dirtyMutationEpoch)
             || st.cachedSortTranslucent != st.curSortTranslucent
             || st.cachedFadeDurationMs != st.curFadeDurationMs
             || st.cachedUseFrustum != st.curUseFrustum
@@ -1031,7 +1035,32 @@ public final class RenderpearlTerrainAccel {
         if ((st.curUseFrustum || st.curUseSwOcc) && !matrixEquals(st.scratchMvp, st.cachedMvp)) {
             return false;
         }
-        return st.isCameraValid(st.curCamX, st.curCamY, st.curCamZ);
+        if (!st.isCameraValid(st.curCamX, st.curCamY, st.curCamZ)) {
+            return false;
+        }
+        long de = dirtyMutationEpoch;
+        if (st.cachedUsedBelowExtend && st.cachedDirtyEpoch != de) {
+            return revalidateExtendedBelow(st, de);
+        }
+        return true;
+    }
+
+    private static boolean revalidateExtendedBelow(DrawState st, long dirtyEpoch) {
+        Minecraft mc = Minecraft.getInstance();
+        ClientLevel level = mc != null ? mc.level : null;
+        if (level == null) {
+            return false;
+        }
+        int n = st.extendedBelowCount;
+        long[] keys = st.extendedBelowKeys;
+        for (int i = 0; i < n; i++) {
+            long k = keys[i];
+            if (!isChunkSectionAllOpaque(level, SectionPos.x(k), SectionPos.y(k), SectionPos.z(k))) {
+                return false;
+            }
+        }
+        st.cachedDirtyEpoch = dirtyEpoch;
+        return true;
     }
 
     private static boolean isFogCacheMatch(DrawState st) {
@@ -1466,12 +1495,8 @@ public final class RenderpearlTerrainAccel {
                 continue;
             }
             int ox = st.candOx[ci], oy = st.candOy[ci], oz = st.candOz[ci];
-            int extendDown = 0;
-            if (canExtendBelow && meta.occTouchesBottom
-                && isChunkSectionAllOpaque(level, ox >> 4, (oy >> 4) - 1, oz >> 4)) {
-                extendDown = 16;
-                st.curUsedBelowExtend = true;
-            }
+            int extendDown = (canExtendBelow && meta.occTouchesBottom)
+                ? computeBelowExtend(st, level, ox >> 4, oy >> 4, oz >> 4) : 0;
             occ.addSection(ox, oy, oz, meta.occMask, meta.occLo, meta.occHi, extendDown);
         }
     }
@@ -1505,6 +1530,18 @@ public final class RenderpearlTerrainAccel {
         if (st.curOccCulled > 0) {
             st.curMinCullSlack = 0.0;
         }
+    }
+
+    private static int computeBelowExtend(DrawState st, ClientLevel level, int sx, int sy, int sz) {
+        if (!isChunkSectionAllOpaque(level, sx, sy - 1, sz)) {
+            return 0;
+        }
+        st.pushExtendedBelow(SectionPos.asLong(sx, sy - 1, sz));
+        if (isChunkSectionAllOpaque(level, sx, sy - 2, sz)) {
+            st.pushExtendedBelow(SectionPos.asLong(sx, sy - 2, sz));
+            return 32;
+        }
+        return 16;
     }
 
     private static boolean isChunkSectionAllOpaque(ClientLevel level, int sx, int sy, int sz) {
@@ -1580,10 +1617,10 @@ public final class RenderpearlTerrainAccel {
             st.recordFading(infoIdx, st.candSec[ci]);
         }
         GroupBuilder gb = st.findOrAddGroup(ord, lm.vertexBuffer, null, null, false);
-        int drawn = emitBucketRuns(st, gb, bd, visMask, infoIdx);
+        int drawn = emitBucketRuns(st, gb, bd, visMask, infoIdx, ox, oy, oz);
         st.curQuadsDrawn += drawn;
         st.curQuadsCulled += (fc - drawn);
-        return true;
+        return drawn > 0;
     }
 
     /**
@@ -1630,13 +1667,15 @@ public final class RenderpearlTerrainAccel {
     }
 
     private static int emitBucketRuns(
-        DrawState st, GroupBuilder gb, BucketData bd, int visMask, int infoIdx
+        DrawState st, GroupBuilder gb, BucketData bd, int visMask, int infoIdx,
+        int ox, int oy, int oz
     ) {
         int runStart = -1;
         int runEnd = -1;
         int layerDrawn = 0;
         int[] pStart = bd.physStart;
         int[] pCount = bd.physCount;
+        char[] slabs = bd.slabStarts;
         for (int p = 0; p < BUCKET_COUNT; p++) {
             int b = EMIT_ORDER[p];
             if ((visMask & (1 << b)) == 0) {
@@ -1647,14 +1686,23 @@ public final class RenderpearlTerrainAccel {
                 continue;
             }
             int bs = pStart[p];
-            layerDrawn += bc;
+            int be = bs + bc;
+            if (slabs != null && b < 6) {
+                long span = trimBucketSlabs(st, slabs, b, bs, be, ox, oy, oz);
+                bs = (int) span;
+                be = (int) (span >>> 32);
+                if (bs >= be) {
+                    continue;
+                }
+            }
+            layerDrawn += (be - bs);
             if (runStart < 0) {
                 runStart = bs;
             } else if (bs != runEnd) {
                 gb.addCmd((runEnd - runStart) * 6, 1, runStart * 6, 0, infoIdx);
                 runStart = bs;
             }
-            runEnd = bs + bc;
+            runEnd = be;
         }
         if (runStart >= 0) {
             int endIdx = runEnd * 6;
@@ -1662,6 +1710,43 @@ public final class RenderpearlTerrainAccel {
             st.curMaxIndices = Math.max(st.curMaxIndices, endIdx);
         }
         return layerDrawn;
+    }
+
+    /**
+     * Trims a visible directional bucket to its front-facing 1-block plane slabs when the
+     * camera straddles the section along that axis. Packs {@code (be << 32) | bs}.
+     */
+    private static long trimBucketSlabs(
+        DrawState st, char[] slabs, int b, int bs, int be, int ox, int oy, int oz
+    ) {
+        int axis = b >>> 1;
+        int origin = axis == 0 ? ox : (axis == 1 ? oy : oz);
+        double cam = axis == 0 ? st.curCamX : (axis == 1 ? st.curCamY : st.curCamZ);
+        double eps = st.curBucketEps;
+        if ((b & 1) == 0) {
+            // NEG slab s in 0..14 holds plane <= s + 1; cull s < first <= cam - origin - eps.
+            double cut = (cam - origin) - eps;
+            if (cut >= 1.0) {
+                int first = Math.min(15, (int) Math.floor(cut));
+                int newBs = slabs[(b << 4) | first];
+                if (newBs > bs) {
+                    bs = newBs;
+                    st.curValidMin[axis] = Math.max(st.curValidMin[axis], origin + first + eps);
+                }
+            }
+        } else {
+            // POS slab s in 1..15 holds plane >= s; cull s >= end >= cam - origin + eps.
+            double cut = (cam - origin) + eps;
+            if (cut <= 15.0) {
+                int end = Math.max(1, (int) Math.ceil(cut));
+                int newBe = slabs[(b << 4) | end];
+                if (newBe < be) {
+                    be = newBe;
+                    st.curValidMax[axis] = Math.min(st.curValidMax[axis], origin + end - eps);
+                }
+            }
+        }
+        return ((long) be << 32) | (bs & 0xFFFFFFFFL);
     }
 
     private static void emitUnbucketedLayer(
@@ -2699,8 +2784,10 @@ public final class RenderpearlTerrainAccel {
         float[] qPlane = ctx.qPlane;
         byte[] fBucket = ctx.fBucket;
         int[] counts = ctx.counts;
+        int[] subCounts = ctx.subCounts;
         float[] ext = ctx.planeExt;
         Arrays.fill(counts, 0);
+        Arrays.fill(subCounts, 0);
         ext[0] = Float.NEGATIVE_INFINITY; ext[1] = Float.POSITIVE_INFINITY;
         ext[2] = Float.NEGATIVE_INFINITY; ext[3] = Float.POSITIVE_INFINITY;
         ext[4] = Float.NEGATIVE_INFINITY; ext[5] = Float.POSITIVE_INFINITY;
@@ -2723,49 +2810,73 @@ public final class RenderpearlTerrainAccel {
             sMinZ = Math.min(sMinZ, oz + ctx.qMinZ[bqIdx]);
             sMaxZ = Math.max(sMaxZ, oz + ctx.qMaxZ[bqIdx]);
             int b = qBucket[bqIdx];
-            fBucket[f] = (byte) b;
             counts[b]++;
-            updateBucketPlane(ext, b, ox, oy, oz, qPlane[bqIdx]);
+            int sub = updateBucketPlane(ext, b, ox, oy, oz, qPlane[bqIdx]);
+            fBucket[f] = (byte) sub;
+            subCounts[sub]++;
         }
         ctx.storeBounds(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ);
     }
 
-    private static void updateBucketPlane(float[] ext, int b, float ox, float oy, float oz, float qp) {
+    private static int updateBucketPlane(float[] ext, int b, float ox, float oy, float oz, float qp) {
+        float plane;
         switch (b) {
-            case BUCKET_NEG_X -> ext[0] = Math.max(ext[0], ox + qp);
-            case BUCKET_POS_X -> ext[1] = Math.min(ext[1], ox + qp);
-            case BUCKET_NEG_Y -> ext[2] = Math.max(ext[2], oy + qp);
-            case BUCKET_POS_Y -> ext[3] = Math.min(ext[3], oy + qp);
-            case BUCKET_NEG_Z -> ext[4] = Math.max(ext[4], oz + qp);
-            case BUCKET_POS_Z -> ext[5] = Math.min(ext[5], oz + qp);
-            default -> {}
+            case BUCKET_NEG_X -> { plane = ox + qp; ext[0] = Math.max(ext[0], plane); }
+            case BUCKET_POS_X -> { plane = ox + qp; ext[1] = Math.min(ext[1], plane); }
+            case BUCKET_NEG_Y -> { plane = oy + qp; ext[2] = Math.max(ext[2], plane); }
+            case BUCKET_POS_Y -> { plane = oy + qp; ext[3] = Math.min(ext[3], plane); }
+            case BUCKET_NEG_Z -> { plane = oz + qp; ext[4] = Math.max(ext[4], plane); }
+            case BUCKET_POS_Z -> { plane = oz + qp; ext[5] = Math.min(ext[5], plane); }
+            default -> { return SUB_BUCKET_UNASSIGNED; }
         }
+        if (DISABLE_BUCKET_SLABS) {
+            return b << 4;
+        }
+        int s = (b & 1) == 0 ? ((int) Math.ceil(plane) - 1) : (int) Math.floor(plane);
+        if (s < 0) s = 0;
+        else if (s > 15) s = 15;
+        return (b << 4) | s;
     }
 
     private static BucketData partitionFacesIntoBuckets(CompileContext ctx, long base, int faceCount) {
         int[] counts = ctx.counts;
+        int[] subCounts = ctx.subCounts;
+        int[] cursor = ctx.cursor;
         int[] physStart = new int[BUCKET_COUNT];
         int[] physCount = new int[BUCKET_COUNT];
-        int[] cursor = ctx.cursor;
+        boolean useSlabs = !DISABLE_BUCKET_SLABS && faceCount <= 0xFFFF && counts[BUCKET_UNASSIGNED] < faceCount;
+        char[] slabs = useSlabs ? new char[SUB_BUCKET_UNASSIGNED] : null;
         int offset = 0;
-        int nonEmptyBuckets = 0;
+        int nonEmptySubs = 0;
         for (int p = 0; p < BUCKET_COUNT; p++) {
             int b = EMIT_ORDER[p];
-            int c = counts[b];
             physStart[p] = offset;
-            physCount[p] = c;
-            cursor[b] = offset;
-            if (c > 0) {
-                nonEmptyBuckets++;
+            if (b == BUCKET_UNASSIGNED) {
+                int c = subCounts[SUB_BUCKET_UNASSIGNED];
+                cursor[SUB_BUCKET_UNASSIGNED] = offset;
+                physCount[p] = c;
+                if (c > 0) nonEmptySubs++;
+                offset += c;
+                continue;
             }
-            offset += c;
+            int bStart = offset;
+            int sb = b << 4;
+            for (int s = 0; s < SLABS_PER_BUCKET; s++) {
+                int sub = sb | s;
+                if (slabs != null) slabs[sub] = (char) offset;
+                cursor[sub] = offset;
+                int c = subCounts[sub];
+                if (c > 0) nonEmptySubs++;
+                offset += c;
+            }
+            physCount[p] = offset - bStart;
         }
-        if (nonEmptyBuckets > 1) {
+        if (nonEmptySubs > 1) {
             scatterFaces(ctx, base, faceCount);
         }
         float[] ext = ctx.planeExt;
         return new BucketData(
-            physStart, physCount,
+            physStart, physCount, slabs,
             counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6],
             ext[0], ext[1], ext[2], ext[3], ext[4], ext[5]
         );
@@ -2930,16 +3041,18 @@ public final class RenderpearlTerrainAccel {
     private static final class BucketData {
         final int[] physStart;
         final int[] physCount;
+        final char[] slabStarts;
         final int c0, c1, c2, c3, c4, c5, c6;
         final float maxNegX, minPosX, maxNegY, minPosY, maxNegZ, minPosZ;
 
         BucketData(
-            int[] physStart, int[] physCount,
+            int[] physStart, int[] physCount, char[] slabStarts,
             int c0, int c1, int c2, int c3, int c4, int c5, int c6,
             float maxNegX, float minPosX, float maxNegY, float minPosY, float maxNegZ, float minPosZ
         ) {
             this.physStart = physStart;
             this.physCount = physCount;
+            this.slabStarts = slabStarts;
             this.c0 = c0;
             this.c1 = c1;
             this.c2 = c2;
@@ -3097,7 +3210,8 @@ public final class RenderpearlTerrainAccel {
 
         byte[] fBucket = new byte[1024];
         final int[] counts = new int[BUCKET_COUNT];
-        final int[] cursor = new int[BUCKET_COUNT];
+        final int[] subCounts = new int[SUB_BUCKET_COUNT];
+        final int[] cursor = new int[SUB_BUCKET_COUNT];
         final float[] planeExt = new float[6];
         ByteBuffer scratchBuf;
 
@@ -3465,6 +3579,8 @@ public final class RenderpearlTerrainAccel {
         final TerrainSwOccluder swOcc = new TerrainSwOccluder();
         int[] emptyOccXyz = new int[64 * 3];
         int emptyOccCount;
+        long[] extendedBelowKeys = new long[64];
+        int extendedBelowCount;
 
         // Current-frame scratch parameters and per-rebuild accumulators (zero allocation).
         SectionRenderDispatcher curDispatcher;
@@ -3582,6 +3698,7 @@ public final class RenderpearlTerrainAccel {
             clearFading();
             infoCount = 0;
             emptyOccCount = 0;
+            extendedBelowCount = 0;
             animScratch.clear();
             curValidMin[0] = Double.NEGATIVE_INFINITY;
             curValidMin[1] = Double.NEGATIVE_INFINITY;
@@ -3618,6 +3735,16 @@ public final class RenderpearlTerrainAccel {
             curQuadsUnbucketed = 0L;
             curFogRdEndSq = Float.isInfinite(curFogRdEnd) ? Float.POSITIVE_INFINITY : curFogRdEnd * curFogRdEnd;
             curFogEnvEndSq = Float.isInfinite(curFogEnvEnd) ? Float.POSITIVE_INFINITY : curFogEnvEnd * curFogEnvEnd;
+        }
+
+        void pushExtendedBelow(long sectionKey) {
+            int n = extendedBelowCount;
+            if (n == extendedBelowKeys.length) {
+                extendedBelowKeys = Arrays.copyOf(extendedBelowKeys, n << 1);
+            }
+            extendedBelowKeys[n] = sectionKey;
+            extendedBelowCount = n + 1;
+            curUsedBelowExtend = true;
         }
 
         void pushEmptyOccluder(int ox, int oy, int oz) {
@@ -3864,6 +3991,7 @@ public final class RenderpearlTerrainAccel {
             curDispatcher = null;
             curUboMat = null;
             cachedUsedBelowExtend = false;
+            extendedBelowCount = 0;
             cachedHadFadingOccluder = false;
             cachedDrawMap = null;
             cachedSectionInfoSlice = null;

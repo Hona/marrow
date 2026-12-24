@@ -387,11 +387,10 @@ public final class RenderpearlFrameAccel {
     }
 
     private static boolean hasActivePostEffects(GameRenderer gr) {
-        if (gr == null || GameRenderer.END_OF_FRAME_POST_EFFECT != null) {
-            return true;
-        }
-        return !gr.getAppliedPostEffects().isEmpty()
-            || !gr.getRequestedPostEffects().isEmpty()
+        // Note: GameRenderer.END_OF_FRAME_POST_EFFECT is always added to requestedPostEffects;
+        // preparePostEffects filters valid chains into appliedPostEffects before renderLevel.
+        return gr == null
+            || !gr.getAppliedPostEffects().isEmpty()
             || gr.spectatedEntityPostEffect() != null;
     }
 

@@ -34,7 +34,7 @@ final class TerrainSwOccluder {
     private static final float Z_ABS_EPS = 2.0e-7f;
     private static final float MIN_TEST_DIST_SQ = 16.0f * 16.0f;
     private static final double MIN_PLANE_EYE_DIST = 0.02;
-    private static final int MAX_OCC_BOXES = 160;
+    private static final int MAX_OCC_BOXES = 256;
     private static final int SEEN_MASK = 255;
 
     static final long ALL_OPAQUE_PACKED = 0xF0F0F0F0F0F0F0F0L;
@@ -68,6 +68,8 @@ final class TerrainSwOccluder {
     private int minGz, maxGz;
     private int minWorldY, maxWorldY;
     private int boxCount;
+    private int planeCount;
+    private float lastBoxMaxNz;
     private boolean active;
     private boolean hasZ;
 
@@ -212,26 +214,67 @@ final class TerrainSwOccluder {
         return y1 > ct;
     }
 
-    /** Merges the populated grid into overlapping 3D terrace boxes and rasterizes them. */
+    /**
+     * Merges the populated grid into overlapping 3D terrace boxes and rasterizes them,
+     * scanning surface levels near {@code camY} first so the box budget is never spent
+     * on deep underground slices before the terrain horizon is filled.
+     */
     int buildAndRasterize() {
         if (!active || maxGz < minGz || maxWorldY <= minWorldY) {
             return 0;
         }
         Arrays.fill(prevMask, minGz, maxGz + 1, 0L);
         Arrays.fill(seenBoxes, 0L);
-        int span = maxWorldY - minWorldY;
-        int step = span <= 24 ? 2 : (span <= 48 ? 3 : Math.max(4, (span + 15) >>> 4));
-        int level = minWorldY + 1;
+        int lo = minWorldY + 1;
+        int hi = maxWorldY;
+        int cy = (int) Math.floor(camY);
+        int nearLo = Math.max(lo, cy - 8);
+        int nearHi = Math.min(hi, cy + 12);
+        // 1. Fine 2-block terraces across the near-camera surface band (base upward).
+        if (nearLo <= nearHi) {
+            scanLevelRange(nearLo, nearHi, 2);
+        }
+        // 2. Higher hills/cliffs above the near band (4-block terraces).
+        if (nearHi < hi) {
+            scanLevelRange(Math.max(lo, nearHi + 4), hi, 4);
+        }
+        // 3. Lower valleys/underground below the near band (6-block terraces, top-down).
+        if (nearLo > lo) {
+            scanLevelRangeDown(Math.min(hi, nearLo - 4), lo, 6);
+        }
+        return boxCount;
+    }
+
+    private void scanLevelRange(int start, int end, int step) {
+        if (start > end) {
+            start = end;
+        }
+        int level = start;
         while (boxCount < MAX_OCC_BOXES) {
             if (buildLevelMask(level)) {
                 extractLevelBoxes();
             }
-            if (level >= maxWorldY) {
+            if (level >= end) {
                 break;
             }
-            level = Math.min(maxWorldY, level + step);
+            level = Math.min(end, level + step);
         }
-        return boxCount;
+    }
+
+    private void scanLevelRangeDown(int start, int end, int step) {
+        if (start < end) {
+            start = end;
+        }
+        int level = start;
+        while (boxCount < MAX_OCC_BOXES) {
+            if (buildLevelMask(level)) {
+                extractLevelBoxes();
+            }
+            if (level <= end) {
+                break;
+            }
+            level = Math.max(end, level - step);
+        }
     }
 
     private boolean buildLevelMask(int level) {
@@ -263,29 +306,45 @@ final class TerrainSwOccluder {
     }
 
     private void extractLevelBoxes() {
-        for (int gz = minGz; gz <= maxGz && boxCount < MAX_OCC_BOXES; gz++) {
-            while (remMask[gz] != 0L && boxCount < MAX_OCC_BOXES) {
-                int x0 = Long.numberOfTrailingZeros(remMask[gz]);
-                long om = origMask[gz];
-                int rLen = Long.numberOfTrailingZeros(~(om >>> x0));
-                int xr = Math.min(GRID, x0 + rLen);
-                int lLen = x0 == 0 ? 0 : Math.min(x0, Long.numberOfLeadingZeros((~om) << (GRID - x0)));
-                int xl = x0 - lLen;
-                int width = xr - xl;
-                long runBits = width == GRID ? -1L : (((1L << width) - 1L) << xl);
-                int z0 = gz;
-                while (z0 > minGz && (origMask[z0 - 1] & runBits) == runBits) {
-                    z0--;
-                }
-                int z1 = gz;
-                while (z1 < maxGz && (origMask[z1 + 1] & runBits) == runBits) {
-                    z1++;
-                }
-                for (int z = z0; z <= z1; z++) {
-                    remMask[z] &= ~runBits;
-                }
-                emitGridBox(xl, xr, z0, z1);
+        // Visit rows nearest the camera first so close occluders populate zbuf before distant ones.
+        int mid = Math.max(minGz, Math.min(maxGz, GRID_HALF));
+        int maxDelta = Math.max(mid - minGz, maxGz - mid);
+        for (int d = 0; d <= maxDelta && boxCount < MAX_OCC_BOXES; d++) {
+            int g1 = mid + d;
+            if (g1 <= maxGz) {
+                extractRowBoxes(g1);
             }
+            if (d > 0 && boxCount < MAX_OCC_BOXES) {
+                int g0 = mid - d;
+                if (g0 >= minGz) {
+                    extractRowBoxes(g0);
+                }
+            }
+        }
+    }
+
+    private void extractRowBoxes(int gz) {
+        while (remMask[gz] != 0L && boxCount < MAX_OCC_BOXES) {
+            int x0 = Long.numberOfTrailingZeros(remMask[gz]);
+            long om = origMask[gz];
+            int rLen = Long.numberOfTrailingZeros(~(om >>> x0));
+            int xr = Math.min(GRID, x0 + rLen);
+            int lLen = x0 == 0 ? 0 : Math.min(x0, Long.numberOfLeadingZeros((~om) << (GRID - x0)));
+            int xl = x0 - lLen;
+            int width = xr - xl;
+            long runBits = width == GRID ? -1L : (((1L << width) - 1L) << xl);
+            int z0 = gz;
+            while (z0 > minGz && (origMask[z0 - 1] & runBits) == runBits) {
+                z0--;
+            }
+            int z1 = gz;
+            while (z1 < maxGz && (origMask[z1 + 1] & runBits) == runBits) {
+                z1++;
+            }
+            for (int z = z0; z <= z1; z++) {
+                remMask[z] &= ~runBits;
+            }
+            emitGridBox(xl, xr, z0, z1);
         }
     }
 
@@ -343,8 +402,9 @@ final class TerrainSwOccluder {
         if (hullN < 3) {
             return;
         }
-        fillHull(hullN, anyClipped);
-        boxCount++;
+        if (fillHull(hullN, anyClipped)) {
+            boxCount++;
+        }
     }
 
     private boolean buildEntryPlanes(float x0, float y0, float z0, float x1, float y1, float z1) {
@@ -367,6 +427,7 @@ final class TerrainSwOccluder {
         if (n == 0) {
             return false; // Camera origin lies inside the box.
         }
+        planeCount = n;
         for (int i = n; i < 3; i++) {
             pA[i] = 0.0f;
             pB[i] = 0.0f;
@@ -396,16 +457,18 @@ final class TerrainSwOccluder {
         if (!Double.isFinite(a) || !Double.isFinite(b) || !Double.isFinite(cMin)) {
             return false;
         }
-        pA[slot] = a;
-        pB[slot] = b;
-        pCMin[slot] = cMin;
-        pSpan[slot] = span;
+        double scale = 1.0 - Z_REL_EPS;
+        pA[slot] = a * scale;
+        pB[slot] = b * scale;
+        pCMin[slot] = cMin * scale - Z_ABS_EPS;
+        pSpan[slot] = span * scale;
         return true;
     }
 
     private int projectBoxCorners(float x0, float y0, float z0, float x1, float y1, float z1) {
         int inCount = 0;
         int nearFlag = 0;
+        float maxNz = Float.NEGATIVE_INFINITY;
         for (int i = 0; i < 8; i++) {
             float x = (i & 1) == 0 ? x0 : x1;
             float y = (i & 2) == 0 ? y0 : y1;
@@ -419,11 +482,14 @@ final class TerrainSwOccluder {
             cw[i] = ww;
             if (ww >= NEAR_W) {
                 inCount++;
-                if (wz > ww * MAX_CLIPPED_Z) {
+                float nz = wz / ww;
+                if (nz > maxNz) maxNz = nz;
+                if (nz > MAX_CLIPPED_Z) {
                     nearFlag = 16;
                 }
             }
         }
+        lastBoxMaxNz = maxNz;
         return inCount | nearFlag;
     }
 
@@ -456,6 +522,10 @@ final class TerrainSwOccluder {
         }
         if (maxU <= 0.0 || minU >= W || maxV <= 0.0 || minV >= H
             || (maxU - minU) < 2.0 || (maxV - minV) < 2.0) {
+            return 0;
+        }
+        // Skip occluder boxes already completely behind closer occluders in zbuf.
+        if (!needClip && hasZ && isRectOccluded((float) minU, (float) maxU, (float) minV, (float) maxV, lastBoxMaxNz)) {
             return 0;
         }
         return n;
@@ -525,7 +595,7 @@ final class TerrainSwOccluder {
         return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox);
     }
 
-    private void fillHull(int hn, boolean anyClipped) {
+    private boolean fillHull(int hn, boolean anyClipped) {
         double minV = hy[0], maxV = hy[0];
         for (int i = 1; i < hn; i++) {
             double v = hy[i];
@@ -535,12 +605,13 @@ final class TerrainSwOccluder {
         int iy0 = Math.max(0, (int) Math.ceil(minV + EDGE_EPS));
         int iy1 = Math.min(H - 1, (int) Math.floor(maxV - EDGE_EPS) - 1);
         if (iy0 > iy1) {
-            return;
+            return false;
         }
         if (!hasZ) {
             Arrays.fill(zbuf, 0.0f);
             hasZ = true;
         }
+        boolean wrote = false;
         intersectScanline(hn, iy0);
         double l0 = scanOut[0], r0 = scanOut[1];
         for (int iy = iy0; iy <= iy1; iy++) {
@@ -552,12 +623,13 @@ final class TerrainSwOccluder {
                 int sx = Math.max(0, (int) Math.ceil(lo + EDGE_EPS));
                 int ex = Math.min(W - 1, (int) Math.floor(hi - EDGE_EPS) - 1);
                 if (sx <= ex) {
-                    fillSpan(iy, sx, ex, anyClipped);
+                    wrote |= fillSpan(iy, sx, ex, anyClipped);
                 }
             }
             l0 = l1;
             r0 = r1;
         }
+        return wrote;
     }
 
     private void intersectScanline(int hn, double y) {
@@ -581,36 +653,60 @@ final class TerrainSwOccluder {
         scanOut[1] = hi;
     }
 
-    private void fillSpan(int iy, int sx, int ex, boolean anyClipped) {
+    private boolean fillSpan(int iy, int sx, int ex, boolean anyClipped) {
+        if (!anyClipped && planeCount == 1) {
+            return fillSpanOne(iy, sx, ex);
+        }
         double a0 = pA[0], a1 = pA[1], a2 = pA[2];
         double z0 = pCMin[0] + pB[0] * iy + a0 * sx;
         double z1 = pCMin[1] + pB[1] * iy + a1 * sx;
         double z2 = pCMin[2] + pB[2] * iy + a2 * sx;
-        double scale = 1.0 - Z_REL_EPS;
         int row = iy << W_SHIFT;
+        boolean wrote = false;
         if (!anyClipped) {
             for (int ix = sx; ix <= ex; ix++) {
-                float z = (float) (Math.min(z0, Math.min(z1, z2)) * scale - Z_ABS_EPS);
+                float z = (float) Math.min(z0, Math.min(z1, z2));
                 int idx = row + ix;
                 if (z > zbuf[idx]) {
                     zbuf[idx] = z;
+                    wrote = true;
                 }
                 z0 += a0; z1 += a1; z2 += a2;
             }
-            return;
+            return wrote;
         }
         double s0 = pSpan[0], s1 = pSpan[1], s2 = pSpan[2];
+        double maxClip = MAX_CLIPPED_Z * (1.0 - Z_REL_EPS) - Z_ABS_EPS;
         for (int ix = sx; ix <= ex; ix++) {
             double zMax = Math.min(z0 + s0, Math.min(z1 + s1, z2 + s2));
-            if (zMax <= MAX_CLIPPED_Z) {
-                float z = (float) (Math.min(z0, Math.min(z1, z2)) * scale - Z_ABS_EPS);
+            if (zMax <= maxClip) {
+                float z = (float) Math.min(z0, Math.min(z1, z2));
                 int idx = row + ix;
                 if (z > zbuf[idx]) {
                     zbuf[idx] = z;
+                    wrote = true;
                 }
             }
             z0 += a0; z1 += a1; z2 += a2;
         }
+        return wrote;
+    }
+
+    private boolean fillSpanOne(int iy, int sx, int ex) {
+        double a0 = pA[0];
+        double z0 = pCMin[0] + pB[0] * iy + a0 * sx;
+        int row = iy << W_SHIFT;
+        boolean wrote = false;
+        for (int ix = sx; ix <= ex; ix++) {
+            float z = (float) z0;
+            int idx = row + ix;
+            if (z > zbuf[idx]) {
+                zbuf[idx] = z;
+                wrote = true;
+            }
+            z0 += a0;
+        }
+        return wrote;
     }
 
     /** Returns {@code true} when at least one occluder wrote into the depth buffer. */
