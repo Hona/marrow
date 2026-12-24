@@ -1448,13 +1448,31 @@ test "host_dispatched_and_unwired_hooks_masks" {
     assert (m17 & HOOK_COMMAND_EXEC) == HOOK_COMMAND_EXEC
     assert unwired_host_hooks(HOOK_CHUNK_GEN | HOOK_ENTITY_TICK, wire.MC_1_7_10) == (HOOK_CHUNK_GEN | HOOK_ENTITY_TICK)
 
-    // Unassigned high bits are masked off, and unknown/future MC codes yield zero unwired hooks.
+    // 26.4.1 (MC_LATEST) is driven directly by wire's HostStatus.Wired schema table.
+    assert has_host_hook_table(wire.MC_LATEST)
+    assert has_host_hook_table(wire.MC_26_4_1)
+    assert has_host_hook_table(wire.MC_26_1_2)
+    assert has_host_hook_table(wire.MC_1_21_1)
+    assert has_host_hook_table(wire.MC_1_7_10)
+    assert wire.HOST_STATUS_MC_VERSION == wire.MC_LATEST
+    let m264: u64 = host_dispatched_hooks_mask(wire.MC_26_4_1)
+    assert m264 == (wire.canonical_hook_wired_mask() & HOOK_VALID_MASK)
+    assert m264 != HOOK_VALID_MASK
+    assert (m264 & HOOK_INIT) == HOOK_INIT
+    assert (m264 & HOOK_CONFIG_RELOAD) == HOOK_CONFIG_RELOAD
+    assert (m264 & HOOK_CHUNK_GEN) == 0u64
+    assert (m264 & HOOK_ENTITY_TICK) == 0u64
+    assert format_hooks(unwired_host_hooks(HOOK_INIT | HOOK_CHUNK_GEN | HOOK_ENTITY_TICK, wire.MC_26_4_1)) == "[.ChunkGen, .EntityTick]"
+
+    // Unassigned high bits are masked off, and unknown/future MC codes fail closed.
     let high_bits: u64 = (1u64 << 45u64) | (1u64 << 63u64)
     assert unwired_host_hooks(high_bits | HOOK_INIT, wire.MC_1_21_1) == 0u64
     assert unwired_host_hooks(high_bits | HOOK_CHUNK_GEN, wire.MC_1_21_1) == HOOK_CHUNK_GEN
-    assert host_dispatched_hooks_mask(260401u32) == HOOK_VALID_MASK
-    assert unwired_host_hooks(HOOK_VALID_MASK, 260401u32) == 0u64
-    assert unwired_host_hooks(HOOK_VALID_MASK, 0u32) == 0u64
+    assert !has_host_hook_table(260500u32)
+    assert !has_host_hook_table(0u32)
+    assert host_dispatched_hooks_mask(260500u32) == 0u64
+    assert unwired_host_hooks(HOOK_VALID_MASK, 260500u32) == HOOK_VALID_MASK
+    assert unwired_host_hooks(HOOK_VALID_MASK, 0u32) == HOOK_VALID_MASK
     assert format_hooks(unwired_host_hooks(HOOK_INIT | HOOK_CHUNK_GEN | HOOK_ENTITY_TICK, wire.MC_1_21_1)) == "[.ChunkGen, .EntityTick]"
 }
 

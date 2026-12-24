@@ -1269,9 +1269,13 @@ priv fn check_collect_unwired_hook_warnings(mod_dir: str, mut warnings: Vec<str>
         let mc_ver: str = targets[ti].clone()
         match fuse_mc_code(mc_ver) {
             .Some(mc_code) => {
-                match format_unwired_hook_warning(m.id, m.hooks_mask, mc_code, mc_ver) {
-                    .Some(msg) => warnings.push(move msg),
-                    .None => (),
+                if !manifest.has_host_hook_table(mc_code) {
+                    warnings.push("no host hook-status table entry for Minecraft ${mc_ver} (code ${mc_code})")
+                } else {
+                    match format_unwired_hook_warning(m.id, m.hooks_mask, mc_code, mc_ver) {
+                        .Some(msg) => warnings.push(move msg),
+                        .None => (),
+                    }
                 }
             },
             .None => (),
@@ -2277,18 +2281,20 @@ test "cli_check_warns_on_unwired_host_hooks_non_fatal" {
         assert fs_mkdir_all(mod_dir)
         assert fs_write_text(
             pjoin(mod_dir, "marrow.blood"),
-            "Mod {\n    id: \"oregen\"\n    name: \"OreGen\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\", \"26.1.2\"]\n    caps: [.Gen]\n    hooks: [.Init, .ChunkGen]\n    deps: []\n}\n",
+            "Mod {\n    id: \"oregen\"\n    name: \"OreGen\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\", \"26.1.2\", \"26.4.1\"]\n    caps: [.Gen]\n    hooks: [.Init, .ChunkGen]\n    deps: []\n}\n",
         )
         let ws: Vec<str> = Vec.new<str>()
         check_collect_unwired_hook_warnings(mod_dir, mut ws)
-        assert ws.len() == 2u64
-        assert ws[0u64].contains("26.1.2 host") && ws[0u64].contains("[.ChunkGen]")
-        assert ws[1u64].contains("1.21.1 host") && ws[1u64].contains("[.ChunkGen]")
+        assert ws.len() == 3u64
+        assert ws[0u64] == "mod 'oregen' declares hook(s) [.ChunkGen] not dispatched by the 26.4.1 host (runs in SimHost only)"
+        assert ws[1u64].contains("26.1.2 host") && ws[1u64].contains("[.ChunkGen]")
+        assert ws[2u64].contains("1.21.1 host") && ws[2u64].contains("[.ChunkGen]")
 
         let js: str = format_check_json_with_warnings(1u64, 0u64, false, Vec.new<WiringViolation>(), ws)
         assert is_valid_json_text(js)
         assert js.contains("\"ok\":true")
         assert js.contains("\"warnings\":[")
+        assert js.contains("not dispatched by the 26.4.1 host (runs in SimHost only)")
         assert js.contains("not dispatched by the 1.21.1 host")
     }
 }

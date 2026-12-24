@@ -69,6 +69,9 @@ pub const MC_26_1_2: u32 = 260102u32
 /// Minecraft `26.4.1` version identifier stored at `HF_MC_VERSION_ID`.
 pub const MC_26_4_1: u32 = 260401u32
 
+/// Latest supported stable Minecraft version identifier (`VLatest`).
+pub const MC_LATEST: u32 = MC_26_4_1
+
 /// Number of key bits stored in `HostFrame.key_bitmap` (`8 x u64`).
 pub const KEY_COUNT: u32 = 512u32
 

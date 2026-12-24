@@ -733,6 +733,7 @@ test "rejects overlapping, misaligned, duplicate, and drifted mutated schemas" {
         fn_name: "on_dup_bit",
         domain: .Shared,
         required_caps: ABI_CAP_NONE,
+        host_status: .SimOnly,
         doc: "Duplicates bit 0.",
     })
     assert as_t_err_msg(validate_abi_schema(s9a)).contains("duplicate hook bit")
@@ -745,6 +746,7 @@ test "rejects overlapping, misaligned, duplicate, and drifted mutated schemas" {
         fn_name: "on_init_2",
         domain: .Shared,
         required_caps: ABI_CAP_NONE,
+        host_status: .SimOnly,
         doc: "Duplicates name.",
     })
     assert as_t_err_msg(validate_abi_schema(s9b)).contains("duplicate hook name")
@@ -757,6 +759,7 @@ test "rejects overlapping, misaligned, duplicate, and drifted mutated schemas" {
         fn_name: "on_new_45",
         domain: .Client,
         required_caps: ABI_CAP_RENDER,
+        host_status: .SimOnly,
         doc: "Duplicates legacy alias.",
     })
     assert as_t_err_msg(validate_abi_schema(s9c)).contains("duplicate hook legacy_alias")
@@ -769,6 +772,7 @@ test "rejects overlapping, misaligned, duplicate, and drifted mutated schemas" {
         fn_name: "on_too_high",
         domain: .Shared,
         required_caps: ABI_CAP_NONE,
+        host_status: .SimOnly,
         doc: "Bit 64 out of range.",
     })
     assert as_t_err_msg(validate_abi_schema(s9d)).contains("hook bit out of range")
@@ -785,6 +789,7 @@ test "rejects overlapping, misaligned, duplicate, and drifted mutated schemas" {
         payload_bytes: 0u16,
         domain: .Server,
         required_cap: ABI_CAP_NONE,
+        host_status: .SimOnly,
         doc: "Duplicate opcode.",
     })
     assert as_t_err_msg(validate_abi_schema(s10a)).contains("duplicate command opcode")
@@ -796,6 +801,7 @@ test "rejects overlapping, misaligned, duplicate, and drifted mutated schemas" {
         payload_bytes: 0u16,
         domain: .Server,
         required_cap: ABI_CAP_NONE,
+        host_status: .SimOnly,
         doc: "Zero opcode.",
     })
     assert as_t_err_msg(validate_abi_schema(s10b)).contains("command opcode must be non-zero")
@@ -904,6 +910,7 @@ test "rejects reserved CMD_CHUNK_FORCE layout constant names in extended schemas
             payload_bytes: 16u16,
             domain: .Server,
             required_cap: ABI_CAP_NONE,
+            host_status: .SimOnly,
             doc: "Collides with generated CMD_CHUNK_FORCE layout constant.",
         })
         assert as_t_err_msg(validate_abi_schema(ext_cmd)).contains("reserved generated layout constant name in command: ${name}")
@@ -999,8 +1006,61 @@ test "rejects reserved CMD_CHUNK_FORCE layout constant names in extended schemas
         payload_bytes: 0u16,
         domain: .Server,
         required_cap: ABI_CAP_NONE,
+        host_status: .SimOnly,
         doc: "Non-reserved extended command.",
     })
     let ext_hash: u64 = as_t_expect_ok(validate_abi_schema(ext_ok))
     assert ext_hash != ABI_SCHEMA_HASH
+}
+
+test "HostStatus metadata tracks MC_LATEST and is excluded from ABI_SCHEMA_HASH" {
+    assert MC_LATEST == MC_26_4_1
+    assert HOST_STATUS_MC_VERSION == MC_LATEST
+    assert host_status_code(.SimOnly) == 0u8
+    assert host_status_code(.Wired) == 1u8
+    assert host_status_name(.Wired) == "Wired"
+    assert host_status_name(.SimOnly) == "SimOnly"
+
+    let s: AbiSchema = canonical_abi_schema()
+    assert compute_abi_schema_hash(s) == 0xDDF946659267068Cu64
+
+    let wired_mask: u64 = schema_hook_wired_mask(s)
+    assert wired_mask == canonical_hook_wired_mask()
+    assert (wired_mask & HOOK_INIT) != 0u64
+    assert (wired_mask & HOOK_CONFIG_RELOAD) != 0u64
+    assert (wired_mask & HOOK_RESIZE) != 0u64
+    assert (wired_mask & HOOK_CHUNK_GEN) == 0u64
+    assert (wired_mask & HOOK_ENTITY_TICK) == 0u64
+    assert (wired_mask & HOOK_ITEM_ACTION) == 0u64
+
+    assert schema_cmd_is_wired(s, CMD_SET_BLOCK)
+    assert schema_cmd_is_wired(s, CMD_OPEN_SCREEN)
+    assert schema_cmd_is_wired(s, CMD_COMPONENT_INTERN)
+    assert schema_cmd_is_wired(s, CMD_PORT_MIRROR_SYNC)
+    assert schema_cmd_is_wired(s, CMD_WRAP)
+    assert schema_cmd_is_wired(s, CMD_CHUNK_FORCE)
+    assert schema_cmd_is_wired(s, CMD_MRHI_SUBMIT)
+    assert schema_cmd_is_wired(s, CMD_MRHI_RESOURCE)
+    assert schema_cmd_is_wired(s, CMD_INPUT_WRITE)
+    assert !schema_cmd_is_wired(s, CMD_SYNTH_MOUSE)
+    assert !schema_cmd_is_wired(s, CMD_CURSOR)
+    assert !schema_cmd_is_wired(s, 0u16)
+    assert !schema_cmd_is_wired(s, 999u16)
+
+    // Flipping host_status on a hook and a command must not alter ABI_SCHEMA_HASH.
+    let flipped: AbiSchema = canonical_abi_schema()
+    flipped.hooks[0u64].host_status = .SimOnly
+    flipped.hooks[10u64].host_status = .Wired
+    flipped.cmds[0u64].host_status = .SimOnly
+    assert compute_abi_schema_hash(flipped) == 0xDDF946659267068Cu64
+    assert as_t_expect_ok(check_abi_schema_hash(flipped)) == 0xDDF946659267068Cu64
+
+    let java_src: str = emit_java_host_abi(s)
+    assert java_src.contains("public static final int MC_LATEST = 260401;")
+    assert java_src.contains("public static final int HOST_STATUS_MC_VERSION = 260401;")
+    assert java_src.contains("public static final long HOOK_WIRED_MASK = ")
+    assert java_src.contains("public static final long CMD_WIRED_MASK = ")
+    assert java_src.contains("public static boolean isHookWired(int bit)")
+    assert java_src.contains("public static boolean isCmdWired(int opcode)")
+    assert java_src.contains("public static boolean hasHostHookTable(int mcCode)")
 }

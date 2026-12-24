@@ -188,6 +188,60 @@ priv fn as_cg_push_quoted(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
 }
 
+priv fn as_cg_cmd_wired_mask(schema: AbiSchema) -> u64 {
+    let mask: u64 = schema_cmd_wired_mask(schema)
+    if !as_cg_has_cmd(schema, "CMD_SYNTH_MOUSE", CMD_SYNTH_MOUSE) && additive_cmd_host_status(CMD_SYNTH_MOUSE) == .Some(.Wired) {
+        mask = mask | (1u64 << CMD_SYNTH_MOUSE.to_u64())
+    }
+    if !as_cg_has_cmd(schema, "CMD_CHUNK_FORCE", CMD_CHUNK_FORCE) && additive_cmd_host_status(CMD_CHUNK_FORCE) == .Some(.Wired) {
+        mask = mask | (1u64 << CMD_CHUNK_FORCE.to_u64())
+    }
+    if !as_cg_has_cmd(schema, "CMD_MRHI_SUBMIT", CMD_MRHI_SUBMIT) && additive_cmd_host_status(CMD_MRHI_SUBMIT) == .Some(.Wired) {
+        mask = mask | (1u64 << CMD_MRHI_SUBMIT.to_u64())
+    }
+    if !as_cg_has_cmd(schema, "CMD_MRHI_RESOURCE", CMD_MRHI_RESOURCE) && additive_cmd_host_status(CMD_MRHI_RESOURCE) == .Some(.Wired) {
+        mask = mask | (1u64 << CMD_MRHI_RESOURCE.to_u64())
+    }
+    if !as_cg_has_cmd(schema, "CMD_INPUT_WRITE", CMD_INPUT_WRITE) && additive_cmd_host_status(CMD_INPUT_WRITE) == .Some(.Wired) {
+        mask = mask | (1u64 << CMD_INPUT_WRITE.to_u64())
+    }
+    mask
+}
+
+priv fn as_cg_cmd_domain_mask(schema: AbiSchema, domain: AbiDomain) -> u64 {
+    let mask: u64 = schema_cmd_domain_mask(schema, domain)
+    if domain == .Client {
+        if !as_cg_has_cmd(schema, "CMD_SYNTH_MOUSE", CMD_SYNTH_MOUSE) {
+            mask = mask | (1u64 << CMD_SYNTH_MOUSE.to_u64())
+        }
+        if !as_cg_has_cmd(schema, "CMD_MRHI_SUBMIT", CMD_MRHI_SUBMIT) {
+            mask = mask | (1u64 << CMD_MRHI_SUBMIT.to_u64())
+        }
+        if !as_cg_has_cmd(schema, "CMD_MRHI_RESOURCE", CMD_MRHI_RESOURCE) {
+            mask = mask | (1u64 << CMD_MRHI_RESOURCE.to_u64())
+        }
+        if !as_cg_has_cmd(schema, "CMD_INPUT_WRITE", CMD_INPUT_WRITE) {
+            mask = mask | (1u64 << CMD_INPUT_WRITE.to_u64())
+        }
+    } else if domain == .Server {
+        if !as_cg_has_cmd(schema, "CMD_CHUNK_FORCE", CMD_CHUNK_FORCE) {
+            mask = mask | (1u64 << CMD_CHUNK_FORCE.to_u64())
+        }
+    }
+    mask
+}
+
+priv fn as_cg_cmd_wrap_wired(schema: AbiSchema) -> bool {
+    let i: u64 = 0u64
+    while i < schema.cmds.len() {
+        if schema.cmds[i].opcode == 0xFFFFu16 {
+            return schema.cmds[i].host_status == .Wired
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn as_cg_hook_valid_mask(schema: AbiSchema) -> u64 {
     let mask: u64 = 0u64
     let i: u64 = 0u64
@@ -406,6 +460,8 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
     as_cg_blood_const_u32_dec(mut out, "Minecraft 1.21.1 version identifier.", "MC_1_21_1", MC_1_21_1)
     as_cg_blood_const_u32_dec(mut out, "Minecraft 26.1.2 version identifier.", "MC_26_1_2", MC_26_1_2)
     as_cg_blood_const_u32_dec(mut out, "Minecraft 26.4.1 version identifier.", "MC_26_4_1", MC_26_4_1)
+    as_cg_blood_const_u32_dec(mut out, "Latest supported stable Minecraft version identifier (VLatest).", "MC_LATEST", MC_LATEST)
+    as_cg_blood_const_u32_dec(mut out, "Minecraft version identifier described by HOOK_WIRED_MASK and CMD_WIRED_MASK.", "HOST_STATUS_MC_VERSION", HOST_STATUS_MC_VERSION)
     as_cg_blood_const_u32_dec(mut out, "Number of key bits in HostFrame.key_bitmap.", "KEY_COUNT", KEY_COUNT)
     as_cg_blood_const_u64_dec(mut out, "Maximum UTF-8 byte length of the HostFrame scratch status buffer.", "STATUS_MAX_BYTES", STATUS_MAX_BYTES)
     as_cg_blood_const_u64_dec(mut out, "Byte size of HostFrame.key_bitmap.", "HF_KEY_BITMAP_BYTES", HF_KEY_BITMAP_BYTES)
@@ -626,6 +682,8 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
     as_cg_blood_const_u64_hex(mut out, "Bitmask of hooks dispatched on the Shared domain.", "HOOK_DOMAIN_SHARED_MASK", schema_hook_domain_mask(schema, .Shared), 16u64)
     as_cg_blood_const_u64_hex(mut out, "Bitmask of hooks dispatched on the Client domain.", "HOOK_DOMAIN_CLIENT_MASK", schema_hook_domain_mask(schema, .Client), 16u64)
     as_cg_blood_const_u64_hex(mut out, "Bitmask of hooks dispatched on the Server domain.", "HOOK_DOMAIN_SERVER_MASK", schema_hook_domain_mask(schema, .Server), 16u64)
+    as_cg_blood_const_u64_hex(mut out, "Bitmask of hooks marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH).", "HOOK_WIRED_MASK", schema_hook_wired_mask(schema), 16u64)
+    as_cg_blood_const_u64_hex(mut out, "Bitmask of command opcodes (< 64) marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH).", "CMD_WIRED_MASK", as_cg_cmd_wired_mask(schema), 16u64)
     i = 0u64
     while i < schema.hooks.len() {
         out.push_str("/// [")
@@ -968,6 +1026,10 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     as_cg_java_int_dec(mut out, "Minecraft 1.21.1 version identifier.", "MC_1_21_1", MC_1_21_1.to_u64())
     as_cg_java_int_dec(mut out, "Minecraft 26.1.2 version identifier.", "MC_26_1_2", MC_26_1_2.to_u64())
     as_cg_java_int_dec(mut out, "Minecraft 26.4.1 version identifier.", "MC_26_4_1", MC_26_4_1.to_u64())
+    as_cg_java_int_dec(mut out, "Latest supported stable Minecraft version identifier (VLatest).", "MC_LATEST", MC_LATEST.to_u64())
+    as_cg_java_int_dec(mut out, "Minecraft version identifier described by HOOK_WIRED_MASK and CMD_WIRED_MASK.", "HOST_STATUS_MC_VERSION", HOST_STATUS_MC_VERSION.to_u64())
+    as_cg_java_int_dec(mut out, "HostStatus discriminant: runs in SimHost only on HOST_STATUS_MC_VERSION.", "HOST_STATUS_SIM_ONLY", host_status_code(.SimOnly).to_u64())
+    as_cg_java_int_dec(mut out, "HostStatus discriminant: wired in the live HOST_STATUS_MC_VERSION host.", "HOST_STATUS_WIRED", host_status_code(.Wired).to_u64())
     as_cg_java_int_dec(mut out, "Number of key bits in HostFrame.key_bitmap.", "KEY_COUNT", KEY_COUNT.to_u64())
     as_cg_java_long_dec(mut out, "Maximum UTF-8 byte length of the HostFrame scratch status buffer.", "STATUS_MAX_BYTES", STATUS_MAX_BYTES)
     as_cg_java_long_dec(mut out, "Byte size of HostFrame.key_bitmap.", "HF_KEY_BITMAP_BYTES", HF_KEY_BITMAP_BYTES)
@@ -1197,6 +1259,7 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     as_cg_java_long_hex(mut out, "Bitmask of hooks dispatched on the Shared domain.", "HOOK_DOMAIN_SHARED_MASK", schema_hook_domain_mask(schema, .Shared), 16u64)
     as_cg_java_long_hex(mut out, "Bitmask of hooks dispatched on the Client domain.", "HOOK_DOMAIN_CLIENT_MASK", schema_hook_domain_mask(schema, .Client), 16u64)
     as_cg_java_long_hex(mut out, "Bitmask of hooks dispatched on the Server domain.", "HOOK_DOMAIN_SERVER_MASK", schema_hook_domain_mask(schema, .Server), 16u64)
+    as_cg_java_long_hex(mut out, "Bitmask of hooks marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH).", "HOOK_WIRED_MASK", schema_hook_wired_mask(schema), 16u64)
     i = 0u64
     while i < schema.hooks.len() {
         as_cg_push_java_doc(mut out, schema.hooks[i].doc)
@@ -1233,6 +1296,10 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
 
     // Commands
     out.push_str("\n    // CmdHeader.opcode discriminants\n")
+    as_cg_java_long_hex(mut out, "Bitmask of command opcodes (< 64) marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH).", "CMD_WIRED_MASK", as_cg_cmd_wired_mask(schema), 16u64)
+    as_cg_java_long_hex(mut out, "Bitmask of command opcodes (< 64) owned by the Shared domain.", "CMD_DOMAIN_SHARED_MASK", as_cg_cmd_domain_mask(schema, .Shared), 16u64)
+    as_cg_java_long_hex(mut out, "Bitmask of command opcodes (< 64) owned by the Client domain.", "CMD_DOMAIN_CLIENT_MASK", as_cg_cmd_domain_mask(schema, .Client), 16u64)
+    as_cg_java_long_hex(mut out, "Bitmask of command opcodes (< 64) owned by the Server domain.", "CMD_DOMAIN_SERVER_MASK", as_cg_cmd_domain_mask(schema, .Server), 16u64)
     i = 0u64
     while i < schema.cmds.len() {
         if schema.cmds[i].opcode == 0xFFFFu16 {
@@ -1302,6 +1369,21 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     out.push_str("\n    /** Returns true when every bit in required is set in mask. */\n")
     out.push_str("    public static boolean hasHostCap(long mask, long required) {\n")
     out.push_str("        return (mask & required) == required;\n    }\n")
+
+    out.push_str("\n    /** Returns true when mcCode matches the generated live host hook-status table. */\n")
+    out.push_str("    public static boolean hasHostHookTable(int mcCode) {\n")
+    out.push_str("        return mcCode == HOST_STATUS_MC_VERSION;\n    }\n")
+
+    out.push_str("\n    /** Returns true when canonical hook bit (0..63) is wired on HOST_STATUS_MC_VERSION. */\n")
+    out.push_str("    public static boolean isHookWired(int bit) {\n")
+    out.push_str("        return bit >= 0 && bit < 64 && (HOOK_WIRED_MASK & (1L << bit)) != 0L;\n    }\n")
+
+    out.push_str("\n    /** Returns true when command opcode is wired on HOST_STATUS_MC_VERSION. */\n")
+    out.push_str("    public static boolean isCmdWired(int opcode) {\n")
+    out.push_str("        if (opcode == CMD_WRAP) {\n            return ")
+    out.push_str(if as_cg_cmd_wrap_wired(schema) { "true" } else { "false" })
+    out.push_str(";\n        }\n")
+    out.push_str("        return opcode > 0 && opcode < 64 && (CMD_WIRED_MASK & (1L << opcode)) != 0L;\n    }\n")
 
     out.push_str("\n    /** Returns the required CAP_* bitmask for hook bit index. */\n")
     out.push_str("    public static long hookRequiredCaps(int bit) {\n")

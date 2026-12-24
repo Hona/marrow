@@ -193,8 +193,9 @@ priv fn add_datapack_c_tags(mut cb: pack.ClotBuilder) -> u64 {
     n
 }
 
-/// Maps a supported Minecraft version string (`"1.7.10"`, `"1.21.1"`, `"26.1.2"`)
-/// to its packed `wire.MC_*` code.
+/// Maps a supported Minecraft version string (`"26.4.1"`, plus archived
+/// `"1.7.10"`, `"1.21.1"`, `"26.1.2"` for solver/archive tests) to its packed
+/// `wire.MC_*` code.
 pub fn fuse_mc_code(mc_ver: str) -> Option<u32> {
     if mc_ver == "1.7.10" {
         .Some(wire.MC_1_7_10)
@@ -206,6 +207,23 @@ pub fn fuse_mc_code(mc_ver: str) -> Option<u32> {
         .Some(wire.MC_26_4_1)
     } else {
         .None
+    }
+}
+
+priv fn fuse_require_host_hook_table(mc_code: u32, mc_ver: str) -> Result<(), str> {
+    if !manifest.has_host_hook_table(mc_code) {
+        return .Err("no host hook-status table entry for --mc version '${mc_ver}' (code ${mc_code}); update manifest.has_host_hook_table and manifest.host_dispatched_hooks_mask")
+    }
+    .Ok(())
+}
+
+priv fn fuse_resolve_mc_code(mc_ver: str) -> Result<u32, str> {
+    let .Some(mc_code) = fuse_mc_code(mc_ver) else {
+        return .Err("unsupported --mc version '${mc_ver}' (expected 26.4.1)")
+    }
+    match fuse_require_host_hook_table(mc_code, mc_ver) {
+        .Ok { .. } => .Ok(mc_code),
+        .Err { error } => .Err(move error),
     }
 }
 
@@ -1074,9 +1092,9 @@ priv fn fuse_mods_from_dir_with_outputs(
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
     }
-    let mc_code: u32 = match fuse_mc_code(mc_ver) {
-        .Some(c) => c,
-        .None => return empty_fuse_run_err("unsupported --mc version '${mc_ver}' (expected 26.4.1)"),
+    let mc_code: u32 = match fuse_resolve_mc_code(mc_ver) {
+        .Ok { value } => value,
+        .Err { error } => return empty_fuse_run_err(error),
     }
     let t_start: u64 = std.sys.Clock.now()
     let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
@@ -4786,8 +4804,9 @@ priv fn assemble_compiled_clot_with_outputs(
     extra: FuseExtraOptions,
     excluded_keys: Vec<str>,
 ) -> Result<FuseRunResult, str> needs { std.sys.Fs, std.sys.Clock } {
-    let .Some(mc_code) = fuse_mc_code(mc_ver) else {
-        return .Err("unsupported --mc version '${mc_ver}' (expected 26.4.1)")
+    let mc_code: u32 = match fuse_resolve_mc_code(mc_ver) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
     }
     if !fs_is_dir(mods_dir) {
         return .Err("mods directory not found: ${mods_dir}")
@@ -5137,8 +5156,9 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
     db_dir: str,
 ) -> FuseRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let t_fuse0: u64 = std.sys.Clock.now()
-    if fuse_mc_code(mc_ver) is .None {
-        return empty_fuse_run_err("unsupported --mc version '${mc_ver}' (expected 26.4.1)")
+    match fuse_resolve_mc_code(mc_ver) {
+        .Ok { .. } => (),
+        .Err { error } => return empty_fuse_run_err(error),
     }
     if !fs_is_dir(mods_dir) {
         return empty_fuse_run_err("mods directory not found: ${mods_dir}")
@@ -6550,6 +6570,7 @@ test "cli_fuse_bin_tables_dir_and_compiled_sections" {
     assert fuse_mc_code("1.7.10") == .Some(wire.MC_1_7_10)
     assert fuse_mc_code("1.21.1") == .Some(wire.MC_1_21_1)
     assert fuse_mc_code("26.1.2") == .Some(wire.MC_26_1_2)
+    assert fuse_mc_code("26.4.1") == .Some(wire.MC_26_4_1)
     assert fuse_mc_code("1.20.4") is .None
 
     let p0: Vec<u8> = [0x4Du8, 0x56u8, 0x31u8]
@@ -8741,8 +8762,14 @@ test "cli_fuse_warns_on_unwired_host_hooks_non_fatal" {
         assert fs_mkdir_all(mod_dir)
         assert fs_write_text(
             pjoin(mod_dir, "marrow.blood"),
-            "Mod {\n    id: \"oregen\"\n    name: \"OreGen\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]\n    caps: [.Gen, .WorldWrite]\n    hooks: [.Init, .ChunkGen, .ChunkDecorate, .EntityTick]\n    deps: []\n}\n",
+            "Mod {\n    id: \"oregen\"\n    name: \"OreGen\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\", \"26.4.1\"]\n    caps: [.Gen, .WorldWrite]\n    hooks: [.Init, .ChunkGen, .ChunkDecorate, .EntityTick]\n    deps: []\n}\n",
         )
+
+        // 26.4.1 (VLatest) warns from wire's HostStatus.SimOnly table.
+        let r264: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert r264.summary.err.len() == 0u64
+        assert r264.warnings.len() == 1u64
+        assert r264.warnings[0u64] == "mod 'oregen' declares hook(s) [.ChunkGen, .ChunkDecorate, .EntityTick] not dispatched by the 26.4.1 host (runs in SimHost only)"
 
         let r21: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "1.21.1", false, false, fuse_extra_opts_empty())
         assert r21.summary.err.len() == 0u64
@@ -8763,6 +8790,16 @@ test "cli_fuse_warns_on_unwired_host_hooks_non_fatal" {
 
         // Compiled clot assembly surfaces the same warning and exits cleanly.
         let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x00u8, 0x01u8]
+        match assemble_compiled_clot(mod_dir, "26.4.1", false, false, fake_bmod) {
+            .Ok { value } => {
+                assert value.warnings.len() == 1u64
+                assert value.warnings[0u64] == r264.warnings[0u64]
+            },
+            .Err { error } => {
+                let _ = error
+                assert false
+            },
+        }
         match assemble_compiled_clot(mod_dir, "1.21.1", false, false, fake_bmod) {
             .Ok { value } => {
                 assert value.warnings.len() == 1u64
@@ -8773,6 +8810,38 @@ test "cli_fuse_warns_on_unwired_host_hooks_non_fatal" {
                 assert false
             },
         }
+    }
+}
+
+test "cli_fuse_and_mc_driver_versions_have_host_hook_tables" {
+    assert wire.MC_LATEST == wire.MC_26_4_1
+    assert manifest.has_host_hook_table(wire.MC_LATEST)
+    assert manifest.has_host_hook_table(wire.MC_26_4_1)
+
+    let accepted: [str; 4] = ["26.4.1", "26.1.2", "1.21.1", "1.7.10"]
+    for ver in accepted {
+        let .Some(code) = fuse_mc_code(ver) else {
+            assert false
+            return
+        }
+        assert manifest.has_host_hook_table(code)
+        assert fuse_resolve_mc_code(ver) == .Ok(code)
+    }
+
+    let .Some(driver_code) = fuse_mc_code(MC_DRIVER_DEFAULT_VERSION) else {
+        assert false
+        return
+    }
+    assert driver_code == wire.MC_LATEST
+    assert manifest.has_host_hook_table(driver_code)
+
+    // Missing hook-table entries must fail closed with a clear error.
+    match fuse_require_host_hook_table(260500u32, "26.5.0") {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.contains("no host hook-status table entry")
+            assert error.contains("26.5.0")
+        },
     }
 }
 

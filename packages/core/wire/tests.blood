@@ -1220,6 +1220,7 @@ test "checks OUT_SUPPRESS_VANILLA_DROPS, CMD_COMPONENT_INTERN, and CMD_CHUNK_FOR
         payload_bytes: 16u16,
         domain: .Server,
         required_cap: ABI_CAP_WORLD_WRITE,
+        host_status: .SimOnly,
         doc: "Extended schema chunk force command.",
     })
     assert validate_abi_schema(ext_csame) is .Ok(_)
@@ -1238,6 +1239,7 @@ test "checks OUT_SUPPRESS_VANILLA_DROPS, CMD_COMPONENT_INTERN, and CMD_CHUNK_FOR
         payload_bytes: 16u16,
         domain: .Server,
         required_cap: ABI_CAP_WORLD_WRITE,
+        host_status: .SimOnly,
         doc: "Extended schema relocated chunk force command.",
     })
     assert validate_abi_schema(ext_cname) is .Ok(_)
@@ -1256,6 +1258,7 @@ test "checks OUT_SUPPRESS_VANILLA_DROPS, CMD_COMPONENT_INTERN, and CMD_CHUNK_FOR
         payload_bytes: 8u16,
         domain: .Server,
         required_cap: ABI_CAP_WORLD_WRITE,
+        host_status: .SimOnly,
         doc: "Extended schema command occupying opcode 37.",
     })
     assert validate_abi_schema(ext_ccol) is .Ok(_)
@@ -1349,6 +1352,7 @@ test "checks emit_blood_abi and emit_java_host_abi emit and guard additive CMD_S
         payload_bytes: 16u16,
         domain: .Client,
         required_cap: ABI_CAP_NONE,
+        host_status: .SimOnly,
         doc: "Extended schema synth mouse command.",
     })
     assert validate_abi_schema(ext_same) is .Ok(_)
@@ -1368,6 +1372,7 @@ test "checks emit_blood_abi and emit_java_host_abi emit and guard additive CMD_S
         payload_bytes: 16u16,
         domain: .Client,
         required_cap: ABI_CAP_NONE,
+        host_status: .SimOnly,
         doc: "Extended schema relocated synth mouse command.",
     })
     assert validate_abi_schema(ext_name) is .Ok(_)
@@ -1389,6 +1394,7 @@ test "checks emit_blood_abi and emit_java_host_abi emit and guard additive CMD_S
         payload_bytes: 8u16,
         domain: .Client,
         required_cap: ABI_CAP_NONE,
+        host_status: .SimOnly,
         doc: "Extended schema command occupying opcode 36.",
     })
     assert validate_abi_schema(ext_col) is .Ok(_)

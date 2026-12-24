@@ -268,6 +268,35 @@ pub fn abi_domain_name(domain: AbiDomain) -> str {
     }
 }
 
+/// Packed Minecraft version code described by the canonical `HostStatus` table.
+pub const HOST_STATUS_MC_VERSION: u32 = MC_26_4_1
+
+/// Live Minecraft host wiring status for a hook or command on `HOST_STATUS_MC_VERSION`.
+/// Excluded from `ABI_SCHEMA_HASH` because it tracks host wiring, not wire layout.
+@derive(Copy, Eq)
+pub enum HostStatus {
+    /// Dispatched or handled by the live host or native runtime.
+    Wired,
+    /// Supported in `SimHost` only; not yet dispatched or handled by the live host.
+    SimOnly,
+}
+
+/// Returns the stable numeric discriminant for `status` (`0` SimOnly, `1` Wired).
+pub fn host_status_code(status: HostStatus) -> u8 {
+    match status {
+        .SimOnly => 0u8,
+        .Wired => 1u8,
+    }
+}
+
+/// Returns the canonical human-readable identifier for `status`.
+pub fn host_status_name(status: HostStatus) -> str {
+    match status {
+        .Wired => "Wired",
+        .SimOnly => "SimOnly",
+    }
+}
+
 /// Binary wire layout type tag for a `HostFrame` field specification.
 @derive(Copy, Eq)
 pub enum AbiType {
@@ -478,6 +507,8 @@ pub struct AbiHookSpec {
     pub domain: AbiDomain
     /// Bitmask of required `ABI_CAP_*` capabilities (matching `manifest.CAP_*`).
     pub required_caps: u64
+    /// Live host wiring status on `HOST_STATUS_MC_VERSION` (excluded from `ABI_SCHEMA_HASH`).
+    pub host_status: HostStatus
     /// Single-line documentation comment describing when this hook fires.
     pub doc: str
 }
@@ -494,6 +525,8 @@ pub struct AbiCmdSpec {
     pub domain: AbiDomain
     /// Bitmask of required `ABI_CAP_*` capabilities to emit this command.
     pub required_cap: u64
+    /// Live host wiring status on `HOST_STATUS_MC_VERSION` (excluded from `ABI_SCHEMA_HASH`).
+    pub host_status: HostStatus
     /// Single-line documentation comment describing the v2 payload layout.
     pub doc: str
 }
@@ -690,6 +723,92 @@ pub fn schema_hook_domain_mask(schema: AbiSchema, domain: AbiDomain) -> u64 {
     mask
 }
 
+/// Computes the bitmask of hooks in `schema` marked `HostStatus.Wired`.
+pub fn schema_hook_wired_mask(schema: AbiSchema) -> u64 {
+    let mask: u64 = 0u64
+    let i: u64 = 0u64
+    while i < schema.hooks.len() {
+        if schema.hooks[i].host_status == .Wired && schema.hooks[i].bit < 64u8 {
+            mask = mask | (1u64 << schema.hooks[i].bit.to_u64())
+        }
+        i += 1u64
+    }
+    mask
+}
+
+/// Returns the bitmask of canonical hooks marked `HostStatus.Wired` on `HOST_STATUS_MC_VERSION`.
+pub fn canonical_hook_wired_mask() -> u64 {
+    let hooks: Vec<AbiHookSpec> = as_build_hooks()
+    let mask: u64 = 0u64
+    let i: u64 = 0u64
+    while i < hooks.len() {
+        if hooks[i].host_status == .Wired && hooks[i].bit < 64u8 {
+            mask = mask | (1u64 << hooks[i].bit.to_u64())
+        }
+        i += 1u64
+    }
+    mask
+}
+
+/// Returns the live host wiring status for additive command opcodes (`36..=40`)
+/// kept outside `AbiSchema.cmds` to preserve `ABI_SCHEMA_HASH`.
+pub fn additive_cmd_host_status(opcode: u16) -> Option<HostStatus> {
+    if opcode == CMD_SYNTH_MOUSE {
+        .Some(.SimOnly)
+    } else if opcode == CMD_CHUNK_FORCE {
+        .Some(.Wired)
+    } else if opcode == CMD_MRHI_SUBMIT {
+        .Some(.Wired)
+    } else if opcode == CMD_MRHI_RESOURCE {
+        .Some(.Wired)
+    } else if opcode == CMD_INPUT_WRITE {
+        .Some(.Wired)
+    } else {
+        .None
+    }
+}
+
+/// Computes the bitmask of commands in `schema` (with `opcode < 64`) marked `HostStatus.Wired`.
+pub fn schema_cmd_wired_mask(schema: AbiSchema) -> u64 {
+    let mask: u64 = 0u64
+    let i: u64 = 0u64
+    while i < schema.cmds.len() {
+        if schema.cmds[i].host_status == .Wired && schema.cmds[i].opcode < 64u16 {
+            mask = mask | (1u64 << schema.cmds[i].opcode.to_u64())
+        }
+        i += 1u64
+    }
+    mask
+}
+
+/// Computes the bitmask of commands in `schema` (with `opcode < 64`) owned by `domain`.
+pub fn schema_cmd_domain_mask(schema: AbiSchema, domain: AbiDomain) -> u64 {
+    let mask: u64 = 0u64
+    let i: u64 = 0u64
+    while i < schema.cmds.len() {
+        if schema.cmds[i].domain == domain && schema.cmds[i].opcode < 64u16 {
+            mask = mask | (1u64 << schema.cmds[i].opcode.to_u64())
+        }
+        i += 1u64
+    }
+    mask
+}
+
+/// Returns `true` when command `opcode` (canonical or additive) is marked `HostStatus.Wired`.
+pub fn schema_cmd_is_wired(schema: AbiSchema, opcode: u16) -> bool {
+    let i: u64 = 0u64
+    while i < schema.cmds.len() {
+        if schema.cmds[i].opcode == opcode {
+            return schema.cmds[i].host_status == .Wired
+        }
+        i += 1u64
+    }
+    match additive_cmd_host_status(opcode) {
+        .Some(st) => st == .Wired,
+        .None => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic schema hashing and validation
 // ---------------------------------------------------------------------------
@@ -768,7 +887,8 @@ priv fn as_hash_u64(mut h: std.hash.Xxh64, v: u64) {
 }
 
 /// Computes the deterministic 64-bit `XXH64` binary-layout fingerprint for `schema`.
-/// Documentation strings are excluded so prose edits never trigger spurious ABI mismatches.
+/// Documentation strings and `host_status` wiring metadata are excluded so prose and
+/// host-wiring updates never trigger spurious wire-layout ABI mismatches.
 pub fn compute_abi_schema_hash(schema: AbiSchema) -> u64 {
     let h: std.hash.Xxh64 = std.hash.Xxh64.new(AS_HASH_SEED)
     as_hash_str(mut h, "MARROW-ABI-SCHEMA-V2")
@@ -1669,9 +1789,10 @@ priv fn as_push_h(
     fn_name: str,
     domain: AbiDomain,
     required_caps: u64,
+    host_status: HostStatus,
     doc: str,
 ) {
-    out.push(AbiHookSpec { bit, name: name.clone(), legacy_alias: legacy_alias.clone(), fn_name: fn_name.clone(), domain, required_caps, doc: doc.clone() })
+    out.push(AbiHookSpec { bit, name: name.clone(), legacy_alias: legacy_alias.clone(), fn_name: fn_name.clone(), domain, required_caps, host_status, doc: doc.clone() })
 }
 
 priv fn as_push_c(
@@ -1681,9 +1802,10 @@ priv fn as_push_c(
     payload_bytes: u16,
     domain: AbiDomain,
     required_cap: u64,
+    host_status: HostStatus,
     doc: str,
 ) {
-    out.push(AbiCmdSpec { opcode, name: name.clone(), payload_bytes, domain, required_cap, doc: doc.clone() })
+    out.push(AbiCmdSpec { opcode, name: name.clone(), payload_bytes, domain, required_cap, host_status, doc: doc.clone() })
 }
 
 priv fn as_push_e(
@@ -1849,92 +1971,92 @@ priv fn as_build_aliases() -> Vec<AbiFieldAlias> {
 
 priv fn as_build_hooks() -> Vec<AbiHookSpec> {
     let h: Vec<AbiHookSpec> = Vec.with_capacity<AbiHookSpec>(48u64)
-    as_push_h(mut h, 0u8, "HOOK_INIT", "", "on_init", .Shared, ABI_CAP_NONE, "Lifecycle hook fired once after runtime initialization.")
-    as_push_h(mut h, 1u8, "HOOK_SHUTDOWN", "", "on_shutdown", .Shared, ABI_CAP_NONE, "Lifecycle hook fired once before runtime shutdown.")
-    as_push_h(mut h, 2u8, "HOOK_CLIENT_TICK", "", "on_client_tick", .Client, ABI_CAP_NONE, "Fixed-rate client game tick hook.")
-    as_push_h(mut h, 3u8, "HOOK_SERVER_TICK", "", "on_server_tick", .Server, ABI_CAP_NONE, "Fixed-rate integrated or dedicated server tick hook.")
-    as_push_h(mut h, 4u8, "HOOK_FRAME_BEGIN", "", "on_frame_begin", .Client, ABI_CAP_RENDER, "Render hook fired at the start of each client frame.")
-    as_push_h(mut h, 5u8, "HOOK_WORLD_POST", "", "on_world_post", .Client, ABI_CAP_RENDER, "Render hook fired after world rendering (before hand/HUD).")
-    as_push_h(mut h, 6u8, "HOOK_HUD_2D", "", "on_hud_2d", .Client, ABI_CAP_HUD, "Render hook fired after Minecraft 2D HUD pass.")
-    as_push_h(mut h, 7u8, "HOOK_FRAME_END", "", "on_frame_end", .Client, ABI_CAP_RENDER, "Render hook fired at the end of each client frame.")
-    as_push_h(mut h, 8u8, "HOOK_INPUT", "", "on_input", .Client, ABI_CAP_INPUT, "Input hook fired when draining host events from client EventRing.")
-    as_push_h(mut h, 9u8, "HOOK_RESIZE", "", "on_resize", .Client, ABI_CAP_RENDER, "Window and framebuffer resize hook.")
-    as_push_h(mut h, 10u8, "HOOK_CHUNK_GEN", "", "on_chunk_gen", .Server, ABI_CAP_GEN, "World generation hook fired per chunk.")
-    as_push_h(mut h, 11u8, "HOOK_PLAYER_JOIN", "", "on_player_join", .Server, ABI_CAP_WORLD_READ, "Server hook fired when a player joins.")
-    as_push_h(mut h, 12u8, "HOOK_PLAYER_LEAVE", "", "on_player_leave", .Server, ABI_CAP_WORLD_READ, "Server hook fired when a player disconnects.")
-    as_push_h(mut h, 13u8, "HOOK_NET_C2S", "", "on_net_c2s", .Server, ABI_CAP_NET, "Network hook fired for inbound client-to-server packets.")
-    as_push_h(mut h, 14u8, "HOOK_NET_S2C", "", "on_net_s2c", .Client, ABI_CAP_NET, "Network hook fired for inbound server-to-client packets.")
-    as_push_h(mut h, 15u8, "HOOK_WORLD_SHADOW", "", "on_world_shadow", .Client, ABI_CAP_RENDER, "Standalone shadow pass hook.")
-    as_push_h(mut h, 16u8, "HOOK_WORLD_GBUFFER", "", "on_world_gbuffer", .Client, ABI_CAP_RENDER, "Standalone MRT G-buffer pass hook.")
-    as_push_h(mut h, 17u8, "HOOK_WORLD_DEFERRED", "", "on_world_deferred", .Client, ABI_CAP_RENDER, "Standalone deferred lighting pass hook.")
-    as_push_h(mut h, 18u8, "HOOK_WORLD_TRANSLUCENT", "", "on_world_translucent", .Client, ABI_CAP_RENDER, "Standalone translucent water and glass pass hook.")
-    as_push_h(mut h, 19u8, "HOOK_REGISTER_CONTENT", "", "on_register_content", .Shared, ABI_CAP_WORLD_WRITE, "Pre-freeze procedural content registration override hook.")
-    as_push_h(mut h, 20u8, "HOOK_BLOCK_PLACE", "", "on_block_place", .Server, ABI_CAP_WORLD_WRITE, "Block placement hook; set OUT_CANCEL_EVENT to veto.")
-    as_push_h(mut h, 21u8, "HOOK_BLOCK_BREAK", "", "on_block_break", .Server, ABI_CAP_WORLD_WRITE, "Block break hook; set OUT_CANCEL_EVENT to veto.")
-    as_push_h(mut h, 22u8, "HOOK_BLOCK_INTERACT", "", "on_block_interact", .Server, ABI_CAP_WORLD_READ, "Block interaction hook; OUT_CANCEL_EVENT vetoes.")
-    as_push_h(mut h, 23u8, "HOOK_CHUNK_LOAD", "", "on_chunk_load", .Server, ABI_CAP_WORLD_READ, "Chunk load wake hook.")
-    as_push_h(mut h, 24u8, "HOOK_CHUNK_UNLOAD", "", "on_chunk_unload", .Server, ABI_CAP_WORLD_READ, "Chunk unload sleep hook.")
-    as_push_h(mut h, 25u8, "HOOK_WORLD_LOAD", "", "on_world_load", .Server, ABI_CAP_WORLD_READ, "World load hook (.bin DefIdRemap load).")
-    as_push_h(mut h, 26u8, "HOOK_WORLD_SAVE", "", "on_world_save", .Server, ABI_CAP_WORLD_WRITE, "World save hook (.wal CRC32C atomic commit).")
-    as_push_h(mut h, 27u8, "HOOK_WORLD_RENDER_INSTANCED", "", "on_world_render_instanced", .Client, ABI_CAP_RENDER, "Post-opaque 3D world render pass for instanced meshes and beams.")
-    as_push_h(mut h, 28u8, "HOOK_CHUNK_NOISE", "", "on_chunk_noise", .Server, ABI_CAP_GEN, "Worker ChunkBuf stage 1: terrain density/noise fill.")
-    as_push_h(mut h, 29u8, "HOOK_CHUNK_SURFACE", "", "on_chunk_surface", .Server, ABI_CAP_GEN, "Worker ChunkBuf stage 2: surface rule painting.")
-    as_push_h(mut h, 30u8, "HOOK_CHUNK_CARVE", "", "on_chunk_carve", .Server, ABI_CAP_GEN, "Worker ChunkBuf stage 3: cave and canyon carving.")
-    as_push_h(mut h, 31u8, "HOOK_CHUNK_DECORATE", "", "on_chunk_decorate", .Server, ABI_CAP_GEN, "Worker ChunkBuf stage 4: decoration with 3x3 read-only chunk halo.")
-    as_push_h(mut h, 32u8, "HOOK_PORTAL_IGNITE", "", "on_portal_ignite", .Server, ABI_CAP_GEN, "Planar portal frame matcher and dimension transition gate.")
-    as_push_h(mut h, 33u8, "HOOK_ENTITY_TICK", "", "on_entity_tick", .Server, ABI_CAP_WORLD_WRITE, "EntityWorld AI and projectile tick hook.")
-    as_push_h(mut h, 34u8, "HOOK_COMBAT_DAMAGE", "", "on_combat_damage", .Server, ABI_CAP_WORLD_WRITE, "Five-stage combat damage pipeline hook using HF_COMBAT_LOOT_MAILBOX.")
-    as_push_h(mut h, 35u8, "HOOK_ITEM_ACTION", "", "on_item_action", .Server, ABI_CAP_WORLD_WRITE, "Tool, bow, or item action hook using HF_COMBAT_LOOT_MAILBOX.")
-    as_push_h(mut h, 36u8, "HOOK_EFFECT_TICK", "", "on_effect_tick", .Server, ABI_CAP_WORLD_WRITE, "Status effect tick hook.")
-    as_push_h(mut h, 37u8, "HOOK_LOOT_MODIFY", "", "on_loot_modify", .Server, ABI_CAP_WORLD_WRITE, "Loot drop modification hook using HF_COMBAT_LOOT_MAILBOX.")
-    as_push_h(mut h, 38u8, "HOOK_CONFIG_RELOAD", "", "on_config_reload", .Shared, ABI_CAP_NONE, "Live configuration sync reload notification.")
-    as_push_h(mut h, 39u8, "HOOK_COMMAND_EXEC", "", "on_command_exec", .Server, ABI_CAP_WORLD_READ, "Brigadier CommandDef execution callback.")
-    as_push_h(mut h, 40u8, "HOOK_TERRAIN_REBUILD", "HOOK_VESSEL_TERRAIN_REBUILD", "on_terrain_rebuild", .Client, ABI_CAP_RENDER, "Terrain section rebuild dispatch hook.")
-    as_push_h(mut h, 41u8, "HOOK_TERRAIN_DRAW", "HOOK_VESSEL_TERRAIN_DRAW", "on_terrain_draw", .Client, ABI_CAP_RENDER, "Terrain layer draw dispatch hook.")
-    as_push_h(mut h, 42u8, "HOOK_ENTITY_CULL", "HOOK_VESSEL_ENTITY_CULL", "on_entity_cull", .Client, ABI_CAP_RENDER, "Batch entity and block-entity culling hook.")
-    as_push_h(mut h, 43u8, "HOOK_HUD_CACHE", "HOOK_VESSEL_HUD_CACHE", "on_hud_cache", .Client, ABI_CAP_RENDER | ABI_CAP_HUD, "HUD offscreen cache pre-pass hook.")
-    as_push_h(mut h, 44u8, "HOOK_STATE_DEDUP", "HOOK_VESSEL_STATE_DEDUP", "on_state_dedup", .Client, ABI_CAP_RENDER, "Render state deduplication boundary hook.")
+    as_push_h(mut h, 0u8, "HOOK_INIT", "", "on_init", .Shared, ABI_CAP_NONE, .Wired, "Lifecycle hook fired once after runtime initialization.")
+    as_push_h(mut h, 1u8, "HOOK_SHUTDOWN", "", "on_shutdown", .Shared, ABI_CAP_NONE, .Wired, "Lifecycle hook fired once before runtime shutdown.")
+    as_push_h(mut h, 2u8, "HOOK_CLIENT_TICK", "", "on_client_tick", .Client, ABI_CAP_NONE, .Wired, "Fixed-rate client game tick hook.")
+    as_push_h(mut h, 3u8, "HOOK_SERVER_TICK", "", "on_server_tick", .Server, ABI_CAP_NONE, .Wired, "Fixed-rate integrated or dedicated server tick hook.")
+    as_push_h(mut h, 4u8, "HOOK_FRAME_BEGIN", "", "on_frame_begin", .Client, ABI_CAP_RENDER, .Wired, "Render hook fired at the start of each client frame.")
+    as_push_h(mut h, 5u8, "HOOK_WORLD_POST", "", "on_world_post", .Client, ABI_CAP_RENDER, .Wired, "Render hook fired after world rendering (before hand/HUD).")
+    as_push_h(mut h, 6u8, "HOOK_HUD_2D", "", "on_hud_2d", .Client, ABI_CAP_HUD, .Wired, "Render hook fired after Minecraft 2D HUD pass.")
+    as_push_h(mut h, 7u8, "HOOK_FRAME_END", "", "on_frame_end", .Client, ABI_CAP_RENDER, .Wired, "Render hook fired at the end of each client frame.")
+    as_push_h(mut h, 8u8, "HOOK_INPUT", "", "on_input", .Client, ABI_CAP_INPUT, .Wired, "Input hook fired when draining host events from client EventRing.")
+    as_push_h(mut h, 9u8, "HOOK_RESIZE", "", "on_resize", .Client, ABI_CAP_RENDER, .Wired, "Window and framebuffer resize hook.")
+    as_push_h(mut h, 10u8, "HOOK_CHUNK_GEN", "", "on_chunk_gen", .Server, ABI_CAP_GEN, .SimOnly, "World generation hook fired per chunk.")
+    as_push_h(mut h, 11u8, "HOOK_PLAYER_JOIN", "", "on_player_join", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired when a player joins.")
+    as_push_h(mut h, 12u8, "HOOK_PLAYER_LEAVE", "", "on_player_leave", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired when a player disconnects.")
+    as_push_h(mut h, 13u8, "HOOK_NET_C2S", "", "on_net_c2s", .Server, ABI_CAP_NET, .Wired, "Network hook fired for inbound client-to-server packets.")
+    as_push_h(mut h, 14u8, "HOOK_NET_S2C", "", "on_net_s2c", .Client, ABI_CAP_NET, .Wired, "Network hook fired for inbound server-to-client packets.")
+    as_push_h(mut h, 15u8, "HOOK_WORLD_SHADOW", "", "on_world_shadow", .Client, ABI_CAP_RENDER, .SimOnly, "Standalone shadow pass hook.")
+    as_push_h(mut h, 16u8, "HOOK_WORLD_GBUFFER", "", "on_world_gbuffer", .Client, ABI_CAP_RENDER, .SimOnly, "Standalone MRT G-buffer pass hook.")
+    as_push_h(mut h, 17u8, "HOOK_WORLD_DEFERRED", "", "on_world_deferred", .Client, ABI_CAP_RENDER, .SimOnly, "Standalone deferred lighting pass hook.")
+    as_push_h(mut h, 18u8, "HOOK_WORLD_TRANSLUCENT", "", "on_world_translucent", .Client, ABI_CAP_RENDER, .SimOnly, "Standalone translucent water and glass pass hook.")
+    as_push_h(mut h, 19u8, "HOOK_REGISTER_CONTENT", "", "on_register_content", .Shared, ABI_CAP_WORLD_WRITE, .SimOnly, "Pre-freeze procedural content registration override hook.")
+    as_push_h(mut h, 20u8, "HOOK_BLOCK_PLACE", "", "on_block_place", .Server, ABI_CAP_WORLD_WRITE, .Wired, "Block placement hook; set OUT_CANCEL_EVENT to veto.")
+    as_push_h(mut h, 21u8, "HOOK_BLOCK_BREAK", "", "on_block_break", .Server, ABI_CAP_WORLD_WRITE, .Wired, "Block break hook; set OUT_CANCEL_EVENT to veto.")
+    as_push_h(mut h, 22u8, "HOOK_BLOCK_INTERACT", "", "on_block_interact", .Server, ABI_CAP_WORLD_READ, .Wired, "Block interaction hook; OUT_CANCEL_EVENT vetoes.")
+    as_push_h(mut h, 23u8, "HOOK_CHUNK_LOAD", "", "on_chunk_load", .Server, ABI_CAP_WORLD_READ, .SimOnly, "Chunk load wake hook.")
+    as_push_h(mut h, 24u8, "HOOK_CHUNK_UNLOAD", "", "on_chunk_unload", .Server, ABI_CAP_WORLD_READ, .SimOnly, "Chunk unload sleep hook.")
+    as_push_h(mut h, 25u8, "HOOK_WORLD_LOAD", "", "on_world_load", .Server, ABI_CAP_WORLD_READ, .Wired, "World load hook (.bin DefIdRemap load).")
+    as_push_h(mut h, 26u8, "HOOK_WORLD_SAVE", "", "on_world_save", .Server, ABI_CAP_WORLD_WRITE, .Wired, "World save hook (.wal CRC32C atomic commit).")
+    as_push_h(mut h, 27u8, "HOOK_WORLD_RENDER_INSTANCED", "", "on_world_render_instanced", .Client, ABI_CAP_RENDER, .Wired, "Post-opaque 3D world render pass for instanced meshes and beams.")
+    as_push_h(mut h, 28u8, "HOOK_CHUNK_NOISE", "", "on_chunk_noise", .Server, ABI_CAP_GEN, .SimOnly, "Worker ChunkBuf stage 1: terrain density/noise fill.")
+    as_push_h(mut h, 29u8, "HOOK_CHUNK_SURFACE", "", "on_chunk_surface", .Server, ABI_CAP_GEN, .SimOnly, "Worker ChunkBuf stage 2: surface rule painting.")
+    as_push_h(mut h, 30u8, "HOOK_CHUNK_CARVE", "", "on_chunk_carve", .Server, ABI_CAP_GEN, .SimOnly, "Worker ChunkBuf stage 3: cave and canyon carving.")
+    as_push_h(mut h, 31u8, "HOOK_CHUNK_DECORATE", "", "on_chunk_decorate", .Server, ABI_CAP_GEN, .SimOnly, "Worker ChunkBuf stage 4: decoration with 3x3 read-only chunk halo.")
+    as_push_h(mut h, 32u8, "HOOK_PORTAL_IGNITE", "", "on_portal_ignite", .Server, ABI_CAP_GEN, .SimOnly, "Planar portal frame matcher and dimension transition gate.")
+    as_push_h(mut h, 33u8, "HOOK_ENTITY_TICK", "", "on_entity_tick", .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "EntityWorld AI and projectile tick hook.")
+    as_push_h(mut h, 34u8, "HOOK_COMBAT_DAMAGE", "", "on_combat_damage", .Server, ABI_CAP_WORLD_WRITE, .Wired, "Five-stage combat damage pipeline hook using HF_COMBAT_LOOT_MAILBOX.")
+    as_push_h(mut h, 35u8, "HOOK_ITEM_ACTION", "", "on_item_action", .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "Tool, bow, or item action hook using HF_COMBAT_LOOT_MAILBOX.")
+    as_push_h(mut h, 36u8, "HOOK_EFFECT_TICK", "", "on_effect_tick", .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "Status effect tick hook.")
+    as_push_h(mut h, 37u8, "HOOK_LOOT_MODIFY", "", "on_loot_modify", .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "Loot drop modification hook using HF_COMBAT_LOOT_MAILBOX.")
+    as_push_h(mut h, 38u8, "HOOK_CONFIG_RELOAD", "", "on_config_reload", .Shared, ABI_CAP_NONE, .Wired, "Live configuration sync reload notification.")
+    as_push_h(mut h, 39u8, "HOOK_COMMAND_EXEC", "", "on_command_exec", .Server, ABI_CAP_WORLD_READ, .Wired, "Brigadier CommandDef execution callback.")
+    as_push_h(mut h, 40u8, "HOOK_TERRAIN_REBUILD", "HOOK_VESSEL_TERRAIN_REBUILD", "on_terrain_rebuild", .Client, ABI_CAP_RENDER, .SimOnly, "Terrain section rebuild dispatch hook.")
+    as_push_h(mut h, 41u8, "HOOK_TERRAIN_DRAW", "HOOK_VESSEL_TERRAIN_DRAW", "on_terrain_draw", .Client, ABI_CAP_RENDER, .SimOnly, "Terrain layer draw dispatch hook.")
+    as_push_h(mut h, 42u8, "HOOK_ENTITY_CULL", "HOOK_VESSEL_ENTITY_CULL", "on_entity_cull", .Client, ABI_CAP_RENDER, .SimOnly, "Batch entity and block-entity culling hook.")
+    as_push_h(mut h, 43u8, "HOOK_HUD_CACHE", "HOOK_VESSEL_HUD_CACHE", "on_hud_cache", .Client, ABI_CAP_RENDER | ABI_CAP_HUD, .SimOnly, "HUD offscreen cache pre-pass hook.")
+    as_push_h(mut h, 44u8, "HOOK_STATE_DEDUP", "HOOK_VESSEL_STATE_DEDUP", "on_state_dedup", .Client, ABI_CAP_RENDER, .SimOnly, "Render state deduplication boundary hook.")
     h
 }
 
 priv fn as_build_cmds() -> Vec<AbiCmdSpec> {
     let c: Vec<AbiCmdSpec> = Vec.with_capacity<AbiCmdSpec>(40u64)
-    as_push_c(mut c, 1u16, "CMD_SET_BLOCK", 20u16, .Server, ABI_CAP_WORLD_WRITE, "v2 (20 B + optional UTF-8 block ID): dim:i32, x:i32, y:i32, z:i32, state_id:u32.")
-    as_push_c(mut c, 2u16, "CMD_CHAT", 0u16, .Client, ABI_CAP_WORLD_WRITE, "Variable UTF-8 chat message printed to client chat.")
-    as_push_c(mut c, 3u16, "CMD_SOUND", 32u16, .Client, ABI_CAP_NONE, "32 B: sound_hash:u64, voice_id:u64, pos:[f32;3], vol_q8:u16, pitch_q8:u16; flags SOUND_*.")
-    as_push_c(mut c, 4u16, "CMD_TELEPORT", 40u16, .Server, ABI_CAP_WORLD_WRITE, "40 B: x:f64, y:f64, z:f64, dim:i32, yaw:f32, pitch:f32, player_id:u32.")
-    as_push_c(mut c, 5u16, "CMD_EXEC", 0u16, .Server, ABI_CAP_WORLD_WRITE, "Variable UTF-8 Minecraft command string.")
-    as_push_c(mut c, 6u16, "CMD_CURSOR", 0u16, .Client, ABI_CAP_INPUT, "0 B: CmdHeader.flags bit 0 releases (1) or grabs (0) cursor.")
-    as_push_c(mut c, 7u16, "CMD_NET_SEND", 0u16, .Shared, ABI_CAP_NET, "0 B doorbell flushing queued marrow:raw packets in PacketArena.")
-    as_push_c(mut c, 8u16, "CMD_BLOCK_BATCH", 16u16, .Server, ABI_CAP_WORLD_WRITE, "v2 header (16 B + count * 16 B BlockEdit): dim:i32, count:u32, flags:u32, pad:u32.")
-    as_push_c(mut c, 9u16, "CMD_INVENTORY_DELTA", 16u16, .Server, ABI_CAP_WORLD_WRITE, "16 B header + count * 24 B entries: target:u8, dim_or_player:u8, count:u16, pad:u32, pos64:u64.")
-    as_push_c(mut c, 10u16, "CMD_DROP_ITEMS", 16u16, .Server, ABI_CAP_WORLD_WRITE, "16 B header + count * 16 B ResourceStack: dim:i16, count:u16, vel_packed:u32, pos64:u64.")
-    as_push_c(mut c, 11u16, "CMD_OPEN_SCREEN", 16u16, .Client, ABI_CAP_HUD, "16 B: player:u16, screen:u16, dim:i32, pos64:u64.")
-    as_push_c(mut c, 12u16, "CMD_PARTICLE_BATCH", 8u16, .Client, ABI_CAP_RENDER, "8 B header + count * 16 B (x,y,z,rgba): part_id:u32, count:u32.")
-    as_push_c(mut c, 13u16, "CMD_DIRTY_CHUNK", 16u16, .Client, ABI_CAP_RENDER, "16 B: dim:i32, x:i32, y:i32, z:i32 for section VBO re-bake.")
-    as_push_c(mut c, 14u16, "CMD_BAKE_ICON", 8u16, .Client, ABI_CAP_RENDER, "8 B header + UTF-8 id: cell:u16, kind:u8, flags:u8, meta_id:u32.")
-    as_push_c(mut c, 15u16, "CMD_CLIPBOARD", 4u16, .Client, ABI_CAP_INPUT, "4 B header + UTF-8 text: op:u8, pad:[u8;3].")
-    as_push_c(mut c, 16u16, "CMD_ENTITY_SPAWN", 40u16, .Server, ABI_CAP_WORLD_WRITE, "40 B: def_id:u32, dim:i32, x:f64, y:f64, z:f64, entity_id:u64.")
-    as_push_c(mut c, 17u16, "CMD_ENTITY_DESPAWN", 8u16, .Server, ABI_CAP_WORLD_WRITE, "8 B: entity_id:u64.")
-    as_push_c(mut c, 18u16, "CMD_ENTITY_SYNC", 6u16, .Server, ABI_CAP_WORLD_WRITE, "6 B minimum record header + dirty fields: mc_id:i32, mask:u16.")
-    as_push_c(mut c, 19u16, "CMD_APPLY_DAMAGE", 24u16, .Server, ABI_CAP_WORLD_WRITE, "24 B: player_id:u32, amount:f32, damage_type:u64, attacker:u64.")
-    as_push_c(mut c, 20u16, "CMD_EFFECT_SYNC", 16u16, .Server, ABI_CAP_WORLD_WRITE, "16 B: player_id:u32, effect_id:u16, amplifier:u8, pad:u8, duration_ticks:i32, pad2:u32.")
-    as_push_c(mut c, 21u16, "CMD_STACK_MUTATE", 32u16, .Server, ABI_CAP_WORLD_WRITE, "32 B: player_entity_id:u64, slot:i32, delta:i32, item_hash:u64, meta_id:u32, flags:u32.")
-    as_push_c(mut c, 22u16, "CMD_GRANT_ADVANCEMENT", 24u16, .Server, ABI_CAP_WORLD_WRITE, "24 B: player_entity_id:u64, adv_hash:u64, criterion_hash:u64.")
-    as_push_c(mut c, 23u16, "CMD_ADD_STAT", 24u16, .Server, ABI_CAP_WORLD_WRITE, "24 B: player_entity_id:u64, stat_hash:u64, delta:i64.")
-    as_push_c(mut c, 24u16, "CMD_STORAGE_TRANSFER", 40u16, .Server, ABI_CAP_WORLD_WRITE, "v2 header (40 B + UTF-8 item ID): dim:i32, x:i32, y:i32, z:i32, face:u8, mode_flags:u8, id_len:u16, meta_id:u32, delta:i64, player_entity_id:u64.")
-    as_push_c(mut c, 25u16, "CMD_SELECT_HOTBAR", 4u16, .Client, ABI_CAP_INPUT, "4 B: slot:u32 (0..8).")
-    as_push_c(mut c, 26u16, "CMD_SET_PLAYER_SLOT", 28u16, .Server, ABI_CAP_WORLD_WRITE, "v2 (28 B): slot_id:i32, amount:i32, item_hash:u64, player_entity_id:u64, meta_id:u32.")
-    as_push_c(mut c, 27u16, "CMD_SET_CARRIED", 24u16, .Server, ABI_CAP_WORLD_WRITE, "v2 (24 B): amount:i32, meta_id:u32, item_hash:u64, player_entity_id:u64.")
-    as_push_c(mut c, 28u16, "CMD_CONSUME_HELD", 8u16, .Server, ABI_CAP_WORLD_WRITE, "8 B: count:i32, hand:i32 (0 main, 1 offhand).")
-    as_push_c(mut c, 29u16, "CMD_DROP_ITEM", 24u16, .Server, ABI_CAP_WORLD_WRITE, "v2 (24 B): amount:i32, meta_id:u32, item_hash:u64, player_entity_id:u64.")
-    as_push_c(mut c, 30u16, "CMD_SPAWN_WORLD_ITEM", 36u16, .Server, ABI_CAP_WORLD_WRITE, "36 B: x:f64, y:f64, z:f64, amount:i32, item_hash:u64; flags = dim:i16.")
-    as_push_c(mut c, 31u16, "CMD_MARK_SECTION_DIRTY", 12u16, .Client, ABI_CAP_RENDER, "12 B: sx:i32, sy:i32, sz:i32 for terrain section rebuild.")
-    as_push_c(mut c, 32u16, "CMD_PLAY_SOUND_OGG", 32u16, .Client, ABI_CAP_ASSETS, "v2 (32 B): asset_hash:u64, voice_id:u64, x:f32, y:f32, z:f32, vol_q8:u16, pitch_q8:u16; flags SOUND_*.")
-    as_push_c(mut c, 33u16, "CMD_WORLD_MIRROR_SYNC", 24u16, .Server, ABI_CAP_WORLD_READ, "v2 header (24 B + optional packed sections): dim:i32, cx:i32, cz:i32, section_mask:u32, gen:u64.")
-    as_push_c(mut c, 34u16, "CMD_COMPONENT_INTERN", 16u16, .Server, ABI_CAP_WORLD_WRITE, "v2 header (16 B + component bytes): meta_id:u32, codec_flags:u32, blob_hash:u64.")
-    as_push_c(mut c, 35u16, "CMD_PORT_MIRROR_SYNC", 24u16, .Server, ABI_CAP_MACHINE, "v2 header (24 B + slot_count * 24 B): dim:i32, face:u8, kind:u8, slot_count:u16, pos64:u64, gen:u64.")
-    as_push_c(mut c, 0xFFFFu16, "CMD_WRAP", 0u16, .Shared, ABI_CAP_NONE, "0 B internal wrap-pad sentinel indicating remaining tail bytes skip to offset 0.")
+    as_push_c(mut c, 1u16, "CMD_SET_BLOCK", 20u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "v2 (20 B + optional UTF-8 block ID): dim:i32, x:i32, y:i32, z:i32, state_id:u32.")
+    as_push_c(mut c, 2u16, "CMD_CHAT", 0u16, .Client, ABI_CAP_WORLD_WRITE, .Wired, "Variable UTF-8 chat message printed to client chat.")
+    as_push_c(mut c, 3u16, "CMD_SOUND", 32u16, .Client, ABI_CAP_NONE, .SimOnly, "32 B: sound_hash:u64, voice_id:u64, pos:[f32;3], vol_q8:u16, pitch_q8:u16; flags SOUND_*.")
+    as_push_c(mut c, 4u16, "CMD_TELEPORT", 40u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "40 B: x:f64, y:f64, z:f64, dim:i32, yaw:f32, pitch:f32, player_id:u32.")
+    as_push_c(mut c, 5u16, "CMD_EXEC", 0u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "Variable UTF-8 Minecraft command string.")
+    as_push_c(mut c, 6u16, "CMD_CURSOR", 0u16, .Client, ABI_CAP_INPUT, .SimOnly, "0 B: CmdHeader.flags bit 0 releases (1) or grabs (0) cursor.")
+    as_push_c(mut c, 7u16, "CMD_NET_SEND", 0u16, .Shared, ABI_CAP_NET, .SimOnly, "0 B doorbell flushing queued marrow:raw packets in PacketArena.")
+    as_push_c(mut c, 8u16, "CMD_BLOCK_BATCH", 16u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "v2 header (16 B + count * 16 B BlockEdit): dim:i32, count:u32, flags:u32, pad:u32.")
+    as_push_c(mut c, 9u16, "CMD_INVENTORY_DELTA", 16u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "16 B header + count * 24 B entries: target:u8, dim_or_player:u8, count:u16, pad:u32, pos64:u64.")
+    as_push_c(mut c, 10u16, "CMD_DROP_ITEMS", 16u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "16 B header + count * 16 B ResourceStack: dim:i16, count:u16, vel_packed:u32, pos64:u64.")
+    as_push_c(mut c, 11u16, "CMD_OPEN_SCREEN", 16u16, .Client, ABI_CAP_HUD, .Wired, "16 B: player:u16, screen:u16, dim:i32, pos64:u64.")
+    as_push_c(mut c, 12u16, "CMD_PARTICLE_BATCH", 8u16, .Client, ABI_CAP_RENDER, .SimOnly, "8 B header + count * 16 B (x,y,z,rgba): part_id:u32, count:u32.")
+    as_push_c(mut c, 13u16, "CMD_DIRTY_CHUNK", 16u16, .Client, ABI_CAP_RENDER, .SimOnly, "16 B: dim:i32, x:i32, y:i32, z:i32 for section VBO re-bake.")
+    as_push_c(mut c, 14u16, "CMD_BAKE_ICON", 8u16, .Client, ABI_CAP_RENDER, .SimOnly, "8 B header + UTF-8 id: cell:u16, kind:u8, flags:u8, meta_id:u32.")
+    as_push_c(mut c, 15u16, "CMD_CLIPBOARD", 4u16, .Client, ABI_CAP_INPUT, .Wired, "4 B header + UTF-8 text: op:u8, pad:[u8;3].")
+    as_push_c(mut c, 16u16, "CMD_ENTITY_SPAWN", 40u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "40 B: def_id:u32, dim:i32, x:f64, y:f64, z:f64, entity_id:u64.")
+    as_push_c(mut c, 17u16, "CMD_ENTITY_DESPAWN", 8u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "8 B: entity_id:u64.")
+    as_push_c(mut c, 18u16, "CMD_ENTITY_SYNC", 6u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "6 B minimum record header + dirty fields: mc_id:i32, mask:u16.")
+    as_push_c(mut c, 19u16, "CMD_APPLY_DAMAGE", 24u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "24 B: player_id:u32, amount:f32, damage_type:u64, attacker:u64.")
+    as_push_c(mut c, 20u16, "CMD_EFFECT_SYNC", 16u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "16 B: player_id:u32, effect_id:u16, amplifier:u8, pad:u8, duration_ticks:i32, pad2:u32.")
+    as_push_c(mut c, 21u16, "CMD_STACK_MUTATE", 32u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "32 B: player_entity_id:u64, slot:i32, delta:i32, item_hash:u64, meta_id:u32, flags:u32.")
+    as_push_c(mut c, 22u16, "CMD_GRANT_ADVANCEMENT", 24u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "24 B: player_entity_id:u64, adv_hash:u64, criterion_hash:u64.")
+    as_push_c(mut c, 23u16, "CMD_ADD_STAT", 24u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "24 B: player_entity_id:u64, stat_hash:u64, delta:i64.")
+    as_push_c(mut c, 24u16, "CMD_STORAGE_TRANSFER", 40u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "v2 header (40 B + UTF-8 item ID): dim:i32, x:i32, y:i32, z:i32, face:u8, mode_flags:u8, id_len:u16, meta_id:u32, delta:i64, player_entity_id:u64.")
+    as_push_c(mut c, 25u16, "CMD_SELECT_HOTBAR", 4u16, .Client, ABI_CAP_INPUT, .SimOnly, "4 B: slot:u32 (0..8).")
+    as_push_c(mut c, 26u16, "CMD_SET_PLAYER_SLOT", 28u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "v2 (28 B): slot_id:i32, amount:i32, item_hash:u64, player_entity_id:u64, meta_id:u32.")
+    as_push_c(mut c, 27u16, "CMD_SET_CARRIED", 24u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "v2 (24 B): amount:i32, meta_id:u32, item_hash:u64, player_entity_id:u64.")
+    as_push_c(mut c, 28u16, "CMD_CONSUME_HELD", 8u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "8 B: count:i32, hand:i32 (0 main, 1 offhand).")
+    as_push_c(mut c, 29u16, "CMD_DROP_ITEM", 24u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "v2 (24 B): amount:i32, meta_id:u32, item_hash:u64, player_entity_id:u64.")
+    as_push_c(mut c, 30u16, "CMD_SPAWN_WORLD_ITEM", 36u16, .Server, ABI_CAP_WORLD_WRITE, .SimOnly, "36 B: x:f64, y:f64, z:f64, amount:i32, item_hash:u64; flags = dim:i16.")
+    as_push_c(mut c, 31u16, "CMD_MARK_SECTION_DIRTY", 12u16, .Client, ABI_CAP_RENDER, .SimOnly, "12 B: sx:i32, sy:i32, sz:i32 for terrain section rebuild.")
+    as_push_c(mut c, 32u16, "CMD_PLAY_SOUND_OGG", 32u16, .Client, ABI_CAP_ASSETS, .SimOnly, "v2 (32 B): asset_hash:u64, voice_id:u64, x:f32, y:f32, z:f32, vol_q8:u16, pitch_q8:u16; flags SOUND_*.")
+    as_push_c(mut c, 33u16, "CMD_WORLD_MIRROR_SYNC", 24u16, .Server, ABI_CAP_WORLD_READ, .SimOnly, "v2 header (24 B + optional packed sections): dim:i32, cx:i32, cz:i32, section_mask:u32, gen:u64.")
+    as_push_c(mut c, 34u16, "CMD_COMPONENT_INTERN", 16u16, .Server, ABI_CAP_WORLD_WRITE, .Wired, "v2 header (16 B + component bytes): meta_id:u32, codec_flags:u32, blob_hash:u64.")
+    as_push_c(mut c, 35u16, "CMD_PORT_MIRROR_SYNC", 24u16, .Server, ABI_CAP_MACHINE, .Wired, "v2 header (24 B + slot_count * 24 B): dim:i32, face:u8, kind:u8, slot_count:u16, pos64:u64, gen:u64.")
+    as_push_c(mut c, 0xFFFFu16, "CMD_WRAP", 0u16, .Shared, ABI_CAP_NONE, .Wired, "0 B internal wrap-pad sentinel indicating remaining tail bytes skip to offset 0.")
     c
 }
 

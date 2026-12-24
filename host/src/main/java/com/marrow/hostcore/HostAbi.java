@@ -42,6 +42,14 @@ public final class HostAbi {
     public static final int MC_26_1_2 = 260102;
     /** Minecraft 26.4.1 version identifier. */
     public static final int MC_26_4_1 = 260401;
+    /** Latest supported stable Minecraft version identifier (VLatest). */
+    public static final int MC_LATEST = 260401;
+    /** Minecraft version identifier described by HOOK_WIRED_MASK and CMD_WIRED_MASK. */
+    public static final int HOST_STATUS_MC_VERSION = 260401;
+    /** HostStatus discriminant: runs in SimHost only on HOST_STATUS_MC_VERSION. */
+    public static final int HOST_STATUS_SIM_ONLY = 0;
+    /** HostStatus discriminant: wired in the live HOST_STATUS_MC_VERSION host. */
+    public static final int HOST_STATUS_WIRED = 1;
     /** Number of key bits in HostFrame.key_bitmap. */
     public static final int KEY_COUNT = 512;
     /** Maximum UTF-8 byte length of the HostFrame scratch status buffer. */
@@ -650,6 +658,8 @@ public final class HostAbi {
     public static final long HOOK_DOMAIN_CLIENT_MASK = 0x00001F000807C3F4L;
     /** Bitmask of hooks dispatched on the Server domain. */
     public static final long HOOK_DOMAIN_SERVER_MASK = 0x000000BFF7F03C08L;
+    /** Bitmask of hooks marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
+    public static final long HOOK_WIRED_MASK = 0x000000C40E707BFFL;
     /** Lifecycle hook fired once after runtime initialization. */
     public static final long HOOK_INIT = 1L << 0;
     /** Lifecycle hook fired once before runtime shutdown. */
@@ -797,6 +807,14 @@ public final class HostAbi {
     public static final int EV_ACTION_STATE = 24;
 
     // CmdHeader.opcode discriminants
+    /** Bitmask of command opcodes (< 64) marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
+    public static final long CMD_WIRED_MASK = 0x000001EC001F8836L;
+    /** Bitmask of command opcodes (< 64) owned by the Shared domain. */
+    public static final long CMD_DOMAIN_SHARED_MASK = 0x0000000000000080L;
+    /** Bitmask of command opcodes (< 64) owned by the Client domain. */
+    public static final long CMD_DOMAIN_CLIENT_MASK = 0x000001D18200F84CL;
+    /** Bitmask of command opcodes (< 64) owned by the Server domain. */
+    public static final long CMD_DOMAIN_SERVER_MASK = 0x0000002E7DFF0732L;
     /** v2 (20 B + optional UTF-8 block ID): dim:i32, x:i32, y:i32, z:i32, state_id:u32. */
     public static final int CMD_SET_BLOCK = 1;
     /** Variable UTF-8 chat message printed to client chat. */
@@ -944,6 +962,24 @@ public final class HostAbi {
     /** Returns true when every bit in required is set in mask. */
     public static boolean hasHostCap(long mask, long required) {
         return (mask & required) == required;
+    }
+
+    /** Returns true when mcCode matches the generated live host hook-status table. */
+    public static boolean hasHostHookTable(int mcCode) {
+        return mcCode == HOST_STATUS_MC_VERSION;
+    }
+
+    /** Returns true when canonical hook bit (0..63) is wired on HOST_STATUS_MC_VERSION. */
+    public static boolean isHookWired(int bit) {
+        return bit >= 0 && bit < 64 && (HOOK_WIRED_MASK & (1L << bit)) != 0L;
+    }
+
+    /** Returns true when command opcode is wired on HOST_STATUS_MC_VERSION. */
+    public static boolean isCmdWired(int opcode) {
+        if (opcode == CMD_WRAP) {
+            return true;
+        }
+        return opcode > 0 && opcode < 64 && (CMD_WIRED_MASK & (1L << opcode)) != 0L;
     }
 
     /** Returns the required CAP_* bitmask for hook bit index. */

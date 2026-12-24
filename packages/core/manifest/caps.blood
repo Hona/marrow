@@ -538,26 +538,40 @@ priv const UNWIRED_HOOKS_MODERN: u64 = UNWIRED_HOOKS_COMMON
     | HOOK_CHUNK_DECORATE
     | HOOK_VESSEL_TERRAIN_REBUILD
 
+/// Returns `true` when packed Minecraft version `mc_code` (`wire.MC_*`) has an
+/// explicit host hook-dispatch table entry.
+pub fn has_host_hook_table(mc_code: u32) -> bool {
+    mc_code == wire.MC_26_4_1
+        || mc_code == wire.MC_26_1_2
+        || mc_code == wire.MC_1_21_1
+        || mc_code == wire.MC_1_7_10
+}
+
 /// Returns the bitmask of canonical hooks (`0..44`) dispatched by the live host
 /// for packed Minecraft version `mc_code` (`wire.MC_*`).
 ///
-/// Returns `HOOK_VALID_MASK` for unrecognized or future `mc_code` values so
-/// callers do not emit false-positive warnings for hosts outside this table.
+/// For `wire.MC_26_4_1`, the mask comes directly from `wire.HostStatus.Wired` in
+/// `packages/core/wire/abi_schema.blood`. Fails closed by returning `0` for
+/// unrecognized or future `mc_code` values; callers such as `marrow fuse` should
+/// check `has_host_hook_table` first and reject missing entries.
 pub fn host_dispatched_hooks_mask(mc_code: u32) -> u64 {
-    if mc_code == wire.MC_1_7_10 {
+    if mc_code == wire.MC_26_4_1 {
+        wire.canonical_hook_wired_mask() & HOOK_VALID_MASK
+    } else if mc_code == wire.MC_1_7_10 {
         HOOK_VALID_MASK & (~UNWIRED_HOOKS_COMMON)
     } else if mc_code == wire.MC_1_21_1 || mc_code == wire.MC_26_1_2 {
         HOOK_VALID_MASK & (~UNWIRED_HOOKS_MODERN)
     } else {
-        HOOK_VALID_MASK
+        0u64
     }
 }
 
 /// Returns the assigned hook bits in `hooks_mask` (`0..44`) that are not
 /// dispatched by the live host for packed Minecraft version `mc_code`.
 ///
-/// Unassigned bits outside `HOOK_VALID_MASK` are masked off, and unrecognized
-/// or future `mc_code` values return `0`.
+/// Unassigned bits outside `HOOK_VALID_MASK` are masked off. Unrecognized or
+/// future `mc_code` values fail closed and report every assigned bit in
+/// `hooks_mask` as unwired.
 pub fn unwired_host_hooks(hooks_mask: u64, mc_code: u32) -> u64 {
     (hooks_mask & HOOK_VALID_MASK) & (~host_dispatched_hooks_mask(mc_code))
 }

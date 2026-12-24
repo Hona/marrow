@@ -7,7 +7,7 @@ description: Generate an Emberite ore vein and biome height curve using Xoroshir
 > Targets Minecraft 26.4.1 (JDK 25, SDK v3).
 
 > [!WARNING] Worldgen hooks are SimHost-only on 26.4.1
-> The `marrow/noise` generators run today in `blood test` and `SimHost`. However, `.ChunkGen` (along with `.ChunkNoise`, `.ChunkSurface`, `.ChunkCarve`, and `.ChunkDecorate`) is not dispatched by the live `1.21.1` or `26.1.2` hosts yet and is planned for `VLatest`. `marrow fuse` and `marrow check` emit a non-fatal warning when a mod declares those hooks for `1.21.1` or `26.1.2`.
+> The `marrow/noise` generators run today in `blood test` and `SimHost`. However, `.ChunkGen` (along with `.ChunkNoise`, `.ChunkSurface`, `.ChunkCarve`, and `.ChunkDecorate`) is not dispatched by the live `26.4.1` host yet. `marrow fuse` and `marrow check` emit a non-fatal warning when a mod declares those hooks for `26.4.1`.
 
 **Goal:** Add the **Emberite** ore vein and a rolling **Cinder Flats** biome height curve using `marrow/noise`. Every generator in `marrow/noise` is strictly deterministic and iterative (zero recursion), so the same seed produces the exact same blocks bit-for-bit on Windows, macOS, and Linux.
 
@@ -15,7 +15,7 @@ description: Generate an Emberite ore vein and biome height curve using Xoroshir
 
 :::files
 - `ember/`
-  - `marrow.blood` Add `.Gen` to `caps` (`.ChunkGen` runs in `SimHost` only on `1.21.1` / `26.1.2`)
+  - `marrow.blood` Add `.Gen` to `caps` (`.ChunkGen` runs in `SimHost` only on `26.4.1`)
   - `package.blood` Add `Dep { name: "noise", caps: [] }`
   - `worldgen.blood` Height curve, `DensityGraph`, and Emberite placement
 :::

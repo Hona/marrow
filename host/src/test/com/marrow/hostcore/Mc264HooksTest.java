@@ -833,6 +833,484 @@ public final class Mc264HooksTest {
         return null;
     }
 
+    private static String stripCommentsAndStrings(String src, boolean allowBlockComments) {
+        StringBuilder out = new StringBuilder(src.length());
+        int n = src.length();
+        int i = 0;
+        while (i < n) {
+            char c = src.charAt(i);
+            if (c == '/' && i + 1 < n && src.charAt(i + 1) == '/') {
+                i += 2;
+                while (i < n && src.charAt(i) != '\n') {
+                    i++;
+                }
+                continue;
+            }
+            if (allowBlockComments && c == '/' && i + 1 < n && src.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < n && !(src.charAt(i) == '*' && src.charAt(i + 1) == '/')) {
+                    if (src.charAt(i) == '\n') {
+                        out.append('\n');
+                    }
+                    i++;
+                }
+                i = Math.min(n, i + 2);
+                out.append(' ');
+                continue;
+            }
+            if (c == '"') {
+                out.append("\"\"");
+                i++;
+                while (i < n) {
+                    char sc = src.charAt(i);
+                    if (sc == '\\' && i + 1 < n) {
+                        i += 2;
+                        continue;
+                    }
+                    i++;
+                    if (sc == '"') {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (c == '\'') {
+                out.append("''");
+                i++;
+                while (i < n) {
+                    char cc = src.charAt(i);
+                    if (cc == '\\' && i + 1 < n) {
+                        i += 2;
+                        continue;
+                    }
+                    i++;
+                    if (cc == '\'') {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
+    }
+
+    private static int findMatchingBrace(String src, int openBraceIdx) {
+        int depth = 0;
+        for (int i = openBraceIdx; i < src.length(); i++) {
+            char c = src.charAt(i);
+            if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static String extractBraceBody(String stripped, String marker) {
+        int idx = stripped.indexOf(marker);
+        check(idx >= 0, "expected marker in source: " + marker);
+        int open = stripped.indexOf('{', idx + marker.length());
+        check(open >= 0, "expected opening brace after: " + marker);
+        int close = findMatchingBrace(stripped, open);
+        check(close > open, "expected matching closing brace after: " + marker);
+        return stripped.substring(open + 1, close);
+    }
+
+    private static String removeBraceBlock(String stripped, String marker) {
+        int idx = stripped.indexOf(marker);
+        if (idx < 0) {
+            return stripped;
+        }
+        int open = stripped.indexOf('{', idx + marker.length());
+        check(open >= 0, "expected opening brace after: " + marker);
+        int close = findMatchingBrace(stripped, open);
+        check(close > open, "expected matching closing brace after: " + marker);
+        return stripped.substring(0, idx) + stripped.substring(close + 1);
+    }
+
+    private static void collectDirectCmdMatches(
+        String body,
+        Map<String, Integer> cmdByName,
+        Set<Integer> out
+    ) {
+        java.util.regex.Pattern p = java.util.regex.Pattern.compile(
+            "(?:\\bcase\\s+|\\bopcode\\s*==\\s*)HostAbi\\.(CMD_[A-Z0-9_]+)\\b"
+        );
+        java.util.regex.Matcher m = p.matcher(body);
+        while (m.find()) {
+            Integer op = cmdByName.get(m.group(1));
+            if (op != null) {
+                out.add(op);
+            }
+        }
+    }
+
+    private static void collectDelegatedCmdMatches(
+        String body,
+        Path mainDir,
+        Path mc264Dir,
+        Map<String, Integer> cmdByName,
+        Set<Integer> out
+    ) throws Exception {
+        java.util.regex.Pattern call = java.util.regex.Pattern.compile(
+            "\\b([A-Z][A-Za-z0-9_]*)\\.([a-z][A-Za-z0-9_]*)\\s*\\(\\s*opcode\\b"
+        );
+        java.util.regex.Matcher m = call.matcher(body);
+        while (m.find()) {
+            String cls = m.group(1);
+            String method = m.group(2);
+            if ("HostAbi".equals(cls)) {
+                continue;
+            }
+            Path candidate = mainDir.resolve("com/marrow/hostcore/" + cls + ".java");
+            if (!Files.isRegularFile(candidate)) {
+                candidate = mc264Dir.resolve("com/marrow/mc264/" + cls + ".java");
+            }
+            if (!Files.isRegularFile(candidate)) {
+                continue;
+            }
+            String helperSrc = stripCommentsAndStrings(Files.readString(candidate, StandardCharsets.UTF_8), true);
+            String marker = " " + method + "(";
+            if (helperSrc.contains(marker)) {
+                collectDirectCmdMatches(extractBraceBody(helperSrc, marker), cmdByName, out);
+            }
+        }
+    }
+
+    private static void collectInternalRuntimeCmdHandlers(
+        String dispatchBody,
+        Map<String, Integer> cmdByName,
+        Set<Integer> out
+    ) {
+        if (dispatchBody.contains("opcode == HostAbi.CMD_WRAP")) {
+            out.add(HostAbi.CMD_WRAP);
+        }
+        // Collect switch arms that invoke an internal handle*Command helper directly.
+        // Excludes handlePlayerInventoryCommand (delegates to ServerCommandListener.onApplyInventoryCommand),
+        // listener forwarding (forwardToServerCommandListener / onServerCommand / onClientCommand), and
+        // CMD_WRONG_DOMAIN warnings.
+        java.util.regex.Pattern caseLine = java.util.regex.Pattern.compile(
+            "\\bcase\\s+HostAbi\\.(CMD_[A-Z0-9_]+)\\s*:"
+        );
+        java.util.regex.Pattern handlerCall = java.util.regex.Pattern.compile(
+            "\\b(handle[A-Za-z0-9_]+Command)\\s*\\("
+        );
+        List<Integer> pending = new ArrayList<>();
+        String[] lines = dispatchBody.split("\\R");
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            java.util.regex.Matcher cm = caseLine.matcher(line);
+            if (cm.find()) {
+                Integer op = cmdByName.get(cm.group(1));
+                if (op != null) {
+                    pending.add(op);
+                }
+                continue;
+            }
+            if (line.startsWith("default:")) {
+                pending.clear();
+                continue;
+            }
+            if (!pending.isEmpty()) {
+                java.util.regex.Matcher hm = handlerCall.matcher(line);
+                if (hm.find()) {
+                    String fn = hm.group(1);
+                    if (!"handlePlayerInventoryCommand".equals(fn)) {
+                        out.addAll(pending);
+                    }
+                }
+                if (line.equals("break;") || line.startsWith("return")) {
+                    pending.clear();
+                }
+            }
+        }
+    }
+
+    /**
+     * Verifies bidirectionally that every {@code HOOK_*} and {@code CMD_*} {@code HostStatus}
+     * emitted from {@code packages/core/wire/abi_schema.blood} into {@link HostAbi} matches
+     * the actual Minecraft {@code 26.4.1} host and native runtime dispatch/handler sites.
+     * Runs without {@code client.jar} so CI always enforces it, and additionally cross-checks
+     * compiled {@code Mc264Adapter.onServerCommand} switch bytecode when present.
+     */
+    private static void testHostWiringMatchesSchema(Path adapterClass) throws Exception {
+        check(HostAbi.ABI_SCHEMA_HASH == 0xDDF946659267068CL, "ABI_SCHEMA_HASH preserved");
+        check(HostAbi.MC_LATEST == HostAbi.MC_26_4_1, "MC_LATEST is MC_26_4_1");
+        check(HostAbi.HOST_STATUS_MC_VERSION == HostAbi.MC_LATEST,
+            "HOST_STATUS_MC_VERSION matches MC_LATEST (" + HostAbi.MC_LATEST + ")");
+        check(HostAbi.hasHostHookTable(HostAbi.MC_LATEST), "MC_LATEST has explicit hook-status table");
+        check(HostAbi.hasHostHookTable(HostAbi.MC_26_4_1), "MC_26_4_1 has explicit hook-status table");
+        check(!HostAbi.hasHostHookTable(0), "mcCode 0 has no hook-status table");
+        check(!HostAbi.hasHostHookTable(260500), "future mcCode 260500 has no hook-status table");
+        check((HostAbi.HOOK_WIRED_MASK & ~HostAbi.HOOK_VALID_MASK) == 0L,
+            "HOOK_WIRED_MASK is a subset of HOOK_VALID_MASK");
+
+        Path repo = Path.of("").toAbsolutePath().normalize();
+        Path mainDir = repo.resolve("host/src/main/java");
+        Path mc264Dir = repo.resolve("host/src/mc264/java");
+        Path rtDir = repo.resolve("packages/runtime");
+        Path capsPath = repo.resolve("packages/core/manifest/caps.blood");
+        check(Files.isDirectory(mainDir) && Files.isDirectory(mc264Dir) && Files.isDirectory(rtDir),
+            "repo source directories present under " + repo);
+        String capsSrc = stripCommentsAndStrings(Files.readString(capsPath, StandardCharsets.UTF_8), false);
+        check(capsSrc.contains("mc_code == wire.MC_26_4_1"),
+            "manifest/caps.blood has explicit wire.MC_26_4_1 hook-table entry");
+        check(capsSrc.contains("wire.canonical_hook_wired_mask()"),
+            "manifest/caps.blood drives 26.4.1 hook mask from wire.canonical_hook_wired_mask()");
+
+        // Map canonical HOOK_* names <-> bit indices and CMD_* names <-> opcodes from HostAbi.
+        Map<String, Integer> hookByName = new HashMap<>();
+        Map<Integer, String> hookNameByBit = new java.util.TreeMap<>();
+        Map<String, Integer> cmdByName = new HashMap<>();
+        Map<Integer, String> cmdNameByOp = new java.util.TreeMap<>();
+        Map<String, Integer> evByName = new HashMap<>();
+        for (java.lang.reflect.Field f : HostAbi.class.getFields()) {
+            int mods = f.getModifiers();
+            if (!java.lang.reflect.Modifier.isStatic(mods) || !java.lang.reflect.Modifier.isFinal(mods)) {
+                continue;
+            }
+            String name = f.getName();
+            if (name.startsWith("HOOK_") && f.getType() == long.class
+                && !name.endsWith("_MASK") && !name.startsWith("HOOK_VESSEL_")) {
+                long val = f.getLong(null);
+                if (Long.bitCount(val) == 1) {
+                    int bit = Long.numberOfTrailingZeros(val);
+                    hookByName.put(name, bit);
+                    hookNameByBit.put(bit, name);
+                }
+            } else if (name.startsWith("CMD_") && f.getType() == int.class
+                && !name.endsWith("_BYTES") && !name.contains("_OFF_")) {
+                int op = f.getInt(null);
+                if (op > 0) {
+                    cmdByName.put(name, op);
+                    cmdNameByOp.put(op, name);
+                }
+            } else if (name.startsWith("EV_") && f.getType() == int.class) {
+                evByName.put(name, f.getInt(null));
+            }
+        }
+        check(hookNameByBit.size() == HostAbi.HOOK_ACTIVE_COUNT,
+            "discovered all " + HostAbi.HOOK_ACTIVE_COUNT + " canonical HOOK_* constants, got " + hookNameByBit.size());
+        check(cmdNameByOp.size() >= 41,
+            "discovered canonical + additive CMD_* opcodes, got " + cmdNameByOp.size());
+
+        // Ensure Mc264Hooks does not route into legacy MarrowBridge hook callbacks (only wrapPackSources).
+        String mc264HooksRaw = Files.readString(
+            mainDir.resolve("com/marrow/hostcore/Mc264Hooks.java"), StandardCharsets.UTF_8);
+        check(!mc264HooksRaw.contains("\"onWorldPre\"")
+                && !mc264HooksRaw.contains("\"onRegisterContent\"")
+                && !mc264HooksRaw.contains("\"onRegisterBlocks\"")
+                && !mc264HooksRaw.contains("\"onRegisterItems\"")
+                && !mc264HooksRaw.contains("\"onChunkLoad\"")
+                && !mc264HooksRaw.contains("\"onChunkUnload\""),
+            "Mc264Hooks does not invoke legacy BridgeAdapter hook callbacks");
+
+        // 1. Scan real 26.4.1 HOOK_* dispatch sites (Java + native runtime).
+        Set<Integer> dispatchedHooks = new java.util.TreeSet<>();
+        java.util.regex.Pattern javaDispatch = java.util.regex.Pattern.compile(
+            "\\b(?:dispatchIfActive|dispatchClientHookWithDimension)\\s*\\(\\s*HostAbi\\.(HOOK_[A-Z0-9_]+)\\s*\\)"
+        );
+        java.util.regex.Pattern mc264EvRef = java.util.regex.Pattern.compile(
+            "\\bHostAbi\\.(EV_[A-Z0-9_]+)\\b"
+        );
+        boolean mc264CallsInit = false;
+        boolean mc264CallsResize = false;
+
+        for (Path dir : List.of(mainDir, mc264Dir)) {
+            boolean isMc264 = dir.equals(mc264Dir);
+            List<Path> files;
+            try (java.util.stream.Stream<Path> st = Files.walk(dir)) {
+                files = st.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".java"))
+                    .sorted()
+                    .toList();
+            }
+            for (Path p : files) {
+                String fileName = p.getFileName().toString();
+                if ("HostAbi.java".equals(fileName)) {
+                    continue;
+                }
+                String stripped = stripCommentsAndStrings(Files.readString(p, StandardCharsets.UTF_8), true);
+                if ("HostCoreRuntime.java".equals(fileName)) {
+                    // Exclude legacy MarrowBridge.Hooks17/Dispatcher sink; 26.4.1 uses Mc264Adapter directly.
+                    stripped = removeBraceBlock(stripped, "private static final class BridgeAdapter");
+                }
+                java.util.regex.Matcher dm = javaDispatch.matcher(stripped);
+                while (dm.find()) {
+                    Integer bit = hookByName.get(dm.group(1));
+                    if (bit != null) {
+                        dispatchedHooks.add(bit);
+                    }
+                }
+                if (isMc264) {
+                    if (stripped.contains("runtime.init(")) {
+                        mc264CallsInit = true;
+                    }
+                    if (stripped.contains("runtime.onResize(")) {
+                        mc264CallsResize = true;
+                    }
+                    if (stripped.contains("onBlockEvent(")) {
+                        java.util.regex.Matcher em = mc264EvRef.matcher(stripped);
+                        while (em.find()) {
+                            Integer evKind = evByName.get(em.group(1));
+                            if (evKind != null) {
+                                long hb = WorldEventGate.hookBitForEvent(evKind);
+                                if (hb != 0L && Long.bitCount(hb) == 1) {
+                                    dispatchedHooks.add(Long.numberOfTrailingZeros(hb));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Native runtime self-dispatched hooks (excluding tests).
+        java.util.regex.Pattern rtDirectDispatch = java.util.regex.Pattern.compile(
+            "\\bdispatch_dynamic_mods(?:_with)?\\s*\\([^)]*\\bwire\\.(HOOK_[A-Z0-9_]+)\\b"
+        );
+        boolean rtCallsBmodInit = false;
+        boolean rtDispatchesConfigReload = false;
+        List<Path> rtFiles;
+        try (java.util.stream.Stream<Path> st = Files.walk(rtDir)) {
+            rtFiles = st.filter(p -> Files.isRegularFile(p)
+                    && p.toString().endsWith(".blood")
+                    && !p.getFileName().toString().contains("test"))
+                .sorted()
+                .toList();
+        }
+        for (Path p : rtFiles) {
+            String stripped = stripCommentsAndStrings(Files.readString(p, StandardCharsets.UTF_8), false);
+            java.util.regex.Matcher rm = rtDirectDispatch.matcher(stripped);
+            while (rm.find()) {
+                String hname = rm.group(1);
+                if ("HOOK_RESIZE".equals(hname) && !mc264CallsResize) {
+                    continue;
+                }
+                Integer bit = hookByName.get(hname);
+                if (bit != null) {
+                    dispatchedHooks.add(bit);
+                }
+            }
+            if (stripped.contains("wire.BMOD_OP_INIT") && stripped.contains("LoaderDyn.call(")) {
+                rtCallsBmodInit = true;
+            }
+            if (stripped.contains("let hook_bit: u64 = wire.HOOK_CONFIG_RELOAD")
+                && stripped.contains("rt_dispatch_config_reload_with")
+                && stripped.contains("loader_dispatch_target(")) {
+                rtDispatchesConfigReload = true;
+            }
+        }
+        if (mc264CallsInit && rtCallsBmodInit) {
+            dispatchedHooks.add(hookByName.get("HOOK_INIT"));
+        }
+        if (rtDispatchesConfigReload) {
+            dispatchedHooks.add(hookByName.get("HOOK_CONFIG_RELOAD"));
+        }
+
+        for (Map.Entry<Integer, String> e : hookNameByBit.entrySet()) {
+            int bit = e.getKey();
+            String name = e.getValue();
+            boolean wired = HostAbi.isHookWired(bit);
+            boolean dispatched = dispatchedHooks.contains(bit);
+            check(wired == dispatched,
+                "hook wiring drift for " + name + " (bit " + bit + "): schema="
+                    + (wired ? "Wired" : "SimOnly") + " actual="
+                    + (dispatched ? "dispatched" : "no 26.4.1 dispatch site"));
+        }
+
+        // 2. Scan real 26.4.1 CMD_* handlers in Mc264Adapter and HostCoreRuntime.
+        String adapterSrc = stripCommentsAndStrings(
+            Files.readString(mc264Dir.resolve("com/marrow/mc264/Mc264Adapter.java"), StandardCharsets.UTF_8), true);
+        String hcrSrc = stripCommentsAndStrings(
+            Files.readString(mainDir.resolve("com/marrow/hostcore/HostCoreRuntime.java"), StandardCharsets.UTF_8), true);
+
+        Set<Integer> serverHandled = new java.util.TreeSet<>();
+        Set<Integer> clientHandled = new java.util.TreeSet<>();
+        Set<Integer> adapterServerCases = new java.util.TreeSet<>();
+
+        String onServerBody = extractBraceBody(adapterSrc, "public boolean onServerCommand(");
+        String onClientBody = extractBraceBody(adapterSrc, "public boolean onClientCommand(");
+        collectDirectCmdMatches(onServerBody, cmdByName, adapterServerCases);
+        serverHandled.addAll(adapterServerCases);
+        collectDelegatedCmdMatches(onServerBody, mainDir, mc264Dir, cmdByName, serverHandled);
+        collectDirectCmdMatches(onClientBody, cmdByName, clientHandled);
+        collectDelegatedCmdMatches(onClientBody, mainDir, mc264Dir, cmdByName, clientHandled);
+
+        if (adapterSrc.contains("public boolean onApplyInventoryCommand(")
+            || adapterSrc.contains("public void onValidatedInventoryCommand(")) {
+            serverHandled.add(HostAbi.CMD_SET_PLAYER_SLOT);
+            serverHandled.add(HostAbi.CMD_SET_CARRIED);
+            serverHandled.add(HostAbi.CMD_DROP_ITEM);
+        }
+
+        String hcrServerBody = extractBraceBody(hcrSrc, "private void dispatchServerCommandRecord(");
+        String hcrClientBody = extractBraceBody(hcrSrc, "private void dispatchClientCommandRecord(");
+        collectInternalRuntimeCmdHandlers(hcrServerBody, cmdByName, serverHandled);
+        collectInternalRuntimeCmdHandlers(hcrClientBody, cmdByName, clientHandled);
+
+        // Cross-check compiled Mc264Adapter.onServerCommand switch cases when built with MARROW_MC264_CP.
+        if (adapterClass != null && Files.isRegularFile(adapterClass)) {
+            ClassModel am = ClassFile.of().parse(Files.readAllBytes(adapterClass));
+            Set<Integer> bytecodeCases = new java.util.TreeSet<>();
+            for (java.lang.classfile.MethodModel mm : am.methods()) {
+                if (!"onServerCommand".equals(mm.methodName().stringValue())) {
+                    continue;
+                }
+                mm.code().ifPresent(code -> {
+                    for (java.lang.classfile.CodeElement el : code) {
+                        if (el instanceof java.lang.classfile.instruction.LookupSwitchInstruction ls) {
+                            for (java.lang.classfile.instruction.SwitchCase sc : ls.cases()) {
+                                bytecodeCases.add(sc.caseValue());
+                            }
+                        } else if (el instanceof java.lang.classfile.instruction.TableSwitchInstruction ts) {
+                            for (java.lang.classfile.instruction.SwitchCase sc : ts.cases()) {
+                                bytecodeCases.add(sc.caseValue());
+                            }
+                        }
+                    }
+                });
+            }
+            check(bytecodeCases.equals(adapterServerCases),
+                "Mc264Adapter.onServerCommand bytecode switch cases " + bytecodeCases
+                    + " match source scan " + adapterServerCases);
+        }
+
+        for (Map.Entry<Integer, String> e : cmdNameByOp.entrySet()) {
+            int op = e.getKey();
+            String name = e.getValue();
+            boolean handled;
+            String domainLabel;
+            if (op == HostAbi.CMD_WRAP) {
+                domainLabel = "Shared";
+                handled = serverHandled.contains(op) && clientHandled.contains(op);
+            } else {
+                long bit = 1L << op;
+                if ((HostAbi.CMD_DOMAIN_SHARED_MASK & bit) != 0L) {
+                    domainLabel = "Shared";
+                    handled = serverHandled.contains(op) && clientHandled.contains(op);
+                } else if ((HostAbi.CMD_DOMAIN_CLIENT_MASK & bit) != 0L) {
+                    domainLabel = "Client";
+                    handled = clientHandled.contains(op);
+                } else if ((HostAbi.CMD_DOMAIN_SERVER_MASK & bit) != 0L) {
+                    domainLabel = "Server";
+                    handled = serverHandled.contains(op);
+                } else {
+                    throw new AssertionError("FAIL: command " + name + " (opcode " + op + ") missing from CMD_DOMAIN_*_MASK");
+                }
+            }
+            boolean wired = HostAbi.isCmdWired(op);
+            check(wired == handled,
+                "command wiring drift for " + name + " (opcode " + op + ", domain " + domainLabel + "): schema="
+                    + (wired ? "Wired" : "SimOnly") + " actual="
+                    + (handled ? "handled" : "unhandled"));
+        }
+    }
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
@@ -1010,6 +1488,7 @@ public final class Mc264HooksTest {
                 }
             }
         }
+        testHostWiringMatchesSchema(adapterClass);
         int sdlVerified = testHeadlessSdl3RealJar(jarPath);
         System.out.println("[Mc264HooksTest] PASS (" + checks + " checks, real264ClassesVerified=" + verified + ", realSdlClassesVerified=" + sdlVerified + ")");
     }
