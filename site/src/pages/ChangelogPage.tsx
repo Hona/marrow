@@ -1,13 +1,18 @@
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { PxArrowRight, PxChevronRight } from "../components/PixelIcons";
 import {
-  CHANGELOG_LIST,
   LATEST_STABLE,
   RELEASES_PAGE_URL,
   formatReleaseDate,
   type ChangelogEntry,
   type ChangelogSection,
 } from "../data/releaseData";
+import { CHANGELOG_ENTRIES } from "../generated/changelog";
+
+const CHANGELOG_LIST: readonly ChangelogEntry[] = CHANGELOG_ENTRIES as unknown as readonly ChangelogEntry[];
+
+/** Replaced on the client by vite.config.ts to preload the lazy chunk. */
+export function preloadChangelogPage(): void {}
 import { Link, useRoute } from "../lib/router";
 
 const TOKEN_RE = /(\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|`[^`]+`)/g;

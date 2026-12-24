@@ -2,6 +2,8 @@ import { useMemo, useState } from "react";
 import {
   CATALOG_MC_VERSION,
   CATALOG_PACKS,
+  DETAIL_MEDIA_SIZES,
+  mediaMiniThumb,
   mediaSrcSet,
   mediaThumb,
   MOD_BY_ID,
@@ -10,6 +12,7 @@ import {
   SHADER_BY_ID,
   type CatalogPack,
 } from "../data/catalogData";
+import { DetailStageVideo } from "../components/DetailStageVideo";
 import { InstallModal, type InstallTarget } from "../components/InstallModal";
 import { PxBook, PxCheck, PxCopy } from "../components/PixelIcons";
 import { Link, useRoute } from "../lib/router";
@@ -208,21 +211,25 @@ function PackDetail({ pack, isShared = false }: { pack: CatalogPack; isShared?: 
         <div className="mc-panel detail-media-panel">
           <div className="detail-stage is-wide">
             {pack.banner.videoWebm || pack.banner.videoMp4 ? (
-              <video
+              <DetailStageVideo
                 key={pack.banner.src}
                 poster={pack.banner.src}
-                autoPlay
-                loop
-                muted
-                playsInline
-                preload="metadata"
-                aria-label={pack.banner.alt}
-              >
-                {pack.banner.videoWebm && <source src={pack.banner.videoWebm} type="video/webm" />}
-                {pack.banner.videoMp4 && <source src={pack.banner.videoMp4} type="video/mp4" />}
-              </video>
+                alt={pack.banner.alt}
+                videoWebm={pack.banner.videoWebm}
+                videoMp4={pack.banner.videoMp4}
+              />
             ) : (
-              <img src={pack.banner.src} alt={pack.banner.alt} width={1280} height={720} fetchPriority="high" />
+              <img
+                src={mediaThumb(pack.banner.src)}
+                srcSet={mediaSrcSet(pack.banner.src)}
+                sizes={DETAIL_MEDIA_SIZES}
+                alt={pack.banner.alt}
+                width={1280}
+                height={720}
+                loading="eager"
+                decoding="sync"
+                fetchPriority="high"
+              />
             )}
           </div>
         </div>
@@ -240,7 +247,7 @@ function PackDetail({ pack, isShared = false }: { pack: CatalogPack; isShared?: 
               {mods.map((mod) => (
                 <Link key={mod.id} href={`/mods/${mod.id}/`} className="mc-row">
                   <div className="mc-row-thumb">
-                    {mod.cover ? <img src={mediaThumb(mod.cover.src)} alt="" width={640} height={360} loading="lazy" decoding="async" /> : <PxBook size={20} />}
+                    {mod.cover ? <img src={mediaMiniThumb(mod.cover.src)} alt="" width={240} height={135} loading="lazy" fetchPriority="low" decoding="async" /> : <PxBook size={20} />}
                   </div>
                   <div className="mc-row-copy">
                     <div className="mc-row-name">{mod.name}</div>

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { warmTopNav } from "../lib/prefetch";
 import { Link, useRoute } from "../lib/router";
 import { useStore } from "../lib/store";
 import { IconDiscord, IconGitHub, IconX } from "./Icons";
@@ -15,6 +16,45 @@ export function TopNav() {
     if (typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)) {
       setShortcut("⌘ K");
     }
+    // Warm /api/ and /docs/ only after a real user interaction so initial load stays untouched.
+    type IdleWin = Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const win = window as IdleWin;
+    let idleId = 0;
+    let timerId = 0;
+    const run = () => {
+      if (typeof win.requestIdleCallback === "function") {
+        idleId = win.requestIdleCallback(() => warmTopNav(), { timeout: 1000 });
+      } else {
+        timerId = window.setTimeout(warmTopNav, 120);
+      }
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onIntent);
+      window.removeEventListener("keydown", onIntent);
+      window.removeEventListener("touchstart", onIntent);
+      window.removeEventListener("pointerdown", onIntent);
+    };
+    const onIntent = () => {
+      cleanup();
+      if (document.readyState === "complete") {
+        run();
+      } else {
+        window.addEventListener("load", run, { once: true });
+      }
+    };
+    window.addEventListener("pointermove", onIntent, { passive: true, once: true });
+    window.addEventListener("keydown", onIntent, { passive: true, once: true });
+    window.addEventListener("touchstart", onIntent, { passive: true, once: true });
+    window.addEventListener("pointerdown", onIntent, { passive: true, once: true });
+    return () => {
+      cleanup();
+      window.removeEventListener("load", run);
+      if (idleId && typeof win.cancelIdleCallback === "function") win.cancelIdleCallback(idleId);
+      if (timerId) window.clearTimeout(timerId);
+    };
   }, []);
 
   useEffect(() => {
@@ -40,7 +80,7 @@ export function TopNav() {
   const isDownload = cleanPath === "/download";
 
   return (
-    <header className="topnav" data-menu-open={menuOpen || undefined}>
+    <header className="topnav" data-menu-open={menuOpen || undefined} onPointerEnter={warmTopNav} onFocus={warmTopNav}>
       <div className="wrap topnav-inner">
         <Link
           href="/"

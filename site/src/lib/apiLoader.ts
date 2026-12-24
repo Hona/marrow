@@ -1,5 +1,5 @@
 import {
-  MARROW_SDK_SEED,
+  API_METADATA,
   type ApiItem,
   type ApiKind,
   type ApiSearchTuple,
@@ -24,7 +24,8 @@ interface PkgChunkPayload {
 
 const VALID_KINDS = new Set<ApiKind>(["service", "fn", "struct", "enum", "const"]);
 
-const pkgDataCache = new Map<string, ApiItem[]>([["marrow", MARROW_SDK_SEED]]);
+const pkgFullCache = new Map<string, ApiItem[]>();
+const pkgSeedCache = new Map<string, ApiItem[]>();
 const pkgPromiseCache = new Map<string, Promise<ApiItem[]>>();
 
 let searchIndexData: ApiSearchEntry[] | null = null;
@@ -35,31 +36,50 @@ function isBrowser(): boolean {
 }
 
 /**
- * Returns synchronously cached API items for a package when available.
- * `"marrow"` is always pre-seeded for zero-waterfall SSR and initial `/api` hydration.
+ * Registers an inline initial seed for a package (used by ApiPage for `marrow`
+ * so SSR and first paint render synchronously without bundling the full SDK).
  */
-export function getCachedPackageApi(pkg: string): ApiItem[] | undefined {
-  return pkgDataCache.get(pkg);
+export function seedPackageApi(pkg: string, items: ApiItem[], complete: boolean): void {
+  if (pkgFullCache.has(pkg)) return;
+  if (complete) {
+    pkgFullCache.set(pkg, items);
+    pkgSeedCache.delete(pkg);
+  } else if (!pkgSeedCache.has(pkg)) {
+    pkgSeedCache.set(pkg, items);
+  }
 }
 
 /**
- * Loads `/data/api/pkg/<pkg>.json` with deduplicated in-memory promise caching.
- * Safe under SSR (returns `MARROW_SDK_SEED` for `"marrow"` and `[]` for other packages).
+ * Returns synchronously cached API items for a package (full chunk when loaded,
+ * otherwise the inline preview seed if registered).
+ */
+export function getCachedPackageApi(pkg: string): ApiItem[] | undefined {
+  return pkgFullCache.get(pkg) ?? pkgSeedCache.get(pkg);
+}
+
+/** Returns true when the complete (untrimmed) symbol list for `pkg` is in memory. */
+export function isPackageApiComplete(pkg: string): boolean {
+  return pkgFullCache.has(pkg);
+}
+
+/**
+ * Loads the complete `/data/api/pkg/<pkg>.json` chunk with deduplicated in-memory caching.
+ * Safe under SSR (returns any seeded items or `[]`).
  */
 export function loadPackageApi(pkg: string): Promise<ApiItem[]> {
-  const cached = pkgDataCache.get(pkg);
+  const cached = pkgFullCache.get(pkg);
   if (cached !== undefined) {
     return Promise.resolve(cached);
   }
   if (!isBrowser()) {
-    return Promise.resolve([]);
+    return Promise.resolve(pkgSeedCache.get(pkg) ?? []);
   }
   const inflight = pkgPromiseCache.get(pkg);
   if (inflight) {
     return inflight;
   }
 
-  const url = `/data/api/pkg/${encodeURIComponent(pkg)}.json`;
+  const url = `/data/api/pkg/${encodeURIComponent(pkg)}.json?v=${encodeURIComponent(API_METADATA.contentHash)}`;
   const req = fetch(url, { credentials: "same-origin" })
     .then(async (res) => {
       if (!res.ok) {
@@ -67,7 +87,8 @@ export function loadPackageApi(pkg: string): Promise<ApiItem[]> {
       }
       const raw = (await res.json()) as PkgChunkPayload | ApiItem[];
       const items = Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : [];
-      pkgDataCache.set(pkg, items);
+      pkgFullCache.set(pkg, items);
+      pkgSeedCache.delete(pkg);
       pkgPromiseCache.delete(pkg);
       return items;
     })
@@ -120,7 +141,7 @@ export function loadSearchIndex(): Promise<ApiSearchEntry[]> {
     return searchIndexPromise;
   }
 
-  const url = "/data/api/search-index.json";
+  const url = `/data/api/search-index.json?v=${encodeURIComponent(API_METADATA.contentHash)}`;
   searchIndexPromise = fetch(url, { credentials: "same-origin" })
     .then(async (res) => {
       if (!res.ok) {

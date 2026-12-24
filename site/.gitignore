@@ -8,3 +8,6 @@ src/generated/
 trailer/.cache/
 trailer/preview/
 public/media/bloodstream-demo.mp4
+public/media/registry/
+public/media/thumbs/registry/
+public/media/thumbs-sm/registry/

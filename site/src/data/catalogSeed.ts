@@ -165,11 +165,25 @@ const THUMB_FILES = new Set([
   "bs-264-makeup-marrow.webp",
 ]);
 
+/** Responsive sizes attribute for .detail-stage hero media (1032px desktop, 348px at 412px mobile). */
+export const DETAIL_MEDIA_SIZES = "(min-width: 1120px) 1032px, calc(100vw - 64px)";
+
+function hasMediaThumb(name: string): boolean {
+  return name.startsWith("registry/") || THUMB_FILES.has(name);
+}
+
 /** Returns the 640x360 WebP thumbnail path when one exists, else the original src. */
 export function mediaThumb(src: string): string {
   if (!src.startsWith("/media/")) return src;
   const name = src.slice("/media/".length);
-  return THUMB_FILES.has(name) ? `/media/thumbs/${name}` : src;
+  return hasMediaThumb(name) ? `/media/thumbs/${name}` : src;
+}
+
+/** Returns the 240x135 WebP micro-thumbnail path for gallery strips and compact rows. */
+export function mediaMiniThumb(src: string): string {
+  if (!src.startsWith("/media/")) return src;
+  const name = src.slice("/media/".length);
+  return hasMediaThumb(name) ? `/media/thumbs-sm/${name}` : src;
 }
 
 /** Returns a responsive 640w/1280w srcSet when a thumbnail exists, else undefined. */

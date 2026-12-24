@@ -671,6 +671,11 @@ button.api-dag-chip:hover {
   box-shadow: inset 2px 2px 0 #363636, inset -2px -2px 0 #101010;
 }
 
+.api-page .api-card:nth-of-type(n + 4) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
+}
+
 .api-page .api-card[data-target="true"] {
   border-color: var(--mc-ink);
 }

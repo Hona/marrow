@@ -1,4 +1,4 @@
-import { CHANGELOG_ENTRIES, REGISTRY_RUNTIME } from "../generated/registry";
+import { CHANGELOG_TAGS as RAW_CHANGELOG_TAGS, REGISTRY_RUNTIME } from "../generated/registry";
 import { CATALOG_MC_VERSION } from "./catalogSeed";
 
 export interface ChangelogGroup {
@@ -75,8 +75,7 @@ const rawRuntime = REGISTRY_RUNTIME as unknown as {
   releases?: readonly Record<string, unknown>[];
 };
 
-export const CHANGELOG_LIST: readonly ChangelogEntry[] = CHANGELOG_ENTRIES as unknown as readonly ChangelogEntry[];
-const CHANGELOG_TAGS = new Set(CHANGELOG_LIST.map((e) => e.tag).filter((t): t is string => Boolean(t)));
+const CHANGELOG_TAGS = new Set<string>(RAW_CHANGELOG_TAGS);
 
 export const RUNTIME_MC = rawRuntime.tracks?.latest || rawRuntime.mc || CATALOG_MC_VERSION;
 export const RUNTIME_LTS_MC = rawRuntime.tracks?.lts || null;

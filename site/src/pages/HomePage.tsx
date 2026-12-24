@@ -147,7 +147,7 @@ export function HomePage() {
             </p>
           </div>
           <ComingFromCodeBeat />
-          <div className="cf-band" aria-label="Migration guides">
+          <div className="cf-band" role="group" aria-label="Migration guides">
             <div className="cf-strip">
               <span className="cf-label">Coming from</span>
               <nav className="cf-links" aria-label="Popular migration guides">

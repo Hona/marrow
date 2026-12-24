@@ -116,11 +116,15 @@ const escapeHtml = (s: string) =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 
+const WS_RE = /\s+/y;
+const BLOOD_CACHE_MAX = 4096;
+const bloodCache = new Map<string, string>();
+
 function runRules(code: string, rules: [RegExp, Role | null][]): string {
   const runs: { role: Role | null; text: string }[] = [];
-  const push = (role: Role | null, text: string) => {
-    const last = runs.at(-1);
-    if (last && (last.role === role || (last.role && /^\s+$/.test(text)))) {
+  const push = (role: Role | null, text: string, isWs = false) => {
+    const last = runs.length > 0 ? runs[runs.length - 1] : undefined;
+    if (last && (last.role === role || (last.role && isWs))) {
       last.text += text;
     } else {
       runs.push({ role, text });
@@ -128,6 +132,16 @@ function runRules(code: string, rules: [RegExp, Role | null][]): string {
   };
   let i = 0;
   outer: while (i < code.length) {
+    const ch = code.charCodeAt(i);
+    if (ch === 32 || ch === 10 || ch === 9 || ch === 13) {
+      WS_RE.lastIndex = i;
+      const wm = WS_RE.exec(code);
+      if (wm) {
+        push(null, wm[0], true);
+        i += wm[0].length;
+        continue;
+      }
+    }
     for (const [re, role] of rules) {
       re.lastIndex = i;
       const m = re.exec(code);
@@ -173,6 +187,17 @@ export function highlightCode(code: string, lang: CodeLang = "blood"): string {
 }
 
 export function highlightBlood(code: string): string {
+  if (code.length <= 2000) {
+    const hit = bloodCache.get(code);
+    if (hit !== undefined) return hit;
+    const out = runRules(code, BLOOD_RULES);
+    if (bloodCache.size >= BLOOD_CACHE_MAX) {
+      const oldest = bloodCache.keys().next().value;
+      if (oldest !== undefined) bloodCache.delete(oldest);
+    }
+    bloodCache.set(code, out);
+    return out;
+  }
   return runRules(code, BLOOD_RULES);
 }
 

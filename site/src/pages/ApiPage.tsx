@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { PxChevronRight, PxClose, PxMenu, PxSearch } from "../components/PixelIcons";
 import { CopyButton, Keycap, StatusTag } from "../components/Primitives";
 import {
@@ -11,18 +11,27 @@ import {
   type PkgStat,
   type TierMeta,
 } from "../generated/apiManifest";
+import { MARROW_SDK_SEED, MARROW_SEED_COMPLETE, MARROW_SEED_LIMIT } from "../generated/marrowSeed";
 import {
   getCachedPackageApi,
   getCachedSearchIndex,
+  isPackageApiComplete,
   loadPackageApi,
   loadSearchIndex,
+  seedPackageApi,
   type ApiSearchEntry,
 } from "../lib/apiLoader";
 import { highlightBlood } from "../lib/highlight";
+import { canPrefetch } from "../lib/prefetch";
 import { useRoute } from "../lib/router";
 import "../styles/api-v2.css";
 
-const DEFAULT_VISIBLE = 40;
+seedPackageApi("marrow", MARROW_SDK_SEED, MARROW_SEED_COMPLETE);
+
+/** Replaced on the client by vite.config.ts to preload the lazy chunk. */
+export function preloadApiPage(): void {}
+
+const DEFAULT_VISIBLE = MARROW_SEED_LIMIT;
 const LOAD_MORE_STEP = 80;
 const INITIAL_USED_BY_LIMIT = 10;
 const TIER_FOLD_STORAGE_KEY = "marrow:api-tiers";
@@ -225,23 +234,24 @@ function matchesAll(text: string, tokens: readonly string[]): boolean {
 }
 
 function InlineDoc({ text }: { text: string }) {
+  if (!text.includes("`")) return text;
   const parts = text.split(/(`[^`]+`)/g);
   return (
     <>
       {parts.map((part, i) =>
-        part.startsWith("`") && part.endsWith("`") ? (
+        part.length >= 2 && part.startsWith("`") && part.endsWith("`") ? (
           <code key={i} className="inline-code">
             {part.slice(1, -1)}
           </code>
         ) : (
-          <span key={i}>{part}</span>
+          part || null
         )
       )}
     </>
   );
 }
 
-function SymbolCard({
+const SymbolCard = memo(function SymbolCard({
   item,
   isTarget,
   isExpanded,
@@ -249,16 +259,20 @@ function SymbolCard({
   showPkg = false,
   onToggleExpand,
   onAnchor,
+  onWarmFull,
 }: {
   item: ApiItem;
   isTarget: boolean;
   isExpanded: boolean;
   showAllMethods: boolean;
   showPkg?: boolean;
-  onToggleExpand: (id: string) => void;
+  onToggleExpand: (id: string, pkgName: string, needsFull: boolean) => void;
   onAnchor: (id: string) => void;
+  onWarmFull?: (pkgName: string) => void;
 }) {
-  const totalMethods = item.methods?.length ?? 0;
+  const loadedMethods = item.methods?.length ?? 0;
+  const totalMethods = item.methodCount ?? loadedMethods;
+  const hasTruncatedMethods = totalMethods > loadedMethods;
   const hasManyMethods = totalMethods > 6;
   const methodsId = `${item.id}-methods`;
   const methods = item.methods
@@ -349,9 +363,15 @@ function SymbolCard({
                     ? `Show fewer methods for ${item.name}`
                     : `Show all ${totalMethods} methods for ${item.name}`
                 }
-                onClick={() => onToggleExpand(item.id)}
+                onPointerEnter={hasTruncatedMethods && onWarmFull ? () => onWarmFull(item.pkg) : undefined}
+                onFocus={hasTruncatedMethods && onWarmFull ? () => onWarmFull(item.pkg) : undefined}
+                onClick={() => onToggleExpand(item.id, item.pkg, hasTruncatedMethods)}
               >
-                {isExpanded ? "Show fewer methods" : `Show all ${totalMethods} methods`}
+                {isExpanded
+                  ? hasTruncatedMethods
+                    ? `Loading all ${totalMethods} methods...`
+                    : "Show fewer methods"
+                  : `Show all ${totalMethods} methods`}
               </button>
             </div>
           )}
@@ -394,7 +414,7 @@ function SymbolCard({
       )}
     </section>
   );
-}
+});
 
 export function ApiPage() {
   const { path: routePath, hash: routeHash, navigate } = useRoute();
@@ -628,14 +648,17 @@ export function ApiPage() {
     };
   }, [syncFromLocation]);
 
-  // Fetch per-package JSON chunk when viewing an uncached package.
-  const ensurePackageLoaded = useCallback((targetPkg: string) => {
+  // Fetch per-package JSON chunk when viewing an uncached package (or upgrading a preview seed).
+  const ensurePackageLoaded = useCallback((targetPkg: string, requireFull = false) => {
     if (targetPkg === "all" || !PKG_BY_NAME.has(targetPkg)) {
       setPkgLoading(null);
       setPkgError(null);
       return;
     }
-    if (getCachedPackageApi(targetPkg) !== undefined) {
+    const alreadyReady = requireFull
+      ? isPackageApiComplete(targetPkg)
+      : getCachedPackageApi(targetPkg) !== undefined;
+    if (alreadyReady) {
       setPkgLoading((cur) => (cur === targetPkg ? null : cur));
       setPkgError(null);
       return;
@@ -658,14 +681,44 @@ export function ApiPage() {
       });
   }, []);
 
+  const warmPackage = useCallback((targetPkg: string) => {
+    if (!canPrefetch() || targetPkg === "all" || !PKG_BY_NAME.has(targetPkg)) return;
+    if (isPackageApiComplete(targetPkg)) return;
+    loadPackageApi(targetPkg)
+      .then(() => {
+        if (mountedRef.current && pkgRef.current === targetPkg) {
+          setCacheTick((t) => t + 1);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     if (pkg !== "all") {
-      ensurePackageLoaded(pkg);
+      ensurePackageLoaded(pkg, kind !== "all" || visibleLimit > DEFAULT_VISIBLE);
     } else {
       setPkgLoading(null);
       setPkgError(null);
     }
-  }, [pkg, ensurePackageLoaded]);
+  }, [pkg, kind, visibleLimit, ensurePackageLoaded]);
+
+  // Quietly upgrade the inline marrow preview seed after the user first interacts on /api/.
+  useEffect(() => {
+    if (pkg !== "marrow" || isPackageApiComplete("marrow")) return;
+    const onInteract = () => {
+      cleanup();
+      warmPackage("marrow");
+    };
+    const cleanup = () => {
+      window.removeEventListener("scroll", onInteract);
+      window.removeEventListener("pointerdown", onInteract);
+      window.removeEventListener("keydown", onInteract);
+    };
+    window.addEventListener("scroll", onInteract, { passive: true, once: true });
+    window.addEventListener("pointerdown", onInteract, { passive: true, once: true });
+    window.addEventListener("keydown", onInteract, { passive: true, once: true });
+    return cleanup;
+  }, [pkg, warmPackage]);
 
   const trimmedQuery = query.trim();
   const hasQuery = trimmedQuery.length > 0;
@@ -697,9 +750,10 @@ export function ApiPage() {
   // Fetch lazy search-index.json only when the user types in the /api search box.
   useEffect(() => {
     if (!hasQuery) return;
+    if (!isPackageApiComplete("marrow")) warmPackage("marrow");
     if (searchEntries !== null) return;
     fetchSearchIndex();
-  }, [hasQuery, searchEntries, fetchSearchIndex]);
+  }, [hasQuery, searchEntries, fetchSearchIndex, warmPackage]);
 
   // Keyboard shortcut `/` to focus search input (closes mobile sheet if open).
   useEffect(() => {
@@ -749,11 +803,16 @@ export function ApiPage() {
     };
   }, [pkgOpen]);
 
-  // Active package's full items (synchronous for marrow & already-cached packages).
+  // Active package's items (synchronous preview seed for marrow, full chunk once loaded).
   const activePkgItems = useMemo(() => {
     if (pkg === "all") return undefined;
     void cacheTick;
     return getCachedPackageApi(pkg);
+  }, [pkg, cacheTick]);
+  const isActivePkgComplete = useMemo(() => {
+    if (pkg === "all") return true;
+    void cacheTick;
+    return isPackageApiComplete(pkg);
   }, [pkg, cacheTick]);
 
   // Resolve pending deep-link target once its package items have loaded.
@@ -765,6 +824,10 @@ export function ApiPage() {
 
     const target = activePkgItems.find((it) => it.id === pendingTargetId);
     if (!target) {
+      if (!isActivePkgComplete) {
+        if (!pkgError) ensurePackageLoaded(pkg, true);
+        return;
+      }
       setMissingAnchorId(pendingTargetId);
       setPendingTargetId(null);
       return;
@@ -797,7 +860,7 @@ export function ApiPage() {
       setPendingTargetId((cur) => (cur === pendingTargetId ? null : cur));
     });
     return () => cancelAnimationFrame(raf);
-  }, [pendingTargetId, activePkgItems, pkg, kind, visibleLimit]);
+  }, [pendingTargetId, activePkgItems, isActivePkgComplete, pkgError, ensurePackageLoaded, pkg, kind, visibleLimit]);
 
   const activePkgMeta = pkg !== "all" ? PKG_BY_NAME.get(pkg) : undefined;
   const activeTierMeta = selectedTier !== null ? getTierMeta(selectedTier) : undefined;
@@ -963,9 +1026,13 @@ export function ApiPage() {
     [replaceApiUrl]
   );
 
-  const handleToggleExpand = useCallback((id: string) => {
-    setExpanded((e) => ({ ...e, [id]: !e[id] }));
-  }, []);
+  const handleToggleExpand = useCallback(
+    (id: string, pkgName: string, needsFull: boolean) => {
+      if (needsFull) ensurePackageLoaded(pkgName, true);
+      setExpanded((e) => ({ ...e, [id]: !e[id] }));
+    },
+    [ensurePackageLoaded]
+  );
 
   const visiblePkgItems = useMemo(() => filteredPkgItems.slice(0, visibleLimit), [filteredPkgItems, visibleLimit]);
   const visibleSearchMatches = useMemo(() => searchMatches.slice(0, visibleLimit), [searchMatches, visibleLimit]);
@@ -1001,13 +1068,23 @@ export function ApiPage() {
     [cacheTick]
   );
 
-  const isPackageLoading = !hasQuery && pkg !== "all" && activePkgItems === undefined && !pkgError && (pkgLoading === pkg || PKG_BY_NAME.has(pkg));
   const expectedPkgCount = activePkgMeta
     ? kind === "all"
       ? activePkgMeta.itemCount
       : (activePkgMeta.kinds[kind] ?? 0)
     : 0;
-  const pkgCountTotal = isPackageLoading ? expectedPkgCount : filteredPkgItems.length;
+  const isSeedAwaitingFilter =
+    !hasQuery &&
+    pkg !== "all" &&
+    !isActivePkgComplete &&
+    kind !== "all" &&
+    filteredPkgItems.length === 0 &&
+    expectedPkgCount > 0 &&
+    !pkgError;
+  const isPackageLoading =
+    isSeedAwaitingFilter ||
+    (!hasQuery && pkg !== "all" && activePkgItems === undefined && !pkgError && (pkgLoading === pkg || PKG_BY_NAME.has(pkg)));
+  const pkgCountTotal = isPackageLoading || !isActivePkgComplete ? expectedPkgCount : filteredPkgItems.length;
   const pkgCountShown = isPackageLoading ? Math.min(visibleLimit, expectedPkgCount) : visiblePkgItems.length;
 
   return (
@@ -1126,7 +1203,14 @@ export function ApiPage() {
           )}
         </div>
 
-        <div className="tabs" role="tablist" aria-label="Filter by symbol kind">
+        <div
+          className="tabs"
+          role="tablist"
+          aria-label="Filter by symbol kind"
+          onPointerEnter={() => {
+            if (pkg !== "all") warmPackage(pkg);
+          }}
+        >
           {KINDS.map((k) => (
             <button
               key={k.id}
@@ -1268,6 +1352,8 @@ export function ApiPage() {
                               data-active={isSelected}
                               aria-pressed={isSelected}
                               title={`${p.path} (${p.itemCount} symbols)`}
+                              onPointerEnter={() => warmPackage(p.pkg)}
+                              onFocus={() => warmPackage(p.pkg)}
                               onClick={() => selectPackage(p.pkg)}
                             >
                               <span className="api-pkg-name mono">{p.pkg}</span>
@@ -1343,7 +1429,7 @@ export function ApiPage() {
                   </span>
                 </div>
 
-                <div className="api-dag" aria-label="Package dependencies">
+                <div className="api-dag" role="group" aria-label="Package dependencies">
                   <div className="api-dag-row">
                     <span className="api-dag-label">
                       Depends on <span className="mono tnum">({activePkgMeta.deps.length})</span>
@@ -1496,6 +1582,7 @@ export function ApiPage() {
                         showPkg={true}
                         onToggleExpand={handleToggleExpand}
                         onAnchor={handleAnchor}
+                        onWarmFull={warmPackage}
                       />
                     );
                   }
@@ -1550,6 +1637,8 @@ export function ApiPage() {
                     key={p.pkg}
                     type="button"
                     className="api-overview-card"
+                    onPointerEnter={() => warmPackage(p.pkg)}
+                    onFocus={() => warmPackage(p.pkg)}
                     onClick={() => selectPackage(p.pkg, { scrollToCards: true })}
                   >
                     <div className="api-overview-top">
@@ -1615,17 +1704,25 @@ export function ApiPage() {
                   showAllMethods={false}
                   onToggleExpand={handleToggleExpand}
                   onAnchor={handleAnchor}
+                  onWarmFull={warmPackage}
                 />
               ))}
-              {filteredPkgItems.length > visiblePkgItems.length && (
+              {pkgCountTotal > visiblePkgItems.length && (
                 <div className="api-trunc-note">
-                  Showing first {visiblePkgItems.length} of {filteredPkgItems.length} symbols.{" "}
+                  Showing first {visiblePkgItems.length} of {pkgCountTotal} symbols.{" "}
                   <button
                     type="button"
                     className="whisper"
-                    onClick={() => setVisibleLimit((n) => n + LOAD_MORE_STEP)}
+                    onPointerEnter={() => warmPackage(pkg)}
+                    onFocus={() => warmPackage(pkg)}
+                    onClick={() => {
+                      if (!isActivePkgComplete) ensurePackageLoaded(pkg, true);
+                      setVisibleLimit((n) => n + LOAD_MORE_STEP);
+                    }}
                   >
-                    Show more
+                    {!isActivePkgComplete && pkgLoading === pkg && visibleLimit > visiblePkgItems.length
+                      ? "Loading..."
+                      : "Show more"}
                   </button>
                 </div>
               )}

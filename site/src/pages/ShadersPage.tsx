@@ -6,6 +6,8 @@ import {
   clampLookParams,
   LOOK_TONEMAP_LABELS,
   lookApproxCssFilter,
+  DETAIL_MEDIA_SIZES,
+  mediaMiniThumb,
   mediaSrcSet,
   mediaThumb,
   SHADER_BY_ID,
@@ -61,13 +63,32 @@ export function lookParamsToQuery(name: string, summary: string, p: LookParams):
   return q.toString();
 }
 
-export function LookApproxPane({ src, params, alt }: { src: string; params: LookParams; alt: string }) {
+export function LookApproxPane({
+  src,
+  params,
+  alt,
+  eager = false,
+  sizes = CARD_SIZES,
+}: {
+  src: string;
+  params: LookParams;
+  alt: string;
+  eager?: boolean;
+  sizes?: string;
+}) {
   return (
     <div style={{ position: "relative", width: "100%", height: "100%" }}>
       <img
         className="stage-media"
-        src={src}
+        src={mediaThumb(src)}
+        srcSet={mediaSrcSet(src)}
+        sizes={sizes}
         alt={alt}
+        width={1280}
+        height={720}
+        loading={eager ? "eager" : "lazy"}
+        fetchPriority="low"
+        decoding={eager ? "sync" : "async"}
         draggable={false}
         style={{ filter: lookApproxCssFilter(params) }}
       />
@@ -269,7 +290,7 @@ function ShadersCatalog() {
                                 alt: `${s.name} Bloodstream Look`,
                                 eager: isFirst,
                               }
-                            : <LookApproxPane src={s.beforeSrc} params={s.params} alt={`${s.name} preview`} />
+                            : <LookApproxPane src={s.beforeSrc} params={s.params} alt={`${s.name} preview`} eager={isFirst} sizes={CARD_SIZES} />
                         }
                         leftLabel="Vanilla"
                         rightLabel={s.name}
@@ -400,13 +421,17 @@ function SignatureShaderDetail({ shader }: { shader: SignatureShader }) {
               <SplitCompare
                 key={activeSlide.src}
                 left={{
-                  src: activeSlide.beforeSrc,
+                  src: mediaThumb(activeSlide.beforeSrc),
+                  srcSet: mediaSrcSet(activeSlide.beforeSrc),
+                  sizes: DETAIL_MEDIA_SIZES,
                   alt: activeSlide.beforeAlt ?? shader.beforeAlt,
                   eager: true,
                   priority: slideIdx === 0,
                 }}
                 right={{
-                  src: activeSlide.src,
+                  src: mediaThumb(activeSlide.src),
+                  srcSet: mediaSrcSet(activeSlide.src),
+                  sizes: DETAIL_MEDIA_SIZES,
                   alt: activeSlide.alt,
                   eager: true,
                 }}
@@ -417,17 +442,21 @@ function SignatureShaderDetail({ shader }: { shader: SignatureShader }) {
               />
             ) : (
               <img
-                src={activeSlide.src}
+                src={mediaThumb(activeSlide.src)}
+                srcSet={mediaSrcSet(activeSlide.src)}
+                sizes={DETAIL_MEDIA_SIZES}
                 alt={activeSlide.alt}
                 width={1280}
                 height={720}
+                loading="eager"
+                decoding="sync"
                 fetchPriority="high"
               />
             )}
           </div>
           <div className="detail-media-bar">
             {slides.length > 1 && (
-              <div className="detail-thumbs" aria-label="Screenshots">
+              <div className="detail-thumbs" role="group" aria-label="Screenshots">
                 {slides.map((item, i) => (
                   <button
                     key={item.src}
@@ -437,7 +466,7 @@ function SignatureShaderDetail({ shader }: { shader: SignatureShader }) {
                     onClick={() => setSlideIdx(i)}
                     aria-label={`View ${i + 1}: ${item.alt}`}
                   >
-                    <img src={mediaThumb(item.src)} alt="" width={640} height={360} loading="lazy" decoding="async" />
+                    <img src={mediaMiniThumb(item.src)} alt="" width={240} height={135} loading="lazy" fetchPriority="low" decoding="async" />
                   </button>
                 ))}
               </div>
@@ -592,11 +621,32 @@ function ShaderDetail({ shader, isShared = false }: { shader: CatalogShader; isS
         <div className="mc-panel detail-media-panel">
           <div className="detail-stage">
             <SplitCompare
-              left={{ src: shader.beforeSrc, alt: lookBeforeAlt(shader.beforeSrc), eager: true }}
+              left={{
+                src: mediaThumb(shader.beforeSrc),
+                srcSet: mediaSrcSet(shader.beforeSrc),
+                sizes: DETAIL_MEDIA_SIZES,
+                alt: lookBeforeAlt(shader.beforeSrc),
+                eager: true,
+                priority: true,
+              }}
               right={
                 shader.afterSrc
-                  ? { src: shader.afterSrc, alt: `${shader.name} Bloodstream Look`, eager: true }
-                  : <LookApproxPane src={shader.beforeSrc} params={shader.params} alt={`${shader.name} preview`} />
+                  ? {
+                      src: mediaThumb(shader.afterSrc),
+                      srcSet: mediaSrcSet(shader.afterSrc),
+                      sizes: DETAIL_MEDIA_SIZES,
+                      alt: `${shader.name} Bloodstream Look`,
+                      eager: true,
+                    }
+                  : (
+                      <LookApproxPane
+                        src={shader.beforeSrc}
+                        params={shader.params}
+                        alt={`${shader.name} preview`}
+                        eager
+                        sizes={DETAIL_MEDIA_SIZES}
+                      />
+                    )
               }
               leftLabel="Vanilla"
               rightLabel={shader.name}
@@ -636,7 +686,7 @@ function ShaderDetail({ shader, isShared = false }: { shader: CatalogShader; isS
                   {usedByPacks.map((pack) => (
                     <Link key={pack.id} href={`/packs/${pack.id}/`} className="mc-row">
                       <div className="mc-row-thumb">
-                        <img src={mediaThumb(pack.banner.src)} alt="" width={640} height={360} loading="lazy" decoding="async" />
+                        <img src={mediaMiniThumb(pack.banner.src)} alt="" width={240} height={135} loading="lazy" fetchPriority="low" decoding="async" />
                       </div>
                       <div className="mc-row-copy">
                         <div className="mc-row-name">{pack.name}</div>

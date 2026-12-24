@@ -2,19 +2,25 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { Footer } from "./components/Footer";
 import { TopNav } from "./components/TopNav";
 import { MOD_BY_ID, PACK_BY_ID, SHADER_BY_ID, SIGNATURE_SHADER_BY_ID } from "./data/catalogData";
+import { registerRoutePreloader } from "./lib/prefetch";
 import { RouterProvider, useRoute } from "./lib/router";
 import { StoreProvider, useStore } from "./lib/store";
-// Synchronous in SSR; wrapped behind React.lazy on the client via vite.config.ts.
-import { ApiPage } from "./pages/ApiPage";
-import { ChangelogPage } from "./pages/ChangelogPage";
+// Synchronous in SSR; code-split with instant-sync preload on the client via vite.config.ts.
+import { ApiPage, preloadApiPage } from "./pages/ApiPage";
+import { ChangelogPage, preloadChangelogPage } from "./pages/ChangelogPage";
 import { DownloadPage } from "./pages/DownloadPage";
 import { HomePage } from "./pages/HomePage";
 import { ModsPage } from "./pages/ModsPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { PacksPage } from "./pages/PacksPage";
-import { PlaygroundPage } from "./pages/PlaygroundPage";
+import { PlaygroundPage, preloadPlaygroundPage } from "./pages/PlaygroundPage";
 import { ShadersPage } from "./pages/ShadersPage";
-import { SubmitPage } from "./pages/SubmitPage";
+import { SubmitPage, preloadSubmitPage } from "./pages/SubmitPage";
+
+registerRoutePreloader("/api", preloadApiPage);
+registerRoutePreloader("/changelog", preloadChangelogPage);
+registerRoutePreloader("/submit", preloadSubmitPage);
+registerRoutePreloader("/playground", preloadPlaygroundPage);
 
 const LazyCommandPalette = lazy(() =>
   import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette }))
@@ -27,6 +33,21 @@ function ApiPageFallback() {
         <div className="api-head">
           <h1 className="docs-h1">API reference</h1>
           <p className="sec-sub">Loading package index...</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PageFallback({ title }: { title: string }) {
+  return (
+    <div className="cat-shell">
+      <div className="wrap cat-page">
+        <div className="cat-head">
+          <div>
+            <h1 className="cat-title">{title}</h1>
+            <p className="cat-sub">Loading...</p>
+          </div>
         </div>
       </div>
     </div>
@@ -87,8 +108,20 @@ function PageSwitch() {
   if (cleanPath === "/shaders") return <ShadersPage />;
   if (cleanPath.startsWith("/shaders/")) return <ShadersPage slug={cleanPath.slice("/shaders/".length)} />;
   if (cleanPath === "/download") return <DownloadPage />;
-  if (cleanPath === "/changelog") return <ChangelogPage />;
-  if (cleanPath === "/submit") return <SubmitPage />;
+  if (cleanPath === "/changelog") {
+    return (
+      <Suspense fallback={<PageFallback title="Changelog" />}>
+        <ChangelogPage />
+      </Suspense>
+    );
+  }
+  if (cleanPath === "/submit") {
+    return (
+      <Suspense fallback={<PageFallback title="Submit" />}>
+        <SubmitPage />
+      </Suspense>
+    );
+  }
   if (cleanPath === "/api") {
     return (
       <Suspense fallback={<ApiPageFallback />}>
@@ -96,7 +129,13 @@ function PageSwitch() {
       </Suspense>
     );
   }
-  if (cleanPath === "/playground") return <PlaygroundPage />;
+  if (cleanPath === "/playground") {
+    return (
+      <Suspense fallback={<PageFallback title="Playground" />}>
+        <PlaygroundPage />
+      </Suspense>
+    );
+  }
   return <NotFoundPage />;
 }
 

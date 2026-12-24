@@ -10,6 +10,7 @@ import {
   derivePermissionsFromCaps,
   LOOK_TONEMAP_LABELS,
   LOOK_TONEMAPS,
+  mediaMiniThumb,
   mediaThumb,
   MOD_BY_ID,
   MOD_CATEGORIES,
@@ -28,13 +29,19 @@ import {
 } from "../data/catalogData";
 import { PxBook, PxCheck, PxCopy } from "../components/PixelIcons";
 import { SplitCompare } from "../components/SplitCompare";
-import { formatBytes } from "../lib/blake3";
-import {
-  inspectMarrowArchive,
-  MAX_ARCHIVE_BYTES,
-  REGISTRY_ID_RE,
-  type InspectedMarrowArchive,
-} from "../lib/marrowArchive";
+import type { InspectedMarrowArchive } from "../lib/marrowArchive";
+
+const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+const REGISTRY_ID_RE = /^[a-z][a-z0-9-]{1,62}$/;
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/** Replaced on the client by vite.config.ts to preload the lazy chunk. */
+export function preloadSubmitPage(): void {}
 import { Link, useRoute } from "../lib/router";
 import { LookApproxPane, lookParamsToQuery } from "./ShadersPage";
 
@@ -164,8 +171,11 @@ function SubmitModForm() {
       return;
     }
     try {
-      const buf = new Uint8Array(await file.arrayBuffer());
-      const info = await inspectMarrowArchive(buf);
+      const [rawBuf, { inspectMarrowArchive }] = await Promise.all([
+        file.arrayBuffer(),
+        import("../lib/marrowArchive"),
+      ]);
+      const info = await inspectMarrowArchive(new Uint8Array(rawBuf));
       if (seq !== dropSeqRef.current) return;
       setCodeFile({ name: file.name, info });
       if (info.ok) {
@@ -429,7 +439,7 @@ function SubmitModForm() {
                 ].join(" · ")}
               </div>
 
-              <div className="mc-well wb-manifest" aria-label="Permissions from marrow.blood">
+              <div className="mc-well wb-manifest" role="group" aria-label="Permissions from marrow.blood">
                 <div className="wb-label-row">
                   <span className="rail-safe" style={{ marginBottom: 0 }}>
                     <span className="mc-dot" data-tone={needsPcAccess ? "warn" : undefined} />
@@ -886,7 +896,7 @@ function BuildPackForm({ params }: { params: URLSearchParams }) {
                     {checked && <PxCheck size={10} />}
                   </span>
                   <div className="mc-row-thumb">
-                    {mod.cover ? <img src={mediaThumb(mod.cover.src)} alt="" width={640} height={360} loading="lazy" decoding="async" /> : <PxBook size={20} />}
+                    {mod.cover ? <img src={mediaMiniThumb(mod.cover.src)} alt="" width={240} height={135} loading="lazy" fetchPriority="low" decoding="async" /> : <PxBook size={20} />}
                   </div>
                   <div className="mc-row-copy">
                     <div className="mc-row-name">{mod.name}</div>
