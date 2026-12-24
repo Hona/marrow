@@ -1,0 +1,764 @@
+{
+  "version": 1,
+  "id": "04_machine_gui_conservation",
+  "title": "Alloy Smelter GUI Mouse Grab, Camera Lock, and Item Conservation",
+  "description": "Opens enderio:alloy_smelter with 16x minecraft:iron_ingot in hotbar.1 (slot_33), performs real GUI-space clicks, relative mouse movement, right-click split, and empty-backdrop click, asserting mouse stays ungrabbed, attack key stays up, yaw/pitch do not drift, block stays intact, and Escape with a carried stack refunds all 16 ingots with zero dupe or void.",
+  "mods": [
+    "bloodstream",
+    "enderio",
+    "jei",
+    "laserio",
+    "mekanism",
+    "refinedstorage"
+  ],
+  "mc_versions": [
+    "26.4.1"
+  ],
+  "strict_input": true,
+  "strict_logs": true,
+  "allow_log_patterns": [
+    "Failed to fetch user properties",
+    "Failed to fetch Realms feature flags",
+    "loader_get_json: Failed to open JSON file"
+  ],
+  "seed": "0x6D6172726F77",
+  "seed_u64": 120265299357559,
+  "viewport": [
+    1280,
+    720
+  ],
+  "gui_scale": 2,
+  "env": {
+    "ALSOFT_DRIVERS": "null"
+  },
+  "options": {
+    "tutorialStep": "none",
+    "narrator": 0,
+    "soundCategory_master": 0,
+    "guiScale": 2,
+    "overrideWidth": 1280,
+    "overrideHeight": 720,
+    "renderClouds": "false",
+    "graphicsMode": 1,
+    "bobView": false,
+    "fov": 70,
+    "gamma": 0.5,
+    "pauseOnLostFocus": false
+  },
+  "world": {
+    "name": "marrow_playtest",
+    "preset": "superflat",
+    "mode": "creative",
+    "cheats": true,
+    "time": 6000,
+    "weather": "clear"
+  },
+  "preamble": [
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule send_command_feedback false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule command_block_output false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule show_advancement_messages false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule advance_time false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule advance_weather false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_mobs false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_phantoms false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_wandering_traders false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_patrols false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule immediate_respawn true"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule block_drops true"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/time set 6000"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/weather clear 1000000"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/difficulty peaceful"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamemode creative @p"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=!minecraft:player]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -16,
+          63,
+          -16
+        ],
+        "max": [
+          16,
+          63,
+          16
+        ],
+        "id": "minecraft:smooth_stone"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -16,
+          64,
+          -16
+        ],
+        "max": [
+          16,
+          76,
+          16
+        ],
+        "id": "minecraft:air"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          0.5
+        ],
+        "yaw": 0,
+        "pitch": 15,
+        "dim": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 10
+      }
+    }
+  ],
+  "steps": [
+    {
+      "type": "wait_state",
+      "field": "client.ready",
+      "value": true,
+      "timeout_ms": 15000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "give",
+        "id": "enderio:alloy_smelter",
+        "count": 1
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 28.4,
+        "dim": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        0,
+        64,
+        2
+      ],
+      "block": "enderio:alloy_smelter",
+      "props": {
+        "facing": "north"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamemode survival @p"
+      },
+      "phase": "setup"
+    },
+    {
+      "type": "wait_state",
+      "field": "server.player.game_mode",
+      "value": "survival",
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with minecraft:iron_ingot 16"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          -0.5
+        ],
+        "yaw": 0,
+        "pitch": 22,
+        "dim": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:iron_ingot",
+      "expected": 16
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "open_gui"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:enderio/eio.alloy.panel",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "state_eq",
+      "field": "client.mouse_grabbed",
+      "value": false
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "04_alloy_gui_open.png",
+      "phase": "open_gui"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "04_alloy_gui_open.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_33",
+      "button": "left",
+      "phase": "move_and_split"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "relative": true,
+        "dx": 240,
+        "dy": 90,
+        "space": "gui"
+      },
+      "phase": "move_and_split",
+      "note": "Relative mouse move while GUI is open must not rotate camera."
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_1",
+      "button": "left",
+      "phase": "move_and_split"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_1",
+      "button": "right",
+      "phase": "move_and_split"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_2",
+      "button": "left",
+      "phase": "move_and_split"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 40,
+        "y": 180,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "backdrop_click",
+      "note": "Click empty backdrop outside panel and JEI."
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "state_eq",
+      "field": "client.mouse_grabbed",
+      "value": false
+    },
+    {
+      "type": "state_eq",
+      "field": "client.key_attack_down",
+      "value": false
+    },
+    {
+      "type": "state_near",
+      "field": "client.player.yaw",
+      "expected": 0,
+      "epsilon": 0.01
+    },
+    {
+      "type": "state_near",
+      "field": "client.player.pitch",
+      "expected": 22,
+      "epsilon": 0.01
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        0,
+        64,
+        2
+      ],
+      "block": "enderio:alloy_smelter"
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:iron_ingot",
+      "expected": 16,
+      "include_tree_ids": [
+        "mod:enderio/eio.alloy.slot_0",
+        "mod:enderio/eio.alloy.slot_1",
+        "mod:enderio/eio.alloy.slot_2",
+        "mod:enderio/eio.alloy.slot_3",
+        "mod:enderio/eio.alloy.slot_4"
+      ],
+      "note": "Sums only machine slots 0..4 to avoid double-counting mirrored player inventory slots 5..40."
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "04_alloy_gui_split.png",
+      "phase": "backdrop_click"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "04_alloy_gui_split.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_2",
+      "button": "left",
+      "phase": "esc_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_1",
+      "button": "left",
+      "phase": "esc_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:enderio/eio.alloy.slot_1",
+      "button": "left",
+      "phase": "esc_refund"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "esc_refund",
+      "note": "Closing with carried stack must refund items with zero loss."
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "type": "wait_state",
+      "field": "client.mouse_grabbed",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "state_eq",
+      "field": "server.player.carried.count",
+      "value": 0
+    },
+    {
+      "type": "item_total_eq",
+      "item": "minecraft:iron_ingot",
+      "expected": 16
+    },
+    {
+      "type": "state_near",
+      "field": "client.player.yaw",
+      "expected": 0,
+      "epsilon": 0.01
+    },
+    {
+      "type": "state_near",
+      "field": "client.player.pitch",
+      "expected": 22,
+      "epsilon": 0.01
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        0,
+        64,
+        2
+      ],
+      "block": "enderio:alloy_smelter"
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "04_alloy_after_esc.png",
+      "phase": "esc_refund"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "04_alloy_after_esc.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamemode creative @p"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    }
+  ],
+  "assertions": [
+    {
+      "type": "state_eq",
+      "field": "trap_count",
+      "value": 0
+    },
+    {
+      "type": "state_eq",
+      "field": "quarantined_count",
+      "value": 0
+    }
+  ]
+}

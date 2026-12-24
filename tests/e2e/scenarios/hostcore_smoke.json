@@ -60,7 +60,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/gamerule sendCommandFeedback false"
+        "text": "/gamerule send_command_feedback false"
       }
     },
     {
@@ -68,7 +68,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/gamerule commandBlockOutput false"
+        "text": "/gamerule command_block_output false"
       }
     },
     {
@@ -76,7 +76,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/gamerule announceAdvancements false"
+        "text": "/gamerule show_advancement_messages false"
       }
     },
     {
@@ -84,7 +84,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/gamerule doDaylightCycle false"
+        "text": "/gamerule advance_time false"
       }
     },
     {
@@ -92,7 +92,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/gamerule doWeatherCycle false"
+        "text": "/gamerule advance_weather false"
       }
     },
     {
@@ -100,7 +100,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/gamerule doMobSpawning false"
+        "text": "/gamerule spawn_mobs false"
       }
     },
     {
@@ -108,7 +108,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/gamerule doInsomnia false"
+        "text": "/gamerule spawn_phantoms false"
       }
     },
     {
@@ -116,7 +116,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/gamerule doTraderSpawning false"
+        "text": "/gamerule spawn_wandering_traders false"
       }
     },
     {
@@ -124,7 +124,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/gamerule doPatrolSpawning false"
+        "text": "/gamerule spawn_patrols false"
       }
     },
     {
@@ -132,7 +132,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/gamerule doImmediateRespawn true"
+        "text": "/gamerule immediate_respawn true"
       }
     },
     {

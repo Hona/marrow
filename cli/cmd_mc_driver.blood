@@ -46,9 +46,9 @@ pub const MC_DRIVER_DEFAULT_BRIDGE_JAR: str = "host/build/marrow-bridge-core.jar
 pub const MC_DRIVER_DEFAULT_STACK_ARG: str = "-Xss8m"
 
 /// Grace window in milliseconds to wait for clean exit after sending `quit`.
-pub const MC_DRIVER_QUIT_WAIT_MS: u64 = 10_000u64
+pub const MC_DRIVER_QUIT_WAIT_MS: u64 = 20_000u64
 
-priv const MC_DRIVER_USAGE: str = "usage: marrow mc-driver [--mc <26.4.1>] [--versions <list>] [--scenario <path>] [--prism <dir>] [--world <dir>] [--clot <path>] [--dll <path>] [--agent-jar <path>] [--agent-port <0..65535>] [--mvmap <path>] [--mcpt <path>] [--shaderpacks <dir>] [--audio-wav <path>] [--java <path>] [--out-dir <dir>] [--width <u32>] [--height <u32>] [--timeout-sec <u32>] [--threshold <f64>] [--headless|--no-headless] [--update-snapshots] [--require-runtime] [--keep-gamedir] [--dry-run] [--json] [-h|--help]"
+priv const MC_DRIVER_USAGE: str = "usage: marrow mc-driver [--mc <26.4.1>] [--versions <list>] [--scenario <path>]... [--scenario-dir <dir>] [--prism <dir>] [--world <dir>] [--clot <path>]... [--dll <path>] [--agent-jar <path>] [--agent-port <0..65535>] [--mvmap <path>] [--mcpt <path>] [--shaderpacks <dir>] [--audio-wav <path>] [--java <path>] [--out-dir <dir>] [--contact-sheet <path>] [--strict-input] [--strict-logs] [--width <u32>] [--height <u32>] [--timeout-sec <u32>] [--threshold <f64>] [--headless|--no-headless] [--update-snapshots] [--require-runtime] [--keep-gamedir] [--dry-run] [--json] [-h|--help]"
 
 priv const MC_DRIVER_HTTP_TEXT_MAX: u64 = 2_097_152u64
 priv const MC_DRIVER_HTTP_SHOT_MAX: u64 = 16_777_216u64
@@ -64,12 +64,18 @@ pub struct McDriverOptions {
     pub mc_versions: Vec<str>
     /// Optional path to an E2E scenario JSON file (empty runs the built-in smoke flow).
     pub scenario_path: str
+    /// Ordered list of repeatable `--scenario <path>` files run sequentially in one JVM boot.
+    pub scenario_paths: Vec<str>
+    /// Optional directory of `*.json` scenarios (sorted by filename) run in one JVM boot.
+    pub scenario_dir: str
     /// Optional explicit PrismLauncher data root directory (read-only).
     pub prism_dir: str
     /// Optional world save directory copied read-only into `<gameDir>/saves/`.
     pub world_dir: str
     /// Optional fused `.clot` pack passed via `-Dmarrow.clot=`.
     pub clot_path: str
+    /// Ordered list of repeatable `--clot <path>` packs joined with `;` (Windows) or `:` (Unix).
+    pub clot_paths: Vec<str>
     /// Optional Marrow runtime shared library passed via `-Dmarrow.dll=`.
     pub dll_path: str
     /// Unified host-core agent JAR path (defaults to `host/build/marrow-agent-core.jar`).
@@ -88,8 +94,14 @@ pub struct McDriverOptions {
     pub audio_wav: str
     /// Optional explicit Java executable override.
     pub java_exe: str
-    /// Optional directory for saved scenario screenshots and 5x diffs.
+    /// Optional directory for saved scenario screenshots, 5x diffs, `report.json`, and `contact_sheet.png`.
     pub out_dir: str
+    /// Optional explicit path for the combined contact-sheet PNG.
+    pub contact_sheet_path: str
+    /// True when `--strict-input` was passed (forbids synthetic UI injection by widget `id`).
+    pub strict_input: bool
+    /// True when `--strict-logs` was passed (enforces strict log hygiene across all log sources).
+    pub strict_logs: bool
     /// Window width in pixels passed via `--width`.
     pub width: u32
     /// Window height in pixels passed via `--height`.
@@ -243,9 +255,12 @@ pub fn mc_driver_default_options() -> McDriverOptions {
     McDriverOptions {
         mc_versions: [MC_DRIVER_DEFAULT_VERSION]
         scenario_path: ""
+        scenario_paths: Vec.new<str>()
+        scenario_dir: ""
         prism_dir: ""
         world_dir: ""
         clot_path: ""
+        clot_paths: Vec.new<str>()
         dll_path: ""
         agent_jar: MC_DRIVER_DEFAULT_AGENT_JAR
         agent_jar_explicit: false
@@ -256,6 +271,9 @@ pub fn mc_driver_default_options() -> McDriverOptions {
         audio_wav: ""
         java_exe: ""
         out_dir: ""
+        contact_sheet_path: ""
+        strict_input: false
+        strict_logs: false
         width: MC_DRIVER_DEFAULT_WIDTH
         height: MC_DRIVER_DEFAULT_HEIGHT
         timeout_sec: MC_DRIVER_DEFAULT_TIMEOUT_SEC
@@ -357,7 +375,14 @@ pub fn parse_mc_driver_args(args: [str]) -> Result<McDriverOptions, str> {
             opts.mc_versions = mc_driver_parse_versions(v)?
         } else if a == "--scenario" {
             let v: str = bab_next_arg(args, mut i, a)?
-            opts.scenario_path = md_require_file_path(v, a)?
+            let clean: str = md_require_file_path(v, a)?
+            if opts.scenario_path.len() == 0u64 {
+                opts.scenario_path = clean.clone()
+            }
+            opts.scenario_paths.push(move clean)
+        } else if a == "--scenario-dir" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.scenario_dir = md_require_dir_path(v, a)?
         } else if a == "--prism" {
             let v: str = bab_next_arg(args, mut i, a)?
             opts.prism_dir = md_require_dir_path(v, a)?
@@ -366,7 +391,11 @@ pub fn parse_mc_driver_args(args: [str]) -> Result<McDriverOptions, str> {
             opts.world_dir = md_require_dir_path(v, a)?
         } else if a == "--clot" {
             let v: str = bab_next_arg(args, mut i, a)?
-            opts.clot_path = md_require_file_path(v, a)?
+            let clean: str = md_require_file_path(v, a)?
+            if opts.clot_path.len() == 0u64 {
+                opts.clot_path = clean.clone()
+            }
+            opts.clot_paths.push(move clean)
         } else if a == "--dll" || a == "--marrow-dll" {
             let v: str = bab_next_arg(args, mut i, a)?
             opts.dll_path = md_require_file_path(v, a)?
@@ -401,6 +430,13 @@ pub fn parse_mc_driver_args(args: [str]) -> Result<McDriverOptions, str> {
         } else if a == "--out-dir" {
             let v: str = bab_next_arg(args, mut i, a)?
             opts.out_dir = md_require_dir_path(v, a)?
+        } else if a == "--contact-sheet" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.contact_sheet_path = md_require_file_path(v, a)?
+        } else if a == "--strict-input" {
+            opts.strict_input = true
+        } else if a == "--strict-logs" {
+            opts.strict_logs = true
         } else if a == "--width" {
             let v: str = bab_next_arg(args, mut i, a)?
             opts.width = md_require_u32_range(v, MC_DRIVER_MIN_DIM, MC_DRIVER_MAX_DIM, a)?
@@ -763,8 +799,16 @@ pub fn mc_driver_parse_scenario_lifecycle(
                     relaunch.expected_msav_files.push(move rel)
                 }
             }
+        } else if rk == .Bool {
+            let rb: bool = try {
+                rc.as_bool()?
+            } catch {
+                std.json.Bad { .. } => return .Err("malformed boolean for 'relaunch'"),
+            }
+            relaunch.has_relaunch = rb
+            relaunch.reuse_game_dir = true
         } else if rk != .Null {
-            return .Err("'relaunch' must be a JSON object")
+            return .Err("'relaunch' must be a JSON object or boolean")
         }
     }
 
@@ -1106,7 +1150,20 @@ pub fn mc_driver_resolve_launch_plan(
     }
 
     let dll_path: str = mc_driver_find_dll(opts.dll_path, repo_root)
-    let clot_path: str = if opts.clot_path.len() > 0u64 { resolve_abs_path(opts.clot_path) } else { "" }
+    let raw_clots: Vec<str> = if opts.clot_paths.len() > 0u64 {
+        bab_clone_str_vec(opts.clot_paths)
+    } else if opts.clot_path.len() > 0u64 {
+        [opts.clot_path.clone()]
+    } else {
+        Vec.new<str>()
+    }
+    let abs_clots: Vec<str> = Vec.with_capacity<str>(raw_clots.len())
+    let cpi: u64 = 0u64
+    while cpi < raw_clots.len() {
+        abs_clots.push(resolve_abs_path(raw_clots[cpi]))
+        cpi += 1u64
+    }
+    let clot_path: str = mc_driver_join_clot_paths(abs_clots.view_of(), os)
     let mvmap_path: str = if opts.mvmap_path.len() > 0u64 { resolve_abs_path(opts.mvmap_path) } else { "" }
     let mcpt_path: str = if opts.mcpt_path.len() > 0u64 { resolve_abs_path(opts.mcpt_path) } else { "" }
 
@@ -1390,6 +1447,58 @@ priv fn md_wait_for_control(
     .Err("timed out after ${timeout_sec}s waiting for ${ctrl_path}")
 }
 
+/// Joins one or more `.clot` paths with the target OS path separator (`;` on Windows, `:` on Unix)
+/// matching `HostCoreAgent.validateClotPaths` (`File.pathSeparator`).
+pub fn mc_driver_join_clot_paths(paths: [str], os: launcher.OsKind) -> str {
+    let sep: str = if os is .Windows { ";" } else { ":" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < paths.len() {
+        if paths[i].len() > 0u64 {
+            if b.len() > 0u64 {
+                b.push_str(sep)
+            }
+            b.push_str(paths[i])
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Returns `true` when a `GET /state` JSON body indicates the world is ready for scenario input.
+/// When the `client` key is present, requires `client.ready == true` (and `server.player_count >= 1`
+/// whenever `server` is also present). Falls back to `in_world == true` only when `client` is absent.
+pub fn mc_driver_state_world_ready(state_json: str) -> bool {
+    if !e2e_is_valid_json_object(state_json) {
+        return false
+    }
+    match e2e_extract_object_field_raw(state_json, "client") {
+        .Ok(.Some(client_raw)) => {
+            if !e2e_is_valid_json_object(client_raw) {
+                return false
+            }
+            if eb_json_field_bool(client_raw, "ready") != .Some(true) {
+                return false
+            }
+            match e2e_extract_object_field_raw(state_json, "server") {
+                .Ok(.Some(server_raw)) => {
+                    if !e2e_is_valid_json_object(server_raw) {
+                        return false
+                    }
+                    match eb_json_field_u64(server_raw, "player_count") {
+                        .Some(pc) => pc >= 1u64,
+                        .None => false,
+                    }
+                },
+                .Ok(.None) => true,
+                .Err(_) => false,
+            }
+        },
+        .Ok(.None) => eb_json_field_bool(state_json, "in_world") == .Some(true),
+        .Err(_) => false,
+    }
+}
+
 /// Polls `/state` until the player is in the world. World actions sent earlier are accepted
 /// and then dropped, because there is no server to run them yet.
 priv fn md_wait_for_world(
@@ -1416,7 +1525,7 @@ priv fn md_wait_for_world(
         )
         if state is .Ok((resp, _)) {
             if resp.status == 200u32
-                && eb_json_field_bool(slice_to_str_lossy(resp.body.view_of()), "in_world") == .Some(true)
+                && mc_driver_state_world_ready(slice_to_str_lossy(resp.body.view_of()))
             {
                 return .Ok(())
             }
@@ -1836,6 +1945,11 @@ priv fn md_auto_quit_with_http(
             failures.push("forbidden_log_patterns: ${msg}")
             idx += 1u64
         }
+    } else if sc.strict_logs || st.strict_logs {
+        let _ = e2e_fetch_logs_fresh(ctrl, ltimeout, mut st)
+    }
+    if sc.strict_logs || st.strict_logs {
+        let _ = e2e_fetch_state_fresh(ctrl, ltimeout, mut st)
     }
     let _q: Result<(HttpResp, str), str> = e2e_http_send(
         E2eHttpRequest {
@@ -1899,7 +2013,104 @@ priv fn md_checks_summary(passed: u64, failures: [str]) -> str {
     bytes_to_str_lossy(b)
 }
 
-priv fn md_exec_step_list(
+priv struct McDriverLoadedScenario {
+    pub source: str
+    pub sc: E2eScenario
+    pub extra: McDriverScenarioExtra
+}
+
+priv fn md_format_simple_detail(rep: E2eScenarioReport, exit_desc: str) -> str {
+    let failures: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < rep.results.len() {
+        if !rep.results[i].ok {
+            let r: E2eStepResult = rep.results[i]
+            failures.push("#${r.index} ${r.label}: ${r.detail}")
+        }
+        i += 1u64
+    }
+    let head: str = "${rep.passed}/${rep.total_steps} passed, ${rep.failed} failed, ${exit_desc}"
+    if failures.len() == 0u64 {
+        head
+    } else {
+        let joined: str = bab_join_str(failures, "; ")
+        "${head}: ${joined}"
+    }
+}
+
+priv fn md_format_driver_report_json(
+    version: str,
+    rows: [McDriverRow],
+    reports: [E2eScenarioReport],
+    contact_sheet: str,
+) -> str {
+    let has_fail: bool = false
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        if rows[ri].status == "fail" || rows[ri].status == "refused" {
+            has_fail = true
+        }
+        ri += 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + reports.len() * 256u64)
+    b.push_str("{\"ok\":")
+    b.push_str(if !has_fail { "true" } else { "false" })
+    b.push_str(",\"version\":")
+    json_push_str(mut b, version)
+    b.push_str(",\"contact_sheet\":")
+    if contact_sheet.len() > 0u64 {
+        json_push_str(mut b, contact_sheet)
+    } else {
+        b.push_str("null")
+    }
+    b.push_str(",\"rows\":[")
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str(mc_driver_format_row_json(rows[i]))
+        i += 1u64
+    }
+    b.push_str("],\"scenarios\":[")
+    let j: u64 = 0u64
+    while j < reports.len() {
+        if j > 0u64 { b.push_byte(',') }
+        e2e_push_report_json(mut b, reports[j])
+        j += 1u64
+    }
+    b.push_str("]}")
+    bytes_to_str_lossy(b)
+}
+
+priv fn md_write_run_artifacts(
+    version: str,
+    opts: McDriverOptions,
+    rows: [McDriverRow],
+    reports: [E2eScenarioReport],
+    keyframes: [E2eKeyframe],
+    mut warnings_out: Vec<str>,
+) needs { std.sys.Fs } {
+    let sheet_dest: str = if opts.contact_sheet_path.len() > 0u64 {
+        opts.contact_sheet_path.clone()
+    } else if opts.out_dir.len() > 0u64 && keyframes.len() > 0u64 {
+        pjoin(opts.out_dir, "contact_sheet.png")
+    } else {
+        ""
+    }
+    let written_sheet: str = ""
+    if sheet_dest.len() > 0u64 {
+        match e2e_write_contact_sheet(keyframes, sheet_dest, 0u32, 0u32, 0u32) {
+            .Ok(_) => { written_sheet = sheet_dest.clone() },
+            .Err(cmsg) => { warnings_out.push(move cmsg) },
+        }
+    }
+    if opts.out_dir.len() > 0u64 {
+        let _mk: bool = fs_mkdir_all(opts.out_dir)
+        let rep_json: str = md_format_driver_report_json(version, rows, reports, written_sheet)
+        let _wr: bool = fs_write_text(pjoin(opts.out_dir, "report.json"), rep_json)
+    }
+}
+
+priv fn md_exec_step_list_collect(
     sc: E2eScenario,
     steps: [E2eStep],
     ctrl: ControlInfo,
@@ -1909,6 +2120,7 @@ priv fn md_exec_step_list(
     mut idx: u64,
     mut passed: u64,
     mut failures: Vec<str>,
+    mut results: Vec<E2eStepResult>,
 ) needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
     let i: u64 = 0u64
     while i < steps.len() {
@@ -1918,38 +2130,97 @@ priv fn md_exec_step_list(
         } else {
             failures.push(md_step_failure(steps[i], r))
         }
+        results.push(move r)
         idx += 1u64
         i += 1u64
     }
 }
 
-priv fn md_run_scenario_live(
+priv fn md_run_strict_logs_check(
+    sc: E2eScenario,
+    ctrl: ControlInfo,
+    timeout_ms: u64,
+    fetch_live: bool,
+    label: str,
+    mut st: E2eRunState,
+    mut idx: u64,
+    mut passed: u64,
+    mut failures: Vec<str>,
+    mut results: Vec<E2eStepResult>,
+) needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
+    let sl0: u64 = std.sys.Clock.now()
+    let ltimeout: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, timeout_ms)
+    let fetch_err: str = ""
+    if fetch_live && !st.quit_sent {
+        provide { E2eSysRawHttp } {
+            if e2e_fetch_logs_fresh(ctrl, ltimeout, mut st) is .Err(msg) {
+                fetch_err = move msg
+            } else if e2e_fetch_state_fresh(ctrl, ltimeout, mut st) is .Err(msg2) {
+                fetch_err = move msg2
+            }
+        }
+    }
+    let res: Result<str, str> = if fetch_err.len() > 0u64 {
+        .Err("strict_logs: ${fetch_err}")
+    } else {
+        eval_e2e_strict_logs(st.last_logs_json, st.last_state_json, st.game_dir, sc.allow_log_patterns.view_of(), sc.max_unloaded_server_data)
+    }
+    match res {
+        .Ok(msg) => {
+            passed += 1u64
+            results.push(E2eStepResult {
+                index: idx,
+                kind: "strict_logs",
+                label: label.clone(),
+                ok: true,
+                status: 0u32,
+                elapsed_ms: e2e_elapsed_ms(sl0, std.sys.Clock.now()),
+                detail: move msg,
+            })
+        },
+        .Err(msg) => {
+            failures.push("#${idx} ${label}: ${msg}")
+            results.push(E2eStepResult {
+                index: idx,
+                kind: "strict_logs",
+                label: label.clone(),
+                ok: false,
+                status: 0u32,
+                elapsed_ms: e2e_elapsed_ms(sl0, std.sys.Clock.now()),
+                detail: move msg,
+            })
+        },
+    }
+    idx += 1u64
+}
+
+priv fn md_run_scenarios_live(
     plan: McDriverLaunchSpec,
     opts: McDriverOptions,
-    sc: E2eScenario,
-    extra: McDriverScenarioExtra,
+    items: [McDriverLoadedScenario],
+    mut warnings_out: Vec<str>,
 ) -> Vec<McDriverRow> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let rows: Vec<McDriverRow> = Vec.new<McDriverRow>()
-    let t0: u64 = std.sys.Clock.now()
+    let reports: Vec<E2eScenarioReport> = Vec.new<E2eScenarioReport>()
+    let all_keyframes: Vec<E2eKeyframe> = Vec.new<E2eKeyframe>()
+    if items.len() == 0u64 {
+        return rows
+    }
+    let t_boot: u64 = std.sys.Clock.now()
     let self_pid: u64 = std.sys.Process.pid().to_u64()
     let timeout_ms: u64 = opts.timeout_sec.to_u64() * 1000u64
     let out_dir: str = if opts.out_dir.len() > 0u64 { opts.out_dir.clone() } else { pjoin(plan.game_dir, "captures") }
-    let needs_relaunch: bool = extra.relaunch.has_relaunch || extra.reload_steps.len() > 0u64
-    let has_proc_exit: bool = false
-    let pai: u64 = 0u64
-    while pai < sc.assertions.len() {
-        if sc.assertions[pai].kind is .ProcessExit {
-            has_proc_exit = true
-            break
-        }
-        pai += 1u64
-    }
-    let use_simple: bool = extra.preamble.len() == 0u64 && !needs_relaunch && !has_proc_exit
+    let _mk_out: bool = fs_mkdir_all(out_dir)
 
     let child1: std.sys.PipeChild = match md_spawn_minecraft(plan, pjoin(plan.game_dir, "stdout.log"), pjoin(plan.game_dir, "stderr.log")) {
         .Ok(c) => move c,
         .Err(msg) => {
-            rows.push(md_row(plan.version, sc.id, "fail", 0u64, msg))
+            let fi: u64 = 0u64
+            while fi < items.len() {
+                rows.push(md_row(plan.version, items[fi].sc.id, "fail", 0u64, msg))
+                fi += 1u64
+            }
+            md_write_run_artifacts(plan.version, opts, rows.view_of(), reports.view_of(), all_keyframes.view_of(), mut warnings_out)
             return rows
         },
     }
@@ -1958,29 +2229,198 @@ priv fn md_run_scenario_live(
         .Err(msg) => {
             let (rc_opt, _e) = md_wait_or_kill_child(move child1, self_pid, 1000u64)
             let suf: str = match rc_opt { .Some(c) => " (exit=${c})", .None => " (killed)" }
-            rows.push(md_row(plan.version, sc.id, "fail", e2e_elapsed_ms(t0, std.sys.Clock.now()), "${msg}${suf}"))
+            let el: u64 = e2e_elapsed_ms(t_boot, std.sys.Clock.now())
+            let fi: u64 = 0u64
+            while fi < items.len() {
+                rows.push(md_row(plan.version, items[fi].sc.id, "fail", el, "${msg}${suf}"))
+                fi += 1u64
+            }
+            md_write_run_artifacts(plan.version, opts, rows.view_of(), reports.view_of(), all_keyframes.view_of(), mut warnings_out)
             return rows
         },
     }
 
-    if use_simple {
-        let rep: E2eScenarioReport = run_e2e_scenario_with_gamedir(sc, opts.scenario_path, ctrl1, plan.game_dir, out_dir, timeout_ms)
-        md_send_quit_quiet(ctrl1)
-        let (exit_opt, exit_ms) = md_wait_or_kill_child(move child1, self_pid, MC_DRIVER_QUIT_WAIT_MS)
-        let exit_ok: bool = exit_opt == .Some(0i64)
-        let ok: bool = rep.failed == 0u64 && exit_ok
-        let exit_desc: str = match exit_opt {
-            .Some(c) => "exit=${c} (${exit_ms} ms)",
-            .None => "killed after timeout",
+    // Fast single-scenario path without preamble, relaunch, or process_exit assertion.
+    if items.len() == 1u64 {
+        let sc0: E2eScenario = items[0u64].sc
+        let ex0: McDriverScenarioExtra = items[0u64].extra
+        let needs_rel0: bool = ex0.relaunch.has_relaunch || ex0.reload_steps.len() > 0u64
+        let has_proc_exit: bool = false
+        let pai: u64 = 0u64
+        while pai < sc0.assertions.len() {
+            if sc0.assertions[pai].kind is .ProcessExit {
+                has_proc_exit = true
+                break
+            }
+            pai += 1u64
         }
-        rows.push(md_row(plan.version, sc.id, if ok { "pass" } else { "fail" }, e2e_elapsed_ms(t0, std.sys.Clock.now()), "${rep.passed}/${rep.total_steps} passed, ${rep.failed} failed, ${exit_desc}"))
+        let use_simple: bool = ex0.preamble.len() == 0u64 && !needs_rel0 && !has_proc_exit
+        if use_simple {
+            let rep: E2eScenarioReport = run_e2e_scenario_with_gamedir_collect(
+                sc0,
+                items[0u64].source,
+                ctrl1,
+                plan.game_dir,
+                out_dir,
+                timeout_ms,
+                opts.strict_logs,
+                mut all_keyframes,
+            )
+            md_send_quit_quiet(ctrl1)
+            let (exit_opt, exit_ms) = md_wait_or_kill_child(move child1, self_pid, MC_DRIVER_QUIT_WAIT_MS)
+            if sc0.strict_logs || opts.strict_logs {
+                if eval_e2e_strict_logs("", "", plan.game_dir, sc0.allow_log_patterns.view_of(), sc0.max_unloaded_server_data) is .Err(smsg) {
+                    let already_failed_sl: bool = false
+                    let si: u64 = 0u64
+                    while si < rep.results.len() {
+                        if rep.results[si].kind == "strict_logs" && !rep.results[si].ok {
+                            already_failed_sl = true
+                            break
+                        }
+                        si += 1u64
+                    }
+                    if !already_failed_sl {
+                        let nidx: u64 = rep.results.len()
+                        rep.total_steps += 1u64
+                        rep.failed += 1u64
+                        rep.results.push(E2eStepResult {
+                            index: nidx,
+                            kind: "strict_logs",
+                            label: "strict_logs (shutdown)",
+                            ok: false,
+                            status: 0u32,
+                            elapsed_ms: 0u64,
+                            detail: move smsg,
+                        })
+                    }
+                }
+            }
+            let exit_ok: bool = exit_opt == .Some(0i64)
+            let ok: bool = rep.failed == 0u64 && exit_ok
+            let exit_desc: str = match exit_opt {
+                .Some(c) => "exit=${c} (${exit_ms} ms)",
+                .None => "killed after timeout",
+            }
+            let det: str = md_format_simple_detail(rep, exit_desc)
+            rows.push(md_row(plan.version, sc0.id, if ok { "pass" } else { "fail" }, e2e_elapsed_ms(t_boot, std.sys.Clock.now()), det))
+            reports.push(move rep)
+            md_write_run_artifacts(plan.version, opts, rows.view_of(), reports.view_of(), all_keyframes.view_of(), mut warnings_out)
+            return rows
+        }
+    }
+
+    // Run all non-last scenarios sequentially in the same live JVM boot.
+    let last_idx: u64 = items.len() - 1u64
+    let jvm_quit_early: bool = false
+    let si: u64 = 0u64
+    while si < last_idx {
+        let sc: E2eScenario = items[si].sc
+        let extra: McDriverScenarioExtra = items[si].extra
+        let ts0: u64 = std.sys.Clock.now()
+        if jvm_quit_early {
+            let msg: str = "skipped: an earlier scenario sent quit and terminated the shared JVM"
+            rows.push(md_row(plan.version, sc.id, "fail", 0u64, msg))
+            reports.push(E2eScenarioReport {
+                scenario: sc.id.clone(),
+                source: items[si].source.clone(),
+                dry_run: false,
+                total_steps: 1u64,
+                passed: 0u64,
+                failed: 1u64,
+                elapsed_ms: 0u64,
+                results: [E2eStepResult { index: 0u64, kind: "lifecycle", label: "shared_jvm", ok: false, status: 0u32, elapsed_ms: 0u64, detail: move msg }],
+            })
+            si += 1u64
+            continue
+        }
+        let st: E2eRunState = e2e_new_run_state(plan.game_dir)
+        let want_sl: bool = sc.strict_logs || opts.strict_logs
+        st.strict_logs = want_sl
+        let idx: u64 = 0u64
+        let passed: u64 = 0u64
+        let failures: Vec<str> = Vec.new<str>()
+        let results: Vec<E2eStepResult> = Vec.new<E2eStepResult>()
+
+        let ptimeout: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, timeout_ms)
+        let probes: Vec<(i32, i32, i32, i32)> = Vec.new<(i32, i32, i32, i32)>()
+        e2e_collect_block_state_probes(extra.preamble.view_of(), mut probes)
+        e2e_collect_block_state_probes(sc.steps.view_of(), mut probes)
+        e2e_collect_block_state_probes(sc.assertions.view_of(), mut probes)
+        md_preregister_probes(ctrl1, ptimeout, probes.view_of(), mut st)
+
+        md_exec_step_list_collect(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
+        md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
+        if !st.quit_sent && sc.forbidden_log_patterns.len() > 0u64 {
+            let lt0: u64 = std.sys.Clock.now()
+            let fl_res: Result<(), str> = provide { E2eSysRawHttp } {
+                e2e_check_forbidden_logs_before_quit(ctrl1, ptimeout, sc.forbidden_log_patterns.view_of(), mut st)
+            }
+            if fl_res is .Err(fmsg) {
+                failures.push("#${idx} forbidden_log_patterns: ${fmsg}")
+                results.push(E2eStepResult { index: idx, kind: "logs_absent", label: "forbidden_log_patterns", ok: false, status: 0u32, elapsed_ms: e2e_elapsed_ms(lt0, std.sys.Clock.now()), detail: move fmsg })
+                idx += 1u64
+            }
+        }
+        md_exec_step_list_collect(sc, sc.assertions.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
+        if want_sl {
+            md_run_strict_logs_check(sc, ctrl1, timeout_ms, true, "strict_logs", mut st, mut idx, mut passed, mut failures, mut results)
+        }
+        if st.quit_sent {
+            jvm_quit_early = true
+        }
+        e2e_append_keyframes(mut all_keyframes, st.keyframes.view_of())
+        let el: u64 = e2e_elapsed_ms(ts0, std.sys.Clock.now())
+        let n_fail: u64 = failures.len()
+        let ok: bool = n_fail == 0u64
+        let detail: str = if ok {
+            "${passed}/${passed} checks passed (shared_jvm=true)"
+        } else {
+            md_checks_summary(passed, failures.view_of())
+        }
+        rows.push(md_row(plan.version, sc.id, if ok { "pass" } else { "fail" }, el, detail))
+        reports.push(E2eScenarioReport {
+            scenario: sc.id.clone(),
+            source: items[si].source.clone(),
+            dry_run: false,
+            total_steps: passed + n_fail,
+            passed: passed,
+            failed: n_fail,
+            elapsed_ms: el,
+            results: move results,
+        })
+        si += 1u64
+    }
+
+    // Run the final (or only) scenario, including JVM shutdown and optional relaunch.
+    let sc: E2eScenario = items[last_idx].sc
+    let extra: McDriverScenarioExtra = items[last_idx].extra
+    let t0: u64 = if items.len() == 1u64 { t_boot } else { std.sys.Clock.now() }
+    if jvm_quit_early {
+        let _w: (Option<i64>, u64) = md_wait_or_kill_child(move child1, self_pid, MC_DRIVER_QUIT_WAIT_MS)
+        let msg: str = "skipped: an earlier scenario sent quit and terminated the shared JVM"
+        rows.push(md_row(plan.version, sc.id, "fail", 0u64, msg))
+        reports.push(E2eScenarioReport {
+            scenario: sc.id.clone(),
+            source: items[last_idx].source.clone(),
+            dry_run: false,
+            total_steps: 1u64,
+            passed: 0u64,
+            failed: 1u64,
+            elapsed_ms: 0u64,
+            results: [E2eStepResult { index: 0u64, kind: "lifecycle", label: "shared_jvm", ok: false, status: 0u32, elapsed_ms: 0u64, detail: move msg }],
+        })
+        md_write_run_artifacts(plan.version, opts, rows.view_of(), reports.view_of(), all_keyframes.view_of(), mut warnings_out)
         return rows
     }
 
+    let needs_relaunch: bool = extra.relaunch.has_relaunch || extra.reload_steps.len() > 0u64
     let st: E2eRunState = e2e_new_run_state(plan.game_dir)
+    let want_sl: bool = sc.strict_logs || opts.strict_logs
+    st.strict_logs = want_sl
     let idx: u64 = 0u64
     let passed: u64 = 0u64
     let failures: Vec<str> = Vec.new<str>()
+    let results: Vec<E2eStepResult> = Vec.new<E2eStepResult>()
 
     let ptimeout1: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, timeout_ms)
     let probes1: Vec<(i32, i32, i32, i32)> = Vec.new<(i32, i32, i32, i32)>()
@@ -1989,8 +2429,8 @@ priv fn md_run_scenario_live(
     e2e_collect_block_state_probes(sc.assertions.view_of(), mut probes1)
     md_preregister_probes(ctrl1, ptimeout1, probes1.view_of(), mut st)
 
-    md_exec_step_list(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
-    md_exec_step_list(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
+    md_exec_step_list_collect(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
+    md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
 
     if !st.quit_sent {
         md_auto_quit(sc, ctrl1, timeout_ms, mut st, mut idx, mut failures)
@@ -1999,24 +2439,44 @@ priv fn md_run_scenario_live(
     st.quit_exit_code = exit1
     st.quit_exit_ms = .Some(exit1_ms)
     if exit1 != .Some(0i64) {
-        failures.push(match exit1 {
+        let emsg: str = match exit1 {
             .Some(c) => "launch_1 exited with code ${c}",
             .None => "launch_1 did not exit cleanly; killed process tree",
-        })
+        }
+        failures.push(emsg.clone())
+        results.push(E2eStepResult { index: idx, kind: "process_exit", label: "launch_1_exit", ok: false, status: 0u32, elapsed_ms: exit1_ms, detail: move emsg })
+        idx += 1u64
     }
 
     if needs_relaunch && exit1 == .Some(0i64) {
+        // Check launch_1 telemetry and latest.log before child2 overwrites snapshots or Log4j rotates latest.log.
+        if want_sl {
+            md_run_strict_logs_check(sc, ctrl1, timeout_ms, false, "strict_logs (launch_1)", mut st, mut idx, mut passed, mut failures, mut results)
+        }
         let mi: u64 = 0u64
         while mi < extra.relaunch.expected_msav_files.len() {
             let rel_msav: str = extra.relaunch.expected_msav_files[mi].clone()
             match eval_e2e_msav_exists(plan.game_dir, rel_msav, true) {
-                .Ok(_) => { passed += 1u64 },
-                .Err(msg) => { failures.push(move msg) },
+                .Ok(okm) => {
+                    passed += 1u64
+                    results.push(E2eStepResult { index: idx, kind: "msav_exists", label: "verify_msav ${rel_msav}", ok: true, status: 0u32, elapsed_ms: 0u64, detail: move okm })
+                },
+                .Err(msg) => {
+                    failures.push("#${idx} verify_msav ${rel_msav}: ${msg}")
+                    results.push(E2eStepResult { index: idx, kind: "msav_exists", label: "verify_msav ${rel_msav}", ok: false, status: 0u32, elapsed_ms: 0u64, detail: move msg })
+                },
             }
+            idx += 1u64
             mi += 1u64
         }
 
         st.quit_sent = false
+        st.last_logs_json = ""
+        st.last_state_json = ""
+        st.last_tree_json = ""
+        st.state_dirty = true
+        st.tree_dirty = true
+        st.logs_dirty = true
         let child2_res: Result<std.sys.PipeChild, str> = md_spawn_minecraft(plan, pjoin(plan.game_dir, "stdout_relaunch.log"), pjoin(plan.game_dir, "stderr_relaunch.log"))
         match move child2_res {
             .Ok(child2) => {
@@ -2024,11 +2484,13 @@ priv fn md_run_scenario_live(
                     .Ok(ctrl2) => {
                         st.registered_probes.clear()
                         st.state_dirty = true
+                        st.tree_dirty = true
+                        st.logs_dirty = true
                         let probes2: Vec<(i32, i32, i32, i32)> = Vec.new<(i32, i32, i32, i32)>()
                         e2e_collect_block_state_probes(extra.reload_steps.view_of(), mut probes2)
                         e2e_collect_block_state_probes(sc.assertions.view_of(), mut probes2)
                         md_preregister_probes(ctrl2, ptimeout1, probes2.view_of(), mut st)
-                        md_exec_step_list(sc, extra.reload_steps.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
+                        md_exec_step_list_collect(sc, extra.reload_steps.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
                         if !st.quit_sent {
                             md_auto_quit(sc, ctrl2, timeout_ms, mut st, mut idx, mut failures)
                         }
@@ -2036,43 +2498,150 @@ priv fn md_run_scenario_live(
                         st.quit_exit_code = exit2
                         st.quit_exit_ms = .Some(exit2_ms)
                         if exit2 != .Some(0i64) {
-                            failures.push(match exit2 {
+                            let emsg2: str = match exit2 {
                                 .Some(c) => "launch_2 exited with code ${c}",
                                 .None => "launch_2 did not exit cleanly; killed process tree",
-                            })
+                            }
+                            failures.push(emsg2.clone())
+                            results.push(E2eStepResult { index: idx, kind: "process_exit", label: "launch_2_exit", ok: false, status: 0u32, elapsed_ms: exit2_ms, detail: move emsg2 })
+                            idx += 1u64
                         }
-                        md_exec_step_list(sc, sc.assertions.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
+                        md_exec_step_list_collect(sc, sc.assertions.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
                     },
                     .Err(msg) => {
                         let _w2: (Option<i64>, u64) = md_wait_or_kill_child(move child2, self_pid, 1000u64)
-                        failures.push("relaunch: ${msg}")
+                        let rmsg: str = "relaunch: ${msg}"
+                        failures.push(rmsg.clone())
+                        results.push(E2eStepResult { index: idx, kind: "lifecycle", label: "launch_2", ok: false, status: 0u32, elapsed_ms: 0u64, detail: move rmsg })
+                        idx += 1u64
                     },
                 }
             },
             .Err(msg) => {
-                failures.push("relaunch: ${msg}")
+                let rmsg: str = "relaunch: ${msg}"
+                failures.push(rmsg.clone())
+                results.push(E2eStepResult { index: idx, kind: "lifecycle", label: "launch_2", ok: false, status: 0u32, elapsed_ms: 0u64, detail: move rmsg })
+                idx += 1u64
             },
         }
+        if want_sl {
+            md_run_strict_logs_check(sc, ctrl1, timeout_ms, false, "strict_logs (launch_2)", mut st, mut idx, mut passed, mut failures, mut results)
+        }
     } else {
-        md_exec_step_list(sc, sc.assertions.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
+        md_exec_step_list_collect(sc, sc.assertions.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
+        if want_sl {
+            md_run_strict_logs_check(sc, ctrl1, timeout_ms, false, "strict_logs", mut st, mut idx, mut passed, mut failures, mut results)
+        }
     }
 
-    let ok: bool = failures.len() == 0u64
+    e2e_append_keyframes(mut all_keyframes, st.keyframes.view_of())
+    let el_last: u64 = e2e_elapsed_ms(t0, std.sys.Clock.now())
+    let n_fail_last: u64 = failures.len()
+    let ok: bool = n_fail_last == 0u64
     let detail: str = if ok {
         "${passed}/${passed} checks passed (relaunch=${needs_relaunch})"
     } else {
         md_checks_summary(passed, failures.view_of())
     }
-    rows.push(md_row(plan.version, sc.id, if ok { "pass" } else { "fail" }, e2e_elapsed_ms(t0, std.sys.Clock.now()), detail))
+    rows.push(md_row(plan.version, sc.id, if ok { "pass" } else { "fail" }, el_last, detail))
+    reports.push(E2eScenarioReport {
+        scenario: sc.id.clone(),
+        source: items[last_idx].source.clone(),
+        dry_run: false,
+        total_steps: passed + n_fail_last,
+        passed: passed,
+        failed: n_fail_last,
+        elapsed_ms: el_last,
+        results: move results,
+    })
+    md_write_run_artifacts(plan.version, opts, rows.view_of(), reports.view_of(), all_keyframes.view_of(), mut warnings_out)
     rows
+}
+
+priv fn md_collect_scenario_paths(opts: McDriverOptions) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    if opts.scenario_paths.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < opts.scenario_paths.len() {
+            let p: str = opts.scenario_paths[i].clone()
+            if p.len() > 0u64 && !str_vec_contains(out, p) {
+                out.push(move p)
+            }
+            i += 1u64
+        }
+    } else if opts.scenario_path.len() > 0u64 {
+        out.push(opts.scenario_path.clone())
+    }
+    if opts.scenario_dir.len() > 0u64 {
+        let dir_files: Vec<str> = e2e_collect_dir_json_files(opts.scenario_dir)?
+        let di: u64 = 0u64
+        while di < dir_files.len() {
+            let p: str = dir_files[di].clone()
+            if !str_vec_contains(out, p) {
+                out.push(move p)
+            }
+            di += 1u64
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn md_load_scenarios(
+    paths: [str],
+    raws: [str],
+    strict_input: bool,
+    strict_logs: bool,
+) -> Result<Vec<McDriverLoadedScenario>, str> {
+    let out: Vec<McDriverLoadedScenario> = Vec.with_capacity<McDriverLoadedScenario>(paths.len())
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let path: str = paths[i].clone()
+        let raw: str = raws[i].clone()
+        let (scs, _is_batch) = match parse_e2e_scenarios_json(raw) {
+            .Ok(pair) => move pair,
+            .Err(msg) => return .Err("${path}: ${msg}"),
+        }
+        if scs.len() == 0u64 {
+            return .Err("scenario file contains zero scenarios: ${path}")
+        }
+        let sc0: E2eScenario = try {
+            scs.swap_remove(0u64)?
+        } catch {
+            NotFound { .. } => return .Err("scenario file contains zero scenarios: ${path}"),
+        }
+        let extra: McDriverScenarioExtra = match mc_driver_parse_scenario_lifecycle(raw, sc0.golden_path, sc0.max_mae_full, sc0.max_mae_crop) {
+            .Ok(ex) => move ex,
+            .Err(msg) => return .Err("${path}: ${msg}"),
+        }
+        if strict_input || sc0.strict_input {
+            if e2e_validate_strict_input_doc(raw, sc0) is .Err(smsg) {
+                return .Err("${path}: ${smsg}")
+            }
+            sc0.strict_input = true
+        }
+        if strict_logs {
+            sc0.strict_logs = true
+        }
+        if i + 1u64 < paths.len() && (extra.relaunch.has_relaunch || extra.reload_steps.len() > 0u64) {
+            return .Err("${path}: only the last scenario in a multi-scenario mc-driver run may set 'relaunch' or 'reload_steps'")
+        }
+        out.push(McDriverLoadedScenario {
+            source: move path,
+            sc: move sc0,
+            extra: move extra,
+        })
+        i += 1u64
+    }
+    .Ok(move out)
 }
 
 priv fn md_run_single_version(
     version: str,
     opts: McDriverOptions,
     repo_root: str,
-    sc_opt: Option<(E2eScenario, McDriverScenarioExtra)>,
+    items: [McDriverLoadedScenario],
     mut plans_out: Vec<McDriverLaunchSpec>,
+    mut warnings_out: Vec<str>,
 ) -> Result<Vec<McDriverRow>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let pid: u64 = std.sys.Process.pid().to_u64()
     let salt: u64 = std.sys.Clock.now()
@@ -2081,12 +2650,15 @@ priv fn md_run_single_version(
 
     let world_name: str = ""
     let world_preset: str = ""
-    match sc_opt {
-        .Some((_, ref_ex)) => {
-            world_name = ref_ex.world_name.clone()
-            world_preset = ref_ex.world_preset.clone()
-        },
-        .None => (),
+    let wi: u64 = 0u64
+    while wi < items.len() {
+        if world_name.len() == 0u64 && items[wi].extra.world_name.len() > 0u64 {
+            world_name = items[wi].extra.world_name.clone()
+        }
+        if world_preset.len() == 0u64 && items[wi].extra.world_preset.len() > 0u64 {
+            world_preset = items[wi].extra.world_preset.clone()
+        }
+        wi += 1u64
     }
     if world_name.len() == 0u64 && opts.world_dir.len() > 0u64 {
         world_name = pbase(opts.world_dir)
@@ -2098,15 +2670,21 @@ priv fn md_run_single_version(
         game_dir: game_dir.clone()
         world_name: world_name.clone()
     })?
-    let planned_phases: Vec<McDriverPhase> = match sc_opt {
-        .Some((sc_ref, ex_ref)) => mc_driver_plan_phases(
-            ex_ref.preamble.len(),
-            sc_ref.steps.len(),
-            ex_ref.relaunch,
-            ex_ref.reload_steps.len(),
-            sc_ref.assertions.len(),
-        ),
-        .None => mc_driver_plan_phases(0u64, 0u64, mc_driver_empty_relaunch(), 0u64, 0u64),
+    let planned_phases: Vec<McDriverPhase> = if items.len() == 0u64 {
+        mc_driver_plan_phases(0u64, 0u64, mc_driver_empty_relaunch(), 0u64, 0u64)
+    } else {
+        let pre_total: u64 = 0u64
+        let step_total: u64 = 0u64
+        let assert_total: u64 = 0u64
+        let pi: u64 = 0u64
+        while pi < items.len() {
+            pre_total += items[pi].extra.preamble.len()
+            step_total += items[pi].sc.steps.len()
+            assert_total += items[pi].sc.assertions.len()
+            pi += 1u64
+        }
+        let last_ex: McDriverScenarioExtra = items[items.len() - 1u64].extra
+        mc_driver_plan_phases(pre_total, step_total, last_ex.relaunch, last_ex.reload_steps.len(), assert_total)
     }
     let phase_names: Vec<str> = Vec.with_capacity<str>(planned_phases.len())
     let pni: u64 = 0u64
@@ -2156,9 +2734,10 @@ priv fn md_run_single_version(
         .Err(msg) => return .Ok([md_row(version, "live_e2e", "fail", 0u64, msg)]),
     }
 
-    let rows: Vec<McDriverRow> = match sc_opt {
-        .Some((sc, extra)) => md_run_scenario_live(plan, opts, sc, extra),
-        .None => md_run_builtin_smoke(plan, repo_root, opts),
+    let rows: Vec<McDriverRow> = if items.len() > 0u64 {
+        md_run_scenarios_live(plan, opts, items, mut warnings_out)
+    } else {
+        md_run_builtin_smoke(plan, repo_root, opts)
     }
     .Ok(move rows)
 }
@@ -2171,39 +2750,41 @@ pub fn run_mc_driver(opts: McDriverOptions, repo_root: str) -> Result<(Vec<McDri
     std.sys.Process,
     sys.SysC,
 } {
-    let sc_raw_opt: Option<str> = .None
-    if opts.scenario_path.len() > 0u64 {
-        match fs_read_text(opts.scenario_path) {
-            .Some(txt) => {
-                let _parsed: (Vec<E2eScenario>, bool) = parse_e2e_scenarios_json(txt)?
-                sc_raw_opt = .Some(move txt)
-            },
-            .None => return .Err("scenario file not found: ${opts.scenario_path}"),
+    let unused_warnings: Vec<str> = Vec.new<str>()
+    md_run_mc_driver_with_warnings(opts, repo_root, mut unused_warnings)
+}
+
+priv fn md_run_mc_driver_with_warnings(
+    opts: McDriverOptions,
+    repo_root: str,
+    mut warnings_out: Vec<str>,
+) -> Result<(Vec<McDriverRow>, Vec<McDriverLaunchSpec>), str> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    sys.SysC,
+} {
+    let sc_paths: Vec<str> = md_collect_scenario_paths(opts)?
+    let sc_raws: Vec<str> = Vec.with_capacity<str>(sc_paths.len())
+    let pi: u64 = 0u64
+    while pi < sc_paths.len() {
+        let p: str = sc_paths[pi].clone()
+        match fs_read_text(p) {
+            .Some(txt) => { sc_raws.push(move txt) },
+            .None => return .Err("scenario file not found: ${p}"),
         }
+        pi += 1u64
     }
+    // Validate all scenarios up front (including strict_input and relaunch-on-last-only).
+    let loaded: Vec<McDriverLoadedScenario> = md_load_scenarios(sc_paths.view_of(), sc_raws.view_of(), opts.strict_input, opts.strict_logs)?
 
     let all_rows: Vec<McDriverRow> = Vec.new<McDriverRow>()
     let plans: Vec<McDriverLaunchSpec> = Vec.new<McDriverLaunchSpec>()
     let vi: u64 = 0u64
     while vi < opts.mc_versions.len() {
         let ver: str = opts.mc_versions[vi].clone()
-        let sc_pair: Option<(E2eScenario, McDriverScenarioExtra)> = match sc_raw_opt {
-            .Some(raw) => {
-                let (scs, _is_batch) = parse_e2e_scenarios_json(raw)?
-                if scs.len() == 0u64 {
-                    return .Err("scenario file contains zero scenarios: ${opts.scenario_path}")
-                }
-                let sc0: E2eScenario = try {
-                    scs.swap_remove(0u64)?
-                } catch {
-                    NotFound { .. } => return .Err("scenario file contains zero scenarios: ${opts.scenario_path}"),
-                }
-                let extra: McDriverScenarioExtra = mc_driver_parse_scenario_lifecycle(raw, sc0.golden_path, sc0.max_mae_full, sc0.max_mae_crop)?
-                .Some((move sc0, move extra))
-            },
-            .None => .None,
-        }
-        let vrows: Vec<McDriverRow> = md_run_single_version(ver, opts, repo_root, sc_pair, mut plans)?
+        let vrows: Vec<McDriverRow> = md_run_single_version(ver, opts, repo_root, loaded.view_of(), mut plans, mut warnings_out)?
         let ri: u64 = 0u64
         while ri < vrows.len() {
             all_rows.push(md_clone_row(vrows[ri]))
@@ -2318,12 +2899,18 @@ pub fn cmd_mc_driver(args: [str]) -> i32 needs {
         return 0i32
     }
     let repo_root: str = eb_find_workspace_ancestor(".") ?? "."
-    let (rows, plans) = match run_mc_driver(opts, repo_root) {
+    let run_warnings: Vec<str> = Vec.new<str>()
+    let (rows, plans) = match md_run_mc_driver_with_warnings(opts, repo_root, mut run_warnings) {
         .Ok(pair) => move pair,
         .Err(msg) => {
             ba_emit_error(opts.as_json, msg)
             return 2i32
         },
+    }
+    let rwi: u64 = 0u64
+    while rwi < run_warnings.len() {
+        err_line("warning: ${run_warnings[rwi]}")
+        rwi += 1u64
     }
     let has_fail: bool = false
     let i: u64 = 0u64

@@ -17,6 +17,38 @@ The scenarios share fixed environment defaults matching `tests/e2e/parity_cases.
 
 A mod keeps its own scenarios and parity cases in its repository: `marrow mc-driver --scenario <file>`, `marrow e2e --dir <folder>` and `marrow mod-parity --cases <file>` take them from there.
 
+## Human-Like Playtest Suite (`playtest/`)
+
+The `playtest/` subdirectory holds the 6-mod Minecraft `26.4.1` playtest suite (`strict_input: true`, `strict_logs: true`, snake_case `26.4.1` gamerules). Keeping it in a subdirectory prevents `marrow test-tiers` Tier 3 (which scans only top-level `tests/e2e/scenarios/*.json`) from running 6-mod scenarios against a `vitals`-only pack.
+
+| File | Coverage |
+|---|---|
+| `playtest/01_creative_and_overlays.json` | Creative inventory (`E`), JEI absent on `PauseScreen` and `ChatScreen`, Survival `InventoryScreen` JEI search box via `click_node` + real `type_text` (`iron`, `ender`, `Backspace`). |
+| `playtest/02_placement_and_rotation.json` | 4-cardinal real right-click placement of `alloy_smelter`, `metallurgic_infuser`, `crafting_grid`, and `laser_node`; `props.facing`, `pixel_sanity`, `front != back`, `N == S`, and `E == W` `image_compare`. |
+| `playtest/03_survival_basics.json` | Creative 0-consume (including `enderio:energy_conduit`), Survival 1-consume, diamond pickaxe hold-break exact 1 drop, shift+right-click placement without opening GUI, and vanilla Crafting Table `enderio:iron_gear` (`#c:ingots/iron`, `#c:nuggets/iron`). |
+| `playtest/04_machine_gui_conservation.json` | `enderio:alloy_smelter` real slot clicks, relative `mouse_move` camera-lock check, right-click split, empty-backdrop click, `item_total_eq == 16`, and `Escape` carried-stack refund. |
+| `playtest/05_mod_slices.json` | Ender IO (with `max_white_ratio` conduit ROI gate), Mekanism, RS2 (`disk_drive` + `1k_storage_disk` + `crafting_grid` search), LaserIO (`laser_wrench` link), `save_world` + `quit`, second-JVM `relaunch`, and `.msav` + block persistence. |
+
+Validate offline or run sequentially in a single JVM boot (writing `report.json` and a combined `contact_sheet.png`):
+
+```text
+marrow e2e --dir tests/e2e/scenarios/playtest --validate --strict-input
+marrow mc-driver --mc 26.4.1 --clot <all6.clot> --scenario-dir tests/e2e/scenarios/playtest --out-dir <out> --strict-input --strict-logs
+```
+
+### Playtest Step, Assertion, and Gate Extensions
+
+- `click_node`: fetches `GET /tree`, matches a visible node by `id`, `id_prefix`, or `id_suffix`, and sends a real `POST /act` `click` at `(x + w/2, y + h/2)` with `space: "gui"` (never `ui.inject_click` by `id`). Accepts `button` (`0|1|2` or `left|right|middle`), `action`, `mods`, and `hold_ticks`.
+- `tree_absent`: asserts no visible `/tree` node matches `id`, `id_prefix`, `id_suffix`, or `owner_mod`.
+- `wait_state`: polls `GET /state` until a dotted `field` (including numeric array indices and `null`) satisfies `op` (`==`, `!=`, `>=`, `<=`, `>`, `<`, `null`) within `timeout_ms` (default `5000`, `poll_ms` default `50`).
+- `state_near`: asserts `|actual - expected| <= epsilon` on a numeric dotted `/state` field.
+- `item_total_eq`: sums `item` (or `"*"`) across `server.player.inventory`, `server.player.carried`, `server.dropped_items`, and optional `include_tree_prefix` / `include_tree_ids` slot `value`s.
+- `pixel_sanity`: checks a screenshot (optional `roi`) for missing-texture magenta/black checkerboards (`max_checker_edges`, `max_magenta_px`), solid-white untextured meshes (`max_white_ratio`, `max_flat_neutral_ratio`), and blank/flat frames (`reject_blank`).
+- `image_compare`: compares two screenshots (optional `roi`, `roi_a`, `roi_b`) using OKLab `Delta-E`, SSIM, and changed-pixel percentage, writing a `5x` diff PNG on failure when `--out-dir` is set.
+- `strict_input` / `--strict-input`: rejects `click` by `id`, `text`, `type`/`type_text` with `id`, and `toggle`/`slider` by `id`.
+- `strict_logs` / `--strict-logs`: scans `GET /logs?since=0`, `GET /state` `host_diag` and counters (`dropped_commands`, `failed_mods`, `quarantined_count`), `<gameDir>/logs/latest.log`, and `stdout.log`/`stderr.log` (plus relaunch logs), with optional `allow_log_patterns` and `max_unloaded_server_data`.
+- `--contact-sheet <path>`: stitches captured keyframes into a labeled PNG with `2 px` pass/fail borders (auto-written to `<out-dir>/contact_sheet.png` when `--out-dir` is set and at least one screenshot is captured).
+
 ## Schema & Protocol Contract
 
 Every HTTP step in `preamble`, `steps`, and `reload_steps` follows the `tests/e2e/parity_cases.json` shape (`method`, `path`, optional `body`, `save`, `requires`) plus optional runner metadata (`phase`, `note`, `auth`, `headers`, `expect_status`, `expect_content_type`, `expect_json`, `max_503`, `expect_exit_code`, `max_exit_ms`).

@@ -763,3 +763,151 @@ test "cli_mc_driver_summary_names_every_failed_step" {
     assert summary.starts_with("7 passed, 2 failed: #40 ") && !summary.contains("\n")
     assert summary.contains("mod:a/first") && summary.contains("; #41 ") && summary.contains("mod:a/second")
 }
+
+test "cli_mc_driver_playtest_multi_clot_scenarios_ready_and_report" {
+    // 1. Repeatable --clot, --scenario, --scenario-dir, and playtest flags.
+    match parse_mc_driver_args([
+        "mc-driver",
+        "--mc", "26.4.1",
+        "--clot", "tmp/a.clot",
+        "--clot", "tmp/b.clot",
+        "--scenario", "tmp/01.json",
+        "--scenario", "tmp/02.json",
+        "--scenario-dir", "tmp/playtest",
+        "--out-dir", "tmp/out",
+        "--contact-sheet", "tmp/out/sheet.png",
+        "--strict-input",
+        "--strict-logs",
+    ]) {
+        .Ok(o) => {
+            assert o.clot_path == "tmp/a.clot"
+            assert o.clot_paths.len() == 2u64
+            assert o.clot_paths[1u64] == "tmp/b.clot"
+            assert o.scenario_path == "tmp/01.json"
+            assert o.scenario_paths.len() == 2u64
+            assert o.scenario_dir == "tmp/playtest"
+            assert o.contact_sheet_path == "tmp/out/sheet.png"
+            assert o.strict_input && o.strict_logs
+        },
+        .Err(_) => assert false,
+    }
+    assert mc_driver_join_clot_paths(["a.clot", "b.clot"], .Windows) == "a.clot;b.clot"
+    assert mc_driver_join_clot_paths(["a.clot", "b.clot"], .Linux) == "a.clot:b.clot"
+    assert mc_driver_join_clot_paths(["a.clot", "b.clot"], .Macos) == "a.clot:b.clot"
+
+    // Windows JVM args always include -Xss8m and joined -Dmarrow.clot=.
+    let win_jvm: Vec<str> = mc_driver_build_jvm_args(McDriverJvmSpec {
+        version: "26.4.1"
+        os: .Windows
+        game_dir: "tmp/gd"
+        natives_dir: "tmp/nat"
+        agent_jar: "host/build/marrow-agent-core.jar"
+        bridge_jar: "host/build/marrow-bridge-core.jar"
+        dll_path: "tmp/marrow.dll"
+        clot_path: mc_driver_join_clot_paths(["a.clot", "b.clot"], .Windows)
+        mvmap_path: ""
+        mcpt_path: ""
+        agent_port: .None
+        headless: true
+    })
+    assert str_vec_contains(win_jvm, "-Xss8m")
+    assert str_vec_contains(win_jvm, "-Dmarrow.clot=a.clot;b.clot")
+
+    // 2. mc_driver_state_world_ready prefers client.ready (+ server.player_count >= 1) and
+    //    falls back to in_world only when the client key is absent.
+    assert mc_driver_state_world_ready("{\"in_world\":true}")
+    assert !mc_driver_state_world_ready("{\"in_world\":false}")
+    assert !mc_driver_state_world_ready("{\"in_world\":true,\"client\":null}")
+    assert !mc_driver_state_world_ready("{\"in_world\":true,\"client\":{\"ready\":false}}")
+    assert mc_driver_state_world_ready("{\"in_world\":false,\"client\":{\"ready\":true}}")
+    assert !mc_driver_state_world_ready("{\"client\":{\"ready\":true},\"server\":null}")
+    assert !mc_driver_state_world_ready("{\"client\":{\"ready\":true},\"server\":{\"player_count\":0}}")
+    assert mc_driver_state_world_ready("{\"client\":{\"ready\":true},\"server\":{\"player_count\":1}}")
+
+    // 3. Boolean relaunch: true and relaunch-on-last-only enforcement.
+    let s1: str = "{\"id\":\"s1\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"assertions\":[]}"
+    let s2_rel: str = "{\"id\":\"s2\",\"mc_versions\":[\"26.4.1\"],\"relaunch\":true,\"steps\":[{\"type\":\"state\"}],\"reload_steps\":[{\"type\":\"state\"}],\"assertions\":[]}"
+    assert md_load_scenarios(["01.json", "02.json"], [s1.clone(), s2_rel.clone()], true, true) is .Ok
+    assert md_load_scenarios(["01.json", "02.json"], [s2_rel, s1], true, true) is .Err
+
+    // 4. --scenario-dir returns files sorted by filename.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir: str = pjoin(std.sys.temp_dir(), "marrow-md-scdir-${std.sys.Clock.now()}")
+        let _mk: bool = fs_mkdir_all(dir)
+        defer fs_remove_tree_quiet(dir)
+        let _ = fs_write_text(pjoin(dir, "02_b.json"), "{}")
+        let _ = fs_write_text(pjoin(dir, "01_a.json"), "{}")
+        let o: McDriverOptions = mc_driver_default_options()
+        o.scenario_dir = dir.clone()
+        match md_collect_scenario_paths(o) {
+            .Ok(ps) => {
+                assert ps.len() == 2u64
+                assert ps[0u64].ends_with("01_a.json")
+                assert ps[1u64].ends_with("02_b.json")
+            },
+            .Err(_) => assert false,
+        }
+    }
+
+    // 5. use_simple detail & report.json always include failing step labels and exact reasons.
+    let rep: E2eScenarioReport = E2eScenarioReport {
+        scenario: "simple_fail",
+        source: "simple.json",
+        dry_run: false,
+        total_steps: 2u64,
+        passed: 1u64,
+        failed: 1u64,
+        elapsed_ms: 42u64,
+        results: [
+            E2eStepResult { index: 0u64, kind: "state", label: "GET /state", ok: true, status: 200u32, elapsed_ms: 5u64, detail: "200 ok" },
+            E2eStepResult { index: 1u64, kind: "pixel_sanity", label: "pixel_sanity conduit.png", ok: false, status: 0u32, elapsed_ms: 12u64, detail: "white_ratio=0.3100 > max 0.0500" },
+        ],
+    }
+    let det: str = md_format_simple_detail(rep, "exit=0 (120 ms)")
+    assert det.contains("#1 pixel_sanity conduit.png: white_ratio=0.3100 > max 0.0500")
+    let row: McDriverRow = md_row("26.4.1", "simple_fail", "fail", 42u64, det)
+    let rjson: str = md_format_driver_report_json("26.4.1", [row], [rep], "out/contact_sheet.png")
+    assert rjson.contains("\"ok\":false")
+    assert rjson.contains("pixel_sanity conduit.png")
+    assert rjson.contains("white_ratio=0.3100 > max 0.0500")
+    assert rjson.contains("\"contact_sheet\":\"out/contact_sheet.png\"")
+    assert MC_DRIVER_QUIT_WAIT_MS == 20_000u64
+
+    // 6. Relaunch strict_logs preserves launch_1 failure even after launch_2 clears caches and rotates latest.log.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC } {
+        let gd: str = pjoin(std.sys.temp_dir(), "marrow-md-sl-rel-${std.sys.Clock.now()}")
+        let _mk: bool = fs_mkdir_all(pjoin(gd, "logs"))
+        defer fs_remove_tree_quiet(gd)
+        let sc_sl: E2eScenario = match parse_e2e_scenario_json("{\"id\":\"sl\",\"mc_versions\":[\"26.4.1\"],\"strict_logs\":true,\"steps\":[{\"type\":\"state\"}],\"assertions\":[]}") {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; return },
+        }
+        let ctrl: ControlInfo = ControlInfo { port: 18082u32, token: "tok" }
+        let st: E2eRunState = e2e_new_run_state(gd)
+        st.quit_sent = true
+        st.last_logs_json = "{\"entries\":[{\"level\":2,\"msg\":\"launch1 boom\"}]}"
+        st.last_state_json = "{\"dropped_commands\":0,\"failed_mods\":0,\"quarantined_count\":0}"
+        let _ = fs_write_text(pjoin(gd, "logs/latest.log"), "[ERROR]: launch1 disk err\n")
+        let idx: u64 = 0u64
+        let passed: u64 = 0u64
+        let fails: Vec<str> = Vec.new<str>()
+        let res_list: Vec<E2eStepResult> = Vec.new<E2eStepResult>()
+        md_run_strict_logs_check(sc_sl, ctrl, 1000u64, false, "strict_logs (launch_1)", mut st, mut idx, mut passed, mut fails, mut res_list)
+        // Simulate launch_2 resetting cached snapshots and Log4j rotating latest.log to clean.
+        st.last_logs_json = "{\"entries\":[]}"
+        st.last_state_json = "{\"dropped_commands\":0,\"failed_mods\":0,\"quarantined_count\":0}"
+        let _ = fs_write_text(pjoin(gd, "logs/latest.log"), "[INFO]: launch2 clean\n")
+        md_run_strict_logs_check(sc_sl, ctrl, 1000u64, false, "strict_logs (launch_2)", mut st, mut idx, mut passed, mut fails, mut res_list)
+        assert passed == 1u64 && fails.len() == 1u64 && res_list.len() == 2u64
+        assert res_list[0u64].label == "strict_logs (launch_1)" && !res_list[0u64].ok
+        assert res_list[1u64].label == "strict_logs (launch_2)" && res_list[1u64].ok
+        assert fails[0u64].contains("strict_logs (launch_1)") && fails[0u64].contains("launch1 boom")
+
+        // Contact-sheet write failure (destination is an existing directory) records a warning.
+        let warn_opts: McDriverOptions = mc_driver_default_options()
+        warn_opts.contact_sheet_path = pjoin(gd, "logs")
+        let warns: Vec<str> = Vec.new<str>()
+        md_write_run_artifacts("26.4.1", warn_opts, [], [], [], mut warns)
+        assert warns.len() == 1u64 && warns[0u64].contains("failed to write contact sheet")
+    }
+}

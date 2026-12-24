@@ -1,0 +1,258 @@
+namespace image
+
+priv fn st_solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let n: u64 = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(255u8)
+        i += 1u64
+    }
+    out
+}
+
+priv fn st_checker_rgba(w: u32, h: u32, cell: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let odd: bool = (((x / cell) + (y / cell)) & 1u32) == 1u32
+            if odd {
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+            } else {
+                out.push(r)
+                out.push(g)
+                out.push(b)
+            }
+            out.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    out
+}
+
+priv fn st_textured_rgba(w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let r: u8 = ((x * 29u32 + y * 13u32) & 255u32).to_u8()
+            let g: u8 = ((x * 7u32 + y * 37u32 + 40u32) & 255u32).to_u8()
+            let b: u8 = ((x * 19u32 + y * 5u32 + 90u32) & 255u32).to_u8()
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn st_run_zero_alloc_scanners(
+    w: u32,
+    h: u32,
+    rgba: [u8],
+    roi: Option<PixelRoi>,
+) -> (MissingTextureReport, WhiteMeshReport, BlankFrameReport) {
+    let m: MissingTextureReport = detect_missing_texture_rgba8(w, h, rgba, roi)
+    let wm: WhiteMeshReport = detect_white_mesh_rgba8(w, h, rgba, roi)
+    let bl: BlankFrameReport = detect_blank_frame_rgba8(w, h, rgba)
+    (m, wm, bl)
+}
+
+test "sanity missing-texture detector catches bright and shaded checkerboards without wool false positives" {
+    // Classic Minecraft #F800F8 / #000000 8x8 checkerboard.
+    let chk8: Vec<u8> = st_checker_rgba(32u32, 32u32, 8u32, 0xF8u8, 0x00u8, 0xF8u8)
+    let (m8, _w8, bl8) = st_run_zero_alloc_scanners(32u32, 32u32, chk8.view_of(), .None)
+    assert m8.total_px == 1024u64
+    assert m8.magenta_px == 512u64
+    assert m8.checker_edges == 512u64
+    assert !bl8.is_blank
+
+    // 4px and 16px checkerboard strides.
+    let chk4: Vec<u8> = st_checker_rgba(32u32, 32u32, 4u32, 248u8, 0u8, 248u8)
+    let m4: MissingTextureReport = detect_missing_texture_rgba8(32u32, 32u32, chk4.view_of(), .None)
+    assert m4.checker_edges == 512u64
+
+    let chk16: Vec<u8> = st_checker_rgba(32u32, 32u32, 16u32, 248u8, 0u8, 248u8)
+    let m16: MissingTextureReport = detect_missing_texture_rgba8(32u32, 32u32, chk16.view_of(), .None)
+    assert m16.checker_edges == 512u64
+
+    // Shaded missing-texture magenta (e.g. side face at ~0.6x diffuse: 148, 0, 148) next to black.
+    let shaded: Vec<u8> = st_checker_rgba(32u32, 32u32, 8u32, 148u8, 0u8, 148u8)
+    let ms: MissingTextureReport = detect_missing_texture_rgba8(32u32, 32u32, shaded.view_of(), .None)
+    assert ms.magenta_px == 0u64
+    assert ms.checker_edges == 512u64
+
+    // Pure Minecraft purple wool (#792AAC) and magenta wool (#BD44B3) must not false-positive,
+    // even when placed adjacent to pure black.
+    let purple_wool: Vec<u8> = st_checker_rgba(32u32, 32u32, 8u32, 0x79u8, 0x2Au8, 0xACu8)
+    let mp: MissingTextureReport = detect_missing_texture_rgba8(32u32, 32u32, purple_wool.view_of(), .None)
+    assert mp.magenta_px == 0u64
+    assert mp.checker_edges == 0u64
+
+    let magenta_wool: Vec<u8> = st_checker_rgba(32u32, 32u32, 8u32, 0xBDu8, 0x44u8, 0xB3u8)
+    let mm: MissingTextureReport = detect_missing_texture_rgba8(32u32, 32u32, magenta_wool.view_of(), .None)
+    assert mm.magenta_px == 0u64
+    assert mm.checker_edges == 0u64
+
+    // Solid #F800F8 without black neighbors counts magenta_px but zero checker_edges.
+    let solid_mag: Vec<u8> = st_solid_rgba(16u32, 16u32, 0xF8u8, 0x00u8, 0xF8u8)
+    let msm: MissingTextureReport = detect_missing_texture_rgba8(16u32, 16u32, solid_mag.view_of(), .None)
+    assert msm.magenta_px == 256u64
+    assert msm.checker_edges == 0u64
+}
+
+test "sanity white-mesh ROI, blank-frame detector, and ROI clamping/OOB" {
+    let tex: Vec<u8> = st_textured_rgba(32u32, 32u32)
+    // Paint a 10x10 solid-white untextured patch at (12, 10).
+    let py: u64 = 10u64
+    while py < 20u64 {
+        let px: u64 = 12u64
+        while px < 22u64 {
+            let off: u64 = (py * 32u64 + px) * 4u64
+            tex[off] = 250u8
+            tex[off + 1u64] = 250u8
+            tex[off + 2u64] = 250u8
+            px += 1u64
+        }
+        py += 1u64
+    }
+
+    let white_roi: PixelRoi = PixelRoi { x: 12u32, y: 10u32, w: 10u32, h: 10u32 }
+    let (_m, ww, _b) = st_run_zero_alloc_scanners(32u32, 32u32, tex.view_of(), .Some(white_roi))
+    assert ww.total_px == 100u64
+    assert ww.white_px == 100u64
+    assert std.f64.abs(ww.white_ratio - 1.0f64) < 1.0e-9f64
+    assert ww.flat_neutral_px == 99u64
+    assert ww.luma_entropy_bits < 1.0e-9f64
+    assert ww.mean_oklab_chroma < 1.0e-4f64
+
+    let clean_roi: PixelRoi = PixelRoi { x: 0u32, y: 0u32, w: 10u32, h: 10u32 }
+    let wc: WhiteMeshReport = detect_white_mesh_rgba8(32u32, 32u32, tex.view_of(), .Some(clean_roi))
+    assert wc.total_px == 100u64
+    assert wc.white_ratio < 0.05f64
+    assert wc.luma_entropy_bits > 4.0f64
+    assert wc.mean_oklab_chroma > 0.05f64
+
+    // ROI clamping past bottom-right edge and completely out-of-bounds ROI.
+    let edge_roi: PixelRoi = PixelRoi { x: 28u32, y: 30u32, w: 100u32, h: 100u32 }
+    let clamped: PixelRoi = clamp_roi(32u32, 32u32, .Some(edge_roi))
+    assert clamped.x == 28u32 && clamped.y == 30u32 && clamped.w == 4u32 && clamped.h == 2u32
+    let we: WhiteMeshReport = detect_white_mesh_rgba8(32u32, 32u32, tex.view_of(), .Some(edge_roi))
+    assert we.total_px == 8u64
+
+    let oob: PixelRoi = PixelRoi { x: 32u32, y: 0u32, w: 8u32, h: 8u32 }
+    assert detect_missing_texture_rgba8(32u32, 32u32, tex.view_of(), .Some(oob)).total_px == 0u64
+    assert detect_white_mesh_rgba8(32u32, 32u32, tex.view_of(), .Some(oob)).total_px == 0u64
+    assert detect_missing_texture_rgba8(0u32, 32u32, tex.view_of(), .None).total_px == 0u64
+    assert detect_white_mesh_rgba8(32u32, 32u32, [], .None).total_px == 0u64
+
+    // Blank / flat frame checks.
+    let black: Vec<u8> = st_solid_rgba(16u32, 16u32, 0u8, 0u8, 0u8)
+    let bb: BlankFrameReport = detect_blank_frame_rgba8(16u32, 16u32, black.view_of())
+    assert bb.is_blank
+    assert bb.crushed_black_ratio > 0.99f64
+
+    let flat_gray: Vec<u8> = st_solid_rgba(16u32, 16u32, 128u8, 128u8, 128u8)
+    let bg: BlankFrameReport = detect_blank_frame_rgba8(16u32, 16u32, flat_gray.view_of())
+    assert bg.is_blank
+    assert bg.crushed_black_ratio == 0.0f64
+    assert bg.luma_entropy_bits < 0.01f64
+
+    assert !is_blank_frame_rgba8(32u32, 32u32, tex.view_of())
+    assert is_blank_frame_rgba8(0u32, 0u32, [])
+}
+
+test "sanity contact sheet empty, 1-tile, and 5-tile PNG round-trip with borders and area downsample" {
+    // 1. Empty sheet encodes to a valid decodable banner PNG.
+    let empty_tiles: Vec<ContactSheetTile> = Vec.new<ContactSheetTile>()
+    let empty_png: Vec<u8> = encode_contact_sheet_png(empty_tiles.view_of(), 4u32, 160u32, 90u32)
+    let empty_dec: RgbaImage = try {
+        decode_png_rgba8(empty_png.view_of())?
+    } catch {
+        std.Malformed { .. } => { assert false; return },
+    }
+    assert empty_dec.width == 160u32 + 4u32 + 8u32
+    assert empty_dec.height == CONTACT_SHEET_HEADER_H + 4u32 + 8u32
+
+    // 2. 1-tile sheet (non-2x ratio 192x108 -> 64x36) shrinks cleanly to 1 column with green border.
+    let one: Vec<ContactSheetTile> = [
+        ContactSheetTile {
+            rgba: st_textured_rgba(192u32, 108u32),
+            width: 192u32,
+            height: 108u32,
+            label: "creative_open_with_a_very_long_label_that_truncates",
+            passed: true,
+        },
+    ]
+    let one_png: Vec<u8> = encode_contact_sheet_png(one.view_of(), 4u32, 64u32, 36u32)
+    let one_dec: RgbaImage = try {
+        decode_png_rgba8(one_png.view_of())?
+    } catch {
+        std.Malformed { .. } => { assert false; return },
+    }
+    assert one_dec.width == 4u32 + (64u32 + 4u32) + 4u32
+    assert one_dec.height == 4u32 + (36u32 + 16u32 + 4u32) + 4u32
+    // Top-left pixel of tile 0 border at (4, 4) is #3FB950.
+    let b0: u64 = (4u64 * one_dec.width.to_u64() + 4u64) * 4u64
+    assert one_dec.pixels[b0] == 0x3Fu8
+    assert one_dec.pixels[b0 + 1u64] == 0xB9u8
+    assert one_dec.pixels[b0 + 2u64] == 0x50u8
+    // Inside header background at (6, 6) is #1E2024.
+    let h0: u64 = (6u64 * one_dec.width.to_u64() + 6u64) * 4u64
+    assert one_dec.pixels[h0] == 0x1Eu8
+    assert one_dec.pixels[h0 + 1u64] == 0x20u8
+    assert one_dec.pixels[h0 + 2u64] == 0x24u8
+
+    // 3. 5-tile sheet with cols=4 wraps to 4x2; tile 1 (fail) has red #F85149 border;
+    //    includes an exact 2x tile, a wide aspect-ratio tile, and a tiny upscaled tile.
+    let five: Vec<ContactSheetTile> = [
+        ContactSheetTile { rgba: st_solid_rgba(128u32, 72u32, 40u8, 120u8, 200u8), width: 128u32, height: 72u32, label: "t1", passed: true },
+        ContactSheetTile { rgba: st_solid_rgba(96u32, 54u32, 240u8, 240u8, 240u8), width: 96u32, height: 54u32, label: "t2_fail", passed: false },
+        ContactSheetTile { rgba: st_textured_rgba(120u32, 24u32), width: 120u32, height: 24u32, label: "wide", passed: true },
+        ContactSheetTile { rgba: st_textured_rgba(16u32, 16u32), width: 16u32, height: 16u32, label: "small", passed: true },
+        ContactSheetTile { rgba: st_checker_rgba(32u32, 32u32, 8u32, 248u8, 0u8, 248u8), width: 32u32, height: 32u32, label: "row2", passed: false },
+    ]
+    let five_png: Vec<u8> = encode_contact_sheet_png(five.view_of(), 4u32, 64u32, 36u32)
+    let five_dec: RgbaImage = try {
+        decode_png_rgba8(five_png.view_of())?
+    } catch {
+        std.Malformed { .. } => { assert false; return },
+    }
+    let cell_w: u32 = 64u32 + 4u32
+    let cell_h: u32 = 36u32 + 16u32 + 4u32
+    assert five_dec.width == 4u32 + 4u32 * (cell_w + 4u32)
+    assert five_dec.height == 4u32 + 2u32 * (cell_h + 4u32)
+    // Tile 1 border at x = 4 + cell_w + 4, y = 4 is #F85149.
+    let t1x: u64 = (4u32 + cell_w + 4u32).to_u64()
+    let b1: u64 = (4u64 * five_dec.width.to_u64() + t1x) * 4u64
+    assert five_dec.pixels[b1] == 0xF8u8
+    assert five_dec.pixels[b1 + 1u64] == 0x51u8
+    assert five_dec.pixels[b1 + 2u64] == 0x49u8
+    // Tile 0 image interior matches exact solid blue (40, 120, 200).
+    let p0: u64 = ((4u64 + 2u64 + 16u64 + 10u64) * five_dec.width.to_u64() + (4u64 + 2u64 + 10u64)) * 4u64
+    assert five_dec.pixels[p0] == 40u8
+    assert five_dec.pixels[p0 + 1u64] == 120u8
+    assert five_dec.pixels[p0 + 2u64] == 200u8
+
+    // 4. Oversized contact sheets return 0x0 / empty Vec<u8> (never a corrupt 0x0 PNG or overflow).
+    let huge_w: RgbaImage = build_contact_sheet_rgba8(one.view_of(), 1u32, std.u32.MAX, 36u32)
+    assert huge_w.width == 0u32 && huge_w.height == 0u32
+    assert encode_contact_sheet_png(one.view_of(), 1u32, std.u32.MAX, 36u32).len() == 0u64
+    assert encode_contact_sheet_png(one.view_of(), 1u32, 64u32, 20000u32).len() == 0u64
+    assert encode_contact_sheet_png(empty_tiles.view_of(), 4u32, 20000u32, 36u32).len() == 0u64
+    // 4 columns * 5000 px exceeds MAX_DIM (16384) even though each tile fits individually.
+    assert encode_contact_sheet_png(five.view_of(), 4u32, 5000u32, 36u32).len() == 0u64
+}

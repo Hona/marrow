@@ -45,7 +45,17 @@ pub const E2E_MAX_FORBID_PATTERNS: u64 = 128u64
 
 priv const E2E_LOG_EXCERPT_MAX: u64 = 512u64
 
-priv const E2E_USAGE: str = "usage: marrow e2e [--scenario <path.json> | --dir <dir>] [--control <control.json> | --gamedir <dir>] [--out-dir <dir>] [--dry-run | --validate] [--timeout-ms <u64>] [--json]"
+priv const E2E_USAGE: str = "usage: marrow e2e [--scenario <path.json> | --dir <dir>] [--control <control.json> | --gamedir <dir>] [--out-dir <dir>] [--contact-sheet <path.png>] [--strict-input] [--strict-logs] [--dry-run | --validate] [--timeout-ms <u64>] [--json]"
+
+/// Default poll timeout in milliseconds for `wait_state` steps.
+pub const E2E_DEFAULT_WAIT_STATE_TIMEOUT_MS: u64 = 5000u64
+
+/// Default poll interval in milliseconds for `wait_state` steps.
+pub const E2E_DEFAULT_WAIT_STATE_POLL_MS: u64 = 50u64
+
+priv const E2E_MAX_WAIT_STATE_POLL_MS: u64 = 10000u64
+priv const E2E_MAX_HOLD_TICKS: u64 = 1200u64
+priv const E2E_MAX_STRICT_LOG_HITS: u64 = 8u64
 
 // ---------------------------------------------------------------------------
 // Data model
@@ -61,8 +71,14 @@ pub struct E2eOptions {
     pub control_path: str
     /// Game directory whose `.marrow/control.json` is loaded, or empty for default.
     pub game_dir: str
-    /// Optional output directory for saved screenshots and 5x diff PNGs.
+    /// Optional output directory for saved screenshots, 5x diff PNGs, and `contact_sheet.png`.
     pub out_dir: str
+    /// Optional explicit output path for the stitched keyframe contact-sheet PNG.
+    pub contact_sheet_path: str
+    /// True when `--strict-input` was passed (rejects `ui.inject_click` / `ui.inject_text` by `id`).
+    pub strict_input: bool
+    /// True when `--strict-logs` was passed (scans `/logs`, `host_diag`, `latest.log`, `stdout`/`stderr`).
+    pub strict_logs: bool
     /// True when `--dry-run` or `--validate` was passed (no live Minecraft required).
     pub dry_run: bool
     /// Default HTTP request timeout in milliseconds.
@@ -156,6 +172,20 @@ pub enum E2eStepKind {
     FluidRoundtrip,
     /// Asserts that an autocrafting pattern for the expected output is installed at `[x, y, z]`.
     PatternEncoded,
+    /// Fetches `GET /tree`, locates a visible node, and sends a real GUI-space `click` at its center.
+    ClickNode,
+    /// Asserts that no visible node in `GET /tree` matches `id`, `id_prefix`, `id_suffix`, or `owner_mod`.
+    TreeAbsent,
+    /// Polls `GET /state` until a dotted field satisfies a comparison (`==`, `!=`, `>=`, `<=`, `>`, `<`, `null`).
+    WaitState,
+    /// Asserts that a numeric dotted field in `GET /state` is within `epsilon` of `expected`.
+    StateNear,
+    /// Asserts exact item conservation across `server.player.inventory`, `carried`, `dropped_items`, and optional `/tree` slots.
+    ItemTotalEq,
+    /// Runs `image/sanity.blood` missing-texture, white-mesh ROI, and blank-frame checks on a screenshot.
+    PixelSanity,
+    /// Compares two screenshots (with optional ROIs) by OKLab `Delta-E`, SSIM, and changed-pixel percentage.
+    ImageCompare,
 }
 
 /// Optional luminance and non-blank thresholds applied to a captured screenshot.
@@ -249,6 +279,14 @@ pub struct E2eScenario {
     pub timeout_ms: u64
     /// Optional scenario-wide forbidden log substrings checked on every `Logs` step, before `quit`, and at the end of steps.
     pub forbidden_log_patterns: Vec<str>
+    /// When true, rejects synthetic `ui.inject_click` / `ui.inject_text` actions targeting a widget `id`.
+    pub strict_input: bool
+    /// When true, enforces the strict log hygiene gate across `/logs`, `host_diag`, `latest.log`, and `stdout`/`stderr`.
+    pub strict_logs: bool
+    /// Narrow substring allowlist applied per line/entry during the strict log hygiene gate.
+    pub allow_log_patterns: Vec<str>
+    /// Optional maximum non-comment line count in `<gameDir>/.marrow/unloaded-server-data.txt`.
+    pub max_unloaded_server_data: Option<u64>
 }
 
 /// Pixel luminance and dark-ratio summary computed from a decoded RGBA8 image.
@@ -326,6 +364,18 @@ pub struct E2eHttpRecord {
     pub content_type: str
 }
 
+/// One captured screenshot keyframe queued for contact-sheet PNG stitching.
+pub struct E2eKeyframe {
+    /// Saved screenshot filename (used to correlate later `pixel_sanity` / `image_compare` failures).
+    pub name: str
+    /// Short label drawn in the contact-sheet tile header bar.
+    pub label: str
+    /// Encoded PNG bytes of the captured frame.
+    pub png: Vec<u8>
+    /// True when the capture and all subsequent checks referencing it passed.
+    pub passed: bool
+}
+
 priv struct E2eSavedShot {
     pub name: str
     pub png: Vec<u8>
@@ -355,6 +405,8 @@ priv struct E2eRunState {
     pub game_dir: str
     pub http_records: Vec<E2eHttpRecord>
     pub saved_shots: Vec<E2eSavedShot>
+    pub keyframes: Vec<E2eKeyframe>
+    pub strict_logs: bool
     pub registered_probes: Vec<(i32, i32, i32, i32)>
 }
 
@@ -397,6 +449,13 @@ pub fn e2e_step_kind_name(kind: E2eStepKind) -> str {
         .MultiblockUnformed => "multiblock_unformed",
         .FluidRoundtrip => "fluid_roundtrip",
         .PatternEncoded => "pattern_encoded",
+        .ClickNode => "click_node",
+        .TreeAbsent => "tree_absent",
+        .WaitState => "wait_state",
+        .StateNear => "state_near",
+        .ItemTotalEq => "item_total_eq",
+        .PixelSanity => "pixel_sanity",
+        .ImageCompare => "image_compare",
     }
 }
 
@@ -462,6 +521,8 @@ priv fn e2e_new_run_state(game_dir: str) -> E2eRunState {
         game_dir: game_dir.clone(),
         http_records: Vec.new<E2eHttpRecord>(),
         saved_shots: Vec.new<E2eSavedShot>(),
+        keyframes: Vec.new<E2eKeyframe>(),
+        strict_logs: false,
         registered_probes: Vec.new<(i32, i32, i32, i32)>(),
     }
 }
@@ -1608,6 +1669,9 @@ pub fn parse_e2e_args(args: [str]) -> Result<E2eOptions, str> {
     let control_path: str = ""
     let game_dir: str = ""
     let out_dir: str = ""
+    let contact_sheet_path: str = ""
+    let strict_input: bool = false
+    let strict_logs: bool = false
     let dry_run: bool = false
     let timeout_ms: u64 = DEFAULT_E2E_TIMEOUT_MS
     let as_json: bool = false
@@ -1620,8 +1684,21 @@ pub fn parse_e2e_args(args: [str]) -> Result<E2eOptions, str> {
             show_help = true
         } else if a == "--dry-run" || a == "--validate" {
             dry_run = true
+        } else if a == "--strict-input" {
+            strict_input = true
+        } else if a == "--strict-logs" {
+            strict_logs = true
         } else if a == "--json" {
             as_json = true
+        } else if a == "--contact-sheet" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --contact-sheet")
+            }
+            i += 1u64
+            contact_sheet_path = args[i].clone()
+            if !is_safe_cli_file_path(contact_sheet_path) {
+                return .Err("invalid --contact-sheet path: ${contact_sheet_path}")
+            }
         } else if a == "--scenario" {
             if i + 1u64 >= args.len() {
                 return .Err("missing value for --scenario")
@@ -1705,6 +1782,9 @@ pub fn parse_e2e_args(args: [str]) -> Result<E2eOptions, str> {
         control_path: move control_path,
         game_dir: move game_dir,
         out_dir: move out_dir,
+        contact_sheet_path: move contact_sheet_path,
+        strict_input: strict_input,
+        strict_logs: strict_logs,
         dry_run: dry_run,
         timeout_ms: timeout_ms,
         as_json: as_json,
@@ -2969,6 +3049,457 @@ priv fn e2e_parse_pattern_encoded(obj: std.json.Cursor, is_assertion: bool, ctx:
     .Ok(move step)
 }
 
+priv fn e2e_opt_f64_any(obj: std.json.Cursor, key: str, ctx: str) -> Result<Option<f64>, str> {
+    let fo: Option<std.json.Cursor> = try {
+        obj.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}: malformed JSON reading '${key}'"),
+    }
+    let .Some(fc) = fo else {
+        return .Ok(.None)
+    }
+    let k: std.json.Kind = try {
+        fc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}.${key}: malformed value"),
+    }
+    if k == .Null {
+        return .Ok(.None)
+    }
+    if k != .Number {
+        return .Err("${ctx}.${key}: expected finite number")
+    }
+    let v: f64 = try {
+        fc.as_f64()?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}.${key}: invalid number"),
+    }
+    if !std.f64.is_finite(v) {
+        return .Err("${ctx}.${key}: must be finite")
+    }
+    .Ok(.Some(v))
+}
+
+priv fn e2e_opt_crop_field(obj: std.json.Cursor, key: str, ctx: str) -> Result<Option<CropRect>, str> {
+    let fo: Option<std.json.Cursor> = try {
+        obj.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}: malformed JSON reading '${key}'"),
+    }
+    let .Some(fc) = fo else {
+        return .Ok(.None)
+    }
+    let k: std.json.Kind = try {
+        fc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}.${key}: malformed value"),
+    }
+    if k == .Null {
+        return .Ok(.None)
+    }
+    match e2e_parse_crop_cursor(fc, "${ctx}.${key}") {
+        .Ok(r) => .Ok(.Some(r)),
+        .Err(msg) => .Err(msg.clone()),
+    }
+}
+
+priv fn e2e_parse_opt_str_list(obj: std.json.Cursor, key: str, max_len: u64, ctx: str) -> Result<Vec<str>, str> {
+    let fo: Option<std.json.Cursor> = try {
+        obj.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}: malformed JSON reading '${key}'"),
+    }
+    let .Some(fc) = fo else {
+        return .Ok(Vec.new<str>())
+    }
+    let k: std.json.Kind = try {
+        fc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}.${key}: malformed value"),
+    }
+    if k == .Null {
+        return .Ok(Vec.new<str>())
+    }
+    if k != .Array {
+        return .Err("${ctx}.${key}: expected array of strings")
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let it: std.json.Cursor = fc
+    while true {
+        let eo: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err("${ctx}.${key}: malformed element"),
+        }
+        let .Some(el) = eo else { break }
+        if out.len() >= max_len {
+            return .Err("${ctx}.${key}: exceeds limit of ${max_len} entries")
+        }
+        let ek: std.json.Kind = try {
+            el.kind()?
+        } catch {
+            std.json.Bad { .. } => return .Err("${ctx}.${key}[${out.len()}]: malformed kind"),
+        }
+        if ek != .Str {
+            return .Err("${ctx}.${key}[${out.len()}]: expected string")
+        }
+        let s: str = try {
+            el.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .Err("${ctx}.${key}[${out.len()}]: invalid string"),
+        }
+        if s.len() == 0u64 {
+            return .Err("${ctx}.${key}[${out.len()}]: must be non-empty")
+        }
+        out.push(move s)
+    }
+    .Ok(move out)
+}
+
+priv fn e2e_parse_click_button(obj: std.json.Cursor, ctx: str) -> Result<u8, str> {
+    let bo: Option<std.json.Cursor> = try {
+        obj.get_field("button")?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}: malformed JSON reading 'button'"),
+    }
+    let .Some(bc) = bo else {
+        return .Ok(0u8)
+    }
+    let bk: std.json.Kind = try {
+        bc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}.button: malformed value"),
+    }
+    if bk == .Null {
+        return .Ok(0u8)
+    }
+    if bk == .Number {
+        let bv: u64 = try {
+            bc.as_u64()?
+        } catch {
+            std.json.Bad { .. } => return .Err("${ctx}.button: expected 0, 1, or 2"),
+        }
+        if bv > 2u64 {
+            return .Err("${ctx}.button: expected 0 (left), 1 (right), or 2 (middle)")
+        }
+        return .Ok(bv.to_u8())
+    }
+    if bk == .Str {
+        let bs: str = try {
+            bc.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .Err("${ctx}.button: invalid string"),
+        }
+        let lo: str = ascii_lower_str(bs)
+        if lo == "left" {
+            return .Ok(0u8)
+        }
+        if lo == "right" {
+            return .Ok(1u8)
+        }
+        if lo == "middle" {
+            return .Ok(2u8)
+        }
+        return .Err("${ctx}.button: expected left, right, middle, or 0..=2 (got '${bs}')")
+    }
+    .Err("${ctx}.button: expected left, right, middle, or 0..=2")
+}
+
+priv fn e2e_parse_click_mods(obj: std.json.Cursor, ctx: str) -> Result<Vec<str>, str> {
+    let mods: Vec<str> = e2e_parse_opt_str_list(obj, "mods", 8u64, ctx)?
+    let i: u64 = 0u64
+    while i < mods.len() {
+        let m: str = mods[i].clone()
+        if m != "shift" && m != "ctrl" && m != "alt" && m != "super" {
+            return .Err("${ctx}.mods[${i}]: expected shift, ctrl, alt, or super (got '${m}')")
+        }
+        i += 1u64
+    }
+    .Ok(move mods)
+}
+
+priv fn e2e_parse_click_node(obj: std.json.Cursor, ctx: str) -> Result<E2eStep, str> {
+    let id: str = e2e_opt_str_field(obj, "id", ctx)? ?? ""
+    let id_prefix: str = e2e_opt_str_field(obj, "id_prefix", ctx)? ?? ""
+    let id_suffix: str = e2e_opt_str_field(obj, "id_suffix", ctx)? ?? ""
+    if id.len() == 0u64 && id_prefix.len() == 0u64 && id_suffix.len() == 0u64 {
+        return .Err("${ctx}: click_node requires non-empty 'id', 'id_prefix', or 'id_suffix'")
+    }
+    let _btn: u8 = e2e_parse_click_button(obj, ctx)?
+    let action: str = e2e_opt_str_field(obj, "action", ctx)? ?? "tap"
+    if action != "tap" && action != "down" && action != "up" {
+        return .Err("${ctx}.action: expected tap, down, or up (got '${action}')")
+    }
+    let _mods: Vec<str> = e2e_parse_click_mods(obj, ctx)?
+    if e2e_opt_u64_field(obj, "hold_ticks", ctx)? is .Some(ht) {
+        if ht > E2E_MAX_HOLD_TICKS {
+            return .Err("${ctx}.hold_ticks: must be in 0..=${E2E_MAX_HOLD_TICKS}")
+        }
+    }
+    let timeout_ms: u64 = e2e_parse_opt_timeout(obj, ctx)?
+    let phase: str = e2e_parse_opt_phase(obj, ctx)?
+    let raw: str = e2e_raw_cursor_str(obj, ctx)?
+    let desc: str = if id.len() > 0u64 {
+        id.clone()
+    } else if id_prefix.len() > 0u64 {
+        "${id_prefix}*"
+    } else {
+        "*${id_suffix}"
+    }
+    let step: E2eStep = e2e_make_step(.ClickNode, false, "click_node ${desc}")
+    step.timeout_ms = timeout_ms
+    step.phase = move phase
+    step.spec_json = move raw
+    .Ok(move step)
+}
+
+priv fn e2e_parse_tree_absent(obj: std.json.Cursor, is_assertion: bool, ctx: str) -> Result<E2eStep, str> {
+    let id: str = e2e_opt_str_field(obj, "id", ctx)? ?? ""
+    let id_prefix: str = e2e_opt_str_field(obj, "id_prefix", ctx)? ?? ""
+    let id_suffix: str = e2e_opt_str_field(obj, "id_suffix", ctx)? ?? ""
+    let owner_mod: str = e2e_opt_str_field(obj, "owner_mod", ctx)? ?? ""
+    if id.len() == 0u64 && id_prefix.len() == 0u64 && id_suffix.len() == 0u64 && owner_mod.len() == 0u64 {
+        return .Err("${ctx}: tree_absent requires non-empty 'id', 'id_prefix', 'id_suffix', or 'owner_mod'")
+    }
+    let raw: str = e2e_raw_cursor_str(obj, ctx)?
+    let desc: str = if id.len() > 0u64 {
+        "id=${id}"
+    } else if owner_mod.len() > 0u64 {
+        "owner_mod=${owner_mod}"
+    } else if id_prefix.len() > 0u64 {
+        "id_prefix=${id_prefix}"
+    } else {
+        "id_suffix=${id_suffix}"
+    }
+    let step: E2eStep = e2e_make_step(.TreeAbsent, is_assertion, "tree_absent ${desc}")
+    step.spec_json = move raw
+    .Ok(move step)
+}
+
+priv fn e2e_json_value_as_f64(v: E2eJsonValue) -> Option<f64> {
+    match v {
+        .Int(i) => .Some(i.to_f64()),
+        .UInt(u) => .Some(u.to_f64()),
+        .Float(f) => if std.f64.is_finite(f) { .Some(f) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn e2e_parse_wait_state(obj: std.json.Cursor, is_assertion: bool, ctx: str) -> Result<E2eStep, str> {
+    let field: str = match e2e_opt_str_field(obj, "field", ctx)? {
+        .Some(f) => move f,
+        .None => match e2e_opt_str_field(obj, "path", ctx)? {
+            .Some(p) => move p,
+            .None => return .Err("${ctx}: wait_state missing required string 'field'"),
+        },
+    }
+    if !e2e_is_valid_field_path(field) {
+        return .Err("${ctx}.field: invalid state field path '${field}'")
+    }
+    let raw_op: str = e2e_opt_str_field(obj, "op", ctx)? ?? "=="
+    let op: str = if raw_op == "wait_state" { "==" } else { raw_op.clone() }
+    if op != "==" && op != "!=" && op != ">=" && op != "<=" && op != ">" && op != "<" && op != "null" && op != "is_null" {
+        return .Err("${ctx}.op: expected ==, !=, >=, <=, >, <, or null (got '${op}')")
+    }
+    let vo: Option<std.json.Cursor> = try {
+        match obj.get_field("value")? {
+            .Some(c) => .Some(c),
+            .None => obj.get_field("expected")?,
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}: malformed JSON reading 'value'"),
+    }
+    let val: E2eJsonValue = if op == "null" || op == "is_null" {
+        .Null
+    } else {
+        let .Some(vc) = vo else {
+            return .Err("${ctx}: wait_state missing required field 'value' (or 'expected')")
+        }
+        e2e_parse_json_scalar(vc, "${ctx}.value")?
+    }
+    if (op == ">=" || op == "<=" || op == ">" || op == "<") && e2e_json_value_as_f64(val) is .None {
+        return .Err("${ctx}: wait_state op '${op}' requires a numeric 'value'")
+    }
+    let timeout_ms: u64 = e2e_parse_opt_timeout(obj, ctx)?
+    if e2e_opt_u64_field(obj, "poll_ms", ctx)? is .Some(pm) {
+        if pm == 0u64 || pm > E2E_MAX_WAIT_STATE_POLL_MS {
+            return .Err("${ctx}.poll_ms: must be in 1..=${E2E_MAX_WAIT_STATE_POLL_MS}")
+        }
+    }
+    let eff_op: str = if op == "null" || op == "is_null" { "==" } else { op.clone() }
+    let raw: str = e2e_raw_cursor_str(obj, ctx)?
+    let step: E2eStep = e2e_make_step(.WaitState, is_assertion, "wait_state ${field} ${eff_op} ${e2e_json_value_display(val)}")
+    step.field = move field
+    step.expected_val = move val
+    step.node_role = move eff_op
+    step.timeout_ms = if timeout_ms > 0u64 { timeout_ms } else { E2E_DEFAULT_WAIT_STATE_TIMEOUT_MS }
+    step.spec_json = move raw
+    .Ok(move step)
+}
+
+priv fn e2e_parse_state_near(obj: std.json.Cursor, is_assertion: bool, ctx: str) -> Result<E2eStep, str> {
+    let field: str = match e2e_opt_str_field(obj, "field", ctx)? {
+        .Some(f) => move f,
+        .None => return .Err("${ctx}: state_near missing required string 'field'"),
+    }
+    if !e2e_is_valid_field_path(field) {
+        return .Err("${ctx}.field: invalid state field path '${field}'")
+    }
+    let exp_opt: Option<f64> = match e2e_opt_f64_any(obj, "expected", ctx)? {
+        .Some(v) => .Some(v),
+        .None => e2e_opt_f64_any(obj, "value", ctx)?,
+    }
+    let .Some(expected) = exp_opt else {
+        return .Err("${ctx}: state_near missing required numeric 'expected' (or 'value')")
+    }
+    let eps: f64 = e2e_opt_f64_any(obj, "epsilon", ctx)? ?? 0.01f64
+    if eps < 0.0f64 {
+        return .Err("${ctx}.epsilon: must be >= 0")
+    }
+    let raw: str = e2e_raw_cursor_str(obj, ctx)?
+    let step: E2eStep = e2e_make_step(.StateNear, is_assertion, "state_near ${field} ~= ${fmt_f64_n(expected, 4u8)}")
+    step.field = move field
+    step.expected_val = .Float(expected)
+    step.max_mae = eps
+    step.spec_json = move raw
+    .Ok(move step)
+}
+
+priv fn e2e_parse_item_total_eq(obj: std.json.Cursor, is_assertion: bool, ctx: str) -> Result<E2eStep, str> {
+    let item: str = e2e_req_nonempty_str(obj, "item", ctx)?
+    let .Some(expected) = e2e_opt_u64_field(obj, "expected", ctx)? else {
+        return .Err("${ctx}: item_total_eq missing required non-negative integer 'expected'")
+    }
+    let _pfx: Option<str> = e2e_opt_str_field(obj, "include_tree_prefix", ctx)?
+    let _ids: Vec<str> = e2e_parse_opt_str_list(obj, "include_tree_ids", 256u64, ctx)?
+    let _inv: Option<bool> = e2e_opt_bool_field(obj, "include_inventory", ctx)?
+    let _car: Option<bool> = e2e_opt_bool_field(obj, "include_carried", ctx)?
+    let _drp: Option<bool> = e2e_opt_bool_field(obj, "include_dropped", ctx)?
+    let raw: str = e2e_raw_cursor_str(obj, ctx)?
+    let step: E2eStep = e2e_make_step(.ItemTotalEq, is_assertion, "item_total_eq ${item} == ${expected}")
+    step.spec_json = move raw
+    .Ok(move step)
+}
+
+priv fn e2e_parse_pixel_sanity(obj: std.json.Cursor, is_assertion: bool, ctx: str) -> Result<E2eStep, str> {
+    let file_ref: str = match e2e_opt_str_field(obj, "file", ctx)? {
+        .Some(s) => move s,
+        .None => match e2e_opt_str_field(obj, "actual", ctx)? {
+            .Some(s2) => move s2,
+            .None => e2e_opt_str_field(obj, "screenshot", ctx)? ?? "",
+        },
+    }
+    if file_ref.len() > 0u64 && !is_safe_cli_file_path(file_ref) {
+        return .Err("${ctx}.file: unsafe file path '${file_ref}'")
+    }
+    let _roi: Option<CropRect> = e2e_opt_crop_field(obj, "roi", ctx)?
+    let _mce: Option<u64> = e2e_opt_u64_field(obj, "max_checker_edges", ctx)?
+    let _mmp: Option<u64> = e2e_opt_u64_field(obj, "max_magenta_px", ctx)?
+    let _mwr: Option<f64> = e2e_opt_f64_range(obj, "max_white_ratio", 0.0f64, 1.0f64, ctx)?
+    let _mfn: Option<f64> = e2e_opt_f64_range(obj, "max_flat_neutral_ratio", 0.0f64, 1.0f64, ctx)?
+    let _rb: Option<bool> = e2e_opt_bool_field(obj, "reject_blank", ctx)?
+    let raw: str = e2e_raw_cursor_str(obj, ctx)?
+    let desc: str = if file_ref.len() > 0u64 { file_ref.clone() } else { "<last>" }
+    let step: E2eStep = e2e_make_step(.PixelSanity, is_assertion, "pixel_sanity ${desc}")
+    step.actual_ref = move file_ref
+    step.spec_json = move raw
+    .Ok(move step)
+}
+
+priv fn e2e_parse_image_compare(obj: std.json.Cursor, is_assertion: bool, ctx: str) -> Result<E2eStep, str> {
+    let ref_a: str = e2e_req_nonempty_str(obj, "a", ctx)?
+    let ref_b: str = e2e_req_nonempty_str(obj, "b", ctx)?
+    if !is_safe_cli_file_path(ref_a) {
+        return .Err("${ctx}.a: unsafe file path '${ref_a}'")
+    }
+    if !is_safe_cli_file_path(ref_b) {
+        return .Err("${ctx}.b: unsafe file path '${ref_b}'")
+    }
+    let _roi: Option<CropRect> = e2e_opt_crop_field(obj, "roi", ctx)?
+    let _roi_a: Option<CropRect> = e2e_opt_crop_field(obj, "roi_a", ctx)?
+    let _roi_b: Option<CropRect> = e2e_opt_crop_field(obj, "roi_b", ctx)?
+    let min_de: Option<f64> = e2e_opt_f64_range(obj, "min_delta_e", 0.0f64, 2.0f64, ctx)?
+    let max_de: Option<f64> = e2e_opt_f64_range(obj, "max_delta_e", 0.0f64, 2.0f64, ctx)?
+    let min_cp: Option<f64> = e2e_opt_f64_range(obj, "min_changed_pct", 0.0f64, 100.0f64, ctx)?
+    let max_cp: Option<f64> = e2e_opt_f64_range(obj, "max_changed_pct", 0.0f64, 100.0f64, ctx)?
+    let min_ss: Option<f64> = e2e_opt_f64_range(obj, "min_ssim", -1.0f64, 1.0f64, ctx)?
+    let max_ss: Option<f64> = e2e_opt_f64_range(obj, "max_ssim", -1.0f64, 1.0f64, ctx)?
+    if min_de is .None && max_de is .None && min_cp is .None && max_cp is .None && min_ss is .None && max_ss is .None {
+        return .Err("${ctx}: image_compare requires at least one threshold (min_delta_e, max_delta_e, min_changed_pct, max_changed_pct, min_ssim, max_ssim)")
+    }
+    let diff_out: str = e2e_opt_str_field(obj, "diff_out", ctx)? ?? ""
+    if diff_out.len() > 0u64 && !is_safe_cli_file_path(diff_out) {
+        return .Err("${ctx}.diff_out: unsafe file path '${diff_out}'")
+    }
+    let raw: str = e2e_raw_cursor_str(obj, ctx)?
+    let step: E2eStep = e2e_make_step(.ImageCompare, is_assertion, "image_compare ${ref_a} vs ${ref_b}")
+    step.actual_ref = move ref_a
+    step.expected_path = move ref_b
+    step.save_name = move diff_out
+    step.spec_json = move raw
+    .Ok(move step)
+}
+
+/// Validates that a single `E2eStep` does not use synthetic `ui.inject_click`, `ui.inject_text`,
+/// or `ui.inject_slider` actions targeting a widget `id` when `strict_input` is enabled.
+pub fn e2e_check_strict_input_step(step: E2eStep, ctx: str) -> Result<(), str> {
+    if !(step.kind is .Act) || step.body_json.len() == 0u64 {
+        return .Ok(())
+    }
+    if !e2e_is_valid_json_object(step.body_json) {
+        return .Ok(())
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(step.body_json)
+    let act_type: str = match e2e_opt_str_field(c, "type", ctx) {
+        .Ok(.Some(t)) => move t,
+        _ => return .Ok(()),
+    }
+    let has_id: bool = match e2e_opt_str_field(c, "id", ctx) {
+        .Ok(.Some(_)) => true,
+        .Ok(.None) => false,
+        .Err(_) => true,
+    }
+    if act_type == "click" && has_id {
+        return .Err("${ctx}: strict_input forbids click by 'id' (ui.inject_click); use click_node or click with x/y")
+    }
+    if act_type == "text" {
+        return .Err("${ctx}: strict_input forbids 'text' action (ui.inject_text); use type_text or type without 'id'")
+    }
+    if (act_type == "type" || act_type == "type_text") && has_id {
+        return .Err("${ctx}: strict_input forbids '${act_type}' with 'id' (ui.inject_text); use '${act_type}' without 'id'")
+    }
+    if (act_type == "toggle" || act_type == "slider") && has_id {
+        return .Err("${ctx}: strict_input forbids '${act_type}' by 'id' (synthetic UI injection); use click_node or real pointer input")
+    }
+    .Ok(())
+}
+
+/// Validates every step in `steps` against `e2e_check_strict_input_step`.
+pub fn e2e_check_strict_input_steps(steps: [E2eStep], ctx: str) -> Result<(), str> {
+    let i: u64 = 0u64
+    while i < steps.len() {
+        e2e_check_strict_input_step(steps[i], "${ctx}[${i}]")?
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Validates `steps` plus optional `preamble` and `reload_steps` in a raw scenario JSON document
+/// against `strict_input` rules (used when `--strict-input` is passed on the CLI).
+pub fn e2e_validate_strict_input_doc(raw_json: str, sc: E2eScenario) -> Result<(), str> {
+    let sctx: str = "scenario '${sc.id}'"
+    e2e_check_strict_input_steps(sc.steps.view_of(), "${sctx}.steps")?
+    if e2e_is_valid_json_object(raw_json) {
+        let root: std.json.Cursor = std.json.Cursor.new(raw_json)
+        let is_cases: bool = try { root.opt_field("cases")? is .Some(_) } catch { std.json.Bad { .. } => false }
+        if !is_cases {
+            e2e_validate_opt_step_list(root, "preamble", sc.golden_path, sc.max_mae_full, sc.max_mae_crop, true, sctx)?
+            e2e_validate_opt_step_list(root, "reload_steps", sc.golden_path, sc.max_mae_full, sc.max_mae_crop, true, sctx)?
+        }
+    }
+    .Ok(())
+}
+
 priv fn e2e_try_parse_assertion_kind(
     kind_str: str,
     obj: std.json.Cursor,
@@ -3024,6 +3555,18 @@ priv fn e2e_try_parse_assertion_kind(
         .Some(e2e_parse_fluid_roundtrip(obj, is_assertion, ctx))
     } else if kind_str == "pattern_encoded" {
         .Some(e2e_parse_pattern_encoded(obj, is_assertion, ctx))
+    } else if kind_str == "tree_absent" {
+        .Some(e2e_parse_tree_absent(obj, is_assertion, ctx))
+    } else if kind_str == "wait_state" {
+        .Some(e2e_parse_wait_state(obj, is_assertion, ctx))
+    } else if kind_str == "state_near" {
+        .Some(e2e_parse_state_near(obj, is_assertion, ctx))
+    } else if kind_str == "item_total_eq" {
+        .Some(e2e_parse_item_total_eq(obj, is_assertion, ctx))
+    } else if kind_str == "pixel_sanity" {
+        .Some(e2e_parse_pixel_sanity(obj, is_assertion, ctx))
+    } else if kind_str == "image_compare" {
+        .Some(e2e_parse_image_compare(obj, is_assertion, ctx))
     } else {
         .None
     }
@@ -3807,6 +4350,9 @@ priv fn e2e_parse_step(
         step.timeout_ms = eff_t
         return .Ok(move step)
     }
+    if kind_str == "click_node" {
+        return e2e_parse_click_node(obj, ctx)
+    }
     match e2e_try_parse_assertion_kind(kind_str, obj, false, default_golden, def_full, def_crop, ctx) {
         .Some(res) => move res,
         .None => .Err("${ctx}: unsupported step type '${kind_str}'"),
@@ -3819,6 +4365,7 @@ priv fn e2e_validate_opt_step_list(
     golden_path: str,
     max_mae_full: f64,
     max_mae_crop: f64,
+    strict_input: bool,
     sctx: str,
 ) -> Result<(), str> {
     let lo: Option<std.json.Cursor> = try {
@@ -3852,8 +4399,13 @@ priv fn e2e_validate_opt_step_list(
         if count >= E2E_MAX_STEPS {
             return .Err("${sctx}.${key}: exceeds limit of ${E2E_MAX_STEPS} steps")
         }
-        match e2e_parse_step(el, golden_path, max_mae_full, max_mae_crop, "${sctx}.${key}[${count}]") {
-            .Ok(_) => (),
+        let elem_ctx: str = "${sctx}.${key}[${count}]"
+        match e2e_parse_step(el, golden_path, max_mae_full, max_mae_crop, elem_ctx) {
+            .Ok(parsed_st) => {
+                if strict_input {
+                    e2e_check_strict_input_step(parsed_st, elem_ctx)?
+                }
+            },
             .Err(msg) => return .Err(msg.clone()),
         }
         count += 1u64
@@ -3987,13 +4539,17 @@ priv fn e2e_parse_scenario_cursor(
         .Ok(ps) => move ps,
         .Err(msg) => return .Err(msg.clone()),
     }
+    let strict_input: bool = e2e_opt_bool_field(obj, "strict_input", sctx)? ?? false
+    let strict_logs: bool = e2e_opt_bool_field(obj, "strict_logs", sctx)? ?? false
+    let allow_log_patterns: Vec<str> = e2e_parse_opt_forbid_patterns(obj, "allow_log_patterns", sctx)?
+    let max_unloaded_server_data: Option<u64> = e2e_opt_u64_field(obj, "max_unloaded_server_data", sctx)?
 
     // Optional `preamble` and `reload_steps` arrays are validated against the same step schema.
-    match e2e_validate_opt_step_list(obj, "preamble", golden_path, max_mae_full, max_mae_crop, sctx) {
+    match e2e_validate_opt_step_list(obj, "preamble", golden_path, max_mae_full, max_mae_crop, strict_input, sctx) {
         .Ok(_) => (),
         .Err(msg) => return .Err(msg.clone()),
     }
-    match e2e_validate_opt_step_list(obj, "reload_steps", golden_path, max_mae_full, max_mae_crop, sctx) {
+    match e2e_validate_opt_step_list(obj, "reload_steps", golden_path, max_mae_full, max_mae_crop, strict_input, sctx) {
         .Ok(_) => (),
         .Err(msg) => return .Err(msg.clone()),
     }
@@ -4043,6 +4599,9 @@ priv fn e2e_parse_scenario_cursor(
     }
     if steps.len() == 0u64 {
         return .Err("${sctx}.steps: must contain at least one step")
+    }
+    if strict_input {
+        e2e_check_strict_input_steps(steps.view_of(), "${sctx}.steps")?
     }
 
     // Required `assertions` array (may be empty when inline assertion steps are used).
@@ -4100,6 +4659,10 @@ priv fn e2e_parse_scenario_cursor(
         max_mae_crop: max_mae_crop,
         timeout_ms: timeout_ms,
         forbidden_log_patterns: move forbidden_log_patterns,
+        strict_input: strict_input,
+        strict_logs: strict_logs,
+        allow_log_patterns: move allow_log_patterns,
+        max_unloaded_server_data: max_unloaded_server_data,
     })
 }
 
@@ -4589,6 +5152,32 @@ priv fn e2e_extract_object_field_raw(obj_json: str, seg: str) -> Result<Option<s
         cur.kind()?
     } catch {
         std.json.Bad { .. } => return .Err("malformed JSON object"),
+    }
+    if ck == .Array {
+        let .Some(want_idx) = parse_u64_dec_opt(seg) else {
+            return .Ok(.None)
+        }
+        let it: std.json.Cursor = cur
+        let ai: u64 = 0u64
+        while true {
+            let eo: Option<std.json.Cursor> = try {
+                it.next_elem()?
+            } catch {
+                std.json.Bad { .. } => return .Err("malformed JSON array reading '${seg}'"),
+            }
+            let .Some(el) = eo else {
+                return .Ok(.None)
+            }
+            if ai == want_idx {
+                let raw: [u8] = try {
+                    el.raw()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("malformed JSON array element '${seg}'"),
+                }
+                return .Ok(.Some(slice_to_str_lossy(raw)))
+            }
+            ai += 1u64
+        }
     }
     if ck != .Object {
         return .Ok(.None)
@@ -6824,6 +7413,935 @@ pub fn eval_e2e_diff_png_images(
     }
 }
 
+/// Evaluates a scalar comparison (`==`, `!=`, `>=`, `<=`, `>`, `<`) against a dotted `/state` path.
+pub fn eval_e2e_state_cmp(state_json: str, field: str, op: str, expected: E2eJsonValue) -> Result<str, str> {
+    if op == "==" || op.len() == 0u64 {
+        return eval_e2e_state_eq(state_json, field, expected)
+    }
+    if state_json.len() == 0u64 {
+        return .Err("no /state response captured")
+    }
+    if !e2e_is_valid_json_object(state_json) {
+        return .Err("/state response is not a valid JSON object")
+    }
+    let exp_disp: str = e2e_json_value_display(expected)
+    let .Some(raw_val) = e2e_extract_path_raw(state_json, field) else {
+        return .Err("state.${field} missing (expected ${op} ${exp_disp})")
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(raw_val)
+    if op == "!=" {
+        return match e2e_json_cursor_equals(cur, expected) {
+            .Err(msg) => .Err("state.${field}: ${msg}"),
+            .Ok((false, act_disp)) => .Ok("state.${field} (${act_disp}) != ${exp_disp}"),
+            .Ok((true, act_disp)) => .Err("state.${field} expected != ${exp_disp}, got ${act_disp}"),
+        }
+    }
+    let .Some(ef) = e2e_json_value_as_f64(expected) else {
+        return .Err("state.${field}: op '${op}' requires a numeric expected value")
+    }
+    let ak: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err("state.${field}: malformed value") }
+    if ak != .Number {
+        return .Err("state.${field} expected number ${op} ${exp_disp}, got ${raw_val}")
+    }
+    let af: f64 = try { cur.as_f64()? } catch { std.json.Bad { .. } => return .Err("state.${field}: invalid number") }
+    if !std.f64.is_finite(af) {
+        return .Err("state.${field}: non-finite number")
+    }
+    let hit: bool = if op == ">=" {
+        af >= ef
+    } else if op == "<=" {
+        af <= ef
+    } else if op == ">" {
+        af > ef
+    } else if op == "<" {
+        af < ef
+    } else {
+        return .Err("state.${field}: unsupported op '${op}'")
+    }
+    if hit {
+        .Ok("state.${field} (${raw_val}) ${op} ${exp_disp}")
+    } else {
+        .Err("state.${field} expected ${op} ${exp_disp}, got ${raw_val}")
+    }
+}
+
+/// Evaluates a `state_near` assertion (`|actual - expected| <= epsilon`) on a dotted `/state` path.
+pub fn eval_e2e_state_near(state_json: str, field: str, expected: f64, epsilon: f64) -> Result<str, str> {
+    if state_json.len() == 0u64 {
+        return .Err("no /state response captured")
+    }
+    if !e2e_is_valid_json_object(state_json) {
+        return .Err("/state response is not a valid JSON object")
+    }
+    let .Some(raw_val) = e2e_extract_path_raw(state_json, field) else {
+        return .Err("state.${field} missing (expected ${fmt_f64_n(expected, 4u8)} +/- ${fmt_f64_n(epsilon, 4u8)})")
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(raw_val)
+    let ak: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err("state.${field}: malformed value") }
+    if ak != .Number {
+        return .Err("state.${field} expected number near ${fmt_f64_n(expected, 4u8)}, got ${raw_val}")
+    }
+    let af: f64 = try { cur.as_f64()? } catch { std.json.Bad { .. } => return .Err("state.${field}: invalid number") }
+    if !std.f64.is_finite(af) {
+        return .Err("state.${field}: non-finite number")
+    }
+    let delta: f64 = std.f64.abs(af - expected)
+    if delta <= epsilon {
+        .Ok("state.${field} == ${fmt_f64_n(af, 4u8)} (expected ${fmt_f64_n(expected, 4u8)} +/- ${fmt_f64_n(epsilon, 4u8)}, delta=${fmt_f64_n(delta, 4u8)})")
+    } else {
+        .Err("state.${field} == ${fmt_f64_n(af, 4u8)} outside ${fmt_f64_n(expected, 4u8)} +/- ${fmt_f64_n(epsilon, 4u8)} (delta=${fmt_f64_n(delta, 4u8)})")
+    }
+}
+
+priv struct E2eTreeFilter {
+    pub id: str
+    pub id_prefix: str
+    pub id_suffix: str
+    pub owner_mod: str
+}
+
+priv fn e2e_tree_node_matches_id(cid: str, f: E2eTreeFilter) -> bool {
+    if f.id.len() > 0u64 && cid != f.id {
+        return false
+    }
+    if f.id_prefix.len() > 0u64 && !cid.starts_with(f.id_prefix) {
+        return false
+    }
+    if f.id_suffix.len() > 0u64 && !cid.ends_with(f.id_suffix) {
+        return false
+    }
+    true
+}
+
+priv fn e2e_tree_matcher_desc(f: E2eTreeFilter) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if f.id.len() > 0u64 {
+        b.push_str("id='${f.id}'")
+    }
+    if f.id_prefix.len() > 0u64 {
+        if b.len() > 0u64 { b.push_byte(' ') }
+        b.push_str("id_prefix='${f.id_prefix}'")
+    }
+    if f.id_suffix.len() > 0u64 {
+        if b.len() > 0u64 { b.push_byte(' ') }
+        b.push_str("id_suffix='${f.id_suffix}'")
+    }
+    if f.owner_mod.len() > 0u64 {
+        if b.len() > 0u64 { b.push_byte(' ') }
+        b.push_str("owner_mod='${f.owner_mod}'")
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Resolves a `click_node` spec against a raw `/tree` JSON response, returning
+/// `(matched_id, center_x, center_y, act_body_json)` for a real GUI-space `POST /act` `click`.
+/// Never emits a widget `id` field in `act_body_json`.
+pub fn eval_e2e_find_click_node(tree_json: str, spec_json: str) -> Result<(str, f64, f64, str), str> {
+    if tree_json.len() == 0u64 || !e2e_is_valid_json_object(tree_json) {
+        return .Err("click_node: /tree response is not a valid JSON object")
+    }
+    if !e2e_is_valid_json_object(spec_json) {
+        return .Err("click_node: invalid step spec")
+    }
+    let sc: std.json.Cursor = std.json.Cursor.new(spec_json)
+    let filt: E2eTreeFilter = E2eTreeFilter {
+        id: e2e_opt_str_field(sc, "id", "click_node")? ?? "",
+        id_prefix: e2e_opt_str_field(sc, "id_prefix", "click_node")? ?? "",
+        id_suffix: e2e_opt_str_field(sc, "id_suffix", "click_node")? ?? "",
+        owner_mod: "",
+    }
+    let button: u8 = e2e_parse_click_button(sc, "click_node")?
+    let action: str = e2e_opt_str_field(sc, "action", "click_node")? ?? "tap"
+    let mods: Vec<str> = e2e_parse_click_mods(sc, "click_node")?
+    let hold_ticks: Option<u64> = e2e_opt_u64_field(sc, "hold_ticks", "click_node")?
+    let desc: str = e2e_tree_matcher_desc(filt)
+
+    let root: std.json.Cursor = std.json.Cursor.new(tree_json)
+    let no: Option<std.json.Cursor> = try { root.opt_field("nodes")? } catch { std.json.Bad { .. } => return .Err("click_node: malformed /tree.nodes") }
+    let .Some(nodes_cur) = no else {
+        return .Err("click_node: /tree missing 'nodes' array")
+    }
+    let nk: std.json.Kind = try { nodes_cur.kind()? } catch { std.json.Bad { .. } => return .Err("click_node: malformed /tree.nodes") }
+    if nk != .Array {
+        return .Err("click_node: /tree.nodes is not an array")
+    }
+
+    let hidden_id: str = ""
+    let bad_bounds_msg: str = ""
+    let it: std.json.Cursor = nodes_cur
+    while true {
+        let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("click_node: malformed node in /tree.nodes") }
+        let .Some(nc) = eo else { break }
+        let is_obj: bool = try { nc.kind()? == .Object } catch { std.json.Bad { .. } => false }
+        if !is_obj { continue }
+        let cid: str = e2e_opt_str_field(nc, "id", "/tree.node")? ?? ""
+        if !e2e_tree_node_matches_id(cid, filt) {
+            continue
+        }
+        let visible: bool = e2e_opt_bool_field(nc, "visible", "/tree.node")? ?? true
+        if !visible {
+            if hidden_id.len() == 0u64 {
+                hidden_id = cid.clone()
+            }
+            continue
+        }
+        let bo: Option<std.json.Cursor> = try { nc.opt_field("bounds")? } catch { std.json.Bad { .. } => .None }
+        let .Some(bc) = bo else {
+            bad_bounds_msg = "node '${cid}' missing 'bounds'"
+            continue
+        }
+        let bx: f64 = try { bc.field("x")?.as_f64()? } catch { std.json.Bad { .. } => std.f64.NAN }
+        let by: f64 = try { bc.field("y")?.as_f64()? } catch { std.json.Bad { .. } => std.f64.NAN }
+        let bw: f64 = try { bc.field("w")?.as_f64()? } catch { std.json.Bad { .. } => std.f64.NAN }
+        let bh: f64 = try { bc.field("h")?.as_f64()? } catch { std.json.Bad { .. } => std.f64.NAN }
+        if !std.f64.is_finite(bx) || !std.f64.is_finite(by) || !std.f64.is_finite(bw) || !std.f64.is_finite(bh) || !(bw > 0.0f64) || !(bh > 0.0f64) {
+            bad_bounds_msg = "node '${cid}' has non-positive or invalid bounds (x=${fmt_f64_2(bx)}, y=${fmt_f64_2(by)}, w=${fmt_f64_2(bw)}, h=${fmt_f64_2(bh)})"
+            continue
+        }
+        let cx: f64 = bx + bw * 0.5f64
+        let cy: f64 = by + bh * 0.5f64
+        if cx < 0.0f64 || cy < 0.0f64 {
+            bad_bounds_msg = "node '${cid}' center is negative (${fmt_f64_2(cx)}, ${fmt_f64_2(cy)})"
+            continue
+        }
+        let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+        jb.push_str("{\"type\":\"click\",\"x\":")
+        jb.push_str(fmt_f64_2(cx))
+        jb.push_str(",\"y\":")
+        jb.push_str(fmt_f64_2(cy))
+        jb.push_str(",\"button\":")
+        jb.push_u64(button.to_u64())
+        jb.push_str(",\"action\":")
+        json_push_str(mut jb, action)
+        jb.push_str(",\"space\":\"gui\"")
+        if mods.len() > 0u64 {
+            jb.push_str(",\"mods\":[")
+            let mi: u64 = 0u64
+            while mi < mods.len() {
+                if mi > 0u64 { jb.push_byte(',') }
+                json_push_str(mut jb, mods[mi])
+                mi += 1u64
+            }
+            jb.push_byte(']')
+        }
+        if hold_ticks is .Some(ht) {
+            jb.push_str(",\"hold_ticks\":")
+            jb.push_u64(ht)
+        }
+        jb.push_byte('}')
+        return .Ok((move cid, cx, cy, bytes_to_str_lossy(jb)))
+    }
+
+    if bad_bounds_msg.len() > 0u64 {
+        .Err("click_node (${desc}): ${bad_bounds_msg}")
+    } else if hidden_id.len() > 0u64 {
+        .Err("click_node (${desc}): node '${hidden_id}' is not visible")
+    } else {
+        .Err("click_node: no node matching ${desc} found in /tree")
+    }
+}
+
+/// Evaluates a `tree_absent` assertion verifying no visible node in `/tree` matches the spec.
+pub fn eval_e2e_tree_absent(tree_json: str, spec_json: str) -> Result<str, str> {
+    if tree_json.len() == 0u64 {
+        return .Err("no /tree response captured")
+    }
+    if !e2e_is_valid_json_object(tree_json) {
+        return .Err("/tree response is not a valid JSON object")
+    }
+    if !e2e_is_valid_json_object(spec_json) {
+        return .Err("tree_absent: invalid assertion spec")
+    }
+    let sc: std.json.Cursor = std.json.Cursor.new(spec_json)
+    let filt: E2eTreeFilter = E2eTreeFilter {
+        id: e2e_opt_str_field(sc, "id", "tree_absent")? ?? "",
+        id_prefix: e2e_opt_str_field(sc, "id_prefix", "tree_absent")? ?? "",
+        id_suffix: e2e_opt_str_field(sc, "id_suffix", "tree_absent")? ?? "",
+        owner_mod: e2e_opt_str_field(sc, "owner_mod", "tree_absent")? ?? "",
+    }
+    let desc: str = e2e_tree_matcher_desc(filt)
+
+    let root: std.json.Cursor = std.json.Cursor.new(tree_json)
+    let no: Option<std.json.Cursor> = try { root.opt_field("nodes")? } catch { std.json.Bad { .. } => return .Err("malformed JSON reading /tree.nodes") }
+    let .Some(nodes_cur) = no else {
+        return .Err("/tree response missing 'nodes' array")
+    }
+    let nk: std.json.Kind = try { nodes_cur.kind()? } catch { std.json.Bad { .. } => return .Err("malformed /tree.nodes") }
+    if nk != .Array {
+        return .Err("/tree.nodes is not an array")
+    }
+
+    let checked: u64 = 0u64
+    let it: std.json.Cursor = nodes_cur
+    while true {
+        let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed node in /tree.nodes") }
+        let .Some(nc) = eo else { break }
+        let is_obj: bool = try { nc.kind()? == .Object } catch { std.json.Bad { .. } => false }
+        if !is_obj { continue }
+        checked += 1u64
+        let visible: bool = e2e_opt_bool_field(nc, "visible", "/tree.node")? ?? true
+        if !visible { continue }
+        let cid: str = e2e_opt_str_field(nc, "id", "/tree.node")? ?? ""
+        if !e2e_tree_node_matches_id(cid, filt) {
+            continue
+        }
+        let cowner: str = e2e_opt_str_field(nc, "owner_mod", "/tree.node")? ?? ""
+        if filt.owner_mod.len() > 0u64 && cowner != filt.owner_mod {
+            continue
+        }
+        let crole: str = e2e_opt_str_field(nc, "role", "/tree.node")? ?? ""
+        return .Err("tree_absent (${desc}): found visible node id='${cid}' owner_mod='${cowner}' role='${crole}'")
+    }
+    .Ok("tree_absent (${desc}) ok (${checked} nodes checked)")
+}
+
+priv fn e2e_stack_count_matching(el: std.json.Cursor, want_item: str) -> u64 {
+    let is_obj: bool = try { el.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return 0u64
+    }
+    let id: str = match e2e_opt_str_field(el, "id", "stack") {
+        .Ok(.Some(s)) => move s,
+        _ => "",
+    }
+    if id.len() == 0u64 || id == "minecraft:air" {
+        return 0u64
+    }
+    if want_item != "*" && id != want_item {
+        return 0u64
+    }
+    let cnt: i64 = match e2e_opt_i64_field(el, "count", "stack") {
+        .Ok(.Some(v)) => v,
+        _ => 0i64,
+    }
+    if cnt > 0i64 { cnt.to_u64() } else { 0u64 }
+}
+
+priv fn e2e_sum_stack_array(arr_raw: str, want_item: str, ctx: str) -> Result<u64, str> {
+    let cur: std.json.Cursor = std.json.Cursor.new(arr_raw)
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err("${ctx}: malformed JSON") }
+    if k == .Null {
+        return .Ok(0u64)
+    }
+    if k != .Array {
+        return .Err("${ctx}: expected array")
+    }
+    let sum: u64 = 0u64
+    let it: std.json.Cursor = cur
+    while true {
+        let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("${ctx}: malformed element") }
+        let .Some(el) = eo else { break }
+        sum += e2e_stack_count_matching(el, want_item)
+    }
+    .Ok(sum)
+}
+
+/// Evaluates an `item_total_eq` conservation assertion across `server.player.inventory`,
+/// `server.player.carried`, `server.dropped_items`, and optional `/tree` slot nodes.
+pub fn eval_e2e_item_total_eq(state_json: str, tree_json: str, spec_json: str) -> Result<str, str> {
+    if state_json.len() == 0u64 || !e2e_is_valid_json_object(state_json) {
+        return .Err("item_total_eq: /state response is not a valid JSON object")
+    }
+    if !e2e_is_valid_json_object(spec_json) {
+        return .Err("item_total_eq: invalid assertion spec")
+    }
+    let sc: std.json.Cursor = std.json.Cursor.new(spec_json)
+    let want_item: str = e2e_req_nonempty_str(sc, "item", "item_total_eq")?
+    let .Some(expected) = e2e_opt_u64_field(sc, "expected", "item_total_eq")? else {
+        return .Err("item_total_eq: missing 'expected'")
+    }
+    let tree_prefix: str = e2e_opt_str_field(sc, "include_tree_prefix", "item_total_eq")? ?? ""
+    let tree_ids: Vec<str> = e2e_parse_opt_str_list(sc, "include_tree_ids", 256u64, "item_total_eq")?
+    let inc_inv: bool = e2e_opt_bool_field(sc, "include_inventory", "item_total_eq")? ?? true
+    let inc_car: bool = e2e_opt_bool_field(sc, "include_carried", "item_total_eq")? ?? true
+    let inc_drp: bool = e2e_opt_bool_field(sc, "include_dropped", "item_total_eq")? ?? true
+
+    let .Some(srv_raw) = e2e_extract_path_raw(state_json, "server") else {
+        return .Err("item_total_eq: /state missing 'server' object")
+    }
+    if !e2e_is_valid_json_object(srv_raw) {
+        return .Err("item_total_eq: /state.server is null or not an object")
+    }
+
+    let inv_sum: u64 = 0u64
+    let car_sum: u64 = 0u64
+    let drp_sum: u64 = 0u64
+    let tree_sum: u64 = 0u64
+
+    if inc_inv || inc_car {
+        let .Some(pl_raw) = e2e_extract_path_raw(srv_raw, "player") else {
+            return .Err("item_total_eq: /state.server missing 'player'")
+        }
+        if !e2e_is_valid_json_object(pl_raw) {
+            return .Err("item_total_eq: /state.server.player is null")
+        }
+        if inc_inv {
+            let .Some(inv_raw) = e2e_extract_path_raw(pl_raw, "inventory") else {
+                return .Err("item_total_eq: /state.server.player missing 'inventory'")
+            }
+            inv_sum = e2e_sum_stack_array(inv_raw, want_item, "server.player.inventory")?
+        }
+        if inc_car {
+            if e2e_extract_path_raw(pl_raw, "carried") is .Some(car_raw) {
+                car_sum = e2e_stack_count_matching(std.json.Cursor.new(car_raw), want_item)
+            }
+        }
+    }
+    if inc_drp {
+        if e2e_extract_path_raw(srv_raw, "dropped_items") is .Some(drp_raw) {
+            drp_sum = e2e_sum_stack_array(drp_raw, want_item, "server.dropped_items")?
+        }
+    }
+    if tree_prefix.len() > 0u64 || tree_ids.len() > 0u64 {
+        if tree_json.len() == 0u64 || !e2e_is_valid_json_object(tree_json) {
+            return .Err("item_total_eq: /tree response missing or invalid for tree slot sum")
+        }
+        let tr: std.json.Cursor = std.json.Cursor.new(tree_json)
+        let no: Option<std.json.Cursor> = try { tr.opt_field("nodes")? } catch { std.json.Bad { .. } => return .Err("item_total_eq: malformed /tree.nodes") }
+        let .Some(nodes_cur) = no else {
+            return .Err("item_total_eq: /tree missing 'nodes' array")
+        }
+        let it: std.json.Cursor = nodes_cur
+        while true {
+            let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("item_total_eq: malformed /tree node") }
+            let .Some(nc) = eo else { break }
+            let is_obj: bool = try { nc.kind()? == .Object } catch { std.json.Bad { .. } => false }
+            if !is_obj { continue }
+            let cid: str = e2e_opt_str_field(nc, "id", "/tree.node")? ?? ""
+            let hit_pfx: bool = tree_prefix.len() > 0u64 && cid.starts_with(tree_prefix)
+            let hit_id: bool = tree_ids.len() > 0u64 && str_vec_contains(tree_ids, cid)
+            if !hit_pfx && !hit_id { continue }
+            let crole: str = e2e_opt_str_field(nc, "role", "/tree.node")? ?? ""
+            if crole.len() > 0u64 && !prim.ascii_eq_ignore_case(crole, "slot") {
+                continue
+            }
+            let clabel: str = e2e_opt_str_field(nc, "label", "/tree.node")? ?? ""
+            // Hash-only ItemView slots emit an empty label; filter by label whenever present.
+            if want_item != "*" && clabel.len() > 0u64 && clabel != want_item {
+                continue
+            }
+            let vf: f64 = try { nc.f64_or("value", 0.0f64)? } catch { std.json.Bad { .. } => 0.0f64 }
+            if std.f64.is_finite(vf) && vf > 0.0f64 {
+                tree_sum += std.f64.floor(vf + 0.5f64).to_u64()
+            }
+        }
+    }
+
+    let total: u64 = inv_sum + car_sum + drp_sum + tree_sum
+    let breakdown: str = "inv=${inv_sum} carried=${car_sum} dropped=${drp_sum} tree=${tree_sum}"
+    if total == expected {
+        .Ok("item_total(${want_item}) == ${total} (${breakdown})")
+    } else {
+        .Err("item_total(${want_item}) expected ${expected}, got ${total} (${breakdown})")
+    }
+}
+
+/// Evaluates a `pixel_sanity` check on a decoded `RGBA8` screenshot using `image/sanity.blood`.
+pub fn eval_e2e_pixel_sanity(img: image.RgbaImage, spec_json: str) -> Result<str, str> {
+    if !e2e_is_valid_json_object(spec_json) {
+        return .Err("pixel_sanity: invalid assertion spec")
+    }
+    let sc: std.json.Cursor = std.json.Cursor.new(spec_json)
+    let crop_opt: Option<CropRect> = e2e_opt_crop_field(sc, "roi", "pixel_sanity")?
+    let roi_opt: Option<image.PixelRoi> = match crop_opt {
+        .Some(c) => .Some(image.PixelRoi { x: c.x, y: c.y, w: c.w, h: c.h }),
+        .None => .None,
+    }
+    let max_checker: u64 = e2e_opt_u64_field(sc, "max_checker_edges", "pixel_sanity")? ?? 0u64
+    let max_magenta: Option<u64> = e2e_opt_u64_field(sc, "max_magenta_px", "pixel_sanity")?
+    let max_white: Option<f64> = e2e_opt_f64_range(sc, "max_white_ratio", 0.0f64, 1.0f64, "pixel_sanity")?
+    let max_flat: Option<f64> = e2e_opt_f64_range(sc, "max_flat_neutral_ratio", 0.0f64, 1.0f64, "pixel_sanity")?
+    let reject_blank: bool = e2e_opt_bool_field(sc, "reject_blank", "pixel_sanity")? ?? true
+
+    let mt: image.MissingTextureReport = image.detect_missing_texture_rgba8(img.width, img.height, img.pixels.view_of(), roi_opt)
+    if mt.total_px == 0u64 {
+        return .Err("pixel_sanity: ROI is empty or outside ${img.width}x${img.height} image")
+    }
+    let wm: image.WhiteMeshReport = image.detect_white_mesh_rgba8(img.width, img.height, img.pixels.view_of(), roi_opt)
+    let bl: image.BlankFrameReport = image.detect_blank_frame_rgba8(img.width, img.height, img.pixels.view_of())
+
+    let metrics: str = "checker_edges=${mt.checker_edges} magenta_px=${mt.magenta_px} white_ratio=${fmt_f64_n(wm.white_ratio, 4u8)} flat_neutral_ratio=${fmt_f64_n(wm.flat_neutral_ratio, 4u8)} roi_entropy=${fmt_f64_n(wm.luma_entropy_bits, 3u8)} chroma=${fmt_f64_n(wm.mean_oklab_chroma, 4u8)} black_ratio=${fmt_f64_n(bl.crushed_black_ratio, 4u8)} frame_entropy=${fmt_f64_n(bl.luma_entropy_bits, 3u8)}"
+
+    let reasons: Vec<str> = Vec.new<str>()
+    if reject_blank && bl.is_blank {
+        reasons.push("blank/flat frame (black_ratio=${fmt_f64_n(bl.crushed_black_ratio, 4u8)}, entropy=${fmt_f64_n(bl.luma_entropy_bits, 3u8)})")
+    }
+    if mt.checker_edges > max_checker {
+        reasons.push("checker_edges=${mt.checker_edges} > max ${max_checker}")
+    }
+    if max_magenta is .Some(mm) {
+        if mt.magenta_px > mm {
+            reasons.push("magenta_px=${mt.magenta_px} > max ${mm}")
+        }
+    }
+    if max_white is .Some(mw) {
+        if wm.white_ratio > mw {
+            reasons.push("white_ratio=${fmt_f64_n(wm.white_ratio, 4u8)} > max ${fmt_f64_n(mw, 4u8)}")
+        }
+    }
+    if max_flat is .Some(mf) {
+        if wm.flat_neutral_ratio > mf {
+            reasons.push("flat_neutral_ratio=${fmt_f64_n(wm.flat_neutral_ratio, 4u8)} > max ${fmt_f64_n(mf, 4u8)}")
+        }
+    }
+    if reasons.len() == 0u64 {
+        .Ok("pixel_sanity ok (${metrics})")
+    } else {
+        let joined: str = bab_join_str(reasons, ", ")
+        .Err("pixel_sanity failed: ${joined} [${metrics}]")
+    }
+}
+
+/// Compares two decoded `RGBA8` screenshots (with optional `roi`, `roi_a`, `roi_b`) using
+/// `crop_rgba_image`, `compute_png_diff`, and `image.compare_perceptual_rgba8`.
+/// Writes a `5x` amplified diff PNG to `diff_path` on failure when `diff_path` is non-empty.
+pub fn eval_e2e_image_compare(
+    img_a: image.RgbaImage,
+    img_b: image.RgbaImage,
+    spec_json: str,
+    diff_path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !e2e_is_valid_json_object(spec_json) {
+        return .Err("image_compare: invalid assertion spec")
+    }
+    let sc: std.json.Cursor = std.json.Cursor.new(spec_json)
+    let shared_roi: Option<CropRect> = e2e_opt_crop_field(sc, "roi", "image_compare")?
+    let roi_a: Option<CropRect> = match e2e_opt_crop_field(sc, "roi_a", "image_compare")? {
+        .Some(r) => .Some(r),
+        .None => shared_roi,
+    }
+    let roi_b: Option<CropRect> = match e2e_opt_crop_field(sc, "roi_b", "image_compare")? {
+        .Some(r) => .Some(r),
+        .None => shared_roi,
+    }
+    let min_de: Option<f64> = e2e_opt_f64_range(sc, "min_delta_e", 0.0f64, 2.0f64, "image_compare")?
+    let max_de: Option<f64> = e2e_opt_f64_range(sc, "max_delta_e", 0.0f64, 2.0f64, "image_compare")?
+    let min_cp: Option<f64> = e2e_opt_f64_range(sc, "min_changed_pct", 0.0f64, 100.0f64, "image_compare")?
+    let max_cp: Option<f64> = e2e_opt_f64_range(sc, "max_changed_pct", 0.0f64, 100.0f64, "image_compare")?
+    let min_ss: Option<f64> = e2e_opt_f64_range(sc, "min_ssim", -1.0f64, 1.0f64, "image_compare")?
+    let max_ss: Option<f64> = e2e_opt_f64_range(sc, "max_ssim", -1.0f64, 1.0f64, "image_compare")?
+
+    let ca: image.RgbaImage = match roi_a {
+        .Some(cr) => match crop_rgba_image(img_a, cr) {
+            .Ok((c, _)) => move c,
+            .Err(msg) => return .Err("image_compare a: ${msg}"),
+        },
+        .None => image.RgbaImage { width: img_a.width, height: img_a.height, pixels: img_a.pixels.clone() },
+    }
+    let cb: image.RgbaImage = match roi_b {
+        .Some(cr) => match crop_rgba_image(img_b, cr) {
+            .Ok((c, _)) => move c,
+            .Err(msg) => return .Err("image_compare b: ${msg}"),
+        },
+        .None => image.RgbaImage { width: img_b.width, height: img_b.height, pixels: img_b.pixels.clone() },
+    }
+    let want_diff: bool = diff_path.len() > 0u64
+    let (diff, diff_px) = match compute_png_diff(ca, cb, want_diff) {
+        .Some(pair) => move pair,
+        .None => return .Err("image_compare: dimension mismatch (${ca.width}x${ca.height} vs ${cb.width}x${cb.height})"),
+    }
+    let .Some(perc) = image.compare_perceptual_rgba8(ca.width, ca.height, ca.pixels.view_of(), cb.pixels.view_of()) else {
+        return .Err("image_compare: perceptual comparison failed on ${ca.width}x${ca.height}")
+    }
+    let changed_pct: f64 = if diff.total_pixels > 0u64 {
+        (diff.changed_pixels.to_f64() * 100.0f64) / diff.total_pixels.to_f64()
+    } else {
+        0.0f64
+    }
+    let de: f64 = perc.mean_oklab_delta_e
+    let ssim: f64 = perc.ssim
+    let metrics: str = "delta_e=${fmt_f64_n(de, 5u8)} max_de=${fmt_f64_n(perc.max_oklab_delta_e, 4u8)} ssim=${fmt_f64_n(ssim, 5u8)} changed_pct=${fmt_f64_n(changed_pct, 2u8)}% (${diff.changed_pixels}/${diff.total_pixels})"
+
+    let reasons: Vec<str> = Vec.new<str>()
+    if min_de is .Some(v) {
+        if de < v { reasons.push("delta_e ${fmt_f64_n(de, 5u8)} < min ${fmt_f64_n(v, 5u8)}") }
+    }
+    if max_de is .Some(v) {
+        if de > v { reasons.push("delta_e ${fmt_f64_n(de, 5u8)} > max ${fmt_f64_n(v, 5u8)}") }
+    }
+    if min_cp is .Some(v) {
+        if changed_pct < v { reasons.push("changed_pct ${fmt_f64_n(changed_pct, 2u8)}% < min ${fmt_f64_n(v, 2u8)}%") }
+    }
+    if max_cp is .Some(v) {
+        if changed_pct > v { reasons.push("changed_pct ${fmt_f64_n(changed_pct, 2u8)}% > max ${fmt_f64_n(v, 2u8)}%") }
+    }
+    if min_ss is .Some(v) {
+        if ssim < v { reasons.push("ssim ${fmt_f64_n(ssim, 5u8)} < min ${fmt_f64_n(v, 5u8)}") }
+    }
+    if max_ss is .Some(v) {
+        if ssim > v { reasons.push("ssim ${fmt_f64_n(ssim, 5u8)} > max ${fmt_f64_n(v, 5u8)}") }
+    }
+
+    if reasons.len() == 0u64 {
+        return .Ok("image_compare ok (${metrics})")
+    }
+    let joined: str = bab_join_str(reasons, ", ")
+    let out_msg: str = "image_compare failed: ${joined} [${metrics}]"
+    if want_diff {
+        match parity_write_diff_png(diff_path, diff.width, diff.height, diff_px.view_of()) {
+            .Ok(_) => { out_msg.push(" diff=${diff_path}") },
+            .Err(werr) => { out_msg.push(" (diff write failed: ${werr})") },
+        }
+    }
+    .Err(move out_msg)
+}
+
+/// Returns the canonical forbidden substring list enforced by `--strict-logs` / `strict_logs: true`.
+pub fn e2e_strict_log_patterns() -> Vec<str> {
+    [
+        "ERROR",
+        "TRAP_",
+        "CMD_BLOCK_STATE_UNKNOWN",
+        "CMD_CLIENT_UNHANDLED",
+        "CMD_SERVER_UNHANDLED",
+        "CMD_EXEC_FAIL",
+        "SYNTH_TEXT_INPUT_INACTIVE",
+        "Too many items",
+        "Missing texture",
+        "larger than maximum",
+        "Exception loading blockstate",
+        "Unreachable entry",
+    ]
+}
+
+priv fn e2e_line_is_allowed(line: str, allow_patterns: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < allow_patterns.len() {
+        if allow_patterns[i].len() > 0u64 && line.contains(allow_patterns[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn e2e_first_strict_hit(line: str, patterns: [str]) -> Option<str> {
+    let i: u64 = 0u64
+    while i < patterns.len() {
+        if line.contains(patterns[i]) {
+            return .Some(patterns[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn e2e_push_strict_hit(mut hits: Vec<str>, mut total_hits: u64, msg: str) {
+    total_hits += 1u64
+    if hits.len() < E2E_MAX_STRICT_LOG_HITS {
+        hits.push(msg.clone())
+    }
+}
+
+priv fn e2e_scan_strict_log_text(
+    source_name: str,
+    text: str,
+    patterns: [str],
+    allow_patterns: [str],
+    mut hits: Vec<str>,
+    mut total_hits: u64,
+) {
+    let lines: Vec<str> = doc_split_lines(text)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln: str = lines[i].clone()
+        if ln.len() > 0u64 && !e2e_line_is_allowed(ln, allow_patterns) {
+            if e2e_first_strict_hit(ln, patterns) is .Some(pat) {
+                let ex: str = e2e_format_log_excerpt(ln, pat)
+                e2e_push_strict_hit(mut hits, mut total_hits, "${source_name}:${i + 1u64} matched '${pat}': ${ex}")
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Counts non-empty, non-`#`-comment lines in `<gameDir>/.marrow/unloaded-server-data.txt`.
+pub fn e2e_count_unloaded_server_data(text: str) -> u64 {
+    let lines: Vec<str> = doc_split_lines(text)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t: str = lines[i].trim()
+        if t.len() > 0u64 && !t.starts_with("#") {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Scans all four strict-log sources (`GET /logs?since=0`, `GET /state` `host_diag` and runtime
+/// error counters, `<gameDir>/logs/latest.log`, and `stdout.log`/`stderr.log` including relaunch
+/// logs when present), plus optional `max_unloaded_server_data`.
+pub fn eval_e2e_strict_logs(
+    logs_json: str,
+    state_json: str,
+    game_dir: str,
+    allow_patterns: [str],
+    max_unloaded: Option<u64>,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let patterns: Vec<str> = e2e_strict_log_patterns()
+    let hits: Vec<str> = Vec.new<str>()
+    let total_hits: u64 = 0u64
+    let sources_checked: u64 = 0u64
+
+    // 1. GET /logs?since=0 entries.
+    if logs_json.len() > 0u64 && e2e_is_valid_json_object(logs_json) {
+        sources_checked += 1u64
+        let root: std.json.Cursor = std.json.Cursor.new(logs_json)
+        let eo: Option<std.json.Cursor> = try { root.opt_field("entries")? } catch { std.json.Bad { .. } => .None }
+        if eo is .Some(ec) {
+            let is_arr: bool = try { ec.kind()? == .Array } catch { std.json.Bad { .. } => false }
+            if is_arr {
+                let it: std.json.Cursor = ec
+                let ei: u64 = 0u64
+                while true {
+                    let no: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    let .Some(nc) = no else { break }
+                    let raw_s: str = match e2e_raw_cursor_str(nc, "/logs.entry") {
+                        .Ok(s) => move s,
+                        .Err(_) => "",
+                    }
+                    let msg_s: str = match e2e_opt_str_field(nc, "msg", "/logs.entry") { .Ok(.Some(s)) => move s, _ => "" }
+                    let trap_s: str = match e2e_opt_str_field(nc, "trap_msg", "/logs.entry") { .Ok(.Some(s)) => move s, _ => "" }
+                    // AgentServer encodes LogEntry.level as an integer (0=info, 1=warn, 2=error/trap);
+                    // also accept an optional string "error" for compatibility with synthetic logs.
+                    let lvl_num: Option<u64> = match e2e_opt_u64_field(nc, "level", "/logs.entry") { .Ok(v) => v, .Err(_) => .None }
+                    let lvl_s: str = match e2e_opt_str_field(nc, "level", "/logs.entry") { .Ok(.Some(s)) => move s, _ => "" }
+                    let is_err_lvl: bool = match lvl_num {
+                        .Some(lv) => lv >= 2u64,
+                        .None => prim.ascii_eq_ignore_case(lvl_s, "error"),
+                    }
+                    // Check trap_msg independently so an allowed msg substring never hides a mod trap.
+                    if trap_s.len() > 0u64 && !e2e_line_is_allowed(trap_s, allow_patterns) {
+                        let tex: str = e2e_format_log_excerpt(trap_s, "")
+                        e2e_push_strict_hit(mut hits, mut total_hits, "/logs[${ei}] trap_msg: ${tex}")
+                    }
+                    let msg_text: str = if msg_s.len() > 0u64 {
+                        if lvl_s.len() > 0u64 { "${lvl_s} ${msg_s}" } else { msg_s.clone() }
+                    } else if trap_s.len() == 0u64 {
+                        raw_s.clone()
+                    } else {
+                        ""
+                    }
+                    if msg_text.len() > 0u64 && !e2e_line_is_allowed(msg_text, allow_patterns) {
+                        if e2e_first_strict_hit(msg_text, patterns.view_of()) is .Some(pat) {
+                            e2e_push_strict_hit(mut hits, mut total_hits, "/logs[${ei}] matched '${pat}': ${e2e_format_log_excerpt(msg_text, pat)}")
+                        } else if is_err_lvl {
+                            let lvl_lbl: str = match lvl_num { .Some(lv) => "${lv}", .None => lvl_s.clone() }
+                            let ex: str = e2e_format_log_excerpt(msg_text, "")
+                            e2e_push_strict_hit(mut hits, mut total_hits, "/logs[${ei}] level=${lvl_lbl}: ${ex}")
+                        } else if trap_s.len() == 0u64 && !e2e_line_is_allowed(raw_s, allow_patterns) {
+                            if e2e_first_strict_hit(raw_s, patterns.view_of()) is .Some(pat2) {
+                                e2e_push_strict_hit(mut hits, mut total_hits, "/logs[${ei}] matched '${pat2}': ${e2e_format_log_excerpt(raw_s, pat2)}")
+                            }
+                        }
+                    }
+                    ei += 1u64
+                }
+            }
+        }
+    }
+
+    // 2. GET /state host_diag and runtime error counters.
+    if state_json.len() > 0u64 && e2e_is_valid_json_object(state_json) {
+        sources_checked += 1u64
+        let dropped: u64 = match eb_json_field_u64(state_json, "dropped_commands") {
+            .Some(v) => v,
+            .None => match e2e_extract_path_raw(state_json, "ring_counters.dropped_commands") {
+                .Some(rs) => parse_u64_dec_opt(rs.trim()) ?? 0u64,
+                .None => 0u64,
+            },
+        }
+        if dropped > 0u64 {
+            e2e_push_strict_hit(mut hits, mut total_hits, "/state dropped_commands=${dropped} (expected 0)")
+        }
+        let failed_mods: u64 = eb_json_field_u64(state_json, "failed_mods") ?? 0u64
+        if failed_mods > 0u64 {
+            e2e_push_strict_hit(mut hits, mut total_hits, "/state failed_mods=${failed_mods} (expected 0)")
+        }
+        let quarantined: u64 = eb_json_field_u64(state_json, "quarantined_count") ?? 0u64
+        if quarantined > 0u64 {
+            e2e_push_strict_hit(mut hits, mut total_hits, "/state quarantined_count=${quarantined} (expected 0)")
+        }
+        if e2e_extract_object_field_raw(state_json, "host_diag") is .Ok(.Some(hd_raw)) {
+            let hc: std.json.Cursor = std.json.Cursor.new(hd_raw)
+            let hk: std.json.Kind = try { hc.kind()? } catch { std.json.Bad { .. } => .Null }
+            if hk == .Array {
+                let it: std.json.Cursor = hc
+                let hi: u64 = 0u64
+                while true {
+                    let no: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    let .Some(el) = no else { break }
+                    let item_s: str = match e2e_raw_cursor_str(el, "host_diag") { .Ok(s) => move s, .Err(_) => "" }
+                    if item_s.len() > 0u64 && !e2e_line_is_allowed(item_s, allow_patterns) {
+                        if e2e_first_strict_hit(item_s, patterns.view_of()) is .Some(pat) {
+                            e2e_push_strict_hit(mut hits, mut total_hits, "host_diag[${hi}] matched '${pat}': ${e2e_format_log_excerpt(item_s, pat)}")
+                        }
+                    }
+                    hi += 1u64
+                }
+            } else if hk != .Null {
+                e2e_scan_strict_log_text("host_diag", hd_raw, patterns.view_of(), allow_patterns, mut hits, mut total_hits)
+            }
+        }
+    }
+
+    // 3 & 4. <gameDir>/logs/latest.log and stdout/stderr logs (when present).
+    if game_dir.len() > 0u64 {
+        let log_rels: [str; 5] = [
+            "logs/latest.log",
+            "stdout.log",
+            "stderr.log",
+            "stdout_relaunch.log",
+            "stderr_relaunch.log",
+        ]
+        let li: u64 = 0u64
+        while li < 5u64 {
+            let rel: str = log_rels[li].clone()
+            let full: str = pjoin(game_dir, rel)
+            if fs_exists(full) && !fs_is_dir(full) {
+                if fs_read_bytes(full) is .Some(raw_b) {
+                    sources_checked += 1u64
+                    let txt: str = slice_to_str_lossy(raw_b.view_of())
+                    e2e_scan_strict_log_text(rel, txt, patterns.view_of(), allow_patterns, mut hits, mut total_hits)
+                }
+            }
+            li += 1u64
+        }
+        if max_unloaded is .Some(max_n) {
+            let u_path: str = pjoin(game_dir, ".marrow/unloaded-server-data.txt")
+            let u_count: u64 = if fs_exists(u_path) && !fs_is_dir(u_path) {
+                match fs_read_bytes(u_path) {
+                    .Some(rb) => e2e_count_unloaded_server_data(slice_to_str_lossy(rb.view_of())),
+                    .None => 0u64,
+                }
+            } else {
+                0u64
+            }
+            if u_count > max_n {
+                e2e_push_strict_hit(mut hits, mut total_hits, ".marrow/unloaded-server-data.txt has ${u_count} entries (max ${max_n})")
+            }
+        }
+    }
+
+    if total_hits == 0u64 {
+        .Ok("strict_logs clean (${sources_checked} sources, ${patterns.len()} patterns, ${allow_patterns.len()} allowed)")
+    } else {
+        let joined: str = bab_join_str(hits, "; ")
+        if total_hits > hits.len() {
+            .Err("strict_logs found ${total_hits} violation(s) (showing ${hits.len()}): ${joined}")
+        } else {
+            .Err("strict_logs found ${total_hits} violation(s): ${joined}")
+        }
+    }
+}
+
+priv fn e2e_keyframe_label(save_name: str, fallback: str) -> str {
+    let base: str = if save_name.len() > 0u64 { save_name.clone() } else { fallback.clone() }
+    if base.len() > 4u64 && e2e_ends_with_ci(base, ".png") {
+        base[0u64..(base.len() - 4u64)].clone()
+    } else {
+        base
+    }
+}
+
+priv fn e2e_record_keyframe(mut st: E2eRunState, name: str, label: str, raw_png: [u8], passed: bool) {
+    if raw_png.len() == 0u64 {
+        return
+    }
+    st.keyframes.push(E2eKeyframe {
+        name: name.clone(),
+        label: label.clone(),
+        png: e2e_copy_bytes_vec(raw_png),
+        passed: passed,
+    })
+}
+
+priv fn e2e_mark_keyframe_failed(mut st: E2eRunState, ref_name: str) {
+    if st.keyframes.len() == 0u64 {
+        return
+    }
+    if ref_name.len() == 0u64 {
+        let last: u64 = st.keyframes.len() - 1u64
+        st.keyframes[last].passed = false
+        return
+    }
+    let i: u64 = 0u64
+    while i < st.keyframes.len() {
+        if st.keyframes[i].name == ref_name {
+            st.keyframes[i].passed = false
+        }
+        i += 1u64
+    }
+}
+
+priv fn e2e_append_keyframes(mut dst: Vec<E2eKeyframe>, src: [E2eKeyframe]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst.push(E2eKeyframe {
+            name: src[i].name.clone(),
+            label: src[i].label.clone(),
+            png: e2e_copy_bytes_vec(src[i].png.view_of()),
+            passed: src[i].passed,
+        })
+        i += 1u64
+    }
+}
+
+/// Decodes captured `E2eKeyframe` PNGs and writes a stitched contact-sheet PNG to `dest_path`.
+/// Returns the number of bytes written.
+pub fn e2e_write_contact_sheet(
+    keyframes: [E2eKeyframe],
+    dest_path: str,
+    cols: u32,
+    tile_w: u32,
+    tile_h: u32,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let tiles: Vec<image.ContactSheetTile> = Vec.with_capacity<image.ContactSheetTile>(keyframes.len())
+    let i: u64 = 0u64
+    while i < keyframes.len() {
+        let decoded: Result<image.RgbaImage, str> = try {
+            .Ok(image.decode_png_rgba8(keyframes[i].png.view_of())?)
+        } catch {
+            std.Malformed { .. } => .Err("failed to decode keyframe '${keyframes[i].name}'"),
+        }
+        match decoded {
+            .Ok(img) => {
+                tiles.push(image.ContactSheetTile {
+                    rgba: move img.pixels,
+                    width: img.width,
+                    height: img.height,
+                    label: keyframes[i].label.clone(),
+                    passed: keyframes[i].passed,
+                })
+            },
+            .Err(_) => {
+                tiles.push(image.ContactSheetTile {
+                    rgba: Vec.new<u8>(),
+                    width: 0u32,
+                    height: 0u32,
+                    label: keyframes[i].label.clone(),
+                    passed: false,
+                })
+            },
+        }
+        i += 1u64
+    }
+    let png: Vec<u8> = image.encode_contact_sheet_png(tiles.view_of(), cols, tile_w, tile_h)
+    if png.len() == 0u64 {
+        return .Err("contact sheet encoding produced 0 bytes for '${dest_path}'")
+    }
+    let parent: str = pparent(dest_path)
+    if parent.len() > 0u64 {
+        let _mk: bool = fs_mkdir_all(parent)
+    }
+    if !fs_write_bytes(dest_path, png.view_of()) {
+        return .Err("failed to write contact sheet PNG to '${dest_path}'")
+    }
+    .Ok(png.len())
+}
+
 priv fn e2e_resolve_diff_path(sc_id: str, step_idx: u64, diff_out: str, out_dir: str) -> str {
     if diff_out.len() > 0u64 {
         if out_dir.len() > 0u64 && e2e_is_plain_filename(diff_out) {
@@ -7260,6 +8778,54 @@ priv fn e2e_ensure_tree(
     }
 }
 
+priv fn e2e_fetch_tree_fresh(
+    ctrl: ControlInfo,
+    timeout_ms: u32,
+    mut st: E2eRunState,
+) -> Result<(), str> needs { E2eRawHttp } {
+    if st.quit_sent {
+        return .Err("cannot auto-fetch GET /tree after quit; no cached /tree snapshot")
+    }
+    let spec: E2eHttpRequest = E2eHttpRequest {
+        port: ctrl.port,
+        token: ctrl.token.clone(),
+        method: "GET",
+        path: "/tree",
+        body: "",
+        origin: "",
+    }
+    match e2e_http_send(spec, E2E_TEXT_MAX_RESP, timeout_ms) {
+        .Err(msg) => .Err("auto-fetch GET /tree failed: ${msg}"),
+        .Ok((resp, _ct)) => {
+            if resp.status != 200u32 {
+                return .Err("auto-fetch GET /tree returned HTTP ${resp.status}")
+            }
+            let body: str = slice_to_str_lossy(resp.body.view_of())
+            if !e2e_is_valid_json_object(body) {
+                return .Err("auto-fetch GET /tree returned invalid JSON")
+            }
+            st.last_tree_json = move body
+            st.tree_dirty = false
+            .Ok(())
+        },
+    }
+}
+
+priv fn e2e_ensure_tree_http(
+    ctrl: ControlInfo,
+    timeout_ms: u32,
+    force_if_dirty: bool,
+    mut st: E2eRunState,
+) -> Result<(), str> needs { E2eRawHttp } {
+    if st.last_tree_json.len() > 0u64 && (st.quit_sent || !force_if_dirty || !st.tree_dirty) {
+        return .Ok(())
+    }
+    if st.quit_sent {
+        return .Err("cannot auto-fetch GET /tree after quit; no cached /tree snapshot")
+    }
+    e2e_fetch_tree_fresh(ctrl, timeout_ms, mut st)
+}
+
 priv fn e2e_fetch_logs_fresh(
     ctrl: ControlInfo,
     timeout_ms: u32,
@@ -7478,6 +9044,20 @@ priv fn e2e_exec_one_step_with_http(
             }
         },
         .Act => {
+            if sc.strict_input {
+                if e2e_check_strict_input_step(step, "step[${idx}]") is .Err(smsg) {
+                    let ts: u64 = std.sys.Clock.now()
+                    return E2eStepResult {
+                        index: idx,
+                        kind: move kind_name,
+                        label: step.label.clone(),
+                        ok: false,
+                        status: 0u32,
+                        elapsed_ms: e2e_elapsed_ms(t0, ts),
+                        detail: move smsg,
+                    }
+                }
+            }
             let pre_quit_log_err: str = ""
             if authed
                 && want_status == 200u32
@@ -7489,6 +9069,11 @@ priv fn e2e_exec_one_step_with_http(
                     if e2e_check_forbidden_logs_before_quit(ctrl, timeout_ms, sc.forbidden_log_patterns.view_of(), mut st) is .Err(msg) {
                         pre_quit_log_err = move msg
                     }
+                } else if sc.strict_logs || st.strict_logs {
+                    let _ = e2e_fetch_logs_fresh(ctrl, timeout_ms, mut st)
+                }
+                if sc.strict_logs || st.strict_logs {
+                    let _ = e2e_fetch_state_fresh(ctrl, timeout_ms, mut st)
                 }
             }
             match e2e_http_send_step(ctrl, tok, step, E2E_TEXT_MAX_RESP, timeout_ms) {
@@ -7781,6 +9366,8 @@ priv fn e2e_exec_one_step_with_http(
                                             },
                                         }
                                     }
+                                    let kf_lbl: str = e2e_keyframe_label(step.save_name, save_key)
+                                    e2e_record_keyframe(mut st, save_key, kf_lbl, raw, ok)
                                 }
                             },
                         }
@@ -7790,7 +9377,7 @@ priv fn e2e_exec_one_step_with_http(
             }
         },
         .StateEq => {
-            match e2e_ensure_state(ctrl, timeout_ms, step.is_assertion, mut st) {
+            match e2e_ensure_state(ctrl, timeout_ms, true, mut st) {
                 .Err(msg) => { detail = msg.clone() },
                 .Ok(_) => match eval_e2e_state_eq(st.last_state_json, step.field, step.expected_val) {
                     .Ok(msg) => {
@@ -7802,7 +9389,7 @@ priv fn e2e_exec_one_step_with_http(
             }
         },
         .TreeHas => {
-            match e2e_ensure_tree(ctrl, timeout_ms, mut st) {
+            match e2e_ensure_tree_http(ctrl, timeout_ms, true, mut st) {
                 .Err(msg) => { detail = msg.clone() },
                 .Ok(_) => match eval_e2e_tree_has(
                     st.last_tree_json,
@@ -7843,7 +9430,10 @@ priv fn e2e_exec_one_step_with_http(
                                     ok = true
                                     detail = msg.clone()
                                 },
-                                .Err(msg) => { detail = msg.clone() },
+                                .Err(msg) => {
+                                    detail = msg.clone()
+                                    e2e_mark_keyframe_failed(mut st, step.actual_ref)
+                                },
                             }
                         },
                     },
@@ -7860,7 +9450,10 @@ priv fn e2e_exec_one_step_with_http(
                         ok = true
                         detail = msg.clone()
                     },
-                    .Err(msg) => { detail = msg.clone() },
+                    .Err(msg) => {
+                        detail = msg.clone()
+                        e2e_mark_keyframe_failed(mut st, "")
+                    },
                 }
             }
         },
@@ -7947,7 +9540,10 @@ priv fn e2e_exec_one_step_with_http(
                         step.shot_checks,
                     ) {
                         .Ok(msg) => { ok = true; detail = msg.clone() },
-                        .Err(msg) => { detail = msg.clone() },
+                        .Err(msg) => {
+                            detail = msg.clone()
+                            e2e_mark_keyframe_failed(mut st, step.actual_ref)
+                        },
                     }
                 },
             }
@@ -8167,6 +9763,179 @@ priv fn e2e_exec_one_step_with_http(
                 },
             }
         },
+        .ClickNode => {
+            match e2e_fetch_tree_fresh(ctrl, timeout_ms, mut st) {
+                .Err(msg) => { detail = "click_node: ${msg}" },
+                .Ok(_) => match eval_e2e_find_click_node(st.last_tree_json, step.spec_json) {
+                    .Err(msg) => { detail = move msg },
+                    .Ok((matched_id, cx, cy, act_body)) => {
+                        let req: E2eHttpRequest = E2eHttpRequest {
+                            port: ctrl.port,
+                            token: tok.clone(),
+                            method: "POST",
+                            path: "/act",
+                            body: act_body.clone(),
+                            origin: step.header_origin.clone(),
+                        }
+                        match e2e_http_send(req, E2E_TEXT_MAX_RESP, timeout_ms) {
+                            .Err(msg) => { detail = "click_node '${matched_id}' POST /act failed: ${msg}" },
+                            .Ok((resp, ct)) => {
+                                status = resp.status
+                                st.http_records.push(E2eHttpRecord {
+                                    step_index: idx,
+                                    phase: step.phase.clone(),
+                                    method: "POST",
+                                    path: "/act",
+                                    authed: authed,
+                                    origin: step.header_origin.clone(),
+                                    status: resp.status,
+                                    content_type: ct.clone(),
+                                })
+                                st.state_dirty = true
+                                st.tree_dirty = true
+                                st.logs_dirty = true
+                                st.events_dirty = true
+                                st.bench_dirty = true
+                                if resp.status == want_status {
+                                    ok = true
+                                    detail = "clicked '${matched_id}' at gui=(${fmt_f64_2(cx)}, ${fmt_f64_2(cy)}) HTTP ${resp.status}"
+                                } else {
+                                    detail = "click_node '${matched_id}' expected HTTP ${want_status}, got ${resp.status}"
+                                }
+                            },
+                        }
+                    },
+                },
+            }
+        },
+        .TreeAbsent => {
+            match e2e_ensure_tree_http(ctrl, timeout_ms, true, mut st) {
+                .Err(msg) => { detail = msg.clone() },
+                .Ok(_) => match eval_e2e_tree_absent(st.last_tree_json, step.spec_json) {
+                    .Ok(msg) => { ok = true; detail = move msg },
+                    .Err(msg) => { detail = move msg },
+                },
+            }
+        },
+        .WaitState => {
+            let wait_ms: u64 = if step.timeout_ms > 0u64 { step.timeout_ms } else { E2E_DEFAULT_WAIT_STATE_TIMEOUT_MS }
+            let poll_ms: u64 = if step.spec_json.len() > 0u64 && e2e_is_valid_json_object(step.spec_json) {
+                match e2e_opt_u64_field(std.json.Cursor.new(step.spec_json), "poll_ms", "wait_state") {
+                    .Ok(.Some(pm)) => pm,
+                    _ => E2E_DEFAULT_WAIT_STATE_POLL_MS,
+                }
+            } else {
+                E2E_DEFAULT_WAIT_STATE_POLL_MS
+            }
+            let op: str = if step.node_role.len() > 0u64 { step.node_role.clone() } else { "==" }
+            let req_timeout: u32 = e2e_clamp_timeout_u32(if wait_ms < 5000u64 { wait_ms } else { 5000u64 })
+            if st.quit_sent {
+                match eval_e2e_state_cmp(st.last_state_json, step.field, op, step.expected_val) {
+                    .Ok(msg) => { ok = true; detail = move msg },
+                    .Err(msg) => { detail = "wait_state (post-quit): ${msg}" },
+                }
+            } else {
+                let last_err: str = "no poll executed"
+                let attempts: u64 = 0u64
+                while true {
+                    attempts += 1u64
+                    match e2e_fetch_state_fresh(ctrl, req_timeout, mut st) {
+                        .Err(msg) => { last_err = move msg },
+                        .Ok(_) => match eval_e2e_state_cmp(st.last_state_json, step.field, op, step.expected_val) {
+                            .Ok(msg) => {
+                                ok = true
+                                detail = "${msg} (${attempts} poll(s))"
+                                break
+                            },
+                            .Err(msg) => { last_err = move msg },
+                        },
+                    }
+                    let elapsed: u64 = e2e_elapsed_ms(t0, std.sys.Clock.now())
+                    if elapsed >= wait_ms {
+                        detail = "wait_state timed out after ${elapsed} ms (${attempts} poll(s)): ${last_err}"
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(poll_ms.to_i64()))
+                }
+            }
+        },
+        .StateNear => {
+            let exp_f: f64 = e2e_json_value_as_f64(step.expected_val) ?? 0.0f64
+            match e2e_ensure_state(ctrl, timeout_ms, true, mut st) {
+                .Err(msg) => { detail = msg.clone() },
+                .Ok(_) => match eval_e2e_state_near(st.last_state_json, step.field, exp_f, step.max_mae) {
+                    .Ok(msg) => { ok = true; detail = move msg },
+                    .Err(msg) => { detail = move msg },
+                },
+            }
+        },
+        .ItemTotalEq => {
+            let needs_tree: bool = if step.spec_json.len() > 0u64 && e2e_is_valid_json_object(step.spec_json) {
+                let sp: std.json.Cursor = std.json.Cursor.new(step.spec_json)
+                let hp: bool = match e2e_opt_str_field(sp, "include_tree_prefix", "item_total_eq") {
+                    .Ok(.Some(s)) => s.len() > 0u64,
+                    _ => false,
+                }
+                let hi: bool = match e2e_parse_opt_str_list(sp, "include_tree_ids", 256u64, "item_total_eq") {
+                    .Ok(xs) => xs.len() > 0u64,
+                    _ => false,
+                }
+                hp || hi
+            } else {
+                false
+            }
+            match e2e_ensure_state(ctrl, timeout_ms, true, mut st) {
+                .Err(msg) => { detail = msg.clone() },
+                .Ok(_) => {
+                    let tree_prep: Result<(), str> = if needs_tree {
+                        e2e_ensure_tree_http(ctrl, timeout_ms, true, mut st)
+                    } else {
+                        .Ok(())
+                    }
+                    match tree_prep {
+                        .Err(msg) => { detail = msg.clone() },
+                        .Ok(_) => match eval_e2e_item_total_eq(st.last_state_json, st.last_tree_json, step.spec_json) {
+                            .Ok(msg) => { ok = true; detail = move msg },
+                            .Err(msg) => { detail = move msg },
+                        },
+                    }
+                },
+            }
+        },
+        .PixelSanity => {
+            match e2e_load_actual_png(st, step.actual_ref, out_dir) {
+                .Err(msg) => {
+                    detail = "pixel_sanity: ${msg}"
+                    e2e_mark_keyframe_failed(mut st, step.actual_ref)
+                },
+                .Ok(img) => match eval_e2e_pixel_sanity(img, step.spec_json) {
+                    .Ok(msg) => { ok = true; detail = move msg },
+                    .Err(msg) => {
+                        detail = move msg
+                        e2e_mark_keyframe_failed(mut st, step.actual_ref)
+                    },
+                },
+            }
+        },
+        .ImageCompare => {
+            match e2e_load_actual_png(st, step.actual_ref, out_dir) {
+                .Err(msg) => { detail = "image_compare a: ${msg}" },
+                .Ok(img_a) => match e2e_load_actual_png(st, step.expected_path, out_dir) {
+                    .Err(msg) => { detail = "image_compare b: ${msg}" },
+                    .Ok(img_b) => {
+                        let dp: str = e2e_resolve_diff_path(sc.id, idx, step.save_name, out_dir)
+                        match eval_e2e_image_compare(img_a, img_b, step.spec_json, dp) {
+                            .Ok(msg) => { ok = true; detail = move msg },
+                            .Err(msg) => {
+                                detail = move msg
+                                e2e_mark_keyframe_failed(mut st, step.actual_ref)
+                                e2e_mark_keyframe_failed(mut st, step.expected_path)
+                            },
+                        }
+                    },
+                },
+            }
+        },
     }
 
     let t1: u64 = std.sys.Clock.now()
@@ -8200,8 +9969,22 @@ priv fn run_e2e_scenario_with_gamedir(
     out_dir: str,
     cli_timeout_ms: u64,
 ) -> E2eScenarioReport needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
+    let unused_kf: Vec<E2eKeyframe> = Vec.new<E2eKeyframe>()
+    run_e2e_scenario_with_gamedir_collect(sc, source, ctrl, game_dir, out_dir, cli_timeout_ms, false, mut unused_kf)
+}
+
+priv fn run_e2e_scenario_with_gamedir_collect(
+    sc: E2eScenario,
+    source: str,
+    ctrl: ControlInfo,
+    game_dir: str,
+    out_dir: str,
+    cli_timeout_ms: u64,
+    force_strict_logs: bool,
+    mut keyframes_out: Vec<E2eKeyframe>,
+) -> E2eScenarioReport needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
     provide { E2eSysRawHttp } {
-        run_e2e_scenario_with_http(sc, source, ctrl, game_dir, out_dir, cli_timeout_ms)
+        run_e2e_scenario_with_http_collect(sc, source, ctrl, game_dir, out_dir, cli_timeout_ms, force_strict_logs, mut keyframes_out)
     }
 }
 
@@ -8213,10 +9996,26 @@ priv fn run_e2e_scenario_with_http(
     out_dir: str,
     cli_timeout_ms: u64,
 ) -> E2eScenarioReport needs { std.sys.Fs, std.sys.Clock, sys.SysC, E2eRawHttp } {
+    let unused_kf: Vec<E2eKeyframe> = Vec.new<E2eKeyframe>()
+    run_e2e_scenario_with_http_collect(sc, source, ctrl, game_dir, out_dir, cli_timeout_ms, false, mut unused_kf)
+}
+
+priv fn run_e2e_scenario_with_http_collect(
+    sc: E2eScenario,
+    source: str,
+    ctrl: ControlInfo,
+    game_dir: str,
+    out_dir: str,
+    cli_timeout_ms: u64,
+    force_strict_logs: bool,
+    mut keyframes_out: Vec<E2eKeyframe>,
+) -> E2eScenarioReport needs { std.sys.Fs, std.sys.Clock, sys.SysC, E2eRawHttp } {
     let t0: u64 = std.sys.Clock.now()
     let st: E2eRunState = e2e_new_run_state(game_dir)
+    let want_strict_logs: bool = sc.strict_logs || force_strict_logs
+    st.strict_logs = want_strict_logs
     let total: u64 = sc.steps.len() + sc.assertions.len()
-    let results: Vec<E2eStepResult> = Vec.with_capacity<E2eStepResult>(total)
+    let results: Vec<E2eStepResult> = Vec.with_capacity<E2eStepResult>(total + 2u64)
     let passed: u64 = 0u64
     let failed: u64 = 0u64
     let idx: u64 = 0u64
@@ -8263,6 +10062,56 @@ priv fn run_e2e_scenario_with_http(
         idx += 1u64
         j += 1u64
     }
+    if want_strict_logs {
+        let sl0: u64 = std.sys.Clock.now()
+        let sl_timeout: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, cli_timeout_ms)
+        let fetch_err: str = ""
+        if !st.quit_sent {
+            if e2e_fetch_logs_fresh(ctrl, sl_timeout, mut st) is .Err(msg) {
+                fetch_err = move msg
+            }
+            if fetch_err.len() == 0u64 {
+                if e2e_fetch_state_fresh(ctrl, sl_timeout, mut st) is .Err(msg) {
+                    fetch_err = move msg
+                }
+            }
+        }
+        let sl_res: Result<str, str> = if fetch_err.len() > 0u64 {
+            .Err("strict_logs: ${fetch_err}")
+        } else {
+            eval_e2e_strict_logs(st.last_logs_json, st.last_state_json, st.game_dir, sc.allow_log_patterns.view_of(), sc.max_unloaded_server_data)
+        }
+        total += 1u64
+        match sl_res {
+            .Ok(msg) => {
+                passed += 1u64
+                results.push(E2eStepResult {
+                    index: idx,
+                    kind: "strict_logs",
+                    label: "strict_logs",
+                    ok: true,
+                    status: 0u32,
+                    elapsed_ms: e2e_elapsed_ms(sl0, std.sys.Clock.now()),
+                    detail: move msg,
+                })
+            },
+            .Err(msg) => {
+                failed += 1u64
+                results.push(E2eStepResult {
+                    index: idx,
+                    kind: "strict_logs",
+                    label: "strict_logs",
+                    ok: false,
+                    status: 0u32,
+                    elapsed_ms: e2e_elapsed_ms(sl0, std.sys.Clock.now()),
+                    detail: move msg,
+                })
+            },
+        }
+        idx += 1u64
+    }
+
+    e2e_append_keyframes(mut keyframes_out, st.keyframes.view_of())
 
     let t1: u64 = std.sys.Clock.now()
     E2eScenarioReport {
@@ -8554,6 +10403,16 @@ pub fn cmd_e2e(args: [str]) -> i32 needs {
                 e2e_emit_err(opts.as_json, "${fpath}: duplicate scenario id '${sc_id}'")
                 return 2i32
             }
+            if opts.strict_input {
+                if e2e_validate_strict_input_doc(raw_txt, sc_item) is .Err(smsg) {
+                    e2e_emit_err(opts.as_json, "${fpath}: ${smsg}")
+                    return 2i32
+                }
+                sc_item.strict_input = true
+            }
+            if opts.strict_logs {
+                sc_item.strict_logs = true
+            }
             seen_ids.push(move sc_id)
             scenarios.push(move sc_item)
             sources.push(fpath.clone())
@@ -8587,19 +10446,34 @@ pub fn cmd_e2e(args: [str]) -> i32 needs {
         } else {
             default_game_dir()
         }
+        let all_keyframes: Vec<E2eKeyframe> = Vec.new<E2eKeyframe>()
         let i: u64 = 0u64
         while i < scenarios.len() {
-            let rep: E2eScenarioReport = run_e2e_scenario_with_gamedir(
+            let rep: E2eScenarioReport = run_e2e_scenario_with_gamedir_collect(
                 scenarios[i],
                 sources[i],
                 ctrl,
                 eff_game_dir,
                 opts.out_dir,
                 opts.timeout_ms,
+                opts.strict_logs,
+                mut all_keyframes,
             )
             total_failed += rep.failed
             reports.push(move rep)
             i += 1u64
+        }
+        let sheet_dest: str = if opts.contact_sheet_path.len() > 0u64 {
+            opts.contact_sheet_path.clone()
+        } else if opts.out_dir.len() > 0u64 && all_keyframes.len() > 0u64 {
+            pjoin(opts.out_dir, "contact_sheet.png")
+        } else {
+            ""
+        }
+        if sheet_dest.len() > 0u64 {
+            if e2e_write_contact_sheet(all_keyframes.view_of(), sheet_dest, 0u32, 0u32, 0u32) is .Err(cmsg) {
+                err_line("warning: ${cmsg}")
+            }
         }
     }
 
@@ -10004,5 +11878,305 @@ test "cli_e2e_block_state_probe_registration_dim_and_pre_quit_sync" {
             },
             .Err(_) => assert false,
         }
+    }
+}
+
+test "cli_e2e_playtest_args_and_strict_input" {
+    match parse_e2e_args(["e2e", "--scenario", "a.json", "--strict-input", "--strict-logs", "--contact-sheet", "out/sheet.png", "--validate"]) {
+        .Ok(o) => {
+            assert o.strict_input
+            assert o.strict_logs
+            assert o.contact_sheet_path == "out/sheet.png"
+            assert o.dry_run
+        },
+        .Err(_) => assert false,
+    }
+    assert parse_e2e_args(["--contact-sheet"]) is .Err
+    assert parse_e2e_args(["--contact-sheet", "../escape.png"]) is .Err
+
+    // Scenario-level strict_input rejects click-by-id, text, type/type_text with id, toggle/slider with id.
+    let bad_click: str = "{\"id\":\"si1\",\"mc_versions\":[\"26.4.1\"],\"strict_input\":true,\"steps\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"click\",\"id\":\"mod:jei/jei.overlay.search\"}}],\"assertions\":[]}"
+    assert parse_e2e_scenario_json(bad_click) is .Err
+    let bad_text: str = "{\"id\":\"si2\",\"mc_versions\":[\"26.4.1\"],\"strict_input\":true,\"steps\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"text\",\"id\":\"mod:jei/jei.overlay.search\",\"value\":\"iron\"}}],\"assertions\":[]}"
+    assert parse_e2e_scenario_json(bad_text) is .Err
+    let bad_type_id: str = "{\"id\":\"si3\",\"mc_versions\":[\"26.4.1\"],\"strict_input\":true,\"steps\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"type_text\",\"id\":\"mod:jei/x\",\"text\":\"iron\"}}],\"assertions\":[]}"
+    assert parse_e2e_scenario_json(bad_type_id) is .Err
+    let bad_preamble: str = "{\"id\":\"si4\",\"mc_versions\":[\"26.4.1\"],\"strict_input\":true,\"preamble\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"toggle\",\"id\":\"mod:a/b\"}}],\"steps\":[{\"type\":\"state\"}],\"assertions\":[]}"
+    assert parse_e2e_scenario_json(bad_preamble) is .Err
+
+    // CLI-level strict_input catches non-strict scenario including reload_steps.
+    let loose_reload: str = "{\"id\":\"si5\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"type\":\"state\"}],\"reload_steps\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"click\",\"id\":\"mod:a/b\"}}],\"assertions\":[]}"
+    match parse_e2e_scenario_json(loose_reload) {
+        .Ok(sc) => assert e2e_validate_strict_input_doc(loose_reload, sc) is .Err,
+        .Err(_) => assert false,
+    }
+
+    // Real-input click_node, click(x,y), and type_text without id are allowed.
+    let good: str = "{\"id\":\"si6\",\"mc_versions\":[\"26.4.1\"],\"strict_input\":true,\"strict_logs\":true,\"allow_log_patterns\":[\"Failed to fetch user properties\"],\"max_unloaded_server_data\":0,\"steps\":[{\"type\":\"click_node\",\"id\":\"mod:jei/jei.overlay.search\",\"button\":\"left\"},{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"click\",\"x\":320,\"y\":180,\"button\":1,\"space\":\"gui\",\"mods\":[\"shift\"]}},{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"type_text\",\"text\":\"iron\"}}],\"assertions\":[]}"
+    match parse_e2e_scenario_json(good) {
+        .Ok(sc) => {
+            assert sc.strict_input && sc.strict_logs
+            assert sc.allow_log_patterns.len() == 1u64
+            assert sc.max_unloaded_server_data == .Some(0u64)
+            assert e2e_validate_strict_input_doc(good, sc) is .Ok
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "cli_e2e_playtest_state_tree_and_item_total" {
+    let state_json: str = """
+    {
+      "client": {
+        "ready": true,
+        "screen_class": null,
+        "mouse_grabbed": false,
+        "player": { "pos": [0.5, -60.0, 2.5], "yaw": 180.004, "pitch": 22.0 }
+      },
+      "server": {
+        "player_count": 1,
+        "player": {
+          "carried": { "id": "minecraft:iron_ingot", "count": 2 },
+          "inventory": [
+            { "slot": 0, "id": "minecraft:air", "count": 0 },
+            { "slot": 1, "id": "minecraft:iron_ingot", "count": 6 },
+            { "slot": 2, "id": "minecraft:coal", "count": 4 }
+          ]
+        },
+        "dropped_items": [
+          { "id": "minecraft:iron_ingot", "count": 1, "pos": [0.5, -60.0, 0.5] }
+        ]
+      }
+    }
+    """
+    assert eval_e2e_state_eq(state_json, "client.screen_class", .Null) is .Ok
+    assert eval_e2e_state_eq(state_json, "client.ready", .Bool(true)) is .Ok
+    assert eval_e2e_state_eq(state_json, "server.dropped_items.0.id", .Str("minecraft:iron_ingot")) is .Ok
+    assert eval_e2e_state_cmp(state_json, "client.screen_class", "!=", .Null) is .Err
+    assert eval_e2e_state_cmp(state_json, "server.player_count", ">=", .Int(1i64)) is .Ok
+    assert eval_e2e_state_cmp(state_json, "server.player_count", "<=", .Int(0i64)) is .Err
+    assert eval_e2e_state_cmp(state_json, "client.player.pos.1", "<", .Float(-50.0f64)) is .Ok
+    assert eval_e2e_state_near(state_json, "client.player.yaw", 180.0f64, 0.01f64) is .Ok
+    assert eval_e2e_state_near(state_json, "client.player.yaw", 180.0f64, 0.001f64) is .Err
+    assert eval_e2e_state_near(state_json, "client.screen_class", 0.0f64, 0.01f64) is .Err
+
+    let tree_json: str = """
+    {
+      "nodes": [
+        { "id": "mod:jei/jei.overlay", "role": "Panel", "owner_mod": "jei", "label": "", "value": 0, "visible": false, "bounds": { "x": 500, "y": 0, "w": 140, "h": 360 } },
+        { "id": "mod:enderio/eio.alloy.panel", "role": "Panel", "owner_mod": "enderio", "label": "", "value": 99, "visible": true, "bounds": { "x": 100, "y": 50, "w": 176, "h": 208 } },
+        { "id": "mod:enderio/eio.alloy.slot_1", "role": "Slot", "owner_mod": "enderio", "label": "", "value": 7, "visible": true, "bounds": { "x": 154, "y": 87, "w": 18, "h": 18 } },
+        { "id": "mod:enderio/eio.alloy.slot_33", "role": "Slot", "owner_mod": "enderio", "label": "", "value": 6, "visible": true, "bounds": { "x": 125, "y": 233, "w": 18, "h": 18 } },
+        { "id": "mod:enderio/eio.alloy.slot_2", "role": "Slot", "owner_mod": "enderio", "label": "minecraft:coal", "value": 3, "visible": true, "bounds": { "x": 179, "y": 77, "w": 18, "h": 18 } }
+      ]
+    }
+    """
+    // Hidden JEI node passes tree_absent; visible enderio fails.
+    assert eval_e2e_tree_absent(tree_json, "{\"owner_mod\":\"jei\"}") is .Ok
+    assert eval_e2e_tree_absent(tree_json, "{\"owner_mod\":\"enderio\"}") is .Err
+    assert eval_e2e_tree_absent(tree_json, "{\"id_prefix\":\"mod:enderio/eio.alloy.slot_\"}") is .Err
+
+    // click_node computes exact center in GUI space, maps "right" -> 1, and never emits "id".
+    match eval_e2e_find_click_node(tree_json, "{\"id_suffix\":\"eio.alloy.slot_1\",\"button\":\"right\",\"mods\":[\"shift\"],\"hold_ticks\":4}") {
+        .Ok((mid, cx, cy, body)) => {
+            assert mid == "mod:enderio/eio.alloy.slot_1"
+            assert std.f64.abs(cx - 163.0f64) < 0.001f64
+            assert std.f64.abs(cy - 96.0f64) < 0.001f64
+            assert body.contains("\"space\":\"gui\"")
+            assert body.contains("\"button\":1")
+            assert body.contains("\"mods\":[\"shift\"]")
+            assert body.contains("\"hold_ticks\":4")
+            assert !body.contains("\"id\"")
+        },
+        .Err(_) => assert false,
+    }
+    match eval_e2e_find_click_node(tree_json, "{\"id\":\"mod:jei/jei.overlay\"}") {
+        .Err(msg) => assert msg.contains("not visible"),
+        .Ok(_) => assert false,
+    }
+    assert eval_e2e_find_click_node(tree_json, "{\"id\":\"mod:missing/x\"}") is .Err
+
+    // item_total_eq: inv(6) + carried(2) + dropped(1) = 9; + slot_1(7, hash-only label) = 16; slot_2 (coal) skipped.
+    assert eval_e2e_item_total_eq(state_json, "", "{\"item\":\"minecraft:iron_ingot\",\"expected\":9}") is .Ok
+    assert eval_e2e_item_total_eq(state_json, "", "{\"item\":\"*\",\"expected\":13}") is .Ok
+    assert eval_e2e_item_total_eq(state_json, "", "{\"item\":\"minecraft:iron_ingot\",\"expected\":1,\"include_inventory\":false,\"include_carried\":false,\"include_dropped\":true}") is .Ok
+    assert eval_e2e_item_total_eq(state_json, tree_json, "{\"item\":\"minecraft:iron_ingot\",\"expected\":16,\"include_tree_ids\":[\"mod:enderio/eio.alloy.slot_1\",\"mod:enderio/eio.alloy.slot_2\"]}") is .Ok
+    // include_tree_prefix sums slot_1(7) + slot_33(6) = 13 (ignoring Panel value=99 and coal slot_2).
+    assert eval_e2e_item_total_eq(state_json, tree_json, "{\"item\":\"minecraft:iron_ingot\",\"expected\":22,\"include_tree_prefix\":\"mod:enderio/eio.alloy.\"}") is .Ok
+    // Missing server object fails closed instead of matching expected=0.
+    assert eval_e2e_item_total_eq("{\"client\":{\"ready\":true}}", "", "{\"item\":\"minecraft:iron_ingot\",\"expected\":0}") is .Err
+}
+
+test "cli_e2e_playtest_sanity_image_compare_strict_logs_and_contact_sheet" {
+    // Build a 32x32 textured image and a variant with a white 12x12 patch.
+    let px_a: Vec<u8> = Vec.with_capacity<u8>(32u64 * 32u64 * 4u64)
+    let px_b: Vec<u8> = Vec.with_capacity<u8>(32u64 * 32u64 * 4u64)
+    let y: u32 = 0u32
+    while y < 32u32 {
+        let x: u32 = 0u32
+        while x < 32u32 {
+            let r: u8 = ((x * 23u32 + y * 11u32) & 255u32).to_u8()
+            let g: u8 = ((x * 9u32 + y * 31u32 + 20u32) & 255u32).to_u8()
+            let b: u8 = ((x * 17u32 + y * 7u32 + 60u32) & 255u32).to_u8()
+            px_a.push(r); px_a.push(g); px_a.push(b); px_a.push(255u8)
+            if x >= 10u32 && x < 22u32 && y >= 10u32 && y < 22u32 {
+                px_b.push(252u8); px_b.push(252u8); px_b.push(252u8); px_b.push(255u8)
+            } else {
+                px_b.push(r); px_b.push(g); px_b.push(b); px_b.push(255u8)
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let img_a: image.RgbaImage = image.RgbaImage { width: 32u32, height: 32u32, pixels: move px_a }
+    let img_b: image.RgbaImage = image.RgbaImage { width: 32u32, height: 32u32, pixels: move px_b }
+    assert eval_e2e_pixel_sanity(img_a, "{\"max_checker_edges\":0,\"max_white_ratio\":0.1}") is .Ok
+    assert eval_e2e_pixel_sanity(img_b, "{\"roi\":[10,10,12,12],\"max_white_ratio\":0.2}") is .Err
+    assert eval_e2e_pixel_sanity(img_a, "{\"roi\":[99,99,4,4]}") is .Err
+    let black_img: image.RgbaImage = image.RgbaImage { width: 16u32, height: 16u32, pixels: e2e_test_solid_rgba(16u32, 16u32, 0u8, 0u8, 0u8, 255u8) }
+    assert eval_e2e_pixel_sanity(black_img, "{}") is .Err
+    assert eval_e2e_pixel_sanity(black_img, "{\"reject_blank\":false}") is .Ok
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp: str = pjoin(std.sys.temp_dir(), "marrow-e2e-playtest-${std.sys.Clock.now()}")
+        let _mk: bool = fs_mkdir_all(pjoin(tmp, "logs"))
+        let _mk2: bool = fs_mkdir_all(pjoin(tmp, ".marrow"))
+        defer fs_remove_tree_quiet(tmp)
+
+        // image_compare writes 5x diff PNG only on failure.
+        let diff_ok: str = pjoin(tmp, "no_diff.png")
+        let diff_fail: str = pjoin(tmp, "fail_diff.png")
+        assert eval_e2e_image_compare(img_a, img_b, "{\"roi\":[10,10,12,12],\"min_delta_e\":0.1,\"min_changed_pct\":50.0}", diff_ok) is .Ok
+        assert !fs_exists(diff_ok)
+        assert eval_e2e_image_compare(img_a, img_b, "{\"roi\":[10,10,12,12],\"max_delta_e\":0.01,\"min_ssim\":0.99}", diff_fail) is .Err
+        assert fs_exists(diff_fail)
+        assert eval_e2e_image_compare(img_a, img_a, "{\"max_delta_e\":0.0001,\"min_ssim\":0.9999}", "") is .Ok
+
+        // Contact-sheet writer produces a valid decodable PNG.
+        let png_a: Vec<u8> = image.encode_png_rgba8_compressed(img_a.width, img_a.height, img_a.pixels.view_of(), false)
+        let png_b: Vec<u8> = image.encode_png_rgba8_compressed(img_b.width, img_b.height, img_b.pixels.view_of(), false)
+        let kfs: Vec<E2eKeyframe> = [
+            E2eKeyframe { name: "a.png", label: "a_ok", png: move png_a, passed: true },
+            E2eKeyframe { name: "b.png", label: "b_white", png: move png_b, passed: false },
+        ]
+        let sheet_p: str = pjoin(tmp, "contact_sheet.png")
+        assert e2e_write_contact_sheet(kfs.view_of(), sheet_p, 2u32, 64u32, 36u32) is .Ok
+        assert parity_decode_png_file(sheet_p) is .Ok
+        let bad_sheet_p: str = pjoin(tmp, "oversized_sheet.png")
+        assert e2e_write_contact_sheet(kfs.view_of(), bad_sheet_p, 2u32, 20000u32, 36u32) is .Err
+        assert !fs_exists(bad_sheet_p)
+
+        // Strict logs: allowlist suppresses benign offline-auth line, catches real hits in all 4 sources.
+        let _ = fs_write_text(pjoin(tmp, "logs/latest.log"), "[12:00:00] [ERROR]: Failed to fetch user properties\n[12:00:01] [INFO]: ok\n")
+        let _ = fs_write_text(pjoin(tmp, "stdout.log"), "boot ok\n")
+        let _ = fs_write_text(pjoin(tmp, "stderr.log"), "loader_get_json: Failed to open JSON file ERROR\n")
+        let _ = fs_write_text(pjoin(tmp, ".marrow/unloaded-server-data.txt"), "# comment\n\nmod:a/recipe/x.json\n# tail\n")
+        let allow: Vec<str> = ["Failed to fetch user properties", "loader_get_json: Failed to open JSON file"]
+        assert eval_e2e_strict_logs("{\"entries\":[]}", "{\"dropped_commands\":0,\"failed_mods\":0,\"quarantined_count\":0,\"host_diag\":[]}", tmp, allow.view_of(), .Some(1u64)) is .Ok
+        // Exceeding max_unloaded_server_data fails.
+        assert eval_e2e_strict_logs("{\"entries\":[]}", "{}", tmp, allow.view_of(), .Some(0u64)) is .Err
+        // Counters are never suppressed by allow_log_patterns.
+        assert eval_e2e_strict_logs("{\"entries\":[]}", "{\"dropped_commands\":2}", tmp, allow.view_of(), .None) is .Err
+        assert eval_e2e_strict_logs("{\"entries\":[]}", "{\"failed_mods\":1}", tmp, allow.view_of(), .None) is .Err
+        assert eval_e2e_strict_logs("{\"entries\":[]}", "{\"quarantined_count\":1}", tmp, allow.view_of(), .None) is .Err
+        // host_diag and /logs hits fail (numeric LogEntry.level: 0=info, 1=warn, 2=error/trap).
+        assert eval_e2e_strict_logs("{\"entries\":[]}", "{\"host_diag\":[\"CMD_BLOCK_STATE_UNKNOWN foo\"]}", tmp, allow.view_of(), .None) is .Err
+        assert eval_e2e_strict_logs("{\"entries\":[{\"level\":1,\"msg\":\"benign warning\"}]}", "{}", tmp, allow.view_of(), .None) is .Ok
+        assert eval_e2e_strict_logs("{\"entries\":[{\"level\":1,\"msg\":\"SYNTH_TEXT_INPUT_INACTIVE\"}]}", "{}", tmp, allow.view_of(), .None) is .Err
+        assert eval_e2e_strict_logs("{\"entries\":[{\"level\":2,\"msg\":\"mod failed quietly\"}]}", "{}", tmp, allow.view_of(), .None) is .Err
+        assert eval_e2e_strict_logs("{\"entries\":[{\"level\":\"error\",\"msg\":\"string level failure\"}]}", "{}", tmp, allow.view_of(), .None) is .Err
+        // Allowed msg substring suppresses a plain level=2 msg, but NEVER swallows a non-empty trap_msg.
+        assert eval_e2e_strict_logs("{\"entries\":[{\"level\":2,\"msg\":\"Failed to fetch user properties\"}]}", "{}", tmp, allow.view_of(), .None) is .Ok
+        assert eval_e2e_strict_logs("{\"entries\":[{\"level\":0,\"msg\":\"Failed to fetch user properties\",\"trap_msg\":\"index out of bounds\"}]}", "{}", tmp, allow.view_of(), .None) is .Err
+        // Unallowed latest.log hit fails (including Too many items).
+        let _ = fs_write_text(pjoin(tmp, "logs/latest.log"), "[WARN]: Too many items (62) in UI\n")
+        assert eval_e2e_strict_logs("{\"entries\":[]}", "{}", tmp, allow.view_of(), .None) is .Err
+    }
+}
+
+priv struct E2ePlaytestMockState {
+    pub state_polls: u64
+    pub act_bodies: Vec<str>
+    pub req_lines: Vec<str>
+}
+
+priv layer E2ePlaytestMockHttp(state: std.sync.Shared<std.sync.Mutex<E2ePlaytestMockState>>): E2eRawHttp {
+    fn exchange(_port: u32, req: [u8], mut resp_out: [u8], _timeout_ms: u32) -> i32 {
+        let first: str = e2e_mock_first_line(req)
+        let req_body: str = e2e_probe_mock_body(req)
+        let body: str = std.sync.Shared.with_mutex(state) { mut s =>
+            s.req_lines.push(first.clone())
+            if first.starts_with("GET /state ") {
+                s.state_polls += 1u64
+                if s.state_polls < 2u64 {
+                    "{\"client\":{\"ready\":true,\"screen_class\":null,\"player\":{\"yaw\":0.0}},\"dropped_commands\":0,\"failed_mods\":0,\"quarantined_count\":0}"
+                } else {
+                    "{\"client\":{\"ready\":true,\"screen_class\":\"InventoryScreen\",\"text_input_active\":true,\"player\":{\"yaw\":0.002}},\"server\":{\"player_count\":1,\"player\":{\"carried\":{\"id\":\"minecraft:air\",\"count\":0},\"inventory\":[{\"slot\":0,\"id\":\"minecraft:iron_ingot\",\"count\":4}]},\"dropped_items\":[]},\"dropped_commands\":0,\"failed_mods\":0,\"quarantined_count\":0,\"host_diag\":[]}"
+                }
+            } else if first.starts_with("GET /tree ") {
+                "{\"nodes\":[{\"id\":\"mod:jei/jei.overlay.search\",\"role\":\"Input\",\"owner_mod\":\"jei\",\"label\":\"\",\"value\":0,\"visible\":true,\"bounds\":{\"x\":500,\"y\":340,\"w\":120,\"h\":16}}]}"
+            } else if first.starts_with("POST /act ") {
+                s.act_bodies.push(req_body.clone())
+                "{\"ok\":true}"
+            } else if first.starts_with("GET /logs") {
+                "{\"entries\":[]}"
+            } else {
+                "{}"
+            }
+        }
+        let rb: [u8] = body
+        let wire: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${rb.len()}\r\nConnection: close\r\n\r\n${body}"
+        let wb: [u8] = wire
+        if wb.len() > resp_out.len() { return -5i32 }
+        let i: u64 = 0u64
+        while i < wb.len() {
+            resp_out[i] = wb[i]
+            i += 1u64
+        }
+        wb.len().to_i64().to_i32()
+    }
+}
+
+test "cli_e2e_playtest_mock_http_wait_state_click_node_and_strict_logs" {
+    let ctrl: ControlInfo = ControlInfo { port: 18089u32, token: "tok" }
+    let mock: std.sync.Shared<std.sync.Mutex<E2ePlaytestMockState>> = std.sync.Shared.new_mutex<E2ePlaytestMockState>(
+        E2ePlaytestMockState { state_polls: 0u64, act_bodies: Vec.new<str>(), req_lines: Vec.new<str>() },
+    )
+    defer std.sync.Shared.release_mutex(move mock)
+    let doc: str = """
+    {
+      "id": "pt_mock",
+      "mc_versions": ["26.4.1"],
+      "strict_input": true,
+      "strict_logs": true,
+      "steps": [
+        { "type": "wait_state", "field": "client.screen_class", "value": "InventoryScreen", "timeout_ms": 2000, "poll_ms": 5 },
+        { "type": "click_node", "id": "mod:jei/jei.overlay.search" },
+        { "type": "state_eq", "field": "client.text_input_active", "value": true },
+        { "type": "state_near", "field": "client.player.yaw", "expected": 0.0, "epsilon": 0.01 },
+        { "type": "tree_absent", "owner_mod": "enderio" },
+        { "type": "item_total_eq", "item": "minecraft:iron_ingot", "expected": 4 }
+      ],
+      "assertions": []
+    }
+    """
+    let sc: E2eScenario = match parse_e2e_scenario_json(doc) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, sys.SysC, E2ePlaytestMockHttp(mock) } {
+        let rep: E2eScenarioReport = run_e2e_scenario_with_http(sc, "mem", ctrl, "", "", 2000u64)
+        assert rep.failed == 0u64
+        // 6 steps + 1 trailing strict_logs check.
+        assert rep.total_steps == 7u64 && rep.passed == 7u64
+        let act_ok: bool = std.sync.Shared.with_mutex(mock) { s =>
+            s.state_polls >= 2u64
+                && s.act_bodies.len() == 1u64
+                && s.act_bodies[0u64].contains("\"x\":560.00")
+                && s.act_bodies[0u64].contains("\"y\":348.00")
+                && s.act_bodies[0u64].contains("\"space\":\"gui\"")
+                && !s.act_bodies[0u64].contains("\"id\"")
+        }
+        assert act_ok
     }
 }

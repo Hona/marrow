@@ -1151,6 +1151,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $env:MARROW_BIN test-tiers --tier 0 --dry-run --json | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:MARROW_BIN e2e --scenario tests/e2e/scenarios/hostcore_smoke.json --validate --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:MARROW_BIN e2e --dir tests/e2e/scenarios/playtest --validate --strict-input --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke test out-of-tree mod against installed SDK
         if: steps.blood-cfg.outputs.available == 'true'
