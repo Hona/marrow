@@ -1307,7 +1307,8 @@ public final class HostCoreAgent {
                         }
                         boolean hitCore = Mc264Hooks.isTargetClass(className, ded);
                         boolean hitAccel = Mc264RenderAccelHooks.isTargetClass(className, ded);
-                        if (!hitCore && !hitAccel) {
+                        boolean hitScene = Mc264SceneHooks.isTargetClass(className, ded);
+                        if (!hitCore && !hitAccel && !hitScene) {
                             return null;
                         }
                         try {
@@ -1329,6 +1330,13 @@ public final class HostCoreAgent {
                                     changed = true;
                                 }
                             }
+                            if (hitScene) {
+                                byte[] p = Mc264SceneHooks.patchClass(className, cur, ded, resolver);
+                                if (p != null) {
+                                    cur = p;
+                                    changed = true;
+                                }
+                            }
                             return changed ? cur : null;
                         } catch (Throwable t) {
                             diag264.error("MC264_TRANSFORM_ERROR", "Failed transforming " + className + ": " + t);
@@ -1341,7 +1349,9 @@ public final class HostCoreAgent {
                 };
                 // 1. Eagerly initialize Mc264Hooks, Mc264RenderAccelHooks, and ClassFileHooker (none references net.minecraft.*)
                 //    BEFORE registering tx264 to prevent re-entrant LinkageError inside transform().
-                int targetCount264 = Mc264Hooks.targetClasses(ded).size() + Mc264RenderAccelHooks.targetClasses(ded).size();
+                int targetCount264 = Mc264Hooks.targetClasses(ded).size()
+                    + Mc264RenderAccelHooks.targetClasses(ded).size()
+                    + Mc264SceneHooks.targetClasses(ded).size();
                 Mc264RenderAccelHooks.setClotPaths(clotProp);
                 resolverCache264.put(
                     HostCoreAgent.class.getClassLoader(),
