@@ -2090,6 +2090,26 @@ public final class Mc264HooksTest {
         check(allRefs.contains("net/minecraft/world/entity/player/Inventory.placeItemBackInInventory"),
             "Mc264Adapter returns carried inventoryMenu stack on leave/death");
 
+        // A new world can be drawn before its first client tick, so the frame must publish the local player first.
+        int idxFramePlayer = -1;
+        int idxFrameHooks = -1;
+        for (java.lang.classfile.MethodModel mm : am.methods()) {
+            if (!"onFrameBegin".equals(mm.methodName().stringValue()) || mm.code().isEmpty()) {
+                continue;
+            }
+            int pos = 0;
+            for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                    String n = ii.name().stringValue();
+                    if ("syncLocalPlayerId".equals(n) && idxFramePlayer < 0) idxFramePlayer = pos;
+                    if ("onFrameBegin".equals(n) && idxFrameHooks < 0) idxFrameHooks = pos;
+                    pos++;
+                }
+            }
+        }
+        check(idxFramePlayer >= 0 && idxFrameHooks > idxFramePlayer,
+            "Mc264Adapter.onFrameBegin publishes the local player before frame hooks run");
+
         // Verify onPlayerLeave dispatches HOOK_PLAYER_LEAVE and drains server commands BEFORE removePlayer.
         int idxDispatchLeave = -1;
         int idxDrainLeave = -1;

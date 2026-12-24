@@ -582,6 +582,9 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
             return false
         }
         let sender: u32 = rt_net_local_sender_id(b_sl21[0u64])
+        if sender == 0u32 && !b_sl21[0u64].is_server_hook && !b_sl21[0u64].is_headless_sim {
+            return false  // there is no local player yet, and the server could not tell who sent it
+        }
         let ok: bool = raw_packet_push(arena + wire.PACKET_C2S_OFF, channel, sender, payload)
         if ok && rt_bridge_has_cmd_ring(b_sl21[0u64]) {
             let empty: [u8; 0] = []

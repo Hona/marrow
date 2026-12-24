@@ -571,6 +571,7 @@ pub shareable service Assets {
 /// and chunk-tracking scopes.
 pub shareable service Net {
     /// Sends a client-to-server payload on `channel` to the authoritative server.
+    /// Returns `false` when nothing was sent, as before the local player is in a world.
     fn send_server(channel: u64, payload: [u8]) -> bool
     /// Sends a server-to-client payload on `channel` to `player_id`; returns `true` if accepted.
     fn send_player(player_id: u32, channel: u64, payload: [u8]) -> bool

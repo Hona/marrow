@@ -3970,6 +3970,7 @@ test "a_refused_reload_changes_nothing_and_a_good_one_leaves_what_the_new_build_
         assert world_mirror.upsert_player(mut core.world_mirror.players, player)
         let live: HostBridge = HostBridge.new()
         live.is_headless_sim = false
+        live.local_player_entity_id = 1u64
         live.ring_routes.is_dual = true
         live.ring_routes.client_cmd = ring
         live.ring_routes.server_cmd = ring
@@ -5167,6 +5168,7 @@ test "issue_20_21_s2c_doorbell_broadcast_and_vanilla_effects" {
         b0.world_borrowed = true
         b0.is_headless_sim = false
         b0.is_server_hook = false
+        b0.local_player_entity_id = 1u64
         b0.cmd_ring_addr = 0u64
         b0.ring_routes.is_dual = true
         b0.ring_routes.server_cmd = sc
@@ -9405,6 +9407,43 @@ test "issue_153_net_send_tracking_target_and_c2s_limit" {
         provide { RuntimeHost(bh) } {
             assert !RtHost.send_server(ch, "drop")
         }
+    }
+}
+
+test "net_send_server_waits_for_the_local_player" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        let frame: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert arena != 0u64 && frame != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(frame)
+        let b0: HostBridge = HostBridge.new()
+        b0.packet_arena_addr = arena
+        b0.frame_addr = frame
+        b0.is_headless_sim = false
+        rt_slot_put<HostBridge>(bh, move b0)
+
+        let ch: u64 = marrow.channel_hash("marrow:hello")
+        let pbuf: [u8; 16] = [0u8; 16]
+        // Before the player is in a world nothing is queued, so no server hook sees sender 0.
+        provide { RuntimeHost(bh) } {
+            assert !RtHost.send_server(ch, "early")
+        }
+        assert raw_packet_peek_head(arena + wire.PACKET_C2S_OFF, mut pbuf) is .None
+
+        raw_write_u64(frame + wire.HF_LOCAL_PLAYER_ENTITY, 57u64)
+        provide { RuntimeHost(bh) } {
+            assert RtHost.send_server(ch, "hello")
+        }
+        let .Some((_ch, sender, len)) = raw_packet_peek_head(arena + wire.PACKET_C2S_OFF, mut pbuf) else { assert false; return }
+        assert sender == 57u32 && len == 5u32
     }
 }
 

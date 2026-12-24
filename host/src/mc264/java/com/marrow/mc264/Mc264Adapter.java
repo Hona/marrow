@@ -5375,9 +5375,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clientRecipes.sync(mc, ad.runtime, ad::itemHash);
         }
         ad.audio.syncBeforeHooks(mc);
+        ad.syncLocalPlayerId(mc);
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
-            frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, mc.player != null ? liveEntityId(mc.player.getId()) : 0L);
             frame.putLong(HostAbi.HF_WORLD_TIME_TICKS, mc.level != null ? asLevel(mc.level).getDefaultClockTime() : 0L);
             int flags = frame.getInt(HostAbi.HF_HOST_FLAGS);
             if ((flags & HostAbi.HOST_FLAG_SPLASH_DONE) == 0 && mc.isGameLoadFinished()) {
@@ -6417,11 +6417,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    /** Tells the runtime which player is the local one, or {@code 0} while there is none. */
+    private void syncLocalPlayerId(Minecraft mc) {
+        OffHeapRegion frame = runtime.hostFrame();
+        if (frame != null && frame.address() != 0L) {
+            Player local = mc != null ? asPlayer(mc.player) : null;
+            frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, local != null ? liveEntityId(local.getId()) : 0L);
+        }
+    }
+
     public static void onFrameBegin() {
         Mc264Adapter ad = active;
         if (ad != null) {
             ad.syncPerfAccelHooks();
             ad.syncViewport(ad.client);
+            // A new world can be drawn before its first tick.
+            ad.syncLocalPlayerId(ad.client);
             boolean renderActive = ad.runtime.isRenderFrameActive() || ad.runtime.isAgentEnabled();
             if (renderActive) {
                 ad.syncScreenOpenFlag(ad.client);
