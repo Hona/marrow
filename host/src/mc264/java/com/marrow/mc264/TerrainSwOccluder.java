@@ -28,7 +28,7 @@ final class TerrainSwOccluder {
 
     private static final float NEAR_W = 0.25f;
     private static final float TEST_NEAR_W = 0.1f;
-    private static final float MAX_CLIPPED_Z = 0.95f;
+    static final float MAX_CLIPPED_Z = 0.90f;
     private static final float EDGE_EPS = 2.0e-3f;
     private static final float Z_REL_EPS = 2.0e-3f;
     private static final float Z_ABS_EPS = 2.0e-7f;

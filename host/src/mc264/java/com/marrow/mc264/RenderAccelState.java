@@ -151,11 +151,17 @@ public final class RenderAccelState {
         DISABLE_FE_DEDUP = all || disabled.contains("fe_dedup");
         DISABLE_VK_DEDUP = all || disabled.contains("vk_dedup");
         int procs = Runtime.getRuntime().availableProcessors();
-        boolean lowCpu = procs < 2 && !Boolean.getBoolean("marrow.accel.async_present");
+        boolean isWindows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        boolean optInAsyncPresent = Boolean.getBoolean("marrow.accel.async_present");
+        boolean optInAsyncDxgi = Boolean.getBoolean("marrow.accel.async_dxgi_present");
         ASYNC_PRESENT_WORKER_SPINS = procs <= 2 ? 0 : 256;
         ASYNC_PRESENT_WAIT_SPINS = procs <= 2 ? 0 : 512;
-        DISABLE_ASYNC_PRESENT = all || disabled.contains("async_present") || lowCpu;
-        DISABLE_ASYNC_DXGI_PRESENT = all || disabled.contains("async_dxgi_present");
+        // Default-off on Windows (avoids timer quantization and hybrid P+E-core wakeup spikes);
+        // auto-enabled on POSIX when >= 2 CPUs are available, with 0 spin-wait on <= 2 CPUs.
+        DISABLE_ASYNC_PRESENT = all || disabled.contains("async_present")
+            || ((isWindows || procs < 2) && !optInAsyncPresent);
+        DISABLE_ASYNC_DXGI_PRESENT = all || disabled.contains("async_dxgi_present")
+            || disabled.contains("async_present") || !optInAsyncDxgi;
         DISABLE_FAST_FENCE_POLL = all || disabled.contains("fast_fence_poll");
         DISABLE_IN_FLIGHT_3 = all || disabled.contains("in_flight_3");
         DISABLE_DEAD_CLEARS = all || disabled.contains("dead_clears");

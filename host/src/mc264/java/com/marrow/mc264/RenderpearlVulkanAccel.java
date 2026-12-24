@@ -1990,7 +1990,6 @@ public final class RenderpearlVulkanAccel {
 
     private static boolean asyncDxgiPresentEnabled() {
         return RenderAccelState.stateDedup
-            && !RenderAccelState.DISABLE_ASYNC_PRESENT
             && !RenderAccelState.DISABLE_ASYNC_DXGI_PRESENT;
     }
 

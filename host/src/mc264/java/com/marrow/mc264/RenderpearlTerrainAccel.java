@@ -180,6 +180,8 @@ public final class RenderpearlTerrainAccel {
     public static final boolean DISABLE_TERRAIN_MVP = DISABLED.contains("terrain_mvp") || DISABLED.contains("all");
     /** Ablation flag: {@code bucket_slabs}. */
     public static final boolean DISABLE_BUCKET_SLABS = DISABLED.contains("bucket_slabs") || DISABLED.contains("all");
+    /** Ablation flag: {@code frustum_pad}. */
+    public static final boolean DISABLE_FRUSTUM_PAD = DISABLED.contains("frustum_pad") || DISABLED.contains("all");
 
     /** Monotonic epoch bumped whenever {@code LevelRenderer.visibleSections} is modified. */
     public static volatile long visibleSectionsEpoch = 1L;
@@ -257,6 +259,9 @@ public final class RenderpearlTerrainAccel {
     private static final float BASE_BUCKET_EPS = 0.05f;
     private static final float BOUNDS_PAD = 0.05f;
     private static final float FRUSTUM_MARGIN = 0.05f;
+    // ~0.85 deg per-side clip-space guard band applied only while actively rotating (0 on static).
+    private static final float FRUSTUM_PAD_SCALE = 0.97f;
+    private static final int STATIC_UNPAD_FRAMES = 4;
     private static final float DEG_TO_RAD = (float) (Math.PI / 180.0);
     private static final float INV_15 = 1.0f / 15.0f;
 
@@ -921,9 +926,20 @@ public final class RenderpearlTerrainAccel {
 
         long visEpoch = visibleSectionsEpoch;
         long meshEpoch = meshUploadEpoch;
-        ChunkSectionsToRender out = isDrawCacheHit(st, visEpoch, meshEpoch)
-            ? handleCacheHit(st)
-            : rebuildDrawLists(st, levelRenderer);
+        ChunkSectionsToRender out;
+        if (isDrawCacheHit(st, levelRenderer, visEpoch, meshEpoch)) {
+            if (st.curUseFrustum || st.curUseSwOcc) {
+                st.cachedLastSeenMvp.set(st.scratchMvp);
+            }
+            out = handleCacheHit(st);
+        } else {
+            st.curPadFrustum = !DISABLE_FRUSTUM_PAD && st.cacheValid
+                && (st.curUseFrustum || st.curUseSwOcc)
+                && st.curZZeroToOne && st.curEyeAtOrigin
+                && st.curCamX == st.cachedCamX && st.curCamY == st.cachedCamY && st.curCamZ == st.cachedCamZ
+                && !matrixEquals(st.scratchMvp, st.cachedLastSeenMvp);
+            out = rebuildDrawLists(st, levelRenderer);
+        }
         st.curUboMat = null;
         return out;
     }
@@ -954,6 +970,9 @@ public final class RenderpearlTerrainAccel {
         boolean useMvpUbo = TerrainShaderAccel.terrainMvpActive;
         if (st.curUseFrustum || st.curUseSwOcc || useMvpUbo || sectionCullHook != null) {
             computeEffectiveMvp(st.scratchProj, st.scratchMvp, cam, lrs.playerRenderState, opts, modelView);
+            st.curEyeAtOrigin = isEyeAtOrigin(st.scratchMvp);
+        } else {
+            st.curEyeAtOrigin = false;
         }
         st.curUboMat = useMvpUbo ? st.scratchMvp : modelView;
         st.curBucketEps = computeBucketEps(cam, opts);
@@ -1012,10 +1031,11 @@ public final class RenderpearlTerrainAccel {
         st.curCloudCullDist = cloudDist;
     }
 
-    private static boolean isDrawCacheHit(DrawState st, long visEpoch, long meshEpoch) {
+    private static boolean isDrawCacheHit(
+        DrawState st, LevelRenderer levelRenderer, long visEpoch, long meshEpoch
+    ) {
         if (DISABLE_TERRAIN_CACHE || !st.cacheValid
             || st.cachedDispatcher != st.curDispatcher
-            || st.cachedVisEpoch != visEpoch
             || st.cachedMeshEpoch != meshEpoch
             || st.cachedSortTranslucent != st.curSortTranslucent
             || st.cachedFadeDurationMs != st.curFadeDurationMs
@@ -1033,10 +1053,14 @@ public final class RenderpearlTerrainAccel {
         if (!isFogCacheMatch(st)) {
             return false;
         }
-        if ((st.curUseFrustum || st.curUseSwOcc) && !matrixEquals(st.scratchMvp, st.cachedMvp)) {
+        if (!isMvpCacheMatch(st)) {
             return false;
         }
         if (!st.isCameraValid(st.curCamX, st.curCamY, st.curCamZ)) {
+            return false;
+        }
+        if (st.cachedVisEpoch != visEpoch
+            && !isVisibleSectionsUnchanged(st, levelRenderer.visibleSections(), visEpoch)) {
             return false;
         }
         long de = dirtyMutationEpoch;
@@ -1061,6 +1085,103 @@ public final class RenderpearlTerrainAccel {
             }
         }
         st.cachedDirtyEpoch = dirtyEpoch;
+        return true;
+    }
+
+    private static boolean isEyeAtOrigin(Matrix4fc m) {
+        return m.m30() == 0.0f && m.m31() == 0.0f && m.m33() == 0.0f && m.m32() != 0.0f;
+    }
+
+    private static void scaleMvpXy(Matrix4fc src, float s, Matrix4f dst) {
+        dst.set(
+            src.m00() * s, src.m01() * s, src.m02(), src.m03(),
+            src.m10() * s, src.m11() * s, src.m12(), src.m13(),
+            src.m20() * s, src.m21() * s, src.m22(), src.m23(),
+            src.m30() * s, src.m31() * s, src.m32(), src.m33()
+        );
+    }
+
+    /**
+     * Checks whether the current frame's frustum is equal to the cached frustum, or (during pure
+     * rotation around the same pinhole origin) strictly contained inside the cached padded frustum
+     * so the cached draw list and {@code sw_occ} result stay 100% pixel-exact with only a UBO update.
+     */
+    private static boolean isMvpCacheMatch(DrawState st) {
+        if (!st.curUseFrustum && !st.curUseSwOcc) {
+            return true;
+        }
+        if (matrixEquals(st.scratchMvp, st.cachedLastSeenMvp)) {
+            if (st.cachedFrustumPadded && ++st.staticPaddedFrames >= STATIC_UNPAD_FRAMES) {
+                return false;
+            }
+            return true;
+        }
+        st.staticPaddedFrames = 0;
+        if (DISABLE_FRUSTUM_PAD || !st.cachedFrustumPadded || st.cachedNearFarCulled
+            || !st.cachedEyeAtOrigin || !st.curEyeAtOrigin || !st.curZZeroToOne
+            || st.curCamX != st.cachedCamX || st.curCamY != st.cachedCamY || st.curCamZ != st.cachedCamZ) {
+            return false;
+        }
+        return isFrustumInsidePadded(st.cachedPadMvp, st.scratchMvp, st.scratchInvMvp, st.scratchRelMvp,
+            st.cachedOccCulled > 0);
+    }
+
+    /**
+     * Returns {@code true} iff all 4 near-plane corner rays of reverse-Z {@code curMvp} lie
+     * strictly inside {@code padMvp}'s {@code [-1, 1]^2} clip pyramid (and, when {@code checkOccNear}
+     * is set, {@code curMvp}'s near plane does not clip past {@link TerrainSwOccluder#MAX_CLIPPED_Z}).
+     */
+    static boolean isFrustumInsidePadded(
+        Matrix4fc padMvp, Matrix4fc curMvp, Matrix4f scratchInv, Matrix4f scratchRel, boolean checkOccNear
+    ) {
+        float det = curMvp.determinant();
+        if (!Float.isFinite(det) || Math.abs(det) < 1.0e-18f) {
+            return false;
+        }
+        curMvp.invert(scratchInv);
+        padMvp.mul(scratchInv, scratchRel);
+        for (int c = 0; c < 4; c++) {
+            float sx = (c & 1) == 0 ? -1.0f : 1.0f;
+            float sy = (c & 2) == 0 ? -1.0f : 1.0f;
+            float qw = scratchInv.m03() * sx + scratchInv.m13() * sy + scratchInv.m23() + scratchInv.m33();
+            if (!(qw > 0.0f)) {
+                return false;
+            }
+            float cw = scratchRel.m03() * sx + scratchRel.m13() * sy + scratchRel.m23() + scratchRel.m33();
+            if (!(cw > 0.0f)) {
+                return false;
+            }
+            float lim = cw * 0.999f;
+            float cx = scratchRel.m00() * sx + scratchRel.m10() * sy + scratchRel.m20() + scratchRel.m30();
+            float cy = scratchRel.m01() * sx + scratchRel.m11() * sy + scratchRel.m21() + scratchRel.m31();
+            if (Math.abs(cx) > lim || Math.abs(cy) > lim) {
+                return false;
+            }
+            if (checkOccNear) {
+                float cz = scratchRel.m02() * sx + scratchRel.m12() * sy + scratchRel.m22() + scratchRel.m32();
+                if (cz < cw * TerrainSwOccluder.MAX_CLIPPED_Z) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isVisibleSectionsUnchanged(
+        DrawState st, ObjectArrayList<SectionRenderDispatcher.RenderSection> visList, long visEpoch
+    ) {
+        int n = visList.size();
+        if (n != st.cachedVisSize) {
+            return false;
+        }
+        Object[] cur = visList.elements();
+        Object[] prev = st.cachedVisSecs;
+        for (int i = 0; i < n; i++) {
+            if (cur[i] != prev[i]) {
+                return false;
+            }
+        }
+        st.cachedVisEpoch = visEpoch;
         return true;
     }
 
@@ -1221,11 +1342,18 @@ public final class RenderpearlTerrainAccel {
         long t0 = STATS_ENABLED ? System.nanoTime() : 0L;
         st.beginRebuild();
         SectionCullHook hook = sectionCullHook;
+        if (st.curPadFrustum) {
+            scaleMvpXy(st.scratchMvp, FRUSTUM_PAD_SCALE, st.scratchCullMvp);
+        } else if (st.curUseFrustum || st.curUseSwOcc || hook != null) {
+            st.scratchCullMvp.set(st.scratchMvp);
+        }
         if (st.curUseFrustum || hook != null) {
-            extractFrustumPlanes(st.scratchMvp, st.curZZeroToOne, st.frustumPlanes);
+            extractFrustumPlanes(st.scratchCullMvp, st.curZZeroToOne, st.frustumPlanes);
         }
         if (st.curDispatcher != null) {
             collectAndEmitLocked(st, levelRenderer, hook);
+        } else {
+            st.snapshotVisibleSections(null, 0);
         }
         long tCpu = STATS_ENABLED ? System.nanoTime() : 0L;
         ChunkSectionsToRender.DrawIndirect result = uploadAndBuildResult(st);
@@ -1280,6 +1408,7 @@ public final class RenderpearlTerrainAccel {
         Object[] visElems = visList.elements();
         st.curVisited = visSize;
         st.ensureCandidateCapacity(visSize);
+        st.snapshotVisibleSections(visElems, visSize);
         boolean useSwOcc = st.curUseSwOcc;
         for (int i = 0; i < visSize; i++) {
             SectionRenderDispatcher.RenderSection sec =
@@ -1328,18 +1457,35 @@ public final class RenderpearlTerrainAccel {
         float bMaxX = relX + meta.maxX;
         float bMaxY = relY + meta.maxY;
         float bMaxZ = relZ + meta.maxZ;
-        if (st.curUseFrustum) {
-            float out = frustumOutsideDistance(st.frustumPlanes, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ);
-            if (out > 0.0f) {
-                st.curFrustumCulled++;
-                st.curMinCullSlack = Math.min(st.curMinCullSlack, out);
-                return;
-            }
+        if (st.curUseFrustum && isFrustumCulled(st, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ)) {
+            return;
         }
         if (st.curUseFogCull && isFogCulled(st, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ, oy + meta.maxY)) {
             return;
         }
         recordCandidate(st, sec, meta, ox, oy, oz, relX, relY, relZ);
+    }
+
+    private static boolean isFrustumCulled(
+        DrawState st, float minX, float minY, float minZ, float maxX, float maxY, float maxZ
+    ) {
+        float[] p = st.frustumPlanes;
+        for (int off = 0; off < 24; off += 4) {
+            float a = p[off], b = p[off + 1], c = p[off + 2];
+            float px = a >= 0.0f ? maxX : minX;
+            float py = b >= 0.0f ? maxY : minY;
+            float pz = c >= 0.0f ? maxZ : minZ;
+            float dist = a * px + b * py + c * pz + p[off + 3];
+            if (dist < 0.0f) {
+                st.curFrustumCulled++;
+                st.curMinCullSlack = Math.min(st.curMinCullSlack, -dist);
+                if (off >= 16) {
+                    st.curNearFarCulled = true;
+                }
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isFogCulled(
@@ -1456,7 +1602,7 @@ public final class RenderpearlTerrainAccel {
 
     private static void runSwOcclusion(DrawState st) {
         TerrainSwOccluder occ = st.swOcc;
-        if (!occ.begin(st.scratchMvp, st.curCamX, st.curCamY, st.curCamZ)) {
+        if (!occ.begin(st.scratchCullMvp, st.curCamX, st.curCamY, st.curCamZ)) {
             return;
         }
         feedSwOccluders(st, occ);
@@ -1919,7 +2065,14 @@ public final class RenderpearlTerrainAccel {
         st.cachedCullHook = hook;
         if (st.curUseFrustum || st.curUseSwOcc) {
             st.cachedMvp.set(st.scratchMvp);
+            st.cachedLastSeenMvp.set(st.scratchMvp);
+            st.cachedPadMvp.set(st.scratchCullMvp);
         }
+        st.cachedFrustumPadded = st.curPadFrustum;
+        st.cachedEyeAtOrigin = st.curEyeAtOrigin;
+        st.cachedNearFarCulled = st.curNearFarCulled;
+        st.cachedOccCulled = st.curOccCulled;
+        st.staticPaddedFrames = 0;
         st.cachedCamX = st.curCamX;
         st.cachedCamY = st.curCamY;
         st.cachedCamZ = st.curCamZ;
@@ -3637,6 +3790,9 @@ public final class RenderpearlTerrainAccel {
 
         final Matrix4f scratchProj = new Matrix4f();
         final Matrix4f scratchMvp = new Matrix4f();
+        final Matrix4f scratchCullMvp = new Matrix4f();
+        final Matrix4f scratchInvMvp = new Matrix4f();
+        final Matrix4f scratchRelMvp = new Matrix4f();
         final float[] frustumPlanes = new float[24];
         final TerrainSwOccluder swOcc = new TerrainSwOccluder();
         int[] emptyOccXyz = new int[64 * 3];
@@ -3659,7 +3815,7 @@ public final class RenderpearlTerrainAccel {
         double curMinCullSlack;
         long curVisEpoch, curMeshEpoch, curDirtyEpoch;
         boolean curAnyFading, curAnyUncompiled, curHasKeepMask, curUsedBelowExtend, curHadFadingOccluder;
-        boolean curOpaqueUnsorted;
+        boolean curOpaqueUnsorted, curEyeAtOrigin, curPadFrustum, curNearFarCulled;
         long curPrevOpaqueKey;
         int curCandCount, curTransCount, curMaxIndices, curTotalGroups;
         int curVisited, curNonEmpty, curFrustumCulled, curFogCulled, curOccCulled, curOccBoxes;
@@ -3736,6 +3892,15 @@ public final class RenderpearlTerrainAccel {
         float cachedBucketEps;
         SectionCullHook cachedCullHook;
         final Matrix4f cachedMvp = new Matrix4f();
+        final Matrix4f cachedLastSeenMvp = new Matrix4f();
+        final Matrix4f cachedPadMvp = new Matrix4f();
+        boolean cachedFrustumPadded;
+        boolean cachedEyeAtOrigin;
+        boolean cachedNearFarCulled;
+        int cachedOccCulled;
+        int staticPaddedFrames;
+        Object[] cachedVisSecs = new Object[1024];
+        int cachedVisSize;
         final Matrix4f cachedModelView = new Matrix4f();
         int cachedTexW = -1;
         int cachedTexH = -1;
@@ -3777,6 +3942,7 @@ public final class RenderpearlTerrainAccel {
             extendedBelowCount = 0;
             animCount = 0;
             curOpaqueUnsorted = false;
+            curNearFarCulled = false;
             curValidMin[0] = Double.NEGATIVE_INFINITY;
             curValidMin[1] = Double.NEGATIVE_INFINITY;
             curValidMin[2] = Double.NEGATIVE_INFINITY;
@@ -3833,6 +3999,18 @@ public final class RenderpearlTerrainAccel {
             emptyOccXyz[p + 1] = oy;
             emptyOccXyz[p + 2] = oz;
             emptyOccCount++;
+        }
+
+        void snapshotVisibleSections(Object[] elems, int n) {
+            if (n > cachedVisSecs.length) {
+                cachedVisSecs = new Object[Math.max(n, cachedVisSecs.length << 1)];
+            } else if (cachedVisSize > n) {
+                Arrays.fill(cachedVisSecs, n, cachedVisSize, null);
+            }
+            if (n > 0) {
+                System.arraycopy(elems, 0, cachedVisSecs, 0, n);
+            }
+            cachedVisSize = n;
         }
 
         void ensureCandidateCapacity(int n) {
@@ -4157,6 +4335,13 @@ public final class RenderpearlTerrainAccel {
             cachedUsedBelowExtend = false;
             extendedBelowCount = 0;
             cachedHadFadingOccluder = false;
+            cachedFrustumPadded = false;
+            cachedOccCulled = 0;
+            staticPaddedFrames = 0;
+            if (cachedVisSize > 0) {
+                Arrays.fill(cachedVisSecs, 0, cachedVisSize, null);
+                cachedVisSize = 0;
+            }
             cachedDrawMap = null;
             cachedSectionInfoSlice = null;
             cachedResult = null;
