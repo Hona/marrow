@@ -447,8 +447,8 @@ priv fn mrhi_append_particles(batches: [marrow.ParticleDrawBatch], mut vfx: marr
                 iv.push(bv); iv.push(bv + 2u32); iv.push(bv + 3u32)
                 pi += 1u64
             }
-            // ParticleDrawBatch.blend: 0 = alpha, 1 = additive (also accepts legacy 2).
-            let mat: u32 = if batches[bi].blend >= 1u8 { marrow.GPU_MAT_VFX_ADDITIVE } else { marrow.GPU_MAT_VFX_ALPHA }
+            // ParticleDrawBatch.blend: 0 = alpha, 1 = additive, 2 = cutout.
+            let mat: u32 = if batches[bi].blend == 1u8 { marrow.GPU_MAT_VFX_ADDITIVE } else { marrow.GPU_MAT_VFX_ALPHA }
             let _ok: bool = marrow.SimGpuVfxState.push_vfx(mut vfx, mat, 0u32, vv.view_of(), iv.view_of())
         }
         bi += 1u64
@@ -809,23 +809,28 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
             || b.sim.vfx.lights_32b.len() > 0u64
             || b.sim.bone_uploads.len() > 0u64
             || b.sim.mesh_draws.len() > 0u64
-        if has_world {
-            let buf: Vec<u8> = Vec.filled<u8>(MRHI_EMIT_BUF_BYTES, 0u8)
-            let n: u64 = build_mrhi_world_stream(
-                b.sim.vfx, b.sim.bone_uploads.view_of(),
-                b.sim.mesh_draws.view_of(), b.mrhi_mesh_indices, b.sim.mesh_textures.view_of(),
-                fbw.to_u32(), fbh.to_u32(), mut buf,
-            )
-            if n >= rhi.MRHI_HEADER_BYTES {
-                let _ok: bool = mrhi_push_client_cmd(b, wire.CMD_MRHI_SUBMIT, buf[0u64..n])
+        if has_world || b.sim.vfx.post_passes.len() > 0u64 {
+            let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut b.mrhi_scratch, Vec.new<u8>())
+            if buf.len() < MRHI_EMIT_BUF_BYTES {
+                buf = Vec.filled<u8>(MRHI_EMIT_BUF_BYTES, 0u8)
             }
-        }
-        if b.sim.vfx.post_passes.len() > 0u64 {
-            let pbuf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
-            let pn: u64 = build_mrhi_post_stream(b.sim.vfx.post_passes.view_of(), fbw.to_u32(), fbh.to_u32(), mut pbuf)
-            if pn >= rhi.MRHI_HEADER_BYTES {
-                let _ok: bool = mrhi_push_client_cmd_fl(b, wire.CMD_MRHI_SUBMIT, rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR, pbuf[0u64..pn])
+            if has_world {
+                let n: u64 = build_mrhi_world_stream(
+                    b.sim.vfx, b.sim.bone_uploads.view_of(),
+                    b.sim.mesh_draws.view_of(), b.mrhi_mesh_indices, b.sim.mesh_textures.view_of(),
+                    fbw.to_u32(), fbh.to_u32(), mut buf,
+                )
+                if n >= rhi.MRHI_HEADER_BYTES {
+                    let _ok: bool = mrhi_push_client_cmd(b, wire.CMD_MRHI_SUBMIT, buf[0u64..n])
+                }
             }
+            if b.sim.vfx.post_passes.len() > 0u64 {
+                let pn: u64 = build_mrhi_post_stream(b.sim.vfx.post_passes.view_of(), fbw.to_u32(), fbh.to_u32(), mut buf)
+                if pn >= rhi.MRHI_HEADER_BYTES {
+                    let _ok: bool = mrhi_push_client_cmd_fl(b, wire.CMD_MRHI_SUBMIT, rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR, buf[0u64..pn])
+                }
+            }
+            b.mrhi_scratch = move buf
         }
     }
     let saved_imp: marrow.SimCameraImpulse = b.sim.vfx.impulse
@@ -913,7 +918,10 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
         let vw: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { fbw.to_f32() }
         let vh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { fbh.to_f32() }
         let gs: f32 = if ctx.gui_scale > 0.0f32 && std.f32.is_finite(ctx.gui_scale) { ctx.gui_scale } else { 1.0f32 }
-        let buf: Vec<u8> = Vec.filled<u8>(MRHI_EMIT_BUF_BYTES, 0u8)
+        let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut b.mrhi_scratch, Vec.new<u8>())
+        if buf.len() < MRHI_EMIT_BUF_BYTES {
+            buf = Vec.filled<u8>(MRHI_EMIT_BUF_BYTES, 0u8)
+        }
         let start: u32 = 0u32
         while start < count {
             let rem: u32 = count - start
@@ -928,6 +936,7 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
             }
             start += take
         }
+        b.mrhi_scratch = move buf
     }
     std.hot.box_put<HostBridge>(bh, move b)
     std.hot.box_put<ui.UiContext>(uh, move ctx)

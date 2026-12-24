@@ -1152,7 +1152,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public static void onGuiExtract(Gui gui, boolean renderLevel, boolean renderGui) {
         Mc264Adapter ad = active;
         boolean hudHidden = gui != null && gui.hud != null && gui.hud.isHidden();
-        if (ad != null && (renderLevel || renderGui) && (!hudHidden || ad.marrowScreenOpen)) {
+        if (ad != null && ((renderLevel && !hudHidden) || (renderGui && ad.marrowScreenOpen))) {
             Minecraft mc = ad.client;
             ad.syncViewport(mc);
             ad.runtime.flushInputToHostFrame();

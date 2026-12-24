@@ -465,6 +465,8 @@ pub struct HostBridge {
     pub mrhi_ui_kit_sent: bool
     /// `true` once an initial UI bitmap font atlas has been queued for `MRHI` upload.
     pub mrhi_ui_font_sent: bool
+    /// Reusable 60 KiB scratch buffer for `MRHI` v1 frame/UI stream encoding (lazily allocated once).
+    pub mrhi_scratch: Vec<u8>
     /// `true` when `RuntimeCore`'s canonical `VesselTerrainPipeline` is active for `Gpu.terrain_host_pass` requests.
     pub terrain_host_pass_active: bool
     /// Bitmask of `pass_id` (`0..=4`) values requested via `Gpu.terrain_host_pass` (bit `i` = pass `i`).
@@ -852,6 +854,7 @@ pub fn HostBridge.new() -> HostBridge {
         mrhi_uploads: Vec.new<MrhiPendingUpload>(),
         mrhi_ui_kit_sent: false,
         mrhi_ui_font_sent: false,
+        mrhi_scratch: Vec.new<u8>(),
         terrain_host_pass_active: false,
         pending_terrain_host_pass_mask: 0u8,
         last_terrain_host_pass: 0xFFu8,
