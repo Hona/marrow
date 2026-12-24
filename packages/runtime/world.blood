@@ -3862,6 +3862,27 @@ priv fn rtw_scoped_cfg_key(mod_id: str, key: str) -> str {
     "${mod_id}.${key}"
 }
 
+priv fn rtw_save_cfg_set(mut b: HostBridge, mod_id: str, key: str, val: str) {
+    if mod_id.len() == 0u64 {
+        b.config.insert(key.clone(), val.clone())
+        return
+    }
+    // Never let a scoped mod named "marrow" overwrite host/internal `marrow.*` keys
+    // or collide with `<game_dir>/config/marrow.bcfg`.
+    if mod_id == "marrow" {
+        return
+    }
+    let scoped: str = rtw_scoped_cfg_key(mod_id, key)
+    if is_valid_mod_cfg_id(mod_id) {
+        let prefix_len: u64 = mod_id.len() + 1u64
+        if scoped.len() > prefix_len {
+            let subkey: str = scoped[prefix_len..scoped.len()].clone()
+            let _recorded: bool = mod_cfg_record_set(mut b.mod_cfg, mod_id, subkey, val)
+        }
+    }
+    b.config.insert(move scoped, val.clone())
+}
+
 /// Live capability-split implementation of `marrow.Save` (`SVC_SAVE`, 5 methods).
 ///
 /// Writes and reads opaque per-mod blobs directly against `WorldSaveBlobs` and
@@ -3905,12 +3926,12 @@ pub layer RuntimeSave(h: u64): marrow.Save {
     fn cfg_set(key: str, val: str) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let scoped: str = if rtw_is_unscoped_cfg_mod_id(b.active_mod_id, b.active_mod_slot) {
-            key.clone()
+        let owner_id: str = if rtw_is_unscoped_cfg_mod_id(b.active_mod_id, b.active_mod_slot) {
+            ""
         } else {
-            rtw_scoped_cfg_key(b.active_mod_id, key)
+            b.active_mod_id.clone()
         }
-        b.config.insert(move scoped, val.clone())
+        rtw_save_cfg_set(mut b, owner_id, key, val)
     }
 }
 

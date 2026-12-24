@@ -2358,6 +2358,9 @@ pub fn scan_and_load_mods_dir(
     }
     let mods_dir: str = path_join(game_dir, BMOD_MODS_LEAF)
     let names: Vec<str> = list_bmod_files_sorted(mods_dir)
+    if names.len() > 0u64 {
+        let _loaded_cfg: u32 = rt_load_all_mod_configs(game_dir)
+    }
     let host_ext: str = loader_host_bmod_ext()
     let host_ext_b: [u8] = host_ext
     let loaded: u32 = 0u32
@@ -3062,16 +3065,16 @@ priv fn svc_dispatch_save_cfg_set(bh: u64, mod_slot: u32, key: str, val: str) {
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
     let (owner_kind, owner_idx): (u8, u64) = svc_resolve_cfg_owner(b, mod_slot)
-    let scoped: str = if owner_kind == SVC_CFG_OWNER_SLOT_ID {
-        rtw_scoped_cfg_key(b.mod_ids[owner_idx], key)
+    let owner_id: str = if owner_kind == SVC_CFG_OWNER_SLOT_ID {
+        b.mod_ids[owner_idx].clone()
     } else if owner_kind == SVC_CFG_OWNER_META_ID {
-        rtw_scoped_cfg_key(b.mods[owner_idx].id, key)
+        b.mods[owner_idx].id.clone()
     } else if owner_kind == SVC_CFG_OWNER_ACTIVE_ID {
-        rtw_scoped_cfg_key(b.active_mod_id, key)
+        b.active_mod_id.clone()
     } else {
-        key.clone()
+        ""
     }
-    b.config.insert(move scoped, val.clone())
+    rtw_save_cfg_set(mut b, owner_id, key, val)
 }
 
 priv fn svc_take_str(mut r: prim.ByteReader) -> Option<str> {

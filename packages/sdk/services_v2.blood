@@ -1120,14 +1120,26 @@ pub shareable service Save {
     ///
     /// Keys are automatically prefixed with `<mod_id>.` unless `key` already starts
     /// with `<mod_id>.` (so existing prefixed keys keep working and one mod cannot
-    /// read another mod's entries or host keys). Use `Core.cfg_get_str` for unscoped
-    /// host-injected keys such as `hud.hidden` or `world_dir`.
+    /// read another mod's entries or host keys). Persisted entries are loaded from
+    /// `<game_dir>/config/<mod_id>.bcfg` before `on_init` (and before mounting a
+    /// `.clot` or `.bmod` after startup); explicit launch-time host overrides set via
+    /// `rt_set_config` take precedence without overwriting the file on disk. Use
+    /// `Core.cfg_get_str` for unscoped host-injected keys such as `hud.hidden` or
+    /// `world_dir`.
     fn cfg_get(key: str, fallback: str) -> str
-    /// Stores a string config entry `val` under `key`.
+    /// Stores a string config entry `val` under `key` and persists it for the active mod.
     ///
     /// Keys are automatically prefixed with `<mod_id>.` unless `key` already starts
     /// with `<mod_id>.`, preventing a mod from overwriting another mod's entries or
-    /// host keys such as `hud.hidden` or `world_dir`.
+    /// host keys such as `hud.hidden`, `world_dir`, or `marrow.*`. For a valid
+    /// lowercase `mod_id` (`[a-z0-9_-]`, 1..=64 bytes, excluding `marrow` and Windows
+    /// reserved device names), dirty entries are written atomically to
+    /// `<game_dir>/config/<mod_id>.bcfg` (debounced by about 2 seconds on ticks and
+    /// frame end, and flushed immediately on `HOOK_WORLD_SAVE`, before hot reload, and
+    /// on clean shutdown). Persistence is skipped when `game_dir` is empty, for
+    /// unscoped callers, or when an entry falls outside `.bcfg` limits (valid `.bcfg`
+    /// identifier key up to 1024 bytes, UTF-8 value up to 64 KiB without NUL or
+    /// control bytes other than `\t`, `\n`, and `\r`, and up to 1024 entries per mod).
     fn cfg_set(key: str, val: str)
 }
 

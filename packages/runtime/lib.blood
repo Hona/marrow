@@ -1236,6 +1236,7 @@ priv fn try_load_clot_bmod_post_init_with_dyn(
         return
     }
     sync_bridge_for_bmod_init(core)
+    let _loaded_cfg: u32 = rt_load_all_mod_configs(core.game_dir)
     let cache_dir: str = path_join(core.game_dir, BMOD_CACHE_LEAF)
     let loaded_slot: i32 = rt_load_clot_bmod_slot_with_dyn(mut core, slot, cache_dir, core.frame_addr)
     set_active_mod_id("runtime")
@@ -6574,6 +6575,9 @@ priv fn poll_control_inner(
     if core.agent.trace_active && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
         core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_WORLD_RENDER_INSTANCED
     }
+    if core.agent.pending_reloads.len() > 0u64 {
+        let _cfg_flushed: u32 = rt_flush_mod_configs(core.game_dir)
+    }
     let _cmds_ok: bool = drain_agent_actions(mut core)
     let key_suppressed: bool = marrow_screen_consuming_keys(core, 0u32)
     let key_out: u32 = rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, key_suppressed, false)
@@ -6721,6 +6725,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     sync_bridge_for_bmod_init(core)
 
     if core.game_dir.len() > 0u64 {
+        let _loaded_cfg: u32 = rt_load_all_mod_configs(core.game_dir)
         let cache_dir: str = path_join(core.game_dir, BMOD_CACHE_LEAF)
         let ems: u32 = 0u32
         while ems < MAX_MMAP_SLOTS {
@@ -7005,6 +7010,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b.screen_open = false
     b.active_screen_id = 0u32
     b.mods = default_mod_metas()
+    let _cfg_flushed: u32 = flush_mod_configs(core.game_dir, mut b)
+    mod_cfg_reset_session(mut b)
     if b.config.lookup(CFG_SHADER_BLOCK_STATES_REGION).is_some() {
         b.config.insert(CFG_SHADER_BLOCK_STATES_REGION.clone(), "")
     }
@@ -7184,6 +7191,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         let screen_consumed_before: bool = marrow_screen_consuming_keys(core, 0u32)
         let panel_open_before: bool = rt_has_open_marrow_panel(core)
         let active_screen_before: u32 = rt_bridge_active_screen_id()
+        if core.agent.pending_reloads.len() > 0u64 {
+            let _cfg_flushed: u32 = rt_flush_mod_configs(core.game_dir)
+        }
         let _cmds_ok: bool = drain_agent_actions(mut core)
         let (had_agent_key_down, had_agent_escape): (bool, bool) = rt_gl_aux_take_agent_key_pending()
         write_fog_override(mut core, frame_addr)
@@ -7673,9 +7683,20 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         let _autosaved: u32 = rt_maybe_autosave_world_blobs(mut core, std.sys.Clock.now())
     }
 
+    if core.game_dir.len() > 0u64 {
+        if hook_bit == wire.HOOK_WORLD_SAVE || hook_bit == wire.HOOK_SHUTDOWN {
+            let _cfg_flushed: u32 = rt_flush_mod_configs(core.game_dir)
+        } else if hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CLIENT_TICK {
+            let _cfg_autosaved: u32 = rt_maybe_flush_mod_configs(core.game_dir, std.sys.Clock.now())
+        }
+    }
+
     if hook_bit == wire.HOOK_FRAME_END {
         if bh != 0u64 {
             let b_k: HostBridge = std.hot.box_take<HostBridge>(bh)
+            if b_k.mod_cfg.any_dirty && core.game_dir.len() > 0u64 {
+                let _cfg_autosaved: u32 = maybe_flush_mod_configs(core.game_dir, mut b_k, std.sys.Clock.now())
+            }
             let _iw_ok: bool = rt_flush_pending_input_write(mut b_k)
             rt_advance_bridge_key_edges(mut b_k)
             std.hot.box_put<HostBridge>(bh, move b_k)
@@ -7748,6 +7769,7 @@ pub fn rt_poll_control(frame_addr: u64) -> i32 needs { sys.SysC, RtC, std.sys.Cl
 pub fn rt_reload_mod(slot: u64, dll_ptr: u64, dll_len: u64, shadow_ptr: u64, shadow_len: u64) -> i32 needs {
     sys.SysC,
     RtC,
+    std.sys.Fs,
 } {
     if RtC.mrt_try_enter() == 0i32 {
         return RT_ERR_REENTRANT
@@ -7774,6 +7796,7 @@ pub fn rt_reload_mod(slot: u64, dll_ptr: u64, dll_len: u64, shadow_ptr: u64, sha
     if sd_vec.len() > 0u64 {
         core.loader.shadow_dir = bytes_to_str(sd_vec.view_of())
     }
+    let _cfg_flushed: u32 = rt_flush_mod_configs(core.game_dir)
     match reload_slot(mut core, slot.to_u32(), bytes_to_str(dll_vec.view_of())) {
         .Ok { .. } => 0i32,
         .Err { error } => error.code,
@@ -8632,6 +8655,7 @@ priv fn apply_config_inner(
         || key == "pack"
     let bh: u64 = bridge_handle()
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let _ov: bool = b.mod_cfg.host_overrides.insert(key.clone())
     b.config.insert(key, val)
     if is_bs_cfg_key {
         write_terrain_draw_pass_mask(mut core, if core.initialized { core.frame_addr } else { 0u64 }, 0u32)
@@ -8828,6 +8852,7 @@ pub fn c_reload_mod(
     provide {
         sys.SysC,
         RtC,
+        std.sys.SystemFs,
     } {
         rt_reload_mod(slot, dll_ptr, dll_len, shadow_ptr, shadow_len)
     }

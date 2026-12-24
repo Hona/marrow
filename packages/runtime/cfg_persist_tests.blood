@@ -1,0 +1,430 @@
+namespace runtime
+
+// Unit and lifecycle tests for per-mod `Save.cfg_set` / `Save.cfg_get` persistence
+// to `<game_dir>/config/<mod_id>.bcfg` (MarrowMC/marrow#154).
+
+priv fn cpt_repeat_ascii(ch: u8, n: u64) -> str {
+    let raw: Vec<u8> = Vec.filled<u8>(n, ch)
+    bytes_to_str(raw.view_of())
+}
+
+priv fn cpt_dotted_key(segments: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(segments * 2u64)
+    let i: u64 = 0u64
+    while i < segments {
+        if i > 0u64 {
+            b.push_byte('.')
+        }
+        b.push_byte('a')
+        i += 1u64
+    }
+    bytes_to_str(b.view_of())
+}
+
+priv fn cpt_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cpt_set_active(bh: u64, mod_id: str, slot: u32) {
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    b.active_mod_id = mod_id.clone()
+    b.active_mod_slot = slot
+    std.hot.box_put<HostBridge>(bh, move b)
+}
+
+test "mod_cfg_id_key_val_validation_and_path_traversal" {
+    // Valid mod IDs.
+    assert is_valid_mod_cfg_id("a")
+    assert is_valid_mod_cfg_id("alpha")
+    assert is_valid_mod_cfg_id("optic")
+    assert is_valid_mod_cfg_id("my-mod_2")
+    assert is_valid_mod_cfg_id("runtime")
+    assert is_valid_mod_cfg_id(cpt_repeat_ascii('z', 64u64))
+
+    // Invalid, reserved, and path-traversal mod IDs.
+    let nul_id: str = bytes_to_str(['a', 0u8, 'b'])
+    let bad_ids: [str; 19] = [
+        "",
+        "marrow",
+        ".",
+        "..",
+        "../evil",
+        "..\\evil",
+        "a/b",
+        "a\\b",
+        "/etc/passwd",
+        "Alpha",
+        "a.b",
+        "a b",
+        "a:b",
+        "con",
+        "nul",
+        "prn",
+        "aux",
+        "com1",
+        "lpt9",
+    ]
+    let i: u64 = 0u64
+    while i < bad_ids.len() {
+        assert !is_valid_mod_cfg_id(bad_ids[i])
+        assert mod_bcfg_path("/game", bad_ids[i]) is .None
+        i += 1u64
+    }
+    assert !is_valid_mod_cfg_id(nul_id)
+    assert mod_bcfg_path("/game", nul_id) is .None
+    assert !is_valid_mod_cfg_id(cpt_repeat_ascii('z', 65u64))
+    assert mod_bcfg_path("", "optic") is .None
+    assert mod_bcfg_path("/game", "optic") == .Some(path_join(path_join("/game", "config"), "optic.bcfg"))
+
+    // Key validation and limits.
+    assert is_valid_mod_cfg_key("color")
+    assert is_valid_mod_cfg_key("ui.scale")
+    assert is_valid_mod_cfg_key("_early_cmd_color")
+    assert is_valid_mod_cfg_key("a/b")
+    assert is_valid_mod_cfg_key(cpt_repeat_ascii('k', MOD_CFG_MAX_KEY_BYTES))
+    assert !is_valid_mod_cfg_key(cpt_repeat_ascii('k', MOD_CFG_MAX_KEY_BYTES + 1u64))
+    assert is_valid_mod_cfg_key(cpt_dotted_key(MOD_CFG_MAX_KEY_DEPTH))
+    assert !is_valid_mod_cfg_key(cpt_dotted_key(MOD_CFG_MAX_KEY_DEPTH + 1u64))
+    let bad_keys: [str; 15] = [
+        "",
+        ".a",
+        "a.",
+        "a..b",
+        "a b",
+        "a=b",
+        "a:b",
+        "a#b",
+        "a;b",
+        "a//b",
+        "a\"b",
+        "a\\b",
+        "a[b]",
+        "a\nb",
+        "a\tb",
+    ]
+    let ki: u64 = 0u64
+    while ki < bad_keys.len() {
+        assert !is_valid_mod_cfg_key(bad_keys[ki])
+        ki += 1u64
+    }
+    assert !is_valid_mod_cfg_key(bytes_to_str(['k', 0u8]))
+    assert !is_valid_mod_cfg_key(bytes_to_str(['k', 0x7Fu8]))
+
+    // Value validation and limits.
+    assert is_valid_mod_cfg_val("")
+    assert is_valid_mod_cfg_val("   ")
+    assert is_valid_mod_cfg_val("a\tb\nc\r\nd")
+    assert is_valid_mod_cfg_val("cafe \u{2603} \u{65E5}\u{672C}\u{8A9E}")
+    assert is_valid_mod_cfg_val(cpt_repeat_ascii('v', MOD_CFG_MAX_VAL_BYTES))
+    assert !is_valid_mod_cfg_val(cpt_repeat_ascii('v', MOD_CFG_MAX_VAL_BYTES + 1u64))
+    assert !is_valid_mod_cfg_val(bytes_to_str(['a', 0u8, 'b']))
+    assert !is_valid_mod_cfg_val(bytes_to_str(['a', 1u8, 'b']))
+    assert !is_valid_mod_cfg_val(bytes_to_str(['a', 0x7Fu8, 'b']))
+
+    // Traversal and reserved "marrow" mod IDs never write files or clobber host `marrow.*` keys.
+    provide { sys.SysC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("rt-cfg-trav")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        let cfg_dir: str = path_join(dir, "config")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        let marrow_cfg: str = bcfg_path(dir)
+        let sentinel: str = "exposure=1.5\n"
+        std.sys.Fs.write_atomic(marrow_cfg, sentinel)?
+
+        let b0: HostBridge = HostBridge.new()
+        b0.config.insert("marrow.perf.enabled", "true")
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b0)
+        defer {
+            let _dropped: bool = std.hot.try_box_drop<HostBridge>(bh)
+        }
+
+        let probe_ids: [str; 6] = ["", "marrow", "../evil", "..\\evil", "a/b", "con"]
+        let pi: u64 = 0u64
+        while pi < probe_ids.len() {
+            cpt_set_active(bh, probe_ids[pi], 5u32)
+            provide { RuntimeSave(bh) } {
+                marrow.Save.cfg_set("perf.enabled", "false")
+                marrow.Save.cfg_set("pwn", "1")
+            }
+            pi += 1u64
+        }
+        cpt_set_active(bh, nul_id, 5u32)
+        provide { RuntimeSave(bh) } {
+            marrow.Save.cfg_set("pwn", "1")
+        }
+
+        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert !b1.mod_cfg.any_dirty
+        assert b1.mod_cfg.buckets.len() == 0u64
+        assert b1.config.lookup("marrow.perf.enabled") == .Some("true")
+        assert flush_mod_configs(dir, mut b1) == 0u32
+        assert load_mod_bcfg(dir, "marrow", mut b1) == 0u32
+        assert load_mod_bcfg(dir, "../evil", mut b1) == 0u32
+        assert load_all_mod_configs(dir, mut b1) == 0u32
+        assert b1.config.lookup("marrow.exposure") is .None
+        std.hot.box_put<HostBridge>(bh, move b1)
+
+        assert std.sys.Fs.read_text(marrow_cfg)? == sentinel
+        assert !cpt_exists(path_join(dir, "evil.bcfg"))
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(cfg_dir)?
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "marrow.bcfg"
+    }
+}
+
+test "mod_cfg_special_chars_and_merge_round_trip" {
+    provide { sys.SysC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("rt-cfg-rt")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        let optic_doc: str = "# optic settings\nzoom.target = 4.0\nzoom.min = 1.5\nfc.speed = 12.0\n"
+        let b0: HostBridge = HostBridge.new()
+        b0.config.insert("marrow.perf.enabled", "true")
+        b0.active_mod_id = "optic"
+        b0.active_mod_slot = 7u32
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b0)
+        defer {
+            let _dropped: bool = std.hot.try_box_drop<HostBridge>(bh)
+        }
+
+        provide { RuntimeSave(bh) } {
+            marrow.Save.cfg_set("empty", "")
+            marrow.Save.cfg_set("spaces_only", "   ")
+            marrow.Save.cfg_set("spaces_pad", "  leading and trailing  ")
+            marrow.Save.cfg_set("spaces_mid", "hello world")
+            marrow.Save.cfg_set("quoted", "\"quoted\"")
+            marrow.Save.cfg_set("mid_quote", "mid\"quote")
+            marrow.Save.cfg_set("empty_quotes", "\"\"")
+            marrow.Save.cfg_set("equals", "a=b=c")
+            marrow.Save.cfg_set("colon", "minecraft:diamond")
+            marrow.Save.cfg_set("hash_lead", "#ff00aa")
+            marrow.Save.cfg_set("hash_mid", "val # not a comment")
+            marrow.Save.cfg_set("semi_slash", "x; y // z")
+            marrow.Save.cfg_set("multiline", "line1\nline2\r\n\tindented\\path\\")
+            marrow.Save.cfg_set("utf8", "caf\u{00E9} \u{2603} \u{65E5}\u{672C}\u{8A9E}")
+            marrow.Save.cfg_set("optic.config", optic_doc)
+            marrow.Save.cfg_set("optic.optic.nested", "deep")
+            marrow.Save.cfg_set("beta.theme", "scoped-to-optic")
+            marrow.Save.cfg_set("marrow.perf.enabled", "false")
+        }
+
+        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert flush_mod_configs(dir, mut b1) == 1u32
+        assert !b1.mod_cfg.any_dirty
+        assert b1.config.lookup("marrow.perf.enabled") == .Some("true")
+        std.hot.box_put<HostBridge>(bh, move b1)
+
+        // Fresh HostBridge loads every value back losslessly.
+        let fresh: HostBridge = HostBridge.new()
+        fresh.config.insert("marrow.perf.enabled", "true")
+        assert load_all_mod_configs(dir, mut fresh) == 18u32
+        // Calling load_all_mod_configs again in the same session is a no-op.
+        assert load_all_mod_configs(dir, mut fresh) == 0u32
+        assert fresh.config.lookup("marrow.perf.enabled") == .Some("true")
+        assert fresh.config.lookup("beta.theme") is .None
+        fresh.active_mod_id = "optic"
+        fresh.active_mod_slot = 7u32
+        let fh: u64 = std.hot.box_new_shared<HostBridge>(move fresh)
+        defer {
+            let _dropped: bool = std.hot.try_box_drop<HostBridge>(fh)
+        }
+
+        provide { RuntimeSave(fh) } {
+            assert marrow.Save.cfg_get("empty", "MISSING") == ""
+            assert marrow.Save.cfg_get("spaces_only", "MISSING") == "   "
+            assert marrow.Save.cfg_get("spaces_pad", "MISSING") == "  leading and trailing  "
+            assert marrow.Save.cfg_get("spaces_mid", "MISSING") == "hello world"
+            assert marrow.Save.cfg_get("quoted", "MISSING") == "\"quoted\""
+            assert marrow.Save.cfg_get("mid_quote", "MISSING") == "mid\"quote"
+            assert marrow.Save.cfg_get("empty_quotes", "MISSING") == "\"\""
+            assert marrow.Save.cfg_get("equals", "MISSING") == "a=b=c"
+            assert marrow.Save.cfg_get("colon", "MISSING") == "minecraft:diamond"
+            assert marrow.Save.cfg_get("hash_lead", "MISSING") == "#ff00aa"
+            assert marrow.Save.cfg_get("hash_mid", "MISSING") == "val # not a comment"
+            assert marrow.Save.cfg_get("semi_slash", "MISSING") == "x; y // z"
+            assert marrow.Save.cfg_get("multiline", "MISSING") == "line1\nline2\r\n\tindented\\path\\"
+            assert marrow.Save.cfg_get("utf8", "MISSING") == "caf\u{00E9} \u{2603} \u{65E5}\u{672C}\u{8A9E}"
+            assert marrow.Save.cfg_get("optic.config", "MISSING") == optic_doc
+            assert marrow.Save.cfg_get("config", "MISSING") == optic_doc
+            assert marrow.Save.cfg_get("optic.optic.nested", "MISSING") == "deep"
+            assert marrow.Save.cfg_get("beta.theme", "MISSING") == "scoped-to-optic"
+            assert marrow.Save.cfg_get("marrow.perf.enabled", "MISSING") == "false"
+        }
+
+        // Flushing an unloaded bucket merges untouched keys already on disk.
+        let partial: HostBridge = HostBridge.new()
+        rtw_save_cfg_set(mut partial, "optic", "added", "yes")
+        rtw_save_cfg_set(mut partial, "optic", "equals", "updated=1")
+        assert flush_mod_configs(dir, mut partial) == 1u32
+
+        let merged: HostBridge = HostBridge.new()
+        assert load_mod_bcfg(dir, "optic", mut merged) == 19u32
+        assert merged.config.lookup("optic.added") == .Some("yes")
+        assert merged.config.lookup("optic.equals") == .Some("updated=1")
+        assert merged.config.lookup("optic.config") == .Some(optic_doc)
+    }
+}
+
+test "mod_cfg_empty_game_dir_noop_debounce_and_limits" {
+    provide { sys.SysC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("rt-cfg-deb")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        let b: HostBridge = HostBridge.new()
+        rtw_save_cfg_set(mut b, "alpha", "color", "red")
+        assert b.mod_cfg.any_dirty
+
+        // Empty game_dir is a strict no-op for load, flush, and debounced flush.
+        assert load_mod_bcfg("", "alpha", mut b) == 0u32
+        assert load_all_mod_configs("", mut b) == 0u32
+        assert flush_mod_configs("", mut b) == 0u32
+        assert maybe_flush_mod_configs("", mut b, 10_000_000_000u64) == 0u32
+        assert b.mod_cfg.dirty_since_ns == 0u64
+        assert b.mod_cfg.any_dirty
+
+        // Debounce waits MOD_CFG_AUTOSAVE_NS from the first observed dirty timestamp.
+        let t0: u64 = 1_000_000_000u64
+        assert maybe_flush_mod_configs(dir, mut b, t0) == 0u32
+        assert b.mod_cfg.dirty_since_ns == t0
+        assert maybe_flush_mod_configs(dir, mut b, t0 + MOD_CFG_AUTOSAVE_NS - 1u64) == 0u32
+        let .Some(alpha_path) = mod_bcfg_path(dir, "alpha") else { assert false; return }
+        assert !cpt_exists(alpha_path)
+
+        assert maybe_flush_mod_configs(dir, mut b, t0 + MOD_CFG_AUTOSAVE_NS) == 1u32
+        assert !b.mod_cfg.any_dirty
+        assert b.mod_cfg.dirty_since_ns == 0u64
+        assert cpt_exists(alpha_path)
+
+        // Writing the identical value does not re-dirty the bucket.
+        rtw_save_cfg_set(mut b, "alpha", "color", "red")
+        assert !b.mod_cfg.any_dirty
+
+        // Oversized keys and values are not persisted.
+        let big_key: str = cpt_repeat_ascii('k', MOD_CFG_MAX_KEY_BYTES + 1u64)
+        let big_val: str = cpt_repeat_ascii('v', MOD_CFG_MAX_VAL_BYTES + 1u64)
+        rtw_save_cfg_set(mut b, "alpha", big_key, "x")
+        rtw_save_cfg_set(mut b, "alpha", "huge", big_val)
+        assert !b.mod_cfg.any_dirty
+        assert flush_mod_configs(dir, mut b) == 0u32
+    }
+}
+
+test "mod_cfg_runtime_lifecycle_shutdown_reinit_and_host_overrides" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("rt-cfg-life")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+
+        // Launch 1: set host keys + mod keys (via RuntimeSave and vtable OP_SAVE_CFG_SET), then shut down.
+        rt_shutdown()
+        assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+        assert test_set_cfg(0u64, "agent_port", "19999") == 0i32
+        assert test_set_cfg(0u64, "marrow.perf.enabled", "true") == 0i32
+        assert test_set_cfg(0u64, "hud.hidden", "1") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+
+        let bh: u64 = bridge_handle()
+        cpt_set_active(bh, "alpha", 6u32)
+        provide { RuntimeSave(bh) } {
+            marrow.Save.cfg_set("color", "red")
+            marrow.Save.cfg_set("size", "large")
+        }
+
+        let slot_b: u32 = BUILTIN_MOD_COUNT + 15u32
+        let bb: HostBridge = std.hot.box_take<HostBridge>(bh)
+        rt_slot_mod_id_set(mut bb, slot_b, "beta")
+        std.hot.box_put<HostBridge>(bh, move bb)
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_SAVE
+        RtC.mrt_slot_caps_set(slot_b, caps, BMOD_SLOT_FLAG_ACTIVE)
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let ctx_b: marrow.VtableCallCtx = lt_mock_vctx(slot_b, caps)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodSaveLayer(ctx_b) } {
+                marrow.Save.cfg_set("mode", "fast")
+            }
+        }
+        RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+
+        // Shutdown flushes alpha.bcfg and beta.bcfg and clears in-memory mod-cfg keys.
+        rt_shutdown()
+
+        let .Some(alpha_path) = mod_bcfg_path(dir, "alpha") else { assert false; return }
+        let .Some(beta_path) = mod_bcfg_path(dir, "beta") else { assert false; return }
+        assert cpt_exists(alpha_path)
+        assert cpt_exists(beta_path)
+        // Host-only rt_set_config keys are never persisted to mod config files.
+        assert !cpt_exists(path_join(path_join(dir, "config"), "hud.bcfg"))
+        assert !cpt_exists(path_join(path_join(dir, "config"), "agent_port.bcfg"))
+        let alpha_txt1: str = std.sys.Fs.read_text(alpha_path)?
+        assert !alpha_txt1.contains("agent_port")
+        assert !alpha_txt1.contains("hud.hidden")
+        assert !alpha_txt1.contains("marrow.perf")
+
+        let b_after_sd: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_after_sd.config.lookup("alpha.color") is .None
+        assert b_after_sd.config.lookup("alpha.size") is .None
+        assert b_after_sd.config.lookup("beta.mode") is .None
+        std.hot.box_put<HostBridge>(bh, move b_after_sd)
+
+        // Launch 2: explicit rt_set_config override beats disk, without overwriting disk on flush.
+        assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+        assert test_set_cfg(0u64, "alpha.color", "cli-override") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+
+        cpt_set_active(bh, "alpha", 6u32)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.cfg_get("color", "none") == "cli-override"
+            assert marrow.Save.cfg_get("size", "none") == "large"
+            marrow.Save.cfg_set("extra", "yes")
+        }
+        cpt_set_active(bh, "beta", 7u32)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.cfg_get("mode", "none") == "fast"
+        }
+
+        // rt_reload_mod flushes dirty mod config before attempting the reload.
+        let dummy_dll: u64 = test_alloc_copy("missing.bmod.dll")
+        defer RtC.mrt_free(dummy_dll)
+        let _rl_rc: i32 = rt_reload_mod(slot_b.to_u64(), dummy_dll, 16u64, 0u64, 0u64)
+        let alpha_txt2: str = std.sys.Fs.read_text(alpha_path)?
+        assert alpha_txt2.contains("extra = yes")
+        assert alpha_txt2.contains("color = red")
+        assert !alpha_txt2.contains("cli-override")
+
+        rt_shutdown()
+
+        // Launch 3: without the CLI override, persisted `color = red` is restored.
+        assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer {
+            rt_shutdown()
+            let b_clean: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let _r1: Option<str> = b_clean.config.remove("alpha.color")
+            let _r2: Option<str> = b_clean.config.remove("hud.hidden")
+            let _r3: Option<str> = b_clean.config.remove("marrow.perf.enabled")
+            let _r4: Option<str> = b_clean.config.remove("agent_port")
+            std.hot.box_put<HostBridge>(bh, move b_clean)
+        }
+        cpt_set_active(bh, "alpha", 6u32)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.cfg_get("color", "none") == "red"
+            assert marrow.Save.cfg_get("size", "none") == "large"
+            assert marrow.Save.cfg_get("extra", "none") == "yes"
+        }
+    }
+}

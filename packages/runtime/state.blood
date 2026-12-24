@@ -383,6 +383,8 @@ pub struct HostBridge {
     pub active_mod_id: str
     /// Runtime key-value string configuration store.
     pub config: Map<str, str>
+    /// Per-mod persistent configuration tracker for `<game_dir>/config/<mod_id>.bcfg`.
+    pub mod_cfg: ModCfgStore
     /// Compact metadata for loaded mods (`0..mod_count`).
     pub mods: Vec<ModMeta>
     /// Queued log entries flushed into `AgentServer` after each hook.
@@ -855,6 +857,7 @@ pub fn HostBridge.new() -> HostBridge {
         out_fc_pitch: 0.0f32,
         active_mod_id: "runtime",
         config: Map.new<str, str>(),
+        mod_cfg: ModCfgStore.new(),
         mods: default_mod_metas(),
         pending_logs: Vec.new<PendingLog>(),
         pending_toggles: Vec.new<(u32, bool)>(),
@@ -6639,6 +6642,475 @@ pub fn save_bcfg(game_dir: str, mut sh: gpu.ShaderHostState) needs { std.sys.Fs 
         std.sys.IoError { .. } => false,
     }
     sh.dirty_config = false
+}
+
+/// Debounce window (2 seconds in nanoseconds) before dirty per-mod `.bcfg` files flush on tick or frame end.
+pub const MOD_CFG_AUTOSAVE_NS: u64 = 2_000_000_000u64
+
+/// Maximum byte length for an unprefixed persisted mod config key.
+pub const MOD_CFG_MAX_KEY_BYTES: u64 = 1024u64
+
+/// Maximum dot-separated segment depth for a persisted mod config key (matches `bcfg`).
+pub const MOD_CFG_MAX_KEY_DEPTH: u64 = 64u64
+
+/// Maximum byte length for a single persisted mod config value (64 KiB).
+pub const MOD_CFG_MAX_VAL_BYTES: u64 = 65_536u64
+
+/// Maximum number of persisted config entries tracked per mod.
+pub const MOD_CFG_MAX_ENTRIES_PER_MOD: u64 = 1024u64
+
+/// Maximum byte length of a single `<game_dir>/config/<mod_id>.bcfg` file (1 MiB).
+pub const MOD_CFG_MAX_FILE_BYTES: u64 = 1_048_576u64
+
+/// Maximum number of distinct per-mod config buckets tracked in one runtime session.
+pub const MOD_CFG_MAX_MODS: u64 = 256u64
+
+/// Persisted configuration bucket for a single validated `mod_id`.
+pub struct ModCfgBucket {
+    /// Validated lowercase mod identifier (`is_valid_mod_cfg_id`).
+    pub mod_id: str
+    /// Unprefixed key-value entries persisted to `<game_dir>/config/<mod_id>.bcfg`.
+    pub entries: Map<str, str>
+    /// `true` when `entries` holds unsaved `Save.cfg_set` mutations.
+    pub dirty: bool
+    /// `true` once `<game_dir>/config/<mod_id>.bcfg` has been loaded in this session.
+    pub loaded: bool
+}
+
+/// Per-mod persistent configuration store backing `Save.cfg_set` and `Save.cfg_get`.
+///
+/// Tracks only keys loaded from or written to `<game_dir>/config/<mod_id>.bcfg` so
+/// ephemeral `rt_set_config` overrides and host-only keys are never persisted to disk.
+pub struct ModCfgStore {
+    /// Per-mod persisted entry buckets.
+    pub buckets: Vec<ModCfgBucket>
+    /// Keys explicitly injected via `rt_set_config` or agent `/config` for the current launch.
+    pub host_overrides: Set<str>
+    /// `true` when at least one bucket has unsaved changes.
+    pub any_dirty: bool
+    /// Monotonic nanosecond timestamp when pending dirty state was first observed (`0` when clean).
+    pub dirty_since_ns: u64
+}
+
+/// Creates an empty `ModCfgStore`.
+pub fn ModCfgStore.new() -> ModCfgStore {
+    ModCfgStore {
+        buckets: Vec.new<ModCfgBucket>(),
+        host_overrides: Set.new<str>(),
+        any_dirty: false,
+        dirty_since_ns: 0u64,
+    }
+}
+
+/// Returns `true` when `mod_id` is safe to map to `<game_dir>/config/<mod_id>.bcfg`.
+///
+/// Requires `1..=64` ASCII bytes in `[a-z0-9_-]`, rejects Windows reserved device names
+/// (via `save.is_valid_mod_save_id`), and rejects `"marrow"` so a mod can never collide
+/// with `config/marrow.bcfg` or host `marrow.*` keys.
+pub fn is_valid_mod_cfg_id(mod_id: str) -> bool {
+    mod_id != "marrow" && save.is_valid_mod_save_id(mod_id)
+}
+
+/// Returns `<game_dir>/config/<mod_id>.bcfg`, or `.None` when `game_dir` is empty or `mod_id` is invalid.
+pub fn mod_bcfg_path(game_dir: str, mod_id: str) -> Option<str> {
+    if game_dir.len() == 0u64 || !is_valid_mod_cfg_id(mod_id) {
+        return .None
+    }
+    .Some(path_join(path_join(game_dir, "config"), "${mod_id}.bcfg"))
+}
+
+/// Returns `true` when unprefixed `key` is a valid `.bcfg` identifier within `MOD_CFG_MAX_KEY_BYTES`.
+pub fn is_valid_mod_cfg_key(key: str) -> bool {
+    let raw: [u8] = key
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MOD_CFG_MAX_KEY_BYTES {
+        return false
+    }
+    if raw[0u64] == '.' || raw[n - 1u64] == '.' {
+        return false
+    }
+    let prev_dot: bool = false
+    let depth: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return false
+        }
+        if c == 0xEFu8 && i + 2u64 < n && raw[i + 1u64] == 0xBBu8 && raw[i + 2u64] == 0xBFu8 {
+            return false
+        }
+        if c == '=' || c == ':' || c == '"' || c == '[' || c == ']' || c == '\\' || c == '#' || c == ';' {
+            return false
+        }
+        if c == '/' && i + 1u64 < n && raw[i + 1u64] == '/' {
+            return false
+        }
+        if c == '.' {
+            if prev_dot {
+                return false
+            }
+            depth += 1u64
+            if depth > MOD_CFG_MAX_KEY_DEPTH {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `val` fits in `MOD_CFG_MAX_VAL_BYTES` and round-trips losslessly through `bcfg`.
+///
+/// Rejects NUL, DEL (`0x7F`), and ASCII control bytes other than `\t`, `\n`, and `\r`.
+pub fn is_valid_mod_cfg_val(val: str) -> bool {
+    let raw: [u8] = val
+    let n: u64 = raw.len()
+    if n > MOD_CFG_MAX_VAL_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if (c < 0x20u8 && c != '\t' && c != '\n' && c != '\r') || c == 0x7Fu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mod_cfg_find_bucket(store: ModCfgStore, mod_id: str) -> Option<u64> {
+    let n: u64 = store.buckets.len()
+    let i: u64 = 0u64
+    while i < n {
+        if store.buckets[i].mod_id == mod_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mod_cfg_find_or_add_bucket(mut store: ModCfgStore, mod_id: str) -> Option<u64> {
+    if mod_cfg_find_bucket(store, mod_id) is .Some(idx) {
+        return .Some(idx)
+    }
+    if store.buckets.len() >= MOD_CFG_MAX_MODS {
+        return .None
+    }
+    let idx: u64 = store.buckets.len()
+    store.buckets.push(ModCfgBucket {
+        mod_id: mod_id.clone(),
+        entries: Map.new<str, str>(),
+        dirty: false,
+        loaded: false,
+    })
+    .Some(idx)
+}
+
+/// Records a `Save.cfg_set` write for `mod_id` under unprefixed `subkey` and marks the bucket dirty.
+///
+/// Returns `false` without mutating `store` when `mod_id`, `subkey`, or `val` fails validation
+/// or exceeds the per-mod/session capacity limits.
+pub fn mod_cfg_record_set(mut store: ModCfgStore, mod_id: str, subkey: str, val: str) -> bool {
+    if !is_valid_mod_cfg_id(mod_id) || !is_valid_mod_cfg_key(subkey) || !is_valid_mod_cfg_val(val) {
+        return false
+    }
+    let .Some(idx) = mod_cfg_find_or_add_bucket(mut store, mod_id) else {
+        return false
+    }
+    if store.buckets[idx].entries.get_view(subkey) is .Some(cur) {
+        if cur == val {
+            return true
+        }
+    } else if store.buckets[idx].entries.len() >= MOD_CFG_MAX_ENTRIES_PER_MOD {
+        return false
+    }
+    store.buckets[idx].entries.insert(subkey.clone(), val.clone())
+    store.buckets[idx].dirty = true
+    store.any_dirty = true
+    true
+}
+
+priv fn mod_cfg_read_doc(path: str) -> Option<bcfg.BcfgDoc> needs { std.sys.Fs } {
+    let ok_stat: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind == std.sys.FileKind.File && st.len <= MOD_CFG_MAX_FILE_BYTES
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok_stat {
+        return .None
+    }
+    let txt: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    if txt.len() > MOD_CFG_MAX_FILE_BYTES {
+        return .None
+    }
+    .Some(bcfg.parse(txt))
+}
+
+/// Loads `<game_dir>/config/<mod_id>.bcfg` into `b` if not already loaded this session.
+///
+/// Preserves explicit `rt_set_config` overrides recorded in `b.mod_cfg.host_overrides` and any
+/// in-session `Save.cfg_set` writes already recorded for `mod_id`. Returns the number of entries
+/// loaded into `b.mod_cfg`.
+pub fn load_mod_bcfg(game_dir: str, mod_id: str, mut b: HostBridge) -> u32 needs { std.sys.Fs } {
+    let .Some(path) = mod_bcfg_path(game_dir, mod_id) else {
+        return 0u32
+    }
+    if mod_cfg_find_bucket(b.mod_cfg, mod_id) is .Some(existing) {
+        if b.mod_cfg.buckets[existing].loaded {
+            return 0u32
+        }
+    }
+    let .Some(doc) = mod_cfg_read_doc(path) else {
+        return 0u32
+    }
+    let .Some(idx) = mod_cfg_find_or_add_bucket(mut b.mod_cfg, mod_id) else {
+        return 0u32
+    }
+    b.mod_cfg.buckets[idx].loaded = true
+    let applied: u32 = 0u32
+    let i: u64 = 0u64
+    while i < doc.entries.len() {
+        let k: str = doc.entries[i].key.clone()
+        let v: str = doc.entries[i].value.clone()
+        if is_valid_mod_cfg_key(k) && is_valid_mod_cfg_val(v) {
+            if !b.mod_cfg.buckets[idx].entries.contains(k)
+                && b.mod_cfg.buckets[idx].entries.len() < MOD_CFG_MAX_ENTRIES_PER_MOD
+            {
+                let scoped: str = "${mod_id}.${k}"
+                if !b.mod_cfg.host_overrides.contains(scoped) {
+                    b.config.insert(move scoped, v.clone())
+                }
+                b.mod_cfg.buckets[idx].entries.insert(move k, move v)
+                applied += 1u32
+            }
+        }
+        i += 1u64
+    }
+    applied
+}
+
+/// Loads every valid `<game_dir>/config/<mod_id>.bcfg` regular file (excluding `marrow.bcfg`)
+/// in sorted order into `b`, skipping mods already loaded this session.
+pub fn load_all_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sys.Fs } {
+    if game_dir.len() == 0u64 {
+        return 0u32
+    }
+    let cfg_dir: str = path_join(game_dir, "config")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cfg_dir)?
+    } catch {
+        std.sys.IoError { .. } => return 0u32,
+    }
+    let stems: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].kind == std.sys.FileKind.File {
+            let name: str = entries[i].name.clone()
+            if name.len() > 5u64 && name.ends_with(".bcfg") {
+                let stem: str = name[0u64..name.len() - 5u64].clone()
+                if is_valid_mod_cfg_id(stem) {
+                    stems.push(move stem)
+                }
+            }
+        }
+        i += 1u64
+    }
+    stems.sort()
+    let total: u32 = 0u32
+    let si: u64 = 0u64
+    while si < stems.len() {
+        total += load_mod_bcfg(game_dir, stems[si], mut b)
+        si += 1u64
+    }
+    total
+}
+
+priv fn mod_cfg_encode_bucket(bucket: ModCfgBucket) -> str {
+    let doc: bcfg.BcfgDoc = bcfg.BcfgDoc.new()
+    bcfg.BcfgDoc.set_header(mut doc, "Marrow mod configuration (${bucket.mod_id})")
+    let keys: [str] = bucket.entries.keys_view()
+    let vals: [str] = bucket.entries.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        bcfg.BcfgDoc.set(mut doc, keys[i], vals[i])
+        i += 1u64
+    }
+    bcfg.encode_with(doc, false, bcfg.EncodeOrder.Sorted)
+}
+
+/// Atomically flushes every dirty per-mod config bucket in `b` to `<game_dir>/config/<mod_id>.bcfg`.
+///
+/// Returns the number of files written. Does nothing and touches no filesystem when `game_dir`
+/// is empty or no bucket is dirty. Buckets whose write fails with an I/O error stay dirty for retry.
+pub fn flush_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sys.Fs } {
+    if game_dir.len() == 0u64 || !b.mod_cfg.any_dirty {
+        return 0u32
+    }
+    let cfg_dir: str = path_join(game_dir, "config")
+    let dir_ok: bool = try {
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !dir_ok {
+        return 0u32
+    }
+    let written: u32 = 0u32
+    let still_dirty: bool = false
+    let i: u64 = 0u64
+    while i < b.mod_cfg.buckets.len() {
+        if b.mod_cfg.buckets[i].dirty {
+            let mod_id: str = b.mod_cfg.buckets[i].mod_id.clone()
+            if mod_bcfg_path(game_dir, mod_id) is .Some(path) {
+                if !b.mod_cfg.buckets[i].loaded {
+                    if mod_cfg_read_doc(path) is .Some(prev_doc) {
+                        let pi: u64 = 0u64
+                        while pi < prev_doc.entries.len() {
+                            let pk: str = prev_doc.entries[pi].key.clone()
+                            let pv: str = prev_doc.entries[pi].value.clone()
+                            if is_valid_mod_cfg_key(pk)
+                                && is_valid_mod_cfg_val(pv)
+                                && !b.mod_cfg.buckets[i].entries.contains(pk)
+                                && b.mod_cfg.buckets[i].entries.len() < MOD_CFG_MAX_ENTRIES_PER_MOD
+                            {
+                                b.mod_cfg.buckets[i].entries.insert(move pk, move pv)
+                            }
+                            pi += 1u64
+                        }
+                    }
+                    b.mod_cfg.buckets[i].loaded = true
+                }
+                let encoded: str = mod_cfg_encode_bucket(b.mod_cfg.buckets[i])
+                if encoded.len() > MOD_CFG_MAX_FILE_BYTES {
+                    b.mod_cfg.buckets[i].dirty = false
+                } else {
+                    let raw: [u8] = encoded
+                    let ok: bool = try {
+                        std.sys.Fs.write_atomic(path, raw)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if ok {
+                        b.mod_cfg.buckets[i].dirty = false
+                        written += 1u32
+                    } else {
+                        still_dirty = true
+                    }
+                }
+            } else {
+                b.mod_cfg.buckets[i].dirty = false
+            }
+        }
+        i += 1u64
+    }
+    b.mod_cfg.any_dirty = still_dirty
+    if !still_dirty {
+        b.mod_cfg.dirty_since_ns = 0u64
+    }
+    written
+}
+
+/// Flushes dirty per-mod config buckets once `MOD_CFG_AUTOSAVE_NS` has elapsed since first dirty mark.
+///
+/// Resets the deadline to `now_ns` when a write fails so transient I/O errors back off cleanly.
+pub fn maybe_flush_mod_configs(game_dir: str, mut b: HostBridge, now_ns: u64) -> u32 needs { std.sys.Fs } {
+    if game_dir.len() == 0u64 || !b.mod_cfg.any_dirty {
+        b.mod_cfg.dirty_since_ns = 0u64
+        return 0u32
+    }
+    let stamp: u64 = if now_ns == 0u64 { 1u64 } else { now_ns }
+    if b.mod_cfg.dirty_since_ns == 0u64 {
+        b.mod_cfg.dirty_since_ns = stamp
+        return 0u32
+    }
+    if stamp < b.mod_cfg.dirty_since_ns || (stamp - b.mod_cfg.dirty_since_ns) < MOD_CFG_AUTOSAVE_NS {
+        return 0u32
+    }
+    let written: u32 = flush_mod_configs(game_dir, mut b)
+    if !b.mod_cfg.any_dirty {
+        b.mod_cfg.dirty_since_ns = 0u64
+    } else {
+        b.mod_cfg.dirty_since_ns = stamp
+    }
+    written
+}
+
+/// Clears per-mod config tracking on shutdown and removes non-overridden mod-config keys from `b.config`.
+pub fn mod_cfg_reset_session(mut b: HostBridge) {
+    let i: u64 = 0u64
+    while i < b.mod_cfg.buckets.len() {
+        let mod_id: str = b.mod_cfg.buckets[i].mod_id.clone()
+        let keys: [str] = b.mod_cfg.buckets[i].entries.keys_view()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let scoped: str = "${mod_id}.${keys[ki]}"
+            if !b.mod_cfg.host_overrides.contains(scoped) {
+                let _rm: Option<str> = b.config.remove(scoped)
+            }
+            ki += 1u64
+        }
+        i += 1u64
+    }
+    b.mod_cfg.buckets.clear()
+    b.mod_cfg.host_overrides.clear()
+    b.mod_cfg.any_dirty = false
+    b.mod_cfg.dirty_since_ns = 0u64
+}
+
+/// Loads all valid `<game_dir>/config/<mod_id>.bcfg` files into the live `HostBridge` slot.
+pub fn rt_load_all_mod_configs(game_dir: str) -> u32 needs { RtC, std.sys.Fs } {
+    if game_dir.len() == 0u64 {
+        return 0u32
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return 0u32
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    load_all_mod_configs(game_dir, mut b)
+}
+
+/// Atomically flushes all dirty per-mod config buckets from the live `HostBridge` slot.
+pub fn rt_flush_mod_configs(game_dir: str) -> u32 needs { RtC, std.sys.Fs } {
+    if game_dir.len() == 0u64 {
+        return 0u32
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return 0u32
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    flush_mod_configs(game_dir, mut b)
+}
+
+/// Debounced flush of dirty per-mod config buckets from the live `HostBridge` slot.
+pub fn rt_maybe_flush_mod_configs(game_dir: str, now_ns: u64) -> u32 needs { RtC, std.sys.Fs } {
+    if game_dir.len() == 0u64 {
+        return 0u32
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return 0u32
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    maybe_flush_mod_configs(game_dir, mut b, now_ns)
 }
 
 /// Appends a JSON-escaped string (including surrounding quotes) to `out`.
