@@ -10,7 +10,16 @@ priv fn read_repo_text(path: str) -> str needs { std.sys.Fs } {
             Vec.new<u8>()
         },
     }
-    match try_slice_to_str(bytes.view_of()) {
+    // Normalize CRLF -> LF so Windows core.autocrlf checkouts match LF-rendered notices.
+    let norm: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    let bi: u64 = 0u64
+    while bi < bytes.len() {
+        if bytes[bi] != 13u8 {
+            norm.push(bytes[bi])
+        }
+        bi += 1u64
+    }
+    match try_slice_to_str(norm.view_of()) {
         .Some(s) => s,
         .None => {
             assert false

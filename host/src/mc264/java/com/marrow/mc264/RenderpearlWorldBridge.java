@@ -21,6 +21,8 @@ import com.mojang.renderpearl.util.ShaderCompileException;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -31,6 +33,7 @@ import java.util.Objects;
 import java.util.OptionalDouble;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.phys.Vec3;
@@ -85,8 +88,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int SUBMIT_FLAG_ARENA = 4;
     /** Byte size of an arena descriptor payload. */
     public static final int ARENA_DESC_BYTES = 16;
+    /** Byte size of the shared-memory {@code MRHI} arena header (per-slab {@code u64 host_drained_count[3]} at offsets 0, 8, 16). */
+    public static final int ARENA_HEADER_BYTES = 64;
     /** Per-slab size of the 3-frame shared-memory {@code MRHI} arena (4 MiB x 3 = 12 MiB). */
     public static final int ARENA_SLAB_BYTES = 4 * 1024 * 1024;
+    private static final VarHandle ARENA_LONG_VH = ValueLayout.JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN).varHandle();
     /** Native config key registering the 3-frame shared-memory {@code MRHI} arena. */
     public static final String CFG_MRHI_ARENA_REGION = "mrhi.arena_region";
     /** Matches {@code rhi.MRHI_HANDLE_PIPE_UI48}. */
@@ -166,6 +172,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private final ConcurrentLinkedQueue<MemorySegment> pendingResources = new ConcurrentLinkedQueue<>();
     // Lazily allocated in Arena.global() so it outlives the never-unloaded Blood runtime cdylib (BLD-001).
     private volatile MemorySegment sharedArena;
+    private final AtomicLongArray arenaDrained = new AtomicLongArray(RING_FRAMES);
     private final ConcurrentLinkedQueue<ScreenshotReq> pendingScreenshots = new ConcurrentLinkedQueue<>();
     private final AtomicLong nextHandle = new AtomicLong(FIRST_USER_HANDLE);
     private final long startNanos = System.nanoTime();
@@ -179,10 +186,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     // Host-owned builtins (created lazily on first non-empty flush; dynamic buffers are 3-frame ringed).
     private final GpuBuffer[] frameUboRing = new GpuBuffer[RING_FRAMES];
     private final GpuBuffer[] dynVboRing = new GpuBuffer[RING_FRAMES];
+    // Dedicated 3-frame VBO ring for post-GUI UI so 3D + UI in the same frame never halves ring depth to 1.5 frames.
+    private final GpuBuffer[] uiDynVboRing = new GpuBuffer[RING_FRAMES];
     private final GpuBuffer[] dynIboRing = new GpuBuffer[RING_FRAMES];
     private final GpuBuffer[] lightsUboRing = new GpuBuffer[RING_FRAMES];
     private GpuBuffer bonesUbo;
     private int ringSlot;
+    private int uiRingSlot;
+    private boolean activeIsUi;
     private GpuSampler nearestSampler;
     private GpuSampler linearSampler;
     private GpuTexture whiteTex;
@@ -388,15 +399,19 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
 
     /** Replays queued post-GUI 2D UI {@code MRHI} streams and services {@code /screenshot} readbacks. */
     public int flushPostGui(Minecraft mc, HostCoreRuntime runtime) {
-        if ((pendingUiStreams.isEmpty() && pendingResources.isEmpty() && pendingScreenshots.isEmpty()) || mc == null) return 0;
+        if (mc == null) return 0;
+        if (mc.level == null && !pendingStreams.isEmpty()) {
+            discardStreams(pendingStreams);
+        }
+        if (pendingUiStreams.isEmpty() && pendingResources.isEmpty() && pendingScreenshots.isEmpty()) return 0;
         GpuDevice device = RenderSystem.tryGetDevice();
         RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
         if (device == null || rt == null || rt.getColorTextureView() == null) {
-            pendingUiStreams.clear();
+            discardStreams(pendingUiStreams);
             return 0;
         }
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
-        int cmds = flushQueue(pendingUiStreams, device, rt.getColorTextureView(), rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime);
+        int cmds = flushQueue(pendingUiStreams, device, rt.getColorTextureView(), rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, true);
         if (!pendingScreenshots.isEmpty() && runtime != null && runtime.gameDir() != null) {
             serviceScreenshots(device, rt.getColorTextureView().texture(), rt.width, rt.height, runtime);
         }
@@ -504,10 +519,39 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public synchronized String ensureSharedArenaConfig() {
         MemorySegment seg = this.sharedArena;
         if (seg == null) {
-            seg = Arena.global().allocate((long) RING_FRAMES * (long) ARENA_SLAB_BYTES, 16L);
+            seg = Arena.global().allocate((long) ARENA_HEADER_BYTES + (long) RING_FRAMES * (long) ARENA_SLAB_BYTES, 64L);
             this.sharedArena = seg;
         }
+        for (int i = 0; i < RING_FRAMES; i++) {
+            arenaDrained.set(i, 0L);
+            ARENA_LONG_VH.setRelease(seg, (long) i * 8L, 0L);
+        }
         return Long.toUnsignedString(seg.address()) + ":" + seg.byteSize();
+    }
+
+    private void markArenaSlotConsumed(int slot) {
+        MemorySegment seg = this.sharedArena;
+        if (seg == null || slot < 0 || slot >= RING_FRAMES) return;
+        ARENA_LONG_VH.setRelease(seg, (long) slot * 8L, arenaDrained.incrementAndGet(slot));
+    }
+
+    private void markArenaConsumed(MemorySegment slice) {
+        MemorySegment seg = this.sharedArena;
+        if (seg == null || slice == null || !slice.isNative()) return;
+        long slabBase = seg.address() + (long) ARENA_HEADER_BYTES;
+        long addr = slice.address();
+        long totalSlabs = (long) RING_FRAMES * (long) ARENA_SLAB_BYTES;
+        if (Long.compareUnsigned(addr, slabBase) >= 0 && Long.compareUnsigned(addr - slabBase, totalSlabs) < 0) {
+            int slot = (int) ((addr - slabBase) / (long) ARENA_SLAB_BYTES);
+            markArenaSlotConsumed(slot);
+        }
+    }
+
+    private void discardStreams(ConcurrentLinkedQueue<QueuedStream> q) {
+        QueuedStream qs;
+        while ((qs = q.poll()) != null) {
+            markArenaConsumed(qs.segment());
+        }
     }
 
     /**
@@ -525,9 +569,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         long len = Integer.toUnsignedLong(bb.getInt());
         int reserved = bb.getInt();
         if (reserved != 0 || slot >= RING_FRAMES || (off & 7L) != 0L || len < minBytes || off > ARENA_SLAB_BYTES || len > ARENA_SLAB_BYTES - off) {
+            if (slot < RING_FRAMES) markArenaSlotConsumed((int) slot);
             return null;
         }
-        return seg.asSlice(slot * (long) ARENA_SLAB_BYTES + off, len);
+        return seg.asSlice((long) ARENA_HEADER_BYTES + slot * (long) ARENA_SLAB_BYTES + off, len);
     }
 
     /** Queues a {@code CMD_MRHI_RESOURCE} record (applying {@link #RES_CAMERA_OFFSET} immediately). */
@@ -546,6 +591,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             if (sub == RES_CAPTURE_SCREENSHOT) {
                 long seq = Integer.toUnsignedLong(bb0.getInt(4));
                 pendingScreenshots.add(new ScreenshotReq(seq, bb0.getInt(8), bb0.getInt(12), bb0.getInt(16), bb0.getInt(20)));
+                markArenaConsumed(record);
                 return;
             }
             if (sub == RES_CAMERA_OFFSET && rlen >= 36L) {
@@ -561,6 +607,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                         cameraOffset = new CameraOffset(true, (fl & 2) != 0, yaw, pitch, roll, fov, ox, oy, oz);
                     }
                 }
+                markArenaConsumed(record);
                 return;
             }
         }
@@ -579,6 +626,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         boolean encoded = false;
         MemorySegment rec;
         while ((rec = pendingResources.poll()) != null) {
+            try {
             if (rec.byteSize() < 16L || rec.byteSize() > Integer.MAX_VALUE) continue;
             int recLen = (int) rec.byteSize();
             ByteBuffer bb = rec.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
@@ -666,6 +714,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     runtime.diagnostics().warn("MRHI_RES_FAIL", "Failed CMD_MRHI_RESOURCE subop=" + subop + " handle=" + handle + ": " + ex.getMessage());
                 }
             }
+            } finally {
+                markArenaConsumed(rec);
+            }
         }
         return encoded;
     }
@@ -740,12 +791,12 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         GpuDevice device = RenderSystem.tryGetDevice();
         RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
         if (device == null || rt == null) {
-            pendingStreams.clear();
+            discardStreams(pendingStreams);
             return 0;
         }
         GpuTextureView color = rt.getColorTextureView();
         if (color == null) {
-            pendingStreams.clear();
+            discardStreams(pendingStreams);
             return 0;
         }
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
@@ -765,18 +816,20 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         RenderFrameSync rfs,
         HostCoreRuntime runtime
     ) {
-        return flushQueue(pendingStreams, device, color, depth, width, height, rfs, runtime);
+        return flushQueue(pendingStreams, device, color, depth, width, height, rfs, runtime, false);
     }
 
     private int flushQueue(
         ConcurrentLinkedQueue<QueuedStream> queue,
         GpuDevice device, GpuTextureView color, GpuTextureView depth,
-        int width, int height, RenderFrameSync rfs, HostCoreRuntime runtime
+        int width, int height, RenderFrameSync rfs, HostCoreRuntime runtime,
+        boolean isUi
     ) {
         if (queue.isEmpty() && pendingResources.isEmpty()) return 0;
         activeDevice = device;
         mainColorView = color;
         mainDepthView = depth;
+        activeIsUi = isUi;
         int totalCmds = 0;
         try {
             ensurePipelineFormats(color, depth);
@@ -789,9 +842,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 if (resEncoded) encoder.submit();
                 return 0;
             }
-            ringSlot = (ringSlot + 1) % RING_FRAMES;
-            ensureBuiltins(device, encoder);
-            writeFrameUbo(encoder, width, height, rfs);
+            if (isUi) {
+                uiRingSlot = (uiRingSlot + 1) % RING_FRAMES;
+                ensureBuiltins(device, encoder);
+            } else {
+                ringSlot = (ringSlot + 1) % RING_FRAMES;
+                ensureBuiltins(device, encoder);
+                writeFrameUbo(encoder, width, height, rfs);
+            }
             QueuedStream qs;
             while ((qs = queue.poll()) != null) {
                 try {
@@ -810,6 +868,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                             "Quarantined MRHI stream after " + ex.executedCount() + " cmds: " + ex.getMessage()
                         );
                     }
+                } finally {
+                    markArenaConsumed(qs.segment());
                 }
             }
             encoder.submit();
@@ -817,6 +877,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             activeDevice = null;
             mainColorView = null;
             mainDepthView = null;
+            activeIsUi = false;
         }
         return totalCmds;
     }
@@ -939,14 +1000,26 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (handle == HANDLE_LIGHTS_UBO) return lightsUboRing[ringSlot];
         if (handle == HANDLE_BONES_UBO) return bonesUbo;
         if (handle == HANDLE_DYN_VBO) {
-            if (dynVboRing[ringSlot] == null && activeDevice != null) {
-                dynVboRing[ringSlot] = activeDevice.createBuffer(
-                    () -> "marrow_dyn_vbo_" + ringSlot,
+            if (activeIsUi) {
+                int s = uiRingSlot;
+                if (uiDynVboRing[s] == null && activeDevice != null) {
+                    uiDynVboRing[s] = activeDevice.createBuffer(
+                        () -> "marrow_ui_dyn_vbo_" + s,
+                        GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_COPY_DST,
+                        DYN_VBO_BYTES
+                    );
+                }
+                return uiDynVboRing[s];
+            }
+            int s = ringSlot;
+            if (dynVboRing[s] == null && activeDevice != null) {
+                dynVboRing[s] = activeDevice.createBuffer(
+                    () -> "marrow_dyn_vbo_" + s,
                     GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_COPY_DST,
                     DYN_VBO_BYTES
                 );
             }
-            return dynVboRing[ringSlot];
+            return dynVboRing[s];
         }
         if (handle == HANDLE_DYN_IBO) {
             if (dynIboRing[ringSlot] == null && activeDevice != null) {
@@ -1067,9 +1140,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
 
     @Override
     public void close() {
-        pendingStreams.clear();
-        pendingUiStreams.clear();
-        pendingResources.clear();
+        discardStreams(pendingStreams);
+        discardStreams(pendingUiStreams);
+        MemorySegment remRec;
+        while ((remRec = pendingResources.poll()) != null) markArenaConsumed(remRec);
         pendingScreenshots.clear();
         mainColorView = null;
         mainDepthView = null;
@@ -1089,6 +1163,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         for (int i = 0; i < RING_FRAMES; i++) {
             if (frameUboRing[i] != null) { frameUboRing[i].close(); frameUboRing[i] = null; }
             if (dynVboRing[i] != null) { dynVboRing[i].close(); dynVboRing[i] = null; }
+            if (uiDynVboRing[i] != null) { uiDynVboRing[i].close(); uiDynVboRing[i] = null; }
             if (dynIboRing[i] != null) { dynIboRing[i].close(); dynIboRing[i] = null; }
             if (lightsUboRing[i] != null) { lightsUboRing[i].close(); lightsUboRing[i] = null; }
         }

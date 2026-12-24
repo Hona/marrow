@@ -5074,7 +5074,7 @@ priv fn svc_dispatch_gpu(
         let b_sl60: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx60)
         let (id, fl, pb): (u32, u32, u32) = marrow.SimGpuVfxState.create_material(mut b_sl60[0u64].sim.vfx, desc, vspv, fspv)
         if id != 0u32 {
-            let _em: bool = rt_emit_mrhi_material(b_sl60[0u64], id, fl, pb, vspv, fspv)
+            let _em: bool = rt_emit_mrhi_material(mut b_sl60[0u64], id, fl, pb, vspv, fspv)
         }
         rt_box_put<HostBridge>(bh, move b_bx60)
         svc_reply_u32(out_ptr, out_cap, id)
@@ -5130,7 +5130,7 @@ priv fn svc_dispatch_gpu(
         let b_sl64: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx64)
         let (id, is_new): (u32, bool) = marrow.SimGpuVfxState.push_post_pass_cached(mut b_sl64[0u64].sim.vfx, prio, blend, rd, fspv, pbytes)
         if id != 0u32 && is_new {
-            let _em: bool = rt_emit_mrhi_post_pass(b_sl64[0u64], id, prio, blend, rd, plen.to_u32(), fspv)
+            let _em: bool = rt_emit_mrhi_post_pass(mut b_sl64[0u64], id, prio, blend, rd, plen.to_u32(), fspv)
         }
         rt_box_put<HostBridge>(bh, move b_bx64)
         svc_reply_u32(out_ptr, out_cap, id)

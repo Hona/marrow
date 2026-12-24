@@ -2796,7 +2796,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             unassigned.clear();
         }
         Set<Long> occupied = new HashSet<>();
-        for (CreativeModeTab existing : BuiltInRegistries.CREATIVE_MODE_TAB) {
+        // CREATIVE_MODE_TAB is a non-intrusive MappedRegistry: vanilla Holder.Reference values
+        // remain unbound until freeze() (after onBeforeRegistryFreeze), so guard with isBound().
+        // Vanilla 26.4.1 tabs occupy TOP/BOTTOM columns 0..6; allocateCreativeTabSlot starts at 7.
+        BuiltInRegistries.CREATIVE_MODE_TAB.listElements().forEach(ref -> {
+            if (ref.isBound()) {
+                CreativeModeTab existing = ref.value();
+                occupied.add(McntDefs.packCreativeTabSlot(existing.row().ordinal(), existing.column()));
+            }
+        });
+        for (CreativeModeTab existing : creativeTabItems.keySet()) {
             occupied.add(McntDefs.packCreativeTabSlot(existing.row().ordinal(), existing.column()));
         }
         CreativeModeTab.Row[] rows = CreativeModeTab.Row.values();

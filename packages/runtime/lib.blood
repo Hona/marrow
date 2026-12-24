@@ -2006,6 +2006,7 @@ priv fn rt_sync_bridge_pose_and_screen(core: RuntimeCore) needs { RtC } {
     let b_bx18: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     defer rt_box_put<HostBridge>(bh, move b_bx18)
     let b_sl18: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx18)
+    b_sl18[0u64].frame_index = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
     let pt_raw: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_PARTIAL_TICK)
     b_sl18[0u64].partial_tick = if std.f32.is_finite(pt_raw) { pt_raw } else { 0.0f32 }
     b_sl18[0u64].screen_open = (wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN) != 0u32) || b_sl18[0u64].active_screen_id != 0u32
@@ -3279,6 +3280,17 @@ priv fn rt_sync_agent_state_telemetry(mut core: RuntimeCore) needs { sys.SysC, R
     sync_agent_mod_health(mut core)
     core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
     let was_synced: bool = core.agent.has_ring_counters
+    let bh_md: u64 = bridge_handle()
+    if bh_md != 0u64 {
+        let bx_md: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_md)
+        let sl_md: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx_md)
+        let md: u64 = sl_md[0u64].mrhi_dropped_submits
+        if md > 0u64 {
+            sl_md[0u64].mrhi_dropped_submits = 0u64
+            core.cmd_ring_dropped = std.u64.saturating_add(core.cmd_ring_dropped, md)
+        }
+        rt_box_put<HostBridge>(bh_md, move bx_md)
+    }
     let dropped: u64 = total_dropped_commands(core)
     agent.set_ring_counters(mut core.agent, dropped, core.agent.ring_corruption)
     let mc_open: bool = (wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN) != 0u32)
@@ -4094,14 +4106,9 @@ priv fn rt_shader_pack_active(core: RuntimeCore) -> bool needs { sys.SysC, RtC }
 priv fn rt_compute_active_hooks(core: RuntimeCore, mods_meta: Vec<ModMeta>) -> u64 needs { sys.SysC, RtC } {
     let mask: u64 = compute_active_hooks(core, mods_meta)
     if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && rt_shader_host_active(core) {
-        mask | wire.HOOK_WORLD_SHADOW
-            | wire.HOOK_WORLD_GBUFFER
-            | wire.HOOK_WORLD_DEFERRED
-            | wire.HOOK_WORLD_TRANSLUCENT
-            | wire.HOOK_WORLD_POST
+        mask | wire.HOOK_WORLD_POST
             | wire.HOOK_CLIENT_TICK
-            | wire.HOOK_HUD_2D
-            | wire.HOOK_INPUT
+            | wire.HOOK_FRAME_BEGIN
     } else {
         mask
     }

@@ -42,14 +42,20 @@ pub fn rt_set_mrhi_arena(bh: u64, addr: u64, total_bytes: u64) -> bool {
         sl[0u64].mrhi_arena_slab_bytes = 0u64
         sl[0u64].mrhi_arena_slot = 0u32
         sl[0u64].mrhi_arena_cursor = 0u64
+        sl[0u64].mrhi_arena_frame = 0u64
+        sl[0u64].mrhi_arena_slab_submits = [0u64; 3]
         rt_box_put<HostBridge>(bh, move bx)
         return true
     }
     let slabs: u64 = rhi.MRHI_ARENA_SLABS.to_u64()
-    if (addr & 7u64) != 0u64 || total_bytes > MRHI_ARENA_MAX_TOTAL_BYTES || total_bytes > std.u64.MAX - addr {
+    if (addr & 7u64) != 0u64
+        || total_bytes <= rhi.MRHI_ARENA_HEADER_BYTES
+        || total_bytes > MRHI_ARENA_MAX_TOTAL_BYTES
+        || total_bytes > std.u64.MAX - addr
+    {
         return false
     }
-    let slab: u64 = (total_bytes / slabs) & (~7u64)
+    let slab: u64 = ((total_bytes - rhi.MRHI_ARENA_HEADER_BYTES) / slabs) & (~7u64)
     if slab < MRHI_ARENA_MIN_SLAB_BYTES || slab > 0xFFFF_FFF8u64 {
         return false
     }
@@ -59,14 +65,31 @@ pub fn rt_set_mrhi_arena(bh: u64, addr: u64, total_bytes: u64) -> bool {
     sl[0u64].mrhi_arena_slab_bytes = slab
     sl[0u64].mrhi_arena_slot = 0u32
     sl[0u64].mrhi_arena_cursor = 0u64
+    sl[0u64].mrhi_arena_frame = sl[0u64].frame_index
+    sl[0u64].mrhi_arena_slab_submits = [0u64; 3]
     rt_box_put<HostBridge>(bh, move bx)
     true
 }
 
-priv fn mrhi_arena_rotate(mut b: HostBridge) {
-    if b.mrhi_arena_addr == 0u64 { return }
-    b.mrhi_arena_slot = (b.mrhi_arena_slot + 1u32) % rhi.MRHI_ARENA_SLABS
+// Advances to the next rotating slab whenever `b.frame_index` moves forward, gated by the
+// host-written per-slab `host_drained_count[next]` watermark at `arena[next * 8]` so an undrained
+// slab is never overwritten during a stall or out-of-order world/UI/resource queue drain.
+priv fn mrhi_arena_sync_frame(mut b: HostBridge) -> bool needs { sys.SysC } {
+    if b.mrhi_arena_addr == 0u64 { return false }
+    if b.frame_index == b.mrhi_arena_frame { return true }
+    let next: u32 = (b.mrhi_arena_slot + 1u32) % rhi.MRHI_ARENA_SLABS
+    let next_u: u64 = next.to_u64()
+    let need: u64 = b.mrhi_arena_slab_submits[next_u]
+    if need > 0u64 {
+        let drained: u64 = sys.SysC.msys_atomic_load_u64_acq(b.mrhi_arena_addr + next_u * 8u64)
+        if drained < need {
+            return false
+        }
+    }
+    b.mrhi_arena_slot = next
     b.mrhi_arena_cursor = 0u64
+    b.mrhi_arena_frame = b.frame_index
+    true
 }
 
 // Writes `hdr` followed by `body` into the active 8-byte-aligned arena slab and pushes a
@@ -84,6 +107,7 @@ priv fn mrhi_try_push_arena_parts(
     let base: u64 = b.mrhi_arena_addr
     let slab: u64 = b.mrhi_arena_slab_bytes
     if base == 0u64 || slab == 0u64 { return false }
+    if !mrhi_arena_sync_frame(mut b) { return false }
     let total: u64 = hdr.len() + body.len()
     if total == 0u64 || total > 0xFFFF_FFFFu64 { return false }
     let aligned: u64 = (total + 7u64) & (~7u64)
@@ -97,7 +121,7 @@ priv fn mrhi_try_push_arena_parts(
         }
     }
     let slot: u32 = b.mrhi_arena_slot % rhi.MRHI_ARENA_SLABS
-    let dst: u64 = base + slot.to_u64() * slab + cur
+    let dst: u64 = base + rhi.MRHI_ARENA_HEADER_BYTES + slot.to_u64() * slab + cur
     if hdr.len() > 0u64 {
         sys.SysC.msys_mem_write(dst, hdr)
     }
@@ -113,15 +137,42 @@ priv fn mrhi_try_push_arena_parts(
         return false
     }
     b.mrhi_arena_cursor = cur + aligned
+    let slot_u: u64 = slot.to_u64()
+    b.mrhi_arena_slab_submits[slot_u] = std.u64.saturating_add(b.mrhi_arena_slab_submits[slot_u], 1u64)
     true
 }
 
-priv fn mrhi_push_submit(mut b: HostBridge, flags: u16, payload: [u8]) -> bool needs { sys.SysC } {
-    if b.mrhi_arena_addr != 0u64 {
-        let empty: [u8; 0] = []
-        return mrhi_try_push_arena_parts(mut b, wire.CMD_MRHI_SUBMIT, flags, empty, payload, 0u64, 0u64)
+priv fn mrhi_has_client_ring(b: HostBridge) -> bool {
+    if b.ring_routes.is_dual {
+        b.ring_routes.client_cmd != 0u64
+    } else {
+        b.ring_routes.legacy_cmd != 0u64 || b.cmd_ring_addr != 0u64
     }
-    mrhi_push_client_cmd_fl(b, wire.CMD_MRHI_SUBMIT, flags, payload)
+}
+
+priv fn mrhi_record_drop(mut b: HostBridge, what: str, bytes: u64) {
+    let prev: u64 = b.mrhi_dropped_submits
+    b.mrhi_dropped_submits = std.u64.saturating_add(prev, 1u64)
+    if prev == 0u64 || (prev & 63u64) == 0u64 {
+        b.pending_logs.push(PendingLog {
+            level: 2u8,
+            mod_id: "runtime",
+            msg: "MRHI_SUBMIT_DROPPED: ${what} (${bytes} B, slab=${b.mrhi_arena_slot}, cursor=${b.mrhi_arena_cursor})",
+        })
+    }
+}
+
+priv fn mrhi_push_submit(mut b: HostBridge, flags: u16, payload: [u8]) -> bool needs { sys.SysC } {
+    let ok: bool = if b.mrhi_arena_addr != 0u64 {
+        let empty: [u8; 0] = []
+        mrhi_try_push_arena_parts(mut b, wire.CMD_MRHI_SUBMIT, flags, empty, payload, 0u64, 0u64)
+    } else {
+        mrhi_push_client_cmd_fl(b, wire.CMD_MRHI_SUBMIT, flags, payload)
+    }
+    if !ok && mrhi_has_client_ring(b) {
+        mrhi_record_drop(mut b, "CMD_MRHI_SUBMIT", payload.len())
+    }
+    ok
 }
 
 priv fn mrhi_push_client_cmd_fl(b: HostBridge, opcode: u16, flags: u16, payload: [u8]) -> bool needs { sys.SysC } {
@@ -169,9 +220,10 @@ pub fn rt_emit_mrhi_screenshot(bh: u64, seq: u32, rx: i32, ry: i32, rw: i32, rh:
 }
 
 /// Pushes a `CMD_MRHI_RESOURCE` record creating a custom 24-byte VFX SPIR-V material pipeline.
-pub fn rt_emit_mrhi_material(b: HostBridge, handle: u32, flags: u32, push_bytes: u32, vert_spv: [u8], frag_spv: [u8]) -> bool needs { sys.SysC } {
+pub fn rt_emit_mrhi_material(mut b: HostBridge, handle: u32, flags: u32, push_bytes: u32, vert_spv: [u8], frag_spv: [u8]) -> bool needs { sys.SysC } {
     let total: u64 = 24u64 + vert_spv.len() + frag_spv.len()
-    if total > wire.CMD_MAX_PAYLOAD_BYTES { return false }
+    let cap: u64 = if b.mrhi_arena_addr != 0u64 { b.mrhi_arena_slab_bytes } else { wire.CMD_MAX_PAYLOAD_BYTES }
+    if total > cap { return false }
     let rec: Vec<u8> = Vec.filled<u8>(total, 0u8)
     wire.put_u32_le(mut rec, 0u64, MRHI_RES_CREATE_MATERIAL_VFX)
     wire.put_u32_le(mut rec, 4u64, handle)
@@ -183,24 +235,46 @@ pub fn rt_emit_mrhi_material(b: HostBridge, handle: u32, flags: u32, push_bytes:
     while i < vert_spv.len() { rec[24u64 + i] = vert_spv[i]; i += 1u64 }
     let j: u64 = 0u64
     while j < frag_spv.len() { rec[24u64 + vert_spv.len() + j] = frag_spv[j]; j += 1u64 }
-    mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec.view_of())
+    let ok: bool = if b.mrhi_arena_addr != 0u64 {
+        let empty: [u8; 0] = []
+        mrhi_try_push_arena_parts(mut b, wire.CMD_MRHI_RESOURCE, 0u16, empty, rec.view_of(), 0u64, 0u64)
+    } else {
+        mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec.view_of())
+    }
+    if !ok && mrhi_has_client_ring(b) { mrhi_record_drop(mut b, "RES_CREATE_MATERIAL_VFX", total) }
+    ok
 }
 
 /// Pushes a `CMD_MRHI_RESOURCE` record creating a custom fullscreen SPIR-V post pass.
-pub fn rt_emit_mrhi_post_pass(b: HostBridge, handle: u32, priority: i32, blend: u8, reads_depth: bool, push_bytes: u32, frag_spv: [u8]) -> bool needs { sys.SysC } {
+pub fn rt_emit_mrhi_post_pass(mut b: HostBridge, handle: u32, priority: i32, blend: u8, reads_depth: bool, push_bytes: u32, frag_spv: [u8]) -> bool needs { sys.SysC } {
     let total: u64 = 24u64 + frag_spv.len()
+    let fl: u32 = blend.to_u32() | (if reads_depth { 1u32 << 8u32 } else { 0u32 })
+    if b.mrhi_arena_addr != 0u64 {
+        if total > b.mrhi_arena_slab_bytes { return false }
+        let hdr: [u8; 24] = [0u8; 24]
+        wire.put_u32_le(mut hdr, 0u64, MRHI_RES_CREATE_POST_PASS)
+        wire.put_u32_le(mut hdr, 4u64, handle)
+        wire.put_i32_le(mut hdr, 8u64, priority)
+        wire.put_u32_le(mut hdr, 12u64, fl)
+        wire.put_u32_le(mut hdr, 16u64, push_bytes)
+        wire.put_u32_le(mut hdr, 20u64, frag_spv.len().to_u32())
+        let ok: bool = mrhi_try_push_arena_parts(mut b, wire.CMD_MRHI_RESOURCE, 0u16, hdr, frag_spv, 0u64, 0u64)
+        if !ok && mrhi_has_client_ring(b) { mrhi_record_drop(mut b, "RES_CREATE_POST_PASS", total) }
+        return ok
+    }
     if total > wire.CMD_MAX_PAYLOAD_BYTES { return false }
     let rec: Vec<u8> = Vec.filled<u8>(total, 0u8)
     wire.put_u32_le(mut rec, 0u64, MRHI_RES_CREATE_POST_PASS)
     wire.put_u32_le(mut rec, 4u64, handle)
     wire.put_i32_le(mut rec, 8u64, priority)
-    let fl: u32 = blend.to_u32() | (if reads_depth { 1u32 << 8u32 } else { 0u32 })
     wire.put_u32_le(mut rec, 12u64, fl)
     wire.put_u32_le(mut rec, 16u64, push_bytes)
     wire.put_u32_le(mut rec, 20u64, frag_spv.len().to_u32())
     let i: u64 = 0u64
     while i < frag_spv.len() { rec[24u64 + i] = frag_spv[i]; i += 1u64 }
-    mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec.view_of())
+    let ok: bool = mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec.view_of())
+    if !ok && mrhi_has_client_ring(b) { mrhi_record_drop(mut b, "RES_CREATE_POST_PASS", total) }
+    ok
 }
 
 priv fn mrhi_emit_buf_chunked(b: HostBridge, handle: u32, usage: u32, data: [u8]) -> bool needs { sys.SysC } {
@@ -422,7 +496,7 @@ pub fn rt_step_mrhi_camera(bh: u64) needs { sys.SysC } {
     if bh == 0u64 { return }
     let b_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx2)
-    mrhi_arena_rotate(mut b_sl2[0u64])
+    let _rot: bool = mrhi_arena_sync_frame(mut b_sl2[0u64])
     mrhi_step_camera(mut b_sl2[0u64])
     rt_box_put<HostBridge>(bh, move b_bx2)
 }

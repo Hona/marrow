@@ -95,7 +95,7 @@ test "mrhi ui48 stream emits one instanced draw with color-only pass and nearest
 test "mrhi shared arena sends 16B descriptors for 256 KiB texture upload and rotates 3 slabs" {
     provide { sys.SysC, RtC } {
         let slab: u64 = 2u64 * 1024u64 * 1024u64
-        let total: u64 = slab * 3u64
+        let total: u64 = rhi.MRHI_ARENA_HEADER_BYTES + slab * 3u64
         let arena: u64 = RtC.mrt_alloc_zero(total)
         let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(65536u64))
         assert arena != 0u64 && cc != 0u64
@@ -139,27 +139,43 @@ test "mrhi shared arena sends 16B descriptors for 256 KiB texture upload and rot
         let o1: u32 = wire.get_u32_le(out, 4u64)
         let n1: u32 = wire.get_u32_le(out, 8u64)
         assert s1 == 0u32 && o1 == 0u32 && n1 == (16u32 + 256u32 * 256u32 * 4u32)
+        let slab0: u64 = arena + rhi.MRHI_ARENA_HEADER_BYTES
         let head: [u8; 17] = [0u8; 17]
-        sys.SysC.msys_mem_copy(arena + o1.to_u64(), mut head)
+        sys.SysC.msys_mem_copy(slab0 + o1.to_u64(), mut head)
         assert wire.get_u32_le(head, 0u64) == MRHI_RES_WRITE_TEXTURE_ROWS && head[16u64] == 0x11u8
         let tail: [u8; 1] = [0u8; 1]
-        sys.SysC.msys_mem_copy(arena + n1.to_u64() - 1u64, mut tail)
+        sys.SysC.msys_mem_copy(slab0 + n1.to_u64() - 1u64, mut tail)
         assert tail[0u64] == 0xEEu8
 
         let .Some((op2, fl2, l2)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
         assert op2 == wire.CMD_MRHI_SUBMIT && fl2 == (rhi.MRHI_SUBMIT_FLAG_POST_GUI | rhi.MRHI_SUBMIT_FLAG_ARENA) && l2 == 16u32
         assert wire.get_u32_le(out, 8u64) == 131075u32
 
-        // Rotate across 3 frames: 0 -> 1 -> 2 -> 0, resetting cursor each frame.
-        rt_step_mrhi_camera(bh)
-        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
-        assert b1.mrhi_arena_slot == 1u32 && b1.mrhi_arena_cursor == 0u64
-        rt_slot_put<HostBridge>(bh, move b1)
-        rt_step_mrhi_camera(bh)
-        rt_step_mrhi_camera(bh)
-        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
-        assert b3.mrhi_arena_slot == 0u32 && b3.mrhi_arena_cursor == 0u64
-        rt_slot_put<HostBridge>(bh, move b3)
+        // Frame-index-keyed rotation works WITHOUT HOOK_FRAME_BEGIN (agent=false), and
+        // refuses to overwrite slot 0 until host_drained_count reaches slot 0's end seq (2).
+        let tiny: [u8; 16] = [1u8; 16]
+        let bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx2)
+        sl2[0u64].frame_index = 1u64
+        assert mrhi_push_submit(mut sl2[0u64], 0u16, tiny)
+        assert sl2[0u64].mrhi_arena_slot == 1u32
+        sl2[0u64].frame_index = 2u64
+        assert mrhi_push_submit(mut sl2[0u64], 0u16, tiny)
+        assert sl2[0u64].mrhi_arena_slot == 2u32
+        // Frame 3 wraps to slot 0: draining slot 1 and slot 2 out of order must NOT unlock slot 0.
+        sys.SysC.msys_atomic_store_u64_rel(arena + 8u64, 1u64)
+        sys.SysC.msys_atomic_store_u64_rel(arena + 16u64, 1u64)
+        sl2[0u64].frame_index = 3u64
+        assert !mrhi_push_submit(mut sl2[0u64], 0u16, tiny)
+        assert sl2[0u64].mrhi_arena_slot == 2u32 && sl2[0u64].mrhi_dropped_submits == 1u64
+        // Once host marks slot 0's 2 descriptors drained, slot 0 reuses cleanly.
+        sys.SysC.msys_atomic_store_u64_rel(arena, 2u64)
+        assert mrhi_push_submit(mut sl2[0u64], 0u16, tiny)
+        assert sl2[0u64].mrhi_arena_slot == 0u32 && sl2[0u64].mrhi_arena_cursor == 16u64
+        // Also verify > 60 KiB SPIR-V post pass routes through the arena.
+        let big_spv: Vec<u8> = Vec.filled<u8>(80000u64, 0u8)
+        assert rt_emit_mrhi_post_pass(mut sl2[0u64], 16u32, 0i32, 0u8, false, 0u32, big_spv.view_of())
+        rt_box_put<HostBridge>(bh, move bx2)
     }
 }
 

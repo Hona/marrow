@@ -582,6 +582,12 @@ pub struct HostBridge {
     pub mrhi_arena_slot: u32
     /// Next 8-byte-aligned write offset within the active `MRHI` arena slab.
     pub mrhi_arena_cursor: u64
+    /// `frame_index` currently bound to `mrhi_arena_slot` (drives rotation even when `agent=false`).
+    pub mrhi_arena_frame: u64
+    /// Monotonic count of arena descriptors pushed from each of the 3 rotating slabs.
+    pub mrhi_arena_slab_submits: [u64; 3]
+    /// Count of `MRHI` submits dropped because the arena slab was full or the host fell 3 frames behind.
+    pub mrhi_dropped_submits: u64
     /// `true` when `RuntimeCore`'s canonical `VesselTerrainPipeline` is active for `Gpu.terrain_host_pass` requests.
     pub terrain_host_pass_active: bool
     /// Bitmask of `pass_id` (`0..=4`) values requested via `Gpu.terrain_host_pass` (bit `i` = pass `i`).
@@ -1044,6 +1050,9 @@ pub fn HostBridge.new() -> HostBridge {
         mrhi_arena_slab_bytes: 0u64,
         mrhi_arena_slot: 0u32,
         mrhi_arena_cursor: 0u64,
+        mrhi_arena_frame: 0u64,
+        mrhi_arena_slab_submits: [0u64; 3],
+        mrhi_dropped_submits: 0u64,
         terrain_host_pass_active: false,
         pending_terrain_host_pass_mask: 0u8,
         last_terrain_host_pass: 0xFFu8,
@@ -7580,6 +7589,13 @@ pub fn compute_active_hooks(
         } else {
             mask = mask | wire.HOOK_CLIENT_TICK
         }
+    }
+    // Keep HOOK_FRAME_BEGIN active for real players (agent=false) whenever any client render/HUD
+    // hook is subscribed so CameraRig, fps_ewma, and draw_calls reset never depend on agent.ready.
+    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+        && (mask & (wire.HOOK_HUD_2D | wire.HOOK_WORLD_RENDER_INSTANCED | wire.HOOK_WORLD_POST)) != 0u64
+    {
+        mask = mask | wire.HOOK_FRAME_BEGIN
     }
     if core.agent.ready {
         mask = mask | wire.HOOK_CLIENT_TICK | wire.HOOK_FRAME_BEGIN | wire.HOOK_HUD_2D

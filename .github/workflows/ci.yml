@@ -68,6 +68,7 @@ jobs:
             forbidden_demo_mp4 = 0
             blood_let_mut = 0
             blood_block_comment = 0
+            raw_runtime_hot_box = 0
             forbidden_binary_or_dir = 0
           }
           $violations = [System.Collections.Generic.List[string]]::new()
@@ -155,6 +156,13 @@ jobs:
               foreach ($m in $blockCommentRe.Matches($cleanBlood)) {
                 $ln = Get-LineNumber $cleanBlood $m.Index
                 Add-Violation 'blood_block_comment' "${rel}:${ln}: forbidden block comment opener in Blood source (use //)"
+              }
+              if ($rel.StartsWith('packages/runtime/')) {
+                $rawBoxRe = [regex]::new('std\.hot\.(?:try_)?box_[a-z_]*<(?:RuntimeCore|HostBridge|ui\.UiContext|RtGlAux)>')
+                foreach ($m in $rawBoxRe.Matches($cleanBlood)) {
+                  $ln = Get-LineNumber $cleanBlood $m.Index
+                  Add-Violation 'raw_runtime_hot_box' "${rel}:${ln}: use rt_box_take/rt_box_put (or rt_slot_*) instead of $($m.Value); slot holds std.Box<T> (BLD-042)"
+                }
               }
             }
           }
@@ -1033,6 +1041,43 @@ jobs:
           }
           if (-not $ok) { exit 1 }
           Write-Host "Verified 0 legacy JNI exports and all 10 marrow_* FFM exports."
+
+          # Guard against Windows 1024 KiB JVM Render thread stack overflows (BLD-042 / PR #180).
+          if ($IsWindows) {
+            $maxFrameBytes = 160 * 1024
+            $peBytes = [System.IO.File]::ReadAllBytes($lib)
+            $peOff = [BitConverter]::ToInt32($peBytes, 0x3C)
+            $nSec = [BitConverter]::ToUInt16($peBytes, $peOff + 6)
+            $optSz = [BitConverter]::ToUInt16($peBytes, $peOff + 20)
+            $textVa = 0; $textRs = 0; $textRa = 0
+            for ($si = 0; $si -lt $nSec; $si++) {
+              $so = $peOff + 24 + $optSz + 40 * $si
+              $sn = [System.Text.Encoding]::ASCII.GetString($peBytes, $so, 8).TrimEnd([char]0)
+              if ($sn -eq '.text') {
+                $textVa = [BitConverter]::ToUInt32($peBytes, $so + 12)
+                $textRs = [BitConverter]::ToInt32($peBytes, $so + 16)
+                $textRa = [BitConverter]::ToInt32($peBytes, $so + 20)
+                break
+              }
+            }
+            $peak = 0; $over = [System.Collections.Generic.List[string]]::new()
+            $end = $textRa + $textRs - 13
+            for ($i = $textRa; $i -lt $end; $i++) {
+              if ($peBytes[$i] -eq 0xB8 -and $peBytes[$i + 5] -eq 0xE8 -and $peBytes[$i + 10] -eq 0x48 -and $peBytes[$i + 11] -eq 0x29 -and $peBytes[$i + 12] -eq 0xC4) {
+                $sz = [BitConverter]::ToUInt32($peBytes, $i + 1)
+                if ($sz -gt $peak) { $peak = $sz }
+                if ($sz -gt $maxFrameBytes) {
+                  $rva = $textVa + ($i - $textRa)
+                  $over.Add(("0x{0:x} ({1} KiB)" -f $rva, [math]::Round($sz / 1024.0, 1)))
+                }
+              }
+            }
+            Write-Host ("Peak marrow.dll __chkstk frame: {0} KiB (limit 160 KiB)" -f [math]::Round($peak / 1024.0, 1))
+            if ($over.Count -gt 0) {
+              Write-Host "::error::marrow.dll has $($over.Count) stack frame(s) exceeding 160 KiB: $($over -join ', ')"
+              exit 1
+            }
+          }
 
       - name: Run pure-Blood CLI harness self-tests
         if: steps.blood-cfg.outputs.available == 'true'

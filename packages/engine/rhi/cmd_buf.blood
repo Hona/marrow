@@ -71,6 +71,8 @@ pub const MRHI_SUBMIT_FLAG_ARENA: u16 = 4u16
 pub const MRHI_ARENA_SLABS: u32 = 3u32
 /// Byte size of an arena descriptor payload (`slot: u32, offset: u32, len: u32, reserved: u32`; matches `cmdMinPayloadBytes == 16`).
 pub const MRHI_ARENA_DESC_BYTES: u64 = 16u64
+/// Byte size of the shared-memory `MRHI` arena header preceding slab 0 (per-slab `u64 host_drained_count[3]` at offsets 0, 8, 16).
+pub const MRHI_ARENA_HEADER_BYTES: u64 = 64u64
 /// Built-in `MRHI` pipeline handle for single-draw-call instanced 48-byte `UiInstance48` 2D UI.
 pub const MRHI_HANDLE_PIPE_UI48: u64 = 0x4000_0001u64
 /// Well-known `MRHI` texture handle for the UI bitmap font atlas (uploaded via `CMD_MRHI_RESOURCE`).
