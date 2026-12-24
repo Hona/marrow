@@ -1491,12 +1491,14 @@ priv fn fuse_merge_mrcp2(inputs: Vec<Vec<u8>>, mtag: [u8], mc_code: u32) -> Vec<
     while i < refs.len() {
         let rf: FuseMrcpRef = refs[i]
         let raw: [u8] = inputs[rf.src_idx].view_of()
-        if datapack.mrcp2_recipe_at(raw, rf.rec_idx) is .Some(rec) {
+        if datapack.mrcp2_recipe_at(raw, rf.rec_idx) is .Some(rec0) {
+            let rec: datapack.RecipeRecord = rec0
             let ridx: u32 = recs.len().to_u32()
             let new_io: u32 = out_slots.len().to_u32()
             let s_cur: u32 = 0u32
             while s_cur < rec.in_len.to_u32() {
-                if datapack.mrcp2_slot_at(raw, rec.in_off + s_cur) is .Some(sl) {
+                if datapack.mrcp2_slot_at(raw, rec.in_off + s_cur) is .Some(sl0) {
+                    let sl: datapack.RecipeIngredientSlot = sl0
                     let new_ao: u32 = out_atoms.len().to_u32()
                     let a_cur: u32 = 0u32
                     while a_cur < sl.atom_len.to_u32() {
@@ -7931,4 +7933,75 @@ test "cli_fuse_plain_uses_solve_pack_v2_provides_and_selected_indices" {
         assert multi_res.dispatch_text.contains("corelib_new.on_init()")
         assert !multi_res.dispatch_text.contains("corelib_old")
     }
+}
+
+test "cli_fuse_merge_mrcp2_remaps_offsets" {
+    let empty_mtag: [u8; 0] = []
+    let loaded: [u64; 2] = [datapack.id_hash("minecraft"), datapack.id_hash("moda")]
+    let warns: Vec<str> = Vec.new<str>()
+
+    let rc_a: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_1_21_1)
+    let _ = rc_a.add_json(
+        "moda:r1",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"},{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"moda:a\",\"count\":1}}",
+        loaded,
+        empty_mtag,
+        mut warns,
+    )
+    let mrcp_a: Vec<u8> = rc_a.finish_with_tags(empty_mtag)
+    assert datapack.mrcp2_recipe_count(mrcp_a.view_of()) == 1u32
+
+    let rc_b: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_1_21_1)
+    let _ = rc_b.add_json(
+        "moda:r2",
+        "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:gold_ingot\"}],\"result\":{\"id\":\"moda:b\",\"count\":2}}",
+        loaded,
+        empty_mtag,
+        mut warns,
+    )
+    let mrcp_b: Vec<u8> = rc_b.finish_with_tags(empty_mtag)
+    assert datapack.mrcp2_recipe_count(mrcp_b.view_of()) == 1u32
+
+    let inputs: Vec<Vec<u8>> = [move mrcp_a, move mrcp_b]
+    let merged: Vec<u8> = fuse_merge_mrcp2(inputs, empty_mtag, wire.MC_1_21_1)
+    let raw: [u8] = merged.view_of()
+    assert datapack.verify_mrcp2(raw)
+    assert datapack.mrcp2_recipe_count(raw) == 2u32
+
+    let saw_both: bool = false
+    if datapack.mrcp2_recipe_at(raw, 0u32) is .Some(r0) {
+        if datapack.mrcp2_recipe_at(raw, 1u32) is .Some(r1) {
+            saw_both = true
+            assert r0.recipe_id_hash < r1.recipe_id_hash
+            assert r0.in_off == 0u32
+            assert r0.out_off == 0u32
+            assert r1.in_off == r0.in_len.to_u32()
+            assert r1.in_off > 0u32
+            assert r1.out_off == r0.out_len.to_u32()
+            assert r1.out_off == 1u32
+
+            let r0_atoms: u32 = 0u32
+            let si: u32 = 0u32
+            while si < r0.in_len.to_u32() {
+                if datapack.mrcp2_slot_at(raw, r0.in_off + si) is .Some(sl0) {
+                    assert sl0.atom_off == r0_atoms
+                    r0_atoms += sl0.atom_len.to_u32()
+                } else {
+                    assert false
+                }
+                si += 1u32
+            }
+            assert r0_atoms > 0u32
+            let r1_is_b: bool = r1.recipe_id_hash == datapack.id_hash("moda:r2")
+            let expected_in: u64 = if r1_is_b { datapack.id_hash("minecraft:gold_ingot") } else { datapack.id_hash("minecraft:iron_ingot") }
+            let expected_out: u64 = if r1_is_b { datapack.id_hash("moda:b") } else { datapack.id_hash("moda:a") }
+            assert datapack.mrcp2_slot_at(raw, r1.in_off) is .Some(_)
+            if datapack.mrcp2_slot_at(raw, r1.in_off) is .Some(sl1) {
+                assert sl1.atom_off == r0_atoms
+                assert datapack.mrcp2_atom_at(raw, sl1.atom_off) is .Some(at) && at.id_hash == expected_in
+            }
+            assert datapack.mrcp2_output_at(raw, r1.out_off) is .Some(ov) && ov.id_hash == expected_out
+        }
+    }
+    assert saw_both
 }

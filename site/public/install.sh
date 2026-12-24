@@ -21,6 +21,23 @@ if ! command -v blood >/dev/null 2>&1; then
   exit 1
 fi
 
+if ! BLOOD_VER_OUT="$(blood --version 2>&1)"; then
+  echo "error: failed to run 'blood --version'." >&2
+  exit 1
+fi
+BLOOD_VER_LINE="$(printf '%s\n' "$BLOOD_VER_OUT" | sed -n '/[^[:space:]]/{p;q;}')"
+BLOOD_VER="$(printf '%s\n' "$BLOOD_VER_LINE" | tr ' \t' '\n\n' | sed -n 's/^v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | sed -n '1p')"
+if [ -n "$BLOOD_VER" ]; then
+  BLOOD_MAJ="${BLOOD_VER%%.*}"
+  BLOOD_REST="${BLOOD_VER#*.}"
+  BLOOD_MIN="${BLOOD_REST%%.*}"
+  BLOOD_PAT="${BLOOD_REST#*.}"
+  if [ "$BLOOD_MAJ" -eq 0 ] && [ "$BLOOD_MIN" -eq 0 ] && [ "$BLOOD_PAT" -lt 19 ]; then
+    echo "error: Blood $BLOOD_VER is too old; Marrow requires Blood >= 0.0.19 (run 'blood update')." >&2
+    exit 1
+  fi
+fi
+
 case "$(uname -s)" in
   Darwin) RT_LIB_NAME="libmarrow.dylib" ;;
   *) RT_LIB_NAME="libmarrow.so" ;;

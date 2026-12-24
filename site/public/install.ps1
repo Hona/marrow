@@ -24,6 +24,30 @@ if (-not $blood) {
   exit 1
 }
 
+$prevBloodEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+  $bloodVerOut = (& $blood.Source --version 2>&1 | Out-String)
+  $bloodVerCode = $LASTEXITCODE
+} finally {
+  $ErrorActionPreference = $prevBloodEap
+}
+if ($bloodVerCode -ne 0) {
+  Write-Error "error: failed to run 'blood --version' (exit $bloodVerCode)."
+  exit 1
+}
+$bloodVerLine = ($bloodVerOut -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 1)
+if ($bloodVerLine -and ($bloodVerLine -match '(?:^|\s)v?(\d+)\.(\d+)\.(\d+)')) {
+  $bloodMaj = [int]$Matches[1]
+  $bloodMin = [int]$Matches[2]
+  $bloodPat = [int]$Matches[3]
+  $bloodVer = "$bloodMaj.$bloodMin.$bloodPat"
+  if ($bloodMaj -eq 0 -and $bloodMin -eq 0 -and $bloodPat -lt 19) {
+    Write-Error "error: Blood $bloodVer is too old; Marrow requires Blood >= 0.0.19 (run 'blood update')."
+    exit 1
+  }
+}
+
 New-Item -ItemType Directory -Force $binDir, $libDir | Out-Null
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("marrow-install-" + [guid]::NewGuid().ToString("N").Substring(0, 8))

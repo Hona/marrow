@@ -651,6 +651,85 @@ priv fn doc_first_nonempty_line(s: str) -> str {
     ""
 }
 
+/// Parses the first `major.minor.patch` version triple from a `blood --version` line.
+pub fn parse_blood_semver(line: str) -> Option<(u32, u32, u32)> {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    let scan: u64 = 0u64
+    while scan + 5u64 <= n {
+        if line.byte(scan) == 'b'
+            && line.byte(scan + 1u64) == 'l'
+            && line.byte(scan + 2u64) == 'o'
+            && line.byte(scan + 3u64) == 'o'
+            && line.byte(scan + 4u64) == 'd'
+        {
+            i = scan + 5u64
+            break
+        }
+        scan += 1u64
+    }
+    while i < n {
+        let c: u8 = line.byte(i)
+        if c >= '0' && c <= '9' {
+            let maj_s: u64 = i
+            let at_boundary: bool = if maj_s == 0u64 {
+                true
+            } else {
+                let prev: u8 = line.byte(maj_s - 1u64)
+                prev == ' ' || prev == 9u8 || prev == 'v' || prev == 'V'
+            }
+            while i < n && line.byte(i) >= '0' && line.byte(i) <= '9' {
+                i += 1u64
+            }
+            let maj_e: u64 = i
+            if at_boundary && maj_e + 1u64 < n && line.byte(maj_e) == '.' {
+                let min_s: u64 = maj_e + 1u64
+                let min_e: u64 = min_s
+                while min_e < n && line.byte(min_e) >= '0' && line.byte(min_e) <= '9' {
+                    min_e += 1u64
+                }
+                if min_e > min_s && min_e + 1u64 < n && line.byte(min_e) == '.' {
+                    let pat_s: u64 = min_e + 1u64
+                    let pat_e: u64 = pat_s
+                    while pat_e < n && line.byte(pat_e) >= '0' && line.byte(pat_e) <= '9' {
+                        pat_e += 1u64
+                    }
+                    if pat_e > pat_s {
+                        if parse_u32_dec_opt(line[maj_s..maj_e]) is .Some(maj) {
+                            if parse_u32_dec_opt(line[min_s..min_e]) is .Some(min) {
+                                if parse_u32_dec_opt(line[pat_s..pat_e]) is .Some(pat) {
+                                    return .Some((maj, min, pat))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+/// Checks whether a `blood --version` line meets Marrow's supported Blood version range and returns `(status, fix)`.
+pub fn check_blood_version_support(ver_line: str) -> (str, str) {
+    match parse_blood_semver(ver_line) {
+        .Some((major, minor, patch)) => {
+            if major == 0u32 && minor == 0u32 {
+                if patch >= 19u32 {
+                    ("ok", "")
+                } else {
+                    ("fail", "upgrade Blood to >= 0.0.19 (run 'blood update')")
+                }
+            } else {
+                ("warn", "untested Blood minor/major release (tested with 0.0.19+)")
+            }
+        },
+        .None => ("warn", "untested Blood minor/major release (tested with 0.0.19+)"),
+    }
+}
+
 priv fn parse_java_major(line: str) -> u32 {
     let n: u64 = line.len()
     let i: u64 = 0u64
@@ -903,7 +982,8 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
     if bres.code == 0u8 {
         let ver: str = doc_first_nonempty_line(bres.stdout)
         if ver.len() == 0u64 { ver = doc_first_nonempty_line(bres.stderr) }
-        push_doctor_check(mut checks, DoctorCheck { name: "blood", status: "ok", detail: "${ver} (${blood_exe})", fix: "" })
+        let (bstatus, bfix): (str, str) = check_blood_version_support(ver)
+        push_doctor_check(mut checks, DoctorCheck { name: "blood", status: bstatus, detail: "${ver} (${blood_exe})", fix: bfix })
     } else {
         push_doctor_check(mut checks, DoctorCheck {
             name: "blood"
@@ -1691,4 +1771,34 @@ test "cmd_doctor_reports_core_artifacts_mvmap_sdk_and_ffmpeg" {
         assert txt.contains("control_json")
     }
     }
+}
+
+test "cmd_doctor_blood_version_support" {
+    assert parse_blood_semver("blood 0.0.18") == .Some((0u32, 0u32, 18u32))
+    assert parse_blood_semver("blood 0.0.19 (#dee9d7ba)") == .Some((0u32, 0u32, 19u32))
+    assert parse_blood_semver("blood 0.0.21 (#8cbab21a)") == .Some((0u32, 0u32, 21u32))
+    assert parse_blood_semver("blood 0.1.0") == .Some((0u32, 1u32, 0u32))
+    assert parse_blood_semver("0.0.21") == .Some((0u32, 0u32, 21u32))
+    assert parse_blood_semver("garbage") is .None
+    assert parse_blood_semver("") is .None
+
+    let (s18, f18): (str, str) = check_blood_version_support("blood 0.0.18")
+    assert s18 == "fail"
+    assert f18 == "upgrade Blood to >= 0.0.19 (run 'blood update')"
+
+    let (s19, f19): (str, str) = check_blood_version_support("blood 0.0.19 (#dee9d7ba)")
+    assert s19 == "ok"
+    assert f19 == ""
+
+    let (s21, f21): (str, str) = check_blood_version_support("blood 0.0.21 (#8cbab21a)")
+    assert s21 == "ok"
+    assert f21 == ""
+
+    let (s010, f010): (str, str) = check_blood_version_support("blood 0.1.0")
+    assert s010 == "warn"
+    assert f010 == "untested Blood minor/major release (tested with 0.0.19+)"
+
+    let (sbad, fbad): (str, str) = check_blood_version_support("garbage")
+    assert sbad == "warn"
+    assert fbad == "untested Blood minor/major release (tested with 0.0.19+)"
 }
