@@ -191,6 +191,12 @@ pub struct ConstDirectives {
     pub center_depth_halflife: f32,
     /// OpenGL internal format (`u16`) for `colortex0..15` (default `FMT_RGBA8`).
     pub colortex_formats: [u16; 16],
+    /// Bitmask of `colortex0..15` cleared each frame (`colortexNClear`, default `0xFFFF`).
+    pub colortex_clear_mask: u16,
+    /// Bitmask of `colortex0..15` with mipmap generation enabled (`colortexNMipmapEnabled`, default `0`).
+    pub colortex_mipmap_mask: u16,
+    /// Per-buffer RGBA clear color for `colortex0..15` (`colortexNClearColor`, default `[0, 0, 0, 0]`).
+    pub colortex_clear_colors: [[f32; 4]; 16],
     /// OpenGL internal format (`u16`) for `shadowcolor0..1` (default `FMT_RGBA8`).
     pub shadowcolor_formats: [u16; 2],
     /// Enables hardware PCF comparison on shadow depth textures (`shadowHardwareFiltering`).
@@ -221,6 +227,18 @@ pub fn ConstDirectives.defaults() -> ConstDirectives {
             FMT_RGBA8, FMT_RGBA8, FMT_RGBA8, FMT_RGBA8,
             FMT_RGBA8, FMT_RGBA8, FMT_RGBA8, FMT_RGBA8,
             FMT_RGBA8, FMT_RGBA8, FMT_RGBA8, FMT_RGBA8,
+        ],
+        colortex_clear_mask: 0xFFFFu16,
+        colortex_mipmap_mask: 0u16,
+        colortex_clear_colors: [
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32],
         ],
         shadowcolor_formats: [FMT_RGBA8, FMT_RGBA8],
         shadow_hardware_filtering: false,
@@ -1599,6 +1617,54 @@ priv fn parse_shadowcolor_format_index(name: [u8]) -> Option<u8> {
     }
 }
 
+/// Maps `<colortex><suffix>` (including legacy aliases such as `gaux1Clear`) to index `0..=15`.
+priv fn parse_colortex_suffix_index(name: [u8], suffix: str) -> Option<u8> {
+    let slen: u64 = suffix.len()
+    if name.len() <= slen || !ends_with_ci(name, suffix) {
+        return .None
+    }
+    parse_colortex_index_bytes(name[0u64..name.len() - slen])
+}
+
+/// Parses a `vec4(s)` or `vec4(r, g, b, a)` constant directive literal.
+priv fn parse_const_vec4(val: [u8]) -> Option<[f32; 4]> {
+    let t: [u8] = std.bytes.trim_ascii(val)
+    if t.len() < 7u64 || !starts_at(t, 0u64, "vec4") {
+        return .None
+    }
+    let lp: u64 = skip_hspace(t, 4u64, t.len())
+    if lp >= t.len() || t[lp] != '(' || t[t.len() - 1u64] != ')' {
+        return .None
+    }
+    let inner: [u8] = t[lp + 1u64..t.len() - 1u64]
+    let comps: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let count: u64 = 0u64
+    let p: u64 = 0u64
+    let n: u64 = inner.len()
+    while p <= n {
+        let comma: u64 = std.bytes.find_byte(inner, p, n, ',')
+        if count >= 4u64 {
+            return .None
+        }
+        let part: str = raw_to_str(std.bytes.trim_ascii(inner[p..comma]))
+        let fv: f32 = parse_glsl_f32(part)?
+        comps[count] = fv
+        count += 1u64
+        if comma >= n {
+            break
+        }
+        p = comma + 1u64
+    }
+    if count == 1u64 {
+        let s: f32 = comps[0u64]
+        .Some([s, s, s, s])
+    } else if count == 4u64 {
+        .Some(comps)
+    } else {
+        .None
+    }
+}
+
 /// Applies a single `const <ty> <name> = <val>;` directive into `out`.
 priv fn apply_const_directive(ty: [u8], name: [u8], val: [u8], mut out: ConstDirectives) {
     if parse_format_const_index(name) is .Some(slot) {
@@ -1610,6 +1676,30 @@ priv fn apply_const_directive(ty: [u8], name: [u8], val: [u8], mut out: ConstDir
     if parse_shadowcolor_format_index(name) is .Some(sc_slot) {
         if parse_colortex_format(raw_to_str(val)) is .Some(fmt) {
             out.shadowcolor_formats[sc_slot.to_u64()] = fmt
+        }
+        return
+    }
+    if parse_colortex_suffix_index(name, "ClearColor") is .Some(cc_slot) {
+        if parse_const_vec4(val) is .Some(rgba) {
+            out.colortex_clear_colors[cc_slot.to_u64()] = rgba
+        }
+        return
+    }
+    if parse_colortex_suffix_index(name, "Clear") is .Some(cl_slot) {
+        let bit: u16 = 1u16 << cl_slot.to_u16()
+        if ascii_eq_ci(val, "true") {
+            out.colortex_clear_mask = out.colortex_clear_mask | bit
+        } else if ascii_eq_ci(val, "false") {
+            out.colortex_clear_mask = out.colortex_clear_mask & (0xFFFFu16 ^ bit)
+        }
+        return
+    }
+    if parse_colortex_suffix_index(name, "MipmapEnabled") is .Some(mm_slot) {
+        let bit: u16 = 1u16 << mm_slot.to_u16()
+        if ascii_eq_ci(val, "true") {
+            out.colortex_mipmap_mask = out.colortex_mipmap_mask | bit
+        } else if ascii_eq_ci(val, "false") {
+            out.colortex_mipmap_mask = out.colortex_mipmap_mask & (0xFFFFu16 ^ bit)
         }
         return
     }
@@ -1731,7 +1821,7 @@ pub fn scan_const_directives(src: str, mut out: ConstDirectives) {
                 let ts: u64 = skip_hspace(active, i + 5u64, an)
                 let te: u64 = scan_ident_end(active, ts, an)
                 let ty: [u8] = active[ts..te]
-                if std.bytes.eq(ty, "int") || std.bytes.eq(ty, "float") || std.bytes.eq(ty, "bool") {
+                if std.bytes.eq(ty, "int") || std.bytes.eq(ty, "float") || std.bytes.eq(ty, "bool") || std.bytes.eq(ty, "vec4") {
                     let ns: u64 = skip_hspace(active, te, an)
                     let ne: u64 = scan_ident_end(active, ns, an)
                     let eq: u64 = skip_hspace(active, ne, an)

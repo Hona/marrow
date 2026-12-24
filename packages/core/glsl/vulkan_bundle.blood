@@ -1,0 +1,1986 @@
+namespace glsl
+
+// Pure-Blood little-endian `BSZP` v1 binary bundle serializer, decoder, and shaderpack ZIP
+// builder for lowered Vulkan GLSL 450 shaderpacks, plus `BSUV` v1 custom-uniform value packing.
+
+/// Little-endian 4-byte magic `"BSZP"` (`0x505A5342`).
+pub const BSZP_MAGIC: u32 = 0x505A_5342u32
+
+/// Current `BSZP` binary format version.
+pub const BSZP_VERSION: u32 = 1u32
+
+/// Little-endian 4-byte magic `"BSUV"` (`0x56555342`) for packed custom-uniform frame values.
+pub const BSUV_MAGIC: u32 = 0x5655_5342u32
+
+/// Current `BSUV` binary format version.
+pub const BSUV_VERSION: u32 = 1u32
+
+/// Maximum decoded `BSZP` bundle size accepted by `decode_bszp` (128 MiB).
+pub const BSZP_MAX_BUNDLE_BYTES: u64 = 134_217_728u64
+
+/// Maximum single custom PNG entry size extracted from a shaderpack ZIP (16 MiB).
+pub const BSZP_MAX_CUSTOM_PNG_BYTES: u64 = 16_777_216u64
+
+/// `BszpHeader.flags` bit 0: keep vanilla directional face lighting (`oldLighting = true`).
+pub const BSZP_FLAG_OLD_LIGHTING: u32 = 1u32
+/// `BszpHeader.flags` bit 1: store AO in vertex color alpha (`separateAo = true`).
+pub const BSZP_FLAG_SEPARATE_AO: u32 = 2u32
+/// `BszpHeader.flags` bit 2: `shadowHardwareFiltering0` enabled.
+pub const BSZP_FLAG_SHADOW_HW_FILTER0: u32 = 4u32
+/// `BszpHeader.flags` bit 3: `shadowHardwareFiltering1` enabled.
+pub const BSZP_FLAG_SHADOW_HW_FILTER1: u32 = 8u32
+/// `BszpHeader.flags` bit 4: bundle contains at least one enabled shadow geometry pass.
+pub const BSZP_FLAG_HAS_SHADOW: u32 = 16u32
+/// `BszpHeader.flags` bit 5: `clouds = off`.
+pub const BSZP_FLAG_CLOUDS_OFF: u32 = 32u32
+/// `BszpHeader.flags` bit 6: `sun = false`.
+pub const BSZP_FLAG_SUN_OFF: u32 = 64u32
+/// `BszpHeader.flags` bit 7: `moon = false`.
+pub const BSZP_FLAG_MOON_OFF: u32 = 128u32
+/// `BszpHeader.flags` bit 8: `vignette = false`.
+pub const BSZP_FLAG_VIGNETTE_OFF: u32 = 256u32
+
+/// `BszpPass.pass_flags` bit 0: `total_bindings > 16` (exceeds Metal 3 slot limit).
+pub const BSZP_PASS_FLAG_EXCEEDS_METAL_16: u8 = 1u8
+
+/// Stage visibility bit 0: used in vertex shader.
+pub const BSZP_STAGE_VERTEX: u8 = 1u8
+/// Stage visibility bit 1: used in fragment shader.
+pub const BSZP_STAGE_FRAGMENT: u8 = 2u8
+
+/// `BszpPass.kind` tag for `setup*` passes.
+pub const BSZP_KIND_SETUP: u8 = 0u8
+/// `BszpPass.kind` tag for `begin*` passes.
+pub const BSZP_KIND_BEGIN: u8 = 1u8
+/// `BszpPass.kind` tag for `shadow*` geometry passes.
+pub const BSZP_KIND_SHADOW: u8 = 2u8
+/// `BszpPass.kind` tag for `shadowcomp*` fullscreen passes.
+pub const BSZP_KIND_SHADOW_COMP: u8 = 3u8
+/// `BszpPass.kind` tag for `prepare*` fullscreen passes.
+pub const BSZP_KIND_PREPARE: u8 = 4u8
+/// `BszpPass.kind` tag for `gbuffers_*` geometry passes.
+pub const BSZP_KIND_GBUFFER: u8 = 5u8
+/// `BszpPass.kind` tag for `deferred*` fullscreen passes.
+pub const BSZP_KIND_DEFERRED: u8 = 6u8
+/// `BszpPass.kind` tag for `composite*` fullscreen passes.
+pub const BSZP_KIND_COMPOSITE: u8 = 7u8
+/// `BszpPass.kind` tag for `final` pass.
+pub const BSZP_KIND_FINAL: u8 = 8u8
+
+/// `BszpPass.draw_mode` tag: no separated per-draw block.
+pub const BSZP_DRAW_NONE: u8 = 0u8
+/// `BszpPass.draw_mode` tag: `MarrowDrawPush` (`layout(push_constant, std140)`).
+pub const BSZP_DRAW_PUSH_CONSTANT: u8 = 1u8
+/// `BszpPass.draw_mode` tag: `MarrowDrawUbo` (`set = 0, binding = draw_binding`).
+pub const BSZP_DRAW_UBO: u8 = 2u8
+
+/// `BszpPass.blend_state` tag: explicitly disabled (`blend.<pass> = off`).
+pub const BSZP_BLEND_OFF: u8 = 0u8
+/// `BszpPass.blend_state` tag: explicitly enabled with `src/dst` factors.
+pub const BSZP_BLEND_ENABLED: u8 = 1u8
+/// `BszpPass.blend_state` tag: no override in `shaders.properties` (use stage default).
+pub const BSZP_BLEND_DEFAULT: u8 = 2u8
+
+/// `BszpBufferSize.mode` tag: full viewport resolution.
+pub const BSZP_SIZE_FULL: u8 = 0u8
+/// `BszpBufferSize.mode` tag: viewport-relative `(scale_x, scale_y)`.
+pub const BSZP_SIZE_RELATIVE: u8 = 1u8
+/// `BszpBufferSize.mode` tag: fixed pixel `(width, height)`.
+pub const BSZP_SIZE_FIXED: u8 = 2u8
+
+priv const BSZP_MAX_PASSES: u32 = 1024u32
+priv const BSZP_MAX_FIELDS: u32 = 16_384u32
+priv const BSZP_MAX_BLOCK_IDS: u32 = 262_144u32
+priv const BSZP_MAX_CUSTOM_TEX: u32 = 512u32
+priv const BSZP_MAX_CUSTOM_UNIF: u32 = 16_384u32
+
+/// Render-target sizing entry for one `colortex0..15` buffer in a `BSZP` bundle.
+@derive(Copy, Eq)
+pub struct BszpBufferSize {
+    /// Sizing mode (`BSZP_SIZE_FULL`, `BSZP_SIZE_RELATIVE`, or `BSZP_SIZE_FIXED`).
+    pub mode: u8,
+    /// Horizontal viewport scale when `mode == BSZP_SIZE_RELATIVE`, else `0.0`.
+    pub scale_x: f32,
+    /// Vertical viewport scale when `mode == BSZP_SIZE_RELATIVE`, else `0.0`.
+    pub scale_y: f32,
+    /// Fixed pixel width when `mode == BSZP_SIZE_FIXED`, else `0`.
+    pub width: u32,
+    /// Fixed pixel height when `mode == BSZP_SIZE_FIXED`, else `0`.
+    pub height: u32,
+}
+
+/// Returns a full-viewport `BszpBufferSize`.
+pub fn BszpBufferSize.full() -> BszpBufferSize {
+    BszpBufferSize {
+        mode: BSZP_SIZE_FULL,
+        scale_x: 0.0f32,
+        scale_y: 0.0f32,
+        width: 0u32,
+        height: 0u32,
+    }
+}
+
+/// Pack-level metadata header stored at the front of a `BSZP` v1 binary bundle.
+@derive(Eq)
+pub struct BszpHeader {
+    /// Format version (`BSZP_VERSION`).
+    pub version: u32,
+    /// Total encoded bundle byte size (filled by `encode_bszp` and verified by `decode_bszp`).
+    pub total_bytes: u32,
+    /// Pack boolean flags (`BSZP_FLAG_*`).
+    pub flags: u32,
+    /// Number of lowered passes in Section 1.
+    pub pass_count: u32,
+    /// Number of `block.properties` entries in Section 2.
+    pub block_id_count: u32,
+    /// Number of embedded custom PNG textures in Section 3.
+    pub custom_texture_count: u32,
+    /// Number of `uniform.*` / `variable.*` custom uniform entries in Section 4.
+    pub custom_uniform_count: u32,
+    /// Caller-supplied pack identifier (for example filename or slug).
+    pub pack_id: str,
+    /// Active profile name (empty string for pack defaults).
+    pub profile_name: str,
+    /// Shadow map resolution in texels.
+    pub shadow_map_res: u32,
+    /// Shadow frustum half-extent in blocks.
+    pub shadow_distance: f32,
+    /// Sun/moon orbit tilt angle in degrees.
+    pub sun_path_rotation_deg: f32,
+    /// Shadow texel-snapping interval in blocks.
+    pub shadow_interval_size: f32,
+    /// Vanilla ambient occlusion strength (`0.0..1.0`).
+    pub ambient_occlusion_level: f32,
+    /// Wetness smoothing half-life in seconds.
+    pub wetness_halflife: f32,
+    /// Dryness smoothing half-life in seconds.
+    pub dryness_halflife: f32,
+    /// Eye brightness smoothing half-life in seconds.
+    pub eye_brightness_halflife: f32,
+    /// Center depth smoothing half-life in seconds.
+    pub center_depth_halflife: f32,
+    /// Procedural `noisetex` resolution in texels.
+    pub noise_tex_res: u32,
+    /// OpenGL internal format (`FMT_*`) for `colortex0..15`.
+    pub colortex_formats: [u16; 16],
+    /// Bitmask of `colortex0..15` cleared each frame.
+    pub colortex_clear_mask: u16,
+    /// Bitmask of `colortex0..15` with mipmap generation enabled.
+    pub colortex_mipmap_mask: u16,
+    /// Per-buffer RGBA clear color for `colortex0..15`.
+    pub colortex_clear_colors: [[f32; 4]; 16],
+    /// OpenGL internal format (`FMT_*`) for `shadowcolor0..1`.
+    pub shadowcolor_formats: [u16; 2],
+    /// Sizing specs for `colortex0..15`.
+    pub colortex_sizes: [BszpBufferSize; 16],
+    /// Byte offset where Section 1 (`passes[]`) starts (populated by `decode_bszp_header`).
+    pub payload_offset: u64,
+}
+
+/// Serialized `std140` member inside a struct-typed `BszpUniformField`.
+@derive(Eq)
+pub struct BszpStructMember {
+    /// Member identifier.
+    pub name: str,
+    /// `VkUniformType.tag` (`0..=25`).
+    pub type_tag: u8,
+    /// `true` when declared as an array.
+    pub is_array: bool,
+    /// Byte offset relative to the enclosing struct.
+    pub offset: u32,
+    /// `std140` byte size.
+    pub size: u32,
+    /// Element count (`1` for non-arrays).
+    pub elem_count: u32,
+    /// `std140` array stride, `16` for non-array matrices, else `0`.
+    pub stride: u32,
+}
+
+/// Serialized `std140` uniform field inside `MarrowIrisUbo`, `MarrowDrawUbo`, or `MarrowDrawPush`.
+@derive(Eq)
+pub struct BszpUniformField {
+    /// Uniform identifier.
+    pub name: str,
+    /// `VkUniformType.tag` (`0..=25`).
+    pub type_tag: u8,
+    /// `true` when declared as an array.
+    pub is_array: bool,
+    /// `true` when classified as a per-draw uniform.
+    pub is_per_draw: bool,
+    /// Stage visibility mask (`BSZP_STAGE_VERTEX | BSZP_STAGE_FRAGMENT`).
+    pub stage_mask: u8,
+    /// Byte offset inside the owning block.
+    pub offset: u32,
+    /// `std140` byte size.
+    pub size: u32,
+    /// Element count (`1` for non-arrays).
+    pub elem_count: u32,
+    /// `std140` array stride, `16` for non-array matrices, else `0`.
+    pub stride: u32,
+    /// Optional stripped GLSL default initializer expression.
+    pub default_str: Option<str>,
+    /// Relative `std140` struct member descriptors when `type_tag == 25` (`.Struct`).
+    pub members: Vec<BszpStructMember>,
+}
+
+/// Serialized `set = 0` sampler binding for one `BszpPass`.
+@derive(Eq)
+pub struct BszpSampler {
+    /// Sampler uniform identifier.
+    pub name: str,
+    /// `set = 0` binding index.
+    pub binding: u32,
+    /// `VkSamplerKind.tag` (`0=sampler2D, 1=isampler2D, 2=usampler2D`).
+    pub kind: u8,
+    /// `true` when lowered from `sampler2DShadow` in at least one stage.
+    pub is_shadow: bool,
+    /// Stage visibility mask (`BSZP_STAGE_*`).
+    pub stage_mask: u8,
+}
+
+/// Serialized active vertex input attribute for one `BszpPass`.
+@derive(Eq)
+pub struct BszpVsInput {
+    /// Attribute identifier.
+    pub name: str,
+    /// Explicit `layout(location = N)`.
+    pub location: u32,
+    /// Consecutive location slots consumed.
+    pub slots: u32,
+    /// `VkUniformType.tag` of the element type.
+    pub type_tag: u8,
+    /// Element count (`1` for non-arrays).
+    pub elem_count: u32,
+}
+
+/// One enabled, lowered Vulkan GLSL 450 shader pass inside a `BSZP` bundle.
+@derive(Eq)
+pub struct BszpPass {
+    /// Canonical stage name (for example `"gbuffers_terrain"`, `"composite1"`, `"final"`).
+    pub name: str,
+    /// Pass phase tag (`BSZP_KIND_*`).
+    pub kind: u8,
+    /// Vertex-input mode tag (`VkVertexInputMode.tag`).
+    pub vertex_mode: u8,
+    /// Active count in `draw_buffers` (`0..=8`).
+    pub draw_buffer_count: u8,
+    /// Logical `colortex` (or `shadowcolor`) target per MRT slot, or `-1`.
+    pub draw_buffers: [i8; 8],
+    /// Bitmask of `colortex0..15` flipped after this pass runs.
+    pub flip_mask: u16,
+    /// Blend override state (`BSZP_BLEND_OFF`, `BSZP_BLEND_ENABLED`, or `BSZP_BLEND_DEFAULT`).
+    pub blend_state: u8,
+    /// Source RGB blend factor (`BLEND_*`).
+    pub blend_src_rgb: u16,
+    /// Destination RGB blend factor (`BLEND_*`).
+    pub blend_dst_rgb: u16,
+    /// Source alpha blend factor (`BLEND_*`).
+    pub blend_src_alpha: u16,
+    /// Destination alpha blend factor (`BLEND_*`).
+    pub blend_dst_alpha: u16,
+    /// Alpha test comparison tag (`0=Off/Unset, 1=Never, 2=Less, 3=Equal, 4=Lequal, 5=Greater, 6=Notequal, 7=Gequal, 8=Always`).
+    pub alpha_test_func: u8,
+    /// Alpha test reference value (`0.0` when unset).
+    pub alpha_test_ref: f32,
+    /// `MarrowIrisUbo` `set = 0` binding, or `-1` when absent.
+    pub ubo_binding: i32,
+    /// 16-byte-aligned `MarrowIrisUbo` byte size.
+    pub ubo_bytes: u32,
+    /// `MarrowIrisUbo` stage visibility mask (`BSZP_STAGE_*`).
+    pub ubo_stage_mask: u8,
+    /// Per-draw block mode (`BSZP_DRAW_NONE`, `BSZP_DRAW_PUSH_CONSTANT`, or `BSZP_DRAW_UBO`).
+    pub draw_mode: u8,
+    /// `MarrowDrawUbo` `set = 0` binding when `draw_mode == BSZP_DRAW_UBO`, else `-1`.
+    pub draw_binding: i32,
+    /// 16-byte-aligned per-draw block byte size.
+    pub draw_bytes: u32,
+    /// Per-draw block stage visibility mask (`BSZP_STAGE_*`).
+    pub draw_stage_mask: u8,
+    /// `marrow_TerrainVertexBuffer` `set = 0` binding, or `-1` when absent.
+    pub terrain_vbuf_binding: i32,
+    /// `marrow_BlockIdLut` `set = 0` binding, or `-1` when absent.
+    pub block_id_lut_binding: i32,
+    /// Total consecutive `set = 0` descriptor bindings allocated.
+    pub total_bindings: u32,
+    /// Pass flags (`BSZP_PASS_FLAG_*`).
+    pub pass_flags: u8,
+    /// `MarrowIrisUbo` `std140` fields.
+    pub uniform_fields: Vec<BszpUniformField>,
+    /// `MarrowDrawPush` or `MarrowDrawUbo` `std140` fields.
+    pub draw_fields: Vec<BszpUniformField>,
+    /// Active `set = 0` 2D sampler bindings.
+    pub samplers: Vec<BszpSampler>,
+    /// Active vertex input attributes.
+    pub vs_inputs: Vec<BszpVsInput>,
+    /// Lowered `#version 450` vertex shader GLSL (UTF-8).
+    pub vs_glsl: str,
+    /// Lowered `#version 450` fragment shader GLSL (UTF-8).
+    pub fs_glsl: str,
+}
+
+/// One `block.properties` mapping entry used to populate `marrow_BlockIdLut`.
+@derive(Eq)
+pub struct BszpBlockIdEntry {
+    /// Namespaced block ID (with optional `:k=v` state filters, for example `"minecraft:tall_grass:half=upper"`).
+    pub block_name: str,
+    /// `mc_Entity.x` block ID (`1..=65535`; `0` is reserved for unmapped `-1`).
+    pub id: u16,
+}
+
+/// One embedded custom 2D PNG texture declared in `shaders.properties`.
+@derive(Eq)
+pub struct BszpCustomTexture {
+    /// Target stage group (for example `"gbuffers"`, `"deferred"`, `"composite"`), or `""` for global `texture.noise`.
+    pub stage: str,
+    /// GLSL sampler uniform name (for example `"noisetex"` or `"gaux4"`).
+    pub sampler_name: str,
+    /// `true` when linear filtering (`blur`) is enabled.
+    pub linear: bool,
+    /// `true` when `CLAMP_TO_EDGE` (`clamp`) is enabled.
+    pub clamp: bool,
+    /// Raw encoded PNG bytes read from the shaderpack archive.
+    pub raw_png_bytes: Vec<u8>,
+}
+
+/// One `uniform.<type>.<name>` or `variable.<type>.<name>` expression declaration from `shaders.properties`.
+@derive(Eq)
+pub struct BszpCustomUniform {
+    /// Declared uniform or variable identifier.
+    pub name: str,
+    /// `VkUniformType.tag` (`0=float, 1=vec2, 2=vec3, 3=vec4, 4=int, 12=bool`).
+    pub type_tag: u8,
+    /// `true` for `variable.*` intermediate declarations, `false` for exported `uniform.*`.
+    pub is_variable: bool,
+    /// Expression string with OptiFine/Iris enum constants resolved.
+    pub expr_str: str,
+}
+
+/// Complete decoded or ready-to-encode `BSZP` v1 shaderpack bundle.
+@derive(Eq)
+pub struct BszpBundle {
+    /// Pack-level metadata header.
+    pub header: BszpHeader,
+    /// Enabled lowered passes in canonical execution order.
+    pub passes: Vec<BszpPass>,
+    /// `block.properties` mappings for `marrow_BlockIdLut`.
+    pub block_id_entries: Vec<BszpBlockIdEntry>,
+    /// Embedded custom 2D PNG textures.
+    pub custom_textures: Vec<BszpCustomTexture>,
+    /// Custom uniform and variable expression entries.
+    pub custom_uniforms: Vec<BszpCustomUniform>,
+}
+
+/// Errors returned while decoding a `BSZP` v1 binary buffer.
+@derive(Eq)
+pub enum BszpError {
+    /// Input ended before the expected field completed.
+    Truncated,
+    /// Leading 4 bytes did not equal `BSZP_MAGIC`.
+    BadMagic {
+        /// Observed little-endian magic word.
+        found: u32,
+    },
+    /// Format version is unsupported.
+    UnsupportedVersion {
+        /// Observed version word.
+        found: u32,
+    },
+    /// Header `total_bytes` did not match the input buffer length or exceeded `BSZP_MAX_BUNDLE_BYTES`.
+    BadLength {
+        /// Declared `total_bytes` in the header.
+        declared: u32,
+        /// Actual input slice length.
+        actual: u64,
+    },
+    /// A section or array count exceeded safety limits.
+    CountTooLarge {
+        /// Name of the offending count field.
+        field: str,
+        /// Observed count.
+        count: u32,
+    },
+    /// An enum or tag byte was outside its valid range.
+    InvalidTag {
+        /// Name of the offending tag field.
+        field: str,
+        /// Observed tag byte.
+        tag: u8,
+    },
+    /// A length-prefixed string was not valid UTF-8.
+    InvalidUtf8,
+    /// Unconsumed trailing bytes remained after Section 4.
+    TrailingBytes {
+        /// Number of extra bytes remaining.
+        remaining: u64,
+    },
+}
+
+/// Options controlling `build_bszp_from_zip`.
+@derive(Copy, Eq)
+pub struct BszpBuildOpts {
+    /// Packed `MC_VERSION` (`0` selects `DEFAULT_MC_VERSION_264`).
+    pub mc_version: u32,
+    /// Per-draw uniform placement policy.
+    pub draw_uniform_mode: VkDrawUniformMode,
+    /// Maximum permitted fragment color attachments (for example `VK_RENDERPEARL_MAX_COLOR_ATTACHMENTS = 4`).
+    pub max_color_attachments: u32,
+    /// Remap vertex `gl_Position.z` from `[-w, w]` to `[0, w]`.
+    pub remap_gl_z_to_zero_one: bool,
+    /// Define `IS_IRIS` during preprocessing when `true`.
+    pub is_iris: bool,
+    /// Host OS macro tag.
+    pub os: BuiltinOsTag,
+    /// Host GPU vendor macro tag.
+    pub vendor: BuiltinVendorTag,
+    /// Optional PBR capability macros.
+    pub pbr: PbrMapMacros,
+    /// When `true`, skip passes that fail lowering (recording them in `skipped_passes`) instead of aborting.
+    pub skip_failed_passes: bool,
+}
+
+/// Returns default `BszpBuildOpts` targeting MC `26.4.1`, `PushConstantOrDrawUbo`, and 8 MRTs.
+pub fn BszpBuildOpts.defaults() -> BszpBuildOpts {
+    BszpBuildOpts {
+        mc_version: DEFAULT_MC_VERSION_264,
+        draw_uniform_mode: .PushConstantOrDrawUbo,
+        max_color_attachments: VK_DEFAULT_MAX_COLOR_ATTACHMENTS,
+        remap_gl_z_to_zero_one: true,
+        is_iris: false,
+        os: .None,
+        vendor: .None,
+        pbr: PbrMapMacros.none(),
+        skip_failed_passes: false,
+    }
+}
+
+/// Errors returned by `build_bszp_from_zip`.
+@derive(Eq)
+pub enum BszpBuildError {
+    /// Loading or compiling the shaderpack ZIP failed.
+    Pack {
+        /// Underlying `GlslErr`.
+        err: GlslErr,
+    },
+    /// Lowering a pass to Vulkan GLSL 450 failed (when `skip_failed_passes == false`).
+    Lower {
+        /// Stage name of the failing pass.
+        stage: str,
+        /// Underlying `VkLowerError`.
+        err: VkLowerError,
+    },
+    /// A custom texture entry in the ZIP could not be read safely.
+    BadTexture {
+        /// Offending archive-relative texture path.
+        path: str,
+    },
+}
+
+/// Output of `build_bszp_from_zip`.
+pub struct BszpBuildResult {
+    /// Constructed `BSZP` bundle ready for `encode_bszp`.
+    pub bundle: BszpBundle,
+    /// Encoded `BSZP` v1 little-endian bytes.
+    pub bytes: Vec<u8>,
+    /// Passes skipped because `skip_failed_passes == true` and lowering failed.
+    pub skipped_passes: Vec<(str, VkLowerError)>,
+    /// Non-fatal diagnostics gathered while building the bundle.
+    pub warnings: Vec<str>,
+}
+
+// ============================================================================
+// Bit-exact integer/float & cursor helpers
+// ============================================================================
+
+priv fn bszp_i32_to_u32(v: i32) -> u32 {
+    if v >= 0i32 {
+        v.to_u32()
+    } else {
+        let neg: u64 = (0i64 - v.to_i64()).to_u64()
+        (0x1_0000_0000u64 - neg).to_u32()
+    }
+}
+
+priv fn bszp_u32_to_i32(u: u32) -> i32 {
+    if u <= 0x7FFF_FFFFu32 {
+        u.to_i32()
+    } else {
+        let neg: i64 = (0x1_0000_0000u64 - u.to_u64()).to_i64()
+        (0i64 - neg).to_i32()
+    }
+}
+
+priv fn bszp_i8_to_u8(v: i8) -> u8 {
+    if v >= 0i8 {
+        v.to_u8()
+    } else {
+        let neg: u16 = (0i16 - v.to_i16()).to_u16()
+        (256u16 - neg).to_u8()
+    }
+}
+
+priv fn bszp_u8_to_i8(u: u8) -> i8 {
+    if u <= 127u8 {
+        u.to_i8()
+    } else {
+        let neg: i16 = (256u16 - u.to_u16()).to_i16()
+        (0i16 - neg).to_i8()
+    }
+}
+
+priv fn bszp_f32_to_i32_sat(v: f32) -> i32 {
+    if !std.f32.is_finite(v) {
+        0i32
+    } else if v >= 2_147_483_520.0f32 {
+        2_147_483_647i32
+    } else if v <= -2_147_483_648.0f32 {
+        -2_147_483_648i32
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn bszp_push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(v.to_bits())
+}
+
+priv fn bszp_push_i32(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_le(bszp_i32_to_u32(v))
+}
+
+priv fn bszp_push_str(mut b: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw)
+}
+
+priv fn bszp_push_blob(mut b: std.bytes.Bytes, raw: [u8]) {
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw)
+}
+
+priv fn bszp_read_u8(raw: [u8], mut pos: u64) -> Result<u8, BszpError> {
+    if pos >= raw.len() { return .Err(.Truncated) }
+    let v: u8 = raw[pos]
+    pos += 1u64
+    .Ok(v)
+}
+
+priv fn bszp_read_u16(raw: [u8], mut pos: u64) -> Result<u16, BszpError> {
+    if raw.len() - pos < 2u64 { return .Err(.Truncated) }
+    let v: u16 = raw[pos].to_u16() | (raw[pos + 1u64].to_u16() << 8u16)
+    pos += 2u64
+    .Ok(v)
+}
+
+priv fn bszp_read_u32(raw: [u8], mut pos: u64) -> Result<u32, BszpError> {
+    if raw.len() - pos < 4u64 { return .Err(.Truncated) }
+    let v: u32 = raw[pos].to_u32()
+        | (raw[pos + 1u64].to_u32() << 8u32)
+        | (raw[pos + 2u64].to_u32() << 16u32)
+        | (raw[pos + 3u64].to_u32() << 24u32)
+    pos += 4u64
+    .Ok(v)
+}
+
+priv fn bszp_read_i32(raw: [u8], mut pos: u64) -> Result<i32, BszpError> {
+    let u: u32 = bszp_read_u32(raw, mut pos)?
+    .Ok(bszp_u32_to_i32(u))
+}
+
+priv fn bszp_read_f32(raw: [u8], mut pos: u64) -> Result<f32, BszpError> {
+    let u: u32 = bszp_read_u32(raw, mut pos)?
+    .Ok(std.f32.from_bits(u))
+}
+
+priv fn bszp_read_bool(raw: [u8], mut pos: u64, field: str) -> Result<bool, BszpError> {
+    let v: u8 = bszp_read_u8(raw, mut pos)?
+    if v == 0u8 { .Ok(false) }
+    else if v == 1u8 { .Ok(true) }
+    else { .Err(.InvalidTag { field: field.clone(), tag: v }) }
+}
+
+priv fn bszp_read_str(raw: [u8], mut pos: u64) -> Result<str, BszpError> {
+    let len: u64 = bszp_read_u32(raw, mut pos)?.to_u64()
+    if raw.len() - pos < len { return .Err(.Truncated) }
+    let slice: [u8] = raw[pos..pos + len]
+    pos += len
+    try {
+        .Ok(std.text.from_utf8_slice(slice)?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn bszp_read_blob(raw: [u8], mut pos: u64) -> Result<Vec<u8>, BszpError> {
+    let len: u64 = bszp_read_u32(raw, mut pos)?.to_u64()
+    if raw.len() - pos < len { return .Err(.Truncated) }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(raw[pos + i])
+        i += 1u64
+    }
+    pos += len
+    .Ok(move out)
+}
+
+// ============================================================================
+// Encoder & decoder
+// ============================================================================
+
+priv fn bszp_encode_field(mut b: std.bytes.Bytes, f: BszpUniformField) {
+    bszp_push_str(mut b, f.name)
+    b.push_byte(f.type_tag)
+    b.push_byte(if f.is_array { 1u8 } else { 0u8 })
+    b.push_byte(if f.is_per_draw { 1u8 } else { 0u8 })
+    b.push_byte(f.stage_mask)
+    b.push_u32_le(f.offset)
+    b.push_u32_le(f.size)
+    b.push_u32_le(f.elem_count)
+    b.push_u32_le(f.stride)
+    match f.default_str {
+        .Some(ds) => {
+            b.push_byte(1u8)
+            bszp_push_str(mut b, ds)
+        },
+        .None => {
+            b.push_byte(0u8)
+            b.push_u32_le(0u32)
+        },
+    }
+    b.push_u32_le(f.members.len().to_u32())
+    let mi: u64 = 0u64
+    while mi < f.members.len() {
+        bszp_push_str(mut b, f.members[mi].name)
+        b.push_byte(f.members[mi].type_tag)
+        b.push_byte(if f.members[mi].is_array { 1u8 } else { 0u8 })
+        b.push_u32_le(f.members[mi].offset)
+        b.push_u32_le(f.members[mi].size)
+        b.push_u32_le(f.members[mi].elem_count)
+        b.push_u32_le(f.members[mi].stride)
+        mi += 1u64
+    }
+}
+
+priv fn bszp_decode_field(raw: [u8], mut pos: u64) -> Result<BszpUniformField, BszpError> {
+    let name: str = bszp_read_str(raw, mut pos)?
+    let type_tag: u8 = bszp_read_u8(raw, mut pos)?
+    if VkUniformType.from_tag(type_tag) is .None {
+        return .Err(.InvalidTag { field: "uniform.type_tag", tag: type_tag })
+    }
+    let is_array: bool = bszp_read_bool(raw, mut pos, "uniform.is_array")?
+    let is_per_draw: bool = bszp_read_bool(raw, mut pos, "uniform.is_per_draw")?
+    let stage_mask: u8 = bszp_read_u8(raw, mut pos)?
+    let offset: u32 = bszp_read_u32(raw, mut pos)?
+    let size: u32 = bszp_read_u32(raw, mut pos)?
+    let elem_count: u32 = bszp_read_u32(raw, mut pos)?
+    let stride: u32 = bszp_read_u32(raw, mut pos)?
+    let has_def: bool = bszp_read_bool(raw, mut pos, "uniform.has_default")?
+    let def_raw: str = bszp_read_str(raw, mut pos)?
+    let default_str: Option<str> = if has_def { .Some(move def_raw) } else { .None }
+    let mcnt: u32 = bszp_read_u32(raw, mut pos)?
+    if mcnt > BSZP_MAX_FIELDS {
+        return .Err(.CountTooLarge { field: "uniform.member_count", count: mcnt })
+    }
+    let members: Vec<BszpStructMember> = Vec.with_capacity<BszpStructMember>(mcnt.to_u64())
+    let mi: u32 = 0u32
+    while mi < mcnt {
+        let mn: str = bszp_read_str(raw, mut pos)?
+        let mt: u8 = bszp_read_u8(raw, mut pos)?
+        if VkUniformType.from_tag(mt) is .None {
+            return .Err(.InvalidTag { field: "member.type_tag", tag: mt })
+        }
+        let ma: bool = bszp_read_bool(raw, mut pos, "member.is_array")?
+        let mo: u32 = bszp_read_u32(raw, mut pos)?
+        let ms: u32 = bszp_read_u32(raw, mut pos)?
+        let me: u32 = bszp_read_u32(raw, mut pos)?
+        let mst: u32 = bszp_read_u32(raw, mut pos)?
+        members.push(BszpStructMember {
+            name: move mn,
+            type_tag: mt,
+            is_array: ma,
+            offset: mo,
+            size: ms,
+            elem_count: me,
+            stride: mst,
+        })
+        mi += 1u32
+    }
+    .Ok(BszpUniformField {
+        name: move name,
+        type_tag: type_tag,
+        is_array: is_array,
+        is_per_draw: is_per_draw,
+        stage_mask: stage_mask,
+        offset: offset,
+        size: size,
+        elem_count: elem_count,
+        stride: stride,
+        default_str: move default_str,
+        members: move members,
+    })
+}
+
+/// Encodes `bundle` into a self-contained little-endian `BSZP` v1 byte vector.
+pub fn encode_bszp(bundle: BszpBundle) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let h: BszpHeader = bundle.header
+    // Preamble (32 bytes).
+    b.push_u32_le(BSZP_MAGIC)
+    b.push_u32_le(BSZP_VERSION)
+    b.push_u32_le(0u32) // total_bytes patched below
+    b.push_u32_le(h.flags)
+    b.push_u32_le(bundle.passes.len().to_u32())
+    b.push_u32_le(bundle.block_id_entries.len().to_u32())
+    b.push_u32_le(bundle.custom_textures.len().to_u32())
+    b.push_u32_le(bundle.custom_uniforms.len().to_u32())
+
+    bszp_push_str(mut b, h.pack_id)
+    bszp_push_str(mut b, h.profile_name)
+
+    // Scalar directives (40 bytes).
+    b.push_u32_le(h.shadow_map_res)
+    bszp_push_f32(mut b, h.shadow_distance)
+    bszp_push_f32(mut b, h.sun_path_rotation_deg)
+    bszp_push_f32(mut b, h.shadow_interval_size)
+    bszp_push_f32(mut b, h.ambient_occlusion_level)
+    bszp_push_f32(mut b, h.wetness_halflife)
+    bszp_push_f32(mut b, h.dryness_halflife)
+    bszp_push_f32(mut b, h.eye_brightness_halflife)
+    bszp_push_f32(mut b, h.center_depth_halflife)
+    b.push_u32_le(h.noise_tex_res)
+
+    // Render-target tables (488 bytes).
+    let i: u64 = 0u64
+    while i < 16u64 {
+        b.push_u16_le(h.colortex_formats[i])
+        i += 1u64
+    }
+    b.push_u16_le(h.colortex_clear_mask)
+    b.push_u16_le(h.colortex_mipmap_mask)
+    i = 0u64
+    while i < 16u64 {
+        bszp_push_f32(mut b, h.colortex_clear_colors[i][0u64])
+        bszp_push_f32(mut b, h.colortex_clear_colors[i][1u64])
+        bszp_push_f32(mut b, h.colortex_clear_colors[i][2u64])
+        bszp_push_f32(mut b, h.colortex_clear_colors[i][3u64])
+        i += 1u64
+    }
+    b.push_u16_le(h.shadowcolor_formats[0u64])
+    b.push_u16_le(h.shadowcolor_formats[1u64])
+    i = 0u64
+    while i < 16u64 {
+        let sz: BszpBufferSize = h.colortex_sizes[i]
+        b.push_byte(sz.mode)
+        b.push_byte(0u8)
+        b.push_byte(0u8)
+        b.push_byte(0u8)
+        if sz.mode == BSZP_SIZE_RELATIVE {
+            bszp_push_f32(mut b, sz.scale_x)
+            bszp_push_f32(mut b, sz.scale_y)
+        } else if sz.mode == BSZP_SIZE_FIXED {
+            b.push_u32_le(sz.width)
+            b.push_u32_le(sz.height)
+        } else {
+            b.push_u32_le(0u32)
+            b.push_u32_le(0u32)
+        }
+        i += 1u64
+    }
+
+    // Section 1: passes.
+    let pi: u64 = 0u64
+    while pi < bundle.passes.len() {
+        bszp_push_str(mut b, bundle.passes[pi].name)
+        b.push_byte(bundle.passes[pi].kind)
+        b.push_byte(bundle.passes[pi].vertex_mode)
+        b.push_byte(bundle.passes[pi].draw_buffer_count)
+        let di: u64 = 0u64
+        while di < 8u64 {
+            b.push_byte(bszp_i8_to_u8(bundle.passes[pi].draw_buffers[di]))
+            di += 1u64
+        }
+        b.push_u16_le(bundle.passes[pi].flip_mask)
+        b.push_byte(bundle.passes[pi].blend_state)
+        b.push_u16_le(bundle.passes[pi].blend_src_rgb)
+        b.push_u16_le(bundle.passes[pi].blend_dst_rgb)
+        b.push_u16_le(bundle.passes[pi].blend_src_alpha)
+        b.push_u16_le(bundle.passes[pi].blend_dst_alpha)
+        b.push_byte(bundle.passes[pi].alpha_test_func)
+        bszp_push_f32(mut b, bundle.passes[pi].alpha_test_ref)
+        bszp_push_i32(mut b, bundle.passes[pi].ubo_binding)
+        b.push_u32_le(bundle.passes[pi].ubo_bytes)
+        b.push_byte(bundle.passes[pi].ubo_stage_mask)
+        b.push_byte(bundle.passes[pi].draw_mode)
+        bszp_push_i32(mut b, bundle.passes[pi].draw_binding)
+        b.push_u32_le(bundle.passes[pi].draw_bytes)
+        b.push_byte(bundle.passes[pi].draw_stage_mask)
+        bszp_push_i32(mut b, bundle.passes[pi].terrain_vbuf_binding)
+        bszp_push_i32(mut b, bundle.passes[pi].block_id_lut_binding)
+        b.push_u32_le(bundle.passes[pi].total_bindings)
+        b.push_byte(bundle.passes[pi].pass_flags)
+
+        b.push_u32_le(bundle.passes[pi].uniform_fields.len().to_u32())
+        let fi: u64 = 0u64
+        while fi < bundle.passes[pi].uniform_fields.len() {
+            bszp_encode_field(mut b, bundle.passes[pi].uniform_fields[fi])
+            fi += 1u64
+        }
+        b.push_u32_le(bundle.passes[pi].draw_fields.len().to_u32())
+        fi = 0u64
+        while fi < bundle.passes[pi].draw_fields.len() {
+            bszp_encode_field(mut b, bundle.passes[pi].draw_fields[fi])
+            fi += 1u64
+        }
+        b.push_u32_le(bundle.passes[pi].samplers.len().to_u32())
+        let si: u64 = 0u64
+        while si < bundle.passes[pi].samplers.len() {
+            bszp_push_str(mut b, bundle.passes[pi].samplers[si].name)
+            b.push_u32_le(bundle.passes[pi].samplers[si].binding)
+            b.push_byte(bundle.passes[pi].samplers[si].kind)
+            b.push_byte(if bundle.passes[pi].samplers[si].is_shadow { 1u8 } else { 0u8 })
+            b.push_byte(bundle.passes[pi].samplers[si].stage_mask)
+            si += 1u64
+        }
+        b.push_u32_le(bundle.passes[pi].vs_inputs.len().to_u32())
+        let vi: u64 = 0u64
+        while vi < bundle.passes[pi].vs_inputs.len() {
+            bszp_push_str(mut b, bundle.passes[pi].vs_inputs[vi].name)
+            b.push_u32_le(bundle.passes[pi].vs_inputs[vi].location)
+            b.push_u32_le(bundle.passes[pi].vs_inputs[vi].slots)
+            b.push_byte(bundle.passes[pi].vs_inputs[vi].type_tag)
+            b.push_u32_le(bundle.passes[pi].vs_inputs[vi].elem_count)
+            vi += 1u64
+        }
+        bszp_push_str(mut b, bundle.passes[pi].vs_glsl)
+        bszp_push_str(mut b, bundle.passes[pi].fs_glsl)
+        pi += 1u64
+    }
+
+    // Section 2: block_id_entries.
+    let bi: u64 = 0u64
+    while bi < bundle.block_id_entries.len() {
+        bszp_push_str(mut b, bundle.block_id_entries[bi].block_name)
+        b.push_u16_le(bundle.block_id_entries[bi].id)
+        bi += 1u64
+    }
+
+    // Section 3: custom_textures.
+    let ti: u64 = 0u64
+    while ti < bundle.custom_textures.len() {
+        bszp_push_str(mut b, bundle.custom_textures[ti].stage)
+        bszp_push_str(mut b, bundle.custom_textures[ti].sampler_name)
+        b.push_byte(if bundle.custom_textures[ti].linear { 1u8 } else { 0u8 })
+        b.push_byte(if bundle.custom_textures[ti].clamp { 1u8 } else { 0u8 })
+        bszp_push_blob(mut b, bundle.custom_textures[ti].raw_png_bytes.view_of())
+        ti += 1u64
+    }
+
+    // Section 4: custom_uniforms.
+    let ci: u64 = 0u64
+    while ci < bundle.custom_uniforms.len() {
+        bszp_push_str(mut b, bundle.custom_uniforms[ci].name)
+        b.push_byte(bundle.custom_uniforms[ci].type_tag)
+        b.push_byte(if bundle.custom_uniforms[ci].is_variable { 1u8 } else { 0u8 })
+        bszp_push_str(mut b, bundle.custom_uniforms[ci].expr_str)
+        ci += 1u64
+    }
+
+    let out: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    let total: u32 = out.len().to_u32()
+    out[8u64] = (total & 0xFFu32).to_u8()
+    out[9u64] = ((total >> 8u32) & 0xFFu32).to_u8()
+    out[10u64] = ((total >> 16u32) & 0xFFu32).to_u8()
+    out[11u64] = ((total >> 24u32) & 0xFFu32).to_u8()
+    out
+}
+
+/// Decodes and validates only the `BSZP` v1 header and pack metadata (without reading passes or PNGs).
+/// Accepts a header-only prefix slice as long as `total_bytes <= BSZP_MAX_BUNDLE_BYTES`.
+pub fn decode_bszp_header(raw: [u8]) -> Result<BszpHeader, BszpError> {
+    let pos: u64 = 0u64
+    let magic: u32 = bszp_read_u32(raw, mut pos)?
+    if magic != BSZP_MAGIC {
+        return .Err(.BadMagic { found: magic })
+    }
+    let version: u32 = bszp_read_u32(raw, mut pos)?
+    if version != BSZP_VERSION {
+        return .Err(.UnsupportedVersion { found: version })
+    }
+    let total_bytes: u32 = bszp_read_u32(raw, mut pos)?
+    if total_bytes.to_u64() > BSZP_MAX_BUNDLE_BYTES {
+        return .Err(.BadLength { declared: total_bytes, actual: raw.len() })
+    }
+    let flags: u32 = bszp_read_u32(raw, mut pos)?
+    let pass_count: u32 = bszp_read_u32(raw, mut pos)?
+    let block_id_count: u32 = bszp_read_u32(raw, mut pos)?
+    let custom_texture_count: u32 = bszp_read_u32(raw, mut pos)?
+    let custom_uniform_count: u32 = bszp_read_u32(raw, mut pos)?
+    if pass_count > BSZP_MAX_PASSES {
+        return .Err(.CountTooLarge { field: "pass_count", count: pass_count })
+    }
+    if block_id_count > BSZP_MAX_BLOCK_IDS {
+        return .Err(.CountTooLarge { field: "block_id_count", count: block_id_count })
+    }
+    if custom_texture_count > BSZP_MAX_CUSTOM_TEX {
+        return .Err(.CountTooLarge { field: "custom_texture_count", count: custom_texture_count })
+    }
+    if custom_uniform_count > BSZP_MAX_CUSTOM_UNIF {
+        return .Err(.CountTooLarge { field: "custom_uniform_count", count: custom_uniform_count })
+    }
+
+    let pack_id: str = bszp_read_str(raw, mut pos)?
+    let profile_name: str = bszp_read_str(raw, mut pos)?
+
+    let shadow_map_res: u32 = bszp_read_u32(raw, mut pos)?
+    let shadow_distance: f32 = bszp_read_f32(raw, mut pos)?
+    let sun_path_rotation_deg: f32 = bszp_read_f32(raw, mut pos)?
+    let shadow_interval_size: f32 = bszp_read_f32(raw, mut pos)?
+    let ambient_occlusion_level: f32 = bszp_read_f32(raw, mut pos)?
+    let wetness_halflife: f32 = bszp_read_f32(raw, mut pos)?
+    let dryness_halflife: f32 = bszp_read_f32(raw, mut pos)?
+    let eye_brightness_halflife: f32 = bszp_read_f32(raw, mut pos)?
+    let center_depth_halflife: f32 = bszp_read_f32(raw, mut pos)?
+    let noise_tex_res: u32 = bszp_read_u32(raw, mut pos)?
+
+    let colortex_formats: [u16; 16] = [FMT_RGBA8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        colortex_formats[i] = bszp_read_u16(raw, mut pos)?
+        i += 1u64
+    }
+    let colortex_clear_mask: u16 = bszp_read_u16(raw, mut pos)?
+    let colortex_mipmap_mask: u16 = bszp_read_u16(raw, mut pos)?
+    let colortex_clear_colors: [[f32; 4]; 16] = [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 16]
+    i = 0u64
+    while i < 16u64 {
+        let r: f32 = bszp_read_f32(raw, mut pos)?
+        let g: f32 = bszp_read_f32(raw, mut pos)?
+        let bl: f32 = bszp_read_f32(raw, mut pos)?
+        let a: f32 = bszp_read_f32(raw, mut pos)?
+        colortex_clear_colors[i] = [r, g, bl, a]
+        i += 1u64
+    }
+    let sc0: u16 = bszp_read_u16(raw, mut pos)?
+    let sc1: u16 = bszp_read_u16(raw, mut pos)?
+    let colortex_sizes: [BszpBufferSize; 16] = [BszpBufferSize.full(); 16]
+    i = 0u64
+    while i < 16u64 {
+        let mode: u8 = bszp_read_u8(raw, mut pos)?
+        let _: u8 = bszp_read_u8(raw, mut pos)?
+        let _: u8 = bszp_read_u8(raw, mut pos)?
+        let _: u8 = bszp_read_u8(raw, mut pos)?
+        let a: u32 = bszp_read_u32(raw, mut pos)?
+        let b: u32 = bszp_read_u32(raw, mut pos)?
+        if mode == BSZP_SIZE_FULL {
+            colortex_sizes[i] = BszpBufferSize.full()
+        } else if mode == BSZP_SIZE_RELATIVE {
+            colortex_sizes[i] = BszpBufferSize {
+                mode: BSZP_SIZE_RELATIVE,
+                scale_x: std.f32.from_bits(a),
+                scale_y: std.f32.from_bits(b),
+                width: 0u32,
+                height: 0u32,
+            }
+        } else if mode == BSZP_SIZE_FIXED {
+            colortex_sizes[i] = BszpBufferSize {
+                mode: BSZP_SIZE_FIXED,
+                scale_x: 0.0f32,
+                scale_y: 0.0f32,
+                width: a,
+                height: b,
+            }
+        } else {
+            return .Err(.InvalidTag { field: "colortex_size.mode", tag: mode })
+        }
+        i += 1u64
+    }
+
+    .Ok(BszpHeader {
+        version: version,
+        total_bytes: total_bytes,
+        flags: flags,
+        pass_count: pass_count,
+        block_id_count: block_id_count,
+        custom_texture_count: custom_texture_count,
+        custom_uniform_count: custom_uniform_count,
+        pack_id: move pack_id,
+        profile_name: move profile_name,
+        shadow_map_res: shadow_map_res,
+        shadow_distance: shadow_distance,
+        sun_path_rotation_deg: sun_path_rotation_deg,
+        shadow_interval_size: shadow_interval_size,
+        ambient_occlusion_level: ambient_occlusion_level,
+        wetness_halflife: wetness_halflife,
+        dryness_halflife: dryness_halflife,
+        eye_brightness_halflife: eye_brightness_halflife,
+        center_depth_halflife: center_depth_halflife,
+        noise_tex_res: noise_tex_res,
+        colortex_formats: colortex_formats,
+        colortex_clear_mask: colortex_clear_mask,
+        colortex_mipmap_mask: colortex_mipmap_mask,
+        colortex_clear_colors: colortex_clear_colors,
+        shadowcolor_formats: [sc0, sc1],
+        colortex_sizes: colortex_sizes,
+        payload_offset: pos,
+    })
+}
+
+/// Decodes and strictly validates a complete `BSZP` v1 binary bundle.
+pub fn decode_bszp(raw: [u8]) -> Result<BszpBundle, BszpError> {
+    let header: BszpHeader = decode_bszp_header(raw)?
+    if header.total_bytes.to_u64() != raw.len() {
+        return .Err(.BadLength { declared: header.total_bytes, actual: raw.len() })
+    }
+    let pos: u64 = header.payload_offset
+
+    let passes: Vec<BszpPass> = Vec.with_capacity<BszpPass>(header.pass_count.to_u64())
+    let pi: u32 = 0u32
+    while pi < header.pass_count {
+        let name: str = bszp_read_str(raw, mut pos)?
+        let kind: u8 = bszp_read_u8(raw, mut pos)?
+        if kind > BSZP_KIND_FINAL {
+            return .Err(.InvalidTag { field: "pass.kind", tag: kind })
+        }
+        let vertex_mode: u8 = bszp_read_u8(raw, mut pos)?
+        if VkVertexInputMode.from_tag(vertex_mode) is .None {
+            return .Err(.InvalidTag { field: "pass.vertex_mode", tag: vertex_mode })
+        }
+        let db_cnt: u8 = bszp_read_u8(raw, mut pos)?
+        if db_cnt > 8u8 {
+            return .Err(.InvalidTag { field: "pass.draw_buffer_count", tag: db_cnt })
+        }
+        let dbs: [i8; 8] = [-1i8; 8]
+        let di: u64 = 0u64
+        while di < 8u64 {
+            dbs[di] = bszp_u8_to_i8(bszp_read_u8(raw, mut pos)?)
+            di += 1u64
+        }
+        let flip_mask: u16 = bszp_read_u16(raw, mut pos)?
+        let blend_state: u8 = bszp_read_u8(raw, mut pos)?
+        if blend_state > BSZP_BLEND_DEFAULT {
+            return .Err(.InvalidTag { field: "pass.blend_state", tag: blend_state })
+        }
+        let b_sr: u16 = bszp_read_u16(raw, mut pos)?
+        let b_dr: u16 = bszp_read_u16(raw, mut pos)?
+        let b_sa: u16 = bszp_read_u16(raw, mut pos)?
+        let b_da: u16 = bszp_read_u16(raw, mut pos)?
+        let at_func: u8 = bszp_read_u8(raw, mut pos)?
+        if at_func > 8u8 {
+            return .Err(.InvalidTag { field: "pass.alpha_test_func", tag: at_func })
+        }
+        let at_ref: f32 = bszp_read_f32(raw, mut pos)?
+        let ubo_binding: i32 = bszp_read_i32(raw, mut pos)?
+        let ubo_bytes: u32 = bszp_read_u32(raw, mut pos)?
+        let ubo_stage_mask: u8 = bszp_read_u8(raw, mut pos)?
+        let draw_mode: u8 = bszp_read_u8(raw, mut pos)?
+        if draw_mode > BSZP_DRAW_UBO {
+            return .Err(.InvalidTag { field: "pass.draw_mode", tag: draw_mode })
+        }
+        let draw_binding: i32 = bszp_read_i32(raw, mut pos)?
+        let draw_bytes: u32 = bszp_read_u32(raw, mut pos)?
+        let draw_stage_mask: u8 = bszp_read_u8(raw, mut pos)?
+        let tvb: i32 = bszp_read_i32(raw, mut pos)?
+        let blb: i32 = bszp_read_i32(raw, mut pos)?
+        let total_bindings: u32 = bszp_read_u32(raw, mut pos)?
+        let pass_flags: u8 = bszp_read_u8(raw, mut pos)?
+
+        let ufc: u32 = bszp_read_u32(raw, mut pos)?
+        if ufc > BSZP_MAX_FIELDS {
+            return .Err(.CountTooLarge { field: "uniform_field_count", count: ufc })
+        }
+        let ufields: Vec<BszpUniformField> = Vec.with_capacity<BszpUniformField>(ufc.to_u64())
+        let fi: u32 = 0u32
+        while fi < ufc {
+            ufields.push(bszp_decode_field(raw, mut pos)?)
+            fi += 1u32
+        }
+        let dfc: u32 = bszp_read_u32(raw, mut pos)?
+        if dfc > BSZP_MAX_FIELDS {
+            return .Err(.CountTooLarge { field: "draw_field_count", count: dfc })
+        }
+        let dfields: Vec<BszpUniformField> = Vec.with_capacity<BszpUniformField>(dfc.to_u64())
+        fi = 0u32
+        while fi < dfc {
+            dfields.push(bszp_decode_field(raw, mut pos)?)
+            fi += 1u32
+        }
+        let sc: u32 = bszp_read_u32(raw, mut pos)?
+        if sc > BSZP_MAX_FIELDS {
+            return .Err(.CountTooLarge { field: "sampler_count", count: sc })
+        }
+        let samplers: Vec<BszpSampler> = Vec.with_capacity<BszpSampler>(sc.to_u64())
+        let si: u32 = 0u32
+        while si < sc {
+            let sn: str = bszp_read_str(raw, mut pos)?
+            let sb: u32 = bszp_read_u32(raw, mut pos)?
+            let sk: u8 = bszp_read_u8(raw, mut pos)?
+            if VkSamplerKind.from_tag(sk) is .None {
+                return .Err(.InvalidTag { field: "sampler.kind", tag: sk })
+            }
+            let ssh: bool = bszp_read_bool(raw, mut pos, "sampler.is_shadow")?
+            let ssm: u8 = bszp_read_u8(raw, mut pos)?
+            samplers.push(BszpSampler { name: move sn, binding: sb, kind: sk, is_shadow: ssh, stage_mask: ssm })
+            si += 1u32
+        }
+        let vc: u32 = bszp_read_u32(raw, mut pos)?
+        if vc > BSZP_MAX_FIELDS {
+            return .Err(.CountTooLarge { field: "vs_input_count", count: vc })
+        }
+        let vs_inputs: Vec<BszpVsInput> = Vec.with_capacity<BszpVsInput>(vc.to_u64())
+        let vi: u32 = 0u32
+        while vi < vc {
+            let vn: str = bszp_read_str(raw, mut pos)?
+            let vl: u32 = bszp_read_u32(raw, mut pos)?
+            let vs_: u32 = bszp_read_u32(raw, mut pos)?
+            let vt: u8 = bszp_read_u8(raw, mut pos)?
+            if VkUniformType.from_tag(vt) is .None {
+                return .Err(.InvalidTag { field: "vs_input.type_tag", tag: vt })
+            }
+            let ve: u32 = bszp_read_u32(raw, mut pos)?
+            vs_inputs.push(BszpVsInput { name: move vn, location: vl, slots: vs_, type_tag: vt, elem_count: ve })
+            vi += 1u32
+        }
+        let vs_glsl: str = bszp_read_str(raw, mut pos)?
+        let fs_glsl: str = bszp_read_str(raw, mut pos)?
+        passes.push(BszpPass {
+            name: move name,
+            kind: kind,
+            vertex_mode: vertex_mode,
+            draw_buffer_count: db_cnt,
+            draw_buffers: dbs,
+            flip_mask: flip_mask,
+            blend_state: blend_state,
+            blend_src_rgb: b_sr,
+            blend_dst_rgb: b_dr,
+            blend_src_alpha: b_sa,
+            blend_dst_alpha: b_da,
+            alpha_test_func: at_func,
+            alpha_test_ref: at_ref,
+            ubo_binding: ubo_binding,
+            ubo_bytes: ubo_bytes,
+            ubo_stage_mask: ubo_stage_mask,
+            draw_mode: draw_mode,
+            draw_binding: draw_binding,
+            draw_bytes: draw_bytes,
+            draw_stage_mask: draw_stage_mask,
+            terrain_vbuf_binding: tvb,
+            block_id_lut_binding: blb,
+            total_bindings: total_bindings,
+            pass_flags: pass_flags,
+            uniform_fields: move ufields,
+            draw_fields: move dfields,
+            samplers: move samplers,
+            vs_inputs: move vs_inputs,
+            vs_glsl: move vs_glsl,
+            fs_glsl: move fs_glsl,
+        })
+        pi += 1u32
+    }
+
+    let block_ids: Vec<BszpBlockIdEntry> = Vec.with_capacity<BszpBlockIdEntry>(header.block_id_count.to_u64())
+    let bi: u32 = 0u32
+    while bi < header.block_id_count {
+        let bn: str = bszp_read_str(raw, mut pos)?
+        let id: u16 = bszp_read_u16(raw, mut pos)?
+        block_ids.push(BszpBlockIdEntry { block_name: move bn, id: id })
+        bi += 1u32
+    }
+
+    let custom_textures: Vec<BszpCustomTexture> = Vec.with_capacity<BszpCustomTexture>(header.custom_texture_count.to_u64())
+    let ti: u32 = 0u32
+    while ti < header.custom_texture_count {
+        let stg: str = bszp_read_str(raw, mut pos)?
+        let smp: str = bszp_read_str(raw, mut pos)?
+        let lin: bool = bszp_read_bool(raw, mut pos, "custom_texture.linear")?
+        let clp: bool = bszp_read_bool(raw, mut pos, "custom_texture.clamp")?
+        let png: Vec<u8> = bszp_read_blob(raw, mut pos)?
+        custom_textures.push(BszpCustomTexture {
+            stage: move stg,
+            sampler_name: move smp,
+            linear: lin,
+            clamp: clp,
+            raw_png_bytes: move png,
+        })
+        ti += 1u32
+    }
+
+    let custom_uniforms: Vec<BszpCustomUniform> = Vec.with_capacity<BszpCustomUniform>(header.custom_uniform_count.to_u64())
+    let ci: u32 = 0u32
+    while ci < header.custom_uniform_count {
+        let cn: str = bszp_read_str(raw, mut pos)?
+        let ct: u8 = bszp_read_u8(raw, mut pos)?
+        if VkUniformType.from_tag(ct) is .None {
+            return .Err(.InvalidTag { field: "custom_uniform.type_tag", tag: ct })
+        }
+        let is_var: bool = bszp_read_bool(raw, mut pos, "custom_uniform.is_variable")?
+        let expr: str = bszp_read_str(raw, mut pos)?
+        custom_uniforms.push(BszpCustomUniform {
+            name: move cn,
+            type_tag: ct,
+            is_variable: is_var,
+            expr_str: move expr,
+        })
+        ci += 1u32
+    }
+
+    if pos < raw.len() {
+        return .Err(.TrailingBytes { remaining: raw.len() - pos })
+    }
+
+    .Ok(BszpBundle {
+        header: move header,
+        passes: move passes,
+        block_id_entries: move block_ids,
+        custom_textures: move custom_textures,
+        custom_uniforms: move custom_uniforms,
+    })
+}
+
+// ============================================================================
+// Conversion helpers & ZIP -> BSZP builder
+// ============================================================================
+
+priv fn bszp_stage_mask(in_vs: bool, in_fs: bool) -> u8 {
+    (if in_vs { BSZP_STAGE_VERTEX } else { 0u8 }) | (if in_fs { BSZP_STAGE_FRAGMENT } else { 0u8 })
+}
+
+priv fn bszp_pass_kind_tag(stage: str, kind: PassKind) -> u8 {
+    match kind {
+        .Shadow => BSZP_KIND_SHADOW,
+        .ShadowComp => BSZP_KIND_SHADOW_COMP,
+        .Prepare => {
+            if is_setup_stage(stage) { BSZP_KIND_SETUP }
+            else if is_begin_stage(stage) { BSZP_KIND_BEGIN }
+            else { BSZP_KIND_PREPARE }
+        },
+        .Gbuffers => BSZP_KIND_GBUFFER,
+        .Deferred => BSZP_KIND_DEFERRED,
+        .Composite => BSZP_KIND_COMPOSITE,
+        .Final => BSZP_KIND_FINAL,
+    }
+}
+
+priv fn bszp_alpha_func_tag(func: AlphaFunc) -> u8 {
+    match func {
+        .Off => 0u8,
+        .Never => 1u8,
+        .Less => 2u8,
+        .Equal => 3u8,
+        .Lequal => 4u8,
+        .Greater => 5u8,
+        .Notequal => 6u8,
+        .Gequal => 7u8,
+        .Always => 8u8,
+    }
+}
+
+priv fn bszp_convert_fields(src: [VkUniformField]) -> Vec<BszpUniformField> {
+    let out: Vec<BszpUniformField> = Vec.with_capacity<BszpUniformField>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let ms: Vec<BszpStructMember> = Vec.with_capacity<BszpStructMember>(src[i].members.len())
+        let mi: u64 = 0u64
+        while mi < src[i].members.len() {
+            ms.push(BszpStructMember {
+                name: src[i].members[mi].name.clone(),
+                type_tag: VkUniformType.tag(src[i].members[mi].ty),
+                is_array: src[i].members[mi].is_array,
+                offset: src[i].members[mi].offset,
+                size: src[i].members[mi].size,
+                elem_count: src[i].members[mi].element_count,
+                stride: src[i].members[mi].stride,
+            })
+            mi += 1u64
+        }
+        out.push(BszpUniformField {
+            name: src[i].name.clone(),
+            type_tag: VkUniformType.tag(src[i].ty),
+            is_array: src[i].is_array,
+            is_per_draw: src[i].is_per_draw,
+            stage_mask: bszp_stage_mask(src[i].used_in_vertex, src[i].used_in_fragment),
+            offset: src[i].offset,
+            size: src[i].size,
+            elem_count: src[i].element_count,
+            stride: src[i].stride,
+            default_str: vk_clone_opt_str(src[i].default_value),
+            members: move ms,
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Converts a `ShaderPass` and its `VkLoweredProgram` into a serializable `BszpPass`.
+pub fn BszpPass.from_lowered(pass: ShaderPass, lowered: VkLoweredProgram) -> BszpPass {
+    let l: VkProgramLayout = lowered.layout
+    let (blend_state, sr, dr, sa, da): (u8, u16, u16, u16, u16) = match pass.blend {
+        .Some(bl) => {
+            if bl.enabled {
+                (BSZP_BLEND_ENABLED, bl.src_rgb, bl.dst_rgb, bl.src_alpha, bl.dst_alpha)
+            } else {
+                (BSZP_BLEND_OFF, 0u16, 0u16, 0u16, 0u16)
+            }
+        },
+        .None => (BSZP_BLEND_DEFAULT, 0u16, 0u16, 0u16, 0u16),
+    }
+    let (at_func, at_ref): (u8, f32) = match pass.alpha_test {
+        .Some(at) => (bszp_alpha_func_tag(at.func), at.reference),
+        .None => (0u8, 0.0f32),
+    }
+    let ubo_b: i32 = match l.ubo_binding { .Some(v) => v.to_i32(), .None => -1i32 }
+    let (dmode, dbind, dbytes): (u8, i32, u32) = if l.push_constant_bytes > 0u32 {
+        (BSZP_DRAW_PUSH_CONSTANT, -1i32, l.push_constant_bytes)
+    } else if l.draw_ubo_binding is .Some(v) {
+        (BSZP_DRAW_UBO, v.to_i32(), l.draw_ubo_bytes)
+    } else {
+        (BSZP_DRAW_NONE, -1i32, 0u32)
+    }
+    let tvb: i32 = match l.terrain_vbuf_binding { .Some(v) => v.to_i32(), .None => -1i32 }
+    let blb: i32 = match l.block_id_lut_binding { .Some(v) => v.to_i32(), .None => -1i32 }
+
+    let samplers: Vec<BszpSampler> = Vec.with_capacity<BszpSampler>(l.samplers.len())
+    let si: u64 = 0u64
+    while si < l.samplers.len() {
+        samplers.push(BszpSampler {
+            name: l.samplers[si].name.clone(),
+            binding: l.samplers[si].binding,
+            kind: VkSamplerKind.tag(l.samplers[si].kind),
+            is_shadow: l.samplers[si].is_shadow,
+            stage_mask: bszp_stage_mask(l.samplers[si].used_in_vertex, l.samplers[si].used_in_fragment),
+        })
+        si += 1u64
+    }
+    let vs_inputs: Vec<BszpVsInput> = Vec.with_capacity<BszpVsInput>(l.vertex_inputs.len())
+    let vi: u64 = 0u64
+    while vi < l.vertex_inputs.len() {
+        let tb: [u8] = l.vertex_inputs[vi].type_name
+        let ttag: u8 = match vk_parse_value_type(tb) {
+            .Some(t) => VkUniformType.tag(t),
+            .None => 0u8,
+        }
+        vs_inputs.push(BszpVsInput {
+            name: l.vertex_inputs[vi].name.clone(),
+            location: l.vertex_inputs[vi].location,
+            slots: l.vertex_inputs[vi].slots,
+            type_tag: ttag,
+            elem_count: l.vertex_inputs[vi].element_count,
+        })
+        vi += 1u64
+    }
+    let pflags: u8 = if l.exceeds_metal_16_bindings { BSZP_PASS_FLAG_EXCEEDS_METAL_16 } else { 0u8 }
+
+    BszpPass {
+        name: pass.stage.clone(),
+        kind: bszp_pass_kind_tag(pass.stage, pass.kind),
+        vertex_mode: VkVertexInputMode.tag(l.vertex_input_mode),
+        draw_buffer_count: pass.draw_buffer_count,
+        draw_buffers: pass.draw_buffers,
+        flip_mask: pass.flip_mask,
+        blend_state: blend_state,
+        blend_src_rgb: sr,
+        blend_dst_rgb: dr,
+        blend_src_alpha: sa,
+        blend_dst_alpha: da,
+        alpha_test_func: at_func,
+        alpha_test_ref: at_ref,
+        ubo_binding: ubo_b,
+        ubo_bytes: l.ubo_bytes,
+        ubo_stage_mask: bszp_stage_mask(l.ubo_used_in_vertex, l.ubo_used_in_fragment),
+        draw_mode: dmode,
+        draw_binding: dbind,
+        draw_bytes: dbytes,
+        draw_stage_mask: bszp_stage_mask(l.draw_used_in_vertex, l.draw_used_in_fragment),
+        terrain_vbuf_binding: tvb,
+        block_id_lut_binding: blb,
+        total_bindings: l.total_bindings,
+        pass_flags: pflags,
+        uniform_fields: bszp_convert_fields(l.fields.view_of()),
+        draw_fields: bszp_convert_fields(l.draw_fields.view_of()),
+        samplers: move samplers,
+        vs_inputs: move vs_inputs,
+        vs_glsl: lowered.vertex_src.clone(),
+        fs_glsl: lowered.fragment_src.clone(),
+    }
+}
+
+/// Scans a `.png.mcmeta` JSON snippet for `"blur"` and `"clamp"` boolean flags.
+priv fn bszp_parse_mcmeta_bool(src: str, key: str) -> Option<bool> {
+    let needle: str = "\"${key}\""
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if starts_at(raw, i, needle) {
+            let p: u64 = vk_skip_ws(raw, i + needle.len(), n)
+            if p < n && raw[p] == ':' {
+                let v: u64 = vk_skip_ws(raw, p + 1u64, n)
+                if starts_at(raw, v, "true") && (v + 4u64 >= n || !is_ident_cont(raw[v + 4u64])) {
+                    return .Some(true)
+                }
+                if starts_at(raw, v, "false") && (v + 5u64 >= n || !is_ident_cont(raw[v + 5u64])) {
+                    return .Some(false)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bszp_parse_custom_uniform_type(tok: [u8]) -> Option<u8> {
+    if std.bytes.eq(tok, "float") { .Some(VkUniformType.tag(.Float)) }
+    else if std.bytes.eq(tok, "int") { .Some(VkUniformType.tag(.Int)) }
+    else if std.bytes.eq(tok, "bool") { .Some(VkUniformType.tag(.Bool)) }
+    else if std.bytes.eq(tok, "vec2") { .Some(VkUniformType.tag(.Vec2)) }
+    else if std.bytes.eq(tok, "vec3") { .Some(VkUniformType.tag(.Vec3)) }
+    else if std.bytes.eq(tok, "vec4") { .Some(VkUniformType.tag(.Vec4)) }
+    else { .None }
+}
+
+priv fn bszp_collect_custom_uniforms(props: ShaderProps) -> Vec<BszpCustomUniform> {
+    let out: Vec<BszpCustomUniform> = Vec.new<BszpCustomUniform>()
+    let i: u64 = 0u64
+    while i < props.extras.len() {
+        let kb: [u8] = props.extras[i].key
+        let is_u: bool = starts_at(kb, 0u64, "uniform.") && kb.len() > 8u64
+        let is_v: bool = starts_at(kb, 0u64, "variable.") && kb.len() > 9u64
+        if is_u || is_v {
+            let off: u64 = if is_u { 8u64 } else { 9u64 }
+            let rest: [u8] = kb[off..kb.len()]
+            let dot: u64 = std.bytes.find_byte(rest, 0u64, rest.len(), '.')
+            if dot > 0u64 && dot + 1u64 < rest.len() {
+                if bszp_parse_custom_uniform_type(rest[0u64..dot]) is .Some(ttag) {
+                    let nm: str = raw_to_str(rest[dot + 1u64..rest.len()])
+                    out.push(BszpCustomUniform {
+                        name: move nm,
+                        type_tag: ttag,
+                        is_variable: is_v,
+                        expr_str: props.extras[i].value.clone(),
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn bszp_collect_block_ids(table: BlockIdTable) -> Vec<BszpBlockIdEntry> {
+    let out: Vec<BszpBlockIdEntry> = Vec.with_capacity<BszpBlockIdEntry>(table.mappings.len())
+    let i: u64 = 0u64
+    while i < table.mappings.len() {
+        let eid: i32 = table.mappings[i].entity_id
+        if eid > 0i32 && eid <= 65535i32 {
+            let nm: str = if table.mappings[i].properties.is_empty() {
+                table.mappings[i].block_id.clone()
+            } else {
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                b.push_str(table.mappings[i].block_id)
+                let pi: u64 = 0u64
+                while pi < table.mappings[i].properties.len() {
+                    b.push_byte(':')
+                    b.push_str(table.mappings[i].properties[pi].key)
+                    b.push_byte('=')
+                    b.push_str(table.mappings[i].properties[pi].value)
+                    pi += 1u64
+                }
+                bytes_buf_to_str(b)
+            }
+            out.push(BszpBlockIdEntry { block_name: move nm, id: eid.to_u16() })
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn bszp_extract_custom_textures(
+    zip_bytes: [u8],
+    files: SourceMap,
+    filtered_props_src: str,
+    mut warnings: Vec<str>,
+) -> Result<Vec<BszpCustomTexture>, BszpBuildError> {
+    let out: Vec<BszpCustomTexture> = Vec.new<BszpCustomTexture>()
+    if filtered_props_src.is_empty() {
+        return .Ok(move out)
+    }
+    let descs: Vec<CustomTextureDesc> = match parse_custom_textures_src(filtered_props_src) {
+        .Ok(ds) => move ds,
+        .Err(_) => {
+            warnings.push("skipped malformed custom texture directive in shaders.properties")
+            return .Ok(move out)
+        },
+    }
+    if descs.is_empty() {
+        return .Ok(move out)
+    }
+    let arc_res: Result<zip.ZipArchive, zip.ZipError> = try {
+        .Ok(zip.open_zip(zip_bytes, MAX_ZIP_ENTRIES, MAX_ZIP_TOTAL_BYTES)?)
+    } catch {
+        e => .Err(e),
+    }
+    let arc: zip.ZipArchive = match move arc_res {
+        .Ok(a) => move a,
+        .Err(ze) => return .Err(.Pack { err: .InvalidZip { code: ze } }),
+    }
+    let wrapper: str = detect_zip_wrapper_prefix(zip_bytes, arc)
+    let i: u64 = 0u64
+    while i < descs.len() {
+        if descs[i].kind != .Image2D {
+            warnings.push("skipped non-2D-image custom texture ${descs[i].path}")
+            i += 1u64
+            continue
+        }
+        let pb: [u8] = descs[i].path
+        let rel: str = if starts_at(pb, 0u64, "shaders/") {
+            descs[i].path.clone()
+        } else {
+            concat3("shaders/", descs[i].path, "")
+        }
+        let rel_b: [u8] = rel
+        if !zip.is_safe_rel_path(rel_b) {
+            return .Err(.BadTexture { path: move rel })
+        }
+        let zip_key: str = if wrapper.is_empty() { rel.clone() } else { concat3(wrapper, rel, "") }
+        let entry_idx: Option<u64> = zip.find_entry(zip_bytes, arc, zip_key)
+        if entry_idx is .Some(eidx) {
+            let entry: zip.ZipEntry = arc.entries[eidx]
+            if entry.is_symlink || entry.is_dir {
+                return .Err(.BadTexture { path: move rel })
+            }
+            let data_res: Result<Vec<u8>, zip.ZipError> = try {
+                .Ok(zip.read_entry(zip_bytes, entry, BSZP_MAX_CUSTOM_PNG_BYTES, MAX_ZIP_RATIO)?)
+            } catch {
+                ze => .Err(ze),
+            }
+            let data: Vec<u8> = match move data_res {
+                .Ok(d) => move d,
+                .Err(_) => return .Err(.BadTexture { path: move rel }),
+            }
+            let lin: bool = descs[i].linear_filter
+            let clp: bool = descs[i].clamp_edge
+            let meta_key: str = concat3(rel, ".mcmeta", "")
+            if files.get(meta_key) is .Some(meta_src) {
+                if bszp_parse_mcmeta_bool(meta_src, "blur") is .Some(bv) { lin = bv }
+                if bszp_parse_mcmeta_bool(meta_src, "clamp") is .Some(cv) { clp = cv }
+            }
+            let stg: str = if descs[i].stage == "noise" { "" } else { descs[i].stage.clone() }
+            out.push(BszpCustomTexture {
+                stage: move stg,
+                sampler_name: descs[i].sampler.clone(),
+                linear: lin,
+                clamp: clp,
+                raw_png_bytes: move data,
+            })
+        } else {
+            warnings.push("custom texture missing from archive: ${rel}")
+        }
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+/// Loads, compiles, lowers (with `.TerrainPull264` / `.FullscreenQuad` / `.Standard`), and encodes
+/// an OptiFine/Iris shaderpack `.zip` archive into a `BSZP` v1 bundle.
+pub fn build_bszp_from_zip(
+    zip_bytes: [u8],
+    pack_id: str,
+    dim_id: i32,
+    profile: str,
+    overrides: [OptionOverride],
+    opts: BszpBuildOpts,
+) -> Result<BszpBuildResult, BszpBuildError> {
+    let files: SourceMap = match SourceMap.from_zip(zip_bytes) {
+        .Ok(m) => move m,
+        .Err(e) => return .Err(.Pack { err: move e }),
+    }
+    let eff_mc: u32 = if opts.mc_version == 0u32 { DEFAULT_MC_VERSION_264 } else { opts.mc_version }
+    let cfg: BuiltinMacroConfig = BuiltinMacroConfig.defaults(eff_mc, 450u32)
+    cfg.is_iris = opts.is_iris
+    cfg.os = opts.os
+    cfg.vendor = opts.vendor
+    cfg.normal_map = opts.pbr.normal_map
+    cfg.specular_map = opts.pbr.specular_map
+    let macro_env: Map<str, str> = Map.new<str, str>()
+    seed_builtin_macros(mut macro_env, cfg)
+    macro_env.insert("__VERSION__", "450")
+
+    // Discover default shader options in sorted path order to seed `props_env`.
+    let order: Vec<u64> = Vec.with_capacity<u64>(files.len())
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        order.push(fi)
+        fi += 1u64
+    }
+    sort_source_map_order(files, mut order)
+    let opts_found: Vec<ShaderOption> = Vec.new<ShaderOption>()
+    let seen_opts: Map<str, u64> = Map.new<str, u64>()
+    fi = 0u64
+    while fi < order.len() {
+        let idx: u64 = order[fi]
+        let pb: [u8] = files.paths[idx]
+        if !ends_with_ci(pb, ".properties") && !ends_with_ci(pb, ".lang") && !ends_with_ci(pb, ".txt") {
+            scan_options_into(files.contents[idx], mut opts_found, mut seen_opts)
+        }
+        fi += 1u64
+    }
+    let props_env: Map<str, str> = vk_clone_str_map(macro_env)
+    let oi: u64 = 0u64
+    while oi < opts_found.len() {
+        let nm: str = opts_found[oi].name.clone()
+        if opts_found[oi].kind == .Toggle {
+            let v: str = if opts_found[oi].enabled {
+                PROFILE_OPT_ENABLED.clone()
+            } else {
+                PROFILE_OPT_DISABLED.clone()
+            }
+            props_env.insert(move nm, move v)
+        } else {
+            props_env.insert(move nm, opts_found[oi].default_value.clone())
+        }
+        oi += 1u64
+    }
+
+    let warnings: Vec<str> = Vec.new<str>()
+    let filtered_props_src: str = ""
+    if files.get("shaders/shaders.properties") is .Some(raw_props) {
+        let p0: ShaderProps = parse_shader_properties(raw_props)
+        if !profile.is_empty() {
+            let povs: Vec<OptionOverride> = resolve_profile_overrides(p0, profile)
+            let pi: u64 = 0u64
+            while pi < povs.len() {
+                let nm: str = povs[pi].name.clone()
+                match povs[pi].action {
+                    .Enable => props_env.insert(move nm, PROFILE_OPT_ENABLED.clone()),
+                    .Disable => props_env.insert(move nm, PROFILE_OPT_DISABLED.clone()),
+                    .SetValue => props_env.insert(move nm, povs[pi].value.clone()),
+                }
+                pi += 1u64
+            }
+        }
+        oi = 0u64
+        while oi < overrides.len() {
+            let nm: str = overrides[oi].name.clone()
+            match overrides[oi].action {
+                .Enable => props_env.insert(move nm, PROFILE_OPT_ENABLED.clone()),
+                .Disable => props_env.insert(move nm, PROFILE_OPT_DISABLED.clone()),
+                .SetValue => props_env.insert(move nm, overrides[oi].value.clone()),
+            }
+            oi += 1u64
+        }
+        match preprocess_properties_conditionals(raw_props, props_env) {
+            .Ok(fp) => {
+                filtered_props_src = fp.clone()
+                files.insert("shaders/shaders.properties", fp)
+            },
+            .Err(_) => {
+                warnings.push("shaders.properties conditional preprocessing failed; using unfiltered text")
+                filtered_props_src = raw_props.clone()
+            },
+        }
+    }
+
+    let graph: CompiledPassGraph = match compile_shaderpack_map_with_env(
+        files, dim_id, profile, overrides, props_env, macro_env,
+    ) {
+        .Ok(g) => move g,
+        .Err(e) => return .Err(.Pack { err: move e }),
+    }
+
+    let old_lighting: bool = graph.props.old_lighting != .False
+    let separate_ao: bool = graph.props.separate_ao == .True
+
+    let passes: Vec<BszpPass> = Vec.with_capacity<BszpPass>(graph.passes.len())
+    let skipped: Vec<(str, VkLowerError)> = Vec.new<(str, VkLowerError)>()
+    let has_shadow: bool = false
+
+    let pi: u64 = 0u64
+    while pi < graph.passes.len() {
+        let stg: str = graph.passes[pi].stage.clone()
+        let kind: PassKind = graph.passes[pi].kind
+        let enabled: bool = match CompiledPassGraph.is_program_enabled(graph, stg, props_env) {
+            .Ok(b) => b,
+            .Err(_) => {
+                warnings.push("could not statically evaluate program.${stg}.enabled; keeping pass enabled")
+                true
+            },
+        }
+        if !enabled {
+            pi += 1u64
+            continue
+        }
+        let vmode: VkVertexInputMode = VkVertexInputMode.for_stage(stg, kind)
+        let is_fs: bool = vmode == .FullscreenQuad
+        let v_opts: UpgradeOpts = UpgradeOpts {
+            target_version: 450u16,
+            draw_buffers: graph.passes[pi].draw_buffers,
+            strip_layout_binding: true,
+            is_fullscreen_pass: is_fs,
+        }
+        let f_opts: UpgradeOpts = UpgradeOpts {
+            target_version: 450u16,
+            draw_buffers: graph.passes[pi].draw_buffers,
+            strip_layout_binding: true,
+            is_fullscreen_pass: false,
+        }
+        let layout: GbufferVertexLayout = if is_fs { .LegacyGl } else { gbuffer_vertex_layout_for_stage(stg) }
+        let v_up: UpgradeResult = upgrade_to_core_with_mc_version(
+            graph.passes[pi].vertex_src, .Vertex, v_opts, layout, opts.pbr, eff_mc,
+        )
+        let f_up: UpgradeResult = upgrade_to_core_with_mc_version(
+            graph.passes[pi].fragment_src, .Fragment, f_opts, layout, opts.pbr, eff_mc,
+        )
+        let f_src: str = if graph.passes[pi].alpha_test is .Some(at) {
+            inject_alpha_test(f_up.source, at)
+        } else {
+            f_up.source.clone()
+        }
+
+        let vk_opts: VkLowerOpts = VkLowerOpts.defaults()
+        vk_opts.mc_version = eff_mc
+        vk_opts.draw_uniform_mode = opts.draw_uniform_mode
+        vk_opts.vertex_input_mode = vmode
+        vk_opts.old_lighting = old_lighting
+        vk_opts.separate_ao = separate_ao
+        vk_opts.max_color_attachments = opts.max_color_attachments
+        vk_opts.remap_gl_z_to_zero_one = opts.remap_gl_z_to_zero_one
+        vk_opts.is_iris = opts.is_iris
+        vk_opts.os = opts.os
+        vk_opts.vendor = opts.vendor
+        vk_opts.pbr = opts.pbr
+
+        match lower_program_vulkan450_with_env(v_up.source, f_src, vk_opts, macro_env) {
+            .Ok(lp) => {
+                let wi: u64 = 0u64
+                while wi < lp.warnings.len() {
+                    warnings.push("${stg}: ${lp.warnings[wi]}")
+                    wi += 1u64
+                }
+                if kind == .Shadow {
+                    has_shadow = true
+                }
+                passes.push(BszpPass.from_lowered(graph.passes[pi], lp))
+            },
+            .Err(e) => {
+                if opts.skip_failed_passes {
+                    skipped.push((move stg, move e))
+                } else {
+                    return .Err(.Lower { stage: move stg, err: move e })
+                }
+            },
+        }
+        pi += 1u64
+    }
+
+    let block_ids: Vec<BszpBlockIdEntry> = bszp_collect_block_ids(graph.blocks)
+    let custom_textures: Vec<BszpCustomTexture> = match bszp_extract_custom_textures(
+        zip_bytes, files, filtered_props_src, mut warnings,
+    ) {
+        .Ok(ct) => move ct,
+        .Err(e) => return .Err(move e),
+    }
+    let custom_uniforms: Vec<BszpCustomUniform> = bszp_collect_custom_uniforms(graph.props)
+
+    let flags: u32 = 0u32
+    if old_lighting { flags = flags | BSZP_FLAG_OLD_LIGHTING }
+    if separate_ao { flags = flags | BSZP_FLAG_SEPARATE_AO }
+    if graph.consts.shadow_hardware_filtering0 { flags = flags | BSZP_FLAG_SHADOW_HW_FILTER0 }
+    if graph.consts.shadow_hardware_filtering1 { flags = flags | BSZP_FLAG_SHADOW_HW_FILTER1 }
+    if has_shadow { flags = flags | BSZP_FLAG_HAS_SHADOW }
+    if graph.props.clouds == .Off { flags = flags | BSZP_FLAG_CLOUDS_OFF }
+    if graph.props.sun == .False { flags = flags | BSZP_FLAG_SUN_OFF }
+    if graph.props.moon == .False { flags = flags | BSZP_FLAG_MOON_OFF }
+    if graph.props.vignette == .False { flags = flags | BSZP_FLAG_VIGNETTE_OFF }
+
+    let sun_rot: f32 = if graph.consts.sun_path_rotation != 0.0f32 {
+        graph.consts.sun_path_rotation
+    } else {
+        ShaderProps.sun_path_rotation(graph.props) ?? 0.0f32
+    }
+    let sizes: [BszpBufferSize; 16] = [BszpBufferSize.full(); 16]
+    let si: u64 = 0u64
+    while si < graph.props.buffer_sizes.len() {
+        let sp: BufferSizeSpec = graph.props.buffer_sizes[si]
+        if sp.buffer < 16u8 {
+            sizes[sp.buffer.to_u64()] = if sp.is_relative {
+                BszpBufferSize {
+                    mode: BSZP_SIZE_RELATIVE,
+                    scale_x: sp.scale_x,
+                    scale_y: sp.scale_y,
+                    width: 0u32,
+                    height: 0u32,
+                }
+            } else {
+                BszpBufferSize {
+                    mode: BSZP_SIZE_FIXED,
+                    scale_x: 0.0f32,
+                    scale_y: 0.0f32,
+                    width: sp.width,
+                    height: sp.height,
+                }
+            }
+        }
+        si += 1u64
+    }
+
+    let sh_res: u32 = if graph.consts.shadow_map_resolution > 0i32 {
+        graph.consts.shadow_map_resolution.to_u32()
+    } else {
+        0u32
+    }
+    let noise_res: u32 = if graph.consts.noise_texture_resolution > 0i32 {
+        graph.consts.noise_texture_resolution.to_u32()
+    } else {
+        256u32
+    }
+
+    let header: BszpHeader = BszpHeader {
+        version: BSZP_VERSION,
+        total_bytes: 0u32,
+        flags: flags,
+        pass_count: passes.len().to_u32(),
+        block_id_count: block_ids.len().to_u32(),
+        custom_texture_count: custom_textures.len().to_u32(),
+        custom_uniform_count: custom_uniforms.len().to_u32(),
+        pack_id: pack_id.clone(),
+        profile_name: profile.clone(),
+        shadow_map_res: sh_res,
+        shadow_distance: graph.consts.shadow_distance,
+        sun_path_rotation_deg: sun_rot,
+        shadow_interval_size: graph.consts.shadow_interval_size,
+        ambient_occlusion_level: graph.consts.ambient_occlusion_level,
+        wetness_halflife: graph.consts.wetness_halflife,
+        dryness_halflife: graph.consts.dryness_halflife,
+        eye_brightness_halflife: graph.consts.eye_brightness_halflife,
+        center_depth_halflife: graph.consts.center_depth_halflife,
+        noise_tex_res: noise_res,
+        colortex_formats: graph.consts.colortex_formats,
+        colortex_clear_mask: graph.consts.colortex_clear_mask,
+        colortex_mipmap_mask: graph.consts.colortex_mipmap_mask,
+        colortex_clear_colors: graph.consts.colortex_clear_colors,
+        shadowcolor_formats: graph.consts.shadowcolor_formats,
+        colortex_sizes: sizes,
+        payload_offset: 0u64,
+    }
+
+    let bundle: BszpBundle = BszpBundle {
+        header: move header,
+        passes: move passes,
+        block_id_entries: move block_ids,
+        custom_textures: move custom_textures,
+        custom_uniforms: move custom_uniforms,
+    }
+    let bytes: Vec<u8> = encode_bszp(bundle)
+    bundle.header.total_bytes = bytes.len().to_u32()
+    .Ok(BszpBuildResult {
+        bundle: move bundle,
+        bytes: move bytes,
+        skipped_passes: move skipped,
+        warnings: move warnings,
+    })
+}
+
+// ============================================================================
+// Custom uniform value packing (`BSUV` v1 & direct std140 UBO write)
+// ============================================================================
+
+priv fn bszp_expr_kind_tag(kind: ExprKind) -> u8 {
+    match kind {
+        .Float => VkUniformType.tag(.Float),
+        .Int => VkUniformType.tag(.Int),
+        .Bool => VkUniformType.tag(.Bool),
+        .Vec2 => VkUniformType.tag(.Vec2),
+        .Vec3 => VkUniformType.tag(.Vec3),
+        .Vec4 => VkUniformType.tag(.Vec4),
+    }
+}
+
+priv fn bszp_eval_lanes_bits(u: EvaluatedUniform) -> [u32; 4] {
+    match u.kind {
+        .Int => [bszp_i32_to_u32(bszp_f32_to_i32_sat(u.value[0u64])), 0u32, 0u32, 0u32],
+        .Bool => [if u.value[0u64] != 0.0f32 { 1u32 } else { 0u32 }, 0u32, 0u32, 0u32],
+        .Float => [u.value[0u64].to_bits(), 0u32, 0u32, 0u32],
+        .Vec2 => [u.value[0u64].to_bits(), u.value[1u64].to_bits(), 0u32, 0u32],
+        .Vec3 => [u.value[0u64].to_bits(), u.value[1u64].to_bits(), u.value[2u64].to_bits(), 0u32],
+        .Vec4 => [u.value[0u64].to_bits(), u.value[1u64].to_bits(), u.value[2u64].to_bits(), u.value[3u64].to_bits()],
+    }
+}
+
+/// Packs evaluated `expr.blood` custom-uniform outputs into a little-endian `BSUV` v1 frame packet
+/// (`12 + 28 * count` bytes) whose 4-byte lanes are ready to copy directly into `std140` UBO slots.
+pub fn pack_custom_uniform_values(prog: CustomUniformProgram, state: CustomUniformState) -> Vec<u8> {
+    let count: u64 = if state.outputs.len() < prog.uniforms.len() {
+        state.outputs.len()
+    } else {
+        prog.uniforms.len()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + count * 28u64)
+    b.push_u32_le(BSUV_MAGIC)
+    b.push_u32_le(BSUV_VERSION)
+    b.push_u32_le(count.to_u32())
+    let i: u64 = 0u64
+    while i < count {
+        let u: EvaluatedUniform = state.outputs[i]
+        let bits: [u32; 4] = bszp_eval_lanes_bits(u)
+        b.push_u64_le(prog.uniforms[i].name_hash)
+        b.push_byte(bszp_expr_kind_tag(u.kind))
+        b.push_byte(ExprKind.lane_count(u.kind))
+        b.push_u16_le(0u16)
+        b.push_u32_le(bits[0u64])
+        b.push_u32_le(bits[1u64])
+        b.push_u32_le(bits[2u64])
+        b.push_u32_le(bits[3u64])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Writes matching evaluated custom uniforms directly into a `std140` UBO byte slice `ubo`
+/// with zero heap allocations, returning the number of fields written.
+pub fn write_custom_uniforms_to_ubo(
+    prog: CustomUniformProgram,
+    state: CustomUniformState,
+    fields: [VkUniformField],
+    mut ubo: [u8],
+) -> u32 {
+    let written: u32 = 0u32
+    let n: u64 = if state.outputs.len() < prog.uniforms.len() {
+        state.outputs.len()
+    } else {
+        prog.uniforms.len()
+    }
+    let fi: u64 = 0u64
+    while fi < fields.len() {
+        if !fields[fi].is_array {
+            let ui: u64 = 0u64
+            while ui < n {
+                if prog.uniforms[ui].name == fields[fi].name {
+                    let u: EvaluatedUniform = state.outputs[ui]
+                    if bszp_expr_kind_tag(u.kind) == VkUniformType.tag(fields[fi].ty) {
+                        let lanes: u64 = ExprKind.lane_count(u.kind).to_u64()
+                        let off: u64 = fields[fi].offset.to_u64()
+                        let need: u64 = lanes * 4u64
+                        if off <= ubo.len() && need <= ubo.len() - off {
+                            let bits: [u32; 4] = bszp_eval_lanes_bits(u)
+                            let li: u64 = 0u64
+                            while li < lanes {
+                                let w: u32 = bits[li]
+                                let base: u64 = off + li * 4u64
+                                ubo[base] = (w & 0xFFu32).to_u8()
+                                ubo[base + 1u64] = ((w >> 8u32) & 0xFFu32).to_u8()
+                                ubo[base + 2u64] = ((w >> 16u32) & 0xFFu32).to_u8()
+                                ubo[base + 3u64] = ((w >> 24u32) & 0xFFu32).to_u8()
+                                li += 1u64
+                            }
+                            written += 1u32
+                        }
+                    }
+                    break
+                }
+                ui += 1u64
+            }
+        }
+        fi += 1u64
+    }
+    written
+}

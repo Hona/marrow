@@ -1,0 +1,408 @@
+namespace glsl
+
+@budget(max_heap_allocs: 0)
+priv fn vbt_zero_alloc_tags_and_modes() -> bool {
+    let ok: bool = VkVertexInputMode.for_stage("gbuffers_terrain", .Gbuffers) == .TerrainPull264
+        && VkVertexInputMode.for_stage("gbuffers_water", .Gbuffers) == .TerrainPull264
+        && VkVertexInputMode.for_stage("gbuffers_damagedblock", .Gbuffers) == .TerrainPull264
+        && VkVertexInputMode.for_stage("shadow", .Shadow) == .TerrainPull264
+        && VkVertexInputMode.for_stage("shadow_solid", .Shadow) == .TerrainPull264
+        && VkVertexInputMode.for_stage("shadow_cutout", .Shadow) == .TerrainPull264
+        && VkVertexInputMode.for_stage("shadow_water", .Shadow) == .TerrainPull264
+        && VkVertexInputMode.for_stage("gbuffers_entities", .Gbuffers) == .Standard
+        && VkVertexInputMode.for_stage("setup", .Prepare) == .FullscreenQuad
+        && VkVertexInputMode.for_stage("begin1", .Prepare) == .FullscreenQuad
+        && VkVertexInputMode.for_stage("prepare", .Prepare) == .FullscreenQuad
+        && VkVertexInputMode.for_stage("deferred1", .Deferred) == .FullscreenQuad
+        && VkVertexInputMode.for_stage("composite", .Composite) == .FullscreenQuad
+        && VkVertexInputMode.for_stage("final", .Final) == .FullscreenQuad
+        && VkVertexInputMode.from_tag(0u8) == .Some(.Standard)
+        && VkVertexInputMode.from_tag(1u8) == .Some(.TerrainPull264)
+        && VkVertexInputMode.from_tag(2u8) == .Some(.FullscreenQuad)
+        && VkVertexInputMode.from_tag(3u8) == .None
+        && VkSamplerKind.from_tag(0u8) == .Some(.Sampler2D)
+        && VkSamplerKind.from_tag(1u8) == .Some(.ISampler2D)
+        && VkSamplerKind.from_tag(2u8) == .Some(.USampler2D)
+        && VkSamplerKind.from_tag(9u8) == .None
+        && VkUniformType.from_tag(26u8) == .None
+    if !ok { return false }
+    let t: u8 = 0u8
+    while t <= 25u8 {
+        match VkUniformType.from_tag(t) {
+            .Some(ty) => {
+                if VkUniformType.tag(ty) != t { return false }
+            },
+            .None => return false,
+        }
+        t += 1u8
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vbt_write_cu_zero_alloc(
+    prog: CustomUniformProgram,
+    state: CustomUniformState,
+    fields: [VkUniformField],
+    mut ubo: [u8],
+) -> u32 {
+    write_custom_uniforms_to_ubo(prog, state, fields, mut ubo)
+}
+
+priv fn vbt_read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+test "vk450 zero-alloc vertex mode and wire tag round-trips" {
+    assert vbt_zero_alloc_tags_and_modes()
+}
+
+test "vk450 TerrainPull264 replaces VS inputs, injects UBO fields, and supports lighting/AO flags" {
+    let vs: std.bytes.Bytes = std.bytes.Bytes.new()
+    vs.push_str("#version 450 core\n")
+    vs.push_str("layout(location = 0) in vec3 aPosition;\n")
+    vs.push_str("layout(location = 1) in vec4 aColor;\n")
+    vs.push_str("layout(location = 2) in vec2 aUv;\n")
+    vs.push_str("layout(location = 3) in ivec2 aLightmap;\n")
+    vs.push_str("layout(location = 4) in vec3 aNormal;\n")
+    vs.push_str("layout(location = 5) in vec4 mc_Entity;\n")
+    vs.push_str("layout(location = 6) in vec4 mc_midTexCoord;\n")
+    vs.push_str("layout(location = 7) in vec4 at_tangent;\n")
+    vs.push_str("layout(location = 8) in vec4 at_midBlock;\n")
+    vs.push_str("in vec3 at_velocity;\n")
+    vs.push_str("in vec4 marrow_MultiTexCoord2;\n")
+    vs.push_str("in int blockEntityId;\n")
+    vs.push_str("in float customUnused;\n")
+    vs.push_str("uniform vec3 chunkOffset;\n")
+    vs.push_str("out vec4 vCol;\n")
+    vs.push_str("void main() {\n")
+    vs.push_str("    vCol = aColor + vec4(aUv, vec2(aLightmap)) + vec4(aNormal, 0.0) + mc_Entity + mc_midTexCoord + at_tangent + at_midBlock + vec4(at_velocity, float(blockEntityId)) + marrow_MultiTexCoord2;\n")
+    vs.push_str("    gl_Position = vec4(aPosition + chunkOffset, 1.0);\n")
+    vs.push_str("}\n")
+    let fs: str = "#version 450 core\nuniform sampler2D gtexture;\nin vec4 vCol;\nout vec4 o;\nvoid main() { o = vCol * texture(gtexture, vec2(0.0)); }\n"
+
+    let opts: VkLowerOpts = VkLowerOpts.defaults()
+    opts.vertex_input_mode = .TerrainPull264
+    opts.old_lighting = false
+    opts.separate_ao = true
+    let p: VkLoweredProgram = vkt_lower_ok(bytes_buf_to_str(vs), fs, opts)
+
+    // Only the 3 CHUNK_DATA_INSTANCED inputs remain.
+    assert p.layout.vertex_input_mode == .TerrainPull264
+    assert p.layout.vertex_inputs.len() == 3u64
+    assert p.layout.vertex_inputs[0u64].name == "marrow_ChunkPosition" && p.layout.vertex_inputs[0u64].location == 0u32 && p.layout.vertex_inputs[0u64].type_name == "ivec3"
+    assert p.layout.vertex_inputs[1u64].name == "marrow_ChunkVisibility" && p.layout.vertex_inputs[1u64].location == 1u32 && p.layout.vertex_inputs[1u64].type_name == "float"
+    assert p.layout.vertex_inputs[2u64].name == "marrow_BufferStartOffsets" && p.layout.vertex_inputs[2u64].location == 2u32 && p.layout.vertex_inputs[2u64].type_name == "ivec2"
+
+    // Bindings: 0 = MarrowIrisUbo, 1 = gtexture, 2 = marrow_TerrainVertexBuffer, 3 = marrow_BlockIdLut.
+    assert p.layout.ubo_binding == .Some(0u32)
+    assert p.layout.samplers[0u64].binding == 1u32
+    assert p.layout.terrain_vbuf_binding == .Some(2u32)
+    assert p.layout.block_id_lut_binding == .Some(3u32)
+    assert p.layout.total_bindings == 4u32
+    assert !p.layout.exceeds_metal_16_bindings
+
+    // Injected UBO fields present in MarrowIrisUbo with exact std140 layout (16B each = 48B).
+    assert VkProgramLayout.find_field_index(p.layout, "marrow_CamBlockPos") is .Some(_)
+    assert VkProgramLayout.find_field_index(p.layout, "marrow_CamOffset") is .Some(_)
+    let ci: u64 = VkProgramLayout.find_field_index(p.layout, "marrow_Cardinal") ?? 999u64
+    assert p.layout.fields[ci].default_value == .Some("vec4(0.5, 1.0, 0.8, 0.6)")
+    assert p.layout.ubo_bytes == 48u32
+
+    // Prologue details: yzw tint, cardinal unbake, separateAo, 4-corner normal/tangent/midUv/midBlock, LUT, call order.
+    assert p.vertex_src.contains("layout(set = 0, binding = 2) uniform usamplerBuffer marrow_TerrainVertexBuffer;")
+    assert p.vertex_src.contains("layout(set = 0, binding = 3) uniform sampler2D marrow_BlockIdLut;")
+    assert !p.fragment_src.contains("marrow_TerrainVertexBuffer")
+    assert !p.vertex_src.contains("in vec3 aPosition")
+    assert !p.vertex_src.contains("customUnused")
+    assert p.vertex_src.contains("marrow_tp_unpack_unorm(tp_d1.y).yzw")
+    assert p.vertex_src.contains("clamp(tp_bright / max(tp_card, 0.001), 0.0, 1.0)")
+    assert p.vertex_src.contains("vec4 tp_col = vec4(tp_tint, tp_ao);")
+    assert p.vertex_src.contains("cross(tp_b1.xyz - tp_b0.xyz, tp_b2.xyz - tp_b0.xyz)")
+    assert p.vertex_src.contains("(vec3(0.5) - tp_baked_pos) * 64.0")
+    assert p.vertex_src.contains("textureLod(marrow_BlockIdLut, tp_mid_uv, 0.0)")
+    assert p.vertex_src.contains("blockEntityId = -1;")
+    assert p.vertex_src.contains("at_velocity = vec3(0.0);")
+    assert p.vertex_src.contains("marrow_MultiTexCoord2 = vec4(0.0);")
+    assert p.vertex_src.contains("marrow_pull_terrain_vertex();\n    marrow_user_main();")
+
+    // old_lighting = true, separate_ao = false keeps brightness and multiplies into RGB.
+    let o2: VkLowerOpts = VkLowerOpts.defaults()
+    o2.vertex_input_mode = .TerrainPull264
+    o2.old_lighting = true
+    o2.separate_ao = false
+    let p2: VkLoweredProgram = vkt_lower_ok(bytes_buf_to_str(vs), fs, o2)
+    assert p2.vertex_src.contains("float tp_ao = tp_bright;")
+    assert p2.vertex_src.contains("vec4 tp_col = vec4(tp_tint * tp_ao, 1.0);")
+
+    // Minimal terrain shader without mc_Entity or vec4 at_midBlock omits marrow_BlockIdLut and fetches 1 corner.
+    let vs_min: str = "#version 450 core\nin vec3 vaPosition;\nin vec2 vaUV0;\nin vec3 at_midBlock;\nvoid main() { gl_Position = vec4(vaPosition + at_midBlock / 64.0, vaUV0.x); }\n"
+    let o3: VkLowerOpts = VkLowerOpts.defaults()
+    o3.vertex_input_mode = .TerrainPull264
+    o3.remap_gl_z_to_zero_one = false
+    let p3: VkLoweredProgram = vkt_lower_ok(vs_min, vkt_min_fs(), o3)
+    assert p3.layout.terrain_vbuf_binding == .Some(1u32)
+    assert p3.layout.block_id_lut_binding == .None
+    assert !p3.vertex_src.contains("marrow_BlockIdLut")
+    assert p3.vertex_src.contains("marrow_pull_terrain_vertex();")
+    assert !p3.vertex_src.contains("gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;")
+
+    // exceeds_metal_16_bindings counts terrain_vbuf_binding and block_id_lut_binding (1 UBO + 14 samplers + 2 = 17).
+    let fs14: std.bytes.Bytes = std.bytes.Bytes.new()
+    fs14.push_str("#version 450 core\n")
+    let i: u64 = 0u64
+    while i < 14u64 {
+        fs14.push_str("uniform sampler2D s${i};\n")
+        i += 1u64
+    }
+    fs14.push_str("out vec4 o;\nvoid main() { vec4 c = vec4(0.0);\n")
+    i = 0u64
+    while i < 14u64 {
+        fs14.push_str("c += texture(s${i}, vec2(0.0));\n")
+        i += 1u64
+    }
+    fs14.push_str("o = c; }\n")
+    let vs_ent: str = "#version 450 core\nin vec3 aPosition;\nin vec4 mc_Entity;\nvoid main() { gl_Position = vec4(aPosition, mc_Entity.x); }\n"
+    let o14: VkLowerOpts = VkLowerOpts.defaults()
+    o14.vertex_input_mode = .TerrainPull264
+    let p14: VkLoweredProgram = vkt_lower_ok(vs_ent, bytes_buf_to_str(fs14), o14)
+    assert p14.layout.total_bindings == 17u32
+    assert p14.layout.exceeds_metal_16_bindings
+}
+
+test "vk450 FullscreenQuad eliminates all VS inputs including stray attributes" {
+    let vs: str = "#version 450 core\nin vec4 marrow_Vertex;\nin vec2 vaUV0;\nin vec2 aLightmap;\nout vec2 uv;\nvoid main() { uv = vaUV0 + aLightmap * 0.0; gl_Position = marrow_Vertex; }\n"
+    let fs: str = "#version 450 core\nin vec2 uv;\nout vec4 o;\nvoid main() { o = vec4(uv, 0.0, 1.0); }\n"
+    let opts: VkLowerOpts = VkLowerOpts.defaults()
+    opts.vertex_input_mode = .FullscreenQuad
+    let p: VkLoweredProgram = vkt_lower_ok(vs, fs, opts)
+    assert p.layout.vertex_inputs.is_empty()
+    assert p.layout.terrain_vbuf_binding == .None
+    assert p.layout.block_id_lut_binding == .None
+    assert p.vertex_src.contains("vec2 fs_p = vec2(float((gl_VertexIndex & 1) * 2), float(gl_VertexIndex & 2));")
+    assert p.vertex_src.contains("marrow_Vertex = vec4(fs_p, 0.0, 1.0);")
+    assert p.vertex_src.contains("vaUV0 = fs_p;")
+    assert p.vertex_src.contains("aLightmap = vec2(0.0);")
+    assert p.vertex_src.contains("marrow_pull_fullscreen_vertex();\n    marrow_user_main();")
+}
+
+test "preproc parses colortex Clear, MipmapEnabled, and ClearColor directives" {
+    let cd: ConstDirectives = ConstDirectives.defaults()
+    assert cd.colortex_clear_mask == 0xFFFFu16
+    assert cd.colortex_mipmap_mask == 0u16
+    scan_const_directives(
+        "const bool colortex0Clear = false;\nconst bool gaux1Clear = false;\nconst bool colortex0MipmapEnabled = true;\nconst bool colortex5MipmapEnabled = true;\nconst vec4 colortex2ClearColor = vec4(0.25, 0.5, 0.75, 1.0);\nconst vec4 colortex3ClearColor = vec4(0.5);\n",
+        mut cd,
+    )
+    // gaux1 is colortex4 (bit 4 = 16).
+    assert (cd.colortex_clear_mask & 1u16) == 0u16
+    assert (cd.colortex_clear_mask & 16u16) == 0u16
+    assert (cd.colortex_clear_mask & 2u16) != 0u16
+    assert cd.colortex_mipmap_mask == (1u16 | 32u16)
+    assert cd.colortex_clear_colors[2u64][0u64] == 0.25f32
+    assert cd.colortex_clear_colors[2u64][2u64] == 0.75f32
+    assert cd.colortex_clear_colors[3u64][3u64] == 0.5f32
+}
+
+test "bszp build_bszp_from_zip, header-only decode, full round-trip, and corrupt-input rejection" {
+    let zw: zip.ZipWriter = zip.ZipWriter.new()
+    let props: std.bytes.Bytes = std.bytes.Bytes.new()
+    props.push_str("oldLighting = false\n")
+    props.push_str("separateAo = true\n")
+    props.push_str("clouds = off\n")
+    props.push_str("sun = false\n")
+    props.push_str("moon = false\n")
+    props.push_str("vignette = false\n")
+    props.push_str("size.buffer.colortex1 = 0.5 0.5\n")
+    props.push_str("size.buffer.colortex2 = 256 128\n")
+    props.push_str("blend.composite = SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ZERO\n")
+    props.push_str("alphaTest.gbuffers_terrain = GREATER 0.1\n")
+    props.push_str("program.composite1.enabled = false\n")
+    props.push_str("texture.noise = tex/noise.png\n")
+    props.push_str("texture.composite.colortex7 = tex/lut.png\n")
+    props.push_str("variable.float.halfW = viewWidth * 0.5\n")
+    props.push_str("uniform.float.invHalfW = 1.0 / max(halfW, 1.0)\n")
+    let props_s: str = bytes_buf_to_str(props)
+
+    let blocks_s: str = "block.10000 = minecraft:water\nblock.10008 = minecraft:tall_grass:half=upper\n"
+    let sh_v: str = "#version 120\nattribute vec4 mc_Entity;\nvoid main() { gl_Position = ftransform() + vec4(mc_Entity.x * 0.0); }\n"
+    let sh_f: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+    let tr_v: str = "#version 120\nattribute vec4 mc_Entity;\nvarying vec4 vc;\nvoid main() { vc = gl_Color + vec4(mc_Entity.x * 0.0); gl_Position = ftransform(); }\n"
+    let tr_f: str = "#version 120\nconst int shadowMapResolution = 2048;\nconst float sunPathRotation = -25.0;\nconst bool shadowHardwareFiltering0 = true;\nconst bool colortex1Clear = false;\nconst bool colortex0MipmapEnabled = true;\nconst vec4 colortex0ClearColor = vec4(0.1, 0.2, 0.3, 1.0);\nuniform float cloudH = 192.0;\nuniform sampler2D gtexture;\nvarying vec4 vc;\nvoid main() { gl_FragData[0] = vc * texture2D(gtexture, vec2(0.0)) + vec4(cloudH * 0.0) + gl_Fog.color; }\n"
+    let cp_v: str = "#version 120\nvarying vec2 uv;\nvoid main() { uv = gl_MultiTexCoord0.xy; gl_Position = ftransform(); }\n"
+    let cp_f: str = "#version 120\nuniform sampler2D colortex0;\nvarying vec2 uv;\nvoid main() { gl_FragData[0] = texture2D(colortex0, uv); }\n"
+    let mrt5_f: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); gl_FragData[4] = vec4(0.5); }\n"
+    let fake_png: [u8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let meta_noise: str = "{ \"texture\": { \"blur\": true, \"clamp\": false } }"
+    let meta_lut: str = "{ \"texture\": { \"blur\": false, \"clamp\": true } }"
+
+    let zres: Result<(), zip.ZipError> = try {
+        zw.add_file("shaders/shaders.properties", props_s, false)?
+        zw.add_file("shaders/block.properties", blocks_s, false)?
+        zw.add_file("shaders/shadow.vsh", sh_v, false)?
+        zw.add_file("shaders/shadow.fsh", sh_f, false)?
+        zw.add_file("shaders/gbuffers_terrain.vsh", tr_v, false)?
+        zw.add_file("shaders/gbuffers_terrain.fsh", tr_f, false)?
+        zw.add_file("shaders/gbuffers_entities_translucent.vsh", cp_v, false)?
+        zw.add_file("shaders/gbuffers_entities_translucent.fsh", mrt5_f, false)?
+        zw.add_file("shaders/composite.vsh", cp_v, false)?
+        zw.add_file("shaders/composite.fsh", cp_f, false)?
+        zw.add_file("shaders/composite1.vsh", cp_v, false)?
+        zw.add_file("shaders/composite1.fsh", cp_f, false)?
+        zw.add_file("shaders/final.vsh", cp_v, false)?
+        zw.add_file("shaders/final.fsh", cp_f, false)?
+        zw.add_file("shaders/tex/noise.png", fake_png, false)?
+        zw.add_file("shaders/tex/noise.png.mcmeta", meta_noise, false)?
+        zw.add_file("shaders/tex/lut.png", fake_png, false)?
+        zw.add_file("shaders/tex/lut.png.mcmeta", meta_lut, false)?
+        .Ok(())
+    } catch {
+        ze => .Err(ze),
+    }
+    assert zres is .Ok(_)
+    let zbytes: Vec<u8> = zip.ZipWriter.finish(move zw)
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+
+    // Strict max_color_attachments = 4 fails closed on 5-MRT pass when skip_failed_passes = false.
+    let strict_o: BszpBuildOpts = BszpBuildOpts.defaults()
+    strict_o.max_color_attachments = VK_RENDERPEARL_MAX_COLOR_ATTACHMENTS
+    assert build_bszp_from_zip(zbytes.view_of(), "test-pack", 0i32, "", no_ov.view_of(), strict_o) is .Err(_)
+
+    // With skip_failed_passes = true, 5-MRT pass is recorded in skipped_passes and remaining 4 enabled passes pack.
+    let skip_o: BszpBuildOpts = BszpBuildOpts.defaults()
+    skip_o.max_color_attachments = VK_RENDERPEARL_MAX_COLOR_ATTACHMENTS
+    skip_o.skip_failed_passes = true
+    match build_bszp_from_zip(zbytes.view_of(), "test-pack", 0i32, "", no_ov.view_of(), skip_o) {
+        .Ok(built) => {
+            assert built.skipped_passes.len() == 1u64
+            assert built.skipped_passes[0u64].0 == "gbuffers_entities_translucent"
+            assert built.skipped_passes[0u64].1.kind == .TooManyColorAttachments
+
+            // Header-only decode from prefix.
+            let hdr_res: Result<BszpHeader, BszpError> = decode_bszp_header(built.bytes.view_of())
+            assert hdr_res is .Ok(_)
+            if hdr_res is .Ok(hdr) {
+                assert hdr.version == BSZP_VERSION
+                assert hdr.total_bytes.to_u64() == built.bytes.len()
+                assert hdr.pack_id == "test-pack"
+                assert hdr.pass_count == 4u32 // shadow, gbuffers_terrain, composite, final (composite1 disabled)
+                assert (hdr.flags & BSZP_FLAG_OLD_LIGHTING) == 0u32
+                assert (hdr.flags & BSZP_FLAG_SEPARATE_AO) != 0u32
+                assert (hdr.flags & BSZP_FLAG_SHADOW_HW_FILTER0) != 0u32
+                assert (hdr.flags & BSZP_FLAG_SHADOW_HW_FILTER1) == 0u32
+                assert (hdr.flags & BSZP_FLAG_HAS_SHADOW) != 0u32
+                assert (hdr.flags & BSZP_FLAG_CLOUDS_OFF) != 0u32
+                assert (hdr.flags & BSZP_FLAG_SUN_OFF) != 0u32
+                assert (hdr.flags & BSZP_FLAG_MOON_OFF) != 0u32
+                assert (hdr.flags & BSZP_FLAG_VIGNETTE_OFF) != 0u32
+                assert hdr.shadow_map_res == 2048u32
+                assert hdr.sun_path_rotation_deg == -25.0f32
+                assert (hdr.colortex_clear_mask & 2u16) == 0u16
+                assert (hdr.colortex_mipmap_mask & 1u16) != 0u16
+                assert hdr.colortex_clear_colors[0u64][0u64] == 0.1f32
+                assert hdr.colortex_sizes[1u64].mode == BSZP_SIZE_RELATIVE
+                assert hdr.colortex_sizes[1u64].scale_x == 0.5f32
+                assert hdr.colortex_sizes[2u64].mode == BSZP_SIZE_FIXED
+                assert hdr.colortex_sizes[2u64].width == 256u32 && hdr.colortex_sizes[2u64].height == 128u32
+                let pfx: [u8] = built.bytes.view_of()[0u64..hdr.payload_offset]
+                assert decode_bszp_header(pfx) is .Ok(_)
+                assert decode_bszp_header(built.bytes.view_of()[0u64..hdr.payload_offset - 1u64]) == .Err(.Truncated)
+            }
+
+            // Full decode and byte-exact re-encode.
+            match decode_bszp(built.bytes.view_of()) {
+                .Ok(dec) => {
+                    assert dec.passes[0u64].name == "shadow" && dec.passes[0u64].kind == BSZP_KIND_SHADOW
+                    assert dec.passes[0u64].vertex_mode == VkVertexInputMode.tag(.TerrainPull264)
+                    assert dec.passes[1u64].name == "gbuffers_terrain"
+                    assert dec.passes[1u64].terrain_vbuf_binding >= 0i32
+                    assert dec.passes[1u64].block_id_lut_binding >= 0i32
+                    assert dec.passes[1u64].alpha_test_func == 5u8 // Greater
+                    assert dec.passes[1u64].alpha_test_ref == 0.1f32
+                    assert dec.passes[1u64].vs_inputs.len() == 3u64
+                    assert dec.passes[2u64].name == "composite"
+                    assert dec.passes[2u64].vertex_mode == VkVertexInputMode.tag(.FullscreenQuad)
+                    assert dec.passes[2u64].vs_inputs.is_empty()
+                    assert dec.passes[2u64].blend_state == BSZP_BLEND_ENABLED
+                    assert dec.passes[2u64].blend_src_rgb == BLEND_SRC_ALPHA
+                    assert dec.passes[2u64].blend_dst_rgb == BLEND_ONE_MINUS_SRC_ALPHA
+                    assert dec.passes[3u64].name == "final" && dec.passes[3u64].kind == BSZP_KIND_FINAL
+
+                    assert dec.block_id_entries.len() == 2u64
+                    assert dec.block_id_entries[0u64].block_name == "minecraft:water" && dec.block_id_entries[0u64].id == 10000u16
+                    assert dec.block_id_entries[1u64].block_name == "minecraft:tall_grass:half=upper" && dec.block_id_entries[1u64].id == 10008u16
+
+                    assert dec.custom_textures.len() == 2u64
+                    assert dec.custom_textures[0u64].stage == "" && dec.custom_textures[0u64].sampler_name == "noisetex"
+                    assert dec.custom_textures[0u64].linear && !dec.custom_textures[0u64].clamp
+                    assert dec.custom_textures[1u64].stage == "composite" && dec.custom_textures[1u64].sampler_name == "colortex7"
+                    assert !dec.custom_textures[1u64].linear && dec.custom_textures[1u64].clamp
+
+                    assert dec.custom_uniforms.len() == 2u64
+                    assert dec.custom_uniforms[0u64].name == "halfW" && dec.custom_uniforms[0u64].is_variable
+                    assert dec.custom_uniforms[1u64].name == "invHalfW" && !dec.custom_uniforms[1u64].is_variable
+
+                    let re: Vec<u8> = encode_bszp(dec)
+                    assert std.bytes.eq(re.view_of(), built.bytes.view_of())
+                },
+                .Err(_) => assert false,
+            }
+
+            // Corrupt magic, version, length, and trailing bytes fail closed.
+            let bad_magic: Vec<u8> = built.bytes.clone()
+            bad_magic[0u64] = 0u8
+            assert decode_bszp(bad_magic.view_of()) is .Err(.BadMagic { .. })
+
+            let bad_ver: Vec<u8> = built.bytes.clone()
+            bad_ver[4u64] = 99u8
+            assert decode_bszp(bad_ver.view_of()) is .Err(.UnsupportedVersion { .. })
+
+            let bad_len: Vec<u8> = built.bytes.clone()
+            bad_len.push(0u8)
+            assert decode_bszp(bad_len.view_of()) is .Err(.BadLength { .. })
+
+            // Patch total_bytes to include the extra byte -> TrailingBytes.
+            let nl: u32 = bad_len.len().to_u32()
+            bad_len[8u64] = (nl & 0xFFu32).to_u8()
+            bad_len[9u64] = ((nl >> 8u32) & 0xFFu32).to_u8()
+            bad_len[10u64] = ((nl >> 16u32) & 0xFFu32).to_u8()
+            bad_len[11u64] = ((nl >> 24u32) & 0xFFu32).to_u8()
+            assert decode_bszp(bad_len.view_of()) == .Err(.TrailingBytes { remaining: 1u64 })
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "bsuv pack_custom_uniform_values and zero-alloc write_custom_uniforms_to_ubo" {
+    let src: str = "uniform.float.uF = 2.5\nuniform.int.uI = -7\nuniform.bool.uB = true\nuniform.vec3.uV = vec3(1.0, 2.0, 3.0)\n"
+    match parse_custom_uniform_props(src) {
+        .Ok(prog) => {
+            let st: CustomUniformState = CustomUniformProgram.new_state(prog)
+            let bi: ExprBuiltins = ExprBuiltins.defaults()
+            eval_custom_uniforms(prog, mut st, bi)
+            let pkt: Vec<u8> = pack_custom_uniform_values(prog, st)
+            assert pkt.len() == 12u64 + 4u64 * 28u64
+            let pv: [u8] = pkt.view_of()
+            assert vbt_read_u32_le(pv, 0u64) == BSUV_MAGIC
+            assert vbt_read_u32_le(pv, 4u64) == BSUV_VERSION
+            assert vbt_read_u32_le(pv, 8u64) == 4u32
+
+            let fs: str = "#version 450 core\nuniform float uF;\nuniform int uI;\nuniform bool uB;\nuniform vec3 uV;\nout vec4 o;\nvoid main() { o = vec4(uV, uB ? uF : float(uI)); }\n"
+            let lp: VkLoweredProgram = vkt_lower_ok(vkt_min_vs(), fs, VkLowerOpts.defaults())
+            let ubo: Vec<u8> = Vec.filled<u8>(lp.layout.ubo_bytes.to_u64(), 0u8)
+            let n_written: u32 = vbt_write_cu_zero_alloc(prog, st, lp.layout.fields.view_of(), mut ubo.items.slice_mut(0u64, ubo.len()))
+            assert n_written == 4u32
+            let uv: [u8] = ubo.view_of()
+            assert std.f32.from_bits(vbt_read_u32_le(uv, 0u64)) == 2.5f32
+            assert vbt_read_u32_le(uv, 4u64) == 0xFFFF_FFF9u32 // -7 in two's complement
+            assert vbt_read_u32_le(uv, 8u64) == 1u32
+            assert std.f32.from_bits(vbt_read_u32_le(uv, 16u64)) == 1.0f32
+            assert std.f32.from_bits(vbt_read_u32_le(uv, 20u64)) == 2.0f32
+            assert std.f32.from_bits(vbt_read_u32_le(uv, 24u64)) == 3.0f32
+        },
+        .Err(_) => assert false,
+    }
+}

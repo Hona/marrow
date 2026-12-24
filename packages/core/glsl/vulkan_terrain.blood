@@ -1,0 +1,547 @@
+namespace glsl
+
+// Vertex-input synthesis prologues for Vulkan GLSL 450 lowering:
+// - `TerrainPull264`: pulls MC 26.4.1 `UberGpuBuffer` terrain faces and 4-corner `BakedQuad`
+//   geometry from `usamplerBuffer marrow_TerrainVertexBuffer` (`RGBA32_UINT`) plus optional
+//   `sampler2D marrow_BlockIdLut` (`RGBA8_UNORM`), leaving only vanilla's 3 instance-rate
+//   `CHUNK_DATA_INSTANCED` vertex inputs (`location = 0..2`).
+// - `FullscreenQuad`: replaces all VS `in` attributes with a vertex-less 3-vertex `[0, 1]`
+//   oversized triangle `(0, 0), (2, 0), (0, 2)` indexed by `gl_VertexIndex` (zero VBO).
+
+/// Strict `RenderPassLayout.MAX_COLOR_ATTACHMENTS` limit enforced by MC 26.4.1 Renderpearl.
+pub const VK_RENDERPEARL_MAX_COLOR_ATTACHMENTS: u32 = 4u32
+
+/// Texel buffer uniform name emitted for `.TerrainPull264` (`RGBA32_UINT`, `TEXEL_BUFFER`).
+pub const VK_TERRAIN_VBUF_NAME: str = "marrow_TerrainVertexBuffer"
+
+/// Atlas block-ID LUT sampler name emitted for `.TerrainPull264` (`RGBA8_UNORM`, nearest/clamp).
+pub const VK_BLOCK_ID_LUT_NAME: str = "marrow_BlockIdLut"
+
+/// `RGBA32_UINT` texels per packed terrain face (`32 B / 16 B = 2`).
+pub const VK_TERRAIN_PER_FACE_INCREMENT: u32 = 2u32
+
+/// `RGBA32_UINT` texels per packed 4-corner `BakedQuad` (`128 B / 16 B = 8`).
+pub const VK_TERRAIN_PER_BAKED_FACE_INCREMENT: u32 = 8u32
+
+/// `RGBA32_UINT` texels per `BakedQuad` corner (`(128 B / 4) / 16 B = 2`).
+pub const VK_TERRAIN_PER_BAKED_FACE_VERTEX_INCREMENT: u32 = 2u32
+
+/// Vertex-input lowering strategy applied to the vertex stage by `lower_program_vulkan450`.
+@derive(Copy, Eq)
+pub enum VkVertexInputMode {
+    /// Keep declared vertex `in` attributes with explicit `layout(location = N)` (default).
+    Standard,
+    /// Replace all vertex `in` attributes with MC 26.4.1 `UberGpuBuffer` vertex pulling driven by
+    /// `CHUNK_DATA_INSTANCED` (`location = 0..2`), `marrow_TerrainVertexBuffer`, and `marrow_BlockIdLut`.
+    TerrainPull264,
+    /// Replace all vertex `in` attributes with a vertex-less 3-vertex fullscreen triangle
+    /// `(0, 0), (2, 0), (0, 2)` derived from `gl_VertexIndex` (zero vertex inputs).
+    FullscreenQuad,
+}
+
+/// Returns the canonical `VkVertexInputMode` for a shaderpack `stage` and `kind`.
+pub fn VkVertexInputMode.for_stage(stage: str, kind: PassKind) -> VkVertexInputMode {
+    if kind != .Shadow && kind != .Gbuffers {
+        return .FullscreenQuad
+    }
+    if stage == "gbuffers_terrain"
+        || stage == "gbuffers_terrain_solid"
+        || stage == "gbuffers_terrain_cutout"
+        || stage == "gbuffers_terrain_cutout_mip"
+        || stage == "gbuffers_water"
+        || stage == "gbuffers_damagedblock"
+        || stage == "shadow"
+        || stage == "shadow_solid"
+        || stage == "shadow_cutout"
+        || stage == "shadow_water"
+    {
+        .TerrainPull264
+    } else {
+        .Standard
+    }
+}
+
+/// Returns the wire tag (`0` = Standard, `1` = TerrainPull264, `2` = FullscreenQuad).
+pub fn VkVertexInputMode.tag(mode: VkVertexInputMode) -> u8 {
+    match mode {
+        .Standard => 0u8,
+        .TerrainPull264 => 1u8,
+        .FullscreenQuad => 2u8,
+    }
+}
+
+/// Decodes a `VkVertexInputMode` wire tag, returning `.None` on unknown values.
+pub fn VkVertexInputMode.from_tag(tag: u8) -> Option<VkVertexInputMode> {
+    if tag == 0u8 { .Some(.Standard) }
+    else if tag == 1u8 { .Some(.TerrainPull264) }
+    else if tag == 2u8 { .Some(.FullscreenQuad) }
+    else { .None }
+}
+
+@derive(Copy, Eq)
+priv enum VkAttrRole {
+    Position,
+    Color,
+    Uv0,
+    Lightmap,
+    MultiTex2,
+    Overlay,
+    Normal,
+    McEntity,
+    MidTexCoord,
+    Tangent,
+    MidBlock,
+    Velocity,
+    FogCoord,
+    EntityId,
+    Other,
+}
+
+@derive(Copy, Eq)
+priv struct VkTerrainPullNeeds {
+    priv need_pos: bool,
+    priv need_color: bool,
+    priv need_uv0: bool,
+    priv need_lightmap: bool,
+    priv need_normal: bool,
+    priv need_tangent: bool,
+    priv need_mid_uv: bool,
+    priv need_mid_block: bool,
+    priv need_lut: bool,
+}
+
+priv fn vk_classify_vs_attr(name: str) -> VkAttrRole {
+    if name == "aPosition" || name == "vaPosition" || name == "marrow_Vertex"
+        || name == "Position" || name == "gl_Vertex" || name == "marrow_QuadPos"
+    {
+        .Position
+    } else if name == "aColor" || name == "vaColor" || name == "marrow_Color"
+        || name == "Color" || name == "gl_Color"
+    {
+        .Color
+    } else if name == "aUv" || name == "vaUV0" || name == "marrow_MultiTexCoord0"
+        || name == "UV0" || name == "gl_MultiTexCoord0"
+    {
+        .Uv0
+    } else if name == "aLightmap" || name == "vaUV2" || name == "marrow_MultiTexCoord1"
+        || name == "UV2" || name == "gl_MultiTexCoord1"
+    {
+        .Lightmap
+    } else if name == "marrow_MultiTexCoord2" || name == "gl_MultiTexCoord2" {
+        .MultiTex2
+    } else if name == "aOverlay" || name == "vaUV1" || name == "UV1" {
+        .Overlay
+    } else if name == "aNormal" || name == "vaNormal" || name == "marrow_Normal"
+        || name == "Normal" || name == "gl_Normal"
+    {
+        .Normal
+    } else if name == "mc_Entity" {
+        .McEntity
+    } else if name == "mc_midTexCoord" {
+        .MidTexCoord
+    } else if name == "at_tangent" {
+        .Tangent
+    } else if name == "at_midBlock" {
+        .MidBlock
+    } else if name == "at_velocity" {
+        .Velocity
+    } else if name == "aFogCoord" || name == "gl_FogCoord" {
+        .FogCoord
+    } else if name == "blockEntityId" || name == "entityId" || name == "currentRenderedItemId" {
+        .EntityId
+    } else {
+        .Other
+    }
+}
+
+priv fn vk_compute_terrain_needs(attrs: [VkRawIo], old_lighting: bool) -> VkTerrainPullNeeds {
+    let n: VkTerrainPullNeeds = VkTerrainPullNeeds {
+        need_pos: false,
+        need_color: false,
+        need_uv0: false,
+        need_lightmap: false,
+        need_normal: false,
+        need_tangent: false,
+        need_mid_uv: false,
+        need_mid_block: false,
+        need_lut: false,
+    }
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        let role: VkAttrRole = vk_classify_vs_attr(attrs[i].name)
+        match role {
+            .Position => { n.need_pos = true },
+            .Color => { n.need_color = true },
+            .Uv0 => { n.need_uv0 = true },
+            .Lightmap => { n.need_lightmap = true },
+            .Normal => { n.need_normal = true },
+            .Tangent => { n.need_tangent = true },
+            .MidTexCoord => { n.need_mid_uv = true },
+            .McEntity => {
+                n.need_lut = true
+                n.need_mid_uv = true
+            },
+            .MidBlock => {
+                n.need_mid_block = true
+                if attrs[i].type_name == "vec4" || attrs[i].type_name == "ivec4" || attrs[i].type_name == "uvec4" {
+                    n.need_lut = true
+                    n.need_mid_uv = true
+                }
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+    if n.need_tangent || (n.need_color && !old_lighting) {
+        n.need_normal = true
+    }
+    n
+}
+
+priv fn vk_inject_terrain_uniform(
+    name: str,
+    ty: VkUniformType,
+    type_name: str,
+    default_val: Option<str>,
+    mut merged: Vec<VkMergedUniform>,
+    mut index: Map<str, u64>,
+    mut vs_uniform_names: Map<str, bool>,
+) -> Result<(), VkLowerError> {
+    vs_uniform_names.insert(name.clone(), true)
+    if index.get_cloned_str(name) is .Some(slot) {
+        if merged[slot].ty != ty || merged[slot].is_array {
+            return .Err(vk_err(
+                .UniformTypeMismatch,
+                .Vertex,
+                0u32,
+                name,
+                "synthesized terrain-pull uniform ${name} conflicts with shader declaration",
+            ))
+        }
+        merged[slot].used_in_vertex = true
+        return .Ok(())
+    }
+    let slot: u64 = merged.len()
+    index.insert(name.clone(), slot)
+    merged.push(VkMergedUniform {
+        name: name.clone(),
+        ty: ty,
+        type_name: type_name.clone(),
+        is_array: false,
+        element_count: 1u32,
+        default_value: vk_clone_opt_str(default_val),
+        is_per_draw: false,
+        used_in_vertex: true,
+        used_in_fragment: false,
+    })
+    .Ok(())
+}
+
+priv fn vk_terrain_chunk_inputs() -> Vec<VkInterfaceVar> {
+    let out: Vec<VkInterfaceVar> = Vec.with_capacity<VkInterfaceVar>(3u64)
+    out.push(VkInterfaceVar {
+        name: "marrow_ChunkPosition",
+        location: 0u32,
+        slots: 1u32,
+        type_name: "ivec3",
+        is_array: false,
+        element_count: 1u32,
+    })
+    out.push(VkInterfaceVar {
+        name: "marrow_ChunkVisibility",
+        location: 1u32,
+        slots: 1u32,
+        type_name: "float",
+        is_array: false,
+        element_count: 1u32,
+    })
+    out.push(VkInterfaceVar {
+        name: "marrow_BufferStartOffsets",
+        location: 2u32,
+        slots: 1u32,
+        type_name: "ivec2",
+        is_array: false,
+        element_count: 1u32,
+    })
+    out
+}
+
+priv fn vk_push_global_var_decl(mut out: std.bytes.Bytes, item: VkRawIo) {
+    out.push_str(item.type_name)
+    out.push_byte(32u8)
+    out.push_str(item.name)
+    if item.is_array {
+        out.push_byte('[')
+        out.push_u64(item.element_count.to_u64())
+        out.push_byte(']')
+    }
+    out.push_str(";\n")
+}
+
+priv fn vk_terrain_attr_expr(role: VkAttrRole, ty: str) -> str {
+    match role {
+        .Position => {
+            if ty == "vec3" { "tp_pos" }
+            else if ty == "vec4" { "vec4(tp_pos, 1.0)" }
+            else if ty == "vec2" { "tp_pos.xy" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        .Color => {
+            if ty == "vec4" { "tp_col" }
+            else if ty == "vec3" { "tp_col.rgb" }
+            else if ty == "vec2" { "tp_col.rg" }
+            else if ty == "float" { "tp_col.r" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        .Uv0 => {
+            if ty == "vec2" { "tp_uv" }
+            else if ty == "vec3" { "vec3(tp_uv, 0.0)" }
+            else if ty == "vec4" { "vec4(tp_uv, 0.0, 1.0)" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        .Lightmap => {
+            if ty == "ivec2" { "tp_lm" }
+            else if ty == "uvec2" { "uvec2(tp_lm)" }
+            else if ty == "ivec3" { "ivec3(tp_lm, 0)" }
+            else if ty == "ivec4" { "ivec4(tp_lm, 0, 1)" }
+            else if ty == "vec2" { "vec2(tp_lm)" }
+            else if ty == "vec3" { "vec3(vec2(tp_lm), 0.0)" }
+            else if ty == "vec4" { "vec4(vec2(tp_lm), 0.0, 1.0)" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        .Normal => {
+            if ty == "vec3" { "tp_n" }
+            else if ty == "vec4" { "vec4(tp_n, 0.0)" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        .McEntity => {
+            if ty == "vec4" { "vec4(tp_block_id, tp_render_type, 0.0, 0.0)" }
+            else if ty == "vec3" { "vec3(tp_block_id, tp_render_type, 0.0)" }
+            else if ty == "vec2" { "vec2(tp_block_id, tp_render_type)" }
+            else if ty == "float" { "tp_block_id" }
+            else if ty == "int" { "int(tp_block_id)" }
+            else if ty == "ivec2" { "ivec2(int(tp_block_id), int(tp_render_type))" }
+            else if ty == "ivec3" { "ivec3(int(tp_block_id), int(tp_render_type), 0)" }
+            else if ty == "ivec4" { "ivec4(int(tp_block_id), int(tp_render_type), 0, 0)" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        .MidTexCoord => {
+            if ty == "vec2" { "tp_mid_uv" }
+            else if ty == "vec3" { "vec3(tp_mid_uv, 0.0)" }
+            else if ty == "vec4" { "vec4(tp_mid_uv, 0.0, 1.0)" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        .Tangent => {
+            if ty == "vec4" { "tp_tang" }
+            else if ty == "vec3" { "tp_tang.xyz" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        .MidBlock => {
+            if ty == "vec3" { "tp_mid_block" }
+            else if ty == "vec4" { "vec4(tp_mid_block, tp_light_emit)" }
+            else if ty == "ivec3" { "ivec3(round(tp_mid_block))" }
+            else if ty == "ivec4" { "ivec4(ivec3(round(tp_mid_block)), int(tp_light_emit))" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        .EntityId => {
+            if ty == "int" { "-1" }
+            else if ty == "float" { "-1.0" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        .MultiTex2 | .Overlay | .Velocity | .FogCoord | .Other => vk_zero_expr_for_io(ty),
+    }
+}
+
+priv fn vk_push_terrain_pull_fn(
+    mut out: std.bytes.Bytes,
+    attrs: [VkRawIo],
+    needs: VkTerrainPullNeeds,
+    old_lighting: bool,
+    separate_ao: bool,
+) {
+    let need_quad: bool = needs.need_normal || needs.need_tangent || needs.need_mid_uv || needs.need_lut
+    let need_quad_uv: bool = needs.need_tangent || needs.need_mid_uv || needs.need_lut
+    if needs.need_color {
+        out.push_str("vec4 marrow_tp_unpack_unorm(uint p) {\n")
+        out.push_str("    return vec4(float(p & 0xFFu), float((p >> 8u) & 0xFFu), float((p >> 16u) & 0xFFu), float((p >> 24u) & 0xFFu)) / 255.0;\n")
+        out.push_str("}\n")
+    }
+    out.push_str("void marrow_pull_terrain_vertex() {\n")
+    out.push_str("    int tp_face = gl_VertexIndex >> 2;\n")
+    out.push_str("    int tp_corner = gl_VertexIndex & 3;\n")
+    out.push_str("    int tp_off = marrow_BufferStartOffsets.x + tp_face * ")
+    out.push_u64(VK_TERRAIN_PER_FACE_INCREMENT.to_u64())
+    out.push_str(";\n")
+    out.push_str("    uvec4 tp_d1 = texelFetch(")
+    out.push_str(VK_TERRAIN_VBUF_NAME)
+    out.push_str(", tp_off);\n")
+    out.push_str("    uvec4 tp_d2 = texelFetch(")
+    out.push_str(VK_TERRAIN_VBUF_NAME)
+    out.push_str(", tp_off + 1);\n")
+    out.push_str("    int tp_pp = int(tp_d1.x);\n")
+    out.push_str("    vec3 tp_base_pos = vec3(float((tp_pp & 0xFF) - 7), float(((tp_pp >> 8) & 0xFF) - 7), float(((tp_pp >> 16) & 0xFF) - 7)) / 15.0;\n")
+    out.push_str("    int tp_bq_base = marrow_BufferStartOffsets.y + int(tp_d2.y) * ")
+    out.push_u64(VK_TERRAIN_PER_BAKED_FACE_INCREMENT.to_u64())
+    out.push_str(";\n")
+
+    if need_quad {
+        let inc: u64 = VK_TERRAIN_PER_BAKED_FACE_VERTEX_INCREMENT.to_u64()
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let off: u64 = c * inc
+            out.push_str("    vec4 tp_b${c} = uintBitsToFloat(texelFetch(${VK_TERRAIN_VBUF_NAME}, tp_bq_base + ${off}));\n")
+            if need_quad_uv || needs.need_uv0 {
+                out.push_str("    vec2 tp_uv${c} = vec2(tp_b${c}.w, uintBitsToFloat(texelFetch(${VK_TERRAIN_VBUF_NAME}, tp_bq_base + ${off + 1u64}).r));\n")
+            }
+            c += 1u64
+        }
+        out.push_str("    vec3 tp_baked_pos = (tp_corner == 0) ? tp_b0.xyz : ((tp_corner == 1) ? tp_b1.xyz : ((tp_corner == 2) ? tp_b2.xyz : tp_b3.xyz));\n")
+        if needs.need_uv0 {
+            out.push_str("    vec2 tp_uv = (tp_corner == 0) ? tp_uv0 : ((tp_corner == 1) ? tp_uv1 : ((tp_corner == 2) ? tp_uv2 : tp_uv3));\n")
+        }
+        if needs.need_mid_uv || needs.need_lut {
+            out.push_str("    vec2 tp_mid_uv = (tp_uv0 + tp_uv1 + tp_uv2 + tp_uv3) * 0.25;\n")
+        }
+        if needs.need_normal {
+            // Verified against MC 26.4.1 FaceInfo (DOWN, UP, NORTH): cross(p1 - p0, p2 - p0) points outward.
+            out.push_str("    vec3 tp_nraw = cross(tp_b1.xyz - tp_b0.xyz, tp_b2.xyz - tp_b0.xyz);\n")
+            out.push_str("    if (dot(tp_nraw, tp_nraw) < 1e-12) { tp_nraw = cross(tp_b2.xyz - tp_b0.xyz, tp_b3.xyz - tp_b0.xyz); }\n")
+            out.push_str("    float tp_nl2 = dot(tp_nraw, tp_nraw);\n")
+            out.push_str("    vec3 tp_n = tp_nl2 >= 1e-12 ? (tp_nraw * inversesqrt(tp_nl2)) : vec3(0.0, 1.0, 0.0);\n")
+        }
+        if needs.need_tangent {
+            // Handedness w = dot(cross(N, T), B_uv) < 0 ? -1 : 1 matches OptiFine/Iris so
+            // `cross(T, N) * at_tangent.w` yields the right-handed -V (OpenGL +G) binormal.
+            out.push_str("    vec3 tp_e1 = tp_b1.xyz - tp_b0.xyz;\n")
+            out.push_str("    vec3 tp_e2 = tp_b2.xyz - tp_b0.xyz;\n")
+            out.push_str("    vec2 tp_duv1 = tp_uv1 - tp_uv0;\n")
+            out.push_str("    vec2 tp_duv2 = tp_uv2 - tp_uv0;\n")
+            out.push_str("    float tp_det = tp_duv1.x * tp_duv2.y - tp_duv2.x * tp_duv1.y;\n")
+            out.push_str("    if (abs(tp_det) < 1e-8) {\n")
+            out.push_str("        tp_e1 = tp_b2.xyz - tp_b0.xyz;\n")
+            out.push_str("        tp_e2 = tp_b3.xyz - tp_b0.xyz;\n")
+            out.push_str("        tp_duv1 = tp_uv2 - tp_uv0;\n")
+            out.push_str("        tp_duv2 = tp_uv3 - tp_uv0;\n")
+            out.push_str("        tp_det = tp_duv1.x * tp_duv2.y - tp_duv2.x * tp_duv1.y;\n")
+            out.push_str("    }\n")
+            out.push_str("    vec4 tp_tang;\n")
+            out.push_str("    if (abs(tp_det) >= 1e-8) {\n")
+            out.push_str("        float tp_inv = 1.0 / tp_det;\n")
+            out.push_str("        vec3 tp_t = (tp_e1 * tp_duv2.y - tp_e2 * tp_duv1.y) * tp_inv;\n")
+            out.push_str("        vec3 tp_bt = (tp_e2 * tp_duv1.x - tp_e1 * tp_duv2.x) * tp_inv;\n")
+            out.push_str("        tp_t = tp_t - tp_n * dot(tp_n, tp_t);\n")
+            out.push_str("        float tp_tl2 = dot(tp_t, tp_t);\n")
+            out.push_str("        if (tp_tl2 >= 1e-12) {\n")
+            out.push_str("            tp_t *= inversesqrt(tp_tl2);\n")
+            out.push_str("            float tp_tw = dot(cross(tp_n, tp_t), tp_bt) < 0.0 ? -1.0 : 1.0;\n")
+            out.push_str("            tp_tang = vec4(tp_t, tp_tw);\n")
+            out.push_str("        } else {\n")
+            out.push_str("            vec3 tp_up = abs(tp_n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);\n")
+            out.push_str("            tp_tang = vec4(normalize(cross(tp_up, tp_n)), -1.0);\n")
+            out.push_str("        }\n")
+            out.push_str("    } else {\n")
+            out.push_str("        vec3 tp_up = abs(tp_n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);\n")
+            out.push_str("        tp_tang = vec4(normalize(cross(tp_up, tp_n)), -1.0);\n")
+            out.push_str("    }\n")
+        }
+    } else {
+        out.push_str("    int tp_ci = tp_bq_base + tp_corner * ")
+        out.push_u64(VK_TERRAIN_PER_BAKED_FACE_VERTEX_INCREMENT.to_u64())
+        out.push_str(";\n")
+        out.push_str("    vec4 tp_bc = uintBitsToFloat(texelFetch(${VK_TERRAIN_VBUF_NAME}, tp_ci));\n")
+        out.push_str("    vec3 tp_baked_pos = tp_bc.xyz;\n")
+        if needs.need_uv0 {
+            out.push_str("    vec2 tp_uv = vec2(tp_bc.w, uintBitsToFloat(texelFetch(${VK_TERRAIN_VBUF_NAME}, tp_ci + 1).r));\n")
+        }
+    }
+
+    if needs.need_pos {
+        out.push_str("    vec3 tp_pos = (tp_base_pos + tp_baked_pos) + vec3(marrow_ChunkPosition - marrow_CamBlockPos.xyz) + marrow_CamOffset.xyz;\n")
+    }
+    if needs.need_mid_block {
+        out.push_str("    vec3 tp_mid_block = (vec3(0.5) - tp_baked_pos) * 64.0;\n")
+    }
+    if needs.need_lut {
+        out.push_str("    vec4 tp_lut = textureLod(${VK_BLOCK_ID_LUT_NAME}, tp_mid_uv, 0.0);\n")
+        out.push_str("    int tp_raw_id = int(floor(tp_lut.r * 255.0 + 0.5)) + int(floor(tp_lut.g * 255.0 + 0.5)) * 256;\n")
+        out.push_str("    float tp_block_id = (tp_raw_id == 0) ? -1.0 : float(tp_raw_id);\n")
+        out.push_str("    float tp_render_type = floor(tp_lut.b * 255.0 + 0.5);\n")
+        out.push_str("    float tp_light_emit = clamp(floor(tp_lut.a * 255.0 + 0.5), 0.0, 15.0);\n")
+    }
+    if needs.need_color {
+        // Vanilla 26.4.1 terrain.vsh stores RGB tint in unpackUnorm(colorPacked).yzw.
+        out.push_str("    vec3 tp_tint = marrow_tp_unpack_unorm(tp_d1.y).yzw;\n")
+        out.push_str("    float tp_bright = float((tp_d1.z >> (8u * uint(tp_corner))) & 0xFFu) / 255.0;\n")
+        if old_lighting {
+            out.push_str("    float tp_ao = tp_bright;\n")
+        } else {
+            out.push_str("    vec3 tp_an = abs(tp_n);\n")
+            out.push_str("    float tp_card = (tp_an.y >= tp_an.x && tp_an.y >= tp_an.z)\n")
+            out.push_str("        ? (tp_n.y >= 0.0 ? marrow_Cardinal.y : marrow_Cardinal.x)\n")
+            out.push_str("        : (tp_an.z >= tp_an.x ? marrow_Cardinal.z : marrow_Cardinal.w);\n")
+            out.push_str("    float tp_ao = clamp(tp_bright / max(tp_card, 0.001), 0.0, 1.0);\n")
+        }
+        if separate_ao {
+            out.push_str("    vec4 tp_col = vec4(tp_tint, tp_ao);\n")
+        } else {
+            out.push_str("    vec4 tp_col = vec4(tp_tint * tp_ao, 1.0);\n")
+        }
+    }
+    if needs.need_lightmap {
+        out.push_str("    uint tp_lc_pair = ((tp_corner >> 1) == 1) ? tp_d2.r : tp_d1.w;\n")
+        out.push_str("    uint tp_lc = (tp_lc_pair >> (16u * (uint(tp_corner) & 1u))) & 0xFFFFu;\n")
+        out.push_str("    ivec2 tp_lm = ivec2(int(tp_lc & 0xFFu), int((tp_lc >> 8u) & 0xFFu));\n")
+    }
+
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        let role: VkAttrRole = vk_classify_vs_attr(attrs[i].name)
+        let expr: str = vk_terrain_attr_expr(role, attrs[i].type_name)
+        if attrs[i].is_array {
+            out.push_str("    for (int tp_ai = 0; tp_ai < ${attrs[i].element_count}; tp_ai++) { ${attrs[i].name}[tp_ai] = ${expr}; }\n")
+        } else {
+            out.push_str("    ${attrs[i].name} = ${expr};\n")
+        }
+        i += 1u64
+    }
+    out.push_str("}\n")
+}
+
+priv fn vk_fullscreen_attr_expr(role: VkAttrRole, ty: str) -> str {
+    match role {
+        .Position | .Uv0 => {
+            if ty == "vec2" { "fs_p" }
+            else if ty == "vec3" { "vec3(fs_p, 0.0)" }
+            else if ty == "vec4" { "vec4(fs_p, 0.0, 1.0)" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        .Color => {
+            if ty == "vec4" { "vec4(1.0)" }
+            else if ty == "vec3" { "vec3(1.0)" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        .Normal => {
+            if ty == "vec3" { "vec3(0.0, 0.0, 1.0)" }
+            else if ty == "vec4" { "vec4(0.0, 0.0, 1.0, 0.0)" }
+            else { vk_zero_expr_for_io(ty) }
+        },
+        _ => vk_zero_expr_for_io(ty),
+    }
+}
+
+priv fn vk_push_fullscreen_pull_fn(mut out: std.bytes.Bytes, attrs: [VkRawIo]) {
+    out.push_str("void marrow_pull_fullscreen_vertex() {\n")
+    out.push_str("    vec2 fs_p = vec2(float((gl_VertexIndex & 1) * 2), float(gl_VertexIndex & 2));\n")
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        let role: VkAttrRole = vk_classify_vs_attr(attrs[i].name)
+        let expr: str = vk_fullscreen_attr_expr(role, attrs[i].type_name)
+        if attrs[i].is_array {
+            out.push_str("    for (int fs_ai = 0; fs_ai < ${attrs[i].element_count}; fs_ai++) { ${attrs[i].name}[fs_ai] = ${expr}; }\n")
+        } else {
+            out.push_str("    ${attrs[i].name} = ${expr};\n")
+        }
+        i += 1u64
+    }
+    out.push_str("}\n")
+}

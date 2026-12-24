@@ -146,6 +146,69 @@ pub fn VkUniformType.glsl_name(ty: VkUniformType) -> str {
     }
 }
 
+/// Returns the stable `BSZP` binary wire tag (`0..=25`) for `ty`.
+pub fn VkUniformType.tag(ty: VkUniformType) -> u8 {
+    match ty {
+        .Float => 0u8,
+        .Vec2 => 1u8,
+        .Vec3 => 2u8,
+        .Vec4 => 3u8,
+        .Int => 4u8,
+        .IVec2 => 5u8,
+        .IVec3 => 6u8,
+        .IVec4 => 7u8,
+        .UInt => 8u8,
+        .UVec2 => 9u8,
+        .UVec3 => 10u8,
+        .UVec4 => 11u8,
+        .Bool => 12u8,
+        .BVec2 => 13u8,
+        .BVec3 => 14u8,
+        .BVec4 => 15u8,
+        .Mat2 => 16u8,
+        .Mat3 => 17u8,
+        .Mat4 => 18u8,
+        .Mat2x3 => 19u8,
+        .Mat2x4 => 20u8,
+        .Mat3x2 => 21u8,
+        .Mat3x4 => 22u8,
+        .Mat4x2 => 23u8,
+        .Mat4x3 => 24u8,
+        .Struct => 25u8,
+    }
+}
+
+/// Decodes a `BSZP` binary wire tag (`0..=25`) into `VkUniformType`, or `.None` if unknown.
+pub fn VkUniformType.from_tag(tag: u8) -> Option<VkUniformType> {
+    if tag == 0u8 { .Some(.Float) }
+    else if tag == 1u8 { .Some(.Vec2) }
+    else if tag == 2u8 { .Some(.Vec3) }
+    else if tag == 3u8 { .Some(.Vec4) }
+    else if tag == 4u8 { .Some(.Int) }
+    else if tag == 5u8 { .Some(.IVec2) }
+    else if tag == 6u8 { .Some(.IVec3) }
+    else if tag == 7u8 { .Some(.IVec4) }
+    else if tag == 8u8 { .Some(.UInt) }
+    else if tag == 9u8 { .Some(.UVec2) }
+    else if tag == 10u8 { .Some(.UVec3) }
+    else if tag == 11u8 { .Some(.UVec4) }
+    else if tag == 12u8 { .Some(.Bool) }
+    else if tag == 13u8 { .Some(.BVec2) }
+    else if tag == 14u8 { .Some(.BVec3) }
+    else if tag == 15u8 { .Some(.BVec4) }
+    else if tag == 16u8 { .Some(.Mat2) }
+    else if tag == 17u8 { .Some(.Mat3) }
+    else if tag == 18u8 { .Some(.Mat4) }
+    else if tag == 19u8 { .Some(.Mat2x3) }
+    else if tag == 20u8 { .Some(.Mat2x4) }
+    else if tag == 21u8 { .Some(.Mat3x2) }
+    else if tag == 22u8 { .Some(.Mat3x4) }
+    else if tag == 23u8 { .Some(.Mat4x2) }
+    else if tag == 24u8 { .Some(.Mat4x3) }
+    else if tag == 25u8 { .Some(.Struct) }
+    else { .None }
+}
+
 /// Supported combined 2D image sampler descriptor kind after `sampler2DShadow` lowering.
 @derive(Copy, Eq)
 pub enum VkSamplerKind {
@@ -164,6 +227,23 @@ pub fn VkSamplerKind.glsl_name(kind: VkSamplerKind) -> str {
         .ISampler2D => "isampler2D",
         .USampler2D => "usampler2D",
     }
+}
+
+/// Returns the stable `BSZP` binary wire tag (`0` = Sampler2D, `1` = ISampler2D, `2` = USampler2D).
+pub fn VkSamplerKind.tag(kind: VkSamplerKind) -> u8 {
+    match kind {
+        .Sampler2D => 0u8,
+        .ISampler2D => 1u8,
+        .USampler2D => 2u8,
+    }
+}
+
+/// Decodes a `BSZP` binary wire tag into `VkSamplerKind`, or `.None` if unknown.
+pub fn VkSamplerKind.from_tag(tag: u8) -> Option<VkSamplerKind> {
+    if tag == 0u8 { .Some(.Sampler2D) }
+    else if tag == 1u8 { .Some(.ISampler2D) }
+    else if tag == 2u8 { .Some(.USampler2D) }
+    else { .None }
 }
 
 /// Classification of a fatal Vulkan GLSL 450 lowering failure.
@@ -226,6 +306,12 @@ pub struct VkLowerOpts {
     pub remap_gl_z_to_zero_one: bool,
     /// Placement strategy for per-draw uniforms.
     pub draw_uniform_mode: VkDrawUniformMode,
+    /// Vertex-input lowering mode (`.Standard`, `.TerrainPull264`, or `.FullscreenQuad`).
+    pub vertex_input_mode: VkVertexInputMode,
+    /// Keep vanilla cardinal face shading baked into vertex brightness in `.TerrainPull264` when `true`.
+    pub old_lighting: bool,
+    /// Store ambient occlusion in vertex color alpha (`vec4(tint.rgb, ao)`) in `.TerrainPull264` when `true`.
+    pub separate_ao: bool,
     /// Maximum permitted fragment color attachment count (locations `0..max_color_attachments`).
     pub max_color_attachments: u32,
     /// Drop active non-opaque uniforms that are never referenced in either stage when `true`.
@@ -258,6 +344,9 @@ pub fn VkLowerOpts.defaults() -> VkLowerOpts {
         mc_version: DEFAULT_MC_VERSION_264,
         remap_gl_z_to_zero_one: true,
         draw_uniform_mode: .PushConstantOrDrawUbo,
+        vertex_input_mode: .Standard,
+        old_lighting: false,
+        separate_ao: false,
         max_color_attachments: VK_DEFAULT_MAX_COLOR_ATTACHMENTS,
         compact_unused_uniforms: true,
         strip_unused_vertex_inputs: true,
@@ -425,6 +514,12 @@ pub struct VkProgramLayout {
     pub extra_ubos: Vec<VkExtraUboBinding>,
     /// Compacted, deduplicated active 2D sampler bindings in `set = 0`.
     pub samplers: Vec<VkSamplerBinding>,
+    /// Vertex-input mode applied to the lowered vertex shader.
+    pub vertex_input_mode: VkVertexInputMode,
+    /// `set = 0` binding of `usamplerBuffer marrow_TerrainVertexBuffer` in `.TerrainPull264`, else `.None`.
+    pub terrain_vbuf_binding: Option<u32>,
+    /// `set = 0` binding of `sampler2D marrow_BlockIdLut` in `.TerrainPull264` when sampled, else `.None`.
+    pub block_id_lut_binding: Option<u32>,
     /// Active vertex input attributes with explicit locations.
     pub vertex_inputs: Vec<VkInterfaceVar>,
     /// Active paired inter-stage varyings with matching locations.
@@ -3891,6 +3986,17 @@ pub fn lower_program_vulkan450_with_env(
     if vk_merge_stage_uniforms(fs.uniforms.view_of(), fs.refs, false, opts.compact_unused_uniforms, mut merged_u, mut u_index, mut warnings) is .Err(e) {
         return .Err(move e)
     }
+    if opts.vertex_input_mode == .TerrainPull264 {
+        if vk_inject_terrain_uniform("marrow_CamBlockPos", .IVec4, "ivec4", .None, mut merged_u, mut u_index, mut vs.uniform_names) is .Err(e) {
+            return .Err(move e)
+        }
+        if vk_inject_terrain_uniform("marrow_CamOffset", .Vec4, "vec4", .None, mut merged_u, mut u_index, mut vs.uniform_names) is .Err(e) {
+            return .Err(move e)
+        }
+        if vk_inject_terrain_uniform("marrow_Cardinal", .Vec4, "vec4", .Some("vec4(0.5, 1.0, 0.8, 0.6)"), mut merged_u, mut u_index, mut vs.uniform_names) is .Err(e) {
+            return .Err(move e)
+        }
+    }
 
     let frame_raw: Vec<VkMergedUniform> = Vec.new<VkMergedUniform>()
     let draw_raw: Vec<VkMergedUniform> = Vec.new<VkMergedUniform>()
@@ -4046,64 +4152,102 @@ pub fn lower_program_vulkan450_with_env(
         next_binding += 1u32
         smi += 1u64
     }
-    let total_bindings: u32 = next_binding
-    let exceeds_metal: bool = total_bindings > VK_METAL_MAX_BINDINGS
-
-    // 6. Resolve vertex inputs (VS `in`).
+    // 6. Resolve vertex inputs (VS `in`) and optional `.TerrainPull264` / `.FullscreenQuad` synthesis.
     let vs_in_dedup: Vec<VkRawIo> = match vk_dedup_io(vs.inputs.view_of(), .Vertex) {
         .Ok(v) => move v,
         .Err(e) => return .Err(move e),
     }
-    let vs_in_used_slots: Vec<bool> = Vec.new<bool>()
     let vs_in_live: Vec<VkRawIo> = Vec.new<VkRawIo>()
+    let pulled_vs_ins: Vec<VkRawIo> = Vec.new<VkRawIo>()
+    let terrain_vbuf_binding: Option<u32> = .None
+    let block_id_lut_binding: Option<u32> = .None
+    let terrain_needs: VkTerrainPullNeeds = VkTerrainPullNeeds {
+        need_pos: false,
+        need_color: false,
+        need_uv0: false,
+        need_lightmap: false,
+        need_normal: false,
+        need_tangent: false,
+        need_mid_uv: false,
+        need_mid_block: false,
+        need_lut: false,
+    }
+    let vertex_inputs: Vec<VkInterfaceVar> = Vec.new<VkInterfaceVar>()
     let vi: u64 = 0u64
-    while vi < vs_in_dedup.len() {
-        if !opts.strip_unused_vertex_inputs || vs.refs.contains_str(vs_in_dedup[vi].name) {
-            let es: u32 = vk_io_elem_slots(vs_in_dedup[vi].type_name) ?? 1u32
-            let slots: u32 = es * vs_in_dedup[vi].element_count
-            if vs_in_dedup[vi].explicit_loc is .Some(loc) {
-                if !vk_slots_free(vs_in_used_slots.view_of(), loc, slots) {
-                    return .Err(vk_err(
-                        .SyntaxError,
-                        .Vertex,
-                        vs_in_dedup[vi].line,
-                        vs_in_dedup[vi].name,
-                        "overlapping explicit vertex input location ${loc} on ${vs_in_dedup[vi].name}",
-                    ))
+
+    if opts.vertex_input_mode == .Standard {
+        let vs_in_used_slots: Vec<bool> = Vec.new<bool>()
+        while vi < vs_in_dedup.len() {
+            if !opts.strip_unused_vertex_inputs || vs.refs.contains_str(vs_in_dedup[vi].name) {
+                let es: u32 = vk_io_elem_slots(vs_in_dedup[vi].type_name) ?? 1u32
+                let slots: u32 = es * vs_in_dedup[vi].element_count
+                if vs_in_dedup[vi].explicit_loc is .Some(loc) {
+                    if !vk_slots_free(vs_in_used_slots.view_of(), loc, slots) {
+                        return .Err(vk_err(
+                            .SyntaxError,
+                            .Vertex,
+                            vs_in_dedup[vi].line,
+                            vs_in_dedup[vi].name,
+                            "overlapping explicit vertex input location ${loc} on ${vs_in_dedup[vi].name}",
+                        ))
+                    }
+                    vk_mark_slots(mut vs_in_used_slots, loc, slots)
                 }
-                vk_mark_slots(mut vs_in_used_slots, loc, slots)
+                vs_in_live.push(vk_clone_raw_io(vs_in_dedup[vi]))
             }
-            vs_in_live.push(vk_clone_raw_io(vs_in_dedup[vi]))
+            vi += 1u64
         }
-        vi += 1u64
-    }
-    let vertex_inputs: Vec<VkInterfaceVar> = Vec.with_capacity<VkInterfaceVar>(vs_in_live.len())
-    vi = 0u64
-    while vi < vs_in_live.len() {
-        let es: u32 = vk_io_elem_slots(vs_in_live[vi].type_name) ?? 1u32
-        let slots: u32 = es * vs_in_live[vi].element_count
-        let loc: u32 = match vs_in_live[vi].explicit_loc {
-            .Some(l) => l,
-            .None => {
-                let canon: Option<u32> = lookup_vertex_attr_location(vs_in_live[vi].name)
-                if canon is .Some(cl) && vk_slots_free(vs_in_used_slots.view_of(), cl, slots) {
-                    vk_mark_slots(mut vs_in_used_slots, cl, slots)
-                    cl
-                } else {
-                    vk_alloc_free_slots(mut vs_in_used_slots, slots)
+        vertex_inputs.reserve(vs_in_live.len())
+        vi = 0u64
+        while vi < vs_in_live.len() {
+            let es: u32 = vk_io_elem_slots(vs_in_live[vi].type_name) ?? 1u32
+            let slots: u32 = es * vs_in_live[vi].element_count
+            let loc: u32 = match vs_in_live[vi].explicit_loc {
+                .Some(l) => l,
+                .None => {
+                    let canon: Option<u32> = lookup_vertex_attr_location(vs_in_live[vi].name)
+                    if canon is .Some(cl) && vk_slots_free(vs_in_used_slots.view_of(), cl, slots) {
+                        vk_mark_slots(mut vs_in_used_slots, cl, slots)
+                        cl
+                    } else {
+                        vk_alloc_free_slots(mut vs_in_used_slots, slots)
+                    }
+                },
+            }
+            vertex_inputs.push(VkInterfaceVar {
+                name: vs_in_live[vi].name.clone(),
+                location: loc,
+                slots: slots,
+                type_name: vs_in_live[vi].type_name.clone(),
+                is_array: vs_in_live[vi].is_array,
+                element_count: vs_in_live[vi].element_count,
+            })
+            vi += 1u64
+        }
+    } else {
+        while vi < vs_in_dedup.len() {
+            if !opts.strip_unused_vertex_inputs || vs.refs.contains_str(vs_in_dedup[vi].name) {
+                if vk_classify_vs_attr(vs_in_dedup[vi].name) == .Other {
+                    warnings.push("zero-filled unrecognized vertex input ${vs_in_dedup[vi].name} in synthesized vertex mode")
                 }
-            },
+                pulled_vs_ins.push(vk_clone_raw_io(vs_in_dedup[vi]))
+            }
+            vi += 1u64
         }
-        vertex_inputs.push(VkInterfaceVar {
-            name: vs_in_live[vi].name.clone(),
-            location: loc,
-            slots: slots,
-            type_name: vs_in_live[vi].type_name.clone(),
-            is_array: vs_in_live[vi].is_array,
-            element_count: vs_in_live[vi].element_count,
-        })
-        vi += 1u64
+        if opts.vertex_input_mode == .TerrainPull264 {
+            terrain_needs = vk_compute_terrain_needs(pulled_vs_ins.view_of(), opts.old_lighting)
+            terrain_vbuf_binding = .Some(next_binding)
+            next_binding += 1u32
+            if terrain_needs.need_lut {
+                block_id_lut_binding = .Some(next_binding)
+                next_binding += 1u32
+            }
+            vertex_inputs = vk_terrain_chunk_inputs()
+        }
     }
+
+    let total_bindings: u32 = next_binding
+    let exceeds_metal: bool = total_bindings > VK_METAL_MAX_BINDINGS
 
     // 7. Resolve paired inter-stage varyings (VS `out` <-> FS `in`).
     let vs_out_dedup: Vec<VkRawIo> = match vk_dedup_io(vs.outputs.view_of(), .Vertex) {
@@ -4362,7 +4506,9 @@ pub fn lower_program_vulkan450_with_env(
         vk_build_stage_edits(fs, empty_map, extra_ubos.view_of())
     }
 
-    let wrap_vs_main: bool = opts.remap_gl_z_to_zero_one || need_vs_zero_init
+    let emit_terrain_pull: bool = opts.vertex_input_mode == .TerrainPull264
+    let emit_fs_pull: bool = opts.vertex_input_mode == .FullscreenQuad && !pulled_vs_ins.is_empty()
+    let wrap_vs_main: bool = opts.remap_gl_z_to_zero_one || need_vs_zero_init || emit_terrain_pull || emit_fs_pull
     let user_main_name: str = if !vs.refs.contains_str("marrow_user_main") {
         "marrow_user_main"
     } else {
@@ -4473,6 +4619,22 @@ pub fn lower_program_vulkan450_with_env(
         vs_out.push_str(";\n")
         vi += 1u64
     }
+    if terrain_vbuf_binding is .Some(tvb) {
+        vs_out.push_str("layout(set = 0, binding = ${tvb}) uniform usamplerBuffer ${VK_TERRAIN_VBUF_NAME};\n")
+    }
+    if block_id_lut_binding is .Some(blb) {
+        vs_out.push_str("layout(set = 0, binding = ${blb}) uniform sampler2D ${VK_BLOCK_ID_LUT_NAME};\n")
+    }
+    vi = 0u64
+    while vi < pulled_vs_ins.len() {
+        vk_push_global_var_decl(mut vs_out, pulled_vs_ins[vi])
+        vi += 1u64
+    }
+    if emit_terrain_pull {
+        vk_push_terrain_pull_fn(mut vs_out, pulled_vs_ins.view_of(), terrain_needs, opts.old_lighting, opts.separate_ao)
+    } else if emit_fs_pull {
+        vk_push_fullscreen_pull_fn(mut vs_out, pulled_vs_ins.view_of())
+    }
     vk_push_shadow_helpers(mut vs_out, vs_shadow_mask)
     if opts.emit_builtin_defines {
         vk_push_seeded_defines(mut vs_out, seed_env, vs.refs)
@@ -4502,6 +4664,11 @@ pub fn lower_program_vulkan450_with_env(
                 vs_out.push_str(";\n")
             }
             vi += 1u64
+        }
+        if emit_terrain_pull {
+            vs_out.push_str("    marrow_pull_terrain_vertex();\n")
+        } else if emit_fs_pull {
+            vs_out.push_str("    marrow_pull_fullscreen_vertex();\n")
         }
         vs_out.push_str("    ")
         vs_out.push_str(user_main_name)
@@ -4609,6 +4776,9 @@ pub fn lower_program_vulkan450_with_env(
         draw_fields: move draw_fields,
         extra_ubos: move extra_ubos,
         samplers: move samplers,
+        vertex_input_mode: opts.vertex_input_mode,
+        terrain_vbuf_binding: terrain_vbuf_binding,
+        block_id_lut_binding: block_id_lut_binding,
         vertex_inputs: move vertex_inputs,
         varyings: move varyings,
         fragment_outputs: move fragment_outputs,
