@@ -20,7 +20,7 @@ const SRC_DIR = join(SITE_DIR, "src");
 const DIST_DIR = join(SITE_DIR, "dist");
 const SSR_DIR = join(SITE_DIR, "dist-ssr");
 const ORIGIN = "https://marrowmc.com";
-const DEFAULT_OG_IMAGE = "/media/standalone-sunset-comp.webp";
+const DEFAULT_OG_IMAGE = "/media/bs-v2-solstice.webp";
 const LCP_HERO_IMAGE = HERO_TRAILER.poster.src;
 // React 19 renderToString hoists <link rel="preload" as="image"> for every eager <img>.
 const IMAGE_PRELOAD_LINK_RE = /<link\b(?=[^>]*\brel=["']preload["'])(?=[^>]*\bas=["']image["'])[^>]*\/?>/gi;

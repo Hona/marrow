@@ -654,7 +654,7 @@ export const MC264_SHADER_SUITES: Record<ShaderBenchResId, ShaderBenchSuite> = {
     "id": "1440p-uw",
     "label": "3440x1440",
     "receiptFile": "mc264_adais_1440p_uw_bloodstream_v2.json",
-    "validSummary": "39/42 valid (3 trials excluded for concurrent_javaw_detected; 2/3 arms marked)",
+    "validSummary": "42/42 valid (3/3 per arm)",
     "zipPairs": [
       {
         "id": "compr",
@@ -692,21 +692,21 @@ export const MC264_SHADER_SUITES: Record<ShaderBenchResId, ShaderBenchSuite> = {
         "maeVsIris": null,
         "parityNote": "28/29 passes (4-MRT) · MAE 0.0405 · PSNR 22.7 dB · SSIM 0.866",
         "iris": {
-          "avgFps": 148.88,
-          "medFps": 156.26,
-          "p1LowFps": 94.63,
-          "vramPeakMib": 1594.5,
-          "fpsPerWatt": 0.817,
-          "validTrials": 2,
+          "avgFps": 158.59,
+          "medFps": 162.55,
+          "p1LowFps": 118.51,
+          "vramPeakMib": 1592.8,
+          "fpsPerWatt": 0.823,
+          "validTrials": 3,
           "totalTrials": 3
         },
         "marrow": {
-          "avgFps": 207.86,
-          "medFps": 208.48,
-          "p1LowFps": 186.9,
-          "vramPeakMib": 1089.2,
+          "avgFps": 207.34,
+          "medFps": 208.24,
+          "p1LowFps": 184.59,
+          "vramPeakMib": 1093.4,
           "fpsPerWatt": 0.897,
-          "validTrials": 2,
+          "validTrials": 3,
           "totalTrials": 3
         }
       },
@@ -770,12 +770,12 @@ export const MC264_SHADER_SUITES: Record<ShaderBenchResId, ShaderBenchSuite> = {
         "id": "bs-flashline",
         "label": "Flashline Flash",
         "stack": "bloodstream",
-        "avgFps": 427.05,
-        "medFps": 433.47,
-        "p1LowFps": 358.74,
-        "vramPeakMib": 845.75,
-        "fpsPerWatt": 2.102,
-        "validTrials": 2,
+        "avgFps": 424.98,
+        "medFps": 430.41,
+        "p1LowFps": 357.87,
+        "vramPeakMib": 845.8,
+        "fpsPerWatt": 2.088,
+        "validTrials": 3,
         "totalTrials": 3
       },
       {
@@ -866,12 +866,12 @@ export const MC264_SHADER_SUITES: Record<ShaderBenchResId, ShaderBenchSuite> = {
         "id": "iris-compu",
         "label": "Comp. Unbound r5.10.1",
         "stack": "iris",
-        "avgFps": 148.88,
-        "medFps": 156.26,
-        "p1LowFps": 94.63,
-        "vramPeakMib": 1594.5,
-        "fpsPerWatt": 0.817,
-        "validTrials": 2,
+        "avgFps": 158.59,
+        "medFps": 162.55,
+        "p1LowFps": 118.51,
+        "vramPeakMib": 1592.8,
+        "fpsPerWatt": 0.823,
+        "validTrials": 3,
         "totalTrials": 3
       }
     ]

@@ -29,7 +29,7 @@ description: Build Minecraft mods in Blood. Start with the quickstart, follow a 
   Compose a pixel-native Minecraft screen with marrow/layout, marrow/theme, and marrow/text, inspect its UI tree headlessly, and compare Light vs. Dark themes.
 - ![](/media/docs/first-command-compare-after.webp) [Your first command](first-command.md)
   Build /ember give @p blade and /ember color #38BDF8 with marrow/cmd: typed arguments, permissions, tab completion, and headless tests.
-- ![](/media/standalone-sunset-comp.webp) [First shaderpack (glsl)](first-shaderpack-glsl.md)
+- ![](/media/bs-v2-solstice.webp) [First shaderpack (glsl)](first-shaderpack-glsl.md)
   Compile an OptiFine or Iris style shaderpack archive into a verified CompiledPassGraph with packages/core/glsl, and understand how it differs from Bloodstream's 30 built-in UBO grading presets.
 :::
 

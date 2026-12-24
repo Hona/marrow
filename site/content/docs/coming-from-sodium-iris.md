@@ -88,12 +88,12 @@ All numbers below come directly from five `marrow.mc264_receipt/1` JSON receipts
 
 ### Same-pack `.zip` shaderpacks (`S1_water`, RD 12, 10 s)
 
-`1920x1080` is `66/66` valid (`3/3` per arm). `3440x1440` is `39/42` valid (`3` trials excluded for `concurrent_javaw_detected`; `2/3` arms are marked). Iris is `1.12.5` + Sodium `0.9.4`; Marrow is Marrow + Vessel + Bloodstream `BSZP` v1.
+`1920x1080` is `66/66` valid (`3/3` per arm). `3440x1440` is `42/42` valid (`3/3` per arm; 3 trials initially rejected for `concurrent_javaw_detected` were re-run under the strict idle gate). Iris is `1.12.5` + Sodium `0.9.4`; Marrow is Marrow + Vessel + Bloodstream `BSZP` v1.
 
 | Pack | 1080p Iris (avg / P1) | 1080p Marrow (avg / P1) | 1080p delta | 1080p VRAM (MiB) | 3440x1440 avg (Iris vs Marrow) |
 |---|---:|---:|---:|---:|---:|
 | Complementary Reimagined r5.10.1 | 306.5 / 219.3 | 409.5 / 331.9 | +33.6% | 1088 vs 621 | 176.3 vs 214.1 (+21.4%) |
-| Complementary Unbound r5.10.1 | 292.2 / 215.1 | 408.9 / 334.8 | +39.9% | 1088 vs 620 | 148.9 (2/3) vs 207.9 (2/3) (+39.6%) |
+| Complementary Unbound r5.10.1 | 292.2 / 215.1 | 408.9 / 334.8 | +39.9% | 1088 vs 620 | 158.6 vs 207.3 (+30.7%) |
 | BSL v10.1.10 | 328.2 / 214.7 | 405.8 / 313.3 | +23.6% | 986 vs 532 | 193.9 vs 207.4 (+7.0%) |
 | MakeUp-UltraFast 9.6b | 450.0 / 279.1 | 638.0 / 491.6 | +41.8% | 898 vs 473 | 275.8 vs 330.6 (+19.9%) |
 
@@ -103,7 +103,7 @@ Bloodstream rows include Vessel unless labeled `no Vessel`. Different shaders en
 
 | Shader / profile | Stack | 1080p avg / P1 | 1080p VRAM | 1080p FPS/W | 3440x1440 avg / P1 |
 |---|---|---:|---:|---:|---:|
-| Flashline Flash | Bloodstream v2 | 818.2 / 642.0 | 557 MiB | 4.44 | 427.1 / 358.7 (2/3) |
+| Flashline Flash | Bloodstream v2 | 818.2 / 642.0 | 557 MiB | 4.44 | 425.0 / 357.9 |
 | Mellow 3.5.1 (no shadows) | Iris 1.12.5 | 672.3 / 305.1 | 836 MiB | 6.68 | not run |
 | Solstice Artery | Bloodstream v2 | 567.9 / 462.5 | 569 MiB | 2.65 | 272.9 / 242.4 |
 | Aetherblock Crimson | Bloodstream v2 | 509.7 / 420.3 | 597 MiB | 2.39 | not run |
@@ -115,7 +115,7 @@ Bloodstream rows include Vessel unless labeled `no Vessel`. Different shaders en
 | BSL 10.1.10 | Iris 1.12.5 | 328.2 / 214.7 | 986 MiB | 1.96 | 193.9 / 144.9 |
 | Comp. Reimagined r5.10.1 | Iris 1.12.5 | 306.5 / 219.3 | 1088 MiB | 1.79 | 176.3 / 128.2 |
 | photon v1.4 | Iris 1.12.5 | 302.3 / 216.5 | 1196 MiB | 1.95 | not run |
-| Comp. Unbound r5.10.1 | Iris 1.12.5 | 292.2 / 215.1 | 1088 MiB | 1.68 | 148.9 / 94.6 (2/3) |
+| Comp. Unbound r5.10.1 | Iris 1.12.5 | 292.2 / 215.1 | 1088 MiB | 1.68 | 158.6 / 118.5 |
 | Bliss 2.1.2 | Iris 1.12.5 | 288.3 / 181.4 | 1405 MiB | 1.77 | not run |
 
 ### Render distance 24 (`S1_water`, `1920x1080`, 10 s, 18/18 valid)
@@ -131,23 +131,23 @@ Bloodstream rows include Vessel unless labeled `no Vessel`. Different shaders en
 
 **Chunk-settle disclosure:** Iris and Marrow Complementary Unbound both settled at `1,305` to `1,448` loaded chunks (`580` vs `532` to `537` rendered sections). Iris BSL settled at `1,448` loaded chunks (`580` rendered sections), while faster-joining Marrow BSL and Solstice settled at `1,057` to `1,151` loaded chunks (`541` to `563` rendered sections) before `settle_ms=7000`.
 
-### Additional scenes (`1920x1080`, RD 12, 8 s, 66/81 valid)
+### Additional scenes (`1920x1080`, RD 12, 8 s, 75/81 valid)
 
-Each cell shows median `avg_fps` and exact `valid/total` trials (`14` trials excluded by `concurrent_javaw_detected`; `1` trial of `S3_village` Solstice Crimson was not yet run, leaving `2/2`).
+Each cell shows median `avg_fps` and exact `valid/total` trials (`S2_forest` `27/27`, `S3_village` `26/27`, `S4_rain_night` `22/27`; `6` trials excluded by `concurrent_javaw_detected`). Earlier rejected trials were re-run via `-Resume` under the strict idle gate. Moving-camera `F1_flight` is pending an idle GPU window.
 
 | Arm | `S2_forest` | `S3_village` (dusk) | `S4_rain_night` |
 |---|---:|---:|---:|
-| Iris: Comp. Unbound r5.10.1 | 247.8 (3/3) | 292.0 (2/3) | 244.8 (2/3) |
+| Iris: Comp. Unbound r5.10.1 | 247.8 (3/3) | 291.6 (3/3) | 244.8 (2/3) |
 | Marrow: Comp. Unbound r5.10.1 | 322.3 (3/3) | 430.5 (3/3) | 428.5 (2/3) |
 | Iris: BSL v10.1.10 | 283.9 (3/3) | 308.8 (3/3) | 285.1 (1/3) |
 | Marrow: BSL v10.1.10 | 337.5 (3/3) | 498.9 (3/3) | 377.0 (3/3) |
-| Iris: MakeUp 9.6b | 346.9 (2/3) | 381.2 (2/3) | 304.9 (2/3) |
-| Marrow: MakeUp 9.6b | 554.3 (3/3) | 686.1 (3/3) | 427.3 (1/3) |
-| Bloodstream: Solstice Crimson | 528.5 (3/3) | 552.4 (2/2) | 494.6 (1/3) |
-| Bloodstream: Solstice Artery | 572.9 (3/3) | 607.9 (3/3) | 530.3 (2/3) |
+| Iris: MakeUp 9.6b | 303.2 (3/3) | 436.1 (3/3) | 351.6 (3/3) |
+| Marrow: MakeUp 9.6b | 554.3 (3/3) | 686.1 (3/3) | 454.2 (2/3) |
+| Bloodstream: Solstice Crimson | 528.5 (3/3) | 548.4 (3/3) | 494.6 (3/3) |
+| Bloodstream: Solstice Artery | 572.9 (3/3) | 607.9 (3/3) | 524.8 (3/3) |
 | Bloodstream: Flashline Flash | 812.0 (3/3) | 879.0 (2/3) | 653.5 (3/3) |
 
-**`S3_village` dusk disclosure:** At `time=12500`, an off-screen western ridge shadows the village in Iris (Complementary Unbound mean luma `36.3`), whereas `BloodstreamZipRunner` does not yet enqueue behind-camera uncompiled shadow sections (mean luma `72.3`). `S4_rain_night` matches closely (Complementary Unbound `29.4` vs `29.2`, BSL `26.6` vs `26.4`).
+**`S3_village` dusk and variance disclosures:** At `time=12500`, an off-screen western ridge shadows the village in Iris (Complementary Unbound mean luma `36.3`), whereas `BloodstreamZipRunner` does not yet enqueue behind-camera uncompiled shadow sections (mean luma `72.3`). `S4_rain_night` matches closely (Complementary Unbound `29.4` vs `29.2`, BSL `26.6` vs `26.4`). In `S2_forest`, Iris MakeUp `9.6b` had wide trial-to-trial spread (`260.8` to `390.6` avg FPS, median `303.2`) compared with Marrow MakeUp (`533.0` to `559.5`, median `554.3`).
 
 ### Live shaderpack swap and load times
 

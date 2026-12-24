@@ -6,7 +6,7 @@ base: /docs/
 repo: https://github.com/MarrowMC/marrow
 edit: https://github.com/MarrowMC/marrow/edit/main/site/content/docs/
 logo: /favicon.svg
-image: /media/standalone-sunset-comp.webp
+image: /media/bs-v2-solstice.webp
 src: ../../..
 public: ../../public
 css: /docs/marrow.css
