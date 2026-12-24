@@ -261,6 +261,15 @@ public final class HostCoreRuntime {
     public static final long BLOCK_CHANGE_RING_CAPACITY = 256L * 1024L;
 
     /**
+     * Native config key publishing the off-heap world metadata and sign mirror ({@code MWM1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_WORLD_META_RING = "marrow.world_meta_ring";
+
+    /** Circular data byte capacity of the off-heap world metadata and sign mirror ring ({@code 512 KiB}). */
+    public static final long WORLD_META_RING_CAPACITY = 512L * 1024L;
+
+    /**
      * Native config key carrying the unsigned decimal {@code abi_vtable.SVC_BIT_*} mask
      * advertised by {@code Core.host_caps_mask}.
      */
@@ -801,6 +810,9 @@ public final class HostCoreRuntime {
         new SidebandRing(CFG_HUD_MIRROR_RING, "HUD_MIRROR", HUD_MIRROR_RING_CAPACITY);
     private final SidebandRing blockChangeMirror =
         new SidebandRing(CFG_BLOCK_CHANGE_RING, "BLOCK_CHANGE", BLOCK_CHANGE_RING_CAPACITY);
+    private final SidebandRing worldMetaMirror =
+        new SidebandRing(CFG_WORLD_META_RING, "WORLD_META", WORLD_META_RING_CAPACITY);
+    private final Object worldMetaLock = new Object();
     private final Object hudMsgSeqLock = new Object();
     private long hudMsgSeq;
     private byte[] hudMsgScratch;
@@ -1789,6 +1801,8 @@ public final class HostCoreRuntime {
             if (hmRb > 0) { reboundAny = true; } else if (hmRb < 0) { allNonZero = false; }
             int bcRb = blockChangeMirror.rebindIfZeroLocked();
             if (bcRb > 0) { reboundAny = true; } else if (bcRb < 0) { allNonZero = false; }
+            int wmRb = worldMetaMirror.rebindIfZeroLocked();
+            if (wmRb > 0) { reboundAny = true; } else if (wmRb < 0) { allNonZero = false; }
         }
 
         synchronized (chunkIngestLock) {
@@ -1861,6 +1875,9 @@ public final class HostCoreRuntime {
         }
         if (initialized && blockChangeMirror.isAllocated()) {
             blockChangeMirror.publishIfNeeded();
+        }
+        if (initialized && worldMetaMirror.isAllocated()) {
+            worldMetaMirror.publishIfNeeded();
         }
     }
 
@@ -2100,6 +2117,9 @@ public final class HostCoreRuntime {
         }
         if (blockChangeMirror.isAllocated()) {
             blockChangeMirror.publishIfNeeded();
+        }
+        if (worldMetaMirror.isAllocated()) {
+            worldMetaMirror.publishIfNeeded();
         }
         if (!hasContentDefs) {
             contentLoaded = false;
@@ -4040,6 +4060,7 @@ public final class HostCoreRuntime {
     public void onBeforeWorldLoad() {
         discardPendingChunkIngestRecords(true);
         clearPortMirrorRing();
+        clearWorldMetaMirror();
         clearAllHandledItemUseOn();
     }
 
@@ -4110,6 +4131,9 @@ public final class HostCoreRuntime {
             }
             if (blockChangeMirror.isAllocated()) {
                 blockChangeMirror.publishIfNeeded();
+            }
+            if (worldMetaMirror.isAllocated()) {
+                worldMetaMirror.publishIfNeeded();
             }
         }
         // Do not discard unread ChunkIngestRing records at loadLevel completion: spawn chunks
@@ -4324,6 +4348,7 @@ public final class HostCoreRuntime {
         clearClientRecipesRegion();
         clearRegistryIdsDynamicRegion();
         clearBlockChangeMirror();
+        clearWorldMetaMirror();
         emittedRedstone.clear();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
@@ -4404,6 +4429,7 @@ public final class HostCoreRuntime {
         audioCmd.clearOnShutdown();
         hudMirror.clearOnShutdown();
         blockChangeMirror.clearOnShutdown();
+        worldMetaMirror.clearOnShutdown();
         emittedRedstone.clear();
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
@@ -4591,6 +4617,9 @@ public final class HostCoreRuntime {
         }
         if (blockChangeMirror.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             blockChangeMirror.publishIfNeeded();
+        }
+        if (worldMetaMirror.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            worldMetaMirror.publishIfNeeded();
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
@@ -8906,6 +8935,68 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Returns the off-heap world metadata and sign mirror ({@code MWM1}) {@link DualSpscRing}
+     * backing region, lazily allocating it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion worldMetaRing() {
+        DualSpscRing ring = worldMetaMirror.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            worldMetaMirror.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the world metadata mirror ring, or {@code 0L} when unallocated. */
+    public long worldMetaRingAddress() {
+        return worldMetaMirror.address();
+    }
+
+    /**
+     * Pushes one {@code MWM1} {@code WorldInfo} or control record into {@value #CFG_WORLD_META_RING}.
+     * Returns {@code false} after shutdown or when no active mod holds {@link HostAbi#CAP_WORLD_READ}.
+     */
+    public boolean publishWorldMetaRecord(byte[] buf, int off, int len) {
+        if (shutdownDone || !isWorldReadActive()) {
+            return false;
+        }
+        synchronized (worldMetaLock) {
+            return worldMetaMirror.push(buf, off, len);
+        }
+    }
+
+    /**
+     * Backpressure-friendly push for {@code MWM1} sign records into {@value #CFG_WORLD_META_RING}.
+     * Keeps {@link WorldMetaCodec#SIGN_RING_RESERVE_BYTES} free so sign bursts cannot starve
+     * {@code WorldInfo} updates, and returns {@code false} without logging a drop warning when full.
+     */
+    public boolean tryPublishWorldMetaSignRecord(byte[] buf, int off, int len) {
+        if (shutdownDone || !isWorldReadActive()) {
+            return false;
+        }
+        synchronized (worldMetaLock) {
+            return worldMetaMirror.tryPush(buf, off, len, WorldMetaCodec.SIGN_RING_RESERVE_BYTES);
+        }
+    }
+
+    /**
+     * Drops unread {@code MWM1} records and enqueues a {@link WorldMetaCodec#OP_CLEAR_ALL} marker
+     * when the world metadata mirror ring has been allocated.
+     */
+    public void clearWorldMetaMirror() {
+        synchronized (worldMetaLock) {
+            if (!worldMetaMirror.isAllocated()) {
+                return;
+            }
+            worldMetaMirror.clear();
+            if (!shutdownDone) {
+                byte[] clr = new byte[WorldMetaCodec.MWM1_HEADER_BYTES];
+                WorldMetaCodec.encodeClearAll(clr, 0);
+                worldMetaMirror.push(clr, 0, clr.length);
+            }
+        }
+    }
+
+    /**
      * Stores or clears ({@code power <= 0}) the mod-emitted redstone signal ({@code 0..15}) at
      * {@code (dim, x, y, z)} and returns the previous emitted power ({@code 0} if unset).
      */
@@ -9159,16 +9250,24 @@ public final class HostCoreRuntime {
         }
 
         boolean push(byte[] buf, int off, int len) {
+            return pushInternal(buf, off, len, 0L, true);
+        }
+
+        boolean tryPush(byte[] buf, int off, int len, long reserveBytes) {
+            return pushInternal(buf, off, len, Math.max(0L, reserveBytes), false);
+        }
+
+        private boolean pushInternal(byte[] buf, int off, int len, long reserveBytes, boolean warnOnFull) {
             if (shutdownDone || buf == null || off < 0 || len <= 0 || off > buf.length - len) {
                 return false;
             }
             boolean pushed;
             if (!offHeapAddressesReady && !offHeapRebindFailed) {
                 synchronized (ringRebindLock) {
-                    pushed = pushLocked(buf, off, len);
+                    pushed = pushLocked(buf, off, len, reserveBytes, warnOnFull);
                 }
             } else {
-                pushed = pushLocked(buf, off, len);
+                pushed = pushLocked(buf, off, len, reserveBytes, warnOnFull);
             }
             if (pushed && initialized && backend.isBound() && publishPending) {
                 publishIfNeeded();
@@ -9176,7 +9275,7 @@ public final class HostCoreRuntime {
             return pushed;
         }
 
-        private boolean pushLocked(byte[] buf, int off, int len) {
+        private boolean pushLocked(byte[] buf, int off, int len, long reserveBytes, boolean warnOnFull) {
             synchronized (lock) {
                 if (shutdownDone) {
                     return false;
@@ -9185,9 +9284,15 @@ public final class HostCoreRuntime {
                 if (r == null) {
                     return false;
                 }
+                if (!warnOnFull || reserveBytes > 0L) {
+                    long needed = (long) DualSpscRing.RECORD_PREFIX_BYTES + (long) len + reserveBytes;
+                    if (r.freeBytes() < needed) {
+                        return false;
+                    }
+                }
                 boolean pushed = r.tryPush(buf, off, len);
                 if (!pushed) {
-                    if (!fullWarned) {
+                    if (warnOnFull && !fullWarned) {
                         fullWarned = true;
                         diagRing.warn(tag + "_RING_FULL", "Dropped " + cfgKey + " record len=" + len);
                     }

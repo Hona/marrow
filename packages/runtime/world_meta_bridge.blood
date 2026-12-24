@@ -1,0 +1,929 @@
+namespace runtime
+
+// Off-heap world metadata and sign mirror (`MWM1`, Java -> Blood) backing
+// `WorldRead.world_info` and `WorldRead.sign_text`. Travels over a dedicated
+// `DualSpscRing` sideband channel (`marrow.world_meta_ring`) so
+// `ABI_SCHEMA_HASH` stays unchanged and reads never cross back into the JVM.
+
+/// Four-byte little-endian magic `"MWM1"` (`0x314D574D`) for world metadata mirror records.
+pub const MWM1_MAGIC: u32 = 0x314D_574Du32
+/// Fixed byte size of the common `MWM1` record header (`magic: u32`, `op: u32`).
+pub const MWM1_HEADER_BYTES: u64 = 8u64
+/// `MWM1` opcode: clear all mirrored `WorldInfo` entries and signs (`8 B`).
+pub const MWM1_OP_CLEAR_ALL: u32 = 0u32
+/// `MWM1` opcode: insert or replace one dimension's `WorldInfo` (`48 B`).
+pub const MWM1_OP_WORLD_INFO_SET: u32 = 1u32
+/// `MWM1` opcode: remove one dimension's `WorldInfo` (`12 B`).
+pub const MWM1_OP_WORLD_INFO_REMOVE: u32 = 2u32
+/// `MWM1` opcode: insert or replace one sign's 8 UTF-8 lines (`40 + sum(lens) B`).
+pub const MWM1_OP_SIGN_SET: u32 = 3u32
+/// `MWM1` opcode: remove one sign at `(dim, x, y, z)` (`24 B`).
+pub const MWM1_OP_SIGN_REMOVE: u32 = 4u32
+/// `MWM1` opcode: remove all mirrored signs in chunk `(dim, cx, cz)` (`20 B`).
+pub const MWM1_OP_SIGN_CLEAR_CHUNK: u32 = 5u32
+/// `MWM1` opcode: remove all mirrored signs while keeping `WorldInfo` (`8 B`).
+pub const MWM1_OP_SIGN_CLEAR_ALL: u32 = 6u32
+
+/// Exact byte size of one `MWM1_OP_WORLD_INFO_SET` record (`8 + 4 + 36`).
+pub const MWM1_WORLD_INFO_SET_BYTES: u64 = 48u64
+/// Exact byte size of one `MWM1_OP_WORLD_INFO_REMOVE` record (`8 + 4`).
+pub const MWM1_WORLD_INFO_REMOVE_BYTES: u64 = 12u64
+/// Fixed header byte size of one `MWM1_OP_SIGN_SET` record (`8 + 16 + 8 * 2`).
+pub const MWM1_SIGN_SET_HEADER_BYTES: u64 = 40u64
+/// Exact byte size of one `MWM1_OP_SIGN_REMOVE` record (`8 + 16`).
+pub const MWM1_SIGN_REMOVE_BYTES: u64 = 24u64
+/// Exact byte size of one `MWM1_OP_SIGN_CLEAR_CHUNK` record (`8 + 12`).
+pub const MWM1_SIGN_CLEAR_CHUNK_BYTES: u64 = 20u64
+/// Total number of lines stored per sign (`4` front + `4` back).
+pub const MWM1_SIGN_TOTAL_LINES: u64 = 8u64
+/// Maximum byte size of a single `MWM1` record (`40 + 8 * 512 = 4136`).
+pub const MWM1_MAX_RECORD_BYTES: u64 = 4136u64
+/// Maximum number of distinct dimensions retained in `WorldMetaState.world_info`.
+pub const WORLD_INFO_MAX_DIMS: u64 = 256u64
+
+priv const WMB_NONE: u32 = 0xFFFF_FFFFu32
+priv const WMB_MIN_BUCKETS: u64 = 64u64
+priv const RT_WORLD_META_DRAIN_MAX: u32 = 8192u32
+
+/// One mirrored per-dimension `WorldInfo` snapshot inside `WorldMetaState`.
+@derive(Copy, Eq)
+pub struct WorldInfoEntry {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Sanitized `WorldInfo` snapshot.
+    pub info: marrow.WorldInfo
+}
+
+/// One mirrored sign inside `WorldMetaState` with flat concatenated UTF-8 line storage and
+/// intrusive doubly-linked chunk-index pointers for O(signs-in-chunk) chunk eviction.
+pub struct SignMirrorEntry {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Chunk X coordinate (`floor(x / 16)`).
+    pub cx: i32
+    /// Chunk Z coordinate (`floor(z / 16)`).
+    pub cz: i32
+    /// UTF-8 byte lengths of lines `0..4` (front) and `4..8` (back), each `<= SIGN_LINE_MAX_BYTES`.
+    pub line_lens: [u16; 8]
+    /// Concatenated valid UTF-8 bytes of all 8 lines (`text.len() == sum(line_lens)`).
+    pub text: Vec<u8>
+    /// Previous entry index in the same `(dim, cx, cz)` chunk list, or `0xFFFF_FFFF`.
+    pub prev_in_chunk: u32
+    /// Next entry index in the same `(dim, cx, cz)` chunk list, or `0xFFFF_FFFF`.
+    pub next_in_chunk: u32
+}
+
+/// Bounded mirrored per-dimension `WorldInfo` and chunk-indexed sign text table.
+pub struct WorldMetaState {
+    /// Mirrored per-dimension `WorldInfo` entries (capped at `WORLD_INFO_MAX_DIMS`).
+    pub world_info: Vec<WorldInfoEntry>
+    /// Dense mirrored sign entries (capped at `marrow.SIGN_MIRROR_MAX_SIGNS`).
+    pub signs: Vec<SignMirrorEntry>
+    /// Open-addressed power-of-two hash table mapping `(dim, x, y, z)` to `signs` index.
+    pub pos_buckets: Vec<u32>
+    /// Open-addressed power-of-two hash table mapping `(dim, cx, cz)` to head `signs` index.
+    pub chunk_buckets: Vec<u32>
+    /// Number of occupied slots in `chunk_buckets`.
+    pub chunk_count: u64
+    /// Sum of `text.len()` across all entries in `signs` (capped at `marrow.SIGN_MIRROR_MAX_BYTES`).
+    pub total_text_bytes: u64
+    /// `true` once at least one `MWM1` record has been applied (cleared on local reset).
+    pub touched: bool
+}
+
+/// Returns an empty `WorldMetaState` with zero heap allocations.
+pub fn rt_world_meta_state_new() -> WorldMetaState {
+    WorldMetaState {
+        world_info: Vec.new<WorldInfoEntry>(),
+        signs: Vec.new<SignMirrorEntry>(),
+        pos_buckets: Vec.new<u32>(),
+        chunk_buckets: Vec.new<u32>(),
+        chunk_count: 0u64,
+        total_text_bytes: 0u64,
+        touched: false,
+    }
+}
+
+/// Clears all mirrored signs in `st`, keeping `world_info` and resetting hash buckets.
+pub fn rt_world_meta_clear_signs(mut st: WorldMetaState) {
+    st.signs.clear()
+    st.pos_buckets.clear()
+    st.chunk_buckets.clear()
+    st.chunk_count = 0u64
+    st.total_text_bytes = 0u64
+}
+
+/// Clears all mirrored `WorldInfo` entries and signs on `b`.
+pub fn rt_world_meta_clear_local(mut b: HostBridge) {
+    b.world_meta.world_info.clear()
+    rt_world_meta_clear_signs(mut b.world_meta)
+    b.world_meta.touched = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wmb_floor_div16(v: i32) -> i32 {
+    if v >= 0i32 {
+        v / 16i32
+    } else {
+        (v + 1i32) / 16i32 - 1i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wmb_mix64(x: u64) -> u64 {
+    let z: u64 = x.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wmb_hash_pos(dim: i32, x: i32, y: i32, z: i32) -> u64 {
+    let raw: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut raw, 0u64, dim)
+    wire.put_i32_le(mut raw, 4u64, x)
+    wire.put_i32_le(mut raw, 8u64, y)
+    wire.put_i32_le(mut raw, 12u64, z)
+    let lo: u64 = wire.get_u64_le(raw, 0u64)
+    let hi: u64 = wire.get_u64_le(raw, 8u64)
+    wmb_mix64(wmb_mix64(lo) ^ hi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wmb_hash_chunk(dim: i32, cx: i32, cz: i32) -> u64 {
+    let raw: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut raw, 0u64, dim)
+    wire.put_i32_le(mut raw, 4u64, cx)
+    wire.put_i32_le(mut raw, 8u64, cz)
+    let lo: u64 = wire.get_u64_le(raw, 0u64)
+    let hi: u64 = wire.get_u64_le(raw, 8u64)
+    wmb_mix64(wmb_mix64(lo) ^ hi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wmb_pos_find_slot(st: WorldMetaState, dim: i32, x: i32, y: i32, z: i32) -> u64 {
+    let cap: u64 = st.pos_buckets.len()
+    if cap == 0u64 {
+        return 0u64
+    }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = wmb_hash_pos(dim, x, y, z) & mask
+    while true {
+        let idx: u32 = st.pos_buckets[slot]
+        if idx == WMB_NONE {
+            return slot
+        }
+        let iu: u64 = idx.to_u64()
+        if st.signs[iu].dim == dim
+            && st.signs[iu].x == x
+            && st.signs[iu].y == y
+            && st.signs[iu].z == z
+        {
+            return slot
+        }
+        slot = (slot + 1u64) & mask
+    }
+    slot
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wmb_pos_find(st: WorldMetaState, dim: i32, x: i32, y: i32, z: i32) -> u32 {
+    if st.pos_buckets.len() == 0u64 || st.signs.len() == 0u64 {
+        return WMB_NONE
+    }
+    let slot: u64 = wmb_pos_find_slot(st, dim, x, y, z)
+    st.pos_buckets[slot]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wmb_chunk_find_slot(st: WorldMetaState, dim: i32, cx: i32, cz: i32) -> u64 {
+    let cap: u64 = st.chunk_buckets.len()
+    if cap == 0u64 {
+        return 0u64
+    }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = wmb_hash_chunk(dim, cx, cz) & mask
+    while true {
+        let idx: u32 = st.chunk_buckets[slot]
+        if idx == WMB_NONE {
+            return slot
+        }
+        let iu: u64 = idx.to_u64()
+        if st.signs[iu].dim == dim && st.signs[iu].cx == cx && st.signs[iu].cz == cz {
+            return slot
+        }
+        slot = (slot + 1u64) & mask
+    }
+    slot
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wmb_chunk_find_head(st: WorldMetaState, dim: i32, cx: i32, cz: i32) -> u32 {
+    if st.chunk_buckets.len() == 0u64 || st.chunk_count == 0u64 {
+        return WMB_NONE
+    }
+    let slot: u64 = wmb_chunk_find_slot(st, dim, cx, cz)
+    st.chunk_buckets[slot]
+}
+
+priv fn wmb_ensure_pos_capacity(mut st: WorldMetaState, needed: u64) {
+    let cur: u64 = st.pos_buckets.len()
+    if cur > 0u64 && needed * 2u64 <= cur {
+        return
+    }
+    let next_cap: u64 = if cur == 0u64 { WMB_MIN_BUCKETS } else { cur * 2u64 }
+    while needed * 2u64 > next_cap {
+        next_cap = next_cap * 2u64
+    }
+    let fresh: Vec<u32> = Vec.filled<u32>(next_cap, WMB_NONE)
+    let mask: u64 = next_cap - 1u64
+    let i: u64 = 0u64
+    while i < st.signs.len() {
+        let slot: u64 = wmb_hash_pos(st.signs[i].dim, st.signs[i].x, st.signs[i].y, st.signs[i].z) & mask
+        while fresh[slot] != WMB_NONE {
+            slot = (slot + 1u64) & mask
+        }
+        fresh[slot] = i.to_u32()
+        i += 1u64
+    }
+    st.pos_buckets = move fresh
+}
+
+priv fn wmb_ensure_chunk_capacity(mut st: WorldMetaState, needed: u64) {
+    let cur: u64 = st.chunk_buckets.len()
+    if cur > 0u64 && needed * 2u64 <= cur {
+        return
+    }
+    let next_cap: u64 = if cur == 0u64 { WMB_MIN_BUCKETS } else { cur * 2u64 }
+    while needed * 2u64 > next_cap {
+        next_cap = next_cap * 2u64
+    }
+    let fresh: Vec<u32> = Vec.filled<u32>(next_cap, WMB_NONE)
+    let mask: u64 = next_cap - 1u64
+    let i: u64 = 0u64
+    while i < cur {
+        let head: u32 = st.chunk_buckets[i]
+        if head != WMB_NONE {
+            let hu: u64 = head.to_u64()
+            let slot: u64 = wmb_hash_chunk(st.signs[hu].dim, st.signs[hu].cx, st.signs[hu].cz) & mask
+            while fresh[slot] != WMB_NONE {
+                slot = (slot + 1u64) & mask
+            }
+            fresh[slot] = head
+        }
+        i += 1u64
+    }
+    st.chunk_buckets = move fresh
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wmb_pos_delete_slot(mut st: WorldMetaState, start_hole: u64) {
+    let cap: u64 = st.pos_buckets.len()
+    let mask: u64 = cap - 1u64
+    let hole: u64 = start_hole
+    let cur: u64 = (hole + 1u64) & mask
+    while st.pos_buckets[cur] != WMB_NONE {
+        let idx: u32 = st.pos_buckets[cur]
+        let iu: u64 = idx.to_u64()
+        let ideal: u64 = wmb_hash_pos(st.signs[iu].dim, st.signs[iu].x, st.signs[iu].y, st.signs[iu].z) & mask
+        let dist_cur: u64 = (cur + cap - ideal) & mask
+        let dist_hole: u64 = (cur + cap - hole) & mask
+        if dist_cur >= dist_hole {
+            st.pos_buckets[hole] = idx
+            hole = cur
+        }
+        cur = (cur + 1u64) & mask
+    }
+    st.pos_buckets[hole] = WMB_NONE
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wmb_chunk_delete_slot(mut st: WorldMetaState, start_hole: u64) {
+    let cap: u64 = st.chunk_buckets.len()
+    let mask: u64 = cap - 1u64
+    let hole: u64 = start_hole
+    let cur: u64 = (hole + 1u64) & mask
+    while st.chunk_buckets[cur] != WMB_NONE {
+        let idx: u32 = st.chunk_buckets[cur]
+        let iu: u64 = idx.to_u64()
+        let ideal: u64 = wmb_hash_chunk(st.signs[iu].dim, st.signs[iu].cx, st.signs[iu].cz) & mask
+        let dist_cur: u64 = (cur + cap - ideal) & mask
+        let dist_hole: u64 = (cur + cap - hole) & mask
+        if dist_cur >= dist_hole {
+            st.chunk_buckets[hole] = idx
+            hole = cur
+        }
+        cur = (cur + 1u64) & mask
+    }
+    st.chunk_buckets[hole] = WMB_NONE
+    if st.chunk_count > 0u64 {
+        st.chunk_count -= 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wmb_replace_bucket_val(mut buckets: Vec<u32>, hash: u64, old_val: u32, new_val: u32) {
+    let cap: u64 = buckets.len()
+    if cap == 0u64 {
+        return
+    }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = hash & mask
+    while buckets[slot] != WMB_NONE {
+        if buckets[slot] == old_val {
+            buckets[slot] = new_val
+            return
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+priv fn wmb_sign_remove_at(mut st: WorldMetaState, idx: u64) {
+    let dim: i32 = st.signs[idx].dim
+    let x: i32 = st.signs[idx].x
+    let y: i32 = st.signs[idx].y
+    let z: i32 = st.signs[idx].z
+    let cx: i32 = st.signs[idx].cx
+    let cz: i32 = st.signs[idx].cz
+    let prev: u32 = st.signs[idx].prev_in_chunk
+    let next: u32 = st.signs[idx].next_in_chunk
+    let removed_bytes: u64 = st.signs[idx].text.len()
+
+    let pslot: u64 = wmb_pos_find_slot(st, dim, x, y, z)
+    if st.pos_buckets[pslot] == idx.to_u32() {
+        wmb_pos_delete_slot(mut st, pslot)
+    }
+
+    if prev != WMB_NONE {
+        st.signs[prev.to_u64()].next_in_chunk = next
+    } else {
+        let cslot: u64 = wmb_chunk_find_slot(st, dim, cx, cz)
+        if st.chunk_buckets[cslot] == idx.to_u32() {
+            if next != WMB_NONE {
+                st.chunk_buckets[cslot] = next
+            } else {
+                wmb_chunk_delete_slot(mut st, cslot)
+            }
+        }
+    }
+    if next != WMB_NONE {
+        st.signs[next.to_u64()].prev_in_chunk = prev
+    }
+
+    if st.total_text_bytes >= removed_bytes {
+        st.total_text_bytes -= removed_bytes
+    } else {
+        st.total_text_bytes = 0u64
+    }
+
+    let last: u64 = st.signs.len() - 1u64
+    let popped: Option<SignMirrorEntry> = try { .Some(st.signs.pop()?) } catch { std.NotFound { .. } => .None }
+    let .Some(tail) = popped else {
+        return
+    }
+    if idx < last {
+        let m_dim: i32 = tail.dim
+        let m_x: i32 = tail.x
+        let m_y: i32 = tail.y
+        let m_z: i32 = tail.z
+        let m_cx: i32 = tail.cx
+        let m_cz: i32 = tail.cz
+        let m_prev: u32 = tail.prev_in_chunk
+        let m_next: u32 = tail.next_in_chunk
+        st.signs[idx] = move tail
+        let last_u32: u32 = last.to_u32()
+        let idx_u32: u32 = idx.to_u32()
+        wmb_replace_bucket_val(mut st.pos_buckets, wmb_hash_pos(m_dim, m_x, m_y, m_z), last_u32, idx_u32)
+        if m_prev != WMB_NONE {
+            st.signs[m_prev.to_u64()].next_in_chunk = idx_u32
+        } else {
+            wmb_replace_bucket_val(mut st.chunk_buckets, wmb_hash_chunk(m_dim, m_cx, m_cz), last_u32, idx_u32)
+        }
+        if m_next != WMB_NONE {
+            st.signs[m_next.to_u64()].prev_in_chunk = idx_u32
+        }
+    }
+}
+
+priv fn wmb_copy_bytes(src: [u8]) -> Vec<u8> {
+    if src.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Removes all mirrored signs inside chunk `(dim, cx, cz)` in O(signs in chunk).
+pub fn rt_world_meta_clear_chunk(mut st: WorldMetaState, dim: i32, cx: i32, cz: i32) {
+    if st.signs.len() == 0u64 {
+        return
+    }
+    while true {
+        let head: u32 = wmb_chunk_find_head(st, dim, cx, cz)
+        if head == WMB_NONE {
+            break
+        }
+        wmb_sign_remove_at(mut st, head.to_u64())
+    }
+}
+
+/// Encodes an 8-byte `MWM1_OP_CLEAR_ALL` record into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_encode_clear_all(mut out: [u8]) -> bool {
+    if out.len() < MWM1_HEADER_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MWM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MWM1_OP_CLEAR_ALL)
+    true
+}
+
+/// Encodes a 48-byte `MWM1_OP_WORLD_INFO_SET` record into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_encode_world_info_set(mut out: [u8], dim: i32, info: marrow.WorldInfo) -> bool {
+    if out.len() < MWM1_WORLD_INFO_SET_BYTES {
+        return false
+    }
+    if !marrow.encode_world_info(mut out[12u64..MWM1_WORLD_INFO_SET_BYTES], info) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MWM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MWM1_OP_WORLD_INFO_SET)
+    wire.put_i32_le(mut out, 8u64, dim)
+    true
+}
+
+/// Encodes a 12-byte `MWM1_OP_WORLD_INFO_REMOVE` record into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_encode_world_info_remove(mut out: [u8], dim: i32) -> bool {
+    if out.len() < MWM1_WORLD_INFO_REMOVE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MWM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MWM1_OP_WORLD_INFO_REMOVE)
+    wire.put_i32_le(mut out, 8u64, dim)
+    true
+}
+
+/// Encodes an `MWM1_OP_SIGN_SET` record from 8 line lengths and concatenated UTF-8 bytes into `out`,
+/// returning bytes written or `0` on invalid lengths or insufficient capacity.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_encode_sign_set(
+    mut out: [u8],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    line_lens: [u16; 8],
+    text: [u8],
+) -> u64 {
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < MWM1_SIGN_TOTAL_LINES {
+        let l: u64 = line_lens[i].to_u64()
+        if l > marrow.SIGN_LINE_MAX_BYTES.to_u64() {
+            return 0u64
+        }
+        sum += l
+        i += 1u64
+    }
+    if sum != text.len() {
+        return 0u64
+    }
+    let total: u64 = MWM1_SIGN_SET_HEADER_BYTES + sum
+    if out.len() < total {
+        return 0u64
+    }
+    wire.put_u32_le(mut out, 0u64, MWM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MWM1_OP_SIGN_SET)
+    wire.put_i32_le(mut out, 8u64, dim)
+    wire.put_i32_le(mut out, 12u64, x)
+    wire.put_i32_le(mut out, 16u64, y)
+    wire.put_i32_le(mut out, 20u64, z)
+    let k: u64 = 0u64
+    while k < MWM1_SIGN_TOTAL_LINES {
+        wire.put_u16_le(mut out, 24u64 + k * 2u64, line_lens[k])
+        k += 1u64
+    }
+    let j: u64 = 0u64
+    while j < sum {
+        out[MWM1_SIGN_SET_HEADER_BYTES + j] = text[j]
+        j += 1u64
+    }
+    total
+}
+
+/// Encodes a 24-byte `MWM1_OP_SIGN_REMOVE` record into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_encode_sign_remove(mut out: [u8], dim: i32, x: i32, y: i32, z: i32) -> bool {
+    if out.len() < MWM1_SIGN_REMOVE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MWM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MWM1_OP_SIGN_REMOVE)
+    wire.put_i32_le(mut out, 8u64, dim)
+    wire.put_i32_le(mut out, 12u64, x)
+    wire.put_i32_le(mut out, 16u64, y)
+    wire.put_i32_le(mut out, 20u64, z)
+    true
+}
+
+/// Encodes a 20-byte `MWM1_OP_SIGN_CLEAR_CHUNK` record into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_encode_sign_clear_chunk(mut out: [u8], dim: i32, cx: i32, cz: i32) -> bool {
+    if out.len() < MWM1_SIGN_CLEAR_CHUNK_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MWM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MWM1_OP_SIGN_CLEAR_CHUNK)
+    wire.put_i32_le(mut out, 8u64, dim)
+    wire.put_i32_le(mut out, 12u64, cx)
+    wire.put_i32_le(mut out, 16u64, cz)
+    true
+}
+
+/// Encodes an 8-byte `MWM1_OP_SIGN_CLEAR_ALL` record into `out`.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_encode_sign_clear_all(mut out: [u8]) -> bool {
+    if out.len() < MWM1_HEADER_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MWM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MWM1_OP_SIGN_CLEAR_ALL)
+    true
+}
+
+/// Validates and applies one `MWM1` record to `st`, enforcing `WORLD_INFO_MAX_DIMS`,
+/// `SIGN_LINE_MAX_BYTES`, `SIGN_MIRROR_MAX_SIGNS`, `SIGN_MIRROR_MAX_BYTES`, and valid UTF-8.
+/// Returns `false` when malformed or rejected by a capacity cap.
+pub fn rt_world_meta_apply_record(mut st: WorldMetaState, src: [u8]) -> bool {
+    if src.len() < MWM1_HEADER_BYTES || wire.get_u32_le(src, 0u64) != MWM1_MAGIC {
+        return false
+    }
+    let op: u32 = wire.get_u32_le(src, 4u64)
+    if op == MWM1_OP_CLEAR_ALL {
+        if src.len() != MWM1_HEADER_BYTES {
+            return false
+        }
+        st.world_info.clear()
+        rt_world_meta_clear_signs(mut st)
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_SIGN_CLEAR_ALL {
+        if src.len() != MWM1_HEADER_BYTES {
+            return false
+        }
+        rt_world_meta_clear_signs(mut st)
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_WORLD_INFO_SET {
+        if src.len() != MWM1_WORLD_INFO_SET_BYTES {
+            return false
+        }
+        let dim: i32 = wire.get_i32_le(src, 8u64)
+        let .Some(info) = marrow.decode_world_info(src[12u64..MWM1_WORLD_INFO_SET_BYTES]) else {
+            return false
+        }
+        if info.height < 0i32 {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < st.world_info.len() {
+            if st.world_info[i].dim == dim {
+                st.world_info[i].info = info
+                st.touched = true
+                return true
+            }
+            i += 1u64
+        }
+        if st.world_info.len() >= WORLD_INFO_MAX_DIMS {
+            return false
+        }
+        st.world_info.push(WorldInfoEntry { dim: dim, info: info })
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_WORLD_INFO_REMOVE {
+        if src.len() != MWM1_WORLD_INFO_REMOVE_BYTES {
+            return false
+        }
+        let dim: i32 = wire.get_i32_le(src, 8u64)
+        let i: u64 = 0u64
+        while i < st.world_info.len() {
+            if st.world_info[i].dim == dim {
+                let last: u64 = st.world_info.len() - 1u64
+                let popped: Option<WorldInfoEntry> = try { .Some(st.world_info.pop()?) } catch { std.NotFound { .. } => .None }
+                if popped is .Some(tail) {
+                    if i < last {
+                        st.world_info[i] = tail
+                    }
+                }
+                break
+            }
+            i += 1u64
+        }
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_SIGN_REMOVE {
+        if src.len() != MWM1_SIGN_REMOVE_BYTES {
+            return false
+        }
+        let dim: i32 = wire.get_i32_le(src, 8u64)
+        let x: i32 = wire.get_i32_le(src, 12u64)
+        let y: i32 = wire.get_i32_le(src, 16u64)
+        let z: i32 = wire.get_i32_le(src, 20u64)
+        let idx: u32 = wmb_pos_find(st, dim, x, y, z)
+        if idx != WMB_NONE {
+            wmb_sign_remove_at(mut st, idx.to_u64())
+        }
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_SIGN_CLEAR_CHUNK {
+        if src.len() != MWM1_SIGN_CLEAR_CHUNK_BYTES {
+            return false
+        }
+        let dim: i32 = wire.get_i32_le(src, 8u64)
+        let cx: i32 = wire.get_i32_le(src, 12u64)
+        let cz: i32 = wire.get_i32_le(src, 16u64)
+        rt_world_meta_clear_chunk(mut st, dim, cx, cz)
+        st.touched = true
+        return true
+    }
+    if op == MWM1_OP_SIGN_SET {
+        if src.len() < MWM1_SIGN_SET_HEADER_BYTES {
+            return false
+        }
+        let dim: i32 = wire.get_i32_le(src, 8u64)
+        let x: i32 = wire.get_i32_le(src, 12u64)
+        let y: i32 = wire.get_i32_le(src, 16u64)
+        let z: i32 = wire.get_i32_le(src, 20u64)
+        let lens: [u16; 8] = [0u16; 8]
+        let sum: u64 = 0u64
+        let k: u64 = 0u64
+        while k < MWM1_SIGN_TOTAL_LINES {
+            let l: u16 = wire.get_u16_le(src, 24u64 + k * 2u64)
+            if l.to_u32() > marrow.SIGN_LINE_MAX_BYTES {
+                return false
+            }
+            lens[k] = l
+            sum += l.to_u64()
+            k += 1u64
+        }
+        if src.len() != MWM1_SIGN_SET_HEADER_BYTES + sum {
+            return false
+        }
+        let cur: u64 = MWM1_SIGN_SET_HEADER_BYTES
+        let v: u64 = 0u64
+        while v < MWM1_SIGN_TOTAL_LINES {
+            let l: u64 = lens[v].to_u64()
+            if l > 0u64 && !std.bytes.is_valid_utf8(src[cur..(cur + l)]) {
+                return false
+            }
+            cur += l
+            v += 1u64
+        }
+        let max_bytes: u64 = marrow.SIGN_MIRROR_MAX_BYTES.to_u64()
+        let payload: [u8] = src[MWM1_SIGN_SET_HEADER_BYTES..src.len()]
+        let existing: u32 = wmb_pos_find(st, dim, x, y, z)
+        if existing != WMB_NONE {
+            let eu: u64 = existing.to_u64()
+            let old_bytes: u64 = st.signs[eu].text.len()
+            let base_bytes: u64 = if st.total_text_bytes >= old_bytes { st.total_text_bytes - old_bytes } else { 0u64 }
+            if sum > max_bytes - base_bytes {
+                // Drop stale text instead of retaining an outdated sign when the update exceeds budget.
+                wmb_sign_remove_at(mut st, eu)
+                st.touched = true
+                return false
+            }
+            st.signs[eu].line_lens = lens
+            st.signs[eu].text = wmb_copy_bytes(payload)
+            st.total_text_bytes = base_bytes + sum
+            st.touched = true
+            return true
+        }
+        if st.signs.len() >= marrow.SIGN_MIRROR_MAX_SIGNS.to_u64()
+            || st.total_text_bytes > max_bytes
+            || sum > max_bytes - st.total_text_bytes
+        {
+            return false
+        }
+        let cx: i32 = wmb_floor_div16(x)
+        let cz: i32 = wmb_floor_div16(z)
+        wmb_ensure_pos_capacity(mut st, st.signs.len() + 1u64)
+        let had_chunk: bool = wmb_chunk_find_head(st, dim, cx, cz) != WMB_NONE
+        if !had_chunk {
+            wmb_ensure_chunk_capacity(mut st, st.chunk_count + 1u64)
+        }
+        let cslot: u64 = wmb_chunk_find_slot(st, dim, cx, cz)
+        let old_head: u32 = st.chunk_buckets[cslot]
+        let new_idx_u64: u64 = st.signs.len()
+        let new_idx: u32 = new_idx_u64.to_u32()
+        st.signs.push(SignMirrorEntry {
+            dim: dim,
+            x: x,
+            y: y,
+            z: z,
+            cx: cx,
+            cz: cz,
+            line_lens: lens,
+            text: wmb_copy_bytes(payload),
+            prev_in_chunk: WMB_NONE,
+            next_in_chunk: old_head,
+        })
+        if old_head != WMB_NONE {
+            st.signs[old_head.to_u64()].prev_in_chunk = new_idx
+        } else {
+            st.chunk_count += 1u64
+        }
+        st.chunk_buckets[cslot] = new_idx
+        let pslot: u64 = wmb_pos_find_slot(st, dim, x, y, z)
+        st.pos_buckets[pslot] = new_idx
+        st.total_text_bytes += sum
+        st.touched = true
+        return true
+    }
+    false
+}
+
+/// Returns the mirrored `WorldInfo` for `dim`, or `.None` when absent.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_world_info(st: WorldMetaState, dim: i32) -> Option<marrow.WorldInfo> {
+    let i: u64 = 0u64
+    while i < st.world_info.len() {
+        if st.world_info[i].dim == dim {
+            return .Some(st.world_info[i].info)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Copies up to `out.len()` UTF-8 bytes of one mirrored sign line into `out`, returning
+/// `.Some(full_utf8_len)` or `.None` when absent or `line >= marrow.SIGN_LINES`.
+@budget(max_heap_allocs: 0)
+pub fn rt_world_meta_sign_text(
+    st: WorldMetaState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    front: bool,
+    line: u32,
+    mut out: [u8],
+) -> Option<u32> {
+    if line >= marrow.SIGN_LINES {
+        return .None
+    }
+    let idx: u32 = wmb_pos_find(st, dim, x, y, z)
+    if idx == WMB_NONE {
+        return .None
+    }
+    let iu: u64 = idx.to_u64()
+    let target: u64 = (if front { 0u32 } else { marrow.SIGN_LINES } + line).to_u64()
+    let off: u64 = 0u64
+    let k: u64 = 0u64
+    while k < target {
+        off += st.signs[iu].line_lens[k].to_u64()
+        k += 1u64
+    }
+    let avail: u64 = st.signs[iu].line_lens[target].to_u64()
+    if off > st.signs[iu].text.len() || avail > st.signs[iu].text.len() - off {
+        return .None
+    }
+    let n: u64 = if avail < out.len() { avail } else { out.len() }
+    let j: u64 = 0u64
+    while j < n {
+        out[j] = st.signs[iu].text[off + j]
+        j += 1u64
+    }
+    .Some(avail.to_u32())
+}
+
+/// Drains up to `max_records` `MWM1` records from `ring_addr` into `st`.
+/// Uses a 512-byte stack scratch buffer for small records and returns `0` with zero heap
+/// allocations when the ring is empty.
+pub fn rt_drain_world_meta_ring(
+    mut st: WorldMetaState,
+    ring_addr: u64,
+    ring_len: u64,
+    max_records: u32,
+) -> u32 needs { sys.SysC } {
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || max_records == 0u32
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u32
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u32
+    }
+    let first_len: i64 = dual_ring_peek_len(ring_addr)
+    if first_len == DUAL_RING_EMPTY || first_len == DUAL_RING_CORRUPT {
+        return 0u32
+    }
+    let small: [u8; 512] = [0u8; 512]
+    let buf: Vec<u8> = Vec.new<u8>()
+    let applied: u32 = 0u32
+    let seen: u32 = 0u32
+    let cur_len: i64 = first_len
+    while seen < max_records && cur_len >= 0i64 {
+        seen += 1u32
+        let rec_len: u64 = cur_len.to_u64()
+        if rec_len < MWM1_HEADER_BYTES || rec_len > MWM1_MAX_RECORD_BYTES {
+            let drop_buf: [u8; 0] = []
+            let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
+        } else if rec_len <= 512u64 {
+            let got: i64 = dual_ring_pop(ring_addr, mut small[0u64..rec_len])
+            if got == cur_len {
+                if rt_world_meta_apply_record(mut st, small[0u64..rec_len]) {
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        } else {
+            while buf.len() < rec_len {
+                buf.push(0u8)
+            }
+            let bv = buf.view_of_mut()
+            let got: i64 = dual_ring_pop(ring_addr, mut bv[0u64..rec_len])
+            if got == cur_len {
+                if rt_world_meta_apply_record(mut st, buf.view_of()[0u64..rec_len]) {
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        }
+        cur_len = dual_ring_peek_len(ring_addr)
+    }
+    applied
+}
+
+/// Refreshes the cached `MWM1` ring descriptor when `marrow_set_config` updates `CFG_WORLD_META_RING`.
+pub fn rt_world_meta_refresh_cfg_key(mut b: HostBridge, key: str, val: str) {
+    if key == CFG_WORLD_META_RING {
+        rt_refresh_menu_ring_cfg(
+            .Some(val.clone()),
+            mut b.world_meta_ring_cfg,
+            mut b.world_meta_ring_addr,
+            mut b.world_meta_ring_len,
+        )
+    }
+}
+
+/// Drains `b.world_meta` from the already-cached `world_meta_ring_addr` without a config map lookup.
+pub fn rt_drain_world_meta_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if b.world_meta_ring_addr == 0u64 {
+        return 0u32
+    }
+    let applied: u32 = rt_drain_world_meta_ring(
+        mut b.world_meta,
+        b.world_meta_ring_addr,
+        b.world_meta_ring_len,
+        RT_WORLD_META_DRAIN_MAX,
+    )
+    if applied == 0u32
+        && b.diag_ring_addr != 0u64
+        && dual_ring_peek_len(b.world_meta_ring_addr) == DUAL_RING_CORRUPT
+    {
+        let _d: bool = dual_ring_diag_push(
+            b.diag_ring_addr,
+            DIAG_SEV_WARN,
+            DIAG_NO_MOD_SLOT,
+            "WORLD_META_RING_CORRUPT",
+            "corrupt header or record framing in marrow.world_meta_ring",
+        )
+    }
+    applied
+}
+
+/// Synchronizes `b.world_meta` from `CFG_WORLD_META_RING` (`"marrow.world_meta_ring"`).
+pub fn rt_sync_world_meta_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let cfg_opt: Option<str> = b.config.lookup(CFG_WORLD_META_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.world_meta_ring_cfg,
+        mut b.world_meta_ring_addr,
+        mut b.world_meta_ring_len,
+    )
+    rt_drain_world_meta_if_bound(mut b)
+}

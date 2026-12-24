@@ -173,7 +173,14 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/core/BlockPos;)V",
                 ADAPTER, "onLevelChunkRemoveBlockEntity",
                 "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;)V",
-                Arg.THIS, Arg.aload(1))
+                Arg.THIS, Arg.aload(1)),
+            // Covers LevelChunk.replaceWithPacketData clearing old block entities without removeBlockEntity.
+            Hook.tail(
+                "clearAllBlockEntities",
+                "()V",
+                ADAPTER, "onLevelChunkClearBlockEntities",
+                "(Lnet/minecraft/world/level/chunk/LevelChunk;)V",
+                Arg.THIS)
         )),
         Map.entry(CLS_BLOCK_ENTITY, List.of(
             // Both instance BlockEntity.setChanged() and static server-tick callers (furnace, hopper, brewing stand)
@@ -183,7 +190,15 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",
                 ADAPTER, "onBlockEntityChanged",
                 "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",
-                Arg.aload(0), Arg.aload(1), Arg.aload(2))
+                Arg.aload(0), Arg.aload(1), Arg.aload(2)),
+            // ClientPacketListener.handleBlockEntityData and LevelChunk.replaceWithPacketData update
+            // existing block entities via loadWithComponents without calling setChanged().
+            Hook.tail(
+                "loadWithComponents",
+                "(Lnet/minecraft/world/level/storage/ValueInput;)V",
+                ADAPTER, "onBlockEntityLoaded",
+                "(Lnet/minecraft/world/level/block/entity/BlockEntity;)V",
+                Arg.THIS)
         )),
         Map.entry(CLS_SERVER_CHUNK_CACHE, List.of(
             Hook.tail(

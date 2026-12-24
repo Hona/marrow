@@ -3959,6 +3959,33 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         total
     }
+    fn world_info(dim: i32) -> Option<WorldInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<WorldInfo>>(s, |mut st: SimState| -> Option<WorldInfo> {
+            sim_world_info_locked(st, dim)
+        })
+    }
+    fn sign_text(dim: i32, x: i32, y: i32, z: i32, front: bool, line: u32, mut out: [u8]) -> Option<u32> {
+        if line >= SIGN_LINES {
+            return .None
+        }
+        let want: u64 = if out.len() < SIGN_LINE_MAX_BYTES.to_u64() { out.len() } else { SIGN_LINE_MAX_BYTES.to_u64() }
+        let (len_opt, buf): (Option<u32>, [u8; 512]) = std.sync.Shared.with_mutex<SimState, (Option<u32>, [u8; 512])>(
+            s,
+            |mut st: SimState| -> (Option<u32>, [u8; 512]) {
+                let tmp: [u8; 512] = [0u8; 512]
+                let res: Option<u32> = sim_sign_text_locked(st, dim, x, y, z, front, line, mut tmp[0u64..want])
+                (res, tmp)
+            },
+        )
+        let .Some(full_len) = len_opt else { return .None }
+        let cn: u64 = if full_len.to_u64() < want { full_len.to_u64() } else { want }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = buf[i]
+            i += 1u64
+        }
+        .Some(full_len)
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -4765,6 +4792,32 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             i += 1u64
         }
         total
+    }
+    fn server_address(mut out: [u8]) -> u32 {
+        let want: u64 = if out.len() < SERVER_ADDRESS_MAX_BYTES.to_u64() { out.len() } else { SERVER_ADDRESS_MAX_BYTES.to_u64() }
+        let (full_len, buf, copied): (u32, [u8; 512], u64) = std.sync.Shared.with_mutex<SimState, (u32, [u8; 512], u64)>(
+            s,
+            |mut st: SimState| -> (u32, [u8; 512], u64) {
+                let tmp: [u8; 512] = [0u8; 512]
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                    return (0u32, tmp, 0u64)
+                }
+                let avail: u64 = st.hud.server_address.len()
+                let n: u64 = if avail < want { avail } else { want }
+                let i: u64 = 0u64
+                while i < n {
+                    tmp[i] = st.hud.server_address[i]
+                    i += 1u64
+                }
+                (avail.to_u32(), tmp, n)
+            },
+        )
+        let i: u64 = 0u64
+        while i < copied {
+            out[i] = buf[i]
+            i += 1u64
+        }
+        full_len
     }
     fn close_screen(_player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
@@ -6125,6 +6178,126 @@ pub fn sim_clear_client_hud(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.hud.msg_len = 0u64
         st.hud.boss_bars.clear()
         st.hud.sidebar.clear()
+        st.hud.server_address.clear()
+    })
+}
+
+/// Sets or clears the simulated remote server address returned by `Ui.server_address`.
+/// Passing `""` or any string containing ISO control characters clears the address; longer values
+/// are truncated on a UTF-8 boundary to `SERVER_ADDRESS_MAX_BYTES`.
+pub fn sim_set_server_address(s: std.sync.Shared<std.sync.Mutex<SimState>>, addr: str) {
+    let raw: [u8] = addr
+    let bytes: Vec<u8> = if raw.len() == 0u64 || server_address_has_control(raw) {
+        Vec.new<u8>()
+    } else {
+        sim_copy_utf8_clamped(addr, SERVER_ADDRESS_MAX_BYTES)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hud.server_address = move bytes
+    })
+}
+
+/// Inserts or replaces the simulated `WorldInfo` snapshot for `dim` (sanitizing `rain`, `thunder`,
+/// and `difficulty` via `world_info_sanitize`).
+pub fn sim_set_world_info(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, info: WorldInfo) {
+    let clean: WorldInfo = world_info_sanitize(info)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.world_info.len() {
+            if st.world_info[i].dim == dim {
+                st.world_info[i].info = clean
+                return
+            }
+            i += 1u64
+        }
+        st.world_info.push(SimWorldInfoEntry { dim: dim, info: clean })
+    })
+}
+
+/// Removes all simulated `WorldInfo` snapshots from `s`.
+pub fn sim_clear_world_info(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.world_info.clear()
+    })
+}
+
+/// Sets one line (`0..SIGN_LINES`) of a simulated sign at `(dim, x, y, z)`, creating the sign
+/// with 8 empty lines if absent. Lines are clamped on a UTF-8 boundary to `SIGN_LINE_MAX_BYTES`.
+/// Does nothing when `line >= SIGN_LINES`.
+pub fn sim_set_sign_text(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    front: bool,
+    line: u32,
+    text: str,
+) {
+    if line >= SIGN_LINES {
+        return
+    }
+    let slot: u64 = (if front { 0u32 } else { SIGN_LINES } + line).to_u64()
+    let bytes: Vec<u8> = sim_copy_utf8_clamped(text, SIGN_LINE_MAX_BYTES)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let found: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < st.signs.len() {
+            if st.signs[i].dim == dim
+                && st.signs[i].x == x
+                && st.signs[i].y == y
+                && st.signs[i].z == z
+            {
+                found = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        if found is .Some(idx) {
+            st.signs[idx].lines[slot] = move bytes
+        } else {
+            let entry: SimSignEntry = SimSignEntry.new(dim, x, y, z)
+            entry.lines[slot] = move bytes
+            st.signs.push(move entry)
+        }
+    })
+}
+
+/// Removes the simulated sign at `(dim, x, y, z)` and returns `true` if one was present.
+pub fn sim_remove_sign(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.signs.len() {
+            if st.signs[i].dim == dim
+                && st.signs[i].x == x
+                && st.signs[i].y == y
+                && st.signs[i].z == z
+            {
+                let last: u64 = st.signs.len() - 1u64
+                let popped: Option<SimSignEntry> = try { .Some(st.signs.pop()?) } catch { std.NotFound { .. } => .None }
+                if popped is .Some(tail) {
+                    if i < last {
+                        st.signs[i] = move tail
+                    }
+                }
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+/// Removes all simulated signs from `s`.
+pub fn sim_clear_signs(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.signs.clear()
     })
 }
 
@@ -6760,6 +6933,52 @@ pub fn decode_client_message(src: [u8]) -> Option<ClientMessage> {
         sender_hi: wire.get_u64_le(src, 8u64)
         sender_lo: wire.get_u64_le(src, 16u64)
         text_len: wire.get_u32_le(src, 24u64)
+    })
+}
+
+/// Encodes a `WorldInfo` into `WORLD_INFO_WIRE_BYTES` (`36`) little-endian bytes, sanitizing
+/// `rain` and `thunder` into `0.0..=1.0` (non-finite -> `0.0`). Returns `false` when `dst` is
+/// shorter than `36` bytes or `info.difficulty >= DIFFICULTY_COUNT`.
+@budget(max_heap_allocs: 0)
+pub fn encode_world_info(mut dst: [u8], info: WorldInfo) -> bool {
+    if dst.len() < WORLD_INFO_WIRE_BYTES || !difficulty_valid(info.difficulty) {
+        return false
+    }
+    wire.put_i64_le(mut dst, 0u64, info.game_time)
+    wire.put_i64_le(mut dst, 8u64, info.day_time)
+    wire.put_f32_le(mut dst, 16u64, world_info_clamp_weather(info.rain))
+    wire.put_f32_le(mut dst, 20u64, world_info_clamp_weather(info.thunder))
+    wire.put_i32_le(mut dst, 24u64, info.min_y)
+    wire.put_i32_le(mut dst, 28u64, info.height)
+    dst[32u64] = info.difficulty
+    dst[33u64] = if info.hardcore { 1u8 } else { 0u8 }
+    dst[34u64] = 0u8
+    dst[35u64] = 0u8
+    true
+}
+
+/// Decodes a `WorldInfo` from `WORLD_INFO_WIRE_BYTES` (`36`) little-endian bytes, sanitizing
+/// `rain` and `thunder` into `0.0..=1.0` (non-finite -> `0.0`). Returns `.None` when `src` is too
+/// short, `difficulty >= DIFFICULTY_COUNT`, or the `hardcore` byte is not `0` or `1`.
+@budget(max_heap_allocs: 0)
+pub fn decode_world_info(src: [u8]) -> Option<WorldInfo> {
+    if src.len() < WORLD_INFO_WIRE_BYTES {
+        return .None
+    }
+    let diff: u8 = src[32u64]
+    let hc: u8 = src[33u64]
+    if !difficulty_valid(diff) || hc > 1u8 {
+        return .None
+    }
+    .Some(WorldInfo {
+        game_time: wire.get_i64_le(src, 0u64)
+        day_time: wire.get_i64_le(src, 8u64)
+        rain: world_info_clamp_weather(wire.get_f32_le(src, 16u64))
+        thunder: world_info_clamp_weather(wire.get_f32_le(src, 20u64))
+        difficulty: diff
+        hardcore: hc == 1u8
+        min_y: wire.get_i32_le(src, 24u64)
+        height: wire.get_i32_le(src, 28u64)
     })
 }
 

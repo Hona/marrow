@@ -70,6 +70,7 @@ public final class HostCoreRuntimeTest {
             testIssue255ItemDetailsCodecAndRings(tmp);
             testIssue286ClientRecipesCodecAndRegion(tmp);
             testIssue306RegistryIdsCodecAndRegions(tmp);
+            testIssue314WorldMetaAndServerAddress(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             testChunkGenEntityTickAndWorldSeed(tmp);
@@ -4510,6 +4511,212 @@ public final class HostCoreRuntimeTest {
                 && r9.contains("not ready"), "i294 retried not-ready reply: " + r9);
         } finally {
             cliRt.shutdown();
+        }
+    }
+
+    private static void testIssue314WorldMetaAndServerAddress(Path tmp) throws Exception {
+        // 1. HudBridgeCodec.encodeServerAddress (MHD1_OP_SERVER_ADDRESS = 4).
+        checkEq(16652, HudBridgeCodec.MHD1_MAX_RECORD_BYTES, "i314: MHD1_MAX_RECORD_BYTES unchanged");
+        checkEq(524, HudBridgeCodec.MHD1_SERVER_ADDRESS_MAX_BYTES, "i314: server addr max record 524 B");
+        byte[] hbuf = new byte[HudBridgeCodec.MHD1_SERVER_ADDRESS_MAX_BYTES];
+        checkEq(0, HudBridgeCodec.encodeServerAddress(new byte[11], 0, ""), "i314: short addr buf rejected");
+        int an = HudBridgeCodec.encodeServerAddress(hbuf, 0, "play.example.com:25565");
+        checkEq(12 + 22, an, "i314: encoded server address len");
+        checkEq(HudBridgeCodec.MHD1_MAGIC, Xxh64.le32(hbuf, 0), "i314: addr magic");
+        checkEq(HudBridgeCodec.MHD1_OP_SERVER_ADDRESS, Xxh64.le32(hbuf, 4), "i314: addr op");
+        checkEq(22, Xxh64.le32(hbuf, 8), "i314: addr payload len");
+        checkEq("play.example.com:25565", new String(hbuf, 12, 22, StandardCharsets.UTF_8), "i314: addr text");
+        checkEq(0, HudBridgeCodec.encodeServerAddress(new byte[an - 1], 0, "play.example.com:25565"),
+            "i314: 1-byte-short addr buf rejected");
+        for (String bad : new String[] { null, "", "a\nb", "a\rb", "a\0b", "a\u007Fb", "a\u0085b" }) {
+            int bn = HudBridgeCodec.encodeServerAddress(hbuf, 0, bad);
+            checkEq(12, bn, "i314: empty/control addr clears (12 B)");
+            checkEq(0, Xxh64.le32(hbuf, 8), "i314: empty/control addr len 0");
+        }
+        String snow200 = "\u2603".repeat(200);
+        int sn = HudBridgeCodec.encodeServerAddress(hbuf, 0, snow200);
+        checkEq(12 + 510, sn, "i314: server addr truncated on UTF-8 boundary to 510 B");
+
+        // 2. WorldMetaCodec (MWM1) encoding and sanitization.
+        checkEq(4136, WorldMetaCodec.MAX_RECORD_BYTES, "i314: MWM1 max record 4136 B");
+        byte[] wbuf = new byte[WorldMetaCodec.MAX_RECORD_BYTES];
+        checkEq(0, WorldMetaCodec.encodeWorldInfoSet(new byte[47], 0, 0, 1L, 2L, 0f, 0f, 0, false, -64, 384),
+            "i314: short world info rejected");
+        checkEq(0, WorldMetaCodec.encodeWorldInfoSet(wbuf, 0, 0, 1L, 2L, 0f, 0f, 0, false, -64, -1),
+            "i314: negative height rejected");
+        int wn = WorldMetaCodec.encodeWorldInfoSet(
+            wbuf, 0, -1, 99_999L, 6_000L, Float.NaN, 2.5f, 99, true, -64, 384
+        );
+        checkEq(48, wn, "i314: world info set 48 B");
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(wbuf, 0, wn).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        checkEq(WorldMetaCodec.MWM1_MAGIC, bb.getInt(0), "i314: MWM1 magic");
+        checkEq(WorldMetaCodec.OP_WORLD_INFO_SET, bb.getInt(4), "i314: OP_WORLD_INFO_SET");
+        checkEq(-1, bb.getInt(8), "i314: dim -1");
+        checkEq(99_999L, bb.getLong(12), "i314: gameTime");
+        checkEq(6_000L, bb.getLong(20), "i314: dayTime");
+        check(bb.getFloat(28) == 0.0f, "i314: NaN rain -> 0.0");
+        check(bb.getFloat(32) == 1.0f, "i314: >1 thunder -> 1.0");
+        checkEq(-64, bb.getInt(36), "i314: minY");
+        checkEq(384, bb.getInt(40), "i314: height");
+        checkEq(WorldMetaCodec.DIFFICULTY_HARD, bb.get(44) & 0xFF, "i314: difficulty clamped to HARD");
+        checkEq(1, bb.get(45) & 0xFF, "i314: hardcore 1");
+        check(WorldMetaCodec.clampWeather(Float.POSITIVE_INFINITY) == 0.0f
+            && WorldMetaCodec.clampWeather(Float.NEGATIVE_INFINITY) == 0.0f
+            && WorldMetaCodec.clampWeather(-0.5f) == 0.0f, "i314: clampWeather non-finite/neg");
+
+        String[] lines = new String[] { "Hello", "", snow200, "hi\uD83D", "Back", null, "", "End" };
+        int sLen = WorldMetaCodec.encodeSignSet(wbuf, 0, 0, -1, 64, -17, lines);
+        checkEq(40 + 5 + 0 + 510 + 2 + 4 + 0 + 0 + 3, sLen, "i314: sign set total len");
+        java.nio.ByteBuffer sb = java.nio.ByteBuffer.wrap(wbuf, 0, sLen).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        checkEq(WorldMetaCodec.OP_SIGN_SET, sb.getInt(4), "i314: OP_SIGN_SET");
+        checkEq(5, sb.getShort(24) & 0xFFFF, "i314: line 0 len");
+        checkEq(0, sb.getShort(26) & 0xFFFF, "i314: line 1 empty");
+        checkEq(510, sb.getShort(28) & 0xFFFF, "i314: line 2 UTF-8 clamped 510");
+        checkEq(2, sb.getShort(30) & 0xFFFF, "i314: line 3 trailing high surrogate stripped");
+        checkEq(4, sb.getShort(32) & 0xFFFF, "i314: back line 0 len");
+        checkEq(3, sb.getShort(38) & 0xFFFF, "i314: back line 3 len");
+        checkEq(0, WorldMetaCodec.encodeSignSet(new byte[sLen - 1], 0, 0, 0, 0, 0, lines),
+            "i314: short sign buf rejected");
+        checkEq(12, WorldMetaCodec.encodeWorldInfoRemove(wbuf, 0, 1), "i314: world info remove 12 B");
+        checkEq(24, WorldMetaCodec.encodeSignRemove(wbuf, 0, 0, 1, 2, 3), "i314: sign remove 24 B");
+        checkEq(20, WorldMetaCodec.encodeSignClearChunk(wbuf, 0, 0, -1, -2), "i314: sign clear chunk 20 B");
+        checkEq(8, WorldMetaCodec.encodeClearAll(wbuf, 0), "i314: clear all 8 B");
+        checkEq(8, WorldMetaCodec.encodeSignClearAll(wbuf, 0), "i314: sign clear all 8 B");
+
+        // 3. SignSyncTracker lifecycle, chunk-indexed eviction, and bounds.
+        WorldMetaCodec.SignSyncTracker tr = new WorldMetaCodec.SignSyncTracker();
+        tr.onChunkLoaded(0, -1, -2);
+        tr.onChunkLoaded(0, 0, 0);
+        checkEq(2, tr.loadedChunkCount(), "i314: 2 loaded chunks");
+        check(tr.updateActive(true) == WorldMetaCodec.SignSyncTracker.ActiveTransition.SCAN,
+            "i314: false->true triggers SCAN");
+        check(tr.updateActive(true) == WorldMetaCodec.SignSyncTracker.ActiveTransition.NONE,
+            "i314: true->true is NONE");
+        WorldMetaCodec.SignSyncTracker.BlockKey k1 = new WorldMetaCodec.SignSyncTracker.BlockKey(0, -1, 64, -17);
+        WorldMetaCodec.SignSyncTracker.BlockKey k2 = new WorldMetaCodec.SignSyncTracker.BlockKey(0, 2, 64, 3);
+        check(tr.markDirty(0, -1, 64, -17), "i314: markDirty k1");
+        check(tr.markDirty(0, -2, 64, -18), "i314: markDirty k1b");
+        check(tr.canFit(k1, 100), "i314: k1 fits");
+        tr.recordPublished(k1, 100, 0x11L);
+        tr.recordPublished(k2, 50, 0x22L);
+        check(tr.matchesPublished(k1, 100, 0x11L) && !tr.matchesPublished(k1, 100, 0x12L),
+            "i314: matchesPublished");
+        checkEq(150L, tr.publishedTotalBytes(), "i314: total bytes 150");
+        // clearAllBlockEntities drops dirty + published in (-1, -2) and keeps chunk loaded.
+        tr.onChunkBlockEntitiesCleared(0, -1, -2);
+        check(tr.isChunkLoaded(0, -1, -2), "i314: chunk stays loaded after clearAllBlockEntities");
+        checkEq(0, tr.dirtyCount(), "i314: dirty in cleared chunk dropped");
+        checkEq(1, tr.publishedCount(), "i314: k1 removed from published");
+        checkEq(50L, tr.publishedTotalBytes(), "i314: total bytes 50 after chunk clear");
+        checkEq(1, tr.pendingChunkClearCount(), "i314: pending chunk clear queued");
+        check(new WorldMetaCodec.SignSyncTracker.ChunkKey(0, -1, -2).equals(tr.pollChunkClear()),
+            "i314: polled chunk clear (-1, -2)");
+        // Unload (0, 0) removes chunk and queues chunk clear.
+        tr.onChunkUnloaded(0, 0, 0);
+        check(!tr.isChunkLoaded(0, 0, 0) && tr.publishedCount() == 0 && tr.publishedTotalBytes() == 0L,
+            "i314: chunk unload evicts k2");
+        check(tr.pollChunkClear() != null, "i314: unload queued chunk clear");
+        // 4 MiB byte cap and in-place replacement accounting (1024 * 4096 = 4 MiB).
+        for (int i = 0; i < 1024; i++) {
+            WorldMetaCodec.SignSyncTracker.BlockKey bk = new WorldMetaCodec.SignSyncTracker.BlockKey(0, i, 0, 0);
+            check(tr.canFit(bk, 4096), "i314: 4 KiB sign " + i + " fits");
+            tr.recordPublished(bk, 4096, i);
+        }
+        checkEq((long) WorldMetaCodec.SIGN_MIRROR_MAX_BYTES, tr.publishedTotalBytes(), "i314: exact 4 MiB");
+        check(!tr.canFit(new WorldMetaCodec.SignSyncTracker.BlockKey(0, 9999, 0, 0), 1),
+            "i314: +1 B past 4 MiB rejected");
+        check(tr.canFit(new WorldMetaCodec.SignSyncTracker.BlockKey(0, 0, 0, 0), 4096),
+            "i314: in-place same-size update fits at 4 MiB");
+        tr.markAllPublishedDirty();
+        checkEq(1024, tr.dirtyCount(), "i314: markAllPublishedDirty queues all 1024");
+        check(tr.updateActive(false) == WorldMetaCodec.SignSyncTracker.ActiveTransition.DEACTIVATED,
+            "i314: deactivation clears tracked signs");
+        checkEq(0, tr.publishedCount(), "i314: published 0 after deactivation");
+        checkEq(0L, tr.publishedTotalBytes(), "i314: bytes 0 after deactivation");
+        check(tr.isChunkLoaded(0, -1, -2), "i314: loadedChunks retained across deactivation");
+        // 16,384 sign-count cap and MAX_DIRTY overflow rescan.
+        tr.reset();
+        checkEq(0, tr.loadedChunkCount(), "i314: reset clears loadedChunks");
+        check(tr.updateActive(true) == WorldMetaCodec.SignSyncTracker.ActiveTransition.SCAN, "i314: rescan");
+        for (int i = 0; i < WorldMetaCodec.SIGN_MIRROR_MAX_SIGNS; i++) {
+            tr.recordPublished(new WorldMetaCodec.SignSyncTracker.BlockKey(0, i, 1, 0), 0, 0L);
+        }
+        check(!tr.canFit(new WorldMetaCodec.SignSyncTracker.BlockKey(0, 99_999, 1, 0), 0),
+            "i314: 16385th sign rejected");
+        check(tr.canFit(new WorldMetaCodec.SignSyncTracker.BlockKey(0, 0, 1, 0), 16),
+            "i314: in-place update at 16384 signs allowed");
+        tr.requestFullScanAfterWorldLoad();
+        checkEq(0, tr.publishedCount(), "i314: requestFullScan clears published");
+        check(tr.updateActive(true) == WorldMetaCodec.SignSyncTracker.ActiveTransition.SCAN,
+            "i314: requestFullScan triggers SCAN");
+        for (int i = 0; i < WorldMetaCodec.SignSyncTracker.MAX_DIRTY; i++) {
+            check(tr.markDirty(0, i, 2, 0), "i314: dirty " + i);
+        }
+        check(!tr.markDirty(0, 99_999, 2, 0), "i314: dirty overflow returns false");
+        check(tr.updateActive(true) == WorldMetaCodec.SignSyncTracker.ActiveTransition.NONE,
+            "i314: overflow waits until dirty drains");
+        while (tr.pollDirty() != null) {
+            // drain
+        }
+        check(tr.updateActive(true) == WorldMetaCodec.SignSyncTracker.ActiveTransition.SCAN,
+            "i314: overflow triggers SCAN once drained");
+
+        // 4. HostCoreRuntime ring gating, 16 KiB reserve headroom, and clear on world load / disconnect.
+        checkEq("marrow.world_meta_ring", HostCoreRuntime.CFG_WORLD_META_RING, "i314: cfg key");
+        byte[] wiRec = new byte[WorldMetaCodec.WORLD_INFO_SET_BYTES];
+        WorldMetaCodec.encodeWorldInfoSet(wiRec, 0, 0, 10L, 20L, 0.25f, 0.0f, 2, false, -64, 384);
+        byte[] addrRec = new byte[64];
+        int addrLen = HudBridgeCodec.encodeServerAddress(addrRec, 0, "mc.example.com");
+        for (boolean dedicated : new boolean[] { false, true }) {
+            MockBackend b = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(
+                b, tmp.resolve(dedicated ? "i314-srv" : "i314-cli"), HostAbi.MC_26_4_1, true, false, dedicated
+            );
+            try {
+                rt.init(1L);
+                check(!rt.publishWorldMetaRecord(wiRec, 0, wiRec.length), "i314: blocked without CAP_WORLD_READ");
+                check(!rt.tryPublishWorldMetaSignRecord(wbuf, 0, sLen), "i314: sign blocked without CAP_WORLD_READ");
+                check(!rt.publishHudMirrorRecord(addrRec, 0, addrLen), "i314: addr blocked without CAP_HUD");
+                rt.hostFrame().putInt(
+                    HostCoreRuntime.HF_ACTIVE_CAPS_MASK,
+                    (int) (HostAbi.CAP_WORLD_READ | HostAbi.CAP_HUD)
+                );
+                rt.syncHooksMask();
+                check(rt.publishHudMirrorRecord(addrRec, 0, addrLen) == !dedicated,
+                    "i314: addr allowed only on client (ded=" + dedicated + ")");
+                check(rt.publishWorldMetaRecord(wiRec, 0, wiRec.length),
+                    "i314: world info allowed on both sides (ded=" + dedicated + ")");
+                if (!dedicated) {
+                    // Fill ring with 4 KiB sign records until reserve stops sign pushes.
+                    String full512 = "x".repeat(512);
+                    String[] big8 = new String[] { full512, full512, full512, full512, full512, full512, full512, full512 };
+                    int bigLen = WorldMetaCodec.encodeSignSet(wbuf, 0, 0, 1, 2, 3, big8);
+                    int pushed = 0;
+                    while (rt.tryPublishWorldMetaSignRecord(wbuf, 0, bigLen)) {
+                        pushed++;
+                    }
+                    check(pushed > 100 && pushed < 130, "i314: sign burst bounded by ring reserve, pushed=" + pushed);
+                    DualSpscRing ring = DualSpscRing.attach(rt.worldMetaRing());
+                    check(ring.freeBytes() >= WorldMetaCodec.SIGN_RING_RESERVE_BYTES,
+                        "i314: >=16 KiB headroom preserved");
+                    // WorldInfo still fits inside the reserved headroom.
+                    check(rt.publishWorldMetaRecord(wiRec, 0, wiRec.length),
+                        "i314: world info succeeds inside reserved headroom");
+                    // onBeforeWorldLoad clears unread records and leaves OP_CLEAR_ALL.
+                    rt.onBeforeWorldLoad();
+                    byte[] pop = new byte[64];
+                    checkEq(8, ring.tryPop(pop), "i314: onBeforeWorldLoad pushes 8 B clear");
+                    checkEq(WorldMetaCodec.OP_CLEAR_ALL, Xxh64.le32(pop, 4), "i314: OP_CLEAR_ALL on world load");
+                    check(ring.tryPop(pop) < 0, "i314: ring empty after popping clear");
+                    // onDisconnect also clears and pushes OP_CLEAR_ALL.
+                    check(rt.publishWorldMetaRecord(wiRec, 0, wiRec.length), "i314: push before disconnect");
+                    rt.onDisconnect();
+                    checkEq(8, ring.tryPop(pop), "i314: onDisconnect pushes 8 B clear");
+                    checkEq(WorldMetaCodec.OP_CLEAR_ALL, Xxh64.le32(pop, 4), "i314: OP_CLEAR_ALL on disconnect");
+                }
+            } finally {
+                rt.shutdown();
+            }
         }
     }
 

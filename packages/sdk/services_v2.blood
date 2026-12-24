@@ -789,6 +789,15 @@ pub shareable service Ui {
     /// `out` to query the length), or `0` for an empty cell, unknown `id`, out-of-range `index`,
     /// or dedicated server.
     fn recipe_ingredient(id: u32, index: u32, mut out: [u64]) -> u32
+    /// Copies up to `out.len()` UTF-8 bytes of the connected remote server's address
+    /// (`ServerData.ip`, as typed or selected by the player) into `out` and returns the full
+    /// retained UTF-8 byte length (up to `SERVER_ADDRESS_MAX_BYTES`), even when `out` is smaller.
+    ///
+    /// Pass an empty `out` to query the required length. Returns `0` in singleplayer (including
+    /// when hosting a LAN world), while disconnected, when the address contains ISO control
+    /// characters, or on a dedicated server. Cleared on disconnect and loss of `.Hud`, and denied
+    /// on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn server_address(mut out: [u8]) -> u32
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -896,6 +905,8 @@ pub const BOSS_BAR_MAX_NAME_BYTES: u32 = 512u32
 pub const SIDEBAR_MAX_LINES: u32 = 16u32
 /// Maximum plain UTF-8 bytes retained per sidebar line (clamped on a UTF-8 boundary).
 pub const SIDEBAR_MAX_LINE_BYTES: u32 = 512u32
+/// Maximum UTF-8 bytes retained for the connected remote server address (`Ui.server_address`).
+pub const SERVER_ADDRESS_MAX_BYTES: u32 = 512u32
 /// Fixed little-endian wire size of one encoded `ClientMessage` header (`32` bytes).
 pub const CLIENT_MESSAGE_WIRE_BYTES: u64 = 32u64
 
@@ -1161,7 +1172,14 @@ pub shareable service WorldRead {
     fn light_at(dim: i32, x: i32, y: i32, z: i32) -> (u8, u8)
     /// Returns `true` when no non-air block sits directly above `(x, y, z)` in `dim`.
     fn sees_sky(dim: i32, x: i32, y: i32, z: i32) -> bool
-    /// Returns the biome identifier at `(x, y, z)` in `dim` (`0` when unset).
+    /// Returns the 0-based raw `minecraft:worldgen/biome` registry ID (`Registry.getId`) of the
+    /// 4x4x4 quart-cell biome covering `(x, y, z)` in `dim`.
+    ///
+    /// On Minecraft `26.4.1`, this matches the 0-based line index in
+    /// `Data.registry_ids("minecraft:worldgen/biome")` for the active world (sampled from
+    /// `LevelChunkSection.getBiome`, not zoomed/blended `BiomeManager.getBiome`). Returns `0` when
+    /// the section is unloaded, the biome registry is absent, or the holder is unbound, so check
+    /// `is_loaded` first to distinguish an unloaded chunk from entry `0`.
     fn biome_at(dim: i32, x: i32, y: i32, z: i32) -> u32
     /// Returns the redstone signal power (`0..=15`) at `(x, y, z)` in `dim`.
     fn redstone_get(dim: i32, x: i32, y: i32, z: i32) -> u8
@@ -1278,6 +1296,23 @@ pub shareable service WorldRead {
     /// is smaller (`0` when absent or out of range). Pass an empty `out` to query the required
     /// length, and `LOCAL_PLAYER_ID` (`0`) for the local player.
     fn player_item_text(player_id: u32, slot: u16, kind: u8, index: u32, mut out: [u8]) -> u32
+    /// Returns the latest mirrored `WorldInfo` (time, weather, difficulty, hardcore flag, and build
+    /// height bounds) for loaded dimension `dim`, or `.None` when `dim` is not loaded or not yet
+    /// mirrored.
+    ///
+    /// On a remote client, only the active dimension answers. On an integrated or dedicated server,
+    /// any loaded dimension answers. `rain` and `thunder` are always finite in `0.0..=1.0`.
+    fn world_info(dim: i32) -> Option<WorldInfo>
+    /// Copies up to `out.len()` plain UTF-8 bytes of one line of a standing, wall, or hanging sign
+    /// at `(dim, x, y, z)` into `out`, returning `.Some(full_utf8_len)` (up to
+    /// `SIGN_LINE_MAX_BYTES`) even when `out` is smaller.
+    ///
+    /// Pass `front: true` for the front face or `false` for the back face, and `line` in
+    /// `0..SIGN_LINES` (`0..4`). An existing sign with an empty line returns `.Some(0)`. Returns
+    /// `.None` when `line >= SIGN_LINES` or when no mirrored sign is present in a loaded chunk at
+    /// `(dim, x, y, z)` (on a remote client, only the active dimension answers, and lines respect
+    /// the client's text-filtering setting).
+    fn sign_text(dim: i32, x: i32, y: i32, z: i32, front: bool, line: u32, mut out: [u8]) -> Option<u32>
 }
 
 /// `ItemDetails.flags` bit 0: stack has an explicit custom name (`DataComponents.CUSTOM_NAME`).
@@ -1431,6 +1466,119 @@ pub fn block_facts_empty() -> BlockFacts {
         first_box: 0u32
         box_count: 0u32
     }
+}
+
+/// `WorldInfo.difficulty`: Peaceful (`Difficulty.PEACEFUL`, ID `0`).
+pub const DIFFICULTY_PEACEFUL: u8 = 0u8
+/// `WorldInfo.difficulty`: Easy (`Difficulty.EASY`, ID `1`).
+pub const DIFFICULTY_EASY: u8 = 1u8
+/// `WorldInfo.difficulty`: Normal (`Difficulty.NORMAL`, ID `2`).
+pub const DIFFICULTY_NORMAL: u8 = 2u8
+/// `WorldInfo.difficulty`: Hard (`Difficulty.HARD`, ID `3`).
+pub const DIFFICULTY_HARD: u8 = 3u8
+/// Total number of valid `DIFFICULTY_*` constants (`0..DIFFICULTY_COUNT`).
+pub const DIFFICULTY_COUNT: u8 = 4u8
+/// Number of text lines per face on a Minecraft sign or hanging sign (`0..SIGN_LINES`).
+pub const SIGN_LINES: u32 = 4u32
+/// Maximum plain UTF-8 bytes retained per mirrored sign line (clamped on a UTF-8 boundary).
+pub const SIGN_LINE_MAX_BYTES: u32 = 512u32
+/// Maximum number of signs retained simultaneously in the live sign mirror.
+pub const SIGN_MIRROR_MAX_SIGNS: u32 = 16_384u32
+/// Maximum total UTF-8 text bytes retained simultaneously across all mirrored signs (`4 MiB`).
+pub const SIGN_MIRROR_MAX_BYTES: u32 = 4_194_304u32
+/// Fixed little-endian wire size of one encoded `WorldInfo` record (`36` bytes).
+pub const WORLD_INFO_WIRE_BYTES: u64 = 36u64
+
+/// Snapshot of a loaded dimension's clock, weather, difficulty, and vertical build range.
+@derive(Copy, Eq)
+pub struct WorldInfo {
+    /// Total ticks elapsed since the world began (`LevelData.getGameTime`).
+    pub game_time: i64
+    /// Dimension default clock total ticks (`Level.getDefaultClockTime` on `26.4.1`; `0` for
+    /// dimensions without a `default_clock`, such as the Nether).
+    pub day_time: i64
+    /// Rain intensity in `0.0..=1.0` (non-finite values sanitized to `0.0`).
+    pub rain: f32
+    /// Thunder intensity in `0.0..=1.0` (non-finite values sanitized to `0.0`).
+    pub thunder: f32
+    /// Difficulty ID (`DIFFICULTY_PEACEFUL`..=`DIFFICULTY_HARD`, `0..=3`).
+    pub difficulty: u8
+    /// `true` when the world is in hardcore mode (`LevelData.isHardcore`).
+    pub hardcore: bool
+    /// Lowest buildable block Y coordinate (`Level.getMinY`, e.g. `-64` in the Overworld).
+    pub min_y: i32
+    /// Total buildable height in blocks (`Level.getHeight`, e.g. `384` in the Overworld).
+    pub height: i32
+}
+
+/// Returns a zeroed `WorldInfo` value (`DIFFICULTY_PEACEFUL`, non-hardcore).
+@budget(max_heap_allocs: 0)
+pub fn world_info_empty() -> WorldInfo {
+    WorldInfo {
+        game_time: 0i64
+        day_time: 0i64
+        rain: 0.0f32
+        thunder: 0.0f32
+        difficulty: DIFFICULTY_PEACEFUL
+        hardcore: false
+        min_y: 0i32
+        height: 0i32
+    }
+}
+
+/// Returns `true` when `difficulty` is a valid `DIFFICULTY_*` constant (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn difficulty_valid(difficulty: u8) -> bool {
+    difficulty < DIFFICULTY_COUNT
+}
+
+/// Sanitizes a weather intensity scalar into `0.0..=1.0`, mapping non-finite values to `0.0`.
+@budget(max_heap_allocs: 0)
+pub fn world_info_clamp_weather(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        0.0f32
+    } else if v >= 1.0f32 {
+        1.0f32
+    } else {
+        v
+    }
+}
+
+/// Returns `info` with `rain` and `thunder` sanitized into `0.0..=1.0` and `difficulty` clamped
+/// to `DIFFICULTY_PEACEFUL..=DIFFICULTY_HARD`.
+@budget(max_heap_allocs: 0)
+pub fn world_info_sanitize(info: WorldInfo) -> WorldInfo {
+    WorldInfo {
+        game_time: info.game_time
+        day_time: info.day_time
+        rain: world_info_clamp_weather(info.rain)
+        thunder: world_info_clamp_weather(info.thunder)
+        difficulty: if info.difficulty < DIFFICULTY_COUNT { info.difficulty } else { DIFFICULTY_HARD }
+        hardcore: info.hardcore
+        min_y: info.min_y
+        height: info.height
+    }
+}
+
+/// Returns `true` when UTF-8 bytes `raw` contain any ASCII or C1 ISO control character
+/// (`U+0000..=U+001F` or `U+007F..=U+009F`).
+@budget(max_heap_allocs: 0)
+pub fn server_address_has_control(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+        if b == 0xC2u8 && i + 1u64 < raw.len() {
+            let b2: u8 = raw[i + 1u64]
+            if b2 >= 0x80u8 && b2 <= 0x9Fu8 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
 }
 
 /// Maximum number of mirrored block changes retained in the bounded `WorldRead.block_changes` ring.

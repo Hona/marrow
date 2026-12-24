@@ -4139,3 +4139,191 @@ test "issue_306_bmod_data_registry_ids_chunking_and_stamp_retry" {
     }
     assert std.sync.Shared.with_mutex<RegIdsMockState, u32>(ms, |mut st: RegIdsMockState| -> u32 { st.denied }) == 1u32
 }
+
+priv struct Meta314MockState {
+    priv calls: u32
+    priv denied: u32
+    priv mode: u32
+}
+
+priv layer Meta314MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Meta314MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        assert code == abi_vtable.SVC_ERR_DENIED
+        std.sync.Shared.with_mutex<Meta314MockState, ()>(ms, |mut st: Meta314MockState| {
+            st.denied += 1u32
+        })
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        let mode: u32 = std.sync.Shared.with_mutex<Meta314MockState, u32>(ms, |mut st: Meta314MockState| -> u32 {
+            st.calls += 1u32
+            st.mode
+        })
+        if op == OP_WR_WORLD_INFO {
+            assert svc_id == abi_vtable.SVC_WORLD_READ
+            assert in_bytes.len() == 4u64 && out_buf.len() == 37u64
+            let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+            if dim != 0i32 || mode == 1u32 {
+                out_buf[0u64] = 0u8
+                return 1i32
+            }
+            if mode == 2u32 {
+                // Truncated present reply.
+                out_buf[0u64] = 1u8
+                return 10i32
+            }
+            out_buf[0u64] = 1u8
+            let ok: bool = encode_world_info(mut out_buf[1u64..37u64], WorldInfo {
+                game_time: 500i64
+                day_time: 1200i64
+                rain: 0.25f32
+                thunder: 0.75f32
+                difficulty: DIFFICULTY_NORMAL
+                hardcore: false
+                min_y: -64i32
+                height: 384i32
+            })
+            assert ok
+            return 37i32
+        }
+        if op == OP_WR_SIGN_TEXT {
+            assert svc_id == abi_vtable.SVC_WORLD_READ
+            assert in_bytes.len() == 28u64 && out_buf.len() >= 9u64 && out_buf.len() <= 521u64
+            let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+            let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+            let y: i32 = wire.get_i32_le(in_bytes, 8u64)
+            let z: i32 = wire.get_i32_le(in_bytes, 12u64)
+            let line: u32 = wire.get_u32_le(in_bytes, 16u64)
+            let max_b: u64 = wire.get_u32_le(in_bytes, 20u64).to_u64()
+            let front: u8 = in_bytes[24u64]
+            assert dim == -1i32 && x == -3i32 && y == 64i32 && z == 7i32 && front <= 1u8
+            if mode == 2u32 {
+                // Malformed copied > available bytes.
+                out_buf[0u64] = 1u8
+                wire.put_u32_le(mut out_buf, 1u64, 5u32)
+                wire.put_u32_le(mut out_buf, 5u64, 5u32)
+                return 9i32
+            }
+            if mode == 3u32 {
+                // Malformed copied > full_len.
+                out_buf[0u64] = 1u8
+                wire.put_u32_le(mut out_buf, 1u64, 1u32)
+                wire.put_u32_le(mut out_buf, 5u64, 2u32)
+                out_buf[9u64] = 0x41u8
+                out_buf[10u64] = 0x42u8
+                return 11i32
+            }
+            if line == 1u32 {
+                out_buf[0u64] = 1u8
+                wire.put_u32_le(mut out_buf, 1u64, 0u32)
+                wire.put_u32_le(mut out_buf, 5u64, 0u32)
+                return 9i32
+            }
+            if front == 0u8 {
+                out_buf[0u64] = 0u8
+                return 1i32
+            }
+            let msg: [u8] = "SignLine"
+            let cp: u64 = if msg.len() < max_b { msg.len() } else { max_b }
+            out_buf[0u64] = 1u8
+            wire.put_u32_le(mut out_buf, 1u64, msg.len().to_u32())
+            wire.put_u32_le(mut out_buf, 5u64, cp.to_u32())
+            let i: u64 = 0u64
+            while i < cp {
+                out_buf[9u64 + i] = msg[i]
+                i += 1u64
+            }
+            return (9u64 + cp).to_i32()
+        }
+        if op == OP_UI_SERVER_ADDRESS {
+            assert svc_id == abi_vtable.SVC_UI
+            assert in_bytes.len() == 4u64 && out_buf.len() >= 8u64 && out_buf.len() <= 520u64
+            let max_b: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+            if mode == 2u32 {
+                wire.put_u32_le(mut out_buf, 0u64, 10u32)
+                wire.put_u32_le(mut out_buf, 4u64, 10u32)
+                return 8i32
+            }
+            if mode == 3u32 {
+                wire.put_u32_le(mut out_buf, 0u64, 1u32)
+                wire.put_u32_le(mut out_buf, 4u64, 2u32)
+                return 10i32
+            }
+            let addr: [u8] = "play.marrowmc.com"
+            let cp: u64 = if addr.len() < max_b { addr.len() } else { max_b }
+            wire.put_u32_le(mut out_buf, 0u64, addr.len().to_u32())
+            wire.put_u32_le(mut out_buf, 4u64, cp.to_u32())
+            let i: u64 = 0u64
+            while i < cp {
+                out_buf[8u64 + i] = addr[i]
+                i += 1u64
+            }
+            return (8u64 + cp).to_i32()
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meta314_zero_alloc_probe(ctx: VtableCallCtx) -> bool needs { VtableInvoker } {
+    provide { WorldRead = BmodWorldReadLayer(ctx), Ui = BmodUiLayer(ctx) } {
+        let .Some(wi) = WorldRead.world_info(0i32) else { return false }
+        if wi.game_time != 500i64 || wi.day_time != 1200i64 || wi.min_y != -64i32 || wi.height != 384i32 {
+            return false
+        }
+        let sbuf: [u8; 4] = [0u8; 4]
+        if WorldRead.sign_text(-1i32, -3i32, 64i32, 7i32, true, 0u32, mut sbuf) != .Some(8u32) {
+            return false
+        }
+        if !std.bytes.eq(sbuf, "Sign") {
+            return false
+        }
+        let abuf: [u8; 4] = [0u8; 4]
+        if Ui.server_address(mut abuf) != 17u32 || !std.bytes.eq(abuf, "play") {
+            return false
+        }
+        true
+    }
+}
+
+test "issue_314_bmod_world_info_sign_text_and_server_address" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_UI)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms: std.sync.Shared<std.sync.Mutex<Meta314MockState>> = std.sync.Shared.new_mutex<Meta314MockState>(
+        Meta314MockState { calls: 0u32, denied: 0u32, mode: 0u32 }
+    )
+    defer std.sync.Shared.release_mutex<Meta314MockState>(move ms)
+    provide { VtableInvoker = Meta314MockInvoker(ms) } {
+        assert meta314_zero_alloc_probe(ctx)
+        provide { WorldRead = BmodWorldReadLayer(ctx), Ui = BmodUiLayer(ctx) } {
+            assert WorldRead.world_info(99i32) is .None
+            let empty: [u8; 0] = []
+            assert WorldRead.sign_text(-1i32, -3i32, 64i32, 7i32, true, 1u32, mut empty) == .Some(0u32)
+            assert WorldRead.sign_text(-1i32, -3i32, 64i32, 7i32, false, 0u32, mut empty) is .None
+            let before: u32 = std.sync.Shared.with_mutex<Meta314MockState, u32>(ms, |mut st: Meta314MockState| -> u32 { st.calls })
+            // line >= SIGN_LINES short-circuits without invoking host.
+            assert WorldRead.sign_text(-1i32, -3i32, 64i32, 7i32, true, 4u32, mut empty) is .None
+            let after: u32 = std.sync.Shared.with_mutex<Meta314MockState, u32>(ms, |mut st: Meta314MockState| -> u32 { st.calls })
+            assert before == after
+
+            // Malformed host replies fail closed.
+            let buf: [u8; 16] = [0u8; 16]
+            std.sync.Shared.with_mutex<Meta314MockState, ()>(ms, |mut st: Meta314MockState| { st.mode = 2u32 })
+            assert WorldRead.world_info(0i32) is .None
+            assert WorldRead.sign_text(-1i32, -3i32, 64i32, 7i32, true, 0u32, mut buf) is .None
+            assert Ui.server_address(mut buf) == 0u32
+            std.sync.Shared.with_mutex<Meta314MockState, ()>(ms, |mut st: Meta314MockState| { st.mode = 3u32 })
+            assert WorldRead.sign_text(-1i32, -3i32, 64i32, 7i32, true, 0u32, mut buf) is .None
+            assert Ui.server_address(mut buf) == 0u32
+        }
+        let calls_before_deny: u32 = std.sync.Shared.with_mutex<Meta314MockState, u32>(ms, |mut st: Meta314MockState| -> u32 { st.calls })
+        provide { WorldRead = BmodWorldReadLayer(ctx_no), Ui = BmodUiLayer(ctx_no) } {
+            let empty: [u8; 0] = []
+            assert WorldRead.world_info(0i32) is .None
+            assert WorldRead.sign_text(-1i32, -3i32, 64i32, 7i32, true, 0u32, mut empty) is .None
+            assert Ui.server_address(mut empty) == 0u32
+        }
+        let calls_after_deny: u32 = std.sync.Shared.with_mutex<Meta314MockState, u32>(ms, |mut st: Meta314MockState| -> u32 { st.calls })
+        assert calls_before_deny == calls_after_deny
+    }
+    assert std.sync.Shared.with_mutex<Meta314MockState, u32>(ms, |mut st: Meta314MockState| -> u32 { st.denied }) == 3u32
+}

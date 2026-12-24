@@ -4917,6 +4917,7 @@ priv fn flush_bridge_outputs(
     let _act_cancel_n: u64 = rt_flush_pending_act_cancels(mut b_sl37[0u64])
     let _hud_n: u32 = rt_drain_hud_mirror_if_bound(mut b_sl37[0u64])
     let _bc_n: u32 = rt_drain_block_change_if_bound(mut b_sl37[0u64])
+    let _wm_n: u32 = rt_drain_world_meta_if_bound(mut b_sl37[0u64])
     let bridge_marrow_screen: bool = rt_bridge_has_marrow_screen(b_sl37[0u64])
     rt_commit_live_world_to_core(mut core, mut b_sl37[0u64])
     rt_box_put<HostBridge>(bh, move b_bx37)
@@ -8530,12 +8531,16 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_recipes_reset_shutdown(mut b_sl62[0u64])
     rt_registry_ids_reset_shutdown(mut b_sl62[0u64])
     rt_block_changes_clear_local(mut b_sl62[0u64])
+    rt_world_meta_clear_local(mut b_sl62[0u64])
     b_sl62[0u64].hud_mirror_ring_addr = 0u64
     b_sl62[0u64].hud_mirror_ring_len = 0u64
     b_sl62[0u64].hud_mirror_ring_cfg = ""
     b_sl62[0u64].block_change_ring_addr = 0u64
     b_sl62[0u64].block_change_ring_len = 0u64
     b_sl62[0u64].block_change_ring_cfg = ""
+    b_sl62[0u64].world_meta_ring_addr = 0u64
+    b_sl62[0u64].world_meta_ring_len = 0u64
+    b_sl62[0u64].world_meta_ring_cfg = ""
     rt_audio_close_all(mut b_sl62[0u64], true)
     let _af_shut: u64 = rt_flush_pending_audio(mut b_sl62[0u64])
     rt_audio_close_all(mut b_sl62[0u64], false)
@@ -8815,6 +8820,9 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let b_pm_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_pm_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_pm_bx)
         let _pm_drained: u32 = rt_sync_port_mirror_for_core(mut core, mut b_pm_sl[0u64])
+        if (core.active_caps_mask & wire.ABI_CAP_WORLD_READ) != 0u64 {
+            let _wm_drained: u32 = rt_drain_world_meta_if_bound(mut b_pm_sl[0u64])
+        }
         rt_box_put<HostBridge>(bh, move b_pm_bx)
     }
     let uh: u64 = ui_handle()
@@ -9436,6 +9444,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         if bh != 0u64 {
             let b_wl_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_wl_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_wl_bx)
+            rt_world_meta_clear_local(mut b_wl_sl[0u64])
             let was_open_wl: bool = rt_clear_bs_transient_ui(mut core, mut b_wl_sl[0u64])
             if was_open_wl || had_prev_drawer {
                 let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_wl_sl[0u64])
@@ -10948,6 +10957,7 @@ priv fn apply_config_inner(
             rt_recipes_clear_local(mut b_sl87[0u64])
             rt_registry_ids_clear_dynamic(mut b_sl87[0u64])
             rt_block_changes_clear_local(mut b_sl87[0u64])
+            rt_world_meta_clear_local(mut b_sl87[0u64])
             world_mirror.item_details_clear_all(mut b_sl87[0u64].menu.item_details)
             rt_audio_close_all(mut b_sl87[0u64], true)
             let _af_wd: u64 = rt_flush_pending_audio(mut b_sl87[0u64])
@@ -10971,6 +10981,7 @@ priv fn apply_config_inner(
         }
     }
     rt_hud_refresh_cfg_key(mut b_sl87[0u64], key, val)
+    rt_world_meta_refresh_cfg_key(mut b_sl87[0u64], key, val)
     b_sl87[0u64].config.insert(key, val)
     if clear_stale_look {
         b_sl87[0u64].config.insert("bloodstream.look", "")

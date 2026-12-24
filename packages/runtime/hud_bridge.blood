@@ -17,6 +17,8 @@ pub const MHD1_OP_MESSAGE: u32 = 1u32
 pub const MHD1_OP_BOSS_BARS: u32 = 2u32
 /// `MHD1` opcode: replace the active scoreboard sidebar snapshot (`12 + sum(8 + text_len) B`).
 pub const MHD1_OP_SIDEBAR: u32 = 3u32
+/// `MHD1` opcode: replace the connected remote server address (`12 + addr_len B`, `0` clears).
+pub const MHD1_OP_SERVER_ADDRESS: u32 = 4u32
 /// Fixed header byte size of one `MHD1_OP_MESSAGE` record before its UTF-8 text payload.
 pub const MHD1_MSG_HEADER_BYTES: u64 = 40u64
 /// Fixed header byte size of `MHD1_OP_BOSS_BARS` and `MHD1_OP_SIDEBAR` records.
@@ -78,6 +80,8 @@ pub struct HudMirrorState {
     pub boss_bars: Vec<HudBossBarEntry>
     /// Active scoreboard sidebar lines (`0` is title, `1..` are sorted entries; capped at `marrow.SIDEBAR_MAX_LINES`).
     pub sidebar: Vec<HudSidebarEntry>
+    /// Connected remote server address UTF-8 bytes (empty in singleplayer/disconnected; capped at `marrow.SERVER_ADDRESS_MAX_BYTES`).
+    pub server_address: Vec<u8>
 }
 
 /// Bounded circular ring of mirrored `marrow.BlockChange` records (capped at `marrow.BLOCK_CHANGE_RING_CAP`).
@@ -98,6 +102,7 @@ pub fn rt_hud_state_new() -> HudMirrorState {
         msg_len: 0u64,
         boss_bars: Vec.new<HudBossBarEntry>(),
         sidebar: Vec.new<HudSidebarEntry>(),
+        server_address: Vec.new<u8>(),
     }
 }
 
@@ -117,6 +122,7 @@ pub fn rt_hud_clear_local(mut b: HostBridge) {
     b.hud.msg_len = 0u64
     b.hud.boss_bars.clear()
     b.hud.sidebar.clear()
+    b.hud.server_address.clear()
 }
 
 /// Clears all retained mirrored block changes on `b`.
@@ -134,6 +140,32 @@ priv fn rt_hud_copy_vec(src: [u8]) -> Vec<u8> {
         i += 1u64
     }
     out
+}
+
+/// Encodes an `MHD1_OP_SERVER_ADDRESS` record into `out`, returning bytes written or `0` when
+/// `out` is too small, `addr` exceeds `SERVER_ADDRESS_MAX_BYTES`, or `addr` contains ISO control
+/// characters or invalid UTF-8.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_encode_server_address(mut out: [u8], addr: [u8]) -> u64 {
+    if addr.len() > marrow.SERVER_ADDRESS_MAX_BYTES.to_u64()
+        || marrow.server_address_has_control(addr)
+        || (addr.len() > 0u64 && !std.bytes.is_valid_utf8(addr))
+    {
+        return 0u64
+    }
+    let total: u64 = MHD1_LIST_HEADER_BYTES + addr.len()
+    if out.len() < total {
+        return 0u64
+    }
+    wire.put_u32_le(mut out, 0u64, MHD1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MHD1_OP_SERVER_ADDRESS)
+    wire.put_u32_le(mut out, 8u64, addr.len().to_u32())
+    let i: u64 = 0u64
+    while i < addr.len() {
+        out[MHD1_LIST_HEADER_BYTES + i] = addr[i]
+        i += 1u64
+    }
+    total
 }
 
 /// Encodes an 8-byte `MHD1_OP_CLEAR` record into `out`.
@@ -223,6 +255,7 @@ pub fn rt_hud_apply_record(mut st: HudMirrorState, src: [u8]) -> bool {
         st.msg_len = 0u64
         st.boss_bars.clear()
         st.sidebar.clear()
+        st.server_address.clear()
         return true
     }
     if op == MHD1_OP_MESSAGE {
@@ -380,6 +413,26 @@ pub fn rt_hud_apply_record(mut st: HudMirrorState, src: [u8]) -> bool {
             })
             pos = ts + tlen
             j += 1u32
+        }
+        return true
+    }
+    if op == MHD1_OP_SERVER_ADDRESS {
+        if src.len() < MHD1_LIST_HEADER_BYTES {
+            return false
+        }
+        let alen: u64 = wire.get_u32_le(src, 8u64).to_u64()
+        if alen > marrow.SERVER_ADDRESS_MAX_BYTES.to_u64()
+            || src.len() != MHD1_LIST_HEADER_BYTES + alen
+        {
+            return false
+        }
+        let payload: [u8] = src[MHD1_LIST_HEADER_BYTES..src.len()]
+        if alen > 0u64 && (!std.bytes.is_valid_utf8(payload) || marrow.server_address_has_control(payload)) {
+            return false
+        }
+        st.server_address.clear()
+        if alen > 0u64 {
+            st.server_address = rt_hud_copy_vec(payload)
         }
         return true
     }

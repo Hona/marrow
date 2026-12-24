@@ -189,6 +189,8 @@ pub const OP_UI_RECIPES_REVISION: u32 = 0x0533u32
 pub const OP_UI_RECIPES: u32 = 0x0534u32
 /// Generated SDK vtable opcode for `OP_UI_RECIPE_INGREDIENT`.
 pub const OP_UI_RECIPE_INGREDIENT: u32 = 0x0535u32
+/// Generated SDK vtable opcode for `OP_UI_SERVER_ADDRESS`.
+pub const OP_UI_SERVER_ADDRESS: u32 = 0x0536u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -309,6 +311,10 @@ pub const OP_WR_PLAYER_ITEM_ENCHANTMENTS: u32 = 0x0721u32
 pub const OP_WR_PLAYER_ITEM_TEXT: u32 = 0x0722u32
 /// Generated SDK vtable opcode for `OP_WR_SENSES`.
 pub const OP_WR_SENSES: u32 = 0x0723u32
+/// Generated SDK vtable opcode for `OP_WR_WORLD_INFO`.
+pub const OP_WR_WORLD_INFO: u32 = 0x0724u32
+/// Generated SDK vtable opcode for `OP_WR_SIGN_TEXT`.
+pub const OP_WR_SIGN_TEXT: u32 = 0x0725u32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -445,17 +451,18 @@ pub const SDK_SERVICE_COUNT: u32 = 16u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 217u32
+pub const SDK_OP_COUNT: u32 = 220u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xA6D59BC456BDCE2Cu64
+pub const SDK_SCHEMA_HASH: u64 = 0x33065381A59280E0u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,53,25,35,31,5,6,5,4,6,5,2]"
+pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,54,25,37,31,5,6,5,4,6,5,2]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x33065381A59280E0u64 => true,
         0xA6D59BC456BDCE2Cu64 => true,
         0x401F8E54D26B0023u64 => true,
         0xF500312FC3B2E8B3u64 => true,
@@ -495,9 +502,9 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 3u32,
         3u32 => 4u32,
         4u32 => 4u32,
-        5u32 => 53u32,
+        5u32 => 54u32,
         6u32 => 25u32,
-        7u32 => 35u32,
+        7u32 => 37u32,
         8u32 => 31u32,
         9u32 => 5u32,
         10u32 => 6u32,

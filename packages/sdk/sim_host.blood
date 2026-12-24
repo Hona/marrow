@@ -1870,6 +1870,44 @@ pub struct SimState {
     pub files: SimFilesState
     /// Simulated client-only unlocked recipe book state for `SimHost`.
     pub recipes: SimRecipesState
+    /// Simulated per-dimension `WorldInfo` snapshots read by `WorldRead.world_info`.
+    pub world_info: Vec<SimWorldInfoEntry>
+    /// Simulated standing, wall, and hanging signs read by `WorldRead.sign_text`.
+    pub signs: Vec<SimSignEntry>
+}
+
+/// One simulated per-dimension `WorldInfo` entry stored in `SimState`.
+@derive(Copy, Eq)
+pub struct SimWorldInfoEntry {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Sanitized `WorldInfo` snapshot for `dim`.
+    pub info: WorldInfo
+}
+
+/// One simulated sign (8 lines: `0..4` front, `4..8` back) stored in `SimState`.
+pub struct SimSignEntry {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Plain UTF-8 bytes for all 8 lines (`0..4` front, `4..8` back; each at most `SIGN_LINE_MAX_BYTES`).
+    pub lines: Vec<Vec<u8>>
+}
+
+/// Returns a new `SimSignEntry` at `(dim, x, y, z)` with 8 empty lines.
+pub fn SimSignEntry.new(dim: i32, x: i32, y: i32, z: i32) -> SimSignEntry {
+    let lines: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(8u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        lines.push(Vec.new<u8>())
+        i += 1u64
+    }
+    SimSignEntry { dim: dim, x: x, y: y, z: z, lines: move lines }
 }
 
 /// One simulated client recipe book entry stored in `SimRecipesState` using flat CSR ingredient storage.
@@ -1944,6 +1982,8 @@ pub struct SimHudState {
     pub boss_bars: Vec<SimBossBar>
     /// Simulated sidebar line slots indexed by `0..SIDEBAR_MAX_LINES` (`0` is title).
     pub sidebar: Vec<SimSidebarLine>
+    /// Simulated connected remote server address UTF-8 bytes (empty in singleplayer/disconnected).
+    pub server_address: Vec<u8>
 }
 
 /// Returns an empty `SimHudState` with `next_msg_seq = 1`.
@@ -1955,6 +1995,7 @@ pub fn SimHudState.new() -> SimHudState {
         next_msg_seq: 1u64
         boss_bars: Vec.new<SimBossBar>()
         sidebar: Vec.new<SimSidebarLine>()
+        server_address: Vec.new<u8>()
     }
 }
 
@@ -2276,6 +2317,8 @@ pub fn SimState.new() -> SimState {
         block_changes: SimBlockChangeRing.new()
         files: SimFilesState.new()
         recipes: SimRecipesState.new()
+        world_info: Vec.new<SimWorldInfoEntry>()
+        signs: Vec.new<SimSignEntry>()
     }
 }
 
@@ -2308,6 +2351,60 @@ priv fn get_block_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> u32 
         return 0u32
     }
     st.dims[idx].blocks.lookup(pack_block_pos(x, y, z)) ?? 0u32
+}
+
+/// Reads the simulated `WorldInfo` for `dim` from an already-locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_world_info_locked(st: SimState, dim: i32) -> Option<WorldInfo> {
+    let i: u64 = 0u64
+    while i < st.world_info.len() {
+        if st.world_info[i].dim == dim {
+            return .Some(world_info_sanitize(st.world_info[i].info))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Reads one simulated sign line from an already-locked `SimState`, copying up to `out.len()` bytes
+/// and returning `.Some(full_utf8_len)` (or `.None` when absent or `line >= SIGN_LINES`).
+@budget(max_heap_allocs: 0)
+pub fn sim_sign_text_locked(
+    st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    front: bool,
+    line: u32,
+    mut out: [u8],
+) -> Option<u32> {
+    if line >= SIGN_LINES {
+        return .None
+    }
+    let slot: u64 = (if front { 0u32 } else { SIGN_LINES } + line).to_u64()
+    let i: u64 = 0u64
+    while i < st.signs.len() {
+        if st.signs[i].dim == dim
+            && st.signs[i].x == x
+            && st.signs[i].y == y
+            && st.signs[i].z == z
+        {
+            if slot >= st.signs[i].lines.len() {
+                return .Some(0u32)
+            }
+            let avail: u64 = st.signs[i].lines[slot].len()
+            let n: u64 = if avail < out.len() { avail } else { out.len() }
+            let j: u64 = 0u64
+            while j < n {
+                out[j] = st.signs[i].lines[slot][j]
+                j += 1u64
+            }
+            return .Some(avail.to_u32())
+        }
+        i += 1u64
+    }
+    .None
 }
 
 /// Returns the largest byte offset `<= min(raw.len(), limit)` that does not split a UTF-8 sequence.

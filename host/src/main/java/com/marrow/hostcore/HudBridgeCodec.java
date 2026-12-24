@@ -24,6 +24,8 @@ public final class HudBridgeCodec {
     public static final int MHD1_OP_BOSS_BARS = 2;
     /** {@code MHD1} opcode: replace active sidebar snapshot ({@code 12 + sum(8 + text_len) B}). */
     public static final int MHD1_OP_SIDEBAR = 3;
+    /** {@code MHD1} opcode: replace connected remote server address ({@code 12 + addr_len B}). */
+    public static final int MHD1_OP_SERVER_ADDRESS = 4;
     /** Fixed header byte size of {@link #MHD1_OP_MESSAGE}. */
     public static final int MHD1_MSG_HEADER_BYTES = 40;
     /** Fixed header byte size of {@link #MHD1_OP_BOSS_BARS} and {@link #MHD1_OP_SIDEBAR}. */
@@ -57,6 +59,10 @@ public final class HudBridgeCodec {
     public static final int SIDEBAR_MAX_LINES = 16;
     /** Maximum plain UTF-8 bytes retained per sidebar line. */
     public static final int SIDEBAR_MAX_LINE_BYTES = 512;
+    /** Maximum UTF-8 bytes retained for the connected remote server address. */
+    public static final int SERVER_ADDRESS_MAX_BYTES = 512;
+    /** Maximum byte size of one {@link #MHD1_OP_SERVER_ADDRESS} record ({@code 12 + 512}). */
+    public static final int MHD1_SERVER_ADDRESS_MAX_BYTES = MHD1_LIST_HEADER_BYTES + SERVER_ADDRESS_MAX_BYTES;
 
     /** Maximum byte size of one {@link #MHD1_OP_MESSAGE} record ({@code 40 + 4096}). */
     public static final int MHD1_MSG_MAX_BYTES = MHD1_MSG_HEADER_BYTES + CLIENT_MESSAGE_MAX_BYTES;
@@ -243,6 +249,48 @@ public final class HudBridgeCodec {
         putLe32(dst, off + 4, MHD1_OP_SIDEBAR);
         putLe32(dst, off + 8, count);
         return pos - off;
+    }
+
+    /** Returns {@code true} when {@code s} contains any ISO control character ({@code U+0000..U+001F} or {@code U+007F..U+009F}). */
+    public static boolean hasIsoControl(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.isISOControl(s.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Encodes an {@link #MHD1_OP_SERVER_ADDRESS} record into {@code dst} at {@code off}.
+     * Passing {@code null}, {@code ""}, or a string containing any ISO control character encodes a
+     * 12-byte empty record that clears the mirrored server address. Longer addresses are clamped to
+     * {@link #SERVER_ADDRESS_MAX_BYTES} on a UTF-8 boundary. Returns bytes written, or {@code 0} if
+     * {@code dst} is too small.
+     */
+    public static int encodeServerAddress(byte[] dst, int off, String address) {
+        if (dst == null || off < 0 || dst.length - off < MHD1_LIST_HEADER_BYTES) {
+            return 0;
+        }
+        byte[] raw = null;
+        int len = 0;
+        if (address != null && !address.isEmpty() && !hasIsoControl(address)) {
+            raw = address.getBytes(StandardCharsets.UTF_8);
+            len = utf8TruncateLen(raw, SERVER_ADDRESS_MAX_BYTES);
+        }
+        if (dst.length - off < MHD1_LIST_HEADER_BYTES + len) {
+            return 0;
+        }
+        putLe32(dst, off, MHD1_MAGIC);
+        putLe32(dst, off + 4, MHD1_OP_SERVER_ADDRESS);
+        putLe32(dst, off + 8, len);
+        if (len > 0) {
+            System.arraycopy(raw, 0, dst, off + MHD1_LIST_HEADER_BYTES, len);
+        }
+        return MHD1_LIST_HEADER_BYTES + len;
     }
 
     /** Encodes an 8-byte {@link #MBC1_OP_CLEAR} record into {@code dst} at {@code off}. */

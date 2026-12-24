@@ -5897,6 +5897,51 @@ priv fn svc_dispatch_world_read(
         reply.push(1u8)
         for x in enc { reply.push(x) }
         svc_reply_bytes(out_ptr, out_cap, reply.view_of())
+    } else if op == marrow.OP_WR_WORLD_INFO {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let res: Option<marrow.WorldInfo> = provide { RuntimeWorldRead(bh) } { marrow.WorldRead.world_info(dim) }
+        let .Some(info) = res else {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        let reply: [u8; 37] = [0u8; 37]
+        reply[0u64] = 1u8
+        if !marrow.encode_world_info(mut reply[1u64..37u64], marrow.world_info_sanitize(info)) {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        svc_reply_bytes(out_ptr, out_cap, reply)
+    } else if op == marrow.OP_WR_SIGN_TEXT {
+        if in_bytes.len() != 28u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let front_u8: u8 = in_bytes[24u64]
+        if front_u8 > 1u8 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 9u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let line: u32 = wire.get_u32_le(in_bytes, 16u64)
+        let max_bytes: u64 = wire.get_u32_le(in_bytes, 20u64).to_u64()
+        if line >= marrow.SIGN_LINES {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        let fit: u64 = out_cap.to_u64() - 9u64
+        let hard: u64 = marrow.SIGN_LINE_MAX_BYTES.to_u64()
+        let w0: u64 = if max_bytes < fit { max_bytes } else { fit }
+        let want: u64 = if w0 < hard { w0 } else { hard }
+        let tmp: [u8; 512] = [0u8; 512]
+        let res: Option<u32> = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.sign_text(dim, x, y, z, front_u8 == 1u8, line, mut tmp[0u64..want])
+        }
+        let .Some(full_len) = res else {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        let copied: u64 = if full_len.to_u64() < want { full_len.to_u64() } else { want }
+        let hdr: [u8; 9] = [0u8; 9]
+        hdr[0u64] = 1u8
+        wire.put_u32_le(mut hdr, 1u64, full_len)
+        wire.put_u32_le(mut hdr, 5u64, copied.to_u32())
+        svc_reply_hdr_payload(out_ptr, out_cap, hdr, tmp[0u64..copied])
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -7184,6 +7229,7 @@ priv fn svc_dispatch_decoded(
             || op == marrow.OP_UI_RECIPES_REVISION
             || op == marrow.OP_UI_RECIPES
             || op == marrow.OP_UI_RECIPE_INGREDIENT
+            || op == marrow.OP_UI_SERVER_ADDRESS
         {
             if bh == 0u64 {
                 return abi_vtable.SVC_ERR_UNSUPPORTED
@@ -7203,6 +7249,7 @@ priv fn svc_dispatch_decoded(
             } else if op == marrow.OP_UI_CLIENT_MESSAGE_NEXT
                 || op == marrow.OP_UI_BOSS_BAR
                 || op == marrow.OP_UI_SIDEBAR_LINE
+                || op == marrow.OP_UI_SERVER_ADDRESS
             {
                 svc_dispatch_ui_hud(bh, op, in_bytes, out_ptr, out_cap)
             } else if op == marrow.OP_UI_RECIPES_REVISION
@@ -7586,6 +7633,32 @@ priv fn svc_dispatch_ui_hud(
         wire.put_i32_le(mut hdr, 5u64, b_sl[0u64].hud.sidebar[idx].score)
         wire.put_u32_le(mut hdr, 9u64, copied.to_u32())
         svc_reply_hdr_payload(out_ptr, out_cap, hdr, b_sl[0u64].hud.sidebar[idx].text.view_of()[0u64..copied])
+    } else if op == marrow.OP_UI_SERVER_ADDRESS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let max_bytes: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let hdr: [u8; 8] = [0u8; 8]
+        if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+            return svc_reply_bytes(out_ptr, out_cap, hdr)
+        }
+        let _s: u32 = rt_sync_hud_mirror_from_bridge(mut b_sl[0u64])
+        let avail: u64 = b_sl[0u64].hud.server_address.len()
+        let fit: u64 = out_cap.to_u64() - 8u64
+        let n0: u64 = if avail < max_bytes { avail } else { max_bytes }
+        let copied: u64 = if n0 < fit { n0 } else { fit }
+        wire.put_u32_le(mut hdr, 0u64, avail.to_u32())
+        wire.put_u32_le(mut hdr, 4u64, copied.to_u32())
+        if copied == 0u64 {
+            return svc_reply_bytes(out_ptr, out_cap, hdr)
+        }
+        svc_reply_hdr_payload(out_ptr, out_cap, hdr, b_sl[0u64].hud.server_address.view_of()[0u64..copied])
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

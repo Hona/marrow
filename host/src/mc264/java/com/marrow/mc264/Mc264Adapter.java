@@ -21,6 +21,7 @@ import com.marrow.hostcore.PortMirrorContainer;
 import com.marrow.hostcore.RenderFrameSync;
 import com.marrow.hostcore.VersionPolicy;
 import com.marrow.hostcore.WorldEventGate;
+import com.marrow.hostcore.WorldMetaCodec;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.Window;
@@ -186,6 +187,11 @@ import net.minecraft.world.level.lighting.LayerLightEventListener;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.entity.ChunkEntities;
 import net.minecraft.world.level.material.PushReaction;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
+import net.minecraft.world.level.block.entity.SignText;
+import net.minecraft.world.level.block.entity.SignTextSlot;
+import net.minecraft.world.level.storage.LevelData;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.storage.TagValueOutput;
 import net.minecraft.world.phys.AABB;
@@ -385,6 +391,25 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MAX_PORT_SYNCS_PER_DRAIN = 512;
     private long portMirrorGen;
     private final PortMirrorContainer.SyncTracker portSync = new PortMirrorContainer.SyncTracker();
+    private static final int MAX_SIGN_CHUNK_CLEARS_PER_DRAIN = 1024;
+    private static final int MAX_SIGN_REMOVALS_PER_DRAIN = 1024;
+    private static final int MAX_SIGN_SYNCS_PER_DRAIN = 512;
+    private final WorldMetaCodec.SignSyncTracker serverSignSync = new WorldMetaCodec.SignSyncTracker();
+    private final WorldMetaCodec.SignSyncTracker clientSignSync = new WorldMetaCodec.SignSyncTracker();
+    private final HashMap<Integer, Long> serverWorldInfoHashes = new HashMap<>();
+    private final HashSet<Integer> serverWorldInfoSeen = new HashSet<>();
+    private boolean serverWorldMetaWasActive;
+    private boolean clientWorldMetaWasActive;
+    private boolean lastClientWorldInfoSet;
+    private int lastClientWorldInfoDim;
+    private long lastClientWorldInfoHash;
+    private boolean lastClientTextFiltering;
+    private boolean warnedSignSyncOverflow;
+    private boolean warnedSignBudgetFull;
+    private byte[] serverWorldMetaBuf;
+    private byte[] clientWorldMetaBuf;
+    private final String[] serverSignLinesScratch = new String[WorldMetaCodec.SIGN_TOTAL_LINES];
+    private final String[] clientSignLinesScratch = new String[WorldMetaCodec.SIGN_TOTAL_LINES];
     private volatile boolean serverWorldLoaded;
     private volatile boolean serverStopping;
     private volatile boolean serverSavedDuringStop;
@@ -502,6 +527,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private boolean lastSidebarNonEmpty;
     private int lastSidebarSnapLen;
     private long lastSidebarSnapHash;
+    private boolean lastServerAddrNonEmpty;
+    private int lastServerAddrSnapLen;
+    private long lastServerAddrSnapHash;
     private byte[] hudSnapBuf;
 
     /** Vanilla {@code Entity.turn(double, double)} multiplies both inputs by {@code 0.15f}. */
@@ -2312,6 +2340,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.activeRemoteServerDir = dir;
         this.remoteSaveTickCounter = 0;
         runtime.onWorldLoad(dir);
+        this.lastClientWorldInfoSet = false;
+        this.lastClientWorldInfoHash = 0L;
+        this.clientSignSync.requestFullScanAfterWorldLoad();
     }
 
     private void leaveRemoteServer() {
@@ -2325,6 +2356,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.lastToolsClientLevel = null;
         this.clientItemDetails.resetLocal();
         this.menuItemDetails.resetLocal();
+        this.resetClientWorldMetaLocal();
         if (this.clientRecipes != null) {
             this.clientRecipes.resetLocal();
         }
@@ -3525,6 +3557,427 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             for (PortMirrorContainer.SyncTracker.BlockKey bk : deferred) {
                 portSync.requeueDirty(bk);
             }
+        }
+    }
+
+    private boolean shouldTrackServerSigns() {
+        return !runtime.isShutdown() && runtime.backend().isBound() && runtime.isWorldReadActive();
+    }
+
+    private boolean shouldTrackClientSigns() {
+        return !runtime.isShutdown() && runtime.backend().isBound()
+            && runtime.isWorldReadActive() && isClientChunkOwner();
+    }
+
+    private byte[] ensureServerWorldMetaBuf() {
+        if (serverWorldMetaBuf == null) {
+            serverWorldMetaBuf = new byte[WorldMetaCodec.MAX_RECORD_BYTES];
+        }
+        return serverWorldMetaBuf;
+    }
+
+    private byte[] ensureClientWorldMetaBuf() {
+        if (clientWorldMetaBuf == null) {
+            clientWorldMetaBuf = new byte[WorldMetaCodec.MAX_RECORD_BYTES];
+        }
+        return clientWorldMetaBuf;
+    }
+
+    private void markSignDirtyChecked(WorldMetaCodec.SignSyncTracker tracker, int dim, int x, int y, int z) {
+        if (!tracker.markDirty(dim, x, y, z) && !warnedSignSyncOverflow) {
+            warnedSignSyncOverflow = true;
+            runtime.diagnostics().warn(
+                "SIGN_MIRROR_QUEUE_FULL",
+                "SignSyncTracker dirty queue reached " + WorldMetaCodec.SignSyncTracker.MAX_DIRTY
+                    + "; a rescan will run after draining"
+            );
+        }
+    }
+
+    private void enqueueChunkSigns(WorldMetaCodec.SignSyncTracker tracker, int dim, LevelChunk chunk) {
+        if (chunk == null || chunk.isEmpty()) {
+            return;
+        }
+        Map<BlockPos, BlockEntity> bes = chunk.getBlockEntities();
+        if (bes == null || bes.isEmpty()) {
+            return;
+        }
+        for (BlockEntity be : bes.values()) {
+            if (be instanceof SignBlockEntity && !be.isRemoved()) {
+                BlockPos pos = be.getBlockPos();
+                if (pos != null) {
+                    markSignDirtyChecked(tracker, dim, pos.getX(), pos.getY(), pos.getZ());
+                }
+            }
+        }
+    }
+
+    private void scanLoadedServerSigns(MinecraftServer srv) {
+        for (WorldMetaCodec.SignSyncTracker.ChunkKey ck : serverSignSync.snapshotLoadedChunks()) {
+            ServerLevel lvl = levelForDim(ck.dim());
+            if (lvl == null) {
+                continue;
+            }
+            LevelChunk chunk = lvl.getChunkSource().getChunkNow(ck.cx(), ck.cz());
+            if (chunk != null && !chunk.isEmpty()) {
+                enqueueChunkSigns(serverSignSync, ck.dim(), chunk);
+            }
+        }
+        for (ServerLevel lvl : srv.getAllLevels()) {
+            if (lvl == null) {
+                continue;
+            }
+            int dim = dimensionId(lvl);
+            ServerChunkCache source = lvl.getChunkSource();
+            source.chunkMap.forEachReadyToSendChunk(chunk -> enqueueChunkSigns(serverSignSync, dim, chunk));
+            source.chunkMap.forEachBlockTickingChunk(chunk -> enqueueChunkSigns(serverSignSync, dim, chunk));
+        }
+    }
+
+    private void scanLoadedClientSigns(Level level, int activeDim) {
+        for (WorldMetaCodec.SignSyncTracker.ChunkKey ck : clientSignSync.snapshotLoadedChunks()) {
+            if (ck.dim() != activeDim) {
+                continue;
+            }
+            LevelChunk chunk = level.getChunkSource().getChunkNow(ck.cx(), ck.cz());
+            if (chunk != null && !chunk.isEmpty()) {
+                enqueueChunkSigns(clientSignSync, activeDim, chunk);
+            }
+        }
+    }
+
+    private static int encodeWorldInfoForLevel(byte[] buf, Level level, int dim) {
+        LevelData data = level.getLevelData();
+        long gameTime = data != null ? data.getGameTime() : 0L;
+        long dayTime = level.getDefaultClockTime();
+        float rain = level.getRainLevel(1.0f);
+        float thunder = level.getThunderLevel(1.0f);
+        Difficulty diff = data != null ? data.getDifficulty() : null;
+        int diffId = diff != null ? diff.getId() : WorldMetaCodec.DIFFICULTY_PEACEFUL;
+        boolean hardcore = data != null && data.isHardcore();
+        return WorldMetaCodec.encodeWorldInfoSet(
+            buf, 0, dim, gameTime, dayTime, rain, thunder, diffId, hardcore, level.getMinY(), level.getHeight()
+        );
+    }
+
+    private static void extractSignFaceLines(SignText text, boolean filtered, String[] out8, int base) {
+        List<Component> msgs = text != null ? text.getMessages(filtered) : null;
+        for (int i = 0; i < WorldMetaCodec.SIGN_LINES; i++) {
+            Component c = (msgs != null && i < msgs.size()) ? msgs.get(i) : null;
+            out8[base + i] = c != null ? c.getString(WorldMetaCodec.SIGN_LINE_MAX_BYTES) : "";
+        }
+    }
+
+    private static void extractSignLines(SignBlockEntity sign, boolean filtered, String[] out8) {
+        extractSignFaceLines(sign.getText(SignTextSlot.FRONT), filtered, out8, 0);
+        extractSignFaceLines(sign.getText(SignTextSlot.BACK), filtered, out8, WorldMetaCodec.SIGN_LINES);
+    }
+
+    private boolean pushSignRemoveIfPublished(
+        WorldMetaCodec.SignSyncTracker tracker,
+        byte[] buf,
+        WorldMetaCodec.SignSyncTracker.BlockKey bk
+    ) {
+        if (!tracker.isPublished(bk.dim(), bk.x(), bk.y(), bk.z())) {
+            return true;
+        }
+        int len = WorldMetaCodec.encodeSignRemove(buf, 0, bk.dim(), bk.x(), bk.y(), bk.z());
+        if (len <= 0 || !runtime.tryPublishWorldMetaSignRecord(buf, 0, len)) {
+            return false;
+        }
+        tracker.recordRemoved(bk);
+        return true;
+    }
+
+    private void drainDirtySigns(
+        WorldMetaCodec.SignSyncTracker tracker,
+        byte[] buf,
+        String[] linesScratch,
+        MinecraftServer srv,
+        Level clientLevel,
+        int clientDim,
+        boolean filtered
+    ) {
+        if (!tracker.hasPending()) {
+            return;
+        }
+        int clearedChunks = 0;
+        while (clearedChunks < MAX_SIGN_CHUNK_CLEARS_PER_DRAIN) {
+            WorldMetaCodec.SignSyncTracker.ChunkKey ck = tracker.pollChunkClear();
+            if (ck == null) {
+                break;
+            }
+            int len = WorldMetaCodec.encodeSignClearChunk(buf, 0, ck.dim(), ck.cx(), ck.cz());
+            if (len <= 0 || !runtime.tryPublishWorldMetaSignRecord(buf, 0, len)) {
+                tracker.requeueChunkClear(ck);
+                return;
+            }
+            clearedChunks++;
+        }
+        if (tracker.pendingChunkClearCount() > 0) {
+            // Keep chunk clears strictly ahead of subsequent SIGN_SET records for reloaded chunks.
+            return;
+        }
+        int removed = 0;
+        while (removed < MAX_SIGN_REMOVALS_PER_DRAIN) {
+            WorldMetaCodec.SignSyncTracker.BlockKey bk = tracker.pollRemoval();
+            if (bk == null) {
+                break;
+            }
+            if (!pushSignRemoveIfPublished(tracker, buf, bk)) {
+                tracker.requeueRemoval(bk);
+                return;
+            }
+            removed++;
+        }
+        ArrayList<WorldMetaCodec.SignSyncTracker.BlockKey> deferred = null;
+        int synced = 0;
+        while (synced < MAX_SIGN_SYNCS_PER_DRAIN) {
+            WorldMetaCodec.SignSyncTracker.BlockKey bk = tracker.pollDirty();
+            if (bk == null) {
+                break;
+            }
+            Level lvl = srv != null ? levelForDim(bk.dim()) : (bk.dim() == clientDim ? clientLevel : null);
+            if (lvl == null) {
+                if (!pushSignRemoveIfPublished(tracker, buf, bk)) {
+                    tracker.requeueDirty(bk);
+                    break;
+                }
+                synced++;
+                continue;
+            }
+            int cx = bk.x() >> 4;
+            int cz = bk.z() >> 4;
+            LevelChunk chunk = lvl.getChunkSource().getChunkNow(cx, cz);
+            if (chunk == null || chunk.isEmpty()) {
+                if (lvl instanceof ServerLevel sl
+                    && tracker.isChunkLoaded(bk.dim(), cx, cz)
+                    && sl.getChunkSource().chunkMap.getUpdatingChunkIfPresent(ChunkPos.pack(cx, cz)) != null) {
+                    if (deferred == null) {
+                        deferred = new ArrayList<>();
+                    }
+                    deferred.add(bk);
+                    synced++;
+                    continue;
+                }
+                if (!pushSignRemoveIfPublished(tracker, buf, bk)) {
+                    tracker.requeueDirty(bk);
+                    break;
+                }
+                synced++;
+                continue;
+            }
+            BlockEntity be = chunk.getBlockEntity(
+                new BlockPos(bk.x(), bk.y(), bk.z()), LevelChunk.EntityCreationType.CHECK
+            );
+            if (!(be instanceof SignBlockEntity sign) || sign.isRemoved()) {
+                if (!pushSignRemoveIfPublished(tracker, buf, bk)) {
+                    tracker.requeueDirty(bk);
+                    break;
+                }
+                synced++;
+                continue;
+            }
+            extractSignLines(sign, filtered, linesScratch);
+            int len = WorldMetaCodec.encodeSignSet(buf, 0, bk.dim(), bk.x(), bk.y(), bk.z(), linesScratch);
+            Arrays.fill(linesScratch, null);
+            if (len <= 0) {
+                synced++;
+                continue;
+            }
+            int textBytes = len - WorldMetaCodec.SIGN_SET_HEADER_BYTES;
+            long hash = Xxh64.hash(buf, 24, len - 24, 0L);
+            if (tracker.matchesPublished(bk, textBytes, hash)) {
+                synced++;
+                continue;
+            }
+            if (!tracker.canFit(bk, textBytes)) {
+                if (!warnedSignBudgetFull) {
+                    warnedSignBudgetFull = true;
+                    runtime.diagnostics().warn(
+                        "SIGN_MIRROR_BUDGET_FULL",
+                        "Sign mirror reached cap (" + WorldMetaCodec.SIGN_MIRROR_MAX_SIGNS + " signs / "
+                            + WorldMetaCodec.SIGN_MIRROR_MAX_BYTES + " B); skipping excess sign text"
+                    );
+                }
+                if (!pushSignRemoveIfPublished(tracker, buf, bk)) {
+                    tracker.requeueDirty(bk);
+                    break;
+                }
+                synced++;
+                continue;
+            }
+            if (!runtime.tryPublishWorldMetaSignRecord(buf, 0, len)) {
+                tracker.requeueDirty(bk);
+                break;
+            }
+            tracker.recordPublished(bk, textBytes, hash);
+            synced++;
+        }
+        if (deferred != null) {
+            for (WorldMetaCodec.SignSyncTracker.BlockKey bk : deferred) {
+                tracker.requeueDirty(bk);
+            }
+        }
+    }
+
+    private void syncServerWorldInfo(MinecraftServer srv) {
+        if (srv == null || !runtime.isInitialized() || runtime.isShutdown() || !runtime.isWorldReadActive()) {
+            return;
+        }
+        byte[] buf = ensureServerWorldMetaBuf();
+        serverWorldInfoSeen.clear();
+        int count = 0;
+        for (ServerLevel lvl : srv.getAllLevels()) {
+            if (lvl == null || count >= WorldMetaCodec.WORLD_INFO_MAX_DIMS) {
+                continue;
+            }
+            int dim = dimensionId(lvl);
+            Integer dimKey = Integer.valueOf(dim);
+            serverWorldInfoSeen.add(dimKey);
+            count++;
+            int len = encodeWorldInfoForLevel(buf, lvl, dim);
+            if (len <= 0) {
+                continue;
+            }
+            long hash = Xxh64.hash(buf, 0, len, 0L);
+            Long prev = serverWorldInfoHashes.get(dimKey);
+            if (prev == null || prev.longValue() != hash) {
+                if (runtime.publishWorldMetaRecord(buf, 0, len)) {
+                    serverWorldInfoHashes.put(dimKey, Long.valueOf(hash));
+                    serverWorldMetaWasActive = true;
+                }
+            }
+        }
+        if (!serverWorldInfoHashes.isEmpty()) {
+            java.util.Iterator<Integer> it = serverWorldInfoHashes.keySet().iterator();
+            while (it.hasNext()) {
+                Integer dimKey = it.next();
+                if (!serverWorldInfoSeen.contains(dimKey)) {
+                    int len = WorldMetaCodec.encodeWorldInfoRemove(buf, 0, dimKey.intValue());
+                    if (len > 0 && runtime.publishWorldMetaRecord(buf, 0, len)) {
+                        it.remove();
+                    }
+                }
+            }
+        }
+        serverWorldInfoSeen.clear();
+    }
+
+    private void syncServerWorldMeta(MinecraftServer srv) {
+        if (srv == null || !runtime.isInitialized() || runtime.isShutdown() || !serverWorldLoaded) {
+            return;
+        }
+        boolean activeNow = runtime.isWorldReadActive();
+        WorldMetaCodec.SignSyncTracker.ActiveTransition tr = serverSignSync.updateActive(activeNow);
+        if (!activeNow) {
+            if (tr == WorldMetaCodec.SignSyncTracker.ActiveTransition.DEACTIVATED
+                || serverWorldMetaWasActive
+                || !serverWorldInfoHashes.isEmpty()) {
+                serverWorldInfoHashes.clear();
+                serverWorldInfoSeen.clear();
+                serverWorldMetaWasActive = false;
+                warnedSignSyncOverflow = false;
+                warnedSignBudgetFull = false;
+                runtime.clearWorldMetaMirror();
+            }
+            return;
+        }
+        serverWorldMetaWasActive = true;
+        syncServerWorldInfo(srv);
+        if (tr == WorldMetaCodec.SignSyncTracker.ActiveTransition.SCAN) {
+            scanLoadedServerSigns(srv);
+        }
+        if (serverSignSync.hasPending()) {
+            drainDirtySigns(
+                serverSignSync, ensureServerWorldMetaBuf(), serverSignLinesScratch, srv, null, 0, false
+            );
+        }
+    }
+
+    private void drainDirtyServerSigns(MinecraftServer srv) {
+        if (srv == null || !runtime.isInitialized() || runtime.isShutdown()
+            || !serverWorldLoaded || !runtime.isWorldReadActive()) {
+            return;
+        }
+        drainDirtySigns(serverSignSync, ensureServerWorldMetaBuf(), serverSignLinesScratch, srv, null, 0, false);
+    }
+
+    private void resetServerWorldMetaLocal() {
+        serverSignSync.reset();
+        serverWorldInfoHashes.clear();
+        serverWorldInfoSeen.clear();
+        serverWorldMetaWasActive = false;
+        warnedSignSyncOverflow = false;
+        warnedSignBudgetFull = false;
+    }
+
+    private void clearServerWorldMetaOnStop() {
+        resetServerWorldMetaLocal();
+        runtime.clearWorldMetaMirror();
+    }
+
+    private void resetClientWorldMetaLocal() {
+        clientSignSync.reset();
+        clientWorldMetaWasActive = false;
+        lastClientWorldInfoSet = false;
+        lastClientWorldInfoDim = 0;
+        lastClientWorldInfoHash = 0L;
+        lastClientTextFiltering = false;
+        warnedSignSyncOverflow = false;
+        warnedSignBudgetFull = false;
+    }
+
+    private void syncClientWorldMeta(Minecraft mc, Level level) {
+        if (mc == null || level == null || !runtime.isInitialized() || runtime.isShutdown()) {
+            return;
+        }
+        boolean activeNow = runtime.isWorldReadActive();
+        WorldMetaCodec.SignSyncTracker.ActiveTransition tr = clientSignSync.updateActive(activeNow);
+        if (!activeNow) {
+            if (tr == WorldMetaCodec.SignSyncTracker.ActiveTransition.DEACTIVATED
+                || clientWorldMetaWasActive
+                || lastClientWorldInfoSet) {
+                clientWorldMetaWasActive = false;
+                lastClientWorldInfoSet = false;
+                lastClientWorldInfoHash = 0L;
+                warnedSignSyncOverflow = false;
+                warnedSignBudgetFull = false;
+                runtime.clearWorldMetaMirror();
+            }
+            return;
+        }
+        clientWorldMetaWasActive = true;
+        byte[] buf = ensureClientWorldMetaBuf();
+        int dim = dimensionId(level);
+        if (lastClientWorldInfoSet && lastClientWorldInfoDim != dim) {
+            int rmLen = WorldMetaCodec.encodeWorldInfoRemove(buf, 0, lastClientWorldInfoDim);
+            if (rmLen > 0 && runtime.publishWorldMetaRecord(buf, 0, rmLen)) {
+                lastClientWorldInfoSet = false;
+                lastClientWorldInfoHash = 0L;
+            }
+        }
+        int len = encodeWorldInfoForLevel(buf, level, dim);
+        if (len > 0) {
+            long hash = Xxh64.hash(buf, 0, len, 0L);
+            if (!lastClientWorldInfoSet || lastClientWorldInfoDim != dim || hash != lastClientWorldInfoHash) {
+                if (runtime.publishWorldMetaRecord(buf, 0, len)) {
+                    lastClientWorldInfoSet = true;
+                    lastClientWorldInfoDim = dim;
+                    lastClientWorldInfoHash = hash;
+                }
+            }
+        }
+        boolean filtered = mc.isTextFilteringEnabled();
+        if (filtered != lastClientTextFiltering) {
+            lastClientTextFiltering = filtered;
+            clientSignSync.markAllPublishedDirty();
+        }
+        if (tr == WorldMetaCodec.SignSyncTracker.ActiveTransition.SCAN) {
+            scanLoadedClientSigns(level, dim);
+        }
+        if (clientSignSync.hasPending()) {
+            drainDirtySigns(clientSignSync, buf, clientSignLinesScratch, null, level, dim, filtered);
         }
     }
 
@@ -4925,6 +5378,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, mc.player != null ? liveEntityId(mc.player.getId()) : 0L);
+            frame.putLong(HostAbi.HF_WORLD_TIME_TICKS, mc.level != null ? asLevel(mc.level).getDefaultClockTime() : 0L);
             int flags = frame.getInt(HostAbi.HF_HOST_FLAGS);
             if ((flags & HostAbi.HOST_FLAG_SPLASH_DONE) == 0 && mc.isGameLoadFinished()) {
                 frame.putInt(HostAbi.HF_HOST_FLAGS, flags | HostAbi.HOST_FLAG_SPLASH_DONE);
@@ -4973,6 +5427,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.streamOwnPlayer(mc);
         }
         ad.syncLogicalInput(mc);
+        if (ad.runtime.isInitialized()) {
+            if (remoteOnly && mc.level != null) {
+                ad.syncClientWorldMeta(mc, asLevel(mc.level));
+            } else if (ad.clientWorldMetaWasActive || ad.lastClientWorldInfoSet
+                || ad.clientSignSync.hasPublished() || ad.clientSignSync.hasPending()
+                || ad.clientSignSync.loadedChunkCount() > 0) {
+                boolean hadPublished = ad.clientWorldMetaWasActive || ad.lastClientWorldInfoSet
+                    || ad.clientSignSync.hasPublished();
+                ad.resetClientWorldMetaLocal();
+                if (hadPublished && ad.server == null && !mc.isLocalServer() && !mc.hasSingleplayerServer()) {
+                    ad.runtime.clearWorldMetaMirror();
+                }
+            }
+        }
         if (ad.isClientChunkOwner()) {
             if (mc.level != null) {
                 ad.drainClientChunkIngest(asLevel(mc.level));
@@ -5526,6 +5994,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lastSidebarNonEmpty = false;
         lastSidebarSnapLen = 0;
         lastSidebarSnapHash = 0L;
+        lastServerAddrNonEmpty = false;
+        lastServerAddrSnapLen = 0;
+        lastServerAddrSnapHash = 0L;
     }
 
     private byte[] ensureHudSnapBuf() {
@@ -5641,10 +6112,42 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    private void syncServerAddressMirror(Minecraft mc) {
+        String raw = null;
+        if (mc != null && !mc.isLocalServer() && !mc.hasSingleplayerServer() && this.server == null) {
+            ServerData sd = mc.getCurrentServer();
+            if (sd != null) {
+                raw = sd.ip;
+            }
+        }
+        byte[] buf = ensureHudSnapBuf();
+        int len = com.marrow.hostcore.HudBridgeCodec.encodeServerAddress(buf, 0, raw);
+        if (len <= 0) {
+            return;
+        }
+        boolean nonEmpty = len > com.marrow.hostcore.HudBridgeCodec.MHD1_LIST_HEADER_BYTES;
+        if (!nonEmpty) {
+            if (lastServerAddrNonEmpty && runtime.publishHudMirrorRecord(buf, 0, len)) {
+                lastServerAddrNonEmpty = false;
+                lastServerAddrSnapLen = 0;
+                lastServerAddrSnapHash = 0L;
+            }
+            return;
+        }
+        long hash = Xxh64.hash(buf, 0, len, 0L);
+        if (!lastServerAddrNonEmpty || len != lastServerAddrSnapLen || hash != lastServerAddrSnapHash) {
+            if (runtime.publishHudMirrorRecord(buf, 0, len)) {
+                lastServerAddrNonEmpty = true;
+                lastServerAddrSnapLen = len;
+                lastServerAddrSnapHash = hash;
+            }
+        }
+    }
+
     private void syncHudMirror(Minecraft mc) {
         pendingChatSender = null;
         if (!runtime.isHudMirrorActive()) {
-            if (lastBossBarsNonEmpty || lastSidebarNonEmpty || !trackedBossBars.isEmpty()) {
+            if (lastBossBarsNonEmpty || lastSidebarNonEmpty || lastServerAddrNonEmpty || !trackedBossBars.isEmpty()) {
                 resetHudMirrorLocal();
                 runtime.clearHudMirror();
             }
@@ -5652,6 +6155,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         syncBossBarsMirror();
         syncSidebarMirror(mc);
+        syncServerAddressMirror(mc);
     }
 
     private void syncMenuMirror(Minecraft mc) {
@@ -5830,6 +6334,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 0L);
+            frame.putLong(HostAbi.HF_WORLD_TIME_TICKS, 0L);
         }
         ad.marrowScreenOpen = false;
         ad.pendingScreenPresses.set(0);
@@ -5842,6 +6347,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.localCrosshair = CrosshairSnapshot.NONE;
         ad.clientSenses.clear();
         ad.resetHudMirrorLocal();
+        ad.runtime.clearHudMirror();
+        ad.resetClientWorldMetaLocal();
+        if (ad.server == null) {
+            ad.runtime.clearWorldMetaMirror();
+        }
         if (ad.clientRecipes != null) {
             ad.clientRecipes.clear(ad.runtime);
         }
@@ -5883,6 +6393,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.lastClientLevel = null;
         ad.clientSenses.clear();
         ad.resetHudMirrorLocal();
+        ad.resetClientWorldMetaLocal();
         if (ad.clientRecipes != null) {
             ad.clientRecipes.resetLocal();
         }
@@ -6407,6 +6918,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverStopped = false;
         ad.warnedPortSyncOverflow = false;
         ad.portSync.reset();
+        ad.resetServerWorldMetaLocal();
         ad.resetChunkGenState();
         ad.serverLevelLoading = true;
         ad.chunkIngestQueue.reset();
@@ -6445,6 +6957,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.publishStaticRegistryIdsIfNeeded();
             ad.publishDynamicRegistryIdsIfNeeded(srv.registryAccess(), true);
             ad.publishWorldSeedIfNeeded(srv.overworld());
+            ad.syncServerWorldInfo(srv);
         }
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
         boolean worldLoaded = false;
@@ -6458,7 +6971,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         ad.portSync.requestFullScanAfterWorldLoad();
+        ad.serverWorldInfoHashes.clear();
+        ad.serverSignSync.requestFullScanAfterWorldLoad();
         ad.serverWorldLoaded = true;
+        if (ad.runtime.isInitialized()) {
+            ad.syncServerWorldInfo(srv);
+        }
         if (ad.runtime.isInitialized()) {
             ad.publishBlockFactsIfNeeded();
             ad.publishStaticRegistryIdsIfNeeded();
@@ -6904,8 +7422,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (wantPortTrack) {
             if (loaded) {
                 ad.portSync.onChunkLoaded(dim, pos.x(), pos.z());
+                ad.serverSignSync.onChunkLoaded(dim, pos.x(), pos.z());
+                if (ad.shouldTrackServerSigns()) {
+                    ad.enqueueChunkSigns(ad.serverSignSync, dim, chunk);
+                }
             } else {
                 ad.portSync.onChunkUnloaded(dim, pos.x(), pos.z());
+                ad.serverSignSync.onChunkUnloaded(dim, pos.x(), pos.z());
             }
         }
         if (wantPorts) {
@@ -6988,6 +7511,23 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
             }
         }
+        if (!clientSide && ad.serverSignSync.hasPublished() && ad.serverSignSync.isPublished(dim, bx, by, bz)) {
+            if (!readState) {
+                st = chunk.getBlockState(pos);
+                readState = true;
+            }
+            if (st == null || !st.hasBlockEntity()) {
+                ad.serverSignSync.markRemoved(dim, bx, by, bz);
+            }
+        } else if (clientSide && ad.clientSignSync.hasPublished() && ad.clientSignSync.isPublished(dim, bx, by, bz)) {
+            if (!readState) {
+                st = chunk.getBlockState(pos);
+                readState = true;
+            }
+            if (st == null || !st.hasBlockEntity()) {
+                ad.clientSignSync.markRemoved(dim, bx, by, bz);
+            }
+        }
         if (!wantIngest) {
             return;
         }
@@ -7009,12 +7549,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || chunk == null || be == null || chunk.isEmpty()) {
             return;
         }
-        boolean track = ad.shouldTrackContainerPorts();
-        if (!track && !ad.portSync.hasPublished()) {
+        boolean trackPorts = ad.shouldTrackContainerPorts();
+        boolean wantPorts = trackPorts || ad.portSync.hasPublished();
+        boolean wantSigns = ad.runtime.isWorldReadActive()
+            || ad.serverSignSync.hasPublished()
+            || ad.clientSignSync.hasPublished();
+        if (!wantPorts && !wantSigns) {
             return;
         }
         Level level = chunk.getLevel();
-        if (level == null || level.isClientSide()) {
+        if (level == null) {
             return;
         }
         BlockPos pos = be.getBlockPos();
@@ -7022,12 +7566,39 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         int dim = dimensionId(level);
+        int bx = pos.getX();
+        int by = pos.getY();
+        int bz = pos.getZ();
+        if (level.isClientSide()) {
+            if (wantSigns && ad.isClientChunkOwner()) {
+                if (be instanceof SignBlockEntity) {
+                    if (ad.shouldTrackClientSigns()) {
+                        ad.markSignDirtyChecked(ad.clientSignSync, dim, bx, by, bz);
+                    }
+                } else if (ad.clientSignSync.hasPublished() && ad.clientSignSync.isPublished(dim, bx, by, bz)) {
+                    ad.clientSignSync.markRemoved(dim, bx, by, bz);
+                }
+            }
+            return;
+        }
+        if (wantSigns) {
+            if (be instanceof SignBlockEntity) {
+                if (ad.shouldTrackServerSigns()) {
+                    ad.markSignDirtyChecked(ad.serverSignSync, dim, bx, by, bz);
+                }
+            } else if (ad.serverSignSync.hasPublished() && ad.serverSignSync.isPublished(dim, bx, by, bz)) {
+                ad.serverSignSync.markRemoved(dim, bx, by, bz);
+            }
+        }
+        if (!wantPorts) {
+            return;
+        }
         if (be instanceof Container) {
-            if (track) {
+            if (trackPorts) {
                 ad.markContainerPortDirty(dim, pos, be.getBlockState());
             }
         } else {
-            long pos64 = WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ());
+            long pos64 = WorldEventGate.packBlockPos(bx, by, bz);
             if (ad.portSync.isPublished(dim, pos64)) {
                 ad.portSync.markRemoved(dim, pos64);
             }
@@ -7040,17 +7611,32 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || chunk == null || pos == null || chunk.isEmpty()) {
             return;
         }
-        if (!ad.portSync.hasPublished() && !ad.portSync.hasPending()) {
+        boolean wantPorts = ad.portSync.hasPublished() || ad.portSync.hasPending();
+        boolean wantServerSigns = ad.serverSignSync.hasPublished() || ad.serverSignSync.hasPending();
+        boolean wantClientSigns = ad.clientSignSync.hasPublished() || ad.clientSignSync.hasPending();
+        if (!wantPorts && !wantServerSigns && !wantClientSigns) {
             return;
         }
         Level level = chunk.getLevel();
-        if (level == null || level.isClientSide()) {
+        if (level == null) {
             return;
         }
         int dim = dimensionId(level);
         int bx = pos.getX();
         int by = pos.getY();
         int bz = pos.getZ();
+        if (level.isClientSide()) {
+            if (wantClientSigns && ad.isClientChunkOwner()) {
+                ad.clientSignSync.markRemoved(dim, bx, by, bz);
+            }
+            return;
+        }
+        if (wantServerSigns) {
+            ad.serverSignSync.markRemoved(dim, bx, by, bz);
+        }
+        if (!wantPorts) {
+            return;
+        }
         long pos64 = WorldEventGate.packBlockPos(bx, by, bz);
         boolean wasPublished = ad.portSync.isPublished(dim, pos64);
         ad.portSync.markRemoved(dim, pos64);
@@ -7067,24 +7653,113 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    /** Hook target at the tail of {@code LevelChunk.clearAllBlockEntities}. */
+    public static void onLevelChunkClearBlockEntities(LevelChunk chunk) {
+        Mc264Adapter ad = active;
+        if (ad == null || chunk == null || chunk.isEmpty()) {
+            return;
+        }
+        boolean wantServer = ad.serverSignSync.hasPublished() || ad.serverSignSync.hasPending();
+        boolean wantClient = ad.clientSignSync.hasPublished() || ad.clientSignSync.hasPending();
+        if (!wantServer && !wantClient) {
+            return;
+        }
+        Level level = chunk.getLevel();
+        if (level == null) {
+            return;
+        }
+        ChunkPos cp = chunk.getPos();
+        int dim = dimensionId(level);
+        if (level.isClientSide()) {
+            if (wantClient && ad.isClientChunkOwner()) {
+                ad.clientSignSync.onChunkBlockEntitiesCleared(dim, cp.x(), cp.z());
+            }
+        } else if (wantServer) {
+            ad.serverSignSync.onChunkBlockEntitiesCleared(dim, cp.x(), cp.z());
+        }
+    }
+
+    /** Hook target at the tail of {@code BlockEntity.loadWithComponents(ValueInput)}. */
+    public static void onBlockEntityLoaded(BlockEntity be) {
+        if (!(be instanceof SignBlockEntity) || be.isRemoved()) {
+            return;
+        }
+        Mc264Adapter ad = active;
+        if (ad == null || !ad.runtime.isWorldReadActive()) {
+            return;
+        }
+        Level level = be.getLevel();
+        BlockPos pos = be.getBlockPos();
+        if (level == null || pos == null) {
+            return;
+        }
+        int dim = dimensionId(level);
+        if (level.isClientSide()) {
+            if (ad.shouldTrackClientSigns()) {
+                ad.markSignDirtyChecked(ad.clientSignSync, dim, pos.getX(), pos.getY(), pos.getZ());
+            }
+        } else if (ad.shouldTrackServerSigns()) {
+            ad.markSignDirtyChecked(ad.serverSignSync, dim, pos.getX(), pos.getY(), pos.getZ());
+        }
+    }
+
     /** Hook target at the tail of {@code BlockEntity.setChanged(Level, BlockPos, BlockState)}. */
     public static void onBlockEntityChanged(Level level, BlockPos pos, BlockState state) {
         Mc264Adapter ad = active;
-        if (ad == null || pos == null || !ad.shouldTrackContainerPorts() || !(level instanceof ServerLevel sl)) {
+        if (ad == null || level == null || pos == null) {
+            return;
+        }
+        boolean trackPorts = ad.shouldTrackContainerPorts();
+        boolean trackSigns = ad.runtime.isWorldReadActive();
+        if (!trackPorts && !trackSigns) {
+            return;
+        }
+        int bx = pos.getX();
+        int by = pos.getY();
+        int bz = pos.getZ();
+        if (level.isClientSide()) {
+            if (!trackSigns || !ad.shouldTrackClientSigns()) {
+                return;
+            }
+            int dim = dimensionId(level);
+            LevelChunk chunk = level.getChunkSource().getChunkNow(bx >> 4, bz >> 4);
+            if (chunk == null || chunk.isEmpty()) {
+                if (ad.clientSignSync.isPublished(dim, bx, by, bz)) {
+                    ad.markSignDirtyChecked(ad.clientSignSync, dim, bx, by, bz);
+                }
+                return;
+            }
+            BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+            if (be instanceof SignBlockEntity || ad.clientSignSync.isPublished(dim, bx, by, bz)) {
+                ad.markSignDirtyChecked(ad.clientSignSync, dim, bx, by, bz);
+            }
+            return;
+        }
+        if (!(level instanceof ServerLevel sl)) {
+            return;
+        }
+        boolean wantServerSigns = trackSigns && ad.shouldTrackServerSigns();
+        if (!trackPorts && !wantServerSigns) {
             return;
         }
         int dim = dimensionId(sl);
-        long pos64 = WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ());
-        LevelChunk chunk = sl.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        long pos64 = WorldEventGate.packBlockPos(bx, by, bz);
+        LevelChunk chunk = sl.getChunkSource().getChunkNow(bx >> 4, bz >> 4);
         if (chunk == null || chunk.isEmpty()) {
-            if (ad.portSync.isPublished(dim, pos64)) {
+            if (trackPorts && ad.portSync.isPublished(dim, pos64)) {
                 ad.markContainerPortDirty(dim, pos, state);
+            }
+            if (wantServerSigns && ad.serverSignSync.isPublished(dim, bx, by, bz)) {
+                ad.markSignDirtyChecked(ad.serverSignSync, dim, bx, by, bz);
             }
             return;
         }
         BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
-        if (be instanceof Container || ad.portSync.isPublished(dim, pos64)) {
+        if (trackPorts && (be instanceof Container || ad.portSync.isPublished(dim, pos64))) {
             ad.markContainerPortDirty(dim, pos, state != null ? state : (be != null ? be.getBlockState() : null));
+        }
+        if (wantServerSigns && (be instanceof SignBlockEntity || ad.serverSignSync.isPublished(dim, bx, by, bz))) {
+            ad.markSignDirtyChecked(ad.serverSignSync, dim, bx, by, bz);
         }
     }
 
@@ -7162,10 +7837,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ad.clientItemDetails.resetLocal();
             ad.menuItemDetails.onClosedOrInactive(ad.runtime);
+            boolean hadClientMeta = ad.clientWorldMetaWasActive || ad.lastClientWorldInfoSet
+                || ad.clientSignSync.hasPublished() || ad.clientSignSync.hasPending();
+            ad.resetClientWorldMetaLocal();
             if (ad.isClientChunkOwner()
                 && (prev != null
+                    || hadClientMeta
                     || ad.chunkIngestQueue.emittedColumnCount() > 0
                     || ad.chunkIngestQueue.pendingUnloadCount() > 0)) {
+                ad.resetHudMirrorLocal();
                 ad.runtime.onDisconnect();
                 ad.chunkIngestQueue.unloadAllTracked();
                 ad.drainChunkUnloadsOnly();
@@ -7179,8 +7859,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     ad.publishDynamicRegistryIdsIfNeeded(dynLvl.registryAccess(), false);
                 }
             }
+            ad.resetClientWorldMetaLocal();
             if (ad.isClientChunkOwner()) {
                 ad.runtime.clearBlockChangeMirror();
+                ad.runtime.clearWorldMetaMirror();
                 ad.chunkIngestQueue.unloadAllTracked();
                 ad.drainChunkUnloadsOnly();
             }
@@ -7196,12 +7878,26 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (bs != null) {
             bs.onChunkDirty(pos.x(), pos.z());
         }
-        if (!ad.shouldEnqueueChunkIngest() || !ad.isClientChunkOwner()) {
+        if (!ad.isClientChunkOwner()) {
+            return;
+        }
+        Level commonLevel = asLevel(level);
+        int dim = dimensionId(commonLevel);
+        if (!ad.runtime.isShutdown() && ad.runtime.backend().isBound()) {
+            ad.clientSignSync.onChunkLoaded(dim, pos.x(), pos.z());
+            if (ad.runtime.isWorldReadActive()) {
+                LevelChunk loadedChunk = commonLevel.getChunkSource().getChunkNow(pos.x(), pos.z());
+                if (loadedChunk != null && !loadedChunk.isEmpty()) {
+                    ad.enqueueChunkSigns(ad.clientSignSync, dim, loadedChunk);
+                }
+            }
+        }
+        if (!ad.shouldEnqueueChunkIngest()) {
             return;
         }
         ad.chunkIngestTouched = true;
         if (!ad.chunkIngestQueue.enqueueColumnLoad(
-            dimensionId(asLevel(level)), pos.x(), pos.z(), level.getMinSectionY(), level.getMaxSectionY()
+            dim, pos.x(), pos.z(), level.getMinSectionY(), level.getMaxSectionY()
         )) {
             ad.warnIfChunkQueueOverflowed();
         }
@@ -7217,11 +7913,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ChunkPos cp = chunk.getPos();
             bs.onChunkDirty(cp.x(), cp.z());
         }
-        if ((!ad.chunkIngestTouched && !ad.runtime.isTerrainIngestActive()) || !ad.isClientChunkOwner()) {
+        if (!ad.isClientChunkOwner()) {
             return;
         }
         ChunkPos pos = chunk.getPos();
-        ad.chunkIngestQueue.enqueueColumnUnload(dimensionId(asLevel(level)), pos.x(), pos.z());
+        int dim = dimensionId(asLevel(level));
+        if (!ad.runtime.isShutdown() && ad.runtime.backend().isBound()) {
+            ad.clientSignSync.onChunkUnloaded(dim, pos.x(), pos.z());
+        }
+        if (!ad.chunkIngestTouched && !ad.runtime.isTerrainIngestActive()) {
+            return;
+        }
+        ad.chunkIngestQueue.enqueueColumnUnload(dim, pos.x(), pos.z());
         ad.warnIfChunkQueueOverflowed();
     }
 
@@ -8081,6 +8784,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (srv != null && !ad.pendingHandshakes.isEmpty()) {
             ad.sweepExpiredHandshakes(srv);
         }
+        if (ad.runtime.isDedicatedServer()) {
+            OffHeapRegion frame = ad.runtime.hostFrame();
+            if (frame != null && frame.address() != 0L) {
+                ServerLevel ow = srv != null ? srv.overworld() : null;
+                frame.putLong(HostAbi.HF_WORLD_TIME_TICKS, ow != null ? ow.getDefaultClockTime() : 0L);
+            }
+        }
         if (ad.runtime.isInitialized()) {
             ad.runtime.publishHostServiceCapsMask(
                 HostCoreRuntime.computeHostServiceCapsMask(ad.runtime.isDedicatedServer(), true)
@@ -8106,6 +8816,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ad.publishVanillaCatalogAndRecipesIfNeeded(srv);
             ad.drainDirtyContainerPorts(srv);
+            ad.syncServerWorldMeta(srv);
             ad.syncWatchedRedstone();
             long actCaps = ad.runtime.activeCapsMask();
             boolean hasWorldRead = (actCaps & HostAbi.CAP_WORLD_READ) != 0L;
@@ -8135,6 +8846,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             if (ad.portSync.hasPending()) {
                 ad.drainDirtyContainerPorts(srv);
+            }
+            if (ad.serverSignSync.hasPending()) {
+                ad.drainDirtyServerSigns(srv);
             }
             if (ad.runtime.redstoneActionRingAddress() != 0L) {
                 ad.drainRedstoneActions();
@@ -8235,6 +8949,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.serverStopping = false;
             ad.serverSavedDuringStop = false;
             ad.clearContainerPortsOnStop();
+            ad.clearServerWorldMetaOnStop();
             ad.chunkIngestQueue.unloadAllTracked();
             ad.pendingHandshakes.clear();
             ad.transientToMcId.clear();
@@ -8270,6 +8985,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (srv != null && srv.isSameThread()) {
                 ad.publishVanillaCatalogAndRecipesIfNeeded(srv);
                 ad.drainDirtyContainerPorts(srv);
+                if (ad.runtime.isWorldReadActive()) {
+                    ad.syncServerWorldMeta(srv);
+                }
             }
         }
         Entity entity = source != null ? source.getEntity() : null;

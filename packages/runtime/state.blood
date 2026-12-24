@@ -97,6 +97,10 @@ pub const CFG_REGISTRY_IDS_DYNAMIC_REGION: str = "marrow.registry_ids_dynamic_re
 /// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_BLOCK_CHANGE_RING: str = "marrow.block_change_ring"
 
+/// Config key carrying the host-published off-heap world metadata and sign mirror (`MWM1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_WORLD_META_RING: str = "marrow.world_meta_ring"
+
 /// Config key carrying the unsigned decimal `abi_vtable.SVC_BIT_*` mask advertised by the
 /// active host adapter for `Core.host_caps_mask` (empty resets to the `host_flags` default).
 pub const CFG_HOST_SVC_CAPS_MASK: str = "marrow.host_svc_caps_mask"
@@ -838,6 +842,14 @@ pub struct HostBridge {
     pub block_change_ring_cfg: str
     /// Bounded circular ring of mirrored block state changes for `WorldRead.block_changes`.
     pub block_changes: BlockChangeRingState
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_WORLD_META_RING` (`0` when unset).
+    pub world_meta_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_WORLD_META_RING`.
+    pub world_meta_ring_len: u64
+    /// Cached raw `CFG_WORLD_META_RING` descriptor matching `(world_meta_ring_addr, world_meta_ring_len)`.
+    pub world_meta_ring_cfg: str
+    /// Bounded mirrored per-dimension `WorldInfo` and chunk-indexed sign text state.
+    pub world_meta: WorldMetaState
     /// Channel of the oldest unread packet, per `PacketArena` half (`0` client-bound, `1` server-bound).
     pub net_head_channel: [u64; 2]
     /// `time_ns` when `net_head_channel` reached the head or was last read, per half.
@@ -1378,6 +1390,10 @@ pub fn HostBridge.new() -> HostBridge {
         block_change_ring_len: 0u64,
         block_change_ring_cfg: "",
         block_changes: rt_block_change_state_new(),
+        world_meta_ring_addr: 0u64,
+        world_meta_ring_len: 0u64,
+        world_meta_ring_cfg: "",
+        world_meta: rt_world_meta_state_new(),
         net_head_channel: [0u64; 2],
         net_head_since_ns: [0u64; 2],
     }

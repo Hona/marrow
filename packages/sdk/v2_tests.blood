@@ -3377,3 +3377,182 @@ test "issue_306_sim_host_data_registry_ids" {
     assert is_compatible_sdk_schema_hash(0x401F8E54D26B0023u64)
     assert is_compatible_sdk_schema_hash(0xF500312FC3B2E8B3u64)
 }
+
+test "issue_314_world_info_sign_text_and_server_address_sim_and_codec" {
+    // 1. WorldInfo constants, weather clamping, and 36-byte wire codec.
+    assert DIFFICULTY_PEACEFUL == 0u8
+    assert DIFFICULTY_EASY == 1u8
+    assert DIFFICULTY_NORMAL == 2u8
+    assert DIFFICULTY_HARD == 3u8
+    assert DIFFICULTY_COUNT == 4u8
+    assert SIGN_LINES == 4u32
+    assert WORLD_INFO_WIRE_BYTES == 36u64
+
+    let fb: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut fb, 0u64, 0x7FC0_0001u32)
+    let nan_f: f32 = wire.get_f32_le(fb, 0u64)
+    wire.put_u32_le(mut fb, 0u64, 0x7F80_0000u32)
+    let pinf_f: f32 = wire.get_f32_le(fb, 0u64)
+    wire.put_u32_le(mut fb, 0u64, 0xFF80_0000u32)
+    let ninf_f: f32 = wire.get_f32_le(fb, 0u64)
+    assert world_info_clamp_weather(nan_f) == 0.0f32
+    assert world_info_clamp_weather(pinf_f) == 0.0f32
+    assert world_info_clamp_weather(ninf_f) == 0.0f32
+    assert world_info_clamp_weather(-0.25f32) == 0.0f32
+    assert world_info_clamp_weather(1.75f32) == 1.0f32
+    assert world_info_clamp_weather(0.5f32) == 0.5f32
+
+    let raw_info: WorldInfo = WorldInfo {
+        game_time: 123_456i64
+        day_time: 6_000i64
+        rain: 1.5f32
+        thunder: nan_f
+        difficulty: DIFFICULTY_HARD
+        hardcore: true
+        min_y: -64i32
+        height: 384i32
+    }
+    let short_buf: [u8; 35] = [0u8; 35]
+    assert !encode_world_info(mut short_buf, raw_info)
+    assert decode_world_info(short_buf) is .None
+    let bad_diff: WorldInfo = raw_info
+    bad_diff.difficulty = 4u8
+    let enc: [u8; 36] = [0u8; 36]
+    assert !encode_world_info(mut enc, bad_diff)
+    assert encode_world_info(mut enc, raw_info)
+    let .Some(dec) = decode_world_info(enc) else { assert false; return }
+    assert dec.game_time == 123_456i64 && dec.day_time == 6_000i64
+    assert dec.rain == 1.0f32 && dec.thunder == 0.0f32
+    assert dec.difficulty == DIFFICULTY_HARD && dec.hardcore
+    assert dec.min_y == -64i32 && dec.height == 384i32
+
+    // Raw NaN / +Inf in wire bytes are sanitized on decode; bad difficulty/hardcore fail closed.
+    wire.put_u32_le(mut enc, 16u64, 0x7F80_0000u32)
+    wire.put_u32_le(mut enc, 20u64, 0x7FC0_0000u32)
+    let .Some(dec2) = decode_world_info(enc) else { assert false; return }
+    assert dec2.rain == 0.0f32 && dec2.thunder == 0.0f32
+    enc[32u64] = 4u8
+    assert decode_world_info(enc) is .None
+    enc[32u64] = DIFFICULTY_NORMAL
+    enc[33u64] = 2u8
+    assert decode_world_info(enc) is .None
+
+    // 2. Control-character detection (ASCII + UTF-8 C1).
+    assert !server_address_has_control("play.example.com:25565")
+    assert !server_address_has_control("[::1]:25565")
+    assert server_address_has_control("a\nb")
+    assert server_address_has_control("a\rb")
+    let del_b: [u8; 3] = [0x61u8, 0x7Fu8, 0x62u8]
+    let c1_b: [u8; 4] = [0x61u8, 0xC2u8, 0x85u8, 0x62u8]
+    let ok_utf8: [u8; 4] = [0x61u8, 0xC2u8, 0xA0u8, 0x62u8]
+    assert server_address_has_control(del_b)
+    assert server_address_has_control(c1_b)
+    assert !server_address_has_control(ok_utf8)
+
+    // 3. SimHost world_info, sign_text, and server_address.
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    provide { SimHost(s) } {
+        assert WorldRead.world_info(0i32) is .None
+        let probe: [u8; 0] = []
+        assert WorldRead.sign_text(0i32, 1i32, 64i32, 2i32, true, 0u32, mut probe) is .None
+        assert Ui.server_address(mut probe) == 0u32
+    }
+
+    sim_set_world_info(s, 0i32, raw_info)
+    sim_set_world_info(s, -1i32, WorldInfo {
+        game_time: 123_456i64
+        day_time: 0i64
+        rain: -1.0f32
+        thunder: pinf_f
+        difficulty: DIFFICULTY_EASY
+        hardcore: false
+        min_y: 0i32
+        height: 256i32
+    })
+    sim_set_sign_text(s, 0i32, -5i32, 64i32, -17i32, true, 0u32, "Welcome!")
+    sim_set_sign_text(s, 0i32, -5i32, 64i32, -17i32, false, 3u32, "Back 4")
+    // Out-of-range line is ignored and does not create a sign.
+    sim_set_sign_text(s, 0i32, 9i32, 9i32, 9i32, true, 4u32, "nope")
+    sim_set_server_address(s, "mc.example.org:25565")
+
+    provide { SimHost(s) } {
+        let .Some(ow) = WorldRead.world_info(0i32) else { assert false; return }
+        assert ow == dec
+        let .Some(ne) = WorldRead.world_info(-1i32) else { assert false; return }
+        assert ne.day_time == 0i64 && ne.rain == 0.0f32 && ne.thunder == 0.0f32 && ne.min_y == 0i32 && ne.height == 256i32
+        assert WorldRead.world_info(1i32) is .None
+
+        let probe: [u8; 0] = []
+        assert WorldRead.sign_text(0i32, -5i32, 64i32, -17i32, true, 0u32, mut probe) == .Some(8u32)
+        assert WorldRead.sign_text(0i32, -5i32, 64i32, -17i32, true, 1u32, mut probe) == .Some(0u32)
+        assert WorldRead.sign_text(0i32, -5i32, 64i32, -17i32, true, 4u32, mut probe) is .None
+        assert WorldRead.sign_text(0i32, 9i32, 9i32, 9i32, true, 0u32, mut probe) is .None
+
+        let part: [u8; 4] = [0u8; 4]
+        assert WorldRead.sign_text(0i32, -5i32, 64i32, -17i32, true, 0u32, mut part) == .Some(8u32)
+        assert std.bytes.eq(part, "Welc")
+        let full: [u8; 32] = [0u8; 32]
+        assert WorldRead.sign_text(0i32, -5i32, 64i32, -17i32, false, 3u32, mut full) == .Some(6u32)
+        assert std.bytes.eq(full[0u64..6u64], "Back 4")
+
+        assert Ui.server_address(mut probe) == 20u32
+        let ap: [u8; 6] = [0u8; 6]
+        assert Ui.server_address(mut ap) == 20u32
+        assert std.bytes.eq(ap, "mc.exa")
+        let af: [u8; 64] = [0u8; 64]
+        assert Ui.server_address(mut af) == 20u32
+        assert std.bytes.eq(af[0u64..20u64], "mc.example.org:25565")
+    }
+
+    // UTF-8 boundary clamping at 512 B (200 * 3-byte U+2603 = 600 B -> 510 B).
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let si: u32 = 0u32
+    while si < 200u32 {
+        sb.push_byte(0xE2u8)
+        sb.push_byte(0x98u8)
+        sb.push_byte(0x83u8)
+        si += 1u32
+    }
+    let snow: str = std.text.from_utf8_lossy(sb.view_of())
+    sim_set_sign_text(s, 0i32, -5i32, 64i32, -17i32, true, 2u32, snow)
+    sim_set_server_address(s, snow)
+    provide { SimHost(s) } {
+        let probe: [u8; 0] = []
+        assert WorldRead.sign_text(0i32, -5i32, 64i32, -17i32, true, 2u32, mut probe) == .Some(510u32)
+        assert Ui.server_address(mut probe) == 510u32
+    }
+
+    // Control char clears server_address; dedicated-server mask hides server_address.
+    sim_set_server_address(s, "bad\n.example.com")
+    provide { SimHost(s) } {
+        let probe: [u8; 0] = []
+        assert Ui.server_address(mut probe) == 0u32
+    }
+    sim_set_server_address(s, "ok.example.com")
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (std.u64.MAX ^ abi_vtable.SVC_BIT_UI)
+    })
+    provide { SimHost(s) } {
+        let probe: [u8; 0] = []
+        assert Ui.server_address(mut probe) == 0u32
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask | abi_vtable.SVC_BIT_UI
+    })
+    sim_clear_client_hud(s)
+    assert sim_remove_sign(s, 0i32, -5i32, 64i32, -17i32)
+    assert !sim_remove_sign(s, 0i32, -5i32, 64i32, -17i32)
+    sim_set_sign_text(s, 1i32, 0i32, 60i32, 0i32, true, 0u32, "End")
+    sim_clear_signs(s)
+    sim_clear_world_info(s)
+    provide { SimHost(s) } {
+        let probe: [u8; 0] = []
+        assert Ui.server_address(mut probe) == 0u32
+        assert WorldRead.sign_text(1i32, 0i32, 60i32, 0i32, true, 0u32, mut probe) is .None
+        assert WorldRead.world_info(0i32) is .None
+    }
+
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0xA6D59BC456BDCE2Cu64)
+}

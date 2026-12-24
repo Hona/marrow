@@ -2359,6 +2359,31 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         }
         bmod_call_recipe_ingredient_chunked(ctx, id, index, mut out)
     }
+    fn server_address(mut out: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return 0u32
+        }
+        let hard: u64 = SERVER_ADDRESS_MAX_BYTES.to_u64()
+        let capped: u64 = if out.len() < hard { out.len() } else { hard }
+        let max_bytes: u64 = bmod_clamp_items(capped, 8u64, 1u64)
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, max_bytes.to_u32())
+        let need: u64 = 8u64 + max_bytes
+        let resp: [u8; 520] = [0u8; 520]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_SERVER_ADDRESS, req, mut resp[0u64..need]) else {
+            return 0u32
+        }
+        if n < 8u64 {
+            return 0u32
+        }
+        let full_len: u32 = wire.get_u32_le(resp, 0u64)
+        let copied: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+        if copied > n - 8u64 || copied > full_len.to_u64() {
+            return 0u32
+        }
+        let _w: u64 = copy_bytes_into(resp[8u64..(8u64 + copied)], mut out)
+        full_len
+    }
 }
 
 /// Per-call entry cap for `BmodUiLayer.recipes` (`4 + 2046 * 32 = 65476 B <= 64 KiB`).
@@ -3494,6 +3519,52 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         wire.put_u32_le(mut req, 8u64, index)
         wire.put_u32_le(mut req, 12u64, max_bytes.to_u32())
         bmod_call_item_text(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_ITEM_TEXT, req, max_bytes, mut out)
+    }
+    fn world_info(dim: i32) -> Option<WorldInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return .None
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_i32_le(mut req, 0u64, dim)
+        let resp: [u8; 37] = [0u8; 37]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_WORLD_INFO, req, mut resp) else {
+            return .None
+        }
+        if n < 1u64 + WORLD_INFO_WIRE_BYTES || resp[0u64] != 1u8 {
+            return .None
+        }
+        decode_world_info(resp[1u64..(1u64 + WORLD_INFO_WIRE_BYTES)])
+    }
+    fn sign_text(dim: i32, x: i32, y: i32, z: i32, front: bool, line: u32, mut out: [u8]) -> Option<u32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || line >= SIGN_LINES {
+            return .None
+        }
+        let hard: u64 = SIGN_LINE_MAX_BYTES.to_u64()
+        let capped: u64 = if out.len() < hard { out.len() } else { hard }
+        let max_bytes: u64 = bmod_clamp_items(capped, 9u64, 1u64)
+        let req: [u8; 28] = [0u8; 28]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, line)
+        wire.put_u32_le(mut req, 20u64, max_bytes.to_u32())
+        req[24u64] = if front { 1u8 } else { 0u8 }
+        let need: u64 = 9u64 + max_bytes
+        let resp: [u8; 521] = [0u8; 521]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_SIGN_TEXT, req, mut resp[0u64..need]) else {
+            return .None
+        }
+        if n < 9u64 || resp[0u64] != 1u8 {
+            return .None
+        }
+        let full_len: u32 = wire.get_u32_le(resp, 1u64)
+        let copied: u64 = wire.get_u32_le(resp, 5u64).to_u64()
+        if copied > n - 9u64 || copied > full_len.to_u64() {
+            return .None
+        }
+        let _w: u64 = copy_bytes_into(resp[9u64..(9u64 + copied)], mut out)
+        .Some(full_len)
     }
 }
 

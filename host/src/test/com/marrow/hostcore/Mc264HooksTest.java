@@ -4533,6 +4533,20 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.TAIL
                 && hook.targetName().equals("onBlockEntityChanged")),
             "server hooks static BlockEntity.setChanged(Level, BlockPos, BlockState) tail");
+        for (boolean ded : new boolean[] { true, false }) {
+            check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_LEVEL_CHUNK, ded).stream().anyMatch(hook ->
+                hook.methodName().equals("clearAllBlockEntities")
+                    && hook.methodDesc().equals("()V")
+                    && hook.point() == ClassFileHooker.Point.TAIL
+                    && hook.targetName().equals("onLevelChunkClearBlockEntities")),
+                "hooks LevelChunk.clearAllBlockEntities tail (ded=" + ded + ")");
+            check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_BLOCK_ENTITY, ded).stream().anyMatch(hook ->
+                hook.methodName().equals("loadWithComponents")
+                    && hook.methodDesc().equals("(Lnet/minecraft/world/level/storage/ValueInput;)V")
+                    && hook.point() == ClassFileHooker.Point.TAIL
+                    && hook.targetName().equals("onBlockEntityLoaded")),
+                "hooks BlockEntity.loadWithComponents tail (ded=" + ded + ")");
+        }
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE, true).stream().anyMatch(hook ->
             hook.methodName().equals("destroyBlock")
                 && hook.point() == ClassFileHooker.Point.HEAD_VETO

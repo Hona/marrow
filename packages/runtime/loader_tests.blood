@@ -664,7 +664,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 217u32
+        assert total_ops == 220u32
 
         // Contiguous Data opcodes through OP_DATA_REGISTRY_IDS (0x0A06) and bounds check at 0x0A07.
         let data_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA)
@@ -682,7 +682,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_SPREAD) == au_bit
         assert required_cap_for_op(abi_vtable.SVC_AUDIO, 0x0D07u32) == 0u64
 
-        // Contiguous Ui opcodes through OP_UI_RECIPE_INGREDIENT (0x0535) and bounds check at 0x0536.
+        // Contiguous Ui opcodes through OP_UI_SERVER_ADDRESS (0x0536) and bounds check at 0x0537.
         let ui_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_UI)
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_CLIENT_MESSAGE_NEXT) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BOSS_BAR) == ui_bit
@@ -693,9 +693,10 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_RECIPES_REVISION) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_RECIPES) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_RECIPE_INGREDIENT) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0536u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SERVER_ADDRESS) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0537u32) == 0u64
 
-        // Contiguous WorldRead opcodes through OP_WR_SENSES (0x0723) and bounds check at 0x0724.
+        // Contiguous WorldRead opcodes through OP_WR_SIGN_TEXT (0x0725) and bounds check at 0x0726.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
@@ -716,7 +717,9 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_ITEM_ENCHANTMENTS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_ITEM_TEXT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_SENSES) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0724u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_WORLD_INFO) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_SIGN_TEXT) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0726u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ACT (0x081F) and bounds check at 0x0820.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -13943,6 +13946,286 @@ test "issue_306_registry_ids_mrg1_and_vtable" {
         assert br.registry_ids.next_stamp == 1u64
         assert br.registry_ids.static_snap.count == 0u64 && br.registry_ids.dynamic_snap.count == 0u64
         rt_slot_put<HostBridge>(bh, move br)
+        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+    }
+}
+
+test "issue_314_world_meta_and_server_address_vtable" {
+    provide { sys.SysC, RtC } {
+        let hm_cap: u64 = 32768u64
+        let hm_len: u64 = dual_ring_total_bytes(hm_cap)
+        let hm_addr: u64 = RtC.mrt_alloc_zero(hm_len)
+        let wm_cap: u64 = 65536u64
+        let wm_len: u64 = dual_ring_total_bytes(wm_cap)
+        let wm_addr: u64 = RtC.mrt_alloc_zero(wm_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert hm_addr != 0u64 && wm_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(hm_addr)
+        defer RtC.mrt_free(wm_addr)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(hm_addr, hm_cap)
+        assert dual_ring_init(wm_addr, wm_cap)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = f_addr
+        b0.config.insert(CFG_HUD_MIRROR_RING.clone(), "${hm_addr}:${hm_len}")
+        b0.config.insert(CFG_WORLD_META_RING.clone(), "${wm_addr}:${wm_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_a: u32 = 13u32
+        let slot_nocap: u32 = 14u32
+        let full_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+        let ctx_a: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_a, granted_caps: full_caps,
+        }
+
+        // 1. Error paths: missing cap, bad arg length, bad front flag, undersized out buffer.
+        let req4: [u8; 4] = [0u8; 4]
+        let req3: [u8; 3] = [0u8; 3]
+        let req28: [u8; 28] = [0u8; 28]
+        let out64: [u8; 64] = [0u8; 64]
+        let out7: [u8; 7] = [0u8; 7]
+        let out8: [u8; 8] = [0u8; 8]
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_nocap, marrow.OP_UI_SERVER_ADDRESS, req4, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_WORLD_INFO, req4, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_SIGN_TEXT, req28, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SERVER_ADDRESS, req3, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SERVER_ADDRESS, req4, mut out7) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_a, marrow.OP_WR_WORLD_INFO, req3, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_a, marrow.OP_WR_SIGN_TEXT, req4, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_a, marrow.OP_WR_SIGN_TEXT, req28, mut out8) == abi_vtable.SVC_ERR_TOO_SMALL
+        req28[24u64] = 2u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_a, marrow.OP_WR_SIGN_TEXT, req28, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        req28[24u64] = 1u8
+
+        // 2. Push WorldInfo (overworld + nether + malformed rejected) and signs (incl. >512 B record).
+        let wi_rec: [u8; 48] = [0u8; 48]
+        assert rt_world_meta_encode_world_info_set(mut wi_rec, 0i32, marrow.WorldInfo {
+            game_time: 48_000i64, day_time: 6_000i64, rain: 0.5f32, thunder: 0.25f32,
+            difficulty: marrow.DIFFICULTY_HARD, hardcore: true, min_y: -64i32, height: 384i32,
+        })
+        assert dual_ring_push(wm_addr, wi_rec)
+        // Overwrite raw rain/thunder with NaN/+Inf for dim -1 to verify decode sanitization.
+        assert rt_world_meta_encode_world_info_set(mut wi_rec, -1i32, marrow.WorldInfo {
+            game_time: 48_000i64, day_time: 0i64, rain: 0.0f32, thunder: 0.0f32,
+            difficulty: marrow.DIFFICULTY_EASY, hardcore: false, min_y: 0i32, height: 256i32,
+        })
+        wire.put_u32_le(mut wi_rec, 28u64, 0x7FC0_0001u32)
+        wire.put_u32_le(mut wi_rec, 32u64, 0x7F80_0000u32)
+        assert dual_ring_push(wm_addr, wi_rec)
+        // Negative height record for dim 1 must be ignored.
+        wire.put_i32_le(mut wi_rec, 8u64, 1i32)
+        wire.put_i32_le(mut wi_rec, 40u64, -16i32)
+        assert dual_ring_push(wm_addr, wi_rec)
+
+        // Sign at (-1, -64, -17) -> chunk (-1, -2), plus a >512 B sign at (5, 70, 5) -> chunk (0, 0).
+        let srec: [u8; 128] = [0u8; 128]
+        let lens1: [u16; 8] = [5u16, 0u16, 5u16, 0u16, 4u16, 0u16, 0u16, 0u16]
+        let slen1: u64 = rt_world_meta_encode_sign_set(mut srec, 0i32, -1i32, -64i32, -17i32, lens1, "HelloWorldBack")
+        assert slen1 == 54u64 && dual_ring_push(wm_addr, srec[0u64..slen1])
+
+        let big_text: Vec<u8> = Vec.filled<u8>(600u64, 0x41u8)
+        let big_rec: Vec<u8> = Vec.filled<u8>(640u64, 0u8)
+        let lens_big: [u16; 8] = [300u16, 300u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        let blen: u64 = rt_world_meta_encode_sign_set(mut big_rec.view_of_mut(), 0i32, 5i32, 70i32, 5i32, lens_big, big_text.view_of())
+        assert blen == 640u64 && dual_ring_push(wm_addr, big_rec.view_of())
+
+        // Invalid UTF-8 sign record must be rejected.
+        let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+        let lens_bad: [u16; 8] = [2u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        let bad_len: u64 = rt_world_meta_encode_sign_set(mut srec, 0i32, 9i32, 9i32, 9i32, lens_bad, bad_utf8)
+        assert bad_len == 42u64 && dual_ring_push(wm_addr, srec[0u64..bad_len])
+
+        // Push server address + malformed control-char address (rejected, keeps prior valid address).
+        let arec: [u8; 524] = [0u8; 524]
+        let alen: u64 = rt_hud_encode_server_address(mut arec, "play.example.com:25565")
+        assert alen == 34u64 && dual_ring_push(hm_addr, arec[0u64..alen])
+        assert rt_hud_encode_server_address(mut arec, "evil\n.com") == 0u64
+        let raw_bad_addr: [u8; 15] = [0u8; 15]
+        wire.put_u32_le(mut raw_bad_addr, 0u64, MHD1_MAGIC)
+        wire.put_u32_le(mut raw_bad_addr, 4u64, MHD1_OP_SERVER_ADDRESS)
+        wire.put_u32_le(mut raw_bad_addr, 8u64, 3u32)
+        raw_bad_addr[12u64] = 0x61u8
+        raw_bad_addr[13u64] = 0x0Au8
+        raw_bad_addr[14u64] = 0x62u8
+        assert dual_ring_push(hm_addr, raw_bad_addr)
+
+        // 3. Read through BmodWorldReadLayer and BmodUiLayer.
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide {
+                marrow.Ui = marrow.BmodUiLayer(ctx_a),
+                marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_a),
+            } {
+                let .Some(ow) = marrow.WorldRead.world_info(0i32) else { assert false; return }
+                assert ow.game_time == 48_000i64 && ow.day_time == 6_000i64
+                assert ow.rain == 0.5f32 && ow.thunder == 0.25f32
+                assert ow.difficulty == marrow.DIFFICULTY_HARD && ow.hardcore
+                assert ow.min_y == -64i32 && ow.height == 384i32
+
+                let .Some(ne) = marrow.WorldRead.world_info(-1i32) else { assert false; return }
+                assert ne.rain == 0.0f32 && ne.thunder == 0.0f32 && ne.height == 256i32
+                assert marrow.WorldRead.world_info(1i32) is .None
+
+                let probe: [u8; 0] = []
+                let buf: [u8; 16] = [0u8; 16]
+                assert marrow.WorldRead.sign_text(0i32, -1i32, -64i32, -17i32, true, 0u32, mut buf) == .Some(5u32)
+                assert std.bytes.eq(buf[0u64..5u64], "Hello")
+                assert marrow.WorldRead.sign_text(0i32, -1i32, -64i32, -17i32, true, 1u32, mut probe) == .Some(0u32)
+                let part: [u8; 3] = [0u8; 3]
+                assert marrow.WorldRead.sign_text(0i32, -1i32, -64i32, -17i32, true, 2u32, mut part) == .Some(5u32)
+                assert std.bytes.eq(part, "Wor")
+                assert marrow.WorldRead.sign_text(0i32, -1i32, -64i32, -17i32, false, 0u32, mut buf) == .Some(4u32)
+                assert std.bytes.eq(buf[0u64..4u64], "Back")
+                assert marrow.WorldRead.sign_text(0i32, -1i32, -64i32, -17i32, true, 4u32, mut probe) is .None
+                assert marrow.WorldRead.sign_text(0i32, 9i32, 9i32, 9i32, true, 0u32, mut probe) is .None
+                assert marrow.WorldRead.sign_text(0i32, 5i32, 70i32, 5i32, true, 1u32, mut probe) == .Some(300u32)
+
+                let abuf: [u8; 32] = [0u8; 32]
+                assert marrow.Ui.server_address(mut probe) == 22u32
+                assert marrow.Ui.server_address(mut part) == 22u32 && std.bytes.eq(part, "pla")
+                assert marrow.Ui.server_address(mut abuf) == 22u32
+                assert std.bytes.eq(abuf[0u64..22u64], "play.example.com:25565")
+
+                // 4. Dedicated server returns 0 for server_address; WorldRead stays readable.
+                raw_write_u32(f_addr + wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
+                assert marrow.Ui.server_address(mut abuf) == 0u32
+                assert marrow.WorldRead.world_info(0i32) is .Some(_)
+                assert marrow.WorldRead.sign_text(0i32, -1i32, -64i32, -17i32, true, 0u32, mut probe) == .Some(5u32)
+                raw_write_u32(f_addr + wire.HF_HOST_FLAGS, 0u32)
+
+                // 5. Server hook denies OP_UI_SERVER_ADDRESS with SVC_ERR_DENIED; WorldRead still works.
+                let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+                bs.is_server_hook = true
+                rt_slot_put<HostBridge>(bh, move bs)
+                assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot_a, marrow.OP_UI_SERVER_ADDRESS, req4, mut out64) == abi_vtable.SVC_ERR_DENIED
+                assert marrow.WorldRead.world_info(-1i32) is .Some(_)
+                let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+                bc.is_server_hook = false
+                rt_slot_put<HostBridge>(bh, move bc)
+
+                // 6. Chunk clear (-1, -2) evicts (-1, -64, -17) but keeps (5, 70, 5); remove/clear_all.
+                let cclr: [u8; 20] = [0u8; 20]
+                assert rt_world_meta_encode_sign_clear_chunk(mut cclr, 0i32, -1i32, -2i32) && dual_ring_push(wm_addr, cclr)
+                assert marrow.WorldRead.sign_text(0i32, -1i32, -64i32, -17i32, true, 0u32, mut probe) is .None
+                assert marrow.WorldRead.sign_text(0i32, 5i32, 70i32, 5i32, true, 0u32, mut probe) == .Some(300u32)
+
+                let wrm: [u8; 12] = [0u8; 12]
+                assert rt_world_meta_encode_world_info_remove(mut wrm, -1i32) && dual_ring_push(wm_addr, wrm)
+                assert marrow.WorldRead.world_info(-1i32) is .None
+                assert marrow.WorldRead.world_info(0i32) is .Some(_)
+
+                let sclr: [u8; 8] = [0u8; 8]
+                assert rt_world_meta_encode_sign_clear_all(mut sclr) && dual_ring_push(wm_addr, sclr)
+                assert marrow.WorldRead.sign_text(0i32, 5i32, 70i32, 5i32, true, 0u32, mut probe) is .None
+                assert marrow.WorldRead.world_info(0i32) is .Some(_)
+
+                // MHD1_OP_CLEAR and MWM1_OP_CLEAR_ALL wipe remaining state.
+                let hclr: [u8; 8] = [0u8; 8]
+                assert rt_hud_encode_clear(mut hclr) && dual_ring_push(hm_addr, hclr)
+                assert rt_world_meta_encode_clear_all(mut sclr) && dual_ring_push(wm_addr, sclr)
+                assert marrow.Ui.server_address(mut probe) == 0u32
+                assert marrow.WorldRead.world_info(0i32) is .None
+            }
+        }
+
+        // 7. Hash-table backward-shift + swap-remove + chunk-list churn across 200 signs.
+        let st: WorldMetaState = rt_world_meta_state_new()
+        let one_lens: [u16; 8] = [2u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        let i: i32 = 0i32
+        while i < 200i32 {
+            let x: i32 = (i - 100i32) * 3i32
+            let z: i32 = (i % 7i32) - 3i32
+            let n: u64 = rt_world_meta_encode_sign_set(mut srec, 0i32, x, 64i32, z, one_lens, "ok")
+            assert n == 42u64 && rt_world_meta_apply_record(mut st, srec[0u64..n])
+            i += 1i32
+        }
+        assert st.signs.len() == 200u64 && st.total_text_bytes == 400u64
+        // Remove every even entry, verify every odd entry remains reachable.
+        let rm_rec: [u8; 24] = [0u8; 24]
+        let r: i32 = 0i32
+        while r < 200i32 {
+            let x: i32 = (r - 100i32) * 3i32
+            let z: i32 = (r % 7i32) - 3i32
+            assert rt_world_meta_encode_sign_remove(mut rm_rec, 0i32, x, 64i32, z)
+            assert rt_world_meta_apply_record(mut st, rm_rec)
+            r += 2i32
+        }
+        assert st.signs.len() == 100u64 && st.total_text_bytes == 200u64
+        let chk: i32 = 0i32
+        let p0: [u8; 0] = []
+        while chk < 200i32 {
+            let x: i32 = (chk - 100i32) * 3i32
+            let z: i32 = (chk % 7i32) - 3i32
+            let got: Option<u32> = rt_world_meta_sign_text(st, 0i32, x, 64i32, z, true, 0u32, mut p0)
+            if chk % 2i32 == 0i32 {
+                assert got is .None
+            } else {
+                assert got == .Some(2u32)
+            }
+            chk += 1i32
+        }
+        // Clear all chunks covering those signs; verify chunk_count and total_text_bytes hit 0.
+        let cx: i32 = -20i32
+        while cx <= 20i32 {
+            rt_world_meta_clear_chunk(mut st, 0i32, cx, -1i32)
+            rt_world_meta_clear_chunk(mut st, 0i32, cx, 0i32)
+            cx += 1i32
+        }
+        assert st.signs.len() == 0u64 && st.chunk_count == 0u64 && st.total_text_bytes == 0u64
+
+        // 8. 4 MiB total byte cap and stale-entry eviction on oversized in-place update.
+        let full_text: Vec<u8> = Vec.filled<u8>(4096u64, 0x78u8)
+        let full_rec: Vec<u8> = Vec.filled<u8>(4136u64, 0u8)
+        let full_lens: [u16; 8] = [512u16, 512u16, 512u16, 512u16, 512u16, 512u16, 512u16, 512u16]
+        let bi: i32 = 0i32
+        while bi < 1024i32 {
+            let fn_len: u64 = rt_world_meta_encode_sign_set(mut full_rec.view_of_mut(), 0i32, bi, 0i32, 0i32, full_lens, full_text.view_of())
+            assert fn_len == 4136u64 && rt_world_meta_apply_record(mut st, full_rec.view_of())
+            bi += 1i32
+        }
+        assert st.total_text_bytes == marrow.SIGN_MIRROR_MAX_BYTES.to_u64()
+        let extra_n: u64 = rt_world_meta_encode_sign_set(mut srec, 0i32, 9999i32, 0i32, 0i32, one_lens, "no")
+        assert !rt_world_meta_apply_record(mut st, srec[0u64..extra_n])
+        // Shrink sign 0 to 2 B, add sign 9999 with 4094 B, then grow sign 0 to 4096 B -> evicted.
+        let sh_n: u64 = rt_world_meta_encode_sign_set(mut srec, 0i32, 0i32, 0i32, 0i32, one_lens, "hi")
+        assert rt_world_meta_apply_record(mut st, srec[0u64..sh_n])
+        let fill_lens: [u16; 8] = [512u16, 512u16, 512u16, 512u16, 512u16, 512u16, 512u16, 510u16]
+        let fill_n: u64 = rt_world_meta_encode_sign_set(mut full_rec.view_of_mut(), 0i32, 9999i32, 0i32, 0i32, fill_lens, full_text.view_of()[0u64..4094u64])
+        assert rt_world_meta_apply_record(mut st, full_rec.view_of()[0u64..fill_n])
+        let grow_n: u64 = rt_world_meta_encode_sign_set(mut full_rec.view_of_mut(), 0i32, 0i32, 0i32, 0i32, full_lens, full_text.view_of())
+        assert !rt_world_meta_apply_record(mut st, full_rec.view_of()[0u64..grow_n])
+        assert rt_world_meta_sign_text(st, 0i32, 0i32, 0i32, 0i32, true, 0u32, mut p0) is .None
+
+        // 9. 16,384 sign-count cap and config-key unbind.
+        rt_world_meta_clear_signs(mut st)
+        let zero_lens: [u16; 8] = [0u16; 8]
+        let empty_b: [u8; 0] = []
+        let ci: i32 = 0i32
+        while ci < marrow.SIGN_MIRROR_MAX_SIGNS.to_i32() {
+            let zn: u64 = rt_world_meta_encode_sign_set(mut srec, 0i32, ci, 1i32, 0i32, zero_lens, empty_b)
+            assert rt_world_meta_apply_record(mut st, srec[0u64..zn])
+            ci += 1i32
+        }
+        let over_n: u64 = rt_world_meta_encode_sign_set(mut srec, 0i32, 99_999i32, 1i32, 0i32, zero_lens, empty_b)
+        assert !rt_world_meta_apply_record(mut st, srec[0u64..over_n])
+        assert st.signs.len() == marrow.SIGN_MIRROR_MAX_SIGNS.to_u64()
+
+        let bu: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_world_meta_refresh_cfg_key(mut bu, CFG_WORLD_META_RING, "")
+        assert bu.world_meta_ring_addr == 0u64 && bu.world_meta_ring_len == 0u64
+        rt_slot_put<HostBridge>(bh, move bu)
         assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
     }
 }
