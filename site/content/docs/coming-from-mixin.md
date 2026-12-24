@@ -28,11 +28,11 @@ Marrow reserves a 64-bit `active_hooks_mask` in the shared 4,096-byte `HostFrame
 |---|---|---|
 | Lifecycle & ticks | `.Init`, `.Shutdown`, `.ClientTick`, `.ServerTick`, `.PlayerJoin`, `.PlayerLeave` | All 6 dispatched |
 | Frame & rendering | `.FrameBegin`, `.WorldPost`, `.Hud2d`, `.FrameEnd`, `.Input`, `.Resize`, `.WorldRenderInstanced` | All 7 dispatched |
-| Shader passes | `.WorldShadow`, `.WorldGbuffer`, `.WorldDeferred`, `.WorldTranslucent` | `.WorldGbuffer`, `.WorldDeferred` dispatched; `.WorldShadow`, `.WorldTranslucent` are `SimHost`-only today |
-| World & blocks | `.RegisterContent`, `.BlockPlace`, `.BlockBreak`, `.BlockInteract`, `.ChunkLoad`, `.ChunkUnload`, `.WorldLoad`, `.WorldSave` | All 8 dispatched |
+| Shader passes | `.WorldShadow`, `.WorldGbuffer`, `.WorldDeferred`, `.WorldTranslucent` | All 4 `SimHost`-only today |
+| World & blocks | `.RegisterContent`, `.BlockPlace`, `.BlockBreak`, `.BlockInteract`, `.ChunkLoad`, `.ChunkUnload`, `.WorldLoad`, `.WorldSave` | `.BlockPlace`, `.BlockBreak`, `.BlockInteract`, `.WorldLoad`, `.WorldSave` dispatched; `.RegisterContent`, `.ChunkLoad`, `.ChunkUnload` are `SimHost`-only today |
 | Worldgen & portals | `.ChunkGen`, `.ChunkNoise`, `.ChunkSurface`, `.ChunkCarve`, `.ChunkDecorate`, `.PortalIgnite` | All 6 `SimHost`-only today |
-| Gameplay & I/O | `.EntityTick`, `.CombatDamage`, `.ItemAction`, `.EffectTick`, `.LootModify`, `.NetC2s`, `.NetS2c`, `.ConfigReload`, `.CommandExec` | `.CombatDamage`, `.ItemAction`, `.NetC2s`, `.NetS2c`, `.ConfigReload`, `.CommandExec` dispatched; `.EntityTick`, `.EffectTick`, `.LootModify` are `SimHost`-only today |
-| Performance | `.VesselTerrainRebuild`, `.VesselTerrainDraw`, `.VesselEntityCull`, `.VesselHudCache`, `.VesselStateDedup` | `.VesselTerrainDraw`, `.VesselHudCache` dispatched; `.VesselTerrainRebuild`, `.VesselEntityCull`, `.VesselStateDedup` are `SimHost`-only today |
+| Gameplay & I/O | `.EntityTick`, `.CombatDamage`, `.ItemAction`, `.EffectTick`, `.LootModify`, `.NetC2s`, `.NetS2c`, `.ConfigReload`, `.CommandExec` | `.CombatDamage`, `.NetC2s`, `.NetS2c`, `.ConfigReload`, `.CommandExec` dispatched; `.EntityTick`, `.ItemAction` (mod-entity interact only; item actions pending), `.EffectTick`, `.LootModify` are `SimHost`-only today |
+| Performance | `.VesselTerrainRebuild`, `.VesselTerrainDraw`, `.VesselEntityCull`, `.VesselHudCache`, `.VesselStateDedup` | All 5 `SimHost`-only today |
 
 > [!WARNING] SimHost-only hooks on 26.4.1
 > When a manifest declares a hook that its target host does not dispatch yet, `marrow fuse` and `marrow check` emit a non-fatal warning naming the mod, hook list, and Minecraft version. Offline `SimHost` tests keep working, and all new live host-hook wiring targets the `latest` track (`26.4.1`).

@@ -522,7 +522,7 @@ export const SEED_MODS: readonly CatalogMod[] = [
   {
     id: "vessel",
     name: "Vessel",
-    summary: "All-in-one performance suite for smoother frames and faster chunks.",
+    summary: "Early preview of Marrow's performance suite (no live 26.4.1 speedup yet; hooks pending).",
     category: "utility",
     categoryLabel: "Utility",
     author: "MarrowMC",
