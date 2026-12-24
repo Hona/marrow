@@ -67,6 +67,20 @@ public final class RenderpearlBuiltinPipelines {
         + "AA8AAAA7AAQAEAAAABEAAAABAAAAIAAEABQAAAABAAAABwAAADsABAAUAAAAFQAAAAEAAAA2AAUAAgAAAAQAAAAAAAAAAwAAAPgA"
         + "AgAFAAAAPQAEAAsAAAAOAAAADQAAAD0ABAAPAAAAEgAAABEAAABXAAUABwAAABMAAAAOAAAAEgAAAD0ABAAHAAAAFgAAABUAAACF"
         + "AAUABwAAABcAAAATAAAAFgAAAD4AAwAJAAAAFwAAAP0AAQA4AAEA";
+    // Compiled from color_vfx.frag with `glslc --target-env=vulkan1.0 -O -DVFX_DASH`.
+    private static final String COLOR_VFX_DASH_FRAG_B64 = ""
+        + "AwIjBwAAAQALAA0AKgAAAAAAAAARAAIAAQAAAAsABgABAAAAR0xTTC5zdGQuNDUwAAAAAA4AAwAAAAAAAQAAAA8ACAAEAAAABAAAAG1h"
+        + "aW4AAAAACQAAABEAAAAVAAAAEAADAAQAAAAHAAAARwAEAAkAAAAeAAAAAAAAAEcABAANAAAAIQAAAAEAAABHAAQADQAAACIAAAAAAAAA"
+        + "RwAEABEAAAAeAAAAAAAAAEcABAAVAAAAHgAAAAEAAAATAAIAAgAAACEAAwADAAAAAgAAABYAAwAGAAAAIAAAABcABAAHAAAABgAAAAQA"
+        + "AAAgAAQACAAAAAMAAAAHAAAAOwAEAAgAAAAJAAAAAwAAABkACQAKAAAABgAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAABsAAwALAAAA"
+        + "CgAAACAABAAMAAAAAAAAAAsAAAA7AAQADAAAAA0AAAAAAAAAFwAEAA8AAAAGAAAAAgAAACAABAAQAAAAAQAAAA8AAAA7AAQAEAAAABEA"
+        + "AAABAAAAIAAEABQAAAABAAAABwAAADsABAAUAAAAFQAAAAEAAAAVAAQAGAAAACAAAAAAAAAAKwAEABgAAAAZAAAAAAAAACAABAAaAAAA"
+        + "AQAAAAYAAAArAAQAGAAAAB0AAAABAAAAKwAEAAYAAAAiAAAAAAAAPysABAAGAAAAJQAAAAAAgD4UAAIAJgAAADYABQACAAAABAAAAAAA"
+        + "AAADAAAA+AACAAUAAAA9AAQACwAAAA4AAAANAAAAPQAEAA8AAAASAAAAEQAAAFcABQAHAAAAEwAAAA4AAAASAAAAPQAEAAcAAAAWAAAA"
+        + "FQAAAIUABQAHAAAAFwAAABMAAAAWAAAAPgADAAkAAAAXAAAAQQAFABoAAAAbAAAAEQAAABkAAAA9AAQABgAAABwAAAAbAAAAQQAFABoA"
+        + "AAAeAAAAEQAAAB0AAAA9AAQABgAAAB8AAAAeAAAAiAAFAAYAAAAgAAAAHAAAAB8AAAAMAAYABgAAACEAAAABAAAACgAAACAAAACDAAUA"
+        + "BgAAACMAAAAhAAAAIgAAAAwABgAGAAAAJAAAAAEAAAAEAAAAIwAAALgABQAmAAAAJwAAACQAAAAlAAAA9wADACkAAAAAAAAA+gAEACcA"
+        + "AAAoAAAAKQAAAPgAAgAoAAAA/AABAPgAAgApAAAA/QABADgAAQA=";
     private static final String V32_VERT_B64 = ""
         + "AwIjBwAAAQALAA0AjgMAAAAAAAARAAIAAQAAAAsABgABAAAAR0xTTC5zdGQuNDUwAAAAAA4AAwAAAAAAAQAAAA8AEQAAAAAABAAA"
         + "AG1haW4AAAAAMwEAADsBAABDAQAASwEAAKcBAACzAQAAtgEAAMUBAADPAQAA0gEAANcBAADcAQAARwAEAGAAAAAGAAAAEAAAAEcA"
@@ -838,11 +852,30 @@ public final class RenderpearlBuiltinPipelines {
         GpuDevice device, String name, RenderPassLayout layout,
         BlendFunction blend, float depthBiasSlope, float depthBiasConst, CompareOp depthCompare
     ) throws ShaderCompileException {
+        return compileVfx(
+            device, name, layout, COLOR_VFX_FRAG_B64, blend, depthBiasSlope, depthBiasConst, depthCompare);
+    }
+
+    /**
+     * Compiles the dashed twin of {@link #compileVfx}: it draws only where the scene hides the geometry
+     * (reverse-Z {@link CompareOp#LESS_THAN}) and dashes it, with a dash at every whole number of {@code uv.x / uv.y}.
+     */
+    public static CompiledRenderPipeline compileVfxDash(
+        GpuDevice device, String name, RenderPassLayout layout, BlendFunction blend
+    ) throws ShaderCompileException {
+        return compileVfx(
+            device, name, layout, COLOR_VFX_DASH_FRAG_B64, blend, 0.0f, 0.0f, CompareOp.LESS_THAN);
+    }
+
+    private static CompiledRenderPipeline compileVfx(
+        GpuDevice device, String name, RenderPassLayout layout, String fragB64,
+        BlendFunction blend, float depthBiasSlope, float depthBiasConst, CompareOp depthCompare
+    ) throws ShaderCompileException {
         Objects.requireNonNull(depthCompare, "depthCompare");
         try (SpvModule vs = RenderpearlWorldBridge.createSpvModule(
                  device, name + ".vert", Base64.getDecoder().decode(COLOR_VFX_VERT_B64), ShaderType.VERTEX, "main");
              SpvModule fs = RenderpearlWorldBridge.createSpvModule(
-                 device, name + ".frag", Base64.getDecoder().decode(COLOR_VFX_FRAG_B64), ShaderType.FRAGMENT, "main")) {
+                 device, name + ".frag", Base64.getDecoder().decode(fragB64), ShaderType.FRAGMENT, "main")) {
             List<CreateInfo.VertexBuffer> vbs = List.of(new CreateInfo.VertexBuffer(0, VFX_VERTEX_STRIDE, 0));
             List<CreateInfo.AttribBinding> vas = List.of(
                 new CreateInfo.AttribBinding(0, 0, 0, GpuFormat.RGB32_FLOAT),

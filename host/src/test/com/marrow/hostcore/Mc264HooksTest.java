@@ -1873,6 +1873,11 @@ public final class Mc264HooksTest {
         check(Long.valueOf(0x4000_000AL).equals(handles.get("HANDLE_PIPE_V32_TRANSLUCENT")),
             "HANDLE_PIPE_V32_TRANSLUCENT == 0x4000_000A");
 
+        check(Long.valueOf(0x4000_000CL).equals(handles.get("HANDLE_PIPE_VFX_DASH_ALPHA")),
+            "HANDLE_PIPE_VFX_DASH_ALPHA == 0x4000_000C");
+        check(Long.valueOf(0x4000_000DL).equals(handles.get("HANDLE_PIPE_VFX_DASH_ADDITIVE")),
+            "HANDLE_PIPE_VFX_DASH_ADDITIVE == 0x4000_000D");
+
         Path builtinClass = bridgeClass.resolveSibling("RenderpearlBuiltinPipelines.class");
         check(Files.isRegularFile(builtinClass), "RenderpearlBuiltinPipelines.class compiled alongside bridge");
         ClassModel pm = ClassFile.of().parse(Files.readAllBytes(builtinClass));
@@ -1887,7 +1892,8 @@ public final class Mc264HooksTest {
         }
         check(Integer.valueOf(112).equals(v32PushBytes), "V32_PUSH_BYTES == 112 (got " + v32PushBytes + ")");
 
-        Set<String> v32PipeFields = Set.of("pipeV32Opaque", "pipeV32Cutout", "pipeV32Translucent");
+        Set<String> v32PipeFields = Set.of("pipeV32Opaque", "pipeV32Cutout", "pipeV32Translucent",
+            "pipeVfxDashAlpha", "pipeVfxDashAdditive");
         Map<Long, String> v32Dispatched = new HashMap<>();
         Set<String> v32Closed = new java.util.HashSet<>();
         Set<String> v32Cleared = new java.util.HashSet<>();
@@ -1986,10 +1992,14 @@ public final class Mc264HooksTest {
             "pipeline(0x4000_0009) -> pipeV32Cutout");
         check("pipeV32Translucent".equals(v32Dispatched.get(0x4000_000AL)),
             "pipeline(0x4000_000A) -> pipeV32Translucent");
-        check(v32Closed.equals(v32PipeFields), "closeBuiltinPipelines() closes all 3 V32 pipelines: " + v32Closed);
-        check(v32Cleared.equals(v32PipeFields), "closeBuiltinPipelines() clears all 3 V32 pipelines: " + v32Cleared);
-        check(reservedCallsV32 && reservedConsts.containsAll(Set.of(16L, 0x4000_0001L, 0x4000_0005L)),
-            "isReservedBuiltinPipeline checks FIRST_USER_HANDLE, V32, UI48, and LOOK_GRADE: " + reservedConsts);
+        check("pipeVfxDashAlpha".equals(v32Dispatched.get(0x4000_000CL)),
+            "pipeline(0x4000_000C) -> pipeVfxDashAlpha");
+        check("pipeVfxDashAdditive".equals(v32Dispatched.get(0x4000_000DL)),
+            "pipeline(0x4000_000D) -> pipeVfxDashAdditive");
+        check(v32Closed.equals(v32PipeFields), "closeBuiltinPipelines() closes all V32 and dash pipelines: " + v32Closed);
+        check(v32Cleared.equals(v32PipeFields), "closeBuiltinPipelines() clears all V32 and dash pipelines: " + v32Cleared);
+        check(reservedCallsV32 && reservedConsts.containsAll(Set.of(16L, 0x4000_0001L, 0x4000_0005L, 0x4000_000CL, 0x4000_000DL)),
+            "isReservedBuiltinPipeline checks FIRST_USER_HANDLE, V32, dash, UI48, and LOOK_GRADE: " + reservedConsts);
         check(pipeRegGuarded && pipeDestroyGuarded, "registerPipeline and destroyPipeline guard reserved built-in pipelines");
         check(vfxGuardedBeforeCompile && postGuardedBeforeCompile,
             "drainResourceCommands checks isReservedBuiltinPipeline before compileCustomVfx and compilePostPass");
