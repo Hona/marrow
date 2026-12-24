@@ -310,15 +310,74 @@ public final class MetalBackend implements GpuBackend {
         }
     }
 
+    /**
+     * Fence-gated 4 MiB slab bump allocator for per-frame transient GPU memory.
+     * Eliminates per-upload {@code MTLBuffer} creation and guarantees slabs are only
+     * recycled after their {@link MetalFence} has signaled on the GPU.
+     */
     static final class MetalTransientMemory implements TransientMemory {
+        private static final long SLAB_BYTES = 4L * 1024L * 1024L;
+        private static final int SLAB_USAGE = GpuBuffer.USAGE_MAP_WRITE
+            | GpuBuffer.USAGE_COPY_SRC | GpuBuffer.USAGE_COPY_DST
+            | GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_INDEX
+            | GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER
+            | GpuBuffer.USAGE_INDIRECT_PARAMETERS;
+
+        private record InFlight(MetalFence fence, List<MetalBuffer> slabs, List<MetalBuffer> oversized) {}
+
         private final MetalDeviceBackend dev;
-        private final List<MetalBuffer> owned = new ArrayList<>();
+        private final List<MetalBuffer> freeSlabs = new ArrayList<>();
+        private final List<MetalBuffer> activeSlabs = new ArrayList<>();
+        private final List<MetalBuffer> activeOversized = new ArrayList<>();
+        private final List<InFlight> inFlight = new ArrayList<>();
+        private MetalBuffer curSlab;
+        private long curOffset;
 
         MetalTransientMemory(MetalDeviceBackend dev) { this.dev = dev; }
 
-        void reset() {
-            for (MetalBuffer b : owned) b.close();
-            owned.clear();
+        void onSubmit(MetalNative mtl) {
+            if (!activeSlabs.isEmpty() || !activeOversized.isEmpty()) {
+                MetalFence f = new MetalFence(mtl, mtl.createFence());
+                inFlight.add(new InFlight(f, new ArrayList<>(activeSlabs), new ArrayList<>(activeOversized)));
+                activeSlabs.clear();
+                activeOversized.clear();
+                curSlab = null;
+                curOffset = 0L;
+            }
+        }
+
+        void reclaimCompleted() {
+            int i = 0;
+            while (i < inFlight.size()) {
+                InFlight inf = inFlight.get(i);
+                if (inf.fence().awaitCompletion(0L)) {
+                    inf.fence().close();
+                    freeSlabs.addAll(inf.slabs());
+                    for (MetalBuffer ob : inf.oversized()) ob.close();
+                    inFlight.remove(i);
+                } else {
+                    i++;
+                }
+            }
+        }
+
+        void closeAll() {
+            for (InFlight inf : inFlight) {
+                inf.fence().close();
+                for (MetalBuffer b : inf.slabs()) b.close();
+                for (MetalBuffer b : inf.oversized()) b.close();
+            }
+            inFlight.clear();
+            for (MetalBuffer b : activeSlabs) b.close();
+            for (MetalBuffer b : activeOversized) b.close();
+            for (MetalBuffer b : freeSlabs) b.close();
+            activeSlabs.clear(); activeOversized.clear(); freeSlabs.clear();
+            curSlab = null; curOffset = 0L;
+        }
+
+        private static long alignUp(long v, long a) {
+            long mask = a - 1L;
+            return (v + mask) & ~mask;
         }
 
         @Override public ByteBuffer allocateCpu(long size, long align, long a, long b) {
@@ -328,9 +387,28 @@ public final class MetalBackend implements GpuBackend {
             return allocateGpuMapped(size, align, usage | GpuBuffer.USAGE_COPY_SRC | GpuBuffer.USAGE_MAP_WRITE, a, b);
         }
         @Override public GpuBufferSlice allocateGpu(long size, long align, int usage, long a, long b) {
-            MetalBuffer buf = (MetalBuffer) dev.createBuffer(null, usage | GpuBuffer.USAGE_COPY_DST, Math.max(1L, size));
-            owned.add(buf);
-            return buf.slice();
+            long need = Math.max(1L, size);
+            long effAlign = Math.max(256L, Long.highestOneBit(Math.max(1L, align)));
+            if (effAlign < align) effAlign <<= 1;
+            if (need > SLAB_BYTES) {
+                MetalBuffer ob = (MetalBuffer) dev.createBuffer(null, usage | SLAB_USAGE, need);
+                activeOversized.add(ob);
+                return ob.slice();
+            }
+            if (curSlab != null) {
+                long off = alignUp(curOffset, effAlign);
+                if (off + need <= SLAB_BYTES) {
+                    curOffset = off + need;
+                    return new GpuBufferSlice(curSlab, off, need);
+                }
+            }
+            reclaimCompleted();
+            curSlab = freeSlabs.isEmpty()
+                ? (MetalBuffer) dev.createBuffer(null, SLAB_USAGE, SLAB_BYTES)
+                : freeSlabs.remove(freeSlabs.size() - 1);
+            activeSlabs.add(curSlab);
+            curOffset = need;
+            return new GpuBufferSlice(curSlab, 0L, need);
         }
         @Override public GpuBufferSlice.MappedView allocateGpuMapped(long size, long align, int usage, long a, long b) {
             GpuBufferSlice sl = allocateGpu(size, align, usage | GpuBuffer.USAGE_MAP_WRITE, a, b);
@@ -358,10 +436,48 @@ public final class MetalBackend implements GpuBackend {
         }
     }
 
+    /**
+     * Defers uniform binding until draw time (matching {@code VulkanRenderPass.pushDescriptors})
+     * so {@code setUniform} may be called before or after {@code setPipeline} and every
+     * {@code TEXEL_BUFFER} always binds with its exact pipeline-declared {@link GpuFormat}.
+     */
     static final class MetalRenderPassBackend implements RenderPassBackend {
         private final MetalNative mtl;
+        private final Object[] uniforms = new Object[32];
         private MetalRenderPipeline currentPipe;
+        private boolean uniformsDirty;
+
         MetalRenderPassBackend(MetalNative mtl) { this.mtl = mtl; }
+
+        void resetForPass() {
+            java.util.Arrays.fill(uniforms, null);
+            currentPipe = null;
+            uniformsDirty = false;
+        }
+
+        private void flushUniforms() {
+            if (!uniformsDirty || currentPipe == null) return;
+            uniformsDirty = false;
+            int[] tfMap = currentPipe.texelFmtByBinding;
+            for (int slot = 0; slot < uniforms.length; slot++) {
+                Object value = uniforms[slot];
+                if (value == null) continue;
+                if (value instanceof GpuBufferSlice sl) {
+                    MetalBuffer mb = (MetalBuffer) sl.buffer();
+                    int tf = slot < tfMap.length ? tfMap[slot] : 0;
+                    if (tf != 0) mtl.setTexelBuffer(slot, mb.id, sl.offset(), sl.length(), tf);
+                    else if ((mb.usage() & GpuBuffer.USAGE_UNIFORM) != 0) mtl.setUniformBuffer(slot, mb.id, sl.offset(), sl.length());
+                } else if (value instanceof MetalBuffer mb) {
+                    int tf = slot < tfMap.length ? tfMap[slot] : 0;
+                    if (tf != 0) mtl.setTexelBuffer(slot, mb.id, 0L, mb.size(), tf);
+                    else if ((mb.usage() & GpuBuffer.USAGE_UNIFORM) != 0) mtl.setUniformBuffer(slot, mb.id, 0L, mb.size());
+                } else if (value instanceof TextureViewAndSampler tvs) {
+                    mtl.setUniformTexture(slot, ((MetalTextureView) tvs.view()).id, ((MetalSampler) tvs.sampler()).id);
+                } else {
+                    throw new UnsupportedOperationException("Unsupported Metal uniform value: " + value.getClass().getName());
+                }
+            }
+        }
 
         @Override public void nextSubpass() { throw new UnsupportedOperationException("Metal backend does not support multi-subpass"); }
         @Override public void pushDebugGroup(Supplier<String> label) {}
@@ -369,30 +485,14 @@ public final class MetalBackend implements GpuBackend {
         @Override public void setPipeline(BackendRenderPipeline pipe) {
             currentPipe = (MetalRenderPipeline) pipe;
             mtl.setPipeline(currentPipe.id);
-        }
-        private void bindBuf(int slot, MetalBuffer mb, long off, long len) {
-            int tf = (currentPipe != null && slot >= 0 && slot < currentPipe.texelFmtByBinding.length)
-                ? currentPipe.texelFmtByBinding[slot] : 0;
-            if (tf != 0) {
-                mtl.setTexelBuffer(slot, mb.id, off, len, tf);
-            } else if ((mb.usage() & GpuBuffer.USAGE_UNIFORM) == 0 && (mb.usage() & GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER) != 0) {
-                // Default to RGBA32_UINT if bound before setPipeline.
-                mtl.setTexelBuffer(slot, mb.id, off, len, MetalNative.mapFormat(GpuFormat.RGBA32_UINT));
-            } else {
-                mtl.setUniformBuffer(slot, mb.id, off, len);
-            }
+            uniformsDirty = true;
         }
         @Override public void setUniform(int slot, Object value) {
-            if (value == null) return;
-            if (value instanceof GpuBufferSlice sl) {
-                bindBuf(slot, (MetalBuffer) sl.buffer(), sl.offset(), sl.length());
-            } else if (value instanceof MetalBuffer mb) {
-                bindBuf(slot, mb, 0L, mb.size());
-            } else if (value instanceof TextureViewAndSampler tvs) {
-                mtl.setUniformTexture(slot, ((MetalTextureView) tvs.view()).id, ((MetalSampler) tvs.sampler()).id);
-            } else {
-                throw new UnsupportedOperationException("Unsupported Metal uniform value: " + (value == null ? "null" : value.getClass().getName()));
+            if (slot < 0 || slot >= uniforms.length) {
+                throw new IllegalArgumentException("Metal uniform slot out of range: " + slot);
             }
+            uniforms[slot] = value;
+            uniformsDirty = true;
         }
         @Override public void pushConstants(ByteBuffer data) { mtl.pushConstants(data); }
         @Override public void setViewport(int x, int y, int w, int h) { mtl.setViewport(x, y, w, h); }
@@ -404,7 +504,7 @@ public final class MetalBackend implements GpuBackend {
         @Override public void setIndexBuffer(GpuBuffer buf, IndexType ty) {
             mtl.setIndexBuffer(((MetalBuffer) buf).id, ty == IndexType.SHORT ? 0 : 1);
         }
-        @Override public void drawIndexed(int ic, int inst, int fi, int vo, int fInst) { mtl.drawIndexed(ic, inst, fi, vo, fInst); }
+        @Override public void drawIndexed(int ic, int inst, int fi, int vo, int fInst) { flushUniforms(); mtl.drawIndexed(ic, inst, fi, vo, fInst); }
         @Override public void multiDrawIndexed(IntBuffer cmds, int a, int b, int c) {
             throw new UnsupportedOperationException("multiDrawDirectInterleaved is disabled on Metal");
         }
@@ -412,9 +512,10 @@ public final class MetalBackend implements GpuBackend {
             throw new UnsupportedOperationException("multiDrawDirectSeparate is disabled on Metal");
         }
         @Override public void drawIndexedIndirect(GpuBufferSlice args, int count) {
+            flushUniforms();
             mtl.drawIndexedIndirect(((MetalBuffer) args.buffer()).id, args.offset(), args.length(), count);
         }
-        @Override public void draw(int vc, int ic, int fv, int fi) { mtl.draw(vc, ic, fv, fi); }
+        @Override public void draw(int vc, int ic, int fv, int fi) { flushUniforms(); mtl.draw(vc, ic, fv, fi); }
         @Override public void multiDraw(IntBuffer cmds, int a, int b, int c) {
             throw new UnsupportedOperationException("multiDrawDirectInterleaved is disabled on Metal");
         }
@@ -422,6 +523,7 @@ public final class MetalBackend implements GpuBackend {
             throw new UnsupportedOperationException("multiDrawDirectSeparate is disabled on Metal");
         }
         @Override public void drawIndirect(GpuBufferSlice args, int count) {
+            flushUniforms();
             mtl.drawIndirect(((MetalBuffer) args.buffer()).id, args.offset(), args.length(), count);
         }
         @Override public void writeTimestamp(GpuQueryPool pool, int idx) {}
@@ -431,14 +533,17 @@ public final class MetalBackend implements GpuBackend {
         private final MetalNative mtl;
         private final MetalTransientMemory transientMem;
         private final MetalRenderPassBackend pass;
+        private final Arena scratchArena = Arena.ofAuto();
+        private final MemorySegment rpDescScratch = scratchArena.allocate(48, 8);
+        private final MemorySegment colorAttScratch = scratchArena.allocate(32L * 8L, 8);
 
         MetalCommandEncoderBackend(MetalDeviceBackend dev) {
             this.mtl = dev.mtl;
-            this.transientMem = new MetalTransientMemory(dev);
+            this.transientMem = dev.transientMem;
             this.pass = new MetalRenderPassBackend(dev.mtl);
         }
 
-        @Override public void submit() { mtl.submit(); transientMem.reset(); }
+        @Override public void submit() { transientMem.onSubmit(mtl); mtl.submit(); transientMem.reclaimCompleted(); }
         @Override public TransientMemory transientMemory() { return transientMem; }
 
         @Override public RenderPassBackend createRenderPass(RenderPassDescriptor desc) {
@@ -450,9 +555,9 @@ public final class MetalBackend implements GpuBackend {
                 if (fmt.hasDepthAspect() || fmt.hasStencilAspect()) depth = a;
                 else colors.add(a);
             }
-            try (Arena arena = Arena.ofConfined()) {
+            {
                 // MsysMtlRenderPassDesc (48 B): 4*u32(0..16), u64 depthView(16), u32 dLoad(24), u32 dStore(28), f64 clearDepth(32), u32 clearStencil(40), pad(44)
-                MemorySegment rd = arena.allocate(48, 8);
+                MemorySegment rd = rpDescScratch;
                 rd.fill((byte) 0);
                 var ra = desc.renderArea();
                 rd.set(ValueLayout.JAVA_INT, 0, ra.x());
@@ -467,7 +572,7 @@ public final class MetalBackend implements GpuBackend {
                     rd.set(ValueLayout.JAVA_INT, 40, depth.clearValue() != null ? Byte.toUnsignedInt(depth.clearValue().stencil()) : 0);
                 }
                 // MsysMtlColorAtt (32 B each): u64 view(0), u32 load(8), u32 store(12), 4*f32 clear(16..32)
-                MemorySegment cs = colors.isEmpty() ? MemorySegment.NULL : arena.allocate(32L * colors.size(), 8);
+                MemorySegment cs = colors.isEmpty() ? MemorySegment.NULL : colorAttScratch;
                 for (int i = 0; i < colors.size(); i++) {
                     var ca = colors.get(i);
                     long o = 32L * i;
@@ -482,6 +587,7 @@ public final class MetalBackend implements GpuBackend {
                 }
                 mtl.beginRenderPass(rd, cs, colors.size());
             }
+            pass.resetForPass();
             return pass;
         }
 
@@ -526,11 +632,13 @@ public final class MetalBackend implements GpuBackend {
 
     static final class MetalDeviceBackend implements GpuDeviceBackend {
         final MetalNative mtl;
+        final MetalTransientMemory transientMem;
         private final boolean debug;
         private final DeviceInfo info;
 
         MetalDeviceBackend(MetalNative mtl, GpuDebugOptions debugOpts) {
             this.mtl = mtl;
+            this.transientMem = new MetalTransientMemory(this);
             this.debug = debugOpts != null && debugOpts.useValidationLayers();
             int fm = mtl.featuresMask();
             DeviceFeatures feats = new DeviceFeatures(
@@ -681,7 +789,7 @@ public final class MetalBackend implements GpuBackend {
             return () -> pipe;
         }
 
-        @Override public void close() { mtl.shutdown(); }
+        @Override public void close() { transientMem.closeAll(); mtl.shutdown(); }
         @Override public GpuQueryPool createTimestampQueryPool(int size) { return new MetalQueryPool(size); }
         @Override public long getTimestampCalibrationOffset() { return 0L; }
         @Override public DeviceInfo getDeviceInfo() { return info; }
