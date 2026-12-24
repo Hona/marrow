@@ -54,6 +54,8 @@ public final class RenderAccelState {
     public static final boolean DISABLE_FE_DEDUP;
     public static final boolean DISABLE_VK_DEDUP;
     public static final boolean DISABLE_ASYNC_PRESENT;
+    public static final boolean DISABLE_ASYNC_DXGI_PRESENT;
+    public static final boolean DISABLE_FAST_FENCE_POLL;
     public static final boolean DISABLE_IN_FLIGHT_3;
     public static final boolean DISABLE_DEAD_CLEARS;
     public static final boolean DISABLE_SKY_CACHE;
@@ -62,6 +64,8 @@ public final class RenderAccelState {
     public static final boolean DISABLE_SDL_EVENT;
     public static final boolean DISABLE_CLOUD_UBO;
     public static final boolean DISABLE_BLIT_SKY_DEPTH;
+    public static final boolean DISABLE_MOVING_BLOCK;
+    public static final boolean DISABLE_DEBUG_OVERLAY;
 
     /** Dynamic activation gate; {@code false} by default on bare Marrow. */
     public static volatile boolean stateDedup = FORCE;
@@ -104,6 +108,14 @@ public final class RenderAccelState {
     public static long debugCallsSkipped;
     public static long asyncPresents;
     public static long asyncPresentWaits;
+    public static long asyncDxgiPresents;
+    public static long asyncDxgiPresentWaits;
+    public static long fastFencePolls;
+    public static long fastFencePollHits;
+    public static long feUniformRepushFast;
+    public static long movingBlockHits;
+    public static long movingBlockMisses;
+    public static long debugOverlaySkipped;
     public static long sdlEventReuses;
 
     private static final int CLOT_HEADER_BYTES = 64;
@@ -134,6 +146,8 @@ public final class RenderAccelState {
         boolean lowCpu = Runtime.getRuntime().availableProcessors() <= 2
             && !Boolean.getBoolean("marrow.accel.async_present");
         DISABLE_ASYNC_PRESENT = all || disabled.contains("async_present") || lowCpu;
+        DISABLE_ASYNC_DXGI_PRESENT = all || disabled.contains("async_dxgi_present");
+        DISABLE_FAST_FENCE_POLL = all || disabled.contains("fast_fence_poll");
         DISABLE_IN_FLIGHT_3 = all || disabled.contains("in_flight_3");
         DISABLE_DEAD_CLEARS = all || disabled.contains("dead_clears");
         DISABLE_SKY_CACHE = all || disabled.contains("sky_cache");
@@ -142,6 +156,8 @@ public final class RenderAccelState {
         DISABLE_SDL_EVENT = all || disabled.contains("sdl_event");
         DISABLE_CLOUD_UBO = all || disabled.contains("cloud_ubo");
         DISABLE_BLIT_SKY_DEPTH = all || disabled.contains("blit_sky_depth");
+        DISABLE_MOVING_BLOCK = all || disabled.contains("moving_block");
+        DISABLE_DEBUG_OVERLAY = all || disabled.contains("debug_overlay");
 
         if (STATS) {
             Thread hook = new Thread(RenderAccelState::printStatsOnce, "marrow-accel-stats");
@@ -373,7 +389,12 @@ public final class RenderAccelState {
             + " descSkip=" + descUpdatesSkipped
             + " vkStateSkip=" + vkStateSkipped
             + " dbgSkip=" + debugCallsSkipped
+            + " feRepush=" + feUniformRepushFast
+            + " movBlk(hit=" + movingBlockHits + ",miss=" + movingBlockMisses + ")"
+            + " dbgOvSkip=" + debugOverlaySkipped
+            + " fencePoll(n=" + fastFencePolls + ",hit=" + fastFencePollHits + ")"
             + " sdlReuse=" + sdlEventReuses
-            + " asyncPresent(n=" + asyncPresents + ",waits=" + asyncPresentWaits + ")";
+            + " asyncPresent(n=" + asyncPresents + ",waits=" + asyncPresentWaits + ")"
+            + " asyncDxgiPresent(n=" + asyncDxgiPresents + ",waits=" + asyncDxgiPresentWaits + ")";
     }
 }

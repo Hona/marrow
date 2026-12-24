@@ -830,7 +830,10 @@ public final class BenchProbeAgent {
             }
             return v;
         }
-        /** Parses bench.probe.minChunks (non-negative integer or "auto" -> (2*min(rd,32)-1)^2), returning 0 when unset or invalid. */
+        /**
+         * Parses bench.probe.minChunks (non-negative integer or "auto" -> circular inner-ring
+         * ChunkTrackingView.isWithinDistance count with buffer 1 for min(rd, 32)), returning 0 when unset or invalid.
+         */
         public static int parseMinChunks(String raw, int rd) {
             if (raw == null) return 0;
             String trimmed = raw.trim();
@@ -840,9 +843,7 @@ public final class BenchProbeAgent {
                     warn("bench.probe.minChunks=auto ignored because bench.probe.rd is unset", null);
                     return 0;
                 }
-                int effRd = Math.min(rd, AUTO_MIN_CHUNKS_MAX_RD);
-                int side = Math.max(1, 2 * effRd - 1);
-                return side * side;
+                return circularChunkCount(Math.min(rd, AUTO_MIN_CHUNKS_MAX_RD), 1);
             }
             int v;
             try { v = Integer.parseInt(trimmed); } catch (NumberFormatException e) {
@@ -854,6 +855,21 @@ public final class BenchProbeAgent {
                 return 0;
             }
             return Math.min(v, MAX_MIN_CHUNKS);
+        }
+        /** Counts chunks matching ChunkTrackingView.isWithinDistance (dx = max(0, |x| - buf), dx^2 + dz^2 < r^2). */
+        private static int circularChunkCount(int r, int buf) {
+            int limit = r + buf;
+            int r2 = r * r;
+            int count = 0;
+            for (int x = -limit; x <= limit; x++) {
+                int dx = Math.max(0, Math.abs(x) - buf);
+                int dx2 = dx * dx;
+                for (int z = -limit; z <= limit; z++) {
+                    int dz = Math.max(0, Math.abs(z) - buf);
+                    if (dx2 + dz * dz < r2) count++;
+                }
+            }
+            return count;
         }
         /** Parses bench.probe.panDegPerSec (finite degrees/sec in [-36000, 36000]), returning 0.0 when unset or invalid. */
         public static double parsePanDegPerSec(String raw) {

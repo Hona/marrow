@@ -8449,7 +8449,9 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         }
     }
 
-    if hook_bit == wire.HOOK_FRAME_END {
+    let tick_clears_input: bool = hook_bit == wire.HOOK_CLIENT_TICK
+        && (core.active_hooks_mask & wire.HOOK_FRAME_END) == 0u64
+    if hook_bit == wire.HOOK_FRAME_END || tick_clears_input {
         if bh != 0u64 {
             let b_k_bx73: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_k_sl73: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_k_bx73)

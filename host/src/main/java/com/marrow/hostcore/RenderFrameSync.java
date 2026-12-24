@@ -1,6 +1,7 @@
 package com.marrow.hostcore;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Objects;
 
@@ -822,27 +823,25 @@ public final class RenderFrameSync {
     }
 
     private static void putIntLe(ByteBuffer buf, int offset, int value) {
-        buf.put(offset, (byte) (value & 0xFF));
-        buf.put(offset + 1, (byte) ((value >>> 8) & 0xFF));
-        buf.put(offset + 2, (byte) ((value >>> 16) & 0xFF));
-        buf.put(offset + 3, (byte) ((value >>> 24) & 0xFF));
+        buf.putInt(offset, buf.order() == ByteOrder.LITTLE_ENDIAN ? value : Integer.reverseBytes(value));
     }
 
     private static void putFloatLe(ByteBuffer buf, int offset, float value) {
-        putIntLe(buf, offset, Float.floatToIntBits(value));
+        if (buf.order() == ByteOrder.LITTLE_ENDIAN) {
+            buf.putFloat(offset, value);
+        } else {
+            buf.putInt(offset, Integer.reverseBytes(Float.floatToIntBits(value)));
+        }
     }
 
     private static void putDoubleLe(ByteBuffer buf, int offset, double value) {
         long bits = Double.doubleToLongBits(value);
-        putIntLe(buf, offset, (int) bits);
-        putIntLe(buf, offset + 4, (int) (bits >>> 32));
+        buf.putLong(offset, buf.order() == ByteOrder.LITTLE_ENDIAN ? bits : Long.reverseBytes(bits));
     }
 
     private static int getIntLe(ByteBuffer buf, int offset) {
-        return (buf.get(offset) & 0xFF)
-                | ((buf.get(offset + 1) & 0xFF) << 8)
-                | ((buf.get(offset + 2) & 0xFF) << 16)
-                | ((buf.get(offset + 3) & 0xFF) << 24);
+        int raw = buf.getInt(offset);
+        return buf.order() == ByteOrder.LITTLE_ENDIAN ? raw : Integer.reverseBytes(raw);
     }
 
     private static float getFloatLe(ByteBuffer buf, int offset) {
@@ -850,8 +849,7 @@ public final class RenderFrameSync {
     }
 
     private static double getDoubleLe(ByteBuffer buf, int offset) {
-        long lo = getIntLe(buf, offset) & 0xFFFFFFFFL;
-        long hi = getIntLe(buf, offset + 4) & 0xFFFFFFFFL;
-        return Double.longBitsToDouble(lo | (hi << 32));
+        long raw = buf.getLong(offset);
+        return Double.longBitsToDouble(buf.order() == ByteOrder.LITTLE_ENDIAN ? raw : Long.reverseBytes(raw));
     }
 }

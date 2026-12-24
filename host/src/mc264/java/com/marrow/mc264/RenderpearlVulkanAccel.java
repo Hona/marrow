@@ -24,6 +24,8 @@ import com.mojang.renderpearl.backend.vulkan.init.FeatureSet;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanFeature;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct;
 import com.mojang.renderpearl.util.TextureViewAndSampler;
+import com.mojang.renderpearl.util.dx.DXUtils;
+import com.mojang.renderpearl.util.dx.dxgi.DXGISwapchain3;
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2LongLinkedOpenHashMap;
@@ -353,9 +355,67 @@ public final class RenderpearlVulkanAccel {
 
     /** {@code HEAD} on {@code VulkanCommandEncoder.destroy()}. */
     public static void onEncoderDestroy() {
+        drainAsyncDxgiPresent();
         drainAsyncPresent();
         resetBarrierState();
         activeVkPass = null;
+    }
+
+    // =========================================================================
+    // Fast non-blocking (timeout == 0) timeline-semaphore poll
+    // =========================================================================
+
+    private static final ThreadLocal<LongBuffer> SEM_COUNTER_SCRATCH =
+        ThreadLocal.withInitial(() -> ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder()).asLongBuffer());
+    private static volatile Thread semPollOwnerThread;
+    private static long semPollOwnerAddr;
+
+    /**
+     * Polls {@code VulkanCommandEncoder.submitSemaphore} via {@code vkGetSemaphoreCounterValue}
+     * for {@code timeoutNs == 0L} checks, avoiding {@code vkWaitSemaphores} and
+     * {@code VkSemaphoreWaitInfo} setup. Returns {@code -1L} when disabled so the caller falls
+     * through to vanilla {@code vkWaitSemaphores}.
+     */
+    public static long pollSubmitSemaphore(VulkanDevice device, long semaphore, long target) {
+        if (!RenderAccelState.stateDedup || RenderAccelState.DISABLE_FAST_FENCE_POLL
+            || device == null || semaphore == 0L) {
+            return -1L;
+        }
+        VkDevice vkDev = device.vkDevice();
+        if (vkDev == null) {
+            return -1L;
+        }
+        Thread cur = Thread.currentThread();
+        Thread owner = semPollOwnerThread;
+        long addr;
+        if (owner == cur && semPollOwnerAddr != 0L) {
+            addr = semPollOwnerAddr;
+        } else {
+            LongBuffer buf = SEM_COUNTER_SCRATCH.get();
+            addr = MemoryUtil.memAddress(buf);
+            if (owner == null) {
+                synchronized (SEM_COUNTER_SCRATCH) {
+                    if (semPollOwnerThread == null) {
+                        semPollOwnerAddr = addr;
+                        semPollOwnerThread = cur;
+                    }
+                }
+            }
+        }
+        int rc = VK12.nvkGetSemaphoreCounterValue(vkDev, semaphore, addr);
+        if (rc != VK12.VK_SUCCESS) {
+            VulkanUtils.crashIfFailure(device, rc, "Failed to query semaphore counter value");
+            return -1L;
+        }
+        long value = MemoryUtil.memGetLong(addr);
+        if (value < 0L) {
+            return -1L;
+        }
+        RenderAccelState.fastFencePolls++;
+        if (value >= target) {
+            RenderAccelState.fastFencePollHits++;
+        }
+        return value;
     }
 
     /** {@code HEAD} on {@code VulkanCommandEncoder.createRenderPass(RenderPassDescriptor)}. */
@@ -1659,11 +1719,16 @@ public final class RenderpearlVulkanAccel {
         info.pImageIndices(pIdx);
         try {
             while (true) {
-                while (!presentBusy) {
-                    if (presentStop) {
-                        return;
+                if (!presentBusy) {
+                    for (int spin = 0; spin < 256 && !presentBusy && !presentStop; spin++) {
+                        Thread.onSpinWait();
                     }
-                    LockSupport.park();
+                    while (!presentBusy) {
+                        if (presentStop) {
+                            return;
+                        }
+                        LockSupport.park();
+                    }
                 }
                 VkQueue q = reqQueue;
                 VulkanDevice dev = reqDevice;
@@ -1880,11 +1945,181 @@ public final class RenderpearlVulkanAccel {
     }
 
     // =========================================================================
+    // (k) Bounded 1-slot async D3D12GpuSurface / DXGISwapchain3.present()
+    // =========================================================================
+
+    private static final Object DXGI_PRESENT_LOCK = new Object();
+    private static volatile Thread dxgiPresentThread;
+    private static volatile boolean dxgiPresentStop;
+    private static volatile boolean dxgiPresentBusy;
+    private static volatile boolean dxgiHasCompletedResult;
+    private static volatile Thread dxgiWaitingThread;
+
+    // 1-slot request (written before volatile dxgiPresentBusy = true).
+    private static DXGISwapchain3 dxgiReqSwapchain;
+    private static int dxgiReqSyncInterval;
+    private static int dxgiReqFlags;
+
+    // 1-slot result (written before volatile dxgiPresentBusy = false).
+    private static int dxgiCompletedHr;
+    private static Throwable dxgiCompletedThrowable;
+
+    private static boolean asyncDxgiPresentEnabled() {
+        return RenderAccelState.stateDedup
+            && !RenderAccelState.DISABLE_ASYNC_PRESENT
+            && !RenderAccelState.DISABLE_ASYNC_DXGI_PRESENT;
+    }
+
+    private static void ensureDxgiPresentThread() {
+        Thread t = dxgiPresentThread;
+        if (t != null && t.isAlive()) {
+            return;
+        }
+        synchronized (DXGI_PRESENT_LOCK) {
+            t = dxgiPresentThread;
+            if (t != null && t.isAlive()) {
+                return;
+            }
+            dxgiPresentStop = false;
+            t = new Thread(RenderpearlVulkanAccel::dxgiPresentLoop, "marrow-dxgi-present");
+            t.setDaemon(true);
+            t.setPriority(Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1));
+            dxgiPresentThread = t;
+            t.start();
+        }
+    }
+
+    private static void dxgiPresentLoop() {
+        while (true) {
+            if (!dxgiPresentBusy) {
+                for (int spin = 0; spin < 256 && !dxgiPresentBusy && !dxgiPresentStop; spin++) {
+                    Thread.onSpinWait();
+                }
+                while (!dxgiPresentBusy) {
+                    if (dxgiPresentStop) {
+                        return;
+                    }
+                    LockSupport.park();
+                }
+            }
+            DXGISwapchain3 sc = dxgiReqSwapchain;
+            int syncInterval = dxgiReqSyncInterval;
+            int flags = dxgiReqFlags;
+            dxgiReqSwapchain = null;
+            int hr = 0;
+            Throwable err = null;
+            try {
+                hr = sc.present(syncInterval, flags);
+            } catch (Throwable t) {
+                err = t;
+            } finally {
+                dxgiCompletedHr = hr;
+                dxgiCompletedThrowable = err;
+                dxgiHasCompletedResult = true;
+                dxgiPresentBusy = false;
+                Thread w = dxgiWaitingThread;
+                if (w != null) {
+                    LockSupport.unpark(w);
+                }
+            }
+        }
+    }
+
+    /**
+     * Waits for any in-flight {@code DXGISwapchain3.present} on {@code marrow-dxgi-present} to
+     * finish and propagates any failure HRESULT or exception identically to
+     * {@code D3D12GpuSurface.present()}. Called before {@code blitFromTexture}, {@code configure},
+     * {@code destroySwapchain}, {@code close}, and {@code VulkanDevice.close}.
+     */
+    public static void drainAsyncDxgiPresent() {
+        if (!dxgiPresentBusy && !dxgiHasCompletedResult) {
+            return;
+        }
+        synchronized (DXGI_PRESENT_LOCK) {
+            if (dxgiPresentBusy) {
+                RenderAccelState.asyncDxgiPresentWaits++;
+                dxgiWaitingThread = Thread.currentThread();
+                try {
+                    for (int i = 0; i < 512 && dxgiPresentBusy; i++) {
+                        Thread.onSpinWait();
+                    }
+                    while (dxgiPresentBusy) {
+                        LockSupport.parkNanos(1_000_000L);
+                    }
+                } finally {
+                    dxgiWaitingThread = null;
+                }
+            }
+            if (dxgiHasCompletedResult) {
+                dxgiHasCompletedResult = false;
+                Throwable err = dxgiCompletedThrowable;
+                dxgiCompletedThrowable = null;
+                int hr = dxgiCompletedHr;
+                dxgiCompletedHr = 0;
+                if (err != null) {
+                    if (err instanceof Error e) throw e;
+                    if (err instanceof RuntimeException re) throw re;
+                    throw new RuntimeException("Async DXGISwapchain3.present failed", err);
+                }
+                if (hr < 0) {
+                    DXUtils.crashIfFailure(hr);
+                }
+            }
+        }
+    }
+
+    /** {@code HEAD} on {@code D3D12GpuSurface.destroySwapchain()} (drains DXGI and Vulkan presents). */
+    public static void onDxgiDestroySwapchain() {
+        drainAsyncDxgiPresent();
+        drainAsyncPresent();
+    }
+
+    /**
+     * {@code REDIRECT_INVOKE} on {@code DXGISwapchain3.present(int, int)} in
+     * {@code D3D12GpuSurface.present()}. Strictly 1-to-1 (never drops or skips a frame).
+     */
+    public static int dxgiPresent(DXGISwapchain3 swapchain, int syncInterval, int flags) {
+        drainAsyncDxgiPresent();
+        if (!asyncDxgiPresentEnabled() || swapchain == null) {
+            return swapchain.present(syncInterval, flags);
+        }
+        ensureDxgiPresentThread();
+        synchronized (DXGI_PRESENT_LOCK) {
+            dxgiReqSwapchain = swapchain;
+            dxgiReqSyncInterval = syncInterval;
+            dxgiReqFlags = flags;
+            dxgiPresentBusy = true;
+        }
+        RenderAccelState.asyncDxgiPresents++;
+        LockSupport.unpark(dxgiPresentThread);
+        return 0;
+    }
+
+    private static void shutdownAsyncDxgiPresent() {
+        drainAsyncDxgiPresent();
+        Thread t;
+        synchronized (DXGI_PRESENT_LOCK) {
+            t = dxgiPresentThread;
+            dxgiPresentStop = true;
+            dxgiPresentThread = null;
+        }
+        if (t != null) {
+            LockSupport.unpark(t);
+            try {
+                t.join(2000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    // =========================================================================
     // VulkanDevice shutdown cleanup
     // =========================================================================
 
     /** {@code HEAD} on {@code VulkanDevice.close()} (before {@code commandEncoder.destroy()}). */
     public static void onDeviceCloseHead(VulkanDevice device) {
+        shutdownAsyncDxgiPresent();
         shutdownAsyncPresent();
         if (device == null) {
             return;

@@ -25,6 +25,10 @@ import com.marrow.hostcore.Xxh64;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.Window;
 import java.io.IOException;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import org.lwjgl.sdl.SDLKeyboard;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -438,6 +442,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final String[] cachedActionKeyNames = new String[HostAbi.ACTION_COUNT];
     /** {@code InputConstants.Key} by action, held as {@code Object[]} so a dedicated server never loads that type. */
     private final Object[] cachedActionKeys = new Object[HostAbi.ACTION_COUNT];
+    private MemorySegment sdlNumKeysBuf;
+    private long sdlKeyStateAddr;
+    private int sdlKeyStateLen;
+    private MemorySegment sdlKeyStateSeg;
     private int physicalMouseButtons;
     private int lastSentRawActions;
     private int lastSentYawBits;
@@ -830,11 +838,43 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return resolved;
     }
 
+    /**
+     * Reads SDL's persistent keyboard-state array via {@code nSDL_GetKeyboardState} into a cached
+     * {@link MemorySegment}, avoiding the per-key {@code DirectByteBuffer} wrapper allocated by
+     * {@code InputConstants.isKeyDown}.
+     */
+    @SuppressWarnings("restricted")
+    private MemorySegment acquireSdlKeyboardState() {
+        MemorySegment numBuf = sdlNumKeysBuf;
+        if (numBuf == null) {
+            numBuf = Arena.global().allocate(ValueLayout.JAVA_INT);
+            sdlNumKeysBuf = numBuf;
+        }
+        long addr = SDLKeyboard.nSDL_GetKeyboardState(numBuf.address());
+        if (addr == 0L) {
+            return null;
+        }
+        int len = numBuf.get(ValueLayout.JAVA_INT, 0L);
+        if (len <= 0) {
+            return null;
+        }
+        MemorySegment seg = sdlKeyStateSeg;
+        if (seg == null || addr != sdlKeyStateAddr || len != sdlKeyStateLen) {
+            seg = MemorySegment.ofAddress(addr).reinterpret(len);
+            sdlKeyStateAddr = addr;
+            sdlKeyStateLen = len;
+            sdlKeyStateSeg = seg;
+        }
+        return seg;
+    }
+
     private int samplePhysicalActionMask(Minecraft mc) {
         if (mc == null || mc.options == null || mc.player == null || isScreenOpen(mc)) {
             return 0;
         }
         int mask = 0;
+        MemorySegment keyState = null;
+        boolean keyStateFetched = false;
         for (int i = 0; i < HostAbi.ACTION_COUNT; i++) {
             KeyMapping km = actionKeyMapping(mc.options, i);
             InputConstants.Key key = resolveBoundKey(i, km);
@@ -844,7 +884,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             boolean down = false;
             if (key.getType() == InputConstants.Type.KEYBOARD) {
                 int code = key.getValue();
-                down = code >= 0 && code < SDL_SCANCODE_LIMIT && InputConstants.isKeyDown(code);
+                if (code >= 0 && code < SDL_SCANCODE_LIMIT) {
+                    if (!keyStateFetched) {
+                        keyState = acquireSdlKeyboardState();
+                        keyStateFetched = true;
+                    }
+                    down = keyState != null && code < sdlKeyStateLen
+                        && keyState.get(ValueLayout.JAVA_BYTE, code) != 0;
+                }
             } else if (key.getType() == InputConstants.Type.MOUSE) {
                 int btn = key.getValue();
                 down = btn >= 0 && btn < 32 && (physicalMouseButtons & (1 << btn)) != 0;
@@ -3849,6 +3896,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if ((mask & perfBits) == 0L || !runtime.isInitialized()) {
             return;
         }
+        if (client != null) {
+            worldBridge.syncCamera(client, runtime.renderFrameSync());
+            runtime.flushRenderToHostFrame();
+        }
         long meshEp = RenderpearlTerrainAccel.meshUploadEpoch;
         if (meshEp != lastDispatchedMeshEpoch) {
             lastDispatchedMeshEpoch = meshEp;
@@ -4602,11 +4653,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.syncPerfAccelHooks();
             ad.syncViewport(ad.client);
             boolean renderActive = ad.runtime.isRenderFrameActive() || ad.runtime.isAgentEnabled();
-            if (renderActive || (ad.runtime.activeHooksMask() & (HostAbi.HOOK_INPUT | HostAbi.HOOK_CLIENT_TICK)) != 0L) {
+            if (renderActive) {
                 ad.syncScreenOpenFlag(ad.client);
                 ad.syncLogicalInput(ad.client);
-            }
-            if (renderActive) {
                 ad.audio.syncBeforeHooks(ad.client);
                 ad.worldBridge.syncCamera(ad.client, ad.runtime.renderFrameSync());
             }
@@ -4756,6 +4805,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private boolean dispatchInput(int kind, int mods, int a, int b, int c) {
+        if (!runtime.isRenderFrameActive() && !runtime.isAgentEnabled()) {
+            syncScreenOpenFlag(client);
+            syncLogicalInput(client);
+        }
         runtime.pushClientEvent(kind, mods, a, b, c);
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
         runtime.syncClientOutputs(out);

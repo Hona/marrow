@@ -20,6 +20,9 @@ import java.lang.classfile.TypeKind;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.LoadInstruction;
+import java.lang.classfile.instruction.NewObjectInstruction;
+import java.lang.classfile.instruction.StackInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
@@ -75,6 +78,8 @@ public final class Mc264RenderAccelHooks {
     public static final String CLS_PROJ_MAT_BUF = "net/minecraft/client/renderer/ProjectionMatrixBuffer";
     public static final String CLS_GLOBAL_SETTINGS = "net/minecraft/client/renderer/GlobalSettingsUniform";
     public static final String CLS_CLOUD_RENDERER = "net/minecraft/client/renderer/CloudRenderer";
+    public static final String CLS_MOVING_BLOCK_RENDERER =
+        "net/minecraft/client/renderer/feature/MovingBlockFeatureRenderer";
     public static final String CLS_LIGHTMAP = "net/minecraft/client/renderer/Lightmap";
 
     // Shared descriptor fragments
@@ -354,7 +359,17 @@ public final class Mc264RenderAccelHooks {
                 VK_ACCEL, "onSurfaceReset", "()V")
         )),
         Map.entry(CLS_D3D12_SURFACE, List.of(
-            Hook.head("destroySwapchain", "()V", VK_ACCEL, "drainAsyncPresent", "()V")
+            Hook.head("blitFromTexture",
+                "(Lcom/mojang/renderpearl/backend/api/CommandEncoderBackend;" + D_GPU_TEX_VIEW + ")V",
+                VK_ACCEL, "drainAsyncDxgiPresent", "()V"),
+            Hook.head("configure", "(Lcom/mojang/renderpearl/api/device/GpuSurface$Configuration;)V",
+                VK_ACCEL, "drainAsyncDxgiPresent", "()V"),
+            Hook.head("destroySwapchain", "()V", VK_ACCEL, "onDxgiDestroySwapchain", "()V"),
+            Hook.head("close", "()V", VK_ACCEL, "drainAsyncDxgiPresent", "()V"),
+            Hook.redirectInvoke("present", "()V",
+                InvokeMatch.all("com/mojang/renderpearl/util/dx/dxgi/DXGISwapchain3", "present", "(II)I"),
+                VK_ACCEL, "dxgiPresent",
+                "(Lcom/mojang/renderpearl/util/dx/dxgi/DXGISwapchain3;II)I")
         )),
 
         // ---- FrontendRenderPass: (i) backend-agnostic pipeline & uniform dedup ----
@@ -510,6 +525,29 @@ public final class Mc264RenderAccelHooks {
             Hook.redirectInvoke("pollEvents", "()V",
                 InvokeMatch.all("org/lwjgl/sdl/SDL_Event", "close", "()V"),
                 FRAME_ACCEL, "releaseSdlEvent", "(Lorg/lwjgl/sdl/SDL_Event;)V")
+        )),
+        Map.entry(CLS_MOVING_BLOCK_RENDERER, List.of(
+            Hook.headVeto("buildGroup",
+                "(Lnet/minecraft/client/renderer/feature/FeatureFrameContext;Ljava/util/List;)V",
+                FRAME_ACCEL, "shouldSkipEmptyMovingBlockGroup", "(Ljava/util/List;)Z",
+                Arg.aload(2)),
+            Hook.redirectInvoke("buildGroup",
+                "(Lnet/minecraft/client/renderer/feature/FeatureFrameContext;Ljava/util/List;)V",
+                InvokeMatch.first("net/minecraft/client/renderer/block/ModelBlockRenderer", "tesselateBlock",
+                    "(Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFF"
+                        + "Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"
+                        + "Lnet/minecraft/core/BlockPos;"
+                        + "Lnet/minecraft/world/level/block/state/BlockState;"
+                        + "Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)V"),
+                FRAME_ACCEL, "tesselateMovingBlock",
+                "(Lnet/minecraft/client/renderer/block/ModelBlockRenderer;"
+                    + "Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFF"
+                    + "Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"
+                    + "Lnet/minecraft/core/BlockPos;"
+                    + "Lnet/minecraft/world/level/block/state/BlockState;"
+                    + "Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;JZ"
+                    + "Lnet/minecraft/client/renderer/feature/FeatureFrameContext;)V",
+                Arg.iload(3), Arg.aload(1))
         ))
     );
 
@@ -585,8 +623,25 @@ public final class Mc264RenderAccelHooks {
         } else if (CLS_VK_QUEUE_SUBMISSION.equals(internalName)) {
             cur = patchQueueSubmissionPrepend(cur, eff);
             changed = true;
+        } else if (CLS_VK_CMD_ENCODER.equals(internalName)) {
+            byte[] p = patchVulkanCommandEncoderAwait(cur, eff);
+            if (p != null) {
+                cur = p;
+                changed = true;
+            }
         } else if (CLS_FE_RENDER_PASS.equals(internalName)) {
             byte[] p = patchFrontendRenderPassInit(cur, eff);
+            if (p != null) {
+                cur = p;
+                changed = true;
+            }
+            byte[] p2 = patchFrontendRenderPassSetPipeline(cur, eff);
+            if (p2 != null) {
+                cur = p2;
+                changed = true;
+            }
+        } else if (CLS_MOVING_BLOCK_RENDERER.equals(internalName)) {
+            byte[] p = patchMovingBlockRenderer(cur, eff);
             if (p != null) {
                 cur = p;
                 changed = true;
@@ -845,6 +900,259 @@ public final class Mc264RenderAccelHooks {
         };
         byte[] out = cf.transformClass(model, ClassTransform.transformingMethodBodies(
             mm -> "<init>".equals(mm.methodName().stringValue()) && DESC_FE_RP_INIT.equals(mm.methodType().stringValue()),
+            rewrite));
+        return replaced[0] ? out : null;
+    }
+
+    /**
+     * Replaces {@code this.uniforms.forEach(this::setUniform)} in
+     * {@code FrontendRenderPass.setPipeline} with a direct call to
+     * {@code RenderpearlFrameAccel.repushFeUniforms}, avoiding both the capturing lambda and
+     * redundant {@code HashMap.put} / {@code Object2IntOpenHashMap.getOrDefault} calls.
+     */
+    private static byte[] patchFrontendRenderPassSetPipeline(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_FE_RENDER_PASS);
+        ClassDesc cdFrame = ClassDesc.ofInternalName(FRAME_ACCEL);
+        ClassDesc cdPipe = ClassDesc.ofInternalName("com/mojang/renderpearl/frontend/FrontendRenderPipeline");
+        ClassDesc cdBackend = ClassDesc.ofInternalName("com/mojang/renderpearl/backend/api/RenderPassBackend");
+        boolean[] replaced = new boolean[1];
+
+        CodeTransform rewrite = new CodeTransform() {
+            private int step;
+            private CodeElement e0, e1;
+
+            private void flush(CodeBuilder b) {
+                if (step >= 1) b.with(e0);
+                if (step >= 2) b.with(e1);
+                step = 0;
+                e0 = null;
+                e1 = null;
+            }
+
+            @Override
+            public void accept(CodeBuilder b, CodeElement el) {
+                if (replaced[0]) {
+                    b.with(el);
+                    return;
+                }
+                if (el instanceof LoadInstruction li && li.typeKind() == TypeKind.REFERENCE && li.slot() == 0) {
+                    if (step > 0) {
+                        flush(b);
+                    }
+                    e0 = el;
+                    step = 1;
+                    return;
+                }
+                if (step == 1 && el instanceof InvokeDynamicInstruction indy
+                    && "accept".equals(indy.name().stringValue())
+                    && ("(L" + CLS_FE_RENDER_PASS + ";)Ljava/util/function/BiConsumer;").equals(indy.type().stringValue())) {
+                    e1 = el;
+                    step = 2;
+                    return;
+                }
+                if (step == 2 && el instanceof InvokeInstruction inv
+                    && "java/util/HashMap".equals(inv.owner().asInternalName())
+                    && "forEach".equals(inv.name().stringValue())
+                    && "(Ljava/util/function/BiConsumer;)V".equals(inv.type().stringValue())) {
+                    step = 0;
+                    e0 = null;
+                    e1 = null;
+                    replaced[0] = true;
+                    b.aload(0);
+                    b.getfield(cdSelf, "boundPipeline", cdPipe);
+                    b.aload(0);
+                    b.getfield(cdSelf, "backend", cdBackend);
+                    b.invokestatic(cdFrame, "repushFeUniforms", MethodTypeDesc.ofDescriptor(
+                        "(Ljava/util/HashMap;Lcom/mojang/renderpearl/frontend/FrontendRenderPipeline;"
+                            + "Lcom/mojang/renderpearl/backend/api/RenderPassBackend;)V"));
+                    return;
+                }
+                if (step > 0) {
+                    flush(b);
+                }
+                b.with(el);
+            }
+
+            @Override
+            public void atEnd(CodeBuilder b) {
+                if (step > 0) {
+                    flush(b);
+                }
+            }
+        };
+        byte[] out = cf.transformClass(model, ClassTransform.transformingMethodBodies(
+            mm -> "setPipeline".equals(mm.methodName().stringValue())
+                && "(Lcom/mojang/renderpearl/api/pipeline/CompiledRenderPipeline;)V".equals(mm.methodType().stringValue()),
+            rewrite));
+        return replaced[0] ? out : null;
+    }
+
+    /**
+     * Adds a fast non-blocking {@code vkGetSemaphoreCounterValue} path for {@code timeoutNs == 0L}
+     * at the head of {@code VulkanCommandEncoder.awaitSubmitCompletion(long, long)}, updating
+     * {@code completedSubmitIndex} in place when the counter advances.
+     */
+    private static byte[] patchVulkanCommandEncoderAwait(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_VK_CMD_ENCODER);
+        ClassDesc cdAccel = ClassDesc.ofInternalName(VK_ACCEL);
+        ClassDesc cdDev = ClassDesc.ofDescriptor(D_VK_DEVICE);
+        boolean[] matched = new boolean[1];
+
+        CodeTransform tx = new CodeTransform() {
+            @Override
+            public void atStart(CodeBuilder b) {
+                matched[0] = true;
+                Label skip = b.newLabel();
+                Label notDone = b.newLabel();
+                Label doPoll = b.newLabel();
+                Label noUpdate = b.newLabel();
+                Label retFalse = b.newLabel();
+                int polledSlot = b.allocateLocal(TypeKind.LONG);
+
+                b.lload(3);
+                b.lconst_0();
+                b.lcmp();
+                b.ifne(skip);
+
+                b.aload(0);
+                b.getfield(cdSelf, "completedSubmitIndex", ConstantDescs.CD_long);
+                b.lload(1);
+                b.lcmp();
+                b.iflt(notDone);
+                b.iconst_1();
+                b.ireturn();
+
+                b.labelBinding(notDone);
+                b.lload(1);
+                b.aload(0);
+                b.getfield(cdSelf, "currentSubmitIndex", ConstantDescs.CD_long);
+                b.lcmp();
+                b.ifne(doPoll);
+                b.iconst_0();
+                b.ireturn();
+
+                b.labelBinding(doPoll);
+                b.aload(0);
+                b.getfield(cdSelf, "device", cdDev);
+                b.aload(0);
+                b.getfield(cdSelf, "submitSemaphore", ConstantDescs.CD_long);
+                b.lload(1);
+                b.invokestatic(cdAccel, "pollSubmitSemaphore",
+                    MethodTypeDesc.ofDescriptor("(" + D_VK_DEVICE + "JJ)J"));
+                b.lstore(polledSlot);
+
+                b.lload(polledSlot);
+                b.lconst_0();
+                b.lcmp();
+                b.iflt(skip);
+
+                b.lload(polledSlot);
+                b.aload(0);
+                b.getfield(cdSelf, "completedSubmitIndex", ConstantDescs.CD_long);
+                b.lcmp();
+                b.ifle(noUpdate);
+                b.aload(0);
+                b.lload(polledSlot);
+                b.putfield(cdSelf, "completedSubmitIndex", ConstantDescs.CD_long);
+
+                b.labelBinding(noUpdate);
+                b.lload(polledSlot);
+                b.lload(1);
+                b.lcmp();
+                b.iflt(retFalse);
+                b.iconst_1();
+                b.ireturn();
+
+                b.labelBinding(retFalse);
+                b.iconst_0();
+                b.ireturn();
+
+                b.labelBinding(skip);
+            }
+
+            @Override
+            public void accept(CodeBuilder b, CodeElement el) {
+                b.with(el);
+            }
+        };
+        byte[] out = cf.transformClass(model, ClassTransform.transformingMethodBodies(
+            mm -> "awaitSubmitCompletion".equals(mm.methodName().stringValue())
+                && "(JJ)Z".equals(mm.methodType().stringValue()),
+            tx));
+        return matched[0] ? out : null;
+    }
+
+    /**
+     * Replaces {@code new ModelBlockRenderer(ao, false, blockColors)} in
+     * {@code MovingBlockFeatureRenderer.buildGroup} with
+     * {@code RenderpearlFrameAccel.acquireMovingBlockRenderer}.
+     */
+    private static byte[] patchMovingBlockRenderer(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        ClassDesc cdFrame = ClassDesc.ofInternalName(FRAME_ACCEL);
+        String mbr = "net/minecraft/client/renderer/block/ModelBlockRenderer";
+        String initDesc = "(ZZLnet/minecraft/client/color/block/BlockColors;)V";
+        boolean[] replaced = new boolean[1];
+
+        CodeTransform rewrite = new CodeTransform() {
+            private int state; // 0 = scan, 1 = saw new, 2 = dropped new+dup waiting for <init>
+            private CodeElement savedNew;
+
+            @Override
+            public void accept(CodeBuilder b, CodeElement el) {
+                if (replaced[0]) {
+                    b.with(el);
+                    return;
+                }
+                if (state == 0 && el instanceof NewObjectInstruction noi
+                    && mbr.equals(noi.className().asInternalName())) {
+                    savedNew = el;
+                    state = 1;
+                    return;
+                }
+                if (state == 1) {
+                    if (el instanceof StackInstruction si && si.opcode() == Opcode.DUP) {
+                        savedNew = null;
+                        state = 2;
+                        return;
+                    }
+                    b.with(savedNew);
+                    savedNew = null;
+                    state = 0;
+                    b.with(el);
+                    return;
+                }
+                if (state == 2 && el instanceof InvokeInstruction inv
+                    && inv.opcode() == Opcode.INVOKESPECIAL
+                    && mbr.equals(inv.owner().asInternalName())
+                    && "<init>".equals(inv.name().stringValue())
+                    && initDesc.equals(inv.type().stringValue())) {
+                    state = 0;
+                    replaced[0] = true;
+                    b.invokestatic(cdFrame, "acquireMovingBlockRenderer", MethodTypeDesc.ofDescriptor(
+                        "(ZZLnet/minecraft/client/color/block/BlockColors;)L" + mbr + ";"));
+                    return;
+                }
+                b.with(el);
+            }
+
+            @Override
+            public void atEnd(CodeBuilder b) {
+                if (savedNew != null) {
+                    b.with(savedNew);
+                    savedNew = null;
+                }
+            }
+        };
+        byte[] out = cf.transformClass(model, ClassTransform.transformingMethodBodies(
+            mm -> "buildGroup".equals(mm.methodName().stringValue())
+                && "(Lnet/minecraft/client/renderer/feature/FeatureFrameContext;Ljava/util/List;)V"
+                    .equals(mm.methodType().stringValue()),
             rewrite));
         return replaced[0] ? out : null;
     }

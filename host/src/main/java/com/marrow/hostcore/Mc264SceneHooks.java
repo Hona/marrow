@@ -298,6 +298,15 @@ public final class Mc264SceneHooks {
             )
         )),
         Map.entry(CLS_HUD, List.of(
+            Hook.headVeto(
+                "extractDebugOverlay",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                BRIDGE_HUD_CACHE,
+                "shouldSkipDebugOverlay",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/components/DebugScreenOverlay;)Z",
+                Arg.THIS,
+                Arg.field(CLS_HUD, "debugOverlay", "Lnet/minecraft/client/gui/components/DebugScreenOverlay;")
+            ),
             Hook.redirectInvoke(
                 "extractVignette",
                 "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/Entity;)V",

@@ -1,6 +1,7 @@
 package com.marrow.hostcore;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Objects;
 import java.util.function.IntSupplier;
 
@@ -273,7 +274,15 @@ public final class InputDpiNormalizer {
     private static final int MOUSE_SOURCE_GLFW = 1;
     private static final int MOUSE_SOURCE_LWJGL2 = 2;
 
+    private static volatile Viewport lastNormalizedViewport;
+
     private Viewport currentViewport = normalizeGlfwViewport(1, 1, 1, 1, MIN_GUI_SCALE, false);
+    private boolean hasLastGlfwViewport = true;
+    private int lastGlfwFbW = 1;
+    private int lastGlfwFbH = 1;
+    private int lastGlfwWinW = 1;
+    private int lastGlfwWinH = 1;
+    private int lastGlfwRawGuiScale = MIN_GUI_SCALE;
     private MousePos currentMouse = new MousePos(0.0f, 0.0f);
     private int mouseSource = MOUSE_SOURCE_NONE;
     private double lastGlfwMouseX;
@@ -300,6 +309,12 @@ public final class InputDpiNormalizer {
     /** Resets all state including viewport, cursor, modifiers, and Escape latch. */
     public void reset() {
         currentViewport = normalizeGlfwViewport(1, 1, 1, 1, MIN_GUI_SCALE, false);
+        hasLastGlfwViewport = true;
+        lastGlfwFbW = 1;
+        lastGlfwFbH = 1;
+        lastGlfwWinW = 1;
+        lastGlfwWinH = 1;
+        lastGlfwRawGuiScale = MIN_GUI_SCALE;
         currentMouse = new MousePos(0.0f, 0.0f);
         mouseSource = MOUSE_SOURCE_NONE;
         lastGlfwMouseX = 0.0;
@@ -348,16 +363,36 @@ public final class InputDpiNormalizer {
 
     /** Updates and returns the stored viewport from GLFW dimensions, recomputing any stored cursor. */
     public Viewport updateGlfwViewport(int fbW, int fbH, int winW, int winH, int rawGuiScale) {
+        if (hasLastGlfwViewport
+                && fbW == lastGlfwFbW
+                && fbH == lastGlfwFbH
+                && winW == lastGlfwWinW
+                && winH == lastGlfwWinH
+                && rawGuiScale == lastGlfwRawGuiScale) {
+            return currentViewport;
+        }
+        hasLastGlfwViewport = true;
+        lastGlfwFbW = fbW;
+        lastGlfwFbH = fbH;
+        lastGlfwWinW = winW;
+        lastGlfwWinH = winH;
+        lastGlfwRawGuiScale = rawGuiScale;
         return applyViewport(normalizeGlfwViewport(fbW, fbH, winW, winH, rawGuiScale, false));
     }
 
     /** Updates and returns the stored viewport from LWJGL 2 display dimensions, recomputing any stored cursor. */
     public Viewport updateLwjgl2Viewport(int displayW, int displayH, float pixelScale, int rawGuiScale) {
+        hasLastGlfwViewport = false;
         return applyViewport(normalizeLwjgl2Viewport(displayW, displayH, pixelScale, rawGuiScale, false));
     }
 
     /** Updates and returns the stored cursor from GLFW logical window coordinates. */
     public MousePos updateGlfwMouse(double cursorX, double cursorY) {
+        if (mouseSource == MOUSE_SOURCE_GLFW
+                && Double.doubleToRawLongBits(cursorX) == Double.doubleToRawLongBits(lastGlfwMouseX)
+                && Double.doubleToRawLongBits(cursorY) == Double.doubleToRawLongBits(lastGlfwMouseY)) {
+            return currentMouse;
+        }
         mouseSource = MOUSE_SOURCE_GLFW;
         lastGlfwMouseX = cursorX;
         lastGlfwMouseY = cursorY;
@@ -563,9 +598,20 @@ public final class InputDpiNormalizer {
         int rawW = winW > 0 ? winW : physW;
         int rawH = winH > 0 ? winH : physH;
         int scale = computeIntGuiScale(physW, physH, rawGuiScale, forceUnicode);
+        Viewport cached = lastNormalizedViewport;
+        if (cached != null
+                && cached.fbWidth == physW
+                && cached.fbHeight == physH
+                && cached.rawWindowWidth == rawW
+                && cached.rawWindowHeight == rawH
+                && cached.intGuiScale == scale) {
+            return cached;
+        }
         int logW = ceilDiv(physW, scale);
         int logH = ceilDiv(physH, scale);
-        return new Viewport(physW, physH, rawW, rawH, logW, logH, scale);
+        Viewport vp = new Viewport(physW, physH, rawW, rawH, logW, logH, scale);
+        lastNormalizedViewport = vp;
+        return vp;
     }
 
     /** Normalizes an LWJGL 2 viewport with default {@code pixelScale = 1.0f}. */
@@ -870,13 +916,14 @@ public final class InputDpiNormalizer {
     }
 
     private static void putIntLe(ByteBuffer buf, int offset, int value) {
-        buf.put(offset, (byte) (value & 0xFF));
-        buf.put(offset + 1, (byte) ((value >>> 8) & 0xFF));
-        buf.put(offset + 2, (byte) ((value >>> 16) & 0xFF));
-        buf.put(offset + 3, (byte) ((value >>> 24) & 0xFF));
+        buf.putInt(offset, buf.order() == ByteOrder.LITTLE_ENDIAN ? value : Integer.reverseBytes(value));
     }
 
     private static void putFloatLe(ByteBuffer buf, int offset, float value) {
-        putIntLe(buf, offset, Float.floatToIntBits(value));
+        if (buf.order() == ByteOrder.LITTLE_ENDIAN) {
+            buf.putFloat(offset, value);
+        } else {
+            buf.putInt(offset, Integer.reverseBytes(Float.floatToIntBits(value)));
+        }
     }
 }

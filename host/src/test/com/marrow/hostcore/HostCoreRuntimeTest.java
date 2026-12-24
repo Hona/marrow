@@ -867,7 +867,19 @@ public final class HostCoreRuntimeTest {
             rt.syncHooksMask();
             check(rt.isTerrainIngestActive(), "isTerrainIngestActive true when CAP_WORLD_READ set");
             check(!rt.isTerrainDrawActive(), "isTerrainDrawActive stays false with only CAP_WORLD_READ");
+            check(rt.isEntityMirrorActive(), "isEntityMirrorActive true when CAP_WORLD_READ set");
+            rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_WRITE);
+            rt.syncHooksMask();
+            check(!rt.isTerrainIngestActive(), "isTerrainIngestActive false with only CAP_WORLD_WRITE");
+            check(rt.isEntityMirrorActive(), "isEntityMirrorActive true when CAP_WORLD_WRITE set");
             rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, 0);
+            long perfOnly = HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_TERRAIN_DRAW
+                | HostAbi.HOOK_ENTITY_CULL | HostAbi.HOOK_HUD_CACHE | HostAbi.HOOK_STATE_DEDUP;
+            rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, perfOnly);
+            rt.syncHooksMask();
+            check(!rt.isTerrainIngestActive(), "isTerrainIngestActive false for perf hooks without CAP_WORLD_READ");
+            check(!rt.isEntityMirrorActive(), "isEntityMirrorActive false for perf hooks without world caps");
+            check(!rt.isRenderFrameActive(), "isRenderFrameActive false for tick-dispatched perf hooks 40..44");
             rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_TERRAIN_DRAW);
             rt.syncHooksMask();
             check(rt.isTerrainDrawActive(), "isTerrainDrawActive true when bit 41 set");

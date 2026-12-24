@@ -107,8 +107,26 @@ test "zero_tax_compute_active_hooks_and_caps_gating" {
     core.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_WORLD_WRITE
     assert compute_active_caps(core, empty) == (wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_WORLD_WRITE)
 
-    // Input cap and HUD hook each enable HOOK_FRAME_END on clients.
+    // Read-only Input cap / HOOK_INPUT without per-frame hooks uses HOOK_CLIENT_TICK (not HOOK_FRAME_END).
     core.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_INPUT
+    let in_only: u64 = compute_active_hooks(core, empty)
+    assert (in_only & (wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK)) == (wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK)
+    assert (in_only & wire.HOOK_FRAME_END) == 0u64
+    core.loader.slots[0u64].hooks_mask = wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK
+    core.loader.active_hooks_mask = wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK
+    assert (compute_active_hooks(core, empty) & wire.HOOK_FRAME_END) == 0u64
+
+    // Perf hooks 40..44 never force HOOK_FRAME_BEGIN or HOOK_FRAME_END.
+    let perf_mask: u64 = wire.HOOK_TERRAIN_REBUILD | wire.HOOK_TERRAIN_DRAW | wire.HOOK_ENTITY_CULL | wire.HOOK_HUD_CACHE | wire.HOOK_STATE_DEDUP
+    core.loader.slots[0u64].hooks_mask = perf_mask | wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK
+    core.loader.active_hooks_mask = perf_mask | wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK
+    let perf_m: u64 = compute_active_hooks(core, empty)
+    assert (perf_m & (wire.HOOK_FRAME_BEGIN | wire.HOOK_FRAME_END)) == 0u64
+
+    // InputWrite cap and HUD hook each enable HOOK_FRAME_END on clients.
+    core.loader.slots[0u64].hooks_mask = wire.HOOK_COMMAND_EXEC
+    core.loader.active_hooks_mask = wire.HOOK_COMMAND_EXEC
+    core.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_INPUT | abi_vtable.SVC_BIT_INPUT_WRITE
     assert (compute_active_hooks(core, empty) & wire.HOOK_FRAME_END) != 0u64
     core.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_UI
     assert compute_active_caps(core, empty) == wire.ABI_CAP_HUD

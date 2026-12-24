@@ -3460,9 +3460,13 @@ public final class BenchProbeSelfTest {
             check(BenchProbeAgent.Hook.parseMinChunks("  ", 12) == 0, "minChunks blank -> 0");
             check(BenchProbeAgent.Hook.parseMinChunks("0", 12) == 0, "minChunks 0 -> 0");
             check(BenchProbeAgent.Hook.parseMinChunks("100", 12) == 100, "minChunks 100 -> 100");
-            check(BenchProbeAgent.Hook.parseMinChunks("auto", 8) == 225, "minChunks auto rd=8 -> 225");
-            check(BenchProbeAgent.Hook.parseMinChunks("auto", 12) == 529, "minChunks auto rd=12 -> 529");
-            check(BenchProbeAgent.Hook.parseMinChunks("AUTO", 64) == 3969, "minChunks auto rd=64 capped at 32 -> 3969");
+            check(BenchProbeAgent.Hook.parseMinChunks("auto", 6) == 157, "minChunks auto rd=6 -> 157");
+            check(BenchProbeAgent.Hook.parseMinChunks("auto", 8) == 257, "minChunks auto rd=8 -> 257");
+            check(BenchProbeAgent.Hook.parseMinChunks("auto", 12) == 533, "minChunks auto rd=12 -> 533");
+            check(BenchProbeAgent.Hook.parseMinChunks("auto", 16) == 921, "minChunks auto rd=16 -> 921");
+            check(BenchProbeAgent.Hook.parseMinChunks("auto", 20) == 1405, "minChunks auto rd=20 -> 1405");
+            check(BenchProbeAgent.Hook.parseMinChunks("auto", 24) == 1981, "minChunks auto rd=24 -> 1981");
+            check(BenchProbeAgent.Hook.parseMinChunks("AUTO", 64) == 3461, "minChunks auto rd=64 capped at 32 -> 3461");
             captureStderr(() -> {
                 check(BenchProbeAgent.Hook.parseMinChunks("auto", -1) == 0, "minChunks auto no rd -> 0");
                 check(BenchProbeAgent.Hook.parseMinChunks("-5", 12) == 0, "minChunks -5 -> 0");

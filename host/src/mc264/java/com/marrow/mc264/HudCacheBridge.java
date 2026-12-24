@@ -23,6 +23,9 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.GuiPipeline;
+import net.minecraft.client.gui.Hud;
+import net.minecraft.client.gui.components.DebugScreenOverlay;
+import net.minecraft.client.gui.components.debug.DebugScreenEntryList;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.gui.render.GuiItemAtlas;
 import net.minecraft.client.gui.render.GuiRenderer;
@@ -1094,6 +1097,59 @@ public final class HudCacheBridge {
                 return true;
             }
         }
+        return false;
+    }
+
+    private static DebugScreenOverlay lastClearedDebugOverlay;
+    private static DebugScreenEntryList lastDebugEntriesList;
+    private static long lastDebugEntriesVersion = Long.MIN_VALUE;
+    private static boolean lastDebugEntriesEmpty;
+
+    /**
+     * {@code HEAD_VETO} on {@code Hud.extractDebugOverlay(GuiGraphicsExtractor)}.
+     *
+     * <p>In Minecraft 26.4.1, {@code DebugScreenOverlay.extractRenderState} calls
+     * {@code clearColumnCache()} (allocating 4 fresh {@code ArrayList}s) on every frame while the
+     * HUD is hidden or no debug entries are enabled, and copies the enabled list via
+     * {@code List.copyOf}. Once {@code clearColumnCache()} has run once for the inactive overlay,
+     * subsequent inactive frames are exact no-ops.
+     */
+    public static boolean shouldSkipDebugOverlay(Hud hud, DebugScreenOverlay overlay) {
+        if ((!enabled && !RenderAccelState.stateDedup) || RenderAccelState.DISABLE_DEBUG_OVERLAY
+            || hud == null || overlay == null) {
+            lastClearedDebugOverlay = null;
+            return false;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.gui == null) {
+            lastClearedDebugOverlay = null;
+            return false;
+        }
+        boolean inactive = !mc.isGameLoadFinished() || (hud.isHidden() && mc.gui.screen() == null);
+        if (!inactive) {
+            DebugScreenEntryList entries = mc.debugEntries;
+            if (entries == null) {
+                lastClearedDebugOverlay = null;
+                return false;
+            }
+            long ver = entries.getCurrentlyEnabledVersion();
+            if (entries != lastDebugEntriesList || ver != lastDebugEntriesVersion) {
+                lastDebugEntriesList = entries;
+                lastDebugEntriesVersion = ver;
+                lastDebugEntriesEmpty = entries.getCurrentlyEnabled().isEmpty();
+            }
+            inactive = lastDebugEntriesEmpty;
+        }
+        if (inactive) {
+            if (lastClearedDebugOverlay == overlay) {
+                RenderAccelState.debugOverlaySkipped++;
+                return true;
+            }
+            // Let vanilla execute clearColumnCache() once on transition to inactive.
+            lastClearedDebugOverlay = overlay;
+            return false;
+        }
+        lastClearedDebugOverlay = null;
         return false;
     }
 

@@ -166,6 +166,17 @@ public final class Mc264RenderAccelHooksTest {
         check(exports.get(Mc264RenderAccelHooks.VK_ACCEL).contains(
             "takePendingTransientCmdBuf()Lorg/lwjgl/vulkan/VkCommandBuffer;"),
             "exports takePendingTransientCmdBuf");
+        check(exports.get(Mc264RenderAccelHooks.VK_ACCEL).contains(
+            "pollSubmitSemaphore(Lcom/mojang/renderpearl/backend/vulkan/VulkanDevice;JJ)J"),
+            "exports pollSubmitSemaphore");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "repushFeUniforms(Ljava/util/HashMap;Lcom/mojang/renderpearl/frontend/FrontendRenderPipeline;"
+                + "Lcom/mojang/renderpearl/backend/api/RenderPassBackend;)V"),
+            "exports repushFeUniforms");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "acquireMovingBlockRenderer(ZZLnet/minecraft/client/color/block/BlockColors;)"
+                + "Lnet/minecraft/client/renderer/block/ModelBlockRenderer;"),
+            "exports acquireMovingBlockRenderer");
         check(exports.get(Mc264RenderAccelHooks.VK_ACCEL).contains("onEmptyTransientSkipped()V"),
             "exports onEmptyTransientSkipped");
         check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(

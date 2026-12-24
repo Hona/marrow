@@ -6300,6 +6300,8 @@ public final class HostCoreRuntime {
     public int clientDimension() { return clientDimensionId; }
     public int serverDimension() { return serverDimensionId; }
     public boolean isBridgeInstalled() { return bridgeInstalled; }
+    // Perf hooks 40..44 (terrain rebuild/draw, entity cull, HUD cache, state dedup) are dispatched
+    // on the 20 Hz client tick rather than per rendered frame, so they stay out of this mask.
     private static final long RENDER_FRAME_HOOKS_MASK =
         HostAbi.HOOK_FRAME_BEGIN
             | HostAbi.HOOK_WORLD_SHADOW
@@ -6308,12 +6310,7 @@ public final class HostCoreRuntime {
             | HostAbi.HOOK_WORLD_TRANSLUCENT
             | HostAbi.HOOK_WORLD_RENDER_INSTANCED
             | HostAbi.HOOK_WORLD_POST
-            | HostAbi.HOOK_TERRAIN_REBUILD
-            | HostAbi.HOOK_TERRAIN_DRAW
-            | HostAbi.HOOK_ENTITY_CULL
-            | HostAbi.HOOK_HUD_CACHE
             | HostAbi.HOOK_HUD_2D
-            | HostAbi.HOOK_STATE_DEDUP
             | HostAbi.HOOK_FRAME_END;
 
     public long activeHooksMask() { return activeHooksMask; }
@@ -6331,10 +6328,9 @@ public final class HostCoreRuntime {
         return !isDedicatedServer() && (activeCapsMask & HostAbi.CAP_HUD) != 0L;
     }
 
-    /** Returns {@code true} when any active mod reads or mutates mirrored entities/players or subscribes to entity culling. */
+    /** Returns {@code true} when any active mod holds {@link HostAbi#CAP_WORLD_READ} or {@link HostAbi#CAP_WORLD_WRITE}. */
     public boolean isEntityMirrorActive() {
-        return (activeCapsMask & (HostAbi.CAP_WORLD_READ | HostAbi.CAP_WORLD_WRITE)) != 0L
-            || (activeHooksMask & HostAbi.HOOK_ENTITY_CULL) != 0L;
+        return (activeCapsMask & (HostAbi.CAP_WORLD_READ | HostAbi.CAP_WORLD_WRITE)) != 0L;
     }
 
     /** Returns {@code true} when any per-frame render, HUD, or frame-lifecycle hook is currently active. */
@@ -6347,11 +6343,9 @@ public final class HostCoreRuntime {
         return (activeHooksMask & HostAbi.HOOK_TERRAIN_DRAW) != 0L;
     }
 
-    /** Returns {@code true} when a mod reads chunk sections (terrain hook or {@link HostAbi#CAP_WORLD_READ}), so changed ones must be ingested. */
+    /** Returns {@code true} when a mod holds {@link HostAbi#CAP_WORLD_READ}, so changed chunk sections must be ingested. */
     public boolean isTerrainIngestActive() {
-        return (activeHooksMask
-            & (HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_TERRAIN_DRAW | HostAbi.HOOK_ENTITY_CULL)) != 0L
-            || (activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L;
+        return (activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L;
     }
 
     /** Returns whether terrain keeps its native draw path while a shader pack is active ({@value #CFG_TERRAIN_SHADED_MDI}, on by default). */

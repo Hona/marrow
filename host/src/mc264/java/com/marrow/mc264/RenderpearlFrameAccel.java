@@ -17,12 +17,35 @@ import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.blaze3d.vertex.QuadInstance;
+import com.mojang.renderpearl.backend.api.RenderPassBackend;
+import com.mojang.renderpearl.frontend.FrontendRenderPipeline;
 import com.mojang.renderpearl.util.TextureViewAndSampler;
+import it.unimi.dsi.fastutil.objects.Object2IntMap;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.WeakHashMap;
+import net.minecraft.client.color.block.BlockColors;
+import net.minecraft.client.renderer.block.BlockAndTintGetter;
+import net.minecraft.client.renderer.block.BlockQuadOutput;
+import net.minecraft.client.renderer.block.ModelBlockRenderer;
+import net.minecraft.client.renderer.block.MovingBlockRenderState;
+import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
+import net.minecraft.client.renderer.feature.FeatureFrameContext;
+import net.minecraft.client.resources.model.geometry.BakedQuad;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.CardinalLighting;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.lighting.DataLayerStorageMap;
+import net.minecraft.world.level.lighting.LayerLightSectionStorage;
+import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.level.lighting.LightEngine;
 import net.minecraft.client.CloudStatus;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.BindGroupLayouts;
@@ -106,6 +129,50 @@ public final class RenderpearlFrameAccel {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Replaces {@code this.uniforms.forEach(this::setUniform)} in
+     * {@code FrontendRenderPass.setPipeline}. Re-pushes active uniforms to {@code backend}
+     * without re-inserting every entry into {@code this.uniforms} or traversing the
+     * {@code Object2IntMaps$UnmodifiableMap} wrapper when uniform names are unique.
+     */
+    public static void repushFeUniforms(
+        HashMap<String, Object> uniforms,
+        FrontendRenderPipeline pipeline,
+        RenderPassBackend backend
+    ) {
+        if (uniforms.isEmpty() || pipeline == null) {
+            return;
+        }
+        Object2IntMap<String> indices = pipeline.uniformIndices();
+        if (RenderAccelState.stateDedup && !RenderAccelState.DISABLE_FE_DEDUP) {
+            List<CompiledRenderPipeline.CreateInfo.Uniform> pipeUniforms = pipeline.uniforms();
+            int n = pipeUniforms.size();
+            if (n == 0) {
+                return;
+            }
+            if (indices.size() == n) {
+                for (int i = 0; i < n; i++) {
+                    CompiledRenderPipeline.CreateInfo.Uniform u = pipeUniforms.get(i);
+                    Object val = uniforms.get(u.name());
+                    if (val != null) {
+                        int binding = u.binding();
+                        if (binding != -1) {
+                            backend.setUniform(binding, val);
+                        }
+                    }
+                }
+                RenderAccelState.feUniformRepushFast++;
+                return;
+            }
+        }
+        for (Map.Entry<String, Object> e : uniforms.entrySet()) {
+            int idx = indices.getOrDefault(e.getKey(), -1);
+            if (idx != -1) {
+                backend.setUniform(idx, e.getValue());
+            }
+        }
     }
 
     /** {@code HEAD_VETO} on {@code FrontendRenderPass.setUniform(String, GpuTextureView)}. */
@@ -813,6 +880,296 @@ public final class RenderpearlFrameAccel {
     public static void onLightmapClose(Lightmap self) {
         if (lastLightmap == self) {
             lastLightmap = null;
+        }
+        clearMovingBlockCache();
+    }
+
+    // =========================================================================
+    // (i) MovingBlockFeatureRenderer exact tessellation & renderer reuse cache
+    // =========================================================================
+
+    private static final int MB_CACHE_SLOTS = 64;
+    private static final int MB_CACHE_MASK = MB_CACHE_SLOTS - 1;
+    private static final int MB_MAX_QUADS = 128;
+
+    private static final VarHandle VH_LLE_BLOCK;
+    private static final VarHandle VH_LLE_SKY;
+    private static final VarHandle VH_LE_STORAGE;
+    private static final VarHandle VH_LLSS_VISIBLE;
+    private static final boolean MB_LIGHT_HANDLES_OK;
+
+    static {
+        VarHandle lleBlock = null;
+        VarHandle lleSky = null;
+        VarHandle leStorage = null;
+        VarHandle llssVis = null;
+        boolean ok = false;
+        try {
+            MethodHandles.Lookup base = MethodHandles.lookup();
+            MethodHandles.Lookup lle = MethodHandles.privateLookupIn(LevelLightEngine.class, base);
+            lleBlock = lle.findVarHandle(LevelLightEngine.class, "blockEngine", LightEngine.class);
+            lleSky = lle.findVarHandle(LevelLightEngine.class, "skyEngine", LightEngine.class);
+            MethodHandles.Lookup le = MethodHandles.privateLookupIn(LightEngine.class, base);
+            leStorage = le.findVarHandle(LightEngine.class, "storage", LayerLightSectionStorage.class);
+            MethodHandles.Lookup llss = MethodHandles.privateLookupIn(LayerLightSectionStorage.class, base);
+            llssVis = llss.findVarHandle(LayerLightSectionStorage.class, "visibleSectionData", DataLayerStorageMap.class);
+            ok = true;
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // Fail open to vanilla tessellation if field layout is unavailable.
+        }
+        VH_LLE_BLOCK = lleBlock;
+        VH_LLE_SKY = lleSky;
+        VH_LE_STORAGE = leStorage;
+        VH_LLSS_VISIBLE = llssVis;
+        MB_LIGHT_HANDLES_OK = ok;
+    }
+
+    private static final class MovingBlockEntry {
+        BlockState state;
+        BlockStateModel model;
+        BlockColors blockColors;
+        boolean ao;
+        long posLong;
+        long seed;
+        Object biome;
+        CardinalLighting cardinalLighting;
+        LevelLightEngine lightEngine;
+        Object blockVis;
+        Object skyVis;
+        int count;
+        float[] xyz;
+        BakedQuad[] quads;
+        short[] brightness;
+        int[] lightCoords;
+        int[] overlayAndColor;
+    }
+
+    private static final MovingBlockEntry[] MB_CACHE = new MovingBlockEntry[MB_CACHE_SLOTS];
+    private static LevelLightEngine mbLastLightEngine;
+    private static ModelBlockRenderer mbCachedRenderer;
+    private static boolean mbCachedRendererAo;
+    private static boolean mbCachedRendererCull;
+    private static BlockColors mbCachedRendererColors;
+    private static QuadInstance mbScratchQi;
+
+    // Reusable miss-capture buffers (Render thread only).
+    private static final float[] MB_CAP_XYZ = new float[MB_MAX_QUADS * 3];
+    private static final BakedQuad[] MB_CAP_QUADS = new BakedQuad[MB_MAX_QUADS];
+    private static final short[] MB_CAP_BRIGHT = new short[MB_MAX_QUADS * 4];
+    private static final int[] MB_CAP_LIGHT = new int[MB_MAX_QUADS * 4];
+    private static final int[] MB_CAP_OC = new int[MB_MAX_QUADS * 2];
+    private static int mbCapCount;
+    private static boolean mbCapOverflow;
+    private static BlockQuadOutput mbCapDelegate;
+    private static final BlockQuadOutput MB_CAP_OUTPUT = (x, y, z, quad, qi) -> {
+        int i = mbCapCount;
+        if (!mbCapOverflow) {
+            if (i < MB_MAX_QUADS) {
+                int p3 = i * 3;
+                MB_CAP_XYZ[p3] = x;
+                MB_CAP_XYZ[p3 + 1] = y;
+                MB_CAP_XYZ[p3 + 2] = z;
+                MB_CAP_QUADS[i] = quad;
+                int p4 = i * 4;
+                MB_CAP_BRIGHT[p4] = qi.getBrightness(0);
+                MB_CAP_BRIGHT[p4 + 1] = qi.getBrightness(1);
+                MB_CAP_BRIGHT[p4 + 2] = qi.getBrightness(2);
+                MB_CAP_BRIGHT[p4 + 3] = qi.getBrightness(3);
+                MB_CAP_LIGHT[p4] = qi.getLightCoords(0);
+                MB_CAP_LIGHT[p4 + 1] = qi.getLightCoords(1);
+                MB_CAP_LIGHT[p4 + 2] = qi.getLightCoords(2);
+                MB_CAP_LIGHT[p4 + 3] = qi.getLightCoords(3);
+                int p2 = i * 2;
+                MB_CAP_OC[p2] = qi.overlayCoords();
+                MB_CAP_OC[p2 + 1] = qi.getColor();
+                mbCapCount = i + 1;
+            } else {
+                mbCapOverflow = true;
+            }
+        }
+        mbCapDelegate.put(x, y, z, quad, qi);
+    };
+
+    /** Clears cached moving-block quads and the reused {@link ModelBlockRenderer} on level reset. */
+    public static void clearMovingBlockCache() {
+        Arrays.fill(MB_CACHE, null);
+        mbLastLightEngine = null;
+        mbCachedRenderer = null;
+        mbCachedRendererColors = null;
+    }
+
+    /** {@code HEAD_VETO} on {@code MovingBlockFeatureRenderer.buildGroup}. */
+    public static boolean shouldSkipEmptyMovingBlockGroup(List<?> submits) {
+        return RenderAccelState.stateDedup && !RenderAccelState.DISABLE_MOVING_BLOCK
+            && submits != null && submits.isEmpty();
+    }
+
+    /**
+     * Reuses a single Render-thread {@link ModelBlockRenderer} for
+     * {@code MovingBlockFeatureRenderer.buildGroup}. {@code ModelBlockRenderer.tesselateBlock}
+     * resets its seed, parts list, and tint cache in a {@code finally} block.
+     */
+    public static ModelBlockRenderer acquireMovingBlockRenderer(boolean ao, boolean cull, BlockColors blockColors) {
+        if (!RenderAccelState.stateDedup || RenderAccelState.DISABLE_MOVING_BLOCK
+            || !RenderSystem.isOnRenderThread()) {
+            return new ModelBlockRenderer(ao, cull, blockColors);
+        }
+        ModelBlockRenderer cached = mbCachedRenderer;
+        if (cached != null && mbCachedRendererAo == ao && mbCachedRendererCull == cull
+            && mbCachedRendererColors == blockColors) {
+            return cached;
+        }
+        cached = new ModelBlockRenderer(ao, cull, blockColors);
+        mbCachedRenderer = cached;
+        mbCachedRendererAo = ao;
+        mbCachedRendererCull = cull;
+        mbCachedRendererColors = blockColors;
+        return cached;
+    }
+
+    private static Object readVisibleLightData(LevelLightEngine engine, VarHandle engineHandle) {
+        if (engine == null || engine == LevelLightEngine.EMPTY) {
+            return null;
+        }
+        LightEngine<?, ?> sub = (LightEngine<?, ?>) engineHandle.get(engine);
+        if (sub == null) {
+            return null;
+        }
+        LayerLightSectionStorage<?> storage = (LayerLightSectionStorage<?>) VH_LE_STORAGE.get(sub);
+        return storage != null ? VH_LLSS_VISIBLE.getVolatile(storage) : null;
+    }
+
+    /**
+     * {@code REDIRECT_INVOKE} on {@code ModelBlockRenderer.tesselateBlock} inside
+     * {@code MovingBlockFeatureRenderer.buildGroup}. Caches the exact emitted
+     * {@code (x, y, z, BakedQuad, QuadInstance)} stream keyed on all inputs plus the immutable
+     * copy-on-write {@code LayerLightSectionStorage.visibleSectionData} snapshots for block and
+     * sky light, keeping output 100% bit-identical while skipping repeated AO light lookups.
+     */
+    public static void tesselateMovingBlock(
+        ModelBlockRenderer renderer,
+        BlockQuadOutput out,
+        float ox,
+        float oy,
+        float oz,
+        BlockAndTintGetter getter,
+        BlockPos pos,
+        BlockState state,
+        BlockStateModel model,
+        long seed,
+        boolean ao,
+        FeatureFrameContext ctx
+    ) {
+        if (!RenderAccelState.stateDedup || RenderAccelState.DISABLE_MOVING_BLOCK
+            || !MB_LIGHT_HANDLES_OK || ox != 0.0f || oy != 0.0f || oz != 0.0f
+            || getter == null || getter.getClass() != MovingBlockRenderState.class
+            || pos == null || state == null || model == null || ctx == null
+            || mbCapDelegate != null || !RenderSystem.isOnRenderThread()) {
+            renderer.tesselateBlock(out, ox, oy, oz, getter, pos, state, model, seed);
+            return;
+        }
+        MovingBlockRenderState mrs = (MovingBlockRenderState) getter;
+        LevelLightEngine le = mrs.lightEngine;
+        if (le != null && le != LevelLightEngine.EMPTY && le.getClass() != LevelLightEngine.class) {
+            renderer.tesselateBlock(out, ox, oy, oz, getter, pos, state, model, seed);
+            return;
+        }
+        if (le != null && le != LevelLightEngine.EMPTY && le != mbLastLightEngine) {
+            Arrays.fill(MB_CACHE, null);
+            mbLastLightEngine = le;
+        }
+        Object blockVis = readVisibleLightData(le, VH_LLE_BLOCK);
+        Object skyVis = readVisibleLightData(le, VH_LLE_SKY);
+        BlockColors colors = ctx.blockColors();
+        long posLong = pos.asLong();
+        Object biome = mrs.biome;
+        CardinalLighting card = mrs.cardinalLighting;
+
+        int h = Long.hashCode(posLong) * 31 + System.identityHashCode(state);
+        h = h * 31 + Long.hashCode(seed);
+        h ^= (h >>> 16);
+        int slot = h & MB_CACHE_MASK;
+
+        MovingBlockEntry e = MB_CACHE[slot];
+        if (e != null
+            && e.state == state
+            && e.model == model
+            && e.blockColors == colors
+            && e.ao == ao
+            && e.posLong == posLong
+            && e.seed == seed
+            && e.biome == biome
+            && e.lightEngine == le
+            && e.blockVis == blockVis
+            && e.skyVis == skyVis
+            && Objects.equals(e.cardinalLighting, card)) {
+            RenderAccelState.movingBlockHits++;
+            QuadInstance qi = mbScratchQi;
+            if (qi == null) {
+                qi = new QuadInstance();
+                mbScratchQi = qi;
+            }
+            int n = e.count;
+            float[] xyz = e.xyz;
+            BakedQuad[] quads = e.quads;
+            short[] br = e.brightness;
+            int[] lc = e.lightCoords;
+            int[] oc = e.overlayAndColor;
+            for (int i = 0; i < n; i++) {
+                int p4 = i * 4;
+                qi.setBrightness(0, br[p4]);
+                qi.setBrightness(1, br[p4 + 1]);
+                qi.setBrightness(2, br[p4 + 2]);
+                qi.setBrightness(3, br[p4 + 3]);
+                qi.setLightCoords(0, lc[p4]);
+                qi.setLightCoords(1, lc[p4 + 1]);
+                qi.setLightCoords(2, lc[p4 + 2]);
+                qi.setLightCoords(3, lc[p4 + 3]);
+                int p2 = i * 2;
+                qi.setOverlayCoords(oc[p2]);
+                qi.setColor(oc[p2 + 1]);
+                int p3 = i * 3;
+                out.put(xyz[p3], xyz[p3 + 1], xyz[p3 + 2], quads[i], qi);
+            }
+            return;
+        }
+
+        RenderAccelState.movingBlockMisses++;
+        mbCapCount = 0;
+        mbCapOverflow = false;
+        mbCapDelegate = out;
+        try {
+            renderer.tesselateBlock(MB_CAP_OUTPUT, 0.0f, 0.0f, 0.0f, getter, pos, state, model, seed);
+        } finally {
+            mbCapDelegate = null;
+        }
+        int n = mbCapCount;
+        boolean overflow = mbCapOverflow;
+        if (!overflow
+            && readVisibleLightData(le, VH_LLE_BLOCK) == blockVis
+            && readVisibleLightData(le, VH_LLE_SKY) == skyVis) {
+            MovingBlockEntry ne = new MovingBlockEntry();
+            ne.state = state;
+            ne.model = model;
+            ne.blockColors = colors;
+            ne.ao = ao;
+            ne.posLong = posLong;
+            ne.seed = seed;
+            ne.biome = biome;
+            ne.cardinalLighting = card;
+            ne.lightEngine = le;
+            ne.blockVis = blockVis;
+            ne.skyVis = skyVis;
+            ne.count = n;
+            ne.xyz = Arrays.copyOf(MB_CAP_XYZ, n * 3);
+            ne.quads = Arrays.copyOf(MB_CAP_QUADS, n);
+            ne.brightness = Arrays.copyOf(MB_CAP_BRIGHT, n * 4);
+            ne.lightCoords = Arrays.copyOf(MB_CAP_LIGHT, n * 4);
+            ne.overlayAndColor = Arrays.copyOf(MB_CAP_OC, n * 2);
+            MB_CACHE[slot] = ne;
+        }
+        if (n > 0) {
+            Arrays.fill(MB_CAP_QUADS, 0, n, null);
         }
     }
 }

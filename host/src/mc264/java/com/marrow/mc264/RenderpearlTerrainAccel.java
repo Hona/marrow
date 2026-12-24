@@ -143,6 +143,8 @@ public final class RenderpearlTerrainAccel {
 
     /** Ablation flag: {@code terrain_cache}. */
     public static final boolean DISABLE_TERRAIN_CACHE = DISABLED.contains("terrain_cache");
+    /** Ablation flag: {@code fade_fast}. */
+    public static final boolean DISABLE_FADE_FAST = DISABLED.contains("fade_fast");
     /** Ablation flag: {@code face_buckets}. */
     public static final boolean DISABLE_FACE_BUCKETS = DISABLED.contains("face_buckets");
     /** Ablation flag: {@code frustum_tight}. */
@@ -243,11 +245,21 @@ public final class RenderpearlTerrainAccel {
     private static final float DEG_TO_RAD = (float) (Math.PI / 180.0);
     private static final float INV_15 = 1.0f / 15.0f;
 
-    // Right-sized heap limits for RD <= 12 or JVM heap <= 2 GiB.
+    // Right-sized heap limits (UberGpuBuffer auto-allocates additional heaps if exceeded).
     private static final long LOW_MEM_THRESHOLD_BYTES = 2L << 30;
-    private static final int COMPACT_VERTEX_HEAP_BYTES = 16 * 1024 * 1024;
-    private static final int COMPACT_INDEX_HEAP_BYTES = 8 * 1024 * 1024;
+    private static final int HEAP_TIER_OFF = 0;
+    private static final int HEAP_TIER_LOW_MEM = 1;
+    private static final int HEAP_TIER_COMPACT = 2; // RD <= 12
+    private static final int HEAP_TIER_LARGE = 3;   // RD > 12
+    private static final int COMPACT_VERTEX_SOLID_BYTES = 16 * 1024 * 1024;
+    private static final int COMPACT_VERTEX_OTHER_BYTES = 8 * 1024 * 1024;
+    private static final int COMPACT_INDEX_HEAP_BYTES = 4 * 1024 * 1024;
+    private static final int COMPACT_STAGING_LOW_MEM_BYTES = 8 * 1024 * 1024;
     private static final int COMPACT_STAGING_BYTES = 16 * 1024 * 1024;
+    private static final int LARGE_VERTEX_SOLID_BYTES = 32 * 1024 * 1024;
+    private static final int LARGE_VERTEX_OTHER_BYTES = 16 * 1024 * 1024;
+    private static final int LARGE_INDEX_HEAP_BYTES = 8 * 1024 * 1024;
+    private static final int LARGE_STAGING_BYTES = 16 * 1024 * 1024;
 
     // Render-thread-only draw-list state.
     private static final DrawState DRAW = new DrawState();
@@ -277,6 +289,7 @@ public final class RenderpearlTerrainAccel {
     private static long statCacheUboOnlyHits;
     private static long statRebuilds;
     private static long statFadeRebuilds;
+    private static long statFadeUpdates;
     private static long statRebuildNanos;
     private static long statRebuildCpuNanos;
     private static long statRebuildUploadNanos;
@@ -399,6 +412,7 @@ public final class RenderpearlTerrainAccel {
         visibleAnimatedSprites = new Object[0];
         visibleAnimatedSpritesEpoch = 0L;
         AnimatedSpriteAccel.updateVisibleTerrainSprites(null, 0L);
+        RenderpearlFrameAccel.clearMovingBlockCache();
     }
 
     /** Releases GPU ring buffers and prints shutdown statistics when enabled. */
@@ -446,7 +460,7 @@ public final class RenderpearlTerrainAccel {
         return String.format(
             Locale.ROOT,
             "[MarrowTerrainAccel] rebuild=%s draw=%s compactQuad=%s shaders(vsh=%s,fsh=%s,samp=%s,earlyZ=%d) "
-                + "prepare=%d hits=%d uboHits=%d rebuilds=%d fadeRebuilds=%d (hit=%.1f%%, avgRebuild=%.1fus cpu=%.1fus up=%.1fus) "
+                + "prepare=%d hits=%d uboHits=%d fadeUpdates=%d rebuilds=%d fadeRebuilds=%d (hit=%.1f%%, avgRebuild=%.1fus cpu=%.1fus up=%.1fus) "
                 + "sec(vis=%d,nonEmpty=%d,frustumCulled=%d,fogCulled=%d,hookCulled=%d,drawn=%d) "
                 + "quads(total=%d,drawn=%d,bucketCulled=%d,%.1f%%) cmds=%d groups=%d "
                 + "last(vis=%d,frustum=%d,fog=%d,quads=%d,culled=%d/%.1f%%,cmds=%d,groups=%d) "
@@ -456,7 +470,7 @@ public final class RenderpearlTerrainAccel {
             terrainRebuildEnabled, terrainDrawEnabled, TerrainShaderAccel.compactQuadActive,
             TerrainShaderAccel.vshPatched, TerrainShaderAccel.fshPatched,
             TerrainShaderAccel.samplingPatched, TerrainShaderAccel.earlyZInjectedCount,
-            statPrepareCalls, statCacheHits, statCacheUboOnlyHits, statRebuilds, statFadeRebuilds, hitPct, avgRebuildUs, avgCpuUs, avgUpUs,
+            statPrepareCalls, statCacheHits, statCacheUboOnlyHits, statFadeUpdates, statRebuilds, statFadeRebuilds, hitPct, avgRebuildUs, avgCpuUs, avgUpUs,
             statSectionsVisited, statSectionsNonEmpty, statSectionsFrustumCulled,
             statSectionsFogCulled, statSectionsHookCulled, statSectionsDrawn,
             statQuadsTotal, statQuadsDrawn, statQuadsBucketCulled, quadCullPct,
@@ -478,33 +492,45 @@ public final class RenderpearlTerrainAccel {
     // 1. Right-sized UberGpuBuffer / StagingBuffer & empty-upload early-out
     // -------------------------------------------------------------------------
 
-    private static boolean useCompactHeaps() {
+    private static int heapSizingTier() {
         if (DISABLE_HEAP_SIZE
             || (!terrainRebuildEnabled && !RenderAccelState.isEarlyHookRequested(HostAbi.HOOK_TERRAIN_REBUILD))) {
-            return false;
+            return HEAP_TIER_OFF;
         }
         if (Runtime.getRuntime().maxMemory() <= LOW_MEM_THRESHOLD_BYTES) {
-            return true;
+            return HEAP_TIER_LOW_MEM;
         }
         Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.options == null) {
-            return false;
+            return HEAP_TIER_OFF;
         }
         int rd = Math.max(mc.options.renderDistance().get(), mc.options.getEffectiveRenderDistance());
-        return rd <= 12;
+        return rd <= 12 ? HEAP_TIER_COMPACT : HEAP_TIER_LARGE;
     }
 
     /** Hook redirecting {@code StagingBuffer.create} in {@code SectionRenderDispatcher.<init>}. */
     public static StagingBuffer createStagingBuffer(String name, GpuDevice device, int requestedBytes) {
-        int size = useCompactHeaps() ? Math.min(requestedBytes, COMPACT_STAGING_BYTES) : requestedBytes;
+        int size = switch (heapSizingTier()) {
+            case HEAP_TIER_LOW_MEM -> Math.min(requestedBytes, COMPACT_STAGING_LOW_MEM_BYTES);
+            case HEAP_TIER_COMPACT -> Math.min(requestedBytes, COMPACT_STAGING_BYTES);
+            case HEAP_TIER_LARGE -> Math.min(requestedBytes, LARGE_STAGING_BYTES);
+            default -> requestedBytes;
+        };
         statLastStagingBytes = size;
         return StagingBuffer.create(name, device, size);
     }
 
     /** Hook adjusting the per-layer vertex {@code UberGpuBuffer} heap size. */
     public static int adjustVertexHeapSize(int requestedBytes, ChunkSectionLayer layer) {
-        int size = useCompactHeaps() ? Math.min(requestedBytes, COMPACT_VERTEX_HEAP_BYTES) : requestedBytes;
-        if (layer == ChunkSectionLayer.SOLID) {
+        boolean solid = layer == ChunkSectionLayer.SOLID;
+        int size = switch (heapSizingTier()) {
+            case HEAP_TIER_LOW_MEM, HEAP_TIER_COMPACT ->
+                Math.min(requestedBytes, solid ? COMPACT_VERTEX_SOLID_BYTES : COMPACT_VERTEX_OTHER_BYTES);
+            case HEAP_TIER_LARGE ->
+                Math.min(requestedBytes, solid ? LARGE_VERTEX_SOLID_BYTES : LARGE_VERTEX_OTHER_BYTES);
+            default -> requestedBytes;
+        };
+        if (solid) {
             statLastVertexHeapBytes = size;
         }
         return size;
@@ -512,7 +538,11 @@ public final class RenderpearlTerrainAccel {
 
     /** Hook adjusting the per-layer index {@code UberGpuBuffer} heap size. */
     public static int adjustIndexHeapSize(int requestedBytes, ChunkSectionLayer layer) {
-        int size = useCompactHeaps() ? Math.min(requestedBytes, COMPACT_INDEX_HEAP_BYTES) : requestedBytes;
+        int size = switch (heapSizingTier()) {
+            case HEAP_TIER_LOW_MEM, HEAP_TIER_COMPACT -> Math.min(requestedBytes, COMPACT_INDEX_HEAP_BYTES);
+            case HEAP_TIER_LARGE -> Math.min(requestedBytes, LARGE_INDEX_HEAP_BYTES);
+            default -> requestedBytes;
+        };
         if (layer == ChunkSectionLayer.TRANSLUCENT) {
             statLastIndexHeapBytes = size;
         }
@@ -875,7 +905,8 @@ public final class RenderpearlTerrainAccel {
             && st.cachedMeshEpoch == meshEpoch
             && st.cachedSortTranslucent == sortTranslucent
             && st.cachedFadeDurationMs == fadeDurationMs
-            && (!st.cachedAnyFading || nowMs == st.cachedFadeNowMs)
+            && (!st.cachedAnyFading || nowMs == st.cachedFadeNowMs
+                || (!DISABLE_FADE_FAST && nowMs > st.cachedFadeNowMs))
             && st.cachedUseFrustum == useFrustum
             && st.cachedZZeroToOne == zZeroToOne
             && st.cachedUseFogCull == useFogCull
@@ -889,6 +920,9 @@ public final class RenderpearlTerrainAccel {
             && (!useFrustum || matrixEquals(st.scratchMvp, st.cachedMvp))
             && st.isCameraValid(camX, camY, camZ)) {
 
+            if (st.cachedAnyFading && nowMs != st.cachedFadeNowMs) {
+                return updateFadeOnly(st, modelView, texW, texH, nowMs, fadeDurationMs);
+            }
             if (st.cachedMaxIndices > 0) {
                 RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(st.cachedMaxIndices);
             }
@@ -914,6 +948,109 @@ public final class RenderpearlTerrainAccel {
             useFrustum, zZeroToOne, bucketEps,
             useFogCull, fogRdEnd, fogEnvEnd, cloudsActive, cloudHeight, cloudCullDist
         );
+    }
+
+    /**
+     * Fade-only fast path: updates only the 4-byte {@code ChunkVisibility} float of still-fading
+     * sections in {@code st.infoInts} and re-uploads the cached {@code ChunkSectionInfo} and
+     * identical {@code IndexedDraw} arrays into the next {@code drawDataRing} slot, skipping
+     * section culling, sorting, and draw-command construction.
+     */
+    private static ChunkSectionsToRender updateFadeOnly(
+        DrawState st,
+        Matrix4fc modelView,
+        int texW,
+        int texH,
+        long nowMs,
+        long fadeDurationMs
+    ) {
+        int fc = st.fadeCount;
+        int keep = 0;
+        boolean changed = false;
+        for (int i = 0; i < fc; i++) {
+            SectionRenderDispatcher.RenderSection sec = st.fadeSecs[i];
+            int infoIdx = st.fadeInfoIdx[i];
+            float vis = sec != null ? sec.getVisibility(nowMs, fadeDurationMs) : 1.0f;
+            int bits = Float.floatToRawIntBits(vis);
+            int slot = infoIdx * 6 + 3;
+            if (st.infoInts[slot] != bits) {
+                st.infoInts[slot] = bits;
+                changed = true;
+            }
+            if (vis < 1.0f && sec != null) {
+                st.fadeSecs[keep] = sec;
+                st.fadeInfoIdx[keep] = infoIdx;
+                keep++;
+            }
+        }
+        if (keep < fc) {
+            Arrays.fill(st.fadeSecs, keep, fc, null);
+        }
+        st.fadeCount = keep;
+        st.cachedAnyFading = keep > 0;
+        st.cachedFadeNowMs = nowMs;
+
+        if (st.cachedMaxIndices > 0) {
+            RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(st.cachedMaxIndices);
+        }
+
+        boolean uboSame = st.cachedUboSlice != null && st.cachedTexW == texW && st.cachedTexH == texH
+            && matrixEquals(modelView, st.cachedModelView);
+        if (!changed && uboSame) {
+            statFadeUpdates++;
+            return st.cachedResult;
+        }
+
+        if (changed) {
+            int infoBytes = st.cachedInfoBytes;
+            int indirectBaseOffset = st.cachedIndirectBaseOffset;
+            int totalCmds = st.cachedTotalCmds;
+            GpuBuffer drawDataBuf = st.uploadDrawData(infoBytes, indirectBaseOffset, totalCmds);
+            st.cachedSectionInfoSlice = (drawDataBuf != null && infoBytes > 0)
+                ? drawDataBuf.slice(0L, infoBytes) : null;
+            if (totalCmds > 0 && drawDataBuf != null && st.cachedDrawMap != null) {
+                EnumMap<ChunkSectionLayer, List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect>> nextMap =
+                    new EnumMap<>(ChunkSectionLayer.class);
+                for (int ord = 0; ord < LAYER_COUNT; ord++) {
+                    ChunkSectionLayer layer = LAYERS[ord];
+                    List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect> prevList = st.cachedDrawMap.get(layer);
+                    if (prevList == null || prevList.isEmpty()) {
+                        nextMap.put(layer, List.of());
+                        continue;
+                    }
+                    int n = prevList.size();
+                    List<ChunkSectionsToRender.GpuMultiDrawIndexedIndirect> nextList = new ArrayList<>(n);
+                    for (int g = 0; g < n; g++) {
+                        ChunkSectionsToRender.GpuMultiDrawIndexedIndirect prev = prevList.get(g);
+                        GpuBufferSlice oldInd = prev.indirectCommandBuffer();
+                        nextList.add(new ChunkSectionsToRender.GpuMultiDrawIndexedIndirect(
+                            prev.vertexBuffer(),
+                            prev.indexBuffer(),
+                            prev.indexType(),
+                            drawDataBuf.slice(oldInd.offset(), oldInd.length()),
+                            prev.drawCount()
+                        ));
+                    }
+                    nextMap.put(layer, nextList);
+                }
+                st.cachedDrawMap = nextMap;
+            }
+        }
+
+        GpuBufferSlice uboSlice;
+        if (uboSame) {
+            uboSlice = st.cachedUboSlice;
+        } else {
+            uboSlice = st.writeTerrainUbo(modelView, texW, texH);
+            st.cachedModelView.set(modelView);
+            st.cachedTexW = texW;
+            st.cachedTexH = texH;
+        }
+        st.cachedResult = new ChunkSectionsToRender.DrawIndirect(
+            uboSlice, st.cachedDrawMap, st.cachedMaxIndices, st.cachedSectionInfoSlice
+        );
+        statFadeUpdates++;
+        return st.cachedResult;
     }
 
     /**
@@ -945,6 +1082,7 @@ public final class RenderpearlTerrainAccel {
         long t0 = STATS_ENABLED ? System.nanoTime() : 0L;
         DrawState st = DRAW;
         st.resetGroups();
+        st.clearFading();
         st.infoCount = 0;
         st.animScratch.clear();
 
@@ -1093,6 +1231,7 @@ public final class RenderpearlTerrainAccel {
 
                     int ci = candCount++;
                     st.candMeta[ci] = meta;
+                    st.candSec[ci] = vis < 1.0f ? sec : null;
                     st.candOx[ci] = ox;
                     st.candOy[ci] = oy;
                     st.candOz[ci] = oz;
@@ -1179,6 +1318,9 @@ public final class RenderpearlTerrainAccel {
                         if (bd == null) {
                             int infoIdx = st.pushSectionInfo(
                                 ox, oy, oz, vis, lm.vertexTexelOffset, lm.bakedTexelOffset);
+                            if (vis < 1.0f) {
+                                st.recordFading(infoIdx, st.candSec[ci]);
+                            }
                             GroupBuilder gb = st.findOrAddGroup(
                                 ord, lm.vertexBuffer,
                                 lm.hasCustomIndexBuffer ? lm.indexBuffer : null,
@@ -1274,6 +1416,9 @@ public final class RenderpearlTerrainAccel {
 
                         int infoIdx = st.pushSectionInfo(
                             ox, oy, oz, vis, lm.vertexTexelOffset, lm.bakedTexelOffset);
+                        if (vis < 1.0f) {
+                            st.recordFading(infoIdx, st.candSec[ci]);
+                        }
                         GroupBuilder gb = st.findOrAddGroup(ord, lm.vertexBuffer, null, null, false);
 
                         // Merge adjacent visible non-empty buckets in physical EMIT_ORDER.
@@ -1332,10 +1477,14 @@ public final class RenderpearlTerrainAccel {
                     if (lm == null || !lm.ready || lm.indexCount <= 0) {
                         continue;
                     }
+                    float tVis = st.candVis[ci];
                     int infoIdx = st.pushSectionInfo(
-                        st.candOx[ci], st.candOy[ci], st.candOz[ci], st.candVis[ci],
+                        st.candOx[ci], st.candOy[ci], st.candOz[ci], tVis,
                         lm.vertexTexelOffset, lm.bakedTexelOffset
                     );
+                    if (tVis < 1.0f) {
+                        st.recordFading(infoIdx, st.candSec[ci]);
+                    }
                     GroupBuilder gb = st.findOrAddGroup(
                         LAYER_TRANSLUCENT,
                         lm.vertexBuffer,
@@ -1355,8 +1504,9 @@ public final class RenderpearlTerrainAccel {
                     }
                 }
 
-                // Clear strong references to MeshMeta so evicted sections can be GC'd.
+                // Clear strong references to MeshMeta/RenderSection so evicted sections can be GC'd.
                 Arrays.fill(st.candMeta, 0, candCount, null);
+                Arrays.fill(st.candSec, 0, candCount, null);
             } finally {
                 dispatcher.unlock();
             }
@@ -1411,7 +1561,7 @@ public final class RenderpearlTerrainAccel {
                     cc
                 ));
                 cmdByteOffset += len;
-                gb.clearRefs();
+                gb.clearBufferRefs();
             }
             drawMap.put(LAYERS[ord], list);
         }
@@ -1445,7 +1595,10 @@ public final class RenderpearlTerrainAccel {
         st.cachedSortTranslucent = sortTranslucent;
         st.cachedFadeDurationMs = fadeDurationMs;
         st.cachedFadeNowMs = nowMs;
-        st.cachedAnyFading = anyFading;
+        st.cachedAnyFading = st.fadeCount > 0;
+        st.cachedInfoBytes = infoBytes;
+        st.cachedIndirectBaseOffset = indirectBaseOffset;
+        st.cachedTotalCmds = totalCmds;
         st.cachedUseFrustum = useFrustum;
         st.cachedZZeroToOne = zZeroToOne;
         st.cachedUseFogCull = useFogCull;
@@ -2855,6 +3008,12 @@ public final class RenderpearlTerrainAccel {
             this.cmdCount = 0;
         }
 
+        void clearBufferRefs() {
+            this.vb = null;
+            this.ib = null;
+            this.it = null;
+        }
+
         void clearRefs() {
             this.vb = null;
             this.ib = null;
@@ -2943,6 +3102,14 @@ public final class RenderpearlTerrainAccel {
 
         // Candidate section scratch arrays (reused across rebuilds).
         MeshMeta[] candMeta = new MeshMeta[1024];
+        SectionRenderDispatcher.RenderSection[] candSec = new SectionRenderDispatcher.RenderSection[1024];
+        // Emitted ChunkSectionInfo entries currently fading (vis < 1.0f), for fade-only updates.
+        SectionRenderDispatcher.RenderSection[] fadeSecs = new SectionRenderDispatcher.RenderSection[64];
+        int[] fadeInfoIdx = new int[64];
+        int fadeCount;
+        int cachedInfoBytes;
+        int cachedIndirectBaseOffset;
+        int cachedTotalCmds;
         int[] candOx = new int[1024];
         int[] candOy = new int[1024];
         int[] candOz = new int[1024];
@@ -3027,6 +3194,7 @@ public final class RenderpearlTerrainAccel {
             }
             int cap = Math.max(n, candMeta.length << 1);
             candMeta = new MeshMeta[cap];
+            candSec = new SectionRenderDispatcher.RenderSection[cap];
             candOx = new int[cap];
             candOy = new int[cap];
             candOz = new int[cap];
@@ -3211,6 +3379,28 @@ public final class RenderpearlTerrainAccel {
             }
         }
 
+        void recordFading(int infoIdx, SectionRenderDispatcher.RenderSection sec) {
+            if (sec == null) {
+                return;
+            }
+            int n = fadeCount;
+            if (n == fadeSecs.length) {
+                int cap = n << 1;
+                fadeSecs = Arrays.copyOf(fadeSecs, cap);
+                fadeInfoIdx = Arrays.copyOf(fadeInfoIdx, cap);
+            }
+            fadeSecs[n] = sec;
+            fadeInfoIdx[n] = infoIdx;
+            fadeCount = n + 1;
+        }
+
+        void clearFading() {
+            if (fadeCount > 0) {
+                Arrays.fill(fadeSecs, 0, fadeCount, null);
+                fadeCount = 0;
+            }
+        }
+
         void invalidateCache() {
             cacheValid = false;
             cachedDispatcher = null;
@@ -3218,6 +3408,10 @@ public final class RenderpearlTerrainAccel {
             cachedSectionInfoSlice = null;
             cachedResult = null;
             cachedCullHook = null;
+            cachedInfoBytes = 0;
+            cachedIndirectBaseOffset = 0;
+            cachedTotalCmds = 0;
+            clearFading();
             resetGroups();
         }
 
