@@ -572,9 +572,9 @@ pub const SVC_BIT_ASSETS: u64 = 1u64 << 2u32
 pub const SVC_BIT_NET: u64 = 1u64 << 3u32
 /// Service group bitmask for `marrow.Admin` (matches `abi_vtable.SVC_BIT_ADMIN`).
 pub const SVC_BIT_ADMIN: u64 = 1u64 << 4u32
-/// Service group bitmask for `marrow.Ui` (matches `abi_vtable.SVC_BIT_UI`).
+/// Service group bitmask for `marrow.UiV2` (matches `abi_vtable.SVC_BIT_UI`).
 pub const SVC_BIT_UI: u64 = 1u64 << 5u32
-/// Service group bitmask for `marrow.Gpu` (matches `abi_vtable.SVC_BIT_GPU`).
+/// Service group bitmask for `marrow.GpuV2` (matches `abi_vtable.SVC_BIT_GPU`).
 pub const SVC_BIT_GPU: u64 = 1u64 << 6u32
 /// Service group bitmask for `marrow.WorldRead` (matches `abi_vtable.SVC_BIT_WORLD_READ`).
 pub const SVC_BIT_WORLD_READ: u64 = 1u64 << 7u32
@@ -582,7 +582,7 @@ pub const SVC_BIT_WORLD_READ: u64 = 1u64 << 7u32
 pub const SVC_BIT_WORLD_WRITE: u64 = 1u64 << 8u32
 /// Service group bitmask for `marrow.Save` (matches `abi_vtable.SVC_BIT_SAVE`).
 pub const SVC_BIT_SAVE: u64 = 1u64 << 9u32
-/// Service group bitmask for `marrow.Data` (matches `abi_vtable.SVC_BIT_DATA`).
+/// Service group bitmask for `marrow.DataV2` (matches `abi_vtable.SVC_BIT_DATA`).
 pub const SVC_BIT_DATA: u64 = 1u64 << 10u32
 
 /// Translates a manifest `CAP_*` bitmask into the 11-bit capability-split SDK
@@ -628,7 +628,7 @@ pub fn caps_to_svc_mask(caps_mask: u64) -> u64 {
 /// `caps_mask` in ascending `SVC_BIT_*` order.
 ///
 /// Always includes `"marrow.Core"`. For example, a pure `CAP_HUD` mod receives
-/// `["marrow.Core", "marrow.Ui"]` and never `"marrow.WorldWrite"` or `"marrow.Admin"`.
+/// `["marrow.Core", "marrow.UiV2"]` and never `"marrow.WorldWrite"` or `"marrow.Admin"`.
 pub fn cap_service_names(caps_mask: u64) -> Vec<str> {
     let svc: u64 = caps_to_svc_mask(caps_mask)
     let out: Vec<str> = Vec.with_capacity<str>(11u64)
@@ -648,10 +648,10 @@ pub fn cap_service_names(caps_mask: u64) -> Vec<str> {
         out.push("marrow.Admin")
     }
     if (svc & SVC_BIT_UI) != 0u64 {
-        out.push("marrow.Ui")
+        out.push("marrow.UiV2")
     }
     if (svc & SVC_BIT_GPU) != 0u64 {
-        out.push("marrow.Gpu")
+        out.push("marrow.GpuV2")
     }
     if (svc & SVC_BIT_WORLD_READ) != 0u64 {
         out.push("marrow.WorldRead")
@@ -663,9 +663,87 @@ pub fn cap_service_names(caps_mask: u64) -> Vec<str> {
         out.push("marrow.Save")
     }
     if (svc & SVC_BIT_DATA) != 0u64 {
-        out.push("marrow.Data")
+        out.push("marrow.DataV2")
     }
     out
+}
+
+/// Maps a canonical SDK v2 `marrow.*` service name to its `SVC_BIT_*` constant,
+/// or `.None` if `name` is not one of the 11 SDK v2 services.
+pub fn svc_bit_from_name(name: str) -> Option<u64> {
+    let key: [u8] = name
+    if bytes_eq(key, "marrow.Core") {
+        .Some(SVC_BIT_CORE)
+    } else if bytes_eq(key, "marrow.Input") {
+        .Some(SVC_BIT_INPUT)
+    } else if bytes_eq(key, "marrow.Assets") {
+        .Some(SVC_BIT_ASSETS)
+    } else if bytes_eq(key, "marrow.Net") {
+        .Some(SVC_BIT_NET)
+    } else if bytes_eq(key, "marrow.Admin") {
+        .Some(SVC_BIT_ADMIN)
+    } else if bytes_eq(key, "marrow.UiV2") {
+        .Some(SVC_BIT_UI)
+    } else if bytes_eq(key, "marrow.GpuV2") {
+        .Some(SVC_BIT_GPU)
+    } else if bytes_eq(key, "marrow.WorldRead") {
+        .Some(SVC_BIT_WORLD_READ)
+    } else if bytes_eq(key, "marrow.WorldWrite") {
+        .Some(SVC_BIT_WORLD_WRITE)
+    } else if bytes_eq(key, "marrow.Save") {
+        .Some(SVC_BIT_SAVE)
+    } else if bytes_eq(key, "marrow.DataV2") {
+        .Some(SVC_BIT_DATA)
+    } else {
+        .None
+    }
+}
+
+/// Returns a human-readable hint naming the `marrow.blood` capability that unlocks `svc_bit`,
+/// matching `caps_to_svc_mask`.
+pub fn svc_required_caps_hint(svc_bit: u64) -> str {
+    if svc_bit == SVC_BIT_CORE {
+        "none (always granted)"
+    } else if svc_bit == SVC_BIT_INPUT {
+        ".Input"
+    } else if svc_bit == SVC_BIT_ASSETS {
+        ".Assets"
+    } else if svc_bit == SVC_BIT_NET {
+        ".Net"
+    } else if svc_bit == SVC_BIT_ADMIN {
+        ".Host"
+    } else if svc_bit == SVC_BIT_UI {
+        ".Hud"
+    } else if svc_bit == SVC_BIT_GPU {
+        ".Render"
+    } else if svc_bit == SVC_BIT_WORLD_READ {
+        ".WorldRead"
+    } else if svc_bit == SVC_BIT_WORLD_WRITE || svc_bit == SVC_BIT_SAVE {
+        ".WorldWrite"
+    } else if svc_bit == SVC_BIT_DATA {
+        "one of .WorldRead, .Assets, .Gen, or .Machine"
+    } else {
+        ""
+    }
+}
+
+/// Returns an SDK v2 migration hint when `name` is one of the 5 legacy SDK v1 service names,
+/// or `.None` otherwise.
+pub fn legacy_service_replacement_hint(name: str) -> Option<str> {
+    let key: [u8] = name
+    if bytes_eq(key, "marrow.Host") {
+        .Some("marrow.Host is not provided to mod hooks in SDK v2; use marrow.Core (always granted), marrow.Input (.Input), marrow.Assets (.Assets), marrow.Net (.Net), or marrow.Admin (.Host)")
+    } else if bytes_eq(key, "marrow.Ui") {
+        .Some("marrow.Ui was replaced by marrow.UiV2 in SDK v2 (add .Hud to caps in marrow.blood)")
+    } else if bytes_eq(key, "marrow.Gpu") {
+        .Some("marrow.Gpu was replaced by marrow.GpuV2 in SDK v2 (add .Render to caps in marrow.blood)")
+    } else if bytes_eq(key, "marrow.World") {
+        .Some("marrow.World was split in SDK v2; use marrow.WorldRead (.WorldRead), marrow.WorldWrite (.WorldWrite), or marrow.Save (.WorldWrite)")
+    } else if bytes_eq(key, "marrow.Data") {
+        .Some("marrow.Data was replaced by marrow.DataV2 in SDK v2 (add one of .WorldRead, .Assets, .Gen, or .Machine to caps in marrow.blood)")
+    } else {
+        .None
+    }
 }
 
 /// Formats assigned capability bits in `mask` as dot-free comma-separated names

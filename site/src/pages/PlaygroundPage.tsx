@@ -63,10 +63,29 @@ export function PlaygroundPage() {
   }, [hooks]);
 
   const generated = useMemo(() => {
-    const services = Array.from(
-      new Set(["marrow.Host", ...parsed.knownCaps.filter((c) => c.group === "engine").map((c) => c.service)])
-    );
-    const provideList = services.map((s) => `${s}: ${s.split(".")[1].toLowerCase()}_view`).join(", ");
+    const layerNames: Record<string, string> = {
+      "marrow.Core": "marrow.BmodCoreLayer",
+      "marrow.Input": "marrow.BmodInputLayer",
+      "marrow.Assets": "marrow.BmodAssetsLayer",
+      "marrow.Net": "marrow.BmodNetLayer",
+      "marrow.Admin": "marrow.BmodAdminLayer",
+      "marrow.UiV2": "marrow.BmodUiLayer",
+      "marrow.GpuV2": "marrow.BmodGpuLayer",
+      "marrow.WorldRead": "marrow.BmodWorldReadLayer",
+      "marrow.WorldWrite": "marrow.BmodWorldWriteLayer",
+      "marrow.Save": "marrow.BmodSaveLayer",
+      "marrow.DataV2": "marrow.BmodDataLayer",
+    };
+    const granted = new Set<string>(["marrow.Core"]);
+    for (const c of parsed.knownCaps) {
+      if (c.group !== "engine") continue;
+      for (const s of c.service.split(",")) {
+        const trimmed = s.trim();
+        if (trimmed) granted.add(trimmed);
+      }
+    }
+    const services = Object.keys(layerNames).filter((s) => granted.has(s));
+    const provideList = services.map((s) => `${s} = ${layerNames[s]}(ctx)`).join(", ");
     const selectedHooks = HOOK_DEFS.filter((h) => hooks.includes(h.id));
     const hookExpr = selectedHooks.length ? selectedHooks.map((h) => `wire.${h.id}`).join(" | ") : "0u64";
     const arms = selectedHooks.length

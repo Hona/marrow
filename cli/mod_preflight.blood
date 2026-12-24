@@ -1,0 +1,663 @@
+namespace cli
+
+// Preflight verification of mod hook signatures and capability grants before
+// staging, testing, checking, or generating fused dispatch shims.
+
+/// Parsed signature of a top-level `pub fn` discovered in a mod package.
+pub struct HookFnSig {
+    /// Forward-slash path of the source file relative to the mod directory.
+    pub rel_path: str
+    /// One-based line number of the `pub` keyword in the source file.
+    pub line: u64
+    /// Function identifier declared after `pub fn`.
+    pub fn_name: str
+    /// `true` when the parameter list contains zero parameters.
+    pub arity_zero: bool
+    /// Dotted service names declared inside `needs { ... }` in source order.
+    pub needs_svcs: Vec<str>
+}
+
+priv fn mpf_display_path(mod_dir: str, rel: str) -> str {
+    if mod_dir.len() == 0u64 || mod_dir == "." {
+        rel.clone()
+    } else {
+        pjoin(mod_dir, rel)
+    }
+}
+
+priv fn mpf_advance_line(src: str, from: u64, to: u64, mut line: u64) {
+    let i: u64 = from
+    while i < to {
+        if src.byte(i) == '\n' {
+            line += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn mpf_skip_balanced(src: str, mut pos: u64, open_c: u8, close_c: u8) -> bool {
+    let n: u64 = src.len()
+    if pos >= n || src.byte(pos) != open_c {
+        return false
+    }
+    let depth: u32 = 0u32
+    while pos < n {
+        pkg_skip_trivia(src, mut pos)
+        if pos >= n {
+            return false
+        }
+        let c: u8 = src.byte(pos)
+        if c == '"' {
+            fuse_cex_skip_str_or_block(src, mut pos)
+        } else if c == '\'' {
+            fuse_cex_skip_char_lit(src, mut pos)
+        } else if c == open_c {
+            depth += 1u32
+            pos += 1u64
+        } else if c == close_c {
+            pos += 1u64
+            if depth <= 1u32 {
+                return true
+            }
+            depth -= 1u32
+        } else if fuse_cex_is_ident_start(c) {
+            let tok: str = pkg_read_ident(src, mut pos)
+            if tok == "r" && pos < n && (src.byte(pos) == '"' || src.byte(pos) == '#') {
+                let _ = fuse_cex_skip_raw_str(src, mut pos)
+            }
+        } else {
+            pos += 1u64
+        }
+    }
+    false
+}
+
+priv fn mpf_is_clause_kw(tok: str) -> bool {
+    tok == "needs" || tok == "fails" || tok == "where" || tok == "requires" || tok == "ensures"
+}
+
+priv fn mpf_skip_until_clause(src: str, mut pos: u64, stop_on_where: bool) -> bool {
+    let n: u64 = src.len()
+    let paren_d: u32 = 0u32
+    let brack_d: u32 = 0u32
+    let angle_d: u32 = 0u32
+    while pos < n {
+        pkg_skip_trivia(src, mut pos)
+        if pos >= n {
+            return false
+        }
+        let c: u8 = src.byte(pos)
+        let at_top: bool = paren_d == 0u32 && brack_d == 0u32 && angle_d == 0u32
+        if c == '{' && at_top {
+            return true
+        }
+        if c == ';' && at_top {
+            return false
+        }
+        if c == '-' && pos + 1u64 < n && src.byte(pos + 1u64) == '>' {
+            pos += 2u64
+        } else if c == '"' {
+            fuse_cex_skip_str_or_block(src, mut pos)
+        } else if c == '\'' {
+            fuse_cex_skip_char_lit(src, mut pos)
+        } else if c == '(' {
+            paren_d += 1u32
+            pos += 1u64
+        } else if c == ')' {
+            if paren_d > 0u32 { paren_d -= 1u32 }
+            pos += 1u64
+        } else if c == '[' {
+            brack_d += 1u32
+            pos += 1u64
+        } else if c == ']' {
+            if brack_d > 0u32 { brack_d -= 1u32 }
+            pos += 1u64
+        } else if c == '<' {
+            angle_d += 1u32
+            pos += 1u64
+        } else if c == '>' {
+            if angle_d > 0u32 { angle_d -= 1u32 }
+            pos += 1u64
+        } else if fuse_cex_is_ident_start(c) {
+            let saved: u64 = pos
+            let tok: str = pkg_read_ident(src, mut pos)
+            if tok == "r" && pos < n && (src.byte(pos) == '"' || src.byte(pos) == '#') {
+                let _ = fuse_cex_skip_raw_str(src, mut pos)
+            } else if at_top && mpf_is_clause_kw(tok) && (stop_on_where || tok != "where") {
+                pos = saved
+                return true
+            }
+        } else {
+            pos += 1u64
+        }
+    }
+    false
+}
+
+priv fn mpf_read_dotted_ident(src: str, mut pos: u64) -> str {
+    let n: u64 = src.len()
+    pkg_skip_trivia(src, mut pos)
+    if pos >= n || !fuse_cex_is_ident_start(src.byte(pos)) {
+        return ""
+    }
+    let first: str = pkg_read_ident(src, mut pos)
+    if first.len() == 0u64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(first)
+    while pos < n {
+        let saved: u64 = pos
+        pkg_skip_trivia(src, mut pos)
+        if pos >= n || src.byte(pos) != '.' {
+            pos = saved
+            break
+        }
+        pos += 1u64
+        pkg_skip_trivia(src, mut pos)
+        if pos >= n || !fuse_cex_is_ident_start(src.byte(pos)) {
+            return ""
+        }
+        let seg: str = pkg_read_ident(src, mut pos)
+        if seg.len() == 0u64 {
+            return ""
+        }
+        out.push_byte('.')
+        out.push_str(seg)
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn mpf_parse_needs_block(src: str, mut pos: u64, mut out: Vec<str>) -> bool {
+    let n: u64 = src.len()
+    if pos >= n || src.byte(pos) != '{' {
+        return false
+    }
+    pos += 1u64
+    while pos < n {
+        pkg_skip_trivia(src, mut pos)
+        if pos >= n {
+            return false
+        }
+        let c: u8 = src.byte(pos)
+        if c == '}' {
+            pos += 1u64
+            return true
+        }
+        if c == ',' {
+            pos += 1u64
+        } else {
+            let svc: str = mpf_read_dotted_ident(src, mut pos)
+            if svc.len() == 0u64 {
+                return false
+            }
+            out.push(move svc)
+            pkg_skip_trivia(src, mut pos)
+            if pos < n && src.byte(pos) == '<' {
+                if !mpf_skip_balanced(src, mut pos, '<', '>') {
+                    return false
+                }
+            }
+            pkg_skip_trivia(src, mut pos)
+            if pos < n && src.byte(pos) == ',' {
+                pos += 1u64
+            } else if pos < n && src.byte(pos) == '}' {
+                pos += 1u64
+                return true
+            } else {
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn mpf_parse_pub_fn(src: str, after_pub: u64, rel_path: str, line: u64) -> Option<HookFnSig> {
+    let n: u64 = src.len()
+    let cur: u64 = after_pub
+    pkg_skip_trivia(src, mut cur)
+    if cur >= n || !fuse_cex_is_ident_start(src.byte(cur)) {
+        return .None
+    }
+    if pkg_read_ident(src, mut cur) != "fn" {
+        return .None
+    }
+    pkg_skip_trivia(src, mut cur)
+    if cur >= n || !fuse_cex_is_ident_start(src.byte(cur)) {
+        return .None
+    }
+    let fname: str = pkg_read_ident(src, mut cur)
+    pkg_skip_trivia(src, mut cur)
+    if cur >= n || src.byte(cur) != '(' {
+        return .None
+    }
+    let inside: u64 = cur + 1u64
+    pkg_skip_trivia(src, mut inside)
+    let arity_zero: bool = inside < n && src.byte(inside) == ')'
+    if !mpf_skip_balanced(src, mut cur, '(', ')') {
+        return .None
+    }
+    pkg_skip_trivia(src, mut cur)
+    if cur + 1u64 < n && src.byte(cur) == '-' && src.byte(cur + 1u64) == '>' {
+        cur += 2u64
+        if !mpf_skip_until_clause(src, mut cur, true) {
+            return .None
+        }
+    }
+    let needs_svcs: Vec<str> = Vec.new<str>()
+    while cur < n {
+        pkg_skip_trivia(src, mut cur)
+        if cur >= n {
+            return .None
+        }
+        let c: u8 = src.byte(cur)
+        if c == '{' {
+            return .Some(HookFnSig {
+                rel_path: rel_path.clone()
+                line: line
+                fn_name: move fname
+                arity_zero: arity_zero
+                needs_svcs: move needs_svcs
+            })
+        }
+        if c == ';' || !fuse_cex_is_ident_start(c) {
+            return .None
+        }
+        let kw: str = pkg_read_ident(src, mut cur)
+        if kw == "needs" {
+            pkg_skip_trivia(src, mut cur)
+            if !mpf_parse_needs_block(src, mut cur, mut needs_svcs) {
+                return .None
+            }
+        } else if kw == "fails" || kw == "requires" || kw == "ensures" {
+            pkg_skip_trivia(src, mut cur)
+            if !mpf_skip_balanced(src, mut cur, '{', '}') {
+                return .None
+            }
+        } else if kw == "where" {
+            if !mpf_skip_until_clause(src, mut cur, false) {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn mpf_scan_source(
+    src: str,
+    rel_path: str,
+    pkg_name: str,
+    pkg_slug: str,
+    mut out: Vec<HookFnSig>,
+) {
+    let clean: str = strip_utf8_bom(src)
+    let n: u64 = clean.len()
+    let file_ns: str = ""
+    let depth: u32 = 0u32
+    let pos: u64 = 0u64
+    let line: u64 = 1u64
+    let line_pos: u64 = 0u64
+    while pos < n {
+        pkg_skip_trivia(clean, mut pos)
+        if pos >= n {
+            break
+        }
+        let c: u8 = clean.byte(pos)
+        if c == '"' {
+            fuse_cex_skip_str_or_block(clean, mut pos)
+        } else if c == '\'' {
+            fuse_cex_skip_char_lit(clean, mut pos)
+        } else if c == '{' {
+            depth += 1u32
+            pos += 1u64
+        } else if c == '}' {
+            if depth > 0u32 {
+                depth -= 1u32
+            }
+            pos += 1u64
+        } else if fuse_cex_is_ident_start(c) {
+            let tok_start: u64 = pos
+            let tok: str = pkg_read_ident(clean, mut pos)
+            if tok == "r" && pos < n && (clean.byte(pos) == '"' || clean.byte(pos) == '#') {
+                let _ = fuse_cex_skip_raw_str(clean, mut pos)
+            } else if depth == 0u32 && tok == "namespace" {
+                let parsed_ns: str = fuse_cex_read_dotted_ns(clean, pos)
+                if parsed_ns.len() > 0u64 {
+                    file_ns = move parsed_ns
+                }
+            } else if depth == 0u32 && tok == "pub" {
+                let ns_ok: bool = pkg_name.len() == 0u64
+                    || file_ns.len() == 0u64
+                    || file_ns == pkg_name
+                    || file_ns == pkg_slug
+                if ns_ok {
+                    mpf_advance_line(clean, line_pos, tok_start, mut line)
+                    line_pos = tok_start
+                    if mpf_parse_pub_fn(clean, pos, rel_path, line) is .Some(sig) {
+                        out.push(move sig)
+                    }
+                }
+            }
+        } else if c >= '0' && c <= '9' {
+            while pos < n && stage_is_ident_char(clean.byte(pos)) {
+                pos += 1u64
+            }
+        } else {
+            pos += 1u64
+        }
+    }
+}
+
+/// Scans all loaded `.blood` source files in `mod_dir` at brace depth `0` and returns
+/// parsed top-level `pub fn` signatures in deterministic path and source order.
+pub fn scan_mod_hook_sigs(mod_dir: str) -> Vec<HookFnSig> needs { std.sys.Fs } {
+    let out: Vec<HookFnSig> = Vec.new<HookFnSig>()
+    if !fs_is_dir(mod_dir) {
+        return out
+    }
+    let unloaded: Vec<str> = Vec.new<str>()
+    let pkg_name: str = ""
+    if fs_read_text(pjoin(mod_dir, "package.blood")) is .Some(psrc) {
+        unloaded = fuse_cex_parse_unloaded(psrc)
+        pkg_name = parse_package_blood(psrc).name
+    }
+    let pkg_slug: str = if pkg_name.len() > 0u64 { sanitize_ident(pkg_name) } else { "" }
+    let files: Vec<str> = Vec.new<str>()
+    collect_files_rec(mod_dir, "", mut files)
+    let i: u64 = 0u64
+    while i < files.len() {
+        let rel: str = doc_normalize_path(files[i])
+        let base: str = pbase(rel)
+        let skip: bool = !rel.ends_with(".blood")
+            || rel == "package.blood"
+            || rel == "marrow.blood"
+            || base == "package.blood"
+            || rel.starts_with("build/")
+            || rel.starts_with("target/")
+            || is_sdk_test_file(rel)
+            || fuse_cex_is_unloaded_rel(rel, unloaded)
+        if !skip {
+            if fs_read_text(pjoin(mod_dir, files[i])) is .Some(src) {
+                mpf_scan_source(src, rel, pkg_name, pkg_slug, mut out)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn mpf_format_dotted_caps(csv: str) -> str {
+    let parts: Vec<str> = csv.split(",")
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let item: str = parts[i].trim()
+        if item.len() > 0u64 {
+            if !first {
+                b.push_str(", ")
+            }
+            if item.byte(0u64) != '.' {
+                b.push_byte('.')
+            }
+            b.push_str(item)
+            first = false
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn mpf_find_hook_sig(sigs: Vec<HookFnSig>, fn_name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sigs.len() {
+        if sigs[i].fn_name == fn_name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Verifies that every hook subscribed by `m` passes `manifest.check_hook_caps`, exists as a
+/// zero-argument top-level `pub fn` in `mod_dir`, and only requests SDK v2 services granted
+/// by `m.caps_mask`.
+pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Result<(), str> needs { std.sys.Fs } {
+    let manifest_path: str = mpf_display_path(mod_dir, "marrow.blood")
+    match manifest.check_hook_caps(m) {
+        .Ok { .. } => (),
+        .Err { error } => match error {
+            manifest.SolveError.MissingHookCap { hook_name, required_cap, .. } => {
+                let caps_str: str = mpf_format_dotted_caps(required_cap)
+                return .Err("${manifest_path}: mod '${m.id}' subscribes to '.${hook_name}', which requires ${caps_str}; add ${caps_str} to caps in ${manifest_path}")
+            },
+            other => return .Err("${manifest_path}: ${manifest.format_solve_error(other)}"),
+        },
+    }
+    if m.hooks_mask == 0u64 || !fs_exists(pjoin(mod_dir, "package.blood")) {
+        return .Ok(())
+    }
+    let sigs: Vec<HookFnSig> = scan_mod_hook_sigs(mod_dir)
+    let granted: u64 = manifest.caps_to_svc_mask(m.caps_mask)
+    let bit: u32 = 0u32
+    while bit < manifest.HOOK_COUNT {
+        let hmask: u64 = 1u64 << bit.to_u64()
+        if (m.hooks_mask & hmask) != 0u64 {
+            let hname: str = manifest.hook_name(bit)
+            let fname: str = manifest.hook_fn_name(bit)
+            match mpf_find_hook_sig(sigs, fname) {
+                .None => {
+                    return .Err("${manifest_path}: mod '${m.id}' subscribes to '.${hname}' but defines no 'pub fn ${fname}()' in ${mod_dir}")
+                },
+                .Some(sidx) => {
+                    let file_ref: str = mpf_display_path(mod_dir, sigs[sidx].rel_path)
+                    let line: u64 = sigs[sidx].line
+                    if !sigs[sidx].arity_zero {
+                        return .Err("${file_ref}:${line}: '${fname}' must take 0 arguments (read event data via marrow.Core.event_context())")
+                    }
+                    let ni: u64 = 0u64
+                    while ni < sigs[sidx].needs_svcs.len() {
+                        let svc: str = sigs[sidx].needs_svcs[ni]
+                        if manifest.legacy_service_replacement_hint(svc) is .Some(hint) {
+                            return .Err("${file_ref}:${line}: '${fname}' uses legacy service '${svc}'; ${hint}")
+                        }
+                        match manifest.svc_bit_from_name(svc) {
+                            .Some(sbit) => {
+                                if (granted & sbit) == 0u64 {
+                                    let cap_hint: str = manifest.svc_required_caps_hint(sbit)
+                                    return .Err("${file_ref}:${line}: '${fname}' uses '${svc}', but mod '${m.id}' does not grant it; add ${cap_hint} to caps in ${manifest_path}")
+                                }
+                            },
+                            .None => {
+                                return .Err("${file_ref}:${line}: '${fname}' needs '${svc}', which Marrow does not provide to mod hooks")
+                            },
+                        }
+                        ni += 1u64
+                    }
+                },
+            }
+        }
+        bit += 1u32
+    }
+    .Ok(())
+}
+
+/// Parses `mod_dir/marrow.blood` when present and runs `verify_mod_hook_capabilities`
+/// for `PkgKind.Mod` packages. Non-mod packages and directories without `marrow.blood` pass.
+pub fn check_mod_dir_manifest_hooks(mod_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let mp: str = mpf_display_path(mod_dir, "marrow.blood")
+    if !fs_exists(mp) {
+        return .Ok(())
+    }
+    let .Some(src) = fs_read_text(mp) else {
+        return .Err("cannot read ${mp}")
+    }
+    let parsed: Result<manifest.ModManifest, str> = try {
+        .Ok(manifest.parse_manifest(src)?)
+    } catch {
+        e => .Err("${mp}: ${format_manifest_err(e)}"),
+    }
+    match parsed {
+        .Ok { value } => {
+            if value.kind != manifest.PkgKind.Mod {
+                return .Ok(())
+            }
+            verify_mod_hook_capabilities(mod_dir, value)
+        },
+        .Err { error } => .Err(move error),
+    }
+}
+
+priv fn mpf_write_case(dir: str, caps: str, hooks: str, lib_src: str) needs { std.sys.Fs } {
+    assert fs_mkdir_all(dir)
+    assert fs_write_text(pjoin(dir, "package.blood"), "Package {\n    name: \"demo\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: []\n}\n")
+    assert fs_write_text(pjoin(dir, "marrow.blood"), "Mod {\n    id: \"demo\"\n    name: \"Demo\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"26.1.2\"]\n    caps: [${caps}]\n    hooks: [${hooks}]\n    deps: []\n}\n")
+    assert fs_write_text(pjoin(dir, "lib.blood"), lib_src)
+}
+
+test "cli_mod_preflight_hook_caps_and_examples" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        sys.SysC,
+    } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-preflight-${sys.SysC.msys_pid()}-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        // 1. Missing .Input capability points at hook line and marrow.blood.
+        let d_input: str = pjoin(base, "missing-input")
+        mpf_write_case(d_input, "", ".ClientTick", "namespace demo\n\npub fn on_client_tick() -> bool needs { marrow.Core, marrow.Input } {\n    false\n}\n")
+        match check_mod_dir_manifest_hooks(d_input) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("lib.blood:3:")
+                assert error.contains("'on_client_tick'")
+                assert error.contains("'marrow.Input'")
+                assert error.contains("add .Input to caps in")
+                assert error.contains("marrow.blood")
+            },
+        }
+
+        // 2. Missing .Host for marrow.Admin.
+        let d_admin: str = pjoin(base, "missing-admin")
+        mpf_write_case(d_admin, "", ".ClientTick", "namespace demo\npub fn on_client_tick() needs { marrow.Admin } {}\n")
+        match check_mod_dir_manifest_hooks(d_admin) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("marrow.Admin")
+                assert error.contains("add .Host to caps")
+            },
+        }
+
+        // 3. Missing .WorldWrite for marrow.Save.
+        let d_save: str = pjoin(base, "missing-save")
+        mpf_write_case(d_save, "", ".Init", "namespace demo\npub fn on_init() needs { marrow.Core, marrow.Save } {}\n")
+        match check_mod_dir_manifest_hooks(d_save) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("marrow.Save")
+                assert error.contains("add .WorldWrite to caps")
+            },
+        }
+
+        // 4. Missing cap for marrow.DataV2 lists all four unlocking capabilities.
+        let d_data: str = pjoin(base, "missing-data")
+        mpf_write_case(d_data, "", ".ClientTick", "namespace demo\npub fn on_client_tick() needs { marrow.DataV2 } {}\n")
+        match check_mod_dir_manifest_hooks(d_data) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("marrow.DataV2")
+                assert error.contains("one of .WorldRead, .Assets, .Gen, or .Machine")
+            },
+        }
+
+        // 5. Legacy marrow.Host gives SDK v2 migration hint.
+        let d_legacy: str = pjoin(base, "legacy-host")
+        mpf_write_case(d_legacy, ".Host", ".ClientTick", "namespace demo\n// comment\npub fn on_client_tick() needs { marrow.Host } {}\n")
+        match check_mod_dir_manifest_hooks(d_legacy) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("lib.blood:3:")
+                assert error.contains("legacy service 'marrow.Host'")
+                assert error.contains("marrow.Core")
+                assert error.contains("marrow.Admin")
+            },
+        }
+
+        // 6. Unknown / non-Marrow service is rejected clearly.
+        let d_unknown: str = pjoin(base, "unknown-svc")
+        mpf_write_case(d_unknown, "", ".Init", "namespace demo\npub fn on_init() needs { std.sys.Fs } {}\n")
+        match check_mod_dir_manifest_hooks(d_unknown) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("std.sys.Fs")
+                assert error.contains("does not provide to mod hooks")
+            },
+        }
+
+        // 7. Non-zero-arg hook is rejected with event_context hint.
+        let d_args: str = pjoin(base, "bad-args")
+        mpf_write_case(d_args, "", ".ClientTick", "namespace demo\npub fn on_client_tick(tick: u64) needs { marrow.Core } {}\n")
+        match check_mod_dir_manifest_hooks(d_args) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("lib.blood:2:")
+                assert error.contains("must take 0 arguments")
+                assert error.contains("event_context")
+            },
+        }
+
+        // 8. Missing hook fn reports marrow.blood and expected signature.
+        let d_missing: str = pjoin(base, "missing-fn")
+        mpf_write_case(d_missing, "", ".ClientTick", "namespace demo\npub fn helper() {}\n")
+        match check_mod_dir_manifest_hooks(d_missing) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("marrow.blood")
+                assert error.contains(".ClientTick")
+                assert error.contains("pub fn on_client_tick()")
+            },
+        }
+
+        // 9. Hook-level cap gate (.Hud2d requires .Hud) points at marrow.blood.
+        let d_hud: str = pjoin(base, "missing-hud-gate")
+        mpf_write_case(d_hud, "", ".Hud2d", "namespace demo\npub fn on_hud_2d() needs { marrow.Core } {}\n")
+        match check_mod_dir_manifest_hooks(d_hud) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("marrow.blood")
+                assert error.contains(".Hud2d")
+                assert error.contains(".Hud")
+            },
+        }
+
+        // 10. Multi-line needs with comments, trailing comma, generic return type, and decoy literals passes.
+        let d_multi: str = pjoin(base, "multi-ok")
+        let multi_src: str = "namespace demo\npriv const DECOY: str = \"pub fn on_server_tick(x: i32) needs { marrow.Host } {}\"\npriv const RAW: str = r#\"pub fn on_server_tick() needs { std.sys.Fs } {}\"#\n// pub fn on_server_tick() needs { marrow.Host } {}\npub fn on_server_tick() -> Option<(u32, str)> needs {\n    marrow.Core,\n    // save comes from .WorldWrite\n    marrow.Save,\n    marrow.DataV2,\n} {\n    .None\n}\n"
+        mpf_write_case(d_multi, ".WorldWrite, .Gen", ".ServerTick", multi_src)
+        assert check_mod_dir_manifest_hooks(d_multi) is .Ok
+
+        // 11. All workspace examples pass preflight when run from the repo checkout.
+        let ex_root: str = if fs_is_dir("examples/vitals") {
+            "examples"
+        } else if fs_is_dir("../examples/vitals") {
+            "../examples"
+        } else {
+            ""
+        }
+        if ex_root.len() > 0u64 {
+            let exs: Vec<str> = fs_list_subdirs_sorted(ex_root)
+            assert exs.len() >= 6u64
+            let ei: u64 = 0u64
+            while ei < exs.len() {
+                let edir: str = pjoin(ex_root, exs[ei])
+                assert check_mod_dir_manifest_hooks(edir) is .Ok
+                ei += 1u64
+            }
+        }
+    }
+}

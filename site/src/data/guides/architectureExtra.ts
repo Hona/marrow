@@ -739,7 +739,24 @@ provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.UiV2 = marrow.BmodUiLa
       },
       {
         type: "p",
-        text: "When generating dispatch code, `manifest.emit_fused_dispatch_v2` (and `manifest.emit_bmod_entry_shim` for dynamic `.bmod` mods) wraps each 0-argument hook invocation inside a strict lexical `provide { ... }` block that binds only the `marrow.*` layers unlocked by that mod's own `caps_mask` (`marrow.Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2`). A helper dependency cannot silently widen its caller's grant: calling `marrow.Admin` without holding it fails compilation with `rejected service_wiring: this call needs marrow.Admin`. See [Your first mod](/docs/first-mod/) and [Architecture](/docs/architecture/) (which covers the unified multi-release `host-core` agent, `0xDDF946659267068C` ABI schema hash, and 5 disjoint `192 B` SPSC rings).",
+        text: "When generating dispatch code, `manifest.emit_fused_dispatch_v2` (and `manifest.emit_bmod_entry_shim` for dynamic `.bmod` mods) wraps each 0-argument hook invocation inside a strict lexical `provide { ... }` block that binds only the `marrow.*` layers unlocked by that mod's own `caps_mask`. Before codegen or `SimHostV2` runs, `marrow test`, `marrow check`, and `marrow build` preflight every subscribed hook's `needs` list against `marrow.blood` so missing grants report the hook's own source line rather than the generated dispatch shim. A helper dependency cannot silently widen its caller's grant: calling `marrow.Admin` without holding it fails compilation with `rejected service_wiring: this call needs marrow.Admin`. See [Your first mod](/docs/first-mod/#cap-service-map) and [Architecture](/docs/architecture/) (which covers the unified multi-release `host-core` agent, `0xDDF946659267068C` ABI schema hash, and 5 disjoint `192 B` SPSC rings).",
+      },
+      {
+        type: "table",
+        headers: ["SDK v2 service", "marrow.blood capability", "Generated binding"],
+        rows: [
+          ["`marrow.Core`", "Always granted", "`marrow.BmodCoreLayer(ctx)`"],
+          ["`marrow.Input`", "`.Input`", "`marrow.BmodInputLayer(ctx)`"],
+          ["`marrow.Assets`", "`.Assets`", "`marrow.BmodAssetsLayer(ctx)`"],
+          ["`marrow.Net`", "`.Net`", "`marrow.BmodNetLayer(ctx)`"],
+          ["`marrow.Admin`", "`.Host`", "`marrow.BmodAdminLayer(ctx)`"],
+          ["`marrow.UiV2`", "`.Hud`", "`marrow.BmodUiLayer(ctx)`"],
+          ["`marrow.GpuV2`", "`.Render`", "`marrow.BmodGpuLayer(ctx)`"],
+          ["`marrow.WorldRead`", "`.WorldRead`", "`marrow.BmodWorldReadLayer(ctx)`"],
+          ["`marrow.WorldWrite`", "`.WorldWrite`", "`marrow.BmodWorldWriteLayer(ctx)`"],
+          ["`marrow.Save`", "`.WorldWrite`", "`marrow.BmodSaveLayer(ctx)`"],
+          ["`marrow.DataV2`", "Any of `.WorldRead`, `.Assets`, `.Gen`, `.Machine`", "`marrow.BmodDataLayer(ctx)`"],
+        ],
       },
       {
         type: "h2",

@@ -4491,6 +4491,10 @@ priv fn compile_mods_to_bmod(
         let orig_idx: u64 = solved.order[oi].to_u64()
         let mdir: str = mod_dirs[orig_idx]
         if fs_exists(pjoin(mdir, "package.blood")) {
+            match verify_mod_hook_capabilities(mdir, mods[orig_idx]) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
+            }
             stage_mod_dirs.push(mdir.clone())
             stage_mod_orig_idx.push(orig_idx)
         } else if mods[orig_idx].hooks_mask != 0u64 {

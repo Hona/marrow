@@ -668,10 +668,15 @@ test "cli_base64_prism_and_skill" {
     let sk: str = skill_markdown()
     let sk_lines: u64 = std.text.count(sk, "\n")
     assert sk_lines > 40u64 && sk_lines < 160u64
-    assert sk.contains("marrow.Host")
-    assert sk.contains("SimHost")
+    assert sk.contains("marrow.Core")
+    assert sk.contains("marrow.Input")
+    assert sk.contains("marrow.UiV2")
+    assert sk.contains("marrow.GpuV2")
+    assert sk.contains("marrow.DataV2")
+    assert sk.contains("SimHostV2")
+    assert !sk.contains("marrow.Host")
     assert sk.contains("mc_screenshot")
-    assert sk.contains("1.7.10") && sk.contains("pending standalone host")
+    assert sk.contains("1.7.10") && !sk.contains("pending standalone host")
     let sk_bytes: [u8] = sk
     assert !contains_ci(sk_bytes, "forge")
     assert !contains_ci(sk_bytes, "fabric")

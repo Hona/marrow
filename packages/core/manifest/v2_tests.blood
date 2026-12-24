@@ -116,7 +116,63 @@ test "hook_required_caps covers all 45 hooks and matches canonical Cap Gate" {
     let hud_svcs: Vec<str> = cap_service_names(CAP_HUD)
     assert hud_svcs.len() == 2u64
     assert hud_svcs[0u64] == "marrow.Core"
-    assert hud_svcs[1u64] == "marrow.Ui"
+    assert hud_svcs[1u64] == "marrow.UiV2"
+
+    let all_svcs: Vec<str> = cap_service_names(CAP_ENGINE_MASK)
+    assert all_svcs.len() == 11u64
+    assert all_svcs[5u64] == "marrow.UiV2"
+    assert all_svcs[6u64] == "marrow.GpuV2"
+    assert all_svcs[10u64] == "marrow.DataV2"
+    let si: u64 = 0u64
+    let round_mask: u64 = 0u64
+    while si < all_svcs.len() {
+        let bit_opt: Option<u64> = svc_bit_from_name(all_svcs[si])
+        assert bit_opt.is_some()
+        if bit_opt is .Some(sb) {
+            round_mask = round_mask | sb
+            assert svc_required_caps_hint(sb).len() > 0u64
+        }
+        si += 1u64
+    }
+    assert round_mask == 0x07FFu64
+
+    assert svc_bit_from_name("marrow.Host").is_none()
+    assert svc_bit_from_name("marrow.Ui").is_none()
+    assert svc_bit_from_name("marrow.Gpu").is_none()
+    assert svc_bit_from_name("marrow.World").is_none()
+    assert svc_bit_from_name("marrow.Data").is_none()
+    assert svc_bit_from_name("std.sys.Fs").is_none()
+
+    assert svc_required_caps_hint(SVC_BIT_CORE) == "none (always granted)"
+    assert svc_required_caps_hint(SVC_BIT_INPUT) == ".Input"
+    assert svc_required_caps_hint(SVC_BIT_ASSETS) == ".Assets"
+    assert svc_required_caps_hint(SVC_BIT_NET) == ".Net"
+    assert svc_required_caps_hint(SVC_BIT_ADMIN) == ".Host"
+    assert svc_required_caps_hint(SVC_BIT_UI) == ".Hud"
+    assert svc_required_caps_hint(SVC_BIT_GPU) == ".Render"
+    assert svc_required_caps_hint(SVC_BIT_WORLD_READ) == ".WorldRead"
+    assert svc_required_caps_hint(SVC_BIT_WORLD_WRITE) == ".WorldWrite"
+    assert svc_required_caps_hint(SVC_BIT_SAVE) == ".WorldWrite"
+    assert svc_required_caps_hint(SVC_BIT_DATA) == "one of .WorldRead, .Assets, .Gen, or .Machine"
+    assert svc_required_caps_hint(0u64) == ""
+
+    assert legacy_service_replacement_hint("marrow.Host").is_some()
+    assert legacy_service_replacement_hint("marrow.Ui").is_some()
+    assert legacy_service_replacement_hint("marrow.Gpu").is_some()
+    assert legacy_service_replacement_hint("marrow.World").is_some()
+    assert legacy_service_replacement_hint("marrow.Data").is_some()
+    assert legacy_service_replacement_hint("marrow.Core").is_none()
+    assert legacy_service_replacement_hint("marrow.UiV2").is_none()
+    assert legacy_service_replacement_hint("std.sys.Fs").is_none()
+    if legacy_service_replacement_hint("marrow.Host") is .Some(h) {
+        assert h.contains("marrow.Core")
+        assert h.contains("marrow.Input")
+        assert h.contains("marrow.Admin")
+        assert h.contains(".Host")
+    }
+    if legacy_service_replacement_hint("marrow.Data") is .Some(h) {
+        assert h.contains("marrow.DataV2")
+    }
 }
 
 test "solve_pack_v2 resolves SemVer constraints and selects compatible version" {
