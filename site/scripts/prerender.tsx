@@ -554,6 +554,23 @@ async function findApiRouteHeadTags(template: string): Promise<string> {
   return tags.join("\n    ");
 }
 
+async function findDocsRouteHeadTags(template: string): Promise<string> {
+  const assetsDir = join(DIST_DIR, "assets");
+  if (!(await dirExists(assetsDir))) return "";
+  const files = await readdir(assetsDir);
+  const tags: string[] = [];
+  for (const f of files.sort()) {
+    const href = `/assets/${escapeAttr(f)}`;
+    if (template.includes(href)) continue;
+    if (/^DocsPage-[^/]+\.css$/.test(f)) {
+      tags.push(`<link rel="stylesheet" crossorigin href="${href}" />`);
+    } else if (/^(DocsPage|data-docs)-[^/]+\.js$/.test(f)) {
+      tags.push(`<link rel="modulepreload" crossorigin href="${href}" />`);
+    }
+  }
+  return tags.join("\n    ");
+}
+
 async function main() {
   const template = await Bun.file(join(DIST_DIR, "index.html")).text();
   if (!template.includes(ROOT_PLACEHOLDER)) {
@@ -562,6 +579,7 @@ async function main() {
   const ssrEntry = await import(join(SSR_DIR, "entry-server.js"));
   const render: (url: string) => string = ssrEntry.render;
   const apiHeadTags = await findApiRouteHeadTags(template);
+  const docsHeadTags = await findDocsRouteHeadTags(template);
 
   const ssrErrors: string[] = [];
   let activeRoute = "<init>";
@@ -635,6 +653,8 @@ async function main() {
         if (apiHeadTags) {
           html = html.replace("</head>", () => `    ${apiHeadTags}\n  </head>`);
         }
+      } else if ((route.url === "/docs" || route.url.startsWith("/docs/")) && docsHeadTags) {
+        html = html.replace("</head>", () => `    ${docsHeadTags}\n  </head>`);
       }
 
       await Bun.write(join(DIST_DIR, route.outFile), html);
