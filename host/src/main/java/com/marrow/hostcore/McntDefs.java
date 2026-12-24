@@ -30,6 +30,16 @@ public final class McntDefs {
     public static final int BLK_WATERLOGGABLE = 1 << 4;
     public static final int BLK_SUB_BOX_SHAPE = 1 << 5;
     public static final int BLK_EMITS_REDSTONE = 1 << 6;
+    /** {@code BlockDef.stateBits} flags matching {@code packages/game/content/defs.blood}. */
+    public static final int STATE_FACING = 1 << 0;
+    public static final int STATE_LIT = 1 << 1;
+    public static final int STATE_TIER = 1 << 2;
+    public static final int STATE_AXIS = 1 << 3;
+    public static final int STATE_OPEN = 1 << 4;
+    public static final int STATE_POWERED = 1 << 5;
+    public static final int STATE_WATERLOGGED = 1 << 6;
+    public static final int STATE_ACTIVE = 1 << 7;
+    public static final int STATE_FACING_6 = 1 << 8;
     private static final int MAX_BLOCKS = 1_000_000;
 
     /** Decoded 48-byte {@code MCNT} {@code TBL_BLOCK} record matching {@code content/codec.blood}. */

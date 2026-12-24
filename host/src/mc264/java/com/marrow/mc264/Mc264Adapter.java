@@ -797,8 +797,21 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         VoxelShape outline,
         VoxelShape collision
     ) {
+        return registerBlock(defId, 0, id, props, signalSource, outline, collision);
+    }
+
+    /** Registers a typed {@link MarrowBlock} with {@code MCNT} {@code stateBits} properties. */
+    public MarrowBlock registerBlock(
+        int defId,
+        int stateBits,
+        String id,
+        BlockBehaviour.Properties props,
+        boolean signalSource,
+        VoxelShape outline,
+        VoxelShape collision
+    ) {
         ResourceKey<Block> key = ResourceKey.create(Registries.BLOCK, Identifier.parse(id));
-        MarrowBlock block = new MarrowBlock(defId, props.setId(key), signalSource, outline, collision, runtime);
+        MarrowBlock block = new MarrowBlock(defId, stateBits, props.setId(key), signalSource, outline, collision, runtime);
         Registry.register(BuiltInRegistries.BLOCK, key, block);
         for (BlockState state : block.getStateDefinition().getPossibleStates()) {
             if (Block.BLOCK_STATE_REGISTRY.getId(state) == -1) {
@@ -864,7 +877,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             BlockBehaviour.Properties props = BlockBehaviour.Properties.of().strength(hardness, blastRes);
             int light = Math.clamp(bd.lightLevel(), 0, 15);
             if (light > 0) {
-                props.lightLevel(state -> light);
+                if ((bd.stateBits() & McntDefs.STATE_LIT) != 0) {
+                    props.lightLevel(state -> state.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.LIT) ? light : 0);
+                } else {
+                    props.lightLevel(state -> light);
+                }
             }
             if ((bd.flags() & McntDefs.BLK_REQUIRES_TOOL) != 0) {
                 props.requiresCorrectToolForDrops();
@@ -875,7 +892,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 props.noOcclusion();
             }
             boolean signalSource = (bd.flags() & McntDefs.BLK_EMITS_REDSTONE) != 0;
-            MarrowBlock blk = registerBlock(bd.defId(), bd.id(), props, signalSource, Shapes.block(), Shapes.block());
+            MarrowBlock blk = registerBlock(bd.defId(), bd.stateBits(), bd.id(), props, signalSource, Shapes.block(), Shapes.block());
             byId.put(bd.id(), blk);
             byDefId.put(bd.defId(), blk);
             registered++;

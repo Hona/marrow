@@ -2,6 +2,7 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.WorldEventGate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -13,12 +14,17 @@ import net.minecraft.world.WorldlyContainerHolder;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.StateDefinition;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.BooleanProperty;
+import net.minecraft.world.level.block.state.properties.IntegerProperty;
 import net.minecraft.world.level.redstone.Orientation;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.shapes.CollisionContext;
@@ -31,9 +37,15 @@ import net.minecraft.world.phys.shapes.VoxelShape;
  * <p>Compiled directly against unobfuscated {@code 26.4.1} on JDK 25: zero runtime bytecode
  * emission, zero {@code MVMAP}, and zero reflection.
  */
-public class MarrowBlock extends Block implements WorldlyContainerHolder {
+public final class MarrowBlock extends Block implements WorldlyContainerHolder {
+    /** Custom {@code active} boolean property backing {@link McntDefs#STATE_ACTIVE}. */
+    public static final BooleanProperty ACTIVE = BooleanProperty.create("active");
+    /** Custom {@code tier} integer property ({@code 0..3}) backing {@link McntDefs#STATE_TIER}. */
+    public static final IntegerProperty TIER = IntegerProperty.create("tier", 0, 3);
+
     private final int defId;
     private final int wireDefId;
+    private final int stateBits;
     private final boolean signalSource;
     private final VoxelShape outlineShape;
     private final VoxelShape collisionShape;
@@ -47,6 +59,20 @@ public class MarrowBlock extends Block implements WorldlyContainerHolder {
         VoxelShape collisionShape,
         HostCoreRuntime runtime
     ) {
+        this(defId, 0, properties, signalSource, outlineShape, collisionShape, runtime);
+    }
+
+    public MarrowBlock(
+        int defId,
+        int stateBits,
+        BlockBehaviour.Properties properties,
+        boolean signalSource,
+        VoxelShape outlineShape,
+        VoxelShape collisionShape,
+        HostCoreRuntime runtime
+    ) {
+        // Assign before super() (JDK 25 JEP 513) because Block.<init> invokes createBlockStateDefinition.
+        this.stateBits = stateBits;
         super(properties);
         this.defId = defId;
         this.wireDefId = defId + 1;
@@ -54,6 +80,88 @@ public class MarrowBlock extends Block implements WorldlyContainerHolder {
         this.outlineShape = outlineShape != null ? outlineShape : Shapes.block();
         this.collisionShape = collisionShape != null ? collisionShape : this.outlineShape;
         this.runtime = runtime;
+        if (stateBits != 0) {
+            BlockState def = this.stateDefinition.any();
+            if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
+                def = def.setValue(BlockStateProperties.FACING, Direction.NORTH);
+            } else if ((stateBits & McntDefs.STATE_FACING) != 0) {
+                def = def.setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.NORTH);
+            }
+            if ((stateBits & McntDefs.STATE_LIT) != 0) {
+                def = def.setValue(BlockStateProperties.LIT, Boolean.FALSE);
+            }
+            if ((stateBits & McntDefs.STATE_TIER) != 0) {
+                def = def.setValue(TIER, 0);
+            }
+            if ((stateBits & McntDefs.STATE_AXIS) != 0) {
+                def = def.setValue(BlockStateProperties.AXIS, Direction.Axis.Y);
+            }
+            if ((stateBits & McntDefs.STATE_OPEN) != 0) {
+                def = def.setValue(BlockStateProperties.OPEN, Boolean.FALSE);
+            }
+            if ((stateBits & McntDefs.STATE_POWERED) != 0) {
+                def = def.setValue(BlockStateProperties.POWERED, Boolean.FALSE);
+            }
+            if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) {
+                def = def.setValue(BlockStateProperties.WATERLOGGED, Boolean.FALSE);
+            }
+            if ((stateBits & McntDefs.STATE_ACTIVE) != 0) {
+                def = def.setValue(ACTIVE, Boolean.FALSE);
+            }
+            this.registerDefaultState(def);
+        }
+    }
+
+    /** {@code MCNT} {@code BlockDef.stateBits} bitmask declared by this block. */
+    public int stateBits() {
+        return stateBits;
+    }
+
+    @Override
+    protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+        if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
+            builder.add(BlockStateProperties.FACING);
+        } else if ((stateBits & McntDefs.STATE_FACING) != 0) {
+            builder.add(BlockStateProperties.HORIZONTAL_FACING);
+        }
+        if ((stateBits & McntDefs.STATE_LIT) != 0) {
+            builder.add(BlockStateProperties.LIT);
+        }
+        if ((stateBits & McntDefs.STATE_TIER) != 0) {
+            builder.add(TIER);
+        }
+        if ((stateBits & McntDefs.STATE_AXIS) != 0) {
+            builder.add(BlockStateProperties.AXIS);
+        }
+        if ((stateBits & McntDefs.STATE_OPEN) != 0) {
+            builder.add(BlockStateProperties.OPEN);
+        }
+        if ((stateBits & McntDefs.STATE_POWERED) != 0) {
+            builder.add(BlockStateProperties.POWERED);
+        }
+        if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) {
+            builder.add(BlockStateProperties.WATERLOGGED);
+        }
+        if ((stateBits & McntDefs.STATE_ACTIVE) != 0) {
+            builder.add(ACTIVE);
+        }
+    }
+
+    @Override
+    public BlockState getStateForPlacement(BlockPlaceContext ctx) {
+        BlockState state = this.defaultBlockState();
+        if (ctx == null || stateBits == 0) {
+            return state;
+        }
+        if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
+            state = state.setValue(BlockStateProperties.FACING, ctx.getNearestLookingDirection().getOpposite());
+        } else if ((stateBits & McntDefs.STATE_FACING) != 0) {
+            state = state.setValue(BlockStateProperties.HORIZONTAL_FACING, ctx.getHorizontalDirection().getOpposite());
+        }
+        if ((stateBits & McntDefs.STATE_AXIS) != 0) {
+            state = state.setValue(BlockStateProperties.AXIS, ctx.getClickedFace().getAxis());
+        }
+        return state;
     }
 
     /** Zero-based Marrow content definition ID. */
