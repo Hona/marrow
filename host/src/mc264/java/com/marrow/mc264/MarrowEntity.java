@@ -32,6 +32,7 @@ public final class MarrowEntity extends PathfinderMob {
     private long marrowTransientId;
     private final List<McntDefs.EntitySeat> seats;
     private final boolean noSneakDismount;
+    private final boolean saveable;
     private final int[] seatOccupants = new int[McntDefs.MAX_ENTITY_SEATS];
     private int pendingSeatRiderId = EMPTY_SEAT;
     private int pendingSeatIndex = EMPTY_SEAT;
@@ -55,11 +56,25 @@ public final class MarrowEntity extends PathfinderMob {
         List<McntDefs.EntitySeat> seats,
         boolean noSneakDismount
     ) {
+        this(type, level, defId, transientId, seats, noSneakDismount, type != null && type.canSerialize());
+    }
+
+    /** Constructs a {@code MarrowEntity} with declared {@code MSET} seats, dismount policy, and save flag. */
+    public MarrowEntity(
+        EntityType<? extends PathfinderMob> type,
+        Level level,
+        int defId,
+        long transientId,
+        List<McntDefs.EntitySeat> seats,
+        boolean noSneakDismount,
+        boolean saveable
+    ) {
         super(type, level);
         this.marrowDefId = defId;
         this.marrowTransientId = transientId;
         this.seats = seats == null ? List.of() : List.copyOf(seats);
         this.noSneakDismount = noSneakDismount;
+        this.saveable = saveable && type != null && type.canSerialize();
         Arrays.fill(this.seatOccupants, EMPTY_SEAT);
     }
 
@@ -91,6 +106,41 @@ public final class MarrowEntity extends PathfinderMob {
     /** Returns {@code true} when sneaking must not dismount seated players. */
     public boolean noSneakDismount() {
         return noSneakDismount;
+    }
+
+    /** Returns {@code true} when this entity carries {@code ENT_SAVEABLE} and a serializable type. */
+    public boolean isSaveable() {
+        return saveable;
+    }
+
+    /** Returns a concise diagnostic reason after {@link #mountInSeat(Entity, int)} returns {@code false}. */
+    String describeMountFailure(Entity rider, int seat) {
+        if (rider == null) {
+            return "null rider";
+        }
+        if (rider == this) {
+            return "self-mount";
+        }
+        if (seats.isEmpty()) {
+            return "entity declares no seats";
+        }
+        if (seat < 0 || seat >= seats.size()) {
+            return "seat out of range";
+        }
+        int occ = seatOccupants[seat];
+        if (occ != EMPTY_SEAT && occ != rider.getId()) {
+            return "seat occupied by entity " + occ;
+        }
+        if (rider.isRemoved() || this.isRemoved()) {
+            return "rider or vehicle removed";
+        }
+        if (rider.isShiftKeyDown()) {
+            return "rider is sneaking";
+        }
+        if (!canAddPassenger(rider)) {
+            return "vehicle seats full";
+        }
+        return "startRiding rejected (boarding cooldown, cycle, or vehicle gate)";
     }
 
     /**
@@ -234,6 +284,30 @@ public final class MarrowEntity extends PathfinderMob {
             return InteractionResult.SUCCESS;
         }
         return super.mobInteract(player, hand);
+    }
+
+    @Override
+    public boolean saveAsPassenger(ValueOutput out) {
+        return saveable && super.saveAsPassenger(out);
+    }
+
+    @Override
+    public boolean save(ValueOutput out) {
+        return saveable && super.save(out);
+    }
+
+    /**
+     * Non-saveable entities return {@code false} so vanilla never saves them as a player's
+     * {@code RootVehicle}, never removes them or their saveable mob passengers with
+     * {@code UNLOADED_WITH_PLAYER} on disconnect, and still routes them through
+     * {@code PersistentEntitySectionManager.storeChunkSections} (via inherited
+     * {@link #shouldBeSaved()}) so chunk unloads evict them without leaking and
+     * {@link Mc264Adapter#onStoreChunkEntities} preserves saveable mob passengers.
+     * {@link #countPlayerPassengers()} stays unchanged for {@code TickRateManager}.
+     */
+    @Override
+    public boolean hasExactlyOnePlayerPassenger() {
+        return saveable && super.hasExactlyOnePlayerPassenger();
     }
 
     @Override

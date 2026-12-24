@@ -11068,6 +11068,147 @@ test "entity_riding_vtable_opcodes_mem1_cmd_sync_and_entity_interact_ctx" {
     }
 }
 
+test "entity_mount_and_dismount_validate_existence_seats_and_nonsaveable_mcnt" {
+    provide { sys.SysC, RtC } {
+        let em_len: u64 = dual_ring_total_bytes(4096u64)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_len)
+        let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(2048u64))
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let in_addr: u64 = RtC.mrt_alloc_zero(64u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(64u64)
+        assert em_addr != 0u64 && sc != 0u64 && f_addr != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+        assert dual_ring_init(em_addr, 4096u64)
+        assert dual_ring_init(sc, 2048u64)
+
+        let cpb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        let base_temp: content.EntityDef = content.EntityDef {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+            width: 1.4f32, height: 0.8f32, eye_height: 0.5f32,
+            max_hp: 20.0f32, move_speed: 0.0f32, attack_dmg: 0.0f32, armor: 0.0f32,
+            tracking_range: 64u16, update_interval: 1u8,
+            spawn_group: content.SPAWN_MISC,
+            flags: content.ENT_SUMMONABLE,
+            model_id: 1u32,
+        }
+        let base_saved: content.EntityDef = content.EntityDef {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+            width: 1.4f32, height: 0.8f32, eye_height: 0.5f32,
+            max_hp: 20.0f32, move_speed: 0.0f32, attack_dmg: 0.0f32, armor: 0.0f32,
+            tracking_range: 64u16, update_interval: 1u8,
+            spawn_group: content.SPAWN_MISC,
+            flags: content.ENT_SUMMONABLE | content.ENT_SAVEABLE,
+            model_id: 2u32,
+        }
+        let two_seats: [content.EntitySeat; 2] = [
+            content.entity_seat(0.0f32, 0.5f32, 0.4f32),
+            content.entity_seat(0.0f32, 0.5f32, -0.4f32),
+        ]
+        cpb.add_entity("ride", "temp_skiff", base_temp)
+        assert cpb.set_entity_seats("ride", "temp_skiff", two_seats, false)
+        cpb.add_entity("ride", "saved_skiff", base_saved)
+        assert cpb.set_entity_seats("ride", "saved_skiff", two_seats, false)
+        cpb.add_entity("ride", "seatless", base_temp)
+        let mcnt: Vec<u8> = cpb.finish()
+
+        let temp_h: u64 = content.id_hash("ride", "temp_skiff")
+        let saved_h: u64 = content.id_hash("ride", "saved_skiff")
+        let seatless_h: u64 = content.id_hash("ride", "seatless")
+
+        let p_id: u64 = (1u64 << 32u64) | 7u64
+        let raw_p_id: u64 = 7u64
+        let temp_id: u64 = (1u64 << 32u64) | 51u64
+        let saved_id: u64 = (1u64 << 32u64) | 52u64
+        let seatless_id: u64 = (1u64 << 32u64) | 53u64
+        let unknown_id: u64 = (1u64 << 32u64) | 999u64
+        let transient_id: u64 = (0x8000_0000u64 << 32u64) | 3u64
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.frame_addr = f_addr
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.sim.content_pack = move mcnt
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_len}")
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer {
+            let _dropped: bool = rt_slot_try_drop<HostBridge>(bh)
+        }
+
+        // 16 B header + 64 B player + 3 * 136 B entities = 488 B.
+        let batch: [u8; 488] = [0u8; 488]
+        let mflags: u16 = world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR | world_mirror.MEM1_FLAG_COMMIT_PLAYERS
+        assert world_mirror.encode_entity_mirror_header(mut batch, 0u64, mflags, 1u16, 3u32, 1u32)
+        assert world_mirror.encode_entity_mirror_player(mut batch, 16u64, p_id, 1u64, 2u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        let e0: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(temp_id, temp_h, 0i32, 1.0f64, 64.0f64, 1.0f64, 0.7f64, 0.8f64, 20.0f32)
+        let e1: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(saved_id, saved_h, 0i32, 3.0f64, 64.0f64, 1.0f64, 0.7f64, 0.8f64, 20.0f32)
+        let e2: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(seatless_id, seatless_h, 0i32, 5.0f64, 64.0f64, 1.0f64, 0.7f64, 0.8f64, 20.0f32)
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 80u64, e0)
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 216u64, e1)
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 352u64, e2)
+        assert dual_ring_push(em_addr, batch)
+
+        let caps: u64 = abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_WORLD_WRITE
+        let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        // Dismounting when not riding returns false without queuing a command.
+        raw_write_u64(in_addr, p_id)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_DISMOUNT, in_addr, 8u32, out_addr, 16u32, 0u64, bh) == 1i32
+        assert (raw_read_u32(out_addr) & 0xFFu32) == 0u32
+
+        // Rejected mounts: out-of-range seat, seatless mod entity, unknown vehicle/rider, normalized self-mount.
+        let bad_riders: [u64; 5] = [p_id, p_id, p_id, unknown_id, raw_p_id]
+        let bad_vehicles: [u64; 5] = [temp_id, seatless_id, unknown_id, temp_id, p_id]
+        let bad_seats: [u32; 5] = [2u32, 0u32, 0u32, 0u32, 0u32]
+        let bi: u64 = 0u64
+        while bi < 5u64 {
+            raw_write_u64(in_addr, bad_riders[bi])
+            raw_write_u64(in_addr + 8u64, bad_vehicles[bi])
+            raw_write_u32(in_addr + 16u64, bad_seats[bi])
+            assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_MOUNT, in_addr, 20u32, out_addr, 16u32, 0u64, bh) == 1i32
+            assert (raw_read_u32(out_addr) & 0xFFu32) == 0u32
+            bi += 1u64
+        }
+        let cbuf: [u8; 64] = [0u8; 64]
+        assert dual_ring_cmd_pop(sc, mut cbuf) is .None
+
+        // Accepted mounts: non-ENT_SAVEABLE seated (live + raw player ID), saveable seated, and transient spawn handle.
+        let ok_riders: [u64; 4] = [p_id, raw_p_id, p_id, p_id]
+        let ok_vehicles: [u64; 4] = [temp_id, temp_id, saved_id, transient_id]
+        let ok_seats: [u32; 4] = [0u32, 1u32, 1u32, 0u32]
+        let oi: u64 = 0u64
+        while oi < 4u64 {
+            raw_write_u64(in_addr, ok_riders[oi])
+            raw_write_u64(in_addr + 8u64, ok_vehicles[oi])
+            raw_write_u32(in_addr + 16u64, ok_seats[oi])
+            assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_MOUNT, in_addr, 20u32, out_addr, 16u32, 0u64, bh) == 1i32
+            assert (raw_read_u32(out_addr) & 0xFFu32) == 1u32
+            let .Some((op, _fl, n)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+            assert op == wire.CMD_ENTITY_SYNC && n == 28u32
+            assert wire.get_u16_le(cbuf, 4u64) == 0x0100u16
+            assert wire.get_u32_le(cbuf, 24u64) == ok_seats[oi]
+            oi += 1u64
+        }
+
+        // Dismount succeeds once (even via raw 32-bit player ID), then returns false when no longer riding.
+        raw_write_u64(in_addr, raw_p_id)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_DISMOUNT, in_addr, 8u32, out_addr, 16u32, 0u64, bh) == 1i32
+        assert (raw_read_u32(out_addr) & 0xFFu32) == 1u32
+        let .Some((dop, _dfl, dn)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+        assert dop == wire.CMD_ENTITY_SYNC && dn == 16u32 && wire.get_u16_le(cbuf, 4u64) == 0x0200u16
+
+        raw_write_u64(in_addr, p_id)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, 0u32, marrow.OP_WW_ENTITY_DISMOUNT, in_addr, 8u32, out_addr, 16u32, 0u64, bh) == 1i32
+        assert (raw_read_u32(out_addr) & 0xFFu32) == 0u32
+        assert dual_ring_cmd_pop(sc, mut cbuf) is .None
+    }
+}
+
 test "cap_save_grants_save_only_and_denies_world_write" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
         ensure_slots()

@@ -1799,7 +1799,12 @@ pub shareable service WorldWrite {
     /// Sets the emitted redstone signal level (`0..=15`, clamped) at `(dim, x, y, z)`.
     fn redstone_set(_dim: i32, _x: i32, _y: i32, _z: i32, _power: u8)
     /// Mounts `rider` onto `vehicle` at zero-based `seat` (`0..MAX_ENTITY_SEATS`).
-    /// Returns `false` on null IDs, self-mount, or out-of-range/occupied seat.
+    /// Mod entities with declared seats do not need `ENT_SAVEABLE` to be ridden; non-saveable
+    /// vehicles are never persisted to chunk storage or player `RootVehicle` data (riding players
+    /// dismount on disconnect, and saveable mob passengers stay saved in the chunk).
+    /// Returns `false` on null IDs, self-mount, unknown live entities, or an out-of-range/occupied
+    /// seat. On a live host, `true` means the request passed runtime checks and was queued;
+    /// host-side rejections log an `ENTITY_MOUNT_FAIL` diagnostic.
     fn entity_mount(rider: ai.EntityId, vehicle: ai.EntityId, seat: u32) -> bool
     /// Dismounts `rider` from its current vehicle (even when the vehicle sets `no_sneak_dismount`).
     /// Returns `true` when accepted or `false` on a null ID or when not riding.

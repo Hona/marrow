@@ -39,7 +39,11 @@ public final class Mc264Hooks {
     public static final String CLS_CLIENT_LEVEL = "net/minecraft/client/multiplayer/ClientLevel";
     public static final String CLS_CLIENT_CHUNK_CACHE = "net/minecraft/client/multiplayer/ClientChunkCache";
     public static final String CLS_PLAYER_LIST = "net/minecraft/server/players/PlayerList";
+    public static final String CLS_SERVER_PLAYER = "net/minecraft/server/level/ServerPlayer";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
+    public static final String CLS_ENTITY = "net/minecraft/world/entity/Entity";
+    public static final String CLS_ENTITY_TYPE = "net/minecraft/world/entity/EntityType";
+    public static final String CLS_ENTITY_STORAGE = "net/minecraft/world/level/chunk/storage/EntityStorage";
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
     public static final String CLS_PLAYER = "net/minecraft/world/entity/player/Player";
     public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
@@ -133,6 +137,41 @@ public final class Mc264Hooks {
                 ADAPTER, "onLivingHurt",
                 "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
                 Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
+        )),
+        Map.entry(CLS_ENTITY, List.of(
+            // Allow seated non-ENT_SAVEABLE MarrowEntity vehicles to accept riders on the server
+            // while keeping EntityType.canSerialize() == false (builder.noSave()).
+            Hook.redirectInvoke(
+                "startRiding",
+                "(Lnet/minecraft/world/entity/Entity;ZZ)Z",
+                InvokeMatch.first(CLS_ENTITY_TYPE, "canSerialize", "()Z"),
+                ADAPTER, "canEntityAcceptServerRider",
+                "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/entity/Entity;)Z",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_SERVER_PLAYER, List.of(
+            // Skip writing RootVehicle when any ancestor vehicle is a non-saveable MarrowEntity
+            // (including nested stacks under a saveable root vehicle).
+            Hook.headVeto(
+                "saveParentVehicle",
+                "(Lnet/minecraft/world/level/storage/ValueOutput;)V",
+                ADAPTER, "shouldSkipSaveParentVehicle",
+                "(Lnet/minecraft/server/level/ServerPlayer;)Z",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_ENTITY_STORAGE, List.of(
+            // Persist saveable non-player passengers riding a non-saveable MarrowEntity as
+            // standalone chunk entities without persisting the non-saveable vehicle itself.
+            Hook.redirectInvoke(
+                "storeEntities",
+                "(Lnet/minecraft/world/level/entity/ChunkEntities;)V",
+                InvokeMatch.first(
+                    "net/minecraft/nbt/CompoundTag",
+                    "put",
+                    "(Ljava/lang/String;Lnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;"),
+                ADAPTER, "onStoreChunkEntities",
+                "(Lnet/minecraft/nbt/CompoundTag;Ljava/lang/String;Lnet/minecraft/nbt/Tag;Lnet/minecraft/world/level/entity/ChunkEntities;)Lnet/minecraft/nbt/Tag;",
+                Arg.aload(1))
         )),
         Map.entry(CLS_PLAYER, List.of(
             Hook.headVeto(

@@ -198,6 +198,13 @@ public final class Mc264HooksTest {
         }
         check(threwFlag, "MSET rejects reserved flag bit");
 
+        // Non-ENT_SAVEABLE seated entity (ENT_SUMMONABLE only) retains its declared MSET seats.
+        byte[] nonSaveable = buf.array().clone();
+        Xxh64.putLe32(nonSaveable, entOff + 48, McntDefs.ENT_SUMMONABLE);
+        McntDefs.EntityDef[] nsDefs = McntDefs.parseEntities(nonSaveable, 0);
+        check((nsDefs[0].flags & McntDefs.ENT_SAVEABLE) == 0 && nsDefs[0].seats.size() == 2,
+            "non-ENT_SAVEABLE entity retains declared MSET seats");
+
         // Backward compatibility: clearing MCNT_FLAG_ENTITY_SEATS ignores trailing bytes.
         byte[] legacy = buf.array().clone();
         Xxh64.putLe32(legacy, 8, 0);
@@ -1453,6 +1460,53 @@ public final class Mc264HooksTest {
         check(allRefs.contains("net/minecraft/world/item/CreativeModeTab.builder"),
             "Mc264Adapter calls CreativeModeTab.builder");
 
+        // #265: non-ENT_SAVEABLE seated entities stay noSave() and fail loudly on mount rejection.
+        check(allRefs.contains("net/minecraft/world/entity/EntityType$Builder.noSave"),
+            "Mc264Adapter keeps EntityType.Builder.noSave() for non-ENT_SAVEABLE entities");
+        check(allRefs.contains("com/marrow/mc264/MarrowEntity.isSaveable"),
+            "Mc264Adapter checks MarrowEntity.isSaveable");
+        check(allRefs.contains("com/marrow/mc264/MarrowEntity.describeMountFailure"),
+            "Mc264Adapter logs MarrowEntity.describeMountFailure on rejected mount");
+        check(allRefs.contains("net/minecraft/world/entity/Entity.saveAsPassenger"),
+            "Mc264Adapter preserves saveable passengers via Entity.saveAsPassenger");
+        boolean sawMountFailDiag = false;
+        boolean onPlayerLeaveStopsRiding = false;
+        for (java.lang.classfile.MethodModel mm : am.methods()) {
+            if (mm.code().isEmpty()) {
+                continue;
+            }
+            boolean isLeave = "onPlayerLeave".equals(mm.methodName().stringValue());
+            for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                if (ce instanceof java.lang.classfile.instruction.ConstantInstruction ci
+                    && "ENTITY_MOUNT_FAIL".equals(ci.constantValue())) {
+                    sawMountFailDiag = true;
+                }
+                if (isLeave && ce instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                    && "stopRiding".equals(ii.name().stringValue())) {
+                    onPlayerLeaveStopsRiding = true;
+                }
+            }
+        }
+        check(sawMountFailDiag, "Mc264Adapter emits ENTITY_MOUNT_FAIL diagnostic");
+        check(onPlayerLeaveStopsRiding, "Mc264Adapter.onPlayerLeave dismounts non-saveable MarrowEntity riders");
+
+        Path entityClass = adapterClass.resolveSibling("MarrowEntity.class");
+        if (Files.isRegularFile(entityClass)) {
+            byte[] meBytes = Files.readAllBytes(entityClass);
+            ClassModel em = ClassFile.of().parse(meBytes);
+            Set<String> names = new java.util.HashSet<>();
+            for (java.lang.classfile.MethodModel mm : em.methods()) {
+                names.add(mm.methodName().stringValue());
+            }
+            check(names.contains("isSaveable") && names.contains("save")
+                    && names.contains("saveAsPassenger") && names.contains("hasExactlyOnePlayerPassenger")
+                    && names.contains("describeMountFailure"),
+                "MarrowEntity defines isSaveable, save, saveAsPassenger, hasExactlyOnePlayerPassenger, describeMountFailure");
+            check(!names.contains("shouldBeSaved"),
+                "MarrowEntity inherits Entity.shouldBeSaved so chunk unload still evicts non-saveable entities");
+            testNonSaveableMarrowEntityBehavior(meBytes, am);
+        }
+
         Path blockClass = adapterClass.resolveSibling("MarrowBlock.class");
         if (Files.isRegularFile(blockClass)) {
             ClassModel bm = ClassFile.of().parse(Files.readAllBytes(blockClass));
@@ -1516,6 +1570,744 @@ public final class Mc264HooksTest {
                     "MarrowNoopRendererProvider produces distinct EntityRendererProvider instances (p1 != p2)");
             }
         }
+    }
+
+    private static final class ByteMapClassLoader extends ClassLoader {
+        private final Map<String, byte[]> classes;
+
+        ByteMapClassLoader(Map<String, byte[]> classes, ClassLoader parent) {
+            super(parent);
+            this.classes = classes;
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> loaded = findLoadedClass(name);
+                if (loaded == null) {
+                    byte[] raw = classes.get(name);
+                    if (raw != null) {
+                        loaded = defineClass(name, raw, 0, raw.length);
+                    } else {
+                        loaded = super.loadClass(name, false);
+                    }
+                }
+                if (resolve) {
+                    resolveClass(loaded);
+                }
+                return loaded;
+            }
+        }
+    }
+
+    private static Map<String, byte[]> buildNonSaveableMountStubs() {
+        int pub = ClassFile.ACC_PUBLIC;
+        int pubStatic = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
+        int iface = ClassFile.ACC_PUBLIC | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT;
+        ClassDesc cdEntityType = ClassDesc.ofInternalName(Mc264Hooks.CLS_ENTITY_TYPE);
+        ClassDesc cdEntity = ClassDesc.ofInternalName(Mc264Hooks.CLS_ENTITY);
+        ClassDesc cdPathfinder = ClassDesc.ofInternalName("net/minecraft/world/entity/PathfinderMob");
+        ClassDesc cdPlayer = ClassDesc.ofInternalName(Mc264Hooks.CLS_PLAYER);
+        ClassDesc cdServerPlayer = ClassDesc.ofInternalName(Mc264Hooks.CLS_SERVER_PLAYER);
+        ClassDesc cdLevel = ClassDesc.ofInternalName("net/minecraft/world/level/Level");
+        ClassDesc cdValueOut = ClassDesc.ofInternalName("net/minecraft/world/level/storage/ValueOutput");
+        ClassDesc cdTagValueOut = ClassDesc.ofInternalName("net/minecraft/world/level/storage/TagValueOutput");
+        ClassDesc cdProblem = ClassDesc.ofInternalName("net/minecraft/util/ProblemReporter");
+        ClassDesc cdHolderProv = ClassDesc.ofInternalName("net/minecraft/core/HolderGetter$Provider");
+        ClassDesc cdRegAccess = ClassDesc.ofInternalName("net/minecraft/core/RegistryAccess");
+        ClassDesc cdTag = ClassDesc.ofInternalName("net/minecraft/nbt/Tag");
+        ClassDesc cdCompound = ClassDesc.ofInternalName("net/minecraft/nbt/CompoundTag");
+        ClassDesc cdListTag = ClassDesc.ofInternalName("net/minecraft/nbt/ListTag");
+        ClassDesc cdChunkEntities = ClassDesc.ofInternalName("net/minecraft/world/level/entity/ChunkEntities");
+        ClassDesc cdEntityStorage = ClassDesc.ofInternalName(Mc264Hooks.CLS_ENTITY_STORAGE);
+        ClassDesc cdIntResult = ClassDesc.ofInternalName("net/minecraft/world/InteractionResult");
+        ClassDesc cdIntSuccess = ClassDesc.ofInternalName("net/minecraft/world/InteractionResult$Success");
+        ClassDesc cdList = ClassDesc.of("java.util.List");
+        ClassDesc cdArrayList = ClassDesc.of("java.util.ArrayList");
+        ClassDesc cdHashMap = ClassDesc.of("java.util.HashMap");
+        ClassDesc cdStream = ClassDesc.of("java.util.stream.Stream");
+        ClassDesc cdUuid = ClassDesc.of("java.util.UUID");
+
+        ClassFile cf = ClassFile.of();
+        Map<String, byte[]> map = new HashMap<>();
+
+        map.put("net.minecraft.world.level.Level", cf.build(cdLevel, cb -> {
+            cb.withFlags(pub);
+            cb.withField("clientSide", ConstantDescs.CD_boolean, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("(Z)V"), pub, c -> {
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V"));
+                c.aload(0).iload(1).putfield(cdLevel, "clientSide", ConstantDescs.CD_boolean);
+                c.return_();
+            });
+            cb.withMethodBody("isClientSide", MethodTypeDesc.ofDescriptor("()Z"), pub, c ->
+                c.aload(0).getfield(cdLevel, "clientSide", ConstantDescs.CD_boolean).ireturn());
+        }));
+
+        map.put("net.minecraft.world.entity.EntityType", cf.build(cdEntityType, cb -> {
+            cb.withFlags(pub);
+            cb.withField("serialize", ConstantDescs.CD_boolean, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("(Z)V"), pub, c -> {
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V"));
+                c.aload(0).iload(1).putfield(cdEntityType, "serialize", ConstantDescs.CD_boolean);
+                c.return_();
+            });
+            cb.withMethodBody("canSerialize", MethodTypeDesc.ofDescriptor("()Z"), pub, c ->
+                c.aload(0).getfield(cdEntityType, "serialize", ConstantDescs.CD_boolean).ireturn());
+        }));
+
+        map.put("net.minecraft.core.HolderGetter$Provider", cf.build(cdHolderProv, cb -> cb.withFlags(iface)));
+        map.put("net.minecraft.core.RegistryAccess", cf.build(cdRegAccess, cb -> {
+            cb.withFlags(iface);
+            cb.withInterfaceSymbols(cdHolderProv);
+        }));
+        map.put("net.minecraft.util.ProblemReporter", cf.build(cdProblem, cb -> {
+            cb.withFlags(iface);
+            cb.withField("DISCARDING", cdProblem, pubStatic | ClassFile.ACC_FINAL);
+        }));
+        map.put("net.minecraft.world.InteractionResult", cf.build(cdIntResult, cb -> {
+            cb.withFlags(iface);
+            cb.withField("SUCCESS", cdIntSuccess, pubStatic | ClassFile.ACC_FINAL);
+        }));
+        map.put("net.minecraft.world.InteractionResult$Success", cf.build(cdIntSuccess, cb -> {
+            cb.withFlags(pub);
+            cb.withInterfaceSymbols(cdIntResult);
+        }));
+        for (String emptyCls : List.of(
+            "net/minecraft/world/entity/EntityDimensions",
+            "net/minecraft/world/phys/Vec3",
+            "net/minecraft/world/InteractionHand"
+        )) {
+            map.put(emptyCls.replace('/', '.'), cf.build(ClassDesc.ofInternalName(emptyCls), cb -> cb.withFlags(pub)));
+        }
+        map.put("net.minecraft.world.level.storage.ValueInput", cf.build(
+            ClassDesc.ofInternalName("net/minecraft/world/level/storage/ValueInput"), cb -> cb.withFlags(iface)));
+        map.put("net.minecraft.nbt.Tag", cf.build(cdTag, cb -> cb.withFlags(iface)));
+        map.put("net.minecraft.nbt.CompoundTag", cf.build(cdCompound, cb -> {
+            cb.withFlags(pub);
+            cb.withInterfaceSymbols(cdTag);
+            cb.withField("id", ConstantDescs.CD_String, pub);
+            cb.withField("entries", cdHashMap, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("()V"), pub, c -> {
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V"));
+                c.aload(0).new_(cdHashMap).dup()
+                    .invokespecial(cdHashMap, "<init>", MethodTypeDesc.ofDescriptor("()V"))
+                    .putfield(cdCompound, "entries", cdHashMap);
+                c.return_();
+            });
+            cb.withMethodBody("put", MethodTypeDesc.of(cdTag, ConstantDescs.CD_String, cdTag), pub, c ->
+                c.aload(0).getfield(cdCompound, "entries", cdHashMap)
+                    .aload(1).aload(2)
+                    .invokevirtual(cdHashMap, "put",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object, ConstantDescs.CD_Object))
+                    .checkcast(cdTag).areturn());
+        }));
+        map.put("net.minecraft.nbt.ListTag", cf.build(cdListTag, cb -> {
+            cb.withFlags(pub);
+            cb.withSuperclass(cdArrayList);
+            cb.withInterfaceSymbols(cdTag);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("()V"), pub, c ->
+                c.aload(0).invokespecial(cdArrayList, "<init>", MethodTypeDesc.ofDescriptor("()V")).return_());
+        }));
+        map.put("net.minecraft.world.level.storage.ValueOutput", cf.build(cdValueOut, cb -> cb.withFlags(iface)));
+        map.put("net.minecraft.world.level.storage.TagValueOutput", cf.build(cdTagValueOut, cb -> {
+            cb.withFlags(pub);
+            cb.withInterfaceSymbols(cdValueOut);
+            cb.withField("tag", cdCompound, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("()V"), pub, c -> {
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V"));
+                c.aload(0).new_(cdCompound).dup()
+                    .invokespecial(cdCompound, "<init>", MethodTypeDesc.ofDescriptor("()V"))
+                    .putfield(cdTagValueOut, "tag", cdCompound);
+                c.return_();
+            });
+            cb.withMethodBody("createWithContext",
+                MethodTypeDesc.of(cdTagValueOut, cdProblem, cdHolderProv), pubStatic, c ->
+                    c.new_(cdTagValueOut).dup()
+                        .invokespecial(cdTagValueOut, "<init>", MethodTypeDesc.ofDescriptor("()V"))
+                        .areturn());
+            cb.withMethodBody("buildResult", MethodTypeDesc.of(cdCompound), pub, c ->
+                c.aload(0).getfield(cdTagValueOut, "tag", cdCompound).areturn());
+        }));
+        map.put("net.minecraft.world.level.entity.ChunkEntities", cf.build(cdChunkEntities, cb -> {
+            cb.withFlags(pub);
+            cb.withField("entities", cdList, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, cdList), pub, c -> {
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V"));
+                c.aload(0).aload(1).putfield(cdChunkEntities, "entities", cdList);
+                c.return_();
+            });
+            cb.withMethodBody("getEntities", MethodTypeDesc.of(cdStream), pub, c ->
+                c.aload(0).getfield(cdChunkEntities, "entities", cdList)
+                    .invokeinterface(cdList, "stream", MethodTypeDesc.of(cdStream)).areturn());
+        }));
+
+        // Synthetic Entity matching the 26.4.1 startRiding / save / shouldBeSaved / passenger contract.
+        map.put("net.minecraft.world.entity.Entity", cf.build(cdEntity, cb -> {
+            cb.withFlags(pub);
+            cb.withField("nextId", ConstantDescs.CD_int, pubStatic);
+            cb.withField("id", ConstantDescs.CD_int, pub);
+            cb.withField("label", ConstantDescs.CD_String, pub);
+            cb.withField("type", cdEntityType, pub);
+            cb.withField("level", cdLevel, pub);
+            cb.withField("vehicle", cdEntity, pub);
+            cb.withField("passengers", cdArrayList, pub);
+            cb.withField("removed", ConstantDescs.CD_boolean, pub);
+            cb.withField("sneaking", ConstantDescs.CD_boolean, pub);
+            cb.withField("saveCalls", ConstantDescs.CD_int, pub);
+            cb.withField("stopRidingCalls", ConstantDescs.CD_int, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntityType, cdLevel), pub, c -> {
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V"));
+                c.getstatic(cdEntity, "nextId", ConstantDescs.CD_int).iconst_1().iadd().dup()
+                    .putstatic(cdEntity, "nextId", ConstantDescs.CD_int).istore(3);
+                c.aload(0).iload(3).putfield(cdEntity, "id", ConstantDescs.CD_int);
+                c.aload(0).aload(1).putfield(cdEntity, "type", cdEntityType);
+                c.aload(0).aload(2).putfield(cdEntity, "level", cdLevel);
+                c.aload(0).new_(cdArrayList).dup()
+                    .invokespecial(cdArrayList, "<init>", MethodTypeDesc.ofDescriptor("()V"))
+                    .putfield(cdEntity, "passengers", cdArrayList);
+                c.return_();
+            });
+            cb.withMethodBody("getId", MethodTypeDesc.ofDescriptor("()I"), pub, c ->
+                c.aload(0).getfield(cdEntity, "id", ConstantDescs.CD_int).ireturn());
+            cb.withMethodBody("getUUID", MethodTypeDesc.of(cdUuid), pub, c -> c.aconst_null().areturn());
+            cb.withMethodBody("getVehicle", MethodTypeDesc.of(cdEntity), pub, c ->
+                c.aload(0).getfield(cdEntity, "vehicle", cdEntity).areturn());
+            cb.withMethodBody("getPassengers", MethodTypeDesc.of(cdList), pub, c ->
+                c.aload(0).getfield(cdEntity, "passengers", cdArrayList).areturn());
+            cb.withMethodBody("isVehicle", MethodTypeDesc.ofDescriptor("()Z"), pub, c -> {
+                var nonEmpty = c.newLabel();
+                c.aload(0).getfield(cdEntity, "passengers", cdArrayList)
+                    .invokevirtual(cdArrayList, "isEmpty", MethodTypeDesc.ofDescriptor("()Z"))
+                    .ifeq(nonEmpty).iconst_0().ireturn().labelBinding(nonEmpty).iconst_1().ireturn();
+            });
+            cb.withMethodBody("isPassenger", MethodTypeDesc.ofDescriptor("()Z"), pub, c -> {
+                var yes = c.newLabel();
+                c.aload(0).getfield(cdEntity, "vehicle", cdEntity)
+                    .ifnonnull(yes).iconst_0().ireturn().labelBinding(yes).iconst_1().ireturn();
+            });
+            cb.withMethodBody("isRemoved", MethodTypeDesc.ofDescriptor("()Z"), pub, c ->
+                c.aload(0).getfield(cdEntity, "removed", ConstantDescs.CD_boolean).ireturn());
+            cb.withMethodBody("isShiftKeyDown", MethodTypeDesc.ofDescriptor("()Z"), pub, c ->
+                c.aload(0).getfield(cdEntity, "sneaking", ConstantDescs.CD_boolean).ireturn());
+            cb.withMethodBody("level", MethodTypeDesc.of(cdLevel), pub, c ->
+                c.aload(0).getfield(cdEntity, "level", cdLevel).areturn());
+            cb.withMethodBody("registryAccess", MethodTypeDesc.of(cdRegAccess), pub, c -> c.aconst_null().areturn());
+            cb.withMethodBody("positionRider", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntity), pub, c -> c.return_());
+            cb.withMethodBody("canAddPassenger", MethodTypeDesc.of(ConstantDescs.CD_boolean, cdEntity),
+                ClassFile.ACC_PROTECTED, c -> c.iconst_1().ireturn());
+            cb.withMethodBody("addPassenger", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntity),
+                ClassFile.ACC_PROTECTED, c ->
+                    c.aload(0).getfield(cdEntity, "passengers", cdArrayList).aload(1)
+                        .invokevirtual(cdArrayList, "add", MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Z"))
+                        .pop().return_());
+            cb.withMethodBody("removePassenger", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntity),
+                ClassFile.ACC_PROTECTED, c ->
+                    c.aload(0).getfield(cdEntity, "passengers", cdArrayList).aload(1)
+                        .invokevirtual(cdArrayList, "remove", MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Z"))
+                        .pop().return_());
+            cb.withMethodBody("stopRiding", MethodTypeDesc.ofDescriptor("()V"), pub, c -> {
+                var done = c.newLabel();
+                c.aload(0).dup().getfield(cdEntity, "stopRidingCalls", ConstantDescs.CD_int)
+                    .iconst_1().iadd().putfield(cdEntity, "stopRidingCalls", ConstantDescs.CD_int);
+                c.aload(0).getfield(cdEntity, "vehicle", cdEntity).astore(1);
+                c.aload(1).ifnull(done);
+                c.aload(0).aconst_null().putfield(cdEntity, "vehicle", cdEntity);
+                c.aload(1).aload(0).invokevirtual(cdEntity, "removePassenger",
+                    MethodTypeDesc.of(ConstantDescs.CD_void, cdEntity));
+                c.labelBinding(done).return_();
+            });
+            cb.withMethodBody("startRiding",
+                MethodTypeDesc.of(ConstantDescs.CD_boolean, cdEntity, ConstantDescs.CD_boolean, ConstantDescs.CD_boolean),
+                pub, c -> {
+                    var okSer = c.newLabel();
+                    var okGate = c.newLabel();
+                    var fail = c.newLabel();
+                    var notRiding = c.newLabel();
+                    // Mirrors 26.4.1: if (!this.level().isClientSide() && !vehicle.type.canSerialize()) return false;
+                    c.aload(0).invokevirtual(cdEntity, "level", MethodTypeDesc.of(cdLevel))
+                        .invokevirtual(cdLevel, "isClientSide", MethodTypeDesc.ofDescriptor("()Z"))
+                        .ifne(okSer);
+                    c.aload(1).getfield(cdEntity, "type", cdEntityType)
+                        .invokevirtual(cdEntityType, "canSerialize", MethodTypeDesc.ofDescriptor("()Z"))
+                        .ifne(okSer);
+                    c.iconst_0().ireturn();
+                    c.labelBinding(okSer);
+                    c.iload(2).ifne(okGate);
+                    c.aload(0).invokevirtual(cdEntity, "isShiftKeyDown", MethodTypeDesc.ofDescriptor("()Z"))
+                        .ifne(fail);
+                    c.aload(1).aload(0).invokevirtual(cdEntity, "canAddPassenger",
+                        MethodTypeDesc.of(ConstantDescs.CD_boolean, cdEntity)).ifne(okGate);
+                    c.labelBinding(fail).iconst_0().ireturn();
+                    c.labelBinding(okGate);
+                    c.aload(0).invokevirtual(cdEntity, "isPassenger", MethodTypeDesc.ofDescriptor("()Z"))
+                        .ifeq(notRiding);
+                    c.aload(0).invokevirtual(cdEntity, "stopRiding", MethodTypeDesc.ofDescriptor("()V"));
+                    c.labelBinding(notRiding);
+                    c.aload(0).aload(1).putfield(cdEntity, "vehicle", cdEntity);
+                    c.aload(1).aload(0).invokevirtual(cdEntity, "addPassenger",
+                        MethodTypeDesc.of(ConstantDescs.CD_void, cdEntity));
+                    c.iconst_1().ireturn();
+                });
+            cb.withMethodBody("saveAsPassenger", MethodTypeDesc.of(ConstantDescs.CD_boolean, cdValueOut), pub, c -> {
+                var no = c.newLabel();
+                var skipTag = c.newLabel();
+                c.aload(0).dup().getfield(cdEntity, "saveCalls", ConstantDescs.CD_int)
+                    .iconst_1().iadd().putfield(cdEntity, "saveCalls", ConstantDescs.CD_int);
+                c.aload(0).getfield(cdEntity, "removed", ConstantDescs.CD_boolean).ifne(no);
+                c.aload(0).getfield(cdEntity, "type", cdEntityType)
+                    .invokevirtual(cdEntityType, "canSerialize", MethodTypeDesc.ofDescriptor("()Z")).ifeq(no);
+                c.aload(1).instanceOf(cdTagValueOut).ifeq(skipTag);
+                c.aload(1).checkcast(cdTagValueOut).getfield(cdTagValueOut, "tag", cdCompound)
+                    .aload(0).getfield(cdEntity, "label", ConstantDescs.CD_String)
+                    .putfield(cdCompound, "id", ConstantDescs.CD_String);
+                c.labelBinding(skipTag).iconst_1().ireturn();
+                c.labelBinding(no).iconst_0().ireturn();
+            });
+            cb.withMethodBody("save", MethodTypeDesc.of(ConstantDescs.CD_boolean, cdValueOut), pub, c -> {
+                var notPass = c.newLabel();
+                c.aload(0).invokevirtual(cdEntity, "isPassenger", MethodTypeDesc.ofDescriptor("()Z")).ifeq(notPass);
+                c.iconst_0().ireturn();
+                c.labelBinding(notPass).aload(0).aload(1)
+                    .invokevirtual(cdEntity, "saveAsPassenger", MethodTypeDesc.of(ConstantDescs.CD_boolean, cdValueOut))
+                    .ireturn();
+            });
+            cb.withMethodBody("hasExactlyOnePlayerPassenger", MethodTypeDesc.ofDescriptor("()Z"), pub, c -> {
+                var loop = c.newLabel();
+                var next = c.newLabel();
+                var done = c.newLabel();
+                var yes = c.newLabel();
+                c.iconst_0().istore(1); // count
+                c.iconst_0().istore(2); // i
+                c.labelBinding(loop);
+                c.iload(2).aload(0).getfield(cdEntity, "passengers", cdArrayList)
+                    .invokevirtual(cdArrayList, "size", MethodTypeDesc.ofDescriptor("()I")).if_icmpge(done);
+                c.aload(0).getfield(cdEntity, "passengers", cdArrayList).iload(2)
+                    .invokevirtual(cdArrayList, "get", MethodTypeDesc.ofDescriptor("(I)Ljava/lang/Object;"))
+                    .instanceOf(cdPlayer).ifeq(next);
+                c.iinc(1, 1);
+                c.labelBinding(next).iinc(2, 1).goto_(loop);
+                c.labelBinding(done).iload(1).iconst_1().if_icmpeq(yes).iconst_0().ireturn();
+                c.labelBinding(yes).iconst_1().ireturn();
+            });
+            cb.withMethodBody("shouldBeSaved", MethodTypeDesc.ofDescriptor("()Z"), pub, c -> {
+                var no = c.newLabel();
+                var yes = c.newLabel();
+                c.aload(0).getfield(cdEntity, "removed", ConstantDescs.CD_boolean).ifne(no);
+                c.aload(0).invokevirtual(cdEntity, "isPassenger", MethodTypeDesc.ofDescriptor("()Z")).ifne(no);
+                c.aload(0).invokevirtual(cdEntity, "isVehicle", MethodTypeDesc.ofDescriptor("()Z")).ifeq(yes);
+                c.aload(0).invokevirtual(cdEntity, "hasExactlyOnePlayerPassenger", MethodTypeDesc.ofDescriptor("()Z"))
+                    .ifne(no);
+                c.labelBinding(yes).iconst_1().ireturn();
+                c.labelBinding(no).iconst_0().ireturn();
+            });
+        }));
+
+        map.put("net.minecraft.world.entity.PathfinderMob", cf.build(cdPathfinder, cb -> {
+            cb.withFlags(pub);
+            cb.withSuperclass(cdEntity);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntityType, cdLevel), pub, c ->
+                c.aload(0).aload(1).aload(2)
+                    .invokespecial(cdEntity, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntityType, cdLevel))
+                    .return_());
+        }));
+        map.put("net.minecraft.world.entity.player.Player", cf.build(cdPlayer, cb -> {
+            cb.withFlags(pub);
+            cb.withSuperclass(cdEntity);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntityType, cdLevel), pub, c ->
+                c.aload(0).aload(1).aload(2)
+                    .invokespecial(cdEntity, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntityType, cdLevel))
+                    .return_());
+        }));
+        map.put("net.minecraft.server.level.ServerPlayer", cf.build(cdServerPlayer, cb -> {
+            cb.withFlags(pub);
+            cb.withSuperclass(cdPlayer);
+            cb.withField("rootVehicleWrites", ConstantDescs.CD_int, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntityType, cdLevel), pub, c ->
+                c.aload(0).aload(1).aload(2)
+                    .invokespecial(cdPlayer, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void, cdEntityType, cdLevel))
+                    .return_());
+            cb.withMethodBody("saveParentVehicle", MethodTypeDesc.of(ConstantDescs.CD_void, cdValueOut),
+                ClassFile.ACC_PRIVATE, c ->
+                    c.aload(0).dup().getfield(cdServerPlayer, "rootVehicleWrites", ConstantDescs.CD_int)
+                        .iconst_1().iadd().putfield(cdServerPlayer, "rootVehicleWrites", ConstantDescs.CD_int)
+                        .return_());
+        }));
+        map.put("net.minecraft.world.level.chunk.storage.EntityStorage", cf.build(cdEntityStorage, cb -> {
+            cb.withFlags(pub);
+            cb.withField("lastRoot", cdCompound, pub);
+            cb.withField("seedList", cdListTag, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.ofDescriptor("()V"), pub, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.ofDescriptor("()V")).return_());
+            cb.withMethodBody("storeEntities", MethodTypeDesc.of(ConstantDescs.CD_void, cdChunkEntities), pub, c -> {
+                c.new_(cdCompound).dup().invokespecial(cdCompound, "<init>", MethodTypeDesc.ofDescriptor("()V")).astore(2);
+                c.aload(2).loadConstant("Entities").aload(0).getfield(cdEntityStorage, "seedList", cdListTag)
+                    .invokevirtual(cdCompound, "put", MethodTypeDesc.of(cdTag, ConstantDescs.CD_String, cdTag)).pop();
+                c.aload(0).aload(2).putfield(cdEntityStorage, "lastRoot", cdCompound);
+                c.return_();
+            });
+        }));
+        return map;
+    }
+
+    private static ClassHierarchyResolver resolverForByteMap(Map<String, byte[]> map) {
+        ClassHierarchyResolver fromMap = ClassHierarchyResolver.ofResourceParsing(cd -> {
+            String d = cd.descriptorString();
+            if (!d.startsWith("L") || !d.endsWith(";")) {
+                return null;
+            }
+            byte[] raw = map.get(d.substring(1, d.length() - 1).replace('/', '.'));
+            return raw != null ? new java.io.ByteArrayInputStream(raw) : null;
+        });
+        return ClassFileHooker.offlineResolver(fromMap.orElse(ClassHierarchyResolver.defaultResolver()));
+    }
+
+    private static void patchNonSaveableMountStubs(Map<String, byte[]> map, boolean dedicatedServer) {
+        ClassHierarchyResolver resolver = resolverForByteMap(map);
+        for (String internal : List.of(Mc264Hooks.CLS_ENTITY, Mc264Hooks.CLS_SERVER_PLAYER, Mc264Hooks.CLS_ENTITY_STORAGE)) {
+            String name = internal.replace('/', '.');
+            byte[] patched = Mc264Hooks.patchClass(internal, map.get(name), dedicatedServer, resolver);
+            check(patched != null && patched.length > 0, "patched synthetic " + internal + " ded=" + dedicatedServer);
+            List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
+            check(errs.isEmpty(), "verified synthetic " + internal + " ded=" + dedicatedServer + ": " + errs);
+            map.put(name, patched);
+        }
+    }
+
+    private static void testNonSaveableMountHooksSynthetic() throws Exception {
+        for (boolean ded : new boolean[] { true, false }) {
+            Map<String, byte[]> map = buildNonSaveableMountStubs();
+            patchNonSaveableMountStubs(map, ded);
+            if (!ded) {
+                continue;
+            }
+            // Minimal recording Mc264Adapter stub so hook wiring runs even without MARROW_MC264_CP.
+            int pubStatic = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
+            ClassDesc cdAd = ClassDesc.ofInternalName(Mc264Hooks.ADAPTER);
+            ClassDesc cdEt = ClassDesc.ofInternalName(Mc264Hooks.CLS_ENTITY_TYPE);
+            ClassDesc cdEnt = ClassDesc.ofInternalName(Mc264Hooks.CLS_ENTITY);
+            ClassDesc cdSp = ClassDesc.ofInternalName(Mc264Hooks.CLS_SERVER_PLAYER);
+            ClassDesc cdTag = ClassDesc.ofInternalName("net/minecraft/nbt/Tag");
+            ClassDesc cdCmp = ClassDesc.ofInternalName("net/minecraft/nbt/CompoundTag");
+            ClassDesc cdCe = ClassDesc.ofInternalName("net/minecraft/world/level/entity/ChunkEntities");
+            map.put("com.marrow.mc264.Mc264Adapter", ClassFile.of().build(cdAd, cb -> {
+                cb.withFlags(ClassFile.ACC_PUBLIC);
+                cb.withField("allowRide", ConstantDescs.CD_boolean, pubStatic);
+                cb.withField("skipSave", ConstantDescs.CD_boolean, pubStatic);
+                cb.withField("lastType", cdEt, pubStatic);
+                cb.withField("lastVehicle", cdEnt, pubStatic);
+                cb.withField("lastChunkEntities", cdCe, pubStatic);
+                cb.withMethodBody("canEntityAcceptServerRider",
+                    MethodTypeDesc.of(ConstantDescs.CD_boolean, cdEt, cdEnt), pubStatic, c -> {
+                        c.aload(0).putstatic(cdAd, "lastType", cdEt);
+                        c.aload(1).putstatic(cdAd, "lastVehicle", cdEnt);
+                        c.getstatic(cdAd, "allowRide", ConstantDescs.CD_boolean).ireturn();
+                    });
+                cb.withMethodBody("shouldSkipSaveParentVehicle",
+                    MethodTypeDesc.of(ConstantDescs.CD_boolean, cdSp), pubStatic, c ->
+                        c.getstatic(cdAd, "skipSave", ConstantDescs.CD_boolean).ireturn());
+                cb.withMethodBody("onStoreChunkEntities",
+                    MethodTypeDesc.of(cdTag, cdCmp, ConstantDescs.CD_String, cdTag, cdCe), pubStatic, c -> {
+                        c.aload(3).putstatic(cdAd, "lastChunkEntities", cdCe);
+                        c.aload(0).aload(1).aload(2)
+                            .invokevirtual(cdCmp, "put", MethodTypeDesc.of(cdTag, ConstantDescs.CD_String, cdTag))
+                            .areturn();
+                    });
+            }));
+
+            ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+            Class<?> lvlCls = cl.loadClass("net.minecraft.world.level.Level");
+            Class<?> etCls = cl.loadClass("net.minecraft.world.entity.EntityType");
+            Class<?> entCls = cl.loadClass("net.minecraft.world.entity.Entity");
+            Class<?> spCls = cl.loadClass("net.minecraft.server.level.ServerPlayer");
+            Class<?> esCls = cl.loadClass("net.minecraft.world.level.chunk.storage.EntityStorage");
+            Class<?> ceCls = cl.loadClass("net.minecraft.world.level.entity.ChunkEntities");
+            Class<?> ltCls = cl.loadClass("net.minecraft.nbt.ListTag");
+            Class<?> voCls = cl.loadClass("net.minecraft.world.level.storage.ValueOutput");
+            Class<?> adCls = cl.loadClass("com.marrow.mc264.Mc264Adapter");
+
+            Object srvLevel = lvlCls.getConstructor(boolean.class).newInstance(false);
+            Object noSaveType = etCls.getConstructor(boolean.class).newInstance(false);
+            Object rider = spCls.getConstructor(etCls, lvlCls).newInstance(noSaveType, srvLevel);
+            Object vehicle = entCls.getConstructor(etCls, lvlCls).newInstance(noSaveType, srvLevel);
+            Method startRiding = entCls.getMethod("startRiding", entCls, boolean.class, boolean.class);
+
+            adCls.getField("allowRide").setBoolean(null, false);
+            check(Boolean.FALSE.equals(startRiding.invoke(rider, vehicle, false, true)),
+                "synthetic startRiding rejects when adapter denies");
+            check(adCls.getField("lastType").get(null) == noSaveType
+                    && adCls.getField("lastVehicle").get(null) == vehicle,
+                "synthetic startRiding passes (vehicle.type, vehicle) to canEntityAcceptServerRider");
+
+            adCls.getField("allowRide").setBoolean(null, true);
+            check(Boolean.TRUE.equals(startRiding.invoke(rider, vehicle, false, true)),
+                "synthetic startRiding allows non-serializable vehicle when adapter approves");
+
+            Method saveParent = spCls.getDeclaredMethod("saveParentVehicle", voCls);
+            saveParent.setAccessible(true);
+            adCls.getField("skipSave").setBoolean(null, true);
+            saveParent.invoke(rider, new Object[] { null });
+            check(spCls.getField("rootVehicleWrites").getInt(rider) == 0,
+                "synthetic saveParentVehicle vetoed when shouldSkipSaveParentVehicle returns true");
+            adCls.getField("skipSave").setBoolean(null, false);
+            saveParent.invoke(rider, new Object[] { null });
+            check(spCls.getField("rootVehicleWrites").getInt(rider) == 1,
+                "synthetic saveParentVehicle runs when shouldSkipSaveParentVehicle returns false");
+
+            Object storage = esCls.getConstructor().newInstance();
+            Object listTag = ltCls.getConstructor().newInstance();
+            esCls.getField("seedList").set(storage, listTag);
+            Object ce = ceCls.getConstructor(List.class).newInstance(List.of(vehicle));
+            esCls.getMethod("storeEntities", ceCls).invoke(storage, ce);
+            check(adCls.getField("lastChunkEntities").get(null) == ce,
+                "synthetic EntityStorage.storeEntities passes ChunkEntities to onStoreChunkEntities");
+        }
+    }
+
+    private static List<String> storedTagIds(Object listTag) throws Exception {
+        List<?> items = (List<?>) listTag;
+        List<String> ids = new ArrayList<>(items.size());
+        for (Object item : items) {
+            ids.add((String) item.getClass().getField("id").get(item));
+        }
+        return ids;
+    }
+
+    /**
+     * Executes the real compiled {@code MarrowEntity.class} and the real riding/persistence hook
+     * methods sliced from {@code Mc264Adapter.class} against {@link Mc264Hooks}-patched synthetic
+     * {@code 26.4.1} entity/storage classes (no live Minecraft window or registry bootstrap).
+     */
+    private static void testNonSaveableMarrowEntityBehavior(byte[] meBytes, ClassModel am) throws Exception {
+        Map<String, byte[]> map = buildNonSaveableMountStubs();
+        patchNonSaveableMountStubs(map, true);
+        map.put("com.marrow.mc264.MarrowEntity", meBytes);
+
+        Set<String> keepMethods = Set.of(
+            "canEntityAcceptServerRider",
+            "shouldSkipSaveParentVehicle",
+            "onStoreChunkEntities",
+            "isNonSaveableMarrowEntity",
+            "hasNonSaveableMarrowVehicle",
+            "appendOrphanedSaveablePassengers",
+            "onPlayerLeave"
+        );
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolverForByteMap(map)));
+        byte[] slicedAdapter = cf.transformClass(am, (builder, el) -> {
+            if (el instanceof java.lang.classfile.MethodModel mm) {
+                if (keepMethods.contains(mm.methodName().stringValue())) {
+                    builder.with(mm);
+                }
+                return;
+            }
+            if (el instanceof java.lang.classfile.Interfaces) {
+                return;
+            }
+            builder.with(el);
+        });
+        map.put("com.marrow.mc264.Mc264Adapter", slicedAdapter);
+
+        ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+        Class<?> lvlCls = cl.loadClass("net.minecraft.world.level.Level");
+        Class<?> etCls = cl.loadClass("net.minecraft.world.entity.EntityType");
+        Class<?> entCls = cl.loadClass("net.minecraft.world.entity.Entity");
+        Class<?> spCls = cl.loadClass("net.minecraft.server.level.ServerPlayer");
+        Class<?> meCls = cl.loadClass("com.marrow.mc264.MarrowEntity");
+        Class<?> adCls = cl.loadClass("com.marrow.mc264.Mc264Adapter");
+        Class<?> voCls = cl.loadClass("net.minecraft.world.level.storage.ValueOutput");
+        Class<?> tvoCls = cl.loadClass("net.minecraft.world.level.storage.TagValueOutput");
+        Class<?> esCls = cl.loadClass("net.minecraft.world.level.chunk.storage.EntityStorage");
+        Class<?> ceCls = cl.loadClass("net.minecraft.world.level.entity.ChunkEntities");
+        Class<?> ltCls = cl.loadClass("net.minecraft.nbt.ListTag");
+        Class<?> cmpCls = cl.loadClass("net.minecraft.nbt.CompoundTag");
+
+        Object srvLevel = lvlCls.getConstructor(boolean.class).newInstance(false);
+        Object noSaveType = etCls.getConstructor(boolean.class).newInstance(false);
+        Object saveType = etCls.getConstructor(boolean.class).newInstance(true);
+        java.lang.reflect.Constructor<?> meCtor = meCls.getConstructor(
+            etCls, lvlCls, int.class, long.class, List.class, boolean.class, boolean.class);
+        List<McntDefs.EntitySeat> twoSeats = List.of(
+            new McntDefs.EntitySeat(0.0f, 0.5f, 0.4f),
+            new McntDefs.EntitySeat(0.0f, 0.5f, -0.4f));
+        List<McntDefs.EntitySeat> threeSeats = List.of(
+            new McntDefs.EntitySeat(0.0f, 0.5f, 0.6f),
+            new McntDefs.EntitySeat(0.0f, 0.5f, 0.0f),
+            new McntDefs.EntitySeat(0.0f, 0.5f, -0.6f));
+
+        Method isSaveable = meCls.getMethod("isSaveable");
+        Method mountInSeat = meCls.getMethod("mountInSeat", entCls, int.class);
+        Method describeFail = meCls.getDeclaredMethod("describeMountFailure", entCls, int.class);
+        describeFail.setAccessible(true);
+        Method save = entCls.getMethod("save", voCls);
+        Method saveAsPass = entCls.getMethod("saveAsPassenger", voCls);
+        Method hasOnePlayer = entCls.getMethod("hasExactlyOnePlayerPassenger");
+        Method shouldBeSaved = entCls.getMethod("shouldBeSaved");
+        Method startRiding = entCls.getMethod("startRiding", entCls, boolean.class, boolean.class);
+        Method stopRiding = entCls.getMethod("stopRiding");
+        Method getVehicle = entCls.getMethod("getVehicle");
+        Method saveParent = spCls.getDeclaredMethod("saveParentVehicle", voCls);
+        saveParent.setAccessible(true);
+        Method canAccept = adCls.getMethod("canEntityAcceptServerRider", etCls, entCls);
+        Method onPlayerLeave = adCls.getMethod("onPlayerLeave", spCls);
+        Method storeEntities = esCls.getMethod("storeEntities", ceCls);
+
+        // 1. Non-saveable seated MarrowEntity: rideable, never saved, evicted on chunk unload.
+        Object tempSkiff = meCtor.newInstance(noSaveType, srvLevel, 0, 11L, twoSeats, false, false);
+        entCls.getField("label").set(tempSkiff, "ride:temp_skiff");
+        Object player = spCls.getConstructor(etCls, lvlCls).newInstance(noSaveType, srvLevel);
+        entCls.getField("label").set(player, "minecraft:player");
+        Object wolf = entCls.getConstructor(etCls, lvlCls).newInstance(saveType, srvLevel);
+        entCls.getField("label").set(wolf, "minecraft:wolf");
+
+        check(Boolean.FALSE.equals(isSaveable.invoke(tempSkiff)), "tempSkiff.isSaveable() == false");
+        check(Boolean.TRUE.equals(canAccept.invoke(null, noSaveType, tempSkiff)),
+            "canEntityAcceptServerRider allows seated non-saveable MarrowEntity");
+        check(Boolean.TRUE.equals(mountInSeat.invoke(tempSkiff, player, 0)),
+            "player mounts seat 0 of non-saveable MarrowEntity");
+        check(getVehicle.invoke(player) == tempSkiff, "player.getVehicle() is tempSkiff");
+        check(Boolean.FALSE.equals(mountInSeat.invoke(tempSkiff, wolf, 0)), "occupied seat 0 rejected");
+        check(String.valueOf(describeFail.invoke(tempSkiff, wolf, 0)).contains("occupied"),
+            "describeMountFailure reports occupied seat");
+        check(Boolean.TRUE.equals(mountInSeat.invoke(tempSkiff, wolf, 1)),
+            "wolf mounts seat 1 of non-saveable MarrowEntity");
+        check(Boolean.FALSE.equals(mountInSeat.invoke(tempSkiff, wolf, 2)), "out-of-range seat 2 rejected");
+        check(String.valueOf(describeFail.invoke(tempSkiff, wolf, 2)).contains("out of range"),
+            "describeMountFailure reports out-of-range seat");
+        check(Boolean.FALSE.equals(mountInSeat.invoke(tempSkiff, tempSkiff, 0)), "self-mount rejected");
+        check(String.valueOf(describeFail.invoke(tempSkiff, tempSkiff, 0)).contains("self-mount"),
+            "describeMountFailure reports self-mount");
+
+        Object out = tvoCls.getConstructor().newInstance();
+        check(Boolean.FALSE.equals(save.invoke(tempSkiff, out)), "tempSkiff.save returns false");
+        check(Boolean.FALSE.equals(saveAsPass.invoke(tempSkiff, out)), "tempSkiff.saveAsPassenger returns false");
+        check(entCls.getField("saveCalls").getInt(tempSkiff) == 0, "tempSkiff never invokes super.saveAsPassenger");
+        check(Boolean.FALSE.equals(hasOnePlayer.invoke(tempSkiff)),
+            "tempSkiff.hasExactlyOnePlayerPassenger returns false so RootVehicle and UNLOADED_WITH_PLAYER are skipped");
+        check(Boolean.TRUE.equals(shouldBeSaved.invoke(tempSkiff)),
+            "tempSkiff.shouldBeSaved stays true so chunk unload evicts it and chunk save rescues mob passengers");
+
+        // 2. Non-saveable seatless MarrowEntity and vanilla non-saveable Entity stay non-rideable.
+        Object seatless = meCtor.newInstance(noSaveType, srvLevel, 1, 12L, List.of(), false, false);
+        check(Boolean.FALSE.equals(canAccept.invoke(null, noSaveType, seatless)),
+            "canEntityAcceptServerRider rejects seatless non-saveable MarrowEntity");
+        check(Boolean.FALSE.equals(mountInSeat.invoke(seatless, wolf, 0)), "seatless mountInSeat returns false");
+        check(String.valueOf(describeFail.invoke(seatless, wolf, 0)).contains("no seats"),
+            "describeMountFailure reports no seats");
+        Object vanillaNoSave = entCls.getConstructor(etCls, lvlCls).newInstance(noSaveType, srvLevel);
+        check(Boolean.FALSE.equals(canAccept.invoke(null, noSaveType, vanillaNoSave)),
+            "canEntityAcceptServerRider rejects vanilla non-saveable entity");
+        check(Boolean.FALSE.equals(startRiding.invoke(wolf, vanillaNoSave, false, true)),
+            "vanilla non-saveable entity cannot be ridden");
+
+        // 3. Mismatched saveable=true with noSave() EntityType fails closed; saveable=true + canSerialize=true works.
+        Object mismatch = meCtor.newInstance(noSaveType, srvLevel, 2, 13L, twoSeats, false, true);
+        check(Boolean.FALSE.equals(isSaveable.invoke(mismatch)), "saveable=true with noSave type fails closed");
+        Object savedSkiff = meCtor.newInstance(saveType, srvLevel, 3, 14L, twoSeats, false, true);
+        entCls.getField("label").set(savedSkiff, "ride:saved_skiff");
+        check(Boolean.TRUE.equals(isSaveable.invoke(savedSkiff)), "savedSkiff.isSaveable() == true");
+        check(Boolean.TRUE.equals(save.invoke(savedSkiff, tvoCls.getConstructor().newInstance())),
+            "savedSkiff.save returns true");
+
+        // 4. ServerPlayer.saveParentVehicle skips RootVehicle for M<-P, B<-M<-P, and M<-B<-P, keeps it for S<-P.
+        saveParent.invoke(player, out);
+        check(spCls.getField("rootVehicleWrites").getInt(player) == 0, "RootVehicle skipped for M<-P");
+
+        Object boat = entCls.getConstructor(etCls, lvlCls).newInstance(saveType, srvLevel);
+        entCls.getField("label").set(boat, "minecraft:boat");
+        check(Boolean.TRUE.equals(startRiding.invoke(tempSkiff, boat, false, true)), "tempSkiff rides boat");
+        saveParent.invoke(player, out);
+        check(spCls.getField("rootVehicleWrites").getInt(player) == 0, "RootVehicle skipped for B<-M<-P");
+
+        // 5. onPlayerLeave dismounts player riding B<-M<-P (leaving wolf intact), does not dismount S<-P.
+        onPlayerLeave.invoke(null, player);
+        check(getVehicle.invoke(player) == null, "onPlayerLeave dismounts player from B<-M<-P");
+        check(getVehicle.invoke(wolf) == tempSkiff, "onPlayerLeave keeps wolf seated on tempSkiff");
+        stopRiding.invoke(tempSkiff);
+
+        Object player2 = spCls.getConstructor(etCls, lvlCls).newInstance(noSaveType, srvLevel);
+        check(Boolean.TRUE.equals(mountInSeat.invoke(savedSkiff, player2, 0)), "player2 mounts savedSkiff");
+        check(Boolean.TRUE.equals(hasOnePlayer.invoke(savedSkiff)), "savedSkiff.hasExactlyOnePlayerPassenger == true");
+        saveParent.invoke(player2, out);
+        check(spCls.getField("rootVehicleWrites").getInt(player2) == 1, "RootVehicle kept for saveable MarrowEntity");
+        onPlayerLeave.invoke(null, player2);
+        check(getVehicle.invoke(player2) == savedSkiff, "onPlayerLeave leaves player on saveable MarrowEntity");
+
+        // M<-B<-P also skips RootVehicle.
+        Object boat2 = entCls.getConstructor(etCls, lvlCls).newInstance(saveType, srvLevel);
+        entCls.getField("label").set(boat2, "minecraft:boat2");
+        check(Boolean.TRUE.equals(mountInSeat.invoke(tempSkiff, boat2, 0)), "boat2 mounts tempSkiff");
+        check(Boolean.TRUE.equals(startRiding.invoke(player, boat2, false, true)), "player mounts boat2");
+        saveParent.invoke(player, out);
+        check(spCls.getField("rootVehicleWrites").getInt(player) == 0, "RootVehicle skipped for M<-B<-P");
+        stopRiding.invoke(player);
+        stopRiding.invoke(boat2);
+
+        // 6. EntityStorage.storeEntities rescues saveable non-player passengers without saving M or duplicating.
+        Object bus = meCtor.newInstance(noSaveType, srvLevel, 4, 15L, threeSeats, false, false);
+        Object cat = entCls.getConstructor(etCls, lvlCls).newInstance(saveType, srvLevel);
+        entCls.getField("label").set(cat, "minecraft:cat");
+        Object deadPig = entCls.getConstructor(etCls, lvlCls).newInstance(saveType, srvLevel);
+        entCls.getField("label").set(deadPig, "minecraft:pig");
+        check(Boolean.TRUE.equals(mountInSeat.invoke(bus, player, 0)), "player on bus");
+        check(Boolean.TRUE.equals(mountInSeat.invoke(bus, cat, 1)), "cat on bus");
+        check(Boolean.TRUE.equals(mountInSeat.invoke(bus, deadPig, 2)), "pig on bus");
+        entCls.getField("removed").setBoolean(deadPig, true);
+
+        Object storage = esCls.getConstructor().newInstance();
+        Object list1 = ltCls.getConstructor().newInstance();
+        esCls.getField("seedList").set(storage, list1);
+        storeEntities.invoke(storage, ceCls.getConstructor(List.class).newInstance(List.of(bus)));
+        check(storedTagIds(list1).equals(List.of("minecraft:cat")),
+            "storeEntities rescues only live saveable mob passengers (got " + storedTagIds(list1) + ")");
+
+        // Nested M1 <- M2 <- wolf and M1 <- boat <- sheep (sheep must not be duplicated).
+        Object m1 = meCtor.newInstance(noSaveType, srvLevel, 5, 16L, twoSeats, false, false);
+        Object m2 = meCtor.newInstance(noSaveType, srvLevel, 6, 17L, twoSeats, false, false);
+        Object sheep = entCls.getConstructor(etCls, lvlCls).newInstance(saveType, srvLevel);
+        entCls.getField("label").set(sheep, "minecraft:sheep");
+        check(Boolean.TRUE.equals(mountInSeat.invoke(m2, wolf, 0)), "wolf on m2");
+        check(Boolean.TRUE.equals(mountInSeat.invoke(m1, m2, 0)), "m2 on m1");
+        check(Boolean.TRUE.equals(startRiding.invoke(sheep, boat2, false, true)), "sheep on boat2");
+        check(Boolean.TRUE.equals(mountInSeat.invoke(m1, boat2, 1)), "boat2 on m1");
+        Object list2 = ltCls.getConstructor().newInstance();
+        esCls.getField("seedList").set(storage, list2);
+        storeEntities.invoke(storage, ceCls.getConstructor(List.class).newInstance(List.of(m1)));
+        check(storedTagIds(list2).equals(List.of("minecraft:wolf", "minecraft:boat2")),
+            "storeEntities unwraps nested non-saveable M2 and does not duplicate boat2's sheep (got "
+                + storedTagIds(list2) + ")");
+
+        // Saveable root boat <- non-saveable m2 <- wolf, plus saveable MarrowEntity <- cat (no duplicate).
+        stopRiding.invoke(m2);
+        check(Boolean.TRUE.equals(startRiding.invoke(m2, boat, false, true)), "m2 on boat");
+        check(Boolean.TRUE.equals(mountInSeat.invoke(savedSkiff, cat, 1)), "cat on savedSkiff");
+        Object list3 = ltCls.getConstructor().newInstance();
+        Object boatTag = cmpCls.getConstructor().newInstance();
+        cmpCls.getField("id").set(boatTag, "minecraft:boat");
+        Object savedTag = cmpCls.getConstructor().newInstance();
+        cmpCls.getField("id").set(savedTag, "ride:saved_skiff");
+        ltCls.getMethod("add", Object.class).invoke(list3, boatTag);
+        ltCls.getMethod("add", Object.class).invoke(list3, savedTag);
+        esCls.getField("seedList").set(storage, list3);
+        storeEntities.invoke(storage, ceCls.getConstructor(List.class).newInstance(List.of(boat, savedSkiff)));
+        check(storedTagIds(list3).equals(List.of("minecraft:boat", "ride:saved_skiff", "minecraft:wolf")),
+            "storeEntities rescues wolf under B<-M2<-wolf and skips savedSkiff's cat (got "
+                + storedTagIds(list3) + ")");
+    }
+
+    private static Set<String> methodInvokes(byte[] classBytes, String methodName, String methodDesc) {
+        Set<String> out = new java.util.HashSet<>();
+        ClassModel cm = ClassFile.of().parse(classBytes);
+        for (java.lang.classfile.MethodModel mm : cm.methods()) {
+            if (methodName.equals(mm.methodName().stringValue())
+                && methodDesc.equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                        out.add(ii.owner().asInternalName() + "." + ii.name().stringValue());
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     private static Path findMc264Jar() {
@@ -2465,8 +3257,12 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 16, "expected 16 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 32, "expected 32 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 19, "expected 19 dedicated-server target classes, got " + serverTargets.size());
+        check(clientTargets.size() == 35, "expected 35 client target classes, got " + clientTargets.size());
+        for (String cls : List.of(Mc264Hooks.CLS_ENTITY, Mc264Hooks.CLS_SERVER_PLAYER, Mc264Hooks.CLS_ENTITY_STORAGE)) {
+            check(Mc264Hooks.isTargetClass(cls, true), "server targets " + cls);
+            check(Mc264Hooks.isTargetClass(cls, false), "client targets " + cls);
+        }
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_HUD, false), "client targets Hud");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_HUD, true), "dedicated server skips Hud");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHAT_COMPONENT, false), "client targets ChatComponent");
@@ -2536,6 +3332,7 @@ public final class Mc264HooksTest {
         testShapesSoundsTabsAndMultiClot();
         testVersionPolicy();
         testHeadlessSdl3Synthetic();
+        testNonSaveableMountHooksSynthetic();
         Path tmpGame = Files.createTempDirectory("marrow-mc264-test-");
         HostCoreRuntime rt = new HostCoreRuntime(new FfmNativeBackend(), tmpGame, HostAbi.MC_26_4_1, true, false, false);
         try {
@@ -2654,6 +3451,33 @@ public final class Mc264HooksTest {
                         .filter(e -> !baseline.contains(String.valueOf(e.getMessage()).replaceAll(" @\\d+", " @*")))
                         .toList();
                     check(newErrs.isEmpty(), "ClassFile.verify introduced errors in " + internal + ": " + newErrs);
+                    if (Mc264Hooks.CLS_ENTITY.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "startRiding", "(Lnet/minecraft/world/entity/Entity;ZZ)Z");
+                        check(inv.contains(Mc264Hooks.ADAPTER + ".canEntityAcceptServerRider")
+                                && !inv.contains(Mc264Hooks.CLS_ENTITY_TYPE + ".canSerialize"),
+                            "patched 26.4.1 Entity.startRiding redirects EntityType.canSerialize");
+                    } else if (Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "saveParentVehicle",
+                            "(Lnet/minecraft/world/level/storage/ValueOutput;)V");
+                        check(inv.contains(Mc264Hooks.ADAPTER + ".shouldSkipSaveParentVehicle"),
+                            "patched 26.4.1 ServerPlayer.saveParentVehicle calls shouldSkipSaveParentVehicle");
+                    } else if (Mc264Hooks.CLS_ENTITY_STORAGE.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "storeEntities",
+                            "(Lnet/minecraft/world/level/entity/ChunkEntities;)V");
+                        check(inv.contains(Mc264Hooks.ADAPTER + ".onStoreChunkEntities")
+                                && !inv.contains("net/minecraft/nbt/CompoundTag.put"),
+                            "patched 26.4.1 EntityStorage.storeEntities redirects CompoundTag.put");
+                    }
+                    if (Mc264Hooks.CLS_ENTITY.equals(internal)
+                        || Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)
+                        || Mc264Hooks.CLS_ENTITY_STORAGE.equals(internal)) {
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null && srvPatched.length > 0, "server-patched " + internal);
+                        List<VerifyError> srvErrs = ClassFileHooker.verify(srvPatched, resolver).stream()
+                            .filter(e -> !baseline.contains(String.valueOf(e.getMessage()).replaceAll(" @\\d+", " @*")))
+                            .toList();
+                        check(srvErrs.isEmpty(), "server ClassFile.verify introduced errors in " + internal + ": " + srvErrs);
+                    }
                     verified++;
                 }
             }

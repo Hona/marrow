@@ -91,6 +91,9 @@ import net.minecraft.world.Container;
 import net.minecraft.world.WorldlyContainer;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
@@ -100,6 +103,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.sounds.SoundEvent;
+import net.minecraft.util.ProblemReporter;
 import net.minecraft.util.StringUtil;
 import net.minecraft.util.Util;
 import net.minecraft.server.level.ServerChunkCache;
@@ -156,7 +160,9 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.lighting.LayerLightEventListener;
 import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.level.entity.ChunkEntities;
 import net.minecraft.world.level.storage.LevelResource;
+import net.minecraft.world.level.storage.TagValueOutput;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
@@ -2023,7 +2029,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 McntDefs.EntityDef ed = registeredEntityDefsByType.get(type);
                 MarrowEntity ent = ed != null
-                    ? new MarrowEntity(type, lvl, defId, transientId, ed.seats, ed.noSneakDismount)
+                    ? new MarrowEntity(type, lvl, defId, transientId, ed.seats, ed.noSneakDismount,
+                        (ed.flags & McntDefs.ENT_SAVEABLE) != 0)
                     : new MarrowEntity(type, lvl, defId, transientId);
                 ent.setPos(x, y, z);
                 if (!lvl.addFreshEntity(ent)) {
@@ -2048,17 +2055,47 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     long vehicleBits = le64(payload, offset + 16);
                     int seat = le32(payload, offset + 24);
                     if (seat < 0 || seat >= McntDefs.MAX_ENTITY_SEATS || riderBits == 0L || vehicleBits == 0L || riderBits == vehicleBits) {
+                        runtime.diagnostics().warn("ENTITY_MOUNT_FAIL",
+                            "Rejected entity_mount(rider=0x" + Long.toHexString(riderBits)
+                                + ", vehicle=0x" + Long.toHexString(vehicleBits)
+                                + ", seat=" + seat + "): invalid arguments");
                         yield false;
                     }
                     Entity rider = resolveTargetEntity(srv, riderBits, (int) riderBits);
                     Entity vehicle = resolveTargetEntity(srv, vehicleBits, (int) vehicleBits);
                     if (rider == null || vehicle == null || rider == vehicle || rider.level() != vehicle.level()) {
+                        String reason = rider == null ? "rider not found"
+                            : vehicle == null ? "vehicle not found"
+                            : rider == vehicle ? "self-mount"
+                            : "rider and vehicle are in different dimensions";
+                        runtime.diagnostics().warn("ENTITY_MOUNT_FAIL",
+                            "Rejected entity_mount(rider=0x" + Long.toHexString(riderBits)
+                                + ", vehicle=0x" + Long.toHexString(vehicleBits)
+                                + ", seat=" + seat + "): " + reason);
                         yield false;
                     }
                     if (vehicle instanceof MarrowEntity me) {
-                        yield me.mountInSeat(rider, seat);
+                        boolean mounted = me.mountInSeat(rider, seat);
+                        if (!mounted) {
+                            runtime.diagnostics().warn("ENTITY_MOUNT_FAIL",
+                                "mountInSeat failed for rider=" + rider.getId()
+                                    + " vehicle=" + me.getId()
+                                    + " defId=" + me.marrowDefId()
+                                    + " seat=" + seat + "/" + me.seats().size()
+                                    + " saveable=" + me.isSaveable()
+                                    + " (" + me.describeMountFailure(rider, seat) + ")");
+                        }
+                        yield mounted;
                     }
-                    yield seat == 0 && rider.startRiding(vehicle, false, true);
+                    boolean mounted = seat == 0 && rider.startRiding(vehicle, false, true);
+                    if (!mounted) {
+                        runtime.diagnostics().warn("ENTITY_MOUNT_FAIL",
+                            "startRiding failed for rider=" + rider.getId()
+                                + " vehicle=" + vehicle.getId()
+                                + " seat=" + seat
+                                + " canSerialize=" + vehicle.getType().canSerialize());
+                    }
+                    yield mounted;
                 }
                 if ((mask & SYNC_ENTITY_DISMOUNT) != 0) {
                     if (length < 16) {
@@ -3499,8 +3536,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             int defId = ed.defId;
             List<McntDefs.EntitySeat> seats = ed.seats;
             boolean noSneak = ed.noSneakDismount;
+            boolean saveable = (ed.flags & McntDefs.ENT_SAVEABLE) != 0;
             EntityType.Builder<MarrowEntity> builder = EntityType.Builder.<MarrowEntity>of(
-                (t, lvl) -> new MarrowEntity(t, lvl, defId, 0L, seats, noSneak), category).sized(width, height);
+                (t, lvl) -> new MarrowEntity(t, lvl, defId, 0L, seats, noSneak, saveable), category).sized(width, height);
             if (Float.isFinite(ed.eyeHeight) && ed.eyeHeight > 0.0f) {
                 builder.eyeHeight(ed.eyeHeight);
             }
@@ -3516,7 +3554,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if ((ed.flags & McntDefs.ENT_SUMMONABLE) == 0) {
                 builder.noSummon();
             }
-            if ((ed.flags & McntDefs.ENT_SAVEABLE) == 0) {
+            if (!saveable) {
                 builder.noSave();
             }
             ResourceKey<EntityType<?>> key = ResourceKey.create(Registries.ENTITY_TYPE, parsed);
@@ -5891,6 +5929,94 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return ad.runtime.dispatchCommandExec(entity != null ? entity.getId() : 0L, command);
     }
 
+    /**
+     * Redirect target for {@link EntityType#canSerialize()} inside
+     * {@link Entity#startRiding(Entity, boolean, boolean)}. Allows seated non-{@code ENT_SAVEABLE}
+     * {@link MarrowEntity} vehicles to be ridden on the server while keeping
+     * {@code EntityType.canSerialize() == false}.
+     */
+    public static boolean canEntityAcceptServerRider(EntityType<?> type, Entity vehicle) {
+        if (type != null && type.canSerialize()) {
+            return true;
+        }
+        return vehicle instanceof MarrowEntity me && !me.seats().isEmpty();
+    }
+
+    /**
+     * Head-veto target for {@code ServerPlayer.saveParentVehicle(ValueOutput)}. Prevents writing a
+     * dangling or empty {@code RootVehicle} entry when any ancestor vehicle is a non-saveable
+     * {@link MarrowEntity}.
+     */
+    public static boolean shouldSkipSaveParentVehicle(ServerPlayer player) {
+        return hasNonSaveableMarrowVehicle(player);
+    }
+
+    /**
+     * Redirect target for {@link CompoundTag#put(String, Tag)} inside
+     * {@code EntityStorage.storeEntities}. Persists saveable non-player passengers riding a
+     * non-saveable {@link MarrowEntity} as standalone chunk entities without persisting the
+     * non-saveable vehicle itself.
+     */
+    public static Tag onStoreChunkEntities(
+        CompoundTag root,
+        String key,
+        Tag entitiesTag,
+        ChunkEntities<Entity> chunkEntities
+    ) {
+        if (entitiesTag instanceof ListTag listTag && chunkEntities != null) {
+            java.util.Iterator<Entity> it = chunkEntities.getEntities().iterator();
+            while (it.hasNext()) {
+                Entity entity = it.next();
+                if (entity != null && entity.isVehicle()) {
+                    appendOrphanedSaveablePassengers(entity, isNonSaveableMarrowEntity(entity), listTag);
+                }
+            }
+        }
+        return root.put(key, entitiesTag);
+    }
+
+    private static boolean isNonSaveableMarrowEntity(Entity entity) {
+        return entity instanceof MarrowEntity me && !me.isSaveable();
+    }
+
+    /** Returns {@code true} when any ancestor vehicle of {@code entity} is a non-saveable {@link MarrowEntity}. */
+    static boolean hasNonSaveableMarrowVehicle(Entity entity) {
+        if (entity == null) {
+            return false;
+        }
+        Entity cur = entity.getVehicle();
+        int depth = 0;
+        while (cur != null && depth < 64) {
+            if (isNonSaveableMarrowEntity(cur)) {
+                return true;
+            }
+            cur = cur.getVehicle();
+            depth++;
+        }
+        return false;
+    }
+
+    private static void appendOrphanedSaveablePassengers(Entity vehicle, boolean parentSkipped, ListTag out) {
+        List<Entity> passengers = vehicle.getPassengers();
+        for (int i = 0; i < passengers.size(); i++) {
+            Entity passenger = passengers.get(i);
+            if (passenger == null) {
+                continue;
+            }
+            boolean skipped = isNonSaveableMarrowEntity(passenger);
+            if (parentSkipped && !skipped && !(passenger instanceof Player)) {
+                TagValueOutput tagOut = TagValueOutput.createWithContext(
+                    ProblemReporter.DISCARDING, passenger.registryAccess());
+                if (passenger.saveAsPassenger(tagOut)) {
+                    out.add(tagOut.buildResult());
+                }
+            }
+            if (passenger.isVehicle()) {
+                appendOrphanedSaveablePassengers(passenger, skipped, out);
+            }
+        }
+    }
+
     /** Head-veto target for {@link Player#wantsToStopRiding()} honoring {@code no_sneak_dismount}. */
     public static boolean shouldPreventSneakDismount(Player player) {
         return player != null && player.getVehicle() instanceof MarrowEntity me && me.noSneakDismount();
@@ -6336,19 +6462,27 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     public static void onPlayerLeave(ServerPlayer player) {
-        Mc264Adapter ad = active;
-        if (ad == null || player == null) {
+        if (player == null) {
             return;
         }
-        ad.pendingHandshakes.remove(player.getUUID());
-        long eid = liveEntityId(player.getId());
-        Long eidKey = Long.valueOf(eid);
-        ad.serverPlayerInvHashes.remove(eidKey);
-        ad.serverPlayerInvGens.remove(eidKey);
-        ad.serverItemDetails.removePlayer(eid, ad.runtime);
-        ad.runtime.playerInvSync().removePlayer(eid);
-        ad.pushPlayerEvent(HostAbi.EV_PLAYER_LEAVE, player);
-        ad.runtime.dispatchIfActive(HostAbi.HOOK_PLAYER_LEAVE);
+        Mc264Adapter ad = active;
+        if (ad != null) {
+            ad.pendingHandshakes.remove(player.getUUID());
+            long eid = liveEntityId(player.getId());
+            Long eidKey = Long.valueOf(eid);
+            ad.serverPlayerInvHashes.remove(eidKey);
+            ad.serverPlayerInvGens.remove(eidKey);
+            ad.serverItemDetails.removePlayer(eid, ad.runtime);
+            ad.runtime.playerInvSync().removePlayer(eid);
+            ad.pushPlayerEvent(HostAbi.EV_PLAYER_LEAVE, player);
+            ad.runtime.dispatchIfActive(HostAbi.HOOK_PLAYER_LEAVE);
+        }
+        // Dismount before PlayerList.remove saves playerdata or applies UNLOADED_WITH_PLAYER so a
+        // non-saveable MarrowEntity (even nested under a saveable root vehicle) is never written
+        // to RootVehicle and never removes saveable co-passengers or root vehicles.
+        if (hasNonSaveableMarrowVehicle(player)) {
+            player.stopRiding();
+        }
     }
 
     private void sweepExpiredHandshakes(MinecraftServer srv) {
