@@ -79,6 +79,7 @@ public final class HostCoreRuntimeTest {
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             testIssue342ShaderZipErrorDiagnostics(tmp);
+            testIssue354ModLogsAndHostWarnOutput(tmp);
             testChunkGenEntityTickAndWorldSeed(tmp);
             testSurvivalBlockInteractAndSaveLifecycle(tmp);
             testComponentSerializerBindingAndEpoch(tmp);
@@ -4536,6 +4537,321 @@ public final class HostCoreRuntimeTest {
         }
 
         checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i342: ABI_SCHEMA_HASH preserved");
+    }
+
+    private static void testIssue354ModLogsAndHostWarnOutput(Path tmp) throws Exception {
+        Path dir = Files.createDirectories(tmp.resolve("i354"));
+        java.io.PrintStream prevOut = System.out;
+        java.io.PrintStream prevErr = System.err;
+        String prevLevel = System.getProperty(HostDiagRing.PROP_LOG_LEVEL);
+        try {
+            System.clearProperty(HostDiagRing.PROP_LOG_LEVEL);
+
+            // 1. Client + integrated server with agentEnabled=false (-Dmarrow.agent=false):
+            //    init, onClientTick, onServerTick, onFrameBegin, and shutdown all drain MOD_LOG
+            //    without polluting or evicting HostDiagRing (capacity 2).
+            MockBackend bOff = new MockBackend();
+            HostDiagRing tinyDiag = new HostDiagRing(2, 5_000L);
+            HostCoreRuntime rtOff = new HostCoreRuntime(
+                bOff, dir.resolve("client-no-agent"), HostAbi.MC_26_4_1, true, false, false,
+                65_536L, 65_536L, 16_384L, tinyDiag);
+            try {
+                bOff.onInit = () -> {
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.INFO, -1, HostCoreRuntime.DIAG_MOD_LOG, "logprobe\tLGP init info"));
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.WARN, -1, HostCoreRuntime.DIAG_MOD_LOG, "logprobe\tLGP init warn"));
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.ERROR, -1, HostCoreRuntime.DIAG_MOD_LOG, "logprobe\tLGP init error"));
+                };
+                ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+                ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+                System.setOut(new java.io.PrintStream(outBuf, true, StandardCharsets.UTF_8));
+                System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+                try {
+                    check(rtOff.init(0L), "i354: init succeeds with agentEnabled=false");
+                    tinyDiag.warn("ENTITY_MOUNT_FAIL", "vehicle not found");
+                    tinyDiag.error("MOD_SDK_MISMATCH", "needs newer SDK");
+                    long recBefore = tinyDiag.totalRecorded();
+
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.INFO, -1, "MOD_LOG", "logprobe\tLGP client info"));
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.WARN, -1, "MOD_LOG", "logprobe\tLGP client warn"));
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.ERROR, -1, "MOD_LOG", "logprobe\tLGP client error"));
+                    rtOff.onClientTick();
+
+                    // Integrated server tick drains immediately without waiting for onClientTick.
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.INFO, -1, "MOD_LOG", "logprobe\tLGP server info"));
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.WARN, -1, "MOD_LOG", "logprobe\tLGP server warn"));
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.ERROR, -1, "MOD_LOG", "logprobe\tLGP server error"));
+                    rtOff.onServerTick();
+
+                    // onFrameBegin drains too, plus sanitization, truncation, blank skip, and spoof attempts.
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.ERROR, -1, "MOD_LOG",
+                        "evil]\r\n[bloodstream-zip\tline1\r\n[bloodstream-zip] ERROR fake\t\u001b[31m\u0000\u007f\u0085\u2028\u2029end"));
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.INFO, -1, "MOD_LOG", "   \t  \r\n\t "));
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.INFO, -1, "MOD_LOG", "no-tab-payload"));
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.INFO, -1, "MOD_LOG", "   \tblank-id"));
+                    String longId = "a".repeat(100);
+                    String longMsg = "x".repeat(1500);
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.WARN, -1, "MOD_LOG", longId + "\t" + longMsg));
+                    rtOff.onFrameBegin();
+
+                    // MOD_LOG never touches or evicts HostDiagRing entries.
+                    checkEq(recBefore, tinyDiag.totalRecorded(), "i354: MOD_LOG does not increment totalRecorded");
+                    checkEq(0, countDiag(tinyDiag, "MOD_LOG"), "i354: MOD_LOG not stored in HostDiagRing");
+                    check(hasDiag(tinyDiag, HostDiagRing.Severity.WARN, "ENTITY_MOUNT_FAIL"),
+                        "i354: ENTITY_MOUNT_FAIL not evicted by MOD_LOG");
+                    check(hasDiag(tinyDiag, HostDiagRing.Severity.ERROR, "MOD_SDK_MISMATCH"),
+                        "i354: MOD_SDK_MISMATCH not evicted by MOD_LOG");
+
+                    // Shutdown drains remaining MOD_LOG.
+                    rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.INFO, -1, "MOD_LOG", "logprobe\tLGP shutdown info"));
+                    rtOff.shutdown();
+                } finally {
+                    System.setOut(prevOut);
+                    System.setErr(prevErr);
+                }
+                String outText = outBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+                String errText = errBuf.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+
+                checkEq(1, countOccurrences(outText, "[Marrow/logprobe INFO] LGP init info\n"), "i354: init info");
+                checkEq(1, countOccurrences(errText, "[Marrow/logprobe WARN] LGP init warn\n"), "i354: init warn");
+                checkEq(1, countOccurrences(errText, "[Marrow/logprobe ERROR] LGP init error\n"), "i354: init error");
+                checkEq(1, countOccurrences(outText, "[Marrow/logprobe INFO] LGP client info\n"), "i354: client info");
+                checkEq(1, countOccurrences(errText, "[Marrow/logprobe WARN] LGP client warn\n"), "i354: client warn");
+                checkEq(1, countOccurrences(errText, "[Marrow/logprobe ERROR] LGP client error\n"), "i354: client error");
+                checkEq(1, countOccurrences(outText, "[Marrow/logprobe INFO] LGP server info\n"), "i354: server info");
+                checkEq(1, countOccurrences(errText, "[Marrow/logprobe WARN] LGP server warn\n"), "i354: server warn");
+                checkEq(1, countOccurrences(errText, "[Marrow/logprobe ERROR] LGP server error\n"), "i354: server error");
+                checkEq(1, countOccurrences(outText, "[Marrow/logprobe INFO] LGP shutdown info\n"), "i354: shutdown info");
+                checkEq(1, countOccurrences(errText, "[Marrow WARN] ENTITY_MOUNT_FAIL: vehicle not found\n"),
+                    "i354: host WARN echoed");
+                checkEq(1, countOccurrences(outText, "[Marrow/unknown INFO] no-tab-payload\n"), "i354: missing tab");
+                checkEq(1, countOccurrences(outText, "[Marrow/unknown INFO] blank-id\n"), "i354: blank mod_id");
+                checkEq(1, countOccurrences(errText,
+                    "[Marrow/evil____bloodstream-zip ERROR] line1 [bloodstream-zip] ERROR fake [31m end\n"),
+                    "i354: sanitized control chars and mod_id: " + errText);
+                String expectedLongPrefix = "[Marrow/" + "a".repeat(HostCoreRuntime.MAX_MOD_LOG_ID_CHARS) + " WARN] ";
+                String expectedLongLine = expectedLongPrefix + "x".repeat(HostCoreRuntime.MAX_MOD_LOG_CHARS - 3) + "...\n";
+                checkEq(1, countOccurrences(errText, expectedLongLine), "i354: bounded id and 1024-char msg");
+
+                // No line in stdout or stderr may start with [bloodstream-zip], and no blank-only MOD_LOG line.
+                for (String ln : (outText + errText).split("\n")) {
+                    if (ln.isEmpty()) {
+                        continue;
+                    }
+                    check(!ln.startsWith("[bloodstream-zip]"), "i354: cannot spoof [bloodstream-zip]: " + ln);
+                    check(!ln.equals("[Marrow/unknown INFO] "), "i354: blank MOD_LOG skipped");
+                    check(ln.indexOf('\r') < 0 && ln.indexOf('\u001b') < 0
+                        && ln.indexOf('\u2028') < 0 && ln.indexOf('\u2029') < 0,
+                        "i354: no control chars in emitted line");
+                }
+            } finally {
+                rtOff.shutdown();
+            }
+
+            // 2. Dedicated server + -Dmarrow.log.level filtering (info/warn/error/off/invalid).
+            MockBackend bSrv = new MockBackend();
+            HostCoreRuntime rtSrv = new HostCoreRuntime(
+                bSrv, dir.resolve("ded-srv"), HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rtSrv.init(0L), "i354-srv: init succeeds");
+                String[] levels = new String[] { null, " WARN ", "Error", "OFF", "bogus" };
+                boolean[][] expect = new boolean[][] {
+                    { true,  true,  true,  true  }, // default -> info (mod I/W/E, host W)
+                    { false, true,  true,  true  }, // warn
+                    { false, false, true,  false }, // error
+                    { false, false, false, false }, // off
+                    { true,  true,  true,  true  }, // invalid -> info
+                };
+                for (int i = 0; i < levels.length; i++) {
+                    if (levels[i] == null) {
+                        System.clearProperty(HostDiagRing.PROP_LOG_LEVEL);
+                    } else {
+                        System.setProperty(HostDiagRing.PROP_LOG_LEVEL, levels[i]);
+                    }
+                    rtSrv.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.INFO, -1, "MOD_LOG", "srvmod\ti-" + i));
+                    rtSrv.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.WARN, -1, "MOD_LOG", "srvmod\tw-" + i));
+                    rtSrv.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.ERROR, -1, "MOD_LOG", "srvmod\te-" + i));
+                    ByteArrayOutputStream ob = new ByteArrayOutputStream();
+                    ByteArrayOutputStream eb = new ByteArrayOutputStream();
+                    System.setOut(new java.io.PrintStream(ob, true, StandardCharsets.UTF_8));
+                    System.setErr(new java.io.PrintStream(eb, true, StandardCharsets.UTF_8));
+                    try {
+                        rtSrv.onServerTick();
+                        rtSrv.diagnostics().warn("LVL_WARN_" + i, "hw-" + i);
+                        if ("OFF".equals(levels[i])) {
+                            rtSrv.diagnostics().error("LVL_ERR_OFF", "critical stays visible");
+                        }
+                    } finally {
+                        System.setOut(prevOut);
+                        System.setErr(prevErr);
+                    }
+                    String ot = ob.toString(StandardCharsets.UTF_8);
+                    String et = eb.toString(StandardCharsets.UTF_8);
+                    checkEq(expect[i][0] ? 1 : 0, countOccurrences(ot, "[Marrow/srvmod INFO] i-" + i),
+                        "i354-lvl[" + levels[i] + "] info");
+                    checkEq(expect[i][1] ? 1 : 0, countOccurrences(et, "[Marrow/srvmod WARN] w-" + i),
+                        "i354-lvl[" + levels[i] + "] warn");
+                    checkEq(expect[i][2] ? 1 : 0, countOccurrences(et, "[Marrow/srvmod ERROR] e-" + i),
+                        "i354-lvl[" + levels[i] + "] error");
+                    checkEq(expect[i][3] ? 1 : 0, countOccurrences(et, "[Marrow WARN] LVL_WARN_" + i + ": hw-" + i),
+                        "i354-lvl[" + levels[i] + "] host warn");
+                    if ("OFF".equals(levels[i])) {
+                        checkEq(1, countOccurrences(et, "[Marrow ERROR] LVL_ERR_OFF: critical stays visible"),
+                            "i354-lvl[OFF] host ERROR stays visible");
+                    }
+                }
+                System.clearProperty(HostDiagRing.PROP_LOG_LEVEL);
+
+                // marrow.log.level is host-only (no IGNORED_PROPERTY, not forwarded); typo warns once (no dup).
+                java.util.Properties props = new java.util.Properties();
+                props.setProperty("marrow.log.level", "warn");
+                props.setProperty("marrow.log.levle", "warn");
+                ByteArrayOutputStream pb = new ByteArrayOutputStream();
+                System.setErr(new java.io.PrintStream(pb, true, StandardCharsets.UTF_8));
+                try {
+                    rtSrv.forwardSystemProperties(props);
+                } finally {
+                    System.setErr(prevErr);
+                }
+                String pt = pb.toString(StandardCharsets.UTF_8);
+                check(!bSrv.configs.containsKey("log.level"), "i354: marrow.log.level not forwarded to backend");
+                check(!pt.contains("marrow.log.level"), "i354: marrow.log.level does not trigger IGNORED_PROPERTY");
+                checkEq(1, countOccurrences(pt, "IGNORED_PROPERTY"),
+                    "i354: IGNORED_PROPERTY printed once without duplicate: " + pt);
+
+                // AGENT_PORT_FALLBACK keeps its single [Marrow] WARN: line with no [Marrow WARN] duplicate.
+                rtSrv.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.WARN, -1, "AGENT_PORT_FALLBACK", "bound to 41234"));
+                ByteArrayOutputStream fb = new ByteArrayOutputStream();
+                System.setErr(new java.io.PrintStream(fb, true, StandardCharsets.UTF_8));
+                try {
+                    rtSrv.onServerTick();
+                } finally {
+                    System.setErr(prevErr);
+                }
+                String ft = fb.toString(StandardCharsets.UTF_8);
+                checkEq(1, countOccurrences(ft, "[Marrow] WARN: AGENT_PORT_FALLBACK: bound to 41234"),
+                    "i354: AGENT_PORT_FALLBACK single line: " + ft);
+                checkEq(0, countOccurrences(ft, "[Marrow WARN] AGENT_PORT_FALLBACK"),
+                    "i354: no duplicate [Marrow WARN] AGENT_PORT_FALLBACK: " + ft);
+            } finally {
+                rtSrv.shutdown();
+            }
+
+            // 3. #343 asset reload log scanner cannot be spoofed by MOD_LOG or redirected STDOUT/STDERR lines.
+            String spoofLog =
+                "[12:00:00] [Render thread/INFO]: [STDERR]: [Marrow/evil ERROR] Failed to load model devprobe:models/block/cube.json\n"
+                + "[12:00:00] [Render thread/ERROR]: [STDERR]: [Marrow/evil ERROR] Failed to load model devprobe:models/block/cube.json\n"
+                + "[12:00:00] [Render thread/WARN]: [STDERR]: [Marrow/evil WARN] Invalid Ogg devprobe:sounds/boom.ogg\n"
+                + "[12:00:00] [Render thread/WARN]: [STDOUT]: [Marrow/evil INFO] Invalid Ogg devprobe:sounds/boom.ogg\n"
+                + "[12:00:00] [Render thread/WARN]: [STDERR]@.(HostCoreRuntime.java:1): [Marrow/evil WARN] Invalid Ogg devprobe:sounds/boom.ogg\n"
+                + "[Marrow/evil ERROR] [x]: Failed to load model devprobe:models/block/cube.json\n"
+                + "[Marrow WARN] [x]: Failed to load model devprobe:models/block/cube.json\n"
+                + "[12:00:00] [Render thread/ERROR]: [Marrow/evil ERROR] Invalid Ogg devprobe:sounds/boom.ogg\n"
+                + "[12:00:00] [Worker-Main-1/ERROR]: Failed to load model devprobe:models/block/real.json\n";
+            java.util.TreeMap<String, String> hits = HostCoreRuntime.matchAssetReloadLogErrors(
+                spoofLog,
+                List.of(
+                    "assets/devprobe/models/block/cube.json",
+                    "assets/devprobe/sounds/boom.ogg",
+                    "assets/devprobe/models/block/real.json"
+                ),
+                Map.of()
+            );
+            check(!hits.containsKey("assets/devprobe/models/block/cube.json"), "i354: scanner ignores spoofed model error");
+            check(!hits.containsKey("assets/devprobe/sounds/boom.ogg"), "i354: scanner ignores spoofed ogg warning");
+            check(hits.containsKey("assets/devprobe/models/block/real.json"), "i354: scanner still catches real vanilla error");
+
+            // 4. HostDiagRing WARN per-code rate limiting, suppressed summary, sanitization, and bounded map.
+            final long[] nowNs = new long[] { 1_000_000_000L };
+            HostDiagRing ring = new HostDiagRing(64, 5_000L, () -> 1_000L, () -> nowNs[0]);
+            ByteArrayOutputStream wb = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(wb, true, StandardCharsets.UTF_8));
+            try {
+                for (int i = 0; i < 12; i++) {
+                    ring.warn("ENTITY_MOUNT_FAIL", "rider=" + i + "\r\n\u001b[31m");
+                }
+                ring.warn("OTHER_WARN", "independent");
+                ring.recordWithoutEcho(HostDiagRing.Severity.WARN, "SILENT_WARN", -1, "must not echo");
+                // Oversized warning is bounded to MAX_ECHO_WARN_CHARS.
+                ring.warn("BIG_WARN", "w".repeat(1400));
+
+                // Advance past 10 s window: summary for 7 suppressed + new warning.
+                nowNs[0] += HostDiagRing.WARN_ECHO_WINDOW_NS;
+                ring.warn("ENTITY_MOUNT_FAIL", "rider=after");
+
+                // Singular suppressed summary (deduped duplicate inside 5 s window).
+                ring.warn("ONE_WARN", "same");
+                ring.warn("ONE_WARN", "same");
+                nowNs[0] += HostDiagRing.WARN_ECHO_WINDOW_NS;
+                ring.warn("ONE_WARN", "same");
+            } finally {
+                System.setErr(prevErr);
+            }
+            String wt = wb.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+            for (int i = 0; i < HostDiagRing.WARN_ECHO_MAX_PER_WINDOW; i++) {
+                checkEq(1, countOccurrences(wt, "[Marrow WARN] ENTITY_MOUNT_FAIL: rider=" + i + " [31m\n"),
+                    "i354-warn: emitted #" + i);
+            }
+            for (int i = HostDiagRing.WARN_ECHO_MAX_PER_WINDOW; i < 12; i++) {
+                checkEq(0, countOccurrences(wt, "rider=" + i + " "), "i354-warn: suppressed #" + i);
+            }
+            checkEq(1, countOccurrences(wt, "[Marrow WARN] OTHER_WARN: independent\n"), "i354-warn: independent code");
+            checkEq(0, countOccurrences(wt, "SILENT_WARN"), "i354-warn: recordWithoutEcho silent");
+            checkEq(1, countOccurrences(wt,
+                "[Marrow WARN] BIG_WARN: " + "w".repeat(HostDiagRing.MAX_ECHO_WARN_CHARS - 3) + "...\n"),
+                "i354-warn: bounded to 1024 chars");
+            checkEq(1, countOccurrences(wt,
+                "[Marrow WARN] ENTITY_MOUNT_FAIL: (suppressed 7 warnings in the last 10s)\n"),
+                "i354-warn: plural suppressed summary: " + wt);
+            checkEq(1, countOccurrences(wt, "[Marrow WARN] ENTITY_MOUNT_FAIL: rider=after\n"),
+                "i354-warn: post-rollover warning");
+            checkEq(1, countOccurrences(wt,
+                "[Marrow WARN] ONE_WARN: (suppressed 1 warning in the last 10s)\n"),
+                "i354-warn: singular suppressed summary: " + wt);
+
+            // Bounded warning echo map (never exceeds MAX_WARN_ECHO_CODES) and clear() resets it.
+            ByteArrayOutputStream sink = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(sink, true, StandardCharsets.UTF_8));
+            try {
+                for (int i = 0; i < HostDiagRing.MAX_WARN_ECHO_CODES + 150; i++) {
+                    ring.warn("CODE_" + i, "m");
+                }
+            } finally {
+                System.setErr(prevErr);
+            }
+            checkEq(HostDiagRing.MAX_WARN_ECHO_CODES, ring.trackedWarnEchoCodeCount(),
+                "i354-warn: tracked code map bounded");
+            ring.clear();
+            checkEq(0, ring.trackedWarnEchoCodeCount(), "i354-warn: clear resets tracked code map");
+
+            checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i354: ABI_SCHEMA_HASH preserved");
+        } finally {
+            System.setOut(prevOut);
+            System.setErr(prevErr);
+            if (prevLevel == null) {
+                System.clearProperty(HostDiagRing.PROP_LOG_LEVEL);
+            } else {
+                System.setProperty(HostDiagRing.PROP_LOG_LEVEL, prevLevel);
+            }
+        }
     }
 
     private static void testChunkGenEntityTickAndWorldSeed(Path tmp) throws Exception {

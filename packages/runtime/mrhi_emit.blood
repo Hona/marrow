@@ -171,6 +171,7 @@ priv fn mrhi_record_drop(mut b: HostBridge, what: str, bytes: u64) {
             level: 2u8,
             mod_id: "runtime",
             msg: "MRHI_SUBMIT_DROPPED: ${what} (${bytes} B, slab=${b.mrhi_arena_slot}, cursor=${b.mrhi_arena_cursor})",
+            diag_emitted: false,
         })
     }
 }
@@ -2315,6 +2316,7 @@ pub fn rt_flush_mrhi_ui(bh: u64, uh: u64, fbw: i32, fbh: i32) -> bool needs { sy
                     level: 2u8,
                     mod_id: "runtime",
                     msg: "MRHI_SPRITE_LAYER_OVERFLOW: sprite layer ${lay} exceeds 4096x4096 2x2 mega-atlas (max 3)",
+                    diag_emitted: false,
                 })
             }
             si += 1u64

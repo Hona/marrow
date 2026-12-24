@@ -1006,6 +1006,7 @@ priv fn rtw_warn_entity_mirror_unwired(mut b: HostBridge) needs { sys.SysC } {
         level: DIAG_SEV_WARN,
         mod_id: b.active_mod_id.clone(),
         msg: msg,
+        diag_emitted: true,
     })
 }
 
@@ -2225,6 +2226,7 @@ priv fn rtw_storage_transfer(
                     level: DIAG_SEV_WARN,
                     mod_id: b.active_mod_id.clone(),
                     msg: msg,
+                    diag_emitted: true,
                 })
             }
             if id_len <= 216u64 {

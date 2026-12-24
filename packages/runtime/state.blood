@@ -397,6 +397,33 @@ pub struct ModMeta {
     pub last_us: u32
 }
 
+/// Native diagnostic code carrying a forwarded `marrow.Core.log` line (`<mod_id>\t<msg>`).
+pub const DIAG_MOD_LOG: str = "MOD_LOG"
+/// Duration of each per-mod `MOD_LOG` rate-limit window in nanoseconds (1 second).
+pub const MOD_LOG_RATE_WINDOW_NS: u64 = 1_000_000_000u64
+/// Maximum `MOD_LOG` lines forwarded per mod within one `MOD_LOG_RATE_WINDOW_NS` window.
+pub const MOD_LOG_MAX_PER_WINDOW: u32 = 20u32
+/// Maximum distinct mod IDs tracked simultaneously by the `MOD_LOG` rate limiter.
+pub const MOD_LOG_MAX_TRACKED_MODS: u64 = 256u64
+/// Maximum sanitized `mod_id` byte length inside a `MOD_LOG` record.
+pub const MOD_LOG_MAX_ID_BYTES: u64 = 64u64
+/// Maximum sanitized message UTF-8 byte length inside a `MOD_LOG` record.
+pub const MOD_LOG_MAX_MSG_BYTES: u64 = 1024u64
+/// Free-space headroom reserved in `HF_DIAG_RING_ADDR` for non-`MOD_LOG` diagnostics (capped at `cap / 2`).
+pub const MOD_LOG_RING_RESERVE_BYTES: u64 = 4096u64
+
+/// Per-mod rate-limit window for forwarding `marrow.Core.log` lines to `HF_DIAG_RING_ADDR`.
+pub struct ModLogRateEntry {
+    /// Sanitized mod identifier owning this window.
+    pub mod_id: str
+    /// Monotonic start timestamp of the active window in nanoseconds.
+    pub window_start_ns: u64
+    /// Number of log lines forwarded during the active window.
+    pub sent: u32
+    /// Number of log lines suppressed during the active window (rate limit or ring headroom).
+    pub suppressed: u64
+}
+
 /// Queued log entry emitted by a mod via `marrow.Core.log`.
 pub struct PendingLog {
     /// Numeric log severity (`0=Info`, `1=Warn`, `2=Error`).
@@ -405,6 +432,8 @@ pub struct PendingLog {
     pub mod_id: str
     /// Log message text.
     pub msg: str
+    /// `true` when the caller already pushed an equivalent structured record to `HF_DIAG_RING_ADDR`.
+    pub diag_emitted: bool
 }
 
 /// Coalesced chunk force-load request staged by `marrow.WorldWrite.chunk_force` for the host adapter to drain.
@@ -1196,6 +1225,10 @@ pub struct RuntimeCore {
     pub shader_zip_last_err_pack: str
     /// Error text of the last emitted Blood-side `SHADER_ZIP_ERROR` diagnostic.
     pub shader_zip_last_err_msg: str
+    /// Bounded per-mod rate-limit windows for forwarding `MOD_LOG` records to `HF_DIAG_RING_ADDR`.
+    pub mod_log_rates: Vec<ModLogRateEntry>
+    /// `true` when at least one `mod_log_rates` entry has a non-zero `suppressed` count awaiting rollover.
+    pub mod_log_has_suppressed: bool
 }
 
 /// Constructs an empty `wire.HostFrame`.
@@ -2314,6 +2347,8 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         shader_zip_err_emitted: false,
         shader_zip_last_err_pack: "",
         shader_zip_last_err_msg: "",
+        mod_log_rates: Vec.new<ModLogRateEntry>(),
+        mod_log_has_suppressed: false,
     }
     core.shader_host.active_pack = 0u32
     core.shader_host.committed_pack = 0u32
@@ -3019,6 +3054,47 @@ pub fn dual_ring_diag_push(
     wire.put_u16_le(mut hdr, 4u64, c_len.to_u16())
     wire.put_u16_le(mut hdr, 6u64, m_len.to_u16())
     dual_ring_push_parts(diag_ring_addr, hdr, code_raw[0u64..c_len], msg_raw[0u64..m_len])
+}
+
+/// Pushes one structured native diagnostic record into `diag_ring_addr` only when at least
+/// `min(cap / 2, reserve_bytes)` bytes remain free afterwards, without incrementing `DROPPED@0x88`
+/// when skipped for headroom.
+pub fn dual_ring_diag_push_with_reserve(
+    diag_ring_addr: u64,
+    severity: u8,
+    mod_slot: i16,
+    code: str,
+    message: str,
+    reserve_bytes: u64,
+) -> bool needs { sys.SysC } {
+    if !dual_ring_hdr_valid_addr(diag_ring_addr) {
+        return false
+    }
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(diag_ring_addr + wire.RING_OFF_CAP)
+    if !dual_ring_is_valid_cap(cap) || diag_ring_addr > std.u64.MAX - (wire.RING_HEADER_BYTES + cap) {
+        return false
+    }
+    let code_raw: [u8] = code
+    let msg_raw: [u8] = message
+    let c_len: u64 = prim.utf8_clamp_boundary(code_raw, DUAL_DIAG_MAX_FIELD_BYTES)
+    let m_len: u64 = prim.utf8_clamp_boundary(msg_raw, DUAL_DIAG_MAX_FIELD_BYTES)
+    let half: u64 = cap / 2u64
+    let eff_reserve: u64 = if half < reserve_bytes { half } else { reserve_bytes }
+    let rec_total: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(DUAL_RING_PREFIX_BYTES + 8u64, c_len),
+        m_len,
+    )
+    let need: u64 = std.u64.saturating_add(rec_total, eff_reserve)
+    if need > cap {
+        return false
+    }
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(diag_ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(diag_ring_addr + wire.RING_OFF_TAIL)
+    let used: u64 = u64_wrap_sub(head, tail)
+    if used > cap || (cap - used) < need {
+        return false
+    }
+    dual_ring_diag_push(diag_ring_addr, severity, mod_slot, code, message)
 }
 
 /// Extracts dual-domain (`0x3D0..0x3F0`) and legacy (`0x068..0x070`) ring addresses from `frame_bytes`.

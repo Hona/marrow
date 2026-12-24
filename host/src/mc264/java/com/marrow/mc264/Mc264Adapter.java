@@ -8294,7 +8294,6 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 + ", deferredColumns=" + chunkIngestQueue.deferredColumnCount()
                 + "); farthest columns are held and re-sent when room opens or a player returns";
             runtime.diagnostics().warn("CHUNK_MIRROR_FULL", msg);
-            System.err.println("[Marrow] WARN: CHUNK_MIRROR_FULL: " + msg);
         }
     }
 

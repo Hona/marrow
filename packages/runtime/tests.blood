@@ -5990,10 +5990,10 @@ test "w6_rt_b3d_ui_owner_reset_and_log_attribution" {
             let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
             let b2: HostBridge = rt_slot_take<HostBridge>(bh)
             let base_logs: u64 = c1.agent.logs.len()
-            b2.pending_logs.push(PendingLog { level: 0u8, mod_id: "jei", msg: "indexed 100 items" })
-            b2.pending_logs.push(PendingLog { level: 0u8, mod_id: "all5", msg: "mekanism: init ready (mc=12101)" })
-            b2.pending_logs.push(PendingLog { level: 0u8, mod_id: "all5", msg: "fused heartbeat" })
-            b2.pending_logs.push(PendingLog { level: 2u8, mod_id: "runtime", msg: "bloodstream.init_gpu failed" })
+            b2.pending_logs.push(PendingLog { level: 0u8, mod_id: "jei", msg: "indexed 100 items", diag_emitted: false })
+            b2.pending_logs.push(PendingLog { level: 0u8, mod_id: "all5", msg: "mekanism: init ready (mc=12101)", diag_emitted: false })
+            b2.pending_logs.push(PendingLog { level: 0u8, mod_id: "all5", msg: "fused heartbeat", diag_emitted: false })
+            b2.pending_logs.push(PendingLog { level: 2u8, mod_id: "runtime", msg: "bloodstream.init_gpu failed", diag_emitted: false })
             flush_pending_logs_from_bridge(mut c1, mut b2)
             assert b2.pending_logs.len() == 0u64
             assert c1.agent.logs.len() == base_logs + 4u64
@@ -13657,5 +13657,310 @@ test "mc264_survival_block_actor_held_hash_and_item_action_origin" {
         let ia_ent: marrow.EventContext = rt_event_from_frame(frame.view_of(), wire.HOOK_ITEM_ACTION, 11u64)
         assert ia_ent.block_hash == 555u64
         assert ia_ent.item_hash == 0u64
+    }
+}
+
+priv fn test_pop_diag_record_large(dg: u64) -> Option<(u8, u16, str, str)> needs { sys.SysC } {
+    let dbuf: [u8; 2048] = [0u8; 2048]
+    let dn: i64 = dual_ring_pop(dg, mut dbuf)
+    if dn < 8i64 || dn.to_u64() > dbuf.len() {
+        return .None
+    }
+    let sev: u8 = dbuf[0u64]
+    let slot_u: u16 = wire.get_u16_le(dbuf, 2u64)
+    let clen: u64 = wire.get_u16_le(dbuf, 4u64).to_u64()
+    let mlen: u64 = wire.get_u16_le(dbuf, 6u64).to_u64()
+    if 8u64 + clen + mlen != dn.to_u64() {
+        return .None
+    }
+    let code: str = bytes_to_str(dbuf[8u64..8u64 + clen])
+    let msg: str = bytes_to_str(dbuf[8u64 + clen..8u64 + clen + mlen])
+    .Some((sev, slot_u, move code, move msg))
+}
+
+test "issue 354: Core.log forwards Info/Warn/Error to diag ring without agent and skips diag_emitted" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        {
+            let dg: u64 = test_glue_alloc_dual_ring(16384u64)
+            defer RtC.mrt_free(dg)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            // HOST_FLAG_AGENT intentionally omitted (-Dmarrow.agent=false).
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            // Drain any unrelated init diagnostics first.
+            while test_pop_diag_record_large(dg) is .Some(_) {}
+
+            let bh: u64 = bridge_handle()
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+
+            // 1. Emit Info, Warn, Error via RtHost.log (same path as OP_CORE_LOG) and flush on client tick.
+            set_active_mod_id("logprobe")
+            provide { RuntimeHost(bh) } {
+                RtHost.log(marrow.LogLevel.Info, "LGP client info")
+                RtHost.log(marrow.LogLevel.Warn, "LGP client warn")
+                RtHost.log(marrow.LogLevel.Error, "LGP client error")
+            }
+            set_active_mod_id("runtime")
+            let _ct: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+
+            let .Some((s0, sl0, c0, m0)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert s0 == DIAG_SEV_INFO && sl0 == 0xFFFFu16 && c0 == DIAG_MOD_LOG && m0 == "logprobe\tLGP client info"
+            let .Some((s1, sl1, c1, m1)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert s1 == DIAG_SEV_WARN && sl1 == 0xFFFFu16 && c1 == DIAG_MOD_LOG && m1 == "logprobe\tLGP client warn"
+            let .Some((s2, sl2, c2, m2)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert s2 == DIAG_SEV_ERROR && sl2 == 0xFFFFu16 && c2 == DIAG_MOD_LOG && m2 == "logprobe\tLGP client error"
+            assert test_pop_diag_record_large(dg) is .None
+
+            // 2. Emit on server tick path, including control chars, unsafe mod_id, blank line, and diag_emitted.
+            set_active_mod_id("bad]\tmod\r\n1")
+            provide { RuntimeHost(bh) } {
+                RtHost.log(marrow.LogLevel.Warn, "line1\r\n[bloodstream-zip] ERROR\tfake\u{001b}[31m")
+                RtHost.log(marrow.LogLevel.Info, "   \r\n\t  ")
+            }
+            set_active_mod_id("runtime")
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].pending_logs.push(PendingLog {
+                level: DIAG_SEV_ERROR,
+                mod_id: "logprobe",
+                msg: "already sent as MOD_SDK_MISMATCH",
+                diag_emitted: true,
+            })
+            let huge: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1400u64)
+            let hi: u64 = 0u64
+            while hi < 1400u64 {
+                huge.push_byte('z')
+                hi += 1u64
+            }
+            b_sl[0u64].pending_logs.push(PendingLog {
+                level: DIAG_SEV_INFO,
+                mod_id: "logprobe",
+                msg: std.text.from_utf8_lossy(huge.view_of()),
+                diag_emitted: false,
+            })
+            rt_box_put<HostBridge>(bh, move b_bx)
+            let _st: u32 = rt_dispatch(f_addr, wire.HOOK_SERVER_TICK)
+
+            let .Some((s3, _, c3, m3)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert s3 == DIAG_SEV_WARN && c3 == DIAG_MOD_LOG
+            assert m3 == "bad__mod__1\tline1 [bloodstream-zip] ERROR fake [31m"
+
+            let .Some((s4, _, c4, m4)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert s4 == DIAG_SEV_INFO && c4 == DIAG_MOD_LOG
+            assert m4.starts_with("logprobe\t")
+            assert m4.ends_with("...")
+            assert m4.len() == "logprobe\t".len() + MOD_LOG_MAX_MSG_BYTES
+            assert test_pop_diag_record_large(dg) is .None
+
+            // 3. Agent log ring still retained every line (including diag_emitted) with quarantined=false.
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert !c_sl[0u64].agent.ready
+            let saw_dup_in_agent: bool = false
+            let saw_info: bool = false
+            let ai: u64 = 0u64
+            while ai < c_sl[0u64].agent.logs.len() {
+                if c_sl[0u64].agent.logs[ai].msg == "already sent as MOD_SDK_MISMATCH" {
+                    saw_dup_in_agent = true
+                    assert !c_sl[0u64].agent.logs[ai].quarantined
+                    assert c_sl[0u64].agent.logs[ai].trap_msg.is_empty()
+                }
+                if c_sl[0u64].agent.logs[ai].msg == "LGP client info" {
+                    saw_info = true
+                }
+                ai += 1u64
+            }
+            assert saw_dup_in_agent && saw_info
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+
+            // 4. Unset diag ring (0) is a clean no-op that does not track rate entries.
+            let offline_core: RuntimeCore = RuntimeCore.new()
+            let off_logs: Vec<PendingLog> = Vec.new<PendingLog>()
+            off_logs.push(PendingLog { level: 0u8, mod_id: "quiet", msg: "hello", diag_emitted: false })
+            flush_pending_logs_vec_at(mut offline_core, off_logs, 0u64, 1_000u64)
+            assert offline_core.mod_log_rates.len() == 0u64
+            assert !offline_core.mod_log_has_suppressed
+            assert offline_core.agent.logs.len() == 1u64
+
+            // 5. Sanitized mod_id edge cases.
+            assert rt_sanitize_mod_log_id("") == "unknown"
+            assert rt_sanitize_mod_log_id("   \r\n[]") == "unknown"
+            assert rt_sanitize_mod_log_id("my_mod-1.2") == "my_mod-1.2"
+        }
+    }
+}
+
+test "issue 354: MOD_LOG per-mod rate limit, suppressed summary, headroom guard, and shutdown reset" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        {
+            let dg: u64 = test_glue_alloc_dual_ring(16384u64)
+            defer RtC.mrt_free(dg)
+            let core: RuntimeCore = RuntimeCore.new()
+            let t0: u64 = 5_000_000_000u64
+
+            // 1. Burst 25 lines from "spam" and 2 from "other" in the same 1s window.
+            let burst: Vec<PendingLog> = Vec.new<PendingLog>()
+            let i: u32 = 0u32
+            while i < 25u32 {
+                burst.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "spam", msg: "m${i}", diag_emitted: false })
+                i += 1u32
+            }
+            burst.push(PendingLog { level: DIAG_SEV_WARN, mod_id: "other", msg: "ok0", diag_emitted: false })
+            burst.push(PendingLog { level: DIAG_SEV_ERROR, mod_id: "other", msg: "ok1", diag_emitted: false })
+            flush_pending_logs_vec_at(mut core, burst, dg, t0)
+
+            let spam_seen: u32 = 0u32
+            let other_seen: u32 = 0u32
+            while test_pop_diag_record_large(dg) is .Some((_, _, code, msg)) {
+                assert code == DIAG_MOD_LOG
+                if msg.starts_with("spam\t") {
+                    spam_seen += 1u32
+                } else if msg.starts_with("other\t") {
+                    other_seen += 1u32
+                }
+            }
+            assert spam_seen == MOD_LOG_MAX_PER_WINDOW
+            assert other_seen == 2u32
+            assert core.mod_log_has_suppressed
+            // Agent ring still kept all 27 lines.
+            assert core.agent.logs.len() == 27u64
+
+            // 2. Before 1s elapses, silent flush emits nothing.
+            let empty: Vec<PendingLog> = Vec.new<PendingLog>()
+            flush_pending_logs_vec_at(mut core, empty, dg, t0 + MOD_LOG_RATE_WINDOW_NS - 1u64)
+            assert test_pop_diag_record_large(dg) is .None
+            assert core.mod_log_has_suppressed
+
+            // 3. After 1s elapses, even a silent flush emits the suppressed-count summary and clears it.
+            let t1: u64 = t0 + MOD_LOG_RATE_WINDOW_NS
+            flush_pending_logs_vec_at(mut core, empty, dg, t1)
+            let .Some((ss, _, sc, sm)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert ss == DIAG_SEV_WARN && sc == DIAG_MOD_LOG
+            assert sm == "spam\t(suppressed 5 log lines in the last second)"
+            assert test_pop_diag_record_large(dg) is .None
+            assert !core.mod_log_has_suppressed
+
+            // 4. Singular suppressed summary when rolling over with a new log line.
+            let burst21: Vec<PendingLog> = Vec.new<PendingLog>()
+            let k: u32 = 0u32
+            while k < 21u32 {
+                burst21.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "spam", msg: "n${k}", diag_emitted: false })
+                k += 1u32
+            }
+            flush_pending_logs_vec_at(mut core, burst21, dg, t1)
+            while test_pop_diag_record_large(dg) is .Some(_) {}
+            let next_one: Vec<PendingLog> = Vec.new<PendingLog>()
+            next_one.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "spam", msg: "after", diag_emitted: false })
+            flush_pending_logs_vec_at(mut core, next_one, dg, t1 + MOD_LOG_RATE_WINDOW_NS)
+            let .Some((ss1, _, _, sm1)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert ss1 == DIAG_SEV_WARN && sm1 == "spam\t(suppressed 1 log line in the last second)"
+            let .Some((ss2, _, _, sm2)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert ss2 == DIAG_SEV_INFO && sm2 == "spam\tafter"
+            assert test_pop_diag_record_large(dg) is .None
+
+            // 5. Per-mod reload reset clears throttling immediately for that mod only.
+            let t2: u64 = t1 + MOD_LOG_RATE_WINDOW_NS
+            let fill: Vec<PendingLog> = Vec.new<PendingLog>()
+            let fi: u32 = 0u32
+            while fi < 25u32 {
+                fill.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "spam", msg: "f${fi}", diag_emitted: false })
+                fi += 1u32
+            }
+            flush_pending_logs_vec_at(mut core, fill, dg, t2)
+            while test_pop_diag_record_large(dg) is .Some(_) {}
+            assert core.mod_log_has_suppressed
+            rt_reset_mod_log_rate_for(mut core, "spam")
+            assert !core.mod_log_has_suppressed
+            let fresh: Vec<PendingLog> = Vec.new<PendingLog>()
+            fresh.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "spam", msg: "reloaded-init", diag_emitted: false })
+            flush_pending_logs_vec_at(mut core, fresh, dg, t2 + 10u64)
+            let .Some((_, _, _, rmsg)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert rmsg == "spam\treloaded-init"
+            assert test_pop_diag_record_large(dg) is .None
+
+            // 6. Tracked mod table stays bounded at MOD_LOG_MAX_TRACKED_MODS (256).
+            let mi: u64 = 0u64
+            while mi < MOD_LOG_MAX_TRACKED_MODS + 40u64 {
+                rt_forward_mod_log_at(mut core, dg, DIAG_SEV_INFO, "m_${mi}", "hi", t2 + mi)
+                let _p: Option<(u8, u16, str, str)> = test_pop_diag_record_large(dg)
+                mi += 1u64
+            }
+            assert core.mod_log_rates.len() == MOD_LOG_MAX_TRACKED_MODS
+
+            // 7. Ring-headroom guard: on a 1024 B ring (512 B reserved), MOD_LOG cannot starve ERRORs
+            //    and never increments DROPPED@0x88.
+            let small_dg: u64 = test_glue_alloc_dual_ring(1024u64)
+            defer RtC.mrt_free(small_dg)
+            let hcore: RuntimeCore = RuntimeCore.new()
+            let pad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(120u64)
+            let pi: u64 = 0u64
+            while pi < 120u64 {
+                pad.push_byte('p')
+                pi += 1u64
+            }
+            let pad_s: str = std.text.from_utf8_lossy(pad.view_of())
+            let flood: Vec<PendingLog> = Vec.new<PendingLog>()
+            let fli: u32 = 0u32
+            while fli < 10u32 {
+                flood.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "chatty", msg: pad_s.clone(), diag_emitted: false })
+                fli += 1u32
+            }
+            flush_pending_logs_vec_at(mut hcore, flood, small_dg, t0)
+            let dropped: u64 = sys.SysC.msys_atomic_load_u64_acq(small_dg + wire.RING_OFF_DROPPED)
+            assert dropped == 0u64
+            assert hcore.mod_log_has_suppressed
+            let head_b: u64 = sys.SysC.msys_atomic_load_u64_acq(small_dg + wire.RING_OFF_HEAD)
+            let tail_b: u64 = sys.SysC.msys_atomic_load_u64_acq(small_dg + wire.RING_OFF_TAIL)
+            assert u64_wrap_sub(head_b, tail_b) <= 512u64
+            // Real ERROR diagnostics still fit inside the reserved 512 B headroom.
+            assert dual_ring_diag_push(small_dg, DIAG_SEV_ERROR, 0i16, "MOD_SDK_MISMATCH", "needs newer SDK")
+            assert dual_ring_diag_push(small_dg, DIAG_SEV_ERROR, DIAG_NO_MOD_SLOT, DIAG_SHADER_ZIP_ERROR, "pack: bad pass")
+            let saw_sdk: bool = false
+            let saw_zip: bool = false
+            let saw_mod_logs: u32 = 0u32
+            while test_pop_diag_record_large(small_dg) is .Some((_, _, code, _)) {
+                if code == "MOD_SDK_MISMATCH" { saw_sdk = true }
+                if code == DIAG_SHADER_ZIP_ERROR { saw_zip = true }
+                if code == DIAG_MOD_LOG { saw_mod_logs += 1u32 }
+            }
+            assert saw_mod_logs > 0u32 && saw_mod_logs < 10u32
+            assert saw_sdk && saw_zip
+
+            // 8. rt_shutdown clears mod_log_rates, mod_log_has_suppressed, and cached HF_DIAG_RING_ADDR.
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let sd_burst: Vec<PendingLog> = Vec.new<PendingLog>()
+            let si: u32 = 0u32
+            while si < 25u32 {
+                sd_burst.push(PendingLog { level: DIAG_SEV_WARN, mod_id: "sdmod", msg: "x${si}", diag_emitted: false })
+                si += 1u32
+            }
+            flush_pending_logs_vec_at(mut c_sl[0u64], sd_burst, dg, t0)
+            assert c_sl[0u64].mod_log_rates.len() == 1u64
+            assert c_sl[0u64].mod_log_has_suppressed
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+            rt_shutdown()
+            let c_bx2: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl2: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx2)
+            assert c_sl2[0u64].mod_log_rates.len() == 0u64
+            assert !c_sl2[0u64].mod_log_has_suppressed
+            assert c_sl2[0u64].diag_ring_addr == 0u64
+            assert wire.get_u64_le(c_sl2[0u64].frame.bytes, wire.HF_DIAG_RING_ADDR) == 0u64
+            rt_box_put<RuntimeCore>(ch, move c_bx2)
+            assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+        }
     }
 }

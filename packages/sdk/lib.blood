@@ -86,7 +86,7 @@ pub enum Side {
     Both
 }
 
-/// Severity level for messages sent to `Host.log`.
+/// Severity level for messages sent to `Core.log`.
 @derive(Copy, Eq)
 pub enum LogLevel {
     /// Routine status or lifecycle message.

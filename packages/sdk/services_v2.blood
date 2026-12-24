@@ -447,7 +447,13 @@ pub shareable service Core {
     fn mc_code() -> u32
     /// Returns the bitmask of `abi_vtable.SVC_BIT_*` services supported by the active host.
     fn host_caps_mask() -> u64
-    /// Appends a log line with severity `level` to the host log ring.
+    /// Appends a log line with severity `level` to the host log ring (`GET /logs`
+    /// when the agent is enabled) and forwards it to the game log and output even
+    /// when `-Dmarrow.agent=false`. Forwarded lines are sanitized to one line (up
+    /// to 1024 bytes/chars), prefixed with `[Marrow/<mod_id> INFO|WARN|ERROR]`,
+    /// filtered by `-Dmarrow.log.level=info|warn|error|off` (default `info`), and
+    /// rate-limited to 20 lines per second per mod with a suppressed-count warning
+    /// when the window rolls over.
     fn log(level: LogLevel, msg: str)
     /// Returns metadata for loaded mod `slot`, or a zeroed disabled `ModInfo` if out of range.
     fn mod_meta(slot: u32) -> ModInfo

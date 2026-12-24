@@ -507,6 +507,7 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
                 level: 2u8,
                 mod_id: b_sl17[0u64].active_mod_id.clone(),
                 msg: "Host.cmd rejected: command must be 1..4096 UTF-8 bytes with no control characters",
+                diag_emitted: false,
             })
             return
         }
@@ -631,6 +632,7 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
             level: lv,
             mod_id: b_sl26[0u64].active_mod_id.clone(),
             msg: msg.clone(),
+            diag_emitted: false,
         })
     }
     fn mod_count() -> u32 {
@@ -960,6 +962,7 @@ priv fn rt_warn_mesh_not_found(mut b: HostBridge, asset_hash: u64, reason: str) 
         level: DIAG_SEV_WARN,
         mod_id: b.active_mod_id.clone(),
         msg: msg,
+        diag_emitted: true,
     })
 }
 

@@ -2265,6 +2265,7 @@ public final class HostCoreRuntime {
         "marrow.gamedir",
         "marrow.handshakeTimeoutTicks",
         "marrow.home",
+        "marrow.log.level",
         "marrow.mc",
         "marrow.mcpt",
         "marrow.metal",
@@ -2317,7 +2318,7 @@ public final class HostCoreRuntime {
         for (int i = 0; i < ignored.size(); i++) {
             String propName = ignored.get(i);
             String msg = "Ignoring unrecognized or blocked system property '" + propName + "'";
-            diagRing.warn("IGNORED_PROPERTY", msg);
+            diagRing.recordWithoutEcho(HostDiagRing.Severity.WARN, "IGNORED_PROPERTY", HostDiagRing.NO_MOD_SLOT, msg);
             System.err.println("[Marrow] WARN: IGNORED_PROPERTY: " + msg);
         }
         int validatedAgentPort = -1;
@@ -2434,6 +2435,7 @@ public final class HostCoreRuntime {
             || "cache".equals(ns)
             || "host".equals(ns)
             || "bridge".equals(ns)
+            || "log".equals(ns)
             || "java".equals(ns);
     }
 
@@ -3914,6 +3916,10 @@ public final class HostCoreRuntime {
             }
             drainNativeDiag();
             publishDiagnostics();
+        } else {
+            // Drain integrated-server MOD_LOG and diagnostic records promptly; the client
+            // thread's onClientTick() publishes any newly recorded host_diag entries.
+            drainNativeDiag();
         }
         return out;
     }
@@ -4627,6 +4633,7 @@ public final class HostCoreRuntime {
                 throw (VirtualMachineError) t;
             }
         }
+        drainNativeDiag();
     }
 
     /** Dispatches one hook bit directly if the runtime is initialized. */
@@ -6089,74 +6096,63 @@ public final class HostCoreRuntime {
     static final String DIAG_SHADER_ZIP_ERROR = "SHADER_ZIP_ERROR";
     private static final int MAX_SHADER_ZIP_ERROR_CHARS = 640;
 
-    private static boolean isShaderZipControlCodePoint(int cp) {
-        return cp < 0x20
-            || cp == 0x7F
-            || (cp >= 0x80 && cp <= 0x9F)
-            || cp == 0x2028
-            || cp == 0x2029
-            || (cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE);
-    }
+    /** Native diagnostic code carrying a forwarded {@code Core.log} line ({@code <mod_id>\t<msg>}). */
+    static final String DIAG_MOD_LOG = "MOD_LOG";
+    static final int MAX_MOD_LOG_ID_CHARS = 64;
+    static final int MAX_MOD_LOG_CHARS = 1024;
 
     /** Sanitizes a native {@code SHADER_ZIP_ERROR} message into one bounded, control-free line. */
     static String sanitizeShaderZipError(String raw) {
+        return HostDiagRing.sanitizeLogLine(raw, MAX_SHADER_ZIP_ERROR_CHARS, "unknown error");
+    }
+
+    /** Sanitizes a mod identifier for the {@code [Marrow/<mod_id> LEVEL]} log prefix. */
+    static String sanitizeModLogId(String raw) {
         if (raw == null || raw.isEmpty()) {
-            return "unknown error";
+            return "unknown";
         }
         int len = raw.length();
-        StringBuilder sb = new StringBuilder(Math.min(len, MAX_SHADER_ZIP_ERROR_CHARS));
-        boolean pendingSpace = false;
-        boolean lastSpace = true;
-        boolean truncated = false;
-        for (int i = 0; i < len; ) {
+        StringBuilder sb = new StringBuilder(Math.min(len, MAX_MOD_LOG_ID_CHARS));
+        boolean hasAlnum = false;
+        for (int i = 0; i < len && sb.length() < MAX_MOD_LOG_ID_CHARS; ) {
             int cp = raw.codePointAt(i);
-            int charCount = Character.charCount(cp);
-            i += charCount;
-            if (isShaderZipControlCodePoint(cp)) {
-                if (sb.length() > 0) {
-                    pendingSpace = true;
+            i += Character.charCount(cp);
+            boolean isAlnum = (cp >= 'a' && cp <= 'z')
+                || (cp >= 'A' && cp <= 'Z')
+                || (cp >= '0' && cp <= '9');
+            if (isAlnum || cp == '_' || cp == '-' || cp == '.') {
+                sb.append((char) cp);
+                if (isAlnum) {
+                    hasAlnum = true;
                 }
-                continue;
+            } else {
+                sb.append('_');
             }
-            if (cp == ' ') {
-                if (sb.length() == 0 || pendingSpace) {
-                    continue;
-                }
-                if (sb.length() + 1 > MAX_SHADER_ZIP_ERROR_CHARS) {
-                    pendingSpace = true;
-                    continue;
-                }
-                sb.append(' ');
-                lastSpace = true;
-                continue;
-            }
-            boolean needSpace = pendingSpace && !lastSpace;
-            int needed = (needSpace ? 1 : 0) + charCount;
-            if (sb.length() + needed > MAX_SHADER_ZIP_ERROR_CHARS) {
-                truncated = true;
-                break;
-            }
-            if (needSpace) {
-                sb.append(' ');
-            }
-            pendingSpace = false;
-            sb.appendCodePoint(cp);
-            lastSpace = false;
         }
-        if (truncated) {
-            int cut = Math.min(sb.length(), MAX_SHADER_ZIP_ERROR_CHARS - 3);
-            if (cut > 0 && Character.isHighSurrogate(sb.charAt(cut - 1))) {
-                cut--;
-            }
-            sb.setLength(cut);
-            sb.append("...");
-            return sb.toString();
+        return hasAlnum ? sb.toString() : "unknown";
+    }
+
+    /**
+     * Emits one forwarded {@code MOD_LOG} record directly to {@code System.out} (INFO) or
+     * {@code System.err} (WARN/ERROR) via {@code println(String)} so Minecraft 26.4.1's
+     * {@code Bootstrap.wrapStreams()} {@code LoggedPrintStream} writes it to {@code logs/latest.log}
+     * and console output without occupying or evicting {@link #diagnostics()} slots.
+     */
+    private static void emitModLog(HostDiagRing.Severity sev, String payload) {
+        if (sev.level() < HostDiagRing.configuredLogLevel()) {
+            return;
         }
-        int end = sb.length();
-        while (end > 0 && sb.charAt(end - 1) == ' ') {
-            end--;
+        int sep = payload.indexOf('\t');
+        String modId = sanitizeModLogId(sep >= 0 ? payload.substring(0, sep) : "");
+        String rawBody = sep >= 0 ? payload.substring(sep + 1) : payload;
+        String body = HostDiagRing.sanitizeLogLine(rawBody, MAX_MOD_LOG_CHARS, "");
+        if (body.isEmpty()) {
+            return;
         }
-        return end == 0 ? "unknown error" : sb.substring(0, end);
+        java.io.PrintStream target = sev == HostDiagRing.Severity.INFO ? System.out : System.err;
+        if (target != null) {
+            target.println("[Marrow/" + modId + " " + sev.name() + "] " + body);
+        }
     }
 
     private void recordShaderZipError(int modSlot, String message) {
@@ -6256,16 +6252,22 @@ public final class HostCoreRuntime {
                             : (sevRaw == 1 ? HostDiagRing.Severity.WARN : HostDiagRing.Severity.ERROR);
                         String code = new String(buf, NATIVE_DIAG_HEADER_BYTES, codeLen, StandardCharsets.UTF_8);
                         String msg = new String(buf, NATIVE_DIAG_HEADER_BYTES + codeLen, msgLen, StandardCharsets.UTF_8);
-                        if (sev == HostDiagRing.Severity.ERROR && isModLoadFailureCode(code)) {
+                        if (DIAG_MOD_LOG.equals(code)) {
+                            emitModLog(sev, msg);
+                        } else if (sev == HostDiagRing.Severity.ERROR && isModLoadFailureCode(code)) {
                             recordLoadFailure(code, modSlot, msg);
                         } else if (sev == HostDiagRing.Severity.ERROR && DIAG_SHADER_ZIP_ERROR.equals(code)) {
                             recordShaderZipError(modSlot, msg);
+                        } else if (sev == HostDiagRing.Severity.WARN && "AGENT_PORT_FALLBACK".equals(code)) {
+                            if (diagRing.recordWithoutEcho(sev, code, modSlot, msg)) {
+                                java.io.PrintStream err = System.err;
+                                if (err != null) {
+                                    err.println("[Marrow] WARN: " + code + ": "
+                                        + HostDiagRing.sanitizeLogLine(msg, MAX_MOD_LOG_CHARS, ""));
+                                }
+                            }
                         } else {
                             diagRing.record(sev, code, modSlot, msg);
-                            if (sev == HostDiagRing.Severity.WARN
-                                && ("AGENT_PORT_FALLBACK".equals(code) || "CHUNK_MIRROR_FULL".equals(code))) {
-                                System.err.println("[Marrow] WARN: " + code + ": " + msg);
-                            }
                         }
                         continue;
                     }
@@ -7362,7 +7364,7 @@ public final class HostCoreRuntime {
             }
             boolean isError = meta[0] == 2;
             String msg = raw.substring(meta[1]).trim();
-            if (msg.isEmpty()) {
+            if (msg.isEmpty() || isRedirectedOrMarrowMessage(msg)) {
                 continue;
             }
             String detail = null;
@@ -7426,6 +7428,9 @@ public final class HostCoreRuntime {
                 return null;
             }
             String inside = line.substring(pos + 1, close);
+            if (isRedirectedOrMarrowBracket(inside)) {
+                return null;
+            }
             if (severity == 0) {
                 int lvl = classifyLogLevelBracket(inside);
                 if (lvl < 0) {
@@ -7445,6 +7450,25 @@ public final class HostCoreRuntime {
             }
         }
         return null;
+    }
+
+    private static boolean isRedirectedOrMarrowBracket(String inside) {
+        return inside.equals("STDOUT")
+            || inside.equals("STDERR")
+            || inside.startsWith("Marrow/")
+            || inside.equals("Marrow")
+            || inside.equals("Marrow WARN")
+            || inside.equals("Marrow ERROR")
+            || inside.equals("bloodstream-zip");
+    }
+
+    private static boolean isRedirectedOrMarrowMessage(String msg) {
+        return msg.startsWith("[STDOUT]")
+            || msg.startsWith("[STDERR]")
+            || msg.startsWith("[Marrow/")
+            || msg.startsWith("[Marrow ")
+            || msg.startsWith("[Marrow]")
+            || msg.startsWith("[bloodstream-zip]");
     }
 
     /** Returns 2 for ERROR/FATAL, 1 for WARN, -1 for INFO/DEBUG/TRACE, and 0 for non-level brackets. */

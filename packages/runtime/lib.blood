@@ -1452,22 +1452,276 @@ priv fn attribute_pending_log_mod_id(core: RuntimeCore, raw_mod_id: str, msg: st
     }
 }
 
-priv fn flush_pending_logs_vec(mut core: RuntimeCore, logs: Vec<PendingLog>) needs { RtC } {
+priv fn rt_resolve_diag_ring_addr(core: RuntimeCore, diag_ring_hint: u64) -> u64 {
+    if core.diag_ring_addr != 0u64 {
+        core.diag_ring_addr
+    } else if diag_ring_hint != 0u64 {
+        diag_ring_hint
+    } else if core.frame.bytes.len() >= wire.HF_DIAG_RING_ADDR + 8u64 {
+        wire.get_u64_le(core.frame.bytes, wire.HF_DIAG_RING_ADDR)
+    } else {
+        0u64
+    }
+}
+
+priv fn rt_sanitize_mod_log_id(raw_id: str) -> str {
+    if raw_id.is_empty() {
+        return "unknown"
+    }
+    let raw: [u8] = raw_id
+    let cap: u64 = if raw.len() < MOD_LOG_MAX_ID_BYTES { raw.len() } else { MOD_LOG_MAX_ID_BYTES }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    let has_alnum: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() && out.len() < MOD_LOG_MAX_ID_BYTES {
+        let c: u8 = raw[i]
+        let is_alnum: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if is_alnum || c == '_' || c == '-' || c == '.' {
+            out.push_byte(c)
+            if is_alnum {
+                has_alnum = true
+            }
+            i += 1u64
+        } else {
+            out.push_byte('_')
+            i += 1u64
+            while i < raw.len() && (raw[i] & 0xC0u8) == 0x80u8 {
+                i += 1u64
+            }
+        }
+    }
+    if !has_alnum {
+        return "unknown"
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rt_recompute_mod_log_has_suppressed(mut core: RuntimeCore) {
+    let any: bool = false
+    let i: u64 = 0u64
+    while i < core.mod_log_rates.len() {
+        if core.mod_log_rates[i].suppressed > 0u64 {
+            any = true
+            break
+        }
+        i += 1u64
+    }
+    core.mod_log_has_suppressed = any
+}
+
+priv fn rt_reset_mod_log_rates(mut core: RuntimeCore) {
+    core.mod_log_rates.clear()
+    core.mod_log_has_suppressed = false
+}
+
+priv fn rt_reset_mod_log_rate_for(mut core: RuntimeCore, mod_id: str) {
+    if mod_id.is_empty() || core.mod_log_rates.is_empty() {
+        return
+    }
+    let clean_id: str = rt_sanitize_mod_log_id(mod_id)
+    let i: u64 = 0u64
+    while i < core.mod_log_rates.len() {
+        if core.mod_log_rates[i].mod_id == clean_id {
+            let had_sup: bool = core.mod_log_rates[i].suppressed > 0u64
+            core.mod_log_rates[i].window_start_ns = 0u64
+            core.mod_log_rates[i].sent = 0u32
+            core.mod_log_rates[i].suppressed = 0u64
+            if had_sup {
+                rt_recompute_mod_log_has_suppressed(mut core)
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn rt_push_mod_log_record(diag_addr: u64, level: u8, clean_id: str, clean_msg: str) -> bool needs { sys.SysC } {
+    let payload: str = "${clean_id}\t${clean_msg}"
+    dual_ring_diag_push_with_reserve(
+        diag_addr,
+        level,
+        DIAG_NO_MOD_SLOT,
+        DIAG_MOD_LOG,
+        payload,
+        MOD_LOG_RING_RESERVE_BYTES,
+    )
+}
+
+priv fn rt_push_mod_log_suppressed_summary(diag_addr: u64, clean_id: str, count: u64) -> bool needs { sys.SysC } {
+    let summary: str = if count == 1u64 {
+        "(suppressed 1 log line in the last second)"
+    } else {
+        "(suppressed ${count} log lines in the last second)"
+    }
+    rt_push_mod_log_record(diag_addr, DIAG_SEV_WARN, clean_id, summary)
+}
+
+priv fn rt_flush_expired_mod_log_summaries_at(
+    mut core: RuntimeCore,
+    diag_addr: u64,
+    now_ns: u64,
+) needs { sys.SysC } {
+    if diag_addr == 0u64 || !core.mod_log_has_suppressed {
+        return
+    }
+    let still_sup: bool = false
+    let i: u64 = 0u64
+    while i < core.mod_log_rates.len() {
+        let sup: u64 = core.mod_log_rates[i].suppressed
+        if sup > 0u64 {
+            let ws: u64 = core.mod_log_rates[i].window_start_ns
+            if now_ns >= ws && now_ns - ws >= MOD_LOG_RATE_WINDOW_NS {
+                let cid: str = core.mod_log_rates[i].mod_id.clone()
+                if rt_push_mod_log_suppressed_summary(diag_addr, cid, sup) {
+                    core.mod_log_rates[i].suppressed = 0u64
+                    core.mod_log_rates[i].sent = 0u32
+                    core.mod_log_rates[i].window_start_ns = now_ns
+                } else {
+                    still_sup = true
+                }
+            } else {
+                still_sup = true
+            }
+        }
+        i += 1u64
+    }
+    core.mod_log_has_suppressed = still_sup
+}
+
+priv fn rt_find_or_insert_mod_log_rate(mut core: RuntimeCore, clean_id: str, now_ns: u64) -> u64 {
+    let n: u64 = core.mod_log_rates.len()
+    let i: u64 = 0u64
+    while i < n {
+        if core.mod_log_rates[i].mod_id == clean_id {
+            return i
+        }
+        i += 1u64
+    }
+    if n < MOD_LOG_MAX_TRACKED_MODS {
+        core.mod_log_rates.push(ModLogRateEntry {
+            mod_id: clean_id.clone(),
+            window_start_ns: now_ns,
+            sent: 0u32,
+            suppressed: 0u64,
+        })
+        return n
+    }
+    // Bounded table: evict the oldest window without pending suppressed lines, else oldest overall.
+    let evict: u64 = 0u64
+    let evict_has_sup: bool = core.mod_log_rates[0u64].suppressed > 0u64
+    let evict_ws: u64 = core.mod_log_rates[0u64].window_start_ns
+    let j: u64 = 1u64
+    while j < n {
+        let j_sup: bool = core.mod_log_rates[j].suppressed > 0u64
+        let j_ws: u64 = core.mod_log_rates[j].window_start_ns
+        if (evict_has_sup && !j_sup) || (evict_has_sup == j_sup && j_ws < evict_ws) {
+            evict = j
+            evict_has_sup = j_sup
+            evict_ws = j_ws
+        }
+        j += 1u64
+    }
+    core.mod_log_rates[evict] = ModLogRateEntry {
+        mod_id: clean_id.clone(),
+        window_start_ns: now_ns,
+        sent: 0u32,
+        suppressed: 0u64,
+    }
+    if evict_has_sup {
+        rt_recompute_mod_log_has_suppressed(mut core)
+    }
+    evict
+}
+
+priv fn rt_forward_mod_log_at(
+    mut core: RuntimeCore,
+    diag_addr: u64,
+    level: u8,
+    mod_id: str,
+    msg: str,
+    now_ns: u64,
+) needs { sys.SysC } {
+    if diag_addr == 0u64 || level > DIAG_SEV_ERROR {
+        return
+    }
+    let clean_msg: str = rt_sanitize_bs_zip_line(msg, MOD_LOG_MAX_MSG_BYTES)
+    if clean_msg.is_empty() {
+        return
+    }
+    let clean_id: str = rt_sanitize_mod_log_id(mod_id)
+    let idx: u64 = rt_find_or_insert_mod_log_rate(mut core, clean_id, now_ns)
+    let ws: u64 = core.mod_log_rates[idx].window_start_ns
+    let sent: u32 = core.mod_log_rates[idx].sent
+    let sup: u64 = core.mod_log_rates[idx].suppressed
+    if sent == 0u32 && sup == 0u64 {
+        core.mod_log_rates[idx].window_start_ns = now_ns
+    } else if now_ns >= ws && now_ns - ws >= MOD_LOG_RATE_WINDOW_NS {
+        if sup > 0u64 && rt_push_mod_log_suppressed_summary(diag_addr, clean_id, sup) {
+            core.mod_log_rates[idx].suppressed = 0u64
+            rt_recompute_mod_log_has_suppressed(mut core)
+        }
+        core.mod_log_rates[idx].window_start_ns = now_ns
+        core.mod_log_rates[idx].sent = 0u32
+    }
+    if core.mod_log_rates[idx].sent >= MOD_LOG_MAX_PER_WINDOW {
+        core.mod_log_rates[idx].suppressed = std.u64.saturating_add(core.mod_log_rates[idx].suppressed, 1u64)
+        core.mod_log_has_suppressed = true
+        return
+    }
+    if rt_push_mod_log_record(diag_addr, level, clean_id, clean_msg) {
+        core.mod_log_rates[idx].sent += 1u32
+    } else {
+        core.mod_log_rates[idx].suppressed = std.u64.saturating_add(core.mod_log_rates[idx].suppressed, 1u64)
+        core.mod_log_has_suppressed = true
+    }
+}
+
+priv fn flush_pending_logs_vec_at(
+    mut core: RuntimeCore,
+    logs: Vec<PendingLog>,
+    diag_addr: u64,
+    now_ns: u64,
+) needs { sys.SysC, RtC } {
+    if diag_addr != 0u64 && core.mod_log_has_suppressed {
+        rt_flush_expired_mod_log_summaries_at(mut core, diag_addr, now_ns)
+    }
     let li: u64 = 0u64
     while li < logs.len() {
         let mid: str = attribute_pending_log_mod_id(core, logs[li].mod_id, logs[li].msg)
-        agent.record_log(mut core.agent, logs[li].level, mid, logs[li].msg.clone(), "")
+        agent.record_log(mut core.agent, logs[li].level, mid.clone(), logs[li].msg.clone(), "")
+        if diag_addr != 0u64 && !logs[li].diag_emitted && logs[li].level <= DIAG_SEV_ERROR {
+            rt_forward_mod_log_at(mut core, diag_addr, logs[li].level, mid, logs[li].msg, now_ns)
+        }
         li += 1u64
     }
 }
 
-priv fn flush_pending_logs_from_bridge(mut core: RuntimeCore, mut b: HostBridge) needs { RtC } {
+priv fn flush_pending_logs_vec_with_hint(
+    mut core: RuntimeCore,
+    logs: Vec<PendingLog>,
+    diag_ring_hint: u64,
+) needs { sys.SysC, RtC } {
+    if logs.len() == 0u64 && !core.mod_log_has_suppressed {
+        return
+    }
+    let diag_addr: u64 = rt_resolve_diag_ring_addr(core, diag_ring_hint)
+    let now_ns: u64 = if diag_addr != 0u64 { sys.SysC.msys_monotonic_ns() } else { 0u64 }
+    flush_pending_logs_vec_at(mut core, logs, diag_addr, now_ns)
+}
+
+priv fn flush_pending_logs_from_bridge(mut core: RuntimeCore, mut b: HostBridge) needs { sys.SysC, RtC } {
     queue_denial_logs(mut b)
     if b.pending_logs.len() == 0u64 {
+        if core.mod_log_has_suppressed {
+            let diag_addr: u64 = rt_resolve_diag_ring_addr(core, b.diag_ring_addr)
+            if diag_addr != 0u64 {
+                rt_flush_expired_mod_log_summaries_at(mut core, diag_addr, sys.SysC.msys_monotonic_ns())
+            }
+        }
         return
     }
     let logs: Vec<PendingLog> = std.mem.replace<Vec<PendingLog>>(mut b.pending_logs, Vec.new<PendingLog>())
-    flush_pending_logs_vec(mut core, logs)
+    flush_pending_logs_vec_with_hint(mut core, logs, b.diag_ring_addr)
 }
 
 priv fn find_free_clot_bmod_base_slot(core: RuntimeCore, clot_slot: u32) -> u32 needs { sys.SysC, RtC } {
@@ -4214,6 +4468,15 @@ priv fn reload_slot_with_dyn(
         }
         sync_loader_mods_into_tables(mut core, mut b_sl32[0u64])
         sync_clot_mod_tables(mut core, mut b_sl32[0u64])
+        if reload_drop_len > 0u32 {
+            rt_reset_mod_log_rate_for(mut core, mod_id)
+            let rli: u32 = 0u32
+            while rli < reload_drop_len && root + rli < MAX_MOD_SLOTS {
+                let sib_id: str = rt_slot_mod_id_get(b_sl32[0u64], root + rli)
+                rt_reset_mod_log_rate_for(mut core, sib_id)
+                rli += 1u32
+            }
+        }
         flush_pending_logs_from_bridge(mut core, mut b_sl32[0u64])
         core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl32[0u64])
         core.active_caps_mask = compute_active_caps(core, b_sl32[0u64].mods)
@@ -4887,6 +5150,7 @@ priv fn flush_bridge_outputs(
     b_sl37[0u64].cam_dirty = false
 
     queue_denial_logs(mut b_sl37[0u64])
+    let logs_diag_hint: u64 = b_sl37[0u64].diag_ring_addr
     let logs: Vec<PendingLog> = std.mem.replace<Vec<PendingLog>>(mut b_sl37[0u64].pending_logs, Vec.new<PendingLog>())
     let toggles: Vec<(u32, bool)> = std.mem.replace<Vec<(u32, bool)>>(mut b_sl37[0u64].pending_toggles, Vec.new<(u32, bool)>())
     let reloads: Vec<u32> = std.mem.replace<Vec<u32>>(mut b_sl37[0u64].pending_reloads, Vec.new<u32>())
@@ -5008,7 +5272,7 @@ priv fn flush_bridge_outputs(
         }
     }
 
-    flush_pending_logs_vec(mut core, logs)
+    flush_pending_logs_vec_with_hint(mut core, logs, logs_diag_hint)
     let ti: u64 = 0u64
     while ti < toggles.len() {
         let s: u32 = toggles[ti].0
@@ -8190,6 +8454,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].shader_host_gbuf_dirty = false
     core_sl56[0u64].shader_host_scanned = false
     rt_reset_bsv2_session(mut core_sl56[0u64])
+    rt_reset_mod_log_rates(mut core_sl56[0u64])
     gpu.BeamRenderer.clear(mut core_sl56[0u64].beams)
     gpu.BeamRenderer.clear(mut core_sl56[0u64].beams_alpha)
     core_sl56[0u64].lights.clear()
@@ -8524,6 +8789,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].cmd_ring_dropped = 0u64
     core_sl59[0u64].ring_routes = ring_routes_empty()
     core_sl59[0u64].diag_ring_addr = 0u64
+    wire.put_u64_le(mut core_sl59[0u64].frame.bytes, wire.HF_DIAG_RING_ADDR, 0u64)
+    rt_reset_mod_log_rates(mut core_sl59[0u64])
     core_sl59[0u64].local_player_entity_id = 0u64
     core_sl59[0u64].inv = RtInvState.new()
     core_sl59[0u64].pending_server_events.clear()
@@ -9655,6 +9922,15 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         sync_bridge_from_core(mut core, is_srv, use_frame_taps, frame_addr)
         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
+    } else if hook_bit == wire.HOOK_SERVER_TICK && bh != 0u64 {
+        // Flush queued logs and expired per-mod suppression summaries even when no mod
+        // subscribes to HOOK_SERVER_TICK (for example after an on_init or event burst).
+        let b_log_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_log_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_log_bx)
+        if b_log_sl[0u64].pending_logs.len() > 0u64 || core.mod_log_has_suppressed {
+            flush_pending_logs_from_bridge(mut core, mut b_log_sl[0u64])
+        }
+        rt_box_put<HostBridge>(bh, move b_log_bx)
     }
 
     if (hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CLIENT_TICK)

@@ -9,6 +9,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -32,7 +33,20 @@ public final class HostDiagRing {
     /** Sentinel {@code modSlot} for host-level diagnostics not tied to a mod slot. */
     public static final int NO_MOD_SLOT = -1;
 
+    /** System property controlling mod log and host warning output ({@code info|warn|error|off}). */
+    static final String PROP_LOG_LEVEL = "marrow.log.level";
+    /** Numeric threshold returned by {@link #parseLogLevel(String)} for {@code off}. */
+    static final int LOG_LEVEL_OFF = 3;
+    /** Maximum {@link Severity#WARN} lines echoed to {@code System.err} per code per window. */
+    static final int WARN_ECHO_MAX_PER_WINDOW = 5;
+    /** Duration of each per-code {@link Severity#WARN} echo rate-limit window (10 s). */
+    static final long WARN_ECHO_WINDOW_NS = TimeUnit.SECONDS.toNanos(10L);
+    /** Maximum distinct diagnostic codes tracked in the warning echo rate-limit map. */
+    static final int MAX_WARN_ECHO_CODES = 512;
+
     private static final int MAX_MESSAGE_CHARS = 4096;
+    private static final int MAX_ECHO_CODE_CHARS = 128;
+    static final int MAX_ECHO_WARN_CHARS = 1024;
     private static final int FINGERPRINT_CHUNK_CHARS = 1024;
     private static final int MAX_ECHOED_ERROR_CODES = 4096;
     static final int MAX_INITIAL_JSON_CAPACITY = 1_048_576;
@@ -190,11 +204,18 @@ public final class HostDiagRing {
         long ringSeq;
     }
 
+    private static final class WarnEchoState {
+        long windowStartNs;
+        int emitted;
+        long suppressed;
+    }
+
     private final Slot[] slots;
     private final long dedupeWindowNs;
     private final LongSupplier wallClockMs;
     private final LongSupplier monoClockNs;
     private final LinkedHashMap<DedupeKey, DedupeState> dedupe;
+    private final LinkedHashMap<String, WarnEchoState> warnEchoStates;
     private final Set<String> echoedErrorCodes = new HashSet<String>();
     private int head;
     private int count;
@@ -235,6 +256,14 @@ public final class HostDiagRing {
             @Override
             protected boolean removeEldestEntry(Map.Entry<DedupeKey, DedupeState> eldest) {
                 return size() > maxKeys;
+            }
+        };
+        this.warnEchoStates = new LinkedHashMap<String, WarnEchoState>(32, 0.75f, true) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, WarnEchoState> eldest) {
+                return size() > MAX_WARN_ECHO_CODES;
             }
         };
     }
@@ -290,8 +319,9 @@ public final class HostDiagRing {
     }
 
     /**
-     * Records a diagnostic entry without printing the default {@code [Marrow ERROR]} line to
-     * {@code System.err}, for callers that emit their own formatted stderr line.
+     * Records a diagnostic entry without printing the default {@code [Marrow WARN]} or
+     * {@code [Marrow ERROR]} line to {@code System.err}, for callers that emit their own
+     * formatted stderr line.
      */
     boolean recordWithoutEcho(Severity severity, String code, int modSlot, String message) {
         return record(severity, code, modSlot, message, false, false);
@@ -321,8 +351,17 @@ public final class HostDiagRing {
             key = new DedupeKey(safeCode, rawCode.length(), codeDigest, safeMsg, rawMsg.length(), msgDigest);
         }
 
+        boolean warnLevelEnabled = allowStderrEcho
+            && severity == Severity.WARN
+            && configuredLogLevel() <= Severity.WARN.level();
+        String warnCodeKey = warnLevelEnabled
+            ? sanitizeLogLine(safeCode, MAX_ECHO_CODE_CHARS, "UNKNOWN")
+            : null;
+
         boolean inserted;
-        boolean echoStderr = false;
+        boolean echoError = false;
+        boolean echoWarn = false;
+        long echoWarnSuppressed = 0L;
         synchronized (this) {
             long nowNs = monoClockNs.getAsLong();
             long nowMs = wallClockMs.getAsLong();
@@ -369,17 +408,61 @@ public final class HostDiagRing {
                     && echoedErrorCodes.size() < MAX_ECHOED_ERROR_CODES
                     && echoedErrorCodes.add(safeCode);
                 if (firstForCode || (echoEachInserted && inserted)) {
-                    echoStderr = true;
+                    echoError = true;
+                }
+            } else if (warnLevelEnabled) {
+                WarnEchoState ws = warnEchoStates.get(warnCodeKey);
+                if (ws == null) {
+                    if (inserted) {
+                        ws = new WarnEchoState();
+                        ws.windowStartNs = nowNs;
+                        ws.emitted = 1;
+                        warnEchoStates.put(warnCodeKey, ws);
+                        echoWarn = true;
+                    }
+                } else if (inserted) {
+                    if ((nowNs - ws.windowStartNs) >= WARN_ECHO_WINDOW_NS) {
+                        echoWarnSuppressed = ws.suppressed;
+                        ws.windowStartNs = nowNs;
+                        ws.emitted = 1;
+                        ws.suppressed = 0L;
+                        echoWarn = true;
+                    } else if (ws.emitted < WARN_ECHO_MAX_PER_WINDOW) {
+                        ws.emitted++;
+                        echoWarn = true;
+                    } else {
+                        ws.suppressed++;
+                    }
+                } else {
+                    ws.suppressed++;
                 }
             }
         }
-        if (echoStderr) {
+        if (echoError) {
             PrintStream err = System.err;
             if (err != null) {
-                err.println("[Marrow ERROR] " + toSingleLine(safeCode) + ": " + toSingleLine(safeMsg));
+                err.println("[Marrow ERROR] "
+                    + sanitizeLogLine(safeCode, MAX_ECHO_CODE_CHARS, "UNKNOWN")
+                    + ": " + sanitizeLogLine(safeMsg, MAX_MESSAGE_CHARS, ""));
+            }
+        } else if (echoWarn) {
+            PrintStream err = System.err;
+            if (err != null) {
+                if (echoWarnSuppressed > 0L) {
+                    String noun = echoWarnSuppressed == 1L ? " warning" : " warnings";
+                    err.println("[Marrow WARN] " + warnCodeKey
+                        + ": (suppressed " + echoWarnSuppressed + noun + " in the last 10s)");
+                }
+                err.println("[Marrow WARN] " + warnCodeKey
+                    + ": " + sanitizeLogLine(safeMsg, MAX_ECHO_WARN_CHARS, ""));
             }
         }
         return inserted;
+    }
+
+    /** Returns the number of warning codes currently tracked by the per-code echo limiter. */
+    synchronized int trackedWarnEchoCodeCount() {
+        return warnEchoStates.size();
     }
 
     /** Returns the fixed maximum number of entries retained by this ring. */
@@ -422,6 +505,7 @@ public final class HostDiagRing {
             s.suppressed = 0L;
         }
         dedupe.clear();
+        warnEchoStates.clear();
         echoedErrorCodes.clear();
         head = 0;
         count = 0;
@@ -568,6 +652,109 @@ public final class HostDiagRing {
             pos += chunk;
         }
         return md.digest();
+    }
+
+    /** Reads and parses {@value #PROP_LOG_LEVEL} (defaults to {@link Severity#INFO}). */
+    static int configuredLogLevel() {
+        return parseLogLevel(System.getProperty(PROP_LOG_LEVEL));
+    }
+
+    /**
+     * Parses a {@value #PROP_LOG_LEVEL} value ({@code info}, {@code warn}, {@code error}, or
+     * {@code off}, case-insensitive). Null, blank, or unknown values default to {@code 0} (INFO).
+     */
+    static int parseLogLevel(String raw) {
+        if (raw == null) {
+            return Severity.INFO.level();
+        }
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        return switch (s) {
+            case "warn" -> Severity.WARN.level();
+            case "error" -> Severity.ERROR.level();
+            case "off" -> LOG_LEVEL_OFF;
+            default -> Severity.INFO.level();
+        };
+    }
+
+    private static boolean isLogControlCodePoint(int cp) {
+        return cp < 0x20
+            || cp == 0x7F
+            || (cp >= 0x80 && cp <= 0x9F)
+            || cp == 0x2028
+            || cp == 0x2029
+            || (cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE);
+    }
+
+    /**
+     * Sanitizes {@code raw} into one bounded, control-free line of at most {@code maxChars}
+     * UTF-16 code units, replacing C0/DEL/C1/U+2028/U+2029/unpaired-surrogate runs with a single
+     * space and truncating on a surrogate-safe boundary with {@code "..."}.
+     */
+    static String sanitizeLogLine(String raw, int maxChars, String emptyFallback) {
+        if (raw == null || raw.isEmpty() || maxChars <= 0) {
+            return emptyFallback;
+        }
+        int len = raw.length();
+        StringBuilder sb = new StringBuilder(Math.min(len, maxChars));
+        boolean pendingSpace = false;
+        boolean lastSpace = true;
+        boolean truncated = false;
+        for (int i = 0; i < len; ) {
+            int cp = raw.codePointAt(i);
+            int charCount = Character.charCount(cp);
+            i += charCount;
+            if (isLogControlCodePoint(cp)) {
+                if (sb.length() > 0) {
+                    pendingSpace = true;
+                }
+                continue;
+            }
+            if (cp == ' ') {
+                if (sb.length() == 0 || pendingSpace) {
+                    continue;
+                }
+                if (sb.length() + 1 > maxChars) {
+                    pendingSpace = true;
+                    continue;
+                }
+                sb.append(' ');
+                lastSpace = true;
+                continue;
+            }
+            boolean needSpace = pendingSpace && !lastSpace;
+            int needed = (needSpace ? 1 : 0) + charCount;
+            if (sb.length() + needed > maxChars) {
+                truncated = true;
+                break;
+            }
+            if (needSpace) {
+                sb.append(' ');
+            }
+            pendingSpace = false;
+            sb.appendCodePoint(cp);
+            lastSpace = false;
+        }
+        if (truncated) {
+            if (maxChars <= 3) {
+                int cut = Math.min(sb.length(), maxChars);
+                if (cut > 0 && Character.isHighSurrogate(sb.charAt(cut - 1))) {
+                    cut--;
+                }
+                return cut == 0 ? emptyFallback : sb.substring(0, cut);
+            }
+            int cut = Math.min(sb.length(), maxChars - 3);
+            if (cut > 0 && Character.isHighSurrogate(sb.charAt(cut - 1))) {
+                cut--;
+            }
+            sb.setLength(cut);
+            sb.append("...");
+            return sb.toString();
+        }
+        int end = sb.length();
+        while (end > 0 && sb.charAt(end - 1) == ' ') {
+            end--;
+        }
+        return end == 0 ? emptyFallback : sb.substring(0, end);
     }
 
     static String toSingleLine(String s) {

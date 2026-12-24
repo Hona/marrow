@@ -20,6 +20,8 @@ At startup the agent generates a fresh 256-bit Bearer token and writes the bound
 
 To request a fixed loopback port instead of an OS-assigned ephemeral port, pass `-Dmarrow.agent.port=<0..65535>` to the JVM (or `--agent-port <0..65535>` to `marrow mc-driver`, where `0` selects an ephemeral port). The listener always stays bound to `127.0.0.1`. If the requested port is busy, Marrow falls back to an ephemeral port, writes the actual port to `control.json`, and logs an `AGENT_PORT_FALLBACK` warning to `stderr`, `host_diag`, and `GET /logs`. Invalid port values are rejected with `CONFIG_BAD_AGENT_PORT` (or exit code `2` from `marrow mc-driver`), and unrecognized or blocked `marrow.*` system properties emit an `IGNORED_PROPERTY` warning.
 
+Mod `Core.log` lines and host warnings also reach the game log (`logs/latest.log` via Minecraft's wrapped `stdout` and `stderr`) even when `-Dmarrow.agent=false`. Mod lines print as one sanitized line prefixed with `[Marrow/<mod_id> INFO]`, `[Marrow/<mod_id> WARN]`, or `[Marrow/<mod_id> ERROR]` (up to 1024 chars, capped at 20 lines per second per mod with a suppressed-count warning when the window rolls over). Host warnings print as `[Marrow WARN] <CODE>: <msg>` (capped at 5 lines per 10 seconds per code with a suppressed-count summary). Pass `-Dmarrow.log.level=info|warn|error|off` (default `info`, case-insensitive) to filter mod log lines and host warnings; host `ERROR` and `[bloodstream-zip] ERROR` lines stay visible, and `GET /logs` keeps recording every mod log line when the agent is enabled.
+
 ## marrow drive verbs {#verbs}
 
 Under the hood, `marrow/bot` queues structured jobs onto a `BotController` and emits `VirtualInput` frames so your real OS cursor stays free.
