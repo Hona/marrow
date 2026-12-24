@@ -1843,6 +1843,40 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return itemByHash.get(itemHash);
     }
 
+    /** Resolves a plain {@code Xxh64} item ID hash or packed {@code ResourceKey} for UI icon baking. */
+    ItemStack resolveItemStackForIcon(long keyBits) {
+        if (keyBits == 0L) {
+            return ItemStack.EMPTY;
+        }
+        ensureItemIndex();
+        Item item = itemByHash.get(keyBits);
+        if (item != null) {
+            return item == Items.AIR ? ItemStack.EMPTY : new ItemStack(item);
+        }
+        int rawKind = (int) (keyBits >>> 60);
+        int id28 = (int) ((keyBits >>> 32) & 0x0FFF_FFFFL);
+        int metaId = (int) keyBits;
+        if (rawKind != RESOURCE_KIND_ITEM || id28 == 0) {
+            return ItemStack.EMPTY;
+        }
+        item = registeredItemsByDefId.get(id28);
+        if (item == null) {
+            item = itemById28.get(id28);
+        }
+        if (item == null || item == Items.AIR) {
+            return ItemStack.EMPTY;
+        }
+        if (metaId != ComponentInternBridge.META_ID_EMPTY && metaId != ComponentInternBridge.META_ID_INVALID) {
+            Identifier key = BuiltInRegistries.ITEM.getKey(item);
+            long itemHash = key != null ? Xxh64.hash(key.toString()) : 0L;
+            ItemStack rich = buildItemStack(item, itemHash, 1, metaId, "MRHI_ICON_META");
+            if (rich != null && !rich.isEmpty()) {
+                return rich;
+            }
+        }
+        return new ItemStack(item);
+    }
+
     private ItemStack buildItemStack(Item item, long itemHash, int count, int metaId, String diagCode) {
         if (item == null || item == Items.AIR || count <= 0) {
             return null;
@@ -3176,7 +3210,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (!ad.runtime.isInitialized() && ad.runtime.backend().isBound()) {
             ad.runtime.init(0L);
             if (ad.runtime.isInitialized()) {
-                ad.runtime.setConfig(RenderpearlWorldBridge.CFG_MRHI_ARENA_REGION, ad.worldBridge.ensureSharedArenaConfig());
+                ad.worldBridge.setItemIconResolver(ad::resolveItemStackForIcon);
+        ad.runtime.setConfig(RenderpearlWorldBridge.CFG_MRHI_ARENA_REGION, ad.worldBridge.ensureSharedArenaConfig());
             }
         }
     }

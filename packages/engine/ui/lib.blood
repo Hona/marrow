@@ -5607,3 +5607,82 @@ pub fn kit_atlas_rgba8() -> (u32, Vec<u8>) {
     (d.to_u32(), theme.build_kit_atlas_rgba8())
 }
 
+/// One queued RGBA8 sub-rectangle upload for the paged UI sprite atlas (consumed by `MRHI`).
+pub struct UiSpriteUpload {
+    /// Zero-based `2048x2048` sprite atlas layer index.
+    pub layer: u8,
+    /// Destination X offset within `layer` in texels.
+    pub x: u32,
+    /// Destination Y offset within `layer` in texels.
+    pub y: u32,
+    /// Sub-rectangle width in texels.
+    pub w: u32,
+    /// Sub-rectangle height in texels.
+    pub h: u32,
+    /// Tightly packed RGBA8 texel bytes (`w * h * 4`).
+    pub pixels: Vec<u8>,
+}
+
+/// Drains queued `uSpriteArray` sub-rectangle uploads for non-GL (`MRHI`) backends.
+pub fn drain_pending_sprite_uploads(mut ctx: UiContext) -> Vec<UiSpriteUpload> {
+    if ctx.sprite_pending_uploads.len() == 0u64 {
+        return Vec.new<UiSpriteUpload>()
+    }
+    let ups: Vec<PendingTexUpload> = std.mem.replace<Vec<PendingTexUpload>>(mut ctx.sprite_pending_uploads, Vec.new<PendingTexUpload>())
+    let layers: Vec<u8> = std.mem.replace<Vec<u8>>(mut ctx.sprite_pending_layers, Vec.new<u8>())
+    let out: Vec<UiSpriteUpload> = Vec.with_capacity<UiSpriteUpload>(ups.len())
+    let i: u64 = 0u64
+    while i < ups.len() {
+        let layer: u8 = if i < layers.len() { layers[i] } else { 0u8 }
+        let x: i32 = ups[i].x
+        let y: i32 = ups[i].y
+        let w: i32 = ups[i].w
+        let h: i32 = ups[i].h
+        let px: Vec<u8> = std.mem.replace<Vec<u8>>(mut ups[i].pixels, Vec.new<u8>())
+        if x >= 0i32 && y >= 0i32 && w > 0i32 && h > 0i32 {
+            out.push(UiSpriteUpload {
+                layer: layer,
+                x: x.to_u32(),
+                y: y.to_u32(),
+                w: w.to_u32(),
+                h: h.to_u32(),
+                pixels: move px,
+            })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns `(page_index, rgba8)` copies for dirty `512x512` Unicode font atlas pages (or every
+/// allocated page when `all_pages` is `true`) and clears `font_bridge.system.atlas.dirty_mask`.
+pub fn drain_dirty_unicode_font_pages(mut ctx: UiContext, all_pages: bool) -> Vec<(u32, Vec<u8>)> {
+    let mask: u32 = ctx.font_bridge.system.atlas.dirty_mask
+    let n: u64 = ctx.font_bridge.system.atlas.pages.len()
+    if n == 0u64 || (!all_pages && mask == 0u32) {
+        if mask != 0u32 {
+            font.clear_atlas_dirty(mut ctx.font_bridge.system.atlas)
+        }
+        return Vec.new<(u32, Vec<u8>)>()
+    }
+    let out: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    let limit: u64 = if n > 32u64 { 32u64 } else { n }
+    let i: u64 = 0u64
+    while i < limit {
+        let bit: u32 = 1u32 << i.to_u32()
+        if all_pages || (mask & bit) != 0u32 {
+            let src: [u8] = ctx.font_bridge.system.atlas.pages[i].view_of()
+            let cp: Vec<u8> = Vec.with_capacity<u8>(src.len())
+            let bi: u64 = 0u64
+            while bi < src.len() {
+                cp.push(src[bi])
+                bi += 1u64
+            }
+            out.push((i.to_u32(), move cp))
+        }
+        i += 1u64
+    }
+    font.clear_atlas_dirty(mut ctx.font_bridge.system.atlas)
+    out
+}
+

@@ -69,11 +69,13 @@ test "mrhi post stream sorts by ascending priority and uses color-only pass with
 test "mrhi ui48 stream emits one instanced draw with color-only pass and nearest atlases" {
     let insts: [u8; 144] = [0u8; 144]
     let buf: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
-    let n: u64 = build_mrhi_ui_stream(insts, 3u32, 1280u32, 720u32, 640.0f32, 360.0f32, 2.0f32, mut buf)
+    let n: u64 = build_mrhi_ui_stream(insts, 3u32, 1280u32, 720u32, 640.0f32, 360.0f32, 2.0f32, true, mut buf)
     assert n > rhi.MRHI_HEADER_BYTES && (n & 7u64) == 0u64
     let cur: u64 = rhi.MRHI_HEADER_BYTES
     let draws: u32 = 0u32
     let saw_pipe: bool = false
+    let saw_sprite: bool = false
+    let saw_uni_flag: bool = false
     while cur < n {
         let op: u16 = wire.get_u16_le(buf, cur)
         let plen: u64 = wire.get_u32_le(buf, cur + 4u64).to_u64()
@@ -82,6 +84,14 @@ test "mrhi ui48 stream emits one instanced draw with color-only pass and nearest
         } else if op == rhi.CMD_SET_PIPELINE {
             assert wire.get_u64_le(buf, cur + 8u64) == rhi.MRHI_HANDLE_PIPE_UI48
             saw_pipe = true
+        } else if op == rhi.CMD_SET_UNIFORM_TEXTURE {
+            if wire.get_u32_le(buf, cur + 8u64) == 4u32 {
+                assert wire.get_u64_le(buf, cur + 16u64) == rhi.MRHI_HANDLE_TEX_UI_SPRITE.to_u64()
+                saw_sprite = true
+            }
+        } else if op == rhi.CMD_PUSH_CONSTANTS {
+            assert wire.get_u32_le(buf, cur + 20u64) == 1.0f32.to_bits()
+            saw_uni_flag = true
         } else if op == rhi.CMD_DRAW {
             assert wire.get_u32_le(buf, cur + 8u64) == 4u32
             assert wire.get_u32_le(buf, cur + 12u64) == 3u32
@@ -89,7 +99,7 @@ test "mrhi ui48 stream emits one instanced draw with color-only pass and nearest
         }
         cur += ((8u64 + plen + 7u64) / 8u64) * 8u64
     }
-    assert saw_pipe && draws == 1u32
+    assert saw_pipe && saw_sprite && saw_uni_flag && draws == 1u32
 }
 
 test "mrhi shared arena sends 16B descriptors for 256 KiB texture upload and rotates 3 slabs" {
@@ -371,5 +381,104 @@ test "HOOK_WORLD_POST submits MRHI Look pass for bloodstream.look and skips when
         while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, _raw)) {
             assert op != wire.CMD_MRHI_SUBMIT
         }
+    }
+}
+
+test "mrhi ui48 flushes tiled unicode font pages, sprite subrects, and item icon bakes" {
+    provide { sys.SysC, RtC } {
+        let slab: u64 = 4u64 * 1024u64 * 1024u64
+        let total: u64 = rhi.MRHI_ARENA_HEADER_BYTES + slab * 3u64
+        let arena: u64 = RtC.mrt_alloc_zero(total)
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(65536u64))
+        assert arena != 0u64 && cc != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(cc)
+        dual_ring_init(cc, 65536u64)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.mrhi_ui_kit_sent = true
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+        assert rt_set_mrhi_arena(bh, arena, total)
+
+        let u0: ui.UiContext = ui.UiContext.new()
+        u0.use_unicode_atlas = true
+        let page_bytes: u64 = 512u64 * 512u64 * 4u64
+        let pi: u64 = 0u64
+        while pi < 10u64 {
+            // Only page 9 has real 1 MiB payload in this test; mark only bit 9 dirty after initial switch.
+            if pi == 9u64 {
+                let p9: Vec<u8> = Vec.filled<u8>(page_bytes, 0x77u8)
+                u0.font_bridge.system.atlas.pages.push(move p9)
+            } else {
+                u0.font_bridge.system.atlas.pages.push(Vec.new<u8>())
+            }
+            pi += 1u64
+        }
+        u0.font_bridge.system.atlas.dirty_mask = 1u32 << 9u32
+        let sp: Vec<u8> = Vec.filled<u8>(8u64 * 4u64 * 4u64, 0xCCu8)
+        assert ui.queue_sprite_rgba8(mut u0, 0xBEEFu64, sp.view_of(), 8u32, 4u32)
+        let icon_key: u64 = 0x1122_3344_5566_7788u64
+        u0.missing_icons.push(icon_key)
+        let uh: u64 = rt_slot_new<ui.UiContext>(move u0)
+        defer { let _ = rt_slot_try_drop<ui.UiContext>(uh) }
+
+        let _drew: bool = rt_flush_mrhi_ui(bh, uh, 1280i32, 720i32)
+
+        // Verify emitted CMD_MRHI_RESOURCE records.
+        let slab0: u64 = arena + rhi.MRHI_ARENA_HEADER_BYTES
+        let out: [u8; 64] = [0u8; 64]
+        let saw_bake: bool = false
+        let saw_uni_create: bool = false
+        let saw_uni_p9: bool = false
+        let saw_sp_create: bool = false
+        let saw_sp_sub: bool = false
+        while dual_ring_cmd_pop(cc, mut out) is .Some((op, fl, _len)) {
+            if op != wire.CMD_MRHI_RESOURCE { continue }
+            if (fl & rhi.MRHI_SUBMIT_FLAG_ARENA) != 0u16 {
+                let off: u64 = wire.get_u32_le(out, 4u64).to_u64()
+                let hdr: [u8; 24] = [0u8; 24]
+                sys.SysC.msys_mem_copy(slab0 + off, mut hdr)
+                let sub: u32 = wire.get_u32_le(hdr, 0u64)
+                let h: u32 = wire.get_u32_le(hdr, 4u64)
+                if sub == MRHI_RES_WRITE_TEXTURE_SUBRECT && h == rhi.MRHI_HANDLE_TEX_UI_FONT {
+                    // Page 9 in 8x4 grid of 512x512 -> col 1 (512), row 1 (512).
+                    assert wire.get_u32_le(hdr, 8u64) == 512u32
+                    assert wire.get_u32_le(hdr, 12u64) == 512u32
+                    assert wire.get_u32_le(hdr, 16u64) == 512u32
+                    assert wire.get_u32_le(hdr, 20u64) == 512u32
+                    saw_uni_p9 = true
+                } else if sub == MRHI_RES_WRITE_TEXTURE_SUBRECT && h == rhi.MRHI_HANDLE_TEX_UI_SPRITE {
+                    assert wire.get_u32_le(hdr, 16u64) == 8u32
+                    assert wire.get_u32_le(hdr, 20u64) == 4u32
+                    saw_sp_sub = true
+                }
+            } else {
+                let sub: u32 = wire.get_u32_le(out, 0u64)
+                let h: u32 = wire.get_u32_le(out, 4u64)
+                if sub == MRHI_RES_BAKE_ITEM_ICON && h == rhi.MRHI_HANDLE_TEX_UI_ITEM {
+                    assert wire.get_u32_le(out, 8u64) == 0u32
+                    assert wire.get_u64_le(out, 16u64) == icon_key
+                    saw_bake = true
+                } else if sub == MRHI_RES_CREATE_TEXTURE_RGBA8 && h == rhi.MRHI_HANDLE_TEX_UI_FONT {
+                    assert wire.get_u32_le(out, 8u64) == 4096u32 && wire.get_u32_le(out, 12u64) == 2048u32
+                    saw_uni_create = true
+                } else if sub == MRHI_RES_CREATE_TEXTURE_RGBA8 && h == rhi.MRHI_HANDLE_TEX_UI_SPRITE {
+                    assert wire.get_u32_le(out, 8u64) == 4096u32 && wire.get_u32_le(out, 12u64) == 4096u32
+                    saw_sp_create = true
+                }
+            }
+        }
+        assert saw_bake && saw_uni_create && saw_uni_p9 && saw_sp_create && saw_sp_sub
+
+        // Verify flipped-V UVs registered for slot 0 (0..64 / 4096) and dirty_mask cleared.
+        let ux: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert ux.font_bridge.system.atlas.dirty_mask == 0u32
+        assert ux.missing_icons.len() == 0u64
+        let .Some(uv) = ux.icon_uv_layers.lookup(icon_key) else { assert false; return }
+        assert uv.layer == 0u8 && uv.u0 == 0u16 && uv.u1 == 1024u16 && uv.v0 == 1024u16 && uv.v1 == 0u16
+        rt_slot_put<ui.UiContext>(uh, move ux)
     }
 }

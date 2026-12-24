@@ -105,6 +105,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_TEX_UI_ITEM = 0x4000_0004L;
     /** Matches {@code rhi.MRHI_HANDLE_PIPE_LOOK_GRADE}. */
     public static final long HANDLE_PIPE_LOOK_GRADE = 0x4000_0005L;
+    /** Matches {@code rhi.MRHI_HANDLE_TEX_UI_SPRITE} (2x2 tiled 2048x2048 custom 2D sprite mega-atlas). */
+    public static final long HANDLE_TEX_UI_SPRITE = 0x4000_0006L;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
     /** Matches {@code rhi.MRHI_FRAME_UBO_BYTES}. */
@@ -152,6 +154,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_CAMERA_OFFSET = 10;
     /** {@code CMD_MRHI_RESOURCE} sub-op: capture post-GUI {@code MAIN_COLOR} to {@code .marrow/shot_<seq>.png}. */
     public static final int RES_CAPTURE_SCREENSHOT = 11;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: upload an RGBA8 sub-rectangle {@code (x, y, w, rows)} into a texture. */
+    public static final int RES_WRITE_TEXTURE_SUBRECT = 12;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: bake an item/block icon via vanilla {@code FeatureRenderDispatcher}. */
+    public static final int RES_BAKE_ITEM_ICON = 13;
 
     private record ScreenshotReq(long seq, int rx, int ry, int rw, int rh) {}
 
@@ -170,6 +176,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private final ConcurrentLinkedQueue<QueuedStream> pendingUiStreams = new ConcurrentLinkedQueue<>();
     private volatile CameraOffset cameraOffset = CameraOffset.NEUTRAL;
     private final ConcurrentLinkedQueue<MemorySegment> pendingResources = new ConcurrentLinkedQueue<>();
+    private final RenderpearlItemIconBaker iconBaker = new RenderpearlItemIconBaker();
     // Lazily allocated in Arena.global() so it outlives the never-unloaded Blood runtime cdylib (BLD-001).
     private volatile MemorySegment sharedArena;
     private final AtomicLongArray arenaDrained = new AtomicLongArray(RING_FRAMES);
@@ -225,6 +232,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         for (int i = 0; i < MAX_UNIFORM_SLOTS; i++) {
             uniformNames[i] = "u" + i;
         }
+    }
+
+    /** Installs the host {@code item_key -> ItemStack} resolver used by {@link #RES_BAKE_ITEM_ICON}. */
+    public void setItemIconResolver(java.util.function.LongFunction<net.minecraft.world.item.ItemStack> resolver) {
+        iconBaker.setResolver(resolver);
     }
 
     /** Allocates a fresh non-reserved handle ID ({@code >= 16}). */
@@ -403,12 +415,15 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (mc.level == null && !pendingStreams.isEmpty()) {
             discardStreams(pendingStreams);
         }
-        if (pendingUiStreams.isEmpty() && pendingResources.isEmpty() && pendingScreenshots.isEmpty()) return 0;
+        if (pendingUiStreams.isEmpty() && pendingResources.isEmpty() && pendingScreenshots.isEmpty() && !iconBaker.hasPending()) return 0;
         GpuDevice device = RenderSystem.tryGetDevice();
         RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
         if (device == null || rt == null || rt.getColorTextureView() == null) {
             discardStreams(pendingUiStreams);
             return 0;
+        }
+        if (iconBaker.hasPending()) {
+            iconBaker.drain(mc, device, this, runtime);
         }
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
         int cmds = flushQueue(pendingUiStreams, device, rt.getColorTextureView(), rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, true);
@@ -588,6 +603,13 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (rlen >= 24L && rlen <= Integer.MAX_VALUE) {
             ByteBuffer bb0 = record.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
             int sub = bb0.getInt(0);
+            if (sub == RES_BAKE_ITEM_ICON) {
+                int slot = bb0.getInt(8);
+                long itemKey = bb0.getLong(16);
+                iconBaker.enqueue(slot, itemKey);
+                markArenaConsumed(record);
+                return;
+            }
             if (sub == RES_CAPTURE_SCREENSHOT) {
                 long seq = Integer.toUnsignedLong(bb0.getInt(4));
                 pendingScreenshots.add(new ScreenshotReq(seq, bb0.getInt(8), bb0.getInt(12), bb0.getInt(16), bb0.getInt(20)));
@@ -705,6 +727,20 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     if (need != (long) (recLen - 16)) continue;
                     ByteBuffer d = directSlice(rec, 16, (int) need);
                     encoder.writeToTexture(t, d, 0, 0, 0, y, tw, rows);
+                    encoded = true;
+                } else if (subop == RES_WRITE_TEXTURE_SUBRECT && recLen >= 24) {
+                    int x = bb.getInt();
+                    int y = bb.getInt();
+                    int w = bb.getInt();
+                    int rows = bb.getInt();
+                    GpuTexture t = textures.get(handle);
+                    if (t == null || x < 0 || y < 0 || w <= 0 || rows <= 0) continue;
+                    int tw = t.getWidth(0), th = t.getHeight(0);
+                    if (x > tw || w > tw - x || y > th || rows > th - y) continue;
+                    long need = (long) w * (long) rows * 4L;
+                    if (need != (long) (recLen - 24)) continue;
+                    ByteBuffer d = directSlice(rec, 24, (int) need);
+                    encoder.writeToTexture(t, d, 0, 0, x, y, w, rows);
                     encoded = true;
                 } else if (subop == RES_DESTROY_TEXTURE) {
                     destroyTexture(handle);
@@ -1041,7 +1077,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (handle == HANDLE_TEX_WHITE) return whiteTexView;
         if (handle == HANDLE_SCENE_COLOR_COPY) return sceneCopyView;
         GpuTextureView v = views.get(handle);
-        if (v == null && (handle == HANDLE_TEX_UI_FONT || handle == HANDLE_TEX_UI_KIT || handle == HANDLE_TEX_UI_ITEM)) {
+        if (v == null && (handle == HANDLE_TEX_UI_FONT || handle == HANDLE_TEX_UI_KIT || handle == HANDLE_TEX_UI_ITEM || handle == HANDLE_TEX_UI_SPRITE)) {
             return whiteTexView;
         }
         return v;
@@ -1145,6 +1181,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         MemorySegment remRec;
         while ((remRec = pendingResources.poll()) != null) markArenaConsumed(remRec);
         pendingScreenshots.clear();
+        iconBaker.close();
         mainColorView = null;
         mainDepthView = null;
         for (CompiledRenderPipeline p : pipelines.values()) p.close();

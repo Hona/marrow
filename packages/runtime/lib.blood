@@ -6300,6 +6300,31 @@ priv fn preload_vanilla_jar_scan(
     preload_register_jar_icon_indices(mut ctx, raw, arch, blocks_leg, mut icon_count, max_icons)
 }
 
+// Clears cached item-icon UVs and preloads only .clot GUI sprites and default font JSON when the
+// live Renderpearl host bakes item/block icons on demand via RES_BAKE_ITEM_ICON (skips scanning client.jar).
+priv fn preload_ui_sprites_for_mrhi(mut core: RuntimeCore, mut ctx: ui.UiContext) needs { sys.SysC } {
+    core.ui_icons_dirty = false
+    ui.clear_icon_cache(mut ctx)
+    ui.clear_item_icon_uv_layers(mut ctx)
+    let has_clot: bool = false
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        if core.clot_addrs[s] != 0u64 && core.clot_lens[s] != 0u64 {
+            has_clot = true
+            break
+        }
+        s += 1u64
+    }
+    if has_clot {
+        let atlas_cache: SlotAtlasCache = slot_atlas_cache_new()
+        let sprite_count: u32 = 0u32
+        preload_clot_gui_sprites(mut ctx, core.clot_addrs, core.clot_lens, mut atlas_cache, mut sprite_count)
+        if core.mc_font_default_json.len() == 0u64 && !ctx.use_unicode_atlas {
+            try_load_clot_default_font_json(core, mut ctx)
+        }
+    }
+}
+
 /// Lazily populates `ctx`'s owned `2048x2048` `uItem` atlas with showcase/mod item
 /// icons and GUI sprites from mounted `.clot` slots (slot-0 precedence) and vanilla
 /// item/block textures from `core.mc_jar_path` when `core.ui_icons_dirty` is set.
@@ -7605,7 +7630,11 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             let ctx_begin_sl68: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_begin_bx68)
             if !hud_hidden && core.ui_icons_dirty {
                 rt_gl_aux_invalidate_icons()
-                preload_ui_icons(mut core, mut ctx_begin_sl68[0u64])
+                if !core.gl_ready && rt_mrhi_reset_ui_icon_slots_if_live(bh) {
+                    preload_ui_sprites_for_mrhi(mut core, mut ctx_begin_sl68[0u64])
+                } else {
+                    preload_ui_icons(mut core, mut ctx_begin_sl68[0u64])
+                }
             }
             if !hud_hidden {
                 rt_gl_aux_stage_missing_icons(core, mut ctx_begin_sl68[0u64])

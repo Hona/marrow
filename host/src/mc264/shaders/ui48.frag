@@ -1,10 +1,11 @@
 #version 450
-layout(set = 0, binding = 1) uniform sampler2D u1; // uFont (nearest)
-layout(set = 0, binding = 2) uniform sampler2D u2; // uKit  (nearest)
-layout(set = 0, binding = 3) uniform sampler2D u3; // uItem (nearest)
+layout(set = 0, binding = 1) uniform sampler2D u1; // uFont   (nearest; single-page ASCII or 8x4 tiled 512x512 Unicode)
+layout(set = 0, binding = 2) uniform sampler2D u2; // uKit    (nearest)
+layout(set = 0, binding = 3) uniform sampler2D u3; // uItem   (nearest; 64x64 grid of 64x64 baked icons)
+layout(set = 0, binding = 4) uniform sampler2D u4; // uSprite (nearest; 2x2 tiled 2048x2048 custom 2D sprites)
 
 layout(push_constant) uniform UiPush {
-    vec4 viewport; // (logical_w, logical_h, gui_scale, 0)
+    vec4 viewport; // (logical_w, logical_h, gui_scale, font_tiled_flag)
 } pc;
 
 layout(location = 0) in vec2 vLocal;
@@ -25,16 +26,30 @@ float sdRoundedBox(vec2 p, vec2 b, float r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 
-vec4 sampleItemNearest(vec2 uv) {
-    ivec2 texSz = textureSize(u3, 0);
+vec4 sampleTileNearest(sampler2D samp, vec2 uv, ivec2 tileOrigin, ivec2 tileSz) {
+    ivec2 texSz = textureSize(samp, 0);
     if (texSz.x <= 0 || texSz.y <= 0) return vec4(0.0);
-    vec2 fSz = vec2(texSz);
+    ivec2 effSz = min(tileSz, texSz);
+    vec2 fSz = vec2(effSz);
     vec2 uvLo = min(vUvRect.xy, vUvRect.zw);
     vec2 uvHi = max(vUvRect.xy, vUvRect.zw);
-    ivec2 tcMin = clamp(ivec2(floor(uvLo * fSz + 0.5)), ivec2(0), texSz - ivec2(1));
-    ivec2 tcMax = clamp(ivec2(floor(uvHi * fSz + 0.5)) - ivec2(1), tcMin, texSz - ivec2(1));
+    ivec2 tcMin = clamp(ivec2(floor(uvLo * fSz + 0.5)), ivec2(0), effSz - ivec2(1));
+    ivec2 tcMax = clamp(ivec2(floor(uvHi * fSz + 0.5)) - ivec2(1), tcMin, effSz - ivec2(1));
     ivec2 tc = clamp(ivec2(floor(uv * fSz)), tcMin, tcMax);
-    return texelFetch(u3, tc, 0);
+    ivec2 p = clamp(tileOrigin + tc, ivec2(0), texSz - ivec2(1));
+    return texelFetch(samp, p, 0);
+}
+
+vec4 sampleItemOrSprite(vec2 uv) {
+    // ITEM_AUX1_SPRITE_ARRAY (bit 0 of aux1) selects the 2x2 tiled 2048x2048 uSprite mega-atlas.
+    if ((int(vAux.y + 0.5) & 1) != 0) {
+        int layer = int(vStyle.z + 0.5);
+        if (layer < 0 || layer >= 4) return vec4(0.0);
+        ivec2 origin = ivec2((layer & 1) * 2048, (layer >> 1) * 2048);
+        return sampleTileNearest(u4, uv, origin, ivec2(2048));
+    }
+    ivec2 texSz = textureSize(u3, 0);
+    return sampleTileNearest(u3, uv, ivec2(0), texSz);
 }
 
 void main() {
@@ -47,9 +62,17 @@ void main() {
 
     int flags = int(vStyle.w + 0.5);
 
-    // FLAG_GLYPH (1): bitmap glyph from uFont.
+    // FLAG_GLYPH (1): bitmap glyph from uFont (single-page ASCII, or 8x4 tiled 512x512 Unicode).
     if ((flags & 1) != 0) {
-        vec4 gt = texture(u1, vUv);
+        vec4 gt;
+        if (pc.viewport.w >= 0.5) {
+            int page = int(vStyle.z + 0.5);
+            if (page < 0 || page >= 32) discard;
+            ivec2 origin = ivec2((page & 7) * 512, (page >> 3) * 512);
+            gt = sampleTileNearest(u1, vUv, origin, ivec2(512));
+        } else {
+            gt = texture(u1, vUv);
+        }
         if (gt.a <= 0.001) discard;
         outColor = vec4(vColor.rgb * gt.rgb, vColor.a * gt.a);
         return;
@@ -91,7 +114,7 @@ void main() {
         vec2 uvSpan = vUvRect.zw - vUvRect.xy;
         vec2 localFrac = fract((vLocal + vec2(0.0, vAux.z)) / tile);
         vec2 tuv = vUvRect.xy + localFrac * uvSpan;
-        vec4 texel = ((flags & 8) != 0) ? sampleItemNearest(tuv) : texture(u2, tuv);
+        vec4 texel = ((flags & 8) != 0) ? sampleItemOrSprite(tuv) : texture(u2, tuv);
         vec4 c = texel * vColor;
         if (c.a <= 0.001) discard;
         outColor = c;
@@ -108,7 +131,7 @@ void main() {
 
     // FLAG_ITEM_TEX (8): item/block icon with optional enchantment glint (vColor1).
     if ((flags & 8) != 0) {
-        vec4 texel = sampleItemNearest(vUv);
+        vec4 texel = sampleItemOrSprite(vUv);
         vec4 c = texel * vColor;
         if (vColor1.a > 0.001 && texel.a > 0.001) {
             vec2 guv = vLocal / max(vSize, vec2(1.0));
