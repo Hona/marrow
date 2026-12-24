@@ -5934,7 +5934,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 bs = this.bloodstream;
                 if (bs == null) {
                     bs = new com.marrow.mc264.bloodstream.BloodstreamEngine();
+                    bs.setRuntime(this.runtime);
                     this.worldBridge.setBloodstreamStateSink(bs::applyStatePacket);
+                    this.worldBridge.setBloodstreamZipSink(bs::applyZipPacket);
                     this.bloodstream = bs;
                 }
             }
@@ -5945,6 +5947,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private void closeBloodstream() {
         if (worldBridge != null) {
             worldBridge.setBloodstreamStateSink(null);
+            worldBridge.setBloodstreamZipSink(null);
         }
         com.marrow.mc264.bloodstream.BloodstreamEngine bs = this.bloodstream;
         if (bs != null) {

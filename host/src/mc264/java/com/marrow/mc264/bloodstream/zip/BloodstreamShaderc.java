@@ -42,7 +42,8 @@ public final class BloodstreamShaderc {
     public static final int SPIRV_MAGIC = 0x0723_0203;
     public static final int MIN_SPIRV_BYTES = 20;
     public static final int MAX_SPIRV_BYTES = 16 * 1024 * 1024;
-    private static final String CACHE_SCHEMA = "marrow-bszp-spv-v1";
+    public static final String MACRO_COMPACT_QUAD = "MARROW_COMPACT_QUAD";
+    private static final String CACHE_SCHEMA = "marrow-bszp-spv-v2";
     private static final int MAX_WORKERS = 16;
     private static final HexFormat HEX = HexFormat.of();
     private static final AtomicBoolean LOGGED_CACHE_WARN = new AtomicBoolean();
@@ -120,15 +121,17 @@ public final class BloodstreamShaderc {
         final String label;
         final ShaderType stage;
         final byte[] glslUtf8;
+        final boolean compactQuad;
         volatile byte[] spv;
         volatile String error;
         volatile boolean fromCache;
 
-        ShaderJob(String key, String label, ShaderType stage, byte[] glslUtf8) {
+        ShaderJob(String key, String label, ShaderType stage, byte[] glslUtf8, boolean compactQuad) {
             this.key = key;
             this.label = label;
             this.stage = stage;
             this.glslUtf8 = glslUtf8;
+            this.compactQuad = compactQuad;
         }
     }
 
@@ -144,6 +147,15 @@ public final class BloodstreamShaderc {
      * deduplicating identical shader sources and consulting {@code cacheDir} (when non-null).
      */
     public static BatchResult compileAll(BszpBundle bundle, Path cacheDir, TargetEnv env) {
+        return compileAll(bundle, cacheDir, env, false);
+    }
+
+    /**
+     * Compiles and validates all vertex and fragment shaders in {@code bundle} in parallel.
+     * When {@code compactQuad} is {@code true}, {@code TERRAIN_PULL_264} vertex shaders are
+     * compiled with {@code -DMARROW_COMPACT_QUAD=1} (and keyed separately in the disk cache).
+     */
+    public static BatchResult compileAll(BszpBundle bundle, Path cacheDir, TargetEnv env, boolean compactQuad) {
         Objects.requireNonNull(bundle, "bundle");
         Objects.requireNonNull(env, "env");
         long t0 = System.nanoTime();
@@ -161,20 +173,21 @@ public final class BloodstreamShaderc {
         MessageDigest md = newSha256();
         for (int i = 0; i < passCount; i++) {
             BszpBundle.Pass p = passes.get(i);
+            boolean vsCq = compactQuad && p.vertexMode() == BszpBundle.VERTEX_MODE_TERRAIN_PULL_264;
             byte[] vsBytes = p.vsGlsl().getBytes(StandardCharsets.UTF_8);
-            String vsKey = hashKey(md, env, ShaderType.VERTEX, "main", vsBytes);
+            String vsKey = hashKey(md, env, ShaderType.VERTEX, "main", vsBytes, vsCq);
             ShaderJob vj = unique.get(vsKey);
             if (vj == null) {
-                vj = new ShaderJob(vsKey, p.name() + ".vert", ShaderType.VERTEX, vsBytes);
+                vj = new ShaderJob(vsKey, p.name() + ".vert", ShaderType.VERTEX, vsBytes, vsCq);
                 unique.put(vsKey, vj);
             }
             vsJobs[i] = vj;
 
             byte[] fsBytes = p.fsGlsl().getBytes(StandardCharsets.UTF_8);
-            String fsKey = hashKey(md, env, ShaderType.FRAGMENT, "main", fsBytes);
+            String fsKey = hashKey(md, env, ShaderType.FRAGMENT, "main", fsBytes, false);
             ShaderJob fj = unique.get(fsKey);
             if (fj == null) {
-                fj = new ShaderJob(fsKey, p.name() + ".frag", ShaderType.FRAGMENT, fsBytes);
+                fj = new ShaderJob(fsKey, p.name() + ".frag", ShaderType.FRAGMENT, fsBytes, false);
                 unique.put(fsKey, fj);
             }
             fsJobs[i] = fj;
@@ -254,19 +267,26 @@ public final class BloodstreamShaderc {
     public static byte[] compileSingle(
         String label, ShaderType stage, String glsl, Path cacheDir, TargetEnv env
     ) throws ShaderCompileException {
+        return compileSingle(label, stage, glsl, cacheDir, env, false);
+    }
+
+    /** Compiles and validates a single GLSL 450 shader stage, optionally defining {@code MARROW_COMPACT_QUAD=1}. */
+    public static byte[] compileSingle(
+        String label, ShaderType stage, String glsl, Path cacheDir, TargetEnv env, boolean compactQuad
+    ) throws ShaderCompileException {
         Objects.requireNonNull(label, "label");
         Objects.requireNonNull(stage, "stage");
         Objects.requireNonNull(glsl, "glsl");
         Objects.requireNonNull(env, "env");
         byte[] utf8 = glsl.getBytes(StandardCharsets.UTF_8);
-        String key = hashKey(newSha256(), env, stage, "main", utf8);
+        String key = hashKey(newSha256(), env, stage, "main", utf8, compactQuad);
         if (cacheDir != null) {
             byte[] cached = readCache(cacheDir, key);
             if (cached != null) {
                 return cached;
             }
         }
-        ShaderJob job = new ShaderJob(key, label, stage, utf8);
+        ShaderJob job = new ShaderJob(key, label, stage, utf8, compactQuad);
         runWorker(List.of(job), new AtomicInteger(0), cacheDir, env);
         if (job.error != null || job.spv == null) {
             throw new ShaderCompileException("Failed to compile " + label + ": " + job.error);
@@ -324,22 +344,17 @@ public final class BloodstreamShaderc {
     private static void runWorker(List<ShaderJob> jobs, AtomicInteger cursor, Path cacheDir, TargetEnv env) {
         long compiler = 0L;
         long options = 0L;
+        long optionsCompact = 0L;
         long spvCtx = 0L;
         ByteBuffer entryBuf = null;
         try {
             compiler = Shaderc.shaderc_compiler_initialize();
-            options = Shaderc.shaderc_compile_options_initialize();
+            options = createOptions(env, false);
             spvCtx = SPV.spvContextCreate(env.spvEnv);
             if (compiler == 0L || options == 0L || spvCtx == 0L) {
                 failRemaining(jobs, cursor, "failed to initialize native shaderc/SPIRV-Tools context");
                 return;
             }
-            Shaderc.shaderc_compile_options_set_target_env(
-                options, Shaderc.shaderc_target_env_vulkan, env.shadercEnvVersion);
-            Shaderc.shaderc_compile_options_set_target_spirv(options, env.shadercSpirvVersion);
-            Shaderc.shaderc_compile_options_set_optimization_level(
-                options, Shaderc.shaderc_optimization_level_performance);
-            Shaderc.shaderc_compile_options_set_suppress_warnings(options);
             entryBuf = MemoryUtil.memUTF8("main", true);
 
             int n = jobs.size();
@@ -349,14 +364,43 @@ public final class BloodstreamShaderc {
                     break;
                 }
                 ShaderJob job = jobs.get(idx);
-                compileOne(compiler, options, spvCtx, entryBuf, job, cacheDir);
+                long useOpts = options;
+                if (job.compactQuad) {
+                    if (optionsCompact == 0L) {
+                        optionsCompact = createOptions(env, true);
+                        if (optionsCompact == 0L) {
+                            job.error = "failed to initialize compact-quad shaderc options";
+                            continue;
+                        }
+                    }
+                    useOpts = optionsCompact;
+                }
+                compileOne(compiler, useOpts, spvCtx, entryBuf, job, cacheDir);
             }
         } finally {
             if (entryBuf != null) MemoryUtil.memFree(entryBuf);
             if (spvCtx != 0L) SPV.spvContextDestroy(spvCtx);
+            if (optionsCompact != 0L) Shaderc.shaderc_compile_options_release(optionsCompact);
             if (options != 0L) Shaderc.shaderc_compile_options_release(options);
             if (compiler != 0L) Shaderc.shaderc_compiler_release(compiler);
         }
+    }
+
+    private static long createOptions(TargetEnv env, boolean compactQuad) {
+        long opts = Shaderc.shaderc_compile_options_initialize();
+        if (opts == 0L) {
+            return 0L;
+        }
+        Shaderc.shaderc_compile_options_set_target_env(
+            opts, Shaderc.shaderc_target_env_vulkan, env.shadercEnvVersion);
+        Shaderc.shaderc_compile_options_set_target_spirv(opts, env.shadercSpirvVersion);
+        Shaderc.shaderc_compile_options_set_optimization_level(
+            opts, Shaderc.shaderc_optimization_level_performance);
+        Shaderc.shaderc_compile_options_set_suppress_warnings(opts);
+        if (compactQuad) {
+            Shaderc.shaderc_compile_options_add_macro_definition(opts, MACRO_COMPACT_QUAD, "1");
+        }
+        return opts;
     }
 
     private static void failRemaining(List<ShaderJob> jobs, AtomicInteger cursor, String msg) {
@@ -564,7 +608,7 @@ public final class BloodstreamShaderc {
     }
 
     private static String hashKey(
-        MessageDigest md, TargetEnv env, ShaderType stage, String entryPoint, byte[] glslUtf8
+        MessageDigest md, TargetEnv env, ShaderType stage, String entryPoint, byte[] glslUtf8, boolean compactQuad
     ) {
         md.reset();
         md.update(CACHE_SCHEMA.getBytes(StandardCharsets.UTF_8));
@@ -574,6 +618,8 @@ public final class BloodstreamShaderc {
         md.update(stage.name().getBytes(StandardCharsets.UTF_8));
         md.update((byte) 0);
         md.update((byte) Shaderc.shaderc_optimization_level_performance);
+        md.update((byte) 0);
+        md.update(compactQuad ? (byte) 1 : (byte) 0);
         md.update((byte) 0);
         md.update(entryPoint.getBytes(StandardCharsets.UTF_8));
         md.update((byte) 0);

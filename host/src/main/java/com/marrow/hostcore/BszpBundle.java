@@ -1,12 +1,19 @@
 package com.marrow.hostcore;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.CharBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -47,6 +54,19 @@ public final class BszpBundle {
     public static final int BSUV_HEADER_BYTES = 12;
     /** {@code BSUV} per-entry byte length. */
     public static final int BSUV_ENTRY_BYTES = 28;
+
+    /** {@code CMD_MRHI_RESOURCE} sub-op for {@code BSZN} v1 bundle notifications. */
+    public static final int BSZN_SUBOP = 21;
+    /** Reserved {@code MRHI} handle for {@code BSZN} v1 bundle notifications. */
+    public static final int BSZN_HANDLE = 0x4000_0101;
+    /** Little-endian 4-byte magic {@code "BSZN"}. */
+    public static final int BSZN_MAGIC = 0x4E5A_5342;
+    /** Supported {@code BSZN} notification packet version. */
+    public static final int BSZN_VERSION = 1;
+    /** {@code BSZN} fixed header byte length. */
+    public static final int BSZN_HEADER_BYTES = 28;
+    /** Maximum UTF-8 path byte length accepted in a {@code BSZN} packet. */
+    public static final int BSZN_MAX_PATH_BYTES = 4096;
 
     // Hard safety caps for untrusted inputs.
     public static final int MAX_BUNDLE_BYTES = 134_217_728;      // 128 MiB
@@ -784,6 +804,157 @@ public final class BszpBundle {
                 "BSZP trailing bytes: pos=" + r.position() + ", total=" + header.totalBytes);
         }
         return new BszpBundle(header, passes, blockIds, textures, uniforms);
+    }
+
+    /**
+     * Decoded {@code BSZN} v1 inline {@code CMD_MRHI_RESOURCE} notification packet
+     * ({@code subop = 21}). An empty {@code path} (with {@code packIdNum == 0}) unloads the
+     * active {@code .zip} shaderpack.
+     */
+    public record BsznPacket(int seq, int packIdNum, String path) {
+        public boolean isClear() {
+            return path.isEmpty();
+        }
+    }
+
+    /**
+     * Decodes and strictly validates a {@code BSZN} v1 notification packet from {@code buf}'s
+     * remaining bytes without mutating {@code buf}'s position, limit, or byte order.
+     */
+    public static BsznPacket parseBszn(ByteBuffer buf) {
+        Objects.requireNonNull(buf, "buf");
+        int base = buf.position();
+        int rem = buf.remaining();
+        if (rem < BSZN_HEADER_BYTES) {
+            throw new IllegalArgumentException("BSZN truncated header: " + rem + " bytes");
+        }
+        ByteOrder origOrder = buf.order();
+        buf.order(ByteOrder.LITTLE_ENDIAN);
+        try {
+            int subop = buf.getInt(base);
+            if (subop != BSZN_SUBOP) {
+                throw new IllegalArgumentException("BSZN bad subop: " + subop);
+            }
+            int handle = buf.getInt(base + 4);
+            if (handle != BSZN_HANDLE) {
+                throw new IllegalArgumentException("BSZN bad handle: 0x" + Integer.toHexString(handle));
+            }
+            int magic = buf.getInt(base + 8);
+            if (magic != BSZN_MAGIC) {
+                throw new IllegalArgumentException("BSZN bad magic: 0x" + Integer.toHexString(magic));
+            }
+            int version = buf.getInt(base + 12);
+            if (version != BSZN_VERSION) {
+                throw new IllegalArgumentException("BSZN unsupported version: " + version);
+            }
+            int seq = buf.getInt(base + 16);
+            int packIdNum = buf.getInt(base + 20);
+            int pathLen = buf.getInt(base + 24);
+            if (pathLen < 0 || pathLen > BSZN_MAX_PATH_BYTES) {
+                throw new IllegalArgumentException(
+                    "BSZN path_len out of range: " + Integer.toUnsignedString(pathLen));
+            }
+            if ((long) BSZN_HEADER_BYTES + (long) pathLen != rem) {
+                throw new IllegalArgumentException(
+                    "BSZN length mismatch: expected=" + (BSZN_HEADER_BYTES + pathLen) + ", actual=" + rem);
+            }
+            if (pathLen == 0) {
+                if (packIdNum != 0) {
+                    throw new IllegalArgumentException("BSZN clear packet must have pack_id_num=0, got " + packIdNum);
+                }
+                return new BsznPacket(seq, 0, "");
+            }
+            if (packIdNum < BloodstreamStatePacket.ZIP_PACK_ID_BASE) {
+                throw new IllegalArgumentException("BSZN invalid pack_id_num: " + packIdNum);
+            }
+            CharsetDecoder utf8 = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+            String path;
+            try {
+                path = utf8.decode(buf.slice(base + BSZN_HEADER_BYTES, pathLen)).toString();
+            } catch (CharacterCodingException ex) {
+                throw new IllegalArgumentException("BSZN invalid UTF-8 in path", ex);
+            }
+            for (int i = 0; i < path.length(); i++) {
+                char c = path.charAt(i);
+                if (c < 0x20 || c == 0x7F) {
+                    throw new IllegalArgumentException("BSZN path contains control character");
+                }
+            }
+            return new BsznPacket(seq, packIdNum, path);
+        } finally {
+            buf.order(origOrder);
+        }
+    }
+
+    /**
+     * Resolves and validates that {@code rawPath} points to a regular, non-symlink {@code .bszp}
+     * file located directly inside {@code <gameDir>/.marrow/shader-cache/bszp/}, rejecting
+     * traversal, sibling-prefix, nested-directory, symlink, and junction escapes.
+     */
+    public static Path resolveCachedBundlePath(Path gameDir, String rawPath) throws IOException {
+        Objects.requireNonNull(gameDir, "gameDir");
+        Objects.requireNonNull(rawPath, "rawPath");
+        if (rawPath.isEmpty() || rawPath.length() > BSZN_MAX_PATH_BYTES || !rawPath.endsWith(".bszp")) {
+            throw new IllegalArgumentException("BSZN path must be a non-empty .bszp path");
+        }
+        for (int i = 0; i < rawPath.length(); i++) {
+            char c = rawPath.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                throw new IllegalArgumentException("BSZN path contains control character");
+            }
+        }
+        Path absGame = gameDir.toAbsolutePath().normalize();
+        Path cacheRoot = absGame.resolve(".marrow").resolve("shader-cache").resolve("bszp").normalize();
+        if (!Files.isDirectory(cacheRoot, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("BSZP cache directory does not exist or is a symlink");
+        }
+        Path candidate;
+        try {
+            candidate = Path.of(rawPath);
+        } catch (InvalidPathException ex) {
+            throw new IllegalArgumentException("BSZN invalid filesystem path", ex);
+        }
+        Path norm = (candidate.isAbsolute() ? candidate : absGame.resolve(candidate)).toAbsolutePath().normalize();
+        if (!norm.startsWith(cacheRoot) || !cacheRoot.equals(norm.getParent())) {
+            throw new IllegalArgumentException("BSZN path escapes .marrow/shader-cache/bszp");
+        }
+        Path fileName = norm.getFileName();
+        if (fileName == null || !fileName.toString().endsWith(".bszp") || fileName.toString().length() <= 5) {
+            throw new IllegalArgumentException("BSZN invalid .bszp filename");
+        }
+        if (Files.isSymbolicLink(norm) || !Files.isRegularFile(norm, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("BSZP cache entry is missing, not a regular file, or is a symlink");
+        }
+        Path realRoot = cacheRoot.toRealPath();
+        Path realFile = norm.toRealPath();
+        if (!realFile.startsWith(realRoot) || !realRoot.equals(realFile.getParent())) {
+            throw new IllegalArgumentException("BSZN canonical path escapes .marrow/shader-cache/bszp");
+        }
+        return realFile;
+    }
+
+    /**
+     * Strictly validates containment via {@link #resolveCachedBundlePath(Path, String)} and reads
+     * a cached {@code .bszp} bundle bounded by {@link #MAX_BUNDLE_BYTES}.
+     */
+    public static byte[] readCachedBundle(Path gameDir, String rawPath) throws IOException {
+        Path real = resolveCachedBundlePath(gameDir, rawPath);
+        try (FileChannel ch = FileChannel.open(real, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            long sz = ch.size();
+            if (sz < PREAMBLE_BYTES || sz > MAX_BUNDLE_BYTES) {
+                throw new IllegalArgumentException("BSZP cached file size out of range: " + sz);
+            }
+            byte[] data = new byte[(int) sz];
+            ByteBuffer bb = ByteBuffer.wrap(data);
+            while (bb.hasRemaining()) {
+                if (ch.read(bb) < 0) {
+                    throw new IOException("Unexpected EOF reading cached BSZP bundle");
+                }
+            }
+            return data;
+        }
     }
 
     /** Decodes and strictly validates a {@code BSUV} v1 custom-uniform packet from a byte array. */

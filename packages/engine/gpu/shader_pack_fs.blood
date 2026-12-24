@@ -547,7 +547,9 @@ priv fn bs_autoscan_shaderpacks_dir_for_dim(
                         if st.active_zip_pack == .Some(slot) {
                             st.pending_zip_pack_id = ""
                         } else if st.active_zip_pack.is_none() {
-                            let _: bool = select_zip_pack(mut st, slot, true)
+                            if select_zip_pack(mut st, slot, true) {
+                                bs_bump_pack_seq(mut st)
+                            }
                         }
                     }
                 }
@@ -583,7 +585,9 @@ priv fn bs_autoscan_shaderpacks_dir_for_dim(
                                     && slot.to_u64() < st.zip_packs.len()
                                     && bs_as_zip_matches_query(st.zip_packs[slot.to_u64()], st.pending_zip_pack_id)
                                 {
-                                    let _: bool = select_zip_pack(mut st, slot, true)
+                                    if select_zip_pack(mut st, slot, true) {
+                                        bs_bump_pack_seq(mut st)
+                                    }
                                 }
                                 added += 1u32
                             },
@@ -1084,4 +1088,224 @@ pub fn sh_run_world_post_fs(
     }
     ensure_programs(mut st, mut g)
     sh_world_post_run_tier_a(mut st, mut g, frame_bytes, main_fbo, main_color, main_depth)
+}
+
+/// `CMD_MRHI_RESOURCE` sub-op for the inline `BSZN` v1 `.bszp` bundle notification packet.
+pub const BSZN_SUBOP: u32 = 21u32
+/// Well-known `MRHI` handle for the `BSZN` v1 `.bszp` bundle notification target.
+pub const BSZN_HANDLE: u32 = 0x4000_0101u32
+/// Little-endian 4-byte magic `"BSZN"` (`0x4E5A5342`).
+pub const BSZN_MAGIC: u32 = 0x4E5A_5342u32
+/// Supported `BSZN` notification packet wire version.
+pub const BSZN_VERSION: u32 = 1u32
+/// Fixed header byte length of a `BSZN` v1 notification packet.
+pub const BSZN_HEADER_BYTES: u64 = 28u64
+/// Maximum UTF-8 path byte length carried by a `BSZN` v1 notification packet.
+pub const BSZN_MAX_PATH_BYTES: u64 = 4096u64
+/// Relative directory under `<game_dir>` holding cached `.bszp` v1 bundles.
+pub const BSZP_CACHE_REL_DIR: str = ".marrow/shader-cache/bszp"
+
+/// Metadata returned when `sh_build_or_load_bszp_cached` resolves a `.bszp` bundle on disk.
+@derive(Eq)
+pub struct BszpCacheOutcome {
+    /// Path to `<game_dir>/.marrow/shader-cache/bszp/<key>.bszp`.
+    pub path: str
+    /// 32-character lowercase hex cache key.
+    pub key: str
+    /// `true` when an existing valid `.bszp` file satisfied the request without rebuilding.
+    pub cache_hit: bool
+    /// Number of lowered passes present in the bundle.
+    pub pass_count: u32
+    /// Number of passes skipped during lowering (`0` on cache hit).
+    pub skipped_count: u32
+    /// Total encoded `.bszp` file size in bytes.
+    pub byte_len: u64
+}
+
+/// Encodes an inline little-endian `BSZN` v1 `CMD_MRHI_RESOURCE` packet (`28 + path.len()` bytes).
+/// Pass `pack_id_num = 0` and `path = ""` to instruct the host to unload the active `.zip` pack.
+/// Returns `.None` when `path` exceeds `BSZN_MAX_PATH_BYTES`, contains ASCII control bytes,
+/// or disagrees with `pack_id_num` (`0` iff `path` is empty, else `>= BS_ZIP_PACK_ID_BASE`).
+pub fn pack_bszn_packet(seq: u32, pack_id_num: u32, path: str) -> Option<Vec<u8>> {
+    let pb: [u8] = path
+    if pb.len() > BSZN_MAX_PATH_BYTES || bs_has_ascii_ctrl(path) {
+        return .None
+    }
+    if pb.len() == 0u64 {
+        if pack_id_num != 0u32 {
+            return .None
+        }
+    } else if pack_id_num < BS_ZIP_PACK_ID_BASE {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BSZN_HEADER_BYTES + pb.len())
+    out.push_u32_le(BSZN_SUBOP)
+    out.push_u32_le(BSZN_HANDLE)
+    out.push_u32_le(BSZN_MAGIC)
+    out.push_u32_le(BSZN_VERSION)
+    out.push_u32_le(seq)
+    out.push_u32_le(pack_id_num)
+    out.push_u32_le(pb.len().to_u32())
+    let i: u64 = 0u64
+    while i < pb.len() {
+        out.push_byte(pb[i])
+        i += 1u64
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn bszp_hash_key_half(
+    seed: u64,
+    pack_id: str,
+    zip_len: u64,
+    zip_hash: u64,
+    dim_id: i32,
+    profile: str,
+) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(seed)
+    let tag: [u8] = "marrow-bszp-cache-v1|iris=1|skip=1|draw=push|cq=1"
+    h.update(tag)
+    let nums: [u8; 32] = [0u8; 32]
+    wire.put_u32_le(mut nums, 0u64, glsl.BSZP_VERSION)
+    wire.put_u32_le(mut nums, 4u64, glsl.VK_RENDERPEARL_MAX_COLOR_ATTACHMENTS)
+    wire.put_u64_le(mut nums, 8u64, zip_len)
+    wire.put_u64_le(mut nums, 16u64, zip_hash)
+    wire.put_i32_le(mut nums, 24u64, dim_id)
+    wire.put_u32_le(mut nums, 28u64, pack_id.len().to_u32())
+    h.update(nums)
+    let pid_b: [u8] = pack_id
+    h.update(pid_b)
+    let sep: [u8; 1] = [0u8]
+    h.update(sep)
+    let prof_b: [u8] = profile
+    h.update(prof_b)
+    h.finish()
+}
+
+/// Computes the deterministic 32-character lowercase hex cache key for a compiled `.bszp` bundle.
+/// Keyed by `BSZP_VERSION`, build options, `pack_id`, archive byte length, archive XXH64 hash,
+/// `dim_id`, and `profile`.
+pub fn bszp_cache_key(
+    pack_id: str,
+    zip_len: u64,
+    zip_hash: u64,
+    dim_id: i32,
+    profile: str,
+) -> str {
+    let h0: u64 = bszp_hash_key_half(0u64, pack_id, zip_len, zip_hash, dim_id, profile)
+    let h1: u64 = bszp_hash_key_half(0x9E37_79B9_7F4A_7C15u64, pack_id, zip_len, zip_hash, dim_id, profile)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    push_hex_u64_be(mut out, h0)
+    push_hex_u64_be(mut out, h1)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn bszp_format_build_err(err: glsl.BszpBuildError, zip_path: str) -> str {
+    match err {
+        .Pack { err: ge } => {
+            let d: StageDiagnostic = glsl_err_to_diagnostic(ge, zip_path)
+            if !d.stage.is_empty() {
+                "${d.stage}: ${d.message}"
+            } else {
+                d.message
+            }
+        },
+        .Lower { stage, err: le } => "lower ${stage}: ${le.message}",
+        .BadTexture { path } => "unsafe or unreadable custom texture '${path}'",
+    }
+}
+
+/// Builds a Renderpearl `BSZP` v1 bundle from `zip_path` (or reuses a validated cached file)
+/// and writes it atomically to `<game_dir>/.marrow/shader-cache/bszp/<key>.bszp`.
+pub fn sh_build_or_load_bszp_cached(
+    game_dir: str,
+    pack_id: str,
+    zip_path: str,
+    dim_id: i32,
+    profile: str,
+) -> Result<BszpCacheOutcome, str> needs { std.sys.Fs } {
+    let gdir: str = game_dir.trim().clone()
+    let zpath: str = zip_path.trim().clone()
+    if gdir.is_empty() {
+        return .Err("missing game_dir for BSZP cache")
+    }
+    if zpath.is_empty() || bs_has_ascii_ctrl(zpath) {
+        return .Err("invalid shaderpack archive path")
+    }
+    if pl_fs_is_dir(zpath) {
+        return .Err("unpacked shaderpack folders are not supported for BSZP; use a .zip archive")
+    }
+    let .Some(zip_bytes) = read_zip_archive_bounded(zpath) else {
+        return .Err("shaderpack archive is missing, empty, unreadable, or exceeds 128 MiB")
+    }
+    let zh: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+    zh.update(zip_bytes.view_of())
+    let zip_hash: u64 = zh.finish()
+    let prof: str = profile.trim().clone()
+    let key: str = bszp_cache_key(pack_id, zip_bytes.len(), zip_hash, dim_id, prof)
+    let cache_dir: str = bs_as_path_join(gdir, BSZP_CACHE_REL_DIR)
+    let out_path: str = bs_as_path_join(cache_dir, "${key}.bszp")
+
+    // Fast cache hit: validate header, version, exact total_bytes, and non-zero pass_count.
+    if bs_as_stat_info(out_path) is .Some((std.sys.FileKind.File, fsz)) {
+        if fsz >= 32u64 && fsz <= glsl.BSZP_MAX_BUNDLE_BYTES {
+            if pl_fs_read_regular(out_path, glsl.BSZP_MAX_BUNDLE_BYTES) is .Some(existing) {
+                if glsl.decode_bszp_header(existing.view_of()) is .Ok(hdr) {
+                    if hdr.version == glsl.BSZP_VERSION
+                        && hdr.total_bytes.to_u64() == existing.len()
+                        && hdr.pass_count > 0u32
+                    {
+                        return .Ok(BszpCacheOutcome {
+                            path: move out_path,
+                            key: move key,
+                            cache_hit: true,
+                            pass_count: hdr.pass_count,
+                            skipped_count: 0u32,
+                            byte_len: existing.len(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let opts: glsl.BszpBuildOpts = glsl.BszpBuildOpts.defaults()
+    opts.is_iris = true
+    opts.max_color_attachments = glsl.VK_RENDERPEARL_MAX_COLOR_ATTACHMENTS
+    opts.skip_failed_passes = true
+    opts.draw_uniform_mode = .PushConstantOrDrawUbo
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let built: glsl.BszpBuildResult = match glsl.build_bszp_from_zip(
+        zip_bytes.view_of(), pack_id, dim_id, prof, no_ov.view_of(), opts,
+    ) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(bszp_format_build_err(e, zpath)),
+    }
+    let pass_count: u32 = built.bundle.passes.len().to_u32()
+    if pass_count == 0u32 {
+        return .Err("no shader passes lowered cleanly to Vulkan GLSL 450")
+    }
+    let byte_len: u64 = built.bytes.len()
+    if byte_len > glsl.BSZP_MAX_BUNDLE_BYTES {
+        return .Err("encoded BSZP bundle exceeds 128 MiB limit")
+    }
+    let skipped_count: u32 = built.skipped_passes.len().to_u32()
+    let write_res: Result<(), str> = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write_atomic(out_path, built.bytes.view_of())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to write cached BSZP bundle atomically"),
+    }
+    if write_res is .Err(msg) {
+        return .Err(move msg)
+    }
+    .Ok(BszpCacheOutcome {
+        path: move out_path,
+        key: move key,
+        cache_hit: false,
+        pass_count,
+        skipped_count,
+        byte_len,
+    })
 }

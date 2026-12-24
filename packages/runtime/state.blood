@@ -1143,6 +1143,22 @@ pub struct RuntimeCore {
     pub shader_prev_drawer_open: bool
     /// Monotonic nanosecond timestamp of the last `HOOK_FRAME_BEGIN` shader transition step.
     pub shader_last_frame_ns: u64
+    /// Monotonic sequence number assigned to emitted `BSZN` v1 `.bszp` notifications.
+    pub bszp_seq: u32
+    /// Deduplication signature (`zidx|id|path|dim|profile`) of the last built or attempted `.bszp`.
+    pub bszp_last_req_sig: str
+    /// `true` when a `BSZN` v1 notification awaits transmission on the client command ring.
+    pub bszp_pending_send: bool
+    /// Numeric pack ID (`1000 + zidx`, or `0` to unload) for the pending `BSZN` notification.
+    pub bszp_pending_pack_num: u32
+    /// Cached `.bszp` file path (or empty string to unload) for the pending `BSZN` notification.
+    pub bszp_pending_path: str
+    /// `true` once a non-empty `BSZN` load notification was delivered to the host in this session.
+    pub bszp_host_has_pack: bool
+    /// Latest `bloodstream.zip_status` string mirrored to `GET /state`.
+    pub shader_zip_status: str
+    /// Latest `bloodstream.zip_error` string mirrored to `GET /state`.
+    pub shader_zip_error: str
 }
 
 /// Constructs an empty `wire.HostFrame`.
@@ -2239,6 +2255,14 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         bsv2_was_trans_active: false,
         shader_prev_drawer_open: false,
         shader_last_frame_ns: 0u64,
+        bszp_seq: 0u32,
+        bszp_last_req_sig: "",
+        bszp_pending_send: false,
+        bszp_pending_pack_num: 0u32,
+        bszp_pending_path: "",
+        bszp_host_has_pack: false,
+        shader_zip_status: "",
+        shader_zip_error: "",
     }
     core.shader_host.active_pack = 0u32
     core.shader_host.committed_pack = 0u32

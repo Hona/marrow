@@ -1,0 +1,150 @@
+namespace gpu
+
+priv fn bszp_t_make_minimal_zip() -> Vec<u8> {
+    let zw: zip.ZipWriter = zip.ZipWriter.new()
+    let vs: str = "#version 120\nvarying vec2 uv;\nvoid main() { uv = gl_MultiTexCoord0.xy; gl_Position = ftransform(); }\n"
+    let fs: str = "#version 120\nuniform sampler2D colortex0;\nvarying vec2 uv;\nvoid main() { gl_FragData[0] = texture2D(colortex0, uv); }\n"
+    let ok: bool = try {
+        zw.add_file("shaders/final.vsh", vs, false)?
+        zw.add_file("shaders/final.fsh", fs, false)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert ok
+    zip.ZipWriter.finish(move zw)
+}
+
+test "bszp_cache_key is deterministic 32-hex and sensitive to every input" {
+    let k0: str = bszp_cache_key("makeup", 1024u64, 0x1122u64, 0i32, "")
+    assert k0.len() == 32u64
+    let kb: [u8] = k0
+    let i: u64 = 0u64
+    while i < kb.len() {
+        let c: u8 = kb[i]
+        assert (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        i += 1u64
+    }
+    assert k0 == bszp_cache_key("makeup", 1024u64, 0x1122u64, 0i32, "")
+    assert k0 != bszp_cache_key("bsl", 1024u64, 0x1122u64, 0i32, "")
+    assert k0 != bszp_cache_key("makeup", 1025u64, 0x1122u64, 0i32, "")
+    assert k0 != bszp_cache_key("makeup", 1024u64, 0x1123u64, 0i32, "")
+    assert k0 != bszp_cache_key("makeup", 1024u64, 0x1122u64, -1i32, "")
+    assert k0 != bszp_cache_key("makeup", 1024u64, 0x1122u64, 0i32, "HIGH")
+}
+
+test "pack_bszn_packet encodes load and clear packets and rejects invalid inputs" {
+    let p: str = "/game/.marrow/shader-cache/bszp/0123456789abcdef0123456789abcdef.bszp"
+    let .Some(load_pkt) = pack_bszn_packet(7u32, 1002u32, p) else {
+        assert false
+        return
+    }
+    assert load_pkt.len() == BSZN_HEADER_BYTES + p.len()
+    assert wire.get_u32_le(load_pkt, 0u64) == BSZN_SUBOP
+    assert wire.get_u32_le(load_pkt, 4u64) == BSZN_HANDLE
+    assert wire.get_u32_le(load_pkt, 8u64) == BSZN_MAGIC
+    assert wire.get_u32_le(load_pkt, 12u64) == BSZN_VERSION
+    assert wire.get_u32_le(load_pkt, 16u64) == 7u32
+    assert wire.get_u32_le(load_pkt, 20u64) == 1002u32
+    assert wire.get_u32_le(load_pkt, 24u64) == p.len().to_u32()
+    assert std.text.from_utf8_lossy(load_pkt.view_of()[28u64..load_pkt.len()]) == p
+
+    let .Some(clr_pkt) = pack_bszn_packet(8u32, 0u32, "") else {
+        assert false
+        return
+    }
+    assert clr_pkt.len() == BSZN_HEADER_BYTES
+    assert wire.get_u32_le(clr_pkt, 20u64) == 0u32
+    assert wire.get_u32_le(clr_pkt, 24u64) == 0u32
+
+    // Rejections: mismatched pack_id_num, control char, oversized path.
+    assert pack_bszn_packet(1u32, 1000u32, "") is .None
+    assert pack_bszn_packet(1u32, 0u32, p) is .None
+    assert pack_bszn_packet(1u32, 999u32, p) is .None
+    assert pack_bszn_packet(1u32, 1000u32, "/game/bad\npath.bszp") is .None
+    let huge: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BSZN_MAX_PATH_BYTES + 1u64)
+    let i: u64 = 0u64
+    while i <= BSZN_MAX_PATH_BYTES {
+        huge.push_byte('a')
+        i += 1u64
+    }
+    assert pack_bszn_packet(1u32, 1000u32, std.text.from_utf8_lossy(huge.view_of())) is .None
+}
+
+test "sh_build_or_load_bszp_cached builds, hits cache, heals corrupt cache, and rejects bad archives" {
+    provide { std.sys.MemFs() } {
+        let gdir: str = "/game"
+        let zdir: str = "/game/shaderpacks"
+        let zpath: str = "/game/shaderpacks/Tiny-Pack-1.0.zip"
+        let zbytes: Vec<u8> = bszp_t_make_minimal_zip()
+        let setup_ok: bool = try {
+            std.sys.Fs.make_dir_all(zdir)?
+            std.sys.Fs.write(zpath, zbytes)?
+            std.sys.Fs.write("/game/shaderpacks/broken.zip", std.bytes.of_str("not a zip"))?
+            std.sys.Fs.make_dir_all("/game/shaderpacks/folderpack/shaders")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert setup_ok
+
+        let .Ok(cold) = sh_build_or_load_bszp_cached(gdir, "tiny-pack-1-0", zpath, 0i32, "") else {
+            assert false
+            return
+        }
+        assert !cold.cache_hit
+        assert cold.pass_count == 1u32
+        assert cold.byte_len > 500u64
+        assert cold.path.starts_with("/game/.marrow/shader-cache/bszp/")
+        assert cold.path.ends_with(".bszp")
+
+        let .Ok(warm) = sh_build_or_load_bszp_cached(gdir, "tiny-pack-1-0", zpath, 0i32, "") else {
+            assert false
+            return
+        }
+        assert warm.cache_hit
+        assert warm.path == cold.path
+        assert warm.byte_len == cold.byte_len
+
+        // Corrupt cached file is detected and rebuilt cleanly.
+        let corrupt_ok: bool = try {
+            std.sys.Fs.write(cold.path, Vec.filled<u8>(64u64, 0u8))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert corrupt_ok
+        let .Ok(healed) = sh_build_or_load_bszp_cached(gdir, "tiny-pack-1-0", zpath, 0i32, "") else {
+            assert false
+            return
+        }
+        assert !healed.cache_hit
+        assert healed.byte_len == cold.byte_len
+
+        // Different dimension produces a distinct cache file.
+        let .Ok(nether) = sh_build_or_load_bszp_cached(gdir, "tiny-pack-1-0", zpath, -1i32, "") else {
+            assert false
+            return
+        }
+        assert !nether.cache_hit
+        assert nether.key != cold.key
+
+        // Broken zip, missing zip, and unpacked folder fail closed with errors.
+        assert sh_build_or_load_bszp_cached(gdir, "broken", "/game/shaderpacks/broken.zip", 0i32, "") is .Err(_)
+        assert sh_build_or_load_bszp_cached(gdir, "missing", "/game/shaderpacks/nope.zip", 0i32, "") is .Err(_)
+        assert sh_build_or_load_bszp_cached(gdir, "folder", "/game/shaderpacks/folderpack", 0i32, "") is .Err(_)
+
+        // apply_host_zip_config matches discovered id, filename with .zip, and stem without .zip.
+        let st: ShaderHostState = ShaderHostState.new()
+        let added: u32 = sh_autoscan_shaderpacks(mut st, gdir, 100u64)
+        assert added == 1u32
+        assert apply_host_zip_config(mut st, "Tiny-Pack-1.0")
+        assert st.active_zip_pack == .Some(0u32)
+        assert bs_active_pack_effective(st) == 1000u32
+        assert (bsv2_flags(st) & (BSV2_FLAG_ACTIVE | BSV2_FLAG_IS_ZIP_PACK)) == (BSV2_FLAG_ACTIVE | BSV2_FLAG_IS_ZIP_PACK)
+        assert apply_host_zip_config(mut st, "")
+        assert st.active_zip_pack is .None
+        assert apply_host_zip_config(mut st, "Tiny-Pack-1.0.zip")
+        assert st.active_zip_pack == .Some(0u32)
+    }
+}

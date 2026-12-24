@@ -43,6 +43,7 @@ final class BloodstreamProfiler implements AutoCloseable {
     private double periodNs;
 
     private final boolean[] slotPending = new boolean[RING_SIZE];
+    private final boolean[] slotTotalOnly = new boolean[RING_SIZE];
     private final long[] lastUs = new long[12]; // total, shadow, gbuf, sky, gi, vol, deferred, trans, taa, bloom, style, final
     private final StringBuilder sb = new StringBuilder(160);
 
@@ -136,6 +137,7 @@ final class BloodstreamProfiler implements AutoCloseable {
         if (activeSlot >= 0) {
             mark(encoder, TS_END);
             if (activeSlot >= 0) {
+                slotTotalOnly[activeSlot] = false;
                 slotPending[activeSlot] = true;
             }
             activeSlot = -1;
@@ -144,6 +146,29 @@ final class BloodstreamProfiler implements AutoCloseable {
         if (runtime != null && now - lastPublishNs >= PUBLISH_INTERVAL_NS) {
             lastPublishNs = now;
             publish(runtime, shadowSections, shadowDraws, emitters);
+        }
+    }
+
+    /** Ends a 2-timestamp (start/end total-only) external {@code .zip} shaderpack frame. */
+    void endZipFrame(
+        CommandEncoder encoder,
+        HostCoreRuntime runtime,
+        int shadowSections,
+        int shadowDraws,
+        boolean forcePublish
+    ) {
+        if (activeSlot >= 0) {
+            mark(encoder, TS_AFTER_SHADOW);
+            if (activeSlot >= 0) {
+                slotTotalOnly[activeSlot] = true;
+                slotPending[activeSlot] = true;
+            }
+            activeSlot = -1;
+        }
+        long now = System.nanoTime();
+        if (runtime != null && (forcePublish || now - lastPublishNs >= PUBLISH_INTERVAL_NS)) {
+            lastPublishNs = now;
+            publish(runtime, shadowSections, shadowDraws, 0);
         }
     }
 
@@ -157,6 +182,16 @@ final class BloodstreamProfiler implements AutoCloseable {
 
     private boolean tryReadSlot(int slot) {
         try {
+            if (slotTotalOnly[slot]) {
+                OptionalLong[] pair = pool.getValues(slot * TS_COUNT, 2);
+                if (pair == null || pair.length < 2 || pair[0] == null || pair[0].isEmpty()
+                    || pair[1] == null || pair[1].isEmpty()) {
+                    return false;
+                }
+                Arrays.fill(lastUs, -1L);
+                lastUs[0] = deltaUs(pair[0].getAsLong(), pair[1].getAsLong());
+                return true;
+            }
             OptionalLong[] vals = pool.getValues(slot * TS_COUNT, TS_COUNT);
             if (vals == null || vals.length < TS_COUNT) {
                 return false;
@@ -233,6 +268,7 @@ final class BloodstreamProfiler implements AutoCloseable {
         lastSampleNs = 0L;
         lastPublishNs = 0L;
         Arrays.fill(slotPending, false);
+        Arrays.fill(slotTotalOnly, false);
         Arrays.fill(lastUs, -1L);
     }
 }

@@ -3,6 +3,7 @@ package com.marrow.mc264.bloodstream.zip;
 import com.marrow.hostcore.BszpBundle;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.mc264.RenderpearlWorldBridge;
+import com.marrow.mc264.TerrainShaderAccel;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -311,6 +312,9 @@ public final class BloodstreamZipRunner implements AutoCloseable {
     private Path activeCacheDir;
     private BloodstreamShaderc.TargetEnv activeEnv = BloodstreamShaderc.TargetEnv.VULKAN_1_0;
     private GpuFormat compiledFinalFormat;
+    private boolean compiledCompactQuad;
+    private int lastShadowSections;
+    private int lastShadowDraws;
 
     // Stage-bucketed passes in canonical order.
     private final List<LoadedPass> allPasses = new ArrayList<>();
@@ -411,7 +415,9 @@ public final class BloodstreamZipRunner implements AutoCloseable {
                 }
             }
 
-            BloodstreamShaderc.BatchResult batch = BloodstreamShaderc.compileAll(parsed, cacheDir, env);
+            boolean compactQuad = TerrainShaderAccel.compactQuadActive;
+            this.compiledCompactQuad = compactQuad;
+            BloodstreamShaderc.BatchResult batch = BloodstreamShaderc.compileAll(parsed, cacheDir, env, compactQuad);
             this.lastCacheHits = batch.cacheHits();
             this.lastCacheMisses = batch.cacheMisses();
             for (String err : batch.errors()) {
@@ -490,6 +496,19 @@ public final class BloodstreamZipRunner implements AutoCloseable {
     /** Clears cached redirected vanilla pipelines (call on {@code F3+T} reload). */
     public void onPipelineCacheChanged() {
         clearRedirectCaches();
+        if (loaded && activeDevice != null && TerrainShaderAccel.compactQuadActive != compiledCompactQuad) {
+            recompileTerrainPasses(activeDevice, TerrainShaderAccel.compactQuadActive);
+        }
+    }
+
+    /** Unloads the active shaderpack while preserving cached block-atlas sprite metadata. */
+    public void unload() {
+        unloadPack();
+    }
+
+    /** Feeds a forward-Z {@code [0, 1]} center-depth sample into {@code centerDepthSmooth}. */
+    public void setCenterDepthSample(float depth01) {
+        uniforms.setCenterDepthSample(depth01);
     }
 
     /** Resets temporal history and marks {@code setup*} passes to re-run (call on world/dimension change). */
@@ -513,6 +532,10 @@ public final class BloodstreamZipRunner implements AutoCloseable {
     public int lastSkippedPassCount() { return lastSkippedPassCount; }
     public String lastError() { return lastError; }
     public BloodstreamZipUniforms.CustomUniformReport lastCustomUniformReport() { return lastCustomReport; }
+    public boolean isCompiledCompactQuad() { return compiledCompactQuad; }
+    public boolean isCloudsOff() { return bundle != null && bundle.header().hasFlag(BszpBundle.FLAG_CLOUDS_OFF); }
+    public int lastShadowSections() { return lastShadowSections; }
+    public int lastShadowDraws() { return lastShadowDraws; }
 
     /**
      * Redirects a vanilla {@link RenderPipeline} while {@link #renderFrame} is executing a
@@ -962,6 +985,12 @@ public final class BloodstreamZipRunner implements AutoCloseable {
         GpuTextureView lmView = mc.gameRenderer.levelLightmap();
         this.frameLightmapView = (lmView != null && !lmView.isClosed()) ? lmView : targets.whiteView;
 
+        // Recompile TERRAIN_PULL_264 vertex shaders if Vessel toggled compact 64 B BakedQuad records.
+        boolean wantCompactQuad = TerrainShaderAccel.compactQuadActive;
+        if (wantCompactQuad != compiledCompactQuad) {
+            recompileTerrainPasses(device, wantCompactQuad);
+        }
+
         // Recompile final pass if swapchain/mainTarget color format changed.
         GpuFormat mainColorFmt = mainColorView.texture().getFormat();
         if (finalPass != null && compiledFinalFormat != mainColorFmt) {
@@ -985,12 +1014,16 @@ public final class BloodstreamZipRunner implements AutoCloseable {
             && (shadowPass != null || shadowSolidPass != null || shadowCutoutPass != null || shadowWaterPass != null);
 
         // Prepare all terrain batches & sequential quad index buffer BEFORE opening render passes.
+        this.lastShadowDraws = 0;
         if (runShadows) {
             prepareShadowTerrainBatches(levelRenderer, camPos.x, camPos.y, camPos.z, tm, useMdi);
+            this.lastShadowSections = shadowSolidBatch.sectionCount()
+                + shadowCutoutBatch.sectionCount() + shadowTransBatch.sectionCount();
         } else {
             shadowSolidBatch.reset();
             shadowCutoutBatch.reset();
             shadowTransBatch.reset();
+            this.lastShadowSections = 0;
         }
         OptionsRenderState opts = mc.gameRenderer.gameRenderState().optionsRenderState;
         prepareMainTerrainBatches(levelRenderer, opts, tm, useMdi);
@@ -1186,7 +1219,7 @@ public final class BloodstreamZipRunner implements AutoCloseable {
         try (RenderPass pass = encoder.createRenderPass(b.build())) {
             pass.setPipeline(pipe);
             bindPassResources(pass, lp, ps, frameAtlasView, frameAtlasSampler);
-            batch.draw(pass, ps.hasTerrainVbuf() ? U_NAME_TVB : null, seqIb, seqIt, maxIndirect, nonZeroFirstInst);
+            lastShadowDraws += batch.draw(pass, ps.hasTerrainVbuf() ? U_NAME_TVB : null, seqIb, seqIt, maxIndirect, nonZeroFirstInst);
         }
     }
 
@@ -1809,6 +1842,40 @@ public final class BloodstreamZipRunner implements AutoCloseable {
             warnOnce("cutspv:" + lp.spec.name(), "cutout GLSL wrap skipped for " + lp.spec.name() + ": " + ex.getMessage());
             return null;
         }
+    }
+
+    private void recompileTerrainPasses(GpuDevice device, boolean compactQuad) {
+        if (bundle == null) return;
+        BszpBundle.Header hdr = bundle.header();
+        GpuFormat mainFmt = compiledFinalFormat != null ? compiledFinalFormat : GpuFormat.RGBA8_UNORM;
+        for (int i = 0; i < allPasses.size(); i++) {
+            LoadedPass old = allPasses.get(i);
+            if (old.spec.vertexMode() != BszpBundle.VERTEX_MODE_TERRAIN_PULL_264) {
+                continue;
+            }
+            try {
+                byte[] newVs = BloodstreamShaderc.compileSingle(
+                    old.spec.name() + ".vert", ShaderType.VERTEX, old.spec.vsGlsl(),
+                    activeCacheDir, activeEnv, compactQuad);
+                LoadedPass rebuilt = prepareLoadedPass(device, hdr, old.spec, newVs, old.fsSpv, mainFmt);
+                if (rebuilt != null) {
+                    old.close();
+                    allPasses.set(i, rebuilt);
+                    passByName.put(old.spec.name(), rebuilt);
+                }
+            } catch (ShaderCompileException | RuntimeException ex) {
+                warnOnce("cq:" + old.spec.name() + ":" + compactQuad,
+                    "failed to recompile " + old.spec.name() + " for compactQuad=" + compactQuad + ": " + ex.getMessage());
+            }
+        }
+        shadowPass = passByName.get("shadow");
+        shadowSolidPass = passByName.get("shadow_solid");
+        shadowCutoutPass = passByName.get("shadow_cutout");
+        shadowWaterPass = passByName.get("shadow_water");
+        terrainPass = passByName.get("gbuffers_terrain");
+        terrainCutoutPass = passByName.get("gbuffers_terrain_cutout");
+        waterPass = passByName.get("gbuffers_water");
+        this.compiledCompactQuad = compactQuad;
     }
 
     private void recompileFinalPass(GpuDevice device, GpuFormat mainColorFmt) {
@@ -2753,6 +2820,7 @@ public final class BloodstreamZipRunner implements AutoCloseable {
         }
 
         boolean isEmpty() { return entryCount == 0; }
+        int sectionCount() { return entryCount; }
         int maxSequentialIndexCount() { return maxSeqIndexCount; }
 
         void add(
@@ -2846,11 +2914,12 @@ public final class BloodstreamZipRunner implements AutoCloseable {
             }
         }
 
-        void draw(
+        int draw(
             RenderPass pass, String tvbUniformName,
             GpuBuffer seqIb, IndexType seqIt, int maxIndirect, boolean nonZeroFirstInst
         ) {
-            if (entryCount == 0 || uploadedInstances == null) return;
+            if (entryCount == 0 || uploadedInstances == null) return 0;
+            int draws = 0;
             if (uploadedWithMdi || nonZeroFirstInst) {
                 pass.setVertexBuffer(0, uploadedInstances);
             }
@@ -2874,6 +2943,7 @@ public final class BloodstreamZipRunner implements AutoCloseable {
                         int chunk = Math.min(rem, maxBatch);
                         long len = (long) chunk * INDIRECT_STRIDE;
                         pass.drawIndexedIndirect(uploadedIndirect.slice(relOff, len), chunk);
+                        draws++;
                         rem -= chunk;
                         relOff += len;
                     }
@@ -2881,15 +2951,18 @@ public final class BloodstreamZipRunner implements AutoCloseable {
                     for (int i = 0; i < count; i++) {
                         int idx = start + i;
                         pass.drawIndexed(flatIndexCount[idx], 1, flatFirstIndex[idx], 0, idx);
+                        draws++;
                     }
                 } else {
                     for (int i = 0; i < count; i++) {
                         int idx = start + i;
                         pass.setVertexBuffer(0, uploadedInstances.slice((long) idx * INSTANCE_STRIDE, INSTANCE_STRIDE));
                         pass.drawIndexed(flatIndexCount[idx], 1, flatFirstIndex[idx], 0, 0);
+                        draws++;
                     }
                 }
             }
+            return draws;
         }
 
         private int findGroup(GpuBuffer vb, GpuBuffer ib, IndexType it, boolean preserveOrder) {

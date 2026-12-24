@@ -159,6 +159,14 @@ public final class BloodstreamStateTest {
         bb.putInt(16, BloodstreamStatePacket.FLAG_ACTIVE | BloodstreamStatePacket.FLAG_IS_ZIP_PACK);
         pkt.parse(bb);
         check(!pkt.shouldRender(), "isZipPack disables shouldRender");
+        check(pkt.wantsZipPack() && pkt.shouldRenderZip(), "isZipPack enables shouldRenderZip");
+        bb.putInt(16, BloodstreamStatePacket.FLAG_ACTIVE | BloodstreamStatePacket.FLAG_IS_ZIP_PACK | BloodstreamStatePacket.FLAG_PEEK_VANILLA);
+        pkt.parse(bb);
+        check(pkt.wantsZipPack() && !pkt.shouldRenderZip(), "peekVanilla disables shouldRenderZip");
+        bb.putInt(16, BloodstreamStatePacket.FLAG_ACTIVE);
+        bb.putInt(24, 1000);
+        pkt.parse(bb);
+        check(!pkt.shouldRender() && pkt.wantsZipPack() && pkt.shouldRenderZip(), "activePack>=1000 routes to zip only");
     }
 
     private static void testRejectionsPreserveState() {

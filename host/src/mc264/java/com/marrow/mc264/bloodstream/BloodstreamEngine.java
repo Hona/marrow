@@ -1,8 +1,10 @@
 package com.marrow.mc264.bloodstream;
 
 import com.marrow.hostcore.BloodstreamStatePacket;
+import com.marrow.hostcore.BszpBundle;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.mc264.RenderpearlWorldBridge;
+import com.marrow.mc264.bloodstream.zip.BloodstreamZipRunner;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -22,8 +24,10 @@ import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Path;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -74,6 +78,10 @@ import org.joml.Vector4f;
 public final class BloodstreamEngine implements AutoCloseable {
     /** Config key advertised on client init so the Blood runtime emits {@code BSV2} packets. */
     public static final String CFG_V2_HOST = "bloodstream.v2_host";
+    /** Ephemeral config key reporting external {@code .zip} shaderpack status. */
+    public static final String CFG_ZIP_STATUS = "bloodstream.zip_status";
+    /** Ephemeral config key reporting the latest external {@code .zip} shaderpack error. */
+    public static final String CFG_ZIP_ERROR = "bloodstream.zip_error";
 
     private static final int FRAME_UBO_BYTES = 1792;
     /** Host-only {@code BsFrame.ctrl.x} bit: {@code voxelLight} is valid and has at least one emitter. */
@@ -134,6 +142,14 @@ public final class BloodstreamEngine implements AutoCloseable {
     private final BloodstreamPipelines pipelines = new BloodstreamPipelines();
     private final BloodstreamShadowPass shadowPass = new BloodstreamShadowPass();
     private final BloodstreamProfiler profiler = new BloodstreamProfiler();
+    private final BloodstreamZipRunner zipRunner = new BloodstreamZipRunner();
+    private volatile HostCoreRuntime lastRuntime;
+    private volatile boolean zipWanted;
+    private volatile boolean zipReady;
+    private volatile BszpBundle.BsznPacket pendingBszn;
+    private int lastQueuedBsznSeq;
+    private volatile int loadedZipPackNum;
+    private boolean zipRenderFailed;
 
     // Reusable zero-alloc main-camera terrain batches.
     private final BloodstreamTerrainBatch gbufSolidBatch = new BloodstreamTerrainBatch();
@@ -204,7 +220,7 @@ public final class BloodstreamEngine implements AutoCloseable {
 
     /** Fast volatile check used by render hooks (zero lock, zero allocation). */
     public boolean isActive() {
-        return active && !unsupportedDepthFormat && !pipelines.isCompileFailed();
+        return !unsupportedDepthFormat && ((active && !pipelines.isCompileFailed()) || (zipWanted && zipReady));
     }
 
     /** Returns {@code true} when vanilla OIT should be bypassed (Bloodstream active). */
@@ -228,36 +244,174 @@ public final class BloodstreamEngine implements AutoCloseable {
                 return false;
             }
             int pcs = incomingState.packChangeSeq();
+            boolean wantNative = incomingState.shouldRender();
+            boolean wantZip = incomingState.shouldRenderZip();
             if (pcs != lastIncomingPackChangeSeq) {
                 lastIncomingPackChangeSeq = pcs;
                 // Only time live in-world swaps after the first rendered frame (avoids title-screen boot delay).
-                if (lastRenderedPackChangeSeq >= 0 && incomingState.shouldRender()) {
+                if (lastRenderedPackChangeSeq >= 0 && (wantNative || wantZip)) {
                     pendingSwapStartNs = now;
                 } else {
                     pendingSwapStartNs = 0L;
                 }
-            } else if (!incomingState.shouldRender()) {
+            } else if (!wantNative && !wantZip) {
                 pendingSwapStartNs = 0L;
             }
             stateDirty = true;
-            active = incomingState.shouldRender() && !unsupportedDepthFormat && !pipelines.isCompileFailed();
+            active = wantNative && !unsupportedDepthFormat && !pipelines.isCompileFailed();
+            zipWanted = wantZip && !unsupportedDepthFormat;
+            if (wantZip && loadedZipPackNum != 0
+                && incomingState.activePack() >= BloodstreamStatePacket.ZIP_PACK_ID_BASE
+                && incomingState.activePack() != loadedZipPackNum) {
+                zipReady = false;
+            }
             return true;
         }
+    }
+
+    /** Attaches the host runtime so render-thread {@code BSZN} loads can report status and diagnostics. */
+    public void setRuntime(HostCoreRuntime runtime) {
+        this.lastRuntime = runtime;
+    }
+
+    /**
+     * Parses and queues an inline {@code BSZN} v1 {@code .bszp} bundle notification packet
+     * intercepted by {@link RenderpearlWorldBridge} ({@code subop = 21}). Actual file reading,
+     * SPIR-V compilation, and GPU unload execute on the render thread.
+     */
+    public boolean applyZipPacket(ByteBuffer packet) {
+        final BszpBundle.BsznPacket pkt;
+        try {
+            pkt = BszpBundle.parseBszn(packet);
+        } catch (IllegalArgumentException | NullPointerException ex) {
+            String msg = "Rejected malformed BSZN packet: " + ex.getMessage();
+            System.err.println("[bloodstream-zip] WARN: " + msg);
+            HostCoreRuntime rt = this.lastRuntime;
+            if (rt != null) {
+                rt.diagnostics().warn("BSZ_BAD_BSZN", msg);
+            }
+            return false;
+        }
+        long now = System.nanoTime();
+        synchronized (stateLock) {
+            if (pkt.seq() != 0 && pkt.seq() == lastQueuedBsznSeq) {
+                return true;
+            }
+            lastQueuedBsznSeq = pkt.seq();
+            pendingBszn = pkt;
+            if (pkt.isClear()) {
+                zipReady = false;
+            } else {
+                pendingSwapStartNs = now;
+            }
+        }
+        return true;
+    }
+
+    /** Forwards a validated {@code BSUV} v1 custom-uniform frame packet to the {@code .zip} runner. */
+    public int applyBsuvPacket(ByteBuffer packet) {
+        return zipRunner.applyBsuv(packet);
+    }
+
+    private void applyPendingBszn(Minecraft mc, GpuDevice device, HostCoreRuntime runtime) {
+        BszpBundle.BsznPacket pkt;
+        synchronized (stateLock) {
+            pkt = this.pendingBszn;
+            if (pkt == null) {
+                return;
+            }
+            this.pendingBszn = null;
+        }
+        if (pkt.isClear()) {
+            zipRunner.unload();
+            loadedZipPackNum = 0;
+            zipRenderFailed = false;
+            zipReady = false;
+            return;
+        }
+        if (mc == null || mc.gameDirectory == null || device == null) {
+            failZipLoad(runtime, "missing gameDirectory or GpuDevice for BSZP load");
+            return;
+        }
+        Path gameDir = mc.gameDirectory.toPath();
+        Path cacheDir = gameDir.resolve(".marrow").resolve("shader-cache");
+        final byte[] bytes;
+        try {
+            bytes = BszpBundle.readCachedBundle(gameDir, pkt.path());
+        } catch (IOException | IllegalArgumentException ex) {
+            failZipLoad(runtime, "failed to read cached BSZP bundle: " + ex.getMessage());
+            return;
+        }
+        boolean ok = zipRunner.loadBundle(device, cacheDir, bytes, runtime);
+        if (!ok) {
+            String detail = zipRunner.lastError();
+            failZipLoad(runtime, detail != null && !detail.isBlank() ? detail : "loadBundle returned false");
+            return;
+        }
+        loadedZipPackNum = pkt.packIdNum();
+        zipRenderFailed = false;
+        zipReady = true;
+        profiler.recordSwapUs(Math.round(zipRunner.lastLoadMs() * 1000.0));
+        System.out.printf(java.util.Locale.ROOT,
+            "[bloodstream-zip] Loaded '%s' (pack=%d, profile='%s', passes=%d, skipped=%d, hits=%d, misses=%d, compactQuad=%s, %.1f ms)%n",
+            zipRunner.loadedPackId(), pkt.packIdNum(), zipRunner.loadedProfileName(),
+            zipRunner.lastCompiledPassCount(), zipRunner.lastSkippedPassCount(),
+            zipRunner.lastCacheHits(), zipRunner.lastCacheMisses(),
+            zipRunner.isCompiledCompactQuad(), zipRunner.lastLoadMs());
+        publishZipStatus(runtime, "loaded", "");
+    }
+
+    private void failZipLoad(HostCoreRuntime runtime, String reason) {
+        zipRunner.unload();
+        loadedZipPackNum = 0;
+        zipRenderFailed = true;
+        zipReady = false;
+        String clean = sanitizeZipStatus(reason);
+        System.err.println("[bloodstream-zip] ERROR: " + clean + " (falling back to vanilla)");
+        if (runtime != null) {
+            runtime.diagnostics().error("BSZ_LOAD_FAIL", clean);
+        }
+        publishZipStatus(runtime, "error", clean);
+        profiler.publishError(runtime);
+    }
+
+    private static void publishZipStatus(HostCoreRuntime runtime, String status, String err) {
+        if (runtime == null) {
+            return;
+        }
+        runtime.setConfig(CFG_ZIP_STATUS, status);
+        runtime.setConfig(CFG_ZIP_ERROR, sanitizeZipStatus(err));
+    }
+
+    private static String sanitizeZipStatus(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        int limit = Math.min(raw.length(), 480);
+        StringBuilder sb = new StringBuilder(limit);
+        for (int i = 0; i < limit; i++) {
+            char c = raw.charAt(i);
+            sb.append((c < 0x20 || c == 0x7F) ? ' ' : c);
+        }
+        return sb.toString().trim();
     }
 
     /** Hooked on {@code TextureAtlas.upload} (tail). */
     public void onTextureAtlasUpload(TextureAtlas atlas, SpriteLoader.Preparations prep) {
         materialAtlas.onAtlasUpload(atlas, prep);
+        zipRunner.onBlockAtlasUpload(atlas, prep);
     }
 
     /** Hooked on {@code RenderSystem.setCurrentPipelineCache} (head) for {@code F3+T} reloads. */
     public void onPipelineCacheChanged() {
         pipelines.clearRedirectCaches();
+        zipRunner.onPipelineCacheChanged();
     }
 
     /** Hooked on {@code RenderSystem.getCompiledPipelineNullable} (head, return-if-non-null). */
     public CompiledRenderPipeline redirectPipeline(RenderPipeline pipeline, RenderPassLayout.Subpass subpass) {
-        return pipelines.redirectPipeline(pipeline, subpass);
+        CompiledRenderPipeline zip = zipRunner.redirectPipeline(pipeline, subpass);
+        return zip != null ? zip : pipelines.redirectPipeline(pipeline, subpass);
     }
 
     /** Hooked on {@code ClientLevel.setSkyFlashTime(int)} (head). */
@@ -286,6 +440,7 @@ public final class BloodstreamEngine implements AutoCloseable {
     public void onLevelChanged() {
         voxelLight.markAllDirty();
         shadowPass.invalidateCache();
+        zipRunner.onLevelChanged();
         historyReady = false;
         prevHdrValid = false;
         prevHdrFromFallback = false;
@@ -306,7 +461,7 @@ public final class BloodstreamEngine implements AutoCloseable {
             return;
         }
         syncFrameState();
-        if (!frameState.fxShadows()) {
+        if (!frameState.shouldRender() || !frameState.fxShadows()) {
             return;
         }
         Vec3 pos = camera.position();
@@ -319,13 +474,32 @@ public final class BloodstreamEngine implements AutoCloseable {
      * Halton(2, 3) TAA jitter when active.
      */
     public GpuBufferSlice onProjectionMatrix(Minecraft mc, ProjectionMatrixBuffer buf, Matrix4f proj) {
-        if (!isActive() || mc == null || proj == null) {
+        if (pendingBszn != null && mc != null) {
+            GpuDevice dev = RenderSystem.tryGetDevice();
+            if (dev != null) {
+                applyPendingBszn(mc, dev, lastRuntime);
+            }
+        }
+        if ((!isActive() && !zipWanted) || mc == null || proj == null) {
             hasCapturedProj = false;
             jitterNdcX = 0.0f;
             jitterNdcY = 0.0f;
             return buf.getBuffer(proj);
         }
         syncFrameState();
+        if (frameState.wantsZipPack()) {
+            // External .zip shaderpacks manage their own TAA jitter; capture unjittered projection only.
+            if (frameState.shouldRenderZip()) {
+                unjitteredProj.set(proj);
+                jitteredProj.set(proj);
+                hasCapturedProj = true;
+            } else {
+                hasCapturedProj = false;
+            }
+            jitterNdcX = 0.0f;
+            jitterNdcY = 0.0f;
+            return buf.getBuffer(proj);
+        }
         if (!frameState.shouldRender()) {
             hasCapturedProj = false;
             jitterNdcX = 0.0f;
@@ -376,16 +550,72 @@ public final class BloodstreamEngine implements AutoCloseable {
         GpuBufferSlice fogBuffer,
         boolean hasWaterMask
     ) {
-        if (!isActive() || mc == null || mc.level == null || mc.gameRenderer == null
+        if (runtime != null) {
+            this.lastRuntime = runtime;
+        }
+        if (mc == null || mc.level == null || mc.gameRenderer == null
             || levelRenderer == null || levelRenderState == null || mainTarget == null) {
             return false;
         }
-        syncFrameState();
-        if (!frameState.shouldRender()) {
+        GpuDevice device = RenderSystem.tryGetDevice();
+        if (pendingBszn != null && device != null) {
+            applyPendingBszn(mc, device, runtime);
+        }
+        if (!isActive() && !zipWanted) {
             return false;
         }
-
-        GpuDevice device = RenderSystem.tryGetDevice();
+        syncFrameState();
+        if (frameState.wantsZipPack()) {
+            // Fail closed to vanilla while peeking, loading, mismatched, or after an error;
+            // never fall through to a native Bloodstream v2 preset.
+            if (!frameState.shouldRenderZip() || device == null || !zipReady || zipRenderFailed
+                || !zipRunner.isLoaded()
+                || (loadedZipPackNum != 0 && frameState.activePack() >= BloodstreamStatePacket.ZIP_PACK_ID_BASE
+                    && loadedZipPackNum != frameState.activePack())) {
+                hasCapturedProj = false;
+                return false;
+            }
+            Matrix4f capProj = hasCapturedProj ? unjitteredProj : null;
+            hasCapturedProj = false;
+            boolean packChanged = frameState.packChangeSeq() != lastRenderedPackChangeSeq;
+            CommandEncoder enc = device.createCommandEncoder();
+            profiler.beginFrame(device, enc);
+            boolean ok = false;
+            try {
+                ok = zipRunner.renderFrame(
+                    mc, runtime, levelRenderer, levelRenderState, mainTarget,
+                    preparedFrame, fogBuffer, capProj);
+            } finally {
+                if (ok) {
+                    if (packChanged) {
+                        lastRenderedPackChangeSeq = frameState.packChangeSeq();
+                    }
+                    long swapStart = pendingSwapStartNs;
+                    if (swapStart != 0L) {
+                        pendingSwapStartNs = 0L;
+                        profiler.recordSwapUs((System.nanoTime() - swapStart) / 1000L);
+                    }
+                    profiler.endZipFrame(
+                        enc, runtime, zipRunner.lastShadowSections(), zipRunner.lastShadowDraws(), packChanged);
+                } else {
+                    profiler.endZipFrame(enc, null, 0, 0, false);
+                }
+            }
+            if (!ok) {
+                String err = zipRunner.lastError();
+                if (err != null && !err.isBlank()) {
+                    zipRenderFailed = true;
+                    zipReady = false;
+                    publishZipStatus(runtime, "error", err);
+                    profiler.publishError(runtime);
+                }
+                return false;
+            }
+            return true;
+        }
+        if (!frameState.shouldRender() || pipelines.isCompileFailed()) {
+            return false;
+        }
         GpuTextureView mainColorView = mainTarget.getColorTextureView();
         GpuTextureView mainDepthView = mainTarget.getDepthTextureView();
         int w = mainTarget.width;
@@ -1447,11 +1677,19 @@ public final class BloodstreamEngine implements AutoCloseable {
     @Override
     public void close() {
         active = false;
+        zipWanted = false;
+        zipReady = false;
         synchronized (stateLock) {
             incomingState.reset();
             frameState.reset();
             stateDirty = false;
+            pendingBszn = null;
+            lastQueuedBsznSeq = 0;
         }
+        loadedZipPackNum = 0;
+        zipRenderFailed = false;
+        zipRunner.close();
+        lastRuntime = null;
         gbufSolidBatch.reset();
         gbufCutoutBatch.reset();
         transBatch.reset();

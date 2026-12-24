@@ -4218,7 +4218,25 @@ priv fn apply_pack_and_knobs(
 ) {
     if pack_idx >= 0i32 {
         let pidx: u32 = pack_idx.to_u32()
-        if pidx >= gpu.BS_LOOK_PACK_ID_BASE && pidx < gpu.BS_LOOK_PACK_ID_BASE + gpu.BS_MAX_CUSTOM_LOOKS.to_u32() {
+        if pidx >= gpu.BS_ZIP_PACK_ID_BASE {
+            let zidx: u32 = pidx - gpu.BS_ZIP_PACK_ID_BASE
+            if zidx.to_u64() < core.shader_host.zip_packs.len() {
+                let was_same: bool = core.shader_host.active_zip_pack == .Some(zidx)
+                if gpu.select_zip_pack(mut core.shader_host, zidx, true) && !was_same {
+                    core.bszp_last_req_sig = ""
+                    gpu.bs_bump_pack_seq(mut core.shader_host)
+                }
+            } else if !core.shader_host_scanned {
+                core.shader_host.pending_shaderpacks_scan = true
+            } else {
+                let zerr: str = "zip pack index ${pidx} out of range (discovered ${core.shader_host.zip_packs.len()})"
+                gpu.bs_as_push_log(mut core.shader_host, gpu.BS_AS_LOG_ERROR, "bloodstream: ${zerr}")
+                gpu.quarantine_to_off(mut core.shader_host, zerr)
+                gpu.bs_bump_pack_seq(mut core.shader_host)
+                core.shader_zip_status = "error"
+                core.shader_zip_error = move zerr
+            }
+        } else if pidx >= gpu.BS_LOOK_PACK_ID_BASE && pidx < gpu.BS_LOOK_PACK_ID_BASE + gpu.BS_MAX_CUSTOM_LOOKS.to_u32() {
             let _ok: bool = gpu.bs_select_custom_look_ex(mut core.shader_host, pidx - gpu.BS_LOOK_PACK_ID_BASE, true, instant)
         } else {
             gpu.select_pack_logical(mut core.shader_host, pidx, true, instant)
@@ -4737,6 +4755,8 @@ priv fn drain_agent_actions(
             && ck != CFG_REGISTRY_IDS_DYNAMIC_REGION
             && ck != CFG_BLOODSTREAM_GEOM_DRAWN
             && ck != CFG_BLOODSTREAM_GPU_STATS
+            && ck != CFG_BLOODSTREAM_ZIP_STATUS
+            && ck != CFG_BLOODSTREAM_ZIP_ERROR
             && ck != CFG_GL_HOST_SHADOW_ADDR
             && rt_cfg_would_change(ck, cv)
         let rc: i32 = apply_config_inner(mut core, 0u64, move ck, move cv)
@@ -5121,7 +5141,10 @@ priv fn rt_compute_active_hooks(core: RuntimeCore, mods_meta: Vec<ModMeta>) -> u
         && (core.bsv2_was_active
             || core.bsv2_was_trans_active
             || core.shader_host.state_seq != core.bsv2_last_sent_seq
-            || core.shader_host.drawer_open)
+            || core.shader_host.drawer_open
+            || core.bszp_pending_send
+            || core.bszp_host_has_pack
+            || gpu.has_pending_shaderpacks_scan(core.shader_host))
     {
         mask | wire.HOOK_FRAME_BEGIN
     } else {
@@ -5250,6 +5273,9 @@ priv fn rt_sync_shader_host_tick(
         let _synced_tick: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_c_sl44[0u64], fa_tick, did_scan)
         rt_box_put<HostBridge>(bh, move b_c_bx44)
     }
+    if core.shader_host.v2_host_ready {
+        rt_sync_bszp_zip_fs(mut core, bh)
+    }
     rt_sync_agent_shader_telemetry(mut core)
     rt_flush_shader_host_logs(mut core)
 }
@@ -5360,6 +5386,8 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_BLOODSTREAM_GPU_STATS
         || key == CFG_BLOODSTREAM_LOOKS_LIST
         || key == CFG_BLOODSTREAM_ZIPS_LIST
+        || key == CFG_BLOODSTREAM_ZIP_STATUS
+        || key == CFG_BLOODSTREAM_ZIP_ERROR
         || key == CFG_AGENT_ASSET_RELOAD_RESULT
         || key == CFG_UI_CLIPBOARD
     {
@@ -8281,6 +8309,17 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     }
     if shader_host_on || b_sl58[0u64].shader_cfg_dirty {
         rt_sync_shader_host_cfg(mut core_sl56[0u64], mut b_sl58[0u64])
+        if !core_sl56[0u64].shader_host_scanned
+            && core_sl56[0u64].game_dir.len() > 0u64
+            && (core_sl56[0u64].host_flags & wire.HOST_FLAG_SERVER) == 0u32
+            && (rt_shader_host_active(core_sl56[0u64]) || gpu.has_pending_shaderpacks_scan(core_sl56[0u64].shader_host))
+        {
+            let _scanned_late: u32 = gpu.sh_autoscan_shaderpacks(mut core_sl56[0u64].shader_host, init_bcfg_dir, std.sys.Clock.now())
+            core_sl56[0u64].shader_host_scanned = true
+            rt_publish_shader_catalog_lists(core_sl56[0u64].shader_host, mut b_sl58[0u64])
+            rt_sync_shader_host_cfg(mut core_sl56[0u64], mut b_sl58[0u64])
+            rt_flush_shader_host_logs(mut core_sl56[0u64])
+        }
         core_sl56[0u64].active_hooks_mask = rt_compute_active_hooks_for_bridge(core_sl56[0u64], b_sl58[0u64])
     }
     rt_sync_agent_shader_telemetry(mut core_sl56[0u64])
@@ -8605,7 +8644,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         || hook_bit == wire.HOOK_WORLD_DEFERRED
         || hook_bit == wire.HOOK_WORLD_TRANSLUCENT
     if is_world_stage_hook
-        && core.shader_host.active_zip_pack.is_none()
+        && (core.shader_host.active_zip_pack.is_none() || core.shader_host.v2_host_ready)
         && !has_subscribed_dyn_mods_with(core, hook_bit)
     {
         return if core.agent.quit_requested { wire.OUT_QUIT } else { 0u32 }
@@ -8802,6 +8841,19 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             }
         }
         rt_step_bsv2_frame_begin(mut core, bh, frame_addr, t_start)
+        if core.shader_host.v2_host_ready && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+            let z_was_armed: bool = core.bszp_pending_send
+                || core.bszp_host_has_pack
+                || gpu.has_pending_shaderpacks_scan(core.shader_host)
+            rt_sync_bszp_zip_fs(mut core, bh)
+            let z_routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
+            let zs: bool = rt_emit_bszn_pending(z_routes, mut core)
+            let bs: bool = rt_emit_bsv2_state(z_routes, mut core)
+            if (zs || bs || (z_was_armed && !core.bszp_host_has_pack && !core.bszp_pending_send)) && frame_addr != 0u64 {
+                rt_refresh_active_hooks_mask(mut core, frame_addr)
+            }
+            rt_flush_shader_host_logs(mut core)
+        }
         rt_sync_bridge_pose_and_screen(core, true)
         rt_sync_agent_state_telemetry(mut core)
     } else if hook_bit == wire.HOOK_CLIENT_TICK {
@@ -10398,6 +10450,20 @@ priv fn apply_config_inner(
         }
         core.shader_cfg_seen.insert(CFG_BLOODSTREAM_GPU_STATS.clone(), val.trim().clone())
         return 0i32
+    } else if key == CFG_BLOODSTREAM_ZIP_STATUS || key == CFG_BLOODSTREAM_ZIP_ERROR {
+        let is_err: bool = key == CFG_BLOODSTREAM_ZIP_ERROR
+        if !rt_apply_bs_zip_status_cfg(mut core, is_err, val) {
+            return -2i32
+        }
+        let bh_zs: u64 = bridge_handle()
+        if bh_zs != 0u64 {
+            let b_zs_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_zs)
+            let b_zs_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_zs_bx)
+            b_zs_sl[0u64].config.insert(key.clone(), val.clone())
+            rt_box_put<HostBridge>(bh_zs, move b_zs_bx)
+        }
+        core.shader_cfg_seen.insert(key.clone(), val.trim().clone())
+        return 0i32
     } else if key == "pack" || key == "bloodstream.pack" {
         let trimmed_p: str = val.trim().clone()
         let .Some(p) = rt_parse_pack_cfg_value(trimmed_p) else {
@@ -10420,9 +10486,14 @@ priv fn apply_config_inner(
             } else {
                 false
             }
-            core.shader_host_last_pack_cfg = move trimmed_p
-            let empty_k: Vec<(str, f32)> = Vec.new<(str, f32)>()
-            apply_pack_and_knobs(mut core, p.to_i32(), inst_p, empty_k)
+            if p >= gpu.BS_ZIP_PACK_ID_BASE && (p - gpu.BS_ZIP_PACK_ID_BASE).to_u64() >= core.shader_host.zip_packs.len() {
+                // Defer to rt_sync_shader_host_cfg below (rescan if unscanned, else fail closed with zip_status).
+                core.shader_host_last_pack_cfg = ""
+            } else {
+                core.shader_host_last_pack_cfg = move trimmed_p
+                let empty_k: Vec<(str, f32)> = Vec.new<(str, f32)>()
+                apply_pack_and_knobs(mut core, p.to_i32(), inst_p, empty_k)
+            }
         } else {
             core.init_pack = p.to_i32()
         }
@@ -10809,12 +10880,19 @@ priv fn apply_config_inner(
     let is_bs_cfg_key: bool = (key.starts_with("bloodstream.")
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
         && key != CFG_BLOODSTREAM_LOOKS_LIST
-        && key != CFG_BLOODSTREAM_ZIPS_LIST)
+        && key != CFG_BLOODSTREAM_ZIPS_LIST
+        && key != CFG_BLOODSTREAM_ZIP_STATUS
+        && key != CFG_BLOODSTREAM_ZIP_ERROR)
         || key == "pack"
     let clear_stale_look: bool = core.initialized
         && (key == "bloodstream.pack" || key == "pack")
         && core.shader_host.active_look.is_none()
         && !core.shader_host_last_look_cfg.is_empty()
+    let clear_stale_zip: bool = core.initialized
+        && (key == "bloodstream.pack" || key == "pack")
+        && core.shader_host.active_zip_pack.is_none()
+        && core.shader_host.pending_zip_pack_id.is_empty()
+        && !core.shader_host_last_zip_cfg.is_empty()
     let is_bs_ephem: bool = rt_is_ephemeral_bs_key(key)
     let is_svc_caps_key: bool = key == CFG_HOST_SVC_CAPS_MASK
     let is_world_seed_key: bool = key == CFG_WORLD_SEED
@@ -10893,6 +10971,10 @@ priv fn apply_config_inner(
     if clear_stale_look {
         b_sl87[0u64].config.insert("bloodstream.look", "")
         core.shader_host_last_look_cfg = ""
+    }
+    if clear_stale_zip {
+        b_sl87[0u64].config.insert("bloodstream.zip_pack", "")
+        core.shader_host_last_zip_cfg = ""
     }
     if is_bs_cfg_key {
         b_sl87[0u64].shader_cfg_dirty = true
@@ -10995,6 +11077,8 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_REGISTRY_IDS_DYNAMIC_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
         && key != CFG_BLOODSTREAM_GPU_STATS
+        && key != CFG_BLOODSTREAM_ZIP_STATUS
+        && key != CFG_BLOODSTREAM_ZIP_ERROR
         && key != CFG_GL_HOST_SHADOW_ADDR
         && key != CFG_UI_CLIPBOARD
         && rt_cfg_would_change(key, val)

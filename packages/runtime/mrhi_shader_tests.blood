@@ -611,3 +611,188 @@ test "bsv2 clears drawer_open and peek on disable, quarantine, world load, and d
         }
     }
 }
+
+priv fn bszp_rt_make_test_zip() -> Vec<u8> {
+    let zw: zip.ZipWriter = zip.ZipWriter.new()
+    let vs: str = "#version 120\nvarying vec2 uv;\nvoid main() { uv = gl_MultiTexCoord0.xy; gl_Position = ftransform(); }\n"
+    let fs: str = "#version 120\nuniform sampler2D colortex0;\nvarying vec2 uv;\nvoid main() { gl_FragData[0] = texture2D(colortex0, uv); }\n"
+    let ok: bool = try {
+        zw.add_file("shaders/final.vsh", vs, false)?
+        zw.add_file("shaders/final.fsh", fs, false)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert ok
+    zip.ZipWriter.finish(move zw)
+}
+
+test "bszn v2_host_ready builds cached BSZP on frame 1, tracks dim/profile, unloads, and fails closed" {
+    assert rhi.MRHI_RES_BLOODSTREAM_ZIP == gpu.BSZN_SUBOP
+    assert rhi.MRHI_RES_BLOODSTREAM_ZIP == 21u32
+    assert rhi.MRHI_HANDLE_BLOODSTREAM_ZIP == gpu.BSZN_HANDLE.to_u64()
+    assert rhi.MRHI_HANDLE_BLOODSTREAM_ZIP == 0x4000_0101u64
+
+    let store: ModCfgStore = ModCfgStore.new()
+    assert !mod_cfg_record_set(mut store, "bloodstream", "zip_status", "loaded")
+    assert !mod_cfg_record_set(mut store, "bloodstream", "zip_error", "boom")
+    assert !store.any_dirty
+
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let gdir: str = test_temp_subdir("rt-bszn-zip")
+        let sp_dir: str = "${gdir}/shaderpacks"
+        let zbytes: Vec<u8> = bszp_rt_make_test_zip()
+        let wrote: bool = try {
+            std.sys.Fs.make_dir_all(sp_dir)?
+            std.sys.Fs.write("${sp_dir}/Demo-Pack-1.0.zip", zbytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert wrote
+
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        test_init_offheap_frame(f_addr, 0u64, cmd_addr, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+        raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+
+        rt_shutdown()
+        bsv2_test_scrub_singleton()
+        // Pre-boot config: select by stem without .zip and without explicit enabled=true.
+        assert test_set_cfg(0u64, "game_dir", gdir) == 0i32
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "Demo-Pack-1.0") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer {
+            rt_shutdown()
+            bsv2_test_scrub_singleton()
+            let _c: i32 = test_set_cfg(0u64, "game_dir", "")
+        }
+
+        assert test_set_cfg(0u64, "bloodstream.v2_host", "1") == 0i32
+        while test_pop_cmd_raw(cmd_addr) is .Some(_) {}
+
+        // Frame 1: emits BSZN (subop 21, pack 1000, non-empty .bszp path) and BSV2 (ACTIVE | IS_ZIP_PACK).
+        let _fb1: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let saw_bszn: bool = false
+        let saw_bsv2_zip: bool = false
+        let path1: str = ""
+        let seq1: u32 = 0u32
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, fl, raw)) {
+            if op == wire.CMD_MRHI_RESOURCE && raw.len() >= 28u64 && wire.get_u32_le(raw, 0u64) == 21u32 {
+                assert fl == 0u16
+                assert wire.get_u32_le(raw, 4u64) == 0x4000_0101u32
+                assert wire.get_u32_le(raw, 8u64) == gpu.BSZN_MAGIC
+                assert wire.get_u32_le(raw, 12u64) == 1u32
+                seq1 = wire.get_u32_le(raw, 16u64)
+                assert seq1 >= 1u32
+                assert wire.get_u32_le(raw, 20u64) == 1000u32
+                let plen: u64 = wire.get_u32_le(raw, 24u64).to_u64()
+                assert raw.len() == 28u64 + plen && plen > 0u64
+                path1 = std.text.from_utf8_lossy(raw.view_of()[28u64..raw.len()])
+                assert path1.ends_with(".bszp")
+                saw_bszn = true
+            } else if op == wire.CMD_MRHI_RESOURCE && raw.len() == 512u64 && wire.get_u32_le(raw, 0u64) == 20u32 {
+                let bfl: u32 = wire.get_u32_le(raw, 16u64)
+                if (bfl & gpu.BSV2_FLAG_ACTIVE) != 0u32
+                    && (bfl & gpu.BSV2_FLAG_IS_ZIP_PACK) != 0u32
+                    && wire.get_u32_le(raw, 24u64) == 1000u32
+                {
+                    saw_bsv2_zip = true
+                }
+            }
+        }
+        assert saw_bszn
+        assert saw_bsv2_zip
+
+        // Host reports loaded status -> mirrored to agent GET /state fields.
+        assert test_set_cfg(0u64, "bloodstream.zip_status", "loaded") == 0i32
+        assert test_set_cfg(0u64, "bloodstream.zip_error", "") == 0i32
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            assert cs[0u64].agent.shader_zip_status == "loaded"
+            assert cs[0u64].agent.shader_zip_error == ""
+            assert cs[0u64].agent.active_pack == 1000u32
+            rt_box_put<RuntimeCore>(ch, move cx)
+        }
+
+        // Frame 2 (unchanged): no duplicate BSZN emitted.
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 2u64)
+        let _fb2: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, raw)) {
+            if op == wire.CMD_MRHI_RESOURCE && raw.len() >= 4u64 {
+                assert wire.get_u32_le(raw, 0u64) != 21u32
+            }
+        }
+
+        // Dimension change (-1 Nether) emits a new BSZN with a distinct cache path.
+        raw_write_u32(f_addr + wire.HF_DIMENSION_ID, (-1i32).to_u32())
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 3u64)
+        let _fb3: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let saw_dim: bool = false
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, raw)) {
+            if op == wire.CMD_MRHI_RESOURCE && raw.len() >= 28u64 && wire.get_u32_le(raw, 0u64) == 21u32 {
+                assert wire.get_u32_le(raw, 16u64) > seq1
+                let p2: str = std.text.from_utf8_lossy(raw.view_of()[28u64..raw.len()])
+                assert p2 != path1
+                saw_dim = true
+            }
+        }
+        assert saw_dim
+
+        // Clearing zip_pack emits an unload BSZN (pack_id_num = 0, path_len = 0).
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "") == 0i32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 4u64)
+        let _fb4: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let saw_clear: bool = false
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, raw)) {
+            if op == wire.CMD_MRHI_RESOURCE && raw.len() == 28u64 && wire.get_u32_le(raw, 0u64) == 21u32 {
+                assert wire.get_u32_le(raw, 20u64) == 0u32
+                assert wire.get_u32_le(raw, 24u64) == 0u32
+                saw_clear = true
+            }
+        }
+        assert saw_clear
+
+        // Selecting via bloodstream.pack = 1000 activates the zip pack (cache hit).
+        assert test_set_cfg(0u64, "bloodstream.pack", "1000") == 0i32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 5u64)
+        let _fb5: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let saw_1000: bool = false
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, raw)) {
+            if op == wire.CMD_MRHI_RESOURCE && raw.len() > 28u64 && wire.get_u32_le(raw, 0u64) == 21u32 {
+                assert wire.get_u32_le(raw, 20u64) == 1000u32
+                saw_1000 = true
+            }
+        }
+        assert saw_1000
+
+        // Out-of-range 1099 fails closed to 0 (never clamps to preset 44) and reports error.
+        assert test_set_cfg(0u64, "bloodstream.pack", "1099") == 0i32
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            assert gpu.bs_active_pack_effective(cs[0u64].shader_host) == 0u32
+            assert cs[0u64].agent.shader_zip_status == "error"
+            assert !cs[0u64].agent.shader_zip_error.is_empty()
+            rt_box_put<RuntimeCore>(ch, move cx)
+        }
+
+        // Missing zip_pack fails closed to 0 and records shader_zip_status = "error".
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "DoesNotExist.zip") == 0i32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 6u64)
+        let _fb6: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            assert gpu.bs_active_pack_effective(cs[0u64].shader_host) == 0u32
+            assert cs[0u64].agent.shader_zip_status == "error"
+            assert cs[0u64].agent.shader_zip_error.contains("DoesNotExist.zip")
+            rt_box_put<RuntimeCore>(ch, move cx)
+        }
+    }
+}

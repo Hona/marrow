@@ -152,7 +152,7 @@ test "rhi cmd_buf overflow is transactional and malformed streams fail loudly" {
 }
 
 test "rhi built-in handles including repeat samplers and v32 pipelines are distinct and disjoint" {
-    let handles: [u64; 25] = [
+    let handles: [u64; 27] = [
         MRHI_HANDLE_MAIN_COLOR,
         MRHI_HANDLE_MAIN_DEPTH,
         MRHI_HANDLE_FRAME_UBO,
@@ -178,7 +178,12 @@ test "rhi built-in handles including repeat samplers and v32 pipelines are disti
         MRHI_HANDLE_SAMPLER_LINEAR_REPEAT,
         MRHI_HANDLE_PIPE_V32_CUTOUT,
         MRHI_HANDLE_PIPE_V32_TRANSLUCENT,
+        MRHI_HANDLE_BLOODSTREAM_STATE,
+        MRHI_HANDLE_BLOODSTREAM_ZIP,
     ]
+    assert MRHI_RES_BLOODSTREAM_STATE == 20u32
+    assert MRHI_RES_BLOODSTREAM_ZIP == 21u32
+    assert MRHI_HANDLE_BLOODSTREAM_ZIP == 0x4000_0101u64
     let i: u64 = 0u64
     while i < handles.len() {
         assert handles[i] != 0u64

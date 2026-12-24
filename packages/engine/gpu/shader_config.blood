@@ -686,7 +686,11 @@ pub fn apply_host_zip_config(mut st: ShaderHostState, raw_zip_cfg: str) -> bool 
     if !is_safe_cfg_path(trimmed) {
         return false
     }
-    if find_zip_pack(st, trimmed) is .Some(zidx) {
+    let matched_zip: Option<u32> = match find_zip_pack(st, trimmed) {
+        .Some(i) => .Some(i),
+        .None => bs_as_find_zip_pack(st, trimmed),
+    }
+    if matched_zip is .Some(zidx) {
         if st.active_zip_pack == .Some(zidx) && st.committed_zip_pack == .Some(zidx) {
             return false
         }

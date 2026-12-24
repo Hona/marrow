@@ -12,8 +12,14 @@ pub const CFG_BLOODSTREAM_V2_HOST: str = "bloodstream.v2_host"
 pub const CFG_BLOODSTREAM_LOOKS_LIST: str = "bloodstream.looks_list"
 /// Runtime-to-mod read-only config key listing discovered `.zip` shaderpacks (`"id|name;..."`).
 pub const CFG_BLOODSTREAM_ZIPS_LIST: str = "bloodstream.zips_list"
+/// Ephemeral config key reporting external `.zip` shaderpack lifecycle status.
+pub const CFG_BLOODSTREAM_ZIP_STATUS: str = "bloodstream.zip_status"
+/// Ephemeral config key reporting the latest external `.zip` shaderpack build or load error.
+pub const CFG_BLOODSTREAM_ZIP_ERROR: str = "bloodstream.zip_error"
 /// Maximum accepted byte length for `bloodstream.gpu_stats`.
 pub const MAX_BS_GPU_STATS_BYTES: u64 = 512u64
+/// Maximum accepted byte length for `bloodstream.zip_status` and `bloodstream.zip_error`.
+pub const MAX_BS_ZIP_STATUS_BYTES: u64 = 512u64
 
 /// Returns `true` when an unprefixed `bloodstream.<subkey>` is ephemeral or read-only
 /// and must never be persisted to `<game_dir>/config/bloodstream.bcfg` or `marrow.bcfg`.
@@ -22,6 +28,8 @@ pub fn rt_is_ephemeral_bs_subkey(subkey: str) -> bool {
         || subkey == "gpu_stats"
         || subkey == "looks_list"
         || subkey == "zips_list"
+        || subkey == "zip_status"
+        || subkey == "zip_error"
         || subkey == "reset_knobs"
         || subkey == "drawer_open"
         || subkey == "peek"
@@ -57,6 +65,12 @@ pub fn rt_sync_agent_shader_telemetry(mut core: RuntimeCore) {
     core.agent.shader_peek = core.shader_host.peek_vanilla
     if core.agent.shader_gpu_stats != core.shader_gpu_stats {
         core.agent.shader_gpu_stats = core.shader_gpu_stats.clone()
+    }
+    if core.agent.shader_zip_status != core.shader_zip_status {
+        core.agent.shader_zip_status = core.shader_zip_status.clone()
+    }
+    if core.agent.shader_zip_error != core.shader_zip_error {
+        core.agent.shader_zip_error = core.shader_zip_error.clone()
     }
 }
 
@@ -290,6 +304,8 @@ pub fn rt_sync_shader_host_cfg(
                 core.bsv2_has_sent = false
                 core.bsv2_was_active = false
                 core.bsv2_was_trans_active = false
+                core.bszp_last_req_sig = ""
+                core.bszp_host_has_pack = false
                 gpu.bs_bump_state_seq(mut core.shader_host)
             }
         }
@@ -374,11 +390,25 @@ pub fn rt_sync_shader_host_cfg(
         .None => "",
     }
     let sk_changed: Option<str> = rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.source_kind")
+    let prof_changed: Option<str> = rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.zip_profile")
     if zip_valid && raw_zip != core.shader_host_last_zip_cfg {
         core.shader_host_last_zip_cfg = raw_zip.clone()
+        core.bszp_last_req_sig = ""
+        if raw_zip.is_empty() && core.shader_zip_status == "error" {
+            rt_set_bs_zip_status_with_bridge(mut core, mut b, "idle", "")
+        }
         if gpu.apply_host_zip_config(mut core.shader_host, raw_zip.clone()) && raw_zip.len() == 0u64 {
             core.shader_host_last_pack_cfg = ""
             core.shader_host_last_look_cfg = ""
+        }
+    }
+    if prof_changed is .Some(np) {
+        if np.is_empty() && !core.shader_host.zip_options.profile.is_empty() {
+            gpu.ShaderPackOptions.set_profile(mut core.shader_host.zip_options, "")
+            core.shader_host.last_host_zip_prof_cfg = ""
+            if core.shader_host.active_zip_pack.is_some() {
+                core.shader_host.pending_zip_recompile = true
+            }
         }
     }
     if raw_prof.trim().len() > 0u64 {
@@ -430,10 +460,24 @@ pub fn rt_sync_shader_host_cfg(
             if rt_parse_pack_cfg_value(raw_pack) is .Some(pidx) {
                 let is_look_id: bool = pidx >= gpu.BS_LOOK_PACK_ID_BASE
                     && pidx < gpu.BS_LOOK_PACK_ID_BASE + gpu.BS_MAX_CUSTOM_LOOKS.to_u32()
-                let is_zip_id: bool = pidx >= gpu.BS_ZIP_PACK_ID_BASE
-                    && (pidx - gpu.BS_ZIP_PACK_ID_BASE).to_u64() < core.shader_host.zip_packs.len()
-                if is_zip_id {
-                    let _ok_z: bool = gpu.select_pack_by_id_or_index(mut core.shader_host, raw_pack, pack_instant)
+                if pidx >= gpu.BS_ZIP_PACK_ID_BASE {
+                    if (pidx - gpu.BS_ZIP_PACK_ID_BASE).to_u64() < core.shader_host.zip_packs.len() {
+                        core.bszp_last_req_sig = ""
+                        let _ok_z: bool = gpu.select_pack_by_id_or_index(mut core.shader_host, raw_pack, pack_instant)
+                        if !look_also_changed && !raw_look.is_empty() {
+                            b.config.insert("bloodstream.look", "")
+                            core.shader_host_last_look_cfg = ""
+                        }
+                    } else if !core.shader_host_scanned {
+                        core.shader_host_last_pack_cfg = ""
+                        core.shader_host.pending_shaderpacks_scan = true
+                    } else {
+                        let zerr: str = "zip pack index ${pidx} out of range (discovered ${core.shader_host.zip_packs.len()})"
+                        gpu.bs_as_push_log(mut core.shader_host, gpu.BS_AS_LOG_ERROR, "bloodstream: ${zerr}")
+                        gpu.quarantine_to_off(mut core.shader_host, zerr)
+                        gpu.bs_bump_pack_seq(mut core.shader_host)
+                        rt_set_bs_zip_status_with_bridge(mut core, mut b, "error", zerr)
+                    }
                 } else {
                     let pcnt: u32 = gpu.pack_count()
                     let safe_p: u32 = if is_look_id {
@@ -684,6 +728,7 @@ pub fn rt_emit_bsv2_state(routes: RingRoutes, mut core: RuntimeCore) -> bool nee
             | gpu.BSV2_FLAG_TRANS_ACTIVE
             | gpu.BSV2_FLAG_DRAWER_OPEN
             | gpu.BSV2_FLAG_PEEK_VANILLA
+            | gpu.BSV2_FLAG_IS_ZIP_PACK
         wire.put_u32_le(mut buf, 16u64, cur_flags & (~drop_bits))
         wire.put_u32_le(mut buf, 24u64, 0u32)
         wire.put_f32_le(mut buf, 40u64, 1.0f32)
@@ -756,13 +801,266 @@ pub fn rt_step_bsv2_frame_begin(
         let was_armed: bool = core.bsv2_was_active
             || core.bsv2_was_trans_active
             || core.shader_host.state_seq != core.bsv2_last_sent_seq
+            || core.bszp_pending_send
+            || core.bszp_host_has_pack
         let routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
+        let sent_z: bool = rt_emit_bszn_pending(routes, mut core)
         let sent: bool = rt_emit_bsv2_state(routes, mut core)
-        if sent && was_armed && !rt_shader_host_active(core) {
+        if (sent || sent_z) && was_armed && !rt_shader_host_active(core)
+            && !core.bszp_pending_send && !core.bszp_host_has_pack
+        {
             rt_refresh_active_hooks_mask(mut core, frame_addr)
         }
     }
     rt_flush_shader_host_logs(mut core)
+}
+
+/// Updates `core.shader_zip_status` and `core.shader_zip_error`, mirroring to `core.agent`
+/// and `b.config` without marking `mod_cfg` or `shader_cfg_dirty` dirty.
+priv fn rt_set_bs_zip_status_with_bridge(
+    mut core: RuntimeCore,
+    mut b: HostBridge,
+    status: str,
+    err: str,
+) {
+    if core.shader_zip_status != status {
+        core.shader_zip_status = status.clone()
+    }
+    if core.shader_zip_error != err {
+        core.shader_zip_error = err.clone()
+    }
+    if core.agent.shader_zip_status != status {
+        core.agent.shader_zip_status = status.clone()
+    }
+    if core.agent.shader_zip_error != err {
+        core.agent.shader_zip_error = err.clone()
+    }
+    b.config.insert(CFG_BLOODSTREAM_ZIP_STATUS.clone(), status.clone())
+    b.config.insert(CFG_BLOODSTREAM_ZIP_ERROR.clone(), err.clone())
+    core.shader_cfg_seen.insert(CFG_BLOODSTREAM_ZIP_STATUS.clone(), status.clone())
+    core.shader_cfg_seen.insert(CFG_BLOODSTREAM_ZIP_ERROR.clone(), err.clone())
+}
+
+priv fn rt_set_bs_zip_status(mut core: RuntimeCore, bh: u64, status: str, err: str) needs { RtC } {
+    if bh != 0u64 {
+        let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+        rt_set_bs_zip_status_with_bridge(mut core, mut sl[0u64], status, err)
+        rt_box_put<HostBridge>(bh, move bx)
+        return
+    }
+    if core.shader_zip_status != status {
+        core.shader_zip_status = status.clone()
+    }
+    if core.shader_zip_error != err {
+        core.shader_zip_error = err.clone()
+    }
+    if core.agent.shader_zip_status != status {
+        core.agent.shader_zip_status = status.clone()
+    }
+    if core.agent.shader_zip_error != err {
+        core.agent.shader_zip_error = err.clone()
+    }
+}
+
+/// Stores a host-reported `bloodstream.zip_status` or `bloodstream.zip_error` value on `core`
+/// and `core.agent` without bumping `state_seq` or marking `mod_cfg` dirty.
+pub fn rt_apply_bs_zip_status_cfg(mut core: RuntimeCore, is_error: bool, raw: str) -> bool {
+    if raw.len() > MAX_BS_ZIP_STATUS_BYTES || has_ctrl_char(raw) {
+        return false
+    }
+    if is_error {
+        if core.shader_zip_error != raw {
+            core.shader_zip_error = raw.clone()
+        }
+        if core.agent.shader_zip_error != raw {
+            core.agent.shader_zip_error = raw.clone()
+        }
+    } else {
+        let trimmed: str = raw.trim().clone()
+        if core.shader_zip_status != trimmed {
+            core.shader_zip_status = trimmed.clone()
+        }
+        if core.agent.shader_zip_status != trimmed {
+            core.agent.shader_zip_status = move trimmed
+        }
+    }
+    true
+}
+
+priv fn rt_queue_bszn(mut core: RuntimeCore, pack_id_num: u32, path: str) {
+    core.bszp_seq = if core.bszp_seq == 0xFFFF_FFFFu32 { 1u32 } else { core.bszp_seq + 1u32 }
+    core.bszp_pending_pack_num = pack_id_num
+    core.bszp_pending_path = path.clone()
+    core.bszp_pending_send = true
+}
+
+/// Emits a queued `BSZN` v1 `.bszp` notification packet (`wire.CMD_MRHI_RESOURCE`, `flags = 0`,
+/// sub-op `rhi.MRHI_RES_BLOODSTREAM_ZIP = 21`) when `core.shader_host.v2_host_ready` is `true`.
+pub fn rt_emit_bszn_pending(routes: RingRoutes, mut core: RuntimeCore) -> bool needs { sys.SysC } {
+    if !core.shader_host.v2_host_ready || !core.bszp_pending_send {
+        return false
+    }
+    let .Some(pkt) = gpu.pack_bszn_packet(core.bszp_seq, core.bszp_pending_pack_num, core.bszp_pending_path) else {
+        core.bszp_pending_send = false
+        gpu.bs_as_push_log(mut core.shader_host, gpu.BS_AS_LOG_ERROR, "bloodstream: dropped invalid BSZN notification packet")
+        return false
+    }
+    let ok: bool = if routes.is_dual {
+        if routes.client_cmd == 0u64 {
+            false
+        } else {
+            dual_ring_cmd_push(routes.client_cmd, wire.CMD_MRHI_RESOURCE, 0u16, pkt.view_of())
+        }
+    } else {
+        if routes.legacy_cmd == 0u64 {
+            false
+        } else {
+            legacy_cmd_push(routes.legacy_cmd, wire.CMD_MRHI_RESOURCE, 0u16, pkt.view_of())
+        }
+    }
+    if ok {
+        core.bszp_pending_send = false
+        core.bszp_host_has_pack = !core.bszp_pending_path.is_empty()
+    }
+    ok
+}
+
+/// Resolves any pending `.zip` shaderpack selection, builds or reuses its cached `BSZP` v1 bundle
+/// under `<game_dir>/.marrow/shader-cache/bszp/<key>.bszp`, and queues a `BSZN` v1 notification
+/// (or an unload notification when deselected or on build failure, failing closed to vanilla).
+pub fn rt_sync_bszp_zip_fs(
+    mut core: RuntimeCore,
+    bh: u64,
+) needs { sys.SysC, std.sys.Fs, std.sys.Clock, RtC } {
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 || !core.shader_host.v2_host_ready {
+        return
+    }
+    let has_zip_interest: bool = core.shader_host.active_zip_pack.is_some()
+        || !core.shader_host.pending_zip_pack_id.is_empty()
+        || gpu.has_pending_shaderpacks_scan(core.shader_host)
+        || core.bszp_host_has_pack
+        || !core.bszp_pending_path.is_empty()
+        || !core.bszp_last_req_sig.is_empty()
+    if !has_zip_interest {
+        return
+    }
+
+    let gdir: str = core.game_dir.trim().clone()
+    if gdir.is_empty() && bh != 0u64 {
+        let bx_g: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl_g: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx_g)
+        if sl_g[0u64].config.lookup("game_dir") is .Some(v) {
+            gdir = v.trim().clone()
+        }
+        rt_box_put<HostBridge>(bh, move bx_g)
+    }
+
+    // Ensure shaderpacks/ is scanned before resolving a boot-configured .zip pack on frame 1.
+    let need_scan: bool = !core.shader_host_scanned || gpu.has_pending_shaderpacks_scan(core.shader_host)
+    if need_scan && !gdir.is_empty()
+        && (!core.shader_host.pending_zip_pack_id.is_empty()
+            || core.shader_host.active_zip_pack.is_some()
+            || gpu.has_pending_shaderpacks_scan(core.shader_host))
+    {
+        let _scanned: u32 = gpu.sh_autoscan_shaderpacks(mut core.shader_host, gdir, std.sys.Clock.now())
+        core.shader_host_scanned = true
+        if bh != 0u64 {
+            let bx_s: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl_s: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx_s)
+            rt_publish_shader_catalog_lists(core.shader_host, mut sl_s[0u64])
+            rt_sync_shader_host_cfg(mut core, mut sl_s[0u64])
+            rt_box_put<HostBridge>(bh, move bx_s)
+        }
+    }
+
+    // Resolve or fail-closed any leftover pending_zip_pack_id once scanned.
+    if core.shader_host.active_zip_pack.is_none() && !core.shader_host.pending_zip_pack_id.is_empty() {
+        let wanted: str = core.shader_host.pending_zip_pack_id.clone()
+        if gpu.bs_as_find_zip_pack(core.shader_host, wanted) is .Some(zidx) {
+            if gpu.select_zip_pack(mut core.shader_host, zidx, true) {
+                gpu.bs_bump_pack_seq(mut core.shader_host)
+            }
+        } else if core.shader_host_scanned || gdir.is_empty() {
+            let err: str = "shaderpack not found: ${wanted}"
+            gpu.bs_as_push_log(mut core.shader_host, gpu.BS_AS_LOG_ERROR, "bloodstream: ${err}")
+            gpu.quarantine_to_off(mut core.shader_host, err)
+            gpu.bs_bump_pack_seq(mut core.shader_host)
+            core.bszp_last_req_sig = ""
+            if core.bszp_host_has_pack || !core.bszp_pending_path.is_empty() {
+                rt_queue_bszn(mut core, 0u32, "")
+            }
+            rt_set_bs_zip_status(mut core, bh, "error", err)
+            rt_sync_agent_shader_telemetry(mut core)
+            return
+        }
+    }
+
+    let host_on: bool = rt_shader_host_active(core)
+    let active_z: Option<u32> = if host_on { core.shader_host.active_zip_pack } else { .None }
+    let .Some(zidx) = active_z else {
+        if core.bszp_host_has_pack || !core.bszp_pending_path.is_empty() {
+            rt_queue_bszn(mut core, 0u32, "")
+        }
+        core.bszp_last_req_sig = ""
+        if !core.shader_zip_status.is_empty() && core.shader_zip_status != "error" && core.shader_zip_status != "idle" {
+            rt_set_bs_zip_status(mut core, bh, "idle", "")
+        }
+        return
+    }
+    let zi: u64 = zidx.to_u64()
+    if zi >= core.shader_host.zip_packs.len() {
+        if core.bszp_host_has_pack || !core.bszp_pending_path.is_empty() {
+            rt_queue_bszn(mut core, 0u32, "")
+        }
+        core.bszp_last_req_sig = ""
+        return
+    }
+
+    let dim_id: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
+    let pack_id: str = core.shader_host.zip_packs[zi].id.clone()
+    let zip_path: str = core.shader_host.zip_packs[zi].path.clone()
+    let prof: str = core.shader_host.zip_options.profile.trim().clone()
+    let req_sig: str = "${zidx}|${pack_id}|${zip_path}|${dim_id}|${prof}"
+    if req_sig == core.bszp_last_req_sig && !core.shader_host.pending_zip_recompile {
+        return
+    }
+    core.bszp_last_req_sig = move req_sig
+    core.shader_host.pending_zip_recompile = false
+
+    match gpu.sh_build_or_load_bszp_cached(gdir, pack_id, zip_path, dim_id, prof) {
+        .Ok(out) => {
+            if zi < core.shader_host.zip_packs.len() {
+                core.shader_host.zip_packs[zi].dim_id = dim_id
+                core.shader_host.zip_packs[zi].active_profile = prof.clone()
+                core.shader_host.zip_packs[zi].pass_count = out.pass_count
+            }
+            let pack_num: u32 = gpu.BS_ZIP_PACK_ID_BASE + zidx
+            rt_queue_bszn(mut core, pack_num, out.path)
+            rt_set_bs_zip_status(mut core, bh, "ready", "")
+            gpu.bs_as_push_log(
+                mut core.shader_host,
+                gpu.BS_AS_LOG_INFO,
+                "bloodstream: BSZP ready for '${pack_id}' (dim=${dim_id}, profile='${prof}', passes=${out.pass_count}, skipped=${out.skipped_count}, cached=${out.cache_hit}, bytes=${out.byte_len})",
+            )
+            gpu.bs_bump_state_seq(mut core.shader_host)
+            rt_sync_agent_shader_telemetry(mut core)
+        },
+        .Err(err) => {
+            gpu.bs_as_push_log(
+                mut core.shader_host,
+                gpu.BS_AS_LOG_ERROR,
+                "bloodstream: BSZP build failed for '${pack_id}': ${err}",
+            )
+            gpu.quarantine_to_off(mut core.shader_host, err)
+            gpu.bs_bump_pack_seq(mut core.shader_host)
+            if core.bszp_host_has_pack || !core.bszp_pending_path.is_empty() {
+                rt_queue_bszn(mut core, 0u32, "")
+            }
+            rt_set_bs_zip_status(mut core, bh, "error", err)
+            rt_sync_agent_shader_telemetry(mut core)
+        },
+    }
 }
 
 /// Resets per-session `BSV2` sync and telemetry tracking fields on `core`.
@@ -775,6 +1073,14 @@ pub fn rt_reset_bsv2_session(mut core: RuntimeCore) {
     core.bsv2_was_trans_active = false
     core.shader_prev_drawer_open = false
     core.shader_last_frame_ns = 0u64
+    core.bszp_seq = 0u32
+    core.bszp_last_req_sig = ""
+    core.bszp_pending_send = false
+    core.bszp_pending_pack_num = 0u32
+    core.bszp_pending_path = ""
+    core.bszp_host_has_pack = false
+    core.shader_zip_status = ""
+    core.shader_zip_error = ""
 }
 
 /// Removes ephemeral/session-scoped `bloodstream.*` keys from `b.config` on `rt_shutdown`
@@ -785,6 +1091,8 @@ pub fn rt_clear_ephemeral_bs_bridge_cfg(mut b: HostBridge) {
     let _r1: Option<str> = b.config.remove(CFG_BLOODSTREAM_GPU_STATS)
     let _r2: Option<str> = b.config.remove(CFG_BLOODSTREAM_LOOKS_LIST)
     let _r3: Option<str> = b.config.remove(CFG_BLOODSTREAM_ZIPS_LIST)
+    let _r3a: Option<str> = b.config.remove(CFG_BLOODSTREAM_ZIP_STATUS)
+    let _r3b: Option<str> = b.config.remove(CFG_BLOODSTREAM_ZIP_ERROR)
     let _r4: Option<str> = b.config.remove("bloodstream.drawer_open")
     let _r5: Option<str> = b.config.remove("bloodstream.peek")
     let _r6: Option<str> = b.config.remove("bloodstream.reset_knobs")

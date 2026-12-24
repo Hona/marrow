@@ -464,11 +464,135 @@ public final class BszpBundleTest {
         expectReject(() -> BszpBundle.parseBsuv(badTag), "BSUV invalid type_tag");
     }
 
-    public static void main(String[] args) {
+    private static byte[] buildBszn(int subop, int handle, int magic, int ver, int seq, int packNum, String path) {
+        Writer w = new Writer();
+        w.u32(subop);
+        w.u32(handle);
+        w.u32(magic);
+        w.u32(ver);
+        w.u32(seq);
+        w.u32(packNum);
+        w.str(path);
+        return w.out.toByteArray();
+    }
+
+    private static void testBsznAndPathContainment() throws java.io.IOException {
+        java.nio.file.Path root = java.nio.file.Files.createTempDirectory("marrow-bszn-test-");
+        try {
+            java.nio.file.Path cacheDir = root.resolve(".marrow").resolve("shader-cache").resolve("bszp");
+            java.nio.file.Files.createDirectories(cacheDir);
+            byte[] sample = buildSampleBundle(minimalPngHeader(4, 4), 64, 0, 4, 16);
+            java.nio.file.Path validFile = cacheDir.resolve("0123456789abcdef0123456789abcdef.bszp");
+            java.nio.file.Files.write(validFile, sample);
+
+            // Valid load packet (also verify position/order preservation and forward-slash path).
+            String fwdPath = root.toString() + "/.marrow/shader-cache/bszp/0123456789abcdef0123456789abcdef.bszp";
+            byte[] rawLoad = buildBszn(
+                BszpBundle.BSZN_SUBOP, BszpBundle.BSZN_HANDLE, BszpBundle.BSZN_MAGIC,
+                BszpBundle.BSZN_VERSION, 3, 1001, fwdPath);
+            ByteBuffer bb = ByteBuffer.wrap(rawLoad).order(ByteOrder.BIG_ENDIAN);
+            BszpBundle.BsznPacket lp = BszpBundle.parseBszn(bb);
+            check(bb.position() == 0 && bb.order() == ByteOrder.BIG_ENDIAN, "BSZN buffer preserved");
+            check(lp.seq() == 3 && lp.packIdNum() == 1001 && !lp.isClear() && fwdPath.equals(lp.path()), "BSZN load");
+
+            // Valid clear packet.
+            byte[] rawClr = buildBszn(
+                BszpBundle.BSZN_SUBOP, BszpBundle.BSZN_HANDLE, BszpBundle.BSZN_MAGIC,
+                BszpBundle.BSZN_VERSION, 4, 0, "");
+            BszpBundle.BsznPacket cp = BszpBundle.parseBszn(ByteBuffer.wrap(rawClr));
+            check(cp.isClear() && cp.packIdNum() == 0 && cp.seq() == 4, "BSZN clear");
+
+            // BSZN rejections.
+            expectReject(() -> BszpBundle.parseBszn(ByteBuffer.wrap(new byte[27])), "BSZN short");
+            expectReject(() -> BszpBundle.parseBszn(ByteBuffer.wrap(
+                buildBszn(20, BszpBundle.BSZN_HANDLE, BszpBundle.BSZN_MAGIC, 1, 1, 0, ""))), "BSZN bad subop");
+            expectReject(() -> BszpBundle.parseBszn(ByteBuffer.wrap(
+                buildBszn(21, 0x4000_0100, BszpBundle.BSZN_MAGIC, 1, 1, 0, ""))), "BSZN bad handle");
+            expectReject(() -> BszpBundle.parseBszn(ByteBuffer.wrap(
+                buildBszn(21, BszpBundle.BSZN_HANDLE, 0x1111, 1, 1, 0, ""))), "BSZN bad magic");
+            expectReject(() -> BszpBundle.parseBszn(ByteBuffer.wrap(
+                buildBszn(21, BszpBundle.BSZN_HANDLE, BszpBundle.BSZN_MAGIC, 2, 1, 0, ""))), "BSZN bad version");
+            expectReject(() -> BszpBundle.parseBszn(ByteBuffer.wrap(
+                buildBszn(21, BszpBundle.BSZN_HANDLE, BszpBundle.BSZN_MAGIC, 1, 1, 1000, ""))), "BSZN clear non-zero pack");
+            expectReject(() -> BszpBundle.parseBszn(ByteBuffer.wrap(
+                buildBszn(21, BszpBundle.BSZN_HANDLE, BszpBundle.BSZN_MAGIC, 1, 1, 999, fwdPath))), "BSZN load pack < 1000");
+            expectReject(() -> BszpBundle.parseBszn(ByteBuffer.wrap(
+                buildBszn(21, BszpBundle.BSZN_HANDLE, BszpBundle.BSZN_MAGIC, 1, 1, 1000, "a\0b.bszp"))), "BSZN NUL in path");
+            expectReject(() -> BszpBundle.parseBszn(ByteBuffer.wrap(
+                Arrays.copyOf(rawLoad, rawLoad.length - 1))), "BSZN truncated path");
+            expectReject(() -> BszpBundle.parseBszn(ByteBuffer.wrap(
+                Arrays.copyOf(rawLoad, rawLoad.length + 1))), "BSZN trailing byte");
+            byte[] badUtf8 = rawLoad.clone();
+            badUtf8[28] = (byte) 0xFF;
+            expectReject(() -> BszpBundle.parseBszn(ByteBuffer.wrap(badUtf8)), "BSZN invalid UTF-8");
+            byte[] ovLen = rawLoad.clone();
+            putLe32(ovLen, 24, 0x7FFF_FFFF);
+            expectReject(() -> BszpBundle.parseBszn(ByteBuffer.wrap(ovLen)), "BSZN overflow path_len");
+
+            // Path containment: valid read succeeds (both absolute and mixed-slash).
+            byte[] loaded = BszpBundle.readCachedBundle(root, fwdPath);
+            check(Arrays.equals(loaded, sample), "readCachedBundle matches sample");
+            check(BszpBundle.resolveCachedBundlePath(root, validFile.toString()).equals(validFile.toRealPath()),
+                "resolveCachedBundlePath canonical");
+
+            // Outside / traversal / sibling-prefix / nested / bad extension / tiny file / missing.
+            java.nio.file.Path outside = root.resolve("outside.bszp");
+            java.nio.file.Files.write(outside, sample);
+            java.nio.file.Path siblingDir = root.resolve(".marrow").resolve("shader-cache").resolve("bszp-evil");
+            java.nio.file.Files.createDirectories(siblingDir);
+            java.nio.file.Path sibling = siblingDir.resolve("x.bszp");
+            java.nio.file.Files.write(sibling, sample);
+            java.nio.file.Path nestedDir = cacheDir.resolve("sub");
+            java.nio.file.Files.createDirectories(nestedDir);
+            java.nio.file.Path nested = nestedDir.resolve("x.bszp");
+            java.nio.file.Files.write(nested, sample);
+            java.nio.file.Path badExt = cacheDir.resolve("x.txt");
+            java.nio.file.Files.write(badExt, sample);
+            java.nio.file.Path tiny = cacheDir.resolve("tiny.bszp");
+            java.nio.file.Files.write(tiny, new byte[8]);
+
+            expectPathReject(root, outside.toString(), "outside file");
+            expectPathReject(root, cacheDir.toString() + "/../../../outside.bszp", "dotdot traversal");
+            expectPathReject(root, sibling.toString(), "sibling prefix bszp-evil");
+            expectPathReject(root, nested.toString(), "nested subdir");
+            expectPathReject(root, badExt.toString(), "non-.bszp extension");
+            expectPathReject(root, cacheDir.resolve(".bszp").toString(), "bare .bszp");
+            expectPathReject(root, cacheDir.resolve("missing.bszp").toString(), "missing file");
+            expectPathReject(root, tiny.toString(), "undersized file");
+
+            // Symlink escape (best-effort on Windows without symlink privilege).
+            java.nio.file.Path link = cacheDir.resolve("link.bszp");
+            boolean createdLink = false;
+            try {
+                java.nio.file.Files.createSymbolicLink(link, outside);
+                createdLink = true;
+            } catch (java.io.IOException | UnsupportedOperationException | SecurityException skipped) {
+                // Unprivileged Windows environment cannot create symlinks; skip symlink sub-check.
+            }
+            if (createdLink) {
+                expectPathReject(root, link.toString(), "symlink escape");
+            }
+        } finally {
+            HostSuite.deleteTree(root);
+        }
+    }
+
+    private static void expectPathReject(java.nio.file.Path gameDir, String rawPath, String what) {
+        try {
+            BszpBundle.readCachedBundle(gameDir, rawPath);
+        } catch (java.io.IOException | IllegalArgumentException expected) {
+            checks++;
+            return;
+        }
+        throw new AssertionError("FAIL: expected path rejection for " + what);
+    }
+
+    public static void main(String[] args) throws java.io.IOException {
         HostSuite.expectHostErrors();
         testValidDecode();
         testRejections();
         testBsuv();
+        testBsznAndPathContainment();
         System.out.println("[BszpBundleTest] OK (" + checks + " checks)");
     }
 }

@@ -129,6 +129,8 @@ test "vk450 TerrainPull264 replaces VS inputs, injects UBO fields, and supports 
     assert p.vertex_src.contains("at_velocity = vec3(0.0);")
     assert p.vertex_src.contains("marrow_MultiTexCoord2 = vec4(0.0);")
     assert p.vertex_src.contains("marrow_pull_terrain_vertex();\n    marrow_user_main();")
+    assert p.vertex_src.contains("#ifdef MARROW_COMPACT_QUAD\n")
+    assert p.vertex_src.contains("marrow_tp_unpack_compact_pos")
 
     // old_lighting = true, separate_ao = false keeps brightness and multiplies into RGB.
     let o2: VkLowerOpts = VkLowerOpts.defaults()

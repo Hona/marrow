@@ -168,6 +168,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_BAKE_ITEM_ICON = 13;
     /** {@code CMD_MRHI_RESOURCE} sub-op: 512-byte {@code BSV2} Bloodstream v2 shader state packet. */
     public static final int RES_BLOODSTREAM_STATE = com.marrow.hostcore.BloodstreamStatePacket.SUBOP;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: inline {@code BSZN} v1 {@code .bszp} bundle notification packet. */
+    public static final int RES_BLOODSTREAM_ZIP = com.marrow.hostcore.BszpBundle.BSZN_SUBOP;
     private static final int MAX_MOD_LIGHTS = 16;
     private static final ValueLayout.OfShort I16_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfInt I32_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
@@ -219,6 +221,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private int modLightsCount;
     private double lastCamX, lastCamY, lastCamZ;
     private volatile java.util.function.Consumer<ByteBuffer> bloodstreamStateSink;
+    private volatile java.util.function.Consumer<ByteBuffer> bloodstreamZipSink;
     private GpuBuffer bonesUbo;
     private int ringSlot;
     private boolean worldRingAdvancedThisFrame;
@@ -270,6 +273,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     /** Installs the immediate sink for {@link #RES_BLOODSTREAM_STATE} (512-byte {@code BSV2}) packets. */
     public void setBloodstreamStateSink(java.util.function.Consumer<ByteBuffer> sink) {
         this.bloodstreamStateSink = sink;
+    }
+
+    /** Installs the immediate sink for {@link #RES_BLOODSTREAM_ZIP} ({@code BSZN} v1) packets. */
+    public void setBloodstreamZipSink(java.util.function.Consumer<ByteBuffer> sink) {
+        this.bloodstreamZipSink = sink;
     }
 
     /**
@@ -688,6 +696,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             int sub = bb0.getInt(0);
             if (sub == RES_BLOODSTREAM_STATE) {
                 java.util.function.Consumer<ByteBuffer> sink = this.bloodstreamStateSink;
+                if (sink != null) {
+                    sink.accept(bb0);
+                }
+                markArenaConsumed(record);
+                return;
+            }
+            if (sub == RES_BLOODSTREAM_ZIP) {
+                java.util.function.Consumer<ByteBuffer> sink = this.bloodstreamZipSink;
                 if (sink != null) {
                     sink.accept(bb0);
                 }

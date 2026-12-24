@@ -22,6 +22,8 @@ public final class BloodstreamStatePacket {
     public static final int VERSION = 2;
     /** Exact minimum packet size in bytes (128 x 4-byte words). */
     public static final int PACKET_BYTES = 512;
+    /** Base numeric pack ID for external {@code .zip} shaderpacks ({@code 1000+}). */
+    public static final int ZIP_PACK_ID_BASE = 1000;
 
     /** Byte offset of {@code pp[0..6]} (7 vec4s = 112 B) inside the packet. */
     public static final int PP_OFFSET = 64;
@@ -249,9 +251,19 @@ public final class BloodstreamStatePacket {
     /** Returns {@code true} when {@code (flags & mask) != 0}. */
     public boolean hasFlag(int mask) { return (flags & mask) != 0; }
 
-    /** Returns {@code true} when Bloodstream v2 should render (active, not peeking vanilla, not a zip pack). */
+    /** Returns {@code true} when native Bloodstream v2 should render (active, not peeking vanilla, not a zip pack). */
     public boolean shouldRender() {
-        return valid && active() && !peekVanilla() && !isZipPack();
+        return valid && active() && !peekVanilla() && !wantsZipPack();
+    }
+
+    /** Returns {@code true} when the selected pack is an external {@code .zip} shaderpack ({@code 1000+}). */
+    public boolean wantsZipPack() {
+        return valid && (isZipPack() || activePack >= ZIP_PACK_ID_BASE);
+    }
+
+    /** Returns {@code true} when an external {@code .zip} shaderpack should render (active and not peeking vanilla). */
+    public boolean shouldRenderZip() {
+        return valid && active() && !peekVanilla() && wantsZipPack();
     }
 
     public boolean active() { return (flags & FLAG_ACTIVE) != 0; }

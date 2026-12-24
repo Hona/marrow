@@ -468,6 +468,10 @@ pub struct AgentServer {
     pub shader_peek: bool
     /// Latest comma-separated `bloodstream.gpu_stats` telemetry string (empty when unset).
     pub shader_gpu_stats: str
+    /// Latest external `.zip` shaderpack lifecycle status (`""`, `"idle"`, `"ready"`, `"loaded"`, or `"error"`).
+    pub shader_zip_status: str
+    /// Latest external `.zip` shaderpack build or load error message (empty when healthy).
+    pub shader_zip_error: str
     /// Size of the mapped `.clot` archive in bytes.
     pub clot_bytes: u64
     /// Queued shader pack switch index (`-1` when no switch is pending).
@@ -1504,6 +1508,8 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         shader_split: false,
         shader_peek: false,
         shader_gpu_stats: "",
+        shader_zip_status: "",
+        shader_zip_error: "",
         clot_bytes: 0u64,
         pending_pack: -1i32,
         pending_pack_instant: false,
@@ -1879,6 +1885,8 @@ priv fn is_reserved_state_key(key: str) -> bool {
         || key == "shader_split"
         || key == "shader_peek"
         || key == "shader_gpu_stats"
+        || key == "shader_zip_status"
+        || key == "shader_zip_error"
         || key == "quit_requested"
         || key == "splash_done"
         || key == "active_job_id"
@@ -3407,6 +3415,10 @@ priv fn encode_state_json(
     out.push_str(if srv.shader_peek { "true" } else { "false" })
     out.push_str(",\"shader_gpu_stats\":")
     push_json_str(mut out, srv.shader_gpu_stats, 512u64)
+    out.push_str(",\"shader_zip_status\":")
+    push_json_str(mut out, srv.shader_zip_status, 64u64)
+    out.push_str(",\"shader_zip_error\":")
+    push_json_str(mut out, srv.shader_zip_error, 512u64)
     out.push_str(",\"quit_requested\":")
     out.push_str(if srv.quit_requested { "true" } else { "false" })
     out.push_str(",\"splash_done\":")
@@ -3833,6 +3845,12 @@ priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, 
     }
     if field == "shader_peek" {
         return (if srv.shader_peek { "true" } else { "false" }) == expected
+    }
+    if field == "shader_zip_status" {
+        return srv.shader_zip_status == expected
+    }
+    if field == "shader_zip_error" {
+        return srv.shader_zip_error == expected
     }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
     if field == "active_pack" {

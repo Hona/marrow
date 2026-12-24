@@ -895,6 +895,8 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
                 && !cs.field("shader_split")?.as_bool()?
                 && !cs.field("shader_peek")?.as_bool()?
                 && cs.field("shader_gpu_stats")?.as_str()? == ""
+                && cs.field("shader_zip_status")?.as_str()? == ""
+                && cs.field("shader_zip_error")?.as_str()? == ""
                 && !cs.field("quit_requested")?.as_bool()?
         } catch {
             std.json.Bad { .. } => false,

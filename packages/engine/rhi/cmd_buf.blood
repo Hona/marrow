@@ -101,6 +101,10 @@ pub const MRHI_LOOK_GRADE_PUSH_BYTES: u64 = 32u64
 pub const MRHI_RES_BLOODSTREAM_STATE: u32 = 20u32
 /// Well-known `MRHI` handle identifying the Bloodstream v2 (`BSV2`) state packet target.
 pub const MRHI_HANDLE_BLOODSTREAM_STATE: u64 = 0x4000_0100u64
+/// `CMD_MRHI_RESOURCE` sub-op carrying the inline Bloodstream `BSZN` v1 `.bszp` bundle notification.
+pub const MRHI_RES_BLOODSTREAM_ZIP: u32 = 21u32
+/// Well-known `MRHI` handle identifying the Bloodstream `BSZN` v1 `.bszp` bundle notification target.
+pub const MRHI_HANDLE_BLOODSTREAM_ZIP: u64 = 0x4000_0101u64
 /// Disjoint user-handle namespace prefix for uploaded `Vertex32` mesh vertex buffers (`prefix | mesh_id`).
 pub const MRHI_NS_MESH_VBO: u32 = 0x1000_0000u32
 /// Disjoint user-handle namespace prefix for uploaded `Vertex32` mesh index buffers (`prefix | mesh_id`).

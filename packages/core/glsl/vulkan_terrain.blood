@@ -366,6 +366,14 @@ priv fn vk_push_terrain_pull_fn(
         out.push_str("    return vec4(float(p & 0xFFu), float((p >> 8u) & 0xFFu), float((p >> 16u) & 0xFFu), float((p >> 24u) & 0xFFu)) / 255.0;\n")
         out.push_str("}\n")
     }
+    out.push_str("#ifdef MARROW_COMPACT_QUAD\n")
+    out.push_str("vec3 marrow_tp_unpack_compact_pos(uvec4 b) {\n")
+    out.push_str("    uint ux = b.x & 0x1FFFFFu;\n")
+    out.push_str("    uint uy = ((b.x >> 21u) | (b.y << 11u)) & 0x1FFFFFu;\n")
+    out.push_str("    uint uz = (b.y >> 10u) & 0x1FFFFFu;\n")
+    out.push_str("    return (vec3(float(ux), float(uy), float(uz)) - 1048576.0) * (1.0 / 65536.0);\n")
+    out.push_str("}\n")
+    out.push_str("#endif\n")
     out.push_str("void marrow_pull_terrain_vertex() {\n")
     out.push_str("    int tp_face = gl_VertexIndex >> 2;\n")
     out.push_str("    int tp_corner = gl_VertexIndex & 3;\n")
@@ -375,16 +383,33 @@ priv fn vk_push_terrain_pull_fn(
     out.push_str("    uvec4 tp_d1 = texelFetch(")
     out.push_str(VK_TERRAIN_VBUF_NAME)
     out.push_str(", tp_off);\n")
+    out.push_str("    int tp_pp = int(tp_d1.x);\n")
+    out.push_str("    vec3 tp_base_pos = vec3(float((tp_pp & 0xFF) - 7), float(((tp_pp >> 8) & 0xFF) - 7), float(((tp_pp >> 16) & 0xFF) - 7)) / 15.0;\n")
+    out.push_str("#ifdef MARROW_COMPACT_QUAD\n")
+    out.push_str("    uint tp_sqi = (tp_d1.x >> 24u) | ((tp_d1.y & 0xFFu) << 8u);\n")
+    out.push_str("    int tp_bq_idx = (tp_sqi != 0xFFFFu) ? int(tp_sqi) : int(texelFetch(${VK_TERRAIN_VBUF_NAME}, tp_off + 1).y);\n")
+    out.push_str("    int tp_bq_base = marrow_BufferStartOffsets.y + (tp_bq_idx << 2);\n")
+    out.push_str("#else\n")
     out.push_str("    uvec4 tp_d2 = texelFetch(")
     out.push_str(VK_TERRAIN_VBUF_NAME)
     out.push_str(", tp_off + 1);\n")
-    out.push_str("    int tp_pp = int(tp_d1.x);\n")
-    out.push_str("    vec3 tp_base_pos = vec3(float((tp_pp & 0xFF) - 7), float(((tp_pp >> 8) & 0xFF) - 7), float(((tp_pp >> 16) & 0xFF) - 7)) / 15.0;\n")
     out.push_str("    int tp_bq_base = marrow_BufferStartOffsets.y + int(tp_d2.y) * ")
     out.push_u64(VK_TERRAIN_PER_BAKED_FACE_INCREMENT.to_u64())
     out.push_str(";\n")
+    out.push_str("#endif\n")
 
     if need_quad {
+        out.push_str("#ifdef MARROW_COMPACT_QUAD\n")
+        let cc: u64 = 0u64
+        while cc < 4u64 {
+            out.push_str("    uvec4 tp_cb${cc} = texelFetch(${VK_TERRAIN_VBUF_NAME}, tp_bq_base + ${cc});\n")
+            out.push_str("    vec4 tp_b${cc} = vec4(marrow_tp_unpack_compact_pos(tp_cb${cc}), 0.0);\n")
+            if need_quad_uv || needs.need_uv0 {
+                out.push_str("    vec2 tp_uv${cc} = uintBitsToFloat(tp_cb${cc}.zw);\n")
+            }
+            cc += 1u64
+        }
+        out.push_str("#else\n")
         let inc: u64 = VK_TERRAIN_PER_BAKED_FACE_VERTEX_INCREMENT.to_u64()
         let c: u64 = 0u64
         while c < 4u64 {
@@ -395,6 +420,7 @@ priv fn vk_push_terrain_pull_fn(
             }
             c += 1u64
         }
+        out.push_str("#endif\n")
         out.push_str("    vec3 tp_baked_pos = (tp_corner == 0) ? tp_b0.xyz : ((tp_corner == 1) ? tp_b1.xyz : ((tp_corner == 2) ? tp_b2.xyz : tp_b3.xyz));\n")
         if needs.need_uv0 {
             out.push_str("    vec2 tp_uv = (tp_corner == 0) ? tp_uv0 : ((tp_corner == 1) ? tp_uv1 : ((tp_corner == 2) ? tp_uv2 : tp_uv3));\n")
@@ -445,6 +471,13 @@ priv fn vk_push_terrain_pull_fn(
             out.push_str("    }\n")
         }
     } else {
+        out.push_str("#ifdef MARROW_COMPACT_QUAD\n")
+        out.push_str("    uvec4 tp_cbc = texelFetch(${VK_TERRAIN_VBUF_NAME}, tp_bq_base + tp_corner);\n")
+        out.push_str("    vec3 tp_baked_pos = marrow_tp_unpack_compact_pos(tp_cbc);\n")
+        if needs.need_uv0 {
+            out.push_str("    vec2 tp_uv = uintBitsToFloat(tp_cbc.zw);\n")
+        }
+        out.push_str("#else\n")
         out.push_str("    int tp_ci = tp_bq_base + tp_corner * ")
         out.push_u64(VK_TERRAIN_PER_BAKED_FACE_VERTEX_INCREMENT.to_u64())
         out.push_str(";\n")
@@ -453,6 +486,7 @@ priv fn vk_push_terrain_pull_fn(
         if needs.need_uv0 {
             out.push_str("    vec2 tp_uv = vec2(tp_bc.w, uintBitsToFloat(texelFetch(${VK_TERRAIN_VBUF_NAME}, tp_ci + 1).r));\n")
         }
+        out.push_str("#endif\n")
     }
 
     if needs.need_pos {
@@ -488,7 +522,11 @@ priv fn vk_push_terrain_pull_fn(
         }
     }
     if needs.need_lightmap {
+        out.push_str("#ifdef MARROW_COMPACT_QUAD\n")
+        out.push_str("    uint tp_lc_pair = ((tp_corner >> 1) == 1) ? texelFetch(${VK_TERRAIN_VBUF_NAME}, tp_off + 1).r : tp_d1.w;\n")
+        out.push_str("#else\n")
         out.push_str("    uint tp_lc_pair = ((tp_corner >> 1) == 1) ? tp_d2.r : tp_d1.w;\n")
+        out.push_str("#endif\n")
         out.push_str("    uint tp_lc = (tp_lc_pair >> (16u * (uint(tp_corner) & 1u))) & 0xFFFFu;\n")
         out.push_str("    ivec2 tp_lm = ivec2(int(tp_lc & 0xFFu), int((tp_lc >> 8u) & 0xFFu));\n")
     }
