@@ -57,6 +57,14 @@ export function TopNav() {
               API
             </Link>
             <a
+              href="https://discord.gg/HCqhJH6BFN"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="nav-link"
+            >
+              Discord
+            </a>
+            <a
               href="https://github.com/MarrowMC/marrow"
               target="_blank"
               rel="noopener noreferrer"

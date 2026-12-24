@@ -87,6 +87,12 @@ function getBaseIndex(): BaseSearchIndex {
     makeItem({ id: "act-video", label: "View showcase", group: "Actions", action: { kind: "play-demo" } }),
     makeItem({ id: "act-compare", label: "Compare grading presets", group: "Actions", action: { kind: "compare-shaders" } }),
     makeItem({
+      id: "go-discord",
+      label: "Discord community",
+      group: "External",
+      action: { kind: "external", href: "https://discord.gg/HCqhJH6BFN" },
+    }),
+    makeItem({
       id: "go-gh",
       label: "GitHub repository",
       group: "External",

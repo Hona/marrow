@@ -14,6 +14,9 @@ export function Footer() {
           <Link href="/docs/">Docs</Link>
           <Link href="/api/">API</Link>
           <Link href="/playground/">Playground</Link>
+          <a href="https://discord.gg/HCqhJH6BFN" target="_blank" rel="noopener noreferrer">
+            Discord
+          </a>
           <a href="https://github.com/MarrowMC/marrow" target="_blank" rel="noopener noreferrer">
             GitHub
           </a>
