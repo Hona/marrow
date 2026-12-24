@@ -370,6 +370,33 @@ test "a correctly signed disk with an invalid header field is refused" {
     assert decode_error(r_newer) == .Some(.UnsupportedVersion)
 }
 
+test "a disk over its capacity or type limit keeps its content through a save and load" {
+    let iron: resource.ResourceKey = ikey(1u32)
+    let gold: resource.ResourceKey = ikey(2u32)
+    let coal: resource.ResourceKey = ikey(3u32)
+    let d: StorageDisk = StorageDisk.item(1u64, 2u64, 100i64)
+    assert StorageDisk.insert(mut d, iron, 50i64, false).stored == 50i64
+    assert StorageDisk.insert(mut d, gold, 30i64, false).stored == 30i64
+    // A changed config makes the disk smaller than what it already holds.
+    d.capacity = 50i64
+    d.max_types = 1u32
+
+    let saved: Vec<u8> = encode_disk_mrsd1(d)
+    let back: StorageDisk = must_decode_disk(saved.view_of(), 65536u32)
+    assert_disk_metadata_eq(d, back)
+    assert StorageDisk.get(back, iron) == 50i64 && StorageDisk.get(back, gold) == 30i64
+    assert StorageDisk.remaining(back) == 0i64
+
+    // Nothing goes in while it is over a limit, and everything can come out.
+    assert StorageDisk.insert(mut back, iron, 1i64, false).stored == 0i64
+    assert StorageDisk.extract_exact(mut back, iron, 40i64, false) == 40i64
+    assert StorageDisk.insert(mut back, coal, 1i64, false).stored == 0i64
+    assert StorageDisk.insert(mut back, iron, 99i64, false).stored == 10i64
+    assert StorageDisk.extract_exact(mut back, gold, 99i64, false) == 30i64
+    assert StorageDisk.extract_exact(mut back, iron, 99i64, false) == 20i64
+    assert StorageDisk.insert(mut back, coal, 99i64, false).stored == 50i64
+}
+
 test "a correctly signed disk with impossible contents is refused" {
     let d: StorageDisk = StorageDisk.item(1u64, 2u64, 15i64)
     assert StorageDisk.insert(mut d, ikey(5u32), 15i64, false).stored == 15i64
@@ -382,7 +409,6 @@ test "a correctly signed disk with impossible contents is refused" {
     assert decode_patched(p, 0x67u64, [0x80u8]) == .Some(.BadHeader)
     assert decode_patched(p, 0x6Fu64, [0x80u8]) == .Some(.BadHeader)
     assert decode_patched(p, 0x70u64, [0u8]) == .Some(.BadHeader)
-    assert decode_patched(p, 0x70u64, [16u8]) == .Some(.BadHeader)
 
     let two: StorageDisk = StorageDisk.item(1u64, 2u64, 100i64)
     let _ = StorageDisk.insert(mut two, ikey(2u32), 10i64, false)
@@ -391,9 +417,8 @@ test "a correctly signed disk with impossible contents is refused" {
     // Registry id byte of the first entry's key: equal to the second is a duplicate, larger is unsorted.
     assert decode_patched(pair.view_of(), 0x64u64, [5u8]) == .Some(.DuplicateKey)
     assert decode_patched(pair.view_of(), 0x64u64, [6u8]) == .Some(.BadHeader)
-    // `max_types` below the number of entries.
-    assert decode_patched(pair.view_of(), 0x28u64, [1u8]) == .Some(.BadHeader)
-    assert decode_patched(pair.view_of(), 0x28u64, [2u8]) is .None
+    // First entry's amount becomes `I64_MAX`, so the sum of both no longer fits.
+    assert decode_patched(pair.view_of(), 0x68u64, [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8]) == .Some(.BadHeader)
 }
 
 test "inserts fill high priority first and extracts follow the policy" {

@@ -536,7 +536,10 @@ pub fn encode_disk_mrsd1(disk: StorageDisk) -> Vec<u8> {
 ///
 /// Enforces outer `MSAV1` header CRC-32 and BLAKE3-256 checks, `MRSD1` magic and version,
 /// zeroed reserved bytes, valid access/filter flags, non-negative capacity, exact payload size,
-/// strictly ascending valid `ResourceKey`s with positive amounts, `max_types`, and `sum <= capacity`.
+/// strictly ascending valid `ResourceKey`s with positive amounts, and a sum that fits in `i64`.
+///
+/// A disk holding more than its `capacity` or `max_types` loads unchanged: those limits only gate
+/// inserts, and a disk ends up over them when they are lowered after it was filled.
 pub fn decode_disk_mrsd1(raw: [u8], max_bytes: u32) -> StorageDisk fails { save.SaveError } {
     let blob: save.DecodedBlob = save.decode_blob(raw, max_bytes)?
     if blob.schema_hash != MRSD1_SCHEMA_HASH {
@@ -591,9 +594,6 @@ pub fn decode_disk_mrsd1(raw: [u8], max_bytes: u32) -> StorageDisk fails { save.
         || pad2 != 0u8
         || reserved2 != 0u32
     {
-        fail save.SaveError.BadHeader
-    }
-    if max_types > 0u32 && entry_count > max_types.to_u64() {
         fail save.SaveError.BadHeader
     }
 
@@ -664,9 +664,6 @@ pub fn decode_disk_mrsd1(raw: [u8], max_bytes: u32) -> StorageDisk fails { save.
         match resource.checked_add_i64(running_total, amt) {
             .Some(next_total) => running_total = next_total,
             .None => fail save.SaveError.BadHeader,
-        }
-        if running_total > capacity {
-            fail save.SaveError.BadHeader
         }
         let added: i64 = resource.StorageLedger.insert(mut ledger, rk, amt)
         if added != amt {
