@@ -643,6 +643,44 @@ priv fn fuse_detect_missing_mcnt_warnings(
     out
 }
 
+priv fn format_unwired_hook_warning(mod_id: str, hooks_mask: u64, mc_code: u32, mc_label: str) -> Option<str> {
+    let unwired: u64 = manifest.unwired_host_hooks(hooks_mask, mc_code)
+    if unwired == 0u64 {
+        return .None
+    }
+    let list: str = manifest.format_hooks(unwired)
+    .Some("mod '${mod_id}' declares hook(s) ${list} not dispatched by the ${mc_label} host (runs in SimHost only)")
+}
+
+priv fn fuse_detect_unwired_hook_warnings(
+    mods: Vec<manifest.ModManifest>,
+    order: [u32],
+    mc_code: u32,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let mc_label: str = mvmap_version_label(mc_code)
+    let i: u64 = 0u64
+    while i < order.len() {
+        let idx: u64 = order[i].to_u64()
+        if idx < mods.len() {
+            match format_unwired_hook_warning(mods[idx].id, mods[idx].hooks_mask, mc_code, mc_label) {
+                .Some(msg) => out.push(move msg),
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn fuse_append_warnings(mut dst: Vec<str>, src: Vec<str>) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst.push(src[i].clone())
+        i += 1u64
+    }
+}
+
 priv fn fuse_mods_from_dir(mods_dir: str, allow_host_caps: bool) -> FusedPackSummary needs { std.sys.Fs, std.sys.Clock } {
     fuse_mods_from_dir_opts(mods_dir, allow_host_caps, false).summary
 }
@@ -1067,6 +1105,7 @@ priv fn fuse_mods_from_dir_with_outputs(
     let union_caps: u64 = solved.union_caps_mask
     let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
     let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, false)
+    fuse_append_warnings(mut warnings, fuse_detect_unwired_hook_warnings(mods, solved.order.view_of(), mc_code))
 
     FuseRunResult {
         summary: FusedPackSummary {
@@ -4593,6 +4632,7 @@ priv fn assemble_compiled_clot_with_outputs(
     let lock_text_v2: str = manifest.encode_lockfile_v2(locked_entries)
     let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
     let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, true)
+    fuse_append_warnings(mut warnings, fuse_detect_unwired_hook_warnings(mods, solved.order.view_of(), mc_code))
 
     .Ok(FuseRunResult {
         summary: FusedPackSummary {
@@ -8370,4 +8410,49 @@ test "cli_fuse_merge_mrcp2_remaps_offsets" {
         }
     }
     assert saw_both
+}
+
+test "cli_fuse_warns_on_unwired_host_hooks_non_fatal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-unwired-hooks-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mod_dir: str = pjoin(base, "oregen")
+        assert fs_mkdir_all(mod_dir)
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"oregen\"\n    name: \"OreGen\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]\n    caps: [.Gen, .WorldWrite]\n    hooks: [.Init, .ChunkGen, .ChunkDecorate, .EntityTick]\n    deps: []\n}\n",
+        )
+
+        let r21: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "1.21.1", false, false, fuse_extra_opts_empty())
+        assert r21.summary.err.len() == 0u64
+        assert r21.warnings.len() == 1u64
+        assert r21.warnings[0u64] == "mod 'oregen' declares hook(s) [.ChunkGen, .ChunkDecorate, .EntityTick] not dispatched by the 1.21.1 host (runs in SimHost only)"
+
+        let r26: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.1.2", false, false, fuse_extra_opts_empty())
+        assert r26.summary.err.len() == 0u64
+        assert r26.warnings.len() == 1u64
+        assert r26.warnings[0u64].contains("26.1.2 host")
+        assert r26.warnings[0u64].contains(".ChunkDecorate")
+
+        // 1.7.10 dispatches ChunkDecorate via Mc17PatchPlan, so only ChunkGen and EntityTick warn.
+        let r17: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "1.7.10", false, false, fuse_extra_opts_empty())
+        assert r17.summary.err.len() == 0u64
+        assert r17.warnings.len() == 1u64
+        assert r17.warnings[0u64] == "mod 'oregen' declares hook(s) [.ChunkGen, .EntityTick] not dispatched by the 1.7.10 host (runs in SimHost only)"
+
+        // Compiled clot assembly surfaces the same warning and exits cleanly.
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x00u8, 0x01u8]
+        match assemble_compiled_clot(mod_dir, "1.21.1", false, false, fake_bmod) {
+            .Ok { value } => {
+                assert value.warnings.len() == 1u64
+                assert value.warnings[0u64] == r21.warnings[0u64]
+            },
+            .Err { error } => {
+                let _ = error
+                assert false
+            },
+        }
+    }
 }

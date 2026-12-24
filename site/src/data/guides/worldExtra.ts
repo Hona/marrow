@@ -23,6 +23,12 @@ export const WORLD_EXTRA_GUIDES: DocPage[] = [
     blocks: [
       CAPTURE_STATUS,
       {
+        type: "callout",
+        tone: "warn",
+        title: "ChunkGen is SimHost-only on 1.21.1 and 26.1.2",
+        text: "The `schematic` and `worldgen` placement helpers run today in `blood test` and `SimHost`, and structures can be placed via commands or `WorldWrite`. Live `.ChunkGen` dispatch is not wired on the `1.21.1` or `26.1.2` hosts (planned for `VLatest`), so `marrow fuse` and `marrow check` warn if you declare `.ChunkGen` for those targets.",
+      },
+      {
         type: "p",
         text: "**Goal:** Place a ruined **Ember Shrine** (`ember:ember_shrine`) from a `.schem` or `.nbt` file on top of terrain with a deterministic loot chest. Capture an aerial shot headlessly, then rotate the shrine 90 degrees and swap its lanterns to soul lanterns using `--seed 0x6D6172726F77`.",
       },
@@ -35,7 +41,7 @@ export const WORLD_EXTRA_GUIDES: DocPage[] = [
         type: "files",
         filesTitle: "ember/",
         files: [
-          { path: "marrow.blood", note: "Mod manifest (`caps: [.Assets, .Gen]`, `hooks: [.Init, .ChunkGen]`)" },
+          { path: "marrow.blood", note: "Mod manifest (`caps: [.Assets, .Gen]`, `hooks: [.Init, .ChunkGen]`; `.ChunkGen` is `SimHost`-only on `1.21.1` / `26.1.2`)" },
           { path: "package.blood", note: "Depends on `schematic`, `worldgen`, and `content`" },
           { path: "shrine.blood", note: "Decodes `.schem`/`.nbt`, rotates, anchors to terrain, and rolls loot" },
           { path: "shrine_tests.blood", note: "Tests round-trip decode, 90-degree rotation, halo overflow, and loot" },
@@ -182,6 +188,7 @@ Mod {
     side: .Both
     mc: ["1.21.1", "26.1.2"]
     caps: [.Assets, .Gen]
+    // .ChunkGen runs in SimHost only on 1.21.1 / 26.1.2 (planned for VLatest).
     hooks: [.Init, .ChunkGen]
     deps: []
 }
@@ -366,6 +373,12 @@ marrow diff-png shrine-before.png shrine-after.png --out-diff shrine-diff.png`,
     blocks: [
       CAPTURE_STATUS,
       {
+        type: "callout",
+        tone: "warn",
+        title: "ChunkGen and PortalIgnite are SimHost-only on 1.21.1 and 26.1.2",
+        text: "The `portal` frame-matching, coordinate-scaling, and `worldgen` helpers run today in `blood test` and `SimHost`. Live `.ChunkGen` and `.PortalIgnite` hook dispatch is not wired on the `1.21.1` or `26.1.2` hosts (planned for `VLatest`), and `marrow fuse` / `marrow check` warn when those hooks are declared for those targets.",
+      },
+      {
         type: "p",
         text: "**Goal:** Define the **Cinder Wastes** (`ember:cinder_wastes`) floating-isles dimension with custom sky and fog colors, then link it to the Overworld with an ignitable `marrow/portal` frame. Ignite and step through headlessly, tweak the fog tint on save, and compare both transition clips.",
       },
@@ -496,6 +509,7 @@ Mod {
     side: .Both
     mc: ["1.21.1", "26.1.2"]
     caps: [.Assets, .Gen, .WorldRead, .WorldWrite]
+    // .ChunkGen runs in SimHost only on 1.21.1 / 26.1.2 (planned for VLatest).
     hooks: [.Init, .ChunkGen, .ServerTick]
     deps: []
 }

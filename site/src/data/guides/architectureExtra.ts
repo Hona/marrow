@@ -718,6 +718,7 @@ marrow check --strict-wiring --json`,
     side: .Both
     mc: ["1.7.10", "1.21.1", "26.1.2"]
     caps: [.Gen, .Machine, .Hud, .Net]
+    // Note: .ChunkGen runs in SimHost only on 1.7.10, 1.21.1, and 26.1.2 (planned for VLatest).
     hooks: [.ServerTick, .ClientTick, .ChunkGen, .Hud2d, .NetS2c]
     deps: []
 }`,
@@ -739,7 +740,7 @@ provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.UiV2 = marrow.BmodUiLa
       },
       {
         type: "p",
-        text: "When generating dispatch code, `manifest.emit_fused_dispatch_v2` (and `manifest.emit_bmod_entry_shim` for dynamic `.bmod` mods) wraps each 0-argument hook invocation inside a strict lexical `provide { ... }` block that binds only the `marrow.*` layers unlocked by that mod's own `caps_mask`. Before codegen or `SimHostV2` runs, `marrow test`, `marrow check`, and `marrow build` preflight every subscribed hook's `needs` list against `marrow.blood` so missing grants report the hook's own source line rather than the generated dispatch shim. A helper dependency cannot silently widen its caller's grant: calling `marrow.Admin` without holding it fails compilation with `rejected service_wiring: this call needs marrow.Admin`. See [Your first mod](/docs/first-mod/#cap-service-map) and [Architecture](/docs/architecture/) (which covers the unified multi-release `host-core` agent, `0xDDF946659267068C` ABI schema hash, and 5 disjoint `192 B` SPSC rings).",
+        text: "When generating dispatch code, `manifest.emit_fused_dispatch_v2` (and `manifest.emit_bmod_entry_shim` for dynamic `.bmod` mods) wraps each 0-argument hook invocation inside a strict lexical `provide { ... }` block that binds only the `marrow.*` layers unlocked by that mod's own `caps_mask`. Before codegen or `SimHostV2` runs, `marrow test`, `marrow check`, and `marrow build` preflight every subscribed hook's `needs` list against `marrow.blood` so missing grants report the hook's own source line rather than the generated dispatch shim. If a manifest subscribes to a hook that its target Minecraft host does not dispatch yet (for example `.ChunkGen`, `.EntityTick`, `.EffectTick`, `.LootModify`, or `.PortalIgnite` on `1.21.1` or `26.1.2`), `marrow check` and `marrow fuse` emit a non-fatal warning so offline `SimHost` testing still succeeds without silent runtime surprises. A helper dependency cannot silently widen its caller's grant: calling `marrow.Admin` without holding it fails compilation with `rejected service_wiring: this call needs marrow.Admin`. See [Your first mod](/docs/first-mod/#cap-service-map) and [Architecture](/docs/architecture/) (which covers the unified multi-release `host-core` agent, `0xDDF946659267068C` ABI schema hash, and 5 disjoint `192 B` SPSC rings).",
       },
       {
         type: "table",

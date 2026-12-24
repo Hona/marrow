@@ -982,6 +982,12 @@ marrow drive logs --since 0`,
     blocks: [
       CAPTURE_STATUS,
       {
+        type: "callout",
+        tone: "warn",
+        title: "Worldgen hooks are SimHost-only on 1.21.1 and 26.1.2",
+        text: "The `marrow/noise` generators run today in `blood test` and `SimHost`. However, `.ChunkGen` (along with `.ChunkNoise`, `.ChunkSurface`, `.ChunkCarve`, and `.ChunkDecorate`) is not dispatched by the live `1.21.1` or `26.1.2` hosts yet and is planned for `VLatest`. `marrow fuse` and `marrow check` emit a non-fatal warning when a mod declares those hooks for `1.21.1` or `26.1.2`.",
+      },
+      {
         type: "p",
         text: "**Goal:** Add the **Emberite** ore vein and a rolling **Cinder Flats** biome height curve using `marrow/noise`. Every generator in `marrow/noise` is strictly deterministic and iterative (zero recursion), so the same seed produces the exact same blocks bit-for-bit on Windows, macOS, and Linux.",
       },
@@ -990,7 +996,7 @@ marrow drive logs --since 0`,
         type: "files",
         filesTitle: "ember/",
         files: [
-          { path: "marrow.blood", note: "Add `.Gen` to `caps` and `.ChunkGen` to `hooks`" },
+          { path: "marrow.blood", note: "Add `.Gen` to `caps` (`.ChunkGen` runs in `SimHost` only on `1.21.1` / `26.1.2`)" },
           { path: "package.blood", note: "Add `Dep { name: \"noise\", caps: [] }`" },
           { path: "worldgen.blood", note: "Height curve, `DensityGraph`, and Emberite placement" },
         ],
@@ -998,7 +1004,7 @@ marrow drive logs --since 0`,
       { type: "h2", id: "code", text: "2. Write the height curve and ore check" },
       {
         type: "p",
-        text: "Seed `noise.Xoroshiro128pp` from `marrow.Core.rng_seed()` (or legacy `marrow.World.seed()`) for terrain. Evaluate a flat `DensityGraph` with a caller-owned scratch array for 3D ore pockets, with zero heap allocations per chunk.",
+        text: "Seed `noise.Xoroshiro128pp` from `marrow.Core.rng_seed()` (or a fixed `u64` seed in offline tests) for terrain. Evaluate a flat `DensityGraph` with a caller-owned scratch array for 3D ore pockets, with zero heap allocations per chunk. Do not rely on live `.ChunkGen` dispatch or legacy SDK v1 `marrow.World.emit_ore` in fused SDK v2 mods targeting `1.21.1` or `26.1.2`.",
       },
       {
         type: "code",
@@ -1006,7 +1012,7 @@ marrow drive logs --since 0`,
         label: "ember/worldgen.blood",
         code: `namespace ember
 
-/// Numeric block ID emitted for Emberite ore inside \`marrow.World.emit_ore\`.
+/// Numeric block ID used for Emberite ore in offline \`noise\` and \`SimHost\` tests.
 pub const BLOCK_EMBERITE_ORE: u16 = 401u16
 /// Density threshold (lower = larger, more frequent veins).
 pub const VEIN_THRESHOLD: f64 = 0.62f64

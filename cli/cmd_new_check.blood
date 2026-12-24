@@ -1166,6 +1166,16 @@ priv fn format_check_json(
     strict_enabled: bool,
     violations: Vec<WiringViolation>,
 ) -> str {
+    format_check_json_with_warnings(pkg_count, edge_count, strict_enabled, violations, Vec.new<str>())
+}
+
+priv fn format_check_json_with_warnings(
+    pkg_count: u64,
+    edge_count: u64,
+    strict_enabled: bool,
+    violations: Vec<WiringViolation>,
+    warnings: Vec<str>,
+) -> str {
     let strict_ok: bool = !strict_enabled || violations.len() == 0u64
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
     jb.push_str("{\"ok\":")
@@ -1174,7 +1184,8 @@ priv fn format_check_json(
     jb.push_u64(pkg_count)
     jb.push_str(",\"edges\":")
     jb.push_u64(edge_count)
-    jb.push_str(",\"cycles\":0,\"upward_deps\":0")
+    jb.push_str(",\"cycles\":0,\"upward_deps\":0,\"warnings\":")
+    fuse_json_push_str_array(mut jb, warnings)
     if strict_enabled {
         jb.push_str(",\"strict_wiring\":{\"ok\":")
         jb.push_str(if violations.len() == 0u64 { "true" } else { "false" })
@@ -1201,6 +1212,40 @@ priv fn format_check_json(
     }
     jb.push_byte('}')
     bytes_to_str_lossy(jb)
+}
+
+priv fn check_collect_unwired_hook_warnings(mod_dir: str, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    let mp: str = pjoin(mod_dir, "marrow.blood")
+    let .Some(src) = fs_read_text(mp) else {
+        return
+    }
+    let parsed_opt: Option<manifest.ModManifest> = try {
+        .Some(manifest.parse_manifest(src)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(m) = parsed_opt else {
+        return
+    }
+    if m.hooks_mask == 0u64 {
+        return
+    }
+    let single: Vec<manifest.ModManifest> = [manifest.clone_manifest(m)]
+    let targets: Vec<str> = manifest.common_mc_versions(single)
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let mc_ver: str = targets[ti].clone()
+        match fuse_mc_code(mc_ver) {
+            .Some(mc_code) => {
+                match format_unwired_hook_warning(m.id, m.hooks_mask, mc_code, mc_ver) {
+                    .Some(msg) => warnings.push(move msg),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        ti += 1u64
+    }
 }
 
 priv fn check_load_from_workspace(
@@ -1365,11 +1410,14 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         .None => (),
     }
 
+    let warnings: Vec<str> = Vec.new<str>()
     let mi: u64 = 0u64
     while mi < pkg_dirs.len() {
         if fs_exists(pjoin(pkg_dirs[mi], "marrow.blood")) {
             match check_mod_dir_manifest_hooks(pkg_dirs[mi]) {
-                .Ok { .. } => (),
+                .Ok { .. } => {
+                    check_collect_unwired_hook_warnings(pkg_dirs[mi], mut warnings)
+                },
                 .Err { error } => {
                     if as_json {
                         let jb: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1398,7 +1446,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     }
 
     if as_json {
-        out_line(format_check_json(names.len(), edges.len(), strict_wiring, violations))
+        out_line(format_check_json_with_warnings(names.len(), edges.len(), strict_wiring, violations, warnings))
     } else {
         out_line("ok: DAG verified (${names.len()} packages, ${edges.len()} edges, 0 cycles, 0 upward deps)")
         if strict_wiring {
@@ -1416,6 +1464,11 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
                 }
                 err_line("error: strict-wiring found ${violations.len()} violation(s)")
             }
+        }
+        let wi: u64 = 0u64
+        while wi < warnings.len() {
+            err_line("warning: ${warnings[wi]}")
+            wi += 1u64
         }
     }
 
@@ -2150,5 +2203,31 @@ test "cli_new_and_check_help_and_unknown_flag_exit_codes" {
 
         assert cmd_new(["new", "--bogus"]) == 2u8
         assert e2e_test_take(cap).len() == 0u64
+    }
+}
+
+test "cli_check_warns_on_unwired_host_hooks_non_fatal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-check-unwired-hooks-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mod_dir: str = pjoin(base, "oregen")
+        assert fs_mkdir_all(mod_dir)
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"oregen\"\n    name: \"OreGen\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\", \"26.1.2\"]\n    caps: [.Gen]\n    hooks: [.Init, .ChunkGen]\n    deps: []\n}\n",
+        )
+        let ws: Vec<str> = Vec.new<str>()
+        check_collect_unwired_hook_warnings(mod_dir, mut ws)
+        assert ws.len() == 2u64
+        assert ws[0u64].contains("26.1.2 host") && ws[0u64].contains("[.ChunkGen]")
+        assert ws[1u64].contains("1.21.1 host") && ws[1u64].contains("[.ChunkGen]")
+
+        let js: str = format_check_json_with_warnings(1u64, 0u64, false, Vec.new<WiringViolation>(), ws)
+        assert is_valid_json_text(js)
+        assert js.contains("\"ok\":true")
+        assert js.contains("\"warnings\":[")
+        assert js.contains("not dispatched by the 1.21.1 host")
     }
 }

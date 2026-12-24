@@ -505,6 +505,53 @@ pub fn format_hooks(mask: u64) -> str {
     finish_utf8(b)
 }
 
+/// Canonical hook bits (`0..44`) not dispatched by the live `1.7.10`, `1.21.1`, or `26.1.2` hosts.
+priv const UNWIRED_HOOKS_COMMON: u64 = HOOK_CHUNK_GEN
+    | HOOK_WORLD_SHADOW
+    | HOOK_WORLD_TRANSLUCENT
+    | HOOK_CHUNK_NOISE
+    | HOOK_CHUNK_SURFACE
+    | HOOK_CHUNK_CARVE
+    | HOOK_PORTAL_IGNITE
+    | HOOK_ENTITY_TICK
+    | HOOK_EFFECT_TICK
+    | HOOK_LOOT_MODIFY
+    | HOOK_VESSEL_ENTITY_CULL
+    | HOOK_VESSEL_STATE_DEDUP
+
+/// Canonical hook bits (`0..44`) not dispatched by the live `1.21.1` or `26.1.2` hosts.
+///
+/// Adds `HOOK_CHUNK_DECORATE` and `HOOK_VESSEL_TERRAIN_REBUILD`, which are mapped
+/// and dispatched through optional `Mc17PatchPlan` hooks on `1.7.10` but are never
+/// dispatched as hooks on `1.21.1` or `26.1.2`.
+priv const UNWIRED_HOOKS_MODERN: u64 = UNWIRED_HOOKS_COMMON
+    | HOOK_CHUNK_DECORATE
+    | HOOK_VESSEL_TERRAIN_REBUILD
+
+/// Returns the bitmask of canonical hooks (`0..44`) dispatched by the live host
+/// for packed Minecraft version `mc_code` (`wire.MC_*`).
+///
+/// Returns `HOOK_VALID_MASK` for unrecognized or future `mc_code` values so
+/// callers do not emit false-positive warnings for hosts outside this table.
+pub fn host_dispatched_hooks_mask(mc_code: u32) -> u64 {
+    if mc_code == wire.MC_1_7_10 {
+        HOOK_VALID_MASK & (~UNWIRED_HOOKS_COMMON)
+    } else if mc_code == wire.MC_1_21_1 || mc_code == wire.MC_26_1_2 {
+        HOOK_VALID_MASK & (~UNWIRED_HOOKS_MODERN)
+    } else {
+        HOOK_VALID_MASK
+    }
+}
+
+/// Returns the assigned hook bits in `hooks_mask` (`0..44`) that are not
+/// dispatched by the live host for packed Minecraft version `mc_code`.
+///
+/// Unassigned bits outside `HOOK_VALID_MASK` are masked off, and unrecognized
+/// or future `mc_code` values return `0`.
+pub fn unwired_host_hooks(hooks_mask: u64, mc_code: u32) -> u64 {
+    (hooks_mask & HOOK_VALID_MASK) & (~host_dispatched_hooks_mask(mc_code))
+}
+
 /// Returns the required capability bitmask (`CAP_*`) for hook `hook_bit` (`0..44`).
 ///
 /// Matches the canonical Cap Gate table in `packages/core/wire` and

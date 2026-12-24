@@ -1376,3 +1376,67 @@ test "emit_fused_dispatch_v2 resolves per-index namespaces and rejects collision
         .Err { .. } => assert false,
     }
 }
+
+test "host_dispatched_and_unwired_hooks_masks" {
+    let modern_unwired: u64 = HOOK_CHUNK_GEN
+        | HOOK_WORLD_SHADOW
+        | HOOK_WORLD_TRANSLUCENT
+        | HOOK_CHUNK_NOISE
+        | HOOK_CHUNK_SURFACE
+        | HOOK_CHUNK_CARVE
+        | HOOK_CHUNK_DECORATE
+        | HOOK_PORTAL_IGNITE
+        | HOOK_ENTITY_TICK
+        | HOOK_EFFECT_TICK
+        | HOOK_LOOT_MODIFY
+        | HOOK_VESSEL_TERRAIN_REBUILD
+        | HOOK_VESSEL_ENTITY_CULL
+        | HOOK_VESSEL_STATE_DEDUP
+
+    // 1.21.1 and 26.1.2 share the exact same 31 dispatched / 14 unwired hook set.
+    let m21: u64 = host_dispatched_hooks_mask(wire.MC_1_21_1)
+    let m26: u64 = host_dispatched_hooks_mask(wire.MC_26_1_2)
+    assert m21 == m26
+    assert (m21 & (~HOOK_VALID_MASK)) == 0u64
+    assert unwired_host_hooks(HOOK_VALID_MASK, wire.MC_1_21_1) == modern_unwired
+    assert unwired_host_hooks(HOOK_VALID_MASK, wire.MC_26_1_2) == modern_unwired
+
+    let bit: u32 = 0u32
+    let disp_21: u32 = 0u32
+    let unw_21: u32 = 0u32
+    while bit < HOOK_COUNT {
+        let flag: u64 = 1u64 << bit.to_u64()
+        let expect_unwired: bool = (modern_unwired & flag) != 0u64
+        if expect_unwired {
+            assert (m21 & flag) == 0u64
+            assert unwired_host_hooks(flag, wire.MC_1_21_1) == flag
+            unw_21 += 1u32
+        } else {
+            assert (m21 & flag) == flag
+            assert unwired_host_hooks(flag, wire.MC_1_21_1) == 0u64
+            disp_21 += 1u32
+        }
+        bit += 1u32
+    }
+    assert disp_21 == 31u32
+    assert unw_21 == 14u32
+
+    // 1.7.10 also maps ChunkDecorate and VesselTerrainRebuild (plus CombatDamage and CommandExec): 33 dispatched / 12 unwired.
+    let legacy_unwired: u64 = modern_unwired & (~(HOOK_CHUNK_DECORATE | HOOK_VESSEL_TERRAIN_REBUILD))
+    let m17: u64 = host_dispatched_hooks_mask(wire.MC_1_7_10)
+    assert unwired_host_hooks(HOOK_VALID_MASK, wire.MC_1_7_10) == legacy_unwired
+    assert (m17 & HOOK_CHUNK_DECORATE) == HOOK_CHUNK_DECORATE
+    assert (m17 & HOOK_VESSEL_TERRAIN_REBUILD) == HOOK_VESSEL_TERRAIN_REBUILD
+    assert (m17 & HOOK_COMBAT_DAMAGE) == HOOK_COMBAT_DAMAGE
+    assert (m17 & HOOK_COMMAND_EXEC) == HOOK_COMMAND_EXEC
+    assert unwired_host_hooks(HOOK_CHUNK_GEN | HOOK_ENTITY_TICK, wire.MC_1_7_10) == (HOOK_CHUNK_GEN | HOOK_ENTITY_TICK)
+
+    // Unassigned high bits are masked off, and unknown/future MC codes yield zero unwired hooks.
+    let high_bits: u64 = (1u64 << 45u64) | (1u64 << 63u64)
+    assert unwired_host_hooks(high_bits | HOOK_INIT, wire.MC_1_21_1) == 0u64
+    assert unwired_host_hooks(high_bits | HOOK_CHUNK_GEN, wire.MC_1_21_1) == HOOK_CHUNK_GEN
+    assert host_dispatched_hooks_mask(260401u32) == HOOK_VALID_MASK
+    assert unwired_host_hooks(HOOK_VALID_MASK, 260401u32) == 0u64
+    assert unwired_host_hooks(HOOK_VALID_MASK, 0u32) == 0u64
+    assert format_hooks(unwired_host_hooks(HOOK_INIT | HOOK_CHUNK_GEN | HOOK_ENTITY_TICK, wire.MC_1_21_1)) == "[.ChunkGen, .EntityTick]"
+}
