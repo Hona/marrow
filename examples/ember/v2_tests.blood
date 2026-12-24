@@ -4976,6 +4976,11 @@ priv layer V2tCountingGpu(
     fn post_pass(priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8]) -> u32 {
         provide { marrow.SimHost(s) } { marrow.Gpu.post_pass(priority, blend, reads_depth, frag_spv, push_bytes) }
     }
+    fn lod_upsert(desc: marrow.LodRegionDesc, verts_16b: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Gpu.lod_upsert(desc, verts_16b) } }
+    fn lod_remove(id: u64) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.lod_remove(id) } }
+    fn lod_set_visible(id: u64, visible: bool, fade: f32) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.lod_set_visible(id, visible, fade) } }
+    fn lod_clear() -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.lod_clear() } }
+    fn memory_info() -> marrow.GpuMemoryInfo { provide { marrow.SimHost(s) } { marrow.Gpu.memory_info() } }
 }
 
 @budget(max_heap_allocs: 0)
