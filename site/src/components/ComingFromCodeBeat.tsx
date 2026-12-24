@@ -1,15 +1,11 @@
 import { useId, useState, type KeyboardEvent } from "react";
-import { DOC_PAGES } from "../data/docsData";
+import { COMING_FROM_COUNT as MIGRATION_GUIDE_COUNT } from "../generated/docsMeta";
 import { COMING_FROM_DIFFS } from "../data/siteData";
 import type { CodeLang } from "../lib/highlight";
 import { Link } from "../lib/router";
 import { IconArrowRight } from "./Icons";
 import { CodeCompareBlock } from "./Primitives";
 import { StatusTag } from "./StatusTag";
-
-const MIGRATION_GUIDE_COUNT = DOC_PAGES.filter(
-  (d) => d.group === "Coming from" && d.slug !== "coming-from"
-).length;
 
 function resolveLegacyLang(lang: CodeLang): CodeLang {
   return lang === "c" ? "java" : lang;

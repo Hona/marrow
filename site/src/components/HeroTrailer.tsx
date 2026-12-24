@@ -323,7 +323,7 @@ export function HeroTrailer() {
               type="button"
               className={`hero-trailer-btn ${muted ? "is-sound-cta" : "is-quiet"}`}
               onClick={toggleMute}
-              aria-label={muted ? "Unmute trailer" : "Mute trailer"}
+              aria-label={muted ? "Sound: unmute trailer" : "Mute trailer"}
               title={muted ? "Unmute" : "Mute"}
             >
               {muted ? <IconVolumeOff size={13} /> : <IconVolume size={13} />}

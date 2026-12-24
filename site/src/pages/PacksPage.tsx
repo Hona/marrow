@@ -75,7 +75,7 @@ function PacksCatalog() {
         </div>
 
         <div className="pack-list">
-          {CATALOG_PACKS.map((pack) => {
+          {CATALOG_PACKS.map((pack, i) => {
             const rec = pack.recommendedShader ? SHADER_BY_ID[pack.recommendedShader] : undefined;
             return (
               <article key={pack.id} className="pack-plate">
@@ -83,7 +83,10 @@ function PacksCatalog() {
                   <img
                     src={pack.banner.src}
                     alt={pack.banner.alt}
-                    loading="lazy"
+                    width={1280}
+                    height={720}
+                    loading={i < 2 ? "eager" : "lazy"}
+                    fetchPriority={i === 0 ? "high" : undefined}
                     style={{
                       objectPosition: pack.banner.focus ?? "50% 50%",
                       ["--card-zoom" as string]: String(pack.banner.zoom ?? 1),
@@ -214,7 +217,7 @@ function PackDetail({ pack, isShared = false }: { pack: CatalogPack; isShared?: 
                 {pack.banner.videoMp4 && <source src={pack.banner.videoMp4} type="video/mp4" />}
               </video>
             ) : (
-              <img src={pack.banner.src} alt={pack.banner.alt} />
+              <img src={pack.banner.src} alt={pack.banner.alt} width={1280} height={720} fetchPriority="high" />
             )}
           </div>
         </div>
@@ -232,7 +235,7 @@ function PackDetail({ pack, isShared = false }: { pack: CatalogPack; isShared?: 
               {mods.map((mod) => (
                 <Link key={mod.id} href={`/mods/${mod.id}/`} className="mc-row">
                   <div className="mc-row-thumb">
-                    {mod.cover ? <img src={mod.cover.src} alt="" loading="lazy" /> : <PxBook size={20} />}
+                    {mod.cover ? <img src={mod.cover.src} alt="" width={1280} height={720} loading="lazy" decoding="async" /> : <PxBook size={20} />}
                   </div>
                   <div className="mc-row-copy">
                     <div className="mc-row-name">{mod.name}</div>

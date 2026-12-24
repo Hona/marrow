@@ -19,7 +19,7 @@ export function NativeUiBeat() {
         right={DARK_SLATE_PANE}
         leftLabel="Light stone"
         rightLabel="Dark slate"
-        defaultSplit={50}
+        defaultSplit={29.5}
         width={1280}
         height={720}
         ariaLabel="Compare light stone and dark slate native Minecraft UI themes. Drag or press arrow keys."

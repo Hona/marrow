@@ -5,7 +5,9 @@
 /media/trailer/*
   Cache-Control: public, max-age=31536000, immutable
 /media/*.webp
-  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+  Cache-Control: public, max-age=2592000, stale-while-revalidate=2592000
+/logo-64.webp
+  Cache-Control: public, max-age=2592000, stale-while-revalidate=2592000
 /registry/v1/*
   Cache-Control: public, max-age=60, stale-while-revalidate=300
   Access-Control-Allow-Origin: *

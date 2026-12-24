@@ -74,6 +74,25 @@ Do not invent an eighth container when one of these fits:
 6. **Minecraft Options Slider (`.mc-slider`):** `36px` recessed dark track, `16px` raised stone thumb (`#4a4a4a`, `#787878` top-left, `#242424` bottom-right), and `Label: value` centered inside with a crisp `1px` dark pixel outline so text stays readable directly over the thumb. Pair enum options with a cycling beveled button (for example `Tonemap: ACES`).
 7. **Jade/F3 Plate & Dialog (`.stage-label`, `.mc-modal`, `.cmd-dialog`):** Sharp `0px` overlay plates (`rgba(16, 12, 20, 0.9)`, `2px` `#060606` border, `1px` subtle inner rim) and beveled dialogs over a flat `rgba(0, 0, 0, 0.74)` dim.
 
+## 6b. The Depth Law & State Grammar
+
+**Single light source: top-left.** Every raised edge is bright on top/left and dark on bottom/right. Every recessed edge is dark on top/left and bright on bottom/right. Never invert a bar (for example, `.topnav` has a light top edge and dark bottom edge, never a bright bottom edge).
+
+- **Raised on the canvas:** Anything sitting directly on `#0c0c0c` (`.mc-panel`, `.pack-plate`, `.shader-card`, `.home-pillar`, `.home-stat`, `.code-wrap`, `.stage-frame`) **always pops out**. Never place a recessed well directly on `#0c0c0c`, or its bright bottom-right rim floats like a stray L-bracket.
+- **Recessed only inside stone:** A recessed well (`.mc-well`, `.mod-card`, `.pack-plate-thumb`, `.shader-card-stage`, `.detail-stage`, `.mc-slider`, `.cmd-list`) is carved **into** a raised panel. Use the `2px` border itself as the bevel (`border-color: #090909 #383838 #383838 #090909; box-shadow: none;`) with **no** extra outer black ring, matching real Minecraft inventory slots and avoiding a 4px black trench.
+- **Unified text-box border:** All inputs, selects, checkboxes, and the nav search box share one `#4a4a4a` `2px` border (`#787878` hover, `#f2f2ef` focus, no asymmetric inner shadow), matching Minecraft Java's `EditBox`.
+- **Directional dialog shadow:** Modals and `Ctrl K` cast `6px 6px 0 rgba(0, 0, 0, 0.55)` (down-right, matching the top-left light source), never a centered `0 16px 0` bar.
+
+| State | Visual rule |
+|---|---|
+| **Rest (button / toggle)** | Raised bevel, `#060606` outer border. |
+| **Hover (any control / card)** | `#f2f2ef` `2px` outer border + slightly lifted face. **Never** flip bevel direction on hover. |
+| **Selected toggle / active nav** | Brighter raised stone (`#323232`-`#383838`, `#585858`-`#646464` top-left), `#060606` border, `#ffffff` text. **No** white border at rest (white is reserved for hover/focus/hotbar). |
+| **Pressed (`:active`)** | Flip bevel (dark top-left, bright bottom-right, keeping crimson bevels on crimson buttons) and shift text down `2px`. |
+| **Active container tab** | Physically fused into the `.mc-panel` below; `::after` extends `left: 0; right: 0` with matching vertical side bevels. |
+| **Selected media slot** | Hotbar frame: `2px solid #f2f2ef` outer border + `2px solid #060606` inset outline (`outline-offset: -4px`). |
+| **Nested hover** | Never double-highlight a card and a button inside it. Use `:has(a:hover):not(:has(.mc-btn:hover))`, and on sliders highlight only the thumb, not the track. |
+
 ## 7. Layout & Media Rules
 
 - **Never nest three bevels deep:** Inside a raised `.mc-panel`, child cards are **flat recessed slots** (like items inside a Creative inventory), never raised mini-panels wrapping another bordered box.
@@ -100,3 +119,4 @@ Do not invent an eighth container when one of these fits:
   - **Account for Mojangles width (~15% wider than Geist):** Collapse `.nav-search` to a `30x30` icon-only recessed button at `<= 960px` and hide duplicate social icons (already in the footer) at `<= 680px` so nav items never collide.
   - **Reserve crimson strictly for primary CTAs:** Active nav links use a depressed neutral deepslate slot (inverted bevel), and selected command-palette rows use a crisp `#f2f2ef` left pixel bar, never a red underline.
   - **Keep homepage grids compact at tablet widths:** `.home-pillars` stays `2x2` and `.home-stats` stays `3` columns down to `600px`.
+- **v1.2 (2026-12-24):** Added the Depth Law and Unified State Grammar after inspecting real hover/focus/active screenshots: removed outer black trench on recessed wells (true 2px border-bevel slots), fixed backwards `.topnav` bottom bevel, converted standalone `.home-stat` and `.code-wrap` to raised panels, eliminated double white border when hovering `Play` inside `.pack-plate`, unified active nav and toggle tabs to raised stone (reserving `#f2f2ef` border strictly for hover/focus/hotbar), added missing crimson `:active` bevel on homepage primary buttons, and lifted `.code-bar` muted ink to `#a0a09a` for WCAG AA contrast.

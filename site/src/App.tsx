@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { Footer } from "./components/Footer";
 import { TopNav } from "./components/TopNav";
 import { MOD_BY_ID, PACK_BY_ID, SHADER_BY_ID } from "./data/catalogData";
-import { DOC_BY_SLUG, resolveDocSlug } from "./data/docsData";
+import { DOC_TITLES, resolveDocSlugLight as resolveDocSlug } from "./generated/docsMeta";
 import { RouterProvider, useRoute } from "./lib/router";
 import { StoreProvider, useStore } from "./lib/store";
 // Synchronous in SSR; wrapped behind React.lazy on the client via vite.config.ts.
@@ -56,8 +56,8 @@ function PageSwitch() {
     if (cleanPath === "/docs") title = "Docs | Marrow";
     else if (cleanPath.startsWith("/docs/")) {
       const slug = resolveDocSlug(cleanPath.slice("/docs/".length));
-      const doc = slug ? DOC_BY_SLUG[slug] : undefined;
-      title = doc ? `${doc.title} | Marrow Docs` : "Not Found | Marrow";
+      const docTitle = slug ? DOC_TITLES[slug] : undefined;
+      title = docTitle ? `${docTitle} | Marrow Docs` : "Not Found | Marrow";
     } else if (cleanPath === "/mods") title = "Mods | Marrow";
     else if (cleanPath.startsWith("/mods/")) {
       const mod = MOD_BY_ID[cleanPath.slice("/mods/".length)];
@@ -87,11 +87,23 @@ function PageSwitch() {
   if (cleanPath === "/shaders") return <ShadersPage />;
   if (cleanPath.startsWith("/shaders/")) return <ShadersPage slug={cleanPath.slice("/shaders/".length)} />;
   if (cleanPath === "/submit") return <SubmitPage />;
-  if (cleanPath === "/docs") return <DocsPage />;
+  if (cleanPath === "/docs") {
+    return (
+      <Suspense fallback={null}>
+        <DocsPage />
+      </Suspense>
+    );
+  }
   if (cleanPath.startsWith("/docs/")) {
     const rawSlug = cleanPath.slice("/docs/".length);
     const resolved = resolveDocSlug(rawSlug);
-    return resolved ? <DocsPage slug={rawSlug} /> : <NotFoundPage />;
+    return resolved ? (
+      <Suspense fallback={null}>
+        <DocsPage slug={rawSlug} />
+      </Suspense>
+    ) : (
+      <NotFoundPage />
+    );
   }
   if (cleanPath === "/api") {
     return (

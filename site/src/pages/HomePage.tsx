@@ -10,15 +10,11 @@ import { ModsShowcaseBeat } from "../components/ModsShowcaseBeat";
 import { NativeUiBeat } from "../components/NativeUiBeat";
 import { ShaderWipeBeat } from "../components/ShaderWipeBeat";
 import { formatMiB, formatMs, LOADER_SIZES, PIPELINE_METRICS } from "../data/benchmarks";
-import { DOC_PAGES } from "../data/docsData";
+import { COMING_FROM_COUNT } from "../generated/docsMeta";
 import { COMING_FROM_LINKS } from "../data/siteData";
 import { RECEIPT_SUMMARY } from "../generated/receipts";
 import { Link } from "../lib/router";
 import "../styles/home-clean.css";
-
-const COMING_FROM_COUNT = DOC_PAGES.filter(
-  (d) => d.group === "Coming from" && d.slug !== "coming-from"
-).length;
 
 const HOW_IT_WORKS = [
   {

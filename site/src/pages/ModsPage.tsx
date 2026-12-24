@@ -23,9 +23,13 @@ const FILTERS: readonly { id: "all" | ModCategory; label: string }[] = [
 export function ModCard({
   mod,
   href,
+  eager,
+  priority,
 }: {
   mod: Pick<CatalogMod, "id" | "name" | "summary" | "cover">;
   href?: string;
+  eager?: boolean;
+  priority?: boolean;
 }) {
   const inner = (
     <>
@@ -34,7 +38,11 @@ export function ModCard({
           <img
             src={mod.cover.src}
             alt={mod.cover.alt}
-            loading="lazy"
+            width={1280}
+            height={720}
+            loading={eager ? "eager" : "lazy"}
+            fetchPriority={priority ? "high" : undefined}
+            decoding={eager ? "sync" : "async"}
             style={
               {
                 objectPosition: mod.cover.focus ?? "50% 50%",
@@ -153,8 +161,8 @@ function ModsCatalog() {
             </div>
           ) : (
             <div className="mod-grid">
-              {filtered.map((mod) => (
-                <ModCard key={mod.id} mod={mod} href={`/mods/${mod.id}/`} />
+              {filtered.map((mod, i) => (
+                <ModCard key={mod.id} mod={mod} href={`/mods/${mod.id}/`} eager={i < 4} priority={i === 0} />
               ))}
             </div>
           )}
@@ -254,7 +262,7 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                   {activeMedia.videoMp4 && <source src={activeMedia.videoMp4} type="video/mp4" />}
                 </video>
               ) : (
-                <img src={activeMedia.src} alt={activeMedia.alt} />
+                <img src={activeMedia.src} alt={activeMedia.alt} width={1280} height={720} fetchPriority="high" />
               )}
             </div>
             {(mod.gallery.length > 1 || activeMedia.caption) && (
@@ -270,7 +278,7 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                         onClick={() => setMediaIdx(i)}
                         aria-label={`View ${i + 1}: ${item.alt}`}
                       >
-                        <img src={item.src} alt="" loading="lazy" />
+                        <img src={item.src} alt="" width={1280} height={720} loading="lazy" decoding="async" />
                         {(item.videoWebm || item.videoMp4) && (
                           <span className="detail-thumb-play" aria-hidden="true">
                             <PxPlay size={12} />
@@ -334,7 +342,7 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                         {inPacks.map((pack) => (
                           <Link key={pack.id} href={`/packs/${pack.id}/`} className="mc-row">
                             <div className="mc-row-thumb">
-                              <img src={pack.banner.src} alt="" loading="lazy" />
+                              <img src={pack.banner.src} alt="" width={1280} height={720} loading="lazy" decoding="async" />
                             </div>
                             <div className="mc-row-copy">
                               <div className="mc-row-name">{pack.name}</div>

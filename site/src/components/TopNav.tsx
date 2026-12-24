@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { resolveDocSlug } from "../data/docsData";
+import { resolveDocSlugLight as resolveDocSlug } from "../generated/docsMeta";
 import { Link, useRoute } from "../lib/router";
 import { useStore } from "../lib/store";
 import { IconDiscord, IconGitHub, IconSearch, IconX } from "./Icons";
@@ -119,7 +119,7 @@ export function TopNav() {
             type="button"
             className="nav-search"
             onClick={() => setPaletteOpen(true)}
-            aria-label={`Search (${shortcut})`}
+            aria-label="Search"
             aria-keyshortcuts="Control+K Meta+K"
             aria-haspopup="dialog"
             aria-expanded={paletteOpen}

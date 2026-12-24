@@ -122,14 +122,14 @@ function ShadersCatalog() {
         </div>
 
         <div className="shader-grid">
-          {CATALOG_SHADERS.map((s) => (
+          {CATALOG_SHADERS.map((s, i) => (
             <article key={s.id} className="shader-card">
               <div className="shader-card-stage">
                 <SplitCompare
-                  left={{ src: s.beforeSrc, alt: "Vanilla Minecraft sunset" }}
+                  left={{ src: s.beforeSrc, alt: "Vanilla Minecraft sunset", eager: i < 2 }}
                   right={
                     s.afterSrc
-                      ? { src: s.afterSrc, alt: `${s.name} Bloodstream Look` }
+                      ? { src: s.afterSrc, alt: `${s.name} Bloodstream Look`, eager: i < 2 }
                       : <LookApproxPane src={s.beforeSrc} params={s.params} alt={`${s.name} preview`} />
                   }
                   leftLabel="Vanilla"
@@ -299,7 +299,7 @@ function ShaderDetail({ shader, isShared = false }: { shader: CatalogShader; isS
                   {usedByPacks.map((pack) => (
                     <Link key={pack.id} href={`/packs/${pack.id}/`} className="mc-row">
                       <div className="mc-row-thumb">
-                        <img src={pack.banner.src} alt="" loading="lazy" />
+                        <img src={pack.banner.src} alt="" width={1280} height={720} loading="lazy" decoding="async" />
                       </div>
                       <div className="mc-row-copy">
                         <div className="mc-row-name">{pack.name}</div>

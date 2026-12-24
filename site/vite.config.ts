@@ -4,7 +4,9 @@ import react from "@vitejs/plugin-react";
 
 const APP_ABS = resolve(import.meta.dirname, "src", "App.tsx").replace(/\\/g, "/");
 const API_PAGE_ABS = resolve(import.meta.dirname, "src", "pages", "ApiPage.tsx").replace(/\\/g, "/");
+const DOCS_PAGE_ABS = resolve(import.meta.dirname, "src", "pages", "DocsPage.tsx").replace(/\\/g, "/");
 const LAZY_API_ID = "\0marrow:lazy-api-page";
+const LAZY_DOCS_ID = "\0marrow:lazy-docs-page";
 
 function toPosix(p: string): string {
   return p.replace(/\\/g, "/").split("?", 1)[0];
@@ -22,17 +24,26 @@ function clientLazyApiPagePlugin(isSsrBuild: boolean): Plugin {
     resolveId(source, importer, options) {
       if (isSsrBuild || options?.ssr) return null;
       if (!importer) return null;
-      if (source === "./pages/ApiPage" && toPosix(importer) === APP_ABS) {
-        return LAZY_API_ID;
+      if (toPosix(importer) === APP_ABS) {
+        if (source === "./pages/ApiPage") return LAZY_API_ID;
+        if (source === "./pages/DocsPage") return LAZY_DOCS_ID;
       }
       return null;
     },
     load(id) {
-      if (id !== LAZY_API_ID) return null;
-      return [
-        'import { lazy } from "react";',
-        `export const ApiPage = lazy(() => import(${JSON.stringify(API_PAGE_ABS)}).then((m) => ({ default: m.ApiPage })));`,
-      ].join("\n");
+      if (id === LAZY_API_ID) {
+        return [
+          'import { lazy } from "react";',
+          `export const ApiPage = lazy(() => import(${JSON.stringify(API_PAGE_ABS)}).then((m) => ({ default: m.ApiPage })));`,
+        ].join("\n");
+      }
+      if (id === LAZY_DOCS_ID) {
+        return [
+          'import { lazy } from "react";',
+          `export const DocsPage = lazy(() => import(${JSON.stringify(DOCS_PAGE_ABS)}).then((m) => ({ default: m.DocsPage })));`,
+        ].join("\n");
+      }
+      return null;
     },
   };
 }
