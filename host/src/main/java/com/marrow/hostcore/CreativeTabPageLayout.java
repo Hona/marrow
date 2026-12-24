@@ -97,6 +97,36 @@ public final class CreativeTabPageLayout {
             return tab == null ? null : modSlots.get(tab);
         }
 
+        /**
+         * Resolves the page to build in {@code CreativeModeInventoryScreen.init()} without
+         * re-entering {@code Screen.init} before {@code Screen.initialized} becomes {@code true}.
+         *
+         * <p>When {@code pageFlipPending} is {@code true}, {@code currentPage} is preserved
+         * (clamped). Otherwise {@code selectedTab} is used when non-null and
+         * {@code selectedDisplayable}, falling back to {@code defaultTab} (matching vanilla's
+         * {@code init()} fallback). If that effective tab is not pinned, the returned page is its
+         * page in this plan (or {@code 0} if absent); if it is pinned, {@code currentPage} is kept
+         * (clamped).
+         */
+        public int resolvePage(
+            int currentPage,
+            boolean pageFlipPending,
+            T selectedTab,
+            boolean selectedDisplayable,
+            T defaultTab,
+            Predicate<T> isPinned
+        ) {
+            Objects.requireNonNull(isPinned, "isPinned");
+            int next = currentPage;
+            if (!pageFlipPending) {
+                T effective = (selectedTab != null && selectedDisplayable) ? selectedTab : defaultTab;
+                if (effective != null && !isPinned.test(effective)) {
+                    next = Math.max(0, pageOf(effective));
+                }
+            }
+            return clampPage(next, pageCount);
+        }
+
         /** Returns the visible tabs for {@code requestedPage} (clamped to {@code [0, pageCount - 1]}). */
         public List<T> visibleForPage(int requestedPage) {
             int page = clampPage(requestedPage, pageCount);

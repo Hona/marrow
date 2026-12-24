@@ -68,7 +68,12 @@ public final class ClassFileHookerTest {
         return orig || flag == 1;
     }
 
+    public static String redirectWithStatic(String staticSecret) {
+        return "seen:" + staticSecret;
+    }
+
     public static final class Sample {
+        private static String staticSecret = "st99";
         private final String secret = "s42";
         public Sample() {}
 
@@ -107,6 +112,18 @@ public final class ClassFileHookerTest {
 
         public static int pair(int a, int b) {
             return a * 100 + b;
+        }
+
+        public static void setStaticSecret(String value) {
+            staticSecret = value;
+        }
+
+        public static String rawTag() {
+            return "raw";
+        }
+
+        public String readTag() {
+            return rawTag();
         }
     }
 
@@ -250,7 +267,11 @@ public final class ClassFileHookerTest {
                 owner, "filterReturn", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
                 Arg.field(sampleOwner, "secret", "Ljava/lang/String;")),
             Hook.tailFilterReturn("flag", "(I)Z",
-                owner, "filterBoolReturn", "(ZI)Z", Arg.iconst(1))
+                owner, "filterBoolReturn", "(ZI)Z", Arg.iconst(1)),
+            Hook.redirectInvoke("readTag", "()Ljava/lang/String;",
+                InvokeMatch.all(sampleOwner, "rawTag", "()Ljava/lang/String;"),
+                owner, "redirectWithStatic", "(Ljava/lang/String;)Ljava/lang/String;",
+                Arg.staticField(sampleOwner, "staticSecret", "Ljava/lang/String;"))
         ), List.of(), resolver);
         check(patched2 != null, "patched2 non-null");
         List<VerifyError> errs2 = ClassFileHooker.verify(patched2, resolver);
@@ -261,6 +282,9 @@ public final class ClassFileHookerTest {
         checkEq("override:s42", cls2.getMethod("label", int.class).invoke(inst2, 99), "HEAD_OVERRIDE_REF non-null returns early");
         checkEq("w:3:s42", cls2.getMethod("wrap", int.class).invoke(inst2, 3), "TAIL_FILTER_RETURN ref with Arg.field");
         checkEq(Boolean.TRUE, cls2.getMethod("flag", int.class).invoke(inst2, -5), "TAIL_FILTER_RETURN boolean");
+        checkEq("seen:st99", cls2.getMethod("readTag").invoke(inst2), "REDIRECT_INVOKE with Arg.staticField initial");
+        cls2.getMethod("setStaticSecret", String.class).invoke(null, "st100");
+        checkEq("seen:st100", cls2.getMethod("readTag").invoke(inst2), "REDIRECT_INVOKE with Arg.staticField updated");
 
         System.out.println("[ClassFileHookerTest] PASS (" + checks + " checks)");
     }

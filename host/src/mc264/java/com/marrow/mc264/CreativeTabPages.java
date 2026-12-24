@@ -74,25 +74,26 @@ public final class CreativeTabPages {
 
     /**
      * Redirect target for {@code CreativeModeTabs.tabs()} inside
-     * {@code CreativeModeInventoryScreen.init()}.
+     * {@code CreativeModeInventoryScreen.init()}, receiving vanilla's {@code private static}
+     * {@code selectedTab} so the correct page is chosen on the very first {@code init()} pass
+     * (before {@code Screen.initialized} is set).
      */
-    public static List<CreativeModeTab> visibleTabs() {
+    public static List<CreativeModeTab> visibleTabs(CreativeModeTab selectedTab) {
         CreativeTabPageLayout.Plan<CreativeModeTab> plan = buildPlan(CreativeModeTabs.tabs());
         activePlan = plan;
-        int pages = plan.pageCount();
-        pageCount = pages;
-        if (!pageFlipPending) {
-            CreativeModeTab last = lastSelectedTab;
-            if (last != null && !isPinned(last)) {
-                int tabPage = plan.pageOf(last);
-                // If the previous tab is no longer displayable, vanilla init() falls back to
-                // CreativeModeTabs.getDefaultTab() on page 0.
-                currentPage = tabPage >= 0 ? tabPage : 0;
-            }
-        }
-        int clamped = CreativeTabPageLayout.clampPage(currentPage, pages);
-        currentPage = clamped;
-        return plan.visibleForPage(clamped);
+        pageCount = plan.pageCount();
+        boolean displayable = selectedTab != null && selectedTab.shouldDisplay();
+        CreativeModeTab fallback = (!pageFlipPending && !displayable) ? CreativeModeTabs.getDefaultTab() : null;
+        int resolved = plan.resolvePage(
+            currentPage,
+            pageFlipPending,
+            selectedTab,
+            displayable,
+            fallback,
+            CreativeTabPages::isPinned
+        );
+        currentPage = resolved;
+        return plan.visibleForPage(resolved);
     }
 
     /**
@@ -139,7 +140,10 @@ public final class CreativeTabPages {
      * page and rebuilds the tab bars before vanilla's {@code selectTab} loop scans them.
      */
     public static void onSelectTab(CreativeModeInventoryScreen screen, CreativeModeTab tab) {
-        if (rebuilding || pageFlipPending || screen == null || tab == null || isPinned(tab)) {
+        // Never re-enter screen.init() before onAfterInit records screen as activeScreen:
+        // Screen.init(w, h) skips clearWidgets() while Screen.initialized is still false, which
+        // would leave invisible ghost tab bars in Screen.children.
+        if (rebuilding || pageFlipPending || screen == null || screen != activeScreen || tab == null || isPinned(tab)) {
             return;
         }
         CreativeTabPageLayout.Plan<CreativeModeTab> plan = activePlan;

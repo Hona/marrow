@@ -466,7 +466,9 @@ public final class Mc264Hooks {
             Hook.redirectInvoke(
                 "init", "()V",
                 InvokeMatch.all(CLS_CREATIVE_MODE_TABS, "tabs", "()Ljava/util/List;"),
-                CREATIVE_TAB_PAGES, "visibleTabs", "()Ljava/util/List;"),
+                CREATIVE_TAB_PAGES, "visibleTabs",
+                "(Lnet/minecraft/world/item/CreativeModeTab;)Ljava/util/List;",
+                Arg.staticField(CLS_CREATIVE_SCREEN, "selectedTab", "Lnet/minecraft/world/item/CreativeModeTab;")),
             Hook.redirectInvoke(
                 "init", "()V",
                 InvokeMatch.all(CLS_CREATIVE_MODE_TAB, "row", "()Lnet/minecraft/world/item/CreativeModeTab$Row;"),

@@ -85,6 +85,13 @@ public final class ClassFileHooker {
                 Objects.requireNonNull(desc, "desc");
             }
         }
+        record StaticField(String owner, String name, String desc) implements Arg {
+            public StaticField {
+                Objects.requireNonNull(owner, "owner");
+                Objects.requireNonNull(name, "name");
+                Objects.requireNonNull(desc, "desc");
+            }
+        }
 
         Arg THIS = new This();
         Arg NULL = new NullConst();
@@ -100,6 +107,7 @@ public final class ClassFileHooker {
         static Arg dconst(double value) { return new DoubleConst(value); }
         static Arg sconst(String value) { return new StringConst(value); }
         static Arg field(String owner, String name, String desc) { return new Field(owner, name, desc); }
+        static Arg staticField(String owner, String name, String desc) { return new StaticField(owner, name, desc); }
 
         default void emit(CodeBuilder cb) {
             switch (this) {
@@ -115,6 +123,8 @@ public final class ClassFileHooker {
                     cb.aload(0);
                     cb.getfield(ClassDesc.ofInternalName(owner), name, ClassDesc.ofDescriptor(desc));
                 }
+                case StaticField(String owner, String name, String desc) ->
+                    cb.getstatic(ClassDesc.ofInternalName(owner), name, ClassDesc.ofDescriptor(desc));
             }
         }
     }

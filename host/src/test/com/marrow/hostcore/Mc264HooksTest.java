@@ -1495,6 +1495,32 @@ public final class Mc264HooksTest {
                 long topCnt = mods.stream().filter(m -> plan.modSlot(m).row() == CreativeTabPageLayout.ROW_TOP).count();
                 long botCnt = mods.stream().filter(m -> plan.modSlot(m).row() == CreativeTabPageLayout.ROW_BOTTOM).count();
                 check(topCnt == 5 && botCnt == 4, "9 mod tabs split 5 top + 4 bottom");
+
+                // 3b. Initial page sync against vanilla's static selectedTab (no init re-entry).
+                FakeTab defaultTab = base.get(0);
+                FakeTab opBlocks = pinned.get(2);
+                FakeTab searchTab = pinned.get(1);
+                FakeTab page2ModTab = mods.get(3);
+                // Repro A: after reset() sets currentPage=0, stale static selectedTab on page 2 (index 1)
+                // resolves directly to page 1 on the first init() pass.
+                check(plan.resolvePage(0, false, page2ModTab, true, defaultTab, FakeTab::pinned) == 1,
+                    "resolvePage syncs to stale static selectedTab on page 2 after reset");
+                // Repro B: pinned OP_BLOCKS selected on page 2, then disabled (shouldDisplay=false),
+                // falls back to defaultTab on page 0 on the first init() pass.
+                check(plan.resolvePage(1, false, opBlocks, false, defaultTab, FakeTab::pinned) == 0,
+                    "resolvePage falls back to page 0 when pinned OP_BLOCKS is hidden");
+                // Displayable pinned tab preserves currentPage; hidden mod tab or null falls back to page 0.
+                check(plan.resolvePage(1, false, searchTab, true, defaultTab, FakeTab::pinned) == 1,
+                    "resolvePage keeps currentPage for displayable pinned tab");
+                check(plan.resolvePage(1, false, page2ModTab, false, defaultTab, FakeTab::pinned) == 0,
+                    "resolvePage falls back to page 0 when mod selectedTab is hidden");
+                check(plan.resolvePage(1, false, null, false, defaultTab, FakeTab::pinned) == 0,
+                    "resolvePage falls back to page 0 when selectedTab is null");
+                // Explicit page flip ignores old selectedTab and clamps to valid bounds.
+                check(plan.resolvePage(1, true, defaultTab, true, defaultTab, FakeTab::pinned) == 1,
+                    "resolvePage preserves pending page flip");
+                check(plan.resolvePage(9, true, defaultTab, true, defaultTab, FakeTab::pinned) == 1,
+                    "resolvePage clamps pending page flip");
             }
         }
 
@@ -1537,9 +1563,11 @@ public final class Mc264HooksTest {
             check(items[7].tabId == McntDefs.CREATIVE_TAB_HIDDEN, "pack2 0-tab hidden item preserved");
         } finally {
             rt.shutdown();
-            Files.walk(tmp).sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
-                try { Files.deleteIfExists(p); } catch (java.io.IOException ignored) {}
-            });
+            try (java.util.stream.Stream<Path> walk = Files.walk(tmp)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (java.io.IOException ignored) {}
+                });
+            }
         }
     }
 
@@ -3673,6 +3701,12 @@ public final class Mc264HooksTest {
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATIVE_SCREEN, true), "dedicated server skips CreativeModeInventoryScreen");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DYNAMIC_ATLAS_ALLOCATOR, false), "client targets DynamicAtlasAllocator");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DYNAMIC_ATLAS_ALLOCATOR, true), "dedicated server skips DynamicAtlasAllocator");
+        for (String internal : serverTargets) {
+            for (ClassFileHooker.Hook h : Mc264Hooks.hooksFor(internal, true)) {
+                check(!Mc264Hooks.CREATIVE_TAB_PAGES.equals(h.targetOwner()),
+                    "dedicated server hook must not target CreativeTabPages: " + internal + "." + h.methodName());
+            }
+        }
         testCreativeTabPageLayoutAndMultiClotRebase();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER, true), "server targets Player");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER, false), "client targets Player");
@@ -3939,6 +3973,31 @@ public final class Mc264HooksTest {
                         check(initInv.contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".visibleTabs")
                                 && !initInv.contains(Mc264Hooks.CLS_CREATIVE_MODE_TABS + ".tabs"),
                             "patched 26.4.1 CreativeModeInventoryScreen.init redirects CreativeModeTabs.tabs");
+                        boolean sawSelectedTabIntoVisibleTabs = false;
+                        for (java.lang.classfile.MethodModel mm : ClassFile.of().parse(patched).methods()) {
+                            if ("init".equals(mm.methodName().stringValue())
+                                && "()V".equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                java.lang.classfile.CodeElement prev = null;
+                                for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                                    if (el instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                                        && Mc264Hooks.CREATIVE_TAB_PAGES.equals(ii.owner().asInternalName())
+                                        && "visibleTabs".equals(ii.name().stringValue())
+                                        && "(Lnet/minecraft/world/item/CreativeModeTab;)Ljava/util/List;".equals(ii.type().stringValue())
+                                        && prev instanceof java.lang.classfile.instruction.FieldInstruction fi
+                                        && fi.opcode() == java.lang.classfile.Opcode.GETSTATIC
+                                        && Mc264Hooks.CLS_CREATIVE_SCREEN.equals(fi.owner().asInternalName())
+                                        && "selectedTab".equals(fi.name().stringValue())) {
+                                        sawSelectedTabIntoVisibleTabs = true;
+                                    }
+                                    if (el instanceof java.lang.classfile.Instruction) {
+                                        prev = el;
+                                    }
+                                }
+                            }
+                        }
+                        check(sawSelectedTabIntoVisibleTabs,
+                            "patched 26.4.1 CreativeModeInventoryScreen.init passes getstatic selectedTab to visibleTabs");
                         check(initInv.contains(Mc264Hooks.CREATIVE_TAB_PAGES + ".displayRow")
                                 && !initInv.contains(Mc264Hooks.CLS_CREATIVE_MODE_TAB + ".row"),
                             "patched 26.4.1 CreativeModeInventoryScreen.init redirects CreativeModeTab.row");
@@ -4008,6 +4067,8 @@ public final class Mc264HooksTest {
                         check(Files.isRegularFile(ownerClass), "compiled hook target class exists: " + owner);
                         java.lang.classfile.ClassModel om = java.lang.classfile.ClassFile.of()
                             .parse(Files.readAllBytes(ownerClass));
+                        check(om.flags().has(java.lang.reflect.AccessFlag.PUBLIC),
+                            "hook target class is public: " + owner);
                         exported = new java.util.HashSet<>();
                         for (java.lang.classfile.MethodModel mm : om.methods()) {
                             if (mm.flags().has(java.lang.reflect.AccessFlag.PUBLIC)
