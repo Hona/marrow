@@ -1496,6 +1496,157 @@ pub layer BmodCoreLayer(ctx: VtableCallCtx): Core needs { VtableInvoker } {
         }
         bmod_call_void(ctx, abi_vtable.SVC_CORE, OP_CORE_SUPPRESS_VANILLA_DROPS, "")
     }
+    fn job_submit(kind: u32, priority: u8, flags: u32, input: [u8]) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return 0u64
+        }
+        let n: u64 = input.len()
+        if n > JOB_MAX_IO_BYTES || (flags & (~JOB_FLAG_VALID_MASK)) != 0u32 {
+            return 0u64
+        }
+        let total: u64 = JOB_SUBMIT_HDR_WIRE_BYTES + n
+        if total <= 256u64 {
+            let req: [u8; 256] = [0u8; 256]
+            if !encode_job_submit_hdr(mut req[0u64..16u64], kind, priority, flags, n.to_u32()) {
+                return 0u64
+            }
+            if n > 0u64 {
+                let _w: u64 = copy_bytes_into(input, mut req[16u64..total])
+            }
+            return bmod_call_u64(ctx, abi_vtable.SVC_CORE, OP_CORE_JOB_SUBMIT, req[0u64..total])
+        }
+        let hdr: [u8; 16] = [0u8; 16]
+        if !encode_job_submit_hdr(mut hdr, kind, priority, flags, n.to_u32()) {
+            return 0u64
+        }
+        let req_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+        req_b.push_bytes(hdr)
+        req_b.push_bytes(input)
+        bmod_call_u64(ctx, abi_vtable.SVC_CORE, OP_CORE_JOB_SUBMIT, req_b.view_of())
+    }
+    fn job_cancel(id: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, id)
+        bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_JOB_CANCEL, req)
+    }
+    fn job_poll(mut out: [JobDone]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) || out.len() == 0u64 {
+            return 0u32
+        }
+        let want: u64 = if out.len() > JOB_POLL_MAX_BATCH { JOB_POLL_MAX_BATCH } else { out.len() }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, want.to_u32())
+        let need: u64 = 4u64 + want * JOB_DONE_WIRE_BYTES
+        if want <= 16u64 {
+            let resp: [u8; 388] = [0u8; 388]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_CORE, OP_CORE_JOB_POLL, req, mut resp[0u64..need]) else {
+                return 0u32
+            }
+            return bmod_decode_job_poll(resp[0u64..n], want, mut out)
+        }
+        let resp_vec: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_CORE, OP_CORE_JOB_POLL, req, mut resp_vec.view_of_mut()) else {
+            return 0u32
+        }
+        bmod_decode_job_poll(resp_vec.view_of()[0u64..n], want, mut out)
+    }
+    fn job_take(id: u64, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) || id == 0u64 {
+            return JOB_TAKE_ERR_MISSING
+        }
+        let stack_cap: u64 = 4096u64
+        let first_max: u64 = if out.len() < stack_cap { out.len() } else { stack_cap }
+        let req: [u8; 12] = [0u8; 12]
+        if !encode_job_take_req(mut req, id, first_max.to_u32()) {
+            return JOB_TAKE_ERR_MISSING
+        }
+        let resp: [u8; 4108] = [0u8; 4108]
+        let _p: bool = encode_job_take_resp_hdr(mut resp[0u64..12u64], JOB_TAKE_ERR_MISSING, 0u32)
+        let first_need: u64 = JOB_TAKE_RESP_HDR_WIRE_BYTES + first_max
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_CORE, OP_CORE_JOB_TAKE, req, mut resp[0u64..first_need]) else {
+            return JOB_TAKE_ERR_MISSING
+        }
+        let .Some((st, hint)) = decode_job_take_resp_hdr(resp[0u64..n]) else {
+            return JOB_TAKE_ERR_MISSING
+        }
+        if st >= 0i64 {
+            let copied: u64 = st.to_u64()
+            if hint.to_u64() != copied || copied > first_max || JOB_TAKE_RESP_HDR_WIRE_BYTES + copied > n {
+                return JOB_TAKE_ERR_MISSING
+            }
+            if copied > 0u64 {
+                let _w: u64 = copy_bytes_into(resp[12u64..(12u64 + copied)], mut out)
+            }
+            return st
+        }
+        if st != JOB_TAKE_ERR_TOO_SMALL {
+            return JOB_TAKE_ERR_MISSING
+        }
+        let actual: u64 = hint.to_u64()
+        if out.len() <= stack_cap || actual == 0u64 || actual > out.len() || actual > JOB_MAX_IO_BYTES {
+            return JOB_TAKE_ERR_TOO_SMALL
+        }
+        if !encode_job_take_req(mut req, id, actual.to_u32()) {
+            return JOB_TAKE_ERR_MISSING
+        }
+        let big_need: u64 = JOB_TAKE_RESP_HDR_WIRE_BYTES + actual
+        let big: Vec<u8> = Vec.filled<u8>(big_need, 0u8)
+        let _p2: bool = encode_job_take_resp_hdr(mut big.view_of_mut(), JOB_TAKE_ERR_MISSING, 0u32)
+        let .Some(n2) = bmod_call_fixed(ctx, abi_vtable.SVC_CORE, OP_CORE_JOB_TAKE, req, mut big.view_of_mut()) else {
+            return JOB_TAKE_ERR_MISSING
+        }
+        let .Some((st2, hint2)) = decode_job_take_resp_hdr(big.view_of()[0u64..n2]) else {
+            return JOB_TAKE_ERR_MISSING
+        }
+        if st2 == JOB_TAKE_ERR_TOO_SMALL {
+            return JOB_TAKE_ERR_TOO_SMALL
+        }
+        if st2 < 0i64 {
+            return JOB_TAKE_ERR_MISSING
+        }
+        let copied2: u64 = st2.to_u64()
+        if hint2.to_u64() != copied2 || copied2 > out.len() || JOB_TAKE_RESP_HDR_WIRE_BYTES + copied2 > n2 {
+            return JOB_TAKE_ERR_MISSING
+        }
+        if copied2 > 0u64 {
+            let _w2: u64 = copy_bytes_into(big.view_of()[12u64..(12u64 + copied2)], mut out)
+        }
+        st2
+    }
+    fn job_stats() -> JobStats {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return job_stats_empty()
+        }
+        let out: [u8; 32] = [0u8; 32]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_CORE, OP_CORE_JOB_STATS, "", mut out) else {
+            return job_stats_empty()
+        }
+        decode_job_stats(out[0u64..n]) ?? job_stats_empty()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_decode_job_poll(src: [u8], want: u64, mut out: [JobDone]) -> u32 {
+    if src.len() < 4u64 {
+        return 0u32
+    }
+    let cnt: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    if cnt > want || cnt > out.len() || 4u64 + cnt * JOB_DONE_WIRE_BYTES > src.len() {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < cnt {
+        let off: u64 = 4u64 + i * JOB_DONE_WIRE_BYTES
+        let .Some(d) = decode_job_done(src[off..(off + JOB_DONE_WIRE_BYTES)]) else {
+            return i.to_u32()
+        }
+        out[i] = d
+        i += 1u64
+    }
+    cnt.to_u32()
 }
 
 // ---------------------------------------------------------------------------

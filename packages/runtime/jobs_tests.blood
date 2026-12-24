@@ -1,0 +1,395 @@
+namespace runtime
+
+// Runtime-level tests for `Core.job_*` (18..22), `SLOT_JOB_POOL = 2`,
+// `g_mrt_in_job_worker` denial through `mrt_svc_forward`, `BMOD_SLOT_FLAG_HAS_JOBS`,
+// config keys (`jobs.threads`, `jobs.mod.<id>.max_threads`), dim/world auto-cancel,
+// and main-thread trap drain -> 3-in-60 quarantine.
+
+priv const RTJ_DYN_SLOT: u32 = 244u32
+
+priv const RTJ_MOD_MANIFEST: str = r#"Package {
+    name: "rtjobmod"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bmod_entry", "rtj_*"]
+        common: Link { c_sources: ["c/rtj.c"] }
+        windows: Link { c_flags: ["-std=c11", "-O2", "-DWIN32_LEAN_AND_MEAN"] }
+        macos: Link { c_flags: ["-std=c11", "-O2"] }
+        linux: Link { c_flags: ["-std=c11", "-O2", "-D_GNU_SOURCE"] }
+    }
+}
+"#
+
+priv const RTJ_MOD_C: str = r#"#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdatomic.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+typedef uint64_t (*alloc_fn_t)(uint64_t);
+typedef int32_t (*svc_fn_t)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t, uint64_t, uint32_t);
+
+void rtj_read(uint64_t src, uint8_t *dst, size_t n) {
+    if (src && dst && n) memcpy(dst, (const void *)(uintptr_t)src, n);
+}
+void rtj_write(uint64_t dst, const uint8_t *src, size_t n) {
+    if (dst && src && n) memcpy((void *)(uintptr_t)dst, src, n);
+}
+uint64_t rtj_alloc(uint64_t fn_addr, uint64_t len) {
+    if (!fn_addr || !len) return 0u;
+    alloc_fn_t fn = NULL;
+    uintptr_t a = (uintptr_t)fn_addr;
+    memcpy(&fn, &a, sizeof(fn));
+    return fn ? fn(len) : 0u;
+}
+int32_t rtj_call_tramp(uint64_t fn_addr, uint32_t mod_slot) {
+    if (!fn_addr) return -99;
+    svc_fn_t fn = NULL;
+    uintptr_t a = (uintptr_t)fn_addr;
+    memcpy(&fn, &a, sizeof(fn));
+    uint8_t out[8] = {0};
+    return fn(0u, mod_slot, 1u, 0u, 0u, (uint64_t)(uintptr_t)out, 8u);
+}
+uint32_t rtj_cancelled(uint64_t p) {
+    return p ? atomic_load_explicit((_Atomic uint32_t *)(uintptr_t)p, memory_order_acquire) : 0u;
+}
+void rtj_set_progress(uint64_t p, uint32_t d, uint32_t t) {
+    if (p) atomic_store_explicit((_Atomic uint64_t *)(uintptr_t)p, ((uint64_t)t << 32) | d, memory_order_release);
+}
+void rtj_sleep_ms(uint32_t ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts = { (time_t)(ms / 1000u), (long)((ms % 1000u) * 1000000u) };
+    nanosleep(&ts, NULL);
+#endif
+}
+"#
+
+priv const RTJ_MOD_SRC: str = r#"namespace rtjobmod
+
+priv shareable extern service RtjC {
+    fn rtj_read(src: u64, mut dst: [u8]) = "rtj_read"
+    fn rtj_write(dst: u64, src: [u8]) = "rtj_write"
+    fn rtj_alloc(fn_addr: u64, len: u64) -> u64 = "rtj_alloc"
+    fn rtj_call_tramp(fn_addr: u64, mod_slot: u32) -> i32 = "rtj_call_tramp"
+    fn rtj_cancelled(p: u64) -> u32 = "rtj_cancelled"
+    fn rtj_set_progress(p: u64, d: u32, t: u32) = "rtj_set_progress"
+    fn rtj_sleep_ms(ms: u32) = "rtj_sleep_ms"
+}
+
+priv fn put_u32(mut b: [u8], off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn put_u64(mut b: [u8], off: u64, v: u64) {
+    put_u32(mut b, off, (v & 0xFFFF_FFFFu64).to_u32())
+    put_u32(mut b, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn emit_out(desc_ptr: u64, alloc_fn: u64, data: [u8]) -> i64 needs { RtjC } {
+    let hdr: [u8; 12] = [0u8; 12]
+    if data.len() > 0u64 {
+        let dst: u64 = RtjC.rtj_alloc(alloc_fn, data.len())
+        if dst == 0u64 { return -4i64 }
+        RtjC.rtj_write(dst, data)
+        put_u64(mut hdr, 0u64, dst)
+        put_u32(mut hdr, 8u64, data.len().to_u32())
+    }
+    RtjC.rtj_write(desc_ptr + 48u64, hdr)
+    0i64
+}
+
+// kind 1: call mrt_svc_tramp_0(tramp_addr, mod_slot) and return its i32 rc as 4 LE bytes.
+// kind 2: return `n` bytes (input[0..4]) filled with 0x5B.
+// kind 3: trap immediately.
+// kind 4: wait until cancelled (up to 5s).
+@export("bmod_entry")
+pub fn bmod_entry(op: u64, a0: u64, _a1: u64) -> i64 {
+    if op == 0u64 { return 4i64 }
+    if op != 8u64 { return 0i64 }
+    provide { RtjC } {
+        let desc: [u8; 64] = [0u8; 64]
+        RtjC.rtj_read(a0, mut desc)
+        let kind: u32 = std.bytes.load_u32_le(desc, 0u64)
+        let in_ptr: u64 = std.bytes.load_u64_le(desc, 8u64)
+        let in_len: u64 = std.bytes.load_u64_le(desc, 16u64)
+        let cancel_ptr: u64 = std.bytes.load_u64_le(desc, 24u64)
+        let prog_ptr: u64 = std.bytes.load_u64_le(desc, 32u64)
+        let alloc_fn: u64 = std.bytes.load_u64_le(desc, 40u64)
+        let inp: Vec<u8> = if in_len > 0u64 {
+            let v: Vec<u8> = Vec.filled<u8>(in_len, 0u8)
+            RtjC.rtj_read(in_ptr, mut v.view_of_mut())
+            v
+        } else {
+            Vec.new<u8>()
+        }
+        if kind == 1u32 && inp.len() == 12u64 {
+            let tramp: u64 = std.bytes.load_u64_le(inp.view_of(), 0u64)
+            let slot: u32 = std.bytes.load_u32_le(inp.view_of(), 8u64)
+            let rc: i32 = RtjC.rtj_call_tramp(tramp, slot)
+            let out: [u8; 4] = [0u8; 4]
+            put_u32(mut out, 0u64, rc.to_u32())
+            return emit_out(a0, alloc_fn, out)
+        }
+        if kind == 2u32 && inp.len() == 4u64 {
+            let n: u64 = std.bytes.load_u32_le(inp.view_of(), 0u64).to_u64()
+            let out: Vec<u8> = Vec.filled<u8>(n, 0x5Bu8)
+            return emit_out(a0, alloc_fn, out.view_of())
+        }
+        if kind == 3u32 {
+            assert kind == 999u32
+            return 0i64
+        }
+        if kind == 4u32 {
+            RtjC.rtj_set_progress(prog_ptr, 1u32, 2u32)
+            let w: u32 = 0u32
+            while w < 5000u32 {
+                if RtjC.rtj_cancelled(cancel_ptr) != 0u32 { return 0i64 }
+                RtjC.rtj_sleep_ms(2u32)
+                w += 2u32
+            }
+            return 0i64
+        }
+        -3i64
+    }
+}
+"#
+
+priv fn rtj_build_mod(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${dir}/c")?
+    std.sys.Fs.write("${dir}/package.blood", std.bytes.of_str(RTJ_MOD_MANIFEST))?
+    std.sys.Fs.write("${dir}/c/rtj.c", std.bytes.of_str(RTJ_MOD_C))?
+    std.sys.Fs.write("${dir}/lib.blood", std.bytes.of_str(RTJ_MOD_SRC))?
+    let lib_path: str = "${dir}/rtjobmod.bmod"
+    let build: std.sys.Command = std.sys.command(std.sys.Env.var("MARROW_BLOOD") ?? "blood")
+    build.args = [
+        "--no-color", "--db", "${dir}/db", "build", "rtjobmod.bmod_entry",
+        "--dev", "--cdylib", "--rt-prefix", "bmod", "-o", lib_path.clone(),
+    ]
+    build.cwd = dir.clone()
+    build.stdout = std.sys.Stream.Capture
+    build.stderr = std.sys.Stream.Capture
+    let out: std.sys.Output = std.sys.Process.run_status(build)?
+    if out.stderr.len() > 0u64 {
+        dbg(out.stderr)
+    }
+    lib_path
+}
+
+priv layer RtjMrtInvoker: marrow.VtableInvoker needs { sys.SysC, RtC } {
+    fn call(ctx: marrow.VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        let in_addr: u64 = if in_bytes.len() > 0u64 { RtC.mrt_alloc_zero(in_bytes.len()) } else { 0u64 }
+        defer RtC.mrt_free(in_addr)
+        let out_addr: u64 = if out_buf.len() > 0u64 { RtC.mrt_alloc_zero(out_buf.len()) } else { 0u64 }
+        defer RtC.mrt_free(out_addr)
+        if in_addr != 0u64 { sys.SysC.msys_mem_write(in_addr, in_bytes) }
+        if RtC.mrt_is_in_job_worker() != 0i32 {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let flags: u32 = RtC.mrt_slot_flags_get(ctx.mod_slot)
+        let granted: u64 = RtC.mrt_slot_caps_get(ctx.mod_slot)
+        let ah: u64 = if svc_id == abi_vtable.SVC_CORE && rt_jobs_is_core_job_op(op) {
+            job_pool_handle()
+        } else {
+            0u64
+        }
+        let rc: i32 = svc_dispatch_with_handles_aux(
+            svc_id, granted, flags, ctx.host_ctx, ctx.mod_slot, op,
+            in_addr, in_bytes.len().to_u32(),
+            out_addr, out_buf.len().to_u32(),
+            ui_handle(), bridge_handle(), ah,
+        )
+        if rc > 0i32 && out_addr != 0u64 {
+            let n: u64 = rc.to_u64()
+            if n <= out_buf.len() {
+                sys.SysC.msys_mem_copy(out_addr, mut out_buf[0u64..n])
+            }
+        }
+        rc
+    }
+}
+
+priv layer RtjFeatMockDyn: LoaderDyn {
+    fn load_slot(_slot: u32, _p: [u8], _s: [u8]) -> i32 { 0i32 }
+    fn call(_slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        if op == wire.BMOD_OP_ABI_VER && a0 == 4u64 {
+            let bits: u64 = if a1 == 0u64 { wire.BMOD_SLOT_FEAT_HAS_JOBS } else { 0u64 }
+            return (wire.BMOD_SLOT_FEAT_TAG | bits).to_i64()
+        }
+        abi_vtable.ABI_VTABLE_VERSION.to_i64()
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "rt_jobs_config_parsing_and_header_allowance" {
+    assert job_pool_parse_threads("0") == .Some(0u32)
+    assert job_pool_parse_threads(" 4 ") == .Some(4u32)
+    assert job_pool_parse_threads("32") == .Some(32u32)
+    assert job_pool_parse_threads("100") == .Some(32u32)
+    assert job_pool_parse_threads("") is .None
+    assert job_pool_parse_threads("-1") is .None
+    assert job_pool_parse_threads("abc") is .None
+
+    assert job_pool_parse_mod_max_threads_key("jobs.mod.distant-lod.max_threads") == .Some("distant-lod")
+    assert job_pool_parse_mod_max_threads_key("marrow.jobs.mod.alpha_1.max_threads") == .Some("alpha_1")
+    assert job_pool_parse_mod_max_threads_key("jobs.mod..max_threads") is .None
+    assert job_pool_parse_mod_max_threads_key("jobs.mod.bad id.max_threads") is .None
+    assert job_pool_parse_mod_max_threads_key("jobs.threads") is .None
+
+    // 16 MiB + 16 B header allowed; + 17 B rejected.
+    let ok_len: u32 = SVC_MAX_IN_BYTES + marrow.JOB_SUBMIT_HDR_WIRE_BYTES.to_u32()
+    assert svc_validate_call(abi_vtable.SVC_CORE, marrow.OP_CORE_JOB_SUBMIT, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_HAS_JOBS, 0u32, 0x1000u64, ok_len, 0x1000u64, 8u32) == abi_vtable.SVC_ERR_OK
+    assert svc_validate_call(abi_vtable.SVC_CORE, marrow.OP_CORE_JOB_SUBMIT, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_HAS_JOBS, 0u32, 0x1000u64, ok_len + 1u32, 0x1000u64, 8u32) == abi_vtable.SVC_ERR_BAD_ARG
+}
+
+test "rt_jobs_vtable_guard_traps_quarantine_and_lifecycle" {
+    provide {
+        sys.SysC,
+        RtC,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+    } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rtjobs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lib_path: str = rtj_build_mod(tmp.path())?
+
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        raw_write_u32(f_addr + wire.HF_MAGIC, wire.FRAME_MAGIC)
+        raw_write_u32(f_addr + wire.HF_ABI_VERSION, wire.ABI_VERSION.to_u32())
+        raw_write_u32(f_addr + wire.HF_MC_VERSION_ID, wire.MC_26_4_1)
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer { let _ = rt_shutdown() }
+
+        let jh: u64 = job_pool_handle()
+        assert jh != 0u64 && RtC.mrt_slot_get(2u32) == jh
+
+        // Config via apply_config_inner (both jobs.* and marrow.jobs.* forms).
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let c_cfg: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+        let c_cfg_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_cfg)
+        assert apply_config_inner(mut c_cfg_sl[0u64], 0u64, "marrow.jobs.threads", "3") == 0i32
+        assert apply_config_inner(mut c_cfg_sl[0u64], 0u64, "jobs.threads", "nope") == -2i32
+        assert apply_config_inner(mut c_cfg_sl[0u64], 0u64, "marrow.jobs.mod.lod.max_threads", "2") == 0i32
+        assert apply_config_inner(mut c_cfg_sl[0u64], 0u64, "jobs.mod.lod.max_threads", "bad") == -2i32
+
+        // Per-slot BMF1 feature query enables HAS_JOBS on slot 10 only, not slot 11.
+        RtC.mrt_slot_caps_set(10u32, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(11u32, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        let sibs: [FusedSiblingEntry; 2] = [
+            FusedSiblingEntry { id: "lod", caps_mask: 0u64, hooks_mask: wire.HOOK_CLIENT_TICK },
+            FusedSiblingEntry { id: "plain", caps_mask: 0u64, hooks_mask: wire.HOOK_CLIENT_TICK },
+        ]
+        provide { LoaderDyn = RtjFeatMockDyn } {
+            apply_slot_run_job_features(mut c_cfg_sl[0u64].loader, 10u32, 2u32, RTJ_DYN_SLOT, sibs)
+        }
+        assert (RtC.mrt_slot_flags_get(10u32) & BMOD_SLOT_FLAG_HAS_JOBS) != 0u32
+        assert (RtC.mrt_slot_flags_get(11u32) & BMOD_SLOT_FLAG_HAS_JOBS) == 0u32
+        assert c_cfg_sl[0u64].loader.slots[10u64].has_jobs
+        assert !c_cfg_sl[0u64].loader.slots[11u64].has_jobs
+
+        // Load real .bmod and wire slot 10 as active.
+        assert sys.SysC.msys_dyn_load_slot(RTJ_DYN_SLOT, lib_path, "${tmp.path()}/shadow") == 0i32
+        let gen: u32 = sys.SysC.msys_dyn_gen(RTJ_DYN_SLOT)
+        c_cfg_sl[0u64].loader.slots[10u64].active = true
+        c_cfg_sl[0u64].loader.slots[10u64].enabled = true
+        c_cfg_sl[0u64].loader.slots[10u64].dyn_slot = RTJ_DYN_SLOT
+        c_cfg_sl[0u64].loader.slots[10u64].granted_caps = abi_vtable.SVC_BIT_CORE
+        job_pool_bind_slot(10u32, RTJ_DYN_SLOT, gen, 0u32)
+        rt_box_put<RuntimeCore>(ch, move c_cfg)
+
+        // Direct TLS guard check on mrt_svc_dispatch (without gating on g_mrt_entered).
+        let out_a: u64 = RtC.mrt_alloc_zero(32u64)
+        defer RtC.mrt_free(out_a)
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 10u32, marrow.OP_CORE_JOB_STATS, 0u64, 0u32, out_a, 32u32) == 32i32
+        RtC.mrt_set_in_job_worker(1i32)
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 10u32, marrow.OP_CORE_JOB_STATS, 0u64, 0u32, out_a, 32u32) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_set_in_job_worker(0i32)
+
+        let ctx10: marrow.VtableCallCtx = marrow.VtableCallCtx { vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: 10u32, granted_caps: abi_vtable.SVC_BIT_CORE }
+        let ctx11: marrow.VtableCallCtx = marrow.VtableCallCtx { vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: 11u32, granted_caps: abi_vtable.SVC_BIT_CORE }
+        provide { marrow.VtableInvoker = RtjMrtInvoker } {
+            // Slot 11 lacks HAS_JOBS -> job_submit returns 0 cleanly (no trap).
+            provide { marrow.Core = marrow.BmodCoreLayer(ctx11) } {
+                assert marrow.Core.job_submit(2u32, 0u8, 0u32, "1234") == 0u64
+            }
+
+            provide { marrow.Core = marrow.BmodCoreLayer(ctx10) } {
+                assert marrow.Core.job_stats().workers == 3u32
+
+                // Real worker thread calling mrt_svc_trampoline_addr(0) MUST receive MRT_SVC_ERR_DENIED (-1).
+                let tramp_req: [u8; 12] = [0u8; 12]
+                wire.put_u64_le(mut tramp_req, 0u64, RtC.mrt_svc_trampoline_addr(0u32))
+                wire.put_u32_le(mut tramp_req, 8u64, 10u32)
+                let id_guard: u64 = marrow.Core.job_submit(1u32, 0u8, 0u32, tramp_req)
+                assert id_guard != 0u64
+
+                // Large (> 4096 B) payload round-trip through BmodCoreLayer + rt_jobs_dispatch_svc.
+                let sz_req: [u8; 4] = [0u8; 4]
+                wire.put_u32_le(mut sz_req, 0u64, 8192u32)
+                let id_big: u64 = marrow.Core.job_submit(2u32, 1u8, 0u32, sz_req)
+                assert id_big != 0u64
+
+                assert sys.SysC.msys_jp_wait_slot_idle(jh, 10u32, 5000u32) == 1i32
+                let done: [marrow.JobDone; 4] = [marrow.job_done_empty(); 4]
+                assert marrow.Core.job_poll(mut done) == 2u32
+                let rc_buf: [u8; 4] = [0u8; 4]
+                assert marrow.Core.job_take(id_guard, mut rc_buf) == 4i64
+                assert wire.get_i32_le(rc_buf, 0u64) == abi_vtable.SVC_ERR_DENIED
+
+                let small: [u8; 100] = [0u8; 100]
+                assert marrow.Core.job_take(id_big, mut small) == marrow.JOB_TAKE_ERR_TOO_SMALL
+                let big: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+                assert marrow.Core.job_take(id_big, mut big.view_of_mut()) == 8192i64
+                assert big[0u64] == 0x5Bu8 && big[8191u64] == 0x5Bu8
+                assert marrow.Core.job_take(id_big, mut big.view_of_mut()) == marrow.JOB_TAKE_ERR_MISSING
+
+                // Dim & world auto-cancel via rt_dispatch.
+                let _ = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+                let id_dim: u64 = marrow.Core.job_submit(4u32, 0u8, marrow.JOB_FLAG_CANCEL_ON_DIM, "")
+                let id_wld: u64 = marrow.Core.job_submit(4u32, 0u8, marrow.JOB_FLAG_CANCEL_ON_WORLD, "")
+                assert id_dim != 0u64 && id_wld != 0u64
+                raw_write_u32(f_addr + wire.HF_DIMENSION_ID, (-1i32).to_u32())
+                let _ = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+                let _ = rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD)
+                assert sys.SysC.msys_jp_wait_slot_idle(jh, 10u32, 5000u32) == 1i32
+                let cd: [marrow.JobDone; 4] = [marrow.job_done_empty(); 4]
+                assert marrow.Core.job_poll(mut cd) == 2u32
+                assert cd[0u64].status == marrow.JOB_STATUS_CANCELLED && cd[1u64].status == marrow.JOB_STATUS_CANCELLED
+
+                // 3 trapping jobs -> main-thread drain quarantines slot 10 and purges remaining jobs.
+                assert marrow.Core.job_submit(3u32, 0u8, 0u32, "") != 0u64
+                assert marrow.Core.job_submit(3u32, 0u8, 0u32, "") != 0u64
+                assert marrow.Core.job_submit(3u32, 0u8, 0u32, "") != 0u64
+                assert sys.SysC.msys_jp_wait_slot_idle(jh, 10u32, 5000u32) == 1i32
+                // Also submit a long job that must be purged when quarantine fires.
+                assert marrow.Core.job_submit(4u32, 0u8, 0u32, "") != 0u64
+            }
+        }
+
+        let _ = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        let c_chk: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+        let c_chk_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_chk)
+        assert c_chk_sl[0u64].loader.slots[10u64].trap_count == 3u32
+        assert c_chk_sl[0u64].loader.slots[10u64].quarantined
+        rt_box_put<RuntimeCore>(ch, move c_chk)
+        assert (RtC.mrt_slot_flags_get(10u32) & BMOD_SLOT_FLAG_QUARANTINED) != 0u32
+        assert (RtC.mrt_slot_flags_get(10u32) & BMOD_SLOT_FLAG_HAS_JOBS) == 0u32
+        assert sys.SysC.msys_jp_wait_slot_idle(jh, 10u32, 5000u32) == 1i32
+
+        let _ = rt_shutdown()
+        assert job_pool_handle() == 0u64
+    }
+}

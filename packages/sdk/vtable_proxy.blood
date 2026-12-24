@@ -2609,6 +2609,46 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.vanilla_drops_suppressed = true
         })
     }
+    fn job_submit(kind: u32, priority: u8, flags: u32, input: [u8]) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            sim_job_submit_in(mut st.jobs, kind, priority, flags, input)
+        })
+    }
+    fn job_cancel(id: u64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_job_cancel_in(mut st.jobs, id)
+        })
+    }
+    fn job_poll(mut out: [JobDone]) -> u32 {
+        let cap: u64 = out.len()
+        if cap == 0u64 {
+            return 0u32
+        }
+        let popped: Vec<JobDone> = std.sync.Shared.with_mutex<SimState, Vec<JobDone>>(s, |mut st: SimState| -> Vec<JobDone> {
+            sim_job_poll_vec(mut st.jobs, cap)
+        })
+        let i: u64 = 0u64
+        while i < popped.len() && i < cap {
+            out[i] = popped[i]
+            i += 1u64
+        }
+        i.to_u32()
+    }
+    fn job_take(id: u64, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        let (rc, data): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(s, |mut st: SimState| -> (i64, Vec<u8>) {
+            sim_job_take_vec(mut st.jobs, id, cap)
+        })
+        if rc > 0i64 {
+            let _w: u64 = copy_bytes_into(data.view_of(), mut out)
+        }
+        rc
+    }
+    fn job_stats() -> JobStats {
+        std.sync.Shared.with_mutex<SimState, JobStats>(s, |mut st: SimState| -> JobStats {
+            sim_job_stats_in(st.jobs)
+        })
+    }
 
     // --- 1: Input ---
     fn key_down(code: u32) -> bool {

@@ -1093,6 +1093,11 @@ priv layer V2tCountingCore(
     fn cancel_event() {}
     fn combat_info() -> marrow.CombatEventInfo { marrow.combat_event_info_empty() }
     fn suppress_vanilla_drops() {}
+    fn job_submit(_kind: u32, _priority: u8, _flags: u32, _input: [u8]) -> u64 { 0u64 }
+    fn job_cancel(_id: u64) -> bool { false }
+    fn job_poll(mut _out: [marrow.JobDone]) -> u32 { 0u32 }
+    fn job_take(_id: u64, mut _out: [u8]) -> i64 { -1i64 }
+    fn job_stats() -> marrow.JobStats { marrow.job_stats_empty() }
 }
 
 priv fn v2t_region_rect(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> Option<marrow.Rect> {

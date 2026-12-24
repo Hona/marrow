@@ -1533,6 +1533,8 @@ pub struct SimState {
     pub monotonic_ns: u64
     /// Optional deterministic increment added to `monotonic_ns` after each `Core.monotonic_ns` read on `SimHost`.
     pub monotonic_step_ns: u64
+    /// Deterministic in-memory background job queue state for `Core.job_*`.
+    pub jobs: SimJobState
     /// Simulated Minecraft world time in ticks (`24000` ticks per day).
     pub world_time: i64
     /// Simulated local player or camera world-space position.
@@ -2232,6 +2234,7 @@ pub fn SimState.new() -> SimState {
         time_ns: 0u64
         monotonic_ns: 0u64
         monotonic_step_ns: 0u64
+        jobs: sim_job_state_new()
         world_time: 0i64
         pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         yaw: 0.0f32

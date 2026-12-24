@@ -22,9 +22,9 @@ If you like Fabric because it stays small and explicit, Marrow will feel familia
 
 ## 1. The 16-service capability-split SDK v3 {#sdk-v2-services}
 
-Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 16-service capability-split SDK v3 (**252 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access:
+Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 16-service capability-split SDK v3 (**257 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access:
 
-- `marrow.Core` (17 ops): timing, Minecraft version, host capabilities, logging, mod metadata, RNG seed, `cfg_get_str`, `state_handle_get`/`set`, and `event_context`.
+- `marrow.Core` (22 ops): timing, Minecraft version, host capabilities, logging, mod metadata, RNG seed, `cfg_get_str`, `state_handle_get`/`set`, `event_context`, and background jobs (`job_submit`, `job_cancel`, `job_poll`, `job_take`, `job_stats`).
 - `marrow.Input` (12 ops): keyboard, pointer, scroll, typed characters, active modifier keys, logical player action reads, and local player view angles.
 - `marrow.Assets` (3 ops): read-only `.clot` pack asset reads, localization lookup, and asset existence probes.
 - `marrow.Net` (14 ops): framed channel messaging across server, player, and chunk-tracking scopes, plus paced, cancellable, policy-gated bulk transfers over optional `marrow:bulk` (`bulk_subscribe`, `peer_has_channel`, `bulk_send_player`, `bulk_send_server`, `bulk_cancel`, `bulk_poll`, `bulk_take`, `link_stats`, `bulk_policy`, and cooperative `share_allowed`).

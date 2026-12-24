@@ -61,10 +61,31 @@ pub shareable extern service SysC {
     /// `slot`. The retired library stays mapped until the process exits (`BLD-001`).
     fn msys_dyn_retire_slot(slot: u32) = "msys_dyn_retire_slot"
 
+    /// Invokes a background worker opcode (`op`, for example `BMOD_OP_JOB = 8`) on
+    /// `slot` iff it is currently loaded at `expected_gen`, holding a separate
+    /// `job_ref` so retirement can run `BMOD_OP_SHUTDOWN` on the retiring thread
+    /// and detach jobs that ignore cancellation. Returns `-100` when stale or retired.
+    fn msys_dyn_call_job(
+        slot: u32,
+        expected_gen: u32,
+        op: u64,
+        desc_ptr: u64,
+        slot_off: u64,
+        mut trap_out: [u8],
+    ) -> i64 = "msys_dyn_call_job"
+
     /// `msys_dyn_retire_slot` that writes the NUL-terminated trap message of
     /// `BMOD_OP_SHUTDOWN` into `trap_out`, or sets `trap_out[0] = 0` if it did not trap.
-    /// Another call still inside the module shuts it down later, and then no trap is reported.
+    /// Waits up to 200 ms for active `job_refs` before running `BMOD_OP_SHUTDOWN` and
+    /// detaching any remaining background jobs.
     fn msys_dyn_retire_slot_ex(slot: u32, mut trap_out: [u8]) = "msys_dyn_retire_slot_ex"
+
+    /// Like `msys_dyn_retire_slot_ex`, with an explicit `job_wait_ms` timeout for
+    /// active background `job_refs` before detaching.
+    fn msys_dyn_retire_slot_wait(slot: u32, job_wait_ms: u32, mut trap_out: [u8]) = "msys_dyn_retire_slot_wait"
+
+    /// Returns the number of currently active `msys_dyn_call_job` references on `slot`.
+    fn msys_dyn_job_refs(slot: u32) -> u32 = "msys_dyn_job_refs"
 
     /// Returns `1` if `slot` currently holds a loaded module, else `0`.
     fn msys_dyn_is_loaded(slot: u32) -> i32 = "msys_dyn_is_loaded"
@@ -257,6 +278,113 @@ pub shareable extern service SysC {
     /// unstarted queued tasks while running tasks finish. Safe no-op if `h == 0`;
     /// must not be called from a worker thread of `h`. Consumes `h`.
     fn msys_wp_destroy(h: u64, drain_first: i32) = "msys_wp_destroy"
+
+    // -----------------------------------------------------------------------
+    // Fair-scheduled background mod job pool (`c/job_pool.c`)
+    // -----------------------------------------------------------------------
+
+    /// Creates a background mod job pool (`thread_count == 0` picks `clamp(cpus / 2, 1, 8)`,
+    /// else clamped `1..=32`). `worker_guard_fn` is an optional `void (*)(int32_t)` called
+    /// with `1` on worker entry and `0` on worker exit. Workers spawn lazily on first submit.
+    fn msys_jp_create(thread_count: u32, worker_guard_fn: u64) -> u64 = "msys_jp_create"
+
+    /// Updates the target worker count (`0` auto, else `1..=32`) without cancelling jobs.
+    fn msys_jp_set_thread_count(h: u64, thread_count: u32) -> u32 = "msys_jp_set_thread_count"
+
+    /// Returns the configured (before first submit) or live worker thread count of `h`.
+    fn msys_jp_worker_count(h: u64) -> u32 = "msys_jp_worker_count"
+
+    /// Binds `mod_slot` (`0..255`) to `(dyn_slot, dyn_gen, slot_off)` for job execution.
+    fn msys_jp_bind_slot(h: u64, mod_slot: u32, dyn_slot: u32, dyn_gen: u32, slot_off: u32) = "msys_jp_bind_slot"
+
+    /// Clears the dynamic-module binding for `mod_slot`.
+    fn msys_jp_unbind_slot(h: u64, mod_slot: u32) = "msys_jp_unbind_slot"
+
+    /// Sets the per-mod concurrent worker cap (`0` unlimited, else `1..=32`).
+    fn msys_jp_set_slot_max_threads(h: u64, mod_slot: u32, max_threads: u32) = "msys_jp_set_slot_max_threads"
+
+    /// Submits a job copying `in_len` bytes from raw address `in_addr` with explicit `bmod_entry` `op`
+    /// (`0` defaults to `BMOD_OP_JOB = 8`). Returns a non-zero job ID, or `0` on rejection/full/budget.
+    fn msys_jp_submit_op_raw(
+        h: u64,
+        mod_slot: u32,
+        op: u64,
+        kind: u32,
+        priority: u32,
+        flags: u32,
+        in_addr: u64,
+        in_len: u32,
+    ) -> u64 = "msys_jp_submit_op_raw"
+
+    /// Submits a `BMOD_OP_JOB` job copying `input`. Returns a non-zero job ID, or `0` on rejection.
+    fn msys_jp_submit(
+        h: u64,
+        mod_slot: u32,
+        kind: u32,
+        priority: u32,
+        flags: u32,
+        input: [u8],
+    ) -> u64 = "msys_jp_submit"
+
+    /// Cancels job `id` for `mod_slot` (`id == 0` cancels and purges all jobs for `mod_slot`).
+    /// Returns `1` if at least one job was affected, else `0`.
+    fn msys_jp_cancel(h: u64, mod_slot: u32, id: u64) -> i32 = "msys_jp_cancel"
+
+    /// Cancels and discards all queued, running, done, and unclaimed jobs for `mod_slot`.
+    fn msys_jp_purge_slot(h: u64, mod_slot: u32) = "msys_jp_purge_slot"
+
+    /// Returns the raw C function pointer address of `msys_jp_purge_slot`.
+    fn msys_jp_purge_slot_fn_addr() -> u64 = "msys_jp_purge_slot_fn_addr"
+
+    /// Cancels all jobs across all slots matching any bit in `flag_mask`. Returns affected count.
+    fn msys_jp_cancel_by_flags(h: u64, flag_mask: u32) -> u32 = "msys_jp_cancel_by_flags"
+
+    /// Records the active client dimension and cancels `CANCEL_ON_DIM` jobs when it changes.
+    fn msys_jp_observe_dim(h: u64, dim: i32) -> u32 = "msys_jp_observe_dim"
+
+    /// Resets observed dimension and cancels `CANCEL_ON_WORLD | CANCEL_ON_DIM` jobs.
+    fn msys_jp_on_world_change(h: u64) -> u32 = "msys_jp_on_world_change"
+
+    /// Pops up to `max_count` 24-byte LE `JobDone` records directly into `out_addr`.
+    fn msys_jp_poll_raw(h: u64, mod_slot: u32, out_addr: u64, max_count: u32) -> u32 = "msys_jp_poll_raw"
+
+    /// Pops completed 24-byte LE `JobDone` records into `out_buf`. Returns record count.
+    fn msys_jp_poll(h: u64, mod_slot: u32, mut out_buf: [u8]) -> u32 = "msys_jp_poll"
+
+    /// Copies and frees completed job `id`'s payload into `out_addr` (`out_cap` bytes).
+    /// Returns bytes copied (`>= 0`), `-1` if missing, or `-4` if too small (without freeing).
+    /// Writes the actual 4-byte LE payload length into `actual_len_out` when found.
+    fn msys_jp_take_raw(
+        h: u64,
+        mod_slot: u32,
+        id: u64,
+        out_addr: u64,
+        out_cap: u32,
+        mut actual_len_out: [u8],
+    ) -> i64 = "msys_jp_take_raw"
+
+    /// Copies and frees completed job `id`'s payload into `out_buf`.
+    fn msys_jp_take(h: u64, mod_slot: u32, id: u64, mut out_buf: [u8]) -> i64 = "msys_jp_take"
+
+    /// Writes 32-byte LE `JobStats` for `mod_slot` into `out_buf`. Returns `1` on success, else `0`.
+    fn msys_jp_stats(h: u64, mod_slot: u32, mut out_buf: [u8]) -> i32 = "msys_jp_stats"
+
+    /// Returns packed `done | (total << 32)` progress for a running job, or `0`.
+    fn msys_jp_progress(h: u64, mod_slot: u32, id: u64) -> u64 = "msys_jp_progress"
+
+    /// Returns the number of queued background job trap notifications awaiting main-thread drain.
+    fn msys_jp_pending_traps(h: u64) -> u32 = "msys_jp_pending_traps"
+
+    /// Pops one pending trap record (24-byte LE header + UTF-8 message) into `out_buf`.
+    /// Returns total bytes written, or `0` when empty.
+    fn msys_jp_pop_trap(h: u64, mut out_buf: [u8]) -> u32 = "msys_jp_pop_trap"
+
+    /// Waits up to `wait_ms` for `mod_slot` to have zero queued and running jobs (`1` idle, `0` timeout).
+    fn msys_jp_wait_slot_idle(h: u64, mod_slot: u32, wait_ms: u32) -> i32 = "msys_jp_wait_slot_idle"
+
+    /// Cancels all jobs, waits up to `wait_ms` for workers to exit, joins exited workers,
+    /// and detaches any stuck worker. Returns the count of detached workers.
+    fn msys_jp_destroy(h: u64, wait_ms: u32) -> u32 = "msys_jp_destroy"
 }
 
 test "pid returns positive process id" {

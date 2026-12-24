@@ -35,6 +35,14 @@ static pthread_mutex_t g_mrt_lock = PTHREAD_MUTEX_INITIALIZER;
 #define MRT_SVC_ERR_DENIED (-1)
 #define MRT_SLOT_FLAG_ACTIVE 1u
 #define MRT_SLOT_FLAG_QUARANTINED 2u
+#define MRT_SLOT_FLAG_HAS_JOBS 4u
+#define MRT_SLOT_IDX_JOB_POOL 2u
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define MRT_THREAD_LOCAL __declspec(thread)
+#else
+#define MRT_THREAD_LOCAL _Thread_local
+#endif
 
 #if !defined(__STDC_NO_ATOMICS__)
 typedef _Atomic uint64_t mrt_atomic_u64;
@@ -103,6 +111,38 @@ static uint64_t g_mrt_vtables[MRT_MOD_SLOTS][MRT_VTABLE_WORDS];
 static mrt_atomic_u64 g_mrt_slot_caps[MRT_MOD_SLOTS];
 static mrt_atomic_u32 g_mrt_slot_flags[MRT_MOD_SLOTS];
 static _Thread_local int32_t g_mrt_entered = 0;
+static MRT_THREAD_LOCAL int32_t g_mrt_in_job_worker = 0;
+static mrt_atomic_u64 g_mrt_job_purge_fn;
+
+void mrt_set_in_job_worker(int32_t active) {
+    g_mrt_in_job_worker = (active != 0) ? 1 : 0;
+}
+
+int32_t mrt_is_in_job_worker(void) {
+    return g_mrt_in_job_worker;
+}
+
+uint64_t mrt_in_job_worker_setter_addr(void) {
+    void (*fn)(int32_t) = &mrt_set_in_job_worker;
+    uintptr_t addr = 0u;
+    memcpy(&addr, &fn, sizeof(addr));
+    return (uint64_t)addr;
+}
+
+void mrt_set_job_purge_fn(uint64_t fn_addr) {
+    mrt_store_u64_rel(&g_mrt_job_purge_fn, fn_addr);
+}
+
+void mrt_job_purge_slot(uint32_t slot) {
+    if (slot >= MRT_MOD_SLOTS) return;
+    uint64_t h = mrt_load_u64_acq(&g_mrt_slots[MRT_SLOT_IDX_JOB_POOL]);
+    uint64_t fn_raw = mrt_load_u64_acq(&g_mrt_job_purge_fn);
+    if (h == 0u || fn_raw == 0u) return;
+    void (*fn)(uint64_t, uint32_t) = NULL;
+    uintptr_t addr = (uintptr_t)fn_raw;
+    memcpy(&fn, &addr, sizeof(fn));
+    if (fn != NULL) fn(h, slot);
+}
 
 void mrt_lock(void) {
 #ifdef _WIN32
@@ -339,6 +379,7 @@ static int32_t mrt_svc_forward(
     uint64_t out_ptr,
     uint32_t out_cap
 ) {
+    if (g_mrt_in_job_worker != 0) return MRT_SVC_ERR_DENIED;
     mrt_svc_dispatch_fn fn = mrt_resolve_svc_dispatch();
     if (fn == NULL) return MRT_SVC_ERR_DENIED;
     return fn(svc_id, host_ctx, mod_slot, op, in_ptr, in_len, out_ptr, out_cap);

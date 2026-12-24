@@ -2741,7 +2741,7 @@ priv fn rt_refresh_inv_on_delta(mut core: RuntimeCore) needs { sys.SysC, RtC } {
 
 
 
-// Boxed runtime flag and slow-frame breakdown state in g_mrt_slots[5] (0..3 are state.blood,
+// Boxed runtime flag and slow-frame breakdown state in g_mrt_slots[5] (0/1/3 are state.blood, 2 is SLOT_JOB_POOL,
 // 4 is SLOT_AGENT_MOUSE_MIRROR, 6 is SLOT_GL_AUX, 7 is SLOT_WORKER_POOL).
 priv const SLOT_RUNTIME_FLAGS: u32 = 5u32
 priv const RT_FLAG_DEPTHTEX1_COPIED: u64 = 1u64 << 0u64
@@ -5004,6 +5004,7 @@ priv fn drain_agent_actions(
                 rt_rebuild_active_dyn_slots(mut core)
             }
             if !on {
+                job_pool_purge_slot(slot)
                 let tbh: u64 = bridge_handle()
                 if tbh != 0u64 {
                     let tb_bx35: std.Box<HostBridge> = rt_box_take<HostBridge>(tbh)
@@ -5244,6 +5245,7 @@ priv fn flush_bridge_outputs(
             let _lodd: u32 = rt_lod_clear_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_acts_cancel_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_bulk_net_close_slot(mut b_sl37[0u64], toggles[mti].0)
+            job_pool_purge_slot(toggles[mti].0)
         }
         mti += 1u64
     }
@@ -5309,6 +5311,7 @@ priv fn flush_bridge_outputs(
                 rt_rebuild_active_dyn_slots(mut core)
             }
             if !toggles[ti].1 {
+                job_pool_purge_slot(s)
                 let tb_bx38: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                 let tb_sl38: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut tb_bx38)
                 rt_input_write_clear_slot(mut tb_sl38[0u64], s)
@@ -8560,6 +8563,16 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         rt_box_put<HostBridge>(init_bh, move b_init_bx)
     }
     sync_bridge_for_bmod_init(core_sl56[0u64])
+    let jp_init_threads: u32 = if init_bh != 0u64 {
+        let b_jp_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(init_bh)
+        let b_jp_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_jp_bx)
+        let jt: u32 = job_pool_read_cfg_threads(b_jp_sl[0u64])
+        rt_box_put<HostBridge>(init_bh, move b_jp_bx)
+        jt
+    } else {
+        DEFAULT_JOB_THREADS
+    }
+    let _jp_ok: bool = job_pool_init(jp_init_threads)
 
     if core_sl56[0u64].game_dir.len() > 0u64 {
         let _loaded_cfg: u32 = rt_load_all_mod_configs(core_sl56[0u64].game_dir)
@@ -8652,6 +8665,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         .None => DEFAULT_WORKER_THREADS,
     }
     let _wp_ok: bool = worker_pool_init(wp_threads)
+    job_pool_sync_all_mod_limits(b_sl58[0u64])
     core_sl56[0u64].active_hooks_mask = rt_compute_active_hooks_for_bridge(core_sl56[0u64], b_sl58[0u64])
     core_sl56[0u64].active_caps_mask = compute_active_caps(core_sl56[0u64], b_sl58[0u64].mods)
     let shader_host_on: bool = rt_shader_host_active(core_sl56[0u64])
@@ -8782,6 +8796,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     gpu.sh_clear_block_state_registry(mut core_sl59[0u64].shader_host)
     core_sl59[0u64].lights.clear()
     clear_particle_queues(mut core_sl59[0u64])
+    let _jp_detached: u32 = job_pool_shutdown(JOB_POOL_SHUTDOWN_WAIT_MS)
     worker_pool_shutdown()
     loader_shutdown_all(mut core_sl59[0u64].loader)
     close_all_mmaps()
@@ -9227,6 +9242,14 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let _bn_fl0: u64 = rt_flush_pending_bulk_net(mut b_bn_sl[0u64])
         let _bn_dr0: u32 = rt_drain_bulk_net_if_bound(mut b_bn_sl[0u64])
         rt_box_put<HostBridge>(bh, move b_bn_bx)
+    }
+    if hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_FRAME_BEGIN {
+        if (hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_FRAME_BEGIN)
+            && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+        {
+            let _jd: u32 = job_pool_observe_dim(wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID))
+        }
+        let _jt: u32 = rt_jobs_drain_traps(mut core, t_start, frame_addr)
     }
     let uh: u64 = ui_handle()
     let out_flags: u32 = 0u32
@@ -9843,6 +9866,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         }
         dyn_dispatched = true
     } else if hook_bit == wire.HOOK_WORLD_LOAD {
+        let _jw: u32 = job_pool_on_world_change()
         agent.reset_frame_spikes(mut core.agent)
         let aux_h: u64 = RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS)
         if aux_h != 0u64 {
@@ -10868,6 +10892,9 @@ priv fn apply_config_inner(
         if has_ctrl_char(val) || val.len() > MAX_FS_PATH_BYTES {
             return -2i32
         }
+        if core.world_dir != val {
+            let _jw: u32 = job_pool_on_world_change()
+        }
         core.world_dir = val.clone()
         if core.initialized
             && !core.world_borrowed_to_bridge
@@ -11309,6 +11336,30 @@ priv fn apply_config_inner(
         val = "${clamped}"
         if core.initialized {
             let _wp_ok: bool = worker_pool_init(clamped)
+        }
+    } else if key == CFG_JOBS_THREADS || key == CFG_JOBS_THREADS_FULL {
+        let .Some(clamped) = job_pool_parse_threads(val) else {
+            return -2i32
+        }
+        key = CFG_JOBS_THREADS.clone()
+        val = "${clamped}"
+        if core.initialized {
+            let _jp_n: u32 = job_pool_set_threads(clamped)
+        }
+    } else if job_pool_parse_mod_max_threads_key(key) is .Some(job_mid) {
+        let .Some(clamped) = job_pool_parse_threads(val) else {
+            return -2i32
+        }
+        key = "${CFG_JOBS_MOD_PREFIX}${job_mid}${CFG_JOBS_MOD_SUFFIX}"
+        val = "${clamped}"
+        if core.initialized {
+            let jbh: u64 = bridge_handle()
+            if jbh != 0u64 {
+                let jb_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(jbh)
+                let jb_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut jb_bx)
+                job_pool_apply_mod_limit_for_id(jb_sl[0u64], job_mid, clamped)
+                rt_box_put<HostBridge>(jbh, move jb_bx)
+            }
         }
     } else if key == CFG_VESSEL_MMDL2_REGION {
         if val.len() == 0u64 {

@@ -28,6 +28,9 @@ pub const BMOD_SLOT_FLAG_ACTIVE: u32 = 1u32 << 0u32
 /// Runtime C-table flag bit marking a `.bmod` slot as quarantined.
 pub const BMOD_SLOT_FLAG_QUARANTINED: u32 = 1u32 << 1u32
 
+/// Runtime C-table flag bit marking a `.bmod` slot that opted into `has_jobs: true`.
+pub const BMOD_SLOT_FLAG_HAS_JOBS: u32 = 1u32 << 2u32
+
 /// Loader return code: invalid argument, empty/unsafe path, or no free slot.
 pub const LOADER_ERR_INVALID: i32 = -1i32
 
@@ -82,6 +85,8 @@ pub struct BmodSlot {
     pub quarantined: bool
     /// `true` when hook dispatch is enabled for this slot.
     pub enabled: bool
+    /// `true` when this slot's manifest declared `has_jobs: true` (exports `BMOD_OP_JOB`).
+    pub has_jobs: bool
     /// Cumulative count of trapped calls recorded for this slot.
     pub trap_count: u32
     /// Validated `wire.HOOK_*` subscription bitmask reported by `BmodHeader.hooks_mask`.
@@ -154,6 +159,7 @@ pub fn bmod_slot_empty() -> BmodSlot {
         active: false,
         quarantined: false,
         enabled: false,
+        has_jobs: false,
         trap_count: 0u32,
         hooks_mask: 0u64,
         granted_caps: 0u64,
@@ -643,16 +649,23 @@ pub fn build_slot_vtable(
     .Some((move vt, encoded))
 }
 
-priv fn sync_slot_c_state(slot: u32, active: bool, quarantined: bool, granted_caps: u64) needs { RtC } {
+priv fn sync_slot_c_state_ex(slot: u32, active: bool, quarantined: bool, has_jobs: bool, granted_caps: u64) needs { RtC } {
     let flags: u32 = 0u32
     if active && !quarantined {
         flags = flags | BMOD_SLOT_FLAG_ACTIVE
+        if has_jobs {
+            flags = flags | BMOD_SLOT_FLAG_HAS_JOBS
+        }
     }
     if quarantined {
         flags = flags | BMOD_SLOT_FLAG_QUARANTINED
     }
     let caps: u64 = if active && !quarantined { granted_caps } else { 0u64 }
     RtC.mrt_slot_caps_set(slot, caps, flags)
+}
+
+priv fn sync_slot_c_state(slot: u32, active: bool, quarantined: bool, granted_caps: u64) needs { RtC } {
+    sync_slot_c_state_ex(slot, active, quarantined, false, granted_caps)
 }
 
 priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
@@ -809,6 +822,7 @@ priv fn deactivate_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u
         let s: u32 = root + i
         let su: u64 = s.to_u64()
         sync_slot_c_state(s, false, false, 0u64)
+        RtC.mrt_job_purge_slot(s)
         if i > 0u32 {
             if su < ldr.slots.len() {
                 ldr.slots[su] = bmod_slot_empty()
@@ -848,6 +862,7 @@ priv fn quarantine_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u
         let s: u32 = root + i
         let su: u64 = s.to_u64()
         sync_slot_c_state(s, false, true, 0u64)
+        RtC.mrt_job_purge_slot(s)
         if i > 0u32 && su < ldr.slots.len() {
             ldr.slots[su].active = false
             ldr.slots[su].enabled = false
@@ -999,6 +1014,7 @@ priv fn quarantine_pack_slots(mut ldr: BmodLoader, slot: u32, reason: str) needs
     let (_qroot, cnt): (u32, u32) = quarantine_fused_siblings_c_and_loader(mut ldr, root)
     if cnt == 0u32 {
         sync_slot_c_state(root, false, true, 0u64)
+        RtC.mrt_job_purge_slot(root)
         reset_bridge_slot_state(root)
     } else {
         reset_bridge_slot_range(root, cnt)
@@ -1038,6 +1054,7 @@ pub fn quarantine_slot(mut ldr: BmodLoader, slot: u32, reason: str) needs { RtC 
     }
     ldr.last_error = reason.clone()
     sync_slot_c_state(slot, false, true, 0u64)
+    RtC.mrt_job_purge_slot(slot)
     reset_bridge_slot_keep_id(slot)
     ldr.quarantined_count = loader_recompute_quarantined_count(ldr)
     ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
@@ -1056,6 +1073,14 @@ pub fn unload_bmod_slot(mut ldr: BmodLoader, slot: u32) -> bool needs { sys.SysC
     let idx: u64 = root.to_u64()
     if idx >= ldr.slots.len() || root >= MAX_MOD_SLOTS {
         return false
+    }
+    let raw_sibs: u32 = ldr.sibling_count[idx].to_u32()
+    let purge_n: u32 = if raw_sibs > 0u32 { raw_sibs } else { 1u32 }
+    let pi: u32 = 0u32
+    while pi < purge_n && root + pi < MAX_MOD_SLOTS {
+        job_pool_purge_slot(root + pi)
+        job_pool_unbind_slot(root + pi)
+        pi += 1u32
     }
     sys.SysC.msys_dyn_retire_slot(ldr.slots[idx].dyn_slot)
     let (_droot, cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, root)
@@ -1091,7 +1116,7 @@ pub fn clear_slot_quarantine(mut ldr: BmodLoader, slot: u32) needs { RtC } {
         ldr.slots[in_idx].trap_window_ns = [0u64; 3]
         ldr.slots[in_idx].trap_window_len = 0u32
         if ldr.slots[in_idx].active {
-            sync_slot_c_state(slot, true, false, ldr.slots[in_idx].granted_caps)
+            sync_slot_c_state_ex(slot, true, false, ldr.slots[in_idx].has_jobs, ldr.slots[in_idx].granted_caps)
         } else {
             reset_bridge_slot_state(slot)
             sync_slot_c_state(slot, false, false, 0u64)
@@ -1122,7 +1147,7 @@ pub fn clear_slot_quarantine(mut ldr: BmodLoader, slot: u32) needs { RtC } {
             reset_bridge_slot_range(root, cnt)
         }
     } else {
-        sync_slot_c_state(root, true, false, ldr.slots[idx].granted_caps)
+        sync_slot_c_state_ex(root, true, false, ldr.slots[idx].has_jobs, ldr.slots[idx].granted_caps)
     }
     ldr.quarantined_count = loader_recompute_quarantined_count(ldr)
     ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
@@ -1770,6 +1795,12 @@ priv fn rehearse_module(
     let snap_enabled: Vec<bool> = Vec.with_capacity<bool>(if was_per_slot { run_len.to_u64() } else { 0u64 })
     let snap_hooks: Vec<u64> = Vec.with_capacity<u64>(if was_per_slot { run_len.to_u64() } else { 0u64 })
     let snap_caps: Vec<u64> = Vec.with_capacity<u64>(if was_per_slot { run_len.to_u64() } else { 0u64 })
+    let snap_jobs: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
+    let jk: u32 = 0u32
+    while jk < run_len && slot + jk < MAX_MOD_SLOTS && (slot + jk).to_u64() < ldr.slots.len() {
+        snap_jobs.push(ldr.slots[(slot + jk).to_u64()].has_jobs)
+        jk += 1u32
+    }
     if was_per_slot {
         let sk: u32 = 0u32
         while sk < run_len && slot + sk < MAX_MOD_SLOTS && (slot + sk).to_u64() < ldr.slots.len() {
@@ -1782,10 +1813,13 @@ priv fn rehearse_module(
             sk += 1u32
         }
     }
+    let saved_jp: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    RtC.mrt_slot_set(SLOT_JOB_POOL, 0u64)
     let started: Result<(), BmodLoadError> = match bind_module(mut ldr, slot, mods, next.granted, next.vtable) {
         .Ok { .. } => start_module(slot, run_len, next.dyn_slot, frame_addr, state),
         .Err { error } => .Err(move error),
     }
+    RtC.mrt_slot_set(SLOT_JOB_POOL, saved_jp)
     let old_vtable: [u8; 192] = ldr.slots[slot.to_u64()].vtable_bytes
     if was_per_slot {
         sys.SysC.msys_mem_write(RtC.mrt_vtable_addr(slot), old_vtable)
@@ -1799,13 +1833,26 @@ priv fn rehearse_module(
             ldr.slots[su].enabled = snap_enabled[ki]
             ldr.slots[su].hooks_mask = snap_hooks[ki]
             ldr.slots[su].granted_caps = snap_caps[ki]
-            sync_slot_c_state(s, snap_active[ki], snap_quarantined[ki], snap_caps[ki])
+            let hj: bool = ki < snap_jobs.len() && snap_jobs[ki]
+            ldr.slots[su].has_jobs = hj
+            sync_slot_c_state_ex(s, snap_active[ki], snap_quarantined[ki], hj, snap_caps[ki])
             rk += 1u32
         }
         ldr.per_slot_dispatch[slot.to_u64()] = true
     } else {
         let old_granted: u64 = ldr.slots[slot.to_u64()].granted_caps
         let _same_run: Result<(), BmodLoadError> = bind_module(mut ldr, slot, mods, old_granted, old_vtable)
+        let rj: u32 = 0u32
+        while rj.to_u64() < snap_jobs.len() {
+            let s: u32 = slot + rj
+            if snap_jobs[rj.to_u64()] {
+                let cf: u32 = RtC.mrt_slot_flags_get(s)
+                if (cf & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (cf & BMOD_SLOT_FLAG_QUARANTINED) == 0u32 {
+                    RtC.mrt_slot_caps_set(s, RtC.mrt_slot_caps_get(s), cf | BMOD_SLOT_FLAG_HAS_JOBS)
+                }
+            }
+            rj += 1u32
+        }
     }
 
     let _screen_copy: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
@@ -1821,6 +1868,11 @@ priv fn rehearse_module(
 
 // Shuts the running module down. The ports it leaves registered wait for the next one.
 priv fn stop_module(slot: u32, run_len: u32, dyn_slot: u32) needs { RtC, LoaderDyn } {
+    let pi: u32 = 0u32
+    while pi < run_len && slot + pi < MAX_MOD_SLOTS {
+        RtC.mrt_job_purge_slot(slot + pi)
+        pi += 1u32
+    }
     let trap: str = LoaderDyn.retire_slot(dyn_slot)
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
@@ -1981,10 +2033,19 @@ priv fn install_module(
     }
     clear_bridge_input_write_range(slot, run_len)
     let started: Result<(), BmodLoadError> = match bind_module(mut ldr, slot, mods, next.granted, next.vtable) {
-        .Ok { .. } => start_module(slot, run_len, next.dyn_slot, frame_addr, state.view_of()),
+        .Ok { .. } => {
+            apply_slot_run_job_features(mut ldr, slot, run_len, next.dyn_slot, mods)
+            start_module(slot, run_len, next.dyn_slot, frame_addr, state.view_of())
+        },
         .Err { error } => .Err(move error),
     }
     if move started is .Err(error) {
+        let ui_f: u32 = 0u32
+        while ui_f < run_len && slot + ui_f < MAX_MOD_SLOTS {
+            job_pool_purge_slot(slot + ui_f)
+            job_pool_unbind_slot(slot + ui_f)
+            ui_f += 1u32
+        }
         quarantine_pack_slots(mut ldr, slot, error.msg)
         let _trap: str = LoaderDyn.retire_slot(next.dyn_slot)
         ldr.slots[idx].saved_state = move state
@@ -2295,9 +2356,20 @@ pub fn dispatch_hook(
 /// Retires every active dynamic `.bmod` slot and resets the 256-slot loader table.
 pub fn loader_shutdown_all(mut ldr: BmodLoader) needs { sys.SysC, RtC } {
     let n: u64 = ldr.slots.len()
+    let has_jp: bool = job_pool_handle() != 0u64
+    if has_jp {
+        let pi: u64 = 0u64
+        while pi < n && pi < MAX_MOD_SLOTS.to_u64() {
+            job_pool_purge_slot(pi.to_u32())
+            job_pool_unbind_slot(pi.to_u32())
+            pi += 1u64
+        }
+    }
+    let wait_ms: u32 = if has_jp { JOB_POOL_RELOAD_WAIT_MS } else { 0u32 }
+    let trap_buf: [u8; 1] = [0u8; 1]
     let i: u64 = 0u64
     while i < n {
-        sys.SysC.msys_dyn_retire_slot(ldr.slots[i].dyn_slot)
+        sys.SysC.msys_dyn_retire_slot_wait(ldr.slots[i].dyn_slot, wait_ms, mut trap_buf)
         ldr.slots[i] = bmod_slot_empty()
         i += 1u64
     }
@@ -2884,6 +2956,9 @@ pub fn required_cap_for_op(svc_id: u32, op: u32) -> u64 {
 }
 
 priv fn svc_max_in_for_op(svc_id: u32, op: u32) -> u32 {
+    if svc_id == abi_vtable.SVC_CORE && op == marrow.OP_CORE_JOB_SUBMIT {
+        return SVC_MAX_IN_BYTES + marrow.JOB_SUBMIT_HDR_WIRE_BYTES.to_u32()
+    }
     if svc_id == abi_vtable.SVC_GPU {
         if op == marrow.OP_GPU_MESH_UPLOAD_V32 {
             return SVC_MAX_MESH_IN_BYTES
@@ -8972,7 +9047,7 @@ priv fn svc_dispatch_with_handles_aux(
     let _ctx: u64 = host_ctx
     let vrc: i32 = svc_validate_call(svc_id, op, granted_caps, slot_flags, mod_slot, in_ptr, in_len, out_ptr, out_cap)
     if vrc != abi_vtable.SVC_ERR_OK {
-        if vrc == abi_vtable.SVC_ERR_DENIED && slot_flags == BMOD_SLOT_FLAG_ACTIVE && svc_id < abi_vtable.SVC_COUNT && bh != 0u64 {
+        if vrc == abi_vtable.SVC_ERR_DENIED && (slot_flags & (BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)) == BMOD_SLOT_FLAG_ACTIVE && svc_id < abi_vtable.SVC_COUNT && bh != 0u64 {
             note_denied_service(bh, mod_slot, svc_id)
         }
         return vrc
@@ -8983,6 +9058,9 @@ priv fn svc_dispatch_with_handles_aux(
     }
     if (granted_caps & req_cap) == 0u64 {
         return abi_vtable.SVC_ERR_DENIED
+    }
+    if svc_id == abi_vtable.SVC_CORE && rt_jobs_is_core_job_op(op) {
+        return rt_jobs_dispatch_svc(ah, bh, slot_flags, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
     let has_saved_mod: bool = false
     let prev_mod_slot: u32 = NO_ACTIVE_MOD_SLOT
@@ -9211,10 +9289,15 @@ pub fn mrt_svc_dispatch(
     out_cap: u32,
 ) -> i32 {
     provide { sys.SysC, RtC } {
+        if RtC.mrt_is_in_job_worker() != 0i32 {
+            return abi_vtable.SVC_ERR_DENIED
+        }
         let flags: u32 = RtC.mrt_slot_flags_get(mod_slot)
         let granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
         let ah: u64 = if svc_id == abi_vtable.SVC_UI && op == marrow.OP_UI_SPRITE {
             rt_gl_aux_ensure_slot()
+        } else if svc_id == abi_vtable.SVC_CORE && rt_jobs_is_core_job_op(op) {
+            job_pool_handle()
         } else {
             0u64
         }

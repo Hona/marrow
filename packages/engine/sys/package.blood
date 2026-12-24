@@ -11,6 +11,7 @@ Package {
                 "c/files_ro.c",
                 "c/ipc_win_posix.c",
                 "c/worker_pool.c",
+                "c/job_pool.c",
             ]
         }
         windows: Link {

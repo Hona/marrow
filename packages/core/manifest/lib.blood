@@ -72,6 +72,9 @@ pub struct ModManifest {
     /// `true` when the mod defines `on_state_save() -> Vec<u8>` and `on_state_load(raw: [u8])` to
     /// carry its state across a live reload.
     pub keeps_state: bool = false
+    /// `true` when the mod defines `pub fn on_job(kind: u32, input: [u8]) -> Vec<u8>` (optionally
+    /// `needs { marrow.JobCtx }`) to run background jobs via `marrow.Core.job_submit`.
+    pub has_jobs: bool = false
     /// Optional Marrow SDK SemVer requirement (for example `"^0.3.1"`; empty skips check during `0.3.x`).
     pub sdk: str = ""
 }
@@ -272,6 +275,7 @@ pub fn clone_manifest(m: ModManifest) -> ModManifest {
         exports: clone_str_vec(m.exports)
         allow_caps: m.allow_caps
         keeps_state: m.keeps_state
+        has_jobs: m.has_jobs
         sdk: m.sdk.clone()
     }
 }

@@ -1,0 +1,561 @@
+namespace runtime
+
+// Background mod job pool lifecycle, config, vtable dispatch (`Core` 18..22),
+// and main-thread trap drain backed by `sys.SysC.msys_jp_*` (`job_pool.c`).
+//
+// Stores the active singleton pool handle in `rt_slot.c` slot `2`
+// (`SLOT_JOB_POOL`), keeping `SLOT_WORKER_POOL` (`7`) dedicated to Vessel and
+// adding zero large inline structs to `RuntimeCore` or `HostBridge` (BLD-042).
+
+/// Dedicated `g_mrt_slots` index for the background mod job pool handle.
+priv const SLOT_JOB_POOL: u32 = 2u32
+
+/// Default job worker thread count (`0` = auto `clamp(cpus / 2, 1, 8)`).
+pub const DEFAULT_JOB_THREADS: u32 = 0u32
+/// Minimum explicit job worker thread count.
+pub const MIN_JOB_THREADS: u32 = 1u32
+/// Maximum explicit job worker thread count.
+pub const MAX_JOB_THREADS: u32 = 32u32
+
+/// Maximum wait in milliseconds for active slot jobs during reload or retire.
+pub const JOB_POOL_RELOAD_WAIT_MS: u32 = 200u32
+/// Maximum wait in milliseconds for active job workers during `rt_shutdown` before detaching.
+pub const JOB_POOL_SHUTDOWN_WAIT_MS: u32 = 1000u32
+
+/// Canonical config key for job worker thread count (forwarded from `-Dmarrow.jobs.threads`).
+pub const CFG_JOBS_THREADS: str = "jobs.threads"
+/// Prefixed alias for `CFG_JOBS_THREADS` accepted by direct `marrow_set_config` callers.
+pub const CFG_JOBS_THREADS_FULL: str = "marrow.jobs.threads"
+/// Canonical config key prefix for per-mod max concurrent job threads.
+pub const CFG_JOBS_MOD_PREFIX: str = "jobs.mod."
+/// Prefixed alias for `CFG_JOBS_MOD_PREFIX` accepted by direct `marrow_set_config` callers.
+pub const CFG_JOBS_MOD_PREFIX_FULL: str = "marrow.jobs.mod."
+/// Config key suffix for per-mod max concurrent job threads.
+pub const CFG_JOBS_MOD_SUFFIX: str = ".max_threads"
+
+priv const JOB_TRAP_HDR_BYTES: u64 = 24u64
+priv const JOB_TRAP_BUF_BYTES: u64 = 280u64
+priv const JOB_TRAP_DRAIN_LIMIT: u32 = 256u32
+
+/// Clamps a requested job thread count into `0` (auto/unlimited) or `1..=32`.
+@budget(max_heap_allocs: 0)
+pub fn job_pool_clamp_threads(requested: u32) -> u32 {
+    if requested == 0u32 {
+        return DEFAULT_JOB_THREADS
+    }
+    if requested < MIN_JOB_THREADS {
+        MIN_JOB_THREADS
+    } else if requested > MAX_JOB_THREADS {
+        MAX_JOB_THREADS
+    } else {
+        requested
+    }
+}
+
+/// Parses a decimal `marrow.jobs.threads` or `marrow.jobs.mod.<id>.max_threads` value
+/// (`0` auto/unlimited, or clamped to `1..=32`). Returns `.None` on empty or non-digit input.
+pub fn job_pool_parse_threads(val: str) -> Option<u32> {
+    let trimmed: str = val.trim()
+    let .Some(parsed) = parse_u32_strict(trimmed) else {
+        return .None
+    }
+    .Some(job_pool_clamp_threads(parsed))
+}
+
+/// Extracts `<id>` from `jobs.mod.<id>.max_threads` or `marrow.jobs.mod.<id>.max_threads`.
+/// Returns `.None` when `key` does not match or `<id>` is empty or contains whitespace/control bytes.
+pub fn job_pool_parse_mod_max_threads_key(key: str) -> Option<str> {
+    let prefix_len: u64 = if key.starts_with(CFG_JOBS_MOD_PREFIX) {
+        CFG_JOBS_MOD_PREFIX.len()
+    } else if key.starts_with(CFG_JOBS_MOD_PREFIX_FULL) {
+        CFG_JOBS_MOD_PREFIX_FULL.len()
+    } else {
+        return .None
+    }
+    if !key.ends_with(CFG_JOBS_MOD_SUFFIX) {
+        return .None
+    }
+    let suffix_len: u64 = CFG_JOBS_MOD_SUFFIX.len()
+    if key.len() <= prefix_len + suffix_len {
+        return .None
+    }
+    let end: u64 = key.len() - suffix_len
+    let mid: str = key[prefix_len..end].clone()
+    let i: u64 = 0u64
+    while i < mid.len() {
+        let c: u8 = mid.byte(i)
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(move mid)
+}
+
+/// Reads the configured `jobs.threads` value from `b.config` (default `0` = auto).
+pub fn job_pool_read_cfg_threads(b: HostBridge) -> u32 {
+    if b.config.lookup(CFG_JOBS_THREADS) is .Some(raw) {
+        return job_pool_parse_threads(raw) ?? DEFAULT_JOB_THREADS
+    }
+    if b.config.lookup(CFG_JOBS_THREADS_FULL) is .Some(raw_full) {
+        return job_pool_parse_threads(raw_full) ?? DEFAULT_JOB_THREADS
+    }
+    DEFAULT_JOB_THREADS
+}
+
+/// Reads the configured `jobs.mod.<mod_id>.max_threads` value from `b.config` (`0` = unlimited).
+pub fn job_pool_read_cfg_mod_limit(b: HostBridge, mod_id: str) -> u32 {
+    if mod_id.len() == 0u64 {
+        return 0u32
+    }
+    let k: str = "${CFG_JOBS_MOD_PREFIX}${mod_id}${CFG_JOBS_MOD_SUFFIX}"
+    if b.config.lookup(k) is .Some(raw) {
+        return job_pool_parse_threads(raw) ?? 0u32
+    }
+    let kf: str = "${CFG_JOBS_MOD_PREFIX_FULL}${mod_id}${CFG_JOBS_MOD_SUFFIX}"
+    if b.config.lookup(kf) is .Some(raw_f) {
+        return job_pool_parse_threads(raw_f) ?? 0u32
+    }
+    0u32
+}
+
+/// Returns the opaque handle of the singleton background job pool (`0` when stopped).
+@budget(max_heap_allocs: 0)
+pub fn job_pool_handle() -> u64 needs { RtC } {
+    RtC.mrt_slot_get(SLOT_JOB_POOL)
+}
+
+/// Initializes (or replaces) the singleton background job pool with `thread_count` (`0` auto, `1..=32`).
+/// Registers the `rt_slot.c` worker TLS guard and quarantine purge hook.
+pub fn job_pool_init(thread_count: u32) -> bool needs { sys.SysC, RtC } {
+    let _det: u32 = job_pool_shutdown(JOB_POOL_RELOAD_WAIT_MS)
+    RtC.mrt_set_job_purge_fn(sys.SysC.msys_jp_purge_slot_fn_addr())
+    let guard_fn: u64 = RtC.mrt_in_job_worker_setter_addr()
+    let h: u64 = sys.SysC.msys_jp_create(job_pool_clamp_threads(thread_count), guard_fn)
+    if h == 0u64 {
+        return false
+    }
+    RtC.mrt_slot_set(SLOT_JOB_POOL, h)
+    true
+}
+
+/// Updates the target worker thread count on the live singleton pool without cancelling jobs.
+pub fn job_pool_set_threads(thread_count: u32) -> u32 needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 {
+        return 0u32
+    }
+    sys.SysC.msys_jp_set_thread_count(h, job_pool_clamp_threads(thread_count))
+}
+
+/// Cancels all jobs, waits up to `wait_ms` for workers to exit, detaches any stuck worker,
+/// and clears `SLOT_JOB_POOL`. Returns the number of detached workers (idempotent).
+pub fn job_pool_shutdown(wait_ms: u32) -> u32 needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 {
+        return 0u32
+    }
+    RtC.mrt_slot_set(SLOT_JOB_POOL, 0u64)
+    sys.SysC.msys_jp_destroy(h, wait_ms)
+}
+
+/// Binds `mod_slot` to `(dyn_slot, dyn_gen, slot_off)` on the singleton job pool.
+pub fn job_pool_bind_slot(mod_slot: u32, dyn_slot: u32, dyn_gen: u32, slot_off: u32) needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 {
+        return
+    }
+    sys.SysC.msys_jp_bind_slot(h, mod_slot, dyn_slot, dyn_gen, slot_off)
+}
+
+/// Unbinds `mod_slot` on the singleton job pool.
+pub fn job_pool_unbind_slot(mod_slot: u32) needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 {
+        return
+    }
+    sys.SysC.msys_jp_unbind_slot(h, mod_slot)
+}
+
+/// Cancels and discards all queued, running, done, and unclaimed jobs for `mod_slot`.
+pub fn job_pool_purge_slot(mod_slot: u32) needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 {
+        return
+    }
+    sys.SysC.msys_jp_purge_slot(h, mod_slot)
+}
+
+/// Sets the per-slot concurrent worker cap (`0` unlimited, `1..=32`) on the singleton pool.
+pub fn job_pool_set_slot_max_threads(mod_slot: u32, max_threads: u32) needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 {
+        return
+    }
+    sys.SysC.msys_jp_set_slot_max_threads(h, mod_slot, job_pool_clamp_threads(max_threads))
+}
+
+/// Applies a `jobs.mod.<mod_id>.max_threads` cap to every currently registered slot matching `mod_id`.
+pub fn job_pool_apply_mod_limit_for_id(b: HostBridge, mod_id: str, limit: u32) needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 || mod_id.len() == 0u64 {
+        return
+    }
+    let clamped: u32 = job_pool_clamp_threads(limit)
+    let i: u64 = 0u64
+    while i < b.mod_ids.len() && i < MAX_MOD_SLOTS.to_u64() {
+        if b.mod_ids[i] == mod_id {
+            sys.SysC.msys_jp_set_slot_max_threads(h, i.to_u32(), clamped)
+        }
+        i += 1u64
+    }
+}
+
+/// Applies configured `jobs.mod.<id>.max_threads` limits for all slots in `b.mod_ids`.
+pub fn job_pool_sync_all_mod_limits(b: HostBridge) needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < b.mod_ids.len() && i < MAX_MOD_SLOTS.to_u64() {
+        if b.mod_ids[i].len() > 0u64 {
+            let lim: u32 = job_pool_read_cfg_mod_limit(b, b.mod_ids[i])
+            sys.SysC.msys_jp_set_slot_max_threads(h, i.to_u32(), lim)
+        }
+        i += 1u64
+    }
+}
+
+/// Syncs `jobs.mod.<mod_id>.max_threads` for a single slot from the active `HostBridge` (if present).
+priv fn job_pool_sync_slot_limit_from_bridge(mod_slot: u32, mod_id: str) needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 {
+        return
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let lim: u32 = if mod_id.len() > 0u64 {
+        job_pool_read_cfg_mod_limit(b_sl[0u64], mod_id)
+    } else if mod_slot.to_u64() < b_sl[0u64].mod_ids.len() {
+        job_pool_read_cfg_mod_limit(b_sl[0u64], b_sl[0u64].mod_ids[mod_slot.to_u64()])
+    } else {
+        0u32
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+    sys.SysC.msys_jp_set_slot_max_threads(h, mod_slot, lim)
+}
+
+/// Observes the active client dimension and cancels `JOB_FLAG_CANCEL_ON_DIM` jobs on change.
+@budget(max_heap_allocs: 0)
+pub fn job_pool_observe_dim(dim: i32) -> u32 needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 {
+        return 0u32
+    }
+    sys.SysC.msys_jp_observe_dim(h, dim)
+}
+
+/// Cancels `JOB_FLAG_CANCEL_ON_WORLD | JOB_FLAG_CANCEL_ON_DIM` jobs and resets tracked dimension.
+@budget(max_heap_allocs: 0)
+pub fn job_pool_on_world_change() -> u32 needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 {
+        return 0u32
+    }
+    sys.SysC.msys_jp_on_world_change(h)
+}
+
+/// Cancels all jobs across all slots matching any bit in `flag_mask`.
+@budget(max_heap_allocs: 0)
+pub fn job_pool_cancel_by_flags(flag_mask: u32) -> u32 needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 {
+        return 0u32
+    }
+    sys.SysC.msys_jp_cancel_by_flags(h, flag_mask)
+}
+
+/// Returns `true` when `op` is one of `OP_CORE_JOB_SUBMIT..=OP_CORE_JOB_STATS`.
+@budget(max_heap_allocs: 0)
+priv fn rt_jobs_is_core_job_op(op: u32) -> bool {
+    op >= marrow.OP_CORE_JOB_SUBMIT && op <= marrow.OP_CORE_JOB_STATS
+}
+
+/// Queries `BMOD_OP_ABI_VER(4, slot_off)` for each slot in a newly bound run, sets
+/// `BMOD_SLOT_FLAG_HAS_JOBS` on opted-in slots, binds them in the job pool, and applies
+/// any configured `jobs.mod.<id>.max_threads` limit.
+priv fn apply_slot_run_job_features(
+    mut ldr: BmodLoader,
+    base_slot: u32,
+    run_len: u32,
+    dyn_slot: u32,
+    mods: [FusedSiblingEntry],
+) needs { sys.SysC, RtC, LoaderDyn } {
+    let dyn_gen: u32 = sys.SysC.msys_dyn_gen(dyn_slot)
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let k: u32 = 0u32
+    while k < run_len && base_slot + k < MAX_MOD_SLOTS {
+        let s: u32 = base_slot + k
+        let su: u64 = s.to_u64()
+        trap_buf[0u64] = 0u8
+        let rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 4u64, k.to_u64(), mut trap_buf)
+        let has_jobs: bool = if trap_buf[0u64] == 0u8 && rc > 0i64 {
+            let u: u64 = rc.to_u64()
+            (u & 0xFFFF_FFFF_0000_0000u64) == wire.BMOD_SLOT_FEAT_TAG
+                && (u & wire.BMOD_SLOT_FEAT_HAS_JOBS) != 0u64
+        } else {
+            false
+        }
+        if su < ldr.slots.len() {
+            ldr.slots[su].has_jobs = has_jobs
+        }
+        let cur_caps: u64 = RtC.mrt_slot_caps_get(s)
+        let cur_flags: u32 = RtC.mrt_slot_flags_get(s)
+        if has_jobs && (cur_flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (cur_flags & BMOD_SLOT_FLAG_QUARANTINED) == 0u32 {
+            RtC.mrt_slot_caps_set(s, cur_caps, cur_flags | BMOD_SLOT_FLAG_HAS_JOBS)
+            job_pool_bind_slot(s, dyn_slot, dyn_gen, k)
+            let mid: str = if k.to_u64() < mods.len() { mods[k.to_u64()].id } else { "" }
+            job_pool_sync_slot_limit_from_bridge(s, mid)
+        } else {
+            if (cur_flags & BMOD_SLOT_FLAG_HAS_JOBS) != 0u32 {
+                RtC.mrt_slot_caps_set(s, cur_caps, cur_flags & (~BMOD_SLOT_FLAG_HAS_JOBS))
+            }
+            job_pool_unbind_slot(s)
+        }
+        k += 1u32
+    }
+}
+
+/// Zero-Blood-allocation vtable dispatcher for `SVC_CORE` background job opcodes (`18..22`).
+/// Reads headers on the stack and copies payloads straight between `in_ptr`/`out_ptr` and `job_pool.c`.
+@budget(max_heap_allocs: 0)
+priv fn rt_jobs_dispatch_svc(
+    jh: u64,
+    bh: u64,
+    slot_flags: u32,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_CORE_JOB_SUBMIT {
+        if in_len.to_u64() < marrow.JOB_SUBMIT_HDR_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let hdr: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+        let .Some((kind, prio, flags, decl_len)) = marrow.decode_job_submit_hdr(hdr) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let rem: u64 = in_len.to_u64() - marrow.JOB_SUBMIT_HDR_WIRE_BYTES
+        if decl_len.to_u64() != rem {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 8u32 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        if jh == 0u64
+            || (slot_flags & BMOD_SLOT_FLAG_HAS_JOBS) == 0u32
+            || decl_len.to_u64() > marrow.JOB_MAX_IO_BYTES
+            || (flags & (~marrow.JOB_FLAG_VALID_MASK)) != 0u32
+        {
+            return svc_reply_u64(out_ptr, out_cap, 0u64)
+        }
+        let data_addr: u64 = if decl_len > 0u32 { in_ptr + marrow.JOB_SUBMIT_HDR_WIRE_BYTES } else { 0u64 }
+        let id: u64 = sys.SysC.msys_jp_submit_op_raw(
+            jh,
+            mod_slot,
+            wire.BMOD_OP_JOB,
+            kind,
+            prio.to_u32(),
+            flags,
+            data_addr,
+            decl_len,
+        )
+        return svc_reply_u64(out_ptr, out_cap, id)
+    }
+    if op == marrow.OP_CORE_JOB_CANCEL {
+        if in_len != 8u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let req: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let id: u64 = wire.get_u64_le(req, 0u64)
+        let ok: bool = jh != 0u64 && sys.SysC.msys_jp_cancel(jh, mod_slot, id) != 0i32
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_CORE_JOB_POLL {
+        if in_len != 4u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let req: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let raw_want: u64 = wire.get_u32_le(req, 0u64).to_u64()
+        let want: u64 = if raw_want > marrow.JOB_POLL_MAX_BATCH { marrow.JOB_POLL_MAX_BATCH } else { raw_want }
+        let need: u64 = 4u64 + want * marrow.JOB_DONE_WIRE_BYTES
+        if out_cap.to_u64() < need {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let cnt: u32 = if jh == 0u64 || want == 0u64 {
+            0u32
+        } else {
+            sys.SysC.msys_jp_poll_raw(jh, mod_slot, out_ptr + 4u64, want.to_u32())
+        }
+        let cnt_buf: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut cnt_buf, 0u64, cnt)
+        sys.SysC.msys_mem_write(out_ptr, cnt_buf)
+        return (4u64 + cnt.to_u64() * marrow.JOB_DONE_WIRE_BYTES).to_i32()
+    }
+    if op == marrow.OP_CORE_JOB_TAKE {
+        if in_len.to_u64() != marrow.JOB_TAKE_REQ_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap.to_u64() < marrow.JOB_TAKE_RESP_HDR_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let req: [u8; 12] = [0u8; 12]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let .Some((id, max_bytes)) = marrow.decode_job_take_req(req) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let hdr: [u8; 12] = [0u8; 12]
+        if jh == 0u64 || id == 0u64 {
+            let _ = marrow.encode_job_take_resp_hdr(mut hdr, marrow.JOB_TAKE_ERR_MISSING, 0u32)
+            sys.SysC.msys_mem_write(out_ptr, hdr)
+            return 12i32
+        }
+        let avail: u32 = out_cap - 12u32
+        let eff_cap: u32 = if max_bytes < avail { max_bytes } else { avail }
+        let dst_addr: u64 = if eff_cap > 0u32 { out_ptr + 12u64 } else { 0u64 }
+        let actual_buf: [u8; 4] = [0u8; 4]
+        let rc: i64 = sys.SysC.msys_jp_take_raw(jh, mod_slot, id, dst_addr, eff_cap, mut actual_buf)
+        if rc >= 0i64 {
+            let copied: u32 = rc.to_u32()
+            let _ = marrow.encode_job_take_resp_hdr(mut hdr, rc, copied)
+            sys.SysC.msys_mem_write(out_ptr, hdr)
+            return (12u32 + copied).to_i32()
+        }
+        if rc == marrow.JOB_TAKE_ERR_TOO_SMALL {
+            let actual: u32 = wire.get_u32_le(actual_buf, 0u64)
+            if actual <= max_bytes && actual > avail {
+                return abi_vtable.SVC_ERR_TOO_SMALL
+            }
+            let _ = marrow.encode_job_take_resp_hdr(mut hdr, marrow.JOB_TAKE_ERR_TOO_SMALL, actual)
+            sys.SysC.msys_mem_write(out_ptr, hdr)
+            return 12i32
+        }
+        let _ = marrow.encode_job_take_resp_hdr(mut hdr, marrow.JOB_TAKE_ERR_MISSING, 0u32)
+        sys.SysC.msys_mem_write(out_ptr, hdr)
+        return 12i32
+    }
+    if op == marrow.OP_CORE_JOB_STATS {
+        if in_len != 0u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap.to_u64() < marrow.JOB_STATS_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let buf: [u8; 32] = [0u8; 32]
+        if jh == 0u64 || sys.SysC.msys_jp_stats(jh, mod_slot, mut buf) == 0i32 {
+            let _ = marrow.encode_job_stats(mut buf, marrow.job_stats_empty())
+        }
+        sys.SysC.msys_mem_write(out_ptr, buf)
+        return 32i32
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+/// Drains pending background-job trap notifications on the main thread, increments each
+/// live slot's trap counter via `record_slot_trap`, emits `MOD_JOB_TRAP` (and `MOD_QUARANTINED`
+/// on 3 traps in 60s), and refreshes active hook masks when quarantine state changes.
+/// Returns the number of trap records attributed to live slots.
+pub fn rt_jobs_drain_traps(
+    mut core: RuntimeCore,
+    now_ns: u64,
+    frame_addr: u64,
+) -> u32 needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
+    if h == 0u64 || sys.SysC.msys_jp_pending_traps(h) == 0u32 {
+        return 0u32
+    }
+    let q_before: u32 = core.loader.quarantined_count
+    let buf: [u8; 280] = [0u8; 280]
+    let recorded: u32 = 0u32
+    let iter: u32 = 0u32
+    while iter < JOB_TRAP_DRAIN_LIMIT {
+        let n: u32 = sys.SysC.msys_jp_pop_trap(h, mut buf)
+        if n == 0u32 || n.to_u64() < JOB_TRAP_HDR_BYTES {
+            break
+        }
+        iter += 1u32
+        let slot_u: u32 = wire.get_u32_le(buf, 0u64)
+        let dyn_gen: u32 = wire.get_u32_le(buf, 4u64)
+        let job_id: u64 = wire.get_u64_le(buf, 8u64)
+        let kind: u32 = wire.get_u32_le(buf, 16u64)
+        let msg_len_raw: u64 = wire.get_u32_le(buf, 20u64).to_u64()
+        let avail: u64 = n.to_u64() - JOB_TRAP_HDR_BYTES
+        let msg_len: u64 = if msg_len_raw < avail { msg_len_raw } else { avail }
+        if slot_u >= MAX_MOD_SLOTS || slot_u.to_u64() >= core.loader.slots.len() {
+            continue
+        }
+        let su: u64 = slot_u.to_u64()
+        if !core.loader.slots[su].active || core.loader.slots[su].quarantined {
+            continue
+        }
+        let root: u32 = loader_resolve_root_slot(core.loader, slot_u)
+        if root < MAX_MOD_SLOTS && root.to_u64() < core.loader.slots.len() {
+            let dslot: u32 = core.loader.slots[root.to_u64()].dyn_slot
+            if dslot != NO_DYN_SLOT && dyn_gen != 0u32 && sys.SysC.msys_dyn_gen(dslot) != dyn_gen {
+                continue
+            }
+        }
+        let raw_msg: str = bytes_to_str(buf[JOB_TRAP_HDR_BYTES..(JOB_TRAP_HDR_BYTES + msg_len)])
+        let msg: str = if raw_msg.len() > 0u64 {
+            "background job ${job_id} (kind ${kind}) trapped: ${raw_msg}"
+        } else {
+            "background job ${job_id} (kind ${kind}) trapped"
+        }
+        let mid: str = resolve_dynamic_mod_label(core, slot_u)
+        core.last_error = msg.clone()
+        let newly_q: bool = record_slot_trap(mut core.loader, slot_u, now_ns, msg.clone())
+        agent.note_loader_trap(mut core.agent, slot_u, mid, msg, newly_q)
+        let _dt: bool = rt_emit_diag(
+            core,
+            DIAG_SEV_WARN,
+            slot_u.to_i16(),
+            "MOD_JOB_TRAP",
+            "${mid}: ${msg}",
+        )
+        if newly_q {
+            let _dq: bool = rt_emit_diag(
+                core,
+                DIAG_SEV_ERROR,
+                slot_u.to_i16(),
+                "MOD_QUARANTINED",
+                "${mid} quarantined after 3 traps in 60s: ${msg}",
+            )
+        }
+        recorded += 1u32
+    }
+    if core.loader.quarantined_count != q_before {
+        rt_rebuild_active_dyn_slots(mut core)
+        rt_refresh_active_hooks_mask(mut core, frame_addr)
+    }
+    recorded
+}

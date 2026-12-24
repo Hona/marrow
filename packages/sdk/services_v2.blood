@@ -477,6 +477,22 @@ pub shareable service Core {
     /// drops (`wire.OUT_SUPPRESS_VANILLA_DROPS`, `1 << 12`) without cancelling the event itself.
     /// Useful when a mod drops a stateful component-bearing stack instead of the bare block.
     fn suppress_vanilla_drops()
+    /// Submits a background job to run `on_job(kind, input)` outside the frame and tick
+    /// threads (`priority`: `0` highest .. `255` lowest; `flags`: `JOB_FLAG_*`).
+    /// Returns a non-zero job ID, or `0` when the mod did not set `has_jobs: true`,
+    /// flags are invalid, `input` exceeds `JOB_MAX_IO_BYTES`, or a queue/byte budget is full.
+    fn job_submit(kind: u32, priority: u8, flags: u32, input: [u8]) -> u64
+    /// Cancels job `id` owned by the calling mod, or cancels and clears all jobs (including
+    /// unclaimed payloads) for the calling mod when `id == 0`. Returns `true` if any job matched.
+    fn job_cancel(id: u64) -> bool
+    /// Pops up to `out.len()` completed job metadata records into `out` and returns the count.
+    /// Non-empty output payloads (`out_len > 0`) stay retained until `job_take` or cancel/cleanup.
+    fn job_poll(mut out: [JobDone]) -> u32
+    /// Copies and frees the completed output payload for `id` into `out`. Returns the byte
+    /// length copied (`>= 0`), `-1` if missing, or `-4` if `out` is too small (without freeing).
+    fn job_take(id: u64, mut out: [u8]) -> i64
+    /// Returns a snapshot of background job pool worker count and this mod's queue/byte usage.
+    fn job_stats() -> JobStats
 }
 
 /// Logical player action: move forward (bound `Options.keyUp`).

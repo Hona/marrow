@@ -13,6 +13,8 @@ pub struct HookFnSig {
     pub fn_name: str
     /// `true` when the parameter list contains zero parameters.
     pub arity_zero: bool
+    /// Number of top-level parameters in the parameter list.
+    pub param_count: u32 = 0u32
     /// Dotted service names declared inside `needs { ... }` in source order.
     pub needs_svcs: Vec<str>
 }
@@ -212,6 +214,55 @@ priv fn mpf_parse_needs_block(src: str, mut pos: u64, mut out: Vec<str>) -> bool
     false
 }
 
+priv fn mpf_count_params(src: str, open_pos: u64) -> u32 {
+    let n: u64 = src.len()
+    if open_pos >= n || src.byte(open_pos) != '(' {
+        return 0u32
+    }
+    let pos: u64 = open_pos + 1u64
+    let depth: u32 = 0u32
+    let count: u32 = 0u32
+    let saw_tok: bool = false
+    while pos < n {
+        pkg_skip_trivia(src, mut pos)
+        if pos >= n {
+            return count
+        }
+        let c: u8 = src.byte(pos)
+        if c == ')' && depth == 0u32 {
+            if saw_tok { count += 1u32 }
+            return count
+        }
+        if c == ',' && depth == 0u32 {
+            if saw_tok {
+                count += 1u32
+                saw_tok = false
+            }
+            pos += 1u64
+        } else if c == '"' {
+            saw_tok = true
+            fuse_cex_skip_str_or_block(src, mut pos)
+        } else if c == '\'' {
+            saw_tok = true
+            fuse_cex_skip_char_lit(src, mut pos)
+        } else if c == '(' || c == '[' || c == '<' || c == '{' {
+            saw_tok = true
+            depth += 1u32
+            pos += 1u64
+        } else if c == ')' || c == ']' || c == '>' || c == '}' {
+            if depth > 0u32 { depth -= 1u32 }
+            pos += 1u64
+        } else if c == '-' && pos + 1u64 < n && src.byte(pos + 1u64) == '>' {
+            saw_tok = true
+            pos += 2u64
+        } else {
+            saw_tok = true
+            pos += 1u64
+        }
+    }
+    count
+}
+
 priv fn mpf_parse_pub_fn(src: str, after_pub: u64, rel_path: str, line: u64) -> Option<HookFnSig> {
     let n: u64 = src.len()
     let cur: u64 = after_pub
@@ -234,6 +285,7 @@ priv fn mpf_parse_pub_fn(src: str, after_pub: u64, rel_path: str, line: u64) -> 
     let inside: u64 = cur + 1u64
     pkg_skip_trivia(src, mut inside)
     let arity_zero: bool = inside < n && src.byte(inside) == ')'
+    let param_count: u32 = if arity_zero { 0u32 } else { mpf_count_params(src, cur) }
     if !mpf_skip_balanced(src, mut cur, '(', ')') {
         return .None
     }
@@ -257,6 +309,7 @@ priv fn mpf_parse_pub_fn(src: str, after_pub: u64, rel_path: str, line: u64) -> 
                 line: line
                 fn_name: move fname
                 arity_zero: arity_zero
+                param_count: param_count
                 needs_svcs: move needs_svcs
             })
         }
@@ -436,7 +489,7 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
             other => return .Err("${manifest_path}: ${manifest.format_solve_error(other)}"),
         },
     }
-    if m.hooks_mask == 0u64 || !fs_exists(pjoin(mod_dir, "package.blood")) {
+    if (m.hooks_mask == 0u64 && !m.has_jobs) || !fs_exists(pjoin(mod_dir, "package.blood")) {
         return .Ok(())
     }
     let sigs: Vec<HookFnSig> = scan_mod_hook_sigs(mod_dir)
@@ -480,6 +533,28 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
             }
         }
         bit += 1u32
+    }
+    if m.has_jobs {
+        match mpf_find_hook_sig(sigs, "on_job") {
+            .None => {
+                return .Err("${manifest_path}: mod '${m.id}' sets 'has_jobs: true' but defines no 'pub fn on_job(kind: u32, input: [u8]) -> Vec<u8>' in ${mod_dir}")
+            },
+            .Some(sidx) => {
+                let file_ref: str = mpf_display_path(mod_dir, sigs[sidx].rel_path)
+                let line: u64 = sigs[sidx].line
+                if sigs[sidx].param_count != 2u32 {
+                    return .Err("${file_ref}:${line}: 'on_job' must take 2 arguments: (kind: u32, input: [u8]) -> Vec<u8>")
+                }
+                let ni: u64 = 0u64
+                while ni < sigs[sidx].needs_svcs.len() {
+                    let svc: str = sigs[sidx].needs_svcs[ni]
+                    if svc != "marrow.JobCtx" {
+                        return .Err("${file_ref}:${line}: 'on_job' needs '${svc}', which is not available on background job worker threads (only 'marrow.JobCtx' is provided)")
+                    }
+                    ni += 1u64
+                }
+            },
+        }
     }
     .Ok(())
 }
@@ -665,6 +740,37 @@ test "cli_mod_preflight_hook_caps_and_examples" {
         let d_cc_ok: str = pjoin(base, "client-cmd-ok")
         mpf_write_case(d_cc_ok, ".Input", ".ClientCommand", "namespace demo\npub fn on_client_command() needs { marrow.Core } {}\n")
         assert check_mod_dir_manifest_hooks(d_cc_ok) is .Ok
+
+        // 9c. has_jobs: true validates on_job presence, 2-arg arity, and JobCtx-only needs.
+        let d_j_miss: str = pjoin(base, "jobs-missing")
+        mpf_write_case(d_j_miss, "", "", "namespace demo\npub fn helper() {}\n")
+        assert fs_write_text(pjoin(d_j_miss, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    has_jobs: true\n}\n")
+        match check_mod_dir_manifest_hooks(d_j_miss) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("on_job") && error.contains("has_jobs: true"),
+        }
+        let d_j_arity: str = pjoin(base, "jobs-arity")
+        mpf_write_case(d_j_arity, "", "", "namespace demo\npub fn on_job(kind: u32) -> Vec<u8> { [] }\n")
+        assert fs_write_text(pjoin(d_j_arity, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    has_jobs: true\n}\n")
+        match check_mod_dir_manifest_hooks(d_j_arity) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("must take 2 arguments"),
+        }
+        let d_j_svc: str = pjoin(base, "jobs-bad-svc")
+        mpf_write_case(d_j_svc, "", "", "namespace demo\npub fn on_job(_k: u32, _in: [u8]) -> Vec<u8> needs { marrow.Core, marrow.JobCtx } { [] }\n")
+        assert fs_write_text(pjoin(d_j_svc, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    has_jobs: true\n}\n")
+        match check_mod_dir_manifest_hooks(d_j_svc) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("marrow.Core") && error.contains("marrow.JobCtx"),
+        }
+        let d_j_ok: str = pjoin(base, "jobs-ok")
+        mpf_write_case(d_j_ok, "", "", "namespace demo\npub fn on_job(_k: u32, _in: [u8]) -> Vec<u8> needs { marrow.JobCtx } { [] }\n")
+        assert fs_write_text(pjoin(d_j_ok, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    has_jobs: true\n}\n")
+        assert check_mod_dir_manifest_hooks(d_j_ok) is .Ok
+        let d_j_pure: str = pjoin(base, "jobs-pure")
+        mpf_write_case(d_j_pure, "", "", "namespace demo\npub fn on_job(_k: u32, _in: [u8]) -> Vec<u8> { [] }\n")
+        assert fs_write_text(pjoin(d_j_pure, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    has_jobs: true\n}\n")
+        assert check_mod_dir_manifest_hooks(d_j_pure) is .Ok
 
         // 10. Multi-line needs with comments, trailing comma, generic return type, and decoy literals passes.
         let d_multi: str = pjoin(base, "multi-ok")

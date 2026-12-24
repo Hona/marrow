@@ -2280,3 +2280,40 @@ test "explain_manifest_error names offending fields hooks caps and variants" {
     assert explain_manifest_error("", ManifestError.Syntax { line: 0u32 }) == "syntax error at line 0"
     assert explain_manifest_error("", ManifestError.Cycle { mod_idx: 2u32 }) == "dependency cycle involving mod #2"
 }
+test "has_jobs parses, round-trips, rejects bad values, and wires BMOD_OP_JOB" {
+    let worker: ModManifest = parse_manifest(
+        "Mod { id: \"lod\", version: \"1.0.0\", caps: [.WorldRead], hooks: [.ClientTick], has_jobs: true }",
+    )?
+    let plain: ModManifest = parse_manifest(
+        "Mod { id: \"quiet\", version: \"1.0.0\", caps: [], hooks: [.ClientTick] }",
+    )?
+    assert worker.has_jobs && clone_manifest(worker).has_jobs
+    assert !plain.has_jobs && !clone_manifest(plain).has_jobs
+    assert parse_manifest(format_manifest(worker))?.has_jobs
+    assert !format_manifest(plain).contains("has_jobs")
+    assert parse_err_of("Mod { id: \"x\", version: \"1.0.0\", has_jobs: yes }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", has_jobs: yes }").contains("invalid has_jobs value at line 1")
+    assert parse_err_of("Mod { id: \"x\", version: \"1.0.0\", has_jobs: true, has_jobs: false }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", bogus: 1 }").contains("has_jobs")
+
+    let mods: Vec<ModManifest> = [clone_manifest(plain), clone_manifest(worker)]
+    let ord: [u32; 2] = [0u32, 1u32]
+    let fused: str = emit_fused_bmod_shim("fused_pack", "fused_pack", mods, ord, ["quiet", "lod"])
+    assert fused.contains("pub const BMOD_OP_JOB: u64 = 8u64")
+    assert fused.contains("8u64 => provide { BmodC } { bmod_run_job(a0, a1) },")
+    assert fused.contains("else if a0 == 4u64 { (BMOD_SLOT_FEAT_TAG | bmod_slot_features(a1)).to_i64() }")
+    assert fused.contains("1u64 => BMOD_SLOT_FEAT_HAS_JOBS,")
+    assert !fused.contains("0u64 => BMOD_SLOT_FEAT_HAS_JOBS,")
+    assert fused.contains("provide { marrow.JobCtx = BmodJobCtxLayer(cancel_ptr, progress_ptr) }")
+    assert fused.contains("lod.on_job(kind, in_vec.view_of())")
+    assert !fused.contains("quiet.on_job(")
+
+    let no_jobs: str = emit_fused_bmod_shim("fused_pack", "fused_pack", [plain], [0u32], ["quiet"])
+    assert !no_jobs.contains("8u64 => provide { BmodC } { bmod_run_job(a0, a1) },")
+    assert !no_jobs.contains("bmod_slot_features")
+
+    let tramp: str = emit_bmod_tramp_c()
+    assert tramp.contains("uint32_t mbmod_job_cancelled(uint64_t cancel_ptr)")
+    assert tramp.contains("void mbmod_job_set_progress(uint64_t progress_ptr, uint32_t done, uint32_t total)")
+    assert tramp.contains("uint64_t mbmod_job_alloc_out(uint64_t alloc_fn, uint64_t len)")
+}

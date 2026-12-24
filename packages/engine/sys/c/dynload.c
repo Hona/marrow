@@ -57,6 +57,8 @@ typedef int msys_lock_t;
 #define BMOD_OP_INIT 1ULL
 #define BMOD_OP_SHUTDOWN 2ULL
 #define BMOD_OP_DESERIALIZE 5ULL
+#define MSYS_DYN_DEFAULT_JOB_WAIT_MS 200u
+#define MSYS_DYN_ERR_STALE (-100)
 
 _Static_assert(MSYS_DYN_MAX_SLOTS > 0u, "MSYS_DYN_MAX_SLOTS must be non-zero");
 
@@ -73,11 +75,14 @@ _Static_assert(sizeof(void *) == sizeof(bmod_entry_fn), "function pointer size m
 #endif
 
 typedef struct MsysDynModule {
-    uint32_t refcount;
+    uint32_t hook_refs;
+    uint32_t job_refs;
     uint32_t gen;
     uint64_t shadow_gen;
     int retired;
     int init_failed;
+    int shutdown_done;
+    int shutdown_running;
     bmod_entry_fn entry;
     bmod_thread_enter_fn thread_enter;
     bmod_thread_leave_fn thread_leave;
@@ -161,6 +166,40 @@ static void msys_dyn_cv_wait(void) {
     (void)SleepConditionVariableSRW(&g_dyn_cv, &g_dyn_lock, INFINITE, 0u);
 #else
     (void)pthread_cond_wait(&g_dyn_cv, &g_dyn_lock);
+#endif
+}
+
+static uint64_t msys_dyn_mono_ms(void) {
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+#endif
+}
+
+static void msys_dyn_cv_wait_ms(uint32_t ms) {
+    if (ms == 0u) return;
+#ifdef _WIN32
+    (void)SleepConditionVariableSRW(&g_dyn_cv, &g_dyn_lock, (DWORD)ms, 0u);
+#elif defined(__APPLE__)
+    struct timespec rel;
+    rel.tv_sec = (time_t)(ms / 1000u);
+    rel.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    (void)pthread_cond_timedwait_relative_np(&g_dyn_cv, &g_dyn_lock, &rel);
+#else
+    uint32_t slice = ms > 50u ? 50u : ms;
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 0;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return;
+    uint64_t total_ns = (uint64_t)ts.tv_nsec + (uint64_t)slice * 1000000ULL;
+    ts.tv_sec += (time_t)(total_ns / 1000000000ULL);
+    ts.tv_nsec = (long)(total_ns % 1000000000ULL);
+    (void)pthread_cond_timedwait(&g_dyn_cv, &g_dyn_lock, &ts);
 #endif
 }
 
@@ -745,11 +784,8 @@ static int64_t msys_dyn_invoke_entry(
     return res;
 }
 
-static void msys_dyn_finalize_module(MsysDynModule *mod, uint8_t *trap_out, size_t trap_len) {
+static void msys_dyn_free_module(MsysDynModule *mod) {
     if (!mod) return;
-    if (mod->entry && !mod->init_failed) {
-        (void)msys_dyn_invoke_entry(mod, BMOD_OP_SHUTDOWN, 0u, 0u, trap_out, trap_len, NULL);
-    }
 #ifndef _WIN32
     if (mod->shadow_path[0] != '\0') {
         (void)unlink(mod->shadow_path);
@@ -758,23 +794,62 @@ static void msys_dyn_finalize_module(MsysDynModule *mod, uint8_t *trap_out, size
     free(mod);
 }
 
-/* Caller must hold g_dyn_lock, own the slot's 1 reference to old, and have
+/* Runs BMOD_OP_SHUTDOWN once (caller must have already set mod->shutdown_done = 1
+ * and mod->shutdown_running = 1 under g_dyn_lock, and must NOT hold g_dyn_lock),
+ * then frees mod if no hook_refs or job_refs remain. If a background job ignored
+ * cancellation and still holds job_refs > 0, mod stays alive (and the library
+ * stays mapped per BLD-001) until the last job_ref exits and frees mod without
+ * calling BMOD_OP_SHUTDOWN again. */
+static void msys_dyn_run_shutdown_and_release(MsysDynModule *mod, uint8_t *trap_out, size_t trap_len) {
+    if (!mod) return;
+    if (mod->entry && !mod->init_failed) {
+        (void)msys_dyn_invoke_entry(mod, BMOD_OP_SHUTDOWN, 0u, 0u, trap_out, trap_len, NULL);
+    }
+    msys_dyn_lock();
+    mod->shutdown_running = 0;
+    int do_free = (mod->hook_refs == 0u && mod->job_refs == 0u);
+    msys_dyn_unlock();
+    if (do_free) {
+        msys_dyn_free_module(mod);
+    }
+}
+
+/* Caller must hold g_dyn_lock, own the slot's 1 hook_ref to old, and have
  * already detached old from g_slots[slot].mod with old->retired = 1.
  * Only top-level callers (g_tls_frames == NULL) wait synchronously for active
- * calls to drain; any caller currently inside a module frame (including cross-
- * slot callbacks and lifecycle hooks) defers finalization to the last ref to
+ * hook calls to drain and up to job_wait_ms for active job calls to drain; any
+ * caller currently inside a module frame defers shutdown to the last hook_ref to
  * avoid AB-BA cross-slot retirement deadlocks. Always releases g_dyn_lock. */
-static void msys_dyn_drain_and_finalize_locked(MsysDynModule *old, uint8_t *trap_out, size_t trap_len) {
+static void msys_dyn_drain_and_finalize_locked(
+    MsysDynModule *old,
+    uint32_t job_wait_ms,
+    uint8_t *trap_out,
+    size_t trap_len
+) {
     if (g_tls_frames == NULL) {
-        while (old->refcount > 1u) {
+        while (old->hook_refs > 1u) {
             msys_dyn_cv_wait();
         }
+        if (old->job_refs > 0u && job_wait_ms > 0u) {
+            uint64_t start_ms = msys_dyn_mono_ms();
+            while (old->job_refs > 0u) {
+                uint64_t now_ms = msys_dyn_mono_ms();
+                uint64_t elapsed = now_ms > start_ms ? (now_ms - start_ms) : 0u;
+                if (elapsed >= (uint64_t)job_wait_ms) break;
+                uint32_t rem = (uint32_t)((uint64_t)job_wait_ms - elapsed);
+                msys_dyn_cv_wait_ms(rem);
+            }
+        }
     }
-    old->refcount--;
-    int do_finalize = (old->refcount == 0u);
+    old->hook_refs--;
+    int do_shutdown = (old->hook_refs == 0u && !old->shutdown_done);
+    if (do_shutdown) {
+        old->shutdown_done = 1;
+        old->shutdown_running = 1;
+    }
     msys_dyn_unlock();
-    if (do_finalize) {
-        msys_dyn_finalize_module(old, trap_out, trap_len);
+    if (do_shutdown) {
+        msys_dyn_run_shutdown_and_release(old, trap_out, trap_len);
     }
 }
 
@@ -857,7 +932,7 @@ void msys_dyn_sweep_stale(const uint8_t *shadow_dir, size_t dir_len) {
 /* Shuts the module in slot down and empties slot. trap_out receives the trap of
  * BMOD_OP_SHUTDOWN, unless another call still runs the module: then the last one
  * to leave shuts it down, and nobody is left to tell. */
-void msys_dyn_retire_slot_ex(uint32_t slot, uint8_t *trap_out, size_t trap_len) {
+void msys_dyn_retire_slot_wait(uint32_t slot, uint32_t job_wait_ms, uint8_t *trap_out, size_t trap_len) {
     if (trap_out && trap_len > 0u) trap_out[0] = 0u;
     if (slot >= MSYS_DYN_MAX_SLOTS) return;
     msys_dyn_lock();
@@ -868,7 +943,11 @@ void msys_dyn_retire_slot_ex(uint32_t slot, uint8_t *trap_out, size_t trap_len) 
     }
     g_slots[slot].mod = NULL;
     old->retired = 1;
-    msys_dyn_drain_and_finalize_locked(old, trap_out, trap_len);
+    msys_dyn_drain_and_finalize_locked(old, job_wait_ms, trap_out, trap_len);
+}
+
+void msys_dyn_retire_slot_ex(uint32_t slot, uint8_t *trap_out, size_t trap_len) {
+    msys_dyn_retire_slot_wait(slot, MSYS_DYN_DEFAULT_JOB_WAIT_MS, trap_out, trap_len);
 }
 
 void msys_dyn_retire_slot(uint32_t slot) {
@@ -1064,7 +1143,10 @@ int32_t msys_dyn_load_slot_ex(
         return -5;
     }
     *mod = ns;
-    mod->refcount = 1u;
+    mod->hook_refs = 1u;
+    mod->job_refs = 0u;
+    mod->shutdown_done = 0;
+    mod->shutdown_running = 0;
 #ifndef _WIN32
     memcpy(mod->shadow_path, dst, dst_len + 1u);
 #endif
@@ -1076,10 +1158,11 @@ int32_t msys_dyn_load_slot_ex(
         );
         if (trapped || ver != expected_abi) {
             mod->init_failed = 1;
+            mod->shutdown_done = 1;
             msys_dyn_lock();
             g_slots[slot].loading--;
             msys_dyn_unlock();
-            msys_dyn_finalize_module(mod, NULL, 0u);
+            msys_dyn_free_module(mod);
             return -6;
         }
     }
@@ -1092,10 +1175,11 @@ int32_t msys_dyn_load_slot_ex(
         );
         if (trapped || irc != 0) {
             mod->init_failed = 1;
+            mod->shutdown_done = 1;
             msys_dyn_lock();
             g_slots[slot].loading--;
             msys_dyn_unlock();
-            msys_dyn_finalize_module(mod, NULL, 0u);
+            msys_dyn_free_module(mod);
             return -7;
         }
     }
@@ -1112,7 +1196,7 @@ int32_t msys_dyn_load_slot_ex(
         }
         g_slots[slot].mod = NULL;
         old->retired = 1;
-        msys_dyn_drain_and_finalize_locked(old, NULL, 0u);
+        msys_dyn_drain_and_finalize_locked(old, MSYS_DYN_DEFAULT_JOB_WAIT_MS, NULL, 0u);
     }
 }
 
@@ -1138,11 +1222,11 @@ int64_t msys_dyn_call(
 
     msys_dyn_lock();
     MsysDynModule *mod = g_slots[slot].mod;
-    if (!mod || !mod->entry || mod->retired || mod->refcount == UINT32_MAX) {
+    if (!mod || !mod->entry || mod->retired || mod->hook_refs == UINT32_MAX) {
         msys_dyn_unlock();
         return -1;
     }
-    mod->refcount++;
+    mod->hook_refs++;
     msys_dyn_unlock();
 
     int trapped = 0;
@@ -1155,21 +1239,90 @@ int64_t msys_dyn_call(
         if (g_slots[slot].mod == mod && !mod->retired) {
             g_slots[slot].mod = NULL;
             mod->retired = 1;
-            mod->refcount--;
+            mod->hook_refs--;
         }
     }
-    mod->refcount--;
-    uint32_t rem = mod->refcount;
+    mod->hook_refs--;
+    uint32_t rem = mod->hook_refs;
     if (rem > 0u && mod->retired) {
         msys_dyn_cv_wake_all();
     }
-    int do_finalize = (rem == 0u);
+    int do_shutdown = (rem == 0u && !mod->shutdown_done);
+    if (do_shutdown) {
+        mod->shutdown_done = 1;
+        mod->shutdown_running = 1;
+    }
     msys_dyn_unlock();
 
-    if (do_finalize) {
-        msys_dyn_finalize_module(mod, NULL, 0u);
+    if (do_shutdown) {
+        msys_dyn_run_shutdown_and_release(mod, NULL, 0u);
     }
     return res;
+}
+
+/* Invokes a background worker opcode (for example BMOD_OP_JOB = 8 or
+ * BMOD_OP_TERRAIN_PREVIEW = 9) on slot iff it is still loaded with generation
+ * expected_gen. Holds a job_ref (separate from hook_refs) so retirement waits
+ * briefly and then runs BMOD_OP_SHUTDOWN on the retiring thread and detaches
+ * any job that ignores cancellation; the last detached job_ref frees mod
+ * without calling BMOD_OP_SHUTDOWN and without unloading the library (BLD-001).
+ * Returns MSYS_DYN_ERR_STALE (-100) if the slot is empty, retired, or at a
+ * different generation (or retired while the job ran). */
+int64_t msys_dyn_call_job(
+    uint32_t slot,
+    uint32_t expected_gen,
+    uint64_t op,
+    uint64_t desc_ptr,
+    uint64_t slot_off,
+    uint8_t *trap_out,
+    size_t trap_len
+) {
+    if (trap_out && trap_len > 0u) trap_out[0] = 0u;
+    if (slot >= MSYS_DYN_MAX_SLOTS || expected_gen == 0u || desc_ptr == 0u) {
+        return MSYS_DYN_ERR_STALE;
+    }
+    if (op == BMOD_OP_SHUTDOWN || op == BMOD_OP_INIT || op == BMOD_OP_DESERIALIZE) {
+        return -1;
+    }
+
+    msys_dyn_lock();
+    MsysDynModule *mod = g_slots[slot].mod;
+    if (!mod || !mod->entry || mod->retired || mod->init_failed
+        || mod->gen != expected_gen || mod->job_refs == UINT32_MAX) {
+        msys_dyn_unlock();
+        return MSYS_DYN_ERR_STALE;
+    }
+    mod->job_refs++;
+    msys_dyn_unlock();
+
+    int trapped = 0;
+    int64_t res = msys_dyn_invoke_entry(mod, op, desc_ptr, slot_off, trap_out, trap_len, &trapped);
+
+    msys_dyn_lock();
+    mod->job_refs--;
+    int was_retired = mod->retired;
+    if (was_retired && mod->job_refs == 0u) {
+        msys_dyn_cv_wake_all();
+    }
+    int do_free = (was_retired && mod->hook_refs == 0u && mod->job_refs == 0u
+        && mod->shutdown_done && !mod->shutdown_running);
+    msys_dyn_unlock();
+
+    if (do_free) {
+        msys_dyn_free_module(mod);
+    }
+    if (was_retired) {
+        return MSYS_DYN_ERR_STALE;
+    }
+    return res;
+}
+
+uint32_t msys_dyn_job_refs(uint32_t slot) {
+    if (slot >= MSYS_DYN_MAX_SLOTS) return 0u;
+    msys_dyn_lock();
+    uint32_t refs = (g_slots[slot].mod != NULL) ? g_slots[slot].mod->job_refs : 0u;
+    msys_dyn_unlock();
+    return refs;
 }
 
 int32_t msys_dyn_is_loaded(uint32_t slot) {

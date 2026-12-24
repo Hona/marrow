@@ -1,0 +1,644 @@
+namespace sys
+
+// Real-cdylib tests for `job_pool.c` and `dynload.c` split `hook_refs`/`job_refs`.
+// Compiles a real Blood `--cdylib --rt-prefix bmod` module (matching `dynload_tests.blood`)
+// so Blood 0.0.22's per-module slab allocator, `bmod_thread_enter`/`leave`, and
+// `bmod_cdylib_last_trap`/`bmod_last_trap_msg` are exercised across 8 OS threads.
+
+priv const JP_TEST_DYN_SLOT_A: u32 = 241u32
+priv const JP_TEST_DYN_SLOT_B: u32 = 242u32
+priv const JP_TEST_DYN_SLOT_C: u32 = 243u32
+
+priv const JP_MOD_MANIFEST: str = r#"Package {
+    name: "jobmod"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bmod_entry", "jmod_*"]
+        common: Link { c_sources: ["c/jtramp.c"] }
+        windows: Link { c_flags: ["-std=c11", "-O2", "-DWIN32_LEAN_AND_MEAN"] }
+        macos: Link { c_flags: ["-std=c11", "-O2"] }
+        linux: Link { c_flags: ["-std=c11", "-O2", "-D_GNU_SOURCE"] }
+    }
+}
+"#
+
+priv const JP_MOD_C: str = r#"#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdatomic.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+typedef uint64_t (*alloc_fn_t)(uint64_t);
+
+static _Atomic uint32_t g_in_flight = 0u;
+static _Atomic uint32_t g_max_in_flight = 0u;
+static _Atomic uint32_t g_shutdowns = 0u;
+static _Atomic uint32_t g_trap_arrived = 0u;
+static _Atomic uint32_t g_seq = 0u;
+
+void jmod_mem_read(uint64_t src, uint8_t *dst, size_t n) {
+    if (src != 0u && dst != NULL && n > 0u) memcpy(dst, (const void *)(uintptr_t)src, n);
+}
+void jmod_mem_write(uint64_t dst, const uint8_t *src, size_t n) {
+    if (dst != 0u && src != NULL && n > 0u) memcpy((void *)(uintptr_t)dst, src, n);
+}
+uint32_t jmod_cancelled(uint64_t p) {
+    if (p == 0u) return 0u;
+    return atomic_load_explicit((_Atomic uint32_t *)(uintptr_t)p, memory_order_acquire);
+}
+void jmod_set_progress(uint64_t p, uint32_t done, uint32_t total) {
+    if (p == 0u) return;
+    uint64_t v = ((uint64_t)total << 32) | (uint64_t)done;
+    atomic_store_explicit((_Atomic uint64_t *)(uintptr_t)p, v, memory_order_release);
+}
+uint64_t jmod_alloc_out(uint64_t fn_addr, uint64_t len) {
+    if (fn_addr == 0u || len == 0u) return 0u;
+    alloc_fn_t fn = NULL;
+    uintptr_t a = (uintptr_t)fn_addr;
+    memcpy(&fn, &a, sizeof(fn));
+    return fn ? fn(len) : 0u;
+}
+void jmod_sleep_ms(uint32_t ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    nanosleep(&ts, NULL);
+#endif
+}
+void jmod_enter(void) {
+    uint32_t cur = atomic_fetch_add_explicit(&g_in_flight, 1u, memory_order_acq_rel) + 1u;
+    uint32_t prev = atomic_load_explicit(&g_max_in_flight, memory_order_acquire);
+    while (cur > prev && !atomic_compare_exchange_weak_explicit(
+        &g_max_in_flight, &prev, cur, memory_order_acq_rel, memory_order_acquire)) {}
+}
+void jmod_leave(void) {
+    atomic_fetch_sub_explicit(&g_in_flight, 1u, memory_order_acq_rel);
+}
+uint32_t jmod_max_in_flight(void) {
+    return atomic_load_explicit(&g_max_in_flight, memory_order_acquire);
+}
+void jmod_reset_max(void) {
+    atomic_store_explicit(&g_max_in_flight, 0u, memory_order_release);
+}
+void jmod_note_shutdown(void) {
+    atomic_fetch_add_explicit(&g_shutdowns, 1u, memory_order_acq_rel);
+}
+uint64_t jmod_shutdowns_addr(void) {
+    return (uint64_t)(uintptr_t)&g_shutdowns;
+}
+uint32_t jmod_next_seq(void) {
+    return atomic_fetch_add_explicit(&g_seq, 1u, memory_order_acq_rel) + 1u;
+}
+void jmod_trap_barrier(uint32_t want) {
+    atomic_fetch_add_explicit(&g_trap_arrived, 1u, memory_order_acq_rel);
+    for (uint32_t i = 0u; i < 500u; i++) {
+        if (atomic_load_explicit(&g_trap_arrived, memory_order_acquire) >= want) break;
+        jmod_sleep_ms(1u);
+    }
+}
+void jmod_reset_barrier(void) {
+    atomic_store_explicit(&g_trap_arrived, 0u, memory_order_release);
+}
+"#
+
+priv const JP_MOD_SRC: str = r#"namespace jobmod
+
+priv shareable extern service JModC {
+    fn jmod_mem_read(src: u64, mut dst: [u8]) = "jmod_mem_read"
+    fn jmod_mem_write(dst: u64, src: [u8]) = "jmod_mem_write"
+    fn jmod_cancelled(p: u64) -> u32 = "jmod_cancelled"
+    fn jmod_set_progress(p: u64, done: u32, total: u32) = "jmod_set_progress"
+    fn jmod_alloc_out(fn_addr: u64, len: u64) -> u64 = "jmod_alloc_out"
+    fn jmod_sleep_ms(ms: u32) = "jmod_sleep_ms"
+    fn jmod_enter() = "jmod_enter"
+    fn jmod_leave() = "jmod_leave"
+    fn jmod_max_in_flight() -> u32 = "jmod_max_in_flight"
+    fn jmod_reset_max() = "jmod_reset_max"
+    fn jmod_note_shutdown() = "jmod_note_shutdown"
+    fn jmod_shutdowns_addr() -> u64 = "jmod_shutdowns_addr"
+    fn jmod_next_seq() -> u32 = "jmod_next_seq"
+    fn jmod_trap_barrier(want: u32) = "jmod_trap_barrier"
+    fn jmod_reset_barrier() = "jmod_reset_barrier"
+}
+
+priv fn put_u32(mut b: [u8], off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn put_u64(mut b: [u8], off: u64, v: u64) {
+    put_u32(mut b, off, (v & 0xFFFF_FFFFu64).to_u32())
+    put_u32(mut b, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn write_out(desc_ptr: u64, alloc_fn: u64, data: [u8]) -> i64 needs { JModC } {
+    let n: u64 = data.len()
+    let hdr: [u8; 12] = [0u8; 12]
+    if n > 0u64 {
+        let dst: u64 = JModC.jmod_alloc_out(alloc_fn, n)
+        if dst == 0u64 {
+            return -4i64
+        }
+        JModC.jmod_mem_write(dst, data)
+        put_u64(mut hdr, 0u64, dst)
+        put_u32(mut hdr, 8u64, n.to_u32())
+    }
+    JModC.jmod_mem_write(desc_ptr + 48u64, hdr)
+    0i64
+}
+
+// Kinds:
+//   1 = echo input XOR 0x3C + small/large Vec churn (first 4 B = extra alloc size if len >= 4)
+//   2 = wait until cancelled (or max ms from input[0..4]), publishing progress (3, 10)
+//   3 = sleep ms (input[0..4]) ignoring cancel, then return 4-byte execution seq
+//   4 = request oversized alloc_out (16 MiB + 1)
+//   5 = simultaneous trap (allocates small & large Vec, hits 2-thread barrier, then asserts false)
+//   6 = record execution seq (4 B) after optional sleep ms (input[0..4])
+//   7 = allocate and return `n` bytes (input[0..4]) filled with deterministic pattern
+//   8 = return 4-byte slot_off + op tag (for parameterized op = 9 test)
+priv fn run_job(op: u64, desc_ptr: u64, slot_off: u64) -> i64 needs { JModC } {
+    let desc: [u8; 64] = [0u8; 64]
+    JModC.jmod_mem_read(desc_ptr, mut desc)
+    let kind: u32 = std.bytes.load_u32_le(desc, 0u64)
+    let in_ptr: u64 = std.bytes.load_u64_le(desc, 8u64)
+    let in_len: u64 = std.bytes.load_u64_le(desc, 16u64)
+    let cancel_ptr: u64 = std.bytes.load_u64_le(desc, 24u64)
+    let prog_ptr: u64 = std.bytes.load_u64_le(desc, 32u64)
+    let alloc_fn: u64 = std.bytes.load_u64_le(desc, 40u64)
+
+    let inp: Vec<u8> = if in_len > 0u64 {
+        let v: Vec<u8> = Vec.filled<u8>(in_len, 0u8)
+        JModC.jmod_mem_read(in_ptr, mut v.view_of_mut())
+        v
+    } else {
+        Vec.new<u8>()
+    }
+
+    if kind == 1u32 {
+        // Churn small (<= 64 B) and large Vec<u8> buffers on this worker thread.
+        let r: u64 = 0u64
+        let acc: u8 = 0u8
+        while r < 32u64 {
+            let s1: Vec<u8> = Vec.filled<u8>(16u64, (r & 0xFFu64).to_u8())
+            let s2: Vec<u8> = Vec.filled<u8>(48u64, ((r + 7u64) & 0xFFu64).to_u8())
+            let s3: Vec<u8> = Vec.filled<u8>(64u64, ((r + 13u64) & 0xFFu64).to_u8())
+            acc = acc ^ s1[0u64] ^ s2[47u64] ^ s3[63u64]
+            r += 1u64
+        }
+        let extra: u64 = if inp.len() >= 4u64 { std.bytes.load_u32_le(inp.view_of(), 0u64).to_u64() } else { 0u64 }
+        if extra > 0u64 {
+            let big: Vec<u8> = Vec.filled<u8>(extra, 0xA5u8)
+            acc = acc ^ big[extra - 1u64]
+        }
+        let out: Vec<u8> = Vec.filled<u8>(inp.len() + 1u64, 0u8)
+        let i: u64 = 0u64
+        while i < inp.len() {
+            out[i] = inp[i] ^ 0x3Cu8
+            i += 1u64
+        }
+        out[inp.len()] = acc
+        return write_out(desc_ptr, alloc_fn, out.view_of())
+    }
+    if kind == 2u32 {
+        let max_ms: u32 = if inp.len() >= 4u64 { std.bytes.load_u32_le(inp.view_of(), 0u64) } else { 2000u32 }
+        JModC.jmod_set_progress(prog_ptr, 3u32, 10u32)
+        let waited: u32 = 0u32
+        while waited < max_ms {
+            if JModC.jmod_cancelled(cancel_ptr) != 0u32 {
+                return 0i64
+            }
+            JModC.jmod_sleep_ms(2u32)
+            waited += 2u32
+        }
+        JModC.jmod_set_progress(prog_ptr, 10u32, 10u32)
+        let ok: [u8; 2] = [0x4Fu8, 0x4Bu8]
+        return write_out(desc_ptr, alloc_fn, ok)
+    }
+    if kind == 3u32 {
+        JModC.jmod_enter()
+        JModC.jmod_set_progress(prog_ptr, 1u32, 1u32)
+        let ms: u32 = if inp.len() >= 4u64 { std.bytes.load_u32_le(inp.view_of(), 0u64) } else { 20u32 }
+        JModC.jmod_sleep_ms(ms)
+        let seq: u32 = JModC.jmod_next_seq()
+        JModC.jmod_leave()
+        let out: [u8; 4] = [0u8; 4]
+        put_u32(mut out, 0u64, seq)
+        return write_out(desc_ptr, alloc_fn, out)
+    }
+    if kind == 4u32 {
+        let p: u64 = JModC.jmod_alloc_out(alloc_fn, 16u64 * 1024u64 * 1024u64 + 1u64)
+        return if p == 0u64 { -4i64 } else { 0i64 }
+    }
+    if kind == 5u32 {
+        let want: u32 = if inp.len() >= 4u64 { std.bytes.load_u32_le(inp.view_of(), 0u64) } else { 2u32 }
+        let small: Vec<u8> = Vec.filled<u8>(32u64, 0x77u8)
+        let big: Vec<u8> = Vec.filled<u8>(65536u64, 0x88u8)
+        // Also allocate a host output buffer before trapping to prove job_pool.c frees it.
+        let _leaked_if_buggy: u64 = JModC.jmod_alloc_out(alloc_fn, 128u64)
+        JModC.jmod_trap_barrier(want)
+        assert small[0u64] == big[0u64]
+        return 0i64
+    }
+    if kind == 6u32 {
+        let ms: u32 = if inp.len() >= 4u64 { std.bytes.load_u32_le(inp.view_of(), 0u64) } else { 0u32 }
+        if ms > 0u32 {
+            JModC.jmod_sleep_ms(ms)
+        }
+        let seq: u32 = JModC.jmod_next_seq()
+        let out: [u8; 4] = [0u8; 4]
+        put_u32(mut out, 0u64, seq)
+        return write_out(desc_ptr, alloc_fn, out)
+    }
+    if kind == 7u32 {
+        let n: u64 = if inp.len() >= 4u64 { std.bytes.load_u32_le(inp.view_of(), 0u64).to_u64() } else { 16u64 * 1024u64 * 1024u64 }
+        let seed: u8 = if inp.len() >= 5u64 { inp[4u64] } else { 0x11u8 }
+        let out: Vec<u8> = Vec.filled<u8>(n, seed)
+        if n > 0u64 {
+            out[0u64] = seed ^ 0x01u8
+            out[n - 1u64] = seed ^ 0xFEu8
+        }
+        return write_out(desc_ptr, alloc_fn, out.view_of())
+    }
+    if kind == 8u32 {
+        let out: [u8; 8] = [0u8; 8]
+        put_u32(mut out, 0u64, op.to_u32())
+        put_u32(mut out, 4u64, slot_off.to_u32())
+        return write_out(desc_ptr, alloc_fn, out)
+    }
+    -3i64
+}
+
+@export("bmod_entry")
+pub fn bmod_entry(op: u64, a0: u64, a1: u64) -> i64 {
+    provide { JModC } {
+        if op == 0u64 { return 4i64 }
+        if op == 2u64 {
+            JModC.jmod_note_shutdown()
+            return 0i64
+        }
+        if op == 3u64 {
+            // Hook dispatch with small + medium Vec allocations on main thread.
+            let v1: Vec<u8> = Vec.filled<u8>(24u64, 0x42u8)
+            let v2: Vec<u8> = Vec.filled<u8>(4096u64, 0x24u8)
+            return (v1[0u64] ^ v2[4095u64]).to_i64()
+        }
+        if op == 8u64 || op == 9u64 {
+            return run_job(op, a0, a1)
+        }
+        if op == 100u64 { return JModC.jmod_max_in_flight().to_i64() }
+        if op == 101u64 { JModC.jmod_reset_max(); return 0i64 }
+        if op == 102u64 { return JModC.jmod_shutdowns_addr().to_i64() }
+        if op == 103u64 { JModC.jmod_reset_barrier(); return 0i64 }
+        -2i64
+    }
+}
+"#
+
+priv fn jp_build_mod(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${dir}/c")?
+    std.sys.Fs.write("${dir}/package.blood", std.bytes.of_str(JP_MOD_MANIFEST))?
+    std.sys.Fs.write("${dir}/c/jtramp.c", std.bytes.of_str(JP_MOD_C))?
+    std.sys.Fs.write("${dir}/lib.blood", std.bytes.of_str(JP_MOD_SRC))?
+    let lib_path: str = "${dir}/jobmod.bmod"
+    let build: std.sys.Command = std.sys.command(std.sys.Env.var("MARROW_BLOOD") ?? "blood")
+    build.args = [
+        "--no-color", "--db", "${dir}/db", "build", "jobmod.bmod_entry",
+        "--dev", "--cdylib", "--rt-prefix", "bmod", "-o", lib_path.clone(),
+    ]
+    build.cwd = dir.clone()
+    build.stdout = std.sys.Stream.Capture
+    build.stderr = std.sys.Stream.Capture
+    let out: std.sys.Output = std.sys.Process.run_status(build)?
+    if out.stderr.len() > 0u64 {
+        dbg(out.stderr)
+    }
+    lib_path
+}
+
+priv fn jp_u32_bytes(v: u32) -> [u8; 4] {
+    [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+priv fn jp_sleep_spin_ms(ms: u32) needs { SysC } {
+    let t0: u64 = SysC.msys_monotonic_ns()
+    let target: u64 = ms.to_u64() * 1_000_000u64
+    while SysC.msys_monotonic_ns() - t0 < target {}
+}
+
+priv fn jp_wait_progress(h: u64, slot: u32, id: u64, timeout_ms: u32) -> u64 needs { SysC } {
+    let t0: u64 = SysC.msys_monotonic_ns()
+    let budget: u64 = timeout_ms.to_u64() * 1_000_000u64
+    while SysC.msys_monotonic_ns() - t0 < budget {
+        let p: u64 = SysC.msys_jp_progress(h, slot, id)
+        if p != 0u64 {
+            return p
+        }
+    }
+    0u64
+}
+
+test "job_pool_priority_drr_limits_cancel_and_8_worker_stress" {
+    provide { SysC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-jobpool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lib_path: str = jp_build_mod(tmp.path())?
+        let shadow: str = "${tmp.path()}/shadow"
+        assert SysC.msys_dyn_load_slot(JP_TEST_DYN_SLOT_A, lib_path, shadow) == 0i32
+        let gen_a: u32 = SysC.msys_dyn_gen(JP_TEST_DYN_SLOT_A)
+        assert gen_a > 0u32
+        let trap: [u8; 256] = [0u8; 256]
+
+        // Stale gen and reserved ops rejected on msys_dyn_call_job.
+        assert SysC.msys_dyn_call_job(JP_TEST_DYN_SLOT_A, gen_a + 1u32, 8u64, 0x1000u64, 0u64, mut trap) == -100i64
+        assert SysC.msys_dyn_call_job(JP_TEST_DYN_SLOT_A, 0u32, 8u64, 0x1000u64, 0u64, mut trap) == -100i64
+        assert SysC.msys_dyn_call_job(JP_TEST_DYN_SLOT_A, gen_a, 2u64, 0x1000u64, 0u64, mut trap) == -1i64
+
+        // Auto worker count clamped to 1..=8; explicit clamped to 1..=32.
+        let h_auto: u64 = SysC.msys_jp_create(0u32, 0u64)
+        assert h_auto != 0u64
+        let wc_auto: u32 = SysC.msys_jp_worker_count(h_auto)
+        assert wc_auto >= 1u32 && wc_auto <= 8u32
+        assert SysC.msys_jp_set_thread_count(h_auto, 99u32) == 32u32
+        assert SysC.msys_jp_destroy(h_auto, 500u32) == 0u32
+
+        // 1. Single-worker priority ordering, progress, cancel, dim/world flags, 1024 cap, and DRR.
+        let h1: u64 = SysC.msys_jp_create(1u32, 0u64)
+        assert h1 != 0u64
+        SysC.msys_jp_bind_slot(h1, 0u32, JP_TEST_DYN_SLOT_A, gen_a, 0u32)
+        SysC.msys_jp_bind_slot(h1, 1u32, JP_TEST_DYN_SLOT_A, gen_a, 0u32)
+
+        // Gate job blocks the single worker and publishes progress (3, 10).
+        let gate: u64 = SysC.msys_jp_submit(h1, 0u32, 2u32, 0u32, 0u32, jp_u32_bytes(5000u32))
+        assert gate != 0u64
+        let prog: u64 = jp_wait_progress(h1, 0u32, gate, 2000u32)
+        assert (prog & 0xFFFF_FFFFu64) == 3u64 && (prog >> 32u64) == 10u64
+
+        // Queue low, high1, high2, mid behind gate.
+        let id_low: u64 = SysC.msys_jp_submit(h1, 0u32, 6u32, 255u32, 0u32, jp_u32_bytes(0u32))
+        let id_h1: u64 = SysC.msys_jp_submit(h1, 0u32, 6u32, 0u32, 0u32, jp_u32_bytes(0u32))
+        let id_h2: u64 = SysC.msys_jp_submit(h1, 0u32, 6u32, 0u32, 0u32, jp_u32_bytes(0u32))
+        let id_mid: u64 = SysC.msys_jp_submit(h1, 0u32, 6u32, 50u32, 0u32, jp_u32_bytes(0u32))
+        // Also test dim/world cancellation while queued behind gate.
+        assert SysC.msys_jp_observe_dim(h1, 0i32) == 0u32
+        let id_dim: u64 = SysC.msys_jp_submit(h1, 0u32, 6u32, 10u32, 1u32, jp_u32_bytes(0u32))
+        let id_wld: u64 = SysC.msys_jp_submit(h1, 0u32, 6u32, 10u32, 2u32, jp_u32_bytes(0u32))
+        assert SysC.msys_jp_observe_dim(h1, 0i32) == 0u32
+        assert SysC.msys_jp_observe_dim(h1, -1i32) == 1u32
+        assert SysC.msys_jp_on_world_change(h1) == 1u32
+        // Cancel gate so the 4 remaining jobs execute strictly in priority order.
+        assert SysC.msys_jp_cancel(h1, 0u32, gate) == 1i32
+        assert SysC.msys_jp_wait_slot_idle(h1, 0u32, 5000u32) == 1i32
+
+        let recs: [u8; 240] = [0u8; 240]
+        let pn: u32 = SysC.msys_jp_poll(h1, 0u32, mut recs)
+        assert pn == 7u32
+        // First 2 were cancelled while queued (dim, world), then gate (cancelled), then h1, h2, mid, low.
+        assert std.bytes.load_u64_le(recs, 0u64) == id_dim && recs[12u64] == 1u8
+        assert std.bytes.load_u64_le(recs, 24u64) == id_wld && recs[36u64] == 1u8
+        assert std.bytes.load_u64_le(recs, 48u64) == gate && recs[60u64] == 1u8
+        assert std.bytes.load_u64_le(recs, 72u64) == id_h1 && recs[84u64] == 0u8
+        assert std.bytes.load_u64_le(recs, 96u64) == id_h2 && recs[108u64] == 0u8
+        assert std.bytes.load_u64_le(recs, 120u64) == id_mid && recs[132u64] == 0u8
+        assert std.bytes.load_u64_le(recs, 144u64) == id_low && recs[156u64] == 0u8
+
+        // take: too small (-4) keeps payload; exact size frees it; second take returns -1.
+        let tiny: [u8; 2] = [0u8; 2]
+        assert SysC.msys_jp_take(h1, 0u32, id_h1, mut tiny) == -4i64
+        let out4: [u8; 4] = [0u8; 4]
+        assert SysC.msys_jp_take(h1, 0u32, id_h1, mut out4) == 4i64
+        assert SysC.msys_jp_take(h1, 0u32, id_h1, mut out4) == -1i64
+        assert SysC.msys_jp_cancel(h1, 0u32, 0u64) == 1i32
+
+        // 1024 queued/mod limit and >16 MiB input/output rejection.
+        let gate2: u64 = SysC.msys_jp_submit(h1, 0u32, 2u32, 0u32, 0u32, jp_u32_bytes(5000u32))
+        assert jp_wait_progress(h1, 0u32, gate2, 2000u32) != 0u64
+        let qi: u32 = 0u32
+        while qi < 1024u32 {
+            assert SysC.msys_jp_submit(h1, 0u32, 6u32, 100u32, 0u32, "") != 0u64
+            qi += 1u32
+        }
+        assert SysC.msys_jp_submit(h1, 0u32, 6u32, 0u32, 0u32, "") == 0u64
+        // >16 MiB raw input rejected immediately.
+        assert SysC.msys_jp_submit_op_raw(h1, 0u32, 8u64, 1u32, 0u32, 0u32, 0x1000u64, 16u32 * 1024u32 * 1024u32 + 1u32) == 0u64
+        SysC.msys_jp_purge_slot(h1, 0u32)
+        assert SysC.msys_jp_wait_slot_idle(h1, 0u32, 5000u32) == 1i32
+
+        // Oversized output -> JOB_STATUS_TOO_LARGE (3), and parameterized op = 9 works.
+        let id_big: u64 = SysC.msys_jp_submit(h1, 0u32, 4u32, 0u32, 0u32, "")
+        SysC.msys_jp_bind_slot(h1, 0u32, JP_TEST_DYN_SLOT_A, gen_a, 3u32)
+        let id_op9: u64 = SysC.msys_jp_submit_op_raw(h1, 0u32, 9u64, 8u32, 0u32, 0u32, 0u64, 0u32)
+        assert id_big != 0u64 && id_op9 != 0u64
+        assert SysC.msys_jp_wait_slot_idle(h1, 0u32, 5000u32) == 1i32
+        assert SysC.msys_jp_poll(h1, 0u32, mut recs) == 2u32
+        assert recs[12u64] == 3u8
+        assert recs[36u64] == 0u8
+        let out8: [u8; 8] = [0u8; 8]
+        assert SysC.msys_jp_take(h1, 0u32, id_op9, mut out8) == 8i64
+        assert std.bytes.load_u32_le(out8, 0u64) == 9u32
+        assert std.bytes.load_u32_le(out8, 4u64) == 3u32
+        SysC.msys_jp_bind_slot(h1, 0u32, JP_TEST_DYN_SLOT_A, gen_a, 0u32)
+
+        // 128 MiB per-mod budget: 8 x 16 MiB outputs fit (128 MiB), 9th fails with TOO_LARGE (3).
+        let bi: u32 = 0u32
+        while bi < 8u32 {
+            assert SysC.msys_jp_submit(h1, 0u32, 7u32, 0u32, 0u32, "") != 0u64
+            bi += 1u32
+        }
+        assert SysC.msys_jp_wait_slot_idle(h1, 0u32, 10000u32) == 1i32
+        let st_buf: [u8; 32] = [0u8; 32]
+        assert SysC.msys_jp_stats(h1, 0u32, mut st_buf) == 1i32
+        assert std.bytes.load_u64_le(st_buf, 16u64) == 128u64 * 1024u64 * 1024u64
+        // Even a 1-byte input is rejected while at 128 MiB budget.
+        assert SysC.msys_jp_submit(h1, 0u32, 1u32, 0u32, 0u32, "x") == 0u64
+        // 0-byte input asking for 1-byte output completes with TOO_LARGE.
+        let id_over: u64 = SysC.msys_jp_submit(h1, 0u32, 1u32, 0u32, 0u32, "")
+        assert id_over != 0u64
+        assert SysC.msys_jp_wait_slot_idle(h1, 0u32, 5000u32) == 1i32
+        let b_recs: [u8; 240] = [0u8; 240]
+        assert SysC.msys_jp_poll(h1, 0u32, mut b_recs) == 9u32
+        assert b_recs[8u64 * 24u64 + 12u64] == 3u8
+        SysC.msys_jp_purge_slot(h1, 0u32)
+        assert SysC.msys_jp_stats(h1, 0u32, mut st_buf) == 1i32
+        assert std.bytes.load_u64_le(st_buf, 16u64) == 0u64
+
+        // DRR fairness: slot 0 runs heavy 35 ms jobs, slot 1 runs fast 0 ms jobs.
+        // Slot 1's jobs must finish before slot 0's second heavy job!
+        let gate3: u64 = SysC.msys_jp_submit(h1, 0u32, 2u32, 0u32, 0u32, jp_u32_bytes(5000u32))
+        assert jp_wait_progress(h1, 0u32, gate3, 2000u32) != 0u64
+        let a1: u64 = SysC.msys_jp_submit(h1, 0u32, 6u32, 0u32, 0u32, jp_u32_bytes(35u32))
+        let a2: u64 = SysC.msys_jp_submit(h1, 0u32, 6u32, 0u32, 0u32, jp_u32_bytes(35u32))
+        let b1: u64 = SysC.msys_jp_submit(h1, 1u32, 6u32, 0u32, 0u32, jp_u32_bytes(0u32))
+        let b2: u64 = SysC.msys_jp_submit(h1, 1u32, 6u32, 0u32, 0u32, jp_u32_bytes(0u32))
+        let b3: u64 = SysC.msys_jp_submit(h1, 1u32, 6u32, 0u32, 0u32, jp_u32_bytes(0u32))
+        assert a1 != 0u64 && a2 != 0u64 && b1 != 0u64 && b2 != 0u64 && b3 != 0u64
+        assert SysC.msys_jp_cancel(h1, 0u32, gate3) == 1i32
+        assert SysC.msys_jp_wait_slot_idle(h1, 0u32, 5000u32) == 1i32
+        assert SysC.msys_jp_wait_slot_idle(h1, 1u32, 5000u32) == 1i32
+        let seq_a2_b: [u8; 4] = [0u8; 4]
+        let seq_b3_b: [u8; 4] = [0u8; 4]
+        assert SysC.msys_jp_take(h1, 0u32, a2, mut seq_a2_b) == 4i64
+        assert SysC.msys_jp_take(h1, 1u32, b3, mut seq_b3_b) == 4i64
+        assert std.bytes.load_u32_le(seq_b3_b, 0u64) < std.bytes.load_u32_le(seq_a2_b, 0u64)
+        assert SysC.msys_jp_destroy(h1, 2000u32) == 0u32
+
+        // 2. Per-slot max_threads cap on a 4-worker pool.
+        let _ = SysC.msys_dyn_call(JP_TEST_DYN_SLOT_A, 101u64, 0u64, 0u64, mut trap)
+        let h4: u64 = SysC.msys_jp_create(4u32, 0u64)
+        SysC.msys_jp_bind_slot(h4, 0u32, JP_TEST_DYN_SLOT_A, gen_a, 0u32)
+        SysC.msys_jp_set_slot_max_threads(h4, 0u32, 1u32)
+        let mi: u32 = 0u32
+        while mi < 4u32 {
+            assert SysC.msys_jp_submit(h4, 0u32, 3u32, 0u32, 0u32, jp_u32_bytes(15u32)) != 0u64
+            mi += 1u32
+        }
+        assert SysC.msys_jp_wait_slot_idle(h4, 0u32, 5000u32) == 1i32
+        assert SysC.msys_dyn_call(JP_TEST_DYN_SLOT_A, 100u64, 0u64, 0u64, mut trap) == 1i64
+        assert SysC.msys_jp_destroy(h4, 2000u32) == 0u32
+
+        // 3. Mandatory 8-worker stress test: small (<=64 B) & large Vec<u8> allocs,
+        //    simultaneous traps on 2 threads, concurrent main-thread hook dispatch,
+        //    and hot-reload / retire while jobs are in flight!
+        let _ = SysC.msys_dyn_call(JP_TEST_DYN_SLOT_A, 103u64, 0u64, 0u64, mut trap)
+        let h8: u64 = SysC.msys_jp_create(8u32, 0u64)
+        assert h8 != 0u64
+        SysC.msys_jp_bind_slot(h8, 2u32, JP_TEST_DYN_SLOT_A, gen_a, 0u32)
+
+        // Launch 2 barrier-synchronized trapping jobs + 64 small/large alloc jobs.
+        let t_id1: u64 = SysC.msys_jp_submit(h8, 2u32, 5u32, 0u32, 0u32, jp_u32_bytes(2u32))
+        let t_id2: u64 = SysC.msys_jp_submit(h8, 2u32, 5u32, 0u32, 0u32, jp_u32_bytes(2u32))
+        assert t_id1 != 0u64 && t_id2 != 0u64
+        let si: u32 = 0u32
+        while si < 64u32 {
+            let extra: u32 = if (si % 4u32) == 0u32 { 262144u32 } else if (si % 2u32) == 0u32 { 65536u32 } else { 0u32 }
+            let arg: [u8; 4] = jp_u32_bytes(extra)
+            assert SysC.msys_jp_submit(h8, 2u32, 1u32, (si & 7u32), 0u32, arg) != 0u64
+            if (si % 8u32) == 0u32 {
+                // Concurrent main-thread hook dispatch allocating Vec<u8> in the same .bmod.
+                trap[0u64] = 0u8
+                let hrc: i64 = SysC.msys_dyn_call(JP_TEST_DYN_SLOT_A, 3u64, 0u64, 0u64, mut trap)
+                assert trap[0u64] == 0u8 && hrc == (0x42u8 ^ 0x24u8).to_i64()
+            }
+            si += 1u32
+        }
+        // Keep dispatching hooks on the main thread while workers drain.
+        let hi: u32 = 0u32
+        while hi < 32u32 {
+            trap[0u64] = 0u8
+            let hrc: i64 = SysC.msys_dyn_call(JP_TEST_DYN_SLOT_A, 3u64, 0u64, 0u64, mut trap)
+            assert trap[0u64] == 0u8 && hrc == (0x42u8 ^ 0x24u8).to_i64()
+            hi += 1u32
+        }
+        assert SysC.msys_jp_wait_slot_idle(h8, 2u32, 15000u32) == 1i32
+
+        let ok_cnt: u32 = 0u32
+        let trap_cnt: u32 = 0u32
+        let poll_buf: [u8; 384] = [0u8; 384]
+        let take_buf: [u8; 16] = [0u8; 16]
+        loop {
+            let got: u32 = SysC.msys_jp_poll(h8, 2u32, mut poll_buf)
+            if got == 0u32 { break }
+            let gi: u64 = 0u64
+            while gi < got.to_u64() {
+                let off: u64 = gi * 24u64
+                let jid: u64 = std.bytes.load_u64_le(poll_buf, off)
+                let st: u8 = poll_buf[off + 12u64]
+                if st == 0u8 {
+                    assert SysC.msys_jp_take(h8, 2u32, jid, mut take_buf) == 5i64
+                    ok_cnt += 1u32
+                } else if st == 2u8 {
+                    assert jid == t_id1 || jid == t_id2
+                    trap_cnt += 1u32
+                } else {
+                    assert false
+                }
+                gi += 1u64
+            }
+        }
+        assert ok_cnt == 64u32 && trap_cnt == 2u32
+        // Both simultaneous traps produced non-empty trap records, and pre-trap alloc_out was freed!
+        let tbuf: [u8; 280] = [0u8; 280]
+        let popped_traps: u32 = 0u32
+        while SysC.msys_jp_pop_trap(h8, mut tbuf) > 0u32 {
+            assert std.bytes.load_u32_le(tbuf, 0u64) == 2u32
+            assert std.bytes.load_u32_le(tbuf, 20u64) > 0u32
+            popped_traps += 1u32
+        }
+        assert popped_traps == 2u32
+        assert SysC.msys_jp_stats(h8, 2u32, mut st_buf) == 1i32
+        assert std.bytes.load_u64_le(st_buf, 16u64) == 0u64
+
+        // Hot-reload while 8 cooperative jobs are in flight!
+        let ri: u32 = 0u32
+        while ri < 8u32 {
+            assert SysC.msys_jp_submit(h8, 2u32, 2u32, 0u32, 0u32, jp_u32_bytes(2000u32)) != 0u64
+            ri += 1u32
+        }
+        jp_sleep_spin_ms(10u32)
+        let shut_addr_a: u64 = SysC.msys_dyn_call(JP_TEST_DYN_SLOT_A, 102u64, 0u64, 0u64, mut trap).to_u64()
+        SysC.msys_jp_purge_slot(h8, 2u32)
+        assert SysC.msys_dyn_load_slot(JP_TEST_DYN_SLOT_A, lib_path, shadow) == 0i32
+        let gen_a2: u32 = SysC.msys_dyn_gen(JP_TEST_DYN_SLOT_A)
+        assert gen_a2 != gen_a
+        let sc_buf: [u8; 4] = [0u8; 4]
+        SysC.msys_mem_copy(shut_addr_a, mut sc_buf)
+        assert std.bytes.load_u32_le(sc_buf, 0u64) == 1u32
+        // New generation runs jobs cleanly with no leaked output from old generation.
+        SysC.msys_jp_bind_slot(h8, 2u32, JP_TEST_DYN_SLOT_A, gen_a2, 0u32)
+        let after_id: u64 = SysC.msys_jp_submit(h8, 2u32, 1u32, 0u32, 0u32, jp_u32_bytes(1024u32))
+        assert after_id != 0u64
+        assert SysC.msys_jp_wait_slot_idle(h8, 2u32, 5000u32) == 1i32
+        assert SysC.msys_jp_poll(h8, 2u32, mut poll_buf) == 1u32
+        assert std.bytes.load_u64_le(poll_buf, 0u64) == after_id && poll_buf[12u64] == 0u8
+        assert SysC.msys_jp_destroy(h8, 2000u32) == 0u32
+        SysC.msys_dyn_retire_slot(JP_TEST_DYN_SLOT_A)
+
+        // 4. Stuck job ignoring cancellation detaches on retire (~200 ms) without double shutdown,
+        //    and detaches on msys_jp_destroy(wait_ms) without hanging.
+        assert SysC.msys_dyn_load_slot(JP_TEST_DYN_SLOT_B, lib_path, shadow) == 0i32
+        let gen_b: u32 = SysC.msys_dyn_gen(JP_TEST_DYN_SLOT_B)
+        let shut_addr_b: u64 = SysC.msys_dyn_call(JP_TEST_DYN_SLOT_B, 102u64, 0u64, 0u64, mut trap).to_u64()
+        let hs: u64 = SysC.msys_jp_create(1u32, 0u64)
+        SysC.msys_jp_bind_slot(hs, 0u32, JP_TEST_DYN_SLOT_B, gen_b, 0u32)
+        let stuck1: u64 = SysC.msys_jp_submit(hs, 0u32, 3u32, 0u32, 0u32, jp_u32_bytes(500u32))
+        assert jp_wait_progress(hs, 0u32, stuck1, 2000u32) != 0u64
+        let rt0: u64 = SysC.msys_monotonic_ns()
+        SysC.msys_jp_purge_slot(hs, 0u32)
+        SysC.msys_dyn_retire_slot_wait(JP_TEST_DYN_SLOT_B, 80u32, mut trap)
+        let rt_ms: u64 = (SysC.msys_monotonic_ns() - rt0) / 1_000_000u64
+        assert rt_ms < 400u64
+        assert SysC.msys_dyn_is_loaded(JP_TEST_DYN_SLOT_B) == 0i32
+        // Wait for stuck1 to finish; output must be dropped and shutdown count must stay 1.
+        assert SysC.msys_jp_wait_slot_idle(hs, 0u32, 3000u32) == 1i32
+        assert SysC.msys_jp_poll(hs, 0u32, mut poll_buf) == 0u32
+        SysC.msys_mem_copy(shut_addr_b, mut sc_buf)
+        assert std.bytes.load_u32_le(sc_buf, 0u64) == 1u32
+
+        // Destroy with a stuck job returns detached == 1 promptly.
+        assert SysC.msys_dyn_load_slot(JP_TEST_DYN_SLOT_C, lib_path, shadow) == 0i32
+        let gen_c: u32 = SysC.msys_dyn_gen(JP_TEST_DYN_SLOT_C)
+        SysC.msys_jp_bind_slot(hs, 0u32, JP_TEST_DYN_SLOT_C, gen_c, 0u32)
+        let stuck2: u64 = SysC.msys_jp_submit(hs, 0u32, 3u32, 0u32, 0u32, jp_u32_bytes(350u32))
+        assert jp_wait_progress(hs, 0u32, stuck2, 2000u32) != 0u64
+        let dt0: u64 = SysC.msys_monotonic_ns()
+        let detached: u32 = SysC.msys_jp_destroy(hs, 50u32)
+        let dt_ms: u64 = (SysC.msys_monotonic_ns() - dt0) / 1_000_000u64
+        assert detached == 1u32 && dt_ms < 300u64
+        SysC.msys_dyn_retire_slot_wait(JP_TEST_DYN_SLOT_C, 0u32, mut trap)
+        // Let the detached worker finish and release the refcounted pool cleanly before test exit.
+        jp_sleep_spin_ms(400u32)
+    }
+}

@@ -383,6 +383,16 @@ pub shareable extern service RtC {
     fn mrt_slot_caps_reset_all() = "mrt_slot_caps_reset_all"
     /// Returns the C trampoline function pointer for service group `svc_id` (`0..10`), or `0`.
     fn mrt_svc_trampoline_addr(svc_id: u32) -> u64 = "mrt_svc_trampoline_addr"
+    /// Marks (`active != 0`) or clears (`0`) the calling thread's background job worker guard.
+    fn mrt_set_in_job_worker(active: i32) = "mrt_set_in_job_worker"
+    /// Returns `1` when the calling thread is currently running inside a background job worker.
+    fn mrt_is_in_job_worker() -> i32 = "mrt_is_in_job_worker"
+    /// Returns the raw C function pointer address of `mrt_set_in_job_worker`.
+    fn mrt_in_job_worker_setter_addr() -> u64 = "mrt_in_job_worker_setter_addr"
+    /// Registers `msys_jp_purge_slot` so `RtC`-only quarantine/retire paths can cancel slot jobs.
+    fn mrt_set_job_purge_fn(fn_addr: u64) = "mrt_set_job_purge_fn"
+    /// Cancels and purges all background jobs for `slot` when a job pool is active in slot `2`.
+    fn mrt_job_purge_slot(slot: u32) = "mrt_job_purge_slot"
 }
 
 /// Compact per-mod metadata snapshot exposed to `marrow.Core` and `QUERY_MOD_LIST_JSON`.

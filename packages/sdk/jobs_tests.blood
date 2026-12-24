@@ -1,0 +1,325 @@
+namespace marrow
+
+priv fn jt_sample_handler_with_ctx(kind: u32, input: [u8]) -> Vec<u8> needs { JobCtx } {
+    JobCtx.set_progress(1u32, 2u32)
+    if JobCtx.cancelled() {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(input.len() + 1u64)
+    out.push((kind & 0xFFu32).to_u8())
+    let i: u64 = 0u64
+    while i < input.len() {
+        out.push(input[i] ^ 0x5Au8)
+        i += 1u64
+    }
+    JobCtx.set_progress(2u32, 2u32)
+    out
+}
+
+priv fn jt_sample_handler_pure(kind: u32, input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(input.len() + 1u64)
+    out.push((kind & 0xFFu32).to_u8())
+    let i: u64 = 0u64
+    while i < input.len() {
+        out.push(input[i])
+        i += 1u64
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jt_codec_zero_alloc_probe() -> bool {
+    let hdr: [u8; 16] = [0u8; 16]
+    if !encode_job_submit_hdr(mut hdr, 0x1122_3344u32, 7u8, JOB_FLAG_CANCEL_ON_DIM | JOB_FLAG_CANCEL_ON_WORLD, 123u32) {
+        return false
+    }
+    let .Some((k, p, f, n)) = decode_job_submit_hdr(hdr) else { return false }
+    if k != 0x1122_3344u32 || p != 7u8 || f != 3u32 || n != 123u32 { return false }
+    // Non-zero reserved byte must fail closed.
+    hdr[6u64] = 1u8
+    if decode_job_submit_hdr(hdr).is_some() { return false }
+    if decode_job_submit_hdr(hdr[0u64..15u64]).is_some() { return false }
+
+    let d: JobDone = JobDone {
+        id: 0x0102_0304_0506_0708u64
+        kind: 99u32
+        status: JOB_STATUS_TRAPPED
+        flags: 2u8
+        reserved: 0u16
+        out_len: 4096u32
+        elapsed_us: 87654u32
+    }
+    let db: [u8; 24] = [0u8; 24]
+    if !encode_job_done(mut db, d) { return false }
+    if decode_job_done(db) != .Some(d) { return false }
+    if decode_job_done(db[0u64..23u64]).is_some() { return false }
+
+    let st: JobStats = JobStats {
+        workers: 8u32
+        mod_queued: 12u32
+        mod_running: 3u32
+        mod_done: 5u32
+        mod_bytes: 1_048_576u64
+        mod_budget_bytes: JOB_MOD_BUDGET_BYTES
+    }
+    let sb: [u8; 32] = [0u8; 32]
+    if !encode_job_stats(mut sb, st) { return false }
+    if decode_job_stats(sb) != .Some(st) { return false }
+    if decode_job_stats(sb[0u64..31u64]).is_some() { return false }
+
+    let tr: [u8; 12] = [0u8; 12]
+    if !encode_job_take_req(mut tr, 42u64, 512u32) { return false }
+    if decode_job_take_req(tr) != .Some((42u64, 512u32)) { return false }
+    if decode_job_take_req(tr[0u64..11u64]).is_some() { return false }
+
+    let th: [u8; 12] = [0u8; 12]
+    if !encode_job_take_resp_hdr(mut th, JOB_TAKE_ERR_TOO_SMALL, 9000u32) { return false }
+    if decode_job_take_resp_hdr(th) != .Some((JOB_TAKE_ERR_TOO_SMALL, 9000u32)) { return false }
+    true
+}
+
+test "sdk_jobs_codecs_and_unused_jobctx_provide" {
+    assert OP_CORE_JOB_SUBMIT == 0x0012u32
+    assert OP_CORE_JOB_CANCEL == 0x0013u32
+    assert OP_CORE_JOB_POLL == 0x0014u32
+    assert OP_CORE_JOB_TAKE == 0x0015u32
+    assert OP_CORE_JOB_STATS == 0x0016u32
+    assert JOB_DESC_BYTES == 64u64
+    assert std.mem.size_of<JobDesc>() == 64u64
+    assert jt_codec_zero_alloc_probe()
+
+    // Unused `provide { JobCtx = ... }` must compile and execute cleanly for pure `on_job`.
+    let pure_out: Vec<u8> = provide { JobCtx = SimJobCtx(false) } {
+        jt_sample_handler_pure(7u32, "hi")
+    }
+    assert pure_out.len() == 3u64 && pure_out[0u64] == 7u8 && pure_out[1u64] == 104u8 && pure_out[2u64] == 105u8
+
+    // Tracked JobCtx records progress and observes cancellation.
+    let prog: std.sync.Shared<std.sync.Mutex<SimJobProgress>> = std.sync.Shared.new_mutex<SimJobProgress>(
+        SimJobProgress { cancelled: false, done: 0u32, total: 0u32 },
+    )
+    let r1: Vec<u8> = provide { JobCtx = SimJobCtxTracked(prog) } {
+        jt_sample_handler_with_ctx(3u32, "A")
+    }
+    assert r1.len() == 2u64 && r1[0u64] == 3u8 && r1[1u64] == (65u8 ^ 0x5Au8)
+    let snap: SimJobProgress = std.sync.Shared.with_mutex<SimJobProgress, SimJobProgress>(prog, |mut p: SimJobProgress| -> SimJobProgress {
+        let cur: SimJobProgress = p
+        p.cancelled = true
+        cur
+    })
+    assert snap.done == 2u32 && snap.total == 2u32
+    let r2: Vec<u8> = provide { JobCtx = SimJobCtxTracked(prog) } {
+        jt_sample_handler_with_ctx(3u32, "A")
+    }
+    assert r2.is_empty()
+    std.sync.Shared.release_mutex<SimJobProgress>(move prog)
+}
+
+test "sdk_jobs_simhost_priority_cancel_budget_and_take" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    // Disabled has_jobs returns 0.
+    sim_set_jobs_enabled(s, false)
+    provide { SimHost(s) } {
+        assert Core.job_submit(1u32, 0u8, 0u32, "abc") == 0u64
+    }
+    sim_set_jobs_enabled(s, true)
+    sim_set_job_workers(s, 4u32)
+
+    let id_low: u64 = 0u64
+    let id_hi1: u64 = 0u64
+    let id_hi2: u64 = 0u64
+    provide { SimHost(s) } {
+        // Invalid flag bit rejected.
+        assert Core.job_submit(1u32, 0u8, 0x80u32, "x") == 0u64
+        id_low = Core.job_submit(10u32, 200u8, JOB_FLAG_CANCEL_ON_DIM, "low")
+        id_hi1 = Core.job_submit(20u32, 5u8, 0u32, "h1")
+        id_hi2 = Core.job_submit(30u32, 5u8, JOB_FLAG_CANCEL_ON_WORLD, "h2")
+        assert id_low > 0u64 && id_hi1 > id_low && id_hi2 > id_hi1
+        let st: JobStats = Core.job_stats()
+        assert st.workers == 4u32 && st.mod_queued == 3u32 && st.mod_bytes == 7u64
+    }
+
+    // Priority order: id_hi1 (5, older), id_hi2 (5, newer), id_low (200).
+    let .Some(j1) = sim_pop_queued_job(s) else { assert false; return }
+    assert j1.id == id_hi1
+    assert sim_complete_job(s, j1.id, JOB_STATUS_OK, "RESULT", 42u32)
+
+    // Cancel on dim cancels only id_low, keeping id_hi2 and completed id_hi1.
+    assert sim_cancel_jobs_by_flags(s, JOB_FLAG_CANCEL_ON_DIM) == 1u32
+    let ran_n: u32 = provide { JobCtx = SimJobCtx(false) } {
+        sim_run_all_jobs(s, |k: u32, inp: [u8]| -> Vec<u8> { jt_sample_handler_with_ctx(k, inp) })
+    }
+    assert ran_n == 1u32
+
+    provide { SimHost(s) } {
+        let done: [JobDone; 4] = [job_done_empty(); 4]
+        let n: u32 = Core.job_poll(mut done)
+        assert n == 3u32
+        assert done[0u64].id == id_hi1 && done[0u64].status == JOB_STATUS_OK && done[0u64].out_len == 6u32 && done[0u64].elapsed_us == 42u32
+        assert done[1u64].id == id_low && done[1u64].status == JOB_STATUS_CANCELLED && done[1u64].out_len == 0u32
+        assert done[2u64].id == id_hi2 && done[2u64].status == JOB_STATUS_OK && done[2u64].out_len == 3u32
+
+        // Too-small buffer returns -4 without freeing payload.
+        let tiny: [u8; 3] = [0u8; 3]
+        assert Core.job_take(id_hi1, mut tiny) == JOB_TAKE_ERR_TOO_SMALL
+        let buf: [u8; 16] = [0u8; 16]
+        assert Core.job_take(id_hi1, mut buf) == 6i64
+        assert std.bytes.eq(buf[0u64..6u64], "RESULT")
+        assert Core.job_take(id_hi1, mut buf) == JOB_TAKE_ERR_MISSING
+
+        // job_cancel(0) drops remaining unclaimed payload (id_hi2) and zeroes bytes.
+        assert Core.job_stats().mod_bytes == 3u64
+        assert Core.job_cancel(0u64)
+        assert !Core.job_cancel(0u64)
+        assert Core.job_stats().mod_bytes == 0u64
+        assert Core.job_take(id_hi2, mut buf) == JOB_TAKE_ERR_MISSING
+    }
+
+    // Budget enforcement & TooLarge on completion.
+    sim_set_job_budget_bytes(s, 8u64)
+    let id_b: u64 = 0u64
+    provide { SimHost(s) } {
+        assert Core.job_submit(1u32, 0u8, 0u32, "123456789") == 0u64
+        id_b = Core.job_submit(1u32, 0u8, 0u32, "1234")
+        assert id_b > 0u64
+    }
+    assert sim_complete_job(s, id_b, JOB_STATUS_OK, "123456", 1u32)
+    provide { SimHost(s) } {
+        let d: [JobDone; 1] = [job_done_empty(); 1]
+        assert Core.job_poll(mut d) == 1u32
+        assert d[0u64].status == JOB_STATUS_TOO_LARGE && d[0u64].out_len == 0u32
+        assert Core.job_stats().mod_bytes == 0u64
+    }
+
+    // 1024 queued cap.
+    sim_set_job_budget_bytes(s, JOB_MOD_BUDGET_BYTES)
+    provide { SimHost(s) } {
+        let i: u32 = 0u32
+        while i < JOB_MAX_QUEUED_PER_MOD {
+            assert Core.job_submit(1u32, 128u8, 0u32, "") != 0u64
+            i += 1u32
+        }
+        assert Core.job_submit(1u32, 0u8, 0u32, "") == 0u64
+        assert Core.job_cancel(0u64)
+    }
+}
+
+priv layer JtMockInvoker: VtableInvoker {
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_CORE {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        if op == OP_CORE_JOB_SUBMIT {
+            let .Some((kind, prio, flags, in_len)) = decode_job_submit_hdr(in_bytes) else {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            if 16u64 + in_len.to_u64() != in_bytes.len() {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            let id: u64 = kind.to_u64() * 1000u64 + prio.to_u64() * 10u64 + flags.to_u64() + in_len.to_u64()
+            let _ = encode_u64_resp(mut out_buf, id)
+            return 8i32
+        }
+        if op == OP_CORE_JOB_CANCEL {
+            let id: u64 = wire.get_u64_le(in_bytes, 0u64)
+            let _ = encode_bool_resp(mut out_buf, id == 77u64)
+            return 1i32
+        }
+        if op == OP_CORE_JOB_POLL {
+            let want: u32 = wire.get_u32_le(in_bytes, 0u64)
+            let cnt: u32 = if want > 0u32 { 1u32 } else { 0u32 }
+            wire.put_u32_le(mut out_buf, 0u64, cnt)
+            if cnt == 1u32 {
+                let _ = encode_job_done(mut out_buf[4u64..28u64], JobDone {
+                    id: 77u64, kind: 9u32, status: JOB_STATUS_OK, flags: 1u8, reserved: 0u16, out_len: 5000u32, elapsed_us: 12u32
+                })
+                return 28i32
+            }
+            return 4i32
+        }
+        if op == OP_CORE_JOB_TAKE {
+            let .Some((id, max_b)) = decode_job_take_req(in_bytes) else {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            if id == 1u64 {
+                // Small 4-byte payload.
+                if max_b < 4u32 {
+                    let _ = encode_job_take_resp_hdr(mut out_buf, JOB_TAKE_ERR_TOO_SMALL, 4u32)
+                    return 12i32
+                }
+                let _ = encode_job_take_resp_hdr(mut out_buf, 4i64, 4u32)
+                out_buf[12u64] = 0xAAu8
+                out_buf[13u64] = 0xBBu8
+                out_buf[14u64] = 0xCCu8
+                out_buf[15u64] = 0xDDu8
+                return 16i32
+            }
+            if id == 2u64 {
+                // Large 5000-byte payload (> 4096 stack fast path).
+                if max_b < 5000u32 {
+                    let _ = encode_job_take_resp_hdr(mut out_buf, JOB_TAKE_ERR_TOO_SMALL, 5000u32)
+                    return 12i32
+                }
+                let _ = encode_job_take_resp_hdr(mut out_buf, 5000i64, 5000u32)
+                let i: u64 = 0u64
+                while i < 5000u64 {
+                    out_buf[12u64 + i] = (i & 0xFFu64).to_u8()
+                    i += 1u64
+                }
+                return 5012i32
+            }
+            let _ = encode_job_take_resp_hdr(mut out_buf, JOB_TAKE_ERR_MISSING, 0u32)
+            return 12i32
+        }
+        if op == OP_CORE_JOB_STATS {
+            let _ = encode_job_stats(mut out_buf, JobStats {
+                workers: 6u32, mod_queued: 2u32, mod_running: 1u32, mod_done: 3u32, mod_bytes: 99u64, mod_budget_bytes: JOB_MOD_BUDGET_BYTES
+            })
+            return 32i32
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jt_bmod_small_zero_alloc(ctx: VtableCallCtx) -> bool needs { VtableInvoker } {
+    provide { Core = BmodCoreLayer(ctx) } {
+        let id: u64 = Core.job_submit(2u32, 3u8, 1u32, "ok")
+        if id != 2033u64 { return false }
+        if !Core.job_cancel(77u64) || Core.job_cancel(78u64) { return false }
+        let d: [JobDone; 4] = [job_done_empty(); 4]
+        if Core.job_poll(mut d) != 1u32 || d[0u64].id != 77u64 { return false }
+        let small: [u8; 4] = [0u8; 4]
+        if Core.job_take(1u64, mut small) != 4i64 || small[0u64] != 0xAAu8 || small[3u64] != 0xDDu8 { return false }
+        let tiny: [u8; 2] = [0u8; 2]
+        if Core.job_take(1u64, mut tiny) != JOB_TAKE_ERR_TOO_SMALL { return false }
+        if Core.job_take(999u64, mut small) != JOB_TAKE_ERR_MISSING { return false }
+        let st: JobStats = Core.job_stats()
+        st.workers == 6u32 && st.mod_bytes == 99u64
+    }
+}
+
+test "sdk_jobs_bmod_core_layer_small_and_large_paths" {
+    let ctx: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64
+        host_ctx: 0u64
+        mod_slot: 0u32
+        granted_caps: abi_vtable.SVC_BIT_CORE
+    }
+    provide { VtableInvoker = JtMockInvoker } {
+        assert jt_bmod_small_zero_alloc(ctx)
+        provide { Core = BmodCoreLayer(ctx) } {
+            let big_in: Vec<u8> = Vec.filled<u8>(300u64, 0x11u8)
+            assert Core.job_submit(1u32, 0u8, 0u32, big_in.view_of()) == 1300u64
+            let big_out: Vec<u8> = Vec.filled<u8>(6000u64, 0u8)
+            assert Core.job_take(2u64, mut big_out.view_of_mut()) == 5000i64
+            assert big_out[0u64] == 0u8 && big_out[255u64] == 255u8 && big_out[4999u64] == (4999u64 & 0xFFu64).to_u8()
+            let mid_out: Vec<u8> = Vec.filled<u8>(4500u64, 0u8)
+            assert Core.job_take(2u64, mut mid_out.view_of_mut()) == JOB_TAKE_ERR_TOO_SMALL
+            let many: Vec<JobDone> = Vec.filled<JobDone>(20u64, job_done_empty())
+            assert Core.job_poll(mut many.view_of_mut()) == 1u32
+        }
+    }
+}

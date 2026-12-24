@@ -1,0 +1,816 @@
+namespace marrow
+
+// Background job types, `JobCtx` in-module service, wire codecs, and `SimHost`
+// deterministic job queue helpers for `Core.job_*` (`SVC_CORE` ops 18..22).
+
+/// Background job completed normally.
+pub const JOB_STATUS_OK: u8 = 0u8
+/// Background job was cancelled before or during execution.
+pub const JOB_STATUS_CANCELLED: u8 = 1u8
+/// Background job trapped inside `on_job`; recorded against the mod's trap counter.
+pub const JOB_STATUS_TRAPPED: u8 = 2u8
+/// Background job output exceeded `JOB_MAX_IO_BYTES` or the active memory budget.
+pub const JOB_STATUS_TOO_LARGE: u8 = 3u8
+/// Background job failed (invalid return code, invalid output descriptor, or OOM).
+pub const JOB_STATUS_FAILED: u8 = 4u8
+
+/// Cancel this job automatically when the active client dimension changes.
+pub const JOB_FLAG_CANCEL_ON_DIM: u32 = 1u32
+/// Cancel this job automatically when the world changes or unloads.
+pub const JOB_FLAG_CANCEL_ON_WORLD: u32 = 2u32
+/// Bitmask of all valid `JOB_FLAG_*` bits accepted by `Core.job_submit`.
+pub const JOB_FLAG_VALID_MASK: u32 = 3u32
+
+/// Maximum queued (unstarted) background jobs allowed per mod slot.
+pub const JOB_MAX_QUEUED_PER_MOD: u32 = 1024u32
+/// Maximum completed plus unclaimed background job records retained per mod slot.
+pub const JOB_MAX_RETAINED_PER_MOD: u32 = 4096u32
+/// Maximum input or output payload size in bytes for a single background job (16 MiB).
+pub const JOB_MAX_IO_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+/// Per-mod in-flight input plus unclaimed output payload byte budget (128 MiB).
+pub const JOB_MOD_BUDGET_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+/// Global in-flight input plus unclaimed output payload byte budget across all mods (512 MiB).
+pub const JOB_GLOBAL_BUDGET_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+/// `Core.job_take` return code when no unclaimed payload exists for `id`.
+pub const JOB_TAKE_ERR_MISSING: i64 = -1i64
+/// `Core.job_take` return code when `out` is smaller than the payload (payload is kept).
+pub const JOB_TAKE_ERR_TOO_SMALL: i64 = -4i64
+
+/// Exact byte size of `JobDesc` passed to `bmod_entry(BMOD_OP_JOB, desc_ptr, slot_off)`.
+pub const JOB_DESC_BYTES: u64 = 64u64
+/// Fixed wire header byte size for `OP_CORE_JOB_SUBMIT` (`kind, priority, pad3, flags, in_len`).
+pub const JOB_SUBMIT_HDR_WIRE_BYTES: u64 = 16u64
+/// Exact wire byte size of one `JobDone` record.
+pub const JOB_DONE_WIRE_BYTES: u64 = 24u64
+/// Exact wire byte size of one `JobStats` snapshot.
+pub const JOB_STATS_WIRE_BYTES: u64 = 32u64
+/// Exact wire request byte size for `OP_CORE_JOB_TAKE` (`id: u64, max_bytes: u32`).
+pub const JOB_TAKE_REQ_WIRE_BYTES: u64 = 12u64
+/// Fixed wire response header byte size for `OP_CORE_JOB_TAKE` (`status_or_len: i64, len: u32`).
+pub const JOB_TAKE_RESP_HDR_WIRE_BYTES: u64 = 12u64
+/// Maximum `JobDone` records fetched per single `OP_CORE_JOB_POLL` vtable call.
+pub const JOB_POLL_MAX_BATCH: u64 = 1024u64
+
+/// Exact 64-byte C-ABI descriptor passed to `bmod_entry(BMOD_OP_JOB, desc_ptr, slot_off)`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct JobDesc {
+    /// Mod-defined job kind passed to `Core.job_submit`.
+    pub kind: u32
+    /// `JOB_FLAG_*` bitmask passed to `Core.job_submit`.
+    pub flags: u32
+    /// Raw address of the host-owned input payload buffer (`0` when `in_len == 0`).
+    pub in_ptr: u64
+    /// Input payload byte length (`0..=JOB_MAX_IO_BYTES`).
+    pub in_len: u64
+    /// Raw address of the atomic `u32` cooperative cancellation flag (`0` = running, `!= 0` = cancelled).
+    pub cancel_ptr: u64
+    /// Raw address of the atomic `u64` packed progress word (`done | (total << 32)`).
+    pub progress_ptr: u64
+    /// Raw C function pointer `uint64_t (*)(uint64_t len)` allocating the host-owned output buffer.
+    pub alloc_out_fn: u64
+    /// Output buffer address returned by `alloc_out_fn` (written by the child `.bmod`).
+    pub out_ptr: u64
+    /// Output payload byte length written to `out_ptr` (written by the child `.bmod`).
+    pub out_len: u32
+    /// Maximum allowed output payload byte length (set by the host to `JOB_MAX_IO_BYTES`).
+    pub out_cap: u32
+}
+
+/// Completion metadata popped by `Core.job_poll`.
+@derive(Copy, Eq)
+pub struct JobDone {
+    /// Non-zero job identifier returned by `Core.job_submit`.
+    pub id: u64
+    /// Mod-defined job kind passed to `Core.job_submit`.
+    pub kind: u32
+    /// Completion status (`JOB_STATUS_OK`, `CANCELLED`, `TRAPPED`, `TOO_LARGE`, or `FAILED`).
+    pub status: u8
+    /// Low 8 bits of the `JOB_FLAG_*` mask passed to `Core.job_submit`.
+    pub flags: u8
+    /// Reserved padding (always `0`).
+    pub reserved: u16
+    /// Output payload length in bytes (`0` when empty or non-`OK`).
+    pub out_len: u32
+    /// Worker execution duration in microseconds (saturated to `u32.MAX`).
+    pub elapsed_us: u32
+}
+
+/// Snapshot of background job pool usage for the calling mod.
+@derive(Copy, Eq)
+pub struct JobStats {
+    /// Number of background worker threads configured or live in the shared pool.
+    pub workers: u32
+    /// Number of queued (not yet started) jobs owned by the calling mod.
+    pub mod_queued: u32
+    /// Number of currently running jobs owned by the calling mod.
+    pub mod_running: u32
+    /// Number of completed, unpolled jobs owned by the calling mod.
+    pub mod_done: u32
+    /// In-flight input plus unclaimed output payload bytes charged to the calling mod.
+    pub mod_bytes: u64
+    /// Per-mod in-flight plus unclaimed payload byte budget (`JOB_MOD_BUDGET_BYTES`).
+    pub mod_budget_bytes: u64
+}
+
+/// Returns a zero-initialized `JobDone` record.
+@budget(max_heap_allocs: 0)
+pub fn job_done_empty() -> JobDone {
+    JobDone {
+        id: 0u64
+        kind: 0u32
+        status: JOB_STATUS_OK
+        flags: 0u8
+        reserved: 0u16
+        out_len: 0u32
+        elapsed_us: 0u32
+    }
+}
+
+/// Returns a zero-initialized `JobStats` snapshot (with `mod_budget_bytes = JOB_MOD_BUDGET_BYTES`).
+@budget(max_heap_allocs: 0)
+pub fn job_stats_empty() -> JobStats {
+    JobStats {
+        workers: 0u32
+        mod_queued: 0u32
+        mod_running: 0u32
+        mod_done: 0u32
+        mod_bytes: 0u64
+        mod_budget_bytes: JOB_MOD_BUDGET_BYTES
+    }
+}
+
+/// In-module cooperative cancellation and progress service provided strictly to
+/// `pub fn on_job(kind: u32, input: [u8]) -> Vec<u8>` on background worker threads.
+///
+/// This is not a host vtable service slot. Calling any of the 16 SDK vtable services
+/// from a background job worker thread is denied.
+pub shareable service JobCtx {
+    /// Returns `true` once cancellation has been requested for the running job.
+    fn cancelled() -> bool
+    /// Publishes progress `(done, total)` for the running job.
+    fn set_progress(done: u32, total: u32)
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian wire codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes the 16-byte `OP_CORE_JOB_SUBMIT` request header into `out`.
+@budget(max_heap_allocs: 0)
+pub fn encode_job_submit_hdr(mut out: [u8], kind: u32, priority: u8, flags: u32, in_len: u32) -> bool {
+    if out.len() < JOB_SUBMIT_HDR_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, kind)
+    out[4u64] = priority
+    out[5u64] = 0u8
+    out[6u64] = 0u8
+    out[7u64] = 0u8
+    wire.put_u32_le(mut out, 8u64, flags)
+    wire.put_u32_le(mut out, 12u64, in_len)
+    true
+}
+
+/// Decodes the 16-byte `OP_CORE_JOB_SUBMIT` request header into `(kind, priority, flags, in_len)`.
+/// Rejects non-zero reserved padding bytes (`5..8`).
+@budget(max_heap_allocs: 0)
+pub fn decode_job_submit_hdr(src: [u8]) -> Option<(u32, u8, u32, u32)> {
+    if src.len() < JOB_SUBMIT_HDR_WIRE_BYTES {
+        return .None
+    }
+    if src[5u64] != 0u8 || src[6u64] != 0u8 || src[7u64] != 0u8 {
+        return .None
+    }
+    let kind: u32 = wire.get_u32_le(src, 0u64)
+    let prio: u8 = src[4u64]
+    let flags: u32 = wire.get_u32_le(src, 8u64)
+    let in_len: u32 = wire.get_u32_le(src, 12u64)
+    .Some((kind, prio, flags, in_len))
+}
+
+/// Encodes one 24-byte `JobDone` record into `out`.
+@budget(max_heap_allocs: 0)
+pub fn encode_job_done(mut out: [u8], d: JobDone) -> bool {
+    if out.len() < JOB_DONE_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, d.id)
+    wire.put_u32_le(mut out, 8u64, d.kind)
+    out[12u64] = d.status
+    out[13u64] = d.flags
+    wire.put_u16_le(mut out, 14u64, d.reserved)
+    wire.put_u32_le(mut out, 16u64, d.out_len)
+    wire.put_u32_le(mut out, 20u64, d.elapsed_us)
+    true
+}
+
+/// Decodes one 24-byte `JobDone` record from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_job_done(src: [u8]) -> Option<JobDone> {
+    if src.len() < JOB_DONE_WIRE_BYTES {
+        return .None
+    }
+    .Some(JobDone {
+        id: wire.get_u64_le(src, 0u64)
+        kind: wire.get_u32_le(src, 8u64)
+        status: src[12u64]
+        flags: src[13u64]
+        reserved: wire.get_u16_le(src, 14u64)
+        out_len: wire.get_u32_le(src, 16u64)
+        elapsed_us: wire.get_u32_le(src, 20u64)
+    })
+}
+
+/// Encodes one 32-byte `JobStats` snapshot into `out`.
+@budget(max_heap_allocs: 0)
+pub fn encode_job_stats(mut out: [u8], st: JobStats) -> bool {
+    if out.len() < JOB_STATS_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, st.workers)
+    wire.put_u32_le(mut out, 4u64, st.mod_queued)
+    wire.put_u32_le(mut out, 8u64, st.mod_running)
+    wire.put_u32_le(mut out, 12u64, st.mod_done)
+    wire.put_u64_le(mut out, 16u64, st.mod_bytes)
+    wire.put_u64_le(mut out, 24u64, st.mod_budget_bytes)
+    true
+}
+
+/// Decodes one 32-byte `JobStats` snapshot from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_job_stats(src: [u8]) -> Option<JobStats> {
+    if src.len() < JOB_STATS_WIRE_BYTES {
+        return .None
+    }
+    .Some(JobStats {
+        workers: wire.get_u32_le(src, 0u64)
+        mod_queued: wire.get_u32_le(src, 4u64)
+        mod_running: wire.get_u32_le(src, 8u64)
+        mod_done: wire.get_u32_le(src, 12u64)
+        mod_bytes: wire.get_u64_le(src, 16u64)
+        mod_budget_bytes: wire.get_u64_le(src, 24u64)
+    })
+}
+
+/// Encodes the 12-byte `OP_CORE_JOB_TAKE` request (`id`, `max_bytes`) into `out`.
+@budget(max_heap_allocs: 0)
+pub fn encode_job_take_req(mut out: [u8], id: u64, max_bytes: u32) -> bool {
+    if out.len() < JOB_TAKE_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, id)
+    wire.put_u32_le(mut out, 8u64, max_bytes)
+    true
+}
+
+/// Decodes the 12-byte `OP_CORE_JOB_TAKE` request into `(id, max_bytes)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_job_take_req(src: [u8]) -> Option<(u64, u32)> {
+    if src.len() != JOB_TAKE_REQ_WIRE_BYTES {
+        return .None
+    }
+    .Some((wire.get_u64_le(src, 0u64), wire.get_u32_le(src, 8u64)))
+}
+
+/// Encodes the 12-byte `OP_CORE_JOB_TAKE` response header (`status_or_len`, `len_or_hint`).
+@budget(max_heap_allocs: 0)
+pub fn encode_job_take_resp_hdr(mut out: [u8], status_or_len: i64, len_or_hint: u32) -> bool {
+    if out.len() < JOB_TAKE_RESP_HDR_WIRE_BYTES {
+        return false
+    }
+    wire.put_i64_le(mut out, 0u64, status_or_len)
+    wire.put_u32_le(mut out, 8u64, len_or_hint)
+    true
+}
+
+/// Decodes the 12-byte `OP_CORE_JOB_TAKE` response header into `(status_or_len, len_or_hint)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_job_take_resp_hdr(src: [u8]) -> Option<(i64, u32)> {
+    if src.len() < JOB_TAKE_RESP_HDR_WIRE_BYTES {
+        return .None
+    }
+    .Some((wire.get_i64_le(src, 0u64), wire.get_u32_le(src, 8u64)))
+}
+
+// ---------------------------------------------------------------------------
+// SimHost deterministic background job support
+// ---------------------------------------------------------------------------
+
+/// Mutable progress and cancellation state for `SimJobCtxTracked` in unit tests.
+@derive(Copy, Eq)
+pub struct SimJobProgress {
+    /// Whether `JobCtx.cancelled()` returns `true`.
+    pub cancelled: bool
+    /// Most recent `done` argument passed to `JobCtx.set_progress`.
+    pub done: u32
+    /// Most recent `total` argument passed to `JobCtx.set_progress`.
+    pub total: u32
+}
+
+/// Simple stateless `JobCtx` layer for unit-testing `on_job` functions directly.
+pub layer SimJobCtx(is_cancelled: bool): JobCtx {
+    fn cancelled() -> bool {
+        is_cancelled
+    }
+    fn set_progress(_done: u32, _total: u32) {}
+}
+
+/// Tracked `JobCtx` layer recording `set_progress` and reading `cancelled` from shared state.
+pub layer SimJobCtxTracked(state: std.sync.Shared<std.sync.Mutex<SimJobProgress>>): JobCtx {
+    fn cancelled() -> bool {
+        std.sync.Shared.with_mutex<SimJobProgress, bool>(state, |mut p: SimJobProgress| -> bool {
+            p.cancelled
+        })
+    }
+    fn set_progress(done: u32, total: u32) {
+        std.sync.Shared.with_mutex<SimJobProgress, ()>(state, |mut p: SimJobProgress| {
+            p.done = done
+            p.total = total
+        })
+    }
+}
+
+/// Queued or running background job stored inside `SimState.jobs`.
+pub struct SimQueuedJob {
+    /// Assigned non-zero job identifier.
+    pub id: u64
+    /// Mod-defined job kind.
+    pub kind: u32
+    /// Priority (`0` highest .. `255` lowest).
+    pub priority: u8
+    /// `JOB_FLAG_*` bitmask.
+    pub flags: u32
+    /// `true` once cancellation has been requested while running.
+    pub cancelled: bool
+    /// Copied input payload bytes.
+    pub input: Vec<u8>
+}
+
+/// Completed background job stored inside `SimState.jobs`.
+pub struct SimDoneJob {
+    /// Completion metadata.
+    pub meta: JobDone
+    /// Retained output payload bytes (empty when `meta.out_len == 0`).
+    pub output: Vec<u8>
+}
+
+/// Deterministic in-memory background job state embedded in `SimState`.
+pub struct SimJobState {
+    /// Simulates manifest `has_jobs: true` (defaults to `true` in `SimHost`).
+    pub enabled: bool
+    /// Simulated worker count reported by `Core.job_stats`.
+    pub workers: u32
+    /// Next job identifier assigned by `Core.job_submit`.
+    pub next_id: u64
+    /// Active in-flight input plus unclaimed output payload bytes.
+    pub bytes: u64
+    /// Simulated per-mod byte budget (defaults to `JOB_MOD_BUDGET_BYTES`).
+    pub budget_bytes: u64
+    /// Queued (unstarted) jobs.
+    pub queued: Vec<SimQueuedJob>
+    /// Jobs popped via `sim_pop_queued_job` and awaiting `sim_complete_job`.
+    pub running: Vec<SimQueuedJob>
+    /// Completed, unpolled jobs in completion order.
+    pub done: Vec<SimDoneJob>
+    /// Polled jobs with non-empty output payloads awaiting `Core.job_take`.
+    pub unclaimed: Vec<SimDoneJob>
+}
+
+/// Creates a fresh default `SimJobState` with `enabled: true` and `workers: 2`.
+pub fn sim_job_state_new() -> SimJobState {
+    SimJobState {
+        enabled: true
+        workers: 2u32
+        next_id: 1u64
+        bytes: 0u64
+        budget_bytes: JOB_MOD_BUDGET_BYTES
+        queued: []
+        running: []
+        done: []
+        unclaimed: []
+    }
+}
+
+priv fn sim_job_sub_bytes(mut js: SimJobState, n: u64) {
+    js.bytes = if js.bytes >= n { js.bytes - n } else { 0u64 }
+}
+
+priv fn sim_job_copy_slice(src: [u8]) -> Vec<u8> {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return []
+    }
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = src[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn sim_job_remove_queued(mut v: Vec<SimQueuedJob>, idx: u64) -> Option<SimQueuedJob> {
+    try { .Some(v.swap_remove(idx)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn sim_job_remove_done_ordered(mut v: Vec<SimDoneJob>, idx: u64) -> Option<SimDoneJob> {
+    let n: u64 = v.len()
+    if idx >= n {
+        return .None
+    }
+    let i: u64 = idx
+    while i + 1u64 < n {
+        v.swap(i, i + 1u64)
+        i += 1u64
+    }
+    try { .Some(v.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn sim_job_submit_in(mut js: SimJobState, kind: u32, priority: u8, flags: u32, input: [u8]) -> u64 {
+    if !js.enabled {
+        return 0u64
+    }
+    if (flags & (~JOB_FLAG_VALID_MASK)) != 0u32 {
+        return 0u64
+    }
+    let in_len: u64 = input.len()
+    if in_len > JOB_MAX_IO_BYTES {
+        return 0u64
+    }
+    if js.queued.len() >= JOB_MAX_QUEUED_PER_MOD.to_u64() {
+        return 0u64
+    }
+    if js.done.len() + js.unclaimed.len() >= JOB_MAX_RETAINED_PER_MOD.to_u64() {
+        return 0u64
+    }
+    if in_len > js.budget_bytes || js.bytes > js.budget_bytes - in_len {
+        return 0u64
+    }
+    let id: u64 = if js.next_id == 0u64 { 1u64 } else { js.next_id }
+    js.next_id = id + 1u64
+    js.bytes += in_len
+    js.queued.push(SimQueuedJob {
+        id: id
+        kind: kind
+        priority: priority
+        flags: flags
+        cancelled: false
+        input: sim_job_copy_slice(input)
+    })
+    id
+}
+
+priv fn sim_job_cancel_in(mut js: SimJobState, id: u64) -> bool {
+    if id == 0u64 {
+        let any: bool = !js.queued.is_empty()
+            || !js.running.is_empty()
+            || !js.done.is_empty()
+            || !js.unclaimed.is_empty()
+        js.queued.clear()
+        js.running.clear()
+        js.done.clear()
+        js.unclaimed.clear()
+        js.bytes = 0u64
+        return any
+    }
+    let qi: u64 = 0u64
+    while qi < js.queued.len() {
+        if js.queued[qi].id == id {
+            if sim_job_remove_queued(mut js.queued, qi) is .Some(j) {
+                sim_job_sub_bytes(mut js, j.input.len())
+                js.done.push(SimDoneJob {
+                    meta: JobDone {
+                        id: j.id
+                        kind: j.kind
+                        status: JOB_STATUS_CANCELLED
+                        flags: (j.flags & 0xFFu32).to_u8()
+                        reserved: 0u16
+                        out_len: 0u32
+                        elapsed_us: 0u32
+                    }
+                    output: []
+                })
+                return true
+            }
+        }
+        qi += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < js.running.len() {
+        if js.running[ri].id == id {
+            js.running[ri].cancelled = true
+            return true
+        }
+        ri += 1u64
+    }
+    let di: u64 = 0u64
+    while di < js.done.len() {
+        if js.done[di].meta.id == id {
+            if sim_job_remove_done_ordered(mut js.done, di) is .Some(d) {
+                sim_job_sub_bytes(mut js, d.output.len())
+                return true
+            }
+        }
+        di += 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < js.unclaimed.len() {
+        if js.unclaimed[ui].meta.id == id {
+            let rem: Option<SimDoneJob> = try { .Some(js.unclaimed.swap_remove(ui)?) } catch { std.NotFound { .. } => .None }
+            if rem is .Some(d) {
+                sim_job_sub_bytes(mut js, d.output.len())
+                return true
+            }
+        }
+        ui += 1u64
+    }
+    false
+}
+
+priv fn sim_job_poll_vec(mut js: SimJobState, cap: u64) -> Vec<JobDone> {
+    let popped: Vec<JobDone> = []
+    while popped.len() < cap && !js.done.is_empty() {
+        let .Some(d) = sim_job_remove_done_ordered(mut js.done, 0u64) else {
+            break
+        }
+        popped.push(d.meta)
+        if d.meta.status == JOB_STATUS_OK && d.output.len() > 0u64 {
+            js.unclaimed.push(move d)
+        } else {
+            sim_job_sub_bytes(mut js, d.output.len())
+        }
+    }
+    popped
+}
+
+priv fn sim_job_take_vec(mut js: SimJobState, id: u64, out_cap: u64) -> (i64, Vec<u8>) {
+    if id == 0u64 {
+        return (JOB_TAKE_ERR_MISSING, [])
+    }
+    let ui: u64 = 0u64
+    while ui < js.unclaimed.len() {
+        if js.unclaimed[ui].meta.id == id {
+            let plen: u64 = js.unclaimed[ui].output.len()
+            if out_cap < plen {
+                return (JOB_TAKE_ERR_TOO_SMALL, [])
+            }
+            let rem: Option<SimDoneJob> = try { .Some(js.unclaimed.swap_remove(ui)?) } catch { std.NotFound { .. } => .None }
+            if rem is .Some(d) {
+                sim_job_sub_bytes(mut js, plen)
+                return (plen.to_i64(), move d.output)
+            }
+            return (JOB_TAKE_ERR_MISSING, [])
+        }
+        ui += 1u64
+    }
+    let di: u64 = 0u64
+    while di < js.done.len() {
+        if js.done[di].meta.id == id && js.done[di].meta.status == JOB_STATUS_OK && js.done[di].output.len() > 0u64 {
+            let plen: u64 = js.done[di].output.len()
+            if out_cap < plen {
+                return (JOB_TAKE_ERR_TOO_SMALL, [])
+            }
+            let buf: Vec<u8> = std.mem.take<Vec<u8>>(mut js.done[di].output)
+            js.done[di].meta.out_len = 0u32
+            sim_job_sub_bytes(mut js, plen)
+            return (plen.to_i64(), move buf)
+        }
+        di += 1u64
+    }
+    (JOB_TAKE_ERR_MISSING, [])
+}
+
+priv fn sim_job_stats_in(js: SimJobState) -> JobStats {
+    JobStats {
+        workers: js.workers
+        mod_queued: js.queued.len().to_u32()
+        mod_running: js.running.len().to_u32()
+        mod_done: js.done.len().to_u32()
+        mod_bytes: js.bytes
+        mod_budget_bytes: js.budget_bytes
+    }
+}
+
+/// Enables or disables `has_jobs` support on `SimHost` (defaults to `true`).
+pub fn sim_set_jobs_enabled(s: std.sync.Shared<std.sync.Mutex<SimState>>, enabled: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.jobs.enabled = enabled
+    })
+}
+
+/// Sets the simulated worker thread count reported by `Core.job_stats` on `SimHost`.
+pub fn sim_set_job_workers(s: std.sync.Shared<std.sync.Mutex<SimState>>, workers: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.jobs.workers = workers
+    })
+}
+
+/// Sets the simulated per-mod background job byte budget on `SimHost`.
+pub fn sim_set_job_budget_bytes(s: std.sync.Shared<std.sync.Mutex<SimState>>, budget_bytes: u64) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.jobs.budget_bytes = budget_bytes
+    })
+}
+
+/// Pops the highest-priority (lowest `priority`, then lowest `id`) queued job into `running`
+/// and returns a copy of it for deterministic execution in a test, or `.None` when empty.
+pub fn sim_pop_queued_job(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Option<SimQueuedJob> {
+    std.sync.Shared.with_mutex<SimState, Option<SimQueuedJob>>(s, |mut st: SimState| -> Option<SimQueuedJob> {
+        if st.jobs.queued.is_empty() {
+            return .None
+        }
+        let best: u64 = 0u64
+        let i: u64 = 1u64
+        while i < st.jobs.queued.len() {
+            let bp: u8 = st.jobs.queued[best].priority
+            let cp: u8 = st.jobs.queued[i].priority
+            if cp < bp || (cp == bp && st.jobs.queued[i].id < st.jobs.queued[best].id) {
+                best = i
+            }
+            i += 1u64
+        }
+        let .Some(job) = sim_job_remove_queued(mut st.jobs.queued, best) else {
+            return .None
+        }
+        let copy: SimQueuedJob = job.clone()
+        st.jobs.running.push(move job)
+        .Some(move copy)
+    })
+}
+
+/// Completes a queued or running simulated job with `status`, `output`, and `elapsed_us`.
+/// Enforces `JOB_MAX_IO_BYTES`, `budget_bytes`, and pending cancellation. Returns `false` if missing.
+pub fn sim_complete_job(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    id: u64,
+    status: u8,
+    output: [u8],
+    elapsed_us: u32,
+) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let found: Option<SimQueuedJob> = .None
+        let ri: u64 = 0u64
+        while ri < st.jobs.running.len() {
+            if st.jobs.running[ri].id == id {
+                found = sim_job_remove_queued(mut st.jobs.running, ri)
+                break
+            }
+            ri += 1u64
+        }
+        if found.is_none() {
+            let qi: u64 = 0u64
+            while qi < st.jobs.queued.len() {
+                if st.jobs.queued[qi].id == id {
+                    found = sim_job_remove_queued(mut st.jobs.queued, qi)
+                    break
+                }
+                qi += 1u64
+            }
+        }
+        let .Some(job) = move found else {
+            return false
+        }
+        let final_status: u8 = status
+        let out_vec: Vec<u8> = []
+        let olen: u64 = output.len()
+        if final_status == JOB_STATUS_TRAPPED {
+            sim_job_sub_bytes(mut st.jobs, job.input.len())
+        } else if job.cancelled || final_status == JOB_STATUS_CANCELLED {
+            sim_job_sub_bytes(mut st.jobs, job.input.len())
+            final_status = JOB_STATUS_CANCELLED
+        } else if final_status == JOB_STATUS_OK {
+            if olen > JOB_MAX_IO_BYTES
+                || olen > st.jobs.budget_bytes
+                || st.jobs.bytes > st.jobs.budget_bytes - olen
+            {
+                sim_job_sub_bytes(mut st.jobs, job.input.len())
+                final_status = JOB_STATUS_TOO_LARGE
+            } else {
+                st.jobs.bytes += olen
+                sim_job_sub_bytes(mut st.jobs, job.input.len())
+                out_vec = sim_job_copy_slice(output)
+            }
+        } else {
+            sim_job_sub_bytes(mut st.jobs, job.input.len())
+        }
+        let out_len_u32: u32 = out_vec.len().to_u32()
+        st.jobs.done.push(SimDoneJob {
+            meta: JobDone {
+                id: job.id
+                kind: job.kind
+                status: final_status
+                flags: (job.flags & 0xFFu32).to_u8()
+                reserved: 0u16
+                out_len: out_len_u32
+                elapsed_us: elapsed_us
+            }
+            output: move out_vec
+        })
+        true
+    })
+}
+
+/// Cancels all simulated jobs matching any bit in `flag_mask` (for example `JOB_FLAG_CANCEL_ON_DIM`
+/// or `JOB_FLAG_CANCEL_ON_WORLD`). Returns the number of affected jobs.
+pub fn sim_cancel_jobs_by_flags(s: std.sync.Shared<std.sync.Mutex<SimState>>, flag_mask: u32) -> u32 {
+    let mask: u32 = flag_mask & JOB_FLAG_VALID_MASK
+    if mask == 0u32 {
+        return 0u32
+    }
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        let count: u32 = 0u32
+        let qi: u64 = 0u64
+        while qi < st.jobs.queued.len() {
+            if (st.jobs.queued[qi].flags & mask) != 0u32 {
+                if sim_job_remove_queued(mut st.jobs.queued, qi) is .Some(j) {
+                    sim_job_sub_bytes(mut st.jobs, j.input.len())
+                    st.jobs.done.push(SimDoneJob {
+                        meta: JobDone {
+                            id: j.id
+                            kind: j.kind
+                            status: JOB_STATUS_CANCELLED
+                            flags: (j.flags & 0xFFu32).to_u8()
+                            reserved: 0u16
+                            out_len: 0u32
+                            elapsed_us: 0u32
+                        }
+                        output: []
+                    })
+                    count += 1u32
+                }
+            } else {
+                qi += 1u64
+            }
+        }
+        let ri: u64 = 0u64
+        while ri < st.jobs.running.len() {
+            if (st.jobs.running[ri].flags & mask) != 0u32 {
+                st.jobs.running[ri].cancelled = true
+                count += 1u32
+            }
+            ri += 1u64
+        }
+        let di: u64 = 0u64
+        while di < st.jobs.done.len() {
+            if (st.jobs.done[di].meta.flags.to_u32() & mask) != 0u32
+                && st.jobs.done[di].meta.status == JOB_STATUS_OK
+            {
+                let dropped: Vec<u8> = std.mem.take<Vec<u8>>(mut st.jobs.done[di].output)
+                sim_job_sub_bytes(mut st.jobs, dropped.len())
+                st.jobs.done[di].meta.out_len = 0u32
+                st.jobs.done[di].meta.status = JOB_STATUS_CANCELLED
+                count += 1u32
+            }
+            di += 1u64
+        }
+        let ui: u64 = 0u64
+        while ui < st.jobs.unclaimed.len() {
+            if (st.jobs.unclaimed[ui].meta.flags.to_u32() & mask) != 0u32 {
+                let rem: Option<SimDoneJob> = try { .Some(st.jobs.unclaimed.swap_remove(ui)?) } catch { std.NotFound { .. } => .None }
+                if rem is .Some(d) {
+                    sim_job_sub_bytes(mut st.jobs, d.output.len())
+                    count += 1u32
+                }
+            } else {
+                ui += 1u64
+            }
+        }
+        count
+    })
+}
+
+/// Runs the next highest-priority queued job synchronously with `handler`.
+/// Wrap the call (or closure body) in `provide { JobCtx = SimJobCtx(false) }` (or
+/// `SimJobCtxTracked`) when `handler` requires `JobCtx`. Returns `true` if a job ran.
+pub fn sim_run_next_job(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    handler: (u32, [u8]) -> Vec<u8>,
+) -> bool {
+    let .Some(job) = sim_pop_queued_job(s) else {
+        return false
+    }
+    let out: Vec<u8> = handler(job.kind, job.input.view_of())
+    let _ok: bool = sim_complete_job(s, job.id, JOB_STATUS_OK, out.view_of(), 0u32)
+    true
+}
+
+/// Runs all currently queued jobs synchronously in priority order with `handler`.
+/// Wrap the call (or closure body) in `provide { JobCtx = SimJobCtx(false) }` when
+/// `handler` requires `JobCtx`. Returns the number of jobs executed.
+pub fn sim_run_all_jobs(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    handler: (u32, [u8]) -> Vec<u8>,
+) -> u32 {
+    let ran: u32 = 0u32
+    loop {
+        let .Some(job) = sim_pop_queued_job(s) else {
+            break
+        }
+        let out: Vec<u8> = handler(job.kind, job.input.view_of())
+        let _ok: bool = sim_complete_job(s, job.id, JOB_STATUS_OK, out.view_of(), 0u32)
+        ran += 1u32
+    }
+    ran
+}
