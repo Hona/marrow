@@ -676,8 +676,8 @@ Mod {
 pub fn register_kiln(mut b: content.ContentPackBuilder, def: content.BlockDef) {
     b.add_block("ember", "kiln", def)
 }`,
-    delta: "Zero IEventBus · zero reflection",
-    summary: "Replace DeferredRegister, annotation scanning, and event bus wiring with one declarative manifest and flat content builder.",
+    delta: "Declarative manifest",
+    summary: "Register blocks and items in a plain manifest and content builder instead of wiring DeferredRegister and an event bus.",
     guideSlug: "coming-from-neoforge",
   },
   {
@@ -718,8 +718,8 @@ Mod {
     caps: [.Hud]
     hooks: [.Hud2d]
 }`,
-    delta: "No reflection entrypoints · 3 MC eras",
-    summary: "Declare the hook once and keep the exact same HUD callback across 1.7.10, 1.21.1, and 26.1.2.",
+    delta: "Direct typed hook",
+    summary: "Export a plain HUD function with explicit capabilities in package.blood.",
     guideSlug: "coming-from-fabric",
   },
   {
@@ -786,8 +786,8 @@ pub fn build_ember_mcnt_clot() -> Vec<u8> {
     clot.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mcnt.view_of())
     pack.ClotBuilder.finish(move clot)
 }`,
-    delta: "No Forge · no TileEntity subclasses",
-    summary: "Attach to unmodified vanilla 1.7.10 on Java 8 + LWJGL 2 without subclassing legacy Block or TileEntity internals.",
+    delta: "Flat machine defs",
+    summary: "Define blocks and machine state as plain data instead of subclassing Block and TileEntity.",
     guideSlug: "coming-from-forge-1710",
   },
   {
@@ -825,8 +825,8 @@ pub fn on_block_break(x: i32, y: i32, z: i32) -> u32 needs { marrow.Host } {
     }
     0u32
 }`,
-    delta: "Zero string descriptors · 0 ASM collisions",
-    summary: "Return OUT_CANCEL_EVENT from a typed hook ordered by Kahn topological sort instead of injecting fragile JVM descriptors.",
+    delta: "Typed, ordered hooks",
+    summary: "Cancel an event by returning OUT_CANCEL_EVENT from a typed hook, ordered by each mod's declared dependencies.",
     guideSlug: "coming-from-mixin",
   },
   {
@@ -862,8 +862,8 @@ pub fn draw_forge_panel(mut dark: bool) -> bool needs { marrow.Ui } {
     }
     dark
 }`,
-    delta: "Immediate mode · auto semantic UI tree",
-    summary: "Emit integer-snapped 9-slice panels directly with no retained widget graph or manual sync boilerplate; every control enters the MCP tree.",
+    delta: "Immediate-mode UI",
+    summary: "Draw pixel-snapped panels directly in your render hook. Every control automatically shows up in the CLI and MCP UI tree.",
     guideSlug: "coming-from-modularui",
   },
 ];

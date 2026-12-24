@@ -245,7 +245,7 @@ export function ShaderWipeBeat() {
           Live MakeUp 9.6b: Iris vs Marrow.
         </p>
         <p className={`hero-caption ${isCompare ? "" : "is-hidden"}`} aria-hidden={!isCompare || undefined}>
-          28-float UBO presets on vanilla 26.1.2.
+          Built-in color-grading presets on Minecraft 26.1.2.
         </p>
         <p className={`hero-caption ${isDrawer ? "" : "is-hidden"}`} aria-hidden={!isDrawer || undefined}>
           Press B for 30 built-in presets.

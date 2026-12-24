@@ -12,7 +12,7 @@ export function GlslCompilerBeat() {
         <span>
           <strong>1,200/1,200</strong> pass pairs (<strong>2,400/2,400</strong> stages) pass{" "}
           <span className="mono">glslangValidator</span> across 5 external packs at GLSL 330/410
-          Core, with live G-buffer shadows on vanilla 1.21.1.
+          Core, with live G-buffer shadows on Minecraft 1.21.1.
         </span>
         <span className="home-shader-note-actions">
           <button

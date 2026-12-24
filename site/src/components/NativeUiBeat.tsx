@@ -26,7 +26,7 @@ export function NativeUiBeat() {
       />
 
       <p className="hero-caption">
-        Integer-snapped light stone and dark slate panels rendered with Minecraft&apos;s native fonts.
+        Light stone and dark slate panels snapped to the pixel grid, using Minecraft&apos;s own font.
       </p>
     </div>
   );

@@ -1,8 +1,6 @@
 import { AgentTreeBeat } from "../components/AgentTreeBeat";
 import { ComingFromCodeBeat } from "../components/ComingFromCodeBeat";
 import { Ember3dBeat } from "../components/Ember3dBeat";
-import { ErasBeat } from "../components/ErasBeat";
-import { GameplaySwipesBeat } from "../components/GameplaySwipesBeat";
 import { GlslCompilerBeat } from "../components/GlslCompilerBeat";
 import { HeroTrailer } from "../components/HeroTrailer";
 import { IconArrowRight } from "../components/Icons";
@@ -22,28 +20,28 @@ const COMING_FROM_COUNT = DOC_PAGES.filter(
   (d) => d.group === "Coming from" && d.slug !== "coming-from"
 ).length;
 
-const CORE_PILLARS = [
+const HOW_IT_WORKS = [
   {
-    title: "One verified archive",
-    body: "Pack a modpack into one BLAKE3-verified .clot file instead of nested JARs.",
+    title: "Single-file .clot packs",
+    body: "A whole modpack compiles into one memory-mapped .clot file with a BLAKE3 hash, so loading skips scanning hundreds of nested JARs.",
     href: "/playground/",
-    linkLabel: "Inspect .clot layout",
+    linkLabel: "Inspect a .clot file",
   },
   {
-    title: "Lossless item data",
-    body: "Enchantments, damage, names, and energy survive across 1.7.10 NBT and 26.1.2 components.",
-    href: "/docs/data-components-and-nbt/",
-    linkLabel: "Read how it works",
-  },
-  {
-    title: "Isolated crashes",
-    body: "Every mod declares capabilities at compile time. A failing mod is quarantined to its slot.",
+    title: "Explicit permissions",
+    body: "Every mod starts with caps: [] in package.blood. It only gets access to the world, network, disk, or renderer when it asks up front.",
     href: "/docs/architecture/",
-    linkLabel: "Architecture docs",
+    linkLabel: "Read the architecture",
   },
   {
-    title: "Fast tests and reload",
-    body: "Test mod logic before launching Minecraft, then reload compiled changes in place.",
+    title: "Crash quarantine",
+    body: "If a mod crashes three times in a minute, Marrow pauses just that mod slot so your game and save stay running.",
+    href: "/docs/architecture/",
+    linkLabel: "How isolation works",
+  },
+  {
+    title: "Tests and live reload",
+    body: "Run mod tests with SimHost before opening Minecraft. While playing, marrow dev rebuilds and swaps changed code in place.",
     href: "/docs/hot-reload/",
     linkLabel: "Testing and reload",
   },
@@ -56,9 +54,9 @@ export function HomePage() {
         <div className="wrap">
           <div className="hero-copy">
             <div className="hero-lead">
-              <h1 className="hero-title">One mod loader. Built in Blood.</h1>
+              <h1 className="hero-title">A Minecraft mod loader built in Blood</h1>
               <p className="hero-sub">
-                A standalone Minecraft mod loader written from scratch. Free and open source.
+                Mods compile to native code and pack into a single file, with shaderpacks and live reload built in.
               </p>
             </div>
             <div className="hero-actions">
@@ -72,7 +70,67 @@ export function HomePage() {
           </div>
 
           <HeroTrailer />
+        </div>
+      </section>
 
+      <section className="sec" id="mods">
+        <div className="wrap">
+          <div className="sec-head">
+            <h2 className="sec-title">Mods running on Marrow</h2>
+            <p className="sec-sub">
+              We ported five open-source mods to Blood to put the loader through real gameplay. All five are unofficial ports under MIT or CC0.
+            </p>
+          </div>
+          <ModsShowcaseBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="shaders">
+        <div className="wrap">
+          <div className="sec-head">
+            <h2 className="sec-title">Regular shaderpacks work here too</h2>
+            <p className="sec-sub">
+              Bloodstream loads standard GLSL shaderpack zips alongside 30 built-in presets. Drag the slider to compare Marrow against Iris on the same scene.
+            </p>
+          </div>
+          <ShaderWipeBeat />
+          <GlslCompilerBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="native-ui">
+        <div className="wrap">
+          <div className="sec-head">
+            <h2 className="sec-title">UI kits that match the game</h2>
+            <p className="sec-sub">
+              Mod screens snap to Minecraft&apos;s pixel grid and use the game&apos;s own font, in classic light stone or dark slate.
+            </p>
+          </div>
+          <NativeUiBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="ember-3d">
+        <div className="wrap">
+          <div className="sec-head">
+            <h2 className="sec-title">3D models and world rendering</h2>
+            <p className="sec-sub">
+              Animated blocks, wearable armor, portals, and fluid tanks from the Ember example mod.
+            </p>
+          </div>
+          <Ember3dBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="compare-code">
+        <div className="wrap">
+          <div className="sec-head">
+            <h2 className="sec-title">Java next to Blood</h2>
+            <p className="sec-sub">
+              Compare a typical mod hook in NeoForge or Fabric with the same code in Blood.
+            </p>
+          </div>
+          <ComingFromCodeBeat />
           <div className="cf-band" aria-label="Migration guides">
             <div className="cf-strip">
               <span className="cf-label">Coming from</span>
@@ -92,123 +150,29 @@ export function HomePage() {
         </div>
       </section>
 
-      <section className="sec" id="benchmarks">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Live benchmarks on vanilla 1.21.1.</h2>
-            <p className="sec-sub">
-              Preliminary 10 s unified-probe runs on RTX 3080 Ti and Apple M4 (3-trial receipts pending).
-            </p>
-          </div>
-          <LiveBenchBeat />
-        </div>
-      </section>
-
-      <section className="sec" id="mods">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Classic mods, rebuilt in Blood.</h2>
-            <p className="sec-sub">
-              Five unofficial ports running live on vanilla 1.21.1.
-            </p>
-          </div>
-          <ModsShowcaseBeat />
-        </div>
-      </section>
-
-      <section className="sec" id="shaders">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Shaders, live.</h2>
-            <p className="sec-sub">
-              Instant built-in grading presets and live external GLSL packs.
-            </p>
-          </div>
-          <ShaderWipeBeat />
-          <GlslCompilerBeat />
-        </div>
-      </section>
-
-      <section className="sec" id="native-ui">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Looks like Minecraft.</h2>
-            <p className="sec-sub">
-              Pixel-grid panels rendered with Minecraft&apos;s own fonts, light and dark.
-            </p>
-          </div>
-          <NativeUiBeat />
-        </div>
-      </section>
-
-      <section className="sec" id="ember-3d">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Custom 3D blocks, armor, and portals.</h2>
-            <p className="sec-sub">
-              Animated models, armor, portals, and fluid tanks rendered in world.
-            </p>
-          </div>
-          <Ember3dBeat />
-        </div>
-      </section>
-
-      <section className="sec" id="gameplay">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Built-in gameplay systems.</h2>
-            <p className="sec-sub">
-              Drag any divider to compare live vanilla 26.1.2 captures.
-            </p>
-          </div>
-          <GameplaySwipesBeat />
-        </div>
-      </section>
-
       <section className="sec" id="agents">
         <div className="wrap">
           <div className="sec-head">
-            <h2 className="sec-title">Built for AI agents and CI.</h2>
+            <h2 className="sec-title">Drive the game from a script</h2>
             <p className="sec-sub">
-              Inspect UI trees, click controls, step frames, and diff captures via CLI or MCP.
+              Marrow ships a local CLI driver and MCP server for automated tests. It is also how we filmed the trailer at the top of this page.
             </p>
           </div>
           <AgentTreeBeat />
         </div>
       </section>
 
-      <section className="sec" id="eras">
+      <section className="sec" id="benchmarks">
         <div className="wrap">
           <div className="sec-head">
-            <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
+            <h2 className="sec-title">Under the hood and current numbers</h2>
             <p className="sec-sub">
-              One host JAR, 3,339 MVMAP entries, and 18 mods across three vanilla eras.
+              How Marrow packs and isolates mods, plus our latest measurements on Windows x64 and Apple M4.
             </p>
-          </div>
-          <ErasBeat />
-        </div>
-      </section>
-
-      <section className="sec" id="compare-code">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Less code. No Mixins.</h2>
-            <p className="sec-sub">
-              NeoForge, Fabric, and Forge 1.7.10 patterns next to Blood.
-            </p>
-          </div>
-          <ComingFromCodeBeat />
-        </div>
-      </section>
-
-      <section className="sec" id="details">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Built to stay simple.</h2>
           </div>
 
           <div className="home-pillars">
-            {CORE_PILLARS.map((item) => (
+            {HOW_IT_WORKS.map((item) => (
               <article key={item.title} className="home-pillar">
                 <h3 className="home-pillar-title">{item.title}</h3>
                 <p className="home-pillar-body">{item.body}</p>
@@ -227,7 +191,7 @@ export function HomePage() {
             </div>
             <div className="home-stat">
               <dd className="home-stat-val">{formatMs(PIPELINE_METRICS.fuseColdMs)}</dd>
-              <dt className="home-stat-label">200-mod offline archive pack</dt>
+              <dt className="home-stat-label">200-mod offline .clot pack</dt>
             </div>
             <div className="home-stat">
               <dd className="home-stat-val">
@@ -240,10 +204,18 @@ export function HomePage() {
             </div>
           </dl>
 
+          <div className="sec-head" style={{ marginTop: 56 }}>
+            <h3 className="sec-title" style={{ fontSize: "clamp(19px, 2vw, 24px)" }}>
+              Frame rate on Minecraft 1.21.1
+            </h3>
+            <p className="sec-sub">
+              On OpenGL 1.21.1, Marrow with Vessel beats stock Minecraft and still trails Sodium and Iris. These are preliminary 10 s unified-probe runs while we move the renderer to Vulkan and Metal on 26.4.1.
+            </p>
+          </div>
+          <LiveBenchBeat />
+
           <div className="home-stats-note">
-            <span>
-              Measured on Windows 11 x64 and macOS ARM64.
-            </span>
+            <span>3-trial interleaved receipts are pending.</span>
             <Link href="/docs/vessel-and-aot-patching/" className="text-link">
               <span>Performance docs</span>
               <IconArrowRight size={12} />
@@ -255,8 +227,10 @@ export function HomePage() {
       <section className="sec sec-end" id="install">
         <div className="wrap">
           <div className="sec-head">
-            <h2 className="sec-title">Get started.</h2>
-            <p className="sec-sub">Attach Marrow to unmodified vanilla Minecraft.</p>
+            <h2 className="sec-title">Try Marrow</h2>
+            <p className="sec-sub">
+              Install the CLI to launch a pack in PrismLauncher or create your first mod.
+            </p>
           </div>
           <InstallMatrix />
         </div>

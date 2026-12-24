@@ -36,7 +36,7 @@ export function Ember3dBeat() {
           )}
         </div>
         <figcaption>
-          Animated Ember Relic construct rotating above a pedestal on standalone vanilla 26.1.2.
+          Animated Ember Relic construct rotating above a pedestal on Marrow (Minecraft 26.1.2).
         </figcaption>
       </figure>
 

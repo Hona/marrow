@@ -371,7 +371,7 @@ export function HeroTrailer() {
       </div>
 
       <p className="hero-caption">
-        Captured on standalone Marrow (Minecraft {HERO_TRAILER.mcVersion}) · Music: {HERO_TRAILER.musicCredit}
+        Captured on Marrow (Minecraft {HERO_TRAILER.mcVersion}) · Music: {HERO_TRAILER.musicCredit}
       </p>
     </div>
   );

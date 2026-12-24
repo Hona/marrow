@@ -16,13 +16,13 @@ interface ModTile {
 
 const MOD_TILES: readonly ModTile[] = [
   {
-    id: "cross-mod-factory",
-    label: "Cross-mod factory · 5 mods",
+    id: "workshop-dolly",
+    label: "All five together",
     license: "MIT / CC0",
-    src: "/media/factory-cross-mod-poster.webp",
-    videoSrc: "/media/factory-cross-mod-1.21.1.webm",
-    videoMp4Src: "/media/factory-cross-mod-1.21.1.mp4",
-    alt: "Live cross-mod factory running Ender IO, Refined Storage 2, Mekanism, LaserIO, and JEI together on standalone vanilla 1.21.1",
+    src: "/media/workshop-dolly-poster.webp",
+    videoSrc: "/media/workshop-dolly.webm",
+    videoMp4Src: "/media/workshop-dolly.mp4",
+    alt: "Ender IO, Refined Storage 2, Mekanism, and LaserIO running together in a shader-lit workshop on Marrow (Minecraft 1.21.1)",
   },
   {
     id: "laserio",
@@ -32,15 +32,7 @@ const MOD_TILES: readonly ModTile[] = [
     src: "/media/laserio-beams-loop-poster.webp",
     videoSrc: "/media/laserio-beams-loop.webm",
     videoMp4Src: "/media/laserio-beams-loop.mp4",
-    alt: "LaserIO open-cage 3D laser nodes and dual-core beams running standalone on vanilla Minecraft",
-  },
-  {
-    id: "jei",
-    label: "JEI",
-    license: "MIT",
-    repo: "jei",
-    src: "/media/mod-jei-overlay.webp",
-    alt: "JEI item index overlay beside the survival inventory on standalone vanilla 1.21.1",
+    alt: "LaserIO 3D laser nodes and dual-core beams running on Marrow",
   },
   {
     id: "enderio-smelter",
@@ -48,14 +40,7 @@ const MOD_TILES: readonly ModTile[] = [
     license: "CC0",
     repo: "enderio",
     src: "/media/mod-enderio-smelter.webp",
-    alt: "Ender IO Alloy Smelter screen with energy bar and JEI overlay on standalone vanilla 1.21.1",
-  },
-  {
-    id: "enderio-conduit",
-    label: "Ender IO · Energy Conduit",
-    license: "CC0",
-    src: "/media/mod-enderio-conduit.webp",
-    alt: "Ender IO Energy Conduit connecting two machines in world on standalone vanilla 1.21.1",
+    alt: "Ender IO Alloy Smelter screen with energy bar and JEI overlay on Marrow (Minecraft 1.21.1)",
   },
   {
     id: "rs2-grid",
@@ -63,14 +48,7 @@ const MOD_TILES: readonly ModTile[] = [
     license: "MIT",
     repo: "refinedstorage",
     src: "/media/mod-rs2-grid.webp",
-    alt: "Refined Storage 2 Grid screen with search input and stored items on standalone vanilla 1.21.1",
-  },
-  {
-    id: "rs2-blocks",
-    label: "Refined Storage 2 · Disk Drive",
-    license: "MIT",
-    src: "/media/mod-rs2-blocks.webp",
-    alt: "Refined Storage 2 Disk Drive and storage blocks placed in world on standalone vanilla 1.21.1",
+    alt: "Refined Storage 2 Grid screen with search input and stored items on Marrow (Minecraft 1.21.1)",
   },
   {
     id: "mekanism-heatgen",
@@ -78,14 +56,15 @@ const MOD_TILES: readonly ModTile[] = [
     license: "MIT",
     repo: "mekanism",
     src: "/media/mod-mekanism-heatgen.webp",
-    alt: "Mekanism Heat Generator screen outputting power on standalone vanilla 1.21.1",
+    alt: "Mekanism Heat Generator screen outputting power on Marrow (Minecraft 1.21.1)",
   },
   {
-    id: "mekanism-windgen",
-    label: "Mekanism · Wind Generator",
+    id: "jei",
+    label: "JEI",
     license: "MIT",
-    src: "/media/mod-mekanism-windgen.webp",
-    alt: "Mekanism Wind Generator turbine rendered in world on standalone vanilla 1.21.1",
+    repo: "jei",
+    src: "/media/mod-jei-overlay.webp",
+    alt: "JEI item index overlay beside the survival inventory on Marrow (Minecraft 1.21.1)",
   },
 ];
 
@@ -150,8 +129,11 @@ export function ModsShowcaseBeat() {
       </div>
 
       <p className="hero-caption">
-        Unofficial Blood ports under permissive licenses (MIT, CC0), running standalone on vanilla
-        1.21.1.
+        Captured on Marrow (Minecraft 1.21.1). Each port lives in its own repo under{" "}
+        <a href="https://github.com/MarrowMC" target="_blank" rel="noopener noreferrer" className="text-link">
+          github.com/MarrowMC
+        </a>
+        .
       </p>
     </div>
   );

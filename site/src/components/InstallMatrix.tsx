@@ -1,38 +1,32 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { getInstallCommand, type McVersion, type OsId } from "../data/siteData";
+import type { OsId } from "../data/siteData";
 import { highlightCode } from "../lib/highlight";
 import { Link } from "../lib/router";
 import { IconArrowRight } from "./Icons";
 import { CopyButton } from "./Primitives";
 
-const VERSIONS: readonly { id: McVersion; label: string }[] = [
-  { id: "1.21.1", label: "1.21.1" },
-  { id: "26.1.2", label: "26.1.2" },
-  { id: "1.7.10", label: "1.7.10" },
+type InstallMode = "play" | "build";
+
+const MODES: readonly { id: InstallMode; label: string }[] = [
+  { id: "play", label: "Play" },
+  { id: "build", label: "Build a mod" },
 ];
 
-const OSES: readonly { id: OsId; label: string }[] = [
-  { id: "win", label: "Windows" },
-  { id: "mac", label: "macOS" },
-  { id: "linux", label: "Linux" },
+const OSES: readonly { id: OsId; label: string; shell: string }[] = [
+  { id: "win", label: "Windows", shell: "PowerShell" },
+  { id: "mac", label: "macOS", shell: "Terminal" },
+  { id: "linux", label: "Linux", shell: "Terminal" },
 ];
 
-interface InstallEntry {
-  mc: McVersion;
-  os: OsId;
-  label: string;
-  cmd: string;
-}
-
-function resolveInstallEntry(mc: McVersion, os: OsId): InstallEntry {
-  const base = getInstallCommand(mc, os);
-  const fuseCmd = `marrow fuse --compile my-mod -o pack.clot --mc ${mc}`;
-  return {
-    mc,
-    os,
-    label: base.label,
-    cmd: `${base.cmd}\n${fuseCmd}`,
-  };
+function buildCmd(mode: InstallMode, os: OsId): string {
+  const bootstrap =
+    os === "win"
+      ? "irm https://marrowmc.com/install.ps1 | iex"
+      : "curl -fsSL https://marrowmc.com/install.sh | sh";
+  if (mode === "play") {
+    return `${bootstrap}\nmarrow install --prism <instance-dir> --mc 26.1.2`;
+  }
+  return `${bootstrap}\nmarrow new my-mod\nmarrow test my-mod\nmarrow fuse --compile my-mod -o pack.clot --mc 26.1.2`;
 }
 
 function moveTabIndex(key: string, idx: number, len: number): number | null {
@@ -45,17 +39,24 @@ function moveTabIndex(key: string, idx: number, len: number): number | null {
 
 export function InstallMatrix() {
   const uid = useId();
-  const [mc, setMc] = useState<McVersion>("1.21.1");
+  const [mode, setMode] = useState<InstallMode>("play");
   const [os, setOs] = useState<OsId>("win");
-  const mcRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const modeRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const osRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
-  const onMcKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
-    const next = moveTabIndex(e.key, idx, VERSIONS.length);
+  useEffect(() => {
+    const ua = navigator.userAgent.toLowerCase();
+    if (ua.includes("mac")) setOs("mac");
+    else if (ua.includes("linux")) setOs("linux");
+    else setOs("win");
+  }, []);
+
+  const onModeKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    const next = moveTabIndex(e.key, idx, MODES.length);
     if (next === null) return;
     e.preventDefault();
-    setMc(VERSIONS[next].id);
-    mcRefs.current[next]?.focus();
+    setMode(MODES[next].id);
+    modeRefs.current[next]?.focus();
   };
 
   const onOsKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
@@ -66,55 +67,50 @@ export function InstallMatrix() {
     osRefs.current[next]?.focus();
   };
 
-  useEffect(() => {
-    const ua = navigator.userAgent.toLowerCase();
-    if (ua.includes("mac")) setOs("mac");
-    else if (ua.includes("linux")) setOs("linux");
-    else setOs("win");
-  }, []);
-
   const entries = useMemo(() => {
-    const list: (InstallEntry & { key: string; html: string })[] = [];
-    for (const v of VERSIONS) {
+    const list: { key: string; mode: InstallMode; os: OsId; label: string; cmd: string; html: string }[] = [];
+    for (const m of MODES) {
       for (const o of OSES) {
-        const entry = resolveInstallEntry(v.id, o.id);
+        const cmd = buildCmd(m.id, o.id);
         list.push({
-          ...entry,
-          key: `${v.id}:${o.id}`,
-          html: highlightCode(entry.cmd, "shell"),
+          key: `${m.id}:${o.id}`,
+          mode: m.id,
+          os: o.id,
+          label: o.shell,
+          cmd,
+          html: highlightCode(cmd, "shell"),
         });
       }
     }
     return list;
   }, []);
 
-  const active = entries.find((e) => e.mc === mc && e.os === os) ?? entries[0];
-  const isLegacy = mc === "1.7.10";
+  const active = entries.find((e) => e.mode === mode && e.os === os) ?? entries[0];
 
   return (
     <div className="install-block">
       <div className="install-controls">
-        <div className="tabs" role="tablist" aria-label="Minecraft version">
-          {VERSIONS.map((v, idx) => {
-            const selected = mc === v.id;
+        <div className="tabs" role="tablist" aria-label="Install goal">
+          {MODES.map((m, idx) => {
+            const selected = mode === m.id;
             return (
               <button
-                key={v.id}
+                key={m.id}
                 ref={(el) => {
-                  mcRefs.current[idx] = el;
+                  modeRefs.current[idx] = el;
                 }}
-                id={`${uid}-mc-${v.id}`}
+                id={`${uid}-mode-${m.id}`}
                 type="button"
                 role="tab"
-                className="tab mono tnum"
+                className="tab"
                 tabIndex={selected ? 0 : -1}
                 aria-selected={selected}
                 aria-controls={`${uid}-cmd`}
                 data-active={selected}
-                onClick={() => setMc(v.id)}
-                onKeyDown={(e) => onMcKeyDown(e, idx)}
+                onClick={() => setMode(m.id)}
+                onKeyDown={(e) => onModeKeyDown(e, idx)}
               >
-                {v.label}
+                {m.label}
               </button>
             );
           })}
@@ -152,9 +148,9 @@ export function InstallMatrix() {
           <span className="code-lang">{active.label}</span>
           <CopyButton text={active.cmd} />
         </div>
-        <div id={`${uid}-cmd`} className="code-stack" role="tabpanel" aria-labelledby={`${uid}-mc-${mc} ${uid}-os-${os}`}>
+        <div id={`${uid}-cmd`} className="code-stack" role="tabpanel" aria-labelledby={`${uid}-mode-${mode} ${uid}-os-${os}`}>
           {entries.map((entry) => {
-            const isActive = entry.mc === mc && entry.os === os;
+            const isActive = entry.mode === mode && entry.os === os;
             return (
               <pre
                 key={entry.key}
@@ -170,27 +166,9 @@ export function InstallMatrix() {
       </div>
 
       <div className="install-foot">
-        <div className="install-note-stack">
-          <span
-            className={`install-note ${isLegacy ? "install-note-status is-legacy" : "is-hidden"}`}
-            aria-hidden={!isLegacy || undefined}
-          >
-            Java 8 single <code className="inline-code">-javaagent:</code> (marrow-agent-core.jar,{" "}
-            <code className="inline-code">-Xss8m</code>, no Forge). Pass{" "}
-            <code className="inline-code">--sdk</code> or{" "}
-            <code className="inline-code">MARROW_SDK</code> out of tree.
-          </span>
-          <span
-            className={`install-note ${!isLegacy ? "" : "is-hidden"}`}
-            aria-hidden={isLegacy || undefined}
-          >
-            Requires git, Blood, and JDK 25. Single{" "}
-            <code className="inline-code">-javaagent:</code> (marrow-agent-core.jar,{" "}
-            <code className="inline-code">-Xss8m</code>);{" "}
-            <code className="inline-code">fuse --compile</code> defaults to{" "}
-            <code className="inline-code">--release</code>.
-          </span>
-        </div>
+        <span className="install-note">
+          Builds from source for now, so you will need git, Blood, and JDK 25. Prebuilt releases are on the way.
+        </span>
 
         <Link href="/docs/quickstart/" className="text-link">
           <span>Read the quickstart</span>

@@ -142,7 +142,7 @@ const ROUTES: RouteSpec[] = [
     outFile: "index.html",
     title: "Marrow",
     description:
-      "A standalone Minecraft mod loader built from scratch in Blood. Single-file .clot modpacks, explicit mod permissions, live code reload, and built-in headless testing.",
+      "Marrow is a free, open-source Minecraft mod loader built from scratch in Blood. Mods compile to native code and pack into a single .clot file, with shaderpacks and live reload built in.",
     ogImage: HERO_TRAILER.poster.src,
   },
   {
