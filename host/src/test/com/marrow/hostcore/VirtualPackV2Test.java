@@ -134,16 +134,23 @@ public final class VirtualPackV2Test {
         vp.mountSlot(15, s15New.vfs, s15New.arena);
         checkStr("slot15-new", vp.getResource(false, "ember", "textures/block/c.png"), "slot 15 replaced");
 
+        // Slots 16 and 255 (beyond the old 16-slot cap) are valid.
+        vp.mountSlot(16, s0.vfs, s0.arena);
+        vp.mountSlot(255, s15New.vfs, s15New.arena);
+        check(vp.isSlotMounted(16) && vp.isSlotMounted(255), "slots 16 and 255 mounted");
+        vp.unmountSlot(16);
+        vp.unmountSlot(255);
+
         // Invalid slot bounds throw IllegalArgumentException.
         expectIae(new Runnable() {
             @Override public void run() { vp.mountSlot(-1, s0.vfs, s0.arena); }
         }, "slot -1");
         expectIae(new Runnable() {
-            @Override public void run() { vp.mountSlot(16, s0.vfs, s0.arena); }
-        }, "slot 16");
+            @Override public void run() { vp.mountSlot(256, s0.vfs, s0.arena); }
+        }, "slot 256");
         expectIae(new Runnable() {
-            @Override public void run() { vp.unmountSlot(16); }
-        }, "unmount 16");
+            @Override public void run() { vp.unmountSlot(256); }
+        }, "unmount 256");
 
         vp.clear();
         checkEq(0, vp.mountedSlotCount(), "clear empties all slots");

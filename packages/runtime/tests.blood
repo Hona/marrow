@@ -256,7 +256,7 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         assert test_str_query(wire.QUERY_LAST_ERROR, 0u64) == "clot digest mismatch"
 
         // Reject out-of-range mmap slot and empty path.
-        assert rt_mmap_clot(99u64, 0u64, 0u64) == -1i64
+        assert rt_mmap_clot(999u64, 0u64, 0u64) == -1i64
         assert rt_mmap_clot(0u64, 0u64, 0u64) == -1i64
 
         // Mount valid `.clot` and configure runtime before init.
@@ -1480,9 +1480,9 @@ priv fn test_verify_multi_slot_clot_singleton(base_dir: str) needs {
     assert test_str_query(wire.QUERY_BIN_SUBTABLE, 0x54414731u64) == "BIN1"
     assert rt_query(wire.QUERY_BIN_SUBTABLE, 0xDEADBEEFu64, 0u64, 0u64) == 0i64
 
-    // Config-driven extra slots (`clot_path.<1..15>` and `clot_path_<1..15>`) and bounds checks.
+    // Config-driven extra slots (`clot_path.<1..255>` and `clot_path_<1..255>`) and bounds checks.
     assert test_set_cfg(0u64, "clot_path.0", extra1_path) == -2i32
-    assert test_set_cfg(0u64, "clot_path.16", extra1_path) == -2i32
+    assert test_set_cfg(0u64, "clot_path.256", extra1_path) == -2i32
     assert test_set_cfg(0u64, "clot_path_abc", extra1_path) == -2i32
     assert test_set_cfg(0u64, "clot_path.", extra1_path) == -2i32
 
@@ -1507,6 +1507,14 @@ priv fn test_verify_multi_slot_clot_singleton(base_dir: str) needs {
     assert test_set_cfg(0u64, "clot_path.2", "") == 0i32
     assert rt_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot2:only.txt", 0u64), 0u64, 0u64) == 0i64
     assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot3:only.txt", 0u64)) == "three"
+
+    // Slots 16 and 255 (beyond the old 16-slot cap) mount, serve assets, and unmount cleanly.
+    assert test_set_cfg(0u64, "clot_path.16", extra2_path) == 0i32
+    assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot2:only.txt", 0u64)) == "two"
+    assert test_set_cfg(0u64, "clot_path.16", "") == 0i32
+    assert test_set_cfg(0u64, "clot_path.255", extra2_path) == 0i32
+    assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot2:only.txt", 0u64)) == "two"
+    assert test_set_cfg(0u64, "clot_path.255", "") == 0i32
 }
 
 test "multi_slot_clot_helpers_precedence_and_dedup" {
@@ -1527,8 +1535,8 @@ test "multi_slot_clot_helpers_precedence_and_dedup" {
         let a1: u64 = test_alloc_copy(img1.view_of())
         defer RtC.mrt_free(a1)
 
-        let addrs: [u64; 16] = [0u64; 16]
-        let lens: [u64; 16] = [0u64; 16]
+        let addrs: [u64; 256] = [0u64; 256]
+        let lens: [u64; 256] = [0u64; 256]
         addrs[0u64] = a0
         lens[0u64] = img0.len()
         addrs[15u64] = a1
@@ -2217,12 +2225,12 @@ priv fn test_verify_abi_and_config_hardening_singleton(
     let slot3_hash: u64 = std.hash.xxh64("slot3:only.txt", 0u64)
     assert test_str_query(wire.QUERY_ASSET_BYTES, slot3_hash) == "three"
 
-    // 1. rt_mmap_clot rejects slot >= 16, null/0-len pointers, overlong paths, bad UTF-8, CTLs, and 0-byte files.
+    // 1. rt_mmap_clot rejects slot >= 256, null/0-len pointers, overlong paths, bad UTF-8, CTLs, and 0-byte files.
     let probe_path: [u8; 8] = ['a', 'b', 'c', '.', 'c', 'l', 'o', 't']
     let probe_ptr: u64 = test_alloc_copy(probe_path)
     defer RtC.mrt_free(probe_ptr)
-    assert rt_mmap_clot(16u64, probe_ptr, 8u64) == -1i64
-    assert rt_mmap_clot(17u64, probe_ptr, 8u64) == -1i64
+    assert rt_mmap_clot(256u64, probe_ptr, 8u64) == -1i64
+    assert rt_mmap_clot(257u64, probe_ptr, 8u64) == -1i64
     assert rt_mmap_clot(std.u64.MAX, probe_ptr, 8u64) == -1i64
     assert rt_mmap_clot(3u64, 0u64, 0u64) == -1i64
     assert rt_mmap_clot(3u64, 0u64, 16u64) == -1i64
@@ -2312,7 +2320,7 @@ priv fn test_verify_abi_and_config_hardening_singleton(
     }
 
     let bad_clot_keys: [str; 7] = [
-        "clot_path.0", "clot_path.16", "clot_path.+1", "clot_path.01", "clot_path.-1", "clot_path_", "clot_path.",
+        "clot_path.0", "clot_path.256", "clot_path.+1", "clot_path.01", "clot_path.-1", "clot_path_", "clot_path.",
     ]
     for k in bad_clot_keys { assert test_set_cfg(0u64, k, "ok.clot") == -2i32 }
     let long_path: str = test_repeat_byte('a', 1024u64)
@@ -3310,8 +3318,8 @@ test "atlas_manifest_slicing_bounds_and_laserio_preload" {
         let a3: u64 = test_alloc_copy(img3.view_of())
         defer RtC.mrt_free(a3)
 
-        let addrs: [u64; 16] = [0u64; 16]
-        let lens: [u64; 16] = [0u64; 16]
+        let addrs: [u64; 256] = [0u64; 256]
+        let lens: [u64; 256] = [0u64; 256]
         addrs[0u64] = a0
         lens[0u64] = img0.len()
         addrs[1u64] = a1
@@ -3360,8 +3368,8 @@ test "atlas_manifest_slicing_bounds_and_laserio_preload" {
         let img4: Vec<u8> = cb4.finish()
         let a4: u64 = test_alloc_copy(img4.view_of())
         defer RtC.mrt_free(a4)
-        let p_addrs: [u64; 16] = [0u64; 16]
-        let p_lens: [u64; 16] = [0u64; 16]
+        let p_addrs: [u64; 256] = [0u64; 256]
+        let p_lens: [u64; 256] = [0u64; 256]
         p_addrs[0u64] = a0
         p_lens[0u64] = img0.len()
         p_addrs[1u64] = a4
@@ -3449,7 +3457,7 @@ test "clot_preload_treats_every_mod_the_same" {
     }
 }
 
-priv fn test_read_content_query(addrs: [u64; 16], lens: [u64; 16]) -> Vec<u8> needs { sys.SysC, RtC } {
+priv fn test_read_content_query(addrs: [u64; 256], lens: [u64; 256]) -> Vec<u8> needs { sys.SysC, RtC } {
     let need: i64 = query_clot_content_defs(addrs, lens, 0u64, 0u64)
     if need <= 0i64 {
         return Vec.new<u8>()
@@ -3603,8 +3611,8 @@ test "multi_slot_content_defs_merge_precedence_and_shapes" {
         defer RtC.mrt_free(a_bad)
 
         // 0 slots -> 0 bytes.
-        let addrs: [u64; 16] = [0u64; 16]
-        let lens: [u64; 16] = [0u64; 16]
+        let addrs: [u64; 256] = [0u64; 256]
+        let lens: [u64; 256] = [0u64; 256]
         assert query_clot_content_defs(addrs, lens, 0u64, 0u64) == 0i64
 
         // 1 slot -> exact zero-copy bytes (preserving extra fluid table).
@@ -3858,15 +3866,15 @@ test "failed_remount_invalidates_ui_icons_and_equal_size_remount_refreshes" {
         let cp_b: [u8] = clot_p
 
         let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let prev_addrs: [u64; 16] = b0.clot_addrs
-        let prev_lens: [u64; 16] = b0.clot_lens
-        let prev_gens: [u64; 16] = b0.clot_gens
-        b0.clot_addrs = [0u64; 16]
-        b0.clot_lens = [0u64; 16]
-        b0.clot_gens = [0u64; 16]
-        b0.cached_clot_addrs = [0u64; 16]
-        b0.cached_clot_lens = [0u64; 16]
-        b0.cached_clot_gens = [0u64; 16]
+        let prev_addrs: [u64; 256] = b0.clot_addrs
+        let prev_lens: [u64; 256] = b0.clot_lens
+        let prev_gens: [u64; 256] = b0.clot_gens
+        b0.clot_addrs = [0u64; 256]
+        b0.clot_lens = [0u64; 256]
+        b0.clot_gens = [0u64; 256]
+        b0.cached_clot_addrs = [0u64; 256]
+        b0.cached_clot_lens = [0u64; 256]
+        b0.cached_clot_gens = [0u64; 256]
         std.hot.box_put<HostBridge>(bh, move b0)
 
         assert mount_clot_core(mut core, 6u32, cp_b) == ca.len().to_i64()
@@ -3910,9 +3918,9 @@ test "failed_remount_invalidates_ui_icons_and_equal_size_remount_refreshes" {
         b_rest.clot_addrs = prev_addrs
         b_rest.clot_lens = prev_lens
         b_rest.clot_gens = prev_gens
-        b_rest.cached_clot_addrs = [0u64; 16]
-        b_rest.cached_clot_lens = [0u64; 16]
-        b_rest.cached_clot_gens = [0u64; 16]
+        b_rest.cached_clot_addrs = [0u64; 256]
+        b_rest.cached_clot_lens = [0u64; 256]
+        b_rest.cached_clot_gens = [0u64; 256]
         sync_bridge_content_pack(mut b_rest)
         std.hot.box_put<HostBridge>(bh, move b_rest)
     }
@@ -3987,8 +3995,8 @@ test "query_abi_schema_hash_and_content_merge_budget" {
         let a1: u64 = test_alloc_copy(c1.view_of())
         defer RtC.mrt_free(a1)
 
-        let addrs: [u64; 16] = [0u64; 16]
-        let lens: [u64; 16] = [0u64; 16]
+        let addrs: [u64; 256] = [0u64; 256]
+        let lens: [u64; 256] = [0u64; 256]
         addrs[0u64] = a0
         lens[0u64] = c0.len()
         // Single slot does not require merging.
@@ -4559,9 +4567,9 @@ test "content_merge_links_each_block_once_and_rejects_stale_mmap_gen" {
         let a1: u64 = test_alloc_copy(c1.view_of())
         defer RtC.mrt_free(a0)
         defer RtC.mrt_free(a1)
-        let addrs: [u64; 16] = [0u64; 16]
-        let lens: [u64; 16] = [0u64; 16]
-        let gens: [u64; 16] = [0u64; 16]
+        let addrs: [u64; 256] = [0u64; 256]
+        let lens: [u64; 256] = [0u64; 256]
+        let gens: [u64; 256] = [0u64; 256]
         addrs[0u64] = a0
         lens[0u64] = c0.len()
         addrs[1u64] = a1
@@ -5374,8 +5382,8 @@ test "w5_rt_glue_preload_cap_and_finish_checked_overflow" {
         defer RtC.mrt_free(a0)
         defer RtC.mrt_free(a1)
         defer RtC.mrt_free(a1_over)
-        let addrs: [u64; 16] = [0u64; 16]
-        let lens: [u64; 16] = [0u64; 16]
+        let addrs: [u64; 256] = [0u64; 256]
+        let lens: [u64; 256] = [0u64; 256]
         addrs[0u64] = a0
         lens[0u64] = c0.len()
         addrs[1u64] = a1
@@ -5394,12 +5402,12 @@ test "w5_rt_glue_preload_cap_and_finish_checked_overflow" {
         ensure_slots()
         let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
         let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
-        let prev_addrs: [u64; 16] = core.clot_addrs
-        let prev_lens: [u64; 16] = core.clot_lens
-        let prev_gens: [u64; 16] = core.clot_gens
+        let prev_addrs: [u64; 256] = core.clot_addrs
+        let prev_lens: [u64; 256] = core.clot_lens
+        let prev_gens: [u64; 256] = core.clot_gens
         core.clot_addrs = addrs
         core.clot_lens = lens
-        core.clot_gens = [0u64; 16]
+        core.clot_gens = [0u64; 256]
         core.last_error = ""
         std.hot.box_put<RuntimeCore>(ch, move core)
         let status: i64 = rt_query(wire.QUERY_CLOT_SECTION, pack.SECT_CONTENT_DEFS, 0u64, 0u64)
@@ -6119,9 +6127,9 @@ test "w6_rt_b3d_mc_version_and_clot_synced_before_on_init" {
             let bh: u64 = bridge_handle()
             let b_pre: HostBridge = std.hot.box_take<HostBridge>(bh)
             b_pre.mc_version = wire.MC_26_1_2
-            b_pre.clot_addrs = [0u64; 16]
-            b_pre.clot_lens = [0u64; 16]
-            b_pre.clot_gens = [0u64; 16]
+            b_pre.clot_addrs = [0u64; 256]
+            b_pre.clot_lens = [0u64; 256]
+            b_pre.clot_gens = [0u64; 256]
             std.hot.box_put<HostBridge>(bh, move b_pre)
 
             let c_pre: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
@@ -6155,9 +6163,9 @@ test "w6_rt_b3d_mc_version_and_clot_synced_before_on_init" {
             // (and before any hook dispatch).
             let b_stale: HostBridge = std.hot.box_take<HostBridge>(bh)
             b_stale.mc_version = wire.MC_26_1_2
-            b_stale.clot_addrs = [0u64; 16]
-            b_stale.clot_lens = [0u64; 16]
-            b_stale.clot_gens = [0u64; 16]
+            b_stale.clot_addrs = [0u64; 256]
+            b_stale.clot_lens = [0u64; 256]
+            b_stale.clot_gens = [0u64; 256]
             std.hot.box_put<HostBridge>(bh, move b_stale)
 
             assert rt_init(f_addr, 0u64) == 0i32
@@ -8295,9 +8303,9 @@ test "w9_rt_mcnt_merge_validates_magic_before_budget" {
         let a2: u64 = test_alloc_copy(img2.view_of())
         defer RtC.mrt_free(a2)
 
-        let addrs: [u64; 16] = [0u64; 16]
-        let lens: [u64; 16] = [0u64; 16]
-        let gens: [u64; 16] = [0u64; 16]
+        let addrs: [u64; 256] = [0u64; 256]
+        let lens: [u64; 256] = [0u64; 256]
+        let gens: [u64; 256] = [0u64; 256]
         addrs[0u64] = a_tag
         lens[0u64] = img_tag.len()
         addrs[1u64] = a_tiny
@@ -12639,9 +12647,9 @@ priv fn v99_build_mmdl2_bytes(state_count: u32) -> Vec<u8> {
 test "v99_rt_decode_32bit_item_meta_and_state_meta_flags" {
     provide { sys.SysC, RtC } {
         let frame: Vec<u8> = Vec.filled<u8>(wire.HOST_FRAME_BYTES, 0u8)
-        let z_addrs: [u64; 16] = [0u64; 16]
-        let z_lens: [u64; 16] = [0u64; 16]
-        let z_gens: [u64; 16] = [0u64; 16]
+        let z_addrs: [u64; 256] = [0u64; 256]
+        let z_lens: [u64; 256] = [0u64; 256]
+        let z_gens: [u64; 256] = [0u64; 256]
         let (px, pyz): (i32, i32) = w8_pack_pos64_pair(-12i32, 70i32, 19i32)
         let pos64: u64 = rt_i32_pair_to_u64(px, pyz)
         let payload: u32 = 0x123u32 | (0xABCu32 << 20u32)

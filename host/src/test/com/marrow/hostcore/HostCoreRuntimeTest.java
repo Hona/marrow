@@ -51,6 +51,7 @@ public final class HostCoreRuntimeTest {
             testIssues20And21S2cPollVanillaEffectsAndWarnOnce(tmp);
             testTrackV4TerrainHelpersAndFogEncoding(tmp);
             testOnWorldSaveSyncsWorldDirConfig(tmp);
+            testClotSlotLimit256AndOrderIndependentPackHash(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1001,6 +1002,174 @@ public final class HostCoreRuntimeTest {
         }
     }
 
+    private static byte[] buildClotWithMmet(int mcCode, long requiredPackHash) throws IOException {
+        byte[] ver = "0.3.3".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer mmet = ByteBuffer.allocate(VersionPolicy.MMET_HEADER_BYTES + ver.length)
+            .order(ByteOrder.LITTLE_ENDIAN);
+        mmet.putInt(0, VersionPolicy.FOURCC_MMET);
+        mmet.putInt(4, VersionPolicy.MMET_FORMAT_VERSION);
+        mmet.putInt(8, mcCode);
+        mmet.putInt(12, VersionPolicy.BMOD_ABI_VERSION);
+        mmet.putInt(16, 3);
+        mmet.putInt(20, VersionPolicy.NET_ABI_VERSION);
+        mmet.putLong(24, 0x8609CD4896C848AFL);
+        mmet.putLong(32, requiredPackHash);
+        mmet.putInt(40, 5141);
+        mmet.putInt(44, ver.length);
+        mmet.position(VersionPolicy.MMET_HEADER_BYTES);
+        mmet.put(ver);
+        byte[] mmetBytes = mmet.array();
+
+        // SECT_BIN_TABLES: 16-byte header (count=1) + 16-byte entry (fourcc, off, len, pad) + payload.
+        int entryOff = 32;
+        byte[] binSec = new byte[entryOff + mmetBytes.length];
+        Xxh64.putLe32(binSec, 0, 1);
+        Xxh64.putLe32(binSec, 16, VersionPolicy.FOURCC_MMET);
+        Xxh64.putLe32(binSec, 20, entryOff);
+        Xxh64.putLe32(binSec, 24, mmetBytes.length);
+        System.arraycopy(mmetBytes, 0, binSec, entryOff, mmetBytes.length);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(new byte[HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES]);
+        pad64(out);
+        int offGran = out.size() >>> 6;
+        out.write(binSec);
+        pad64(out);
+        byte[] img = out.toByteArray();
+        System.arraycopy("CLOTIMG1".getBytes(StandardCharsets.US_ASCII), 0, img, 0, 8);
+        Xxh64.putLe32(img, 8, 1);
+        Xxh64.putLe32(img, 12, 1);
+        HostCoreRuntime.putLe64(img, 16, img.length);
+        Xxh64.putLe32(img, 24, 0);
+        Xxh64.putLe32(img, 28, HostCoreRuntime.CLOT_MIN_SECTIONS);
+        int base = HostCoreRuntime.CLOT_HEADER_BYTES + HostCoreRuntime.SECT_BIN_TABLES * 16;
+        Xxh64.putLe32(img, base, offGran);
+        Xxh64.putLe32(img, base + 4, 1);
+        HostCoreRuntime.putLe64(img, base + 8, binSec.length);
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(img, 0, 32);
+        h.update(img, HostCoreRuntime.CLOT_HEADER_BYTES, img.length - HostCoreRuntime.CLOT_HEADER_BYTES);
+        System.arraycopy(h.digest(), 0, img, 32, 32);
+        return img;
+    }
+
+    private static void testClotSlotLimit256AndOrderIndependentPackHash(Path tmp) throws Exception {
+        checkEq(256, HostCoreRuntime.MAX_CLOT_SLOTS, "MAX_CLOT_SLOTS is 256");
+        checkEq(256, VirtualPackV2.MAX_SLOTS, "VirtualPackV2.MAX_SLOTS matches MAX_CLOT_SLOTS");
+
+        Path dir = Files.createDirectories(tmp.resolve("clot-slots-256"));
+        byte[] baseClot = buildClotWithMmet(HostAbi.MC_26_4_1, 0L);
+        List<Path> all258 = new ArrayList<Path>(258);
+        for (int i = 0; i < 258; i++) {
+            Path p = dir.resolve(String.format(Locale.ROOT, "mod-%03d.clot", i));
+            Files.write(p, baseClot);
+            all258.add(p);
+        }
+
+        // 1. Mounting 20 (> 16) and 256 .clot files succeeds without dropping any.
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, dir.resolve("game"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            List<Path> first20 = all258.subList(0, 20);
+            checkEq(20, rt.mountClots(first20), "mountClots mounts all 20 .clot files");
+            checkEq(20, rt.mountedClotCount(), "mountedClotCount == 20");
+            checkEq(20, rt.discoveredClotCount(), "discoveredClotCount == 20");
+            checkEq(first20.get(0).toAbsolutePath().toString(), b.configs.get("clot_path"), "slot 0 uses clot_path");
+            checkEq(first20.get(19).toAbsolutePath().toString(), b.configs.get("clot_path.19"), "slot 19 uses clot_path.19");
+
+            List<Path> first256 = all258.subList(0, 256);
+            checkEq(256, rt.mountClots(first256), "mountClots mounts all 256 .clot files");
+            checkEq(256, rt.mountedClotCount(), "mountedClotCount == 256");
+            checkEq(first256.get(255).toAbsolutePath().toString(), b.configs.get("clot_path.255"), "slot 255 uses clot_path.255");
+            for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                check(!"CLOT_SLOT_LIMIT".equals(e.code()), "no CLOT_SLOT_LIMIT at <= 256 slots");
+            }
+
+            // 2. Mounting 258 (> 256) fails closed with CLOT_SLOT_LIMIT ERROR naming every skipped file.
+            java.io.PrintStream prevErr = System.err;
+            ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+            IllegalStateException caught = null;
+            System.setErr(new java.io.PrintStream(errBuf, true, StandardCharsets.UTF_8));
+            try {
+                rt.mountClots(all258);
+            } catch (IllegalStateException ise) {
+                caught = ise;
+            } finally {
+                System.setErr(prevErr);
+            }
+            String errText = new String(errBuf.toByteArray(), StandardCharsets.UTF_8);
+            check(caught != null, "mountClots(258) throws IllegalStateException");
+            check(caught.getMessage().contains("258")
+                && caught.getMessage().contains("mod-256.clot")
+                && caught.getMessage().contains("mod-257.clot"),
+                "exception names total count and both skipped files");
+            check(errText.contains("[Marrow] ERROR:")
+                && errText.contains("CLOT_SLOT_LIMIT")
+                && errText.contains("mod-256.clot")
+                && errText.contains("mod-257.clot"),
+                "stderr prints [Marrow] ERROR naming both skipped files");
+            HostDiagRing.Entry limitEntry = null;
+            for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                if ("CLOT_SLOT_LIMIT".equals(e.code())) {
+                    limitEntry = e;
+                }
+            }
+            check(limitEntry != null && limitEntry.severity() == HostDiagRing.Severity.ERROR,
+                "CLOT_SLOT_LIMIT recorded at ERROR severity");
+            check(limitEntry.message().contains("258")
+                && limitEntry.message().contains("mod-256.clot")
+                && limitEntry.message().contains("mod-257.clot"),
+                "CLOT_SLOT_LIMIT diagnostic names total count and both skipped files");
+            checkEq(0, rt.mountedClotCount(), "overflow leaves mountedClotCount == 0");
+            checkEq(0, rt.discoveredClotCount(), "overflow leaves discoveredClotCount == 0");
+            checkEq(0L, rt.requiredPackHash(), "overflow leaves requiredPackHash == 0");
+
+            // 3. requiredPackHash is independent of mount order and distinct for different sets/duplicates.
+            long hashA = 0x1111_2222_3333_4444L;
+            long hashB = 0xF000_0000_0000_0001L; // high bit set to exercise unsigned sort
+            long hashC = 0x0123_4567_89AB_CDEFL;
+            Path clotA = dir.resolve("hash-a.clot");
+            Path clotB = dir.resolve("hash-b.clot");
+            Path clotC = dir.resolve("hash-c.clot");
+            Path clotClient = dir.resolve("hash-client.clot");
+            Files.write(clotA, buildClotWithMmet(HostAbi.MC_26_4_1, hashA));
+            Files.write(clotB, buildClotWithMmet(HostAbi.MC_26_4_1, hashB));
+            Files.write(clotC, buildClotWithMmet(HostAbi.MC_26_4_1, hashC));
+            Files.write(clotClient, buildClotWithMmet(HostAbi.MC_26_4_1, 0L));
+
+            rt.mountClots(Collections.singletonList(clotA));
+            long hA = rt.requiredPackHash();
+            checkEq(hashA, hA, "single .clot preserves exact requiredPackHash");
+
+            rt.mountClots(Arrays.asList(clotA, clotB, clotC));
+            long hAbc = rt.requiredPackHash();
+            rt.mountClots(Arrays.asList(clotC, clotA, clotB));
+            long hCab = rt.requiredPackHash();
+            rt.mountClots(Arrays.asList(clotB, clotC, clotA));
+            long hBca = rt.requiredPackHash();
+            rt.mountClots(Arrays.asList(clotB, clotClient, clotA, clotC));
+            long hWithClient = rt.requiredPackHash();
+            check(hAbc != 0L, "combined requiredPackHash is non-zero");
+            checkEq(hAbc, hCab, "requiredPackHash [a,b,c] == [c,a,b]");
+            checkEq(hAbc, hBca, "requiredPackHash [a,b,c] == [b,c,a]");
+            checkEq(hAbc, hWithClient, "client-only .clot (hash 0) does not alter requiredPackHash");
+
+            rt.mountClots(Arrays.asList(clotA, clotA));
+            long hAa = rt.requiredPackHash();
+            check(hAa != hA && hAa != 0L, "requiredPackHash [a,a] differs from [a] and is non-zero");
+
+            rt.mountClots(Arrays.asList(clotA, clotB));
+            long hAb = rt.requiredPackHash();
+            rt.mountClots(Arrays.asList(clotA, clotC));
+            long hAc = rt.requiredPackHash();
+            check(hAb != hAc, "requiredPackHash [a,b] differs from [a,c]");
+
+            long hAllOnesDup = HostCoreRuntime.combineRequiredPackHashes(new long[] { -1L, -1L }, 2);
+            check(hAllOnesDup != 0L && hAllOnesDup != -1L, "[-1L, -1L] does not fold to 0L or -1L");
+        } finally {
+            rt.shutdown();
+        }
+    }
     private static void deleteRecursive(Path root) throws IOException {
         if (root == null || !Files.exists(root)) return;
         Files.walkFileTree(root, new SimpleFileVisitor<Path>() {

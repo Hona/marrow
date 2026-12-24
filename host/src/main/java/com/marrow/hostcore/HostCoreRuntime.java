@@ -60,8 +60,8 @@ import java.util.zip.ZipFile;
  * contention.
  */
 public final class HostCoreRuntime {
-    /** Maximum number of mounted {@code .clot} image slots ({@code 0..15}). */
-    public static final int MAX_CLOT_SLOTS = 16;
+    /** Maximum number of mounted {@code .clot} image slots ({@code 0..255}). */
+    public static final int MAX_CLOT_SLOTS = 256;
 
     /** Maximum byte size for streamed Minecraft font PNG textures (2 MiB, supporting HD 512x512 packs). */
     public static final int MAX_FONT_PNG_BYTES = 2_097_152;
@@ -2282,17 +2282,22 @@ public final class HostCoreRuntime {
     }
 
     /**
-     * Parses a {@link File#pathSeparator}-delimited {@code -Dmarrow.clot} property (up to 16 slots),
+     * Parses a {@link File#pathSeparator}-delimited {@code -Dmarrow.clot} property (up to 256 slots),
      * falling back to {@code gameDir/pack.clot} or {@code gameDir/.marrow/pack.clot} when blank,
      * and mounts each file into the native backend if bound.
      *
      * @return number of {@code .clot} images mounted (when bound) or discovered on disk (when unbound).
+     * @throws IllegalStateException if more than {@link #MAX_CLOT_SLOTS} existing {@code .clot} files are supplied.
      */
     public synchronized int mountClots(String clotProp) {
         return mountClots(resolveClotPaths(clotProp));
     }
 
-    /** Mounts up to {@link #MAX_CLOT_SLOTS} (16) {@code .clot} files in slot order {@code 0..15}. */
+    /**
+     * Mounts up to {@link #MAX_CLOT_SLOTS} (256) {@code .clot} files in slot order {@code 0..255}.
+     * Fails closed with {@link IllegalStateException} and records {@code CLOT_SLOT_LIMIT} naming
+     * every skipped file when more than {@link #MAX_CLOT_SLOTS} existing files are supplied.
+     */
     public synchronized int mountClots(List<Path> paths) {
         Arrays.fill(mountedClots, null);
         Arrays.fill(discoveredClots, null);
@@ -2306,25 +2311,43 @@ public final class HostCoreRuntime {
             return 0;
         }
         long t0 = System.nanoTime();
-        int disc = 0;
-        int mounted = 0;
+        List<Path> existing = new ArrayList<Path>(paths.size());
         for (int i = 0; i < paths.size(); i++) {
             Path p = paths.get(i);
             if (p == null) {
                 continue;
-            }
-            if (disc >= MAX_CLOT_SLOTS) {
-                diagRing.warn(
-                    "CLOT_SLOT_LIMIT",
-                    "Ignoring clot beyond " + MAX_CLOT_SLOTS + " slots: " + p
-                );
-                break;
             }
             Path abs = p.toAbsolutePath();
             if (!Files.isRegularFile(abs)) {
                 diagRing.warn("CLOT_MISSING", "Clot file not found: " + abs);
                 continue;
             }
+            existing.add(abs);
+        }
+        if (existing.size() > MAX_CLOT_SLOTS) {
+            int skippedCount = existing.size() - MAX_CLOT_SLOTS;
+            StringBuilder sb = new StringBuilder();
+            sb.append("Pack has ").append(existing.size())
+                .append(" .clot files, exceeding the ").append(MAX_CLOT_SLOTS)
+                .append("-slot limit; refusing to start with ").append(skippedCount)
+                .append(" skipped file(s): ");
+            for (int i = MAX_CLOT_SLOTS; i < existing.size(); i++) {
+                if (i > MAX_CLOT_SLOTS) {
+                    sb.append(", ");
+                }
+                sb.append(existing.get(i));
+            }
+            String msg = sb.toString();
+            diagRing.error("CLOT_SLOT_LIMIT", msg);
+            System.err.println("[Marrow] ERROR: CLOT_SLOT_LIMIT: " + msg);
+            throw new IllegalStateException(msg);
+        }
+        int disc = 0;
+        int mounted = 0;
+        long[] reqHashes = new long[existing.size()];
+        int reqHashCount = 0;
+        for (int i = 0; i < existing.size(); i++) {
+            Path abs = existing.get(i);
             long clotReqHash = 0L;
             try {
                 byte[] mmetRaw = ClotReader.readBinSubtable(abs, VersionPolicy.FOURCC_MMET);
@@ -2345,7 +2368,7 @@ public final class HostCoreRuntime {
                 diagRing.warn("CLOT_MMET_READ_FAIL", "Could not read MMET from " + abs + ": " + e.getMessage());
             }
             if (clotReqHash != 0L) {
-                requiredPackHash = Long.rotateLeft(requiredPackHash, 13) ^ clotReqHash;
+                reqHashes[reqHashCount++] = clotReqHash;
             }
             int discSlot = disc++;
             discoveredClots[discSlot] = abs;
@@ -2370,6 +2393,7 @@ public final class HostCoreRuntime {
                 mountVirtualPackSlot(discSlot, abs);
             }
         }
+        requiredPackHash = combineRequiredPackHashes(reqHashes, reqHashCount);
         discoveredClotCount = disc;
         mountedClotCount = mounted;
         if (mounted > 0) {
@@ -2377,6 +2401,35 @@ public final class HostCoreRuntime {
             syncHooksMask();
         }
         return backend.isBound() ? mounted : disc;
+    }
+
+    /**
+     * Combines non-zero per-{@code .clot} {@code required_pack_hash} values independently of mount
+     * order by sorting {@code hashes[0..count)} with {@link Long#compareUnsigned(long, long)}
+     * before folding. Preserves the exact value for a single {@code .clot} and never folds a
+     * non-empty set down to {@code 0L} (which disables the multiplayer pack check).
+     */
+    static long combineRequiredPackHashes(long[] hashes, int count) {
+        if (count <= 0) {
+            return 0L;
+        }
+        if (count == 1) {
+            return hashes[0];
+        }
+        for (int i = 1; i < count; i++) {
+            long key = hashes[i];
+            int j = i - 1;
+            while (j >= 0 && Long.compareUnsigned(hashes[j], key) > 0) {
+                hashes[j + 1] = hashes[j];
+                j--;
+            }
+            hashes[j + 1] = key;
+        }
+        long combined = 0L;
+        for (int i = 0; i < count; i++) {
+            combined = Long.rotateLeft(combined, 13) ^ hashes[i];
+        }
+        return combined == 0L ? 1L : combined;
     }
 
     private void mountVirtualPackSlot(int slot, Path clotPath) {
@@ -2415,7 +2468,7 @@ public final class HostCoreRuntime {
         return out;
     }
 
-    /** Splits a path-separated clot list into trimmed non-empty segments (preserving entries beyond 16 so callers can warn). */
+    /** Splits a path-separated clot list into trimmed non-empty segments (preserving entries beyond {@link #MAX_CLOT_SLOTS} so callers can report every skipped file). */
     public static List<String> splitClotPaths(String prop, String sep) {
         if (prop == null || prop.trim().isEmpty() || sep == null || sep.isEmpty()) {
             return Collections.emptyList();

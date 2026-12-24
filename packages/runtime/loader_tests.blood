@@ -2269,9 +2269,9 @@ test "clot_slots_recipe_count_sums_all_slots_and_fails_closed_on_later_stale_slo
         sys.SysC.msys_mem_write(a1, raw_none.view_of())
         sys.SysC.msys_mem_write(a2, raw_many.view_of())
 
-        let addrs: [u64; 16] = [0u64; 16]
-        let lens: [u64; 16] = [0u64; 16]
-        let gens: [u64; 16] = [0u64; 16]
+        let addrs: [u64; 256] = [0u64; 256]
+        let lens: [u64; 256] = [0u64; 256]
+        let gens: [u64; 256] = [0u64; 256]
         assert clot_slots_recipe_count(addrs, lens, gens) == CLOT_COPY_MISS
 
         addrs[1u64] = a1
@@ -2597,9 +2597,9 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
         big_sec[0u64] = 0x11u8
         big_sec[big_len - 1u64] = 0x99u8
         let b4: HostBridge = std.hot.box_take<HostBridge>(bh)
-        b4.clot_addrs = [0u64; 16]
-        b4.clot_lens = [0u64; 16]
-        b4.clot_gens = [0u64; 16]
+        b4.clot_addrs = [0u64; 256]
+        b4.clot_lens = [0u64; 256]
+        b4.clot_gens = [0u64; 256]
         b4.sim.clot_sections.insert(11u8, move big_sec)
         std.hot.box_put<HostBridge>(bh, move b4)
         let big_probe: [u8; 0] = []
@@ -2627,9 +2627,9 @@ test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
         defer RtC.mrt_free(pm)
         defer RtC.mrt_free(pa)
         defer RtC.mrt_free(pb)
-        let m_addrs: [u64; 16] = [0u64; 16]
-        let m_lens: [u64; 16] = [0u64; 16]
-        let m_gens: [u64; 16] = [0u64; 16]
+        let m_addrs: [u64; 256] = [0u64; 256]
+        let m_lens: [u64; 256] = [0u64; 256]
+        let m_gens: [u64; 256] = [0u64; 256]
         m_addrs[0u64] = pm
         m_lens[0u64] = raw_mtag.len()
         m_addrs[1u64] = pa
@@ -3701,7 +3701,7 @@ test "loader_find_free_slot_run_teardown_quarantine_and_simhost_port_unregister"
         ldr.quarantined_count = 1u32
         let ah: u64 = rt_gl_aux_ensure_slot()
         let aux0: RtGlAux = std.hot.box_take<RtGlAux>(ah)
-        aux0.clot_meta_owner[12u64] = 2u8
+        aux0.clot_meta_owner[12u64] = 255u16
         std.hot.box_put<RtGlAux>(ah, move aux0)
 
         let sib3: [FusedSiblingEntry; 3] = [
@@ -3753,8 +3753,8 @@ test "loader_find_free_slot_run_teardown_quarantine_and_simhost_port_unregister"
 
         // Simulate clot_meta_owner on tail slots 15..16, then unload via sibling slot 16.
         let aux1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
-        aux1.clot_meta_owner[15u64] = 0u8
-        aux1.clot_meta_owner[16u64] = 0u8
+        aux1.clot_meta_owner[15u64] = 0u16
+        aux1.clot_meta_owner[16u64] = 0u16
         std.hot.box_put<RtGlAux>(ah, move aux1)
         assert unload_bmod_slot(mut ldr, 16u32)
         assert !unload_bmod_slot(mut ldr, 256u32)
@@ -8059,9 +8059,9 @@ test "f1_clot_slots_merge_mrc2_signed_compact_mixed_and_single_slot" {
         defer RtC.mrt_free(p2)
 
         // Single-slot fast path returns exact verbatim bytes.
-        let addrs: [u64; 16] = [0u64; 16]
-        let lens: [u64; 16] = [0u64; 16]
-        let gens: [u64; 16] = [0u64; 16]
+        let addrs: [u64; 256] = [0u64; 256]
+        let lens: [u64; 256] = [0u64; 256]
+        let gens: [u64; 256] = [0u64; 256]
         addrs[0u64] = p0
         lens[0u64] = c0.len()
         let single_len: i64 = clot_slots_copy_section(addrs, lens, gens, pack.SECT_RECIPE_GRAPH, mut probe)
@@ -8104,9 +8104,9 @@ test "f1_clot_slots_merge_mrc2_signed_compact_mixed_and_single_slot" {
         defer RtC.mrt_free(pa)
         defer RtC.mrt_free(pb)
         defer RtC.mrt_free(pc)
-        let d_addrs: [u64; 16] = [0u64; 16]
-        let d_lens: [u64; 16] = [0u64; 16]
-        let d_gens: [u64; 16] = [0u64; 16]
+        let d_addrs: [u64; 256] = [0u64; 256]
+        let d_lens: [u64; 256] = [0u64; 256]
+        let d_gens: [u64; 256] = [0u64; 256]
         d_addrs[0u64] = pa
         d_lens[0u64] = ca.len()
         d_addrs[1u64] = pb
@@ -8127,9 +8127,9 @@ test "f1_clot_slots_merge_mrc2_signed_compact_mixed_and_single_slot" {
         assert bytes_to_str(dmbuf.view_of()[rec50_po..rec50_po + rec50_pl]) == "{\"src\":\"a\"}"
 
         // Mixed signed + compact emits a valid 128-byte BLAKE3-signed MRC2 containing both recipes & patterns.
-        let x_addrs: [u64; 16] = [0u64; 16]
-        let x_lens: [u64; 16] = [0u64; 16]
-        let x_gens: [u64; 16] = [0u64; 16]
+        let x_addrs: [u64; 256] = [0u64; 256]
+        let x_lens: [u64; 256] = [0u64; 256]
+        let x_gens: [u64; 256] = [0u64; 256]
         x_addrs[0u64] = p0
         x_lens[0u64] = c0.len()
         x_addrs[1u64] = pa
@@ -8163,9 +8163,9 @@ test "f1_clot_slots_merge_mloc2_mlc2_dp_and_mloc1" {
         defer RtC.mrt_free(pb)
         defer RtC.mrt_free(pf)
 
-        let addrs: [u64; 16] = [0u64; 16]
-        let lens: [u64; 16] = [0u64; 16]
-        let gens: [u64; 16] = [0u64; 16]
+        let addrs: [u64; 256] = [0u64; 256]
+        let lens: [u64; 256] = [0u64; 256]
+        let gens: [u64; 256] = [0u64; 256]
         addrs[0u64] = pa
         lens[0u64] = ca.len()
         addrs[1u64] = pb
@@ -8191,9 +8191,9 @@ test "f1_clot_slots_merge_mloc2_mlc2_dp_and_mloc1" {
         let pen: u64 = test_alloc_copy(cen.view_of())
         defer RtC.mrt_free(pde)
         defer RtC.mrt_free(pen)
-        let d_addrs: [u64; 16] = [0u64; 16]
-        let d_lens: [u64; 16] = [0u64; 16]
-        let d_gens: [u64; 16] = [0u64; 16]
+        let d_addrs: [u64; 256] = [0u64; 256]
+        let d_lens: [u64; 256] = [0u64; 256]
+        let d_gens: [u64; 256] = [0u64; 256]
         d_addrs[0u64] = pde
         d_lens[0u64] = cde.len()
         d_addrs[1u64] = pen
@@ -8211,9 +8211,9 @@ test "f1_clot_slots_merge_mloc2_mlc2_dp_and_mloc1" {
         let cm1: Vec<u8> = lt_make_single_section_clot(pack.SECT_LOCALIZATION, 1u32, m1.view_of())
         let pm1: u64 = test_alloc_copy(cm1.view_of())
         defer RtC.mrt_free(pm1)
-        let x_addrs: [u64; 16] = [0u64; 16]
-        let x_lens: [u64; 16] = [0u64; 16]
-        let x_gens: [u64; 16] = [0u64; 16]
+        let x_addrs: [u64; 256] = [0u64; 256]
+        let x_lens: [u64; 256] = [0u64; 256]
+        let x_gens: [u64; 256] = [0u64; 256]
         x_addrs[0u64] = pm1
         x_lens[0u64] = cm1.len()
         x_addrs[1u64] = pa
@@ -8228,9 +8228,9 @@ test "f1_clot_slots_merge_mloc2_mlc2_dp_and_mloc1" {
         assert lt_f1_mlc2_lookup(xbuf.view_of(), "en_us", "item.demo.shared") == .Some("FromA")
         assert lt_f1_mlc2_lookup(xbuf.view_of(), "de_de", "item.demo.g") == .Some("Hallo")
         // Single-slot MLOC v1 stays verbatim; stale mmap generation returns CLOT_COPY_STALE (-2).
-        let s_addrs: [u64; 16] = [0u64; 16]
-        let s_lens: [u64; 16] = [0u64; 16]
-        let s_gens: [u64; 16] = [0u64; 16]
+        let s_addrs: [u64; 256] = [0u64; 256]
+        let s_lens: [u64; 256] = [0u64; 256]
+        let s_gens: [u64; 256] = [0u64; 256]
         s_addrs[0u64] = pm1
         s_lens[0u64] = cm1.len()
         assert clot_slots_copy_section(s_addrs, s_lens, s_gens, pack.SECT_LOCALIZATION, mut probe) == m1.len().to_i64()

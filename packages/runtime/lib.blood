@@ -858,7 +858,7 @@ priv fn ensure_mod_meta_len(mut core: RuntimeCore, mut b: HostBridge, target_len
 
 priv fn find_free_clot_meta_slot(
     core: RuntimeCore,
-    owners: [u8; 256],
+    owners: [u16; 256],
     reserved: [bool; 256],
     mod_ids: [str],
     start: u32,
@@ -1013,7 +1013,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
             {
                 let target: u32 = bmod_slot + k.to_u32()
                 let tidx: u64 = target.to_u64()
-                aux.clot_meta_owner[tidx] = cs.to_u8()
+                aux.clot_meta_owner[tidx] = cs.to_u16()
                 ensure_mod_meta_len(mut core, mut b, tidx + 1u64)
                 b.mods[tidx].id = entries[k].id.clone()
                 if is_per_slot && tidx < core.loader.slots.len() {
@@ -1050,7 +1050,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
                 }
                 let tidx: u64 = target.to_u64()
                 next_hint = target + 1u32
-                aux.clot_meta_owner[tidx] = cs.to_u8()
+                aux.clot_meta_owner[tidx] = cs.to_u16()
                 core.agent.mod_enabled[tidx] = sibling_enabled
                 core.agent.mod_last_us[tidx] = 0u32
                 ensure_mod_meta_len(mut core, mut b, tidx + 1u64)
@@ -1512,9 +1512,9 @@ priv fn rt_unpack_pos64(pos64: u64) -> (i32, i32, i32) {
 }
 
 priv fn rt_resolve_block_hash(
-    clot_addrs: [u64; 16],
-    clot_lens: [u64; 16],
-    clot_gens: [u64; 16],
+    clot_addrs: [u64; 256],
+    clot_lens: [u64; 256],
+    clot_gens: [u64; 256],
     def_id: u32,
 ) -> u64 needs { sys.SysC, RtC } {
     // Wire defId == 0 is reserved strictly for vanilla/unresolved blocks;
@@ -1566,9 +1566,9 @@ priv fn rt_decode_server_event(
     ev: wire.EventRecord,
     frame_bytes: [u8],
     player_entity: u64,
-    clot_addrs: [u64; 16],
-    clot_lens: [u64; 16],
-    clot_gens: [u64; 16],
+    clot_addrs: [u64; 256],
+    clot_lens: [u64; 256],
+    clot_gens: [u64; 256],
 ) -> (u64, marrow.EventContext) needs { sys.SysC, RtC } {
     let ctx: marrow.EventContext = marrow.event_context_empty()
     let ent: u64 = if player_entity != 0u64 {
@@ -4149,7 +4149,7 @@ priv fn rt_shader_host_active(core: RuntimeCore) -> bool needs { sys.SysC, RtC }
                     }
                 } else if h_aux != 0u64 {
                     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h_aux)
-                    let owner_cs: u8 = aux.clot_meta_owner[s]
+                    let owner_cs: u16 = aux.clot_meta_owner[s]
                     let owner_bmod: u32 = if owner_cs != RT_CLOT_META_NONE && owner_cs.to_u32() < MAX_MMAP_SLOTS {
                         aux.clot_bmod_slot[owner_cs.to_u64()]
                     } else {
@@ -5749,8 +5749,8 @@ priv fn atlas_ensure_slot_page(
 
 priv fn atlas_cache_read_sprite(
     mut cache: SlotAtlasCache,
-    addrs: [u64; 16],
-    lens: [u64; 16],
+    addrs: [u64; 256],
+    lens: [u64; 256],
     vfs_path: str,
 ) -> Option<image.RgbaImage> needs { sys.SysC } {
     atlas_cache_ensure_slots(mut cache)
@@ -5777,8 +5777,8 @@ priv fn atlas_cache_read_sprite(
 
 priv fn atlas_cache_read_sprite_by_key(
     mut cache: SlotAtlasCache,
-    addrs: [u64; 16],
-    lens: [u64; 16],
+    addrs: [u64; 256],
+    lens: [u64; 256],
     sprite_key: u64,
 ) -> Option<image.RgbaImage> needs { sys.SysC } {
     if sprite_key == 0u64 {
@@ -5807,8 +5807,8 @@ priv fn atlas_cache_read_sprite_by_key(
 }
 
 priv fn clot_read_png_rgba8(
-    addrs: [u64; 16],
-    lens: [u64; 16],
+    addrs: [u64; 256],
+    lens: [u64; 256],
     mut cache: SlotAtlasCache,
     vfs_path: str,
 ) -> Option<image.RgbaImage> needs { sys.SysC } {
@@ -5830,8 +5830,8 @@ priv fn clot_read_png_rgba8(
 
 priv fn try_register_clot_icon(
     mut ctx: ui.UiContext,
-    addrs: [u64; 16],
-    lens: [u64; 16],
+    addrs: [u64; 256],
+    lens: [u64; 256],
     mut cache: SlotAtlasCache,
     key_a: u64,
     key_b: u64,
@@ -5869,8 +5869,8 @@ priv fn try_register_clot_icon(
 
 priv fn try_register_clot_sprite(
     mut ctx: ui.UiContext,
-    addrs: [u64; 16],
-    lens: [u64; 16],
+    addrs: [u64; 256],
+    lens: [u64; 256],
     mut cache: SlotAtlasCache,
     vfs_path: str,
     mut sprite_count: u32,
@@ -5897,8 +5897,8 @@ priv fn try_register_clot_sprite(
 
 priv fn preload_clot_priority_icons(
     mut ctx: ui.UiContext,
-    addrs: [u64; 16],
-    lens: [u64; 16],
+    addrs: [u64; 256],
+    lens: [u64; 256],
     mut cache: SlotAtlasCache,
     mut icon_count: u32,
 ) needs { sys.SysC } {
@@ -6083,8 +6083,8 @@ priv fn parse_asset_icon_path_bytes(raw: [u8]) -> Option<(u64, u64, u64, u64, u8
 
 priv fn preload_clot_gui_sprite(
     mut ctx: ui.UiContext,
-    addrs: [u64; 16],
-    lens: [u64; 16],
+    addrs: [u64; 256],
+    lens: [u64; 256],
     mut cache: SlotAtlasCache,
     move p: str,
     mut seen_paths: Map<str, bool>,
@@ -6102,8 +6102,8 @@ priv fn preload_clot_gui_sprite(
 /// any other the first time it is drawn.
 priv fn preload_clot_gui_sprites(
     mut ctx: ui.UiContext,
-    addrs: [u64; 16],
-    lens: [u64; 16],
+    addrs: [u64; 256],
+    lens: [u64; 256],
     mut cache: SlotAtlasCache,
     mut sprite_count: u32,
 ) needs { sys.SysC } {
@@ -7092,9 +7092,9 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     core.gl_attempted = false
     core.clot_addr = 0u64
     core.clot_len = 0u64
-    core.clot_addrs = [0u64; 16]
-    core.clot_lens = [0u64; 16]
-    core.clot_gens = [0u64; 16]
+    core.clot_addrs = [0u64; 256]
+    core.clot_lens = [0u64; 256]
+    core.clot_gens = [0u64; 256]
     core.active_hooks_mask = 0u64
     core.active_caps_mask = 0u64
     core.mod_count = BUILTIN_MOD_COUNT
@@ -7142,14 +7142,14 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     defer std.hot.box_put<HostBridge>(bh, move b)
     b.clot_addr = 0u64
     b.clot_len = 0u64
-    b.clot_addrs = [0u64; 16]
-    b.clot_lens = [0u64; 16]
-    b.clot_gens = [0u64; 16]
+    b.clot_addrs = [0u64; 256]
+    b.clot_lens = [0u64; 256]
+    b.clot_gens = [0u64; 256]
     b.cached_clot_addr = 0u64
     b.cached_clot_len = 0u64
-    b.cached_clot_addrs = [0u64; 16]
-    b.cached_clot_lens = [0u64; 16]
-    b.cached_clot_gens = [0u64; 16]
+    b.cached_clot_addrs = [0u64; 256]
+    b.cached_clot_lens = [0u64; 256]
+    b.cached_clot_gens = [0u64; 256]
     b.frame_addr = 0u64
     b.is_headless_sim = true
     b.ring_routes = ring_routes_empty()
@@ -8657,9 +8657,9 @@ priv fn rt_query_write_clot_span(
 }
 
 priv fn clot_slots_merge_content_defs(
-    addrs: [u64; 16],
-    lens: [u64; 16],
-    gens: [u64; 16],
+    addrs: [u64; 256],
+    lens: [u64; 256],
+    gens: [u64; 256],
     max_bytes: u64,
 ) -> ContentMergeResult needs { sys.SysC } {
     let blobs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
@@ -8723,9 +8723,9 @@ priv fn clot_slots_merge_content_defs(
 }
 
 priv fn query_clot_content_defs_with_limits(
-    addrs: [u64; 16],
-    lens: [u64; 16],
-    gens: [u64; 16],
+    addrs: [u64; 256],
+    lens: [u64; 256],
+    gens: [u64; 256],
     out_ptr: u64,
     out_len: u64,
     merge_budget: u64,
@@ -8791,13 +8791,13 @@ priv fn query_clot_content_defs_with_limits(
 }
 
 priv fn query_clot_content_defs_with_budget(
-    addrs: [u64; 16],
-    lens: [u64; 16],
+    addrs: [u64; 256],
+    lens: [u64; 256],
     out_ptr: u64,
     out_len: u64,
     merge_budget: u64,
 ) -> i64 needs { sys.SysC, RtC } {
-    let zero_gens: [u64; 16] = [0u64; 16]
+    let zero_gens: [u64; 256] = [0u64; 256]
     query_clot_content_defs_with_limits(
         addrs,
         lens,
@@ -8809,8 +8809,8 @@ priv fn query_clot_content_defs_with_budget(
 }
 
 priv fn query_clot_content_defs(
-    addrs: [u64; 16],
-    lens: [u64; 16],
+    addrs: [u64; 256],
+    lens: [u64; 256],
     out_ptr: u64,
     out_len: u64,
 ) -> i64 needs { sys.SysC, RtC } {

@@ -1012,9 +1012,9 @@ test "clot_slots_recipe_count and clot_slots_copy_bin_subtable check mmap gen an
             sys.SysC.msys_mmap_close(slot_b)
         }
 
-        let addrs: [u64; 16] = [0u64; 16]
-        let lens: [u64; 16] = [0u64; 16]
-        let gens: [u64; 16] = [0u64; 16]
+        let addrs: [u64; 256] = [0u64; 256]
+        let lens: [u64; 256] = [0u64; 256]
+        let gens: [u64; 256] = [0u64; 256]
         let empty: [u8; 0] = []
         let out: [u8; 16] = [0u8; 16]
         assert clot_slots_recipe_count(addrs, lens, gens) == CLOT_COPY_MISS
@@ -1062,9 +1062,9 @@ test "clot_slots_recipe_count and clot_slots_copy_bin_subtable check mmap gen an
         assert syn_addr != 0u64
         defer RtC.mrt_free(syn_addr)
         sys.SysC.msys_mem_write(syn_addr, syn_raw.view_of())
-        let s_addrs: [u64; 16] = [0u64; 16]
-        let s_lens: [u64; 16] = [0u64; 16]
-        let s_gens: [u64; 16] = [0u64; 16]
+        let s_addrs: [u64; 256] = [0u64; 256]
+        let s_lens: [u64; 256] = [0u64; 256]
+        let s_gens: [u64; 256] = [0u64; 256]
         s_addrs[0u64] = syn_addr
         s_lens[0u64] = syn_raw.len()
         assert clot_slots_recipe_count(s_addrs, s_lens, s_gens) == 13i64

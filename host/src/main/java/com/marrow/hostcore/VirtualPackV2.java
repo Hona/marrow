@@ -61,7 +61,7 @@ import java.util.function.BiConsumer;
  * snapshot.
  */
 public final class VirtualPackV2 {
-    /** Maximum number of mounted {@code .clot} slots ({@code 0..15}). */
+    /** Maximum number of mounted {@code .clot} slots ({@code 0..255}). */
     public static final int MAX_SLOTS = HostCoreRuntime.MAX_CLOT_SLOTS;
 
     /** {@code .clot} section index for the sorted {@code xxh64} SoA asset index. */
@@ -786,7 +786,7 @@ public final class VirtualPackV2 {
 
     /**
      * Mounts raw immutable {@code SECT_ASSET_VFS} and {@code SECT_DATA_ARENA} byte arrays into
-     * {@code slot} ({@code 0..15}). Callers must not mutate the supplied arrays after mounting.
+     * {@code slot} ({@code 0..255}). Callers must not mutate the supplied arrays after mounting.
      *
      * @throws IllegalArgumentException if {@code slot} is out of range, {@code assetVfs} is not a
      *                                  multiple of 32 bytes, or its {@code xxh64} column is not
@@ -812,7 +812,7 @@ public final class VirtualPackV2 {
 
     /**
      * Mounts immutable {@link OffHeapRegion} views of {@code SECT_ASSET_VFS} and
-     * {@code SECT_DATA_ARENA} into {@code slot} ({@code 0..15}).
+     * {@code SECT_DATA_ARENA} into {@code slot} ({@code 0..255}).
      *
      * @throws IllegalArgumentException if {@code slot} is out of range, {@code assetVfs} size is
      *                                  not a multiple of 32 bytes or exceeds {@link #MAX_SECTION_BYTES},
@@ -933,7 +933,7 @@ public final class VirtualPackV2 {
         }
     }
 
-    /** Unmounts {@code slot} ({@code 0..15}) and invalidates the cached namespace/path index. */
+    /** Unmounts {@code slot} ({@code 0..255}) and invalidates the cached namespace/path index. */
     public void unmountSlot(int slot) {
         checkSlotIndex(slot);
         installSlot(slot, null);
@@ -995,7 +995,7 @@ public final class VirtualPackV2 {
         return s != null ? s.count : 0;
     }
 
-    /** Returns the number of currently mounted slots across {@code 0..15}. */
+    /** Returns the number of currently mounted slots across {@code 0..255}. */
     public int mountedSlotCount() {
         Slot[] snap = slotsSnapshot;
         int n = 0;
@@ -1008,7 +1008,7 @@ public final class VirtualPackV2 {
     }
 
     /**
-     * Looks up a client resource ({@code assets/<namespace>/<path>}) across slots {@code 0..15}.
+     * Looks up a client resource ({@code assets/<namespace>/<path>}) across slots {@code 0..255}.
      * Returns {@code null} if missing or if {@code namespace}/{@code path} fails validation.
      */
     public byte[] getResource(String namespace, String path) {
@@ -1017,7 +1017,7 @@ public final class VirtualPackV2 {
 
     /**
      * Looks up a resource in either {@code assets/} ({@code isServerData == false}) or
-     * {@code data/} ({@code isServerData == true}) across slots {@code 0..15} with slot-0
+     * {@code data/} ({@code isServerData == true}) across slots {@code 0..255} with slot-0
      * precedence.
      *
      * <p>Within each slot for {@code assets/} lookups, resolution tries:
@@ -1270,7 +1270,7 @@ public final class VirtualPackV2 {
     }
 
     /**
-     * Looks up a raw VFS key directly across slots {@code 0..15} after validating with
+     * Looks up a raw VFS key directly across slots {@code 0..255} after validating with
      * {@link #isSafeKey(String)}. Returns {@code null} if invalid or missing.
      */
     public byte[] getRaw(String key) {
@@ -1282,7 +1282,7 @@ public final class VirtualPackV2 {
 
     /**
      * Resolves a root resource (such as {@code "pack.mcmeta"} or {@code "sub", "ok.txt"})
-     * across slots {@code 0..15}. Every segment is validated with {@link #isSafeSegment(String)}.
+     * across slots {@code 0..255}. Every segment is validated with {@link #isSafeSegment(String)}.
      * When {@code names} resolves to {@code "pack.mcmeta"} and no slot supplies non-empty
      * metadata, returns a defensive copy of the canonical synthesized {@code pack.mcmeta}.
      */
@@ -1327,7 +1327,7 @@ public final class VirtualPackV2 {
     /**
      * Returns an unmodifiable, deterministically sorted set of valid namespaces for either
      * client assets ({@code isServerData == false}) or server data ({@code isServerData == true})
-     * across all mounted slots {@code 0..15}.
+     * across all mounted slots {@code 0..255}.
      */
     public Set<String> getNamespaces(boolean isServerData) {
         IndexSnapshot idx = ensureIndex();
@@ -1336,7 +1336,7 @@ public final class VirtualPackV2 {
 
     /**
      * Lists client ({@code assets/}) resources under {@code namespace} matching {@code prefix}
-     * in lexicographic order, deduplicated across slots {@code 0..15} with slot-0 payload
+     * in lexicographic order, deduplicated across slots {@code 0..255} with slot-0 payload
      * precedence.
      */
     public void listResources(String namespace, String prefix, BiConsumer<String, byte[]> out) {
@@ -1346,7 +1346,7 @@ public final class VirtualPackV2 {
     /**
      * Lists resources in {@code assets/} ({@code isServerData == false}) or {@code data/}
      * ({@code isServerData == true}) under {@code namespace} matching {@code prefix} in
-     * lexicographic order, deduplicated across slots {@code 0..15} with slot-0 payload
+     * lexicographic order, deduplicated across slots {@code 0..255} with slot-0 payload
      * precedence.
      *
      * <p>When {@code prefix} is {@code null} or empty, all resources in {@code namespace} are

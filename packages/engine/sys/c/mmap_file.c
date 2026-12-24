@@ -1,4 +1,4 @@
-/* 16-slot thread-safe read-only 64-bit mmap table plus null-checked copy helpers. */
+/* 256-slot thread-safe read-only 64-bit mmap table plus null-checked copy helpers. */
 
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
@@ -27,7 +27,7 @@
 #include <unistd.h>
 #endif
 
-#define MSYS_MMAP_MAX_SLOTS 16u
+#define MSYS_MMAP_MAX_SLOTS 256u
 #define MSYS_MMAP_PATH_CAP 1024u
 #define MSYS_MMAP_MAX_BYTES ((uint64_t)INT64_MAX)
 

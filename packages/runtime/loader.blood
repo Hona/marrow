@@ -394,13 +394,13 @@ pub fn loader_slot_active_or_quarantined(ldr: BmodLoader, slot: u32) -> bool {
     ldr.slots[idx].active || ldr.slots[idx].quarantined
 }
 
-priv fn snapshot_clot_meta_owners() -> [u8; 256] needs { RtC } {
+priv fn snapshot_clot_meta_owners() -> [u16; 256] needs { RtC } {
     let ah: u64 = rt_gl_aux_handle()
     if ah == 0u64 {
         return [RT_CLOT_META_NONE; 256]
     }
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
-    let owners: [u8; 256] = aux.clot_meta_owner
+    let owners: [u16; 256] = aux.clot_meta_owner
     std.hot.box_put<RtGlAux>(ah, move aux)
     owners
 }
@@ -424,7 +424,7 @@ priv fn clear_clot_meta_owner_range(base_slot: u32, start_off: u32, count: u32) 
     std.hot.box_put<RtGlAux>(ah, move aux)
 }
 
-priv fn loader_slot_is_occupied(ldr: BmodLoader, owners: [u8; 256], slot_idx: u64) -> bool {
+priv fn loader_slot_is_occupied(ldr: BmodLoader, owners: [u16; 256], slot_idx: u64) -> bool {
     if slot_idx >= ldr.slots.len() || slot_idx >= MAX_MOD_SLOTS.to_u64() {
         return true
     }
@@ -450,7 +450,7 @@ priv fn loader_resolve_root_slot(ldr: BmodLoader, slot: u32) -> u32 {
 
 priv fn loader_sibling_tail_available(
     ldr: BmodLoader,
-    owners: [u8; 256],
+    owners: [u16; 256],
     base_slot: u32,
     count: u64,
 ) -> bool {
@@ -483,7 +483,7 @@ priv fn loader_sibling_tail_available(
 
 priv fn loader_find_free_slot_run_inner(
     ldr: BmodLoader,
-    owners: [u8; 256],
+    owners: [u16; 256],
     mod_ids: [str],
     count: u32,
 ) -> Option<u32> {
@@ -517,7 +517,7 @@ priv fn loader_find_free_slot_run_inner(
 }
 
 priv fn loader_find_free_slot_run_live(ldr: BmodLoader, count: u32) -> Option<u32> needs { RtC } {
-    let owners: [u8; 256] = snapshot_clot_meta_owners()
+    let owners: [u16; 256] = snapshot_clot_meta_owners()
     let bh: u64 = bridge_handle()
     if bh != 0u64 {
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
@@ -549,7 +549,7 @@ pub fn loader_slot_parent(ldr: BmodLoader, slot: u32) -> Option<u32> {
 /// active, quarantined, fused sibling/owner, and `RtGlAux.clot_meta_owner` slots, or
 /// `.None` if all dynamic slots are occupied.
 pub fn loader_find_free_slot(ldr: BmodLoader) -> Option<u32> needs { RtC } {
-    let owners: [u8; 256] = snapshot_clot_meta_owners()
+    let owners: [u16; 256] = snapshot_clot_meta_owners()
     let empty: [str; 0] = []
     loader_find_free_slot_run_inner(ldr, owners, empty, 1u32)
 }
@@ -560,7 +560,7 @@ pub fn loader_find_free_slot(ldr: BmodLoader) -> Option<u32> needs { RtC } {
 /// `RtGlAux.clot_meta_owner` slots, and populated `bridge.mod_ids` entries.
 /// Returns `.None` when `count == 0` or no contiguous window fits.
 pub fn loader_find_free_slot_run(ldr: BmodLoader, bridge: HostBridge, count: u32) -> Option<u32> needs { RtC } {
-    let owners: [u8; 256] = snapshot_clot_meta_owners()
+    let owners: [u16; 256] = snapshot_clot_meta_owners()
     loader_find_free_slot_run_inner(ldr, owners, bridge.mod_ids.view_of(), count)
 }
 
@@ -845,7 +845,7 @@ priv fn activate_fused_siblings_c_and_loader(
         let (_root, old_cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, base_slot)
         return (0u32, old_cnt)
     }
-    let owners: [u8; 256] = snapshot_clot_meta_owners()
+    let owners: [u16; 256] = snapshot_clot_meta_owners()
     if !loader_sibling_tail_available(ldr, owners, base_slot, n) {
         return (0u32, 0u32)
     }
@@ -1806,7 +1806,7 @@ priv fn install_module(
         })
     }
     if mods.len() > 0u64 {
-        let owners: [u8; 256] = snapshot_clot_meta_owners()
+        let owners: [u16; 256] = snapshot_clot_meta_owners()
         if !loader_sibling_tail_available(ldr, owners, slot, mods.len()) {
             return .Err(BmodLoadError {
                 code: LOADER_ERR_INVALID,
@@ -2590,7 +2590,7 @@ priv fn extract_and_load_clot_bmod_with_dyn(
 // (with `run_len = count_clot_mod_entries(...) ?? 1`, or `load_bmod_file_into_with_clot_siblings`
 // directly if pre-selecting the base slot; `extract_and_load_clot_bmod` already performs both).
 
-/// Checks `SECT_BIN_TABLES` of mounted `clot_slot` (`0..15`) for `"BWIN"` / `"BMAC"` /
+/// Checks `SECT_BIN_TABLES` of mounted `clot_slot` (`0..255`) for `"BWIN"` / `"BMAC"` /
 /// `"BLNX"` (or fallback `"BMOD"`), parses `SECT_MOD_TABLE`, reserves a contiguous
 /// sibling slot run, caches the extracted library under `cache_dir` (typically
 /// `<game_dir>/.marrow/cache/`), and loads it into `ldr` with sibling slots activated
@@ -4102,9 +4102,9 @@ priv fn svc_lazy_load_ui_sprite(
         return SVC_SPRITE_LOAD_MISS
     }
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    let addrs: [u64; 16] = b.clot_addrs
-    let lens: [u64; 16] = b.clot_lens
-    let gens: [u64; 16] = b.clot_gens
+    let addrs: [u64; 256] = b.clot_addrs
+    let lens: [u64; 256] = b.clot_lens
+    let gens: [u64; 256] = b.clot_gens
     std.hot.box_put<HostBridge>(bh, move b)
 
     let has_slot: bool = false

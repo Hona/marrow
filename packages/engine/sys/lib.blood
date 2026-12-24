@@ -1,7 +1,7 @@
 namespace sys
 
 // Cross-platform C11 platform shim (OpenGL 3.3/4.1/4.6 dispatch & state
-// firewall, 256-slot hot-reload loader, 16-slot read-only mmap table,
+// firewall, 256-slot hot-reload loader, 256-slot read-only mmap table,
 // loopback-only non-blocking IPC, and zero-JDK JNI callback bridge).
 //
 // Zero Blood dependencies and `caps: []` so this package compiles in parallel
@@ -986,15 +986,15 @@ pub shareable extern service SysC {
     fn msys_dyn_gen(slot: u32) -> u32 = "msys_dyn_gen"
 
     // -----------------------------------------------------------------------
-    // 16-slot read-only mmap table & raw memory helpers
+    // 256-slot read-only mmap table & raw memory helpers
     // -----------------------------------------------------------------------
 
-    /// Maps `path` read-only into `slot` (`0..15`). Returns mapped byte length
+    /// Maps `path` read-only into `slot` (`0..255`). Returns mapped byte length
     /// (`>= 0`), or `< 0` on error (`-1` args/UTF-8, `-2` open, `-3` stat/type,
     /// `-4` mapping, `-5` view, `-6` file larger than `INT64_MAX` or `SIZE_MAX`).
     fn msys_mmap_open(slot: u32, path: [u8]) -> i64 = "msys_mmap_open"
 
-    /// Maps `path` read-only into `slot` (`0..15`) and writes the non-zero active
+    /// Maps `path` read-only into `slot` (`0..255`) and writes the non-zero active
     /// mapping generation into `gen_out` (or `0` when empty or on error). Returns
     /// mapped byte length (`>= 0`), or `< 0` on error (`-1` args/UTF-8, `-2` open,
     /// `-3` stat/type, `-4` mapping, `-5` view, `-6` file larger than `INT64_MAX`
@@ -1292,7 +1292,7 @@ test "mmap read package manifest and null mem guard" {
         SysC.msys_mmap_close(0u32)
         assert SysC.msys_mmap_addr(0u32) == 0u64
         assert SysC.msys_mmap_len(0u32) == 0u64
-        assert SysC.msys_mmap_open(99u32, "packages/engine/sys/package.blood") == -1i64
+        assert SysC.msys_mmap_open(999u32, "packages/engine/sys/package.blood") == -1i64
     }
 }
 
@@ -1393,13 +1393,19 @@ test "mmap slot boundaries reopen and invalid paths" {
         let nul_path: [u8; 4] = [97u8, 0u8, 98u8, 99u8]
         let long_path: [u8; 1024] = [65u8; 1024]
 
-        // Exact out-of-range slot 16 and max u32.
-        assert SysC.msys_mmap_open(16u32, "packages/engine/sys/package.blood") == -1i64
+        // Exact out-of-range slot 256 and max u32.
+        assert SysC.msys_mmap_open(256u32, "packages/engine/sys/package.blood") == -1i64
         assert SysC.msys_mmap_open(0xFFFFFFFFu32, "packages/engine/sys/package.blood") == -1i64
-        assert SysC.msys_mmap_addr(16u32) == 0u64
-        assert SysC.msys_mmap_len(16u32) == 0u64
-        SysC.msys_mmap_close(16u32)
+        assert SysC.msys_mmap_addr(256u32) == 0u64
+        assert SysC.msys_mmap_len(256u32) == 0u64
+        SysC.msys_mmap_close(256u32)
         SysC.msys_mmap_close(0xFFFFFFFFu32)
+
+        // Slot 16 (beyond the old 16-slot cap) is now valid.
+        let sz16 = SysC.msys_mmap_open(16u32, "packages/engine/sys/package.blood")
+        assert sz16 > 16i64
+        SysC.msys_mmap_close(16u32)
+        assert SysC.msys_mmap_addr(16u32) == 0u64
 
         // Invalid path inputs.
         assert SysC.msys_mmap_open(0u32, empty) == -1i64
@@ -1407,17 +1413,17 @@ test "mmap slot boundaries reopen and invalid paths" {
         assert SysC.msys_mmap_open(0u32, long_path) == -1i64
         assert SysC.msys_mmap_open(0u32, "packages/engine/sys/does_not_exist_999.blood") == -2i64
 
-        // Last valid slot (15), repeated re-open, invalid-arg preservation, and double close.
-        let sz1 = SysC.msys_mmap_open(15u32, "packages/engine/sys/package.blood")
+        // Last valid slot (255), repeated re-open, invalid-arg preservation, and double close.
+        let sz1 = SysC.msys_mmap_open(255u32, "packages/engine/sys/package.blood")
         assert sz1 > 16i64
-        assert SysC.msys_mmap_open(15u32, empty) == -1i64
-        assert SysC.msys_mmap_len(15u32) == sz1.to_u64()
-        let sz2 = SysC.msys_mmap_open(15u32, "packages/engine/sys/package.blood")
+        assert SysC.msys_mmap_open(255u32, empty) == -1i64
+        assert SysC.msys_mmap_len(255u32) == sz1.to_u64()
+        let sz2 = SysC.msys_mmap_open(255u32, "packages/engine/sys/package.blood")
         assert sz2 == sz1
-        SysC.msys_mmap_close(15u32)
-        SysC.msys_mmap_close(15u32)
-        assert SysC.msys_mmap_addr(15u32) == 0u64
-        assert SysC.msys_mmap_len(15u32) == 0u64
+        SysC.msys_mmap_close(255u32)
+        SysC.msys_mmap_close(255u32)
+        assert SysC.msys_mmap_addr(255u32) == 0u64
+        assert SysC.msys_mmap_len(255u32) == 0u64
     }
 }
 
