@@ -88,6 +88,9 @@ public final class VirtualPackV2 {
     /** Canonical {@code pack_format} for Minecraft 26.1.2. */
     public static final int PACK_FORMAT_26_1_2 = 84;
 
+    /** Canonical {@code pack_format} for Minecraft 26.4.1. */
+    public static final int PACK_FORMAT_26_4_1 = 104;
+
     /** Lower bound of {@code supported_formats} in synthesized modern {@code pack.mcmeta}. */
     public static final int PACK_MCMETA_MIN_FORMAT = 15;
 
@@ -261,6 +264,7 @@ public final class VirtualPackV2 {
     private static final String PFX_TEXTURES = "textures/";
     private static final String PFX_BLOCKSTATES = "blockstates/";
     private static final String PFX_MODELS = "models/";
+    private static final String PFX_ITEMS = "items/";
     private static final String PFX_MODELS_BLOCK = "models/block/";
     private static final String PFX_MODELS_ITEM = "models/item/";
     private static final String PFX_MODELS_FALLBACK = "models/marrow_fallback/";
@@ -502,7 +506,7 @@ public final class VirtualPackV2 {
 
     /**
      * Returns the canonical Minecraft {@code pack_format} for {@code mcVersion}
-     * ({@code 1} for 1.7.10, {@code 34} for 1.21.1, {@code 84} for 26.1.2).
+     * ({@code 1} for 1.7.10, {@code 34} for 1.21.1, {@code 84} for 26.1.2, {@code 104} for 26.4.1).
      *
      * @throws IllegalArgumentException if {@code mcVersion} is not a supported Marrow ruleset code.
      */
@@ -514,6 +518,8 @@ public final class VirtualPackV2 {
                 return PACK_FORMAT_1_21_1;
             case HostAbi.MC_26_1_2:
                 return PACK_FORMAT_26_1_2;
+            case HostAbi.MC_26_4_1:
+                return PACK_FORMAT_26_4_1;
             default:
                 throw new IllegalArgumentException("Unsupported Minecraft version code: " + mcVersion);
         }
@@ -532,14 +538,15 @@ public final class VirtualPackV2 {
         StringBuilder sb = new StringBuilder(160 + description.length());
         sb.append("{\"pack\":{\"pack_format\":").append(fmt);
         if (mcVersion != HostAbi.MC_1_7_10) {
+            int maxFmt = fmt > PACK_MCMETA_MAX_FORMAT ? fmt : PACK_MCMETA_MAX_FORMAT;
             sb.append(",\"supported_formats\":{\"min_inclusive\":")
                 .append(PACK_MCMETA_MIN_FORMAT)
                 .append(",\"max_inclusive\":")
-                .append(PACK_MCMETA_MAX_FORMAT)
+                .append(maxFmt)
                 .append("},\"min_format\":")
                 .append(PACK_MCMETA_MIN_FORMAT)
                 .append(",\"max_format\":")
-                .append(PACK_MCMETA_MAX_FORMAT);
+                .append(maxFmt);
         }
         sb.append(",\"description\":\"");
         appendJsonEscaped(sb, description);
@@ -1139,6 +1146,12 @@ public final class VirtualPackV2 {
                 return SYNTH_MC26_BUILTIN_ENTITY_MODEL.clone();
             }
         }
+        if (!isServerData && mcVersion >= HostAbi.MC_26_1_2 && isClientItemDefPath(path)) {
+            byte[] synth = ensureIndex().synthesizedClientAssets.get(primaryKey);
+            if (synth != null) {
+                return synth.clone();
+            }
+        }
         return null;
     }
 
@@ -1245,6 +1258,10 @@ public final class VirtualPackV2 {
             && (PATH_MODEL_BLOCK_CHAIN.equals(path)
                 || PATH_MODEL_ITEM_CHAIN.equals(path)
                 || PATH_MODEL_BUILTIN_ENTITY.equals(path))) {
+            return true;
+        }
+        if (!isServerData && mcVersion >= HostAbi.MC_26_1_2 && isClientItemDefPath(path)
+            && ensureIndex().synthesizedClientAssets.containsKey(primaryKey)) {
             return true;
         }
         return false;
@@ -1372,6 +1389,11 @@ public final class VirtualPackV2 {
                 data = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
                 if (data != null) {
                     data = maybeTransformClientAsset(pub, mcVersion, namespace, rel, data);
+                } else {
+                    byte[] synth = idx.synthesizedClientAssets.get(dirPrefix + rel);
+                    if (synth != null) {
+                        data = synth.clone();
+                    }
                 }
             }
             if (data != null) {
@@ -1908,6 +1930,11 @@ public final class VirtualPackV2 {
                 }
             }
 
+            Map<String, byte[]> synthesizedClientAssets = null;
+            if (mcVersion >= HostAbi.MC_26_1_2 && !clientMap.isEmpty()) {
+                synthesizedClientAssets = synthesizeClientItemDefs(clientMap, clientNs, knownItemIds);
+            }
+
             if (isExtendedLegacyTextureEnabled() && !clientMap.isEmpty()) {
                 for (Map.Entry<String, TreeSet<String>> nsEntry : clientMap.entrySet()) {
                     String ns = nsEntry.getKey();
@@ -1947,6 +1974,9 @@ public final class VirtualPackV2 {
                 synthesizedServerData == null
                     ? Collections.<String, byte[]>emptyMap()
                     : Collections.unmodifiableMap(synthesizedServerData),
+                synthesizedClientAssets == null
+                    ? Collections.<String, byte[]>emptyMap()
+                    : Collections.unmodifiableMap(synthesizedClientAssets),
                 skipped,
                 deferredTotal,
                 mergedBlocksAtlas
@@ -1960,6 +1990,97 @@ public final class VirtualPackV2 {
             }
         }
         return built;
+    }
+
+    private static boolean isClientItemDefPath(String path) {
+        return path != null
+            && path.startsWith(PFX_ITEMS)
+            && path.endsWith(SFX_JSON)
+            && path.length() > PFX_ITEMS.length() + SFX_JSON.length();
+    }
+
+    private static byte[] buildClientItemDefJson(String ns, String kindPrefix, String id) {
+        String modelRef = ns + ":" + kindPrefix + id;
+        StringBuilder sb = new StringBuilder(48 + modelRef.length());
+        sb.append("{\"model\":{\"type\":\"minecraft:model\",\"model\":\"");
+        appendJsonEscaped(sb, modelRef);
+        sb.append("\"}}");
+        return utf8(sb.toString());
+    }
+
+    private static Map<String, byte[]> synthesizeClientItemDefs(
+        Map<String, TreeSet<String>> clientMap,
+        TreeSet<String> clientNs,
+        Set<String> knownItemIds
+    ) {
+        Map<String, byte[]> out = null;
+        for (Map.Entry<String, TreeSet<String>> nsEntry : clientMap.entrySet()) {
+            String ns = nsEntry.getKey();
+            // Skip minecraft so replacing a vanilla item model does not shadow its vanilla item definition.
+            if (NS_MINECRAFT.equals(ns)) {
+                continue;
+            }
+            TreeSet<String> rels = nsEntry.getValue();
+            List<String> toAdd = null;
+            for (String rel : rels) {
+                if (!rel.startsWith(PFX_MODELS_ITEM)
+                    || !rel.endsWith(SFX_JSON)
+                    || rel.length() <= PFX_MODELS_ITEM.length() + SFX_JSON.length()) {
+                    continue;
+                }
+                String id = rel.substring(PFX_MODELS_ITEM.length(), rel.length() - SFX_JSON.length());
+                String itemRel = PFX_ITEMS + id + SFX_JSON;
+                if (rels.contains(itemRel) || !isSafePath(itemRel)) {
+                    continue;
+                }
+                if (out == null) {
+                    out = new HashMap<String, byte[]>();
+                }
+                if (toAdd == null) {
+                    toAdd = new ArrayList<String>();
+                }
+                out.put(PFX_ASSETS + ns + "/" + itemRel, buildClientItemDefJson(ns, PFX_SPRITE_ITEM, id));
+                toAdd.add(itemRel);
+            }
+            if (toAdd != null) {
+                rels.addAll(toAdd);
+                clientNs.add(ns);
+            }
+        }
+        if (knownItemIds != null) {
+            for (String itemId : knownItemIds) {
+                if (itemId == null) {
+                    continue;
+                }
+                int colon = itemId.indexOf(':');
+                if (colon <= 0 || colon >= itemId.length() - 1 || itemId.indexOf(':', colon + 1) >= 0) {
+                    continue;
+                }
+                String ns = itemId.substring(0, colon);
+                String id = itemId.substring(colon + 1);
+                if (NS_MINECRAFT.equals(ns) || !isSafeNamespace(ns) || !isSafePath(id)) {
+                    continue;
+                }
+                TreeSet<String> rels = clientMap.get(ns);
+                if (rels == null) {
+                    continue;
+                }
+                String itemRel = PFX_ITEMS + id + SFX_JSON;
+                if (rels.contains(itemRel)
+                    || rels.contains(PFX_MODELS_ITEM + id + SFX_JSON)
+                    || !rels.contains(PFX_MODELS_BLOCK + id + SFX_JSON)
+                    || !isSafePath(itemRel)) {
+                    continue;
+                }
+                if (out == null) {
+                    out = new HashMap<String, byte[]>();
+                }
+                out.put(PFX_ASSETS + ns + "/" + itemRel, buildClientItemDefJson(ns, PFX_SPRITE_BLOCK, id));
+                rels.add(itemRel);
+                clientNs.add(ns);
+            }
+        }
+        return out;
     }
 
     private static boolean isIndexedServerPath(IndexSnapshot idx, String namespace, String path) {
@@ -2252,7 +2373,9 @@ public final class VirtualPackV2 {
     }
 
     private static boolean isModernMcVersion(int mcVersion) {
-        return mcVersion == HostAbi.MC_1_21_1 || mcVersion == HostAbi.MC_26_1_2;
+        return mcVersion == HostAbi.MC_1_21_1
+            || mcVersion == HostAbi.MC_26_1_2
+            || mcVersion == HostAbi.MC_26_4_1;
     }
 
     private static boolean isSynthesizedMarrowEnchantmentTag(String namespace, String path) {
@@ -9817,6 +9940,7 @@ public final class VirtualPackV2 {
         final Map<String, String[]> serverPaths;
         final Set<String> excludedServerKeys;
         final Map<String, byte[]> synthesizedServerData;
+        final Map<String, byte[]> synthesizedClientAssets;
         final int skippedInvalidEntries;
         final int deferredServerDataEntries;
         final byte[] mergedBlocksAtlas;
@@ -9829,6 +9953,7 @@ public final class VirtualPackV2 {
             Map<String, String[]> serverPaths,
             Set<String> excludedServerKeys,
             Map<String, byte[]> synthesizedServerData,
+            Map<String, byte[]> synthesizedClientAssets,
             int skippedInvalidEntries,
             int deferredServerDataEntries,
             byte[] mergedBlocksAtlas
@@ -9841,6 +9966,7 @@ public final class VirtualPackV2 {
             this.serverPaths = serverPaths;
             this.excludedServerKeys = excludedServerKeys;
             this.synthesizedServerData = synthesizedServerData;
+            this.synthesizedClientAssets = synthesizedClientAssets;
             this.skippedInvalidEntries = skippedInvalidEntries;
             this.deferredServerDataEntries = deferredServerDataEntries;
             this.mergedBlocksAtlas = mergedBlocksAtlas;

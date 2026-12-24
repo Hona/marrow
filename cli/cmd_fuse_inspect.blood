@@ -1106,6 +1106,7 @@ priv fn fuse_mods_from_dir_with_outputs(
     let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
     let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, false)
     fuse_append_warnings(mut warnings, fuse_detect_unwired_hook_warnings(mods, solved.order.view_of(), mc_code))
+    fuse_append_warnings(mut warnings, fin.item_warnings)
 
     FuseRunResult {
         summary: FusedPackSummary {
@@ -2276,6 +2277,11 @@ priv struct DeferredVfsAsset {
     pub data: Vec<u8>
 }
 
+priv struct FuseClientAssetKey {
+    pub ns: str
+    pub id: str
+}
+
 priv struct FuseAssetStage {
     /// Total unique asset entries written to `SECT_ASSET_VFS`.
     pub asset_count: u64
@@ -2288,6 +2294,15 @@ priv struct FuseAssetStage {
     pub deferred_synth_assets: Vec<DeferredVfsAsset>
     /// Deduplication set of deferred synthesized `xxh64(path, 0)` hashes (first-wins).
     pub seen_deferred_synth: Map<u64, bool>
+    /// Canonical `xxh64("<ns>:<id>", 0)` hashes of accepted client `items/<id>.json` entries
+    /// across both `assets/<ns>/items/<id>.json` and `<ns>:items/<id>.json`.
+    pub seen_client_items: Map<u64, bool>
+    /// Canonical `xxh64("<ns>:<id>", 0)` hashes of accepted client `models/item/<id>.json` entries.
+    pub seen_item_models: Map<u64, bool>
+    /// Unique `(ns, id)` pairs for accepted client `models/item/<id>.json` entries in staging order.
+    pub item_model_keys: Vec<FuseClientAssetKey>
+    /// Canonical `xxh64("<ns>:<id>", 0)` hashes of accepted client `models/block/<id>.json` entries.
+    pub seen_block_models: Map<u64, bool>
     /// Tag compiler accumulating `data/*/tags/**` JSON payloads.
     pub tc: datapack.TagCompiler
     /// `true` once at least one tag JSON file was staged.
@@ -2365,6 +2380,8 @@ priv struct FuseStageFinal {
     pub upstream_skipped: Vec<str>
     /// Basenames of upstream archives matched by no mod policy.
     pub upstream_unmatched_jars: Vec<str>
+    /// Non-fatal warnings for registered `MCNT` items missing client item definitions and models.
+    pub item_warnings: Vec<str>
 }
 
 priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
@@ -2379,6 +2396,10 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         seen_assets: Map.new<u64, bool>()
         deferred_synth_assets: Vec.new<DeferredVfsAsset>()
         seen_deferred_synth: Map.new<u64, bool>()
+        seen_client_items: Map.new<u64, bool>()
+        seen_item_models: Map.new<u64, bool>()
+        item_model_keys: Vec.new<FuseClientAssetKey>()
+        seen_block_models: Map.new<u64, bool>()
         tc: move tc
         has_dp_tags: false
         staged_recipes: Vec.new<StagedRecipe>()
@@ -2434,6 +2455,76 @@ priv fn fuse_split_client_item_path(path: [u8]) -> Option<(u64, u64, u64)> {
     .Some((ns_end, id_start, id_end))
 }
 
+priv fn fuse_build_client_item_def_json(ns: [u8], kind: str, id: [u8]) -> std.bytes.Bytes {
+    let model_ref: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ns.len() + 2u64 + kind.len() + id.len())
+    model_ref.push_bytes(ns)
+    model_ref.push_byte(':')
+    model_ref.push_str(kind)
+    model_ref.push_byte('/')
+    model_ref.push_bytes(id)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(47u64 + model_ref.len())
+    out.push_str("{\"model\":{\"type\":\"minecraft:model\",\"model\":\"")
+    prim.json_escape_into(mut out, model_ref.view_of())
+    out.push_str("\"}}")
+    out
+}
+
+priv fn fuse_client_id_hash(ns: [u8], id: [u8]) -> u64 {
+    let key: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ns.len() + 1u64 + id.len())
+    key.push_bytes(ns)
+    key.push_byte(':')
+    key.push_bytes(id)
+    std.hash.xxh64(key.view_of(), 0u64)
+}
+
+priv fn fuse_slice_contains_byte(s: [u8], b: u8) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s[i] == b {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fuse_split_client_ns_rel(path: [u8]) -> Option<(u64, u64, u64)> {
+    let n: u64 = path.len()
+    if n >= 9u64 && std.bytes.eq(path[0u64..7u64], "assets/") {
+        let ns_end: u64 = 7u64
+        while ns_end < n && path[ns_end] != '/' {
+            ns_end += 1u64
+        }
+        if ns_end == 7u64 || ns_end + 1u64 >= n {
+            return .None
+        }
+        if fuse_slice_contains_byte(path[7u64..ns_end], ':') {
+            return .None
+        }
+        return .Some((7u64, ns_end, ns_end + 1u64))
+    }
+    let i: u64 = 0u64
+    while i < n && path[i] != ':' && path[i] != '/' {
+        i += 1u64
+    }
+    if i == 0u64 || i + 1u64 >= n || path[i] != ':' {
+        return .None
+    }
+    .Some((0u64, i, i + 1u64))
+}
+
+priv fn fuse_match_json_subpath(rel: [u8], prefix: [u8]) -> Option<(u64, u64)> {
+    let n: u64 = rel.len()
+    let pn: u64 = prefix.len()
+    if n <= pn + 5u64 {
+        return .None
+    }
+    if !std.bytes.eq(rel[0u64..pn], prefix) || !std.bytes.eq(rel[n - 5u64..n], ".json") {
+        return .None
+    }
+    .Some((pn, n - 5u64))
+}
+
 priv fn fuse_is_bare_synthesized_client_item(path: str, data: [u8]) -> bool {
     if data.len() < 48u64 {
         return false
@@ -2444,14 +2535,7 @@ priv fn fuse_is_bare_synthesized_client_item(path: str, data: [u8]) -> bool {
     }
     let ns: [u8] = raw_p[7u64..parts.0]
     let id: [u8] = raw_p[parts.1..parts.2]
-    let model_ref: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ns.len() + 6u64 + id.len())
-    model_ref.push_bytes(ns)
-    model_ref.push_str(":item/")
-    model_ref.push_bytes(id)
-    let expected: std.bytes.Bytes = std.bytes.Bytes.with_capacity(47u64 + model_ref.len())
-    expected.push_str("{\"model\":{\"type\":\"minecraft:model\",\"model\":\"")
-    prim.json_escape_into(mut expected, model_ref.view_of())
-    expected.push_str("\"}}")
+    let expected: std.bytes.Bytes = fuse_build_client_item_def_json(ns, "item", id)
     std.bytes.eq(data, expected.view_of())
 }
 
@@ -2501,13 +2585,110 @@ priv fn fuse_stage_defer_synth_vfs(mut st: FuseAssetStage, ns_path: str, data: [
     })
 }
 
+priv fn fuse_stage_has_client_item_for_path(st: FuseAssetStage, ns_path: str) -> bool {
+    let raw: [u8] = ns_path
+    let .Some((ns_s, ns_e, rel_s)) = fuse_split_client_ns_rel(raw) else {
+        return false
+    }
+    let rel: [u8] = raw[rel_s..raw.len()]
+    let .Some((id_s, id_e)) = fuse_match_json_subpath(rel, "items/") else {
+        return false
+    }
+    st.seen_client_items.contains(fuse_client_id_hash(raw[ns_s..ns_e], rel[id_s..id_e]))
+}
+
+priv fn fuse_stage_track_client_asset(mut st: FuseAssetStage, ns_path: str) {
+    let raw: [u8] = ns_path
+    let .Some((ns_s, ns_e, rel_s)) = fuse_split_client_ns_rel(raw) else {
+        return
+    }
+    let ns: [u8] = raw[ns_s..ns_e]
+    let rel: [u8] = raw[rel_s..raw.len()]
+    if fuse_match_json_subpath(rel, "items/") is .Some((id_s, id_e)) {
+        st.seen_client_items.insert(fuse_client_id_hash(ns, rel[id_s..id_e]), true)
+    } else if fuse_match_json_subpath(rel, "models/item/") is .Some((id_s, id_e)) {
+        let id: [u8] = rel[id_s..id_e]
+        let kh: u64 = fuse_client_id_hash(ns, id)
+        if !st.seen_item_models.contains(kh) {
+            st.seen_item_models.insert(kh, true)
+            st.item_model_keys.push(FuseClientAssetKey {
+                ns: slice_to_str_lossy(ns)
+                id: slice_to_str_lossy(id)
+            })
+        }
+    } else if fuse_match_json_subpath(rel, "models/block/") is .Some((id_s, id_e)) {
+        st.seen_block_models.insert(fuse_client_id_hash(ns, rel[id_s..id_e]), true)
+    }
+}
+
+priv fn fuse_synthesize_missing_client_items(
+    mut st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    mcnt_bytes: [u8],
+    mut warnings: Vec<str>,
+) {
+    // 1. Synthesize `assets/<ns>/items/<id>.json` for staged `models/item/<id>.json` entries
+    //    that lack an explicit `items/<id>.json` (in either `assets/<ns>/...` or `<ns>:...` form).
+    //    Skip `minecraft` so replacing a vanilla item model does not shadow its vanilla item definition.
+    let i: u64 = 0u64
+    while i < st.item_model_keys.len() {
+        let ns: str = st.item_model_keys[i].ns.clone()
+        let id: str = st.item_model_keys[i].id.clone()
+        if ns != "minecraft" && !st.seen_client_items.contains(fuse_client_id_hash(ns, id)) {
+            let item_path: str = "assets/${ns}/items/${id}.json"
+            let body: std.bytes.Bytes = fuse_build_client_item_def_json(ns, "item", id)
+            let _ = fuse_stage_add_vfs(mut st, mut cb, item_path, body.view_of())
+        }
+        i += 1u64
+    }
+
+    // 2. For merged `MCNT` `TBL_ITEM` entries lacking both `items/<id>.json` and `models/item/<id>.json`,
+    //    fall back to `<ns>:block/<id>` when `models/block/<id>.json` exists; otherwise warn.
+    if mcnt_bytes.len() == 0u64 {
+        return
+    }
+    let .Ok { value: view } = content.ContentPackView.open(mcnt_bytes) else {
+        return
+    }
+    let item_n: u32 = content.ContentPackView.count(view, content.TBL_ITEM)
+    let ii: u32 = 0u32
+    while ii < item_n {
+        if content.item_at(mcnt_bytes, ii) is .Some(idef) {
+            let id_raw: [u8] = content.ContentPackView.read_str(view, mcnt_bytes, idef.name_off, idef.name_len)
+            if content.split_content_id(id_raw) is .Some((ns, id)) {
+                if ns != "minecraft"
+                    && ns != ".."
+                    && !fuse_has_control_chars(ns)
+                    && !fuse_has_control_chars(id)
+                    && !fuse_slice_contains_byte(ns, '/')
+                    && !fuse_slice_contains_byte(id, ':')
+                {
+                    let kh: u64 = fuse_client_id_hash(ns, id)
+                    if !st.seen_client_items.contains(kh) && !st.seen_item_models.contains(kh) {
+                        if st.seen_block_models.contains(kh) {
+                            let item_path: str = "assets/${ns}/items/${id}.json"
+                            let body: std.bytes.Bytes = fuse_build_client_item_def_json(ns, "block", id)
+                            let _ = fuse_stage_add_vfs(mut st, mut cb, item_path, body.view_of())
+                        } else {
+                            warnings.push("item '${ns}:${id}' has no items/${id}.json, models/item/${id}.json, or models/block/${id}.json")
+                        }
+                    }
+                }
+            }
+        }
+        ii += 1u32
+    }
+}
+
 priv fn fuse_stage_flush_deferred_synth(mut st: FuseAssetStage, mut cb: pack.ClotBuilder) {
     let deferred: Vec<DeferredVfsAsset> = std.mem.replace(mut st.deferred_synth_assets, Vec.new<DeferredVfsAsset>())
     st.seen_deferred_synth.clear()
     let i: u64 = 0u64
     while i < deferred.len() {
         if deferred.get_view(i) is .Some(item) {
-            let _ = fuse_stage_add_vfs(mut st, mut cb, item.path, item.data.view_of())
+            if !fuse_stage_has_client_item_for_path(st, item.path) {
+                let _ = fuse_stage_add_vfs(mut st, mut cb, item.path, item.data.view_of())
+            }
         }
         i += 1u64
     }
@@ -2519,6 +2700,7 @@ priv fn fuse_stage_add_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, ns_
         return false
     }
     st.seen_assets.insert(h, true)
+    fuse_stage_track_client_asset(mut st, ns_path)
     cb.add_asset(ns_path, data)
     st.asset_hashes.push(h)
     st.asset_count += 1u64
@@ -3325,6 +3507,19 @@ priv fn fuse_stage_finalize_sections(
     mc_code: u32,
     emit_empty_dp: bool,
 ) -> Result<FuseStageFinal, str> {
+    let mcnt_bytes: Vec<u8> = if st.mcnts.len() > 0u64 {
+        match content.merge_content_packs_keep_first(st.mcnts.view_of()) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(fuse_content_merge_err(st.mcnt_paths, st.mcnts, error)),
+        }
+    } else {
+        Vec.new<u8>()
+    }
+    let item_warnings: Vec<str> = Vec.new<str>()
+    if mc_code == 0u32 || mc_code >= wire.MC_26_1_2 {
+        fuse_synthesize_missing_client_items(mut st, mut cb, mcnt_bytes.view_of(), mut item_warnings)
+    }
+
     let warnings: Vec<str> = move st.warnings
 
     // 1. MTAG (slot 10 when no MCNT is present, or SECT_BIN_TABLES subtable when MCNT occupies slot 10).
@@ -3411,11 +3606,7 @@ priv fn fuse_stage_finalize_sections(
     let bin_tags: Vec<u32> = move st.bin_tags
     let bin_payloads: Vec<Vec<u8>> = move st.bin_payloads
     let bmod_alias_idx: i64 = st.bmod_alias_idx
-    if st.mcnts.len() > 0u64 {
-        let mcnt_bytes: Vec<u8> = match content.merge_content_packs_keep_first(st.mcnts.view_of()) {
-            .Ok { value } => move value,
-            .Err { error } => return .Err(fuse_content_merge_err(st.mcnt_paths, st.mcnts, error)),
-        }
+    if mcnt_bytes.len() > 0u64 {
         let mcnt_cnt: u32 = nonzero_u32(fuse_mcnt_total_records(mcnt_bytes.view_of()).to_u32())
         cb.set_section_bytes(pack.SECT_CONTENT_DEFS, mcnt_cnt, mcnt_bytes.view_of())
         if mtag_bytes.len() > 0u64 && datapack.mtag_tag_count(mtag_bytes.view_of()) > 0u32 {
@@ -3442,6 +3633,7 @@ priv fn fuse_stage_finalize_sections(
         upstream_imported: move st.upstream_imported
         upstream_skipped: move st.upstream_skipped
         upstream_unmatched_jars: move st.upstream_unmatched_jars
+        item_warnings: move item_warnings
     })
 }
 
@@ -4633,6 +4825,7 @@ priv fn assemble_compiled_clot_with_outputs(
     let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
     let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, true)
     fuse_append_warnings(mut warnings, fuse_detect_unwired_hook_warnings(mods, solved.order.view_of(), mc_code))
+    fuse_append_warnings(mut warnings, fin.item_warnings)
 
     .Ok(FuseRunResult {
         summary: FusedPackSummary {
@@ -8454,5 +8647,134 @@ test "cli_fuse_warns_on_unwired_host_hooks_non_fatal" {
                 assert false
             },
         }
+    }
+}
+
+test "cli_fuse_synthesizes_missing_client_item_defs_for_26" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-item-defs-26-tmp-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mod_dir: str = pjoin(base, "vat")
+        assert fs_mkdir_all(pjoin(mod_dir, "assets/vat/models/item/sub"))
+        assert fs_mkdir_all(pjoin(mod_dir, "assets/vat/models/block"))
+        assert fs_mkdir_all(pjoin(mod_dir, "assets/vat/items"))
+        assert fs_mkdir_all(pjoin(mod_dir, "assets/minecraft/models/item"))
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"vat\"\n    name: \"Vat\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.21.1\", \"26.1.2\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(pjoin(mod_dir, "assets/vat/models/item/vat.json"), "{\"parent\":\"minecraft:item/generated\"}")
+        assert fs_write_text(pjoin(mod_dir, "assets/vat/models/item/sub/wand.json"), "{\"parent\":\"minecraft:item/handheld\"}")
+        assert fs_write_text(pjoin(mod_dir, "assets/vat/models/item/custom_mod.json"), "{\"parent\":\"minecraft:item/generated\"}")
+        let explicit_mod: str = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/custom_mod\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":42}]}}"
+        assert fs_write_text(pjoin(mod_dir, "assets/vat/items/custom_mod.json"), explicit_mod)
+        assert fs_write_text(pjoin(mod_dir, "assets/vat/models/item/both.json"), "{\"parent\":\"minecraft:item/generated\"}")
+        assert fs_write_text(pjoin(mod_dir, "assets/vat/models/block/both.json"), "{\"parent\":\"minecraft:block/cube_all\"}")
+        assert fs_write_text(pjoin(mod_dir, "assets/vat/models/block/block_only.json"), "{\"parent\":\"minecraft:block/cube_all\"}")
+        assert fs_write_text(pjoin(mod_dir, "assets/minecraft/models/item/bow.json"), "{\"parent\":\"minecraft:item/generated\"}")
+
+        let extra_dir: str = pjoin(base, "extra")
+        assert fs_mkdir_all(pjoin(extra_dir, "assets/vat/models/item"))
+        assert fs_mkdir_all(pjoin(extra_dir, "assets/vat/items"))
+        assert fs_write_text(pjoin(extra_dir, "assets/vat/models/item/from_dir.json"), "{\"parent\":\"minecraft:item/generated\"}")
+        assert fs_write_text(pjoin(extra_dir, "assets/vat/models/item/custom_dir.json"), "{\"parent\":\"minecraft:item/generated\"}")
+        let explicit_dir: str = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/custom_dir\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":99}]}}"
+        assert fs_write_text(pjoin(extra_dir, "assets/vat/items/custom_dir.json"), explicit_dir)
+
+        let cp: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        cp.add_block("vat", "fluid_only", fuse_test_block_def())
+        cp.add_block("vat", "block_only", fuse_test_block_def())
+        cp.add_block("vat", "both", fuse_test_block_def())
+        cp.add_item("vat", "vat", fuse_test_item_def(64u16))
+        cp.add_item("vat", "both", fuse_test_item_def(64u16))
+        cp.add_item("vat", "block_only", fuse_test_item_def(64u16))
+        cp.add_item("vat", "ghost", fuse_test_item_def(64u16))
+        let mcnt_bytes: Vec<u8> = content.ContentPackBuilder.finish(move cp)
+        let mcb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = mcb.add_mod("vat", "0.1.0", 2u8, 0u64, 0u64)
+        let topo: [u16; 1] = [0u16]
+        mcb.set_topo_order(topo)
+        mcb.set_section_bytes(pack.SECT_CONTENT_DEFS, 7u32, mcnt_bytes.view_of())
+        let mcnt_clot: str = pjoin(base, "mcnt.clot")
+        assert fs_write_bytes(mcnt_clot, pack.ClotBuilder.finish(move mcb).view_of())
+
+        let extra26: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: [mcnt_clot.clone()]
+            assets_dirs: [extra_dir.clone()]
+            upstream_dirs: Vec.new<str>()
+            auto_clots: Vec.new<str>()
+            no_export_content: false
+            no_vessel_patches: false
+        }
+        let r26: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.1.2", false, false, extra26)
+        assert r26.summary.err.len() == 0u64
+        let raw26: [u8] = r26.summary.image.view_of()
+        assert pack.verify_header(raw26) is .Ok { .. }
+        assert pack.verify_digest(raw26) is .Ok { .. }
+        assert_vfs_hashes_strictly_sorted(raw26)
+        assert pack.lookup_asset(raw26, "assets/vat/items/vat.json") is .Some(v)
+            && std.bytes.eq(v, "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/vat\"}}")
+        assert pack.lookup_asset(raw26, "assets/vat/items/sub/wand.json") is .Some(v)
+            && std.bytes.eq(v, "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/sub/wand\"}}")
+        assert pack.lookup_asset(raw26, "assets/vat/items/from_dir.json") is .Some(v)
+            && std.bytes.eq(v, "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/from_dir\"}}")
+        // Explicit mod-dir item def stored as `vat:items/...` is preserved and not shadowed.
+        assert pack.lookup_asset(raw26, "vat:items/custom_mod.json") is .Some(v) && std.bytes.eq(v, explicit_mod)
+        assert pack.lookup_asset(raw26, "assets/vat/items/custom_mod.json") is .None
+        // Explicit assets-dir item def is preserved untouched.
+        assert pack.lookup_asset(raw26, "assets/vat/items/custom_dir.json") is .Some(v) && std.bytes.eq(v, explicit_dir)
+        // Item model wins over block model when both exist; block-only MCNT item falls back to block model.
+        assert pack.lookup_asset(raw26, "assets/vat/items/both.json") is .Some(v)
+            && std.bytes.eq(v, "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/both\"}}")
+        assert pack.lookup_asset(raw26, "assets/vat/items/block_only.json") is .Some(v)
+            && std.bytes.eq(v, "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:block/block_only\"}}")
+        // Vanilla namespace override and block-only MCNT entries are not synthesized.
+        assert pack.lookup_asset(raw26, "assets/minecraft/items/bow.json") is .None
+        assert pack.lookup_asset(raw26, "assets/vat/items/fluid_only.json") is .None
+        assert pack.lookup_asset(raw26, "assets/vat/items/ghost.json") is .None
+        assert r26.warnings.len() == 1u64
+        assert r26.warnings[0u64].contains("vat:ghost")
+
+        // Compiled assembly synthesizes the same entries and forwards the same warning.
+        let extra_cmp: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: [mcnt_clot.clone()]
+            assets_dirs: [extra_dir.clone()]
+            upstream_dirs: Vec.new<str>()
+            auto_clots: Vec.new<str>()
+            no_export_content: false
+            no_vessel_patches: false
+        }
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x00u8, 0x01u8]
+        match assemble_compiled_clot_with_opts(mod_dir, "26.1.2", "", false, false, fake_bmod, extra_cmp) {
+            .Ok { value } => {
+                let raw_c: [u8] = value.summary.image.view_of()
+                assert pack.lookup_asset(raw_c, "assets/vat/items/vat.json").is_some()
+                assert pack.lookup_asset(raw_c, "assets/vat/items/block_only.json").is_some()
+                assert value.warnings.len() == 1u64
+                assert value.warnings[0u64].contains("vat:ghost")
+            },
+            .Err { error } => {
+                err_line(error)
+                assert false
+            },
+        }
+
+        // 1.21.1 does not synthesize items/*.json or emit 26.x missing-item warnings.
+        let extra21: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: [mcnt_clot]
+            assets_dirs: [extra_dir]
+            upstream_dirs: Vec.new<str>()
+            auto_clots: Vec.new<str>()
+            no_export_content: false
+            no_vessel_patches: false
+        }
+        let r21: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "1.21.1", false, false, extra21)
+        assert r21.summary.err.len() == 0u64
+        let raw21: [u8] = r21.summary.image.view_of()
+        assert pack.lookup_asset(raw21, "assets/vat/items/vat.json") is .None
+        assert pack.lookup_asset(raw21, "assets/vat/items/block_only.json") is .None
+        assert r21.warnings.len() == 0u64
     }
 }

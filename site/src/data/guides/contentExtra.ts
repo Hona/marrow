@@ -46,8 +46,14 @@ export const CONTENT_EXTRA_GUIDES: DocPage[] = [
           { path: "textures/models/armor/ember_layer_1.png", depth: 1, note: "64x32 worn chestplate layer" },
           { path: "models/item/ember_pickaxe.json", depth: 1, note: "Inherits `minecraft:item/handheld`" },
           { path: "models/item/ember_chestplate.json", depth: 1, note: "Inherits `minecraft:item/generated`" },
+          { path: "items/ember_pickaxe.json", depth: 1, note: "Optional on 26.x; synthesized from `models/item/` when omitted" },
+          { path: "items/ember_chestplate.json", depth: 1, note: "Optional on 26.x; synthesized from `models/item/` when omitted" },
           { path: "lang/en_us.json", depth: 1, note: "English item names" },
         ],
+      },
+      {
+        type: "p",
+        text: "On Minecraft 26.x, item rendering reads `assets/<ns>/items/<id>.json`. If omitted, `marrow fuse` (and `VirtualPackV2` at runtime) synthesizes a default definition from `models/item/<id>.json` (or `models/block/<id>.json` for registered items without an item model). Add an explicit `items/<id>.json` when you need custom selectors or tints; Marrow preserves it untouched.",
       },
       { type: "h2", id: "define", text: "2. Define the pickaxe and chestplate" },
       {

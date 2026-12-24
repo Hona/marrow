@@ -39,6 +39,7 @@ export const BUILD_GUIDES: DocPage[] = [
           { path: "assets/ember/", dir: true, note: "Packed directly into `SECT_ASSET_VFS`" },
           { path: "textures/block/pedestal.png", depth: 1, note: "16×16 pixel-art block texture" },
           { path: "models/block/pedestal.json", depth: 1, note: "Cube model pointing at the texture" },
+          { path: "items/pedestal.json", depth: 1, note: "Optional on 26.x; synthesized from `models/block/pedestal.json` for registered items when omitted" },
           { path: "blockstates/pedestal.json", depth: 1, note: "Maps default state to the model" },
           { path: "lang/en_us.json", depth: 1, note: "Display name (`Ember Pedestal`)" },
         ],
@@ -211,8 +212,13 @@ marrow drive shot --stage final -o pedestal-night.png`,
           { path: "assets/ember/", dir: true },
           { path: "textures/item/ember_blade.png", depth: 1, note: "16×16 pixel-art sword sprite" },
           { path: "models/item/blade.json", depth: 1, note: "Inherits `minecraft:item/handheld`" },
+          { path: "items/blade.json", depth: 1, note: "Optional on 26.x; synthesized from `models/item/blade.json` when omitted" },
           { path: "lang/en_us.json", depth: 1, note: "Display name (`Ember Blade`)" },
         ],
+      },
+      {
+        type: "p",
+        text: "Minecraft 26.x reads item models through `assets/<ns>/items/<id>.json`. When you omit it, `marrow fuse` (and `VirtualPackV2` at runtime) synthesizes a default entry pointing at `models/item/<id>.json`, or `models/block/<id>.json` for registered items without an item model. Explicit `items/<id>.json` files (for example custom selectors or tints) are kept untouched.",
       },
       { type: "h2", id: "code", text: "2. Define the blade and crimson slash" },
       {
@@ -313,6 +319,8 @@ Package {
 
 // ember/assets/ember/models/item/blade.json:
 // { "parent": "minecraft:item/handheld", "textures": { "layer0": "ember:item/ember_blade" } }
+// ember/assets/ember/items/blade.json (optional on 26.x; synthesized when omitted):
+// { "model": { "type": "minecraft:model", "model": "ember:item/blade" } }
 
 // ember/tests.blood
 test "crit deals 1.5x and burst spawns 36 deterministic sparks" {

@@ -69,6 +69,7 @@ public final class VirtualPackV2Test {
             testCrossNamespaceSoundCyclesAndPruning();
             testFabricAndQuiltConditionalRecipeDeferral();
             testLegacy17TextureListingMcmetaIsolation();
+            testMc26ClientItemDefSynthesis();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -6061,6 +6062,132 @@ public final class VirtualPackV2Test {
         vp21Sidecar.mountSlot(1, plurOnlySlot1.vfs, plurOnlySlot1.arena);
         check(!vp21Sidecar.listPaths(false, "demo", "textures/items/").contains("textures/items/gem.png.mcmeta"),
             "1.21.1 does not add plural sidecar for slot1 plural PNG");
+    }
+
+    private static void testMc26ClientItemDefSynthesis() {
+        checkEq(104, VirtualPackV2.packFormatForMc(HostAbi.MC_26_4_1), "26.4.1 pack_format");
+        VirtualPackV2 vp264Meta = new VirtualPackV2(HostAbi.MC_26_4_1, "Marrow 26.4.1");
+        checkStr(
+            "{\"pack\":{\"pack_format\":104,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":104},\"min_format\":15,\"max_format\":104,\"description\":\"Marrow 26.4.1\"}}",
+            vp264Meta.getPackMcmeta(),
+            "26.4.1 canonical pack.mcmeta"
+        );
+
+        int[] versions = new int[] { HostAbi.MC_26_1_2, HostAbi.MC_26_4_1 };
+        String[] labels = new String[] { "26.1.2", "26.4.1" };
+        String explicitCustom = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/custom\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":42}]}}";
+        String explicitColon = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/colon_custom\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":77}]}}";
+        String explicitLater = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/later_explicit\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":99}]}}";
+        String explicitOverride = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/wand\",\"tints\":[{\"type\":\"minecraft:constant\",\"value\":123}]}}";
+
+        VfsSection slot0Vfs = buildVfs(
+            entry("assets/vat/models/item/wand.json", "{\"parent\":\"minecraft:item/handheld\"}"),
+            entry("assets/vat/models/item/sub/orb.json", "{\"parent\":\"minecraft:item/generated\"}"),
+            entry("vat:models/item/colon_model.json", "{\"parent\":\"minecraft:item/generated\"}"),
+            entry("assets/vat/models/item/custom.json", "{\"parent\":\"minecraft:item/generated\"}"),
+            entry("assets/vat/items/custom.json", explicitCustom),
+            entry("assets/vat/models/item/colon_custom.json", "{\"parent\":\"minecraft:item/generated\"}"),
+            entry("vat:items/colon_custom.json", explicitColon),
+            entry("assets/vat/models/item/later_explicit.json", "{\"parent\":\"minecraft:item/generated\"}"),
+            entry("assets/vat/models/item/both.json", "{\"parent\":\"minecraft:item/generated\"}"),
+            entry("assets/vat/models/block/both.json", "{\"parent\":\"minecraft:block/cube_all\"}"),
+            entry("assets/vat/models/block/vat.json", "{\"parent\":\"minecraft:block/cube_all\"}"),
+            entry("assets/vat/models/block/cross_block.json", "{\"parent\":\"minecraft:block/cube_all\"}"),
+            entry("assets/vat/models/block/block_only_no_item.json", "{\"parent\":\"minecraft:block/cube_all\"}"),
+            entry("assets/minecraft/models/item/bow.json", "{\"parent\":\"minecraft:item/generated\"}")
+        );
+        byte[] mcntItemsSlot0 = buildMinimalMcnt("vat:vat", "vat:both", "vat:ghost");
+        byte[] clotSlot0 = buildClotImageWithMcnt(slot0Vfs.vfs, slot0Vfs.count, slot0Vfs.arena, mcntItemsSlot0);
+        VfsSection slot1Vfs = buildVfs(
+            entry("assets/vat/items/later_explicit.json", explicitLater)
+        );
+        byte[] clotSlot2Cross = buildMcntOnlyClotImage(buildMinimalMcnt("vat:cross_block"));
+        byte[] clotSlot3BlockOnly = buildMcntOnlyClotImage(buildMcntWithBlocks("vat:block_only_no_item"));
+        VfsSection overrideVfs = buildVfs(entry("assets/vat/items/wand.json", explicitOverride));
+
+        for (int vi = 0; vi < versions.length; vi++) {
+            int ver = versions[vi];
+            String tag = labels[vi] + " ";
+            VirtualPackV2 vp = new VirtualPackV2(ver);
+            vp.mountClotImage(0, clotSlot0, true);
+            vp.mountSlot(1, slot1Vfs.vfs, slot1Vfs.arena);
+            vp.mountClotImage(2, clotSlot2Cross, true);
+            vp.mountClotImage(3, clotSlot3BlockOnly, true);
+
+            String wantWand = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/wand\"}}";
+            String wantOrb = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/sub/orb\"}}";
+            String wantColonModel = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/colon_model\"}}";
+            String wantBoth = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/both\"}}";
+            String wantVatBlock = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:block/vat\"}}";
+            String wantCrossBlock = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:block/cross_block\"}}";
+
+            check(vp.resourceExists(false, "vat", "items/wand.json"), tag + "wand exists");
+            byte[] wandBytes = vp.getResource(false, "vat", "items/wand.json");
+            checkStr(wantWand, wandBytes, tag + "wand synthesized");
+            wandBytes[0] = 'X';
+            checkStr(wantWand, vp.getResource(false, "vat", "items/wand.json"), tag + "synthesized getResource is defensively copied");
+            check(vp.getRaw("assets/vat/items/wand.json") == null, tag + "getRaw stays null for synthesized item def");
+
+            checkStr(wantOrb, vp.getResource(false, "vat", "items/sub/orb.json"), tag + "nested item def synthesized");
+            checkStr(wantColonModel, vp.getResource(false, "vat", "items/colon_model.json"), tag + "colon-form model synthesized");
+            checkStr(wantBoth, vp.getResource(false, "vat", "items/both.json"), tag + "item model wins over block model");
+            check(vp.resourceExists(false, "vat", "items/vat.json"), tag + "MCNT block-item fallback exists");
+            checkStr(wantVatBlock, vp.getResource(false, "vat", "items/vat.json"), tag + "MCNT block-item fallback points to block model");
+            checkStr(wantCrossBlock, vp.getResource(false, "vat", "items/cross_block.json"), tag + "cross-slot MCNT block-item fallback");
+
+            checkStr(explicitCustom, vp.getResource(false, "vat", "items/custom.json"), tag + "explicit assets/ item def wins");
+            checkStr(explicitColon, vp.getResource(false, "vat", "items/colon_custom.json"), tag + "explicit colon item def wins");
+            checkStr(explicitLater, vp.getResource(false, "vat", "items/later_explicit.json"), tag + "explicit lower-slot item def beats synthesis");
+
+            check(!vp.resourceExists(false, "vat", "items/ghost.json"), tag + "MCNT item without model not synthesized");
+            check(vp.getResource(false, "vat", "items/ghost.json") == null, tag + "MCNT item without model returns null");
+            check(!vp.resourceExists(false, "vat", "items/block_only_no_item.json"), tag + "TBL_BLOCK without TBL_ITEM not synthesized");
+            check(!vp.resourceExists(false, "minecraft", "items/bow.json"), tag + "minecraft namespace override not synthesized");
+
+            List<String> expectedPaths = Arrays.asList(
+                "items/both.json",
+                "items/colon_custom.json",
+                "items/colon_model.json",
+                "items/cross_block.json",
+                "items/custom.json",
+                "items/later_explicit.json",
+                "items/sub/orb.json",
+                "items/vat.json",
+                "items/wand.json"
+            );
+            checkEq(expectedPaths, vp.listPaths(false, "vat", "items/"), tag + "listPaths(items/)");
+            checkEq(expectedPaths, vp.listPaths(false, "vat", "items"), tag + "listPaths(items)");
+
+            final Map<String, byte[]> listed = new LinkedHashMap<String, byte[]>();
+            vp.listResources(false, "vat", "items", new BiConsumer<String, byte[]>() {
+                @Override
+                public void accept(String rel, byte[] data) {
+                    listed.put(rel, data);
+                }
+            });
+            checkEq(expectedPaths, new ArrayList<String>(listed.keySet()), tag + "listResources(items) keys");
+            checkStr(wantWand, listed.get("items/wand.json"), tag + "listResources wand");
+            checkStr(wantVatBlock, listed.get("items/vat.json"), tag + "listResources vat block fallback");
+            checkStr(explicitCustom, listed.get("items/custom.json"), tag + "listResources explicit custom");
+            checkStr(explicitColon, listed.get("items/colon_custom.json"), tag + "listResources explicit colon");
+            checkStr(explicitLater, listed.get("items/later_explicit.json"), tag + "listResources explicit later");
+            listed.get("items/wand.json")[0] = 'Z';
+            checkStr(wantWand, vp.getResource(false, "vat", "items/wand.json"), tag + "listResources defensively copied");
+
+            // Explicit mount overrides previously synthesized wand; unmount restores it.
+            vp.mountSlot(4, overrideVfs.vfs, overrideVfs.arena);
+            checkStr(explicitOverride, vp.getResource(false, "vat", "items/wand.json"), tag + "mounted override replaces synthesized wand");
+            vp.unmountSlot(4);
+            checkStr(wantWand, vp.getResource(false, "vat", "items/wand.json"), tag + "unmount restores synthesized wand");
+        }
+
+        // 1.21.1 does not synthesize items/*.json.
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp21.mountClotImage(0, clotSlot0, true);
+        check(!vp21.resourceExists(false, "vat", "items/wand.json"), "1.21.1 does not synthesize wand");
+        check(vp21.getResource(false, "vat", "items/wand.json") == null, "1.21.1 getResource wand null");
+        check(!vp21.resourceExists(false, "vat", "items/vat.json"), "1.21.1 does not synthesize block-item fallback");
+        checkEq(Arrays.asList("items/colon_custom.json", "items/custom.json"), vp21.listPaths(false, "vat", "items/"), "1.21.1 lists only explicit items");
     }
 
     private static void checkEq(Object expected, Object actual, String msg) {
