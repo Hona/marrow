@@ -23,7 +23,7 @@ layout(set = 0, binding = 9)  uniform sampler2D u9;  // cloudTex[curr] (linear, 
 layout(set = 0, binding = 10) uniform sampler2D u10; // volFogTex[curr] (linear, clamp)
 layout(set = 0, binding = 11) uniform sampler2D u11; // voxelLightTex (linear, clamp)
 layout(set = 0, binding = 12) uniform sampler2D u12; // noiseTex (linear, repeat)
-layout(set = 0, binding = 13) uniform sampler2D u13; // waterMask (nearest, clamp, R32F or 1x1 -1)
+layout(set = 0, binding = 13) uniform sampler2D u13; // waterMask (R32F or 1x1 -1), or waterDepth (D32F) in BEHIND_WATER
 layout(set = 0, binding = 14) uniform sampler2D u14; // giDepth[curr] (nearest, clamp, R16F linear Z or 1x1 60000)
 
 layout(location = 0) in vec2 vUv;
@@ -32,6 +32,7 @@ layout(location = 2) in vec2 vLight;
 layout(location = 3) in vec3 vWorldRel;
 layout(location = 4) flat in vec3 vGeoNormal;
 layout(location = 5) flat in uint vMatId;
+layout(location = 6) flat in uint vPassMode;
 
 layout(location = 0) out vec4 outColor;
 
@@ -107,17 +108,20 @@ vec4 traceWaterSsr(vec3 worldRel, vec3 R, float jitter, int maxSteps, int binSte
 }
 
 void main() {
-    // vMatId is flat (constant across every triangle & 2x2 pixel quad -> uniform control flow!).
-    vec2 screenUv = clamp(gl_FragCoord.xy * bs.viewport.zw, vec2(0.0005), vec2(0.9995));
-    float opRawZ = textureLod(u6, screenUv, 0.0).r;
+    // vMatId and vPassMode are flat (constant across every triangle & 2x2 pixel quad -> uniform control flow!).
+    bool isWater = isWaterMat(vMatId);
+    bool isWaterFlow = (vMatId == MAT_WATER_FLOW);
+    vec2 rawScreenUv = gl_FragCoord.xy * bs.viewport.zw;
+    vec2 screenUv = clamp(rawScreenUv, vec2(0.0005), vec2(0.9995));
+    float opRawZ = textureLod(u6, rawScreenUv, 0.0).r;
     vec4 tex = vec4(1.0);
     vec3 bedRel0 = vec3(0.0);
     vec3 dxBed = vec3(0.0);
     vec3 dyBed = vec3(0.0);
 
-    if (vMatId == MAT_WATER) {
-        // Water skips the 16x16 blockAtlas fetch entirely! Flash also skips seabed normal derivatives.
-        if (bs.ctrl.y > 0u) {
+    if (isWater) {
+        // Water skips the 16x16 blockAtlas fetch entirely! Flash and depth-only skip seabed derivatives.
+        if (vPassMode != BS_TRANS_PASS_WATER_DEPTH && bs.ctrl.y > 0u) {
             bedRel0 = reconstructWorldRel(screenUv, max(opRawZ, 1e-5));
             dxBed = dFdx(bedRel0);
             dyBed = dFdy(bedRel0);
@@ -127,11 +131,20 @@ void main() {
             float wmDepth = texelFetch(u13, clamp(ivec2(gl_FragCoord.xy), ivec2(0), wmSz - 1), 0).r;
             if (gl_FragCoord.z <= wmDepth) discard;
         }
+        if (vPassMode == BS_TRANS_PASS_WATER_DEPTH) {
+            outColor = vec4(0.0);
+            return;
+        }
     } else {
         vec2 atlasPx = (bs.atlasInfo.x > 0.5 && bs.atlasInfo.y > 0.5)
             ? bs.atlasInfo.zw
             : (1.0 / max(vec2(textureSize(u4, 0)), vec2(1.0)));
+        // Sample in uniform control flow before any per-pixel discard (uses dFdx/dFdy).
         tex = bsSampleAtlasCrisp(u4, vUv, atlasPx);
+        if (vPassMode == BS_TRANS_PASS_BEHIND_WATER) {
+            float waterRawZ = textureLod(u13, rawScreenUv, 0.0).r;
+            if (gl_FragCoord.z >= waterRawZ) discard;
+        }
         if (tex.a < 0.05) discard;
     }
 
@@ -205,7 +218,7 @@ void main() {
     bool doSpec = true;
     vec4 foamOverlay = vec4(0.0);
 
-    if (vMatId == MAT_WATER) {
+    if (isWater) {
         bool isHoriz = abs(rawGeoN.y) > 0.65;
         float waveAmp = spWaterWaveAmp();
         float pixelFootprintM = max(dist * 2.0 * bs.viewport.w / max(abs(bs.projMat[1][1]), 0.5), 0.005);
@@ -220,10 +233,14 @@ void main() {
                 wn = safeNormalize(wn + vec3(-rg.x, 0.0, -rg.y), wn);
             }
             N = (geoN.y >= 0.0) ? wn : vec3(wn.x, -wn.y, wn.z);
-        } else {
+        } else if (isWaterFlow) {
             vec2 fUv = vec2(worldPosMod.x + worldPosMod.z, worldPosMod.y + timeSec * 3.8) * 0.35;
             float fn = textureLod(u12, fUv, 0.0).b - 0.5;
             N = safeNormalize(geoN + vec3(fn * 0.22, fn * 0.14, -fn * 0.22), geoN);
+        } else {
+            // Still vertical water (water_overlay against glass/leaves, or vertical water_still):
+            // keep the surface flat with no downward-scrolling waterfall ripple.
+            N = geoN;
         }
 
         // Seabed geometric normal (eliminates vertical-cliff caustic streaks & steep-bank foam!).
@@ -340,7 +357,7 @@ void main() {
             }
             baseCol = refrCol * trans + (scatterCol * waterAmb) * (vec3(1.0) - trans);
 
-            if (!isHoriz) {
+            if (!isHoriz && isWaterFlow) {
                 float wf = smoothstep(0.35, 0.80, textureLod(u12, vec2(worldPosMod.x + worldPosMod.z, worldPosMod.y + timeSec * 4.2) * 0.45, 0.0).r);
                 baseCol = mix(baseCol, (skyAmb * 0.9 + lightIrr * 0.22) * vec3(0.88, 0.95, 1.0), wf * 0.42);
             }
@@ -491,7 +508,7 @@ void main() {
             reflCol = mix(reflCol, ssr.rgb, ssr.a * (isSnell ? 0.65 : 1.0));
         }
 
-        if (vMatId == MAT_WATER && waterMode == WATER_IRIDESCENT && !isSnell) {
+        if (isWater && waterMode == WATER_IRIDESCENT && !isSnell) {
             float nDotV = max(dot(N, V), 1e-3);
             vec3 sheen = bsIridescence(nDotV * 2.2 + dot(N.xz, vec2(2.6, -2.0)) + timeSec * 0.08);
             reflCol = mix(reflCol, reflCol * (0.60 + sheen * 1.15) + sheen * 0.22 * skyVis, 0.68);
@@ -518,10 +535,10 @@ void main() {
         float shGate = surfSh * smoothstep(0.0, 0.12, skyLight);
         vec3 spec = lightIrr * (min(D * Vis * F, 22.0) * nDotL * shGate);
 
-        if (vMatId == MAT_WATER && waterMode == WATER_ANIME) {
+        if (isWater && waterMode == WATER_ANIME) {
             float gl = smoothstep(0.85, 1.65, bsLuma(spec));
             spec = mix(spec * 0.6, lightIrr * 2.6 * vec3(1.0, 0.99, 0.94), gl * 0.65);
-        } else if (vMatId == MAT_WATER && waterMode == WATER_WOODBLOCK) {
+        } else if (isWater && waterMode == WATER_WOODBLOCK) {
             spec *= 0.25;
         }
 
@@ -567,7 +584,7 @@ void main() {
         if (hasVol) {
             vec4 vf = textureLod(u10, screenUv, 0.0);
             // Fade in past close pools so shallow transparent water isn't double-fogged over hdrOpaque.
-            float vfW = (vMatId == MAT_WATER) ? smoothstep(6.0, 28.0, dist) : 0.5;
+            float vfW = isWater ? smoothstep(6.0, 28.0, dist) : 0.5;
             col = mix(col, col * clamp(vf.a, 0.0, 1.0) + sanitizeHdr(vf.rgb, 12.0), vfW);
         }
     }

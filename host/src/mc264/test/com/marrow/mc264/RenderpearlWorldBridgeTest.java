@@ -1,5 +1,7 @@
 package com.marrow.mc264;
 
+import com.marrow.mc264.bloodstream.BloodstreamMaterialAtlas;
+import com.marrow.mc264.bloodstream.BloodstreamSpirv;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
@@ -537,12 +539,204 @@ public final class RenderpearlWorldBridgeTest {
         }
     }
 
+    private static void checkSpirvHeader(byte[] spv, String label) {
+        check(spv != null && spv.length >= 20 && (spv.length & 3) == 0,
+            label + " has valid 4-byte-aligned SPIR-V length");
+        int magic = ByteBuffer.wrap(spv, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+        check(magic == 0x0723_0203, label + " has SPIR-V magic 0x07230203");
+    }
+
+    private static void testBloodstreamWaterAndGlassClassificationAndSpirv()
+        throws IOException, InterruptedException {
+        // #418: water_still, water_flow, and water_overlay must classify distinctly so only
+        // vertical water_flow faces get scrolling waterfall normals and white foam streaks.
+        int still = BloodstreamMaterialAtlas.classifySprite("block/water_still");
+        int flow = BloodstreamMaterialAtlas.classifySprite("block/water_flow");
+        int overlay = BloodstreamMaterialAtlas.classifySprite("block/water_overlay");
+        int glass = BloodstreamMaterialAtlas.classifySprite("block/glass");
+        int glassPane = BloodstreamMaterialAtlas.classifySprite("block/glass_pane_top");
+        int tinted = BloodstreamMaterialAtlas.classifySprite("block/tinted_glass");
+        int stained = BloodstreamMaterialAtlas.classifySprite("block/white_stained_glass");
+        int stainedPane = BloodstreamMaterialAtlas.classifySprite("block/blue_stained_glass_pane_top");
+        int ice = BloodstreamMaterialAtlas.classifySprite("block/ice");
+        int frostedIce = BloodstreamMaterialAtlas.classifySprite("block/frosted_ice_0");
+        int slime = BloodstreamMaterialAtlas.classifySprite("block/slime_block");
+        int honey = BloodstreamMaterialAtlas.classifySprite("block/honey_block_side");
+        int portal = BloodstreamMaterialAtlas.classifySprite("block/nether_portal");
+        int lava = BloodstreamMaterialAtlas.classifySprite("block/lava_still");
+
+        check((still & 0xFF) == BloodstreamMaterialAtlas.MAT_WATER, "water_still -> MAT_WATER");
+        check((flow & 0xFF) == BloodstreamMaterialAtlas.MAT_WATER_FLOW, "water_flow -> MAT_WATER_FLOW");
+        check((overlay & 0xFF) == BloodstreamMaterialAtlas.MAT_WATER_OVERLAY, "water_overlay -> MAT_WATER_OVERLAY");
+        check(BloodstreamMaterialAtlas.classifySprite("water_still") == still, "bare water_still matches");
+        check(BloodstreamMaterialAtlas.classifySprite("water_flow") == flow, "bare water_flow matches");
+        check(BloodstreamMaterialAtlas.classifySprite("water_overlay") == overlay, "bare water_overlay matches");
+
+        // All three water variants preserve identical roughness/metallic/emissive bytes.
+        int waterProps = still & ~0xFF;
+        check((flow & ~0xFF) == waterProps, "water_flow keeps water PBR channels");
+        check((overlay & ~0xFF) == waterProps, "water_overlay keeps water PBR channels");
+        check(((still >>> 8) & 0xFF) == Math.round(0.04f * 255.0f), "water roughness is 0.04");
+        check(((still >>> 16) & 0xFFFF) == 0, "water metallic and emissive are 0");
+
+        int[] distinctIds = {
+            still & 0xFF, flow & 0xFF, overlay & 0xFF,
+            glass & 0xFF, stained & 0xFF, ice & 0xFF, slime & 0xFF, portal & 0xFF,
+        };
+        for (int i = 0; i < distinctIds.length; i++) {
+            for (int j = i + 1; j < distinctIds.length; j++) {
+                check(distinctIds[i] != distinctIds[j],
+                    "translucent material IDs must be distinct: " + distinctIds[i] + " vs " + distinctIds[j]);
+            }
+        }
+        check((glass & 0xFF) == BloodstreamMaterialAtlas.MAT_GLASS_CLEAR, "glass -> MAT_GLASS_CLEAR");
+        check((glassPane & 0xFF) == BloodstreamMaterialAtlas.MAT_GLASS_CLEAR, "glass_pane_top -> MAT_GLASS_CLEAR");
+        check((tinted & 0xFF) == BloodstreamMaterialAtlas.MAT_GLASS_CLEAR, "tinted_glass -> MAT_GLASS_CLEAR");
+        check((stained & 0xFF) == BloodstreamMaterialAtlas.MAT_GLASS_STAINED, "stained_glass -> MAT_GLASS_STAINED");
+        check((stainedPane & 0xFF) == BloodstreamMaterialAtlas.MAT_GLASS_STAINED, "stained_glass_pane_top -> MAT_GLASS_STAINED");
+        check((ice & 0xFF) == BloodstreamMaterialAtlas.MAT_ICE, "ice -> MAT_ICE");
+        check((frostedIce & 0xFF) == BloodstreamMaterialAtlas.MAT_ICE, "frosted_ice_0 -> MAT_ICE");
+        check((slime & 0xFF) == BloodstreamMaterialAtlas.MAT_SLIME_HONEY, "slime_block -> MAT_SLIME_HONEY");
+        check((honey & 0xFF) == BloodstreamMaterialAtlas.MAT_SLIME_HONEY, "honey_block_side -> MAT_SLIME_HONEY");
+        check((portal & 0xFF) == BloodstreamMaterialAtlas.MAT_PORTAL, "nether_portal -> MAT_PORTAL");
+        int lavaId = lava & 0xFF;
+        check(lavaId != BloodstreamMaterialAtlas.MAT_WATER
+            && lavaId != BloodstreamMaterialAtlas.MAT_WATER_FLOW
+            && lavaId != BloodstreamMaterialAtlas.MAT_WATER_OVERLAY, "lava_still is not water");
+        check((BloodstreamMaterialAtlas.classifySprite(null) & 0xFF) == 0, "null sprite -> MAT_DEFAULT");
+        check((BloodstreamMaterialAtlas.classifySprite("") & 0xFF) == 0, "empty sprite -> MAT_DEFAULT");
+
+        // Embedded Bloodstream SPIR-V headers decode cleanly.
+        byte[] waterVertSpv = BloodstreamSpirv.waterVert();
+        byte[] waterFragSpv = BloodstreamSpirv.waterFrag();
+        byte[] shadowColorSpv = BloodstreamSpirv.shadowColorFrag();
+        checkSpirvHeader(waterVertSpv, "BloodstreamSpirv.waterVert");
+        checkSpirvHeader(waterFragSpv, "BloodstreamSpirv.waterFrag");
+        checkSpirvHeader(shadowColorSpv, "BloodstreamSpirv.shadowColorFrag");
+        checkSpirvHeader(BloodstreamSpirv.terrainGbufVert(), "BloodstreamSpirv.terrainGbufVert");
+        checkSpirvHeader(BloodstreamSpirv.shadowTerrainVert(), "BloodstreamSpirv.shadowTerrainVert");
+        checkSpirvHeader(BloodstreamSpirv.lodGbufVert(), "BloodstreamSpirv.lodGbufVert");
+        checkSpirvHeader(BloodstreamSpirv.lodGbufFrag(), "BloodstreamSpirv.lodGbufFrag");
+
+        // Verify GLSL source invariants stay synced with BloodstreamMaterialAtlas and split pass modes.
+        Path bsDir = Path.of("host", "src", "mc264", "shaders", "bs");
+        boolean hasSources = Files.isDirectory(bsDir);
+        if (hasSources) {
+            String common = Files.readString(bsDir.resolve("bs_common.glsl"), StandardCharsets.UTF_8);
+            String terrain = Files.readString(bsDir.resolve("bs_terrain.glsl"), StandardCharsets.UTF_8);
+            String shadowCol = Files.readString(bsDir.resolve("shadow_color.frag"), StandardCharsets.UTF_8);
+            String waterVert = Files.readString(bsDir.resolve("water.vert"), StandardCharsets.UTF_8);
+            String waterFrag = Files.readString(bsDir.resolve("water.frag"), StandardCharsets.UTF_8);
+
+            check(common.contains("MAT_WATER           = " + BloodstreamMaterialAtlas.MAT_WATER + "u;"),
+                "bs_common MAT_WATER matches Java");
+            check(common.contains("MAT_WATER_FLOW      = " + BloodstreamMaterialAtlas.MAT_WATER_FLOW + "u;"),
+                "bs_common MAT_WATER_FLOW matches Java");
+            check(common.contains("MAT_WATER_OVERLAY   = " + BloodstreamMaterialAtlas.MAT_WATER_OVERLAY + "u;"),
+                "bs_common MAT_WATER_OVERLAY matches Java");
+            check(common.contains("bool isWaterMat(uint m)"), "bs_common defines isWaterMat");
+            java.util.regex.Pattern rawWaterMat = java.util.regex.Pattern.compile("\\bv?[Mm]atId\\s*[!=]=\\s*MAT_WATER\\b");
+            check(terrain.contains("isWaterMat(matId)") && !rawWaterMat.matcher(terrain).find(),
+                "bs_terrain handles all water variants via isWaterMat");
+            check(shadowCol.contains("isWaterMat(vMatId)") && !rawWaterMat.matcher(shadowCol).find(),
+                "shadow_color discards all water variants via isWaterMat");
+            check(waterVert.contains("layout(push_constant) uniform WaterPc")
+                && waterVert.contains("BS_TRANS_PASS_WATER_DEPTH")
+                && waterVert.contains("BS_TRANS_PASS_BEHIND_WATER")
+                && waterVert.contains("BS_TRANS_PASS_FRONT_OTHER"),
+                "water.vert filters quads by WaterPc.passMode");
+            check(waterFrag.contains("isWaterMat(vMatId)") && !rawWaterMat.matcher(waterFrag).find(),
+                "water.frag handles all water variants via isWaterMat");
+            check(waterFrag.contains("if (!isHoriz && isWaterFlow)") && !waterFrag.contains("if (!isHoriz) {"),
+                "water.frag gates waterfall foam streaks on isWaterFlow");
+            check(waterFrag.contains("} else if (isWaterFlow) {"),
+                "water.frag gates scrolling vertical normal on isWaterFlow");
+            int sampleIdx = waterFrag.indexOf("bsSampleAtlasCrisp(u4, vUv, atlasPx)");
+            int behindIdx = waterFrag.indexOf("vPassMode == BS_TRANS_PASS_BEHIND_WATER");
+            check(sampleIdx > 0 && behindIdx > sampleIdx,
+                "water.frag samples atlas in uniform control flow before BEHIND_WATER discard");
+        }
+
+        Path glslc = findShaderTool("glslc");
+        Path spirvVal = findShaderTool("spirv-val");
+        Path spirvCross = findShaderTool("spirv-cross");
+        if (glslc == null || spirvVal == null || spirvCross == null) {
+            if ("1".equals(System.getenv("MARROW_REQUIRE_GLSLC"))) {
+                throw new AssertionError("FAIL: MARROW_REQUIRE_GLSLC=1 but glslc/spirv-val/spirv-cross missing");
+            }
+            return;
+        }
+
+        Path tmp = Files.createTempDirectory("marrow-bs-water-");
+        try {
+            Object[][] embedded = {
+                {"waterVert", "vert", waterVertSpv},
+                {"waterFrag", "frag", waterFragSpv},
+                {"shadowColorFrag", "frag", shadowColorSpv},
+            };
+            for (Object[] entry : embedded) {
+                String name = (String) entry[0];
+                String stage = (String) entry[1];
+                byte[] bytes = (byte[]) entry[2];
+                Path spv = tmp.resolve(name + ".embedded.spv");
+                Files.write(spv, bytes);
+                runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", spv.toString()),
+                    "spirv-val embedded " + name);
+
+                Path msl = tmp.resolve(name + ".embedded.metal");
+                List<String> mslCmd = new ArrayList<>(List.of(
+                    spirvCross.toString(), "--msl", "--msl-version", "30000",
+                    "--msl-decoration-binding", "--msl-texture-buffer-native"));
+                if ("vert".equals(stage)) mslCmd.add("--flip-vert-y");
+                mslCmd.add(spv.toString());
+                mslCmd.add("--output");
+                mslCmd.add(msl.toString());
+                runTool(mslCmd, "spirv-cross MSL 3.0 embedded " + name);
+                check(Files.size(msl) > 0L, "embedded MSL non-empty for " + name);
+
+                if ("waterVert".equals(name) || "waterFrag".equals(name)) {
+                    Path refl = tmp.resolve(name + ".reflect.json");
+                    runTool(List.of(spirvCross.toString(), spv.toString(), "--reflect", "--output", refl.toString()),
+                        "spirv-cross reflect embedded " + name);
+                    String json = Files.readString(refl, StandardCharsets.UTF_8);
+                    check(json.contains("\"location\" : 6") || json.contains("\"location\": 6")
+                        || json.contains("\"location\":6"),
+                        "embedded " + name + " exposes vPassMode at location 6");
+                    if ("waterVert".equals(name)) {
+                        check(json.contains("\"push_constants\""),
+                            "embedded waterVert exposes WaterPc push constant");
+                    }
+                }
+            }
+
+            if (hasSources) {
+                for (String file : List.of("water.vert", "water.frag", "shadow_color.frag")) {
+                    Path spv = tmp.resolve(file + ".spv");
+                    runTool(List.of(
+                        glslc.toString(), "--target-env=vulkan1.0", "-O", "-Werror",
+                        "-I", bsDir.toString(), bsDir.resolve(file).toString(), "-o", spv.toString()),
+                        "glslc " + file);
+                    runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", spv.toString()),
+                        "spirv-val " + file);
+                }
+            }
+        } finally {
+            try (var stream = Files.list(tmp)) {
+                for (Path p : stream.toList()) {
+                    Files.deleteIfExists(p);
+                }
+            }
+            Files.deleteIfExists(tmp);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testXrayPipelineReservation();
         testResetUserResourcesAndArenaWatermarks();
         testItemIconBakerReset();
         testLightPassFlagsAndJoinSanitization();
         testLightShadersInvariantsAndCompile();
+        testBloodstreamWaterAndGlassClassificationAndSpirv();
         System.out.println("[RenderpearlWorldBridgeTest] PASS (" + checks + " checks)");
     }
 }

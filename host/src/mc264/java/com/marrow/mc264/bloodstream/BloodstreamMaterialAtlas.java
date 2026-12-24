@@ -24,7 +24,7 @@ import net.minecraft.resources.Identifier;
  * CPU data is staged immediately in the upload hook (even before Bloodstream is first enabled) and
  * uploaded lazily on the next active render frame, rebuilding cleanly on {@code F3+T} reload.
  */
-final class BloodstreamMaterialAtlas implements AutoCloseable {
+public final class BloodstreamMaterialAtlas implements AutoCloseable {
     static final int MAT_DEFAULT = 0;
     static final int MAT_STONE = 1;
     static final int MAT_POLISHED = 2;
@@ -45,20 +45,27 @@ final class BloodstreamMaterialAtlas implements AutoCloseable {
     static final int MAT_LILY_PAD = 17;
     static final int MAT_ORE_EMISSIVE = 18;
     static final int MAT_EMISSIVE_FULL = 19;
-    static final int MAT_WATER = 20;
-    static final int MAT_ICE = 21;
-    static final int MAT_GLASS_CLEAR = 22;
-    static final int MAT_GLASS_STAINED = 23;
-    static final int MAT_PORTAL = 24;
-    static final int MAT_SLIME_HONEY = 25;
+    public static final int MAT_WATER = 20;
+    public static final int MAT_ICE = 21;
+    public static final int MAT_GLASS_CLEAR = 22;
+    public static final int MAT_GLASS_STAINED = 23;
+    public static final int MAT_PORTAL = 24;
+    public static final int MAT_SLIME_HONEY = 25;
     static final int MAT_ENTITY = 26;
     static final int MAT_EMISSIVE_ENTITY = 27;
     static final int MAT_PARTICLE = 28;
     static final int MAT_LANTERN_HANG = 29;
     static final int MAT_BIOLUM = 30;
+    /** Flowing or falling water ({@code block/water_flow}). */
+    public static final int MAT_WATER_FLOW = 31;
+    /** Still water side face against {@code HalfTransparentBlock} or {@code LeavesBlock} ({@code block/water_overlay}). */
+    public static final int MAT_WATER_OVERLAY = 32;
 
+    // Resolved lazily so classifySprite() does not trigger TextureAtlas.<clinit> (LogUtils/SLF4J) in unit tests.
     @SuppressWarnings("deprecation")
-    private static final Identifier BLOCKS_ATLAS = TextureAtlas.LOCATION_BLOCKS;
+    private static Identifier blocksAtlas() {
+        return TextureAtlas.LOCATION_BLOCKS;
+    }
     private static final int MAX_LUT_DIM = 1024;
     private static final int DEFAULT_PACKED = pack(MAT_DEFAULT, 0.82f, 0.0f, 0.0f);
 
@@ -80,7 +87,7 @@ final class BloodstreamMaterialAtlas implements AutoCloseable {
         if (atlas == null || prep == null) {
             return;
         }
-        if (!BLOCKS_ATLAS.equals(atlas.location())) {
+        if (!blocksAtlas().equals(atlas.location())) {
             return;
         }
         int aw = Math.max(1, prep.width());
@@ -194,7 +201,7 @@ final class BloodstreamMaterialAtlas implements AutoCloseable {
         if (mc == null || mc.getTextureManager() == null) {
             return null;
         }
-        return mc.getTextureManager().getTexture(BLOCKS_ATLAS);
+        return mc.getTextureManager().getTexture(blocksAtlas());
     }
 
     static GpuSampler resolveAtlasSampler(TextureHandle handle, GpuSampler fallback) {
@@ -208,16 +215,22 @@ final class BloodstreamMaterialAtlas implements AutoCloseable {
      * Classifies a block-atlas sprite path (for example {@code "block/oak_leaves"} or
      * {@code "block/grass_block_top"}) into packed {@code RGBA8} {@code (matId, rough, metal, emOrSss)}.
      */
-    static int classifySprite(String rawPath) {
+    public static int classifySprite(String rawPath) {
         if (rawPath == null || rawPath.isEmpty()) {
             return DEFAULT_PACKED;
         }
         int slash = rawPath.lastIndexOf('/');
         String n = slash >= 0 ? rawPath.substring(slash + 1) : rawPath;
 
-        // 1. Fluids & portals.
-        if (n.equals("water_still") || n.equals("water_flow") || n.equals("water_overlay")
-            || n.startsWith("water_still") || n.startsWith("water_flow")) {
+        // 1. Fluids & portals. Keep water_still, water_flow, and water_overlay distinct so
+        // water.frag only applies scrolling waterfall normals and foam streaks to water_flow.
+        if (n.startsWith("water_flow")) {
+            return pack(MAT_WATER_FLOW, 0.04f, 0.0f, 0.0f);
+        }
+        if (n.startsWith("water_overlay")) {
+            return pack(MAT_WATER_OVERLAY, 0.04f, 0.0f, 0.0f);
+        }
+        if (n.startsWith("water_still")) {
             return pack(MAT_WATER, 0.04f, 0.0f, 0.0f);
         }
         if (n.equals("nether_portal") || n.startsWith("nether_portal")) {
