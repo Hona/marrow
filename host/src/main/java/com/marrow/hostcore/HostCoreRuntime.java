@@ -303,6 +303,12 @@ public final class HostCoreRuntime {
     public static final long BULK_NET_RING_CAPACITY = 8L * 1024L * 1024L;
 
     /**
+     * Native config key publishing the lazy off-heap compiled-section seam-mask ({@code MRS2})
+     * retained region descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_RENDERED_SECTIONS_REGION = "marrow.rendered_sections_region";
+
+    /**
      * Native config key carrying the unsigned decimal {@code abi_vtable.SVC_BIT_*} mask
      * advertised by {@code Core.host_caps_mask}.
      */
@@ -903,6 +909,7 @@ public final class HostCoreRuntime {
     private final ThreadLocal<int[]> clientCommandGuard = ThreadLocal.withInitial(() -> new int[1]);
     private final RetainedRegion registryIdsStaticRegion = new RetainedRegion(CFG_REGISTRY_IDS_STATIC_REGION, "REGISTRY_IDS_STATIC");
     private final RetainedRegion registryIdsDynamicRegion = new RetainedRegion(CFG_REGISTRY_IDS_DYNAMIC_REGION, "REGISTRY_IDS_DYNAMIC");
+    private final RetainedRegion renderedSectionsRegion = new RetainedRegion(CFG_RENDERED_SECTIONS_REGION, "RENDERED_SECTIONS");
     private final ComponentInternBridge.DeltaSink componentDeltaSink =
         new ComponentInternBridge.DeltaSink() {
             @Override
@@ -4573,6 +4580,7 @@ public final class HostCoreRuntime {
         lodCmd.clear();
         gpuMetaMirror.clear();
         clearBulkNetRings();
+        clearRenderedSectionsRegion();
         emittedRedstone.clear();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
@@ -4659,6 +4667,7 @@ public final class HostCoreRuntime {
         gpuMetaMirror.clearOnShutdown();
         bulkNetTx.clearOnShutdown();
         bulkNetRx.clearOnShutdown();
+        renderedSectionsRegion.clearOnShutdown();
         emittedRedstone.clear();
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
@@ -10143,6 +10152,31 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Publishes or updates in-place the fixed {@code 131,136}-byte {@code MRS2} compiled-section
+     * seam-mask region under {@value #CFG_RENDERED_SECTIONS_REGION} using a 64-bit seqlock at
+     * offset {@link LodBridgeCodec#MRS2_OFF_SEQ} (allocates once; zero {@code Arena.global()} leak).
+     */
+    public boolean publishRenderedSectionsRegion(byte[] mrs2Bytes) {
+        if (shutdownDone || dedicatedServer || mrs2Bytes == null
+            || mrs2Bytes.length != LodBridgeCodec.MRS2_TOTAL_BYTES) {
+            return false;
+        }
+        return renderedSectionsRegion.publishInPlaceSeqlock(
+            mrs2Bytes, LodBridgeCodec.MRS2_TOTAL_BYTES, LodBridgeCodec.MRS2_OFF_SEQ);
+    }
+
+    /** Resets the {@code MRS2} header epoch/radius in-place without leaking the retained buffer. */
+    public void clearRenderedSectionsRegion() {
+        renderedSectionsRegion.zeroBodyInPlaceSeqlock(
+            LodBridgeCodec.MRS2_OFF_SEQ, 16L, LodBridgeCodec.MRS2_HEADER_BYTES - 16L);
+    }
+
+    /** Returns the retained {@code MRS2} region for tests, or {@code null} when unallocated. */
+    OffHeapRegion renderedSectionsRegionForTest() {
+        return renderedSectionsRegion.current();
+    }
+
+    /**
      * Returns the off-heap client HUD mirror ({@code MHD1}) {@link DualSpscRing} backing region,
      * lazily allocating it, or {@code null} after shutdown.
      */
@@ -11214,6 +11248,46 @@ public final class HostCoreRuntime {
                 retireOffHeapRegion(prev, tag + "_RETIRE_FAIL");
             }
             return true;
+        }
+
+        synchronized boolean publishInPlaceSeqlock(byte[] bytes, int exactLen, long seqOff) {
+            if (shutdownDone || bytes == null || bytes.length != exactLen
+                    || backend == null || !backend.isBound()) {
+                return false;
+            }
+            OffHeapRegion cur = this.region;
+            if (cur != null && this.published && cur.address() != 0L && cur.byteSize() >= (long) exactLen) {
+                long prevSeq = cur.loadLongAcquire(seqOff);
+                long odd = (prevSeq & ~1L) + 1L;
+                cur.storeLongRelease(seqOff, odd);
+                int afterSeq = (int) seqOff + 8;
+                if (seqOff > 0L) {
+                    cur.putBytes(0L, bytes, 0, (int) seqOff);
+                }
+                cur.putBytes((long) afterSeq, bytes, afterSeq, exactLen - afterSeq);
+                long nextEven = odd + 1L;
+                cur.storeLongRelease(seqOff, nextEven == 0L ? 2L : nextEven);
+                return true;
+            }
+            // Ensure initial snapshot carries a non-zero even seqlock.
+            long initSeq = LodBridgeCodec.getLongLE(bytes, (int) seqOff);
+            if (initSeq == 0L || (initSeq & 1L) != 0L) {
+                LodBridgeCodec.putLongLE(bytes, (int) seqOff, 2L);
+            }
+            return publish(bytes, exactLen, exactLen);
+        }
+
+        synchronized void zeroBodyInPlaceSeqlock(long seqOff, long zeroOff, long zeroLen) {
+            OffHeapRegion cur = this.region;
+            if (cur == null || cur.byteSize() < zeroOff + zeroLen) {
+                return;
+            }
+            long prevSeq = cur.loadLongAcquire(seqOff);
+            long odd = (prevSeq & ~1L) + 1L;
+            cur.storeLongRelease(seqOff, odd);
+            cur.fillZero(zeroOff, zeroLen);
+            long nextEven = odd + 1L;
+            cur.storeLongRelease(seqOff, nextEven == 0L ? 2L : nextEven);
         }
 
         synchronized void clearOnShutdown() {

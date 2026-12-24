@@ -120,6 +120,10 @@ pub const CFG_LOD_CMD_RING: str = "marrow.lod_cmd_ring"
 /// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_GPU_META_RING: str = "marrow.gpu_meta_ring"
 
+/// Config key carrying the host-published off-heap compiled-section seam-mask (`MRS2`)
+/// `RetainedRegion` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_RENDERED_SECTIONS_REGION: str = "marrow.rendered_sections_region"
+
 /// Config key carrying the unsigned decimal `abi_vtable.SVC_BIT_*` mask advertised by the
 /// active host adapter for `Core.host_caps_mask` (empty resets to the `host_flags` default).
 pub const CFG_HOST_SVC_CAPS_MASK: str = "marrow.host_svc_caps_mask"

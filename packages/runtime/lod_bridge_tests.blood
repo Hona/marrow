@@ -53,10 +53,10 @@ test "issue_359_mld1_mgm1_fifo_busy_budget_and_cleanup" {
         rt_lod_refresh_cfg_key(mut b, CFG_LOD_CMD_RING, cmd_cfg)
         rt_lod_refresh_cfg_key(mut b, CFG_GPU_META_RING, meta_cfg)
 
-        // Publish MGM1 MEM_INFO (epoch 1, budget 256 B) + an unknown future op 2 (ignored cleanly).
+        // Publish MGM1 MEM_INFO (epoch 1, budget 256 B) + an unknown future op 99 (ignored cleanly).
         let unk: [u8; 16] = [0u8; 16]
         wire.put_u32_le(mut unk, 0u64, MGM1_MAGIC)
-        wire.put_u32_le(mut unk, 4u64, 2u32)
+        wire.put_u32_le(mut unk, 4u64, 99u32)
         assert dual_ring_push(meta_addr, unk)
 
         let mi_in: marrow.GpuMemoryInfo = marrow.gpu_memory_info_empty()
@@ -289,5 +289,339 @@ test "issue_359_vtable_dispatch_streaming_wrap_and_server_denial" {
         // Yet clear still succeeds immediately inside the reserve!
         assert rt_lod_clear(mut br, 5u32)
         assert br.lod.total_regions == 0u32
+    }
+}
+
+test "issue_360_far_plane_fog_cloud_multimod_cleanup_and_mrhi_res" {
+    provide { sys.SysC, RtC } {
+        let cc_cap: u64 = 4096u64
+        let cc_len: u64 = dual_ring_total_bytes(cc_cap)
+        let cc: u64 = RtC.mrt_alloc_zero(cc_len)
+        let meta_cap: u64 = 4096u64
+        let meta_len: u64 = dual_ring_total_bytes(meta_cap)
+        let meta_addr: u64 = RtC.mrt_alloc_zero(meta_len)
+        assert cc != 0u64 && meta_addr != 0u64
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(meta_addr)
+        assert dual_ring_init(cc, cc_cap)
+        assert dual_ring_init(meta_addr, meta_cap)
+
+        let b: HostBridge = HostBridge.new()
+        b.ring_routes.is_dual = true
+        b.ring_routes.client_cmd = cc
+        let meta_cfg: str = "${meta_addr}:${meta_len}"
+        b.config.insert(CFG_GPU_META_RING.clone(), meta_cfg.clone())
+        rt_lod_refresh_cfg_key(mut b, CFG_GPU_META_RING, meta_cfg)
+
+        let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+        let pinf: f32 = std.f32.from_bits(0x7F80_0000u32)
+        let ninf: f32 = std.f32.from_bits(0xFF80_0000u32)
+        let out: [u8; 128] = [0u8; 128]
+
+        // Bounds & NaN rejection leaves state untouched and emits nothing.
+        assert !rt_lod_set_far_plane(mut b, 1u32, nan)
+        assert !rt_lod_set_far_plane(mut b, 1u32, pinf)
+        assert !rt_lod_set_far_plane(mut b, 1u32, ninf)
+        assert !rt_lod_set_far_plane(mut b, 1u32, -10.0f32)
+        assert !rt_lod_set_far_plane(mut b, 1u32, 32769.0f32)
+        assert !rt_lod_set_far_plane(mut b, MAX_MOD_SLOTS, 1000.0f32)
+        assert dual_ring_cmd_pop(cc, mut out).is_none()
+
+        // Multi-mod max far plane: slot 1 -> 4096, slot 2 -> 2048 (no emit), slot 2 -> 32768.
+        assert rt_lod_set_far_plane(mut b, 1u32, 4096.0f32)
+        let .Some((op0, fl0, l0)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op0 == wire.CMD_MRHI_RESOURCE && fl0 == 0u16 && l0 == 16u32
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_FAR_PLANE
+        assert wire.get_f32_le(out, 8u64) == 4096.0f32
+
+        assert rt_lod_set_far_plane(mut b, 2u32, 2048.0f32)
+        assert b.lod.active_far_plane == 4096.0f32
+        assert dual_ring_cmd_pop(cc, mut out).is_none()
+
+        assert rt_lod_set_far_plane(mut b, 2u32, 32768.0f32)
+        let .Some((op1, _fl1, l1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_MRHI_RESOURCE && l1 == 16u32
+        assert wire.get_f32_le(out, 8u64) == 32768.0f32
+
+        // Multi-mod fog override composition with per-field INCLUDE_FLUID tracking.
+        let bad_fog: marrow.FogOverride = marrow.fog_override_empty()
+        bad_fog.mask = marrow.FOG_FLAG_RD_RANGE
+        bad_fog.rd_start = 500.0f32
+        bad_fog.rd_end = 100.0f32
+        assert !rt_lod_set_fog_override(mut b, 1u32, bad_fog)
+
+        let f1: marrow.FogOverride = marrow.fog_override_empty()
+        f1.mask = marrow.FOG_FLAG_RD_RANGE
+        f1.rd_start = 1000.0f32
+        f1.rd_end = 3000.0f32
+        assert rt_lod_set_fog_override(mut b, 1u32, f1)
+        let .Some((opf1, _, lf1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert opf1 == wire.CMD_MRHI_RESOURCE && lf1 == 56u32
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_FOG_OVERRIDE
+        assert wire.get_u32_le(out, 4u64) == 0u32
+
+        let f2: marrow.FogOverride = marrow.fog_override_empty()
+        f2.mask = marrow.FOG_FLAG_COLOR | marrow.FOG_FLAG_INCLUDE_FLUID
+        f2.color = [0.2f32, 0.4f32, 0.6f32, 1.0f32]
+        f2.color_blend = 0.75f32
+        assert rt_lod_set_fog_override(mut b, 2u32, f2)
+        let .Some((opf2, _, lf2)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert opf2 == wire.CMD_MRHI_RESOURCE && lf2 == 56u32
+        assert wire.get_u32_le(out, 4u64) == marrow.FOG_FLAG_COLOR // only COLOR has INCLUDE_FLUID
+        let .Some(df2) = marrow.decode_fog_override(out[8u64..56u64]) else { assert false; return }
+        assert df2.mask == (marrow.FOG_FLAG_RD_RANGE | marrow.FOG_FLAG_COLOR | marrow.FOG_FLAG_INCLUDE_FLUID)
+        assert df2.rd_end == 3000.0f32 && df2.color_blend == 0.75f32
+
+        // Cloud range clamp + multi-mod max.
+        assert rt_lod_set_cloud_range(mut b, 1u32, 64u32)
+        let .Some((_, _, lc1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert lc1 == 16u32 && wire.get_u32_le(out, 0u64) == MRHI_RES_CLOUD_RANGE && wire.get_u32_le(out, 8u64) == 64u32
+        assert rt_lod_set_cloud_range(mut b, 2u32, 500u32)
+        let .Some((_, _, lc2)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert lc2 == 16u32 && wire.get_u32_le(out, 8u64) == 128u32
+
+        // Disable/quarantine/reload slot 2 via reset_bridge_slot_in -> restores slot 1 values on flush!
+        reset_bridge_slot_in(mut b, 2u32)
+        assert b.lod.active_far_plane == 4096.0f32
+        assert b.lod.active_cloud_range == 64u32
+        assert b.lod.active_fog.mask == marrow.FOG_FLAG_RD_RANGE
+        assert b.lod.active_fog_fluid_mask == 0u32
+        assert rt_flush_pending_lod(mut b) == 3u64
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_FAR_PLANE && wire.get_f32_le(out, 8u64) == 4096.0f32
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_FOG_OVERRIDE && wire.get_u32_le(out, 4u64) == 0u32
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_CLOUD_RANGE && wire.get_u32_le(out, 8u64) == 64u32
+
+        // Reload range clears slot 1 -> emits resets (0.0, mask=0, 0).
+        let _rr: u32 = rt_lod_clear_range(mut b, 1u32, 1u32)
+        assert rt_flush_pending_lod(mut b) == 3u64
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert wire.get_f32_le(out, 8u64) == 0.0f32
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert wire.get_u32_le(out, 8u64) == 0u32
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert wire.get_u32_le(out, 8u64) == 0u32
+
+        // World leave (rt_lod_clear_all(true)) clears overrides and emits resets.
+        assert rt_lod_set_far_plane(mut b, 3u32, 8192.0f32)
+        let _ = dual_ring_cmd_pop(cc, mut out)
+        rt_lod_clear_all(mut b, true)
+        assert b.lod.active_far_plane == 0.0f32
+        assert rt_flush_pending_lod(mut b) == 1u64
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_FAR_PLANE && wire.get_f32_le(out, 8u64) == 0.0f32
+
+        // World-epoch bump via MGM1_OP_MEM_INFO also drops stale overrides and atmosphere.
+        let mi: marrow.GpuMemoryInfo = marrow.gpu_memory_info_empty()
+        let mrec: [u8; 100] = [0u8; 100]
+        assert rt_mgm1_encode_mem_info(mut mrec, 1u32, mi)
+        assert dual_ring_push(meta_addr, mrec)
+        assert rt_lod_set_far_plane(mut b, 4u32, 12000.0f32)
+        let _ = dual_ring_cmd_pop(cc, mut out)
+        assert rt_mgm1_encode_mem_info(mut mrec, 2u32, mi)
+        assert dual_ring_push(meta_addr, mrec)
+        let _ = rt_lod_atmosphere_info(mut b)
+        assert b.lod.active_far_plane == 0.0f32 && b.lod.far_planes.len() == 0u64
+        assert b.lod.pending_atmo_mask == 0u8
+    }
+}
+
+test "issue_360_mgm1_ops_2_3_mrs2_seqlock_subrect_and_server_denial" {
+    provide { sys.SysC, RtC } {
+        let cmd_cap: u64 = 1024u64
+        let cmd_len: u64 = dual_ring_total_bytes(cmd_cap)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(cmd_len)
+        let meta_cap: u64 = 4096u64
+        let meta_len: u64 = dual_ring_total_bytes(meta_cap)
+        let meta_addr: u64 = RtC.mrt_alloc_zero(meta_len)
+        let mrs_addr: u64 = RtC.mrt_alloc_zero(MRS2_TOTAL_BYTES)
+        let p_in: u64 = RtC.mrt_alloc_zero(128u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(1024u64)
+        assert cmd_addr != 0u64 && meta_addr != 0u64 && mrs_addr != 0u64 && p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(cmd_addr)
+        defer RtC.mrt_free(meta_addr)
+        defer RtC.mrt_free(mrs_addr)
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        assert dual_ring_init(cmd_addr, cmd_cap)
+        assert dual_ring_init(meta_addr, meta_cap)
+
+        // Populate MRS2 region: center = (100, -200), min_section_y = -4, section_count = 24, radius = 2, epoch = 42.
+        let hdr: [u8; 64] = [0u8; 64]
+        wire.put_u32_le(mut hdr, 0u64, MRS2_MAGIC)
+        wire.put_u16_le(mut hdr, 4u64, MRS2_VERSION)
+        wire.put_u16_le(mut hdr, 6u64, MRS2_GRID_SIZE)
+        wire.put_u64_le(mut hdr, 8u64, 2u64) // even seqlock
+        wire.put_u64_le(mut hdr, 16u64, 42u64)
+        wire.put_i32_le(mut hdr, 24u64, 0i32)
+        wire.put_i32_le(mut hdr, 28u64, 100i32)
+        wire.put_i32_le(mut hdr, 32u64, -200i32)
+        wire.put_u16_le(mut hdr, 36u64, marrow.pcm_i16_to_u16(-4i16))
+        wire.put_u16_le(mut hdr, 38u64, 24u16)
+        wire.put_u16_le(mut hdr, 40u64, 2u16)
+        sys.SysC.msys_mem_write(mrs_addr, hdr)
+
+        // Write column (100, -200) -> (gx=64, gz=64) and (102, -199) -> (gx=66, gz=65),
+        // plus stale data at (103, -200) -> (gx=67, gz=64) outside radius 2 (must read 0).
+        let w8: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut w8, 0u64, 0x8000_0000_00FF_FFFFu64)
+        sys.SysC.msys_mem_write(mrs_addr + MRS2_HEADER_BYTES + (64u64 * 128u64 + 64u64) * 8u64, w8)
+        wire.put_u64_le(mut w8, 0u64, 0x0000_0000_0000_1234u64)
+        sys.SysC.msys_mem_write(mrs_addr + MRS2_HEADER_BYTES + (65u64 * 128u64 + 66u64) * 8u64, w8)
+        wire.put_u64_le(mut w8, 0u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+        sys.SysC.msys_mem_write(mrs_addr + MRS2_HEADER_BYTES + (64u64 * 128u64 + 67u64) * 8u64, w8)
+
+        // Also check bad MRS2 magic (MRS1 = 0x3153524D) is rejected.
+        let bad_hdr: [u8; 64] = hdr
+        wire.put_u32_le(mut bad_hdr, 0u64, 0x3153_524Du32)
+        assert rt_mrs2_decode_header(bad_hdr).is_none()
+
+        let b0: HostBridge = HostBridge.new()
+        let cmd_cfg: str = "${cmd_addr}:${cmd_len}"
+        let meta_cfg: str = "${meta_addr}:${meta_len}"
+        let mrs_cfg: str = "${mrs_addr}:${MRS2_TOTAL_BYTES}"
+        b0.config.insert(CFG_LOD_CMD_RING.clone(), cmd_cfg.clone())
+        b0.config.insert(CFG_GPU_META_RING.clone(), meta_cfg.clone())
+        b0.config.insert(CFG_RENDERED_SECTIONS_REGION.clone(), mrs_cfg.clone())
+        rt_lod_refresh_cfg_key(mut b0, CFG_LOD_CMD_RING, cmd_cfg)
+        rt_lod_refresh_cfg_key(mut b0, CFG_GPU_META_RING, meta_cfg)
+        rt_lod_refresh_cfg_key(mut b0, CFG_RENDERED_SECTIONS_REGION, mrs_cfg)
+
+        // Push MGM1 op 2 (108 B), truncated op 2 (16 B, ignored), and op 3 (36 B).
+        let ai: marrow.AtmosphereInfo = marrow.atmosphere_info_empty()
+        ai.fog_color = [0.6f32, 0.7f32, 0.9f32, 1.0f32]
+        ai.sun_angle = 0.5f32
+        ai.vanilla_depth_far = 768.0f32
+        ai.active_depth_far = 16384.0f32
+        ai.cloud_color_argb = 0xFFFF_FFFFu32
+        ai.render_distance = 12u16
+        ai.cloud_range = 128u16
+        ai.fog_type = marrow.FOG_TYPE_POWDER_SNOW
+        ai.flags = marrow.ATMO_FLAG_BLOODSTREAM_V2
+        let arec: [u8; 108] = [0u8; 108]
+        assert rt_mgm1_encode_atmosphere_info(mut arec, ai)
+        assert dual_ring_push(meta_addr, arec)
+        let trunc2: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut trunc2, 0u64, MGM1_MAGIC)
+        wire.put_u32_le(mut trunc2, 4u64, MGM1_OP_ATMOSPHERE_INFO)
+        assert dual_ring_push(meta_addr, trunc2)
+
+        let sm: marrow.RenderedSectionsMeta = marrow.RenderedSectionsMeta {
+            epoch: 41u64, dim: 0i32, center_cx: 100i32, center_cz: -200i32,
+            min_section_y: -4i16, section_count: 24u16, radius: 2u16, written: 99u16,
+        }
+        let srec: [u8; 36] = [0u8; 36]
+        assert rt_mgm1_encode_rendered_sections_epoch(mut srec, sm)
+        assert dual_ring_push(meta_addr, srec)
+
+        // Check .Server hook and HOST_FLAG_SERVER deny all 5 new opcodes (31..35).
+        b0.is_server_hook = true
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let ops: [u32; 5] = [
+            marrow.OP_GPU_SET_FAR_PLANE,
+            marrow.OP_GPU_ATMOSPHERE_INFO,
+            marrow.OP_GPU_SET_FOG_OVERRIDE,
+            marrow.OP_GPU_SET_CLOUD_RANGE,
+            marrow.OP_GPU_RENDERED_SECTIONS,
+        ]
+        let oi: u64 = 0u64
+        while oi < 5u64 {
+            assert svc_dispatch_with_handles(
+                abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+                0u32, ops[oi], p_in, 4u32, p_out, 256u32, 0u64, bh
+            ) == abi_vtable.SVC_ERR_DENIED
+            oi += 1u64
+        }
+        {
+            let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs.is_server_hook = false
+            bs.host_flags = wire.HOST_FLAG_SERVER
+            rt_slot_put<HostBridge>(bh, move bs)
+        }
+        oi = 0u64
+        while oi < 5u64 {
+            assert svc_dispatch_with_handles(
+                abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+                0u32, ops[oi], p_in, 4u32, p_out, 256u32, 0u64, bh
+            ) == abi_vtable.SVC_ERR_DENIED
+            oi += 1u64
+        }
+
+        // Switch to client hook and exercise atmosphere_info + rendered_sections via vtable dispatch.
+        {
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc.host_flags = 0u32
+            rt_slot_put<HostBridge>(bh, move bc)
+        }
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            5u32, marrow.OP_GPU_ATMOSPHERE_INFO, 0u64, 0u32, p_out, 100u32, 0u64, bh
+        ) == 100i32
+        let aout: [u8; 100] = [0u8; 100]
+        sys.SysC.msys_mem_copy(p_out, mut aout)
+        assert marrow.decode_atmosphere_info(aout) == .Some(ai)
+
+        // Truncated out_cap -> SVC_ERR_TOO_SMALL.
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            5u32, marrow.OP_GPU_ATMOSPHERE_INFO, 0u64, 0u32, p_out, 99u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Query 4x2 sub-rect at (100, -200) -> 28 + 8*8 = 92 B, and sends MLD1_OP_SEAM_SUBSCRIBE(1).
+        let rq: [u8; 20] = [0u8; 20]
+        assert marrow.encode_rendered_sections_req(mut rq, 100i32, -200i32, 4u32, 2u32, 8u32)
+        sys.SysC.msys_mem_write(p_in, rq)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            5u32, marrow.OP_GPU_RENDERED_SECTIONS, p_in, 20u32, p_out, 256u32, 0u64, bh
+        ) == 92i32
+        let rout: [u8; 92] = [0u8; 92]
+        sys.SysC.msys_mem_copy(p_out, mut rout)
+        let masks: [u64; 8] = [0u64; 8]
+        let rm: marrow.RenderedSectionsMeta = marrow.decode_rendered_sections_resp(rout, mut masks)
+        assert rm.epoch == 42u64 && rm.min_section_y == -4i16 && rm.section_count == 24u16 && rm.radius == 2u16 && rm.written == 8u16
+        assert masks[0u64] == 0x8000_0000_00FF_FFFFu64
+        assert masks[1u64] == 0u64
+        assert masks[3u64] == 0u64 // (103, -200) outside radius 2
+        assert masks[6u64] == 0x0000_0000_0000_1234u64 // (102, -199)
+
+        let sub_rec: [u8; 16] = [0u8; 16]
+        assert dual_ring_pop(cmd_addr, mut sub_rec) == 16i64
+        assert wire.get_u32_le(sub_rec, 4u64) == MLD1_OP_SEAM_SUBSCRIBE
+        assert wire.get_u32_le(sub_rec, 12u64) == 1u32
+
+        // Extreme i32.MAX origin does not overflow and returns zeros.
+        assert marrow.encode_rendered_sections_req(mut rq, std.i32.MAX, std.i32.MAX, 2u32, 2u32, 4u32)
+        sys.SysC.msys_mem_write(p_in, rq)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            5u32, marrow.OP_GPU_RENDERED_SECTIONS, p_in, 20u32, p_out, 256u32, 0u64, bh
+        ) == 60i32
+
+        // Odd seqlock (writer in progress) fails cleanly with written == 0 and cached meta.
+        sys.SysC.msys_atomic_store_u64_rel(mrs_addr + MRS2_OFF_SEQ, 3u64)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            5u32, marrow.OP_GPU_RENDERED_SECTIONS, p_in, 20u32, p_out, 256u32, 0u64, bh
+        ) == 28i32
+        let m28: [u8; 28] = [0u8; 28]
+        sys.SysC.msys_mem_copy(p_out, mut m28)
+        let .Some(dm) = marrow.decode_rendered_sections_meta(m28) else { assert false; return }
+        assert dm.epoch == 42u64 && dm.written == 0u16
+
+        // Disabling the sole subscriber slot 5 emits MLD1_OP_SEAM_SUBSCRIBE(0).
+        {
+            let bc2: HostBridge = rt_slot_take<HostBridge>(bh)
+            let _ = rt_lod_clear_slot(mut bc2, 5u32)
+            assert rt_flush_pending_lod(mut bc2) == 1u64
+            rt_slot_put<HostBridge>(bh, move bc2)
+        }
+        assert dual_ring_pop(cmd_addr, mut sub_rec) == 16i64
+        assert wire.get_u32_le(sub_rec, 4u64) == MLD1_OP_SEAM_SUBSCRIBE
+        assert wire.get_u32_le(sub_rec, 12u64) == 0u32
     }
 }

@@ -45,6 +45,8 @@ const uint BS_HOST_FLAG_COMPACT_QUAD   = 1u << 30u; // TerrainShaderAccel.compac
 // R16_FLOAT half-res linear depth sky sentinel (fits cleanly below FP16 max 65504.0).
 const float BS_HALF_DEPTH_SKY        = 60000.0;
 const float BS_HALF_DEPTH_SKY_THRESH = 50000.0;
+// Upper clamp for non-sky R16_FLOAT giDepth (covers 32,768 m far clip while staying strictly below BS_HALF_DEPTH_SKY_THRESH).
+const float BS_HALF_DEPTH_MAX        = 45000.0;
 const float BS_LOG2E                 = 1.4426950408889634;
 
 // Material IDs (matches CONTRACT.md Section 6).
@@ -482,7 +484,7 @@ float bsTime()     { return bs.camOffset.w; }
 // Reversed-Z [1..0] linear view-space depth in positive meters (matches vanilla oit_common.glsl).
 float linearizeDepth(float rawDepth) {
     float denom = rawDepth + bs.projMat[2][2];
-    if (rawDepth <= 1e-6 || denom <= 1e-7) {
+    if (rawDepth <= 0.0 || denom <= 1e-9) {
         return max(bs.jitterNearFar.w, 1024.0);
     }
     return clamp(bs.projMat[3][2] / denom, 0.01, 1e5);
@@ -492,14 +494,14 @@ float linearizeDepth(float rawDepth) {
 vec3 reconstructWorldRel(vec2 uv, float rawDepth) {
     vec4 ndc = vec4(uv * 2.0 - 1.0, rawDepth, 1.0);
     vec4 wp = bs.invViewProj * ndc;
-    return wp.xyz / max(abs(wp.w), 1e-7) * (wp.w >= 0.0 ? 1.0 : -1.0);
+    return wp.xyz / max(abs(wp.w), 1e-9) * (wp.w >= 0.0 ? 1.0 : -1.0);
 }
 
 // Reconstruct view-space position (right-handed, -Z forward).
 vec3 reconstructViewPos(vec2 uv, float rawDepth) {
     vec4 ndc = vec4(uv * 2.0 - 1.0, rawDepth, 1.0);
     vec4 vp = bs.invProjMat * ndc;
-    return vp.xyz / max(abs(vp.w), 1e-7) * (vp.w >= 0.0 ? 1.0 : -1.0);
+    return vp.xyz / max(abs(vp.w), 1e-9) * (vp.w >= 0.0 ? 1.0 : -1.0);
 }
 
 // Unit world-space view ray for a sky pixel (uses mid-depth 0.5 to avoid w=0 at infinity).

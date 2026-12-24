@@ -1458,6 +1458,31 @@ pub shareable service Gpu {
     fn lod_clear() -> bool
     /// Returns a snapshot of device, LOD heap, and calling-mod GPU memory usage.
     fn memory_info() -> GpuMemoryInfo
+    /// Requests a minimum camera far clip in blocks on Minecraft's reversed-Z `D32_FLOAT` projection.
+    ///
+    /// Pass `0.0` to clear the calling mod's override. Rejects `NaN`, infinities, negative values,
+    /// and values above `FAR_PLANE_MAX_BLOCKS` (`32,768.0`), returning `false`. The host applies
+    /// `max(vanilla_depth_far, max_across_active_mods)` and clears overrides on mod disable, reload,
+    /// quarantine, world leave, or shutdown. Skipped while an external `BSZP` `.zip` pack is active.
+    fn set_far_plane(far_blocks: f32) -> bool
+    /// Returns the latest unmodified vanilla fog, sky, cloud, and far-clip snapshot.
+    fn atmosphere_info() -> AtmosphereInfo
+    /// Sets or clears (`ov.mask == 0`) the calling mod's fog override.
+    ///
+    /// Rejects unknown mask bits, non-finite floats, `color_blend` outside `0.0..=1.0`, and
+    /// `start > end` on masked ranges. Applies only in clear air (`FOG_TYPE_NONE`, no blindness or
+    /// darkness) unless `FOG_FLAG_INCLUDE_FLUID` (`32`) is set.
+    fn set_fog_override(ov: FogOverride) -> bool
+    /// Overrides the rendered vanilla cloud range in chunks (`0` resets; clamped to `CLOUD_RANGE_MAX_CHUNKS` = `128`).
+    ///
+    /// Takes the maximum across active mods and rebuilds `CloudRenderer` only when the effective range changes.
+    fn set_cloud_range(chunks: u32) -> bool
+    /// Reads compiled, fully visible vanilla chunk-section bitmasks for a row-major `sx x sz` rectangle.
+    ///
+    /// Writes `out[dz * sx + dx]` for chunk `(origin_cx + dx, origin_cz + dz)`, where bit `b` is set
+    /// when section `min_section_y + b` is compiled and fully faded in (columns outside the active
+    /// `128 x 128` window yield `0`). Pass an empty `out` slice to query metadata and `epoch` only.
+    fn rendered_sections(origin_cx: i32, origin_cz: i32, sx: u32, sz: u32, mut out: [u64]) -> RenderedSectionsMeta
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

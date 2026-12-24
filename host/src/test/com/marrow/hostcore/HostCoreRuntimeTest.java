@@ -80,6 +80,7 @@ public final class HostCoreRuntimeTest {
             testIssue369BulkNetSchedulerAndPolicy(tmp);
             testIssue362BlockAppearanceCodecAndGating(tmp);
             testIssue361ChunkSnapshotCodecAndIngestFlags();
+            testIssue360AtmosphereMrs2AndSeamMask(tmp);
             testIssue336ClientCommandHookAndIsolation(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
@@ -6735,6 +6736,155 @@ public final class HostCoreRuntimeTest {
         return s;
     }
 
+    private static void testIssue360AtmosphereMrs2AndSeamMask(Path tmp) throws Exception {
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i360: ABI_SCHEMA_HASH preserved");
+        checkEq(0x3253_524D, LodBridgeCodec.MRS2_MAGIC, "i360: MRS2 magic");
+        check(LodBridgeCodec.MRS2_MAGIC != 0x3153_524D, "i360: MRS2 != MRS1 redstone");
+        checkEq(64, LodBridgeCodec.MRS2_HEADER_BYTES, "i360: MRS2 hdr 64 B");
+        checkEq(131_072, LodBridgeCodec.MRS2_DATA_BYTES, "i360: MRS2 data 128 KiB");
+        checkEq(131_136, LodBridgeCodec.MRS2_TOTAL_BYTES, "i360: MRS2 total 131136 B");
+        checkEq(131_072, LodBridgeCodec.SEAM_TEX_BYTES, "i360: seam tex 128 KiB");
+        checkEq(108, LodBridgeCodec.MGM1_ATMOSPHERE_INFO_BYTES, "i360: MGM1 op 2 108 B");
+        checkEq(36, LodBridgeCodec.MGM1_RENDERED_SECTIONS_EPOCH_BYTES, "i360: MGM1 op 3 36 B");
+        checkEq(22, LodBridgeCodec.MRHI_RES_FAR_PLANE, "i360: subop 22");
+        checkEq(23, LodBridgeCodec.MRHI_RES_FOG_OVERRIDE, "i360: subop 23");
+        checkEq(24, LodBridgeCodec.MRHI_RES_CLOUD_RANGE, "i360: subop 24");
+
+        // 1. Validation & clamping.
+        check(LodBridgeCodec.isValidFarPlane(0.0f) && LodBridgeCodec.isValidFarPlane(32768.0f), "i360: far bounds ok");
+        check(!LodBridgeCodec.isValidFarPlane(-0.1f) && !LodBridgeCodec.isValidFarPlane(32768.1f), "i360: far oob");
+        check(!LodBridgeCodec.isValidFarPlane(Float.NaN) && !LodBridgeCodec.isValidFarPlane(Float.POSITIVE_INFINITY), "i360: far non-finite");
+        checkEq(0, LodBridgeCodec.clampCloudRange(0), "i360: cloud 0");
+        checkEq(64, LodBridgeCodec.clampCloudRange(64), "i360: cloud 64");
+        checkEq(128, LodBridgeCodec.clampCloudRange(129), "i360: cloud 129 -> 128");
+        checkEq(128, LodBridgeCodec.clampCloudRange(-1), "i360: unsigned 0xFFFFFFFF -> 128");
+
+        // 2. MGM1 op 2 (108 B) and op 3 (36 B) encoding + MRHI_RES_FOG_OVERRIDE decode.
+        byte[] ab = new byte[LodBridgeCodec.MGM1_ATMOSPHERE_INFO_BYTES];
+        checkEq(108, LodBridgeCodec.encodeAtmosphereInfo(
+            ab, 0,
+            0.75f, 0.84f, 1.0f, 1.0f,
+            0.47f, 0.65f, 1.0f, 1.25f,
+            0.95f, 0.45f, 0.2f, 0.5f,
+            16f, 160f, 172f, 192f,
+            192f, 2048f, 192.33f, 0.75f,
+            768f, 8192f,
+            0xCCFF_EEAA, 12, 48,
+            LodBridgeCodec.FOG_TYPE_WATER,
+            LodBridgeCodec.ATMO_FLAG_IMPROVED_FOG | LodBridgeCodec.ATMO_FLAG_OIT
+        ), "i360: encodeAtmosphereInfo");
+        checkEq(LodBridgeCodec.MGM1_MAGIC, LodBridgeCodec.getIntLE(ab, 0), "i360: atmo magic");
+        checkEq(LodBridgeCodec.MGM1_OP_ATMOSPHERE_INFO, LodBridgeCodec.getIntLE(ab, 4), "i360: atmo op");
+        check(Float.intBitsToFloat(LodBridgeCodec.getIntLE(ab, 8 + 80)) == 768f, "i360: vanilla far off 80");
+        check(Float.intBitsToFloat(LodBridgeCodec.getIntLE(ab, 8 + 84)) == 8192f, "i360: active far off 84");
+        checkEq(0xCCFF_EEAA, LodBridgeCodec.getIntLE(ab, 8 + 88), "i360: cloud argb off 88");
+        checkEq(12, LodBridgeCodec.getShortLE(ab, 8 + 92), "i360: rd off 92");
+        checkEq(48, LodBridgeCodec.getShortLE(ab, 8 + 94), "i360: cloud range off 94");
+        checkEq(LodBridgeCodec.FOG_TYPE_WATER, ab[8 + 96] & 0xFF, "i360: fogType off 96");
+        checkEq(3, ab[8 + 97] & 0xFF, "i360: flags off 97");
+        checkEq(0, LodBridgeCodec.getShortLE(ab, 8 + 98), "i360: reserved off 98");
+
+        byte[] eb = new byte[LodBridgeCodec.MGM1_RENDERED_SECTIONS_EPOCH_BYTES];
+        checkEq(36, LodBridgeCodec.encodeRenderedSectionsEpoch(eb, 0, 77L, -1, 100, -200, -4, 24, 63), "i360: encode epoch");
+        LodBridgeCodec.RenderedSectionsMeta em = LodBridgeCodec.decodeRenderedSectionsEpoch(eb, 0, 36);
+        check(em != null && em.epoch() == 77L && em.dim() == -1 && em.centerCx() == 100 && em.centerCz() == -200
+            && em.minSectionY() == -4 && em.sectionCount() == 24 && em.radius() == 63 && em.written() == 0,
+            "i360: decode epoch");
+        check(LodBridgeCodec.decodeRenderedSectionsEpoch(eb, 0, 35) == null, "i360: truncated epoch rejected");
+
+        java.nio.ByteBuffer fb = java.nio.ByteBuffer.allocate(56).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        fb.putInt(0, LodBridgeCodec.MRHI_RES_FOG_OVERRIDE);
+        fb.putInt(4, 0);
+        fb.putInt(8, LodBridgeCodec.FOG_FLAG_RD_RANGE | LodBridgeCodec.FOG_FLAG_INCLUDE_FLUID);
+        fb.putFloat(12, 100f);
+        fb.putFloat(16, 2000f);
+        fb.putFloat(52, 0.5f);
+        LodBridgeCodec.FogOverrideSpec fov = LodBridgeCodec.decodeMrhiFogOverride(fb);
+        check(fov != null && fov.fluidMask() == LodBridgeCodec.FOG_FLAG_RD_RANGE && fov.rdEnd() == 2000f,
+            "i360: decodeMrhiFogOverride expands INCLUDE_FLUID when flags=0");
+        fb.putFloat(12, 3000f); // start > end
+        check(LodBridgeCodec.decodeMrhiFogOverride(fb) == null, "i360: inverted RD rejected");
+        fb.putFloat(12, 100f);
+        fb.putFloat(52, 1.5f); // color_blend > 1
+        check(LodBridgeCodec.decodeMrhiFogOverride(fb) == null, "i360: color_blend > 1 rejected");
+
+        // 3. 128x256 RGBA8_UNORM 64-bit texel encoding (every single bit 0..63 across all 8 bytes/2 rows + all 256 byte values).
+        long[] masks = new long[LodBridgeCodec.MRS2_GRID_SIZE * LodBridgeCodec.MRS2_GRID_SIZE];
+        long patA = 0x8040_2010_0804_0201L;
+        long patB = 0xFEDC_BA98_7654_3210L;
+        long patC = 0xFFFF_FFFF_FFFF_FFFFL;
+        masks[0] = patA;
+        masks[64 * 128 + 64] = patB;
+        masks[127 * 128 + 127] = patC;
+        for (int v = 0; v < 256; v++) {
+            masks[10 * 128 + (v & 127)] |= ((long) v) << ((v >= 128) ? 32 : 0);
+        }
+        java.nio.ByteBuffer tex = java.nio.ByteBuffer.allocate(LodBridgeCodec.SEAM_TEX_BYTES);
+        LodBridgeCodec.packSeamMaskRgba8(masks, tex);
+        checkEq(LodBridgeCodec.SEAM_TEX_BYTES, tex.remaining(), "i360: packed tex 128 KiB");
+        for (int bit = 0; bit < 64; bit++) {
+            check(LodBridgeCodec.sampleSeamMaskRgba8(tex, 0, 0, bit) == (((patA >>> bit) & 1L) != 0L), "i360: patA bit " + bit);
+            check(LodBridgeCodec.sampleSeamMaskRgba8(tex, 64, 64, bit) == (((patB >>> bit) & 1L) != 0L), "i360: patB bit " + bit);
+            check(LodBridgeCodec.sampleSeamMaskRgba8(tex, 127, 127, bit), "i360: patC bit " + bit);
+            check(!LodBridgeCodec.sampleSeamMaskRgba8(tex, 1, 0, bit), "i360: zero col bit " + bit);
+        }
+        for (int v = 0; v < 256; v++) {
+            int gx = v & 127;
+            int baseBit = v >= 128 ? 32 : 0;
+            for (int b = 0; b < 8; b++) {
+                check(LodBridgeCodec.sampleSeamMaskRgba8(tex, gx, 10, baseBit + b) == (((v >>> b) & 1) != 0),
+                    "i360: UNORM exact byte " + v + " bit " + b);
+            }
+        }
+
+        // 4. MRS2 RetainedRegion in-place seqlock reuse (zero extra allocs) + dedicated-server denial.
+        byte[] snap = new byte[LodBridgeCodec.MRS2_TOTAL_BYTES];
+        check(LodBridgeCodec.encodeMrs2Snapshot(snap, 0L, 1L, 0, 10, -20, -4, 24, 12, masks), "i360: encode MRS2");
+        for (boolean dedicated : new boolean[] { false, true }) {
+            MockBackend b = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(
+                b, tmp.resolve(dedicated ? "i360-srv" : "i360-cli"), HostAbi.MC_26_4_1, true, false, dedicated
+            );
+            try {
+                rt.init(1L);
+                check(rt.renderedSectionsRegionForTest() == null, "i360: MRS2 lazy at init");
+                if (dedicated) {
+                    check(!rt.publishRenderedSectionsRegion(snap), "i360: dedicated server rejects MRS2");
+                    check(rt.renderedSectionsRegionForTest() == null, "i360: dedicated server stays null");
+                } else {
+                    check(rt.publishRenderedSectionsRegion(snap), "i360: first MRS2 publish");
+                    OffHeapRegion r1 = rt.renderedSectionsRegionForTest();
+                    check(r1 != null && r1.address() != 0L, "i360: MRS2 allocated");
+                    checkEq(2L, r1.loadLongAcquire(LodBridgeCodec.MRS2_OFF_SEQ), "i360: initial even seq=2");
+                    checkEq(1L, r1.getLong(16L), "i360: epoch 1");
+                    checkEq(patB, r1.getLong(64L + (64L * 128L + 64L) * 8L), "i360: center mask");
+                    check(b.configs.get(HostCoreRuntime.CFG_RENDERED_SECTIONS_REGION) != null, "i360: cfg published");
+
+                    // Second publish reuses the exact same OffHeapRegion and advances seqlock 2 -> 4!
+                    masks[64 * 128 + 64] = 0x1122_3344_5566_7788L;
+                    check(LodBridgeCodec.encodeMrs2Snapshot(snap, 2L, 2L, 0, 11, -20, -4, 24, 12, masks), "i360: encode MRS2 #2");
+                    check(rt.publishRenderedSectionsRegion(snap), "i360: second MRS2 publish in-place");
+                    OffHeapRegion r2 = rt.renderedSectionsRegionForTest();
+                    check(r1 == r2 && r1.address() == r2.address(), "i360: MRS2 reused same region (no leak)");
+                    checkEq(4L, r2.loadLongAcquire(LodBridgeCodec.MRS2_OFF_SEQ), "i360: seq=4");
+                    checkEq(2L, r2.getLong(16L), "i360: epoch 2");
+                    checkEq(11, r2.getInt(28L), "i360: centerCx 11");
+                    checkEq(0x1122_3344_5566_7788L, r2.getLong(64L + (64L * 128L + 64L) * 8L), "i360: updated mask");
+
+                    // Clear zeroes epoch/radius in-place and advances seqlock 4 -> 6.
+                    rt.clearRenderedSectionsRegion();
+                    checkEq(6L, r2.loadLongAcquire(LodBridgeCodec.MRS2_OFF_SEQ), "i360: seq=6 after clear");
+                    checkEq(0L, r2.getLong(16L), "i360: epoch 0 after clear");
+                    checkEq(LodBridgeCodec.MRS2_MAGIC, r2.getInt(0L), "i360: magic preserved after clear");
+                }
+            } finally {
+                rt.shutdown();
+            }
+            if (!dedicated) {
+                checkEq("", b.configs.get(HostCoreRuntime.CFG_RENDERED_SECTIONS_REGION), "i360: cfg cleared on shutdown");
+            }
+        }
+    }
     private static void testIssue359LodBridgeCodecRingsAndProps(Path tmp) throws Exception {
         checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i359: ABI_SCHEMA_HASH preserved");
         checkEq(0x3144_4C4D, LodBridgeCodec.MLD1_MAGIC, "i359: MLD1 magic");

@@ -3287,6 +3287,55 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         }
         decode_gpu_memory_info(out[0u64..n]) ?? gpu_memory_info_empty()
     }
+    fn set_far_plane(far_blocks: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        if !far_plane_valid(far_blocks) { return false }
+        let req: [u8; 4] = [0u8; 4]
+        let val: f32 = if far_blocks == 0.0f32 { 0.0f32 } else { far_blocks }
+        wire.put_f32_le(mut req, 0u64, val)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_FAR_PLANE, req)
+    }
+    fn atmosphere_info() -> AtmosphereInfo {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return atmosphere_info_empty() }
+        let empty: [u8; 0] = []
+        let out: [u8; 100] = [0u8; 100]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_GPU, OP_GPU_ATMOSPHERE_INFO, empty, mut out) else {
+            return atmosphere_info_empty()
+        }
+        decode_atmosphere_info(out[0u64..n]) ?? atmosphere_info_empty()
+    }
+    fn set_fog_override(ov: FogOverride) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        if !fog_override_valid(ov) { return false }
+        let req: [u8; 48] = [0u8; 48]
+        let _ok: bool = encode_fog_override(mut req, ov)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_FOG_OVERRIDE, req)
+    }
+    fn set_cloud_range(chunks: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, cloud_range_clamp(chunks))
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_CLOUD_RANGE, req)
+    }
+    fn rendered_sections(origin_cx: i32, origin_cz: i32, sx: u32, sz: u32, mut out: [u64]) -> RenderedSectionsMeta {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return rendered_sections_meta_empty() }
+        let max_out: u64 = rendered_sections_query_count(sx, sz, out.len())
+        let req: [u8; 20] = [0u8; 20]
+        let _ok: bool = encode_rendered_sections_req(mut req, origin_cx, origin_cz, sx, sz, max_out.to_u32())
+        let need: u64 = RENDERED_SECTIONS_META_WIRE_BYTES + max_out * 8u64
+        if max_out <= 64u64 {
+            let resp: [u8; 540] = [0u8; 540]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_GPU, OP_GPU_RENDERED_SECTIONS, req, mut resp[0u64..need]) else {
+                return rendered_sections_meta_empty()
+            }
+            return decode_rendered_sections_resp(resp[0u64..n], mut out)
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_GPU, OP_GPU_RENDERED_SECTIONS, req, mut resp.view_of_mut()) else {
+            return rendered_sections_meta_empty()
+        }
+        decode_rendered_sections_resp(resp.view_of()[0u64..n], mut out)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -88,7 +88,7 @@ vec3 evalLensFlare(vec2 uv, float strength) {
         vec2(0.0, 0.0), vec2(0.008, 0.0), vec2(-0.008, 0.0), vec2(0.0, 0.012), vec2(0.0, -0.012)
     );
     for (int i = 0; i < 5; i++) {
-        if (textureLod(u4, clamp(sunUv + offs[i], vec2(0.001), vec2(0.999)), 0.0).r <= 1e-6) vis += 0.2;
+        if (textureLod(u4, clamp(sunUv + offs[i], vec2(0.001), vec2(0.999)), 0.0).r <= 0.0) vis += 0.2;
     }
     if (vis <= 0.01) return vec3(0.0);
 
@@ -132,7 +132,7 @@ vec3 reconstructVanillaSrgb(vec2 uv) {
     }
 
     vec3 rd = reconstructRayDir(uv);
-    if (mainD <= 1e-6) {
+    if (mainD <= 0.0) {
         vec3 sc = mix(fogSrgb, skySrgb, smoothstep(0.0, 0.36, max(rd.y, 0.0)));
         if (dim == 0 && sunset > 0.01) {
             float sunSide = pow(max(dot(rd, sunDir) * 0.5 + 0.5, 0.0), 3.0);
@@ -149,7 +149,7 @@ vec3 reconstructVanillaSrgb(vec2 uv) {
 
     float dayLit = day * (1.0 - rain * 0.32);
     vec3 col = fogSrgb;
-    if (g1.a >= 0.05 && opD > 1e-6) {
+    if (g1.a >= 0.05 && opD > 0.0) {
         vec3 n = decodeFlatFace(g3.a, octDecode(g1.rg));
         float card = 1.0;
         if (g1.a < 0.85) {
@@ -172,7 +172,7 @@ vec3 reconstructVanillaSrgb(vec2 uv) {
     // Composite faithful vanilla translucent blue water when mainDepth is closer than opaqueDepth!
     float mainZ = linearizeDepth(mainD);
     if (mainD > opD + 1e-5) {
-        float opZ = (opD <= 1e-6) ? 1000.0 : linearizeDepth(opD);
+        float opZ = (opD <= 0.0) ? 1000.0 : linearizeDepth(opD);
         float waterThick = max(opZ - mainZ, 0.0);
         vec3 wBase = (bsLuma(bs.biomeWaterCol.rgb) > 0.002)
             ? linearToSrgb(bs.biomeWaterCol.rgb)
@@ -211,13 +211,13 @@ float evalInkOutline(vec2 uv, vec2 texel, int styleMode) {
     float d2 = textureLod(u4, clamp(sUv + vec2( t.x, -t.y), vec2(0.0), vec2(1.0)), 0.0).r;
     float d3 = textureLod(u4, clamp(sUv + vec2(-t.x,  t.y), vec2(0.0), vec2(1.0)), 0.0).r;
 
-    if (dC <= 1e-6 && d0 <= 1e-6 && d1 <= 1e-6 && d2 <= 1e-6 && d3 <= 1e-6) return 0.0;
+    if (dC <= 0.0 && d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0 && d3 <= 0.0) return 0.0;
 
-    float zC = (dC <= 1e-6) ? 1000.0 : linearizeDepth(dC);
-    float z0 = (d0 <= 1e-6) ? 1000.0 : linearizeDepth(d0);
-    float z1 = (d1 <= 1e-6) ? 1000.0 : linearizeDepth(d1);
-    float z2 = (d2 <= 1e-6) ? 1000.0 : linearizeDepth(d2);
-    float z3 = (d3 <= 1e-6) ? 1000.0 : linearizeDepth(d3);
+    float zC = (dC <= 0.0) ? 1000.0 : linearizeDepth(dC);
+    float z0 = (d0 <= 0.0) ? 1000.0 : linearizeDepth(d0);
+    float z1 = (d1 <= 0.0) ? 1000.0 : linearizeDepth(d1);
+    float z2 = (d2 <= 0.0) ? 1000.0 : linearizeDepth(d2);
+    float z3 = (d3 <= 0.0) ? 1000.0 : linearizeDepth(d3);
 
     float zMin = min(zC, min(min(z0, z1), min(z2, z3)));
     float dz = sqrt((z0 - z1) * (z0 - z1) + (z2 - z3) * (z2 - z3));
@@ -226,11 +226,11 @@ float evalInkOutline(vec2 uv, vec2 texel, int styleMode) {
     // Check translucent/water status against opaqueDepth (u12).
     float opC = textureLod(u12, sUv, 0.0).r;
     bool isTransC = (dC > opC + 1e-5);
-    float waterThick = isTransC ? max(((opC <= 1e-6) ? 1000.0 : linearizeDepth(opC)) - zC, 0.0) : 0.0;
+    float waterThick = isTransC ? max(((opC <= 0.0) ? 1000.0 : linearizeDepth(opC)) - zC, 0.0) : 0.0;
     float transFade = isTransC ? (1.0 - smoothstep(0.0, 0.25, waterThick)) : 1.0;
 
     float normEdge = 0.0;
-    if (dC > 1e-6 && zC < 72.0) {
+    if (dC > 0.0 && zC < 72.0) {
         vec2 uvR = clamp(sUv + vec2(t.x, 0.0), vec2(0.0), vec2(1.0));
         vec2 uvU = clamp(sUv + vec2(0.0, t.y), vec2(0.0), vec2(1.0));
         bool isTransR = textureLod(u4, uvR, 0.0).r > textureLod(u12, uvR, 0.0).r + 1e-5;
@@ -425,7 +425,7 @@ void main() {
     float htStr = spHalftoneStrength();
     if (htStr > 0.01) {
         float lum = bsLuma(srgb);
-        bool isSkyPx = textureLod(u4, sUv, 0.0).r <= 1e-6;
+        bool isSkyPx = textureLod(u4, sUv, 0.0).r <= 0.0;
         const mat2 rot = mat2(0.866, -0.5, 0.5, 0.866); // 30 deg
         vec2 hp = rot * (gl_FragCoord.xy / 6.5);
         float d = length(fract(hp) - 0.5);

@@ -36,6 +36,7 @@ public final class Mc264Hooks {
     public static final String CLS_INPUT_CONSTANTS = "com/mojang/blaze3d/platform/InputConstants";
     public static final String CLS_TEXT_INPUT_MANAGER = "com/mojang/blaze3d/platform/TextInputManager";
     public static final String CLS_CAMERA = "net/minecraft/client/Camera";
+    public static final String CLS_FOG_RENDERER = "net/minecraft/client/renderer/fog/FogRenderer";
     public static final String CLS_GAME_RENDERER = "net/minecraft/client/renderer/GameRenderer";
     public static final String CLS_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
     public static final String CLS_LEVEL_EXTRACTOR = "net/minecraft/client/renderer/extract/LevelExtractor";
@@ -150,6 +151,13 @@ public final class Mc264Hooks {
     public static final String DESC_LOD_RENDER_PASS =
         "(Lcom/mojang/renderpearl/api/commands/RenderPass;"
         + "Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V";
+
+    public static final String DESC_LOD_RENDER_OIT =
+        "(Lcom/mojang/blaze3d/pipeline/RenderTarget;"
+        + "Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V";
+
+    public static final String DESC_FOG_UPDATE_BUFFER =
+        "(Lnet/minecraft/client/renderer/fog/FogData;)V";
 
     private static final String DESC_LR_MAIN_LAMBDA =
         "(Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"
@@ -585,11 +593,21 @@ public final class Mc264Hooks {
                 Arg.THIS)
         )),
         Map.entry(CLS_CAMERA, List.of(
+            Hook.redirectInvoke(
+                "update", "(Lnet/minecraft/client/DeltaTracker;)V",
+                InvokeMatch.first("java/lang/Math", "max", "(FF)F"),
+                ADAPTER, "onCameraDepthFar", "(FF)F"),
             Hook.tail(
                 "extractRenderState",
                 "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/DeltaTracker;)V",
                 ADAPTER, "onCameraExtract",
                 "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_FOG_RENDERER, List.of(
+            Hook.head(
+                "updateBuffer", DESC_FOG_UPDATE_BUFFER,
+                ADAPTER, "onFogUpdateBuffer", DESC_FOG_UPDATE_BUFFER,
                 Arg.aload(1))
         )),
         Map.entry(CLS_GAME_RENDERER, List.of(
@@ -1146,7 +1164,8 @@ public final class Mc264Hooks {
         java.lang.constant.MethodTypeDesc mtdMain = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_BS_MAIN_PASS);
         java.lang.constant.MethodTypeDesc mtdLodPrep = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_LOD_PREPARE);
         java.lang.constant.MethodTypeDesc mtdLodPass = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_LOD_RENDER_PASS);
-        boolean[] seen = new boolean[4];
+        java.lang.constant.MethodTypeDesc mtdLodOit = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_LOD_RENDER_OIT);
+        boolean[] seen = new boolean[5];
 
         java.lang.classfile.CodeTransform tx = new java.lang.classfile.CodeTransform() {
             private java.lang.classfile.Label toOutline;
@@ -1202,6 +1221,16 @@ public final class Mc264Hooks {
                         cb.with(el);
                         return;
                     }
+                    if (seen[3] && !seen[4] && "executeOit".equals(name)) {
+                        // Draw distant translucent LOD in a short LOAD pass (depthWrite=false) right before OIT.
+                        seen[4] = true;
+                        cb.aload(10); // main RenderTarget
+                        cb.aload(0);
+                        cb.getfield(cdLr, "levelRenderState", cdLrs);
+                        cb.invokestatic(cdAdapter, "onLodRenderTranslucentOit", mtdLodOit);
+                        cb.with(el);
+                        return;
+                    }
                     if (seen[0] && !seen[1] && "executeOutline".equals(name)) {
                         // Operand stack currently holds [this, preparedFrame].
                         seen[1] = true;
@@ -1217,10 +1246,11 @@ public final class Mc264Hooks {
             mm -> "lambda$addMainPass$0".equals(mm.methodName().stringValue())
                 && DESC_LR_MAIN_LAMBDA.equals(mm.methodType().stringValue()),
             tx));
-        if (!seen[0] || !seen[1] || !seen[2] || !seen[3]) {
+        if (!seen[0] || !seen[1] || !seen[2] || !seen[3] || !seen[4]) {
             throw new IllegalArgumentException(
                 "LevelRenderer.lambda$addMainPass$0 anchor mismatch (fog=" + seen[0]
-                    + ", outline=" + seen[1] + ", solid=" + seen[2] + ", classicTrans=" + seen[3] + ")");
+                    + ", outline=" + seen[1] + ", solid=" + seen[2] + ", classicTrans=" + seen[3]
+                    + ", oit=" + seen[4] + ")");
         }
         return out;
     }

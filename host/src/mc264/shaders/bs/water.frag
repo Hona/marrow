@@ -65,7 +65,7 @@ vec4 traceWaterSsr(vec3 worldRel, vec3 R, float jitter, int maxSteps, int binSte
             sz = textureLod(u14, suv, 0.0).r;
         } else {
             float rd = textureLod(u6, suv, 0.0).r;
-            sz = (rd > 1e-6) ? (p32 / max(rd + p22, 1e-7)) : BS_HALF_DEPTH_SKY;
+            sz = (rd > 0.0) ? (p32 / max(rd + p22, 1e-9)) : BS_HALF_DEPTH_SKY;
         }
         if (sz < BS_HALF_DEPTH_SKY_THRESH) {
             float dz = clip.w - sz;
@@ -90,7 +90,7 @@ vec4 traceWaterSsr(vec3 worldRel, vec3 R, float jitter, int maxSteps, int binSte
         if (clip.w <= 0.08) break;
         vec2 suv = (clip.xy / clip.w) * 0.5 + 0.5;
         float rd = textureLod(u6, clamp(suv, vec2(0.0), vec2(1.0)), 0.0).r;
-        float sz = (rd > 1e-6) ? (p32 / max(rd + p22, 1e-7)) : 1e6;
+        float sz = (rd > 0.0) ? (p32 / max(rd + p22, 1e-9)) : 1e6;
         if (clip.w > sz) {
             hi = mid;
             hitUv = suv;
@@ -136,7 +136,7 @@ void main() {
     }
 
     float surfLinZ = linearizeDepth(gl_FragCoord.z);
-    float opLinZ = (opRawZ > 1e-6) ? linearizeDepth(opRawZ) : 1e5;
+    float opLinZ = (opRawZ > 0.0) ? linearizeDepth(opRawZ) : 1e5;
 
     float dist = length(vWorldRel);
     vec3 V = safeNormalize(-vWorldRel, vec3(0.0, 0.0, 1.0));
@@ -228,7 +228,7 @@ void main() {
 
         // Seabed geometric normal (eliminates vertical-cliff caustic streaks & steep-bank foam!).
         vec3 seabedN = vec3(0.0, 1.0, 0.0);
-        if (profile > 0u && opRawZ > 1e-6) {
+        if (profile > 0u && opRawZ > 0.0) {
             float maxDerivSq = max(dot(dxBed, dxBed), dot(dyBed, dyBed));
             if (maxDerivSq < 6.0) {
                 vec3 sn = safeNormalize(cross(dxBed, dyBed), vec3(0.0, 1.0, 0.0));
@@ -247,7 +247,7 @@ void main() {
         vec2 refrOff = (N.xz - geoN.xz) * refrScale;
         vec2 refrUv = clamp(screenUv + refrOff, vec2(0.001), vec2(0.999));
         float refrRawZ = textureLod(u6, refrUv, 0.0).r;
-        float refrLinZ = (refrRawZ > 1e-6) ? linearizeDepth(refrRawZ) : 1e5;
+        float refrLinZ = (refrRawZ > 0.0) ? linearizeDepth(refrRawZ) : 1e5;
         if (refrLinZ < surfLinZ + 0.01) {
             refrUv = screenUv;
             refrRawZ = opRawZ;
@@ -280,7 +280,7 @@ void main() {
             // 2-tap dual-layer Worley caustics projected along refracted light ray,
             // weighted by seabedN (ZERO vertical cliff stretching!) and skipped on Flash.
             float causStr = spWaterCaustics();
-            if (profile > 0u && causStr > 0.01 && refrRawZ > 1e-6 && optDepth < 18.0 && dist < 52.0 && dim == 0) {
+            if (profile > 0u && causStr > 0.01 && refrRawZ > 0.0 && optDepth < 18.0 && dist < 52.0 && dim == 0) {
                 float slopeW = clamp(seabedN.y * 0.85 + 0.15, 0.0, 1.0)
                              * smoothstep(0.0, 0.35, max(dot(seabedN, lightDir), 0.0));
                 if (slopeW > 0.01 && (surfSh > 0.01 || (optDepth > 3.0 && profile >= 2u))) {
@@ -476,7 +476,7 @@ void main() {
                         vec2 ruv = (rc.xy / rc.w) * 0.5 + 0.5;
                         if (ruv.x > 0.002 && ruv.x < 0.998 && ruv.y > 0.002 && ruv.y < 0.998
                             && (hasHalfDepth ? (textureLod(u14, ruv, 0.0).r >= BS_HALF_DEPTH_SKY_THRESH)
-                                             : (textureLod(u6, ruv, 0.0).r <= 1e-6))) {
+                                             : (textureLod(u6, ruv, 0.0).r <= 0.0))) {
                             vec4 cl = textureLod(u9, ruv, 0.0);
                             reflCol = reflCol * clamp(cl.a, 0.0, 1.0) + sanitizeHdr(cl.rgb, 24.0);
                         }

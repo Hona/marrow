@@ -21,6 +21,8 @@ pub const MLD1_OP_SET_VISIBLE: u32 = 3u32
 pub const MLD1_OP_CLEAR_MOD: u32 = 4u32
 /// `MLD1` opcode: remove all LOD regions across all mods (`16` bytes; `mod_slot = 0xFFFF_FFFF`).
 pub const MLD1_OP_CLEAR_ALL: u32 = 5u32
+/// `MLD1` opcode: toggle CPU-side `MRS2` compiled-section publishing (`16` bytes; `arg0 = 1` active, `0` idle).
+pub const MLD1_OP_SEAM_SUBSCRIBE: u32 = 6u32
 
 /// Byte size of an `MLD1_OP_UPSERT` header (`16 B` common header + `80 B` `LodRegionDesc`).
 pub const MLD1_UPSERT_HEADER_BYTES: u64 = 96u64
@@ -43,6 +45,45 @@ pub const MGM1_HEADER_BYTES: u64 = 8u64
 pub const MGM1_OP_MEM_INFO: u32 = 1u32
 /// Exact byte size of an `MGM1_OP_MEM_INFO` record (`8 B` hdr + `world_epoch: u32` + `pad: u32` + `84 B` `GpuMemoryInfo`).
 pub const MGM1_MEM_INFO_BYTES: u64 = 100u64
+/// `MGM1` opcode: unmodified vanilla atmosphere, fog, sky, cloud, and far-clip snapshot (`108` bytes).
+pub const MGM1_OP_ATMOSPHERE_INFO: u32 = 2u32
+/// Exact byte size of an `MGM1_OP_ATMOSPHERE_INFO` record (`8 B` hdr + `100 B` `AtmosphereInfo`).
+pub const MGM1_ATMOSPHERE_INFO_BYTES: u64 = 108u64
+/// `MGM1` opcode: compiled-section seam-mask snapshot epoch and metadata (`36` bytes).
+pub const MGM1_OP_RENDERED_SECTIONS_EPOCH: u32 = 3u32
+/// Exact byte size of an `MGM1_OP_RENDERED_SECTIONS_EPOCH` record (`8 B` hdr + `28 B` `RenderedSectionsMeta`).
+pub const MGM1_RENDERED_SECTIONS_EPOCH_BYTES: u64 = 36u64
+
+/// Four-byte little-endian magic `"MRS2"` (`0x3253524D`) for `marrow.rendered_sections_region` (distinct from `MRS1` redstone).
+pub const MRS2_MAGIC: u32 = 0x3253_524Du32
+/// `MRS2` snapshot format version.
+pub const MRS2_VERSION: u16 = 1u16
+/// `MRS2` chunk-column grid side length (`128 x 128`, covers `radius <= 63`).
+pub const MRS2_GRID_SIZE: u16 = 128u16
+/// `MRS2` cache-line-aligned header size in bytes (`64` bytes; seqlock `u64` at offset `8`).
+pub const MRS2_HEADER_BYTES: u64 = 64u64
+/// `MRS2` byte offset of the 8-byte-aligned seqlock counter (even = stable, odd = write in progress).
+pub const MRS2_OFF_SEQ: u64 = 8u64
+/// `MRS2` bitmask payload size in bytes (`128 * 128 * 8 = 131,072` bytes = `128 KiB`).
+pub const MRS2_DATA_BYTES: u64 = 131072u64
+/// Exact total byte size of an `MRS2` off-heap region (`64 + 131,072 = 131,136` bytes).
+pub const MRS2_TOTAL_BYTES: u64 = MRS2_HEADER_BYTES + MRS2_DATA_BYTES
+
+/// `CMD_MRHI_RESOURCE` sub-op: composed far-plane override (`16` bytes).
+pub const MRHI_RES_FAR_PLANE: u32 = 22u32
+/// `CMD_MRHI_RESOURCE` sub-op: composed fog override (`56` bytes).
+pub const MRHI_RES_FOG_OVERRIDE: u32 = 23u32
+/// `CMD_MRHI_RESOURCE` sub-op: composed cloud-range override (`16` bytes).
+pub const MRHI_RES_CLOUD_RANGE: u32 = 24u32
+/// Exact byte size of an `MRHI_RES_FAR_PLANE` or `MRHI_RES_CLOUD_RANGE` payload.
+pub const MRHI_RES_ATMO_SCALAR_BYTES: u64 = 16u64
+/// Exact byte size of an `MRHI_RES_FOG_OVERRIDE` payload (`8 B` hdr + `48 B` `FogOverride`).
+pub const MRHI_RES_FOG_OVERRIDE_BYTES: u64 = 56u64
+
+priv const ATMO_DIRTY_FAR: u8 = 1u8
+priv const ATMO_DIRTY_FOG: u8 = 2u8
+priv const ATMO_DIRTY_CLOUD: u8 = 4u8
+priv const MRS2_SEQLOCK_RETRIES: u32 = 4u32
 /// Maximum byte size accepted when draining a single `MGM1` record.
 pub const MGM1_MAX_RECORD_BYTES: u64 = 4096u64
 /// Maximum `MGM1` records drained in one sync call.
@@ -86,6 +127,42 @@ pub struct LodBridgeState {
     pub has_host_mem: bool
     /// Latest non-zero host `world_epoch` observed from `MGM1_OP_MEM_INFO` (`0` before first snapshot).
     pub world_epoch: u32
+    /// Per-slot active far-plane overrides `(mod_slot, far_blocks)` (lazy, empty until set).
+    pub far_planes: Vec<(u32, f32)>
+    /// Per-slot active fog overrides `(mod_slot, FogOverride)` ordered oldest-to-newest (lazy).
+    pub fog_overrides: Vec<(u32, marrow.FogOverride)>
+    /// Per-slot active cloud-range overrides `(mod_slot, chunks)` (lazy, empty until set).
+    pub cloud_ranges: Vec<(u32, u32)>
+    /// Composed effective far-plane override (`max` across active mods; `0.0` when unset).
+    pub active_far_plane: f32
+    /// Composed effective fog override across active mods (latest writer wins per masked field).
+    pub active_fog: marrow.FogOverride
+    /// Per-field `FOG_FLAG_INCLUDE_FLUID` mask (`bits 0..4`) matching `active_fog`.
+    pub active_fog_fluid_mask: u32
+    /// Composed effective cloud-range override in chunks (`max` across active mods; `0` when unset).
+    pub active_cloud_range: u32
+    /// Dirty bitmask of pending `CMD_MRHI_RESOURCE` atmosphere updates (`1=FAR, 2=FOG, 4=CLOUD`).
+    pub pending_atmo_mask: u8
+    /// Latest unmodified `AtmosphereInfo` received from `MGM1_OP_ATMOSPHERE_INFO`.
+    pub atmosphere: marrow.AtmosphereInfo
+    /// `true` once at least one `MGM1_OP_ATMOSPHERE_INFO` record has been applied in this world.
+    pub has_atmosphere: bool
+    /// Latest `RenderedSectionsMeta` received from `MGM1_OP_RENDERED_SECTIONS_EPOCH` or `MRS2`.
+    pub sections_meta: marrow.RenderedSectionsMeta
+    /// `true` once at least one `MGM1_OP_RENDERED_SECTIONS_EPOCH` record or `MRS2` snapshot was read.
+    pub has_sections_meta: bool
+    /// Cached off-heap `MRS2` region address parsed from `CFG_RENDERED_SECTIONS_REGION` (`0` when unset).
+    pub sections_region_addr: u64
+    /// Cached off-heap `MRS2` region byte length parsed from `CFG_RENDERED_SECTIONS_REGION`.
+    pub sections_region_len: u64
+    /// Cached raw `CFG_RENDERED_SECTIONS_REGION` descriptor.
+    pub sections_region_cfg: str
+    /// 256-bit mask of mod slots that have queried `Gpu.rendered_sections` in the current world.
+    pub seam_query_slots: [u64; 4]
+    /// Last `MLD1_OP_SEAM_SUBSCRIBE` active state acknowledged onto `marrow.lod_cmd_ring`.
+    pub seam_sent_active: bool
+    /// `true` when `MLD1_OP_SEAM_SUBSCRIBE` must be flushed onto `marrow.lod_cmd_ring`.
+    pub pending_seam_sync: bool
 }
 
 /// Creates an empty `LodBridgeState` with zero heap allocations.
@@ -105,6 +182,24 @@ pub fn rt_lod_state_new() -> LodBridgeState {
         host_mem: mem,
         has_host_mem: false,
         world_epoch: 0u32,
+        far_planes: Vec.new<(u32, f32)>(),
+        fog_overrides: Vec.new<(u32, marrow.FogOverride)>(),
+        cloud_ranges: Vec.new<(u32, u32)>(),
+        active_far_plane: 0.0f32,
+        active_fog: marrow.fog_override_empty(),
+        active_fog_fluid_mask: 0u32,
+        active_cloud_range: 0u32,
+        pending_atmo_mask: 0u8,
+        atmosphere: marrow.atmosphere_info_empty(),
+        has_atmosphere: false,
+        sections_meta: marrow.rendered_sections_meta_empty(),
+        has_sections_meta: false,
+        sections_region_addr: 0u64,
+        sections_region_len: 0u64,
+        sections_region_cfg: "",
+        seam_query_slots: [0u64; 4],
+        seam_sent_active: false,
+        pending_seam_sync: false,
     }
 }
 
@@ -315,12 +410,37 @@ pub fn rt_gpu_meta_apply_record(mut st: LodBridgeState, src: [u8]) -> bool {
             st.pending_clear_all = false
             st.pending_clear_slots = [0u64; 4]
             st.local_touched = false
+            atmo_drop_all_local(mut st, false)
         }
         if epoch != 0u32 {
             st.world_epoch = epoch
         }
         st.host_mem = info
         st.has_host_mem = true
+        return true
+    }
+    if op == MGM1_OP_ATMOSPHERE_INFO {
+        if src.len() != MGM1_ATMOSPHERE_INFO_BYTES {
+            return false
+        }
+        let .Some(atmo) = marrow.decode_atmosphere_info(src[MGM1_HEADER_BYTES..MGM1_ATMOSPHERE_INFO_BYTES]) else {
+            return false
+        }
+        atmo.reserved = 0u16
+        st.atmosphere = atmo
+        st.has_atmosphere = true
+        return true
+    }
+    if op == MGM1_OP_RENDERED_SECTIONS_EPOCH {
+        if src.len() != MGM1_RENDERED_SECTIONS_EPOCH_BYTES {
+            return false
+        }
+        let .Some(meta) = marrow.decode_rendered_sections_meta(src[MGM1_HEADER_BYTES..MGM1_RENDERED_SECTIONS_EPOCH_BYTES]) else {
+            return false
+        }
+        meta.written = 0u16
+        st.sections_meta = meta
+        st.has_sections_meta = true
         return true
     }
     false
@@ -454,6 +574,13 @@ pub fn rt_lod_refresh_cfg_key(mut b: HostBridge, key: str, val: str) {
             mut b.gpu_meta_ring_addr,
             mut b.gpu_meta_ring_len,
         )
+    } else if key == CFG_RENDERED_SECTIONS_REGION {
+        rt_refresh_menu_ring_cfg(
+            .Some(val.clone()),
+            mut b.lod.sections_region_cfg,
+            mut b.lod.sections_region_addr,
+            mut b.lod.sections_region_len,
+        )
     }
 }
 
@@ -569,6 +696,7 @@ pub fn rt_lod_clear_slot(mut b: HostBridge, slot: u32) -> u32 {
         b.lod.local_touched = true
         lod_mark_pending_clear_slot(mut b.lod, slot)
     }
+    atmo_drop_slot_local(mut b.lod, slot)
     removed
 }
 
@@ -600,13 +728,15 @@ pub fn rt_lod_clear_all(mut b: HostBridge, emit_host_clear: bool) {
         b.lod.pending_clear_all = false
         b.lod.local_touched = false
     }
+    atmo_drop_all_local(mut b.lod, emit_host_clear)
 }
 
 /// Flushes any pending `MLD1_OP_CLEAR_ALL` / `MLD1_OP_CLEAR_MOD` records onto `marrow.lod_cmd_ring`.
 /// Returns the number of records pushed.
 pub fn rt_flush_pending_lod(mut b: HostBridge) -> u64 needs { sys.SysC } {
-    if !lod_has_pending_clears(b.lod) {
-        return 0u64
+    let pushed: u64 = rt_flush_pending_atmo(mut b)
+    if !lod_has_pending_clears(b.lod) && !b.lod.pending_seam_sync {
+        return pushed
     }
     if b.lod_cmd_ring_addr == 0u64 {
         lod_refresh_cmd_ring_from_cfg(mut b)
@@ -614,11 +744,10 @@ pub fn rt_flush_pending_lod(mut b: HostBridge) -> u64 needs { sys.SysC } {
     let ring_addr: u64 = b.lod_cmd_ring_addr
     let ring_len: u64 = b.lod_cmd_ring_len
     if lod_ring_valid_cap(ring_addr, ring_len) == 0u64 {
-        return 0u64
+        return pushed
     }
     let rec: [u8; 16] = [0u8; 16]
     let empty: [u8; 0] = []
-    let pushed: u64 = 0u64
     if b.lod.pending_clear_all {
         let _ok: bool = rt_mld1_encode_clear_all(mut rec)
         if !lod_ring_try_push_slice(ring_addr, ring_len, rec, empty, 0u64) {
@@ -626,7 +755,7 @@ pub fn rt_flush_pending_lod(mut b: HostBridge) -> u64 needs { sys.SysC } {
         }
         b.lod.pending_clear_all = false
         b.lod.pending_clear_slots = [0u64; 4]
-        return 1u64
+        pushed += 1u64
     }
     let w: u64 = 0u64
     while w < 4u64 {
@@ -648,6 +777,19 @@ pub fn rt_flush_pending_lod(mut b: HostBridge) -> u64 needs { sys.SysC } {
             }
         }
         w += 1u64
+    }
+    if b.lod.pending_seam_sync {
+        let want: bool = lod_any_seam_query(b.lod)
+        if want == b.lod.seam_sent_active {
+            b.lod.pending_seam_sync = false
+        } else {
+            let _ok: bool = rt_mld1_encode_seam_subscribe(mut rec, want)
+            if lod_ring_try_push_slice(ring_addr, ring_len, rec, empty, 0u64) {
+                b.lod.seam_sent_active = want
+                b.lod.pending_seam_sync = false
+                pushed += 1u64
+            }
+        }
     }
     pushed
 }
@@ -982,6 +1124,636 @@ pub fn rt_svc_dispatch_gpu_lod(
         let out_buf: [u8; 84] = [0u8; 84]
         let _ok: bool = marrow.encode_gpu_memory_info(mut out_buf, info)
         svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Far-plane, atmosphere/fog/cloud controls (MRHI_RES 22..24, MGM1 2..3),
+// and MRS2 compiled-section seam-mask reader (Gpu opcodes 31..35).
+// ---------------------------------------------------------------------------
+
+/// Encodes a 16-byte `MLD1_OP_SEAM_SUBSCRIBE` record into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mld1_encode_seam_subscribe(mut out: [u8], active: bool) -> bool {
+    if out.len() < MLD1_CLEAR_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MLD1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MLD1_OP_SEAM_SUBSCRIBE)
+    wire.put_u32_le(mut out, 8u64, MLD1_ALL_SLOTS)
+    wire.put_u32_le(mut out, 12u64, if active { 1u32 } else { 0u32 })
+    true
+}
+
+/// Encodes a 108-byte `MGM1_OP_ATMOSPHERE_INFO` record into `out[0..108]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mgm1_encode_atmosphere_info(mut out: [u8], info: marrow.AtmosphereInfo) -> bool {
+    if out.len() < MGM1_ATMOSPHERE_INFO_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MGM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MGM1_OP_ATMOSPHERE_INFO)
+    marrow.encode_atmosphere_info(mut out[MGM1_HEADER_BYTES..MGM1_ATMOSPHERE_INFO_BYTES], info)
+}
+
+/// Encodes a 36-byte `MGM1_OP_RENDERED_SECTIONS_EPOCH` record into `out[0..36]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mgm1_encode_rendered_sections_epoch(mut out: [u8], meta: marrow.RenderedSectionsMeta) -> bool {
+    if out.len() < MGM1_RENDERED_SECTIONS_EPOCH_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MGM1_MAGIC)
+    wire.put_u32_le(mut out, 4u64, MGM1_OP_RENDERED_SECTIONS_EPOCH)
+    let m: marrow.RenderedSectionsMeta = meta
+    m.written = 0u16
+    marrow.encode_rendered_sections_meta(mut out[MGM1_HEADER_BYTES..MGM1_RENDERED_SECTIONS_EPOCH_BYTES], m)
+}
+
+/// Encodes a 16-byte `CMD_MRHI_RESOURCE` `MRHI_RES_FAR_PLANE` (`22`) payload into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mrhi_encode_far_plane(mut out: [u8], far_blocks: f32) -> bool {
+    if out.len() < MRHI_RES_ATMO_SCALAR_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MRHI_RES_FAR_PLANE)
+    wire.put_u32_le(mut out, 4u64, 0u32)
+    wire.put_f32_le(mut out, 8u64, if far_blocks == 0.0f32 { 0.0f32 } else { far_blocks })
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    true
+}
+
+/// Encodes a 56-byte `CMD_MRHI_RESOURCE` `MRHI_RES_FOG_OVERRIDE` (`23`) payload into `out[0..56]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mrhi_encode_fog_override(mut out: [u8], ov: marrow.FogOverride, fluid_mask: u32) -> bool {
+    if out.len() < MRHI_RES_FOG_OVERRIDE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MRHI_RES_FOG_OVERRIDE)
+    wire.put_u32_le(mut out, 4u64, fluid_mask & marrow.FOG_FLAG_FIELDS_MASK)
+    marrow.encode_fog_override(mut out[8u64..MRHI_RES_FOG_OVERRIDE_BYTES], ov)
+}
+
+/// Encodes a 16-byte `CMD_MRHI_RESOURCE` `MRHI_RES_CLOUD_RANGE` (`24`) payload into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mrhi_encode_cloud_range(mut out: [u8], chunks: u32) -> bool {
+    if out.len() < MRHI_RES_ATMO_SCALAR_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MRHI_RES_CLOUD_RANGE)
+    wire.put_u32_le(mut out, 4u64, 0u32)
+    wire.put_u32_le(mut out, 8u64, marrow.cloud_range_clamp(chunks))
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    true
+}
+
+/// Validates and decodes the 64-byte `MRS2` header into `RenderedSectionsMeta` (`written = 0`).
+@budget(max_heap_allocs: 0)
+pub fn rt_mrs2_decode_header(hdr: [u8]) -> Option<marrow.RenderedSectionsMeta> {
+    if hdr.len() < MRS2_HEADER_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(hdr, 0u64) != MRS2_MAGIC {
+        return .None
+    }
+    if wire.get_u16_le(hdr, 4u64) != MRS2_VERSION || wire.get_u16_le(hdr, 6u64) != MRS2_GRID_SIZE {
+        return .None
+    }
+    let sec_cnt: u16 = wire.get_u16_le(hdr, 38u64)
+    let rad: u16 = wire.get_u16_le(hdr, 40u64)
+    if sec_cnt > marrow.RENDERED_SECTIONS_MAX_HEIGHT || rad > marrow.RENDERED_SECTIONS_MAX_RADIUS {
+        return .None
+    }
+    .Some(marrow.RenderedSectionsMeta {
+        epoch: wire.get_u64_le(hdr, 16u64),
+        dim: wire.get_i32_le(hdr, 24u64),
+        center_cx: wire.get_i32_le(hdr, 28u64),
+        center_cz: wire.get_i32_le(hdr, 32u64),
+        min_section_y: marrow.pcm_u16_to_i16(wire.get_u16_le(hdr, 36u64)),
+        section_count: sec_cnt,
+        radius: rad,
+        written: 0u16,
+    })
+}
+
+/// Computes the byte offset of chunk column `(cx, cz)` inside an `MRS2` region, or `0` if outside the window.
+@budget(max_heap_allocs: 0)
+pub fn rt_mrs2_column_offset(meta: marrow.RenderedSectionsMeta, cx: i64, cz: i64) -> u64 {
+    if meta.epoch == 0u64 || meta.section_count == 0u16 {
+        return 0u64
+    }
+    let rad: i64 = meta.radius.to_i64()
+    if rad > 63i64 {
+        return 0u64
+    }
+    let dx: i64 = cx - meta.center_cx.to_i64()
+    let dz: i64 = cz - meta.center_cz.to_i64()
+    if dx < -rad || dx > rad || dz < -rad || dz > rad {
+        return 0u64
+    }
+    let gx: u64 = (dx + 64i64).to_u64()
+    let gz: u64 = (dz + 64i64).to_u64()
+    MRS2_HEADER_BYTES + (gz * 128u64 + gx) * 8u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lod_any_seam_query(st: LodBridgeState) -> bool {
+    st.seam_query_slots[0u64] != 0u64
+        || st.seam_query_slots[1u64] != 0u64
+        || st.seam_query_slots[2u64] != 0u64
+        || st.seam_query_slots[3u64] != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atmo_recompute_far(mut st: LodBridgeState) {
+    let best: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < st.far_planes.len() {
+        let v: f32 = st.far_planes[i].1
+        if v > best {
+            best = v
+        }
+        i += 1u64
+    }
+    if best != st.active_far_plane {
+        st.active_far_plane = best
+        st.pending_atmo_mask = st.pending_atmo_mask | ATMO_DIRTY_FAR
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atmo_recompute_cloud(mut st: LodBridgeState) {
+    let best: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.cloud_ranges.len() {
+        let v: u32 = st.cloud_ranges[i].1
+        if v > best {
+            best = v
+        }
+        i += 1u64
+    }
+    if best != st.active_cloud_range {
+        st.active_cloud_range = best
+        st.pending_atmo_mask = st.pending_atmo_mask | ATMO_DIRTY_CLOUD
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atmo_recompute_fog(mut st: LodBridgeState) {
+    let acc: marrow.FogOverride = marrow.fog_override_empty()
+    let fm: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.fog_overrides.len() {
+        fm = marrow.fog_override_merge(mut acc, fm, st.fog_overrides[i].1)
+        i += 1u64
+    }
+    if acc != st.active_fog || fm != st.active_fog_fluid_mask {
+        st.active_fog = acc
+        st.active_fog_fluid_mask = fm
+        st.pending_atmo_mask = st.pending_atmo_mask | ATMO_DIRTY_FOG
+    }
+}
+
+priv fn atmo_remove_fog_slot(mut st: LodBridgeState, slot: u32) -> bool {
+    let i: u64 = 0u64
+    while i < st.fog_overrides.len() {
+        if st.fog_overrides[i].0 == slot {
+            let k: u64 = i
+            let last: u64 = st.fog_overrides.len() - 1u64
+            while k < last {
+                st.fog_overrides[k] = st.fog_overrides[k + 1u64]
+                k += 1u64
+            }
+            let _: Option<(u32, marrow.FogOverride)> = try { .Some(st.fog_overrides.pop()?) } catch { NotFound { .. } => .None }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn atmo_drop_slot_local(mut st: LodBridgeState, slot: u32) {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let i: u64 = 0u64
+    while i < st.far_planes.len() {
+        if st.far_planes[i].0 == slot {
+            let _: Option<(u32, f32)> = try { .Some(st.far_planes.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            atmo_recompute_far(mut st)
+            break
+        }
+        i += 1u64
+    }
+    if atmo_remove_fog_slot(mut st, slot) {
+        atmo_recompute_fog(mut st)
+    }
+    let c: u64 = 0u64
+    while c < st.cloud_ranges.len() {
+        if st.cloud_ranges[c].0 == slot {
+            let _: Option<(u32, u32)> = try { .Some(st.cloud_ranges.swap_remove(c)?) } catch { NotFound { .. } => .None }
+            atmo_recompute_cloud(mut st)
+            break
+        }
+        c += 1u64
+    }
+    let word: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    if (st.seam_query_slots[word] & bit) != 0u64 {
+        st.seam_query_slots[word] = st.seam_query_slots[word] & (std.u64.MAX ^ bit)
+        if !lod_any_seam_query(st) && st.seam_sent_active {
+            st.pending_seam_sync = true
+        }
+    }
+}
+
+priv fn atmo_drop_all_local(mut st: LodBridgeState, emit_host_clear: bool) {
+    let had_far: bool = st.active_far_plane != 0.0f32 || (st.pending_atmo_mask & ATMO_DIRTY_FAR) != 0u8
+    let had_fog: bool = st.active_fog.mask != 0u32 || (st.pending_atmo_mask & ATMO_DIRTY_FOG) != 0u8
+    let had_cloud: bool = st.active_cloud_range != 0u32 || (st.pending_atmo_mask & ATMO_DIRTY_CLOUD) != 0u8
+    st.far_planes.clear()
+    st.fog_overrides.clear()
+    st.cloud_ranges.clear()
+    st.active_far_plane = 0.0f32
+    st.active_fog = marrow.fog_override_empty()
+    st.active_fog_fluid_mask = 0u32
+    st.active_cloud_range = 0u32
+    st.atmosphere = marrow.atmosphere_info_empty()
+    st.has_atmosphere = false
+    st.sections_meta = marrow.rendered_sections_meta_empty()
+    st.has_sections_meta = false
+    st.seam_query_slots = [0u64; 4]
+    if emit_host_clear {
+        let m: u8 = 0u8
+        if had_far { m = m | ATMO_DIRTY_FAR }
+        if had_fog { m = m | ATMO_DIRTY_FOG }
+        if had_cloud { m = m | ATMO_DIRTY_CLOUD }
+        st.pending_atmo_mask = m
+        st.pending_seam_sync = st.seam_sent_active
+    } else {
+        st.pending_atmo_mask = 0u8
+        st.seam_sent_active = false
+        st.pending_seam_sync = false
+    }
+}
+
+/// Flushes dirty `MRHI_RES_FAR_PLANE` (`22`), `MRHI_RES_FOG_OVERRIDE` (`23`), and
+/// `MRHI_RES_CLOUD_RANGE` (`24`) commands onto `clientCmd`. Returns the number of commands pushed.
+pub fn rt_flush_pending_atmo(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.lod.pending_atmo_mask == 0u8 {
+        return 0u64
+    }
+    let pushed: u64 = 0u64
+    if (b.lod.pending_atmo_mask & ATMO_DIRTY_FAR) != 0u8 {
+        let rec: [u8; 16] = [0u8; 16]
+        let _ok: bool = rt_mrhi_encode_far_plane(mut rec, b.lod.active_far_plane)
+        if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec) {
+            b.lod.pending_atmo_mask = b.lod.pending_atmo_mask & (0xFFu8 ^ ATMO_DIRTY_FAR)
+            pushed += 1u64
+        }
+    }
+    if (b.lod.pending_atmo_mask & ATMO_DIRTY_FOG) != 0u8 {
+        let rec: [u8; 56] = [0u8; 56]
+        let _ok: bool = rt_mrhi_encode_fog_override(mut rec, b.lod.active_fog, b.lod.active_fog_fluid_mask)
+        if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec) {
+            b.lod.pending_atmo_mask = b.lod.pending_atmo_mask & (0xFFu8 ^ ATMO_DIRTY_FOG)
+            pushed += 1u64
+        }
+    }
+    if (b.lod.pending_atmo_mask & ATMO_DIRTY_CLOUD) != 0u8 {
+        let rec: [u8; 16] = [0u8; 16]
+        let _ok: bool = rt_mrhi_encode_cloud_range(mut rec, b.lod.active_cloud_range)
+        if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, rec) {
+            b.lod.pending_atmo_mask = b.lod.pending_atmo_mask & (0xFFu8 ^ ATMO_DIRTY_CLOUD)
+            pushed += 1u64
+        }
+    }
+    pushed
+}
+
+/// Sets or clears (`0.0`) `mod_slot`'s far-plane override, recomputing `max` across active mods.
+pub fn rt_lod_set_far_plane(mut b: HostBridge, mod_slot: u32, far_blocks: f32) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS || !marrow.far_plane_valid(far_blocks) {
+        return false
+    }
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    let val: f32 = if far_blocks == 0.0f32 { 0.0f32 } else { far_blocks }
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < b.lod.far_planes.len() {
+        if b.lod.far_planes[i].0 == mod_slot {
+            if val == 0.0f32 {
+                let _: Option<(u32, f32)> = try { .Some(b.lod.far_planes.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            } else {
+                b.lod.far_planes[i] = (mod_slot, val)
+            }
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found && val > 0.0f32 {
+        b.lod.far_planes.push((mod_slot, val))
+    }
+    atmo_recompute_far(mut b.lod)
+    let _fl: u64 = rt_flush_pending_atmo(mut b)
+    true
+}
+
+/// Returns the latest unmodified vanilla `AtmosphereInfo` mirrored over `MGM1_OP_ATMOSPHERE_INFO`.
+pub fn rt_lod_atmosphere_info(mut b: HostBridge) -> marrow.AtmosphereInfo needs { sys.SysC } {
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    let out: marrow.AtmosphereInfo = b.lod.atmosphere
+    out.reserved = 0u16
+    out
+}
+
+/// Sets or clears (`ov.mask == 0`) `mod_slot`'s fog override, recomputing the composed override.
+pub fn rt_lod_set_fog_override(mut b: HostBridge, mod_slot: u32, ov: marrow.FogOverride) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS || !marrow.fog_override_valid(ov) {
+        return false
+    }
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    let _rm: bool = atmo_remove_fog_slot(mut b.lod, mod_slot)
+    if ov.mask != 0u32 {
+        b.lod.fog_overrides.push((mod_slot, ov))
+    }
+    atmo_recompute_fog(mut b.lod)
+    let _fl: u64 = rt_flush_pending_atmo(mut b)
+    true
+}
+
+/// Sets or clears (`0`) `mod_slot`'s cloud-range override (clamped to `CLOUD_RANGE_MAX_CHUNKS`).
+pub fn rt_lod_set_cloud_range(mut b: HostBridge, mod_slot: u32, chunks: u32) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return false
+    }
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    let val: u32 = marrow.cloud_range_clamp(chunks)
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < b.lod.cloud_ranges.len() {
+        if b.lod.cloud_ranges[i].0 == mod_slot {
+            if val == 0u32 {
+                let _: Option<(u32, u32)> = try { .Some(b.lod.cloud_ranges.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            } else {
+                b.lod.cloud_ranges[i] = (mod_slot, val)
+            }
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found && val > 0u32 {
+        b.lod.cloud_ranges.push((mod_slot, val))
+    }
+    atmo_recompute_cloud(mut b.lod)
+    let _fl: u64 = rt_flush_pending_atmo(mut b)
+    true
+}
+
+priv fn lod_refresh_sections_region_from_cfg(mut b: HostBridge) {
+    let cfg_opt: Option<str> = b.config.lookup(CFG_RENDERED_SECTIONS_REGION)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.lod.sections_region_cfg,
+        mut b.lod.sections_region_addr,
+        mut b.lod.sections_region_len,
+    )
+}
+
+priv fn lod_mark_seam_query(mut b: HostBridge, mod_slot: u32) needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let word: u64 = (mod_slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (mod_slot & 63u32).to_u64()
+    let had: bool = lod_any_seam_query(b.lod)
+    b.lod.seam_query_slots[word] = b.lod.seam_query_slots[word] | bit
+    if !had || !b.lod.seam_sent_active {
+        b.lod.pending_seam_sync = true
+        let _fl: u64 = rt_flush_pending_lod(mut b)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrs2_region_bounds_ok(addr: u64, len: u64) -> bool {
+    addr != 0u64 && (addr & 7u64) == 0u64 && len >= MRS2_TOTAL_BYTES && addr <= std.u64.MAX - len
+}
+
+/// Reads a consistent `MRS2` snapshot sub-rectangle into `out` (zero heap allocations).
+/// Marks `mod_slot` as a `rendered_sections` subscriber so the host enables `MRS2` publishing.
+pub fn rt_lod_rendered_sections(
+    mut b: HostBridge,
+    mod_slot: u32,
+    origin_cx: i32,
+    origin_cz: i32,
+    sx: u32,
+    sz: u32,
+    mut out: [u64],
+) -> marrow.RenderedSectionsMeta needs { sys.SysC } {
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    lod_mark_seam_query(mut b, mod_slot)
+    if b.lod.sections_region_addr == 0u64 {
+        lod_refresh_sections_region_from_cfg(mut b)
+    }
+    let count: u64 = marrow.rendered_sections_query_count(sx, sz, out.len())
+    let addr: u64 = b.lod.sections_region_addr
+    let len: u64 = b.lod.sections_region_len
+    if !mrs2_region_bounds_ok(addr, len) {
+        let fb: marrow.RenderedSectionsMeta = b.lod.sections_meta
+        fb.written = 0u16
+        return fb
+    }
+    let hdr: [u8; 64] = [0u8; 64]
+    let wbuf: [u8; 8] = [0u8; 8]
+    let attempt: u32 = 0u32
+    while attempt < MRS2_SEQLOCK_RETRIES {
+        attempt += 1u32
+        let s0: u64 = sys.SysC.msys_atomic_load_u64_acq(addr + MRS2_OFF_SEQ)
+        if s0 == 0u64 || (s0 & 1u64) != 0u64 {
+            continue
+        }
+        sys.SysC.msys_mem_copy(addr, mut hdr)
+        let .Some(meta) = rt_mrs2_decode_header(hdr) else {
+            break
+        }
+        if count > 0u64 {
+            let sx64: u64 = sx.to_u64()
+            let i: u64 = 0u64
+            while i < count {
+                let dx: u64 = i % sx64
+                let dz: u64 = i / sx64
+                let cx: i64 = origin_cx.to_i64() + dx.to_i64()
+                let cz: i64 = origin_cz.to_i64() + dz.to_i64()
+                let off: u64 = rt_mrs2_column_offset(meta, cx, cz)
+                if off != 0u64 {
+                    sys.SysC.msys_mem_copy(addr + off, mut wbuf)
+                    out[i] = wire.get_u64_le(wbuf, 0u64)
+                } else {
+                    out[i] = 0u64
+                }
+                i += 1u64
+            }
+        }
+        let s1: u64 = sys.SysC.msys_atomic_load_u64_acq(addr + MRS2_OFF_SEQ)
+        if s1 == s0 {
+            b.lod.sections_meta = meta
+            b.lod.has_sections_meta = true
+            let res: marrow.RenderedSectionsMeta = meta
+            res.written = count.to_u16()
+            return res
+        }
+    }
+    let fb: marrow.RenderedSectionsMeta = b.lod.sections_meta
+    fb.written = 0u16
+    fb
+}
+
+// Streams an `MRS2` sub-rectangle reply (`28 B` meta + `written * 8 B`) straight into `out_ptr`
+// using a 256-byte stack chunk (zero heap allocations, small frame for `BLD-042`).
+priv fn rt_svc_reply_rendered_sections(
+    mut b: HostBridge,
+    mod_slot: u32,
+    origin_cx: i32,
+    origin_cz: i32,
+    sx: u32,
+    sz: u32,
+    max_out: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    let meta_n: u64 = marrow.RENDERED_SECTIONS_META_WIRE_BYTES
+    if out_cap.to_u64() < meta_n {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let cap_words: u64 = (out_cap.to_u64() - meta_n) / 8u64
+    let req_words: u64 = if max_out.to_u64() < cap_words { max_out.to_u64() } else { cap_words }
+    let count: u64 = marrow.rendered_sections_query_count(sx, sz, req_words)
+
+    let _dm: u32 = rt_sync_gpu_meta_from_bridge(mut b)
+    lod_mark_seam_query(mut b, mod_slot)
+    if b.lod.sections_region_addr == 0u64 {
+        lod_refresh_sections_region_from_cfg(mut b)
+    }
+
+    let addr: u64 = b.lod.sections_region_addr
+    let len: u64 = b.lod.sections_region_len
+    let meta_buf: [u8; 28] = [0u8; 28]
+    if mrs2_region_bounds_ok(addr, len) {
+        let hdr: [u8; 64] = [0u8; 64]
+        let chunk: [u8; 256] = [0u8; 256]
+        let attempt: u32 = 0u32
+        while attempt < MRS2_SEQLOCK_RETRIES {
+            attempt += 1u32
+            let s0: u64 = sys.SysC.msys_atomic_load_u64_acq(addr + MRS2_OFF_SEQ)
+            if s0 == 0u64 || (s0 & 1u64) != 0u64 {
+                continue
+            }
+            sys.SysC.msys_mem_copy(addr, mut hdr)
+            let .Some(meta) = rt_mrs2_decode_header(hdr) else {
+                break
+            }
+            if count > 0u64 {
+                let sx64: u64 = sx.to_u64()
+                let i: u64 = 0u64
+                while i < count {
+                    let rem: u64 = count - i
+                    let batch: u64 = if rem < 32u64 { rem } else { 32u64 }
+                    let k: u64 = 0u64
+                    while k < batch {
+                        let idx: u64 = i + k
+                        let dx: u64 = idx % sx64
+                        let dz: u64 = idx / sx64
+                        let cx: i64 = origin_cx.to_i64() + dx.to_i64()
+                        let cz: i64 = origin_cz.to_i64() + dz.to_i64()
+                        let off: u64 = rt_mrs2_column_offset(meta, cx, cz)
+                        let dst_off: u64 = k * 8u64
+                        if off != 0u64 {
+                            sys.SysC.msys_mem_copy(addr + off, mut chunk[dst_off..(dst_off + 8u64)])
+                        } else {
+                            wire.put_u64_le(mut chunk, dst_off, 0u64)
+                        }
+                        k += 1u64
+                    }
+                    sys.SysC.msys_mem_write(out_ptr + meta_n + i * 8u64, chunk[0u64..(batch * 8u64)])
+                    i += batch
+                }
+            }
+            let s1: u64 = sys.SysC.msys_atomic_load_u64_acq(addr + MRS2_OFF_SEQ)
+            if s1 == s0 {
+                b.lod.sections_meta = meta
+                b.lod.has_sections_meta = true
+                let res: marrow.RenderedSectionsMeta = meta
+                res.written = count.to_u16()
+                let _ok: bool = marrow.encode_rendered_sections_meta(mut meta_buf, res)
+                sys.SysC.msys_mem_write(out_ptr, meta_buf)
+                return (meta_n + count * 8u64).to_i32()
+            }
+        }
+    }
+    let fb: marrow.RenderedSectionsMeta = b.lod.sections_meta
+    fb.written = 0u16
+    let _ok: bool = marrow.encode_rendered_sections_meta(mut meta_buf, fb)
+    sys.SysC.msys_mem_write(out_ptr, meta_buf)
+    meta_n.to_i32()
+}
+
+/// Dispatches `Gpu` far-clip, atmosphere, fog, cloud-range, and seam-mask opcodes (`31..35`)
+/// in a dedicated frame for `BLD-042`. Denies `.Server` hooks and `HOST_FLAG_SERVER`.
+pub fn rt_svc_dispatch_gpu_atmo(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_GPU_SET_FAR_PLANE {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let far_blocks: f32 = wire.get_f32_le(in_bytes, 0u64)
+        let ok: bool = rt_lod_set_far_plane(mut b_sl[0u64], mod_slot, far_blocks)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_ATMOSPHERE_INFO {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.ATMOSPHERE_INFO_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let info: marrow.AtmosphereInfo = rt_lod_atmosphere_info(mut b_sl[0u64])
+        let out_buf: [u8; 100] = [0u8; 100]
+        let _ok: bool = marrow.encode_atmosphere_info(mut out_buf, info)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_GPU_SET_FOG_OVERRIDE {
+        let .Some(ov) = marrow.decode_fog_override(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ok: bool = rt_lod_set_fog_override(mut b_sl[0u64], mod_slot, ov)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_SET_CLOUD_RANGE {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let chunks: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let ok: bool = rt_lod_set_cloud_range(mut b_sl[0u64], mod_slot, chunks)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_RENDERED_SECTIONS {
+        let .Some((ocx, ocz, sx, sz, max_out)) = marrow.decode_rendered_sections_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        rt_svc_reply_rendered_sections(mut b_sl[0u64], mod_slot, ocx, ocz, sx, sz, max_out, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

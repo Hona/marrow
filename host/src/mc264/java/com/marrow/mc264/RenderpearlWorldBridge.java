@@ -170,6 +170,12 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_BLOODSTREAM_STATE = com.marrow.hostcore.BloodstreamStatePacket.SUBOP;
     /** {@code CMD_MRHI_RESOURCE} sub-op: inline {@code BSZN} v1 {@code .bszp} bundle notification packet. */
     public static final int RES_BLOODSTREAM_ZIP = com.marrow.hostcore.BszpBundle.BSZN_SUBOP;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: composed far-plane override ({@code 16} B). */
+    public static final int RES_FAR_PLANE = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_FAR_PLANE;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: composed fog override ({@code 56} B). */
+    public static final int RES_FOG_OVERRIDE = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_FOG_OVERRIDE;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: composed cloud-range override ({@code 16} B). */
+    public static final int RES_CLOUD_RANGE = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_CLOUD_RANGE;
     private static final int MAX_MOD_LIGHTS = 16;
     private static final ValueLayout.OfShort I16_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfInt I32_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
@@ -221,6 +227,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private int modLightsCount;
     private double lastCamX, lastCamY, lastCamZ;
     private volatile java.util.function.Consumer<ByteBuffer> bloodstreamStateSink;
+    private volatile java.util.function.Consumer<ByteBuffer> atmosphereSink;
     private volatile java.util.function.Consumer<ByteBuffer> bloodstreamZipSink;
     private GpuBuffer bonesUbo;
     private int ringSlot;
@@ -273,6 +280,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     /** Installs the immediate sink for {@link #RES_BLOODSTREAM_STATE} (512-byte {@code BSV2}) packets. */
     public void setBloodstreamStateSink(java.util.function.Consumer<ByteBuffer> sink) {
         this.bloodstreamStateSink = sink;
+    }
+
+    /** Installs the immediate sink for {@link #RES_FAR_PLANE}, {@link #RES_FOG_OVERRIDE}, and {@link #RES_CLOUD_RANGE}. */
+    public void setAtmosphereSink(java.util.function.Consumer<ByteBuffer> sink) {
+        this.atmosphereSink = sink;
     }
 
     /** Installs the immediate sink for {@link #RES_BLOODSTREAM_ZIP} ({@code BSZN} v1) packets. */
@@ -710,6 +722,18 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public void enqueueResourceSegment(MemorySegment record) {
         Objects.requireNonNull(record, "record");
         long rlen = record.byteSize();
+        if (rlen >= 16L && rlen <= Integer.MAX_VALUE) {
+            ByteBuffer bbAtmo = record.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
+            int subAtmo = bbAtmo.getInt(0);
+            if (subAtmo == RES_FAR_PLANE || subAtmo == RES_FOG_OVERRIDE || subAtmo == RES_CLOUD_RANGE) {
+                java.util.function.Consumer<ByteBuffer> sink = this.atmosphereSink;
+                if (sink != null) {
+                    sink.accept(bbAtmo);
+                }
+                markArenaConsumed(record);
+                return;
+            }
+        }
         if (rlen >= 24L && rlen <= Integer.MAX_VALUE) {
             ByteBuffer bb0 = record.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
             int sub = bb0.getInt(0);

@@ -1,0 +1,828 @@
+namespace marrow
+
+// Far-clip, atmosphere/fog/cloud controls, and compiled-section seam mask:
+// `Gpu.set_far_plane`, `Gpu.atmosphere_info`, `Gpu.set_fog_override`,
+// `Gpu.set_cloud_range`, and `Gpu.rendered_sections`.
+
+/// Maximum far-plane distance in blocks accepted by `Gpu.set_far_plane` (`32,768.0`).
+/// Values strictly above this limit are rejected (`false`).
+pub const FAR_PLANE_MAX_BLOCKS: f32 = 32768.0f32
+
+/// Safe upper bound in chunks for `Gpu.set_cloud_range` (`128`, matching vanilla `Options.cloudRange`).
+///
+/// Minecraft 26.4.1 `CloudRenderer.encodeFace` packs relative cloud-cell X/Z offsets as 9-bit signed
+/// integers (`-256..=255`). At `128` chunks, `ceil(128 * 16 / 12) = 171` cells and
+/// `getSizeForCloudDistance(171) = 710,178` bytes per ring-buffer slot. Non-zero values above
+/// `CLOUD_RANGE_MAX_CHUNKS` are clamped to `128`.
+pub const CLOUD_RANGE_MAX_CHUNKS: u32 = 128u32
+
+/// `AtmosphereInfo.flags` bit: vanilla improved fog (sky-blit fog) is enabled.
+pub const ATMO_FLAG_IMPROVED_FOG: u8 = 1u8
+/// `AtmosphereInfo.flags` bit: vanilla order-independent transparency (OIT) is active.
+pub const ATMO_FLAG_OIT: u8 = 2u8
+/// `AtmosphereInfo.flags` bit: native Bloodstream v2 deferred renderer is active.
+pub const ATMO_FLAG_BLOODSTREAM_V2: u8 = 4u8
+/// `AtmosphereInfo.flags` bit: an external `BSZP` `.zip` shaderpack is active (LOD and far-plane overrides skipped).
+pub const ATMO_FLAG_BSZP_ZIP: u8 = 8u8
+
+/// `AtmosphereInfo.fog_type`: camera is in clear air (`FogType.NONE`).
+pub const FOG_TYPE_NONE: u8 = 0u8
+/// `AtmosphereInfo.fog_type`: camera is submerged in water (`FogType.WATER`).
+pub const FOG_TYPE_WATER: u8 = 1u8
+/// `AtmosphereInfo.fog_type`: camera is submerged in lava (`FogType.LAVA`).
+pub const FOG_TYPE_LAVA: u8 = 2u8
+/// `AtmosphereInfo.fog_type`: camera is inside powder snow (`FogType.POWDER_SNOW`).
+pub const FOG_TYPE_POWDER_SNOW: u8 = 3u8
+/// `AtmosphereInfo.fog_type`: explicit atmospheric fog (`FogType.ATMOSPHERIC`).
+pub const FOG_TYPE_ATMOSPHERIC: u8 = 4u8
+
+/// `FogOverride.mask` bit: override `renderDistanceStart` and `renderDistanceEnd`.
+pub const FOG_FLAG_RD_RANGE: u32 = 1u32
+/// `FogOverride.mask` bit: override `environmentalStart` and `environmentalEnd`.
+pub const FOG_FLAG_ENV_RANGE: u32 = 2u32
+/// `FogOverride.mask` bit: override `skyEnd`.
+pub const FOG_FLAG_SKY_END: u32 = 4u32
+/// `FogOverride.mask` bit: override `cloudEnd`.
+pub const FOG_FLAG_CLOUD_END: u32 = 8u32
+/// `FogOverride.mask` bit: blend vanilla fog RGBA toward `color` using `color_blend` (`0.0..=1.0`).
+pub const FOG_FLAG_COLOR: u32 = 16u32
+/// `FogOverride.mask` bit: also apply this override in water, lava, powder snow, or blindness/darkness fog.
+pub const FOG_FLAG_INCLUDE_FLUID: u32 = 32u32
+/// Bitmask of `FogOverride.mask` field-selector bits (`RD_RANGE | ENV_RANGE | SKY_END | CLOUD_END | COLOR`).
+pub const FOG_FLAG_FIELDS_MASK: u32 = FOG_FLAG_RD_RANGE | FOG_FLAG_ENV_RANGE | FOG_FLAG_SKY_END | FOG_FLAG_CLOUD_END | FOG_FLAG_COLOR
+/// Bitmask of all recognized `FogOverride.mask` bits.
+pub const FOG_FLAG_VALID_MASK: u32 = FOG_FLAG_FIELDS_MASK | FOG_FLAG_INCLUDE_FLUID
+
+/// Side length in chunk columns of the `MRS2` compiled-section seam grid (`128 x 128`).
+pub const RENDERED_SECTIONS_GRID: u32 = 128u32
+/// Maximum chunk radius covered by the `128 x 128` compiled-section seam grid (`63`).
+pub const RENDERED_SECTIONS_MAX_RADIUS: u16 = 63u16
+/// Maximum vertical sections packed into each `u64` column bitmask (`64`).
+pub const RENDERED_SECTIONS_MAX_HEIGHT: u16 = 64u16
+/// Maximum number of `u64` column bitmasks returned by one `Gpu.rendered_sections` call (`128 * 128`).
+pub const RENDERED_SECTIONS_MAX_QUERY: u64 = 16384u64
+
+/// Exact little-endian wire byte size of `AtmosphereInfo` (`100` bytes).
+pub const ATMOSPHERE_INFO_WIRE_BYTES: u64 = 100u64
+/// Exact little-endian wire byte size of `FogOverride` (`48` bytes).
+pub const FOG_OVERRIDE_WIRE_BYTES: u64 = 48u64
+/// Exact little-endian wire byte size of `RenderedSectionsMeta` (`28` bytes).
+pub const RENDERED_SECTIONS_META_WIRE_BYTES: u64 = 28u64
+/// Exact little-endian request byte size of `Gpu.rendered_sections` (`20` bytes).
+pub const RENDERED_SECTIONS_REQ_WIRE_BYTES: u64 = 20u64
+
+/// Unmodified per-frame snapshot of vanilla fog, sky, cloud, and far-clip state returned by `Gpu.atmosphere_info`.
+@derive(Copy, Eq)
+pub struct AtmosphereInfo {
+    /// Unmodified vanilla fog color RGBA (`0.0..=1.0`, sRGB).
+    pub fog_color: [f32; 4]
+    /// Vanilla sky color RGB (`0.0..=1.0`, sRGB).
+    pub sky_color: [f32; 3]
+    /// Vanilla sun angle in radians (`SkyRenderState.sunAngle`).
+    pub sun_angle: f32
+    /// Vanilla sunrise/sunset tint RGBA (`SkyRenderState.sunriseAndSunsetColor`).
+    pub sunrise_color: [f32; 4]
+    /// Unmodified vanilla environmental fog start distance in blocks.
+    pub env_fog_start: f32
+    /// Unmodified vanilla environmental fog end distance in blocks.
+    pub env_fog_end: f32
+    /// Unmodified vanilla render-distance fog start in blocks.
+    pub rd_fog_start: f32
+    /// Unmodified vanilla render-distance fog end in blocks.
+    pub rd_fog_end: f32
+    /// Unmodified vanilla sky fog end distance in blocks.
+    pub sky_end: f32
+    /// Unmodified vanilla cloud fog end distance in blocks.
+    pub cloud_end: f32
+    /// Vanilla cloud layer height in blocks (`LevelRenderState.cloudHeight`).
+    pub cloud_height: f32
+    /// Vanilla rain brightness factor (`SkyRenderState.rainBrightness`).
+    pub rain_brightness: f32
+    /// Unmodified vanilla camera far clip in blocks (`max(render_distance * 64, cloud_range * 16)`).
+    pub vanilla_depth_far: f32
+    /// Active camera far clip in blocks after applying `Gpu.set_far_plane` / `Gpu.set_cloud_range`.
+    pub active_depth_far: f32
+    /// Vanilla packed ARGB cloud color (`LevelRenderState.cloudColor`).
+    pub cloud_color_argb: u32
+    /// Vanilla render distance in chunks (`OptionsRenderState.renderDistance`).
+    pub render_distance: u16
+    /// Unmodified vanilla cloud range in chunks (`OptionsRenderState.cloudRange`).
+    pub cloud_range: u16
+    /// Camera fog medium (`FOG_TYPE_*`, `0` = `FOG_TYPE_NONE`).
+    pub fog_type: u8
+    /// Active renderer bitmask (`ATMO_FLAG_*`).
+    pub flags: u8
+    /// Reserved padding (always `0`).
+    pub reserved: u16
+}
+
+/// Per-mod fog override passed to `Gpu.set_fog_override`.
+///
+/// Set `mask = 0` to clear the calling mod's override. By default overrides apply only when the
+/// camera is in clear air (`FOG_TYPE_NONE` with no blindness or darkness effect); set
+/// `FOG_FLAG_INCLUDE_FLUID` (`32`) to also apply in fluids and blindness/darkness fog.
+@derive(Copy, Eq)
+pub struct FogOverride {
+    /// Bitmask of `FOG_FLAG_*` bits (`0` clears the calling mod's override).
+    pub mask: u32
+    /// Render-distance fog start in blocks (used when `FOG_FLAG_RD_RANGE` is set; must be `<= rd_end`).
+    pub rd_start: f32
+    /// Render-distance fog end in blocks (used when `FOG_FLAG_RD_RANGE` is set).
+    pub rd_end: f32
+    /// Environmental fog start in blocks (used when `FOG_FLAG_ENV_RANGE` is set; must be `<= env_end`).
+    pub env_start: f32
+    /// Environmental fog end in blocks (used when `FOG_FLAG_ENV_RANGE` is set).
+    pub env_end: f32
+    /// Sky fog end distance in blocks (used when `FOG_FLAG_SKY_END` is set).
+    pub sky_end: f32
+    /// Cloud fog end distance in blocks (used when `FOG_FLAG_CLOUD_END` is set).
+    pub cloud_end: f32
+    /// Target fog RGBA color (used when `FOG_FLAG_COLOR` is set).
+    pub color: [f32; 4]
+    /// Linear blend factor from vanilla fog color (`0.0`) to `color` (`1.0`); must be in `0.0..=1.0`.
+    pub color_blend: f32
+}
+
+/// Metadata describing the latest compiled, fully visible vanilla chunk-section snapshot (`MRS2`).
+@derive(Copy, Eq)
+pub struct RenderedSectionsMeta {
+    /// Monotonic snapshot epoch (`0` when no snapshot has been published yet).
+    pub epoch: u64
+    /// Dimension identifier of the snapshot.
+    pub dim: i32
+    /// Center chunk X coordinate of the `128 x 128` snapshot window.
+    pub center_cx: i32
+    /// Center chunk Z coordinate of the `128 x 128` snapshot window.
+    pub center_cz: i32
+    /// Lowest section Y index corresponding to bit `0` of each `u64` column mask.
+    pub min_section_y: i16
+    /// Number of vertical sections represented per column (`0..=64`).
+    pub section_count: u16
+    /// Active chunk radius around `(center_cx, center_cz)` (`0..=63`).
+    pub radius: u16
+    /// Number of `u64` column masks written into `out` by `Gpu.rendered_sections`.
+    pub written: u16
+}
+
+/// Returns a zero-initialized `AtmosphereInfo` (`fog_type = FOG_TYPE_NONE`).
+@budget(max_heap_allocs: 0)
+pub fn atmosphere_info_empty() -> AtmosphereInfo {
+    AtmosphereInfo {
+        fog_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        sky_color: [0.0f32, 0.0f32, 0.0f32],
+        sun_angle: 0.0f32,
+        sunrise_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        env_fog_start: 0.0f32,
+        env_fog_end: 0.0f32,
+        rd_fog_start: 0.0f32,
+        rd_fog_end: 0.0f32,
+        sky_end: 0.0f32,
+        cloud_end: 0.0f32,
+        cloud_height: 0.0f32,
+        rain_brightness: 0.0f32,
+        vanilla_depth_far: 0.0f32,
+        active_depth_far: 0.0f32,
+        cloud_color_argb: 0u32,
+        render_distance: 0u16,
+        cloud_range: 0u16,
+        fog_type: FOG_TYPE_NONE,
+        flags: 0u8,
+        reserved: 0u16,
+    }
+}
+
+/// Returns a zero-initialized `FogOverride` (`mask = 0`, which clears the calling mod's override).
+@budget(max_heap_allocs: 0)
+pub fn fog_override_empty() -> FogOverride {
+    FogOverride {
+        mask: 0u32,
+        rd_start: 0.0f32,
+        rd_end: 0.0f32,
+        env_start: 0.0f32,
+        env_end: 0.0f32,
+        sky_end: 0.0f32,
+        cloud_end: 0.0f32,
+        color: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        color_blend: 0.0f32,
+    }
+}
+
+/// Returns a zero-initialized `RenderedSectionsMeta` (`epoch = 0`, `written = 0`).
+@budget(max_heap_allocs: 0)
+pub fn rendered_sections_meta_empty() -> RenderedSectionsMeta {
+    RenderedSectionsMeta {
+        epoch: 0u64,
+        dim: 0i32,
+        center_cx: 0i32,
+        center_cz: 0i32,
+        min_section_y: 0i16,
+        section_count: 0u16,
+        radius: 0u16,
+        written: 0u16,
+    }
+}
+
+/// Returns `true` when `far_blocks` is finite and within `0.0..=FAR_PLANE_MAX_BLOCKS` (`32,768.0`).
+@budget(max_heap_allocs: 0)
+pub fn far_plane_valid(far_blocks: f32) -> bool {
+    std.f32.is_finite(far_blocks) && far_blocks >= 0.0f32 && far_blocks <= FAR_PLANE_MAX_BLOCKS
+}
+
+/// Clamps a `Gpu.set_cloud_range` argument to `0..=CLOUD_RANGE_MAX_CHUNKS` (`0` stays `0` to reset).
+@budget(max_heap_allocs: 0)
+pub fn cloud_range_clamp(chunks: u32) -> u32 {
+    if chunks > CLOUD_RANGE_MAX_CHUNKS { CLOUD_RANGE_MAX_CHUNKS } else { chunks }
+}
+
+/// Returns `true` when `ov` uses only known `FOG_FLAG_*` bits, contains only finite floats,
+/// keeps `color_blend` in `0.0..=1.0`, and obeys `start <= end` for every masked range.
+@budget(max_heap_allocs: 0)
+pub fn fog_override_valid(ov: FogOverride) -> bool {
+    if (ov.mask & (std.u32.MAX ^ FOG_FLAG_VALID_MASK)) != 0u32 {
+        return false
+    }
+    if !std.f32.is_finite(ov.rd_start)
+        || !std.f32.is_finite(ov.rd_end)
+        || !std.f32.is_finite(ov.env_start)
+        || !std.f32.is_finite(ov.env_end)
+        || !std.f32.is_finite(ov.sky_end)
+        || !std.f32.is_finite(ov.cloud_end)
+        || !std.f32.is_finite(ov.color[0u64])
+        || !std.f32.is_finite(ov.color[1u64])
+        || !std.f32.is_finite(ov.color[2u64])
+        || !std.f32.is_finite(ov.color[3u64])
+        || !std.f32.is_finite(ov.color_blend)
+    {
+        return false
+    }
+    if ov.color_blend < 0.0f32 || ov.color_blend > 1.0f32 {
+        return false
+    }
+    if (ov.mask & FOG_FLAG_RD_RANGE) != 0u32 && ov.rd_start > ov.rd_end {
+        return false
+    }
+    if (ov.mask & FOG_FLAG_ENV_RANGE) != 0u32 && ov.env_start > ov.env_end {
+        return false
+    }
+    true
+}
+
+/// Computes the bounded number of `u64` entries for a `Gpu.rendered_sections` query.
+@budget(max_heap_allocs: 0)
+pub fn rendered_sections_query_count(sx: u32, sz: u32, out_len: u64) -> u64 {
+    if sx == 0u32 || sz == 0u32 || out_len == 0u64 {
+        return 0u64
+    }
+    let cap: u64 = if out_len < RENDERED_SECTIONS_MAX_QUERY { out_len } else { RENDERED_SECTIONS_MAX_QUERY }
+    let sx64: u64 = sx.to_u64()
+    let sz64: u64 = sz.to_u64()
+    if sx64 > cap / sz64 {
+        cap
+    } else {
+        sx64 * sz64
+    }
+}
+
+/// Encodes a 100-byte little-endian `AtmosphereInfo` into `dst[0..100]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_atmosphere_info(mut dst: [u8], info: AtmosphereInfo) -> bool {
+    if dst.len() < ATMOSPHERE_INFO_WIRE_BYTES {
+        return false
+    }
+    wire.put_f32_le(mut dst, 0u64, info.fog_color[0u64])
+    wire.put_f32_le(mut dst, 4u64, info.fog_color[1u64])
+    wire.put_f32_le(mut dst, 8u64, info.fog_color[2u64])
+    wire.put_f32_le(mut dst, 12u64, info.fog_color[3u64])
+    wire.put_f32_le(mut dst, 16u64, info.sky_color[0u64])
+    wire.put_f32_le(mut dst, 20u64, info.sky_color[1u64])
+    wire.put_f32_le(mut dst, 24u64, info.sky_color[2u64])
+    wire.put_f32_le(mut dst, 28u64, info.sun_angle)
+    wire.put_f32_le(mut dst, 32u64, info.sunrise_color[0u64])
+    wire.put_f32_le(mut dst, 36u64, info.sunrise_color[1u64])
+    wire.put_f32_le(mut dst, 40u64, info.sunrise_color[2u64])
+    wire.put_f32_le(mut dst, 44u64, info.sunrise_color[3u64])
+    wire.put_f32_le(mut dst, 48u64, info.env_fog_start)
+    wire.put_f32_le(mut dst, 52u64, info.env_fog_end)
+    wire.put_f32_le(mut dst, 56u64, info.rd_fog_start)
+    wire.put_f32_le(mut dst, 60u64, info.rd_fog_end)
+    wire.put_f32_le(mut dst, 64u64, info.sky_end)
+    wire.put_f32_le(mut dst, 68u64, info.cloud_end)
+    wire.put_f32_le(mut dst, 72u64, info.cloud_height)
+    wire.put_f32_le(mut dst, 76u64, info.rain_brightness)
+    wire.put_f32_le(mut dst, 80u64, info.vanilla_depth_far)
+    wire.put_f32_le(mut dst, 84u64, info.active_depth_far)
+    wire.put_u32_le(mut dst, 88u64, info.cloud_color_argb)
+    wire.put_u16_le(mut dst, 92u64, info.render_distance)
+    wire.put_u16_le(mut dst, 94u64, info.cloud_range)
+    dst[96u64] = info.fog_type
+    dst[97u64] = info.flags
+    wire.put_u16_le(mut dst, 98u64, 0u16)
+    true
+}
+
+/// Decodes a 100-byte little-endian `AtmosphereInfo` from `src` (requires exact length `100`).
+@budget(max_heap_allocs: 0)
+pub fn decode_atmosphere_info(src: [u8]) -> Option<AtmosphereInfo> {
+    if src.len() != ATMOSPHERE_INFO_WIRE_BYTES {
+        return .None
+    }
+    .Some(AtmosphereInfo {
+        fog_color: [
+            wire.get_f32_le(src, 0u64),
+            wire.get_f32_le(src, 4u64),
+            wire.get_f32_le(src, 8u64),
+            wire.get_f32_le(src, 12u64),
+        ],
+        sky_color: [
+            wire.get_f32_le(src, 16u64),
+            wire.get_f32_le(src, 20u64),
+            wire.get_f32_le(src, 24u64),
+        ],
+        sun_angle: wire.get_f32_le(src, 28u64),
+        sunrise_color: [
+            wire.get_f32_le(src, 32u64),
+            wire.get_f32_le(src, 36u64),
+            wire.get_f32_le(src, 40u64),
+            wire.get_f32_le(src, 44u64),
+        ],
+        env_fog_start: wire.get_f32_le(src, 48u64),
+        env_fog_end: wire.get_f32_le(src, 52u64),
+        rd_fog_start: wire.get_f32_le(src, 56u64),
+        rd_fog_end: wire.get_f32_le(src, 60u64),
+        sky_end: wire.get_f32_le(src, 64u64),
+        cloud_end: wire.get_f32_le(src, 68u64),
+        cloud_height: wire.get_f32_le(src, 72u64),
+        rain_brightness: wire.get_f32_le(src, 76u64),
+        vanilla_depth_far: wire.get_f32_le(src, 80u64),
+        active_depth_far: wire.get_f32_le(src, 84u64),
+        cloud_color_argb: wire.get_u32_le(src, 88u64),
+        render_distance: wire.get_u16_le(src, 92u64),
+        cloud_range: wire.get_u16_le(src, 94u64),
+        fog_type: src[96u64],
+        flags: src[97u64],
+        reserved: wire.get_u16_le(src, 98u64),
+    })
+}
+
+/// Encodes a 48-byte little-endian `FogOverride` into `dst[0..48]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_fog_override(mut dst: [u8], ov: FogOverride) -> bool {
+    if dst.len() < FOG_OVERRIDE_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, ov.mask)
+    wire.put_f32_le(mut dst, 4u64, ov.rd_start)
+    wire.put_f32_le(mut dst, 8u64, ov.rd_end)
+    wire.put_f32_le(mut dst, 12u64, ov.env_start)
+    wire.put_f32_le(mut dst, 16u64, ov.env_end)
+    wire.put_f32_le(mut dst, 20u64, ov.sky_end)
+    wire.put_f32_le(mut dst, 24u64, ov.cloud_end)
+    wire.put_f32_le(mut dst, 28u64, ov.color[0u64])
+    wire.put_f32_le(mut dst, 32u64, ov.color[1u64])
+    wire.put_f32_le(mut dst, 36u64, ov.color[2u64])
+    wire.put_f32_le(mut dst, 40u64, ov.color[3u64])
+    wire.put_f32_le(mut dst, 44u64, ov.color_blend)
+    true
+}
+
+/// Decodes a 48-byte little-endian `FogOverride` from `src` (requires exact length `48`).
+@budget(max_heap_allocs: 0)
+pub fn decode_fog_override(src: [u8]) -> Option<FogOverride> {
+    if src.len() != FOG_OVERRIDE_WIRE_BYTES {
+        return .None
+    }
+    .Some(FogOverride {
+        mask: wire.get_u32_le(src, 0u64),
+        rd_start: wire.get_f32_le(src, 4u64),
+        rd_end: wire.get_f32_le(src, 8u64),
+        env_start: wire.get_f32_le(src, 12u64),
+        env_end: wire.get_f32_le(src, 16u64),
+        sky_end: wire.get_f32_le(src, 20u64),
+        cloud_end: wire.get_f32_le(src, 24u64),
+        color: [
+            wire.get_f32_le(src, 28u64),
+            wire.get_f32_le(src, 32u64),
+            wire.get_f32_le(src, 36u64),
+            wire.get_f32_le(src, 40u64),
+        ],
+        color_blend: wire.get_f32_le(src, 44u64),
+    })
+}
+
+/// Encodes a 28-byte little-endian `RenderedSectionsMeta` into `dst[0..28]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_rendered_sections_meta(mut dst: [u8], meta: RenderedSectionsMeta) -> bool {
+    if dst.len() < RENDERED_SECTIONS_META_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, meta.epoch)
+    wire.put_i32_le(mut dst, 8u64, meta.dim)
+    wire.put_i32_le(mut dst, 12u64, meta.center_cx)
+    wire.put_i32_le(mut dst, 16u64, meta.center_cz)
+    wire.put_u16_le(mut dst, 20u64, pcm_i16_to_u16(meta.min_section_y))
+    wire.put_u16_le(mut dst, 22u64, meta.section_count)
+    wire.put_u16_le(mut dst, 24u64, meta.radius)
+    wire.put_u16_le(mut dst, 26u64, meta.written)
+    true
+}
+
+/// Decodes a 28-byte little-endian `RenderedSectionsMeta` from `src` (requires exact length `28`).
+@budget(max_heap_allocs: 0)
+pub fn decode_rendered_sections_meta(src: [u8]) -> Option<RenderedSectionsMeta> {
+    if src.len() != RENDERED_SECTIONS_META_WIRE_BYTES {
+        return .None
+    }
+    .Some(RenderedSectionsMeta {
+        epoch: wire.get_u64_le(src, 0u64),
+        dim: wire.get_i32_le(src, 8u64),
+        center_cx: wire.get_i32_le(src, 12u64),
+        center_cz: wire.get_i32_le(src, 16u64),
+        min_section_y: pcm_u16_to_i16(wire.get_u16_le(src, 20u64)),
+        section_count: wire.get_u16_le(src, 22u64),
+        radius: wire.get_u16_le(src, 24u64),
+        written: wire.get_u16_le(src, 26u64),
+    })
+}
+
+/// Encodes a 20-byte `Gpu.rendered_sections` request into `dst[0..20]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_rendered_sections_req(
+    mut dst: [u8],
+    origin_cx: i32,
+    origin_cz: i32,
+    sx: u32,
+    sz: u32,
+    max_out: u32,
+) -> bool {
+    if dst.len() < RENDERED_SECTIONS_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_i32_le(mut dst, 0u64, origin_cx)
+    wire.put_i32_le(mut dst, 4u64, origin_cz)
+    wire.put_u32_le(mut dst, 8u64, sx)
+    wire.put_u32_le(mut dst, 12u64, sz)
+    wire.put_u32_le(mut dst, 16u64, max_out)
+    true
+}
+
+/// Decodes a 20-byte `Gpu.rendered_sections` request `(origin_cx, origin_cz, sx, sz, max_out)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_rendered_sections_req(src: [u8]) -> Option<(i32, i32, u32, u32, u32)> {
+    if src.len() != RENDERED_SECTIONS_REQ_WIRE_BYTES {
+        return .None
+    }
+    .Some((
+        wire.get_i32_le(src, 0u64),
+        wire.get_i32_le(src, 4u64),
+        wire.get_u32_le(src, 8u64),
+        wire.get_u32_le(src, 12u64),
+        wire.get_u32_le(src, 16u64),
+    ))
+}
+
+/// Decodes a `Gpu.rendered_sections` reply (`28 B` meta + `written * 8 B` masks) into `out`.
+@budget(max_heap_allocs: 0)
+pub fn decode_rendered_sections_resp(src: [u8], mut out: [u64]) -> RenderedSectionsMeta {
+    if src.len() < RENDERED_SECTIONS_META_WIRE_BYTES {
+        return rendered_sections_meta_empty()
+    }
+    let .Some(meta) = decode_rendered_sections_meta(src[0u64..RENDERED_SECTIONS_META_WIRE_BYTES]) else {
+        return rendered_sections_meta_empty()
+    }
+    let avail: u64 = (src.len() - RENDERED_SECTIONS_META_WIRE_BYTES) / 8u64
+    let want: u64 = meta.written.to_u64()
+    let n0: u64 = if want < avail { want } else { avail }
+    let n: u64 = if n0 < out.len() { n0 } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = wire.get_u64_le(src, RENDERED_SECTIONS_META_WIRE_BYTES + i * 8u64)
+        i += 1u64
+    }
+    meta.written = n.to_u16()
+    meta
+}
+
+/// Merges `next` onto `acc` (later writer wins per masked field), returning the updated per-field
+/// `INCLUDE_FLUID` bitmask (`bits 0..4`).
+@budget(max_heap_allocs: 0)
+pub fn fog_override_merge(mut acc: FogOverride, fluid_mask: u32, next: FogOverride) -> u32 {
+    let fm: u32 = fluid_mask
+    let inc_fluid: bool = (next.mask & FOG_FLAG_INCLUDE_FLUID) != 0u32
+    if (next.mask & FOG_FLAG_RD_RANGE) != 0u32 {
+        acc.rd_start = next.rd_start
+        acc.rd_end = next.rd_end
+        acc.mask = acc.mask | FOG_FLAG_RD_RANGE
+        fm = if inc_fluid { fm | FOG_FLAG_RD_RANGE } else { fm & (std.u32.MAX ^ FOG_FLAG_RD_RANGE) }
+    }
+    if (next.mask & FOG_FLAG_ENV_RANGE) != 0u32 {
+        acc.env_start = next.env_start
+        acc.env_end = next.env_end
+        acc.mask = acc.mask | FOG_FLAG_ENV_RANGE
+        fm = if inc_fluid { fm | FOG_FLAG_ENV_RANGE } else { fm & (std.u32.MAX ^ FOG_FLAG_ENV_RANGE) }
+    }
+    if (next.mask & FOG_FLAG_SKY_END) != 0u32 {
+        acc.sky_end = next.sky_end
+        acc.mask = acc.mask | FOG_FLAG_SKY_END
+        fm = if inc_fluid { fm | FOG_FLAG_SKY_END } else { fm & (std.u32.MAX ^ FOG_FLAG_SKY_END) }
+    }
+    if (next.mask & FOG_FLAG_CLOUD_END) != 0u32 {
+        acc.cloud_end = next.cloud_end
+        acc.mask = acc.mask | FOG_FLAG_CLOUD_END
+        fm = if inc_fluid { fm | FOG_FLAG_CLOUD_END } else { fm & (std.u32.MAX ^ FOG_FLAG_CLOUD_END) }
+    }
+    if (next.mask & FOG_FLAG_COLOR) != 0u32 {
+        acc.color = next.color
+        acc.color_blend = next.color_blend
+        acc.mask = acc.mask | FOG_FLAG_COLOR
+        fm = if inc_fluid { fm | FOG_FLAG_COLOR } else { fm & (std.u32.MAX ^ FOG_FLAG_COLOR) }
+    }
+    if fm != 0u32 {
+        acc.mask = acc.mask | FOG_FLAG_INCLUDE_FLUID
+    } else {
+        acc.mask = acc.mask & (std.u32.MAX ^ FOG_FLAG_INCLUDE_FLUID)
+    }
+    fm
+}
+
+/// One simulated compiled-section column stored in `SimAtmosphereState`.
+@derive(Copy, Eq)
+pub struct SimRenderedColumn {
+    /// Chunk X coordinate.
+    pub cx: i32
+    /// Chunk Z coordinate.
+    pub cz: i32
+    /// 64-bit compiled-section mask starting at `sections_meta.min_section_y`.
+    pub mask: u64
+}
+
+/// In-memory far-plane, atmosphere, fog, cloud-range, and seam-mask state used by `SimHost`.
+pub struct SimAtmosphereState {
+    /// Base `AtmosphereInfo` snapshot returned by `Gpu.atmosphere_info` (with `active_depth_far` derived).
+    pub info: AtmosphereInfo
+    /// Per-slot active far-plane overrides `(slot, far_blocks)`.
+    pub far_planes: Vec<(u32, f32)>
+    /// Per-slot active fog overrides `(slot, FogOverride)` ordered oldest-to-newest.
+    pub fog_overrides: Vec<(u32, FogOverride)>
+    /// Per-slot active cloud-range overrides `(slot, chunks)`.
+    pub cloud_ranges: Vec<(u32, u32)>
+    /// Metadata for the simulated compiled-section snapshot.
+    pub sections_meta: RenderedSectionsMeta
+    /// Sparse list of simulated non-zero compiled-section column masks.
+    pub sections: Vec<SimRenderedColumn>
+    /// `true` once any simulated mod calls `Gpu.rendered_sections`.
+    pub sections_queried: bool
+}
+
+/// Creates a default empty `SimAtmosphereState` with zero heap allocations.
+pub fn sim_atmo_state_new() -> SimAtmosphereState {
+    let info: AtmosphereInfo = atmosphere_info_empty()
+    info.render_distance = 12u16
+    info.cloud_range = 128u16
+    info.vanilla_depth_far = 2048.0f32
+    info.active_depth_far = 2048.0f32
+    SimAtmosphereState {
+        info: info,
+        far_planes: Vec.new<(u32, f32)>(),
+        fog_overrides: Vec.new<(u32, FogOverride)>(),
+        cloud_ranges: Vec.new<(u32, u32)>(),
+        sections_meta: rendered_sections_meta_empty(),
+        sections: Vec.new<SimRenderedColumn>(),
+        sections_queried: false,
+    }
+}
+
+/// Computes the effective far-plane override (`max` across active simulated mods, `0.0` when unset).
+@budget(max_heap_allocs: 0)
+pub fn sim_atmo_effective_far_plane(st: SimAtmosphereState) -> f32 {
+    let best: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < st.far_planes.len() {
+        let v: f32 = st.far_planes[i].1
+        if v > best {
+            best = v
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Computes the effective cloud-range override (`max` across active simulated mods, `0` when unset).
+@budget(max_heap_allocs: 0)
+pub fn sim_atmo_effective_cloud_range(st: SimAtmosphereState) -> u32 {
+    let best: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.cloud_ranges.len() {
+        let v: u32 = st.cloud_ranges[i].1
+        if v > best {
+            best = v
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Computes the composed `FogOverride` across active simulated mods (latest writer wins per field).
+@budget(max_heap_allocs: 0)
+pub fn sim_atmo_effective_fog(st: SimAtmosphereState) -> FogOverride {
+    let acc: FogOverride = fog_override_empty()
+    let fm: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.fog_overrides.len() {
+        fm = fog_override_merge(mut acc, fm, st.fog_overrides[i].1)
+        i += 1u64
+    }
+    acc
+}
+
+/// Applies `Gpu.set_far_plane` for `slot` on `SimAtmosphereState`.
+pub fn sim_atmo_set_far_plane(mut st: SimAtmosphereState, slot: u32, far_blocks: f32) -> bool {
+    if !far_plane_valid(far_blocks) {
+        return false
+    }
+    let val: f32 = if far_blocks == 0.0f32 { 0.0f32 } else { far_blocks }
+    let i: u64 = 0u64
+    while i < st.far_planes.len() {
+        if st.far_planes[i].0 == slot {
+            if val == 0.0f32 {
+                let _: Option<(u32, f32)> = try { .Some(st.far_planes.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            } else {
+                st.far_planes[i] = (slot, val)
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if val > 0.0f32 {
+        st.far_planes.push((slot, val))
+    }
+    true
+}
+
+/// Applies `Gpu.set_fog_override` for `slot` on `SimAtmosphereState`.
+pub fn sim_atmo_set_fog_override(mut st: SimAtmosphereState, slot: u32, ov: FogOverride) -> bool {
+    if !fog_override_valid(ov) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.fog_overrides.len() {
+        if st.fog_overrides[i].0 == slot {
+            let k: u64 = i
+            let last: u64 = st.fog_overrides.len() - 1u64
+            while k < last {
+                st.fog_overrides[k] = st.fog_overrides[k + 1u64]
+                k += 1u64
+            }
+            let _: Option<(u32, FogOverride)> = try { .Some(st.fog_overrides.pop()?) } catch { NotFound { .. } => .None }
+            break
+        }
+        i += 1u64
+    }
+    if ov.mask != 0u32 {
+        st.fog_overrides.push((slot, ov))
+    }
+    true
+}
+
+/// Applies `Gpu.set_cloud_range` for `slot` on `SimAtmosphereState`.
+pub fn sim_atmo_set_cloud_range(mut st: SimAtmosphereState, slot: u32, chunks: u32) -> bool {
+    let val: u32 = cloud_range_clamp(chunks)
+    let i: u64 = 0u64
+    while i < st.cloud_ranges.len() {
+        if st.cloud_ranges[i].0 == slot {
+            if val == 0u32 {
+                let _: Option<(u32, u32)> = try { .Some(st.cloud_ranges.swap_remove(i)?) } catch { NotFound { .. } => .None }
+            } else {
+                st.cloud_ranges[i] = (slot, val)
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if val > 0u32 {
+        st.cloud_ranges.push((slot, val))
+    }
+    true
+}
+
+/// Returns `AtmosphereInfo` from `SimAtmosphereState` with `active_depth_far` reflecting overrides.
+@budget(max_heap_allocs: 0)
+pub fn sim_atmo_info(st: SimAtmosphereState) -> AtmosphereInfo {
+    let out: AtmosphereInfo = st.info
+    let active: f32 = out.vanilla_depth_far
+    if (out.flags & ATMO_FLAG_BSZP_ZIP) == 0u8 {
+        let fp: f32 = sim_atmo_effective_far_plane(st)
+        if fp > active {
+            active = fp
+        }
+        let cr: u32 = sim_atmo_effective_cloud_range(st)
+        if cr > 0u32 {
+            let cf: f32 = (cr * 16u32).to_f32()
+            if cf > active {
+                active = cf
+            }
+        }
+    }
+    out.active_depth_far = active
+    out.reserved = 0u16
+    out
+}
+
+/// Queries a row-major `(sx, sz)` sub-rectangle of simulated compiled-section masks into `out`.
+pub fn sim_atmo_rendered_sections(
+    mut st: SimAtmosphereState,
+    origin_cx: i32,
+    origin_cz: i32,
+    sx: u32,
+    sz: u32,
+    mut out: [u64],
+) -> RenderedSectionsMeta {
+    st.sections_queried = true
+    let meta: RenderedSectionsMeta = st.sections_meta
+    let count: u64 = rendered_sections_query_count(sx, sz, out.len())
+    if count == 0u64 {
+        meta.written = 0u16
+        return meta
+    }
+    let sx64: u64 = sx.to_u64()
+    let rad: i64 = meta.radius.to_i64()
+    let ccx: i64 = meta.center_cx.to_i64()
+    let ccz: i64 = meta.center_cz.to_i64()
+    let idx: u64 = 0u64
+    while idx < count {
+        let dx: u64 = idx % sx64
+        let dz: u64 = idx / sx64
+        let cx64: i64 = origin_cx.to_i64() + dx.to_i64()
+        let cz64: i64 = origin_cz.to_i64() + dz.to_i64()
+        let mask: u64 = 0u64
+        let rdx: i64 = cx64 - ccx
+        let rdz: i64 = cz64 - ccz
+        if meta.epoch != 0u64 && rdx >= -rad && rdx <= rad && rdz >= -rad && rdz <= rad {
+            let j: u64 = 0u64
+            while j < st.sections.len() {
+                if st.sections[j].cx.to_i64() == cx64 && st.sections[j].cz.to_i64() == cz64 {
+                    mask = st.sections[j].mask
+                    break
+                }
+                j += 1u64
+            }
+        }
+        out[idx] = mask
+        idx += 1u64
+    }
+    meta.written = count.to_u16()
+    meta
+}
+
+/// Clears all far-plane, fog, and cloud-range overrides owned by `slot` in `SimAtmosphereState`.
+pub fn sim_atmo_clear_slot(mut st: SimAtmosphereState, slot: u32) {
+    let _f: bool = sim_atmo_set_far_plane(mut st, slot, 0.0f32)
+    let _g: bool = sim_atmo_set_fog_override(mut st, slot, fog_override_empty())
+    let _c: bool = sim_atmo_set_cloud_range(mut st, slot, 0u32)
+}
+
+/// Sets the base `AtmosphereInfo` snapshot returned by `Gpu.atmosphere_info` on `SimHost`.
+pub fn sim_set_atmosphere_info(s: std.sync.Shared<std.sync.Mutex<SimState>>, info: AtmosphereInfo) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.lod.atmo.info = info
+    })
+}
+
+/// Replaces the simulated compiled-section snapshot returned by `Gpu.rendered_sections` on `SimHost`.
+pub fn sim_set_rendered_sections(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    meta: RenderedSectionsMeta,
+    cols: [SimRenderedColumn],
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let m: RenderedSectionsMeta = meta
+        m.written = 0u16
+        st.lod.atmo.sections_meta = m
+        st.lod.atmo.sections.clear()
+        let i: u64 = 0u64
+        while i < cols.len() {
+            st.lod.atmo.sections.push(cols[i])
+            i += 1u64
+        }
+    })
+}
+
+/// Returns the effective far-plane override (`max` across simulated mods) on `SimHost`.
+pub fn sim_active_far_plane(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> f32 {
+    std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
+        sim_atmo_effective_far_plane(st.lod.atmo)
+    })
+}
+
+/// Returns the composed `FogOverride` across simulated mods on `SimHost`.
+pub fn sim_active_fog_override(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> FogOverride {
+    std.sync.Shared.with_mutex<SimState, FogOverride>(s, |mut st: SimState| -> FogOverride {
+        sim_atmo_effective_fog(st.lod.atmo)
+    })
+}
+
+/// Returns the effective cloud-range override (`max` across simulated mods) on `SimHost`.
+pub fn sim_active_cloud_range(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        sim_atmo_effective_cloud_range(st.lod.atmo)
+    })
+}

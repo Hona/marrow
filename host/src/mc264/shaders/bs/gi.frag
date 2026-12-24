@@ -41,7 +41,7 @@ uint bitRangeMask(int b0, int b1) {
 void main() {
     vec2 uv = clamp(vUv, vec2(0.0), vec2(1.0));
     float rawDepth = textureLod(u1, uv, 0.0).r;
-    if (rawDepth <= 1e-6) {
+    if (rawDepth <= 0.0) {
         outGi = vec4(0.0, 0.0, 0.0, 1.0);
         outDepth = BS_HALF_DEPTH_SKY;
         return;
@@ -49,7 +49,7 @@ void main() {
 
     float p32 = bs.projMat[3][2];
     float p22 = bs.projMat[2][2];
-    float linZ = clamp(p32 / max(rawDepth + p22, 1e-7), 0.01, 45000.0);
+    float linZ = clamp(p32 / max(rawDepth + p22, 1e-9), 0.01, BS_HALF_DEPTH_MAX);
     outDepth = linZ;
 
     // Far-distance early-out (keeps giDepth valid for volumetrics reprojection!).
@@ -138,9 +138,9 @@ void main() {
                 }
 
                 float sd = textureLod(u1, sUv, 0.0).r;
-                if (sd <= 1e-6) continue;
+                if (sd <= 0.0) continue;
 
-                float sz = p32 / max(sd + p22, 1e-7);
+                float sz = p32 / max(sd + p22, 1e-9);
                 vec3 Ps = vec3((sUv * uvToViewA + uvToViewB) * sz, -sz);
                 vec3 delta = Ps - P;
                 float distSq = dot(delta, delta);

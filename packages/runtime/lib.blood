@@ -5086,6 +5086,7 @@ priv fn drain_agent_actions(
             && ck != CFG_CLIENT_COMMAND_REGION
             && ck != CFG_REGISTRY_IDS_STATIC_REGION
             && ck != CFG_REGISTRY_IDS_DYNAMIC_REGION
+            && ck != CFG_RENDERED_SECTIONS_REGION
             && ck != CFG_BLOODSTREAM_GEOM_DRAWN
             && ck != CFG_BLOODSTREAM_GPU_STATS
             && ck != CFG_BLOODSTREAM_ZIP_STATUS
@@ -8951,6 +8952,9 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].gpu_meta_ring_addr = 0u64
     b_sl62[0u64].gpu_meta_ring_len = 0u64
     b_sl62[0u64].gpu_meta_ring_cfg = ""
+    b_sl62[0u64].lod.sections_region_addr = 0u64
+    b_sl62[0u64].lod.sections_region_len = 0u64
+    b_sl62[0u64].lod.sections_region_cfg = ""
     rt_audio_close_all(mut b_sl62[0u64], true)
     let _af_shut: u64 = rt_flush_pending_audio(mut b_sl62[0u64])
     rt_audio_close_all(mut b_sl62[0u64], false)
@@ -11648,6 +11652,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_CLIENT_COMMAND_REGION
         && key != CFG_REGISTRY_IDS_STATIC_REGION
         && key != CFG_REGISTRY_IDS_DYNAMIC_REGION
+        && key != CFG_RENDERED_SECTIONS_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
         && key != CFG_BLOODSTREAM_GPU_STATS
         && key != CFG_BLOODSTREAM_ZIP_STATUS

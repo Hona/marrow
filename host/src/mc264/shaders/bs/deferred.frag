@@ -99,7 +99,7 @@ void upsampleSkyCloudAndVol(vec2 uv, bool wantCloud, bool wantVol, out vec4 outC
     for (int i = 0; i < 4; i++) {
         ivec2 c = clamp(i0 + offs[i], ivec2(0), hMax);
         vec2 cuv = (vec2(c) + 0.5) * invHSz;
-        if (textureLod(u6, cuv, 0.0).r <= 1e-6) {
+        if (textureLod(u6, cuv, 0.0).r <= 0.0) {
             float w = bw[i] + 1e-4;
             if (wantCloud) cSum += texelFetch(u12, c, 0) * w;
             if (wantVol)   vSum += texelFetch(u13, c, 0) * w;
@@ -148,8 +148,8 @@ void upsampleGiAndVol(vec2 uv, float linZ, vec3 N, bool wantGi, bool wantVol, ou
         ivec2 c = clamp(i0 + offs[i], ivec2(0), hMax);
         vec2 cuv = (vec2(c) + 0.5) * invHSz;
         float rd = textureLod(u6, cuv, 0.0).r;
-        if (rd <= 1e-6) continue;
-        float sz = p32 / max(rd + p22, 1e-7);
+        if (rd <= 0.0) continue;
+        float sz = p32 / max(rd + p22, 1e-9);
         float rel = abs(sz - linZ) * invZ;
         if (rel < bestDiff) {
             bestDiff = rel;
@@ -193,8 +193,8 @@ float evalFastAo4(vec2 uv, float linZ, float rotPhi) {
         float a = rotPhi + float(i) * BS_HALF_PI;
         vec2 off = vec2(cos(a) * invAspect, sin(a)) * rad * (0.55 + 0.45 * float(i & 1));
         float rd = textureLod(u6, clamp(uv + off, vec2(0.001), vec2(0.999)), 0.0).r;
-        if (rd <= 1e-6) continue;
-        float dz = linZ - (p32 / max(rd + p22, 1e-7));
+        if (rd <= 0.0) continue;
+        float dz = linZ - (p32 / max(rd + p22, 1e-9));
         if (dz > 0.08 && dz < 2.2) occ += (1.0 - dz * (1.0 / 2.2));
     }
     return clamp(1.0 - occ * 0.18, 0.32, 1.0);
@@ -423,8 +423,8 @@ vec4 traceOpaqueSsr(vec3 worldRel, vec3 R, float rough, float jitter, int maxSte
         if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998) break;
 
         float rd = textureLod(u6, suv, 0.0).r;
-        if (rd > 1e-6) {
-            float sz = p32 / max(rd + p22, 1e-7);
+        if (rd > 0.0) {
+            float sz = p32 / max(rd + p22, 1e-9);
             float dz = clip.w - sz;
             float thick = max((t - tPrev) * 1.50, 0.28) + sz * 0.035;
             if (dz > 0.01 && dz < thick) {
@@ -447,7 +447,7 @@ vec4 traceOpaqueSsr(vec3 worldRel, vec3 R, float rough, float jitter, int maxSte
         if (clip.w <= 0.08) break;
         vec2 suv = (clip.xy / clip.w) * 0.5 + 0.5;
         float rd = textureLod(u6, clamp(suv, vec2(0.0), vec2(1.0)), 0.0).r;
-        float sz = (rd > 1e-6) ? (p32 / max(rd + p22, 1e-7)) : 1e6;
+        float sz = (rd > 0.0) ? (p32 / max(rd + p22, 1e-9)) : 1e6;
         if (clip.w > sz) {
             hi = mid;
             hitUv = suv;
@@ -486,7 +486,7 @@ void main() {
     vec3 moonIrr;
     bsEvalSunMoonIrradiance(sunIrr, moonIrr);
 
-    if (rawDepth <= 1e-6) {
+    if (rawDepth <= 0.0) {
         vec3 rayDir = reconstructRayDir(uv);
         vec3 sky = renderSky(uv, rayDir, sunDir, moonDir, sunIrr);
         sky *= (1.0 - max(blindness, darkness * 0.92));
@@ -926,7 +926,7 @@ void main() {
                 vec4 rc = bs.viewProj * vec4(R, 0.0);
                 if (rc.w > 0.05) {
                     vec2 ruv = (rc.xy / rc.w) * 0.5 + 0.5;
-                    if (ruv.x > 0.0 && ruv.x < 1.0 && ruv.y > 0.0 && ruv.y < 1.0 && textureLod(u6, ruv, 0.0).r <= 1e-6) {
+                    if (ruv.x > 0.0 && ruv.x < 1.0 && ruv.y > 0.0 && ruv.y < 1.0 && textureLod(u6, ruv, 0.0).r <= 0.0) {
                         vec4 cl = textureLod(u12, ruv, 0.0);
                         skyRefl = skyRefl * cl.a + sanitizeHdr(cl.rgb, 16.0);
                     }

@@ -4981,6 +4981,13 @@ priv layer V2tCountingGpu(
     fn lod_set_visible(id: u64, visible: bool, fade: f32) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.lod_set_visible(id, visible, fade) } }
     fn lod_clear() -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.lod_clear() } }
     fn memory_info() -> marrow.GpuMemoryInfo { provide { marrow.SimHost(s) } { marrow.Gpu.memory_info() } }
+    fn set_far_plane(far_blocks: f32) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_far_plane(far_blocks) } }
+    fn atmosphere_info() -> marrow.AtmosphereInfo { provide { marrow.SimHost(s) } { marrow.Gpu.atmosphere_info() } }
+    fn set_fog_override(ov: marrow.FogOverride) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_fog_override(ov) } }
+    fn set_cloud_range(chunks: u32) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_cloud_range(chunks) } }
+    fn rendered_sections(origin_cx: i32, origin_cz: i32, sx: u32, sz: u32, mut out: [u64]) -> marrow.RenderedSectionsMeta {
+        provide { marrow.SimHost(s) } { marrow.Gpu.rendered_sections(origin_cx, origin_cz, sx, sz, mut out) }
+    }
 }
 
 @budget(max_heap_allocs: 0)

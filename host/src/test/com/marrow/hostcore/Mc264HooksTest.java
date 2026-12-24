@@ -5326,11 +5326,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 32, "expected 32 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 63,
-            "expected 63 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 64,
-            "expected 64 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 65, "expected 65 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 64,
+            "expected 64 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 65,
+            "expected 65 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 66, "expected 66 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOG_RENDERER, false), "client targets FogRenderer");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOG_RENDERER, true), "dedicated server skips FogRenderer");
         for (String cls : List.of(
             Mc264Hooks.CLS_ENTITY,
             Mc264Hooks.CLS_SERVER_PLAYER,
@@ -5814,7 +5816,8 @@ public final class Mc264HooksTest {
                                         if (Set.of(
                                             "onLodPrepare", "onBloodstreamMainPass", "getImprovedFogTextures",
                                             "executeSolid", "onLodRenderOpaque", "blitSky",
-                                            "onLodRenderTranslucent", "executeClassicTransparency", "executeOutline"
+                                            "onLodRenderTranslucent", "executeClassicTransparency",
+                                            "onLodRenderTranslucentOit", "executeOit", "executeOutline"
                                         ).contains(n)) {
                                             seq.add(n);
                                         }
@@ -5825,12 +5828,24 @@ public final class Mc264HooksTest {
                         List<String> expected = List.of(
                             "onLodPrepare", "onBloodstreamMainPass", "getImprovedFogTextures",
                             "executeSolid", "onLodRenderOpaque", "blitSky",
-                            "onLodRenderTranslucent", "executeClassicTransparency", "executeOutline"
+                            "onLodRenderTranslucent", "executeClassicTransparency",
+                            "onLodRenderTranslucentOit", "executeOit", "executeOutline"
                         );
                         check(expected.equals(seq),
                             "patched 26.4.1 LevelRenderer.lambda$addMainPass$0 LOD hook order: " + seq);
                         check(Mc264Hooks.patchLevelRendererMainPass(patched, resolver) == null,
                             "patchLevelRendererMainPass is idempotent");
+                    }
+                    if (Mc264Hooks.CLS_CAMERA.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "update", "(Lnet/minecraft/client/DeltaTracker;)V");
+                        check(inv.contains(Mc264Hooks.ADAPTER + ".onCameraDepthFar")
+                            && !inv.contains("java/lang/Math.max"),
+                            "patched 26.4.1 Camera.update redirects Math.max -> onCameraDepthFar: " + inv);
+                    }
+                    if (Mc264Hooks.CLS_FOG_RENDERER.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "updateBuffer", Mc264Hooks.DESC_FOG_UPDATE_BUFFER);
+                        check(inv.contains(Mc264Hooks.ADAPTER + ".onFogUpdateBuffer"),
+                            "patched 26.4.1 FogRenderer.updateBuffer invokes onFogUpdateBuffer: " + inv);
                     }
                     if (Mc264Hooks.CLS_ENTITY.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "startRiding", "(Lnet/minecraft/world/entity/Entity;ZZ)Z");
@@ -6263,6 +6278,12 @@ public final class Mc264HooksTest {
                 "Mc264Adapter exports public static onLodRenderOpaque" + Mc264Hooks.DESC_LOD_RENDER_PASS);
             check(adapterExported.contains("onLodRenderTranslucent" + Mc264Hooks.DESC_LOD_RENDER_PASS),
                 "Mc264Adapter exports public static onLodRenderTranslucent" + Mc264Hooks.DESC_LOD_RENDER_PASS);
+            check(adapterExported.contains("onLodRenderTranslucentOit" + Mc264Hooks.DESC_LOD_RENDER_OIT),
+                "Mc264Adapter exports public static onLodRenderTranslucentOit" + Mc264Hooks.DESC_LOD_RENDER_OIT);
+            check(adapterExported.contains("onCameraDepthFar(FF)F"),
+                "Mc264Adapter exports public static onCameraDepthFar(FF)F");
+            check(adapterExported.contains("onFogUpdateBuffer" + Mc264Hooks.DESC_FOG_UPDATE_BUFFER),
+                "Mc264Adapter exports public static onFogUpdateBuffer" + Mc264Hooks.DESC_FOG_UPDATE_BUFFER);
             testMc264AdapterRegistrationContract(adapterClass, am);
             // Deferred HOOK_CHUNK_GEN writes must never invoke Level/ServerLevel.setBlock (cascading worldgen).
             boolean sawDeferredApply = false;
