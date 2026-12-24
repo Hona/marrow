@@ -517,6 +517,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.clearEmittedRedstone();
         warnedNonMarrowRedstoneSet = false;
         lastTagsServer = null;
+        lastRecipesManager = null;
+        clientVcatPublished = false;
         Minecraft mc = this.client;
         if (!activeSoundVoices.isEmpty()) {
             SoundManager sm = mc != null ? mc.getSoundManager() : null;
@@ -3561,6 +3563,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if ((flags & HostAbi.HOST_FLAG_SPLASH_DONE) == 0 && mc.isGameLoadFinished()) {
                 frame.putInt(HostAbi.HF_HOST_FLAGS, flags | HostAbi.HOST_FLAG_SPLASH_DONE);
             }
+            // In 26.4.1, item Holder.Reference components bind on world/registry sync (mc.level != null).
+            if (!ad.clientVcatPublished && mc.level != null && mc.isGameLoadFinished() && ad.runtime.isInitialized()) {
+                byte[] vcat = Mc264VanillaCatalog.buildVcat();
+                if (vcat != null && ad.runtime.publishVanillaCatalogVcat(vcat)) {
+                    ad.clientVcatPublished = true;
+                }
+            }
         }
         ad.syncLocalCrosshair(mc);
         if (ad.runtime.isInitialized() && remoteOnly && mc.player != null) {
@@ -4669,6 +4678,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final byte[] redstoneActionScratch = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];
     private boolean warnedNonMarrowRedstoneSet;
     private MinecraftServer lastTagsServer;
+    private Object lastRecipesManager;
+    private boolean clientVcatPublished;
 
     private static <T> Map<Long, long[]> collectRegistryTags(Registry<T> reg) {
         Map<Long, long[]> out = new HashMap<>();
@@ -4721,6 +4732,26 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         byte[] mtag = HostCoreRuntime.encodeMtagV1(blocks, items, fluids, entities, biomes);
         if (runtime.publishVanillaTagsMtag(mtag)) {
             lastTagsServer = srv;
+        }
+    }
+
+    private void publishVanillaCatalogAndRecipesIfNeeded(MinecraftServer srv) {
+        if (srv == null || !runtime.isInitialized()) {
+            return;
+        }
+        Object rm = srv.getRecipeManager();
+        if (rm == null || rm == lastRecipesManager || srv.overworld() == null) {
+            return;
+        }
+        byte[] vcat = Mc264VanillaCatalog.buildVcat();
+        if (vcat == null) {
+            return;
+        }
+        runtime.publishVanillaCatalogVcat(vcat);
+        byte[] mrc2 = Mc264VanillaCatalog.buildMrc2(srv, HostAbi.MC_26_4_1);
+        if (mrc2 != null && runtime.publishVanillaRecipesMrc2(mrc2)) {
+            lastRecipesManager = rm;
+            runtime.diagnostics().info("VANILLA_CATALOG_OK", "Published VCAT=" + vcat.length + " B, MRC2=" + mrc2.length + " B");
         }
     }
 
@@ -4822,6 +4853,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.redstoneMirrorRing();
             ad.runtime.redstoneActionRing();
             ad.publishVanillaTagsIfNeeded(srv);
+            ad.publishVanillaCatalogAndRecipesIfNeeded(srv);
             ad.syncWatchedRedstone();
             if (ad.runtime.activeHooksMask() != 0L) {
                 ad.streamEntityMirror(srv);
@@ -4860,6 +4892,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.warnedNonMarrowRedstoneSet = false;
         ad.hadPublishedWorldProbe = false;
         ad.lastTagsServer = null;
+        ad.lastRecipesManager = null;
         ad.damageTypeByHash = null;
         ad.server = null;
         ad.runtime.resetNetC2sDrainSchedule();

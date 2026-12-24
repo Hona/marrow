@@ -4292,14 +4292,31 @@ priv fn svc_lazy_load_ui_sprite(
     }
 
     let empty: [u8; 0] = []
-    let byte_len: i64 = clot_slots_copy_asset(addrs, lens, gens, sprite_key, mut empty)
+    let lookup_key: u64 = sprite_key
+    let byte_len: i64 = clot_slots_copy_asset(addrs, lens, gens, lookup_key, mut empty)
+    if byte_len == CLOT_COPY_MISS {
+        let alt_opt: Option<u64> = if ah != 0u64 {
+            let aux_bx_a: std.Box<RtGlAux> = rt_box_take<RtGlAux>(ah)
+            defer rt_box_put<RtGlAux>(ah, move aux_bx_a)
+            let aux_sl_a: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx_a)
+            rt_gl_aux_sync_sprite_atlas_cache(mut aux_sl_a[0u64], addrs, lens, gens)
+            atlas_cache_lookup_vfs_alias(mut aux_sl_a[0u64].sprite_atlas_cache, addrs, lens, sprite_key)
+        } else {
+            let tmp_a: SlotAtlasCache = slot_atlas_cache_new()
+            atlas_cache_lookup_vfs_alias(mut tmp_a, addrs, lens, sprite_key)
+        }
+        if alt_opt is .Some(alt_key) {
+            lookup_key = alt_key
+            byte_len = clot_slots_copy_asset(addrs, lens, gens, lookup_key, mut empty)
+        }
+    }
     if byte_len == CLOT_COPY_STALE {
         return SVC_SPRITE_LOAD_STALE
     }
     if byte_len > 0i64 && byte_len.to_u64() <= UI_LAZY_SPRITE_MAX_PNG_BYTES {
         let want: u64 = byte_len.to_u64()
         let buf: Vec<u8> = Vec.filled<u8>(want, 0u8)
-        let rc: i64 = clot_slots_copy_asset(addrs, lens, gens, sprite_key, mut buf.view_of_mut())
+        let rc: i64 = clot_slots_copy_asset(addrs, lens, gens, lookup_key, mut buf.view_of_mut())
         if rc == CLOT_COPY_STALE {
             return SVC_SPRITE_LOAD_STALE
         }

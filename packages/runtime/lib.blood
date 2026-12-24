@@ -5377,13 +5377,91 @@ priv fn slot_atlas_new() -> SlotAtlas {
 priv struct SlotAtlasCache {
     priv slots: Vec<SlotAtlas>
     priv decode_count: u32
+    priv alias_ready: bool
+    priv alias_to_vfs: Map<u64, u64>
 }
 
 priv fn slot_atlas_cache_new() -> SlotAtlasCache {
     SlotAtlasCache {
         slots: Vec.new<SlotAtlas>()
         decode_count: 0u32
+        alias_ready: false
+        alias_to_vfs: Map.new<u64, u64>()
     }
+}
+
+// Computes the alternate `xxh64(..., 0)` key between `assets/<ns>/<rest>` and `<ns>:<rest>`
+// with zero heap allocation so `OP_UI_SPRITE` resolves both standalone fused VFS keys and
+// `assets/<ns>/...` paths used by ported mods (such as JEI and Ender IO).
+priv fn vfs_sprite_alias_hash(raw: [u8]) -> Option<u64> {
+    let n: u64 = raw.len()
+    if n > 8u64 && rt_bytes_starts_with(raw, 0u64, "assets/") {
+        let ns_end: u64 = 7u64
+        while ns_end < n && raw[ns_end] != '/' {
+            ns_end += 1u64
+        }
+        if ns_end <= 7u64 || ns_end + 1u64 >= n {
+            return .None
+        }
+        let h: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+        h.update(raw[7u64..ns_end])
+        let sep: [u8; 1] = [':']
+        h.update(sep)
+        h.update(raw[ns_end + 1u64..n])
+        return .Some(h.finish())
+    }
+    let col: u64 = 0u64
+    while col < n && raw[col] != ':' {
+        if raw[col] == '/' {
+            return .None
+        }
+        col += 1u64
+    }
+    if col == 0u64 || col + 1u64 >= n {
+        return .None
+    }
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+    let pfx: [u8] = "assets/"
+    h.update(pfx)
+    h.update(raw[0u64..col])
+    let slash: [u8; 1] = ['/']
+    h.update(slash)
+    h.update(raw[col + 1u64..n])
+    .Some(h.finish())
+}
+
+priv fn atlas_cache_lookup_vfs_alias(
+    mut cache: SlotAtlasCache,
+    addrs: [u64; 256],
+    lens: [u64; 256],
+    sprite_key: u64,
+) -> Option<u64> needs { sys.SysC } {
+    if sprite_key == 0u64 {
+        return .None
+    }
+    if !cache.alias_ready {
+        cache.alias_ready = true
+        let list_vec: Vec<u8> = clot_slots_build_asset_list(addrs, lens, 0u64)
+        let raw: [u8] = list_vec.view_of()
+        let s: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= raw.len() {
+            if i == raw.len() || raw[i] == 0u8 {
+                if i > s + 4u64 && rt_bytes_starts_with(raw, i - 4u64, ".png") {
+                    let entry: [u8] = raw[s..i]
+                    if vfs_sprite_alias_hash(entry) is .Some(alt) {
+                        let orig: u64 = std.hash.xxh64(entry, 0u64)
+                        if alt != 0u64 && orig != 0u64 && cache.alias_to_vfs.lookup(alt) is .None {
+                            cache.alias_to_vfs.insert(alt, orig)
+                        }
+                    }
+                }
+                s = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    cache.alias_to_vfs.lookup(sprite_key)
 }
 
 priv fn atlas_cache_ensure_slots(mut cache: SlotAtlasCache) {
@@ -5572,6 +5650,11 @@ priv fn atlas_parse_manifest_bytes(mut slot: SlotAtlas, raw: [u8]) fails { std.j
                                 slot.sprite_index.insert(path.clone(), ridx)
                                 if key_hash != 0u64 {
                                     slot.sprite_key_index.insert(key_hash, ridx)
+                                }
+                                if vfs_sprite_alias_hash(path) is .Some(alt_hash) {
+                                    if alt_hash != 0u64 && slot.sprite_key_index.lookup(alt_hash) is .None {
+                                        slot.sprite_key_index.insert(alt_hash, ridx)
+                                    }
                                 }
                                 slot.sprite_paths.push(move path)
                                 slot.sprite_rects.push(rect)
@@ -5969,14 +6052,24 @@ priv fn preload_clot_priority_icons(
 /// front; every other sprite is uploaded the first time a screen draws it.
 priv fn is_extra_gui_sprite_path(p: str) -> bool {
     let raw: [u8] = p
-    if !p.ends_with(".png") || !rt_bytes_starts_with(raw, 0u64, "assets/") {
+    if !p.ends_with(".png") {
         return false
     }
-    let ns_end: u64 = 7u64
-    while ns_end < raw.len() && raw[ns_end] != '/' {
-        ns_end += 1u64
+    if rt_bytes_starts_with(raw, 0u64, "assets/") {
+        let ns_end: u64 = 7u64
+        while ns_end < raw.len() && raw[ns_end] != '/' {
+            ns_end += 1u64
+        }
+        return ns_end > 7u64 && rt_bytes_starts_with(raw, ns_end, "/textures/gui/")
     }
-    ns_end > 7u64 && rt_bytes_starts_with(raw, ns_end, "/textures/gui/")
+    let col: u64 = 0u64
+    while col < raw.len() && raw[col] != ':' {
+        if raw[col] == '/' {
+            return false
+        }
+        col += 1u64
+    }
+    col > 0u64 && rt_bytes_starts_with(raw, col, ":textures/gui/")
 }
 
 priv fn ui_preload_icon_limit() -> u32 {

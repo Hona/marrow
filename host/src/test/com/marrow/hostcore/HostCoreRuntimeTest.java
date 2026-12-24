@@ -56,6 +56,7 @@ public final class HostCoreRuntimeTest {
             testTrackV4TerrainHelpersAndFogEncoding(tmp);
             testOnWorldSaveSyncsWorldDirConfig(tmp);
             testClotSlotLimit256AndOrderIndependentPackHash(tmp);
+            testEncodeVcatV1DeterministicAndValidated();
             testIssue155LiveSdkHostBridges(tmp);
             testIssue153CmdNetSendRoutingAndRoundTrip(tmp);
             testIssues172And173RemoteClientAndInventoryMirror(tmp);
@@ -1101,6 +1102,58 @@ public final class HostCoreRuntimeTest {
         } finally {
             rt.shutdown();
         }
+    }
+
+    private static void testEncodeVcatV1DeterministicAndValidated() {
+        byte[] empty = HostCoreRuntime.encodeVcatV1(List.of());
+        ByteBuffer eb = ByteBuffer.wrap(empty).order(ByteOrder.LITTLE_ENDIAN);
+        checkEq(16, empty.length, "empty VCAT length");
+        checkEq(0x54414356, eb.getInt(0), "empty VCAT magic");
+        checkEq(1, eb.getShort(4) & 0xFFFF, "empty VCAT version");
+        checkEq(0, eb.getShort(6) & 0xFFFF, "empty VCAT flags");
+        checkEq(0, eb.getInt(8), "empty VCAT count");
+        checkEq(16, eb.getInt(12), "empty VCAT total_bytes");
+
+        List<HostCoreRuntime.VcatEntry> in = List.of(
+            new HostCoreRuntime.VcatEntry(HostCoreRuntime.VCAT_KIND_FLUID, 0, -5, "minecraft:water", "Water", ""),
+            new HostCoreRuntime.VcatEntry(HostCoreRuntime.VCAT_KIND_ITEM, 1, 1561, "minecraft:diamond_sword", "Diamond Sword", "minecraft:combat"),
+            new HostCoreRuntime.VcatEntry(HostCoreRuntime.VCAT_KIND_ITEM, 500, -1, "minecraft:apple", "Apple", null),
+            new HostCoreRuntime.VcatEntry((byte) 9, 64, 0, "minecraft:bad_kind", "Bad", ""),
+            new HostCoreRuntime.VcatEntry(HostCoreRuntime.VCAT_KIND_ITEM, 64, 0, "", "Empty", "")
+        );
+        byte[] raw = HostCoreRuntime.encodeVcatV1(in);
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        checkEq(0x54414356, bb.getInt(0), "VCAT magic");
+        checkEq(1, bb.getShort(4) & 0xFFFF, "VCAT version");
+        checkEq(0, bb.getShort(6) & 0xFFFF, "VCAT flags");
+        checkEq(3, bb.getInt(8), "VCAT valid entry count");
+        checkEq(raw.length, bb.getInt(12), "VCAT total_bytes");
+        // Sorted by (kind, id): apple, diamond_sword, water.
+        int p = 16;
+        checkEq(0, bb.get(p) & 0xFF, "entry0 kind item");
+        checkEq(255, bb.get(p + 1) & 0xFF, "entry0 maxStack clamped to 255");
+        int id0 = bb.getShort(p + 2) & 0xFFFF;
+        int nm0 = bb.getShort(p + 4) & 0xFFFF;
+        int tb0 = bb.getShort(p + 6) & 0xFFFF;
+        checkEq(0, bb.getInt(p + 8), "entry0 maxDamage clamped to 0");
+        checkEq(Xxh64.hash("minecraft:apple"), bb.getLong(p + 12), "entry0 xxh64");
+        checkEq("minecraft:apple", new String(raw, p + 20, id0, StandardCharsets.UTF_8), "entry0 id");
+        checkEq("Apple", new String(raw, p + 20 + id0, nm0, StandardCharsets.UTF_8), "entry0 name");
+        checkEq(0, tb0, "entry0 empty tab");
+        p += 20 + id0 + nm0 + tb0;
+        int id1 = bb.getShort(p + 2) & 0xFFFF;
+        int nm1 = bb.getShort(p + 4) & 0xFFFF;
+        int tb1 = bb.getShort(p + 6) & 0xFFFF;
+        checkEq(1561, bb.getInt(p + 8), "entry1 maxDamage");
+        checkEq("minecraft:combat", new String(raw, p + 20 + id1 + nm1, tb1, StandardCharsets.UTF_8), "entry1 tab");
+        p += 20 + id1 + nm1 + tb1;
+        checkEq(1, bb.get(p) & 0xFF, "entry2 kind fluid");
+        checkEq(1, bb.get(p + 1) & 0xFF, "entry2 maxStack clamped to 1");
+        int id2 = bb.getShort(p + 2) & 0xFFFF;
+        int nm2 = bb.getShort(p + 4) & 0xFFFF;
+        int tb2 = bb.getShort(p + 6) & 0xFFFF;
+        checkEq(raw.length, p + 20 + id2 + nm2 + tb2, "VCAT no trailing bytes");
+        checkEq(Xxh64.hash("minecraft:smithing"), HostCoreRuntime.vanillaRecipeCategoryHash(7), "smithing category hash");
     }
 
     private static byte[] buildClotWithMmet(int mcCode, long requiredPackHash) throws IOException {

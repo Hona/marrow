@@ -7692,6 +7692,30 @@ test "v245_op_ui_sprite_lazy_loads_vfs_and_atlas_and_caches_misses" {
         assert is_extra_gui_sprite_path("assets/a_mod_nobody_listed/textures/gui/panel.png")
         assert !is_extra_gui_sprite_path("assets/a_mod_nobody_listed/textures/item/textures/gui/a.png")
         assert !is_extra_gui_sprite_path("assets/a_mod_nobody_listed/textures/gui/panel.png.mcmeta")
+        assert is_extra_gui_sprite_path("jei:textures/gui/sprites/recipe_arrow.png")
+        assert !is_extra_gui_sprite_path("jei:textures/item/foo.png")
+
+        // 6. OP_UI_SPRITE aliases between assets/<ns>/<rest> and <ns>:<rest> in both directions.
+        let cb3: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb3.add_asset("jei:textures/gui/sprites/tab.png", standalone_png.view_of())
+        cb3.add_asset("assets/laserio/textures/gui/node.png", standalone_png.view_of())
+        let img3: Vec<u8> = cb3.finish()
+        let clot_addr3: u64 = test_alloc_copy(img3.view_of())
+        defer RtC.mrt_free(clot_addr3)
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+        b3.clot_addrs[0u64] = clot_addr3
+        b3.clot_lens[0u64] = img3.len()
+        rt_slot_put<HostBridge>(bh, move b3)
+        let k_jei_assets: u64 = content.id_hash_full("assets/jei/textures/gui/sprites/tab.png")
+        let k_lio_colon: u64 = content.id_hash_full("laserio:textures/gui/node.png")
+        assert marrow.encode_ui_sprite_req(mut req, k_jei_assets, src, dst, 0xFFFFFFFFu32)
+        assert svc_dispatch_ui_bytes_aux(mut ctx, bh, ah, marrow.OP_UI_SPRITE, req, out_addr, 4u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 1u8
+        assert marrow.encode_ui_sprite_req(mut req, k_lio_colon, src, dst, 0xFFFFFFFFu32)
+        assert svc_dispatch_ui_bytes_aux(mut ctx, bh, ah, marrow.OP_UI_SPRITE, req, out_addr, 4u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 1u8
         assert !is_extra_gui_sprite_path("assets//textures/gui/panel.png")
         assert !is_extra_gui_sprite_path("data/a_mod_nobody_listed/textures/gui/panel.png")
         assert is_extra_gui_sprite_path("assets/laserio/textures/gui/buttons/settings.png")

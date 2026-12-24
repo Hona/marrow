@@ -251,8 +251,22 @@ public final class HostCoreRuntime {
      */
     public static final String CFG_SHADER_BLOCK_STATES_REGION = "shader.block_states_region";
 
+    /** Native config key carrying lowercase hex of the host-exported vanilla {@code VCAT} v1 registry catalog. */
+    public static final String CFG_VANILLA_CATALOG_VCAT_HEX = "ui.vanilla_catalog_vcat_hex";
+
     /** Native config key carrying lowercase hex of host-exported vanilla {@code MRC2} recipes. */
     public static final String CFG_VANILLA_RECIPES_MRC2_HEX = "ui.vanilla_recipes_mrc2_hex";
+
+    /** {@code VCAT} v1 entry kind for registered items. */
+    public static final byte VCAT_KIND_ITEM = 0;
+    /** {@code VCAT} v1 entry kind for registered source fluids. */
+    public static final byte VCAT_KIND_FLUID = 1;
+    private static final int VCAT_V1_MAGIC = 0x54414356;
+    private static final int VCAT_V1_HEADER_BYTES = 16;
+    private static final int VCAT_V1_ENTRY_BYTES = 20;
+
+    /** Immutable host-extracted item or fluid entry for {@code VCAT} v1 encoding. */
+    public record VcatEntry(byte kind, int maxStack, int maxDamage, String id, String displayName, String tabId) {}
 
     /** Native config key carrying lowercase hex of host-exported vanilla {@code MTAG} item tags. */
     public static final String CFG_VANILLA_TAGS_MTAG_HEX = "ui.vanilla_tags_mtag_hex";
@@ -7293,6 +7307,121 @@ public final class HostCoreRuntime {
         return setConfig(0L, CFG_VANILLA_TAGS_MTAG_HEX, toLowerHex(mtag)) == 0;
     }
 
+    /**
+     * Publishes a {@code VCAT} v1 vanilla registry catalog to {@value #CFG_VANILLA_CATALOG_VCAT_HEX},
+     * deduplicating identical payloads across client and integrated-server startup.
+     */
+    public boolean publishVanillaCatalogVcat(byte[] vcat) {
+        if (shutdownDone || vcat == null || vcat.length < VCAT_V1_HEADER_BYTES) {
+            return false;
+        }
+        if (vcat.length > MAX_VANILLA_TAGS_MTAG_BYTES) {
+            diagRing.warn("VANILLA_VCAT_TOO_LARGE", "Skipped VCAT publish bytes=" + vcat.length);
+            return false;
+        }
+        if (!backend.isBound()) {
+            return false;
+        }
+        long digest = Xxh64.hash(vcat, 0, vcat.length, 0L);
+        int count = (vcat[8] & 0xFF) | ((vcat[9] & 0xFF) << 8) | ((vcat[10] & 0xFF) << 16) | ((vcat[11] & 0xFF) << 24);
+        synchronized (vcatPublishLock) {
+            if (hasPublishedVcat && lastVcatEntryCount == count && lastVcatHash == digest) {
+                return true;
+            }
+            if (setConfig(0L, CFG_VANILLA_CATALOG_VCAT_HEX, toLowerHex(vcat)) != 0) {
+                return false;
+            }
+            hasPublishedVcat = true;
+            lastVcatEntryCount = count;
+            lastVcatHash = digest;
+            return true;
+        }
+    }
+
+    /**
+     * Publishes a compact {@code MRC2} v2 vanilla recipe graph to {@value #CFG_VANILLA_RECIPES_MRC2_HEX}.
+     */
+    public boolean publishVanillaRecipesMrc2(byte[] mrc2) {
+        if (shutdownDone || mrc2 == null || mrc2.length < MRCP2_COMPACT_MIN) {
+            return false;
+        }
+        if (mrc2.length > MAX_VANILLA_TAGS_MTAG_BYTES) {
+            diagRing.warn("VANILLA_RECIPES_TOO_LARGE", "Skipped MRC2 publish bytes=" + mrc2.length);
+            return false;
+        }
+        if (!backend.isBound()) {
+            return false;
+        }
+        return setConfig(0L, CFG_VANILLA_RECIPES_MRC2_HEX, toLowerHex(mrc2)) == 0;
+    }
+
+    /**
+     * Encodes {@code entries} into the deterministic little-endian {@code VCAT} v1 wire format
+     * consumed by {@code packages/runtime/world.blood} and JEI.
+     */
+    public static byte[] encodeVcatV1(List<VcatEntry> entries) {
+        if (entries == null || entries.isEmpty()) {
+            byte[] empty = new byte[VCAT_V1_HEADER_BYTES];
+            Xxh64.putLe32(empty, 0, VCAT_V1_MAGIC);
+            empty[4] = 1;
+            Xxh64.putLe32(empty, 12, VCAT_V1_HEADER_BYTES);
+            return empty;
+        }
+        record Enc(byte kind, byte maxStack, int maxDamage, long hash, byte[] id, byte[] name, byte[] tab, String idStr) {}
+        List<Enc> valid = new ArrayList<>(entries.size());
+        long total = VCAT_V1_HEADER_BYTES;
+        for (VcatEntry e : entries) {
+            if (e == null || (e.kind() != VCAT_KIND_ITEM && e.kind() != VCAT_KIND_FLUID) || e.id() == null || e.id().isEmpty()) {
+                continue;
+            }
+            byte[] idb = e.id().getBytes(StandardCharsets.UTF_8);
+            byte[] nameb = (e.displayName() != null ? e.displayName() : "").getBytes(StandardCharsets.UTF_8);
+            byte[] tabb = (e.tabId() != null ? e.tabId() : "").getBytes(StandardCharsets.UTF_8);
+            if (idb.length == 0 || idb.length > 0xFFFF || nameb.length > 0xFFFF || tabb.length > 0xFFFF) {
+                continue;
+            }
+            long h = Xxh64.hash(idb, 0, idb.length, 0L);
+            if (h == 0L) {
+                continue;
+            }
+            long next = total + VCAT_V1_ENTRY_BYTES + idb.length + nameb.length + tabb.length;
+            if (next > MAX_VANILLA_TAGS_MTAG_BYTES) {
+                break;
+            }
+            int ms = Math.max(1, Math.min(255, e.maxStack()));
+            int md = Math.max(0, e.maxDamage());
+            valid.add(new Enc(e.kind(), (byte) ms, md, h, idb, nameb, tabb, e.id()));
+            total = next;
+        }
+        valid.sort(Comparator.comparingInt(Enc::kind).thenComparing(Enc::idStr));
+        byte[] out = new byte[(int) total];
+        Xxh64.putLe32(out, 0, VCAT_V1_MAGIC);
+        out[4] = 1;
+        out[5] = 0;
+        out[6] = 0;
+        out[7] = 0;
+        Xxh64.putLe32(out, 8, valid.size());
+        Xxh64.putLe32(out, 12, (int) total);
+        int p = VCAT_V1_HEADER_BYTES;
+        for (Enc e : valid) {
+            out[p] = e.kind();
+            out[p + 1] = e.maxStack();
+            out[p + 2] = (byte) (e.id().length & 0xFF);
+            out[p + 3] = (byte) ((e.id().length >>> 8) & 0xFF);
+            out[p + 4] = (byte) (e.name().length & 0xFF);
+            out[p + 5] = (byte) ((e.name().length >>> 8) & 0xFF);
+            out[p + 6] = (byte) (e.tab().length & 0xFF);
+            out[p + 7] = (byte) ((e.tab().length >>> 8) & 0xFF);
+            Xxh64.putLe32(out, p + 8, e.maxDamage());
+            putLe64(out, p + 12, e.hash());
+            p += VCAT_V1_ENTRY_BYTES;
+            System.arraycopy(e.id(), 0, out, p, e.id().length); p += e.id().length;
+            System.arraycopy(e.name(), 0, out, p, e.name().length); p += e.name().length;
+            System.arraycopy(e.tab(), 0, out, p, e.tab().length); p += e.tab().length;
+        }
+        return out;
+    }
+
     private final class SidebandRing {
         private final String cfgKey;
         private final String tag;
@@ -8039,6 +8168,9 @@ public final class HostCoreRuntime {
                 return Xxh64.hash("minecraft:campfire_cooking");
             case 6:
                 return Xxh64.hash("minecraft:stonecutting");
+            case 7:
+            case 8:
+                return Xxh64.hash("minecraft:smithing");
             default:
                 return 0L;
         }
