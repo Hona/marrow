@@ -23,7 +23,7 @@ namespace marrow
 pub const SDK_V2_SERVICE_COUNT: u32 = abi_vtable.SVC_COUNT
 
 /// Sentinel `player_id` selecting the local client player in `WorldRead.player_pos`,
-/// `WorldRead.player_dim`, and `WorldWrite.close_screen`. Server hooks should pass an
+/// `WorldRead.player_dim`, `WorldRead.player_name`, and `WorldWrite.close_screen`. Server hooks should pass an
 /// explicit player entity ID (for example `ev.player_id`).
 pub const LOCAL_PLAYER_ID: u32 = 0u32
 
@@ -950,6 +950,9 @@ pub shareable service WorldRead {
     /// Returns the latest server-sampled movement input for `rider` (`ServerPlayer.getLastClientInput()`),
     /// or `rider_input_empty()` when `rider` is absent or not a player.
     fn rider_input(rider: ai.EntityId) -> RiderInput
+    /// Returns the stable profile name of `player_id` (no team prefix or formatting codes),
+    /// or `""` when absent or unnamed. Pass `LOCAL_PLAYER_ID` (`0`) for the local player.
+    fn player_name(player_id: u32) -> str
 }
 
 /// Maximum number of passenger seats a mod entity may declare (`16`, matching `content.MAX_ENTITY_SEATS`).

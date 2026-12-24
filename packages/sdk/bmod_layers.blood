@@ -2746,6 +2746,16 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         decode_rider_input(out[0u64..n]) ?? rider_input_empty()
     }
+    fn player_name(player_id: u32) -> str {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return ""
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        // Fits 1-byte tag + 4-byte length + 64-byte mirrored UTF-8 profile name without heap allocation.
+        let stack_out: [u8; 69] = [0u8; 69]
+        bmod_call_opt_str_with_buf(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_NAME, req, "", mut stack_out, 256u64)
+    }
 }
 
 // ---------------------------------------------------------------------------

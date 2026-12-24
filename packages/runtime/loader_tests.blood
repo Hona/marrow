@@ -661,15 +661,16 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 174u32
+        assert total_ops == 175u32
 
-        // Contiguous WorldRead opcodes through OP_WR_RIDER_INPUT (0x0714) and bounds check at 0x0715.
+        // Contiguous WorldRead opcodes through OP_WR_PLAYER_NAME (0x0715) and bounds check at 0x0716.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_PASSENGERS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_RIDER_INPUT) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0715u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_NAME) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0716u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_POSE (0x081E) and bounds check at 0x081F.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -10472,5 +10473,111 @@ test "cap_save_grants_save_only_and_denies_world_write" {
         assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, s_hud, marrow.OP_SAVE_SAVE_BLOB, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
         assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, s_hud, marrow.OP_SAVE_LOAD_BLOB, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
         assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, s_hud, marrow.OP_SAVE_MARK_DIRTY, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+test "world_read_player_name_mem1_and_vtable_round_trip" {
+    provide { sys.SysC, RtC } {
+        let em_len: u64 = dual_ring_total_bytes(4096u64)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let in_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        assert em_addr != 0u64 && f_addr != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+        assert dual_ring_init(em_addr, 4096u64)
+
+        let p_local: u64 = (1u64 << 32u64) | 7u64
+        let p_remote: u64 = (1u64 << 32u64) | 11u64
+        let p_blank: u64 = (1u64 << 32u64) | 12u64
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.frame_addr = f_addr
+        b.local_player_entity_id = p_local
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_len}")
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer {
+            let _dropped: bool = rt_slot_try_drop<HostBridge>(bh)
+        }
+
+        // Before any MEM1 batch arrives, LOCAL_PLAYER_ID and remote IDs return "".
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.player_name(marrow.LOCAL_PLAYER_ID) == ""
+            assert marrow.WorldRead.player_name(7u32) == ""
+        }
+
+        // Push MEM1 batch with 3 players, XP trailer, and profile name trailer.
+        let batch: [u8; 320] = [0u8; 320]
+        let fl: u16 = world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR
+            | world_mirror.MEM1_FLAG_COMMIT_PLAYERS
+            | world_mirror.MEM1_FLAG_HAS_PLAYER_XP
+            | world_mirror.MEM1_FLAG_HAS_PLAYER_NAMES
+        assert world_mirror.encode_entity_mirror_header(mut batch, 0u64, fl, 3u16, 0u32, 42u32)
+        assert world_mirror.encode_entity_mirror_player(mut batch, 16u64, p_local, 1u64, 2u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        assert world_mirror.encode_entity_mirror_player(mut batch, 80u64, p_remote, 3u64, 4u64, 5.0f64, 64.0f64, 5.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        assert world_mirror.encode_entity_mirror_player(mut batch, 144u64, p_blank, 5u64, 6u64, 9.0f64, 64.0f64, 9.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        assert world_mirror.encode_entity_mirror_player_xp(mut batch, 208u64, 5i32, 0.25f32, 60i32)
+        assert world_mirror.encode_entity_mirror_player_xp(mut batch, 220u64, 1i32, 0.0f32, 7i32)
+        assert world_mirror.encode_entity_mirror_player_xp(mut batch, 232u64, 0i32, 0.0f32, 0i32)
+        let pos: u64 = 244u64
+        let w1: u64 = world_mirror.encode_entity_mirror_player_name(mut batch, pos, "Steve")
+        assert w1 == 6u64
+        pos += w1
+        let w2: u64 = world_mirror.encode_entity_mirror_player_name(mut batch, pos, "Alex_99")
+        assert w2 == 8u64
+        pos += w2
+        let w3: u64 = world_mirror.encode_entity_mirror_player_name(mut batch, pos, "")
+        assert w3 == 1u64
+        pos += w3
+        assert dual_ring_push(em_addr, batch[0u64..pos])
+
+        let caps: u64 = abi_vtable.SVC_BIT_WORLD_READ
+        let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        // Vtable dispatch for LOCAL_PLAYER_ID -> tag=1, len=5, "Steve".
+        raw_write_u32(in_addr, marrow.LOCAL_PLAYER_ID)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_NAME, in_addr, 4u32, out_addr, 69u32, 0u64, bh) == 10i32
+        let got: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..10u64])
+        assert got[0u64] == 1u8 && wire.get_u32_le(got, 1u64) == 5u32
+        assert (std.bytes.to_str(got[5u64..10u64]) ?? "") == "Steve"
+
+        // Vtable dispatch for remote player 11 -> tag=1, len=7, "Alex_99".
+        raw_write_u32(in_addr, 11u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_NAME, in_addr, 4u32, out_addr, 69u32, 0u64, bh) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..12u64])
+        assert got[0u64] == 1u8 && wire.get_u32_le(got, 1u64) == 7u32
+        assert (std.bytes.to_str(got[5u64..12u64]) ?? "") == "Alex_99"
+
+        // Unnamed (12) and missing (999) players -> tag=0 (1 byte).
+        raw_write_u32(in_addr, 12u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_NAME, in_addr, 4u32, out_addr, 69u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..1u64])
+        assert got[0u64] == 0u8
+        raw_write_u32(in_addr, 999u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_NAME, in_addr, 4u32, out_addr, 69u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..1u64])
+        assert got[0u64] == 0u8
+
+        // Error paths: bad arg len, undersized output buffer, and denied capability.
+        raw_write_u32(in_addr, 11u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_NAME, in_addr, 3u32, out_addr, 69u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_NAME, in_addr, 8u32, out_addr, 69u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_NAME, in_addr, 4u32, out_addr, 11u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_NAME, in_addr, 4u32, out_addr, 69u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Direct RuntimeWorldRead checks (including explicit local entity id 7 and missing 999).
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.player_name(marrow.LOCAL_PLAYER_ID) == "Steve"
+            assert marrow.WorldRead.player_name(7u32) == "Steve"
+            assert marrow.WorldRead.player_name(11u32) == "Alex_99"
+            assert marrow.WorldRead.player_name(12u32) == ""
+            assert marrow.WorldRead.player_name(999u32) == ""
+        }
     }
 }

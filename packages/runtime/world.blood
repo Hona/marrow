@@ -4011,6 +4011,30 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_rider_input(mut b_sl[0u64], rider)
     }
+    fn player_name(player_id: u32) -> str {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_name(mut b_sl[0u64], player_id)
+    }
+}
+
+priv fn rtw_player_name(mut b: HostBridge, player_id: u32) -> str needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+        let .Some(p) = world_mirror.get_player(b.world_mirror.players, eid) else {
+            return ""
+        }
+        return world_mirror.player_name_str(p)
+    }
+    if player_id == marrow.LOCAL_PLAYER_ID && b.sim.local_player_name.len() > 0u64 {
+        return b.sim.local_player_name.clone()
+    }
+    let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
+        return ""
+    }
+    b.sim.players[idx].name.clone()
 }
 
 priv fn rtw_entity_passengers(mut b: HostBridge, vehicle: ai.EntityId, mut out: [ai.EntityId]) -> u32 needs { sys.SysC } {

@@ -2383,3 +2383,37 @@ test "entity riding, seats, rider_input codec, entity_set_pose, and event_target
     let .Some((pos, yaw, pitch)) = sim_entity_pose(s, veh) else { assert false; return }
     assert pos.x == 12.5f64 && pos.y == 65.0f64 && pos.z == -3.25f64 && yaw == 90.0f32 && pitch == -5.0f32
 }
+
+test "sim_host_world_read_player_name_local_explicit_and_missing" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let _e1: ai.EntityId = sim_add_player(s, 7u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    provide { SimHost(s) } {
+        assert WorldRead.player_name(LOCAL_PLAYER_ID) == ""
+        assert WorldRead.player_name(7u32) == ""
+        assert WorldRead.player_name(999u32) == ""
+    }
+    sim_set_player_name(s, LOCAL_PLAYER_ID, "Steve")
+    sim_set_player_name(s, 7u32, "Alex")
+    sim_set_player_name(s, 999u32, "Ghost")
+    provide { SimHost(s) } {
+        assert WorldRead.player_name(LOCAL_PLAYER_ID) == "Steve"
+        assert WorldRead.player_name(7u32) == "Alex"
+        assert WorldRead.player_name(999u32) == ""
+    }
+    // Clearing LOCAL_PLAYER_ID resets both local_player_name and an explicit id=0 SimPlayer.
+    let _e0: ai.EntityId = sim_add_player(s, LOCAL_PLAYER_ID, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    sim_set_player_name(s, LOCAL_PLAYER_ID, "Noor")
+    provide { SimHost(s) } {
+        assert WorldRead.player_name(LOCAL_PLAYER_ID) == "Noor"
+    }
+    sim_set_player_name(s, LOCAL_PLAYER_ID, "")
+    provide { SimHost(s) } {
+        assert WorldRead.player_name(LOCAL_PLAYER_ID) == ""
+    }
+    // Prefix schema hashes remain accepted.
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0xB0DCC11B2FC9317Au64)
+    assert is_compatible_sdk_schema_hash(0xADA51886094E9D5Du64)
+    assert !is_compatible_sdk_schema_hash(0u64)
+}

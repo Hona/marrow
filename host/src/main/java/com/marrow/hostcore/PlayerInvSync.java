@@ -1091,6 +1091,36 @@ public final class PlayerInvSync {
         return true;
     }
 
+    /**
+     * Encodes one length-prefixed {@code MEM1} player profile name record
+     * ({@code name_len: u8} in {@code 0..=64} followed by {@code name_len} valid UTF-8 bytes)
+     * into {@code dst} at {@code off}. Lone UTF-16 surrogates are stripped and names longer than
+     * {@link #PLAYER_NAME_MAX_BYTES} are clamped on a UTF-8 code-point boundary.
+     *
+     * @return bytes written ({@code 1..=65}), or {@code 0} if {@code dst} cannot hold the record
+     */
+    public static int encodePlayerName(String name, byte[] dst, int off) {
+        if (dst == null || off < 0 || off >= dst.length) {
+            return 0;
+        }
+        if (name == null || name.isEmpty()) {
+            dst[off] = 0;
+            return 1;
+        }
+        String sanitized = ComponentInternBridge.hasLoneSurrogate(name) ? stripLoneSurrogates(name) : name;
+        byte[] raw = sanitized.getBytes(StandardCharsets.UTF_8);
+        int nlen = clampUtf8Prefix(raw, 0, raw.length);
+        int need = 1 + nlen;
+        if (dst.length - off < need) {
+            return 0;
+        }
+        dst[off] = (byte) nlen;
+        if (nlen > 0) {
+            System.arraycopy(raw, 0, dst, off + 1, nlen);
+        }
+        return need;
+    }
+
     private static void setNameBytes(PlayerEntry e, String name) {
         Arrays.fill(e.name, (byte) 0);
         if (name == null || name.isEmpty()) {

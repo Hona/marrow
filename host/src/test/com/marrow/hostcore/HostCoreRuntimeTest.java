@@ -57,6 +57,7 @@ public final class HostCoreRuntimeTest {
             testIssue153CmdNetSendRoutingAndRoundTrip(tmp);
             testIssues172And173RemoteClientAndInventoryMirror(tmp);
             testIssue163AgentBlockStateProbes(tmp);
+            testIssue193Mem1PlayerNameEncoding();
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1419,6 +1420,40 @@ public final class HostCoreRuntimeTest {
         } finally {
             rt.shutdown();
         }
+    }
+
+    private static void testIssue193Mem1PlayerNameEncoding() {
+        byte[] buf = new byte[128];
+        checkEq(0, PlayerInvSync.encodePlayerName("Steve", null, 0), "null dst rejected");
+        checkEq(0, PlayerInvSync.encodePlayerName("Steve", buf, -1), "negative off rejected");
+        checkEq(0, PlayerInvSync.encodePlayerName("Steve", buf, buf.length), "oob off rejected");
+        checkEq(0, PlayerInvSync.encodePlayerName("Steve", new byte[5], 0), "undersized dst rejected");
+
+        checkEq(1, PlayerInvSync.encodePlayerName(null, buf, 0), "null name encodes empty");
+        checkEq(0, buf[0] & 0xFF, "null name len is 0");
+        checkEq(1, PlayerInvSync.encodePlayerName("", buf, 3), "empty name encodes 1 byte");
+        checkEq(0, buf[3] & 0xFF, "empty name len is 0");
+
+        int w = PlayerInvSync.encodePlayerName("Alex_42", buf, 10);
+        checkEq(8, w, "ASCII name encodes 1 + 7 bytes");
+        checkEq(7, buf[10] & 0xFF, "ASCII name len is 7");
+        checkEq("Alex_42", new String(buf, 11, 7, StandardCharsets.UTF_8), "ASCII name round-trip");
+
+        String exact64 = "a".repeat(64);
+        checkEq(65, PlayerInvSync.encodePlayerName(exact64, buf, 0), "64-byte name fits exactly");
+        checkEq(64, buf[0] & 0xFF, "64-byte name len is 64");
+        checkEq(exact64, new String(buf, 1, 64, StandardCharsets.UTF_8), "64-byte name round-trip");
+
+        // 62 ASCII bytes + 4-byte emoji (U+1F525) must clamp cleanly to 62 bytes.
+        String overEmoji = "b".repeat(62) + "\uD83D\uDD25";
+        checkEq(63, PlayerInvSync.encodePlayerName(overEmoji, buf, 0), "emoji at boundary clamped");
+        checkEq(62, buf[0] & 0xFF, "emoji clamped len is 62");
+        checkEq("b".repeat(62), new String(buf, 1, 62, StandardCharsets.UTF_8), "emoji clamped prefix intact");
+
+        // Lone UTF-16 surrogates are stripped.
+        String lone = "St\uD800eve\uDC00";
+        checkEq(6, PlayerInvSync.encodePlayerName(lone, buf, 0), "lone surrogates stripped");
+        checkEq("Steve", new String(buf, 1, 5, StandardCharsets.UTF_8), "sanitized name matches");
     }
 
     private static void testIssue155LiveSdkHostBridges(Path tmp) throws Exception {

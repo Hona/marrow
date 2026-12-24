@@ -1159,6 +1159,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         let ep: [ai.EntityId; 2] = [ai.ENTITY_NULL; 2]
                         assert WorldRead.entity_passengers(ai.EntityId { bits: 9u64 }, mut ep) == 0u32
                         assert WorldRead.rider_input(ai.EntityId { bits: 9u64 }) == rider_input_empty()
+                        assert WorldRead.player_name(0u32) == ""
                     },
                     8u32 => {
                         WorldWrite.set_block(0i32, 0i32, 0i32, 0i32, 1u32)

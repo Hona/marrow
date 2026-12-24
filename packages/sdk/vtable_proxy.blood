@@ -3555,6 +3555,15 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_rider_input_locked(st, rider)
         })
     }
+    fn player_name(player_id: u32) -> str {
+        std.sync.Shared.with_mutex<SimState, str>(s, |mut st: SimState| -> str {
+            if player_id == LOCAL_PLAYER_ID && st.local_player_name.len() > 0u64 {
+                return st.local_player_name.clone()
+            }
+            let .Some(i) = find_player_idx(st, player_id) else { return "" }
+            st.players[i].name.clone()
+        })
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {

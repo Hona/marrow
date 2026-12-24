@@ -1100,6 +1100,13 @@ pub const MEM1_FLAG_HAS_PLAYER_XP: u16 = 1u16 << 3u16
 /// `MEM1` header flag bit 4: a 4-byte count header plus `inv_count` 1,024-byte player inventory records follow.
 pub const MEM1_FLAG_HAS_PLAYER_INV: u16 = 1u16 << 4u16
 
+/// `MEM1` header flag bit 5: `player_count` length-prefixed UTF-8 player profile name records
+/// (`name_len: u8` in `0..=64` followed by `name_len` UTF-8 bytes) follow all earlier sections.
+pub const MEM1_FLAG_HAS_PLAYER_NAMES: u16 = 1u16 << 5u16
+
+/// Maximum byte size of one `MEM1` player profile name trailer record (`1` length byte + `64` UTF-8 bytes).
+pub const MEM1_PLAYER_NAME_MAX_RECORD_BYTES: u64 = 1u64 + PLAYER_NAME_MAX_BYTES
+
 /// Fixed little-endian byte size of one trailing `MEM1` passenger-link record (`16` bytes).
 pub const MEM1_PASSENGER_LINK_BYTES: u64 = 16u64
 
@@ -1299,14 +1306,35 @@ pub fn encode_entity_mirror_player_inv(
     true
 }
 
+/// Writes one length-prefixed `MEM1` player profile name trailer record (`name_len: u8` + UTF-8 bytes,
+/// clamped to the longest valid UTF-8 prefix of at most `PLAYER_NAME_MAX_BYTES` bytes) at `off` in `dst`.
+/// Returns the number of bytes written (`1..=65`), or `0` if `dst` is too short.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_player_name(mut dst: [u8], off: u64, name: str) -> u64 {
+    let raw: [u8] = name
+    let n: u64 = clamp_utf8_prefix(raw)
+    let need: u64 = 1u64 + n
+    if off > dst.len() || dst.len() - off < need {
+        return 0u64
+    }
+    dst[off] = n.to_u8()
+    let i: u64 = 0u64
+    while i < n {
+        dst[off + 1u64 + i] = raw[i]
+        i += 1u64
+    }
+    need
+}
+
 /// Validates and decodes one `MEM1` batch frame into `em` and `pm`.
 ///
 /// Rejects malformed magic, truncated/trailing bytes, or counts exceeding `MAX_PLAYERS` /
 /// `MAX_ENTITIES`. Individual records with `entity_id == 0` or non-finite floats are skipped
 /// cleanly without aborting the batch. Existing player inventory `slots`, `inv_gen`, and
 /// `name` are preserved when updating poses for the same UUID. Optional trailing XP
-/// (`MEM1_FLAG_HAS_PLAYER_XP`) and per-player inventory (`MEM1_FLAG_HAS_PLAYER_INV`)
-/// sections are applied after the entity records when their flag bits are set.
+/// (`MEM1_FLAG_HAS_PLAYER_XP`), per-player inventory (`MEM1_FLAG_HAS_PLAYER_INV`), and
+/// player profile name (`MEM1_FLAG_HAS_PLAYER_NAMES`) sections are applied after the
+/// entity records when their flag bits are set.
 pub fn decode_entity_mirror_batch(
     mut em: EntityMirror,
     mut pm: PlayerMirror,
@@ -1330,6 +1358,7 @@ pub fn decode_entity_mirror_batch(
     let has_passengers: bool = (flags & MEM1_FLAG_HAS_PASSENGERS) != 0u16
     let has_xp: bool = (flags & MEM1_FLAG_HAS_PLAYER_XP) != 0u16
     let has_inv: bool = (flags & MEM1_FLAG_HAS_PLAYER_INV) != 0u16
+    let has_names: bool = (flags & MEM1_FLAG_HAS_PLAYER_NAMES) != 0u16
     let expected: u64 = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES
     let link_count: u64 = 0u64
     if has_passengers {
@@ -1355,6 +1384,20 @@ pub fn decode_entity_mirror_batch(
             return .None
         }
         expected += MEM1_PLAYER_INV_HEADER_BYTES + inv_count * MEM1_PLAYER_INV_BYTES
+    }
+    if has_names {
+        let ni: u64 = 0u64
+        while ni < pc {
+            if expected >= raw.len() {
+                return .None
+            }
+            let nlen: u64 = raw[expected].to_u64()
+            if nlen > PLAYER_NAME_MAX_BYTES || raw.len() - (expected + 1u64) < nlen {
+                return .None
+            }
+            expected += 1u64 + nlen
+            ni += 1u64
+        }
     }
     if raw.len() != expected {
         return .None
@@ -1481,6 +1524,18 @@ pub fn decode_entity_mirror_batch(
             }
             cur += MEM1_PLAYER_INV_BYTES
             ii += 1u64
+        }
+    }
+    if has_names {
+        let ni: u64 = 0u64
+        while ni < pc {
+            let nlen: u64 = raw[cur].to_u64()
+            let eid: u64 = player_eids[ni]
+            if eid != 0u64 {
+                let _name_ok: bool = set_player_name_bytes(mut pm, eid, raw[cur + 1u64..cur + 1u64 + nlen])
+            }
+            cur += 1u64 + nlen
+            ni += 1u64
         }
     }
     .Some(EntityMirrorBatchHeader { flags, player_count, entity_count, tick })

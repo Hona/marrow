@@ -968,6 +968,28 @@ pub fn set_player_xp(
     true
 }
 
+/// Updates the mirrored UTF-8 profile name for an existing player keyed by `entity_id`,
+/// clamping to the longest valid UTF-8 prefix of at most `PLAYER_NAME_MAX_BYTES` (`64`) bytes.
+/// Returns `false` if `entity_id` is absent.
+@budget(max_heap_allocs: 0)
+pub fn set_player_name_bytes(mut pm: PlayerMirror, entity_id: u64, raw: [u8]) -> bool {
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return false
+    }
+    let du: u64 = pm.table[ti].dense_idx.to_u64()
+    if du >= pm.count {
+        return false
+    }
+    let n: u64 = clamp_utf8_prefix(raw)
+    let i: u64 = 0u64
+    while i < PLAYER_NAME_MAX_BYTES {
+        pm.players[du].name[i] = if i < n { raw[i] } else { 0u8 }
+        i += 1u64
+    }
+    pm.players[du].name_len = n.to_u8()
+    true
+}
+
 /// Decodes a little-endian `PlayerSnapshot` starting at offset `0` in `raw`.
 @budget(max_heap_allocs: 0)
 pub fn decode_player_snapshot(mut pm: PlayerMirror, raw: [u8]) -> bool {

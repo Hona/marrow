@@ -175,11 +175,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MEM1_FLAG_HAS_PASSENGERS = 1 << 2;
     private static final int MEM1_FLAG_HAS_PLAYER_XP = 1 << 3;
     private static final int MEM1_FLAG_HAS_PLAYER_INV = 1 << 4;
+    private static final int MEM1_FLAG_HAS_PLAYER_NAMES = 1 << 5;
     private static final int MEM1_PASSENGER_LINK_BYTES = 16;
     private static final int MEM1_HEADER_BYTES = 16;
     private static final int MEM1_PLAYER_BYTES = 64;
     private static final int MEM1_ENTITY_BYTES = 136;
     private static final int MEM1_PLAYER_XP_BYTES = 12;
+    private static final int MEM1_PLAYER_NAME_MAX_RECORD_BYTES = 1 + PlayerInvSync.PLAYER_NAME_MAX_BYTES;
     private static final int MEM1_PLAYER_INV_HEADER_BYTES = 4;
     private static final int MEM1_PLAYER_INV_BYTES = 16 + PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES;
     private static final int MEM1_MAX_PLAYERS = 256;
@@ -1101,7 +1103,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean first = true;
         do {
             int pc = first ? pCount : 0;
-            int playerBytes = pc * (MEM1_PLAYER_BYTES + MEM1_PLAYER_XP_BYTES);
+            int playerBytes = pc * (MEM1_PLAYER_BYTES + MEM1_PLAYER_XP_BYTES + MEM1_PLAYER_NAME_MAX_RECORD_BYTES);
             int maxE = Math.min(
                 MEM1_MAX_ENTITIES_PER_BATCH,
                 Math.max(0, (MEM1_TARGET_BATCH_BYTES - MEM1_HEADER_BYTES - playerBytes) / MEM1_ENTITY_BYTES)
@@ -1109,9 +1111,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             int ec = Math.min(maxE, totalEntities - cursor);
             int batchFlags = first ? (MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS) : 0;
             if (pc > 0) {
-                batchFlags |= MEM1_FLAG_HAS_PLAYER_XP;
+                batchFlags |= MEM1_FLAG_HAS_PLAYER_XP | MEM1_FLAG_HAS_PLAYER_NAMES;
             }
-            int totalLen = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES + pc * MEM1_PLAYER_XP_BYTES;
             putLe32(buf, 0, MEM1_MAGIC);
             putLe16(buf, 4, batchFlags);
             putLe16(buf, 6, pc);
@@ -1182,7 +1183,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 putLe32(buf, pos + 8, p.totalExperience);
                 pos += MEM1_PLAYER_XP_BYTES;
             }
-            if (!runtime.publishEntityMirrorBatch(buf, 0, totalLen)) {
+            for (int i = 0; i < pc; i++) {
+                Player p = players.get(i);
+                // Player.getScoreboardName() returns getGameProfile().name() (stable profile name, no formatting).
+                int written = PlayerInvSync.encodePlayerName(p.getScoreboardName(), buf, pos);
+                if (written <= 0) {
+                    buf[pos] = 0;
+                    written = 1;
+                }
+                pos += written;
+            }
+            if (!runtime.publishEntityMirrorBatch(buf, 0, pos)) {
                 break;
             }
             cursor += ec;

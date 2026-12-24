@@ -1348,6 +1348,8 @@ pub struct SimPlayer {
     pub uuid_hi: u64
     /// Low 64 bits of the player's UUID.
     pub uuid_lo: u64
+    /// Simulated stable profile name (no team prefix or formatting codes).
+    pub name: str
     /// Current dimension identifier.
     pub dim: i32
     /// Current world-space position.
@@ -1412,6 +1414,7 @@ pub fn SimPlayer.new(id: u32, dim: i32, pos: Vec3d, entity_id: ai.EntityId) -> S
         id
         uuid_hi: 0x4D52_5750_0000_0000u64 | id.to_u64()
         uuid_lo: std.hash.xxh64("player", id.to_u64())
+        name: ""
         dim
         pos
         yaw: 0.0f32
@@ -1534,6 +1537,8 @@ pub struct SimState {
     pub pitch: f32
     /// Simulated active dimension ID (`0` Overworld, `-1` Nether, `1` End).
     pub dim: i32
+    /// Simulated local player profile name returned for `WorldRead.player_name(LOCAL_PLAYER_ID)`.
+    pub local_player_name: str
     /// 512-bit bitmap of currently held GLFW-compatible keys.
     pub keys_down: [u64; 8]
     /// 512-bit bitmap of keys tapped on the current frame (cleared by `sim_advance_frame`).
@@ -1872,6 +1877,7 @@ pub fn SimState.new() -> SimState {
         yaw: 0.0f32
         pitch: 0.0f32
         dim: 0i32
+        local_player_name: ""
         keys_down: [0u64; 8]
         keys_tapped: [0u64; 8]
         prev_keys_down: [0u64; 8]
@@ -2486,6 +2492,21 @@ pub fn sim_add_player(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u
         let eid: ai.EntityId = ai.EntityWorld.spawn(mut st.entities, 0u32, dim, pos.x, pos.y, pos.z, 0.3f32, 1.8f32, 20.0f32)
         st.players.push(SimPlayer.new(player_id, dim, pos, eid))
         eid
+    })
+}
+
+/// Sets the simulated profile name returned by `WorldRead.player_name(player_id)` on `SimHost`.
+/// Pass `LOCAL_PLAYER_ID` (`0`) to set the local player's name (even without `sim_add_player`).
+/// Ignored for non-zero `player_id` when no matching simulated player exists.
+pub fn sim_set_player_name(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u32, name: str) {
+    let owned: str = name.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if player_id == LOCAL_PLAYER_ID {
+            st.local_player_name = owned.clone()
+        }
+        if find_player_idx(st, player_id) is .Some(i) {
+            st.players[i].name = owned.clone()
+        }
     })
 }
 

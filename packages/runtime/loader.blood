@@ -5543,6 +5543,17 @@ priv fn svc_dispatch_world_read(
         let out_buf: [u8; 4] = [0u8; 4]
         let _ok: bool = marrow.encode_rider_input(mut out_buf, ri)
         svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_WR_PLAYER_NAME {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let name: str = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.player_name(pid)
+        }
+        if name.len() == 0u64 {
+            svc_reply_u8(out_ptr, out_cap, 0u8)
+        } else {
+            svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, name)
+        }
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

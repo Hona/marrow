@@ -2340,6 +2340,89 @@ test "MEM1 optional player XP and inventory trailers decode, clamp, and reject t
     assert gp1_new.xp_level == 0i32 && gp1_new.xp_progress == 0.0f32 && gp1_new.xp_total == 0i32 && gp1_new.inv_gen == 0u32
 }
 
+test "MEM1 player names trailer round-trips, clamps UTF-8, preserves on omit, and rejects malformed" {
+    let em: EntityMirror = EntityMirror.new()
+    let pm: PlayerMirror = PlayerMirror.new()
+    let p1: u64 = (1u64 << 32u64) | 31u64
+    let p2: u64 = (1u64 << 32u64) | 32u64
+
+    // 16 + 2*64 + 2*12 + (1+5) + (1+0) = 175 bytes.
+    let buf: [u8; 256] = [0u8; 256]
+    let fl: u16 = MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS | MEM1_FLAG_HAS_PLAYER_XP | MEM1_FLAG_HAS_PLAYER_NAMES
+    assert encode_entity_mirror_header(mut buf, 0u64, fl, 2u16, 0u32, 9u32)
+    assert encode_entity_mirror_player(mut buf, 16u64, p1, 101u64, 102u64, 1.0f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32, 0i32, 0u8, GAME_MODE_SURVIVAL)
+    assert encode_entity_mirror_player(mut buf, 80u64, p2, 201u64, 202u64, 3.0f64, 64.0f64, 4.0f64, 0.0f32, 0.0f32, 0i32, 1u8, GAME_MODE_CREATIVE)
+    assert encode_entity_mirror_player_xp(mut buf, 144u64, 12i32, 0.5f32, 200i32)
+    assert encode_entity_mirror_player_xp(mut buf, 156u64, 0i32, 0.0f32, 0i32)
+    let w1: u64 = encode_entity_mirror_player_name(mut buf, 168u64, "Steve")
+    assert w1 == 6u64
+    let w2: u64 = encode_entity_mirror_player_name(mut buf, 168u64 + w1, "")
+    assert w2 == 1u64
+    let total: u64 = 168u64 + w1 + w2
+    assert total == 175u64
+
+    // Undersized encode destination returns 0.
+    let tiny: [u8; 5] = [0u8; 5]
+    assert encode_entity_mirror_player_name(mut tiny, 0u64, "Steve") == 0u64
+
+    // Truncated and trailing-byte batches are rejected.
+    assert decode_entity_mirror_batch(mut em, mut pm, buf[0u64..168u64]) is .None
+    assert decode_entity_mirror_batch(mut em, mut pm, buf[0u64..total - 1u64]) is .None
+    assert decode_entity_mirror_batch(mut em, mut pm, buf[0u64..total + 1u64]) is .None
+
+    // Valid batch applies XP and names.
+    assert decode_entity_mirror_batch(mut em, mut pm, buf[0u64..total]).is_some()
+    let .Some(gp1) = get_player(pm, p1) else { assert false; return }
+    assert player_name_str(gp1) == "Steve" && gp1.xp_level == 12i32
+    let .Some(gp2) = get_player(pm, p2) else { assert false; return }
+    assert player_name_str(gp2) == ""
+
+    // Subsequent batch without MEM1_FLAG_HAS_PLAYER_NAMES preserves existing name for same UUID.
+    let no_name: [u8; 80] = [0u8; 80]
+    assert encode_entity_mirror_header(mut no_name, 0u64, MEM1_FLAG_BEGIN_TICK_CLEAR, 1u16, 0u32, 10u32)
+    assert encode_entity_mirror_player(mut no_name, 16u64, p1, 101u64, 102u64, 2.0f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32, 0i32, 0u8, GAME_MODE_SURVIVAL)
+    assert decode_entity_mirror_batch(mut em, mut pm, no_name).is_some()
+    let .Some(gp1_keep) = get_player(pm, p1) else { assert false; return }
+    assert player_name_str(gp1_keep) == "Steve"
+
+    // Multi-byte UTF-8 name over 64 bytes clamps cleanly on a code-point boundary (63 'a' + 2-byte 'e-acute' -> 63).
+    let long_name: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{00E9}"
+    assert long_name.len() == 65u64
+    let lbuf: [u8; 160] = [0u8; 160]
+    assert encode_entity_mirror_header(mut lbuf, 0u64, MEM1_FLAG_HAS_PLAYER_NAMES, 1u16, 0u32, 11u32)
+    assert encode_entity_mirror_player(mut lbuf, 16u64, p1, 101u64, 102u64, 2.0f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32, 0i32, 0u8, GAME_MODE_SURVIVAL)
+    let lw: u64 = encode_entity_mirror_player_name(mut lbuf, 80u64, long_name)
+    assert lw == 64u64
+    assert decode_entity_mirror_batch(mut em, mut pm, lbuf[0u64..80u64 + lw]).is_some()
+    let .Some(gp1_long) = get_player(pm, p1) else { assert false; return }
+    assert gp1_long.name_len == 63u8
+
+    // Over-cap wire length byte (65 > 64) is rejected.
+    let bad_len: [u8; 146] = [0u8; 146]
+    assert encode_entity_mirror_header(mut bad_len, 0u64, MEM1_FLAG_HAS_PLAYER_NAMES, 1u16, 0u32, 12u32)
+    assert encode_entity_mirror_player(mut bad_len, 16u64, p1, 101u64, 102u64, 2.0f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32, 0i32, 0u8, GAME_MODE_SURVIVAL)
+    bad_len[80u64] = 65u8
+    assert decode_entity_mirror_batch(mut em, mut pm, bad_len) is .None
+
+    // Invalid UTF-8 bytes in wire payload clamp to longest valid UTF-8 prefix.
+    let bad_utf8: [u8; 84] = [0u8; 84]
+    assert encode_entity_mirror_header(mut bad_utf8, 0u64, MEM1_FLAG_HAS_PLAYER_NAMES, 1u16, 0u32, 13u32)
+    assert encode_entity_mirror_player(mut bad_utf8, 16u64, p1, 101u64, 102u64, 2.0f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32, 0i32, 0u8, GAME_MODE_SURVIVAL)
+    bad_utf8[80u64] = 3u8
+    bad_utf8[81u64] = 0x41u8
+    bad_utf8[82u64] = 0x42u8
+    bad_utf8[83u64] = 0xFFu8
+    assert decode_entity_mirror_batch(mut em, mut pm, bad_utf8).is_some()
+    let .Some(gp1_u) = get_player(pm, p1) else { assert false; return }
+    assert player_name_str(gp1_u) == "AB"
+
+    // UUID identity change clears the stored name; missing entity returns false.
+    assert !set_player_name_bytes(mut pm, 9999u64, "Ghost")
+    assert upsert_player_pose(mut pm, p1, 303u64, 304u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, GAME_MODE_SURVIVAL)
+    let .Some(gp1_reset) = get_player(pm, p1) else { assert false; return }
+    assert player_name_str(gp1_reset) == ""
+}
+
 test "entity_raycast handles hits, misses, ignore_id, and non-finite inputs" {
     let em: EntityMirror = EntityMirror.new()
     assert entity_raycast(em, 0i32, 0.0f64, 65.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 20.0f64, 0u64) is .None
