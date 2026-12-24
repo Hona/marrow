@@ -725,12 +725,19 @@ public final class Mc264TerrainHooks {
                 String desc = mm.methodType().stringValue();
                 if ("setSectionMesh".equals(name) && setMeshDesc.equals(desc)) {
                     matched[0] = true;
-                    cb.transformMethod(mm, appendVoidStatic(CD_ACCEL, "bumpMeshUploadEpoch"));
+                    MethodTypeDesc repDesc = MethodTypeDesc.ofDescriptor("(Lnet/minecraft/client/renderer/chunk/SectionMesh;)V");
+                    cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                        if (el instanceof ReturnInstruction ri && ri.opcode() == Opcode.ARETURN) {
+                            code.dup();
+                            code.invokestatic(CD_ACCEL, "onSectionMeshReplaced", repDesc);
+                        }
+                        code.with(el);
+                    }));
                     return;
                 }
                 if ("reset".equals(name) && "()V".equals(desc)) {
                     matched[1] = true;
-                    cb.transformMethod(mm, appendVoidStatic(CD_ACCEL, "bumpMeshUploadEpoch"));
+                    cb.transformMethod(mm, appendVoidStatic(CD_ACCEL, "bumpMeshAndOccEpoch"));
                     return;
                 }
                 if ("vertexBufferUploadCallback".equals(name) && vbCbDesc.equals(desc)) {
@@ -868,7 +875,7 @@ public final class Mc264TerrainHooks {
                     }
                     if ("close".equals(name) && "()V".equals(desc)) {
                         matched[4] = true;
-                        cb.transformMethod(mm, prependVoidStatic(CD_ACCEL, "bumpMeshUploadEpoch"));
+                        cb.transformMethod(mm, prependVoidStatic(CD_ACCEL, "bumpMeshAndOccEpoch"));
                         return;
                     }
                 }

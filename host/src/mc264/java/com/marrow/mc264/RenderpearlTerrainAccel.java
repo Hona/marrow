@@ -182,6 +182,8 @@ public final class RenderpearlTerrainAccel {
     public static final boolean DISABLE_BUCKET_SLABS = DISABLED.contains("bucket_slabs") || DISABLED.contains("all");
     /** Ablation flag: {@code frustum_pad}. */
     public static final boolean DISABLE_FRUSTUM_PAD = DISABLED.contains("frustum_pad") || DISABLED.contains("all");
+    /** Ablation flag: {@code sw_occ_gate}. */
+    public static final boolean DISABLE_SW_OCC_GATE = DISABLED.contains("sw_occ_gate") || DISABLED.contains("all");
 
     /** Monotonic epoch bumped whenever {@code LevelRenderer.visibleSections} is modified. */
     public static volatile long visibleSectionsEpoch = 1L;
@@ -189,10 +191,13 @@ public final class RenderpearlTerrainAccel {
     public static volatile long meshUploadEpoch = 1L;
     /** Monotonic epoch bumped whenever any {@code SectionUpdateTracker} entry becomes dirty. */
     public static volatile long dirtyMutationEpoch = 1L;
+    /** Monotonic epoch bumped whenever an existing opaque section occluder may shrink or vanish. */
+    public static volatile long occInvalidateEpoch = 1L;
 
     private static final VarHandle VH_VIS_EPOCH;
     private static final VarHandle VH_MESH_EPOCH;
     private static final VarHandle VH_DIRTY_EPOCH;
+    private static final VarHandle VH_OCC_INV_EPOCH;
 
     /** Latest snapshot of animated {@link SpriteContents} referenced by visible terrain sections. */
     public static volatile Object[] visibleAnimatedSprites = new Object[0];
@@ -262,6 +267,10 @@ public final class RenderpearlTerrainAccel {
     // ~0.85 deg per-side clip-space guard band applied only while actively rotating (0 on static).
     private static final float FRUSTUM_PAD_SCALE = 0.97f;
     private static final int STATIC_UNPAD_FRAMES = 4;
+    private static final int OCC_STATIC_STALE_REFRESH = 32;
+    private static final long MIN_FRAME_EMA_NS = 50_000L;
+    private static final long MAX_FRAME_EMA_NS = 100_000_000L;
+    private static final long DEFAULT_SW_OCC_EST_NS = 500_000L;
     private static final float DEG_TO_RAD = (float) (Math.PI / 180.0);
     private static final float INV_15 = 1.0f / 15.0f;
 
@@ -341,6 +350,10 @@ public final class RenderpearlTerrainAccel {
     private static long statLastOccCulled;
     private static long statLastOccQuads;
     private static long statLastOccBoxes;
+    private static long statOccRuns;
+    private static long statOccReuses;
+    private static long statOccSkips;
+    private static long statOccNanos;
     private static long statLastQuadsTotal;
     private static long statLastQuadsCulled;
     private static long statLastQuadsUnassigned;
@@ -374,6 +387,8 @@ public final class RenderpearlTerrainAccel {
                 RenderpearlTerrainAccel.class, "meshUploadEpoch", long.class);
             VH_DIRTY_EPOCH = lookup.findStaticVarHandle(
                 RenderpearlTerrainAccel.class, "dirtyMutationEpoch", long.class);
+            VH_OCC_INV_EPOCH = lookup.findStaticVarHandle(
+                RenderpearlTerrainAccel.class, "occInvalidateEpoch", long.class);
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
@@ -430,11 +445,40 @@ public final class RenderpearlTerrainAccel {
         VH_DIRTY_EPOCH.getAndAdd(1L);
     }
 
+    /** Atomically increments {@link #occInvalidateEpoch}. */
+    public static void bumpOccInvalidateEpoch() {
+        VH_OCC_INV_EPOCH.getAndAdd(1L);
+    }
+
+    /** Hook for {@code RenderSection.reset} and {@code UberGpuBuffer.close}. */
+    public static void bumpMeshAndOccEpoch() {
+        VH_OCC_INV_EPOCH.getAndAdd(1L);
+        VH_MESH_EPOCH.getAndAdd(1L);
+    }
+
+    /**
+     * Hook before {@code areturn} of {@code RenderSection.setSectionMesh}.
+     * Invalidates cached {@code sw_occ} depth only when replacing an existing occluder mesh
+     * (not when a brand-new {@code UNCOMPILED} section finishes compiling).
+     */
+    public static void onSectionMeshReplaced(SectionMesh oldMesh) {
+        if (oldMesh instanceof CompiledSectionMesh && oldMesh instanceof MetaHolder mh) {
+            MeshMeta meta = (MeshMeta) mh.marrow$getMeta();
+            if (meta != null && meta.occMask != 0) {
+                bumpOccInvalidateEpoch();
+            }
+        } else if (oldMesh == CompiledSectionMesh.EMPTY && hasAnyAllOpaqueSection) {
+            bumpOccInvalidateEpoch();
+        }
+        bumpMeshUploadEpoch();
+    }
+
     /** Invalidates cached draw lists and dirty-scan state on level/geometry reset. */
     public static void onLevelReset() {
         bumpVisibleSectionsEpoch();
         bumpMeshUploadEpoch();
         bumpDirtyMutationEpoch();
+        bumpOccInvalidateEpoch();
         DRAW.invalidateCache();
         DRAW.resetAnimIds();
         synchronized (ALL_OPAQUE_LOCK) {
@@ -494,6 +538,8 @@ public final class RenderpearlTerrainAccel {
             ? (statRebuildCpuNanos / 1000.0) / statRebuilds : 0.0;
         double avgUpUs = statRebuilds > 0
             ? (statRebuildUploadNanos / 1000.0) / statRebuilds : 0.0;
+        double avgOccUs = statOccRuns > 0
+            ? (statOccNanos / 1000.0) / statOccRuns : 0.0;
         long lHits = STAT_LIGHT_HITS.get();
         long lMiss = STAT_LIGHT_MISSES.get();
         double lightHitPct = (lHits + lMiss) > 0 ? (100.0 * lHits) / (lHits + lMiss) : 0.0;
@@ -501,6 +547,7 @@ public final class RenderpearlTerrainAccel {
             Locale.ROOT,
             "[MarrowTerrainAccel] rebuild=%s draw=%s compactQuad=%s mvp=%s shaders(vsh=%s,fsh=%s,samp=%s,earlyZ=%d) "
                 + "prepare=%d hits=%d uboHits=%d fadeUpdates=%d rebuilds=%d fadeRebuilds=%d (hit=%.1f%%, avgRebuild=%.1fus cpu=%.1fus up=%.1fus) "
+                + "occ(run=%d,reuse=%d,skip=%d,avg=%.1fus) "
                 + "sec(vis=%d,nonEmpty=%d,frustumCulled=%d,fogCulled=%d,occCulled=%d,hookCulled=%d,drawn=%d) "
                 + "quads(total=%d,drawn=%d,bucketCulled=%d,%.1f%%,occCulled=%d,unassigned=%d,unbucketed=%d) cmds=%d groups=%d "
                 + "last(vis=%d,frustum=%d,fog=%d,occ=%d/%dq/%db,quads=%d,culled=%d/%.1f%%,unassigned=%d,cmds=%d,groups=%d) "
@@ -512,6 +559,7 @@ public final class RenderpearlTerrainAccel {
             TerrainShaderAccel.vshPatched, TerrainShaderAccel.fshPatched,
             TerrainShaderAccel.samplingPatched, TerrainShaderAccel.earlyZInjectedCount,
             statPrepareCalls, statCacheHits, statCacheUboOnlyHits, statFadeUpdates, statRebuilds, statFadeRebuilds, hitPct, avgRebuildUs, avgCpuUs, avgUpUs,
+            statOccRuns, statOccReuses, statOccSkips, avgOccUs,
             statSectionsVisited, statSectionsNonEmpty, statSectionsFrustumCulled,
             statSectionsFogCulled, statSectionsOccCulled, statSectionsHookCulled, statSectionsDrawn,
             statQuadsTotal, statQuadsDrawn, statQuadsBucketCulled, quadCullPct,
@@ -649,7 +697,7 @@ public final class RenderpearlTerrainAccel {
 
     /** Hook at the head of {@code SectionRenderDispatcher.dispose}. */
     public static void onDispatcherDispose(SectionRenderDispatcher dispatcher) {
-        bumpMeshUploadEpoch();
+        bumpMeshAndOccEpoch();
         DRAW.invalidateCache();
     }
 
@@ -741,6 +789,9 @@ public final class RenderpearlTerrainAccel {
         if (mesh instanceof MetaHolder holder) {
             MeshMeta meta = (MeshMeta) holder.marrow$getMeta();
             if (meta != null) {
+                if (meta.occMask != 0) {
+                    bumpOccInvalidateEpoch();
+                }
                 meta.clear();
                 holder.marrow$setMeta(null);
             }
@@ -777,6 +828,9 @@ public final class RenderpearlTerrainAccel {
                                 lm.bakedTexelOffset = (int) ((off + (long) lm.faceCount * FACE_BYTES) >>> 4);
                             } else {
                                 lm.vertexBuffer = null;
+                                if (ord == LAYER_SOLID && meta.occMask != 0) {
+                                    bumpOccInvalidateEpoch();
+                                }
                             }
                         }
                     } else {
@@ -818,6 +872,9 @@ public final class RenderpearlTerrainAccel {
                         lm.bakedTexelOffset = 0;
                     }
                     lm.ready = false;
+                    if (ord == LAYER_SOLID && !isIndex && meta.occMask != 0) {
+                        bumpOccInvalidateEpoch();
+                    }
                 }
                 bumpMeshUploadEpoch();
             }
@@ -923,6 +980,7 @@ public final class RenderpearlTerrainAccel {
         st.curSortTranslucent = sortTranslucent;
         st.curDispatcher = levelRenderer.sectionRenderDispatcher();
         initFrameParams(st, modelView, levelRenderState, optionsRenderState, sortTranslucent);
+        updateFrameTimingAndMotion(st);
 
         long visEpoch = visibleSectionsEpoch;
         long meshEpoch = meshUploadEpoch;
@@ -937,7 +995,8 @@ public final class RenderpearlTerrainAccel {
                 && (st.curUseFrustum || st.curUseSwOcc)
                 && st.curZZeroToOne && st.curEyeAtOrigin
                 && st.curCamX == st.cachedCamX && st.curCamY == st.cachedCamY && st.curCamZ == st.cachedCamZ
-                && !matrixEquals(st.scratchMvp, st.cachedLastSeenMvp);
+                && (!matrixEquals(st.scratchMvp, st.cachedLastSeenMvp)
+                    || (st.cachedFrustumPadded && st.staticCamFrames < STATIC_UNPAD_FRAMES));
             out = rebuildDrawLists(st, levelRenderer);
         }
         st.curUboMat = null;
@@ -1081,10 +1140,12 @@ public final class RenderpearlTerrainAccel {
         for (int i = 0; i < n; i++) {
             long k = keys[i];
             if (!isChunkSectionAllOpaque(level, SectionPos.x(k), SectionPos.y(k), SectionPos.z(k))) {
+                st.occValid = false;
                 return false;
             }
         }
         st.cachedDirtyEpoch = dirtyEpoch;
+        st.occDirtyEpoch = dirtyEpoch;
         return true;
     }
 
@@ -1111,8 +1172,15 @@ public final class RenderpearlTerrainAccel {
             return true;
         }
         if (matrixEquals(st.scratchMvp, st.cachedLastSeenMvp)) {
-            if (st.cachedFrustumPadded && ++st.staticPaddedFrames >= STATIC_UNPAD_FRAMES) {
-                return false;
+            if (st.cachedFrustumPadded || st.cachedSwOccSkipped || st.cachedOccStale) {
+                if (st.staticCamFrames > 0) {
+                    if (++st.staticPaddedFrames >= STATIC_UNPAD_FRAMES) {
+                        st.forceFreshOcc = st.cachedSwOccSkipped || st.cachedOccStale || st.occPadded;
+                        return false;
+                    }
+                } else {
+                    st.staticPaddedFrames = 0;
+                }
             }
             return true;
         }
@@ -1298,7 +1366,7 @@ public final class RenderpearlTerrainAccel {
         st.cachedFadeNowMs = nowMs;
         // Once the last fading occluder reaches full opacity, rebuild once so sw_occ can use it.
         if (keep == 0 && st.cachedHadFadingOccluder) {
-            st.cacheValid = false;
+            st.cachedOccStale = true;
         }
         return changed;
     }
@@ -1339,10 +1407,16 @@ public final class RenderpearlTerrainAccel {
      * stage independently without large OSR recompilations.
      */
     private static ChunkSectionsToRender rebuildDrawLists(DrawState st, LevelRenderer levelRenderer) {
-        long t0 = STATS_ENABLED ? System.nanoTime() : 0L;
+        boolean timeRebuild = STATS_ENABLED || (st.curUseSwOcc && !DISABLE_SW_OCC_GATE);
+        long t0 = timeRebuild ? System.nanoTime() : 0L;
         st.beginRebuild();
         SectionCullHook hook = sectionCullHook;
-        if (st.curPadFrustum) {
+        if (canReuseSwOcc(st, hook)) {
+            // Keep the exact frustum that built occ.zbuf so later uboOnlyHit checks stay sound.
+            st.curReuseOcc = true;
+            st.curPadFrustum = st.occPadded;
+            st.scratchCullMvp.set(st.occMvp);
+        } else if (st.curPadFrustum) {
             scaleMvpXy(st.scratchMvp, FRUSTUM_PAD_SCALE, st.scratchCullMvp);
         } else if (st.curUseFrustum || st.curUseSwOcc || hook != null) {
             st.scratchCullMvp.set(st.scratchMvp);
@@ -1355,7 +1429,12 @@ public final class RenderpearlTerrainAccel {
         } else {
             st.snapshotVisibleSections(null, 0);
         }
-        long tCpu = STATS_ENABLED ? System.nanoTime() : 0L;
+        long tCpu = timeRebuild ? System.nanoTime() : 0L;
+        if (timeRebuild) {
+            long baseNs = Math.max(1_000L, Math.min(20_000_000L, (tCpu - t0) - st.curOccNs));
+            long ema = st.emaBaseRebuildNs;
+            st.emaBaseRebuildNs = ema == 0L ? baseNs : ema + ((baseNs - ema) >> 3);
+        }
         ChunkSectionsToRender.DrawIndirect result = uploadAndBuildResult(st);
         publishAnimatedSprites(st);
         commitCacheState(st, hook, result);
@@ -1373,6 +1452,7 @@ public final class RenderpearlTerrainAccel {
             st.curVisEpoch = visibleSectionsEpoch;
             st.curMeshEpoch = meshUploadEpoch;
             st.curDirtyEpoch = dirtyMutationEpoch;
+            st.curOccInvEpoch = occInvalidateEpoch;
 
             collectCandidates(st, dispatcher, levelRenderer.visibleSections());
             if (hook != null && st.curCandCount > 0) {
@@ -1383,7 +1463,7 @@ public final class RenderpearlTerrainAccel {
                 sortOpaqueKeys(st.opaqueSortKeys, opaqueCount);
             }
             if (st.curUseSwOcc && st.curCandCount > 0) {
-                runSwOcclusion(st);
+                runSwOcclusion(st, hook);
             }
             collectAnimatedSprites(st);
             emitOpaqueCandidates(st);
@@ -1470,7 +1550,9 @@ public final class RenderpearlTerrainAccel {
         DrawState st, float minX, float minY, float minZ, float maxX, float maxY, float maxZ
     ) {
         float[] p = st.frustumPlanes;
-        for (int off = 0; off < 24; off += 4) {
+        // On padded rotation frustums, test only the 4 side planes so near/far never block reuse.
+        int limit = st.curPadFrustum ? 16 : 24;
+        for (int off = 0; off < limit; off += 4) {
             float a = p[off], b = p[off + 1], c = p[off + 2];
             float px = a >= 0.0f ? maxX : minX;
             float py = b >= 0.0f ? maxY : minY;
@@ -1600,17 +1682,201 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
-    private static void runSwOcclusion(DrawState st) {
+    private static void updateFrameTimingAndMotion(DrawState st) {
+        if (st.curUseSwOcc && !DISABLE_SW_OCC_GATE) {
+            long nowNs = System.nanoTime();
+            long prevNs = st.lastPrepareNs;
+            st.lastPrepareNs = nowNs;
+            if (prevNs != 0L) {
+                long dt = Math.max(MIN_FRAME_EMA_NS, Math.min(MAX_FRAME_EMA_NS, nowNs - prevNs));
+                long ema = st.emaFrameNs;
+                st.emaFrameNs = ema == 0L ? dt : ema + ((dt - ema) >> 3);
+            }
+        }
+        boolean hasMvp = st.curUseFrustum || st.curUseSwOcc;
+        if (!st.hasPrevCam) {
+            st.hasPrevCam = true;
+            st.staticCamFrames = 2;
+            st.lastMotionTranslated = false;
+            st.curTranslating = false;
+        } else {
+            boolean camMoved = st.curCamX != st.prevCamX
+                || st.curCamY != st.prevCamY
+                || st.curCamZ != st.prevCamZ;
+            boolean mvpMoved = hasMvp && !matrixEquals(st.scratchMvp, st.prevMvp);
+            if (camMoved) {
+                st.staticCamFrames = 0;
+                st.lastMotionTranslated = true;
+                st.curTranslating = true;
+            } else if (mvpMoved) {
+                st.staticCamFrames = 0;
+                st.lastMotionTranslated = false;
+                st.curTranslating = false;
+            } else {
+                if (st.staticCamFrames < 1_000_000) {
+                    st.staticCamFrames++;
+                }
+                st.curTranslating = st.staticCamFrames < 2 && st.lastMotionTranslated;
+            }
+        }
+        st.prevCamX = st.curCamX;
+        st.prevCamY = st.curCamY;
+        st.prevCamZ = st.curCamZ;
+        if (hasMvp) {
+            st.prevMvp.set(st.scratchMvp);
+        }
+    }
+
+    /**
+     * Returns {@code true} when {@code st.swOcc}'s existing reverse-Z depth buffer can be reused
+     * without re-rasterizing: no existing occluder could have shrunk/vanished, camera pinhole is
+     * identical, and the current frustum equals or lies strictly inside {@code st.occMvp}.
+     */
+    private static boolean canReuseSwOcc(DrawState st, SectionCullHook hook) {
+        if (!st.curUseSwOcc || st.curForceFreshOcc || !st.occValid
+            || hook != null || st.occCullHook != null
+            || st.curDispatcher != st.occDispatcher
+            || occInvalidateEpoch != st.occInvEpoch
+            || st.curCamX != st.occCamX || st.curCamY != st.occCamY || st.curCamZ != st.occCamZ
+            || st.curFadeDurationMs != st.occFadeDurationMs
+            || st.curUseFogCull != st.occUseFogCull
+            || (st.curUseFogCull && (st.curFogRdEnd != st.occFogRdEnd
+                || st.curFogEnvEnd != st.occFogEnvEnd
+                || st.curCloudsActive != st.occCloudsActive))) {
+            return false;
+        }
+        if (st.staticCamFrames >= STATIC_UNPAD_FRAMES
+            && (st.occPadded || st.occStaleUploads >= OCC_STATIC_STALE_REFRESH)) {
+            return false;
+        }
+        if (matrixEquals(st.scratchMvp, st.occMvp)) {
+            return true;
+        }
+        return st.occPadded && !st.occNearFarCulled
+            && st.occEyeAtOrigin && st.curEyeAtOrigin && st.curZZeroToOne
+            && isFrustumInsidePadded(st.occMvp, st.scratchMvp, st.scratchInvMvp, st.scratchRelMvp, true);
+    }
+
+    private static boolean shouldRunFreshSwOcc(DrawState st) {
+        if (DISABLE_SW_OCC_GATE || !st.cacheValid || st.curForceFreshOcc || st.staticCamFrames >= 2) {
+            return true;
+        }
+        long frameNs = st.emaFrameNs;
+        if (frameNs <= 0L) {
+            return true;
+        }
+        long occNs = st.emaSwOccNs > 0L ? st.emaSwOccNs : DEFAULT_SW_OCC_EST_NS;
+        if (st.curTranslating) {
+            // Running sw_occ while translating zeroes minCullSlack and forces a full rebuild next frame.
+            return (occNs + st.emaBaseRebuildNs) * 8L <= frameNs;
+        }
+        if (occNs * 3L <= frameNs) {
+            st.rotOccSkipStreak = 0;
+            return true;
+        }
+        // Rare probe during pure rotation in case C2 finished compiling TerrainSwOccluder after settle.
+        if (occNs <= frameNs * 2L && ++st.rotOccSkipStreak >= 64) {
+            st.rotOccSkipStreak = 0;
+            return true;
+        }
+        return false;
+    }
+
+    private static void runSwOcclusion(DrawState st, SectionCullHook hook) {
         TerrainSwOccluder occ = st.swOcc;
+        if (st.curReuseOcc && tryReuseSwOcclusion(st, occ)) {
+            return;
+        }
+        if (!shouldRunFreshSwOcc(st)) {
+            statOccSkips++;
+            st.curSwOccSkipped = true;
+            return;
+        }
+        long t0 = System.nanoTime();
+        st.occValid = false;
+        st.extendedBelowCount = 0;
+        st.curUsedBelowExtend = false;
+        st.curUsedChunkBelow = false;
         if (!occ.begin(st.scratchCullMvp, st.curCamX, st.curCamY, st.curCamZ)) {
             return;
         }
         feedSwOccluders(st, occ);
-        st.curOccBoxes = occ.buildAndRasterize();
-        if (!occ.hasOccluders()) {
-            return;
+        int boxes = occ.buildAndRasterize();
+        long dt = System.nanoTime() - t0;
+        st.curOccNs = dt;
+        st.curOccBoxes = boxes;
+        recordSwOccTiming(st, dt);
+        commitOccCache(st, hook, boxes);
+        if (occ.hasOccluders()) {
+            testSwOcclusionCandidates(st, occ);
         }
-        testSwOcclusionCandidates(st, occ);
+    }
+
+    private static boolean tryReuseSwOcclusion(DrawState st, TerrainSwOccluder occ) {
+        if (st.curOccInvEpoch != st.occInvEpoch) {
+            return false;
+        }
+        if (st.occUsedChunkBelow && (st.curAnyUncompiled || st.curAnyFading)) {
+            return false;
+        }
+        if (st.occUsedBelowExtend && st.occDirtyEpoch != st.curDirtyEpoch
+            && !revalidateExtendedBelow(st, st.curDirtyEpoch)) {
+            return false;
+        }
+        if (st.curMeshEpoch != st.occMeshEpoch) {
+            st.occStaleUploads++;
+        }
+        st.curOccStale = st.occStaleUploads > 0 || (st.occHadFadingOccluder && !st.curAnyFading);
+        st.curHadFadingOccluder = st.occHadFadingOccluder;
+        st.curUsedBelowExtend = st.occUsedBelowExtend;
+        st.curOccBoxes = st.occBoxes;
+        statOccReuses++;
+        if (occ.hasOccluders()) {
+            testSwOcclusionCandidates(st, occ);
+        }
+        return true;
+    }
+
+    private static void recordSwOccTiming(DrawState st, long dt) {
+        statOccRuns++;
+        statOccNanos += Math.max(0L, dt);
+        long clamped = Math.max(1_000L, Math.min(20_000_000L, dt));
+        long ema = st.emaSwOccNs;
+        if (ema == 0L) {
+            st.emaSwOccNs = clamped;
+        } else if (clamped < ema) {
+            // Decay downward quickly once C2 finishes compiling TerrainSwOccluder.
+            st.emaSwOccNs = (ema + clamped) >>> 1;
+        } else {
+            st.emaSwOccNs = ema + ((clamped - ema) >> 2);
+        }
+    }
+
+    private static void commitOccCache(DrawState st, SectionCullHook hook, int boxes) {
+        st.occValid = true;
+        st.occDispatcher = st.curDispatcher;
+        st.occCullHook = hook;
+        st.occInvEpoch = st.curOccInvEpoch;
+        st.occMeshEpoch = st.curMeshEpoch;
+        st.occDirtyEpoch = st.curDirtyEpoch;
+        st.occCamX = st.curCamX;
+        st.occCamY = st.curCamY;
+        st.occCamZ = st.curCamZ;
+        st.occFadeDurationMs = st.curFadeDurationMs;
+        st.occUseFogCull = st.curUseFogCull;
+        st.occCloudsActive = st.curCloudsActive;
+        st.occFogRdEnd = st.curFogRdEnd;
+        st.occFogEnvEnd = st.curFogEnvEnd;
+        st.occMvp.set(st.scratchCullMvp);
+        st.occPadded = st.curPadFrustum;
+        st.occEyeAtOrigin = st.curEyeAtOrigin;
+        st.occNearFarCulled = st.curNearFarCulled;
+        st.occUsedBelowExtend = st.curUsedBelowExtend;
+        st.occUsedChunkBelow = st.curUsedChunkBelow;
+        st.occHadFadingOccluder = st.curHadFadingOccluder;
+        st.occBoxes = boxes;
+        st.occStaleUploads = 0;
+        st.curOccStale = false;
     }
 
     private static void feedSwOccluders(DrawState st, TerrainSwOccluder occ) {
@@ -1622,6 +1888,9 @@ public final class RenderpearlTerrainAccel {
             int p = i * 3;
             int ox = eXyz[p], oy = eXyz[p + 1], oz = eXyz[p + 2];
             if (level == null || isChunkSectionAllOpaque(level, ox >> 4, oy >> 4, oz >> 4)) {
+                if (level != null) {
+                    st.pushExtendedBelow(SectionPos.asLong(ox >> 4, oy >> 4, oz >> 4));
+                }
                 occ.addFullSection(ox, oy, oz);
             }
         }
@@ -1687,6 +1956,7 @@ public final class RenderpearlTerrainAccel {
         if (!isChunkSectionAllOpaque(level, sx, sy - 1, sz)) {
             return 0;
         }
+        st.curUsedChunkBelow = true;
         st.pushExtendedBelow(SectionPos.asLong(sx, sy - 1, sz));
         if (isChunkSectionAllOpaque(level, sx, sy - 2, sz)) {
             st.pushExtendedBelow(SectionPos.asLong(sx, sy - 2, sz));
@@ -2063,6 +2333,14 @@ public final class RenderpearlTerrainAccel {
         st.cachedCloudCullDist = st.curCloudCullDist;
         st.cachedBucketEps = st.curBucketEps;
         st.cachedCullHook = hook;
+        st.cachedSwOccSkipped = st.curSwOccSkipped;
+        st.cachedOccStale = st.curOccStale;
+        st.cachedMaxIndices = st.curMaxIndices;
+        st.cachedResult = result;
+        commitCacheFrustumAndCam(st);
+    }
+
+    private static void commitCacheFrustumAndCam(DrawState st) {
         if (st.curUseFrustum || st.curUseSwOcc) {
             st.cachedMvp.set(st.scratchMvp);
             st.cachedLastSeenMvp.set(st.scratchMvp);
@@ -2086,8 +2364,6 @@ public final class RenderpearlTerrainAccel {
         st.cachedCullSlackSq = Double.isInfinite(slack)
             ? Double.POSITIVE_INFINITY
             : (slack <= 0.0 ? 0.0 : slack * slack);
-        st.cachedMaxIndices = st.curMaxIndices;
-        st.cachedResult = result;
     }
 
     private static void recordRebuildStats(DrawState st, long t0, long tCpu) {
@@ -2579,6 +2855,7 @@ public final class RenderpearlTerrainAccel {
                 hasAnyAllOpaqueSection = true;
             } else if (ALL_OPAQUE_SECTIONS.remove(sectionKey)) {
                 hasAnyAllOpaqueSection = !ALL_OPAQUE_SECTIONS.isEmpty();
+                bumpOccInvalidateEpoch();
             }
         }
     }
@@ -3813,7 +4090,8 @@ public final class RenderpearlTerrainAccel {
         final double[] curValidMin = new double[3];
         final double[] curValidMax = new double[3];
         double curMinCullSlack;
-        long curVisEpoch, curMeshEpoch, curDirtyEpoch;
+        long curVisEpoch, curMeshEpoch, curDirtyEpoch, curOccInvEpoch, curOccNs;
+        boolean curReuseOcc, curSwOccSkipped, curOccStale, curForceFreshOcc, curTranslating, curUsedChunkBelow;
         boolean curAnyFading, curAnyUncompiled, curHasKeepMask, curUsedBelowExtend, curHadFadingOccluder;
         boolean curOpaqueUnsorted, curEyeAtOrigin, curPadFrustum, curNearFarCulled;
         long curPrevOpaqueKey;
@@ -3876,6 +4154,28 @@ public final class RenderpearlTerrainAccel {
         long cachedDirtyEpoch;
         boolean cachedUsedBelowExtend;
         boolean cachedHadFadingOccluder;
+        boolean cachedSwOccSkipped;
+        boolean cachedOccStale;
+        boolean forceFreshOcc;
+
+        // Cached sw_occ zbuf metadata (reused across additive chunk uploads & padded rotations).
+        boolean occValid;
+        SectionRenderDispatcher occDispatcher;
+        SectionCullHook occCullHook;
+        long occInvEpoch, occMeshEpoch, occDirtyEpoch, occFadeDurationMs;
+        double occCamX, occCamY, occCamZ;
+        boolean occUseFogCull, occCloudsActive, occPadded, occEyeAtOrigin, occNearFarCulled;
+        boolean occUsedBelowExtend, occUsedChunkBelow, occHadFadingOccluder;
+        float occFogRdEnd, occFogEnvEnd;
+        int occBoxes, occStaleUploads;
+        final Matrix4f occMvp = new Matrix4f();
+
+        // Frame-budget EWMA and camera-motion tracking for sw_occ_gate.
+        long lastPrepareNs, emaFrameNs, emaSwOccNs, emaBaseRebuildNs;
+        boolean hasPrevCam, lastMotionTranslated;
+        double prevCamX, prevCamY, prevCamZ;
+        final Matrix4f prevMvp = new Matrix4f();
+        int staticCamFrames, rotOccSkipStreak;
         boolean cachedSortTranslucent;
         long cachedFadeDurationMs;
         long cachedFadeNowMs;
@@ -3939,7 +4239,12 @@ public final class RenderpearlTerrainAccel {
             clearFading();
             infoCount = 0;
             emptyOccCount = 0;
-            extendedBelowCount = 0;
+            curOccNs = 0L;
+            curReuseOcc = false;
+            curSwOccSkipped = false;
+            curOccStale = false;
+            curForceFreshOcc = forceFreshOcc;
+            forceFreshOcc = false;
             animCount = 0;
             curOpaqueUnsorted = false;
             curNearFarCulled = false;
@@ -3953,10 +4258,12 @@ public final class RenderpearlTerrainAccel {
             curVisEpoch = visibleSectionsEpoch;
             curMeshEpoch = meshUploadEpoch;
             curDirtyEpoch = dirtyMutationEpoch;
+            curOccInvEpoch = occInvalidateEpoch;
             curAnyFading = false;
             curAnyUncompiled = false;
             curHasKeepMask = false;
             curUsedBelowExtend = false;
+            curUsedChunkBelow = false;
             curHadFadingOccluder = false;
             curCandCount = 0;
             curTransCount = 0;
@@ -4335,6 +4642,19 @@ public final class RenderpearlTerrainAccel {
             cachedUsedBelowExtend = false;
             extendedBelowCount = 0;
             cachedHadFadingOccluder = false;
+            cachedSwOccSkipped = false;
+            cachedOccStale = false;
+            forceFreshOcc = false;
+            occValid = false;
+            occDispatcher = null;
+            occCullHook = null;
+            occUsedBelowExtend = false;
+            occUsedChunkBelow = false;
+            occStaleUploads = 0;
+            hasPrevCam = false;
+            lastPrepareNs = 0L;
+            staticCamFrames = 0;
+            rotOccSkipStreak = 0;
             cachedFrustumPadded = false;
             cachedOccCulled = 0;
             staticPaddedFrames = 0;

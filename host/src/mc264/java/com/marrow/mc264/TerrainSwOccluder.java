@@ -10,8 +10,9 @@ import org.joml.Matrix4fc;
  * <p>Collects per-section {@code 4x4}-block opaque column spans into a camera-centered
  * {@code 64x64} grid ({@code 256x256} blocks), merges adjacent spans into overlapping
  * seam-free 3D terrace boxes, and inner-conservatively rasterizes each box's near-clipped
- * 2D convex hull into a {@code 128x72} reverse-Z depth buffer using exact affine entry-plane
- * depth equations derived from {@code MVP^-1}. Candidate section AABBs are tested
+ * 2D convex hull into a {@code 128x72} reverse-Z depth buffer backed by a {@code 16x9}
+ * ({@code 8x8}-cell) coarse Hi-Z {@code tileMin} array using exact affine entry-plane depth
+ * equations derived from {@code MVP^-1}. Candidate section AABBs are tested
  * outer-conservatively, so a visible pixel can never be culled.
  */
 final class TerrainSwOccluder {
@@ -20,6 +21,12 @@ final class TerrainSwOccluder {
     private static final int W_SHIFT = 7;
     private static final float HALF_W = W * 0.5f;
     private static final float HALF_H = H * 0.5f;
+
+    private static final int TILE_SHIFT = 3;
+    private static final int TW = W >>> TILE_SHIFT; // 16
+    private static final int TH = H >>> TILE_SHIFT; // 9
+    private static final int TW_SHIFT = 4;
+    private static final int TILES = TW * TH; // 144
 
     private static final int GRID = 64;
     private static final int GRID_SHIFT = 6;
@@ -32,10 +39,16 @@ final class TerrainSwOccluder {
     private static final float EDGE_EPS = 2.0e-3f;
     private static final float Z_REL_EPS = 2.0e-3f;
     private static final float Z_ABS_EPS = 2.0e-7f;
+    // Conservative upper bound (>4x worst-case IEEE 754 drift) for <= 7 float steps per 8-cell chunk.
+    private static final double CHUNK_FLOAT_ERR = 2.0e-6;
+    private static final double MAX_PLANE_COEFF = 1.0e6;
     private static final float MIN_TEST_DIST_SQ = 16.0f * 16.0f;
     private static final double MIN_PLANE_EYE_DIST = 0.02;
     private static final int MAX_OCC_BOXES = 256;
-    private static final int SEEN_MASK = 255;
+    private static final int MAX_OCC_ATTEMPTS = 640;
+    private static final int MAX_EMIT_ATTEMPTS = 1536;
+    private static final int REFRESH_BOX_INTERVAL = 16;
+    private static final int SEEN_MASK = 511;
 
     static final long ALL_OPAQUE_PACKED = 0xF0F0F0F0F0F0F0F0L;
 
@@ -44,13 +57,20 @@ final class TerrainSwOccluder {
     private static final byte[] EDGE_B = { 1, 3, 5, 7, 2, 3, 6, 7, 4, 5, 6, 7 };
 
     private final float[] zbuf = new float[W * H];
+    // Invariant: tileMin[(ty << 4) | tx] <= min_{(x,y) in tile} zbuf[(y << 7) | x] (exact when clean).
+    private final float[] tileMin = new float[TILES];
+    private final int[] rowTileDirty = new int[TH];
+
     private final short[] cellBot = new short[GRID * GRID];
     private final short[] cellTop = new short[GRID * GRID];
+    private final short[] rowMinBot = new short[GRID];
+    private final short[] rowMaxTop = new short[GRID];
     private final long[] cellValid = new long[GRID];
     private final long[] origMask = new long[GRID];
     private final long[] prevMask = new long[GRID];
     private final long[] remMask = new long[GRID];
-    private final long[] seenBoxes = new long[SEEN_MASK + 1];
+    // Direct-mapped 25-bit (xl, xr, z0, z1) dedup table (bBot/bTop are pure functions of the rect).
+    private final int[] seenBoxes = new int[SEEN_MASK + 1];
 
     private final Matrix4d mvpD = new Matrix4d();
     private final Matrix4d invD = new Matrix4d();
@@ -68,6 +88,9 @@ final class TerrainSwOccluder {
     private int minGz, maxGz;
     private int minWorldY, maxWorldY;
     private int boxCount;
+    private int attemptCount;
+    private int emitCount;
+    private int lastRefreshBoxCount;
     private int planeCount;
     private float lastBoxMaxNz;
     private boolean active;
@@ -81,7 +104,10 @@ final class TerrainSwOccluder {
     private final double[] py = new double[20];
     private final double[] hx = new double[24];
     private final double[] hy = new double[24];
+    private final double[] hSlope = new double[24];
     private final double[] pA = new double[3];
+    private final double[] pAbsA = new double[3];
+    private final float[] pAF = new float[3];
     private final double[] pB = new double[3];
     private final double[] pCMin = new double[3];
     private final double[] pSpan = new double[3];
@@ -95,6 +121,9 @@ final class TerrainSwOccluder {
         active = false;
         hasZ = false;
         boxCount = 0;
+        attemptCount = 0;
+        emitCount = 0;
+        lastRefreshBoxCount = 0;
         if (mvp == null || !loadAndInvert(mvp)) {
             return false;
         }
@@ -181,25 +210,32 @@ final class TerrainSwOccluder {
             return;
         }
         int idx = (gz << GRID_SHIFT) | gx;
+        long rowValid = cellValid[gz];
         long bit = 1L << gx;
-        if ((cellValid[gz] & bit) == 0L) {
-            cellValid[gz] |= bit;
+        if ((rowValid & bit) == 0L) {
+            cellValid[gz] = rowValid | bit;
             cellBot[idx] = (short) y0;
             cellTop[idx] = (short) y1;
+            if (rowValid == 0L) {
+                rowMinBot[gz] = (short) y0;
+                rowMaxTop[gz] = (short) y1;
+            } else {
+                if (y0 < rowMinBot[gz]) rowMinBot[gz] = (short) y0;
+                if (y1 > rowMaxTop[gz]) rowMaxTop[gz] = (short) y1;
+            }
         } else {
             int cb = cellBot[idx];
             int ct = cellTop[idx];
             if (y0 <= ct && y1 >= cb) {
                 y0 = Math.min(cb, y0);
                 y1 = Math.max(ct, y1);
-                cellBot[idx] = (short) y0;
-                cellTop[idx] = (short) y1;
-            } else if (preferSpan(y0, y1, cb, ct)) {
-                cellBot[idx] = (short) y0;
-                cellTop[idx] = (short) y1;
-            } else {
+            } else if (!preferSpan(y0, y1, cb, ct)) {
                 return;
             }
+            cellBot[idx] = (short) y0;
+            cellTop[idx] = (short) y1;
+            if (y0 < rowMinBot[gz]) rowMinBot[gz] = (short) y0;
+            if (y1 > rowMaxTop[gz]) rowMaxTop[gz] = (short) y1;
         }
         if (gz < minGz) minGz = gz;
         if (gz > maxGz) maxGz = gz;
@@ -214,6 +250,10 @@ final class TerrainSwOccluder {
         return y1 > ct;
     }
 
+    private boolean hasBudget() {
+        return boxCount < MAX_OCC_BOXES && attemptCount < MAX_OCC_ATTEMPTS && emitCount < MAX_EMIT_ATTEMPTS;
+    }
+
     /**
      * Merges the populated grid into overlapping 3D terrace boxes and rasterizes them,
      * scanning surface levels near {@code camY} first so the box budget is never spent
@@ -224,7 +264,7 @@ final class TerrainSwOccluder {
             return 0;
         }
         Arrays.fill(prevMask, minGz, maxGz + 1, 0L);
-        Arrays.fill(seenBoxes, 0L);
+        Arrays.fill(seenBoxes, 0);
         int lo = minWorldY + 1;
         int hi = maxWorldY;
         int cy = (int) Math.floor(camY);
@@ -235,12 +275,19 @@ final class TerrainSwOccluder {
             scanLevelRange(nearLo, nearHi, 2);
         }
         // 2. Higher hills/cliffs above the near band (4-block terraces).
-        if (nearHi < hi) {
+        if (nearHi < hi && hasBudget()) {
             scanLevelRange(Math.max(lo, nearHi + 4), hi, 4);
         }
-        // 3. Lower valleys/underground below the near band (6-block terraces, top-down).
-        if (nearLo > lo) {
-            scanLevelRangeDown(Math.min(hi, nearLo - 4), lo, 6);
+        // 3. Lower valleys/underground below the near band (6-block, then 12-block deep, top-down).
+        if (nearLo > lo && hasBudget()) {
+            int midLo = Math.max(lo, nearLo - 48);
+            int dry = scanLevelRangeDown(Math.min(hi, nearLo - 4), midLo, 6, 0);
+            if (midLo > lo && dry < 3 && hasBudget()) {
+                scanLevelRangeDown(Math.max(lo, midLo - 12), lo, 12, dry);
+            }
+        }
+        if (hasZ) {
+            refreshAllDirtyTiles();
         }
         return boxCount;
     }
@@ -250,7 +297,7 @@ final class TerrainSwOccluder {
             start = end;
         }
         int level = start;
-        while (boxCount < MAX_OCC_BOXES) {
+        while (hasBudget()) {
             if (buildLevelMask(level)) {
                 extractLevelBoxes();
             }
@@ -261,35 +308,48 @@ final class TerrainSwOccluder {
         }
     }
 
-    private void scanLevelRangeDown(int start, int end, int step) {
+    private int scanLevelRangeDown(int start, int end, int step, int dryLevels) {
         if (start < end) {
             start = end;
         }
         int level = start;
-        while (boxCount < MAX_OCC_BOXES) {
+        while (hasBudget()) {
             if (buildLevelMask(level)) {
+                int before = boxCount;
                 extractLevelBoxes();
+                if (boxCount == before) {
+                    if (boxCount >= 64 && ++dryLevels >= 3) {
+                        break;
+                    }
+                } else {
+                    dryLevels = 0;
+                }
             }
             if (level <= end) {
                 break;
             }
             level = Math.max(end, level - step);
         }
+        return dryLevels;
     }
 
     private boolean buildLevelMask(int level) {
         boolean changed = false;
         boolean any = false;
+        final short[] bots = this.cellBot;
+        final short[] tops = this.cellTop;
         for (int gz = minGz; gz <= maxGz; gz++) {
             long valid = cellValid[gz];
             long mask = 0L;
-            int row = gz << GRID_SHIFT;
-            while (valid != 0L) {
-                int gx = Long.numberOfTrailingZeros(valid);
-                valid &= valid - 1L;
-                int idx = row | gx;
-                if (cellBot[idx] < level && cellTop[idx] >= level) {
-                    mask |= (1L << gx);
+            if (valid != 0L && rowMinBot[gz] < level && rowMaxTop[gz] >= level) {
+                int row = gz << GRID_SHIFT;
+                while (valid != 0L) {
+                    int gx = Long.numberOfTrailingZeros(valid);
+                    valid &= valid - 1L;
+                    int idx = row | gx;
+                    if (bots[idx] < level && tops[idx] >= level) {
+                        mask |= (1L << gx);
+                    }
                 }
             }
             origMask[gz] = mask;
@@ -307,24 +367,29 @@ final class TerrainSwOccluder {
 
     private void extractLevelBoxes() {
         // Visit rows nearest the camera first so close occluders populate zbuf before distant ones.
+        int before = boxCount;
         int mid = Math.max(minGz, Math.min(maxGz, GRID_HALF));
         int maxDelta = Math.max(mid - minGz, maxGz - mid);
-        for (int d = 0; d <= maxDelta && boxCount < MAX_OCC_BOXES; d++) {
+        for (int d = 0; d <= maxDelta && hasBudget(); d++) {
             int g1 = mid + d;
             if (g1 <= maxGz) {
                 extractRowBoxes(g1);
             }
-            if (d > 0 && boxCount < MAX_OCC_BOXES) {
+            if (d > 0 && hasBudget()) {
                 int g0 = mid - d;
                 if (g0 >= minGz) {
                     extractRowBoxes(g0);
                 }
             }
         }
+        if (boxCount > before) {
+            refreshAllDirtyTiles();
+            lastRefreshBoxCount = boxCount;
+        }
     }
 
     private void extractRowBoxes(int gz) {
-        while (remMask[gz] != 0L && boxCount < MAX_OCC_BOXES) {
+        while (remMask[gz] != 0L && hasBudget()) {
             int x0 = Long.numberOfTrailingZeros(remMask[gz]);
             long om = origMask[gz];
             int rLen = Long.numberOfTrailingZeros(~(om >>> x0));
@@ -345,18 +410,31 @@ final class TerrainSwOccluder {
                 remMask[z] &= ~runBits;
             }
             emitGridBox(xl, xr, z0, z1);
+            if (boxCount - lastRefreshBoxCount >= REFRESH_BOX_INTERVAL) {
+                refreshAllDirtyTiles();
+                lastRefreshBoxCount = boxCount;
+            }
         }
     }
 
     private void emitGridBox(int xl, int xr, int z0, int z1) {
+        int key = xl | (xr << 6) | (z0 << 13) | (z1 << 19) | (1 << 30);
+        int slot = (key ^ (key >>> 9) ^ (key >>> 18)) & SEEN_MASK;
+        if (seenBoxes[slot] == key) {
+            return;
+        }
+        seenBoxes[slot] = key;
+        emitCount++;
+        final short[] bots = this.cellBot;
+        final short[] tops = this.cellTop;
         int bBot = Short.MIN_VALUE;
         int bTop = Short.MAX_VALUE;
         for (int z = z0; z <= z1; z++) {
             int row = z << GRID_SHIFT;
             for (int x = xl; x < xr; x++) {
                 int idx = row | x;
-                int cb = cellBot[idx];
-                int ct = cellTop[idx];
+                int cb = bots[idx];
+                int ct = tops[idx];
                 if (cb > bBot) bBot = cb;
                 if (ct < bTop) bTop = ct;
             }
@@ -364,18 +442,6 @@ final class TerrainSwOccluder {
         if (bTop <= bBot) {
             return;
         }
-        long key = ((long) xl)
-            | ((long) xr << 6)
-            | ((long) z0 << 13)
-            | ((long) z1 << 19)
-            | ((long) (bBot & 0xFFFF) << 25)
-            | ((long) (bTop & 0xFFFF) << 41)
-            | (1L << 62);
-        int slot = (int) (key ^ (key >>> 17) ^ (key >>> 33)) & SEEN_MASK;
-        if (seenBoxes[slot] == key) {
-            return;
-        }
-        seenBoxes[slot] = key;
         float wx0 = (float) ((baseGx + xl) * CELL_BLOCKS - camX);
         float wx1 = (float) ((baseGx + xr) * CELL_BLOCKS - camX);
         float wz0 = (float) ((baseGz + z0) * CELL_BLOCKS - camZ);
@@ -385,7 +451,7 @@ final class TerrainSwOccluder {
 
     /** Inner-conservatively rasterizes one camera-relative strictly-opaque AABB. */
     void rasterizeBox(float x0, float y0, float z0, float x1, float y1, float z1) {
-        if (!active || !buildEntryPlanes(x0, y0, z0, x1, y1, z1)) {
+        if (!active || (eyeX >= x0 && eyeX <= x1 && eyeY >= y0 && eyeY <= y1 && eyeZ >= z0 && eyeZ <= z1)) {
             return;
         }
         int clipInfo = projectBoxCorners(x0, y0, z0, x1, y1, z1);
@@ -393,11 +459,16 @@ final class TerrainSwOccluder {
         if (inCount == 0) {
             return;
         }
-        boolean anyClipped = inCount < 8 || (clipInfo & 16) != 0;
-        int ptCount = collectClippedPoints(inCount < 8);
-        if (ptCount < 3) {
+        boolean needClip = inCount < 8;
+        boolean anyClipped = needClip || (clipInfo & 16) != 0;
+        if (!anyClipped && lastBoxMaxNz <= 0.0f) {
             return;
         }
+        int ptCount = collectClippedPoints(needClip);
+        if (ptCount < 3 || !buildEntryPlanes(x0, y0, z0, x1, y1, z1)) {
+            return;
+        }
+        attemptCount++;
         int hullN = buildConvexHull(ptCount);
         if (hullN < 3) {
             return;
@@ -425,14 +496,16 @@ final class TerrainSwOccluder {
             if (!setAxisPlane(n++, 2, z1, eyeZ - z1)) return false;
         }
         if (n == 0) {
-            return false; // Camera origin lies inside the box.
+            return false;
         }
         planeCount = n;
         for (int i = n; i < 3; i++) {
-            pA[i] = 0.0f;
-            pB[i] = 0.0f;
-            pCMin[i] = 2.0f;
-            pSpan[i] = 0.0f;
+            pA[i] = 0.0;
+            pAbsA[i] = 0.0;
+            pAF[i] = 0.0f;
+            pB[i] = 0.0;
+            pCMin[i] = 2.0;
+            pSpan[i] = 0.0;
         }
         return true;
     }
@@ -454,11 +527,16 @@ final class TerrainSwOccluder {
         double c0 = (r3 - r0 - r1) * invG;
         double cMin = c0 + (a < 0.0 ? a : 0.0) + (b < 0.0 ? b : 0.0);
         double span = Math.abs(a) + Math.abs(b);
-        if (!Double.isFinite(a) || !Double.isFinite(b) || !Double.isFinite(cMin)) {
+        if (!Double.isFinite(a) || !Double.isFinite(b) || !Double.isFinite(cMin)
+            || Math.abs(a) > MAX_PLANE_COEFF || Math.abs(b) > MAX_PLANE_COEFF
+            || Math.abs(cMin) > MAX_PLANE_COEFF) {
             return false;
         }
         double scale = 1.0 - Z_REL_EPS;
-        pA[slot] = a * scale;
+        double as = a * scale;
+        pA[slot] = as;
+        pAbsA[slot] = Math.abs(as);
+        pAF[slot] = (float) as;
         pB[slot] = b * scale;
         pCMin[slot] = cMin * scale - Z_ABS_EPS;
         pSpan[slot] = span * scale;
@@ -511,8 +589,9 @@ final class TerrainSwOccluder {
             }
         }
         if (needClip) {
+            int start = n;
             n = appendEdgeClips(n);
-            for (int i = 0; i < n; i++) {
+            for (int i = start; i < n; i++) {
                 double u = px[i], v = py[i];
                 if (u < minU) minU = u;
                 if (u > maxU) maxU = u;
@@ -524,8 +603,10 @@ final class TerrainSwOccluder {
             || (maxU - minU) < 2.0 || (maxV - minV) < 2.0) {
             return 0;
         }
-        // Skip occluder boxes already completely behind closer occluders in zbuf.
-        if (!needClip && hasZ && isRectOccluded((float) minU, (float) maxU, (float) minV, (float) maxV, lastBoxMaxNz)) {
+        // Skip occluder boxes already completely behind closer (or equal-depth) occluders in zbuf.
+        if (!needClip && hasZ && isRectOccludedAt(
+            (float) minU, (float) maxU, (float) minV, (float) maxV,
+            Math.max(0.0f, lastBoxMaxNz) * (1.0f - Z_REL_EPS))) {
             return 0;
         }
         return n;
@@ -595,6 +676,24 @@ final class TerrainSwOccluder {
         return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox);
     }
 
+    private void precomputeHullSlopes(int hn) {
+        int prev = hn - 1;
+        for (int i = 0; i < hn; i++) {
+            double dy = hy[i] - hy[prev];
+            hSlope[i] = dy != 0.0 ? (hx[i] - hx[prev]) / dy : 0.0;
+            prev = i;
+        }
+    }
+
+    private void ensureZCleared() {
+        if (!hasZ) {
+            Arrays.fill(zbuf, 0.0f);
+            Arrays.fill(tileMin, 0.0f);
+            Arrays.fill(rowTileDirty, 0);
+            hasZ = true;
+        }
+    }
+
     private boolean fillHull(int hn, boolean anyClipped) {
         double minV = hy[0], maxV = hy[0];
         for (int i = 1; i < hn; i++) {
@@ -602,15 +701,14 @@ final class TerrainSwOccluder {
             if (v < minV) minV = v;
             if (v > maxV) maxV = v;
         }
-        int iy0 = Math.max(0, (int) Math.ceil(minV + EDGE_EPS));
-        int iy1 = Math.min(H - 1, (int) Math.floor(maxV - EDGE_EPS) - 1);
+        int iy0 = minV <= -EDGE_EPS ? 0 : (int) Math.ceil(minV + EDGE_EPS);
+        int iy1 = maxV >= H + EDGE_EPS ? H - 1 : (int) Math.floor(maxV - EDGE_EPS) - 1;
         if (iy0 > iy1) {
             return false;
         }
-        if (!hasZ) {
-            Arrays.fill(zbuf, 0.0f);
-            hasZ = true;
-        }
+        ensureZCleared();
+        precomputeHullSlopes(hn);
+        float boxMaxZ = anyClipped ? 2.0f : lastBoxMaxNz * (1.0f - Z_REL_EPS);
         boolean wrote = false;
         intersectScanline(hn, iy0);
         double l0 = scanOut[0], r0 = scanOut[1];
@@ -620,10 +718,10 @@ final class TerrainSwOccluder {
             double lo = Math.max(l0, l1);
             double hi = Math.min(r0, r1);
             if (hi - lo > 1.0) {
-                int sx = Math.max(0, (int) Math.ceil(lo + EDGE_EPS));
-                int ex = Math.min(W - 1, (int) Math.floor(hi - EDGE_EPS) - 1);
+                int sx = lo <= -EDGE_EPS ? 0 : (int) Math.ceil(lo + EDGE_EPS);
+                int ex = hi >= W + EDGE_EPS ? W - 1 : (int) Math.floor(hi - EDGE_EPS) - 1;
                 if (sx <= ex) {
-                    wrote |= fillSpan(iy, sx, ex, anyClipped);
+                    wrote |= fillSpan(iy, sx, ex, anyClipped, boxMaxZ);
                 }
             }
             l0 = l1;
@@ -638,12 +736,12 @@ final class TerrainSwOccluder {
         int prev = hn - 1;
         for (int i = 0; i < hn; i++) {
             double x0 = hx[prev], y0 = hy[prev];
-            double x1 = hx[i], y1 = hy[i];
+            double y1 = hy[i];
             if (y0 == y) {
                 if (x0 < lo) lo = x0;
                 if (x0 > hi) hi = x0;
             } else if ((y0 < y && y1 > y) || (y0 > y && y1 < y)) {
-                double x = x0 + (y - y0) * (x1 - x0) / (y1 - y0);
+                double x = x0 + (y - y0) * hSlope[i];
                 if (x < lo) lo = x;
                 if (x > hi) hi = x;
             }
@@ -653,79 +751,202 @@ final class TerrainSwOccluder {
         scanOut[1] = hi;
     }
 
-    private boolean fillSpanTwo(int iy, int sx, int ex) {
-        double a0 = pA[0], a1 = pA[1];
-        double z0 = pCMin[0] + pB[0] * iy + a0 * sx;
-        double z1 = pCMin[1] + pB[1] * iy + a1 * sx;
-        int row = iy << W_SHIFT;
-        boolean wrote = false;
-        for (int ix = sx; ix <= ex; ix++) {
-            float z = (float) Math.min(z0, z1);
-            int idx = row + ix;
-            if (z > zbuf[idx]) {
-                zbuf[idx] = z;
-                wrote = true;
-            }
-            z0 += a0; z1 += a1;
+    private boolean fillSpan(int iy, int sx, int ex, boolean anyClipped, float boxMaxZ) {
+        if (anyClipped) {
+            return fillSpanClipped(iy, sx, ex);
         }
-        return wrote;
+        int pc = planeCount;
+        if (pc == 1) return fillSpanOne(iy, sx, ex, boxMaxZ);
+        if (pc == 2) return fillSpanTwo(iy, sx, ex, boxMaxZ);
+        return fillSpanThree(iy, sx, ex, boxMaxZ);
     }
 
-    private boolean fillSpan(int iy, int sx, int ex, boolean anyClipped) {
-        if (!anyClipped) {
-            if (planeCount == 1) return fillSpanOne(iy, sx, ex);
-            if (planeCount == 2) return fillSpanTwo(iy, sx, ex);
+    private static float chunkStartFloat(double d0, double d0e, double absA) {
+        return (float) (d0 - (Math.abs(d0) + Math.abs(d0e) + absA) * CHUNK_FLOAT_ERR);
+    }
+
+    private boolean fillSpanOne(int iy, int sx, int ex, float boxMaxZ) {
+        final float[] zb = this.zbuf;
+        final float[] tm = this.tileMin;
+        final double da0 = pA[0], absA0 = pAbsA[0], rz0 = pCMin[0] + pB[0] * iy;
+        final float fa0 = pAF[0];
+        final int row = iy << W_SHIFT, ty = iy >>> TILE_SHIFT, tRow = ty << TW_SHIFT;
+        final int tx0 = sx >>> TILE_SHIFT, tx1 = ex >>> TILE_SHIFT;
+        int dirty = 0;
+        for (int tx = tx0; tx <= tx1; tx++) {
+            float tMin = tm[tRow + tx];
+            if (boxMaxZ <= tMin) continue;
+            int cx0 = tx == tx0 ? sx : (tx << TILE_SHIFT);
+            int cx1 = tx == tx1 ? ex : (tx << TILE_SHIFT) + 7;
+            double d0 = rz0 + da0 * cx0;
+            double d0e = d0 + da0 * (cx1 - cx0);
+            if (d0 <= tMin && d0e <= tMin) continue;
+            float z0 = chunkStartFloat(d0, d0e, absA0);
+            boolean w = false;
+            for (int i = row + cx0, end = row + cx1; i <= end; i++) {
+                if (z0 > zb[i]) { zb[i] = z0; w = true; }
+                z0 += fa0;
+            }
+            if (w) dirty |= (1 << tx);
         }
-        double a0 = pA[0], a1 = pA[1], a2 = pA[2];
+        if (dirty == 0) return false;
+        rowTileDirty[ty] |= dirty;
+        return true;
+    }
+
+    private boolean fillSpanTwo(int iy, int sx, int ex, float boxMaxZ) {
+        final float[] zb = this.zbuf;
+        final float[] tm = this.tileMin;
+        final double da0 = pA[0], da1 = pA[1];
+        final double rz0 = pCMin[0] + pB[0] * iy, rz1 = pCMin[1] + pB[1] * iy;
+        final float fa0 = pAF[0], fa1 = pAF[1];
+        final int row = iy << W_SHIFT, ty = iy >>> TILE_SHIFT, tRow = ty << TW_SHIFT;
+        final int tx0 = sx >>> TILE_SHIFT, tx1 = ex >>> TILE_SHIFT;
+        int dirty = 0;
+        for (int tx = tx0; tx <= tx1; tx++) {
+            float tMin = tm[tRow + tx];
+            if (boxMaxZ <= tMin) continue;
+            int cx0 = tx == tx0 ? sx : (tx << TILE_SHIFT);
+            int cx1 = tx == tx1 ? ex : (tx << TILE_SHIFT) + 7;
+            int len = cx1 - cx0;
+            double d0 = rz0 + da0 * cx0, d0e = d0 + da0 * len;
+            if (d0 <= tMin && d0e <= tMin) continue;
+            double d1 = rz1 + da1 * cx0, d1e = d1 + da1 * len;
+            if (d1 <= tMin && d1e <= tMin) continue;
+            float z0 = chunkStartFloat(d0, d0e, pAbsA[0]);
+            float z1 = chunkStartFloat(d1, d1e, pAbsA[1]);
+            if (writeChunkTwo(zb, row + cx0, row + cx1, z0, z1, fa0, fa1)) {
+                dirty |= (1 << tx);
+            }
+        }
+        if (dirty == 0) return false;
+        rowTileDirty[ty] |= dirty;
+        return true;
+    }
+
+    private static boolean writeChunkTwo(
+        float[] zb, int start, int end, float z0, float z1, float fa0, float fa1
+    ) {
+        boolean w = false;
+        for (int i = start; i <= end; i++) {
+            float z = Math.min(z0, z1);
+            if (z > zb[i]) { zb[i] = z; w = true; }
+            z0 += fa0;
+            z1 += fa1;
+        }
+        return w;
+    }
+
+    private boolean fillSpanThree(int iy, int sx, int ex, float boxMaxZ) {
+        final float[] zb = this.zbuf;
+        final float[] tm = this.tileMin;
+        final double da0 = pA[0], da1 = pA[1], da2 = pA[2];
+        final double rz0 = pCMin[0] + pB[0] * iy;
+        final double rz1 = pCMin[1] + pB[1] * iy;
+        final double rz2 = pCMin[2] + pB[2] * iy;
+        final int row = iy << W_SHIFT, ty = iy >>> TILE_SHIFT, tRow = ty << TW_SHIFT;
+        final int tx0 = sx >>> TILE_SHIFT, tx1 = ex >>> TILE_SHIFT;
+        int dirty = 0;
+        for (int tx = tx0; tx <= tx1; tx++) {
+            float tMin = tm[tRow + tx];
+            if (boxMaxZ <= tMin) continue;
+            int cx0 = tx == tx0 ? sx : (tx << TILE_SHIFT);
+            int cx1 = tx == tx1 ? ex : (tx << TILE_SHIFT) + 7;
+            int len = cx1 - cx0;
+            double d0 = rz0 + da0 * cx0, d0e = d0 + da0 * len;
+            if (d0 <= tMin && d0e <= tMin) continue;
+            double d1 = rz1 + da1 * cx0, d1e = d1 + da1 * len;
+            if (d1 <= tMin && d1e <= tMin) continue;
+            double d2 = rz2 + da2 * cx0, d2e = d2 + da2 * len;
+            if (d2 <= tMin && d2e <= tMin) continue;
+            float z0 = chunkStartFloat(d0, d0e, pAbsA[0]);
+            float z1 = chunkStartFloat(d1, d1e, pAbsA[1]);
+            float z2 = chunkStartFloat(d2, d2e, pAbsA[2]);
+            if (writeChunkThree(zb, row + cx0, row + cx1, z0, z1, z2, pAF[0], pAF[1], pAF[2])) {
+                dirty |= (1 << tx);
+            }
+        }
+        if (dirty == 0) return false;
+        rowTileDirty[ty] |= dirty;
+        return true;
+    }
+
+    private static boolean writeChunkThree(
+        float[] zb, int start, int end, float z0, float z1, float z2, float fa0, float fa1, float fa2
+    ) {
+        boolean w = false;
+        for (int i = start; i <= end; i++) {
+            float z = Math.min(z0, Math.min(z1, z2));
+            if (z > zb[i]) { zb[i] = z; w = true; }
+            z0 += fa0;
+            z1 += fa1;
+            z2 += fa2;
+        }
+        return w;
+    }
+
+    private boolean fillSpanClipped(int iy, int sx, int ex) {
+        final float[] zb = this.zbuf;
+        final double a0 = pA[0], a1 = pA[1], a2 = pA[2];
         double z0 = pCMin[0] + pB[0] * iy + a0 * sx;
         double z1 = pCMin[1] + pB[1] * iy + a1 * sx;
         double z2 = pCMin[2] + pB[2] * iy + a2 * sx;
-        int row = iy << W_SHIFT;
-        boolean wrote = false;
-        if (!anyClipped) {
-            for (int ix = sx; ix <= ex; ix++) {
-                float z = (float) Math.min(z0, Math.min(z1, z2));
-                int idx = row + ix;
-                if (z > zbuf[idx]) {
-                    zbuf[idx] = z;
-                    wrote = true;
-                }
-                z0 += a0; z1 += a1; z2 += a2;
-            }
-            return wrote;
-        }
-        double s0 = pSpan[0], s1 = pSpan[1], s2 = pSpan[2];
-        double maxClip = MAX_CLIPPED_Z * (1.0 - Z_REL_EPS) - Z_ABS_EPS;
+        final double s0 = pSpan[0], s1 = pSpan[1], s2 = pSpan[2];
+        final double maxClip = MAX_CLIPPED_Z * (1.0 - Z_REL_EPS) - Z_ABS_EPS;
+        final int row = iy << W_SHIFT;
+        int dirty = 0;
         for (int ix = sx; ix <= ex; ix++) {
             double zMax = Math.min(z0 + s0, Math.min(z1 + s1, z2 + s2));
             if (zMax <= maxClip) {
                 float z = (float) Math.min(z0, Math.min(z1, z2));
                 int idx = row + ix;
-                if (z > zbuf[idx]) {
-                    zbuf[idx] = z;
-                    wrote = true;
+                if (z > zb[idx]) {
+                    zb[idx] = z;
+                    dirty |= (1 << (ix >>> TILE_SHIFT));
                 }
             }
             z0 += a0; z1 += a1; z2 += a2;
         }
-        return wrote;
+        if (dirty == 0) return false;
+        rowTileDirty[iy >>> TILE_SHIFT] |= dirty;
+        return true;
     }
 
-    private boolean fillSpanOne(int iy, int sx, int ex) {
-        double a0 = pA[0];
-        double z0 = pCMin[0] + pB[0] * iy + a0 * sx;
-        int row = iy << W_SHIFT;
-        boolean wrote = false;
-        for (int ix = sx; ix <= ex; ix++) {
-            float z = (float) z0;
-            int idx = row + ix;
-            if (z > zbuf[idx]) {
-                zbuf[idx] = z;
-                wrote = true;
+    private void refreshAllDirtyTiles() {
+        for (int ty = 0; ty < TH; ty++) {
+            int mask = rowTileDirty[ty];
+            while (mask != 0) {
+                int tx = Integer.numberOfTrailingZeros(mask);
+                mask &= mask - 1;
+                refreshTile(tx, ty);
             }
-            z0 += a0;
         }
-        return wrote;
+    }
+
+    private float refreshTile(int tx, int ty) {
+        int t = (ty << TW_SHIFT) | tx;
+        rowTileDirty[ty] &= ~(1 << tx);
+        final float[] zb = this.zbuf;
+        float cur = tileMin[t];
+        int x0 = tx << TILE_SHIFT;
+        int y0 = ty << TILE_SHIFT;
+        int r0 = (y0 << W_SHIFT) + x0;
+        int r7 = r0 + (7 << W_SHIFT);
+        float m = Math.min(Math.min(zb[r0], zb[r0 + 7]), Math.min(zb[r7], zb[r7 + 7]));
+        if (m <= cur) {
+            return cur;
+        }
+        for (int dy = 0; dy < 8; dy++) {
+            int row = ((y0 + dy) << W_SHIFT) + x0;
+            float a = Math.min(Math.min(zb[row], zb[row + 1]), Math.min(zb[row + 2], zb[row + 3]));
+            float b = Math.min(Math.min(zb[row + 4], zb[row + 5]), Math.min(zb[row + 6], zb[row + 7]));
+            m = Math.min(m, Math.min(a, b));
+            if (m <= cur) {
+                return cur;
+            }
+        }
+        tileMin[t] = m;
+        return m;
     }
 
     /** Returns {@code true} when at least one occluder wrote into the depth buffer. */
@@ -767,7 +988,11 @@ final class TerrainSwOccluder {
             if (v > maxV) maxV = v;
             if (nz > maxNz) maxNz = nz;
         }
-        return isRectOccluded(minU, maxU, minV, maxV, maxNz);
+        if (!Float.isFinite(maxNz)) {
+            return false;
+        }
+        float nearestZ = Math.max(0.0f, maxNz) * (1.0f + Z_REL_EPS) + Z_ABS_EPS;
+        return isRectOccludedAt(minU, maxU, minV, maxV, nearestZ);
     }
 
     private float minDistSqToEye(float x0, float y0, float z0, float x1, float y1, float z1) {
@@ -778,29 +1003,85 @@ final class TerrainSwOccluder {
         return dx * dx + dy * dy + dz * dz;
     }
 
-    private boolean isRectOccluded(float minU, float maxU, float minV, float maxV, float maxNz) {
-        if (maxU < 0.0f || minU >= W || maxV < 0.0f || minV >= H || !Float.isFinite(maxNz)) {
+    private boolean isRectOccludedAt(float minU, float maxU, float minV, float maxV, float nearestZ) {
+        if (!(maxU >= 0.0f && minU < W && maxV >= 0.0f && minV < H && nearestZ < 1.0f)) {
             return false;
         }
-        float nearestZ = Math.max(0.0f, maxNz) * (1.0f + Z_REL_EPS) + Z_ABS_EPS;
-        if (nearestZ >= 1.0f) {
-            return false;
-        }
-        int ix0 = Math.max(0, (int) Math.floor(minU - EDGE_EPS));
-        int ix1 = Math.min(W - 1, (int) Math.floor(maxU + EDGE_EPS));
-        int iy0 = Math.max(0, (int) Math.floor(minV - EDGE_EPS));
-        int iy1 = Math.min(H - 1, (int) Math.floor(maxV + EDGE_EPS));
-        // Fast-reject on the 4 corners before scanning the interior.
+        int ix0 = minU <= EDGE_EPS ? 0 : (int) Math.floor(minU - EDGE_EPS);
+        int ix1 = maxU >= W - 1 - EDGE_EPS ? W - 1 : (int) Math.floor(maxU + EDGE_EPS);
+        int iy0 = minV <= EDGE_EPS ? 0 : (int) Math.floor(minV - EDGE_EPS);
+        int iy1 = maxV >= H - 1 - EDGE_EPS ? H - 1 : (int) Math.floor(maxV + EDGE_EPS);
+        final float[] zb = this.zbuf;
         int r0 = iy0 << W_SHIFT;
         int r1 = iy1 << W_SHIFT;
-        if (zbuf[r0 + ix0] <= nearestZ || zbuf[r0 + ix1] <= nearestZ
-            || zbuf[r1 + ix0] <= nearestZ || zbuf[r1 + ix1] <= nearestZ) {
+        if (zb[r0 + ix0] <= nearestZ || zb[r0 + ix1] <= nearestZ
+            || zb[r1 + ix0] <= nearestZ || zb[r1 + ix1] <= nearestZ) {
             return false;
         }
-        for (int iy = iy0; iy <= iy1; iy++) {
+        return areTilesOccluded(ix0, ix1, iy0, iy1, nearestZ);
+    }
+
+    private boolean areTilesOccluded(int ix0, int ix1, int iy0, int iy1, float nearestZ) {
+        final float[] tm = this.tileMin;
+        int tx0 = ix0 >>> TILE_SHIFT, tx1 = ix1 >>> TILE_SHIFT;
+        int ty0 = iy0 >>> TILE_SHIFT, ty1 = iy1 >>> TILE_SHIFT;
+        for (int ty = ty0; ty <= ty1; ty++) {
+            int tRow = ty << TW_SHIFT;
+            int yLo = ty << TILE_SHIFT;
+            int yHi = yLo + 7;
+            boolean fullY = iy0 <= yLo && iy1 >= yHi;
+            int sy0 = fullY ? yLo : Math.max(iy0, yLo);
+            int sy1 = fullY ? yHi : Math.min(iy1, yHi);
+            for (int tx = tx0; tx <= tx1; tx++) {
+                if (tm[tRow + tx] > nearestZ) {
+                    continue;
+                }
+                int xLo = tx << TILE_SHIFT;
+                int xHi = xLo + 7;
+                if (fullY && ix0 <= xLo && ix1 >= xHi) {
+                    if ((rowTileDirty[ty] & (1 << tx)) == 0 || refreshTile(tx, ty) <= nearestZ) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (!isSubTileOccluded(Math.max(ix0, xLo), Math.min(ix1, xHi), sy0, sy1, nearestZ)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean isSubTileOccluded(int sx0, int sx1, int sy0, int sy1, float nearestZ) {
+        final float[] zb = this.zbuf;
+        for (int iy = sy0; iy <= sy1; iy++) {
             int row = iy << W_SHIFT;
-            for (int ix = ix0; ix <= ix1; ix++) {
-                if (zbuf[row + ix] <= nearestZ) {
+            for (int ix = sx0; ix <= sx1; ix++) {
+                if (zb[row + ix] <= nearestZ) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /** Test-only check of the coarse Hi-Z invariant across all {@code 16x9} tiles. */
+    boolean verifyHiZInvariant() {
+        if (!hasZ) {
+            return true;
+        }
+        for (int ty = 0; ty < TH; ty++) {
+            for (int tx = 0; tx < TW; tx++) {
+                float exact = Float.POSITIVE_INFINITY;
+                for (int dy = 0; dy < 8; dy++) {
+                    int row = ((ty * 8 + dy) << W_SHIFT) + tx * 8;
+                    for (int dx = 0; dx < 8; dx++) {
+                        exact = Math.min(exact, zbuf[row + dx]);
+                    }
+                }
+                float cached = tileMin[(ty << TW_SHIFT) | tx];
+                boolean dirty = (rowTileDirty[ty] & (1 << tx)) != 0;
+                if (cached > exact || (!dirty && cached != exact)) {
                     return false;
                 }
             }
