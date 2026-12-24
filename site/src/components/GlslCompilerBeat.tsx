@@ -10,10 +10,11 @@ export function GlslCompilerBeat() {
     <div>
       <div className="home-shader-note">
         <span>
-          <strong>1,020/1,020</strong> stages across 5 packs (3 draw-uniform modes) lower to Vulkan
-          GLSL 450 and Metal 3 MSL 3.0 with <span className="mono">BSZP</span> v1 bundles;{" "}
-          <strong>1,200/1,200</strong> pass pairs (<strong>2,400/2,400</strong> stages) pass{" "}
-          <span className="mono">glslangValidator</span> at GLSL 330/410 Core.
+          <strong>4</strong> external <span className="mono">.zip</span> shaderpacks run live on
+          Minecraft 26.4.1 Vulkan via <span className="mono">BSZP</span> v1 (
+          <strong>1,020/1,020</strong> stages lowered to Vulkan GLSL 450 and MSL 3.0 across 5 packs
+          and 3 draw-uniform modes). Unsupported packs fail closed to vanilla with an exact
+          diagnostic.
         </span>
         <span className="home-shader-note-actions">
           <button
@@ -37,18 +38,18 @@ export function GlslCompilerBeat() {
             <thead>
               <tr>
                 <th>Pack</th>
-                <th className="is-num">Shadow</th>
-                <th className="is-num">Core 330 &amp; 410</th>
-                <th>Runtime</th>
+                <th>26.4.1 status</th>
+                <th className="is-num">Passes</th>
+                <th className="is-num">Parity vs Iris 1.12.5</th>
               </tr>
             </thead>
             <tbody>
               {GLSL_VERIFIED_PACKS.map((pack) => (
                 <tr key={pack.id}>
                   <td>{pack.name}</td>
-                  <td className="is-num">{pack.shadowResPx.toLocaleString("en-US")} px</td>
-                  <td className="is-num">Linked</td>
                   <td>{pack.status}</td>
+                  <td className="is-num">{pack.passes}</td>
+                  <td className="is-num">{pack.parity}</td>
                 </tr>
               ))}
             </tbody>

@@ -12,7 +12,7 @@ Marrow's clean-room shaderpack compiler lives in `packages/core/glsl` (Tier 2, `
 |---|---|---|---|
 | Bloodstream native shaders | `Off` (`0`), `30` classic presets (`1..30`), and `14` Signature Shaders (`31..44`) in `packages/engine/gpu/shader_presets.blood` and `shader_styles.blood` | Native 11-pass HDR `Renderpearl` SPIR-V pipeline driven by a `512 B` `BSV2` packet (instant swap, no recompile) | Live on `26.4.1` Vulkan; Metal 3 SPIR-V to MSL 3.0 validated (live macOS capture pending) |
 | glsl PassGraph compiler | Multi-pass `.zip` archives under `shaders/` (`shaders.properties`, `block.properties`, `.vsh`/`.fsh`/`.gsh`) | Full `#include` expansion, option scanning, stage fallback resolution, `program.*.enabled`, and `CompiledPassGraph` | Live in `packages/core/glsl` |
-| glsl Vulkan 450 & `BSZP` v1 | Paired VS/FS stages from `compat.blood` (`vulkan.blood`, `vulkan_terrain.blood`, `vulkan_bundle.blood`) | Packs `std140` UBOs, compacts `set = 0` samplers, lowers `sampler2DShadow` to 4-tap PCF, adds `UberGpuBuffer` vertex pulling, and serializes `BSZP` v1 | Compiler live; `26.4.1` host runner in progress |
+| glsl Vulkan 450 & `BSZP` v1 | Paired VS/FS stages from `compat.blood` (`vulkan.blood`, `vulkan_terrain.blood`, `vulkan_bundle.blood`) | Packs `std140` UBOs, compacts `set = 0` samplers, lowers `sampler2DShadow` to 4-tap PCF, adds `UberGpuBuffer` vertex pulling, and serializes `BSZP` v1 | Live on `26.4.1` Vulkan (4 verified packs, fail-closed on unsupported packs); Metal 3 `UNORM16`/`SNORM` compiled on Apple M4 (live macOS capture pending) |
 
 ## 1. Shaderpack archive layout and ZIP safety bounds {#glsl-layout}
 
@@ -135,16 +135,23 @@ pub fn inspect_graph(g: glsl.CompiledPassGraph) {
 }
 ```
 
-## 4. Verified shaderpack compile counts {#glsl-verified-packs}
+## 4. Verified 26.4.1 shaderpacks and `BSZP` v1 runner {#glsl-verified-packs}
 
-External `.zip` shaderpacks compile and link through `packages/core/glsl` at GLSL `330` and `410` Core without redistributing third-party pack files.
+Drop an unmodified OptiFine or Iris `.zip` into `<gameDir>/shaderpacks/` (Marrow never redistributes third-party pack files). Select it from the `B` drawer using the `Zip` filter, or set the `bloodstream.zip_pack` host config key (accepts a discovered slug, filename with `.zip`, or stem; set `""` to clear, and `bloodstream.zip_profile` for a profile).
 
-| Shaderpack | Shadow map | Core 330 & 410 | Status |
+On selection, Bloodstream lowers paired stages to Vulkan GLSL `450`, writes an atomically cached `BSZP` v1 bundle under `<gameDir>/.marrow/shader-cache/bszp/`, and compiles SPIR-V in parallel with `lwjgl-shaderc` (with SHA-256 disk caching). If `gbuffers_terrain` is missing or any declared core pass (`gbuffers_terrain`, `deferred*`, `composite*`, `final`) fails to lower or compile, Bloodstream fails closed to unmodified vanilla and publishes the reason via `bloodstream.zip_status` and `bloodstream.zip_error` (mirrored in `GET /state` as `shader_zip_status` and `shader_zip_error`).
+
+| Shaderpack | Passes | Parity vs Iris `1.12.5` + Sodium `0.9.4` | `26.4.1` Vulkan status |
 |---|---|---|---|
-| BSL | `2048 px` | Linked | `26.4.1` `MRHI` in progress |
-| Complementary Reimagined | `2048 px` | Linked | `26.4.1` `MRHI` in progress |
-| MakeUp-UltraFast | `840 px` | Linked | `26.4.1` `MRHI` in progress |
-| Bliss | `2048 px` | Linked | `26.4.1` `MRHI` in progress |
+| Complementary Reimagined `r5.10.1` | `28/29` (4-MRT) | MAE `0.0111`, PSNR `33.1 dB` | Live |
+| Complementary Unbound `r5.10.1` | `28/29` (4-MRT) | MAE `0.0405` | Live |
+| BSL `v10.1.10` | `28/28` | SSIM `0.923`, MAE `0.0408` | Live |
+| MakeUp-UltraFast `9.6b` | `25/25` | MAE `0.0344`, PSNR `25.0 dB` | Live |
+| Mellow `3.5.1` | Fail closed | n/a | Vanilla fallback (`sampler3D`) |
+| Bliss `2.1.2` | Fail closed | n/a | Vanilla fallback (`highp` builtin overload) |
+| photon `v1.4` | Fail closed | n/a | Vanilla fallback (struct varyings) |
+
+On macOS, Metal 3 `UNORM16` (`R16`, `RG16`, `RGBA16`) and `SNORM` (`R8`, `RG8`, `RGBA8`, `R16`, `RG16`, `RGBA16`) pixel formats are compiled on Apple M4; live macOS capture is pending. Offline, `1,020/1,020` stages across 5 packs and 3 draw-uniform modes compile to Vulkan GLSL `450` SPIR-V and translate to Metal 3 MSL `3.0`, and `1,200/1,200` pass pairs pass `glslangValidator` at GLSL `330`/`410` Core.
 
 When targeting GLSL `410 Core` (where `layout(binding = N)` is rejected on samplers and UBOs), `glsl.UpgradeOpts.new(410u16)` enables `strip_layout_binding` automatically whenever `target_version <= 410` and returns the stripped `(uniform_name, binding)` pairs in `UpgradeResult.bindings` for explicit host binding.
 
@@ -159,17 +166,17 @@ pub fn upgrade_for_macos(legacy_fsh: str) -> glsl.UpgradeResult {
 }
 ```
 
-## 5. Bloodstream preset comparison {#glsl-visual}
+## 5. Live 26.4.1 `.zip` shaderpack comparison {#glsl-visual}
 
-The comparison below shows Marrow's single-pass Bloodstream LDR grading preset (captured on unmodified vanilla Minecraft `26.1.2`; `26.4.1` `Renderpearl` / `MRHI` recapture pending). The capture below contrasts untouched vanilla (`Off`) against Bloodstream's built-in **Complementary Reimagined** LDR grading preset.
+The comparison below shows the real **Complementary Reimagined `r5.10.1`** `.zip` shaderpack running on Minecraft `26.4.1` Vulkan from the exact same camera: Iris `1.12.5` + Sodium `0.9.4` on the left, and standalone Marrow + Vessel + Bloodstream (`BSZP` v1, `28/29` passes at 4-MRT) on the right.
 
 :::compare
-![Vanilla (Off)](/media/standalone-sunset-vanilla.webp)
+![Iris 1.12.5 + Sodium 0.9.4](/media/bs-264-compr-iris.webp)
 
-![Bloodstream preset](/media/standalone-sunset-comp.webp)
+![Marrow + Bloodstream (BSZP v1)](/media/bs-264-compr-marrow.webp)
 :::
 
-Captured directly on unmodified vanilla Minecraft 26.1.2 with standalone Marrow. This shows a built-in Bloodstream single-pass LDR grading preset, not an executed multi-pass .zip shaderpack.
+Measured parity against Iris `1.12.5` + Sodium `0.9.4` on this `1920x1080` frame: MAE `0.0111`, PSNR `33.1 dB`.
 
 ## 6. Testing a shaderpack and hot-path helpers {#glsl-test}
 

@@ -1,16 +1,15 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { mediaSrcSet, mediaThumb } from "../data/catalogSeed";
-import { COMPARE_LOOKS, LOOK_BY_ID, VANILLA_LOOK } from "../data/siteData";
+import { COMPARE_LOOKS, LOOK_BY_ID, VANILLA_LOOK, ZIP_COMPARE_PACKS } from "../data/siteData";
 import { useStore, type StageMode } from "../lib/store";
 import { SplitCompare, type SplitLayer, type SplitMedia } from "./SplitCompare";
 
-type ShaderMode = "compare" | "showcase" | "bsl" | "makeup" | "drawer";
+type ShaderMode = "compare" | "zip" | "showcase" | "drawer";
 
 const SHADER_MODES: readonly { id: ShaderMode; label: string }[] = [
   { id: "compare", label: "Signature" },
+  { id: "zip", label: "Zip packs" },
   { id: "showcase", label: "Showcase" },
-  { id: "bsl", label: "BSL 1.21.1" },
-  { id: "makeup", label: "MakeUp 1.21.1" },
   { id: "drawer", label: "Drawer" },
 ];
 
@@ -29,37 +28,22 @@ const SHOWCASE_NEON_PANE = stagePane(
   "/media/bs-v2-neon-rain.webp",
   "Neon Rain Signature Shader with colored voxel lighting and wet reflections on Minecraft 26.4.1 (Vulkan)"
 );
-const BSL_IRIS_PANE = stagePane(
-  "/media/shader-bsl-iris.webp",
-  "BSL v10.1.1 volumetric clouds on Iris and Sodium in Minecraft 1.21.1"
-);
-const BSL_MARROW_PANE = stagePane(
-  "/media/shader-bsl-marrow.webp",
-  "BSL v10.1.1 volumetric clouds on standalone Marrow and Bloodstream in Minecraft 1.21.1"
-);
-const MAKEUP_IRIS_PANE = stagePane(
-  "/media/shader-makeup-iris.webp",
-  "MakeUp-UltraFast 9.6b on Iris and Sodium in Minecraft 1.21.1"
-);
-const MAKEUP_MARROW_PANE = stagePane(
-  "/media/shader-makeup-marrow.webp",
-  "MakeUp-UltraFast 9.6b on standalone Marrow and Bloodstream in Minecraft 1.21.1"
-);
 
-const DRAWER_SRC = "/media/bs-v2-drawer-packs.webp";
+const DRAWER_SRC = "/media/bs-v2-drawer-zip.webp";
 const DRAWER_ALT =
-  "Bloodstream v2 in-game B drawer showing 14 Signature Shaders, 30 classic presets, quality profiles, and 5 tabs on Minecraft 26.4.1";
+  "Bloodstream v2 in-game B drawer showing 14 Signature Shaders, the Zip filter, and 7 external .zip shaderpacks with Complementary Unbound r5.10.1 active on Minecraft 26.4.1";
 
 export function ShaderWipeBeat() {
   const uid = useId();
   const { stageMode, setStageMode, compareLook, setCompareLook } = useStore();
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [mode, setMode] = useState<ShaderMode>("compare");
+  const [zipId, setZipId] = useState<string>(ZIP_COMPARE_PACKS[0].id);
+  const [zipSplit, setZipSplit] = useState<number>(50);
   const [visited, setVisited] = useState<Record<ShaderMode, boolean>>({
     compare: true,
+    zip: false,
     showcase: false,
-    bsl: false,
-    makeup: false,
     drawer: false,
   });
   const markVisited = (m: ShaderMode) => {
@@ -95,11 +79,12 @@ export function ShaderWipeBeat() {
   );
 
   const isCompare = mode === "compare";
+  const isZip = mode === "zip";
   const isShowcase = mode === "showcase";
-  const isBsl = mode === "bsl";
-  const isMakeup = mode === "makeup";
   const isDrawer = mode === "drawer";
+  const showWhispers = isCompare || isZip;
   const right = LOOK_BY_ID[compareLook] ?? COMPARE_LOOKS[0];
+  const activeZip = ZIP_COMPARE_PACKS.find((p) => p.id === zipId) ?? ZIP_COMPARE_PACKS[0];
 
   const onModeKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     let nextIdx: number | null = null;
@@ -149,24 +134,37 @@ export function ShaderWipeBeat() {
         </div>
 
         <div
-          className={`whispers shader-looks ${isCompare ? "" : "is-invisible"}`}
+          className={`whispers shader-looks ${showWhispers ? "" : "is-invisible"}`}
           role="group"
-          aria-label="Signature Shader"
-          aria-hidden={!isCompare || undefined}
+          aria-label={isZip ? "Shaderpack zip" : "Signature Shader"}
+          aria-hidden={!showWhispers || undefined}
         >
-          {COMPARE_LOOKS.map((look) => (
-            <button
-              key={look.id}
-              type="button"
-              className="whisper"
-              tabIndex={isCompare ? 0 : -1}
-              aria-pressed={right.id === look.id}
-              data-active={right.id === look.id}
-              onClick={() => setCompareLook(look.id)}
-            >
-              {look.short}
-            </button>
-          ))}
+          {isZip
+            ? ZIP_COMPARE_PACKS.map((pack) => (
+                <button
+                  key={pack.id}
+                  type="button"
+                  className="whisper"
+                  aria-pressed={activeZip.id === pack.id}
+                  data-active={activeZip.id === pack.id}
+                  onClick={() => setZipId(pack.id)}
+                >
+                  {pack.short}
+                </button>
+              ))
+            : COMPARE_LOOKS.map((look) => (
+                <button
+                  key={look.id}
+                  type="button"
+                  className="whisper"
+                  tabIndex={isCompare ? 0 : -1}
+                  aria-pressed={right.id === look.id}
+                  data-active={right.id === look.id}
+                  onClick={() => setCompareLook(look.id)}
+                >
+                  {look.short}
+                </button>
+              ))}
         </div>
       </div>
 
@@ -191,6 +189,34 @@ export function ShaderWipeBeat() {
           </div>
 
           <div
+            id={`${uid}-panel-zip`}
+            role="tabpanel"
+            aria-labelledby={`${uid}-tab-zip`}
+            className={`media-layer ${isZip ? "" : "is-hidden"}`}
+            aria-hidden={!isZip || undefined}
+          >
+            {visited.zip && (
+              <SplitCompare
+                key={activeZip.id}
+                active={isZip}
+                split={zipSplit}
+                onSplitChange={setZipSplit}
+                left={stagePane(
+                  activeZip.irisSrc,
+                  `${activeZip.name} on Iris 1.12.5 and Sodium 0.9.4 in Minecraft 26.4.1 (Vulkan)`
+                )}
+                right={stagePane(
+                  activeZip.marrowSrc,
+                  `${activeZip.name} on standalone Marrow, Vessel, and Bloodstream in Minecraft 26.4.1 (Vulkan)`
+                )}
+                leftLabel="Iris 1.12.5 + Sodium"
+                rightLabel="Marrow + Bloodstream"
+                ariaLabel={`Compare ${activeZip.name} on Iris 1.12.5 and Sodium 0.9.4 versus Marrow and Bloodstream on Minecraft 26.4.1 Vulkan. Drag or press arrow keys.`}
+              />
+            )}
+          </div>
+
+          <div
             id={`${uid}-panel-showcase`}
             role="tabpanel"
             aria-labelledby={`${uid}-tab-showcase`}
@@ -205,44 +231,6 @@ export function ShaderWipeBeat() {
                 leftLabel="Vanilla 26.4.1"
                 rightLabel="Neon Rain"
                 ariaLabel="Compare Vanilla Minecraft 26.4.1 and Neon Rain colored voxel lighting at night. Drag or press arrow keys."
-              />
-            )}
-          </div>
-
-          <div
-            id={`${uid}-panel-bsl`}
-            role="tabpanel"
-            aria-labelledby={`${uid}-tab-bsl`}
-            className={`media-layer ${isBsl ? "" : "is-hidden"}`}
-            aria-hidden={!isBsl || undefined}
-          >
-            {visited.bsl && (
-              <SplitCompare
-                active={isBsl}
-                left={BSL_IRIS_PANE}
-                right={BSL_MARROW_PANE}
-                leftLabel="Iris + Sodium"
-                rightLabel="Marrow + Bloodstream"
-                ariaLabel="Compare BSL v10.1.1 on Iris and Sodium versus Marrow and Bloodstream. Drag or press arrow keys."
-              />
-            )}
-          </div>
-
-          <div
-            id={`${uid}-panel-makeup`}
-            role="tabpanel"
-            aria-labelledby={`${uid}-tab-makeup`}
-            className={`media-layer ${isMakeup ? "" : "is-hidden"}`}
-            aria-hidden={!isMakeup || undefined}
-          >
-            {visited.makeup && (
-              <SplitCompare
-                active={isMakeup}
-                left={MAKEUP_IRIS_PANE}
-                right={MAKEUP_MARROW_PANE}
-                leftLabel="Iris + Sodium"
-                rightLabel="Marrow + Bloodstream"
-                ariaLabel="Compare MakeUp-UltraFast 9.6b on Iris and Sodium versus Marrow and Bloodstream. Drag or press arrow keys."
               />
             )}
           </div>
@@ -276,17 +264,14 @@ export function ShaderWipeBeat() {
         <p className={`hero-caption ${isCompare ? "" : "is-hidden"}`} aria-hidden={!isCompare || undefined}>
           Built-in Signature Shaders on standalone Minecraft 26.4.1 (Vulkan).
         </p>
+        <p className={`hero-caption ${isZip ? "" : "is-hidden"}`} aria-hidden={!isZip || undefined}>
+          {activeZip.name} on Minecraft 26.4.1 Vulkan: Iris 1.12.5 + Sodium 0.9.4 vs Marrow + Vessel + Bloodstream ({activeZip.parity}).
+        </p>
         <p className={`hero-caption ${isShowcase ? "" : "is-hidden"}`} aria-hidden={!isShowcase || undefined}>
           Neon Rain colored voxel lighting and wet reflections on Minecraft 26.4.1 (Vulkan).
         </p>
-        <p className={`hero-caption ${isBsl ? "" : "is-hidden"}`} aria-hidden={!isBsl || undefined}>
-          BSL v10.1.1 vs Iris (earlier Minecraft 1.21.1 OpenGL capture).
-        </p>
-        <p className={`hero-caption ${isMakeup ? "" : "is-hidden"}`} aria-hidden={!isMakeup || undefined}>
-          MakeUp 9.6b vs Iris (earlier Minecraft 1.21.1 OpenGL capture).
-        </p>
         <p className={`hero-caption ${isDrawer ? "" : "is-hidden"}`} aria-hidden={!isDrawer || undefined}>
-          Press B for 14 Signature Shaders, 30 classic presets, Photo Mode, and live GPU timings.
+          Press B for 14 Signature Shaders, 30 classic presets, external .zip shaderpacks, Photo Mode, and live GPU timings.
         </p>
       </div>
     </div>

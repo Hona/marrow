@@ -102,9 +102,7 @@ const THUMB_FILES = new Set([
   "standalone-showcase-light.webp",
   "standalone-showcase-dark.webp",
   "bs-v2-van-s1-day.webp",
-  "bs-v2-van-s1-night.webp",
   "bs-v2-van-s2-night.webp",
-  "bs-v2-van-s3-dusk.webp",
   "bs-v2-van-s5-night.webp",
   "bs-v2-van-s5-dusk.webp",
   "bs-v2-solstice.webp",
@@ -125,7 +123,16 @@ const THUMB_FILES = new Set([
   "bs-v2-drawer-packs.webp",
   "bs-v2-drawer-perf.webp",
   "bs-v2-drawer-photo.webp",
+  "bs-v2-drawer-zip.webp",
   "bs-v2-s5-glass-day.webp",
+  "bs-264-compr-iris.webp",
+  "bs-264-compr-marrow.webp",
+  "bs-264-compu-iris.webp",
+  "bs-264-compu-marrow.webp",
+  "bs-264-bsl-iris.webp",
+  "bs-264-bsl-marrow.webp",
+  "bs-264-makeup-iris.webp",
+  "bs-264-makeup-marrow.webp",
 ]);
 
 /** Returns the 640x360 WebP thumbnail path when one exists, else the original src. */
@@ -191,6 +198,11 @@ export const SEED_MODS: readonly CatalogMod[] = [
         caption: "Solstice at dusk with stained glass, lanterns, and glowing ores.",
       },
       {
+        src: "/media/bs-v2-drawer-zip.webp",
+        alt: "Bloodstream in-game B drawer showing 14 Signature Shaders, the Zip filter, and 7 external .zip shaderpacks with Complementary Unbound r5.10.1 active on Minecraft 26.4.1",
+        caption: "Live B drawer with Signature Shaders, the Zip filter, and Complementary Unbound r5.10.1 active.",
+      },
+      {
         src: "/media/bs-v2-drawer-packs.webp",
         alt: "Bloodstream in-game B drawer open on the Packs tab showing 14 Signature Shaders and 30 classic presets",
         caption: "Press B for the live drawer: Packs, Tune, FX, Photo, and Perf tabs.",
@@ -208,10 +220,11 @@ export const SEED_MODS: readonly CatalogMod[] = [
     ],
     overview: [
       "Bloodstream v2 is a native 11-pass HDR shader engine built directly on Minecraft 26.4.1 Renderpearl for Vulkan and Metal 3 MSL 3.0, with no separate shader loader or restart when you switch shaders.",
-      "It starts off by default. Press B in game to open the 5-tab drawer, swap across 14 original Signature Shaders, 30 classic presets, and installable community Looks, or press V for split-screen and \\ to peek at vanilla.",
+      "It starts off by default. Press B in game to open the 5-tab drawer, swap across 14 original Signature Shaders, 30 classic presets, installable community Looks, and external .zip shaderpacks via the Zip filter, or press V for split-screen and \\ to peek at vanilla.",
     ],
     highlights: [
       "14 Signature Shaders and 30 classic presets with instant switching",
+      "Live BSZP v1 .zip shaderpack runner on 26.4.1 Vulkan (fails closed to vanilla on unsupported packs)",
       "11-pass native HDR Renderpearl engine on Vulkan and Metal 3 MSL 3.0",
       "5 quality profiles and a live B drawer with 5 tabs (Packs, Tune, FX, Photo, Perf)",
       "Built-in Photo Mode, V split-screen, and \\ vanilla peek",

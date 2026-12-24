@@ -106,7 +106,7 @@ export function HomePage() {
               </Link>
             </div>
             <p className="sec-sub">
-              Bloodstream runs a native Renderpearl HDR engine on Minecraft 26.4.1 with 14 original Signature Shaders, 30 classic presets, and GLSL shaderpack .zip lowering. Drag the slider to compare live captures.
+              Bloodstream runs a native Renderpearl HDR engine on Minecraft 26.4.1 with 14 original Signature Shaders, 30 classic presets, and live GLSL shaderpack .zip support on Vulkan. Drag the slider to compare against vanilla or Iris 1.12.5.
             </p>
           </div>
           <ShaderWipeBeat />
