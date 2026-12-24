@@ -564,6 +564,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private volatile boolean marrowScreenOpen;
     private boolean closingMarrowScreen;
+    /** True on the client thread while {@link #onClientSendCommand(String)} is dispatching. */
+    private boolean inClientSendCommand;
     /** A mod asked to close the container screen; done on the next client tick, outside rendering. */
     private volatile boolean closeContainerPending;
     /** Screen buttons mods asked to press ({@code OPEN_SCREEN_FLAG_*}); pressed on the next client tick. */
@@ -909,6 +911,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.clearMenuActionRing();
         lastMenuInstance = null;
         marrowScreenOpen = false;
+        inClientSendCommand = false;
         drawerCursorOwned = false;
         textInputOwned = false;
         textInputScreen = null;
@@ -1018,6 +1021,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (mc != null && mc.getRunningThread() != null && Thread.currentThread() != mc.getRunningThread()) {
             syncScreenOpenFlag(mc);
             mc.execute(() -> applyOpenScreen(mc, this.marrowScreenOpen));
+            return;
+        }
+        if (open && inClientSendCommand && mc != null) {
+            // Defer installing MarrowScreen until ChatScreen.keyPressed finishes setting
+            // ExitReason.DONE and calling gui.setScreen(null), avoiding both screen clobber
+            // and saving the submitted command as an interrupted draft.
+            syncScreenOpenFlag(mc);
+            mc.schedule(() -> applyOpenScreen(mc, this.marrowScreenOpen));
             return;
         }
         applyOpenScreen(mc, open);
@@ -9838,7 +9849,42 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || command == null) {
             return false;
         }
-        return ad.runtime.dispatchClientCommand(command);
+        Minecraft mc = ad.client;
+        boolean onClientThread = mc != null && (mc.getRunningThread() == null
+            || Thread.currentThread() == mc.getRunningThread());
+        boolean hookActive = !ad.runtime.isDedicatedServer()
+            && (ad.runtime.activeHooksMask() & HostAbi.HOOK_CLIENT_COMMAND) != 0L;
+        if (!onClientThread || !hookActive) {
+            return ad.runtime.dispatchClientCommand(command);
+        }
+        // ChatScreen.keyPressed invokes handleChatInput (and sendCommand) before setting
+        // ExitReason.DONE and calling gui.setScreen(null). Temporarily mask a plain ChatScreen
+        // in HF_MC_SCREEN_OPEN so Ui.open_local_screen succeeds directly inside
+        // HOOK_CLIENT_COMMAND, then drain CMD_OPEN_SCREEN on the next scheduled client task
+        // after ChatScreen finishes closing.
+        boolean maskChat = !ad.marrowScreenOpen && mc.gui != null
+            && Mc264ScreenFlags.isPlainChatScreen(mc.gui.screen());
+        OffHeapRegion frame = maskChat ? ad.runtime.hostFrame() : null;
+        boolean prevInCmd = ad.inClientSendCommand;
+        ad.inClientSendCommand = true;
+        if (frame != null && frame.address() != 0L) {
+            frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, 0);
+        }
+        try {
+            return ad.runtime.dispatchClientCommand(command);
+        } finally {
+            ad.inClientSendCommand = prevInCmd;
+            if (maskChat) {
+                ad.syncScreenOpenFlag(mc);
+            }
+            if (!prevInCmd) {
+                mc.schedule(() -> {
+                    if (active == ad && ad.runtime.isInitialized()) {
+                        ad.runtime.drainClientCommands();
+                    }
+                });
+            }
+        }
     }
 
     /**

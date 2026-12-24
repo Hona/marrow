@@ -622,7 +622,7 @@ pub fn draw_text_field(
     placeholder: str,
     max_chars: u32,
 ) -> TextFieldEvent {
-    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, false)
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, false, false)
 }
 
 /// Variant of `draw_text_field` that activates the golden-yellow `#FFFFFF55`
@@ -636,7 +636,22 @@ pub fn draw_text_field_styled(
     max_chars: u32,
     highlight: bool,
 ) -> TextFieldEvent {
-    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight)
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight, false)
+}
+
+/// Variant of `draw_text_field` supporting both the inventory-highlight border and
+/// `borderless` mode (omitting the default background fill, outer border, and
+/// frame inset padding so the caller can draw its own frame).
+pub fn draw_text_field_ex(
+    mut ctx: UiContext,
+    id: str,
+    r: marrow.Rect,
+    placeholder: str,
+    max_chars: u32,
+    highlight: bool,
+    borderless: bool,
+) -> TextFieldEvent {
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight, borderless)
 }
 
 priv fn tf_register_focus_order(mut ctx: UiContext, full_id: str) -> u64 {
@@ -695,6 +710,7 @@ priv fn draw_text_field_impl(
     placeholder: str,
     max_chars: u32,
     highlight_arg: bool,
+    borderless: bool,
 ) -> TextFieldEvent {
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
@@ -1028,7 +1044,7 @@ priv fn draw_text_field_impl(
     let s: f32 = ui_scale(ctx)
     let bw: u8 = clamp_border_u8(s)
 
-    if sr.w > 0.0f32 && sr.h > 0.0f32 {
+    if !borderless && sr.w > 0.0f32 && sr.h > 0.0f32 {
         rect_fill(mut ctx, sr, TEXT_FIELD_BG, 0u8)
         let border_col: u32 = if is_highlighted {
             TEXT_FIELD_BORDER_HIGHLIGHT
@@ -1043,15 +1059,19 @@ priv fn draw_text_field_impl(
     }
 
     let text_col: u32 = if dark { tok.text_primary } else { TEXT_FIELD_DEFAULT_INK }
-    let inner: marrow.Rect = marrow.Rect {
-        x: sr.x + s * 2.0f32
-        y: sr.y + s
-        w: max_f32(sr.w - s * 4.0f32, 0.0f32)
-        h: max_f32(sr.h - s * 2.0f32, 0.0f32)
+    let inner: marrow.Rect = if borderless {
+        sr
+    } else {
+        marrow.Rect {
+            x: sr.x + s * 2.0f32
+            y: sr.y + s
+            w: max_f32(sr.w - s * 4.0f32, 0.0f32)
+            h: max_f32(sr.h - s * 2.0f32, 0.0f32)
+        }
     }
     if inner.w > 0.0f32 && inner.h > 0.0f32 {
         let _: u8 = push_clip(mut ctx, inner)
-        let pad_x: f32 = s * 2.0f32
+        let pad_x: f32 = if borderless { 0.0f32 } else { s * 2.0f32 }
         let tx_base: f32 = inner.x + pad_x
         let avail_w: f32 = max_f32(inner.w - pad_x * 2.0f32, 0.0f32)
         // Center the 7 px cap glyph plus its 1 px drop shadow (FONT_LINE_H = 8) using floor,

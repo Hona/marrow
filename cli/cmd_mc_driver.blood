@@ -3050,10 +3050,12 @@ priv fn md_run_scenarios_live(
         .Err(msg) => {
             let (rc_opt, _e) = md_wait_or_kill_child(move child1, self_pid, 1000u64)
             let suf: str = match rc_opt { .Some(c) => " (exit=${c})", .None => " (killed)" }
+            let crash_note: str = md_preserve_crash_logs(plan.game_dir, opts.out_dir)
+            let det: str = if crash_note.len() > 0u64 { "${msg}${suf} | ${crash_note}" } else { "${msg}${suf}" }
             let el: u64 = e2e_elapsed_ms(t_boot, std.sys.Clock.now())
             let fi: u64 = 0u64
             while fi < items.len() {
-                rows.push(md_row(plan.version, items[fi].sc.id, "fail", el, "${msg}${suf}"))
+                rows.push(md_row(plan.version, items[fi].sc.id, "fail", el, det))
                 fi += 1u64
             }
             md_write_run_artifacts(plan.version, opts, rows.view_of(), reports.view_of(), all_keyframes.view_of(), mut warnings_out)
@@ -3690,7 +3692,89 @@ priv fn md_run_single_version(
     } else {
         md_run_builtin_smoke(plan, repo_root, opts)
     }
+    let any_fail: bool = false
+    let rfi: u64 = 0u64
+    while rfi < rows.len() {
+        if rows[rfi].status == "fail" {
+            any_fail = true
+            break
+        }
+        rfi += 1u64
+    }
+    if any_fail && !keep && opts.out_dir.len() > 0u64 {
+        let _saved: str = md_preserve_crash_logs(game_dir, opts.out_dir)
+    }
     .Ok(move rows)
+}
+
+priv fn md_copy_file_if_present(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    if !fs_exists(src) {
+        return false
+    }
+    let .Some(data) = fs_read_bytes(src) else { return false }
+    if data.len() == 0u64 {
+        return false
+    }
+    fs_write_bytes(dst, data.view_of())
+}
+
+priv fn md_hs_err_summary_line(txt: str) -> str {
+    let lines: Vec<str> = txt.lines()
+    let sig: str = ""
+    let frame: str = ""
+    let i: u64 = 0u64
+    let limit: u64 = if lines.len() < 40u64 { lines.len() } else { 40u64 }
+    while i < limit {
+        let l: str = lines[i].trim()
+        if sig.len() == 0u64 && (l.starts_with("#  EXCEPTION_") || l.starts_with("#  SIG") || l.starts_with("#  Internal Error")) {
+            sig = l.clone()
+        } else if l == "# Problematic frame:" && i + 1u64 < limit {
+            frame = lines[i + 1u64].trim()
+            break
+        }
+        i += 1u64
+    }
+    if sig.len() > 0u64 && frame.len() > 0u64 {
+        "${sig} / ${frame}"
+    } else if frame.len() > 0u64 {
+        frame
+    } else {
+        sig
+    }
+}
+
+/// Copies JVM crash logs (`hs_err_pid*.log`, `stderr.log`, `logs/latest.log`) from `game_dir`
+/// into `out_dir` (when non-empty) before temporary `game_dir` cleanup and returns a compact
+/// diagnostic summary of any `hs_err_pid*.log` found.
+priv fn md_preserve_crash_logs(game_dir: str, out_dir: str) -> str needs { std.sys.Fs } {
+    let save: bool = out_dir.len() > 0u64 && out_dir != game_dir
+    if save {
+        let _mk: bool = fs_mkdir_all(out_dir)
+    }
+    let names: Vec<str> = fs_list_sorted_names(game_dir)
+    let note: str = ""
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nm: str = names[i].clone()
+        if nm.starts_with("hs_err_pid") && nm.ends_with(".log") {
+            let src: str = pjoin(game_dir, nm)
+            let copied: bool = if save { md_copy_file_if_present(src, pjoin(out_dir, nm)) } else { false }
+            if note.len() == 0u64 {
+                let loc: str = if copied { pjoin(out_dir, nm) } else { nm.clone() }
+                let head: str = match fs_read_text(src) {
+                    .Some(t) => md_hs_err_summary_line(t),
+                    .None => "",
+                }
+                note = if head.len() > 0u64 { "hs_err=${loc} (${head})" } else { "hs_err=${loc}" }
+            }
+        }
+        i += 1u64
+    }
+    if save {
+        let _se: bool = md_copy_file_if_present(pjoin(game_dir, "stderr.log"), pjoin(out_dir, "stderr.log"))
+        let _ll: bool = md_copy_file_if_present(pjoin(pjoin(game_dir, "logs"), "latest.log"), pjoin(out_dir, "latest.log"))
+    }
+    note
 }
 
 /// Runs `marrow mc-driver` across all configured versions and returns the collected rows.

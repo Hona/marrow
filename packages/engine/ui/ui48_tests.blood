@@ -2130,3 +2130,104 @@ test "draw_text_field centers 7 px glyph plus 1 px shadow on even heights at sca
     assert n16_s2 == 2u64 && fg16_s2 == 48.0f32 && sh16_s2 == 50.0f32
     assert (fg16_s2 - 42.0f32) == (70.0f32 - (fg16_s2 + FONT_LINE_H * 2.0f32))
 }
+
+@budget(max_heap_allocs: 0)
+priv fn u48_measure_styled_zero_alloc(ctx: UiContext, s: str, scale: f32, flags: u8) -> f32 {
+    measure_text_styled_ctx(ctx, s, scale, flags)
+}
+
+test "measure_text_styled_ctx honors rich and bold flags with zero heap allocs" {
+    let ctx: UiContext = UiContext.new()
+    let plain_mc: f32 = measure_text_ctx(ctx, "Minecraft", 1.0f32)
+    let rich_mc: f32 = u48_measure_styled_zero_alloc(ctx, "§9§oMinecraft", 1.0f32, marrow.GLYPH_FLAG_RICH)
+    assert u48_approx(rich_mc, plain_mc, 0.001f32)
+    assert measure_text_styled_ctx(ctx, "§9§oMinecraft", 1.0f32, 0u8) > plain_mc
+
+    let plain_reg: f32 = measure_text_ctx(ctx, "Reg Name: minecraft:diamond_ore", 1.0f32)
+    let rich_reg: f32 = u48_measure_styled_zero_alloc(
+        ctx,
+        "§7Reg Name: §r§fminecraft:diamond_ore",
+        1.0f32,
+        marrow.GLYPH_FLAG_RICH | marrow.GLYPH_FLAG_SHADOW,
+    )
+    assert u48_approx(rich_reg, plain_reg, 0.001f32)
+
+    // Parity with text.parse_legacy-backed measure_rich_width across tricky sequences.
+    let cases: [str; 8] = [
+        "§lAB CD§r EF",
+        "§lAB§aCD",
+        "§lAB§x§1§2§3§4§5§6CD",
+        "§lAB§x§1§2CD",
+        "trailing§",
+        "§éHi",
+        "§9short\r\n§lLONGER LINE",
+        "§k§m§n§oTest",
+    ]
+    let ci: u64 = 0u64
+    while ci < 8u64 {
+        let got: f32 = u48_measure_styled_zero_alloc(ctx, cases[ci], 1.5f32, marrow.GLYPH_FLAG_RICH)
+        let want: f32 = measure_rich_width(cases[ci], COLOR_WHITE, 1.5f32)
+        assert u48_approx(got, want, 0.001f32)
+        ci += 1u64
+    }
+
+    // Plain BOLD adds +1 logical px per non-space glyph; spaces stay unchanged.
+    let ab_cd: f32 = measure_text_ctx(ctx, "AB CD", 2.0f32)
+    let ab_cd_bold: f32 = u48_measure_styled_zero_alloc(ctx, "AB CD", 2.0f32, marrow.GLYPH_FLAG_BOLD)
+    assert u48_approx(ab_cd_bold, ab_cd + 8.0f32, 0.001f32)
+
+    // RICH + BOLD keeps base_bold active across color and reset codes (matching draw_rich_text_span_slice).
+    let rb: f32 = u48_measure_styled_zero_alloc(
+        ctx,
+        "§aAB§r CD",
+        1.0f32,
+        marrow.GLYPH_FLAG_RICH | marrow.GLYPH_FLAG_BOLD,
+    )
+    assert u48_approx(rb, measure_text_ctx(ctx, "AB CD", 1.0f32) + 4.0f32, 0.001f32)
+
+    // Invalid scales return 0.
+    assert u48_measure_styled_zero_alloc(ctx, "AB", 0.0f32, marrow.GLYPH_FLAG_BOLD) == 0.0f32
+    assert u48_measure_styled_zero_alloc(ctx, "§aAB", -1.0f32, marrow.GLYPH_FLAG_RICH) == 0.0f32
+
+    // glyph_run records semantic UiNode width matching measure_text_styled_ctx.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    glyph_run(mut ctx, "b", "AB CD", 10.0f32, 10.0f32, 0u8, 1.0f32, COLOR_WHITE, marrow.GLYPH_FLAG_BOLD)
+    glyph_run(mut ctx, "rb", "§aAB§r CD", 10.0f32, 24.0f32, 0u8, 1.0f32, COLOR_WHITE, marrow.GLYPH_FLAG_RICH | marrow.GLYPH_FLAG_BOLD)
+    assert ctx.nodes.len() == 2u64
+    assert u48_approx(ctx.nodes[0u64].bounds.w, measure_text_ctx(ctx, "AB CD", 1.0f32) + 4.0f32, 0.001f32)
+    assert u48_approx(ctx.nodes[1u64].bounds.w, measure_text_ctx(ctx, "AB CD", 1.0f32) + 4.0f32, 0.001f32)
+}
+
+test "draw_text_field_ex borderless omits outer fill, border, and frame inset" {
+    let r: marrow.Rect = marrow.rect(10.0f32, 20.0f32, 80.0f32, 12.0f32)
+
+    let ctx_b: UiContext = UiContext.new()
+    text_field_set_text(mut ctx_b, "tf", "A")
+    begin_frame(mut ctx_b, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = draw_text_field_ex(mut ctx_b, "tf", r, "", 32u32, false, false)
+    assemble_layers(mut ctx_b)
+    // Bordered: background fill + 4 border edges (or border instance) + 2 glyph quads (shadow + fg).
+    assert ctx_b.inst_count > 2u32
+
+    let ctx_nb: UiContext = UiContext.new()
+    text_field_set_text(mut ctx_nb, "tf", "A")
+    begin_frame(mut ctx_nb, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = draw_text_field_ex(mut ctx_nb, "tf", r, "", 32u32, false, true)
+    assemble_layers(mut ctx_nb)
+    // Borderless unfocused with "A": strictly the 2 glyph quads (shadow + fg), zero fill/border quads.
+    assert ctx_nb.inst_count == 2u32
+    let raw: [u8] = ctx_nb.inst_bytes.view_of()
+    assert (raw[31u64] & FLAG_GLYPH) != 0u8
+    assert (raw[UI_INSTANCE_BYTES + 31u64] & FLAG_GLYPH) != 0u8
+    // Foreground glyph starts flush at r.x (no 4 px border inset), shadow at r.x + 1.
+    assert wire.get_f32_le(raw, 0u64) == 11.0f32
+    assert wire.get_f32_le(raw, UI_INSTANCE_BYTES) == 10.0f32
+
+    // Empty unfocused borderless field emits zero instances while still recording the Input node.
+    let ctx_empty: UiContext = UiContext.new()
+    begin_frame(mut ctx_empty, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = draw_text_field_ex(mut ctx_empty, "tf", r, "", 32u32, true, true)
+    assemble_layers(mut ctx_empty)
+    assert ctx_empty.inst_count == 0u32
+    assert ctx_empty.nodes.len() == 1u64
+}

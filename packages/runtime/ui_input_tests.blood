@@ -1230,3 +1230,69 @@ test "ui_input_escape_not_swallowed_by_stale_or_non_input_focus" {
         }
     }
 }
+
+test "ui_vtable_measure_text_flags_and_borderless_text_edit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+            let _du: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_u)
+        }
+        let slot: u32 = BUILTIN_MOD_COUNT
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let nb: HostBridge = HostBridge.new()
+        nb.active_mod_id = "mod:probe"
+        nb.active_mod_slot = slot
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        let nu: ui.UiContext = ui.UiContext.new()
+        nu.use_unicode_atlas = false
+        ui.begin_frame(mut nu, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        rt_slot_put<ui.UiContext>(uh, move nu)
+
+        let vctx: marrow.VtableCallCtx = lt_mock_vctx(slot, abi_vtable.SVC_ALL_MASK)
+        let in_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        defer RtC.mrt_free(in_s)
+        defer RtC.mrt_free(out_s)
+
+        let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: 80.0f32, h: 12.0f32 }
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                let w_plain: f32 = marrow.Ui.measure_text("Minecraft", 0u8, 1.0f32, 0u8)
+                let w_rich: f32 = marrow.Ui.measure_text("§9§oMinecraft", 0u8, 1.0f32, marrow.GLYPH_FLAG_RICH)
+                let w_raw: f32 = marrow.Ui.measure_text("§9§oMinecraft", 0u8, 1.0f32, 0u8)
+                let w_bold: f32 = marrow.Ui.measure_text("AB CD", 0u8, 1.0f32, marrow.GLYPH_FLAG_BOLD)
+                let w_norm: f32 = marrow.Ui.measure_text("AB CD", 0u8, 1.0f32, 0u8)
+                assert w_rich == w_plain
+                assert w_raw > w_plain
+                assert w_bold == w_norm + 4.0f32
+
+                let _ed: marrow.InputResult = marrow.Ui.text_edit("nb", "", "", 32u32, r, marrow.EDIT_FLAG_BORDERLESS)
+            }
+        }
+        let u_after: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.assemble_layers(mut u_after)
+        assert u_after.inst_count == 0u32
+        ui.begin_frame(mut u_after, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        rt_slot_put<ui.UiContext>(uh, move u_after)
+
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                let _ed2: marrow.InputResult = marrow.Ui.text_edit("bd", "", "", 32u32, r, 0u8)
+            }
+        }
+        let u_bd: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.assemble_layers(mut u_bd)
+        assert u_bd.inst_count > 0u32
+        rt_slot_put<ui.UiContext>(uh, move u_bd)
+    }
+}

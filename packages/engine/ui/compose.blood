@@ -358,41 +358,90 @@ priv fn format_slot_label(item_key: u64, amount: i64) -> str {
     finish_utf8(b)
 }
 
-priv fn measure_rich_width_ctx(ctx: UiContext, rich: str, default_rgba: u32, scale: f32) -> f32 {
+priv fn is_legacy_hex_seq(raw: [u8], i: u64) -> bool {
+    let n: u64 = raw.len()
+    if n < 21u64 || i > n - 21u64 {
+        return false
+    }
+    let d: u64 = 0u64
+    while d < 6u64 {
+        let pos: u64 = i + 3u64 + d * 3u64
+        if raw[pos] != 0xC2u8 || raw[pos + 1u64] != 0xA7u8 {
+            return false
+        }
+        if prim.hex_nibble(raw[pos + 2u64]).is_none() {
+            return false
+        }
+        d += 1u64
+    }
+    true
+}
+
+priv fn measure_rich_width_styled_ctx(ctx: UiContext, rich: str, scale: f32, base_bold: bool) -> f32 {
     if !(scale > 0.0f32) || !std.f32.is_finite(scale) {
         return 0.0f32
     }
-    let parsed: text.RichText = text.parse_legacy(rich, default_rgba)
-    let raw: [u8] = parsed.plain
+    let raw: [u8] = rich
+    let n: u64 = raw.len()
     let max_w: f32 = 0.0f32
     let cur_w: f32 = 0.0f32
-    let si: u64 = 0u64
-    while si < parsed.spans.len() {
-        let span: text.TextSpan = parsed.spans[si]
-        let bold: bool = (span.style.flags & text.STYLE_BOLD) != 0u8
-        let extra: f32 = if bold { scale } else { 0.0f32 }
-        let start: u64 = span.start.to_u64()
-        let end: u64 = start + span.len.to_u64()
-        let limit: u64 = if end <= raw.len() { end } else { raw.len() }
-        let i: u64 = start
-        while i < limit {
-            let b: u8 = raw[i]
-            if b == 10u8 {
-                if cur_w > max_w {
-                    max_w = cur_w
-                }
-                cur_w = 0.0f32
-                i += 1u64
-            } else if b == 13u8 {
-                i += 1u64
-            } else {
-                let (slot, step): (u32, u64) = decode_utf8_glyph(raw[0u64..limit], i)
-                let adv: f32 = glyph_advance_ctx(ctx, slot) * scale
-                cur_w += adv + (if slot == 0u32 { 0.0f32 } else { extra })
-                i += if step > 0u64 { step } else { 1u64 }
+    let span_bold: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] == 0xA7u8 {
+            if i + 2u64 >= n {
+                break
             }
+            let code: u8 = raw[i + 2u64]
+            if code == 'x' || code == 'X' {
+                if is_legacy_hex_seq(raw, i) {
+                    span_bold = false
+                    i += 21u64
+                } else {
+                    i += 3u64
+                }
+                continue
+            }
+            if text.legacy_code_color(code).is_some() || code == 'r' || code == 'R' {
+                span_bold = false
+                i += 3u64
+                continue
+            }
+            if code == 'l' || code == 'L' {
+                span_bold = true
+                i += 3u64
+                continue
+            }
+            if code == 'o' || code == 'O'
+                || code == 'n' || code == 'N'
+                || code == 'm' || code == 'M'
+                || code == 'k' || code == 'K'
+            {
+                i += 3u64
+                continue
+            }
+            i += 3u64
+            while i < n && (raw[i] & 0xC0u8) == 0x80u8 {
+                i += 1u64
+            }
+            continue
         }
-        si += 1u64
+        if b == 10u8 {
+            if cur_w > max_w {
+                max_w = cur_w
+            }
+            cur_w = 0.0f32
+            i += 1u64
+        } else if b == 13u8 {
+            i += 1u64
+        } else {
+            let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
+            let adv: f32 = glyph_advance_ctx(ctx, slot) * scale
+            let extra: f32 = if slot != 0u32 && (base_bold || span_bold) { scale } else { 0.0f32 }
+            cur_w += adv + extra
+            i += if step > 0u64 { step } else { 1u64 }
+        }
     }
     if cur_w > max_w {
         max_w = cur_w
@@ -400,11 +449,61 @@ priv fn measure_rich_width_ctx(ctx: UiContext, rich: str, default_rgba: u32, sca
     max_w
 }
 
+priv fn measure_rich_width_ctx(ctx: UiContext, rich: str, _default_rgba: u32, scale: f32) -> f32 {
+    measure_rich_width_styled_ctx(ctx, rich, scale, false)
+}
+
 /// Measures the maximum single-line width of legacy-formatted rich text `rich` at
 /// `scale` using the active per-context `ctx.glyph_advances` table (accounting for
-/// bold `§l` widening).
+/// bold `§l` widening) without allocating.
 pub fn measure_rich_text_ctx(ctx: UiContext, rich: str, scale: f32) -> f32 {
-    measure_rich_width_ctx(ctx, rich, COLOR_WHITE, scale)
+    measure_rich_width_styled_ctx(ctx, rich, scale, false)
+}
+
+/// Measures the maximum single-line width of `s` at `scale` in logical GUI pixels,
+/// honoring `marrow.GLYPH_FLAG_RICH` (stripping legacy `§` formatting sequences and
+/// applying `§l` bold widening) and `marrow.GLYPH_FLAG_BOLD` (`+1` logical pixel per
+/// non-space glyph) consistently with `glyph_run`, without allocating.
+pub fn measure_text_styled_ctx(ctx: UiContext, s: str, scale: f32, flags: u8) -> f32 {
+    let rich: bool = (flags & marrow.GLYPH_FLAG_RICH) != 0u8
+    let bold: bool = (flags & marrow.GLYPH_FLAG_BOLD) != 0u8
+    if rich {
+        return measure_rich_width_styled_ctx(ctx, s, scale, bold)
+    }
+    if !bold {
+        return measure_text_ctx(ctx, s, scale)
+    }
+    if !(scale > 0.0f32) || !std.f32.is_finite(scale) {
+        return 0.0f32
+    }
+    if ctx.use_unicode_atlas {
+        return measure_utf8(ctx.font_bridge, s, true).to_f32() * scale
+    }
+    let raw: [u8] = s
+    let max_w: f32 = 0.0f32
+    let cur_w: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 10u8 {
+            if cur_w > max_w {
+                max_w = cur_w
+            }
+            cur_w = 0.0f32
+            i += 1u64
+        } else if b == 13u8 {
+            i += 1u64
+        } else {
+            let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
+            let extra: f32 = if slot != 0u32 { 1.0f32 } else { 0.0f32 }
+            cur_w += glyph_advance_ctx(ctx, slot) + extra
+            i += if step > 0u64 { step } else { 1u64 }
+        }
+    }
+    if cur_w > max_w {
+        max_w = cur_w
+    }
+    max_w * scale
 }
 
 priv fn measure_rich_width(rich: str, default_rgba: u32, scale: f32) -> f32 {

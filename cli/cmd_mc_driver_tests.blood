@@ -1679,3 +1679,26 @@ test "cli_mc_driver_parses_all_repo_scenarios" {
         }
     }
 }
+
+test "mc_driver_preserve_crash_logs_copies_hs_err_and_summarizes_frame" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp: str = pjoin(std.sys.temp_dir(), "marrow-md-hserr-${std.sys.Clock.now()}")
+        let tmp_cleanup: str = tmp.clone()
+        defer fs_remove_tree_quiet(tmp_cleanup)
+        let gd: str = pjoin(tmp, "gd")
+        let out: str = pjoin(tmp, "out")
+        assert fs_mkdir_all(pjoin(gd, "logs"))
+        let sample: str = "# A fatal error has been detected\n#  EXCEPTION_ACCESS_VIOLATION (0xc0000005)\n# Problematic frame:\n# C  [marrow.dll+0x1234]\n"
+        assert fs_write_text(pjoin(gd, "hs_err_pid4242.log"), sample)
+        assert fs_write_text(pjoin(gd, "stderr.log"), "boom\n")
+        assert fs_write_text(pjoin(pjoin(gd, "logs"), "latest.log"), "[INFO] boot\n")
+
+        let note: str = md_preserve_crash_logs(gd, out)
+        assert note.contains("hs_err_pid4242.log")
+        assert note.contains("EXCEPTION_ACCESS_VIOLATION")
+        assert note.contains("marrow.dll+0x1234")
+        assert fs_exists(pjoin(out, "hs_err_pid4242.log"))
+        assert fs_exists(pjoin(out, "stderr.log"))
+        assert fs_exists(pjoin(out, "latest.log"))
+    }
+}
