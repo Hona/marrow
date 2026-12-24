@@ -1930,7 +1930,9 @@ pub shareable service Save {
     /// world or remote server directory is active.
     fn save_blob(key: u64, data: [u8]) -> bool
     /// Reads the persisted mod save blob for `key` into `out`, returning total byte length on success,
-    /// `-1` when confirmed absent by the host, or `<= -2` on read, transport, truncation, or capability error.
+    /// `-1` when confirmed absent by the host, or `<= -2` on read, transport, truncation, or capability error,
+    /// and as long as the host has not read the world's save files: before a world is loaded, while one is joined
+    /// or left, and after a failed load.
     /// A single vtable reply carries at most `BMOD_MAX_RESP_BYTES - 12` payload bytes: prefix reads
     /// (`total > out.len()`) copy up to that cap and return `total`, while full reads
     /// (`total <= out.len()`) whose total exceeds the cap return `-2` without writing `out`.

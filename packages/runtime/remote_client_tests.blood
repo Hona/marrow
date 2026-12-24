@@ -180,7 +180,7 @@ test "issue_173_save_blob_sp_to_remote_isolation_restart_and_empty_world_dir" {
         let rbuf: [u8; 64] = [0u8; 64]
         provide { RuntimeSave(bh) } {
             assert !marrow.Save.save_blob(1u64, "should-not-persist")
-            assert marrow.Save.load_blob(1u64, mut rbuf) == -1i64
+            assert marrow.Save.load_blob(1u64, mut rbuf) == -2i64
         }
         let b1: HostBridge = rt_slot_take<HostBridge>(bh)
         rt_return_live_world(mut core, mut b1)
@@ -207,7 +207,7 @@ test "issue_173_save_blob_sp_to_remote_isolation_restart_and_empty_world_dir" {
         rt_borrow_live_world(mut core, mut b2)
         rt_slot_put<HostBridge>(bh, move b2)
         provide { RuntimeSave(bh) } {
-            assert marrow.Save.load_blob(1u64, mut rbuf) == -1i64
+            assert marrow.Save.load_blob(1u64, mut rbuf) == -2i64
             assert !marrow.Save.save_blob(1u64, "title-screen-drop")
         }
         let b3: HostBridge = rt_slot_take<HostBridge>(bh)
@@ -517,5 +517,122 @@ test "player_slot_and_carried_reject_overwriting_meta_id_invalid" {
         assert car.item_hash == pick.bits && car.count == 1i32 && car.meta_id == RT_META_ID_INVALID
         rt_return_live_world(mut core, mut b_end)
         let _drop_b: HostBridge = move b_end
+    }
+}
+
+test "save_load_blob_is_not_confirmed_absent_before_the_world_is_loaded" {
+    provide { sys.SysC, RtC, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = rt_test_temp_dir("save_not_ready")
+        let gdir: str = path_join(root, "game")
+        let sp_dir: str = path_join(gdir, "saves/world_with_a_blob")
+        assert rct_make_dir(sp_dir)
+
+        // An earlier run left a blob in this world.
+        let before: RuntimeCore = RuntimeCore.new()
+        before.game_dir = gdir.clone()
+        before.world_dir = sp_dir.clone()
+        let _l0: u32 = rt_load_world_blobs(mut before, sp_dir)
+        let w: HostBridge = HostBridge.new()
+        w.active_mod_slot = 0u32
+        w.active_mod_id = "waypoints"
+        rt_borrow_live_world(mut before, mut w)
+        let wh: u64 = rt_slot_new<HostBridge>(move w)
+        provide { RuntimeSave(wh) } {
+            assert marrow.Save.save_blob(1u64, "kept")
+        }
+        let w1: HostBridge = rt_slot_take<HostBridge>(wh)
+        rt_return_live_world(mut before, mut w1)
+        assert rt_save_world_blobs(mut before, sp_dir, 100u64) == 1u32
+
+        // The next start of the game.
+        let core: RuntimeCore = RuntimeCore.new()
+        core.game_dir = gdir.clone()
+        let b: HostBridge = HostBridge.new()
+        b.active_mod_slot = 0u32
+        b.active_mod_id = "waypoints"
+        let rbuf: [u8; 64] = [0u8; 64]
+
+        // Title screen, or joining, before any world is known.
+        rt_borrow_live_world(mut core, mut b)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.load_blob(1u64, mut rbuf) <= -2i64
+        }
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_return_live_world(mut core, mut b1)
+
+        // world_dir is set, and HOOK_WORLD_LOAD has not read the files yet.
+        core.world_dir = sp_dir.clone()
+        assert wsave_sync_store_to_core_dir(mut core.save_blobs, mut core.dirty_saves, core.world_dir)
+        rt_borrow_live_world(mut core, mut b1)
+        rt_slot_put<HostBridge>(bh, move b1)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.load_blob(1u64, mut rbuf) <= -2i64
+        }
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_return_live_world(mut core, mut b2)
+
+        // Loaded: the blob, and a key that was never written is absent.
+        assert rt_load_world_blobs(mut core, sp_dir) == 1u32
+        rt_borrow_live_world(mut core, mut b2)
+        rt_slot_put<HostBridge>(bh, move b2)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.load_blob(1u64, mut rbuf) == 4i64
+            assert bytes_to_str(rbuf[0u64..4u64]) == "kept"
+            assert marrow.Save.load_blob(2u64, mut rbuf) == -1i64
+        }
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_return_live_world(mut core, mut b3)
+
+        // Left with nothing to write: between two worlds.
+        core.world_dir = ""
+        assert wsave_sync_store_to_core_dir(mut core.save_blobs, mut core.dirty_saves, core.world_dir)
+        rt_borrow_live_world(mut core, mut b3)
+        rt_slot_put<HostBridge>(bh, move b3)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.load_blob(1u64, mut rbuf) <= -2i64
+        }
+        let b4: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_return_live_world(mut core, mut b4)
+
+        // Left with a write that could not reach the disk: the old world must not answer.
+        core.world_dir = sp_dir.clone()
+        assert rt_load_world_blobs(mut core, sp_dir) == 1u32
+        rt_borrow_live_world(mut core, mut b4)
+        rt_slot_put<HostBridge>(bh, move b4)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.save_blob(1u64, "unwritten")
+        }
+        let b5: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_return_live_world(mut core, mut b5)
+        core.world_dir = ""
+        assert !wsave_sync_store_to_core_dir(mut core.save_blobs, mut core.dirty_saves, core.world_dir)
+        rt_borrow_live_world(mut core, mut b5)
+        rt_slot_put<HostBridge>(bh, move b5)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.load_blob(1u64, mut rbuf) <= -2i64
+        }
+        let b6: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_return_live_world(mut core, mut b6)
+
+        // A save that is there and cannot be read is not absent either.
+        let damaged: str = path_join(gdir, "saves/damaged")
+        assert rct_make_dir(path_join(damaged, save.WORLD_SAVE_REL_DIR))
+        try {
+            std.sys.Fs.write(path_join(damaged, "${save.WORLD_SAVE_REL_DIR}/waypoints.msav"), std.bytes.of_str("not a save"))?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let other: RuntimeCore = RuntimeCore.new()
+        other.game_dir = gdir.clone()
+        other.world_dir = damaged.clone()
+        assert rt_load_world_blobs(mut other, damaged) == 0u32
+        rt_borrow_live_world(mut other, mut b6)
+        rt_slot_put<HostBridge>(bh, move b6)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.load_blob(1u64, mut rbuf) <= -2i64
+        }
+        let b7: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_return_live_world(mut other, mut b7)
     }
 }

@@ -35,6 +35,8 @@ pub struct WorldSaveBlobs {
     priv bound_world_dir: str
     priv bound_from_core_cfg: bool
     priv access_blocked: bool
+    /// The files of the current world have been read, so a key that is not here is not on disk either.
+    priv loaded: bool
     priv failed_load_dirs: Vec<str>
 }
 
@@ -62,6 +64,7 @@ pub fn WorldSaveBlobs.new() -> WorldSaveBlobs {
         bound_world_dir: "",
         bound_from_core_cfg: false,
         access_blocked: false,
+        loaded: false,
         failed_load_dirs: Vec.new<str>(),
     }
 }
@@ -181,6 +184,7 @@ priv fn wsave_reset_store(mut blobs: WorldSaveBlobs, mut dirty: save.DirtySaveTr
     blobs.bound_world_dir = ""
     blobs.bound_from_core_cfg = false
     blobs.access_blocked = false
+    blobs.loaded = false
     save.DirtySaveTracker.clear_all(mut dirty)
 }
 
@@ -1855,5 +1859,6 @@ pub fn rt_load_world_blobs(mut core: RuntimeCore, world_dir: str) -> u32 needs {
     } else {
         wsave_mark_load_blocked(mut core.save_blobs, norm_target)
     }
+    core.save_blobs.loaded = true
     loaded
 }

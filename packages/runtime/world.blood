@@ -2672,6 +2672,10 @@ priv fn rtw_save_blob(mut b: HostBridge, key: u64, data: [u8]) -> bool {
 
 priv fn rtw_load_blob(b: HostBridge, key: u64, mut out: [u8]) -> i64 {
     if rt_bridge_uses_live_world(b) {
+        // `-1` says that nothing is on disk, which is only known once the world's files were read.
+        if b.has_game_dir && !b.save_blobs.loaded {
+            return -2i64
+        }
         let .Some(slot) = rt_save_find_slot(b.save_blobs, b.active_mod_id) else {
             return -1i64
         }
