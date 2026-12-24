@@ -95,7 +95,7 @@ export function TopNav() {
             </Link>
             <div className="nav-social">
               <a
-                href="https://discord.gg/HCqhJH6BFN"
+                href="https://discord.gg/Pjcg2AEC5M"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="nav-link nav-icon-link"

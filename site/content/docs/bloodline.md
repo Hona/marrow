@@ -15,7 +15,7 @@ link: Mods | /mods/
 link: Packs | /packs/
 link: Shaders | /shaders/
 link: API | /api/
-link: Discord | https://discord.gg/HCqhJH6BFN
+link: Discord | https://discord.gg/Pjcg2AEC5M
 link: X | https://x.com/usemarrow
 ---
 

@@ -17,7 +17,7 @@
   <a href="https://marrowmc.com/docs">Docs</a> ·
   <a href="site/docs/specs/MARROW_ARCHITECTURE.md">Architecture</a> ·
   <a href="site/docs/specs/VERSIONING.md">Versioning</a> ·
-  <a href="https://discord.gg/HCqhJH6BFN">Discord</a> ·
+  <a href="https://discord.gg/Pjcg2AEC5M">Discord</a> ·
   <a href="https://x.com/usemarrow">X</a> ·
   <a href="LICENSE">License</a>
 </p>

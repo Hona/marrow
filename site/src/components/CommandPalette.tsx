@@ -94,7 +94,7 @@ function getBaseIndex(): BaseSearchIndex {
       id: "go-discord",
       label: "Discord community",
       group: "External",
-      action: { kind: "external", href: "https://discord.gg/HCqhJH6BFN" },
+      action: { kind: "external", href: "https://discord.gg/Pjcg2AEC5M" },
     }),
     makeItem({
       id: "go-x",
