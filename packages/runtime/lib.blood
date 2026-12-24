@@ -7239,21 +7239,10 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
             let lightmap_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_LIGHTMAP_TEX_ID)
             gl_api.GlDispatch.save_state()
-            let gbuf_fbo: u32 = if rt_bloodstream_gbuffer_active(core) {
-                core.shader_host.pass_rt.gbuffer_fbo
-            } else {
-                0u32
-            }
-            if gbuf_fbo == 0u32 && has_core_3d && mfbo == 0u32 && mcol != 0u32 && fbw > 0i32 && fbh > 0i32 {
+            if has_core_3d && mfbo == 0u32 && mcol != 0u32 && fbw > 0i32 && fbh > 0i32 {
                 gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
             }
-            let draw_fbo: u32 = if gbuf_fbo != 0u32 {
-                gbuf_fbo
-            } else if mfbo == 0u32 && core.gpu.wrap_fbo != 0u32 {
-                core.gpu.wrap_fbo
-            } else {
-                mfbo
-            }
+            let draw_fbo: u32 = if mfbo == 0u32 && core.gpu.wrap_fbo != 0u32 { core.gpu.wrap_fbo } else { mfbo }
             gpu.pack_ubo(mut core.shader_host, core.frame.bytes)
             gpu.upload_blood_ubo(mut core.gpu, core.shader_host.ubo_buf, gpu.BLOOD_UBO_ALT_SLOT)
             let bones_up: bool = drain_bridge_bones(bh, has_meshes || has_batch3d, core.meshes)
@@ -7336,12 +7325,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     lightmap_tex: lightmap_tex,
                     main_fbo: if draw_fbo != 0u32 { draw_fbo } else { mfbo },
                     main_color_tex: if draw_fbo != 0u32 { 0u32 } else { mcol },
-                    main_depth_tex: if gbuf_fbo != 0u32 && core.shader_host.pass_rt.pool.depthtex[0u64] != 0u32 {
-                        core.shader_host.pass_rt.pool.depthtex[0u64]
-                    } else {
-                        mdep
-                    },
-                    depth_is_rbo: if gbuf_fbo != 0u32 { false } else { drbo },
+                    main_depth_tex: mdep,
+                    depth_is_rbo: drbo,
                     width: fbw,
                     height: fbh,
                 }

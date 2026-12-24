@@ -1713,7 +1713,7 @@ priv fn mt_bucket_sort_key(inp: MdiSectionBucketInput, mode: MdiSortMode) -> u64
                 let r_inv: u64 = ((inp.region_dist_key ^ 0xFFFF_FFFFu32) >> 8u32).to_u64()
                 let s_inv: u64 = ((inp.section_dist_key ^ 0xFFFF_FFFFu32) >> 9u32).to_u64()
                 (pass << 62u64) | (r_inv << 38u64) | (rid << 26u64) | (s_inv << 3u64) | face
-            } else {
+            } else if pass == 0u64 {
                 let r_ord: u64 = (inp.region_dist_key >> 8u32).to_u64()
                 let bv_ord: u64 = if inp.base_vertex >= 0i32 {
                     inp.base_vertex.to_u64() & 0x03FF_FFFFu64
@@ -1721,6 +1721,10 @@ priv fn mt_bucket_sort_key(inp: MdiSectionBucketInput, mode: MdiSortMode) -> u64
                     0u64
                 }
                 (pass << 62u64) | (r_ord << 38u64) | (rid << 26u64) | bv_ord
+            } else {
+                let r_ord: u64 = (inp.region_dist_key >> 8u32).to_u64()
+                let s_ord: u64 = (inp.section_dist_key >> 9u32).to_u64()
+                (pass << 62u64) | (r_ord << 38u64) | (rid << 26u64) | (s_ord << 3u64) | face
             }
         },
     }
