@@ -366,6 +366,9 @@ pub const SDK_OP_COUNT: u32 = 175u32
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
 pub const SDK_SCHEMA_HASH: u64 = 0xD4CB3CDF305D6FB0u64
 
+/// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
+pub const SDK_OP_COUNTS_JSON: str = "[17,12,3,4,4,43,24,21,30,5,5,3,4]"
+
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {

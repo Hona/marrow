@@ -237,12 +237,12 @@ test "registry_clot_url_schema_and_selection" {
     let h_lin: str = "5555555555555555555555555555555555555555555555555555555555555555"
     let h_arm: str = "6666666666666666666666666666666666666666666666666666666666666666"
     let layers: Vec<RegLayer> = [
-        RegLayer { kind: "code", blake3: h_code.clone(), size: 100u64, sdk_schema_hash: "", marrow_version: "", urls: ["https://github.com/a/b/releases/download/v1/a.marrow"] },
-        RegLayer { kind: "assets", blake3: h_art.clone(), size: 200u64, sdk_schema_hash: "", marrow_version: "", urls: ["https://github.com/a/b/releases/download/v1/a.zip"] },
-        RegLayer { kind: "clot-windows-x86_64", blake3: h_win_old.clone(), size: 320u64, sdk_schema_hash: "", marrow_version: "0.3.3", urls: ["https://github.com/MarrowMC/registry/releases/download/t1/w.clot"] },
-        RegLayer { kind: "clot-windows-x86_64", blake3: h_win_new.clone(), size: 384u64, sdk_schema_hash: "0xcb01c6db2dd78a1c", marrow_version: "0.3.4", urls: ["https://github.com/MarrowMC/registry/releases/download/t2/w.clot"] },
-        RegLayer { kind: "clot-linux-x86_64", blake3: h_lin.clone(), size: 320u64, sdk_schema_hash: "0xCB01C6DB2DD78A1C", marrow_version: "0.3.4", urls: ["https://github.com/MarrowMC/registry/releases/download/t2/l.clot"] },
-        RegLayer { kind: "clot-linux-arm64", blake3: h_arm.clone(), size: 320u64, sdk_schema_hash: "0xCB01C6DB2DD78A1C", marrow_version: "0.3.4", urls: ["https://github.com/MarrowMC/registry/releases/download/t2/la.clot"] },
+        RegLayer { kind: "code", blake3: h_code.clone(), size: 100u64, sdk_schema_hash: "", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "", urls: ["https://github.com/a/b/releases/download/v1/a.marrow"] },
+        RegLayer { kind: "assets", blake3: h_art.clone(), size: 200u64, sdk_schema_hash: "", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "", urls: ["https://github.com/a/b/releases/download/v1/a.zip"] },
+        RegLayer { kind: "clot-windows-x86_64", blake3: h_win_old.clone(), size: 320u64, sdk_schema_hash: "", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "0.3.3", urls: ["https://github.com/MarrowMC/registry/releases/download/t1/w.clot"] },
+        RegLayer { kind: "clot-windows-x86_64", blake3: h_win_new.clone(), size: 384u64, sdk_schema_hash: "0xcb01c6db2dd78a1c", sdk_op_counts: [], bmod_abi: 4u32, marrow_version: "0.3.4", urls: ["https://github.com/MarrowMC/registry/releases/download/t2/w.clot"] },
+        RegLayer { kind: "clot-linux-x86_64", blake3: h_lin.clone(), size: 320u64, sdk_schema_hash: "0xCB01C6DB2DD78A1C", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "0.3.4", urls: ["https://github.com/MarrowMC/registry/releases/download/t2/l.clot"] },
+        RegLayer { kind: "clot-linux-arm64", blake3: h_arm.clone(), size: 320u64, sdk_schema_hash: "0xCB01C6DB2DD78A1C", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "0.3.4", urls: ["https://github.com/MarrowMC/registry/releases/download/t2/la.clot"] },
     ]
 
     // Per-layer override matches new schema (case-insensitive); other OS & old schema skipped.
@@ -281,9 +281,36 @@ test "registry_clot_url_schema_and_selection" {
             assert value.mods[0u64].layers[0u64].sdk_schema_hash == ""
             assert value.mods[0u64].layers[2u64].sdk_schema_hash == "0xcb01c6db2dd78a1c"
             assert value.mods[0u64].layers[2u64].marrow_version == "0.3.4"
+            assert value.mods[0u64].layers[2u64].bmod_abi == 4u32
         },
         .Err { .. } => assert false,
     }
+
+    // Dynamic SDK1 prefix matching via sdk_op_counts (171-op prefix is NOT in is_compatible_sdk_schema_hash),
+    // rejecting pre-v4 153-op prefixes and wrong bmod_abi, and preferring an exact match over an earlier prefix.
+    let c171: Vec<u32> = [17u32, 12u32, 3u32, 4u32, 4u32, 43u32, 24u32, 20u32, 27u32, 5u32, 5u32, 3u32, 4u32]
+    let .Some(h171) = wire.sdk_schema_hash_prefix(wire.canonical_sdk_schema(), c171.view_of()) else { assert false; return }
+    assert !marrow.is_compatible_sdk_schema_hash(h171)
+    let c153: Vec<u32> = [17u32, 8u32, 3u32, 4u32, 4u32, 38u32, 24u32, 18u32, 27u32, 5u32, 5u32]
+    let dyn_layers: Vec<RegLayer> = [
+        RegLayer { kind: "clot-windows-x86_64", blake3: h_code.clone(), size: 10u64, sdk_schema_hash: "0x8609CD4896C848AF", sdk_op_counts: move c153, bmod_abi: 0u32, marrow_version: "0.3.3", urls: ["https://github.com/MarrowMC/registry/releases/download/t0/w.clot"] },
+        RegLayer { kind: "clot-windows-x86_64", blake3: h_art.clone(), size: 20u64, sdk_schema_hash: format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH), sdk_op_counts: [], bmod_abi: 3u32, marrow_version: "0.3.3", urls: ["https://github.com/MarrowMC/registry/releases/download/t0b/w.clot"] },
+        RegLayer { kind: "clot-windows-x86_64", blake3: h_win_old.clone(), size: 30u64, sdk_schema_hash: format_sdk_schema_hash(h171), sdk_op_counts: c171.clone(), bmod_abi: 4u32, marrow_version: "0.3.4-pre", urls: ["https://github.com/MarrowMC/registry/releases/download/t1/w.clot"] },
+    ]
+    let sel_dyn: Vec<RegLayer> = select_layers_for_host(dyn_layers.view_of(), "", .Some("clot-windows-x86_64"), marrow.SDK_SCHEMA_HASH)
+    assert sel_dyn.len() == 1u64 && sel_dyn[0u64].blake3 == h_win_old
+    let lock_dyn: str = encode_store_lock(StoreLock {
+        mc: "26.4.1",
+        mods: [LockedStoreMod { id: "demo", version: "0.0.2", needs_pc_access: false, layers: move sel_dyn }],
+    })
+    assert lock_dyn.contains("\"sdk_op_counts\":[17,12,3,4,4,43,24,20,27,5,5,3,4]")
+    let .Ok { value: parsed_dyn } = parse_store_lock(lock_dyn) else { assert false; return }
+    assert parsed_dyn.mods[0u64].layers[0u64].sdk_op_counts.len() == 13u64
+    assert parsed_dyn.mods[0u64].layers[0u64].sdk_op_counts[7u64] == 20u32
+    // Appending an exact-match layer wins over the earlier 171-op prefix.
+    dyn_layers.push(RegLayer { kind: "clot-windows-x86_64", blake3: h_win_new.clone(), size: 40u64, sdk_schema_hash: format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH), sdk_op_counts: [], bmod_abi: 4u32, marrow_version: "0.3.4", urls: ["https://github.com/MarrowMC/registry/releases/download/t2/w.clot"] })
+    let sel_exact: Vec<RegLayer> = select_layers_for_host(dyn_layers.view_of(), "", .Some("clot-windows-x86_64"), marrow.SDK_SCHEMA_HASH)
+    assert sel_exact.len() == 1u64 && sel_exact[0u64].blake3 == h_win_new
 }
 
 test "registry_add_clot_layer_e2e_local" {

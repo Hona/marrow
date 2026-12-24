@@ -43,6 +43,10 @@ pub struct RegLayer {
     pub size: u64
     /// Optional per-layer `0x`-prefixed 16-hex `SDK_SCHEMA_HASH` (empty when omitted).
     pub sdk_schema_hash: str
+    /// Optional per-service opcode counts for zero-table `SDK1` prefix matching (empty when omitted).
+    pub sdk_op_counts: Vec<u32>
+    /// Optional `.bmod` vtable ABI version for a `clot-*` layer (`0` when omitted).
+    pub bmod_abi: u32
     /// Optional Marrow release SemVer that built a `clot-*` layer (empty when omitted).
     pub marrow_version: str
     /// Ordered mirror URLs (HTTPS on allowlisted hosts, or relative path in local-dir mode).
@@ -185,6 +189,8 @@ priv fn clone_reg_layer(l: RegLayer) -> RegLayer {
         blake3: l.blake3.clone()
         size: l.size
         sdk_schema_hash: l.sdk_schema_hash.clone()
+        sdk_op_counts: l.sdk_op_counts.clone()
+        bmod_abi: l.bmod_abi
         marrow_version: l.marrow_version.clone()
         urls: move urls
     }
@@ -392,42 +398,56 @@ pub fn select_layers_for_host(
     host_clot_kind: Option<str>,
     want_sdk_hash: u64,
 ) -> Vec<RegLayer> {
-    let out: Vec<RegLayer> = Vec.with_capacity<RegLayer>(layers.len())
-    let picked_clot: bool = false
-    let i: u64 = 0u64
-    while i < layers.len() {
-        let kind: str = layers[i].kind.clone()
-        if !is_clot_layer_kind(kind) {
-            out.push(clone_reg_layer(layers[i]))
-            i += 1u64
-            continue
-        }
-        if picked_clot {
-            i += 1u64
-            continue
-        }
-        let matches_host: bool = match host_clot_kind {
+    // Pass 1: choose the best matching clot-* layer (prefer exact hash over an additive SDK1 prefix).
+    let best_idx: Option<u64> = .None
+    let best_eff: str = ""
+    let best_exact: bool = false
+    let use_live_schema: bool = want_sdk_hash == marrow.SDK_SCHEMA_HASH
+    let pi: u64 = 0u64
+    while pi < layers.len() {
+        let kind: str = layers[pi].kind.clone()
+        let matches_host: bool = is_clot_layer_kind(kind) && match host_clot_kind {
             .Some(hk) => kind == hk,
             .None => false,
         }
-        if !matches_host {
-            i += 1u64
-            continue
-        }
-        let eff: str = if layers[i].sdk_schema_hash.len() > 0u64 {
-            layers[i].sdk_schema_hash.clone()
-        } else {
-            version_sdk_hash.clone()
-        }
-        if parse_sdk_schema_hash(eff) is .Some(got) {
-            let compat: bool = got == want_sdk_hash
-                || (want_sdk_hash == marrow.SDK_SCHEMA_HASH && marrow.is_compatible_sdk_schema_hash(got))
-            if compat {
-                let chosen: RegLayer = clone_reg_layer(layers[i])
-                chosen.sdk_schema_hash = move eff
-                out.push(move chosen)
-                picked_clot = true
+        if matches_host && (layers[pi].bmod_abi == 0u32 || layers[pi].bmod_abi == abi_vtable.ABI_VTABLE_VERSION) {
+            let eff: str = if layers[pi].sdk_schema_hash.len() > 0u64 {
+                layers[pi].sdk_schema_hash.clone()
+            } else {
+                version_sdk_hash.clone()
             }
+            if parse_sdk_schema_hash(eff) is .Some(got) {
+                if got == want_sdk_hash && !best_exact {
+                    best_idx = .Some(pi)
+                    best_eff = move eff
+                    best_exact = true
+                } else if best_idx is .None && use_live_schema {
+                    let prefix_ok: bool = marrow.is_compatible_sdk_schema_hash(got)
+                        || (layers[pi].sdk_op_counts.len() > 0u64
+                            && wire.sdk_schema_is_compat_abi_v4_prefix(
+                                wire.canonical_sdk_schema(),
+                                layers[pi].sdk_op_counts.view_of(),
+                                got,
+                            ))
+                    if prefix_ok {
+                        best_idx = .Some(pi)
+                        best_eff = move eff
+                    }
+                }
+            }
+        }
+        pi += 1u64
+    }
+    // Pass 2: emit all non-clot layers in order plus the single selected clot-* layer at its slot.
+    let out: Vec<RegLayer> = Vec.with_capacity<RegLayer>(layers.len())
+    let i: u64 = 0u64
+    while i < layers.len() {
+        if !is_clot_layer_kind(layers[i].kind) {
+            out.push(clone_reg_layer(layers[i]))
+        } else if best_idx == .Some(i) {
+            let chosen: RegLayer = clone_reg_layer(layers[i])
+            chosen.sdk_schema_hash = best_eff.clone()
+            out.push(move chosen)
         }
         i += 1u64
     }
@@ -595,12 +615,48 @@ priv fn reg_parse_layer(c: std.json.Cursor) -> Result<RegLayer, str> {
     if sdk_schema_hash.len() > 0u64 && parse_sdk_schema_hash(sdk_schema_hash) is .None {
         return .Err("layer has invalid sdk_schema_hash '${sdk_schema_hash}'")
     }
+    let sdk_op_counts: Vec<u32> = Vec.new<u32>()
+    let oc_opt: Option<std.json.Cursor> = try { .Some(c.field("sdk_op_counts")?) } catch { std.json.Bad { .. } => .None }
+    if oc_opt is .Some(oc) {
+        let ok_arr: bool = try { oc.kind()? == .Array } catch { std.json.Bad { .. } => false }
+        if !ok_arr {
+            return .Err("layer 'sdk_op_counts' must be an array")
+        }
+        let oit: std.json.Cursor = oc
+        loop {
+            let nx: Option<std.json.Cursor> = try { oit.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed layer 'sdk_op_counts'") }
+            match nx {
+                .None => break,
+                .Some(el) => {
+                    if sdk_op_counts.len() >= 64u64 {
+                        return .Err("layer 'sdk_op_counts' exceeds 64 services")
+                    }
+                    let v: u64 = try { el.as_u64()? } catch { std.json.Bad { .. } => return .Err("layer 'sdk_op_counts' entry must be a non-negative integer") }
+                    if v > 255u64 {
+                        return .Err("layer 'sdk_op_counts' entry exceeds 255")
+                    }
+                    sdk_op_counts.push(v.to_u32())
+                },
+            }
+        }
+    }
+    let bmod_abi: u32 = 0u32
+    let ba_opt: Option<std.json.Cursor> = try { .Some(c.field("bmod_abi")?) } catch { std.json.Bad { .. } => .None }
+    if ba_opt is .Some(ba) {
+        let bv: u64 = try { ba.as_u64()? } catch { std.json.Bad { .. } => return .Err("layer 'bmod_abi' must be a non-negative integer") }
+        if bv > 1024u64 {
+            return .Err("layer 'bmod_abi' out of range")
+        }
+        bmod_abi = bv.to_u32()
+    }
     let marrow_version: str = try { c.str_or("marrow_version", "")? } catch { std.json.Bad { .. } => "" }
     .Ok(RegLayer {
         kind: move kind
         blake3: move blake3
         size
         sdk_schema_hash: move sdk_schema_hash
+        sdk_op_counts: move sdk_op_counts
+        bmod_abi
         marrow_version: move marrow_version
         urls: move urls
     })
@@ -795,6 +851,20 @@ pub fn encode_store_lock(lock: StoreLock) -> str {
             if l.sdk_schema_hash.len() > 0u64 {
                 b.push_str(",\"sdk_schema_hash\":")
                 json_push_str(mut b, l.sdk_schema_hash)
+            }
+            if l.sdk_op_counts.len() > 0u64 {
+                b.push_str(",\"sdk_op_counts\":[")
+                let ci: u64 = 0u64
+                while ci < l.sdk_op_counts.len() {
+                    if ci > 0u64 { b.push_byte(',') }
+                    b.push_u64(l.sdk_op_counts[ci].to_u64())
+                    ci += 1u64
+                }
+                b.push_byte(']')
+            }
+            if l.bmod_abi != 0u32 {
+                b.push_str(",\"bmod_abi\":")
+                b.push_u64(l.bmod_abi.to_u64())
             }
             if l.marrow_version.len() > 0u64 {
                 b.push_str(",\"marrow_version\":")

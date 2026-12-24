@@ -162,7 +162,7 @@ priv fn encode_mmet_v1(mc_code: u32, both_mods_hash: u64, mcnt_bytes: [u8]) -> V
     out.push_u32_le(wire.FOURCC_MMET)
     out.push_u32_le(wire.MMET_FORMAT_VERSION)
     out.push_u32_le(mc_code)
-    out.push_u32_le(4u32)
+    out.push_u32_le(abi_vtable.ABI_VTABLE_VERSION)
     out.push_u32_le(marrow.SDK_VERSION)
     out.push_u32_le(wire.NET_ABI_VERSION)
     out.push_u64_le(marrow.SDK_SCHEMA_HASH)

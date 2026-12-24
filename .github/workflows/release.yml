@@ -28,6 +28,8 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       prerelease: ${{ steps.ver.outputs.prerelease }}
       sdk_schema_hash: ${{ steps.ver.outputs.sdk_schema_hash }}
+      sdk_op_counts: ${{ steps.ver.outputs.sdk_op_counts }}
+      bmod_abi: ${{ steps.ver.outputs.bmod_abi }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,15 +53,23 @@ jobs:
             exit 1
           fi
           sdk_hash="$(sed -n 's/^pub const SDK_SCHEMA_HASH: u64 = \(0x[0-9A-Fa-f]*\)u64.*/\1/p' packages/sdk/opcodes_gen.blood | head -n1)"
+          sdk_counts="$(sed -n 's/^pub const SDK_OP_COUNTS_JSON: str = "\(\[[0-9,]*\]\)".*/\1/p' packages/sdk/opcodes_gen.blood | head -n1)"
+          bmod_abi="$(sed -n 's/^pub const ABI_VTABLE_VERSION: u32 = \([0-9]*\)u32.*/\1/p' packages/core/abi_vtable/lib.blood | head -n1)"
+          if [ -z "$sdk_hash" ] || [ -z "$sdk_counts" ] || [ -z "$bmod_abi" ]; then
+            echo "::error::Failed to extract sdk_hash='$sdk_hash' sdk_counts='$sdk_counts' bmod_abi='$bmod_abi'"
+            exit 1
+          fi
           pre="false"
           if [[ "$ver" == *-* ]]; then pre="true"; fi
           {
             echo "tag=$tag"
             echo "version=$ver"
             echo "prerelease=$pre"
-            echo "sdk_schema_hash=${sdk_hash:-0x0}"
+            echo "sdk_schema_hash=$sdk_hash"
+            echo "sdk_op_counts=$sdk_counts"
+            echo "bmod_abi=$bmod_abi"
           } >> "$GITHUB_OUTPUT"
-          echo "Verified release $tag (version=$ver, prerelease=$pre, sdk_schema_hash=$sdk_hash)"
+          echo "Verified release $tag (version=$ver, prerelease=$pre, bmod_abi=$bmod_abi, sdk_schema_hash=$sdk_hash, sdk_op_counts=$sdk_counts)"
       - name: Verify mandatory changelog entry
         shell: bash
         env:
@@ -339,6 +349,8 @@ jobs:
           VERSION: ${{ needs.verify-tag.outputs.version }}
           PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
           SDK_SCHEMA_HASH: ${{ needs.verify-tag.outputs.sdk_schema_hash }}
+          SDK_OP_COUNTS: ${{ needs.verify-tag.outputs.sdk_op_counts }}
+          BMOD_ABI: ${{ needs.verify-tag.outputs.bmod_abi }}
         run: |
           set -euo pipefail
           mkdir -p dist sdk-stage
@@ -372,10 +384,11 @@ jobs:
             "jdk": 25,
             "blood": "0.0.22",
             "host_abi": 1,
-            "bmod_abi": 4,
+            "bmod_abi": ${BMOD_ABI},
             "net_abi": 1,
             "sdk_version": 3,
-            "sdk_schema_hash": "${SDK_SCHEMA_HASH}"
+            "sdk_schema_hash": "${SDK_SCHEMA_HASH}",
+            "sdk_op_counts": ${SDK_OP_COUNTS}
           }
           EOF
           (cd dist && sha256sum * > SHA256SUMS)

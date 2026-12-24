@@ -31,6 +31,8 @@ export interface RegistryModLayer {
   blake3: string;
   size: number;
   sdk_schema_hash?: string;
+  sdk_op_counts?: number[];
+  bmod_abi?: number;
   marrow_version?: string;
   urls: string[];
 }

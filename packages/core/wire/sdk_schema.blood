@@ -39,6 +39,8 @@ pub struct SdkOpSpec {
     pub local_idx: u32
     /// Canonical `OP_*` constant name.
     pub name: str
+    /// 1-based request/response payload wire revision; bump when changing this opcode's bytes.
+    pub wire_rev: u32
 }
 
 /// Complete canonical SDK v3 service and opcode schema.
@@ -54,193 +56,193 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(13u64)
     let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(175u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 17u32 })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 3u32, name: "OP_CORE_WALL_TIME_NS" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 4u32, name: "OP_CORE_MC_CODE" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 5u32, name: "OP_CORE_HOST_CAPS_MASK" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 6u32, name: "OP_CORE_LOG" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 7u32, name: "OP_CORE_MOD_META" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 8u32, name: "OP_CORE_RNG_SEED" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 9u32, name: "OP_CORE_CFG_GET_STR" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 10u32, name: "OP_CORE_STATE_HANDLE_GET" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 11u32, name: "OP_CORE_STATE_HANDLE_SET" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 12u32, name: "OP_CORE_EVENT_CONTEXT" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 13u32, name: "OP_CORE_COMMAND_TEXT" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 14u32, name: "OP_CORE_CANCEL_EVENT" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 15u32, name: "OP_CORE_COMBAT_INFO" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 16u32, name: "OP_CORE_SUPPRESS_VANILLA_DROPS" })
-    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 17u32, name: "OP_CORE_MONOTONIC_NS" })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 3u32, name: "OP_CORE_WALL_TIME_NS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 4u32, name: "OP_CORE_MC_CODE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 5u32, name: "OP_CORE_HOST_CAPS_MASK", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 6u32, name: "OP_CORE_LOG", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 7u32, name: "OP_CORE_MOD_META", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 8u32, name: "OP_CORE_RNG_SEED", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 9u32, name: "OP_CORE_CFG_GET_STR", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 10u32, name: "OP_CORE_STATE_HANDLE_GET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 11u32, name: "OP_CORE_STATE_HANDLE_SET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 12u32, name: "OP_CORE_EVENT_CONTEXT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 13u32, name: "OP_CORE_COMMAND_TEXT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 14u32, name: "OP_CORE_CANCEL_EVENT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 15u32, name: "OP_CORE_COMBAT_INFO", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 16u32, name: "OP_CORE_SUPPRESS_VANILLA_DROPS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 17u32, name: "OP_CORE_MONOTONIC_NS", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 1u32, name: "Input", side: .Client, cap_bit: 1u64 << 1u64, op_count: 12u32 })
-    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 1u32, name: "OP_INPUT_KEY_DOWN" })
-    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 2u32, name: "OP_INPUT_MOUSE_POS" })
-    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 3u32, name: "OP_INPUT_MOUSE_BUTTONS" })
-    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 4u32, name: "OP_INPUT_SCROLL_DELTA" })
-    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 5u32, name: "OP_INPUT_TYPED_CHARS" })
-    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 6u32, name: "OP_INPUT_MODS_MASK" })
-    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 7u32, name: "OP_INPUT_KEY_JUST_PRESSED" })
-    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 8u32, name: "OP_INPUT_KEY_JUST_RELEASED" })
-    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 9u32, name: "OP_INPUT_ACTION_DOWN" })
-    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 10u32, name: "OP_INPUT_ACTION_RAW_DOWN" })
-    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 11u32, name: "OP_INPUT_ACTION_JUST_PRESSED" })
-    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 12u32, name: "OP_INPUT_VIEW_ANGLES" })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 1u32, name: "OP_INPUT_KEY_DOWN", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 2u32, name: "OP_INPUT_MOUSE_POS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 3u32, name: "OP_INPUT_MOUSE_BUTTONS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 4u32, name: "OP_INPUT_SCROLL_DELTA", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 5u32, name: "OP_INPUT_TYPED_CHARS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 6u32, name: "OP_INPUT_MODS_MASK", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 7u32, name: "OP_INPUT_KEY_JUST_PRESSED", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 8u32, name: "OP_INPUT_KEY_JUST_RELEASED", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 9u32, name: "OP_INPUT_ACTION_DOWN", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 10u32, name: "OP_INPUT_ACTION_RAW_DOWN", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 11u32, name: "OP_INPUT_ACTION_JUST_PRESSED", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 12u32, name: "OP_INPUT_VIEW_ANGLES", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 2u32, name: "Assets", side: .Common, cap_bit: 1u64 << 2u64, op_count: 3u32 })
-    ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 1u32, name: "OP_ASSETS_READ_ASSET" })
-    ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 2u32, name: "OP_ASSETS_LOCALIZE" })
-    ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 3u32, name: "OP_ASSETS_ASSET_EXISTS" })
+    ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 1u32, name: "OP_ASSETS_READ_ASSET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 2u32, name: "OP_ASSETS_LOCALIZE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 3u32, name: "OP_ASSETS_ASSET_EXISTS", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 3u32, name: "Net", side: .Common, cap_bit: 1u64 << 3u64, op_count: 4u32 })
-    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 1u32, name: "OP_NET_SEND_SERVER" })
-    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 2u32, name: "OP_NET_SEND_PLAYER" })
-    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 3u32, name: "OP_NET_SEND_TRACKING" })
-    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 4u32, name: "OP_NET_RECV" })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 1u32, name: "OP_NET_SEND_SERVER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 2u32, name: "OP_NET_SEND_PLAYER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 3u32, name: "OP_NET_SEND_TRACKING", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 4u32, name: "OP_NET_RECV", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 4u32, name: "Admin", side: .Server, cap_bit: 1u64 << 4u64, op_count: 4u32 })
-    ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 1u32, name: "OP_ADMIN_EXEC_CMD" })
-    ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 2u32, name: "OP_ADMIN_SET_WEATHER" })
-    ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 3u32, name: "OP_ADMIN_SET_TIME" })
-    ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 4u32, name: "OP_ADMIN_BROADCAST" })
+    ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 1u32, name: "OP_ADMIN_EXEC_CMD", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 2u32, name: "OP_ADMIN_SET_WEATHER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 3u32, name: "OP_ADMIN_SET_TIME", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 4u32, name: "OP_ADMIN_BROADCAST", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 43u32 })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 1u32, name: "OP_UI_VIEWPORT" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 2u32, name: "OP_UI_TOKENS" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 3u32, name: "OP_UI_MEASURE_TEXT" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 4u32, name: "OP_UI_LINE_HEIGHT" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 5u32, name: "OP_UI_SURFACE" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 6u32, name: "OP_UI_GLYPH_RUN" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 7u32, name: "OP_UI_ITEM" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 8u32, name: "OP_UI_REGION" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 9u32, name: "OP_UI_SPRITE" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 10u32, name: "OP_UI_NINE_SLICE" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 11u32, name: "OP_UI_TILED_SPRITE" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 12u32, name: "OP_UI_TEXT_EDIT" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 13u32, name: "OP_UI_SENSE" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 14u32, name: "OP_UI_SENSE_EX" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 15u32, name: "OP_UI_HIT_TEST" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 16u32, name: "OP_UI_SLOT" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 17u32, name: "OP_UI_SLOT_EX" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 18u32, name: "OP_UI_HOVERED_INGREDIENT" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 19u32, name: "OP_UI_EXCLUSIONS" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 20u32, name: "OP_UI_DRAG_PAYLOAD" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 21u32, name: "OP_UI_SET_DRAG_PAYLOAD" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 22u32, name: "OP_UI_DRAG_SLOTS" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 23u32, name: "OP_UI_DRAG_AXIS" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 24u32, name: "OP_UI_PUSH_CLIP" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 25u32, name: "OP_UI_POP_CLIP" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 26u32, name: "OP_UI_PUSH_LAYER" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 27u32, name: "OP_UI_POP_LAYER" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 28u32, name: "OP_UI_BEGIN_TOOLTIP" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 29u32, name: "OP_UI_TOOLTIP" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 30u32, name: "OP_UI_SCROLL_OFFSET" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 31u32, name: "OP_UI_SET_SCROLL_OFFSET" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 32u32, name: "OP_UI_CAPTURE_MOUSE" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 33u32, name: "OP_UI_SET_FOCUS" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 34u32, name: "OP_UI_GUI_SCREEN_OPEN" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 35u32, name: "OP_UI_GUI_SCREEN_ID" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 36u32, name: "OP_UI_SET_CLIPBOARD" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 37u32, name: "OP_UI_SEND_CHAT" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 38u32, name: "OP_UI_CLOSE_LOCAL_SCREEN" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 39u32, name: "OP_UI_MENU_INFO" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 40u32, name: "OP_UI_MENU_SLOTS" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 41u32, name: "OP_UI_MENU_CARRIED" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 42u32, name: "OP_UI_MENU_DATA" })
-    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 43u32, name: "OP_UI_MENU_OFFERS" })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 1u32, name: "OP_UI_VIEWPORT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 2u32, name: "OP_UI_TOKENS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 3u32, name: "OP_UI_MEASURE_TEXT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 4u32, name: "OP_UI_LINE_HEIGHT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 5u32, name: "OP_UI_SURFACE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 6u32, name: "OP_UI_GLYPH_RUN", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 7u32, name: "OP_UI_ITEM", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 8u32, name: "OP_UI_REGION", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 9u32, name: "OP_UI_SPRITE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 10u32, name: "OP_UI_NINE_SLICE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 11u32, name: "OP_UI_TILED_SPRITE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 12u32, name: "OP_UI_TEXT_EDIT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 13u32, name: "OP_UI_SENSE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 14u32, name: "OP_UI_SENSE_EX", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 15u32, name: "OP_UI_HIT_TEST", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 16u32, name: "OP_UI_SLOT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 17u32, name: "OP_UI_SLOT_EX", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 18u32, name: "OP_UI_HOVERED_INGREDIENT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 19u32, name: "OP_UI_EXCLUSIONS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 20u32, name: "OP_UI_DRAG_PAYLOAD", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 21u32, name: "OP_UI_SET_DRAG_PAYLOAD", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 22u32, name: "OP_UI_DRAG_SLOTS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 23u32, name: "OP_UI_DRAG_AXIS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 24u32, name: "OP_UI_PUSH_CLIP", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 25u32, name: "OP_UI_POP_CLIP", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 26u32, name: "OP_UI_PUSH_LAYER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 27u32, name: "OP_UI_POP_LAYER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 28u32, name: "OP_UI_BEGIN_TOOLTIP", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 29u32, name: "OP_UI_TOOLTIP", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 30u32, name: "OP_UI_SCROLL_OFFSET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 31u32, name: "OP_UI_SET_SCROLL_OFFSET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 32u32, name: "OP_UI_CAPTURE_MOUSE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 33u32, name: "OP_UI_SET_FOCUS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 34u32, name: "OP_UI_GUI_SCREEN_OPEN", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 35u32, name: "OP_UI_GUI_SCREEN_ID", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 36u32, name: "OP_UI_SET_CLIPBOARD", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 37u32, name: "OP_UI_SEND_CHAT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 38u32, name: "OP_UI_CLOSE_LOCAL_SCREEN", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 39u32, name: "OP_UI_MENU_INFO", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 40u32, name: "OP_UI_MENU_SLOTS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 41u32, name: "OP_UI_MENU_CARRIED", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 42u32, name: "OP_UI_MENU_DATA", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 43u32, name: "OP_UI_MENU_OFFERS", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 24u32 })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 1u32, name: "OP_GPU_MESH_REGISTER" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 2u32, name: "OP_GPU_MESH_DRAW_INSTANCED" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 3u32, name: "OP_GPU_BONES_UPLOAD" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 4u32, name: "OP_GPU_PARTICLES_DRAW" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 5u32, name: "OP_GPU_SET_CAMERA" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 6u32, name: "OP_GPU_SET_FOV" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 7u32, name: "OP_GPU_TEX_DESTROY" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 8u32, name: "OP_GPU_LINE_DRAW" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 9u32, name: "OP_GPU_BEAM_DRAW" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 10u32, name: "OP_GPU_MESH_UPLOAD_V32" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 11u32, name: "OP_GPU_MESH_UNREGISTER" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 12u32, name: "OP_GPU_TERRAIN_REGION_SUBMIT" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 13u32, name: "OP_GPU_TERRAIN_HOST_PASS" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 14u32, name: "OP_GPU_TEX_UPLOAD_RGBA8" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 15u32, name: "OP_GPU_MESH_BIND_TEX" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 16u32, name: "OP_GPU_CAMERA_POSE" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 17u32, name: "OP_GPU_BONE_PALETTE_ALLOC" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 18u32, name: "OP_GPU_BONE_PALETTE_FREE" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 19u32, name: "OP_GPU_CAMERA_IMPULSE" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 20u32, name: "OP_GPU_MATERIAL_CREATE" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 21u32, name: "OP_GPU_VFX_DRAW" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 22u32, name: "OP_GPU_DECAL_DRAW" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 23u32, name: "OP_GPU_LIGHT_EMIT" })
-    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 24u32, name: "OP_GPU_POST_PASS" })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 1u32, name: "OP_GPU_MESH_REGISTER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 2u32, name: "OP_GPU_MESH_DRAW_INSTANCED", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 3u32, name: "OP_GPU_BONES_UPLOAD", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 4u32, name: "OP_GPU_PARTICLES_DRAW", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 5u32, name: "OP_GPU_SET_CAMERA", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 6u32, name: "OP_GPU_SET_FOV", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 7u32, name: "OP_GPU_TEX_DESTROY", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 8u32, name: "OP_GPU_LINE_DRAW", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 9u32, name: "OP_GPU_BEAM_DRAW", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 10u32, name: "OP_GPU_MESH_UPLOAD_V32", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 11u32, name: "OP_GPU_MESH_UNREGISTER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 12u32, name: "OP_GPU_TERRAIN_REGION_SUBMIT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 13u32, name: "OP_GPU_TERRAIN_HOST_PASS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 14u32, name: "OP_GPU_TEX_UPLOAD_RGBA8", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 15u32, name: "OP_GPU_MESH_BIND_TEX", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 16u32, name: "OP_GPU_CAMERA_POSE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 17u32, name: "OP_GPU_BONE_PALETTE_ALLOC", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 18u32, name: "OP_GPU_BONE_PALETTE_FREE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 19u32, name: "OP_GPU_CAMERA_IMPULSE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 20u32, name: "OP_GPU_MATERIAL_CREATE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 21u32, name: "OP_GPU_VFX_DRAW", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 22u32, name: "OP_GPU_DECAL_DRAW", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 23u32, name: "OP_GPU_LIGHT_EMIT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 24u32, name: "OP_GPU_POST_PASS", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 21u32 })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 3u32, name: "OP_WR_RAYCAST" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 4u32, name: "OP_WR_LIGHT_AT" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 5u32, name: "OP_WR_SEES_SKY" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 6u32, name: "OP_WR_BIOME_AT" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 7u32, name: "OP_WR_REDSTONE_GET" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 8u32, name: "OP_WR_ENTITY_QUERY_BOX" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 9u32, name: "OP_WR_PLAYER_LIST" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 10u32, name: "OP_WR_PLAYER_SLOT_GET" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 11u32, name: "OP_WR_PORT_SLOT_GET" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 12u32, name: "OP_WR_PLAYER_POS" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 13u32, name: "OP_WR_PLAYER_DIM" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 14u32, name: "OP_WR_PORT_QUERY_NEIGHBOR" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 15u32, name: "OP_WR_PLAYER_SELECTED_SLOT" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 16u32, name: "OP_WR_PLAYER_POSE" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 17u32, name: "OP_WR_PLAYER_UUID" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 18u32, name: "OP_WR_PLAYER_XP" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 19u32, name: "OP_WR_ENTITY_PASSENGERS" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 20u32, name: "OP_WR_RIDER_INPUT" })
-    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 21u32, name: "OP_WR_PLAYER_NAME" })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 3u32, name: "OP_WR_RAYCAST", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 4u32, name: "OP_WR_LIGHT_AT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 5u32, name: "OP_WR_SEES_SKY", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 6u32, name: "OP_WR_BIOME_AT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 7u32, name: "OP_WR_REDSTONE_GET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 8u32, name: "OP_WR_ENTITY_QUERY_BOX", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 9u32, name: "OP_WR_PLAYER_LIST", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 10u32, name: "OP_WR_PLAYER_SLOT_GET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 11u32, name: "OP_WR_PORT_SLOT_GET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 12u32, name: "OP_WR_PLAYER_POS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 13u32, name: "OP_WR_PLAYER_DIM", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 14u32, name: "OP_WR_PORT_QUERY_NEIGHBOR", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 15u32, name: "OP_WR_PLAYER_SELECTED_SLOT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 16u32, name: "OP_WR_PLAYER_POSE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 17u32, name: "OP_WR_PLAYER_UUID", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 18u32, name: "OP_WR_PLAYER_XP", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 19u32, name: "OP_WR_ENTITY_PASSENGERS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 20u32, name: "OP_WR_RIDER_INPUT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 21u32, name: "OP_WR_PLAYER_NAME", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 30u32 })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 1u32, name: "OP_WW_SET_BLOCK" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 2u32, name: "OP_WW_FILL_BOX" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 3u32, name: "OP_WW_SPAWN_ENTITY" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 4u32, name: "OP_WW_APPLY_DAMAGE" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 5u32, name: "OP_WW_PLAY_SOUND" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 6u32, name: "OP_WW_SET_PLAYER_SLOT" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 7u32, name: "OP_WW_SET_CARRIED" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 8u32, name: "OP_WW_DROP_ITEM" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 9u32, name: "OP_WW_STORAGE_TRANSFER" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 10u32, name: "OP_WW_MARK_SECTION_DIRTY" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 11u32, name: "OP_WW_OPEN_SCREEN" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 12u32, name: "OP_WW_PORT_REGISTER" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 13u32, name: "OP_WW_PORT_UNREGISTER" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 14u32, name: "OP_WW_PORT_INSERT" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 15u32, name: "OP_WW_PORT_EXTRACT" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 16u32, name: "OP_WW_PORT_TRANSFER" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 17u32, name: "OP_WW_PLAYER_EFFECT" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 18u32, name: "OP_WW_PORT_SYNC_STATE" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 19u32, name: "OP_WW_CLOSE_SCREEN" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 20u32, name: "OP_WW_CHUNK_FORCE" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 21u32, name: "OP_WW_COMPONENT_INTERN" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 22u32, name: "OP_WW_SET_DAMAGE_OUT" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 23u32, name: "OP_WW_PLAYER_ADD_XP" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 24u32, name: "OP_WW_PLAYER_TELEPORT" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 25u32, name: "OP_WW_PLAYER_SET_MOVE" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 26u32, name: "OP_WW_ENTITY_DESPAWN" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 27u32, name: "OP_WW_REDSTONE_SET" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 28u32, name: "OP_WW_ENTITY_MOUNT" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 29u32, name: "OP_WW_ENTITY_DISMOUNT" })
-    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 30u32, name: "OP_WW_ENTITY_SET_POSE" })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 1u32, name: "OP_WW_SET_BLOCK", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 2u32, name: "OP_WW_FILL_BOX", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 3u32, name: "OP_WW_SPAWN_ENTITY", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 4u32, name: "OP_WW_APPLY_DAMAGE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 5u32, name: "OP_WW_PLAY_SOUND", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 6u32, name: "OP_WW_SET_PLAYER_SLOT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 7u32, name: "OP_WW_SET_CARRIED", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 8u32, name: "OP_WW_DROP_ITEM", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 9u32, name: "OP_WW_STORAGE_TRANSFER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 10u32, name: "OP_WW_MARK_SECTION_DIRTY", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 11u32, name: "OP_WW_OPEN_SCREEN", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 12u32, name: "OP_WW_PORT_REGISTER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 13u32, name: "OP_WW_PORT_UNREGISTER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 14u32, name: "OP_WW_PORT_INSERT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 15u32, name: "OP_WW_PORT_EXTRACT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 16u32, name: "OP_WW_PORT_TRANSFER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 17u32, name: "OP_WW_PLAYER_EFFECT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 18u32, name: "OP_WW_PORT_SYNC_STATE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 19u32, name: "OP_WW_CLOSE_SCREEN", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 20u32, name: "OP_WW_CHUNK_FORCE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 21u32, name: "OP_WW_COMPONENT_INTERN", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 22u32, name: "OP_WW_SET_DAMAGE_OUT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 23u32, name: "OP_WW_PLAYER_ADD_XP", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 24u32, name: "OP_WW_PLAYER_TELEPORT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 25u32, name: "OP_WW_PLAYER_SET_MOVE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 26u32, name: "OP_WW_ENTITY_DESPAWN", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 27u32, name: "OP_WW_REDSTONE_SET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 28u32, name: "OP_WW_ENTITY_MOUNT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 29u32, name: "OP_WW_ENTITY_DISMOUNT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 30u32, name: "OP_WW_ENTITY_SET_POSE", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 9u32, name: "Save", side: .Common, cap_bit: 1u64 << 9u64, op_count: 5u32 })
-    ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 1u32, name: "OP_SAVE_SAVE_BLOB" })
-    ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 2u32, name: "OP_SAVE_LOAD_BLOB" })
-    ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 3u32, name: "OP_SAVE_MARK_DIRTY" })
-    ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 4u32, name: "OP_SAVE_CFG_GET" })
-    ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 5u32, name: "OP_SAVE_CFG_SET" })
+    ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 1u32, name: "OP_SAVE_SAVE_BLOB", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 2u32, name: "OP_SAVE_LOAD_BLOB", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 3u32, name: "OP_SAVE_MARK_DIRTY", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 4u32, name: "OP_SAVE_CFG_GET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 5u32, name: "OP_SAVE_CFG_SET", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 10u32, name: "Data", side: .Common, cap_bit: 1u64 << 10u64, op_count: 5u32 })
-    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 1u32, name: "OP_DATA_TAG_HAS" })
-    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 2u32, name: "OP_DATA_RECIPE_COUNT" })
-    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 3u32, name: "OP_DATA_FIND_DEF_ID" })
-    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 4u32, name: "OP_DATA_CANONICAL_HASH" })
-    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 5u32, name: "OP_DATA_READ_CLOT_SECTION" })
+    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 1u32, name: "OP_DATA_TAG_HAS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 2u32, name: "OP_DATA_RECIPE_COUNT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 3u32, name: "OP_DATA_FIND_DEF_ID", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 4u32, name: "OP_DATA_CANONICAL_HASH", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 5u32, name: "OP_DATA_READ_CLOT_SECTION", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 11u32, name: "InputWrite", side: .Client, cap_bit: 1u64 << 11u64, op_count: 3u32 })
-    ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 1u32, name: "OP_INPUT_WRITE_ACTION_SET_HELD" })
-    ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 2u32, name: "OP_INPUT_WRITE_ACTION_CLICK" })
-    ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 3u32, name: "OP_INPUT_WRITE_TURN_VIEW" })
+    ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 1u32, name: "OP_INPUT_WRITE_ACTION_SET_HELD", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 2u32, name: "OP_INPUT_WRITE_ACTION_CLICK", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 3u32, name: "OP_INPUT_WRITE_TURN_VIEW", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 12u32, name: "MenuWrite", side: .Client, cap_bit: 1u64 << 12u64, op_count: 4u32 })
-    ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 1u32, name: "OP_MW_MENU_CLICK" })
-    ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 2u32, name: "OP_MW_MENU_BUTTON" })
-    ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 3u32, name: "OP_MW_MENU_PLACE_RECIPE" })
-    ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 4u32, name: "OP_MW_MENU_SELECT_TRADE" })
+    ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 1u32, name: "OP_MW_MENU_CLICK", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 2u32, name: "OP_MW_MENU_BUTTON", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 3u32, name: "OP_MW_MENU_PLACE_RECIPE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 4u32, name: "OP_MW_MENU_SELECT_TRADE", wire_rev: 1u32 })
     SdkSchema { services: move svcs, ops: move ops }
 }
 
@@ -284,6 +286,9 @@ pub fn validate_sdk_schema(schema: SdkSchema) -> Result<u32, str> {
             let op_name: str = schema.ops[oi].name.clone()
             if op_svc.to_u64() != cur_svc || op_loc != local {
                 return .Err("non-contiguous opcode ${op_name} at index ${oi}")
+            }
+            if schema.ops[oi].wire_rev == 0u32 {
+                return .Err("invalid wire_rev 0 for opcode ${op_name} at index ${oi}")
             }
             if !seen.insert(move op_name) {
                 return .Err("duplicate opcode name at index ${oi}")
@@ -381,6 +386,9 @@ pub fn sdk_schema_hash_prefix(schema: SdkSchema, svc_op_counts: [u32]) -> Option
             sdk_fnv_u64(mut h, sid)
             sdk_fnv_u64(mut h, schema.ops[oi].local_idx.to_u64())
             sdk_fnv_str(mut h, schema.ops[oi].name)
+            if schema.ops[oi].wire_rev != 1u32 {
+                sdk_fnv_u64(mut h, schema.ops[oi].wire_rev.to_u64())
+            }
         }
         oi += 1u64
     }
@@ -421,21 +429,49 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     if cur != 0u64 {
         out.push(cur)
     }
-    // 174-opcode ABI v4 snapshot (13 services, #159/#181 riding and seats).
-    let p174_counts: [u32; 13] = [17u32, 12u32, 3u32, 4u32, 4u32, 43u32, 24u32, 20u32, 30u32, 5u32, 5u32, 3u32, 4u32]
-    if sdk_schema_hash_prefix(schema, p174_counts) is .Some(h) {
-        if !out.contains(h) {
-            out.push(h)
+    // Released v0.3.4 snapshot (13 services, 174 opcodes) for layers published before sdk_op_counts.
+    let v034_counts: [u32; 13] = [17u32, 12u32, 3u32, 4u32, 4u32, 43u32, 24u32, 20u32, 30u32, 5u32, 5u32, 3u32, 4u32]
+    if sdk_schema_hash_prefix(schema, v034_counts) is .Some(h34) {
+        if h34 != cur {
+            out.push(h34)
         }
     }
-    // Baseline ABI v4 snapshot (13 services, 169 opcodes).
-    let v034_counts: [u32; 13] = [17u32, 12u32, 3u32, 4u32, 4u32, 43u32, 24u32, 18u32, 27u32, 5u32, 5u32, 3u32, 4u32]
-    if sdk_schema_hash_prefix(schema, v034_counts) is .Some(h) {
-        if !out.contains(h) {
+    // Baseline ABI v4 snapshot (13 services, 169 opcodes, PR #148).
+    let v4_min: [u32; 13] = abi_v4_min_op_counts()
+    if sdk_schema_hash_prefix(schema, v4_min) is .Some(h) {
+        let dup: bool = false
+        let di: u64 = 0u64
+        while di < out.len() {
+            if out[di] == h { dup = true }
+            di += 1u64
+        }
+        if !dup {
             out.push(h)
         }
     }
     out
+}
+
+/// Returns the minimum per-service opcode counts introduced with append-only ABI v4 (169 opcodes).
+pub fn abi_v4_min_op_counts() -> [u32; 13] {
+    [17u32, 12u32, 3u32, 4u32, 4u32, 43u32, 24u32, 18u32, 27u32, 5u32, 5u32, 3u32, 4u32]
+}
+
+/// Returns `true` when `svc_op_counts` is at least the ABI v4 baseline (rejecting pre-v4 `v0.3.3`
+/// prefixes) and `mod_hash` equals the full 64-bit `sdk_schema_hash_prefix` of `schema`.
+pub fn sdk_schema_is_compat_abi_v4_prefix(schema: SdkSchema, svc_op_counts: [u32], mod_hash: u64) -> bool {
+    let min_c: [u32; 13] = abi_v4_min_op_counts()
+    if svc_op_counts.len() < 13u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 13u64 {
+        if svc_op_counts[i] < min_c[i] {
+            return false
+        }
+        i += 1u64
+    }
+    sdk_schema_hash_prefix(schema, svc_op_counts) == .Some(mod_hash)
 }
 
 /// Emits `packages/sdk/opcodes_gen.blood` from a validated `SdkSchema`.
@@ -465,6 +501,14 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
     out.push_str("u32\n\n/// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.\npub const SDK_SCHEMA_HASH: u64 = 0x")
     out.push_hex(sdk_schema_hash(schema), 16u64, std.enc.Case.Upper)
     out.push_str("u64\n\n")
+    out.push_str("/// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.\npub const SDK_OP_COUNTS_JSON: str = \"[")
+    let ci: u64 = 0u64
+    while ci < schema.services.len() {
+        if ci > 0u64 { out.push_byte(',') }
+        out.push_u64(schema.services[ci].op_count.to_u64())
+        ci += 1u64
+    }
+    out.push_str("]\"\n\n")
     let compat: Vec<u64> = sdk_compat_schema_hashes(schema)
     out.push_str("/// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.\npub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {\n    match hash {\n")
     let hi: u64 = 0u64
@@ -570,4 +614,33 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
     let mutated: SdkSchema = canonical_sdk_schema()
     mutated.ops[0u64].name = "OP_CORE_TICK_RENAMED"
     assert !sdk_schema_is_compat_prefix_63(mutated, p153, 0x8609_CD48_96C8_48AFu64)
+
+    // v0.3.4 174-op hash stays unchanged, and ABI v4 prefix gate rejects pre-v4 p153/p167 while accepting p169/p171/p174.
+    let p174: [u32; 13] = [17u32, 12u32, 3u32, 4u32, 4u32, 43u32, 24u32, 20u32, 30u32, 5u32, 5u32, 3u32, 4u32]
+    assert sdk_schema_hash_prefix(schema, p174) == .Some(0xB0DC_C11B_2FC9_317Au64)
+    assert !sdk_schema_is_compat_abi_v4_prefix(schema, p153, 0x8609_CD48_96C8_48AFu64)
+    assert !sdk_schema_is_compat_abi_v4_prefix(schema, p167, 0x13E4_72F0_4371_61D7u64)
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p169, 0xADA5_1886_094E_9D5Du64)
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p174, 0xB0DC_C11B_2FC9_317Au64)
+    let p171: [u32; 13] = [17u32, 12u32, 3u32, 4u32, 4u32, 43u32, 24u32, 20u32, 27u32, 5u32, 5u32, 3u32, 4u32]
+    let .Some(h171) = sdk_schema_hash_prefix(schema, p171) else { assert false; return }
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p171, h171)
+
+    // Per-op wire_rev: 0 is rejected; bumping a newer op (svc 7, idx 20) invalidates p174 but keeps p169 valid.
+    let rev_s: SdkSchema = canonical_sdk_schema()
+    let ri: u64 = 0u64
+    let hit: bool = false
+    while ri < rev_s.ops.len() {
+        if rev_s.ops[ri].svc_id == 7u32 && rev_s.ops[ri].local_idx == 20u32 {
+            rev_s.ops[ri].wire_rev = 0u32
+            assert validate_sdk_schema(rev_s) is .Err { .. }
+            rev_s.ops[ri].wire_rev = 2u32
+            hit = true
+        }
+        ri += 1u64
+    }
+    assert hit
+    assert validate_sdk_schema(rev_s) == .Ok(schema.ops.len().to_u32())
+    assert sdk_schema_hash_prefix(rev_s, p169) == .Some(0xADA5_1886_094E_9D5Du64)
+    assert sdk_schema_hash_prefix(rev_s, p174) != .Some(0xB0DC_C11B_2FC9_317Au64)
 }
