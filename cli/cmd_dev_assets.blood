@@ -1,0 +1,786 @@
+namespace cli
+
+// `marrow dev` resource watcher (`assets/` and `data/`), confined `.marrow/dev/` staging,
+// `POST /assets/reload` client, and `building` / `assets` event formatters.
+
+/// Maximum byte length allowed for one staged live dev asset file (16 MiB).
+pub const DEV_ASSET_MAX_FILE_BYTES: u64 = 16_777_216u64
+
+/// Maximum combined byte length allowed for one staged live dev asset batch (64 MiB).
+pub const DEV_ASSET_MAX_TOTAL_BYTES: u64 = 67_108_864u64
+
+/// Maximum combined `updated` and `deleted` paths sent in one `POST /assets/reload` request.
+pub const DEV_ASSET_MAX_ENTRIES_PER_REQ: u64 = 512u64
+
+priv const DEV_ASSET_MAX_BODY_BYTES: u64 = 48_000u64
+priv const DEV_ASSET_MAX_DEPTH: u32 = 32u32
+priv const DEV_ASSET_HTTP_TIMEOUT_MS: u32 = 35_000u32
+priv const DEV_ASSET_DEBOUNCE_MAX_ROUNDS: u32 = 3u32
+
+priv struct DevResourceEntry {
+    priv rel: str
+    priv src_path: str
+    priv len: u64
+    priv mtime_ns: u64
+}
+
+priv struct DevResourceDiff {
+    priv assets_updated: Vec<DevResourceEntry>
+    priv assets_deleted: Vec<str>
+    priv data_changed: Vec<str>
+    priv all_files: Vec<str>
+}
+
+priv fn dev_clone_resource_entry(e: DevResourceEntry) -> DevResourceEntry {
+    DevResourceEntry {
+        rel: e.rel.clone(),
+        src_path: e.src_path.clone(),
+        len: e.len,
+        mtime_ns: e.mtime_ns,
+    }
+}
+
+priv fn dev_is_safe_ns_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '.'
+        || b == '-'
+}
+
+priv fn dev_is_safe_resource_path(rel: str, root_prefix: str) -> bool {
+    let raw: [u8] = rel
+    let n: u64 = raw.len()
+    let plen: u64 = root_prefix.len()
+    if n <= plen || n > CLI_MAX_PATH_BYTES || !rel.starts_with(root_prefix) {
+        return false
+    }
+    if !is_confined_rel_file_path(rel) {
+        return false
+    }
+    let ns_start: u64 = plen
+    let ns_end: u64 = ns_start
+    while ns_end < n && raw[ns_end] != '/' {
+        if !dev_is_safe_ns_byte(raw[ns_end]) {
+            return false
+        }
+        ns_end += 1u64
+    }
+    if ns_end == ns_start || ns_end + 1u64 >= n {
+        return false
+    }
+    if raw[ns_start] == '.' || raw[ns_end - 1u64] == '.' {
+        return false
+    }
+    let seg_start: u64 = ns_end + 1u64
+    let i: u64 = seg_start
+    while i <= n {
+        if i == n || raw[i] == '/' {
+            if i == seg_start || raw[seg_start] == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `rel` is a strictly safe, forward-slash-only `assets/<ns>/<rel>` path
+/// eligible for live `marrow dev` staging and `POST /assets/reload`.
+pub fn is_safe_dev_asset_path(rel: str) -> bool {
+    dev_is_safe_resource_path(rel, "assets/")
+}
+
+/// Returns `true` when `rel` is a strictly safe, forward-slash-only `data/<ns>/<rel>` path
+/// tracked by `marrow dev`.
+pub fn is_safe_dev_data_path(rel: str) -> bool {
+    dev_is_safe_resource_path(rel, "data/")
+}
+
+priv fn dev_is_ignored_entry_name(name: str) -> bool {
+    let raw: [u8] = name
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return true
+    }
+    if raw[0u64] == '.' || raw[n - 1u64] == '~' {
+        return true
+    }
+    if n >= 2u64 && raw[0u64] == '#' && raw[n - 1u64] == '#' {
+        return true
+    }
+    if prim.has_ext_ci(raw, ".tmp")
+        || prim.has_ext_ci(raw, ".swp")
+        || prim.has_ext_ci(raw, ".swo")
+        || prim.has_ext_ci(raw, ".part")
+        || prim.has_ext_ci(raw, ".crdownload")
+        || prim.has_ext_ci(raw, ".bak")
+    {
+        return true
+    }
+    cli_ascii_eq_ci_bytes(raw, "thumbs.db") || cli_ascii_eq_ci_bytes(raw, "desktop.ini")
+}
+
+priv fn dev_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn dev_lstat_kind(path: str) -> u8 needs { std.sys.Fs } {
+    // 0 = error (fail closed), 1 = NotFound, 2 = Dir, 3 = File, 4 = Symlink/Other.
+    try {
+        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+        if st.kind == std.sys.FileKind.Dir {
+            2u8
+        } else if st.kind == std.sys.FileKind.File {
+            3u8
+        } else {
+            4u8
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.NotFound { 1u8 } else { 0u8 },
+    }
+}
+
+priv fn dev_scan_tree_rec(
+    base_dir: str,
+    rel_dir: str,
+    root_prefix: str,
+    depth: u32,
+    mut seen: Set<str>,
+    mut out: Vec<DevResourceEntry>,
+) needs { std.sys.Fs } {
+    if depth > DEV_ASSET_MAX_DEPTH {
+        return
+    }
+    let cur_fs: str = pjoin(base_dir, rel_dir)
+    let names: Vec<str> = fs_list_sorted_names(cur_fs)
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nm: str = names[i].clone()
+        if !dev_is_ignored_entry_name(nm) {
+            let next_rel: str = "${rel_dir}/${nm}"
+            let full: str = pjoin(cur_fs, nm)
+            if dev_lstat_opt(full) is .Some(st) {
+                if st.kind == std.sys.FileKind.Dir {
+                    if is_confined_rel_file_path(next_rel) {
+                        dev_scan_tree_rec(base_dir, next_rel, root_prefix, depth + 1u32, mut seen, mut out)
+                    }
+                } else if st.kind == std.sys.FileKind.File {
+                    if dev_is_safe_resource_path(next_rel, root_prefix) && !seen.contains(next_rel) {
+                        let _ins: bool = seen.insert(next_rel.clone())
+                        out.push(DevResourceEntry {
+                            rel: move next_rel,
+                            src_path: move full,
+                            len: st.len,
+                            mtime_ns: st.modified.ns.to_u64(),
+                        })
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn dev_scan_mod_root(
+    root_dir: str,
+    mut seen: Set<str>,
+    mut out: Vec<DevResourceEntry>,
+) needs { std.sys.Fs } {
+    let assets_dir: str = pjoin(root_dir, "assets")
+    if dev_lstat_kind(assets_dir) == 2u8 {
+        dev_scan_tree_rec(root_dir, "assets", "assets/", 0u32, mut seen, mut out)
+    }
+    let data_dir: str = pjoin(root_dir, "data")
+    if dev_lstat_kind(data_dir) == 2u8 {
+        dev_scan_tree_rec(root_dir, "data", "data/", 0u32, mut seen, mut out)
+    }
+}
+
+priv fn dev_cmp_str(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if ab[i] < bb[i] {
+            return .Less
+        }
+        if ab[i] > bb[i] {
+            return .Greater
+        }
+        i += 1u64
+    }
+    if ab.len() < bb.len() {
+        .Less
+    } else if ab.len() > bb.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn dev_scan_resources(mod_dir: str) -> Vec<DevResourceEntry> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<DevResourceEntry> = Vec.new<DevResourceEntry>()
+    dev_scan_mod_root(mod_dir, mut seen, mut out)
+    if dev_lstat_kind(pjoin(mod_dir, "marrow.blood")) != 3u8 {
+        let names: Vec<str> = fs_list_sorted_names(mod_dir)
+        let i: u64 = 0u64
+        while i < names.len() {
+            let nm: str = names[i].clone()
+            if !dev_is_ignored_entry_name(nm) && nm != "assets" && nm != "data" && nm != "build" && nm != "target" {
+                let child: str = pjoin(mod_dir, nm)
+                if dev_lstat_kind(child) == 2u8 && dev_lstat_kind(pjoin(child, "marrow.blood")) == 3u8 {
+                    dev_scan_mod_root(child, mut seen, mut out)
+                }
+            }
+            i += 1u64
+        }
+    }
+    out.sort_by { a, b => dev_cmp_str(a.rel, b.rel) }
+    out
+}
+
+priv fn dev_resource_diff_is_empty(diff: DevResourceDiff) -> bool {
+    diff.all_files.is_empty()
+}
+
+priv fn dev_diff_resources(prev: Vec<DevResourceEntry>, curr: Vec<DevResourceEntry>) -> DevResourceDiff {
+    let assets_updated: Vec<DevResourceEntry> = Vec.new<DevResourceEntry>()
+    let assets_deleted: Vec<str> = Vec.new<str>()
+    let data_changed: Vec<str> = Vec.new<str>()
+    let all_files: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < prev.len() || j < curr.len() {
+        let ord: Ordering = if i >= prev.len() {
+            .Greater
+        } else if j >= curr.len() {
+            .Less
+        } else {
+            dev_cmp_str(prev[i].rel, curr[j].rel)
+        }
+        match ord {
+            .Less => {
+                let rel: str = prev[i].rel.clone()
+                if rel.starts_with("assets/") {
+                    assets_deleted.push(rel.clone())
+                } else {
+                    data_changed.push(rel.clone())
+                }
+                all_files.push(move rel)
+                i += 1u64
+            },
+            .Greater => {
+                let rel: str = curr[j].rel.clone()
+                if rel.starts_with("assets/") {
+                    assets_updated.push(dev_clone_resource_entry(curr[j]))
+                } else {
+                    data_changed.push(rel.clone())
+                }
+                all_files.push(move rel)
+                j += 1u64
+            },
+            .Equal => {
+                if prev[i].len != curr[j].len
+                    || prev[i].mtime_ns != curr[j].mtime_ns
+                    || prev[i].src_path != curr[j].src_path
+                {
+                    let rel: str = curr[j].rel.clone()
+                    if rel.starts_with("assets/") {
+                        assets_updated.push(dev_clone_resource_entry(curr[j]))
+                    } else {
+                        data_changed.push(rel.clone())
+                    }
+                    all_files.push(move rel)
+                }
+                i += 1u64
+                j += 1u64
+            },
+        }
+    }
+    DevResourceDiff {
+        assets_updated: move assets_updated,
+        assets_deleted: move assets_deleted,
+        data_changed: move data_changed,
+        all_files: move all_files,
+    }
+}
+
+priv fn dev_settle_resources(
+    mod_dir: str,
+    move initial: Vec<DevResourceEntry>,
+    poll_ms: i64,
+) -> Vec<DevResourceEntry> needs { std.sys.Fs, std.sys.Clock } {
+    let settle_ms: i64 = if poll_ms < 80i64 { poll_ms } else { 80i64 }
+    let cur: Vec<DevResourceEntry> = move initial
+    let round: u32 = 0u32
+    while round < DEV_ASSET_DEBOUNCE_MAX_ROUNDS {
+        std.sys.Clock.sleep(std.time.millis(settle_ms))
+        let next: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let delta: DevResourceDiff = dev_diff_resources(cur, next)
+        if dev_resource_diff_is_empty(delta) {
+            return next
+        }
+        cur = move next
+        round += 1u32
+    }
+    cur
+}
+
+priv fn dev_encode_asset_reload_body(updated: Vec<str>, deleted: Vec<str>, reload: bool) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"updated\":")
+    dev_push_mod_ids_json(mut jb, updated)
+    jb.push_str(",\"deleted\":")
+    dev_push_mod_ids_json(mut jb, deleted)
+    jb.push_str(",\"reload\":")
+    jb.push_str(if reload { "true" } else { "false" })
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+priv fn dev_json_escaped_len(s: str) -> u64 {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    json_push_str(mut jb, s)
+    jb.len()
+}
+
+/// Splits validated `updated` and `deleted` `assets/<ns>/<rel>` lists into `POST /assets/reload`
+/// JSON request bodies bounded by `DEV_ASSET_MAX_ENTRIES_PER_REQ` and 48 KiB (well under the
+/// control server's 64 KiB request buffer). Only the final chunk sets `"reload":true`.
+pub fn build_dev_asset_reload_chunks(updated: Vec<str>, deleted: Vec<str>) -> Result<Vec<(str, bool)>, str> {
+    let ui: u64 = 0u64
+    while ui < updated.len() {
+        if !is_safe_dev_asset_path(updated[ui]) {
+            return .Err("unsafe dev asset path '${updated[ui]}'")
+        }
+        ui += 1u64
+    }
+    let di: u64 = 0u64
+    while di < deleted.len() {
+        if !is_safe_dev_asset_path(deleted[di]) {
+            return .Err("unsafe dev asset path '${deleted[di]}'")
+        }
+        di += 1u64
+    }
+    let raw_chunks: Vec<(Vec<str>, Vec<str>)> = Vec.new<(Vec<str>, Vec<str>)>()
+    let cur_u: Vec<str> = Vec.new<str>()
+    let cur_d: Vec<str> = Vec.new<str>()
+    let base_overhead: u64 = 48u64
+    let cur_bytes: u64 = base_overhead
+
+    let i: u64 = 0u64
+    while i < updated.len() {
+        let p: str = updated[i].clone()
+        let add_bytes: u64 = dev_json_escaped_len(p) + 1u64
+        let count: u64 = cur_u.len() + cur_d.len()
+        if count > 0u64 && (count >= DEV_ASSET_MAX_ENTRIES_PER_REQ || cur_bytes + add_bytes > DEV_ASSET_MAX_BODY_BYTES) {
+            raw_chunks.push((move cur_u, move cur_d))
+            cur_u = Vec.new<str>()
+            cur_d = Vec.new<str>()
+            cur_bytes = base_overhead
+        }
+        cur_u.push(move p)
+        cur_bytes += add_bytes
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < deleted.len() {
+        let p: str = deleted[j].clone()
+        let add_bytes: u64 = dev_json_escaped_len(p) + 1u64
+        let count: u64 = cur_u.len() + cur_d.len()
+        if count > 0u64 && (count >= DEV_ASSET_MAX_ENTRIES_PER_REQ || cur_bytes + add_bytes > DEV_ASSET_MAX_BODY_BYTES) {
+            raw_chunks.push((move cur_u, move cur_d))
+            cur_u = Vec.new<str>()
+            cur_d = Vec.new<str>()
+            cur_bytes = base_overhead
+        }
+        cur_d.push(move p)
+        cur_bytes += add_bytes
+        j += 1u64
+    }
+    if cur_u.len() + cur_d.len() > 0u64 {
+        raw_chunks.push((move cur_u, move cur_d))
+    }
+    let out: Vec<(str, bool)> = Vec.new<(str, bool)>()
+    let ci: u64 = 0u64
+    while ci < raw_chunks.len() {
+        let is_last: bool = ci + 1u64 == raw_chunks.len()
+        let body: str = dev_encode_asset_reload_body(raw_chunks[ci].0, raw_chunks[ci].1, is_last)
+        out.push((move body, is_last))
+        ci += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn dev_format_building_json(mod_dir: str, watched_mods: Vec<str>, initial: bool) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"event\":\"building\",\"dir\":")
+    json_push_str(mut jb, mod_dir)
+    jb.push_str(",\"initial\":")
+    jb.push_str(if initial { "true" } else { "false" })
+    if watched_mods.len() > 0u64 {
+        jb.push_str(",\"mods\":")
+        dev_push_mod_ids_json(mut jb, watched_mods)
+    }
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+priv fn dev_format_building_plain(mod_dir: str, watched_mods: Vec<str>) -> str {
+    if watched_mods.len() > 0u64 {
+        let label: str = std.text.join(watched_mods, " + ")
+        "dev: building ${label}..."
+    } else {
+        "dev: building ${mod_dir}..."
+    }
+}
+
+priv fn dev_format_file_summary(files: Vec<str>) -> str {
+    if files.is_empty() {
+        return ""
+    }
+    if files.len() == 1u64 {
+        return files[0u64].clone()
+    }
+    let more: u64 = files.len() - 1u64
+    "${files[0u64]} +${more} more"
+}
+
+priv fn dev_format_assets_ok_json(files: Vec<str>, dt_ms: f64) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"event\":\"assets\",\"reloaded\":true,\"ms\":")
+    json_push_f64(mut jb, dt_ms, 2u8)
+    jb.push_str(",\"files\":")
+    dev_push_mod_ids_json(mut jb, files)
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+priv fn dev_format_assets_partial_json(
+    files: Vec<str>,
+    needs_restart: Vec<str>,
+    dt_ms: f64,
+    reason: str,
+) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"event\":\"assets\",\"reloaded\":false,\"assets_reloaded\":true,\"ms\":")
+    json_push_f64(mut jb, dt_ms, 2u8)
+    jb.push_str(",\"files\":")
+    dev_push_mod_ids_json(mut jb, files)
+    jb.push_str(",\"reason\":")
+    json_push_str(mut jb, reason)
+    jb.push_str(",\"needs_restart\":")
+    dev_push_mod_ids_json(mut jb, needs_restart)
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+priv fn dev_format_assets_fail_json(files: Vec<str>, needs_restart: Vec<str>, reason: str) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"event\":\"assets\",\"reloaded\":false,\"files\":")
+    dev_push_mod_ids_json(mut jb, files)
+    jb.push_str(",\"reason\":")
+    json_push_str(mut jb, reason)
+    jb.push_str(",\"needs_restart\":")
+    dev_push_mod_ids_json(mut jb, needs_restart)
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+priv fn dev_format_assets_ok_plain(files: Vec<str>, dt_ms: f64) -> str {
+    let n: u64 = files.len()
+    let noun: str = if n == 1u64 { "file" } else { "files" }
+    let summary: str = dev_format_file_summary(files)
+    "dev: reloaded ${n} asset ${noun} in ${fmt_f64_2(dt_ms)} ms (${summary})"
+}
+
+priv fn dev_format_assets_partial_plain(asset_count: u64, data_files: Vec<str>, dt_ms: f64) -> str {
+    let anoun: str = if asset_count == 1u64 { "file" } else { "files" }
+    let dn: u64 = data_files.len()
+    let dnoun: str = if dn == 1u64 { "file" } else { "files" }
+    let summary: str = dev_format_file_summary(data_files)
+    let dverb: str = if dn == 1u64 { "needs" } else { "need" }
+    "dev: reloaded ${asset_count} asset ${anoun} in ${fmt_f64_2(dt_ms)} ms; ${dn} data ${dnoun} ${dverb} a restart (${summary})"
+}
+
+priv fn dev_format_assets_fail_plain(files: Vec<str>, reason: str) -> str {
+    let n: u64 = files.len()
+    let noun: str = if n == 1u64 { "file" } else { "files" }
+    let summary: str = dev_format_file_summary(files)
+    "dev: ${n} resource ${noun} not reloaded (${summary}): ${reason}"
+}
+
+priv fn dev_emit_assets_fail(files: Vec<str>, needs_restart: Vec<str>, reason: str, as_json: bool) needs { std.sys.Stdio } {
+    if as_json {
+        out_line(dev_format_assets_fail_json(files, needs_restart, reason))
+    } else {
+        out_line(dev_format_assets_fail_plain(files, reason))
+    }
+}
+
+priv fn dev_check_staging_no_symlink(game_dir: str, rel: str) -> bool needs { std.sys.Fs } {
+    if !is_safe_dev_asset_path(rel) {
+        return false
+    }
+    let cur: str = pjoin(game_dir, ".marrow")
+    let k0: u8 = dev_lstat_kind(cur)
+    if k0 == 1u8 { return true }
+    if k0 != 2u8 { return false }
+
+    cur = pjoin(cur, "dev")
+    let k1: u8 = dev_lstat_kind(cur)
+    if k1 == 1u8 { return true }
+    if k1 != 2u8 { return false }
+
+    let raw: [u8] = rel
+    let n: u64 = raw.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw[i] == '/' {
+            let seg: str = std.text.from_utf8_lossy(raw[seg_start..i])
+            cur = pjoin(cur, seg)
+            let is_last: bool = i == n
+            let k: u8 = dev_lstat_kind(cur)
+            if k == 1u8 {
+                return true
+            }
+            if is_last {
+                return k == 3u8
+            }
+            if k != 2u8 {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn dev_stage_asset_file(
+    game_dir: str,
+    entry: DevResourceEntry,
+    mut batch_bytes: u64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !is_safe_dev_asset_path(entry.rel) {
+        return .Err("unsafe dev asset path: ${entry.rel}")
+    }
+    let .Some(st) = dev_lstat_opt(entry.src_path) else {
+        return .Err("cannot read asset: ${entry.rel}")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .Err("refusing symlinked or non-regular asset: ${entry.rel}")
+    }
+    if st.len > DEV_ASSET_MAX_FILE_BYTES {
+        return .Err("asset exceeds 16 MiB limit: ${entry.rel}")
+    }
+    let next_total: u64 = std.u64.saturating_add(batch_bytes, st.len)
+    if next_total > DEV_ASSET_MAX_TOTAL_BYTES {
+        return .Err("asset batch exceeds 64 MiB limit")
+    }
+    if !dev_check_staging_no_symlink(game_dir, entry.rel) {
+        return .Err("refusing symlinked staging path under .marrow/dev: ${entry.rel}")
+    }
+    let data: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(entry.src_path, DEV_ASSET_MAX_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read asset (or exceeds 16 MiB limit): ${entry.rel}"),
+    }
+    let actual_total: u64 = std.u64.saturating_add(batch_bytes, data.len())
+    if actual_total > DEV_ASSET_MAX_TOTAL_BYTES {
+        return .Err("asset batch exceeds 64 MiB limit")
+    }
+    let dst: str = pjoin(pjoin(pjoin(game_dir, ".marrow"), "dev"), entry.rel)
+    let parent: str = pparent(dst)
+    if parent.len() > 0u64 && !fs_mkdir_all(parent) {
+        return .Err("failed to create staging directory for ${entry.rel}")
+    }
+    if !dev_check_staging_no_symlink(game_dir, entry.rel) {
+        return .Err("refusing symlinked staging path under .marrow/dev: ${entry.rel}")
+    }
+    if !fs_write_bytes(dst, data.view_of()) {
+        return .Err("failed to stage asset: ${entry.rel}")
+    }
+    batch_bytes = actual_total
+    .Ok(move dst)
+}
+
+priv fn dev_remove_staged_asset(game_dir: str, rel: str) needs { std.sys.Fs } {
+    if !dev_check_staging_no_symlink(game_dir, rel) {
+        return
+    }
+    let dst: str = pjoin(pjoin(pjoin(game_dir, ".marrow"), "dev"), rel)
+    if dev_lstat_kind(dst) == 3u8 {
+        fs_remove_quiet(dst)
+    }
+}
+
+priv fn dev_cleanup_staged_assets(game_dir: str, rels: Vec<str>) needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < rels.len() {
+        dev_remove_staged_asset(game_dir, rels[i])
+        i += 1u64
+    }
+}
+
+priv fn dev_extract_asset_reply_reason(status: u32, reply: str) -> str {
+    if eb_json_field_str(reply, "reason") is .Some(r) && r.len() > 0u64 {
+        return r
+    }
+    if eb_json_field_str(reply, "message") is .Some(m) && m.len() > 0u64 {
+        return m
+    }
+    if eb_json_field_str(reply, "error") is .Some(e) && e.len() > 0u64 {
+        return e
+    }
+    if reply.len() > 0u64 {
+        "HTTP ${status}: ${reply}"
+    } else {
+        "HTTP ${status}"
+    }
+}
+
+priv fn dev_handle_resource_diff(
+    diff: DevResourceDiff,
+    game_dir: str,
+    as_json: bool,
+) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sys.SysC } {
+    if dev_resource_diff_is_empty(diff) {
+        return true
+    }
+    let asset_count: u64 = diff.assets_updated.len() + diff.assets_deleted.len()
+    if asset_count == 0u64 {
+        dev_emit_assets_fail(
+            diff.all_files,
+            diff.data_changed,
+            "data/ files cannot reload live yet; restart the game to apply",
+            as_json,
+        )
+        return false
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let ci: ControlInfo = match load_control(game_dir) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            dev_emit_assets_fail(
+                diff.all_files,
+                diff.all_files,
+                "no running game to reload (${error})",
+                as_json,
+            )
+            return false
+        },
+    }
+
+    let staged_rels: Vec<str> = Vec.new<str>()
+    let updated_rels: Vec<str> = Vec.new<str>()
+    let batch_bytes: u64 = 0u64
+    let ui: u64 = 0u64
+    while ui < diff.assets_updated.len() {
+        let entry: DevResourceEntry = dev_clone_resource_entry(diff.assets_updated[ui])
+        let rel: str = entry.rel.clone()
+        match dev_stage_asset_file(game_dir, entry, mut batch_bytes) {
+            .Ok { .. } => {
+                staged_rels.push(rel.clone())
+                updated_rels.push(move rel)
+            },
+            .Err { error } => {
+                dev_cleanup_staged_assets(game_dir, staged_rels)
+                dev_emit_assets_fail(diff.all_files, diff.all_files, error, as_json)
+                return false
+            },
+        }
+        ui += 1u64
+    }
+    let di: u64 = 0u64
+    while di < diff.assets_deleted.len() {
+        dev_remove_staged_asset(game_dir, diff.assets_deleted[di])
+        di += 1u64
+    }
+
+    let chunks: Vec<(str, bool)> = match build_dev_asset_reload_chunks(updated_rels, diff.assets_deleted) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            dev_cleanup_staged_assets(game_dir, staged_rels)
+            dev_emit_assets_fail(diff.all_files, diff.all_files, error, as_json)
+            return false
+        },
+    }
+
+    let ci_idx: u64 = 0u64
+    while ci_idx < chunks.len() {
+        let body: str = chunks[ci_idx].0.clone()
+        let is_last: bool = chunks[ci_idx].1
+        let resp: HttpResp = match http_local_request(
+            ci.port,
+            ci.token,
+            "POST",
+            "/assets/reload",
+            body,
+            65536u64,
+            DEV_ASSET_HTTP_TIMEOUT_MS,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                if !error.contains("timed out") {
+                    dev_cleanup_staged_assets(game_dir, staged_rels)
+                }
+                dev_emit_assets_fail(diff.all_files, diff.all_files, error, as_json)
+                return false
+            },
+        }
+        let reply: str = slice_to_str_lossy(resp.body.view_of())
+        if !is_last {
+            let staged_ok: bool = resp.status == 200u32
+                && (eb_json_field_bool(reply, "staged") ?? false)
+            if !staged_ok {
+                dev_cleanup_staged_assets(game_dir, staged_rels)
+                let reason: str = dev_extract_asset_reply_reason(resp.status, reply)
+                dev_emit_assets_fail(diff.all_files, diff.all_files, reason, as_json)
+                return false
+            }
+        } else {
+            dev_cleanup_staged_assets(game_dir, staged_rels)
+            let reloaded_ok: bool = resp.status == 200u32
+                && (eb_json_field_bool(reply, "reloaded") ?? false)
+            if !reloaded_ok {
+                let reason: str = dev_extract_asset_reply_reason(resp.status, reply)
+                dev_emit_assets_fail(diff.all_files, diff.all_files, reason, as_json)
+                return false
+            }
+        }
+        ci_idx += 1u64
+    }
+
+    let dt_ms: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0f64
+    if diff.data_changed.is_empty() {
+        if as_json {
+            out_line(dev_format_assets_ok_json(diff.all_files, dt_ms))
+        } else {
+            out_line(dev_format_assets_ok_plain(diff.all_files, dt_ms))
+        }
+        true
+    } else {
+        let dn: u64 = diff.data_changed.len()
+        let anoun: str = if asset_count == 1u64 { "file" } else { "files" }
+        let dnoun: str = if dn == 1u64 { "file" } else { "files" }
+        let dverb: str = if dn == 1u64 { "needs" } else { "need" }
+        let reason: str = "reloaded ${asset_count} asset ${anoun}; ${dn} data/ ${dnoun} still ${dverb} a restart"
+        if as_json {
+            out_line(dev_format_assets_partial_json(diff.all_files, diff.data_changed, dt_ms, reason))
+        } else {
+            out_line(dev_format_assets_partial_plain(asset_count, diff.data_changed, dt_ms))
+        }
+        false
+    }
+}

@@ -62,6 +62,7 @@ public final class HostCoreRuntimeTest {
             testIssue153CmdNetSendRoutingAndRoundTrip(tmp);
             testIssues172And173RemoteClientAndInventoryMirror(tmp);
             testIssue163AgentBlockStateProbes(tmp);
+            testIssue294AgentAssetReload(tmp);
             testIssue193Mem1PlayerNameEncoding();
             testIssue199PlayerInvWritesAndForceRepublish(tmp);
             testIssue200Mem1PlayerVitalsAndEffectsEncoding();
@@ -343,6 +344,8 @@ public final class HostCoreRuntimeTest {
         volatile byte[] agentProbeBlocksResponse;
         volatile long agentProbeBlocksOverrideStatus = Long.MIN_VALUE;
         final AtomicInteger agentProbeBlocksQueries = new AtomicInteger();
+        volatile byte[] agentAssetReloadResponse;
+        final AtomicInteger agentAssetReloadQueries = new AtomicInteger();
         volatile byte[] shaderBlockEntityLutResponse;
         volatile long shaderBlockEntityLutOverrideProbe = Long.MIN_VALUE;
         final AtomicInteger shaderBlockEntityLutProbeQueries = new AtomicInteger();
@@ -461,6 +464,21 @@ public final class HostCoreRuntimeTest {
                 HeapRegion dst = regions.get(Long.valueOf(outAddr));
                 if (dst != null && outCap >= resp.length) {
                     dst.putBytes(0L, resp, 0, resp.length);
+                }
+                return resp.length;
+            }
+            if (kind == HostCoreRuntime.QUERY_AGENT_ASSET_RELOAD) {
+                agentAssetReloadQueries.incrementAndGet();
+                byte[] resp = agentAssetReloadResponse;
+                if (resp == null) {
+                    return 0L;
+                }
+                if (outAddr != 0L && outCap >= resp.length) {
+                    HeapRegion dst = regions.get(Long.valueOf(outAddr));
+                    if (dst != null) {
+                        dst.putBytes(0L, resp, 0, resp.length);
+                        agentAssetReloadResponse = null;
+                    }
                 }
                 return resp.length;
             }
@@ -4122,6 +4140,220 @@ public final class HostCoreRuntimeTest {
             check(!rt.hasModernComponentPatchBridge(), "comp-ser: bound false after clear");
         } finally {
             rt.shutdown();
+        }
+    }
+
+    private static byte[] encodeAssetReloadWire(long seq, int flags, List<String> updated, List<String> deleted) {
+        int size = 16;
+        List<byte[]> uBytes = new ArrayList<byte[]>(updated.size());
+        for (String s : updated) {
+            byte[] b = s.getBytes(StandardCharsets.UTF_8);
+            uBytes.add(b);
+            size += 4 + b.length;
+        }
+        List<byte[]> dBytes = new ArrayList<byte[]>(deleted.size());
+        for (String s : deleted) {
+            byte[] b = s.getBytes(StandardCharsets.UTF_8);
+            dBytes.add(b);
+            size += 4 + b.length;
+        }
+        ByteBuffer bb = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt((int) seq);
+        bb.putInt(flags);
+        bb.putInt(updated.size());
+        bb.putInt(deleted.size());
+        for (byte[] b : uBytes) {
+            bb.putInt(b.length);
+            bb.put(b);
+        }
+        for (byte[] b : dBytes) {
+            bb.putInt(b.length);
+            bb.put(b);
+        }
+        return bb.array();
+    }
+
+    private static void testIssue294AgentAssetReload(Path tmp) throws Exception {
+        // 1. Wire decoder validation.
+        check(HostCoreRuntime.decodeAgentAssetReload(null) == null, "i294 null wire rejected");
+        check(HostCoreRuntime.decodeAgentAssetReload(new byte[15]) == null, "i294 short wire rejected");
+        check(HostCoreRuntime.decodeAgentAssetReload(
+            encodeAssetReloadWire(0L, 1, List.of("assets/ember/a.png"), List.of())) == null, "i294 seq 0 rejected");
+        check(HostCoreRuntime.decodeAgentAssetReload(
+            encodeAssetReloadWire(1L, 2, List.of("assets/ember/a.png"), List.of())) == null, "i294 bad flag rejected");
+        check(HostCoreRuntime.decodeAgentAssetReload(
+            encodeAssetReloadWire(1L, 1, List.of(), List.of())) == null, "i294 empty request rejected");
+        byte[] validWire = encodeAssetReloadWire(
+            0xFFFF_FFF0L, 1, List.of("assets/ember/lang/en_us.json"), List.of("assets/ember/lang/old.json"));
+        HostCoreRuntime.AssetReloadRequest dec = HostCoreRuntime.decodeAgentAssetReload(validWire);
+        check(dec != null && dec.seq() == 0xFFFF_FFF0L && dec.reload(), "i294 unsigned seq and reload flag");
+        checkEq(1, dec.updated().size(), "i294 updated count");
+        checkEq(1, dec.deleted().size(), "i294 deleted count");
+        check(HostCoreRuntime.decodeAgentAssetReload(Arrays.copyOf(validWire, validWire.length + 1)) == null,
+            "i294 trailing byte rejected");
+        check(HostCoreRuntime.decodeAgentAssetReload(Arrays.copyOf(validWire, validWire.length - 1)) == null,
+            "i294 truncated string rejected");
+        byte[] badUtf8 = encodeAssetReloadWire(1L, 1, List.of("assets/ember/a.png"), List.of());
+        badUtf8[badUtf8.length - 1] = (byte) 0xFF;
+        check(HostCoreRuntime.decodeAgentAssetReload(badUtf8) == null, "i294 invalid UTF-8 rejected");
+
+        // 2. Agent-disabled runtime skips querying native backend.
+        MockBackend offB = new MockBackend();
+        HostCoreRuntime offRt = new HostCoreRuntime(offB, tmp.resolve("i294-off"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            check(offRt.init(0L), "i294 off init");
+            offRt.servicePendingAssetReloads();
+            checkEq(0, offB.agentAssetReloadQueries.get(), "i294 agent-off skips query");
+        } finally {
+            offRt.shutdown();
+        }
+
+        // 3. Dedicated server returns reloaded:false with clear reason and never modifies VirtualPackV2.
+        MockBackend srvB = new MockBackend();
+        Path srvDir = tmp.resolve("i294-srv");
+        HostCoreRuntime srvRt = new HostCoreRuntime(srvB, srvDir, HostAbi.MC_26_4_1, true, true, true);
+        try {
+            check(srvRt.init(0L), "i294 server init");
+            srvB.agentAssetReloadResponse = encodeAssetReloadWire(
+                7L, 1, List.of("assets/ember/lang/en_us.json"), List.of());
+            srvRt.onServerTick();
+            String reply = srvB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(reply != null && reply.contains("\"seq\":7") && reply.contains("\"status\":200")
+                && reply.contains("\"reloaded\":false") && reply.contains("dedicated server"),
+                "i294 dedicated server reports reloaded:false: " + reply);
+            checkEq(0, srvRt.getVirtualPack().devAssetOverrideCount(), "i294 dedicated server leaves vpack untouched");
+        } finally {
+            srvRt.shutdown();
+        }
+
+        // 4. Client runtime: stage-only, async reload, delete, not-ready, failure, timeout, traversal, missing, 413, retry.
+        MockBackend cliB = new MockBackend();
+        Path cliDir = tmp.resolve("i294-cli");
+        Path stagedLang = cliDir.resolve(".marrow/dev/assets/ember/lang/en_us.json");
+        Files.createDirectories(stagedLang.getParent());
+        Files.writeString(stagedLang, "{\"k\":\"v1\"}", StandardCharsets.UTF_8);
+
+        HostCoreRuntime cliRt = new HostCoreRuntime(cliB, cliDir, HostAbi.MC_26_4_1, true, true, false);
+        try {
+            check(cliRt.init(0L), "i294 client init");
+            AtomicInteger reloadCalls = new AtomicInteger();
+            final List<java.util.concurrent.CompletableFuture<Void>> futBox =
+                new ArrayList<java.util.concurrent.CompletableFuture<Void>>();
+            cliRt.setClientResourceReloader(() -> {
+                reloadCalls.incrementAndGet();
+                return futBox.get(futBox.size() - 1);
+            });
+
+            // 4a. reload:false stages override without calling reloader.
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                1L, 0, List.of("assets/ember/lang/en_us.json"), List.of());
+            cliRt.servicePendingAssetReloads(1_000_000_000L);
+            String r1 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r1 != null && r1.contains("\"seq\":1") && r1.contains("\"staged\":true")
+                && r1.contains("\"reloaded\":false"), "i294 stage-only reply: " + r1);
+            checkEq(0, reloadCalls.get(), "i294 stage-only skips reloader");
+            checkEq("{\"k\":\"v1\"}",
+                new String(cliRt.getVirtualPack().getResource("ember", "lang/en_us.json"), StandardCharsets.UTF_8),
+                "i294 staged override visible in vpack");
+
+            // 4b. reload:true with async future stays in-flight until completed.
+            Files.writeString(stagedLang, "{\"k\":\"v2\"}", StandardCharsets.UTF_8);
+            java.util.concurrent.CompletableFuture<Void> f2 = new java.util.concurrent.CompletableFuture<>();
+            futBox.add(f2);
+            cliB.configs.remove(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                2L, 1, List.of("assets/ember/lang/en_us.json"), List.of());
+            cliRt.servicePendingAssetReloads(2_000_000_000L);
+            checkEq(1, reloadCalls.get(), "i294 reloader invoked once");
+            check(cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT) == null, "i294 still in flight");
+            int qBefore = cliB.agentAssetReloadQueries.get();
+            cliRt.servicePendingAssetReloads(2_100_000_000L);
+            checkEq(qBefore, cliB.agentAssetReloadQueries.get(), "i294 does not poll while reload is in flight");
+            f2.complete(null);
+            cliRt.servicePendingAssetReloads(2_250_000_000L);
+            String r2 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r2 != null && r2.contains("\"seq\":2") && r2.contains("\"reloaded\":true")
+                && r2.contains("\"ms\":250"), "i294 async reload success: " + r2);
+            checkEq("{\"k\":\"v2\"}",
+                new String(cliRt.getVirtualPack().getResource("ember", "lang/en_us.json"), StandardCharsets.UTF_8),
+                "i294 updated override v2");
+
+            // 4c. Delete removes override and reloads.
+            futBox.add(java.util.concurrent.CompletableFuture.completedFuture(null));
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                3L, 1, List.of(), List.of("assets/ember/lang/en_us.json"));
+            cliRt.servicePendingAssetReloads(3_000_000_000L);
+            String r3 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r3 != null && r3.contains("\"seq\":3") && r3.contains("\"reloaded\":true")
+                && r3.contains("\"deleted\":1"), "i294 delete reload: " + r3);
+            check(cliRt.getVirtualPack().getResource("ember", "lang/en_us.json") == null, "i294 override deleted");
+
+            // 4d. Reloader failure -> reloaded:false with message.
+            futBox.add(java.util.concurrent.CompletableFuture.failedFuture(new IllegalStateException("atlas boom")));
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                4L, 1, List.of("assets/ember/lang/en_us.json"), List.of());
+            cliRt.servicePendingAssetReloads(4_000_000_000L);
+            String r4 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r4 != null && r4.contains("\"seq\":4") && r4.contains("\"reloaded\":false")
+                && r4.contains("atlas boom"), "i294 reload failure: " + r4);
+
+            // 4e. Reloader timeout -> reloaded:false with timed out reason.
+            futBox.add(new java.util.concurrent.CompletableFuture<>());
+            cliB.configs.remove(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                5L, 1, List.of("assets/ember/lang/en_us.json"), List.of());
+            long t5 = 5_000_000_000L;
+            cliRt.servicePendingAssetReloads(t5);
+            check(cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT) == null, "i294 pending before timeout");
+            cliRt.servicePendingAssetReloads(t5 + HostCoreRuntime.AGENT_ASSET_RELOAD_TIMEOUT_NANOS);
+            String r5 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r5 != null && r5.contains("\"seq\":5") && r5.contains("\"reloaded\":false")
+                && r5.contains("timed out"), "i294 timeout reply: " + r5);
+
+            // 4f. Traversal path -> 400, missing file -> 400, oversized file -> 413.
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                6L, 1, List.of("assets/ember/../evil.png"), List.of());
+            cliRt.servicePendingAssetReloads(40_000_000_000L);
+            String r6 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r6 != null && r6.contains("\"seq\":6") && r6.contains("\"status\":400")
+                && r6.contains("\"reloaded\":false"), "i294 traversal 400: " + r6);
+
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                7L, 1, List.of("assets/ember/lang/missing.json"), List.of());
+            cliRt.servicePendingAssetReloads(41_000_000_000L);
+            String r7 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r7 != null && r7.contains("\"seq\":7") && r7.contains("\"status\":400")
+                && r7.contains("not found"), "i294 missing 400: " + r7);
+
+            Path big = cliDir.resolve(".marrow/dev/assets/ember/sounds/big.ogg");
+            Files.createDirectories(big.getParent());
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(big.toFile(), "rw")) {
+                raf.setLength(VirtualPackV2.MAX_DEV_OVERRIDE_FILE_BYTES + 1L);
+            }
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                8L, 1, List.of("assets/ember/sounds/big.ogg"), List.of());
+            cliRt.servicePendingAssetReloads(42_000_000_000L);
+            String r8 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r8 != null && r8.contains("\"seq\":8") && r8.contains("\"status\":413")
+                && r8.contains("16 MiB"), "i294 oversized 413: " + r8);
+            Files.deleteIfExists(big);
+
+            // 4g. Reloader not installed -> reloaded:false, and transient setConfig rejection retries.
+            cliRt.setClientResourceReloader(null);
+            cliB.configs.remove(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            cliB.rejectConfigKey = HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT;
+            cliB.rejectConfigRc = -4;
+            cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                9L, 1, List.of("assets/ember/lang/en_us.json"), List.of());
+            cliRt.servicePendingAssetReloads(43_000_000_000L);
+            check(cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT) == null, "i294 queued on -4");
+            cliB.rejectConfigKey = null;
+            cliRt.servicePendingAssetReloads(44_000_000_000L);
+            String r9 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(r9 != null && r9.contains("\"seq\":9") && r9.contains("\"reloaded\":false")
+                && r9.contains("not ready"), "i294 retried not-ready reply: " + r9);
+        } finally {
+            cliRt.shutdown();
         }
     }
 

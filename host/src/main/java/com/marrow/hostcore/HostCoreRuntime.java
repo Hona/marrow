@@ -819,6 +819,84 @@ public final class HostCoreRuntime {
     public static final long QUERY_AGENT_PROBE_BLOCKS = 19L;
     /** Additive {@code marrow_query} opcode returning the frame's {@code Gpu.light_draw} lights ({@code runtime.QUERY_LIGHTS}). */
     public static final long QUERY_LIGHTS = 20L;
+    /** Additive {@code marrow_query} opcode claiming the next queued {@code POST /assets/reload} request. */
+    public static final long QUERY_AGENT_ASSET_RELOAD = 21L;
+    /** Config key used to report a completed {@code POST /assets/reload} outcome back to the agent. */
+    public static final String CFG_AGENT_ASSET_RELOAD_RESULT = "agent.asset_reload_result";
+    /** Maximum combined {@code updated} + {@code deleted} entries in one {@code POST /assets/reload} request. */
+    public static final int MAX_AGENT_ASSET_RELOAD_ENTRIES = 512;
+    /** Maximum byte length accepted for one {@link #QUERY_AGENT_ASSET_RELOAD} payload. */
+    public static final int MAX_AGENT_ASSET_RELOAD_QUERY_BYTES = 1024 * 1024;
+    /** Host-side timeout (25 s) before an unfinished client resource reload reports {@code reloaded: false}. */
+    public static final long AGENT_ASSET_RELOAD_TIMEOUT_NANOS = 25_000_000_000L;
+
+    /** Decoded {@code POST /assets/reload} request claimed from {@link #QUERY_AGENT_ASSET_RELOAD}. */
+    public record AssetReloadRequest(long seq, boolean reload, List<String> updated, List<String> deleted) {}
+
+    /** Outcome reported to the native agent via {@link #CFG_AGENT_ASSET_RELOAD_RESULT}. */
+    public record AssetReloadResult(
+        long seq,
+        int status,
+        boolean reloaded,
+        boolean staged,
+        long ms,
+        int applied,
+        int deleted,
+        String reason
+    ) {
+        /** Encodes this outcome as a compact JSON object matching {@code agent.resolve_asset_reload_result}. */
+        public String toJson() {
+            StringBuilder sb = new StringBuilder(128);
+            sb.append("{\"seq\":").append(seq)
+                .append(",\"status\":").append(status)
+                .append(",\"reloaded\":").append(reloaded)
+                .append(",\"staged\":").append(staged)
+                .append(",\"ms\":").append(ms)
+                .append(",\"applied\":").append(applied)
+                .append(",\"deleted\":").append(deleted)
+                .append(",\"reason\":");
+            appendJsonString(sb, reason != null ? reason : "");
+            sb.append('}');
+            return sb.toString();
+        }
+    }
+
+    private static final class InFlightAssetReload {
+        final long seq;
+        final long startedNanos;
+        final int applied;
+        final int deleted;
+        final java.util.concurrent.CompletableFuture<Void> future;
+
+        InFlightAssetReload(
+            long seq,
+            long startedNanos,
+            int applied,
+            int deleted,
+            java.util.concurrent.CompletableFuture<Void> future
+        ) {
+            this.seq = seq;
+            this.startedNanos = startedNanos;
+            this.applied = applied;
+            this.deleted = deleted;
+            this.future = future;
+        }
+    }
+
+    private static final class QueuedAssetReloadResult {
+        final String json;
+        int attempts;
+
+        QueuedAssetReloadResult(String json) {
+            this.json = json;
+        }
+    }
+
+    private final Object assetReloadLock = new Object();
+    private final ArrayDeque<QueuedAssetReloadResult> pendingAssetReloadResults =
+        new ArrayDeque<QueuedAssetReloadResult>();
+    private InFlightAssetReload inFlightAssetReload;
+    private volatile java.util.function.Supplier<java.util.concurrent.CompletableFuture<Void>> clientResourceReloader;
     /** Maximum unique block positions accepted by {@code POST /probe} and decoded by the host. */
     public static final int MAX_AGENT_PROBE_BLOCKS = 256;
     /** Byte size of one packed little-endian {@link ProbeBlockPos} ({@code dim, x, y, z} as {@code i32}). */
@@ -3610,6 +3688,9 @@ public final class HostCoreRuntime {
             }
             syncHooksMask();
         }
+        if (initialized && agentEnabled) {
+            servicePendingAssetReloads();
+        }
         if (pollPendingNetS2cNotify()) {
             dispatchClientHookWithDimension(HostAbi.HOOK_NET_S2C);
         }
@@ -3669,6 +3750,9 @@ public final class HostCoreRuntime {
         }
         drainPendingNetC2s();
         if (dedicatedServer) {
+            if (initialized && agentEnabled) {
+                servicePendingAssetReloads();
+            }
             drainNativeDiag();
             publishDiagnostics();
         }
@@ -4232,6 +4316,11 @@ public final class HostCoreRuntime {
 
     /** Shuts down the runtime cleanly (idempotent). */
     public synchronized void shutdown() {
+        synchronized (assetReloadLock) {
+            inFlightAssetReload = null;
+            pendingAssetReloadResults.clear();
+        }
+        clientResourceReloader = null;
         if (shutdownDone) {
             return;
         }
@@ -6046,6 +6135,477 @@ public final class HostCoreRuntime {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Installs the client-side callback that schedules {@code Minecraft.reloadResourcePacks()} on
+     * the render thread (never installed on a dedicated server).
+     */
+    public void setClientResourceReloader(
+        java.util.function.Supplier<java.util.concurrent.CompletableFuture<Void>> reloader
+    ) {
+        this.clientResourceReloader = reloader;
+    }
+
+    /**
+     * Decodes a packed little-endian {@link #QUERY_AGENT_ASSET_RELOAD} payload into a validated
+     * {@link AssetReloadRequest}, or returns {@code null} on malformed framing or invalid UTF-8.
+     */
+    public static AssetReloadRequest decodeAgentAssetReload(byte[] raw) {
+        if (raw == null || raw.length < 16 || raw.length > MAX_AGENT_ASSET_RELOAD_QUERY_BYTES) {
+            return null;
+        }
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        long seq = Integer.toUnsignedLong(bb.getInt());
+        int flags = bb.getInt();
+        long updatedCount = Integer.toUnsignedLong(bb.getInt());
+        long deletedCount = Integer.toUnsignedLong(bb.getInt());
+        if (seq == 0L || (flags & ~1) != 0) {
+            return null;
+        }
+        long totalCount = updatedCount + deletedCount;
+        if (totalCount == 0L || totalCount > MAX_AGENT_ASSET_RELOAD_ENTRIES) {
+            return null;
+        }
+        java.nio.charset.CharsetDecoder dec = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
+        List<String> updated = new ArrayList<String>((int) updatedCount);
+        for (int i = 0; i < (int) updatedCount; i++) {
+            String p = readAssetReloadString(bb, raw, dec);
+            if (p == null) {
+                return null;
+            }
+            updated.add(p);
+        }
+        List<String> deleted = new ArrayList<String>((int) deletedCount);
+        for (int i = 0; i < (int) deletedCount; i++) {
+            String p = readAssetReloadString(bb, raw, dec);
+            if (p == null) {
+                return null;
+            }
+            deleted.add(p);
+        }
+        if (bb.hasRemaining()) {
+            return null;
+        }
+        return new AssetReloadRequest(
+            seq,
+            (flags & 1) != 0,
+            Collections.unmodifiableList(updated),
+            Collections.unmodifiableList(deleted)
+        );
+    }
+
+    private static String readAssetReloadString(
+        ByteBuffer bb,
+        byte[] raw,
+        java.nio.charset.CharsetDecoder dec
+    ) {
+        if (bb.remaining() < 4) {
+            return null;
+        }
+        long len = Integer.toUnsignedLong(bb.getInt());
+        if (len == 0L || len > VirtualPackV2.MAX_PATH_BYTES || len > bb.remaining()) {
+            return null;
+        }
+        int pos = bb.position();
+        int n = (int) len;
+        bb.position(pos + n);
+        dec.reset();
+        try {
+            return dec.decode(ByteBuffer.wrap(raw, pos, n)).toString();
+        } catch (java.nio.charset.CharacterCodingException ex) {
+            return null;
+        }
+    }
+
+    /**
+     * Polls and claims the next queued {@code POST /assets/reload} request from the native agent,
+     * or returns {@code null} when none is queued or the agent is unavailable.
+     */
+    public AssetReloadRequest pollAgentAssetReload() {
+        if (!agentEnabled || !initialized || !backend.isBound()) {
+            return null;
+        }
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            ensureOffHeapAddressesBound();
+        }
+        byte[] raw;
+        synchronized (queryLock) {
+            long need = backend.query(QUERY_AGENT_ASSET_RELOAD, 0L, 0L, 0L);
+            if (need <= 0L || need > MAX_AGENT_ASSET_RELOAD_QUERY_BYTES) {
+                return null;
+            }
+            if (queryBuf.byteSize() < need) {
+                long cap = queryBuf.byteSize();
+                while (cap < need && cap < MAX_QUERY_BYTES) {
+                    cap = Math.min(MAX_QUERY_BYTES, cap * 2L);
+                }
+                if (cap < need) {
+                    cap = need;
+                }
+                queryBuf = backend.allocAligned(cap, HostAbi.ALIGNMENT);
+            }
+            if (queryBuf.address() == 0L) {
+                return null;
+            }
+            long got = backend.query(QUERY_AGENT_ASSET_RELOAD, 0L, queryBuf.address(), need);
+            if (got != need) {
+                return null;
+            }
+            raw = new byte[(int) need];
+            queryBuf.getBytes(0L, raw, 0, raw.length);
+        }
+        return decodeAgentAssetReload(raw);
+    }
+
+    /**
+     * Advances any in-flight {@code POST /assets/reload} request, flushes completed replies back to
+     * the native agent, and starts the next queued request if idle.
+     */
+    public void servicePendingAssetReloads() {
+        servicePendingAssetReloads(System.nanoTime());
+    }
+
+    void servicePendingAssetReloads(long nowNanos) {
+        if (!agentEnabled || !initialized || !backend.isBound() || shutdownDone) {
+            return;
+        }
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            ensureOffHeapAddressesBound();
+        }
+        synchronized (assetReloadLock) {
+            flushPendingAssetReloadResultsLocked();
+            InFlightAssetReload active = this.inFlightAssetReload;
+            if (active != null) {
+                if (active.future.isDone()) {
+                    this.inFlightAssetReload = null;
+                    enqueueAssetReloadResultLocked(finishInFlightAssetReload(active, nowNanos));
+                    flushPendingAssetReloadResultsLocked();
+                } else if (nowNanos - active.startedNanos >= AGENT_ASSET_RELOAD_TIMEOUT_NANOS) {
+                    this.inFlightAssetReload = null;
+                    long ms = Math.max(0L, (nowNanos - active.startedNanos) / 1_000_000L);
+                    enqueueAssetReloadResultLocked(new AssetReloadResult(
+                        active.seq,
+                        200,
+                        false,
+                        false,
+                        ms,
+                        active.applied,
+                        active.deleted,
+                        "resource reload timed out (or failed and rolled back in Minecraft; check game logs)"
+                    ));
+                    flushPendingAssetReloadResultsLocked();
+                } else {
+                    return;
+                }
+            }
+            AssetReloadRequest req = pollAgentAssetReload();
+            if (req == null) {
+                return;
+            }
+            startAssetReloadLocked(req, nowNanos);
+            flushPendingAssetReloadResultsLocked();
+        }
+    }
+
+    private void enqueueAssetReloadResultLocked(AssetReloadResult result) {
+        pendingAssetReloadResults.addLast(new QueuedAssetReloadResult(result.toJson()));
+    }
+
+    private void flushPendingAssetReloadResultsLocked() {
+        while (!pendingAssetReloadResults.isEmpty() && backend.isBound() && !shutdownDone) {
+            QueuedAssetReloadResult head = pendingAssetReloadResults.peekFirst();
+            int rc = setConfig(CFG_AGENT_ASSET_RELOAD_RESULT, head.json);
+            if (rc == 0) {
+                pendingAssetReloadResults.removeFirst();
+            } else if (++head.attempts >= 20) {
+                pendingAssetReloadResults.removeFirst();
+                diagRing.warn("ASSET_RELOAD_REPLY_DROP", "Dropped asset reload reply after rc=" + rc);
+            } else {
+                break;
+            }
+        }
+    }
+
+    private static AssetReloadResult finishInFlightAssetReload(InFlightAssetReload active, long nowNanos) {
+        long ms = Math.max(0L, (nowNanos - active.startedNanos) / 1_000_000L);
+        try {
+            active.future.getNow(null);
+            return new AssetReloadResult(active.seq, 200, true, false, ms, active.applied, active.deleted, "");
+        } catch (Throwable t) {
+            Throwable cause = t;
+            while ((cause instanceof java.util.concurrent.CompletionException
+                || cause instanceof java.util.concurrent.ExecutionException)
+                && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            String msg = cause.getMessage();
+            String reason = (msg != null && !msg.isBlank())
+                ? msg
+                : ("resource reload failed: " + cause.getClass().getSimpleName());
+            return new AssetReloadResult(active.seq, 200, false, false, ms, active.applied, active.deleted, reason);
+        }
+    }
+
+    private void startAssetReloadLocked(AssetReloadRequest req, long nowNanos) {
+        if (dedicatedServer) {
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 200, false, false, 0L, 0, 0, "dedicated server does not load client assets"
+            ));
+            return;
+        }
+        Set<String> updatedSet = new HashSet<String>(req.updated().size() * 2 + 1);
+        for (String p : req.updated()) {
+            if (!VirtualPackV2.isSafeDevAssetPath(p)) {
+                enqueueAssetReloadResultLocked(new AssetReloadResult(
+                    req.seq(), 400, false, false, 0L, 0, 0, "invalid dev asset path: " + p
+                ));
+                return;
+            }
+            updatedSet.add(p);
+        }
+        for (String p : req.deleted()) {
+            if (!VirtualPackV2.isSafeDevAssetPath(p)) {
+                enqueueAssetReloadResultLocked(new AssetReloadResult(
+                    req.seq(), 400, false, false, 0L, 0, 0, "invalid dev asset path: " + p
+                ));
+                return;
+            }
+            if (updatedSet.contains(p)) {
+                enqueueAssetReloadResultLocked(new AssetReloadResult(
+                    req.seq(), 400, false, false, 0L, 0, 0, "path listed in both updated and deleted: " + p
+                ));
+                return;
+            }
+        }
+        Path base = this.gameDir;
+        if (base == null && !req.updated().isEmpty()) {
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 400, false, false, 0L, 0, 0, "game directory is not configured"
+            ));
+            return;
+        }
+        if (base != null) {
+            for (String p : req.deleted()) {
+                if (!isConfinedDevAssetNoSymlink(base, p, false)) {
+                    enqueueAssetReloadResultLocked(new AssetReloadResult(
+                        req.seq(), 403, false, false, 0L, 0, 0, "refusing symlinked dev asset path: " + p
+                    ));
+                    return;
+                }
+            }
+        }
+        Map<String, byte[]> loaded = new LinkedHashMap<String, byte[]>();
+        long batchBytes = 0L;
+        for (String p : req.updated()) {
+            if (loaded.containsKey(p)) {
+                continue;
+            }
+            if (!isConfinedDevAssetNoSymlink(base, p, true)) {
+                Path probe = base.resolve(".marrow").resolve("dev").resolve(p);
+                boolean missing = !Files.exists(probe, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    && isConfinedDevAssetNoSymlink(base, p, false);
+                enqueueAssetReloadResultLocked(new AssetReloadResult(
+                    req.seq(),
+                    missing ? 400 : 403,
+                    false,
+                    false,
+                    0L,
+                    0,
+                    0,
+                    missing ? ("staged asset not found: " + p) : ("refusing symlinked or non-regular dev asset: " + p)
+                ));
+                return;
+            }
+            Path file = base.resolve(".marrow").resolve("dev").resolve(p).normalize();
+            Path devRoot = base.resolve(".marrow").resolve("dev").normalize();
+            if (!file.startsWith(devRoot)) {
+                enqueueAssetReloadResultLocked(new AssetReloadResult(
+                    req.seq(), 400, false, false, 0L, 0, 0, "dev asset path escapes staging root: " + p
+                ));
+                return;
+            }
+            byte[] bytes;
+            try {
+                java.nio.file.attribute.BasicFileAttributes attrs = Files.readAttributes(
+                    file,
+                    java.nio.file.attribute.BasicFileAttributes.class,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS
+                );
+                if (!attrs.isRegularFile() || attrs.isSymbolicLink()) {
+                    enqueueAssetReloadResultLocked(new AssetReloadResult(
+                        req.seq(), 403, false, false, 0L, 0, 0, "refusing non-regular dev asset: " + p
+                    ));
+                    return;
+                }
+                if (attrs.size() > VirtualPackV2.MAX_DEV_OVERRIDE_FILE_BYTES) {
+                    enqueueAssetReloadResultLocked(new AssetReloadResult(
+                        req.seq(), 413, false, false, 0L, 0, 0, "asset exceeds 16 MiB limit: " + p
+                    ));
+                    return;
+                }
+                if (batchBytes + attrs.size() > VirtualPackV2.MAX_DEV_OVERRIDE_TOTAL_BYTES) {
+                    enqueueAssetReloadResultLocked(new AssetReloadResult(
+                        req.seq(), 413, false, false, 0L, 0, 0, "asset batch exceeds 64 MiB limit"
+                    ));
+                    return;
+                }
+                bytes = readBoundedFile(file, VirtualPackV2.MAX_DEV_OVERRIDE_FILE_BYTES);
+            } catch (VirtualPackV2.DevAssetLimitException ex) {
+                enqueueAssetReloadResultLocked(new AssetReloadResult(
+                    req.seq(), 413, false, false, 0L, 0, 0, "asset exceeds 16 MiB limit: " + p
+                ));
+                return;
+            } catch (IOException ex) {
+                enqueueAssetReloadResultLocked(new AssetReloadResult(
+                    req.seq(), 400, false, false, 0L, 0, 0, "failed to read staged asset " + p + ": " + ex.getMessage()
+                ));
+                return;
+            }
+            batchBytes += bytes.length;
+            if (batchBytes > VirtualPackV2.MAX_DEV_OVERRIDE_TOTAL_BYTES) {
+                enqueueAssetReloadResultLocked(new AssetReloadResult(
+                    req.seq(), 413, false, false, 0L, 0, 0, "asset batch exceeds 64 MiB limit"
+                ));
+                return;
+            }
+            loaded.put(p, bytes);
+        }
+        try {
+            virtualPack.applyDevAssetOverrides(loaded, req.deleted());
+        } catch (VirtualPackV2.DevAssetLimitException ex) {
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 413, false, false, 0L, 0, 0, ex.getMessage()
+            ));
+            return;
+        } catch (IllegalArgumentException ex) {
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 400, false, false, 0L, 0, 0, ex.getMessage()
+            ));
+            return;
+        }
+        int appliedCount = loaded.size();
+        int deletedCount = req.deleted().size();
+        if (!req.reload()) {
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 200, false, true, 0L, appliedCount, deletedCount, "staged"
+            ));
+            return;
+        }
+        java.util.function.Supplier<java.util.concurrent.CompletableFuture<Void>> reloader =
+            this.clientResourceReloader;
+        if (reloader == null) {
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 200, false, false, 0L, appliedCount, deletedCount,
+                "client resource reloader is not ready"
+            ));
+            return;
+        }
+        java.util.concurrent.CompletableFuture<Void> fut;
+        try {
+            fut = reloader.get();
+        } catch (Throwable t) {
+            String msg = t.getMessage();
+            String reason = (msg != null && !msg.isBlank())
+                ? msg
+                : ("resource reload failed: " + t.getClass().getSimpleName());
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 200, false, false, 0L, appliedCount, deletedCount, reason
+            ));
+            return;
+        }
+        if (fut == null) {
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 200, false, false, 0L, appliedCount, deletedCount,
+                "client resource reloader returned no future"
+            ));
+            return;
+        }
+        InFlightAssetReload active = new InFlightAssetReload(
+            req.seq(), nowNanos, appliedCount, deletedCount, fut
+        );
+        if (fut.isDone()) {
+            enqueueAssetReloadResultLocked(finishInFlightAssetReload(active, nowNanos));
+        } else {
+            this.inFlightAssetReload = active;
+        }
+    }
+
+    private static boolean isConfinedDevAssetNoSymlink(Path gameDir, String rel, boolean requireExistingFile) {
+        if (gameDir == null || !VirtualPackV2.isSafeDevAssetPath(rel)) {
+            return false;
+        }
+        Path cur = gameDir.resolve(".marrow");
+        int k0 = lstatKind(cur);
+        if (k0 == 1) return !requireExistingFile;
+        if (k0 != 2) return false;
+        cur = cur.resolve("dev");
+        int k1 = lstatKind(cur);
+        if (k1 == 1) return !requireExistingFile;
+        if (k1 != 2) return false;
+        int start = 0;
+        int len = rel.length();
+        while (start <= len) {
+            int slash = rel.indexOf('/', start);
+            boolean last = slash < 0;
+            String seg = last ? rel.substring(start) : rel.substring(start, slash);
+            cur = cur.resolve(seg);
+            int k = lstatKind(cur);
+            if (k == 1) {
+                return !requireExistingFile;
+            }
+            if (last) {
+                return k == 3;
+            }
+            if (k != 2) {
+                return false;
+            }
+            start = slash + 1;
+        }
+        return !requireExistingFile;
+    }
+
+    private static int lstatKind(Path p) {
+        try {
+            java.nio.file.attribute.BasicFileAttributes a = Files.readAttributes(
+                p,
+                java.nio.file.attribute.BasicFileAttributes.class,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS
+            );
+            if (a.isSymbolicLink() || a.isOther()) {
+                return 4;
+            }
+            if (a.isDirectory()) {
+                return 2;
+            }
+            if (a.isRegularFile()) {
+                return 3;
+            }
+            return 4;
+        } catch (java.nio.file.NoSuchFileException ex) {
+            return 1;
+        } catch (IOException ex) {
+            return 0;
+        }
+    }
+
+    private static byte[] readBoundedFile(Path file, int maxBytes) throws IOException {
+        try (InputStream in = Files.newInputStream(file)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[16 * 1024];
+            int total = 0;
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > maxBytes - total) {
+                    throw new VirtualPackV2.DevAssetLimitException("asset exceeds limit");
+                }
+                out.write(buf, 0, n);
+                total += n;
+            }
+            return out.toByteArray();
+        }
     }
 
     /** Appends {@code value} as a properly escaped JSON string literal (including quotes). */

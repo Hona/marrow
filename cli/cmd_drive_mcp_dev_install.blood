@@ -1087,9 +1087,15 @@ priv fn dev_rebuild_once(
     slot_arg: Option<u32>,
     lib_name: str,
     as_json: bool,
+    initial: bool,
     mut watched_mods: Vec<str>,
     mut log_seq: u64,
 ) -> DevRebuildOutcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    if as_json {
+        out_line(dev_format_building_json(mod_dir, watched_mods, initial))
+    } else {
+        out_line(dev_format_building_plain(mod_dir, watched_mods))
+    }
     let t0: u64 = std.sys.Clock.now()
     let lib_path: str = pjoin(pjoin(pjoin(game_dir, ".marrow"), "dev"), lib_name)
     let mod_ids: Vec<str> = match build_mod_library_with_db(mod_dir, sdk_dir, false, lib_path, db_dir) {
@@ -1263,6 +1269,7 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     let watched_mods: Vec<str> = Vec.new<str>()
     let log_seq: u64 = 0u64
     let last_fp: u64 = fingerprint_blood_sources(mod_dir, "", 0u64)
+    let last_res: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
     let outcome: DevRebuildOutcome = dev_rebuild_once(
         mod_dir,
         sdk_dir,
@@ -1271,6 +1278,7 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
         slot,
         lib_name,
         as_json,
+        true,
         mut watched_mods,
         mut log_seq,
     )
@@ -1293,14 +1301,16 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
         jb.push_byte('}')
         out_line(bytes_to_str_lossy(jb))
     } else {
-        out_line("dev: watching ${mod_dir}/**/*.blood every ${poll_ms} ms (Ctrl+C to stop)")
+        out_line("dev: watching ${mod_dir} (.blood, assets/, data/) every ${poll_ms} ms (Ctrl+C to stop)")
     }
     let watching: bool = true
     while watching {
         std.sys.Clock.sleep(std.time.millis(poll_ms))
+        let did_work: bool = false
         let fp: u64 = fingerprint_blood_sources(mod_dir, "", 0u64)
         if fp != last_fp {
             last_fp = fp
+            did_work = true
             let _ = dev_rebuild_once(
                 mod_dir,
                 sdk_dir,
@@ -1309,10 +1319,23 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
                 slot,
                 lib_name,
                 as_json,
+                false,
                 mut watched_mods,
                 mut log_seq,
             )
-        } else if watched_mods.len() > 0u64 {
+        }
+        let cur_res: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let res_diff: DevResourceDiff = dev_diff_resources(last_res, cur_res)
+        if !dev_resource_diff_is_empty(res_diff) {
+            let settled: Vec<DevResourceEntry> = dev_settle_resources(mod_dir, move cur_res, poll_ms)
+            let final_diff: DevResourceDiff = dev_diff_resources(last_res, settled)
+            last_res = move settled
+            if !dev_resource_diff_is_empty(final_diff) {
+                did_work = true
+                let _ = dev_handle_resource_diff(final_diff, game_dir, as_json)
+            }
+        }
+        if !did_work && watched_mods.len() > 0u64 {
             if load_control(game_dir) is .Ok { value: ci } {
                 dev_poll_traps(ci, mut log_seq, watched_mods, as_json)
             }

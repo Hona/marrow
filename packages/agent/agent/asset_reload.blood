@@ -1,0 +1,566 @@
+namespace agent
+
+// Authenticated `POST /assets/reload` endpoint for live `marrow dev` client asset overrides.
+//
+// Follows the same confined `<game_dir>/.marrow/dev/` staging convention as `mod_reload`
+// so binary textures and sounds up to 16 MiB (64 MiB per batch/total) stay within the
+// 64 KiB `MSYS_IPC_BUF_CAP` loopback HTTP/1.1 framing limit.
+
+/// Maximum byte length allowed for one staged dev asset file (16 MiB).
+pub const MAX_DEV_ASSET_FILE_BYTES: u64 = 16_777_216u64
+
+/// Maximum combined byte length allowed for one staged dev asset batch (64 MiB).
+pub const MAX_DEV_ASSET_TOTAL_BYTES: u64 = 67_108_864u64
+
+/// Maximum combined `updated` and `deleted` asset paths accepted by one `POST /assets/reload`.
+pub const MAX_DEV_ASSET_ENTRIES: u64 = 512u64
+
+/// Maximum concurrent parked `POST /assets/reload` requests.
+pub const MAX_PENDING_ASSET_RELOADS: u64 = 4u64
+
+/// Timeout in nanoseconds (30 s) before a parked `POST /assets/reload` replies `reloaded: false`.
+pub const ASSET_RELOAD_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+/// Host mode indicating a client host services `POST /assets/reload` via `QUERY_AGENT_ASSET_RELOAD`.
+pub const ASSET_RELOAD_MODE_CLIENT: u8 = 0u8
+
+/// Host mode indicating a dedicated server (no client resource pack to reload).
+pub const ASSET_RELOAD_MODE_SERVER: u8 = 1u8
+
+/// Host mode indicating a host version without live client asset reload support.
+pub const ASSET_RELOAD_MODE_UNSUPPORTED: u8 = 2u8
+
+/// Asynchronous `POST /assets/reload` request parked for host-side `VirtualPackV2` override and reload.
+pub struct PendingAssetReload {
+    /// Native IPC client slot ID awaiting the JSON response.
+    pub client_id: i32
+    /// Monotonic non-zero sequence number correlating the host's `agent.asset_reload_result`.
+    pub seq: u32
+    /// `true` to trigger `Minecraft.reloadResourcePacks()` after applying overrides; `false` to only stage.
+    pub reload: bool
+    /// `true` once claimed by the host via `take_next_asset_reload_bytes`.
+    pub dispatched: bool
+    /// Monotonic deadline in nanoseconds (`std.sys.Clock.now()`).
+    pub deadline_ns: u64
+    /// Validated, deduplicated `assets/<ns>/<rel>` paths staged under `.marrow/dev/`.
+    pub updated: Vec<str>
+    /// Validated, deduplicated `assets/<ns>/<rel>` paths whose dev overrides should be removed.
+    pub deleted: Vec<str>
+}
+
+priv struct ParsedAssetReload {
+    priv reload: bool
+    priv updated: Vec<str>
+    priv deleted: Vec<str>
+}
+
+priv fn is_safe_asset_ns_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '.'
+        || b == '-'
+}
+
+/// Returns `true` when `path` is a strictly safe, forward-slash-only `assets/<ns>/<rel>`
+/// path with a lowercase `[a-z0-9_.-]` namespace, no dot-prefixed segments, no `..`,
+/// no backslashes, no colons/drive letters, no control bytes, and no Windows device names.
+pub fn is_safe_dev_asset_path(path: str) -> bool {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    if n <= 7u64 || n > MAX_PATH_STR_BYTES {
+        return false
+    }
+    if !path.starts_with("assets/") {
+        return false
+    }
+    let bi: u64 = 0u64
+    while bi < n {
+        if raw[bi] == '\\' {
+            return false
+        }
+        bi += 1u64
+    }
+    if validate_confined_rel_path(path) is .None {
+        return false
+    }
+    let ns_start: u64 = 7u64
+    let ns_end: u64 = ns_start
+    while ns_end < n && raw[ns_end] != '/' {
+        if !is_safe_asset_ns_byte(raw[ns_end]) {
+            return false
+        }
+        ns_end += 1u64
+    }
+    if ns_end == ns_start || ns_end + 1u64 >= n {
+        return false
+    }
+    if raw[ns_start] == '.' || raw[ns_end - 1u64] == '.' {
+        return false
+    }
+    let seg_start: u64 = ns_end + 1u64
+    let i: u64 = seg_start
+    while i <= n {
+        if i == n || raw[i] == '/' {
+            if i == seg_start || raw[seg_start] == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn asset_vec_contains(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn asset_err_resp(code: u16, err_code: str, msg: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":false,\"reloaded\":false,\"error\":")
+    push_json_str(mut out, err_code, 64u64)
+    out.push_str(",\"reason\":")
+    push_json_str(mut out, msg, MAX_LOG_STR_BYTES)
+    out.push_byte('}')
+    build_json_response(code, finish_utf8(out))
+}
+
+priv fn parse_asset_path_array(
+    c: std.json.Cursor,
+    field_name: str,
+    mut raw_total: u64,
+    mut out: Vec<str>,
+) -> Option<std.bytes.Bytes> {
+    let arr_opt: Option<std.json.Cursor> = try {
+        c.opt_field(field_name)?
+    } catch {
+        std.json.Bad { .. } => return .Some(asset_err_resp(400u16, "bad_asset_reload", "malformed JSON body")),
+    }
+    let .Some(arr_cur) = arr_opt else {
+        return .None
+    }
+    let k: std.json.Kind = try {
+        arr_cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Some(asset_err_resp(400u16, "bad_asset_reload", "malformed JSON body")),
+    }
+    if k != .Array {
+        return .Some(asset_err_resp(400u16, "bad_asset_reload", "${field_name} must be an array of asset paths"))
+    }
+    let it: std.json.Cursor = arr_cur
+    while true {
+        let eo: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Some(asset_err_resp(400u16, "bad_asset_reload", "malformed JSON array")),
+        }
+        let .Some(el) = eo else { break }
+        raw_total += 1u64
+        if raw_total > MAX_DEV_ASSET_ENTRIES {
+            return .Some(asset_err_resp(413u16, "payload_too_large", "too many asset entries (max 512)"))
+        }
+        let p: str = try {
+            el.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .Some(asset_err_resp(400u16, "bad_asset_reload", "${field_name} entries must be strings")),
+        }
+        if !is_safe_dev_asset_path(p) {
+            return .Some(asset_err_resp(400u16, "invalid_asset_path", "invalid dev asset path: ${p}"))
+        }
+        if !asset_vec_contains(out.view_of(), p) {
+            out.push(move p)
+        }
+    }
+    .None
+}
+
+priv fn parse_asset_reload_body(body: [u8]) -> Result<ParsedAssetReload, std.bytes.Bytes> {
+    if !json_object_is_complete(body) {
+        return .Err(asset_err_resp(400u16, "bad_asset_reload", "expected a JSON object"))
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let reload: bool = try {
+        match c.opt_field("reload")? {
+            .None => true,
+            .Some(rc) => rc.as_bool()?,
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err(asset_err_resp(400u16, "bad_asset_reload", "reload must be a boolean")),
+    }
+    let raw_total: u64 = 0u64
+    let updated: Vec<str> = Vec.new<str>()
+    if parse_asset_path_array(c, "updated", mut raw_total, mut updated) is .Some(err) {
+        return .Err(move err)
+    }
+    let deleted: Vec<str> = Vec.new<str>()
+    if parse_asset_path_array(c, "deleted", mut raw_total, mut deleted) is .Some(err) {
+        return .Err(move err)
+    }
+    if updated.is_empty() && deleted.is_empty() {
+        return .Err(asset_err_resp(400u16, "bad_asset_reload", "expected at least one updated or deleted asset path"))
+    }
+    let di: u64 = 0u64
+    while di < deleted.len() {
+        if asset_vec_contains(updated.view_of(), deleted[di]) {
+            return .Err(asset_err_resp(400u16, "bad_asset_reload", "path listed in both updated and deleted: ${deleted[di]}"))
+        }
+        di += 1u64
+    }
+    .Ok(ParsedAssetReload {
+        reload: reload,
+        updated: move updated,
+        deleted: move deleted,
+    })
+}
+
+priv fn park_asset_reload(
+    mut srv: AgentServer,
+    client_id: i32,
+    now_ns: u64,
+    move parsed: ParsedAssetReload,
+) -> Option<std.bytes.Bytes> {
+    if srv.host_asset_reload_mode == ASSET_RELOAD_MODE_SERVER {
+        return .Some(build_json_response(
+            200u16,
+            "{\"ok\":false,\"reloaded\":false,\"reason\":\"dedicated server does not load client assets\"}",
+        ))
+    }
+    if srv.host_asset_reload_mode == ASSET_RELOAD_MODE_UNSUPPORTED {
+        return .Some(build_json_response(
+            200u16,
+            "{\"ok\":false,\"reloaded\":false,\"reason\":\"host does not support live asset reload\"}",
+        ))
+    }
+    if srv.pending_asset_reloads.len() >= MAX_PENDING_ASSET_RELOADS {
+        return .Some(asset_err_resp(503u16, "asset_reload_busy", "too many pending asset reloads"))
+    }
+    let seq: u32 = if srv.next_asset_reload_seq == 0u32 { 1u32 } else { srv.next_asset_reload_seq }
+    srv.next_asset_reload_seq = if seq == 0xFFFF_FFFFu32 { 1u32 } else { seq + 1u32 }
+    let deadline: u64 = std.u64.saturating_add(now_ns, ASSET_RELOAD_TIMEOUT_NS)
+    srv.pending_asset_reloads.push(PendingAssetReload {
+        client_id: client_id,
+        seq: seq,
+        reload: parsed.reload,
+        dispatched: false,
+        deadline_ns: deadline,
+        updated: move parsed.updated,
+        deleted: move parsed.deleted,
+    })
+    .None
+}
+
+priv fn validate_and_park_asset_reload(
+    mut srv: AgentServer,
+    client_id: i32,
+    now_ns: u64,
+    move parsed: ParsedAssetReload,
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if srv.host_asset_reload_mode == ASSET_RELOAD_MODE_SERVER
+        || srv.host_asset_reload_mode == ASSET_RELOAD_MODE_UNSUPPORTED
+    {
+        return park_asset_reload(mut srv, client_id, now_ns, move parsed)
+    }
+    let dev_root: str = marrow_dev_dir_path(srv.game_dir)
+    let total_bytes: u64 = 0u64
+    let ui: u64 = 0u64
+    while ui < parsed.updated.len() {
+        let p: str = parsed.updated[ui].clone()
+        if !is_confined_no_symlink(srv.game_dir, "dev", p) {
+            return .Some(asset_err_resp(403u16, "forbidden_path", "refusing symlinked or non-regular asset path: ${p}"))
+        }
+        if srv.game_dir.len() > 0u64 {
+            let full: str = join_path(dev_root, p)
+            if full.len() > MAX_PATH_STR_BYTES {
+                return .Some(asset_err_resp(400u16, "invalid_asset_path", "asset path too long: ${p}"))
+            }
+            let st_res: Result<std.sys.Stat, std.sys.IoKind> = try {
+                .Ok(std.sys.Fs.lstat(full)?)
+            } catch {
+                std.sys.IoError { kind, .. } => .Err(kind),
+            }
+            match st_res {
+                .Err { error: kind } => {
+                    if kind == std.sys.IoKind.NotFound {
+                        return .Some(asset_err_resp(400u16, "missing_asset", "staged asset not found: ${p}"))
+                    }
+                    return .Some(asset_err_resp(403u16, "forbidden_path", "cannot inspect staged asset: ${p}"))
+                },
+                .Ok { value: st } => {
+                    if st.kind != std.sys.FileKind.File {
+                        return .Some(asset_err_resp(403u16, "forbidden_path", "refusing non-regular staged asset: ${p}"))
+                    }
+                    if st.len > MAX_DEV_ASSET_FILE_BYTES {
+                        return .Some(asset_err_resp(413u16, "payload_too_large", "asset exceeds 16 MiB limit: ${p}"))
+                    }
+                    total_bytes = std.u64.saturating_add(total_bytes, st.len)
+                    if total_bytes > MAX_DEV_ASSET_TOTAL_BYTES {
+                        return .Some(asset_err_resp(413u16, "payload_too_large", "asset batch exceeds 64 MiB limit"))
+                    }
+                },
+            }
+        }
+        ui += 1u64
+    }
+    let di: u64 = 0u64
+    while di < parsed.deleted.len() {
+        let p: str = parsed.deleted[di].clone()
+        if !is_confined_no_symlink(srv.game_dir, "dev", p) {
+            return .Some(asset_err_resp(403u16, "forbidden_path", "refusing symlinked asset path: ${p}"))
+        }
+        di += 1u64
+    }
+    park_asset_reload(mut srv, client_id, now_ns, move parsed)
+}
+
+/// Returns the packed wire byte length of the next undispatched `POST /assets/reload` request,
+/// or `0` when the queue is empty or the head request is already in flight on the host.
+pub fn next_asset_reload_byte_len(srv: AgentServer) -> u64 {
+    if srv.pending_asset_reloads.is_empty() || srv.pending_asset_reloads[0u64].dispatched {
+        return 0u64
+    }
+    let need: u64 = 16u64
+    let ui: u64 = 0u64
+    while ui < srv.pending_asset_reloads[0u64].updated.len() {
+        need += 4u64 + srv.pending_asset_reloads[0u64].updated[ui].len()
+        ui += 1u64
+    }
+    let di: u64 = 0u64
+    while di < srv.pending_asset_reloads[0u64].deleted.len() {
+        need += 4u64 + srv.pending_asset_reloads[0u64].deleted[di].len()
+        di += 1u64
+    }
+    need
+}
+
+priv fn write_len_prefixed_str(mut dst: [u8], off: u64, s: str) -> u64 {
+    let raw: [u8] = s
+    wire.put_u32_le(mut dst, off, raw.len().to_u32())
+    let base: u64 = off + 4u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        dst[base + i] = raw[i]
+        i += 1u64
+    }
+    base + raw.len()
+}
+
+/// Encodes the next undispatched `POST /assets/reload` request into `dst` and marks it
+/// `dispatched = true`. Returns `0` without mutating state when none is ready or `dst` is too small.
+pub fn take_next_asset_reload_bytes(mut srv: AgentServer, mut dst: [u8]) -> u64 {
+    let need: u64 = next_asset_reload_byte_len(srv)
+    if need == 0u64 || dst.len() < need {
+        return 0u64
+    }
+    let seq: u32 = srv.pending_asset_reloads[0u64].seq
+    let flags: u32 = if srv.pending_asset_reloads[0u64].reload { 1u32 } else { 0u32 }
+    let ulen: u64 = srv.pending_asset_reloads[0u64].updated.len()
+    let dlen: u64 = srv.pending_asset_reloads[0u64].deleted.len()
+    wire.put_u32_le(mut dst, 0u64, seq)
+    wire.put_u32_le(mut dst, 4u64, flags)
+    wire.put_u32_le(mut dst, 8u64, ulen.to_u32())
+    wire.put_u32_le(mut dst, 12u64, dlen.to_u32())
+    let off: u64 = 16u64
+    let ui: u64 = 0u64
+    while ui < ulen {
+        off = write_len_prefixed_str(mut dst, off, srv.pending_asset_reloads[0u64].updated[ui])
+        ui += 1u64
+    }
+    let di: u64 = 0u64
+    while di < dlen {
+        off = write_len_prefixed_str(mut dst, off, srv.pending_asset_reloads[0u64].deleted[di])
+        di += 1u64
+    }
+    srv.pending_asset_reloads[0u64].dispatched = true
+    off
+}
+
+priv fn clone_pending_asset_reload(p: PendingAssetReload) -> PendingAssetReload {
+    PendingAssetReload {
+        client_id: p.client_id,
+        seq: p.seq,
+        reload: p.reload,
+        dispatched: p.dispatched,
+        deadline_ns: p.deadline_ns,
+        updated: p.updated.clone(),
+        deleted: p.deleted.clone(),
+    }
+}
+
+priv fn is_allowed_asset_reload_status(code: u64) -> bool {
+    code == 200u64 || code == 400u64 || code == 403u64 || code == 413u64 || code == 503u64
+}
+
+/// Parses a host-reported `agent.asset_reload_result` JSON object, removes the matching parked
+/// request while preserving FIFO order, and returns the framed HTTP/1.1 response for its client.
+/// Returns `.Ok(.None)` if `seq` already expired, or `.Err(())` if `result_json` is malformed.
+pub fn resolve_asset_reload_result(
+    mut srv: AgentServer,
+    result_json: str,
+) -> Result<Option<(i32, std.bytes.Bytes)>, ()> {
+    let raw: [u8] = result_json
+    if !json_object_is_complete(raw) {
+        return .Err(())
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let seq_u64: u64 = try { c.field("seq")?.as_u64()? } catch { std.json.Bad { .. } => return .Err(()) }
+    if seq_u64 == 0u64 || seq_u64 > 0xFFFF_FFFFu64 {
+        return .Err(())
+    }
+    let status_u64: u64 = try { c.field("status")?.as_u64()? } catch { std.json.Bad { .. } => return .Err(()) }
+    if !is_allowed_asset_reload_status(status_u64) {
+        return .Err(())
+    }
+    let reloaded: bool = try { c.field("reloaded")?.as_bool()? } catch { std.json.Bad { .. } => return .Err(()) }
+    let staged: bool = try {
+        match c.opt_field("staged")? {
+            .None => false,
+            .Some(sc) => sc.as_bool()?,
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err(()),
+    }
+    let ms: u64 = try {
+        match c.opt_field("ms")? {
+            .None => 0u64,
+            .Some(mc) => mc.as_u64()?,
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err(()),
+    }
+    let applied: u64 = try {
+        match c.opt_field("applied")? {
+            .None => 0u64,
+            .Some(ac) => ac.as_u64()?,
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err(()),
+    }
+    let deleted: u64 = try {
+        match c.opt_field("deleted")? {
+            .None => 0u64,
+            .Some(dc) => dc.as_u64()?,
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err(()),
+    }
+    let reason: str = try {
+        match c.opt_field("reason")? {
+            .None => "",
+            .Some(rc) => rc.as_str()?,
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err(()),
+    }
+
+    let target_seq: u32 = seq_u64.to_u32()
+    let found_cid: Option<i32> = .None
+    let kept: Vec<PendingAssetReload> = Vec.new<PendingAssetReload>()
+    let i: u64 = 0u64
+    while i < srv.pending_asset_reloads.len() {
+        if found_cid is .None && srv.pending_asset_reloads[i].seq == target_seq {
+            found_cid = .Some(srv.pending_asset_reloads[i].client_id)
+        } else {
+            kept.push(clone_pending_asset_reload(srv.pending_asset_reloads[i]))
+        }
+        i += 1u64
+    }
+    let .Some(cid) = found_cid else {
+        return .Ok(.None)
+    }
+    srv.pending_asset_reloads = move kept
+
+    let status: u16 = status_u64.to_u16()
+    let ok: bool = status == 200u16 && (reloaded || staged)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":")
+    out.push_str(if ok { "true" } else { "false" })
+    out.push_str(",\"reloaded\":")
+    out.push_str(if status == 200u16 && reloaded { "true" } else { "false" })
+    if staged {
+        out.push_str(",\"staged\":true")
+    }
+    out.push_str(",\"ms\":")
+    push_dec_u64(mut out, ms)
+    out.push_str(",\"applied\":")
+    push_dec_u64(mut out, applied)
+    out.push_str(",\"deleted\":")
+    push_dec_u64(mut out, deleted)
+    if status != 200u16 {
+        let err_code: str = if status == 413u16 {
+            "payload_too_large"
+        } else if status == 403u16 {
+            "forbidden_path"
+        } else if status == 503u16 {
+            "asset_reload_busy"
+        } else {
+            "bad_asset_reload"
+        }
+        out.push_str(",\"error\":")
+        push_json_str(mut out, err_code, 64u64)
+    }
+    if reason.len() > 0u64 {
+        out.push_str(",\"reason\":")
+        push_json_str(mut out, reason, MAX_LOG_STR_BYTES)
+    }
+    out.push_byte('}')
+    .Ok(.Some((cid, build_json_response(status, finish_utf8(out)))))
+}
+
+/// Applies a host-reported `agent.asset_reload_result` JSON payload and sends the HTTP response
+/// to the parked IPC client when still waiting. Returns `false` only on malformed JSON.
+pub fn complete_asset_reload_result(mut srv: AgentServer, result_json: str) -> bool needs { sys.SysC } {
+    match resolve_asset_reload_result(mut srv, result_json) {
+        .Ok { value: .Some((cid, resp)) } => {
+            let _sent: i32 = sys.SysC.msys_ipc_send_resp(cid, resp.view_of())
+            true
+        },
+        .Ok { value: .None } => true,
+        .Err { .. } => false,
+    }
+}
+
+/// Removes parked `POST /assets/reload` requests whose deadline has passed (preserving FIFO order)
+/// and returns `(client_id, response)` pairs for callers to send.
+pub fn take_expired_asset_reloads(mut srv: AgentServer, now_ns: u64) -> Vec<(i32, std.bytes.Bytes)> {
+    let expired: Vec<(i32, std.bytes.Bytes)> = Vec.new<(i32, std.bytes.Bytes)>()
+    if srv.pending_asset_reloads.is_empty() {
+        return expired
+    }
+    let kept: Vec<PendingAssetReload> = Vec.new<PendingAssetReload>()
+    let i: u64 = 0u64
+    while i < srv.pending_asset_reloads.len() {
+        if now_ns >= srv.pending_asset_reloads[i].deadline_ns {
+            let cid: i32 = srv.pending_asset_reloads[i].client_id
+            let resp: std.bytes.Bytes = build_json_response(
+                200u16,
+                "{\"ok\":false,\"reloaded\":false,\"reason\":\"resource reload timed out\"}",
+            )
+            expired.push((cid, move resp))
+        } else {
+            kept.push(clone_pending_asset_reload(srv.pending_asset_reloads[i]))
+        }
+        i += 1u64
+    }
+    if !expired.is_empty() {
+        srv.pending_asset_reloads = move kept
+    }
+    expired
+}
+
+/// Expires parked `POST /assets/reload` requests past `now_ns` and sends timeout responses.
+pub fn expire_asset_reloads(mut srv: AgentServer, now_ns: u64) needs { sys.SysC } {
+    let expired: Vec<(i32, std.bytes.Bytes)> = take_expired_asset_reloads(mut srv, now_ns)
+    let i: u64 = 0u64
+    while i < expired.len() {
+        let _sent: i32 = sys.SysC.msys_ipc_send_resp(expired[i].0, expired[i].1.view_of())
+        i += 1u64
+    }
+}

@@ -639,6 +639,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         });
         if (!runtime.isDedicatedServer()) {
             installClientCommandListener();
+            runtime.setClientResourceReloader(this::triggerClientResourceReload);
         }
         runtime.setComponentSerializer(stackSerializer);
         runtime.setHeldStackMetaResolver(obj ->
@@ -773,6 +774,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setComponentSerializer(null);
         runtime.setHeldStackMetaResolver(null);
         clearPatchMetaCache();
+        runtime.setClientResourceReloader(null);
         runtime.setServerCommandListener(null);
         runtime.setClientCommandListener(null);
         audio.shutdown();
@@ -842,6 +844,39 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         client = null;
         server = null;
         runtime.resetNetC2sDrainSchedule();
+    }
+
+    private java.util.concurrent.CompletableFuture<Void> triggerClientResourceReload() {
+        Minecraft mc = this.client;
+        if (mc == null || !mc.isGameLoadFinished()) {
+            return java.util.concurrent.CompletableFuture.failedFuture(
+                new IllegalStateException("Minecraft client is not ready yet")
+            );
+        }
+        java.util.concurrent.CompletableFuture<Void> out = new java.util.concurrent.CompletableFuture<>();
+        try {
+            mc.execute(() -> {
+                try {
+                    java.util.concurrent.CompletableFuture<Void> fut = mc.reloadResourcePacks();
+                    if (fut == null) {
+                        out.completeExceptionally(new IllegalStateException("Minecraft returned no reload future"));
+                        return;
+                    }
+                    fut.whenComplete((ignored, err) -> {
+                        if (err != null) {
+                            out.completeExceptionally(err);
+                        } else {
+                            out.complete(null);
+                        }
+                    });
+                } catch (Throwable t) {
+                    out.completeExceptionally(t);
+                }
+            });
+        } catch (Throwable t) {
+            out.completeExceptionally(t);
+        }
+        return out;
     }
 
     private void handleOpenScreen(boolean open) {

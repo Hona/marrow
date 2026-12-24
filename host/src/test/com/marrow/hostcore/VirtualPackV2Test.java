@@ -82,6 +82,7 @@ public final class VirtualPackV2Test {
             testMc264BlockstateAdaptation();
             testMc264EmptyAnimationFrames();
             testMc26CustomLoaderModelParentUnwrap();
+            testDevAssetOverrides();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -6648,6 +6649,181 @@ public final class VirtualPackV2Test {
         } catch (IOException e) {
             throw new AssertionError("temp clot IO failed", e);
         }
+    }
+
+    private static void testDevAssetOverrides() {
+        // 1. Strict path validation matrix.
+        check(VirtualPackV2.isSafeDevAssetPath("assets/ember/textures/block/ember.png"), "valid texture path");
+        check(VirtualPackV2.isSafeDevAssetPath("assets/my-mod_1.0/lang/en_us.json"), "valid ns with - _ .");
+        check(VirtualPackV2.isSafeDevAssetPath("assets/ember/textures/block/a..b.png"), "literal .. inside segment");
+        check(VirtualPackV2.isSafeDevAssetPath("assets/ember/sounds.json"), "valid single-segment rel");
+        String[] badPaths = {
+            null,
+            "",
+            "assets/",
+            "assets/ember",
+            "assets/ember/",
+            "data/ember/recipe/x.json",
+            "pack.mcmeta",
+            "/assets/ember/a.png",
+            "assets/ember/a.png/",
+            "assets/Ember/a.png",
+            "assets/em ber/a.png",
+            "assets/.ember/a.png",
+            "assets/ember./a.png",
+            "assets/../ember/a.png",
+            "assets/ember/../other/a.png",
+            "assets/ember/./a.png",
+            "assets/ember/.hidden.png",
+            "assets/ember/sub/.git/config",
+            "assets/ember//a.png",
+            "assets/ember\\a.png",
+            "assets/ember/C:/a.png",
+            "assets/ember/a:b.png",
+            "assets/ember/a\nb.png",
+            "assets/ember/a\0b.png",
+            "assets/ember/a\u007fb.png",
+            "assets/ember/a*.png",
+            "assets/ember/a?.png",
+            "assets/ember/a<b.png",
+            "assets/ember/a|b.png",
+            "assets/ember/a\"b.png",
+            "assets/ember/a ",
+            "assets/ember/a.",
+            "assets/ember/CON.png",
+            "assets/ember/nul",
+            "assets/ember/com1/a.png",
+            "assets/ember/LPT9.json",
+            "assets/ember/conin$.png",
+            "assets/ember/conout$.png",
+            "assets/ember/clock$.png",
+            "assets/aux/a.png",
+            "assets/ember/bad\uD800.png",
+            "assets/ember/" + "a".repeat(VirtualPackV2.MAX_PATH_BYTES)
+        };
+        for (String bad : badPaths) {
+            check(!VirtualPackV2.isSafeDevAssetPath(bad), "reject unsafe dev asset path: " + bad);
+        }
+
+        // 2. Add, update, transform routing (#236 empty frames + #220 blockstate cache invalidation), and delete.
+        String origBs = "{\"variants\":{\"facing=east\":{\"model\":\"demo:block/orig_e\"},\"facing=north\":{\"model\":\"demo:block/orig_n\"}}}";
+        String overBs = "{\"variants\":{\"facing=east\":{\"model\":\"demo:block/new_e\"},\"facing=north\":{\"model\":\"demo:block/new_n\"}}}";
+        VfsSection vfs = buildVfs(
+            entry("assets/demo/textures/block/a.png", "clot-a"),
+            entry("assets/demo/blockstates/plain_box.json", origBs),
+            entry("data/demo/tags/item/x.json", "{\"values\":[]}")
+        );
+        byte[] mcnt = buildMcntWithBlockStates(new String[] { "demo:plain_box" }, new int[] { 0 });
+        byte[] clot = buildClotImageWithMcnt(vfs.vfs, vfs.count, vfs.arena, mcnt);
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountClotImage(0, clot, true);
+        // Warm blockstate cache and index before applying overrides.
+        String warmedBs = new String(vp.getResource(false, "demo", "blockstates/plain_box.json"), StandardCharsets.UTF_8);
+        check(warmedBs.contains("demo:block/orig_n") && !warmedBs.contains("facing="), "initial blockstate adapted");
+        checkStr("clot-a", vp.getResource(false, "demo", "textures/block/a.png"), "initial clot texture");
+
+        byte[] inBuf = "dev-v1".getBytes(StandardCharsets.UTF_8);
+        vp.putDevAssetOverride("assets/demo/textures/block/a.png", inBuf);
+        inBuf[0] = 'X'; // defensive copy check
+        byte[] got1 = vp.getResource(false, "demo", "textures/block/a.png");
+        checkStr("dev-v1", got1, "override replaces clot asset with defensive input copy");
+        got1[0] = 'Y'; // defensive output copy check
+        checkStr("dev-v1", vp.getResource(false, "demo", "textures/block/a.png"), "override output is defensively copied");
+        checkStr("clot-a", vp.getRaw("assets/demo/textures/block/a.png"), "getRaw keeps underlying clot untouched");
+        checkEq(1, vp.devAssetOverrideCount(), "override count 1");
+        checkEq(6L, vp.devAssetOverrideBytes(), "override bytes 6");
+
+        // Update existing override + add dev-only namespace + #236 mcmeta + #220 blockstate in one batch.
+        Map<String, byte[]> batch = new LinkedHashMap<String, byte[]>();
+        batch.put("assets/demo/textures/block/a.png", "dev-v2-longer".getBytes(StandardCharsets.UTF_8));
+        batch.put("assets/demo/textures/item/anim.png.mcmeta",
+            "{\"animation\":{\"frametime\":4,\"frames\":[]}}".getBytes(StandardCharsets.UTF_8));
+        batch.put("assets/demo/blockstates/plain_box.json", overBs.getBytes(StandardCharsets.UTF_8));
+        batch.put("assets/freshns/lang/en_us.json", "{\"item.freshns.gem\":\"Gem\"}".getBytes(StandardCharsets.UTF_8));
+        vp.applyDevAssetOverrides(batch, null);
+
+        checkEq(4, vp.devAssetOverrideCount(), "override count 4");
+        checkStr("dev-v2-longer", vp.getResource(false, "demo", "textures/block/a.png"), "updated override v2");
+        checkStr("{\"animation\":{\"frametime\":4}}",
+            vp.getResource(false, "demo", "textures/item/anim.png.mcmeta"),
+            "override mcmeta drops empty frames in getResource");
+        String adaptedOver = new String(vp.getResource(false, "demo", "blockstates/plain_box.json"), StandardCharsets.UTF_8);
+        check(adaptedOver.contains("demo:block/new_n") && !adaptedOver.contains("facing="),
+            "override blockstate re-adapted with invalidated cache");
+
+        // listResources & listPaths & getNamespaces & resourceExists reflect overrides and transforms.
+        Map<String, String> listedDemo = new LinkedHashMap<String, String>();
+        vp.listResources(false, "demo", "", (rel, data) -> listedDemo.put(rel, new String(data, StandardCharsets.UTF_8)));
+        checkEq("dev-v2-longer", listedDemo.get("textures/block/a.png"), "listResources serves override texture");
+        checkEq("{\"animation\":{\"frametime\":4}}", listedDemo.get("textures/item/anim.png.mcmeta"),
+            "listResources transforms override mcmeta");
+        check(listedDemo.get("blockstates/plain_box.json").contains("demo:block/new_n"),
+            "listResources transforms override blockstate");
+        check(vp.listPaths(false, "demo", "textures/item").contains("textures/item/anim.png.mcmeta"),
+            "listPaths includes dev-only file");
+        check(vp.getNamespaces(false).contains("freshns"), "getNamespaces(false) includes dev-only ns");
+        check(!vp.getNamespaces(true).contains("freshns"), "getNamespaces(true) excludes client dev-only ns");
+        check(vp.resourceExists(false, "freshns", "lang/en_us.json"), "resourceExists true for dev-only file");
+        checkStr("{\"item.freshns.gem\":\"Gem\"}", vp.getResource(false, "freshns", "lang/en_us.json"), "dev-only read");
+
+        // Atomic rejection on invalid path inside batch.
+        Map<String, byte[]> badBatch = new LinkedHashMap<String, byte[]>();
+        badBatch.put("assets/demo/textures/block/a.png", "should-not-apply".getBytes(StandardCharsets.UTF_8));
+        badBatch.put("assets/demo/../evil.png", "nope".getBytes(StandardCharsets.UTF_8));
+        expectIae(() -> vp.applyDevAssetOverrides(badBatch, null), "batch with traversal rejected");
+        checkStr("dev-v2-longer", vp.getResource(false, "demo", "textures/block/a.png"), "failed batch leaves prior override");
+        expectIae(() -> vp.putDevAssetOverride("assets/demo/textures/block/a.png", null), "null payload rejected");
+        expectIae(() -> vp.removeDevAssetOverride("data/demo/x.json"), "remove rejects data/ path");
+
+        // Removing overrides restores underlying .clot files and hides dev-only files/namespaces.
+        check(vp.removeDevAssetOverride("assets/demo/textures/block/a.png"), "remove existing override");
+        check(!vp.removeDevAssetOverride("assets/demo/textures/block/a.png"), "remove absent override returns false");
+        checkStr("clot-a", vp.getResource(false, "demo", "textures/block/a.png"), "clot texture restored");
+        vp.applyDevAssetOverrides(null, Arrays.asList(
+            "assets/demo/blockstates/plain_box.json",
+            "assets/freshns/lang/en_us.json"
+        ));
+        String restoredBs = new String(vp.getResource(false, "demo", "blockstates/plain_box.json"), StandardCharsets.UTF_8);
+        check(restoredBs.contains("demo:block/orig_n"), "clot blockstate restored after override removal");
+        check(vp.getResource(false, "freshns", "lang/en_us.json") == null, "dev-only file hidden after removal");
+        check(!vp.resourceExists(false, "freshns", "lang/en_us.json"), "resourceExists false after removal");
+        check(vp.listPaths(false, "freshns", "").isEmpty(), "listPaths empty for removed dev-only ns");
+        check(!vp.getNamespaces(false).contains("freshns"), "dev-only ns dropped after last file removed");
+
+        // 3. Per-file (16 MiB) and total (64 MiB) caps.
+        vp.clearDevAssetOverrides();
+        checkEq(0, vp.devAssetOverrideCount(), "cleared count 0");
+        checkEq(0L, vp.devAssetOverrideBytes(), "cleared bytes 0");
+
+        boolean caughtFileCap = false;
+        try {
+            vp.putDevAssetOverride("assets/demo/sounds/too_big.ogg", new byte[VirtualPackV2.MAX_DEV_OVERRIDE_FILE_BYTES + 1]);
+        } catch (VirtualPackV2.DevAssetLimitException expected) {
+            caughtFileCap = true;
+        }
+        check(caughtFileCap, "per-file 16 MiB cap throws DevAssetLimitException");
+        checkEq(0, vp.devAssetOverrideCount(), "rejected oversized file not stored");
+
+        byte[] chunk16 = new byte[VirtualPackV2.MAX_DEV_OVERRIDE_FILE_BYTES];
+        for (int i = 0; i < 4; i++) {
+            vp.putDevAssetOverride("assets/demo/sounds/s" + i + ".ogg", chunk16);
+        }
+        checkEq(VirtualPackV2.MAX_DEV_OVERRIDE_TOTAL_BYTES, vp.devAssetOverrideBytes(), "exact 64 MiB allowed");
+        boolean caughtTotalCap = false;
+        try {
+            vp.putDevAssetOverride("assets/demo/sounds/s4.ogg", new byte[1]);
+        } catch (VirtualPackV2.DevAssetLimitException expected) {
+            caughtTotalCap = true;
+        }
+        check(caughtTotalCap, "total 64 MiB cap throws DevAssetLimitException");
+        checkEq(4, vp.devAssetOverrideCount(), "rejected 5th file not stored");
+        // Replacing an existing 16 MiB override stays within 64 MiB.
+        vp.putDevAssetOverride("assets/demo/sounds/s0.ogg", chunk16);
+        checkEq(VirtualPackV2.MAX_DEV_OVERRIDE_TOTAL_BYTES, vp.devAssetOverrideBytes(), "replace at 64 MiB stays valid");
+        vp.clear();
+        checkEq(0, vp.devAssetOverrideCount(), "clear() drops dev overrides");
+        checkEq(0L, vp.devAssetOverrideBytes(), "clear() resets dev override bytes");
     }
 
     private static void testMc264EmptyAnimationFrames() {

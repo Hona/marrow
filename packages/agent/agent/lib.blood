@@ -398,6 +398,12 @@ pub struct AgentServer {
     pub pending_shots: Vec<PendingScreenshot>
     /// Next monotonic sequence number for `PendingScreenshot`.
     pub next_shot_seq: u32
+    /// Host support mode for `POST /assets/reload` (`ASSET_RELOAD_MODE_*`).
+    pub host_asset_reload_mode: u8
+    /// Parked `POST /assets/reload` requests awaiting host-side override and reload (max 4).
+    pub pending_asset_reloads: Vec<PendingAssetReload>
+    /// Next monotonic sequence number for `PendingAssetReload`.
+    pub next_asset_reload_seq: u32
     /// Current operating system process ID (truncated to `u32`).
     pub pid: u32
     /// Active clock progression mode (`Wall` or `Step`).
@@ -1529,6 +1535,9 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         host_synth_input: false,
         pending_shots: Vec.new<PendingScreenshot>(),
         next_shot_seq: 1u32,
+        host_asset_reload_mode: ASSET_RELOAD_MODE_CLIENT,
+        pending_asset_reloads: Vec.new<PendingAssetReload>(),
+        next_asset_reload_seq: 1u32,
         world_probe_body: "",
         probe_blocks: Vec.new<ProbeBlockPos>(),
         extra_state_mask: 0u16,
@@ -1609,6 +1618,7 @@ priv fn reset_server_stopped(mut srv: AgentServer) needs { std.sys.Fs } {
     srv.port = 0u32
     srv.waits.clear()
     srv.active_wait_count = 0u32
+    srv.pending_asset_reloads.clear()
     srv.bench_frame_ns.clear()
     srv.bench_frame_ids.clear()
     srv.bench_frame_head = 0u64
@@ -3853,6 +3863,7 @@ priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, 
 
 priv fn is_server_idle(srv: AgentServer, ui_ctx: ui.UiContext) -> bool {
     srv.pending_reloads.is_empty()
+        && srv.pending_asset_reloads.is_empty()
         && srv.pending_toggles.is_empty()
         && srv.pending_keys.is_empty()
         && srv.pending_mouse.is_empty()
@@ -4352,6 +4363,7 @@ priv enum DispatchOutcome {
     Parked,
     Screenshot(u64, u64),
     ModReload(u32, str),
+    AssetReload(ParsedAssetReload),
     RecordStart(video.RecordConfig, str, u64),
 }
 
@@ -4384,6 +4396,10 @@ pub fn dispatch_http_pure(
         .ModReload(slot, norm_rel) => {
             apply_action(mut srv, mut frame, mut ui_ctx, .ModReload(slot, move norm_rel))
             .Some(std.bytes.Bytes.into_vec(build_json_response(200u16, "{\"ok\":true}")))
+        },
+        .AssetReload(parsed) => match park_asset_reload(mut srv, client_id, now_ns, move parsed) {
+            .Some(b) => .Some(std.bytes.Bytes.into_vec(move b)),
+            .None => .None,
         },
         .RecordStart(cfg, norm_rel, ts) => {
             .Some(std.bytes.Bytes.into_vec(commit_record_start(mut srv, mut frame, cfg, norm_rel, ts)))
@@ -4432,6 +4448,7 @@ priv fn dispatch_http_bytes(
                 .Some(build_json_response(400u16, "{\"error\":\"bad_action\"}"))
             }
         },
+        .AssetReload(parsed) => validate_and_park_asset_reload(mut srv, client_id, now_ns, move parsed),
         .RecordStart(cfg, norm_rel, ts) => {
             if !is_confined_no_symlink(srv.game_dir, "captures", norm_rel) {
                 return .Some(build_json_response(403u16, "{\"error\":\"forbidden_path\"}"))
@@ -4668,6 +4685,13 @@ priv fn dispatch_http_core(
     if eq_str_bytes("/probe", path) {
         if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
         return .Reply(handle_probe_post(mut srv, body))
+    }
+    if eq_str_bytes("/assets/reload", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        match parse_asset_reload_body(body) {
+            .Ok { value } => return .AssetReload(move value),
+            .Err { error } => return .Reply(move error),
+        }
     }
 
     .Reply(build_json_response(404u16, "{\"error\":\"not_found\"}"))

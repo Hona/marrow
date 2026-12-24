@@ -22,6 +22,7 @@ priv const CFG_HOST_DIAG: str = "host.diag"
 priv const CFG_AGENT_CLIENT_STATE_JSON: str = "agent.client_state_json"
 priv const CFG_AGENT_SERVER_STATE_JSON: str = "agent.server_state_json"
 priv const CFG_AGENT_HOST_SYNTH_INPUT: str = "agent.host_synth_input"
+priv const CFG_AGENT_ASSET_RELOAD_RESULT: str = "agent.asset_reload_result"
 priv const CFG_GL_HOST_SHADOW_ADDR: str = "gl.host_shadow_addr"
 priv const CFG_MRHI_ARENA_REGION: str = "mrhi.arena_region"
 priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
@@ -81,6 +82,10 @@ pub const QUERY_AGENT_PROBE_BLOCKS: u64 = 19u64
 /// Additive `marrow_query` kind (`HostCoreRuntime.QUERY_LIGHTS`) returning the lights that mods drew
 /// with `Gpu.light_draw`, `LIGHT_PACKED_BYTES` each. Read it after `HOOK_WORLD_RENDER_INSTANCED`.
 pub const QUERY_LIGHTS: u64 = 20u64
+
+/// Additive `marrow_query` kind (`HostCoreRuntime.QUERY_AGENT_ASSET_RELOAD`) returning and claiming
+/// the next queued `POST /assets/reload` request, or `0` when none is ready.
+pub const QUERY_AGENT_ASSET_RELOAD: u64 = 21u64
 
 priv fn clamp_viewport_dim(px: i32, scale: f32) -> i32 {
     let base: i32 = if px > 0i32 { px } else { 1i32 }
@@ -5032,6 +5037,7 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_BLOODSTREAM_GPU_STATS
         || key == CFG_BLOODSTREAM_LOOKS_LIST
         || key == CFG_BLOODSTREAM_ZIPS_LIST
+        || key == CFG_AGENT_ASSET_RELOAD_RESULT
     {
         return false
     }
@@ -7416,6 +7422,7 @@ priv fn rt_agent_has_pending_work(a: agent.AgentServer) -> bool {
         || a.pending_mouse.len() > 0u64
         || a.pending_input.len() > 0u64
         || a.pending_reloads.len() > 0u64
+        || a.pending_asset_reloads.len() > 0u64
         || a.pending_shots.len() > 0u64
         || a.pending_knobs.len() > 0u64
         || a.pending_toggles.len() > 0u64
@@ -7487,15 +7494,25 @@ priv fn poll_control_inner(
         core.frame.bytes[wire.HF_MAIN_FBO_ID + 3u64] = 0u8
         core.gpu.wrap_fbo = 0u32
     }
-    core.agent.host_screenshot_enabled = !core.gl_ready
-        && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
-        && (core.mc_version == wire.MC_26_4_1
-            || wire.get_u32_le(core.frame.bytes, wire.HF_MC_VERSION_ID) == wire.MC_26_4_1)
+    let is_mc_264: bool = core.mc_version == wire.MC_26_4_1
+        || wire.get_u32_le(core.frame.bytes, wire.HF_MC_VERSION_ID) == wire.MC_26_4_1
+    let is_server_host: bool = (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32
+    core.agent.host_screenshot_enabled = !core.gl_ready && !is_server_host && is_mc_264
+    core.agent.host_asset_reload_mode = if is_server_host {
+        agent.ASSET_RELOAD_MODE_SERVER
+    } else if is_mc_264 {
+        agent.ASSET_RELOAD_MODE_CLIENT
+    } else {
+        agent.ASSET_RELOAD_MODE_UNSUPPORTED
+    }
     let uh: u64 = ui_handle()
     let ctx_bx55: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
     let ctx_sl55: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx55)
     let handled: u32 = poll_agent_control(mut core, mut ctx_sl55[0u64])
     rt_box_put<ui.UiContext>(uh, move ctx_bx55)
+    if core.agent.pending_asset_reloads.len() > 0u64 {
+        agent.expire_asset_reloads(mut core.agent, std.sys.Clock.now())
+    }
     if core.agent.pending_shots.len() > 0u64 {
         let s_now: u64 = std.sys.Clock.now()
         let s_bh: u64 = bridge_handle()
@@ -9510,6 +9527,17 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
             let written: u64 = agent.export_probe_blocks_bytes(core_sl79[0u64].agent, mut buf.view_of_mut())
             write_query_bytes(buf.view_of()[0u64..written], out_ptr, out_len)
         }
+    } else if kind == QUERY_AGENT_ASSET_RELOAD {
+        let need: u64 = agent.next_asset_reload_byte_len(core_sl79[0u64].agent)
+        if need == 0u64 {
+            0i64
+        } else if out_ptr == 0u64 || out_len < need {
+            need.to_i64()
+        } else {
+            let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
+            let written: u64 = agent.take_next_asset_reload_bytes(mut core_sl79[0u64].agent, mut buf.view_of_mut())
+            write_query_bytes(buf.view_of()[0u64..written], out_ptr, out_len)
+        }
     } else {
         -1i64
     }
@@ -9943,6 +9971,8 @@ priv fn apply_config_inner(
         return 0i32
     } else if key == "agent.world_probe_json" {
         return if agent.set_world_probe_json(mut core.agent, val) { 0i32 } else { -2i32 }
+    } else if key == CFG_AGENT_ASSET_RELOAD_RESULT {
+        return if agent.complete_asset_reload_result(mut core.agent, val) { 0i32 } else { -2i32 }
     } else if key == "fog.rgba" {
         let .Some(rgba) = parse_hex_rgba(val) else {
             return -2i32

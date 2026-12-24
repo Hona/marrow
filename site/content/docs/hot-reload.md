@@ -34,7 +34,16 @@ marrow dev coords --game-dir ./run
    Then the old build shuts down and the new one starts for real, in the order you get when you quit the game and start it again. If the new one fails only now, the reply is `409` too, but it says `the mod is stopped`. The library of the old build stays in memory until the game exits, because unloading it would crash threads that ran it.
 :::
 
-## 3. Preserve state across reloads {#state}
+## 3. Reload textures, models, sounds, and lang files {#assets}
+
+`marrow dev` also watches `assets/` and `data/` alongside `.blood` files (skipping symlinks, dot-prefixed entries, editor temp files, and unsafe paths). Multi-file saves are briefly debounced so a batch triggers one reload.
+
+- **Client assets (`assets/<ns>/...`):** Changed files are staged under `<game-dir>/.marrow/dev/assets/` (up to 16 MiB per file and 64 MiB total) and sent to the authenticated `POST /assets/reload` endpoint. The running client installs them as in-memory overrides on top of the mounted `.clot` (without modifying the `.clot` on disk) and triggers `Minecraft.reloadResourcePacks()` (the same reload as F3+T). Deleting a file removes its dev override, restoring the underlying `.clot` file or hiding a file that was only added during the session.
+- **Server data (`data/<ns>/...`):** Changes are reported with `"reloaded": false` and listed in `needs_restart` because `data/` files still require a restart (or re-fusing the pack). When both `assets/` and `data/` change together, `marrow dev` reloads the `assets/` files and still reports `"reloaded": false` with `"assets_reloaded": true` and the `data/` paths in `needs_restart`.
+- **Dedicated servers and offline runs:** If no game is running, the client is not ready, a file is rejected, or the target is a dedicated server, `marrow dev` reports `"reloaded": false` with a plain `reason`.
+- **Machine-readable events (`--json`):** `marrow dev --json` prints one JSON object per line, including `{"event":"building",...}` when a code build starts, `{"event":"assets","reloaded":true,"ms":...,"files":[...]}` after a clean asset reload, and `{"event":"assets","reloaded":false,"files":[...],"reason":"...","needs_restart":[...]}` when any changed file was not reloaded live.
+
+## 4. Preserve state across reloads {#state}
 
 A mod starts fresh after a reload unless its `marrow.blood` says `keeps_state: true`. Then it defines `on_state_save`, which returns up to 64 KiB, and `on_state_load`, which receives those bytes in the next build. Treat them as input from another version of your mod. In the example below, `on_client_tick` replaces the earlier `on_client_tick` from `coords/lib.blood` (Step 2 of the first mod guide) so the package does not hit `duplicate_definition`. Both end up behind the entry point that every mod library exports:
 
@@ -92,7 +101,7 @@ pub fn on_state_load(raw: [u8]) needs { marrow.Core } {
 ```
 :::
 
-## 4. What a reload keeps and removes {#what-stays}
+## 5. What a reload keeps and removes {#what-stays}
 
 What a mod sets up in the game belongs to the mod, not to one build of it. `on_init` runs twice per reload, first in the rehearsal, and only the second run counts. The rehearsal starts without the mod's ports, and what it sends reaches nobody.
 
@@ -107,7 +116,7 @@ What a mod sets up in the game belongs to the mod, not to one build of it. `on_i
 > [!WARNING] What a failed reload cannot undo
 > `on_state_save` runs in the build that keeps running, so it should only read. `on_shutdown` runs after it: do not give the player items back there that you also put in the saved state. A build that passes the rehearsal and then traps in the real `on_init` or `on_state_load` is quarantined, because the old build has already stopped. The mod is then stopped and its ports are gone. Saved blobs stay, and the state from `on_state_save` goes to the next build that starts, so save a fixed build to start the mod again. A trap in `on_shutdown` does not stop the reload: `GET /logs` gets a warning, and what the old build saves there may be missing.
 
-## 5. The 3-in-60 trap firewall {#quarantine}
+## 6. The 3-in-60 trap firewall {#quarantine}
 
 Every native call runs behind Blood's automatic trap boundary. An out-of-bounds index or failed `assert` never brings down the JVM or corrupts your world save.
 

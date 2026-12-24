@@ -1,0 +1,295 @@
+namespace agent
+
+test "issue_294_is_safe_dev_asset_path_matrix" {
+    assert is_safe_dev_asset_path("assets/ember/textures/block/ember.png")
+    assert is_safe_dev_asset_path("assets/my-mod_1.0/lang/en_us.json")
+    assert is_safe_dev_asset_path("assets/ember/sounds.json")
+    assert is_safe_dev_asset_path("assets/ember/textures/a..b.png")
+
+    let bad: Vec<str> = [
+        "",
+        "assets/",
+        "assets/ember",
+        "assets/ember/",
+        "data/ember/recipe/x.json",
+        "pack.mcmeta",
+        "/assets/ember/a.png",
+        "assets/ember/a.png/",
+        "assets/Ember/a.png",
+        "assets/em ber/a.png",
+        "assets/.ember/a.png",
+        "assets/ember./a.png",
+        "assets/../ember/a.png",
+        "assets/ember/../other/a.png",
+        "assets/ember/./a.png",
+        "assets/ember/.hidden.png",
+        "assets/ember/sub/.git/x",
+        "assets/ember//a.png",
+        "assets/ember\\a.png",
+        "assets/ember/C:/a.png",
+        "assets/ember/a:b.png",
+        "assets/ember/a\nb.png",
+        "assets/ember/a*.png",
+        "assets/ember/a?.png",
+        "assets/ember/a ",
+        "assets/ember/a.",
+        "assets/ember/CON.png",
+        "assets/ember/nul",
+        "assets/ember/com1/a.png",
+        "assets/ember/LPT9.json",
+        "assets/ember/conin$.png",
+        "assets/ember/conout$.png",
+        "assets/ember/clock$.png",
+        "assets/aux/a.png",
+    ]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        assert !is_safe_dev_asset_path(bad[i])
+        i += 1u64
+    }
+}
+
+test "issue_294_assets_reload_auth_validation_fifo_and_expiry" {
+    let port: u32 = 40294u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    let ok_body: str = "{\"updated\":[\"assets/ember/textures/block/ember.png\"]}"
+
+    // 401 on wrong token and missing Authorization header.
+    let bad_tok: Vec<u8> = make_req("POST", "/assets/reload", port, "deadbeef", "", ok_body)
+    let .Some(r_401a) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 100u64, bad_tok.view_of()) else {
+        assert false
+        return
+    }
+    assert split_resp(r_401a.view_of()).0 == 401u16
+
+    let no_auth: str = "POST /assets/reload HTTP/1.1\r\nHost: 127.0.0.1:40294\r\nContent-Length: ${ok_body.len()}\r\n\r\n${ok_body}"
+    let .Some(r_401b) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 100u64, no_auth) else {
+        assert false
+        return
+    }
+    assert split_resp(r_401b.view_of()).0 == 401u16
+
+    // 403 on cross-origin Origin header and invalid Host.
+    let origin_req: Vec<u8> = make_req("POST", "/assets/reload", port, TEST_TOKEN, "Origin: http://evil.test\r\n", ok_body)
+    let .Some(r_403a) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 100u64, origin_req.view_of()) else {
+        assert false
+        return
+    }
+    assert split_resp(r_403a.view_of()).0 == 403u16
+
+    let bad_host: str = "POST /assets/reload HTTP/1.1\r\nHost: evil.test\r\nAuthorization: Bearer ${TEST_TOKEN}\r\nContent-Length: ${ok_body.len()}\r\n\r\n${ok_body}"
+    let .Some(r_403b) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 100u64, bad_host) else {
+        assert false
+        return
+    }
+    assert split_resp(r_403b.view_of()).0 == 403u16
+
+    // 405 on GET.
+    let (s_get, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/assets/reload", 100u64, "")
+    assert s_get == 405u16
+
+    // 400 on malformed JSON, empty, wrong types, invalid/traversal paths, and updated/deleted overlap.
+    let bad_bodies: Vec<str> = [
+        "",
+        "{",
+        "{}",
+        "{\"updated\":[],\"deleted\":[]}",
+        "{\"updated\":\"assets/ember/a.png\"}",
+        "{\"updated\":[123]}",
+        "{\"updated\":[\"assets/ember/a.png\"],\"reload\":\"yes\"}",
+        "{\"updated\":[\"assets/ember/../evil.png\"]}",
+        "{\"updated\":[\"assets/ember\\\\a.png\"]}",
+        "{\"updated\":[\"data/ember/recipe/x.json\"]}",
+        "{\"deleted\":[\"assets/Ember/a.png\"]}",
+        "{\"deleted\":[\"assets/ember/CON.png\"]}",
+        "{\"updated\":[\"assets/ember/a.png\"],\"deleted\":[\"assets/ember/a.png\"]}",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_bodies.len() {
+        let (sc, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/assets/reload", 100u64, bad_bodies[bi])
+        assert sc == 400u16
+        bi += 1u64
+    }
+
+    // 413 on > 512 entries (still under 64 KiB raw request).
+    let many: std.bytes.Bytes = std.bytes.Bytes.new()
+    many.push_str("{\"updated\":[")
+    let mi: u64 = 0u64
+    while mi < 513u64 {
+        if mi > 0u64 { many.push_byte(',') }
+        many.push_str("\"assets/e/f")
+        push_dec_u64(mut many, mi)
+        many.push_str(".png\"")
+        mi += 1u64
+    }
+    many.push_str("]}")
+    let (s_many, b_many) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/assets/reload", 100u64, finish_utf8(many))
+    assert s_many == 413u16 && b_many.contains("payload_too_large")
+
+    // 413 on raw HTTP request exceeding MAX_REQ_BYTES (64 KiB).
+    let huge_req: Vec<u8> = Vec.filled<u8>(MAX_REQ_BYTES + 1u64, 'A')
+    let .Some(r_huge) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 100u64, huge_req.view_of()) else {
+        assert false
+        return
+    }
+    assert split_resp(r_huge.view_of()).0 == 413u16
+
+    // Dedicated server and unsupported modes reply immediately with reloaded:false.
+    srv.host_asset_reload_mode = ASSET_RELOAD_MODE_SERVER
+    let (s_srv, b_srv) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/assets/reload", 100u64, ok_body)
+    assert s_srv == 200u16 && b_srv.contains("\"reloaded\":false") && b_srv.contains("dedicated server")
+    assert srv.pending_asset_reloads.is_empty()
+
+    srv.host_asset_reload_mode = ASSET_RELOAD_MODE_UNSUPPORTED
+    let (s_uns, b_uns) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/assets/reload", 100u64, ok_body)
+    assert s_uns == 200u16 && b_uns.contains("\"reloaded\":false") && b_uns.contains("does not support")
+    assert srv.pending_asset_reloads.is_empty()
+
+    // Client mode: FIFO parking, dedup, wire export, 503 busy cap, result resolution, and timeout.
+    srv.host_asset_reload_mode = ASSET_RELOAD_MODE_CLIENT
+    let req1: Vec<u8> = make_req(
+        "POST", "/assets/reload", port, TEST_TOKEN, "",
+        "{\"updated\":[\"assets/ember/a.png\",\"assets/ember/a.png\"],\"deleted\":[\"assets/ember/b.png\"],\"reload\":false}",
+    )
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 11i32, 1000u64, req1.view_of()) is .None
+    let req2: Vec<u8> = make_req("POST", "/assets/reload", port, TEST_TOKEN, "", ok_body)
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 22i32, 2000u64, req2.view_of()) is .None
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 33i32, 3000u64, req2.view_of()) is .None
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 44i32, 4000u64, req2.view_of()) is .None
+    let .Some(r_busy) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 55i32, 5000u64, req2.view_of()) else {
+        assert false
+        return
+    }
+    assert split_resp(r_busy.view_of()).0 == 503u16
+    assert !is_server_idle(srv, ui_ctx)
+
+    // Short buffer does not claim the head request.
+    let need1: u64 = next_asset_reload_byte_len(srv)
+    assert need1 == 16u64 + 4u64 + 18u64 + 4u64 + 18u64
+    let short_buf: Vec<u8> = Vec.filled<u8>(need1 - 1u64, 0u8)
+    assert take_next_asset_reload_bytes(mut srv, mut short_buf.view_of_mut()) == 0u64
+    assert next_asset_reload_byte_len(srv) == need1
+
+    // Exact buffer encodes LE header + deduped strings and blocks req2 until req1 resolves.
+    let buf1: Vec<u8> = Vec.filled<u8>(need1, 0u8)
+    assert take_next_asset_reload_bytes(mut srv, mut buf1.view_of_mut()) == need1
+    assert wire.get_u32_le(buf1.view_of(), 0u64) == 1u32
+    assert wire.get_u32_le(buf1.view_of(), 4u64) == 0u32
+    assert wire.get_u32_le(buf1.view_of(), 8u64) == 1u32
+    assert wire.get_u32_le(buf1.view_of(), 12u64) == 1u32
+    assert next_asset_reload_byte_len(srv) == 0u64
+
+    // Malformed result -> Err; stale seq -> Ok(None); valid seq 1 -> staged 200 for client 11.
+    assert resolve_asset_reload_result(mut srv, "not-json") is .Err
+    assert resolve_asset_reload_result(mut srv, "{\"seq\":1,\"status\":999,\"reloaded\":false}") is .Err
+    assert resolve_asset_reload_result(mut srv, "{\"seq\":999,\"status\":200,\"reloaded\":true}") is .Ok { value: .None }
+
+    let .Ok { value: .Some((cid1, resp1)) } = resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":1,\"status\":200,\"reloaded\":false,\"staged\":true,\"ms\":4,\"applied\":1,\"deleted\":1,\"reason\":\"staged\"}",
+    ) else {
+        assert false
+        return
+    }
+    assert cid1 == 11i32
+    let (rc1, _, rb1) = split_resp(resp1.view_of())
+    assert rc1 == 200u16 && rb1.contains("\"ok\":true") && rb1.contains("\"staged\":true") && rb1.contains("\"reloaded\":false")
+
+    // Now req2 is head and ready to claim; resolve it with 413 error.
+    let need2: u64 = next_asset_reload_byte_len(srv)
+    assert need2 > 0u64
+    let buf2: Vec<u8> = Vec.filled<u8>(need2, 0u8)
+    assert take_next_asset_reload_bytes(mut srv, mut buf2.view_of_mut()) == need2
+    assert wire.get_u32_le(buf2.view_of(), 0u64) == 2u32
+    assert wire.get_u32_le(buf2.view_of(), 4u64) == 1u32
+    let .Ok { value: .Some((cid2, resp2)) } = resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":2,\"status\":413,\"reloaded\":false,\"ms\":1,\"applied\":0,\"deleted\":0,\"reason\":\"exceeds 64 MiB\"}",
+    ) else {
+        assert false
+        return
+    }
+    assert cid2 == 22i32
+    let (rc2, _, rb2) = split_resp(resp2.view_of())
+    assert rc2 == 413u16 && rb2.contains("\"ok\":false") && rb2.contains("payload_too_large")
+
+    // Resolve req3 with reloaded:true, then expire req4 past deadline.
+    let .Ok { value: .Some((cid3, resp3)) } = resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":3,\"status\":200,\"reloaded\":true,\"ms\":120,\"applied\":1,\"deleted\":0,\"reason\":\"\"}",
+    ) else {
+        assert false
+        return
+    }
+    assert cid3 == 33i32
+    let (rc3, _, rb3) = split_resp(resp3.view_of())
+    assert rc3 == 200u16 && rb3.contains("\"ok\":true") && rb3.contains("\"reloaded\":true") && rb3.contains("\"ms\":120")
+
+    assert take_expired_asset_reloads(mut srv, 4000u64 + ASSET_RELOAD_TIMEOUT_NS - 1u64).is_empty()
+    let exp: Vec<(i32, std.bytes.Bytes)> = take_expired_asset_reloads(mut srv, 4000u64 + ASSET_RELOAD_TIMEOUT_NS)
+    assert exp.len() == 1u64 && exp[0u64].0 == 44i32
+    let (rc4, _, rb4) = split_resp(exp[0u64].1.view_of())
+    assert rc4 == 200u16 && rb4.contains("\"reloaded\":false") && rb4.contains("timed out")
+    assert srv.pending_asset_reloads.is_empty()
+}
+
+test "issue_294_assets_reload_fs_staging_checks_and_413" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp: str = test_temp_dir("agent-assets-294")
+        let dev_lang: str = join_path(tmp, ".marrow/dev/assets/ember/lang")
+        let _mk: bool = try { std.sys.Fs.make_dir_all(dev_lang)?; true } catch { _ => false }
+        assert _mk
+        let ok_file: str = join_path(dev_lang, "en_us.json")
+        let _w1: bool = try { std.sys.write_text(ok_file, "{\"a\":\"b\"}")?; true } catch { _ => false }
+        assert _w1
+        let dir_as_file: str = join_path(dev_lang, "not_a_file.json")
+        let _mk2: bool = try { std.sys.Fs.make_dir_all(dir_as_file)?; true } catch { _ => false }
+        assert _mk2
+        let big_file: str = join_path(dev_lang, "big.bin")
+        let big_bytes: Vec<u8> = Vec.filled<u8>(MAX_DEV_ASSET_FILE_BYTES + 1u64, 0u8)
+        let _wb: bool = try { std.sys.Fs.write(big_file, big_bytes)?; true } catch { _ => false }
+        assert _wb
+
+        let port: u32 = 40295u32
+        let srv: AgentServer = new_offline(tmp, "26.4.1", TEST_TOKEN, port)
+        let frame: wire.HostFrame = make_frame()
+        let ui_ctx: ui.UiContext = ui.UiContext.new()
+        let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+        // Missing staged file -> 400.
+        let r_miss: Vec<u8> = make_req("POST", "/assets/reload", port, TEST_TOKEN, "", "{\"updated\":[\"assets/ember/lang/nope.json\"]}")
+        let .Some(resp_miss) = dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 1i32, r_miss.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(resp_miss.view_of()).0 == 400u16
+
+        // Directory at staged asset path -> 403.
+        let r_dir: Vec<u8> = make_req("POST", "/assets/reload", port, TEST_TOKEN, "", "{\"updated\":[\"assets/ember/lang/not_a_file.json\"]}")
+        let .Some(resp_dir) = dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 2i32, r_dir.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(resp_dir.view_of()).0 == 403u16
+
+        // Staged file > 16 MiB -> 413.
+        let r_big: Vec<u8> = make_req("POST", "/assets/reload", port, TEST_TOKEN, "", "{\"updated\":[\"assets/ember/lang/big.bin\"]}")
+        let .Some(resp_big) = dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 3i32, r_big.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(resp_big.view_of()).0 == 413u16
+
+        // Valid staged file + deleted path -> parked, then cleared on stop_server.
+        let r_ok: Vec<u8> = make_req("POST", "/assets/reload", port, TEST_TOKEN, "", "{\"updated\":[\"assets/ember/lang/en_us.json\"],\"deleted\":[\"assets/ember/lang/old.json\"]}")
+        assert dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 4i32, r_ok.view_of()) is .None
+        assert srv.pending_asset_reloads.len() == 1u64
+        reset_server_stopped(mut srv)
+        assert srv.pending_asset_reloads.is_empty()
+
+        try { std.sys.Fs.remove_tree(tmp)? } catch { _ => () }
+    }
+}

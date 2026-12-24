@@ -1,0 +1,277 @@
+namespace cli
+
+test "issue_294_dev_asset_path_validation_and_chunking" {
+    assert is_safe_dev_asset_path("assets/ember/textures/block/ember.png")
+    assert is_safe_dev_asset_path("assets/my-mod_1.0/models/block/ember.json")
+    assert is_safe_dev_data_path("data/ember/recipe/ember.json")
+    assert !is_safe_dev_asset_path("data/ember/recipe/ember.json")
+    assert !is_safe_dev_data_path("assets/ember/lang/en_us.json")
+    assert !is_safe_dev_asset_path("assets/Ember/a.png")
+    assert !is_safe_dev_asset_path("assets/ember/../evil.png")
+    assert !is_safe_dev_asset_path("assets/ember\\a.png")
+    assert !is_safe_dev_asset_path("assets/ember/.hidden.png")
+    assert !is_safe_dev_asset_path("assets/ember/CON.png")
+    assert !is_safe_dev_asset_path("assets/ember/conin$.png")
+    assert !is_safe_dev_asset_path("assets/ember/C:/a.png")
+    assert !is_safe_dev_asset_path("assets/loose.png")
+    assert !is_safe_dev_data_path("data/Bad/recipe/x.json")
+
+    assert dev_is_ignored_entry_name(".DS_Store")
+    assert dev_is_ignored_entry_name("ember.png~")
+    assert dev_is_ignored_entry_name("ember.png.tmp")
+    assert dev_is_ignored_entry_name("ember.png.SWP")
+    assert dev_is_ignored_entry_name("#ember.json#")
+    assert dev_is_ignored_entry_name("Thumbs.db")
+    assert !dev_is_ignored_entry_name("ember.png")
+    assert !dev_is_ignored_entry_name("ember.png.mcmeta")
+
+    // Chunking rejects unsafe paths and splits > 512 entries with reload:true only on the last chunk.
+    assert build_dev_asset_reload_chunks(["assets/ember/../bad.png"], []) is .Err
+    let many: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < 513u64 {
+        many.push("assets/ember/textures/block/t${i}.png")
+        i += 1u64
+    }
+    let .Ok { value: chunks } = build_dev_asset_reload_chunks(many, ["assets/ember/lang/old.json"]) else {
+        assert false
+        return
+    }
+    assert chunks.len() == 2u64
+    assert !chunks[0u64].1 && chunks[0u64].0.contains("\"reload\":false")
+    assert chunks[1u64].1 && chunks[1u64].0.contains("\"reload\":true")
+    assert chunks[0u64].0.len() <= DEV_ASSET_MAX_BODY_BYTES
+    assert chunks[1u64].0.len() <= DEV_ASSET_MAX_BODY_BYTES
+    assert_valid_json_str(chunks[0u64].0)
+    assert_valid_json_str(chunks[1u64].0)
+}
+
+test "issue_294_dev_building_and_assets_event_formats" {
+    let b_init: str = dev_format_building_json("mods/ember", [], true)
+    assert_valid_json_str(b_init)
+    assert b_init == "{\"event\":\"building\",\"dir\":\"mods/ember\",\"initial\":true}"
+    let b_re: str = dev_format_building_json("mods/ember", ["ember"], false)
+    assert_valid_json_str(b_re)
+    assert b_re == "{\"event\":\"building\",\"dir\":\"mods/ember\",\"initial\":false,\"mods\":[\"ember\"]}"
+    assert dev_format_building_plain("mods/ember", []) == "dev: building mods/ember..."
+    assert dev_format_building_plain("mods/ember", ["ember"]) == "dev: building ember..."
+
+    let ok_j: str = dev_format_assets_ok_json(["assets/ember/textures/block/ember.png"], 42.5f64)
+    assert_valid_json_str(ok_j)
+    assert ok_j == "{\"event\":\"assets\",\"reloaded\":true,\"ms\":42.50,\"files\":[\"assets/ember/textures/block/ember.png\"]}"
+    let ok_p: str = dev_format_assets_ok_plain(["assets/ember/textures/block/ember.png"], 42.5f64)
+    assert !ok_p.contains("\n") && ok_p.contains("reloaded 1 asset file") && ok_p.contains("42.50 ms")
+
+    let part_j: str = dev_format_assets_partial_json(
+        ["assets/ember/lang/en_us.json", "data/ember/recipe/x.json"],
+        ["data/ember/recipe/x.json"],
+        18.25f64,
+        "reloaded 1 asset file; 1 data/ file still need a restart",
+    )
+    assert_valid_json_str(part_j)
+    assert part_j.contains("\"reloaded\":false") && part_j.contains("\"assets_reloaded\":true")
+    assert part_j.contains("\"needs_restart\":[\"data/ember/recipe/x.json\"]")
+    let part_p: str = dev_format_assets_partial_plain(1u64, ["data/ember/recipe/x.json"], 18.25f64)
+    assert !part_p.contains("\n") && part_p.contains("reloaded 1 asset file") && part_p.contains("needs a restart")
+
+    let fail_j: str = dev_format_assets_fail_json(
+        ["data/ember/recipe/x.json"],
+        ["data/ember/recipe/x.json"],
+        "data/ files cannot reload live yet; restart the game to apply",
+    )
+    assert_valid_json_str(fail_j)
+    assert fail_j.contains("\"event\":\"assets\"") && fail_j.contains("\"reloaded\":false")
+    assert fail_j.contains("\"needs_restart\":[\"data/ember/recipe/x.json\"]")
+    let fail_p: str = dev_format_assets_fail_plain(["data/ember/recipe/x.json", "data/ember/recipe/y.json"], "restart required")
+    assert !fail_p.contains("\n") && fail_p.contains("2 resource files not reloaded") && fail_p.contains("+1 more")
+}
+
+test "issue_294_dev_watcher_scan_diff_symlinks_staging_and_events" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let base: str = std.sys.temp_dir()
+        let (pid, nonce) = std.sys.Fs.temp_seed("dev-assets-294")
+        let root: str = pjoin(base, "marrow-dev-assets-294-${pid}-${nonce}")
+        let mod_dir: str = pjoin(root, "ember")
+        let game_dir: str = pjoin(root, "run")
+        defer { fs_remove_tree_quiet(root) }
+
+        let tex_dir: str = pjoin(mod_dir, "assets/ember/textures/block")
+        let bad_ns_dir: str = pjoin(mod_dir, "assets/BadUpper")
+        let hidden_dir: str = pjoin(mod_dir, "assets/ember/.hidden")
+        let data_dir: str = pjoin(mod_dir, "data/ember/recipe")
+        assert fs_mkdir_all(tex_dir)
+        assert fs_mkdir_all(bad_ns_dir)
+        assert fs_mkdir_all(hidden_dir)
+        assert fs_mkdir_all(data_dir)
+        assert fs_mkdir_all(game_dir)
+
+        let tex_a: str = pjoin(tex_dir, "ember.png")
+        let rec_a: str = pjoin(data_dir, "ember.json")
+        assert fs_write_text(tex_a, "png-v1")
+        assert fs_write_text(rec_a, "{\"type\":\"minecraft:smelting\"}")
+        // Ignored / unsafe files.
+        assert fs_write_text(pjoin(tex_dir, ".DS_Store"), "x")
+        assert fs_write_text(pjoin(tex_dir, "ember.png.tmp"), "x")
+        assert fs_write_text(pjoin(tex_dir, "ember.png~"), "x")
+        assert fs_write_text(pjoin(hidden_dir, "secret.png"), "x")
+        assert fs_write_text(pjoin(bad_ns_dir, "nope.png"), "x")
+        assert fs_write_text(pjoin(mod_dir, "assets/loose.png"), "x")
+
+        let s0: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        assert s0.len() == 2u64
+        assert s0[0u64].rel == "assets/ember/textures/block/ember.png"
+        assert s0[1u64].rel == "data/ember/recipe/ember.json"
+        assert dev_resource_diff_is_empty(dev_diff_resources(s0, s0))
+
+        // Symlinked file and symlinked directory are skipped via ParityLinkFs.
+        let ci: bool = is_win()
+        let sym_keys: Vec<str> = [parity_link_key(tex_a, ci)]
+        let sym_st: std.sync.Shared<std.sync.Mutex<ParityLinkState>> =
+            std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+                case_insensitive: ci,
+                symlink_keys: move sym_keys,
+                resolve_from_keys: Vec.new<str>(),
+                resolve_to_paths: Vec.new<str>(),
+                blocked_prefix_key: "",
+                blocked_mutations: 0u64,
+            })
+        defer { std.sync.Shared.release_mutex(move sym_st) }
+        provide { ParityLinkFs(sym_st) } {
+            let s_sym: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+            assert s_sym.len() == 1u64
+            assert s_sym[0u64].rel == "data/ember/recipe/ember.json"
+        }
+
+        // Add + edit + delete in assets/ and data/.
+        let tex_b: str = pjoin(tex_dir, "glow.png")
+        assert fs_write_text(tex_a, "png-v2-longer")
+        assert fs_write_text(tex_b, "glow-v1")
+        let s1: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d1: DevResourceDiff = dev_diff_resources(s0, s1)
+        assert d1.assets_updated.len() == 2u64
+        assert d1.assets_deleted.is_empty()
+        assert d1.data_changed.is_empty()
+
+        // Without control.json, dev_handle_resource_diff reports reloaded:false and stages nothing.
+        assert !dev_handle_resource_diff(d1, game_dir, true)
+        let j_offline: str = install_capture_take(out_cap).trim()
+        assert_valid_json_str(j_offline)
+        assert j_offline.contains("\"event\":\"assets\"") && j_offline.contains("\"reloaded\":false")
+        assert j_offline.contains("no running game") && j_offline.contains("\"needs_restart\":[")
+        assert !fs_exists(pjoin(game_dir, ".marrow/dev/assets/ember/textures/block/ember.png"))
+
+        assert !dev_handle_resource_diff(d1, game_dir, false)
+        let p_offline: str = install_capture_take(out_cap).trim()
+        assert !p_offline.contains("\n") && p_offline.contains("2 resource files not reloaded")
+
+        // Delete asset + edit data + add data.
+        fs_remove_quiet(tex_b)
+        assert fs_write_text(rec_a, "{\"type\":\"minecraft:blasting\",\"extra\":1}")
+        let rec_b: str = pjoin(data_dir, "extra.json")
+        assert fs_write_text(rec_b, "{}")
+        let s2: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d2: DevResourceDiff = dev_diff_resources(s1, s2)
+        assert d2.assets_updated.is_empty()
+        assert d2.assets_deleted.len() == 1u64 && d2.assets_deleted[0u64] == "assets/ember/textures/block/glow.png"
+        assert d2.data_changed.len() == 2u64
+
+        // data/-only delete emits reloaded:false with needs_restart in JSON and plain mode.
+        fs_remove_quiet(rec_b)
+        let s3: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d3: DevResourceDiff = dev_diff_resources(s2, s3)
+        assert d3.assets_updated.is_empty() && d3.assets_deleted.is_empty()
+        assert d3.data_changed.len() == 1u64 && d3.data_changed[0u64] == "data/ember/recipe/extra.json"
+        assert !dev_handle_resource_diff(d3, game_dir, true)
+        let j_data: str = install_capture_take(out_cap).trim()
+        assert_valid_json_str(j_data)
+        assert j_data.contains("\"reloaded\":false") && j_data.contains("\"needs_restart\":[\"data/ember/recipe/extra.json\"]")
+        assert !dev_handle_resource_diff(d3, game_dir, false)
+        let p_data: str = install_capture_take(out_cap).trim()
+        assert !p_data.contains("\n") && p_data.contains("data/ember/recipe/extra.json")
+
+        // mtime-only edit with identical byte length is detected.
+        let m_prev: Vec<DevResourceEntry> = [DevResourceEntry {
+            rel: "assets/ember/lang/en_us.json",
+            src_path: "a",
+            len: 10u64,
+            mtime_ns: 100u64,
+        }]
+        let m_curr: Vec<DevResourceEntry> = [DevResourceEntry {
+            rel: "assets/ember/lang/en_us.json",
+            src_path: "a",
+            len: 10u64,
+            mtime_ns: 200u64,
+        }]
+        let dm: DevResourceDiff = dev_diff_resources(m_prev, m_curr)
+        assert dm.assets_updated.len() == 1u64
+
+        // Staging writes confined copy, enforces 64 MiB batch cap, rejects symlinked staging dir, and cleans up.
+        let batch_bytes: u64 = 0u64
+        let .Ok { value: staged_path } = dev_stage_asset_file(game_dir, s1[0u64], mut batch_bytes) else {
+            assert false
+            return
+        }
+        assert batch_bytes == 13u64
+        assert fs_read_text(staged_path) == .Some("png-v2-longer")
+        let near_cap: u64 = DEV_ASSET_MAX_TOTAL_BYTES - 4u64
+        assert dev_stage_asset_file(game_dir, s1[0u64], mut near_cap) is .Err
+        dev_remove_staged_asset(game_dir, s1[0u64].rel)
+        assert !fs_exists(staged_path)
+
+        let stage_sym_keys: Vec<str> = [parity_link_key(pjoin(game_dir, ".marrow/dev"), ci)]
+        let stage_sym_st: std.sync.Shared<std.sync.Mutex<ParityLinkState>> =
+            std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+                case_insensitive: ci,
+                symlink_keys: move stage_sym_keys,
+                resolve_from_keys: Vec.new<str>(),
+                resolve_to_paths: Vec.new<str>(),
+                blocked_prefix_key: "",
+                blocked_mutations: 0u64,
+            })
+        defer { std.sync.Shared.release_mutex(move stage_sym_st) }
+        provide { ParityLinkFs(stage_sym_st) } {
+            let b0: u64 = 0u64
+            assert dev_stage_asset_file(game_dir, s1[0u64], mut b0) is .Err
+        }
+
+        // Multi-mod folder (no root marrow.blood, child mod with marrow.blood).
+        let multi: str = pjoin(root, "multi")
+        let child: str = pjoin(multi, "alpha")
+        assert fs_mkdir_all(pjoin(child, "assets/alpha/lang"))
+        assert fs_write_text(pjoin(child, "marrow.blood"), "Mod { id: \"alpha\" }\n")
+        assert fs_write_text(pjoin(child, "assets/alpha/lang/en_us.json"), "{}")
+        let sm: Vec<DevResourceEntry> = dev_scan_resources(multi)
+        assert sm.len() == 1u64 && sm[0u64].rel == "assets/alpha/lang/en_us.json"
+
+        // dev_rebuild_once emits `building` BEFORE `build` in both --json and plain mode.
+        let watched: Vec<str> = Vec.new<str>()
+        let lseq: u64 = 0u64
+        let _ = dev_rebuild_once(mod_dir, "", "", game_dir, .None, "ember.dll", true, false, mut watched, mut lseq)
+        let rb_json: str = install_capture_take(out_cap)
+        let rb_lines: Vec<str> = rb_json.trim().lines()
+        assert rb_lines.len() == 2u64
+        assert_valid_json_str(rb_lines[0u64])
+        assert_valid_json_str(rb_lines[1u64])
+        assert rb_lines[0u64].contains("\"event\":\"building\"") && rb_lines[0u64].contains("\"initial\":false")
+        assert rb_lines[1u64].contains("\"event\":\"build\"") && rb_lines[1u64].contains("\"ok\":false")
+
+        let _ = dev_rebuild_once(mod_dir, "", "", game_dir, .None, "ember.dll", false, true, mut watched, mut lseq)
+        let rb_plain: str = install_capture_take(out_cap)
+        assert rb_plain.contains("dev: building ")
+        let _ = install_capture_take(err_cap)
+    }
+}

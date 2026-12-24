@@ -346,6 +346,7 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         assert rt_query(wire.QUERY_COLUMN_HEIGHT, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
         assert rt_query(wire.QUERY_CMD_TREE, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
         assert rt_query(QUERY_AGENT_PROBE_BLOCKS, 0u64, 0u64, 0u64) == 0i64
+        assert rt_query(QUERY_AGENT_ASSET_RELOAD, 0u64, 0u64, 0u64) == 0i64
         assert rt_query(999u64, 0u64, 0u64, 0u64) == -1i64
 
         // Verify agent control.json was created.
@@ -5628,6 +5629,10 @@ test "host diagnostics reach GET /state without reloading mod config" {
             assert !rt_cfg_would_change(CFG_HOST_DIAG, diag)
             assert apply_config_inner(mut core, 0u64, CFG_HOST_DIAG.clone(), diag.clone()) == 0i32
             assert apply_config_inner(mut core, 0u64, CFG_HOST_DIAG.clone(), "not json") == -2i32
+            let ar_ok: str = "{\"seq\":999,\"status\":200,\"reloaded\":true,\"ms\":12,\"applied\":1,\"deleted\":0,\"reason\":\"\"}"
+            assert !rt_cfg_would_change(CFG_AGENT_ASSET_RELOAD_RESULT, ar_ok)
+            assert apply_config_inner(mut core, 0u64, CFG_AGENT_ASSET_RELOAD_RESULT.clone(), ar_ok.clone()) == 0i32
+            assert apply_config_inner(mut core, 0u64, CFG_AGENT_ASSET_RELOAD_RESULT.clone(), "not json") == -2i32
 
             let req: Vec<u8> = test_http_req("GET", "/state", "secret-token-host-diag", 43213u32, "")
             let .Some(resp) = dispatch_agent_http(mut core, mut ctx, 1i32, req.view_of()) else {
