@@ -166,6 +166,13 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_WRITE_TEXTURE_SUBRECT = 12;
     /** {@code CMD_MRHI_RESOURCE} sub-op: bake an item/block icon via vanilla {@code FeatureRenderDispatcher}. */
     public static final int RES_BAKE_ITEM_ICON = 13;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: 512-byte {@code BSV2} Bloodstream v2 shader state packet. */
+    public static final int RES_BLOODSTREAM_STATE = com.marrow.hostcore.BloodstreamStatePacket.SUBOP;
+    private static final int MAX_MOD_LIGHTS = 16;
+    private static final ValueLayout.OfShort I16_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+    private static final ValueLayout.OfInt I32_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+    private static final ValueLayout.OfLong I64_LE = ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+    private static final ValueLayout.OfFloat F32_LE = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
 
     private record ScreenshotReq(long seq, int rx, int ry, int rw, int rh) {}
 
@@ -205,9 +212,17 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private final GpuBuffer[] uiDynVboRing = new GpuBuffer[RING_FRAMES];
     private final GpuBuffer[] dynIboRing = new GpuBuffer[RING_FRAMES];
     private final GpuBuffer[] lightsUboRing = new GpuBuffer[RING_FRAMES];
+    private final boolean[] lightsSlotNonZero = new boolean[RING_FRAMES];
+    private final ByteBuffer zeroLightsHeader = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
+    private final double[] modLightsWorldPos = new double[MAX_MOD_LIGHTS * 3];
+    private final float[] modLightsData = new float[MAX_MOD_LIGHTS * 5]; // radius, r, g, b, intensity
+    private int modLightsCount;
+    private double lastCamX, lastCamY, lastCamZ;
+    private volatile java.util.function.Consumer<ByteBuffer> bloodstreamStateSink;
     private GpuBuffer bonesUbo;
     private int ringSlot;
     private boolean worldRingAdvancedThisFrame;
+    private boolean sawLightsWriteThisFrame;
     private int uiRingSlot;
     private boolean activeIsUi;
     private GpuSampler nearestSampler;
@@ -250,6 +265,38 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     /** Installs the host {@code item_key -> ItemStack} resolver used by {@link #RES_BAKE_ITEM_ICON}. */
     public void setItemIconResolver(java.util.function.LongFunction<net.minecraft.world.item.ItemStack> resolver) {
         iconBaker.setResolver(resolver);
+    }
+
+    /** Installs the immediate sink for {@link #RES_BLOODSTREAM_STATE} (512-byte {@code BSV2}) packets. */
+    public void setBloodstreamStateSink(java.util.function.Consumer<ByteBuffer> sink) {
+        this.bloodstreamStateSink = sink;
+    }
+
+    /**
+     * Copies up to 16 active Marrow mod dynamic point lights (shifted to be relative to
+     * {@code (camX, camY, camZ)}) into {@code out128} as 8 floats per light:
+     * {@code (px, py, pz, radius, r, g, b, intensity)}. Returns the copied count ({@code 0..16}).
+     */
+    public int copyModLights(double camX, double camY, double camZ, float[] out128) {
+        int n = modLightsCount;
+        if (n <= 0 || out128 == null) {
+            return 0;
+        }
+        int cap = Math.min(n, Math.min(MAX_MOD_LIGHTS, out128.length >>> 3));
+        for (int i = 0; i < cap; i++) {
+            int p = i * 3;
+            int d = i * 5;
+            int o = i << 3;
+            out128[o] = (float) (modLightsWorldPos[p] - camX);
+            out128[o + 1] = (float) (modLightsWorldPos[p + 1] - camY);
+            out128[o + 2] = (float) (modLightsWorldPos[p + 2] - camZ);
+            out128[o + 3] = modLightsData[d];
+            out128[o + 4] = modLightsData[d + 1];
+            out128[o + 5] = modLightsData[d + 2];
+            out128[o + 6] = modLightsData[d + 3];
+            out128[o + 7] = modLightsData[d + 4];
+        }
+        return cap;
     }
 
     /** Allocates a fresh non-reserved handle ID ({@code >= 16}). */
@@ -639,6 +686,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (rlen >= 24L && rlen <= Integer.MAX_VALUE) {
             ByteBuffer bb0 = record.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
             int sub = bb0.getInt(0);
+            if (sub == RES_BLOODSTREAM_STATE) {
+                java.util.function.Consumer<ByteBuffer> sink = this.bloodstreamStateSink;
+                if (sink != null) {
+                    sink.accept(bb0);
+                }
+                markArenaConsumed(record);
+                return;
+            }
             if (sub == RES_BAKE_ITEM_ICON) {
                 int slot = bb0.getInt(8);
                 long itemKey = bb0.getLong(16);
@@ -828,6 +883,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             Camera cam = mc.gameRenderer.mainCamera();
             if (cam != null && cam.isInitialized()) {
                 Vec3 pos = cam.position();
+                lastCamX = pos.x;
+                lastCamY = pos.y;
+                lastCamZ = pos.z;
                 rfs.setCamera(pos.x, pos.y, pos.z, cam.yRot(), cam.xRot());
                 rfs.setFovDeg(cam.getFov());
                 cam.getViewRotationMatrix(viewScratch).get(mat16Scratch);
@@ -860,6 +918,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     /** Resets per-frame world ring tracking so split {@link #flushWorldPost} calls share one ring slot. */
     void beginWorldPostFrame() {
         worldRingAdvancedThisFrame = false;
+        sawLightsWriteThisFrame = false;
     }
 
     /**
@@ -868,16 +927,21 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
      * to {@code runtime.diagnostics()} without crashing the render loop.
      */
     public int flushWorldPost(Minecraft mc, HostCoreRuntime runtime) {
+        if (pendingStreams.isEmpty() && !sawLightsWriteThisFrame) {
+            modLightsCount = 0;
+        }
         if ((pendingStreams.isEmpty() && pendingResources.isEmpty()) || mc == null) return 0;
         GpuDevice device = RenderSystem.tryGetDevice();
         RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
         if (device == null || rt == null) {
             discardStreams(pendingStreams);
+            if (!sawLightsWriteThisFrame) modLightsCount = 0;
             return 0;
         }
         GpuTextureView color = rt.getColorTextureView();
         if (color == null) {
             discardStreams(pendingStreams);
+            if (!sawLightsWriteThisFrame) modLightsCount = 0;
             return 0;
         }
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
@@ -953,9 +1017,22 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             } else {
                 ensureBuiltins(device, encoder);
             }
+            boolean sawLightsWrite = !isUi && reuseWorldRing && sawLightsWriteThisFrame;
             QueuedStream qs;
             while ((qs = queue.poll()) != null) {
                 try {
+                    if (!isUi && scanLightsUboWrite(qs.segment())) {
+                        sawLightsWrite = true;
+                        if (reuseWorldRing) {
+                            sawLightsWriteThisFrame = true;
+                        }
+                        lightsSlotNonZero[ringSlot] = modLightsCount > 0;
+                    } else if (!isUi && !sawLightsWrite && lightsSlotNonZero[ringSlot] && lightsUboRing[ringSlot] != null) {
+                        // Clear stale light count when a frame submits 3D draws without a LIGHTS_UBO write.
+                        zeroLightsHeader.clear();
+                        encoder.writeToBuffer(lightsUboRing[ringSlot].slice(0L, 16L), zeroLightsHeader);
+                        lightsSlotNonZero[ringSlot] = false;
+                    }
                     if (qs.copySceneColor()) {
                         copyMainColorToSceneCopy(device, encoder, color, width, height);
                     }
@@ -975,6 +1052,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     markArenaConsumed(qs.segment());
                 }
             }
+            if (!isUi && !sawLightsWrite) {
+                modLightsCount = 0;
+            }
             if (submit) {
                 encoder.submit();
             }
@@ -985,6 +1065,51 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             activeIsUi = false;
         }
         return totalCmds;
+    }
+
+    private boolean scanLightsUboWrite(MemorySegment stream) {
+        long cap = stream.byteSize();
+        if (cap < RenderpearlMrhiReplayer.HEADER_BYTES) return false;
+        if (stream.get(I32_LE, 0L) != RenderpearlMrhiReplayer.MRHI_MAGIC) return false;
+        long total = Integer.toUnsignedLong(stream.get(I32_LE, 12L));
+        if (total < RenderpearlMrhiReplayer.HEADER_BYTES || total > cap) return false;
+        long cur = RenderpearlMrhiReplayer.HEADER_BYTES;
+        boolean found = false;
+        while (cur + RenderpearlMrhiReplayer.RECORD_HEADER_BYTES <= total) {
+            int op = Short.toUnsignedInt(stream.get(I16_LE, cur));
+            long plen = Integer.toUnsignedLong(stream.get(I32_LE, cur + 4L));
+            long padded = (plen + 7L) & ~7L;
+            long p = cur + RenderpearlMrhiReplayer.RECORD_HEADER_BYTES;
+            if (padded > total - p) break;
+            if (op == RenderpearlMrhiReplayer.CMD_WRITE_BUFFER && plen >= 40L) {
+                long handle = stream.get(I64_LE, p);
+                long off = stream.get(I64_LE, p + 8L);
+                long dlen = plen - 24L;
+                if (handle == HANDLE_LIGHTS_UBO && off == 0L && dlen >= 16L) {
+                    long d = p + 24L;
+                    int rawCnt = stream.get(I32_LE, d);
+                    int maxByLen = (int) Math.min(MAX_MOD_LIGHTS, (dlen - 16L) / 32L);
+                    int cnt = rawCnt < 0 ? 0 : Math.min(rawCnt, maxByLen);
+                    for (int i = 0; i < cnt; i++) {
+                        long lo = d + 16L + (long) i * 32L;
+                        int wp = i * 3;
+                        int wd = i * 5;
+                        modLightsWorldPos[wp] = lastCamX + stream.get(F32_LE, lo);
+                        modLightsWorldPos[wp + 1] = lastCamY + stream.get(F32_LE, lo + 4L);
+                        modLightsWorldPos[wp + 2] = lastCamZ + stream.get(F32_LE, lo + 8L);
+                        modLightsData[wd] = stream.get(F32_LE, lo + 12L);
+                        modLightsData[wd + 1] = stream.get(F32_LE, lo + 16L);
+                        modLightsData[wd + 2] = stream.get(F32_LE, lo + 20L);
+                        modLightsData[wd + 3] = stream.get(F32_LE, lo + 24L);
+                        modLightsData[wd + 4] = stream.get(F32_LE, lo + 28L);
+                    }
+                    modLightsCount = cnt;
+                    found = true;
+                }
+            }
+            cur = p + padded;
+        }
+        return found;
     }
 
     private void ensureBuiltins(GpuDevice device, CommandEncoder encoder) {
@@ -1300,7 +1425,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             if (uiDynVboRing[i] != null) { uiDynVboRing[i].close(); uiDynVboRing[i] = null; }
             if (dynIboRing[i] != null) { dynIboRing[i].close(); dynIboRing[i] = null; }
             if (lightsUboRing[i] != null) { lightsUboRing[i].close(); lightsUboRing[i] = null; }
+            lightsSlotNonZero[i] = false;
         }
+        modLightsCount = 0;
         if (bonesUbo != null) { bonesUbo.close(); bonesUbo = null; }
         if (sceneCopyView != null) { sceneCopyView.close(); sceneCopyView = null; }
         if (sceneCopyTex != null) { sceneCopyTex.close(); sceneCopyTex = null; }
@@ -1313,6 +1440,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (nearestRepeatSampler != null) { nearestRepeatSampler.close(); nearestRepeatSampler = null; }
         if (linearRepeatSampler != null) { linearRepeatSampler.close(); linearRepeatSampler = null; }
         worldRingAdvancedThisFrame = false;
+        sawLightsWriteThisFrame = false;
         layoutCache.clear();
     }
 }

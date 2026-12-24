@@ -3072,7 +3072,7 @@ pub fn bench_ab_assert_no_forbidden_mods(arm: BenchAbArm, filenames: Vec<str>) -
     .Ok(())
 }
 
-/// Resolves a Bloodstream shader pack name or integer index (`0..=30`) to its numeric preset index.
+/// Resolves a Bloodstream shader pack name or integer index (`0..=44`) to its numeric preset index.
 pub fn bench_ab_resolve_pack_index(pack_name: Option<str>) -> Result<u32, str> {
     let raw: str = match pack_name {
         .Some(s) => s.trim().clone(),
@@ -3098,7 +3098,7 @@ pub fn bench_ab_resolve_pack_index(pack_name: Option<str>) -> Result<u32, str> {
     if is_all_digits(raw) {
         match parse_u32_dec_opt(raw.clone()) {
             .Some(n) => {
-                if n <= 30u32 {
+                if n <= 44u32 {
                     return .Ok(n)
                 }
             },

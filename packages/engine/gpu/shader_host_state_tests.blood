@@ -232,8 +232,8 @@ test "pack_params, select_pack_logical, and pack_ubo perform zero heap allocatio
     math.m4_write_le(mv, mut frame, wire.HF_GBUFFER_MV)
     math.m4_write_le(proj, mut frame, wire.HF_GBUFFER_PROJ)
     let total: f32 = zero_alloc_hot_swap_and_ubo(mut st, frame)
-    assert total > 25.0f32
-    assert st.active_pack == 30u32
+    assert total > 40.0f32
+    assert st.active_pack == 44u32
 }
 
 test "pack_ubo maps sunset world_time, ignores unset zero sun_angle, and inverts matrices" {

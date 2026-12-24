@@ -1,6 +1,6 @@
 ---
 title: Your first shaderpack with glsl
-description: Compile an OptiFine or Iris style shaderpack archive into a verified CompiledPassGraph with packages/core/glsl, and understand how it differs from Bloodstream's 30 built-in UBO grading presets.
+description: Compile an OptiFine or Iris style shaderpack archive into a verified CompiledPassGraph with packages/core/glsl, and understand how it differs from Bloodstream's 14 Signature Shaders and 30 classic presets.
 ---
 
 Marrow's clean-room shaderpack compiler lives in `packages/core/glsl` (Tier 2, `caps: []`, depending only on `zip` and `text`). It reads a shaderpack `.zip` or in-memory `SourceMap`, resolves `#include` trees, parses `shaders.properties` and `block.properties`, extracts configurable options and `const` directives, and emits a topologically ordered `CompiledPassGraph` with exact draw buffers and ping-pong flip masks.
@@ -10,9 +10,9 @@ Marrow's clean-room shaderpack compiler lives in `packages/core/glsl` (Tier 2, `
 
 | Component | Input format | Execution model | Current status |
 |---|---|---|---|
-| Bloodstream presets | Default `Off` (`0`) plus `30` built-in `PackParams` entries (`pack_params` in `packages/engine/gpu/shader_presets.blood:281`) | Single-pass LDR grading via a 28-float `BloodUbo` upload (instant swap, no recompile; not `.zip` packs) | `26.4.1` `Renderpearl` / `MRHI` port in progress |
-| glsl PassGraph compiler | Multi-pass `.zip` archives under `shaders/` (`shaders.properties`, `block.properties`, `.vsh`/`.fsh`/`.gsh`) | Full `#include` expansion, option scanning, stage fallback resolution, and 7-phase `CompiledPassGraph` | `26.4.1` `Renderpearl` / `MRHI` port in progress |
-| glsl Core upgrader | Legacy `#version 120`..`410 [compatibility]` `.vsh`, `.fsh`, `.gsh` stages (`packages/core/glsl/compat.blood`) | Single token-aware pass to `#version 330 core` or `#version 410 core` (`strip_layout_binding` for macOS GL 4.1 Core) | GLSL `330` and `410` Core |
+| Bloodstream native shaders | `Off` (`0`), `30` classic presets (`1..30`), and `14` Signature Shaders (`31..44`) in `packages/engine/gpu/shader_presets.blood` and `shader_styles.blood` | Native 11-pass HDR `Renderpearl` SPIR-V pipeline driven by a `512 B` `BSV2` packet (instant swap, no recompile) | Live on `26.4.1` Vulkan; Metal 3 SPIR-V to MSL 3.0 validated (live macOS capture pending) |
+| glsl PassGraph compiler | Multi-pass `.zip` archives under `shaders/` (`shaders.properties`, `block.properties`, `.vsh`/`.fsh`/`.gsh`) | Full `#include` expansion, option scanning, stage fallback resolution, `program.*.enabled`, and `CompiledPassGraph` | Live in `packages/core/glsl` |
+| glsl Vulkan 450 & `BSZP` v1 | Paired VS/FS stages from `compat.blood` (`vulkan.blood`, `vulkan_terrain.blood`, `vulkan_bundle.blood`) | Packs `std140` UBOs, compacts `set = 0` samplers, lowers `sampler2DShadow` to 4-tap PCF, adds `UberGpuBuffer` vertex pulling, and serializes `BSZP` v1 | Compiler live; `26.4.1` host runner in progress |
 
 ## 1. Shaderpack archive layout and ZIP safety bounds {#glsl-layout}
 

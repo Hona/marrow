@@ -603,7 +603,7 @@ priv fn mp_is_valid_wait_pred(k: str) -> bool {
 }
 
 priv fn mp_valid_state_fields() -> Vec<str> {
-    let v: Vec<str> = Vec.with_capacity<str>(16u64)
+    let v: Vec<str> = Vec.with_capacity<str>(24u64)
     v.push("clock_mode")
     v.push("quit_requested")
     v.push("splash_done")
@@ -612,6 +612,11 @@ priv fn mp_valid_state_fields() -> Vec<str> {
     v.push("in_world")
     v.push("abi_schema_hash")
     v.push("mc_version")
+    v.push("shader_profile")
+    v.push("shader_pack_id")
+    v.push("shader_look")
+    v.push("shader_split")
+    v.push("shader_peek")
     v.push("active_pack")
     v.push("dim")
     v.push("mod_count")

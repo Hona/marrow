@@ -27,6 +27,7 @@ priv fn audit_is_valid_group(g: str) -> bool {
         || g == "atmosphere"
         || g == "realistic"
         || g == "performance"
+        || g == "signature"
 }
 
 priv fn audit_is_valid_tonemap(tm: u32) -> bool {
@@ -34,6 +35,8 @@ priv fn audit_is_valid_tonemap(tm: u32) -> bool {
         || tm == TONEMAP_REINHARD_JODIE
         || tm == TONEMAP_UNCHARTED2
         || tm == TONEMAP_AGX
+        || tm == TONEMAP_AGX_PUNCHY
+        || tm == TONEMAP_PBR_NEUTRAL
 }
 
 priv fn audit_eq_icase(a: str, b: str) -> bool {
@@ -111,7 +114,7 @@ priv fn audit_build_frame() -> [u8; 4096] {
 }
 
 test "preset order is fixed because saved configs store the index" {
-    let ids: [str; 31] = [
+    let ids: [str; 45] = [
         "off", "complementary-reimagined", "complementary-unbound", "bsl-shaders",
         "photon-shader", "solas-shader", "bliss-shader", "makeup-ultra-fast-shaders",
         "rethinking-voxels", "mellow", "super-duper-vanilla", "insanity-shader",
@@ -120,8 +123,15 @@ test "preset order is fixed because saved configs store the index" {
         "vanillaa", "i-like-vanilla", "vanilla-plus-shader", "visual-vibrance",
         "noble", "bsl-shaders-classic", "shrimple", "bloop-shaders",
         "fastpbr", "lite-shaders", "clarityshader",
+        "solstice", "aetherblock", "sunlit-meadow", "neon-rain",
+        "sumi-e", "borealis", "cathode-98", "ashen-hollow",
+        "halcyon-35", "diorama", "comic-pop", "prism",
+        "mirage", "flashline",
     ]
-    assert PACK_COUNT == 31u32
+    assert LEGACY_PACK_COUNT == 31u32
+    assert SIGNATURE_PACK_START == 31u32
+    assert SIGNATURE_PACK_COUNT == 14u32
+    assert PACK_COUNT == 45u32
     let i: u32 = 0u32
     while i < PACK_COUNT {
         std.test.assert_eq("preset ${i}", pack_id(i), ids[i.to_u64()])
@@ -139,7 +149,7 @@ test "preset order is fixed because saved configs store the index" {
         i += 1u32
     }
 
-    let bad: [u32; 2] = [31u32, 0xFFFFFFFFu32]
+    let bad: [u32; 2] = [45u32, 0xFFFFFFFFu32]
     let bi: u64 = 0u64
     while bi < bad.len() {
         let e: PackEntry = pack_entry(bad[bi])
@@ -195,12 +205,12 @@ test "pack_ubo uploads finite, knob scaled values for every preset" {
         mi += 1u64
     }
 
-    // select_pack_logical clamps out-of-range indices to 30.
+    // select_pack_logical clamps out-of-range indices to 44.
     let st_hi: ShaderHostState = ShaderHostState.new()
-    select_pack_logical(mut st_hi, 31u32, true, true)
-    assert st_hi.active_pack == 30u32 && st_hi.committed_pack == 30u32
+    select_pack_logical(mut st_hi, 45u32, true, true)
+    assert st_hi.active_pack == 44u32 && st_hi.committed_pack == 44u32
     select_pack_logical(mut st_hi, 0xFFFFFFFFu32, false, true)
-    assert st_hi.active_pack == 30u32
+    assert st_hi.active_pack == 44u32
 }
 
 test "config round trips every preset, mode, and toggle and saves broken values clamped" {
@@ -267,7 +277,7 @@ test "config round trips every preset, mode, and toggle and saves broken values 
     let bad_enc: str = encode_config(bad)
     let bad_dec: ShaderHostState = ShaderHostState.new()
     decode_config(mut bad_dec, bad_enc)
-    assert bad_dec.committed_pack == 30u32 && bad_dec.active_pack == 30u32
+    assert bad_dec.committed_pack == 44u32 && bad_dec.active_pack == 44u32
     assert audit_near(bad_dec.exposure_mul, 0.25f32, 1.0e-5f32)
     assert audit_near(bad_dec.bloom_mul, 3.0f32, 1.0e-5f32)
     assert audit_near(bad_dec.sat_mul, 0.0f32, 1.0e-5f32)
@@ -320,16 +330,16 @@ test "config decoding clamps known keys and ignores malformed lines" {
     st.hover_dwell_sec = 0.08f32
     assert st.transition.active
     decode_config(mut st, "active_pack=18446744073709551615\ntransition_mode=18446744073709551615\n")
-    assert st.active_pack == 30u32 && st.committed_pack == 30u32 && st.prev_pack == 30u32
+    assert st.active_pack == 44u32 && st.committed_pack == 44u32 && st.prev_pack == 44u32
     assert st.hover_pack == -1i32 && st.hover_dwell_sec == 0.0f32
     assert !st.transition.active
     assert st.transition_mode == TRANS_FADE
 
-    // Exact boundary indices: 0 stays 0, 31 clamps to 30; mode 0 stays 0, 6 clamps to 5.
+    // Exact boundary indices: 0 stays 0, 45 clamps to 44; mode 0 stays 0, 6 clamps to 5.
     decode_config(mut st, "active_pack=0\ntransition_mode=0\n")
     assert st.active_pack == 0u32 && st.transition_mode == 0u8
-    decode_config(mut st, "active_pack=31\ntransition_mode=6\n")
-    assert st.active_pack == 30u32 && st.transition_mode == TRANS_FADE
+    decode_config(mut st, "active_pack=45\ntransition_mode=6\n")
+    assert st.active_pack == 44u32 && st.transition_mode == TRANS_FADE
 
     // BOM before a comment line still parses the following keys cleanly.
     let bom_c: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
@@ -491,7 +501,7 @@ test "set_knob clamps finite values and refuses anything else without marking th
         "exposure ",
         " exposure",
         "gamma",
-        "contrast",
+        "contrast_mul",
         "active_pack",
         "exposuré",
     ]

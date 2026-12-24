@@ -69,7 +69,7 @@ priv fn sh_t_hot_queries_zero_alloc(mut st: ShaderHostState, frame: [u8]) -> u32
 
 test "shader_host presets, config roundtrip, and zero-alloc steady queries" {
     let st: ShaderHostState = ShaderHostState.new()
-    assert pack_count() == 31u32
+    assert pack_count() == 45u32
     assert st.active_pack == 0u32 && st.committed_pack == 0u32
     assert should_skip_world_post(st)
     assert !has_pending_shaderpacks_scan(st)

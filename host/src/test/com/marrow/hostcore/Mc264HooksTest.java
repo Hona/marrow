@@ -665,10 +665,10 @@ public final class Mc264HooksTest {
         Class<?> clsClip = loader.loadClass("org.lwjgl.sdl.SDLClipboard");
         Class<?> clsMisc = loader.loadClass("org.lwjgl.sdl.SDLMisc");
 
-        // SDLVideo creation flags: preserve Vulkan bit, set HIDDEN | NOT_FOCUSABLE, clear fullscreen/grab/etc.
+        // SDLVideo creation flags: preserve Vulkan bit, set HIDDEN | BORDERLESS | NOT_FOCUSABLE, clear fullscreen/resizable/grab/etc.
         long vulkanBit = 0x10000000L;
         long inputFlags = vulkanBit | HostCoreAgent.SDL_WINDOW_HEADLESS_CLEAR_MASK;
-        long expectedFlags = vulkanBit | HostCoreAgent.SDL_WINDOW_HIDDEN | HostCoreAgent.SDL_WINDOW_NOT_FOCUSABLE;
+        long expectedFlags = vulkanBit | HostCoreAgent.SDL_WINDOW_HEADLESS_SET_MASK;
         check(Long.valueOf(101L).equals(clsVideo.getMethod("SDL_CreateWindow", CharSequence.class, int.class, int.class, long.class)
             .invoke(null, "MC", 854, 480, inputFlags)), "SDL_CreateWindow(CharSequence) returns handle");
         check(clsVideo.getField("lastFlags").getLong(null) == expectedFlags,
@@ -903,6 +903,10 @@ public final class Mc264HooksTest {
             }
             check(Long.valueOf(HostCoreAgent.SDL_WINDOW_HIDDEN).equals(realConsts.get("SDL_WINDOW_HIDDEN")),
                 "SDL_WINDOW_HIDDEN matches lwjgl-sdl.jar");
+            check(Long.valueOf(HostCoreAgent.SDL_WINDOW_BORDERLESS).equals(realConsts.get("SDL_WINDOW_BORDERLESS")),
+                "SDL_WINDOW_BORDERLESS matches lwjgl-sdl.jar");
+            check(Long.valueOf(HostCoreAgent.SDL_WINDOW_RESIZABLE).equals(realConsts.get("SDL_WINDOW_RESIZABLE")),
+                "SDL_WINDOW_RESIZABLE matches lwjgl-sdl.jar");
             check(Long.valueOf(HostCoreAgent.SDL_WINDOW_NOT_FOCUSABLE).equals(realConsts.get("SDL_WINDOW_NOT_FOCUSABLE")),
                 "SDL_WINDOW_NOT_FOCUSABLE matches lwjgl-sdl.jar");
             check(Long.valueOf(HostCoreAgent.SDL_WINDOW_FULLSCREEN).equals(realConsts.get("SDL_WINDOW_FULLSCREEN")),
@@ -4162,11 +4166,11 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 21, "expected 21 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 41,
-            "expected 41 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 42,
-            "expected 42 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 43, "expected 43 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 45,
+            "expected 45 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 46,
+            "expected 46 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 47, "expected 47 client target classes, got " + clientTargets.size());
         for (String cls : List.of(
             Mc264Hooks.CLS_ENTITY,
             Mc264Hooks.CLS_SERVER_PLAYER,
@@ -4199,6 +4203,14 @@ public final class Mc264HooksTest {
                 && hook.targetName().equals("onClientTagsUpdated")),
             "client hooks ClientPacketListener.handleUpdateTags tail");
         testHudAndBlockChangeMirrors();
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_RENDERER, false), "client targets LevelRenderer");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_RENDERER, true), "dedicated server skips LevelRenderer");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_EXTRACTOR, false), "client targets LevelExtractor");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_EXTRACTOR, true), "dedicated server skips LevelExtractor");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_RENDER_SYSTEM, false), "client targets RenderSystem");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_RENDER_SYSTEM, true), "dedicated server skips RenderSystem");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TEXTURE_ATLAS, false), "client targets TextureAtlas");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TEXTURE_ATLAS, true), "dedicated server skips TextureAtlas");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_GAME_NET, true), "server targets ServerGamePacketListenerImpl");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_GAME_NET, false), "client targets ServerGamePacketListenerImpl");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATIVE_MODE_TAB, true), "server targets CreativeModeTab");
@@ -4693,6 +4705,11 @@ public final class Mc264HooksTest {
                     check(exported.contains(sig), owner + " exports public static " + sig);
                 }
             }
+            Set<String> adapterExported = exportedByOwner.getOrDefault("com/marrow/mc264/Mc264Adapter", Set.of());
+            check(adapterExported.contains("onBloodstreamMainPass" + Mc264Hooks.DESC_BS_MAIN_PASS),
+                "Mc264Adapter exports public static onBloodstreamMainPass" + Mc264Hooks.DESC_BS_MAIN_PASS);
+            check(adapterExported.contains("onBloodstreamRedirectPipeline" + Mc264Hooks.DESC_BS_REDIRECT_PIPELINE),
+                "Mc264Adapter exports public static onBloodstreamRedirectPipeline" + Mc264Hooks.DESC_BS_REDIRECT_PIPELINE);
             testMc264AdapterRegistrationContract(adapterClass, am);
             // Deferred HOOK_CHUNK_GEN writes must never invoke Level/ServerLevel.setBlock (cascading worldgen).
             boolean sawDeferredApply = false;

@@ -105,6 +105,84 @@ pub struct ShaderHostState {
     pub fx_godrays: bool
     /// Enables subtle display-space edge vignette when `true`.
     pub fx_vignette: bool
+    /// User contrast multiplier (`0.5..2.0`, default `1.0`).
+    pub contrast_mul: f32
+    /// User shadow-boost multiplier (`0.0..2.0`, default `1.0`).
+    pub shadows_mul: f32
+    /// User godray intensity multiplier (`0.0..3.0`, default `1.0`).
+    pub godrays_mul: f32
+    /// User water-wave amplitude multiplier (`0.0..2.5`, default `1.0`).
+    pub water_waves_mul: f32
+    /// User foliage wind sway multiplier (`0.0..2.5`, default `1.0`).
+    pub wind_mul: f32
+    /// User RCAS sharpening multiplier (`0.0..2.0`, default `1.0`).
+    pub sharpen_mul: f32
+    /// User HDR emissive intensity multiplier (`0.0..3.0`, default `1.0`).
+    pub emissive_mul: f32
+    /// User colored-blocklight intensity multiplier (`0.0..3.0`, default `1.0`).
+    pub colored_light_mul: f32
+    /// Additive white-balance warmth offset (`-0.8..0.8`, default `0.0`).
+    pub warmth_add: f32
+    /// Surface wetness override (`-1.0` uses preset/weather, `0.0..1.0` overrides).
+    pub wetness_override: f32
+    /// Aurora intensity override (`-1.0` uses preset, `0.0..2.0` overrides).
+    pub aurora_override: f32
+    /// Contour ink outline override (`-1.0` uses preset, `0.0..2.0` overrides).
+    pub outline_override: f32
+    /// Film halation override (`-1.0` uses preset, `0.0..2.0` overrides).
+    pub halation_override: f32
+    /// Film grain override (`-1.0` uses preset, `0.0..2.0` overrides).
+    pub grain_override: f32
+    /// Depth-of-field focus distance in meters (`0.5..200.0`, default `12.0`).
+    pub dof_focus: f32
+    /// Depth-of-field aperture override (`0.0` uses preset, `0.0..1.0` overrides).
+    pub dof_aperture: f32
+    /// Enables directional shadow mapping when `true`.
+    pub fx_shadows: bool
+    /// Enables half-res GTAO / VBSSGI when `true`.
+    pub fx_gi: bool
+    /// Enables screen-space reflections when `true`.
+    pub fx_ssr: bool
+    /// Enables temporal anti-aliasing when `true`.
+    pub fx_taa: bool
+    /// Enables waving foliage and water vertices when `true`.
+    pub fx_waving: bool
+    /// Enables voxel flood-fill colored blocklight when `true`.
+    pub fx_colored_light: bool
+    /// Enables pixel-locked auto-bump and material PBR when `true`.
+    pub fx_pbr: bool
+    /// Enables automatic eye-adaptation exposure when `true`.
+    pub fx_auto_exposure: bool
+    /// Enables rain puddles and wet-surface ripples when `true`.
+    pub fx_puddles: bool
+    /// Enables solar lens flare when `true`.
+    pub fx_lens_flare: bool
+    /// Enables far-cascade shadow caching when `true`.
+    pub fx_shadow_cache: bool
+    /// Enables depth-of-field blur when `true`.
+    pub fx_dof: bool
+    /// Enables camera motion blur when `true`.
+    pub fx_motion_blur: bool
+    /// Enables the in-game GPU pass profiler HUD when `true`.
+    pub fx_profiler_hud: bool
+    /// Active Bloodstream v2 quality profile (`0..4`, default `2` = Artery).
+    pub profile: u8
+    /// Enables the live split-screen vanilla-vs-shader comparison wipe when `true`.
+    pub split_enabled: bool
+    /// Normalized split-screen wipe X position (`0.05..0.95`, default `0.5`).
+    pub split_pos: f32
+    /// Instant vanilla bypass while `true` (hold-to-peek).
+    pub peek_vanilla: bool
+    /// Photo Mode time-of-day override in ticks (`-1.0` live, else `0.0..24000.0`).
+    pub time_override: f32
+    /// Photo Mode rain/wetness override (`-1.0` live, else `0.0..1.0`).
+    pub weather_override: f32
+    /// Monotonic wrapping counter incremented on every config, pack, FX, or knob change.
+    pub state_seq: u32
+    /// Monotonic wrapping counter incremented only when active pack, Look, `.zip`, or profile changes.
+    pub pack_change_seq: u32
+    /// `true` once the Renderpearl host reports `bloodstream.v2_host=1`.
+    pub v2_host_ready: bool
     /// Active transition style (`0..5`, default `1` = Wipe).
     pub transition_mode: u8
     /// Active transition duration in milliseconds (`150..900`, default `420`).
@@ -299,6 +377,45 @@ pub fn ShaderHostState.new() -> ShaderHostState {
         fx_clouds: true,
         fx_godrays: true,
         fx_vignette: true,
+        contrast_mul: 1.0f32,
+        shadows_mul: 1.0f32,
+        godrays_mul: 1.0f32,
+        water_waves_mul: 1.0f32,
+        wind_mul: 1.0f32,
+        sharpen_mul: 1.0f32,
+        emissive_mul: 1.0f32,
+        colored_light_mul: 1.0f32,
+        warmth_add: 0.0f32,
+        wetness_override: -1.0f32,
+        aurora_override: -1.0f32,
+        outline_override: -1.0f32,
+        halation_override: -1.0f32,
+        grain_override: -1.0f32,
+        dof_focus: 12.0f32,
+        dof_aperture: 0.0f32,
+        fx_shadows: true,
+        fx_gi: true,
+        fx_ssr: true,
+        fx_taa: true,
+        fx_waving: true,
+        fx_colored_light: true,
+        fx_pbr: true,
+        fx_auto_exposure: true,
+        fx_puddles: true,
+        fx_lens_flare: true,
+        fx_shadow_cache: true,
+        fx_dof: false,
+        fx_motion_blur: false,
+        fx_profiler_hud: false,
+        profile: PROFILE_ARTERY,
+        split_enabled: false,
+        split_pos: 0.5f32,
+        peek_vanilla: false,
+        time_override: -1.0f32,
+        weather_override: -1.0f32,
+        state_seq: 0u32,
+        pack_change_seq: 0u32,
+        v2_host_ready: false,
         transition_mode: TRANS_WIPE,
         transition_ms: 420.0f32,
         hover_preview: true,
@@ -425,10 +542,42 @@ pub fn bs_active_pack_effective(st: ShaderHostState) -> u32 {
     }
 }
 
+/// Increments `st.state_seq` using wrapping `u32` arithmetic. Zero heap allocations.
+@overflow(wrap)
+pub fn bs_bump_state_seq(mut st: ShaderHostState) {
+    st.state_seq = st.state_seq + 1u32
+}
+
+/// Increments both `st.pack_change_seq` and `st.state_seq` using wrapping `u32` arithmetic.
+/// Zero heap allocations.
+@overflow(wrap)
+pub fn bs_bump_pack_seq(mut st: ShaderHostState) {
+    st.pack_change_seq = st.pack_change_seq + 1u32
+    st.state_seq = st.state_seq + 1u32
+}
+
+/// Advances `st.transition` by a single frame delta clamped to `[0.0, 0.25]` seconds
+/// and updates `st.trans_progress`. Zero heap allocations.
+pub fn bs_step_transition_frame(mut st: ShaderHostState, dt_sec: f32) -> f32 {
+    if !st.transition.active {
+        st.trans_progress = 1.0f32
+        return 1.0f32
+    }
+    if !std.f32.is_finite(dt_sec) || dt_sec <= 0.0f32 {
+        return st.trans_progress
+    }
+    let clamped_dt: f32 = if dt_sec > 0.25f32 { 0.25f32 } else { dt_sec }
+    st.trans_progress = math.clamp01(step_transition(mut st.transition, clamped_dt))
+    st.trans_progress
+}
+
 /// Switches the active shader preset in pure logic without touching OpenGL handles.
 /// Zero heap allocations; safe to call from `on_hud` and `SimHost` tests.
 pub fn select_pack_logical(mut st: ShaderHostState, idx: u32, commit: bool, instant: bool) {
     let target: u32 = clamp_pack_idx(idx)
+    let had_look: bool = st.active_look.is_some()
+    let had_zip: bool = st.active_zip_pack.is_some()
+    let prev_eff: u32 = bs_active_pack_effective(st)
     if commit {
         if st.committed_pack != target || st.committed_zip_pack.is_some() || st.committed_look.is_some() {
             st.dirty_config = true
@@ -453,10 +602,22 @@ pub fn select_pack_logical(mut st: ShaderHostState, idx: u32, commit: bool, inst
         st.last_pack_error = ""
     }
     if target == st.active_pack {
+        if had_look || had_zip {
+            st.prev_pack = prev_eff
+            if had_look {
+                let mode_l: u32 = if instant { 0u32 } else { st.transition_mode.to_u32() }
+                let dur_l: f32 = clamp_transition_ms(pr_sanitize_finite_f32(st.transition_ms, 420.0f32)) / 1000.0f32
+                start_transition(mut st.transition, prev_eff, target, dur_l, mode_l)
+                st.pending_gpu_retarget = false
+                st.trans_needs_capture = false
+                st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
+            }
+            bs_bump_pack_seq(mut st)
+        }
         return
     }
     let prev: u32 = st.active_pack
-    st.prev_pack = prev
+    st.prev_pack = if had_look || had_zip { prev_eff } else { prev }
     st.active_pack = target
     let mode: u32 = if instant { 0u32 } else { st.transition_mode.to_u32() }
     let dur: f32 = clamp_transition_ms(pr_sanitize_finite_f32(st.transition_ms, 420.0f32)) / 1000.0f32
@@ -477,6 +638,7 @@ pub fn select_pack_logical(mut st: ShaderHostState, idx: u32, commit: bool, inst
         st.trans_capture_pack = prev
     }
     st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
+    bs_bump_pack_seq(mut st)
 }
 
 /// Switches the active shader preset and seamlessly retargets any in-flight GPU
@@ -490,6 +652,9 @@ pub fn select_pack(
     instant: bool,
 ) {
     let target: u32 = clamp_pack_idx(idx)
+    let had_look: bool = st.active_look.is_some()
+    let had_zip: bool = st.active_zip_pack.is_some()
+    let prev_eff: u32 = bs_active_pack_effective(st)
     if commit {
         if st.committed_pack != target || st.committed_zip_pack.is_some() || st.committed_look.is_some() {
             st.dirty_config = true
@@ -514,10 +679,14 @@ pub fn select_pack(
         st.last_pack_error = ""
     }
     if target == st.active_pack {
+        if had_look || had_zip {
+            st.prev_pack = prev_eff
+            bs_bump_pack_seq(mut st)
+        }
         return
     }
     let prev: u32 = st.active_pack
-    st.prev_pack = prev
+    st.prev_pack = if had_look || had_zip { prev_eff } else { prev }
     st.active_pack = target
     let mode: u32 = if instant { 0u32 } else { st.transition_mode.to_u32() }
     let dur: f32 = clamp_transition_ms(pr_sanitize_finite_f32(st.transition_ms, 420.0f32)) / 1000.0f32
@@ -540,12 +709,206 @@ pub fn select_pack(
         }
     }
     st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
+    bs_bump_pack_seq(mut st)
 }
 
-/// Sets a named floating-point knob (`"exposure"`, `"bloom"`, `"saturation"`, `"fog"`,
-/// `"clouds"`, `"ao"`, `"transition_ms"`, `"transition_mode"`), clamping `val` into its
-/// valid range and marking `dirty_config = true`. Returns `false` for unknown keys or
-/// non-finite values.
+/// Selects a built-in preset (`0..44` or ASCII case-insensitive slug), an installed custom Look
+/// (`500..627`), or a registered external `.zip` pack (`1000+`). Returns `false` if `raw` does not
+/// resolve to a valid selection, leaving `st` unchanged.
+pub fn select_pack_by_id_or_index(mut st: ShaderHostState, raw: str, instant: bool) -> bool {
+    let s: str = raw.trim()
+    if s.is_empty() {
+        return false
+    }
+    if parse_u64_opt(s) is .Some(v) {
+        if v < PACK_COUNT.to_u64() {
+            select_pack_logical(mut st, v.to_u32(), true, instant)
+            return true
+        }
+        let look_base: u64 = BS_LOOK_PACK_ID_BASE.to_u64()
+        if v >= look_base && v < look_base + BS_MAX_CUSTOM_LOOKS {
+            return bs_select_custom_look_ex(mut st, (v - look_base).to_u32(), true, instant)
+        }
+        let zip_base: u64 = BS_ZIP_PACK_ID_BASE.to_u64()
+        if v >= zip_base && (v - zip_base) < st.zip_packs.len() {
+            let zidx: u32 = (v - zip_base).to_u32()
+            let was_same: bool = st.active_zip_pack == .Some(zidx)
+            if select_zip_pack(mut st, zidx, true) {
+                if !was_same {
+                    bs_bump_pack_seq(mut st)
+                }
+                return true
+            }
+        }
+        return false
+    }
+    if pack_index_by_id(s) is .Some(idx) {
+        select_pack_logical(mut st, idx, true, instant)
+        return true
+    }
+    false
+}
+
+/// Sets the active Bloodstream v2 quality profile (`0..4`, clamped).
+/// Bumps `pack_change_seq`, `state_seq`, and `dirty_config` when the profile changes.
+pub fn set_profile(mut st: ShaderHostState, p: u8) {
+    let cp: u8 = clamp_profile(p)
+    if st.profile != cp {
+        st.profile = cp
+        st.dirty_config = true
+        bs_bump_pack_seq(mut st)
+    }
+}
+
+/// Updates the live split-screen vanilla-vs-shader comparison wipe state and position (`0.05..0.95`).
+/// Non-finite `pos` preserves the existing `st.split_pos`.
+pub fn set_split(mut st: ShaderHostState, enabled: bool, pos: f32) {
+    let cp: f32 = if std.f32.is_finite(pos) { clamp_split_pos(pos) } else { st.split_pos }
+    if st.split_enabled != enabled || st.split_pos != cp {
+        st.split_enabled = enabled
+        st.split_pos = cp
+        bs_bump_state_seq(mut st)
+    }
+}
+
+/// Updates the instant vanilla peek bypass flag, bumping `state_seq` when it changes.
+pub fn set_peek(mut st: ShaderHostState, peek: bool) {
+    if st.peek_vanilla != peek {
+        st.peek_vanilla = peek
+        bs_bump_state_seq(mut st)
+    }
+}
+
+/// Updates `st.drawer_open`, bumping `state_seq` when it changes.
+pub fn set_drawer_open(mut st: ShaderHostState, open: bool) {
+    if st.drawer_open != open {
+        st.drawer_open = open
+        bs_bump_state_seq(mut st)
+    }
+}
+
+/// Updates the Photo Mode time-of-day override (`-1.0` live, else `0.0..24000.0` ticks).
+pub fn set_time_override(mut st: ShaderHostState, val: f32) {
+    let cv: f32 = clamp_time_override(val)
+    if st.time_override != cv {
+        st.time_override = cv
+        bs_bump_state_seq(mut st)
+    }
+}
+
+/// Updates the Photo Mode rain/wetness override (`-1.0` live, else `0.0..1.0`).
+pub fn set_weather_override(mut st: ShaderHostState, val: f32) {
+    let cv: f32 = clamp_weather_override(val)
+    if st.weather_override != cv {
+        st.weather_override = cv
+        bs_bump_state_seq(mut st)
+    }
+}
+
+/// Resets all user knob multipliers and additive/override knobs to their defaults,
+/// leaving transition preferences intact. Marks `dirty_config` and bumps `state_seq`.
+pub fn reset_knobs(mut st: ShaderHostState) {
+    st.exposure_mul = 1.0f32
+    st.bloom_mul = 1.0f32
+    st.sat_mul = 1.0f32
+    st.contrast_mul = 1.0f32
+    st.fog_mul = 1.0f32
+    st.clouds_mul = 1.0f32
+    st.ao_mul = 1.0f32
+    st.shadows_mul = 1.0f32
+    st.godrays_mul = 1.0f32
+    st.water_waves_mul = 1.0f32
+    st.wind_mul = 1.0f32
+    st.sharpen_mul = 1.0f32
+    st.emissive_mul = 1.0f32
+    st.colored_light_mul = 1.0f32
+    st.warmth_add = 0.0f32
+    st.wetness_override = -1.0f32
+    st.aurora_override = -1.0f32
+    st.outline_override = -1.0f32
+    st.halation_override = -1.0f32
+    st.grain_override = -1.0f32
+    st.dof_focus = 12.0f32
+    st.dof_aperture = 0.0f32
+    st.dirty_config = true
+    bs_bump_state_seq(mut st)
+}
+
+/// Sets a named Bloodstream FX toggle (matching `bloodstream.fx.<name>`).
+/// Returns `false` for unknown keys without modifying `st`. Marks `dirty_config` and
+/// bumps `state_seq` when the toggle value changes.
+pub fn set_fx(mut st: ShaderHostState, name: str, val: bool) -> bool {
+    let changed: bool = false
+    if name == "bloom" {
+        changed = st.fx_bloom != val
+        st.fx_bloom = val
+    } else if name == "clouds" {
+        changed = st.fx_clouds != val
+        st.fx_clouds = val
+    } else if name == "godrays" {
+        changed = st.fx_godrays != val
+        st.fx_godrays = val
+    } else if name == "vignette" {
+        changed = st.fx_vignette != val
+        st.fx_vignette = val
+    } else if name == "shadows" {
+        changed = st.fx_shadows != val
+        st.fx_shadows = val
+    } else if name == "gi" {
+        changed = st.fx_gi != val
+        st.fx_gi = val
+    } else if name == "ssr" {
+        changed = st.fx_ssr != val
+        st.fx_ssr = val
+    } else if name == "taa" {
+        changed = st.fx_taa != val
+        st.fx_taa = val
+    } else if name == "waving" {
+        changed = st.fx_waving != val
+        st.fx_waving = val
+    } else if name == "colored_light" {
+        changed = st.fx_colored_light != val
+        st.fx_colored_light = val
+    } else if name == "pbr" {
+        changed = st.fx_pbr != val
+        st.fx_pbr = val
+    } else if name == "auto_exposure" {
+        changed = st.fx_auto_exposure != val
+        st.fx_auto_exposure = val
+    } else if name == "puddles" {
+        changed = st.fx_puddles != val
+        st.fx_puddles = val
+    } else if name == "lens_flare" {
+        changed = st.fx_lens_flare != val
+        st.fx_lens_flare = val
+    } else if name == "shadow_cache" {
+        changed = st.fx_shadow_cache != val
+        st.fx_shadow_cache = val
+    } else if name == "dof" {
+        changed = st.fx_dof != val
+        st.fx_dof = val
+    } else if name == "motion_blur" {
+        changed = st.fx_motion_blur != val
+        st.fx_motion_blur = val
+    } else if name == "profiler_hud" {
+        changed = st.fx_profiler_hud != val
+        st.fx_profiler_hud = val
+    } else if name == "hover_preview" {
+        changed = st.hover_preview != val
+        st.hover_preview = val
+    } else {
+        return false
+    }
+    if changed {
+        st.dirty_config = true
+        bs_bump_state_seq(mut st)
+    }
+    true
+}
+
+/// Sets a named floating-point knob (matching `bloodstream.knob.<name>`), clamping `val`
+/// into its valid range, marking `dirty_config = true`, and bumping `state_seq`.
+/// Returns `false` for unknown keys or non-finite values. Zero heap allocations.
 pub fn set_knob(mut st: ShaderHostState, name: str, val: f32) -> bool {
     if !std.f32.is_finite(val) {
         return false
@@ -556,12 +919,44 @@ pub fn set_knob(mut st: ShaderHostState, name: str, val: f32) -> bool {
         st.bloom_mul = clamp_bloom(val)
     } else if name == "saturation" {
         st.sat_mul = clamp_sat(val)
+    } else if name == "contrast" {
+        st.contrast_mul = clamp_contrast(val)
     } else if name == "fog" {
         st.fog_mul = clamp_fog(val)
     } else if name == "clouds" {
         st.clouds_mul = clamp_clouds(val)
     } else if name == "ao" {
         st.ao_mul = clamp_ao(val)
+    } else if name == "shadows" {
+        st.shadows_mul = clamp_shadows(val)
+    } else if name == "godrays" {
+        st.godrays_mul = clamp_godrays(val)
+    } else if name == "water_waves" {
+        st.water_waves_mul = clamp_water_waves(val)
+    } else if name == "wind" {
+        st.wind_mul = clamp_wind(val)
+    } else if name == "sharpen" {
+        st.sharpen_mul = clamp_sharpen(val)
+    } else if name == "emissive" {
+        st.emissive_mul = clamp_emissive(val)
+    } else if name == "colored_light" {
+        st.colored_light_mul = clamp_colored_light(val)
+    } else if name == "warmth" {
+        st.warmth_add = clamp_warmth(val)
+    } else if name == "wetness" {
+        st.wetness_override = clamp_wetness_override(val)
+    } else if name == "aurora" {
+        st.aurora_override = clamp_style_override(val)
+    } else if name == "outline" {
+        st.outline_override = clamp_style_override(val)
+    } else if name == "halation" {
+        st.halation_override = clamp_style_override(val)
+    } else if name == "grain" {
+        st.grain_override = clamp_style_override(val)
+    } else if name == "dof_focus" {
+        st.dof_focus = clamp_dof_focus(val)
+    } else if name == "dof_aperture" {
+        st.dof_aperture = clamp_dof_aperture(val)
     } else if name == "transition_ms" {
         st.transition_ms = clamp_transition_ms(val)
     } else if name == "transition_mode" {
@@ -571,6 +966,7 @@ pub fn set_knob(mut st: ShaderHostState, name: str, val: f32) -> bool {
         return false
     }
     st.dirty_config = true
+    bs_bump_state_seq(mut st)
     true
 }
 

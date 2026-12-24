@@ -4,3 +4,4 @@ host/src/build-core.sh text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
 host/probe/build.ps1 text eol=lf
+host/src/compile-bs-shaders.ps1 text eol=lf

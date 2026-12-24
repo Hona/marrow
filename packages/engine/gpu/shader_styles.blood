@@ -1,0 +1,1809 @@
+namespace gpu
+
+// Pure CPU Bloodstream v2 style catalog, quality profiles, effective parameter
+// evaluators, and zero-allocation 512-byte `BSV2` binary state-packet encoder.
+// Zero GPU/OpenGL API calls, zero filesystem access, and zero heap allocations.
+
+/// Style mode: physically based rendering (default, Solstice, Aetherblock, Flashline).
+pub const STYLE_PBR: u32 = 0u32
+/// Style mode: cel-shaded painterly anime (Sunlit Meadow).
+pub const STYLE_CEL_PAINTERLY: u32 = 1u32
+/// Style mode: wet cyberpunk noir with anamorphic bloom (Neon Rain).
+pub const STYLE_NEON_RAIN: u32 = 2u32
+/// Style mode: ukiyo-e woodblock and ink wash (Sumi-e).
+pub const STYLE_SUMI_E: u32 = 3u32
+/// Style mode: arctic aurora and bioluminescence (Borealis).
+pub const STYLE_BOREALIS: u32 = 4u32
+/// Style mode: retro 5th-gen PSX dither and CRT (Cathode 98).
+pub const STYLE_CATHODE_98: u32 = 5u32
+/// Style mode: gothic blood moon eclipse (Ashen Hollow).
+pub const STYLE_ASHEN_HOLLOW: u32 = 6u32
+/// Style mode: analog 35mm cinema film (Halcyon 35mm).
+pub const STYLE_HALCYON_35: u32 = 7u32
+/// Style mode: tilt-shift miniature toybox (Diorama).
+pub const STYLE_DIORAMA: u32 = 8u32
+/// Style mode: graphic novel Ben-Day halftone (Comic Pop).
+pub const STYLE_COMIC_POP: u32 = 9u32
+/// Style mode: iridescent pastel dreamcore (Prism).
+pub const STYLE_PRISM: u32 = 10u32
+/// Style mode: scorched desert cinema with heat haze (Mirage).
+pub const STYLE_MIRAGE: u32 = 11u32
+/// Total number of `STYLE_*` modes (`0..11`).
+pub const STYLE_COUNT: u32 = 12u32
+
+/// Cloud mode: clouds disabled.
+pub const CLOUD_OFF: u32 = 0u32
+/// Cloud mode: 3D blocky voxel clouds.
+pub const CLOUD_BLOCKY: u32 = 1u32
+/// Cloud mode: Nubis volumetric cumulus and cirrus.
+pub const CLOUD_NUBIS: u32 = 2u32
+/// Cloud mode: painterly Ghibli-style cumulus.
+pub const CLOUD_PAINTERLY: u32 = 3u32
+/// Cloud mode: storm, stratified, or stylized wisps.
+pub const CLOUD_STORM: u32 = 4u32
+/// Total number of `CLOUD_*` modes (`0..4`).
+pub const CLOUD_COUNT: u32 = 5u32
+
+/// Sky mode: physical Rayleigh and Mie atmosphere.
+pub const SKY_PHYSICAL: u32 = 0u32
+/// Sky mode: vivid saturated daylight sky.
+pub const SKY_VIVID: u32 = 1u32
+/// Sky mode: soft pastel opal gradient sky.
+pub const SKY_PASTEL: u32 = 2u32
+/// Sky mode: gothic blood moon eclipse sky.
+pub const SKY_BLOOD_MOON: u32 = 3u32
+/// Sky mode: polar sky with sweeping aurora curtains and Milky Way.
+pub const SKY_ARCTIC_AURORA: u32 = 4u32
+/// Sky mode: moody cyberpunk smog noir sky.
+pub const SKY_SMOG_NOIR: u32 = 5u32
+/// Sky mode: ukiyo-e woodblock sky with vermilion sun.
+pub const SKY_WOODBLOCK: u32 = 6u32
+/// Sky mode: dusty amber scorched-desert sky.
+pub const SKY_DESERT_DUST: u32 = 7u32
+/// Total number of `SKY_*` modes (`0..7`).
+pub const SKY_COUNT: u32 = 8u32
+
+/// Water mode: realistic refracted and reflected water.
+pub const WATER_REALISTIC: u32 = 0u32
+/// Water mode: crisp stylized vanilla-plus water.
+pub const WATER_STYLIZED: u32 = 1u32
+/// Water mode: sparkling anime/painterly water.
+pub const WATER_ANIME: u32 = 2u32
+/// Water mode: woodblock indigo water with white crests.
+pub const WATER_WOODBLOCK: u32 = 3u32
+/// Water mode: iridescent spectral-dispersion water.
+pub const WATER_IRIDESCENT: u32 = 4u32
+/// Water mode: crisp glacial icy water.
+pub const WATER_ICY: u32 = 5u32
+/// Total number of `WATER_*` modes (`0..5`).
+pub const WATER_COUNT: u32 = 6u32
+
+/// Quality profile 0: ultra-fast competitive tier (`flash`).
+pub const PROFILE_FLASH: u8 = 0u8
+/// Quality profile 1: lightweight balanced tier (`pulse`).
+pub const PROFILE_PULSE: u8 = 1u8
+/// Quality profile 2: default 4-cascade tier (`artery`).
+pub const PROFILE_ARTERY: u8 = 2u8
+/// Quality profile 3: high-quality PCSS and colored-shadow tier (`crimson`).
+pub const PROFILE_CRIMSON: u8 = 3u8
+/// Quality profile 4: maximum-fidelity 4x2048 PCSS tier (`overdrive`).
+pub const PROFILE_OVERDRIVE: u8 = 4u8
+/// Total number of quality profiles (`0..4`).
+pub const PROFILE_COUNT: u8 = 5u8
+
+/// `CMD_MRHI_RESOURCE` sub-op for the inline `BSV2` state packet (matches `rhi.MRHI_RES_BLOODSTREAM_STATE`).
+pub const BSV2_SUBOP: u32 = 20u32
+/// Well-known 32-bit `MRHI` handle for the `BSV2` state packet (matches `rhi.MRHI_HANDLE_BLOODSTREAM_STATE`).
+pub const BSV2_HANDLE: u32 = 0x4000_0100u32
+/// Little-endian `"BSV2"` magic word stored at byte offset 8 of a `BSV2` packet.
+pub const BSV2_MAGIC: u32 = 0x3256_5342u32
+/// Current `BSV2` binary state-packet format version stored at byte offset 12.
+pub const BSV2_VERSION: u32 = 2u32
+/// Exact byte length of a `BSV2` binary state packet (128 x 4-byte words).
+pub const BSV2_PACKET_BYTES: u64 = 512u64
+
+/// `BSV2` flag bit 0: Bloodstream v2 engine is active (`0` = 100% vanilla bypass).
+pub const BSV2_FLAG_ACTIVE: u32 = 1u32 << 0u32
+/// `BSV2` flag bit 1: instant vanilla peek bypass is held.
+pub const BSV2_FLAG_PEEK_VANILLA: u32 = 1u32 << 1u32
+/// `BSV2` flag bit 2: live split-screen vanilla-vs-shader wipe is enabled.
+pub const BSV2_FLAG_SPLIT_ENABLED: u32 = 1u32 << 2u32
+/// `BSV2` flag bit 3: the `B` shader drawer is currently open.
+pub const BSV2_FLAG_DRAWER_OPEN: u32 = 1u32 << 3u32
+/// `BSV2` flag bit 4: an animated pack-swap transition sweep is in flight.
+pub const BSV2_FLAG_TRANS_ACTIVE: u32 = 1u32 << 4u32
+/// `BSV2` flag bit 5: the active selection is an external `.zip` shaderpack.
+pub const BSV2_FLAG_IS_ZIP_PACK: u32 = 1u32 << 5u32
+/// `BSV2` flag bit 6: HDR bloom enabled.
+pub const BSV2_FLAG_FX_BLOOM: u32 = 1u32 << 6u32
+/// `BSV2` flag bit 7: volumetric/blocky/painterly clouds enabled.
+pub const BSV2_FLAG_FX_CLOUDS: u32 = 1u32 << 7u32
+/// `BSV2` flag bit 8: volumetric godrays / sun shafts enabled.
+pub const BSV2_FLAG_FX_GODRAYS: u32 = 1u32 << 8u32
+/// `BSV2` flag bit 9: display-space vignette enabled.
+pub const BSV2_FLAG_FX_VIGNETTE: u32 = 1u32 << 9u32
+/// `BSV2` flag bit 10: directional shadow map enabled.
+pub const BSV2_FLAG_FX_SHADOWS: u32 = 1u32 << 10u32
+/// `BSV2` flag bit 11: half-res GTAO / VBSSGI enabled.
+pub const BSV2_FLAG_FX_GI: u32 = 1u32 << 11u32
+/// `BSV2` flag bit 12: screen-space reflections enabled.
+pub const BSV2_FLAG_FX_SSR: u32 = 1u32 << 12u32
+/// `BSV2` flag bit 13: temporal anti-aliasing enabled.
+pub const BSV2_FLAG_FX_TAA: u32 = 1u32 << 13u32
+/// `BSV2` flag bit 14: waving foliage and water vertices enabled.
+pub const BSV2_FLAG_FX_WAVING: u32 = 1u32 << 14u32
+/// `BSV2` flag bit 15: voxel flood-fill colored blocklight enabled.
+pub const BSV2_FLAG_FX_COLORED_LIGHT: u32 = 1u32 << 15u32
+/// `BSV2` flag bit 16: pixel-locked auto-bump and material PBR enabled.
+pub const BSV2_FLAG_FX_PBR: u32 = 1u32 << 16u32
+/// `BSV2` flag bit 17: automatic eye-adaptation exposure enabled.
+pub const BSV2_FLAG_FX_AUTO_EXPOSURE: u32 = 1u32 << 17u32
+/// `BSV2` flag bit 18: rain puddles and wet-surface ripples enabled.
+pub const BSV2_FLAG_FX_PUDDLES: u32 = 1u32 << 18u32
+/// `BSV2` flag bit 19: subtle solar lens flare enabled.
+pub const BSV2_FLAG_FX_LENS_FLARE: u32 = 1u32 << 19u32
+/// `BSV2` flag bit 20: far-cascade shadow caching enabled.
+pub const BSV2_FLAG_FX_SHADOW_CACHE: u32 = 1u32 << 20u32
+/// `BSV2` flag bit 21: depth-of-field blur enabled.
+pub const BSV2_FLAG_FX_DOF: u32 = 1u32 << 21u32
+/// `BSV2` flag bit 22: camera motion blur enabled.
+pub const BSV2_FLAG_FX_MOTION_BLUR: u32 = 1u32 << 22u32
+/// `BSV2` flag bit 23: in-game GPU pass profiler HUD enabled.
+pub const BSV2_FLAG_FX_PROFILER_HUD: u32 = 1u32 << 23u32
+
+/// Static rendering budget table entry for one Bloodstream v2 quality profile (`0..4`).
+@derive(Copy, Eq)
+pub struct QualityProfileSpec {
+    /// Profile identifier (`0..4`).
+    pub id: u8
+    /// Shadow atlas width in texels.
+    pub shadow_atlas_w: u32
+    /// Shadow atlas height in texels.
+    pub shadow_atlas_h: u32
+    /// Number of linear texel-snapped orthographic shadow cascades (`1`, `2`, or `4`).
+    pub cascades: u32
+    /// Maximum directional shadow distance in meters.
+    pub shadow_dist_m: f32
+    /// Per-cascade world-space radii in meters (`[r0, r1, r2, r3]`).
+    pub shadow_splits: [f32; 4]
+    /// PCF or PCSS shadow filter tap count.
+    pub shadow_taps: u32
+    /// `true` when variable-penumbra PCSS filtering is active.
+    pub use_pcss: bool
+    /// `true` when screen-space contact shadows are enabled.
+    pub use_contact_shadow: bool
+    /// `true` when entities and block entities cast directional shadows.
+    pub entity_shadows: bool
+    /// `true` when translucent colored shadows (stained glass, water, ice) are rendered.
+    pub color_shadows: bool
+    /// Colored translucent shadow-map side length in texels (`0` when disabled).
+    pub color_shadow_res: u32
+    /// `true` when the half-res GTAO/VBSSGI pass runs (`false` uses fast 4-tap AO).
+    pub gi_enabled: bool
+    /// Horizon slice count for GTAO/VBSSGI.
+    pub gi_slices: u32
+    /// Steps per slice for GTAO/VBSSGI.
+    pub gi_steps: u32
+    /// Ray-march step count for volumetric clouds.
+    pub cloud_steps: u32
+    /// Ray-march step count for volumetric fog (`0` uses analytic fog).
+    pub vol_steps: u32
+    /// Ray-march step count for screen-space reflections.
+    pub ssr_steps: u32
+    /// Number of active bloom downsample/upsample pyramid levels.
+    pub bloom_levels: u32
+    /// `true` when temporal anti-aliasing is enabled by default for this profile.
+    pub taa_enabled: bool
+}
+
+/// Clamps a raw quality profile ID into `0..=PROFILE_OVERDRIVE`.
+pub fn clamp_profile(p: u8) -> u8 {
+    if p >= PROFILE_COUNT { PROFILE_OVERDRIVE } else { p }
+}
+
+/// Returns the lowercase slug identifier for quality profile `p` (clamped to `0..4`).
+pub fn profile_id(p: u8) -> str {
+    match clamp_profile(p) {
+        0u8 => "flash",
+        1u8 => "pulse",
+        2u8 => "artery",
+        3u8 => "crimson",
+        _ => "overdrive",
+    }
+}
+
+/// Returns the human-readable display name for quality profile `p` (clamped to `0..4`).
+pub fn profile_name(p: u8) -> str {
+    match clamp_profile(p) {
+        0u8 => "Flash",
+        1u8 => "Pulse",
+        2u8 => "Artery",
+        3u8 => "Crimson",
+        _ => "Overdrive",
+    }
+}
+
+/// Parses a quality profile from `"0".."4"` or an ASCII case-insensitive slug
+/// (`"flash"`, `"pulse"`, `"artery"`, `"crimson"`, `"overdrive"`).
+pub fn parse_profile(raw: str) -> Option<u8> {
+    let s: str = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if s == "0" || eq_icase_lower(s, "flash") {
+        .Some(PROFILE_FLASH)
+    } else if s == "1" || eq_icase_lower(s, "pulse") {
+        .Some(PROFILE_PULSE)
+    } else if s == "2" || eq_icase_lower(s, "artery") {
+        .Some(PROFILE_ARTERY)
+    } else if s == "3" || eq_icase_lower(s, "crimson") {
+        .Some(PROFILE_CRIMSON)
+    } else if s == "4" || eq_icase_lower(s, "overdrive") {
+        .Some(PROFILE_OVERDRIVE)
+    } else {
+        .None
+    }
+}
+
+/// Returns the `QualityProfileSpec` for profile `p` (clamped to `0..4`).
+pub fn profile_spec(p: u8) -> QualityProfileSpec {
+    match clamp_profile(p) {
+        0u8 => QualityProfileSpec {
+            id: PROFILE_FLASH,
+            shadow_atlas_w: 1024u32,
+            shadow_atlas_h: 1024u32,
+            cascades: 1u32,
+            shadow_dist_m: 96.0f32,
+            shadow_splits: [96.0f32, 96.0f32, 96.0f32, 96.0f32],
+            shadow_taps: 4u32,
+            use_pcss: false,
+            use_contact_shadow: false,
+            entity_shadows: false,
+            color_shadows: false,
+            color_shadow_res: 0u32,
+            gi_enabled: false,
+            gi_slices: 0u32,
+            gi_steps: 0u32,
+            cloud_steps: 6u32,
+            vol_steps: 0u32,
+            ssr_steps: 6u32,
+            bloom_levels: 3u32,
+            taa_enabled: false,
+        },
+        1u8 => QualityProfileSpec {
+            id: PROFILE_PULSE,
+            shadow_atlas_w: 2048u32,
+            shadow_atlas_h: 2048u32,
+            cascades: 1u32,
+            shadow_dist_m: 128.0f32,
+            shadow_splits: [128.0f32, 128.0f32, 128.0f32, 128.0f32],
+            shadow_taps: 8u32,
+            use_pcss: false,
+            use_contact_shadow: false,
+            entity_shadows: false,
+            color_shadows: false,
+            color_shadow_res: 0u32,
+            gi_enabled: true,
+            gi_slices: 1u32,
+            gi_steps: 4u32,
+            cloud_steps: 10u32,
+            vol_steps: 8u32,
+            ssr_steps: 12u32,
+            bloom_levels: 5u32,
+            taa_enabled: true,
+        },
+        2u8 => QualityProfileSpec {
+            id: PROFILE_ARTERY,
+            shadow_atlas_w: 2048u32,
+            shadow_atlas_h: 2048u32,
+            cascades: 4u32,
+            shadow_dist_m: 192.0f32,
+            shadow_splits: [20.0f32, 52.0f32, 112.0f32, 192.0f32],
+            shadow_taps: 12u32,
+            use_pcss: false,
+            use_contact_shadow: true,
+            entity_shadows: true,
+            color_shadows: false,
+            color_shadow_res: 0u32,
+            gi_enabled: true,
+            gi_slices: 2u32,
+            gi_steps: 4u32,
+            cloud_steps: 14u32,
+            vol_steps: 12u32,
+            ssr_steps: 16u32,
+            bloom_levels: 5u32,
+            taa_enabled: true,
+        },
+        3u8 => QualityProfileSpec {
+            id: PROFILE_CRIMSON,
+            shadow_atlas_w: 4096u32,
+            shadow_atlas_h: 2048u32,
+            cascades: 2u32,
+            shadow_dist_m: 192.0f32,
+            shadow_splits: [38.0f32, 192.0f32, 192.0f32, 192.0f32],
+            shadow_taps: 16u32,
+            use_pcss: true,
+            use_contact_shadow: true,
+            entity_shadows: true,
+            color_shadows: true,
+            color_shadow_res: 1024u32,
+            gi_enabled: true,
+            gi_slices: 2u32,
+            gi_steps: 6u32,
+            cloud_steps: 20u32,
+            vol_steps: 16u32,
+            ssr_steps: 24u32,
+            bloom_levels: 5u32,
+            taa_enabled: true,
+        },
+        _ => QualityProfileSpec {
+            id: PROFILE_OVERDRIVE,
+            shadow_atlas_w: 4096u32,
+            shadow_atlas_h: 4096u32,
+            cascades: 4u32,
+            shadow_dist_m: 288.0f32,
+            shadow_splits: [24.0f32, 64.0f32, 144.0f32, 288.0f32],
+            shadow_taps: 24u32,
+            use_pcss: true,
+            use_contact_shadow: true,
+            entity_shadows: true,
+            color_shadows: true,
+            color_shadow_res: 1024u32,
+            gi_enabled: true,
+            gi_slices: 3u32,
+            gi_steps: 8u32,
+            cloud_steps: 28u32,
+            vol_steps: 24u32,
+            ssr_steps: 32u32,
+            bloom_levels: 5u32,
+            taa_enabled: true,
+        },
+    }
+}
+
+/// Copy-only 64-scalar (`sp0..sp15`, 256 bytes) Bloodstream v2 rendering style descriptor
+/// packed directly into `BSV2` bytes `176..431` and copied into `BsFrameUbo.sp[0..15]`.
+@derive(Copy)
+pub struct StyleParams {
+    /// `sp0.x`: active `STYLE_*` mode (`0..11`).
+    pub style_mode: u32
+    /// `sp0.y`: active `CLOUD_*` mode (`0..4`).
+    pub cloud_mode: u32
+    /// `sp0.z`: active `SKY_*` mode (`0..7`).
+    pub sky_mode: u32
+    /// `sp0.w`: active `WATER_*` mode (`0..5`).
+    pub water_mode: u32
+    /// `sp1.x`: directional shadow penumbra softness multiplier.
+    pub shadow_softness: f32
+    /// `sp1.y`: subsurface scattering strength for foliage, snow, ice, and clay.
+    pub sss_strength: f32
+    /// `sp1.z`: material PBR specular and pixel-locked auto-bump strength.
+    pub pbr_strength: f32
+    /// `sp1.w`: HDR emissive block and glowing-ore intensity multiplier.
+    pub emissive_boost: f32
+    /// `sp2.x`: voxel flood-fill colored blocklight intensity multiplier.
+    pub colored_light_strength: f32
+    /// `sp2.y`: forced surface wetness (`< 0.0` uses live rain, `0.0..1.0` overrides).
+    pub wetness_override: f32
+    /// `sp2.z`: aurora borealis curtain intensity.
+    pub aurora_strength: f32
+    /// `sp2.w`: night starfield and Milky Way intensity.
+    pub star_strength: f32
+    /// `sp3.x`: bioluminescent flora and crystal glow multiplier.
+    pub biolum_strength: f32
+    /// `sp3.y`: depth/normal/face contour ink outline strength (`0.0` off).
+    pub outline_strength: f32
+    /// `sp3.z`: cel-shading quantization band count (`0.0` off).
+    pub cel_bands: f32
+    /// `sp3.w`: Kuwahara painterly filter radius (`0.0` off, else `2.0..5.0`).
+    pub kuwahara_radius: f32
+    /// `sp4.x`: contour ink outline red channel.
+    pub outline_r: f32
+    /// `sp4.y`: contour ink outline green channel.
+    pub outline_g: f32
+    /// `sp4.z`: contour ink outline blue channel.
+    pub outline_b: f32
+    /// `sp4.w`: shadow cross-hatching intensity (`0.0` off).
+    pub hatch_strength: f32
+    /// `sp5.x`: washi/print paper grain intensity (`0.0` off).
+    pub paper_grain: f32
+    /// `sp5.y`: angled Ben-Day halftone dot intensity (`0.0` off).
+    pub halftone_strength: f32
+    /// `sp5.z`: retro pixelation scale (`<= 1.0` off).
+    pub pixelate_scale: f32
+    /// `sp5.w`: ordered Bayer dither bit depth (`0.0` off, else `2.0..6.0`).
+    pub dither_bits: f32
+    /// `sp6.x`: CRT scanline/aperture-grille intensity (`0.0` off).
+    pub crt_strength: f32
+    /// `sp6.y`: red-orange 35mm film halation strength (`0.0` off).
+    pub halation_strength: f32
+    /// `sp6.z`: horizontal anamorphic bloom streak amount (`0.0` off).
+    pub anamorphic_bloom: f32
+    /// `sp6.w`: chromatic aberration / print-registration offset (`0.0` off).
+    pub chroma_aberration: f32
+    /// `sp7.x`: organic analog film grain intensity (`0.0` off).
+    pub film_grain: f32
+    /// `sp7.y`: tilt-shift miniature blur strength (`0.0` off).
+    pub dof_tilt_shift: f32
+    /// `sp7.z`: depth-of-field focus distance in meters.
+    pub dof_focus_dist: f32
+    /// `sp7.w`: depth-of-field aperture strength (`0.0` off).
+    pub dof_aperture: f32
+    /// `sp8.x`: animated depth-aware heat-haze distortion strength (`0.0` off).
+    pub heat_haze: f32
+    /// `sp8.y`: thin-film iridescence and spectral dispersion strength (`0.0` off).
+    pub iridescence: f32
+    /// `sp8.z`: solar lens flare intensity (`0.0` off).
+    pub lens_flare: f32
+    /// `sp8.w`: RCAS post-tonemap sharpening strength.
+    pub sharpen: f32
+    /// `sp9.x`: low-light Purkinje blue-shift strength.
+    pub purkinje: f32
+    /// `sp9.y`: water surface wave amplitude multiplier.
+    pub water_wave_amp: f32
+    /// `sp9.z`: water optical clarity (`0.0` murky, `1.0` crystal clear).
+    pub water_clarity: f32
+    /// `sp9.w`: shoreline and wave-crest water foam intensity.
+    pub water_foam: f32
+    /// `sp10.x`: underwater projected caustics intensity.
+    pub water_caustics: f32
+    /// `sp10.y`: low-lying exponential height-fog density.
+    pub height_fog_density: f32
+    /// `sp10.z`: world-space Y reference elevation for height fog.
+    pub height_fog_y: f32
+    /// `sp10.w`: foliage and plant wind sway multiplier.
+    pub wind_strength: f32
+    /// `sp11.x`: rendered solar disc angular size multiplier.
+    pub sun_size: f32
+    /// `sp11.y`: rendered lunar disc angular size multiplier.
+    pub moon_size: f32
+    /// `sp11.z`: Fresnel silhouette rim-light intensity.
+    pub rim_strength: f32
+    /// `sp11.w`: auto-exposure EV bias offset.
+    pub auto_exposure_bias: f32
+    /// `sp12.x`: silhouette rim-light red channel.
+    pub rim_r: f32
+    /// `sp12.y`: silhouette rim-light green channel.
+    pub rim_g: f32
+    /// `sp12.z`: silhouette rim-light blue channel.
+    pub rim_b: f32
+    /// `sp12.w`: sky-colored shadow tint blend strength.
+    pub shadow_tint_strength: f32
+    /// `sp13.x`: split-tone shadow tint red channel (`1.0` neutral).
+    pub split_shadow_r: f32
+    /// `sp13.y`: split-tone shadow tint green channel (`1.0` neutral).
+    pub split_shadow_g: f32
+    /// `sp13.z`: split-tone shadow tint blue channel (`1.0` neutral).
+    pub split_shadow_b: f32
+    /// `sp13.w`: split-tone balance / blend factor (`0.0` neutral).
+    pub split_balance: f32
+    /// `sp14.x`: split-tone highlight tint red channel (`1.0` neutral).
+    pub split_high_r: f32
+    /// `sp14.y`: split-tone highlight tint green channel (`1.0` neutral).
+    pub split_high_g: f32
+    /// `sp14.z`: split-tone highlight tint blue channel (`1.0` neutral).
+    pub split_high_b: f32
+    /// `sp14.w`: volumetric cloud coverage fraction (`0.0..1.0`).
+    pub cloud_coverage: f32
+    /// `sp15.x`: volumetric cloud layer thickness/height scale.
+    pub cloud_height_scale: f32
+    /// `sp15.y`: Henyey-Greenstein Mie forward-scattering anisotropy `g`.
+    pub fog_mie_g: f32
+    /// `sp15.z`: ambient skylight fill multiplier.
+    pub ambient_boost: f32
+    /// `sp15.w`: 1-bounce screen-space GI contribution multiplier.
+    pub gi_strength: f32
+}
+
+/// Returns neutral baseline `StyleParams` suitable for `Off` and as a base for curated presets.
+pub fn default_style() -> StyleParams {
+    StyleParams {
+        style_mode: STYLE_PBR,
+        cloud_mode: CLOUD_NUBIS,
+        sky_mode: SKY_PHYSICAL,
+        water_mode: WATER_REALISTIC,
+        shadow_softness: 1.0f32,
+        sss_strength: 1.0f32,
+        pbr_strength: 1.0f32,
+        emissive_boost: 1.0f32,
+        colored_light_strength: 1.0f32,
+        wetness_override: -1.0f32,
+        aurora_strength: 0.0f32,
+        star_strength: 1.0f32,
+        biolum_strength: 0.0f32,
+        outline_strength: 0.0f32,
+        cel_bands: 0.0f32,
+        kuwahara_radius: 0.0f32,
+        outline_r: 0.08f32,
+        outline_g: 0.07f32,
+        outline_b: 0.07f32,
+        hatch_strength: 0.0f32,
+        paper_grain: 0.0f32,
+        halftone_strength: 0.0f32,
+        pixelate_scale: 1.0f32,
+        dither_bits: 0.0f32,
+        crt_strength: 0.0f32,
+        halation_strength: 0.0f32,
+        anamorphic_bloom: 0.0f32,
+        chroma_aberration: 0.0f32,
+        film_grain: 0.0f32,
+        dof_tilt_shift: 0.0f32,
+        dof_focus_dist: 12.0f32,
+        dof_aperture: 0.0f32,
+        heat_haze: 0.0f32,
+        iridescence: 0.0f32,
+        lens_flare: 0.2f32,
+        sharpen: 0.3f32,
+        purkinje: 0.25f32,
+        water_wave_amp: 1.0f32,
+        water_clarity: 0.72f32,
+        water_foam: 0.55f32,
+        water_caustics: 0.75f32,
+        height_fog_density: 0.08f32,
+        height_fog_y: 68.0f32,
+        wind_strength: 1.0f32,
+        sun_size: 1.0f32,
+        moon_size: 1.0f32,
+        rim_strength: 0.0f32,
+        auto_exposure_bias: 0.0f32,
+        rim_r: 1.0f32,
+        rim_g: 1.0f32,
+        rim_b: 1.0f32,
+        shadow_tint_strength: 0.45f32,
+        split_shadow_r: 1.0f32,
+        split_shadow_g: 1.0f32,
+        split_shadow_b: 1.0f32,
+        split_balance: 0.0f32,
+        split_high_r: 1.0f32,
+        split_high_g: 1.0f32,
+        split_high_b: 1.0f32,
+        cloud_coverage: 0.48f32,
+        cloud_height_scale: 1.0f32,
+        fog_mie_g: 0.68f32,
+        ambient_boost: 1.0f32,
+        gi_strength: 1.0f32,
+    }
+}
+
+priv fn off_style() -> StyleParams {
+    let s: StyleParams = default_style()
+    s.cloud_mode = CLOUD_OFF
+    s.sss_strength = 0.0f32
+    s.pbr_strength = 0.0f32
+    s.lens_flare = 0.0f32
+    s.sharpen = 0.0f32
+    s.purkinje = 0.0f32
+    s.height_fog_density = 0.0f32
+    s.wind_strength = 0.0f32
+    s.shadow_tint_strength = 0.0f32
+    s.cloud_coverage = 0.0f32
+    s.gi_strength = 0.0f32
+    s
+}
+
+priv fn signature_style(idx: u32) -> StyleParams {
+    let s: StyleParams = default_style()
+    if idx == 31u32 {
+        // Solstice: photoreal HDR flagship
+        s.style_mode = STYLE_PBR
+        s.cloud_mode = CLOUD_NUBIS
+        s.sky_mode = SKY_PHYSICAL
+        s.water_mode = WATER_REALISTIC
+        s.shadow_softness = 1.05f32
+        s.sss_strength = 1.15f32
+        s.pbr_strength = 1.10f32
+        s.emissive_boost = 1.15f32
+        s.colored_light_strength = 1.25f32
+        s.star_strength = 1.20f32
+        s.lens_flare = 0.28f32
+        s.sharpen = 0.48f32
+        s.purkinje = 0.30f32
+        s.water_wave_amp = 1.0f32
+        s.water_clarity = 0.78f32
+        s.water_foam = 0.58f32
+        s.water_caustics = 0.65f32
+        s.height_fog_density = 0.14f32
+        s.height_fog_y = 68.0f32
+        s.wind_strength = 1.0f32
+        s.shadow_tint_strength = 0.50f32
+        s.cloud_coverage = 0.50f32
+        s.cloud_height_scale = 1.15f32
+        s.fog_mie_g = 0.74f32
+        s.ambient_boost = 1.02f32
+        s.gi_strength = 1.20f32
+    } else if idx == 32u32 {
+        // Aetherblock: blocky vanilla+ flagship with glowing ores
+        s.style_mode = STYLE_PBR
+        s.cloud_mode = CLOUD_BLOCKY
+        s.sky_mode = SKY_VIVID
+        s.water_mode = WATER_STYLIZED
+        s.shadow_softness = 0.85f32
+        s.sss_strength = 1.05f32
+        s.pbr_strength = 0.80f32
+        s.emissive_boost = 1.65f32
+        s.colored_light_strength = 1.35f32
+        s.aurora_strength = 0.35f32
+        s.star_strength = 1.25f32
+        s.biolum_strength = 0.45f32
+        s.lens_flare = 0.18f32
+        s.sharpen = 0.42f32
+        s.water_wave_amp = 0.75f32
+        s.water_clarity = 0.86f32
+        s.water_foam = 0.72f32
+        s.water_caustics = 0.68f32
+        s.height_fog_density = 0.06f32
+        s.wind_strength = 0.90f32
+        s.sun_size = 1.15f32
+        s.moon_size = 1.15f32
+        s.shadow_tint_strength = 0.48f32
+        s.cloud_coverage = 0.58f32
+        s.cloud_height_scale = 1.0f32
+        s.fog_mie_g = 0.66f32
+        s.ambient_boost = 1.10f32
+        s.gi_strength = 1.0f32
+    } else if idx == 33u32 {
+        // Sunlit Meadow: Ghibli/anime painterly
+        s.style_mode = STYLE_CEL_PAINTERLY
+        s.cloud_mode = CLOUD_PAINTERLY
+        s.sky_mode = SKY_VIVID
+        s.water_mode = WATER_ANIME
+        s.shadow_softness = 0.70f32
+        s.sss_strength = 1.35f32
+        s.pbr_strength = 0.45f32
+        s.emissive_boost = 1.20f32
+        s.colored_light_strength = 1.10f32
+        s.star_strength = 1.30f32
+        s.outline_strength = 0.38f32
+        s.cel_bands = 3.0f32
+        s.kuwahara_radius = 2.0f32
+        s.outline_r = 0.24f32
+        s.outline_g = 0.16f32
+        s.outline_b = 0.11f32
+        s.paper_grain = 0.10f32
+        s.lens_flare = 0.25f32
+        s.sharpen = 0.18f32
+        s.purkinje = 0.15f32
+        s.water_wave_amp = 0.68f32
+        s.water_clarity = 0.88f32
+        s.water_foam = 0.82f32
+        s.water_caustics = 0.95f32
+        s.height_fog_density = 0.10f32
+        s.wind_strength = 1.35f32
+        s.sun_size = 1.25f32
+        s.rim_strength = 0.30f32
+        s.rim_r = 1.0f32
+        s.rim_g = 0.95f32
+        s.rim_b = 0.76f32
+        s.shadow_tint_strength = 0.82f32
+        s.split_shadow_r = 0.86f32
+        s.split_shadow_g = 0.90f32
+        s.split_shadow_b = 1.10f32
+        s.split_balance = 0.20f32
+        s.split_high_r = 1.06f32
+        s.split_high_g = 1.02f32
+        s.split_high_b = 0.90f32
+        s.cloud_coverage = 0.54f32
+        s.cloud_height_scale = 1.45f32
+        s.fog_mie_g = 0.72f32
+        s.ambient_boost = 1.22f32
+        s.gi_strength = 0.90f32
+    } else if idx == 34u32 {
+        // Neon Rain: cyberpunk noir
+        s.style_mode = STYLE_NEON_RAIN
+        s.cloud_mode = CLOUD_STORM
+        s.sky_mode = SKY_SMOG_NOIR
+        s.water_mode = WATER_REALISTIC
+        s.shadow_softness = 1.30f32
+        s.sss_strength = 0.65f32
+        s.pbr_strength = 1.45f32
+        s.emissive_boost = 2.10f32
+        s.colored_light_strength = 2.30f32
+        s.wetness_override = 0.92f32
+        s.star_strength = 0.25f32
+        s.biolum_strength = 0.75f32
+        s.halation_strength = 0.45f32
+        s.anamorphic_bloom = 0.80f32
+        s.chroma_aberration = 0.22f32
+        s.film_grain = 0.16f32
+        s.lens_flare = 0.40f32
+        s.sharpen = 0.45f32
+        s.purkinje = 0.35f32
+        s.water_wave_amp = 0.85f32
+        s.water_clarity = 0.42f32
+        s.water_foam = 0.40f32
+        s.water_caustics = 0.35f32
+        s.height_fog_density = 0.42f32
+        s.height_fog_y = 74.0f32
+        s.wind_strength = 1.40f32
+        s.rim_strength = 0.38f32
+        s.rim_r = 0.32f32
+        s.rim_g = 0.88f32
+        s.rim_b = 1.0f32
+        s.auto_exposure_bias = 0.20f32
+        s.shadow_tint_strength = 0.65f32
+        s.split_shadow_r = 0.76f32
+        s.split_shadow_g = 0.90f32
+        s.split_shadow_b = 1.12f32
+        s.split_balance = 0.25f32
+        s.split_high_r = 1.10f32
+        s.split_high_g = 0.88f32
+        s.split_high_b = 1.04f32
+        s.cloud_coverage = 0.82f32
+        s.cloud_height_scale = 0.85f32
+        s.fog_mie_g = 0.78f32
+        s.ambient_boost = 1.45f32
+        s.gi_strength = 1.35f32
+    } else if idx == 35u32 {
+        // Sumi-e: ukiyo-e woodblock and ink
+        s.style_mode = STYLE_SUMI_E
+        s.cloud_mode = CLOUD_STORM
+        s.sky_mode = SKY_WOODBLOCK
+        s.water_mode = WATER_WOODBLOCK
+        s.shadow_softness = 0.65f32
+        s.sss_strength = 0.55f32
+        s.pbr_strength = 0.25f32
+        s.emissive_boost = 1.05f32
+        s.colored_light_strength = 0.75f32
+        s.star_strength = 0.40f32
+        s.outline_strength = 0.90f32
+        s.cel_bands = 4.0f32
+        s.outline_r = 0.09f32
+        s.outline_g = 0.08f32
+        s.outline_b = 0.08f32
+        s.hatch_strength = 0.82f32
+        s.paper_grain = 0.55f32
+        s.lens_flare = 0.0f32
+        s.sharpen = 0.28f32
+        s.purkinje = 0.10f32
+        s.water_wave_amp = 0.90f32
+        s.water_clarity = 0.36f32
+        s.water_foam = 1.10f32
+        s.water_caustics = 0.15f32
+        s.height_fog_density = 0.32f32
+        s.height_fog_y = 72.0f32
+        s.wind_strength = 0.80f32
+        s.sun_size = 1.65f32
+        s.moon_size = 1.45f32
+        s.shadow_tint_strength = 0.55f32
+        s.split_shadow_r = 0.88f32
+        s.split_shadow_g = 0.92f32
+        s.split_shadow_b = 0.98f32
+        s.split_balance = 0.30f32
+        s.split_high_r = 1.06f32
+        s.split_high_g = 1.01f32
+        s.split_high_b = 0.90f32
+        s.cloud_coverage = 0.38f32
+        s.cloud_height_scale = 0.65f32
+        s.fog_mie_g = 0.55f32
+        s.ambient_boost = 1.12f32
+        s.gi_strength = 0.65f32
+    } else if idx == 36u32 {
+        // Borealis: arctic aurora and bioluminescence
+        s.style_mode = STYLE_BOREALIS
+        s.cloud_mode = CLOUD_NUBIS
+        s.sky_mode = SKY_ARCTIC_AURORA
+        s.water_mode = WATER_ICY
+        s.shadow_softness = 1.10f32
+        s.sss_strength = 1.40f32
+        s.pbr_strength = 1.15f32
+        s.emissive_boost = 1.50f32
+        s.colored_light_strength = 1.60f32
+        s.aurora_strength = 1.85f32
+        s.star_strength = 1.90f32
+        s.biolum_strength = 1.25f32
+        s.lens_flare = 0.22f32
+        s.sharpen = 0.38f32
+        s.purkinje = 0.45f32
+        s.water_wave_amp = 0.52f32
+        s.water_clarity = 0.82f32
+        s.water_foam = 0.58f32
+        s.water_caustics = 0.35f32
+        s.height_fog_density = 0.22f32
+        s.height_fog_y = 66.0f32
+        s.wind_strength = 0.85f32
+        s.moon_size = 1.30f32
+        s.rim_strength = 0.32f32
+        s.rim_r = 0.42f32
+        s.rim_g = 0.96f32
+        s.rim_b = 0.90f32
+        s.shadow_tint_strength = 0.62f32
+        s.split_shadow_r = 0.80f32
+        s.split_shadow_g = 0.95f32
+        s.split_shadow_b = 1.10f32
+        s.split_balance = 0.28f32
+        s.split_high_r = 0.92f32
+        s.split_high_g = 1.06f32
+        s.split_high_b = 1.04f32
+        s.cloud_coverage = 0.28f32
+        s.cloud_height_scale = 0.75f32
+        s.fog_mie_g = 0.70f32
+        s.ambient_boost = 1.12f32
+        s.gi_strength = 1.25f32
+    } else if idx == 37u32 {
+        // Cathode 98: retro 5th-gen PSX and CRT
+        s.style_mode = STYLE_CATHODE_98
+        s.cloud_mode = CLOUD_BLOCKY
+        s.sky_mode = SKY_PHYSICAL
+        s.water_mode = WATER_STYLIZED
+        s.shadow_softness = 0.50f32
+        s.sss_strength = 0.40f32
+        s.pbr_strength = 0.35f32
+        s.emissive_boost = 1.30f32
+        s.colored_light_strength = 1.25f32
+        s.star_strength = 0.85f32
+        s.pixelate_scale = 2.5f32
+        s.dither_bits = 5.0f32
+        s.crt_strength = 0.42f32
+        s.halation_strength = 0.18f32
+        s.chroma_aberration = 0.16f32
+        s.film_grain = 0.12f32
+        s.lens_flare = 0.0f32
+        s.sharpen = 0.0f32
+        s.purkinje = 0.20f32
+        s.water_wave_amp = 0.55f32
+        s.water_clarity = 0.58f32
+        s.water_foam = 0.35f32
+        s.water_caustics = 0.30f32
+        s.height_fog_density = 0.35f32
+        s.height_fog_y = 70.0f32
+        s.wind_strength = 0.60f32
+        s.shadow_tint_strength = 0.40f32
+        s.cloud_coverage = 0.44f32
+        s.fog_mie_g = 0.58f32
+        s.ambient_boost = 1.25f32
+        s.gi_strength = 0.55f32
+    } else if idx == 38u32 {
+        // Ashen Hollow: gothic blood moon eclipse
+        s.style_mode = STYLE_ASHEN_HOLLOW
+        s.cloud_mode = CLOUD_STORM
+        s.sky_mode = SKY_BLOOD_MOON
+        s.water_mode = WATER_REALISTIC
+        s.shadow_softness = 0.90f32
+        s.sss_strength = 0.70f32
+        s.pbr_strength = 1.15f32
+        s.emissive_boost = 2.20f32
+        s.colored_light_strength = 1.75f32
+        s.star_strength = 0.65f32
+        s.halation_strength = 0.32f32
+        s.chroma_aberration = 0.12f32
+        s.film_grain = 0.24f32
+        s.lens_flare = 0.15f32
+        s.sharpen = 0.40f32
+        s.purkinje = 0.50f32
+        s.water_wave_amp = 1.15f32
+        s.water_clarity = 0.32f32
+        s.water_foam = 0.52f32
+        s.water_caustics = 0.20f32
+        s.height_fog_density = 0.75f32
+        s.height_fog_y = 72.0f32
+        s.wind_strength = 1.50f32
+        s.sun_size = 1.45f32
+        s.moon_size = 1.85f32
+        s.rim_strength = 0.85f32
+        s.rim_r = 0.96f32
+        s.rim_g = 0.44f32
+        s.rim_b = 0.48f32
+        s.auto_exposure_bias = 0.18f32
+        s.shadow_tint_strength = 0.70f32
+        s.split_shadow_r = 0.84f32
+        s.split_shadow_g = 0.86f32
+        s.split_shadow_b = 0.96f32
+        s.split_balance = 0.25f32
+        s.split_high_r = 1.12f32
+        s.split_high_g = 0.90f32
+        s.split_high_b = 0.86f32
+        s.cloud_coverage = 0.76f32
+        s.cloud_height_scale = 1.10f32
+        s.fog_mie_g = 0.76f32
+        s.ambient_boost = 1.45f32
+        s.gi_strength = 1.10f32
+    } else if idx == 39u32 {
+        // Halcyon 35mm: analog cinema film
+        s.style_mode = STYLE_HALCYON_35
+        s.cloud_mode = CLOUD_NUBIS
+        s.sky_mode = SKY_PHYSICAL
+        s.water_mode = WATER_REALISTIC
+        s.shadow_softness = 1.25f32
+        s.sss_strength = 1.10f32
+        s.pbr_strength = 0.95f32
+        s.emissive_boost = 1.35f32
+        s.colored_light_strength = 1.30f32
+        s.star_strength = 1.05f32
+        s.halation_strength = 0.72f32
+        s.anamorphic_bloom = 0.22f32
+        s.chroma_aberration = 0.14f32
+        s.film_grain = 0.34f32
+        s.lens_flare = 0.45f32
+        s.sharpen = 0.18f32
+        s.purkinje = 0.22f32
+        s.water_wave_amp = 0.95f32
+        s.water_clarity = 0.68f32
+        s.water_foam = 0.50f32
+        s.water_caustics = 0.70f32
+        s.height_fog_density = 0.20f32
+        s.height_fog_y = 68.0f32
+        s.wind_strength = 0.95f32
+        s.sun_size = 1.20f32
+        s.shadow_tint_strength = 0.52f32
+        s.split_shadow_r = 0.70f32
+        s.split_shadow_g = 0.98f32
+        s.split_shadow_b = 0.96f32
+        s.split_balance = 0.15f32
+        s.split_high_r = 1.16f32
+        s.split_high_g = 1.02f32
+        s.split_high_b = 0.76f32
+        s.cloud_coverage = 0.50f32
+        s.cloud_height_scale = 1.10f32
+        s.fog_mie_g = 0.75f32
+        s.ambient_boost = 1.15f32
+        s.gi_strength = 1.10f32
+    } else if idx == 40u32 {
+        // Diorama: tilt-shift miniature toybox
+        s.style_mode = STYLE_DIORAMA
+        s.cloud_mode = CLOUD_PAINTERLY
+        s.sky_mode = SKY_VIVID
+        s.water_mode = WATER_STYLIZED
+        s.shadow_softness = 1.40f32
+        s.sss_strength = 0.85f32
+        s.pbr_strength = 1.15f32
+        s.emissive_boost = 1.25f32
+        s.colored_light_strength = 1.20f32
+        s.dof_tilt_shift = 0.85f32
+        s.dof_focus_dist = 16.0f32
+        s.dof_aperture = 0.60f32
+        s.lens_flare = 0.12f32
+        s.sharpen = 0.35f32
+        s.purkinje = 0.10f32
+        s.water_wave_amp = 0.50f32
+        s.water_clarity = 0.90f32
+        s.water_foam = 0.75f32
+        s.water_caustics = 0.80f32
+        s.height_fog_density = 0.04f32
+        s.wind_strength = 0.55f32
+        s.rim_strength = 0.24f32
+        s.rim_r = 1.0f32
+        s.rim_g = 0.98f32
+        s.rim_b = 0.94f32
+        s.shadow_tint_strength = 0.45f32
+        s.cloud_coverage = 0.46f32
+        s.cloud_height_scale = 1.20f32
+        s.fog_mie_g = 0.62f32
+        s.ambient_boost = 1.06f32
+        s.gi_strength = 1.15f32
+    } else if idx == 41u32 {
+        // Comic Pop: graphic novel halftone
+        s.style_mode = STYLE_COMIC_POP
+        s.cloud_mode = CLOUD_PAINTERLY
+        s.sky_mode = SKY_VIVID
+        s.water_mode = WATER_ANIME
+        s.shadow_softness = 0.35f32
+        s.sss_strength = 0.50f32
+        s.pbr_strength = 0.55f32
+        s.emissive_boost = 1.35f32
+        s.colored_light_strength = 1.30f32
+        s.outline_strength = 1.0f32
+        s.cel_bands = 3.0f32
+        s.outline_r = 0.03f32
+        s.outline_g = 0.03f32
+        s.outline_b = 0.05f32
+        s.paper_grain = 0.20f32
+        s.halftone_strength = 0.88f32
+        s.chroma_aberration = 0.18f32
+        s.lens_flare = 0.0f32
+        s.sharpen = 0.48f32
+        s.purkinje = 0.05f32
+        s.water_wave_amp = 0.65f32
+        s.water_clarity = 0.78f32
+        s.water_foam = 1.0f32
+        s.water_caustics = 0.60f32
+        s.height_fog_density = 0.02f32
+        s.wind_strength = 0.85f32
+        s.sun_size = 1.35f32
+        s.rim_strength = 0.42f32
+        s.rim_r = 1.0f32
+        s.rim_g = 0.96f32
+        s.rim_b = 0.68f32
+        s.shadow_tint_strength = 0.60f32
+        s.split_shadow_r = 0.82f32
+        s.split_shadow_g = 0.86f32
+        s.split_shadow_b = 1.12f32
+        s.split_balance = 0.25f32
+        s.split_high_r = 1.08f32
+        s.split_high_g = 1.04f32
+        s.split_high_b = 0.92f32
+        s.cloud_coverage = 0.45f32
+        s.cloud_height_scale = 1.25f32
+        s.fog_mie_g = 0.60f32
+        s.ambient_boost = 1.15f32
+        s.gi_strength = 0.70f32
+    } else if idx == 42u32 {
+        // Prism: iridescent pastel dreamcore
+        s.style_mode = STYLE_PRISM
+        s.cloud_mode = CLOUD_PAINTERLY
+        s.sky_mode = SKY_PASTEL
+        s.water_mode = WATER_IRIDESCENT
+        s.shadow_softness = 1.50f32
+        s.sss_strength = 1.30f32
+        s.pbr_strength = 1.05f32
+        s.emissive_boost = 1.45f32
+        s.colored_light_strength = 1.50f32
+        s.aurora_strength = 0.65f32
+        s.star_strength = 1.45f32
+        s.biolum_strength = 0.85f32
+        s.halation_strength = 0.28f32
+        s.chroma_aberration = 0.22f32
+        s.iridescence = 0.95f32
+        s.lens_flare = 0.38f32
+        s.sharpen = 0.16f32
+        s.purkinje = 0.18f32
+        s.water_wave_amp = 0.72f32
+        s.water_clarity = 0.92f32
+        s.water_foam = 0.68f32
+        s.water_caustics = 1.10f32
+        s.height_fog_density = 0.08f32
+        s.height_fog_y = 70.0f32
+        s.wind_strength = 0.90f32
+        s.sun_size = 1.30f32
+        s.moon_size = 1.35f32
+        s.rim_strength = 0.36f32
+        s.rim_r = 0.98f32
+        s.rim_g = 0.82f32
+        s.rim_b = 1.0f32
+        s.shadow_tint_strength = 0.65f32
+        s.split_shadow_r = 0.86f32
+        s.split_shadow_g = 0.82f32
+        s.split_shadow_b = 1.14f32
+        s.split_balance = 0.10f32
+        s.split_high_r = 1.14f32
+        s.split_high_g = 0.98f32
+        s.split_high_b = 0.90f32
+        s.cloud_coverage = 0.52f32
+        s.cloud_height_scale = 1.30f32
+        s.fog_mie_g = 0.72f32
+        s.ambient_boost = 1.08f32
+        s.gi_strength = 1.15f32
+    } else if idx == 43u32 {
+        // Mirage: scorched desert cinema
+        s.style_mode = STYLE_MIRAGE
+        s.cloud_mode = CLOUD_STORM
+        s.sky_mode = SKY_DESERT_DUST
+        s.water_mode = WATER_REALISTIC
+        s.shadow_softness = 0.95f32
+        s.sss_strength = 0.90f32
+        s.pbr_strength = 1.10f32
+        s.emissive_boost = 1.25f32
+        s.colored_light_strength = 1.15f32
+        s.wetness_override = 0.0f32
+        s.star_strength = 0.90f32
+        s.halation_strength = 0.30f32
+        s.anamorphic_bloom = 0.35f32
+        s.film_grain = 0.22f32
+        s.heat_haze = 0.65f32
+        s.lens_flare = 0.52f32
+        s.sharpen = 0.34f32
+        s.purkinje = 0.12f32
+        s.water_wave_amp = 0.80f32
+        s.water_clarity = 0.70f32
+        s.water_foam = 0.45f32
+        s.water_caustics = 0.95f32
+        s.height_fog_density = 0.22f32
+        s.height_fog_y = 76.0f32
+        s.wind_strength = 1.25f32
+        s.sun_size = 1.85f32
+        s.moon_size = 1.20f32
+        s.rim_strength = 0.28f32
+        s.rim_r = 1.0f32
+        s.rim_g = 0.84f32
+        s.rim_b = 0.56f32
+        s.shadow_tint_strength = 0.55f32
+        s.split_shadow_r = 0.96f32
+        s.split_shadow_g = 0.82f32
+        s.split_shadow_b = 0.70f32
+        s.split_balance = 0.35f32
+        s.split_high_r = 1.12f32
+        s.split_high_g = 1.02f32
+        s.split_high_b = 0.84f32
+        s.cloud_coverage = 0.26f32
+        s.cloud_height_scale = 0.60f32
+        s.fog_mie_g = 0.84f32
+        s.ambient_boost = 1.04f32
+        s.gi_strength = 1.30f32
+    } else if idx == 44u32 {
+        // Flashline: competitive ultra-fast crisp
+        s.style_mode = STYLE_PBR
+        s.cloud_mode = CLOUD_BLOCKY
+        s.sky_mode = SKY_VIVID
+        s.water_mode = WATER_STYLIZED
+        s.shadow_softness = 0.60f32
+        s.sss_strength = 0.60f32
+        s.pbr_strength = 0.50f32
+        s.emissive_boost = 1.20f32
+        s.colored_light_strength = 0.90f32
+        s.star_strength = 0.90f32
+        s.lens_flare = 0.0f32
+        s.sharpen = 0.55f32
+        s.purkinje = 0.0f32
+        s.water_wave_amp = 0.45f32
+        s.water_clarity = 0.95f32
+        s.water_foam = 0.35f32
+        s.water_caustics = 0.55f32
+        s.height_fog_density = 0.0f32
+        s.wind_strength = 0.40f32
+        s.shadow_tint_strength = 0.30f32
+        s.cloud_coverage = 0.42f32
+        s.cloud_height_scale = 0.80f32
+        s.fog_mie_g = 0.55f32
+        s.ambient_boost = 1.25f32
+        s.gi_strength = 0.50f32
+    }
+    s
+}
+
+priv fn legacy_style(idx: u32) -> StyleParams {
+    let s: StyleParams = default_style()
+    if idx == 1u32 {
+        // Complementary - Reimagined: blocky clouds, glowing ores, stylized water
+        s.cloud_mode = CLOUD_BLOCKY
+        s.sky_mode = SKY_VIVID
+        s.water_mode = WATER_STYLIZED
+        s.emissive_boost = 1.45f32
+        s.colored_light_strength = 1.25f32
+        s.aurora_strength = 0.35f32
+        s.pbr_strength = 0.85f32
+        s.water_clarity = 0.82f32
+        s.cloud_coverage = 0.50f32
+    } else if idx == 2u32 {
+        // Complementary - Unbound: Nubis clouds, realistic water, golden atmosphere
+        s.cloud_mode = CLOUD_NUBIS
+        s.sky_mode = SKY_PHYSICAL
+        s.water_mode = WATER_REALISTIC
+        s.emissive_boost = 1.35f32
+        s.colored_light_strength = 1.25f32
+        s.pbr_strength = 1.05f32
+        s.fog_mie_g = 0.76f32
+        s.cloud_coverage = 0.56f32
+        s.gi_strength = 1.15f32
+    } else if idx == 3u32 {
+        // BSL: soft Nubis clouds, gentle shadows, bright airy feel
+        s.cloud_mode = CLOUD_NUBIS
+        s.shadow_softness = 1.35f32
+        s.pbr_strength = 0.75f32
+        s.sharpen = 0.20f32
+        s.water_clarity = 0.80f32
+        s.ambient_boost = 1.15f32
+        s.cloud_coverage = 0.50f32
+    } else if idx == 4u32 {
+        // Photon: Nubis + strong PBR + crisp physical sky
+        s.cloud_mode = CLOUD_NUBIS
+        s.pbr_strength = 1.30f32
+        s.sss_strength = 1.15f32
+        s.colored_light_strength = 1.30f32
+        s.sharpen = 0.38f32
+        s.water_caustics = 0.90f32
+        s.cloud_coverage = 0.55f32
+        s.cloud_height_scale = 1.20f32
+        s.gi_strength = 1.25f32
+    } else if idx == 5u32 {
+        // Solas: vivid fantasy + aurora + stars
+        s.cloud_mode = CLOUD_NUBIS
+        s.sky_mode = SKY_VIVID
+        s.aurora_strength = 1.10f32
+        s.star_strength = 1.45f32
+        s.biolum_strength = 0.60f32
+        s.emissive_boost = 1.40f32
+        s.colored_light_strength = 1.40f32
+        s.lens_flare = 0.35f32
+    } else if idx == 6u32 {
+        // Bliss: Nubis + lush atmospheric height fog
+        s.cloud_mode = CLOUD_NUBIS
+        s.shadow_softness = 1.20f32
+        s.height_fog_density = 0.36f32
+        s.height_fog_y = 74.0f32
+        s.cloud_coverage = 0.62f32
+        s.cloud_height_scale = 1.25f32
+        s.fog_mie_g = 0.78f32
+        s.gi_strength = 1.15f32
+    } else if idx == 7u32 {
+        // MakeUp - Ultra Fast: fast clean stylized
+        s.cloud_mode = CLOUD_BLOCKY
+        s.water_mode = WATER_STYLIZED
+        s.pbr_strength = 0.55f32
+        s.sharpen = 0.35f32
+        s.lens_flare = 0.10f32
+        s.height_fog_density = 0.04f32
+        s.gi_strength = 0.70f32
+    } else if idx == 8u32 {
+        // Rethinking Voxels: strong colored voxel lighting + GI
+        s.cloud_mode = CLOUD_BLOCKY
+        s.colored_light_strength = 2.0f32
+        s.emissive_boost = 1.55f32
+        s.pbr_strength = 1.15f32
+        s.gi_strength = 1.40f32
+        s.shadow_softness = 0.80f32
+    } else if idx == 9u32 {
+        // Mellow: gentle painterly clouds
+        s.cloud_mode = CLOUD_PAINTERLY
+        s.water_mode = WATER_STYLIZED
+        s.pbr_strength = 0.60f32
+        s.shadow_softness = 1.25f32
+        s.ambient_boost = 1.12f32
+        s.sharpen = 0.22f32
+    } else if idx == 10u32 {
+        // Super Duper Vanilla: warm blocky vanilla+
+        s.cloud_mode = CLOUD_BLOCKY
+        s.sky_mode = SKY_VIVID
+        s.water_mode = WATER_STYLIZED
+        s.pbr_strength = 0.70f32
+        s.emissive_boost = 1.25f32
+        s.fog_mie_g = 0.75f32
+        s.lens_flare = 0.30f32
+    } else if idx == 11u32 {
+        // Insanity: horror storm clouds + thick height fog
+        s.cloud_mode = CLOUD_STORM
+        s.height_fog_density = 0.78f32
+        s.height_fog_y = 74.0f32
+        s.film_grain = 0.22f32
+        s.purkinje = 0.55f32
+        s.emissive_boost = 1.50f32
+        s.water_clarity = 0.28f32
+        s.cloud_coverage = 0.80f32
+        s.ambient_boost = 0.82f32
+        s.lens_flare = 0.0f32
+    } else if idx == 12u32 {
+        // AstraLex: aurora + rich starfield + vivid sky
+        s.cloud_mode = CLOUD_NUBIS
+        s.sky_mode = SKY_VIVID
+        s.aurora_strength = 1.05f32
+        s.star_strength = 1.65f32
+        s.emissive_boost = 1.45f32
+        s.lens_flare = 0.42f32
+        s.moon_size = 1.35f32
+        s.water_clarity = 0.85f32
+    } else if idx == 13u32 {
+        // Miniature: subtle tilt-shift + crisp blocky
+        s.cloud_mode = CLOUD_BLOCKY
+        s.water_mode = WATER_STYLIZED
+        s.dof_tilt_shift = 0.35f32
+        s.dof_aperture = 0.28f32
+        s.pbr_strength = 0.70f32
+        s.lens_flare = 0.0f32
+        s.height_fog_density = 0.02f32
+    } else if idx == 14u32 {
+        // Pastel: pastel sky + painterly clouds
+        s.cloud_mode = CLOUD_PAINTERLY
+        s.sky_mode = SKY_PASTEL
+        s.water_mode = WATER_STYLIZED
+        s.shadow_softness = 1.40f32
+        s.pbr_strength = 0.55f32
+        s.iridescence = 0.20f32
+        s.ambient_boost = 1.20f32
+        s.sharpen = 0.18f32
+    } else if idx == 15u32 {
+        // Nostalgia: blocky/warm classic atmosphere
+        s.cloud_mode = CLOUD_BLOCKY
+        s.water_mode = WATER_STYLIZED
+        s.shadow_softness = 1.15f32
+        s.pbr_strength = 0.85f32
+        s.lens_flare = 0.32f32
+        s.fog_mie_g = 0.76f32
+        s.height_fog_density = 0.16f32
+    } else if idx == 16u32 {
+        // Hysteria: cold horror storm + height fog
+        s.cloud_mode = CLOUD_STORM
+        s.height_fog_density = 0.72f32
+        s.height_fog_y = 72.0f32
+        s.film_grain = 0.26f32
+        s.chroma_aberration = 0.10f32
+        s.purkinje = 0.50f32
+        s.emissive_boost = 1.45f32
+        s.water_clarity = 0.34f32
+        s.cloud_coverage = 0.76f32
+        s.ambient_boost = 0.84f32
+        s.lens_flare = 0.0f32
+    } else if idx == 17u32 {
+        // Potato: minimal lightweight
+        s.cloud_mode = CLOUD_OFF
+        s.water_mode = WATER_STYLIZED
+        s.pbr_strength = 0.25f32
+        s.sss_strength = 0.35f32
+        s.lens_flare = 0.0f32
+        s.sharpen = 0.25f32
+        s.height_fog_density = 0.0f32
+        s.wind_strength = 0.35f32
+        s.cloud_coverage = 0.0f32
+        s.gi_strength = 0.40f32
+    } else if idx == 18u32 {
+        // Kappa: atmospheric realism
+        s.cloud_mode = CLOUD_NUBIS
+        s.pbr_strength = 1.25f32
+        s.sss_strength = 1.15f32
+        s.height_fog_density = 0.24f32
+        s.fog_mie_g = 0.80f32
+        s.cloud_coverage = 0.56f32
+        s.cloud_height_scale = 1.25f32
+        s.gi_strength = 1.20f32
+    } else if idx == 19u32 {
+        // Spooklementary: eerie horror storm + height fog + glowing lanterns
+        s.cloud_mode = CLOUD_STORM
+        s.height_fog_density = 0.80f32
+        s.height_fog_y = 74.0f32
+        s.emissive_boost = 1.75f32
+        s.colored_light_strength = 1.50f32
+        s.film_grain = 0.18f32
+        s.purkinje = 0.48f32
+        s.cloud_coverage = 0.78f32
+        s.ambient_boost = 0.80f32
+        s.lens_flare = 0.05f32
+    } else if idx == 20u32 {
+        // VanillAA: pure smooth vanilla
+        s.cloud_mode = CLOUD_BLOCKY
+        s.water_mode = WATER_STYLIZED
+        s.pbr_strength = 0.20f32
+        s.sss_strength = 0.30f32
+        s.lens_flare = 0.0f32
+        s.sharpen = 0.40f32
+        s.height_fog_density = 0.0f32
+        s.wind_strength = 0.0f32
+        s.gi_strength = 0.35f32
+    } else if idx == 21u32 {
+        // I Like Vanilla: subtle vanilla lift
+        s.cloud_mode = CLOUD_BLOCKY
+        s.water_mode = WATER_STYLIZED
+        s.pbr_strength = 0.40f32
+        s.lens_flare = 0.05f32
+        s.height_fog_density = 0.04f32
+        s.wind_strength = 0.65f32
+        s.gi_strength = 0.60f32
+    } else if idx == 22u32 {
+        // Vanilla Plus: clean blocky vanilla+
+        s.cloud_mode = CLOUD_BLOCKY
+        s.water_mode = WATER_STYLIZED
+        s.pbr_strength = 0.60f32
+        s.lens_flare = 0.12f32
+        s.height_fog_density = 0.06f32
+        s.gi_strength = 0.75f32
+    } else if idx == 23u32 {
+        // Visual Vibrance: punchy vivid sky and water
+        s.cloud_mode = CLOUD_BLOCKY
+        s.sky_mode = SKY_VIVID
+        s.water_mode = WATER_STYLIZED
+        s.pbr_strength = 0.80f32
+        s.emissive_boost = 1.35f32
+        s.water_clarity = 0.88f32
+        s.sharpen = 0.38f32
+    } else if idx == 24u32 {
+        // Noble: warm cinematic realism
+        s.cloud_mode = CLOUD_NUBIS
+        s.pbr_strength = 1.20f32
+        s.height_fog_density = 0.22f32
+        s.lens_flare = 0.28f32
+        s.fog_mie_g = 0.76f32
+        s.gi_strength = 1.20f32
+    } else if idx == 25u32 {
+        // BSL - Classic: muted soft classic
+        s.cloud_mode = CLOUD_NUBIS
+        s.shadow_softness = 1.30f32
+        s.pbr_strength = 0.65f32
+        s.height_fog_density = 0.18f32
+        s.sharpen = 0.18f32
+    } else if idx == 26u32 {
+        // Shrimple: light crisp balance
+        s.cloud_mode = CLOUD_BLOCKY
+        s.water_mode = WATER_STYLIZED
+        s.pbr_strength = 0.65f32
+        s.sharpen = 0.35f32
+        s.lens_flare = 0.08f32
+        s.gi_strength = 0.70f32
+    } else if idx == 27u32 {
+        // Bloop: snappy bright performance
+        s.cloud_mode = CLOUD_BLOCKY
+        s.sky_mode = SKY_VIVID
+        s.water_mode = WATER_STYLIZED
+        s.pbr_strength = 0.50f32
+        s.sharpen = 0.42f32
+        s.lens_flare = 0.05f32
+        s.gi_strength = 0.60f32
+    } else if idx == 28u32 {
+        // FastPBR: strong PBR + crisp specular
+        s.cloud_mode = CLOUD_NUBIS
+        s.pbr_strength = 1.40f32
+        s.emissive_boost = 1.30f32
+        s.colored_light_strength = 1.20f32
+        s.sharpen = 0.44f32
+        s.water_caustics = 0.88f32
+        s.gi_strength = 1.10f32
+    } else if idx == 29u32 {
+        // E-LITE (MakeUp edit): breezy lite style
+        s.cloud_mode = CLOUD_BLOCKY
+        s.water_mode = WATER_STYLIZED
+        s.pbr_strength = 0.60f32
+        s.sharpen = 0.34f32
+        s.lens_flare = 0.12f32
+        s.gi_strength = 0.70f32
+    } else if idx == 30u32 {
+        // Clarity: clear open sightlines
+        s.cloud_mode = CLOUD_BLOCKY
+        s.water_mode = WATER_STYLIZED
+        s.pbr_strength = 0.45f32
+        s.lens_flare = 0.0f32
+        s.sharpen = 0.52f32
+        s.water_clarity = 0.92f32
+        s.height_fog_density = 0.0f32
+        s.cloud_coverage = 0.34f32
+        s.ambient_boost = 1.18f32
+        s.gi_strength = 0.55f32
+    }
+    s
+}
+
+/// Returns the curated `StyleParams` for built-in catalog entry `idx` (`0..44`)
+/// with zero heap allocations. Preset `0` (`Off`) and out-of-range indices return neutral values.
+pub fn pack_style(idx: u32) -> StyleParams {
+    if idx == 0u32 || idx >= PACK_COUNT {
+        off_style()
+    } else if idx >= SIGNATURE_PACK_START {
+        signature_style(idx)
+    } else {
+        legacy_style(idx)
+    }
+}
+
+priv fn bsv2_san(v: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        fallback
+    } else if v == 0.0f32 {
+        0.0f32
+    } else {
+        v
+    }
+}
+
+priv fn bsv2_san_clamp(v: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
+    let c: f32 = math.clamp_f32(bsv2_san(v, fallback), lo, hi)
+    if c == 0.0f32 { 0.0f32 } else { c }
+}
+
+priv fn bsv2_put_f32(mut out: [u8], off: u64, v: f32) {
+    wire.put_f32_le(mut out, off, bsv2_san(v, 0.0f32))
+}
+
+priv fn bsv2_put_vec4(mut out: [u8], off: u64, x: f32, y: f32, z: f32, w: f32) {
+    bsv2_put_f32(mut out, off, x)
+    bsv2_put_f32(mut out, off + 4u64, y)
+    bsv2_put_f32(mut out, off + 8u64, z)
+    bsv2_put_f32(mut out, off + 12u64, w)
+}
+
+/// Evaluates the active `PackParams` (built-in preset or `CustomLook`) with all
+/// user knob multipliers, additive warmth, FX gates, and finite-float sanitization applied.
+pub fn eval_effective_pack_params(st: ShaderHostState) -> PackParams {
+    let p: PackParams = bs_effective_pack_params(st)
+    let exp_m: f32 = clamp_exposure(bsv2_san(st.exposure_mul, 1.0f32))
+    let blm_m: f32 = clamp_bloom(bsv2_san(st.bloom_mul, 1.0f32))
+    let sat_m: f32 = clamp_sat(bsv2_san(st.sat_mul, 1.0f32))
+    let con_m: f32 = clamp_contrast(bsv2_san(st.contrast_mul, 1.0f32))
+    let fog_m: f32 = clamp_fog(bsv2_san(st.fog_mul, 1.0f32))
+    let cld_m: f32 = clamp_clouds(bsv2_san(st.clouds_mul, 1.0f32))
+    let ao_m: f32 = clamp_ao(bsv2_san(st.ao_mul, 1.0f32))
+    let sh_m: f32 = clamp_shadows(bsv2_san(st.shadows_mul, 1.0f32))
+    let gr_m: f32 = clamp_godrays(bsv2_san(st.godrays_mul, 1.0f32))
+    let w_add: f32 = clamp_warmth(bsv2_san(st.warmth_add, 0.0f32))
+
+    p.exposure = bsv2_san_clamp(bsv2_san(p.exposure, 1.0f32) * exp_m, 1.0f32, 0.05f32, 8.0f32)
+    p.bloom_strength = if st.fx_bloom {
+        bsv2_san_clamp(bsv2_san(p.bloom_strength, 0.0f32) * blm_m, 0.0f32, 0.0f32, 6.0f32)
+    } else {
+        0.0f32
+    }
+    p.bloom_threshold = bsv2_san_clamp(p.bloom_threshold, 1.0f32, 0.0f32, 16.0f32)
+    p.sat = bsv2_san_clamp(bsv2_san(p.sat, 1.0f32) * sat_m, 1.0f32, 0.0f32, 4.0f32)
+    p.contrast = bsv2_san_clamp(bsv2_san(p.contrast, 1.0f32) * con_m, 1.0f32, 0.25f32, 3.0f32)
+    p.warmth = bsv2_san_clamp(bsv2_san(p.warmth, 0.0f32) + w_add, 0.0f32, -1.0f32, 1.0f32)
+    p.sun_r = bsv2_san_clamp(p.sun_r, 1.0f32, 0.0f32, 4.0f32)
+    p.sun_g = bsv2_san_clamp(p.sun_g, 1.0f32, 0.0f32, 4.0f32)
+    p.sun_b = bsv2_san_clamp(p.sun_b, 1.0f32, 0.0f32, 4.0f32)
+    p.sky_r = bsv2_san_clamp(p.sky_r, 0.47f32, 0.0f32, 4.0f32)
+    p.sky_g = bsv2_san_clamp(p.sky_g, 0.655f32, 0.0f32, 4.0f32)
+    p.sky_b = bsv2_san_clamp(p.sky_b, 1.0f32, 0.0f32, 4.0f32)
+    p.fog_r = bsv2_san_clamp(p.fog_r, 0.75f32, 0.0f32, 4.0f32)
+    p.fog_g = bsv2_san_clamp(p.fog_g, 0.84f32, 0.0f32, 4.0f32)
+    p.fog_b = bsv2_san_clamp(p.fog_b, 1.0f32, 0.0f32, 4.0f32)
+    p.fog_density = bsv2_san_clamp(bsv2_san(p.fog_density, 0.0f32) * fog_m, 0.0f32, 0.0f32, 4.0f32)
+    p.shadow_boost = if st.fx_shadows {
+        bsv2_san_clamp(bsv2_san(p.shadow_boost, 0.0f32) * sh_m, 0.0f32, 0.0f32, 3.0f32)
+    } else {
+        0.0f32
+    }
+    p.ao_strength = bsv2_san_clamp(bsv2_san(p.ao_strength, 0.0f32) * ao_m, 0.0f32, 0.0f32, 4.0f32)
+    p.godray_strength = if st.fx_godrays {
+        bsv2_san_clamp(bsv2_san(p.godray_strength, 0.0f32) * gr_m, 0.0f32, 0.0f32, 4.0f32)
+    } else {
+        0.0f32
+    }
+    p.cloud_density = if st.fx_clouds {
+        bsv2_san_clamp(bsv2_san(p.cloud_density, 0.0f32) * cld_m, 0.0f32, 0.0f32, 4.0f32)
+    } else {
+        0.0f32
+    }
+    p.water_tint_r = bsv2_san_clamp(p.water_tint_r, 0.25f32, 0.0f32, 4.0f32)
+    p.water_tint_g = bsv2_san_clamp(p.water_tint_g, 0.46f32, 0.0f32, 4.0f32)
+    p.water_tint_b = bsv2_san_clamp(p.water_tint_b, 0.89f32, 0.0f32, 4.0f32)
+    p.vignette = if st.fx_vignette {
+        bsv2_san_clamp(p.vignette, 0.0f32, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    p.tonemap_mode = if p.tonemap_mode <= TONEMAP_PBR_NEUTRAL { p.tonemap_mode } else { TONEMAP_ACES }
+    p.grade_lift = bsv2_san_clamp(p.grade_lift, 0.0f32, -0.5f32, 0.5f32)
+    p.grade_gamma = bsv2_san_clamp(p.grade_gamma, 1.0f32, 0.25f32, 4.0f32)
+    p.grade_gain = bsv2_san_clamp(p.grade_gain, 1.0f32, 0.05f32, 4.0f32)
+    p
+}
+
+/// Evaluates the active `StyleParams` (built-in preset or `CustomLook`) with all
+/// user knob multipliers, override knobs, FX gates, and finite-float sanitization applied.
+pub fn eval_effective_style_params(st: ShaderHostState) -> StyleParams {
+    let s: StyleParams = bs_effective_style_params(st)
+    let wave_m: f32 = clamp_water_waves(bsv2_san(st.water_waves_mul, 1.0f32))
+    let wind_m: f32 = clamp_wind(bsv2_san(st.wind_mul, 1.0f32))
+    let sharp_m: f32 = clamp_sharpen(bsv2_san(st.sharpen_mul, 1.0f32))
+    let em_m: f32 = clamp_emissive(bsv2_san(st.emissive_mul, 1.0f32))
+    let cl_m: f32 = clamp_colored_light(bsv2_san(st.colored_light_mul, 1.0f32))
+
+    s.style_mode = if s.style_mode < STYLE_COUNT { s.style_mode } else { STYLE_PBR }
+    s.cloud_mode = if !st.fx_clouds {
+        CLOUD_OFF
+    } else if s.cloud_mode < CLOUD_COUNT {
+        s.cloud_mode
+    } else {
+        CLOUD_NUBIS
+    }
+    s.sky_mode = if s.sky_mode < SKY_COUNT { s.sky_mode } else { SKY_PHYSICAL }
+    s.water_mode = if s.water_mode < WATER_COUNT { s.water_mode } else { WATER_REALISTIC }
+
+    s.shadow_softness = bsv2_san_clamp(s.shadow_softness, 1.0f32, 0.0f32, 4.0f32)
+    s.sss_strength = bsv2_san_clamp(s.sss_strength, 1.0f32, 0.0f32, 4.0f32)
+    s.pbr_strength = if st.fx_pbr {
+        bsv2_san_clamp(s.pbr_strength, 1.0f32, 0.0f32, 4.0f32)
+    } else {
+        0.0f32
+    }
+    s.emissive_boost = bsv2_san_clamp(bsv2_san(s.emissive_boost, 1.0f32) * em_m, 1.0f32, 0.0f32, 8.0f32)
+    s.colored_light_strength = if st.fx_colored_light {
+        bsv2_san_clamp(bsv2_san(s.colored_light_strength, 1.0f32) * cl_m, 1.0f32, 0.0f32, 8.0f32)
+    } else {
+        0.0f32
+    }
+
+    if std.f32.is_finite(st.wetness_override) && st.wetness_override >= 0.0f32 {
+        s.wetness_override = bsv2_san_clamp(st.wetness_override, 0.0f32, 0.0f32, 1.0f32)
+    } else if std.f32.is_finite(s.wetness_override) && s.wetness_override >= 0.0f32 {
+        s.wetness_override = bsv2_san_clamp(s.wetness_override, 0.0f32, 0.0f32, 1.0f32)
+    } else {
+        s.wetness_override = -1.0f32
+    }
+
+    s.aurora_strength = if std.f32.is_finite(st.aurora_override) && st.aurora_override >= 0.0f32 {
+        bsv2_san_clamp(st.aurora_override, 0.0f32, 0.0f32, 2.0f32)
+    } else {
+        bsv2_san_clamp(s.aurora_strength, 0.0f32, 0.0f32, 4.0f32)
+    }
+    s.star_strength = bsv2_san_clamp(s.star_strength, 1.0f32, 0.0f32, 4.0f32)
+    s.biolum_strength = bsv2_san_clamp(s.biolum_strength, 0.0f32, 0.0f32, 4.0f32)
+    s.outline_strength = if std.f32.is_finite(st.outline_override) && st.outline_override >= 0.0f32 {
+        bsv2_san_clamp(st.outline_override, 0.0f32, 0.0f32, 2.0f32)
+    } else {
+        bsv2_san_clamp(s.outline_strength, 0.0f32, 0.0f32, 4.0f32)
+    }
+    s.cel_bands = bsv2_san_clamp(s.cel_bands, 0.0f32, 0.0f32, 16.0f32)
+    s.kuwahara_radius = bsv2_san_clamp(s.kuwahara_radius, 0.0f32, 0.0f32, 5.0f32)
+    s.outline_r = bsv2_san_clamp(s.outline_r, 0.08f32, 0.0f32, 1.0f32)
+    s.outline_g = bsv2_san_clamp(s.outline_g, 0.07f32, 0.0f32, 1.0f32)
+    s.outline_b = bsv2_san_clamp(s.outline_b, 0.07f32, 0.0f32, 1.0f32)
+    s.hatch_strength = bsv2_san_clamp(s.hatch_strength, 0.0f32, 0.0f32, 2.0f32)
+    s.paper_grain = bsv2_san_clamp(s.paper_grain, 0.0f32, 0.0f32, 2.0f32)
+    s.halftone_strength = bsv2_san_clamp(s.halftone_strength, 0.0f32, 0.0f32, 2.0f32)
+    s.pixelate_scale = bsv2_san_clamp(s.pixelate_scale, 1.0f32, 1.0f32, 16.0f32)
+    s.dither_bits = bsv2_san_clamp(s.dither_bits, 0.0f32, 0.0f32, 8.0f32)
+    s.crt_strength = bsv2_san_clamp(s.crt_strength, 0.0f32, 0.0f32, 2.0f32)
+    s.halation_strength = if std.f32.is_finite(st.halation_override) && st.halation_override >= 0.0f32 {
+        bsv2_san_clamp(st.halation_override, 0.0f32, 0.0f32, 2.0f32)
+    } else {
+        bsv2_san_clamp(s.halation_strength, 0.0f32, 0.0f32, 2.0f32)
+    }
+    s.anamorphic_bloom = if st.fx_bloom {
+        bsv2_san_clamp(s.anamorphic_bloom, 0.0f32, 0.0f32, 2.0f32)
+    } else {
+        0.0f32
+    }
+    s.chroma_aberration = bsv2_san_clamp(s.chroma_aberration, 0.0f32, 0.0f32, 2.0f32)
+    s.film_grain = if std.f32.is_finite(st.grain_override) && st.grain_override >= 0.0f32 {
+        bsv2_san_clamp(st.grain_override, 0.0f32, 0.0f32, 2.0f32)
+    } else {
+        bsv2_san_clamp(s.film_grain, 0.0f32, 0.0f32, 2.0f32)
+    }
+    s.dof_tilt_shift = bsv2_san_clamp(s.dof_tilt_shift, 0.0f32, 0.0f32, 1.0f32)
+    let user_focus: f32 = clamp_dof_focus(bsv2_san(st.dof_focus, 12.0f32))
+    let base_focus: f32 = bsv2_san_clamp(s.dof_focus_dist, 12.0f32, 0.5f32, 200.0f32)
+    s.dof_focus_dist = if user_focus != 12.0f32 { user_focus } else { base_focus }
+    let base_ap: f32 = bsv2_san_clamp(s.dof_aperture, 0.0f32, 0.0f32, 1.0f32)
+    if std.f32.is_finite(st.dof_aperture) && st.dof_aperture > 0.0f32 {
+        s.dof_aperture = clamp_dof_aperture(st.dof_aperture)
+    } else if st.fx_dof && base_ap <= 0.0f32 {
+        s.dof_aperture = 0.35f32
+    } else {
+        s.dof_aperture = base_ap
+    }
+    s.heat_haze = bsv2_san_clamp(s.heat_haze, 0.0f32, 0.0f32, 2.0f32)
+    s.iridescence = bsv2_san_clamp(s.iridescence, 0.0f32, 0.0f32, 2.0f32)
+    s.lens_flare = if st.fx_lens_flare {
+        bsv2_san_clamp(s.lens_flare, 0.0f32, 0.0f32, 2.0f32)
+    } else {
+        0.0f32
+    }
+    s.sharpen = bsv2_san_clamp(bsv2_san(s.sharpen, 0.0f32) * sharp_m, 0.0f32, 0.0f32, 4.0f32)
+    s.purkinje = bsv2_san_clamp(s.purkinje, 0.0f32, 0.0f32, 2.0f32)
+    s.water_wave_amp = bsv2_san_clamp(bsv2_san(s.water_wave_amp, 1.0f32) * wave_m, 1.0f32, 0.0f32, 4.0f32)
+    s.water_clarity = bsv2_san_clamp(s.water_clarity, 0.72f32, 0.0f32, 1.0f32)
+    s.water_foam = bsv2_san_clamp(s.water_foam, 0.55f32, 0.0f32, 2.0f32)
+    s.water_caustics = bsv2_san_clamp(s.water_caustics, 0.75f32, 0.0f32, 2.0f32)
+    s.height_fog_density = bsv2_san_clamp(s.height_fog_density, 0.0f32, 0.0f32, 4.0f32)
+    s.height_fog_y = bsv2_san_clamp(s.height_fog_y, 68.0f32, -128.0f32, 512.0f32)
+    s.wind_strength = if st.fx_waving {
+        bsv2_san_clamp(bsv2_san(s.wind_strength, 1.0f32) * wind_m, 1.0f32, 0.0f32, 4.0f32)
+    } else {
+        0.0f32
+    }
+    s.sun_size = bsv2_san_clamp(s.sun_size, 1.0f32, 0.1f32, 4.0f32)
+    s.moon_size = bsv2_san_clamp(s.moon_size, 1.0f32, 0.1f32, 4.0f32)
+    s.rim_strength = bsv2_san_clamp(s.rim_strength, 0.0f32, 0.0f32, 2.0f32)
+    s.auto_exposure_bias = bsv2_san_clamp(s.auto_exposure_bias, 0.0f32, -4.0f32, 4.0f32)
+    s.rim_r = bsv2_san_clamp(s.rim_r, 1.0f32, 0.0f32, 2.0f32)
+    s.rim_g = bsv2_san_clamp(s.rim_g, 1.0f32, 0.0f32, 2.0f32)
+    s.rim_b = bsv2_san_clamp(s.rim_b, 1.0f32, 0.0f32, 2.0f32)
+    s.shadow_tint_strength = bsv2_san_clamp(s.shadow_tint_strength, 0.45f32, 0.0f32, 2.0f32)
+    s.split_shadow_r = bsv2_san_clamp(s.split_shadow_r, 1.0f32, 0.0f32, 2.0f32)
+    s.split_shadow_g = bsv2_san_clamp(s.split_shadow_g, 1.0f32, 0.0f32, 2.0f32)
+    s.split_shadow_b = bsv2_san_clamp(s.split_shadow_b, 1.0f32, 0.0f32, 2.0f32)
+    s.split_balance = bsv2_san_clamp(s.split_balance, 0.0f32, -1.0f32, 1.0f32)
+    s.split_high_r = bsv2_san_clamp(s.split_high_r, 1.0f32, 0.0f32, 2.0f32)
+    s.split_high_g = bsv2_san_clamp(s.split_high_g, 1.0f32, 0.0f32, 2.0f32)
+    s.split_high_b = bsv2_san_clamp(s.split_high_b, 1.0f32, 0.0f32, 2.0f32)
+    s.cloud_coverage = if st.fx_clouds {
+        bsv2_san_clamp(s.cloud_coverage, 0.48f32, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    s.cloud_height_scale = bsv2_san_clamp(s.cloud_height_scale, 1.0f32, 0.1f32, 4.0f32)
+    s.fog_mie_g = bsv2_san_clamp(s.fog_mie_g, 0.68f32, 0.0f32, 0.98f32)
+    s.ambient_boost = bsv2_san_clamp(s.ambient_boost, 1.0f32, 0.0f32, 4.0f32)
+    s.gi_strength = if st.fx_gi {
+        bsv2_san_clamp(s.gi_strength, 1.0f32, 0.0f32, 4.0f32)
+    } else {
+        0.0f32
+    }
+    s
+}
+
+/// Computes the 24-bit `BSV2` header `flags` bitmask for `st`.
+pub fn bsv2_flags(st: ShaderHostState) -> u32 {
+    let active_eff: u32 = bs_active_pack_effective(st)
+    let is_zip: bool = st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len()
+    let trans_active: bool = st.transition.active && st.transition.mode != 0u32
+    let f: u32 = 0u32
+    if active_eff != 0u32 { f = f | BSV2_FLAG_ACTIVE }
+    if st.peek_vanilla { f = f | BSV2_FLAG_PEEK_VANILLA }
+    if st.split_enabled { f = f | BSV2_FLAG_SPLIT_ENABLED }
+    if st.drawer_open { f = f | BSV2_FLAG_DRAWER_OPEN }
+    if trans_active { f = f | BSV2_FLAG_TRANS_ACTIVE }
+    if is_zip { f = f | BSV2_FLAG_IS_ZIP_PACK }
+    if st.fx_bloom { f = f | BSV2_FLAG_FX_BLOOM }
+    if st.fx_clouds { f = f | BSV2_FLAG_FX_CLOUDS }
+    if st.fx_godrays { f = f | BSV2_FLAG_FX_GODRAYS }
+    if st.fx_vignette { f = f | BSV2_FLAG_FX_VIGNETTE }
+    if st.fx_shadows { f = f | BSV2_FLAG_FX_SHADOWS }
+    if st.fx_gi { f = f | BSV2_FLAG_FX_GI }
+    if st.fx_ssr { f = f | BSV2_FLAG_FX_SSR }
+    if st.fx_taa { f = f | BSV2_FLAG_FX_TAA }
+    if st.fx_waving { f = f | BSV2_FLAG_FX_WAVING }
+    if st.fx_colored_light { f = f | BSV2_FLAG_FX_COLORED_LIGHT }
+    if st.fx_pbr { f = f | BSV2_FLAG_FX_PBR }
+    if st.fx_auto_exposure { f = f | BSV2_FLAG_FX_AUTO_EXPOSURE }
+    if st.fx_puddles { f = f | BSV2_FLAG_FX_PUDDLES }
+    if st.fx_lens_flare { f = f | BSV2_FLAG_FX_LENS_FLARE }
+    if st.fx_shadow_cache { f = f | BSV2_FLAG_FX_SHADOW_CACHE }
+    if st.fx_dof { f = f | BSV2_FLAG_FX_DOF }
+    if st.fx_motion_blur { f = f | BSV2_FLAG_FX_MOTION_BLUR }
+    if st.fx_profiler_hud { f = f | BSV2_FLAG_FX_PROFILER_HUD }
+    f
+}
+
+/// Encodes `st` into a 512-byte little-endian `BSV2` state packet suitable for inline
+/// `wire.CMD_MRHI_RESOURCE` (`flags = 0`) submission. Sanitizes every float against
+/// NaN and infinity, zeroes the reserved tail (`432..511`), and performs zero heap allocations.
+/// Returns `BSV2_PACKET_BYTES` (`512`) on success, or `0` when `out.len() < 512`.
+pub fn pack_bsv2_packet(st: ShaderHostState, seq: u32, pack_change_seq: u32, mut out: [u8]) -> u64 {
+    if out.len() < BSV2_PACKET_BYTES {
+        return 0u64
+    }
+    let flags: u32 = bsv2_flags(st)
+    let active_eff: u32 = bs_active_pack_effective(st)
+    let trans_active: bool = (flags & BSV2_FLAG_TRANS_ACTIVE) != 0u32
+    let raw_mode: u32 = if trans_active { st.transition.mode } else { st.transition_mode.to_u32() }
+    let trans_mode: u32 = if raw_mode > TRANS_FADE.to_u32() { TRANS_FADE.to_u32() } else { raw_mode }
+    let trans_prog: f32 = if trans_active {
+        bsv2_san_clamp(st.trans_progress, 0.0f32, 0.0f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+    let split_pos: f32 = if st.split_enabled {
+        clamp_split_pos(bsv2_san(st.split_pos, 0.5f32))
+    } else {
+        -1.0f32
+    }
+    let time_ov: f32 = if std.f32.is_finite(st.time_override) && st.time_override >= 0.0f32 {
+        bsv2_san_clamp(st.time_override, 0.0f32, 0.0f32, 24000.0f32)
+    } else {
+        -1.0f32
+    }
+    let weather_ov: f32 = if std.f32.is_finite(st.weather_override) && st.weather_override >= 0.0f32 {
+        bsv2_san_clamp(st.weather_override, 0.0f32, 0.0f32, 1.0f32)
+    } else {
+        -1.0f32
+    }
+
+    // Header (bytes 0..63, 16 words).
+    wire.put_u32_le(mut out, 0u64, BSV2_SUBOP)
+    wire.put_u32_le(mut out, 4u64, BSV2_HANDLE)
+    wire.put_u32_le(mut out, 8u64, BSV2_MAGIC)
+    wire.put_u32_le(mut out, 12u64, BSV2_VERSION)
+    wire.put_u32_le(mut out, 16u64, flags)
+    wire.put_u32_le(mut out, 20u64, seq)
+    wire.put_u32_le(mut out, 24u64, active_eff)
+    wire.put_u32_le(mut out, 28u64, st.prev_pack)
+    wire.put_u32_le(mut out, 32u64, clamp_profile(st.profile).to_u32())
+    wire.put_u32_le(mut out, 36u64, trans_mode)
+    bsv2_put_f32(mut out, 40u64, trans_prog)
+    bsv2_put_f32(mut out, 44u64, split_pos)
+    bsv2_put_f32(mut out, 48u64, time_ov)
+    bsv2_put_f32(mut out, 52u64, weather_ov)
+    wire.put_u32_le(mut out, 56u64, pack_change_seq)
+    wire.put_u32_le(mut out, 60u64, 0u32)
+
+    // Evaluated PackParams (bytes 64..175, pp0..pp6).
+    let p: PackParams = eval_effective_pack_params(st)
+    bsv2_put_vec4(mut out, 64u64, p.exposure, p.bloom_strength, p.bloom_threshold, p.sat)
+    bsv2_put_vec4(mut out, 80u64, p.contrast, p.warmth, p.fog_density, p.shadow_boost)
+    bsv2_put_vec4(mut out, 96u64, p.sun_r, p.sun_g, p.sun_b, p.ao_strength)
+    bsv2_put_vec4(mut out, 112u64, p.sky_r, p.sky_g, p.sky_b, p.godray_strength)
+    bsv2_put_vec4(mut out, 128u64, p.fog_r, p.fog_g, p.fog_b, p.cloud_density)
+    bsv2_put_vec4(mut out, 144u64, p.water_tint_r, p.water_tint_g, p.water_tint_b, p.vignette)
+    bsv2_put_vec4(mut out, 160u64, p.grade_lift, p.grade_gamma, p.grade_gain, p.tonemap_mode.to_f32())
+
+    // Evaluated StyleParams (bytes 176..431, sp0..sp15).
+    let s: StyleParams = eval_effective_style_params(st)
+    bsv2_put_vec4(mut out, 176u64, s.style_mode.to_f32(), s.cloud_mode.to_f32(), s.sky_mode.to_f32(), s.water_mode.to_f32())
+    bsv2_put_vec4(mut out, 192u64, s.shadow_softness, s.sss_strength, s.pbr_strength, s.emissive_boost)
+    bsv2_put_vec4(mut out, 208u64, s.colored_light_strength, s.wetness_override, s.aurora_strength, s.star_strength)
+    bsv2_put_vec4(mut out, 224u64, s.biolum_strength, s.outline_strength, s.cel_bands, s.kuwahara_radius)
+    bsv2_put_vec4(mut out, 240u64, s.outline_r, s.outline_g, s.outline_b, s.hatch_strength)
+    bsv2_put_vec4(mut out, 256u64, s.paper_grain, s.halftone_strength, s.pixelate_scale, s.dither_bits)
+    bsv2_put_vec4(mut out, 272u64, s.crt_strength, s.halation_strength, s.anamorphic_bloom, s.chroma_aberration)
+    bsv2_put_vec4(mut out, 288u64, s.film_grain, s.dof_tilt_shift, s.dof_focus_dist, s.dof_aperture)
+    bsv2_put_vec4(mut out, 304u64, s.heat_haze, s.iridescence, s.lens_flare, s.sharpen)
+    bsv2_put_vec4(mut out, 320u64, s.purkinje, s.water_wave_amp, s.water_clarity, s.water_foam)
+    bsv2_put_vec4(mut out, 336u64, s.water_caustics, s.height_fog_density, s.height_fog_y, s.wind_strength)
+    bsv2_put_vec4(mut out, 352u64, s.sun_size, s.moon_size, s.rim_strength, s.auto_exposure_bias)
+    bsv2_put_vec4(mut out, 368u64, s.rim_r, s.rim_g, s.rim_b, s.shadow_tint_strength)
+    bsv2_put_vec4(mut out, 384u64, s.split_shadow_r, s.split_shadow_g, s.split_shadow_b, s.split_balance)
+    bsv2_put_vec4(mut out, 400u64, s.split_high_r, s.split_high_g, s.split_high_b, s.cloud_coverage)
+    bsv2_put_vec4(mut out, 416u64, s.cloud_height_scale, s.fog_mie_g, s.ambient_boost, s.gi_strength)
+
+    // Reserved tail (bytes 432..511, 80 bytes = 20 u32 words, zero-filled).
+    let off: u64 = 432u64
+    while off < BSV2_PACKET_BYTES {
+        wire.put_u32_le(mut out, off, 0u32)
+        off += 4u64
+    }
+    BSV2_PACKET_BYTES
+}

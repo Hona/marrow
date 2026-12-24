@@ -72,3 +72,56 @@ test "shader_looks_scan_select_and_clear" {
         assert bs_active_pack_effective(st) == BS_LOOK_PACK_ID_BASE
     }
 }
+
+test "shader_looks_extended_v2_fields_and_backcompat" {
+    // Legacy 8-param Look defaults to preset 1 params and style.
+    let legacy: str = "{\"schema\":1,\"id\":\"classic\",\"kind\":\"look\",\"versions\":[{\"version\":\"0.0.1\",\"params\":{\"warmth\":0.1}}]}"
+    let .Ok { value: l0 } = parse_shader_look_json(legacy) else { assert false; return }
+    assert l0.params.sun_r == pack_params(1u32).sun_r
+    assert l0.params.cloud_density == pack_params(1u32).cloud_density
+    assert l0.style.cloud_mode == pack_style(1u32).cloud_mode
+
+    // Extended Look with base_pack, new tonemaps, style/cloud/sky/water modes, and style overrides.
+    let ext: str = "{\"schema\":1,\"id\":\"cyber-aurora\",\"name\":\"Cyber Aurora\",\"kind\":\"look\",\"versions\":[{\"version\":\"0.1.0\",\"params\":{\"base_pack\":\"neon-rain\",\"tonemap\":\"agx-punchy\",\"style\":\"borealis\",\"cloud_mode\":\"painterly\",\"sky_mode\":\"arctic-aurora\",\"water_mode\":\"iridescent\",\"aurora\":1.75,\"wetness\":0.5,\"outline\":0.3,\"halation\":0.9,\"grain\":0.25,\"iridescence\":0.8,\"heat_haze\":0.15,\"tilt_shift\":0.4,\"sharpen\":0.7,\"clouds\":1.1,\"godrays\":0.65,\"ao\":0.95,\"shadows\":0.7,\"colored_light\":2.5,\"emissive\":2.2}}]}"
+    let .Ok { value: l1 } = parse_shader_look_json(ext) else { assert false; return }
+    assert l1.params.tonemap_mode == TONEMAP_AGX_PUNCHY
+    assert l1.params.sky_r == pack_params(34u32).sky_r
+    assert std.f32.abs(l1.params.cloud_density - 1.1f32) < 1.0e-5f32
+    assert std.f32.abs(l1.params.godray_strength - 0.65f32) < 1.0e-5f32
+    assert std.f32.abs(l1.params.ao_strength - 0.95f32) < 1.0e-5f32
+    assert std.f32.abs(l1.params.shadow_boost - 0.7f32) < 1.0e-5f32
+    assert l1.style.style_mode == STYLE_BOREALIS
+    assert l1.style.cloud_mode == CLOUD_PAINTERLY
+    assert l1.style.sky_mode == SKY_ARCTIC_AURORA
+    assert l1.style.water_mode == WATER_IRIDESCENT
+    assert std.f32.abs(l1.style.aurora_strength - 1.75f32) < 1.0e-5f32
+    assert std.f32.abs(l1.style.wetness_override - 0.5f32) < 1.0e-5f32
+    assert std.f32.abs(l1.style.outline_strength - 0.3f32) < 1.0e-5f32
+    assert std.f32.abs(l1.style.halation_strength - 0.9f32) < 1.0e-5f32
+    assert std.f32.abs(l1.style.film_grain - 0.25f32) < 1.0e-5f32
+    assert std.f32.abs(l1.style.iridescence - 0.8f32) < 1.0e-5f32
+    assert std.f32.abs(l1.style.heat_haze - 0.15f32) < 1.0e-5f32
+    assert std.f32.abs(l1.style.dof_tilt_shift - 0.4f32) < 1.0e-5f32
+    assert std.f32.abs(l1.style.sharpen - 0.7f32) < 1.0e-5f32
+    assert std.f32.abs(l1.style.colored_light_strength - 2.5f32) < 1.0e-5f32
+    assert std.f32.abs(l1.style.emissive_boost - 2.2f32) < 1.0e-5f32
+
+    let pbr_j: str = "{\"schema\":1,\"id\":\"p\",\"kind\":\"look\",\"versions\":[{\"version\":\"0.0.1\",\"params\":{\"tonemap\":\"pbr-neutral\"}}]}"
+    let .Ok { value: lp } = parse_shader_look_json(pbr_j) else { assert false; return }
+    assert lp.params.tonemap_mode == TONEMAP_PBR_NEUTRAL
+
+    let u2_j: str = "{\"schema\":1,\"id\":\"u\",\"kind\":\"look\",\"versions\":[{\"version\":\"0.0.1\",\"params\":{\"tonemap\":\"uncharted2\"}}]}"
+    let .Ok { value: lu } = parse_shader_look_json(u2_j) else { assert false; return }
+    assert lu.params.tonemap_mode == TONEMAP_UNCHARTED2
+
+    // Switching from Look 500 (active_pack=1) to built-in 1 bumps pack_change_seq.
+    let st: ShaderHostState = ShaderHostState.new()
+    st.custom_looks.push(move l1)
+    assert bs_select_custom_look(mut st, 0u32, true)
+    assert bs_active_look_id(st) == "cyber-aurora"
+    assert bs_active_pack_id(st) == "cyber-aurora"
+    let pseq_before: u32 = st.pack_change_seq
+    select_pack_logical(mut st, 1u32, true, true)
+    assert st.active_look is .None && st.active_pack == 1u32
+    assert st.prev_pack == 500u32 && st.pack_change_seq == pseq_before + 1u32
+}

@@ -5346,6 +5346,9 @@ priv fn rtw_scoped_cfg_key(mod_id: str, key: str) -> str {
 
 priv fn rtw_save_cfg_set(mut b: HostBridge, mod_id: str, key: str, val: str) {
     if mod_id.len() == 0u64 {
+        if key.starts_with("bloodstream.") {
+            b.shader_cfg_dirty = true
+        }
         b.config.insert(key.clone(), val.clone())
         return
     }
@@ -5355,12 +5358,15 @@ priv fn rtw_save_cfg_set(mut b: HostBridge, mod_id: str, key: str, val: str) {
         return
     }
     let scoped: str = rtw_scoped_cfg_key(mod_id, key)
-    if is_valid_mod_cfg_id(mod_id) {
+    if is_valid_mod_cfg_id(mod_id) && !rt_is_ephemeral_bs_key(scoped) {
         let prefix_len: u64 = mod_id.len() + 1u64
         if scoped.len() > prefix_len {
             let subkey: str = scoped[prefix_len..scoped.len()].clone()
             let _recorded: bool = mod_cfg_record_set(mut b.mod_cfg, mod_id, subkey, val)
         }
+    }
+    if scoped.starts_with("bloodstream.") {
+        b.shader_cfg_dirty = true
     }
     b.config.insert(move scoped, val.clone())
 }

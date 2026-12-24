@@ -81,7 +81,7 @@ public final class DedicatedServerTest {
             return false;
         }
         String rel = base.substring(ADAPTER_PKG.length());
-        if (rel.startsWith("metal/")) {
+        if (rel.startsWith("metal/") || rel.startsWith("bloodstream/")) {
             return true;
         }
         int dollar = rel.indexOf('$');

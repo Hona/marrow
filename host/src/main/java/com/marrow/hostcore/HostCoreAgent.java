@@ -79,19 +79,26 @@ public final class HostCoreAgent {
     // SDL3 window flag and property constants verified against org.lwjgl.sdl.SDLVideo (Minecraft 26.4.1).
     static final long SDL_WINDOW_FULLSCREEN = 0x0000000000000001L;
     static final long SDL_WINDOW_HIDDEN = 0x0000000000000008L;
+    static final long SDL_WINDOW_BORDERLESS = 0x0000000000000010L;
+    static final long SDL_WINDOW_RESIZABLE = 0x0000000000000020L;
     static final long SDL_WINDOW_MAXIMIZED = 0x0000000000000080L;
     static final long SDL_WINDOW_MOUSE_GRABBED = 0x0000000000000100L;
     static final long SDL_WINDOW_ALWAYS_ON_TOP = 0x0000000000010000L;
     static final long SDL_WINDOW_KEYBOARD_GRABBED = 0x0000000000100000L;
     static final long SDL_WINDOW_NOT_FOCUSABLE = 0x0000000080000000L;
-    static final long SDL_WINDOW_HEADLESS_SET_MASK = SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE;
+    static final long SDL_WINDOW_HEADLESS_SET_MASK = SDL_WINDOW_HIDDEN
+        | SDL_WINDOW_BORDERLESS
+        | SDL_WINDOW_NOT_FOCUSABLE;
     static final long SDL_WINDOW_HEADLESS_CLEAR_MASK = SDL_WINDOW_FULLSCREEN
+        | SDL_WINDOW_RESIZABLE
         | SDL_WINDOW_MAXIMIZED
         | SDL_WINDOW_MOUSE_GRABBED
         | SDL_WINDOW_KEYBOARD_GRABBED
         | SDL_WINDOW_ALWAYS_ON_TOP;
 
     private static final String SDL_PROP_WINDOW_CREATE_HIDDEN = "SDL.window.create.hidden";
+    private static final String SDL_PROP_WINDOW_CREATE_BORDERLESS = "SDL.window.create.borderless";
+    private static final String SDL_PROP_WINDOW_CREATE_RESIZABLE = "SDL.window.create.resizable";
     private static final String SDL_PROP_WINDOW_CREATE_FOCUSABLE = "SDL.window.create.focusable";
     private static final String SDL_PROP_WINDOW_CREATE_FULLSCREEN = "SDL.window.create.fullscreen";
     private static final String SDL_PROP_WINDOW_CREATE_MAXIMIZED = "SDL.window.create.maximized";
@@ -222,6 +229,8 @@ public final class HostCoreAgent {
                 cb.iload(0);
                 cb.ifeq(skip);
                 emitSetBool(cb, cdProps, mtdSetBool, SDL_PROP_WINDOW_CREATE_HIDDEN, true);
+                emitSetBool(cb, cdProps, mtdSetBool, SDL_PROP_WINDOW_CREATE_BORDERLESS, true);
+                emitSetBool(cb, cdProps, mtdSetBool, SDL_PROP_WINDOW_CREATE_RESIZABLE, false);
                 emitSetBool(cb, cdProps, mtdSetBool, SDL_PROP_WINDOW_CREATE_FOCUSABLE, false);
                 emitSetBool(cb, cdProps, mtdSetBool, SDL_PROP_WINDOW_CREATE_FULLSCREEN, false);
                 emitSetBool(cb, cdProps, mtdSetBool, SDL_PROP_WINDOW_CREATE_MAXIMIZED, false);
@@ -271,8 +280,8 @@ public final class HostCoreAgent {
 
     /**
      * Patches {@code org/lwjgl/sdl/SDLVideo} bytecode so headless runs force
-     * {@code SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE} (and clear fullscreen, maximized,
-     * grab, and always-on-top flags) on window creation, and suppress window show, raise, restore,
+     * {@code SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_NOT_FOCUSABLE} (and clear fullscreen,
+     * resizable, maximized, grab, and always-on-top flags) on window creation, and suppress window show, raise, restore,
      * maximize, flash, grab, fullscreen, focusable, always-on-top, and system-menu calls.
      *
      * @return patched classfile bytes, or {@code null} when {@code classfileBuffer} is {@code null}

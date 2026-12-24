@@ -29,6 +29,10 @@ public final class Mc264Hooks {
     public static final String CLS_TEXT_INPUT_MANAGER = "com/mojang/blaze3d/platform/TextInputManager";
     public static final String CLS_CAMERA = "net/minecraft/client/Camera";
     public static final String CLS_GAME_RENDERER = "net/minecraft/client/renderer/GameRenderer";
+    public static final String CLS_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
+    public static final String CLS_LEVEL_EXTRACTOR = "net/minecraft/client/renderer/extract/LevelExtractor";
+    public static final String CLS_RENDER_SYSTEM = "com/mojang/blaze3d/systems/RenderSystem";
+    public static final String CLS_TEXTURE_ATLAS = "net/minecraft/client/renderer/texture/TextureAtlas";
     public static final String CLS_GUI = "net/minecraft/client/gui/Gui";
     public static final String CLS_HUD = "net/minecraft/client/gui/Hud";
     public static final String CLS_CHAT_COMPONENT = "net/minecraft/client/gui/components/ChatComponent";
@@ -79,6 +83,25 @@ public final class Mc264Hooks {
 
     public static final String DESC_PACK_REPO_INIT =
         "([Lnet/minecraft/server/packs/repository/RepositorySource;)V";
+
+    public static final String DESC_BS_MAIN_PASS =
+        "(Lnet/minecraft/client/renderer/LevelRenderer;"
+        + "Lnet/minecraft/client/renderer/state/level/LevelRenderState;"
+        + "Lnet/minecraft/client/renderer/LevelTargetBundle;"
+        + "Lcom/mojang/blaze3d/pipeline/RenderTarget;"
+        + "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;"
+        + "Lnet/minecraft/client/renderer/chunk/ChunkSectionsToRender;"
+        + "Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;Z)Z";
+
+    public static final String DESC_BS_REDIRECT_PIPELINE =
+        "(Lcom/mojang/blaze3d/pipeline/RenderPipeline;"
+        + "Lcom/mojang/renderpearl/api/pipeline/RenderPassLayout$Subpass;)"
+        + "Lcom/mojang/renderpearl/api/pipeline/CompiledRenderPipeline;";
+
+    private static final String DESC_LR_MAIN_LAMBDA =
+        "(Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"
+        + "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;"
+        + "ZLnet/minecraft/client/renderer/chunk/ChunkSectionsToRender;ZZ)V";
 
     private static final Map<String, List<Hook>> COMMON_HOOKS = Map.ofEntries(
         Map.entry(CLS_REGISTRY_BUILDER, List.of(
@@ -349,7 +372,10 @@ public final class Mc264Hooks {
             Hook.tail("unload", "(Lnet/minecraft/world/level/chunk/LevelChunk;)V",
                 ADAPTER, "onClientChunkUnloaded",
                 "(Lnet/minecraft/client/multiplayer/ClientLevel;Lnet/minecraft/world/level/chunk/LevelChunk;)V",
-                Arg.THIS, Arg.aload(1))
+                Arg.THIS, Arg.aload(1)),
+            Hook.head("setSkyFlashTime", "(I)V",
+                ADAPTER, "onClientSkyFlash", "(I)V",
+                Arg.iload(1))
         )),
         Map.entry(CLS_CLIENT_CHUNK_CACHE, List.of(
             Hook.tail("onLightUpdate",
@@ -376,6 +402,15 @@ public final class Mc264Hooks {
         )),
         Map.entry(CLS_GAME_RENDERER, List.of(
             Hook.head("render", "()V", ADAPTER, "onFrameBegin", "()V"),
+            Hook.headVeto("useImprovedTransparency", "()Z", ADAPTER, "shouldSkipVanillaOit", "()Z"),
+            Hook.redirectInvoke(
+                "renderLevel", "()V",
+                InvokeMatch.first(
+                    "net/minecraft/client/renderer/ProjectionMatrixBuffer",
+                    "getBuffer",
+                    "(Lorg/joml/Matrix4f;)Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"),
+                ADAPTER, "onBloodstreamProjectionMatrix",
+                "(Lnet/minecraft/client/renderer/ProjectionMatrixBuffer;Lorg/joml/Matrix4f;)Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"),
             // Fire right after LevelRenderer.render and BEFORE render3dHud clears the world depth buffer for the hand.
             // Local 5 is the camera and local 6 the projection that the world was drawn with, bobbing included.
             Hook.afterInvoke(
@@ -388,6 +423,40 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lorg/joml/Matrix4f;)V",
                 Arg.aload(5), Arg.aload(6)),
             Hook.tail("render", "()V", ADAPTER, "onFrameEnd", "()V")
+        )),
+        Map.entry(CLS_LEVEL_RENDERER, List.of(
+            Hook.headVeto(
+                "addSkyPass",
+                "(Lcom/mojang/blaze3d/framegraph/FrameGraphBuilder;Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;)V",
+                ADAPTER, "shouldSkipVanillaSkyOrClouds", "()Z"),
+            Hook.headVeto(
+                "addCloudsPass",
+                "(Lcom/mojang/blaze3d/framegraph/FrameGraphBuilder;Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;)V",
+                ADAPTER, "shouldSkipVanillaSkyOrClouds", "()Z"),
+            Hook.headVeto("shouldRenderSky", "()Z", ADAPTER, "shouldSkipVanillaSkyOrClouds", "()Z"),
+            Hook.headVeto("shouldRenderClouds", "()Z", ADAPTER, "shouldSkipVanillaSkyOrClouds", "()Z")
+        )),
+        Map.entry(CLS_LEVEL_EXTRACTOR, List.of(
+            Hook.tail(
+                "extract",
+                "(Lnet/minecraft/client/DeltaTracker;Lnet/minecraft/client/Camera;F)V",
+                ADAPTER, "onLevelExtractTail",
+                "(Lnet/minecraft/client/Camera;)V",
+                Arg.aload(2))
+        )),
+        Map.entry(CLS_RENDER_SYSTEM, List.of(
+            Hook.head(
+                "setCurrentPipelineCache",
+                "(Lcom/mojang/blaze3d/pipeline/PipelineCache;)Lcom/mojang/blaze3d/pipeline/PipelineCache;",
+                ADAPTER, "onPipelineCacheChanged", "()V")
+        )),
+        Map.entry(CLS_TEXTURE_ATLAS, List.of(
+            Hook.tail(
+                "upload",
+                "(Lnet/minecraft/client/renderer/texture/SpriteLoader$Preparations;)V",
+                ADAPTER, "onTextureAtlasUpload",
+                "(Lnet/minecraft/client/renderer/texture/TextureAtlas;Lnet/minecraft/client/renderer/texture/SpriteLoader$Preparations;)V",
+                Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_GUI, List.of(
             Hook.tail("extractRenderState", "(Lnet/minecraft/client/DeltaTracker;ZZ)V",
@@ -744,7 +813,169 @@ public final class Mc264Hooks {
         if (hooks.isEmpty()) {
             return null;
         }
-        return ClassFileHooker.apply(classBytes, hooks, List.of(), resolver);
+        byte[] patched = ClassFileHooker.apply(classBytes, hooks, List.of(), resolver);
+        if (!dedicatedServer && CLS_LEVEL_RENDERER.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = patchLevelRendererMainPass(base, resolver);
+            return next != null ? next : patched;
+        }
+        if (!dedicatedServer && CLS_RENDER_SYSTEM.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = patchRenderSystemGetCompiledPipeline(base, resolver);
+            return next != null ? next : patched;
+        }
+        return patched;
+    }
+
+    /**
+     * Wraps the main solid/sky/translucent section of {@code LevelRenderer.lambda$addMainPass$0}
+     * (after {@code prepareTranslucents}, {@code lighting().setupFor(LEVEL)}, and
+     * {@code executeWaterMask}, and before {@code executeOutline} / {@code executeSeeThrough} /
+     * {@code executeAlwaysOnTop}) so Bloodstream v2 can replace it cleanly with zero reflection.
+     */
+    static byte[] patchLevelRendererMainPass(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        boolean foundMethod = false;
+        for (java.lang.classfile.MethodModel mm : model.methods()) {
+            if ("lambda$addMainPass$0".equals(mm.methodName().stringValue())
+                && DESC_LR_MAIN_LAMBDA.equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                    if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                        && ADAPTER.equals(inv.owner().asInternalName())
+                        && "onBloodstreamMainPass".equals(inv.name().stringValue())) {
+                        return null;
+                    }
+                }
+                foundMethod = true;
+                break;
+            }
+        }
+        if (!foundMethod) {
+            throw new IllegalArgumentException(
+                "Required hook did not match " + CLS_LEVEL_RENDERER + ".lambda$addMainPass$0" + DESC_LR_MAIN_LAMBDA);
+        }
+        java.lang.constant.ClassDesc cdLr = java.lang.constant.ClassDesc.ofInternalName(CLS_LEVEL_RENDERER);
+        java.lang.constant.ClassDesc cdLrs = java.lang.constant.ClassDesc.ofInternalName(
+            "net/minecraft/client/renderer/state/level/LevelRenderState");
+        java.lang.constant.ClassDesc cdTargets = java.lang.constant.ClassDesc.ofInternalName(
+            "net/minecraft/client/renderer/LevelTargetBundle");
+        java.lang.constant.ClassDesc cdAdapter = java.lang.constant.ClassDesc.ofInternalName(ADAPTER);
+        java.lang.constant.MethodTypeDesc mtdMain = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_BS_MAIN_PASS);
+        boolean[] seen = new boolean[2];
+
+        java.lang.classfile.CodeTransform tx = new java.lang.classfile.CodeTransform() {
+            private java.lang.classfile.Label toOutline;
+
+            @Override
+            public void accept(java.lang.classfile.CodeBuilder cb, java.lang.classfile.CodeElement el) {
+                if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                    && CLS_LEVEL_RENDERER.equals(inv.owner().asInternalName())) {
+                    String name = inv.name().stringValue();
+                    if (!seen[0] && "getImprovedFogTextures".equals(name)) {
+                        // Operand stack currently holds [this].
+                        seen[0] = true;
+                        toOutline = cb.newLabel();
+                        java.lang.classfile.Label fallthrough = cb.newLabel();
+                        cb.aload(0);
+                        cb.aload(0);
+                        cb.getfield(cdLr, "levelRenderState", cdLrs);
+                        cb.aload(0);
+                        cb.getfield(cdLr, "targets", cdTargets);
+                        cb.aload(10); // main RenderTarget
+                        cb.aload(2);  // PreparedFrame
+                        cb.aload(4);  // ChunkSectionsToRender
+                        cb.aload(1);  // fogBuffer GpuBufferSlice
+                        cb.iload(12); // hasWaterMask
+                        cb.invokestatic(cdAdapter, "onBloodstreamMainPass", mtdMain);
+                        cb.ifeq(fallthrough);
+                        cb.aload(2);  // stack is now [this, preparedFrame]
+                        cb.goto_(toOutline);
+                        cb.labelBinding(fallthrough); // stack is [this]
+                        cb.with(el);
+                        return;
+                    }
+                    if (seen[0] && !seen[1] && "executeOutline".equals(name)) {
+                        // Operand stack currently holds [this, preparedFrame].
+                        seen[1] = true;
+                        cb.labelBinding(toOutline);
+                        cb.with(el);
+                        return;
+                    }
+                }
+                cb.with(el);
+            }
+        };
+        byte[] out = cf.transformClass(model, java.lang.classfile.ClassTransform.transformingMethodBodies(
+            mm -> "lambda$addMainPass$0".equals(mm.methodName().stringValue())
+                && DESC_LR_MAIN_LAMBDA.equals(mm.methodType().stringValue()),
+            tx));
+        if (!seen[0] || !seen[1]) {
+            throw new IllegalArgumentException(
+                "LevelRenderer.lambda$addMainPass$0 anchor mismatch (fog=" + seen[0] + ", outline=" + seen[1] + ")");
+        }
+        return out;
+    }
+
+    /**
+     * Prepends a non-null early return calling {@code Mc264Adapter.onBloodstreamRedirectPipeline}
+     * to {@code RenderSystem.getCompiledPipelineNullable}, covering both
+     * {@code getCompiledPipeline} and {@code getCompiledPipelineNullable} without recursion.
+     */
+    static byte[] patchRenderSystemGetCompiledPipeline(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        boolean foundMethod = false;
+        for (java.lang.classfile.MethodModel mm : model.methods()) {
+            if ("getCompiledPipelineNullable".equals(mm.methodName().stringValue())
+                && DESC_BS_REDIRECT_PIPELINE.equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                    if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                        && ADAPTER.equals(inv.owner().asInternalName())
+                        && "onBloodstreamRedirectPipeline".equals(inv.name().stringValue())) {
+                        return null;
+                    }
+                }
+                foundMethod = true;
+                break;
+            }
+        }
+        if (!foundMethod) {
+            throw new IllegalArgumentException(
+                "Required hook did not match " + CLS_RENDER_SYSTEM
+                    + ".getCompiledPipelineNullable" + DESC_BS_REDIRECT_PIPELINE);
+        }
+        java.lang.constant.ClassDesc cdAdapter = java.lang.constant.ClassDesc.ofInternalName(ADAPTER);
+        java.lang.constant.MethodTypeDesc mtd = java.lang.constant.MethodTypeDesc.ofDescriptor(DESC_BS_REDIRECT_PIPELINE);
+        java.lang.classfile.CodeTransform tx = new java.lang.classfile.CodeTransform() {
+            @Override
+            public void atStart(java.lang.classfile.CodeBuilder cb) {
+                java.lang.classfile.Label cont = cb.newLabel();
+                cb.aload(0);
+                cb.aload(1);
+                cb.invokestatic(cdAdapter, "onBloodstreamRedirectPipeline", mtd);
+                cb.dup();
+                cb.ifnull(cont);
+                cb.areturn();
+                cb.labelBinding(cont);
+                cb.pop();
+            }
+
+            @Override
+            public void accept(java.lang.classfile.CodeBuilder cb, java.lang.classfile.CodeElement el) {
+                cb.with(el);
+            }
+        };
+        return cf.transformClass(model, java.lang.classfile.ClassTransform.transformingMethodBodies(
+            mm -> "getCompiledPipelineNullable".equals(mm.methodName().stringValue())
+                && DESC_BS_REDIRECT_PIPELINE.equals(mm.methodType().stringValue()),
+            tx));
     }
 
     /** Prepends {@code MarrowBridge.wrapPackSources} to {@code PackRepository.<init>}. */

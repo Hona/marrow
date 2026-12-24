@@ -1406,7 +1406,7 @@ pub fn build_mrhi_look_stream(st: gpu.ShaderHostState, width: u32, height: u32, 
 /// built-in preset is active. Routes directly from `frame_bytes` so it works even when no
 /// mod subscribes to `HOOK_WORLD_RENDER_INSTANCED`. Zero-cost no-op when disabled.
 pub fn rt_flush_mrhi_look(routes: RingRoutes, st: gpu.ShaderHostState, fbw: i32, fbh: i32) -> bool needs { sys.SysC } {
-    if fbw <= 0i32 || fbh <= 0i32 { return false }
+    if st.v2_host_ready || fbw <= 0i32 || fbh <= 0i32 { return false }
     let buf: [u8; 512] = [0u8; 512]
     let n: u64 = build_mrhi_look_stream(st, fbw.to_u32(), fbh.to_u32(), mut buf)
     if n < rhi.MRHI_HEADER_BYTES { return false }

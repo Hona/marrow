@@ -18,6 +18,42 @@ pub fn clamp_fog(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 3.0f32) }
 pub fn clamp_clouds(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 2.5f32) }
 /// Internal shader-host helper `clamp_ao` exported for workspace callers.
 pub fn clamp_ao(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 2.5f32) }
+/// Clamps the user contrast multiplier into `[0.5, 2.0]`.
+pub fn clamp_contrast(v: f32) -> f32 { math.clamp_f32(v, 0.5f32, 2.0f32) }
+/// Clamps the user shadow-boost multiplier into `[0.0, 2.0]`.
+pub fn clamp_shadows(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 2.0f32) }
+/// Clamps the user godray multiplier into `[0.0, 3.0]`.
+pub fn clamp_godrays(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 3.0f32) }
+/// Clamps the user water-wave amplitude multiplier into `[0.0, 2.5]`.
+pub fn clamp_water_waves(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 2.5f32) }
+/// Clamps the user foliage wind multiplier into `[0.0, 2.5]`.
+pub fn clamp_wind(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 2.5f32) }
+/// Clamps the user RCAS sharpen multiplier into `[0.0, 2.0]`.
+pub fn clamp_sharpen(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 2.0f32) }
+/// Clamps the user emissive-boost multiplier into `[0.0, 3.0]`.
+pub fn clamp_emissive(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 3.0f32) }
+/// Clamps the user colored-blocklight multiplier into `[0.0, 3.0]`.
+pub fn clamp_colored_light(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 3.0f32) }
+/// Clamps the additive warmth offset into `[-0.8, 0.8]`.
+pub fn clamp_warmth(v: f32) -> f32 { math.clamp_f32(v, -0.8f32, 0.8f32) }
+/// Clamps the wetness override knob into `[-1.0, 1.0]` (`< 0` uses preset/weather).
+pub fn clamp_wetness_override(v: f32) -> f32 { math.clamp_f32(v, -1.0f32, 1.0f32) }
+/// Clamps a style override knob (`aurora`, `outline`, `halation`, `grain`) into `[-1.0, 2.0]` (`< 0` uses preset).
+pub fn clamp_style_override(v: f32) -> f32 { math.clamp_f32(v, -1.0f32, 2.0f32) }
+/// Clamps the depth-of-field focus distance in meters into `[0.5, 200.0]`.
+pub fn clamp_dof_focus(v: f32) -> f32 { math.clamp_f32(v, 0.5f32, 200.0f32) }
+/// Clamps the depth-of-field aperture override into `[0.0, 1.0]` (`0` uses preset).
+pub fn clamp_dof_aperture(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 1.0f32) }
+/// Clamps the live split-screen wipe position into `[0.05, 0.95]`.
+pub fn clamp_split_pos(v: f32) -> f32 { math.clamp_f32(v, 0.05f32, 0.95f32) }
+/// Clamps the Photo Mode time override to `-1.0` (live) or `[0.0, 24000.0]` ticks.
+pub fn clamp_time_override(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v < 0.0f32 { -1.0f32 } else { math.clamp_f32(v, 0.0f32, 24000.0f32) }
+}
+/// Clamps the Photo Mode weather override to `-1.0` (live) or `[0.0, 1.0]`.
+pub fn clamp_weather_override(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v < 0.0f32 { -1.0f32 } else { math.clamp_f32(v, 0.0f32, 1.0f32) }
+}
 /// Internal shader-host helper `clamp_transition_ms` exported for workspace callers.
 pub fn clamp_transition_ms(v: f32) -> f32 { math.clamp_f32(v, 150.0f32, 900.0f32) }
 
@@ -222,12 +258,29 @@ pub fn encode_config_parts(
         }
         oi += 1u64
     }
+    push_kv_str(mut b, "profile", profile_id(st.profile))
     push_kv_f32(mut b, "exposure_mul", clamp_exposure(exposure_mul))
     push_kv_f32(mut b, "bloom_mul", clamp_bloom(st.bloom_mul))
     push_kv_f32(mut b, "sat_mul", clamp_sat(st.sat_mul))
+    push_kv_f32(mut b, "contrast_mul", clamp_contrast(st.contrast_mul))
     push_kv_f32(mut b, "fog_mul", clamp_fog(st.fog_mul))
     push_kv_f32(mut b, "clouds_mul", clamp_clouds(st.clouds_mul))
     push_kv_f32(mut b, "ao_mul", clamp_ao(st.ao_mul))
+    push_kv_f32(mut b, "shadows_mul", clamp_shadows(st.shadows_mul))
+    push_kv_f32(mut b, "godrays_mul", clamp_godrays(st.godrays_mul))
+    push_kv_f32(mut b, "water_waves_mul", clamp_water_waves(st.water_waves_mul))
+    push_kv_f32(mut b, "wind_mul", clamp_wind(st.wind_mul))
+    push_kv_f32(mut b, "sharpen_mul", clamp_sharpen(st.sharpen_mul))
+    push_kv_f32(mut b, "emissive_mul", clamp_emissive(st.emissive_mul))
+    push_kv_f32(mut b, "colored_light_mul", clamp_colored_light(st.colored_light_mul))
+    push_kv_f32(mut b, "warmth_add", clamp_warmth(st.warmth_add))
+    push_kv_f32(mut b, "wetness_override", clamp_wetness_override(st.wetness_override))
+    push_kv_f32(mut b, "aurora_override", clamp_style_override(st.aurora_override))
+    push_kv_f32(mut b, "outline_override", clamp_style_override(st.outline_override))
+    push_kv_f32(mut b, "halation_override", clamp_style_override(st.halation_override))
+    push_kv_f32(mut b, "grain_override", clamp_style_override(st.grain_override))
+    push_kv_f32(mut b, "dof_focus", clamp_dof_focus(st.dof_focus))
+    push_kv_f32(mut b, "dof_aperture", clamp_dof_aperture(st.dof_aperture))
     let mode_u64: u64 = if st.transition_mode > TRANS_FADE { TRANS_FADE.to_u64() } else { st.transition_mode.to_u64() }
     push_kv_u64(mut b, "transition_mode", mode_u64)
     push_kv_f32(mut b, "transition_ms", clamp_transition_ms(st.transition_ms))
@@ -236,6 +289,20 @@ pub fn encode_config_parts(
     push_kv_bool(mut b, "fx_clouds", st.fx_clouds)
     push_kv_bool(mut b, "fx_godrays", st.fx_godrays)
     push_kv_bool(mut b, "fx_vignette", st.fx_vignette)
+    push_kv_bool(mut b, "fx_shadows", st.fx_shadows)
+    push_kv_bool(mut b, "fx_gi", st.fx_gi)
+    push_kv_bool(mut b, "fx_ssr", st.fx_ssr)
+    push_kv_bool(mut b, "fx_taa", st.fx_taa)
+    push_kv_bool(mut b, "fx_waving", st.fx_waving)
+    push_kv_bool(mut b, "fx_colored_light", st.fx_colored_light)
+    push_kv_bool(mut b, "fx_pbr", st.fx_pbr)
+    push_kv_bool(mut b, "fx_auto_exposure", st.fx_auto_exposure)
+    push_kv_bool(mut b, "fx_puddles", st.fx_puddles)
+    push_kv_bool(mut b, "fx_lens_flare", st.fx_lens_flare)
+    push_kv_bool(mut b, "fx_shadow_cache", st.fx_shadow_cache)
+    push_kv_bool(mut b, "fx_dof", st.fx_dof)
+    push_kv_bool(mut b, "fx_motion_blur", st.fx_motion_blur)
+    push_kv_bool(mut b, "fx_profiler_hud", st.fx_profiler_hud)
     if gbuffers_enabled {
         push_kv_bool(mut b, "gbuffers_enabled", true)
     }
@@ -319,9 +386,13 @@ pub fn decode_config(mut st: ShaderHostState, src: str) {
             continue
         }
 
-        if key == "active_pack" {
-            if parse_u64_opt(val) is .Some(v) {
-                let capped: u32 = if v >= PACK_COUNT.to_u64() { PACK_COUNT - 1u32 } else { v.to_u32() }
+        if key == "active_pack" || key == "bloodstream.pack" {
+            let parsed_pack: Option<u32> = if parse_u64_opt(val) is .Some(v) {
+                .Some(if v >= PACK_COUNT.to_u64() { PACK_COUNT - 1u32 } else { v.to_u32() })
+            } else {
+                pack_index_by_id(val)
+            }
+            if parsed_pack is .Some(capped) {
                 st.active_pack = capped
                 st.committed_pack = capped
                 st.prev_pack = capped
@@ -331,6 +402,8 @@ pub fn decode_config(mut st: ShaderHostState, src: str) {
                 reset_cfg_transition_and_hover(mut st)
                 saw_active_pack = true
             }
+        } else if key == "profile" || key == "bloodstream.profile" {
+            if parse_profile(val) is .Some(p) { st.profile = p }
         } else if key == "source_kind" || key == "bloodstream.source_kind" {
             if parse_pack_source_kind(val) is .Some(sk) {
                 saw_source_kind = .Some(sk)
@@ -365,12 +438,59 @@ pub fn decode_config(mut st: ShaderHostState, src: str) {
             if parse_finite_f32_opt(val) is .Some(v) { st.clouds_mul = clamp_clouds(v) }
         } else if key == "ao_mul" {
             if parse_finite_f32_opt(val) is .Some(v) { st.ao_mul = clamp_ao(v) }
-        } else if key == "transition_mode" {
+        } else if key == "contrast_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.contrast_mul = clamp_contrast(v) }
+        } else if key == "shadows_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.shadows_mul = clamp_shadows(v) }
+        } else if key == "godrays_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.godrays_mul = clamp_godrays(v) }
+        } else if key == "water_waves_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.water_waves_mul = clamp_water_waves(v) }
+        } else if key == "wind_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.wind_mul = clamp_wind(v) }
+        } else if key == "sharpen_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.sharpen_mul = clamp_sharpen(v) }
+        } else if key == "emissive_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.emissive_mul = clamp_emissive(v) }
+        } else if key == "colored_light_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.colored_light_mul = clamp_colored_light(v) }
+        } else if key == "warmth_add" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.warmth_add = clamp_warmth(v) }
+        } else if key == "wetness_override" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.wetness_override = clamp_wetness_override(v) }
+        } else if key == "aurora_override" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.aurora_override = clamp_style_override(v) }
+        } else if key == "outline_override" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.outline_override = clamp_style_override(v) }
+        } else if key == "halation_override" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.halation_override = clamp_style_override(v) }
+        } else if key == "grain_override" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.grain_override = clamp_style_override(v) }
+        } else if key == "dof_focus" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.dof_focus = clamp_dof_focus(v) }
+        } else if key == "dof_aperture" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.dof_aperture = clamp_dof_aperture(v) }
+        } else if key.starts_with("bloodstream.knob.") && key.len() > 17u64 {
+            if parse_finite_f32_opt(val) is .Some(v) {
+                let was_dirty: bool = st.dirty_config
+                let kname: str = key[17u64..key.len()].trim()
+                let _ok: bool = set_knob(mut st, kname, v)
+                st.dirty_config = was_dirty
+            }
+        } else if key == "transition_mode" || key == "bloodstream.trans_mode" {
             if parse_u64_opt(val) is .Some(v) {
                 st.transition_mode = if v > TRANS_FADE.to_u64() { TRANS_FADE } else { v.to_u8() }
             }
-        } else if key == "transition_ms" {
+        } else if key == "transition_ms" || key == "bloodstream.trans_ms" {
             if parse_finite_f32_opt(val) is .Some(v) { st.transition_ms = clamp_transition_ms(v) }
+        } else if key == "bloodstream.split" {
+            if parse_bool_opt(val) is .Some(v) { st.split_enabled = v }
+        } else if key == "bloodstream.split_pos" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.split_pos = clamp_split_pos(v) }
+        } else if key == "bloodstream.time_override" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.time_override = clamp_time_override(v) }
+        } else if key == "bloodstream.weather_override" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.weather_override = clamp_weather_override(v) }
         } else if key == "hover_preview" {
             if parse_bool_opt(val) is .Some(v) { st.hover_preview = v }
         } else if key == "fx_bloom" {
@@ -381,6 +501,41 @@ pub fn decode_config(mut st: ShaderHostState, src: str) {
             if parse_bool_opt(val) is .Some(v) { st.fx_godrays = v }
         } else if key == "fx_vignette" {
             if parse_bool_opt(val) is .Some(v) { st.fx_vignette = v }
+        } else if key == "fx_shadows" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_shadows = v }
+        } else if key == "fx_gi" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_gi = v }
+        } else if key == "fx_ssr" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_ssr = v }
+        } else if key == "fx_taa" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_taa = v }
+        } else if key == "fx_waving" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_waving = v }
+        } else if key == "fx_colored_light" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_colored_light = v }
+        } else if key == "fx_pbr" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_pbr = v }
+        } else if key == "fx_auto_exposure" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_auto_exposure = v }
+        } else if key == "fx_puddles" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_puddles = v }
+        } else if key == "fx_lens_flare" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_lens_flare = v }
+        } else if key == "fx_shadow_cache" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_shadow_cache = v }
+        } else if key == "fx_dof" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_dof = v }
+        } else if key == "fx_motion_blur" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_motion_blur = v }
+        } else if key == "fx_profiler_hud" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_profiler_hud = v }
+        } else if key.starts_with("bloodstream.fx.") && key.len() > 15u64 {
+            if parse_bool_opt(val) is .Some(v) {
+                let was_dirty: bool = st.dirty_config
+                let fname: str = key[15u64..key.len()].trim()
+                let _ok: bool = set_fx(mut st, fname, v)
+                st.dirty_config = was_dirty
+            }
         } else if key == "gbuffers_enabled" || key == "bloodstream.gbuffers_enabled" {
             if parse_bool_opt(val) is .Some(v) { bs_apply_gbuffers_enabled(mut st, v) }
         }
@@ -522,6 +677,7 @@ pub fn apply_host_zip_config(mut st: ShaderHostState, raw_zip_cfg: str) -> bool 
                 st.pending_zip_pack_id = ""
                 st.pending_gbuffer_sync = false
                 pr_clear_geometry_exports(mut st.pass_rt)
+                bs_bump_pack_seq(mut st)
                 return true
             }
         }
@@ -534,7 +690,11 @@ pub fn apply_host_zip_config(mut st: ShaderHostState, raw_zip_cfg: str) -> bool 
         if st.active_zip_pack == .Some(zidx) && st.committed_zip_pack == .Some(zidx) {
             return false
         }
-        return select_zip_pack(mut st, zidx, true)
+        let ok: bool = select_zip_pack(mut st, zidx, true)
+        if ok {
+            bs_bump_pack_seq(mut st)
+        }
+        return ok
     }
     if st.pending_zip_pack_id == trimmed && st.active_zip_pack.is_none() {
         return false
@@ -549,5 +709,6 @@ pub fn apply_host_zip_config(mut st: ShaderHostState, raw_zip_cfg: str) -> bool 
     st.committed_zip_pack = .None
     st.pending_zip_pack_id = move trimmed
     reset_cfg_transition_and_hover(mut st)
+    bs_bump_pack_seq(mut st)
     true
 }

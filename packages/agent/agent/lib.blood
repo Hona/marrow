@@ -450,6 +450,18 @@ pub struct AgentServer {
     pub last_frame_ms: f32
     /// Currently active shader pack index.
     pub active_pack: u32
+    /// Active Bloodstream v2 quality profile slug (`"flash"`..`"overdrive"`, default `"artery"`).
+    pub shader_profile: str
+    /// Active shader pack, custom Look, or `.zip` slug identifier (default `"off"`).
+    pub shader_pack_id: str
+    /// Active custom Look slug identifier, or `""` when no custom Look is active.
+    pub shader_look: str
+    /// `true` when the live split-screen vanilla-vs-shader comparison wipe is enabled.
+    pub shader_split: bool
+    /// `true` when instant vanilla peek bypass is active.
+    pub shader_peek: bool
+    /// Latest comma-separated `bloodstream.gpu_stats` telemetry string (empty when unset).
+    pub shader_gpu_stats: str
     /// Size of the mapped `.clot` archive in bytes.
     pub clot_bytes: u64
     /// Queued shader pack switch index (`-1` when no switch is pending).
@@ -1480,6 +1492,12 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         last_gpu_ns: 0u64,
         last_frame_ms: 0.0f32,
         active_pack: 0u32,
+        shader_profile: "artery",
+        shader_pack_id: "off",
+        shader_look: "",
+        shader_split: false,
+        shader_peek: false,
+        shader_gpu_stats: "",
         clot_bytes: 0u64,
         pending_pack: -1i32,
         pending_pack_instant: false,
@@ -1845,6 +1863,12 @@ priv fn is_reserved_state_key(key: str) -> bool {
         || key == "dim"
         || key == "world_time"
         || key == "active_pack"
+        || key == "shader_profile"
+        || key == "shader_pack_id"
+        || key == "shader_look"
+        || key == "shader_split"
+        || key == "shader_peek"
+        || key == "shader_gpu_stats"
         || key == "quit_requested"
         || key == "splash_done"
         || key == "active_job_id"
@@ -3361,6 +3385,18 @@ priv fn encode_state_json(
     push_dec_i64(mut out, world_time)
     out.push_str(",\"active_pack\":")
     push_dec_u64(mut out, active_pack.to_u64())
+    out.push_str(",\"shader_profile\":")
+    push_json_str(mut out, srv.shader_profile, 32u64)
+    out.push_str(",\"shader_pack_id\":")
+    push_json_str(mut out, srv.shader_pack_id, 128u64)
+    out.push_str(",\"shader_look\":")
+    push_json_str(mut out, srv.shader_look, 128u64)
+    out.push_str(",\"shader_split\":")
+    out.push_str(if srv.shader_split { "true" } else { "false" })
+    out.push_str(",\"shader_peek\":")
+    out.push_str(if srv.shader_peek { "true" } else { "false" })
+    out.push_str(",\"shader_gpu_stats\":")
+    push_json_str(mut out, srv.shader_gpu_stats, 512u64)
     out.push_str(",\"quit_requested\":")
     out.push_str(if srv.quit_requested { "true" } else { "false" })
     out.push_str(",\"splash_done\":")
@@ -3772,6 +3808,21 @@ priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, 
     }
     if field == "mc_version" {
         return srv.mc_ver == expected
+    }
+    if field == "shader_profile" {
+        return srv.shader_profile == expected
+    }
+    if field == "shader_pack_id" {
+        return srv.shader_pack_id == expected
+    }
+    if field == "shader_look" {
+        return srv.shader_look == expected
+    }
+    if field == "shader_split" {
+        return (if srv.shader_split { "true" } else { "false" }) == expected
+    }
+    if field == "shader_peek" {
+        return (if srv.shader_peek { "true" } else { "false" }) == expected
     }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
     if field == "active_pack" {

@@ -1,0 +1,792 @@
+namespace runtime
+
+// Bloodstream v2 (`BSV2`) runtime config synchronization, catalog publishing,
+// GPU telemetry ingestion, per-frame transition stepping, and inline 512-byte
+// `CMD_MRHI_RESOURCE` (`MRHI_RES_BLOODSTREAM_STATE = 20`) emission.
+
+/// Host-to-runtime config key carrying 17 comma-separated GPU pass timings and counters.
+pub const CFG_BLOODSTREAM_GPU_STATS: str = "bloodstream.gpu_stats"
+/// Host-to-runtime config key announcing Renderpearl Bloodstream v2 engine support (`"1"`).
+pub const CFG_BLOODSTREAM_V2_HOST: str = "bloodstream.v2_host"
+/// Runtime-to-mod read-only config key listing installed custom Looks (`"id|name;..."`).
+pub const CFG_BLOODSTREAM_LOOKS_LIST: str = "bloodstream.looks_list"
+/// Runtime-to-mod read-only config key listing discovered `.zip` shaderpacks (`"id|name;..."`).
+pub const CFG_BLOODSTREAM_ZIPS_LIST: str = "bloodstream.zips_list"
+/// Maximum accepted byte length for `bloodstream.gpu_stats`.
+pub const MAX_BS_GPU_STATS_BYTES: u64 = 512u64
+
+/// Returns `true` when an unprefixed `bloodstream.<subkey>` is ephemeral or read-only
+/// and must never be persisted to `<game_dir>/config/bloodstream.bcfg` or `marrow.bcfg`.
+pub fn rt_is_ephemeral_bs_subkey(subkey: str) -> bool {
+    subkey == "v2_host"
+        || subkey == "gpu_stats"
+        || subkey == "looks_list"
+        || subkey == "zips_list"
+        || subkey == "reset_knobs"
+        || subkey == "drawer_open"
+        || subkey == "peek"
+        || subkey == "geom_drawn"
+}
+
+/// Returns `true` when a full `bloodstream.*` config key is ephemeral or read-only
+/// and must never be persisted to `mod_cfg` or `marrow.bcfg`.
+pub fn rt_is_ephemeral_bs_key(key: str) -> bool {
+    if !key.starts_with("bloodstream.") || key.len() <= 12u64 {
+        return false
+    }
+    rt_is_ephemeral_bs_subkey(key[12u64..key.len()])
+}
+
+/// Copies active Bloodstream shader telemetry from `core.shader_host` into `core.agent`
+/// for `GET /state`, cloning strings only when they change.
+pub fn rt_sync_agent_shader_telemetry(mut core: RuntimeCore) {
+    core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
+    let prof: str = gpu.profile_id(core.shader_host.profile)
+    if core.agent.shader_profile != prof {
+        core.agent.shader_profile = prof
+    }
+    let pid: str = gpu.bs_active_pack_id(core.shader_host)
+    if core.agent.shader_pack_id != pid {
+        core.agent.shader_pack_id = move pid
+    }
+    let lid: str = gpu.bs_active_look_id(core.shader_host)
+    if core.agent.shader_look != lid {
+        core.agent.shader_look = move lid
+    }
+    core.agent.shader_split = core.shader_host.split_enabled
+    core.agent.shader_peek = core.shader_host.peek_vanilla
+    if core.agent.shader_gpu_stats != core.shader_gpu_stats {
+        core.agent.shader_gpu_stats = core.shader_gpu_stats.clone()
+    }
+}
+
+/// Parses the leading `total_us` integer from a `bloodstream.gpu_stats` CSV string.
+/// Returns `.Some(total_us)` when the first field is a non-negative integer, else `.None`.
+pub fn rt_parse_bs_gpu_stats_total_us(raw: str) -> Option<u64> {
+    let s: str = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let bytes: [u8] = s
+    let comma: u64 = 0u64
+    while comma < bytes.len() && bytes[comma] != ',' {
+        comma += 1u64
+    }
+    let first: str = s[0u64..comma].trim()
+    if first.is_empty() {
+        return .None
+    }
+    let v: i64 = try {
+        std.num.parse_i64(first)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if v < 0i64 {
+        .None
+    } else {
+        .Some(v.to_u64())
+    }
+}
+
+/// Stores a validated `bloodstream.gpu_stats` string on `core` and `core.agent`,
+/// updating `core.agent.last_gpu_ns` when the leading `total_us` integer is `>= 0`.
+/// Does not mark `mod_cfg` or `shader_host.dirty_config` dirty or bump `state_seq`.
+pub fn rt_apply_bs_gpu_stats(mut core: RuntimeCore, raw: str) -> bool {
+    if raw.len() > MAX_BS_GPU_STATS_BYTES || has_ctrl_char(raw) {
+        return false
+    }
+    if rt_parse_bs_gpu_stats_total_us(raw) is .Some(total_us) {
+        core.agent.last_gpu_ns = std.u64.saturating_mul(total_us, 1000u64)
+    }
+    if core.shader_gpu_stats != raw {
+        core.shader_gpu_stats = raw.clone()
+    }
+    if core.agent.shader_gpu_stats != raw {
+        core.agent.shader_gpu_stats = raw.clone()
+    }
+    true
+}
+
+priv fn rt_push_catalog_field(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c == '|' || c == ';' || c < 0x20u8 || c == 0x7Fu8 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+}
+
+/// Publishes `bloodstream.looks_list` and `bloodstream.zips_list` (`";"`-separated `"id|name"`)
+/// into `b.config` without touching `b.mod_cfg` or `b.shader_cfg_dirty`.
+pub fn rt_publish_shader_catalog_lists(st: gpu.ShaderHostState, mut b: HostBridge) {
+    let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.custom_looks.len() * 32u64)
+    let li: u64 = 0u64
+    while li < st.custom_looks.len() {
+        if li > 0u64 {
+            lb.push_byte(';')
+        }
+        rt_push_catalog_field(mut lb, st.custom_looks[li].id)
+        lb.push_byte('|')
+        rt_push_catalog_field(mut lb, st.custom_looks[li].name)
+        li += 1u64
+    }
+    b.config.insert(CFG_BLOODSTREAM_LOOKS_LIST.clone(), std.text.from_utf8_lossy(lb.view_of()))
+
+    let zb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.zip_packs.len() * 32u64)
+    let zi: u64 = 0u64
+    while zi < st.zip_packs.len() {
+        if zi > 0u64 {
+            zb.push_byte(';')
+        }
+        rt_push_catalog_field(mut zb, st.zip_packs[zi].id)
+        zb.push_byte('|')
+        rt_push_catalog_field(mut zb, st.zip_packs[zi].name)
+        zi += 1u64
+    }
+    b.config.insert(CFG_BLOODSTREAM_ZIPS_LIST.clone(), std.text.from_utf8_lossy(zb.view_of()))
+}
+
+priv fn rt_bs_cfg_changed(mut seen: Map<str, str>, b: HostBridge, key: str) -> Option<str> {
+    let .Some(raw) = b.config.lookup(key) else {
+        return .None
+    }
+    let trimmed: str = raw.trim().clone()
+    if seen.get_view(key) is .Some(prev) {
+        if prev == trimmed {
+            return .None
+        }
+    }
+    seen.insert(key.clone(), trimmed.clone())
+    .Some(move trimmed)
+}
+
+priv fn rt_bs_sync_knob(mut core: RuntimeCore, b: HostBridge, full_key: str, knob_name: str) {
+    if rt_bs_cfg_changed(mut core.shader_cfg_seen, b, full_key) is .Some(raw) {
+        if parse_f32_finite(raw) is .Some(v) {
+            let _ok: bool = gpu.set_knob(mut core.shader_host, knob_name, v)
+        }
+    }
+}
+
+priv fn rt_bs_sync_fx(mut core: RuntimeCore, b: HostBridge, full_key: str, fx_name: str) {
+    if rt_bs_cfg_changed(mut core.shader_cfg_seen, b, full_key) is .Some(raw) {
+        if parse_bool_cfg(raw) is .Some(v) {
+            let _ok: bool = gpu.set_fx(mut core.shader_host, fx_name, v)
+        }
+    }
+}
+
+priv fn rt_bs_clear_knob_key(mut core: RuntimeCore, mut b: HostBridge, full_key: str) {
+    let _r0: Option<str> = b.config.remove(full_key)
+    let _r1: Option<str> = core.shader_cfg_seen.remove(full_key)
+}
+
+priv fn rt_bs_clear_resettable_knobs(mut core: RuntimeCore, mut b: HostBridge) {
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.exposure")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.bloom")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.saturation")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.contrast")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.fog")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.clouds")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.ao")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.shadows")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.godrays")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.water_waves")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.wind")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.sharpen")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.emissive")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.colored_light")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.warmth")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.wetness")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.aurora")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.outline")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.halation")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.grain")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.dof_focus")
+    rt_bs_clear_knob_key(mut core, mut b, "bloodstream.knob.dof_aperture")
+}
+
+/// Resolves a `bloodstream.pack` / `pack` string into a numeric pack index (`0..44`,
+/// `500..627`, or any strict `u32 <= I32_MAX_U32`) or a built-in slug (`0..44`).
+pub fn rt_parse_pack_cfg_value(raw: str) -> Option<u32> {
+    let s: str = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if parse_u32_strict(s) is .Some(p) {
+        if p <= I32_MAX_U32 {
+            return .Some(p)
+        }
+        return .None
+    }
+    gpu.pack_index_by_id(s)
+}
+
+/// Reads `bloodstream.pack_instant` from `b.config`, returning `fallback` when unset or invalid.
+pub fn rt_read_pack_instant_cfg(b: HostBridge, fallback: bool) -> bool {
+    match b.config.lookup("bloodstream.pack_instant") {
+        .Some(v) => parse_bool_cfg(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+/// Mirrors `POST /act` pack and knob updates into `b.config` and `core`'s last-seen cache
+/// so subsequent `rt_sync_shader_host_cfg` calls never revert them and `.bmod` readers stay current.
+pub fn rt_mirror_act_pack_and_knobs(
+    mut core: RuntimeCore,
+    mut b: HostBridge,
+    pack_idx: i32,
+    knobs: [(str, f32)],
+) {
+    if pack_idx >= 0i32 {
+        let eff: u32 = gpu.bs_active_pack_effective(core.shader_host)
+        let eff_s: str = "${eff}"
+        b.config.insert("bloodstream.pack", eff_s.clone())
+        core.shader_host_last_pack_cfg = move eff_s
+        let lid: str = gpu.bs_active_look_id(core.shader_host)
+        if !lid.is_empty() {
+            b.config.insert("bloodstream.look", lid.clone())
+            core.shader_host_last_look_cfg = move lid
+        } else if !core.shader_host_last_look_cfg.is_empty() || b.config.lookup("bloodstream.look").is_some() {
+            b.config.insert("bloodstream.look", "")
+            core.shader_host_last_look_cfg = ""
+        }
+    }
+    let i: u64 = 0u64
+    while i < knobs.len() {
+        let kname: str = knobs[i].0.clone()
+        let kval: f32 = knobs[i].1
+        if !kname.is_empty() && !has_ctrl_char(kname) && std.f32.is_finite(kval) {
+            let full_key: str = "bloodstream.knob.${kname}"
+            let fb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+            gpu.push_f32_fixed4(mut fb, kval)
+            let vs: str = std.text.from_utf8_lossy(fb.view_of())
+            b.config.insert(full_key.clone(), vs.clone())
+            core.shader_cfg_seen.insert(move full_key, move vs)
+        }
+        i += 1u64
+    }
+    rt_sync_agent_shader_telemetry(mut core)
+}
+
+/// Synchronizes all `bloodstream.*` keys from `b.config` into `core.shader_host` and `core`,
+/// applying pack/look/knob/FX changes only when their config values actually changed,
+/// then clears `b.shader_cfg_dirty`.
+pub fn rt_sync_shader_host_cfg(
+    mut core: RuntimeCore,
+    mut b: HostBridge,
+) {
+    // 1. Host capability announcement (Renderpearl Bloodstream v2 engine).
+    if rt_bs_cfg_changed(mut core.shader_cfg_seen, b, CFG_BLOODSTREAM_V2_HOST) is .Some(raw_v2) {
+        if parse_bool_cfg(raw_v2) is .Some(v2_on) {
+            if core.shader_host.v2_host_ready != v2_on {
+                core.shader_host.v2_host_ready = v2_on
+                core.bsv2_has_sent = false
+                core.bsv2_was_active = false
+                core.bsv2_was_trans_active = false
+                gpu.bs_bump_state_seq(mut core.shader_host)
+            }
+        }
+    }
+
+    // 2. Master enable flag.
+    if rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.enabled") is .Some(raw_en) {
+        if parse_bool_cfg(raw_en) is .Some(on) {
+            if core.shader_host_enabled != on || core.shader_host_explicit_on != on {
+                core.shader_host_enabled = on
+                core.shader_host_explicit_on = on
+                gpu.bs_bump_state_seq(mut core.shader_host)
+            }
+        }
+    }
+
+    // 3. Legacy gbuffers flag.
+    let raw_gb: str = match b.config.lookup("bloodstream.gbuffers_enabled") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    if raw_gb != core.shader_host_last_gbuf_cfg {
+        core.shader_host_last_gbuf_cfg = raw_gb.clone()
+        let want_gb: bool = if raw_gb.len() == 0u64 {
+            false
+        } else {
+            parse_bool_cfg(raw_gb) ?? core.shader_host.pass_rt.gbuffers_enabled
+        }
+        let changed_gb: bool = core.shader_host.pass_rt.gbuffers_enabled != want_gb
+        gpu.pr_set_gbuffers_enabled(mut core.shader_host.pass_rt, want_gb)
+        if changed_gb && core.shader_host.pass_rt.ready {
+            core.shader_host_gbuf_dirty = true
+        }
+    }
+
+    // 4. Transition mode/duration (synced BEFORE pack/look so new swaps use them).
+    if rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.trans_mode") is .Some(raw_tm) {
+        if parse_u32_strict(raw_tm) is .Some(tm) {
+            let clamped_tm: u8 = if tm > gpu.TRANS_FADE.to_u32() { gpu.TRANS_FADE } else { tm.to_u8() }
+            if core.shader_host.transition_mode != clamped_tm {
+                core.shader_host.transition_mode = clamped_tm
+                core.shader_host.dirty_config = true
+                gpu.bs_bump_state_seq(mut core.shader_host)
+            }
+        }
+    }
+    if rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.trans_ms") is .Some(raw_ms) {
+        if parse_f32_finite(raw_ms) is .Some(ms) {
+            let clamped_ms: f32 = gpu.clamp_transition_ms(ms)
+            if core.shader_host.transition_ms != clamped_ms {
+                core.shader_host.transition_ms = clamped_ms
+                core.shader_host.dirty_config = true
+                gpu.bs_bump_state_seq(mut core.shader_host)
+            }
+        }
+    }
+
+    // 5. Quality profile (`0..4` or slug).
+    if rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.profile") is .Some(raw_qp) {
+        if gpu.parse_profile(raw_qp) is .Some(qp) {
+            gpu.set_profile(mut core.shader_host, qp)
+        }
+    }
+
+    // 6. External .zip shaderpack, zip_profile, and source_kind.
+    let raw_zip_orig: str = match b.config.lookup("bloodstream.zip_pack") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let zip_valid: bool = rt_is_valid_zip_pack_cfg(raw_zip_orig)
+    let raw_zip: str = if zip_valid {
+        raw_zip_orig.trim().clone()
+    } else {
+        core.shader_host_last_zip_cfg.clone()
+    }
+    let raw_prof: str = match b.config.lookup("bloodstream.zip_profile") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let cur_sk: str = match b.config.lookup("bloodstream.source_kind") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    let sk_changed: Option<str> = rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.source_kind")
+    if zip_valid && raw_zip != core.shader_host_last_zip_cfg {
+        core.shader_host_last_zip_cfg = raw_zip.clone()
+        if gpu.apply_host_zip_config(mut core.shader_host, raw_zip.clone()) && raw_zip.len() == 0u64 {
+            core.shader_host_last_pack_cfg = ""
+            core.shader_host_last_look_cfg = ""
+        }
+    }
+    if raw_prof.trim().len() > 0u64 {
+        let cfg_in: gpu.ShaderHostConfigIn = gpu.ShaderHostConfigIn {
+            game_dir: core.game_dir.clone(),
+            raw_zip_pack: raw_zip_orig,
+            raw_pack: "",
+            raw_zip_profile: raw_prof,
+            raw_gbuffers_enabled: raw_gb,
+            cur_source_kind: cur_sk,
+            now_ns: 0u64,
+            dt_sec: 0.0f32,
+            frame_id: wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX),
+        }
+        let sync_out: gpu.ShaderHostSyncOut = gpu.sh_sync_config_inputs(mut core.shader_host, cfg_in)
+        rt_apply_shader_host_sync_out(mut core, mut b, sync_out)
+    }
+
+    // 7. Pack & Look selection (only fires when value actually changed).
+    let pack_instant: bool = rt_read_pack_instant_cfg(b, true)
+    let raw_pack: str = match b.config.lookup("bloodstream.pack") {
+        .Some(v) if v.trim().len() > 0u64 => v.trim().clone(),
+        _ => match b.config.lookup("pack") {
+            .Some(v) => v.trim().clone(),
+            .None => "",
+        },
+    }
+    let raw_look: str = match b.config.lookup("bloodstream.look") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    let look_also_changed: bool = raw_look != core.shader_host_last_look_cfg
+    let pack_changed: bool = raw_pack != core.shader_host_last_pack_cfg
+    let sk_wants_non_zip: bool = match sk_changed {
+        .Some(sk) => sk == "builtin" || sk == "look" || sk == "builtin_ldr_preset" || sk == "off",
+        .None => false,
+    }
+    if sk_wants_non_zip && raw_zip.is_empty() && core.shader_host.active_zip_pack.is_some() {
+        core.shader_host.active_zip_pack = .None
+        core.shader_host.committed_zip_pack = .None
+        core.shader_host.pending_zip_pack_id = ""
+        gpu.bs_bump_pack_seq(mut core.shader_host)
+    }
+    if pack_changed {
+        core.shader_host_last_pack_cfg = raw_pack.clone()
+        if raw_zip.len() == 0u64
+            || (core.shader_host.active_zip_pack.is_none() && core.shader_host.pending_zip_pack_id.is_empty())
+        {
+            if rt_parse_pack_cfg_value(raw_pack) is .Some(pidx) {
+                let is_look_id: bool = pidx >= gpu.BS_LOOK_PACK_ID_BASE
+                    && pidx < gpu.BS_LOOK_PACK_ID_BASE + gpu.BS_MAX_CUSTOM_LOOKS.to_u32()
+                let is_zip_id: bool = pidx >= gpu.BS_ZIP_PACK_ID_BASE
+                    && (pidx - gpu.BS_ZIP_PACK_ID_BASE).to_u64() < core.shader_host.zip_packs.len()
+                if is_zip_id {
+                    let _ok_z: bool = gpu.select_pack_by_id_or_index(mut core.shader_host, raw_pack, pack_instant)
+                } else {
+                    let pcnt: u32 = gpu.pack_count()
+                    let safe_p: u32 = if is_look_id {
+                        pidx
+                    } else if pcnt > 0u32 && pidx >= pcnt {
+                        pcnt - 1u32
+                    } else {
+                        pidx
+                    }
+                    if safe_p != 0u32
+                        || (core.shader_host.active_zip_pack.is_none() && core.shader_host.pending_zip_pack_id.is_empty())
+                    {
+                        let empty_k: Vec<(str, f32)> = Vec.new<(str, f32)>()
+                        apply_pack_and_knobs(mut core, safe_p.to_i32(), pack_instant, empty_k)
+                        if !is_look_id && !look_also_changed && !raw_look.is_empty() {
+                            b.config.insert("bloodstream.look", "")
+                            core.shader_host_last_look_cfg = ""
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if look_also_changed {
+        if raw_zip.len() == 0u64
+            || (core.shader_host.active_zip_pack.is_none() && core.shader_host.pending_zip_pack_id.is_empty())
+        {
+            if raw_look.is_empty() {
+                core.shader_host_last_look_cfg = ""
+                if core.shader_host.active_look.is_some() {
+                    gpu.select_pack_logical(mut core.shader_host, 0u32, true, pack_instant)
+                    core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
+                }
+            } else if gpu.bs_select_custom_look_by_id_ex(mut core.shader_host, raw_look, true, pack_instant) {
+                core.shader_host_last_look_cfg = raw_look.clone()
+                core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
+            } else if core.shader_host_scanned {
+                core.shader_host_last_look_cfg = raw_look.clone()
+            }
+        }
+    }
+    if sk_changed is .Some(sk_val) {
+        if sk_val == "off" && !pack_changed && !look_also_changed && raw_zip.is_empty() {
+            if gpu.bs_active_pack_effective(core.shader_host) != 0u32 {
+                gpu.select_pack_logical(mut core.shader_host, 0u32, true, pack_instant)
+            }
+        }
+    }
+
+    // 8. Live UX and Photo Mode keys.
+    if rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.drawer_open") is .Some(raw_dr) {
+        if parse_bool_cfg(raw_dr) is .Some(open) {
+            gpu.set_drawer_open(mut core.shader_host, open)
+        }
+    }
+    if rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.peek") is .Some(raw_pk) {
+        if parse_bool_cfg(raw_pk) is .Some(peek) {
+            gpu.set_peek(mut core.shader_host, peek)
+        }
+    }
+    if !core.shader_host_enabled && (core.shader_host.drawer_open || core.shader_host.peek_vanilla) {
+        let _was_open: bool = rt_clear_bs_transient_ui(mut core, mut b)
+    }
+    let split_en_opt: Option<str> = rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.split")
+    let split_pos_opt: Option<str> = rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.split_pos")
+    if split_en_opt.is_some() || split_pos_opt.is_some() {
+        let next_en: bool = match split_en_opt {
+            .Some(v) => parse_bool_cfg(v) ?? core.shader_host.split_enabled,
+            .None => core.shader_host.split_enabled,
+        }
+        let next_pos: f32 = match split_pos_opt {
+            .Some(v) => parse_f32_finite(v) ?? core.shader_host.split_pos,
+            .None => core.shader_host.split_pos,
+        }
+        gpu.set_split(mut core.shader_host, next_en, next_pos)
+    }
+    if rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.time_override") is .Some(raw_to) {
+        if parse_f32_finite(raw_to) is .Some(tv) {
+            gpu.set_time_override(mut core.shader_host, tv)
+        }
+    }
+    if rt_bs_cfg_changed(mut core.shader_cfg_seen, b, "bloodstream.weather_override") is .Some(raw_wo) {
+        if parse_f32_finite(raw_wo) is .Some(wv) {
+            gpu.set_weather_override(mut core.shader_host, wv)
+        }
+    }
+
+    // 9. Knobs (`bloodstream.knob.<name>`).
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.exposure", "exposure")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.bloom", "bloom")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.saturation", "saturation")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.contrast", "contrast")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.fog", "fog")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.clouds", "clouds")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.ao", "ao")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.shadows", "shadows")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.godrays", "godrays")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.water_waves", "water_waves")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.wind", "wind")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.sharpen", "sharpen")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.emissive", "emissive")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.colored_light", "colored_light")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.warmth", "warmth")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.wetness", "wetness")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.aurora", "aurora")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.outline", "outline")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.halation", "halation")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.grain", "grain")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.dof_focus", "dof_focus")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.dof_aperture", "dof_aperture")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.transition_ms", "transition_ms")
+    rt_bs_sync_knob(mut core, b, "bloodstream.knob.transition_mode", "transition_mode")
+
+    // 10. One-shot knob reset (clears `bloodstream.reset_knobs` back to `"0"`).
+    if b.config.lookup("bloodstream.reset_knobs") is .Some(raw_rst) {
+        if parse_bool_cfg(raw_rst) == .Some(true) {
+            gpu.reset_knobs(mut core.shader_host)
+            b.config.insert("bloodstream.reset_knobs", "0")
+            rt_bs_clear_resettable_knobs(mut core, mut b)
+        }
+    }
+
+    // 11. FX toggles (`bloodstream.fx.<name>`).
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.bloom", "bloom")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.clouds", "clouds")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.godrays", "godrays")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.vignette", "vignette")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.shadows", "shadows")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.gi", "gi")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.ssr", "ssr")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.taa", "taa")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.waving", "waving")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.colored_light", "colored_light")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.pbr", "pbr")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.auto_exposure", "auto_exposure")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.puddles", "puddles")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.lens_flare", "lens_flare")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.shadow_cache", "shadow_cache")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.dof", "dof")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.motion_blur", "motion_blur")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.profiler_hud", "profiler_hud")
+    rt_bs_sync_fx(mut core, b, "bloodstream.fx.hover_preview", "hover_preview")
+
+    // 12. GPU stats (if written directly into `b.config` outside `apply_config_inner`).
+    if rt_bs_cfg_changed(mut core.shader_cfg_seen, b, CFG_BLOODSTREAM_GPU_STATS) is .Some(raw_gs) {
+        let _ok_gs: bool = rt_apply_bs_gpu_stats(mut core, raw_gs)
+    }
+
+    // 13. Lighting flags & agent telemetry.
+    let l_out: gpu.ShaderHostSyncOut = gpu.ShaderHostSyncOut.empty()
+    gpu.sh_collect_lighting_sync(mut core.shader_host, mut l_out)
+    rt_apply_shader_host_sync_out(mut core, mut b, l_out)
+    rt_sync_agent_shader_telemetry(mut core)
+    b.shader_cfg_dirty = false
+}
+
+/// Clears transient `drawer_open` and `peek_vanilla` state and mirrors `"false"` into
+/// `b.config` and `core.shader_cfg_seen` so a disabled, quarantined, or disconnected
+/// shader host never leaves the cursor ungrabbed or vanilla peek stuck on.
+/// Returns `true` when `drawer_open` was previously `true`.
+pub fn rt_clear_bs_transient_ui(mut core: RuntimeCore, mut b: HostBridge) -> bool {
+    let was_open: bool = core.shader_host.drawer_open
+    let was_peek: bool = core.shader_host.peek_vanilla
+    gpu.set_drawer_open(mut core.shader_host, false)
+    gpu.set_peek(mut core.shader_host, false)
+    if was_open || b.config.lookup("bloodstream.drawer_open").is_some() {
+        b.config.insert("bloodstream.drawer_open", "false")
+        core.shader_cfg_seen.insert("bloodstream.drawer_open", "false")
+    }
+    if was_peek || b.config.lookup("bloodstream.peek").is_some() {
+        b.config.insert("bloodstream.peek", "false")
+        core.shader_cfg_seen.insert("bloodstream.peek", "false")
+    }
+    if was_open || was_peek {
+        rt_sync_agent_shader_telemetry(mut core)
+    }
+    was_open
+}
+
+/// Synchronizes dirty `bloodstream.*` config (or always when `force` is `true`),
+/// clears transient `drawer_open`/`peek_vanilla` when the shader host is inactive,
+/// and recomputes/writes `core.active_hooks_mask` when it changes.
+pub fn rt_sync_shader_cfg_and_mask(
+    mut core: RuntimeCore,
+    mut b: HostBridge,
+    frame_addr: u64,
+    force: bool,
+) -> bool needs { sys.SysC, RtC } {
+    let did_sync: bool = force || b.shader_cfg_dirty
+    if did_sync {
+        rt_sync_shader_host_cfg(mut core, mut b)
+    }
+    let cleared_ui: bool = if !rt_shader_host_active(core)
+        && (core.shader_host.drawer_open || core.shader_host.peek_vanilla)
+    {
+        let _was_open: bool = rt_clear_bs_transient_ui(mut core, mut b)
+        true
+    } else {
+        false
+    }
+    if did_sync || cleared_ui {
+        let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b)
+        if next_mask != core.active_hooks_mask {
+            core.active_hooks_mask = next_mask
+            if frame_addr != 0u64 {
+                write_active_mask(frame_addr, next_mask)
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Emits an inline 512-byte `BSV2` state packet (`wire.CMD_MRHI_RESOURCE`, `flags = 0`,
+/// sub-op `rhi.MRHI_RES_BLOODSTREAM_STATE = 20`) when `core.shader_host.v2_host_ready` is
+/// `true` and state is dirty: first send, `state_seq` changed, active/inactive edge,
+/// or a transition is running (including its falling edge to `trans_progress = 1.0`).
+/// Steady active frames emit nothing because `BloodstreamEngine` retains the last packet.
+pub fn rt_emit_bsv2_state(routes: RingRoutes, mut core: RuntimeCore) -> bool needs { sys.SysC, RtC } {
+    if !core.shader_host.v2_host_ready {
+        return false
+    }
+    let host_on: bool = rt_shader_host_active(core)
+    let eff_pack: u32 = gpu.bs_active_pack_effective(core.shader_host)
+    let active: bool = host_on && eff_pack != 0u32
+    let trans_active: bool = host_on
+        && core.shader_host.transition.active
+        && core.shader_host.transition.mode != 0u32
+    let want_active: bool = active || trans_active
+    let seq: u32 = core.shader_host.state_seq
+    let seq_changed: bool = seq != core.bsv2_last_sent_seq
+    if core.bsv2_has_sent
+        && !seq_changed
+        && !trans_active
+        && !core.bsv2_was_trans_active
+        && want_active == core.bsv2_was_active
+    {
+        return false
+    }
+    let buf: [u8; 512] = [0u8; 512]
+    let n: u64 = gpu.pack_bsv2_packet(core.shader_host, seq, core.shader_host.pack_change_seq, mut buf)
+    if n != gpu.BSV2_PACKET_BYTES {
+        return false
+    }
+    if !host_on {
+        let cur_flags: u32 = wire.get_u32_le(buf, 16u64)
+        let drop_bits: u32 = gpu.BSV2_FLAG_ACTIVE
+            | gpu.BSV2_FLAG_TRANS_ACTIVE
+            | gpu.BSV2_FLAG_DRAWER_OPEN
+            | gpu.BSV2_FLAG_PEEK_VANILLA
+        wire.put_u32_le(mut buf, 16u64, cur_flags & (~drop_bits))
+        wire.put_u32_le(mut buf, 24u64, 0u32)
+        wire.put_f32_le(mut buf, 40u64, 1.0f32)
+    }
+    let ok: bool = if routes.is_dual {
+        if routes.client_cmd == 0u64 {
+            false
+        } else {
+            dual_ring_cmd_push(routes.client_cmd, wire.CMD_MRHI_RESOURCE, 0u16, buf)
+        }
+    } else {
+        if routes.legacy_cmd == 0u64 {
+            false
+        } else {
+            legacy_cmd_push(routes.legacy_cmd, wire.CMD_MRHI_RESOURCE, 0u16, buf)
+        }
+    }
+    if ok {
+        core.bsv2_last_sent_seq = seq
+        core.bsv2_has_sent = true
+        core.bsv2_was_active = want_active
+        core.bsv2_was_trans_active = trans_active
+    }
+    ok
+}
+
+/// Syncs dirty `bloodstream.*` config, advances the active transition once per frame
+/// (clamped to `0..0.25` s), and emits the `BSV2` state packet on `HOOK_FRAME_BEGIN` when dirty.
+pub fn rt_step_bsv2_frame_begin(
+    mut core: RuntimeCore,
+    bh: u64,
+    frame_addr: u64,
+    now_ns: u64,
+) needs { sys.SysC, RtC } {
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return
+    }
+    let prev_pseq: u32 = core.shader_host.pack_change_seq
+    if bh != 0u64 {
+        let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+        let _synced: bool = rt_sync_shader_cfg_and_mask(mut core, mut sl[0u64], frame_addr, false)
+        rt_box_put<HostBridge>(bh, move bx)
+    }
+
+    let hf_dt: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
+    let dt_sec: f32 = if std.f32.is_finite(hf_dt) && hf_dt > 0.0f32 {
+        hf_dt
+    } else if core.shader_last_frame_ns != 0u64 && now_ns > core.shader_last_frame_ns {
+        ((now_ns - core.shader_last_frame_ns).to_f64() / 1_000_000_000.0f64).to_f32()
+    } else {
+        0.0f32
+    }
+    if now_ns != 0u64 {
+        core.shader_last_frame_ns = now_ns
+    }
+
+    let fid: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+    let just_started_swap: bool = core.shader_host.pack_change_seq != prev_pseq
+        && core.shader_host.transition.active
+    if core.shader_host.transition.active {
+        // Emit progress 0.0 on the exact frame a swap starts so the host captures prevFinal cleanly.
+        if !just_started_swap && dt_sec > 0.0f32 {
+            let _prog: f32 = gpu.bs_step_transition_frame(mut core.shader_host, dt_sec)
+        }
+        core.shader_host.last_stepped_frame = fid
+    }
+
+    if core.shader_host.v2_host_ready {
+        let was_armed: bool = core.bsv2_was_active
+            || core.bsv2_was_trans_active
+            || core.shader_host.state_seq != core.bsv2_last_sent_seq
+        let routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
+        let sent: bool = rt_emit_bsv2_state(routes, mut core)
+        if sent && was_armed && !rt_shader_host_active(core) {
+            rt_refresh_active_hooks_mask(mut core, frame_addr)
+        }
+    }
+    rt_flush_shader_host_logs(mut core)
+}
+
+/// Resets per-session `BSV2` sync and telemetry tracking fields on `core`.
+pub fn rt_reset_bsv2_session(mut core: RuntimeCore) {
+    core.shader_cfg_seen.clear()
+    core.shader_gpu_stats = ""
+    core.bsv2_last_sent_seq = 0u32
+    core.bsv2_has_sent = false
+    core.bsv2_was_active = false
+    core.bsv2_was_trans_active = false
+    core.shader_prev_drawer_open = false
+    core.shader_last_frame_ns = 0u64
+}
+
+/// Removes ephemeral/session-scoped `bloodstream.*` keys from `b.config` on `rt_shutdown`
+/// so a subsequent `rt_init` starts cleanly without stale `v2_host`, `gpu_stats`, or `enabled`.
+pub fn rt_clear_ephemeral_bs_bridge_cfg(mut b: HostBridge) {
+    b.shader_cfg_dirty = false
+    let _r0: Option<str> = b.config.remove(CFG_BLOODSTREAM_V2_HOST)
+    let _r1: Option<str> = b.config.remove(CFG_BLOODSTREAM_GPU_STATS)
+    let _r2: Option<str> = b.config.remove(CFG_BLOODSTREAM_LOOKS_LIST)
+    let _r3: Option<str> = b.config.remove(CFG_BLOODSTREAM_ZIPS_LIST)
+    let _r4: Option<str> = b.config.remove("bloodstream.drawer_open")
+    let _r5: Option<str> = b.config.remove("bloodstream.peek")
+    let _r6: Option<str> = b.config.remove("bloodstream.reset_knobs")
+    let _r7: Option<str> = b.config.remove("bloodstream.enabled")
+}

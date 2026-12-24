@@ -10,7 +10,9 @@ import java.nio.file.*;
 import java.security.CodeSource;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.jar.JarFile;
 import java.util.zip.CRC32;
@@ -22,7 +24,47 @@ public final class BenchProbeAgent {
     private static final String HOOK_BIN = "com.marrow.probe.BenchProbeAgent$Hook", HOOK_INT = "com/marrow/probe/BenchProbeAgent$Hook";
     private static final String RENDERPEARL_SURFACE = "com/mojang/renderpearl/frontend/FrontendGpuSurface";
     private static final int GLFW_FOCUSED = 0x00020001, GLFW_VISIBLE = 0x00020004, GLFW_AUTO_ICONIFY = 0x00020006, GLFW_FOCUS_ON_SHOW = 0x0002000C;
-    private static final long SDL_WINDOW_HIDDEN = 0x0000000000000008L;
+    static final long SDL_WINDOW_FULLSCREEN = 0x0000000000000001L;
+    static final long SDL_WINDOW_HIDDEN = 0x0000000000000008L;
+    static final long SDL_WINDOW_BORDERLESS = 0x0000000000000010L;
+    static final long SDL_WINDOW_RESIZABLE = 0x0000000000000020L;
+    static final long SDL_WINDOW_MAXIMIZED = 0x0000000000000080L;
+    static final long SDL_WINDOW_MOUSE_GRABBED = 0x0000000000000100L;
+    static final long SDL_WINDOW_ALWAYS_ON_TOP = 0x0000000000010000L;
+    static final long SDL_WINDOW_KEYBOARD_GRABBED = 0x0000000000100000L;
+    static final long SDL_WINDOW_NOT_FOCUSABLE = 0x0000000080000000L;
+    static final long SDL_WINDOW_HEADLESS_SET_MASK = SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_NOT_FOCUSABLE;
+    static final long SDL_WINDOW_HEADLESS_CLEAR_MASK = SDL_WINDOW_FULLSCREEN
+        | SDL_WINDOW_RESIZABLE
+        | SDL_WINDOW_MAXIMIZED
+        | SDL_WINDOW_MOUSE_GRABBED
+        | SDL_WINDOW_KEYBOARD_GRABBED
+        | SDL_WINDOW_ALWAYS_ON_TOP;
+    private static final byte[] STUB_RET_TRUE = { 0x04, (byte) 0xAC };
+    private static final byte[] STUB_RET_VOID = { (byte) 0xB1 };
+    private static final String[][] SDL_VIDEO_SUPPRESS_TRUE = {
+        { "SDL_ShowWindow", "(J)Z" },
+        { "SDL_RaiseWindow", "(J)Z" },
+        { "SDL_RestoreWindow", "(J)Z" },
+        { "SDL_MaximizeWindow", "(J)Z" },
+        { "SDL_FlashWindow", "(JI)Z" },
+        { "SDL_SetWindowMouseGrab", "(JZ)Z" },
+        { "SDL_SetWindowKeyboardGrab", "(JZ)Z" },
+        { "SDL_SetWindowFullscreen", "(JZ)Z" },
+        { "SDL_SetWindowFocusable", "(JZ)Z" },
+        { "SDL_SetWindowAlwaysOnTop", "(JZ)Z" },
+        { "SDL_SetWindowFullscreenMode", "(JLorg/lwjgl/sdl/SDL_DisplayMode;)Z" },
+        { "nSDL_SetWindowFullscreenMode", "(JJ)Z" },
+        { "SDL_ShowWindowSystemMenu", "(JII)Z" }
+    };
+    private static final String[][] SDL_MOUSE_SUPPRESS_TRUE = {
+        { "SDL_WarpMouseGlobal", "(FF)Z" },
+        { "SDL_SetWindowRelativeMouseMode", "(JZ)Z" },
+        { "SDL_CaptureMouse", "(Z)Z" },
+        { "SDL_HideCursor", "()Z" },
+        { "SDL_ShowCursor", "()Z" },
+        { "SDL_SetCursor", "(J)Z" }
+    };
     private static Class<?> hookClass;
     private static Method mSetSwap, mSetGl, mSetMc, mSetEarly, mSetRenderpearl;
     private BenchProbeAgent() {}
@@ -74,14 +116,34 @@ public final class BenchProbeAgent {
             byte[] out = patchStatic(buf, "SDL_GL_SwapWindow", "(J)Z", "onSdl");
             if (isHeadless()) {
                 byte[] base = out != null ? out : buf;
-                byte[] h1 = patchSdlCreateWindowHeadless(base, "(Ljava/lang/CharSequence;IIJ)J", "cs");
-                if (h1 != null) { out = h1; base = h1; }
-                byte[] h2 = patchSdlCreateWindowHeadless(base, "(Ljava/nio/ByteBuffer;IIJ)J", "bb");
-                if (h2 != null) { out = h2; base = h2; }
-                byte[] h3 = patchStaticReturnTrueJZ(base, "SDL_ShowWindow");
-                if (h3 != null) { out = h3; }
+                byte[] h = patchSdlCreateWindowHeadless(base, "(Ljava/lang/CharSequence;IIJ)J", "cs");
+                if (h != null) { out = h; base = h; }
+                h = patchSdlCreateWindowHeadless(base, "(Ljava/nio/ByteBuffer;IIJ)J", "bb");
+                if (h != null) { out = h; base = h; }
+                h = patchSdlCreateWindowHeadless(base, "nSDL_CreateWindow", "(JIIJ)J", "raw");
+                if (h != null) { out = h; base = h; }
+                h = patchSdlCreateWindowWithPropertiesHeadless(base);
+                if (h != null) { out = h; base = h; }
+                for (int i = 0; i < SDL_VIDEO_SUPPRESS_TRUE.length; i++) {
+                    h = patchStaticStub(base, SDL_VIDEO_SUPPRESS_TRUE[i][0], SDL_VIDEO_SUPPRESS_TRUE[i][1], STUB_RET_TRUE, 1);
+                    if (h != null) { out = h; base = h; }
+                }
             }
             return out;
+        }
+        if ("org/lwjgl/sdl/SDLMouse".equals(name)) {
+            if (!isHeadless()) return null;
+            byte[] out = null, base = buf;
+            byte[] h = patchStaticStub(base, "SDL_WarpMouseInWindow", "(JFF)V", STUB_RET_VOID, 0);
+            if (h != null) { out = h; base = h; }
+            for (int i = 0; i < SDL_MOUSE_SUPPRESS_TRUE.length; i++) {
+                h = patchStaticStub(base, SDL_MOUSE_SUPPRESS_TRUE[i][0], SDL_MOUSE_SUPPRESS_TRUE[i][1], STUB_RET_TRUE, 1);
+                if (h != null) { out = h; base = h; }
+            }
+            return out;
+        }
+        if ("org/lwjgl/sdl/SDLMessageBox".equals(name)) {
+            return isHeadless() ? patchSdlMessageBoxHeadless(buf) : null;
         }
         if (RENDERPEARL_SURFACE.equals(name)) {
             byte[] out = patchInstanceVoid(buf, "present", "ON_PRESENT");
@@ -119,7 +181,9 @@ public final class BenchProbeAgent {
         if (out != null) {
             openModule(inst, mod, hookClass, false);
             if (RENDERPEARL_SURFACE.equals(name)) call(mSetRenderpearl);
-            call(mSetSwap, cl);
+            if (!"org/lwjgl/sdl/SDLMouse".equals(name) && !"org/lwjgl/sdl/SDLMessageBox".equals(name)) {
+                call(mSetSwap, cl);
+            }
         }
         return out;
     }
@@ -450,21 +514,27 @@ public final class BenchProbeAgent {
             return null;
         }
     }
-    /** Renames a static SDLVideo.SDL_CreateWindow overload and ORs SDL_WINDOW_HIDDEN into its flags argument. */
+    /** Renames a static SDLVideo.SDL_CreateWindow overload and applies headless window flag masks. */
     public static byte[] patchSdlCreateWindowHeadless(byte[] b, String desc, String suffix) {
-        boolean okDesc = "(Ljava/lang/CharSequence;IIJ)J".equals(desc) || "(Ljava/nio/ByteBuffer;IIJ)J".equals(desc);
-        if (b == null || b.length < 24 || !okDesc || suffix == null || suffix.isEmpty() || i4(b, 0) != 0xCAFEBABE) return null;
+        return patchSdlCreateWindowHeadless(b, "SDL_CreateWindow", desc, suffix);
+    }
+    /** Renames a static SDLVideo.SDL_CreateWindow or nSDL_CreateWindow overload and applies headless window flag masks. */
+    public static byte[] patchSdlCreateWindowHeadless(byte[] b, String methodName, String desc, String suffix) {
+        boolean isRaw = "nSDL_CreateWindow".equals(methodName) && "(JIIJ)J".equals(desc);
+        boolean isRef = "SDL_CreateWindow".equals(methodName)
+            && ("(Ljava/lang/CharSequence;IIJ)J".equals(desc) || "(Ljava/nio/ByteBuffer;IIJ)J".equals(desc));
+        if (b == null || b.length < 24 || (!isRaw && !isRef) || suffix == null || suffix.isEmpty() || i4(b, 0) != 0xCAFEBABE) return null;
         try {
             int cpCount = u2(b, 8), p = 10, ni = 0, di = 0, ci = 0, ei = 0;
-            String renamed = "$$probe$SDL_CreateWindow$" + suffix;
+            String renamed = "$$probe$" + methodName + "$" + suffix;
             for (int i = 1; i < cpCount; i++) {
                 int tag = b[p++] & 0xFF;
                 if (tag == 1) {
                     int len = u2(b, p); p += 2;
-                    if (len <= 64) {
+                    if (len <= 128) {
                         String s = new String(b, p, len, StandardCharsets.ISO_8859_1);
                         if (renamed.equals(s)) return null;
-                        if (ni == 0 && "SDL_CreateWindow".equals(s)) ni = i;
+                        if (ni == 0 && methodName.equals(s)) ni = i;
                         else if (di == 0 && desc.equals(s)) di = i;
                         else if (ci == 0 && "Code".equals(s)) ci = i;
                         else if (ei == 0 && "Exceptions".equals(s)) ei = i;
@@ -475,7 +545,7 @@ public final class BenchProbeAgent {
                 else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) p += 2;
                 else if (tag == 15) p += 3; else return null;
             }
-            if (ni == 0 || di == 0 || ci == 0 || cpCount + 5 >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
+            if (ni == 0 || di == 0 || ci == 0 || cpCount + 7 >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
             int cpEnd = p, thisCls = u2(b, p + 2); p += 6; p += u2(b, p) * 2 + 2;
             int fc = u2(b, p); p += 2; for (int i = 0; i < fc; i++) p = skipMember(b, p);
             int mcPos = p, mCount = u2(b, p), mStart = p + 2, ts = -1, te = -1, ta = 0, tac = 0; p = mStart;
@@ -484,11 +554,85 @@ public final class BenchProbeAgent {
                 if (mn == ni && md == di && (ma & 0x0508) == 0x0008) { ts = ms; te = p; ta = ma; tac = ac; break; }
             }
             if (ts < 0) return null;
-            int base = cpCount, oRef = base + 2, flagIdx = base + 3, oAc = 0, wAc = 0, ap = ts + 8;
+            int base = cpCount, oRef = base + 2, keepIdx = base + 3, setIdx = base + 5, oAc = 0, wAc = 0, ap = ts + 8;
+            byte[] code = isRaw
+                ? new byte[] {
+                    0x1E, 0x1C, 0x1D, 0x16, 0x04,
+                    0x14, (byte) (keepIdx >>> 8), (byte) keepIdx, 0x7F,
+                    0x14, (byte) (setIdx >>> 8), (byte) setIdx, (byte) 0x81,
+                    (byte) 0xB8, (byte) (oRef >>> 8), (byte) oRef,
+                    (byte) 0xAD
+                }
+                : new byte[] {
+                    0x2A, 0x1B, 0x1C, 0x21,
+                    0x14, (byte) (keepIdx >>> 8), (byte) keepIdx, 0x7F,
+                    0x14, (byte) (setIdx >>> 8), (byte) setIdx, (byte) 0x81,
+                    (byte) 0xB8, (byte) (oRef >>> 8), (byte) oRef,
+                    (byte) 0xAD
+                };
+            ByteArrayOutputStream oA = new ByteArrayOutputStream(), wA = new ByteArrayOutputStream(), out = new ByteArrayOutputStream(b.length + 256);
+            for (int i = 0; i < tac; i++, ap += 6 + i4(b, ap + 2)) {
+                int an = u2(b, ap), al = 6 + i4(b, ap + 2);
+                if (an == ci || an == ei) { oA.write(b, ap, al); oAc++; }
+                if (an != ci) { wA.write(b, ap, al); wAc++; }
+            }
+            DataOutputStream d = new DataOutputStream(out);
+            d.write(b, 0, 8); d.writeShort(cpCount + 7); d.write(b, 10, cpEnd - 10);
+            d.writeByte(1); d.writeUTF(renamed);
+            d.writeByte(12); d.writeShort(base); d.writeShort(di);
+            d.writeByte(10); d.writeShort(thisCls); d.writeShort(base + 1);
+            d.writeByte(5); d.writeLong(~SDL_WINDOW_HEADLESS_CLEAR_MASK);
+            d.writeByte(5); d.writeLong(SDL_WINDOW_HEADLESS_SET_MASK);
+            d.write(b, cpEnd, mcPos - cpEnd); d.writeShort(mCount + 1); d.write(b, mStart, ts - mStart);
+            d.writeShort((ta & ~7) | 0x1002); d.writeShort(base); d.writeShort(di); d.writeShort(oAc); d.write(oA.toByteArray());
+            d.writeShort(ta & ~0x20); d.writeShort(ni); d.writeShort(di); d.writeShort(wAc + 1);
+            d.writeShort(ci); d.writeInt(12 + code.length); d.writeShort(isRaw ? 8 : 7); d.writeShort(isRaw ? 6 : 5);
+            d.writeInt(code.length); d.write(code); d.writeInt(0); d.write(wA.toByteArray()); d.write(b, te, b.length - te);
+            return out.toByteArray();
+        } catch (Throwable t) {
+            System.err.println("[BenchProbe] patchSdlCreateWindowHeadless failed for " + methodName + desc + ": " + t);
+            return null;
+        }
+    }
+    /** Wraps SDLVideo.SDL_CreateWindowWithProperties(I)J with a branchless call to Hook.applyHeadlessSdlProps. */
+    public static byte[] patchSdlCreateWindowWithPropertiesHeadless(byte[] b) {
+        if (b == null || b.length < 24 || i4(b, 0) != 0xCAFEBABE || u2(b, 6) < 49) return null;
+        try {
+            int cpCount = u2(b, 8), p = 10, ni = 0, di = 0, ci = 0, ei = 0;
+            String name = "SDL_CreateWindowWithProperties", desc = "(I)J", renamed = "$$probe$" + name;
+            for (int i = 1; i < cpCount; i++) {
+                int tag = b[p++] & 0xFF;
+                if (tag == 1) {
+                    int len = u2(b, p); p += 2;
+                    if (len <= 128) {
+                        String s = new String(b, p, len, StandardCharsets.ISO_8859_1);
+                        if (renamed.equals(s)) return null;
+                        if (ni == 0 && name.equals(s)) ni = i;
+                        else if (di == 0 && desc.equals(s)) di = i;
+                        else if (ci == 0 && "Code".equals(s)) ci = i;
+                        else if (ei == 0 && "Exceptions".equals(s)) ei = i;
+                    }
+                    p += len;
+                } else if (tag == 5 || tag == 6) { p += 8; i++; }
+                else if (tag == 3 || tag == 4 || (tag >= 9 && tag <= 12) || tag == 17 || tag == 18) p += 4;
+                else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) p += 2;
+                else if (tag == 15) p += 3; else return null;
+            }
+            if (ni == 0 || di == 0 || ci == 0 || cpCount + 9 >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
+            int cpEnd = p, thisCls = u2(b, p + 2); p += 6; p += u2(b, p) * 2 + 2;
+            int fc = u2(b, p); p += 2; for (int i = 0; i < fc; i++) p = skipMember(b, p);
+            int mcPos = p, mCount = u2(b, p), mStart = p + 2, ts = -1, te = -1, ta = 0, tac = 0; p = mStart;
+            for (int i = 0; i < mCount; i++) {
+                int ms = p, ma = u2(b, p), mn = u2(b, p + 2), md = u2(b, p + 4), ac = u2(b, p + 6); p = skipMember(b, p);
+                if (mn == ni && md == di && (ma & 0x0508) == 0x0008) { ts = ms; te = p; ta = ma; tac = ac; break; }
+            }
+            if (ts < 0) return null;
+            int base = cpCount, oRef = base + 2, hRef = base + 8, oAc = 0, wAc = 0, ap = ts + 8;
             byte[] code = new byte[] {
-                0x2A, 0x1B, 0x1C, 0x21,
-                0x14, (byte) (flagIdx >>> 8), (byte) flagIdx,
-                (byte) 0x81,
+                0x1A,
+                0x13, (byte) (thisCls >>> 8), (byte) thisCls,
+                (byte) 0xB8, (byte) (hRef >>> 8), (byte) hRef,
+                0x1A,
                 (byte) 0xB8, (byte) (oRef >>> 8), (byte) oRef,
                 (byte) 0xAD
             };
@@ -499,39 +643,45 @@ public final class BenchProbeAgent {
                 if (an != ci) { wA.write(b, ap, al); wAc++; }
             }
             DataOutputStream d = new DataOutputStream(out);
-            d.write(b, 0, 8); d.writeShort(cpCount + 5); d.write(b, 10, cpEnd - 10);
+            d.write(b, 0, 8); d.writeShort(cpCount + 9); d.write(b, 10, cpEnd - 10);
             d.writeByte(1); d.writeUTF(renamed);
             d.writeByte(12); d.writeShort(base); d.writeShort(di);
             d.writeByte(10); d.writeShort(thisCls); d.writeShort(base + 1);
-            d.writeByte(5); d.writeLong(SDL_WINDOW_HIDDEN);
+            d.writeByte(1); d.writeUTF(HOOK_INT);
+            d.writeByte(7); d.writeShort(base + 3);
+            d.writeByte(1); d.writeUTF("applyHeadlessSdlProps");
+            d.writeByte(1); d.writeUTF("(ILjava/lang/Class;)V");
+            d.writeByte(12); d.writeShort(base + 5); d.writeShort(base + 6);
+            d.writeByte(10); d.writeShort(base + 4); d.writeShort(base + 7);
             d.write(b, cpEnd, mcPos - cpEnd); d.writeShort(mCount + 1); d.write(b, mStart, ts - mStart);
             d.writeShort((ta & ~7) | 0x1002); d.writeShort(base); d.writeShort(di); d.writeShort(oAc); d.write(oA.toByteArray());
             d.writeShort(ta & ~0x20); d.writeShort(ni); d.writeShort(di); d.writeShort(wAc + 1);
-            d.writeShort(ci); d.writeInt(12 + code.length); d.writeShort(7); d.writeShort(5);
+            d.writeShort(ci); d.writeInt(12 + code.length); d.writeShort(2); d.writeShort(1);
             d.writeInt(code.length); d.write(code); d.writeInt(0); d.write(wA.toByteArray()); d.write(b, te, b.length - te);
             return out.toByteArray();
         } catch (Throwable t) {
-            System.err.println("[BenchProbe] patchSdlCreateWindowHeadless failed for " + desc + ": " + t);
+            System.err.println("[BenchProbe] patchSdlCreateWindowWithPropertiesHeadless failed: " + t);
             return null;
         }
     }
-    /** Renames a static (J)Z method (such as SDL_ShowWindow) and replaces it with a branchless return true in headless mode. */
+    /** Replaces a static (J)Z method body (such as SDL_ShowWindow) with a branchless return true in headless mode. */
     public static byte[] patchStaticReturnTrueJZ(byte[] b, String name) {
-        if (b == null || b.length < 24 || name == null || i4(b, 0) != 0xCAFEBABE) return null;
+        return patchStaticStub(b, name, "(J)Z", STUB_RET_TRUE, 1);
+    }
+    /** Replaces a static method's Code attribute in place with a branchless stub, returning null when already stubbed. */
+    public static byte[] patchStaticStub(byte[] b, String name, String desc, byte[] stub, int maxStack) {
+        if (b == null || b.length < 24 || name == null || desc == null || stub == null || i4(b, 0) != 0xCAFEBABE) return null;
         try {
-            int cpCount = u2(b, 8), p = 10, ni = 0, di = 0, ci = 0, ei = 0;
-            String renamed = "$$probe$" + name;
+            int cpCount = u2(b, 8), p = 10, ni = 0, di = 0, ci = 0;
             for (int i = 1; i < cpCount; i++) {
                 int tag = b[p++] & 0xFF;
                 if (tag == 1) {
                     int len = u2(b, p); p += 2;
-                    if (len <= 64) {
+                    if (len <= 128) {
                         String s = new String(b, p, len, StandardCharsets.ISO_8859_1);
-                        if (renamed.equals(s)) return null;
                         if (ni == 0 && name.equals(s)) ni = i;
-                        else if (di == 0 && "(J)Z".equals(s)) di = i;
+                        else if (di == 0 && desc.equals(s)) di = i;
                         else if (ci == 0 && "Code".equals(s)) ci = i;
-                        else if (ei == 0 && "Exceptions".equals(s)) ei = i;
                     }
                     p += len;
                 } else if (tag == 5 || tag == 6) { p += 8; i++; }
@@ -539,36 +689,147 @@ public final class BenchProbeAgent {
                 else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) p += 2;
                 else if (tag == 15) p += 3; else return null;
             }
-            if (ni == 0 || di == 0 || ci == 0 || cpCount + 1 >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
-            int cpEnd = p; p += 6; p += u2(b, p) * 2 + 2;
+            if (ni == 0 || di == 0 || ci == 0 || (u2(b, p) & 0x0200) != 0) return null;
+            p += 6; p += u2(b, p) * 2 + 2;
             int fc = u2(b, p); p += 2; for (int i = 0; i < fc; i++) p = skipMember(b, p);
-            int mcPos = p, mCount = u2(b, p), mStart = p + 2, ts = -1, te = -1, ta = 0, tac = 0; p = mStart;
+            int mCount = u2(b, p); p += 2;
+            int ts = -1, te = -1, ta = 0, tac = 0;
             for (int i = 0; i < mCount; i++) {
                 int ms = p, ma = u2(b, p), mn = u2(b, p + 2), md = u2(b, p + 4), ac = u2(b, p + 6); p = skipMember(b, p);
                 if (mn == ni && md == di && (ma & 0x0508) == 0x0008) { ts = ms; te = p; ta = ma; tac = ac; break; }
             }
             if (ts < 0) return null;
-            int base = cpCount, oAc = 0, wAc = 0, ap = ts + 8;
-            byte[] code = new byte[] { 0x04, (byte) 0xAC };
-            ByteArrayOutputStream oA = new ByteArrayOutputStream(), wA = new ByteArrayOutputStream(), out = new ByteArrayOutputStream(b.length + 128);
+            int ap = ts + 8, wAc = 0;
+            boolean already = false;
+            ByteArrayOutputStream wA = new ByteArrayOutputStream();
             for (int i = 0; i < tac; i++, ap += 6 + i4(b, ap + 2)) {
                 int an = u2(b, ap), al = 6 + i4(b, ap + 2);
-                if (an == ci || an == ei) { oA.write(b, ap, al); oAc++; }
-                if (an != ci) { wA.write(b, ap, al); wAc++; }
+                if (an == ci) {
+                    int clen = i4(b, ap + 10);
+                    if (clen == stub.length && u2(b, ap + 14 + clen) == 0) {
+                        boolean same = true;
+                        for (int k = 0; k < clen; k++) if (b[ap + 14 + k] != stub[k]) { same = false; break; }
+                        if (same) already = true;
+                    }
+                } else {
+                    wA.write(b, ap, al);
+                    wAc++;
+                }
             }
+            if (already) return null;
+            int maxLocals = countStaticParamSlots(desc);
+            ByteArrayOutputStream out = new ByteArrayOutputStream(b.length + 32);
             DataOutputStream d = new DataOutputStream(out);
-            d.write(b, 0, 8); d.writeShort(cpCount + 1); d.write(b, 10, cpEnd - 10);
-            d.writeByte(1); d.writeUTF(renamed);
-            d.write(b, cpEnd, mcPos - cpEnd); d.writeShort(mCount + 1); d.write(b, mStart, ts - mStart);
-            d.writeShort((ta & ~7) | 0x1002); d.writeShort(base); d.writeShort(di); d.writeShort(oAc); d.write(oA.toByteArray());
+            d.write(b, 0, ts);
             d.writeShort(ta & ~0x20); d.writeShort(ni); d.writeShort(di); d.writeShort(wAc + 1);
-            d.writeShort(ci); d.writeInt(12 + code.length); d.writeShort(1); d.writeShort(2);
-            d.writeInt(code.length); d.write(code); d.writeInt(0); d.write(wA.toByteArray()); d.write(b, te, b.length - te);
+            d.writeShort(ci); d.writeInt(12 + stub.length); d.writeShort(maxStack); d.writeShort(maxLocals);
+            d.writeInt(stub.length); d.write(stub); d.writeInt(0);
+            d.write(wA.toByteArray());
+            d.write(b, te, b.length - te);
             return out.toByteArray();
         } catch (Throwable t) {
-            System.err.println("[BenchProbe] patchStaticReturnTrueJZ failed for " + name + ": " + t);
+            System.err.println("[BenchProbe] patchStaticStub failed for " + name + desc + ": " + t);
             return null;
         }
+    }
+    /** Replaces SDLMessageBox entry points with stderr-logging stubs returning false; skips when already patched by probe or Marrow. */
+    public static byte[] patchSdlMessageBoxHeadless(byte[] b) {
+        if (b == null || b.length < 24 || i4(b, 0) != 0xCAFEBABE) return null;
+        try {
+            int cpCount = u2(b, 8), p = 10, ci = 0;
+            String[] utf8 = new String[cpCount];
+            for (int i = 1; i < cpCount; i++) {
+                int tag = b[p++] & 0xFF;
+                if (tag == 1) {
+                    int len = u2(b, p); p += 2;
+                    if (len <= 128) {
+                        String s = new String(b, p, len, StandardCharsets.ISO_8859_1);
+                        if (HOOK_INT.equals(s) || "com/marrow/bridge/MarrowBridge".equals(s)) return null;
+                        utf8[i] = s;
+                        if (ci == 0 && "Code".equals(s)) ci = i;
+                    }
+                    p += len;
+                } else if (tag == 5 || tag == 6) { p += 8; i++; }
+                else if (tag == 3 || tag == 4 || (tag >= 9 && tag <= 12) || tag == 17 || tag == 18) p += 4;
+                else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) p += 2;
+                else if (tag == 15) p += 3; else return null;
+            }
+            if (ci == 0 || cpCount + 6 >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
+            int cpEnd = p; p += 6; p += u2(b, p) * 2 + 2;
+            int fc = u2(b, p); p += 2; for (int i = 0; i < fc; i++) p = skipMember(b, p);
+            int mcPos = p, mCount = u2(b, p); p += 2;
+            int base = cpCount, hRef = base + 5;
+            boolean matched = false;
+            ByteArrayOutputStream methodsOut = new ByteArrayOutputStream(b.length);
+            DataOutputStream mdOut = new DataOutputStream(methodsOut);
+            for (int i = 0; i < mCount; i++) {
+                int ms = p, ma = u2(b, p), mn = u2(b, p + 2), md = u2(b, p + 4), ac = u2(b, p + 6);
+                p = skipMember(b, p);
+                String name = mn < cpCount ? utf8[mn] : null;
+                String desc = md < cpCount ? utf8[md] : null;
+                byte[] code = null;
+                if ((ma & 0x0508) == 0x0008 && name != null && desc != null) {
+                    if ("SDL_ShowSimpleMessageBox".equals(name)
+                        && ("(ILjava/lang/CharSequence;Ljava/lang/CharSequence;J)Z".equals(desc)
+                            || "(ILjava/nio/ByteBuffer;Ljava/nio/ByteBuffer;J)Z".equals(desc))) {
+                        code = new byte[] { 0x2B, 0x2C, (byte) 0xB8, (byte) (hRef >>> 8), (byte) hRef, (byte) 0xAC };
+                    } else if ("SDL_ShowMessageBox".equals(name)
+                        && "(Lorg/lwjgl/sdl/SDL_MessageBoxData;Ljava/nio/IntBuffer;)Z".equals(desc)) {
+                        code = new byte[] { 0x2A, 0x01, (byte) 0xB8, (byte) (hRef >>> 8), (byte) hRef, (byte) 0xAC };
+                    } else if (("nSDL_ShowSimpleMessageBox".equals(name) && "(IJJJ)Z".equals(desc))
+                        || ("nSDL_ShowMessageBox".equals(name) && "(JJ)Z".equals(desc))) {
+                        code = new byte[] { 0x01, 0x01, (byte) 0xB8, (byte) (hRef >>> 8), (byte) hRef, (byte) 0xAC };
+                    }
+                }
+                if (code == null) {
+                    mdOut.write(b, ms, p - ms);
+                } else {
+                    matched = true;
+                    ByteArrayOutputStream wA = new ByteArrayOutputStream();
+                    int wAc = 0, ap = ms + 8;
+                    for (int k = 0; k < ac; k++, ap += 6 + i4(b, ap + 2)) {
+                        int an = u2(b, ap), al = 6 + i4(b, ap + 2);
+                        if (an != ci) { wA.write(b, ap, al); wAc++; }
+                    }
+                    mdOut.writeShort(ma & ~0x20); mdOut.writeShort(mn); mdOut.writeShort(md); mdOut.writeShort(wAc + 1);
+                    mdOut.writeShort(ci); mdOut.writeInt(12 + code.length); mdOut.writeShort(2); mdOut.writeShort(countStaticParamSlots(desc));
+                    mdOut.writeInt(code.length); mdOut.write(code); mdOut.writeInt(0);
+                    mdOut.write(wA.toByteArray());
+                }
+            }
+            if (!matched) return null;
+            ByteArrayOutputStream out = new ByteArrayOutputStream(b.length + 128);
+            DataOutputStream d = new DataOutputStream(out);
+            d.write(b, 0, 8); d.writeShort(cpCount + 6); d.write(b, 10, cpEnd - 10);
+            d.writeByte(1); d.writeUTF(HOOK_INT);
+            d.writeByte(7); d.writeShort(base);
+            d.writeByte(1); d.writeUTF("suppressSdlMessageBox");
+            d.writeByte(1); d.writeUTF("(Ljava/lang/Object;Ljava/lang/Object;)Z");
+            d.writeByte(12); d.writeShort(base + 2); d.writeShort(base + 3);
+            d.writeByte(10); d.writeShort(base + 1); d.writeShort(base + 4);
+            d.write(b, cpEnd, mcPos + 2 - cpEnd);
+            d.write(methodsOut.toByteArray());
+            d.write(b, p, b.length - p);
+            return out.toByteArray();
+        } catch (Throwable t) {
+            System.err.println("[BenchProbe] patchSdlMessageBoxHeadless failed: " + t);
+            return null;
+        }
+    }
+    static int countStaticParamSlots(String desc) {
+        int slots = 0, i = 1, n = desc.length();
+        while (i < n && desc.charAt(i) != ')') {
+            char c = desc.charAt(i);
+            if (c == 'J' || c == 'D') { slots += 2; i++; }
+            else if (c == 'L') { int semi = desc.indexOf(';', i); i = semi < 0 ? n : semi + 1; slots++; }
+            else if (c == '[') {
+                while (i < n && desc.charAt(i) == '[') i++;
+                if (i < n && desc.charAt(i) == 'L') { int semi = desc.indexOf(';', i); i = semi < 0 ? n : semi + 1; }
+                else i++;
+                slots++;
+            } else { slots++; i++; }
+        }
+        return slots;
     }
     private static int skipMember(byte[] b, int p) { int c = u2(b, p + 6); p += 8; for (int i = 0; i < c; i++) p += 6 + i4(b, p + 2); return p; }
     private static int u2(byte[] b, int p) { return ((b[p] & 0xFF) << 8) | (b[p + 1] & 0xFF); }
@@ -614,26 +875,46 @@ public final class BenchProbeAgent {
         private static final int GL_READ_FRAMEBUFFER = 0x8CA8, GL_READ_FRAMEBUFFER_BINDING = 0x8CAA;
         private static final int GL_PIXEL_PACK_BUFFER = 0x88EB, GL_PIXEL_PACK_BUFFER_BINDING = 0x88ED;
 
-        private static int kind, warmLeft, warmCfg, reqW, reqH, reqRd, glW, glH, startGlW, startGlH, delay, settleNeed, settleCur, boot, mcState, mcInspectRetries, glInfoState, warnMask;
+        private static final long FLIGHT_SERVER_SYNC_NS = 250_000_000L;
+        private static final long SERVER_RETRY_NS = 200_000_000L;
+        private static final long SERVER_OVERRIDE_TIMEOUT_NS = 10_000_000_000L;
+        private static final int SERVER_MAX_RETRIES = 15;
+        private static final int STATE_BUSY = 8;
+
+        private static int kind, warmLeft, warmCfg, reqW, reqH, reqRd, glW, glH, startGlW, startGlH, finalEndGlW, finalEndGlH, delay, settleNeed, settleCur, boot, mcState, mcInspectRetries, glInfoState;
+        private static long warnMask;
         private static int minChunks, loadedChunks, renderedSections, lastQuietLoadedChunks;
-        private static long startNs, splashNs, firstFrameNs, sampleStartNs, lastWin, reqTime;
+        private static int t0Kind, serverOverrideAttempts, flightLastCx, flightLastCz, chunksCrossed, irisSwapPhase;
+        private static long startNs, splashNs, firstFrameNs, worldJoinNs, sampleStartNs, sampleStartEpochMs, sampleEndEpochMs, lastWin, reqTime;
         private static long rssSteady, rssPeak, privateSteady, footprintPeak, heapUsed, heapTotal, commitVm;
-        private static long settleMsCfg, settleDelayNs, settleDeadlineNs;
+        private static long settleMsCfg, settleDelayNs, settleDeadlineNs, warmMsCfg, warmDurationNs, warmDeadlineNs;
         private static long durationMsCfg, sampleDurationNs, sampleDeadlineNs, chunkWaitTimeoutNs, chunkWaitStartNs, chunkWaitDeadlineNs, chunkQuietSinceNs, chunkNextPollNs;
+        private static long firstPresentNs, preSamplePrevNs, preSampleMaxNs, preSampleFrames, preSampleGt16, preSampleGt33, preSampleGt100;
+        private static long serverOverrideNextNs, serverOverrideDeadlineNs, flightNextServerSyncNs, irisSwapStartNs;
         private static double coldMs, joinMs, chunkWaitMs, firstFrameMs, samplingStartMs;
+        private static double irisSwapABReloadMs, irisSwapABTotalMs, irisSwapBAReloadMs, irisSwapBATotalMs;
         private static double[] reqCamera, flyVel;
+        private static double[][] reqFlight;
+        private static final double[] flightPose = new double[5];
         private static double panDegPerSec, baseX, baseY, baseZ, baseYaw, basePitch;
-        private static volatile boolean earlyDisplaySeen, renderpearlSeen;
-        private static boolean splashDone, finished, quit, waitWorld, verifyPngWritten, hideHud, hideHand, hudApplied, hudHidden, handHidden, settlePending;
+        private static String[] reqCmds;
+        private static String reqWeather, throttleReason, irisSwapPack, irisSwapPackA, irisSwapError;
+        private static Boolean surfaceIsDxgi, irisSwapBFallback, irisSwapAFallback;
+        private static volatile boolean earlyDisplaySeen, renderpearlSeen, serverOverridesPending, serverOverridesInFlight, serverOverridesTimedOut, serverCmdsRan;
+        private static volatile int cmdsExecuted;
+        private static boolean splashDone, finished, inFinish, inIrisReload, sampleFinalized, postOverrideStarted, quit, waitWorld, strictSize, recordT0, saveWorld, reqSpectator, verifyPngWritten, hideHud, hideHand, hudApplied, hudHidden, handHidden, settlePending;
         private static boolean waitChunks, requireChunksSettled, chunkWaitPending, chunkHookProbed, chunksSettled;
         private static boolean chunkSourceProbed, renderedSecProbed, renderedSecOnExtractor, ffmUnavailable;
-        private static boolean overridesApplied, cameraApplied, timeApplied, rdApplied, freezeCamera, motionActive;
+        private static volatile boolean overridesApplied, cameraApplied, timeApplied, rdApplied, weatherApplied;
+        private static boolean freezeCamera, motionActive;
         private static volatile String mcName;
         private static volatile ClassLoader mcCl;
         private static volatile Thread renderThread;
         private static String outPath, verifyPngPath, verifyPngSha256, glVendor, glRenderer, glVersion;
         private static ClassLoader swapCl, glCl;
         private static volatile Object lastSurface, lastBlitView;
+        private static Object flightPlayer, irisCfgObj;
+        private static Class<?> irisCls;
         private static Method mInst, mSetRenderHand, mHasRenderedAll, mGuiScreen, mGuiOverlay;
         private static Method mGetChunkSource, mGetLoadedChunksCount, mCountRenderedSections;
         private static Field fLvl, fScr, fOv, fGui, fGameThread, fOpts, fHideGui, fGameRenderer, fRenderHand, fPlayer, fLevelRenderer, fLevelExtractor;
@@ -652,16 +933,28 @@ public final class BenchProbeAgent {
 
         public static synchronized void init() {
             warmCfg = pInt("warmup", 120, 0);
+            warmMsCfg = pLong("warmupMs", 0L, 0L, MAX_SETTLE_MS);
+            warmDurationNs = warmMsCfg * 1_000_000L;
+            warmDeadlineNs = 0L;
             durationMsCfg = pLong("durationMs", 0L, 0L, MAX_DURATION_MS);
             sampleDurationNs = durationMsCfg * 1_000_000L;
             sampleDeadlineNs = 0L;
             int reqFrames = pInt("frames", 300, 1);
             samples = new long[durationMsCfg > 0L ? Math.max(reqFrames, DURATION_SAMPLE_CAP) : reqFrames];
             reqW = pInt("width", 0, 0); reqH = pInt("height", 0, 0); delay = pInt("delayFrames", 0, 0); settleNeed = pInt("settle", 5, 1);
+            strictSize = Boolean.parseBoolean(System.getProperty("bench.probe.strictSize", "false"));
+            recordT0 = Boolean.parseBoolean(System.getProperty("bench.probe.recordT0", "false"));
+            saveWorld = Boolean.parseBoolean(System.getProperty("bench.probe.saveWorld", "false"));
+            reqSpectator = Boolean.parseBoolean(System.getProperty("bench.probe.spectator", "false"));
             settleMsCfg = pLong("settleMs", 0L, 0L, MAX_SETTLE_MS); settleDelayNs = settleMsCfg * 1_000_000L; settleDeadlineNs = 0L;
             reqCamera = parseCamera(System.getProperty("bench.probe.camera"));
+            reqFlight = parseFlight(System.getProperty("bench.probe.flight"));
             reqTime = parseTime(System.getProperty("bench.probe.time"));
             reqRd = parseRd(System.getProperty("bench.probe.rd"));
+            reqWeather = parseWeather(System.getProperty("bench.probe.weather"));
+            reqCmds = parseCmds(System.getProperty("bench.probe.cmds"));
+            String rawSwap = System.getProperty("bench.probe.irisSwap", "");
+            irisSwapPack = (rawSwap != null && !rawSwap.trim().isEmpty()) ? rawSwap.trim() : null;
             waitChunks = Boolean.parseBoolean(System.getProperty("bench.probe.waitChunks", "false"));
             requireChunksSettled = Boolean.parseBoolean(System.getProperty("bench.probe.requireChunksSettled", "false"));
             minChunks = parseMinChunks(System.getProperty("bench.probe.minChunks"), reqRd);
@@ -679,13 +972,21 @@ public final class BenchProbeAgent {
             waitWorld = Boolean.parseBoolean(System.getProperty("bench.probe.waitWorld", "true")) && !System.getProperty("bench.probe.world", "").isEmpty();
             hideHud = Boolean.parseBoolean(System.getProperty("bench.probe.hideHud", "false"));
             hideHand = Boolean.parseBoolean(System.getProperty("bench.probe.hideHand", "false"));
-            state = kind = count = glW = glH = startGlW = startGlH = settleCur = boot = mcState = mcInspectRetries = glInfoState = warnMask = 0; warmLeft = warmCfg;
-            lastWin = firstFrameNs = sampleStartNs = 0L; lastSurface = null; lastBlitView = null;
+            state = kind = count = glW = glH = startGlW = startGlH = finalEndGlW = finalEndGlH = settleCur = boot = mcState = mcInspectRetries = glInfoState = 0; warnMask = 0L; warmLeft = warmCfg;
+            t0Kind = serverOverrideAttempts = flightLastCx = flightLastCz = chunksCrossed = irisSwapPhase = cmdsExecuted = 0;
+            firstPresentNs = preSamplePrevNs = preSampleMaxNs = preSampleFrames = preSampleGt16 = preSampleGt33 = preSampleGt100 = 0L;
+            lastWin = firstFrameNs = worldJoinNs = sampleStartNs = sampleStartEpochMs = sampleEndEpochMs = 0L;
+            serverOverrideNextNs = serverOverrideDeadlineNs = flightNextServerSyncNs = irisSwapStartNs = 0L;
+            lastSurface = null; lastBlitView = null;
             rssSteady = rssPeak = privateSteady = footprintPeak = commitVm = -1L;
             coldMs = joinMs = 0.0; firstFrameMs = samplingStartMs = -1.0;
-            splashDone = finished = verifyPngWritten = earlyDisplaySeen = renderpearlSeen = hudApplied = hudHidden = handHidden = settlePending = false;
-            overridesApplied = cameraApplied = timeApplied = rdApplied = false;
-            verifyPngSha256 = glVendor = glRenderer = glVersion = null;
+            irisSwapABReloadMs = irisSwapABTotalMs = irisSwapBAReloadMs = irisSwapBATotalMs = -1.0;
+            splashDone = finished = inFinish = inIrisReload = sampleFinalized = postOverrideStarted = verifyPngWritten = earlyDisplaySeen = renderpearlSeen = hudApplied = hudHidden = handHidden = settlePending = false;
+            serverOverridesPending = serverOverridesInFlight = serverOverridesTimedOut = serverCmdsRan = false;
+            overridesApplied = cameraApplied = timeApplied = rdApplied = weatherApplied = false;
+            verifyPngSha256 = glVendor = glRenderer = glVersion = throttleReason = irisSwapPackA = irisSwapError = null;
+            surfaceIsDxgi = irisSwapBFallback = irisSwapAFallback = null;
+            irisCfgObj = null; irisCls = null;
             renderThread = null;
             clearMcHandles();
             preInternHookStrings();
@@ -739,7 +1040,7 @@ public final class BenchProbeAgent {
                     }
                 }
                 pinnedStrings = pinned;
-            } catch (Throwable ignored) {}
+            } catch (Throwable t) { warnOnce(1L << 33, "preInternHookStrings failed", t); }
         }
         private static void clearMcHandles() {
             mInst = mSetRenderHand = mHasRenderedAll = mGuiScreen = mGuiOverlay = null;
@@ -755,6 +1056,59 @@ public final class BenchProbeAgent {
             nextServerSyncNs = 0L;
             syncServerExec = null; syncServerObj = null; syncPlayerUuid = null;
             syncQueued = false; syncNoPhysics = false;
+            flightPlayer = null;
+        }
+        /** Applies headless SDL3 window-creation properties for SDL_CreateWindowWithProperties(props). */
+        public static void applyHeadlessSdlProps(int props, Class<?> sdlVideoCls) {
+            if (props == 0 || sdlVideoCls == null) return;
+            try {
+                Class<?> sp = Class.forName("org.lwjgl.sdl.SDLProperties", false, sdlVideoCls.getClassLoader());
+                Method m = sp.getMethod("SDL_SetBooleanProperty", int.class, CharSequence.class, boolean.class);
+                Integer id = Integer.valueOf(props);
+                m.invoke(null, id, "SDL.window.create.hidden", Boolean.TRUE);
+                m.invoke(null, id, "SDL.window.create.borderless", Boolean.TRUE);
+                m.invoke(null, id, "SDL.window.create.resizable", Boolean.FALSE);
+                m.invoke(null, id, "SDL.window.create.focusable", Boolean.FALSE);
+                m.invoke(null, id, "SDL.window.create.fullscreen", Boolean.FALSE);
+                m.invoke(null, id, "SDL.window.create.maximized", Boolean.FALSE);
+                m.invoke(null, id, "SDL.window.create.mouse_grabbed", Boolean.FALSE);
+                m.invoke(null, id, "SDL.window.create.always_on_top", Boolean.FALSE);
+            } catch (Throwable t) {
+                warnOnce(1L << 30, "applyHeadlessSdlProps failed", t);
+            }
+        }
+        /** Logs a suppressed SDL3 message box to stderr and returns false so callers never block on a dialog. */
+        public static boolean suppressSdlMessageBox(Object titleOrData, Object message) {
+            String title = "raw pointers", msg = "text not read";
+            try {
+                if (titleOrData instanceof CharSequence || titleOrData instanceof ByteBuffer || message != null) {
+                    title = decodeSdlText(titleOrData);
+                    msg = decodeSdlText(message);
+                } else if (titleOrData != null) {
+                    Method mt = optMethod(titleOrData.getClass(), "titleString");
+                    Method mm = optMethod(titleOrData.getClass(), "messageString");
+                    title = mt != null ? String.valueOf(mt.invoke(titleOrData)) : titleOrData.getClass().getSimpleName();
+                    msg = mm != null ? String.valueOf(mm.invoke(titleOrData)) : "";
+                }
+            } catch (Throwable t) {
+                msg = "decode failed: " + t;
+            }
+            System.err.println("[BenchProbe] suppressed SDL message box: " + cleanLine(title) + ": " + cleanLine(msg));
+            return false;
+        }
+        private static String decodeSdlText(Object v) {
+            if (v == null) return "";
+            if (v instanceof CharSequence) return v.toString();
+            if (v instanceof ByteBuffer) {
+                ByteBuffer dup = ((ByteBuffer) v).duplicate();
+                int rem = dup.remaining();
+                byte[] tmp = new byte[Math.min(rem, 4096)];
+                dup.get(tmp);
+                int end = 0;
+                while (end < tmp.length && tmp[end] != 0) end++;
+                return new String(tmp, 0, end, StandardCharsets.UTF_8);
+            }
+            return String.valueOf(v);
         }
         /** Parses bench.probe.camera ("x,y,z,yaw,pitch") defensively, returning null when unset or invalid. */
         public static double[] parseCamera(String raw) {
@@ -927,6 +1281,93 @@ public final class BenchProbeAgent {
             char last = tok.charAt(tok.length() - 1);
             return tok.indexOf('x') >= 0 || tok.indexOf('X') >= 0 || last == 'd' || last == 'D' || last == 'f' || last == 'F';
         }
+        /** Parses bench.probe.weather ("clear", "rain", or "thunder"), returning null when unset or invalid. */
+        public static String parseWeather(String raw) {
+            if (raw == null) return null;
+            String t = raw.trim().toLowerCase(Locale.ROOT);
+            if (t.isEmpty()) return null;
+            if ("clear".equals(t) || "rain".equals(t) || "thunder".equals(t)) return t;
+            warn("invalid bench.probe.weather (expected clear, rain, or thunder): " + cleanLine(raw), null);
+            return null;
+        }
+        /** Parses bench.probe.cmds (semicolon-separated commands), returning null when unset or empty. */
+        public static String[] parseCmds(String raw) {
+            if (raw == null || raw.trim().isEmpty()) return null;
+            String[] parts = raw.split(";");
+            List<String> list = new ArrayList<String>(parts.length);
+            for (int i = 0; i < parts.length; i++) {
+                String c = parts[i].trim();
+                if (!c.isEmpty()) list.add(c);
+            }
+            return list.isEmpty() ? null : list.toArray(new String[list.size()]);
+        }
+        /** Parses bench.probe.flight ("x0,y0,z0,yaw0,pitch0;x1,y1,z1,yaw1,pitch1;..."), requiring >= 2 valid waypoints. */
+        public static double[][] parseFlight(String raw) {
+            if (raw == null || raw.trim().isEmpty()) return null;
+            String[] parts = raw.split(";");
+            List<double[]> list = new ArrayList<double[]>(parts.length);
+            for (int i = 0; i < parts.length; i++) {
+                String seg = parts[i].trim();
+                if (seg.isEmpty()) continue;
+                double[] wp = parseCamera(seg);
+                if (wp == null) {
+                    warn("invalid bench.probe.flight waypoint #" + i + ": " + cleanLine(seg), null);
+                    return null;
+                }
+                list.add(wp);
+            }
+            if (list.size() < 2) {
+                warn("invalid bench.probe.flight (expected at least 2 waypoints): " + cleanLine(raw), null);
+                return null;
+            }
+            return list.toArray(new double[list.size()][]);
+        }
+        /** Wraps an angle in degrees into [-180, 180]. */
+        public static double wrapDegrees(double deg) {
+            double d = deg % 360.0;
+            if (d >= 180.0) d -= 360.0;
+            if (d < -180.0) d += 360.0;
+            return d == 0.0 ? 0.0 : d;
+        }
+        private static double catmullRom(double p0, double p1, double p2, double p3, double u) {
+            double u2 = u * u, u3 = u2 * u;
+            return 0.5 * ((2.0 * p1)
+                + (-p0 + p2) * u
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
+                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3);
+        }
+        /** Interpolates a flight path at normalized t in [0, 1] (linear for 2 waypoints, Catmull-Rom for 3+, shortest-angle yaw). */
+        public static void interpolateFlight(double[][] wps, double t, double[] out) {
+            int n = wps.length;
+            double tc = t <= 0.0 ? 0.0 : (t >= 1.0 ? 1.0 : t);
+            if (n == 2) {
+                double[] a = wps[0], b = wps[1];
+                out[0] = a[0] + (b[0] - a[0]) * tc;
+                out[1] = a[1] + (b[1] - a[1]) * tc;
+                out[2] = a[2] + (b[2] - a[2]) * tc;
+                out[3] = wrapDegrees(a[3] + wrapDegrees(b[3] - a[3]) * tc);
+                out[4] = Math.max(-90.0, Math.min(90.0, a[4] + (b[4] - a[4]) * tc));
+                return;
+            }
+            double scaled = tc * (n - 1);
+            int seg = (int) Math.floor(scaled);
+            if (seg >= n - 1) seg = n - 2;
+            double u = scaled - seg;
+            double[] p0 = wps[Math.max(0, seg - 1)];
+            double[] p1 = wps[seg];
+            double[] p2 = wps[seg + 1];
+            double[] p3 = wps[Math.min(n - 1, seg + 2)];
+            out[0] = catmullRom(p0[0], p1[0], p2[0], p3[0], u);
+            out[1] = catmullRom(p0[1], p1[1], p2[1], p3[1], u);
+            out[2] = catmullRom(p0[2], p1[2], p2[2], p3[2], u);
+            double y1 = p1[3];
+            double y0 = y1 + wrapDegrees(p0[3] - y1);
+            double y2 = y1 + wrapDegrees(p2[3] - y1);
+            double y3 = y2 + wrapDegrees(p3[3] - y2);
+            out[3] = wrapDegrees(catmullRom(y0, y1, y2, y3, u));
+            double pitch = catmullRom(p0[4], p1[4], p2[4], p3[4], u);
+            out[4] = Math.max(-90.0, Math.min(90.0, pitch));
+        }
         public static void setSwapLoader(ClassLoader cl) { if (cl != null) swapCl = cl; }
         public static void setGlLoader(ClassLoader cl) { glCl = cl; }
         public static void markEarlyDisplay() { earlyDisplaySeen = true; }
@@ -965,18 +1406,18 @@ public final class BenchProbeAgent {
         public static void onGlfw(long win) {
             int s = state;
             if (s == 2 && Thread.currentThread() == renderThread) recordFrame();
-            else if (s >= 0 && s < 2) slow(1, win);
+            else if ((s >= 0 && s < 2) || s == 7) slow(1, win);
         }
         public static void onSdl(long win) {
             if (renderpearlSeen) return;
             int s = state;
             if (s == 3 && Thread.currentThread() == renderThread) recordFrame();
-            else if (s >= 0 && s < 2) slow(2, win);
+            else if ((s >= 0 && s < 2) || s == 7) slow(2, win);
         }
         public static void onDisplay() {
             int s = state;
             if (s == 4 && Thread.currentThread() == renderThread) recordFrame();
-            else if (s >= 0 && s < 2) slow(3, 0L);
+            else if ((s >= 0 && s < 2) || s == 7) slow(3, 0L);
         }
         public static void onRenderpearlBlit(Object view) {
             if (view != null && view != lastBlitView) {
@@ -987,7 +1428,7 @@ public final class BenchProbeAgent {
         public static void onRenderpearl(Object surface) {
             int s = state;
             if (s == 6 && Thread.currentThread() == renderThread) recordFrame();
-            else if (s >= 0 && s < 2) {
+            else if ((s >= 0 && s < 2) || s == 7) {
                 if (!renderpearlSeen) renderpearlSeen = true;
                 if (surface != null) lastSurface = surface;
                 slow(4, 0L);
@@ -1000,12 +1441,36 @@ public final class BenchProbeAgent {
                 count = i;
                 long dl = sampleDeadlineNs;
                 if (i == buf.length || (dl != 0L && now - dl >= 0L)) finish();
+                else if (reqFlight != null) stepFlight(now);
                 else if (motionActive) stepCameraMotion(now);
             }
         }
+        private static void recordPreSampleFrame(int k, long now) {
+            if (!recordT0) return;
+            if (t0Kind == 0) t0Kind = k;
+            else if (t0Kind != k) return;
+            if (firstPresentNs == 0L) {
+                firstPresentNs = now;
+                preSamplePrevNs = now;
+                return;
+            }
+            long d = now - preSamplePrevNs;
+            preSamplePrevNs = now;
+            if (d < 0L) d = 0L;
+            preSampleFrames++;
+            if (d > preSampleMaxNs) preSampleMaxNs = d;
+            if (d > SPIKE_16_7_NS) preSampleGt16++;
+            if (d > SPIKE_33_3_NS) preSampleGt33++;
+            if (d > SPIKE_100_NS) preSampleGt100++;
+        }
         private static synchronized void slow(int k, long win) {
-            if (finished || state < 0 || state >= 2) return;
+            if (finished || inFinish || inIrisReload || state < 0) return;
             if (k == 2 && renderpearlSeen) return;
+            if (state == 7) {
+                if (kind == k && Thread.currentThread() == renderThread) stepIrisSwap();
+                return;
+            }
+            if (state >= 2) return;
             Thread cur = Thread.currentThread();
             if (isIgnoredThread(cur)) return;
             if (renderThread != null && cur != renderThread) return;
@@ -1014,14 +1479,16 @@ public final class BenchProbeAgent {
                 firstFrameNs = System.nanoTime();
                 firstFrameMs = (firstFrameNs - startNs) * 1e-6;
             }
-            if (mcName == null && (waitWorld || earlyDisplaySeen)) return;
             if (kind != 0 && kind != k) return;
+            if (recordT0) recordPreSampleFrame(k, System.nanoTime());
+            if (mcName == null && (waitWorld || earlyDisplaySeen)) return;
             if (state == 0) {
                 if (!isReady(cur)) return;
                 kind = k; if (win != 0L) lastWin = win;
                 renderThread = cur;
                 if (glInfoState == 0) captureGlInfo(false);
                 long now = System.nanoTime(); if (!splashDone) emitSplash(now);
+                worldJoinNs = now;
                 joinMs = (now - splashNs) * 1e-6;
                 applyHideHudAndHand();
                 if (hideHud && !hudHidden) {
@@ -1034,33 +1501,58 @@ public final class BenchProbeAgent {
                 }
                 applyTrialOverrides();
                 warmLeft = warmCfg; state = 1;
+                long tNow = System.nanoTime();
                 if (settleDelayNs > 0L) {
-                    settleDeadlineNs = System.nanoTime() + settleDelayNs;
+                    settleDeadlineNs = tNow + settleDelayNs;
                     settlePending = true;
+                    postOverrideStarted = false;
                 } else {
                     settlePending = false;
-                    if (waitChunks) beginChunkWait(System.nanoTime());
-                    else if (warmLeft == 0) beginSampling();
+                    if (!serverOverridesPending) {
+                        postOverrideStarted = true;
+                        if (waitChunks) beginChunkWait(tNow);
+                        else beginWarmup(tNow);
+                    } else {
+                        postOverrideStarted = false;
+                    }
                 }
             } else if (state == 1) {
                 if (win != 0L) lastWin = win;
                 if (glInfoState == 0) captureGlInfo(false);
+                long now = System.nanoTime();
+                if (serverOverridesPending) {
+                    if (serverOverrideDeadlineNs != 0L && now - serverOverrideDeadlineNs >= 0L) {
+                        serverOverridesPending = false;
+                        serverOverridesTimedOut = true;
+                        warn("server overrides timed out after " + (SERVER_OVERRIDE_TIMEOUT_NS / 1_000_000L) + " ms; proceeding", null);
+                    } else if (!serverOverridesInFlight && now - serverOverrideNextNs >= 0L) {
+                        retryServerOverrides(now);
+                    }
+                }
                 if (settlePending) {
-                    long now = System.nanoTime();
                     if (now - settleDeadlineNs < 0L) return;
                     settlePending = false;
+                }
+                if (serverOverridesPending) return;
+                if (!postOverrideStarted) {
+                    postOverrideStarted = true;
                     if (waitChunks) beginChunkWait(now);
-                    else if (warmLeft == 0) beginSampling();
+                    else beginWarmup(now);
                     return;
                 }
                 if (chunkWaitPending) {
-                    if (!pollChunkWait(System.nanoTime())) return;
+                    if (!pollChunkWait(now)) return;
                     chunkWaitPending = false;
-                    if (warmLeft == 0) beginSampling();
+                    beginWarmup(now);
                     return;
                 }
-                if (--warmLeft <= 0) beginSampling();
+                if (warmLeft > 0) warmLeft--;
+                if (warmLeft <= 0 && (warmDeadlineNs == 0L || now - warmDeadlineNs >= 0L)) beginSampling();
             }
+        }
+        private static void beginWarmup(long now) {
+            warmDeadlineNs = warmDurationNs > 0L ? (now + warmDurationNs) : 0L;
+            if (warmLeft <= 0 && warmDurationNs <= 0L) beginSampling();
         }
         private static void beginChunkWait(long now) {
             chunkWaitStartNs = now;
@@ -1265,22 +1757,36 @@ public final class BenchProbeAgent {
             }
         }
         private static void beginSampling() {
+            if (reqWeather != null && mcState == 1 && mInst != null) {
+                try {
+                    Object mc = mInst.invoke(null);
+                    if (mc != null) applyClientWeather(mc, reqWeather);
+                } catch (Throwable t) {
+                    warnOnce(1L << 31, "beginSampling client weather refresh failed", t);
+                }
+            }
             queryViewport();
             startGlW = glW;
             startGlH = glH;
+            querySurfaceAndThrottle();
             sampleMem();
-            if (panDegPerSec != 0.0 || flyVel != null || freezeCamera) {
+            if (reqFlight != null) {
+                motionActive = false;
+                prepareFlight();
+            } else if (panDegPerSec != 0.0 || flyVel != null || freezeCamera) {
                 prepareCameraMotion();
             } else {
                 motionActive = false;
             }
             System.out.println("[BenchProbe] sampling_start");
             System.out.flush();
+            sampleStartEpochMs = System.currentTimeMillis();
             long now = System.nanoTime();
             sampleStartNs = prevNs = now;
             samplingStartMs = (now - startNs) * 1e-6;
+            if (reqFlight != null) flightNextServerSyncNs = now + FLIGHT_SERVER_SYNC_NS;
             sampleDeadlineNs = sampleDurationNs > 0L ? (now + sampleDurationNs) : 0L;
-            if (motionActive) stepCameraMotion(now);
+            if (motionActive && reqFlight == null) stepCameraMotion(now);
             state = kind == 4 ? 6 : (1 + kind);
         }
         private static void emitSplash(long now) { splashDone = true; splashNs = now; coldMs = (now - startNs) * 1e-6; System.out.println("[BenchProbe] splash_done"); System.out.flush(); }
@@ -1494,9 +2000,14 @@ public final class BenchProbeAgent {
                 warnOnce(4096, "applyHideHudAndHand failed", t);
             }
         }
+        private static double[] initialCamera() {
+            return reqCamera != null ? reqCamera : (reqFlight != null ? reqFlight[0] : null);
+        }
         private static void applyTrialOverrides() {
             String name = mcName;
-            if ((reqCamera == null && reqTime < 0L && reqRd <= 0) || overridesApplied || name == null) return;
+            double[] initCam = initialCamera();
+            boolean anyReq = initCam != null || reqSpectator || reqTime >= 0L || reqRd > 0 || reqWeather != null || reqCmds != null;
+            if (!anyReq || overridesApplied || name == null) return;
             if (mcState == 0) inspectMcClass();
             if (mcState <= 0 || mInst == null) return;
             overridesApplied = true;
@@ -1527,14 +2038,510 @@ public final class BenchProbeAgent {
                     warnOnce(32768, "apply world_time_ticks=" + reqTime + " failed", t);
                 }
             }
-            if (reqCamera != null) {
+            if (reqWeather != null) {
                 try {
-                    cameraApplied = applyCamera(mc, obf21, obf17, fabricInt);
-                    if (!cameraApplied) warnOnce(16384, "camera requested but player move hook unavailable on " + name, null);
+                    if (applyClientWeather(mc, reqWeather)) weatherApplied = true;
+                } catch (Throwable t) {
+                    warnOnce(1L << 31, "apply client weather=" + reqWeather + " failed", t);
+                }
+            }
+            if (initCam != null) {
+                try {
+                    boolean ok = applyCamera(mc, obf21, obf17, fabricInt, initCam);
+                    if (reqCamera != null) cameraApplied = ok;
+                    if (!ok) warnOnce(16384, "camera requested but player move hook unavailable on " + name, null);
                 } catch (Throwable t) {
                     warnOnce(16384, "apply camera failed", t);
                 }
             }
+            if (!obf21 && !obf17 && !fabricInt && (initCam != null || reqSpectator || reqTime >= 0L || reqWeather != null || reqCmds != null)) {
+                long now = System.nanoTime();
+                serverOverridesPending = true;
+                serverOverridesTimedOut = false;
+                serverOverrideAttempts = 0;
+                serverOverrideDeadlineNs = now + SERVER_OVERRIDE_TIMEOUT_NS;
+                scheduleServerOverrides(mc, now);
+            }
+        }
+        private static boolean applyClientWeather(Object mc, String w) throws Exception {
+            Object lvl = fLvl != null ? fLvl.get(mc) : null;
+            if (lvl == null) return false;
+            boolean rain = "rain".equals(w) || "thunder".equals(w);
+            boolean thunder = "thunder".equals(w);
+            Method mRain = optVoidMethod(lvl.getClass(), "setRainLevel", float.class);
+            Method mThun = optVoidMethod(lvl.getClass(), "setThunderLevel", float.class);
+            if (mRain == null && mThun == null) return false;
+            if (mRain != null) mRain.invoke(lvl, Float.valueOf(rain ? 1.0f : 0.0f));
+            if (mThun != null) mThun.invoke(lvl, Float.valueOf(thunder ? 1.0f : 0.0f));
+            return true;
+        }
+        private static Object getIntegratedServer(Object mc) {
+            if (mc == null) return null;
+            try {
+                Method mSrv = optMethod(mc.getClass(), "getSingleplayerServer");
+                return mSrv != null ? mSrv.invoke(mc) : null;
+            } catch (Throwable t) {
+                warnOnce(1L << 32, "getSingleplayerServer failed", t);
+                return null;
+            }
+        }
+        private static void retryServerOverrides(long now) {
+            if (mInst == null || serverOverrideAttempts >= SERVER_MAX_RETRIES) {
+                if (serverOverrideAttempts >= SERVER_MAX_RETRIES) {
+                    serverOverridesTimedOut = true;
+                    warn("server overrides exhausted " + SERVER_MAX_RETRIES + " retries waiting for player; proceeding", null);
+                }
+                serverOverridesPending = false;
+                return;
+            }
+            try {
+                Object mc = mInst.invoke(null);
+                if (mc != null) scheduleServerOverrides(mc, now);
+                else serverOverrideNextNs = now + SERVER_RETRY_NS;
+            } catch (Throwable t) {
+                serverOverridesPending = false;
+                warnOnce(1L << 32, "retryServerOverrides failed", t);
+            }
+        }
+        private static boolean hasServerOverrideHooks(Class<?> sc) {
+            if (optMethod(sc, "getCommands") != null || optMethod(sc, "clockManager") != null) return true;
+            if (optVoidMethod(sc, "setWeatherParameters", int.class, int.class, boolean.class, boolean.class) != null) return true;
+            Method mPl = optMethod(sc, "getPlayerList");
+            return mPl != null && optMethod(mPl.getReturnType(), "getPlayers") != null;
+        }
+        private static void scheduleServerOverrides(Object mc, long now) {
+            final Object server = getIntegratedServer(mc);
+            if (!(server instanceof Executor) || !hasServerOverrideHooks(server.getClass())) {
+                serverOverridesPending = false;
+                return;
+            }
+            serverOverrideAttempts++;
+            serverOverrideNextNs = now + SERVER_RETRY_NS;
+            serverOverridesInFlight = true;
+            final double[] initCam = initialCamera();
+            final boolean hasReqCam = reqCamera != null;
+            final boolean spectator = reqSpectator;
+            final boolean canRetry = serverOverrideAttempts < SERVER_MAX_RETRIES;
+            final long timeTicks = reqTime;
+            final String weather = reqWeather;
+            final String[] cmds = reqCmds;
+            try {
+                ((Executor) server).execute(() -> runServerOverrides(server, initCam, hasReqCam, spectator, canRetry, timeTicks, weather, cmds));
+            } catch (Throwable t) {
+                serverOverridesInFlight = false;
+                serverOverridesPending = false;
+                warnOnce(1L << 32, "server.execute failed for overrides", t);
+            }
+        }
+        private static void runServerOverrides(Object server, double[] initCam, boolean hasReqCam, boolean spectator, boolean canRetry, long timeTicks, String weather, String[] cmds) {
+            boolean keepPending = false;
+            try {
+                Class<?> sc = server.getClass();
+                Method mGetCmds = optMethod(sc, "getCommands");
+                Method mMkSrc = optMethod(sc, "createCommandSourceStack");
+                Object cmdMgr = mGetCmds != null ? mGetCmds.invoke(server) : null;
+                Object rawSrc = mMkSrc != null ? mMkSrc.invoke(server) : null;
+                Object quietSrc = rawSrc;
+                if (rawSrc != null) {
+                    Method mSup = optMethod(rawSrc.getClass(), "withSuppressedOutput");
+                    if (mSup != null) quietSrc = mSup.invoke(rawSrc);
+                }
+                Method mPerf = (cmdMgr != null && rawSrc != null)
+                    ? findMethodByNameAndArity(cmdMgr.getClass(), "performPrefixedCommand", 2) : null;
+
+                if (timeTicks >= 0L) {
+                    boolean ok = applyServerTime(server, timeTicks);
+                    if (!ok && mPerf != null && quietSrc != null) {
+                        mPerf.invoke(cmdMgr, quietSrc, "time set " + timeTicks);
+                        ok = true;
+                    }
+                    if (ok) timeApplied = true;
+                }
+                if (weather != null) {
+                    if (applyServerWeather(server, weather)) {
+                        weatherApplied = true;
+                    } else if (mPerf != null && quietSrc != null) {
+                        mPerf.invoke(cmdMgr, quietSrc, "weather " + weather + " 1000000");
+                        weatherApplied = true;
+                    }
+                }
+                boolean needPlayer = initCam != null || spectator || (cmds != null && !serverCmdsRan);
+                List<?> players = getServerPlayers(server);
+                if (needPlayer && (players == null || players.isEmpty())) {
+                    if (canRetry) {
+                        keepPending = true;
+                    } else {
+                        serverOverridesTimedOut = true;
+                        warn("server overrides exhausted " + SERVER_MAX_RETRIES + " retries waiting for player; proceeding", null);
+                    }
+                    return; // Retry on next tick until integrated-server player joins.
+                }
+                boolean specOk = false;
+                if (spectator && players != null) {
+                    for (Object sp : players) {
+                        if (sp != null && setServerPlayerSpectator(sp)) specOk = true;
+                    }
+                    if (!specOk && mPerf != null && quietSrc != null) {
+                        mPerf.invoke(cmdMgr, quietSrc, "gamemode spectator @a");
+                    }
+                }
+                if (initCam != null && players != null) {
+                    boolean tpOk = false;
+                    for (Object sp : players) {
+                        if (sp == null) continue;
+                        if (teleportServerPlayer(server, sp, initCam[0], initCam[1], initCam[2], (float) initCam[3], (float) initCam[4])) {
+                            tpOk = true;
+                        }
+                    }
+                    if (!tpOk && mPerf != null && quietSrc != null) {
+                        mPerf.invoke(cmdMgr, quietSrc, String.format(Locale.ROOT, "tp @a %.4f %.4f %.4f %.2f %.2f",
+                            Double.valueOf(initCam[0]), Double.valueOf(initCam[1]), Double.valueOf(initCam[2]),
+                            Double.valueOf(initCam[3]), Double.valueOf(initCam[4])));
+                        tpOk = true;
+                    }
+                    if (tpOk && hasReqCam) cameraApplied = true;
+                }
+                if (cmds != null && !serverCmdsRan && mPerf != null && rawSrc != null) {
+                    serverCmdsRan = true;
+                    for (int i = 0; i < cmds.length; i++) {
+                        String c = cmds[i];
+                        try {
+                            System.out.println("[BenchProbe] cmd: " + cleanLine(c));
+                            mPerf.invoke(cmdMgr, rawSrc, c);
+                            cmdsExecuted++;
+                        } catch (Throwable ct) {
+                            warn("server cmd failed (" + cleanLine(c) + ")", ct);
+                        }
+                    }
+                    System.out.flush();
+                }
+            } catch (Throwable t) {
+                warnOnce(1L << 32, "runServerOverrides failed", t);
+            } finally {
+                if (!keepPending) serverOverridesPending = false;
+                serverOverridesInFlight = false;
+            }
+        }
+        private static boolean applyServerTime(Object server, long ticks) {
+            try {
+                Method mCm = optMethod(server.getClass(), "clockManager");
+                if (mCm == null) return false;
+                Object cm = mCm.invoke(server);
+                if (cm == null) return false;
+                Field fClocks = findF(cm.getClass(), "clocks");
+                makeAccessible(fClocks);
+                Object mapObj = fClocks != null ? fClocks.get(cm) : null;
+                if (!(mapObj instanceof Map) || ((Map<?, ?>) mapObj).isEmpty()) return false;
+                Method mSetTicks = findMethodByNameAndArity(cm.getClass(), "setTotalTicks", 2);
+                Method mSetPaused = findMethodByNameAndArity(cm.getClass(), "setPaused", 2);
+                if (mSetTicks == null) return false;
+                boolean any = false;
+                for (Object holder : ((Map<?, ?>) mapObj).keySet()) {
+                    if (holder == null) continue;
+                    mSetTicks.invoke(cm, holder, Long.valueOf(ticks));
+                    if (mSetPaused != null) mSetPaused.invoke(cm, holder, Boolean.TRUE);
+                    any = true;
+                }
+                return any;
+            } catch (Throwable t) {
+                warnOnce(1L << 24, "applyServerTime via ServerClockManager failed", t);
+                return false;
+            }
+        }
+        private static boolean applyServerWeather(Object server, String w) {
+            boolean rain = "rain".equals(w) || "thunder".equals(w);
+            boolean thunder = "thunder".equals(w);
+            int clearTicks = rain ? 0 : 1_000_000;
+            int weatherTicks = rain ? 1_000_000 : 0;
+            boolean ok = false;
+            try {
+                Method mSw = optVoidMethod(server.getClass(), "setWeatherParameters", int.class, int.class, boolean.class, boolean.class);
+                if (mSw != null) {
+                    mSw.invoke(server, Integer.valueOf(clearTicks), Integer.valueOf(weatherTicks), Boolean.valueOf(rain), Boolean.valueOf(thunder));
+                    ok = true;
+                }
+                Method mOw = optMethod(server.getClass(), "overworld");
+                Object ow = mOw != null ? mOw.invoke(server) : null;
+                if (ow != null) {
+                    if (!ok) {
+                        Method mLw = optVoidMethod(ow.getClass(), "setWeatherParameters", int.class, int.class, boolean.class, boolean.class);
+                        if (mLw != null) {
+                            mLw.invoke(ow, Integer.valueOf(clearTicks), Integer.valueOf(weatherTicks), Boolean.valueOf(rain), Boolean.valueOf(thunder));
+                            ok = true;
+                        }
+                    }
+                    Method mRain = optVoidMethod(ow.getClass(), "setRainLevel", float.class);
+                    Method mThun = optVoidMethod(ow.getClass(), "setThunderLevel", float.class);
+                    if (mRain != null) mRain.invoke(ow, Float.valueOf(rain ? 1.0f : 0.0f));
+                    if (mThun != null) mThun.invoke(ow, Float.valueOf(thunder ? 1.0f : 0.0f));
+                }
+            } catch (Throwable t) {
+                warnOnce(1L << 31, "applyServerWeather failed", t);
+            }
+            return ok;
+        }
+        private static List<?> getServerPlayers(Object server) {
+            try {
+                Method mPl = optMethod(server.getClass(), "getPlayerList");
+                Object pl = mPl != null ? mPl.invoke(server) : null;
+                if (pl == null) return null;
+                Method mGp = optMethod(pl.getClass(), "getPlayers");
+                Object res = mGp != null ? mGp.invoke(pl) : null;
+                return res instanceof List ? (List<?>) res : null;
+            } catch (Throwable t) {
+                warnOnce(1L << 32, "getServerPlayers failed", t);
+                return null;
+            }
+        }
+        private static boolean setServerPlayerSpectator(Object sp) {
+            try {
+                Class<?> gt = Class.forName("net.minecraft.world.level.GameType", false, sp.getClass().getClassLoader());
+                Object spec = gt.getField("SPECTATOR").get(null);
+                Method mSet = optMethod(sp.getClass(), "setGameMode", gt);
+                if (mSet != null && spec != null) {
+                    mSet.invoke(sp, spec);
+                    return true;
+                }
+            } catch (Throwable t) {
+                warnOnce(1L << 32, "setServerPlayerSpectator failed", t);
+            }
+            return false;
+        }
+        private static boolean teleportServerPlayer(Object server, Object sp, double x, double y, double z, float yaw, float pitch) {
+            try {
+                Object lvl = null;
+                Method mLvl = optMethod(sp.getClass(), "level");
+                if (mLvl != null) lvl = mLvl.invoke(sp);
+                if (lvl == null) {
+                    Method mOw = optMethod(server.getClass(), "overworld");
+                    if (mOw != null) lvl = mOw.invoke(server);
+                }
+                Method mTp8 = findMethodByNameAndArity(sp.getClass(), "teleportTo", 8);
+                if (mTp8 != null && lvl != null && mTp8.getParameterTypes()[0].isInstance(lvl)) {
+                    mTp8.invoke(sp, lvl, Double.valueOf(x), Double.valueOf(y), Double.valueOf(z),
+                        Collections.emptySet(), Float.valueOf(yaw), Float.valueOf(pitch), Boolean.FALSE);
+                    Method mDelta = optVoidMethod(sp.getClass(), "setDeltaMovement", double.class, double.class, double.class);
+                    if (mDelta != null) mDelta.invoke(sp, Double.valueOf(0.0), Double.valueOf(0.0), Double.valueOf(0.0));
+                    return true;
+                }
+                Method mTp3 = optVoidMethod(sp.getClass(), "teleportTo", double.class, double.class, double.class);
+                if (mTp3 != null) {
+                    mTp3.invoke(sp, Double.valueOf(x), Double.valueOf(y), Double.valueOf(z));
+                    return true;
+                }
+            } catch (Throwable t) {
+                warnOnce(1L << 32, "teleportServerPlayer failed", t);
+            }
+            return false;
+        }
+        private static void prepareFlight() {
+            double[] w0 = reqFlight[0];
+            flightLastCx = ((int) Math.floor(w0[0])) >> 4;
+            flightLastCz = ((int) Math.floor(w0[2])) >> 4;
+            chunksCrossed = 0;
+            flightPlayer = null;
+            if (mcState != 1 || mInst == null) return;
+            try {
+                Object mc = mInst.invoke(null);
+                if (mc == null) return;
+                if (fPlayer == null) {
+                    fPlayer = findFObj(mc.getClass(), "player", "thePlayer", "field_71439_g");
+                    makeAccessible(fPlayer);
+                }
+                Object p = fPlayer != null ? fPlayer.get(mc) : null;
+                if (p == null) return;
+                bindPoseHandles(mc, p, true, true);
+                if (mhAbsSnapTo != null || mhSetPos != null) {
+                    flightPlayer = p;
+                    applyPose(p, w0[0], w0[1], w0[2], (float) w0[3], (float) w0[4], true);
+                    enqueueServerSync(w0[0], w0[1], w0[2], (float) w0[3], (float) w0[4]);
+                } else {
+                    warnOnce(1L << 25, "flight requested but player pose setters unavailable on " + p.getClass().getName(), null);
+                }
+            } catch (Throwable t) {
+                flightPlayer = null;
+                warnOnce(1L << 25, "prepareFlight failed", t);
+            }
+        }
+        private static void stepFlight(long now) {
+            double[][] wps = reqFlight;
+            if (wps == null) return;
+            double t = sampleDurationNs > 0L
+                ? (double) (now - sampleStartNs) / (double) sampleDurationNs
+                : (double) count / (double) Math.max(1, samples.length);
+            interpolateFlight(wps, t, flightPose);
+            double x = flightPose[0], y = flightPose[1], z = flightPose[2];
+            float yaw = (float) flightPose[3], pitch = (float) flightPose[4];
+            int cx = ((int) Math.floor(x)) >> 4;
+            int cz = ((int) Math.floor(z)) >> 4;
+            if (cx != flightLastCx || cz != flightLastCz) {
+                chunksCrossed += Math.abs(cx - flightLastCx) + Math.abs(cz - flightLastCz);
+                flightLastCx = cx;
+                flightLastCz = cz;
+            }
+            Object p = flightPlayer;
+            if (p != null) {
+                try {
+                    applyPose(p, x, y, z, yaw, pitch, true);
+                } catch (Throwable err) {
+                    warnOnce(1L << 25, "stepFlight client move failed", err);
+                }
+            }
+            if (syncServerExec != null && now - flightNextServerSyncNs >= 0L) {
+                flightNextServerSyncNs = now + FLIGHT_SERVER_SYNC_NS;
+                enqueueServerSync(x, y, z, yaw, pitch);
+            }
+        }
+        private static void saveIntegratedServer() {
+            if (mcState != 1 || mInst == null) return;
+            try {
+                Object mc = mInst.invoke(null);
+                final Object server = getIntegratedServer(mc);
+                if (!(server instanceof Executor)) return;
+                final Method mSave = optMethod(server.getClass(), "saveEverything", boolean.class, boolean.class, boolean.class);
+                if (mSave == null) return;
+                final CountDownLatch latch = new CountDownLatch(1);
+                ((Executor) server).execute(() -> {
+                    try {
+                        Object ok = mSave.invoke(server, Boolean.FALSE, Boolean.TRUE, Boolean.TRUE);
+                        System.out.println("[BenchProbe] saveWorld=" + ok);
+                        System.out.flush();
+                    } catch (Throwable t) {
+                        warn("saveWorld failed", t);
+                    } finally {
+                        latch.countDown();
+                    }
+                });
+                if (!latch.await(30L, TimeUnit.SECONDS)) {
+                    warn("saveWorld timed out after 30s", null);
+                }
+            } catch (Throwable t) {
+                warn("saveIntegratedServer failed", t);
+            }
+        }
+        private static void querySurfaceAndThrottle() {
+            Object surf = lastSurface;
+            if (surf != null) {
+                try {
+                    Method mDxgi = optMethod(surf.getClass(), "isDXGI");
+                    if (mDxgi != null && mDxgi.getReturnType() == boolean.class) {
+                        Object v = mDxgi.invoke(surf);
+                        if (v instanceof Boolean) surfaceIsDxgi = (Boolean) v;
+                    }
+                } catch (Throwable t) {
+                    warnOnce(1L << 26, "GpuSurface.isDXGI query failed", t);
+                }
+            }
+            if (mcState == 1 && mInst != null) {
+                try {
+                    Object mc = mInst.invoke(null);
+                    if (mc != null) {
+                        Method mTrk = optMethod(mc.getClass(), "getFramerateLimitTracker");
+                        Object trk = mTrk != null ? mTrk.invoke(mc) : null;
+                        if (trk != null) {
+                            Method mRsn = optMethod(trk.getClass(), "getThrottleReason");
+                            Object rsn = mRsn != null ? mRsn.invoke(trk) : null;
+                            if (rsn != null) {
+                                throttleReason = (rsn instanceof Enum) ? ((Enum<?>) rsn).name() : rsn.toString();
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    warnOnce(1L << 27, "FramerateLimitTracker.getThrottleReason query failed", t);
+                }
+            }
+        }
+        private static boolean startIrisSwapToB() {
+            if (inIrisReload) return false;
+            inIrisReload = true;
+            state = STATE_BUSY;
+            try {
+                Object view = lastBlitView;
+                ClassLoader[] cls = { mcCl, view != null ? view.getClass().getClassLoader() : null, Thread.currentThread().getContextClassLoader(), swapCl };
+                Class<?> found = null;
+                for (int i = 0; i < cls.length; i++) {
+                    ClassLoader cl = cls[i];
+                    if (cl == null || isDupLoader(cls, i)) continue;
+                    try { found = Class.forName("net.irisshaders.iris.Iris", false, cl); break; }
+                    catch (ClassNotFoundException ignored) { continue; }
+                    catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) throw (VirtualMachineError) t;
+                        warnOnce(1L << 35, "irisSwap Class.forName failed on " + cl.getClass().getName(), t);
+                        continue;
+                    }
+                }
+                if (found == null) {
+                    irisSwapError = "net.irisshaders.iris.Iris not found";
+                    irisSwapPhase = 3;
+                    return false;
+                }
+                irisCls = found;
+                irisCfgObj = found.getMethod("getIrisConfig").invoke(null);
+                Object curName = found.getMethod("getCurrentPackName").invoke(null);
+                irisSwapPackA = curName != null ? curName.toString() : "";
+                long t0 = System.nanoTime();
+                irisSwapStartNs = t0;
+                invokeIrisReload(irisSwapPack);
+                irisSwapABReloadMs = (System.nanoTime() - t0) * 1e-6;
+                irisSwapPhase = 1;
+                state = 7;
+                return true;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) throw (VirtualMachineError) t;
+                irisSwapError = String.valueOf(t instanceof InvocationTargetException && t.getCause() != null ? t.getCause() : t);
+                warn("irisSwap A->B failed", t);
+                irisSwapPhase = 3;
+                return false;
+            } finally {
+                inIrisReload = false;
+            }
+        }
+        private static void stepIrisSwap() {
+            if (finished || inFinish || inIrisReload) return;
+            inIrisReload = true;
+            state = STATE_BUSY;
+            boolean done = false;
+            long now = System.nanoTime();
+            try {
+                if (irisSwapPhase == 1) {
+                    irisSwapABTotalMs = (now - irisSwapStartNs) * 1e-6;
+                    irisSwapBFallback = Boolean.valueOf(Boolean.TRUE.equals(irisCls.getMethod("isFallback").invoke(null)));
+                    long t0 = System.nanoTime();
+                    irisSwapStartNs = t0;
+                    invokeIrisReload(irisSwapPackA);
+                    irisSwapBAReloadMs = (System.nanoTime() - t0) * 1e-6;
+                    irisSwapPhase = 2;
+                    state = 7;
+                    return;
+                }
+                if (irisSwapPhase == 2) {
+                    irisSwapBATotalMs = (now - irisSwapStartNs) * 1e-6;
+                    irisSwapAFallback = Boolean.valueOf(Boolean.TRUE.equals(irisCls.getMethod("isFallback").invoke(null)));
+                }
+                irisSwapPhase = 3;
+                done = true;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) throw (VirtualMachineError) t;
+                irisSwapError = String.valueOf(t instanceof InvocationTargetException && t.getCause() != null ? t.getCause() : t);
+                warn("irisSwap step failed", t);
+                irisSwapPhase = 3;
+                done = true;
+            } finally {
+                inIrisReload = false;
+            }
+            if (done) finish();
+        }
+        private static void invokeIrisReload(String packName) throws Exception {
+            Class<?> cc = irisCfgObj.getClass();
+            boolean enable = packName != null && !packName.isEmpty() && !"(off)".equalsIgnoreCase(packName);
+            cc.getMethod("setShaderPackName", String.class).invoke(irisCfgObj, enable ? packName : null);
+            cc.getMethod("setShadersEnabled", boolean.class).invoke(irisCfgObj, Boolean.valueOf(enable));
+            cc.getMethod("save").invoke(irisCfgObj);
+            irisCls.getMethod("reload").invoke(null);
+        }
+        private static boolean isDupLoader(ClassLoader[] cls, int idx) {
+            for (int j = 0; j < idx; j++) if (cls[j] == cls[idx]) return true;
+            return false;
         }
         private static boolean applyRenderDistance(Object mc, String name, boolean obf21, boolean obf17, boolean fabricInt) throws Exception {
             Object opts = resolveOptions(mc, name);
@@ -1639,7 +2646,7 @@ public final class BenchProbeAgent {
             mSet.invoke(lvl, Long.valueOf(reqTime));
             return true;
         }
-        private static boolean applyCamera(Object mc, boolean obf21, boolean obf17, boolean fabricInt) throws Exception {
+        private static boolean applyCamera(Object mc, boolean obf21, boolean obf17, boolean fabricInt, double[] cam) throws Exception {
             if (fPlayer == null) {
                 Class<?> mcCls = mc.getClass();
                 if (obf21) fPlayer = findFTypeName(mcCls, "geb", "s");
@@ -1666,16 +2673,16 @@ public final class BenchProbeAgent {
                 }
             }
             if (mMove == null) return false;
-            float yaw = (float) reqCamera[3], pitch = (float) reqCamera[4];
-            mMove.invoke(player, Double.valueOf(reqCamera[0]), Double.valueOf(reqCamera[1]), Double.valueOf(reqCamera[2]),
+            float yaw = (float) cam[3], pitch = (float) cam[4];
+            mMove.invoke(player, Double.valueOf(cam[0]), Double.valueOf(cam[1]), Double.valueOf(cam[2]),
                 Float.valueOf(yaw), Float.valueOf(pitch));
             if (!obf21 && !obf17 && !fabricInt) {
                 for (String mn : new String[] { "setYHeadRot", "setRotationYawHead", "func_70034_d" }) {
                     Method mHead = optVoidMethod(pc, mn, float.class);
                     if (mHead != null) { mHead.invoke(player, Float.valueOf(yaw)); break; }
                 }
-                if (freezeCamera || flyVel != null) {
-                    enableFlightOnEntity(player, flyVel != null);
+                if (freezeCamera || flyVel != null || reqFlight != null) {
+                    enableFlightOnEntity(player, flyVel != null || reqFlight != null);
                     Method mDelta = optVoidMethod(pc, "setDeltaMovement", double.class, double.class, double.class);
                     if (mDelta != null) mDelta.invoke(player, Double.valueOf(0.0), Double.valueOf(0.0), Double.valueOf(0.0));
                 }
@@ -1699,7 +2706,7 @@ public final class BenchProbeAgent {
                     if (fFly != null) { makeAccessible(fFly); fFly.setBoolean(ab, true); }
                     Method mUpd = optVoidMethod(ec, "onUpdateAbilities");
                     if (mUpd != null) {
-                        try { mUpd.invoke(entity); } catch (Throwable ignored) {}
+                        try { mUpd.invoke(entity); } catch (Throwable t) { warnOnce(1L << 34, "onUpdateAbilities failed", t); }
                     }
                 }
                 Method mNoGrav = optVoidMethod(ec, "setNoGravity", boolean.class);
@@ -1708,7 +2715,7 @@ public final class BenchProbeAgent {
                     Field fNp = findFDeep(ec, boolean.class, "noPhysics");
                     if (fNp != null) { makeAccessible(fNp); fNp.setBoolean(entity, true); }
                 }
-            } catch (Throwable ignored) {}
+            } catch (Throwable t) { warnOnce(1L << 34, "enableFlightOnEntity failed", t); }
         }
         private static MethodHandle floatSetter(MethodHandles.Lookup lk, Class<?> c, String methodName, String fieldName) {
             try {
@@ -1725,7 +2732,7 @@ public final class BenchProbeAgent {
                         return lk.unreflectSetter(f).asType(MethodType.methodType(void.class, Object.class, float.class));
                     }
                 }
-            } catch (Throwable ignored) {}
+            } catch (Throwable t) { return null; }
             return null;
         }
         private static MethodHandle doubleFieldSetter(MethodHandles.Lookup lk, Class<?> c, String fieldName) {
@@ -1735,7 +2742,7 @@ public final class BenchProbeAgent {
                     makeAccessible(f);
                     return lk.unreflectSetter(f).asType(MethodType.methodType(void.class, Object.class, double.class));
                 }
-            } catch (Throwable ignored) {}
+            } catch (Throwable t) { return null; }
             return null;
         }
         private static double readDoubleProp(Object obj, String methodName, String fieldName, double def) {
@@ -1749,7 +2756,7 @@ public final class BenchProbeAgent {
                     makeAccessible(f);
                     return f.getDouble(obj);
                 }
-            } catch (Throwable ignored) {}
+            } catch (Throwable t) { return def; }
             return def;
         }
         private static void prepareCameraMotion() {
@@ -1782,58 +2789,7 @@ public final class BenchProbeAgent {
                     basePitch = readDoubleProp(player, "getXRot", "xRot", 0.0);
                 }
                 Class<?> pc = player.getClass();
-                MethodHandles.Lookup lk = MethodHandles.lookup();
-                for (String mn : new String[] { "absSnapTo", "absMoveTo", "setLocationAndAngles", "moveTo" }) {
-                    Method m = optVoidMethod(pc, mn, double.class, double.class, double.class, float.class, float.class);
-                    if (m != null) {
-                        mhAbsSnapTo = lk.unreflect(m).asType(MethodType.methodType(
-                            void.class, Object.class, double.class, double.class, double.class, float.class, float.class));
-                        break;
-                    }
-                }
-                Method mPos = optVoidMethod(pc, "setPos", double.class, double.class, double.class);
-                if (mPos != null) {
-                    mhSetPos = lk.unreflect(mPos).asType(MethodType.methodType(
-                        void.class, Object.class, double.class, double.class, double.class));
-                }
-                Method mDelta = optVoidMethod(pc, "setDeltaMovement", double.class, double.class, double.class);
-                if (mDelta != null) {
-                    mhSetDelta = lk.unreflect(mDelta).asType(MethodType.methodType(
-                        void.class, Object.class, double.class, double.class, double.class));
-                }
-                mhSetYRot = floatSetter(lk, pc, "setYRot", "yRot");
-                mhSetXRot = floatSetter(lk, pc, "setXRot", "xRot");
-                mhSetYRotO = floatSetter(lk, pc, null, "yRotO");
-                mhSetXRotO = floatSetter(lk, pc, null, "xRotO");
-                mhSetYHeadRot = floatSetter(lk, pc, "setYHeadRot", "yHeadRot");
-                mhSetYHeadRotO = floatSetter(lk, pc, null, "yHeadRotO");
-                mhSetYBodyRot = floatSetter(lk, pc, "setYBodyRot", "yBodyRot");
-                mhSetYBodyRotO = floatSetter(lk, pc, null, "yBodyRotO");
-                mhSetXo = doubleFieldSetter(lk, pc, "xo");
-                mhSetYo = doubleFieldSetter(lk, pc, "yo");
-                mhSetZo = doubleFieldSetter(lk, pc, "zo");
-                mhSetXOld = doubleFieldSetter(lk, pc, "xOld");
-                mhSetYOld = doubleFieldSetter(lk, pc, "yOld");
-                mhSetZOld = doubleFieldSetter(lk, pc, "zOld");
-
-                // Resolve optional integrated server Executor for 20 Hz ServerPlayer sync (prevents
-                // rubber-banding and ensures ChunkMap streams new chunks during flight).
-                syncServerExec = null; syncServerObj = null; syncPlayerUuid = null; syncQueued = false;
-                if (flyVel != null || freezeCamera) {
-                    Method mSrv = optMethod(mc.getClass(), "getSingleplayerServer");
-                    Object srv = mSrv != null ? mSrv.invoke(mc) : null;
-                    if (srv instanceof Executor) {
-                        Method mUuid = optMethod(pc, "getUUID");
-                        Object u = mUuid != null ? mUuid.invoke(player) : null;
-                        if (u instanceof UUID) {
-                            syncServerObj = srv;
-                            syncServerExec = (Executor) srv;
-                            syncPlayerUuid = (UUID) u;
-                        }
-                    }
-                    syncNoPhysics = flyVel != null;
-                    enableFlightOnEntity(player, flyVel != null);
-                }
+                bindPoseHandles(mc, player, flyVel != null || freezeCamera, flyVel != null);
                 motionPlayer = player;
                 nextServerSyncNs = 0L;
                 if (freezeCamera && panDegPerSec == 0.0 && flyVel == null) {
@@ -1857,6 +2813,62 @@ public final class BenchProbeAgent {
             } catch (Throwable t) {
                 motionActive = false;
                 warnOnce(4194304, "prepareCameraMotion failed", t);
+            }
+        }
+        private static void bindPoseHandles(Object mc, Object player, boolean wantServerSync, boolean noPhysics) throws Exception {
+            Class<?> pc = player.getClass();
+            MethodHandles.Lookup lk = MethodHandles.lookup();
+            mhAbsSnapTo = mhSetPos = mhSetDelta = null;
+            for (String mn : new String[] { "absSnapTo", "absMoveTo", "setLocationAndAngles", "moveTo" }) {
+                Method m = optVoidMethod(pc, mn, double.class, double.class, double.class, float.class, float.class);
+                if (m != null) {
+                    mhAbsSnapTo = lk.unreflect(m).asType(MethodType.methodType(
+                        void.class, Object.class, double.class, double.class, double.class, float.class, float.class));
+                    break;
+                }
+            }
+            Method mPos = optVoidMethod(pc, "setPos", double.class, double.class, double.class);
+            if (mPos != null) {
+                mhSetPos = lk.unreflect(mPos).asType(MethodType.methodType(
+                    void.class, Object.class, double.class, double.class, double.class));
+            }
+            Method mDelta = optVoidMethod(pc, "setDeltaMovement", double.class, double.class, double.class);
+            if (mDelta != null) {
+                mhSetDelta = lk.unreflect(mDelta).asType(MethodType.methodType(
+                    void.class, Object.class, double.class, double.class, double.class));
+            }
+            mhSetYRot = floatSetter(lk, pc, "setYRot", "yRot");
+            mhSetXRot = floatSetter(lk, pc, "setXRot", "xRot");
+            mhSetYRotO = floatSetter(lk, pc, null, "yRotO");
+            mhSetXRotO = floatSetter(lk, pc, null, "xRotO");
+            mhSetYHeadRot = floatSetter(lk, pc, "setYHeadRot", "yHeadRot");
+            mhSetYHeadRotO = floatSetter(lk, pc, null, "yHeadRotO");
+            mhSetYBodyRot = floatSetter(lk, pc, "setYBodyRot", "yBodyRot");
+            mhSetYBodyRotO = floatSetter(lk, pc, null, "yBodyRotO");
+            mhSetXo = doubleFieldSetter(lk, pc, "xo");
+            mhSetYo = doubleFieldSetter(lk, pc, "yo");
+            mhSetZo = doubleFieldSetter(lk, pc, "zo");
+            mhSetXOld = doubleFieldSetter(lk, pc, "xOld");
+            mhSetYOld = doubleFieldSetter(lk, pc, "yOld");
+            mhSetZOld = doubleFieldSetter(lk, pc, "zOld");
+
+            // Resolve optional integrated server Executor for ServerPlayer sync (prevents
+            // rubber-banding and ensures ChunkMap streams new chunks during flight).
+            syncServerExec = null; syncServerObj = null; syncPlayerUuid = null; syncQueued = false;
+            if (wantServerSync) {
+                Method mSrv = optMethod(mc.getClass(), "getSingleplayerServer");
+                Object srv = mSrv != null ? mSrv.invoke(mc) : null;
+                if (srv instanceof Executor) {
+                    Method mUuid = optMethod(pc, "getUUID");
+                    Object u = mUuid != null ? mUuid.invoke(player) : null;
+                    if (u instanceof UUID) {
+                        syncServerObj = srv;
+                        syncServerExec = (Executor) srv;
+                        syncPlayerUuid = (UUID) u;
+                    }
+                }
+                syncNoPhysics = noPhysics;
+                enableFlightOnEntity(player, noPhysics);
             }
         }
         private static void applyPose(Object player, double x, double y, double z, float yaw, float pitch, boolean movePos) throws Throwable {
@@ -1998,15 +3010,17 @@ public final class BenchProbeAgent {
             return null;
         }
         private static boolean captureRenderpearlDeviceInfo() {
-            Object surf = lastSurface;
-            ClassLoader surfCl = surf != null ? surf.getClass().getClassLoader() : null;
-            ClassLoader[] cls = new ClassLoader[] { surfCl, mcCl, swapCl, Thread.currentThread().getContextClassLoader() };
+            Object view = lastBlitView, surf = lastSurface;
+            ClassLoader[] cls = new ClassLoader[] {
+                surf != null ? surf.getClass().getClassLoader() : null,
+                view != null ? view.getClass().getClassLoader() : null,
+                mcCl,
+                swapCl,
+                Thread.currentThread().getContextClassLoader()
+            };
             for (int i = 0; i < cls.length; i++) {
                 ClassLoader cl = cls[i];
-                if (cl == null) continue;
-                boolean dup = false;
-                for (int j = 0; j < i; j++) if (cls[j] == cl) { dup = true; break; }
-                if (dup) continue;
+                if (cl == null || isDupLoader(cls, i)) continue;
                 try {
                     Class<?> rs = Class.forName("com.mojang.blaze3d.systems.RenderSystem", false, cl);
                     Method mTry = optMethod(rs, "tryGetDevice");
@@ -2230,7 +3244,7 @@ public final class BenchProbeAgent {
                     Object symGetPid = ffmFind(mFind, defLookup, "getpid");
                     Object symProcRusage = ffmFind(mFind, defLookup, "proc_pid_rusage");
                     if (symGetRusage == null || symGetPid == null || symProcRusage == null) {
-                        try { libSys = mLibLookup.invoke(null, "/usr/lib/libSystem.B.dylib", arena); } catch (Throwable ignored) {}
+                        try { libSys = mLibLookup.invoke(null, "/usr/lib/libSystem.B.dylib", arena); } catch (Throwable t) { libSys = null; }
                         if (libSys != null) {
                             if (symGetRusage == null) symGetRusage = ffmFind(mFind, libSys, "getrusage");
                             if (symGetPid == null) symGetPid = ffmFind(mFind, libSys, "getpid");
@@ -2336,24 +3350,96 @@ public final class BenchProbeAgent {
         }
         private static void closeQuiet(Object o) {
             if (o instanceof AutoCloseable) {
-                try { ((AutoCloseable) o).close(); } catch (Throwable ignored) {}
+                try { ((AutoCloseable) o).close(); } catch (Throwable t) { warnOnce(1L << 28, "closeQuiet failed", t); }
             }
+        }
+        /** Converts an IEEE-754 binary16 half-float to binary32 float (Java 8 compatible). */
+        public static float halfToFloat(int hbits) {
+            int s = (hbits & 0x8000) << 16;
+            int e = (hbits >>> 10) & 0x1F;
+            int m = hbits & 0x03FF;
+            if (e == 0) {
+                if (m == 0) return Float.intBitsToFloat(s);
+                while ((m & 0x0400) == 0) { m <<= 1; e--; }
+                e++; m &= ~0x0400;
+                return Float.intBitsToFloat(s | ((e + 112) << 23) | (m << 13));
+            }
+            if (e == 31) {
+                return Float.intBitsToFloat(s | 0x7F800000 | (m << 13));
+            }
+            return Float.intBitsToFloat(s | ((e + 112) << 23) | (m << 13));
+        }
+        private static byte halfToUnorm8(int hbits) {
+            float f = halfToFloat(hbits);
+            if (!(f > 0.0f)) return 0;
+            if (f >= 1.0f) return (byte) 0xFF;
+            return (byte) Math.round(f * 255.0f);
+        }
+        /** Returns bytes per pixel for a supported Renderpearl readback format, or 0 when unsupported. */
+        public static int renderpearlFormatBpp(String fmtName) {
+            if ("RGBA8_UNORM".equals(fmtName) || "RGBA8_SRGB".equals(fmtName)
+                || "BGRA8_UNORM".equals(fmtName) || "BGRA8_SRGB".equals(fmtName)) return 4;
+            if ("RGBA16_FLOAT".equals(fmtName)) return 8;
+            return 0;
+        }
+        /** Converts a mapped Renderpearl texture buffer into bottom-up opaque RGBA8 bytes, or returns null for unsupported formats. */
+        public static byte[] convertRenderpearlPixels(ByteBuffer raw, int w, int h, String fmtName, boolean topDown) {
+            int bpp = renderpearlFormatBpp(fmtName);
+            if (bpp == 0) return null;
+            boolean bgra = "BGRA8_UNORM".equals(fmtName) || "BGRA8_SRGB".equals(fmtName);
+            boolean fp16 = "RGBA16_FLOAT".equals(fmtName);
+            ByteBuffer src = raw.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+            int srcRow = w * bpp, dstRow = w * 4, base = src.position();
+            if (src.remaining() < (long) srcRow * (long) h) {
+                throw new IllegalArgumentException("mapped buffer too small: " + src.remaining() + " < " + ((long) srcRow * h));
+            }
+            byte[] bottomUp = new byte[dstRow * h];
+            for (int y = 0; y < h; y++) {
+                int dstOff = (topDown ? (h - 1 - y) : y) * dstRow;
+                int srcOff = base + y * srcRow;
+                if (fp16) {
+                    for (int x = 0; x < w; x++) {
+                        int sp = srcOff + x * 8, dp = dstOff + x * 4;
+                        bottomUp[dp] = halfToUnorm8(src.getShort(sp) & 0xFFFF);
+                        bottomUp[dp + 1] = halfToUnorm8(src.getShort(sp + 2) & 0xFFFF);
+                        bottomUp[dp + 2] = halfToUnorm8(src.getShort(sp + 4) & 0xFFFF);
+                        bottomUp[dp + 3] = (byte) 0xFF;
+                    }
+                } else {
+                    ((Buffer) src).position(srcOff);
+                    src.get(bottomUp, dstOff, dstRow);
+                    if (bgra) {
+                        for (int x = 0; x < dstRow; x += 4) {
+                            int dp = dstOff + x;
+                            byte b = bottomUp[dp];
+                            bottomUp[dp] = bottomUp[dp + 2];
+                            bottomUp[dp + 2] = b;
+                            bottomUp[dp + 3] = (byte) 0xFF;
+                        }
+                    } else {
+                        for (int x = 3; x < dstRow; x += 4) bottomUp[dstOff + x] = (byte) 0xFF;
+                    }
+                }
+            }
+            return bottomUp;
         }
         private static void captureRenderpearlVerifyPng(Path target) {
             Object view = lastBlitView;
             if (view == null) { warn("verifyPng skipped: no Renderpearl blitFromTexture view captured", null); return; }
+            Object surf = lastSurface;
             ClassLoader[] cls = new ClassLoader[] {
-                view.getClass().getClassLoader(), mcCl, swapCl, Thread.currentThread().getContextClassLoader()
+                view.getClass().getClassLoader(),
+                mcCl,
+                surf != null ? surf.getClass().getClassLoader() : null,
+                swapCl,
+                Thread.currentThread().getContextClassLoader()
             };
             ClassLoader cl = null;
             Class<?> cView = null;
             Object dev = null;
             for (int i = 0; i < cls.length; i++) {
                 ClassLoader cand = cls[i];
-                if (cand == null) continue;
-                boolean dup = false;
-                for (int j = 0; j < i; j++) if (cls[j] == cand) { dup = true; break; }
-                if (dup) continue;
+                if (cand == null || isDupLoader(cls, i)) continue;
                 try {
                     Class<?> rs = Class.forName("com.mojang.blaze3d.systems.RenderSystem", false, cand);
                     Class<?> cv = Class.forName("com.mojang.renderpearl.api.textures.GpuTextureView", false, cand);
@@ -2366,12 +3452,12 @@ public final class BenchProbeAgent {
                     break;
                 } catch (ClassNotFoundException ignored) {
                     continue;
-                } catch (Throwable ignored) {
-                    continue;
+                } catch (Throwable t) {
+                    warnOnce(1L << 29, "verifyPng Renderpearl loader probe failed", t);
                 }
             }
             if (cl == null || dev == null) {
-                warn("verifyPng skipped: RenderSystem.tryGetDevice() is null", null);
+                warn("verifyPng skipped: RenderSystem.tryGetDevice() is null across candidate loaders", null);
                 return;
             }
             Object buf = null, fence = null, mv = null;
@@ -2388,13 +3474,9 @@ public final class BenchProbeAgent {
                 if (mFmt == null) { warn("verifyPng skipped: GpuTexture.getFormat() unavailable", null); return; }
                 Object fmtObj = mFmt.invoke(tex);
                 String fmtName = fmtObj instanceof Enum ? ((Enum<?>) fmtObj).name() : (fmtObj != null ? fmtObj.toString() : "null");
-                boolean swapRb;
-                if ("RGBA8_UNORM".equals(fmtName)) {
-                    swapRb = false;
-                } else if ("BGRA8_UNORM".equals(fmtName)) {
-                    swapRb = true;
-                } else {
-                    warn("verifyPng skipped: unsupported Renderpearl texture format " + fmtName + " (expected RGBA8_UNORM or BGRA8_UNORM)", null);
+                int bpp = renderpearlFormatBpp(fmtName);
+                if (bpp == 0) {
+                    warn("verifyPng skipped: unsupported Renderpearl texture format " + cleanLine(fmtName), null);
                     return;
                 }
                 int w = ((Number) cTex.getMethod("getWidth", int.class).invoke(tex, Integer.valueOf(0))).intValue();
@@ -2405,7 +3487,7 @@ public final class BenchProbeAgent {
                 }
                 // Renderpearl main color targets are stored bottom-up on both OpenGL and Vulkan/Metal.
                 boolean topDown = false;
-                long totalBytes = (long) w * (long) h * 4L;
+                long totalBytes = (long) w * (long) h * (long) bpp;
                 Class<?> cSup = java.util.function.Supplier.class;
                 java.util.function.Supplier<String> lbl = () -> "bench-probe-vpng";
                 // GpuBuffer.USAGE_COPY_DST (8) | USAGE_MAP_READ (1) = 9
@@ -2426,23 +3508,10 @@ public final class BenchProbeAgent {
                     warn("verifyPng skipped: mapped readback buffer too small (" + src.remaining() + " < " + totalBytes + ")", null);
                     return;
                 }
-                int rowBytes = w * 4;
-                byte[] bottomUp = new byte[(int) totalBytes];
-                int base = src.position();
-                for (int y = 0; y < h; y++) {
-                    int dstY = topDown ? (h - 1 - y) : y;
-                    ((Buffer) src).position(base + y * rowBytes);
-                    src.get(bottomUp, dstY * rowBytes, rowBytes);
-                }
-                if (swapRb) {
-                    for (int i = 0; i < bottomUp.length; i += 4) {
-                        byte tmpB = bottomUp[i];
-                        bottomUp[i] = bottomUp[i + 2];
-                        bottomUp[i + 2] = tmpB;
-                        bottomUp[i + 3] = (byte) 0xFF;
-                    }
-                } else {
-                    for (int i = 3; i < bottomUp.length; i += 4) bottomUp[i] = (byte) 0xFF;
+                byte[] bottomUp = convertRenderpearlPixels(src, w, h, fmtName, topDown);
+                if (bottomUp == null) {
+                    warn("verifyPng skipped: unsupported Renderpearl texture format " + cleanLine(fmtName), null);
+                    return;
                 }
                 byte[] png = encodeRgbaPng(bottomUp, w, h);
                 writeVerifyPngAtomic(target, png);
@@ -2696,38 +3765,70 @@ public final class BenchProbeAgent {
             System.exit(code);
         }
         private static synchronized void finish() {
-            if (finished) return;
+            if (finished || inFinish || inIrisReload) return;
+            inFinish = true;
+            state = STATE_BUSY;
+            try {
+                finishLocked();
+            } finally {
+                inFinish = false;
+                if (state == STATE_BUSY && !finished) state = -1;
+            }
+        }
+        private static void finishLocked() {
+            if (!sampleFinalized) {
+                sampleFinalized = true;
+                motionActive = false;
+                sampleEndEpochMs = System.currentTimeMillis();
+                queryViewport();
+                finalEndGlW = glW;
+                finalEndGlH = glH;
+                querySurfaceAndThrottle();
+                if (glInfoState != 2) captureGlInfo(true);
+                sampleMem();
+                if (mcState == 1) sampleChunkStats();
+                boolean sOk = startGlW > 0 && startGlH > 0;
+                boolean eOk = finalEndGlW > 0 && finalEndGlH > 0;
+                boolean szOk = sOk && eOk && startGlW == finalEndGlW && startGlH == finalEndGlH;
+                if (verifyPngPath != null && !verifyPngPath.isEmpty()) {
+                    if (szOk) captureVerifyPng();
+                    else warn("verifyPng skipped: framebuffer size invalid or resized", null);
+                }
+                if (irisSwapPack != null && irisSwapPhase == 0) {
+                    if (startIrisSwapToB()) return;
+                }
+            }
             finished = true;
             motionActive = false;
-            queryViewport();
-            int endGlW = glW, endGlH = glH;
+            int endGlW = finalEndGlW, endGlH = finalEndGlH;
             boolean startOk = startGlW > 0 && startGlH > 0;
             boolean endOk = endGlW > 0 && endGlH > 0;
             boolean resized = startOk && endOk && (startGlW != endGlW || startGlH != endGlH);
             boolean sizeOk = startOk && endOk && !resized;
-            if (!sizeOk) { glW = 0; glH = 0; }
-            state = sizeOk ? 5 : -1;
-            if (glInfoState != 2) captureGlInfo(true);
-            sampleMem();
-            if (mcState == 1) sampleChunkStats();
+            if (sizeOk) { glW = endGlW; glH = endGlH; }
+            else { glW = 0; glH = 0; }
+            boolean hasReqSize = reqW > 0 && reqH > 0;
+            boolean sizeMismatch = hasReqSize && (!sizeOk || glW != reqW || glH != reqH);
+            boolean strictFail = strictSize && sizeMismatch;
+            boolean trialOk = sizeOk && !strictFail;
+            state = trialOk ? 5 : -1;
             String rejectReason = null;
             if (resized) {
                 rejectReason = "framebuffer resized during sampling (" + startGlW + "x" + startGlH + " -> " + endGlW + "x" + endGlH + ")";
             } else if (!startOk && !endOk) {
-                rejectReason = "framebuffer size unknown" + (reqW > 0 && reqH > 0 ? " (requested " + reqW + "x" + reqH + ")" : "");
+                rejectReason = "framebuffer size unknown" + (hasReqSize ? " (requested " + reqW + "x" + reqH + ")" : "");
             } else if (!startOk) {
                 rejectReason = "framebuffer size unknown at start of sampling (end " + endGlW + "x" + endGlH + ")";
             } else if (!endOk) {
                 rejectReason = "framebuffer size unknown at end of sampling (start " + startGlW + "x" + startGlH + ")";
+            } else if (strictFail) {
+                rejectReason = "framebuffer size mismatch (requested " + reqW + "x" + reqH + ", actual " + glW + "x" + glH + ")";
             }
-            if (verifyPngPath != null && !verifyPngPath.isEmpty()) {
-                if (sizeOk) captureVerifyPng();
-                else warn("verifyPng skipped: " + rejectReason, null);
-            }
-            int ec = sizeOk ? 0 : 1;
-            if (!sizeOk) {
+            int ec = trialOk ? 0 : 1;
+            if (!trialOk) {
                 warn("trial rejected: " + rejectReason, null);
             }
+            if (saveWorld) saveIntegratedServer();
             if (outPath != null && !outPath.isEmpty()) try {
                 int sp16 = 0, sp33 = 0, sp100 = 0;
                 String minMsJson = "null", p50MsJson = "null", p95MsJson = "null", p99MsJson = "null", p999MsJson = "null", maxMsJson = "null";
@@ -2763,12 +3864,20 @@ public final class BenchProbeAgent {
                 StringBuilder sb = new StringBuilder(count * 10 + 1024)
                     .append("{\"gl_width\":").append(sizeOk ? Integer.toString(glW) : "null")
                     .append(",\"gl_height\":").append(sizeOk ? Integer.toString(glH) : "null")
+                    .append(",\"requested_width\":").append(reqW > 0 ? Integer.toString(reqW) : "null")
+                    .append(",\"requested_height\":").append(reqH > 0 ? Integer.toString(reqH) : "null")
+                    .append(",\"size_mismatch\":").append(sizeMismatch)
+                    .append(",\"strict_size\":").append(strictSize)
+                    .append(",\"surface_is_dxgi\":").append(surfaceIsDxgi != null ? surfaceIsDxgi.toString() : "null")
+                    .append(",\"throttle_reason\":").append(jsonEscape(throttleReason))
                     .append(",\"gl_vendor\":").append(jsonEscape(glVendor)).append(",\"gl_renderer\":").append(jsonEscape(glRenderer))
                     .append(",\"gl_version\":").append(jsonEscape(glVersion))
                     .append(",\"cold_startup_ms\":").append(fmt(coldMs, 2)).append(",\"world_join_ms\":").append(fmt(joinMs, 2))
+                    .append(",\"sample_start_epoch_ms\":").append(sampleStartEpochMs > 0L ? Long.toString(sampleStartEpochMs) : "null")
+                    .append(",\"sample_end_epoch_ms\":").append(sampleEndEpochMs > 0L ? Long.toString(sampleEndEpochMs) : "null")
                     .append(",\"draw_calls_per_frame\":null,\"rss_mb_steady\":").append(mb(rssSteady)).append(",\"rss_mb_peak\":").append(mb(rssPeak))
                     .append(",\"heap_used_mb\":").append(mb(heapUsed)).append(",\"heap_total_mb\":").append(mb(heapTotal)).append(",\"committed_vm_mb\":").append(mb(commitVm))
-                    .append(",\"settle_ms\":").append(settleMsCfg).append(",\"duration_ms\":").append(durationMsCfg)
+                    .append(",\"settle_ms\":").append(settleMsCfg).append(",\"warmup_ms\":").append(warmMsCfg).append(",\"duration_ms\":").append(durationMsCfg)
                     .append(",\"chunks_settled\":").append(waitChunks ? Boolean.toString(chunksSettled) : "null")
                     .append(",\"chunk_wait_ms\":").append(waitChunks ? fmt(chunkWaitMs, 2) : "null")
                     .append(",\"warmup_frames\":").append(warmCfg).append(",\"measured_frames\":").append(count)
@@ -2779,9 +3888,16 @@ public final class BenchProbeAgent {
                 appendCameraJson(sb, reqCamera);
                 sb.append(",\"world_time_ticks\":").append(reqTime >= 0L ? Long.toString(reqTime) : "null")
                     .append(",\"render_distance\":").append(reqRd > 0 ? Integer.toString(reqRd) : "null")
+                    .append(",\"weather\":").append(jsonEscape(reqWeather))
+                    .append(",\"spectator\":").append(reqSpectator)
                     .append(",\"camera_applied\":").append(cameraApplied)
                     .append(",\"time_applied\":").append(timeApplied)
                     .append(",\"render_distance_applied\":").append(rdApplied)
+                    .append(",\"weather_applied\":").append(weatherApplied)
+                    .append(",\"server_overrides_timed_out\":").append(serverOverridesTimedOut)
+                    .append(",\"cmds_executed\":").append(cmdsExecuted)
+                    .append(",\"flight_waypoints\":").append(reqFlight != null ? Integer.toString(reqFlight.length) : "null")
+                    .append(",\"chunks_crossed\":").append(reqFlight != null ? Integer.toString(chunksCrossed) : "null")
                     .append(",\"private_mb_steady\":").append(mb(privateSteady))
                     .append(",\"footprint_mb_peak\":").append(mb(footprintPeak))
                     .append(",\"loaded_chunks\":").append(loadedChunks >= 0 ? Integer.toString(loadedChunks) : "null")
@@ -2789,6 +3905,9 @@ public final class BenchProbeAgent {
                     .append(",\"spikes_gt_16_7ms\":").append(sp16)
                     .append(",\"spikes_gt_33_3ms\":").append(sp33)
                     .append(",\"spikes_gt_100ms\":").append(sp100)
+                    .append(",\"spikes_gt_16_7_ms\":").append(sp16)
+                    .append(",\"spikes_gt_33_3_ms\":").append(sp33)
+                    .append(",\"spikes_gt_100_ms\":").append(sp100)
                     .append(",\"p50_ms\":").append(p50MsJson)
                     .append(",\"p95_ms\":").append(p95MsJson)
                     .append(",\"p99_ms\":").append(p99MsJson)
@@ -2800,15 +3919,42 @@ public final class BenchProbeAgent {
                     .append(",\"p01_low_fps\":").append(p01LowJson)
                     .append(",\"first_frame_ms\":").append(firstFrameMs >= 0.0 ? fmt(firstFrameMs, 2) : "null")
                     .append(",\"sampling_start_ms\":").append(samplingStartMs >= 0.0 ? fmt(samplingStartMs, 2) : "null")
-                    .append(",\"present_hook_kind\":").append(kind > 0 ? Integer.toString(kind) : "null")
-                    .append(",\"frame_ns\":[");
+                    .append(",\"present_hook_kind\":").append(kind > 0 ? Integer.toString(kind) : "null");
+                if (recordT0) {
+                    sb.append(",\"t0_first_present_ms\":").append(firstPresentNs > 0L ? fmt((firstPresentNs - startNs) * 1e-6, 2) : "null")
+                        .append(",\"t0_splash_done_ms\":").append(splashDone ? fmt((splashNs - startNs) * 1e-6, 2) : "null")
+                        .append(",\"t0_world_join_ms\":").append(worldJoinNs > 0L ? fmt((worldJoinNs - startNs) * 1e-6, 2) : "null")
+                        .append(",\"t0_sampling_start_ms\":").append(sampleStartNs > 0L ? fmt((sampleStartNs - startNs) * 1e-6, 2) : "null")
+                        .append(",\"first_frame_to_sample_ms\":").append((firstPresentNs > 0L && sampleStartNs >= firstPresentNs) ? fmt((sampleStartNs - firstPresentNs) * 1e-6, 2) : "null")
+                        .append(",\"pre_sample_frames\":").append(preSampleFrames)
+                        .append(",\"pre_sample_max_ms\":").append(preSampleFrames > 0L ? fmt(preSampleMaxNs * 1e-6, 4) : "null")
+                        .append(",\"pre_sample_spikes_gt_16_7_ms\":").append(preSampleGt16)
+                        .append(",\"pre_sample_spikes_gt_33_3_ms\":").append(preSampleGt33)
+                        .append(",\"pre_sample_spikes_gt_100_ms\":").append(preSampleGt100);
+                }
+                if (irisSwapPack != null) {
+                    sb.append(",\"iris_swap\":{")
+                        .append("\"pack_a\":").append(jsonEscape(irisSwapPackA))
+                        .append(",\"pack_b\":").append(jsonEscape(irisSwapPack))
+                        .append(",\"a_to_b_reload_ms\":").append(irisSwapABReloadMs >= 0.0 ? fmt(irisSwapABReloadMs, 2) : "null")
+                        .append(",\"a_to_b_total_ms\":").append(irisSwapABTotalMs >= 0.0 ? fmt(irisSwapABTotalMs, 2) : "null")
+                        .append(",\"b_fallback\":").append(irisSwapBFallback != null ? irisSwapBFallback.toString() : "null")
+                        .append(",\"b_to_a_reload_ms\":").append(irisSwapBAReloadMs >= 0.0 ? fmt(irisSwapBAReloadMs, 2) : "null")
+                        .append(",\"b_to_a_total_ms\":").append(irisSwapBATotalMs >= 0.0 ? fmt(irisSwapBATotalMs, 2) : "null")
+                        .append(",\"a_fallback\":").append(irisSwapAFallback != null ? irisSwapAFallback.toString() : "null")
+                        .append(",\"error\":").append(jsonEscape(irisSwapError))
+                        .append('}');
+                }
+                sb.append(",\"frame_ns\":[");
                 for (int i = 0; i < count; i++) { if (i > 0) sb.append(','); sb.append(samples[i]); }
                 Path out = Paths.get(outPath).toAbsolutePath(), tmp = out.resolveSibling(out.getFileName().toString() + ".tmp");
                 if (out.getParent() != null) Files.createDirectories(out.getParent());
                 Files.write(tmp, sb.append("]}\n").toString().getBytes(StandardCharsets.UTF_8));
                 moveReplace(tmp, out);
             } catch (Throwable t) { warn("write failed", t); ec = 1; }
-            System.out.println("[BenchProbe] done frames=" + count + " res=" + (sizeOk ? (glW + "x" + glH) : (resized ? "resized" : "unknown"))); System.out.flush(); System.err.flush();
+            System.out.println("[BenchProbe] done frames=" + count + " res=" + (sizeOk ? (glW + "x" + glH) : (resized ? "resized" : "unknown"))
+                + (sizeMismatch ? " size_mismatch=true" : ""));
+            System.out.flush(); System.err.flush();
             if (quit) exitProcess(ec);
         }
         private static void moveReplace(Path src, Path dst) throws IOException {
@@ -2834,7 +3980,7 @@ public final class BenchProbeAgent {
             return sb.toString();
         }
         private static void warn(String msg, Throwable t) { Throwable c = (t instanceof InvocationTargetException && t.getCause() != null) ? t.getCause() : t; System.err.println(c != null ? "[BenchProbe] " + msg + ": " + c : "[BenchProbe] " + msg); }
-        private static void warnOnce(int bit, String msg, Throwable t) { if ((warnMask & bit) == 0) { warnMask |= bit; warn(msg, t); } }
+        private static void warnOnce(long bit, String msg, Throwable t) { if ((warnMask & bit) == 0L) { warnMask |= bit; warn(msg, t); } }
         private static int glInt(Method m, int pname) throws Exception { return ((Number) m.invoke(null, Integer.valueOf(pname))).intValue(); }
         private static int glInt0(Method m) throws Exception { return ((Number) m.invoke(null)).intValue(); }
         private static void drainGlErr(Method mErr) throws Exception {
@@ -2870,6 +4016,14 @@ public final class BenchProbeAgent {
         private static Method optVoidMethod(Class<?> c, String name, Class<?>... params) {
             Method m = optMethod(c, name, params);
             return (m != null && m.getReturnType() == void.class) ? m : null;
+        }
+        private static Method findMethodByNameAndArity(Class<?> c, String name, int arity) {
+            for (Method m : c.getMethods()) {
+                if (!m.isSynthetic() && !m.isBridge() && name.equals(m.getName()) && m.getParameterCount() == arity) {
+                    return m;
+                }
+            }
+            return null;
         }
         private static Method findUniqueStaticMethod(Class<?> c, Class<?> retType, Class<?>... params) {
             Method found = null;

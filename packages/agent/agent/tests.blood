@@ -889,6 +889,12 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
                 && cs.field("dim")?.as_i64()? == -1i64
                 && cs.field("world_time")?.as_i64()? == 12250i64
                 && cs.field("active_pack")?.as_u64()? == 2u64
+                && cs.field("shader_profile")?.as_str()? == "artery"
+                && cs.field("shader_pack_id")?.as_str()? == "off"
+                && cs.field("shader_look")?.as_str()? == ""
+                && !cs.field("shader_split")?.as_bool()?
+                && !cs.field("shader_peek")?.as_bool()?
+                && cs.field("shader_gpu_stats")?.as_str()? == ""
                 && !cs.field("quit_requested")?.as_bool()?
         } catch {
             std.json.Bad { .. } => false,

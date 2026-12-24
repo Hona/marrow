@@ -205,6 +205,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     /** Null on a dedicated server, whose jar has no renderer to link against. */
     private final RenderpearlWorldBridge worldBridge;
     private final Mc264ClientRecipes clientRecipes;
+    // Lazily constructed on the client so dedicated servers never load Renderpearl classes.
+    private volatile com.marrow.mc264.bloodstream.BloodstreamEngine bloodstream;
     private final MarrowOpenAlAudio audio;
     private final Mc264StackSerializer stackSerializer;
     private static final int PATCH_META_CACHE_MAX = 2048;
@@ -222,6 +224,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private boolean lightsFailed;
     private volatile Minecraft client;
     private boolean textInputOwned;
+    private boolean drawerCursorOwned;
     private volatile MinecraftServer server;
     private static final int MEM1_MAGIC = 0x314D_454D;
     private static final int MEM1_FLAG_BEGIN_TICK_CLEAR = 1 << 0;
@@ -777,6 +780,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264AgentDriver.reset(true);
             runtime.inputNormalizer().setKeyModsMask(0);
         }
+        closeBloodstream();
         if (worldBridge != null) {
             worldBridge.close();
         }
@@ -784,6 +788,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             CreativeTabPages.reset();
         }
         marrowScreenOpen = false;
+        drawerCursorOwned = false;
         if (active == this) {
             active = null;
         }
@@ -852,6 +857,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private void applyOpenScreen(Minecraft mc, boolean open) {
         if (open) {
+            drawerCursorOwned = false;
             releaseModHolds(mc, false);
             physicalMouseButtons = 0;
             // Clear the held mouse button (typically the right-click that opened the block)
@@ -4652,6 +4658,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.setClientInstance(mc);
         ad.syncViewport(mc);
         ad.runtime.flushInputToHostFrame();
+        ad.ensureBloodstream();
         if (!ad.runtime.isInitialized() && ad.runtime.backend().isBound()) {
             ad.runtime.init(0L);
             if (ad.runtime.isInitialized()) {
@@ -4665,6 +4672,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (ad.runtime.isInitialized()) {
             ad.publishBlockFactsIfNeeded();
+            ad.runtime.setConfig(com.marrow.mc264.bloodstream.BloodstreamEngine.CFG_V2_HOST, "1");
         }
         if (ad.runtime.isAgentEnabled()) {
             Mc264AgentDriver.init(ad.runtime);
@@ -5642,6 +5650,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clientRecipes.clear(ad.runtime);
         }
         CreativeTabPages.reset();
+        ad.drawerCursorOwned = false;
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad.bloodstream;
+        if (bs != null) {
+            bs.onLevelChanged();
+        }
         ad.audio.onWorldClosed();
         if (ad.runtime.isAgentEnabled()) {
             Mc264AgentDriver.reset(false);
@@ -5665,6 +5678,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.releaseModHolds(mc, false);
         ad.desiredModHoldMask = 0;
         ad.syncTextInput(mc, false);
+        ad.drawerCursorOwned = false;
         ad.chunkIngestQueue.reset();
         ad.chunkIngestTouched = false;
         ad.lastWarnedMirrorBudgetEvents = 0L;
@@ -5676,6 +5690,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         CreativeTabPages.reset();
         ad.audio.shutdown();
+        ad.closeBloodstream();
         ad.worldBridge.close();
         if (ad.lightPass != null) {
             ad.lightPass.close();
@@ -5704,7 +5719,124 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.audio.syncBeforeHooks(ad.client);
                 ad.worldBridge.syncCamera(ad.client, ad.runtime.renderFrameSync());
             }
-            ad.runtime.onFrameBegin(ad.client);
+            int fbFlags = ad.runtime.onFrameBegin(ad.client);
+            if ((fbFlags & (HostAbi.OUT_UNGRAB_CURSOR | HostAbi.OUT_GRAB_CURSOR)) != 0) {
+                ad.syncCursorGrab(ad.client, fbFlags);
+            } else if (ad.drawerCursorOwned) {
+                ad.isDrawerCursorActive(ad.client);
+            }
+        }
+    }
+
+    private com.marrow.mc264.bloodstream.BloodstreamEngine ensureBloodstream() {
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = this.bloodstream;
+        if (bs == null) {
+            synchronized (this) {
+                bs = this.bloodstream;
+                if (bs == null) {
+                    bs = new com.marrow.mc264.bloodstream.BloodstreamEngine();
+                    this.worldBridge.setBloodstreamStateSink(bs::applyStatePacket);
+                    this.bloodstream = bs;
+                }
+            }
+        }
+        return bs;
+    }
+
+    private void closeBloodstream() {
+        if (worldBridge != null) {
+            worldBridge.setBloodstreamStateSink(null);
+        }
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = this.bloodstream;
+        if (bs != null) {
+            bs.close();
+        }
+    }
+
+    public static boolean shouldSkipVanillaOit() {
+        Mc264Adapter ad = active;
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad != null ? ad.bloodstream : null;
+        return bs != null && bs.shouldSkipVanillaOit();
+    }
+
+    public static boolean shouldSkipVanillaSkyOrClouds() {
+        Mc264Adapter ad = active;
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad != null ? ad.bloodstream : null;
+        return bs != null && bs.shouldSkipVanillaSkyOrClouds();
+    }
+
+    public static com.mojang.renderpearl.api.buffers.GpuBufferSlice onBloodstreamProjectionMatrix(
+        net.minecraft.client.renderer.ProjectionMatrixBuffer buf,
+        org.joml.Matrix4f proj
+    ) {
+        Mc264Adapter ad = active;
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad != null ? ad.bloodstream : null;
+        if (bs == null) {
+            return buf.getBuffer(proj);
+        }
+        return bs.onProjectionMatrix(ad.client, buf, proj);
+    }
+
+    public static boolean onBloodstreamMainPass(
+        net.minecraft.client.renderer.LevelRenderer levelRenderer,
+        net.minecraft.client.renderer.state.level.LevelRenderState levelRenderState,
+        net.minecraft.client.renderer.LevelTargetBundle targets,
+        com.mojang.blaze3d.pipeline.RenderTarget mainTarget,
+        net.minecraft.client.renderer.feature.FeatureRenderDispatcher.PreparedFrame preparedFrame,
+        net.minecraft.client.renderer.chunk.ChunkSectionsToRender sections,
+        com.mojang.renderpearl.api.buffers.GpuBufferSlice fogBuffer,
+        boolean hasWaterMask
+    ) {
+        Mc264Adapter ad = active;
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad != null ? ad.bloodstream : null;
+        if (bs == null) {
+            return false;
+        }
+        return bs.renderMainPass(
+            ad.client, ad.runtime, ad.worldBridge, levelRenderer, levelRenderState,
+            targets, mainTarget, preparedFrame, sections, fogBuffer, hasWaterMask);
+    }
+
+    public static com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline onBloodstreamRedirectPipeline(
+        com.mojang.blaze3d.pipeline.RenderPipeline pipeline,
+        com.mojang.renderpearl.api.pipeline.RenderPassLayout.Subpass subpass
+    ) {
+        Mc264Adapter ad = active;
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad != null ? ad.bloodstream : null;
+        return bs != null ? bs.redirectPipeline(pipeline, subpass) : null;
+    }
+
+    public static void onPipelineCacheChanged() {
+        Mc264Adapter ad = active;
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad != null ? ad.bloodstream : null;
+        if (bs != null) {
+            bs.onPipelineCacheChanged();
+        }
+    }
+
+    public static void onTextureAtlasUpload(
+        net.minecraft.client.renderer.texture.TextureAtlas atlas,
+        net.minecraft.client.renderer.texture.SpriteLoader.Preparations prep
+    ) {
+        Mc264Adapter ad = active;
+        if (ad != null) {
+            ad.ensureBloodstream().onTextureAtlasUpload(atlas, prep);
+        }
+    }
+
+    public static void onLevelExtractTail(net.minecraft.client.Camera camera) {
+        Mc264Adapter ad = active;
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad != null ? ad.bloodstream : null;
+        if (bs != null) {
+            bs.onLevelExtractTail(ad.client, camera);
+        }
+    }
+
+    public static void onClientSkyFlash(int ticks) {
+        Mc264Adapter ad = active;
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad != null ? ad.bloodstream : null;
+        if (bs != null) {
+            bs.onSkyFlash(ticks);
         }
     }
 
@@ -5834,8 +5966,49 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 : 0.0f;
             int flags = ad.runtime.onHud2d(gui, pt, HostAbi.MC_26_4_1);
             ad.syncTextInput(mc, (flags & HostAbi.OUT_TEXT_INPUT) != 0);
+            ad.syncCursorGrab(mc, flags);
         } else {
             ad.syncTextInput(ad.client, false);
+            ad.syncCursorGrab(ad.client, 0);
+        }
+    }
+
+    private boolean isDrawerCursorActive(Minecraft mc) {
+        if (!drawerCursorOwned) {
+            return false;
+        }
+        if (mc == null || mc.level == null || isScreenOpen(mc)
+            || (mc.gui != null && mc.gui.overlay() != null)) {
+            drawerCursorOwned = false;
+            return false;
+        }
+        return true;
+    }
+
+    private void syncCursorGrab(Minecraft mc, int flags) {
+        if (mc == null || mc.mouseHandler == null || mc.level == null
+            || mc.gui == null || mc.gui.screen() != null || mc.gui.overlay() != null || marrowScreenOpen) {
+            // Never fight vanilla screens, overlays, the title screen, or marrowScreenOpen.
+            drawerCursorOwned = false;
+            return;
+        }
+        boolean ungrab = (flags & HostAbi.OUT_UNGRAB_CURSOR) != 0;
+        boolean grab = (flags & HostAbi.OUT_GRAB_CURSOR) != 0;
+        boolean wanted = ungrab && !grab;
+        if (wanted) {
+            if (!drawerCursorOwned) {
+                releaseModHolds(mc, false);
+                physicalMouseButtons = 0;
+                drawerCursorOwned = true;
+            }
+            if (mc.mouseHandler.isMouseGrabbed()) {
+                mc.mouseHandler.releaseMouse();
+            }
+        } else if (drawerCursorOwned) {
+            drawerCursorOwned = false;
+            if (!mc.mouseHandler.isMouseGrabbed()) {
+                mc.mouseHandler.grabMouse();
+            }
         }
     }
 
@@ -5858,6 +6031,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
         runtime.syncClientOutputs(out);
         runtime.drainClientCommands();
+        if ((out & (HostAbi.OUT_UNGRAB_CURSOR | HostAbi.OUT_GRAB_CURSOR)) != 0) {
+            syncCursorGrab(client, out);
+        }
         applyModInput(client);
         return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
@@ -5898,10 +6074,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return false;
         }
         boolean wasMarrow = ad.isMarrowScreenActive();
+        boolean wasDrawer = ad.isDrawerCursorActive(ad.client);
         // KeyMapping uses SDL button numbers. Only the SDK event and frame use GLFW order.
         int btn = info.button();
         if (btn >= 0 && btn < 32) {
-            if (action == InputConstants.PRESS && !ad.isScreenOpen(ad.client)) {
+            if (action == InputConstants.PRESS && !ad.isScreenOpen(ad.client) && !wasDrawer) {
                 ad.physicalMouseButtons |= (1 << btn);
             } else if (action == InputConstants.RELEASE) {
                 ad.physicalMouseButtons &= ~(1 << btn);
@@ -5918,7 +6095,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             frame.putInt(HostAbi.HF_MOUSE_BUTTONS, action == InputConstants.PRESS ? held | mask : held & ~mask);
         }
         boolean cancelled = ad.dispatchInput(HostAbi.EV_MOUSE_BTN, mods, button, action, 0);
-        boolean consume = cancelled || wasMarrow || ad.isMarrowScreenActive();
+        boolean consume = cancelled || wasMarrow || ad.isMarrowScreenActive()
+            || ad.isDrawerCursorActive(ad.client)
+            || (wasDrawer && action == InputConstants.PRESS && !ad.isScreenOpen(ad.client));
         if (consume) {
             Minecraft mc = ad.client;
             if (mc != null && mc.getFramerateLimitTracker() != null) {
@@ -5936,7 +6115,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean wasMarrow = ad.isMarrowScreenActive();
         boolean cancelled = ad.dispatchInput(HostAbi.EV_SCROLL, ad.runtime.inputNormalizer().getKeyModsMask(),
             Float.floatToRawIntBits((float) dx), Float.floatToRawIntBits((float) dy), 0);
-        return cancelled || wasMarrow || ad.isMarrowScreenActive();
+        return cancelled || wasMarrow || ad.isMarrowScreenActive()
+            || ad.isDrawerCursorActive(ad.client);
     }
 
     public static void onMouseMove(long window, double x, double y, double dx, double dy) {
@@ -6440,7 +6620,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         Level level = chunk.getLevel();
-        if (level == null || level.isClientSide()) {
+        if (level == null) {
+            return;
+        }
+        if (level.isClientSide()) {
+            com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad.bloodstream;
+            if (bs != null) {
+                ChunkPos cp = chunk.getPos();
+                bs.onChunkDirty(cp.x(), cp.z());
+            }
             return;
         }
         ChunkPos pos = chunk.getPos();
@@ -6491,7 +6679,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         boolean wantIngest = ad.shouldEnqueueChunkIngest();
         boolean wantPorts = ad.shouldTrackContainerPorts() || ad.portSync.hasPublished();
-        if (!wantIngest && !wantPorts) {
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad.bloodstream;
+        if (!wantIngest && !wantPorts && bs == null) {
             return;
         }
         Level level = chunk.getLevel();
@@ -6499,7 +6688,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         boolean clientSide = level.isClientSide();
-        if (clientSide && (!wantIngest || !ad.isClientChunkOwner())) {
+        if (clientSide) {
+            if (bs != null) {
+                bs.onBlockDirty(pos.getX(), pos.getY(), pos.getZ());
+            }
+            if (!wantIngest || !ad.isClientChunkOwner()) {
+                return;
+            }
+        } else if (!wantIngest && !wantPorts) {
             return;
         }
         int dim = dimensionId(level);
@@ -6667,6 +6863,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ClientLevel prev = ad.lastClientLevel;
         ad.lastClientLevel = newLevel;
         if (newLevel != prev) {
+            if (newLevel == null) {
+                ad.drawerCursorOwned = false;
+            } else {
+                ad.syncCursorGrab(mc, 0);
+            }
             if (ad.lightPass != null) {
                 ad.lightPass.clearLevel();
             }
@@ -6678,6 +6879,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.lastToolsClientLevel = null;
             if (ad.server == null) {
                 ad.clearPatchMetaCache();
+            }
+            com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad.bloodstream;
+            if (bs != null) {
+                bs.onLevelChanged();
             }
         }
         if (newLevel == null) {
@@ -6703,7 +6908,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public static void onClientChunkLoaded(ClientLevel level, ChunkPos pos) {
         Mc264Adapter ad = active;
-        if (ad == null || level == null || pos == null || !ad.shouldEnqueueChunkIngest() || !ad.isClientChunkOwner()) {
+        if (ad == null || level == null || pos == null) {
+            return;
+        }
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad.bloodstream;
+        if (bs != null) {
+            bs.onChunkDirty(pos.x(), pos.z());
+        }
+        if (!ad.shouldEnqueueChunkIngest() || !ad.isClientChunkOwner()) {
             return;
         }
         ad.chunkIngestTouched = true;
@@ -6716,9 +6928,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public static void onClientChunkUnloaded(ClientLevel level, LevelChunk chunk) {
         Mc264Adapter ad = active;
-        if (ad == null || level == null || chunk == null || chunk.isEmpty()
-            || (!ad.chunkIngestTouched && !ad.runtime.isTerrainIngestActive())
-            || !ad.isClientChunkOwner()) {
+        if (ad == null || level == null || chunk == null || chunk.isEmpty()) {
+            return;
+        }
+        com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad.bloodstream;
+        if (bs != null) {
+            ChunkPos cp = chunk.getPos();
+            bs.onChunkDirty(cp.x(), cp.z());
+        }
+        if ((!ad.chunkIngestTouched && !ad.runtime.isTerrainIngestActive()) || !ad.isClientChunkOwner()) {
             return;
         }
         ChunkPos pos = chunk.getPos();

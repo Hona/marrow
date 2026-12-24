@@ -1,0 +1,613 @@
+namespace runtime
+
+priv fn bsv2_test_scrub_singleton() needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+        let keys: [str] = sl[0u64].config.keys_view()
+        let drop_keys: Vec<str> = Vec.new<str>()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if keys[i].starts_with("bloodstream.") || keys[i] == "pack" || keys[i].starts_with("knob.") {
+                drop_keys.push(keys[i].clone())
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < drop_keys.len() {
+            let _r: Option<str> = sl[0u64].config.remove(drop_keys[j])
+            j += 1u64
+        }
+        sl[0u64].shader_cfg_dirty = false
+        mod_cfg_reset_session(mut sl[0u64])
+        rt_box_put<HostBridge>(bh, move bx)
+    }
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    if ch != 0u64 {
+        let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+        let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+        cs[0u64].shader_host = gpu.ShaderHostState.new()
+        cs[0u64].shader_host_enabled = true
+        cs[0u64].shader_host_explicit_on = false
+        cs[0u64].shader_host_last_zip_cfg = ""
+        cs[0u64].shader_host_last_gbuf_cfg = ""
+        cs[0u64].shader_host_last_pack_cfg = ""
+        cs[0u64].shader_host_last_look_cfg = ""
+        rt_reset_bsv2_session(mut cs[0u64])
+        rt_box_put<RuntimeCore>(ch, move cx)
+    }
+}
+
+test "bsv2 constants match between rhi and gpu and ephemeral keys are excluded from mod_cfg" {
+    assert rhi.MRHI_RES_BLOODSTREAM_STATE == gpu.BSV2_SUBOP
+    assert rhi.MRHI_RES_BLOODSTREAM_STATE == 20u32
+    assert rhi.MRHI_HANDLE_BLOODSTREAM_STATE == gpu.BSV2_HANDLE.to_u64()
+    assert rhi.MRHI_HANDLE_BLOODSTREAM_STATE == 0x4000_0100u64
+
+    let store: ModCfgStore = ModCfgStore.new()
+    assert !mod_cfg_record_set(mut store, "bloodstream", "v2_host", "1")
+    assert !mod_cfg_record_set(mut store, "bloodstream", "gpu_stats", "1200,100")
+    assert !mod_cfg_record_set(mut store, "bloodstream", "looks_list", "a|A")
+    assert !mod_cfg_record_set(mut store, "bloodstream", "zips_list", "z|Z")
+    assert !mod_cfg_record_set(mut store, "bloodstream", "reset_knobs", "1")
+    assert !mod_cfg_record_set(mut store, "bloodstream", "drawer_open", "true")
+    assert !mod_cfg_record_set(mut store, "bloodstream", "peek", "true")
+    assert !store.any_dirty
+
+    assert mod_cfg_record_set(mut store, "bloodstream", "profile", "crimson")
+    assert store.any_dirty
+
+    assert rt_parse_bs_gpu_stats_total_us("2450,300,400") == .Some(2450u64)
+    assert rt_parse_bs_gpu_stats_total_us("0,0,0") == .Some(0u64)
+    assert rt_parse_bs_gpu_stats_total_us("-1,-1,-1") is .None
+    assert rt_parse_bs_gpu_stats_total_us("") is .None
+    assert rt_parse_bs_gpu_stats_total_us("bad,1") is .None
+}
+
+test "bsv2 Save.cfg_set sync, transitions, reset_knobs, POST /act consistency, and catalog lists" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        test_init_offheap_frame(f_addr, 0u64, cmd_addr, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+        raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+        raw_write_f32(f_addr + wire.HF_DT_SEC, 0.05f32)
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 1u64)
+
+        rt_shutdown()
+        bsv2_test_scrub_singleton()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert test_set_cfg(0u64, "bloodstream.v2_host", "1") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer {
+            rt_shutdown()
+            bsv2_test_scrub_singleton()
+        }
+
+        let bh: u64 = bridge_handle()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+
+        // Catalog lists published on rt_init without marking mod_cfg dirty.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].config.lookup("bloodstream.looks_list") == .Some("")
+            assert sl[0u64].config.lookup("bloodstream.zips_list") == .Some("")
+            assert !sl[0u64].mod_cfg.any_dirty
+
+            // Simulate .bmod Save.cfg_set writes across all v2 key groups.
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.profile", "crimson")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.trans_mode", "3")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.trans_ms", "400")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.pack_instant", "false")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.pack", "solstice")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.split", "true")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.split_pos", "0.65")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.peek", "true")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.time_override", "12000")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.weather_override", "0.5")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.knob.exposure", "1.4")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.knob.contrast", "1.25")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.knob.wetness", "0.7")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.fx.shadow_cache", "false")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.fx.dof", "true")
+            assert sl[0u64].shader_cfg_dirty
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // Frame 1: HOOK_FRAME_BEGIN syncs dirty config and emits 512 B BSV2 at progress 0.0.
+        while test_pop_cmd_raw(cmd_addr) is .Some(_) {}
+        let _fb1: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let saw_bsv2: bool = false
+        let pseq1: u32 = 0u32
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, fl, raw)) {
+            if op == wire.CMD_MRHI_RESOURCE && raw.len() == 512u64 && wire.get_u32_le(raw, 0u64) == 20u32 {
+                assert fl == 0u16
+                assert wire.get_u32_le(raw, 4u64) == 0x4000_0100u32
+                assert wire.get_u32_le(raw, 8u64) == gpu.BSV2_MAGIC
+                assert wire.get_u32_le(raw, 12u64) == 2u32
+                let bfl: u32 = wire.get_u32_le(raw, 16u64)
+                assert (bfl & gpu.BSV2_FLAG_ACTIVE) != 0u32
+                assert (bfl & gpu.BSV2_FLAG_TRANS_ACTIVE) != 0u32
+                assert (bfl & gpu.BSV2_FLAG_SPLIT_ENABLED) != 0u32
+                assert (bfl & gpu.BSV2_FLAG_PEEK_VANILLA) != 0u32
+                assert (bfl & gpu.BSV2_FLAG_FX_DOF) != 0u32
+                assert (bfl & gpu.BSV2_FLAG_FX_SHADOW_CACHE) == 0u32
+                assert wire.get_u32_le(raw, 24u64) == 31u32
+                assert wire.get_u32_le(raw, 32u64) == gpu.PROFILE_CRIMSON.to_u32()
+                assert wire.get_u32_le(raw, 36u64) == 3u32
+                assert wire.get_f32_le(raw, 40u64) == 0.0f32
+                assert std.f32.abs(wire.get_f32_le(raw, 44u64) - 0.65f32) < 1.0e-5f32
+                assert wire.get_f32_le(raw, 48u64) == 12000.0f32
+                assert wire.get_f32_le(raw, 52u64) == 0.5f32
+                pseq1 = wire.get_u32_le(raw, 56u64)
+                assert pseq1 >= 1u32
+                saw_bsv2 = true
+            }
+        }
+        assert saw_bsv2
+
+        // HOOK_WORLD_POST skips legacy look_grade CMD_MRHI_SUBMIT when v2_host is ready.
+        let _wp1: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_POST)
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, _raw)) {
+            assert op != wire.CMD_MRHI_SUBMIT
+        }
+
+        // HOOK_CLIENT_TICK does NOT double-step the transition on v2_host; Frame 2 advances it without re-triggering.
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 2u64)
+        let _tk1: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            assert cs[0u64].shader_host.trans_progress == 0.0f32
+            assert cs[0u64].agent.shader_profile == "crimson"
+            assert cs[0u64].agent.shader_pack_id == "solstice"
+            assert cs[0u64].agent.shader_split && cs[0u64].agent.shader_peek
+            rt_box_put<RuntimeCore>(ch, move cx)
+        }
+        while test_pop_cmd_raw(cmd_addr) is .Some(_) {}
+        let _fb2: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let saw_prog: bool = false
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, raw)) {
+            if op == wire.CMD_MRHI_RESOURCE && raw.len() == 512u64 && wire.get_u32_le(raw, 0u64) == 20u32 {
+                let prog: f32 = wire.get_f32_le(raw, 40u64)
+                assert prog > 0.0f32 && prog < 1.0f32
+                assert wire.get_u32_le(raw, 56u64) == pseq1
+                saw_prog = true
+            }
+        }
+        assert saw_prog
+
+        // POST /act pack & knob are not reverted by a subsequent unrelated Save.cfg_set sync.
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            cs[0u64].agent.pending_pack = 34i32
+            cs[0u64].agent.pending_pack_instant = true
+            cs[0u64].agent.pending_knobs.push(("exposure", 2.0f32))
+            let _ok: bool = drain_agent_actions(mut cs[0u64])
+            rt_box_put<RuntimeCore>(ch, move cx)
+        }
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.fx.bloom", "false")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 3u64)
+        let _fb3: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            assert cs[0u64].shader_host.active_pack == 34u32
+            assert std.f32.abs(cs[0u64].shader_host.exposure_mul - 2.0f32) < 1.0e-5f32
+            assert !cs[0u64].shader_host.fx_bloom
+            rt_box_put<RuntimeCore>(ch, move cx)
+        }
+
+        // reset_knobs resets multipliers/overrides and clears bloodstream.reset_knobs back to "0".
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.reset_knobs", "1")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 4u64)
+        let _fb4: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            assert cs[0u64].shader_host.exposure_mul == 1.0f32
+            assert cs[0u64].shader_host.contrast_mul == 1.0f32
+            assert cs[0u64].shader_host.wetness_override == -1.0f32
+            rt_box_put<RuntimeCore>(ch, move cx)
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].config.lookup("bloodstream.reset_knobs") == .Some("0")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // gpu_stats updates last_gpu_ns, survives HOOK_WORLD_POST, does not dirty mod_cfg or trigger reload.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].mod_cfg.any_dirty = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let stats: str = "3450,400,500,50,600,300,700,250,200,150,100,200,48,52,12,85,99"
+        assert !rt_cfg_would_change("bloodstream.gpu_stats", stats)
+        assert test_set_cfg(0u64, "bloodstream.gpu_stats", stats) == 0i32
+        let _wp2: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_POST)
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            assert cs[0u64].agent.last_gpu_ns == 3_450_000u64
+            assert cs[0u64].agent.shader_gpu_stats == stats
+            rt_box_put<RuntimeCore>(ch, move cx)
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert !sl[0u64].mod_cfg.any_dirty
+            assert !sl[0u64].shader_cfg_dirty
+            assert sl[0u64].config.lookup("bloodstream.gpu_stats") == .Some(stats)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // Disabling bloodstream.enabled emits one ACTIVE=0 packet and then goes quiet.
+        assert test_set_cfg(0u64, "bloodstream.enabled", "false") == 0i32
+        assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_FRAME_BEGIN) != 0u64
+        while test_pop_cmd_raw(cmd_addr) is .Some(_) {}
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 5u64)
+        let _fb5: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let saw_off: bool = false
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, raw)) {
+            if op == wire.CMD_MRHI_RESOURCE && raw.len() == 512u64 && wire.get_u32_le(raw, 0u64) == 20u32 {
+                assert (wire.get_u32_le(raw, 16u64) & gpu.BSV2_FLAG_ACTIVE) == 0u32
+                assert wire.get_u32_le(raw, 24u64) == 0u32
+                saw_off = true
+            }
+        }
+        assert saw_off
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 6u64)
+        let _fb6: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, raw)) {
+            assert !(op == wire.CMD_MRHI_RESOURCE && raw.len() == 512u64 && wire.get_u32_le(raw, 0u64) == 20u32)
+        }
+
+        // Invalid profile / knob / fx / pack values are rejected cleanly with -2.
+        assert test_set_cfg(0u64, "bloodstream.profile", "bogus") == -2i32
+        assert test_set_cfg(0u64, "bloodstream.knob.exposure", "nan") == -2i32
+        assert test_set_cfg(0u64, "bloodstream.fx.bloom", "maybe") == -2i32
+        assert test_set_cfg(0u64, "bloodstream.pack", "not-a-pack") == -2i32
+        assert test_set_cfg(0u64, "bloodstream.gpu_stats", "1\n2") == -2i32
+    }
+}
+
+test "bsv2 drawer_open toggles OUT_UNGRAB_CURSOR and OUT_GRAB_CURSOR on HOOK_HUD_2D and publishes looks_list" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        test_init_offheap_frame(f_addr, 0u64, cmd_addr, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+        raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+
+        rt_shutdown()
+        bsv2_test_scrub_singleton()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer {
+            rt_shutdown()
+            bsv2_test_scrub_singleton()
+        }
+
+        let bh: u64 = bridge_handle()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+
+        // Closed -> neither grab nor ungrab.
+        let h0: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert (h0 & (wire.OUT_UNGRAB_CURSOR | wire.OUT_GRAB_CURSOR)) == 0u32
+
+        // Open via Save.cfg_set -> OUT_UNGRAB_CURSOR on HOOK_HUD_2D.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.drawer_open", "true")
+            assert !sl[0u64].mod_cfg.any_dirty
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert (h1 & wire.OUT_UNGRAB_CURSOR) != 0u32
+        assert (h1 & wire.OUT_GRAB_CURSOR) == 0u32
+        assert raw_read_u32(f_addr + wire.HF_DRAWER_OPEN) == 1u32
+
+        // Close via Save.cfg_set -> OUT_GRAB_CURSOR once on the true->false edge.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.drawer_open", "false")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let h2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert (h2 & wire.OUT_GRAB_CURSOR) != 0u32
+        assert (h2 & wire.OUT_UNGRAB_CURSOR) == 0u32
+        assert raw_read_u32(f_addr + wire.HF_DRAWER_OPEN) == 0u32
+
+        // Next closed frame -> neither flag.
+        let h3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert (h3 & (wire.OUT_UNGRAB_CURSOR | wire.OUT_GRAB_CURSOR)) == 0u32
+
+        // Catalog list formatting sanitizes delimiters and joins with ';'.
+        let lj1: str = "{\"schema\":1,\"id\":\"amber-dusk\",\"name\":\"Amber Dusk\",\"kind\":\"look\",\"versions\":[{\"version\":\"0.0.1\",\"params\":{}}]}"
+        let lj2: str = "{\"schema\":1,\"id\":\"crisp-horizon\",\"name\":\"Crisp|Horizon;2\",\"kind\":\"look\",\"versions\":[{\"version\":\"0.0.1\",\"params\":{}}]}"
+        let .Ok { value: l1 } = gpu.parse_shader_look_json(lj1) else { assert false; return }
+        let .Ok { value: l2 } = gpu.parse_shader_look_json(lj2) else { assert false; return }
+        let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+        let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+        cs[0u64].shader_host.custom_looks.push(move l1)
+        cs[0u64].shader_host.custom_looks.push(move l2)
+        let bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx2)
+        rt_publish_shader_catalog_lists(cs[0u64].shader_host, mut sl2[0u64])
+        assert sl2[0u64].config.lookup("bloodstream.looks_list") == .Some("amber-dusk|Amber Dusk;crisp-horizon|Crisp Horizon 2")
+        assert !sl2[0u64].mod_cfg.any_dirty
+        rt_box_put<HostBridge>(bh, move bx2)
+        rt_box_put<RuntimeCore>(ch, move cx)
+    }
+}
+
+priv fn bsv2_test_drain_packets(cmd_addr: u64) -> (u32, u32, u32, f32) needs { sys.SysC } {
+    let count: u32 = 0u32
+    let last_flags: u32 = 0u32
+    let last_pack: u32 = 0u32
+    let last_prog: f32 = -1.0f32
+    while test_pop_cmd_raw(cmd_addr) is .Some((op, _fl, raw)) {
+        if op == wire.CMD_MRHI_RESOURCE && raw.len() == 512u64 && wire.get_u32_le(raw, 0u64) == 20u32 {
+            count += 1u32
+            last_flags = wire.get_u32_le(raw, 16u64)
+            last_pack = wire.get_u32_le(raw, 24u64)
+            last_prog = wire.get_f32_le(raw, 40u64)
+        }
+    }
+    (count, last_flags, last_pack, last_prog)
+}
+
+test "bsv2 dirty-only emission skips steady frames and sends transition falling edge" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        test_init_offheap_frame(f_addr, 0u64, cmd_addr, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+        raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+        raw_write_f32(f_addr + wire.HF_DT_SEC, 0.10f32)
+
+        rt_shutdown()
+        bsv2_test_scrub_singleton()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert test_set_cfg(0u64, "bloodstream.v2_host", "1") == 0i32
+        assert test_set_cfg(0u64, "bloodstream.pack", "solstice") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer {
+            rt_shutdown()
+            bsv2_test_scrub_singleton()
+        }
+
+        let bh: u64 = bridge_handle()
+        let _d0 = bsv2_test_drain_packets(cmd_addr)
+
+        // Frame 1 emits initial active packet; Frame 2 (steady) emits nothing.
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 1u64)
+        let _f1: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let (c1, fl1, pk1, pr1) = bsv2_test_drain_packets(cmd_addr)
+        assert c1 == 1u32 && (fl1 & gpu.BSV2_FLAG_ACTIVE) != 0u32
+        assert (fl1 & gpu.BSV2_FLAG_TRANS_ACTIVE) == 0u32 && pk1 == 31u32 && pr1 == 1.0f32
+
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 2u64)
+        let _f2: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let _w2: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_POST)
+        assert bsv2_test_drain_packets(cmd_addr).0 == 0u32
+
+        // Knob change emits once, then goes quiet again.
+        assert test_set_cfg(0u64, "bloodstream.knob.exposure", "1.25") == 0i32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 3u64)
+        let _f3: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        assert bsv2_test_drain_packets(cmd_addr).0 == 1u32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 4u64)
+        let _f4: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        assert bsv2_test_drain_packets(cmd_addr).0 == 0u32
+
+        // Animated 200 ms swap: emits start (0.0), mid (0..1), falling edge (1.0, TRANS_ACTIVE=0), then quiet.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.trans_mode", "1")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.trans_ms", "200")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.pack_instant", "false")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.pack", "neon-rain")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 5u64)
+        let _f5: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let (c5, fl5, pk5, pr5) = bsv2_test_drain_packets(cmd_addr)
+        assert c5 == 1u32 && (fl5 & gpu.BSV2_FLAG_TRANS_ACTIVE) != 0u32 && pk5 == 34u32 && pr5 == 0.0f32
+
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 6u64)
+        let _f6: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let (c6, fl6, _pk6, pr6) = bsv2_test_drain_packets(cmd_addr)
+        assert c6 == 1u32 && (fl6 & gpu.BSV2_FLAG_TRANS_ACTIVE) != 0u32 && pr6 > 0.0f32 && pr6 < 1.0f32
+
+        raw_write_f32(f_addr + wire.HF_DT_SEC, 0.15f32)
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 7u64)
+        let _f7: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let (c7, fl7, pk7, pr7) = bsv2_test_drain_packets(cmd_addr)
+        assert c7 == 1u32 && (fl7 & gpu.BSV2_FLAG_ACTIVE) != 0u32
+        assert (fl7 & gpu.BSV2_FLAG_TRANS_ACTIVE) == 0u32 && pk7 == 34u32 && pr7 == 1.0f32
+
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 8u64)
+        let _f8: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        assert bsv2_test_drain_packets(cmd_addr).0 == 0u32
+
+        // Toggling v2_host off and back on resets bsv2_has_sent and re-emits once.
+        assert test_set_cfg(0u64, "bloodstream.v2_host", "0") == 0i32
+        assert test_set_cfg(0u64, "bloodstream.v2_host", "1") == 0i32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 9u64)
+        let _f9: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        assert bsv2_test_drain_packets(cmd_addr).0 == 1u32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 10u64)
+        let _f10: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        assert bsv2_test_drain_packets(cmd_addr).0 == 0u32
+    }
+}
+
+test "bsv2 clears drawer_open and peek on disable, quarantine, world load, and disconnect, and refreshes hook mask" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        test_init_offheap_frame(f_addr, 0u64, cmd_addr, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+        raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+
+        rt_shutdown()
+        bsv2_test_scrub_singleton()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer {
+            rt_shutdown()
+            bsv2_test_scrub_singleton()
+        }
+
+        let bh: u64 = bridge_handle()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+
+        // 1. Open drawer + peek, then disable via Save.cfg_set and sync on HOOK_INPUT.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.drawer_open", "true")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.peek", "true")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let h_open: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert (h_open & wire.OUT_UNGRAB_CURSOR) != 0u32
+        assert raw_read_u32(f_addr + wire.HF_DRAWER_OPEN) == 1u32
+        assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_WORLD_POST) != 0u64
+
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.enabled", "false")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let _in1: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+        let m_dis: u64 = raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK)
+        assert (m_dis & wire.HOOK_WORLD_POST) == 0u64
+        assert (m_dis & wire.HOOK_HUD_2D) != 0u64
+        assert raw_read_u32(f_addr + wire.HF_DRAWER_OPEN) == 0u32
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            assert !cs[0u64].shader_host.drawer_open && !cs[0u64].shader_host.peek_vanilla
+            assert !rt_has_open_marrow_panel(cs[0u64])
+            rt_box_put<RuntimeCore>(ch, move cx)
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].config.lookup("bloodstream.drawer_open") == .Some("false")
+            assert sl[0u64].config.lookup("bloodstream.peek") == .Some("false")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        // Next HOOK_HUD_2D emits OUT_GRAB_CURSOR once and drops HOOK_HUD_2D from the mask.
+        let h_rel: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert (h_rel & wire.OUT_GRAB_CURSOR) != 0u32 && (h_rel & wire.OUT_UNGRAB_CURSOR) == 0u32
+        assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_HUD_2D) == 0u64
+
+        // Re-enable via Save.cfg_set synced on HOOK_HUD_2D restores HOOK_WORLD_POST immediately.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.enabled", "true")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.drawer_open", "true")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.peek", "true")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let h_re: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert (h_re & wire.OUT_UNGRAB_CURSOR) != 0u32
+        assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_WORLD_POST) != 0u64
+
+        // 2. Quarantined mounted bloodstream slot stops consuming keys and releases cursor.
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            if cs[0u64].agent.mod_ids.len() == 0u64 {
+                cs[0u64].agent.mod_ids.push("bloodstream")
+            } else {
+                cs[0u64].agent.mod_ids[0u64] = "bloodstream"
+            }
+            cs[0u64].agent.traps.quarantined[0u64] = true
+            assert !rt_has_open_marrow_panel(cs[0u64])
+            assert !marrow_screen_consuming_keys(cs[0u64], 0u32)
+            rt_box_put<RuntimeCore>(ch, move cx)
+        }
+        let h_q: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert (h_q & wire.OUT_GRAB_CURSOR) != 0u32 && (h_q & wire.OUT_UNGRAB_CURSOR) == 0u32
+        assert raw_read_u32(f_addr + wire.HF_DRAWER_OPEN) == 0u32
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            assert !cs[0u64].shader_host.drawer_open && !cs[0u64].shader_host.peek_vanilla
+            cs[0u64].agent.mod_ids.clear()
+            cs[0u64].agent.traps.quarantined[0u64] = false
+            rt_box_put<RuntimeCore>(ch, move cx)
+        }
+
+        // 3. HOOK_WORLD_LOAD clears drawer_open, peek, and shader_prev_drawer_open, emitting OUT_GRAB_CURSOR.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.drawer_open", "true")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.peek", "true")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert (rt_dispatch(f_addr, wire.HOOK_HUD_2D) & wire.OUT_UNGRAB_CURSOR) != 0u32
+        let wl_fl: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD)
+        assert (wl_fl & wire.OUT_GRAB_CURSOR) != 0u32
+        assert raw_read_u32(f_addr + wire.HF_DRAWER_OPEN) == 0u32
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            assert !cs[0u64].shader_host.drawer_open && !cs[0u64].shader_host.peek_vanilla
+            assert !cs[0u64].shader_prev_drawer_open
+            rt_box_put<RuntimeCore>(ch, move cx)
+        }
+
+        // 4. World disconnect (world_dir = "") clears drawer_open, peek, and shader_prev_drawer_open.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.drawer_open", "true")
+            rtw_save_cfg_set(mut sl[0u64], "bloodstream", "bloodstream.peek", "true")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert (rt_dispatch(f_addr, wire.HOOK_HUD_2D) & wire.OUT_UNGRAB_CURSOR) != 0u32
+        assert test_set_cfg(0u64, "world_dir", "") == 0i32
+        assert raw_read_u32(f_addr + wire.HF_DRAWER_OPEN) == 0u32
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            assert !cs[0u64].shader_host.drawer_open && !cs[0u64].shader_host.peek_vanilla
+            assert !cs[0u64].shader_prev_drawer_open
+            rt_box_put<RuntimeCore>(ch, move cx)
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].config.lookup("bloodstream.drawer_open") == .Some("false")
+            assert sl[0u64].config.lookup("bloodstream.peek") == .Some("false")
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+    }
+}

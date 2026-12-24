@@ -7,7 +7,7 @@ namespace gpu
 // updates only the 1,792-byte std140 `BloodUbo` via `bs_effective_pack_params`.
 
 /// Offset added to a zero-based `custom_looks` index by `bs_active_pack_effective`
-/// (`500..627`), disjoint from built-in presets (`0..30`) and external `.zip` packs (`1000+`).
+/// (`500..627`), disjoint from built-in presets (`0..44`) and external `.zip` packs (`1000+`).
 pub const BS_LOOK_PACK_ID_BASE: u32 = 500u32
 
 /// Maximum number of custom Looks loaded from `<MARROW_HOME>/shaders/looks/`.
@@ -24,8 +24,10 @@ pub struct CustomLook {
     pub name: str
     /// Resolved SemVer version string.
     pub version: str
-    /// Clamped 28-float grading parameters derived from built-in preset 1.
+    /// Clamped 28-float grading parameters derived from `base_pack` (default preset 1).
     pub params: PackParams
+    /// Clamped Bloodstream v2 style parameters derived from `base_pack` (default preset 1).
+    pub style: StyleParams
 }
 
 priv fn look_clamp_f32(c: std.json.Cursor, key: str, lo: f32, hi: f32, fallback: f32) -> f32 {
@@ -53,19 +55,167 @@ priv fn look_tonemap_mode(c: std.json.Cursor, fallback: u32) -> u32 {
     } catch {
         std.json.Bad { .. } => "",
     }
-    if s == "aces" {
+    if eq_icase_lower(s, "aces") {
         TONEMAP_ACES
-    } else if s == "agx" {
+    } else if eq_icase_lower(s, "agx") {
         TONEMAP_AGX
-    } else if s == "neutral" {
+    } else if eq_icase_lower(s, "agx-punchy") || eq_icase_lower(s, "agx_punchy") {
+        TONEMAP_AGX_PUNCHY
+    } else if eq_icase_lower(s, "pbr-neutral") || eq_icase_lower(s, "pbr_neutral") {
+        TONEMAP_PBR_NEUTRAL
+    } else if eq_icase_lower(s, "uncharted2") {
+        TONEMAP_UNCHARTED2
+    } else if eq_icase_lower(s, "neutral") || eq_icase_lower(s, "reinhard") || eq_icase_lower(s, "reinhard-jodie") {
         TONEMAP_REINHARD_JODIE
     } else {
         fallback
     }
 }
 
-priv fn look_apply_params(pc: std.json.Cursor) -> PackParams {
-    let p: PackParams = pack_params(1u32)
+priv fn look_base_pack_idx(root: std.json.Cursor, ver: std.json.Cursor, pc: std.json.Cursor) -> u32 {
+    let s_pc: str = try { pc.str_or("base_pack", "")? } catch { std.json.Bad { .. } => "" }
+    let s_ver: str = if !s_pc.is_empty() {
+        s_pc
+    } else {
+        try { ver.str_or("base_pack", "")? } catch { std.json.Bad { .. } => "" }
+    }
+    let s: str = if !s_ver.is_empty() {
+        s_ver
+    } else {
+        try { root.str_or("base_pack", "")? } catch { std.json.Bad { .. } => "" }
+    }
+    let trimmed: str = s.trim()
+    if trimmed.is_empty() {
+        return 1u32
+    }
+    match pack_index_by_id(trimmed) {
+        .Some(idx) => idx,
+        .None => 1u32,
+    }
+}
+
+priv fn look_u32_field(c: std.json.Cursor, key: str, limit: u32) -> Option<u32> {
+    let raw: Option<u64> = try {
+        .Some(c.field(key)?.as_u64()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match raw {
+        .Some(v) if v < limit.to_u64() => .Some(v.to_u32()),
+        _ => .None,
+    }
+}
+
+priv fn look_style_mode(c: std.json.Cursor, fallback: u32) -> u32 {
+    if look_u32_field(c, "style", STYLE_COUNT) is .Some(v) {
+        return v
+    }
+    let s: str = try { c.str_or("style", "")? } catch { std.json.Bad { .. } => "" }
+    let t: str = s.trim()
+    if t.is_empty() {
+        fallback
+    } else if eq_icase_lower(t, "pbr") {
+        STYLE_PBR
+    } else if eq_icase_lower(t, "cel-painterly") || eq_icase_lower(t, "cel_painterly") || eq_icase_lower(t, "sunlit-meadow") {
+        STYLE_CEL_PAINTERLY
+    } else if eq_icase_lower(t, "neon-rain") || eq_icase_lower(t, "neon_rain") {
+        STYLE_NEON_RAIN
+    } else if eq_icase_lower(t, "sumi-e") || eq_icase_lower(t, "sumi_e") {
+        STYLE_SUMI_E
+    } else if eq_icase_lower(t, "borealis") {
+        STYLE_BOREALIS
+    } else if eq_icase_lower(t, "cathode-98") || eq_icase_lower(t, "cathode_98") {
+        STYLE_CATHODE_98
+    } else if eq_icase_lower(t, "ashen-hollow") || eq_icase_lower(t, "ashen_hollow") {
+        STYLE_ASHEN_HOLLOW
+    } else if eq_icase_lower(t, "halcyon-35") || eq_icase_lower(t, "halcyon_35") {
+        STYLE_HALCYON_35
+    } else if eq_icase_lower(t, "diorama") {
+        STYLE_DIORAMA
+    } else if eq_icase_lower(t, "comic-pop") || eq_icase_lower(t, "comic_pop") {
+        STYLE_COMIC_POP
+    } else if eq_icase_lower(t, "prism") {
+        STYLE_PRISM
+    } else if eq_icase_lower(t, "mirage") {
+        STYLE_MIRAGE
+    } else {
+        fallback
+    }
+}
+
+priv fn look_cloud_mode(c: std.json.Cursor, fallback: u32) -> u32 {
+    if look_u32_field(c, "cloud_mode", CLOUD_COUNT) is .Some(v) {
+        return v
+    }
+    let s: str = try { c.str_or("cloud_mode", "")? } catch { std.json.Bad { .. } => "" }
+    let t: str = s.trim()
+    if eq_icase_lower(t, "off") {
+        CLOUD_OFF
+    } else if eq_icase_lower(t, "blocky") {
+        CLOUD_BLOCKY
+    } else if eq_icase_lower(t, "nubis") {
+        CLOUD_NUBIS
+    } else if eq_icase_lower(t, "painterly") {
+        CLOUD_PAINTERLY
+    } else if eq_icase_lower(t, "storm") {
+        CLOUD_STORM
+    } else {
+        fallback
+    }
+}
+
+priv fn look_sky_mode(c: std.json.Cursor, fallback: u32) -> u32 {
+    if look_u32_field(c, "sky_mode", SKY_COUNT) is .Some(v) {
+        return v
+    }
+    let s: str = try { c.str_or("sky_mode", "")? } catch { std.json.Bad { .. } => "" }
+    let t: str = s.trim()
+    if eq_icase_lower(t, "physical") {
+        SKY_PHYSICAL
+    } else if eq_icase_lower(t, "vivid") {
+        SKY_VIVID
+    } else if eq_icase_lower(t, "pastel") {
+        SKY_PASTEL
+    } else if eq_icase_lower(t, "blood-moon") || eq_icase_lower(t, "blood_moon") {
+        SKY_BLOOD_MOON
+    } else if eq_icase_lower(t, "arctic-aurora") || eq_icase_lower(t, "arctic_aurora") {
+        SKY_ARCTIC_AURORA
+    } else if eq_icase_lower(t, "smog-noir") || eq_icase_lower(t, "smog_noir") {
+        SKY_SMOG_NOIR
+    } else if eq_icase_lower(t, "woodblock") {
+        SKY_WOODBLOCK
+    } else if eq_icase_lower(t, "desert-dust") || eq_icase_lower(t, "desert_dust") {
+        SKY_DESERT_DUST
+    } else {
+        fallback
+    }
+}
+
+priv fn look_water_mode(c: std.json.Cursor, fallback: u32) -> u32 {
+    if look_u32_field(c, "water_mode", WATER_COUNT) is .Some(v) {
+        return v
+    }
+    let s: str = try { c.str_or("water_mode", "")? } catch { std.json.Bad { .. } => "" }
+    let t: str = s.trim()
+    if eq_icase_lower(t, "realistic") {
+        WATER_REALISTIC
+    } else if eq_icase_lower(t, "stylized") {
+        WATER_STYLIZED
+    } else if eq_icase_lower(t, "anime") {
+        WATER_ANIME
+    } else if eq_icase_lower(t, "woodblock") {
+        WATER_WOODBLOCK
+    } else if eq_icase_lower(t, "iridescent") {
+        WATER_IRIDESCENT
+    } else if eq_icase_lower(t, "icy") {
+        WATER_ICY
+    } else {
+        fallback
+    }
+}
+
+priv fn look_apply_params(base_idx: u32, pc: std.json.Cursor) -> PackParams {
+    let p: PackParams = pack_params(base_idx)
     p.warmth = look_clamp_f32(pc, "warmth", -0.8f32, 0.8f32, p.warmth)
     p.exposure = look_clamp_f32(pc, "exposure", 0.5f32, 2.0f32, p.exposure)
     p.bloom_strength = look_clamp_f32(pc, "bloom", 0.0f32, 1.5f32, p.bloom_strength)
@@ -73,8 +223,32 @@ priv fn look_apply_params(pc: std.json.Cursor) -> PackParams {
     p.sat = look_clamp_f32(pc, "saturation", 0.0f32, 1.8f32, p.sat)
     p.fog_density = look_clamp_f32(pc, "fog", 0.0f32, 1.5f32, p.fog_density)
     p.vignette = look_clamp_f32(pc, "vignette", 0.0f32, 1.0f32, p.vignette)
+    p.cloud_density = look_clamp_f32(pc, "clouds", 0.0f32, 2.0f32, p.cloud_density)
+    p.godray_strength = look_clamp_f32(pc, "godrays", 0.0f32, 1.0f32, p.godray_strength)
+    p.ao_strength = look_clamp_f32(pc, "ao", 0.0f32, 2.0f32, p.ao_strength)
+    p.shadow_boost = look_clamp_f32(pc, "shadows", 0.0f32, 1.0f32, p.shadow_boost)
     p.tonemap_mode = look_tonemap_mode(pc, p.tonemap_mode)
     p
+}
+
+priv fn look_apply_style(base_idx: u32, pc: std.json.Cursor) -> StyleParams {
+    let s: StyleParams = pack_style(base_idx)
+    s.style_mode = look_style_mode(pc, s.style_mode)
+    s.cloud_mode = look_cloud_mode(pc, s.cloud_mode)
+    s.sky_mode = look_sky_mode(pc, s.sky_mode)
+    s.water_mode = look_water_mode(pc, s.water_mode)
+    s.aurora_strength = look_clamp_f32(pc, "aurora", 0.0f32, 2.0f32, s.aurora_strength)
+    s.wetness_override = look_clamp_f32(pc, "wetness", -1.0f32, 1.0f32, s.wetness_override)
+    s.outline_strength = look_clamp_f32(pc, "outline", 0.0f32, 2.0f32, s.outline_strength)
+    s.halation_strength = look_clamp_f32(pc, "halation", 0.0f32, 2.0f32, s.halation_strength)
+    s.film_grain = look_clamp_f32(pc, "grain", 0.0f32, 2.0f32, s.film_grain)
+    s.iridescence = look_clamp_f32(pc, "iridescence", 0.0f32, 2.0f32, s.iridescence)
+    s.heat_haze = look_clamp_f32(pc, "heat_haze", 0.0f32, 2.0f32, s.heat_haze)
+    s.dof_tilt_shift = look_clamp_f32(pc, "tilt_shift", 0.0f32, 1.0f32, s.dof_tilt_shift)
+    s.sharpen = look_clamp_f32(pc, "sharpen", 0.0f32, 2.0f32, s.sharpen)
+    s.colored_light_strength = look_clamp_f32(pc, "colored_light", 0.0f32, 3.0f32, s.colored_light_strength)
+    s.emissive_boost = look_clamp_f32(pc, "emissive", 0.0f32, 3.0f32, s.emissive_boost)
+    s
 }
 
 /// Parses a `shaders/<id>.json` document (schema 1, `kind: "look"`) and returns
@@ -111,6 +285,7 @@ pub fn parse_shader_look_json(raw: [u8]) -> Result<CustomLook, str> {
     let found: bool = false
     let best_ver: str = ""
     let best_params: PackParams = pack_params(1u32)
+    let best_style: StyleParams = pack_style(1u32)
     let seen: u64 = 0u64
     loop {
         if seen >= 1024u64 {
@@ -131,8 +306,10 @@ pub fn parse_shader_look_json(raw: [u8]) -> Result<CustomLook, str> {
                         std.json.Bad { .. } => .None,
                     }
                     if pc_opt is .Some(pc) {
+                        let base_idx: u32 = look_base_pack_idx(c, el, pc)
                         best_ver = move ver
-                        best_params = look_apply_params(pc)
+                        best_params = look_apply_params(base_idx, pc)
+                        best_style = look_apply_style(base_idx, pc)
                         found = true
                     }
                 }
@@ -147,6 +324,7 @@ pub fn parse_shader_look_json(raw: [u8]) -> Result<CustomLook, str> {
         name: move name
         version: move best_ver
         params: best_params
+        style: best_style
     })
 }
 
@@ -214,12 +392,15 @@ pub fn bs_load_custom_looks(mut st: ShaderHostState, looks_dir: str) -> u32 need
     count
 }
 
-/// Selects custom Look `idx` in `st.custom_looks` with zero shader recompilation.
-/// Returns `false` if `idx` is out of bounds.
-pub fn bs_select_custom_look(mut st: ShaderHostState, idx: u32, commit: bool) -> bool {
+/// Selects custom Look `idx` in `st.custom_looks` with optional animated transition
+/// and zero shader recompilation. Returns `false` if `idx` is out of bounds.
+pub fn bs_select_custom_look_ex(mut st: ShaderHostState, idx: u32, commit: bool, instant: bool) -> bool {
     if idx.to_u64() >= st.custom_looks.len() {
         return false
     }
+    let prev_eff: u32 = bs_active_pack_effective(st)
+    let target_eff: u32 = BS_LOOK_PACK_ID_BASE + idx
+    let changed: bool = prev_eff != target_eff || st.active_zip_pack.is_some() || st.active_look != .Some(idx)
     st.active_zip_pack = .None
     st.active_look = .Some(idx)
     if st.active_pack == 0u32 {
@@ -242,31 +423,83 @@ pub fn bs_select_custom_look(mut st: ShaderHostState, idx: u32, commit: bool) ->
     if !st.last_pack_error.is_empty() {
         st.last_pack_error = ""
     }
+    if changed {
+        st.prev_pack = prev_eff
+        let mode: u32 = if instant { 0u32 } else { st.transition_mode.to_u32() }
+        let dur: f32 = clamp_transition_ms(pr_sanitize_finite_f32(st.transition_ms, 420.0f32)) / 1000.0f32
+        start_transition(mut st.transition, prev_eff, target_eff, dur, mode)
+        st.pending_gpu_retarget = false
+        st.trans_needs_capture = false
+        st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
+        bs_bump_pack_seq(mut st)
+    }
     true
 }
 
-/// Selects the installed custom Look matching slug `id`, returning `false` if absent.
-pub fn bs_select_custom_look_by_id(mut st: ShaderHostState, id: str, commit: bool) -> bool {
+/// Selects custom Look `idx` in `st.custom_looks` with zero shader recompilation.
+/// Returns `false` if `idx` is out of bounds.
+pub fn bs_select_custom_look(mut st: ShaderHostState, idx: u32, commit: bool) -> bool {
+    bs_select_custom_look_ex(mut st, idx, commit, true)
+}
+
+/// Selects the installed custom Look matching slug `id` with optional animated transition,
+/// returning `false` if absent.
+pub fn bs_select_custom_look_by_id_ex(mut st: ShaderHostState, id: str, commit: bool, instant: bool) -> bool {
     if id.is_empty() {
         return false
     }
     let i: u64 = 0u64
     while i < st.custom_looks.len() {
         if st.custom_looks[i].id == id {
-            return bs_select_custom_look(mut st, i.to_u32(), commit)
+            return bs_select_custom_look_ex(mut st, i.to_u32(), commit, instant)
         }
         i += 1u64
     }
     false
 }
 
-/// Returns the active `PackParams` for `BloodUbo` upload: the selected custom
+/// Selects the installed custom Look matching slug `id`, returning `false` if absent.
+pub fn bs_select_custom_look_by_id(mut st: ShaderHostState, id: str, commit: bool) -> bool {
+    bs_select_custom_look_by_id_ex(mut st, id, commit, true)
+}
+
+/// Returns the active `PackParams` for `BloodUbo` / `BSV2` upload: the selected custom
 /// Look when active and in bounds, otherwise the built-in `pack_params(st.active_pack)`.
 pub fn bs_effective_pack_params(st: ShaderHostState) -> PackParams {
     if st.active_look is .Some(idx) && idx.to_u64() < st.custom_looks.len() {
         st.custom_looks[idx.to_u64()].params
     } else {
         pack_params(st.active_pack)
+    }
+}
+
+/// Returns the active `StyleParams` for `BSV2` upload: the selected custom Look's style
+/// when active and in bounds, otherwise the built-in `pack_style(st.active_pack)`.
+pub fn bs_effective_style_params(st: ShaderHostState) -> StyleParams {
+    if st.active_look is .Some(idx) && idx.to_u64() < st.custom_looks.len() {
+        st.custom_looks[idx.to_u64()].style
+    } else {
+        pack_style(st.active_pack)
+    }
+}
+
+/// Returns the slug of the currently active custom Look, or `""` when none is active.
+pub fn bs_active_look_id(st: ShaderHostState) -> str {
+    if st.active_look is .Some(idx) && idx.to_u64() < st.custom_looks.len() {
+        st.custom_looks[idx.to_u64()].id.clone()
+    } else {
+        ""
+    }
+}
+
+/// Returns the slug identifier of the currently active pack, custom Look, or `.zip` shaderpack.
+pub fn bs_active_pack_id(st: ShaderHostState) -> str {
+    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        st.zip_packs[zidx.to_u64()].id.clone()
+    } else if st.active_look is .Some(lidx) && lidx.to_u64() < st.custom_looks.len() {
+        st.custom_looks[lidx.to_u64()].id.clone()
+    } else {
+        pack_id(st.active_pack)
     }
 }
 

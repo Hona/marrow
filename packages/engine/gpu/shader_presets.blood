@@ -5,8 +5,17 @@ namespace gpu
 // .zip OptiFine/Iris shaderpacks). Swapping updates only the 1,792-byte std140
 // `BloodUbo` with zero shader recompilation or heap allocation.
 
-/// Total number of built-in catalog entries (`0 = Off` plus `1..30` grading presets).
-pub const PACK_COUNT: u32 = 31u32
+/// Number of legacy built-in catalog entries (`0 = Off` plus `1..30` classic presets).
+pub const LEGACY_PACK_COUNT: u32 = 31u32
+
+/// First catalog index belonging to the original Bloodstream v2 Signature Shaders (`31..44`).
+pub const SIGNATURE_PACK_START: u32 = 31u32
+
+/// Number of original Bloodstream v2 Signature Shaders (`31..44`).
+pub const SIGNATURE_PACK_COUNT: u32 = 14u32
+
+/// Total number of built-in catalog entries (`0 = Off`, `1..30` classic presets, `31..44` Signature Shaders).
+pub const PACK_COUNT: u32 = 45u32
 
 /// Tone-mapping operator: fitted ACES filmic curve.
 pub const TONEMAP_ACES: u32 = 0u32
@@ -17,8 +26,14 @@ pub const TONEMAP_REINHARD_JODIE: u32 = 1u32
 /// Tone-mapping operator: Uncharted 2 (Hable) filmic curve.
 pub const TONEMAP_UNCHARTED2: u32 = 2u32
 
-/// Tone-mapping operator: minimal punchy AgX curve.
+/// Tone-mapping operator: AgX filmic curve.
 pub const TONEMAP_AGX: u32 = 3u32
+
+/// Tone-mapping operator: high-contrast AgX Punchy filmic curve.
+pub const TONEMAP_AGX_PUNCHY: u32 = 4u32
+
+/// Tone-mapping operator: Khronos PBR Neutral curve.
+pub const TONEMAP_PBR_NEUTRAL: u32 = 5u32
 
 /// Copy-only 28-float LDR grading preset parameters uploaded directly into `BloodUbo`.
 @derive(Copy)
@@ -71,7 +86,7 @@ pub struct PackParams {
     pub water_tint_b: f32
     /// Edge vignette darkening intensity in `[0, 1]`.
     pub vignette: f32
-    /// Tone-mapping operator selector (`0` ACES, `1` Reinhard-Jodie, `2` Uncharted 2, `3` AgX).
+    /// Tone-mapping operator selector (`0` ACES, `1` Reinhard-Jodie, `2` Uncharted 2, `3` AgX, `4` AgX Punchy, `5` PBR Neutral).
     pub tonemap_mode: u32
     /// Shadow lift offset applied before tone mapping.
     pub grade_lift: f32
@@ -157,9 +172,14 @@ priv fn make_params(
     }
 }
 
-/// Returns the total number of built-in catalog entries (`31`: `Off` plus `30` grading presets).
+/// Returns the total number of built-in catalog entries (`45`: `Off`, `30` classic presets, and `14` Signature Shaders).
 pub fn pack_count() -> u32 {
     PACK_COUNT
+}
+
+/// Returns `true` when `idx` identifies one of the 14 original Signature Shaders (`31..44`).
+pub fn is_signature_pack(idx: u32) -> bool {
+    idx >= SIGNATURE_PACK_START && idx < PACK_COUNT
 }
 
 /// Returns the display name for preset `idx`, defaulting to `"Off"` when out of range.
@@ -196,6 +216,20 @@ pub fn pack_name(idx: u32) -> str {
         28u32 => "FastPBR",
         29u32 => "E-LITE shaders (MakeUp edit)",
         30u32 => "Clarity",
+        31u32 => "Solstice",
+        32u32 => "Aetherblock",
+        33u32 => "Sunlit Meadow",
+        34u32 => "Neon Rain",
+        35u32 => "Sumi-e",
+        36u32 => "Borealis",
+        37u32 => "Cathode 98",
+        38u32 => "Ashen Hollow",
+        39u32 => "Halcyon 35mm",
+        40u32 => "Diorama",
+        41u32 => "Comic Pop",
+        42u32 => "Prism",
+        43u32 => "Mirage",
+        44u32 => "Flashline",
         _ => "Off",
     }
 }
@@ -234,8 +268,38 @@ pub fn pack_id(idx: u32) -> str {
         28u32 => "fastpbr",
         29u32 => "lite-shaders",
         30u32 => "clarityshader",
+        31u32 => "solstice",
+        32u32 => "aetherblock",
+        33u32 => "sunlit-meadow",
+        34u32 => "neon-rain",
+        35u32 => "sumi-e",
+        36u32 => "borealis",
+        37u32 => "cathode-98",
+        38u32 => "ashen-hollow",
+        39u32 => "halcyon-35",
+        40u32 => "diorama",
+        41u32 => "comic-pop",
+        42u32 => "prism",
+        43u32 => "mirage",
+        44u32 => "flashline",
         _ => "off",
     }
+}
+
+/// Resolves a built-in preset slug (`0..44`) using ASCII case-insensitive matching.
+/// Returns `.None` when `slug` is empty or does not match any built-in catalog entry.
+pub fn pack_index_by_id(slug: str) -> Option<u32> {
+    if slug.is_empty() || slug.len() > 64u64 {
+        return .None
+    }
+    let i: u32 = 0u32
+    while i < PACK_COUNT {
+        if eq_icase_lower(slug, pack_id(i)) {
+            return .Some(i)
+        }
+        i += 1u32
+    }
+    .None
 }
 
 /// Returns the aesthetic category label for preset `idx`, defaulting to `"vanilla"` when out of range.
@@ -272,7 +336,73 @@ pub fn pack_group(idx: u32) -> str {
         28u32 => "realistic",
         29u32 => "vanilla-like",
         30u32 => "vanilla-like",
+        31u32 => "signature",
+        32u32 => "signature",
+        33u32 => "signature",
+        34u32 => "signature",
+        35u32 => "signature",
+        36u32 => "signature",
+        37u32 => "signature",
+        38u32 => "signature",
+        39u32 => "signature",
+        40u32 => "signature",
+        41u32 => "signature",
+        42u32 => "signature",
+        43u32 => "signature",
+        44u32 => "signature",
         _ => "vanilla",
+    }
+}
+
+/// Returns a short 2-to-4-word aesthetic tagline for preset `idx`, defaulting to `"Vanilla"` when out of range.
+pub fn pack_tagline(idx: u32) -> str {
+    match idx {
+        0u32 => "Vanilla",
+        1u32 => "Warm Blocky Classic",
+        2u32 => "Golden Semi-Real",
+        3u32 => "Soft Bright Glow",
+        4u32 => "Crisp Natural PBR",
+        5u32 => "Vivid Fantasy Sky",
+        6u32 => "Lush Misty Clouds",
+        7u32 => "Fast Clean Style",
+        8u32 => "Colored Voxel Light",
+        9u32 => "Gentle Painterly",
+        10u32 => "Warm Sunlit Vanilla",
+        11u32 => "Bleak Heavy Fog",
+        12u32 => "Starlit Fantasy",
+        13u32 => "Bright Crisp Mini",
+        14u32 => "Soft Pastel Haze",
+        15u32 => "Classic Warm Glow",
+        16u32 => "Cold Dread Mist",
+        17u32 => "Minimal Lightweight",
+        18u32 => "Atmospheric Realism",
+        19u32 => "Eerie Autumn Fog",
+        20u32 => "Pure Smooth Vanilla",
+        21u32 => "Subtle Vanilla Lift",
+        22u32 => "Clean Vanilla Plus",
+        23u32 => "Punchy Vivid Color",
+        24u32 => "Warm Cinema Real",
+        25u32 => "Muted Classic Glow",
+        26u32 => "Light Crisp Balance",
+        27u32 => "Snappy Bright Play",
+        28u32 => "Sharp Fast PBR",
+        29u32 => "Breezy Lite Style",
+        30u32 => "Clear Open Sight",
+        31u32 => "Photoreal HDR",
+        32u32 => "Blocky Vanilla+",
+        33u32 => "Ghibli Painterly",
+        34u32 => "Cyberpunk Noir",
+        35u32 => "Ink & Woodblock",
+        36u32 => "Arctic Aurora",
+        37u32 => "Retro PSX / CRT",
+        38u32 => "Gothic Blood Moon",
+        39u32 => "Analog 35mm Film",
+        40u32 => "Tilt-Shift Toybox",
+        41u32 => "Halftone Graphic",
+        42u32 => "Iridescent Pastel",
+        43u32 => "Scorched Desert",
+        44u32 => "Ultra-Fast Crisp",
+        _ => "Vanilla",
     }
 }
 
@@ -342,6 +472,34 @@ pub fn pack_params(idx: u32) -> PackParams {
         29u32 => make_params(1.06f32, 0.34f32, 0.85f32, 1.2f32, 1.12f32, -0.045f32, 1.0f32, 0.969f32, 0.918f32, 0.243f32, 0.502f32, 0.784f32, 0.8f32, 0.918f32, 0.957f32, 0.28f32, 0.78f32, 0.7f32, 0.5f32, 0.78f32, 0.165f32, 0.471f32, 0.533f32, 0.08f32, 2u32, 0.0f32, 1.0f32, 1.0f32),
         // 30: Clarity (vanilla-like)
         30u32 => make_params(1.02f32, 0.08f32, 1.15f32, 1.1f32, 1.06f32, -0.199f32, 1.0f32, 0.992f32, 0.965f32, 0.212f32, 0.533f32, 1.0f32, 0.824f32, 0.918f32, 1.0f32, 0.06f32, 0.36f32, 0.06f32, 0.0f32, 0.48f32, 0.271f32, 0.863f32, 0.91f32, 0.0f32, 1u32, 0.0f32, 1.0f32, 1.0f32),
+        // 31: Solstice (signature: photoreal HDR flagship, AgX Punchy)
+        31u32 => make_params(1.04f32, 0.26f32, 0.92f32, 1.12f32, 1.11f32, 0.10f32, 1.0f32, 0.91f32, 0.78f32, 0.09f32, 0.34f32, 0.86f32, 0.76f32, 0.84f32, 0.93f32, 0.26f32, 0.88f32, 0.90f32, 0.58f32, 0.78f32, 0.12f32, 0.44f32, 0.62f32, 0.10f32, 4u32, 0.002f32, 1.00f32, 1.03f32),
+        // 32: Aetherblock (signature: blocky vanilla+ flagship, ACES)
+        32u32 => make_params(1.08f32, 0.28f32, 0.88f32, 1.20f32, 1.06f32, 0.10f32, 1.0f32, 0.95f32, 0.82f32, 0.18f32, 0.54f32, 0.98f32, 0.82f32, 0.90f32, 0.98f32, 0.20f32, 0.62f32, 0.66f32, 0.52f32, 0.85f32, 0.18f32, 0.66f32, 0.90f32, 0.05f32, 0u32, 0.014f32, 1.02f32, 1.03f32),
+        // 33: Sunlit Meadow (signature: Ghibli/anime painterly, AgX Punchy)
+        33u32 => make_params(1.10f32, 0.32f32, 0.84f32, 1.22f32, 1.07f32, 0.18f32, 1.0f32, 0.95f32, 0.78f32, 0.16f32, 0.56f32, 0.96f32, 0.86f32, 0.92f32, 0.96f32, 0.20f32, 0.54f32, 0.56f32, 0.62f32, 0.88f32, 0.20f32, 0.74f32, 0.92f32, 0.06f32, 4u32, 0.012f32, 1.03f32, 1.04f32),
+        // 34: Neon Rain (signature: cyberpunk noir, ACES)
+        34u32 => make_params(1.12f32, 0.56f32, 0.68f32, 1.26f32, 1.14f32, -0.24f32, 0.76f32, 0.86f32, 1.0f32, 0.10f32, 0.14f32, 0.28f32, 0.24f32, 0.28f32, 0.44f32, 0.48f32, 0.86f32, 0.90f32, 0.44f32, 0.84f32, 0.08f32, 0.18f32, 0.28f32, 0.24f32, 0u32, 0.0f32, 1.02f32, 1.06f32),
+        // 35: Sumi-e (signature: ukiyo-e woodblock and ink, PBR Neutral)
+        35u32 => make_params(1.04f32, 0.12f32, 1.10f32, 0.78f32, 1.12f32, 0.12f32, 0.98f32, 0.78f32, 0.64f32, 0.52f32, 0.62f32, 0.72f32, 0.90f32, 0.87f32, 0.80f32, 0.34f32, 0.76f32, 0.86f32, 0.22f32, 0.48f32, 0.10f32, 0.24f32, 0.42f32, 0.14f32, 5u32, 0.008f32, 1.01f32, 1.00f32),
+        // 36: Borealis (signature: arctic aurora and bioluminescence, AgX)
+        36u32 => make_params(1.02f32, 0.44f32, 0.76f32, 1.18f32, 1.10f32, -0.32f32, 0.86f32, 0.94f32, 1.0f32, 0.04f32, 0.10f32, 0.28f32, 0.34f32, 0.56f32, 0.74f32, 0.28f32, 0.74f32, 0.68f32, 0.46f32, 0.36f32, 0.12f32, 0.52f32, 0.72f32, 0.14f32, 3u32, 0.006f32, 1.01f32, 1.04f32),
+        // 37: Cathode 98 (signature: retro 5th-gen PSX and CRT, Reinhard-Jodie)
+        37u32 => make_params(1.12f32, 0.30f32, 0.80f32, 0.96f32, 1.12f32, -0.06f32, 0.96f32, 0.92f32, 0.86f32, 0.28f32, 0.36f32, 0.56f32, 0.50f32, 0.54f32, 0.62f32, 0.62f32, 0.76f32, 0.72f32, 0.18f32, 0.52f32, 0.18f32, 0.34f32, 0.56f32, 0.30f32, 1u32, 0.002f32, 1.00f32, 1.02f32),
+        // 38: Ashen Hollow (signature: gothic blood moon, ACES)
+        38u32 => make_params(1.08f32, 0.46f32, 0.72f32, 0.52f32, 1.16f32, -0.10f32, 0.96f32, 0.42f32, 0.36f32, 0.22f32, 0.12f32, 0.16f32, 0.42f32, 0.18f32, 0.20f32, 0.66f32, 0.88f32, 1.05f32, 0.36f32, 0.86f32, 0.14f32, 0.08f32, 0.12f32, 0.32f32, 0u32, 0.0f32, 1.00f32, 1.04f32),
+        // 39: Halcyon 35mm (signature: analog cinema film, AgX)
+        39u32 => make_params(1.08f32, 0.42f32, 0.76f32, 1.00f32, 1.06f32, 0.22f32, 1.0f32, 0.90f32, 0.74f32, 0.24f32, 0.46f32, 0.68f32, 0.88f32, 0.82f32, 0.74f32, 0.30f32, 0.68f32, 0.64f32, 0.60f32, 0.70f32, 0.18f32, 0.42f32, 0.48f32, 0.22f32, 3u32, 0.012f32, 1.02f32, 1.02f32),
+        // 40: Diorama (signature: tilt-shift miniature toybox, PBR Neutral)
+        40u32 => make_params(0.92f32, 0.18f32, 1.05f32, 1.28f32, 1.10f32, 0.06f32, 1.0f32, 0.97f32, 0.90f32, 0.22f32, 0.58f32, 0.98f32, 0.84f32, 0.90f32, 0.98f32, 0.14f32, 0.74f32, 1.05f32, 0.26f32, 0.68f32, 0.16f32, 0.72f32, 0.94f32, 0.12f32, 5u32, 0.004f32, 1.00f32, 0.98f32),
+        // 41: Comic Pop (signature: graphic novel halftone, PBR Neutral)
+        41u32 => make_params(0.96f32, 0.14f32, 1.08f32, 1.40f32, 1.22f32, 0.04f32, 1.0f32, 0.96f32, 0.82f32, 0.12f32, 0.52f32, 0.98f32, 0.88f32, 0.92f32, 0.98f32, 0.12f32, 0.84f32, 0.86f32, 0.24f32, 0.64f32, 0.10f32, 0.62f32, 0.96f32, 0.08f32, 5u32, 0.004f32, 1.00f32, 1.00f32),
+        // 42: Prism (signature: iridescent pastel dreamcore, AgX)
+        42u32 => make_params(1.04f32, 0.32f32, 0.90f32, 1.22f32, 1.10f32, 0.08f32, 1.0f32, 0.92f32, 0.94f32, 0.52f32, 0.58f32, 0.98f32, 0.92f32, 0.82f32, 0.96f32, 0.18f32, 0.58f32, 0.58f32, 0.56f32, 0.72f32, 0.42f32, 0.80f32, 0.94f32, 0.08f32, 3u32, 0.004f32, 1.01f32, 1.02f32),
+        // 43: Mirage (signature: scorched desert cinema, AgX Punchy)
+        43u32 => make_params(1.04f32, 0.34f32, 0.86f32, 1.08f32, 1.16f32, 0.40f32, 1.0f32, 0.88f32, 0.66f32, 0.60f32, 0.48f32, 0.34f32, 0.90f32, 0.72f32, 0.46f32, 0.32f32, 0.92f32, 0.86f32, 0.84f32, 0.42f32, 0.12f32, 0.42f32, 0.48f32, 0.18f32, 4u32, -0.008f32, 0.98f32, 1.04f32),
+        // 44: Flashline (signature: competitive ultra-fast, PBR Neutral)
+        44u32 => make_params(1.06f32, 0.10f32, 1.18f32, 1.12f32, 1.05f32, 0.02f32, 1.0f32, 0.98f32, 0.94f32, 0.24f32, 0.56f32, 0.98f32, 0.84f32, 0.91f32, 0.99f32, 0.06f32, 0.46f32, 0.40f32, 0.14f32, 0.65f32, 0.22f32, 0.68f32, 0.90f32, 0.0f32, 5u32, 0.010f32, 1.01f32, 1.02f32),
         _ => make_params(1.0f32, 0.0f32, 1.5f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 0.47f32, 0.655f32, 1.0f32, 0.75f32, 0.84f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.25f32, 0.46f32, 0.89f32, 0.0f32, 1u32, 0.0f32, 1.0f32, 1.0f32),
     }
 }

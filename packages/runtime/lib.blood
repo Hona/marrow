@@ -1639,7 +1639,8 @@ priv fn write_telemetry_fields(
     raw_write_u32(frame_addr + wire.HF_MOD_COUNT, core.mod_count)
     raw_write_u32(frame_addr + wire.HF_QUARANTINED_COUNT, core.agent.traps.quarantined_count)
     raw_write_u64(frame_addr + wire.HF_DISPATCH_NS, dispatch_ns)
-    raw_write_u64(frame_addr + wire.HF_GPU_PASS_NS, core.gpu.last_gpu_ns)
+    let gpu_pass_ns: u64 = if core.shader_host.v2_host_ready { core.agent.last_gpu_ns } else { core.gpu.last_gpu_ns }
+    raw_write_u64(frame_addr + wire.HF_GPU_PASS_NS, gpu_pass_ns)
     raw_write_u32(frame_addr + wire.HF_CONTROL_PORT, core.agent.port)
     raw_write_u32(frame_addr + wire.HF_CLOCK_MODE, wire.get_u32_le(core.frame.bytes, wire.HF_CLOCK_MODE))
     raw_write_u32(frame_addr + wire.HF_STEP_REMAINING, core.agent.step_budget)
@@ -3727,14 +3728,18 @@ priv fn rt_bridge_marrow_screen_open() -> bool needs { RtC } {
     open
 }
 
+priv fn rt_shader_drawer_open(core: RuntimeCore) -> bool needs { RtC } {
+    core.shader_host.drawer_open && rt_shader_host_active(core)
+}
+
 priv fn rt_has_open_marrow_panel(core: RuntimeCore) -> bool needs { RtC } {
-    core.shader_host.drawer_open
+    rt_shader_drawer_open(core)
         || rt_bridge_marrow_screen_open()
 }
 
 priv fn rt_sync_agent_state_telemetry(mut core: RuntimeCore) needs { sys.SysC, RtC } {
     sync_agent_mod_health(mut core)
-    core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
+    rt_sync_agent_shader_telemetry(mut core)
     let was_synced: bool = core.agent.has_ring_counters
     let bh_md: u64 = bridge_handle()
     if bh_md != 0u64 {
@@ -3761,7 +3766,7 @@ priv fn rt_push_block_update_event(mut srv: agent.AgentServer, placed: bool, ev_
 }
 
 priv fn marrow_screen_consuming_keys(core: RuntimeCore, out_flags: u32) -> bool needs { RtC } {
-    core.shader_host.drawer_open
+    rt_shader_drawer_open(core)
         || rt_bridge_marrow_screen_open()
         || (out_flags & (wire.OUT_UNGRAB_CURSOR | wire.OUT_CANCEL_EVENT)) != 0u32
         || ui_has_focused_input()
@@ -3903,17 +3908,17 @@ priv fn apply_pack_and_knobs(
     if pack_idx >= 0i32 {
         let pidx: u32 = pack_idx.to_u32()
         if pidx >= gpu.BS_LOOK_PACK_ID_BASE && pidx < gpu.BS_LOOK_PACK_ID_BASE + gpu.BS_MAX_CUSTOM_LOOKS.to_u32() {
-            let _ok: bool = gpu.bs_select_custom_look(mut core.shader_host, pidx - gpu.BS_LOOK_PACK_ID_BASE, true)
+            let _ok: bool = gpu.bs_select_custom_look_ex(mut core.shader_host, pidx - gpu.BS_LOOK_PACK_ID_BASE, true, instant)
         } else {
             gpu.select_pack_logical(mut core.shader_host, pidx, true, instant)
         }
-        core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
     }
     let i: u64 = 0u64
     while i < knobs.len() {
         let _changed: bool = gpu.set_knob(mut core.shader_host, knobs[i].0, knobs[i].1)
         i += 1u64
     }
+    rt_sync_agent_shader_telemetry(mut core)
 }
 
 // Packed u64 agent mouse-button mirror state in g_mrt_slots[4] (0..3 are state.blood,
@@ -4338,6 +4343,11 @@ priv fn drain_agent_actions(
                     let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl35[0u64])
                     let _af: u64 = rt_flush_pending_audio(mut tb_sl35[0u64])
                     let _acf: u64 = rt_flush_pending_act_cancels(mut tb_sl35[0u64])
+                    if !rt_shader_host_active(core)
+                        && (core.shader_host.drawer_open || core.shader_host.peek_vanilla)
+                    {
+                        let _was_open: bool = rt_clear_bs_transient_ui(mut core, mut tb_sl35[0u64])
+                    }
                     rt_box_put<HostBridge>(tbh, move tb_bx35)
                 }
             }
@@ -4361,16 +4371,26 @@ priv fn drain_agent_actions(
 
     let pack_opt: Option<(u32, bool)> = agent.take_pending_pack(mut core.agent)
     let knobs: Vec<(str, f32)> = agent.take_pending_knobs(mut core.agent)
-    match pack_opt {
-        .Some((pidx, inst)) => {
-            let safe_pidx: i32 = if pidx <= I32_MAX_U32 { pidx.to_i32() } else { -1i32 }
-            apply_pack_and_knobs(mut core, safe_pidx, inst, knobs)
-        },
-        .None => {
-            if knobs.len() > 0u64 {
-                apply_pack_and_knobs(mut core, -1i32, false, knobs)
-            }
-        },
+    let act_pidx: i32 = match pack_opt {
+        .Some((pidx, _inst)) => if pidx <= I32_MAX_U32 { pidx.to_i32() } else { -1i32 },
+        .None => -1i32,
+    }
+    let act_inst: bool = match pack_opt {
+        .Some((_pidx, inst)) => inst,
+        .None => false,
+    }
+    if act_pidx >= 0i32 || knobs.len() > 0u64 {
+        apply_pack_and_knobs(mut core, act_pidx, act_inst, knobs)
+        let bh_pk: u64 = bridge_handle()
+        if bh_pk != 0u64 {
+            let b_pk_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_pk)
+            let b_pk_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_pk_bx)
+            rt_mirror_act_pack_and_knobs(mut core, mut b_pk_sl[0u64], act_pidx, knobs.view_of())
+            rt_box_put<HostBridge>(bh_pk, move b_pk_bx)
+        }
+        if act_pidx >= 0i32 {
+            mask_dirty = true
+        }
     }
 
     let configs: Vec<agent.ConfigUpdate> = agent.take_pending_configs(mut core.agent)
@@ -4388,6 +4408,7 @@ priv fn drain_agent_actions(
             && ck != CFG_TOOL_TABLE_REGION
             && ck != CFG_CLIENT_RECIPES_REGION
             && ck != CFG_BLOODSTREAM_GEOM_DRAWN
+            && ck != CFG_BLOODSTREAM_GPU_STATS
             && ck != CFG_GL_HOST_SHADOW_ADDR
             && rt_cfg_would_change(ck, cv)
         let rc: i32 = apply_config_inner(mut core, 0u64, move ck, move cv)
@@ -4605,6 +4626,16 @@ priv fn flush_bridge_outputs(
                 let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl38[0u64])
                 let _af: u64 = rt_flush_pending_audio(mut tb_sl38[0u64])
                 let _acf: u64 = rt_flush_pending_act_cancels(mut tb_sl38[0u64])
+                if !rt_shader_host_active(core)
+                    && (core.shader_host.drawer_open || core.shader_host.peek_vanilla)
+                {
+                    let _was_open: bool = rt_clear_bs_transient_ui(mut core, mut tb_sl38[0u64])
+                    let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, tb_sl38[0u64])
+                    if next_mask != core.active_hooks_mask {
+                        core.active_hooks_mask = next_mask
+                        dirty_hooks_changed = true
+                    }
+                }
                 rt_box_put<HostBridge>(bh, move tb_bx38)
             }
         }
@@ -4674,7 +4705,7 @@ priv fn rt_slot_is_enabled_and_unquarantined(core: RuntimeCore, slot: u32) -> bo
 // Returns true when the Tier-3 shader host is active: either a mounted "bloodstream" mod slot
 // (and its owning .clot/.bmod slot) is enabled and unquarantined, or (when no "bloodstream"
 // mod is mounted) standalone shader_host has active presets/packs or explicit bloodstream.enabled=true.
-priv fn rt_shader_host_active(core: RuntimeCore) -> bool needs { sys.SysC, RtC } {
+priv fn rt_shader_host_active(core: RuntimeCore) -> bool needs { RtC } {
     if !core.shader_host_enabled {
         return false
     }
@@ -4750,13 +4781,29 @@ priv fn rt_shader_pack_active(core: RuntimeCore) -> bool needs { sys.SysC, RtC }
 
 priv fn rt_compute_active_hooks(core: RuntimeCore, mods_meta: Vec<ModMeta>) -> u64 needs { sys.SysC, RtC } {
     let mask: u64 = compute_active_hooks(core, mods_meta)
-    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && rt_shader_host_active(core) {
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return mask
+    }
+    let out: u64 = if rt_shader_host_active(core) {
         mask | wire.HOOK_WORLD_POST
             | wire.HOOK_CLIENT_TICK
             | wire.HOOK_FRAME_BEGIN
             | wire.HOOK_FRAME_END
+    } else if core.shader_host.v2_host_ready
+        && (core.bsv2_was_active
+            || core.bsv2_was_trans_active
+            || core.shader_host.state_seq != core.bsv2_last_sent_seq
+            || core.shader_host.drawer_open)
+    {
+        mask | wire.HOOK_FRAME_BEGIN
     } else {
         mask
+    }
+    // Keep HOOK_HUD_2D armed for one frame to emit OUT_GRAB_CURSOR if the drawer closed while disabling/quarantining.
+    if core.shader_prev_drawer_open && !rt_shader_drawer_open(core) {
+        out | wire.HOOK_HUD_2D
+    } else {
+        out
     }
 }
 
@@ -4809,6 +4856,7 @@ priv fn rt_apply_shader_host_sync_out(mut core: RuntimeCore, mut b: HostBridge, 
     }
     if out.set_source_kind is .Some(sk) {
         b.config.insert("bloodstream.source_kind", sk.clone())
+        core.shader_cfg_seen.insert("bloodstream.source_kind", sk.clone())
     }
     if out.set_old_lighting_disabled is .Some(old_off) {
         b.config.insert("shader.old_lighting_disabled", if old_off { "1" } else { "0" })
@@ -4819,128 +4867,6 @@ priv fn rt_apply_shader_host_sync_out(mut core: RuntimeCore, mut b: HostBridge, 
     if out.schedule_rescan {
         core.shader_host.pending_shaderpacks_scan = true
     }
-}
-
-priv fn rt_sync_shader_host_cfg(
-    mut core: RuntimeCore,
-    mut b: HostBridge,
-) {
-    let raw_gb: str = match b.config.lookup("bloodstream.gbuffers_enabled") {
-        .Some(v) => v.trim().clone(),
-        .None => "",
-    }
-    if raw_gb != core.shader_host_last_gbuf_cfg {
-        core.shader_host_last_gbuf_cfg = raw_gb.clone()
-        let want_gb: bool = if raw_gb.len() == 0u64 {
-            false
-        } else {
-            parse_bool_cfg(raw_gb) ?? core.shader_host.pass_rt.gbuffers_enabled
-        }
-        let changed_gb: bool = core.shader_host.pass_rt.gbuffers_enabled != want_gb
-        gpu.pr_set_gbuffers_enabled(mut core.shader_host.pass_rt, want_gb)
-        if changed_gb && core.shader_host.pass_rt.ready {
-            core.shader_host_gbuf_dirty = true
-        }
-    }
-
-    let raw_zip_orig: str = match b.config.lookup("bloodstream.zip_pack") {
-        .Some(v) => v,
-        .None => "",
-    }
-    let zip_valid: bool = rt_is_valid_zip_pack_cfg(raw_zip_orig)
-    let raw_zip: str = if zip_valid {
-        raw_zip_orig.trim().clone()
-    } else {
-        core.shader_host_last_zip_cfg.clone()
-    }
-    let raw_prof: str = match b.config.lookup("bloodstream.zip_profile") {
-        .Some(v) => v,
-        .None => "",
-    }
-    let cur_sk: str = match b.config.lookup("bloodstream.source_kind") {
-        .Some(v) => v,
-        .None => "",
-    }
-    if zip_valid && raw_zip != core.shader_host_last_zip_cfg {
-        core.shader_host_last_zip_cfg = raw_zip.clone()
-        if gpu.apply_host_zip_config(mut core.shader_host, raw_zip.clone()) && raw_zip.len() == 0u64 {
-            core.shader_host_last_pack_cfg = ""
-            core.shader_host_last_look_cfg = ""
-        }
-    }
-    if raw_prof.trim().len() > 0u64 {
-        let cfg_in: gpu.ShaderHostConfigIn = gpu.ShaderHostConfigIn {
-            game_dir: core.game_dir.clone(),
-            raw_zip_pack: raw_zip_orig,
-            raw_pack: "",
-            raw_zip_profile: raw_prof,
-            raw_gbuffers_enabled: raw_gb,
-            cur_source_kind: cur_sk,
-            now_ns: 0u64,
-            dt_sec: 0.0f32,
-            frame_id: wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX),
-        }
-        let sync_out: gpu.ShaderHostSyncOut = gpu.sh_sync_config_inputs(mut core.shader_host, cfg_in)
-        rt_apply_shader_host_sync_out(mut core, mut b, sync_out)
-    }
-
-    let raw_pack: str = match b.config.lookup("bloodstream.pack") {
-        .Some(v) if v.trim().len() > 0u64 => v.trim().clone(),
-        _ => match b.config.lookup("pack") {
-            .Some(v) => v.trim().clone(),
-            .None => "",
-        },
-    }
-    if raw_pack != core.shader_host_last_pack_cfg {
-        core.shader_host_last_pack_cfg = raw_pack.clone()
-        if raw_zip.len() == 0u64
-            || (core.shader_host.active_zip_pack.is_none() && core.shader_host.pending_zip_pack_id.is_empty())
-        {
-            if parse_u32_strict(raw_pack) is .Some(pidx) {
-                let is_look_id: bool = pidx >= gpu.BS_LOOK_PACK_ID_BASE
-                    && pidx < gpu.BS_LOOK_PACK_ID_BASE + gpu.BS_MAX_CUSTOM_LOOKS.to_u32()
-                let pcnt: u32 = gpu.pack_count()
-                let safe_p: u32 = if is_look_id {
-                    pidx
-                } else if pcnt > 0u32 && pidx >= pcnt {
-                    pcnt - 1u32
-                } else {
-                    pidx
-                }
-                if safe_p != 0u32
-                    || (core.shader_host.active_zip_pack.is_none() && core.shader_host.pending_zip_pack_id.is_empty())
-                {
-                    let empty_k: Vec<(str, f32)> = Vec.new<(str, f32)>()
-                    apply_pack_and_knobs(mut core, safe_p.to_i32(), true, empty_k)
-                }
-            }
-        }
-    }
-    let raw_look: str = match b.config.lookup("bloodstream.look") {
-        .Some(v) => v.trim().clone(),
-        .None => "",
-    }
-    if raw_look != core.shader_host_last_look_cfg {
-        if raw_zip.len() == 0u64
-            || (core.shader_host.active_zip_pack.is_none() && core.shader_host.pending_zip_pack_id.is_empty())
-        {
-            if raw_look.is_empty() {
-                core.shader_host_last_look_cfg = ""
-                if core.shader_host.active_look.is_some() {
-                    gpu.select_pack_logical(mut core.shader_host, 0u32, true, true)
-                    core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
-                }
-            } else if gpu.bs_select_custom_look_by_id(mut core.shader_host, raw_look, true) {
-                core.shader_host_last_look_cfg = raw_look.clone()
-                core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
-            } else if core.shader_host_scanned {
-                core.shader_host_last_look_cfg = raw_look.clone()
-            }
-        }
-    }
-    let l_out: gpu.ShaderHostSyncOut = gpu.ShaderHostSyncOut.empty()
-    gpu.sh_collect_lighting_sync(mut core.shader_host, mut l_out)
-    rt_apply_shader_host_sync_out(mut core, mut b, l_out)
 }
 
 priv fn rt_sync_shader_host_tick(
@@ -4958,6 +4884,7 @@ priv fn rt_sync_shader_host_tick(
         }
         rt_box_put<HostBridge>(bh, move b_s_bx42)
     }
+    let did_scan: bool = false
     if need_scan && scan_gdir.len() > 0u64 {
         let _scanned: u32 = gpu.sh_autoscan_shaderpacks(mut core.shader_host, scan_gdir, std.sys.Clock.now())
         if bh != 0u64 {
@@ -4971,20 +4898,31 @@ priv fn rt_sync_shader_host_tick(
             }
         }
         core.shader_host_scanned = true
+        did_scan = true
     }
+    // Transitions step per frame on HOOK_FRAME_BEGIN; only fall back here for non-v2 tick-only callers.
     let dt: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
     let fid: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
-    if core.shader_host.transition.active && std.f32.is_finite(dt) && dt > 0.0f32 && core.shader_host.last_stepped_frame != fid {
-        core.shader_host.trans_progress = math.clamp01(gpu.step_transition(mut core.shader_host.transition, dt))
+    if !core.shader_host.v2_host_ready
+        && core.shader_host.transition.active
+        && std.f32.is_finite(dt)
+        && dt > 0.0f32
+        && core.shader_host.last_stepped_frame != fid
+    {
+        let _prog: f32 = gpu.bs_step_transition_frame(mut core.shader_host, dt)
         core.shader_host.last_stepped_frame = fid
     }
     if bh != 0u64 {
         let b_c_bx44: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_c_sl44: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_c_bx44)
-        rt_sync_shader_host_cfg(mut core, mut b_c_sl44[0u64])
+        if did_scan {
+            rt_publish_shader_catalog_lists(core.shader_host, mut b_c_sl44[0u64])
+        }
+        let fa_tick: u64 = core.frame_addr
+        let _synced_tick: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_c_sl44[0u64], fa_tick, did_scan)
         rt_box_put<HostBridge>(bh, move b_c_bx44)
     }
-    core.agent.active_pack = gpu.bs_active_pack_effective(core.shader_host)
+    rt_sync_agent_shader_telemetry(mut core)
     rt_flush_shader_host_logs(mut core)
 }
 
@@ -5063,6 +5001,14 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
         flush_pending_logs_from_bridge(mut core, mut b_sl45[0u64])
         if mask_dirty {
             sync_loader_mods_into_tables(mut core, mut b_sl45[0u64])
+            if !rt_shader_host_active(core)
+                && (core.shader_host.drawer_open || core.shader_host.peek_vanilla)
+            {
+                let _was_open: bool = rt_clear_bs_transient_ui(mut core, mut b_sl45[0u64])
+                if frame_addr != 0u64 {
+                    raw_write_u32(frame_addr + wire.HF_DRAWER_OPEN, 0u32)
+                }
+            }
             core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl45[0u64])
             core.active_caps_mask = compute_active_caps(core, b_sl45[0u64].mods)
             if frame_addr != 0u64 {
@@ -5083,6 +5029,9 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_AGENT_CLIENT_STATE_JSON
         || key == CFG_AGENT_SERVER_STATE_JSON
         || key == CFG_AGENT_HOST_SYNTH_INPUT
+        || key == CFG_BLOODSTREAM_GPU_STATS
+        || key == CFG_BLOODSTREAM_LOOKS_LIST
+        || key == CFG_BLOODSTREAM_ZIPS_LIST
     {
         return false
     }
@@ -5266,6 +5215,14 @@ priv fn dispatch_dynamic_mods_with(
             defer rt_box_put<HostBridge>(bh, move b_bx49)
             let b_sl49: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx49)
             sync_loader_mods_into_tables(mut core, mut b_sl49[0u64])
+            if !rt_shader_host_active(core)
+                && (core.shader_host.drawer_open || core.shader_host.peek_vanilla)
+            {
+                let _was_open: bool = rt_clear_bs_transient_ui(mut core, mut b_sl49[0u64])
+                if frame_addr != 0u64 {
+                    raw_write_u32(frame_addr + wire.HF_DRAWER_OPEN, 0u32)
+                }
+            }
             core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl49[0u64])
             core.active_caps_mask = compute_active_caps(core, b_sl49[0u64].mods)
         }
@@ -7695,6 +7652,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].shader_host_last_look_cfg = ""
     core_sl56[0u64].shader_host_gbuf_dirty = false
     core_sl56[0u64].shader_host_scanned = false
+    rt_reset_bsv2_session(mut core_sl56[0u64])
     gpu.BeamRenderer.clear(mut core_sl56[0u64].beams)
     gpu.BeamRenderer.clear(mut core_sl56[0u64].beams_alpha)
     core_sl56[0u64].lights.clear()
@@ -7865,10 +7823,14 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         core_sl56[0u64].shader_host_scanned = true
         rt_flush_shader_host_logs(mut core_sl56[0u64])
     }
-    if shader_host_on {
+    if (core_sl56[0u64].host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+        rt_publish_shader_catalog_lists(core_sl56[0u64].shader_host, mut b_sl58[0u64])
+    }
+    if shader_host_on || b_sl58[0u64].shader_cfg_dirty {
         rt_sync_shader_host_cfg(mut core_sl56[0u64], mut b_sl58[0u64])
         core_sl56[0u64].active_hooks_mask = rt_compute_active_hooks_for_bridge(core_sl56[0u64], b_sl58[0u64])
     }
+    rt_sync_agent_shader_telemetry(mut core_sl56[0u64])
     if shader_host_on
         && (core_sl56[0u64].host_flags & wire.HOST_FLAG_SERVER) == 0u32
         && gpu.sh_block_entity_lut_byte_len(core_sl56[0u64].shader_host) == 0u64
@@ -8008,6 +7970,9 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].shader_host_gbuf_dirty = false
     core_sl59[0u64].shader_host_scanned = false
     core_sl59[0u64].shader_host.drawer_open = false
+    core_sl59[0u64].shader_host.peek_vanilla = false
+    core_sl59[0u64].shader_host.v2_host_ready = false
+    rt_reset_bsv2_session(mut core_sl59[0u64])
     if core_sl59[0u64].frame_addr != 0u64 {
         if clear_shader_frame {
             raw_write_u32(core_sl59[0u64].frame_addr + wire.HF_GBUFFER_FBO, 0u32)
@@ -8124,6 +8089,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     world_mirror.clear_tool_table(mut core_sl59[0u64].world_mirror)
     world_mirror.clear_block_facts(mut b_sl62[0u64].world_mirror)
     world_mirror.clear_tool_table(mut b_sl62[0u64].world_mirror)
+    rt_clear_ephemeral_bs_bridge_cfg(mut b_sl62[0u64])
     if b_sl62[0u64].config.lookup(CFG_SHADER_BLOCK_STATES_REGION).is_some() {
         b_sl62[0u64].config.insert(CFG_SHADER_BLOCK_STATES_REGION.clone(), "")
     }
@@ -8366,6 +8332,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                 math.damp_exp(core.agent.fps_ewma, inst_fps, 8.0f32, dt_frame)
             }
         }
+        rt_step_bsv2_frame_begin(mut core, bh, frame_addr, t_start)
         rt_sync_bridge_pose_and_screen(core, true)
         rt_sync_agent_state_telemetry(mut core)
     } else if hook_bit == wire.HOOK_CLIENT_TICK {
@@ -8390,9 +8357,16 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             sync_bridge_from_core(mut core, false, false, frame_addr)
         }
 
-        if rt_shader_host_active(core) && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
-            rt_sync_shader_host_tick(mut core, bh)
-            rt_flush_shader_host_logs(mut core)
+        if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+            if rt_shader_host_active(core) {
+                rt_sync_shader_host_tick(mut core, bh)
+                rt_flush_shader_host_logs(mut core)
+            } else if bh != 0u64 {
+                let b_sd_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sd_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_sd_bx)
+                let _did_sd: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_sd_sl[0u64], frame_addr, false)
+                rt_box_put<HostBridge>(bh, move b_sd_bx)
+            }
         }
         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
@@ -8544,15 +8518,29 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         dyn_dispatched = true
     } else if hook_bit == wire.HOOK_WORLD_POST {
         maybe_init_gl(mut core, false)
-        if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && rt_shader_host_active(core) {
-            let l_fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
-            let l_fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
+        if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
             let l_routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
-            if rt_flush_mrhi_look(l_routes, core.shader_host, l_fbw, l_fbh) {
-                agent.record_draw_calls(mut core.agent, 1u32)
+            if core.shader_host.v2_host_ready {
+                let l_active: bool = rt_shader_host_active(core)
+                    && (gpu.bs_active_pack_effective(core.shader_host) != 0u32
+                        || (core.shader_host.transition.active && core.shader_host.transition.mode != 0u32))
+                if !core.bsv2_has_sent
+                    || core.shader_host.state_seq != core.bsv2_last_sent_seq
+                    || l_active != core.bsv2_was_active
+                {
+                    let _sent_wp: bool = rt_emit_bsv2_state(l_routes, mut core)
+                }
+            } else if rt_shader_host_active(core) {
+                let l_fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
+                let l_fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
+                if rt_flush_mrhi_look(l_routes, core.shader_host, l_fbw, l_fbh) {
+                    agent.record_draw_calls(mut core.agent, 1u32)
+                }
             }
         }
-        core.agent.last_gpu_ns = 0u64
+        if !core.shader_host.v2_host_ready {
+            core.agent.last_gpu_ns = 0u64
+        }
         rt_reset_gbuffer_frame_flags()
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_HUD_2D {
@@ -8605,6 +8593,18 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             rt_sync_bridge_pose_and_screen(core, true)
             let b_tm_bx67: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_tm_sl67: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_tm_bx67)
+            let _synced_h1: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_tm_sl67[0u64], frame_addr, false)
+            if core.shader_prev_drawer_open && !rt_shader_drawer_open(core) {
+                out_flags = (out_flags & (~wire.OUT_UNGRAB_CURSOR)) | wire.OUT_GRAB_CURSOR
+                core.shader_prev_drawer_open = false
+                let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_tm_sl67[0u64])
+                if next_mask != core.active_hooks_mask {
+                    core.active_hooks_mask = next_mask
+                    if frame_addr != 0u64 {
+                        write_active_mask(frame_addr, next_mask)
+                    }
+                }
+            }
             sync_bridge_mod_timings(core, mut b_tm_sl67[0u64])
             rt_box_put<HostBridge>(bh, move b_tm_bx67)
             dyn_dispatched = true
@@ -8647,7 +8647,6 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                 b_vm_sl69[0u64].mouse_buttons = vmouse_buttons
                 rt_box_put<HostBridge>(bh, move b_vm_bx69)
             }
-            let overlay_open: bool = false
             clear_dynamic_mod_context(hook_bit)
             out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
             dyn_dispatched = true
@@ -8667,11 +8666,26 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             write_right_excl_x(mut core, frame_addr, right_excl_x)
             let b_tm_bx71: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_tm_sl71: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_tm_bx71)
-            sync_bridge_mod_timings(core, mut b_tm_sl71[0u64])
-            rt_box_put<HostBridge>(bh, move b_tm_bx71)
+            let _synced_h2: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_tm_sl71[0u64], frame_addr, false)
+            let overlay_open: bool = rt_shader_drawer_open(core)
+            let released_drawer: bool = !overlay_open && core.shader_prev_drawer_open
             if overlay_open {
                 out_flags = (out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
+            } else if released_drawer {
+                out_flags = (out_flags & (~wire.OUT_UNGRAB_CURSOR)) | wire.OUT_GRAB_CURSOR
             }
+            core.shader_prev_drawer_open = overlay_open
+            if released_drawer {
+                let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_tm_sl71[0u64])
+                if next_mask != core.active_hooks_mask {
+                    core.active_hooks_mask = next_mask
+                    if frame_addr != 0u64 {
+                        write_active_mask(frame_addr, next_mask)
+                    }
+                }
+            }
+            sync_bridge_mod_timings(core, mut b_tm_sl71[0u64])
+            rt_box_put<HostBridge>(bh, move b_tm_bx71)
 
             let need_font_warn: bool = if !hud_hidden && uh != 0u64 {
                 let ctx_fw_bx72: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
@@ -8824,6 +8838,30 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         // returns, after spawn chunks may already be queued; HostCoreRuntime discards stale
         // prior-world records before loadLevel starts.
         rt_set_bridge_terrain_host_pass_active(bh, false)
+        let had_prev_drawer: bool = core.shader_prev_drawer_open
+        core.shader_prev_drawer_open = false
+        core.bsv2_has_sent = false
+        if bh != 0u64 {
+            let b_wl_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_wl_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_wl_bx)
+            let was_open_wl: bool = rt_clear_bs_transient_ui(mut core, mut b_wl_sl[0u64])
+            if was_open_wl || had_prev_drawer {
+                let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_wl_sl[0u64])
+                if next_mask != core.active_hooks_mask {
+                    core.active_hooks_mask = next_mask
+                    if frame_addr != 0u64 {
+                        write_active_mask(frame_addr, next_mask)
+                    }
+                }
+            }
+            rt_box_put<HostBridge>(bh, move b_wl_bx)
+        } else {
+            gpu.set_drawer_open(mut core.shader_host, false)
+            gpu.set_peek(mut core.shader_host, false)
+        }
+        if had_prev_drawer {
+            out_flags = (out_flags & (~wire.OUT_UNGRAB_CURSOR)) | wire.OUT_GRAB_CURSOR
+        }
         if rt_has_world_save_target(core) {
             commit_bridge_live_world(mut core)
             let had_pending_save: bool = core.dirty_save_since_ns != 0u64 || rt_has_pending_dirty_saves(core)
@@ -8857,6 +8895,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             }
         }
     } else if hook_bit == wire.HOOK_INPUT {
+        let drawer_open_before: bool = rt_shader_drawer_open(core)
         sync_bridge_from_core(mut core, false, true, frame_addr)
         let marrow_screen_before: bool = rt_bridge_marrow_screen_open()
         let bs_consumed: bool = false
@@ -8865,7 +8904,16 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         }
         dyn_dispatched = true
         out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
+        if bh != 0u64 {
+            let b_in_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_in_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_in_bx)
+            let _synced_in: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_in_sl[0u64], frame_addr, false)
+            rt_box_put<HostBridge>(bh, move b_in_bx)
+        }
         if input_escape_pressed {
+            if drawer_open_before && !rt_shader_drawer_open(core) {
+                out_flags = out_flags | wire.OUT_CANCEL_EVENT
+            }
             out_flags = out_flags | rt_finish_escape_press(mut core, marrow_screen_before, out_flags, true)
         }
         let shown_after: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)
@@ -8933,7 +8981,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         out_flags = out_flags | wire.OUT_QUIT
     }
     raw_write_u32(frame_addr + wire.HF_ACTIVE_PACK_IDX, gpu.bs_active_pack_effective(core.shader_host))
-    raw_write_u32(frame_addr + wire.HF_DRAWER_OPEN, if core.shader_host.drawer_open { 1u32 } else { 0u32 })
+    raw_write_u32(frame_addr + wire.HF_DRAWER_OPEN, if rt_shader_drawer_open(core) { 1u32 } else { 0u32 })
     rt_publish_shader_frame_handles(core.shader_host, frame_addr, rt_shader_host_active(core))
 
     let t_end: u64 = std.sys.Clock.now()
@@ -9731,31 +9779,79 @@ priv fn apply_config_inner(
             return -2i32
         }
         core.agent_port_hint = p
-    } else if key == "pack" || key == "bloodstream.pack" {
-        let .Some(p) = parse_u32_strict(val.trim()) else {
+    } else if key == CFG_BLOODSTREAM_GPU_STATS {
+        if !rt_apply_bs_gpu_stats(mut core, val) {
             return -2i32
         }
-        if p > I32_MAX_U32 {
+        let bh_gs: u64 = bridge_handle()
+        if bh_gs != 0u64 {
+            let b_gs_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_gs)
+            let b_gs_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_gs_bx)
+            b_gs_sl[0u64].config.insert(CFG_BLOODSTREAM_GPU_STATS.clone(), val.clone())
+            rt_box_put<HostBridge>(bh_gs, move b_gs_bx)
+        }
+        core.shader_cfg_seen.insert(CFG_BLOODSTREAM_GPU_STATS.clone(), val.trim().clone())
+        return 0i32
+    } else if key == "pack" || key == "bloodstream.pack" {
+        let trimmed_p: str = val.trim().clone()
+        let .Some(p) = rt_parse_pack_cfg_value(trimmed_p) else {
             return -2i32
         }
         if core.initialized {
-            core.shader_host_last_pack_cfg = val.trim().clone()
+            let inst_p: bool = if flags != 0u64 {
+                true
+            } else if key == "bloodstream.pack" {
+                let bh_pi: u64 = bridge_handle()
+                if bh_pi != 0u64 {
+                    let b_pi_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_pi)
+                    let b_pi_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_pi_bx)
+                    let pi: bool = rt_read_pack_instant_cfg(b_pi_sl[0u64], true)
+                    rt_box_put<HostBridge>(bh_pi, move b_pi_bx)
+                    pi
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+            core.shader_host_last_pack_cfg = move trimmed_p
             let empty_k: Vec<(str, f32)> = Vec.new<(str, f32)>()
-            apply_pack_and_knobs(mut core, p.to_i32(), flags != 0u64, empty_k)
+            apply_pack_and_knobs(mut core, p.to_i32(), inst_p, empty_k)
         } else {
             core.init_pack = p.to_i32()
+        }
+    } else if key == "bloodstream.profile" {
+        if gpu.parse_profile(val).is_none() {
+            return -2i32
+        }
+    } else if key.starts_with("bloodstream.knob.") && key.len() > 17u64 {
+        if has_ctrl_char(key) || parse_f32_finite(val).is_none() {
+            return -2i32
+        }
+    } else if key.starts_with("bloodstream.fx.") && key.len() > 15u64 {
+        if has_ctrl_char(key) || parse_bool_cfg(val).is_none() {
+            return -2i32
         }
     } else if key == "bloodstream.enabled" || key == "mod.bloodstream" {
         let .Some(on) = parse_bool_cfg(val) else {
             return -2i32
         }
-        core.shader_host_enabled = on
-        core.shader_host_explicit_on = on
+        if core.shader_host_enabled != on || core.shader_host_explicit_on != on {
+            core.shader_host_enabled = on
+            core.shader_host_explicit_on = on
+            gpu.bs_bump_state_seq(mut core.shader_host)
+        }
         if core.initialized {
             let bh_bs: u64 = bridge_handle()
             let b_bs_bx81: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_bs)
             let b_bs_sl81: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bs_bx81)
             sync_mod_tables(mut core, mut b_bs_sl81[0u64])
+            if !on {
+                let _was_open: bool = rt_clear_bs_transient_ui(mut core, mut b_bs_sl81[0u64])
+                if core.frame_addr != 0u64 {
+                    raw_write_u32(core.frame_addr + wire.HF_DRAWER_OPEN, 0u32)
+                }
+            }
             core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_bs_sl81[0u64])
             rt_box_put<HostBridge>(bh_bs, move b_bs_bx81)
             write_active_mask(core.frame_addr, core.active_hooks_mask)
@@ -10062,7 +10158,16 @@ priv fn apply_config_inner(
             return -2i32
         }
         if core.initialized {
-            let _ok: bool = gpu.set_knob(mut core.shader_host, kname, kv)
+            if gpu.set_knob(mut core.shader_host, kname, kv) {
+                let bh_kn: u64 = bridge_handle()
+                if bh_kn != 0u64 {
+                    let b_kn_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_kn)
+                    let b_kn_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_kn_bx)
+                    let one_k: [(str, f32); 1] = [(kname.clone(), kv)]
+                    rt_mirror_act_pack_and_knobs(mut core, mut b_kn_sl[0u64], -1i32, one_k)
+                    rt_box_put<HostBridge>(bh_kn, move b_kn_bx)
+                }
+            }
         } else if core.init_knobs.len() < MAX_INIT_KNOBS {
             core.init_knobs.push((kname, kv))
         } else {
@@ -10073,12 +10178,16 @@ priv fn apply_config_inner(
     if key == "bloodstream.zip_pack" && !rt_is_valid_zip_pack_cfg(val) {
         return 0i32
     }
-    let is_bs_cfg_key: bool = key == "bloodstream.zip_pack"
-        || key == "bloodstream.zip_profile"
-        || key == "bloodstream.gbuffers_enabled"
-        || key == "bloodstream.pack"
-        || key == "bloodstream.look"
+    let is_bs_cfg_key: bool = (key.starts_with("bloodstream.")
+        && key != CFG_BLOODSTREAM_GEOM_DRAWN
+        && key != CFG_BLOODSTREAM_LOOKS_LIST
+        && key != CFG_BLOODSTREAM_ZIPS_LIST)
         || key == "pack"
+    let clear_stale_look: bool = core.initialized
+        && (key == "bloodstream.pack" || key == "pack")
+        && core.shader_host.active_look.is_none()
+        && !core.shader_host_last_look_cfg.is_empty()
+    let is_bs_ephem: bool = rt_is_ephemeral_bs_key(key)
     let is_svc_caps_key: bool = key == CFG_HOST_SVC_CAPS_MASK
     let is_world_seed_key: bool = key == CFG_WORLD_SEED
     let is_game_dir_key: bool = key == "game_dir"
@@ -10087,7 +10196,9 @@ priv fn apply_config_inner(
     let bh: u64 = bridge_handle()
     let b_bx87: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl87: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx87)
-    let _ov: bool = b_sl87[0u64].mod_cfg.host_overrides.insert(key.clone())
+    if !is_bs_ephem {
+        let _ov: bool = b_sl87[0u64].mod_cfg.host_overrides.insert(key.clone())
+    }
     if is_svc_caps_key {
         b_sl87[0u64].sim.host_caps_mask = core.host_svc_caps_mask
     }
@@ -10131,24 +10242,35 @@ priv fn apply_config_inner(
             let _af_wd: u64 = rt_flush_pending_audio(mut b_sl87[0u64])
             rt_acts_cancel_all(mut b_sl87[0u64], true)
             let _ac_wd: u64 = rt_flush_pending_act_cancels(mut b_sl87[0u64])
+            let had_prev_wd: bool = core.shader_prev_drawer_open
+            core.shader_prev_drawer_open = false
+            let was_open_wd: bool = rt_clear_bs_transient_ui(mut core, mut b_sl87[0u64])
+            if core.initialized && (was_open_wd || had_prev_wd) {
+                if core.frame_addr != 0u64 {
+                    raw_write_u32(core.frame_addr + wire.HF_DRAWER_OPEN, 0u32)
+                }
+                let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_sl87[0u64])
+                if next_mask != core.active_hooks_mask {
+                    core.active_hooks_mask = next_mask
+                    if core.frame_addr != 0u64 {
+                        write_active_mask(core.frame_addr, next_mask)
+                    }
+                }
+            }
         }
     }
     rt_hud_refresh_cfg_key(mut b_sl87[0u64], key, val)
     b_sl87[0u64].config.insert(key, val)
+    if clear_stale_look {
+        b_sl87[0u64].config.insert("bloodstream.look", "")
+        core.shader_host_last_look_cfg = ""
+    }
     if is_bs_cfg_key {
+        b_sl87[0u64].shader_cfg_dirty = true
         write_terrain_draw_pass_mask(mut core, if core.initialized { core.frame_addr } else { 0u64 }, 0u32)
         if core.initialized {
-            if rt_shader_host_active(core) {
-                rt_sync_shader_host_cfg(mut core, mut b_sl87[0u64])
-            } else {
-                rt_sync_shader_host_cfg(mut core, mut b_sl87[0u64])
-                if rt_shader_host_active(core) {
-                    core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl87[0u64])
-                    if core.frame_addr != 0u64 {
-                        write_active_mask(core.frame_addr, core.active_hooks_mask)
-                    }
-                }
-            }
+            let fa_cfg: u64 = core.frame_addr
+            let _synced_cfg: bool = rt_sync_shader_cfg_and_mask(mut core, mut b_sl87[0u64], fa_cfg, true)
         }
     }
     rt_box_put<HostBridge>(bh, move b_bx87)
@@ -10241,6 +10363,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_TOOL_TABLE_REGION
         && key != CFG_CLIENT_RECIPES_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
+        && key != CFG_BLOODSTREAM_GPU_STATS
         && key != CFG_GL_HOST_SHADOW_ADDR
         && rt_cfg_would_change(key, val)
     let rc: i32 = apply_config_inner(mut core_sl89[0u64], flags, move key, move val)

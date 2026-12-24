@@ -533,6 +533,8 @@ pub struct HostBridge {
     pub config: Map<str, str>
     /// Per-mod persistent configuration tracker for `<game_dir>/config/<mod_id>.bcfg`.
     pub mod_cfg: ModCfgStore
+    /// `true` when any `bloodstream.*` config key changed and awaits `rt_sync_shader_host_cfg`.
+    pub shader_cfg_dirty: bool
     /// Compact metadata for loaded mods (`0..mod_count`).
     pub mods: Vec<ModMeta>
     /// Queued log entries flushed into `AgentServer` after each hook.
@@ -1092,6 +1094,22 @@ pub struct RuntimeCore {
     pub shader_host_gbuf_dirty: bool
     /// `true` once boot `shaderpacks/` autoscan completed for the current `game_dir`.
     pub shader_host_scanned: bool
+    /// Last trimmed values synced from `HostBridge.config` for `bloodstream.*` keys.
+    pub shader_cfg_seen: Map<str, str>
+    /// Latest `bloodstream.gpu_stats` CSV telemetry string reported by the host.
+    pub shader_gpu_stats: str
+    /// Last `shader_host.state_seq` transmitted in a `BSV2` `CMD_MRHI_RESOURCE` packet.
+    pub bsv2_last_sent_seq: u32
+    /// `true` once at least one `BSV2` packet has been transmitted in this session.
+    pub bsv2_has_sent: bool
+    /// `true` when the last transmitted `BSV2` packet had `ACTIVE` or `TRANS_ACTIVE` set.
+    pub bsv2_was_active: bool
+    /// `true` when the last transmitted `BSV2` packet had `TRANS_ACTIVE` set (for falling-edge emit).
+    pub bsv2_was_trans_active: bool
+    /// Previous `HOOK_HUD_2D` value of `shader_host.drawer_open` for `OUT_GRAB_CURSOR` edge detection.
+    pub shader_prev_drawer_open: bool
+    /// Monotonic nanosecond timestamp of the last `HOOK_FRAME_BEGIN` shader transition step.
+    pub shader_last_frame_ns: u64
 }
 
 /// Constructs an empty `wire.HostFrame`.
@@ -1169,6 +1187,7 @@ pub fn HostBridge.new() -> HostBridge {
         active_mod_id: "runtime",
         config: Map.new<str, str>(),
         mod_cfg: ModCfgStore.new(),
+        shader_cfg_dirty: false,
         mods: default_mod_metas(),
         pending_logs: Vec.new<PendingLog>(),
         pending_toggles: Vec.new<(u32, bool)>(),
@@ -2070,6 +2089,14 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         shader_host_last_look_cfg: "",
         shader_host_gbuf_dirty: false,
         shader_host_scanned: false,
+        shader_cfg_seen: Map.new<str, str>(),
+        shader_gpu_stats: "",
+        bsv2_last_sent_seq: 0u32,
+        bsv2_has_sent: false,
+        bsv2_was_active: false,
+        bsv2_was_trans_active: false,
+        shader_prev_drawer_open: false,
+        shader_last_frame_ns: 0u64,
     }
     core.shader_host.active_pack = 0u32
     core.shader_host.committed_pack = 0u32
@@ -7858,6 +7885,9 @@ pub fn mod_cfg_record_set(mut store: ModCfgStore, mod_id: str, subkey: str, val:
     if !is_valid_mod_cfg_id(mod_id) || !is_valid_mod_cfg_key(subkey) || !is_valid_mod_cfg_val(val) {
         return false
     }
+    if mod_id == "bloodstream" && rt_is_ephemeral_bs_subkey(subkey) {
+        return false
+    }
     let .Some(idx) = mod_cfg_find_or_add_bucket(mut store, mod_id) else {
         return false
     }
@@ -7922,7 +7952,8 @@ pub fn load_mod_bcfg(game_dir: str, mod_id: str, mut b: HostBridge) -> u32 needs
     while i < doc.entries.len() {
         let k: str = doc.entries[i].key.clone()
         let v: str = doc.entries[i].value.clone()
-        if is_valid_mod_cfg_key(k) && is_valid_mod_cfg_val(v) {
+        let skip_ephem: bool = mod_id == "bloodstream" && rt_is_ephemeral_bs_subkey(k)
+        if !skip_ephem && is_valid_mod_cfg_key(k) && is_valid_mod_cfg_val(v) {
             if !b.mod_cfg.buckets[idx].entries.contains(k)
                 && b.mod_cfg.buckets[idx].entries.len() < MOD_CFG_MAX_ENTRIES_PER_MOD
             {
@@ -7935,6 +7966,9 @@ pub fn load_mod_bcfg(game_dir: str, mod_id: str, mut b: HostBridge) -> u32 needs
             }
         }
         i += 1u64
+    }
+    if mod_id == "bloodstream" && applied > 0u32 {
+        b.shader_cfg_dirty = true
     }
     applied
 }

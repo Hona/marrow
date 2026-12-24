@@ -2241,6 +2241,8 @@ public final class HostCoreRuntime {
         int rc = backend.setConfig(flags, key, safeVal);
         if (rc < 0) {
             diagRing.warn("CONFIG_REJECTED", "setConfig rejected key='" + key + "' rc=" + rc);
+        } else if (initialized && !shutdownDone && hostFrame != null) {
+            syncHooksMask();
         }
         return rc;
     }
