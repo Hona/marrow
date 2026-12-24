@@ -1551,6 +1551,9 @@ pub shareable service Audio {
 /// Service `14` (`abi_vtable.SVC_MIC`, client-only, `.Mic`): 48 kHz mono signed 16-bit PCM
 /// microphone capture backed by OpenAL `ALC11`.
 ///
+/// New samples arrive every frame. Unplugging the device sets `mic_state` to `MIC_FAILED`; call
+/// `mic_open` again to retry.
+///
 /// Never provided to `.Server` hooks. Holds are reference-counted per mod slot with independent
 /// per-mod read cursors over a bounded ring buffer (`MIC_RING_SAMPLES`). A mod's hold is released
 /// automatically on quarantine, hot reload, disable, unload, world close, and shutdown. Headless

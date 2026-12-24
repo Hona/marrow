@@ -3529,7 +3529,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.syncScreenOpenFlag(mc);
         ad.syncMenuMirror(mc);
-        ad.audio.syncBeforeTick(mc);
+        ad.audio.syncBeforeHooks(mc);
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, mc.player != null ? liveEntityId(mc.player.getId()) : 0L);
@@ -3930,6 +3930,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad != null) {
             ad.syncViewport(ad.client);
             ad.syncScreenOpenFlag(ad.client);
+            ad.audio.syncBeforeHooks(ad.client);
             ad.syncLogicalInput(ad.client);
             ad.worldBridge.syncCamera(ad.client, ad.runtime.renderFrameSync());
             ad.runtime.onFrameBegin(ad.client);

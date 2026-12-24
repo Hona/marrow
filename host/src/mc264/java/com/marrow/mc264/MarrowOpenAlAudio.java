@@ -11,11 +11,14 @@ import java.util.HashMap;
 import java.util.List;
 import net.minecraft.client.Minecraft;
 import net.minecraft.sounds.SoundSource;
+import org.lwjgl.openal.AL;
 import org.lwjgl.openal.AL10;
 import org.lwjgl.openal.AL11;
 import org.lwjgl.openal.ALC10;
 import org.lwjgl.openal.ALC11;
+import org.lwjgl.openal.ALCapabilities;
 import org.lwjgl.openal.ALUtil;
+import org.lwjgl.openal.EXTDisconnect;
 
 /**
  * Direct-typed OpenAL/ALC11 host bridge for client-only {@code marrow.Audio} and
@@ -26,7 +29,7 @@ import org.lwjgl.openal.ALUtil;
  * {@code -Dmarrow.mic.wav=<file>} property feeds a 48 kHz mono PCM16 WAV file in headless runs.
  */
 final class MarrowOpenAlAudio {
-    private static final int DEVICE_POLL_INTERVAL_TICKS = 40;
+    private static final long DEVICE_POLL_INTERVAL_NANOS = 2_000_000_000L;
     private static final int MAX_CMDS_PER_DRAIN = 256;
     private static final int CAPTURE_RING_SAMPLES = AudioBridgeCodec.SAMPLE_RATE;
     private static final int CAPTURE_CHUNK_SAMPLES = 1024;
@@ -67,14 +70,15 @@ final class MarrowOpenAlAudio {
     private final byte[] mirrorBuf = new byte[AudioBridgeCodec.MAM1_MAX_RECORD_BYTES];
     private final short[] captureScratch = new short[CAPTURE_CHUNK_SAMPLES];
 
-    private long boundAlContext;
+    private Object boundAlContext;
     private float lastVanillaVoiceVol = -1.0f;
     private boolean hadWorld;
-    private int devicePollTicks;
+    private long lastDevicePollNanos;
     private List<String> lastDevices = Collections.emptyList();
     private boolean devicesPublished;
 
     private long captureDevice;
+    private boolean captureCanDisconnect;
     private String captureDeviceLabel = "";
     private int micState = AudioBridgeCodec.MIC_CLOSED;
 
@@ -92,11 +96,12 @@ final class MarrowOpenAlAudio {
     }
 
     /**
-     * Runs on the client thread before {@code runtime.onClientTick}: ensures the sideband rings
-     * are published, detects world close, refreshes capture devices, polls microphone samples,
-     * and publishes monotonic stream playback progress.
+     * Runs on the client thread before {@code runtime.onClientTick} and {@code runtime.onFrameBegin}:
+     * ensures the sideband rings are published, detects world close, refreshes capture devices, polls
+     * microphone samples, and publishes monotonic stream playback progress. Running every frame keeps
+     * microphone samples and playback progress a frame old at most, instead of a whole 50 ms tick.
      */
-    void syncBeforeTick(Minecraft mc) {
+    void syncBeforeHooks(Minecraft mc) {
         if (mc == null || !runtime.isInitialized() || runtime.isDedicatedServer()) {
             return;
         }
@@ -119,11 +124,12 @@ final class MarrowOpenAlAudio {
             return;
         }
 
-        long ctx = currentAlContext();
+        Object ctx = currentAlContext();
         handleContextChange(ctx);
-        if (ctx != 0L) {
-            if (!devicesPublished || ++devicePollTicks >= DEVICE_POLL_INTERVAL_TICKS) {
-                devicePollTicks = 0;
+        if (ctx != null) {
+            long now = System.nanoTime();
+            if (!devicesPublished || now - lastDevicePollNanos >= DEVICE_POLL_INTERVAL_NANOS) {
+                lastDevicePollNanos = now;
                 refreshCaptureDevices();
             }
             float voiceVol = readVanillaVoiceVolume(mc);
@@ -148,7 +154,7 @@ final class MarrowOpenAlAudio {
             return;
         }
         boolean real = allowRealAudio();
-        long ctx = 0L;
+        Object ctx = null;
         boolean ctxChecked = false;
         float voiceVol = -1.0f;
 
@@ -170,13 +176,13 @@ final class MarrowOpenAlAudio {
                 ctxChecked = true;
             }
             switch (cmd.op()) {
-                case AudioBridgeCodec.MAU1_OP_STREAM_OPEN -> handleStreamOpen(cmd.streamId(), real && ctx != 0L, voiceVol);
-                case AudioBridgeCodec.MAU1_OP_STREAM_WRITE -> handleStreamWrite(cmd.streamId(), cmd.pcm(), real, ctx != 0L, voiceVol);
-                case AudioBridgeCodec.MAU1_OP_STREAM_PLACE -> handleStreamPlace(cmd, real && ctx != 0L, voiceVol);
-                case AudioBridgeCodec.MAU1_OP_STREAM_CLOSE -> handleStreamClose(cmd.streamId(), real && ctx != 0L);
+                case AudioBridgeCodec.MAU1_OP_STREAM_OPEN -> handleStreamOpen(cmd.streamId(), real && ctx != null, voiceVol);
+                case AudioBridgeCodec.MAU1_OP_STREAM_WRITE -> handleStreamWrite(cmd.streamId(), cmd.pcm(), real, ctx != null, voiceVol);
+                case AudioBridgeCodec.MAU1_OP_STREAM_PLACE -> handleStreamPlace(cmd, real && ctx != null, voiceVol);
+                case AudioBridgeCodec.MAU1_OP_STREAM_CLOSE -> handleStreamClose(cmd.streamId(), real && ctx != null);
                 case AudioBridgeCodec.MAU1_OP_MIC_OPEN -> handleMicOpen(cmd.device(), real);
                 case AudioBridgeCodec.MAU1_OP_MIC_CLOSE -> closeCapture("mod release");
-                case AudioBridgeCodec.MAU1_OP_CLOSE_ALL -> closeAll(real && ctx != 0L, "runtime close_all");
+                case AudioBridgeCodec.MAU1_OP_CLOSE_ALL -> closeAll(real && ctx != null, "runtime close_all");
                 default -> runtime.diagnostics().warn("AUDIO_CMD_BAD", "Unknown MAU1 op=" + cmd.op());
             }
         }
@@ -184,7 +190,7 @@ final class MarrowOpenAlAudio {
 
     /** Closes all playback streams and microphone capture when the client leaves a world. */
     void onWorldClosed() {
-        boolean hasCtx = allowRealAudio() && currentAlContext() != 0L;
+        boolean hasCtx = allowRealAudio() && currentAlContext() != null;
         closeAll(hasCtx, "world closed");
         runtime.clearAudioCmdRing();
         int len = AudioBridgeCodec.encodeResetAll(mirrorBuf);
@@ -195,21 +201,27 @@ final class MarrowOpenAlAudio {
 
     /** Closes all playback streams and microphone capture on adapter teardown or client shutdown. */
     void shutdown() {
-        boolean hasCtx = allowRealAudio() && currentAlContext() != 0L;
+        boolean hasCtx = allowRealAudio() && currentAlContext() != null;
         closeAll(hasCtx, "shutdown");
         runtime.clearAudioCmdRing();
-        boundAlContext = 0L;
+        boundAlContext = null;
         hadWorld = false;
         devicesPublished = false;
         lastDevices = Collections.emptyList();
     }
 
-    private static long currentAlContext() {
+    /**
+     * Returns an object identifying the current OpenAL context, or {@code null} when there is none.
+     *
+     * <p>The game creates new {@link ALCapabilities} with every context. The context address is no
+     * identity: a new context often gets the address of the one just destroyed.
+     */
+    private static Object currentAlContext() {
         try {
-            return ALC10.alcGetCurrentContext();
+            return ALC10.alcGetCurrentContext() != 0L ? AL.getCapabilities() : null;
         } catch (Throwable t) {
             // OpenAL native library may not be loaded yet during early boot.
-            return 0L;
+            return null;
         }
     }
 
@@ -220,7 +232,7 @@ final class MarrowOpenAlAudio {
         return mc.options.getFinalSoundSourceVolume(SoundSource.VOICE);
     }
 
-    private void handleContextChange(long ctx) {
+    private void handleContextChange(Object ctx) {
         if (ctx == boundAlContext) {
             return;
         }
@@ -264,6 +276,8 @@ final class MarrowOpenAlAudio {
         AL10.alSourcef(src, AL10.AL_PITCH, 1.0f);
         // Distance falloff is controlled by the mod through gain; OpenAL still pans via Listener.
         AL10.alSourcef(src, AL10.AL_ROLLOFF_FACTOR, 0.0f);
+        // OpenAL caps a source at gain 1 unless told otherwise.
+        AL10.alSourcef(src, AL10.AL_MAX_GAIN, AudioBridgeCodec.MAX_GAIN);
         applyPlacement(st, voiceVol);
     }
 
@@ -513,6 +527,7 @@ final class MarrowOpenAlAudio {
         }
         ALC11.alcCaptureStart(dev);
         captureDevice = dev;
+        captureCanDisconnect = ALC10.alcIsExtensionPresent(dev, "ALC_EXT_disconnect");
         captureDeviceLabel = label;
         runtime.diagnostics().info("MIC_OPEN", "Microphone opened: " + label + " (48000 Hz mono PCM16)");
         setMicState(AudioBridgeCodec.MIC_LIVE);
@@ -533,6 +548,12 @@ final class MarrowOpenAlAudio {
             }
             avail -= take;
             loops++;
+        }
+        if (captureCanDisconnect
+            && ALC10.alcGetInteger(captureDevice, EXTDisconnect.ALC_CONNECTED) == ALC10.ALC_FALSE) {
+            runtime.diagnostics().warn("MIC_LOST", "Microphone disconnected: " + captureDeviceLabel);
+            closeCapture("device lost");
+            setMicState(AudioBridgeCodec.MIC_FAILED);
         }
     }
 
