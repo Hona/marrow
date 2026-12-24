@@ -120,7 +120,11 @@ test "hook_required_caps covers all 46 hooks and matches canonical Cap Gate" {
     assert caps_to_svc_mask(CAP_AUDIO) == (SVC_BIT_CORE | SVC_BIT_AUDIO)
     assert caps_to_svc_mask(CAP_MIC) == (SVC_BIT_CORE | SVC_BIT_MIC)
     assert caps_to_svc_mask(CAP_FILES) == (SVC_BIT_CORE | SVC_BIT_FILES)
-    assert caps_to_svc_mask(CAP_ENGINE_MASK) == 0xFFFFu64
+    assert caps_to_svc_mask(CAP_CACHE) == (SVC_BIT_CORE | SVC_BIT_CACHE)
+    // CAP_FS (1 << 16) must never alias SVC_BIT_CACHE (1 << 16).
+    assert caps_to_svc_mask(CAP_FS) == SVC_BIT_CORE
+    assert caps_to_svc_mask(CAP_HOST_MASK) == SVC_BIT_CORE
+    assert caps_to_svc_mask(CAP_ENGINE_MASK) == 0x0001_FFFFu64
     let save_svcs: Vec<str> = cap_service_names(CAP_SAVE)
     assert save_svcs.len() == 2u64
     assert save_svcs[0u64] == "marrow.Core"
@@ -131,7 +135,7 @@ test "hook_required_caps covers all 46 hooks and matches canonical Cap Gate" {
     assert hud_svcs[1u64] == "marrow.Ui"
 
     let all_svcs: Vec<str> = cap_service_names(CAP_ENGINE_MASK)
-    assert all_svcs.len() == 16u64
+    assert all_svcs.len() == 17u64
     assert all_svcs[5u64] == "marrow.Ui"
     assert all_svcs[6u64] == "marrow.Gpu"
     assert all_svcs[10u64] == "marrow.Data"
@@ -140,6 +144,7 @@ test "hook_required_caps covers all 46 hooks and matches canonical Cap Gate" {
     assert all_svcs[13u64] == "marrow.Audio"
     assert all_svcs[14u64] == "marrow.Mic"
     assert all_svcs[15u64] == "marrow.Files"
+    assert all_svcs[16u64] == "marrow.Cache"
     let si: u64 = 0u64
     let round_mask: u64 = 0u64
     while si < all_svcs.len() {
@@ -151,7 +156,7 @@ test "hook_required_caps covers all 46 hooks and matches canonical Cap Gate" {
         }
         si += 1u64
     }
-    assert round_mask == 0xFFFFu64
+    assert round_mask == 0x0001_FFFFu64
 
     assert svc_bit_from_name("marrow.Host").is_none()
     assert svc_bit_from_name("marrow.UiV2").is_none()
@@ -587,7 +592,7 @@ test "emit_bmod_entry_shim matches dynload.c and abi_vtable contract" {
     assert shim.contains("pub const BMOD_ABI_VERSION: u32 = 4u32")
     assert shim.contains("    0x31u8, 0x54u8, 0x56u8, 0x4du8, 0x04u8, 0x00u8, 0x00u8, 0x00u8,")
     assert shim.contains("pub const BMOD_HEADER_SIZE: u32 = 88u32")
-    assert shim.contains("pub const BMOD_VTABLE_SIZE: u32 = 192u32")
+    assert shim.contains("pub const BMOD_VTABLE_SIZE: u32 = 200u32")
     assert shim.contains("pub const BMOD_HOOKS_MASK: u64 = 0x0000000000000044u64")
     assert shim.contains("pub const BMOD_MANIFEST_CAPS: u64 = 0x0000000000000010u64")
     assert shim.contains("pub const BMOD_CAPS_REQUIRED: u64 = 0x0000000000000021u64")
@@ -848,7 +853,7 @@ test "codegen shims block identifier and sandbox escape on hostile inputs" {
     // C11 trampoline guards against u64 pointer wraparound and null pointers with non-zero lengths.
     let tramp: str = emit_bmod_tramp_c()
     assert tramp.contains("UINT64_MAX - 32u")
-    assert tramp.contains("UINT64_MAX - 192u")
+    assert tramp.contains("UINT64_MAX - 200u")
     assert tramp.contains("in_n > 0u && in_p == NULL")
     assert tramp.contains("out_n > 0u && out_p == NULL")
 
@@ -1562,6 +1567,7 @@ test "hook side masks match canonical wire ABI and SDK schemas and scope generat
     let srv_shim: str = emit_bmod_entry_shim("both", HOOK_SERVER_TICK, CAP_ENGINE_MASK, [])
     assert srv_shim.contains("marrow.WorldWrite = marrow.BmodWorldWriteLayer(ctx)")
     assert srv_shim.contains("marrow.Admin = marrow.BmodAdminLayer(ctx)")
+    assert srv_shim.contains("marrow.Cache = marrow.BmodCacheLayer(ctx)")
     assert !srv_shim.contains("marrow.Ui =")
     assert !srv_shim.contains("marrow.Gpu =")
     assert !srv_shim.contains("marrow.Input =")
@@ -1581,6 +1587,7 @@ test "hook side masks match canonical wire ABI and SDK schemas and scope generat
     assert cli_shim.contains("marrow.Audio = marrow.BmodAudioLayer(ctx)")
     assert cli_shim.contains("marrow.Mic = marrow.BmodMicLayer(ctx)")
     assert cli_shim.contains("marrow.Files = marrow.BmodFilesLayer(ctx)")
+    assert cli_shim.contains("marrow.Cache = marrow.BmodCacheLayer(ctx)")
     assert !cli_shim.contains("marrow.WorldWrite =")
     assert !cli_shim.contains("marrow.Admin =")
 
@@ -1591,6 +1598,16 @@ test "hook side masks match canonical wire ABI and SDK schemas and scope generat
     let save_srv: str = emit_bmod_entry_shim("cfg", HOOK_SERVER_TICK, CAP_SAVE, [])
     assert save_srv.contains("marrow.Save = marrow.BmodSaveLayer(ctx)")
     assert !save_srv.contains("marrow.WorldWrite =")
+
+    // CAP_CACHE grants marrow.Cache on both .Client and .Server hooks without Save or host caps.
+    let cache_cli: str = emit_bmod_entry_shim("lod", HOOK_HUD_2D, CAP_CACHE, [])
+    assert cache_cli.contains("marrow.Cache = marrow.BmodCacheLayer(ctx)")
+    assert !cache_cli.contains("marrow.Save =")
+    let cache_srv: str = emit_bmod_entry_shim("lod", HOOK_SERVER_TICK, CAP_CACHE, [])
+    assert cache_srv.contains("marrow.Cache = marrow.BmodCacheLayer(ctx)")
+    assert !cache_srv.contains("marrow.Files =")
+    let fs_only: str = emit_bmod_entry_shim("fs", HOOK_INIT, CAP_FS, [])
+    assert !fs_only.contains("marrow.Cache =")
 }
 
 test "manifest parses sdk field and check_sdk_compat rejects mismatched SDK ranges cleanly" {

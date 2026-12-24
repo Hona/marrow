@@ -243,6 +243,126 @@ pub shareable extern service SysC {
     ) -> i64 = "msys_files_read"
 
     // -----------------------------------------------------------------------
+    // Async, symlink-refusing, CRC-32-checked per-world mod cache (msys_cache_*)
+    // -----------------------------------------------------------------------
+
+    /// Creates a new `MCH1` mod-cache store handle (lazy 1-thread low-priority I/O worker,
+    /// 4 MiB stack). Returns a non-zero generation-tagged handle, or `0` on failure.
+    fn msys_cache_create() -> u64 = "msys_cache_create"
+
+    /// Drains queued writes, flushes dirty shards, and joins the worker within `timeout_ms`.
+    /// Returns `0` when cleanly joined, `-1` on invalid handle, or `-2` if the timeout expired
+    /// (in which case the worker detaches and frees the store once its active I/O returns).
+    fn msys_cache_destroy(handle: u64, timeout_ms: u32) -> i32 = "msys_cache_destroy"
+
+    /// Sets the total cache quota (when `mod_id` is empty) or a per-`(mod, world)` quota
+    /// in bytes, clamped to `0..=64 GiB`. Returns `0` on success, `-1` on invalid handle,
+    /// or `-2` on invalid `mod_id`.
+    fn msys_cache_set_quota(handle: u64, mod_id: [u8], quota_bytes: u64) -> i32 = "msys_cache_set_quota"
+
+    /// Overrides the minimum free disk space threshold in bytes (default `2 GiB`) checked
+    /// before every `put` write. Returns `0` on success or `-1` on invalid handle.
+    fn msys_cache_set_min_free_bytes(handle: u64, min_free_bytes: u64) -> i32 = "msys_cache_set_min_free_bytes"
+
+    /// Submits an async `MCH1` cache operation (`op_flags & 0xFF`: `1=get`, `2=put`, `3=delete`,
+    /// `7=clear`, `8=flush`; bit `8` marks `clear` as namespace-scoped). Returns a non-zero
+    /// request ID, or `0` on invalid input, oversized payload (`> 4 MiB`), or queue backpressure.
+    fn msys_cache_submit(
+        handle: u64,
+        owner_slot: u32,
+        op_flags: u32,
+        game_dir: [u8],
+        mod_id: [u8],
+        world_key: [u8],
+        world_epoch: u64,
+        ns: u64,
+        key: u64,
+        data: [u8],
+    ) -> u64 = "msys_cache_submit"
+
+    /// Dequeues up to `max_items` completed 24-byte little-endian `CacheDone` records for
+    /// `(owner_slot, mod_id)` into `out`, returning the number of records written.
+    fn msys_cache_poll(
+        handle: u64,
+        owner_slot: u32,
+        mod_id: [u8],
+        max_items: u32,
+        mut out: [u8],
+    ) -> u32 = "msys_cache_poll"
+
+    /// Copies and frees the unclaimed `get` payload for `req_id` owned by `(owner_slot, mod_id)`.
+    /// Writes the payload length to `total_len_out` when found. Returns byte length (`>= 0`),
+    /// `-1` if missing, or `-4` if `out` is too small (leaving the buffer unclaimed).
+    fn msys_cache_take(
+        handle: u64,
+        owner_slot: u32,
+        mod_id: [u8],
+        req_id: u64,
+        mut out: [u8],
+        mut total_len_out: u64,
+    ) -> i64 = "msys_cache_take"
+
+    /// Copies and frees the unclaimed `get` payload directly into raw address `dst_addr`
+    /// (`dst_cap` bytes), avoiding an intermediate runtime heap buffer. Returns byte length
+    /// (`>= 0`), `-1` if missing or invalid address, or `-4` if `dst_cap` is too small.
+    fn msys_cache_take_to_addr(
+        handle: u64,
+        owner_slot: u32,
+        mod_id: [u8],
+        req_id: u64,
+        dst_addr: u64,
+        dst_cap: u32,
+        mut total_len_out: u64,
+    ) -> i64 = "msys_cache_take_to_addr"
+
+    /// Writes a 56-byte little-endian `CacheStats` snapshot into `out` without doing disk I/O.
+    /// Returns `0` on success or `-1` on invalid handle/buffer.
+    fn msys_cache_stats(
+        handle: u64,
+        game_dir: [u8],
+        mod_id: [u8],
+        world_key: [u8],
+        world_epoch: u64,
+        mut out: [u8],
+    ) -> i32 = "msys_cache_stats"
+
+    /// Frees unclaimed `take` buffers and unpolled completions for `owner_slot`, and marks
+    /// already-queued or in-flight operations from that slot so their completions are dropped.
+    fn msys_cache_drop_slot(handle: u64, owner_slot: u32) = "msys_cache_drop_slot"
+
+    /// Returns the raw C function pointer of `msys_cache_drop_slot` for `RtC`-only cleanup paths.
+    fn msys_cache_drop_slot_addr() -> u64 = "msys_cache_drop_slot_addr"
+
+    /// Frees unclaimed `take` buffers and unpolled completions across all mod slots.
+    fn msys_cache_drop_all_slots(handle: u64) = "msys_cache_drop_all_slots"
+
+    /// Waits up to `timeout_ms` for all queued and in-flight operations on `handle` to finish.
+    /// Returns `0` when idle, `-1` on invalid handle, or `-2` on timeout.
+    fn msys_cache_wait_idle(handle: u64, timeout_ms: u32) -> i32 = "msys_cache_wait_idle"
+
+    /// Lists `<game_dir>/.marrow/mod-cache/<mod_id>/<world_key>` entries without following
+    /// symlinks or junctions, sorted as `<mod_id>\t<world_key>\t<shards>\t<shard_bytes>\t<total_bytes>\n`.
+    /// Copies `[offset..min(total, offset + out.len()))` into `out` and returns `total` (`>= 0`)
+    /// or a negative code (`-1` empty `game_dir`, `-2` bad path, `-3` too many, `-4` symlink, `-5` I/O, `-6` not dir).
+    fn msys_cache_dir_list(
+        game_dir: [u8],
+        offset: u64,
+        mut out: [u8],
+    ) -> i64 = "msys_cache_dir_list"
+
+    /// Removes managed `MCH1` files (`sXX.mch`, `sXX.mch.tmp`, `meta.txt`, `meta.txt.tmp`) and
+    /// newly empty `<world_key>`/`<mod_id>` folders strictly under `<game_dir>/.marrow/mod-cache`,
+    /// refusing symlinks, junctions, and invalid filters. Empty `mod_filter`/`world_filter` matches all.
+    fn msys_cache_dir_clear(
+        game_dir: [u8],
+        mod_filter: [u8],
+        world_filter: [u8],
+        mut removed_files_out: u64,
+        mut removed_bytes_out: u64,
+        mut removed_worlds_out: u64,
+    ) -> i32 = "msys_cache_dir_clear"
+
+    // -----------------------------------------------------------------------
     // Bounded cross-platform OS worker pool (msys_wp_*)
     // -----------------------------------------------------------------------
 

@@ -78,7 +78,7 @@ marrow inspect pack.clot --json
 When you launch Minecraft with `--agent --headless`, `marrow drive` can open your HUD, advance an exact number of frames, and save a PNG without stealing focus from your editor.
 
 
-## All 47 CLI commands {#commands}
+## All 48 CLI commands {#commands}
 
 Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `-V` for the version.
 
@@ -129,6 +129,7 @@ Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `
 | marrow sync | Fetches missing layers pinned in `marrow.lock.json` (`--instance`, `--plan`, `--json`). |
 | marrow update \[id\] | Checks for mod updates and installs them only with `--apply` (`--instance`). |
 | marrow gc | Lists unused layers in the shared store, or removes them with `--apply` (`--instance`, `--json`). |
+| marrow cache \<list\|clear> | Lists or clears rebuildable per-world `MCH1` mod caches strictly inside `<gameDir>/.marrow/mod-cache`, refusing symlinks and traversal (`--game-dir`, `--mod`, `--world`, `--json`). |
 | marrow tree \[dir\] | Prints the resolved mod dependency tree (`--json`). |
 | marrow logo | Generates a deterministic 3D isometric mod logo PNG (`--name`, `--seed`, `-o`). |
 

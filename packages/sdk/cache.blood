@@ -1,0 +1,842 @@
+namespace marrow
+
+// Service 16 (`abi_vtable.SVC_CACHE`, Common, `.Cache`, `CAP_CACHE = 1 << 19`):
+// async, rebuildable, CRC-32-checked per-world disk cache stored outside `saves/`
+// under `<gameDir>/.marrow/mod-cache/<safe_mod_id>/<world_key>/s00.mch..sff.mch`.
+
+/// Little-endian FourCC magic of an `MCH1` shard record (`"MCH1"`).
+pub const CACHE_MCH1_MAGIC: u32 = 0x3148_434Du32
+/// Fixed byte size of one `MCH1` on-disk record header (`32` bytes).
+pub const CACHE_RECORD_HEADER_BYTES: u64 = 32u64
+/// Number of shard files (`s00.mch`..`sff.mch`) per `(mod_id, world_key)` bucket.
+pub const CACHE_SHARD_COUNT: u32 = 256u32
+/// Maximum payload byte length accepted by `Cache.put` (`4 MiB`).
+pub const CACHE_MAX_ENTRY_BYTES: u64 = 4_194_304u64
+/// Default per-`(mod, world)` cache quota in bytes (`1 GiB`).
+pub const CACHE_DEFAULT_MOD_QUOTA_BYTES: u64 = 1_073_741_824u64
+/// Default total cache quota across all mods and worlds in bytes (`4 GiB`).
+pub const CACHE_DEFAULT_TOTAL_QUOTA_BYTES: u64 = 4_294_967_296u64
+/// Maximum configurable cache quota in bytes (`64 GiB`).
+pub const CACHE_MAX_QUOTA_BYTES: u64 = 68_719_476_736u64
+/// Minimum free disk space in bytes required before `Cache.put` writes (`2 GiB`).
+pub const CACHE_MIN_FREE_DISK_BYTES: u64 = 2_147_483_648u64
+/// Maximum concurrent queued plus in-flight `Cache` operations per mod.
+pub const CACHE_MAX_PENDING_OPS: u32 = 512u32
+/// Maximum total bytes of unclaimed `Cache.take` buffers retained per mod (`64 MiB`).
+pub const CACHE_MAX_UNCLAIMED_BYTES: u64 = 67_108_864u64
+
+/// `CacheDone.op` tag for `Cache.get` (matches `OP_CACHE_GET` local index).
+pub const CACHE_OP_GET: u8 = 1u8
+/// `CacheDone.op` tag for `Cache.put` (matches `OP_CACHE_PUT` local index).
+pub const CACHE_OP_PUT: u8 = 2u8
+/// `CacheDone.op` tag for `Cache.delete` (matches `OP_CACHE_DELETE` local index).
+pub const CACHE_OP_DELETE: u8 = 3u8
+/// `CacheDone.op` tag for `Cache.clear` (matches `OP_CACHE_CLEAR` local index).
+pub const CACHE_OP_CLEAR: u8 = 7u8
+/// `CacheDone.op` tag for `Cache.flush` (matches `OP_CACHE_FLUSH` local index).
+pub const CACHE_OP_FLUSH: u8 = 8u8
+
+/// `CacheDone.status`: operation completed cleanly.
+pub const CACHE_STATUS_OK: u8 = 0u8
+/// `CacheDone.status`: requested `(ns, key)` entry was not present.
+pub const CACHE_STATUS_NOT_FOUND: u8 = 1u8
+/// `CacheDone.status`: per-`(mod, world)` quota, total quota, or unclaimed-buffer cap exceeded.
+pub const CACHE_STATUS_QUOTA: u8 = 2u8
+/// `CacheDone.status`: free disk space is below the `2 GiB` safety floor.
+pub const CACHE_STATUS_DISK_LOW: u8 = 3u8
+/// `CacheDone.status`: OS I/O error or refused symlink/junction/reparse point.
+pub const CACHE_STATUS_IO_ERR: u8 = 4u8
+/// `CacheDone.status`: stored record failed `MCH1` header or CRC-32 verification on read.
+pub const CACHE_STATUS_CORRUPT: u8 = 5u8
+/// `CacheDone.status`: no active world identity or `game_dir` was bound.
+pub const CACHE_STATUS_NO_WORLD: u8 = 6u8
+
+/// `Cache.take` return value when `id` is unknown, already taken, or owned by another slot.
+pub const CACHE_TAKE_MISSING: i64 = -1i64
+/// `Cache.take` return value when `out` is smaller than the payload (buffer is kept unclaimed).
+pub const CACHE_TAKE_TOO_SMALL: i64 = -4i64
+
+/// `CacheStats.flags` bit indicating a valid `game_dir`, `mod_id`, and non-zero `WorldIdentity`.
+pub const CACHE_STATS_FLAG_ACTIVE: u32 = 1u32 << 0u32
+/// `CacheStats.flags` bit indicating the most recent write saw free disk space below the floor.
+pub const CACHE_STATS_FLAG_DISK_LOW: u32 = 1u32 << 1u32
+
+/// Encoded little-endian byte length of `CacheDone` (`24` bytes).
+pub const CACHE_DONE_WIRE_BYTES: u64 = 24u64
+/// Encoded little-endian byte length of `CacheStats` (`56` bytes).
+pub const CACHE_STATS_WIRE_BYTES: u64 = 56u64
+/// Fixed request header byte length of `OP_CACHE_PUT` (`ns: u64, key: u64, len: u32`).
+pub const CACHE_PUT_HDR_WIRE_BYTES: u64 = 20u64
+/// Fixed response header byte length of `OP_CACHE_TAKE` (`rc: i64, total_len: u64`).
+pub const CACHE_TAKE_RESP_HDR_BYTES: u64 = 16u64
+/// Maximum `CacheDone` records transferred in one `OP_CACHE_POLL` vtable call.
+pub const CACHE_POLL_MAX_BATCH: u32 = 512u32
+
+/// Completion record returned by `Cache.poll` for one finished async operation.
+@derive(Copy, Eq)
+pub struct CacheDone {
+    /// Non-zero request ID returned when the operation was submitted.
+    pub id: u64
+    /// `WorldIdentity.world_epoch` captured when the operation was submitted.
+    pub world_epoch: u64
+    /// Operation tag (`CACHE_OP_*`).
+    pub op: u8
+    /// Outcome code (`CACHE_STATUS_*`).
+    pub status: u8
+    /// Reserved padding (always `0`).
+    pub reserved: u16
+    /// Payload byte length for a successful `get` or `put` (`0` otherwise).
+    pub len: u32
+}
+
+/// Non-blocking usage, quota, and queue snapshot returned by `Cache.stats`.
+@derive(Copy, Eq)
+pub struct CacheStats {
+    /// On-disk shard bytes used by the calling mod in the active world.
+    pub used_bytes: u64
+    /// Configured per-`(mod, world)` quota in bytes (`marrow.cache.mod.<id>.max_mb`).
+    pub quota_bytes: u64
+    /// On-disk shard bytes used across all mods and worlds under `<gameDir>/.marrow/mod-cache/`.
+    pub total_used_bytes: u64
+    /// Configured total cache quota in bytes (`marrow.cache.max_mb`, clamped to `64 GiB`).
+    pub total_quota_bytes: u64
+    /// Live indexed entries known for the calling mod in the active world.
+    pub entry_count: u64
+    /// Current `WorldIdentity.world_epoch` (`0` when disconnected).
+    pub world_epoch: u64
+    /// Queued plus in-flight operations currently pending for the calling mod.
+    pub pending_ops: u32
+    /// Bitmask of `CACHE_STATS_FLAG_*` bits.
+    pub flags: u32
+}
+
+/// Returns a zeroed `CacheDone` record.
+@budget(max_heap_allocs: 0)
+pub fn cache_done_empty() -> CacheDone {
+    CacheDone {
+        id: 0u64
+        world_epoch: 0u64
+        op: 0u8
+        status: CACHE_STATUS_OK
+        reserved: 0u16
+        len: 0u32
+    }
+}
+
+/// Returns a zeroed `CacheStats` snapshot.
+@budget(max_heap_allocs: 0)
+pub fn cache_stats_empty() -> CacheStats {
+    CacheStats {
+        used_bytes: 0u64
+        quota_bytes: 0u64
+        total_used_bytes: 0u64
+        total_quota_bytes: 0u64
+        entry_count: 0u64
+        world_epoch: 0u64
+        pending_ops: 0u32
+        flags: 0u32
+    }
+}
+
+/// Encodes `d` into the first `24` bytes of `out` in little-endian wire order.
+@budget(max_heap_allocs: 0)
+pub fn encode_cache_done(mut out: [u8], d: CacheDone) -> bool {
+    if out.len() < CACHE_DONE_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, d.id)
+    wire.put_u64_le(mut out, 8u64, d.world_epoch)
+    out[16u64] = d.op
+    out[17u64] = d.status
+    wire.put_u16_le(mut out, 18u64, d.reserved)
+    wire.put_u32_le(mut out, 20u64, d.len)
+    true
+}
+
+/// Decodes a 24-byte little-endian `CacheDone` record from `src`, or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_cache_done(src: [u8]) -> Option<CacheDone> {
+    if src.len() < CACHE_DONE_WIRE_BYTES {
+        return .None
+    }
+    .Some(CacheDone {
+        id: wire.get_u64_le(src, 0u64)
+        world_epoch: wire.get_u64_le(src, 8u64)
+        op: src[16u64]
+        status: src[17u64]
+        reserved: wire.get_u16_le(src, 18u64)
+        len: wire.get_u32_le(src, 20u64)
+    })
+}
+
+/// Encodes `st` into the first `56` bytes of `out` in little-endian wire order.
+@budget(max_heap_allocs: 0)
+pub fn encode_cache_stats(mut out: [u8], st: CacheStats) -> bool {
+    if out.len() < CACHE_STATS_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, st.used_bytes)
+    wire.put_u64_le(mut out, 8u64, st.quota_bytes)
+    wire.put_u64_le(mut out, 16u64, st.total_used_bytes)
+    wire.put_u64_le(mut out, 24u64, st.total_quota_bytes)
+    wire.put_u64_le(mut out, 32u64, st.entry_count)
+    wire.put_u64_le(mut out, 40u64, st.world_epoch)
+    wire.put_u32_le(mut out, 48u64, st.pending_ops)
+    wire.put_u32_le(mut out, 52u64, st.flags)
+    true
+}
+
+/// Decodes a 56-byte little-endian `CacheStats` snapshot from `src`, or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_cache_stats(src: [u8]) -> Option<CacheStats> {
+    if src.len() < CACHE_STATS_WIRE_BYTES {
+        return .None
+    }
+    .Some(CacheStats {
+        used_bytes: wire.get_u64_le(src, 0u64)
+        quota_bytes: wire.get_u64_le(src, 8u64)
+        total_used_bytes: wire.get_u64_le(src, 16u64)
+        total_quota_bytes: wire.get_u64_le(src, 24u64)
+        entry_count: wire.get_u64_le(src, 32u64)
+        world_epoch: wire.get_u64_le(src, 40u64)
+        pending_ops: wire.get_u32_le(src, 48u64)
+        flags: wire.get_u32_le(src, 52u64)
+    })
+}
+
+/// Returns `true` when `mod_id` is safe to map to `<gameDir>/.marrow/mod-cache/<mod_id>/`.
+@budget(max_heap_allocs: 0)
+pub fn cache_is_valid_mod_id(mod_id: str) -> bool {
+    files_is_valid_mod_id(mod_id)
+}
+
+/// Returns `true` when all 16 bytes of `world_id` are zero.
+@budget(max_heap_allocs: 0)
+pub fn cache_world_id_is_zero(world_id: [u8; 16]) -> bool {
+    let acc: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 16u64 {
+        acc = acc | world_id[i]
+        i += 1u64
+    }
+    acc == 0u8
+}
+
+/// Formats a 16-byte `world_id` as 32 lowercase ASCII hex bytes into `out`.
+@budget(max_heap_allocs: 0)
+pub fn cache_format_world_key(world_id: [u8; 16], mut out: [u8; 32]) {
+    let hex: [u8] = "0123456789abcdef"
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let b: u8 = world_id[i]
+        out[i * 2u64] = hex[((b >> 4u8) & 0x0Fu8).to_u64()]
+        out[i * 2u64 + 1u64] = hex[(b & 0x0Fu8).to_u64()]
+        i += 1u64
+    }
+}
+
+/// Returns `true` when `key` is a 32-character lowercase hex string that is not all zeros.
+@budget(max_heap_allocs: 0)
+pub fn cache_is_valid_world_key(key: str) -> bool {
+    let raw: [u8] = key
+    if raw.len() != 32u64 {
+        return false
+    }
+    let any_nz: bool = false
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok {
+            return false
+        }
+        if c != '0' {
+            any_nz = true
+        }
+        i += 1u64
+    }
+    any_nz
+}
+
+/// Computes the `MCH1` shard index (`0..=255`) for `(ns, key)` via `splitmix64(ns ^ key) & 0xFF`.
+@budget(max_heap_allocs: 0)
+pub fn cache_shard_index(ns: u64, key: u64) -> u8 {
+    let x: u64 = (ns ^ key).wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    x = (x ^ (x >> 30u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    x = (x ^ (x >> 27u64)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    x = x ^ (x >> 31u64)
+    (x & 0xFFu64).to_u8()
+}
+
+/// Service `16` (`abi_vtable.SVC_CACHE`, Common, `.Cache`): async, rebuildable per-world
+/// key-value disk cache stored outside `saves/` under
+/// `<gameDir>/.marrow/mod-cache/<mod_id>/<world_key>/`.
+///
+/// Intended for large derived data such as distant-terrain LODs and map tiles that can
+/// always be regenerated. Every async method binds the active `WorldIdentity` (`world_id`
+/// and `world_epoch`) at submit time and runs on a dedicated low-priority I/O worker so
+/// frames and ticks never stall. Client and server hooks of a `.Both` mod share one cache
+/// safely in singleplayer. Returns `0` (fail closed) when no world is active, `game_dir`
+/// is empty, `data` exceeds `CACHE_MAX_ENTRY_BYTES` (`4 MiB`), or the per-mod queue is full.
+pub shareable service Cache {
+    /// Queues an async read of `(ns, key)` in the active world. Returns a non-zero request ID
+    /// (later reported by `poll` and claimed via `take`), or `0` when rejected.
+    fn get(ns: u64, key: u64) -> u64
+    /// Queues an async write of `data` (`<= 4 MiB`) at `(ns, key)` in the active world.
+    /// Returns a non-zero request ID, or `0` when rejected.
+    fn put(ns: u64, key: u64, data: [u8]) -> u64
+    /// Queues an async delete of `(ns, key)` in the active world (`CACHE_STATUS_OK` if removed,
+    /// `CACHE_STATUS_NOT_FOUND` if absent). Returns a non-zero request ID, or `0` when rejected.
+    fn delete(ns: u64, key: u64) -> u64
+    /// Dequeues up to `out.len()` completed `CacheDone` records for this mod slot without blocking.
+    fn poll(mut out: [CacheDone]) -> u32
+    /// Copies and frees the payload of a completed `get` request `id` into `out`.
+    /// Returns the payload byte length (`>= 0`), `CACHE_TAKE_MISSING` (`-1`) if missing or
+    /// already taken, or `CACHE_TAKE_TOO_SMALL` (`-4`) if `out` is too small (without freeing).
+    fn take(id: u64, mut out: [u8]) -> i64
+    /// Returns a non-blocking `CacheStats` snapshot for the calling mod and active world.
+    fn stats() -> CacheStats
+    /// Queues an async clear of one namespace (`.Some(ns)`) or all entries (`.None`) for the
+    /// calling mod in the active world. Returns a non-zero request ID, or `0` when rejected.
+    fn clear(ns: Option<u64>) -> u64
+    /// Queues an async `fsync` barrier for all dirty shards of the calling mod in the active
+    /// world. Returns a non-zero request ID, or `0` when rejected.
+    fn flush() -> u64
+}
+
+// ---------------------------------------------------------------------------
+// 16: BmodCacheLayer -> Cache (abi_vtable.SVC_CACHE)
+// ---------------------------------------------------------------------------
+
+priv const BMOD_CACHE_STACK_DATA_BYTES: u64 = 4096u64
+priv const BMOD_CACHE_POLL_STACK_ITEMS: u64 = 64u64
+
+priv fn bmod_cache_poll_decode(resp: [u8], used: u64, mut out: [CacheDone]) -> u32 {
+    if used < 4u64 {
+        return 0u32
+    }
+    let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+    let avail: u64 = (used - 4u64) / CACHE_DONE_WIRE_BYTES
+    let n0: u64 = if cnt < avail { cnt } else { avail }
+    let n: u64 = if n0 < out.len() { n0 } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = 4u64 + i * CACHE_DONE_WIRE_BYTES
+        if decode_cache_done(resp[off..(off + CACHE_DONE_WIRE_BYTES)]) is .Some(d) {
+            out[i] = d
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    i.to_u32()
+}
+
+/// Capability-checked vtable proxy layer implementing `Cache` (`abi_vtable.SVC_CACHE`).
+///
+/// Uses stack buffers for payloads up to `4 KiB` and `poll` batches up to `64` items,
+/// spilling to exact-sized heap buffers only for larger transfers (up to `4 MiB`).
+/// Named `BmodCacheLayer` to match `manifest.emit_bmod_entry_shim`.
+pub layer BmodCacheLayer(ctx: VtableCallCtx): Cache needs { VtableInvoker } {
+    fn get(ns: u64, key: u64) -> u64 {
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, ns)
+        wire.put_u64_le(mut req, 8u64, key)
+        bmod_call_u64(ctx, abi_vtable.SVC_CACHE, OP_CACHE_GET, req)
+    }
+    fn put(ns: u64, key: u64, data: [u8]) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CACHE) {
+            return 0u64
+        }
+        if data.len() > CACHE_MAX_ENTRY_BYTES {
+            return 0u64
+        }
+        let dlen: u64 = data.len()
+        if dlen <= BMOD_CACHE_STACK_DATA_BYTES {
+            let req: [u8; 4116] = [0u8; 4116]
+            wire.put_u64_le(mut req, 0u64, ns)
+            wire.put_u64_le(mut req, 8u64, key)
+            wire.put_u32_le(mut req, 16u64, dlen.to_u32())
+            if dlen > 0u64 {
+                let _: u64 = copy_bytes_into(data, mut req[CACHE_PUT_HDR_WIRE_BYTES..(CACHE_PUT_HDR_WIRE_BYTES + dlen)])
+            }
+            return bmod_call_u64(ctx, abi_vtable.SVC_CACHE, OP_CACHE_PUT, req[0u64..(CACHE_PUT_HDR_WIRE_BYTES + dlen)])
+        }
+        let total: u64 = CACHE_PUT_HDR_WIRE_BYTES + dlen
+        let req_vec: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let rsl: [u8] = req_vec.view_of_mut()
+        wire.put_u64_le(mut rsl, 0u64, ns)
+        wire.put_u64_le(mut rsl, 8u64, key)
+        wire.put_u32_le(mut rsl, 16u64, dlen.to_u32())
+        let _: u64 = copy_bytes_into(data, mut rsl[CACHE_PUT_HDR_WIRE_BYTES..total])
+        bmod_call_u64(ctx, abi_vtable.SVC_CACHE, OP_CACHE_PUT, rsl)
+    }
+    fn delete(ns: u64, key: u64) -> u64 {
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, ns)
+        wire.put_u64_le(mut req, 8u64, key)
+        bmod_call_u64(ctx, abi_vtable.SVC_CACHE, OP_CACHE_DELETE, req)
+    }
+    fn poll(mut out: [CacheDone]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CACHE) {
+            return 0u32
+        }
+        if out.len() == 0u64 {
+            return 0u32
+        }
+        let max_b: u64 = CACHE_POLL_MAX_BATCH.to_u64()
+        let want: u64 = if out.len() < max_b { out.len() } else { max_b }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, want.to_u32())
+        if want <= BMOD_CACHE_POLL_STACK_ITEMS {
+            let resp: [u8; 1540] = [0u8; 1540]
+            let rlen: u64 = 4u64 + want * CACHE_DONE_WIRE_BYTES
+            let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_CACHE, OP_CACHE_POLL, req, mut resp[0u64..rlen]) else {
+                return 0u32
+            }
+            return bmod_cache_poll_decode(resp[0u64..rlen], used, mut out)
+        }
+        let rlen: u64 = 4u64 + want * CACHE_DONE_WIRE_BYTES
+        let resp_vec: Vec<u8> = Vec.filled<u8>(rlen, 0u8)
+        let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_CACHE, OP_CACHE_POLL, req, mut resp_vec.view_of_mut()) else {
+            return 0u32
+        }
+        bmod_cache_poll_decode(resp_vec.view_of(), used, mut out)
+    }
+    fn take(id: u64, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CACHE) {
+            return CACHE_TAKE_MISSING
+        }
+        if id == 0u64 {
+            return CACHE_TAKE_MISSING
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, id)
+        let first_cap: u64 = if out.len() < BMOD_CACHE_STACK_DATA_BYTES { out.len() } else { BMOD_CACHE_STACK_DATA_BYTES }
+        let resp: [u8; 4112] = [0u8; 4112]
+        let rlen: u64 = CACHE_TAKE_RESP_HDR_BYTES + first_cap
+        wire.put_i64_le(mut resp, 0u64, CACHE_TAKE_MISSING)
+        let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_CACHE, OP_CACHE_TAKE, req, mut resp[0u64..rlen]) else {
+            return CACHE_TAKE_MISSING
+        }
+        if used < CACHE_TAKE_RESP_HDR_BYTES {
+            return CACHE_TAKE_MISSING
+        }
+        let rc: i64 = wire.get_i64_le(resp, 0u64)
+        let total_len: u64 = wire.get_u64_le(resp, 8u64)
+        if rc >= 0i64 {
+            let n: u64 = rc.to_u64()
+            if n > used - CACHE_TAKE_RESP_HDR_BYTES || n > out.len() {
+                return CACHE_TAKE_MISSING
+            }
+            if n > 0u64 {
+                let _: u64 = copy_bytes_into(resp[CACHE_TAKE_RESP_HDR_BYTES..(CACHE_TAKE_RESP_HDR_BYTES + n)], mut out[0u64..n])
+            }
+            return rc
+        }
+        if rc != CACHE_TAKE_TOO_SMALL || total_len <= first_cap || total_len > out.len() || total_len > CACHE_MAX_ENTRY_BYTES {
+            return rc
+        }
+        let big_len: u64 = CACHE_TAKE_RESP_HDR_BYTES + total_len
+        let big_vec: Vec<u8> = Vec.filled<u8>(big_len, 0u8)
+        let bsl: [u8] = big_vec.view_of_mut()
+        wire.put_i64_le(mut bsl, 0u64, CACHE_TAKE_MISSING)
+        let .Some(used2) = bmod_call_fixed(ctx, abi_vtable.SVC_CACHE, OP_CACHE_TAKE, req, mut bsl) else {
+            return CACHE_TAKE_MISSING
+        }
+        if used2 < CACHE_TAKE_RESP_HDR_BYTES {
+            return CACHE_TAKE_MISSING
+        }
+        let rc2: i64 = wire.get_i64_le(bsl, 0u64)
+        if rc2 < 0i64 {
+            return rc2
+        }
+        let n2: u64 = rc2.to_u64()
+        if n2 > used2 - CACHE_TAKE_RESP_HDR_BYTES || n2 > out.len() {
+            return CACHE_TAKE_MISSING
+        }
+        if n2 > 0u64 {
+            let _: u64 = copy_bytes_into(bsl[CACHE_TAKE_RESP_HDR_BYTES..(CACHE_TAKE_RESP_HDR_BYTES + n2)], mut out[0u64..n2])
+        }
+        rc2
+    }
+    fn stats() -> CacheStats {
+        let req: [u8; 0] = []
+        let resp: [u8; 56] = [0u8; 56]
+        let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_CACHE, OP_CACHE_STATS, req, mut resp) else {
+            return cache_stats_empty()
+        }
+        decode_cache_stats(resp[0u64..used]) ?? cache_stats_empty()
+    }
+    fn clear(ns: Option<u64>) -> u64 {
+        let req: [u8; 9] = [0u8; 9]
+        if ns is .Some(v) {
+            req[0u64] = 1u8
+            wire.put_u64_le(mut req, 1u64, v)
+        }
+        bmod_call_u64(ctx, abi_vtable.SVC_CACHE, OP_CACHE_CLEAR, req)
+    }
+    fn flush() -> u64 {
+        let req: [u8; 0] = []
+        bmod_call_u64(ctx, abi_vtable.SVC_CACHE, OP_CACHE_FLUSH, req)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic in-memory SimHost state & helpers for marrow.Cache
+// ---------------------------------------------------------------------------
+
+/// One simulated `marrow.Cache` entry stored in `SimCacheState`.
+pub struct SimCacheEntry {
+    /// Owning mod slot captured from `SimState.active_mod_slot`.
+    pub owner_slot: u32
+    /// 16-byte `WorldIdentity.world_id` captured at `put` time.
+    pub world_id: [u8; 16]
+    /// Caller namespace key.
+    pub ns: u64
+    /// Caller entry key within `ns`.
+    pub key: u64
+    /// Stored payload bytes.
+    pub data: Vec<u8>
+}
+
+/// One queued completion record in `SimCacheState`.
+@derive(Copy, Eq)
+pub struct SimCacheDone {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Completion record returned by `Cache.poll`.
+    pub item: CacheDone
+}
+
+/// One unclaimed `Cache.get` payload held in `SimCacheState` until `Cache.take`.
+pub struct SimCacheUnclaimed {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Request ID returned by `Cache.get`.
+    pub id: u64
+    /// Payload bytes waiting for `Cache.take`.
+    pub data: Vec<u8>
+}
+
+/// Simulated per-mod, per-world `marrow.Cache` store held on `SimState`.
+pub struct SimCacheState {
+    /// Next non-zero request ID to assign.
+    pub next_id: u64
+    /// Simulated per-`(mod, world)` quota in bytes.
+    pub mod_quota_bytes: u64
+    /// Simulated total quota across all mods and worlds in bytes.
+    pub total_quota_bytes: u64
+    /// When `true`, `Cache.put` completes with `CACHE_STATUS_DISK_LOW`.
+    pub disk_low: bool
+    /// Stored entries across all slots and worlds.
+    pub entries: Vec<SimCacheEntry>
+    /// Unpolled completion records.
+    pub done: Vec<SimCacheDone>
+    /// Unclaimed `get` result buffers.
+    pub unclaimed: Vec<SimCacheUnclaimed>
+}
+
+/// Creates an empty `SimCacheState` with default quotas and zero heap allocations.
+pub fn SimCacheState.new() -> SimCacheState {
+    SimCacheState {
+        next_id: 1u64
+        mod_quota_bytes: CACHE_DEFAULT_MOD_QUOTA_BYTES
+        total_quota_bytes: CACHE_DEFAULT_TOTAL_QUOTA_BYTES
+        disk_low: false
+        entries: Vec.new<SimCacheEntry>()
+        done: Vec.new<SimCacheDone>()
+        unclaimed: Vec.new<SimCacheUnclaimed>()
+    }
+}
+
+/// Configures simulated per-`(mod, world)` and total `marrow.Cache` quotas (clamped to `64 GiB`).
+pub fn sim_cache_set_quotas(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    mod_quota_bytes: u64,
+    total_quota_bytes: u64,
+) {
+    let mq: u64 = if mod_quota_bytes > CACHE_MAX_QUOTA_BYTES { CACHE_MAX_QUOTA_BYTES } else { mod_quota_bytes }
+    let tq: u64 = if total_quota_bytes > CACHE_MAX_QUOTA_BYTES { CACHE_MAX_QUOTA_BYTES } else { total_quota_bytes }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.cache.mod_quota_bytes = mq
+        st.cache.total_quota_bytes = tq
+    })
+}
+
+/// Sets whether `SimHost` simulates free disk space below `CACHE_MIN_FREE_DISK_BYTES`.
+pub fn sim_cache_set_disk_low(s: std.sync.Shared<std.sync.Mutex<SimState>>, disk_low: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.cache.disk_low = disk_low
+    })
+}
+
+/// Clears all simulated `marrow.Cache` entries, completions, and unclaimed buffers.
+pub fn sim_cache_clear_all(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.cache.entries.clear()
+        st.cache.done.clear()
+        st.cache.unclaimed.clear()
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_cache_has_world(wid: WorldIdentity) -> bool {
+    wid.source != 0u8 && !cache_world_id_is_zero(wid.world_id)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_cache_wid_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sim_cache_alloc_id(mut cs: SimCacheState) -> u64 {
+    let id: u64 = if cs.next_id == 0u64 { 1u64 } else { cs.next_id }
+    cs.next_id = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
+    id
+}
+
+priv fn sim_cache_push_done(mut cs: SimCacheState, owner: u32, id: u64, epoch: u64, op: u8, status: u8, len: u32) {
+    cs.done.push(SimCacheDone {
+        owner_slot: owner
+        item: CacheDone {
+            id: id
+            world_epoch: epoch
+            op: op
+            status: status
+            reserved: 0u16
+            len: len
+        }
+    })
+}
+
+priv fn sim_cache_usage(cs: SimCacheState, owner: u32, wid: [u8; 16], has_world: bool) -> (u64, u64, u64) {
+    let used: u64 = 0u64
+    let total: u64 = 0u64
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cs.entries.len() {
+        let rec: u64 = CACHE_RECORD_HEADER_BYTES + cs.entries[i].data.len()
+        total += rec
+        if has_world && cs.entries[i].owner_slot == owner && sim_cache_wid_eq(cs.entries[i].world_id, wid) {
+            used += rec
+            count += 1u64
+        }
+        i += 1u64
+    }
+    (used, total, count)
+}
+
+priv fn sim_cache_unclaimed_bytes(cs: SimCacheState, owner: u32) -> u64 {
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cs.unclaimed.len() {
+        if cs.unclaimed[i].owner_slot == owner {
+            sum += cs.unclaimed[i].data.len()
+        }
+        i += 1u64
+    }
+    sum
+}
+
+priv fn sim_cache_find(cs: SimCacheState, owner: u32, wid: [u8; 16], ns: u64, key: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < cs.entries.len() {
+        if cs.entries[i].owner_slot == owner
+            && cs.entries[i].ns == ns
+            && cs.entries[i].key == key
+            && sim_cache_wid_eq(cs.entries[i].world_id, wid)
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sim_cache_get_locked(mut cs: SimCacheState, owner: u32, wid: WorldIdentity, ns: u64, key: u64) -> u64 {
+    if !sim_cache_has_world(wid) {
+        return 0u64
+    }
+    let uc_bytes: u64 = sim_cache_unclaimed_bytes(cs, owner)
+    if uc_bytes >= CACHE_MAX_UNCLAIMED_BYTES {
+        return 0u64
+    }
+    let id: u64 = sim_cache_alloc_id(mut cs)
+    let .Some(idx) = sim_cache_find(cs, owner, wid.world_id, ns, key) else {
+        sim_cache_push_done(mut cs, owner, id, wid.world_epoch, CACHE_OP_GET, CACHE_STATUS_NOT_FOUND, 0u32)
+        return id
+    }
+    let dlen: u64 = cs.entries[idx].data.len()
+    if dlen > CACHE_MAX_UNCLAIMED_BYTES - uc_bytes {
+        sim_cache_push_done(mut cs, owner, id, wid.world_epoch, CACHE_OP_GET, CACHE_STATUS_QUOTA, 0u32)
+        return id
+    }
+    let copy: Vec<u8> = cs.entries[idx].data.clone()
+    cs.unclaimed.push(SimCacheUnclaimed { owner_slot: owner, id: id, data: move copy })
+    sim_cache_push_done(mut cs, owner, id, wid.world_epoch, CACHE_OP_GET, CACHE_STATUS_OK, dlen.to_u32())
+    id
+}
+
+priv fn sim_cache_put_locked(mut cs: SimCacheState, owner: u32, wid: WorldIdentity, ns: u64, key: u64, data: [u8]) -> u64 {
+    if !sim_cache_has_world(wid) || data.len() > CACHE_MAX_ENTRY_BYTES {
+        return 0u64
+    }
+    let id: u64 = sim_cache_alloc_id(mut cs)
+    if cs.disk_low {
+        sim_cache_push_done(mut cs, owner, id, wid.world_epoch, CACHE_OP_PUT, CACHE_STATUS_DISK_LOW, 0u32)
+        return id
+    }
+    let rec: u64 = CACHE_RECORD_HEADER_BYTES + data.len()
+    let (used, total, _cnt): (u64, u64, u64) = sim_cache_usage(cs, owner, wid.world_id, true)
+    let existing: Option<u64> = sim_cache_find(cs, owner, wid.world_id, ns, key)
+    let old_rec: u64 = if existing is .Some(ei) { CACHE_RECORD_HEADER_BYTES + cs.entries[ei].data.len() } else { 0u64 }
+    let base_used: u64 = if used >= old_rec { used - old_rec } else { 0u64 }
+    let base_total: u64 = if total >= old_rec { total - old_rec } else { 0u64 }
+    if base_used > cs.mod_quota_bytes
+        || cs.mod_quota_bytes - base_used < rec
+        || base_total > cs.total_quota_bytes
+        || cs.total_quota_bytes - base_total < rec
+    {
+        sim_cache_push_done(mut cs, owner, id, wid.world_epoch, CACHE_OP_PUT, CACHE_STATUS_QUOTA, 0u32)
+        return id
+    }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        buf.push(data[i])
+        i += 1u64
+    }
+    if existing is .Some(ei) {
+        cs.entries[ei].data = move buf
+    } else {
+        cs.entries.push(SimCacheEntry {
+            owner_slot: owner
+            world_id: wid.world_id
+            ns: ns
+            key: key
+            data: move buf
+        })
+    }
+    sim_cache_push_done(mut cs, owner, id, wid.world_epoch, CACHE_OP_PUT, CACHE_STATUS_OK, data.len().to_u32())
+    id
+}
+
+priv fn sim_cache_delete_locked(mut cs: SimCacheState, owner: u32, wid: WorldIdentity, ns: u64, key: u64) -> u64 {
+    if !sim_cache_has_world(wid) {
+        return 0u64
+    }
+    let id: u64 = sim_cache_alloc_id(mut cs)
+    let .Some(idx) = sim_cache_find(cs, owner, wid.world_id, ns, key) else {
+        sim_cache_push_done(mut cs, owner, id, wid.world_epoch, CACHE_OP_DELETE, CACHE_STATUS_NOT_FOUND, 0u32)
+        return id
+    }
+    let last_i: u64 = cs.entries.len() - 1u64
+    if idx < last_i {
+        let last: SimCacheEntry = cs.entries.pop() catch { NotFound { .. } => { return id } }
+        let _old: SimCacheEntry = cs.entries.replace(idx, move last) catch { NotFound { .. } => { return id } }
+    } else {
+        let _old: SimCacheEntry = cs.entries.pop() catch { NotFound { .. } => { return id } }
+    }
+    sim_cache_push_done(mut cs, owner, id, wid.world_epoch, CACHE_OP_DELETE, CACHE_STATUS_OK, 0u32)
+    id
+}
+
+priv fn sim_cache_poll_locked(mut cs: SimCacheState, owner: u32, max_items: u64) -> Vec<CacheDone> {
+    let out: Vec<CacheDone> = Vec.new<CacheDone>()
+    if max_items == 0u64 || cs.done.len() == 0u64 {
+        return out
+    }
+    let keep: Vec<SimCacheDone> = Vec.new<SimCacheDone>()
+    let i: u64 = 0u64
+    while i < cs.done.len() {
+        let d: SimCacheDone = cs.done[i]
+        if d.owner_slot == owner && out.len() < max_items {
+            out.push(d.item)
+        } else {
+            keep.push(d)
+        }
+        i += 1u64
+    }
+    cs.done = move keep
+    out
+}
+
+priv fn sim_cache_take_locked(mut cs: SimCacheState, owner: u32, id: u64, out_cap: u64) -> Result<Vec<u8>, i64> {
+    if id == 0u64 {
+        return .Err(CACHE_TAKE_MISSING)
+    }
+    let i: u64 = 0u64
+    while i < cs.unclaimed.len() {
+        if cs.unclaimed[i].owner_slot == owner && cs.unclaimed[i].id == id {
+            if cs.unclaimed[i].data.len() > out_cap {
+                return .Err(CACHE_TAKE_TOO_SMALL)
+            }
+            let last_i: u64 = cs.unclaimed.len() - 1u64
+            let taken: SimCacheUnclaimed = if i < last_i {
+                let last: SimCacheUnclaimed = cs.unclaimed.pop() catch { NotFound { .. } => return .Err(CACHE_TAKE_MISSING) }
+                cs.unclaimed.replace(i, move last) catch { NotFound { .. } => return .Err(CACHE_TAKE_MISSING) }
+            } else {
+                cs.unclaimed.pop() catch { NotFound { .. } => return .Err(CACHE_TAKE_MISSING) }
+            }
+            return .Ok(move taken.data)
+        }
+        i += 1u64
+    }
+    .Err(CACHE_TAKE_MISSING)
+}
+
+priv fn sim_cache_stats_locked(cs: SimCacheState, owner: u32, wid: WorldIdentity) -> CacheStats {
+    let active: bool = sim_cache_has_world(wid)
+    let (used, total, cnt): (u64, u64, u64) = sim_cache_usage(cs, owner, wid.world_id, active)
+    let flags: u32 = if active { CACHE_STATS_FLAG_ACTIVE } else { 0u32 }
+    if cs.disk_low {
+        flags = flags | CACHE_STATS_FLAG_DISK_LOW
+    }
+    CacheStats {
+        used_bytes: used
+        quota_bytes: cs.mod_quota_bytes
+        total_used_bytes: total
+        total_quota_bytes: cs.total_quota_bytes
+        entry_count: cnt
+        world_epoch: wid.world_epoch
+        pending_ops: 0u32
+        flags: flags
+    }
+}
+
+priv fn sim_cache_clear_locked(mut cs: SimCacheState, owner: u32, wid: WorldIdentity, ns: Option<u64>) -> u64 {
+    if !sim_cache_has_world(wid) {
+        return 0u64
+    }
+    let id: u64 = sim_cache_alloc_id(mut cs)
+    let old: Vec<SimCacheEntry> = std.mem.replace<Vec<SimCacheEntry>>(mut cs.entries, Vec.new<SimCacheEntry>())
+    let keep: Vec<SimCacheEntry> = Vec.new<SimCacheEntry>()
+    while old.len() > 0u64 {
+        let e: SimCacheEntry = old.pop() catch { NotFound { .. } => break }
+        let same_bucket: bool = e.owner_slot == owner && sim_cache_wid_eq(e.world_id, wid.world_id)
+        let match_ns: bool = match ns { .Some(v) => e.ns == v, .None => true }
+        if !(same_bucket && match_ns) {
+            keep.push(move e)
+        }
+    }
+    cs.entries = move keep
+    sim_cache_push_done(mut cs, owner, id, wid.world_epoch, CACHE_OP_CLEAR, CACHE_STATUS_OK, 0u32)
+    id
+}
+
+priv fn sim_cache_flush_locked(mut cs: SimCacheState, owner: u32, wid: WorldIdentity) -> u64 {
+    if !sim_cache_has_world(wid) {
+        return 0u64
+    }
+    let id: u64 = sim_cache_alloc_id(mut cs)
+    sim_cache_push_done(mut cs, owner, id, wid.world_epoch, CACHE_OP_FLUSH, CACHE_STATUS_OK, 0u32)
+    id
+}

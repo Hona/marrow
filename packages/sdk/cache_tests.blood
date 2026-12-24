@@ -1,0 +1,167 @@
+namespace marrow
+
+// Unit and zero-allocation codec tests for `marrow.Cache` (`SVC_CACHE = 16`)
+// and its `SimHost` in-memory implementation.
+
+@budget(max_heap_allocs: 0)
+priv fn ct_roundtrip_codecs() -> bool {
+    let d: CacheDone = CacheDone {
+        id: 0x0102_0304_0506_0708u64
+        world_epoch: 42u64
+        op: CACHE_OP_GET
+        status: CACHE_STATUS_CORRUPT
+        reserved: 0u16
+        len: 12345u32
+    }
+    let dbuf: [u8; 24] = [0u8; 24]
+    let dshort: [u8; 23] = [0u8; 23]
+    if encode_cache_done(mut dshort, d) { return false }
+    if !encode_cache_done(mut dbuf, d) { return false }
+    if decode_cache_done(dshort).is_some() { return false }
+    if decode_cache_done(dbuf) != .Some(d) { return false }
+
+    let st: CacheStats = CacheStats {
+        used_bytes: 100u64
+        quota_bytes: CACHE_DEFAULT_MOD_QUOTA_BYTES
+        total_used_bytes: 200u64
+        total_quota_bytes: CACHE_DEFAULT_TOTAL_QUOTA_BYTES
+        entry_count: 7u64
+        world_epoch: 9u64
+        pending_ops: 3u32
+        flags: CACHE_STATS_FLAG_ACTIVE | CACHE_STATS_FLAG_DISK_LOW
+    }
+    let sbuf: [u8; 56] = [0u8; 56]
+    let sshort: [u8; 55] = [0u8; 55]
+    if encode_cache_stats(mut sshort, st) { return false }
+    if !encode_cache_stats(mut sbuf, st) { return false }
+    if decode_cache_stats(sshort).is_some() { return false }
+    if decode_cache_stats(sbuf) != .Some(st) { return false }
+
+    let wid: [u8; 16] = [
+        0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8,
+        0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8,
+    ]
+    let wk: [u8; 32] = [0u8; 32]
+    cache_format_world_key(wid, mut wk)
+    if wk[0u64] != '0' || wk[1u64] != '0' || wk[20u64] != 'a' || wk[31u64] != 'f' {
+        return false
+    }
+    if cache_world_id_is_zero(wid) { return false }
+    if !cache_world_id_is_zero([0u8; 16]) { return false }
+    if !cache_is_valid_world_key("00112233445566778899aabbccddeeff") { return false }
+    if cache_is_valid_world_key("00000000000000000000000000000000") { return false }
+    if cache_is_valid_world_key("00112233445566778899AABBCCDDEEFF") { return false }
+    if cache_is_valid_world_key("0011") { return false }
+    if !cache_is_valid_mod_id("distant_lod-1") { return false }
+    if cache_is_valid_mod_id("../evil") || cache_is_valid_mod_id("con") || cache_is_valid_mod_id("marrow") {
+        return false
+    }
+    // splitmix64(0) == 0xE220A8397B1DCDAF -> low byte 0xAF.
+    cache_shard_index(0u64, 0u64) == 0xAFu8
+}
+
+test "cache codecs, validators, and shard hash allocate zero heap bytes" {
+    assert std.mem.size_of<CacheDone>() == 24u64
+    assert std.mem.size_of<CacheStats>() == 56u64
+    assert vtable_call_ctx_slot_offset(abi_vtable.SVC_CACHE) == .Some(192u64)
+    assert ct_roundtrip_codecs()
+}
+
+priv fn ct_make_wid(tag: u8, epoch: u64, source: u8) -> WorldIdentity {
+    let w: WorldIdentity = world_identity_empty()
+    w.world_id[0u64] = tag
+    w.world_epoch = epoch
+    w.source = source
+    w
+}
+
+test "SimHost Cache covers NoWorld, CRUD, take -1/-4, clear(ns/all), quotas, disk_low, and epoch" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    // Disconnected (source == 0) and zero world_id fail closed with 0.
+    provide { SimHost(s) } {
+        assert Cache.get(1u64, 1u64) == 0u64
+        assert Cache.put(1u64, 1u64, "hi") == 0u64
+        assert Cache.delete(1u64, 1u64) == 0u64
+        assert Cache.clear(.None) == 0u64
+        assert Cache.flush() == 0u64
+        assert (Cache.stats().flags & CACHE_STATS_FLAG_ACTIVE) == 0u32
+    }
+    sim_set_world_identity(s, ct_make_wid(0u8, 1u64, 1u8))
+    provide { SimHost(s) } {
+        assert Cache.put(1u64, 1u64, "hi") == 0u64
+    }
+
+    // Active world 1, epoch 7.
+    sim_set_world_identity(s, ct_make_wid(0x11u8, 7u64, 1u8))
+    let done: [CacheDone; 16] = [cache_done_empty(); 16]
+    provide { SimHost(s) } {
+        let p1: u64 = Cache.put(10u64, 1u64, "hello")
+        let p2: u64 = Cache.put(20u64, 2u64, "world!")
+        let p0: u64 = Cache.put(10u64, 3u64, "")
+        let fl: u64 = Cache.flush()
+        assert p1 != 0u64 && p2 != 0u64 && p0 != 0u64 && fl != 0u64
+        assert Cache.poll(mut done) == 4u32
+        assert done[0u64].id == p1 && done[0u64].status == CACHE_STATUS_OK && done[0u64].world_epoch == 7u64 && done[0u64].len == 5u32
+        assert done[3u64].id == fl && done[3u64].op == CACHE_OP_FLUSH
+
+        let g1: u64 = Cache.get(10u64, 1u64)
+        let g0: u64 = Cache.get(10u64, 3u64)
+        let gm: u64 = Cache.get(10u64, 99u64)
+        assert Cache.poll(mut done) == 3u32
+        assert done[0u64].status == CACHE_STATUS_OK && done[0u64].len == 5u32
+        assert done[1u64].status == CACHE_STATUS_OK && done[1u64].len == 0u32
+        assert done[2u64].status == CACHE_STATUS_NOT_FOUND
+
+        // Too small leaves buffer unclaimed; exact size copies and frees.
+        let small: [u8; 4] = [0u8; 4]
+        assert Cache.take(g1, mut small) == CACHE_TAKE_TOO_SMALL
+        let buf: [u8; 8] = [0u8; 8]
+        assert Cache.take(g1, mut buf) == 5i64
+        assert buf[0u64] == 'h' && buf[4u64] == 'o'
+        assert Cache.take(g1, mut buf) == CACHE_TAKE_MISSING
+        let empty: [u8; 0] = []
+        assert Cache.take(g0, mut empty) == 0i64
+        assert Cache.take(g0, mut empty) == CACHE_TAKE_MISSING
+        assert Cache.take(gm, mut buf) == CACHE_TAKE_MISSING
+
+        // Namespace clear keeps ns 20.
+        let _cn: u64 = Cache.clear(.Some(10u64))
+        let _ga: u64 = Cache.get(10u64, 1u64)
+        let gb: u64 = Cache.get(20u64, 2u64)
+        assert Cache.poll(mut done) == 3u32
+        assert done[0u64].status == CACHE_STATUS_OK
+        assert done[1u64].status == CACHE_STATUS_NOT_FOUND
+        assert done[2u64].status == CACHE_STATUS_OK
+        assert Cache.take(gb, mut buf) == 6i64
+
+        // Delete present then absent.
+        let _d1: u64 = Cache.delete(20u64, 2u64)
+        let _d2: u64 = Cache.delete(20u64, 2u64)
+        assert Cache.poll(mut done) == 2u32
+        assert done[0u64].status == CACHE_STATUS_OK
+        assert done[1u64].status == CACHE_STATUS_NOT_FOUND
+        assert Cache.stats().entry_count == 0u64
+        assert Cache.stats().used_bytes == 0u64
+    }
+
+    // 4 MiB + 1 rejected immediately; quota and disk_low enforced.
+    let over: Vec<u8> = Vec.filled<u8>(CACHE_MAX_ENTRY_BYTES + 1u64, 1u8)
+    sim_cache_set_quotas(s, 64u64, 64u64)
+    provide { SimHost(s) } {
+        assert Cache.put(1u64, 1u64, over.view_of()) == 0u64
+        let _ok: u64 = Cache.put(1u64, 1u64, "12345678") // 32 + 8 = 40 <= 64
+        let _q: u64 = Cache.put(1u64, 2u64, "12345678")  // 40 + 40 = 80 > 64
+        assert Cache.poll(mut done) == 2u32
+        assert done[0u64].status == CACHE_STATUS_OK
+        assert done[1u64].status == CACHE_STATUS_QUOTA
+    }
+    sim_cache_set_disk_low(s, true)
+    provide { SimHost(s) } {
+        let _dl: u64 = Cache.put(1u64, 3u64, "x")
+        assert Cache.poll(mut done) == 1u32
+        assert done[0u64].status == CACHE_STATUS_DISK_LOW
+        assert (Cache.stats().flags & CACHE_STATS_FLAG_DISK_LOW) != 0u32
+    }
+}

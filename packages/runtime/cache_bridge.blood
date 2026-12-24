@@ -1,0 +1,403 @@
+namespace runtime
+
+// Runtime bridge for `marrow.Cache` (`abi_vtable.SVC_CACHE = 16`, `CAP_CACHE = 1 << 19`).
+// Owns the opaque `msys_cache_*` handle in `g_mrt_slots[SLOT_CACHE_STORE]` (slot 8;
+// slot 2 is reserved for the job pool). Follows BLD-042 stack-frame hygiene by
+// borrowing `HostBridge` strictly through `rt_box_take` + `std.Box.view_of_mut` and
+// keeping stack scratch buffers small.
+
+/// Dedicated `g_mrt_slots` index storing the active `msys_cache_*` handle (`8`).
+pub const SLOT_CACHE_STORE: u32 = 8u32
+
+/// Maximum quota accepted from `marrow.cache.*` config keys in MiB (`64 GiB`).
+pub const CACHE_MAX_QUOTA_MB: u64 = 65_536u64
+
+/// Bounded shutdown drain/flush/join timeout for the cache I/O worker in milliseconds.
+pub const CACHE_SHUTDOWN_TIMEOUT_MS: u32 = 5_000u32
+
+priv const CACHE_MIB_BYTES: u64 = 1_048_576u64
+priv const CACHE_OP_FLAG_HAS_NS: u32 = 1u32 << 8u32
+priv const CACHE_POLL_STACK_ITEMS: u64 = 64u64
+
+/// Returns the active `msys_cache_*` store handle, creating it lazily (without spawning
+/// the I/O worker thread until the first `submit`) when `SLOT_CACHE_STORE` is empty.
+pub fn rt_cache_ensure_store() -> u64 needs { sys.SysC, RtC } {
+    let cur: u64 = RtC.mrt_slot_get(SLOT_CACHE_STORE)
+    if cur != 0u64 {
+        return cur
+    }
+    let created: u64 = sys.SysC.msys_cache_create()
+    if created != 0u64 {
+        RtC.mrt_set_cache_drop_fn(sys.SysC.msys_cache_drop_slot_addr())
+        RtC.mrt_slot_set(SLOT_CACHE_STORE, created)
+    }
+    created
+}
+
+/// Returns the active `msys_cache_*` store handle without creating one (`0` if absent).
+pub fn rt_cache_store_handle() -> u64 needs { RtC } {
+    RtC.mrt_slot_get(SLOT_CACHE_STORE)
+}
+
+/// Flushes dirty shards and joins the cache I/O worker within `CACHE_SHUTDOWN_TIMEOUT_MS`,
+/// clearing `SLOT_CACHE_STORE`. Safe to call when no store was created.
+pub fn rt_cache_shutdown() needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_CACHE_STORE)
+    if h == 0u64 {
+        return
+    }
+    RtC.mrt_slot_set(SLOT_CACHE_STORE, 0u64)
+    let _rc: i32 = sys.SysC.msys_cache_destroy(h, CACHE_SHUTDOWN_TIMEOUT_MS)
+}
+
+/// Drops unclaimed `Cache.take` buffers and unpolled completions for `slot`, and marks
+/// queued or in-flight operations from `slot` to discard their completions.
+pub fn rt_cache_drop_slot(slot: u32) needs { RtC } {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    RtC.mrt_cache_drop_slot(slot)
+}
+
+/// Drops unclaimed `Cache.take` buffers and unpolled completions for `base_slot..base_slot+count`.
+pub fn rt_cache_drop_slot_range(base_slot: u32, count: u32) needs { RtC } {
+    if base_slot >= MAX_MOD_SLOTS || count == 0u32 {
+        return
+    }
+    let max_n: u32 = MAX_MOD_SLOTS - base_slot
+    let lim: u32 = if count < max_n { count } else { max_n }
+    let i: u32 = 0u32
+    while i < lim {
+        RtC.mrt_cache_drop_slot(base_slot + i)
+        i += 1u32
+    }
+}
+
+/// Drops unclaimed `Cache.take` buffers and unpolled completions across all mod slots.
+pub fn rt_cache_drop_all_slots() needs { RtC } {
+    RtC.mrt_cache_drop_all_slots()
+}
+
+/// Parses a non-negative decimal MiB quota string, clamping values above `65536` (`64 GiB`).
+/// Returns `.None` on empty or non-digit input.
+pub fn rt_cache_parse_quota_mb(val: str) -> Option<u64> {
+    let trimmed: str = val.trim()
+    let raw: [u8] = trimmed
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        if acc < CACHE_MAX_QUOTA_MB {
+            acc = acc * 10u64 + (c - '0').to_u64()
+            if acc > CACHE_MAX_QUOTA_MB {
+                acc = CACHE_MAX_QUOTA_MB
+            }
+        }
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Applies `cache.max_mb` / `marrow.cache.max_mb` and `cache.mod.<id>.max_mb` /
+/// `marrow.cache.mod.<id>.max_mb` host config keys. Returns `.None` when `key` is
+/// not a `marrow.Cache` quota key, `.Some(0)` on success, or `.Some(-2)` on bad input.
+pub fn rt_cache_apply_config(key: str, val: str) -> Option<i32> needs { sys.SysC, RtC } {
+    let k: str = if key.starts_with("marrow.cache.") {
+        key[7u64..key.len()].clone()
+    } else if key.starts_with("cache.") {
+        key.clone()
+    } else {
+        return .None
+    }
+    if k == "cache.max_mb" {
+        let bytes: u64 = if val.trim().len() == 0u64 {
+            marrow.CACHE_DEFAULT_TOTAL_QUOTA_BYTES
+        } else {
+            let .Some(mb) = rt_cache_parse_quota_mb(val) else {
+                return .Some(-2i32)
+            }
+            mb * CACHE_MIB_BYTES
+        }
+        let h: u64 = rt_cache_ensure_store()
+        if h == 0u64 {
+            return .Some(-2i32)
+        }
+        let rc: i32 = sys.SysC.msys_cache_set_quota(h, "", bytes)
+        return .Some(if rc == 0i32 { 0i32 } else { -2i32 })
+    }
+    let prefix: str = "cache.mod."
+    let suffix: str = ".max_mb"
+    if k.starts_with(prefix) && k.ends_with(suffix) && k.len() > prefix.len() + suffix.len() {
+        let mod_id: str = k[prefix.len()..(k.len() - suffix.len())].clone()
+        if !marrow.cache_is_valid_mod_id(mod_id) {
+            return .Some(-2i32)
+        }
+        let bytes: u64 = if val.trim().len() == 0u64 {
+            marrow.CACHE_DEFAULT_MOD_QUOTA_BYTES
+        } else {
+            let .Some(mb) = rt_cache_parse_quota_mb(val) else {
+                return .Some(-2i32)
+            }
+            mb * CACHE_MIB_BYTES
+        }
+        let h: u64 = rt_cache_ensure_store()
+        if h == 0u64 {
+            return .Some(-2i32)
+        }
+        let rc: i32 = sys.SysC.msys_cache_set_quota(h, mod_id, bytes)
+        return .Some(if rc == 0i32 { 0i32 } else { -2i32 })
+    }
+    .None
+}
+
+priv struct CacheCallSnap {
+    priv game_dir: str
+    priv mod_id: str
+    priv world_key: [u8; 32]
+    priv world_epoch: u64
+    priv has_world: bool
+}
+
+priv fn cache_snapshot_caller(bh: u64, mod_slot: u32, need_world: bool) -> CacheCallSnap needs { sys.SysC } {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let game_dir: str = b_sl[0u64].game_dir.clone()
+    let mod_id: str = svc_resolve_files_mod_id(b_sl[0u64], mod_slot)
+    let wid: marrow.WorldIdentity = if need_world {
+        rt_current_world_identity(mut b_sl[0u64])
+    } else {
+        marrow.world_identity_empty()
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+
+    let wk: [u8; 32] = [0u8; 32]
+    let ok_world: bool = need_world
+        && game_dir.len() > 0u64
+        && wid.source != 0u8
+        && !marrow.cache_world_id_is_zero(wid.world_id)
+        && marrow.cache_is_valid_mod_id(mod_id)
+    if ok_world {
+        marrow.cache_format_world_key(wid.world_id, mut wk)
+    }
+    CacheCallSnap {
+        game_dir: move game_dir
+        mod_id: move mod_id
+        world_key: wk
+        world_epoch: wid.world_epoch
+        has_world: ok_world
+    }
+}
+
+priv fn svc_cache_submit_simple(
+    ch: u64,
+    bh: u64,
+    mod_slot: u32,
+    op_flags: u32,
+    ns: u64,
+    key: u64,
+    data: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if out_cap < 8u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let snap: CacheCallSnap = cache_snapshot_caller(bh, mod_slot, true)
+    if !snap.has_world {
+        return svc_reply_u64(out_ptr, out_cap, 0u64)
+    }
+    let req_id: u64 = sys.SysC.msys_cache_submit(
+        ch,
+        mod_slot,
+        op_flags,
+        snap.game_dir,
+        snap.mod_id,
+        snap.world_key,
+        snap.world_epoch,
+        ns,
+        key,
+        data,
+    )
+    svc_reply_u64(out_ptr, out_cap, req_id)
+}
+
+priv fn svc_cache_poll(
+    ch: u64,
+    bh: u64,
+    mod_slot: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 4u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 4u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 || out_ptr > std.u64.MAX - out_cap.to_u64() {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let req_max: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+    let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.CACHE_DONE_WIRE_BYTES
+    let cap_b: u64 = marrow.CACHE_POLL_MAX_BATCH.to_u64()
+    let w0: u64 = if req_max < fit { req_max } else { fit }
+    let want: u64 = if w0 < cap_b { w0 } else { cap_b }
+
+    let snap: CacheCallSnap = cache_snapshot_caller(bh, mod_slot, false)
+    if want == 0u64 || !marrow.cache_is_valid_mod_id(snap.mod_id) {
+        return svc_reply_u32(out_ptr, out_cap, 0u32)
+    }
+    if want <= CACHE_POLL_STACK_ITEMS {
+        let buf: [u8; 1536] = [0u8; 1536]
+        let blen: u64 = want * marrow.CACHE_DONE_WIRE_BYTES
+        let got: u32 = sys.SysC.msys_cache_poll(ch, mod_slot, snap.mod_id, want.to_u32(), mut buf[0u64..blen])
+        let hdr: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut hdr, 0u64, got)
+        let used: u64 = got.to_u64() * marrow.CACHE_DONE_WIRE_BYTES
+        return svc_reply_hdr_payload(out_ptr, out_cap, hdr, buf[0u64..used])
+    }
+    let blen: u64 = want * marrow.CACHE_DONE_WIRE_BYTES
+    let hbuf: Vec<u8> = Vec.filled<u8>(blen, 0u8)
+    let got: u32 = sys.SysC.msys_cache_poll(ch, mod_slot, snap.mod_id, want.to_u32(), mut hbuf.view_of_mut())
+    let hdr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut hdr, 0u64, got)
+    let used: u64 = got.to_u64() * marrow.CACHE_DONE_WIRE_BYTES
+    svc_reply_hdr_payload(out_ptr, out_cap, hdr, hbuf.view_of()[0u64..used])
+}
+
+priv fn svc_cache_take(
+    ch: u64,
+    bh: u64,
+    mod_slot: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 8u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hdr_n: u64 = marrow.CACHE_TAKE_RESP_HDR_BYTES
+    if out_cap.to_u64() < hdr_n {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 || out_ptr > std.u64.MAX - out_cap.to_u64() {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let req_id: u64 = wire.get_u64_le(in_bytes, 0u64)
+    let snap: CacheCallSnap = cache_snapshot_caller(bh, mod_slot, false)
+    let hdr: [u8; 16] = [0u8; 16]
+    if req_id == 0u64 || !marrow.cache_is_valid_mod_id(snap.mod_id) {
+        wire.put_i64_le(mut hdr, 0u64, marrow.CACHE_TAKE_MISSING)
+        wire.put_u64_le(mut hdr, 8u64, 0u64)
+        sys.SysC.msys_mem_write(out_ptr, hdr)
+        return hdr_n.to_i32()
+    }
+    let dst_cap: u32 = out_cap - hdr_n.to_u32()
+    let dst_addr: u64 = if dst_cap > 0u32 { out_ptr + hdr_n } else { 0u64 }
+    let total_len: u64 = 0u64
+    let rc: i64 = sys.SysC.msys_cache_take_to_addr(ch, mod_slot, snap.mod_id, req_id, dst_addr, dst_cap, mut total_len)
+    wire.put_i64_le(mut hdr, 0u64, rc)
+    wire.put_u64_le(mut hdr, 8u64, total_len)
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    let payload_n: u64 = if rc > 0i64 { rc.to_u64() } else { 0u64 }
+    (hdr_n + payload_n).to_i32()
+}
+
+priv fn svc_cache_stats(
+    ch: u64,
+    bh: u64,
+    mod_slot: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap.to_u64() < marrow.CACHE_STATS_WIRE_BYTES {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let snap: CacheCallSnap = cache_snapshot_caller(bh, mod_slot, true)
+    let out_buf: [u8; 56] = [0u8; 56]
+    let empty: [u8; 0] = []
+    if snap.has_world {
+        let _rc: i32 = sys.SysC.msys_cache_stats(ch, snap.game_dir, snap.mod_id, snap.world_key, snap.world_epoch, mut out_buf)
+    } else {
+        let _rc: i32 = sys.SysC.msys_cache_stats(ch, snap.game_dir, snap.mod_id, empty, snap.world_epoch, mut out_buf)
+    }
+    svc_reply_bytes(out_ptr, out_cap, out_buf)
+}
+
+/// Dispatches one validated `abi_vtable.SVC_CACHE` (`16`) call from `loader.blood`.
+///
+/// Allowed on both client and server hooks (`SdkSide.Common`); client and server hooks
+/// of a `.Both` mod share one `(mod_id, world_key)` cache serialized on the I/O worker.
+priv fn svc_dispatch_cache(
+    bh: u64,
+    ch: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 || ch == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let empty: [u8; 0] = []
+    if op == marrow.OP_CACHE_GET {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let ns: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let key: u64 = wire.get_u64_le(in_bytes, 8u64)
+        svc_cache_submit_simple(ch, bh, mod_slot, marrow.CACHE_OP_GET.to_u32(), ns, key, empty, out_ptr, out_cap)
+    } else if op == marrow.OP_CACHE_PUT {
+        let hdr_n: u64 = marrow.CACHE_PUT_HDR_WIRE_BYTES
+        if in_bytes.len() < hdr_n { return abi_vtable.SVC_ERR_BAD_ARG }
+        let ns: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let key: u64 = wire.get_u64_le(in_bytes, 8u64)
+        let dlen: u64 = wire.get_u32_le(in_bytes, 16u64).to_u64()
+        if dlen > in_bytes.len() - hdr_n || hdr_n + dlen != in_bytes.len() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if dlen > marrow.CACHE_MAX_ENTRY_BYTES {
+            return svc_reply_u64(out_ptr, out_cap, 0u64)
+        }
+        svc_cache_submit_simple(ch, bh, mod_slot, marrow.CACHE_OP_PUT.to_u32(), ns, key, in_bytes[hdr_n..(hdr_n + dlen)], out_ptr, out_cap)
+    } else if op == marrow.OP_CACHE_DELETE {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let ns: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let key: u64 = wire.get_u64_le(in_bytes, 8u64)
+        svc_cache_submit_simple(ch, bh, mod_slot, marrow.CACHE_OP_DELETE.to_u32(), ns, key, empty, out_ptr, out_cap)
+    } else if op == marrow.OP_CACHE_POLL {
+        svc_cache_poll(ch, bh, mod_slot, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_CACHE_TAKE {
+        svc_cache_take(ch, bh, mod_slot, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_CACHE_STATS {
+        svc_cache_stats(ch, bh, mod_slot, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_CACHE_CLEAR {
+        if in_bytes.len() != 9u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let has_ns: u8 = in_bytes[0u64]
+        if has_ns > 1u8 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let ns: u64 = if has_ns == 1u8 { wire.get_u64_le(in_bytes, 1u64) } else { 0u64 }
+        let flags: u32 = marrow.CACHE_OP_CLEAR.to_u32() | (if has_ns == 1u8 { CACHE_OP_FLAG_HAS_NS } else { 0u32 })
+        svc_cache_submit_simple(ch, bh, mod_slot, flags, ns, 0u64, empty, out_ptr, out_cap)
+    } else if op == marrow.OP_CACHE_FLUSH {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        svc_cache_submit_simple(ch, bh, mod_slot, marrow.CACHE_OP_FLUSH.to_u32(), 0u64, 0u64, empty, out_ptr, out_cap)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}

@@ -14,7 +14,7 @@ Mixin lets any mod rewrite any Minecraft method at launch. That power comes with
 | @Mixin + @Inject | 46 typed engine hooks (`hooks: [...]`) | Shared contract across all mods; `0.3 ns` skip when unused. |
 | @Inject(..., cancellable = true) | `marrow.Core.cancel_event()` on vetoable hooks | Supported on `BlockPlace`, `BlockBreak`, `BlockInteract`, `CommandExec`, and `ClientCommand`. |
 | @Redirect / @ModifyVariable | Typed overrides & runtime config | Use `Gpu.set_fov`, `Gpu.set_camera`, `WorldWrite.player_set_move`, or `fog.rgba`. |
-| @Accessor / @Invoker | `needs { ... }` + `caps: [...]` | Explicit, audited access through the 16 SDK v3 services (268 opcodes). |
+| @Accessor / @Invoker | `needs { ... }` + `caps: [...]` | Explicit, audited access through the 17 SDK v3 services (276 opcodes). |
 | refmap.json | None | Mods never name an obfuscated or Mojang-mapped JVM class. |
 | Custom Block/Item subclass | `MarrowBlock` / `MarrowItem` / `MarrowEntity` | Direct-compiled in `com.marrow.mc264`, registered from `MCNT` before freeze. |
 | PackRepository injection | `VirtualPackV2` / `MarrowPackResources` | Serves `assets/<ns>/...` and `data/<ns>/...` straight from `.clot`. |
@@ -111,7 +111,7 @@ pub fn apply_optics(zooming: bool) -> str needs { marrow.Core, marrow.Gpu } {
 
 ## 4. @Accessor to explicit capabilities {#accessors-and-caps}
 
-A Mixin `@Accessor` lets any mod silently poke private fields in `Minecraft` or `Player`. In Marrow, every function declares the exact services it reads or mutates in `needs { ... }`, and `marrow.blood` declares the matching engine `caps` (`.Render`, `.WorldRead`, `.WorldWrite`, `.Input`, `.Hud`, `.Assets`, `.Net`, `.Gen`, `.Machine`, `.Host`, `.InputWrite`, `.MenuWrite`, `.Save`, `.Audio`, `.Mic`, `.Files`). Privileged OS capabilities (`.Fs`, `.NetRaw`, `.Process`) are never inherited through dependencies; only a user's root pack can grant them.
+A Mixin `@Accessor` lets any mod silently poke private fields in `Minecraft` or `Player`. In Marrow, every function declares the exact services it reads or mutates in `needs { ... }`, and `marrow.blood` declares the matching engine `caps` (`.Render`, `.WorldRead`, `.WorldWrite`, `.Input`, `.Hud`, `.Assets`, `.Net`, `.Gen`, `.Machine`, `.Host`, `.InputWrite`, `.MenuWrite`, `.Save`, `.Audio`, `.Mic`, `.Files`, `.Cache`). Privileged OS capabilities (`.Fs`, `.NetRaw`, `.Process`) are never inherited through dependencies; only a user's root pack can grant them.
 
 ## 5. Proxy classes and VirtualPack {#proxies-and-virtualpack}
 
@@ -127,4 +127,4 @@ When a Mixin throws inside a tick or render loop, the whole JVM crashes and stac
 ## 7. What if the hook you need does not exist yet? {#missing-hook}
 
 > [!WARNING] Add one canonical hook instead of monkey-patching
-> If your mod genuinely needs a Minecraft touchpoint outside the 46 existing hooks, do not bolt on an ad-hoc bytecode patch or third-party Mixin loader. Add **one** canonical hook to unified `host-core` under `host/src/` (`marrow-agent-core.jar`), assign the next free bit (`46..63`) in `packages/core/wire` and `packages/core/manifest`, and expose any payload through the 16-service capability-split SDK v3 (268 opcodes). Every mod gets the same conflict-free contract, and `host/` absorbs future Minecraft update churn once for everyone.
+> If your mod genuinely needs a Minecraft touchpoint outside the 46 existing hooks, do not bolt on an ad-hoc bytecode patch or third-party Mixin loader. Add **one** canonical hook to unified `host-core` under `host/src/` (`marrow-agent-core.jar`), assign the next free bit (`46..63`) in `packages/core/wire` and `packages/core/manifest`, and expose any payload through the 17-service capability-split SDK v3 (276 opcodes). Every mod gets the same conflict-free contract, and `host/` absorbs future Minecraft update churn once for everyone.

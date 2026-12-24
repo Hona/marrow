@@ -79,7 +79,13 @@ test "capability bits and helpers" {
     assert CAP_AUDIO == 0x0000_2000u64
     assert CAP_MIC == 0x0000_4000u64
     assert CAP_FILES == 0x0000_8000u64
-    assert CAP_ENGINE_MASK == 0x0000_FFFFu64
+    assert CAP_CACHE == 0x0008_0000u64
+    assert CAP_ENGINE_MASK == 0x0008_FFFFu64
+    assert CAP_VALID_MASK == 0x000F_FFFFu64
+    assert (CAP_CACHE & CAP_HOST_MASK) == 0u64
+    assert !has_host_caps(CAP_CACHE)
+    assert !has_unknown_caps(CAP_CACHE)
+    assert has_unknown_caps(1u64 << 20u32)
     assert CAP_FS == 0x0001_0000u64
     assert CAP_NET_RAW == 0x0002_0000u64
     assert CAP_PROCESS == 0x0004_0000u64
@@ -109,6 +115,8 @@ test "capability bits and helpers" {
     assert cap_from_name(".Mic") == .Some(CAP_MIC)
     assert cap_from_name("Files") == .Some(CAP_FILES)
     assert cap_from_name(".Files") == .Some(CAP_FILES)
+    assert cap_from_name("Cache") == .Some(CAP_CACHE)
+    assert cap_from_name(".Cache") == .Some(CAP_CACHE)
     assert cap_from_name("Fs") == .Some(CAP_FS)
     assert cap_from_name(".NetRaw") == .Some(CAP_NET_RAW)
     assert cap_from_name("Process") == .Some(CAP_PROCESS)
@@ -127,7 +135,8 @@ test "capability bits and helpers" {
     assert cap_name(16u32) == "Fs"
     assert cap_name(17u32) == "NetRaw"
     assert cap_name(18u32) == "Process"
-    assert cap_name(19u32) == ""
+    assert cap_name(19u32) == "Cache"
+    assert cap_name(20u32) == ""
 
     assert format_caps(0u64) == "[]"
     assert format_caps(CAP_HUD) == "[.Hud]"
@@ -135,6 +144,7 @@ test "capability bits and helpers" {
     assert format_caps(CAP_INPUT | CAP_INPUT_WRITE) == "[.Input, .InputWrite]"
     assert format_caps(CAP_HUD | CAP_SAVE) == "[.Hud, .Save]"
     assert format_caps(CAP_HUD | CAP_FILES) == "[.Hud, .Files]"
+    assert format_caps(CAP_SAVE | CAP_CACHE) == "[.Save, .Cache]"
     assert audit_upgrade_caps(CAP_INPUT, CAP_INPUT | CAP_INPUT_WRITE) == CAP_INPUT_WRITE
 
     assert !has_host_caps(0u64)
@@ -1147,7 +1157,7 @@ priv fn zero_alloc_hardened_validators(
     if pkg_kind_from_name(".Library") == .Some(PkgKind.Library) { acc += 2048u64 }
     if pkg_kind_from_name(long_kind) == .None { acc += 4096u64 }
     if !has_unknown_caps(CAP_VALID_MASK) { acc += 8192u64 }
-    if has_unknown_caps(1u64 << 19u32) { acc += 16384u64 }
+    if has_unknown_caps(1u64 << 20u32) { acc += 16384u64 }
     if !has_unknown_hooks(HOOK_VALID_MASK) { acc += 32768u64 }
     if has_unknown_hooks(1u64 << 46u32) { acc += 65536u64 }
     if has_forbidden_binary_ext(ext_win) { acc += 131072u64 }
@@ -1391,7 +1401,8 @@ test "semver overflow integer suffixes and lockfile_v2 digest tamper checks" {
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x2000u64 }] }") == .None
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x4000u64 }] }") == .None
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x8000u64 }] }") == .None
-    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x80000u64 }] }") == .Some(ManifestError.UnknownCap { line: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x80000u64 }] }") == .None
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x100000u64 }] }") == .Some(ManifestError.UnknownCap { line: 1u32 })
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0000_1F00_0000_0000u64 }] }") == .None
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0000_2000_0000_0000u64 }] }") == .None
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0000_4000_0000_0000u64 }] }") == .Some(ManifestError.Syntax { line: 1u32 })
@@ -1443,10 +1454,10 @@ test "capability firewall blocks Pack bypass self-approval and unknown bits" {
     assert v_pack[0u64].denied_caps == (CAP_FS | CAP_PROCESS)
 
     // Unknown capability bits are denied even with all-ones root_allow_caps or allow_host_caps = true.
-    let unknown_mod: ModManifest = make_mod("unk", CAP_HUD | (1u64 << 19u32) | (1u64 << 63u32), 0u64, [])
+    let unknown_mod: ModManifest = make_mod("unk", CAP_HUD | (1u64 << 20u32) | (1u64 << 63u32), 0u64, [])
     let v_unk: Vec<CapViolation> = audit_pack_caps([clone_manifest(unknown_mod)], 0xFFFF_FFFF_FFFF_FFFFu64)
     assert v_unk.len() == 1u64
-    assert v_unk[0u64].denied_caps == ((1u64 << 19u32) | (1u64 << 63u32))
+    assert v_unk[0u64].denied_caps == ((1u64 << 20u32) | (1u64 << 63u32))
     assert topo_err_of([clone_manifest(unknown_mod)], true) == .Some(ManifestError.UnknownCap { line: 0u32 })
     assert topo_allow_err_of([clone_manifest(unknown_mod)], 0xFFFF_FFFF_FFFF_FFFFu64) == .Some(ManifestError.UnknownCap { line: 0u32 })
 
@@ -2060,6 +2071,8 @@ test "hook bits and terrain aliases match wire abi_schema parity" {
     assert CAP_MIC == (1u64 << 14u32)
     assert CAP_FILES == wire.ABI_CAP_FILES
     assert CAP_FILES == (1u64 << 15u32)
+    assert CAP_CACHE == wire.ABI_CAP_CACHE
+    assert CAP_CACHE == (1u64 << 19u32)
     assert CAP_ENGINE_MASK == wire.ABI_CAP_ENGINE_MASK
     assert CAP_FS == wire.ABI_CAP_FS
     assert CAP_NET_RAW == wire.ABI_CAP_NET_RAW

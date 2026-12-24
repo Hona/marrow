@@ -148,10 +148,10 @@ pub const RT_SVC_CLIENT_ONLY_MASK: u64 = abi_vtable.SVC_BIT_INPUT
 /// Bitmask of server-only `abi_vtable.SVC_BIT_*` services excluded on remote client-only sessions.
 pub const RT_SVC_SERVER_ONLY_MASK: u64 = abi_vtable.SVC_BIT_ADMIN | abi_vtable.SVC_BIT_WORLD_WRITE
 
-/// `abi_vtable.SVC_BIT_*` mask advertised by a dedicated server host (`0x079D`).
+/// `abi_vtable.SVC_BIT_*` mask advertised by a dedicated server host (`0x1079D`).
 pub const RT_SVC_DEDICATED_SERVER_MASK: u64 = abi_vtable.SVC_ALL_MASK & (~RT_SVC_CLIENT_ONLY_MASK)
 
-/// `abi_vtable.SVC_BIT_*` mask advertised by a remote client-only host (`0xFEEF`).
+/// `abi_vtable.SVC_BIT_*` mask advertised by a remote client-only host (`0x1FEEF`).
 pub const RT_SVC_CLIENT_REMOTE_MASK: u64 = abi_vtable.SVC_ALL_MASK & (~RT_SVC_SERVER_ONLY_MASK)
 
 /// Returns the default `abi_vtable.SVC_BIT_*` host capability mask for `host_flags`.
@@ -375,7 +375,7 @@ pub shareable extern service RtC {
     fn mrt_free(addr: u64) = "mrt_free"
     /// Copies `len` bytes from raw address `src_addr` to `dst_addr` (null-checked).
     fn mrt_mem_copy_raw(dst_addr: u64, src_addr: u64, len: u64) = "mrt_mem_copy_raw"
-    /// Returns the 8-byte-aligned off-heap base address of the 192-byte vtable for `slot` (`0..255`).
+    /// Returns the 8-byte-aligned off-heap base address of the 200-byte vtable for `slot` (`0..255`).
     fn mrt_vtable_addr(slot: u32) -> u64 = "mrt_vtable_addr"
     /// Updates the lock-free capability bitmask and active/quarantine flags for `slot` (`0..255`).
     fn mrt_slot_caps_set(slot: u32, caps: u64, flags: u32) = "mrt_slot_caps_set"
@@ -397,6 +397,12 @@ pub shareable extern service RtC {
     fn mrt_set_job_purge_fn(fn_addr: u64) = "mrt_set_job_purge_fn"
     /// Cancels and purges all background jobs for `slot` when a job pool is active in slot `2`.
     fn mrt_job_purge_slot(slot: u32) = "mrt_job_purge_slot"
+    /// Registers `msys_cache_drop_slot` so `RtC`-only quarantine/reload paths can drop unclaimed cache buffers.
+    fn mrt_set_cache_drop_fn(fn_addr: u64) = "mrt_set_cache_drop_fn"
+    /// Drops unclaimed `Cache.take` buffers and unpolled completions for `slot` when a cache store is active in slot `8`.
+    fn mrt_cache_drop_slot(slot: u32) = "mrt_cache_drop_slot"
+    /// Drops unclaimed `Cache.take` buffers and unpolled completions across all mod slots.
+    fn mrt_cache_drop_all_slots() = "mrt_cache_drop_all_slots"
 }
 
 /// Compact per-mod metadata snapshot exposed to `marrow.Core` and `QUERY_MOD_LIST_JSON`.

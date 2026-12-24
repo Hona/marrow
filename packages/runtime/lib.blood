@@ -5012,6 +5012,7 @@ priv fn drain_agent_actions(
                     let _lodd: u32 = rt_lod_clear_slot(mut tb_sl35[0u64], slot)
                     rt_acts_cancel_slot(mut tb_sl35[0u64], slot)
                     rt_bulk_net_close_slot(mut tb_sl35[0u64], slot)
+                    rt_cache_drop_slot(slot)
                     let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl35[0u64])
                     let _af: u64 = rt_flush_pending_audio(mut tb_sl35[0u64])
                     let _lodf: u64 = rt_flush_pending_lod(mut tb_sl35[0u64])
@@ -5245,6 +5246,7 @@ priv fn flush_bridge_outputs(
             rt_acts_cancel_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_bulk_net_close_slot(mut b_sl37[0u64], toggles[mti].0)
             job_pool_purge_slot(toggles[mti].0)
+            rt_cache_drop_slot(toggles[mti].0)
         }
         mti += 1u64
     }
@@ -5319,6 +5321,7 @@ priv fn flush_bridge_outputs(
                 let _lodd: u32 = rt_lod_clear_slot(mut tb_sl38[0u64], s)
                 rt_acts_cancel_slot(mut tb_sl38[0u64], s)
                 rt_bulk_net_close_slot(mut tb_sl38[0u64], s)
+                rt_cache_drop_slot(s)
                 let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl38[0u64])
                 let _af: u64 = rt_flush_pending_audio(mut tb_sl38[0u64])
                 let _lodf: u64 = rt_flush_pending_lod(mut tb_sl38[0u64])
@@ -8961,6 +8964,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_bulk_net_close_all(mut b_sl62[0u64], true)
     let _bn_shut: u64 = rt_flush_pending_bulk_net(mut b_sl62[0u64])
     rt_bulk_net_reset_shutdown(mut b_sl62[0u64])
+    rt_cache_shutdown()
     rt_pending_component_interns_clear(mut b_sl62[0u64])
     rt_pending_chunk_forces_clear(mut b_sl62[0u64])
     rt_pending_redstone_clear(mut b_sl62[0u64])
@@ -11352,6 +11356,10 @@ priv fn apply_config_inner(
             }
             core.world_seed = seed
             core.world_seed_explicit = true
+        }
+    } else if rt_cache_apply_config(key, val) is .Some(cache_rc) {
+        if cache_rc != 0i32 {
+            return cache_rc
         }
     } else if key == CFG_VESSEL_WORKER_THREADS {
         let .Some(clamped) = worker_pool_parse_threads(val) else {

@@ -80,15 +80,15 @@ export const ZIP_COMPARE_PACKS: readonly ZipComparePack[] = [
 ];
 
 // Counts verified against cli/main.blood (registered_cli_subcommands), cli/cmd_new_check.blood (package_tier),
-// packages/core/wire/lib.blood (HOOK_ACTIVE_COUNT), packages/sdk (16-service SDK v3 opcodes),
+// packages/core/wire/lib.blood (HOOK_ACTIVE_COUNT), packages/sdk (17-service SDK v3 opcodes),
 // host/src/build-core.ps1 (host-core suites), CrossLangWireTest.java (wire checks),
 // packages/core/pack/lib.blood (MAX_SECTIONS), and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
-  cliCommands: 47,
+  cliCommands: 48,
   workspacePackages: 67,
   workspaceEdges: 258,
   hooks: 46,
-  sdkV2Opcodes: 268,
+  sdkV2Opcodes: 276,
   hostCoreSuites: 21,
   crossLangWireChecks: 952,
   clotSections: 16,
@@ -146,6 +146,7 @@ export const CAP_DEFS: CapDef[] = [
   { id: "Fs", bit: 16, group: "host", service: "std.sys.Fs", desc: "Direct filesystem access outside config/marrow.bcfg." },
   { id: "NetRaw", bit: 17, group: "host", service: "std.sys.Net", desc: "Arbitrary TCP/UDP sockets outside the game channel." },
   { id: "Process", bit: 18, group: "host", service: "std.sys.Process", desc: "Spawn external operating-system processes." },
+  { id: "Cache", bit: 19, group: "engine", service: "marrow.Cache", desc: "Store async, rebuildable per-world cache data under .marrow/mod-cache/<mod_id>/<world_key>/ outside saves/." },
 ];
 
 // Core hook subset displayed in /playground (46 active hooks total in packages/core/wire).

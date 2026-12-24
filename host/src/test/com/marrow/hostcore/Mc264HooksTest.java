@@ -5631,6 +5631,9 @@ public final class Mc264HooksTest {
         check((HostAbi.CAP_ENGINE_MASK & HostAbi.CAP_AUDIO) != 0L, "CAP_ENGINE_MASK includes CAP_AUDIO");
         check((HostAbi.CAP_ENGINE_MASK & HostAbi.CAP_MIC) != 0L, "CAP_ENGINE_MASK includes CAP_MIC");
         check((HostAbi.CAP_ENGINE_MASK & HostAbi.CAP_FILES) != 0L, "CAP_ENGINE_MASK includes CAP_FILES");
+        check(HostAbi.CAP_CACHE == (1L << 19), "CAP_CACHE is bit 19");
+        check((HostAbi.CAP_ENGINE_MASK & HostAbi.CAP_CACHE) != 0L, "CAP_ENGINE_MASK includes CAP_CACHE");
+        check((HostAbi.CAP_HOST_MASK & HostAbi.CAP_CACHE) == 0L, "CAP_HOST_MASK excludes CAP_CACHE");
         check("marrow.audio_mirror_ring".equals(HostCoreRuntime.CFG_AUDIO_MIRROR_RING), "audio mirror config key");
         check("marrow.audio_cmd_ring".equals(HostCoreRuntime.CFG_AUDIO_CMD_RING), "audio cmd config key");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WINDOW, false), "client targets Window");

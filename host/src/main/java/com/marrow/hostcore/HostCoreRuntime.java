@@ -320,8 +320,8 @@ public final class HostCoreRuntime {
      */
     public static final String CFG_WORLD_SEED = "marrow.world_seed";
 
-    /** Bitmask covering all 16 {@code abi_vtable.SVC_BIT_*} service groups ({@code 0xFFFF}). */
-    public static final long SVC_ALL_MASK = 0xFFFFL;
+    /** Bitmask covering all 17 {@code abi_vtable.SVC_BIT_*} service groups ({@code 0x1FFFF}). */
+    public static final long SVC_ALL_MASK = 0x1FFFFL;
 
     /** Client-only {@code abi_vtable.SVC_BIT_*} bits ({@code Input|Ui|Gpu|InputWrite|MenuWrite|Audio|Mic|Files}). */
     public static final long SVC_CLIENT_ONLY_BITS =
@@ -330,10 +330,10 @@ public final class HostCoreRuntime {
     /** Server-only {@code abi_vtable.SVC_BIT_*} bits ({@code Admin|WorldWrite}). */
     public static final long SVC_SERVER_ONLY_BITS = (1L << 4) | (1L << 8);
 
-    /** {@code Core.host_caps_mask} advertised on a dedicated server ({@code 0x079D}). */
+    /** {@code Core.host_caps_mask} advertised on a dedicated server ({@code 0x1079D}). */
     public static final long SVC_DEDICATED_SERVER_MASK = SVC_ALL_MASK & ~SVC_CLIENT_ONLY_BITS;
 
-    /** {@code Core.host_caps_mask} advertised on a remote client-only session ({@code 0xFEEF}). */
+    /** {@code Core.host_caps_mask} advertised on a remote client-only session ({@code 0x1FEEF}). */
     public static final long SVC_CLIENT_REMOTE_MASK = SVC_ALL_MASK & ~SVC_SERVER_ONLY_BITS;
 
     /** Maximum raw byte length accepted for {@link #CFG_VANILLA_TAGS_MTAG_HEX} before hex encoding. */
@@ -2366,7 +2366,8 @@ public final class HostCoreRuntime {
 
     /**
      * Forwards {@code game_dir} and Marrow JVM system properties ({@code marrow.perf.*},
-     * {@code marrow.bloodstream.*}, {@code marrow.vessel.*}, {@code marrow.agent},
+     * {@code marrow.bloodstream.*}, {@code marrow.vessel.*}, {@code marrow.cache.max_mb},
+     * {@code marrow.cache.mod.<id>.max_mb}, {@code marrow.agent},
      * {@code marrow.agent.port} as {@code agent_port}, {@code marrow.headless},
      * {@code marrow.world_dir}) to {@code backend.setConfig}.
      *
@@ -2486,7 +2487,8 @@ public final class HostCoreRuntime {
         if ("marrow.agent".equals(name)
             || "marrow.agent.port".equals(name)
             || "marrow.headless".equals(name)
-            || "marrow.world_dir".equals(name)) {
+            || "marrow.world_dir".equals(name)
+            || isCacheQuotaProperty(name)) {
             return true;
         }
         int nsStart = "marrow.".length();
@@ -2507,6 +2509,31 @@ public final class HostCoreRuntime {
         }
         String ns = name.substring(nsStart, dot);
         return !isHostOnlyPropertyNamespace(ns);
+    }
+
+    private static boolean isCacheQuotaProperty(String name) {
+        if ("marrow.cache.max_mb".equals(name)) {
+            return true;
+        }
+        final String prefix = "marrow.cache.mod.";
+        final String suffix = ".max_mb";
+        if (!name.startsWith(prefix) || !name.endsWith(suffix)) {
+            return false;
+        }
+        int start = prefix.length();
+        int end = name.length() - suffix.length();
+        int len = end - start;
+        if (len < 1 || len > 64 || name.charAt(start) == '-') {
+            return false;
+        }
+        for (int i = start; i < end; i++) {
+            char c = name.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+            if (!ok) {
+                return false;
+            }
+        }
+        return !"marrow".equals(name.substring(start, end));
     }
 
     private static boolean isHostOnlyPropertyNamespace(String ns) {
@@ -9895,9 +9922,9 @@ public final class HostCoreRuntime {
 
     /**
      * Returns the {@code abi_vtable.SVC_BIT_*} mask supported for a host side and local-server
-     * availability: dedicated servers exclude client-only services ({@code 0x079D}), remote
-     * client-only sessions exclude server-only services ({@code 0xFEEF}), and integrated hosts
-     * advertise {@link #SVC_ALL_MASK} ({@code 0xFFFF}).
+     * availability: dedicated servers exclude client-only services ({@code 0x1079D}), remote
+     * client-only sessions exclude server-only services ({@code 0x1FEEF}), and integrated hosts
+     * advertise {@link #SVC_ALL_MASK} ({@code 0x1FFFF}).
      */
     public static long computeHostServiceCapsMask(boolean dedicatedServer, boolean hasLocalServer) {
         if (dedicatedServer) {

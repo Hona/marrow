@@ -776,7 +776,7 @@ priv fn prop_manifest_dag_and_policy(mut rng: u64, c: u64) -> Option<str> {
             }
             j += 1u64
         }
-        let eng_bit: u64 = prop_rng_range(mut rng, 0u64, 10u64)
+        let eng_bit: u64 = prop_rng_range(mut rng, 0u64, 20u64)
         let caps: u64 = (1u64 << eng_bit) & manifest.CAP_ENGINE_MASK
         let hooks: u64 = if c == 0u64 && i == 0u64 {
             PROP_ALL_HOOKS_MASK

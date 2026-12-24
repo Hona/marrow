@@ -48,8 +48,9 @@ priv fn sample_vtable() -> MarrowServiceVtable {
         fn_audio_call: 0x100Eu64
         fn_mic_call: 0x100Fu64
         fn_files_call: 0x1010u64
-        fn_log_call: 0x1011u64
-        fn_alloc_scratch: 0x1012u64
+        fn_cache_call: 0x1011u64
+        fn_log_call: 0x1012u64
+        fn_alloc_scratch: 0x1013u64
     }
 }
 
@@ -97,29 +98,29 @@ test "BmodHeader puts every field at the offset compiled mods write it" {
 }
 
 test "MarrowServiceVtable puts every field at the offset compiled mods read it" {
-    assert std.mem.size_of<MarrowServiceVtable>() == 192u64
+    assert std.mem.size_of<MarrowServiceVtable>() == 200u64
     assert std.mem.align_of<MarrowServiceVtable>() == 8u64
     let vt: MarrowServiceVtable = sample_vtable()
     vt.host_caps_mask = 0x8182_8384_8586_8788u64
     vt.reserved = 0x7172_7374u32
-    let buf: [u8; 200] = [0x5Au8; 200]
+    let buf: [u8; 208] = [0x5Au8; 208]
     assert vtable_encode(vt, mut buf)
 
     assert wire.get_u32_le(buf, 0u64) == 0x4D56_5431u32
     assert wire.get_u32_le(buf, 4u64) == 4u32
-    assert wire.get_u32_le(buf, 8u64) == 192u32
+    assert wire.get_u32_le(buf, 8u64) == 200u32
     assert wire.get_u32_le(buf, 12u64) == 7u32
-    assert wire.get_u64_le(buf, 16u64) == 0xFFFFu64
+    assert wire.get_u64_le(buf, 16u64) == 0x0001_FFFFu64
     assert wire.get_u64_le(buf, 24u64) == vt.host_ctx
     assert wire.get_u64_le(buf, 32u64) == vt.host_caps_mask
     assert wire.get_u32_le(buf, 40u64) == wire.MC_26_1_2
     assert wire.get_u32_le(buf, 44u64) == 0x7172_7374u32
-    assert wire.get_u64_le(buf, 48u64) == 0x1011u64
-    assert wire.get_u64_le(buf, 56u64) == 0x1012u64
-    for slot in 0u64..16u64 {
+    assert wire.get_u64_le(buf, 48u64) == 0x1012u64
+    assert wire.get_u64_le(buf, 56u64) == 0x1013u64
+    for slot in 0u64..17u64 {
         std.r#test.assert_msg(wire.get_u64_le(buf, 64u64 + slot * 8u64) == 0x1001u64 + slot, "trampoline slot ${slot} moved")
     }
-    assert wire.get_u64_le(buf, 192u64) == 0x5A5A_5A5A_5A5A_5A5Au64
+    assert wire.get_u64_le(buf, 200u64) == 0x5A5A_5A5A_5A5A_5A5Au64
 
     assert vtable_decode(buf) == .Some(vtable_clone(vt))
     assert vtable_clone(vt) == vt
@@ -131,8 +132,8 @@ test "a buffer shorter than the struct is never read or written" {
         assert !bmod_header_encode(sample_bmod_header(), mut header[0u64..n])
         assert bmod_header_validate_bytes(header[0u64..n], SVC_ALL_MASK, VALID_HOOKS_MASK) == .Truncated
     }
-    let vtable: [u8; 192] = [0u8; 192]
-    for n in 0u64..192u64 {
+    let vtable: [u8; 200] = [0u8; 200]
+    for n in 0u64..200u64 {
         assert !vtable_encode(sample_vtable(), mut vtable[0u64..n])
         assert vtable_validate_bytes(vtable[0u64..n]) == .Truncated
     }
@@ -214,22 +215,24 @@ test "the first broken rule names the refusal" {
 }
 
 test "each capability opens exactly its own service" {
-    let bits: [u64; 16] = [
+    let bits: [u64; 17] = [
         SVC_BIT_CORE, SVC_BIT_INPUT, SVC_BIT_ASSETS, SVC_BIT_NET, SVC_BIT_ADMIN, SVC_BIT_UI,
         SVC_BIT_GPU, SVC_BIT_WORLD_READ, SVC_BIT_WORLD_WRITE, SVC_BIT_SAVE, SVC_BIT_DATA,
-        SVC_BIT_INPUT_WRITE, SVC_BIT_MENU_WRITE, SVC_BIT_AUDIO, SVC_BIT_MIC, SVC_BIT_FILES
+        SVC_BIT_INPUT_WRITE, SVC_BIT_MENU_WRITE, SVC_BIT_AUDIO, SVC_BIT_MIC, SVC_BIT_FILES,
+        SVC_BIT_CACHE
     ]
-    let ids: [u32; 16] = [
+    let ids: [u32; 17] = [
         SVC_CORE, SVC_INPUT, SVC_ASSETS, SVC_NET, SVC_ADMIN, SVC_UI,
         SVC_GPU, SVC_WORLD_READ, SVC_WORLD_WRITE, SVC_SAVE, SVC_DATA,
-        SVC_INPUT_WRITE, SVC_MENU_WRITE, SVC_AUDIO, SVC_MIC, SVC_FILES
+        SVC_INPUT_WRITE, SVC_MENU_WRITE, SVC_AUDIO, SVC_MIC, SVC_FILES,
+        SVC_CACHE
     ]
     let vt: MarrowServiceVtable = sample_vtable()
-    for i in 0u64..16u64 {
+    for i in 0u64..17u64 {
         assert bits[i] == 1u64 << i
         assert ids[i] == i.to_u32()
         vt.granted_caps = bits[i]
-        for other in 0u32..17u32 {
+        for other in 0u32..18u32 {
             let own: bool = other == ids[i]
             assert op_is_allowed(other, bits[i]) == own
             assert vtable_checked_fn(vt, other) == (if own { 0x1001u64 + i } else { 0u64 })
@@ -242,12 +245,13 @@ test "each capability opens exactly its own service" {
     assert svc_name(SVC_AUDIO) == "audio"
     assert svc_name(SVC_MIC) == "mic"
     assert svc_name(SVC_FILES) == "files"
+    assert svc_name(SVC_CACHE) == "cache"
 }
 
 test "unknown service ids stay closed when every bit is granted" {
     let vt: MarrowServiceVtable = sample_vtable()
     vt.granted_caps = std.u64.MAX
-    let unknown: [u32; 4] = [16u32, 63u32, 64u32, 0xFFFF_FFFFu32]
+    let unknown: [u32; 4] = [17u32, 63u32, 64u32, 0xFFFF_FFFFu32]
     for i in 0u64..4u64 {
         assert !op_is_allowed(unknown[i], std.u64.MAX)
         assert vtable_checked_fn(vt, unknown[i]) == 0u64
@@ -285,9 +289,9 @@ test "a service table is refused when it is malformed or over-granted" {
     assert check_service_vtable(vt) == .BadSize
     let grown: MarrowServiceVtable = sample_vtable()
     grown.reserved = 0u32
-    grown.struct_size = 200u32
+    grown.struct_size = 208u32
     assert check_service_vtable(grown) == .Ok
-    grown.struct_size = 196u32
+    grown.struct_size = 204u32
     assert check_service_vtable(grown) == .BadSize
     vt.abi_version = 2u32
     assert check_service_vtable(vt) == .BadVersion
@@ -296,8 +300,8 @@ test "a service table is refused when it is malformed or over-granted" {
 }
 
 test "a granted service without a trampoline is refused, an ungranted one is not" {
-    for svc in 0u64..16u64 {
-        let buf: [u8; 192] = [0u8; 192]
+    for svc in 0u64..17u64 {
+        let buf: [u8; 200] = [0u8; 200]
         assert vtable_encode(sample_vtable(), mut buf)
         wire.put_u64_le(mut buf, 64u64 + svc * 8u64, 0u64)
         std.r#test.assert_msg(vtable_validate_bytes(buf) == .NullServiceSlot, "service ${svc} granted without a trampoline")
@@ -341,6 +345,24 @@ priv fn validates_without_allocating(mut header: [u8], mut vtable: [u8]) -> bool
 
 test "validating a header, a service table and a call allocates nothing" {
     let header: [u8; 88] = [0u8; 88]
-    let vtable: [u8; 192] = [0u8; 192]
+    let vtable: [u8; 200] = [0u8; 200]
     assert validates_without_allocating(mut header, mut vtable)
+}
+
+test "200-byte vtable stays append-only compatible with 16-service ABI v4 mods" {
+    let vt: MarrowServiceVtable = sample_vtable()
+    vt.granted_caps = 0xFFFFu64
+    vt.fn_cache_call = 0u64
+    assert check_service_vtable(vt) == .Ok
+    let buf: [u8; 200] = [0u8; 200]
+    assert vtable_encode(vt, mut buf)
+    // Older 16-service ABI v4 .bmod checks: magic, version 4, struct_size >= 192 and 8-byte aligned,
+    // and unchanged header + slots 0..15 inside the first 192 bytes.
+    let sz: u32 = wire.get_u32_le(buf, 8u64)
+    assert sz >= 192u32 && (sz & 7u32) == 0u32
+    assert (wire.get_u64_le(buf, 16u64) & (~0xFFFFu64)) == 0u64
+    for slot in 0u64..16u64 {
+        assert wire.get_u64_le(buf, 64u64 + slot * 8u64) == 0x1001u64 + slot
+    }
+    assert wire.get_u64_le(buf, VTABLE_OFF_FN_CACHE_CALL) == 0u64
 }

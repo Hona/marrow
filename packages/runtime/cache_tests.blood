@@ -1,0 +1,533 @@
+namespace runtime
+
+// End-to-end runtime dispatch tests for `marrow.Cache` (`SVC_CACHE = 16`, `CAP_CACHE = 1 << 19`)
+// exercising `BmodCacheLayer` -> `mrt_svc_dispatch` -> `cache_bridge.blood` -> `msys_cache_*` on disk.
+
+priv fn rct_raw_mrt_call(
+    svc_id: u32,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    mut out_buf: [u8],
+) -> i32 needs { sys.SysC, RtC } {
+    let in_addr: u64 = if in_bytes.len() > 0u64 {
+        let p: u64 = RtC.mrt_alloc_zero(in_bytes.len())
+        sys.SysC.msys_mem_write(p, in_bytes)
+        p
+    } else {
+        0u64
+    }
+    defer RtC.mrt_free(in_addr)
+    let out_addr: u64 = if out_buf.len() > 0u64 {
+        RtC.mrt_alloc_zero(out_buf.len())
+    } else {
+        0u64
+    }
+    defer RtC.mrt_free(out_addr)
+    let flags: u32 = RtC.mrt_slot_flags_get(mod_slot)
+    let granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
+    let ah: u64 = if svc_id == abi_vtable.SVC_CACHE
+        && (granted & abi_vtable.SVC_BIT_CACHE) != 0u64
+        && (flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32
+        && (flags & BMOD_SLOT_FLAG_QUARANTINED) == 0u32
+    {
+        rt_cache_ensure_store()
+    } else {
+        0u64
+    }
+    let rc: i32 = svc_dispatch_with_handles_aux(
+        svc_id,
+        granted,
+        flags,
+        0u64,
+        mod_slot,
+        op,
+        in_addr,
+        in_bytes.len().to_u32(),
+        out_addr,
+        out_buf.len().to_u32(),
+        ui_handle(),
+        bridge_handle(),
+        ah,
+    )
+    if rc > 0i32 && out_buf.len() > 0u64 {
+        let n: u64 = if rc.to_u64() < out_buf.len() { rc.to_u64() } else { out_buf.len() }
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf[0u64..n])
+    } else if rc == 0i32 && out_buf.len() > 0u64 {
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf)
+    }
+    rc
+}
+
+priv layer RctMrtInvoker: marrow.VtableInvoker needs { sys.SysC, RtC } {
+    fn on_error(_ctx: marrow.VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(ctx: marrow.VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        rct_raw_mrt_call(svc_id, ctx.mod_slot, op, in_bytes, mut out_buf)
+    }
+}
+
+priv fn rct_make_wid(tag: u8, epoch: u64, source: u8) -> marrow.WorldIdentity {
+    let w: marrow.WorldIdentity = marrow.world_identity_empty()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        w.world_id[i] = tag
+        i += 1u64
+    }
+    w.world_epoch = epoch
+    w.source = source
+    w
+}
+
+priv fn rct_set_world(bh: u64, wid: marrow.WorldIdentity, is_server: bool, host_flags: u32) {
+    let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+    sl[0u64].world_meta.world_identity = wid
+    sl[0u64].world_meta.touched = true
+    sl[0u64].is_server_hook = is_server
+    sl[0u64].host_flags = host_flags
+    rt_box_put<HostBridge>(bh, move bx)
+}
+
+priv fn rct_wait_idle() needs { sys.SysC, RtC } {
+    let ch: u64 = rt_cache_store_handle()
+    assert ch != 0u64
+    assert sys.SysC.msys_cache_wait_idle(ch, 15000u32) == 0i32
+}
+
+priv fn rct_shard_file_name(ns: u64, key: u64) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let si: u8 = marrow.cache_shard_index(ns, key)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(7u64)
+    b.push_byte('s')
+    b.push_byte(hex[((si >> 4u8) & 0x0Fu8).to_u64()])
+    b.push_byte(hex[(si & 0x0Fu8).to_u64()])
+    b.push_str(".mch")
+    try { b.to_str()? } catch { std.Malformed { .. } => "s00.mch" }
+}
+
+test "svc_cache caps, vtable compat, NoWorld, CRUD, restart, torn tail, corrupt, and compaction" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
+        // 1. Common service bitspace & 16-service ABI v4 vtable compatibility.
+        assert (RT_SVC_DEDICATED_SERVER_MASK & abi_vtable.SVC_BIT_CACHE) != 0u64
+        assert (RT_SVC_CLIENT_REMOTE_MASK & abi_vtable.SVC_BIT_CACHE) != 0u64
+        assert manifest.caps_to_svc_mask(manifest.CAP_CACHE) == (abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_CACHE)
+        assert manifest.caps_to_svc_mask(manifest.CAP_FS) == abi_vtable.SVC_BIT_CORE
+        assert !manifest.has_host_caps(manifest.CAP_CACHE)
+
+        let tramps: [u64; 17] = [0u64; 17]
+        let si: u32 = 0u32
+        while si < abi_vtable.SVC_COUNT {
+            tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)
+            assert tramps[si.to_u64()] != 0u64
+            si += 1u32
+        }
+        let cache_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_CACHE
+        let .Some((vt_ded, _ed)) = build_slot_vtable(1u32, cache_caps, 0u64, RT_SVC_DEDICATED_SERVER_MASK, wire.MC_26_4_1, tramps, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert vt_ded.fn_cache_call == tramps[abi_vtable.SVC_CACHE.to_u64()]
+        // Older 16-service ABI v4 mod (caps <= 0xFFFF) gets a 200-byte 8-byte-aligned vtable with fn_cache_call nulled.
+        let .Some((vt_old, enc_old)) = build_slot_vtable(2u32, 0xFFFFu64, 0u64, abi_vtable.SVC_ALL_MASK, wire.MC_26_4_1, tramps, 0u64, 0u64) else {
+            assert false
+            return
+        }
+        assert vt_old.struct_size == 200u32 && (vt_old.struct_size & 7u32) == 0u32
+        assert vt_old.fn_cache_call == 0u64
+        assert wire.get_u64_le(enc_old, abi_vtable.VTABLE_OFF_FN_FILES_CALL) == tramps[15u64]
+        assert wire.get_u64_le(enc_old, abi_vtable.VTABLE_OFF_FN_CACHE_CALL) == 0u64
+        assert marrow.is_compatible_sdk_schema_hash(0x4E4334C41CCFC5A3u64)
+        assert marrow.is_compatible_sdk_schema_hash(0x6FD2F79DE4293254u64)
+        assert marrow.is_compatible_sdk_schema_hash(0x6E2B532A79972E5Eu64)
+        assert marrow.is_compatible_sdk_schema_hash(0xA948C1F3E0C4EE92u64)
+
+        // 2. Isolated temp gameDir, bridge, and SLOT_CACHE_STORE (slot 8; verify slot 2 untouched).
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rt-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let gdir: str = tmp.path().clone()
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let prev_ch: u64 = RtC.mrt_slot_get(SLOT_CACHE_STORE)
+        let prev_s2: u64 = RtC.mrt_slot_get(2u32)
+        RtC.mrt_slot_set(SLOT_CACHE_STORE, 0u64)
+
+        let slot_a: u32 = 21u32
+        let slot_a_srv: u32 = 22u32 // second slot sharing mod_id "alpha" (.Both split check)
+        let slot_b: u32 = 23u32
+        let slot_nocap: u32 = 24u32
+
+        let b0: HostBridge = HostBridge.new()
+        rt_slot_mod_id_set(mut b0, slot_a, "alpha")
+        rt_slot_mod_id_set(mut b0, slot_a_srv, "alpha")
+        rt_slot_mod_id_set(mut b0, slot_b, "beta")
+        rt_slot_mod_id_set(mut b0, slot_nocap, "nocap")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        RtC.mrt_slot_caps_set(slot_a, cache_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_a_srv, cache_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, cache_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            rt_cache_shutdown()
+            RtC.mrt_slot_set(SLOT_CACHE_STORE, prev_ch)
+            RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_a_srv, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        // Denied without .Cache and does not even create a store; bad framing rejected.
+        let req16: [u8; 16] = [0u8; 16]
+        let out8: [u8; 8] = [0u8; 8]
+        let out4: [u8; 4] = [0u8; 4]
+        assert rct_raw_mrt_call(abi_vtable.SVC_CACHE, slot_nocap, marrow.OP_CACHE_GET, req16, mut out8) == abi_vtable.SVC_ERR_DENIED
+        assert rt_cache_store_handle() == 0u64
+        assert rct_raw_mrt_call(abi_vtable.SVC_CACHE, slot_a, marrow.OP_CACHE_GET, out4, mut out8) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rct_raw_mrt_call(abi_vtable.SVC_CACHE, slot_a, marrow.OP_CACHE_GET, req16, mut out4) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert RtC.mrt_slot_get(2u32) == prev_s2
+
+        let ctx_a: marrow.VtableCallCtx = lt_mock_vctx(slot_a, cache_caps)
+        let ctx_a_srv: marrow.VtableCallCtx = lt_mock_vctx(slot_a_srv, cache_caps)
+        let ctx_b: marrow.VtableCallCtx = lt_mock_vctx(slot_b, cache_caps)
+        let done: [marrow.CacheDone; 32] = [marrow.cache_done_empty(); 32]
+
+        // 3. NoWorld fail-closed: empty game_dir, source == 0, and all-zero world_id.
+        rct_set_world(bh, rct_make_wid(0x11u8, 1u64, 1u8), false, 0u32)
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                assert marrow.Cache.put(1u64, 1u64, "nope") == 0u64
+                assert (marrow.Cache.stats().flags & marrow.CACHE_STATS_FLAG_ACTIVE) == 0u32
+            }
+        }
+        let bg_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let bg_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bg_bx)
+        bg_sl[0u64].game_dir = gdir.clone()
+        bg_sl[0u64].has_game_dir = true
+        rt_box_put<HostBridge>(bh, move bg_bx)
+
+        rct_set_world(bh, rct_make_wid(0x11u8, 1u64, 0u8), false, 0u32)
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                assert marrow.Cache.put(1u64, 1u64, "nope") == 0u64
+                assert marrow.Cache.get(1u64, 1u64) == 0u64
+                assert marrow.Cache.flush() == 0u64
+            }
+        }
+        rct_set_world(bh, rct_make_wid(0x00u8, 1u64, 1u8), false, 0u32)
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                assert marrow.Cache.put(1u64, 1u64, "nope") == 0u64
+            }
+        }
+        assert !std.sys.Fs.exists("${gdir}/.marrow/mod-cache")?
+
+        // 4. CRUD, >4 KiB take spill, 0-byte value, clear(ns), delete, flush, and .Both shared cache.
+        let wid1: marrow.WorldIdentity = rct_make_wid(0x11u8, 10u64, 1u8)
+        let wk1: str = "11111111111111111111111111111111"
+        let wid2: marrow.WorldIdentity = rct_make_wid(0x22u8, 11u64, 2u8)
+        let wk2: str = "22222222222222222222222222222222"
+        rct_set_world(bh, wid1, true, 0u32) // server hook of .Both mod
+
+        let med: Vec<u8> = Vec.with_capacity<u8>(10_000u64)
+        let mi: u64 = 0u64
+        while mi < 10_000u64 {
+            med.push(((mi * 31u64 + 7u64) & 0xFFu64).to_u8())
+            mi += 1u64
+        }
+
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a_srv) } {
+                let p1: u64 = marrow.Cache.put(1u64, 100u64, "from-server")
+                let p2: u64 = marrow.Cache.put(1u64, 101u64, med.view_of())
+                let p3: u64 = marrow.Cache.put(2u64, 200u64, "keep-ns2")
+                let p4: u64 = marrow.Cache.put(1u64, 102u64, "")
+                let fl: u64 = marrow.Cache.flush()
+                assert p1 != 0u64 && p2 != 0u64 && p3 != 0u64 && p4 != 0u64 && fl != 0u64
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a_srv) } {
+                assert marrow.Cache.poll(mut done) == 5u32
+                let k: u64 = 0u64
+                while k < 5u64 {
+                    assert done[k].status == marrow.CACHE_STATUS_OK
+                    assert done[k].world_epoch == 10u64
+                    k += 1u64
+                }
+            }
+        }
+
+        // Client hook of same .Both mod ("alpha") reads the exact data written by the server hook;
+        // mod "beta" cannot see it.
+        rct_set_world(bh, wid1, false, 0u32)
+        let g1: u64 = 0u64
+        let g2: u64 = 0u64
+        let g4: u64 = 0u64
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                g1 = marrow.Cache.get(1u64, 100u64)
+                g2 = marrow.Cache.get(1u64, 101u64)
+                g4 = marrow.Cache.get(1u64, 102u64)
+            }
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                let _gb: u64 = marrow.Cache.get(1u64, 100u64)
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                assert marrow.Cache.poll(mut done) == 3u32
+                assert done[0u64].status == marrow.CACHE_STATUS_OK && done[0u64].len == 11u32
+                assert done[1u64].status == marrow.CACHE_STATUS_OK && done[1u64].len == 10_000u32
+                assert done[2u64].status == marrow.CACHE_STATUS_OK && done[2u64].len == 0u32
+
+                let tiny: [u8; 4] = [0u8; 4]
+                assert marrow.Cache.take(g1, mut tiny) == marrow.CACHE_TAKE_TOO_SMALL
+                let sbuf: [u8; 32] = [0u8; 32]
+                assert marrow.Cache.take(g1, mut sbuf) == 11i64
+                assert sbuf[0u64] == 'f' && sbuf[10u64] == 'r'
+                assert marrow.Cache.take(g1, mut sbuf) == marrow.CACHE_TAKE_MISSING
+
+                let mbuf: Vec<u8> = Vec.filled<u8>(10_000u64, 0u8)
+                assert marrow.Cache.take(g2, mut mbuf.view_of_mut()) == 10_000i64
+                assert mbuf == med
+
+                let empty: [u8; 0] = []
+                assert marrow.Cache.take(g4, mut empty) == 0i64
+                assert marrow.Cache.take(g4, mut empty) == marrow.CACHE_TAKE_MISSING
+            }
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                assert marrow.Cache.poll(mut done) == 1u32
+                assert done[0u64].status == marrow.CACHE_STATUS_NOT_FOUND
+            }
+        }
+
+        // 5. world_epoch swap: submit in wid1 (epoch 10), immediately swap to wid2 (epoch 11) and submit.
+        let ep1_id: u64 = 0u64
+        let ep2_id: u64 = 0u64
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                ep1_id = marrow.Cache.put(9u64, 1u64, "in-world-1")
+            }
+        }
+        rct_set_world(bh, wid2, false, 0u32)
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                ep2_id = marrow.Cache.put(9u64, 1u64, "in-world-2")
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                assert marrow.Cache.poll(mut done) == 2u32
+                assert done[0u64].id == ep1_id && done[0u64].world_epoch == 10u64 && done[0u64].status == marrow.CACHE_STATUS_OK
+                assert done[1u64].id == ep2_id && done[1u64].world_epoch == 11u64 && done[1u64].status == marrow.CACHE_STATUS_OK
+            }
+        }
+        assert std.sys.Fs.exists("${gdir}/.marrow/mod-cache/alpha/${wk1}/meta.txt")?
+        assert std.sys.Fs.exists("${gdir}/.marrow/mod-cache/alpha/${wk2}/meta.txt")?
+
+        // 6. Restart persistence + torn-tail CRC-32 truncation recovery.
+        rt_cache_shutdown()
+        assert rt_cache_store_handle() == 0u64
+        let sname_100: str = rct_shard_file_name(1u64, 100u64)
+        let spath_100: str = "${gdir}/.marrow/mod-cache/alpha/${wk1}/${sname_100}"
+        let orig_bytes: Vec<u8> = std.sys.Fs.read(spath_100)?
+        let orig_len: u64 = orig_bytes.len()
+        // Append a torn/corrupt MCH1 tail record (valid magic + bogus CRC + partial payload).
+        let torn: Vec<u8> = orig_bytes.clone()
+        let thdr: [u8; 32] = [0u8; 32]
+        wire.put_u32_le(mut thdr, 0u64, marrow.CACHE_MCH1_MAGIC)
+        wire.put_u32_le(mut thdr, 4u64, 0xDEAD_BEEFu32)
+        wire.put_u64_le(mut thdr, 8u64, 1u64)
+        wire.put_u64_le(mut thdr, 16u64, 100u64)
+        wire.put_u32_le(mut thdr, 24u64, 5u32)
+        let ti: u64 = 0u64
+        while ti < 32u64 { torn.push(thdr[ti]); ti += 1u64 }
+        torn.push('b'); torn.push('a'); torn.push('d'); torn.push('!'); torn.push('!')
+        std.sys.Fs.write(spath_100, torn)?
+
+        rct_set_world(bh, wid1, false, 0u32)
+        let gr1: u64 = 0u64
+        let gr_ep1: u64 = 0u64
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                gr1 = marrow.Cache.get(1u64, 100u64)
+                gr_ep1 = marrow.Cache.get(9u64, 1u64)
+            }
+        }
+        rct_wait_idle()
+        // Torn tail was truncated back to the exact last valid record boundary.
+        let healed: Vec<u8> = std.sys.Fs.read(spath_100)?
+        assert healed.len() == orig_len
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                assert marrow.Cache.poll(mut done) == 2u32
+                assert done[0u64].status == marrow.CACHE_STATUS_OK && done[0u64].len == 11u32
+                assert done[1u64].status == marrow.CACHE_STATUS_OK && done[1u64].len == 10u32
+                let b1: [u8; 16] = [0u8; 16]
+                assert marrow.Cache.take(gr1, mut b1) == 11i64
+                assert b1[0u64] == 'f'
+                assert marrow.Cache.take(gr_ep1, mut b1) == 10i64
+                assert b1[9u64] == '1'
+            }
+        }
+
+        // 7. Mid-session corruption of an already-indexed record returns CACHE_STATUS_CORRUPT (5).
+        let corrupt: Vec<u8> = std.sys.Fs.read(spath_100)?
+        let last_i: u64 = corrupt.len() - 1u64
+        corrupt[last_i] = corrupt[last_i] ^ 0xFFu8
+        std.sys.Fs.write(spath_100, corrupt)?
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                let _gc: u64 = marrow.Cache.get(1u64, 100u64)
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                assert marrow.Cache.poll(mut done) == 1u32
+                assert done[0u64].status == marrow.CACHE_STATUS_CORRUPT
+            }
+        }
+
+        // 8. clear(Some(ns)), delete, and clear(None).
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                let _c1: u64 = marrow.Cache.clear(.Some(1u64))
+                let _g_ns2: u64 = marrow.Cache.get(2u64, 200u64)
+                let _d_ns2: u64 = marrow.Cache.delete(2u64, 200u64)
+                let _d_miss: u64 = marrow.Cache.delete(2u64, 200u64)
+                let _ca: u64 = marrow.Cache.clear(.None)
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                assert marrow.Cache.poll(mut done) == 5u32
+                assert done[0u64].status == marrow.CACHE_STATUS_OK
+                assert done[1u64].status == marrow.CACHE_STATUS_OK && done[1u64].len == 8u32
+                let b2: [u8; 16] = [0u8; 16]
+                assert marrow.Cache.take(done[1u64].id, mut b2) == 8i64
+                assert done[2u64].status == marrow.CACHE_STATUS_OK
+                assert done[3u64].status == marrow.CACHE_STATUS_NOT_FOUND
+                assert done[4u64].status == marrow.CACHE_STATUS_OK
+                let st: marrow.CacheStats = marrow.Cache.stats()
+                assert st.used_bytes == 0u64 && st.entry_count == 0u64
+            }
+        }
+
+        // 9. Compaction: overwrite the same key 6 times with 1 MiB (dead > max(4 MiB, 1 MiB)).
+        let one_mib: Vec<u8> = Vec.filled<u8>(1_048_576u64, 0x41u8)
+        let ci: u64 = 0u64
+        while ci < 6u64 {
+            one_mib[0u64] = (0x41u64 + ci).to_u8()
+            provide { RctMrtInvoker } {
+                provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                    assert marrow.Cache.put(7u64, 7u64, one_mib.view_of()) != 0u64
+                }
+            }
+            ci += 1u64
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                assert marrow.Cache.poll(mut done) == 6u32
+                let st: marrow.CacheStats = marrow.Cache.stats()
+                // Compacted after 5th write (dead = 4 MiB + 128 B > 4 MiB), then 6th appended (<= 2.1 MiB, well below 6 MiB).
+                assert st.used_bytes <= 2u64 * (1_048_576u64 + 32u64)
+                assert st.entry_count == 1u64
+            }
+        }
+        let sname_7: str = rct_shard_file_name(7u64, 7u64)
+        assert !std.sys.Fs.exists("${gdir}/.marrow/mod-cache/alpha/${wk1}/${sname_7}.tmp")?
+        let gc_id: u64 = 0u64
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                gc_id = marrow.Cache.get(7u64, 7u64)
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                assert marrow.Cache.poll(mut done) == 1u32 && done[0u64].status == marrow.CACHE_STATUS_OK
+                let got_mib: Vec<u8> = Vec.filled<u8>(1_048_576u64, 0u8)
+                assert marrow.Cache.take(gc_id, mut got_mib.view_of_mut()) == 1_048_576i64
+                assert got_mib[0u64] == 0x46u8 // 'A' + 5
+            }
+        }
+
+        // 10. Quarantine/reload drops unclaimed buffers and unpolled completions.
+        let gdrop: u64 = 0u64
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                gdrop = marrow.Cache.get(7u64, 7u64)
+            }
+        }
+        rct_wait_idle()
+        rt_cache_drop_slot(slot_a)
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_a) } {
+                assert marrow.Cache.poll(mut done) == 0u32
+                let bdrop: Vec<u8> = Vec.filled<u8>(1_048_576u64, 0u8)
+                assert marrow.Cache.take(gdrop, mut bdrop.view_of_mut()) == marrow.CACHE_TAKE_MISSING
+            }
+        }
+
+        // 11. 4 MiB cap (both BmodCacheLayer and raw mrt_svc_dispatch), quota config, and DiskLow.
+        let over_req: Vec<u8> = Vec.filled<u8>(20u64 + marrow.CACHE_MAX_ENTRY_BYTES + 1u64, 0x22u8)
+        let or_sl: [u8] = over_req.view_of_mut()
+        wire.put_u32_le(mut or_sl, 16u64, (marrow.CACHE_MAX_ENTRY_BYTES + 1u64).to_u32())
+        assert rct_raw_mrt_call(abi_vtable.SVC_CACHE, slot_a, marrow.OP_CACHE_PUT, or_sl, mut out8) == 8i32
+        assert wire.get_u64_le(out8, 0u64) == 0u64
+
+        assert rt_cache_apply_config("marrow.cache.max_mb", "999999") == .Some(0i32)
+        assert rt_cache_apply_config("cache.mod.beta.max_mb", "1") == .Some(0i32)
+        assert rt_cache_apply_config("cache.mod.BadId.max_mb", "1") == .Some(-2i32)
+        assert rt_cache_apply_config("cache.max_mb", "abc") == .Some(-2i32)
+        assert rt_cache_apply_config("vessel.worker_threads", "2").is_none()
+
+        let ch: u64 = rt_cache_store_handle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                let stb: marrow.CacheStats = marrow.Cache.stats()
+                assert stb.total_quota_bytes == marrow.CACHE_MAX_QUOTA_BYTES
+                assert stb.quota_bytes == 1_048_576u64
+            }
+        }
+        assert sys.SysC.msys_cache_set_quota(ch, "beta", 64u64) == 0i32
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                assert marrow.Cache.put(1u64, 1u64, "12345678") != 0u64
+                assert marrow.Cache.put(1u64, 2u64, "12345678") != 0u64
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                assert marrow.Cache.poll(mut done) == 2u32
+                assert done[0u64].status == marrow.CACHE_STATUS_OK
+                assert done[1u64].status == marrow.CACHE_STATUS_QUOTA
+            }
+        }
+
+        // DiskLow triggered by raising min_free_bytes above any real disk.
+        assert sys.SysC.msys_cache_set_min_free_bytes(ch, std.u64.MAX) == 0i32
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                assert marrow.Cache.put(1u64, 3u64, "x") != 0u64
+            }
+        }
+        rct_wait_idle()
+        provide { RctMrtInvoker } {
+            provide { marrow.Cache = marrow.BmodCacheLayer(ctx_b) } {
+                assert marrow.Cache.poll(mut done) == 1u32
+                assert done[0u64].status == marrow.CACHE_STATUS_DISK_LOW
+                assert (marrow.Cache.stats().flags & marrow.CACHE_STATS_FLAG_DISK_LOW) != 0u32
+            }
+        }
+    }
+}
