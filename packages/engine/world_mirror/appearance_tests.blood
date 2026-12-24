@@ -1,0 +1,307 @@
+namespace world_mirror
+
+// Regression and zero-allocation tests for `MBA1` block-appearance and `MBT1`
+// biome-tint tables (#362).
+
+priv fn test_build_sample_mba1(epoch: u64) -> Vec<u8> {
+    let sc: u64 = 4u64
+    let mc: u64 = 2u64
+    let total: u64 = MBA1_HEADER_BYTES + sc * MBA1_RECORD_BYTES + mc * MBA1_MOD_MAP_BYTES
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let sl: [u8] = buf.view_of_mut()
+    wire.put_u32_le(mut sl, 0u64, MBA1_MAGIC)
+    wire.put_u32_le(mut sl, 4u64, MBA1_VERSION)
+    wire.put_u32_le(mut sl, 8u64, total.to_u32())
+    wire.put_u32_le(mut sl, 12u64, sc.to_u32())
+    wire.put_u32_le(mut sl, 16u64, mc.to_u32())
+    wire.put_u32_le(mut sl, 20u64, 0u32)
+    wire.put_u64_le(mut sl, 24u64, epoch)
+
+    // State 0: air (all zero).
+    // State 1: grass_block (D dirt, U grass-tinted, N/S/W/E dirt base + 25% grass overlay).
+    let s1: u64 = MBA1_HEADER_BYTES + 1u64 * MBA1_RECORD_BYTES
+    wire.put_u32_le(mut sl, s1 + 0u64, 0x8660_43FFu32)
+    wire.put_u32_le(mut sl, s1 + 4u64, 0u32)
+    wire.put_u32_le(mut sl, s1 + 24u64 + 4u64, 0x9494_94FFu32)
+    sl[s1 + 48u64 + 1u64] = 1u8
+    let f: u64 = 2u64
+    while f < 6u64 {
+        wire.put_u32_le(mut sl, s1 + f * 4u64, 0x8660_43FFu32)
+        wire.put_u32_le(mut sl, s1 + 24u64 + f * 4u64, 0x9090_9040u32)
+        sl[s1 + 48u64 + f] = 1u8
+        f += 1u64
+    }
+    sl[s1 + 54u64] = 1u8 // Solid
+    sl[s1 + 55u64] = 1u8 // FullCube
+    sl[s1 + 56u64] = 0u8
+    sl[s1 + 57u64] = 15u8
+    sl[s1 + 58u64] = 255u8
+    sl[s1 + 59u64] = 0u8
+    sl[s1 + 60u64] = 16u8
+    sl[s1 + 61u64] = 0u8
+    wire.put_u16_le(mut sl, s1 + 62u64, 0x007Fu16) // all 6 FULL_FACE + OCCLUDES
+
+    // State 2: water source (fluid, animated, water tint).
+    let s2: u64 = MBA1_HEADER_BYTES + 2u64 * MBA1_RECORD_BYTES
+    let wf: u64 = 0u64
+    while wf < 6u64 {
+        wire.put_u32_le(mut sl, s2 + 24u64 + wf * 4u64, 0xBFBF_BFCCu32)
+        sl[s2 + 48u64 + wf] = 4u8
+        wf += 1u64
+    }
+    sl[s2 + 54u64] = 4u8 // Fluid
+    sl[s2 + 55u64] = 7u8 // Fluid
+    sl[s2 + 56u64] = 0u8
+    sl[s2 + 57u64] = 1u8
+    sl[s2 + 58u64] = 204u8
+    sl[s2 + 59u64] = 0u8
+    sl[s2 + 60u64] = 14u8
+    wire.put_u16_le(mut sl, s2 + 62u64, 0x0400u16) // ANIMATED
+
+    // State 3: glowing mod block (emissive, no_shade, slab_top).
+    let s3: u64 = MBA1_HEADER_BYTES + 3u64 * MBA1_RECORD_BYTES
+    wire.put_u32_le(mut sl, s3 + 4u64, 0xFFAA_22FFu32)
+    sl[s3 + 54u64] = 1u8
+    sl[s3 + 55u64] = 3u8 // SlabTop
+    sl[s3 + 56u64] = 15u8
+    sl[s3 + 57u64] = 0u8
+    sl[s3 + 58u64] = 255u8
+    sl[s3 + 59u64] = 8u8
+    sl[s3 + 60u64] = 16u8
+    wire.put_u16_le(mut sl, s3 + 62u64, 0x1842u16) // FULL_FACE_UP | OCCLUDES | EMISSIVE | NO_SHADE
+
+    // mod_map: (0 -> 1), (7 -> 3)
+    let mo: u64 = MBA1_HEADER_BYTES + sc * MBA1_RECORD_BYTES
+    wire.put_u32_le(mut sl, mo, 0u32)
+    wire.put_u32_le(mut sl, mo + 4u64, 1u32)
+    wire.put_u32_le(mut sl, mo + 8u64, 7u32)
+    wire.put_u32_le(mut sl, mo + 12u64, 3u32)
+    buf
+}
+
+priv fn test_build_sample_mbt1(epoch: u64, sparse: bool) -> Vec<u8> {
+    let cnt: u64 = 2u64
+    let total: u64 = MBT1_HEADER_BYTES + cnt * MBT1_RECORD_BYTES
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let sl: [u8] = buf.view_of_mut()
+    wire.put_u32_le(mut sl, 0u64, MBT1_MAGIC)
+    wire.put_u32_le(mut sl, 4u64, MBT1_VERSION)
+    wire.put_u32_le(mut sl, 8u64, total.to_u32())
+    wire.put_u32_le(mut sl, 12u64, cnt.to_u32())
+    wire.put_u32_le(mut sl, 16u64, 0u32)
+    wire.put_u32_le(mut sl, 20u64, 0u32)
+    wire.put_u64_le(mut sl, 24u64, epoch)
+
+    let id0: u32 = if sparse { 3u32 } else { 0u32 }
+    let id1: u32 = if sparse { 42u32 } else { 1u32 }
+    let b0: u64 = MBT1_HEADER_BYTES
+    wire.put_u32_le(mut sl, b0, id0)
+    wire.put_u32_le(mut sl, b0 + 4u64, 0x0091_BD59u32)
+    wire.put_u32_le(mut sl, b0 + 8u64, 0x0091_BD59u32)
+    wire.put_u32_le(mut sl, b0 + 12u64, 0x0077_AB2Fu32)
+    wire.put_u32_le(mut sl, b0 + 16u64, 0x00A3_7546u32)
+    wire.put_u32_le(mut sl, b0 + 20u64, 0x003F_76E4u32)
+
+    let b1: u64 = MBT1_HEADER_BYTES + MBT1_RECORD_BYTES
+    wire.put_u32_le(mut sl, b1, id1)
+    wire.put_u32_le(mut sl, b1 + 4u64, 0x006A_7039u32)
+    wire.put_u32_le(mut sl, b1 + 8u64, 0x004C_763Cu32)
+    wire.put_u32_le(mut sl, b1 + 12u64, 0x006A_7039u32)
+    wire.put_u32_le(mut sl, b1 + 16u64, 0x007B_5334u32)
+    wire.put_u32_le(mut sl, b1 + 20u64, 0x0061_7B64u32)
+    buf
+}
+
+@budget(max_heap_allocs: 0)
+priv fn test_lookup_zero_alloc(wm: WorldMirror) -> bool {
+    let g: MirroredBlockAppearance = get_block_appearance(wm.block_appearance, 1u32)
+    let m0: MirroredBlockAppearance = get_block_appearance(wm.block_appearance, MOD_BLOCK_STATE_BIT | 0u32)
+    let m7: MirroredBlockAppearance = get_block_appearance(wm.block_appearance, MOD_BLOCK_STATE_BIT | 7u32)
+    let miss: MirroredBlockAppearance = get_block_appearance(wm.block_appearance, MOD_BLOCK_STATE_BIT | 2u32)
+    let hi: MirroredBlockAppearance = get_block_appearance(wm.block_appearance, 0xC000_0000u32)
+    let unl: MirroredBlockAppearance = get_block_appearance(wm.block_appearance, BLOCK_UNLOADED)
+    let oob: MirroredBlockAppearance = get_block_appearance(wm.block_appearance, 99u32)
+    let bt0: MirroredBiomeTint = get_biome_tint(wm.biome_tints, 0u32)
+    let bt1: MirroredBiomeTint = get_biome_tint(wm.biome_tints, 1u32)
+    let btx: MirroredBiomeTint = get_biome_tint(wm.biome_tints, 9u32)
+    let empty_a: MirroredBlockAppearance = mirrored_block_appearance_empty()
+    g == m0
+        && g.face_rgba[0u64] == 0x8660_43FFu32
+        && g.face_rgba[1u64] == 0u32
+        && g.face_tint_rgba[1u64] == 0x9494_94FFu32
+        && g.face_tint_kind[1u64] == 1u8
+        && g.face_tint_rgba[2u64] == 0x9090_9040u32
+        && g.flags == 0x007Fu16
+        && m7.light_emission == 15u8
+        && m7.shape_kind == 3u8
+        && m7.y_min_16 == 8u8
+        && m7.y_max_16 == 16u8
+        && m7.flags == 0x1842u16
+        && miss == empty_a
+        && hi == empty_a
+        && unl == empty_a
+        && oob == empty_a
+        && bt0.water_rgb == 0x003F_76E4u32
+        && bt1.grass_rgb == 0x006A_7039u32
+        && bt1.grass_alt_rgb == 0x004C_763Cu32
+        && btx == mirrored_biome_tint_empty()
+}
+
+test "mba1_and_mbt1_decode_lookup_epoch_and_zero_alloc" {
+    assert std.mem.size_of<MirroredBlockAppearance>() == 64u64
+    assert std.mem.size_of<MirroredBiomeTint>() == 24u64
+    let wm: WorldMirror = WorldMirror.with_section_capacity(1u64)
+    assert wm.appearance_epoch == 0u64
+    assert block_appearance_state_count(wm.block_appearance) == 0u32
+    assert biome_tints_count(wm.biome_tints) == 0u32
+    assert get_block_appearance(wm.block_appearance, 1u32) == mirrored_block_appearance_empty()
+    assert get_biome_tint(wm.biome_tints, 0u32) == mirrored_biome_tint_empty()
+
+    assert apply_block_appearance_mba1(mut wm, test_build_sample_mba1(1u64))
+    assert wm.appearance_epoch == 1u64
+    assert block_appearance_state_count(wm.block_appearance) == 4u32
+
+    assert apply_biome_tints_mbt1(mut wm, test_build_sample_mbt1(2u64, false))
+    assert wm.appearance_epoch == 2u64
+    assert biome_tints_count(wm.biome_tints) == 2u32
+    assert test_lookup_zero_alloc(wm)
+
+    // Sparse MBT1 with stale/equal incoming epoch still bumps monotonically.
+    assert apply_biome_tints_mbt1(mut wm, test_build_sample_mbt1(2u64, true))
+    assert wm.appearance_epoch == 3u64
+    assert get_biome_tint(wm.biome_tints, 0u32) == mirrored_biome_tint_empty()
+    assert get_biome_tint(wm.biome_tints, 3u32).grass_rgb == 0x0091_BD59u32
+    assert get_biome_tint(wm.biome_tints, 42u32).grass_alt_rgb == 0x004C_763Cu32
+    assert get_biome_tint(wm.biome_tints, 41u32) == mirrored_biome_tint_empty()
+
+    // clear_all preserves resource-pack-scoped block_appearance and epoch.
+    clear_all(mut wm)
+    assert block_appearance_state_count(wm.block_appearance) == 4u32
+    assert wm.appearance_epoch == 3u64
+
+    // Clearing biome tints bumps epoch when a table was loaded; second clear is a no-op.
+    clear_biome_tints(mut wm)
+    assert biome_tints_count(wm.biome_tints) == 0u32
+    assert wm.appearance_epoch == 4u64
+    clear_biome_tints(mut wm)
+    assert wm.appearance_epoch == 4u64
+
+    // Higher incoming epoch jumps directly; saturation at MAX.
+    assert apply_block_appearance_mba1(mut wm, test_build_sample_mba1(10u64))
+    assert wm.appearance_epoch == 10u64
+    assert next_appearance_epoch(std.u64.MAX, 1u64) == std.u64.MAX
+
+    clear_appearance_all(mut wm)
+    assert wm.appearance_epoch == 0u64
+    assert block_appearance_state_count(wm.block_appearance) == 0u32
+}
+
+test "mba1_and_mbt1_reject_malformed_and_preserve_prior_state" {
+    let wm: WorldMirror = WorldMirror.with_section_capacity(1u64)
+    let good_a: Vec<u8> = test_build_sample_mba1(5u64)
+    let good_t: Vec<u8> = test_build_sample_mbt1(6u64, false)
+    assert apply_block_appearance_mba1(mut wm, good_a.clone())
+    assert apply_biome_tints_mbt1(mut wm, good_t.clone())
+
+    // Truncated / bad magic / version / total_bytes / flags / zero epoch.
+    assert parse_block_appearance_mba1(Vec.filled<u8>(31u64, 0u8)) is .None
+    let b: Vec<u8> = good_a.clone()
+    wire.put_u32_le(mut b.view_of_mut(), 0u64, 0xDEAD_BEEFu32)
+    assert !apply_block_appearance_mba1(mut wm, move b)
+
+    let b_ver: Vec<u8> = good_a.clone()
+    wire.put_u32_le(mut b_ver.view_of_mut(), 4u64, 2u32)
+    assert parse_block_appearance_mba1(move b_ver) is .None
+
+    let b_len: Vec<u8> = good_a.clone()
+    wire.put_u32_le(mut b_len.view_of_mut(), 8u64, (good_a.len() - 1u64).to_u32())
+    assert parse_block_appearance_mba1(move b_len) is .None
+
+    let b_fl: Vec<u8> = good_a.clone()
+    wire.put_u32_le(mut b_fl.view_of_mut(), 20u64, 1u32)
+    assert parse_block_appearance_mba1(move b_fl) is .None
+
+    let b_ep: Vec<u8> = good_a.clone()
+    wire.put_u64_le(mut b_ep.view_of_mut(), 24u64, 0u64)
+    assert parse_block_appearance_mba1(move b_ep) is .None
+
+    // Bad record fields: tint_kind, render_kind, shape_kind, light, y_min > y_max, reserved, flags.
+    let s1: u64 = MBA1_HEADER_BYTES + MBA1_RECORD_BYTES
+    let b_tk: Vec<u8> = good_a.clone()
+    b_tk[s1 + 48u64] = 5u8
+    assert parse_block_appearance_mba1(move b_tk) is .None
+
+    let b_rk: Vec<u8> = good_a.clone()
+    b_rk[s1 + 54u64] = 5u8
+    assert parse_block_appearance_mba1(move b_rk) is .None
+
+    let b_sk: Vec<u8> = good_a.clone()
+    b_sk[s1 + 55u64] = 9u8
+    assert parse_block_appearance_mba1(move b_sk) is .None
+
+    let b_le: Vec<u8> = good_a.clone()
+    b_le[s1 + 56u64] = 16u8
+    assert parse_block_appearance_mba1(move b_le) is .None
+
+    let b_lb: Vec<u8> = good_a.clone()
+    b_lb[s1 + 57u64] = 16u8
+    assert parse_block_appearance_mba1(move b_lb) is .None
+
+    let b_y: Vec<u8> = good_a.clone()
+    b_y[s1 + 59u64] = 12u8
+    b_y[s1 + 60u64] = 4u8
+    assert parse_block_appearance_mba1(move b_y) is .None
+
+    let b_res: Vec<u8> = good_a.clone()
+    b_res[s1 + 61u64] = 1u8
+    assert parse_block_appearance_mba1(move b_res) is .None
+
+    let b_rf: Vec<u8> = good_a.clone()
+    wire.put_u16_le(mut b_rf.view_of_mut(), s1 + 62u64, 0x2000u16)
+    assert parse_block_appearance_mba1(move b_rf) is .None
+
+    // Bad mod_map: unsorted/duplicate, OOB state_id, bit-30+ def_idx.
+    let mo: u64 = MBA1_HEADER_BYTES + 4u64 * MBA1_RECORD_BYTES
+    let b_dup: Vec<u8> = good_a.clone()
+    wire.put_u32_le(mut b_dup.view_of_mut(), mo + 8u64, 0u32)
+    assert parse_block_appearance_mba1(move b_dup) is .None
+
+    let b_oob: Vec<u8> = good_a.clone()
+    wire.put_u32_le(mut b_oob.view_of_mut(), mo + 12u64, 4u32)
+    assert parse_block_appearance_mba1(move b_oob) is .None
+
+    let b_def: Vec<u8> = good_a.clone()
+    wire.put_u32_le(mut b_def.view_of_mut(), mo + 8u64, MOD_BLOCK_STATE_BIT)
+    assert parse_block_appearance_mba1(move b_def) is .None
+
+    // MBT1 rejections: truncated, bad magic, version, flags, reserved, zero epoch, unsorted, high RGB byte.
+    assert parse_biome_tints_mbt1(Vec.filled<u8>(31u64, 0u8)) is .None
+    let t_mag: Vec<u8> = good_t.clone()
+    wire.put_u32_le(mut t_mag.view_of_mut(), 0u64, MBA1_MAGIC)
+    assert !apply_biome_tints_mbt1(mut wm, move t_mag)
+
+    let t_ver: Vec<u8> = good_t.clone()
+    wire.put_u32_le(mut t_ver.view_of_mut(), 4u64, 9u32)
+    assert parse_biome_tints_mbt1(move t_ver) is .None
+
+    let t_res: Vec<u8> = good_t.clone()
+    wire.put_u32_le(mut t_res.view_of_mut(), 20u64, 1u32)
+    assert parse_biome_tints_mbt1(move t_res) is .None
+
+    let t_ep: Vec<u8> = good_t.clone()
+    wire.put_u64_le(mut t_ep.view_of_mut(), 24u64, 0u64)
+    assert parse_biome_tints_mbt1(move t_ep) is .None
+
+    let t_dup: Vec<u8> = good_t.clone()
+    wire.put_u32_le(mut t_dup.view_of_mut(), MBT1_HEADER_BYTES + MBT1_RECORD_BYTES, 0u32)
+    assert parse_biome_tints_mbt1(move t_dup) is .None
+
+    let t_hi: Vec<u8> = good_t.clone()
+    wire.put_u32_le(mut t_hi.view_of_mut(), MBT1_HEADER_BYTES + 4u64, 0xFF91_BD59u32)
+    assert parse_biome_tints_mbt1(move t_hi) is .None
+
+    // Prior state and epoch untouched after rejected updates.
+    assert wm.appearance_epoch == 6u64
+    assert block_appearance_state_count(wm.block_appearance) == 4u32
+    assert biome_tints_count(wm.biome_tints) == 2u32
+}

@@ -4322,6 +4322,104 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         cn.to_u32()
     }
+    fn appearance_epoch() -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return 0u64
+            }
+            sim_appearance_epoch_locked(st)
+        })
+    }
+    fn block_appearance(states: [u32], mut out: [BlockAppearance]) -> u32 {
+        let raw_n: u64 = if states.len() < out.len() { states.len() } else { out.len() }
+        let n: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+        if n == 0u64 {
+            return 0u32
+        }
+        if n <= 8u64 {
+            let (cnt, tmp): (u32, [BlockAppearance; 8]) = std.sync.Shared.with_mutex<SimState, (u32, [BlockAppearance; 8])>(
+                s,
+                |mut st: SimState| -> (u32, [BlockAppearance; 8]) {
+                    let buf: [BlockAppearance; 8] = [block_appearance_empty(); 8]
+                    if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                        return (0u32, buf)
+                    }
+                    let c: u32 = sim_block_appearance_locked(st, states[0u64..n], mut buf[0u64..n])
+                    (c, buf)
+                },
+            )
+            let cn: u64 = if cnt.to_u64() < n { cnt.to_u64() } else { n }
+            let i: u64 = 0u64
+            while i < cn {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+            return cn.to_u32()
+        }
+        let (cnt, tmp): (u32, Vec<BlockAppearance>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<BlockAppearance>)>(
+            s,
+            |mut st: SimState| -> (u32, Vec<BlockAppearance>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                    return (0u32, Vec.new<BlockAppearance>())
+                }
+                let buf: Vec<BlockAppearance> = Vec.filled<BlockAppearance>(n, block_appearance_empty())
+                let c: u32 = sim_block_appearance_locked(st, states[0u64..n], mut buf.view_of_mut())
+                (c, move buf)
+            },
+        )
+        let cn: u64 = if cnt.to_u64() < n { cnt.to_u64() } else { n }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = tmp[i]
+            i += 1u64
+        }
+        cn.to_u32()
+    }
+    fn biome_tints(biome_ids: [u32], mut out: [BiomeTint]) -> u32 {
+        let raw_n: u64 = if biome_ids.len() < out.len() { biome_ids.len() } else { out.len() }
+        let n: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+        if n == 0u64 {
+            return 0u32
+        }
+        if n <= 16u64 {
+            let (cnt, tmp): (u32, [BiomeTint; 16]) = std.sync.Shared.with_mutex<SimState, (u32, [BiomeTint; 16])>(
+                s,
+                |mut st: SimState| -> (u32, [BiomeTint; 16]) {
+                    let buf: [BiomeTint; 16] = [biome_tint_empty(); 16]
+                    if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                        return (0u32, buf)
+                    }
+                    let c: u32 = sim_biome_tints_locked(st, biome_ids[0u64..n], mut buf[0u64..n])
+                    (c, buf)
+                },
+            )
+            let cn: u64 = if cnt.to_u64() < n { cnt.to_u64() } else { n }
+            let i: u64 = 0u64
+            while i < cn {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+            return cn.to_u32()
+        }
+        let (cnt, tmp): (u32, Vec<BiomeTint>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<BiomeTint>)>(
+            s,
+            |mut st: SimState| -> (u32, Vec<BiomeTint>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                    return (0u32, Vec.new<BiomeTint>())
+                }
+                let buf: Vec<BiomeTint> = Vec.filled<BiomeTint>(n, biome_tint_empty())
+                let c: u32 = sim_biome_tints_locked(st, biome_ids[0u64..n], mut buf.view_of_mut())
+                (c, move buf)
+            },
+        )
+        let cn: u64 = if cnt.to_u64() < n { cnt.to_u64() } else { n }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = tmp[i]
+            i += 1u64
+        }
+        cn.to_u32()
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -6724,6 +6822,45 @@ pub fn sim_set_block_acks(s: std.sync.Shared<std.sync.Mutex<SimState>>, sent: u3
     })
 }
 
+/// Sets the simulated epoch returned by `WorldRead.appearance_epoch`.
+pub fn sim_set_appearance_epoch(s: std.sync.Shared<std.sync.Mutex<SimState>>, epoch: u64) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.appearance_epoch = epoch
+    })
+}
+
+/// Sets (or clears when equal to `block_appearance_empty()`) the simulated `BlockAppearance`
+/// for global block-state ID `state`.
+pub fn sim_set_block_appearance(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    state: u32,
+    appearance: BlockAppearance,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if appearance == block_appearance_empty() {
+            let _r: Option<BlockAppearance> = st.block_appearances.remove(state)
+        } else {
+            st.block_appearances.insert(state, appearance)
+        }
+    })
+}
+
+/// Sets (or clears when equal to `biome_tint_empty()`) the simulated `BiomeTint`
+/// for numeric `biome_id`.
+pub fn sim_set_biome_tint(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    biome_id: u32,
+    tint: BiomeTint,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if tint == biome_tint_empty() {
+            let _r: Option<BiomeTint> = st.biome_tints.remove(biome_id)
+        } else {
+            st.biome_tints.insert(biome_id, tint)
+        }
+    })
+}
+
 /// Sets the simulated `WorldIdentity` returned by `WorldRead.world_identity` (sanitizing invalid fields).
 pub fn sim_set_world_identity(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: WorldIdentity) {
     let clean: WorldIdentity = world_identity_sanitize(id)
@@ -7828,6 +7965,125 @@ pub fn decode_block_facts(src: [u8]) -> Option<BlockFacts> {
         hardness: wire.get_f32_le(src, 4u64)
         first_box: wire.get_u32_le(src, 8u64)
         box_count: wire.get_u32_le(src, 12u64)
+    })
+}
+
+/// Encodes a `BlockAppearance` into `BLOCK_APPEARANCE_WIRE_BYTES` (`64`) little-endian bytes.
+/// Returns `false` when `dst` is shorter than `64` bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_appearance(mut dst: [u8], a: BlockAppearance) -> bool {
+    if dst.len() < BLOCK_APPEARANCE_WIRE_BYTES {
+        return false
+    }
+    let f: u64 = 0u64
+    while f < APPEARANCE_FACE_COUNT {
+        wire.put_u32_le(mut dst, f * 4u64, a.face_rgba[f])
+        wire.put_u32_le(mut dst, 24u64 + f * 4u64, a.face_tint_rgba[f])
+        dst[48u64 + f] = a.face_tint_kind[f]
+        f += 1u64
+    }
+    dst[54u64] = a.render_kind
+    dst[55u64] = a.shape_kind
+    dst[56u64] = a.light_emission
+    dst[57u64] = a.light_block
+    dst[58u64] = a.opacity
+    dst[59u64] = a.y_min_16
+    dst[60u64] = a.y_max_16
+    dst[61u64] = 0u8
+    wire.put_u16_le(mut dst, 62u64, a.flags & APPEAR_FLAG_MASK)
+    true
+}
+
+/// Decodes and validates a `BlockAppearance` from `BLOCK_APPEARANCE_WIRE_BYTES` (`64`)
+/// little-endian bytes, returning `.None` when `src` is truncated or contains invalid fields.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_appearance(src: [u8]) -> Option<BlockAppearance> {
+    if src.len() < BLOCK_APPEARANCE_WIRE_BYTES {
+        return .None
+    }
+    let face_rgba: [u32; 6] = [0u32; 6]
+    let face_tint_rgba: [u32; 6] = [0u32; 6]
+    let face_tint_kind: [u8; 6] = [0u8; 6]
+    let f: u64 = 0u64
+    while f < APPEARANCE_FACE_COUNT {
+        let tk: u8 = src[48u64 + f]
+        if tk > TINT_WATER {
+            return .None
+        }
+        face_rgba[f] = wire.get_u32_le(src, f * 4u64)
+        face_tint_rgba[f] = wire.get_u32_le(src, 24u64 + f * 4u64)
+        face_tint_kind[f] = tk
+        f += 1u64
+    }
+    let rk: u8 = src[54u64]
+    let sk: u8 = src[55u64]
+    let le: u8 = src[56u64]
+    let lb: u8 = src[57u64]
+    let op: u8 = src[58u64]
+    let y0: u8 = src[59u64]
+    let y1: u8 = src[60u64]
+    let res: u8 = src[61u64]
+    let fl: u16 = wire.get_u16_le(src, 62u64)
+    if rk > RENDER_FLUID || sk > SHAPE_PARTIAL || le > 15u8 || lb > 15u8 {
+        return .None
+    }
+    if y0 > 16u8 || y1 > 16u8 || y0 > y1 || res != 0u8 || (fl & APPEAR_FLAG_MASK) != fl {
+        return .None
+    }
+    .Some(BlockAppearance {
+        face_rgba: face_rgba
+        face_tint_rgba: face_tint_rgba
+        face_tint_kind: face_tint_kind
+        render_kind: rk
+        shape_kind: sk
+        light_emission: le
+        light_block: lb
+        opacity: op
+        y_min_16: y0
+        y_max_16: y1
+        reserved: 0u8
+        flags: fl
+    })
+}
+
+/// Encodes a `BiomeTint` into `BIOME_TINT_WIRE_BYTES` (`24`) little-endian bytes.
+/// Returns `false` when `dst` is shorter than `24` bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_biome_tint(mut dst: [u8], t: BiomeTint) -> bool {
+    if dst.len() < BIOME_TINT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, t.biome_id)
+    wire.put_u32_le(mut dst, 4u64, t.grass_rgb & 0x00FF_FFFFu32)
+    wire.put_u32_le(mut dst, 8u64, t.grass_alt_rgb & 0x00FF_FFFFu32)
+    wire.put_u32_le(mut dst, 12u64, t.foliage_rgb & 0x00FF_FFFFu32)
+    wire.put_u32_le(mut dst, 16u64, t.dry_foliage_rgb & 0x00FF_FFFFu32)
+    wire.put_u32_le(mut dst, 20u64, t.water_rgb & 0x00FF_FFFFu32)
+    true
+}
+
+/// Decodes and validates a `BiomeTint` from `BIOME_TINT_WIRE_BYTES` (`24`) little-endian bytes,
+/// returning `.None` when `src` is truncated or any RGB high byte is non-zero.
+@budget(max_heap_allocs: 0)
+pub fn decode_biome_tint(src: [u8]) -> Option<BiomeTint> {
+    if src.len() < BIOME_TINT_WIRE_BYTES {
+        return .None
+    }
+    let g: u32 = wire.get_u32_le(src, 4u64)
+    let ga: u32 = wire.get_u32_le(src, 8u64)
+    let fo: u32 = wire.get_u32_le(src, 12u64)
+    let df: u32 = wire.get_u32_le(src, 16u64)
+    let wa: u32 = wire.get_u32_le(src, 20u64)
+    if ((g | ga | fo | df | wa) & 0xFF00_0000u32) != 0u32 {
+        return .None
+    }
+    .Some(BiomeTint {
+        biome_id: wire.get_u32_le(src, 0u64)
+        grass_rgb: g
+        grass_alt_rgb: ga
+        foliage_rgb: fo
+        dry_foliage_rgb: df
+        water_rgb: wa
     })
 }
 

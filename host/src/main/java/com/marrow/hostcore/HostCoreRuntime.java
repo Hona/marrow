@@ -345,6 +345,12 @@ public final class HostCoreRuntime {
     /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MBF1} v1 block-state registry region. */
     public static final String CFG_BLOCK_FACTS_REGION = "marrow.block_facts_region";
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the retained client-only {@code MBA1} v1 block-appearance region. */
+    public static final String CFG_BLOCK_APPEARANCE_REGION = "marrow.block_appearance_region";
+
+    /** Native config key carrying {@code "<addr>:<len>"} of the retained client-only {@code MBT1} v1 biome-tint region. */
+    public static final String CFG_BIOME_TINTS_REGION = "marrow.biome_tints_region";
+
     /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MTL1} v1 item tool-rule region. */
     public static final String CFG_TOOL_TABLE_REGION = "marrow.tool_table_region";
 
@@ -889,6 +895,8 @@ public final class HostCoreRuntime {
     private int blockStatesPublishedLen;
     private boolean blockStatesPublished;
     private final RetainedRegion blockFactsRegion = new RetainedRegion(CFG_BLOCK_FACTS_REGION, "BLOCK_FACTS");
+    private final RetainedRegion blockAppearanceRegion = new RetainedRegion(CFG_BLOCK_APPEARANCE_REGION, "BLOCK_APPEARANCE");
+    private final RetainedRegion biomeTintsRegion = new RetainedRegion(CFG_BIOME_TINTS_REGION, "BIOME_TINTS");
     private final RetainedRegion toolTableRegion = new RetainedRegion(CFG_TOOL_TABLE_REGION, "TOOL_TABLE");
     private final RetainedRegion clientRecipesRegion = new RetainedRegion(CFG_CLIENT_RECIPES_REGION, "CLIENT_RECIPES");
     private final RetainedRegion clientCommandRegion = new RetainedRegion(CFG_CLIENT_COMMAND_REGION, "CLIENT_COMMAND");
@@ -4654,6 +4662,8 @@ public final class HostCoreRuntime {
         emittedRedstone.clear();
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
+        blockAppearanceRegion.clearOnShutdown();
+        biomeTintsRegion.clearOnShutdown();
         toolTableRegion.clearOnShutdown();
         clientRecipesRegion.clearOnShutdown();
         clientCommandRegion.clearOnShutdown();
@@ -8494,6 +8504,11 @@ public final class HostCoreRuntime {
         return !isDedicatedServer() && isWorldReadActive();
     }
 
+    /** Returns {@code true} on a client when any enabled, non-quarantined mod holds {@link HostAbi#CAP_WORLD_READ}. */
+    public boolean isBlockAppearanceActive() {
+        return !isDedicatedServer() && isWorldReadActive();
+    }
+
     /**
      * Returns {@code true} when any enabled, non-quarantined mod holds {@link HostAbi#CAP_WORLD_READ}
      * or {@link HostAbi#CAP_WORLD_WRITE}, so vanilla container ports must be mirrored.
@@ -10986,6 +11001,56 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Copies a validated {@code MBA1} v1 client-only block-appearance snapshot into a retained
+     * off-heap region and publishes {@code "<addr>:<len>"} under
+     * {@value #CFG_BLOCK_APPEARANCE_REGION}. Returns {@code false} on a dedicated server, after
+     * shutdown, when no active mod holds {@link HostAbi#CAP_WORLD_READ}, or when the header is invalid.
+     */
+    public boolean publishBlockAppearanceRegion(byte[] mba1Bytes) {
+        if (shutdownDone || !isBlockAppearanceActive() || !BlockAppearanceCodec.hasValidMba1Header(mba1Bytes)) {
+            return false;
+        }
+        return blockAppearanceRegion.publish(
+            mba1Bytes, BlockAppearanceCodec.MBA1_HEADER_BYTES, BlockAppearanceCodec.MBA1_MAX_BYTES
+        );
+    }
+
+    /** Clears and retires any published {@code MBA1} v1 block-appearance region. */
+    public void clearBlockAppearanceRegion() {
+        blockAppearanceRegion.clearOnShutdown();
+    }
+
+    /** Returns {@code true} while an {@code MBA1} block-appearance region is retained. */
+    public boolean hasBlockAppearanceRegion() {
+        return blockAppearanceRegion.current() != null;
+    }
+
+    /**
+     * Copies a validated {@code MBT1} v1 client-only biome-tint snapshot into a retained off-heap
+     * region and publishes {@code "<addr>:<len>"} under {@value #CFG_BIOME_TINTS_REGION}. Returns
+     * {@code false} on a dedicated server, after shutdown, when no active mod holds
+     * {@link HostAbi#CAP_WORLD_READ}, or when the header is invalid.
+     */
+    public boolean publishBiomeTintsRegion(byte[] mbt1Bytes) {
+        if (shutdownDone || !isBlockAppearanceActive() || !BlockAppearanceCodec.hasValidMbt1Header(mbt1Bytes)) {
+            return false;
+        }
+        return biomeTintsRegion.publish(
+            mbt1Bytes, BlockAppearanceCodec.MBT1_HEADER_BYTES, BlockAppearanceCodec.MBT1_MAX_BYTES
+        );
+    }
+
+    /** Clears and retires any published {@code MBT1} v1 biome-tint region. */
+    public void clearBiomeTintsRegion() {
+        biomeTintsRegion.clearOnShutdown();
+    }
+
+    /** Returns {@code true} while an {@code MBT1} biome-tint region is retained. */
+    public boolean hasBiomeTintsRegion() {
+        return biomeTintsRegion.current() != null;
+    }
+
+    /**
      * Copies a validated {@code MTL1} v1 item tool-rule snapshot into a retained off-heap
      * region and publishes {@code "<addr>:<len>"} under {@value #CFG_TOOL_TABLE_REGION} on both
      * client and dedicated-server runtimes.
@@ -11081,6 +11146,14 @@ public final class HostCoreRuntime {
 
     OffHeapRegion blockFactsRegionForTest() {
         return blockFactsRegion.current();
+    }
+
+    OffHeapRegion blockAppearanceRegionForTest() {
+        return blockAppearanceRegion.current();
+    }
+
+    OffHeapRegion biomeTintsRegionForTest() {
+        return biomeTintsRegion.current();
     }
 
     OffHeapRegion toolTableRegionForTest() {

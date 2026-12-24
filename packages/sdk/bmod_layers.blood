@@ -4126,6 +4126,126 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
     fn dimension_list(mut out: [i32]) -> u32 {
         bmod_call_i32_list(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_DIMENSION_LIST, mut out)
     }
+    fn appearance_epoch() -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return 0u64
+        }
+        let req: [u8; 0] = []
+        let out: [u8; 8] = [0u8; 8]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_APPEARANCE_EPOCH, req, mut out) else {
+            return 0u64
+        }
+        if n < APPEARANCE_EPOCH_WIRE_BYTES {
+            return 0u64
+        }
+        wire.get_u64_le(out, 0u64)
+    }
+    fn block_appearance(states: [u32], mut out: [BlockAppearance]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return 0u32
+        }
+        let raw_n: u64 = if states.len() < out.len() { states.len() } else { out.len() }
+        let total: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+        if total == 0u64 {
+            return 0u32
+        }
+        if total <= 8u64 {
+            let req: [u8; 36] = [0u8; 36]
+            wire.put_u32_le(mut req, 0u64, total.to_u32())
+            let i: u64 = 0u64
+            while i < total {
+                wire.put_u32_le(mut req, 4u64 + i * 4u64, states[i])
+                i += 1u64
+            }
+            let resp: [u8; 516] = [0u8; 516]
+            let req_len: u64 = 4u64 + total * 4u64
+            let need: u64 = 4u64 + total * BLOCK_APPEARANCE_WIRE_BYTES
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_APPEARANCE, req[0u64..req_len], mut resp[0u64..need]) else {
+                return 0u32
+            }
+            return bmod_decode_block_appearance_slice(resp[0u64..n], total, mut out)
+        }
+        let max_batch: u64 = bmod_clamp_items(BMOD_BLOCK_APPEARANCE_CHUNK, 4u64, BLOCK_APPEARANCE_WIRE_BYTES)
+        let batch_cap: u64 = if total < max_batch { total } else { max_batch }
+        let req: Vec<u8> = Vec.filled<u8>(4u64 + batch_cap * 4u64, 0u8)
+        let resp: Vec<u8> = Vec.filled<u8>(4u64 + batch_cap * BLOCK_APPEARANCE_WIRE_BYTES, 0u8)
+        let done: u64 = 0u64
+        while done < total {
+            let rem: u64 = total - done
+            let take: u64 = if rem < batch_cap { rem } else { batch_cap }
+            wire.put_u32_le(mut req.view_of_mut(), 0u64, take.to_u32())
+            let i: u64 = 0u64
+            while i < take {
+                wire.put_u32_le(mut req.view_of_mut(), 4u64 + i * 4u64, states[done + i])
+                i += 1u64
+            }
+            let req_len: u64 = 4u64 + take * 4u64
+            let need: u64 = 4u64 + take * BLOCK_APPEARANCE_WIRE_BYTES
+            let resp_sl: [u8] = resp.view_of_mut()
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_APPEARANCE, req.view_of()[0u64..req_len], mut resp_sl[0u64..need]) else {
+                break
+            }
+            let got: u64 = bmod_decode_block_appearance_slice(resp.view_of()[0u64..n], take, mut out[done..done + take]).to_u64()
+            done += got
+            if got < take {
+                break
+            }
+        }
+        done.to_u32()
+    }
+    fn biome_tints(biome_ids: [u32], mut out: [BiomeTint]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return 0u32
+        }
+        let raw_n: u64 = if biome_ids.len() < out.len() { biome_ids.len() } else { out.len() }
+        let total: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+        if total == 0u64 {
+            return 0u32
+        }
+        if total <= 16u64 {
+            let req: [u8; 68] = [0u8; 68]
+            wire.put_u32_le(mut req, 0u64, total.to_u32())
+            let i: u64 = 0u64
+            while i < total {
+                wire.put_u32_le(mut req, 4u64 + i * 4u64, biome_ids[i])
+                i += 1u64
+            }
+            let resp: [u8; 388] = [0u8; 388]
+            let req_len: u64 = 4u64 + total * 4u64
+            let need: u64 = 4u64 + total * BIOME_TINT_WIRE_BYTES
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BIOME_TINTS, req[0u64..req_len], mut resp[0u64..need]) else {
+                return 0u32
+            }
+            return bmod_decode_biome_tints_slice(resp[0u64..n], total, mut out)
+        }
+        let max_batch: u64 = bmod_clamp_items(BMOD_BIOME_TINTS_CHUNK, 4u64, BIOME_TINT_WIRE_BYTES)
+        let batch_cap: u64 = if total < max_batch { total } else { max_batch }
+        let req: Vec<u8> = Vec.filled<u8>(4u64 + batch_cap * 4u64, 0u8)
+        let resp: Vec<u8> = Vec.filled<u8>(4u64 + batch_cap * BIOME_TINT_WIRE_BYTES, 0u8)
+        let done: u64 = 0u64
+        while done < total {
+            let rem: u64 = total - done
+            let take: u64 = if rem < batch_cap { rem } else { batch_cap }
+            wire.put_u32_le(mut req.view_of_mut(), 0u64, take.to_u32())
+            let i: u64 = 0u64
+            while i < take {
+                wire.put_u32_le(mut req.view_of_mut(), 4u64 + i * 4u64, biome_ids[done + i])
+                i += 1u64
+            }
+            let req_len: u64 = 4u64 + take * 4u64
+            let need: u64 = 4u64 + take * BIOME_TINT_WIRE_BYTES
+            let resp_sl: [u8] = resp.view_of_mut()
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BIOME_TINTS, req.view_of()[0u64..req_len], mut resp_sl[0u64..need]) else {
+                break
+            }
+            let got: u64 = bmod_decode_biome_tints_slice(resp.view_of()[0u64..n], take, mut out[done..done + take]).to_u64()
+            done += got
+            if got < take {
+                break
+            }
+        }
+        done.to_u32()
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -4243,6 +4363,52 @@ priv fn bmod_call_item_text(
 
 /// Per-call batch cap for `BmodWorldReadLayer.block_facts` (fits in the 64 KiB vtable scratch buffer).
 priv const BMOD_BLOCK_FACTS_CHUNK: u64 = 1024u64
+/// Per-call batch cap for `BmodWorldReadLayer.block_appearance` (fits in the 64 KiB vtable scratch buffer).
+priv const BMOD_BLOCK_APPEARANCE_CHUNK: u64 = 512u64
+/// Per-call batch cap for `BmodWorldReadLayer.biome_tints` (fits in the 64 KiB vtable scratch buffer).
+priv const BMOD_BIOME_TINTS_CHUNK: u64 = 1024u64
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_decode_block_appearance_slice(src: [u8], max_out: u64, mut out: [BlockAppearance]) -> u32 {
+    if src.len() < 4u64 {
+        return 0u32
+    }
+    let cnt: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    if cnt > max_out || cnt > out.len() || cnt > (src.len() - 4u64) / BLOCK_APPEARANCE_WIRE_BYTES {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < cnt {
+        let off: u64 = 4u64 + i * BLOCK_APPEARANCE_WIRE_BYTES
+        let .Some(a) = decode_block_appearance(src[off..off + BLOCK_APPEARANCE_WIRE_BYTES]) else {
+            return 0u32
+        }
+        out[i] = a
+        i += 1u64
+    }
+    cnt.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_decode_biome_tints_slice(src: [u8], max_out: u64, mut out: [BiomeTint]) -> u32 {
+    if src.len() < 4u64 {
+        return 0u32
+    }
+    let cnt: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    if cnt > max_out || cnt > out.len() || cnt > (src.len() - 4u64) / BIOME_TINT_WIRE_BYTES {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < cnt {
+        let off: u64 = 4u64 + i * BIOME_TINT_WIRE_BYTES
+        let .Some(t) = decode_biome_tint(src[off..off + BIOME_TINT_WIRE_BYTES]) else {
+            return 0u32
+        }
+        out[i] = t
+        i += 1u64
+    }
+    cnt.to_u32()
+}
 /// Per-call batch cap for `BmodWorldReadLayer.block_boxes` (fits in the 64 KiB vtable scratch buffer).
 priv const BMOD_BLOCK_BOXES_CHUNK: u64 = 1024u64
 /// Per-call batch cap for `BmodWorldReadLayer.block_break_ticks` (fits in the 64 KiB vtable scratch buffer).

@@ -349,6 +349,12 @@ pub struct WorldMirror {
     pub block_facts: BlockFactsTable
     /// Validated `MTL1` registered item `DataComponents.TOOL` rule snapshot (preserved across `clear_all`).
     pub tool_table: ToolTable
+    /// Validated client-only `MBA1` block-state appearance snapshot (preserved across `clear_all`).
+    pub block_appearance: BlockAppearanceTable
+    /// Validated client-only `MBT1` biome-tint snapshot (cleared on disconnect/shutdown).
+    pub biome_tints: BiomeTintTable
+    /// Monotonic client-only appearance epoch (`0` before first bake).
+    pub appearance_epoch: u64
     /// The surroundings and act news of each player.
     pub senses: SenseLog
 }
@@ -368,6 +374,9 @@ pub fn WorldMirror.new() -> WorldMirror {
         redstone_overrides: RedstoneOverrides.new(),
         block_facts: BlockFactsTable.new(),
         tool_table: ToolTable.new(),
+        block_appearance: BlockAppearanceTable.new(),
+        biome_tints: BiomeTintTable.new(),
+        appearance_epoch: 0u64,
         senses: SenseLog.new(),
     }
 }
@@ -387,6 +396,9 @@ pub fn WorldMirror.with_section_capacity(section_cap: u64) -> WorldMirror {
         redstone_overrides: RedstoneOverrides.new(),
         block_facts: BlockFactsTable.new(),
         tool_table: ToolTable.new(),
+        block_appearance: BlockAppearanceTable.new(),
+        biome_tints: BiomeTintTable.new(),
+        appearance_epoch: 0u64,
         senses: SenseLog.new(),
     }
 }
@@ -421,6 +433,52 @@ pub fn apply_tool_table_mtl1(mut wm: WorldMirror, move raw: Vec<u8>) -> bool {
 /// Clears `wm.tool_table`.
 pub fn clear_tool_table(mut wm: WorldMirror) {
     tool_table_clear(mut wm.tool_table)
+}
+
+/// Validates and installs a client-only `MBA1` v1 block-appearance snapshot on `wm`,
+/// advancing `wm.appearance_epoch` monotonically. Leaves prior state intact on failure.
+pub fn apply_block_appearance_mba1(mut wm: WorldMirror, move raw: Vec<u8>) -> bool {
+    let .Some(tbl) = parse_block_appearance_mba1(move raw) else {
+        return false
+    }
+    let ep: u64 = block_appearance_table_epoch(tbl)
+    wm.block_appearance = move tbl
+    wm.appearance_epoch = next_appearance_epoch(wm.appearance_epoch, ep)
+    true
+}
+
+/// Clears `wm.block_appearance` and resets `wm.appearance_epoch` to `0`.
+pub fn clear_block_appearance(mut wm: WorldMirror) {
+    block_appearance_clear(mut wm.block_appearance)
+    wm.appearance_epoch = 0u64
+}
+
+/// Validates and installs a client-only `MBT1` v1 biome-tint snapshot on `wm`,
+/// advancing `wm.appearance_epoch` monotonically. Leaves prior state intact on failure.
+pub fn apply_biome_tints_mbt1(mut wm: WorldMirror, move raw: Vec<u8>) -> bool {
+    let .Some(tbl) = parse_biome_tints_mbt1(move raw) else {
+        return false
+    }
+    let ep: u64 = biome_tints_table_epoch(tbl)
+    wm.biome_tints = move tbl
+    wm.appearance_epoch = next_appearance_epoch(wm.appearance_epoch, ep)
+    true
+}
+
+/// Clears `wm.biome_tints`, bumping `wm.appearance_epoch` when a prior table was active.
+pub fn clear_biome_tints(mut wm: WorldMirror) {
+    let had: bool = biome_tints_count(wm.biome_tints) > 0u32
+    biome_tints_clear(mut wm.biome_tints)
+    if had && wm.appearance_epoch > 0u64 {
+        wm.appearance_epoch = next_appearance_epoch(wm.appearance_epoch, wm.appearance_epoch)
+    }
+}
+
+/// Clears both `wm.block_appearance` and `wm.biome_tints` and resets `wm.appearance_epoch` to `0`.
+pub fn clear_appearance_all(mut wm: WorldMirror) {
+    block_appearance_clear(mut wm.block_appearance)
+    biome_tints_clear(mut wm.biome_tints)
+    wm.appearance_epoch = 0u64
 }
 
 /// Updates `world_time` and `day_time` in game ticks.

@@ -1,0 +1,248 @@
+namespace runtime
+
+// Runtime regression tests for client-only `MBA1`/`MBT1` retained regions and
+// `WorldRead.{appearance_epoch, block_appearance, biome_tints}` (#362).
+
+priv fn rt362_build_mba1(epoch: u64, top_tint: u32) -> Vec<u8> {
+    let sc: u64 = 3u64
+    let mc: u64 = 1u64
+    let total: u64 = world_mirror.MBA1_HEADER_BYTES
+        + sc * world_mirror.MBA1_RECORD_BYTES
+        + mc * world_mirror.MBA1_MOD_MAP_BYTES
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let sl: [u8] = buf.view_of_mut()
+    wire.put_u32_le(mut sl, 0u64, world_mirror.MBA1_MAGIC)
+    wire.put_u32_le(mut sl, 4u64, world_mirror.MBA1_VERSION)
+    wire.put_u32_le(mut sl, 8u64, total.to_u32())
+    wire.put_u32_le(mut sl, 12u64, sc.to_u32())
+    wire.put_u32_le(mut sl, 16u64, mc.to_u32())
+    wire.put_u32_le(mut sl, 20u64, 0u32)
+    wire.put_u64_le(mut sl, 24u64, epoch)
+
+    // State 1: grass-like block.
+    let s1: u64 = world_mirror.MBA1_HEADER_BYTES + world_mirror.MBA1_RECORD_BYTES
+    wire.put_u32_le(mut sl, s1, 0x8660_43FFu32)
+    wire.put_u32_le(mut sl, s1 + 24u64 + 4u64, top_tint)
+    sl[s1 + 48u64 + 1u64] = marrow.TINT_GRASS
+    sl[s1 + 54u64] = marrow.RENDER_SOLID
+    sl[s1 + 55u64] = marrow.SHAPE_FULL_CUBE
+    sl[s1 + 57u64] = 15u8
+    sl[s1 + 58u64] = 255u8
+    sl[s1 + 60u64] = 16u8
+    wire.put_u16_le(mut sl, s1 + 62u64, marrow.APPEAR_FULL_FACE_MASK | marrow.APPEAR_OCCLUDES)
+
+    // State 2: glowing mod block (def_idx 5 -> state 2).
+    let s2: u64 = world_mirror.MBA1_HEADER_BYTES + 2u64 * world_mirror.MBA1_RECORD_BYTES
+    wire.put_u32_le(mut sl, s2 + 4u64, 0xFF88_00FFu32)
+    sl[s2 + 54u64] = marrow.RENDER_SOLID
+    sl[s2 + 55u64] = marrow.SHAPE_SLAB_BOT
+    sl[s2 + 56u64] = 15u8
+    sl[s2 + 58u64] = 255u8
+    sl[s2 + 60u64] = 8u8
+    wire.put_u16_le(mut sl, s2 + 62u64, marrow.APPEAR_FULL_FACE_DOWN | marrow.APPEAR_EMISSIVE)
+
+    let mo: u64 = world_mirror.MBA1_HEADER_BYTES + sc * world_mirror.MBA1_RECORD_BYTES
+    wire.put_u32_le(mut sl, mo, 5u32)
+    wire.put_u32_le(mut sl, mo + 4u64, 2u32)
+    buf
+}
+
+priv fn rt362_build_mbt1(epoch: u64, grass_rgb: u32) -> Vec<u8> {
+    let total: u64 = world_mirror.MBT1_HEADER_BYTES + 2u64 * world_mirror.MBT1_RECORD_BYTES
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let sl: [u8] = buf.view_of_mut()
+    wire.put_u32_le(mut sl, 0u64, world_mirror.MBT1_MAGIC)
+    wire.put_u32_le(mut sl, 4u64, world_mirror.MBT1_VERSION)
+    wire.put_u32_le(mut sl, 8u64, total.to_u32())
+    wire.put_u32_le(mut sl, 12u64, 2u32)
+    wire.put_u64_le(mut sl, 24u64, epoch)
+
+    let b0: u64 = world_mirror.MBT1_HEADER_BYTES
+    wire.put_u32_le(mut sl, b0, 0u32)
+    wire.put_u32_le(mut sl, b0 + 4u64, grass_rgb)
+    wire.put_u32_le(mut sl, b0 + 8u64, grass_rgb)
+    wire.put_u32_le(mut sl, b0 + 12u64, 0x0077_AB2Fu32)
+    wire.put_u32_le(mut sl, b0 + 16u64, 0x00A3_7546u32)
+    wire.put_u32_le(mut sl, b0 + 20u64, 0x003F_76E4u32)
+
+    let b1: u64 = b0 + world_mirror.MBT1_RECORD_BYTES
+    wire.put_u32_le(mut sl, b1, 1u32)
+    wire.put_u32_le(mut sl, b1 + 4u64, 0x006A_7039u32)
+    wire.put_u32_le(mut sl, b1 + 8u64, 0x004C_763Cu32)
+    wire.put_u32_le(mut sl, b1 + 12u64, 0x006A_7039u32)
+    wire.put_u32_le(mut sl, b1 + 16u64, 0x007B_5334u32)
+    wire.put_u32_le(mut sl, b1 + 20u64, 0x0061_7B64u32)
+    buf
+}
+
+test "issue_362_world_read_appearance_regions_vtable_and_side_gate" {
+    provide { sys.SysC, RtC } {
+        let mba1: Vec<u8> = rt362_build_mba1(1u64, 0x9494_94FFu32)
+        let mba2: Vec<u8> = rt362_build_mba1(3u64, 0xCCCC_CCFFu32)
+        let mbt1: Vec<u8> = rt362_build_mbt1(2u64, 0x0091_BD59u32)
+        let mba_addr: u64 = RtC.mrt_alloc_zero(mba1.len())
+        let mbt_addr: u64 = RtC.mrt_alloc_zero(mbt1.len())
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert mba_addr != 0u64 && mbt_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(mba_addr)
+        defer RtC.mrt_free(mbt_addr)
+        defer RtC.mrt_free(f_addr)
+        sys.SysC.msys_mem_write(mba_addr, mba1.view_of())
+        sys.SysC.msys_mem_write(mbt_addr, mbt1.view_of())
+
+        // 1. Config-region validation on unborrowed RuntimeCore.
+        let core: RuntimeCore = RuntimeCore.new()
+        assert apply_config_inner(mut core, 0u64, CFG_BLOCK_APPEARANCE_REGION.clone(), "bad") == -2i32
+        assert apply_config_inner(mut core, 0u64, CFG_BLOCK_APPEARANCE_REGION.clone(), "0:64") == -2i32
+        assert apply_config_inner(mut core, 0u64, CFG_BLOCK_APPEARANCE_REGION.clone(), "${mba_addr}:16") == -2i32
+        assert apply_config_inner(mut core, 0u64, CFG_BIOME_TINTS_REGION.clone(), "bad") == -2i32
+        assert apply_config_inner(mut core, 0u64, CFG_BIOME_TINTS_REGION.clone(), "${mbt_addr}:16") == -2i32
+        assert apply_config_inner(mut core, 0u64, CFG_BLOCK_APPEARANCE_REGION.clone(), "${mba_addr}:${mba1.len()}") == 0i32
+        assert core.world_mirror.appearance_epoch == 1u64
+        assert apply_config_inner(mut core, 0u64, CFG_BIOME_TINTS_REGION.clone(), "${mbt_addr}:${mbt1.len()}") == 0i32
+        assert core.world_mirror.appearance_epoch == 2u64
+        assert apply_config_inner(mut core, 0u64, CFG_BLOCK_APPEARANCE_REGION.clone(), "") == 0i32
+        assert core.world_mirror.appearance_epoch == 0u64
+
+        // 2. Live HostBridge (borrowed) + vtable dispatch.
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.world_borrowed = true
+        b0.is_headless_sim = false
+        b0.frame_addr = f_addr
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+        core.world_borrowed_to_bridge = true
+
+        let slot_wr: u32 = 21u32
+        let slot_nocap: u32 = 22u32
+        let wr_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_wr, wr_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_wr, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+        let ctx_wr: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_wr, granted_caps: wr_caps,
+        }
+
+        // Capability gating, bad args, and undersized output buffers.
+        let req0: [u8; 0] = []
+        let req1: [u8; 1] = [0u8]
+        let req_one: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req_one, 0u64, 1u32)
+        wire.put_u32_le(mut req_one, 4u64, 1u32)
+        let req_bad_cnt: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req_bad_cnt, 0u64, 2u32)
+        let out7: [u8; 7] = [0u8; 7]
+        let out8: [u8; 8] = [0u8; 8]
+        let out67: [u8; 67] = [0u8; 67]
+        let out68: [u8; 68] = [0u8; 68]
+        let out27: [u8; 27] = [0u8; 27]
+        let out28: [u8; 28] = [0u8; 28]
+
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_APPEARANCE_EPOCH, req0, mut out8) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_BLOCK_APPEARANCE, req_one, mut out68) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_BIOME_TINTS, req_one, mut out28) == abi_vtable.SVC_ERR_DENIED
+
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_APPEARANCE_EPOCH, req1, mut out8) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_APPEARANCE_EPOCH, req0, mut out7) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_BLOCK_APPEARANCE, req_bad_cnt, mut out68) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_BLOCK_APPEARANCE, req_one, mut out67) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_BIOME_TINTS, req_bad_cnt, mut out28) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_BIOME_TINTS, req_one, mut out27) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                // Before first bake: epoch is 0.
+                assert marrow.WorldRead.appearance_epoch() == 0u64
+
+                // Publish MBA1 and MBT1 while world is borrowed to bridge.
+                assert apply_config_inner(mut core, 0u64, CFG_BLOCK_APPEARANCE_REGION.clone(), "${mba_addr}:${mba1.len()}") == 0i32
+                assert marrow.WorldRead.appearance_epoch() == 1u64
+                assert apply_config_inner(mut core, 0u64, CFG_BIOME_TINTS_REGION.clone(), "${mbt_addr}:${mbt1.len()}") == 0i32
+                assert marrow.WorldRead.appearance_epoch() == 2u64
+
+                // Reject truncated payload, keeping epoch and data intact.
+                assert apply_config_inner(mut core, 0u64, CFG_BLOCK_APPEARANCE_REGION.clone(), "${mba_addr}:${mba1.len() - 1u64}") == -2i32
+                assert marrow.WorldRead.appearance_epoch() == 2u64
+
+                // Lookup including MOD_BLOCK_STATE_BIT and invalid IDs.
+                let ao: [marrow.BlockAppearance; 4] = [marrow.block_appearance_empty(); 4]
+                assert marrow.WorldRead.block_appearance(
+                    [1u32, marrow.MOD_BLOCK_STATE_BIT | 5u32, 0xC000_0000u32, 99u32],
+                    mut ao,
+                ) == 4u32
+                assert ao[0u64].face_tint_rgba[1u64] == 0x9494_94FFu32
+                assert ao[0u64].face_tint_kind[1u64] == marrow.TINT_GRASS
+                assert ao[1u64].light_emission == 15u8
+                assert ao[1u64].shape_kind == marrow.SHAPE_SLAB_BOT
+                assert ao[2u64] == marrow.block_appearance_empty()
+                assert ao[3u64] == marrow.block_appearance_empty()
+
+                // Multi-iteration batches (> 16 block_appearance, > 32 biome_tints).
+                let aq: Vec<u32> = Vec.filled<u32>(20u64, 1u32)
+                let a_big: Vec<marrow.BlockAppearance> = Vec.filled<marrow.BlockAppearance>(20u64, marrow.block_appearance_empty())
+                assert marrow.WorldRead.block_appearance(aq.view_of(), mut a_big.view_of_mut()) == 20u32
+                assert a_big[19u64].face_rgba[0u64] == 0x8660_43FFu32
+
+                let bq: Vec<u32> = Vec.filled<u32>(40u64, 1u32)
+                bq[0u64] = 0u32
+                bq[39u64] = 77u32
+                let b_big: Vec<marrow.BiomeTint> = Vec.filled<marrow.BiomeTint>(40u64, marrow.biome_tint_empty())
+                assert marrow.WorldRead.biome_tints(bq.view_of(), mut b_big.view_of_mut()) == 40u32
+                assert b_big[0u64].grass_rgb == 0x0091_BD59u32
+                assert b_big[38u64].grass_alt_rgb == 0x004C_763Cu32
+                assert b_big[39u64] == marrow.biome_tint_empty()
+
+                // Reload bumps epoch and replaces colors.
+                sys.SysC.msys_mem_write(mba_addr, mba2.view_of())
+                assert apply_config_inner(mut core, 0u64, CFG_BLOCK_APPEARANCE_REGION.clone(), "${mba_addr}:${mba2.len()}") == 0i32
+                assert marrow.WorldRead.appearance_epoch() == 3u64
+                assert marrow.WorldRead.block_appearance([1u32], mut ao[0u64..1u64]) == 1u32
+                assert ao[0u64].face_tint_rgba[1u64] == 0xCCCC_CCFFu32
+
+                // .Server hook denies all 3 ops with SVC_ERR_DENIED (and RuntimeWorldRead returns 0).
+                {
+                    let bs_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                    let bs_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bs_bx)
+                    bs_sl[0u64].is_server_hook = true
+                    rt_box_put<HostBridge>(bh, move bs_bx)
+                }
+                assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_APPEARANCE_EPOCH, req0, mut out8) == abi_vtable.SVC_ERR_DENIED
+                assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_BLOCK_APPEARANCE, req_one, mut out68) == abi_vtable.SVC_ERR_DENIED
+                assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_BIOME_TINTS, req_one, mut out28) == abi_vtable.SVC_ERR_DENIED
+                assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.appearance_epoch() }) == 0u64
+                assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.block_appearance([1u32], mut ao[0u64..1u64]) }) == 0u32
+                let bt1: [marrow.BiomeTint; 1] = [marrow.biome_tint_empty()]
+                assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.biome_tints([0u32], mut bt1) }) == 0u32
+                {
+                    let bc_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                    let bc_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bc_bx)
+                    bc_sl[0u64].is_server_hook = false
+                    rt_box_put<HostBridge>(bh, move bc_bx)
+                }
+
+                // Dedicated server flag returns 0 / empty count.
+                raw_write_u32(f_addr + wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
+                assert marrow.WorldRead.appearance_epoch() == 0u64
+                assert marrow.WorldRead.block_appearance([1u32], mut ao[0u64..1u64]) == 0u32
+                assert marrow.WorldRead.biome_tints([0u32], mut bt1) == 0u32
+                raw_write_u32(f_addr + wire.HF_HOST_FLAGS, 0u32)
+
+                // Clearing biome tints on disconnect bumps epoch and keeps MBA1.
+                assert apply_config_inner(mut core, 0u64, CFG_BIOME_TINTS_REGION.clone(), "") == 0i32
+                assert marrow.WorldRead.appearance_epoch() == 4u64
+                assert marrow.WorldRead.biome_tints([0u32], mut bt1) == 1u32
+                assert bt1[0u64] == marrow.biome_tint_empty()
+                assert marrow.WorldRead.block_appearance([1u32], mut ao[0u64..1u64]) == 1u32
+                assert ao[0u64].face_tint_rgba[1u64] == 0xCCCC_CCFFu32
+            }
+        }
+    }
+}

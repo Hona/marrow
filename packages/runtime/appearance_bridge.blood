@@ -1,0 +1,300 @@
+namespace runtime
+
+// Client-only `MBA1` block-appearance and `MBT1` biome-tint retained-region
+// ingestion and `WorldRead` dispatch helpers (#362). Kept in its own file with
+// small stack frames (BLD-042) so `lib.blood`, `loader.blood`, and `world.blood`
+// stay minimal.
+
+/// Native config key carrying `"<addr>:<len>"` of the retained `MBA1` v1 region.
+pub const CFG_BLOCK_APPEARANCE_REGION: str = "marrow.block_appearance_region"
+
+/// Native config key carrying `"<addr>:<len>"` of the retained `MBT1` v1 region.
+pub const CFG_BIOME_TINTS_REGION: str = "marrow.biome_tints_region"
+
+priv fn rt_appearance_reset_sim(mut b: HostBridge) {
+    b.sim.appearance_epoch = 0u64
+    b.sim.block_appearances = Map.new<u32, marrow.BlockAppearance>()
+    b.sim.biome_tints = Map.new<u32, marrow.BiomeTint>()
+}
+
+priv fn rt_apply_block_appearance_region(
+    mut core: RuntimeCore,
+    val: str,
+) -> bool needs { sys.SysC, RtC } {
+    if val.len() == 0u64 || val == "0" {
+        if core.world_borrowed_to_bridge {
+            let bh: u64 = bridge_handle()
+            if bh != 0u64 {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                defer rt_box_put<HostBridge>(bh, move b_bx)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                world_mirror.clear_block_appearance(mut b_sl[0u64].world_mirror)
+            }
+        } else {
+            world_mirror.clear_block_appearance(mut core.world_mirror)
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    if addr == 0u64 || len < world_mirror.MBA1_HEADER_BYTES || len > world_mirror.MBA1_MAX_BYTES {
+        return false
+    }
+    let raw_buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut raw_buf.view_of_mut())
+    if core.world_borrowed_to_bridge {
+        let bh: u64 = bridge_handle()
+        if bh == 0u64 {
+            return false
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        return world_mirror.apply_block_appearance_mba1(mut b_sl[0u64].world_mirror, move raw_buf)
+    }
+    world_mirror.apply_block_appearance_mba1(mut core.world_mirror, move raw_buf)
+}
+
+priv fn rt_apply_biome_tints_region(
+    mut core: RuntimeCore,
+    val: str,
+) -> bool needs { sys.SysC, RtC } {
+    if val.len() == 0u64 || val == "0" {
+        if core.world_borrowed_to_bridge {
+            let bh: u64 = bridge_handle()
+            if bh != 0u64 {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                defer rt_box_put<HostBridge>(bh, move b_bx)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                world_mirror.clear_biome_tints(mut b_sl[0u64].world_mirror)
+            }
+        } else {
+            world_mirror.clear_biome_tints(mut core.world_mirror)
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    if addr == 0u64 || len < world_mirror.MBT1_HEADER_BYTES || len > world_mirror.MBT1_MAX_BYTES {
+        return false
+    }
+    let raw_buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut raw_buf.view_of_mut())
+    if core.world_borrowed_to_bridge {
+        let bh: u64 = bridge_handle()
+        if bh == 0u64 {
+            return false
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        return world_mirror.apply_biome_tints_mbt1(mut b_sl[0u64].world_mirror, move raw_buf)
+    }
+    world_mirror.apply_biome_tints_mbt1(mut core.world_mirror, move raw_buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_to_sdk_block_appearance(a: world_mirror.MirroredBlockAppearance) -> marrow.BlockAppearance {
+    marrow.BlockAppearance {
+        face_rgba: a.face_rgba
+        face_tint_rgba: a.face_tint_rgba
+        face_tint_kind: a.face_tint_kind
+        render_kind: a.render_kind
+        shape_kind: a.shape_kind
+        light_emission: a.light_emission
+        light_block: a.light_block
+        opacity: a.opacity
+        y_min_16: a.y_min_16
+        y_max_16: a.y_max_16
+        reserved: a.reserved
+        flags: a.flags
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_to_sdk_biome_tint(t: world_mirror.MirroredBiomeTint) -> marrow.BiomeTint {
+    marrow.BiomeTint {
+        biome_id: t.biome_id
+        grass_rgb: t.grass_rgb
+        grass_alt_rgb: t.grass_alt_rgb
+        foliage_rgb: t.foliage_rgb
+        dry_foliage_rgb: t.dry_foliage_rgb
+        water_rgb: t.water_rgb
+    }
+}
+
+priv fn rtw_appearance_epoch(b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.is_server_hook || svc_recipes_is_dedicated_server(b) {
+        return 0u64
+    }
+    if rt_bridge_uses_live_world(b) {
+        return b.world_mirror.appearance_epoch
+    }
+    marrow.sim_appearance_epoch_locked(b.sim)
+}
+
+priv fn rtw_block_appearance(
+    b: HostBridge,
+    states: [u32],
+    mut out: [marrow.BlockAppearance],
+) -> u32 needs { sys.SysC } {
+    if b.is_server_hook || svc_recipes_is_dedicated_server(b) {
+        return 0u32
+    }
+    if rt_bridge_uses_live_world(b) {
+        let raw_n: u64 = if states.len() < out.len() { states.len() } else { out.len() }
+        let n: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+        let i: u64 = 0u64
+        while i < n {
+            let a: world_mirror.MirroredBlockAppearance = world_mirror.get_block_appearance(
+                b.world_mirror.block_appearance,
+                states[i],
+            )
+            out[i] = rt_to_sdk_block_appearance(a)
+            i += 1u64
+        }
+        return n.to_u32()
+    }
+    marrow.sim_block_appearance_locked(b.sim, states, mut out)
+}
+
+priv fn rtw_biome_tints(
+    b: HostBridge,
+    biome_ids: [u32],
+    mut out: [marrow.BiomeTint],
+) -> u32 needs { sys.SysC } {
+    if b.is_server_hook || svc_recipes_is_dedicated_server(b) {
+        return 0u32
+    }
+    if rt_bridge_uses_live_world(b) {
+        let raw_n: u64 = if biome_ids.len() < out.len() { biome_ids.len() } else { out.len() }
+        let n: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+        let i: u64 = 0u64
+        while i < n {
+            let t: world_mirror.MirroredBiomeTint = world_mirror.get_biome_tint(
+                b.world_mirror.biome_tints,
+                biome_ids[i],
+            )
+            out[i] = rt_to_sdk_biome_tint(t)
+            i += 1u64
+        }
+        return n.to_u32()
+    }
+    marrow.sim_biome_tints_locked(b.sim, biome_ids, mut out)
+}
+
+priv fn svc_wr_appearance_epoch(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < marrow.APPEARANCE_EPOCH_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let ep: u64 = rtw_appearance_epoch(b_sl[0u64])
+    let out_buf: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut out_buf, 0u64, ep)
+    svc_reply_bytes(out_ptr, out_cap, out_buf)
+}
+
+priv fn svc_wr_block_appearance(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if in_bytes.len() < 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let count: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+    if count > (in_bytes.len() - 4u64) / 4u64 || 4u64 + count * 4u64 != in_bytes.len() {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / marrow.BLOCK_APPEARANCE_WIRE_BYTES
+    if count > hard { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let need: u64 = 4u64 + count * marrow.BLOCK_APPEARANCE_WIRE_BYTES
+    if out_cap.to_u64() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let st_buf: [u32; 16] = [0u32; 16]
+    let ap_buf: [marrow.BlockAppearance; 16] = [marrow.block_appearance_empty(); 16]
+    let raw_buf: [u8; 1024] = [0u8; 1024]
+    let done: u64 = 0u64
+    while done < count {
+        let rem: u64 = count - done
+        let take: u64 = if rem < 16u64 { rem } else { 16u64 }
+        let i: u64 = 0u64
+        while i < take {
+            st_buf[i] = wire.get_u32_le(in_bytes, 4u64 + (done + i) * 4u64)
+            i += 1u64
+        }
+        let got: u64 = rtw_block_appearance(b_sl[0u64], st_buf[0u64..take], mut ap_buf[0u64..take]).to_u64()
+        let j: u64 = 0u64
+        while j < got {
+            let off: u64 = j * marrow.BLOCK_APPEARANCE_WIRE_BYTES
+            let _ok: bool = marrow.encode_block_appearance(mut raw_buf[off..off + marrow.BLOCK_APPEARANCE_WIRE_BYTES], ap_buf[j])
+            j += 1u64
+        }
+        if got > 0u64 {
+            let bn: u64 = got * marrow.BLOCK_APPEARANCE_WIRE_BYTES
+            sys.SysC.msys_mem_write(out_ptr + 4u64 + done * marrow.BLOCK_APPEARANCE_WIRE_BYTES, raw_buf[0u64..bn])
+        }
+        done += got
+        if got < take { break }
+    }
+    let hdr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut hdr, 0u64, done.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    (4u64 + done * marrow.BLOCK_APPEARANCE_WIRE_BYTES).to_i32()
+}
+
+priv fn svc_wr_biome_tints(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if in_bytes.len() < 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let count: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+    if count > (in_bytes.len() - 4u64) / 4u64 || 4u64 + count * 4u64 != in_bytes.len() {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / marrow.BIOME_TINT_WIRE_BYTES
+    if count > hard { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let need: u64 = 4u64 + count * marrow.BIOME_TINT_WIRE_BYTES
+    if out_cap.to_u64() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let id_buf: [u32; 32] = [0u32; 32]
+    let bt_buf: [marrow.BiomeTint; 32] = [marrow.biome_tint_empty(); 32]
+    let raw_buf: [u8; 768] = [0u8; 768]
+    let done: u64 = 0u64
+    while done < count {
+        let rem: u64 = count - done
+        let take: u64 = if rem < 32u64 { rem } else { 32u64 }
+        let i: u64 = 0u64
+        while i < take {
+            id_buf[i] = wire.get_u32_le(in_bytes, 4u64 + (done + i) * 4u64)
+            i += 1u64
+        }
+        let got: u64 = rtw_biome_tints(b_sl[0u64], id_buf[0u64..take], mut bt_buf[0u64..take]).to_u64()
+        let j: u64 = 0u64
+        while j < got {
+            let off: u64 = j * marrow.BIOME_TINT_WIRE_BYTES
+            let _ok: bool = marrow.encode_biome_tint(mut raw_buf[off..off + marrow.BIOME_TINT_WIRE_BYTES], bt_buf[j])
+            j += 1u64
+        }
+        if got > 0u64 {
+            let bn: u64 = got * marrow.BIOME_TINT_WIRE_BYTES
+            sys.SysC.msys_mem_write(out_ptr + 4u64 + done * marrow.BIOME_TINT_WIRE_BYTES, raw_buf[0u64..bn])
+        }
+        done += got
+        if got < take { break }
+    }
+    let hdr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut hdr, 0u64, done.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    (4u64 + done * marrow.BIOME_TINT_WIRE_BYTES).to_i32()
+}

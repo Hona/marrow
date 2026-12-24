@@ -1,0 +1,314 @@
+namespace marrow
+
+// Regression and zero-allocation tests for `WorldRead.appearance_epoch`,
+// `WorldRead.block_appearance`, and `WorldRead.biome_tints` (#362).
+
+priv fn ba362_sample_grass() -> BlockAppearance {
+    BlockAppearance {
+        face_rgba: [0x8660_43FFu32, 0u32, 0x8660_43FFu32, 0x8660_43FFu32, 0x8660_43FFu32, 0x8660_43FFu32]
+        face_tint_rgba: [0u32, 0x9494_94FFu32, 0x9090_9040u32, 0x9090_9040u32, 0x9090_9040u32, 0x9090_9040u32]
+        face_tint_kind: [TINT_NONE, TINT_GRASS, TINT_GRASS, TINT_GRASS, TINT_GRASS, TINT_GRASS]
+        render_kind: RENDER_SOLID
+        shape_kind: SHAPE_FULL_CUBE
+        light_emission: 0u8
+        light_block: 15u8
+        opacity: 255u8
+        y_min_16: 0u8
+        y_max_16: 16u8
+        reserved: 0u8
+        flags: APPEAR_FULL_FACE_MASK | APPEAR_OCCLUDES
+    }
+}
+
+priv fn ba362_sample_swamp() -> BiomeTint {
+    BiomeTint {
+        biome_id: 6u32
+        grass_rgb: 0x006A_7039u32
+        grass_alt_rgb: 0x004C_763Cu32
+        foliage_rgb: 0x006A_7039u32
+        dry_foliage_rgb: 0x007B_5334u32
+        water_rgb: 0x0061_7B64u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ba362_codecs_zero_alloc(a: BlockAppearance, t: BiomeTint) -> bool {
+    let ab: [u8; 64] = [0u8; 64]
+    let tb: [u8; 24] = [0u8; 24]
+    if !encode_block_appearance(mut ab, a) || !encode_biome_tint(mut tb, t) {
+        return false
+    }
+    decode_block_appearance(ab) == .Some(a) && decode_biome_tint(tb) == .Some(t)
+}
+
+test "issue_362_appearance_codecs_and_sim_host" {
+    assert APPEARANCE_EPOCH_WIRE_BYTES == 8u64
+    assert BLOCK_APPEARANCE_WIRE_BYTES == 64u64
+    assert BIOME_TINT_WIRE_BYTES == 24u64
+    assert std.mem.size_of<BlockAppearance>() == 64u64
+    assert std.mem.size_of<BiomeTint>() == 24u64
+    assert APPEAR_FULL_FACE_DOWN == 1u16
+    assert APPEAR_FULL_FACE_EAST == 32u16
+    assert APPEAR_NO_SHADE == (1u16 << 12u16)
+    assert APPEAR_FLAG_MASK == 0x1FFFu16
+
+    let grass: BlockAppearance = ba362_sample_grass()
+    let swamp: BiomeTint = ba362_sample_swamp()
+    assert ba362_codecs_zero_alloc(grass, swamp)
+
+    // Truncated and malformed buffers fail closed.
+    let short_a: [u8; 63] = [0u8; 63]
+    let short_t: [u8; 23] = [0u8; 23]
+    assert !encode_block_appearance(mut short_a, grass)
+    assert decode_block_appearance(short_a) is .None
+    assert !encode_biome_tint(mut short_t, swamp)
+    assert decode_biome_tint(short_t) is .None
+
+    let bad_a: [u8; 64] = [0u8; 64]
+    assert encode_block_appearance(mut bad_a, grass)
+    bad_a[49u64] = 5u8
+    assert decode_block_appearance(bad_a) is .None
+    bad_a[49u64] = TINT_GRASS
+    bad_a[54u64] = 5u8
+    assert decode_block_appearance(bad_a) is .None
+    bad_a[54u64] = RENDER_SOLID
+    bad_a[55u64] = 9u8
+    assert decode_block_appearance(bad_a) is .None
+    bad_a[55u64] = SHAPE_FULL_CUBE
+    bad_a[56u64] = 16u8
+    assert decode_block_appearance(bad_a) is .None
+    bad_a[56u64] = 0u8
+    bad_a[59u64] = 10u8
+    bad_a[60u64] = 4u8
+    assert decode_block_appearance(bad_a) is .None
+    bad_a[59u64] = 0u8
+    bad_a[60u64] = 16u8
+    bad_a[61u64] = 1u8
+    assert decode_block_appearance(bad_a) is .None
+    bad_a[61u64] = 0u8
+    wire.put_u16_le(mut bad_a, 62u64, 0x2000u16)
+    assert decode_block_appearance(bad_a) is .None
+
+    let bad_t: [u8; 24] = [0u8; 24]
+    assert encode_biome_tint(mut bad_t, swamp)
+    wire.put_u32_le(mut bad_t, 20u64, 0x0161_7B64u32)
+    assert decode_biome_tint(bad_t) is .None
+
+    // SimHost helpers, MOD_BLOCK_STATE_BIT, small and large batches, and dedicated-server masking.
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = std.sync.Shared.new_mutex<SimState>(SimState.new())
+    provide { SimHost(s) } {
+        assert WorldRead.appearance_epoch() == 0u64
+        let ao: [BlockAppearance; 2] = [grass; 2]
+        assert WorldRead.block_appearance([1u32, 2u32], mut ao) == 2u32
+        assert ao[0u64] == block_appearance_empty() && ao[1u64] == block_appearance_empty()
+    }
+
+    sim_set_block_appearance(s, 1u32, grass)
+    sim_set_biome_tint(s, 6u32, swamp)
+    sim_set_appearance_epoch(s, 3u64)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.mod_block_states.insert(4u32, 1u32)
+    })
+    provide { SimHost(s) } {
+        assert WorldRead.appearance_epoch() == 3u64
+        let q: [u32; 5] = [1u32, MOD_BLOCK_STATE_BIT | 4u32, MOD_BLOCK_STATE_BIT | 9u32, 0xC000_0000u32, 99u32]
+        let ao: [BlockAppearance; 5] = [block_appearance_empty(); 5]
+        assert WorldRead.block_appearance(q, mut ao) == 5u32
+        assert ao[0u64] == grass
+        assert ao[1u64] == grass
+        assert ao[2u64] == block_appearance_empty()
+        assert ao[3u64] == block_appearance_empty()
+        assert ao[4u64] == block_appearance_empty()
+
+        // Truncated output slice writes min(states.len(), out.len()).
+        let ao1: [BlockAppearance; 1] = [block_appearance_empty(); 1]
+        assert WorldRead.block_appearance(q, mut ao1) == 1u32
+        assert ao1[0u64] == grass
+
+        // Large batch (> 8 for block_appearance, > 16 for biome_tints).
+        let big_q: [u32; 12] = [1u32; 12]
+        let big_a: [BlockAppearance; 12] = [block_appearance_empty(); 12]
+        assert WorldRead.block_appearance(big_q, mut big_a) == 12u32
+        assert big_a[11u64] == grass
+
+        let bq: [u32; 20] = [6u32; 20]
+        bq[0u64] = 999u32
+        let bo: [BiomeTint; 20] = [biome_tint_empty(); 20]
+        assert WorldRead.biome_tints(bq, mut bo) == 20u32
+        assert bo[0u64] == biome_tint_empty()
+        assert bo[19u64] == swamp
+    }
+
+    // Dedicated-server host_caps_mask (no SVC_BIT_UI) returns 0.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+    })
+    provide { SimHost(s) } {
+        let ao: [BlockAppearance; 1] = [grass]
+        let bo: [BiomeTint; 1] = [swamp]
+        assert WorldRead.appearance_epoch() == 0u64
+        assert WorldRead.block_appearance([1u32], mut ao) == 0u32
+        assert WorldRead.biome_tints([6u32], mut bo) == 0u32
+    }
+
+    // Restore and clear via empty values.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    })
+    sim_set_block_appearance(s, 1u32, block_appearance_empty())
+    sim_set_biome_tint(s, 6u32, biome_tint_empty())
+    provide { SimHost(s) } {
+        let ao: [BlockAppearance; 1] = [grass]
+        let bo: [BiomeTint; 1] = [swamp]
+        assert WorldRead.block_appearance([1u32], mut ao) == 1u32
+        assert ao[0u64] == block_appearance_empty()
+        assert WorldRead.biome_tints([6u32], mut bo) == 1u32
+        assert bo[0u64] == biome_tint_empty()
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x04393F27529464E3u64)
+    assert is_compatible_sdk_schema_hash(0xA948C1F3E0C4EE92u64)
+}
+
+priv struct Ba362MockState {
+    priv calls: u32
+    priv denied: u32
+    priv max_batch: u32
+    priv mode: u32
+}
+
+priv layer Ba362MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Ba362MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        if code == abi_vtable.SVC_ERR_DENIED {
+            std.sync.Shared.with_mutex<Ba362MockState, ()>(ms, |mut st: Ba362MockState| {
+                st.denied += 1u32
+            })
+        }
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_WORLD_READ
+        let mode: u32 = std.sync.Shared.with_mutex<Ba362MockState, u32>(ms, |mut st: Ba362MockState| -> u32 {
+            st.calls += 1u32
+            st.mode
+        })
+        if op == OP_WR_APPEARANCE_EPOCH {
+            assert in_bytes.len() == 0u64 && out_buf.len() == 8u64
+            if mode == 1u32 { return 7i32 }
+            wire.put_u64_le(mut out_buf, 0u64, 42u64)
+            return 8i32
+        }
+        if op == OP_WR_BLOCK_APPEARANCE {
+            let cnt: u32 = wire.get_u32_le(in_bytes, 0u64)
+            std.sync.Shared.with_mutex<Ba362MockState, ()>(ms, |mut st: Ba362MockState| {
+                if cnt > st.max_batch { st.max_batch = cnt }
+            })
+            if mode == 1u32 { return 3i32 }
+            wire.put_u32_le(mut out_buf, 0u64, cnt)
+            let i: u64 = 0u64
+            while i < cnt.to_u64() {
+                let sid: u32 = wire.get_u32_le(in_bytes, 4u64 + i * 4u64)
+                let a: BlockAppearance = ba362_sample_grass()
+                a.face_rgba[0u64] = sid
+                let off: u64 = 4u64 + i * BLOCK_APPEARANCE_WIRE_BYTES
+                assert encode_block_appearance(mut out_buf[off..off + BLOCK_APPEARANCE_WIRE_BYTES], a)
+                if mode == 2u32 {
+                    out_buf[off + 54u64] = 99u8 // invalid render_kind
+                }
+                i += 1u64
+            }
+            return (4u64 + cnt.to_u64() * BLOCK_APPEARANCE_WIRE_BYTES).to_i32()
+        }
+        if op == OP_WR_BIOME_TINTS {
+            let cnt: u32 = wire.get_u32_le(in_bytes, 0u64)
+            if mode == 1u32 { return 3i32 }
+            wire.put_u32_le(mut out_buf, 0u64, cnt)
+            let i: u64 = 0u64
+            while i < cnt.to_u64() {
+                let bid: u32 = wire.get_u32_le(in_bytes, 4u64 + i * 4u64)
+                let t: BiomeTint = ba362_sample_swamp()
+                t.biome_id = bid
+                let off: u64 = 4u64 + i * BIOME_TINT_WIRE_BYTES
+                assert encode_biome_tint(mut out_buf[off..off + BIOME_TINT_WIRE_BYTES], t)
+                i += 1u64
+            }
+            return (4u64 + cnt.to_u64() * BIOME_TINT_WIRE_BYTES).to_i32()
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ba362_bmod_small_zero_alloc(ctx: VtableCallCtx) -> bool needs { VtableInvoker } {
+    provide { WorldRead = BmodWorldReadLayer(ctx) } {
+        let ep: u64 = WorldRead.appearance_epoch()
+        let ao: [BlockAppearance; 4] = [block_appearance_empty(); 4]
+        let ac: u32 = WorldRead.block_appearance([10u32, 20u32, 30u32, 40u32], mut ao)
+        let bo: [BiomeTint; 2] = [biome_tint_empty(); 2]
+        let bc: u32 = WorldRead.biome_tints([1u32, 6u32], mut bo)
+        ep == 42u64 && ac == 4u32 && ao[3u64].face_rgba[0u64] == 40u32
+            && bc == 2u32 && bo[1u64].biome_id == 6u32
+    }
+}
+
+test "issue_362_bmod_world_read_appearance_layer" {
+    let ms: std.sync.Shared<std.sync.Mutex<Ba362MockState>> = std.sync.Shared.new_mutex<Ba362MockState>(
+        Ba362MockState { calls: 0u32, denied: 0u32, max_batch: 0u32, mode: 0u32 }
+    )
+    let ctx_ok: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: 1u32,
+        granted_caps: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ,
+    }
+    let ctx_no: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: 2u32,
+        granted_caps: abi_vtable.SVC_BIT_CORE,
+    }
+    provide { VtableInvoker = Ba362MockInvoker(ms) } {
+        assert ba362_bmod_small_zero_alloc(ctx_ok)
+        provide { WorldRead = BmodWorldReadLayer(ctx_ok) } {
+            // Multi-chunk (> 512) block_appearance call stays within BMOD_BLOCK_APPEARANCE_CHUNK.
+            let q: Vec<u32> = Vec.with_capacity<u32>(600u64)
+            let i: u64 = 0u64
+            while i < 600u64 {
+                q.push(i.to_u32())
+                i += 1u64
+            }
+            let ao: Vec<BlockAppearance> = Vec.filled<BlockAppearance>(600u64, block_appearance_empty())
+            assert WorldRead.block_appearance(q.view_of(), mut ao.view_of_mut()) == 600u32
+            assert ao[599u64].face_rgba[0u64] == 599u32
+
+            // > 16 biome_tints path.
+            let bq: Vec<u32> = Vec.filled<u32>(25u64, 7u32)
+            let bo: Vec<BiomeTint> = Vec.filled<BiomeTint>(25u64, biome_tint_empty())
+            assert WorldRead.biome_tints(bq.view_of(), mut bo.view_of_mut()) == 25u32
+            assert bo[24u64].biome_id == 7u32
+
+            // Truncated & malformed responses fail closed.
+            let a1: [BlockAppearance; 1] = [block_appearance_empty()]
+            let b1: [BiomeTint; 1] = [biome_tint_empty()]
+            std.sync.Shared.with_mutex<Ba362MockState, ()>(ms, |mut st: Ba362MockState| { st.mode = 1u32 })
+            assert WorldRead.appearance_epoch() == 0u64
+            assert WorldRead.block_appearance([1u32], mut a1) == 0u32
+            assert WorldRead.biome_tints([1u32], mut b1) == 0u32
+            std.sync.Shared.with_mutex<Ba362MockState, ()>(ms, |mut st: Ba362MockState| { st.mode = 2u32 })
+            assert WorldRead.block_appearance([1u32], mut a1) == 0u32
+        }
+        let before: u32 = std.sync.Shared.with_mutex<Ba362MockState, u32>(ms, |mut st: Ba362MockState| -> u32 { st.calls })
+        provide { WorldRead = BmodWorldReadLayer(ctx_no) } {
+            let a1: [BlockAppearance; 1] = [block_appearance_empty()]
+            let b1: [BiomeTint; 1] = [biome_tint_empty()]
+            assert WorldRead.appearance_epoch() == 0u64
+            assert WorldRead.block_appearance([1u32], mut a1) == 0u32
+            assert WorldRead.biome_tints([1u32], mut b1) == 0u32
+        }
+        let (after, max_b, denied): (u32, u32, u32) = std.sync.Shared.with_mutex<Ba362MockState, (u32, u32, u32)>(
+            ms,
+            |mut st: Ba362MockState| -> (u32, u32, u32) { (st.calls, st.max_batch, st.denied) },
+        )
+        assert before == after
+        assert max_b == 512u32
+        assert denied == 3u32
+    }
+    std.sync.Shared.release_mutex<Ba362MockState>(move ms)
+}

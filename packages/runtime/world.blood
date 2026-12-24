@@ -4409,6 +4409,24 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rt_current_dimension_list(mut b_sl[0u64], mut out)
     }
+    fn appearance_epoch() -> u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_appearance_epoch(b_sl[0u64])
+    }
+    fn block_appearance(states: [u32], mut out: [marrow.BlockAppearance]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_appearance(b_sl[0u64], states, mut out)
+    }
+    fn biome_tints(biome_ids: [u32], mut out: [marrow.BiomeTint]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_biome_tints(b_sl[0u64], biome_ids, mut out)
+    }
 }
 
 priv fn rtw_block_acks(mut b: HostBridge) -> (u32, u32) needs { sys.SysC } {

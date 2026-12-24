@@ -664,7 +664,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 257u32
+        assert total_ops == 260u32
 
         // Contiguous Data opcodes through OP_DATA_REGISTRY_IDS (0x0A06) and bounds check at 0x0A07.
         let data_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_DATA)
@@ -739,7 +739,10 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_WORLD_IDENTITY) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_DIMENSION_NAME) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_DIMENSION_LIST) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x072Fu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_APPEARANCE_EPOCH) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_APPEARANCE) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BIOME_TINTS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0732u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_VELOCITY (0x0820) and bounds check at 0x0821.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)

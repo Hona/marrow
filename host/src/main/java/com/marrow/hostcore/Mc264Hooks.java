@@ -24,6 +24,7 @@ public final class Mc264Hooks {
     public static final String CREATIVE_TAB_PAGES = "com/marrow/mc264/CreativeTabPages";
     public static final String SCREEN_TEXT = "com/marrow/mc264/Mc264ScreenText";
     public static final String WORLD_IDENTITY_CLIENT = "com/marrow/mc264/Mc264WorldIdentityClient";
+    public static final String BLOCK_APPEARANCE = "com/marrow/mc264/Mc264BlockAppearance";
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
     public static final String ENTITY_MOVES = "com/marrow/mc264/EntityMoves";
     public static final String BULK_NET = "com/marrow/mc264/Mc264BulkNet";
@@ -40,6 +41,8 @@ public final class Mc264Hooks {
     public static final String CLS_LEVEL_EXTRACTOR = "net/minecraft/client/renderer/extract/LevelExtractor";
     public static final String CLS_RENDER_SYSTEM = "com/mojang/blaze3d/systems/RenderSystem";
     public static final String CLS_TEXTURE_ATLAS = "net/minecraft/client/renderer/texture/TextureAtlas";
+    public static final String CLS_SPRITE_CONTENTS = "net/minecraft/client/renderer/texture/SpriteContents";
+    public static final String CLS_MODEL_MANAGER = "net/minecraft/client/resources/model/ModelManager";
     public static final String CLS_GUI = "net/minecraft/client/gui/Gui";
     public static final String CLS_HUD = "net/minecraft/client/gui/Hud";
     public static final String CLS_CHAT_COMPONENT = "net/minecraft/client/gui/components/ChatComponent";
@@ -529,6 +532,8 @@ public final class Mc264Hooks {
                 Arg.THIS, Arg.aload(1)),
             Hook.tail("disconnect", "(Lnet/minecraft/client/gui/screens/Screen;ZZ)V",
                 ADAPTER, "onClientDisconnect", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS),
+            Hook.tail("onResourceLoadFinished", "(Lnet/minecraft/client/GameLoadCookie;)V",
+                BLOCK_APPEARANCE, "onResourceLoadFinished", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS),
             Hook.head("close", "()V",
                 ADAPTER, "onClientClose", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS)
         )),
@@ -633,12 +638,42 @@ public final class Mc264Hooks {
                 ADAPTER, "onPipelineCacheChanged", "()V")
         )),
         Map.entry(CLS_TEXTURE_ATLAS, List.of(
+            Hook.head(
+                "upload",
+                "(Lnet/minecraft/client/renderer/texture/SpriteLoader$Preparations;)V",
+                BLOCK_APPEARANCE, "onTextureAtlasUploadHead",
+                "(Lnet/minecraft/client/renderer/texture/TextureAtlas;)V",
+                Arg.THIS),
             Hook.tail(
                 "upload",
                 "(Lnet/minecraft/client/renderer/texture/SpriteLoader$Preparations;)V",
                 ADAPTER, "onTextureAtlasUpload",
                 "(Lnet/minecraft/client/renderer/texture/TextureAtlas;Lnet/minecraft/client/renderer/texture/SpriteLoader$Preparations;)V",
                 Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_SPRITE_CONTENTS, List.of(
+            Hook.head(
+                "uploadFirstFrame",
+                "(Lcom/mojang/renderpearl/api/textures/GpuTexture;I)V",
+                BLOCK_APPEARANCE, "onSpriteUploadFirstFrame",
+                "(Lnet/minecraft/client/renderer/texture/SpriteContents;ILcom/mojang/blaze3d/platform/NativeImage;)V",
+                Arg.THIS, Arg.iload(2),
+                Arg.field(CLS_SPRITE_CONTENTS, "originalImage", "Lcom/mojang/blaze3d/platform/NativeImage;")),
+            Hook.head(
+                "createAnimationState",
+                "(Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;I)Lnet/minecraft/client/renderer/texture/SpriteContents$AnimationState;",
+                BLOCK_APPEARANCE, "onSpriteCreateAnimationState",
+                "(Lnet/minecraft/client/renderer/texture/SpriteContents;Lcom/mojang/blaze3d/platform/NativeImage;)V",
+                Arg.THIS,
+                Arg.field(CLS_SPRITE_CONTENTS, "originalImage", "Lcom/mojang/blaze3d/platform/NativeImage;"))
+        )),
+        Map.entry(CLS_MODEL_MANAGER, List.of(
+            Hook.tail(
+                "apply",
+                "(Lnet/minecraft/client/resources/model/ModelManager$ReloadState;)V",
+                BLOCK_APPEARANCE, "onModelManagerApply",
+                "(Lnet/minecraft/client/resources/model/ModelManager;)V",
+                Arg.THIS)
         )),
         Map.entry(CLS_GUI, List.of(
             Hook.tail("extractRenderState", "(Lnet/minecraft/client/DeltaTracker;ZZ)V",

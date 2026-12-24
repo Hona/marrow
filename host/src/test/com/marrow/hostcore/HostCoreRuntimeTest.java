@@ -78,6 +78,7 @@ public final class HostCoreRuntimeTest {
             testIssue368WorldIdentityCodecPersistenceAndSpoofBlock(tmp);
             testIssue359LodBridgeCodecRingsAndProps(tmp);
             testIssue369BulkNetSchedulerAndPolicy(tmp);
+            testIssue362BlockAppearanceCodecAndGating(tmp);
             testIssue336ClientCommandHookAndIsolation(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
@@ -6227,6 +6228,176 @@ public final class HostCoreRuntimeTest {
         }
     }
 
+    private static void testIssue362BlockAppearanceCodecAndGating(Path tmp) throws Exception {
+        // 1. ARGB -> RGBA conversion and sRGB <-> linear round-trip.
+        checkEq(0x1234_56AB, BlockAppearanceCodec.argbToRgba(0xAB12_3456), "i362: argbToRgba");
+        for (int c = 0; c < 256; c++) {
+            int rt = BlockAppearanceCodec.linearToSrgbByte(BlockAppearanceCodec.srgbToLinear(c));
+            checkEq(c, rt, "i362: sRGB round-trip " + c);
+        }
+
+        // 2. Alpha-weighted linear-RGB UV sub-rect averaging (50% black + 50% white -> ~188 sRGB, NOT 128).
+        int[] bw = new int[] {
+            0x0000_00FF, 0xFFFF_FFFF,
+            0xFF00_0000, 0x00FF_00FF, // transparent red must NOT bleed into opaque green!
+        };
+        BlockAppearanceCodec.SpriteThumb thumb = new BlockAppearanceCodec.SpriteThumb(2, 2, bw, false);
+        int topHalf = BlockAppearanceCodec.averageUvRectRgba(thumb, 0.0f, 0.0f, 1.0f, 0.5f);
+        int topR = (topHalf >>> 24) & 0xFF;
+        check(topR >= 187 && topR <= 189, "i362: linear-RGB 50/50 black+white is ~188, got " + topR);
+        checkEq(0xFF, topHalf & 0xFF, "i362: top half opaque alpha");
+
+        int botHalf = BlockAppearanceCodec.averageUvRectRgba(thumb, 0.0f, 0.5f, 1.0f, 1.0f);
+        checkEq(0x00, (botHalf >>> 24) & 0xFF, "i362: transparent red ignored (R=0)");
+        checkEq(0xFF, (botHalf >>> 16) & 0xFF, "i362: opaque green preserved (G=255)");
+        checkEq(0x00, (botHalf >>> 8) & 0xFF, "i362: B=0");
+        checkEq(128, botHalf & 0xFF, "i362: 50% coverage alpha=128");
+
+        // Inverted UV rect and fully transparent sub-rect.
+        checkEq(topHalf, BlockAppearanceCodec.averageUvRectRgba(thumb, 1.0f, 0.5f, 0.0f, 0.0f), "i362: inverted UV");
+        checkEq(0, BlockAppearanceCodec.averageUvRectRgba(thumb, 0.0f, 0.5f, 0.5f, 1.0f), "i362: transparent texel -> 0");
+
+        // Downsample 32x32 ARGB -> 16x16 thumbnail.
+        BlockAppearanceCodec.SpriteThumb ds = BlockAppearanceCodec.captureThumbFromArgb(
+            32, 32, (x, y) -> (y < 16) ? 0xFFFF_0000 : 0x8000_00FF, true
+        );
+        check(ds != null && ds.width == 16 && ds.height == 16 && ds.animated, "i362: 32x32 -> 16x16 thumb");
+        checkEq(0xFF00_00FF, ds.rgba[0], "i362: top row red RGBA");
+        checkEq(0x0000_FF80, ds.rgba[15 * 16], "i362: bottom row half-alpha blue RGBA");
+
+        // 3. 4-sentinel tint classification + 2-pass collision guard for constant tints.
+        checkEq(BlockAppearanceCodec.TINT_GRASS, BlockAppearanceCodec.classifyTint(BlockAppearanceCodec.SENTINEL_GRASS), "i362: grass sentinel");
+        checkEq(BlockAppearanceCodec.TINT_FOLIAGE, BlockAppearanceCodec.classifyTint(BlockAppearanceCodec.SENTINEL_FOLIAGE), "i362: foliage sentinel");
+        checkEq(BlockAppearanceCodec.TINT_DRY_FOLIAGE, BlockAppearanceCodec.classifyTint(BlockAppearanceCodec.SENTINEL_DRY_FOLIAGE), "i362: dry foliage sentinel");
+        checkEq(BlockAppearanceCodec.TINT_WATER, BlockAppearanceCodec.classifyTint(BlockAppearanceCodec.SENTINEL_WATER), "i362: water sentinel");
+        checkEq(BlockAppearanceCodec.TINT_NONE, BlockAppearanceCodec.classifyTint(0xFF80_A755), "i362: birch constant");
+        checkEq(BlockAppearanceCodec.TINT_NONE, BlockAppearanceCodec.classifyTint(0xFF61_9961), "i362: spruce constant");
+        checkEq(BlockAppearanceCodec.TINT_NONE, BlockAppearanceCodec.classifyTint(0xFF20_8030), "i362: lily pad constant");
+        checkEq(BlockAppearanceCodec.TINT_GRASS,
+            BlockAppearanceCodec.classifyTintConfirmed(BlockAppearanceCodec.SENTINEL_GRASS, BlockAppearanceCodec.SENTINEL_GRASS_ALT),
+            "i362: confirmed grass");
+        checkEq(BlockAppearanceCodec.TINT_NONE,
+            BlockAppearanceCodec.classifyTintConfirmed(BlockAppearanceCodec.SENTINEL_GRASS, BlockAppearanceCodec.SENTINEL_GRASS),
+            "i362: colliding constant rejected by alt probe");
+
+        // 4. FaceAccumulator separates grass-side dirt base + 25% overlay.
+        BlockAppearanceCodec.FaceAccumulator fa = new BlockAppearanceCodec.FaceAccumulator();
+        fa.addBase(1.0, BlockAppearanceCodec.srgbToLinear(0x86), BlockAppearanceCodec.srgbToLinear(0x60), BlockAppearanceCodec.srgbToLinear(0x43), 1.0);
+        fa.addTinted(BlockAppearanceCodec.TINT_GRASS, 1.0, 1.0, 1.0, 1.0, 0.25);
+        checkEq(0x8660_43FF, fa.baseRgba(), "i362: face base dirt");
+        checkEq(BlockAppearanceCodec.TINT_GRASS, fa.dominantTintKind(), "i362: face tint kind grass");
+        checkEq(0xFFFF_FF40, fa.tintRgba(BlockAppearanceCodec.TINT_GRASS), "i362: face overlay 25% alpha");
+        check(Math.abs(fa.effectiveAlpha() - 1.0) < 1e-9, "i362: effective alpha 1.0");
+
+        // 5. MBA1 (64 B records + sorted mod_map) and MBT1 (24 B records) round-trip + header checks.
+        BlockAppearanceCodec.StateAppearance s0 = new BlockAppearanceCodec.StateAppearance();
+        BlockAppearanceCodec.StateAppearance s1 = new BlockAppearanceCodec.StateAppearance();
+        for (int f = 0; f < 6; f++) {
+            s1.faceRgba[f] = 0x1020_30FF + (f << 24);
+            s1.faceTintRgba[f] = (f == 1) ? 0x9494_94FF : 0;
+            s1.faceTintKind[f] = (byte) ((f == 1) ? BlockAppearanceCodec.TINT_GRASS : BlockAppearanceCodec.TINT_NONE);
+        }
+        s1.renderKind = BlockAppearanceCodec.RENDER_SOLID;
+        s1.shapeKind = BlockAppearanceCodec.SHAPE_SLAB_TOP;
+        s1.lightEmission = 14;
+        s1.lightBlock = 7;
+        s1.opacity = 255;
+        s1.yMin16 = 8;
+        s1.yMax16 = 16;
+        s1.flags = BlockAppearanceCodec.FLAG_MASK | 0xE000; // upper reserved bits masked off
+        Map<Integer, Integer> modMap = new java.util.HashMap<>();
+        modMap.put(9, 1);
+        modMap.put(2, 0);
+        modMap.put(-1, 0); // filtered
+        modMap.put(5, 99); // filtered (OOB)
+        modMap.put(HostCoreRuntime.MOD_BLOCK_STATE_BIT, 0); // filtered (bit 30)
+        check(BlockAppearanceCodec.encodeMba1(0L, List.of(s0, s1), modMap) == null, "i362: epoch 0 rejected");
+        byte[] mba1 = BlockAppearanceCodec.encodeMba1(7L, List.of(s0, s1), modMap);
+        check(mba1 != null && BlockAppearanceCodec.hasValidMba1Header(mba1), "i362: MBA1 valid");
+        checkEq(32 + 2 * 64 + 2 * 8, mba1.length, "i362: exact MBA1 size");
+        checkEq(0x3141_424D, Xxh64.le32(mba1, 0), "i362: MBA1 magic");
+        checkEq(7L, Xxh64.le64(mba1, 24), "i362: MBA1 epoch");
+        BlockAppearanceCodec.StateAppearance d1 = BlockAppearanceCodec.decodeAppearance(mba1, 32 + 64);
+        checkEq(s1.faceRgba[5], d1.faceRgba[5], "i362: faceRgba[E]");
+        checkEq(0x9494_94FF, d1.faceTintRgba[1], "i362: faceTintRgba[U]");
+        checkEq(BlockAppearanceCodec.TINT_GRASS, d1.faceTintKind[1] & 0xFF, "i362: faceTintKind[U]");
+        checkEq(BlockAppearanceCodec.SHAPE_SLAB_TOP, d1.shapeKind, "i362: shapeKind");
+        checkEq(14, d1.lightEmission, "i362: lightEmission");
+        checkEq(7, d1.lightBlock, "i362: lightBlock");
+        checkEq(8, d1.yMin16, "i362: yMin16");
+        checkEq(16, d1.yMax16, "i362: yMax16");
+        checkEq(BlockAppearanceCodec.FLAG_MASK, d1.flags, "i362: flags masked");
+        checkEq(2, Xxh64.le32(mba1, 32 + 128), "i362: mod_map sorted [0].def");
+        checkEq(9, Xxh64.le32(mba1, 32 + 136), "i362: mod_map sorted [1].def");
+        checkEq(1, Xxh64.le32(mba1, 32 + 140), "i362: mod_map sorted [1].sid");
+
+        byte[] mbt1 = BlockAppearanceCodec.encodeMbt1(8L, List.of(
+            new BlockAppearanceCodec.BiomeTintEntry(5, 0xFF6A_7039, 0xFF4C_763C, 0x006A_7039, 0x007B_5334, 0x0061_7B64),
+            new BlockAppearanceCodec.BiomeTintEntry(0, 0x0091_BD59, 0x0091_BD59, 0x0077_AB2F, 0x00A3_7546, 0x003F_76E4),
+            new BlockAppearanceCodec.BiomeTintEntry(5, 0xFF6A_7039, 0xFF4C_763C, 0x0011_2233, 0x007B_5334, 0x0061_7B64)
+        ));
+        check(mbt1 != null && BlockAppearanceCodec.hasValidMbt1Header(mbt1), "i362: MBT1 valid");
+        checkEq(32 + 2 * 24, mbt1.length, "i362: exact MBT1 size (deduped)");
+        checkEq(0x3154_424D, Xxh64.le32(mbt1, 0), "i362: MBT1 magic");
+        BlockAppearanceCodec.BiomeTintEntry bt0 = BlockAppearanceCodec.decodeBiomeTint(mbt1, 32);
+        BlockAppearanceCodec.BiomeTintEntry bt1 = BlockAppearanceCodec.decodeBiomeTint(mbt1, 56);
+        checkEq(0, bt0.biomeId(), "i362: MBT1 sorted [0]");
+        checkEq(5, bt1.biomeId(), "i362: MBT1 sorted [1]");
+        checkEq(0x006A_7039, bt1.grassRgb(), "i362: MBT1 alpha stripped");
+        checkEq(0x004C_763C, bt1.grassAltRgb(), "i362: MBT1 swamp alt");
+        checkEq(0x0011_2233, bt1.foliageRgb(), "i362: MBT1 dedup keeps last");
+        check(!BlockAppearanceCodec.hasValidMba1Header(Arrays.copyOf(mba1, mba1.length - 1)), "i362: truncated MBA1");
+        check(!BlockAppearanceCodec.hasValidMbt1Header(Arrays.copyOf(mbt1, mbt1.length - 1)), "i362: truncated MBT1");
+
+        // 6. HostCoreRuntime gating: client-only + CAP_WORLD_READ required + shutdown clear.
+        for (boolean dedicated : new boolean[] { false, true }) {
+            MockBackend b = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(
+                b, tmp.resolve(dedicated ? "i362-srv" : "i362-cli"), HostAbi.MC_26_4_1, true, false, dedicated
+            );
+            try {
+                check(rt.init(1L), "i362: init dedicated=" + dedicated);
+                check(!rt.isBlockAppearanceActive(), "i362: inactive without CAP_WORLD_READ");
+                check(!rt.publishBlockAppearanceRegion(mba1), "i362: MBA1 blocked without CAP_WORLD_READ");
+                check(!rt.publishBiomeTintsRegion(mbt1), "i362: MBT1 blocked without CAP_WORLD_READ");
+
+                rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+                rt.syncHooksMask();
+                if (dedicated) {
+                    check(!rt.isBlockAppearanceActive(), "i362: inactive on dedicated server");
+                    check(!rt.publishBlockAppearanceRegion(mba1), "i362: MBA1 blocked on dedicated server");
+                    check(!rt.publishBiomeTintsRegion(mbt1), "i362: MBT1 blocked on dedicated server");
+                    check(!rt.hasBlockAppearanceRegion() && !rt.hasBiomeTintsRegion(), "i362: no regions on server");
+                } else {
+                    check(rt.isBlockAppearanceActive(), "i362: active on client with CAP_WORLD_READ");
+                    check(!rt.publishBlockAppearanceRegion(new byte[16]), "i362: bad MBA1 rejected");
+                    check(!rt.publishBiomeTintsRegion(new byte[16]), "i362: bad MBT1 rejected");
+                    check(rt.publishBlockAppearanceRegion(mba1), "i362: publish MBA1");
+                    check(rt.publishBiomeTintsRegion(mbt1), "i362: publish MBT1");
+                    OffHeapRegion ar = rt.blockAppearanceRegionForTest();
+                    OffHeapRegion tr = rt.biomeTintsRegionForTest();
+                    check(ar != null && tr != null, "i362: regions retained");
+                    checkEq(Long.toUnsignedString(ar.address()) + ":" + mba1.length,
+                        b.configs.get(HostCoreRuntime.CFG_BLOCK_APPEARANCE_REGION), "i362: MBA1 descriptor");
+                    checkEq(Long.toUnsignedString(tr.address()) + ":" + mbt1.length,
+                        b.configs.get(HostCoreRuntime.CFG_BIOME_TINTS_REGION), "i362: MBT1 descriptor");
+                    // Republish and explicit clear of biome tints keeps MBA1.
+                    byte[] mba2 = BlockAppearanceCodec.encodeMba1(9L, List.of(s0, s1), modMap);
+                    check(rt.publishBlockAppearanceRegion(mba2), "i362: republish MBA1");
+                    rt.clearBiomeTintsRegion();
+                    check(!rt.hasBiomeTintsRegion() && rt.hasBlockAppearanceRegion(), "i362: clear MBT1 keeps MBA1");
+                    checkEq("", b.configs.get(HostCoreRuntime.CFG_BIOME_TINTS_REGION), "i362: MBT1 cleared");
+                }
+            } finally {
+                rt.shutdown();
+            }
+            if (!dedicated) {
+                checkEq("", b.configs.get(HostCoreRuntime.CFG_BLOCK_APPEARANCE_REGION), "i362: MBA1 cleared on shutdown");
+                check(!rt.hasBlockAppearanceRegion() && !rt.hasBiomeTintsRegion(), "i362: released on shutdown");
+            }
+        }
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i362: ABI_SCHEMA_HASH preserved");
+    }
     private static void testIssue368WorldIdentityCodecPersistenceAndSpoofBlock(Path tmp) throws Exception {
         // 1. ABI invariant, MWM1 ops 8..10, and dimensionId collision guard.
         checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i368: ABI_SCHEMA_HASH preserved");

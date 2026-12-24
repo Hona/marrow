@@ -5083,6 +5083,8 @@ priv fn drain_agent_actions(
             && ck != CFG_MRHI_ARENA_REGION
             && ck != CFG_SHADER_BLOCK_STATES_REGION
             && ck != CFG_BLOCK_FACTS_REGION
+            && ck != CFG_BLOCK_APPEARANCE_REGION
+            && ck != CFG_BIOME_TINTS_REGION
             && ck != CFG_TOOL_TABLE_REGION
             && ck != CFG_CLIENT_RECIPES_REGION
             && ck != CFG_CLIENT_COMMAND_REGION
@@ -8560,6 +8562,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         b_init_sl[0u64].sim.block_acks_confirmed = 0u32
         b_init_sl[0u64].sim.world_identity = marrow.world_identity_empty()
         b_init_sl[0u64].sim.dim_names.clear()
+        rt_appearance_reset_sim(mut b_init_sl[0u64])
         rt_box_put<HostBridge>(init_bh, move b_init_bx)
     }
     sync_bridge_for_bmod_init(core_sl56[0u64])
@@ -8923,6 +8926,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].sim.block_acks_confirmed = 0u32
     b_sl62[0u64].sim.world_identity = marrow.world_identity_empty()
     b_sl62[0u64].sim.dim_names.clear()
+    rt_appearance_reset_sim(mut b_sl62[0u64])
     b_sl62[0u64].hud_mirror_ring_addr = 0u64
     b_sl62[0u64].hud_mirror_ring_len = 0u64
     b_sl62[0u64].hud_mirror_ring_cfg = ""
@@ -9000,8 +9004,10 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     world_mirror.clear_entity_extras_all(mut b_sl62[0u64].world_mirror.entities)
     world_mirror.clear_block_facts(mut core_sl59[0u64].world_mirror)
     world_mirror.clear_tool_table(mut core_sl59[0u64].world_mirror)
+    world_mirror.clear_appearance_all(mut core_sl59[0u64].world_mirror)
     world_mirror.clear_block_facts(mut b_sl62[0u64].world_mirror)
     world_mirror.clear_tool_table(mut b_sl62[0u64].world_mirror)
+    world_mirror.clear_appearance_all(mut b_sl62[0u64].world_mirror)
     rt_clear_ephemeral_bs_bridge_cfg(mut b_sl62[0u64])
     if b_sl62[0u64].config.lookup(CFG_SHADER_BLOCK_STATES_REGION).is_some() {
         b_sl62[0u64].config.insert(CFG_SHADER_BLOCK_STATES_REGION.clone(), "")
@@ -11111,6 +11117,10 @@ priv fn apply_config_inner(
         }
     } else if key == CFG_BLOCK_FACTS_REGION {
         return if rt_apply_block_facts_region(mut core, val) { 0i32 } else { -2i32 }
+    } else if key == CFG_BLOCK_APPEARANCE_REGION {
+        return if rt_apply_block_appearance_region(mut core, val) { 0i32 } else { -2i32 }
+    } else if key == CFG_BIOME_TINTS_REGION {
+        return if rt_apply_biome_tints_region(mut core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_TOOL_TABLE_REGION {
         return if rt_apply_tool_table_region(mut core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_CLIENT_RECIPES_REGION {
@@ -11621,6 +11631,8 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_MRHI_ARENA_REGION
         && key != CFG_SHADER_BLOCK_STATES_REGION
         && key != CFG_BLOCK_FACTS_REGION
+        && key != CFG_BLOCK_APPEARANCE_REGION
+        && key != CFG_BIOME_TINTS_REGION
         && key != CFG_TOOL_TABLE_REGION
         && key != CFG_CLIENT_RECIPES_REGION
         && key != CFG_CLIENT_COMMAND_REGION

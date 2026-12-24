@@ -377,6 +377,12 @@ pub const OP_WR_WORLD_IDENTITY: u32 = 0x072Cu32
 pub const OP_WR_DIMENSION_NAME: u32 = 0x072Du32
 /// Generated SDK vtable opcode for `OP_WR_DIMENSION_LIST`.
 pub const OP_WR_DIMENSION_LIST: u32 = 0x072Eu32
+/// Generated SDK vtable opcode for `OP_WR_APPEARANCE_EPOCH`.
+pub const OP_WR_APPEARANCE_EPOCH: u32 = 0x072Fu32
+/// Generated SDK vtable opcode for `OP_WR_BLOCK_APPEARANCE`.
+pub const OP_WR_BLOCK_APPEARANCE: u32 = 0x0730u32
+/// Generated SDK vtable opcode for `OP_WR_BIOME_TINTS`.
+pub const OP_WR_BIOME_TINTS: u32 = 0x0731u32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -525,17 +531,18 @@ pub const SDK_SERVICE_COUNT: u32 = 16u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 257u32
+pub const SDK_OP_COUNT: u32 = 260u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x04393F27529464E3u64
+pub const SDK_SCHEMA_HASH: u64 = 0x6E2B532A79972E5Eu64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[22,12,3,14,4,56,30,46,32,5,6,9,5,6,5,2]"
+pub const SDK_OP_COUNTS_JSON: str = "[22,12,3,14,4,56,30,49,32,5,6,9,5,6,5,2]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x6E2B532A79972E5Eu64 => true,
         0x04393F27529464E3u64 => true,
         0x6B2EB085AE82C46Cu64 => true,
         0x0169688CC992D764u64 => true,
@@ -587,7 +594,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         4u32 => 4u32,
         5u32 => 56u32,
         6u32 => 30u32,
-        7u32 => 46u32,
+        7u32 => 49u32,
         8u32 => 32u32,
         9u32 => 5u32,
         10u32 => 6u32,

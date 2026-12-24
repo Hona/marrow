@@ -56,6 +56,7 @@ public final class DedicatedServerTest {
         "LightShaders",
         "MarrowScreen",
         "Mc264AgentDriver",
+        "Mc264BlockAppearance",
         "Mc264ClientRecipes",
         "Mc264LodRenderer",
         "Mc264ScreenFlags",

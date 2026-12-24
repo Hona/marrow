@@ -1704,10 +1704,212 @@ pub shareable service WorldRead {
     /// order and returns the count written (`0` when disconnected, none are known, or `out` is
     /// empty). At most `DIMENSION_LIST_MAX_DIMS` (`256`) dimensions are retained.
     fn dimension_list(mut out: [i32]) -> u32
+    /// Returns the monotonic client-only block-appearance and biome-tint epoch.
+    ///
+    /// Returns `0` before the first resource-pack bake (and on a dedicated server), and
+    /// increments whenever a resource-pack reload rebuilds `MBA1` or the active `ClientLevel`
+    /// biome registry changes and rebuilds `MBT1`. Client-only: denied with `SVC_ERR_DENIED`
+    /// on `.Server` hooks.
+    fn appearance_epoch() -> u64
+    /// Writes baked `BlockAppearance` records for `states[i]` into `out[i]` (up to
+    /// `min(states.len(), out.len())`) and returns the number of entries written.
+    ///
+    /// Global `BlockState` IDs resolve in O(1); `MOD_BLOCK_STATE_BIT`-tagged mod block
+    /// definition indices resolve via the baked mod-block map. Unknown states and IDs with
+    /// bit 31 set (including `BLOCK_UNLOADED`) receive `block_appearance_empty()`.
+    /// Client-only: denied with `SVC_ERR_DENIED` on `.Server` hooks, and returns `0` on a
+    /// dedicated server.
+    fn block_appearance(states: [u32], mut out: [BlockAppearance]) -> u32
+    /// Writes baked `BiomeTint` records for `biome_ids[i]` into `out[i]` (up to
+    /// `min(biome_ids.len(), out.len())`) and returns the number of entries written.
+    ///
+    /// Numeric IDs match `WorldRead.biome_at` (the active `minecraft:worldgen/biome` registry).
+    /// Unknown biome IDs receive `biome_tint_empty()`. Client-only: denied with `SVC_ERR_DENIED`
+    /// on `.Server` hooks, and returns `0` on a dedicated server.
+    fn biome_tints(biome_ids: [u32], mut out: [BiomeTint]) -> u32
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
 pub const BLOCK_ACKS_WIRE_BYTES: u64 = 8u64
+
+/// Fixed wire size in bytes of a `WorldRead.appearance_epoch` reply (`epoch: u64`, LE).
+pub const APPEARANCE_EPOCH_WIRE_BYTES: u64 = 8u64
+/// Fixed wire size in bytes of one little-endian `BlockAppearance` record (`64` bytes).
+pub const BLOCK_APPEARANCE_WIRE_BYTES: u64 = 64u64
+/// Fixed wire size in bytes of one little-endian `BiomeTint` record (`24` bytes).
+pub const BIOME_TINT_WIRE_BYTES: u64 = 24u64
+
+/// Number of faces in `BlockAppearance` (`D, U, N, S, W, E`).
+pub const APPEARANCE_FACE_COUNT: u64 = 6u64
+/// `BlockAppearance` face index for `-Y` (down).
+pub const APPEARANCE_FACE_DOWN: u64 = 0u64
+/// `BlockAppearance` face index for `+Y` (up).
+pub const APPEARANCE_FACE_UP: u64 = 1u64
+/// `BlockAppearance` face index for `-Z` (north).
+pub const APPEARANCE_FACE_NORTH: u64 = 2u64
+/// `BlockAppearance` face index for `+Z` (south).
+pub const APPEARANCE_FACE_SOUTH: u64 = 3u64
+/// `BlockAppearance` face index for `-X` (west).
+pub const APPEARANCE_FACE_WEST: u64 = 4u64
+/// `BlockAppearance` face index for `+X` (east).
+pub const APPEARANCE_FACE_EAST: u64 = 5u64
+
+/// `BlockAppearance.face_tint_kind`: no biome tint (constant/state tints are baked into `face_rgba`).
+pub const TINT_NONE: u8 = 0u8
+/// `BlockAppearance.face_tint_kind`: multiply `face_tint_rgba` by `BiomeTint.grass_rgb` (or `grass_alt_rgb`).
+pub const TINT_GRASS: u8 = 1u8
+/// `BlockAppearance.face_tint_kind`: multiply `face_tint_rgba` by `BiomeTint.foliage_rgb`.
+pub const TINT_FOLIAGE: u8 = 2u8
+/// `BlockAppearance.face_tint_kind`: multiply `face_tint_rgba` by `BiomeTint.dry_foliage_rgb`.
+pub const TINT_DRY_FOLIAGE: u8 = 3u8
+/// `BlockAppearance.face_tint_kind`: multiply `face_tint_rgba` by `BiomeTint.water_rgb`.
+pub const TINT_WATER: u8 = 4u8
+
+/// `BlockAppearance.render_kind`: invisible or no baked terrain quads (air, barrier, block-entity-only).
+pub const RENDER_INVISIBLE: u8 = 0u8
+/// `BlockAppearance.render_kind`: opaque solid geometry.
+pub const RENDER_SOLID: u8 = 1u8
+/// `BlockAppearance.render_kind`: alpha-tested cutout geometry (leaves, glass, plants).
+pub const RENDER_CUTOUT: u8 = 2u8
+/// `BlockAppearance.render_kind`: alpha-blended translucent geometry (ice, stained glass, slime).
+pub const RENDER_TRANSLUCENT: u8 = 3u8
+/// `BlockAppearance.render_kind`: fluid state (water, lava, bubble column).
+pub const RENDER_FLUID: u8 = 4u8
+
+/// `BlockAppearance.shape_kind`: empty / no visible terrain geometry.
+pub const SHAPE_EMPTY: u8 = 0u8
+/// `BlockAppearance.shape_kind`: full `1x1x1` cube (including double slabs, leaves, glass, ice).
+pub const SHAPE_FULL_CUBE: u8 = 1u8
+/// `BlockAppearance.shape_kind`: bottom half slab (`y` `0..8`).
+pub const SHAPE_SLAB_BOT: u8 = 2u8
+/// `BlockAppearance.shape_kind`: top half slab (`y` `8..16`).
+pub const SHAPE_SLAB_TOP: u8 = 3u8
+/// `BlockAppearance.shape_kind`: stair block.
+pub const SHAPE_STAIRS: u8 = 4u8
+/// `BlockAppearance.shape_kind`: thin surface layer (carpet, thin snow, rail, pressure plate, vine, litter).
+pub const SHAPE_THIN: u8 = 5u8
+/// `BlockAppearance.shape_kind`: crossed-quad plant or web.
+pub const SHAPE_CROSS_PLANT: u8 = 6u8
+/// `BlockAppearance.shape_kind`: fluid volume.
+pub const SHAPE_FLUID: u8 = 7u8
+/// `BlockAppearance.shape_kind`: other partial block geometry.
+pub const SHAPE_PARTIAL: u8 = 8u8
+
+/// `BlockAppearance.flags` bit 0: `-Y` (down) face is a full occluding square.
+pub const APPEAR_FULL_FACE_DOWN: u16 = 1u16
+/// `BlockAppearance.flags` bit 1: `+Y` (up) face is a full occluding square.
+pub const APPEAR_FULL_FACE_UP: u16 = 2u16
+/// `BlockAppearance.flags` bit 2: `-Z` (north) face is a full occluding square.
+pub const APPEAR_FULL_FACE_NORTH: u16 = 4u16
+/// `BlockAppearance.flags` bit 3: `+Z` (south) face is a full occluding square.
+pub const APPEAR_FULL_FACE_SOUTH: u16 = 8u16
+/// `BlockAppearance.flags` bit 4: `-X` (west) face is a full occluding square.
+pub const APPEAR_FULL_FACE_WEST: u16 = 16u16
+/// `BlockAppearance.flags` bit 5: `+X` (east) face is a full occluding square.
+pub const APPEAR_FULL_FACE_EAST: u16 = 32u16
+/// Bitmask of all six `APPEAR_FULL_FACE_*` bits (`0..=5`, ordered `D, U, N, S, W, E`).
+pub const APPEAR_FULL_FACE_MASK: u16 = 0x003Fu16
+/// `BlockAppearance.flags` bit 6: block state can occlude neighboring faces (`canOcclude`).
+pub const APPEAR_OCCLUDES: u16 = 0x0040u16
+/// `BlockAppearance.flags` bit 7: foliage block (leaves, vines, azalea, or foliage-tinted).
+pub const APPEAR_FOLIAGE: u16 = 0x0080u16
+/// `BlockAppearance.flags` bit 8: small vegetation (grass, flowers, crops, saplings, kelp, coral).
+pub const APPEAR_SMALL_PLANT: u16 = 0x0100u16
+/// `BlockAppearance.flags` bit 9: non-fluid block state containing a fluid (waterlogged, seagrass, kelp).
+pub const APPEAR_WATERLOGGED: u16 = 0x0200u16
+/// `BlockAppearance.flags` bit 10: at least one sprite on the block or fluid model is animated.
+pub const APPEAR_ANIMATED: u16 = 0x0400u16
+/// `BlockAppearance.flags` bit 11: emits light (`light_emission > 0`).
+pub const APPEAR_EMISSIVE: u16 = 0x0800u16
+/// `BlockAppearance.flags` bit 12: all quads override directional face shading (`shade_direction_override`).
+pub const APPEAR_NO_SHADE: u16 = 0x1000u16
+/// Bitmask of all defined `BlockAppearance.flags` bits (`0..=12`).
+pub const APPEAR_FLAG_MASK: u16 = 0x1FFFu16
+
+/// Baked far-view appearance of one block state (`64` bytes exact, faces ordered `D, U, N, S, W, E`).
+///
+/// Colors are packed sRGB `0xRRGGBBAA` averaged in alpha-weighted linear RGB over each baked
+/// quad's UV sub-rectangle using the active resource packs. Composite a face with Porter-Duff
+/// `overlay OVER base`, multiplying `face_tint_rgba[f]` RGB by the active biome's color for
+/// `face_tint_kind[f]` when non-zero.
+@derive(Copy, Eq)
+pub struct BlockAppearance {
+    /// Untinted or constant-pre-tinted base sRGB `0xRRGGBBAA` per face (`D, U, N, S, W, E`).
+    pub face_rgba: [u32; 6]
+    /// Biome-tinted overlay sRGB `0xRRGGBBAA` per face (alpha = coverage; `0` if untinted).
+    pub face_tint_rgba: [u32; 6]
+    /// Biome tint kind per face (`TINT_NONE..=TINT_WATER`).
+    pub face_tint_kind: [u8; 6]
+    /// Render layer kind (`RENDER_INVISIBLE..=RENDER_FLUID`).
+    pub render_kind: u8
+    /// Coarse visible shape kind (`SHAPE_EMPTY..=SHAPE_PARTIAL`).
+    pub shape_kind: u8
+    /// Emitted light level (`0..=15`), max of block state and quad `materialInfo`.
+    pub light_emission: u8
+    /// Light dampening (`0..=15`).
+    pub light_block: u8
+    /// Effective opacity (`0..=255`).
+    pub opacity: u8
+    /// Minimum vertical extent in sixteenths of a block (`0..=16`).
+    pub y_min_16: u8
+    /// Maximum vertical extent in sixteenths of a block (`0..=16`).
+    pub y_max_16: u8
+    /// Reserved byte (always `0`).
+    pub reserved: u8
+    /// Bitmask of `APPEAR_*` flags (bits `0..=12`).
+    pub flags: u16
+}
+
+/// Returns a zeroed `BlockAppearance` representing an unknown or invisible block state.
+@budget(max_heap_allocs: 0)
+pub fn block_appearance_empty() -> BlockAppearance {
+    BlockAppearance {
+        face_rgba: [0u32; 6]
+        face_tint_rgba: [0u32; 6]
+        face_tint_kind: [0u8; 6]
+        render_kind: RENDER_INVISIBLE
+        shape_kind: SHAPE_EMPTY
+        light_emission: 0u8
+        light_block: 0u8
+        opacity: 0u8
+        y_min_16: 0u8
+        y_max_16: 0u8
+        reserved: 0u8
+        flags: 0u16
+    }
+}
+
+/// Baked biome tint colors for one numeric biome ID (`24` bytes exact).
+///
+/// Each color field is packed sRGB `0x00RRGGBB` (high byte `0`).
+@derive(Copy, Eq)
+pub struct BiomeTint {
+    /// Numeric ID in the active `minecraft:worldgen/biome` registry.
+    pub biome_id: u32
+    /// Primary grass tint (`0x00RRGGBB`).
+    pub grass_rgb: u32
+    /// Alternate grass tint (`0x00RRGGBB`; differs for swamp grass noise, else equals `grass_rgb`).
+    pub grass_alt_rgb: u32
+    /// Foliage tint (`0x00RRGGBB`).
+    pub foliage_rgb: u32
+    /// Dry foliage tint (`0x00RRGGBB`).
+    pub dry_foliage_rgb: u32
+    /// Water tint (`0x00RRGGBB`).
+    pub water_rgb: u32
+}
+
+/// Returns a zeroed `BiomeTint` representing an unknown biome ID.
+@budget(max_heap_allocs: 0)
+pub fn biome_tint_empty() -> BiomeTint {
+    BiomeTint {
+        biome_id: 0u32
+        grass_rgb: 0u32
+        grass_alt_rgb: 0u32
+        foliage_rgb: 0u32
+        dry_foliage_rgb: 0u32
+        water_rgb: 0u32
+    }
+}
 
 /// Byte length of `WorldIdentity.world_id`.
 pub const WORLD_ID_BYTES: u64 = 16u64

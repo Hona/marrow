@@ -5260,11 +5260,11 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 32, "expected 32 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 61,
-            "expected 61 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 62,
-            "expected 62 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 63, "expected 63 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 63,
+            "expected 63 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 64,
+            "expected 64 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 65, "expected 65 client target classes, got " + clientTargets.size());
         for (String cls : List.of(
             Mc264Hooks.CLS_ENTITY,
             Mc264Hooks.CLS_SERVER_PLAYER,
@@ -5333,6 +5333,38 @@ public final class Mc264HooksTest {
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_RENDER_SYSTEM, true), "dedicated server skips RenderSystem");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TEXTURE_ATLAS, false), "client targets TextureAtlas");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TEXTURE_ATLAS, true), "dedicated server skips TextureAtlas");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SPRITE_CONTENTS, false), "client targets SpriteContents");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SPRITE_CONTENTS, true), "dedicated server skips SpriteContents");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MODEL_MANAGER, false), "client targets ModelManager");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MODEL_MANAGER, true), "dedicated server skips ModelManager");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SPRITE_CONTENTS, false).stream().anyMatch(hook ->
+            hook.methodName().equals("uploadFirstFrame")
+                && hook.methodDesc().equals("(Lcom/mojang/renderpearl/api/textures/GpuTexture;I)V")
+                && hook.point() == ClassFileHooker.Point.HEAD
+                && hook.targetOwner().equals(Mc264Hooks.BLOCK_APPEARANCE)
+                && hook.targetName().equals("onSpriteUploadFirstFrame")),
+            "client hooks SpriteContents.uploadFirstFrame head");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SPRITE_CONTENTS, false).stream().anyMatch(hook ->
+            hook.methodName().equals("createAnimationState")
+                && hook.methodDesc().equals("(Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;I)Lnet/minecraft/client/renderer/texture/SpriteContents$AnimationState;")
+                && hook.point() == ClassFileHooker.Point.HEAD
+                && hook.targetOwner().equals(Mc264Hooks.BLOCK_APPEARANCE)
+                && hook.targetName().equals("onSpriteCreateAnimationState")),
+            "client hooks SpriteContents.createAnimationState head");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_MODEL_MANAGER, false).stream().anyMatch(hook ->
+            hook.methodName().equals("apply")
+                && hook.methodDesc().equals("(Lnet/minecraft/client/resources/model/ModelManager$ReloadState;)V")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetOwner().equals(Mc264Hooks.BLOCK_APPEARANCE)
+                && hook.targetName().equals("onModelManagerApply")),
+            "client hooks ModelManager.apply tail");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_MINECRAFT, false).stream().anyMatch(hook ->
+            hook.methodName().equals("onResourceLoadFinished")
+                && hook.methodDesc().equals("(Lnet/minecraft/client/GameLoadCookie;)V")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetOwner().equals(Mc264Hooks.BLOCK_APPEARANCE)
+                && hook.targetName().equals("onResourceLoadFinished")),
+            "client hooks Minecraft.onResourceLoadFinished tail");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_GAME_NET, true), "server targets ServerGamePacketListenerImpl");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_GAME_NET, false), "client targets ServerGamePacketListenerImpl");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATIVE_MODE_TAB, true), "server targets CreativeModeTab");
@@ -5936,6 +5968,53 @@ public final class Mc264HooksTest {
                         }
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ClientPacketListener");
+                    } else if (Mc264Hooks.CLS_TEXTURE_ATLAS.equals(internal)) {
+                        var inv = methodInvokes(patched, "upload",
+                            "(Lnet/minecraft/client/renderer/texture/SpriteLoader$Preparations;)V");
+                        check(inv.contains(Mc264Hooks.BLOCK_APPEARANCE + ".onTextureAtlasUploadHead"),
+                            "patched 26.4.1 TextureAtlas.upload calls onTextureAtlasUploadHead");
+                        check(inv.contains(Mc264Hooks.ADAPTER + ".onTextureAtlasUpload"),
+                            "patched 26.4.1 TextureAtlas.upload keeps onTextureAtlasUpload tail");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 TextureAtlas");
+                    } else if (Mc264Hooks.CLS_SPRITE_CONTENTS.equals(internal)) {
+                        check(methodInvokes(patched, "uploadFirstFrame",
+                                "(Lcom/mojang/renderpearl/api/textures/GpuTexture;I)V")
+                                .contains(Mc264Hooks.BLOCK_APPEARANCE + ".onSpriteUploadFirstFrame"),
+                            "patched 26.4.1 SpriteContents.uploadFirstFrame calls onSpriteUploadFirstFrame");
+                        check(methodInvokes(patched, "createAnimationState",
+                                "(Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;I)Lnet/minecraft/client/renderer/texture/SpriteContents$AnimationState;")
+                                .contains(Mc264Hooks.BLOCK_APPEARANCE + ".onSpriteCreateAnimationState"),
+                            "patched 26.4.1 SpriteContents.createAnimationState calls onSpriteCreateAnimationState");
+                        boolean readsOriginal = false;
+                        for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
+                            if ("uploadFirstFrame".equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                    if (ce instanceof java.lang.classfile.instruction.FieldInstruction fi
+                                        && "originalImage".equals(fi.name().stringValue())
+                                        && "Lcom/mojang/blaze3d/platform/NativeImage;".equals(fi.type().stringValue())) {
+                                        readsOriginal = true;
+                                    }
+                                }
+                            }
+                        }
+                        check(readsOriginal, "patched 26.4.1 SpriteContents.uploadFirstFrame reads originalImage");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 SpriteContents");
+                    } else if (Mc264Hooks.CLS_MODEL_MANAGER.equals(internal)) {
+                        check(methodInvokes(patched, "apply",
+                                "(Lnet/minecraft/client/resources/model/ModelManager$ReloadState;)V")
+                                .contains(Mc264Hooks.BLOCK_APPEARANCE + ".onModelManagerApply"),
+                            "patched 26.4.1 ModelManager.apply calls onModelManagerApply");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ModelManager");
+                    } else if (Mc264Hooks.CLS_MINECRAFT.equals(internal)) {
+                        check(methodInvokes(patched, "onResourceLoadFinished",
+                                "(Lnet/minecraft/client/GameLoadCookie;)V")
+                                .contains(Mc264Hooks.BLOCK_APPEARANCE + ".onResourceLoadFinished"),
+                            "patched 26.4.1 Minecraft.onResourceLoadFinished calls onResourceLoadFinished");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 Minecraft");
                     } else if (Mc264Hooks.CLS_CLIENT_LEVEL.equals(internal)) {
                         check(methodInvokes(patched, "getBlockStatePredictionHandler",
                                 "()Lnet/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler;")

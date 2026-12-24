@@ -1898,6 +1898,12 @@ pub struct SimState {
     pub signs: Vec<SimSignEntry>
     /// Simulated per-entity UUID, custom name, and held/dropped item extras keyed by `EntityId.bits`.
     pub entity_extras: Map<u64, SimEntityExtras>
+    /// Simulated monotonic epoch read by `WorldRead.appearance_epoch`.
+    pub appearance_epoch: u64
+    /// Simulated per-state `BlockAppearance` keyed by global block-state ID.
+    pub block_appearances: Map<u32, BlockAppearance>
+    /// Simulated per-biome `BiomeTint` keyed by numeric biome ID.
+    pub biome_tints: Map<u32, BiomeTint>
 }
 
 /// Simulated UUID, custom name, and held or dropped item state for one entity in `SimState`.
@@ -2416,6 +2422,9 @@ pub fn SimState.new() -> SimState {
         dim_names: Vec.new<SimDimNameEntry>()
         signs: Vec.new<SimSignEntry>()
         entity_extras: Map.new<u64, SimEntityExtras>()
+        appearance_epoch: 0u64
+        block_appearances: Map.new<u32, BlockAppearance>()
+        biome_tints: Map.new<u32, BiomeTint>()
     }
 }
 
@@ -2454,6 +2463,40 @@ priv fn get_block_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> u32 
 @budget(max_heap_allocs: 0)
 pub fn sim_block_acks_locked(st: SimState) -> (u32, u32) {
     (st.block_acks_sent, st.block_acks_confirmed)
+}
+
+/// Reads the simulated `WorldRead.appearance_epoch` directly from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_appearance_epoch_locked(st: SimState) -> u64 {
+    st.appearance_epoch
+}
+
+/// Reads simulated `BlockAppearance` entries for `states` directly from a locked `SimState`,
+/// resolving `MOD_BLOCK_STATE_BIT` through `st.mod_block_states`.
+pub fn sim_block_appearance_locked(st: SimState, states: [u32], mut out: [BlockAppearance]) -> u32 {
+    let raw_n: u64 = if states.len() < out.len() { states.len() } else { out.len() }
+    let n: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = match sim_resolve_block_state_locked(st, states[i]) {
+            .Some(sid) => st.block_appearances.lookup(sid) ?? block_appearance_empty(),
+            .None => block_appearance_empty(),
+        }
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Reads simulated `BiomeTint` entries for `biome_ids` directly from a locked `SimState`.
+pub fn sim_biome_tints_locked(st: SimState, biome_ids: [u32], mut out: [BiomeTint]) -> u32 {
+    let raw_n: u64 = if biome_ids.len() < out.len() { biome_ids.len() } else { out.len() }
+    let n: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = st.biome_tints.lookup(biome_ids[i]) ?? biome_tint_empty()
+        i += 1u64
+    }
+    n.to_u32()
 }
 
 /// Reads the simulated `WorldIdentity` from an already-locked `SimState`.

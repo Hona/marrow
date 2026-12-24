@@ -1,0 +1,530 @@
+namespace world_mirror
+
+// Validated, zero-allocation-on-read `MBA1` v1 block-state appearance table and
+// `MBT1` v1 biome-tint table. Both are client-only snapshots published through
+// retained off-heap regions (`marrow.block_appearance_region` and
+// `marrow.biome_tints_region`).
+
+/// Little-endian magic tag for `MBA1` v1 block-appearance snapshots (`"MBA1"`).
+pub const MBA1_MAGIC: u32 = 0x3141_424Du32
+
+/// Supported `MBA1` binary format version (`1`).
+pub const MBA1_VERSION: u32 = 1u32
+
+/// Fixed byte length of the `MBA1` v1 header (`32` bytes).
+pub const MBA1_HEADER_BYTES: u64 = 32u64
+
+/// Fixed byte length of one encoded `MBA1` block-appearance record (`64` bytes).
+pub const MBA1_RECORD_BYTES: u64 = 64u64
+
+/// Fixed byte length of one encoded `MBA1` `(def_idx, state_id)` mod-map entry (`8` bytes).
+pub const MBA1_MOD_MAP_BYTES: u64 = 8u64
+
+/// Maximum accepted `MBA1` payload size in bytes (`32 MiB`).
+pub const MBA1_MAX_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+/// Maximum accepted `state_count` in an `MBA1` snapshot (`524,288`).
+pub const MBA1_MAX_STATES: u64 = 524_288u64
+
+/// Maximum accepted `mod_map_count` in an `MBA1` snapshot (`262,144`).
+pub const MBA1_MAX_MOD_MAP: u64 = 262_144u64
+
+/// Little-endian magic tag for `MBT1` v1 biome-tint snapshots (`"MBT1"`).
+pub const MBT1_MAGIC: u32 = 0x3154_424Du32
+
+/// Supported `MBT1` binary format version (`1`).
+pub const MBT1_VERSION: u32 = 1u32
+
+/// Fixed byte length of the `MBT1` v1 header (`32` bytes).
+pub const MBT1_HEADER_BYTES: u64 = 32u64
+
+/// Fixed byte length of one encoded `MBT1` biome-tint record (`24` bytes).
+pub const MBT1_RECORD_BYTES: u64 = 24u64
+
+/// Maximum accepted `MBT1` payload size in bytes (`2 MiB`).
+pub const MBT1_MAX_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+
+/// Maximum accepted `biome_count` in an `MBT1` snapshot (`65,536`).
+pub const MBT1_MAX_BIOMES: u64 = 65_536u64
+
+/// Highest valid `face_tint_kind` value (`4 = Water`).
+pub const APPEAR_TINT_MAX: u8 = 4u8
+
+/// Highest valid `render_kind` value (`4 = Fluid`).
+pub const APPEAR_RENDER_MAX: u8 = 4u8
+
+/// Highest valid `shape_kind` value (`8 = Partial`).
+pub const APPEAR_SHAPE_MAX: u8 = 8u8
+
+/// Bitmask of all defined `MirroredBlockAppearance.flags` bits (`0..=12`).
+pub const APPEAR_FLAG_MASK: u16 = 0x1FFFu16
+
+/// Baked far-view appearance of one block state (`64` bytes on the wire).
+///
+/// Faces are ordered `D=0, U=1, N=2, S=3, W=4, E=5`. Colors in `face_rgba` and
+/// `face_tint_rgba` are packed sRGB `0xRRGGBBAA`.
+@derive(Copy, Eq)
+pub struct MirroredBlockAppearance {
+    /// Untinted or constant-pre-tinted base sRGB `0xRRGGBBAA` per face (`D, U, N, S, W, E`).
+    pub face_rgba: [u32; 6]
+    /// Biome-tinted overlay sRGB `0xRRGGBBAA` per face (alpha = coverage; `0` if untinted).
+    pub face_tint_rgba: [u32; 6]
+    /// Biome tint kind per face (`0=None, 1=Grass, 2=Foliage, 3=DryFoliage, 4=Water`).
+    pub face_tint_kind: [u8; 6]
+    /// Render layer kind (`0=Invisible, 1=Solid, 2=Cutout, 3=Translucent, 4=Fluid`).
+    pub render_kind: u8
+    /// Coarse shape kind (`0=Empty..8=Partial`).
+    pub shape_kind: u8
+    /// Emitted light level (`0..=15`), max of state and quad `materialInfo`.
+    pub light_emission: u8
+    /// Light dampening (`0..=15`).
+    pub light_block: u8
+    /// Effective opacity (`0..=255`).
+    pub opacity: u8
+    /// Minimum vertical extent in sixteenths of a block (`0..=16`).
+    pub y_min_16: u8
+    /// Maximum vertical extent in sixteenths of a block (`0..=16`).
+    pub y_max_16: u8
+    /// Reserved byte (always `0`).
+    pub reserved: u8
+    /// Bitmask of appearance flags (bits `0..=12`).
+    pub flags: u16
+}
+
+/// Returns a zeroed `MirroredBlockAppearance` (`render_kind == 0`, `shape_kind == 0`).
+@budget(max_heap_allocs: 0)
+pub fn mirrored_block_appearance_empty() -> MirroredBlockAppearance {
+    MirroredBlockAppearance {
+        face_rgba: [0u32; 6],
+        face_tint_rgba: [0u32; 6],
+        face_tint_kind: [0u8; 6],
+        render_kind: 0u8,
+        shape_kind: 0u8,
+        light_emission: 0u8,
+        light_block: 0u8,
+        opacity: 0u8,
+        y_min_16: 0u8,
+        y_max_16: 0u8,
+        reserved: 0u8,
+        flags: 0u16,
+    }
+}
+
+/// Baked biome tint colors for one numeric biome ID (`24` bytes on the wire).
+///
+/// Each color field is packed sRGB `0x00RRGGBB` (high byte `0`).
+@derive(Copy, Eq)
+pub struct MirroredBiomeTint {
+    /// Numeric ID in the active `minecraft:worldgen/biome` registry.
+    pub biome_id: u32
+    /// Primary grass tint (`0x00RRGGBB`).
+    pub grass_rgb: u32
+    /// Alternate grass tint (`0x00RRGGBB`; differs for swamp grass noise, else equals `grass_rgb`).
+    pub grass_alt_rgb: u32
+    /// Foliage tint (`0x00RRGGBB`).
+    pub foliage_rgb: u32
+    /// Dry foliage tint (`0x00RRGGBB`).
+    pub dry_foliage_rgb: u32
+    /// Water tint (`0x00RRGGBB`).
+    pub water_rgb: u32
+}
+
+/// Returns a zeroed `MirroredBiomeTint` representing an unknown biome ID.
+@budget(max_heap_allocs: 0)
+pub fn mirrored_biome_tint_empty() -> MirroredBiomeTint {
+    MirroredBiomeTint {
+        biome_id: 0u32,
+        grass_rgb: 0u32,
+        grass_alt_rgb: 0u32,
+        foliage_rgb: 0u32,
+        dry_foliage_rgb: 0u32,
+        water_rgb: 0u32,
+    }
+}
+
+/// Validated, flat-buffer `MBA1` v1 block-state appearance snapshot.
+///
+/// Holds the validated little-endian payload in a single owned `Vec<u8>` so
+/// every lookup runs in O(1) for global state IDs with zero heap allocations.
+pub struct BlockAppearanceTable {
+    priv raw: Vec<u8>
+    priv state_count: u32
+    priv mod_map_count: u32
+    priv mod_map_off: u64
+    priv epoch: u64
+}
+
+/// Constructs an empty `BlockAppearanceTable` with `state_count == 0` and `epoch == 0`.
+pub fn BlockAppearanceTable.new() -> BlockAppearanceTable {
+    BlockAppearanceTable {
+        raw: Vec.new<u8>(),
+        state_count: 0u32,
+        mod_map_count: 0u32,
+        mod_map_off: 0u64,
+        epoch: 0u64,
+    }
+}
+
+/// Clears `tbl` and releases its backing buffer.
+pub fn block_appearance_clear(mut tbl: BlockAppearanceTable) {
+    tbl.raw = Vec.new<u8>()
+    tbl.state_count = 0u32
+    tbl.mod_map_count = 0u32
+    tbl.mod_map_off = 0u64
+    tbl.epoch = 0u64
+}
+
+/// Returns the number of global block states stored in `tbl`.
+@budget(max_heap_allocs: 0)
+pub fn block_appearance_state_count(tbl: BlockAppearanceTable) -> u32 {
+    tbl.state_count
+}
+
+/// Returns the `epoch` recorded in `tbl`'s `MBA1` header (`0` when empty).
+@budget(max_heap_allocs: 0)
+pub fn block_appearance_table_epoch(tbl: BlockAppearanceTable) -> u64 {
+    tbl.epoch
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mba1_record_valid(view: [u8], off: u64) -> bool {
+    let f: u64 = 0u64
+    while f < 6u64 {
+        if view[off + 48u64 + f] > APPEAR_TINT_MAX {
+            return false
+        }
+        f += 1u64
+    }
+    let rk: u8 = view[off + 54u64]
+    let sk: u8 = view[off + 55u64]
+    let le: u8 = view[off + 56u64]
+    let lb: u8 = view[off + 57u64]
+    let y0: u8 = view[off + 59u64]
+    let y1: u8 = view[off + 60u64]
+    let res: u8 = view[off + 61u64]
+    let flags: u16 = wire.get_u16_le(view, off + 62u64)
+    if rk > APPEAR_RENDER_MAX || sk > APPEAR_SHAPE_MAX {
+        return false
+    }
+    if le > 15u8 || lb > 15u8 {
+        return false
+    }
+    if y0 > 16u8 || y1 > 16u8 || y0 > y1 {
+        return false
+    }
+    if res != 0u8 || (flags & APPEAR_FLAG_MASK) != flags {
+        return false
+    }
+    true
+}
+
+/// Validates a raw `MBA1` v1 payload in place and wraps it in a `BlockAppearanceTable`.
+///
+/// Rejects truncated, oversized, bad-magic, bad-version, zero-epoch, non-zero-flag,
+/// out-of-range record, or unsorted/out-of-bounds `mod_map` payloads with `.None`.
+@budget(max_heap_allocs: 0)
+pub fn parse_block_appearance_mba1(move raw: Vec<u8>) -> Option<BlockAppearanceTable> {
+    let len: u64 = raw.len()
+    if len < MBA1_HEADER_BYTES || len > MBA1_MAX_BYTES {
+        return .None
+    }
+    let view: [u8] = raw.view_of()
+    if wire.get_u32_le(view, 0u64) != MBA1_MAGIC {
+        return .None
+    }
+    if wire.get_u32_le(view, 4u64) != MBA1_VERSION {
+        return .None
+    }
+    let total_bytes: u64 = wire.get_u32_le(view, 8u64).to_u64()
+    if total_bytes != len {
+        return .None
+    }
+    let state_count_u: u64 = wire.get_u32_le(view, 12u64).to_u64()
+    let mod_count_u: u64 = wire.get_u32_le(view, 16u64).to_u64()
+    let hdr_flags: u32 = wire.get_u32_le(view, 20u64)
+    let epoch: u64 = wire.get_u64_le(view, 24u64)
+    if hdr_flags != 0u32 || epoch == 0u64 {
+        return .None
+    }
+    if state_count_u > MBA1_MAX_STATES || mod_count_u > MBA1_MAX_MOD_MAP {
+        return .None
+    }
+    let rec_bytes: u64 = state_count_u * MBA1_RECORD_BYTES
+    let mod_bytes: u64 = mod_count_u * MBA1_MOD_MAP_BYTES
+    if rec_bytes > len - MBA1_HEADER_BYTES {
+        return .None
+    }
+    let mod_off: u64 = MBA1_HEADER_BYTES + rec_bytes
+    if mod_bytes != len - mod_off {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < state_count_u {
+        if !mba1_record_valid(view, MBA1_HEADER_BYTES + i * MBA1_RECORD_BYTES) {
+            return .None
+        }
+        i += 1u64
+    }
+    let prev_def: u32 = 0u32
+    let m: u64 = 0u64
+    while m < mod_count_u {
+        let mo: u64 = mod_off + m * MBA1_MOD_MAP_BYTES
+        let def_idx: u32 = wire.get_u32_le(view, mo)
+        let sid: u32 = wire.get_u32_le(view, mo + 4u64)
+        if def_idx > MOD_BLOCK_STATE_MASK || sid.to_u64() >= state_count_u {
+            return .None
+        }
+        if m > 0u64 && def_idx <= prev_def {
+            return .None
+        }
+        prev_def = def_idx
+        m += 1u64
+    }
+    .Some(BlockAppearanceTable {
+        raw: move raw,
+        state_count: state_count_u.to_u32(),
+        mod_map_count: mod_count_u.to_u32(),
+        mod_map_off: mod_off,
+        epoch: epoch,
+    })
+}
+
+/// Resolves a global `BlockState` ID or `MOD_BLOCK_STATE_BIT`-tagged `MCNT` block
+/// definition index against `tbl` to a validated `0..state_count` index.
+///
+/// Rejects IDs with bit 31 set (including `BLOCK_UNLOADED` and `0xC000_0000`).
+@budget(max_heap_allocs: 0)
+pub fn resolve_appearance_state_id(tbl: BlockAppearanceTable, state: u32) -> Option<u32> {
+    if (state & 0x8000_0000u32) != 0u32 {
+        return .None
+    }
+    if (state & MOD_BLOCK_STATE_BIT) != 0u32 {
+        let def_idx: u32 = state & MOD_BLOCK_STATE_MASK
+        let view: [u8] = tbl.raw.view_of()
+        let lo: u64 = 0u64
+        let hi: u64 = tbl.mod_map_count.to_u64()
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2u64
+            let mo: u64 = tbl.mod_map_off + mid * MBA1_MOD_MAP_BYTES
+            let k: u32 = wire.get_u32_le(view, mo)
+            if k == def_idx {
+                return .Some(wire.get_u32_le(view, mo + 4u64))
+            }
+            if k < def_idx {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        return .None
+    }
+    if state < tbl.state_count {
+        .Some(state)
+    } else {
+        .None
+    }
+}
+
+/// Decodes one `MirroredBlockAppearance` from `64` little-endian bytes at `src[off..off+64]`.
+@budget(max_heap_allocs: 0)
+priv fn read_mba1_record(src: [u8], off: u64) -> MirroredBlockAppearance {
+    let face_rgba: [u32; 6] = [0u32; 6]
+    let face_tint_rgba: [u32; 6] = [0u32; 6]
+    let face_tint_kind: [u8; 6] = [0u8; 6]
+    let f: u64 = 0u64
+    while f < 6u64 {
+        face_rgba[f] = wire.get_u32_le(src, off + f * 4u64)
+        face_tint_rgba[f] = wire.get_u32_le(src, off + 24u64 + f * 4u64)
+        face_tint_kind[f] = src[off + 48u64 + f]
+        f += 1u64
+    }
+    MirroredBlockAppearance {
+        face_rgba: face_rgba,
+        face_tint_rgba: face_tint_rgba,
+        face_tint_kind: face_tint_kind,
+        render_kind: src[off + 54u64],
+        shape_kind: src[off + 55u64],
+        light_emission: src[off + 56u64],
+        light_block: src[off + 57u64],
+        opacity: src[off + 58u64],
+        y_min_16: src[off + 59u64],
+        y_max_16: src[off + 60u64],
+        reserved: src[off + 61u64],
+        flags: wire.get_u16_le(src, off + 62u64),
+    }
+}
+
+/// Looks up the `MirroredBlockAppearance` for `state` (O(1) for global state IDs,
+/// binary search for `MOD_BLOCK_STATE_BIT`), returning `mirrored_block_appearance_empty()`
+/// when unknown or before the first bake.
+@budget(max_heap_allocs: 0)
+pub fn get_block_appearance(tbl: BlockAppearanceTable, state: u32) -> MirroredBlockAppearance {
+    let .Some(sid) = resolve_appearance_state_id(tbl, state) else {
+        return mirrored_block_appearance_empty()
+    }
+    read_mba1_record(tbl.raw.view_of(), MBA1_HEADER_BYTES + sid.to_u64() * MBA1_RECORD_BYTES)
+}
+
+/// Validated, flat-buffer `MBT1` v1 biome-tint snapshot.
+///
+/// Entries are strictly sorted by `biome_id`. Dense `0..biome_count` tables
+/// use O(1) direct indexing; sparse tables use zero-allocation binary search.
+pub struct BiomeTintTable {
+    priv raw: Vec<u8>
+    priv biome_count: u32
+    priv is_dense: bool
+    priv epoch: u64
+}
+
+/// Constructs an empty `BiomeTintTable` with `biome_count == 0` and `epoch == 0`.
+pub fn BiomeTintTable.new() -> BiomeTintTable {
+    BiomeTintTable {
+        raw: Vec.new<u8>(),
+        biome_count: 0u32,
+        is_dense: false,
+        epoch: 0u64,
+    }
+}
+
+/// Clears `tbl` and releases its backing buffer.
+pub fn biome_tints_clear(mut tbl: BiomeTintTable) {
+    tbl.raw = Vec.new<u8>()
+    tbl.biome_count = 0u32
+    tbl.is_dense = false
+    tbl.epoch = 0u64
+}
+
+/// Returns the number of biome-tint entries stored in `tbl`.
+@budget(max_heap_allocs: 0)
+pub fn biome_tints_count(tbl: BiomeTintTable) -> u32 {
+    tbl.biome_count
+}
+
+/// Returns the `epoch` recorded in `tbl`'s `MBT1` header (`0` when empty).
+@budget(max_heap_allocs: 0)
+pub fn biome_tints_table_epoch(tbl: BiomeTintTable) -> u64 {
+    tbl.epoch
+}
+
+/// Validates a raw `MBT1` v1 payload in place and wraps it in a `BiomeTintTable`.
+///
+/// Rejects truncated, oversized, bad-magic, bad-version, zero-epoch, non-zero
+/// flag/reserved, unsorted/duplicate `biome_id`, or non-zero RGB high-byte payloads.
+@budget(max_heap_allocs: 0)
+pub fn parse_biome_tints_mbt1(move raw: Vec<u8>) -> Option<BiomeTintTable> {
+    let len: u64 = raw.len()
+    if len < MBT1_HEADER_BYTES || len > MBT1_MAX_BYTES {
+        return .None
+    }
+    let view: [u8] = raw.view_of()
+    if wire.get_u32_le(view, 0u64) != MBT1_MAGIC {
+        return .None
+    }
+    if wire.get_u32_le(view, 4u64) != MBT1_VERSION {
+        return .None
+    }
+    let total_bytes: u64 = wire.get_u32_le(view, 8u64).to_u64()
+    if total_bytes != len {
+        return .None
+    }
+    let count_u: u64 = wire.get_u32_le(view, 12u64).to_u64()
+    let hdr_flags: u32 = wire.get_u32_le(view, 16u64)
+    let reserved: u32 = wire.get_u32_le(view, 20u64)
+    let epoch: u64 = wire.get_u64_le(view, 24u64)
+    if hdr_flags != 0u32 || reserved != 0u32 || epoch == 0u64 {
+        return .None
+    }
+    if count_u > MBT1_MAX_BIOMES {
+        return .None
+    }
+    if count_u * MBT1_RECORD_BYTES != len - MBT1_HEADER_BYTES {
+        return .None
+    }
+    let dense: bool = true
+    let prev_id: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count_u {
+        let off: u64 = MBT1_HEADER_BYTES + i * MBT1_RECORD_BYTES
+        let bid: u32 = wire.get_u32_le(view, off)
+        if i > 0u64 && bid <= prev_id {
+            return .None
+        }
+        if bid.to_u64() != i {
+            dense = false
+        }
+        let c: u64 = 1u64
+        while c < 6u64 {
+            let rgb: u32 = wire.get_u32_le(view, off + c * 4u64)
+            if (rgb & 0xFF00_0000u32) != 0u32 {
+                return .None
+            }
+            c += 1u64
+        }
+        prev_id = bid
+        i += 1u64
+    }
+    .Some(BiomeTintTable {
+        raw: move raw,
+        biome_count: count_u.to_u32(),
+        is_dense: dense,
+        epoch: epoch,
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_mbt1_record(src: [u8], off: u64) -> MirroredBiomeTint {
+    MirroredBiomeTint {
+        biome_id: wire.get_u32_le(src, off),
+        grass_rgb: wire.get_u32_le(src, off + 4u64),
+        grass_alt_rgb: wire.get_u32_le(src, off + 8u64),
+        foliage_rgb: wire.get_u32_le(src, off + 12u64),
+        dry_foliage_rgb: wire.get_u32_le(src, off + 16u64),
+        water_rgb: wire.get_u32_le(src, off + 20u64),
+    }
+}
+
+/// Looks up the `MirroredBiomeTint` for `biome_id`, returning `mirrored_biome_tint_empty()`
+/// when unknown or when no biome-tint snapshot is loaded.
+@budget(max_heap_allocs: 0)
+pub fn get_biome_tint(tbl: BiomeTintTable, biome_id: u32) -> MirroredBiomeTint {
+    let cnt: u64 = tbl.biome_count.to_u64()
+    if cnt == 0u64 {
+        return mirrored_biome_tint_empty()
+    }
+    let view: [u8] = tbl.raw.view_of()
+    if tbl.is_dense {
+        if biome_id.to_u64() >= cnt {
+            return mirrored_biome_tint_empty()
+        }
+        return read_mbt1_record(view, MBT1_HEADER_BYTES + biome_id.to_u64() * MBT1_RECORD_BYTES)
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = cnt
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let off: u64 = MBT1_HEADER_BYTES + mid * MBT1_RECORD_BYTES
+        let k: u32 = wire.get_u32_le(view, off)
+        if k == biome_id {
+            return read_mbt1_record(view, off)
+        }
+        if k < biome_id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    mirrored_biome_tint_empty()
+}
+
+/// Advances a monotonic appearance epoch to at least `incoming` and strictly past `cur`
+/// (saturating at `std.u64.MAX`).
+@budget(max_heap_allocs: 0)
+pub fn next_appearance_epoch(cur: u64, incoming: u64) -> u64 {
+    if incoming > cur {
+        return incoming
+    }
+    if cur == std.u64.MAX {
+        return std.u64.MAX
+    }
+    cur + 1u64
+}

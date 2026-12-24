@@ -413,6 +413,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     static Mc264Adapter activeAdapter() { return active; }
     HostCoreRuntime hostRuntime() { return runtime; }
     MinecraftServer activeServer() { return server; }
+    Map<Integer, Block> registeredBlocks() { return registeredBlocksByDefId; }
     private final HashMap<Integer, Long> serverWorldInfoHashes = new HashMap<>();
     private final HashSet<Integer> serverWorldInfoSeen = new HashSet<>();
     private boolean serverWorldMetaWasActive;
@@ -885,6 +886,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (!runtime.isDedicatedServer()) {
             CreativeTabPages.reset();
             Mc264ScreenText.reset();
+            Mc264BlockAppearance.reset();
         }
         runtime.clearMenuActionRing();
         lastMenuInstance = null;
@@ -5573,6 +5575,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.clientRecipes != null) {
             ad.clientRecipes.sync(mc, ad.runtime, ad::itemHash);
         }
+        Mc264BlockAppearance.onClientTick(ad, mc);
         ad.audio.syncBeforeHooks(mc);
         ad.syncLodBeforeHooks();
         ad.syncLocalPlayerId(mc);
@@ -6888,6 +6891,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         net.minecraft.client.renderer.texture.SpriteLoader.Preparations prep
     ) {
         Mc264Adapter ad = active;
+        Mc264BlockAppearance.onTextureAtlasUploadTail(atlas);
         if (ad != null) {
             ad.ensureBloodstream().onTextureAtlasUpload(atlas, prep);
         }
@@ -8236,6 +8240,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (bs != null) {
                 bs.onLevelChanged();
             }
+            Mc264BlockAppearance.onClientLevelChanged(ad, newLevel);
         }
         if (newLevel == null) {
             if (ad.clientRecipes != null) {

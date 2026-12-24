@@ -6261,6 +6261,12 @@ priv fn svc_dispatch_world_read(
         svc_wr_dimension_name(bh, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WR_DIMENSION_LIST {
         svc_wr_dimension_list(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_APPEARANCE_EPOCH {
+        svc_wr_appearance_epoch(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_BLOCK_APPEARANCE {
+        svc_wr_block_appearance(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_BIOME_TINTS {
+        svc_wr_biome_tints(bh, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
