@@ -504,7 +504,8 @@ test "mrhi_append_beams scales BEAM_PIXEL_WIDTH to pixels instead of world block
     }
     let calls: [marrow.BeamDrawCall; 1] = [marrow.BeamDrawCall { segments: [seg_px, seg_world], additive: false }]
     let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
-    mrhi_append_beams(calls, 1080i32, mut vfx)
+    let extra: u64 = 0u64
+    mrhi_append_beams(calls, 1080i32, 70.0f32, math.v3(0.0f32, 0.0f32, -1.0f32), mut extra, mut vfx)
     assert vfx.vfx_draws.len() == 1u64
     let vb: [u8] = vfx.vfx_draws[0u64].verts_24b.view_of()
     // Segment 0 (1.5 px at 5 m, 1080p): full width ~= 0.0097 m (not 1.5 m!).
@@ -517,6 +518,263 @@ test "mrhi_append_beams scales BEAM_PIXEL_WIDTH to pixels instead of world block
     let wy1: f32 = std.f32.from_bits(wire.get_u32_le(vb, 96u64 + 28u64))
     let w_world: f32 = std.f32.abs(wy1 - wy0)
     assert w_world > 0.19f32 && w_world < 0.21f32
+}
+
+priv fn mrhi_test_px_line(a: [f32; 3], b: [f32; 3], width: f32) -> marrow.BeamSegment {
+    marrow.BeamSegment {
+        rel_start: a,
+        width: width,
+        rel_end: b,
+        glow_or_dash: 0.0f32,
+        rgba_start: 0xFF0000FFu32,
+        rgba_end: 0xFFFF0000u32,
+        uv_flags: [marrow.BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16],
+    }
+}
+
+priv fn mrhi_test_vert(vb: [u8], i: u64) -> math.V3 {
+    let o: u64 = i * 24u64
+    math.v3(
+        std.f32.from_bits(wire.get_u32_le(vb, o)),
+        std.f32.from_bits(wire.get_u32_le(vb, o + 4u64)),
+        std.f32.from_bits(wire.get_u32_le(vb, o + 8u64)),
+    )
+}
+
+/// Vertices of one line of `width` pixels, seen by a camera that looks along +Z.
+priv fn mrhi_test_emit_line(a: [f32; 3], b: [f32; 3], width: f32, fbh: i32, fov_deg: f32) -> Vec<u8> {
+    let calls: [marrow.BeamDrawCall; 1] = [marrow.BeamDrawCall { segments: [mrhi_test_px_line(a, b, width)], additive: false }]
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let extra: u64 = 31u64
+    mrhi_append_beams(calls, fbh, fov_deg, math.v3(0.0f32, 0.0f32, 1.0f32), mut extra, mut vfx)
+    let quads: u64 = vfx.vfx_draws[0u64].verts_24b.len() / 96u64
+    assert quads >= 1u64 && quads <= 32u64 && vfx.vfx_draws[0u64].indices.len() == quads * 6u64
+    vfx.vfx_draws[0u64].verts_24b.clone()
+}
+
+/// Where a point is on the screen, in pixels from the middle.
+priv fn mrhi_test_screen(v: math.V3, fbh: i32, fov_deg: f32) -> (f32, f32) {
+    let px: f32 = fbh.to_f32() * 0.5f32 / std.f64.tan((fov_deg * 0.5f32 * math.DEG_TO_RAD).to_f64()).to_f32()
+    (v.x / v.z * px, v.y / v.z * px)
+}
+
+/// Distance of `p` from the line through `a` and `b`.
+priv fn mrhi_test_off_line(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let ex: f32 = b.0 - a.0
+    let ey: f32 = b.1 - a.1
+    std.f32.abs((p.0 - a.0) * ey - (p.1 - a.1) * ex) / std.f32.sqrt(ex * ex + ey * ey)
+}
+
+test "mrhi_append_beams draws BEAM_PIXEL_WIDTH lines in their place and as thick as asked" {
+    let starts: [[f32; 3]; 5] = [
+        // Across the view, near and far.
+        [-1.0f32, 0.5f32, 3.0f32], [-30.0f32, 9.0f32, 100.0f32],
+        // At the edge of the picture, where the distance to the camera is much more than the depth.
+        [12.0f32, -2.0f32, 10.0f32],
+        // From next to the player to far away, and from in front of the player to far away.
+        [-0.9f32, -0.5f32, 1.0f32], [3.0f32, 1.0f32, 0.5f32],
+    ]
+    let ends: [[f32; 3]; 5] = [
+        [1.0f32, 0.5f32, 3.0f32], [30.0f32, 9.0f32, 100.0f32], [12.0f32, 2.0f32, 10.0f32],
+        [10.0f32, 8.0f32, 100.0f32], [-6.0f32, 12.0f32, 60.0f32],
+    ]
+    let widths: [f32; 5] = [8.0f32, 1.5f32, 8.0f32, 8.0f32, 2.0f32]
+    let fovs: [f32; 3] = [30.0f32, 70.0f32, 110.0f32]
+    let heights: [i32; 3] = [720i32, 1080i32, 1440i32]
+    let f: u64 = 0u64
+    while f < 3u64 {
+        let i: u64 = 0u64
+        while i < 5u64 {
+            let (s, e): ([f32; 3], [f32; 3]) = (starts[i], ends[i])
+            let vb: Vec<u8> = mrhi_test_emit_line(s, e, widths[i], heights[f], fovs[f])
+            let from: (f32, f32) = mrhi_test_screen(math.v3(s[0], s[1], s[2]), heights[f], fovs[f])
+            let to: (f32, f32) = mrhi_test_screen(math.v3(e[0], e[1], e[2]), heights[f], fovs[f])
+            // Every corner of every piece is half the width away from the line the mod asked for.
+            let v: u64 = 0u64
+            while v < vb.len() / 24u64 {
+                let at: (f32, f32) = mrhi_test_screen(mrhi_test_vert(vb, v), heights[f], fovs[f])
+                assert std.f32.abs(mrhi_test_off_line(at, from, to) - widths[i] * 0.5f32) < 0.05f32
+                v += 1u64
+            }
+            i += 1u64
+        }
+        f += 1u64
+    }
+}
+
+test "mrhi_append_beams pulls BEAM_PIXEL_WIDTH lines toward the camera within the limits" {
+    let starts: [[f32; 3]; 6] = [
+        // An edge of a block on the ground, near and far, one straight below, and a long line on the ground.
+        [-0.5f32, -1.62f32, 3.0f32], [-0.5f32, -1.62f32, 30.0f32], [0.2f32, -10.0f32, 0.5f32],
+        [0.5f32, -1.62f32, 1.0f32], [-200.0f32, -1.62f32, 5.0f32],
+        [-0.5f32, -1.62f32, 60.0f32],
+    ]
+    let ends: [[f32; 3]; 6] = [
+        [0.5f32, -1.62f32, 3.0f32], [0.5f32, -1.62f32, 30.0f32], [1.2f32, -10.0f32, 0.5f32],
+        [0.5f32, -1.62f32, 100.0f32], [200.0f32, -1.62f32, 5.0f32],
+        [0.5f32, -1.62f32, 60.0f32],
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let p: math.V3 = math.v3(starts[i][0], starts[i][1], starts[i][2])
+        let d: math.V3 = math.v3_sub(math.v3(ends[i][0], ends[i][1], ends[i][2]), p)
+        let vb: Vec<u8> = mrhi_test_emit_line(starts[i], ends[i], 2.0f32, 720i32, 70.0f32)
+        let pulled: u32 = 0u32
+        let q: u64 = 0u64
+        while q < vb.len() / 96u64 {
+            let a: math.V3 = math.v3_scale(math.v3_add(mrhi_test_vert(vb, q * 4u64), mrhi_test_vert(vb, q * 4u64 + 1u64)), 0.5f32)
+            let b: math.V3 = math.v3_scale(math.v3_add(mrhi_test_vert(vb, q * 4u64 + 2u64), mrhi_test_vert(vb, q * 4u64 + 3u64)), 0.5f32)
+            let k: u32 = 0u32
+            while k <= 4u32 {
+                // `m` is on the drawn line; `o` is the point of the line the mod asked for that it covers in the picture.
+                let m: math.V3 = math.v3_lerp(a, b, k.to_f32() * 0.25f32)
+                let n: math.V3 = math.v3_cross(m, d)
+                let t: f32 = -math.v3_dot(math.v3_cross(m, p), n) / math.v3_dot(n, n)
+                let o: math.V3 = math.v3_add(p, math.v3_scale(d, t))
+                let pull: f32 = math.v3_len(o) - math.v3_len(m)
+                assert pull > -1.0e-3f32
+                if pull > 1.0e-3f32 {
+                    // Both sides of a line that moved stay within a carpet up and down and a glass pane sideways.
+                    pulled += 1u32
+                    let half: math.V3 = math.v3_scale(math.v3_sub(mrhi_test_vert(vb, q * 4u64 + 1u64), mrhi_test_vert(vb, q * 4u64)), 0.5f32 * m.z / a.z)
+                    assert std.f32.abs(o.y - m.y) + std.f32.abs(half.y) <= 0.0605f32
+                    assert std.f32.abs(o.x - m.x) + std.f32.abs(half.x) <= 0.121f32
+                    assert std.f32.abs(o.z - m.z) + std.f32.abs(half.z) <= 0.121f32
+                }
+                k += 1u32
+            }
+            q += 1u64
+        }
+        // The last line is 60 blocks away, where half its width alone is more than a carpet: it stays where it is.
+        assert (pulled > 0u32) == (i < 5u64)
+        i += 1u64
+    }
+    // Three blocks away a line on the ground moves far enough to clear the ground with its whole width.
+    let near: Vec<u8> = mrhi_test_emit_line(starts[0], ends[0], 2.0f32, 720i32, 70.0f32)
+    assert mrhi_test_vert(near, 0u64).y > -1.62f32 && mrhi_test_vert(near, 1u64).y > -1.62f32
+}
+
+/// Halfway between the red and the blue of `mrhi_test_px_line`, give or take one step of rounding.
+priv fn mrhi_test_is_halfway(rgba: u32) -> bool {
+    let r: u32 = rgba & 0xFFu32
+    let b: u32 = (rgba >> 16u32) & 0xFFu32
+    r >= 127u32 && r <= 129u32 && b >= 127u32 && b <= 129u32 && (rgba & 0xFF00FF00u32) == 0xFF000000u32
+}
+
+test "mrhi_append_beams cuts BEAM_PIXEL_WIDTH lines at the camera and keeps their color" {
+    let front: [f32; 3] = [1.0f32, 1.0f32, 10.1f32]
+    let back: [f32; 3] = [1.0f32, 1.0f32, -10.0f32]
+    let vb: Vec<u8> = mrhi_test_emit_line(back, front, 8.0f32, 720i32, 70.0f32)
+    let rev: Vec<u8> = mrhi_test_emit_line(front, back, 8.0f32, 720i32, 70.0f32)
+    // One piece crosses the near plane. The cut is halfway between red and blue.
+    let (cuts, rev_cuts): (u32, u32) = (0u32, 0u32)
+    let v: u64 = 0u64
+    while v < vb.len() / 24u64 {
+        if std.f32.abs(mrhi_test_vert(vb, v).z - 0.05f32) < 0.001f32 {
+            assert mrhi_test_is_halfway(wire.get_u32_le(vb, v * 24u64 + 20u64))
+            cuts += 1u32
+        }
+        v += 1u64
+    }
+    v = 0u64
+    while v < rev.len() / 24u64 {
+        if std.f32.abs(mrhi_test_vert(rev, v).z - 0.05f32) < 0.001f32 {
+            assert mrhi_test_is_halfway(wire.get_u32_le(rev, v * 24u64 + 20u64))
+            rev_cuts += 1u32
+        }
+        v += 1u64
+    }
+    assert cuts == 2u32 && rev_cuts == 2u32
+    // The ends keep their own color.
+    assert wire.get_u32_le(vb, 20u64) == 0xFF0000FFu32 && wire.get_u32_le(vb, vb.len() - 4u64) == 0xFFFF0000u32
+
+    // A line behind the camera stays there.
+    let behind: Vec<u8> = mrhi_test_emit_line([-1.0f32, 0.5f32, -4.0f32], [1.0f32, -0.5f32, -9.0f32], 8.0f32, 720i32, 70.0f32)
+    v = 0u64
+    while v < behind.len() / 24u64 { assert mrhi_test_vert(behind, v).z < 0.0f32; v += 1u64 }
+    // A line without a length has no area, also at the camera itself.
+    let dot: Vec<u8> = mrhi_test_emit_line([1.0f32, 1.0f32, 5.0f32], [1.0f32, 1.0f32, 5.0f32], 8.0f32, 720i32, 70.0f32)
+    assert dot.len() == 96u64
+    assert mrhi_test_vert(dot, 0u64) == mrhi_test_vert(dot, 3u64) && mrhi_test_vert(dot, 1u64) == mrhi_test_vert(dot, 2u64)
+    let eye: Vec<u8> = mrhi_test_emit_line([0.0f32; 3], [0.0f32; 3], 8.0f32, 720i32, 70.0f32)
+    let through: Vec<u8> = mrhi_test_emit_line([0.0f32, 0.0f32, -5.0f32], [0.0f32, 0.0f32, 5.0f32], 8.0f32, 720i32, 70.0f32)
+    // A very long line still ends, in at most 32 pieces.
+    let long: Vec<u8> = mrhi_test_emit_line([-1.0e9f32, 1.0f32, 2.0f32], [1.0e9f32, 1.0f32, 2.0f32], 8.0f32, 720i32, 70.0f32)
+    for buf in [eye, through, long] {
+        v = 0u64
+        while v < buf.len() / 24u64 {
+            let c: math.V3 = mrhi_test_vert(buf, v)
+            assert std.f32.is_finite(c.x) && std.f32.is_finite(c.y) && std.f32.is_finite(c.z)
+            v += 1u64
+        }
+    }
+}
+
+/// Queues `n` lines from 1 to 100 blocks away in two calls, splits them with the budget of a stream of `cap` bytes, and
+/// returns the extra quads. Every line must still be there, and the stream must fit as it does with one quad per line.
+priv fn mrhi_test_many_long_lines(n: u64, cap: u64) -> u64 {
+    let b: HostBridge = HostBridge.new()
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let segs: Vec<marrow.BeamSegment> = Vec.with_capacity<marrow.BeamSegment>(n / 2u64)
+        let k: u64 = 0u64
+        while k < n / 2u64 {
+            let seg: marrow.BeamSegment = mrhi_test_px_line([1.0f32, -1.62f32, 1.0f32], [1.0f32, -1.62f32, 100.0f32], 2.0f32)
+            // The color is the number of the line.
+            seg.rgba_start = (i * (n / 2u64) + k).to_u32()
+            seg.rgba_end = seg.rgba_start
+            segs.push(seg)
+            k += 1u64
+        }
+        b.sim.beam_draws.push(marrow.BeamDrawCall { segments: move segs, additive: false })
+        i += 1u64
+    }
+    let budget: u64 = mrhi_split_budget(b, cap)
+    assert budget <= cap / 960u64
+    let extra: u64 = budget
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    mrhi_append_beams(b.sim.beam_draws.view_of(), 720i32, 70.0f32, math.v3(0.0f32, 0.0f32, 1.0f32), mut extra, mut vfx)
+    let next: u32 = 0u32
+    let quads: u64 = 0u64
+    for d in vfx.vfx_draws {
+        let q: u64 = 0u64
+        while q < d.verts_24b.len() / 96u64 {
+            let line: u32 = wire.get_u32_le(d.verts_24b.view_of(), q * 96u64 + 20u64)
+            assert line == next || line + 1u32 == next
+            if line == next { next += 1u32 }
+            q += 1u64
+        }
+        quads += q
+    }
+    assert next.to_u64() == n && quads == n + budget - extra
+    let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let no_bones: Vec<marrow.BoneUpload> = Vec.new<marrow.BoneUpload>()
+    assert build_mrhi_vfx_stream(vfx, no_bones.view_of(), 1280u32, 720u32, mut buf) > rhi.MRHI_HEADER_BYTES
+    quads - n
+}
+
+test "long BEAM_PIXEL_WIDTH lines are split only while the stream of the frame has room" {
+    // A few lines are split as far as they need, many share the budget, and a full stream splits none.
+    assert mrhi_test_many_long_lines(10u64, MRHI_ARENA_EMIT_BUF_BYTES) == 80u64
+    assert mrhi_test_many_long_lines(1000u64, MRHI_ARENA_EMIT_BUF_BYTES) == MRHI_ARENA_EMIT_BUF_BYTES / 960u64
+    assert mrhi_test_many_long_lines(8700u64, MRHI_ARENA_EMIT_BUF_BYTES) == 0u64
+    assert mrhi_test_many_long_lines(100u64, MRHI_EMIT_BUF_BYTES) == MRHI_EMIT_BUF_BYTES / 960u64
+    assert mrhi_test_many_long_lines(500u64, MRHI_EMIT_BUF_BYTES) == 0u64
+
+    // Whatever else fills the stream counts too.
+    let b: HostBridge = HostBridge.new()
+    assert mrhi_split_budget(b, MRHI_ARENA_EMIT_BUF_BYTES) > 0u64
+    b.sim.mesh_draws.push(marrow.MeshDrawCall { mesh_id: 1u32, instances: Vec.filled<marrow.MeshInstance>(3000u64, mrhi_test_unit_instance()) })
+    assert mrhi_split_budget(b, MRHI_ARENA_EMIT_BUF_BYTES) == 0u64
+}
+
+test "mrhi_look_dir follows Minecraft yaw and pitch" {
+    let south: math.V3 = mrhi_look_dir(0.0f32, 0.0f32)
+    let west: math.V3 = mrhi_look_dir(90.0f32, 0.0f32)
+    let down: math.V3 = mrhi_look_dir(37.0f32, 90.0f32)
+    assert std.f32.abs(south.z - 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(west.x + 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(down.y + 1.0f32) < 1.0e-5f32
 }
 
 priv fn mrhi_test_unit_instance() -> marrow.MeshInstance {
@@ -2110,5 +2368,31 @@ test "mrhi fluid icon upload re-queues on full arena slab and rejects oversized 
         assert ui.lookup_item_icon_uv_layer(usl2[0u64], k_huge) is .Some(_)
         assert ui.lookup_item_icon_uv_layer(usl2[0u64], k_item) is .Some(_)
         rt_box_put<ui.UiContext>(uh, move ux2)
+    }
+}
+
+test "world render hook takes the field of view of the frame" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        test_init_offheap_frame(f_addr, 0u64, cmd_addr, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let sent: [f32; 4] = [30.0f32, 110.0f32, 0.0f32, std.f32.NAN]
+        let used: [f32; 4] = [30.0f32, 110.0f32, 70.0f32, 70.0f32]
+        let i: u64 = 0u64
+        while i < 4u64 {
+            raw_write_f32(f_addr + wire.HF_FOV_DEG, sent[i])
+            let _w: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+            let b: HostBridge = rt_slot_take<HostBridge>(bridge_handle())
+            assert b.fov_deg == used[i]
+            rt_slot_put<HostBridge>(bridge_handle(), move b)
+            i += 1u64
+        }
     }
 }

@@ -3812,6 +3812,8 @@ priv fn sync_bridge_from_core(
     let fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
     b_sl21[0u64].fb_width = if fbw > 0i32 { fbw } else { 1280i32 }
     b_sl21[0u64].fb_height = if fbh > 0i32 { fbh } else { 720i32 }
+    let fov: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_FOV_DEG)
+    b_sl21[0u64].fov_deg = if fov > 0.0f32 && fov < 180.0f32 { fov } else { 70.0f32 }
     let ww: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_WIN_WIDTH)
     let wh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_WIN_HEIGHT)
     let gs: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_GUI_SCALE)

@@ -583,6 +583,8 @@ pub struct HostBridge {
     pub fb_width: i32
     /// Framebuffer height in physical pixels.
     pub fb_height: i32
+    /// Vertical field of view of the frame in degrees.
+    pub fov_deg: f32
     /// Pointer X coordinate in logical GUI pixels.
     pub mouse_x: f32
     /// Pointer Y coordinate in logical GUI pixels.
@@ -1424,6 +1426,7 @@ pub fn HostBridge.new() -> HostBridge {
         thunder: 0.0f32,
         fb_width: 1280i32,
         fb_height: 720i32,
+        fov_deg: 70.0f32,
         mouse_x: 0.0f32,
         mouse_y: 0.0f32,
         mouse_buttons: 0u32,
