@@ -8897,16 +8897,24 @@ priv fn e2e_ensure_events(
     ctrl: ControlInfo,
     timeout_ms: u32,
     mut st: E2eRunState,
-) -> Result<(), str> needs { sys.SysC } {
+) -> Result<(), str> needs { E2eRawHttp } {
     if st.last_events_json.len() > 0u64 && (st.quit_sent || !st.events_dirty) {
         return .Ok(())
     }
     if st.quit_sent {
         return .Err("cannot auto-fetch GET /events?since=0 after quit; no cached /events snapshot")
     }
-    match http_local_request(ctrl.port, ctrl.token, "GET", "/events?since=0", "", E2E_TEXT_MAX_RESP, timeout_ms) {
+    let spec: E2eHttpRequest = E2eHttpRequest {
+        port: ctrl.port
+        token: ctrl.token.clone()
+        method: "GET"
+        path: "/events?since=0"
+        body: ""
+        origin: ""
+    }
+    match e2e_http_send(spec, E2E_TEXT_MAX_RESP, timeout_ms) {
         .Err(msg) => .Err("auto-fetch GET /events?since=0 failed: ${msg}"),
-        .Ok(resp) => {
+        .Ok((resp, _ct)) => {
             if resp.status != 200u32 {
                 return .Err("auto-fetch GET /events?since=0 returned HTTP ${resp.status}")
             }
@@ -8925,16 +8933,24 @@ priv fn e2e_ensure_bench(
     ctrl: ControlInfo,
     timeout_ms: u32,
     mut st: E2eRunState,
-) -> Result<(), str> needs { sys.SysC } {
+) -> Result<(), str> needs { E2eRawHttp } {
     if st.last_bench_json.len() > 0u64 && (st.quit_sent || !st.bench_dirty) {
         return .Ok(())
     }
     if st.quit_sent {
         return .Err("cannot auto-fetch GET /bench after quit; no cached /bench snapshot")
     }
-    match http_local_request(ctrl.port, ctrl.token, "GET", "/bench", "", E2E_TEXT_MAX_RESP, timeout_ms) {
+    let spec: E2eHttpRequest = E2eHttpRequest {
+        port: ctrl.port
+        token: ctrl.token.clone()
+        method: "GET"
+        path: "/bench"
+        body: ""
+        origin: ""
+    }
+    match e2e_http_send(spec, E2E_TEXT_MAX_RESP, timeout_ms) {
         .Err(msg) => .Err("auto-fetch GET /bench failed: ${msg}"),
-        .Ok(resp) => {
+        .Ok((resp, _ct)) => {
             if resp.status != 200u32 {
                 return .Err("auto-fetch GET /bench returned HTTP ${resp.status}")
             }

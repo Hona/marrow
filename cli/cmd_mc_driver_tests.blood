@@ -700,6 +700,122 @@ test "cli_mc_driver_auto_quit_checks_forbidden_logs_before_shutdown" {
     }
 }
 
+priv struct MdSnapshotMockState {
+    pub req_lines: Vec<str>
+    pub state_body: str
+    pub tree_body: str
+    pub logs_body: str
+    pub events_body: str
+    pub bench_body: str
+}
+
+priv layer MdSnapshotMockHttp(state: std.sync.Shared<std.sync.Mutex<MdSnapshotMockState>>): E2eRawHttp {
+    fn exchange(_port: u32, req: [u8], mut resp_out: [u8], _timeout_ms: u32) -> i32 {
+        let line: str = md_mock_first_line(req)
+        let body: str = std.sync.Shared.with_mutex(state) { mut s =>
+            s.req_lines.push(line.clone())
+            if line.starts_with("GET /state ") {
+                s.state_body.clone()
+            } else if line.starts_with("GET /tree ") {
+                s.tree_body.clone()
+            } else if line.starts_with("GET /logs?since=0 ") {
+                s.logs_body.clone()
+            } else if line.starts_with("GET /events?since=0 ") {
+                s.events_body.clone()
+            } else if line.starts_with("GET /bench ") {
+                s.bench_body.clone()
+            } else {
+                "{\"ok\":true}".clone()
+            }
+        }
+        md_mock_write_resp(200u32, body, mut resp_out)
+    }
+}
+
+test "cli_mc_driver_fetches_assertion_snapshots_before_quit_and_after_relaunch" {
+    let sc_doc: str = """
+    {
+      "id": "relaunch_snap",
+      "mc_versions": ["26.4.1"],
+      "steps": [{"type": "state"}],
+      "assertions": [
+        {"type": "state_eq", "field": "mc_version", "value": "26.4.1"},
+        {"type": "tree_has", "id": "demo:root"},
+        {"type": "logs_absent", "pattern": "VerifyError"},
+        {"type": "ring_counters", "dropped_commands": 0},
+        {"type": "multiblock_unformed", "kind": "demo:press", "broken_pos": [1, 2, 3]}
+      ]
+    }
+    """
+    let sc: E2eScenario = match parse_e2e_scenario_json(sc_doc) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let ctrl: ControlInfo = ControlInfo { port: 18081u32, token: "test-token-123456" }
+    let mock: std.sync.Shared<std.sync.Mutex<MdSnapshotMockState>> = std.sync.Shared.new_mutex<MdSnapshotMockState>(MdSnapshotMockState {
+        req_lines: Vec.new<str>()
+        state_body: "{\"mc_version\":\"26.4.1\",\"in_world\":true,\"trap_count\":0,\"dropped_commands\":0,\"ring_corruption\":0}"
+        tree_body: "{\"nodes\":[{\"id\":\"demo:root\",\"role\":\"panel\",\"label\":\"root\",\"bounds\":[0,0,10,10]}]}"
+        logs_body: "{\"next_seq\":1,\"entries\":[]}"
+        events_body: "{\"next_seq\":1,\"events\":[]}"
+        bench_body: "{\"ok\":true}"
+    })
+    defer std.sync.Shared.release_mutex(move mock)
+    provide { std.sys.SystemFs, std.sys.Clock.Live, sys.SysC, MdSnapshotMockHttp(mock) } {
+        // Fresh launch state with empty caches, as after a relaunch reset.
+        let st: E2eRunState = e2e_new_run_state("")
+        let idx: u64 = 0u64
+        let failures: Vec<str> = Vec.new<str>()
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st, mut idx, mut failures)
+        let reqs: Vec<str> = std.sync.Shared.with_mutex(mock) { mut s =>
+            let out: Vec<str> = Vec.with_capacity<str>(s.req_lines.len())
+            let i: u64 = 0u64
+            while i < s.req_lines.len() {
+                out.push(s.req_lines[i].clone())
+                i += 1u64
+            }
+            s.req_lines.clear()
+            out
+        }
+        assert st.quit_sent && failures.len() == 0u64
+        assert st.last_state_json.len() > 0u64 && st.last_state_json.contains("\"mc_version\":\"26.4.1\"")
+        assert st.last_tree_json.len() > 0u64 && st.last_tree_json.contains("demo:root")
+        assert st.last_logs_json.len() > 0u64
+        assert st.last_events_json.len() > 0u64
+        assert st.last_bench_json.len() > 0u64
+        let want: [str; 6] = ["GET /state ", "GET /tree ", "GET /logs?since=0 ", "GET /bench ", "GET /events?since=0 ", "POST /act "]
+        assert reqs.len() == 6u64
+        let ri: u64 = 0u64
+        while ri < 6u64 {
+            assert reqs[ri].starts_with(want[ri])
+            ri += 1u64
+        }
+        // Post-quit state assertion now uses the fetched snapshot and passes.
+        let r: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.assertions[0u64], 0u64, ctrl, "", 1000u64, mut st)
+        assert r.ok
+
+        // Stale state is refreshed before quit even when an old snapshot exists.
+        let st_old: E2eRunState = e2e_new_run_state("")
+        st_old.last_state_json = "{\"mc_version\":\"old\"}".clone()
+        st_old.state_dirty = true
+        let idx2: u64 = 0u64
+        let fails2: Vec<str> = Vec.new<str>()
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st_old, mut idx2, mut fails2)
+        let reqs2: Vec<str> = std.sync.Shared.with_mutex(mock) { mut s =>
+            let out: Vec<str> = Vec.with_capacity<str>(s.req_lines.len())
+            let i: u64 = 0u64
+            while i < s.req_lines.len() {
+                out.push(s.req_lines[i].clone())
+                i += 1u64
+            }
+            s.req_lines.clear()
+            out
+        }
+        assert reqs2.len() > 0u64 && reqs2[0u64].starts_with("GET /state ")
+        assert st_old.last_state_json.contains("\"mc_version\":\"26.4.1\"")
+    }
+}
+
 priv layer MdMockLoadingWorld(polls: std.sync.Shared<std.sync.Mutex<u64>>, loaded_after: u64): E2eRawHttp {
     fn exchange(_port: u32, _req: [u8], mut resp_out: [u8], _timeout_ms: u32) -> i32 {
         let n: u64 = std.sync.Shared.with_mutex(polls) { mut p =>

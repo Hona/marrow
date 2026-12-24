@@ -1927,6 +1927,46 @@ priv fn md_run_builtin_smoke(
     rows
 }
 
+/// `assertions` run after the game has quit, so everything they read is fetched just before that.
+priv fn md_fetch_assertion_snapshots(
+    sc: E2eScenario,
+    ctrl: ControlInfo,
+    timeout_ms: u32,
+    mut st: E2eRunState,
+) needs { std.sys.Clock, E2eRawHttp } {
+    let i: u64 = 0u64
+    while i < sc.assertions.len() {
+        // A failed fetch is reported by the assertion that needed it.
+        match sc.assertions[i].kind {
+            .StateEq | .StateNear | .WaitState | .InventoryCheck | .MetaIdPreserved | .ConduitState
+            | .CapbankCluster | .EntityRoundtrip | .PlayerNear | .PersistenceEq | .MultiblockFormed
+            | .FluidRoundtrip | .PatternEncoded | .BlockState => {
+                let _ = e2e_ensure_state(ctrl, timeout_ms, true, mut st)
+            },
+            .RingCounters => {
+                let _ = e2e_ensure_state(ctrl, timeout_ms, true, mut st)
+                let _ = e2e_ensure_bench(ctrl, timeout_ms, mut st)
+            },
+            .MultiblockUnformed => {
+                let _ = e2e_ensure_state(ctrl, timeout_ms, true, mut st)
+                let _ = e2e_ensure_events(ctrl, timeout_ms, mut st)
+            },
+            .TreeHas | .TreeAbsent => {
+                let _ = e2e_ensure_tree_http(ctrl, timeout_ms, true, mut st)
+            },
+            .ItemTotalEq => {
+                let _ = e2e_ensure_state(ctrl, timeout_ms, true, mut st)
+                let _ = e2e_ensure_tree_http(ctrl, timeout_ms, true, mut st)
+            },
+            .LogsAbsent => {
+                let _ = e2e_ensure_logs(ctrl, timeout_ms, true, mut st)
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+}
+
 priv fn md_auto_quit_with_http(
     sc: E2eScenario,
     ctrl: ControlInfo,
@@ -1940,6 +1980,7 @@ priv fn md_auto_quit_with_http(
     }
     let ltimeout: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, timeout_ms)
     e2e_sync_block_probes_before_quit(sc, ctrl, ltimeout, mut st)
+    md_fetch_assertion_snapshots(sc, ctrl, ltimeout, mut st)
     if sc.forbidden_log_patterns.len() > 0u64 {
         if e2e_check_forbidden_logs_before_quit(ctrl, ltimeout, sc.forbidden_log_patterns.view_of(), mut st) is .Err(msg) {
             failures.push("forbidden_log_patterns: ${msg}")
@@ -2474,9 +2515,13 @@ priv fn md_run_scenarios_live(
         st.last_logs_json = ""
         st.last_state_json = ""
         st.last_tree_json = ""
+        st.last_events_json = ""
+        st.last_bench_json = ""
         st.state_dirty = true
         st.tree_dirty = true
         st.logs_dirty = true
+        st.events_dirty = true
+        st.bench_dirty = true
         let child2_res: Result<std.sys.PipeChild, str> = md_spawn_minecraft(plan, pjoin(plan.game_dir, "stdout_relaunch.log"), pjoin(plan.game_dir, "stderr_relaunch.log"))
         match move child2_res {
             .Ok(child2) => {
@@ -2486,6 +2531,8 @@ priv fn md_run_scenarios_live(
                         st.state_dirty = true
                         st.tree_dirty = true
                         st.logs_dirty = true
+                        st.events_dirty = true
+                        st.bench_dirty = true
                         let probes2: Vec<(i32, i32, i32, i32)> = Vec.new<(i32, i32, i32, i32)>()
                         e2e_collect_block_state_probes(extra.reload_steps.view_of(), mut probes2)
                         e2e_collect_block_state_probes(sc.assertions.view_of(), mut probes2)
