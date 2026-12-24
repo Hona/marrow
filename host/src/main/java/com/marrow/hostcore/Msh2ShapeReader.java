@@ -104,9 +104,22 @@ public final class Msh2ShapeReader {
     /** Number of canonical cube faces (6). */
     public static final int FACE_COUNT = 6;
 
+    /** MCNT v1 header flag bit indicating an embedded legacy MSHP single-box shape table is present. */
+    public static final int MCNT_FLAG_BLOCK_SHAPES = 1 << 1;
+
     /** MCNT v1 header flag bit indicating an embedded MSH2 v1 table is present. */
     public static final int MCNT_FLAG_BLOCK_SHAPES_V2 = 1 << 2;
 
+    /** Little-endian 4-byte magic word for the legacy MSHP shape table ({@code 0x4D534850}). */
+    public static final int MSHP_MAGIC = 0x4D534850;
+
+    /** Fixed header byte length of a legacy MSHP shape table (16 bytes). */
+    public static final int MSHP_HEADER_BYTES = 16;
+
+    /** Fixed record byte stride of a legacy MSHP shape table (16 bytes). */
+    public static final int MSHP_ENTRY_BYTES = 16;
+
+    private static final int MSHP_MAX_PX = 16;
     private static final int MCNT_MAGIC = 0x4D434E54;
     private static final int MCNT_VERSION = 1;
     private static final int MCNT_HEADER_BYTES = 64;
@@ -116,6 +129,8 @@ public final class Msh2ShapeReader {
     private static final int MCNT_TBL_BLOCK = 0;
     private static final int MCNT_STRIDE_BLOCK = 48;
     private static final int MCNT_TBL_ITEM = 1;
+    private static final int MCNT_MSHP_DIR_EXT_OFF =
+            MCNT_HEADER_BYTES + MCNT_TBL_BLOCK * MCNT_DIR_ENTRY_BYTES + 12;
     private static final int MCNT_MSH2_DIR_EXT_OFF =
             MCNT_HEADER_BYTES + MCNT_TBL_ITEM * MCNT_DIR_ENTRY_BYTES + 12;
 
@@ -423,6 +438,305 @@ public final class Msh2ShapeReader {
         return constructValidated(mcntRaw, base, msh2LenInt);
     }
 
+    /**
+     * Extracts and verifies the optional legacy {@code MSHP} single-box shape table (written by
+     * {@code add_block_with_shape} and {@code with_shape_box}) from an {@code MCNT} v1 blob,
+     * converting each entry into a {@link #STATE_DEFAULT} {@link #OUTLINE} {@code MSH2} entry.
+     *
+     * <p>Zero-volume boxes (such as {@code BlockShapeBox.empty()}) become explicit 0-box entries.
+     *
+     * @return parsed reader, or {@code null} if {@code CONTENT_FLAG_BLOCK_SHAPES} is clear
+     * @throws IllegalArgumentException if the MCNT envelope or embedded MSHP table is malformed
+     */
+    public static Msh2ShapeReader parseMshpFromMcnt(byte[] mcntRaw) {
+        if (mcntRaw == null || mcntRaw.length < MCNT_HEADER_AND_DIR_BYTES) {
+            throw new IllegalArgumentException("invalid MCNT: truncated header");
+        }
+        if (le32(mcntRaw, 0) != MCNT_MAGIC) {
+            throw new IllegalArgumentException("invalid MCNT: bad magic");
+        }
+        if (le32(mcntRaw, 4) != MCNT_VERSION) {
+            throw new IllegalArgumentException("invalid MCNT: unsupported version");
+        }
+        int hdrFlags = le32(mcntRaw, 8);
+        if (le32(mcntRaw, 12) != MCNT_TABLE_COUNT) {
+            throw new IllegalArgumentException("invalid MCNT: bad table count");
+        }
+        long total = le64(mcntRaw, 16);
+        if (total < MCNT_HEADER_AND_DIR_BYTES || total > mcntRaw.length) {
+            throw new IllegalArgumentException("invalid MCNT: bad total length");
+        }
+        if ((hdrFlags & MCNT_FLAG_BLOCK_SHAPES) == 0) {
+            return null;
+        }
+        long poolOff = Integer.toUnsignedLong(le32(mcntRaw, 24));
+        long poolLen = Integer.toUnsignedLong(le32(mcntRaw, 28));
+        checkMcntRange(poolOff, poolLen, total, "string pool");
+        long maxEnd = poolLen > 0L ? poolOff + poolLen : MCNT_HEADER_AND_DIR_BYTES;
+        long blockCount = 0L;
+        for (int t = 0; t < MCNT_TABLE_COUNT; t++) {
+            int dir = MCNT_HEADER_BYTES + t * MCNT_DIR_ENTRY_BYTES;
+            long off = Integer.toUnsignedLong(le32(mcntRaw, dir));
+            long cnt = Integer.toUnsignedLong(le32(mcntRaw, dir + 4));
+            long stride = Integer.toUnsignedLong(le32(mcntRaw, dir + 8));
+            if (stride != 0L && cnt > total / stride) {
+                throw new IllegalArgumentException("invalid MCNT: table " + t + " size overflow");
+            }
+            long bytes = cnt * stride;
+            checkMcntRange(off, bytes, total, "table " + t);
+            if (bytes > 0L && off + bytes > maxEnd) {
+                maxEnd = off + bytes;
+            }
+            if (t == MCNT_TBL_BLOCK) {
+                if (cnt > 0L && stride != MCNT_STRIDE_BLOCK) {
+                    throw new IllegalArgumentException("invalid MCNT: bad TBL_BLOCK stride " + stride);
+                }
+                blockCount = cnt;
+            }
+        }
+        long extOff = Integer.toUnsignedLong(le32(mcntRaw, MCNT_MSHP_DIR_EXT_OFF));
+        if (extOff < maxEnd || (extOff & 7L) != 0L || extOff > total || MSHP_HEADER_BYTES > total - extOff) {
+            throw new IllegalArgumentException("invalid MCNT: MSHP offset out of bounds");
+        }
+        int base = (int) extOff;
+        if (le32(mcntRaw, base) != MSHP_MAGIC) {
+            throw new IllegalArgumentException("invalid MSHP: bad magic");
+        }
+        long scnt = Integer.toUnsignedLong(le32(mcntRaw, base + 4));
+        int sstride = le32(mcntRaw, base + 8);
+        if (sstride != MSHP_ENTRY_BYTES) {
+            throw new IllegalArgumentException("invalid MSHP: bad stride " + sstride);
+        }
+        long bodyOff = extOff + MSHP_HEADER_BYTES;
+        if (scnt > blockCount || scnt > (total - bodyOff) / MSHP_ENTRY_BYTES) {
+            throw new IllegalArgumentException("invalid MSHP: entry count out of bounds " + scnt);
+        }
+        if (scnt == 0L) {
+            return EMPTY_READER;
+        }
+        int count = (int) scnt;
+        int body = (int) bodyOff;
+        int[] blkIdxs = new int[count];
+        short[] boxes = new short[count * 6];
+        boolean[] nonEmpty = new boolean[count];
+        int outBoxes = 0;
+        long prevBlk = -1L;
+        for (int i = 0; i < count; i++) {
+            int rec = body + i * MSHP_ENTRY_BYTES;
+            long blk = Integer.toUnsignedLong(le32(mcntRaw, rec));
+            if (blk >= blockCount || blk <= prevBlk) {
+                throw new IllegalArgumentException("invalid MSHP: block index out of bounds or unsorted " + blk);
+            }
+            prevBlk = blk;
+            blkIdxs[i] = (int) blk;
+            long packed = le64(mcntRaw, rec + 8);
+            int x0 = Math.min(MSHP_MAX_PX, (int) (packed & 0xFFL));
+            int y0 = Math.min(MSHP_MAX_PX, (int) ((packed >>> 8) & 0xFFL));
+            int z0 = Math.min(MSHP_MAX_PX, (int) ((packed >>> 16) & 0xFFL));
+            int x1 = MSHP_MAX_PX - Math.min(MSHP_MAX_PX, (int) ((packed >>> 24) & 0xFFL));
+            int y1 = MSHP_MAX_PX - Math.min(MSHP_MAX_PX, (int) ((packed >>> 32) & 0xFFL));
+            int z1 = MSHP_MAX_PX - Math.min(MSHP_MAX_PX, (int) ((packed >>> 40) & 0xFFL));
+            int minX = Math.min(x0, x1);
+            int maxX = Math.max(x0, x1);
+            int minY = Math.min(y0, y1);
+            int maxY = Math.max(y0, y1);
+            int minZ = Math.min(z0, z1);
+            int maxZ = Math.max(z0, z1);
+            if (minX < maxX && minY < maxY && minZ < maxZ) {
+                nonEmpty[i] = true;
+                int bp = i * 6;
+                boxes[bp] = (short) (minX * UNITS_PER_PIXEL);
+                boxes[bp + 1] = (short) (minY * UNITS_PER_PIXEL);
+                boxes[bp + 2] = (short) (minZ * UNITS_PER_PIXEL);
+                boxes[bp + 3] = (short) (maxX * UNITS_PER_PIXEL);
+                boxes[bp + 4] = (short) (maxY * UNITS_PER_PIXEL);
+                boxes[bp + 5] = (short) (maxZ * UNITS_PER_PIXEL);
+                outBoxes++;
+            }
+        }
+        int outPool = HEADER_BYTES + count * INDEX_ENTRY_BYTES;
+        int crcOff = outPool + outBoxes * BOX_BYTES;
+        byte[] buf = new byte[crcOff + CRC_BYTES];
+        putU32Le(buf, 0, MAGIC);
+        putU16Le(buf, 4, VERSION);
+        putU16Le(buf, 6, 0);
+        putU32Le(buf, 8, count);
+        putU32Le(buf, 12, outBoxes);
+        int boxCursor = 0;
+        for (int i = 0; i < count; i++) {
+            int rec = HEADER_BYTES + i * INDEX_ENTRY_BYTES;
+            putU32Le(buf, rec, blkIdxs[i]);
+            putU16Le(buf, rec + 4, STATE_DEFAULT);
+            buf[rec + 6] = (byte) OUTLINE;
+            buf[rec + 7] = 0;
+            if (nonEmpty[i]) {
+                putU32Le(buf, rec + 8, boxCursor);
+                putU32Le(buf, rec + 12, 1);
+                int at = outPool + boxCursor * BOX_BYTES;
+                int bp = i * 6;
+                for (int c = 0; c < 6; c++) {
+                    putU16Le(buf, at + c * 2, boxes[bp + c]);
+                }
+                boxCursor++;
+            } else {
+                putU32Le(buf, rec + 8, 0);
+                putU32Le(buf, rec + 12, 0);
+            }
+        }
+        putU32Le(buf, crcOff, crc32(buf, 0, crcOff));
+        return new Msh2ShapeReader(buf, count, outBoxes, outPool);
+    }
+
+    /**
+     * Parses both optional {@code MSH2} and legacy {@code MSHP} shape tables from an {@code MCNT}
+     * v1 blob, returning a single merged reader where {@code MSH2} takes precedence over
+     * {@code MSHP} on identical {@code (block_idx, state_key, channel)} keys, or {@code null} when
+     * neither flag is set.
+     */
+    public static Msh2ShapeReader parseAllFromMcnt(byte[] mcntRaw) {
+        Msh2ShapeReader msh2 = parseFromMcnt(mcntRaw);
+        Msh2ShapeReader mshp = parseMshpFromMcnt(mcntRaw);
+        if (msh2 == null) {
+            return mshp;
+        }
+        if (mshp == null) {
+            return msh2;
+        }
+        return merge(msh2, mshp, 0);
+    }
+
+    /**
+     * Merges {@code primary} and {@code secondary} into one canonical, CRC-sealed
+     * {@code Msh2ShapeReader}, shifting every {@code block_idx} in {@code secondary} by
+     * {@code secondaryBlockOffset}. When both tables contain the same
+     * {@code (block_idx, state_key, channel)} key, {@code primary} wins.
+     */
+    public static Msh2ShapeReader merge(
+            Msh2ShapeReader primary, Msh2ShapeReader secondary, int secondaryBlockOffset) {
+        if (secondaryBlockOffset < 0) {
+            throw new IllegalArgumentException("secondaryBlockOffset must be non-negative: " + secondaryBlockOffset);
+        }
+        Msh2ShapeReader a = primary == null ? EMPTY_READER : primary;
+        Msh2ShapeReader b = secondary == null ? EMPTY_READER : secondary;
+        if (b.entryCount == 0) {
+            return a;
+        }
+        if (a.entryCount == 0 && secondaryBlockOffset == 0) {
+            return b;
+        }
+        long offL = Integer.toUnsignedLong(secondaryBlockOffset);
+        int lastBRec = HEADER_BYTES + (b.entryCount - 1) * INDEX_ENTRY_BYTES;
+        if (Integer.toUnsignedLong(le32(b.data, lastBRec)) + offL > 0xFFFFFFFFL) {
+            throw new IllegalArgumentException("MSH2 block_idx overflow during merge");
+        }
+        // Pass 1: count merged entries and boxes.
+        int ia = 0;
+        int ib = 0;
+        long outEntriesL = 0L;
+        long outBoxesL = 0L;
+        while (ia < a.entryCount || ib < b.entryCount) {
+            int pick;
+            if (ia >= a.entryCount) {
+                pick = 1;
+            } else if (ib >= b.entryCount) {
+                pick = -1;
+            } else {
+                int ra = HEADER_BYTES + ia * INDEX_ENTRY_BYTES;
+                int rb = HEADER_BYTES + ib * INDEX_ENTRY_BYTES;
+                pick = compareKey(
+                        le32(a.data, ra), le16u(a.data, ra + 4), a.data[ra + 6] & 0xFF,
+                        le32(b.data, rb) + secondaryBlockOffset, le16u(b.data, rb + 4), b.data[rb + 6] & 0xFF);
+            }
+            if (pick <= 0) {
+                int ra = HEADER_BYTES + ia * INDEX_ENTRY_BYTES;
+                outBoxesL += Integer.toUnsignedLong(le32(a.data, ra + 12));
+                ia++;
+                if (pick == 0) {
+                    ib++;
+                }
+            } else {
+                int rb = HEADER_BYTES + ib * INDEX_ENTRY_BYTES;
+                outBoxesL += Integer.toUnsignedLong(le32(b.data, rb + 12));
+                ib++;
+            }
+            outEntriesL++;
+        }
+        long totalL = HEADER_BYTES + outEntriesL * INDEX_ENTRY_BYTES + outBoxesL * BOX_BYTES + CRC_BYTES;
+        if (totalL > Integer.MAX_VALUE - 8L) {
+            throw new IllegalArgumentException("merged MSH2 table exceeds maximum byte size");
+        }
+        int outEntries = (int) outEntriesL;
+        int outBoxes = (int) outBoxesL;
+        int outPool = HEADER_BYTES + outEntries * INDEX_ENTRY_BYTES;
+        int crcOff = outPool + outBoxes * BOX_BYTES;
+        byte[] buf = new byte[crcOff + CRC_BYTES];
+        putU32Le(buf, 0, MAGIC);
+        putU16Le(buf, 4, VERSION);
+        putU16Le(buf, 6, 0);
+        putU32Le(buf, 8, outEntries);
+        putU32Le(buf, 12, outBoxes);
+        // Pass 2: emit strictly ascending index and contiguous box pool.
+        ia = 0;
+        ib = 0;
+        int ei = 0;
+        int boxCursor = 0;
+        while (ia < a.entryCount || ib < b.entryCount) {
+            int pick;
+            if (ia >= a.entryCount) {
+                pick = 1;
+            } else if (ib >= b.entryCount) {
+                pick = -1;
+            } else {
+                int ra = HEADER_BYTES + ia * INDEX_ENTRY_BYTES;
+                int rb = HEADER_BYTES + ib * INDEX_ENTRY_BYTES;
+                pick = compareKey(
+                        le32(a.data, ra), le16u(a.data, ra + 4), a.data[ra + 6] & 0xFF,
+                        le32(b.data, rb) + secondaryBlockOffset, le16u(b.data, rb + 4), b.data[rb + 6] & 0xFF);
+            }
+            Msh2ShapeReader src;
+            int srcRec;
+            int blk;
+            if (pick <= 0) {
+                src = a;
+                srcRec = HEADER_BYTES + ia * INDEX_ENTRY_BYTES;
+                blk = le32(a.data, srcRec);
+                ia++;
+                if (pick == 0) {
+                    ib++;
+                }
+            } else {
+                src = b;
+                srcRec = HEADER_BYTES + ib * INDEX_ENTRY_BYTES;
+                blk = le32(b.data, srcRec) + secondaryBlockOffset;
+                ib++;
+            }
+            int st = le16u(src.data, srcRec + 4);
+            byte ch = src.data[srcRec + 6];
+            int first = le32(src.data, srcRec + 8);
+            int cnt = le32(src.data, srcRec + 12);
+            int dstRec = HEADER_BYTES + ei * INDEX_ENTRY_BYTES;
+            putU32Le(buf, dstRec, blk);
+            putU16Le(buf, dstRec + 4, st);
+            buf[dstRec + 6] = ch;
+            buf[dstRec + 7] = 0;
+            if (cnt == 0) {
+                putU32Le(buf, dstRec + 8, 0);
+                putU32Le(buf, dstRec + 12, 0);
+            } else {
+                putU32Le(buf, dstRec + 8, boxCursor);
+                putU32Le(buf, dstRec + 12, cnt);
+                System.arraycopy(
+                        src.data, src.poolOff + first * BOX_BYTES,
+                        buf, outPool + boxCursor * BOX_BYTES,
+                        cnt * BOX_BYTES);
+                boxCursor += cnt;
+            }
+            ei++;
+        }
+        putU32Le(buf, crcOff, crc32(buf, 0, crcOff));
+        return new Msh2ShapeReader(buf, outEntries, outBoxes, outPool);
+    }
+
     private static Msh2ShapeReader constructValidated(byte[] raw, int offset, int length) {
         int entries = le32(raw, offset + 8);
         int boxes = le32(raw, offset + 12);
@@ -627,6 +941,91 @@ public final class Msh2ShapeReader {
                     le16s(data, at + 6), le16s(data, at + 8), le16s(data, at + 10));
         }
         return out;
+    }
+
+    /**
+     * Looks up an exact {@code (blockIdx, stateKey, channel)} entry without falling back to
+     * {@link #STATE_DEFAULT}. Returns {@code null} when absent and an empty array for an explicit
+     * 0-box shape. Returned arrays are cached and read-only.
+     */
+    public double[][] lookupExact(int blockIdx, int stateKey, int channel) {
+        if (entryCount == 0 || channel < 0 || channel >= CHANNEL_COUNT
+                || stateKey < 0 || stateKey > STATE_DEFAULT) {
+            return null;
+        }
+        int idx = bsearch(blockIdx, stateKey, channel);
+        return idx < 0 ? null : getOrDecodeEntry(idx);
+    }
+
+    /** Returns {@code true} if any shape entry exists for {@code blockIdx} on any state or channel. */
+    public boolean hasAnyShape(int blockIdx) {
+        int idx = lowerBoundBlock(blockIdx);
+        return idx < entryCount && le32(data, HEADER_BYTES + idx * INDEX_ENTRY_BYTES) == blockIdx;
+    }
+
+    /** Returns {@code true} if {@code blockIdx} has at least one entry with {@code stateKey != STATE_DEFAULT}. */
+    public boolean hasPerStateShape(int blockIdx) {
+        int idx = lowerBoundBlock(blockIdx);
+        while (idx < entryCount) {
+            int rec = HEADER_BYTES + idx * INDEX_ENTRY_BYTES;
+            if (le32(data, rec) != blockIdx) {
+                return false;
+            }
+            if (le16u(data, rec + 4) != STATE_DEFAULT) {
+                return true;
+            }
+            idx++;
+        }
+        return false;
+    }
+
+    /** Returns the distinct sorted {@code state_key} values recorded for {@code blockIdx}. */
+    public int[] stateKeysForBlock(int blockIdx) {
+        int start = lowerBoundBlock(blockIdx);
+        int end = start;
+        int distinct = 0;
+        int prev = -1;
+        while (end < entryCount) {
+            int rec = HEADER_BYTES + end * INDEX_ENTRY_BYTES;
+            if (le32(data, rec) != blockIdx) {
+                break;
+            }
+            int st = le16u(data, rec + 4);
+            if (st != prev) {
+                distinct++;
+                prev = st;
+            }
+            end++;
+        }
+        if (distinct == 0) {
+            return new int[0];
+        }
+        int[] out = new int[distinct];
+        int oi = 0;
+        prev = -1;
+        for (int i = start; i < end; i++) {
+            int st = le16u(data, HEADER_BYTES + i * INDEX_ENTRY_BYTES + 4);
+            if (st != prev) {
+                out[oi++] = st;
+                prev = st;
+            }
+        }
+        return out;
+    }
+
+    private int lowerBoundBlock(int blockIdx) {
+        int lo = 0;
+        int hi = entryCount;
+        while (lo < hi) {
+            int mid = lo + ((hi - lo) >>> 1);
+            int curBlk = le32(data, HEADER_BYTES + mid * INDEX_ENTRY_BYTES);
+            if (Integer.compareUnsigned(curBlk, blockIdx) < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
     }
 
     /** Returns true if an explicit or {@link #STATE_DEFAULT} entry exists for the given channel. */

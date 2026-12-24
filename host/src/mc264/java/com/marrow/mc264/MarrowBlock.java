@@ -3,7 +3,9 @@ package com.marrow.mc264;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.McntDefs;
+import com.marrow.hostcore.Msh2ShapeReader;
 import com.marrow.hostcore.WorldEventGate;
+import java.util.IdentityHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
@@ -50,6 +52,8 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
     private volatile boolean dynamicSignalSource;
     private final VoxelShape outlineShape;
     private final VoxelShape collisionShape;
+    private final IdentityHashMap<BlockState, VoxelShape> outlineByState;
+    private final IdentityHashMap<BlockState, VoxelShape> collisionByState;
     private final HostCoreRuntime runtime;
 
     public MarrowBlock(
@@ -60,7 +64,7 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         VoxelShape collisionShape,
         HostCoreRuntime runtime
     ) {
-        this(defId, 0, properties, signalSource, outlineShape, collisionShape, runtime);
+        this(defId, 0, properties, signalSource, outlineShape, collisionShape, null, runtime);
     }
 
     public MarrowBlock(
@@ -72,6 +76,19 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         VoxelShape collisionShape,
         HostCoreRuntime runtime
     ) {
+        this(defId, stateBits, properties, signalSource, outlineShape, collisionShape, null, runtime);
+    }
+
+    public MarrowBlock(
+        int defId,
+        int stateBits,
+        BlockBehaviour.Properties properties,
+        boolean signalSource,
+        VoxelShape outlineShape,
+        VoxelShape collisionShape,
+        Msh2ShapeReader shapes,
+        HostCoreRuntime runtime
+    ) {
         // Assign before super() (JDK 25 JEP 513) because Block.<init> invokes createBlockStateDefinition.
         this.stateBits = stateBits;
         super(properties);
@@ -80,6 +97,31 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         this.signalSource = signalSource;
         this.outlineShape = outlineShape != null ? outlineShape : Shapes.block();
         this.collisionShape = collisionShape != null ? collisionShape : this.outlineShape;
+        if (shapes != null && stateBits != 0 && shapes.hasPerStateShape(defId)) {
+            java.util.List<BlockState> possible = this.stateDefinition.getPossibleStates();
+            IdentityHashMap<BlockState, VoxelShape> outMap = new IdentityHashMap<>(possible.size());
+            IdentityHashMap<BlockState, VoxelShape> colMap = new IdentityHashMap<>(possible.size());
+            IdentityHashMap<double[][], VoxelShape> built = new IdentityHashMap<>();
+            for (BlockState st : possible) {
+                int sk = stateKeyFor(st, stateBits);
+                int fk = facingKeyFor(st, stateBits);
+                double[][] outBoxes = lookupChannelForState(shapes, defId, sk, fk, Msh2ShapeReader.OUTLINE);
+                VoxelShape out = outBoxes != null
+                    ? built.computeIfAbsent(outBoxes, MarrowBlock::toVoxelShape)
+                    : this.outlineShape;
+                double[][] colBoxes = lookupChannelForState(shapes, defId, sk, fk, Msh2ShapeReader.COLLISION);
+                VoxelShape col = colBoxes != null
+                    ? built.computeIfAbsent(colBoxes, MarrowBlock::toVoxelShape)
+                    : out;
+                outMap.put(st, out);
+                colMap.put(st, col);
+            }
+            this.outlineByState = outMap;
+            this.collisionByState = colMap;
+        } else {
+            this.outlineByState = null;
+            this.collisionByState = null;
+        }
         this.runtime = runtime;
         if (stateBits != 0) {
             BlockState def = this.stateDefinition.any();
@@ -175,14 +217,162 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder, 
         return wireDefId;
     }
 
+    /**
+     * Computes the {@code MSH2} {@code state_key} for {@code state} by packing each active
+     * {@code stateBits} property from least-significant bit upward:
+     * {@code FACING}/{@code HORIZONTAL_FACING} (3 bits, {@link Direction#get3DDataValue()}
+     * {@code 0..5}), {@code AXIS} (2 bits, {@code 0..2}), {@code OPEN} (1 bit), {@code LIT}
+     * (1 bit), {@code POWERED} (1 bit), {@code ACTIVE} (1 bit), {@code TIER} (2 bits,
+     * {@code 0..3}), and {@code WATERLOGGED} (1 bit).
+     *
+     * <p>A block with only {@code STATE_FACING_6} or {@code STATE_FACING} therefore maps directly
+     * to {@code FACE_DOWN..FACE_EAST} ({@code 0..5}). Returns {@link Msh2ShapeReader#STATE_DEFAULT}
+     * when {@code stateBits == 0} or {@code state == null}.
+     */
+    public static int stateKeyFor(BlockState state, int stateBits) {
+        if (state == null || stateBits == 0) {
+            return Msh2ShapeReader.STATE_DEFAULT;
+        }
+        int key = 0;
+        int shift = 0;
+        if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
+            key |= state.getValue(BlockStateProperties.FACING).get3DDataValue() << shift;
+            shift += 3;
+        } else if ((stateBits & McntDefs.STATE_FACING) != 0) {
+            key |= state.getValue(BlockStateProperties.HORIZONTAL_FACING).get3DDataValue() << shift;
+            shift += 3;
+        }
+        if ((stateBits & McntDefs.STATE_AXIS) != 0) {
+            key |= state.getValue(BlockStateProperties.AXIS).ordinal() << shift;
+            shift += 2;
+        }
+        if ((stateBits & McntDefs.STATE_OPEN) != 0) {
+            if (state.getValue(BlockStateProperties.OPEN)) {
+                key |= 1 << shift;
+            }
+            shift += 1;
+        }
+        if ((stateBits & McntDefs.STATE_LIT) != 0) {
+            if (state.getValue(BlockStateProperties.LIT)) {
+                key |= 1 << shift;
+            }
+            shift += 1;
+        }
+        if ((stateBits & McntDefs.STATE_POWERED) != 0) {
+            if (state.getValue(BlockStateProperties.POWERED)) {
+                key |= 1 << shift;
+            }
+            shift += 1;
+        }
+        if ((stateBits & McntDefs.STATE_ACTIVE) != 0) {
+            if (state.getValue(ACTIVE)) {
+                key |= 1 << shift;
+            }
+            shift += 1;
+        }
+        if ((stateBits & McntDefs.STATE_TIER) != 0) {
+            key |= (state.getValue(TIER) & 0x3) << shift;
+            shift += 2;
+        }
+        if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) {
+            if (state.getValue(BlockStateProperties.WATERLOGGED)) {
+                key |= 1 << shift;
+            }
+        }
+        return key;
+    }
+
+    private static int facingKeyFor(BlockState state, int stateBits) {
+        if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
+            return state.getValue(BlockStateProperties.FACING).get3DDataValue();
+        }
+        if ((stateBits & McntDefs.STATE_FACING) != 0) {
+            return state.getValue(BlockStateProperties.HORIZONTAL_FACING).get3DDataValue();
+        }
+        return -1;
+    }
+
+    private static double[][] lookupChannelForState(
+        Msh2ShapeReader shapes, int defId, int stateKey, int facingKey, int channel
+    ) {
+        double[][] exact = shapes.lookupExact(defId, stateKey, channel);
+        if (exact != null) {
+            return exact;
+        }
+        if (facingKey >= 0 && facingKey != stateKey) {
+            double[][] byFacing = shapes.lookupExact(defId, facingKey, channel);
+            if (byFacing != null) {
+                return byFacing;
+            }
+        }
+        return shapes.lookupExact(defId, Msh2ShapeReader.STATE_DEFAULT, channel);
+    }
+
+    /**
+     * Converts block-space {@code double[6]} boxes ({@code [minX, minY, minZ, maxX, maxY, maxZ]})
+     * into a Minecraft {@link VoxelShape}. Returns {@code null} for {@code null} input and
+     * {@link Shapes#empty()} for an empty or zero-volume box list.
+     */
+    public static VoxelShape toVoxelShape(double[][] boxes) {
+        if (boxes == null) {
+            return null;
+        }
+        if (boxes.length == 0) {
+            return Shapes.empty();
+        }
+        if (boxes.length == 1 && boxes[0] != null && boxes[0].length >= 6) {
+            double[] b = boxes[0];
+            if (b[0] == 0.0 && b[1] == 0.0 && b[2] == 0.0 && b[3] == 1.0 && b[4] == 1.0 && b[5] == 1.0) {
+                return Shapes.block();
+            }
+            return Shapes.create(b[0], b[1], b[2], b[3], b[4], b[5]);
+        }
+        VoxelShape acc = Shapes.empty();
+        for (double[] b : boxes) {
+            if (b == null || b.length < 6) {
+                continue;
+            }
+            VoxelShape part = Shapes.create(b[0], b[1], b[2], b[3], b[4], b[5]);
+            if (!part.isEmpty()) {
+                acc = acc.isEmpty() ? part : Shapes.or(acc, part);
+            }
+        }
+        return acc;
+    }
+
+    private VoxelShape outlineFor(BlockState state) {
+        if (outlineByState != null && state != null) {
+            VoxelShape s = outlineByState.get(state);
+            if (s != null) {
+                return s;
+            }
+        }
+        return outlineShape;
+    }
+
+    private VoxelShape collisionFor(BlockState state) {
+        if (collisionByState != null && state != null) {
+            VoxelShape s = collisionByState.get(state);
+            if (s != null) {
+                return s;
+            }
+        }
+        return collisionShape;
+    }
+
     @Override
     protected VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext ctx) {
-        return outlineShape;
+        return outlineFor(state);
     }
 
     @Override
     protected VoxelShape getCollisionShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext ctx) {
-        return collisionShape;
+        return collisionFor(state);
+    }
+
+    @Override
+    protected VoxelShape getOcclusionShape(BlockState state) {
+        return outlineFor(state);
     }
 
     /** Marks this block type as a redstone signal source after a live {@code redstone_set} call. */

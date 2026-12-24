@@ -13,6 +13,7 @@ import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.InputDpiNormalizer;
 import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.McntDefs;
+import com.marrow.hostcore.Msh2ShapeReader;
 import com.marrow.hostcore.OffHeapRegion;
 import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.PortMirrorContainer;
@@ -25,11 +26,16 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.client.KeyMapping;
@@ -37,7 +43,6 @@ import net.minecraft.client.Minecraft;
 import java.util.WeakHashMap;
 import net.minecraft.client.Options;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
@@ -51,6 +56,7 @@ import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.client.renderer.entity.NoopRenderer;
 import net.minecraft.client.resources.sounds.AbstractTickableSoundInstance;
@@ -73,21 +79,21 @@ import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.particles.SimpleParticleType;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Prediction;
 import net.minecraft.world.Container;
 import net.minecraft.world.WorldlyContainer;
 import net.minecraft.world.entity.item.ItemEntity;
-import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.network.Connection;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.sounds.SoundEvent;
 import net.minecraft.util.StringUtil;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
@@ -118,8 +124,10 @@ import net.minecraft.world.inventory.DataSlot;
 import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.inventory.MerchantMenu;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.display.RecipeDisplayId;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.item.trading.MerchantOffers;
@@ -229,6 +237,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ConcurrentHashMap<Integer, EntityType<MarrowEntity>> registeredEntitiesByDefId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, McntDefs.EntityDef> registeredEntityDefsByType = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, AttributeSupplier> entityAttributes = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<CreativeModeTab, List<Item>> creativeTabItems = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Integer> transientToMcId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, Long> entityTypeHashes = new ConcurrentHashMap<>();
     private final ArrayList<Entity> mirrorEntities = new ArrayList<>(256);
@@ -2511,11 +2520,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private volatile boolean contentRegistered;
 
+    private record RegisteredModItem(ItemDef88 def, Item item) {}
+
     /**
-     * Registers all loaded {@code MCNT} blocks, block-items, and standalone items into
-     * {@link BuiltInRegistries} before freeze. Idempotent across repeated calls.
+     * Registers all loaded {@code MCNT} blocks, items, entities, sound events, and creative tabs
+     * into {@link BuiltInRegistries} before freeze. Idempotent across repeated calls.
      *
-     * @return total number of newly registered block and item entries.
+     * @return total number of newly registered registry entries.
      */
     public synchronized int registerLoadedContent() {
         if (contentRegistered) {
@@ -2524,8 +2535,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         contentRegistered = true;
         McntDefs.BlockDef[] blocks = runtime.blockDefs();
         ItemDef88[] items = runtime.itemDefs();
-        java.util.HashMap<String, Block> byId = new java.util.HashMap<>(Math.max(16, blocks.length * 2));
-        java.util.HashMap<Integer, Block> byDefId = new java.util.HashMap<>(Math.max(16, blocks.length * 2));
+        Msh2ShapeReader shapes = runtime.shapeReader();
+        HashMap<String, Block> byId = new HashMap<>(Math.max(16, blocks.length * 2));
+        HashMap<Integer, Block> byDefId = new HashMap<>(Math.max(16, blocks.length * 2));
         int registered = 0;
         // Register non-stair blocks first so Stairs.of resolves regardless of declaration order.
         for (int pass = 0; pass < 2; pass++) {
@@ -2551,7 +2563,45 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 Block blk;
                 if (bd.base().isNone()) {
                     boolean signalSource = (bd.flags() & McntDefs.BLK_EMITS_REDSTONE) != 0;
-                    blk = registerBlock(bd.defId(), bd.stateBits(), bd.id(), props, signalSource, Shapes.block(), Shapes.block());
+                    VoxelShape outline = Shapes.block();
+                    VoxelShape collision = Shapes.block();
+                    Msh2ShapeReader blockShapes = null;
+                    if (shapes != null && shapes.hasAnyShape(bd.defId())) {
+                        blockShapes = shapes;
+                        double[][] defOut = shapes.lookupExact(
+                            bd.defId(), Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE);
+                        double[][] defCol = shapes.lookupExact(
+                            bd.defId(), Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.COLLISION);
+                        outline = defOut != null ? MarrowBlock.toVoxelShape(defOut) : Shapes.block();
+                        collision = defCol != null ? MarrowBlock.toVoxelShape(defCol) : outline;
+                        boolean anyNonFull = !Block.isShapeFullBlock(outline) || !Block.isShapeFullBlock(collision);
+                        boolean allColEmpty = collision.isEmpty();
+                        for (int sk : shapes.stateKeysForBlock(bd.defId())) {
+                            if (sk == Msh2ShapeReader.STATE_DEFAULT) {
+                                continue;
+                            }
+                            double[][] skOut = shapes.lookup(bd.defId(), sk, Msh2ShapeReader.OUTLINE);
+                            double[][] skCol = shapes.lookup(bd.defId(), sk, Msh2ShapeReader.COLLISION);
+                            VoxelShape so = skOut != null ? MarrowBlock.toVoxelShape(skOut) : outline;
+                            VoxelShape sc = skCol != null ? MarrowBlock.toVoxelShape(skCol) : so;
+                            if (!Block.isShapeFullBlock(so) || !Block.isShapeFullBlock(sc)) {
+                                anyNonFull = true;
+                            }
+                            if (!sc.isEmpty()) {
+                                allColEmpty = false;
+                            }
+                        }
+                        if (allColEmpty) {
+                            props.noCollision();
+                        } else if (anyNonFull) {
+                            props.noOcclusion();
+                        }
+                    }
+                    ResourceKey<Block> key = ResourceKey.create(Registries.BLOCK, parsed);
+                    MarrowBlock mb = new MarrowBlock(
+                        bd.defId(), bd.stateBits(), props.setId(key), signalSource,
+                        outline, collision, blockShapes, runtime);
+                    blk = registerBlockInstance(bd.defId(), key, mb);
                 } else {
                     BlockState stairBase = null;
                     if (isStairs) {
@@ -2582,6 +2632,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 registered++;
             }
         }
+        HashMap<Integer, Item> itemsByDefId = new HashMap<>(Math.max(16, items.length * 2));
+        ArrayList<RegisteredModItem> registeredModItems = new ArrayList<>(items.length);
         for (ItemDef88 it : items) {
             Identifier parsed = Identifier.tryParse(it.id);
             if (parsed == null) {
@@ -2589,7 +2641,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 continue;
             }
             if (BuiltInRegistries.ITEM.containsKey(parsed)) {
-                registeredItemsByDefId.put(it.defId, BuiltInRegistries.ITEM.getValue(parsed));
+                Item existing = BuiltInRegistries.ITEM.getValue(parsed);
+                registeredItemsByDefId.put(it.defId, existing);
+                itemsByDefId.put(it.defId, existing);
                 continue;
             }
             Item.Properties props = new Item.Properties();
@@ -2611,6 +2665,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (paired == null && it.category == ItemDef88.ITEM_BLOCK_ITEM) {
                 paired = byDefId.get(it.blockId);
             }
+            Item regItem;
             if (paired instanceof net.minecraft.world.level.block.DoorBlock) {
                 ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, parsed);
                 net.minecraft.world.item.DoubleHighBlockItem doorItem =
@@ -2618,11 +2673,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 net.minecraft.world.item.DoubleHighBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, doorItem);
                 reg.registerBlocks(Item.BY_BLOCK, reg);
                 registeredItemsByDefId.put(it.defId, reg);
+                regItem = reg;
             } else if (paired != null) {
-                registerBlockItem(it.defId, it.id, paired, props);
+                regItem = registerBlockItem(it.defId, it.id, paired, props);
             } else {
-                registerItem(it.defId, it.id, props);
+                regItem = registerItem(it.defId, it.id, props);
             }
+            itemsByDefId.put(it.defId, regItem);
+            registeredModItems.add(new RegisteredModItem(it, regItem));
             registered++;
         }
         McntDefs.EntityDef[] entities = runtime.entityDefs();
@@ -2673,7 +2731,162 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             registeredEntityDefsByType.put(type, ed);
             registered++;
         }
+        registered += registerLoadedSounds(runtime.soundDefs());
+        registered += registerLoadedCreativeTabs(runtime.creativeTabDefs(), itemsByDefId, registeredModItems);
         return registered;
+    }
+
+    private int registerLoadedSounds(McntDefs.SoundDef[] sounds) {
+        int count = 0;
+        for (McntDefs.SoundDef sd : sounds) {
+            Identifier parsed = Identifier.tryParse(sd.id());
+            if (parsed == null) {
+                runtime.diagnostics().warn("MCNT_SOUND_ID", "Skipping invalid sound ID: " + sd.id());
+                continue;
+            }
+            if (BuiltInRegistries.SOUND_EVENT.containsKey(parsed)) {
+                continue;
+            }
+            SoundEvent event = sd.isFixedRange()
+                ? SoundEvent.createFixedRangeEvent(parsed, sd.range())
+                : SoundEvent.createVariableRangeEvent(parsed);
+            ResourceKey<SoundEvent> key = ResourceKey.create(Registries.SOUND_EVENT, parsed);
+            Registry.register(BuiltInRegistries.SOUND_EVENT, key, event);
+            count++;
+        }
+        return count;
+    }
+
+    private int registerLoadedCreativeTabs(
+        McntDefs.CreativeTabDef[] tabs,
+        Map<Integer, Item> itemsByDefId,
+        List<RegisteredModItem> modItems
+    ) {
+        if (tabs.length == 0 && modItems.isEmpty()) {
+            return 0;
+        }
+        McntDefs.CreativeTabDef[] sorted = tabs.clone();
+        Arrays.sort(sorted, Comparator
+            .comparingInt(McntDefs.CreativeTabDef::sortOrder)
+            .thenComparingInt(McntDefs.CreativeTabDef::defId));
+        HashMap<Integer, McntDefs.CreativeTabDef> tabsByDefId = new HashMap<>(Math.max(8, sorted.length * 2));
+        McntDefs.CreativeTabDef declaredDefault = null;
+        for (McntDefs.CreativeTabDef td : sorted) {
+            tabsByDefId.put(td.defId(), td);
+            if (McntDefs.DEFAULT_CREATIVE_TAB_ID.equals(td.id())) {
+                declaredDefault = td;
+            }
+        }
+        HashMap<Integer, LinkedHashSet<Item>> tabItems = new HashMap<>(Math.max(8, sorted.length * 2));
+        LinkedHashSet<Item> unassigned = new LinkedHashSet<>();
+        for (RegisteredModItem ri : modItems) {
+            if (ri.item() == null || ri.item() == Items.AIR) {
+                continue;
+            }
+            McntDefs.CreativeTabDef target = McntDefs.resolveCreativeTab(ri.def().id, ri.def().tabId, tabsByDefId);
+            if (target != null) {
+                tabItems.computeIfAbsent(target.defId(), k -> new LinkedHashSet<>()).add(ri.item());
+            } else {
+                unassigned.add(ri.item());
+            }
+        }
+        if (declaredDefault != null && !unassigned.isEmpty()) {
+            tabItems.computeIfAbsent(declaredDefault.defId(), k -> new LinkedHashSet<>()).addAll(unassigned);
+            unassigned.clear();
+        }
+        Set<Long> occupied = new HashSet<>();
+        for (CreativeModeTab existing : BuiltInRegistries.CREATIVE_MODE_TAB) {
+            occupied.add(McntDefs.packCreativeTabSlot(existing.row().ordinal(), existing.column()));
+        }
+        CreativeModeTab.Row[] rows = CreativeModeTab.Row.values();
+        int count = 0;
+        for (McntDefs.CreativeTabDef td : sorted) {
+            LinkedHashSet<Item> assigned = tabItems.get(td.defId());
+            Identifier parsed = Identifier.tryParse(td.id());
+            if (parsed == null) {
+                runtime.diagnostics().warn("MCNT_CREATIVE_TAB_ID", "Skipping invalid creative tab ID: " + td.id());
+                if (assigned != null) {
+                    unassigned.addAll(assigned);
+                }
+                continue;
+            }
+            if (BuiltInRegistries.CREATIVE_MODE_TAB.containsKey(parsed)) {
+                if (assigned != null) {
+                    unassigned.addAll(assigned);
+                }
+                continue;
+            }
+            List<Item> contents = assigned != null ? List.copyOf(assigned) : List.of();
+            Item iconCandidate = itemsByDefId.get(td.iconItemId());
+            Item icon = (iconCandidate != null && iconCandidate != Items.AIR)
+                ? iconCandidate
+                : (!contents.isEmpty() ? contents.getFirst() : Items.CHEST);
+            Component title = td.title().isEmpty()
+                ? Component.literal(td.id())
+                : Component.translatable(td.title());
+            long slot = McntDefs.allocateCreativeTabSlot(occupied);
+            CreativeModeTab.Row row = rows[(int) (slot >>> 32)];
+            int col = (int) slot;
+            CreativeModeTab tab = CreativeModeTab.builder(row, col)
+                .title(title)
+                .icon(() -> new ItemStack(icon))
+                .build();
+            if (!contents.isEmpty()) {
+                creativeTabItems.put(tab, contents);
+            }
+            ResourceKey<CreativeModeTab> key = ResourceKey.create(Registries.CREATIVE_MODE_TAB, parsed);
+            Registry.register(BuiltInRegistries.CREATIVE_MODE_TAB, key, tab);
+            count++;
+        }
+        if (!unassigned.isEmpty()) {
+            Identifier fallbackId = Identifier.parse(McntDefs.DEFAULT_CREATIVE_TAB_ID);
+            if (!BuiltInRegistries.CREATIVE_MODE_TAB.containsKey(fallbackId)) {
+                List<Item> contents = List.copyOf(unassigned);
+                Item icon = contents.getFirst();
+                long slot = McntDefs.allocateCreativeTabSlot(occupied);
+                CreativeModeTab.Row row = rows[(int) (slot >>> 32)];
+                int col = (int) slot;
+                CreativeModeTab tab = CreativeModeTab.builder(row, col)
+                    .title(Component.translatableWithFallback("itemGroup.marrow.mods", "Marrow Mods"))
+                    .icon(() -> new ItemStack(icon))
+                    .build();
+                creativeTabItems.put(tab, contents);
+                ResourceKey<CreativeModeTab> key = ResourceKey.create(Registries.CREATIVE_MODE_TAB, fallbackId);
+                Registry.register(BuiltInRegistries.CREATIVE_MODE_TAB, key, tab);
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Tail hook for {@code CreativeModeTab.buildContents} populating Marrow-registered tabs and
+     * their search-tab item sets. {@code CreativeModeTab.Output} is {@code protected} inside the
+     * signed {@code net.minecraft.world.item} package in {@code 26.4.1}, so populating the freshly
+     * created {@code ItemStackLinkedSet} collections here avoids both reflection and split-package
+     * signer errors.
+     */
+    public static void onBuildCreativeTabContents(
+        CreativeModeTab tab,
+        CreativeModeTab.ItemDisplayParameters params
+    ) {
+        Mc264Adapter ad = active;
+        if (ad == null || tab == null || params == null) {
+            return;
+        }
+        List<Item> items = ad.creativeTabItems.get(tab);
+        if (items == null || items.isEmpty()) {
+            return;
+        }
+        java.util.Collection<ItemStack> display = tab.getDisplayItems();
+        java.util.Collection<ItemStack> search = tab.getSearchTabDisplayItems();
+        for (Item item : items) {
+            if (item != null && item != Items.AIR && item.isEnabled(params.enabledFeatures())) {
+                ItemStack stack = new ItemStack(item);
+                display.add(stack);
+                search.add(stack);
+            }
+        }
     }
 
     private AttributeSupplier attributesFor(EntityType<?> type) {
@@ -2721,6 +2934,23 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return ad != null && type != null && ad.registeredEntityDefsByType.containsKey(type);
     }
 
+    /**
+     * Distinct placeholder renderer provider class. {@code MappedRegistry.register} rejects
+     * duplicate value references, so each entity type must receive its own instance instead of a
+     * shared non-capturing {@code NoopRenderer::new} method reference.
+     */
+    private static final class MarrowNoopRendererProvider implements EntityRendererProvider<MarrowEntity> {
+        @Override
+        public EntityRenderer<MarrowEntity, ?> create(EntityRendererProvider.Context ctx) {
+            return new NoopRenderer<>(ctx);
+        }
+    }
+
+    /** Allocates a fresh placeholder {@link EntityRendererProvider} instance for one entity type. */
+    public static EntityRendererProvider<MarrowEntity> newNoopEntityRendererProvider() {
+        return new MarrowNoopRendererProvider();
+    }
+
     /** Tail hook for {@code EntityRenderers.bootstrap} registering placeholder renderers for Marrow entities. */
     public static void onRegisterEntityRenderers(WritableRegistry<EntityRendererProvider<?>> registry) {
         Mc264Adapter ad = active;
@@ -2730,7 +2960,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         for (EntityType<MarrowEntity> type : ad.registeredEntitiesByDefId.values()) {
             Identifier key = BuiltInRegistries.ENTITY_TYPE.getKey(type);
             if (key != null && !registry.containsKey(key)) {
-                Registry.register(registry, key, (EntityRendererProvider<MarrowEntity>) NoopRenderer::new);
+                Registry.register(registry, key, newNoopEntityRendererProvider());
             }
         }
     }

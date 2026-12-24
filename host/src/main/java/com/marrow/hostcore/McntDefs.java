@@ -443,6 +443,10 @@ public final class McntDefs {
     public static final int TBL_ENCHANTMENT = 5;
     /** Table directory index for {@code EffectDef} records (6). */
     public static final int TBL_EFFECT = 6;
+    /** Table directory index for {@code SoundDef} records (8). */
+    public static final int TBL_SOUND = 8;
+    /** Table directory index for {@code CreativeTabDef} records (12). */
+    public static final int TBL_CREATIVE_TAB = 12;
 
     /** Fixed serialized byte stride of one {@code EntityDef} record (56 bytes). */
     public static final int STRIDE_ENTITY = 56;
@@ -450,6 +454,21 @@ public final class McntDefs {
     public static final int STRIDE_ENCHANTMENT = 40;
     /** Fixed serialized byte stride of one {@code EffectDef} record (32 bytes). */
     public static final int STRIDE_EFFECT = 32;
+    /** Fixed serialized byte stride of one {@code SoundDef} record (40 bytes). */
+    public static final int STRIDE_SOUND = 40;
+    /** Fixed serialized byte stride of one {@code CreativeTabDef} record (32 bytes). */
+    public static final int STRIDE_CREATIVE_TAB = 32;
+
+    /** {@code SoundDef.flags}: stream audio from disk instead of buffering in memory. */
+    public static final int SOUND_FLAG_STREAMING = 1 << 0;
+    /** {@code SoundDef.flags}: use {@link SoundDef#range()} as a fixed attenuation distance. */
+    public static final int SOUND_FLAG_FIXED_RANGE = 1 << 1;
+    /** {@code SoundDef.flags}: preload audio buffers during resource reload. */
+    public static final int SOUND_FLAG_PRELOAD = 1 << 2;
+    /** First column index used for Marrow creative tabs, after vanilla columns {@code 0..6}. */
+    public static final int CREATIVE_TAB_FIRST_MOD_COLUMN = 7;
+    /** Resource ID of the default creative tab holding unassigned mod items. */
+    public static final String DEFAULT_CREATIVE_TAB_ID = "marrow:mods";
 
     /** Base Marrow wire ID for custom {@code TBL_EFFECT} entries ({@code 1000 + mcntIndex}). */
     public static final int EFFECT_WIRE_ID_BASE = 1000;
@@ -989,6 +1008,176 @@ public final class McntDefs {
                 raw[offset + 21] != 0,
                 le32(raw, offset + 24),
                 le32(raw, offset + 28));
+    }
+
+    /** Decoded 40-byte {@code MCNT} v1 {@code SoundDef} record ({@code TBL_SOUND = 8}). */
+    public record SoundDef(
+        int defId,
+        String id,
+        long idHash,
+        String subtitle,
+        float volume,
+        float pitch,
+        float range,
+        int flags
+    ) {
+        public SoundDef {
+            id = id == null ? "" : id;
+            subtitle = subtitle == null ? "" : subtitle;
+            if (!Float.isFinite(volume) || volume < 0.0f) {
+                throw new IllegalArgumentException("SoundDef volume must be finite and non-negative: " + volume);
+            }
+            if (!Float.isFinite(pitch) || pitch < 0.0f) {
+                throw new IllegalArgumentException("SoundDef pitch must be finite and non-negative: " + pitch);
+            }
+            if (!Float.isFinite(range) || range < 0.0f) {
+                throw new IllegalArgumentException("SoundDef range must be finite and non-negative: " + range);
+            }
+        }
+
+        /** Returns {@code true} when this sound declares a positive fixed attenuation range. */
+        public boolean isFixedRange() {
+            return (flags & SOUND_FLAG_FIXED_RANGE) != 0 && range > 0.0f;
+        }
+    }
+
+    /** Decoded 32-byte {@code MCNT} v1 {@code CreativeTabDef} record ({@code TBL_CREATIVE_TAB = 12}). */
+    public record CreativeTabDef(
+        int defId,
+        String id,
+        long idHash,
+        String title,
+        int iconItemId,
+        int sortOrder,
+        int flags
+    ) {
+        public CreativeTabDef {
+            id = id == null ? "" : id;
+            title = title == null ? "" : title;
+        }
+    }
+
+    /** Parses {@code TBL_SOUND} (table 8, stride 40) from an {@code MCNT} v1 image. */
+    public static SoundDef[] parseSounds(byte[] mcntRaw) {
+        return parseSounds(mcntRaw, 0);
+    }
+
+    /**
+     * Parses {@code TBL_SOUND} (table 8, stride 40) from an {@code MCNT} v1 image, assigning
+     * sequential {@link SoundDef#defId()} values starting at {@code baseDefIndex}.
+     */
+    public static SoundDef[] parseSounds(byte[] mcntRaw, int baseDefIndex) {
+        TableSlice slice = resolveTable(mcntRaw, TBL_SOUND, STRIDE_SOUND, "TBL_SOUND", baseDefIndex);
+        SoundDef[] out = new SoundDef[slice.count];
+        for (int i = 0; i < slice.count; i++) {
+            int at = slice.offset + i * STRIDE_SOUND;
+            String id = readUtf8Checked(mcntRaw, slice.poolOffset, slice.poolLength,
+                    le32(mcntRaw, at + 8), le32(mcntRaw, at + 12));
+            String subtitle = readUtf8Checked(mcntRaw, slice.poolOffset, slice.poolLength,
+                    le32(mcntRaw, at + 16), le32(mcntRaw, at + 20));
+            out[i] = new SoundDef(
+                    baseDefIndex + i,
+                    id,
+                    le64(mcntRaw, at),
+                    subtitle,
+                    Float.intBitsToFloat(le32(mcntRaw, at + 24)),
+                    Float.intBitsToFloat(le32(mcntRaw, at + 28)),
+                    Float.intBitsToFloat(le32(mcntRaw, at + 32)),
+                    le32(mcntRaw, at + 36));
+        }
+        return out;
+    }
+
+    /** Parses {@code TBL_CREATIVE_TAB} (table 12, stride 32) from an {@code MCNT} v1 image. */
+    public static CreativeTabDef[] parseCreativeTabs(byte[] mcntRaw) {
+        return parseCreativeTabs(mcntRaw, 0);
+    }
+
+    /**
+     * Parses {@code TBL_CREATIVE_TAB} (table 12, stride 32) from an {@code MCNT} v1 image,
+     * assigning sequential {@link CreativeTabDef#defId()} values starting at {@code baseDefIndex}.
+     */
+    public static CreativeTabDef[] parseCreativeTabs(byte[] mcntRaw, int baseDefIndex) {
+        TableSlice slice = resolveTable(mcntRaw, TBL_CREATIVE_TAB, STRIDE_CREATIVE_TAB, "TBL_CREATIVE_TAB", baseDefIndex);
+        CreativeTabDef[] out = new CreativeTabDef[slice.count];
+        for (int i = 0; i < slice.count; i++) {
+            int at = slice.offset + i * STRIDE_CREATIVE_TAB;
+            String id = readUtf8Checked(mcntRaw, slice.poolOffset, slice.poolLength,
+                    le32(mcntRaw, at + 8), le32(mcntRaw, at + 12));
+            String title = readUtf8Checked(mcntRaw, slice.poolOffset, slice.poolLength,
+                    le32(mcntRaw, at + 16), le32(mcntRaw, at + 20));
+            out[i] = new CreativeTabDef(
+                    baseDefIndex + i,
+                    id,
+                    le64(mcntRaw, at),
+                    title,
+                    le32(mcntRaw, at + 24),
+                    le16u(mcntRaw, at + 28),
+                    le16u(mcntRaw, at + 30));
+        }
+        return out;
+    }
+
+    /**
+     * Resolves which declared {@link CreativeTabDef} owns an item with {@code itemId} and
+     * {@code tabId}, or returns {@code null} when the item belongs in the default
+     * {@link #DEFAULT_CREATIVE_TAB_ID} tab.
+     *
+     * <p>{@code tabId} is a zero-based {@link CreativeTabDef#defId()}. Because zero is also the
+     * default value for unassigned items, {@code tabId == 0} only matches tab {@code 0} when both
+     * IDs share the same namespace.
+     */
+    public static CreativeTabDef resolveCreativeTab(
+            String itemId, int tabId, Map<Integer, CreativeTabDef> tabsByDefId) {
+        if (tabsByDefId == null || tabsByDefId.isEmpty()) {
+            return null;
+        }
+        CreativeTabDef target = tabsByDefId.get(Integer.valueOf(tabId));
+        if (target == null) {
+            return null;
+        }
+        if (tabId == 0 && !sameNamespace(itemId, target.id())) {
+            return null;
+        }
+        return target;
+    }
+
+    /**
+     * Packs a creative tab {@code (rowOrdinal, column)} slot into one 64-bit key for duplicate
+     * checks matching {@code CreativeModeTabs.validate()}.
+     */
+    public static long packCreativeTabSlot(int rowOrdinal, int column) {
+        return (((long) rowOrdinal) << 32) | (column & 0xFFFFFFFFL);
+    }
+
+    /**
+     * Allocates the next unoccupied {@code (rowOrdinal, column)} slot (alternating row {@code 0}
+     * and row {@code 1} starting at {@link #CREATIVE_TAB_FIRST_MOD_COLUMN}), records it in
+     * {@code occupied}, and returns the packed key from {@link #packCreativeTabSlot(int, int)}.
+     */
+    public static long allocateCreativeTabSlot(Set<Long> occupied) {
+        Objects.requireNonNull(occupied, "occupied");
+        for (int col = CREATIVE_TAB_FIRST_MOD_COLUMN; col < Integer.MAX_VALUE; col++) {
+            for (int row = 0; row < 2; row++) {
+                long packed = packCreativeTabSlot(row, col);
+                if (occupied.add(Long.valueOf(packed))) {
+                    return packed;
+                }
+            }
+        }
+        throw new IllegalStateException("exhausted creative tab (row, column) slots");
+    }
+
+    private static boolean sameNamespace(String a, String b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        int ca = a.indexOf(':');
+        int cb = b.indexOf(':');
+        if (ca <= 0 || ca != cb) {
+            return false;
+        }
+        return a.regionMatches(0, b, 0, ca);
     }
 
     /** Immutable 56-byte {@code MCNT} v1 {@code EntityDef} record ({@code TBL_ENTITY = 4}). */

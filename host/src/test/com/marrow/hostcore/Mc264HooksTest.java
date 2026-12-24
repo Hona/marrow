@@ -912,6 +912,476 @@ public final class Mc264HooksTest {
         return verified;
     }
 
+    private static int align8(int n) {
+        return (n + 7) & ~7;
+    }
+
+    private static byte[] buildSingleEntryMsh2(int blockIdx, int stateKey, int channel, short[] boxOrNull) {
+        int boxCount = boxOrNull == null ? 0 : 1;
+        int poolOff = Msh2ShapeReader.HEADER_BYTES + Msh2ShapeReader.INDEX_ENTRY_BYTES;
+        int crcOff = poolOff + boxCount * Msh2ShapeReader.BOX_BYTES;
+        ByteBuffer b = ByteBuffer.allocate(crcOff + Msh2ShapeReader.CRC_BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.putInt(0, Msh2ShapeReader.MAGIC);
+        b.putShort(4, (short) Msh2ShapeReader.VERSION);
+        b.putShort(6, (short) 0);
+        b.putInt(8, 1);
+        b.putInt(12, boxCount);
+        b.putInt(16, blockIdx);
+        b.putShort(20, (short) stateKey);
+        b.put(22, (byte) channel);
+        b.put(23, (byte) 0);
+        b.putInt(24, 0);
+        b.putInt(28, boxCount);
+        if (boxOrNull != null) {
+            for (int i = 0; i < 6; i++) {
+                b.putShort(poolOff + i * 2, boxOrNull[i]);
+            }
+        }
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(b.array(), 0, crcOff);
+        b.putInt(crcOff, (int) crc.getValue());
+        return b.array();
+    }
+
+    private static byte[] buildMcntWithBlocksSoundsTabs(
+        String[] blockIds,
+        int[] mshpBlockIdxs,
+        long[] mshpPacked,
+        byte[] msh2Raw,
+        String soundId,
+        String soundSub,
+        float soundRange,
+        int soundFlags,
+        String tabId,
+        String tabTitle,
+        int tabIcon,
+        int tabSort
+    ) {
+        java.io.ByteArrayOutputStream pool = new java.io.ByteArrayOutputStream();
+        int[] bOff = new int[blockIds.length];
+        int[] bLen = new int[blockIds.length];
+        for (int i = 0; i < blockIds.length; i++) {
+            byte[] raw = blockIds[i].getBytes(StandardCharsets.UTF_8);
+            bOff[i] = pool.size();
+            bLen[i] = raw.length;
+            pool.writeBytes(raw);
+        }
+        int sIdOff = 0, sIdLen = 0, sSubOff = 0, sSubLen = 0;
+        if (soundId != null) {
+            byte[] raw = soundId.getBytes(StandardCharsets.UTF_8);
+            sIdOff = pool.size();
+            sIdLen = raw.length;
+            pool.writeBytes(raw);
+            if (soundSub != null && !soundSub.isEmpty()) {
+                byte[] sr = soundSub.getBytes(StandardCharsets.UTF_8);
+                sSubOff = pool.size();
+                sSubLen = sr.length;
+                pool.writeBytes(sr);
+            }
+        }
+        int tIdOff = 0, tIdLen = 0, tTitleOff = 0, tTitleLen = 0;
+        if (tabId != null) {
+            byte[] raw = tabId.getBytes(StandardCharsets.UTF_8);
+            tIdOff = pool.size();
+            tIdLen = raw.length;
+            pool.writeBytes(raw);
+            if (tabTitle != null && !tabTitle.isEmpty()) {
+                byte[] tr = tabTitle.getBytes(StandardCharsets.UTF_8);
+                tTitleOff = pool.size();
+                tTitleLen = tr.length;
+                pool.writeBytes(tr);
+            }
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int cur = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int blkOff = cur;
+        cur = align8(cur + blockIds.length * McntDefs.STRIDE_BLOCK);
+        int sndCnt = soundId != null ? 1 : 0;
+        int sndOff = cur;
+        cur = align8(cur + sndCnt * McntDefs.STRIDE_SOUND);
+        int tabCnt = tabId != null ? 1 : 0;
+        int tabOff = cur;
+        cur = align8(cur + tabCnt * McntDefs.STRIDE_CREATIVE_TAB);
+        int poolOff = cur;
+        cur = align8(cur + poolBytes.length);
+        int flags = 0;
+        int mshpOff = 0;
+        if (mshpBlockIdxs != null) {
+            flags |= Msh2ShapeReader.MCNT_FLAG_BLOCK_SHAPES;
+            mshpOff = cur;
+            cur = align8(cur + Msh2ShapeReader.MSHP_HEADER_BYTES + mshpBlockIdxs.length * Msh2ShapeReader.MSHP_ENTRY_BYTES);
+        }
+        int msh2Off = 0;
+        if (msh2Raw != null) {
+            flags |= Msh2ShapeReader.MCNT_FLAG_BLOCK_SHAPES_V2;
+            msh2Off = cur;
+            cur = align8(cur + msh2Raw.length);
+        }
+        int total = cur;
+        ByteBuffer mb = ByteBuffer.allocate(total).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        mb.putInt(0, ItemDef88.MCNT_MAGIC);
+        mb.putInt(4, ItemDef88.MCNT_VERSION);
+        mb.putInt(8, flags);
+        mb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        mb.putLong(16, total);
+        mb.putInt(24, poolOff);
+        mb.putInt(28, poolBytes.length);
+
+        int dBlk = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_BLOCK * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        mb.putInt(dBlk, blockIds.length > 0 ? blkOff : 0);
+        mb.putInt(dBlk + 4, blockIds.length);
+        mb.putInt(dBlk + 8, McntDefs.STRIDE_BLOCK);
+        mb.putInt(dBlk + 12, mshpOff);
+
+        int dItm = ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        mb.putInt(dItm + 8, ItemDef88.STRIDE);
+        mb.putInt(dItm + 12, msh2Off);
+
+        int dEnt = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_ENTITY * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        mb.putInt(dEnt + 8, McntDefs.STRIDE_ENTITY);
+        int dEff = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_EFFECT * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        mb.putInt(dEff + 8, McntDefs.STRIDE_EFFECT);
+
+        int dSnd = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_SOUND * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        mb.putInt(dSnd, sndCnt > 0 ? sndOff : 0);
+        mb.putInt(dSnd + 4, sndCnt);
+        mb.putInt(dSnd + 8, McntDefs.STRIDE_SOUND);
+
+        int dTab = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_CREATIVE_TAB * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        mb.putInt(dTab, tabCnt > 0 ? tabOff : 0);
+        mb.putInt(dTab + 4, tabCnt);
+        mb.putInt(dTab + 8, McntDefs.STRIDE_CREATIVE_TAB);
+
+        for (int i = 0; i < blockIds.length; i++) {
+            int at = blkOff + i * McntDefs.STRIDE_BLOCK;
+            mb.putLong(at, Xxh64.hash(blockIds[i]));
+            mb.putInt(at + 8, bOff[i]);
+            mb.putInt(at + 12, bLen[i]);
+            mb.putFloat(at + 16, 2.0f);
+            mb.putFloat(at + 20, 6.0f);
+        }
+        if (soundId != null) {
+            mb.putLong(sndOff, Xxh64.hash(soundId));
+            mb.putInt(sndOff + 8, sIdOff);
+            mb.putInt(sndOff + 12, sIdLen);
+            mb.putInt(sndOff + 16, sSubOff);
+            mb.putInt(sndOff + 20, sSubLen);
+            mb.putFloat(sndOff + 24, 0.8f);
+            mb.putFloat(sndOff + 28, 1.25f);
+            mb.putFloat(sndOff + 32, soundRange);
+            mb.putInt(sndOff + 36, soundFlags);
+        }
+        if (tabId != null) {
+            mb.putLong(tabOff, Xxh64.hash(tabId));
+            mb.putInt(tabOff + 8, tIdOff);
+            mb.putInt(tabOff + 12, tIdLen);
+            mb.putInt(tabOff + 16, tTitleOff);
+            mb.putInt(tabOff + 20, tTitleLen);
+            mb.putInt(tabOff + 24, tabIcon);
+            mb.putShort(tabOff + 28, (short) tabSort);
+            mb.putShort(tabOff + 30, (short) 3);
+        }
+        mb.position(poolOff);
+        mb.put(poolBytes);
+        if (mshpBlockIdxs != null) {
+            mb.putInt(mshpOff, Msh2ShapeReader.MSHP_MAGIC);
+            mb.putInt(mshpOff + 4, mshpBlockIdxs.length);
+            mb.putInt(mshpOff + 8, Msh2ShapeReader.MSHP_ENTRY_BYTES);
+            mb.putInt(mshpOff + 12, 0);
+            for (int i = 0; i < mshpBlockIdxs.length; i++) {
+                int rec = mshpOff + Msh2ShapeReader.MSHP_HEADER_BYTES + i * Msh2ShapeReader.MSHP_ENTRY_BYTES;
+                mb.putInt(rec, mshpBlockIdxs[i]);
+                mb.putInt(rec + 4, 0);
+                mb.putLong(rec + 8, mshpPacked[i]);
+            }
+        }
+        if (msh2Raw != null) {
+            mb.position(msh2Off);
+            mb.put(msh2Raw);
+        }
+        return mb.array();
+    }
+
+    private static void expectIae(Runnable r, String msg) {
+        try {
+            r.run();
+        } catch (IllegalArgumentException expected) {
+            checks++;
+            return;
+        }
+        throw new AssertionError("FAIL (expected IllegalArgumentException): " + msg);
+    }
+
+    private static void testShapesSoundsTabsAndMultiClot() throws Exception {
+        // 1. MSHP single-box (3..13) and empty box (0..0 -> insets 16,16,16) + MSH2 collision override.
+        long nodePacked = 0x0000_0303_0303_0303L;
+        long emptyPacked = 0x0000_1010_1000_0000L;
+        byte[] msh2Override = buildSingleEntryMsh2(
+            0, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE,
+            new short[] { 8, 0, 8, 56, 32, 56 });
+        byte[] sec0 = buildMcntWithBlocksSoundsTabs(
+            new String[] { "moda:node", "moda:ghost" },
+            new int[] { 0, 1 },
+            new long[] { nodePacked, emptyPacked },
+            null,
+            "moda:hum", "subtitles.moda.hum", 24.0f, McntDefs.SOUND_FLAG_FIXED_RANGE,
+            "moda:main", "itemGroup.moda.main", 0, 40000);
+        check(Msh2ShapeReader.parseFromMcnt(sec0) == null, "MSHP-only MCNT returns null from parseFromMcnt");
+        Msh2ShapeReader mshpOnly = Msh2ShapeReader.parseMshpFromMcnt(sec0);
+        check(mshpOnly != null && mshpOnly.entryCount() == 2 && mshpOnly.boxCount() == 1, "MSHP parsed 2 entries, 1 box");
+        double[][] nodeBox = mshpOnly.lookupOutline(0, Msh2ShapeReader.STATE_DEFAULT);
+        check(nodeBox != null && nodeBox.length == 1
+            && nodeBox[0][0] == 3.0 / 16.0 && nodeBox[0][3] == 13.0 / 16.0, "MSHP node box 3..13 px");
+        double[][] ghostBox = mshpOnly.lookupOutline(1, Msh2ShapeReader.STATE_DEFAULT);
+        check(ghostBox != null && ghostBox.length == 0, "MSHP empty box decoded as explicit 0-box");
+        check(!mshpOnly.hasPerStateShape(0) && mshpOnly.hasAnyShape(1) && !mshpOnly.hasAnyShape(2),
+            "MSHP hasAnyShape / hasPerStateShape");
+
+        // MSH2 takes precedence over MSHP on identical (block, STATE_DEFAULT, OUTLINE).
+        byte[] both = buildMcntWithBlocksSoundsTabs(
+            new String[] { "moda:node", "moda:ghost" },
+            new int[] { 0, 1 },
+            new long[] { nodePacked, emptyPacked },
+            msh2Override,
+            null, null, 0.0f, 0,
+            null, null, 0, 0);
+        Msh2ShapeReader combined = Msh2ShapeReader.parseAllFromMcnt(both);
+        double[][] overBox = combined.lookupOutline(0, Msh2ShapeReader.STATE_DEFAULT);
+        check(overBox != null && overBox.length == 1 && overBox[0][0] == 8.0 / 64.0 && overBox[0][4] == 0.5,
+            "MSH2 overrides MSHP on matching key");
+        check(combined.lookupOutline(1, Msh2ShapeReader.STATE_DEFAULT).length == 0,
+            "MSHP retained for sibling block without MSH2");
+
+        // Malformed MSHP rejected.
+        byte[] badMshpMagic = sec0.clone();
+        int mshpOff = Xxh64.le32(badMshpMagic, ItemDef88.MCNT_HEADER_BYTES + 12);
+        Xxh64.putLe32(badMshpMagic, mshpOff, 0xDEADBEEF);
+        expectIae(() -> Msh2ShapeReader.parseMshpFromMcnt(badMshpMagic), "bad MSHP magic");
+        byte[] badMshpStride = sec0.clone();
+        Xxh64.putLe32(badMshpStride, mshpOff + 8, 8);
+        expectIae(() -> Msh2ShapeReader.parseMshpFromMcnt(badMshpStride), "bad MSHP stride");
+        byte[] badMshpUnaligned = sec0.clone();
+        Xxh64.putLe32(badMshpUnaligned, ItemDef88.MCNT_HEADER_BYTES + 12, mshpOff + 4);
+        expectIae(() -> Msh2ShapeReader.parseMshpFromMcnt(badMshpUnaligned), "unaligned MSHP offset");
+        byte[] badMshpUnsorted = sec0.clone();
+        Xxh64.putLe32(badMshpUnsorted, mshpOff + Msh2ShapeReader.MSHP_HEADER_BYTES, 1);
+        expectIae(() -> Msh2ShapeReader.parseMshpFromMcnt(badMshpUnsorted), "unsorted MSHP block_idx");
+
+        // 2. TBL_SOUND and TBL_CREATIVE_TAB parsing + validation.
+        McntDefs.SoundDef[] snds = McntDefs.parseSounds(sec0, 3);
+        check(snds.length == 1 && snds[0].defId() == 3 && "moda:hum".equals(snds[0].id())
+            && "subtitles.moda.hum".equals(snds[0].subtitle())
+            && snds[0].volume() == 0.8f && snds[0].pitch() == 1.25f && snds[0].range() == 24.0f
+            && snds[0].isFixedRange(), "parseSounds fixed-range record");
+        expectIae(() -> new McntDefs.SoundDef(0, "a:b", 1L, "", Float.NaN, 1.0f, 16.0f, 0), "NaN sound volume");
+        expectIae(() -> new McntDefs.SoundDef(0, "a:b", 1L, "", 1.0f, 1.0f, -1.0f, 0), "negative sound range");
+        check(!new McntDefs.SoundDef(0, "a:b", 1L, "", 1.0f, 1.0f, 0.0f, McntDefs.SOUND_FLAG_FIXED_RANGE).isFixedRange(),
+            "zero range is not fixed-range");
+        check(!new McntDefs.SoundDef(0, "a:b", 1L, "", 1.0f, 1.0f, 16.0f, 0).isFixedRange(),
+            "variable-range flag clear");
+
+        McntDefs.CreativeTabDef[] tabs = McntDefs.parseCreativeTabs(sec0, 2);
+        check(tabs.length == 1 && tabs[0].defId() == 2 && "moda:main".equals(tabs[0].id())
+            && "itemGroup.moda.main".equals(tabs[0].title())
+            && tabs[0].iconItemId() == 0 && tabs[0].sortOrder() == 40000 && tabs[0].flags() == 3,
+            "parseCreativeTabs unsigned sortOrder and fields");
+
+        // 3. Creative tab assignment & collision-free (row, column) slot allocation.
+        McntDefs.CreativeTabDef t0 = new McntDefs.CreativeTabDef(0, "moda:main", 1L, "t0", 0, 0, 0);
+        McntDefs.CreativeTabDef t1 = new McntDefs.CreativeTabDef(1, "modb:tools", 2L, "t1", 0, 1, 0);
+        Map<Integer, McntDefs.CreativeTabDef> byDef = Map.of(0, t0, 1, t1);
+        check(McntDefs.resolveCreativeTab("moda:wrench", 0, byDef) == t0, "tabId 0 matches same-namespace tab 0");
+        check(McntDefs.resolveCreativeTab("modc:gear", 0, byDef) == null, "tabId 0 other-namespace goes to default tab");
+        check(McntDefs.resolveCreativeTab("modc:hammer", 1, byDef) == t1, "explicit tabId 1 matches tab 1");
+        check(McntDefs.resolveCreativeTab("moda:misc", 99, byDef) == null, "unknown tabId goes to default tab");
+        check(McntDefs.resolveCreativeTab("moda:misc", 0, Map.of()) == null, "empty tab map goes to default tab");
+
+        Set<Long> occupied = new java.util.HashSet<>();
+        for (int c = 0; c <= 6; c++) {
+            occupied.add(McntDefs.packCreativeTabSlot(0, c));
+            occupied.add(McntDefs.packCreativeTabSlot(1, c));
+        }
+        occupied.add(McntDefs.packCreativeTabSlot(0, 7)); // simulate pre-occupied TOP:7
+        long s1 = McntDefs.allocateCreativeTabSlot(occupied);
+        long s2 = McntDefs.allocateCreativeTabSlot(occupied);
+        long s3 = McntDefs.allocateCreativeTabSlot(occupied);
+        check(s1 == McntDefs.packCreativeTabSlot(1, 7), "first free slot is BOTTOM:7");
+        check(s2 == McntDefs.packCreativeTabSlot(0, 8), "second free slot is TOP:8");
+        check(s3 == McntDefs.packCreativeTabSlot(1, 8), "third free slot is BOTTOM:8");
+
+        // 4. Multi-.clot HostCoreRuntime loading with 0 items in slot 0 and rebased MSH2 in slot 1.
+        byte[] msh2Slot1 = buildSingleEntryMsh2(
+            0, Msh2ShapeReader.FACE_EAST, Msh2ShapeReader.OUTLINE,
+            new short[] { 32, 16, 16, 64, 48, 48 });
+        byte[] sec1 = buildMcntWithBlocksSoundsTabs(
+            new String[] { "modb:connector" },
+            null, null,
+            msh2Slot1,
+            "modb:click", "", 16.0f, 0,
+            "modb:tab", "itemGroup.modb.tab", 0, 10);
+        Path tmp = Files.createTempDirectory("marrow-mc264-multi-");
+        HostCoreRuntime rt = new HostCoreRuntime(new FfmNativeBackend(), tmp, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            int nextBase = rt.loadContentDefs(sec0, 0, true);
+            check(nextBase == 0, "0-item clot keeps item nextBase == 0");
+            nextBase = rt.loadContentDefs(sec1, nextBase, false);
+            check(nextBase == 0, "second 0-item clot keeps item nextBase == 0");
+            check(rt.blockDefs().length == 3
+                && "moda:node".equals(rt.blockDefs()[0].id())
+                && "moda:ghost".equals(rt.blockDefs()[1].id())
+                && "modb:connector".equals(rt.blockDefs()[2].id())
+                && rt.blockDefs()[2].defId() == 2, "multi-clot preserves slot 0 blocks and appends slot 1");
+            check(rt.soundDefs().length == 2
+                && "moda:hum".equals(rt.soundDefs()[0].id())
+                && "modb:click".equals(rt.soundDefs()[1].id())
+                && rt.soundDefs()[1].defId() == 1
+                && !rt.soundDefs()[1].isFixedRange(), "multi-clot preserves and appends sounds");
+            check(rt.creativeTabDefs().length == 2
+                && "moda:main".equals(rt.creativeTabDefs()[0].id())
+                && "modb:tab".equals(rt.creativeTabDefs()[1].id())
+                && rt.creativeTabDefs()[1].defId() == 1, "multi-clot preserves and appends creative tabs");
+            Msh2ShapeReader sr = rt.shapeReader();
+            check(sr.lookupOutline(0, Msh2ShapeReader.STATE_DEFAULT) != null
+                && sr.lookupOutline(0, Msh2ShapeReader.STATE_DEFAULT)[0][0] == 3.0 / 16.0,
+                "multi-clot keeps slot 0 block 0 MSHP shape");
+            check(sr.lookupOutline(1, Msh2ShapeReader.STATE_DEFAULT) != null
+                && sr.lookupOutline(1, Msh2ShapeReader.STATE_DEFAULT).length == 0,
+                "multi-clot keeps slot 0 block 1 empty MSHP shape");
+            check(sr.hasPerStateShape(2), "multi-clot rebases slot 1 per-state MSH2 to defId 2");
+            check(sr.lookupExact(2, Msh2ShapeReader.FACE_EAST, Msh2ShapeReader.OUTLINE) != null
+                && sr.lookupExact(2, Msh2ShapeReader.FACE_EAST, Msh2ShapeReader.OUTLINE)[0][0] == 0.5,
+                "multi-clot rebased FACE_EAST shape matches");
+            check(sr.lookupExact(2, Msh2ShapeReader.FACE_WEST, Msh2ShapeReader.OUTLINE) == null,
+                "lookupExact does not fall back");
+            int[] keys = sr.stateKeysForBlock(2);
+            check(keys.length == 1 && keys[0] == Msh2ShapeReader.FACE_EAST, "stateKeysForBlock returns [FACE_EAST]");
+
+            // Replace resets prior tables and shapes cleanly.
+            byte[] emptySec = buildMcntWithBlocksSoundsTabs(
+                new String[0], null, null, null, null, null, 0.0f, 0, null, null, 0, 0);
+            rt.loadContentDefs(emptySec, 0);
+            check(rt.blockDefs().length == 0 && rt.soundDefs().length == 0
+                && rt.creativeTabDefs().length == 0 && rt.shapeReader().entryCount() == 0,
+                "loadContentDefs(..., 0) resets blocks, sounds, tabs, and shapes");
+        } finally {
+            rt.shutdown();
+            Files.walk(tmp).sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (java.io.IOException ignored) {}
+            });
+        }
+        expectIae(() -> Msh2ShapeReader.merge(mshpOnly, mshpOnly, -1), "negative merge offset");
+        Msh2ShapeReader hi = Msh2ShapeReader.parse(buildSingleEntryMsh2(0xFFFFFFFF, 0, 0, null));
+        expectIae(() -> Msh2ShapeReader.merge(Msh2ShapeReader.empty(), hi, 1), "merge block_idx overflow");
+    }
+
+    private static void testMc264AdapterRegistrationContract(Path adapterClass, ClassModel am) throws Exception {
+        // #170: onRegisterEntityRenderers must not use a deduplicated invokedynamic method reference.
+        boolean foundOnReg = false;
+        boolean sawIndy = false;
+        boolean sawFactoryCall = false;
+        Set<String> allRefs = new java.util.HashSet<>();
+        for (java.lang.classfile.MethodModel mm : am.methods()) {
+            boolean isOnReg = "onRegisterEntityRenderers".equals(mm.methodName().stringValue());
+            if (isOnReg) {
+                foundOnReg = true;
+            }
+            if (mm.code().isPresent()) {
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (isOnReg && ce instanceof java.lang.classfile.instruction.InvokeDynamicInstruction) {
+                        sawIndy = true;
+                    }
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                        String ref = ii.owner().asInternalName() + "." + ii.name().stringValue();
+                        allRefs.add(ref);
+                        if (isOnReg && "newNoopEntityRendererProvider".equals(ii.name().stringValue())) {
+                            sawFactoryCall = true;
+                        }
+                    } else if (ce instanceof java.lang.classfile.instruction.FieldInstruction fi) {
+                        allRefs.add(fi.owner().asInternalName() + "." + fi.name().stringValue());
+                    }
+                }
+            }
+        }
+        check(foundOnReg && !sawIndy && sawFactoryCall,
+            "onRegisterEntityRenderers allocates via newNoopEntityRendererProvider with zero invokedynamic");
+        // #161 and #162 wiring checks on compiled Mc264Adapter bytecode.
+        check(allRefs.contains("com/marrow/mc264/MarrowBlock.toVoxelShape"), "Mc264Adapter calls MarrowBlock.toVoxelShape");
+        check(allRefs.contains("net/minecraft/core/registries/BuiltInRegistries.SOUND_EVENT"),
+            "Mc264Adapter accesses BuiltInRegistries.SOUND_EVENT");
+        check(allRefs.contains("net/minecraft/sounds/SoundEvent.createVariableRangeEvent"),
+            "Mc264Adapter calls SoundEvent.createVariableRangeEvent");
+        check(allRefs.contains("net/minecraft/sounds/SoundEvent.createFixedRangeEvent"),
+            "Mc264Adapter calls SoundEvent.createFixedRangeEvent");
+        check(allRefs.contains("net/minecraft/core/registries/BuiltInRegistries.CREATIVE_MODE_TAB"),
+            "Mc264Adapter accesses BuiltInRegistries.CREATIVE_MODE_TAB");
+        check(allRefs.contains("net/minecraft/world/item/CreativeModeTab.builder"),
+            "Mc264Adapter calls CreativeModeTab.builder");
+
+        Path blockClass = adapterClass.resolveSibling("MarrowBlock.class");
+        if (Files.isRegularFile(blockClass)) {
+            ClassModel bm = ClassFile.of().parse(Files.readAllBytes(blockClass));
+            Set<String> names = new java.util.HashSet<>();
+            for (java.lang.classfile.MethodModel mm : bm.methods()) {
+                names.add(mm.methodName().stringValue());
+            }
+            check(names.contains("getShape") && names.contains("getCollisionShape") && names.contains("getOcclusionShape"),
+                "MarrowBlock overrides getShape, getCollisionShape, and getOcclusionShape");
+        }
+
+        // Verify newNoopEntityRendererProvider executes a fresh `new MarrowNoopRendererProvider()`
+        // (no cached singleton field and no invokedynamic).
+        boolean factoryAllocatesFresh = false;
+        boolean factoryReadsStaticOrIndy = false;
+        for (java.lang.classfile.MethodModel mm : am.methods()) {
+            if ("newNoopEntityRendererProvider".equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.NewObjectInstruction noi
+                        && "com/marrow/mc264/Mc264Adapter$MarrowNoopRendererProvider"
+                            .equals(noi.className().asInternalName())) {
+                        factoryAllocatesFresh = true;
+                    } else if (ce instanceof java.lang.classfile.instruction.FieldInstruction
+                        || ce instanceof java.lang.classfile.instruction.InvokeDynamicInstruction) {
+                        factoryReadsStaticOrIndy = true;
+                    }
+                }
+            }
+        }
+        check(factoryAllocatesFresh && !factoryReadsStaticOrIndy,
+            "newNoopEntityRendererProvider allocates a fresh MarrowNoopRendererProvider with no static cache");
+
+        // #170 runtime identity check: instantiate the real provider class twice against 26.4.1's
+        // EntityRendererProvider interface without triggering unrelated Mc264Adapter.<clinit> deps.
+        String cp = System.getenv("MARROW_MC264_CP");
+        if (cp != null && !cp.isBlank()) {
+            List<java.net.URL> urls = new ArrayList<>();
+            Path agentJar = Path.of("host", "build", "marrow-agent-core.jar");
+            if (Files.isRegularFile(agentJar)) {
+                urls.add(agentJar.toUri().toURL());
+            }
+            for (String part : cp.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+                if (!part.isBlank()) {
+                    Path p = Path.of(part.trim());
+                    if (Files.exists(p)) {
+                        urls.add(p.toUri().toURL());
+                    }
+                }
+            }
+            try (java.net.URLClassLoader cl = new java.net.URLClassLoader(
+                urls.toArray(java.net.URL[]::new), ClassLoader.getPlatformClassLoader())) {
+                Class<?> iface = Class.forName(
+                    "net.minecraft.client.renderer.entity.EntityRendererProvider", true, cl);
+                Class<?> provCls = Class.forName(
+                    "com.marrow.mc264.Mc264Adapter$MarrowNoopRendererProvider", true, cl);
+                java.lang.reflect.Constructor<?> ctor = provCls.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                Object p1 = ctor.newInstance();
+                Object p2 = ctor.newInstance();
+                check(iface.isInstance(p1) && iface.isInstance(p2) && p1 != p2,
+                    "MarrowNoopRendererProvider produces distinct EntityRendererProvider instances (p1 != p2)");
+            }
+        }
+    }
+
     private static Path findMc264Jar() {
         String env = System.getenv("MARROW_MC264_JAR");
         if (env != null && !env.isBlank()) {
@@ -1619,8 +2089,10 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 14, "expected 14 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 26, "expected 26 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 15, "expected 15 dedicated-server target classes, got " + serverTargets.size());
+        check(clientTargets.size() == 27, "expected 27 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATIVE_MODE_TAB, true), "server targets CreativeModeTab");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATIVE_MODE_TAB, false), "client targets CreativeModeTab");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER, true), "server targets Player");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER, false), "client targets Player");
         check(HostCoreRuntime.EV_FLAG_ENTITY_INTERACT == (1 << 5), "EV_FLAG_ENTITY_INTERACT is bit 5");
@@ -1661,6 +2133,7 @@ public final class Mc264HooksTest {
         check(HostAbi.MC_26_4_1 == 260401, "MC_26_4_1 == 260401");
         testDecodeBlocksFromMcnt();
         testDecodeEntitySeatsFromMcnt();
+        testShapesSoundsTabsAndMultiClot();
         testVersionPolicy();
         testHeadlessSdl3Synthetic();
         Path tmpGame = Files.createTempDirectory("marrow-mc264-test-");
@@ -1804,6 +2277,7 @@ public final class Mc264HooksTest {
                     check(exported.contains(sig), "Mc264Adapter exports public static " + sig);
                 }
             }
+            testMc264AdapterRegistrationContract(adapterClass, am);
         }
         testHostWiringMatchesSchema(adapterClass);
         int sdlVerified = testHeadlessSdl3RealJar(jarPath);

@@ -769,6 +769,8 @@ public final class HostCoreRuntime {
     private volatile ItemDef88[] itemDefs = new ItemDef88[0];
     private volatile McntDefs.EntityDef[] entityDefs = new McntDefs.EntityDef[0];
     private volatile McntDefs.EffectDef[] effectDefs = new McntDefs.EffectDef[0];
+    private volatile McntDefs.SoundDef[] soundDefs = new McntDefs.SoundDef[0];
+    private volatile McntDefs.CreativeTabDef[] creativeTabDefs = new McntDefs.CreativeTabDef[0];
     private volatile Map<Long, ItemDef88> itemDefsByHash = Collections.emptyMap();
 
     private volatile Path worldDir;
@@ -2900,6 +2902,15 @@ public final class HostCoreRuntime {
      *         {@code baseDefIndex} if the section was empty, invalid, or failed to parse.
      */
     public int loadContentDefs(byte[] mcntRaw, int baseDefIndex) {
+        return loadContentDefs(mcntRaw, baseDefIndex, baseDefIndex == 0);
+    }
+
+    /**
+     * Loads content tables and optional {@code MSH2}/{@code MSHP} block shapes from one
+     * {@code MCNT} section, keeping {@code replaceExisting} independent of {@code baseDefIndex}
+     * so an earlier {@code .clot} with zero items does not get wiped by the next {@code .clot}.
+     */
+    int loadContentDefs(byte[] mcntRaw, int baseDefIndex, boolean replaceExisting) {
         if (baseDefIndex < 0) {
             throw new IllegalArgumentException("baseDefIndex must be non-negative: " + baseDefIndex);
         }
@@ -2909,9 +2920,19 @@ public final class HostCoreRuntime {
         if (Xxh64.le32(mcntRaw, 0) != ItemDef88.MCNT_MAGIC) {
             return baseDefIndex;
         }
+        if (replaceExisting) {
+            this.blockDefs = new McntDefs.BlockDef[0];
+            this.entityDefs = new McntDefs.EntityDef[0];
+            this.effectDefs = new McntDefs.EffectDef[0];
+            this.soundDefs = new McntDefs.SoundDef[0];
+            this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
+            this.shapeReader = Msh2ShapeReader.empty();
+        }
         int nextBase = baseDefIndex;
+        int blockBase = this.blockDefs.length;
+        boolean blocksParsed = false;
         try {
-            McntDefs.BlockDef[] prevBlocks = baseDefIndex == 0 ? new McntDefs.BlockDef[0] : this.blockDefs;
+            McntDefs.BlockDef[] prevBlocks = this.blockDefs;
             McntDefs.BlockDef[] decodedBlocks = McntDefs.decodeBlocksFromMcnt(mcntRaw, prevBlocks.length);
             if (prevBlocks.length == 0) {
                 this.blockDefs = decodedBlocks;
@@ -2920,18 +2941,22 @@ public final class HostCoreRuntime {
                 System.arraycopy(decodedBlocks, 0, merged, prevBlocks.length, decodedBlocks.length);
                 this.blockDefs = merged;
             }
+            blocksParsed = true;
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_BLOCK_PARSE_FAIL", "Failed parsing MCNT block table: " + e.getMessage());
         }
         try {
             ItemDef88[] decoded = ItemDef88.decodeTableFromMcnt(mcntRaw, baseDefIndex);
-            installItemDefs(decoded, baseDefIndex == 0);
+            installItemDefs(decoded, replaceExisting);
             nextBase = baseDefIndex + decoded.length;
         } catch (IllegalArgumentException e) {
+            if (replaceExisting) {
+                installItemDefs(null, true);
+            }
             diagRing.warn("MCNT_ITEM_PARSE_FAIL", "Failed parsing MCNT item table: " + e.getMessage());
         }
         try {
-            McntDefs.EntityDef[] prevEntities = baseDefIndex == 0 ? new McntDefs.EntityDef[0] : this.entityDefs;
+            McntDefs.EntityDef[] prevEntities = this.entityDefs;
             McntDefs.EntityDef[] decodedEntities = McntDefs.parseEntities(mcntRaw, prevEntities.length);
             if (prevEntities.length == 0) {
                 this.entityDefs = decodedEntities;
@@ -2944,7 +2969,7 @@ public final class HostCoreRuntime {
             diagRing.warn("MCNT_ENTITY_PARSE_FAIL", "Failed parsing MCNT entity table: " + e.getMessage());
         }
         try {
-            McntDefs.EffectDef[] prevEffects = baseDefIndex == 0 ? new McntDefs.EffectDef[0] : this.effectDefs;
+            McntDefs.EffectDef[] prevEffects = this.effectDefs;
             McntDefs.EffectDef[] decodedEffects = McntDefs.parseEffects(mcntRaw, prevEffects.length);
             if (prevEffects.length == 0) {
                 this.effectDefs = decodedEffects;
@@ -2957,12 +2982,40 @@ public final class HostCoreRuntime {
             diagRing.warn("MCNT_EFFECT_PARSE_FAIL", "Failed parsing MCNT effect table: " + e.getMessage());
         }
         try {
-            Msh2ShapeReader shapes = Msh2ShapeReader.parseFromMcnt(mcntRaw);
-            if (shapes != null) {
-                this.shapeReader = shapes;
+            McntDefs.SoundDef[] prevSounds = this.soundDefs;
+            McntDefs.SoundDef[] decodedSounds = McntDefs.parseSounds(mcntRaw, prevSounds.length);
+            if (prevSounds.length == 0) {
+                this.soundDefs = decodedSounds;
+            } else if (decodedSounds.length > 0) {
+                McntDefs.SoundDef[] merged = java.util.Arrays.copyOf(prevSounds, prevSounds.length + decodedSounds.length);
+                System.arraycopy(decodedSounds, 0, merged, prevSounds.length, decodedSounds.length);
+                this.soundDefs = merged;
             }
         } catch (IllegalArgumentException e) {
-            diagRing.warn("MCNT_SHAPE_PARSE_FAIL", "Failed parsing MCNT shapes: " + e.getMessage());
+            diagRing.warn("MCNT_SOUND_PARSE_FAIL", "Failed parsing MCNT sound table: " + e.getMessage());
+        }
+        try {
+            McntDefs.CreativeTabDef[] prevTabs = this.creativeTabDefs;
+            McntDefs.CreativeTabDef[] decodedTabs = McntDefs.parseCreativeTabs(mcntRaw, prevTabs.length);
+            if (prevTabs.length == 0) {
+                this.creativeTabDefs = decodedTabs;
+            } else if (decodedTabs.length > 0) {
+                McntDefs.CreativeTabDef[] merged = java.util.Arrays.copyOf(prevTabs, prevTabs.length + decodedTabs.length);
+                System.arraycopy(decodedTabs, 0, merged, prevTabs.length, decodedTabs.length);
+                this.creativeTabDefs = merged;
+            }
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_CREATIVE_TAB_PARSE_FAIL", "Failed parsing MCNT creative tab table: " + e.getMessage());
+        }
+        if (blocksParsed) {
+            try {
+                Msh2ShapeReader shapes = Msh2ShapeReader.parseAllFromMcnt(mcntRaw);
+                if (shapes != null) {
+                    this.shapeReader = Msh2ShapeReader.merge(this.shapeReader, shapes, blockBase);
+                }
+            } catch (IllegalArgumentException e) {
+                diagRing.warn("MCNT_SHAPE_PARSE_FAIL", "Failed parsing MCNT shapes: " + e.getMessage());
+            }
         }
         this.hasContentDefs = true;
         this.contentLoaded = true;
@@ -3007,13 +3060,15 @@ public final class HostCoreRuntime {
         }
         List<Path> clots = activeClotPaths();
         int nextBase = 0;
+        boolean replace = true;
         for (int i = 0; i < clots.size(); i++) {
             Path clot = clots.get(i);
             try {
                 byte[] sec = ClotReader.readSection(clot, SECT_CONTENT_DEFS);
                 if (sec != null && sec.length >= ItemDef88.MCNT_HEADER_BYTES
                     && Xxh64.le32(sec, 0) == ItemDef88.MCNT_MAGIC) {
-                    nextBase = loadContentDefs(sec, nextBase);
+                    nextBase = loadContentDefs(sec, nextBase, replace);
+                    replace = false;
                 }
             } catch (IOException | IllegalArgumentException e) {
                 diagRing.warn("CLOT_MCNT_READ_FAIL", "Failed reading MCNT from " + clot + ": " + e.getMessage());
@@ -5738,6 +5793,8 @@ public final class HostCoreRuntime {
     public ItemDef88[] itemDefs() { return itemDefs.clone(); }
     public McntDefs.EntityDef[] entityDefs() { return entityDefs.clone(); }
     public McntDefs.EffectDef[] effectDefs() { return effectDefs.clone(); }
+    public McntDefs.SoundDef[] soundDefs() { return soundDefs.clone(); }
+    public McntDefs.CreativeTabDef[] creativeTabDefs() { return creativeTabDefs.clone(); }
     public PortMirrorContainer.Store portStore() { return portStore; }
     public InputDpiNormalizer inputNormalizer() { return inputNormalizer; }
     public RenderFrameSync renderFrameSync() { return renderFrameSync; }

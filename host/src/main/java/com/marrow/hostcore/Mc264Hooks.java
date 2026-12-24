@@ -40,6 +40,7 @@ public final class Mc264Hooks {
     public static final String CLS_PLAYER = "net/minecraft/world/entity/player/Player";
     public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
+    public static final String CLS_CREATIVE_MODE_TAB = "net/minecraft/world/item/CreativeModeTab";
     public static final String CLS_ABSTRACT_CONTAINER_MENU = "net/minecraft/world/inventory/AbstractContainerMenu";
     public static final String CLS_SERVER_COMMON_NET = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
     public static final String CLS_CLIENT_COMMON_NET = "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl";
@@ -177,6 +178,14 @@ public final class Mc264Hooks {
                 ADAPTER, "onPlayerLeave",
                 "(Lnet/minecraft/server/level/ServerPlayer;)V",
                 Arg.aload(1))
+        )),
+        Map.entry(CLS_CREATIVE_MODE_TAB, List.of(
+            Hook.tail(
+                "buildContents",
+                "(Lnet/minecraft/world/item/CreativeModeTab$ItemDisplayParameters;)V",
+                ADAPTER, "onBuildCreativeTabContents",
+                "(Lnet/minecraft/world/item/CreativeModeTab;Lnet/minecraft/world/item/CreativeModeTab$ItemDisplayParameters;)V",
+                Arg.THIS, Arg.aload(1))
         ))
     );
 
