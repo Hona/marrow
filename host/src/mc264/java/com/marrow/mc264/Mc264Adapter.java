@@ -55,6 +55,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static volatile Mc264Adapter active;
 
     private final HostCoreRuntime runtime;
+    private final RenderpearlWorldBridge worldBridge = new RenderpearlWorldBridge();
     private volatile Minecraft client;
     private volatile MinecraftServer server;
     private volatile boolean marrowScreenOpen;
@@ -71,6 +72,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public HostCoreRuntime runtime() {
         return runtime;
+    }
+
+    /** Returns the canonical {@code Renderpearl} / {@code MRHI} world-render bridge. */
+    public RenderpearlWorldBridge worldBridge() {
+        return worldBridge;
     }
 
     public Minecraft client() {
@@ -109,6 +115,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public void uninstall() {
         runtime.setServerCommandListener(null);
         runtime.setClientCommandListener(null);
+        worldBridge.close();
         marrowScreenOpen = false;
         if (active == this) {
             active = null;
@@ -457,12 +464,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null) {
             return;
         }
+        ad.worldBridge.close();
         ad.runtime.shutdown();
     }
 
     public static void onFrameBegin() {
         Mc264Adapter ad = active;
         if (ad != null) {
+            ad.worldBridge.syncCamera(ad.client, ad.runtime.renderFrameSync());
             ad.runtime.onFrameBegin(ad.client);
         }
     }
@@ -470,7 +479,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public static void onWorldPost() {
         Mc264Adapter ad = active;
         if (ad != null) {
+            Minecraft mc = ad.client;
+            ad.worldBridge.syncCamera(mc, ad.runtime.renderFrameSync());
+            ad.runtime.flushRenderToHostFrame();
+            int instOut = ad.runtime.dispatchIfActive(HostAbi.HOOK_WORLD_RENDER_INSTANCED);
+            if (instOut != 0) {
+                ad.runtime.syncClientOutputs(instOut);
+            }
             ad.runtime.onWorldPost();
+            ad.worldBridge.flushWorldPost(mc, ad.runtime);
         }
     }
 
@@ -484,7 +501,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public static void onGuiExtract(Gui gui, boolean renderLevel, boolean hideGui) {
         Mc264Adapter ad = active;
         if (ad != null && !hideGui) {
-            ad.runtime.onHud2d(gui, 0.0f, HostAbi.MC_26_4_1);
+            Minecraft mc = ad.client;
+            float pt = (mc != null && mc.getDeltaTracker() != null)
+                ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
+                : 0.0f;
+            ad.runtime.onHud2d(gui, pt, HostAbi.MC_26_4_1);
         }
     }
 

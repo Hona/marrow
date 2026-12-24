@@ -28,6 +28,27 @@ pub const MRHI_HEADER_BYTES: u64 = 16u64
 /// Byte size of each `MRHI` command record header.
 pub const MRHI_RECORD_HEADER_BYTES: u64 = 8u64
 
+/// Reserved `MRHI` texture-view handle for Minecraft's active main color target.
+pub const MRHI_HANDLE_MAIN_COLOR: u64 = 1u64
+/// Reserved `MRHI` texture-view handle for Minecraft's active main depth/stencil target.
+pub const MRHI_HANDLE_MAIN_DEPTH: u64 = 2u64
+/// Reserved `MRHI` uniform-buffer handle for the host-updated 128-byte `std140` frame UBO.
+pub const MRHI_HANDLE_FRAME_UBO: u64 = 3u64
+/// Reserved `MRHI` sampler handle for clamp-to-edge nearest filtering.
+pub const MRHI_HANDLE_SAMPLER_NEAREST: u64 = 4u64
+/// Reserved `MRHI` sampler handle for clamp-to-edge linear filtering.
+pub const MRHI_HANDLE_SAMPLER_LINEAR: u64 = 5u64
+/// Lowest handle ID valid for mod- or runtime-owned `MRHI` resources (`0..15` are reserved).
+pub const MRHI_FIRST_USER_HANDLE: u64 = 16u64
+/// Byte size of the host-managed `std140` frame UBO bound at `MRHI_HANDLE_FRAME_UBO`.
+pub const MRHI_FRAME_UBO_BYTES: u64 = 128u64
+
+/// Returns `true` when `handle` lies in the reserved host range (`0..MRHI_FIRST_USER_HANDLE`).
+@budget(max_heap_allocs: 0)
+pub fn is_reserved_mrhi_handle(handle: u64) -> bool {
+    handle < MRHI_FIRST_USER_HANDLE
+}
+
 /// Opcode: `write_buffer(dst, data)`.
 pub const CMD_WRITE_BUFFER: u16 = 1u16
 /// Opcode: `copy_buffer(src, dst)`.
