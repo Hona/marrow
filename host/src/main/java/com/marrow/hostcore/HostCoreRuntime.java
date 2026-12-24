@@ -3820,6 +3820,7 @@ public final class HostCoreRuntime {
      */
     public void onBeforeWorldLoad() {
         discardPendingChunkIngestRecords(true);
+        clearPortMirrorRing();
     }
 
     /** Handles world load and dispatches {@code HOOK_WORLD_LOAD}. */
@@ -6380,6 +6381,14 @@ public final class HostCoreRuntime {
         return (activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L;
     }
 
+    /**
+     * Returns {@code true} when any enabled, non-quarantined mod holds {@link HostAbi#CAP_WORLD_READ}
+     * or {@link HostAbi#CAP_WORLD_WRITE}, so vanilla container ports must be mirrored.
+     */
+    public boolean isPortMirrorActive() {
+        return (activeCapsMask & (HostAbi.CAP_WORLD_READ | HostAbi.CAP_WORLD_WRITE)) != 0L;
+    }
+
     /** Returns {@code true} on a client when any enabled, non-quarantined mod holds {@link HostAbi#CAP_HUD}. */
     public boolean isHudMirrorActive() {
         return !isDedicatedServer() && (activeCapsMask & HostAbi.CAP_HUD) != 0L;
@@ -6835,6 +6844,24 @@ public final class HostCoreRuntime {
     public boolean publishPortMirrorSync(
         int dim, int face, int kind, long pos64, long generation, int flags, PortMirrorContainer.Slot[] slots
     ) {
+        return publishPortMirrorSyncInternal(dim, face, kind, pos64, generation, flags, slots, true);
+    }
+
+    /**
+     * Backpressure-friendly variant of {@link #publishPortMirrorSync} for callers that retain and
+     * retry unpushed entries. Returns {@code false} without incrementing the ring drop counter or
+     * emitting {@code PORT_MIRROR_RING_FULL} when the ring currently lacks free space.
+     */
+    public boolean tryPublishPortMirrorSync(
+        int dim, int face, int kind, long pos64, long generation, int flags, PortMirrorContainer.Slot[] slots
+    ) {
+        return publishPortMirrorSyncInternal(dim, face, kind, pos64, generation, flags, slots, false);
+    }
+
+    private boolean publishPortMirrorSyncInternal(
+        int dim, int face, int kind, long pos64, long generation, int flags,
+        PortMirrorContainer.Slot[] slots, boolean warnOnFull
+    ) {
         if (shutdownDone || !PortMirrorContainer.isValidSide(face)) {
             return false;
         }
@@ -6847,10 +6874,10 @@ public final class HostCoreRuntime {
         boolean pushed;
         if (!offHeapAddressesReady && !offHeapRebindFailed) {
             synchronized (ringRebindLock) {
-                pushed = enqueuePortMirrorLocked(payload);
+                pushed = enqueuePortMirrorLocked(payload, warnOnFull);
             }
         } else {
-            pushed = enqueuePortMirrorLocked(payload);
+            pushed = enqueuePortMirrorLocked(payload, warnOnFull);
         }
         if (pushed && initialized && backend.isBound() && portMirrorPublishPending) {
             publishPortMirrorRingIfNeeded();
@@ -6904,7 +6931,7 @@ public final class HostCoreRuntime {
         return DualSpscRing.initialize(region, PORT_MIRROR_RING_CAPACITY);
     }
 
-    private boolean enqueuePortMirrorLocked(byte[] record) {
+    private boolean enqueuePortMirrorLocked(byte[] record, boolean warnOnFull) {
         synchronized (portMirrorLock) {
             if (shutdownDone) {
                 return false;
@@ -6913,8 +6940,14 @@ public final class HostCoreRuntime {
             if (ring == null) {
                 return false;
             }
+            if (!warnOnFull) {
+                long needed = (long) DualSpscRing.RECORD_PREFIX_BYTES + (long) record.length;
+                if (ring.freeBytes() < needed) {
+                    return false;
+                }
+            }
             boolean pushed = ring.tryPush(record, 0, record.length);
-            if (!pushed) {
+            if (!pushed && warnOnFull) {
                 diagRing.warn("PORT_MIRROR_RING_FULL", "Dropped CMD_PORT_MIRROR_SYNC snapshot len=" + record.length);
             }
             return pushed;

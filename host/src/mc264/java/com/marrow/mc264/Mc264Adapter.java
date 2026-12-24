@@ -88,9 +88,15 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Prediction;
 import net.minecraft.world.Container;
+import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.WorldlyContainer;
+import net.minecraft.world.WorldlyContainerHolder;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
+import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
@@ -319,7 +325,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private Map<Integer, ParticleType<?>> particleByHash32;
     private int particleIndexRegistrySize = -1;
     private final HashMap<Long, SoundInstance> activeSoundVoices = new HashMap<>();
+    private static final int MAX_PORT_REMOVALS_PER_DRAIN = 1024;
+    private static final int MAX_PORT_SYNCS_PER_DRAIN = 512;
     private long portMirrorGen;
+    private final PortMirrorContainer.SyncTracker portSync = new PortMirrorContainer.SyncTracker();
+    private volatile boolean serverWorldLoaded;
+    private boolean warnedPortSyncOverflow;
     private int mirrorTick;
     private final HashMap<MenuType<?>, Long> menuTypeHashes = new HashMap<>();
     private final ConcurrentHashMap<Item, Long> itemHashes = new ConcurrentHashMap<>();
@@ -2730,32 +2741,172 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return slots;
     }
 
-    private void reconcilePortMirror(int dim, int x, int y, int z, int face, Direction dir, Container container) {
-        if (!PortMirrorContainer.isValidSide(face)) {
-            return;
-        }
-        long pos64 = WorldEventGate.packBlockPos(x, y, z);
-        if (container == null) {
-            runtime.publishPortMirrorSync(
-                dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64,
-                ++portMirrorGen, HostCoreRuntime.PORT_SYNC_FLAG_REMOVE, null
+    private boolean shouldTrackContainerPorts() {
+        return runtime.isPortMirrorActive()
+            || (!runtime.isInitialized() && !runtime.isShutdown() && runtime.backend().isBound());
+    }
+
+    private void markDirtyChecked(int dim, long pos64) {
+        if (!portSync.markDirty(dim, pos64) && !warnedPortSyncOverflow) {
+            warnedPortSyncOverflow = true;
+            runtime.diagnostics().warn(
+                "PORT_MIRROR_QUEUE_FULL",
+                "Vanilla container port dirty queue reached cap=" + PortMirrorContainer.MAX_PORTS
+                    + "; a full rescan is scheduled once queued entries drain"
             );
+        }
+    }
+
+    private static BlockPos connectedChestPartner(BlockPos pos, BlockState state) {
+        if (pos == null || state == null || !(state.getBlock() instanceof ChestBlock)) {
+            return null;
+        }
+        if (!state.hasProperty(ChestBlock.TYPE) || state.getValue(ChestBlock.TYPE) == ChestType.SINGLE) {
+            return null;
+        }
+        return pos.relative(ChestBlock.getConnectedDirection(state));
+    }
+
+    private void markContainerPortDirty(int dim, BlockPos pos, BlockState state) {
+        if (pos == null) {
             return;
         }
-        int[] indices = accessibleSlots(container, dir);
-        int count = Math.min(indices.length, PortMirrorContainer.MAX_SLOTS_PER_PORT);
+        markDirtyChecked(dim, WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ()));
+        BlockPos partner = connectedChestPartner(pos, state);
+        if (partner != null) {
+            markDirtyChecked(dim, WorldEventGate.packBlockPos(partner.getX(), partner.getY(), partner.getZ()));
+        }
+    }
+
+    private void enqueueChunkContainers(int dim, LevelChunk chunk) {
+        if (chunk == null || chunk.isEmpty()) {
+            return;
+        }
+        Map<BlockPos, BlockEntity> bes = chunk.getBlockEntities();
+        if (bes.isEmpty()) {
+            return;
+        }
+        for (BlockEntity be : bes.values()) {
+            if (be instanceof Container && !be.isRemoved()) {
+                markContainerPortDirty(dim, be.getBlockPos(), be.getBlockState());
+            }
+        }
+    }
+
+    private void enqueueCrossChunkChestPartners(int dim, LevelChunk chunk, int cx, int cz) {
+        if (chunk == null || chunk.isEmpty() || !serverWorldLoaded || !shouldTrackContainerPorts()) {
+            return;
+        }
+        Map<BlockPos, BlockEntity> bes = chunk.getBlockEntities();
+        if (bes.isEmpty()) {
+            return;
+        }
+        for (BlockEntity be : bes.values()) {
+            if (be instanceof ChestBlockEntity) {
+                BlockPos partner = connectedChestPartner(be.getBlockPos(), be.getBlockState());
+                if (partner != null && ((partner.getX() >> 4) != cx || (partner.getZ() >> 4) != cz)) {
+                    markDirtyChecked(dim, WorldEventGate.packBlockPos(partner.getX(), partner.getY(), partner.getZ()));
+                }
+            }
+        }
+    }
+
+    private void scanLoadedContainerPorts(MinecraftServer srv) {
+        for (PortMirrorContainer.SyncTracker.ChunkKey ck : portSync.snapshotLoadedChunks()) {
+            ServerLevel lvl = levelForDim(ck.dim());
+            if (lvl == null) {
+                continue;
+            }
+            LevelChunk chunk = lvl.getChunkSource().getChunkNow(ck.cx(), ck.cz());
+            if (chunk != null && !chunk.isEmpty()) {
+                enqueueChunkContainers(ck.dim(), chunk);
+            }
+        }
+        // Also visit ChunkMap's public ticking/ready iterators in case chunks loaded before adapter attach.
+        for (ServerLevel lvl : srv.getAllLevels()) {
+            if (lvl == null) {
+                continue;
+            }
+            int dim = dimensionId(lvl);
+            ServerChunkCache source = lvl.getChunkSource();
+            source.chunkMap.forEachReadyToSendChunk(chunk -> enqueueChunkContainers(dim, chunk));
+            source.chunkMap.forEachBlockTickingChunk(chunk -> enqueueChunkContainers(dim, chunk));
+        }
+    }
+
+    private static Container resolveBlockContainerForSync(
+        ServerLevel lvl, LevelChunk chunk, BlockPos pos, BlockState state
+    ) {
+        if (state == null || state.isAir()) {
+            return null;
+        }
+        Block block = state.getBlock();
+        if (block instanceof WorldlyContainerHolder holder) {
+            return holder.getContainer(state, lvl, pos);
+        }
+        if (!state.hasBlockEntity()) {
+            return null;
+        }
+        BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+        if (!(be instanceof Container container) || be.isRemoved()) {
+            return null;
+        }
+        // Never call getItem() on an unopened loot container during passive sync:
+        // RandomizableContainerBlockEntity.getItem invokes unpackLootTable(null), which loses
+        // player luck and skips CriteriaTriggers.GENERATE_LOOT.
+        if (be instanceof RandomizableContainer rc && rc.getLootTable() != null) {
+            return null;
+        }
+        if (be instanceof ChestBlockEntity && block instanceof ChestBlock chestBlock) {
+            BlockPos partnerPos = connectedChestPartner(pos, state);
+            if (partnerPos != null) {
+                LevelChunk partnerChunk = lvl.getChunkSource().getChunkNow(
+                    partnerPos.getX() >> 4, partnerPos.getZ() >> 4
+                );
+                if (partnerChunk == null || partnerChunk.isEmpty()) {
+                    // Do not force-load an unloaded neighbor chunk; publish this half until it loads.
+                    return container;
+                }
+                BlockEntity partnerBe = partnerChunk.getBlockEntity(partnerPos, LevelChunk.EntityCreationType.CHECK);
+                if (partnerBe instanceof RandomizableContainer prc && prc.getLootTable() != null) {
+                    return null;
+                }
+                Container combined = ChestBlock.getContainer(chestBlock, state, lvl, pos, true);
+                if (combined != null) {
+                    return combined;
+                }
+            }
+        }
+        return container;
+    }
+
+    private boolean publishPortFace(
+        int dim, long pos64, int face, Direction dir, Container container, int[] indices, boolean warnOnFull
+    ) {
+        if (container == null) {
+            long gen = ++portMirrorGen;
+            return warnOnFull
+                ? runtime.publishPortMirrorSync(
+                    dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64,
+                    gen, HostCoreRuntime.PORT_SYNC_FLAG_REMOVE, null)
+                : runtime.tryPublishPortMirrorSync(
+                    dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64,
+                    gen, HostCoreRuntime.PORT_SYNC_FLAG_REMOVE, null);
+        }
+        int rawCount = indices != null ? indices.length : container.getContainerSize();
+        int count = Math.min(rawCount, PortMirrorContainer.MAX_SLOTS_PER_PORT);
+        int emptyCap = Math.min(container.getMaxStackSize(), Item.DEFAULT_MAX_STACK_SIZE);
         PortMirrorContainer.Slot[] snap = new PortMirrorContainer.Slot[count];
         for (int i = 0; i < count; i++) {
-            int slotIdx = indices[i];
+            int slotIdx = indices != null ? indices[i] : i;
             ItemStack cur = container.getItem(slotIdx);
             if (cur.isEmpty()) {
                 snap[i] = PortMirrorContainer.Slot.item(
-                    i, PortMirrorContainer.PORT_DIR_BOTH, 0L, 0L, container.getMaxStackSize(), 0
+                    i, PortMirrorContainer.PORT_DIR_BOTH, 0L, 0L, emptyCap, 0
                 );
                 continue;
             }
-            Identifier key = BuiltInRegistries.ITEM.getKey(cur.getItem());
-            long hash = key != null ? Xxh64.hash(key.toString()) : 0L;
+            long hash = itemHash(cur.getItem());
             int cap = Math.min(container.getMaxStackSize(cur), cur.getMaxStackSize());
             boolean hasPatch = !cur.getComponentsPatch().isEmpty();
             int metaId = hasPatch ? ComponentInternBridge.META_ID_INVALID : ComponentInternBridge.META_ID_EMPTY;
@@ -2769,9 +2920,217 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             snap[i] = PortMirrorContainer.Slot.item(i, access, hash, cur.getCount(), cap, metaId);
         }
-        runtime.publishPortMirrorSync(
-            dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64, ++portMirrorGen, 0, snap
-        );
+        long gen = ++portMirrorGen;
+        return warnOnFull
+            ? runtime.publishPortMirrorSync(
+                dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64, gen, 0, snap)
+            : runtime.tryPublishPortMirrorSync(
+                dim, face, PortMirrorContainer.PORT_KIND_ITEM, pos64, gen, 0, snap);
+    }
+
+    private boolean removePublishedPortFaces(int dim, long pos64, int mask) {
+        if (mask == 0) {
+            return true;
+        }
+        int curMask = mask;
+        for (int bit = 0; bit <= PortMirrorContainer.FACE_COUNT; bit++) {
+            int flag = 1 << bit;
+            if ((curMask & flag) == 0) {
+                continue;
+            }
+            int face = PortMirrorContainer.faceFromBitIndex(bit);
+            if (!publishPortFace(dim, pos64, face, null, null, null, false)) {
+                portSync.setPublishedMask(dim, pos64, curMask);
+                return false;
+            }
+            curMask &= ~flag;
+        }
+        portSync.setPublishedMask(dim, pos64, 0);
+        return true;
+    }
+
+    private static final int PORT_SYNC_OK = 0;
+    private static final int PORT_SYNC_RING_FULL = 1;
+    private static final int PORT_SYNC_DEFER = 2;
+
+    private int publishContainerPortAt(int dim, long pos64) {
+        int prevMask = portSync.publishedMask(dim, pos64);
+        ServerLevel lvl = levelForDim(dim);
+        if (lvl == null) {
+            return removePublishedPortFaces(dim, pos64, prevMask) ? PORT_SYNC_OK : PORT_SYNC_RING_FULL;
+        }
+        int x = WorldEventGate.unpackX(pos64);
+        int y = WorldEventGate.unpackY(pos64);
+        int z = WorldEventGate.unpackZ(pos64);
+        int cx = x >> 4;
+        int cz = z >> 4;
+        ServerChunkCache source = lvl.getChunkSource();
+        LevelChunk chunk = source.getChunkNow(cx, cz);
+        if (chunk == null || chunk.isEmpty()) {
+            // A chunk can fire setLoaded(true) right before ChunkMap promotes it into visibleChunkMap.
+            if (portSync.isChunkLoaded(dim, cx, cz)
+                && source.chunkMap.getUpdatingChunkIfPresent(ChunkPos.pack(cx, cz)) != null) {
+                return PORT_SYNC_DEFER;
+            }
+            return removePublishedPortFaces(dim, pos64, prevMask) ? PORT_SYNC_OK : PORT_SYNC_RING_FULL;
+        }
+        BlockPos pos = new BlockPos(x, y, z);
+        BlockState state = chunk.getBlockState(pos);
+        Container container = resolveBlockContainerForSync(lvl, chunk, pos, state);
+        if (container == null) {
+            return removePublishedPortFaces(dim, pos64, prevMask) ? PORT_SYNC_OK : PORT_SYNC_RING_FULL;
+        }
+        boolean sided = container instanceof WorldlyContainer;
+        int desiredMask = sided ? PortMirrorContainer.FACE_MASK_SIDED : PortMirrorContainer.FACE_MASK_NONE;
+        int curMask = prevMask;
+        int staleMask = curMask & ~desiredMask;
+        if (staleMask != 0) {
+            for (int bit = 0; bit <= PortMirrorContainer.FACE_COUNT; bit++) {
+                int flag = 1 << bit;
+                if ((staleMask & flag) == 0) {
+                    continue;
+                }
+                if (!publishPortFace(dim, pos64, PortMirrorContainer.faceFromBitIndex(bit), null, null, null, false)) {
+                    portSync.setPublishedMask(dim, pos64, curMask);
+                    return PORT_SYNC_RING_FULL;
+                }
+                curMask &= ~flag;
+            }
+        }
+        if (sided) {
+            WorldlyContainer wc = (WorldlyContainer) container;
+            for (int face = 0; face < PortMirrorContainer.FACE_COUNT; face++) {
+                Direction dir = Direction.from3DDataValue(face);
+                int[] indices = wc.getSlotsForFace(dir);
+                int flag = 1 << face;
+                if (indices.length == 0) {
+                    if ((curMask & flag) != 0) {
+                        if (!publishPortFace(dim, pos64, face, null, null, null, false)) {
+                            portSync.setPublishedMask(dim, pos64, curMask);
+                            return PORT_SYNC_RING_FULL;
+                        }
+                        curMask &= ~flag;
+                    }
+                    continue;
+                }
+                if (!publishPortFace(dim, pos64, face, dir, container, indices, false)) {
+                    portSync.setPublishedMask(dim, pos64, curMask);
+                    return PORT_SYNC_RING_FULL;
+                }
+                curMask |= flag;
+            }
+        } else if (container.getContainerSize() <= 0) {
+            if ((curMask & PortMirrorContainer.FACE_MASK_NONE) != 0) {
+                if (!publishPortFace(dim, pos64, PortMirrorContainer.FACE_NONE, null, null, null, false)) {
+                    portSync.setPublishedMask(dim, pos64, curMask);
+                    return PORT_SYNC_RING_FULL;
+                }
+                curMask &= ~PortMirrorContainer.FACE_MASK_NONE;
+            }
+        } else {
+            if (!publishPortFace(dim, pos64, PortMirrorContainer.FACE_NONE, null, container, null, false)) {
+                portSync.setPublishedMask(dim, pos64, curMask);
+                return PORT_SYNC_RING_FULL;
+            }
+            curMask |= PortMirrorContainer.FACE_MASK_NONE;
+        }
+        portSync.setPublishedMask(dim, pos64, curMask);
+        return PORT_SYNC_OK;
+    }
+
+    private void drainDirtyContainerPorts(MinecraftServer srv) {
+        if (srv == null || !runtime.isInitialized() || runtime.isShutdown() || !serverWorldLoaded) {
+            return;
+        }
+        boolean activeNow = runtime.isPortMirrorActive();
+        if (portSync.updateActive(activeNow)) {
+            scanLoadedContainerPorts(srv);
+        }
+        if (!portSync.hasPending()) {
+            return;
+        }
+        int removed = 0;
+        while (removed < MAX_PORT_REMOVALS_PER_DRAIN) {
+            PortMirrorContainer.SyncTracker.BlockKey bk = portSync.pollRemoval();
+            if (bk == null) {
+                break;
+            }
+            int mask = portSync.publishedMask(bk.dim(), bk.pos64());
+            if (mask != 0 && !removePublishedPortFaces(bk.dim(), bk.pos64(), mask)) {
+                portSync.requeueRemoval(bk);
+                return;
+            }
+            removed++;
+        }
+        if (!activeNow) {
+            return;
+        }
+        ArrayList<PortMirrorContainer.SyncTracker.BlockKey> deferred = null;
+        int synced = 0;
+        while (synced < MAX_PORT_SYNCS_PER_DRAIN) {
+            PortMirrorContainer.SyncTracker.BlockKey bk = portSync.pollDirty();
+            if (bk == null) {
+                break;
+            }
+            int status = publishContainerPortAt(bk.dim(), bk.pos64());
+            if (status == PORT_SYNC_RING_FULL) {
+                portSync.requeueDirty(bk);
+                break;
+            }
+            if (status == PORT_SYNC_DEFER) {
+                if (deferred == null) {
+                    deferred = new ArrayList<>();
+                }
+                deferred.add(bk);
+            }
+            synced++;
+        }
+        if (deferred != null) {
+            for (PortMirrorContainer.SyncTracker.BlockKey bk : deferred) {
+                portSync.requeueDirty(bk);
+            }
+        }
+    }
+
+    private void clearContainerPortsOnStop() {
+        List<Map.Entry<PortMirrorContainer.SyncTracker.BlockKey, Integer>> published = portSync.drainAllForStop();
+        warnedPortSyncOverflow = false;
+        if (published.isEmpty() || runtime.isShutdown() || runtime.portMirrorRingAddress() == 0L) {
+            return;
+        }
+        for (Map.Entry<PortMirrorContainer.SyncTracker.BlockKey, Integer> entry : published) {
+            PortMirrorContainer.SyncTracker.BlockKey bk = entry.getKey();
+            int mask = entry.getValue().intValue();
+            for (int bit = 0; bit <= PortMirrorContainer.FACE_COUNT; bit++) {
+                if ((mask & (1 << bit)) == 0) {
+                    continue;
+                }
+                int face = PortMirrorContainer.faceFromBitIndex(bit);
+                if (!publishPortFace(bk.dim(), bk.pos64(), face, null, null, null, false)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    private void reconcilePortMirror(int dim, int x, int y, int z, int face, Direction dir, Container container) {
+        if (!PortMirrorContainer.isValidSide(face)) {
+            return;
+        }
+        long pos64 = WorldEventGate.packBlockPos(x, y, z);
+        int[] indices = (container instanceof WorldlyContainer wc && dir != null)
+            ? wc.getSlotsForFace(dir)
+            : null;
+        boolean present = container != null
+            && (indices != null ? indices.length : container.getContainerSize()) > 0;
+        boolean ok = publishPortFace(dim, pos64, face, dir, present ? container : null, indices, true);
+        if (ok) {
+            portSync.recordFacePublished(dim, pos64, face, present);
+        } else if (present) {
+            markDirtyChecked(dim, pos64);
+        } else {
+            portSync.markRemoved(dim, pos64);
+        }
     }
 
     private void handleStorageTransferCommand(int flags, byte[] payload, int offset, int length) {
@@ -2923,14 +3282,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         };
         long moved = ContainerTransfer.applyDelta(view, slots, delta, simulate);
-        if (!simulate && moved != delta) {
-            runtime.diagnostics().error(
-                "CMD_STORAGE_TRANSFER_MISMATCH",
-                "CMD_STORAGE_TRANSFER diverged at (" + dim + "," + x + "," + y + "," + z
-                    + ") face=" + face + " item=" + itemId + " requested=" + delta + " moved=" + moved
-                    + "; reconciling port mirror"
-            );
-            reconcilePortMirror(dim, x, y, z, face, dir, target);
+        if (!simulate) {
+            if (moved != 0L && runtime.isPortMirrorActive()) {
+                markContainerPortDirty(dim, pos, lvl.getBlockState(pos));
+            }
+            if (moved != delta) {
+                runtime.diagnostics().error(
+                    "CMD_STORAGE_TRANSFER_MISMATCH",
+                    "CMD_STORAGE_TRANSFER diverged at (" + dim + "," + x + "," + y + "," + z
+                        + ") face=" + face + " item=" + itemId + " requested=" + delta + " moved=" + moved
+                        + "; reconciling port mirror"
+                );
+                reconcilePortMirror(dim, x, y, z, face, dir, target);
+            }
         }
     }
 
@@ -4932,6 +5296,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         ad.server = srv;
+        ad.serverWorldLoaded = false;
+        ad.warnedPortSyncOverflow = false;
+        ad.portSync.reset();
         ad.chunkIngestQueue.reset();
         ad.chunkIngestTouched = false;
         ad.lastWarnedMirrorBudgetEvents = 0L;
@@ -4958,6 +5325,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
         ad.runtime.onWorldLoad(worldDir);
+        ad.portSync.requestFullScanAfterWorldLoad();
+        ad.serverWorldLoaded = true;
     }
 
     private boolean hadPublishedWorldProbe;
@@ -5036,7 +5405,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             : (ad.chunkIngestTouched || ad.runtime.isTerrainIngestActive());
         boolean wantHook = ad.runtime.isInitialized()
             && (ad.runtime.activeHooksMask() & (HostAbi.HOOK_CHUNK_LOAD | HostAbi.HOOK_CHUNK_UNLOAD)) != 0L;
-        if (!wantIngest && !wantHook) {
+        boolean wantPortTrack = !ad.runtime.isShutdown() && ad.runtime.backend().isBound();
+        boolean wantPorts = loaded
+            ? ad.shouldTrackContainerPorts()
+            : (ad.portSync.hasPublished() || ad.runtime.isPortMirrorActive());
+        if (!wantIngest && !wantHook && !wantPortTrack && !wantPorts) {
             return;
         }
         Level level = chunk.getLevel();
@@ -5045,6 +5418,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ChunkPos pos = chunk.getPos();
         int dim = dimensionId(level);
+        if (wantPortTrack) {
+            if (loaded) {
+                ad.portSync.onChunkLoaded(dim, pos.x(), pos.z());
+            } else {
+                ad.portSync.onChunkUnloaded(dim, pos.x(), pos.z());
+            }
+        }
+        if (wantPorts) {
+            if (loaded) {
+                ad.enqueueChunkContainers(dim, chunk);
+            } else {
+                ad.enqueueCrossChunkChestPartners(dim, chunk, pos.x(), pos.z());
+            }
+        }
         if (wantIngest) {
             if (loaded) {
                 ad.chunkIngestTouched = true;
@@ -5065,27 +5452,141 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public static void onLevelChunkBlockChanged(LevelChunk chunk, BlockPos pos) {
         Mc264Adapter ad = active;
-        if (ad == null || chunk == null || pos == null || chunk.isEmpty() || !ad.shouldEnqueueChunkIngest()) {
+        if (ad == null || chunk == null || pos == null || chunk.isEmpty()) {
+            return;
+        }
+        boolean wantIngest = ad.shouldEnqueueChunkIngest();
+        boolean wantPorts = ad.shouldTrackContainerPorts() || ad.portSync.hasPublished();
+        if (!wantIngest && !wantPorts) {
             return;
         }
         Level level = chunk.getLevel();
         if (level == null) {
             return;
         }
-        if (level.isClientSide() && !ad.isClientChunkOwner()) {
+        boolean clientSide = level.isClientSide();
+        if (clientSide && (!wantIngest || !ad.isClientChunkOwner())) {
             return;
         }
         int dim = dimensionId(level);
         int bx = pos.getX();
         int by = pos.getY();
         int bz = pos.getZ();
+        BlockState st = null;
+        boolean readState = false;
+        if (!clientSide && wantPorts) {
+            st = chunk.getBlockState(pos);
+            readState = true;
+            Block block = st != null ? st.getBlock() : null;
+            if (block instanceof ChestBlock) {
+                // Catches single <-> double chest merges/splits where TYPE changes without setBlockEntity.
+                ad.markContainerPortDirty(dim, pos, st);
+            } else if (block instanceof WorldlyContainerHolder) {
+                ad.markDirtyChecked(dim, WorldEventGate.packBlockPos(bx, by, bz));
+            } else if (st == null || !st.hasBlockEntity()) {
+                long pos64 = WorldEventGate.packBlockPos(bx, by, bz);
+                if (ad.portSync.isPublished(dim, pos64)) {
+                    ad.portSync.markRemoved(dim, pos64);
+                }
+            }
+        }
+        if (!wantIngest) {
+            return;
+        }
         ad.chunkIngestTouched = true;
         ad.chunkIngestQueue.enqueueSection(dim, bx >> 4, by >> 4, bz >> 4, true);
         ad.warnIfChunkQueueOverflowed();
         if (ad.runtime.isWorldReadActive()) {
-            BlockState st = chunk.getBlockState(pos);
+            if (!readState) {
+                st = chunk.getBlockState(pos);
+            }
             int stateId = (st == null || st.isAir()) ? 0 : Math.max(0, Block.getId(st));
             ad.runtime.recordBlockChange(dim, bx, by, bz, stateId);
+        }
+    }
+
+    /** Hook target after {@code LevelChunk.setBlockEntity} stores a block entity in the chunk map. */
+    public static void onLevelChunkSetBlockEntity(LevelChunk chunk, BlockEntity be) {
+        Mc264Adapter ad = active;
+        if (ad == null || chunk == null || be == null || chunk.isEmpty()) {
+            return;
+        }
+        boolean track = ad.shouldTrackContainerPorts();
+        if (!track && !ad.portSync.hasPublished()) {
+            return;
+        }
+        Level level = chunk.getLevel();
+        if (level == null || level.isClientSide()) {
+            return;
+        }
+        BlockPos pos = be.getBlockPos();
+        if (pos == null) {
+            return;
+        }
+        int dim = dimensionId(level);
+        if (be instanceof Container) {
+            if (track) {
+                ad.markContainerPortDirty(dim, pos, be.getBlockState());
+            }
+        } else {
+            long pos64 = WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ());
+            if (ad.portSync.isPublished(dim, pos64)) {
+                ad.portSync.markRemoved(dim, pos64);
+            }
+        }
+    }
+
+    /** Hook target at the tail of {@code LevelChunk.removeBlockEntity}. */
+    public static void onLevelChunkRemoveBlockEntity(LevelChunk chunk, BlockPos pos) {
+        Mc264Adapter ad = active;
+        if (ad == null || chunk == null || pos == null || chunk.isEmpty()) {
+            return;
+        }
+        if (!ad.portSync.hasPublished() && !ad.portSync.hasPending()) {
+            return;
+        }
+        Level level = chunk.getLevel();
+        if (level == null || level.isClientSide()) {
+            return;
+        }
+        int dim = dimensionId(level);
+        int bx = pos.getX();
+        int by = pos.getY();
+        int bz = pos.getZ();
+        long pos64 = WorldEventGate.packBlockPos(bx, by, bz);
+        boolean wasPublished = ad.portSync.isPublished(dim, pos64);
+        ad.portSync.markRemoved(dim, pos64);
+        if (wasPublished && ad.shouldTrackContainerPorts()) {
+            // Re-sync any adjacent published container in case one half of a double chest was broken.
+            long n0 = WorldEventGate.packBlockPos(bx + 1, by, bz);
+            long n1 = WorldEventGate.packBlockPos(bx - 1, by, bz);
+            long n2 = WorldEventGate.packBlockPos(bx, by, bz + 1);
+            long n3 = WorldEventGate.packBlockPos(bx, by, bz - 1);
+            if (ad.portSync.isPublished(dim, n0)) ad.markDirtyChecked(dim, n0);
+            if (ad.portSync.isPublished(dim, n1)) ad.markDirtyChecked(dim, n1);
+            if (ad.portSync.isPublished(dim, n2)) ad.markDirtyChecked(dim, n2);
+            if (ad.portSync.isPublished(dim, n3)) ad.markDirtyChecked(dim, n3);
+        }
+    }
+
+    /** Hook target at the tail of {@code BlockEntity.setChanged(Level, BlockPos, BlockState)}. */
+    public static void onBlockEntityChanged(Level level, BlockPos pos, BlockState state) {
+        Mc264Adapter ad = active;
+        if (ad == null || pos == null || !ad.shouldTrackContainerPorts() || !(level instanceof ServerLevel sl)) {
+            return;
+        }
+        int dim = dimensionId(sl);
+        long pos64 = WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ());
+        LevelChunk chunk = sl.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null || chunk.isEmpty()) {
+            if (ad.portSync.isPublished(dim, pos64)) {
+                ad.markContainerPortDirty(dim, pos, state);
+            }
+            return;
+        }
+        BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+        if (be instanceof Container || ad.portSync.isPublished(dim, pos64)) {
+            ad.markContainerPortDirty(dim, pos, state != null ? state : (be != null ? be.getBlockState() : null));
         }
     }
 
@@ -5759,9 +6260,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (vcat == null) {
             return;
         }
-        runtime.publishVanillaCatalogVcat(vcat);
+        boolean vcatOk = runtime.publishVanillaCatalogVcat(vcat);
         byte[] mrc2 = Mc264VanillaCatalog.buildMrc2(srv, HostAbi.MC_26_4_1);
-        if (mrc2 != null && runtime.publishVanillaRecipesMrc2(mrc2)) {
+        if (vcatOk && mrc2 != null && runtime.publishVanillaRecipesMrc2(mrc2)) {
             lastRecipesManager = rm;
             runtime.diagnostics().info("VANILLA_CATALOG_OK", "Published VCAT=" + vcat.length + " B, MRC2=" + mrc2.length + " B");
         }
@@ -5869,7 +6370,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.publishBlockFactsIfNeeded();
             ad.publishVanillaTagsIfNeeded(srv);
             ad.publishToolTableIfNeeded(srv);
+            if (srv != null && !ad.serverWorldLoaded && srv.overworld() != null) {
+                ad.serverWorldLoaded = true;
+            }
             ad.publishVanillaCatalogAndRecipesIfNeeded(srv);
+            ad.drainDirtyContainerPorts(srv);
             ad.syncWatchedRedstone();
             if (ad.runtime.isEntityMirrorActive()) {
                 ad.streamEntityMirror(srv);
@@ -5880,6 +6385,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.runtime.onServerTick(srv);
         if (ad.runtime.isInitialized()) {
+            if (ad.portSync.hasPending()) {
+                ad.drainDirtyContainerPorts(srv);
+            }
             if (ad.runtime.redstoneActionRingAddress() != 0L) {
                 ad.drainRedstoneActions();
             }
@@ -5900,7 +6408,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null) {
             return;
         }
+        ad.serverWorldLoaded = false;
         ad.runtime.onServerStop(srv != null ? srv.getWorldPath(LevelResource.ROOT) : null);
+        ad.clearContainerPortsOnStop();
         ad.chunkIngestQueue.unloadAllTracked();
         ad.pendingHandshakes.clear();
         ad.transientToMcId.clear();
@@ -5924,6 +6434,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264Adapter ad = active;
         if (ad == null || command == null) {
             return false;
+        }
+        if (source != null && ad.serverWorldLoaded && ad.runtime.isInitialized()
+            && ad.runtime.isPortMirrorActive()
+            && (ad.runtime.activeHooksMask() & HostAbi.HOOK_COMMAND_EXEC) != 0L) {
+            MinecraftServer srv = source.getServer();
+            if (srv != null && srv.isSameThread()) {
+                ad.publishVanillaCatalogAndRecipesIfNeeded(srv);
+                ad.drainDirtyContainerPorts(srv);
+            }
         }
         Entity entity = source != null ? source.getEntity() : null;
         return ad.runtime.dispatchCommandExec(entity != null ? entity.getId() : 0L, command);

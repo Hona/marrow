@@ -34,6 +34,7 @@ public final class Mc264Hooks {
     public static final String CLS_MOUSE = "net/minecraft/client/MouseHandler";
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
     public static final String CLS_LEVEL_CHUNK = "net/minecraft/world/level/chunk/LevelChunk";
+    public static final String CLS_BLOCK_ENTITY = "net/minecraft/world/level/block/entity/BlockEntity";
     public static final String CLS_SERVER_CHUNK_CACHE = "net/minecraft/server/level/ServerChunkCache";
     public static final String CLS_CHUNK_MAP = "net/minecraft/server/level/ChunkMap";
     public static final String CLS_CLIENT_LEVEL = "net/minecraft/client/multiplayer/ClientLevel";
@@ -96,7 +97,31 @@ public final class Mc264Hooks {
                 InvokeMatch.first(CLS_LEVEL_CHUNK, "markUnsaved", "()V"),
                 ADAPTER, "onLevelChunkBlockChanged",
                 "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;)V",
+                Arg.THIS, Arg.aload(1)),
+            // Fire after blockEntities.put so rejected early returns are skipped; covers addAndRegisterBlockEntity too.
+            Hook.afterInvoke(
+                "setBlockEntity",
+                "(Lnet/minecraft/world/level/block/entity/BlockEntity;)V",
+                InvokeMatch.first("java/util/Map", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+                ADAPTER, "onLevelChunkSetBlockEntity",
+                "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/world/level/block/entity/BlockEntity;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tail(
+                "removeBlockEntity",
+                "(Lnet/minecraft/core/BlockPos;)V",
+                ADAPTER, "onLevelChunkRemoveBlockEntity",
+                "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;)V",
                 Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_BLOCK_ENTITY, List.of(
+            // Both instance BlockEntity.setChanged() and static server-tick callers (furnace, hopper, brewing stand)
+            // funnel through this protected static overload.
+            Hook.tail(
+                "setChanged",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",
+                ADAPTER, "onBlockEntityChanged",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",
+                Arg.aload(0), Arg.aload(1), Arg.aload(2))
         )),
         Map.entry(CLS_SERVER_CHUNK_CACHE, List.of(
             Hook.tail(

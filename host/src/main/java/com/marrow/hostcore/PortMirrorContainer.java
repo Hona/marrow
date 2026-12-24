@@ -1,6 +1,11 @@
 package com.marrow.hostcore;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -80,6 +85,31 @@ public final class PortMirrorContainer {
 
     /** Sentinel face representing an un-sided port (255). */
     public static final int FACE_NONE = 255;
+
+    /** Bitmask covering the 6 directional cube faces ({@code 0..=5}) in {@link SyncTracker}. */
+    public static final int FACE_MASK_SIDED = (1 << FACE_COUNT) - 1;
+
+    /** Bitmask bit representing {@link #FACE_NONE} in {@link SyncTracker}. */
+    public static final int FACE_MASK_NONE = 1 << FACE_COUNT;
+
+    /** Bitmask covering all 6 directional faces plus {@link #FACE_NONE} in {@link SyncTracker}. */
+    public static final int FACE_MASK_ALL = FACE_MASK_SIDED | FACE_MASK_NONE;
+
+    /** Returns the {@link SyncTracker} bit for {@code face}, or {@code 0} when invalid. */
+    public static int faceBit(int face) {
+        if (face == FACE_NONE) {
+            return FACE_MASK_NONE;
+        }
+        if (face >= 0 && face < FACE_COUNT) {
+            return 1 << face;
+        }
+        return 0;
+    }
+
+    /** Converts a {@link SyncTracker} bit index ({@code 0..=6}) back into a canonical face or {@link #FACE_NONE}. */
+    public static int faceFromBitIndex(int bit) {
+        return bit == FACE_COUNT ? FACE_NONE : bit;
+    }
 
     /** Maximum vanilla redstone comparator signal strength (15). */
     public static final int REDSTONE_MAX = 15;
@@ -1019,5 +1049,332 @@ public final class PortMirrorContainer {
     private static void putI64Le(byte[] d, int i, long v) {
         putU32Le(d, i, (int) v);
         putU32Le(d, i + 4, (int) (v >>> 32));
+    }
+
+    /**
+     * Thread-safe, bounded dirty/removal tracker for publishing live vanilla server container ports
+     * into {@link HostCoreRuntime#CFG_PORT_MIRROR_RING} without per-tick world scanning.
+     *
+     * <p>Tracks loaded server chunk coordinates so a mod mounted after chunks are already loaded
+     * triggers a single scan of loaded chunks when {@link HostCoreRuntime#isPortMirrorActive()}
+     * turns on. Tracks the published face bitmask ({@link #FACE_MASK_ALL}) per block position and
+     * indexes published blocks by chunk so chunk unload queues removals in O(containers in chunk).
+     */
+    public static final class SyncTracker {
+
+        /** Dimension-scoped packed block position key ({@link WorldEventGate#packBlockPos}). */
+        public record BlockKey(int dim, long pos64) {}
+
+        /** Dimension-scoped server chunk coordinate key. */
+        public record ChunkKey(int dim, int cx, int cz) {}
+
+        private final HashSet<ChunkKey> loadedChunks = new HashSet<>();
+        private final LinkedHashSet<BlockKey> dirty = new LinkedHashSet<>();
+        private final LinkedHashSet<BlockKey> pendingRemovals = new LinkedHashSet<>();
+        private final HashMap<BlockKey, Integer> publishedFaces = new HashMap<>();
+        private final HashMap<ChunkKey, HashSet<BlockKey>> publishedByChunk = new HashMap<>();
+        private boolean wasActive;
+        private boolean needsFullScan;
+        private boolean overflowed;
+        private volatile boolean hasPending;
+        private volatile boolean hasPublished;
+
+        private static ChunkKey chunkOf(int dim, long pos64) {
+            return new ChunkKey(dim, WorldEventGate.unpackX(pos64) >> 4, WorldEventGate.unpackZ(pos64) >> 4);
+        }
+
+        private void updateFlagsLocked() {
+            this.hasPending = !dirty.isEmpty() || !pendingRemovals.isEmpty();
+            this.hasPublished = !publishedFaces.isEmpty();
+        }
+
+        /** Lock-free check whether any dirty position or pending removal awaits draining. */
+        public boolean hasPending() {
+            return hasPending;
+        }
+
+        /** Lock-free check whether at least one vanilla container port is currently published. */
+        public boolean hasPublished() {
+            return hasPublished;
+        }
+
+        /** Returns {@code true} when the tracker last observed an active port-mirror capability. */
+        public synchronized boolean isActive() {
+            return wasActive;
+        }
+
+        /** Returns the number of tracked loaded server chunks. */
+        public synchronized int loadedChunkCount() {
+            return loadedChunks.size();
+        }
+
+        /** Returns the number of queued dirty block positions. */
+        public synchronized int dirtyCount() {
+            return dirty.size();
+        }
+
+        /** Returns the number of queued port removals. */
+        public synchronized int pendingRemovalCount() {
+            return pendingRemovals.size();
+        }
+
+        /** Returns the number of block positions with at least one published port face. */
+        public synchronized int publishedCount() {
+            return publishedFaces.size();
+        }
+
+        /** Returns {@code true} when {@code (dim, cx, cz)} is currently tracked as a loaded server chunk. */
+        public synchronized boolean isChunkLoaded(int dim, int cx, int cz) {
+            return loadedChunks.contains(new ChunkKey(dim, cx, cz));
+        }
+
+        /** Records a loaded server chunk coordinate for one-time rescan on capability activation. */
+        public synchronized void onChunkLoaded(int dim, int cx, int cz) {
+            loadedChunks.add(new ChunkKey(dim, cx, cz));
+        }
+
+        /**
+         * Removes an unloaded server chunk coordinate and queues removals for every published
+         * container port inside that chunk.
+         */
+        public synchronized void onChunkUnloaded(int dim, int cx, int cz) {
+            ChunkKey ck = new ChunkKey(dim, cx, cz);
+            loadedChunks.remove(ck);
+            HashSet<BlockKey> inChunk = publishedByChunk.get(ck);
+            if (inChunk != null && !inChunk.isEmpty()) {
+                for (BlockKey bk : inChunk) {
+                    dirty.remove(bk);
+                    pendingRemovals.add(bk);
+                }
+                updateFlagsLocked();
+            }
+        }
+
+        /** Returns a snapshot of currently tracked loaded server chunks for a one-time scan. */
+        public synchronized List<ChunkKey> snapshotLoadedChunks() {
+            if (loadedChunks.isEmpty()) {
+                return List.of();
+            }
+            return new ArrayList<>(loadedChunks);
+        }
+
+        /**
+         * Updates the active capability state.
+         *
+         * @return {@code true} when the caller should perform a one-time scan of already-loaded
+         *     server chunks (on {@code false -> true}, after world load, or after dirty overflow
+         *     has drained)
+         */
+        public synchronized boolean updateActive(boolean active) {
+            if (active) {
+                boolean scan = !wasActive || needsFullScan || (overflowed && dirty.isEmpty());
+                wasActive = true;
+                if (scan) {
+                    needsFullScan = false;
+                    overflowed = false;
+                }
+                return scan;
+            }
+            if (wasActive || !dirty.isEmpty()) {
+                wasActive = false;
+                dirty.clear();
+                overflowed = false;
+                needsFullScan = false;
+                if (!publishedFaces.isEmpty()) {
+                    pendingRemovals.addAll(publishedFaces.keySet());
+                }
+                updateFlagsLocked();
+            }
+            return false;
+        }
+
+        /**
+         * Resets published face bookkeeping after {@code HOOK_WORLD_LOAD} clears the native world
+         * mirror, keeping loaded chunks and dirty entries gathered during {@code loadLevel} and
+         * requesting one full scan on the next active drain.
+         */
+        public synchronized void requestFullScanAfterWorldLoad() {
+            publishedFaces.clear();
+            publishedByChunk.clear();
+            pendingRemovals.clear();
+            needsFullScan = true;
+            updateFlagsLocked();
+        }
+
+        /**
+         * Marks {@code (dim, pos64)} dirty for live inspection, cancelling any pending removal at
+         * the same position. Returns {@code false} if the bounded queue ({@link #MAX_PORTS}) is
+         * full (a recovery rescan is armed once the queue drains).
+         */
+        public synchronized boolean markDirty(int dim, long pos64) {
+            BlockKey bk = new BlockKey(dim, pos64);
+            pendingRemovals.remove(bk);
+            if (dirty.contains(bk)) {
+                updateFlagsLocked();
+                return true;
+            }
+            if (dirty.size() >= MAX_PORTS) {
+                overflowed = true;
+                updateFlagsLocked();
+                return false;
+            }
+            dirty.add(bk);
+            hasPending = true;
+            return true;
+        }
+
+        /**
+         * Marks {@code (dim, pos64)} for removal, dropping any pending dirty entry and queueing a
+         * removal only when at least one face is currently published.
+         */
+        public synchronized void markRemoved(int dim, long pos64) {
+            BlockKey bk = new BlockKey(dim, pos64);
+            dirty.remove(bk);
+            if (publishedFaces.containsKey(bk)) {
+                pendingRemovals.add(bk);
+            }
+            updateFlagsLocked();
+        }
+
+        /** Pops the next pending removal key, or {@code null} when none remain. */
+        public synchronized BlockKey pollRemoval() {
+            Iterator<BlockKey> it = pendingRemovals.iterator();
+            if (!it.hasNext()) {
+                return null;
+            }
+            BlockKey bk = it.next();
+            it.remove();
+            updateFlagsLocked();
+            return bk;
+        }
+
+        /** Re-queues {@code bk} after ring backpressure if it is still published and not re-dirtied. */
+        public synchronized void requeueRemoval(BlockKey bk) {
+            if (bk == null || dirty.contains(bk) || !publishedFaces.containsKey(bk)) {
+                return;
+            }
+            pendingRemovals.add(bk);
+            hasPending = true;
+        }
+
+        /** Pops the next dirty block key, or {@code null} when none remain. */
+        public synchronized BlockKey pollDirty() {
+            Iterator<BlockKey> it = dirty.iterator();
+            if (!it.hasNext()) {
+                return null;
+            }
+            BlockKey bk = it.next();
+            it.remove();
+            updateFlagsLocked();
+            return bk;
+        }
+
+        /** Re-queues {@code bk} after ring backpressure unless a removal superseded it. */
+        public synchronized void requeueDirty(BlockKey bk) {
+            if (bk == null || pendingRemovals.contains(bk)) {
+                return;
+            }
+            if (dirty.size() < MAX_PORTS || dirty.contains(bk)) {
+                dirty.add(bk);
+                hasPending = true;
+            } else {
+                overflowed = true;
+            }
+        }
+
+        /** Returns {@code true} when at least one face is currently published at {@code (dim, pos64)}. */
+        public boolean isPublished(int dim, long pos64) {
+            if (!hasPublished) {
+                return false;
+            }
+            synchronized (this) {
+                return publishedFaces.containsKey(new BlockKey(dim, pos64));
+            }
+        }
+
+        /** Returns the published face bitmask ({@link #FACE_MASK_ALL}) at {@code (dim, pos64)}, or {@code 0}. */
+        public int publishedMask(int dim, long pos64) {
+            if (!hasPublished) {
+                return 0;
+            }
+            synchronized (this) {
+                Integer m = publishedFaces.get(new BlockKey(dim, pos64));
+                return m != null ? m.intValue() : 0;
+            }
+        }
+
+        /** Replaces the published face bitmask at {@code (dim, pos64)} and updates the chunk index. */
+        public synchronized void setPublishedMask(int dim, long pos64, int mask) {
+            int clean = mask & FACE_MASK_ALL;
+            BlockKey bk = new BlockKey(dim, pos64);
+            ChunkKey ck = chunkOf(dim, pos64);
+            if (clean == 0) {
+                if (publishedFaces.remove(bk) != null) {
+                    HashSet<BlockKey> set = publishedByChunk.get(ck);
+                    if (set != null) {
+                        set.remove(bk);
+                        if (set.isEmpty()) {
+                            publishedByChunk.remove(ck);
+                        }
+                    }
+                }
+            } else {
+                Integer prev = publishedFaces.put(bk, Integer.valueOf(clean));
+                if (prev == null) {
+                    publishedByChunk.computeIfAbsent(ck, k -> new HashSet<>()).add(bk);
+                }
+            }
+            hasPublished = !publishedFaces.isEmpty();
+        }
+
+        /** Sets or clears a single face bit in the published mask for {@code (dim, pos64)}. */
+        public synchronized void recordFacePublished(int dim, long pos64, int face, boolean present) {
+            int bit = faceBit(face);
+            if (bit == 0) {
+                return;
+            }
+            Integer prev = publishedFaces.get(new BlockKey(dim, pos64));
+            int cur = prev != null ? prev.intValue() : 0;
+            int next = present ? (cur | bit) : (cur & ~bit);
+            if (next != cur) {
+                setPublishedMask(dim, pos64, next);
+            }
+        }
+
+        /**
+         * Returns a snapshot of all currently published {@code (BlockKey, faceMask)} entries and
+         * clears all tracked state on server stop.
+         */
+        public synchronized List<Map.Entry<BlockKey, Integer>> drainAllForStop() {
+            List<Map.Entry<BlockKey, Integer>> out;
+            if (publishedFaces.isEmpty()) {
+                out = List.of();
+            } else {
+                out = new ArrayList<>(publishedFaces.size());
+                for (Map.Entry<BlockKey, Integer> e : publishedFaces.entrySet()) {
+                    out.add(Map.entry(e.getKey(), e.getValue()));
+                }
+            }
+            resetLocked();
+            return out;
+        }
+
+        /** Clears all tracked chunks, dirty/removal queues, and published face masks. */
+        public synchronized void reset() {
+            resetLocked();
+        }
+
+        private void resetLocked() {
+            loadedChunks.clear();
+            dirty.clear();
+            pendingRemovals.clear();
+            publishedFaces.clear();
+            publishedByChunk.clear();
+            wasActive = false;
+            needsFullScan = false;
+            overflowed = false;
+            hasPending = false;
+            hasPublished = false;
+        }
     }
 }

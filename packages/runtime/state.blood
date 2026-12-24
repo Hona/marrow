@@ -7928,7 +7928,7 @@ pub fn compute_active_hooks(
     }
     let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE | mod_hooks
     let is_client: bool = (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
-    if (compute_active_caps(core, mods_meta) & wire.ABI_CAP_WORLD_READ) != 0u64 {
+    if (compute_active_caps(core, mods_meta) & (wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_WORLD_WRITE)) != 0u64 {
         if !is_client {
             mask = mask | wire.HOOK_SERVER_TICK
         } else {

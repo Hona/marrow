@@ -3257,8 +3257,8 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 19, "expected 19 dedicated-server target classes, got " + serverTargets.size());
-        check(clientTargets.size() == 35, "expected 35 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 20, "expected 20 dedicated-server target classes, got " + serverTargets.size());
+        check(clientTargets.size() == 36, "expected 36 client target classes, got " + clientTargets.size());
         for (String cls : List.of(Mc264Hooks.CLS_ENTITY, Mc264Hooks.CLS_SERVER_PLAYER, Mc264Hooks.CLS_ENTITY_STORAGE)) {
             check(Mc264Hooks.isTargetClass(cls, true), "server targets " + cls);
             check(Mc264Hooks.isTargetClass(cls, false), "client targets " + cls);
@@ -3280,6 +3280,24 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER, false), "client targets Player");
         check(HostCoreRuntime.EV_FLAG_ENTITY_INTERACT == (1 << 5), "EV_FLAG_ENTITY_INTERACT is bit 5");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_CHUNK, true), "server targets LevelChunk");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_ENTITY, true), "server targets BlockEntity");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_ENTITY, false), "client targets BlockEntity");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_LEVEL_CHUNK, true).stream().anyMatch(hook ->
+            hook.methodName().equals("setBlockEntity")
+                && hook.point() == ClassFileHooker.Point.AFTER_INVOKE
+                && hook.targetName().equals("onLevelChunkSetBlockEntity")),
+            "server hooks LevelChunk.setBlockEntity after Map.put");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_LEVEL_CHUNK, true).stream().anyMatch(hook ->
+            hook.methodName().equals("removeBlockEntity")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetName().equals("onLevelChunkRemoveBlockEntity")),
+            "server hooks LevelChunk.removeBlockEntity tail");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_BLOCK_ENTITY, true).stream().anyMatch(hook ->
+            hook.methodName().equals("setChanged")
+                && hook.methodDesc().equals("(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetName().equals("onBlockEntityChanged")),
+            "server hooks static BlockEntity.setChanged(Level, BlockPos, BlockState) tail");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_CHUNK_CACHE, true), "server targets ServerChunkCache");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHUNK_MAP, true), "server targets ChunkMap");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, false), "client targets ClientLevel");

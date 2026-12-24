@@ -7905,6 +7905,15 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
     }
 
     let bh: u64 = bridge_handle()
+    if (hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CLIENT_TICK)
+        && (core.active_caps_mask & (wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_WORLD_WRITE)) != 0u64
+        && bh != 0u64
+    {
+        let b_pm_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_pm_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_pm_bx)
+        let _pm_drained: u32 = rt_sync_port_mirror_for_core(mut core, mut b_pm_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_pm_bx)
+    }
     let uh: u64 = ui_handle()
     let out_flags: u32 = 0u32
     let dyn_dispatched: bool = false

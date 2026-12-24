@@ -53,6 +53,7 @@ public final class HostCoreRuntimeTest {
             testServerTickUpdatesWallTimeAndRespectsStepMode(tmp);
             testIssues20And21S2cPollVanillaEffectsAndWarnOnce(tmp);
             testIssues151And152BlockStateResolverAndCommandNames();
+            testIssue266PortMirrorGatingBackpressureAndSyncTracker(tmp);
             testTrackV4TerrainHelpersAndFogEncoding(tmp);
             testOnWorldSaveSyncsWorldDirConfig(tmp);
             testClotSlotLimit256AndOrderIndependentPackHash(tmp);
@@ -1072,6 +1073,184 @@ public final class HostCoreRuntimeTest {
         checkEq(1, HostCoreRuntime.foldResourceId28(0x0000_0000_1000_0001L), "i152: cancelling fold == 1");
         int folded = HostCoreRuntime.foldResourceId28(Xxh64.hash("minecraft:iron_ingot"));
         check(folded > 0 && (folded & ~0x0FFF_FFFF) == 0, "i152: folded iron_ingot fits non-zero 28 bits");
+    }
+
+    private static void testIssue266PortMirrorGatingBackpressureAndSyncTracker(Path tmp) throws Exception {
+        // 1. Capability gating on both client and dedicated server.
+        for (boolean dedicated : new boolean[] { false, true }) {
+            MockBackend b = new MockBackend();
+            b.hooksMask = 0L;
+            HostCoreRuntime rt = new HostCoreRuntime(
+                b, tmp.resolve(dedicated ? "i266-srv" : "i266-cli"), HostAbi.MC_26_4_1, true, false, dedicated
+            );
+            try {
+                rt.init(1L);
+                check(!rt.isPortMirrorActive(), "i266: port mirror inactive by default (ded=" + dedicated + ")");
+                check(rt.portMirrorRingIfAllocated() == null, "i266: ring not allocated while inactive");
+                rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_HUD);
+                rt.syncHooksMask();
+                check(!rt.isPortMirrorActive(), "i266: CAP_HUD alone does not activate port mirror");
+                rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+                rt.syncHooksMask();
+                check(rt.isPortMirrorActive(), "i266: CAP_WORLD_READ activates port mirror");
+                rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_WRITE);
+                rt.syncHooksMask();
+                check(rt.isPortMirrorActive(), "i266: CAP_WORLD_WRITE alone activates port mirror");
+                rt.hostFrame().putInt(
+                    HostCoreRuntime.HF_ACTIVE_CAPS_MASK,
+                    (int) (HostAbi.CAP_WORLD_READ | HostAbi.CAP_WORLD_WRITE)
+                );
+                rt.syncHooksMask();
+                check(rt.isPortMirrorActive(), "i266: CAP_WORLD_READ|WRITE activates port mirror");
+
+                if (!dedicated) {
+                    // 2. Publish 27-slot FACE_NONE chest at (0, 5, 120, 3) with 5 diamonds and verify ring framing.
+                    long diamondHash = Xxh64.hash("minecraft:diamond");
+                    checkEq(0x7D7F_43B6_93A7_FBA7L, diamondHash, "i266: xxh64(minecraft:diamond) matches Blood");
+                    PortMirrorContainer.Slot[] chest = new PortMirrorContainer.Slot[27];
+                    for (int i = 0; i < 27; i++) {
+                        chest[i] = PortMirrorContainer.Slot.item(i, PortMirrorContainer.PORT_DIR_BOTH, 0L, 0L, 64L, 0);
+                    }
+                    chest[0] = PortMirrorContainer.Slot.item(0, PortMirrorContainer.PORT_DIR_BOTH, diamondHash, 5L, 64L, 0);
+                    long pos64 = WorldEventGate.packBlockPos(5, 120, 3);
+                    check(rt.tryPublishPortMirrorSync(
+                        0, PortMirrorContainer.FACE_NONE, PortMirrorContainer.PORT_KIND_ITEM, pos64, 1L, 0, chest
+                    ), "i266: tryPublishPortMirrorSync succeeds");
+                    String cfg = b.configs.get(HostCoreRuntime.CFG_PORT_MIRROR_RING);
+                    check(cfg != null && cfg.contains(":"), "i266: CFG_PORT_MIRROR_RING published");
+                    DualSpscRing ring = rt.portMirrorSpscRing();
+                    check(ring != null, "i266: ring allocated");
+                    byte[] popped = new byte[1200];
+                    int n = ring.tryPop(popped);
+                    checkEq(24 + 27 * 40, n, "i266: 27-slot snapshot byte length");
+                    ByteBuffer bb = ByteBuffer.wrap(popped, 0, n).order(ByteOrder.LITTLE_ENDIAN);
+                    checkEq(0, bb.getInt(0), "i266: dim=0");
+                    checkEq(PortMirrorContainer.FACE_NONE, popped[4] & 0xFF, "i266: face=FACE_NONE");
+                    checkEq(27, bb.getShort(6) & 0xFFFF, "i266: slot_count=27");
+                    checkEq(pos64, bb.getLong(8), "i266: pos64");
+                    PortMirrorContainer.Slot s0 = PortMirrorContainer.Slot.decodeLe(popped, 24);
+                    checkEq(diamondHash, s0.resourceHash, "i266: slot 0 diamond hash");
+                    checkEq(5L, s0.amount, "i266: slot 0 count=5");
+                    checkEq(64L, s0.capacity, "i266: slot 0 cap=64");
+
+                    // 3. Backpressure: tryPublishPortMirrorSync returns false without dropping or warning.
+                    int pushed = 0;
+                    while (rt.tryPublishPortMirrorSync(
+                        0, PortMirrorContainer.FACE_NONE, PortMirrorContainer.PORT_KIND_ITEM, pos64, pushed + 2L, 0, chest
+                    )) {
+                        pushed++;
+                    }
+                    check(pushed > 200 && pushed < 260, "i266: filled 256 KiB ring cleanly (pushed=" + pushed + ")");
+                    checkEq(0L, ring.dropped(), "i266: tryPublishPortMirrorSync does not increment dropped");
+                    int fullWarns = 0;
+                    for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                        if ("PORT_MIRROR_RING_FULL".equals(e.code())) {
+                            fullWarns++;
+                        }
+                    }
+                    checkEq(0, fullWarns, "i266: tryPublishPortMirrorSync does not emit PORT_MIRROR_RING_FULL");
+
+                    // publishPortMirrorSync still warns when full.
+                    check(!rt.publishPortMirrorSync(
+                        0, PortMirrorContainer.FACE_NONE, PortMirrorContainer.PORT_KIND_ITEM, pos64, 999L, 0, chest
+                    ), "i266: publishPortMirrorSync returns false when full");
+                    for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                        if ("PORT_MIRROR_RING_FULL".equals(e.code())) {
+                            fullWarns++;
+                        }
+                    }
+                    checkEq(1, fullWarns, "i266: publishPortMirrorSync warns once when full");
+
+                    // onBeforeWorldLoad and onServerStop clear unread snapshots.
+                    rt.onBeforeWorldLoad();
+                    check(ring.isEmpty(), "i266: onBeforeWorldLoad clears portMirrorRing");
+                    check(rt.tryPublishPortMirrorSync(
+                        0, PortMirrorContainer.FACE_NONE, PortMirrorContainer.PORT_KIND_ITEM, pos64, 1000L,
+                        HostCoreRuntime.PORT_SYNC_FLAG_REMOVE, null
+                    ), "i266: removal snapshot pushed");
+                    check(!ring.isEmpty(), "i266: ring non-empty before onServerStop");
+                    rt.onServerStop();
+                    check(ring.isEmpty(), "i266: onServerStop clears portMirrorRing");
+                }
+            } finally {
+                rt.shutdown();
+            }
+        }
+
+        // 4. PortMirrorContainer.SyncTracker lifecycle, late-mount scan, chunk unload, and backpressure.
+        checkEq(PortMirrorContainer.FACE_MASK_NONE, PortMirrorContainer.faceBit(PortMirrorContainer.FACE_NONE), "i266: faceBit NONE");
+        checkEq(1 << 1, PortMirrorContainer.faceBit(PortMirrorContainer.FACE_UP), "i266: faceBit UP");
+        checkEq(0, PortMirrorContainer.faceBit(6), "i266: faceBit invalid 6");
+        checkEq(PortMirrorContainer.FACE_NONE, PortMirrorContainer.faceFromBitIndex(6), "i266: faceFromBitIndex 6");
+
+        PortMirrorContainer.SyncTracker tr = new PortMirrorContainer.SyncTracker();
+        long pA = WorldEventGate.packBlockPos(5, 120, 3);    // chunk (0, 0)
+        long pB = WorldEventGate.packBlockPos(20, 64, -4);   // chunk (1, -1)
+        tr.onChunkLoaded(0, 0, 0);
+        tr.onChunkLoaded(0, 1, -1);
+        check(tr.isChunkLoaded(0, 0, 0) && tr.loadedChunkCount() == 2, "i266: tracks loaded chunks while inactive");
+        check(!tr.updateActive(false), "i266: inactive stays no-scan");
+        check(tr.updateActive(true), "i266: false->true requests one-time scan");
+        check(!tr.updateActive(true), "i266: subsequent active ticks do not rescan");
+        checkEq(2, tr.snapshotLoadedChunks().size(), "i266: snapshotLoadedChunks includes pre-loaded chunks");
+
+        // Dirty dedup, publish, same-tick remove+replace, and requeue backpressure.
+        check(tr.markDirty(0, pA) && tr.markDirty(0, pA), "i266: markDirty deduplicates");
+        checkEq(1, tr.dirtyCount(), "i266: dirtyCount=1");
+        PortMirrorContainer.SyncTracker.BlockKey kA = tr.pollDirty();
+        check(kA != null && kA.pos64() == pA && !tr.hasPending(), "i266: pollDirty returns pA");
+        tr.requeueDirty(kA);
+        checkEq(1, tr.dirtyCount(), "i266: requeueDirty restores pA");
+        check(tr.pollDirty() != null, "i266: pollDirty again");
+        tr.setPublishedMask(0, pA, PortMirrorContainer.FACE_MASK_NONE);
+        tr.setPublishedMask(0, pB, PortMirrorContainer.FACE_MASK_SIDED);
+        check(tr.isPublished(0, pA) && tr.publishedCount() == 2, "i266: both published");
+
+        tr.markRemoved(0, pA);
+        checkEq(1, tr.pendingRemovalCount(), "i266: markRemoved queues published pA");
+        tr.markDirty(0, pA);
+        checkEq(0, tr.pendingRemovalCount(), "i266: same-tick markDirty cancels pending removal");
+        checkEq(1, tr.dirtyCount(), "i266: pA now dirty");
+        tr.recordFacePublished(0, pA, PortMirrorContainer.FACE_UP, true);
+        checkEq(PortMirrorContainer.FACE_MASK_NONE | (1 << 1), tr.publishedMask(0, pA), "i266: recordFacePublished sets bit");
+        tr.recordFacePublished(0, pA, PortMirrorContainer.FACE_NONE, false);
+        checkEq(1 << 1, tr.publishedMask(0, pA), "i266: recordFacePublished clears bit");
+
+        // Chunk unload only queues removals for published ports in that chunk.
+        tr.onChunkUnloaded(0, 0, 0);
+        check(!tr.isChunkLoaded(0, 0, 0), "i266: chunk (0,0) unloaded");
+        checkEq(0, tr.dirtyCount(), "i266: unload drops dirty pA");
+        checkEq(1, tr.pendingRemovalCount(), "i266: unload queues only pA (not pB)");
+        PortMirrorContainer.SyncTracker.BlockKey rmA = tr.pollRemoval();
+        check(rmA != null && rmA.pos64() == pA, "i266: pollRemoval returns pA");
+        tr.markDirty(0, pA);
+        tr.requeueRemoval(rmA);
+        checkEq(0, tr.pendingRemovalCount(), "i266: requeueRemoval skipped when re-dirtied");
+        tr.setPublishedMask(0, pA, 0);
+        check(!tr.isPublished(0, pA) && tr.publishedCount() == 1, "i266: clearing mask removes pA");
+
+        // Deactivation drops dirty and queues removals for remaining published ports; reactivation rescans.
+        check(!tr.updateActive(false), "i266: true->false returns false");
+        checkEq(0, tr.dirtyCount(), "i266: deactivation clears dirty");
+        checkEq(1, tr.pendingRemovalCount(), "i266: deactivation queues pB removal");
+        check(tr.updateActive(true), "i266: reactivation requests one-time scan");
+
+        // World load preserves loadedChunks and dirty while clearing published and arming scan.
+        tr.markDirty(0, pB);
+        tr.requestFullScanAfterWorldLoad();
+        checkEq(0, tr.publishedCount(), "i266: world load clears published");
+        checkEq(0, tr.pendingRemovalCount(), "i266: world load clears pendingRemovals");
+        checkEq(1, tr.dirtyCount(), "i266: world load keeps dirty from loadLevel");
+        checkEq(1, tr.loadedChunkCount(), "i266: world load keeps loadedChunks");
+        check(tr.updateActive(true), "i266: world load arms one-time scan");
+
+        // drainAllForStop returns immutable snapshot and clears everything.
+        tr.setPublishedMask(0, pB, PortMirrorContainer.FACE_MASK_NONE);
+        List<Map.Entry<PortMirrorContainer.SyncTracker.BlockKey, Integer>> stopped = tr.drainAllForStop();
+        checkEq(1, stopped.size(), "i266: drainAllForStop returns pB");
+        checkEq(PortMirrorContainer.FACE_MASK_NONE, stopped.get(0).getValue().intValue(), "i266: stopped mask");
+        check(!tr.hasPending() && !tr.hasPublished() && !tr.isActive() && tr.loadedChunkCount() == 0,
+            "i266: drainAllForStop resets tracker");
     }
 
     private static void testOnWorldSaveSyncsWorldDirConfig(Path tmp) throws Exception {

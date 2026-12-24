@@ -8632,6 +8632,221 @@ test "f1_port_mirror_ring_sync_and_xxh64_storage_transfer" {
     }
 }
 
+test "issue_266_vanilla_chest_diamond_transfer_and_port_sync" {
+    provide { sys.SysC, RtC } {
+        let pm_cap: u64 = 65536u64
+        let pm_len: u64 = dual_ring_total_bytes(pm_cap)
+        let pm_addr: u64 = RtC.mrt_alloc_zero(pm_len)
+        let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(4096u64))
+        let dg: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(1024u64))
+        assert pm_addr != 0u64 && sc != 0u64 && dg != 0u64
+        defer RtC.mrt_free(pm_addr)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        assert dual_ring_init(pm_addr, pm_cap)
+        assert dual_ring_init(sc, 4096u64)
+        assert dual_ring_init(dg, 1024u64)
+
+        // Exact xxh64("minecraft:diamond", 0): top nibble 0x7 collides with ResourceKind.Experience.
+        let h_diamond: u64 = std.hash.xxh64("minecraft:diamond", 0u64)
+        assert h_diamond == 0x7D7F_43B6_93A7_FBA7u64
+        let h_coal: u64 = std.hash.xxh64("minecraft:coal", 0u64)
+        let h_ruby: u64 = std.hash.xxh64("demo:ruby", 0u64)
+        let diamond: resource.ResourceKey = resource.key_from_bits(h_diamond)
+        let coal: resource.ResourceKey = resource.key_from_bits(h_coal)
+        let vcat_hex: str = lt_f1_build_vcat([
+            (0u8, h_diamond, "minecraft:diamond"),
+            (0u8, h_coal, "minecraft:coal"),
+            (0u8, h_ruby, "demo:ruby"),
+        ])
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.local_player_entity_id = 7u64
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.diag_ring_addr = dg
+        b.config.insert(CFG_PORT_MIRROR_RING.clone(), "${pm_addr}:${pm_len}")
+        b.config.insert(RT_VCAT_CFG_KEY.clone(), move vcat_hex)
+        b.sim.canonical_hashes.insert(svc_def_hash_key(content.TBL_ITEM.to_u8(), 55u32), h_ruby)
+
+        // 1. Publish a 27-slot unsided (FACE_NONE) vanilla chest at (0, 5, 120, 3) with 5 diamonds in slot 0.
+        let chest_slots: [world_mirror.PortSlotDesc; 27] = [world_mirror.port_slot_empty(); 27]
+        let i: u64 = 0u64
+        while i < 27u64 {
+            chest_slots[i] = world_mirror.port_slot_item(i.to_u16(), world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32)
+            i += 1u64
+        }
+        chest_slots[0u64] = world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, h_diamond, 5i64, 64i64, 0u32)
+        let pos_chest: u64 = marrow.pack_block_pos(5i32, 120i32, 3i32)
+        let chest_buf: [u8; 1104] = [0u8; 1104]
+        assert world_mirror.encode_port_mirror_sync(
+            0i32, world_mirror.FACE_NONE, world_mirror.PORT_KIND_ITEM, pos_chest, 1u64, chest_slots, mut chest_buf,
+        ) == 1104u64
+        assert dual_ring_push(pm_addr, chest_buf)
+
+        // 2. Publish an empty 27-slot chest at (0, 6, 120, 3) and a merge-order chest at (0, 7, 120, 3)
+        //    (slot 0 empty, slot 1 holding 5 diamonds, slot 2 holding 4 demo:ruby by canonical xxh64).
+        chest_slots[0u64] = world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32)
+        let pos_empty: u64 = marrow.pack_block_pos(6i32, 120i32, 3i32)
+        assert world_mirror.encode_port_mirror_sync(
+            0i32, world_mirror.FACE_NONE, world_mirror.PORT_KIND_ITEM, pos_empty, 2u64, chest_slots, mut chest_buf,
+        ) == 1104u64
+        assert dual_ring_push(pm_addr, chest_buf)
+
+        let merge_slots: [world_mirror.PortSlotDesc; 3] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+            world_mirror.port_slot_item(1u16, world_mirror.PORT_DIR_BOTH, h_diamond, 5i64, 64i64, 0u32),
+            world_mirror.port_slot_item(2u16, world_mirror.PORT_DIR_BOTH, h_ruby, 4i64, 64i64, 0u32),
+        ]
+        let merge_buf: [u8; 144] = [0u8; 144]
+        let pos_merge: u64 = marrow.pack_block_pos(7i32, 120i32, 3i32)
+        assert world_mirror.encode_port_mirror_sync(
+            0i32, world_mirror.FACE_NONE, world_mirror.PORT_KIND_ITEM, pos_merge, 3u64, merge_slots, mut merge_buf,
+        ) == 144u64
+        assert dual_ring_push(pm_addr, merge_buf)
+
+        // 3. Publish a sided WorldlyContainer (furnace-style) at (0, 8, 120, 3): UP has diamond, DOWN has coal.
+        let pos_furn: u64 = marrow.pack_block_pos(8i32, 120i32, 3i32)
+        let up_slot: [world_mirror.PortSlotDesc; 1] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, h_diamond, 2i64, 64i64, 0u32),
+        ]
+        let dn_slot: [world_mirror.PortSlotDesc; 1] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_EXTRACT, h_coal, 3i64, 64i64, 0u32),
+        ]
+        let one_buf: [u8; 64] = [0u8; 64]
+        assert world_mirror.encode_port_mirror_sync(
+            0i32, world_mirror.FACE_UP, world_mirror.PORT_KIND_ITEM, pos_furn, 4u64, up_slot, mut one_buf,
+        ) == 64u64
+        assert dual_ring_push(pm_addr, one_buf)
+        assert world_mirror.encode_port_mirror_sync(
+            0i32, world_mirror.FACE_DOWN, world_mirror.PORT_KIND_ITEM, pos_furn, 5u64, dn_slot, mut one_buf,
+        ) == 64u64
+        assert dual_ring_push(pm_addr, one_buf)
+
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            // port_slot_get sees the 5 diamonds before any transfer on any directional face.
+            let pre_up: marrow.StackHandle = marrow.WorldRead.port_slot_get(0i32, 5i32, 120i32, 3i32, world_mirror.FACE_UP, 0u16)
+            let pre_n: marrow.StackHandle = marrow.WorldRead.port_slot_get(0i32, 5i32, 120i32, 3i32, world_mirror.FACE_NORTH, 0u16)
+            assert pre_up.key.bits == h_diamond && pre_up.amount == 5i64
+            assert pre_n.key.bits == h_diamond && pre_n.amount == 5i64
+
+            // simulate: true does not mutate the mirror or emit commands.
+            let sim_ext: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 5i32, 120i32, 3i32, 1u8, diamond, -2i64, true)
+            let sim_ins: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 5i32, 120i32, 3i32, 1u8, diamond, 7i64, true)
+            assert sim_ext.moved == -2i64 && sim_ext.remaining == 0i64 && sim_ext.simulated
+            assert sim_ins.moved == 7i64 && sim_ins.remaining == 0i64 && sim_ins.simulated
+            assert marrow.WorldRead.port_slot_get(0i32, 5i32, 120i32, 3i32, 1u8, 0u16).amount == 5i64
+            assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+
+            // Exact #266 sequence: -2 then +7 in the same tick on (0, 5, 120, 3) face 1 (UP).
+            let r1: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 5i32, 120i32, 3i32, 1u8, diamond, -2i64, false)
+            assert r1.moved == -2i64 && r1.remaining == 0i64 && !r1.simulated
+            assert marrow.WorldRead.port_slot_get(0i32, 5i32, 120i32, 3i32, 1u8, 0u16).amount == 3i64
+            let r2: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 5i32, 120i32, 3i32, 1u8, diamond, 7i64, false)
+            assert r2.moved == 7i64 && r2.remaining == 0i64 && !r2.simulated
+            assert marrow.WorldRead.port_slot_get(0i32, 5i32, 120i32, 3i32, 1u8, 0u16).amount == 10i64
+            // Sibling face sees the same optimistic FACE_NONE update.
+            assert marrow.WorldRead.port_slot_get(0i32, 5i32, 120i32, 3i32, world_mirror.FACE_SOUTH, 0u16).amount == 10i64
+
+            // Empty chest insert with top-nibble-0x7 diamond hash resolves via VCAT as Item (not Experience).
+            let r_empty: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 6i32, 120i32, 3i32, 1u8, diamond, 4i64, false)
+            assert r_empty.moved == 4i64 && r_empty.remaining == 0i64
+            assert marrow.WorldRead.port_slot_get(0i32, 6i32, 120i32, 3i32, 1u8, 0u16).amount == 4i64
+
+            // Two-pass insert merges into slot 1 before filling empty slot 0 (matching ContainerTransfer.applyDelta).
+            let r_merge: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 7i32, 120i32, 3i32, 1u8, diamond, 7i64, false)
+            assert r_merge.moved == 7i64
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.port_slot_get(0i32, 7i32, 120i32, 3i32, 1u8, 0u16))
+            assert marrow.WorldRead.port_slot_get(0i32, 7i32, 120i32, 3i32, 1u8, 1u16).amount == 12i64
+
+            // Packed ResourceKey matches a vanilla-mirrored canonical xxh64 slot.
+            let k_ruby: resource.ResourceKey = resource.key_new(.Item, 55u32, 0u32)
+            let r_ruby: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 7i32, 120i32, 3i32, 1u8, k_ruby, -3i64, false)
+            assert r_ruby.moved == -3i64
+            assert marrow.WorldRead.port_slot_get(0i32, 7i32, 120i32, 3i32, 1u8, 2u16).amount == 1i64
+
+            // Sided WorldlyContainer keeps faces independent and respects extract-only DOWN.
+            assert marrow.WorldWrite.storage_transfer(0i32, 8i32, 120i32, 3i32, world_mirror.FACE_DOWN, coal, 1i64, false).moved == 0i64
+            assert marrow.WorldWrite.storage_transfer(0i32, 8i32, 120i32, 3i32, world_mirror.FACE_DOWN, coal, -2i64, false).moved == -2i64
+            assert marrow.WorldWrite.storage_transfer(0i32, 8i32, 120i32, 3i32, world_mirror.FACE_NORTH, diamond, -1i64, false).moved == 0i64
+        }
+
+        // Verify emitted CMD_STORAGE_TRANSFER payloads (40 B header + UTF-8 item ID).
+        let cmd_buf: [u8; 256] = [0u8; 256]
+        let .Some((op1, _f1, n1)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert op1 == wire.CMD_STORAGE_TRANSFER && n1 == 57u32
+        assert wire.get_i32_le(cmd_buf, 0u64) == 0i32 && wire.get_i32_le(cmd_buf, 4u64) == 5i32
+        assert wire.get_i32_le(cmd_buf, 8u64) == 120i32 && wire.get_i32_le(cmd_buf, 12u64) == 3i32
+        assert cmd_buf[16u64] == world_mirror.FACE_NONE
+        assert wire.get_u32_le(cmd_buf, 20u64) == 0u32
+        assert wire.get_i64_le(cmd_buf, 24u64) == -2i64
+        assert bytes_to_str(cmd_buf[40u64..57u64]) == "minecraft:diamond"
+
+        let .Some((op2, _f2, n2)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert op2 == wire.CMD_STORAGE_TRANSFER && n2 == 57u32
+        assert cmd_buf[16u64] == world_mirror.FACE_NONE
+        assert wire.get_i64_le(cmd_buf, 24u64) == 7i64
+        assert bytes_to_str(cmd_buf[40u64..57u64]) == "minecraft:diamond"
+
+        let .Some((op3, _f3, n3)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert op3 == wire.CMD_STORAGE_TRANSFER && n3 == 57u32 && wire.get_i64_le(cmd_buf, 24u64) == 4i64
+        let .Some((op4, _f4, n4)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert op4 == wire.CMD_STORAGE_TRANSFER && n4 == 57u32 && wire.get_i64_le(cmd_buf, 24u64) == 7i64
+        let .Some((op5, _f5, n5)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert op5 == wire.CMD_STORAGE_TRANSFER && n5 == 49u32 && wire.get_i64_le(cmd_buf, 24u64) == -3i64
+        assert bytes_to_str(cmd_buf[40u64..49u64]) == "demo:ruby"
+        let .Some((op6, _f6, n6)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert op6 == wire.CMD_STORAGE_TRANSFER && n6 == 54u32
+        assert cmd_buf[16u64] == world_mirror.FACE_DOWN && wire.get_i64_le(cmd_buf, 24u64) == -2i64
+        assert bytes_to_str(cmd_buf[40u64..54u64]) == "minecraft:coal"
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+        assert dual_ring_peek_len(dg) == DUAL_RING_EMPTY
+
+        // 4. Removal snapshot evicts the chest; subsequent read is empty and transfer returns 0.
+        let rm_slots: [world_mirror.PortSlotDesc; 0] = []
+        let rm_buf: [u8; 24] = [0u8; 24]
+        assert world_mirror.encode_port_mirror_sync(
+            0i32, world_mirror.FACE_NONE, world_mirror.PORT_KIND_ITEM, pos_chest, 6u64, rm_slots, mut rm_buf,
+        ) == 24u64
+        assert dual_ring_push(pm_addr, rm_buf)
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.port_slot_get(0i32, 5i32, 120i32, 3i32, 1u8, 0u16))
+            assert marrow.WorldWrite.storage_transfer(0i32, 5i32, 120i32, 3i32, 1u8, diamond, -1i64, false).moved == 0i64
+        }
+
+        // 5. rt_sync_port_mirror_for_core drains >256 queued records in one call into core.world_mirror
+        //    when the live world is not borrowed, and compute_active_hooks arms a tick hook for WORLD_WRITE-only mods.
+        let b_done: HostBridge = rt_slot_take<HostBridge>(bh)
+        b_done.world_borrowed = false
+        let core: RuntimeCore = RuntimeCore.new()
+        let k: u32 = 0u32
+        while k < 300u32 {
+            let pk: u64 = marrow.pack_block_pos(100i32 + k.to_i32(), 64i32, 0i32)
+            assert world_mirror.encode_port_mirror_sync(
+                0i32, world_mirror.FACE_NONE, world_mirror.PORT_KIND_ITEM, pk, 10u64 + k.to_u64(), up_slot, mut one_buf,
+            ) == 64u64
+            assert dual_ring_push(pm_addr, one_buf)
+            k += 1u32
+        }
+        assert rt_sync_port_mirror_for_core(mut core, mut b_done) == 300u32
+        assert dual_ring_peek_len(pm_addr) == DUAL_RING_EMPTY
+        assert world_mirror.port_slot_count(core.world_mirror.ports, 0i32, 399i32, 64i32, 0i32, world_mirror.FACE_NONE) == 1u32
+
+        let empty_mods: Vec<ModMeta> = Vec.new<ModMeta>()
+        core.loader.slots[0u64].active = true
+        core.loader.slots[0u64].enabled = true
+        core.loader.slots[0u64].hooks_mask = wire.HOOK_COMMAND_EXEC
+        core.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_WORLD_WRITE
+        core.loader.active_hooks_mask = wire.HOOK_COMMAND_EXEC
+        assert (compute_active_hooks(core, empty_mods) & wire.HOOK_CLIENT_TICK) != 0u64
+        core.host_flags = wire.HOST_FLAG_SERVER
+        assert (compute_active_hooks(core, empty_mods) & wire.HOOK_SERVER_TICK) != 0u64
+    }
+}
+
 test "f1_drop_item_accepts_canonical_xxh64_and_known_zero_id_hash" {
     provide { sys.SysC, RtC } {
         let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(512u64))
