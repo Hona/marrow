@@ -1131,3 +1131,167 @@ test "physics_exact_landing_sets_on_ground_and_allows_step_up" {
     let r_jump: MoveResult = move_and_collide(mut b_jump, 0.0f64, 0.42f64, 0.0f64, 0.0f64, world)
     assert !r_jump.on_ground && !r_jump.hit_y
 }
+
+test "astar3d reaches a far goal across open ground with a small budget" {
+    // 150 blocks along x and z at once: a straight line estimate made this search most of the square between.
+    let ground: Vec<u8> = Vec.filled<u8>(200u64 * 3u64 * 200u64, 0u8)
+    for z in 0..200u32 {
+        for x in 0..200u32 { ground[voxel_index(x, 0u32, z, 200u32, 200u32)] = 1u8 }
+    }
+    let solver: AStar3D = AStar3D.new(ground.len())
+    let path: Vec<BlockPos> = Vec.new<BlockPos>()
+    let from: BlockPos = block_pos(5i32, 1i32, 5i32)
+    let to: BlockPos = block_pos(155i32, 1i32, 155i32)
+    let res: PathResult = AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, 200u32, 3u32, 200u32, ground.view_of(), from, to, 3u32, 4096u32, mut path)
+    assert res.reached && res.len == 301u32
+    assert res.expansions == 300u32
+
+    // Any slope, either way round: only the cells on the way are looked at.
+    let ends: [(BlockPos, BlockPos); 3] = [
+        (from, block_pos(155i32, 1i32, 55i32)),
+        (from, block_pos(55i32, 1i32, 155i32)),
+        (to, block_pos(20i32, 1i32, 90i32)),
+    ]
+    for (a, b) in ends {
+        let line: PathResult = AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, 200u32, 3u32, 200u32, ground.view_of(), a, b, 3u32, 4096u32, mut path)
+        assert line.reached && line.expansions + 1u32 == line.len
+    }
+
+    let air: Vec<u8> = Vec.filled<u8>(40u64 * 40u64 * 40u64, 0u8)
+    let high: BlockPos = block_pos(35i32, 35i32, 35i32)
+    let flown: PathResult = AStar3D.find_path_fly(mut solver, 0i32, 0i32, 0i32, 40u32, 40u32, 40u32, air.view_of(), from, high, 4096u32, mut path)
+    assert flown.reached && flown.len == 95u32
+}
+
+// The cheapest grounded cost by relaxing every move until nothing changes, or `.None` when `goal` cannot be reached.
+priv fn cheapest_walk(vox: [u8], sx: u32, sy: u32, sz: u32, start: BlockPos, goal: BlockPos, max_drop: u32) -> Option<f32> {
+    if vox[voxel_index(start.x.to_u32(), start.y.to_u32(), start.z.to_u32(), sx, sz)] != 0u8 {
+        return .None
+    }
+    let cost: Vec<f32> = Vec.filled<f32>(vox.len(), std.f32.INFINITY)
+    cost[voxel_index(start.x.to_u32(), start.y.to_u32(), start.z.to_u32(), sx, sz)] = 0.0f32
+    let changed: bool = true
+    while changed {
+        changed = false
+        for y in 0..sy {
+            for z in 0..sz {
+                for x in 0..sx {
+                    let here: f32 = cost[voxel_index(x, y, z, sx, sz)]
+                    if here == std.f32.INFINITY {
+                        continue
+                    }
+                    let grounded: bool = y > 0u32 && vox[voxel_index(x, y - 1u32, z, sx, sz)] != 0u8
+                    // The columns a move can end in: this one when falling, else the four beside it.
+                    for dir in 0..5u32 {
+                        if (dir == 4u32) == grounded {
+                            continue
+                        }
+                        let tx: i32 = x.to_i32() + (if dir == 0u32 { 1i32 } else if dir == 1u32 { -1i32 } else { 0i32 })
+                        let tz: i32 = z.to_i32() + (if dir == 2u32 { 1i32 } else if dir == 3u32 { -1i32 } else { 0i32 })
+                        if tx < 0i32 || tx >= sx.to_i32() || tz < 0i32 || tz >= sz.to_i32() {
+                            continue
+                        }
+                        let nx: u32 = tx.to_u32()
+                        let nz: u32 = tz.to_u32()
+                        let ny: u32 = y
+                        let step: f32 = 0.0f32
+                        if dir < 4u32 && vox[voxel_index(nx, y, nz, sx, sz)] != 0u8 {
+                            if y + 1u32 >= sy || vox[voxel_index(x, y + 1u32, z, sx, sz)] != 0u8 || vox[voxel_index(nx, y + 1u32, nz, sx, sz)] != 0u8 {
+                                continue
+                            }
+                            ny = y + 1u32
+                            step = 1.5f32
+                        } else if dir < 4u32 && vox[voxel_index(nx, y - 1u32, nz, sx, sz)] != 0u8 {
+                            step = 1.0f32
+                        } else {
+                            let found: bool = false
+                            for d in 1..max_drop + 1u32 {
+                                if d > y || vox[voxel_index(nx, y - d, nz, sx, sz)] != 0u8 {
+                                    break
+                                }
+                                if y > d && vox[voxel_index(nx, y - d - 1u32, nz, sx, sz)] != 0u8 {
+                                    ny = y - d
+                                    step = d.to_f32() + (if dir < 4u32 { 1.0f32 } else { 0.0f32 })
+                                    found = true
+                                    break
+                                }
+                            }
+                            if !found {
+                                continue
+                            }
+                        }
+                        let to: u64 = voxel_index(nx, ny, nz, sx, sz)
+                        if here + step < cost[to] {
+                            cost[to] = here + step
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let best: f32 = cost[voxel_index(goal.x.to_u32(), goal.y.to_u32(), goal.z.to_u32(), sx, sz)]
+    if best == std.f32.INFINITY { .None } else { .Some(best) }
+}
+
+priv fn walked_cost(path: Vec<BlockPos>) -> f32 {
+    let total: f32 = 0.0f32
+    for i in 1..path.len() {
+        let p: BlockPos = path[i]
+        let prev: BlockPos = path[i - 1u64]
+        let down: i32 = prev.y - p.y
+        total += if p.x == prev.x && p.z == prev.z {
+            down.to_f32()
+        } else if down < 0i32 {
+            1.5f32
+        } else {
+            1.0f32 + down.to_f32()
+        }
+    }
+    total
+}
+
+priv fn standing_at(vox: [u8], x: u32, z: u32, sx: u32, sy: u32, sz: u32) -> BlockPos {
+    let y: u32 = 0u32
+    while y + 1u32 < sy && vox[voxel_index(x, y, z, sx, sz)] != 0u8 {
+        y += 1u32
+    }
+    block_pos(x.to_i32(), y.to_i32(), z.to_i32())
+}
+
+test "astar3d grounded paths are cheapest on random terrain" {
+    let rng: Rng = Rng { state: prim.CANONICAL_SEED }
+    let solver: AStar3D = AStar3D.new(1024u64)
+    let path: Vec<BlockPos> = Vec.new<BlockPos>()
+    let reached: u32 = 0u32
+    for _ in 0..2000u64 {
+        let sx: u32 = 3u32 + (rng_next(mut rng) % 8u64).to_u32()
+        let sy: u32 = 4u32 + (rng_next(mut rng) % 6u64).to_u32()
+        let sz: u32 = 3u32 + (rng_next(mut rng) % 8u64).to_u32()
+        // Columns of random height with a few loose blocks, so that there are stairs, drops and ledges.
+        let vox: Vec<u8> = Vec.filled<u8>((sx * sy * sz).to_u64(), 0u8)
+        for z in 0..sz {
+            for x in 0..sx {
+                let height: u32 = 1u32 + (rng_next(mut rng) % 3u64).to_u32()
+                for y in 0..sy {
+                    if y < height || (rng_next(mut rng) % 8u64) == 0u64 {
+                        vox[voxel_index(x, y, z, sx, sz)] = 1u8
+                    }
+                }
+            }
+        }
+        // Both ends on the lowest free cell of their column, as a body stands.
+        let from: BlockPos = standing_at(vox.view_of(), (rng_next(mut rng) % sx.to_u64()).to_u32(), (rng_next(mut rng) % sz.to_u64()).to_u32(), sx, sy, sz)
+        let to: BlockPos = standing_at(vox.view_of(), (rng_next(mut rng) % sx.to_u64()).to_u32(), (rng_next(mut rng) % sz.to_u64()).to_u32(), sx, sy, sz)
+        let max_drop: u32 = (rng_next(mut rng) % 5u64).to_u32()
+        let res: PathResult = AStar3D.find_path(mut solver, 0i32, 0i32, 0i32, sx, sy, sz, vox.view_of(), from, to, max_drop, 4096u32, mut path)
+        match cheapest_walk(vox.view_of(), sx, sy, sz, from, to, max_drop) {
+            .Some(cost) => {
+                assert res.reached && walked_cost(path) == cost
+                reached += 1u32
+            }
+            .None => assert !res.reached,
+        }
+    }
+    assert reached > 1000u32
+}

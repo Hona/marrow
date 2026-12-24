@@ -182,6 +182,81 @@ priv fn heuristic(ax: i32, ay: i32, az: i32, bx: i64, by: i64, bz: i64) -> f64 {
     std.f64.sqrt(dx * dx + dy * dy + dz * dz)
 }
 
+// The least that a grounded path from `a` to `b` can still cost. A step to the side is at least 1, each block down costs 1
+// more, and a block up comes only with a step that costs 1.5. No move lowers it by more than it costs, so A* stays
+// optimal, and it is never below the straight line.
+priv fn grounded_bound(ax: i32, ay: i32, az: i32, bx: i64, by: i64, bz: i64) -> f64 {
+    let flat: f64 = std.f64.abs((ax.to_i64() - bx).to_f64()) + std.f64.abs((az.to_i64() - bz).to_f64())
+    let up: f64 = (by - ay.to_i64()).to_f64()
+    if up <= 0.0f64 {
+        return flat - up
+    }
+    let stairs: f64 = flat + up * 0.5f64
+    let steep: f64 = up * 1.5f64
+    if stairs > steep { stairs } else { steep }
+}
+
+// The least that a flying path can cost: its steps are along one axis each.
+priv fn fly_bound(ax: i32, ay: i32, az: i32, bx: i64, by: i64, bz: i64) -> f64 {
+    std.f64.abs((ax.to_i64() - bx).to_f64()) + std.f64.abs((ay.to_i64() - by).to_f64())
+        + std.f64.abs((az.to_i64() - bz).to_f64())
+}
+
+// Whether `a` is within about a cell of the straight line that leads `l` to the goal.
+priv fn by_the_line(ax: f64, az: f64, lx: f64, lz: f64) -> bool {
+    let wide: f64 = std.f64.abs(lx)
+    let deep: f64 = std.f64.abs(lz)
+    std.f64.abs(ax * lz - az * lx) <= (if wide > deep { wide } else { deep })
+}
+
+// What one search aims at. Local coordinates; `tie` scales a straight line distance to less than a quarter.
+priv struct Aim {
+    gx: i64
+    gy: i64
+    gz: i64
+    stx: i64
+    sty: i64
+    stz: i64
+    fly: bool
+    start_bound: f64
+    tie: f64
+}
+
+priv fn aim_at(stx: i32, sty: i32, stz: i32, gx: i64, gy: i64, gz: i64, fly: bool, sx: u32, sy: u32, sz: u32) -> Aim {
+    let far: f64 = heuristic(stx, sty, stz, gx, gy, gz) + sx.to_f64() + sy.to_f64() + sz.to_f64()
+    Aim {
+        gx: gx
+        gy: gy
+        gz: gz
+        stx: stx.to_i64()
+        sty: sty.to_i64()
+        stz: stz.to_i64()
+        fly: fly
+        start_bound: if fly { fly_bound(stx, sty, stz, gx, gy, gz) } else { grounded_bound(stx, sty, stz, gx, gy, gz) }
+        tie: 0.25f64 / far
+    }
+}
+
+// The queue key of a node: the cost of a path through it at least, less what `start` has. Costs, and so these, are
+// multiples of 0.5, so taking up to 0.25 from a node near the straight line only orders it before others of the same
+// cost. Those nearer the goal come first, which walks across open ground without looking beside the way. All other
+// ties stay in the order of the cells, which reads memory in rows.
+priv fn queue_key(aim: Aim, x: i32, y: i32, z: i32, g: f32, h: f64) -> f32 {
+    let bound: f64 = if aim.fly {
+        fly_bound(x, y, z, aim.gx, aim.gy, aim.gz)
+    } else {
+        grounded_bound(x, y, z, aim.gx, aim.gy, aim.gz)
+    }
+    let ax: f64 = (x.to_i64() - aim.gx).to_f64()
+    let az: f64 = (z.to_i64() - aim.gz).to_f64()
+    let lx: f64 = (aim.stx - aim.gx).to_f64()
+    let lz: f64 = (aim.stz - aim.gz).to_f64()
+    let near: bool = by_the_line(ax, az, lx, lz)
+        && (!aim.fly || by_the_line(ax, (y.to_i64() - aim.gy).to_f64(), lx, (aim.sty - aim.gy).to_f64()))
+    let first: f64 = if near { h * aim.tie - 0.25f64 } else { 0.0f64 }
+    (g.to_f64() + (bound - aim.start_bound) + first).to_f32()
+}
+
 priv fn max_valid_axis(origin: i32, size: u32) -> i32 {
     let rem: i64 = 2147483647i64 - origin.to_i64() + 1i64
     let sz64: i64 = size.to_i64()
@@ -262,10 +337,7 @@ priv fn relax(
     vx: i32,
     vy: i32,
     vz: i32,
-    gx: i64,
-    gy: i64,
-    gz: i64,
-    start_h: f64,
+    aim: Aim,
     mut best_node: u32,
     mut best_h: f64,
     mut best_g: f32,
@@ -278,8 +350,8 @@ priv fn relax(
         s.seen[vi] = stamp
         s.g_score[vi] = cand_g
         s.parent[vi] = u
-        let h: f64 = heuristic(vx, vy, vz, gx, gy, gz)
-        let f_key: f32 = (cand_g.to_f64() + (h - start_h)).to_f32()
+        let h: f64 = heuristic(vx, vy, vz, aim.gx, aim.gy, aim.gz)
+        let f_key: f32 = queue_key(aim, vx, vy, vz, cand_g, h)
         heap_push(mut s.heap_node, mut s.heap_f, v, f_key)
         if h < best_h || (h == best_h && cand_g < best_g) {
             best_node = v
@@ -296,9 +368,9 @@ priv fn empty_result() -> PathResult {
 /// Finds a grounded path from `start` to `goal` over the local voxel grid `(ox, oy, oz, sx, sy, sz)`.
 ///
 /// Supports 4 cardinal horizontal steps, 1-block step-ups (requiring passable headroom above
-/// `start` of the step), and safe drops up to `max_drop` blocks onto solid ground. Uses an
-/// admissible Euclidean heuristic and stops strictly at `max_expansions`, writing the full path
-/// or the closest reachable partial path into `out_path` (from `start` to endpoint).
+/// `start` of the step), and safe drops up to `max_drop` blocks onto solid ground. A path to
+/// `goal` found before the budget runs out is a cheapest one. Stops strictly at `max_expansions`, writing the full path
+/// or the path to the node closest to `goal` in a straight line into `out_path`.
 pub fn AStar3D.find_path(
     mut solver: AStar3D,
     ox: i32,
@@ -355,6 +427,7 @@ pub fn AStar3D.find_path(
     }
 
     let start_h: f64 = heuristic(stx, sty, stz, gx, gy, gz)
+    let aim: Aim = aim_at(stx, sty, stz, gx, gy, gz, false, sx, sy, sz)
     solver.seen[start_idx.to_u64()] = stamp
     solver.g_score[start_idx.to_u64()] = 0.0f32
     solver.parent[start_idx.to_u64()] = NO_PARENT
@@ -415,7 +488,7 @@ pub fn AStar3D.find_path(
                     }
                     if ny > 0i32 && is_solid(solid, ux, ny - 1i32, uz, sx, sz) {
                         let v: u32 = voxel_index(ux.to_u32(), ny.to_u32(), uz.to_u32(), sx, sz).to_u32()
-                        relax(mut solver, stamp, u, v, ug + d.to_f32(), ux, ny, uz, gx, gy, gz, start_h, mut best_node, mut best_h, mut best_g)
+                        relax(mut solver, stamp, u, v, ug + d.to_f32(), ux, ny, uz, aim, mut best_node, mut best_h, mut best_g)
                         break
                     }
                     d += 1i32
@@ -433,7 +506,7 @@ pub fn AStar3D.find_path(
                     // Flat walk if supported, otherwise safe drop up to max_drop.
                     if is_solid(solid, nx, uy - 1i32, nz, sx, sz) {
                         let v: u32 = voxel_index(nx.to_u32(), uy.to_u32(), nz.to_u32(), sx, sz).to_u32()
-                        relax(mut solver, stamp, u, v, ug + COST_FLAT, nx, uy, nz, gx, gy, gz, start_h, mut best_node, mut best_h, mut best_g)
+                        relax(mut solver, stamp, u, v, ug + COST_FLAT, nx, uy, nz, aim, mut best_node, mut best_h, mut best_g)
                     } else {
                         let d: i32 = 1i32
                         while d <= drop_lim {
@@ -443,7 +516,7 @@ pub fn AStar3D.find_path(
                             }
                             if ny > 0i32 && is_solid(solid, nx, ny - 1i32, nz, sx, sz) {
                                 let v: u32 = voxel_index(nx.to_u32(), ny.to_u32(), nz.to_u32(), sx, sz).to_u32()
-                                relax(mut solver, stamp, u, v, ug + COST_FLAT + d.to_f32(), nx, ny, nz, gx, gy, gz, start_h, mut best_node, mut best_h, mut best_g)
+                                relax(mut solver, stamp, u, v, ug + COST_FLAT + d.to_f32(), nx, ny, nz, aim, mut best_node, mut best_h, mut best_g)
                                 break
                             }
                             d += 1i32
@@ -453,7 +526,7 @@ pub fn AStar3D.find_path(
                     // 1-block step-up onto solid neighbor at (nx, uy, nz).
                     let ny: i32 = uy + 1i32
                     let v: u32 = voxel_index(nx.to_u32(), ny.to_u32(), nz.to_u32(), sx, sz).to_u32()
-                    relax(mut solver, stamp, u, v, ug + COST_STEP_UP, nx, ny, nz, gx, gy, gz, start_h, mut best_node, mut best_h, mut best_g)
+                    relax(mut solver, stamp, u, v, ug + COST_STEP_UP, nx, ny, nz, aim, mut best_node, mut best_h, mut best_g)
                 }
             }
             dir += 1u64
@@ -526,6 +599,7 @@ pub fn AStar3D.find_path_fly(
     }
 
     let start_h: f64 = heuristic(stx, sty, stz, gx, gy, gz)
+    let aim: Aim = aim_at(stx, sty, stz, gx, gy, gz, true, sx, sy, sz)
     solver.seen[start_idx.to_u64()] = stamp
     solver.g_score[start_idx.to_u64()] = 0.0f32
     solver.parent[start_idx.to_u64()] = NO_PARENT
@@ -581,7 +655,7 @@ pub fn AStar3D.find_path_fly(
             if nx >= 0i32 && nx < sxi && ny >= 0i32 && ny < syi && nz >= 0i32 && nz < szi {
                 if !is_solid(solid, nx, ny, nz, sx, sz) {
                     let v: u32 = voxel_index(nx.to_u32(), ny.to_u32(), nz.to_u32(), sx, sz).to_u32()
-                    relax(mut solver, stamp, u, v, ug + COST_FLAT, nx, ny, nz, gx, gy, gz, start_h, mut best_node, mut best_h, mut best_g)
+                    relax(mut solver, stamp, u, v, ug + COST_FLAT, nx, ny, nz, aim, mut best_node, mut best_h, mut best_g)
                 }
             }
             dir += 1u64
