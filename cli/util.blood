@@ -562,20 +562,57 @@ priv fn is_sdk_test_file(rel: str) -> bool {
         || base.ends_with("_spec.blood")
 }
 
+/// Returns the additional public Marrow SDK package names installed beyond the
+/// core `sdk_stage_rel_dirs()` and `kit_vanilla` closure. When `full` is `true`,
+/// also includes lower-level engine and tooling packages shipped in `--full`.
+pub fn sdk_mod_extra_seed_names(full: bool) -> Vec<str> {
+    let names: Vec<str> = [
+        "anim",
+        "audio",
+        "cmd",
+        "component",
+        "craft",
+        "datapack",
+        "expr",
+        "glsl",
+        "graph",
+        "image",
+        "nbt",
+        "net",
+        "noise",
+        "particle",
+        "portal",
+        "progress",
+        "save",
+        "schematic",
+        "storage",
+        "thermo",
+        "world_pool",
+        "worldgen",
+    ]
+    if full {
+        names.push("chunk")
+        names.push("diag")
+        names.push("gpu")
+        names.push("http")
+        names.push("mappings")
+        names.push("patch")
+        names.push("world_mirror")
+    }
+    names
+}
+
 priv fn is_sdk_dep_name(name: str) -> bool {
-    name == "marrow"
-        || name == "prim"
-        || name == "wire"
-        || name == "abi_vtable"
-        || name == "math"
-        || name == "pack"
-        || name == "bcfg"
-        || name == "theme"
-        || name == "mesh"
-        || name == "resource"
-        || name == "content"
-        || name == "combat"
-        || name == "ai"
+    if name == "video" || name == "launcher" || name == "bot" || name == "importer" {
+        return false
+    }
+    if name == "kit_vanilla" || name == "kit_studio" {
+        return true
+    }
+    match package_tier(name, false) {
+        .Some(t) => t <= 4u32,
+        .None => false,
+    }
 }
 
 priv fn stage_is_ident_char(c: u8) -> bool {
@@ -1045,6 +1082,24 @@ priv fn stage_sdk_and_mods_workspace_impl(
             members.push(move dst_member)
             ei += 1u64
         }
+    }
+
+    let vmi: u64 = 0u64
+    while vmi < parsed_mods.len() {
+        let pm: StageModParsed = parsed_mods[vmi]
+        let vdi: u64 = 0u64
+        while vdi < pm.parsed.deps.len() {
+            let dep: str = pm.parsed.deps[vdi]
+            if dep.len() > 0u64 && staged_names.lookup(dep) is .None {
+                let pkg_file: str = pjoin(pm.dir, "package.blood")
+                if is_sdk_dep_name(dep) {
+                    return .Err("${pkg_file}: dependency '${dep}' is a Marrow SDK package but is not installed in '${sdk_root}'; run 'marrow sdk install' (or 'marrow sdk install --full') to update your SDK")
+                }
+                return .Err("${pkg_file}: dependency '${dep}' was not found in Marrow SDK '${sdk_root}' (check the package name, or specify an explicit .Path / .Git source)")
+            }
+            vdi += 1u64
+        }
+        vmi += 1u64
     }
 
     let used_slugs: Vec<str> = Vec.new<str>()
@@ -2284,5 +2339,105 @@ test "util_stage_transitive_bfs_cycles_and_skip_mod_tests" {
             },
             .Err { .. } => assert false,
         }
+    }
+}
+
+test "util_sdk_dep_names_and_missing_dep_diagnostics" {
+    let def_extra: Vec<str> = sdk_mod_extra_seed_names(false)
+    let full_extra: Vec<str> = sdk_mod_extra_seed_names(true)
+    assert def_extra.len() == 22u64
+    assert full_extra.len() == 29u64
+    let i: u64 = 0u64
+    while i < full_extra.len() {
+        assert is_sdk_dep_name(full_extra[i])
+        i += 1u64
+    }
+    assert is_sdk_dep_name("marrow")
+    assert is_sdk_dep_name("prim")
+    assert is_sdk_dep_name("ui")
+    assert is_sdk_dep_name("kit_vanilla")
+    assert is_sdk_dep_name("kit_studio")
+    assert !is_sdk_dep_name("cli")
+    assert !is_sdk_dep_name("runtime")
+    assert !is_sdk_dep_name("agent")
+    assert !is_sdk_dep_name("bot")
+    assert !is_sdk_dep_name("importer")
+    assert !is_sdk_dep_name("launcher")
+    assert !is_sdk_dep_name("video")
+    assert !is_sdk_dep_name("ember")
+    assert !is_sdk_dep_name("no_such_pkg")
+
+    // Dep entries with explicit path, git, or source fields are not treated as bare workspace deps.
+    let mixed_pkg: str = "Package {\n    name: \"mixed_mod\"\n    caps: []\n    deps: [\n        Dep { name: \"marrow\", caps: [] },\n        Dep { name: \"by_path\", path: \"../by_path\", caps: [] },\n        Dep { path: \"../rev\", name: \"rev_path\", caps: [] },\n        Dep { name: \"by_git\", git: \"https://example.com/repo.git\", caps: [] },\n        Dep { name: \"src_path\", source: .Path {\n            path: \"../src_path\",\n        }, caps: [] },\n        Dep { name: \"src_git\", source: .Git { url: \"https://example.com/r.git\", rev: \"abc\" } },\n        Dep { name: \"src_tuple\", source: .Path(\"../tuple\"), caps: [] },\n        Dep { name: \"particle\", caps: [] },\n    ]\n}\n"
+    let parsed_mixed: ParsedPkg = parse_package_blood(mixed_pkg)
+    assert parsed_mixed.name == "mixed_mod"
+    assert parsed_mixed.deps.len() == 2u64
+    assert parsed_mixed.deps[0u64] == "marrow"
+    assert parsed_mixed.deps[1u64] == "particle"
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-util-missing-dep-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        let sdk: str = pjoin(base, "sdk")
+        let rels: Vec<str> = sdk_stage_rel_dirs()
+        let ws_members: Vec<str> = Vec.new<str>()
+        let si: u64 = 0u64
+        while si < rels.len() {
+            let pdir: str = pjoin(sdk, rels[si])
+            let pname: str = if rels[si] == "packages/sdk" { "marrow" } else { "core_${si}" }
+            assert fs_write_text(pjoin(pdir, "package.blood"), "Package { name: \"${pname}\" caps: [] deps: [] }\n")
+            assert fs_write_text(pjoin(pdir, "lib.blood"), "namespace ${pname}\n")
+            ws_members.push(rels[si].clone())
+            si += 1u64
+        }
+        assert write_workspace_blood(sdk, ws_members)
+
+        // (a) Uninstalled Marrow SDK package points users to marrow sdk install / --full, not workspace.blood.
+        let mod_sdk: str = pjoin(base, "mod_sdk")
+        assert fs_write_text(
+            pjoin(mod_sdk, "package.blood"),
+            "Package { name: \"mod_sdk\" caps: [] deps: [Dep { name: \"marrow\", caps: [] }, Dep { name: \"kit_studio\", caps: [] }] }\n",
+        )
+        assert fs_write_text(pjoin(mod_sdk, "lib.blood"), "namespace mod_sdk\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_sdk"), sdk, [mod_sdk]) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("dependency 'kit_studio' is a Marrow SDK package but is not installed")
+                assert error.contains("marrow sdk install")
+                assert error.contains("marrow sdk install --full")
+                assert !error.contains("workspace.blood")
+            },
+        }
+
+        // (b) Unknown package suggests checking the name or using an explicit .Path / .Git source.
+        let mod_typo: str = pjoin(base, "mod_typo")
+        assert fs_write_text(
+            pjoin(mod_typo, "package.blood"),
+            "Package { name: \"mod_typo\" caps: [] deps: [Dep { name: \"marrow\", caps: [] }, Dep { name: \"no_such_pkg\", caps: [] }] }\n",
+        )
+        assert fs_write_text(pjoin(mod_typo, "lib.blood"), "namespace mod_typo\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_typo"), sdk, [mod_typo]) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("dependency 'no_such_pkg' was not found in Marrow SDK")
+                assert error.contains(".Path / .Git")
+                assert !error.contains("marrow sdk install")
+                assert !error.contains("workspace.blood")
+            },
+        }
+
+        // (c) Co-staged peer mod and explicit external-source dep pass validation cleanly.
+        let mod_a: str = pjoin(base, "mod_a")
+        assert fs_write_text(pjoin(mod_a, "package.blood"), "Package { name: \"mod_a\" caps: [] deps: [Dep { name: \"marrow\", caps: [] }] }\n")
+        assert fs_write_text(pjoin(mod_a, "lib.blood"), "namespace mod_a\n")
+        let mod_b: str = pjoin(base, "mod_b")
+        assert fs_write_text(
+            pjoin(mod_b, "package.blood"),
+            "Package { name: \"mod_b\" caps: [] deps: [Dep { name: \"marrow\", caps: [] }, Dep { name: \"mod_a\", caps: [] }, Dep { name: \"ext_local\", source: .Path { path: \"../ext_local\" }, caps: [] }] }\n",
+        )
+        assert fs_write_text(pjoin(mod_b, "lib.blood"), "namespace mod_b\n")
+        assert stage_sdk_and_mods_workspace(pjoin(base, "stage_pair"), sdk, [mod_a, mod_b]) is .Ok { .. }
     }
 }

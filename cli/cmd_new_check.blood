@@ -437,6 +437,7 @@ priv fn pkg_skip_balanced(src: str, mut pos: u64, open_c: u8, close_c: u8) {
 priv fn pkg_parse_dep_struct(src: str, mut pos: u64) -> str {
     let n: u64 = src.len()
     let dep_name: str = ""
+    let has_external_source: bool = false
     if pos >= n || src.byte(pos) != '{' {
         return dep_name
     }
@@ -456,6 +457,9 @@ priv fn pkg_parse_dep_struct(src: str, mut pos: u64) -> str {
         }
         pkg_skip_trivia(src, mut pos)
         if pos < n && src.byte(pos) == ':' {
+            if key == "path" || key == "git" || key == "source" {
+                has_external_source = true
+            }
             pos += 1u64
             pkg_skip_trivia(src, mut pos)
             if pos < n {
@@ -473,13 +477,26 @@ priv fn pkg_parse_dep_struct(src: str, mut pos: u64) -> str {
                     while pos < n {
                         let tc: u8 = src.byte(pos)
                         if tc == ',' || tc == '}' || tc == '\n' { break }
-                        pos += 1u64
+                        if tc == '{' {
+                            pkg_skip_balanced(src, mut pos, '{', '}')
+                        } else if tc == '[' {
+                            pkg_skip_balanced(src, mut pos, '[', ']')
+                        } else if tc == '(' {
+                            pkg_skip_balanced(src, mut pos, '(', ')')
+                        } else if tc == '"' {
+                            let _ = pkg_read_str(src, mut pos)
+                        } else {
+                            pos += 1u64
+                        }
                     }
                 }
             }
         }
         pkg_skip_trivia(src, mut pos)
         if pos < n && src.byte(pos) == ',' { pos += 1u64 }
+    }
+    if has_external_source {
+        return ""
     }
     dep_name
 }

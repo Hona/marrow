@@ -1323,18 +1323,19 @@ priv fn sdk_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Copies the default Marrow SDK (`sdk_stage_rel_dirs()`, `kit_vanilla`, and its transitive dependencies)
-/// from `from_root` into `dest_dir`, writing `workspace.blood` and `sdk_manifest.json`.
+/// Copies the default Marrow SDK (`sdk_stage_rel_dirs()`, `kit_vanilla`,
+/// `sdk_mod_extra_seed_names(false)`, and their transitive dependencies) from
+/// `from_root` into `dest_dir`, writing `workspace.blood` and `sdk_manifest.json`.
 pub fn install_sdk_packages(from_root: str, dest_dir: str) -> Result<SdkInstallSummary, str> needs { std.sys.Fs } {
     install_sdk_packages_with_opts(from_root, dest_dir, false)
 }
 
 /// Copies Marrow SDK packages from `from_root` into `dest_dir`, then emits a clean
 /// `workspace.blood` listing every installed member and writes `sdk_manifest.json`.
-/// The default install (`full == false`) includes `sdk_stage_rel_dirs()` plus `kits/vanilla`
-/// (`kit_vanilla`) and its transitive workspace dependencies (`ui`, `theme`, `layout`, `font`,
-/// `text`, `manifest`, and their dependencies). When `full` is `true`, also copies
-/// `kits/studio` (`kit_studio`) and its transitive dependencies.
+/// The default install (`full == false`) includes `sdk_stage_rel_dirs()`, `kits/vanilla`
+/// (`kit_vanilla`), `sdk_mod_extra_seed_names(false)`, and their transitive workspace
+/// dependencies. When `full` is `true`, also copies `kits/studio` (`kit_studio`),
+/// `sdk_mod_extra_seed_names(true)`, and their transitive dependencies.
 pub fn install_sdk_packages_with_opts(
     from_root: str,
     dest_dir: str,
@@ -1391,6 +1392,12 @@ pub fn install_sdk_packages_with_opts(
         seed_deps.push(seeds[fsi].clone())
         fsi += 1u64
     }
+    let extra_seeds: Vec<str> = sdk_mod_extra_seed_names(full)
+    let esi: u64 = 0u64
+    while esi < extra_seeds.len() {
+        seed_deps.push(extra_seeds[esi].clone())
+        esi += 1u64
+    }
     let extra_rels: Vec<str> = stage_collect_transitive_ws_rels(abs_from, seed_deps, mut staged_names, mut staged_rels)
     let rqi: u64 = 0u64
     while rqi < seeds.len() {
@@ -1399,6 +1406,16 @@ pub fn install_sdk_packages_with_opts(
             return .Err("missing required ${mode_label} SDK package '${req}' in workspace '${abs_from}'")
         }
         rqi += 1u64
+    }
+    if sdk_is_regular_file(pjoin(abs_from, "packages/game/worldgen/package.blood")) {
+        let eqi: u64 = 0u64
+        while eqi < extra_seeds.len() {
+            let req_extra: str = extra_seeds[eqi]
+            if staged_names.lookup(req_extra) is .None {
+                return .Err("missing required ${mode_label} SDK package '${req_extra}' in workspace '${abs_from}'")
+            }
+            eqi += 1u64
+        }
     }
     let ei: u64 = 0u64
     while ei < extra_rels.len() {
@@ -2802,6 +2819,140 @@ test "cli_sdk_install_full_and_resolve_priority" {
         assert write_workspace_blood(incomplete, sdk_stage_rel_dirs())
         assert install_sdk_packages_with_opts(incomplete, pjoin(base, "incomplete-def"), false) is .Err { .. }
         assert install_sdk_packages_with_opts(incomplete, pjoin(base, "incomplete-out"), true) is .Err { .. }
+    }
+}
+
+test "cli_sdk_install_real_workspace_and_full_extras" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let .Some(ws_root) = find_sdk_workspace_ancestor(".") else {
+            return
+        }
+        if !sdk_is_regular_file(pjoin(ws_root, "packages/game/worldgen/package.blood")) {
+            return
+        }
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-sdk-real-ws-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let def_dest: str = pjoin(base, "sdk-default")
+        let def_sum: SdkInstallSummary = match install_sdk_packages_with_opts(ws_root, def_dest, false) {
+            .Ok(s) => move s,
+            .Err(_) => { assert false; return },
+        }
+        assert !def_sum.full
+        assert def_sum.package_count >= 46u64
+        let def_ws: str = fs_read_text(pjoin(def_dest, "workspace.blood")) ?? ""
+        let expected_def_rels: Vec<str> = [
+            "packages/sdk",
+            "packages/engine/ui",
+            "kits/vanilla",
+            "packages/engine/anim",
+            "packages/engine/audio",
+            "packages/game/cmd",
+            "packages/game/component",
+            "packages/game/craft",
+            "packages/game/datapack",
+            "packages/core/expr",
+            "packages/core/glsl",
+            "packages/game/graph",
+            "packages/core/image",
+            "packages/core/nbt",
+            "packages/game/net",
+            "packages/game/noise",
+            "packages/engine/particle",
+            "packages/game/portal",
+            "packages/game/progress",
+            "packages/core/save",
+            "packages/game/schematic",
+            "packages/game/storage",
+            "packages/game/thermo",
+            "packages/game/world_pool",
+            "packages/game/worldgen",
+        ]
+        let di: u64 = 0u64
+        while di < expected_def_rels.len() {
+            let rel: str = expected_def_rels[di]
+            assert def_ws.contains("\"${rel}\"")
+            assert fs_exists(pjoin(pjoin(def_dest, rel), "package.blood"))
+            di += 1u64
+        }
+        let full_only_rels: Vec<str> = [
+            "kits/studio",
+            "packages/engine/chunk",
+            "packages/core/diag",
+            "packages/engine/gpu",
+            "packages/core/http",
+            "packages/core/mappings",
+            "packages/core/patch",
+            "packages/engine/world_mirror",
+        ]
+        let fi: u64 = 0u64
+        while fi < full_only_rels.len() {
+            let rel: str = full_only_rels[fi]
+            assert !def_ws.contains("\"${rel}\"")
+            assert !fs_exists(pjoin(pjoin(def_dest, rel), "package.blood"))
+            fi += 1u64
+        }
+
+        // Requesting --full from a default installed SDK fails cleanly on missing --full extras.
+        match install_sdk_packages_with_opts(def_dest, pjoin(base, "sdk-bad-full"), true) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("missing required --full SDK package"),
+        }
+
+        // Staging a mod that needs kit_studio against the default SDK yields an actionable error.
+        let mod_dir: str = pjoin(base, "needs_studio")
+        assert fs_write_text(
+            pjoin(mod_dir, "package.blood"),
+            "Package { name: \"needs_studio\" caps: [] deps: [Dep { name: \"marrow\", caps: [] }, Dep { name: \"kit_studio\", caps: [] }] }\n",
+        )
+        assert fs_write_text(pjoin(mod_dir, "lib.blood"), "namespace needs_studio\n")
+        match stage_sdk_and_mods_workspace(pjoin(base, "stage_studio"), def_dest, [mod_dir]) {
+            .Ok(_) => assert false,
+            .Err(msg) => {
+                assert msg.contains("kit_studio")
+                assert msg.contains("marrow sdk install --full")
+                assert !msg.contains("workspace.blood")
+            },
+        }
+
+        let full_dest: str = pjoin(base, "sdk-full")
+        let full_sum: SdkInstallSummary = match install_sdk_packages_with_opts(ws_root, full_dest, true) {
+            .Ok(s) => move s,
+            .Err(_) => { assert false; return },
+        }
+        assert full_sum.full
+        assert full_sum.package_count == def_sum.package_count + 8u64
+        let full_ws: str = fs_read_text(pjoin(full_dest, "workspace.blood")) ?? ""
+        let fci: u64 = 0u64
+        while fci < full_only_rels.len() {
+            let rel: str = full_only_rels[fci]
+            assert full_ws.contains("\"${rel}\"")
+            assert fs_exists(pjoin(pjoin(full_dest, rel), "package.blood"))
+            fci += 1u64
+        }
+        let excluded_rels: Vec<str> = [
+            "cli",
+            "packages/runtime",
+            "packages/agent/agent",
+            "packages/agent/bot",
+            "packages/agent/importer",
+            "packages/agent/launcher",
+            "packages/agent/video",
+            "examples/ember",
+        ]
+        let xi: u64 = 0u64
+        while xi < excluded_rels.len() {
+            assert !full_ws.contains("\"${excluded_rels[xi]}\"")
+            xi += 1u64
+        }
+
+        // Removing a default extra package from a full-layout workspace triggers the extra_seeds guard.
+        fs_remove_tree_quiet(pjoin(def_dest, "packages/engine/particle"))
+        match install_sdk_packages_with_opts(def_dest, pjoin(base, "sdk-bad-def"), false) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("missing required default SDK package 'particle'"),
+        }
     }
 }
 

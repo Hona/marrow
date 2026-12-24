@@ -1065,6 +1065,47 @@ jobs:
           & $env:MARROW_BIN test-tiers --tier 0 --dry-run --json | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Smoke test out-of-tree mod against installed SDK
+        if: steps.blood-cfg.outputs.available == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $smokeRoot = Join-Path $env:RUNNER_TEMP 'marrow-sdk-smoke'
+          $sdkDir = Join-Path $smokeRoot 'sdk'
+          $modDir = Join-Path $smokeRoot 'sdk_smoke_mod'
+          $testDb = Join-Path $smokeRoot 'blood-test-db'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $smokeRoot
+          try {
+            & $env:MARROW_BIN sdk install --from . --dest $sdkDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $env:MARROW_BIN new sdk-smoke-mod --dir $modDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $pkgPath = Join-Path $modDir 'package.blood'
+            $pkgText = @(
+              'Package {'
+              '    name: "sdk_smoke_mod"'
+              '    caps: []'
+              '    unloaded: ["marrow.blood"]'
+              '    deps: ['
+              '        Dep { name: "marrow", caps: [] },'
+              '        Dep { name: "particle", caps: [] },'
+              '        Dep { name: "craft", caps: [] },'
+              '        Dep { name: "cmd", caps: [] },'
+              '        Dep { name: "anim", caps: [] },'
+              '        Dep { name: "worldgen", caps: [] },'
+              '    ]'
+              '}'
+              ''
+            ) -join "`n"
+            [System.IO.File]::WriteAllText($pkgPath, $pkgText, [System.Text.UTF8Encoding]::new($false))
+            & $env:MARROW_BIN test $modDir --sdk $sdkDir --db $testDb
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $env:MARROW_BIN build $modDir --dev --sdk $sdkDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $smokeRoot
+          }
+
       - name: Upload Linux marrow CLI for site-check
         if: steps.blood-cfg.outputs.available == 'true' && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
