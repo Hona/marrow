@@ -3620,6 +3620,205 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         want.to_u32()
     }
+    fn block_facts(states: [u32], mut out: [BlockFacts]) -> u32 {
+        let raw_n: u64 = if states.len() < out.len() { states.len() } else { out.len() }
+        let n: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+        if n == 0u64 {
+            return 0u32
+        }
+        if n <= 16u64 {
+            let tmp: [BlockFacts; 16] = std.sync.Shared.with_mutex<SimState, [BlockFacts; 16]>(
+                s,
+                |mut st: SimState| -> [BlockFacts; 16] {
+                    let buf: [BlockFacts; 16] = [block_facts_empty(); 16]
+                    let _c: u32 = sim_block_facts_locked(st, states[0u64..n], mut buf[0u64..n])
+                    buf
+                },
+            )
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+            return n.to_u32()
+        }
+        let tmp: Vec<BlockFacts> = std.sync.Shared.with_mutex<SimState, Vec<BlockFacts>>(
+            s,
+            |mut st: SimState| -> Vec<BlockFacts> {
+                let buf: Vec<BlockFacts> = Vec.filled<BlockFacts>(n, block_facts_empty())
+                let _c: u32 = sim_block_facts_locked(st, states[0u64..n], mut buf.view_of_mut())
+                buf
+            },
+        )
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = tmp[i]
+            i += 1u64
+        }
+        n.to_u32()
+    }
+    fn block_boxes(first: u32, mut out: [f32]) -> u32 {
+        if out.len() < BLOCK_BOX_FLOATS {
+            return 0u32
+        }
+        let cap_boxes: u64 = out.len() / BLOCK_BOX_FLOATS
+        if cap_boxes <= 8u64 {
+            let (tmp, cnt): ([f32; 48], u32) = std.sync.Shared.with_mutex<SimState, ([f32; 48], u32)>(
+                s,
+                |mut st: SimState| -> ([f32; 48], u32) {
+                    let buf: [f32; 48] = [0.0f32; 48]
+                    let c: u32 = sim_block_boxes_locked(st, first, mut buf[0u64..cap_boxes * BLOCK_BOX_FLOATS])
+                    (buf, c)
+                },
+            )
+            let floats: u64 = cnt.to_u64() * BLOCK_BOX_FLOATS
+            let i: u64 = 0u64
+            while i < floats {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+            return cnt
+        }
+        let (tmp, cnt): (Vec<f32>, u32) = std.sync.Shared.with_mutex<SimState, (Vec<f32>, u32)>(
+            s,
+            |mut st: SimState| -> (Vec<f32>, u32) {
+                let buf: Vec<f32> = Vec.filled<f32>(cap_boxes * BLOCK_BOX_FLOATS, 0.0f32)
+                let c: u32 = sim_block_boxes_locked(st, first, mut buf.view_of_mut())
+                (buf, c)
+            },
+        )
+        let floats: u64 = cnt.to_u64() * BLOCK_BOX_FLOATS
+        let i: u64 = 0u64
+        while i < floats {
+            out[i] = tmp[i]
+            i += 1u64
+        }
+        cnt
+    }
+    fn block_state_name(state: u32, mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        if cap <= 256u64 {
+            let (tmp, total): ([u8; 256], i64) = std.sync.Shared.with_mutex<SimState, ([u8; 256], i64)>(
+                s,
+                |mut st: SimState| -> ([u8; 256], i64) {
+                    let buf: [u8; 256] = [0u8; 256]
+                    let t: i64 = sim_block_state_name_locked(st, state, mut buf[0u64..cap])
+                    (buf, t)
+                },
+            )
+            if total > 0i64 {
+                let cn: u64 = if total.to_u64() < cap { total.to_u64() } else { cap }
+                let i: u64 = 0u64
+                while i < cn {
+                    out[i] = tmp[i]
+                    i += 1u64
+                }
+            }
+            return total
+        }
+        let (tmp, total): (Vec<u8>, i64) = std.sync.Shared.with_mutex<SimState, (Vec<u8>, i64)>(
+            s,
+            |mut st: SimState| -> (Vec<u8>, i64) {
+                let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+                let t: i64 = sim_block_state_name_locked(st, state, mut buf.view_of_mut())
+                (buf, t)
+            },
+        )
+        if total > 0i64 {
+            let cn: u64 = if total.to_u64() < cap { total.to_u64() } else { cap }
+            let i: u64 = 0u64
+            while i < cn {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+        }
+        total
+    }
+    fn block_state_id(name: str) -> Option<u32> {
+        std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
+            sim_block_state_id_locked(st, name)
+        })
+    }
+    fn block_break_ticks(player_id: u32, slot: u32, states: [u32], mut out: [i32]) -> u32 {
+        let raw_n: u64 = if states.len() < out.len() { states.len() } else { out.len() }
+        let n: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+        if n == 0u64 {
+            return 0u32
+        }
+        if n <= 32u64 {
+            let tmp: [i32; 32] = std.sync.Shared.with_mutex<SimState, [i32; 32]>(
+                s,
+                |mut st: SimState| -> [i32; 32] {
+                    let buf: [i32; 32] = [-1i32; 32]
+                    let _c: u32 = sim_block_break_ticks_locked(st, player_id, slot, states[0u64..n], mut buf[0u64..n])
+                    buf
+                },
+            )
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+            return n.to_u32()
+        }
+        let tmp: Vec<i32> = std.sync.Shared.with_mutex<SimState, Vec<i32>>(
+            s,
+            |mut st: SimState| -> Vec<i32> {
+                let buf: Vec<i32> = Vec.filled<i32>(n, -1i32)
+                let _c: u32 = sim_block_break_ticks_locked(st, player_id, slot, states[0u64..n], mut buf.view_of_mut())
+                buf
+            },
+        )
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = tmp[i]
+            i += 1u64
+        }
+        n.to_u32()
+    }
+    fn get_blocks(dim: i32, x: i32, y: i32, z: i32, size_x: u32, size_y: u32, size_z: u32, mut out: [u32]) -> u32 {
+        if size_x == 0u32 || size_y == 0u32 || size_z == 0u32 {
+            return 0u32
+        }
+        let xz: u64 = size_x.to_u64() * size_z.to_u64()
+        if xz > 0xFFFF_FFFFu64 / size_y.to_u64() {
+            return 0u32
+        }
+        let vol: u64 = xz * size_y.to_u64()
+        if vol > out.len() {
+            return 0u32
+        }
+        if vol <= 64u64 {
+            let (tmp, cnt): ([u32; 64], u32) = std.sync.Shared.with_mutex<SimState, ([u32; 64], u32)>(
+                s,
+                |mut st: SimState| -> ([u32; 64], u32) {
+                    let buf: [u32; 64] = [BLOCK_UNLOADED; 64]
+                    let c: u32 = sim_get_blocks_locked(st, dim, x, y, z, size_x, size_y, size_z, mut buf[0u64..vol])
+                    (buf, c)
+                },
+            )
+            let i: u64 = 0u64
+            while i < cnt.to_u64() {
+                out[i] = tmp[i]
+                i += 1u64
+            }
+            return cnt
+        }
+        let (tmp, cnt): (Vec<u32>, u32) = std.sync.Shared.with_mutex<SimState, (Vec<u32>, u32)>(
+            s,
+            |mut st: SimState| -> (Vec<u32>, u32) {
+                let buf: Vec<u32> = Vec.filled<u32>(vol, BLOCK_UNLOADED)
+                let c: u32 = sim_get_blocks_locked(st, dim, x, y, z, size_x, size_y, size_z, mut buf.view_of_mut())
+                (buf, c)
+            },
+        )
+        let i: u64 = 0u64
+        while i < cnt.to_u64() {
+            out[i] = tmp[i]
+            i += 1u64
+        }
+        cnt
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -5524,6 +5723,35 @@ pub fn decode_entity_info(src: [u8]) -> Option<EntityInfo> {
         yaw: wire.get_f32_le(src, 112u64)
         pitch: wire.get_f32_le(src, 116u64)
         health: wire.get_f32_le(src, 120u64)
+    })
+}
+
+/// Encodes a `BlockFacts` into `BLOCK_FACTS_WIRE_BYTES` (`16`) little-endian bytes.
+/// Returns `false` when `dst` is shorter than `16` bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_facts(mut dst: [u8], facts: BlockFacts) -> bool {
+    if dst.len() < BLOCK_FACTS_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, facts.flags)
+    wire.put_f32_le(mut dst, 4u64, facts.hardness)
+    wire.put_u32_le(mut dst, 8u64, facts.first_box)
+    wire.put_u32_le(mut dst, 12u64, facts.box_count)
+    true
+}
+
+/// Decodes a `BlockFacts` from `BLOCK_FACTS_WIRE_BYTES` (`16`) little-endian bytes,
+/// returning `.None` when `src` is too short.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_facts(src: [u8]) -> Option<BlockFacts> {
+    if src.len() < BLOCK_FACTS_WIRE_BYTES {
+        return .None
+    }
+    .Some(BlockFacts {
+        flags: wire.get_u32_le(src, 0u64)
+        hardness: wire.get_f32_le(src, 4u64)
+        first_box: wire.get_u32_le(src, 8u64)
+        box_count: wire.get_u32_le(src, 12u64)
     })
 }
 

@@ -256,6 +256,12 @@ public final class HostCoreRuntime {
      */
     public static final String CFG_SHADER_BLOCK_STATES_REGION = "shader.block_states_region";
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MBF1} v1 block-state registry region. */
+    public static final String CFG_BLOCK_FACTS_REGION = "marrow.block_facts_region";
+
+    /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MTL1} v1 item tool-rule region. */
+    public static final String CFG_TOOL_TABLE_REGION = "marrow.tool_table_region";
+
     /** Native config key carrying lowercase hex of the host-exported vanilla {@code VCAT} v1 registry catalog. */
     public static final String CFG_VANILLA_CATALOG_VCAT_HEX = "ui.vanilla_catalog_vcat_hex";
 
@@ -723,6 +729,8 @@ public final class HostCoreRuntime {
     private long blockStatesPublishedAddr;
     private int blockStatesPublishedLen;
     private boolean blockStatesPublished;
+    private final RetainedRegion blockFactsRegion = new RetainedRegion(CFG_BLOCK_FACTS_REGION, "BLOCK_FACTS");
+    private final RetainedRegion toolTableRegion = new RetainedRegion(CFG_TOOL_TABLE_REGION, "TOOL_TABLE");
     private final ComponentInternBridge.DeltaSink componentDeltaSink =
         new ComponentInternBridge.DeltaSink() {
             @Override
@@ -4042,6 +4050,8 @@ public final class HostCoreRuntime {
         audioCmd.clearOnShutdown();
         emittedRedstone.clear();
         publishedHostSvcCapsMask = -1L;
+        blockFactsRegion.clearOnShutdown();
+        toolTableRegion.clearOnShutdown();
         clearShaderBlockStatesRegionOnShutdown();
         clearShaderMsfuRegionOnShutdown();
         synchronized (chunkIngestConsumerLock) {
@@ -7923,6 +7933,108 @@ public final class HostCoreRuntime {
             }
             if (prev != null) {
                 prev.reset();
+            }
+        }
+    }
+
+    /**
+     * Copies a validated {@code MBF1} v1 block-state registry snapshot into a retained off-heap
+     * region and publishes {@code "<addr>:<len>"} under {@value #CFG_BLOCK_FACTS_REGION} on both
+     * client and dedicated-server runtimes.
+     */
+    public boolean publishBlockFactsRegion(byte[] mbf1Bytes) {
+        return blockFactsRegion.publish(mbf1Bytes, BlockFactsCodec.MBF1_HEADER_BYTES, BlockFactsCodec.MBF1_MAX_BYTES);
+    }
+
+    /**
+     * Copies a validated {@code MTL1} v1 item tool-rule snapshot into a retained off-heap
+     * region and publishes {@code "<addr>:<len>"} under {@value #CFG_TOOL_TABLE_REGION} on both
+     * client and dedicated-server runtimes.
+     */
+    public boolean publishToolTableRegion(byte[] mtl1Bytes) {
+        return toolTableRegion.publish(mtl1Bytes, BlockFactsCodec.MTL1_HEADER_BYTES, BlockFactsCodec.MTL1_MAX_BYTES);
+    }
+
+    OffHeapRegion blockFactsRegionForTest() {
+        return blockFactsRegion.current();
+    }
+
+    OffHeapRegion toolTableRegionForTest() {
+        return toolTableRegion.current();
+    }
+
+    private final class RetainedRegion {
+        private final String cfgKey;
+        private final String tag;
+        private OffHeapRegion region;
+        private long publishedAddr;
+        private boolean published;
+
+        RetainedRegion(String cfgKey, String tag) {
+            this.cfgKey = cfgKey;
+            this.tag = tag;
+        }
+
+        synchronized OffHeapRegion current() {
+            return this.region;
+        }
+
+        synchronized boolean publish(byte[] bytes, int minBytes, int maxBytes) {
+            if (shutdownDone || bytes == null || bytes.length < minBytes || bytes.length > maxBytes
+                    || backend == null || !backend.isBound()) {
+                return false;
+            }
+            int len = bytes.length;
+            OffHeapRegion prev = this.region;
+            OffHeapRegion allocated = backend.allocAligned((long) len, HostAbi.ALIGNMENT);
+            if (allocated == null || allocated.address() == 0L || allocated.byteSize() < (long) len) {
+                retireOffHeapRegion(allocated, tag + "_RETIRE_FAIL");
+                diagRing.warn(tag + "_ALLOC_FAIL", "Failed allocating " + cfgKey + " len=" + len);
+                return false;
+            }
+            allocated.putBytes(0L, bytes, 0, len);
+            backend.releaseFence();
+            long addr = allocated.address();
+            String descriptor = Long.toUnsignedString(addr) + ":" + Integer.toUnsignedString(len);
+            int rc;
+            try {
+                rc = backend.setConfig(0L, cfgKey, descriptor);
+            } catch (Throwable t) {
+                rethrowIfVmError(t);
+                retireOffHeapRegion(allocated, tag + "_RETIRE_FAIL");
+                diagRing.warn(tag + "_PUBLISH_FAIL", "Failed publishing " + cfgKey + ": " + t);
+                return false;
+            }
+            if (rc < 0) {
+                retireOffHeapRegion(allocated, tag + "_RETIRE_FAIL");
+                diagRing.warn(tag + "_PUBLISH_FAIL", "setConfig rejected " + cfgKey + " rc=" + rc);
+                return false;
+            }
+            this.region = allocated;
+            this.publishedAddr = addr;
+            this.published = true;
+            if (prev != null && prev != allocated) {
+                retireOffHeapRegion(prev, tag + "_RETIRE_FAIL");
+            }
+            return true;
+        }
+
+        synchronized void clearOnShutdown() {
+            OffHeapRegion prev = this.region;
+            boolean wasPublished = this.published || this.publishedAddr != 0L;
+            this.region = null;
+            this.publishedAddr = 0L;
+            this.published = false;
+            if (wasPublished && backend != null && backend.isBound()) {
+                try {
+                    backend.setConfig(0L, cfgKey, "");
+                } catch (Throwable t) {
+                    rethrowIfVmError(t);
+                    diagRing.warn(tag + "_CLEAR_FAIL", "Failed clearing " + cfgKey + ": " + t);
+                }
+            }
+            if (prev != null) {
+                retireOffHeapRegion(prev, tag + "_RETIRE_FAIL");
             }
         }
     }

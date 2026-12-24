@@ -1859,6 +1859,211 @@ pub fn get_block(cm: ChunkMirror, dim: i32, x: i32, y: i32, z: i32) -> u32 {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn chunk_fill_u32(mut out: [u32], start: u64, count: u64, val: u32) {
+    let i: u64 = 0u64
+    while i < count {
+        out[start + i] = val
+        i += 1u64
+    }
+}
+
+/// Copies the block-state IDs of the box `[x..x+size_x) x [y..y+size_y) x [z..z+size_z)`
+/// in `dim` into `out` with `x` fastest, then `z`, then `y`
+/// (`out[((dy * size_z) + dz) * size_x + dx]`).
+///
+/// Cells whose `16x16x16` section is not loaded (including coordinates outside the
+/// dimension's build height or overflowing `i32`) receive `BLOCK_UNLOADED` (`0xFFFF_FFFF`).
+/// Returns the number of cells written, or `0` when any extent is `0`, the volume
+/// overflows `u32`, or `out` is smaller than the box.
+@budget(max_heap_allocs: 0)
+pub fn get_blocks(
+    cm: ChunkMirror,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    size_x: u32,
+    size_y: u32,
+    size_z: u32,
+    mut out: [u32],
+) -> u32 {
+    if size_x == 0u32 || size_y == 0u32 || size_z == 0u32 {
+        return 0u32
+    }
+    let sx_u: u64 = size_x.to_u64()
+    let sy_u: u64 = size_y.to_u64()
+    let sz_u: u64 = size_z.to_u64()
+    let xz: u64 = sx_u * sz_u
+    if xz > 0xFFFF_FFFFu64 / sy_u {
+        return 0u32
+    }
+    let vol: u64 = xz * sy_u
+    if vol > out.len() {
+        return 0u32
+    }
+    let x0: i64 = x.to_i64()
+    let y0: i64 = y.to_i64()
+    let z0: i64 = z.to_i64()
+    let i32_max: i64 = 2_147_483_647i64
+    let dy: u64 = 0u64
+    while dy < sy_u {
+        let wy: i64 = y0 + dy.to_i64()
+        if wy > i32_max {
+            chunk_fill_u32(mut out, dy * xz, (sy_u - dy) * xz, BLOCK_UNLOADED)
+            break
+        }
+        let wy32: i32 = wy.to_i32()
+        let sec_y: i32 = coord_to_section(wy32)
+        let ly0: u32 = coord_to_local(wy32)
+        let y_rem: u64 = sy_u - dy
+        let y_in_sec: u64 = (16u32 - ly0).to_u64()
+        let y_span: u64 = if y_rem < y_in_sec { y_rem } else { y_in_sec }
+
+        let dz: u64 = 0u64
+        while dz < sz_u {
+            let wz: i64 = z0 + dz.to_i64()
+            if wz > i32_max {
+                let z_tail: u64 = sz_u - dz
+                let yi: u64 = 0u64
+                while yi < y_span {
+                    chunk_fill_u32(mut out, (dy + yi) * xz + dz * sx_u, z_tail * sx_u, BLOCK_UNLOADED)
+                    yi += 1u64
+                }
+                break
+            }
+            let wz32: i32 = wz.to_i32()
+            let sec_z: i32 = coord_to_section(wz32)
+            let lz0: u32 = coord_to_local(wz32)
+            let z_rem: u64 = sz_u - dz
+            let z_in_sec: u64 = (16u32 - lz0).to_u64()
+            let z_span: u64 = if z_rem < z_in_sec { z_rem } else { z_in_sec }
+
+            let dx: u64 = 0u64
+            while dx < sx_u {
+                let wx: i64 = x0 + dx.to_i64()
+                if wx > i32_max {
+                    let x_tail: u64 = sx_u - dx
+                    let yi: u64 = 0u64
+                    while yi < y_span {
+                        let zi: u64 = 0u64
+                        while zi < z_span {
+                            chunk_fill_u32(mut out, (dy + yi) * xz + (dz + zi) * sx_u + dx, x_tail, BLOCK_UNLOADED)
+                            zi += 1u64
+                        }
+                        yi += 1u64
+                    }
+                    break
+                }
+                let wx32: i32 = wx.to_i32()
+                let sec_x: i32 = coord_to_section(wx32)
+                let lx0: u32 = coord_to_local(wx32)
+                let x_rem: u64 = sx_u - dx
+                let x_in_sec: u64 = (16u32 - lx0).to_u64()
+                let x_span: u64 = if x_rem < x_in_sec { x_rem } else { x_in_sec }
+
+                let slot: u32 = chunk_find_slot(cm, dim, sec_x, sec_y, sec_z)
+                if slot == WM_NONE_U32 {
+                    let yi: u64 = 0u64
+                    while yi < y_span {
+                        let zi: u64 = 0u64
+                        while zi < z_span {
+                            chunk_fill_u32(mut out, (dy + yi) * xz + (dz + zi) * sx_u + dx, x_span, BLOCK_UNLOADED)
+                            zi += 1u64
+                        }
+                        yi += 1u64
+                    }
+                } else {
+                    let su: u64 = slot.to_u64()
+                    let kind: u8 = cm.state_kind[su]
+                    if kind == STATE_KIND_UNIFORM {
+                        let uv: u32 = cm.uniform_state[su]
+                        let yi: u64 = 0u64
+                        while yi < y_span {
+                            let zi: u64 = 0u64
+                            while zi < z_span {
+                                chunk_fill_u32(mut out, (dy + yi) * xz + (dz + zi) * sx_u + dx, x_span, uv)
+                                zi += 1u64
+                            }
+                            yi += 1u64
+                        }
+                    } else if kind == STATE_KIND_PAL4 {
+                        let pu: u64 = cm.state_page[su].to_u64()
+                        let d_base: u64 = pu * SECTION_PAL4_BYTES
+                        let p_base: u64 = pu * SECTION_PAL4_CAP
+                        let yi: u64 = 0u64
+                        while yi < y_span {
+                            let ly: u32 = ly0 + yi.to_u32()
+                            let zi: u64 = 0u64
+                            while zi < z_span {
+                                let lz: u32 = lz0 + zi.to_u32()
+                                let row_v: u32 = (ly << 8u32) | (lz << 4u32) | lx0
+                                let dst: u64 = (dy + yi) * xz + (dz + zi) * sx_u + dx
+                                let xi: u64 = 0u64
+                                while xi < x_span {
+                                    let vidx: u32 = row_v + xi.to_u32()
+                                    let b: u8 = cm.p4_data[d_base + (vidx >> 1u32).to_u64()]
+                                    let pi: u8 = if (vidx & 1u32) == 0u32 { b & 0x0Fu8 } else { (b >> 4u8) & 0x0Fu8 }
+                                    out[dst + xi] = cm.p4_pal[p_base + pi.to_u64()]
+                                    xi += 1u64
+                                }
+                                zi += 1u64
+                            }
+                            yi += 1u64
+                        }
+                    } else if kind == STATE_KIND_PAL8 {
+                        let pu: u64 = cm.state_page[su].to_u64()
+                        let d_base: u64 = pu * SECTION_VOL
+                        let p_base: u64 = pu * SECTION_PAL8_CAP
+                        let yi: u64 = 0u64
+                        while yi < y_span {
+                            let ly: u32 = ly0 + yi.to_u32()
+                            let zi: u64 = 0u64
+                            while zi < z_span {
+                                let lz: u32 = lz0 + zi.to_u32()
+                                let row_v: u64 = ((ly << 8u32) | (lz << 4u32) | lx0).to_u64()
+                                let dst: u64 = (dy + yi) * xz + (dz + zi) * sx_u + dx
+                                let xi: u64 = 0u64
+                                while xi < x_span {
+                                    let pi: u8 = cm.p8_data[d_base + row_v + xi]
+                                    out[dst + xi] = cm.p8_pal[p_base + pi.to_u64()]
+                                    xi += 1u64
+                                }
+                                zi += 1u64
+                            }
+                            yi += 1u64
+                        }
+                    } else {
+                        let pu: u64 = cm.state_page[su].to_u64()
+                        let s_base: u64 = pu * SECTION_VOL
+                        let yi: u64 = 0u64
+                        while yi < y_span {
+                            let ly: u32 = ly0 + yi.to_u32()
+                            let zi: u64 = 0u64
+                            while zi < z_span {
+                                let lz: u32 = lz0 + zi.to_u32()
+                                let row_v: u64 = ((ly << 8u32) | (lz << 4u32) | lx0).to_u64()
+                                let dst: u64 = (dy + yi) * xz + (dz + zi) * sx_u + dx
+                                let xi: u64 = 0u64
+                                while xi < x_span {
+                                    out[dst + xi] = cm.states[s_base + row_v + xi]
+                                    xi += 1u64
+                                }
+                                zi += 1u64
+                            }
+                            yi += 1u64
+                        }
+                    }
+                }
+                dx += x_span
+            }
+            dz += z_span
+        }
+        dy += y_span
+    }
+    vol.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
 priv fn chunk_p4_set_nibble(mut cm: ChunkMirror, d_base: u64, vidx: u32, idx: u8) {
     let bi: u64 = d_base + (vidx >> 1u32).to_u64()
     let cur: u8 = cm.p4_data[bi]
@@ -2376,6 +2581,17 @@ pub fn set_state_fluid(mut cm: ChunkMirror, state_id: u32, is_fluid: bool) -> bo
         cm.fluid_bits[word_i] = cm.fluid_bits[word_i] & (0xFFFF_FFFF_FFFF_FFFFu64 ^ bit)
     }
     true
+}
+
+/// Clears all fluid-state classification bits in `cm` while retaining allocated capacity.
+@budget(max_heap_allocs: 0)
+pub fn clear_state_fluids(mut cm: ChunkMirror) {
+    let i: u64 = 0u64
+    let n: u64 = cm.fluid_bits.len()
+    while i < n {
+        cm.fluid_bits[i] = 0u64
+        i += 1u64
+    }
 }
 
 /// Returns `true` if `state_id` is currently flagged as a fluid in `cm`.

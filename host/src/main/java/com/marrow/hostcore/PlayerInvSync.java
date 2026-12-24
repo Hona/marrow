@@ -97,6 +97,10 @@ public final class PlayerInvSync {
     public static final int PLAYER_EFFECT_BYTES = 16;
     /** Fixed little-endian byte size of one per-player {@code MEM1} effects entry header ({@code 12}). */
     public static final int PLAYER_EFFECTS_ENTRY_HEADER_BYTES = 12;
+    /** Fixed little-endian byte size of one per-player {@code MEM1} mining entry header ({@code 20}). */
+    public static final int PLAYER_MINING_ENTRY_HEADER_BYTES = 20;
+    /** Fixed little-endian byte size of one sparse per-slot {@code MEM1} mining override ({@code 12}). */
+    public static final int PLAYER_MINING_SLOT_BYTES = 12;
 
     /** Command opcode for setting a player inventory slot ({@code wire.CMD_SET_PLAYER_SLOT}). */
     public static final int CMD_SET_PLAYER_SLOT = 26;
@@ -1269,6 +1273,61 @@ public final class PlayerInvSync {
         ComponentInternBridge.putI32Le(dst, off + 8, Math.max(0, amplifier));
         ComponentInternBridge.putI32Le(dst, off + 12, durationTicks);
         return PLAYER_EFFECT_BYTES;
+    }
+
+    /**
+     * Encodes one 20-byte little-endian {@code MEM1} per-player mining entry header
+     * ({@code entity_id: u64}, {@code base_eff: f32}, {@code base_speed: f32},
+     * {@code override_count: u16}, {@code pad: u16}).
+     *
+     * @return {@link #PLAYER_MINING_ENTRY_HEADER_BYTES} ({@code 20}), or {@code 0} if invalid or too short
+     */
+    public static int encodePlayerMiningEntryHeader(
+        byte[] dst,
+        int off,
+        long entityId,
+        float baseEfficiency,
+        float baseBreakSpeed,
+        int overrideCount
+    ) {
+        if (dst == null || off < 0 || dst.length - off < PLAYER_MINING_ENTRY_HEADER_BYTES
+            || overrideCount < 0 || overrideCount > PLAYER_TOTAL_SLOTS
+            || !Float.isFinite(baseEfficiency) || !Float.isFinite(baseBreakSpeed)) {
+            return 0;
+        }
+        ComponentInternBridge.putI64Le(dst, off, entityId);
+        ComponentInternBridge.putI32Le(dst, off + 8, Float.floatToRawIntBits(baseEfficiency));
+        ComponentInternBridge.putI32Le(dst, off + 12, Float.floatToRawIntBits(baseBreakSpeed));
+        ComponentInternBridge.putU16Le(dst, off + 16, overrideCount);
+        ComponentInternBridge.putU16Le(dst, off + 18, 0);
+        return PLAYER_MINING_ENTRY_HEADER_BYTES;
+    }
+
+    /**
+     * Encodes one 12-byte little-endian sparse per-slot mining attribute override
+     * ({@code slot: u8}, {@code pad: 3B}, {@code mining_efficiency: f32}, {@code block_break_speed: f32}).
+     *
+     * @return {@link #PLAYER_MINING_SLOT_BYTES} ({@code 12}), or {@code 0} if invalid or too short
+     */
+    public static int encodePlayerMiningSlot(
+        byte[] dst,
+        int off,
+        int slot,
+        float miningEfficiency,
+        float blockBreakSpeed
+    ) {
+        if (dst == null || off < 0 || dst.length - off < PLAYER_MINING_SLOT_BYTES
+            || slot < 0 || slot >= PLAYER_TOTAL_SLOTS
+            || !Float.isFinite(miningEfficiency) || !Float.isFinite(blockBreakSpeed)) {
+            return 0;
+        }
+        dst[off] = (byte) slot;
+        dst[off + 1] = 0;
+        dst[off + 2] = 0;
+        dst[off + 3] = 0;
+        ComponentInternBridge.putI32Le(dst, off + 4, Float.floatToRawIntBits(miningEfficiency));
+        ComponentInternBridge.putI32Le(dst, off + 8, Float.floatToRawIntBits(blockBreakSpeed));
+        return PLAYER_MINING_SLOT_BYTES;
     }
 
     private static void setNameBytes(PlayerEntry e, String name) {

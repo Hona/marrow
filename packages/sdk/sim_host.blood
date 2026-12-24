@@ -1689,6 +1689,18 @@ pub struct SimState {
     pub thunder: f32
     /// Per-dimension sparse world state (dimension `0` is pre-populated).
     pub dims: Vec<DimWorld>
+    /// Simulated per-state `BlockFacts` keyed by global block-state ID.
+    pub block_facts: Map<u32, BlockFacts>
+    /// Simulated flat collision-box pool (`6` floats per box).
+    pub block_boxes: Vec<f32>
+    /// Simulated canonical block-state names keyed by global block-state ID.
+    pub block_state_names: Map<u32, str>
+    /// Simulated canonical (and default bare `ns:path`) name-to-state-ID lookup table.
+    pub block_state_ids: Map<str, u32>
+    /// Simulated `MCNT` mod block `def_idx -> default_state_id` table.
+    pub mod_block_states: Map<u32, u32>
+    /// Explicit simulated `WorldRead.block_break_ticks` overrides.
+    pub block_break_overrides: Vec<SimBreakTicksEntry>
     /// Recorded worldgen column emissions `(cx, cz, lx, lz, height, biome)`.
     pub columns: Vec<(i32, i32, u32, u32, i32, u16)>
     /// Recorded worldgen ore emissions `(bx, by, bz, block_id)`.
@@ -2020,6 +2032,12 @@ pub fn SimState.new() -> SimState {
         rain: 0.0f32
         thunder: 0.0f32
         dims: move dims
+        block_facts: Map.new<u32, BlockFacts>()
+        block_boxes: Vec.new<f32>()
+        block_state_names: Map.new<u32, str>()
+        block_state_ids: Map.new<str, u32>()
+        mod_block_states: Map.new<u32, u32>()
+        block_break_overrides: Vec.new<SimBreakTicksEntry>()
         columns: Vec.new<(i32, i32, u32, u32, i32, u16)>()
         ores: Vec.new<(i32, i32, i32, u16)>()
         storage_ports: Vec.new<SimStoragePort>()
@@ -2670,6 +2688,547 @@ pub fn sim_player_effects_locked(st: SimState, player_id: u32, mut out: [ActiveE
         i += 1u64
     }
     n.to_u32()
+}
+
+/// Default simulated minimum build-height Y coordinate for `WorldRead.get_blocks` (`-64`).
+priv const SIM_BUILD_MIN_Y: i64 = -64i64
+/// Default simulated maximum build-height Y coordinate for `WorldRead.get_blocks` (`319`).
+priv const SIM_BUILD_MAX_Y: i64 = 319i64
+/// Number of simulated player inventory slots (`0..=40` plus carried `41`).
+priv const SIM_PLAYER_TOTAL_SLOTS: u32 = 42u32
+
+/// Simulated `(player_id, slot, state) -> ticks` override entry for `WorldRead.block_break_ticks`.
+@derive(Copy, Eq)
+pub struct SimBreakTicksEntry {
+    /// Player identifier (`LOCAL_PLAYER_ID` = `0` for the local player).
+    pub player_id: u32
+    /// Inventory slot index (`0..=41`).
+    pub slot: u32
+    /// Resolved global block-state ID.
+    pub state: u32
+    /// Break duration in ticks (`-1` for unbreakable).
+    pub ticks: i32
+}
+
+priv fn sim_floor_div16(v: i32) -> i32 {
+    if v >= 0i32 { v / 16i32 } else { ((v.to_i64() - 15i64) / 16i64).to_i32() }
+}
+
+priv fn sim_resolve_block_state_locked(st: SimState, state: u32) -> Option<u32> {
+    if (state & 0x8000_0000u32) != 0u32 {
+        return .None
+    }
+    if (state & MOD_BLOCK_STATE_BIT) != 0u32 {
+        let def_idx: u32 = state & 0x3FFF_FFFFu32
+        return st.mod_block_states.lookup(def_idx)
+    }
+    .Some(state)
+}
+
+priv fn sim_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sim_bytes_lt(a: [u8], b: [u8]) -> bool {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] < b[i] { return true }
+        if a[i] > b[i] { return false }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+priv fn sim_pow_03_f32(exp: u64) -> f32 {
+    if exp >= 90u64 {
+        return 0.0f32
+    }
+    let acc: f64 = 1.0f64
+    let base: f64 = 0.3f64
+    let e: u64 = exp
+    while e > 0u64 {
+        if (e & 1u64) != 0u64 {
+            acc = acc * base
+        }
+        e = e >> 1u64
+        if e > 0u64 {
+            base = base * base
+        }
+    }
+    acc.to_f32()
+}
+
+/// Registers a simulated block state for `WorldRead.block_facts`, `block_boxes`,
+/// `block_state_name`, and `block_state_id` on `SimHost`.
+///
+/// `boxes` holds `6 * k` floats (`min_x, min_y, min_z, max_x, max_y, max_z` per box;
+/// trailing floats beyond a multiple of 6 are ignored). Always sets `BLOCK_KNOWN`.
+/// When `is_default` is `true` and `name` contains `[`, the bare `ns:path` prefix is
+/// also mapped to `state` for `WorldRead.block_state_id`.
+pub fn sim_register_block_state(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    state: u32,
+    name: str,
+    is_default: bool,
+    flags: u32,
+    hardness: f32,
+    boxes: [f32],
+) {
+    let owned_name: str = name.clone()
+    let box_cnt: u64 = boxes.len() / BLOCK_BOX_FLOATS
+    let box_copy: Vec<f32> = Vec.with_capacity<f32>(box_cnt * BLOCK_BOX_FLOATS)
+    let bi: u64 = 0u64
+    while bi < box_cnt * BLOCK_BOX_FLOATS {
+        box_copy.push(boxes[bi])
+        bi += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if (state & 0xC000_0000u32) != 0u32 {
+            return
+        }
+        let first_box: u32 = 0u32
+        if box_cnt > 0u64 {
+            first_box = (st.block_boxes.len() / BLOCK_BOX_FLOATS).to_u32()
+            let i: u64 = 0u64
+            while i < box_copy.len() {
+                st.block_boxes.push(box_copy[i])
+                i += 1u64
+            }
+        }
+        let safe_hard: f32 = if std.f32.is_finite(hardness) { hardness } else { -1.0f32 }
+        st.block_facts.insert(state, BlockFacts {
+            flags: flags | BLOCK_KNOWN
+            hardness: safe_hard
+            first_box
+            box_count: box_cnt.to_u32()
+        })
+        if owned_name.len() > 0u64 {
+            st.block_state_names.insert(state, owned_name.clone())
+            st.block_state_ids.insert(owned_name.clone(), state)
+            if is_default {
+                let raw: [u8] = owned_name
+                let lb: u64 = 0u64
+                while lb < raw.len() {
+                    if raw[lb] == '[' {
+                        if lb > 0u64 {
+                            st.block_state_ids.insert(owned_name[0u64..lb].clone(), state)
+                        }
+                        break
+                    }
+                    lb += 1u64
+                }
+            }
+        }
+    })
+}
+
+/// Directly sets (or clears when `(facts.flags & BLOCK_KNOWN) == 0`) the `BlockFacts`
+/// for `state` on `SimHost`.
+pub fn sim_set_block_facts(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    state: u32,
+    facts: BlockFacts,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if (facts.flags & BLOCK_KNOWN) == 0u32 {
+            let _r: Option<BlockFacts> = st.block_facts.remove(state)
+        } else {
+            st.block_facts.insert(state, facts)
+        }
+    })
+}
+
+/// Maps a 0-based `MCNT` mod block definition index (`mod_block_state(def_idx)`) to its
+/// default global `BlockState` ID on `SimHost`.
+pub fn sim_set_mod_block_state(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    def_idx: u32,
+    default_state: u32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if def_idx <= 0x3FFF_FFFFu32 {
+            st.mod_block_states.insert(def_idx, default_state)
+        }
+    })
+}
+
+/// Sets an explicit `WorldRead.block_break_ticks` override for `(player_id, slot, state)` on `SimHost`.
+pub fn sim_set_block_break_ticks(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    slot: u32,
+    state: u32,
+    ticks: i32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.block_break_overrides.len() {
+            let e: SimBreakTicksEntry = st.block_break_overrides[i]
+            if e.player_id == player_id && e.slot == slot && e.state == state {
+                st.block_break_overrides[i].ticks = ticks
+                return
+            }
+            i += 1u64
+        }
+        st.block_break_overrides.push(SimBreakTicksEntry { player_id, slot, state, ticks })
+    })
+}
+
+/// Clears all simulated block-state facts, collision boxes, names, mod mappings, and break-tick overrides.
+pub fn sim_clear_block_registry(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.block_facts = Map.new<u32, BlockFacts>()
+        st.block_boxes.clear()
+        st.block_state_names = Map.new<u32, str>()
+        st.block_state_ids = Map.new<str, u32>()
+        st.mod_block_states = Map.new<u32, u32>()
+        st.block_break_overrides.clear()
+    })
+}
+
+/// Reads simulated `BlockFacts` for `states` directly from a locked `SimState`.
+pub fn sim_block_facts_locked(st: SimState, states: [u32], mut out: [BlockFacts]) -> u32 {
+    let raw_n: u64 = if states.len() < out.len() { states.len() } else { out.len() }
+    let n: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = match sim_resolve_block_state_locked(st, states[i]) {
+            .Some(sid) => st.block_facts.lookup(sid) ?? block_facts_empty(),
+            .None => block_facts_empty(),
+        }
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Reads simulated collision boxes starting at `first` directly from a locked `SimState`.
+pub fn sim_block_boxes_locked(st: SimState, first: u32, mut out: [f32]) -> u32 {
+    let total_boxes: u64 = st.block_boxes.len() / BLOCK_BOX_FLOATS
+    let f_u: u64 = first.to_u64()
+    if f_u >= total_boxes || out.len() < BLOCK_BOX_FLOATS {
+        return 0u32
+    }
+    let avail: u64 = total_boxes - f_u
+    let cap: u64 = out.len() / BLOCK_BOX_FLOATS
+    let n: u64 = if avail < cap { avail } else { cap }
+    let base: u64 = f_u * BLOCK_BOX_FLOATS
+    let floats: u64 = n * BLOCK_BOX_FLOATS
+    let i: u64 = 0u64
+    while i < floats {
+        out[i] = st.block_boxes[base + i]
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Reads the simulated canonical UTF-8 name for `state` directly from a locked `SimState`.
+pub fn sim_block_state_name_locked(st: SimState, state: u32, mut out: [u8]) -> i64 {
+    let .Some(sid) = sim_resolve_block_state_locked(st, state) else {
+        return -1i64
+    }
+    let .Some(name) = st.block_state_names.get_view(sid) else {
+        return -1i64
+    }
+    let raw: [u8] = name
+    let copy_n: u64 = if raw.len() < out.len() { raw.len() } else { out.len() }
+    let i: u64 = 0u64
+    while i < copy_n {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    raw.len().to_i64()
+}
+
+/// Resolves a simulated block-state name (`ns:path` or `ns:path[k=v,...]`) directly from a locked `SimState`.
+pub fn sim_block_state_id_locked(st: SimState, name: str) -> Option<u32> {
+    if name.len() == 0u64 {
+        return .None
+    }
+    if st.block_state_ids.lookup(name) is .Some(sid) {
+        return .Some(sid)
+    }
+    let raw: [u8] = name
+    let n: u64 = raw.len()
+    if n > 512u64 || raw[n - 1u64] != ']' {
+        return .None
+    }
+    let lb: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '[' {
+            lb = i
+            break
+        }
+        i += 1u64
+    }
+    if lb == 0u64 || lb + 2u64 >= n {
+        return .None
+    }
+    let p_start: [u16; 32] = [0u16; 32]
+    let p_eq: [u16; 32] = [0u16; 32]
+    let p_end: [u16; 32] = [0u16; 32]
+    let p_cnt: u64 = 0u64
+    let cur: u64 = lb + 1u64
+    let inner_end: u64 = n - 1u64
+    while cur < inner_end {
+        if p_cnt >= 32u64 { return .None }
+        let seg_end: u64 = cur
+        let eq_pos: u64 = inner_end
+        while seg_end < inner_end && raw[seg_end] != ',' {
+            if raw[seg_end] == '=' {
+                if eq_pos != inner_end { return .None }
+                eq_pos = seg_end
+            }
+            seg_end += 1u64
+        }
+        if eq_pos == inner_end || eq_pos == cur || eq_pos + 1u64 >= seg_end {
+            return .None
+        }
+        p_start[p_cnt] = cur.to_u16()
+        p_eq[p_cnt] = eq_pos.to_u16()
+        p_end[p_cnt] = seg_end.to_u16()
+        p_cnt += 1u64
+        if seg_end == inner_end { break }
+        if seg_end + 1u64 >= inner_end { return .None }
+        cur = seg_end + 1u64
+    }
+    if p_cnt < 2u64 { return .None }
+    let swapped: bool = false
+    let si: u64 = 1u64
+    while si < p_cnt {
+        let ks: u16 = p_start[si]
+        let ke: u16 = p_eq[si]
+        let kv: u16 = p_end[si]
+        let key_s: [u8] = raw[ks.to_u64()..ke.to_u64()]
+        let j: u64 = si
+        while j > 0u64 {
+            let prev_k: [u8] = raw[p_start[j - 1u64].to_u64()..p_eq[j - 1u64].to_u64()]
+            if sim_bytes_eq(key_s, prev_k) { return .None }
+            if sim_bytes_lt(key_s, prev_k) {
+                p_start[j] = p_start[j - 1u64]
+                p_eq[j] = p_eq[j - 1u64]
+                p_end[j] = p_end[j - 1u64]
+                swapped = true
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        p_start[j] = ks
+        p_eq[j] = ke
+        p_end[j] = kv
+        si += 1u64
+    }
+    if !swapped { return .None }
+    let buf: [u8; 512] = [0u8; 512]
+    let oi: u64 = 0u64
+    while oi <= lb {
+        buf[oi] = raw[oi]
+        oi += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < p_cnt {
+        if pi > 0u64 {
+            buf[oi] = ','
+            oi += 1u64
+        }
+        let k: u64 = p_start[pi].to_u64()
+        let end_k: u64 = p_end[pi].to_u64()
+        while k < end_k {
+            buf[oi] = raw[k]
+            oi += 1u64
+            k += 1u64
+        }
+        pi += 1u64
+    }
+    buf[oi] = ']'
+    oi += 1u64
+    let canon: str = try { std.text.from_utf8_slice(buf[0u64..oi])? } catch { std.Malformed { .. } => return .None }
+    st.block_state_ids.lookup(canon)
+}
+
+/// Evaluates simulated break ticks (explicit overrides, else bare-hand `26.4.1` formula with
+/// simulated active Haste/Conduit Power/Mining Fatigue effects) directly from a locked `SimState`.
+pub fn sim_block_break_ticks_locked(
+    st: SimState,
+    player_id: u32,
+    slot: u32,
+    states: [u32],
+    mut out: [i32],
+) -> u32 {
+    let raw_n: u64 = if states.len() < out.len() { states.len() } else { out.len() }
+    let n: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+    if n == 0u64 {
+        return 0u32
+    }
+    if slot >= SIM_PLAYER_TOTAL_SLOTS {
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = -1i32
+            i += 1u64
+        }
+        return n.to_u32()
+    }
+    let haste_h: u64 = std.hash.xxh64("minecraft:haste", 0u64)
+    let conduit_h: u64 = std.hash.xxh64("minecraft:conduit_power", 0u64)
+    let fatigue_h: u64 = std.hash.xxh64("minecraft:mining_fatigue", 0u64)
+    let effs: [ActiveEffect; 64] = [active_effect_empty(); 64]
+    let ecnt: u64 = sim_player_effects_locked(st, player_id, mut effs).to_u64()
+    let dig_amp: i32 = -1i32
+    let fat_amp: i32 = -1i32
+    let ei: u64 = 0u64
+    while ei < ecnt {
+        let eh: u64 = effs[ei].effect_hash
+        let au: u32 = effs[ei].amplifier
+        let amp: i32 = if au > 0x7FFF_FFFFu32 { 0x7FFF_FFFFi32 } else { au.to_i32() }
+        if eh == haste_h || eh == conduit_h {
+            if amp > dig_amp { dig_amp = amp }
+        } else if eh == fatigue_h {
+            if amp > fat_amp { fat_amp = amp }
+        }
+        ei += 1u64
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(sid) = sim_resolve_block_state_locked(st, states[i]) else {
+            out[i] = -1i32
+            i += 1u64
+            continue
+        }
+        let hit_ov: bool = false
+        let oi: u64 = 0u64
+        while oi < st.block_break_overrides.len() {
+            let e: SimBreakTicksEntry = st.block_break_overrides[oi]
+            if e.player_id == player_id && e.slot == slot && e.state == sid {
+                out[i] = e.ticks
+                hit_ov = true
+                break
+            }
+            oi += 1u64
+        }
+        if !hit_ov {
+            let .Some(f) = st.block_facts.lookup(sid) else {
+                out[i] = -1i32
+                i += 1u64
+                continue
+            }
+            if (f.flags & BLOCK_KNOWN) == 0u32 || !std.f32.is_finite(f.hardness) || f.hardness < 0.0f32 {
+                out[i] = -1i32
+            } else {
+                let speed: f32 = 1.0f32
+                if dig_amp >= 0i32 {
+                    speed = speed * (1.0f32 + (dig_amp.to_i64() + 1i64).to_f32() * 0.2f32)
+                }
+                if fat_amp >= 0i32 {
+                    speed = speed * sim_pow_03_f32(fat_amp.to_u64() + 1u64)
+                }
+                if !(speed > 0.0f32) {
+                    out[i] = -1i32
+                } else if f.hardness == 0.0f32 {
+                    out[i] = 0i32
+                } else {
+                    let div: f32 = if (f.flags & BLOCK_NEEDS_TOOL) == 0u32 { 30.0f32 } else { 100.0f32 }
+                    let prog: f32 = (speed / f.hardness) / div
+                    if !(prog > 0.0f32) {
+                        out[i] = -1i32
+                    } else if prog >= 1.0f32 {
+                        out[i] = 1i32
+                    } else {
+                        let tf: f64 = std.f64.ceil(1.0f64 / prog.to_f64())
+                        out[i] = if !std.f64.is_finite(tf) || tf > 2_147_483_647.0f64 { -1i32 } else { tf.to_i32() }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Reads a box of simulated block states (`x` fastest, then `z`, then `y`) directly from a locked `SimState`.
+///
+/// Unloaded chunks (neither in `loaded_chunks` nor `forced_chunks`) and Y coordinates outside
+/// `-64..=319` (or coordinates overflowing `i32`) yield `BLOCK_UNLOADED`.
+pub fn sim_get_blocks_locked(
+    st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    size_x: u32,
+    size_y: u32,
+    size_z: u32,
+    mut out: [u32],
+) -> u32 {
+    if size_x == 0u32 || size_y == 0u32 || size_z == 0u32 {
+        return 0u32
+    }
+    let sx_u: u64 = size_x.to_u64()
+    let sy_u: u64 = size_y.to_u64()
+    let sz_u: u64 = size_z.to_u64()
+    let xz: u64 = sx_u * sz_u
+    if xz > 0xFFFF_FFFFu64 / sy_u {
+        return 0u32
+    }
+    let vol: u64 = xz * sy_u
+    if vol > out.len() {
+        return 0u32
+    }
+    let .Some(didx) = find_dim_idx(st, dim) else {
+        let i: u64 = 0u64
+        while i < vol {
+            out[i] = BLOCK_UNLOADED
+            i += 1u64
+        }
+        return vol.to_u32()
+    }
+    let i32_max: i64 = 2_147_483_647i64
+    let x0: i64 = x.to_i64()
+    let y0: i64 = y.to_i64()
+    let z0: i64 = z.to_i64()
+    let pos: u64 = 0u64
+    let dy: u64 = 0u64
+    while dy < sy_u {
+        let wy: i64 = y0 + dy.to_i64()
+        let y_ok: bool = wy >= SIM_BUILD_MIN_Y && wy <= SIM_BUILD_MAX_Y
+        let dz: u64 = 0u64
+        while dz < sz_u {
+            let wz: i64 = z0 + dz.to_i64()
+            let yz_ok: bool = y_ok && wz <= i32_max
+            let dx: u64 = 0u64
+            while dx < sx_u {
+                let wx: i64 = x0 + dx.to_i64()
+                if !yz_ok || wx > i32_max {
+                    out[pos] = BLOCK_UNLOADED
+                } else {
+                    let wx32: i32 = wx.to_i32()
+                    let wz32: i32 = wz.to_i32()
+                    let ck: u64 = pack_chunk_pos(sim_floor_div16(wx32), sim_floor_div16(wz32))
+                    if st.dims[didx].loaded_chunks.contains(ck) || st.dims[didx].forced_chunks.contains(ck) {
+                        out[pos] = st.dims[didx].blocks.lookup(pack_block_pos(wx32, wy.to_i32(), wz32)) ?? 0u32
+                    } else {
+                        out[pos] = BLOCK_UNLOADED
+                    }
+                }
+                pos += 1u64
+                dx += 1u64
+            }
+            dz += 1u64
+        }
+        dy += 1u64
+    }
+    vol.to_u32()
 }
 
 /// Registers a simulated face-aware storage port backed by `resource.Inventory`.

@@ -75,6 +75,32 @@ pub const PLAYER_VITALS_BYTES: u64 = 120u64
 /// Layout: `effect_hash: u64 @ 0`, `amplifier: u32 @ 8`, `duration_ticks: i32 @ 12`.
 pub const PLAYER_EFFECT_BYTES: u64 = 16u64
 
+/// Fixed little-endian byte size of one sparse per-slot mining attribute override (`12` bytes).
+///
+/// Layout: `slot: u8 @ 0`, `pad: [u8; 3] @ 1`, `mining_efficiency: f32 @ 4`, `block_break_speed: f32 @ 8`.
+pub const PLAYER_MINING_SLOT_BYTES: u64 = 12u64
+
+/// Sparse per-slot effective `MINING_EFFICIENCY` and `BLOCK_BREAK_SPEED` override when holding `slot`.
+@derive(Copy, Eq)
+pub struct MirroredSlotMining {
+    /// Player inventory slot index (`0..42`).
+    pub slot: u8
+    /// Effective `Attributes.MINING_EFFICIENCY` value when holding `slot` in the main hand.
+    pub mining_efficiency: f32
+    /// Effective `Attributes.BLOCK_BREAK_SPEED` value when holding `slot` in the main hand.
+    pub block_break_speed: f32
+}
+
+/// Returns a default `MirroredSlotMining` for slot `0` (`0.0` efficiency, `1.0` break speed).
+@budget(max_heap_allocs: 0)
+pub fn mirrored_slot_mining_empty() -> MirroredSlotMining {
+    MirroredSlotMining {
+        slot: 0u8,
+        mining_efficiency: 0.0f32,
+        block_break_speed: 1.0f32,
+    }
+}
+
 /// Mirrored per-player vitals, movement state, vehicle, and crosshair target.
 @derive(Copy, Eq)
 pub struct MirroredPlayerVitals {
@@ -633,6 +659,12 @@ pub struct PlayerMirror {
     priv effect_counts: Vec<u8>
     /// Flat pre-allocated active effect storage (`MAX_PLAYERS * PLAYER_MAX_EFFECTS` entries).
     priv effects: Vec<MirroredActiveEffect>
+    /// Parallel presence flags (`0` defaults `(0.0, 1.0)`, `1` populated) for per-slot mining attributes.
+    priv has_mining: Vec<u8>
+    /// Flat per-slot effective `MINING_EFFICIENCY` (`MAX_PLAYERS * PLAYER_TOTAL_SLOTS`).
+    priv slot_mining_eff: Vec<f32>
+    /// Flat per-slot effective `BLOCK_BREAK_SPEED` (`MAX_PLAYERS * PLAYER_TOTAL_SLOTS`).
+    priv slot_break_speed: Vec<f32>
     /// Number of currently mirrored players (`0..=256`).
     priv count: u64
     /// Fixed 512-slot open-addressed index table (`entity_id -> dense_idx`).
@@ -648,6 +680,9 @@ pub fn PlayerMirror.new() -> PlayerMirror {
         vitals: Vec.filled<MirroredPlayerVitals>(MAX_PLAYERS, mirrored_player_vitals_empty()),
         effect_counts: Vec.filled<u8>(MAX_PLAYERS, 0u8),
         effects: Vec.filled<MirroredActiveEffect>(MAX_PLAYERS * PLAYER_MAX_EFFECTS, mirrored_active_effect_empty()),
+        has_mining: Vec.filled<u8>(MAX_PLAYERS, 0u8),
+        slot_mining_eff: Vec.filled<f32>(MAX_PLAYERS * PLAYER_TOTAL_SLOTS, 0.0f32),
+        slot_break_speed: Vec.filled<f32>(MAX_PLAYERS * PLAYER_TOTAL_SLOTS, 1.0f32),
         count: 0u64,
         table: Vec.filled<PlayerIdSlot>(PM_TABLE_CAP, empty_player_id_slot()),
     }
@@ -711,6 +746,7 @@ priv fn player_obtain_dense(mut pm: PlayerMirror, entity_id: u64) -> Option<(u64
     pm.has_vitals[du] = 0u8
     pm.vitals[du] = mirrored_player_vitals_empty()
     pm.effect_counts[du] = 0u8
+    pm.has_mining[du] = 0u8
     pm.count += 1u64
     let idx: u64 = wm_hash_u64(entity_id) & PM_TABLE_MASK
     while pm.table[idx].occupied != 0u8 {
@@ -774,6 +810,18 @@ priv fn player_remove_dense(mut pm: PlayerMirror, du: u64) {
             pm.effects[dst_base + ei] = pm.effects[src_base + ei]
             ei += 1u64
         }
+        let hm: u8 = pm.has_mining[last_u]
+        pm.has_mining[du] = hm
+        if hm != 0u8 {
+            let ms_base: u64 = last_u * PLAYER_TOTAL_SLOTS
+            let md_base: u64 = du * PLAYER_TOTAL_SLOTS
+            let mi: u64 = 0u64
+            while mi < PLAYER_TOTAL_SLOTS {
+                pm.slot_mining_eff[md_base + mi] = pm.slot_mining_eff[ms_base + mi]
+                pm.slot_break_speed[md_base + mi] = pm.slot_break_speed[ms_base + mi]
+                mi += 1u64
+            }
+        }
         if player_find_table(pm, moved.entity_id) is .Some(mti) {
             pm.table[mti].dense_idx = du.to_u16()
         }
@@ -783,6 +831,7 @@ priv fn player_remove_dense(mut pm: PlayerMirror, du: u64) {
     pm.has_vitals[last_u] = 0u8
     pm.vitals[last_u] = mirrored_player_vitals_empty()
     pm.effect_counts[last_u] = 0u8
+    pm.has_mining[last_u] = 0u8
 }
 
 /// Removes the player with `entity_id`. Returns `true` if the player was present.
@@ -826,6 +875,7 @@ pub fn clear_players_all(mut pm: PlayerMirror) {
         pm.has_vitals[p] = 0u8
         pm.vitals[p] = mirrored_player_vitals_empty()
         pm.effect_counts[p] = 0u8
+        pm.has_mining[p] = 0u8
         p += 1u64
     }
     pm.count = 0u64
@@ -999,6 +1049,7 @@ pub fn decode_player_snapshot_at(mut pm: PlayerMirror, raw: [u8], off: u64) -> b
         pm.has_vitals[du] = 0u8
         pm.vitals[du] = mirrored_player_vitals_empty()
         pm.effect_counts[du] = 0u8
+        pm.has_mining[du] = 0u8
         if !has_inv {
             let ci: u64 = 0u64
             while ci < PLAYER_TOTAL_SLOTS {
@@ -1084,6 +1135,7 @@ pub fn upsert_player_pose(
         pm.has_vitals[du] = 0u8
         pm.vitals[du] = mirrored_player_vitals_empty()
         pm.effect_counts[du] = 0u8
+        pm.has_mining[du] = 0u8
         let ni: u64 = 0u64
         while ni < PLAYER_NAME_MAX_BYTES {
             pm.players[du].name[ni] = 0u8
@@ -1266,6 +1318,70 @@ pub fn get_player_effects(pm: PlayerMirror, entity_id: u64, mut out: [MirroredAc
         i += 1u64
     }
     n.to_u32()
+}
+
+/// Stores effective `MINING_EFFICIENCY` and `BLOCK_BREAK_SPEED` values for `entity_id`
+/// (empty-mainhand `base_eff` / `base_speed` plus sparse per-slot overrides).
+///
+/// Returns `false` when `entity_id == 0`, `pm` has no room, or base values are non-finite.
+@budget(max_heap_allocs: 0)
+pub fn set_player_mining(
+    mut pm: PlayerMirror,
+    entity_id: u64,
+    base_eff: f32,
+    base_speed: f32,
+    overrides: [MirroredSlotMining],
+) -> bool {
+    if entity_id == 0u64 || !std.f32.is_finite(base_eff) || !std.f32.is_finite(base_speed) {
+        return false
+    }
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return false
+    }
+    let du: u64 = pm.table[ti].dense_idx.to_u64()
+    if du >= pm.count {
+        return false
+    }
+    let base: u64 = du * PLAYER_TOTAL_SLOTS
+    let s: u64 = 0u64
+    while s < PLAYER_TOTAL_SLOTS {
+        pm.slot_mining_eff[base + s] = base_eff
+        pm.slot_break_speed[base + s] = base_speed
+        s += 1u64
+    }
+    let i: u64 = 0u64
+    while i < overrides.len() {
+        let ov: MirroredSlotMining = overrides[i]
+        let si: u64 = ov.slot.to_u64()
+        if si < PLAYER_TOTAL_SLOTS
+            && std.f32.is_finite(ov.mining_efficiency)
+            && std.f32.is_finite(ov.block_break_speed)
+        {
+            pm.slot_mining_eff[base + si] = ov.mining_efficiency
+            pm.slot_break_speed[base + si] = ov.block_break_speed
+        }
+        i += 1u64
+    }
+    pm.has_mining[du] = 1u8
+    true
+}
+
+/// Returns `(mining_efficiency, block_break_speed)` for `entity_id` when holding `slot`,
+/// defaulting to vanilla `(0.0, 1.0)` when absent or not yet mirrored.
+@budget(max_heap_allocs: 0)
+pub fn get_player_slot_mining(pm: PlayerMirror, entity_id: u64, slot: u8) -> (f32, f32) {
+    if slot.to_u64() >= PLAYER_TOTAL_SLOTS {
+        return (0.0f32, 1.0f32)
+    }
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return (0.0f32, 1.0f32)
+    }
+    let du: u64 = pm.table[ti].dense_idx.to_u64()
+    if du >= pm.count || pm.has_mining[du] == 0u8 {
+        return (0.0f32, 1.0f32)
+    }
+    let idx: u64 = du * PLAYER_TOTAL_SLOTS + slot.to_u64()
+    (pm.slot_mining_eff[idx], pm.slot_break_speed[idx])
 }
 
 /// Decodes a little-endian `PlayerSnapshot` starting at offset `0` in `raw`.

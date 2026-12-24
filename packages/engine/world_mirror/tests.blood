@@ -3084,3 +3084,447 @@ test "chunk mirror evict_farthest_for handles horizontal, vertical, multi-player
     assert kn == 1u64
     assert keys[0u64] == SectionKey { dim: DIM_NETHER, sx: -1i32, sy: 5i32, sz: -2i32 }
 }
+
+priv fn test_build_sample_mbf1() -> Vec<u8> {
+    // 7 states, 6 blocks:
+    // 0: minecraft:air (block 0, replaceable, h=0, no box)
+    // 1: minecraft:stone (block 1, needs_tool, h=1.5, box 0 = full cube)
+    // 2: minecraft:water[level=0] (block 2, water|source|replaceable, h=100, no box, default)
+    // 3: minecraft:lava[level=1] (block 3, lava|replaceable, h=100, no box)
+    // 4: minecraft:oak_stairs[facing=north,half=bottom] (block 4, water|source (waterlogged), h=2.0, box 1..3 (2 boxes), default)
+    // 5: unknown/null slot (flags=0, block_id=0xFFFF_FFFF)
+    // 6: minecraft:bedrock (block 5, h=-1.0, box 0 = shared full cube)
+    // 7: minecraft:torch (block 0, h=0.0, no box)
+    let names_list: [str; 8] = [
+        "minecraft:air",
+        "minecraft:stone",
+        "minecraft:water[level=0]",
+        "minecraft:lava[level=1]",
+        "minecraft:oak_stairs[facing=north,half=bottom]",
+        "",
+        "minecraft:bedrock",
+        "minecraft:torch",
+    ]
+    let flags_list: [u32; 8] = [
+        BLOCK_KNOWN | BLOCK_REPLACEABLE,
+        BLOCK_KNOWN | BLOCK_NEEDS_TOOL,
+        BLOCK_KNOWN | BLOCK_FLUID_WATER | BLOCK_FLUID_SOURCE | BLOCK_REPLACEABLE,
+        BLOCK_KNOWN | BLOCK_FLUID_LAVA | BLOCK_REPLACEABLE,
+        BLOCK_KNOWN | BLOCK_FLUID_WATER | BLOCK_FLUID_SOURCE,
+        0u32,
+        BLOCK_KNOWN,
+        BLOCK_KNOWN,
+    ]
+    let hard_list: [f32; 8] = [0.0f32, 1.5f32, 100.0f32, 100.0f32, 2.0f32, 0.0f32, -1.0f32, 0.0f32]
+    let fb_list: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32]
+    let bc_list: [u32; 8] = [0u32, 1u32, 0u32, 0u32, 2u32, 0u32, 1u32, 0u32]
+    let bid_list: [u32; 8] = [0u32, 1u32, 2u32, 3u32, 4u32, 0xFFFF_FFFFu32, 5u32, 6u32]
+    let boxes: [f32; 18] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 1.0f32,
+        0.0f32, 0.5f32, 0.0f32, 1.0f32, 1.0f32, 0.5f32,
+    ]
+    let sc: u64 = 8u64
+    let block_count: u32 = 70u32
+    let box_count: u64 = 3u64
+    let def_count: u64 = 2u64 // minecraft:water -> 2, minecraft:oak_stairs -> 4
+    let mod_count: u64 = 2u64 // def_idx 0 -> 1 (stone), def_idx 5 -> 4 (stairs)
+    let index_cap: u64 = 32u64
+    let offs: [u32; 8] = [0u32; 8]
+    let lens: [u32; 8] = [0u32; 8]
+    let name_buf: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < sc {
+        let nb: [u8] = names_list[i]
+        offs[i] = name_buf.len().to_u32()
+        lens[i] = nb.len().to_u32()
+        let j: u64 = 0u64
+        while j < nb.len() {
+            name_buf.push(nb[j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let nl: u64 = name_buf.len()
+    let total: u64 = MBF1_HEADER_BYTES + sc * 16u64 + sc * 4u64 + box_count * 24u64 + sc * 8u64 + def_count * 12u64 + mod_count * 8u64 + index_cap * 4u64 + nl
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let sl: [u8] = out.view_of_mut()
+    wire.put_u32_le(mut sl, 0u64, MBF1_MAGIC)
+    wire.put_u32_le(mut sl, 4u64, MBF1_VERSION)
+    wire.put_u32_le(mut sl, 8u64, total.to_u32())
+    wire.put_u32_le(mut sl, 12u64, sc.to_u32())
+    wire.put_u32_le(mut sl, 16u64, block_count)
+    wire.put_u32_le(mut sl, 20u64, box_count.to_u32())
+    wire.put_u32_le(mut sl, 24u64, def_count.to_u32())
+    wire.put_u32_le(mut sl, 28u64, mod_count.to_u32())
+    wire.put_u32_le(mut sl, 32u64, nl.to_u32())
+    wire.put_u32_le(mut sl, 36u64, index_cap.to_u32())
+    let p: u64 = MBF1_HEADER_BYTES
+    i = 0u64
+    while i < sc {
+        wire.put_u32_le(mut sl, p, flags_list[i])
+        wire.put_f32_le(mut sl, p + 4u64, hard_list[i])
+        wire.put_u32_le(mut sl, p + 8u64, fb_list[i])
+        wire.put_u32_le(mut sl, p + 12u64, bc_list[i])
+        p += 16u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < sc {
+        wire.put_u32_le(mut sl, p, bid_list[i])
+        p += 4u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < 18u64 {
+        wire.put_f32_le(mut sl, p, boxes[i])
+        p += 4u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < sc {
+        wire.put_u32_le(mut sl, p, offs[i])
+        wire.put_u32_le(mut sl, p + 4u64, lens[i])
+        p += 8u64
+        i += 1u64
+    }
+    // Default 0: "minecraft:water" (15 B prefix of state 2)
+    wire.put_u32_le(mut sl, p, offs[2u64])
+    wire.put_u32_le(mut sl, p + 4u64, 15u32)
+    wire.put_u32_le(mut sl, p + 8u64, 2u32)
+    p += 12u64
+    // Default 1: "minecraft:oak_stairs" (20 B prefix of state 4)
+    wire.put_u32_le(mut sl, p, offs[4u64])
+    wire.put_u32_le(mut sl, p + 4u64, 20u32)
+    wire.put_u32_le(mut sl, p + 8u64, 4u32)
+    p += 12u64
+    // Mod map
+    wire.put_u32_le(mut sl, p, 0u32)
+    wire.put_u32_le(mut sl, p + 4u64, 1u32)
+    wire.put_u32_le(mut sl, p + 8u64, 5u32)
+    wire.put_u32_le(mut sl, p + 12u64, 4u32)
+    p += 16u64
+    let idx_tbl: [u32; 32] = [MBF1_INDEX_EMPTY; 32]
+    let mask: u64 = 31u64
+    i = 0u64
+    while i < sc {
+        if lens[i] > 0u32 {
+            let nb: [u8] = names_list[i]
+            let s: u64 = std.hash.xxh64(nb, 0u64) & mask
+            while idx_tbl[s] != MBF1_INDEX_EMPTY { s = (s + 1u64) & mask }
+            idx_tbl[s] = i.to_u32()
+        }
+        i += 1u64
+    }
+    let d0: [u8] = "minecraft:water"
+    let s0: u64 = std.hash.xxh64(d0, 0u64) & mask
+    while idx_tbl[s0] != MBF1_INDEX_EMPTY { s0 = (s0 + 1u64) & mask }
+    idx_tbl[s0] = MBF1_INDEX_DEFAULT_BIT | 0u32
+    let d1: [u8] = "minecraft:oak_stairs"
+    let s1: u64 = std.hash.xxh64(d1, 0u64) & mask
+    while idx_tbl[s1] != MBF1_INDEX_EMPTY { s1 = (s1 + 1u64) & mask }
+    idx_tbl[s1] = MBF1_INDEX_DEFAULT_BIT | 1u32
+    i = 0u64
+    while i < 32u64 {
+        wire.put_u32_le(mut sl, p, idx_tbl[i])
+        p += 4u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < nl {
+        sl[p + i] = name_buf[i]
+        i += 1u64
+    }
+    out
+}
+
+test "mbf1_parse_lookup_mod_map_fluid_raycast_and_validation" {
+    let wm: WorldMirror = WorldMirror.new()
+    let raw: Vec<u8> = test_build_sample_mbf1()
+    assert apply_block_facts_mbf1(mut wm, raw.clone())
+    assert block_facts_state_count(wm.block_facts) == 8u32
+    assert block_facts_box_count(wm.block_facts) == 3u32
+
+    // Facts & MOD_BLOCK_STATE_BIT (and bit 31 rejection).
+    let f_stone: MirroredBlockFacts = get_block_facts(wm.block_facts, 1u32)
+    assert f_stone.flags == (BLOCK_KNOWN | BLOCK_NEEDS_TOOL)
+    assert f_stone.hardness == 1.5f32 && f_stone.first_box == 0u32 && f_stone.box_count == 1u32
+    assert get_block_facts(wm.block_facts, MOD_BLOCK_STATE_BIT | 0u32) == f_stone
+    assert get_block_facts(wm.block_facts, MOD_BLOCK_STATE_BIT | 5u32).box_count == 2u32
+    assert get_block_facts(wm.block_facts, MOD_BLOCK_STATE_BIT | 2u32).flags == 0u32
+    assert get_block_facts(wm.block_facts, 0xC000_0000u32).flags == 0u32
+    assert get_block_facts(wm.block_facts, BLOCK_UNLOADED).flags == 0u32
+    assert get_block_facts(wm.block_facts, 5u32).flags == 0u32
+    assert get_block_facts(wm.block_facts, 99u32).flags == 0u32
+
+    // Collision boxes.
+    let bx: [f32; 12] = [0.0f32; 12]
+    assert get_block_boxes(wm.block_facts, 1u32, mut bx) == 2u32
+    assert bx[4u64] == 0.5f32 && bx[7u64] == 0.5f32 && bx[11u64] == 0.5f32
+    assert get_block_boxes(wm.block_facts, 3u32, mut bx) == 0u32
+    assert get_block_boxes(wm.block_facts, 0u32, mut bx[0u64..5u64]) == 0u32
+
+    // Names (length query, prefix, full, mod-tagged, unknown).
+    let empty: [u8; 0] = []
+    assert get_block_state_name(wm.block_facts, 1u32, mut empty) == 15i64
+    let short_buf: [u8; 9] = [0u8; 9]
+    assert get_block_state_name(wm.block_facts, 1u32, mut short_buf) == 15i64
+    assert std.text.from_utf8_lossy(short_buf) == "minecraft"
+    let full_buf: [u8; 64] = [0u8; 64]
+    let n4: i64 = get_block_state_name(wm.block_facts, MOD_BLOCK_STATE_BIT | 5u32, mut full_buf)
+    assert n4 == 46i64
+    assert std.text.from_utf8_lossy(full_buf[0u64..46u64]) == "minecraft:oak_stairs[facing=north,half=bottom]"
+    assert get_block_state_name(wm.block_facts, 5u32, mut full_buf) == -1i64
+    assert get_block_state_name(wm.block_facts, 0xC000_0000u32, mut full_buf) == -1i64
+
+    // Reverse lookup: bare default, sorted, unsorted, and malformed.
+    assert find_block_state_id(wm.block_facts, "minecraft:stone") == .Some(1u32)
+    assert find_block_state_id(wm.block_facts, "minecraft:water") == .Some(2u32)
+    assert find_block_state_id(wm.block_facts, "minecraft:oak_stairs") == .Some(4u32)
+    assert find_block_state_id(wm.block_facts, "minecraft:oak_stairs[facing=north,half=bottom]") == .Some(4u32)
+    assert find_block_state_id(wm.block_facts, "minecraft:oak_stairs[half=bottom,facing=north]") == .Some(4u32)
+    assert find_block_state_id(wm.block_facts, "minecraft:oak_stairs[facing=north,facing=north]") is .None
+    assert find_block_state_id(wm.block_facts, "minecraft:oak_stairs[facing=north,]") is .None
+    assert find_block_state_id(wm.block_facts, "minecraft:stone[]") is .None
+    assert find_block_state_id(wm.block_facts, "minecraft:missing") is .None
+    assert find_block_state_id(wm.block_facts, "") is .None
+
+    // Fluid bits wired: water (2) and lava (3) skipped by raycast; waterlogged stairs (4) stay solid!
+    assert is_state_fluid(wm.chunks, 2u32)
+    assert is_state_fluid(wm.chunks, 3u32)
+    assert !is_state_fluid(wm.chunks, 4u32)
+    assert !is_state_fluid(wm.chunks, 1u32)
+    assert load_section_empty(mut wm.chunks, 0i32, 0i32, 0i32, 0i32, 15u8)
+    ensure_spare_pages(mut wm.chunks, 1u64)
+    assert set_block(mut wm.chunks, 0i32, 2i32, 1i32, 1i32, 2u32)
+    assert set_block(mut wm.chunks, 0i32, 3i32, 1i32, 1i32, 3u32)
+    assert set_block(mut wm.chunks, 0i32, 5i32, 1i32, 1i32, 4u32)
+    let .Some(hit) = raycast(wm, 0i32, 0.5f64, 1.5f64, 1.5f64, 1.0f64, 0.0f64, 0.0f64, 10.0f64, false) else {
+        assert false
+        return
+    }
+    assert hit.x == 5i32 && hit.state_id == 4u32
+    let .Some(fhit) = raycast(wm, 0i32, 0.5f64, 1.5f64, 1.5f64, 1.0f64, 0.0f64, 0.0f64, 10.0f64, true) else {
+        assert false
+        return
+    }
+    assert fhit.x == 2i32 && fhit.state_id == 2u32
+
+    // clear_all preserves frozen block_facts and fluid bits.
+    clear_all(mut wm)
+    assert block_facts_state_count(wm.block_facts) == 8u32
+    assert is_state_fluid(wm.chunks, 2u32)
+
+    // Fail-closed validation checks (and prior table remains intact on failure).
+    let bad_magic: Vec<u8> = raw.clone()
+    bad_magic[0u64] = 0u8
+    assert !apply_block_facts_mbf1(mut wm, move bad_magic)
+    assert block_facts_state_count(wm.block_facts) == 8u32
+
+    let bad_ver: Vec<u8> = raw.clone()
+    bad_ver[4u64] = 2u8
+    assert parse_block_facts_mbf1(move bad_ver) is .None
+
+    let bad_trunc: Vec<u8> = raw.slice(0u64, raw.len() - 1u64)
+    assert parse_block_facts_mbf1(move bad_trunc) is .None
+
+    let bad_nan: Vec<u8> = raw.clone()
+    wire.put_u32_le(mut bad_nan.view_of_mut(), MBF1_HEADER_BYTES + 4u64, 0x7FC0_0000u32)
+    assert parse_block_facts_mbf1(move bad_nan) is .None
+
+    let bad_box: Vec<u8> = raw.clone()
+    wire.put_u32_le(mut bad_box.view_of_mut(), MBF1_HEADER_BYTES + 16u64 + 12u64, 99u32)
+    assert parse_block_facts_mbf1(move bad_box) is .None
+
+    let bad_utf8: Vec<u8> = raw.clone()
+    bad_utf8[raw.len() - 1u64] = 0xFFu8
+    assert parse_block_facts_mbf1(move bad_utf8) is .None
+
+    let bad_mod: Vec<u8> = raw.clone()
+    let mod_off: u64 = MBF1_HEADER_BYTES + 8u64 * 16u64 + 8u64 * 4u64 + 3u64 * 24u64 + 8u64 * 8u64 + 2u64 * 12u64
+    wire.put_u32_le(mut bad_mod.view_of_mut(), mod_off + 8u64, 0u32)
+    assert parse_block_facts_mbf1(move bad_mod) is .None
+
+    clear_block_facts(mut wm)
+    assert block_facts_state_count(wm.block_facts) == 0u32
+    assert !is_state_fluid(wm.chunks, 2u32)
+}
+
+test "mtl1_mem1_mining_and_break_ticks_2641_formula" {
+    let stone: MirroredBlockFacts = MirroredBlockFacts { flags: BLOCK_KNOWN | BLOCK_NEEDS_TOOL, hardness: 1.5f32, first_box: 0u32, box_count: 1u32 }
+    let dirt: MirroredBlockFacts = MirroredBlockFacts { flags: BLOCK_KNOWN, hardness: 0.5f32, first_box: 0u32, box_count: 1u32 }
+    let torch: MirroredBlockFacts = MirroredBlockFacts { flags: BLOCK_KNOWN, hardness: 0.0f32, first_box: 0u32, box_count: 0u32 }
+    let bedrock: MirroredBlockFacts = MirroredBlockFacts { flags: BLOCK_KNOWN, hardness: -1.0f32, first_box: 0u32, box_count: 1u32 }
+    assert compute_block_break_ticks(stone, 1.0f32, false, 0.0f32, 1.0f32, -1i32, -1i32) == 150i32
+    assert compute_block_break_ticks(stone, 8.0f32, true, 0.0f32, 1.0f32, -1i32, -1i32) == 6i32
+    // Efficiency only applies when tool_speed > 1.0.
+    assert compute_block_break_ticks(stone, 1.0f32, false, 26.0f32, 1.0f32, -1i32, -1i32) == 150i32
+    // Diamond pick (8) + Eff V (26) = 34 -> 45/34 -> 2 ticks; with Haste II (*1.4 = 47.6 >= 45) -> 1 tick.
+    assert compute_block_break_ticks(stone, 8.0f32, true, 26.0f32, 1.0f32, -1i32, -1i32) == 2i32
+    assert compute_block_break_ticks(stone, 8.0f32, true, 26.0f32, 1.0f32, 1i32, -1i32) == 1i32
+    assert compute_block_break_ticks(dirt, 1.0f32, false, 0.0f32, 1.0f32, -1i32, -1i32) == 15i32
+    // Mining Fatigue I (*0.3): dirt 15 / 0.3 = 50 ticks; Fatigue 100 underflows to 0 -> -1.
+    assert compute_block_break_ticks(dirt, 1.0f32, false, 0.0f32, 1.0f32, -1i32, 0i32) == 50i32
+    assert compute_block_break_ticks(dirt, 1.0f32, false, 0.0f32, 1.0f32, -1i32, 100i32) == -1i32
+    assert compute_block_break_ticks(torch, 1.0f32, false, 0.0f32, 1.0f32, -1i32, -1i32) == 0i32
+    assert compute_block_break_ticks(torch, 1.0f32, false, 0.0f32, 0.0f32, -1i32, -1i32) == -1i32
+    assert compute_block_break_ticks(bedrock, 8.0f32, true, 26.0f32, 1.0f32, -1i32, -1i32) == -1i32
+    assert compute_block_break_ticks(mirrored_block_facts_empty(), 8.0f32, true, 0.0f32, 1.0f32, -1i32, -1i32) == -1i32
+
+    // Build MTL1 with 70 blocks (2 u64 words), 2 items (one high-bit-set hash to test unsigned order),
+    // and deny-first rule on block 65 (word 1, bit 1) + speed rule on block 1 and 65.
+    let h_lo: u64 = 0x0000_0000_0000_0042u64
+    let h_hi: u64 = 0xF000_0000_0000_0001u64
+    let total: u64 = MTL1_HEADER_BYTES + 2u64 * 24u64 + 3u64 * 12u64 + 2u64 * 16u64
+    let mtl: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let ms: [u8] = mtl.view_of_mut()
+    wire.put_u32_le(mut ms, 0u64, MTL1_MAGIC)
+    wire.put_u32_le(mut ms, 4u64, MTL1_VERSION)
+    wire.put_u32_le(mut ms, 8u64, total.to_u32())
+    wire.put_u32_le(mut ms, 12u64, 70u32)
+    wire.put_u32_le(mut ms, 16u64, 2u32)
+    wire.put_u32_le(mut ms, 20u64, 2u32)
+    wire.put_u32_le(mut ms, 24u64, 3u32)
+    wire.put_u32_le(mut ms, 28u64, 2u32)
+    // Item 0 (h_lo): wood-like pick, rules [0..2]: rule 0 denies block 65, rule 1 gives speed 2.0 + correct on {1, 65}.
+    wire.put_u64_le(mut ms, 32u64, h_lo)
+    wire.put_f32_le(mut ms, 40u64, 1.0f32)
+    wire.put_u32_le(mut ms, 44u64, 0u32)
+    wire.put_u32_le(mut ms, 48u64, 2u32)
+    // Item 1 (h_hi): diamond pick, rule [2..3]: speed 8.0 + correct on {1, 65}.
+    wire.put_u64_le(mut ms, 56u64, h_hi)
+    wire.put_f32_le(mut ms, 64u64, 1.0f32)
+    wire.put_u32_le(mut ms, 68u64, 2u32)
+    wire.put_u32_le(mut ms, 72u64, 1u32)
+    // Rules @ 80
+    wire.put_u32_le(mut ms, 80u64, 0u32)
+    wire.put_u32_le(mut ms, 84u64, MTL1_RULE_HAS_CORRECT)
+    wire.put_u32_le(mut ms, 92u64, 1u32)
+    wire.put_u32_le(mut ms, 96u64, MTL1_RULE_HAS_SPEED | MTL1_RULE_HAS_CORRECT | MTL1_RULE_CORRECT_FOR_DROPS)
+    wire.put_f32_le(mut ms, 100u64, 2.0f32)
+    wire.put_u32_le(mut ms, 104u64, 1u32)
+    wire.put_u32_le(mut ms, 108u64, MTL1_RULE_HAS_SPEED | MTL1_RULE_HAS_CORRECT | MTL1_RULE_CORRECT_FOR_DROPS)
+    wire.put_f32_le(mut ms, 112u64, 8.0f32)
+    // Sets @ 116: set 0 = {65}, set 1 = {1, 65}
+    wire.put_u64_le(mut ms, 116u64 + 8u64, 1u64 << 1u64)
+    wire.put_u64_le(mut ms, 132u64, 1u64 << 1u64)
+    wire.put_u64_le(mut ms, 132u64 + 8u64, 1u64 << 1u64)
+
+    let wm: WorldMirror = WorldMirror.new()
+    assert apply_block_facts_mbf1(mut wm, test_build_sample_mbf1())
+    assert apply_tool_table_mtl1(mut wm, mtl.clone())
+    assert eval_tool_for_block(wm.tool_table, h_lo, 1u32) == (2.0f32, true)
+    assert eval_tool_for_block(wm.tool_table, h_lo, 65u32) == (2.0f32, false)
+    assert eval_tool_for_block(wm.tool_table, h_hi, 65u32) == (8.0f32, true)
+    assert eval_tool_for_block(wm.tool_table, 0x999u64, 1u32) == (1.0f32, false)
+
+    // Unsorted MTL1 rejected.
+    let bad_mtl: Vec<u8> = mtl.clone()
+    wire.put_u64_le(mut bad_mtl.view_of_mut(), 32u64, h_hi)
+    wire.put_u64_le(mut bad_mtl.view_of_mut(), 56u64, h_lo)
+    assert parse_tool_table_mtl1(move bad_mtl) is .None
+
+    // MEM1_FLAG_HAS_PLAYER_MINING round-trip and swap-remove preservation.
+    let p1: u64 = 101u64
+    let p2: u64 = 202u64
+    assert upsert_player_pose(mut wm.players, p1, 0u64, 1u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+    assert upsert_player_pose(mut wm.players, p2, 0u64, 2u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+    let ov: [MirroredSlotMining; 1] = [MirroredSlotMining { slot: 3u8, mining_efficiency: 26.0f32, block_break_speed: 1.0f32 }]
+    let mbuf: [u8; 52] = [0u8; 52]
+    assert encode_entity_mirror_header(mut mbuf, 0u64, MEM1_FLAG_HAS_PLAYER_MINING, 0u16, 0u32, 1u32)
+    assert encode_entity_mirror_player_mining_header(mut mbuf, 16u64, 1u16)
+    assert encode_entity_mirror_player_mining_entry(mut mbuf, 20u64, p2, 0.0f32, 1.0f32, ov) == 32u64
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, mbuf).is_some()
+    assert remove_player(mut wm.players, p1)
+    assert get_player_slot_mining(wm.players, p2, 0u8) == (0.0f32, 1.0f32)
+    assert get_player_slot_mining(wm.players, p2, 3u8) == (26.0f32, 1.0f32)
+
+    assert set_player_slot(mut wm.players, p2, 3u8, MirrorStack { item_hash: h_hi, count: 1i32, max_stack: 1i32, meta_id: 0u32 }, 1u32)
+    let states: [u32; 4] = [1u32, 6u32, 7u32, 99u32]
+    let t0: [i32; 4] = [0i32; 4]
+    let t3: [i32; 4] = [0i32; 4]
+    assert get_player_block_break_ticks(wm, p2, 0u32, states, mut t0) == 4u32
+    assert t0[0u64] == 150i32 && t0[1u64] == -1i32 && t0[2u64] == 0i32 && t0[3u64] == -1i32
+    assert get_player_block_break_ticks(wm, p2, 3u32, states, mut t3) == 4u32
+    assert t3[0u64] == 2i32 && t3[1u64] == -1i32 && t3[2u64] == 0i32 && t3[3u64] == -1i32
+    // Invalid slot and absent player yield -1.
+    assert get_player_block_break_ticks(wm, p2, 42u32, states, mut t3) == 4u32
+    assert t3[0u64] == -1i32 && t3[2u64] == -1i32
+    assert get_player_block_break_ticks(wm, 999u64, 0u32, states, mut t3) == 4u32
+    assert t3[0u64] == -1i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn test_get_blocks_no_alloc(cm: ChunkMirror, mut out: [u32]) -> u32 {
+    get_blocks(cm, 0i32, -2i32, 0i32, -1i32, 4u32, 2u32, 3u32, mut out)
+}
+
+test "get_blocks_bulk_uniform_pal4_pal8_dense_and_unloaded" {
+    let cm: ChunkMirror = ChunkMirror.new()
+    // (-1, 0, -1): uniform 7
+    assert load_section_empty(mut cm, 0i32, -1i32, 0i32, -1i32, 15u8)
+    let uni_states: Vec<u32> = Vec.filled<u32>(4096u64, 7u32)
+    let zero_bl: [u8; 2048] = [0u8; 2048]
+    let zero_bio: [u32; 64] = [0u32; 64]
+    let zero_op: [u64; 0] = []
+    assert load_section(mut cm, 0i32, -1i32, 0i32, -1i32, uni_states.view_of(), zero_bl, zero_bl, zero_bio, zero_op)
+    // (0, 0, -1): pal4 (4 distinct states)
+    let p4: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        p4[i] = (10u64 + (i % 4u64)).to_u32()
+        i += 1u64
+    }
+    assert load_section(mut cm, 0i32, 0i32, 0i32, -1i32, p4.view_of(), zero_bl, zero_bl, zero_bio, zero_op)
+    // (-1, 0, 0): pal8 (40 distinct states)
+    let p8: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    i = 0u64
+    while i < 4096u64 {
+        p8[i] = (100u64 + (i % 40u64)).to_u32()
+        i += 1u64
+    }
+    assert load_section(mut cm, 0i32, -1i32, 0i32, 0i32, p8.view_of(), zero_bl, zero_bl, zero_bio, zero_op)
+    // (0, 0, 0): dense (300 distinct states)
+    let dn: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    i = 0u64
+    while i < 4096u64 {
+        dn[i] = (1000u64 + (i % 300u64)).to_u32()
+        i += 1u64
+    }
+    assert load_section(mut cm, 0i32, 0i32, 0i32, 0i32, dn.view_of(), zero_bl, zero_bl, zero_bio, zero_op)
+
+    // Box [-2..2) x [0..2) x [-1..2) spans all 4 storage kinds with zero heap allocs.
+    let out: [u32; 24] = [0u32; 24]
+    assert test_get_blocks_no_alloc(cm, mut out) == 24u32
+    let dy: u64 = 0u64
+    while dy < 2u64 {
+        let dz: u64 = 0u64
+        while dz < 3u64 {
+            let dx: u64 = 0u64
+            while dx < 4u64 {
+                let wx: i32 = -2i32 + dx.to_i32()
+                let wy: i32 = dy.to_i32()
+                let wz: i32 = -1i32 + dz.to_i32()
+                let idx: u64 = (dy * 3u64 + dz) * 4u64 + dx
+                assert out[idx] == get_block(cm, 0i32, wx, wy, wz)
+                dx += 1u64
+            }
+            dz += 1u64
+        }
+        dy += 1u64
+    }
+
+    // Unloaded section (y = -1 is section -1, unloaded) vs loaded (y = 0).
+    let mix: [u32; 2] = [0u32; 2]
+    assert get_blocks(cm, 0i32, 0i32, -1i32, 0i32, 1u32, 2u32, 1u32, mut mix) == 2u32
+    assert mix[0u64] == BLOCK_UNLOADED
+    assert mix[1u64] == get_block(cm, 0i32, 0i32, 0i32, 0i32)
+
+    // Undersized out, zero extent, u32 volume overflow, and i32.MAX coordinate overflow.
+    assert get_blocks(cm, 0i32, 0i32, 0i32, 0i32, 2u32, 2u32, 2u32, mut mix) == 0u32
+    assert get_blocks(cm, 0i32, 0i32, 0i32, 0i32, 0u32, 2u32, 2u32, mut mix) == 0u32
+    assert get_blocks(cm, 0i32, 0i32, 0i32, 0i32, 65536u32, 65536u32, 2u32, mut mix) == 0u32
+    let edge: [u32; 2] = [123u32; 2]
+    assert get_blocks(cm, 0i32, 2_147_483_647i32, 0i32, 0i32, 2u32, 1u32, 1u32, mut edge) == 2u32
+    assert edge[0u64] == BLOCK_UNLOADED && edge[1u64] == BLOCK_UNLOADED
+}

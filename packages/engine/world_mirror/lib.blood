@@ -345,6 +345,10 @@ pub struct WorldMirror {
     pub thunder_level: f32
     /// Sparse redstone signal strength overrides keyed by `(dim, x, y, z)`.
     pub redstone_overrides: RedstoneOverrides
+    /// Validated `MBF1` block-state registry snapshot (preserved across `clear_all`).
+    pub block_facts: BlockFactsTable
+    /// Validated `MTL1` registered item `DataComponents.TOOL` rule snapshot (preserved across `clear_all`).
+    pub tool_table: ToolTable
 }
 
 /// Constructs an empty `WorldMirror` with default initial chunk-section capacity
@@ -360,6 +364,8 @@ pub fn WorldMirror.new() -> WorldMirror {
         rain_level: 0.0f32,
         thunder_level: 0.0f32,
         redstone_overrides: RedstoneOverrides.new(),
+        block_facts: BlockFactsTable.new(),
+        tool_table: ToolTable.new(),
     }
 }
 
@@ -376,7 +382,41 @@ pub fn WorldMirror.with_section_capacity(section_cap: u64) -> WorldMirror {
         rain_level: 0.0f32,
         thunder_level: 0.0f32,
         redstone_overrides: RedstoneOverrides.new(),
+        block_facts: BlockFactsTable.new(),
+        tool_table: ToolTable.new(),
     }
+}
+
+/// Validates and installs an `MBF1` v1 block-state registry snapshot on `wm`,
+/// refreshing `wm.chunks` fluid-state bits for raycasts. Leaves prior state intact on failure.
+pub fn apply_block_facts_mbf1(mut wm: WorldMirror, move raw: Vec<u8>) -> bool {
+    let .Some(tbl) = parse_block_facts_mbf1(move raw) else {
+        return false
+    }
+    let _marked: u32 = sync_fluid_bits_from_block_facts(mut wm.chunks, tbl)
+    wm.block_facts = move tbl
+    true
+}
+
+/// Clears `wm.block_facts` and resets `wm.chunks` fluid-state bits.
+pub fn clear_block_facts(mut wm: WorldMirror) {
+    block_facts_clear(mut wm.block_facts)
+    clear_state_fluids(mut wm.chunks)
+}
+
+/// Validates and installs an `MTL1` v1 item tool-rule snapshot on `wm`.
+/// Leaves prior state intact on failure.
+pub fn apply_tool_table_mtl1(mut wm: WorldMirror, move raw: Vec<u8>) -> bool {
+    let .Some(tbl) = parse_tool_table_mtl1(move raw) else {
+        return false
+    }
+    wm.tool_table = move tbl
+    true
+}
+
+/// Clears `wm.tool_table`.
+pub fn clear_tool_table(mut wm: WorldMirror) {
+    tool_table_clear(mut wm.tool_table)
 }
 
 /// Updates `world_time` and `day_time` in game ticks.

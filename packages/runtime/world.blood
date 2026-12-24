@@ -4129,6 +4129,115 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_player_effects(mut b_sl[0u64], player_id, mut out)
     }
+    fn block_facts(states: [u32], mut out: [marrow.BlockFacts]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_facts(b_sl[0u64], states, mut out)
+    }
+    fn block_boxes(first: u32, mut out: [f32]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_boxes(b_sl[0u64], first, mut out)
+    }
+    fn block_state_name(state: u32, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_state_name(b_sl[0u64], state, mut out)
+    }
+    fn block_state_id(name: str) -> Option<u32> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_state_id(b_sl[0u64], name)
+    }
+    fn block_break_ticks(player_id: u32, slot: u32, states: [u32], mut out: [i32]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_break_ticks(mut b_sl[0u64], player_id, slot, states, mut out)
+    }
+    fn get_blocks(dim: i32, x: i32, y: i32, z: i32, size_x: u32, size_y: u32, size_z: u32, mut out: [u32]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_get_blocks(b_sl[0u64], dim, x, y, z, size_x, size_y, size_z, mut out)
+    }
+}
+
+priv fn rtw_block_facts(b: HostBridge, states: [u32], mut out: [marrow.BlockFacts]) -> u32 {
+    if rt_bridge_uses_live_world(b) {
+        let raw_n: u64 = if states.len() < out.len() { states.len() } else { out.len() }
+        let n: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+        let i: u64 = 0u64
+        while i < n {
+            let f: world_mirror.MirroredBlockFacts = world_mirror.get_block_facts(b.world_mirror.block_facts, states[i])
+            out[i] = marrow.BlockFacts {
+                flags: f.flags
+                hardness: f.hardness
+                first_box: f.first_box
+                box_count: f.box_count
+            }
+            i += 1u64
+        }
+        return n.to_u32()
+    }
+    marrow.sim_block_facts_locked(b.sim, states, mut out)
+}
+
+priv fn rtw_block_boxes(b: HostBridge, first: u32, mut out: [f32]) -> u32 {
+    if rt_bridge_uses_live_world(b) {
+        return world_mirror.get_block_boxes(b.world_mirror.block_facts, first, mut out)
+    }
+    marrow.sim_block_boxes_locked(b.sim, first, mut out)
+}
+
+priv fn rtw_block_state_name(b: HostBridge, state: u32, mut out: [u8]) -> i64 {
+    if rt_bridge_uses_live_world(b) {
+        return world_mirror.get_block_state_name(b.world_mirror.block_facts, state, mut out)
+    }
+    marrow.sim_block_state_name_locked(b.sim, state, mut out)
+}
+
+priv fn rtw_block_state_id(b: HostBridge, name: str) -> Option<u32> {
+    if rt_bridge_uses_live_world(b) {
+        return world_mirror.find_block_state_id(b.world_mirror.block_facts, name)
+    }
+    marrow.sim_block_state_id_locked(b.sim, name)
+}
+
+priv fn rtw_block_break_ticks(
+    mut b: HostBridge,
+    player_id: u32,
+    slot: u32,
+    states: [u32],
+    mut out: [i32],
+) -> u32 needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+        return world_mirror.get_player_block_break_ticks(b.world_mirror, eid, slot, states, mut out)
+    }
+    marrow.sim_block_break_ticks_locked(b.sim, player_id, slot, states, mut out)
+}
+
+priv fn rtw_get_blocks(
+    b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    size_x: u32,
+    size_y: u32,
+    size_z: u32,
+    mut out: [u32],
+) -> u32 {
+    if rt_bridge_uses_live_world(b) {
+        return world_mirror.get_blocks(b.world_mirror.chunks, dim, x, y, z, size_x, size_y, size_z, mut out)
+    }
+    marrow.sim_get_blocks_locked(b.sim, dim, x, y, z, size_x, size_y, size_z, mut out)
 }
 
 priv fn rtw_entity_get(mut b: HostBridge, entity: ai.EntityId) -> Option<marrow.EntityInfo> needs { sys.SysC } {

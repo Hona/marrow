@@ -2662,3 +2662,114 @@ test "sim_host_world_read_player_vitals_and_effects_and_codecs" {
     assert is_compatible_sdk_schema_hash(0xB0DCC11B2FC9317Au64)
     assert is_compatible_sdk_schema_hash(0xADA51886094E9D5Du64)
 }
+
+test "world_read_block_facts_and_get_blocks_sim_host" {
+    assert BLOCK_KNOWN == 1u32
+    assert BLOCK_FLUID_WATER == 2u32
+    assert BLOCK_FLUID_LAVA == 4u32
+    assert BLOCK_FLUID_SOURCE == 8u32
+    assert BLOCK_REPLACEABLE == 16u32
+    assert BLOCK_FALLS == 32u32
+    assert BLOCK_ENTITY == 64u32
+    assert BLOCK_NEEDS_TOOL == 128u32
+    assert BLOCK_SHAPE_VARIES == 256u32
+    assert BLOCK_UNLOADED == 0xFFFF_FFFFu32
+
+    // Codec round-trip.
+    let f0: BlockFacts = BlockFacts { flags: BLOCK_KNOWN | BLOCK_NEEDS_TOOL, hardness: 1.5f32, first_box: 3u32, box_count: 2u32 }
+    let short_b: [u8; 15] = [0u8; 15]
+    assert !encode_block_facts(mut short_b, f0)
+    assert decode_block_facts(short_b) is .None
+    let enc: [u8; 16] = [0u8; 16]
+    assert encode_block_facts(mut enc, f0)
+    assert decode_block_facts(enc) == .Some(f0)
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let cube: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let stair_boxes: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 1.0f32,
+        0.0f32, 0.5f32, 0.0f32, 1.0f32, 1.0f32, 0.5f32,
+    ]
+    let no_box: [f32; 0] = []
+    sim_register_block_state(s, 1u32, "minecraft:stone", true, BLOCK_NEEDS_TOOL, 1.5f32, cube)
+    sim_register_block_state(s, 2u32, "minecraft:oak_stairs[facing=north,half=bottom]", true, 0u32, 2.0f32, stair_boxes)
+    sim_register_block_state(s, 3u32, "minecraft:torch", true, 0u32, 0.0f32, no_box)
+    sim_register_block_state(s, 4u32, "minecraft:bedrock", true, 0u32, -1.0f32, cube)
+    sim_set_mod_block_state(s, 7u32, 2u32)
+    sim_set_block_break_ticks(s, LOCAL_PLAYER_ID, 2u32, 1u32, 6i32)
+    sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+
+    provide { SimHost(s) } {
+        WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 1u32)
+        WorldWrite.set_block(0i32, 1i32, 64i32, 0i32, 2u32)
+        WorldWrite.set_block(0i32, 0i32, 64i32, 1i32, 3u32)
+
+        let fq: [u32; 5] = [1u32, mod_block_state(7u32), 99u32, 0xC000_0007u32, BLOCK_UNLOADED]
+        let fo: [BlockFacts; 5] = [block_facts_empty(); 5]
+        assert WorldRead.block_facts(fq, mut fo) == 5u32
+        assert fo[0u64].flags == (BLOCK_KNOWN | BLOCK_NEEDS_TOOL) && fo[0u64].hardness == 1.5f32
+        assert fo[1u64].box_count == 2u32 && fo[1u64].first_box == 1u32
+        assert fo[2u64].flags == 0u32 && fo[3u64].flags == 0u32 && fo[4u64].flags == 0u32
+
+        // >16 heap path.
+        let big_q: [u32; 20] = [1u32; 20]
+        let big_o: [BlockFacts; 20] = [block_facts_empty(); 20]
+        assert WorldRead.block_facts(big_q, mut big_o) == 20u32
+        assert big_o[19u64].hardness == 1.5f32
+
+        let bx: [f32; 12] = [0.0f32; 12]
+        assert WorldRead.block_boxes(1u32, mut bx) == 2u32
+        assert bx[4u64] == 0.5f32 && bx[11u64] == 0.5f32
+        assert WorldRead.block_boxes(99u32, mut bx) == 0u32
+
+        let empty: [u8; 0] = []
+        assert WorldRead.block_state_name(1u32, mut empty) == 15i64
+        let nb: [u8; 64] = [0u8; 64]
+        assert WorldRead.block_state_name(mod_block_state(7u32), mut nb) == 46i64
+        assert std.text.from_utf8_lossy(nb[0u64..46u64]) == "minecraft:oak_stairs[facing=north,half=bottom]"
+        assert WorldRead.block_state_name(99u32, mut nb) == -1i64
+
+        assert WorldRead.block_state_id("minecraft:oak_stairs") == .Some(2u32)
+        assert WorldRead.block_state_id("minecraft:oak_stairs[half=bottom,facing=north]") == .Some(2u32)
+        assert WorldRead.block_state_id("minecraft:oak_stairs[half=bottom,half=bottom]") is .None
+        assert WorldRead.block_state_id("minecraft:nope") is .None
+
+        let tk: [i32; 4] = [0i32; 4]
+        assert WorldRead.block_break_ticks(LOCAL_PLAYER_ID, 0u32, [1u32, 3u32, 4u32, 99u32], mut tk) == 4u32
+        assert tk[0u64] == 150i32 && tk[1u64] == 0i32 && tk[2u64] == -1i32 && tk[3u64] == -1i32
+        assert WorldRead.block_break_ticks(LOCAL_PLAYER_ID, 2u32, [1u32], mut tk[0u64..1u64]) == 1u32
+        assert tk[0u64] == 6i32
+        assert WorldRead.block_break_ticks(LOCAL_PLAYER_ID, 42u32, [1u32], mut tk[0u64..1u64]) == 1u32
+        assert tk[0u64] == -1i32
+
+        // get_blocks: x fastest, then z, then y; unloaded chunk (-1, 0) -> BLOCK_UNLOADED.
+        let gb: [u32; 6] = [0u32; 6]
+        assert WorldRead.get_blocks(0i32, -1i32, 64i32, 0i32, 3u32, 1u32, 2u32, mut gb) == 6u32
+        assert gb[0u64] == BLOCK_UNLOADED && gb[1u64] == 1u32 && gb[2u64] == 2u32
+        assert gb[3u64] == BLOCK_UNLOADED && gb[4u64] == 3u32 && gb[5u64] == 0u32
+        // Outside build height (-65 and 320).
+        let yb: [u32; 2] = [0u32; 2]
+        assert WorldRead.get_blocks(0i32, 0i32, -65i32, 0i32, 1u32, 2u32, 1u32, mut yb) == 2u32
+        assert yb[0u64] == BLOCK_UNLOADED && yb[1u64] == 0u32
+        assert WorldRead.get_blocks(0i32, 0i32, 319i32, 0i32, 1u32, 2u32, 1u32, mut yb) == 2u32
+        assert yb[0u64] == 0u32 && yb[1u64] == BLOCK_UNLOADED
+        assert WorldRead.get_blocks(0i32, 0i32, 0i32, 0i32, 2u32, 2u32, 2u32, mut yb) == 0u32
+    }
+
+    sim_set_block_facts(s, 1u32, block_facts_empty())
+    provide { SimHost(s) } {
+        let fo: [BlockFacts; 1] = [f0]
+        assert WorldRead.block_facts([1u32], mut fo) == 1u32
+        assert fo[0u64].flags == 0u32
+    }
+    sim_clear_block_registry(s)
+    provide { SimHost(s) } {
+        assert WorldRead.block_state_id("minecraft:oak_stairs") is .None
+    }
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x68FAC8E77D66F1F1u64)
+    assert is_compatible_sdk_schema_hash(0x6C6BDB50FDEA1EA3u64)
+    assert is_compatible_sdk_schema_hash(0x57A83DF823EDF11Fu64)
+    assert is_compatible_sdk_schema_hash(0x445ABFAD2B0A9CFAu64)
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

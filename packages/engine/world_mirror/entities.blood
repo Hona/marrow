@@ -1116,6 +1116,15 @@ pub const MEM1_FLAG_HAS_PLAYER_VITALS: u16 = 1u16 << 6u16
 /// followed by `effect_count` 16-byte `MirroredActiveEffect` entries, capped at `64`) follow.
 pub const MEM1_FLAG_HAS_PLAYER_EFFECTS: u16 = 1u16 << 7u16
 
+/// `MEM1` header flag bit 8: trailing per-player mining attribute section follows effects.
+pub const MEM1_FLAG_HAS_PLAYER_MINING: u16 = 1u16 << 8u16
+
+/// Byte size of the `MEM1` player-mining section header (`player_count: u16`, `pad: u16`).
+pub const MEM1_PLAYER_MINING_HEADER_BYTES: u64 = 4u64
+
+/// Byte size of one `MEM1` player-mining entry header (`entity_id: u64`, `base_eff: f32`, `base_speed: f32`, `override_count: u16`, `pad: u16`).
+pub const MEM1_PLAYER_MINING_ENTRY_HEADER_BYTES: u64 = 20u64
+
 /// Fixed little-endian byte size of the `MEM1` player vitals trailer header (`4` bytes).
 ///
 /// Layout: `vitals_count: u16 @ 0`, `pad: u16 @ 2`.
@@ -1450,6 +1459,51 @@ pub fn encode_entity_mirror_player_effects(
     need
 }
 
+/// Encodes a 4-byte `MEM1` player-mining section header (`player_count: u16`, `pad: u16`).
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_player_mining_header(mut dst: [u8], off: u64, player_count: u16) -> bool {
+    if off > dst.len() || dst.len() - off < MEM1_PLAYER_MINING_HEADER_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, off, player_count)
+    wire.put_u16_le(mut dst, off + 2u64, 0u16)
+    true
+}
+
+/// Encodes one `MEM1` player-mining entry (`20 + n * 12` bytes) at `off`, returning bytes written (`0` if too short).
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_mirror_player_mining_entry(
+    mut dst: [u8],
+    off: u64,
+    entity_id: u64,
+    base_eff: f32,
+    base_speed: f32,
+    overrides: [MirroredSlotMining],
+) -> u64 {
+    let n: u64 = if overrides.len() > PLAYER_TOTAL_SLOTS { PLAYER_TOTAL_SLOTS } else { overrides.len() }
+    let need: u64 = MEM1_PLAYER_MINING_ENTRY_HEADER_BYTES + n * PLAYER_MINING_SLOT_BYTES
+    if off > dst.len() || dst.len() - off < need {
+        return 0u64
+    }
+    wire.put_u64_le(mut dst, off + 0u64, entity_id)
+    wire.put_f32_le(mut dst, off + 8u64, base_eff)
+    wire.put_f32_le(mut dst, off + 12u64, base_speed)
+    wire.put_u16_le(mut dst, off + 16u64, n.to_u16())
+    wire.put_u16_le(mut dst, off + 18u64, 0u16)
+    let i: u64 = 0u64
+    while i < n {
+        let ep: u64 = off + MEM1_PLAYER_MINING_ENTRY_HEADER_BYTES + i * PLAYER_MINING_SLOT_BYTES
+        dst[ep] = overrides[i].slot
+        dst[ep + 1u64] = 0u8
+        dst[ep + 2u64] = 0u8
+        dst[ep + 3u64] = 0u8
+        wire.put_f32_le(mut dst, ep + 4u64, overrides[i].mining_efficiency)
+        wire.put_f32_le(mut dst, ep + 8u64, overrides[i].block_break_speed)
+        i += 1u64
+    }
+    need
+}
+
 /// Validates and decodes one `MEM1` batch frame into `em` and `pm`.
 ///
 /// Rejects malformed magic, truncated/trailing bytes, or counts exceeding `MAX_PLAYERS` /
@@ -1487,6 +1541,7 @@ pub fn decode_entity_mirror_batch(
     let has_names: bool = (flags & MEM1_FLAG_HAS_PLAYER_NAMES) != 0u16
     let has_vitals: bool = (flags & MEM1_FLAG_HAS_PLAYER_VITALS) != 0u16
     let has_effects: bool = (flags & MEM1_FLAG_HAS_PLAYER_EFFECTS) != 0u16
+    let has_mining: bool = (flags & MEM1_FLAG_HAS_PLAYER_MINING) != 0u16
     let expected: u64 = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES
     let link_count: u64 = 0u64
     if has_passengers {
@@ -1567,6 +1622,33 @@ pub fn decode_entity_mirror_batch(
             }
             expected += entry_bytes
             epi += 1u64
+        }
+    }
+    let mining_player_count: u64 = 0u64
+    if has_mining {
+        if expected > raw.len() || raw.len() - expected < MEM1_PLAYER_MINING_HEADER_BYTES {
+            return .None
+        }
+        mining_player_count = wire.get_u16_le(raw, expected).to_u64()
+        if mining_player_count > MAX_PLAYERS {
+            return .None
+        }
+        expected += MEM1_PLAYER_MINING_HEADER_BYTES
+        let mpi: u64 = 0u64
+        while mpi < mining_player_count {
+            if raw.len() - expected < MEM1_PLAYER_MINING_ENTRY_HEADER_BYTES {
+                return .None
+            }
+            let ocnt: u64 = wire.get_u16_le(raw, expected + 16u64).to_u64()
+            if ocnt > PLAYER_TOTAL_SLOTS {
+                return .None
+            }
+            let entry_bytes: u64 = MEM1_PLAYER_MINING_ENTRY_HEADER_BYTES + ocnt * PLAYER_MINING_SLOT_BYTES
+            if raw.len() - expected < entry_bytes {
+                return .None
+            }
+            expected += entry_bytes
+            mpi += 1u64
         }
     }
     if raw.len() != expected {
@@ -1768,6 +1850,32 @@ pub fn decode_entity_mirror_batch(
             }
             cur += MEM1_PLAYER_EFFECTS_ENTRY_HEADER_BYTES + ecnt * PLAYER_EFFECT_BYTES
             epi += 1u64
+        }
+    }
+    if has_mining {
+        cur += MEM1_PLAYER_MINING_HEADER_BYTES
+        let tmp_ov: [MirroredSlotMining; 42] = [mirrored_slot_mining_empty(); 42]
+        let mpi: u64 = 0u64
+        while mpi < mining_player_count {
+            let eid: u64 = wire.get_u64_le(raw, cur + 0u64)
+            let base_eff: f32 = wire.get_f32_le(raw, cur + 8u64)
+            let base_spd: f32 = wire.get_f32_le(raw, cur + 12u64)
+            let ocnt: u64 = wire.get_u16_le(raw, cur + 16u64).to_u64()
+            if eid != 0u64 {
+                let oi: u64 = 0u64
+                while oi < ocnt {
+                    let ep: u64 = cur + MEM1_PLAYER_MINING_ENTRY_HEADER_BYTES + oi * PLAYER_MINING_SLOT_BYTES
+                    tmp_ov[oi] = MirroredSlotMining {
+                        slot: raw[ep],
+                        mining_efficiency: wire.get_f32_le(raw, ep + 4u64),
+                        block_break_speed: wire.get_f32_le(raw, ep + 8u64),
+                    }
+                    oi += 1u64
+                }
+                let _m_ok: bool = set_player_mining(mut pm, eid, base_eff, base_spd, tmp_ov[0u64..ocnt])
+            }
+            cur += MEM1_PLAYER_MINING_ENTRY_HEADER_BYTES + ocnt * PLAYER_MINING_SLOT_BYTES
+            mpi += 1u64
         }
     }
     .Some(EntityMirrorBatchHeader { flags, player_count, entity_count, tick })

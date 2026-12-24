@@ -64,6 +64,7 @@ public final class HostCoreRuntimeTest {
             testIssue193Mem1PlayerNameEncoding();
             testIssue199PlayerInvWritesAndForceRepublish(tmp);
             testIssue200Mem1PlayerVitalsAndEffectsEncoding();
+            testIssue228BlockFactsAndToolTableRegions(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
@@ -1643,6 +1644,111 @@ public final class HostCoreRuntimeTest {
             rt.shutdown();
         }
     }
+    private static void testIssue228BlockFactsAndToolTableRegions(Path tmp) throws Exception {
+        // 1. MBF1 encoding: box dedup (including -0.0f normalization), non-finite guards,
+        // shared-prefix default entries, sorted mod_map filtering, and Xxh64 name index.
+        float[] cubeA = new float[] { 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f };
+        float[] cubeB = new float[] { -0.0f, 0.0f, -0.0f, 1.0f, 1.0f, 1.0f };
+        float[] nanBox = new float[] { 0.0f, Float.NaN, 0.0f, 1.0f, 1.0f, 1.0f };
+        List<BlockFactsCodec.StateEntry> states = Arrays.asList(
+            new BlockFactsCodec.StateEntry(BlockFactsCodec.BLOCK_KNOWN | BlockFactsCodec.BLOCK_REPLACEABLE, 0.0f, 0, null, "minecraft:air", true),
+            new BlockFactsCodec.StateEntry(BlockFactsCodec.BLOCK_KNOWN | BlockFactsCodec.BLOCK_NEEDS_TOOL, 1.5f, 1, cubeA, "minecraft:stone", true),
+            new BlockFactsCodec.StateEntry(BlockFactsCodec.BLOCK_KNOWN, Float.POSITIVE_INFINITY, 2, cubeB, "minecraft:bedrock", true),
+            new BlockFactsCodec.StateEntry(BlockFactsCodec.BLOCK_KNOWN, 2.0f, 3, nanBox, "minecraft:oak_stairs[facing=north,half=bottom]", true),
+            null
+        );
+        Map<Integer, Integer> modMap = new LinkedHashMap<>();
+        modMap.put(Integer.valueOf(7), Integer.valueOf(3));
+        modMap.put(Integer.valueOf(0), Integer.valueOf(1));
+        modMap.put(Integer.valueOf(-1), Integer.valueOf(1)); // rejected
+        modMap.put(Integer.valueOf(9), Integer.valueOf(99)); // rejected (out of range)
+        byte[] mbf1 = BlockFactsCodec.encodeMbf1(4, states, modMap);
+        check(mbf1 != null && mbf1.length >= BlockFactsCodec.MBF1_HEADER_BYTES, "i228: MBF1 encoded");
+        checkEq(BlockFactsCodec.MBF1_MAGIC, Xxh64.le32(mbf1, 0), "i228: MBF1 magic");
+        checkEq(1, Xxh64.le32(mbf1, 4), "i228: MBF1 version");
+        checkEq(mbf1.length, Xxh64.le32(mbf1, 8), "i228: MBF1 total_bytes");
+        checkEq(5, Xxh64.le32(mbf1, 12), "i228: MBF1 state_count");
+        checkEq(4, Xxh64.le32(mbf1, 16), "i228: MBF1 block_count");
+        checkEq(1, Xxh64.le32(mbf1, 20), "i228: MBF1 deduplicates cubeA and cubeB (-0.0f)");
+        checkEq(1, Xxh64.le32(mbf1, 24), "i228: MBF1 default_count for oak_stairs");
+        checkEq(2, Xxh64.le32(mbf1, 28), "i228: MBF1 mod_map filters invalid entries");
+        int indexCap = Xxh64.le32(mbf1, 36);
+        check(indexCap >= 10 && (indexCap & (indexCap - 1)) == 0, "i228: MBF1 index_cap power of two");
+        // State 2 (+Inf hardness -> -1.0f, shares first_box=0).
+        checkEq(Float.floatToRawIntBits(-1.0f), Xxh64.le32(mbf1, 48 + 2 * 16 + 4), "i228: +Inf hardness -> -1.0f");
+        checkEq(0, Xxh64.le32(mbf1, 48 + 2 * 16 + 8), "i228: bedrock shares box 0");
+        // State 3 (NaN box -> BLOCK_SHAPE_VARIES, box_count=0).
+        checkEq(BlockFactsCodec.BLOCK_KNOWN | BlockFactsCodec.BLOCK_SHAPE_VARIES, Xxh64.le32(mbf1, 48 + 3 * 16), "i228: NaN box sets BLOCK_SHAPE_VARIES");
+        checkEq(0, Xxh64.le32(mbf1, 48 + 3 * 16 + 12), "i228: NaN box dropped");
+        // State 4 (null -> flags=0).
+        checkEq(0, Xxh64.le32(mbf1, 48 + 4 * 16), "i228: null state flags=0");
+        // mod_map sorted ascending (0 -> 1, 7 -> 3).
+        int modOff = 48 + 5 * 16 + 5 * 4 + 1 * 24 + 5 * 8 + 1 * 12;
+        checkEq(0, Xxh64.le32(mbf1, modOff), "i228: mod_map[0].defIdx");
+        checkEq(1, Xxh64.le32(mbf1, modOff + 4), "i228: mod_map[0].stateId");
+        checkEq(7, Xxh64.le32(mbf1, modOff + 8), "i228: mod_map[1].defIdx");
+        checkEq(3, Xxh64.le32(mbf1, modOff + 12), "i228: mod_map[1].stateId");
+
+        // 2. MTL1 encoding: unsigned sort, duplicate dedup, bitset dedup + trailing bit mask.
+        long hi = 0xF000_0000_0000_0001L;
+        long lo = 0x0000_0000_0000_0010L;
+        long[] bitsA = new long[] { 0b10L | (1L << 60) }; // bit 60 must be masked off for blockCount=4
+        long[] bitsB = new long[] { 0b10L };
+        byte[] mtl1 = BlockFactsCodec.encodeMtl1(4, Arrays.asList(
+            new BlockFactsCodec.ToolItemEntry(hi, 1.0f, true, List.of(
+                new BlockFactsCodec.ToolRuleEntry(bitsA, true, 8.0f, true, true))),
+            new BlockFactsCodec.ToolItemEntry(lo, 1.0f, false, List.of(
+                new BlockFactsCodec.ToolRuleEntry(bitsB, true, 2.0f, true, false))),
+            new BlockFactsCodec.ToolItemEntry(lo, 9.0f, true, List.of()), // duplicate skipped
+            new BlockFactsCodec.ToolItemEntry(0L, 1.0f, true, List.of())  // zero hash skipped
+        ));
+        check(mtl1 != null, "i228: MTL1 encoded");
+        checkEq(BlockFactsCodec.MTL1_MAGIC, Xxh64.le32(mtl1, 0), "i228: MTL1 magic");
+        checkEq(2, Xxh64.le32(mtl1, 20), "i228: MTL1 item_count");
+        checkEq(2, Xxh64.le32(mtl1, 24), "i228: MTL1 rule_count");
+        checkEq(1, Xxh64.le32(mtl1, 28), "i228: MTL1 bitset dedup after mask");
+        checkEq(lo, Xxh64.le64(mtl1, 32), "i228: MTL1 unsigned sort puts lo first");
+        checkEq(hi, Xxh64.le64(mtl1, 56), "i228: MTL1 unsigned sort puts hi second");
+        checkEq(0b10L, Xxh64.le64(mtl1, 32 + 2 * 24 + 2 * 12), "i228: MTL1 trailing bits masked");
+
+        // 3. MEM1 player mining encoders.
+        byte[] mb = new byte[64];
+        checkEq(0, PlayerInvSync.encodePlayerMiningEntryHeader(mb, 0, 1L, Float.NaN, 1.0f, 0), "i228: NaN baseEff rejected");
+        checkEq(0, PlayerInvSync.encodePlayerMiningEntryHeader(mb, 0, 1L, 0.0f, 1.0f, 43), "i228: overrideCount>42 rejected");
+        checkEq(20, PlayerInvSync.encodePlayerMiningEntryHeader(mb, 0, 42L, 1.5f, 2.0f, 1), "i228: mining header 20B");
+        checkEq(0, PlayerInvSync.encodePlayerMiningSlot(mb, 20, 42, 26.0f, 1.0f), "i228: slot 42 rejected");
+        checkEq(12, PlayerInvSync.encodePlayerMiningSlot(mb, 20, 3, 26.0f, 1.25f), "i228: mining slot 12B");
+        checkEq(42L, Xxh64.le64(mb, 0), "i228: mining eid");
+        checkEq(3, mb[20] & 0xFF, "i228: mining slot idx");
+        checkEq(Float.floatToRawIntBits(26.0f), Xxh64.le32(mb, 24), "i228: mining slot eff");
+        checkEq(Float.floatToRawIntBits(1.25f), Xxh64.le32(mb, 28), "i228: mining slot speed");
+
+        // 4. Publish + republish + shutdown clear on BOTH dedicated server and client runtimes.
+        for (boolean dedicated : new boolean[] { true, false }) {
+            MockBackend be = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(be, tmp.resolve(dedicated ? "i228-srv" : "i228-cli"), HostAbi.MC_26_4_1, dedicated, false, true);
+            check(rt.init(0L), "i228: init dedicated=" + dedicated);
+            check(!rt.publishBlockFactsRegion(new byte[16]), "i228: truncated MBF1 rejected");
+            check(!rt.publishToolTableRegion(new byte[8]), "i228: truncated MTL1 rejected");
+            check(rt.publishBlockFactsRegion(mbf1), "i228: publishBlockFactsRegion dedicated=" + dedicated);
+            check(rt.publishToolTableRegion(mtl1), "i228: publishToolTableRegion dedicated=" + dedicated);
+            OffHeapRegion bfReg = rt.blockFactsRegionForTest();
+            OffHeapRegion ttReg = rt.toolTableRegionForTest();
+            check(bfReg != null && ttReg != null, "i228: regions retained");
+            checkEq(Long.toUnsignedString(bfReg.address()) + ":" + mbf1.length,
+                be.configs.get(HostCoreRuntime.CFG_BLOCK_FACTS_REGION), "i228: MBF1 descriptor");
+            checkEq(Long.toUnsignedString(ttReg.address()) + ":" + mtl1.length,
+                be.configs.get(HostCoreRuntime.CFG_TOOL_TABLE_REGION), "i228: MTL1 descriptor");
+            // Republish replaces region cleanly.
+            check(rt.publishToolTableRegion(mtl1), "i228: republish MTL1");
+            rt.shutdown();
+            checkEq("", be.configs.get(HostCoreRuntime.CFG_BLOCK_FACTS_REGION), "i228: MBF1 cleared on shutdown");
+            checkEq("", be.configs.get(HostCoreRuntime.CFG_TOOL_TABLE_REGION), "i228: MTL1 cleared on shutdown");
+            check(rt.blockFactsRegionForTest() == null && rt.toolTableRegionForTest() == null, "i228: regions released");
+        }
+        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i228: ABI_SCHEMA_HASH preserved");
+    }
+
     private static void testIssue200Mem1PlayerVitalsAndEffectsEncoding() {
         byte[] buf = new byte[256];
         checkEq(0, PlayerInvSync.encodePlayerVitalsRecord(

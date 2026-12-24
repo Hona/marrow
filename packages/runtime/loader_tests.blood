@@ -661,9 +661,9 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 190u32
+        assert total_ops == 196u32
 
-        // Contiguous WorldRead opcodes through OP_WR_ENTITY_GET (0x0718) and bounds check at 0x0719.
+        // Contiguous WorldRead opcodes through OP_WR_GET_BLOCKS (0x071E) and bounds check at 0x071F.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
@@ -673,7 +673,13 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_VITALS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_EFFECTS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_GET) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0719u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_FACTS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_BOXES) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_STATE_NAME) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_STATE_ID) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_BREAK_TICKS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_GET_BLOCKS) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x071Fu32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_POSE (0x081E) and bounds check at 0x081F.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -11587,5 +11593,260 @@ test "world_read_player_vitals_and_effects_mem1_and_vtable_round_trip" {
         assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_EFFECTS, in_addr, 8u32, out_addr, 3u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
         assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_EFFECTS, in_addr, 8u32, out_addr, 67u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
         assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_EFFECTS, in_addr, 8u32, out_addr, 260u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+priv fn lt_build_tiny_mbf1() -> Vec<u8> {
+    // 3 states: 0=air, 1=stone (h=1.5, needs_tool, 1 cube box), 2=water (fluid, no box), mod def 3 -> 1.
+    let n0: [u8] = "minecraft:air"
+    let n1: [u8] = "minecraft:stone"
+    let n2: [u8] = "minecraft:water"
+    let nl: u64 = n0.len() + n1.len() + n2.len()
+    let sc: u64 = 3u64
+    let ic: u64 = 8u64
+    let total: u64 = 48u64 + sc * 16u64 + sc * 4u64 + 24u64 + sc * 8u64 + 8u64 + ic * 4u64 + nl
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let sl: [u8] = out.view_of_mut()
+    wire.put_u32_le(mut sl, 0u64, world_mirror.MBF1_MAGIC)
+    wire.put_u32_le(mut sl, 4u64, 1u32)
+    wire.put_u32_le(mut sl, 8u64, total.to_u32())
+    wire.put_u32_le(mut sl, 12u64, 3u32)
+    wire.put_u32_le(mut sl, 16u64, 3u32)
+    wire.put_u32_le(mut sl, 20u64, 1u32)
+    wire.put_u32_le(mut sl, 24u64, 0u32)
+    wire.put_u32_le(mut sl, 28u64, 1u32)
+    wire.put_u32_le(mut sl, 32u64, nl.to_u32())
+    wire.put_u32_le(mut sl, 36u64, 8u32)
+    // facts @ 48
+    wire.put_u32_le(mut sl, 48u64, marrow.BLOCK_KNOWN | marrow.BLOCK_REPLACEABLE)
+    wire.put_u32_le(mut sl, 64u64, marrow.BLOCK_KNOWN | marrow.BLOCK_NEEDS_TOOL)
+    wire.put_f32_le(mut sl, 68u64, 1.5f32)
+    wire.put_u32_le(mut sl, 72u64, 0u32)
+    wire.put_u32_le(mut sl, 76u64, 1u32)
+    wire.put_u32_le(mut sl, 80u64, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE)
+    wire.put_f32_le(mut sl, 84u64, 100.0f32)
+    // block_ids @ 96
+    wire.put_u32_le(mut sl, 96u64, 0u32)
+    wire.put_u32_le(mut sl, 100u64, 1u32)
+    wire.put_u32_le(mut sl, 104u64, 2u32)
+    // box 0 @ 108
+    wire.put_f32_le(mut sl, 120u64, 1.0f32)
+    wire.put_f32_le(mut sl, 124u64, 1.0f32)
+    wire.put_f32_le(mut sl, 128u64, 1.0f32)
+    // spans @ 132
+    wire.put_u32_le(mut sl, 132u64, 0u32)
+    wire.put_u32_le(mut sl, 136u64, n0.len().to_u32())
+    wire.put_u32_le(mut sl, 140u64, n0.len().to_u32())
+    wire.put_u32_le(mut sl, 144u64, n1.len().to_u32())
+    wire.put_u32_le(mut sl, 148u64, (n0.len() + n1.len()).to_u32())
+    wire.put_u32_le(mut sl, 152u64, n2.len().to_u32())
+    // mod_map @ 156: def 3 -> state 1
+    wire.put_u32_le(mut sl, 156u64, 3u32)
+    wire.put_u32_le(mut sl, 160u64, 1u32)
+    // index @ 164
+    let idx: [u32; 8] = [world_mirror.MBF1_INDEX_EMPTY; 8]
+    let ns: [str; 3] = ["minecraft:air", "minecraft:stone", "minecraft:water"]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let nb: [u8] = ns[i]
+        let s: u64 = std.hash.xxh64(nb, 0u64) & 7u64
+        while idx[s] != world_mirror.MBF1_INDEX_EMPTY { s = (s + 1u64) & 7u64 }
+        idx[s] = i.to_u32()
+        i += 1u64
+    }
+    i = 0u64
+    while i < 8u64 { wire.put_u32_le(mut sl, 164u64 + i * 4u64, idx[i]); i += 1u64 }
+    let noff: u64 = 196u64
+    i = 0u64
+    while i < n0.len() { sl[noff + i] = n0[i]; i += 1u64 }
+    i = 0u64
+    while i < n1.len() { sl[noff + n0.len() + i] = n1[i]; i += 1u64 }
+    i = 0u64
+    while i < n2.len() { sl[noff + n0.len() + n1.len() + i] = n2[i]; i += 1u64 }
+    out
+}
+
+priv fn lt_build_tiny_mtl1(pick_hash: u64) -> Vec<u8> {
+    let total: u64 = 32u64 + 24u64 + 12u64 + 8u64
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let sl: [u8] = out.view_of_mut()
+    wire.put_u32_le(mut sl, 0u64, world_mirror.MTL1_MAGIC)
+    wire.put_u32_le(mut sl, 4u64, 1u32)
+    wire.put_u32_le(mut sl, 8u64, total.to_u32())
+    wire.put_u32_le(mut sl, 12u64, 3u32)
+    wire.put_u32_le(mut sl, 16u64, 1u32)
+    wire.put_u32_le(mut sl, 20u64, 1u32)
+    wire.put_u32_le(mut sl, 24u64, 1u32)
+    wire.put_u32_le(mut sl, 28u64, 1u32)
+    wire.put_u64_le(mut sl, 32u64, pick_hash)
+    wire.put_f32_le(mut sl, 40u64, 1.0f32)
+    wire.put_u32_le(mut sl, 44u64, 0u32)
+    wire.put_u32_le(mut sl, 48u64, 1u32)
+    wire.put_u32_le(mut sl, 56u64, 0u32)
+    wire.put_u32_le(mut sl, 60u64, world_mirror.MTL1_RULE_HAS_SPEED | world_mirror.MTL1_RULE_HAS_CORRECT | world_mirror.MTL1_RULE_CORRECT_FOR_DROPS)
+    wire.put_f32_le(mut sl, 64u64, 8.0f32)
+    wire.put_u64_le(mut sl, 68u64, 1u64 << 1u64)
+    out
+}
+
+test "world_read_block_facts_mbf1_mtl1_and_vtable_round_trip" {
+    provide { sys.SysC, RtC } {
+        let mbf: Vec<u8> = lt_build_tiny_mbf1()
+        let pick_h: u64 = std.hash.xxh64("minecraft:diamond_pickaxe", 0u64)
+        let mtl: Vec<u8> = lt_build_tiny_mtl1(pick_h)
+        let mbf_addr: u64 = RtC.mrt_alloc_zero(mbf.len())
+        let mtl_addr: u64 = RtC.mrt_alloc_zero(mtl.len())
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let in_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(32768u64)
+        assert mbf_addr != 0u64 && mtl_addr != 0u64 && f_addr != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer RtC.mrt_free(mbf_addr)
+        defer RtC.mrt_free(mtl_addr)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+        sys.SysC.msys_mem_write(mbf_addr, mbf.view_of())
+        sys.SysC.msys_mem_write(mtl_addr, mtl.view_of())
+
+        // Verify config-region parser rejects bad descriptors and applies/clears cleanly.
+        let core: RuntimeCore = RuntimeCore.new()
+        assert apply_config_inner(mut core, 0u64, "marrow.block_facts_region", "bad") == -2i32
+        assert apply_config_inner(mut core, 0u64, "marrow.block_facts_region", "0:64") == -2i32
+        assert apply_config_inner(mut core, 0u64, "marrow.block_facts_region", "${mbf_addr}:${mbf.len()}") == 0i32
+        assert apply_config_inner(mut core, 0u64, "marrow.tool_table_region", "${mtl_addr}:${mtl.len()}") == 0i32
+        assert world_mirror.is_state_fluid(core.world_mirror.chunks, 2u32)
+        assert apply_config_inner(mut core, 0u64, "marrow.block_facts_region", "") == 0i32
+        assert !world_mirror.is_state_fluid(core.world_mirror.chunks, 2u32)
+
+        // Live HostBridge with MBF1, MTL1, one loaded section, and one player holding diamond pick in slot 1.
+        let p_local: u64 = (1u64 << 32u64) | 7u64
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.frame_addr = f_addr
+        b.local_player_entity_id = p_local
+        assert world_mirror.apply_block_facts_mbf1(mut b.world_mirror, mbf.clone())
+        assert world_mirror.apply_tool_table_mtl1(mut b.world_mirror, mtl.clone())
+        assert world_mirror.load_section_empty(mut b.world_mirror.chunks, 0i32, 0i32, 0i32, 0i32, 15u8)
+        world_mirror.ensure_spare_pages(mut b.world_mirror.chunks, 1u64)
+        assert world_mirror.set_block(mut b.world_mirror.chunks, 0i32, 2i32, 1i32, 1i32, 2u32)
+        assert world_mirror.set_block(mut b.world_mirror.chunks, 0i32, 4i32, 1i32, 1i32, 1u32)
+        assert world_mirror.upsert_player_pose(mut b.world_mirror.players, p_local, 1u64, 2u64, 0.0f64, 1.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        assert world_mirror.set_player_slot(mut b.world_mirror.players, p_local, 1u8, world_mirror.MirrorStack { item_hash: pick_h, count: 1i32, max_stack: 1i32, meta_id: 0u32 }, 1u32)
+        let ov: [world_mirror.MirroredSlotMining; 1] = [world_mirror.MirroredSlotMining { slot: 1u8, mining_efficiency: 26.0f32, block_break_speed: 1.0f32 }]
+        assert world_mirror.set_player_mining(mut b.world_mirror.players, p_local, 0.0f32, 1.0f32, ov)
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer { let _d: bool = rt_slot_try_drop<HostBridge>(bh) }
+
+        // Raycast skips water (x=2) and hits stone (x=4).
+        provide { RuntimeWorldRead(bh) } {
+            let .Some(hit) = marrow.WorldRead.raycast(
+                0i32,
+                marrow.Vec3d { x: 0.5f64, y: 1.5f64, z: 1.5f64 },
+                marrow.Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 },
+                10.0f32,
+            ) else { assert false; return }
+            assert hit.x == 4i32 && hit.block_id == 1u32
+        }
+
+        let caps: u64 = abi_vtable.SVC_BIT_WORLD_READ
+        let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let got: [u8; 64] = [0u8; 64]
+
+        // 1. OP_WR_BLOCK_FACTS (stone, mod def 3, unknown 99).
+        raw_write_u32(in_addr, 3u32)
+        raw_write_u32(in_addr + 4u64, 1u32)
+        raw_write_u32(in_addr + 8u64, marrow.mod_block_state(3u32))
+        raw_write_u32(in_addr + 12u64, 99u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_FACTS, in_addr, 16u32, out_addr, 52u32, 0u64, bh) == 52i32
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..52u64])
+        assert wire.get_u32_le(got, 0u64) == 3u32
+        let .Some(df0) = marrow.decode_block_facts(got[4u64..20u64]) else { assert false; return }
+        let .Some(df1) = marrow.decode_block_facts(got[20u64..36u64]) else { assert false; return }
+        let .Some(df2) = marrow.decode_block_facts(got[36u64..52u64]) else { assert false; return }
+        assert df0 == df1 && df0.hardness == 1.5f32 && df2.flags == 0u32
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_FACTS, in_addr, 12u32, out_addr, 52u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_FACTS, in_addr, 16u32, out_addr, 51u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_FACTS, in_addr, 16u32, out_addr, 52u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // 2. OP_WR_BLOCK_BOXES.
+        raw_write_u32(in_addr, 0u32)
+        raw_write_u32(in_addr + 4u64, 4u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_BOXES, in_addr, 8u32, out_addr, 28u32, 0u64, bh) == 28i32
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..28u64])
+        assert wire.get_u32_le(got, 0u64) == 1u32 && wire.get_f32_le(got, 24u64) == 1.0f32
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_BOXES, in_addr, 8u32, out_addr, 27u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_BOXES, in_addr, 8u32, out_addr, 28u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // 3. OP_WR_BLOCK_STATE_NAME (length query, full, too small, unknown).
+        raw_write_u32(in_addr, 1u32)
+        raw_write_u32(in_addr + 4u64, 0u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_STATE_NAME, in_addr, 8u32, out_addr, 12u32, 0u64, bh) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..12u64])
+        assert wire.get_i64_le(got, 0u64) == 15i64 && wire.get_u32_le(got, 8u64) == 0u32
+        raw_write_u32(in_addr + 4u64, 32u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_STATE_NAME, in_addr, 8u32, out_addr, 26u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_STATE_NAME, in_addr, 8u32, out_addr, 27u32, 0u64, bh) == 27i32
+        raw_write_u32(in_addr, 99u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_STATE_NAME, in_addr, 8u32, out_addr, 12u32, 0u64, bh) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..12u64])
+        assert wire.get_i64_le(got, 0u64) == -1i64
+
+        // 4. OP_WR_BLOCK_STATE_ID (found, missing, invalid UTF-8).
+        let q: [u8] = "minecraft:stone"
+        raw_write_u32(in_addr, q.len().to_u32())
+        sys.SysC.msys_mem_write(in_addr + 4u64, q)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_STATE_ID, in_addr, 19u32, out_addr, 5u32, 0u64, bh) == 5i32
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..5u64])
+        assert got[0u64] == 1u8 && wire.get_u32_le(got, 1u64) == 1u32
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_STATE_ID, in_addr, 19u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        let bad_u: [u8; 1] = [0xFFu8]
+        raw_write_u32(in_addr, 1u32)
+        sys.SysC.msys_mem_write(in_addr + 4u64, bad_u)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_STATE_ID, in_addr, 5u32, out_addr, 5u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // 5. OP_WR_BLOCK_BREAK_TICKS (slot 1 Eff V diamond pick on stone -> 2, unknown -> -1).
+        raw_write_u32(in_addr, marrow.LOCAL_PLAYER_ID)
+        raw_write_u32(in_addr + 4u64, 1u32)
+        raw_write_u32(in_addr + 8u64, 2u32)
+        raw_write_u32(in_addr + 12u64, 1u32)
+        raw_write_u32(in_addr + 16u64, 99u32)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_BREAK_TICKS, in_addr, 20u32, out_addr, 12u32, 0u64, bh) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..12u64])
+        assert wire.get_u32_le(got, 0u64) == 2u32 && wire.get_i32_le(got, 4u64) == 2i32 && wire.get_i32_le(got, 8u64) == -1i32
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_BLOCK_BREAK_TICKS, in_addr, 20u32, out_addr, 11u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // 6. OP_WR_GET_BLOCKS (small 4x1x1 + streaming 16x20x16 = 5120 > 4096 cells, error paths).
+        let req: [u8; 28] = [0u8; 28]
+        wire.put_i32_le(mut req, 0u64, 0i32)
+        wire.put_i32_le(mut req, 4u64, 2i32)
+        wire.put_i32_le(mut req, 8u64, 1i32)
+        wire.put_i32_le(mut req, 12u64, 1i32)
+        wire.put_u32_le(mut req, 16u64, 4u32)
+        wire.put_u32_le(mut req, 20u64, 1u32)
+        wire.put_u32_le(mut req, 24u64, 1u32)
+        sys.SysC.msys_mem_write(in_addr, req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_GET_BLOCKS, in_addr, 28u32, out_addr, 20u32, 0u64, bh) == 20i32
+        sys.SysC.msys_mem_copy(out_addr, mut got[0u64..20u64])
+        assert wire.get_u32_le(got, 0u64) == 4u32
+        assert wire.get_u32_le(got, 4u64) == 2u32 && wire.get_u32_le(got, 8u64) == 0u32 && wire.get_u32_le(got, 12u64) == 1u32
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_GET_BLOCKS, in_addr, 28u32, out_addr, 19u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_GET_BLOCKS, in_addr, 24u32, out_addr, 20u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, flags, 0u64, 0u32, marrow.OP_WR_GET_BLOCKS, in_addr, 28u32, out_addr, 20u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Streaming 16x20x16 = 5120 cells (20484 B): y=0..15 loaded, y=16..19 unloaded.
+        wire.put_i32_le(mut req, 4u64, 0i32)
+        wire.put_i32_le(mut req, 8u64, 0i32)
+        wire.put_i32_le(mut req, 12u64, 0i32)
+        wire.put_u32_le(mut req, 16u64, 16u32)
+        wire.put_u32_le(mut req, 20u64, 20u32)
+        wire.put_u32_le(mut req, 24u64, 16u32)
+        sys.SysC.msys_mem_write(in_addr, req)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, 0u32, marrow.OP_WR_GET_BLOCKS, in_addr, 28u32, out_addr, 20484u32, 0u64, bh) == 20484i32
+        let w4: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(out_addr + 4u64 + ((1u64 * 16u64 + 1u64) * 16u64 + 4u64) * 4u64, mut w4)
+        assert wire.get_u32_le(w4, 0u64) == 1u32
+        sys.SysC.msys_mem_copy(out_addr + 4u64 + (16u64 * 256u64) * 4u64, mut w4)
+        assert wire.get_u32_le(w4, 0u64) == marrow.BLOCK_UNLOADED
     }
 }

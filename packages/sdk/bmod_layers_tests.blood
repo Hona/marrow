@@ -1170,6 +1170,17 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert WorldRead.entity_get(ai.EntityId { bits: 9u64 }) is .None
                         let pe: [ActiveEffect; 2] = [active_effect_empty(); 2]
                         assert WorldRead.player_effects(0u32, mut pe) == 0u32
+                        let bf: [BlockFacts; 2] = [block_facts_empty(); 2]
+                        assert WorldRead.block_facts([0u32, 1u32], mut bf) == 0u32
+                        let bb: [f32; 6] = [0.0f32; 6]
+                        assert WorldRead.block_boxes(0u32, mut bb) == 0u32
+                        let bn: [u8; 32] = [0u8; 32]
+                        assert WorldRead.block_state_name(0u32, mut bn) == -1i64
+                        assert WorldRead.block_state_id("minecraft:stone") is .None
+                        let bt: [i32; 2] = [0i32; 2]
+                        assert WorldRead.block_break_ticks(0u32, 0u32, [0u32, 1u32], mut bt) == 0u32
+                        let gb: [u32; 4] = [0u32; 4]
+                        assert WorldRead.get_blocks(0i32, 0i32, 0i32, 0i32, 2u32, 1u32, 2u32, mut gb) == 0u32
                     },
                     8u32 => {
                         WorldWrite.set_block(0i32, 0i32, 0i32, 0i32, 1u32)
@@ -3356,4 +3367,203 @@ test "bmod_layers_report_denied_and_host_errors_via_on_error" {
     assert errs2[0u64].op == OP_CORE_TICK
     assert errs2[0u64].code == abi_vtable.SVC_ERR_UNKNOWN_OP
     std.sync.Shared.release_mutex<MockInvokerState>(move s)
+}
+
+priv struct BlockFactsMockStats {
+    pub calls: u64
+    pub max_cells: u64
+}
+
+@overflow(wrap)
+priv fn bf_mock_cell(x: i32, y: i32, z: i32) -> u32 {
+    let ux: u32 = x.to_u32() & 0xFFu32
+    let uy: u32 = y.to_u32() & 0xFFu32
+    let uz: u32 = z.to_u32() & 0xFFu32
+    (uy << 16u32) | (uz << 8u32) | ux
+}
+
+priv layer BlockFactsMockInvoker(st_ref: std.sync.Shared<std.sync.Mutex<BlockFactsMockStats>>): VtableInvoker {
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_WORLD_READ
+        if op == OP_WR_GET_BLOCKS {
+            assert in_bytes.len() == 28u64
+            let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+            let y: i32 = wire.get_i32_le(in_bytes, 8u64)
+            let z: i32 = wire.get_i32_le(in_bytes, 12u64)
+            let sx: u64 = wire.get_u32_le(in_bytes, 16u64).to_u64()
+            let sy: u64 = wire.get_u32_le(in_bytes, 20u64).to_u64()
+            let sz: u64 = wire.get_u32_le(in_bytes, 24u64).to_u64()
+            let vol: u64 = sx * sy * sz
+            let need: u64 = 4u64 + vol * 4u64
+            if out_buf.len() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+            std.sync.Shared.with_mutex<BlockFactsMockStats, ()>(st_ref, |mut m: BlockFactsMockStats| {
+                m.calls += 1u64
+                if vol > m.max_cells { m.max_cells = vol }
+            })
+            wire.put_u32_le(mut out_buf, 0u64, vol.to_u32())
+            let p: u64 = 4u64
+            let dy: u64 = 0u64
+            while dy < sy {
+                let dz: u64 = 0u64
+                while dz < sz {
+                    let dx: u64 = 0u64
+                    while dx < sx {
+                        let wx: i64 = x.to_i64() + dx.to_i64()
+                        let wy: i64 = y.to_i64() + dy.to_i64()
+                        let wz: i64 = z.to_i64() + dz.to_i64()
+                        let v: u32 = if wx > 2_147_483_647i64 || wy > 2_147_483_647i64 || wz > 2_147_483_647i64 {
+                            BLOCK_UNLOADED
+                        } else {
+                            bf_mock_cell(wx.to_i32(), wy.to_i32(), wz.to_i32())
+                        }
+                        wire.put_u32_le(mut out_buf, p, v)
+                        p += 4u64
+                        dx += 1u64
+                    }
+                    dz += 1u64
+                }
+                dy += 1u64
+            }
+            return need.to_i32()
+        }
+        if op == OP_WR_BLOCK_FACTS {
+            let cnt: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+            wire.put_u32_le(mut out_buf, 0u64, cnt.to_u32())
+            let i: u64 = 0u64
+            while i < cnt {
+                let sid: u32 = wire.get_u32_le(in_bytes, 4u64 + i * 4u64)
+                let f: BlockFacts = BlockFacts { flags: BLOCK_KNOWN, hardness: sid.to_f32(), first_box: sid, box_count: 1u32 }
+                let _ok: bool = encode_block_facts(mut out_buf[4u64 + i * 16u64 .. 20u64 + i * 16u64], f)
+                i += 1u64
+            }
+            return (4u64 + cnt * 16u64).to_i32()
+        }
+        if op == OP_WR_BLOCK_BOXES {
+            let first: u32 = wire.get_u32_le(in_bytes, 0u64)
+            let max_b: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+            let total_b: u64 = 12u64
+            let got: u64 = if first.to_u64() >= total_b { 0u64 } else {
+                let av: u64 = total_b - first.to_u64()
+                if av < max_b { av } else { max_b }
+            }
+            wire.put_u32_le(mut out_buf, 0u64, got.to_u32())
+            let i: u64 = 0u64
+            while i < got {
+                let base: u64 = 4u64 + i * 24u64
+                wire.put_f32_le(mut out_buf, base, (first.to_u64() + i).to_f32())
+                wire.put_f32_le(mut out_buf, base + 20u64, 1.0f32)
+                i += 1u64
+            }
+            return (4u64 + got * 24u64).to_i32()
+        }
+        if op == OP_WR_BLOCK_STATE_NAME {
+            let sid: u32 = wire.get_u32_le(in_bytes, 0u64)
+            let max_b: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+            if sid != 1u32 {
+                wire.put_i64_le(mut out_buf, 0u64, -1i64)
+                wire.put_u32_le(mut out_buf, 8u64, 0u32)
+                return 12i32
+            }
+            let nm: [u8] = "minecraft:stone"
+            let cn: u64 = if nm.len() < max_b { nm.len() } else { max_b }
+            wire.put_i64_le(mut out_buf, 0u64, nm.len().to_i64())
+            wire.put_u32_le(mut out_buf, 8u64, cn.to_u32())
+            let i: u64 = 0u64
+            while i < cn { out_buf[12u64 + i] = nm[i]; i += 1u64 }
+            return (12u64 + cn).to_i32()
+        }
+        if op == OP_WR_BLOCK_STATE_ID {
+            let nlen: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+            let nm: str = std.text.from_utf8_lossy(in_bytes[4u64..4u64 + nlen])
+            if nm == "minecraft:stone" {
+                out_buf[0u64] = 1u8
+                wire.put_u32_le(mut out_buf, 1u64, 1u32)
+                return 5i32
+            }
+            out_buf[0u64] = 0u8
+            return 1i32
+        }
+        if op == OP_WR_BLOCK_BREAK_TICKS {
+            let slot: u32 = wire.get_u32_le(in_bytes, 4u64)
+            let cnt: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+            wire.put_u32_le(mut out_buf, 0u64, cnt.to_u32())
+            let i: u64 = 0u64
+            while i < cnt {
+                let sid: u32 = wire.get_u32_le(in_bytes, 12u64 + i * 4u64)
+                wire.put_i32_le(mut out_buf, 4u64 + i * 4u64, (sid + slot).to_i32())
+                i += 1u64
+            }
+            return (4u64 + cnt * 4u64).to_i32()
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+test "bmod_world_read_block_facts_and_chunked_get_blocks" {
+    let stats: std.sync.Shared<std.sync.Mutex<BlockFactsMockStats>> = std.sync.Shared.new_mutex<BlockFactsMockStats>(
+        BlockFactsMockStats { calls: 0u64, max_cells: 0u64 }
+    )
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK)
+    provide { VtableInvoker = BlockFactsMockInvoker(stats) } {
+        provide { WorldRead = BmodWorldReadLayer(ctx) } {
+            // 64x16x64 = 65,536 cells chunks cleanly across multiple Y-slab vtable replies.
+            let big: Vec<u32> = Vec.filled<u32>(65536u64, 0u32)
+            assert WorldRead.get_blocks(0i32, -10i32, 60i32, 5i32, 64u32, 16u32, 64u32, mut big.view_of_mut()) == 65536u32
+            assert big[0u64] == bf_mock_cell(-10i32, 60i32, 5i32)
+            assert big[(15u64 * 64u64 + 63u64) * 64u64 + 63u64] == bf_mock_cell(53i32, 75i32, 68i32)
+            assert big[(7u64 * 64u64 + 19u64) * 64u64 + 3u64] == bf_mock_cell(-7i32, 67i32, 24i32)
+
+            // Undersized and overflow return 0 without calling trampoline.
+            let tiny: [u32; 4] = [0u32; 4]
+            assert WorldRead.get_blocks(0i32, 0i32, 0i32, 0i32, 2u32, 2u32, 2u32, mut tiny) == 0u32
+            assert WorldRead.get_blocks(0i32, 0i32, 0i32, 0i32, 65536u32, 65536u32, 2u32, mut tiny) == 0u32
+
+            // block_facts (>16 path), block_boxes (>10 path), block_state_name, block_state_id, block_break_ticks (>32 path).
+            let fq: Vec<u32> = Vec.with_capacity<u32>(20u64)
+            let i: u32 = 0u32
+            while i < 20u32 { fq.push(i + 1u32); i += 1u32 }
+            let fo: Vec<BlockFacts> = Vec.filled<BlockFacts>(20u64, block_facts_empty())
+            assert WorldRead.block_facts(fq.view_of(), mut fo.view_of_mut()) == 20u32
+            assert fo[19u64].first_box == 20u32 && fo[19u64].hardness == 20.0f32
+
+            let bx: Vec<f32> = Vec.filled<f32>(15u64 * 6u64, 0.0f32)
+            assert WorldRead.block_boxes(0u32, mut bx.view_of_mut()) == 12u32
+            assert bx[11u64 * 6u64] == 11.0f32
+
+            let empty: [u8; 0] = []
+            assert WorldRead.block_state_name(1u32, mut empty) == 15i64
+            let nb: [u8; 32] = [0u8; 32]
+            assert WorldRead.block_state_name(1u32, mut nb) == 15i64
+            assert std.text.from_utf8_lossy(nb[0u64..15u64]) == "minecraft:stone"
+            assert WorldRead.block_state_name(2u32, mut nb) == -1i64
+            assert WorldRead.block_state_id("minecraft:stone") == .Some(1u32)
+            assert WorldRead.block_state_id("minecraft:dirt") is .None
+
+            let tq: Vec<u32> = Vec.filled<u32>(40u64, 10u32)
+            let to: Vec<i32> = Vec.filled<i32>(40u64, 0i32)
+            assert WorldRead.block_break_ticks(0u32, 3u32, tq.view_of(), mut to.view_of_mut()) == 40u32
+            assert to[39u64] == 13i32
+        }
+
+        // Verify Z-strip and X-run chunking with tiny chunk_limit.
+        let zs: [u32; 24] = [0u32; 24]
+        assert bmod_get_blocks_chunked(ctx, 0i32, 0i32, 0i32, 0i32, 4u32, 2u32, 3u32, 8u64, mut zs) == 24u32
+        assert zs[(1u64 * 3u64 + 2u64) * 4u64 + 3u64] == bf_mock_cell(3i32, 1i32, 2i32)
+        let xr: [u32; 24] = [0u32; 24]
+        assert bmod_get_blocks_chunked(ctx, 0i32, 0i32, 0i32, 0i32, 6u32, 2u32, 2u32, 4u64, mut xr) == 24u32
+        assert xr[(1u64 * 2u64 + 1u64) * 6u64 + 5u64] == bf_mock_cell(5i32, 1i32, 1i32)
+        // i32.MAX overflow across X-run chunk boundary.
+        let ov: [u32; 4] = [0u32; 4]
+        assert bmod_get_blocks_chunked(ctx, 0i32, 2_147_483_646i32, 0i32, 0i32, 4u32, 1u32, 1u32, 2u64, mut ov) == 4u32
+        assert ov[0u64] == bf_mock_cell(2_147_483_646i32, 0i32, 0i32)
+        assert ov[1u64] == bf_mock_cell(2_147_483_647i32, 0i32, 0i32)
+        assert ov[2u64] == BLOCK_UNLOADED && ov[3u64] == BLOCK_UNLOADED
+    }
+    let (calls, max_c): (u64, u64) = std.sync.Shared.with_mutex<BlockFactsMockStats, (u64, u64)>(
+        stats,
+        |mut m: BlockFactsMockStats| -> (u64, u64) { (m.calls, m.max_cells) },
+    )
+    assert calls > 4u64
+    assert max_c <= BMOD_GET_BLOCKS_CHUNK_CELLS
+    std.sync.Shared.release_mutex<BlockFactsMockStats>(move stats)
 }

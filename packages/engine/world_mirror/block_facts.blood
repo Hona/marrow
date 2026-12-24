@@ -1,0 +1,1098 @@
+namespace world_mirror
+
+// Validated, zero-allocation-on-read `MBF1` block-state registry table,
+// `MTL1` item `DataComponents.TOOL` rule table, and exact Minecraft `26.4.1`
+// `BlockStateBase.getDestroyProgress` break-tick calculation.
+
+/// Little-endian magic tag for `MBF1` v1 block-state registry snapshots (`"MBF1"`).
+pub const MBF1_MAGIC: u32 = 0x3146_424Du32
+
+/// Supported `MBF1` binary format version (`1`).
+pub const MBF1_VERSION: u32 = 1u32
+
+/// Fixed byte length of the `MBF1` v1 header (`48` bytes).
+pub const MBF1_HEADER_BYTES: u64 = 48u64
+
+/// Maximum accepted `MBF1` payload size in bytes (`32 MiB`).
+pub const MBF1_MAX_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+/// Maximum accepted `state_count` in an `MBF1` snapshot (`1,048,576`).
+pub const MBF1_MAX_STATES: u64 = 1_048_576u64
+
+/// Maximum accepted `index_cap` in an `MBF1` snapshot (`4,194,304`).
+pub const MBF1_MAX_INDEX_CAP: u64 = 4_194_304u64
+
+/// Bit 31 tag inside `MBF1` `name_index` slots selecting a `default_entries` index.
+pub const MBF1_INDEX_DEFAULT_BIT: u32 = 0x8000_0000u32
+
+/// Empty slot sentinel inside `MBF1` `name_index`.
+pub const MBF1_INDEX_EMPTY: u32 = 0xFFFF_FFFFu32
+
+/// Bit 30 tag on wire state IDs selecting a 0-based `MCNT` mod block definition index.
+pub const MOD_BLOCK_STATE_BIT: u32 = 0x4000_0000u32
+
+/// Low 30-bit mask extracting the 0-based `MCNT` mod block definition index.
+pub const MOD_BLOCK_STATE_MASK: u32 = 0x3FFF_FFFFu32
+
+/// `MirroredBlockFacts.flags` bit 0: state ID exists in the block-state registry.
+pub const BLOCK_KNOWN: u32 = 1u32
+/// `MirroredBlockFacts.flags` bit 1: state contains water (source, flowing, or waterlogged).
+pub const BLOCK_FLUID_WATER: u32 = 2u32
+/// `MirroredBlockFacts.flags` bit 2: state contains lava (source or flowing).
+pub const BLOCK_FLUID_LAVA: u32 = 4u32
+/// `MirroredBlockFacts.flags` bit 3: state's fluid is a source block.
+pub const BLOCK_FLUID_SOURCE: u32 = 8u32
+/// `MirroredBlockFacts.flags` bit 4: state can be replaced by block placement.
+pub const BLOCK_REPLACEABLE: u32 = 16u32
+/// `MirroredBlockFacts.flags` bit 5: block is a gravity-affected `FallingBlock`.
+pub const BLOCK_FALLS: u32 = 32u32
+/// `MirroredBlockFacts.flags` bit 6: state has a block entity.
+pub const BLOCK_ENTITY: u32 = 64u32
+/// `MirroredBlockFacts.flags` bit 7: state requires a matching tool for drops.
+pub const BLOCK_NEEDS_TOOL: u32 = 128u32
+/// `MirroredBlockFacts.flags` bit 8: collision shape varies by position, neighbors, or context.
+pub const BLOCK_SHAPE_VARIES: u32 = 256u32
+
+/// Sentinel block-state ID written by `get_blocks` for unloaded sections or coordinates outside build height.
+pub const BLOCK_UNLOADED: u32 = 0xFFFF_FFFFu32
+
+/// Little-endian magic tag for `MTL1` v1 item tool-rule snapshots (`"MTL1"`).
+pub const MTL1_MAGIC: u32 = 0x314C_544Du32
+
+/// Supported `MTL1` binary format version (`1`).
+pub const MTL1_VERSION: u32 = 1u32
+
+/// Fixed byte length of the `MTL1` v1 header (`32` bytes).
+pub const MTL1_HEADER_BYTES: u64 = 32u64
+
+/// Maximum accepted `MTL1` payload size in bytes (`16 MiB`).
+pub const MTL1_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// `MTL1` tool-rule flag bit 0: rule specifies a mining speed override.
+pub const MTL1_RULE_HAS_SPEED: u32 = 1u32
+/// `MTL1` tool-rule flag bit 1: rule specifies a `correctForDrops` override.
+pub const MTL1_RULE_HAS_CORRECT: u32 = 2u32
+/// `MTL1` tool-rule flag bit 2: `correctForDrops` value when `MTL1_RULE_HAS_CORRECT` is set.
+pub const MTL1_RULE_CORRECT_FOR_DROPS: u32 = 4u32
+
+priv const MBF1_FACT_BYTES: u64 = 16u64
+priv const MBF1_BOX_BYTES: u64 = 24u64
+priv const MBF1_SPAN_BYTES: u64 = 8u64
+priv const MBF1_DEFAULT_BYTES: u64 = 12u64
+priv const MBF1_MOD_MAP_BYTES: u64 = 8u64
+priv const MTL1_ITEM_BYTES: u64 = 24u64
+priv const MTL1_RULE_BYTES: u64 = 12u64
+priv const MBF1_MAX_CANON_PROPS: u64 = 32u64
+priv const MBF1_MAX_CANON_NAME_BYTES: u64 = 512u64
+
+/// Static facts of one mirrored block state.
+@derive(Copy, Eq)
+pub struct MirroredBlockFacts {
+    /// Bitmask of `BLOCK_*` flags (`0` when unknown).
+    pub flags: u32
+    /// Vanilla hardness (negative when unbreakable).
+    pub hardness: f32
+    /// Index of the first collision box in the `MBF1` box pool.
+    pub first_box: u32
+    /// Number of collision boxes starting at `first_box`.
+    pub box_count: u32
+}
+
+/// Returns a zeroed `MirroredBlockFacts` representing an unknown state (`flags == 0`).
+@budget(max_heap_allocs: 0)
+pub fn mirrored_block_facts_empty() -> MirroredBlockFacts {
+    MirroredBlockFacts {
+        flags: 0u32,
+        hardness: 0.0f32,
+        first_box: 0u32,
+        box_count: 0u32,
+    }
+}
+
+/// Validated, flat-buffer `MBF1` v1 block-state registry snapshot.
+///
+/// Stores the validated raw little-endian payload in a single owned `Vec<u8>`
+/// with precomputed section offsets so every lookup performs zero heap allocations.
+pub struct BlockFactsTable {
+    priv raw: Vec<u8>
+    priv state_count: u32
+    priv block_count: u32
+    priv box_count: u32
+    priv default_count: u32
+    priv mod_map_count: u32
+    priv index_cap: u32
+    priv facts_off: u64
+    priv block_ids_off: u64
+    priv boxes_off: u64
+    priv spans_off: u64
+    priv defaults_off: u64
+    priv mod_map_off: u64
+    priv index_off: u64
+    priv names_off: u64
+    priv names_len: u64
+}
+
+/// Constructs an empty `BlockFactsTable` with zero known states.
+pub fn BlockFactsTable.new() -> BlockFactsTable {
+    BlockFactsTable {
+        raw: Vec.new<u8>(),
+        state_count: 0u32,
+        block_count: 0u32,
+        box_count: 0u32,
+        default_count: 0u32,
+        mod_map_count: 0u32,
+        index_cap: 0u32,
+        facts_off: 0u64,
+        block_ids_off: 0u64,
+        boxes_off: 0u64,
+        spans_off: 0u64,
+        defaults_off: 0u64,
+        mod_map_off: 0u64,
+        index_off: 0u64,
+        names_off: 0u64,
+        names_len: 0u64,
+    }
+}
+
+/// Clears all entries from `tbl` and releases its stored snapshot.
+pub fn block_facts_clear(mut tbl: BlockFactsTable) {
+    tbl.raw = Vec.new<u8>()
+    tbl.state_count = 0u32
+    tbl.block_count = 0u32
+    tbl.box_count = 0u32
+    tbl.default_count = 0u32
+    tbl.mod_map_count = 0u32
+    tbl.index_cap = 0u32
+    tbl.facts_off = 0u64
+    tbl.block_ids_off = 0u64
+    tbl.boxes_off = 0u64
+    tbl.spans_off = 0u64
+    tbl.defaults_off = 0u64
+    tbl.mod_map_off = 0u64
+    tbl.index_off = 0u64
+    tbl.names_off = 0u64
+    tbl.names_len = 0u64
+}
+
+/// Returns the number of state slots in `tbl` (`0` when unset).
+@budget(max_heap_allocs: 0)
+pub fn block_facts_state_count(tbl: BlockFactsTable) -> u32 {
+    tbl.state_count
+}
+
+/// Returns the number of deduplicated collision boxes in `tbl`.
+@budget(max_heap_allocs: 0)
+pub fn block_facts_box_count(tbl: BlockFactsTable) -> u32 {
+    tbl.box_count
+}
+
+/// Returns the registered block count recorded in `tbl`.
+@budget(max_heap_allocs: 0)
+pub fn block_facts_block_count(tbl: BlockFactsTable) -> u32 {
+    tbl.block_count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbf_is_utf8_boundary(buf: [u8], pos: u64) -> bool {
+    if pos == 0u64 || pos >= buf.len() {
+        return pos <= buf.len()
+    }
+    (buf[pos] & 0xC0u8) != 0x80u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbf_checked_add_mul(cur: u64, count: u64, stride: u64, limit: u64) -> Option<u64> {
+    if cur > limit {
+        return .None
+    }
+    if stride == 0u64 || count == 0u64 {
+        return .Some(cur)
+    }
+    let rem: u64 = limit - cur
+    if count > rem / stride {
+        return .None
+    }
+    .Some(cur + count * stride)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbf_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbf_bytes_lt(a: [u8], b: [u8]) -> bool {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] < b[i] {
+            return true
+        }
+        if a[i] > b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+/// Validates an owned `MBF1` v1 payload and returns a `BlockFactsTable` on success.
+///
+/// Fails closed (returns `.None`) on bad magic/version, truncated or trailing bytes,
+/// overflow, non-finite hardness or box floats, out-of-range box/name/index/mod-map
+/// entries, unsorted or duplicate `mod_map` keys, non-power-of-two `index_cap`, or
+/// invalid UTF-8 in the name pool.
+pub fn parse_block_facts_mbf1(move raw: Vec<u8>) -> Option<BlockFactsTable> {
+    let total_len: u64 = raw.len()
+    if total_len < MBF1_HEADER_BYTES || total_len > MBF1_MAX_BYTES {
+        return .None
+    }
+    let view: [u8] = raw.view_of()
+    if wire.get_u32_le(view, 0u64) != MBF1_MAGIC {
+        return .None
+    }
+    if wire.get_u32_le(view, 4u64) != MBF1_VERSION {
+        return .None
+    }
+    let hdr_total: u64 = wire.get_u32_le(view, 8u64).to_u64()
+    if hdr_total != total_len {
+        return .None
+    }
+    let state_count: u32 = wire.get_u32_le(view, 12u64)
+    let block_count: u32 = wire.get_u32_le(view, 16u64)
+    let box_count: u32 = wire.get_u32_le(view, 20u64)
+    let default_count: u32 = wire.get_u32_le(view, 24u64)
+    let mod_map_count: u32 = wire.get_u32_le(view, 28u64)
+    let name_bytes_len: u32 = wire.get_u32_le(view, 32u64)
+    let index_cap: u32 = wire.get_u32_le(view, 36u64)
+    let hdr_flags: u32 = wire.get_u32_le(view, 40u64)
+    let hdr_reserved: u32 = wire.get_u32_le(view, 44u64)
+    if hdr_flags != 0u32 || hdr_reserved != 0u32 {
+        return .None
+    }
+    let sc: u64 = state_count.to_u64()
+    let bc: u64 = box_count.to_u64()
+    let dc: u64 = default_count.to_u64()
+    let mc: u64 = mod_map_count.to_u64()
+    let nl: u64 = name_bytes_len.to_u64()
+    let ic: u64 = index_cap.to_u64()
+    if sc > MBF1_MAX_STATES || dc > MBF1_MAX_STATES || ic > MBF1_MAX_INDEX_CAP {
+        return .None
+    }
+    if ic != 0u64 && (ic & (ic - 1u64)) != 0u64 {
+        return .None
+    }
+    let facts_off: u64 = MBF1_HEADER_BYTES
+    let .Some(block_ids_off) = mbf_checked_add_mul(facts_off, sc, MBF1_FACT_BYTES, total_len) else { return .None }
+    let .Some(boxes_off) = mbf_checked_add_mul(block_ids_off, sc, 4u64, total_len) else { return .None }
+    let .Some(spans_off) = mbf_checked_add_mul(boxes_off, bc, MBF1_BOX_BYTES, total_len) else { return .None }
+    let .Some(defaults_off) = mbf_checked_add_mul(spans_off, sc, MBF1_SPAN_BYTES, total_len) else { return .None }
+    let .Some(mod_map_off) = mbf_checked_add_mul(defaults_off, dc, MBF1_DEFAULT_BYTES, total_len) else { return .None }
+    let .Some(index_off) = mbf_checked_add_mul(mod_map_off, mc, MBF1_MOD_MAP_BYTES, total_len) else { return .None }
+    let .Some(names_off) = mbf_checked_add_mul(index_off, ic, 4u64, total_len) else { return .None }
+    let .Some(end_off) = mbf_checked_add_mul(names_off, nl, 1u64, total_len) else { return .None }
+    if end_off != total_len {
+        return .None
+    }
+    let names: [u8] = view[names_off..end_off]
+    if !std.bytes.is_valid_utf8(names) {
+        return .None
+    }
+    let si: u64 = 0u64
+    while si < sc {
+        let fo: u64 = facts_off + si * MBF1_FACT_BYTES
+        let fl: u32 = wire.get_u32_le(view, fo)
+        let hard: f32 = wire.get_f32_le(view, fo + 4u64)
+        let fb: u32 = wire.get_u32_le(view, fo + 8u64)
+        let bcnt: u32 = wire.get_u32_le(view, fo + 12u64)
+        if !std.f32.is_finite(hard) {
+            return .None
+        }
+        if (fl & BLOCK_KNOWN) != 0u32 {
+            if bcnt > 0u32 && (fb > box_count || bcnt > box_count - fb) {
+                return .None
+            }
+        } else if fl != 0u32 {
+            return .None
+        }
+        let bid: u32 = wire.get_u32_le(view, block_ids_off + si * 4u64)
+        if bid != WM_NONE_U32 && bid >= block_count {
+            return .None
+        }
+        let so: u64 = spans_off + si * MBF1_SPAN_BYTES
+        let noff: u64 = wire.get_u32_le(view, so).to_u64()
+        let nlen: u64 = wire.get_u32_le(view, so + 4u64).to_u64()
+        if noff > nl || nlen > nl - noff {
+            return .None
+        }
+        if nlen > 0u64 && (!mbf_is_utf8_boundary(names, noff) || !mbf_is_utf8_boundary(names, noff + nlen)) {
+            return .None
+        }
+        si += 1u64
+    }
+    let bi: u64 = 0u64
+    let total_floats: u64 = bc * 6u64
+    while bi < total_floats {
+        let fv: f32 = wire.get_f32_le(view, boxes_off + bi * 4u64)
+        if !std.f32.is_finite(fv) {
+            return .None
+        }
+        bi += 1u64
+    }
+    let di: u64 = 0u64
+    while di < dc {
+        let doff: u64 = defaults_off + di * MBF1_DEFAULT_BYTES
+        let noff: u64 = wire.get_u32_le(view, doff).to_u64()
+        let nlen: u64 = wire.get_u32_le(view, doff + 4u64).to_u64()
+        let sid: u32 = wire.get_u32_le(view, doff + 8u64)
+        if nlen == 0u64 || noff > nl || nlen > nl - noff || sid >= state_count {
+            return .None
+        }
+        if !mbf_is_utf8_boundary(names, noff) || !mbf_is_utf8_boundary(names, noff + nlen) {
+            return .None
+        }
+        di += 1u64
+    }
+    let mi: u64 = 0u64
+    let prev_def: u32 = 0u32
+    while mi < mc {
+        let mo: u64 = mod_map_off + mi * MBF1_MOD_MAP_BYTES
+        let def_idx: u32 = wire.get_u32_le(view, mo)
+        let sid: u32 = wire.get_u32_le(view, mo + 4u64)
+        if def_idx > MOD_BLOCK_STATE_MASK || sid >= state_count {
+            return .None
+        }
+        if mi > 0u64 && def_idx <= prev_def {
+            return .None
+        }
+        prev_def = def_idx
+        mi += 1u64
+    }
+    let ii: u64 = 0u64
+    let saw_empty: bool = ic == 0u64
+    while ii < ic {
+        let slot_v: u32 = wire.get_u32_le(view, index_off + ii * 4u64)
+        if slot_v == MBF1_INDEX_EMPTY {
+            saw_empty = true
+        } else if (slot_v & MBF1_INDEX_DEFAULT_BIT) != 0u32 {
+            let idx: u32 = slot_v & 0x7FFF_FFFFu32
+            if idx >= default_count {
+                return .None
+            }
+        } else if slot_v >= state_count {
+            return .None
+        }
+        ii += 1u64
+    }
+    if !saw_empty {
+        return .None
+    }
+    .Some(BlockFactsTable {
+        raw: move raw,
+        state_count,
+        block_count,
+        box_count,
+        default_count,
+        mod_map_count,
+        index_cap,
+        facts_off,
+        block_ids_off,
+        boxes_off,
+        spans_off,
+        defaults_off,
+        mod_map_off,
+        index_off,
+        names_off,
+        names_len: nl,
+    })
+}
+
+/// Resolves a raw global `BlockState` ID or `MOD_BLOCK_STATE_BIT`-tagged `MCNT` block
+/// definition index to a validated `0..state_count` global state ID.
+///
+/// Always rejects IDs with bit 31 set (including `BLOCK_UNLOADED` and `0xC000_0000`).
+@budget(max_heap_allocs: 0)
+pub fn resolve_block_state_id(tbl: BlockFactsTable, state: u32) -> Option<u32> {
+    if (state & 0x8000_0000u32) != 0u32 {
+        return .None
+    }
+    if (state & MOD_BLOCK_STATE_BIT) != 0u32 {
+        let def_idx: u32 = state & MOD_BLOCK_STATE_MASK
+        let view: [u8] = tbl.raw.view_of()
+        let lo: u64 = 0u64
+        let hi: u64 = tbl.mod_map_count.to_u64()
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2u64
+            let mo: u64 = tbl.mod_map_off + mid * MBF1_MOD_MAP_BYTES
+            let k: u32 = wire.get_u32_le(view, mo)
+            if k == def_idx {
+                return .Some(wire.get_u32_le(view, mo + 4u64))
+            }
+            if k < def_idx {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        return .None
+    }
+    if state < tbl.state_count {
+        .Some(state)
+    } else {
+        .None
+    }
+}
+
+/// Returns the `MirroredBlockFacts` for `state` (resolving `MOD_BLOCK_STATE_BIT`),
+/// or `mirrored_block_facts_empty()` (`flags == 0`) when unknown.
+@budget(max_heap_allocs: 0)
+pub fn get_block_facts(tbl: BlockFactsTable, state: u32) -> MirroredBlockFacts {
+    let .Some(sid) = resolve_block_state_id(tbl, state) else {
+        return mirrored_block_facts_empty()
+    }
+    let view: [u8] = tbl.raw.view_of()
+    let fo: u64 = tbl.facts_off + sid.to_u64() * MBF1_FACT_BYTES
+    let fl: u32 = wire.get_u32_le(view, fo)
+    if (fl & BLOCK_KNOWN) == 0u32 {
+        return mirrored_block_facts_empty()
+    }
+    MirroredBlockFacts {
+        flags: fl,
+        hardness: wire.get_f32_le(view, fo + 4u64),
+        first_box: wire.get_u32_le(view, fo + 8u64),
+        box_count: wire.get_u32_le(view, fo + 12u64),
+    }
+}
+
+/// Returns the dense `BuiltInRegistries.BLOCK` ID for `state`, or `.None` when unknown.
+@budget(max_heap_allocs: 0)
+pub fn get_state_block_id(tbl: BlockFactsTable, state: u32) -> Option<u32> {
+    let .Some(sid) = resolve_block_state_id(tbl, state) else {
+        return .None
+    }
+    let bid: u32 = wire.get_u32_le(tbl.raw.view_of(), tbl.block_ids_off + sid.to_u64() * 4u64)
+    if bid == WM_NONE_U32 { .None } else { .Some(bid) }
+}
+
+/// Writes up to `out.len() / 6` collision boxes starting at `first` as
+/// `(min_x, min_y, min_z, max_x, max_y, max_z)` in block units, returning boxes written.
+@budget(max_heap_allocs: 0)
+pub fn get_block_boxes(tbl: BlockFactsTable, first: u32, mut out: [f32]) -> u32 {
+    if first >= tbl.box_count || out.len() < 6u64 {
+        return 0u32
+    }
+    let avail: u64 = (tbl.box_count - first).to_u64()
+    let cap: u64 = out.len() / 6u64
+    let n: u64 = if avail < cap { avail } else { cap }
+    let view: [u8] = tbl.raw.view_of()
+    let base: u64 = tbl.boxes_off + first.to_u64() * MBF1_BOX_BYTES
+    let floats: u64 = n * 6u64
+    let i: u64 = 0u64
+    while i < floats {
+        out[i] = wire.get_f32_le(view, base + i * 4u64)
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Copies up to `out.len()` UTF-8 bytes of `state`'s canonical name (`ns:path` or
+/// `ns:path[k=v,...]` sorted by property name) into `out` and returns the full byte
+/// length, or `-1` when `state` is unknown. An empty `out` queries the length.
+@budget(max_heap_allocs: 0)
+pub fn get_block_state_name(tbl: BlockFactsTable, state: u32, mut out: [u8]) -> i64 {
+    let .Some(sid) = resolve_block_state_id(tbl, state) else {
+        return -1i64
+    }
+    let view: [u8] = tbl.raw.view_of()
+    let fo: u64 = tbl.facts_off + sid.to_u64() * MBF1_FACT_BYTES
+    if (wire.get_u32_le(view, fo) & BLOCK_KNOWN) == 0u32 {
+        return -1i64
+    }
+    let so: u64 = tbl.spans_off + sid.to_u64() * MBF1_SPAN_BYTES
+    let noff: u64 = wire.get_u32_le(view, so).to_u64()
+    let nlen: u64 = wire.get_u32_le(view, so + 4u64).to_u64()
+    if nlen == 0u64 {
+        return -1i64
+    }
+    let copy_n: u64 = if nlen < out.len() { nlen } else { out.len() }
+    let src_base: u64 = tbl.names_off + noff
+    let i: u64 = 0u64
+    while i < copy_n {
+        out[i] = view[src_base + i]
+        i += 1u64
+    }
+    nlen.to_i64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbf_lookup_exact(tbl: BlockFactsTable, key: [u8]) -> Option<u32> {
+    if key.len() == 0u64 || tbl.index_cap == 0u32 {
+        return .None
+    }
+    let view: [u8] = tbl.raw.view_of()
+    let cap: u64 = tbl.index_cap.to_u64()
+    let mask: u64 = cap - 1u64
+    let h: u64 = std.hash.xxh64(key, 0u64)
+    let idx: u64 = h & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let slot_v: u32 = wire.get_u32_le(view, tbl.index_off + idx * 4u64)
+        if slot_v == MBF1_INDEX_EMPTY {
+            return .None
+        }
+        if (slot_v & MBF1_INDEX_DEFAULT_BIT) != 0u32 {
+            let di: u64 = (slot_v & 0x7FFF_FFFFu32).to_u64()
+            let doff: u64 = tbl.defaults_off + di * MBF1_DEFAULT_BYTES
+            let noff: u64 = wire.get_u32_le(view, doff).to_u64()
+            let nlen: u64 = wire.get_u32_le(view, doff + 4u64).to_u64()
+            let cand: [u8] = view[tbl.names_off + noff .. tbl.names_off + noff + nlen]
+            if mbf_bytes_eq(cand, key) {
+                return .Some(wire.get_u32_le(view, doff + 8u64))
+            }
+        } else {
+            let si: u64 = slot_v.to_u64()
+            let so: u64 = tbl.spans_off + si * MBF1_SPAN_BYTES
+            let noff: u64 = wire.get_u32_le(view, so).to_u64()
+            let nlen: u64 = wire.get_u32_le(view, so + 4u64).to_u64()
+            let cand: [u8] = view[tbl.names_off + noff .. tbl.names_off + noff + nlen]
+            if mbf_bytes_eq(cand, key) {
+                return .Some(slot_v)
+            }
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+/// Resolves a block-state name (`ns:path` for the default state, or `ns:path[k=v,...]`
+/// for an exact state, in sorted or unsorted property order) to its global state ID.
+///
+/// Returns `.None` when unknown, empty, or malformed (including duplicate properties).
+@budget(max_heap_allocs: 0)
+pub fn find_block_state_id(tbl: BlockFactsTable, name: str) -> Option<u32> {
+    let raw: [u8] = name
+    if raw.len() == 0u64 || tbl.index_cap == 0u32 {
+        return .None
+    }
+    if mbf_lookup_exact(tbl, raw) is .Some(sid) {
+        return .Some(sid)
+    }
+    // If the caller supplied `ns:path[k=v,...]` with unsorted properties, sort
+    // the `k=v` pairs on the stack and retry without allocating.
+    let n: u64 = raw.len()
+    if n > MBF1_MAX_CANON_NAME_BYTES || raw[n - 1u64] != ']' {
+        return .None
+    }
+    let lb: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '[' {
+            lb = i
+            break
+        }
+        i += 1u64
+    }
+    if lb == 0u64 || lb + 2u64 >= n {
+        return .None
+    }
+    let p_start: [u16; 32] = [0u16; 32]
+    let p_eq: [u16; 32] = [0u16; 32]
+    let p_end: [u16; 32] = [0u16; 32]
+    let p_cnt: u64 = 0u64
+    let cur: u64 = lb + 1u64
+    let inner_end: u64 = n - 1u64
+    while cur < inner_end {
+        if p_cnt >= MBF1_MAX_CANON_PROPS {
+            return .None
+        }
+        let seg_end: u64 = cur
+        let eq_pos: u64 = inner_end
+        while seg_end < inner_end && raw[seg_end] != ',' {
+            if raw[seg_end] == '=' {
+                if eq_pos != inner_end {
+                    return .None
+                }
+                eq_pos = seg_end
+            }
+            seg_end += 1u64
+        }
+        if eq_pos == inner_end || eq_pos == cur || eq_pos + 1u64 >= seg_end {
+            return .None
+        }
+        p_start[p_cnt] = cur.to_u16()
+        p_eq[p_cnt] = eq_pos.to_u16()
+        p_end[p_cnt] = seg_end.to_u16()
+        p_cnt += 1u64
+        if seg_end == inner_end {
+            break
+        }
+        if seg_end + 1u64 >= inner_end {
+            return .None
+        }
+        cur = seg_end + 1u64
+    }
+    if p_cnt < 2u64 {
+        return .None
+    }
+    // Insertion sort by property key; reject duplicate keys and skip if already sorted.
+    let swapped: bool = false
+    let si: u64 = 1u64
+    while si < p_cnt {
+        let ks: u16 = p_start[si]
+        let ke: u16 = p_eq[si]
+        let kv: u16 = p_end[si]
+        let key_s: [u8] = raw[ks.to_u64()..ke.to_u64()]
+        let j: u64 = si
+        while j > 0u64 {
+            let prev_k: [u8] = raw[p_start[j - 1u64].to_u64()..p_eq[j - 1u64].to_u64()]
+            if mbf_bytes_eq(key_s, prev_k) {
+                return .None
+            }
+            if mbf_bytes_lt(key_s, prev_k) {
+                p_start[j] = p_start[j - 1u64]
+                p_eq[j] = p_eq[j - 1u64]
+                p_end[j] = p_end[j - 1u64]
+                swapped = true
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        p_start[j] = ks
+        p_eq[j] = ke
+        p_end[j] = kv
+        si += 1u64
+    }
+    if !swapped {
+        return .None
+    }
+    let buf: [u8; 512] = [0u8; 512]
+    let out_i: u64 = 0u64
+    while out_i <= lb {
+        buf[out_i] = raw[out_i]
+        out_i += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < p_cnt {
+        if pi > 0u64 {
+            buf[out_i] = ','
+            out_i += 1u64
+        }
+        let a: u64 = p_start[pi].to_u64()
+        let b: u64 = p_end[pi].to_u64()
+        let k: u64 = a
+        while k < b {
+            buf[out_i] = raw[k]
+            out_i += 1u64
+            k += 1u64
+        }
+        pi += 1u64
+    }
+    buf[out_i] = ']'
+    out_i += 1u64
+    mbf_lookup_exact(tbl, buf[0u64..out_i])
+}
+
+/// Replaces `cm`'s fluid-state bitset from `tbl` so `raycast(..., hit_fluids: false)`
+/// passes through non-colliding water and lava states while still hitting waterlogged
+/// solid blocks (`box_count > 0`).
+pub fn sync_fluid_bits_from_block_facts(mut cm: ChunkMirror, tbl: BlockFactsTable) -> u32 {
+    clear_state_fluids(mut cm)
+    let view: [u8] = tbl.raw.view_of()
+    let sc: u64 = tbl.state_count.to_u64()
+    let fluid_mask: u32 = BLOCK_FLUID_WATER | BLOCK_FLUID_LAVA
+    let marked: u32 = 0u32
+    let si: u64 = 1u64
+    while si < sc {
+        let fo: u64 = tbl.facts_off + si * MBF1_FACT_BYTES
+        let fl: u32 = wire.get_u32_le(view, fo)
+        if (fl & BLOCK_KNOWN) != 0u32 && (fl & fluid_mask) != 0u32 {
+            let bcnt: u32 = wire.get_u32_le(view, fo + 12u64)
+            if bcnt == 0u32 && set_state_fluid(mut cm, si.to_u32(), true) {
+                marked += 1u32
+            }
+        }
+        si += 1u64
+    }
+    marked
+}
+
+// ---------------------------------------------------------------------------
+// MTL1 item DataComponents.TOOL table and 26.4.1 break-tick calculation
+// ---------------------------------------------------------------------------
+
+/// Validated, flat-buffer `MTL1` v1 table of registered item `DataComponents.TOOL` rules.
+pub struct ToolTable {
+    priv raw: Vec<u8>
+    priv block_count: u32
+    priv bitset_words: u32
+    priv item_count: u32
+    priv rule_count: u32
+    priv set_count: u32
+    priv items_off: u64
+    priv rules_off: u64
+    priv sets_off: u64
+}
+
+/// Constructs an empty `ToolTable`.
+pub fn ToolTable.new() -> ToolTable {
+    ToolTable {
+        raw: Vec.new<u8>(),
+        block_count: 0u32,
+        bitset_words: 0u32,
+        item_count: 0u32,
+        rule_count: 0u32,
+        set_count: 0u32,
+        items_off: 0u64,
+        rules_off: 0u64,
+        sets_off: 0u64,
+    }
+}
+
+/// Clears all entries from `tbl`.
+pub fn tool_table_clear(mut tbl: ToolTable) {
+    tbl.raw = Vec.new<u8>()
+    tbl.block_count = 0u32
+    tbl.bitset_words = 0u32
+    tbl.item_count = 0u32
+    tbl.rule_count = 0u32
+    tbl.set_count = 0u32
+    tbl.items_off = 0u64
+    tbl.rules_off = 0u64
+    tbl.sets_off = 0u64
+}
+
+/// Returns the number of tool items in `tbl`.
+@budget(max_heap_allocs: 0)
+pub fn tool_table_item_count(tbl: ToolTable) -> u32 {
+    tbl.item_count
+}
+
+/// Validates an owned `MTL1` v1 payload and returns a `ToolTable` on success.
+pub fn parse_tool_table_mtl1(move raw: Vec<u8>) -> Option<ToolTable> {
+    let total_len: u64 = raw.len()
+    if total_len < MTL1_HEADER_BYTES || total_len > MTL1_MAX_BYTES {
+        return .None
+    }
+    let view: [u8] = raw.view_of()
+    if wire.get_u32_le(view, 0u64) != MTL1_MAGIC || wire.get_u32_le(view, 4u64) != MTL1_VERSION {
+        return .None
+    }
+    if wire.get_u32_le(view, 8u64).to_u64() != total_len {
+        return .None
+    }
+    let block_count: u32 = wire.get_u32_le(view, 12u64)
+    let bitset_words: u32 = wire.get_u32_le(view, 16u64)
+    let item_count: u32 = wire.get_u32_le(view, 20u64)
+    let rule_count: u32 = wire.get_u32_le(view, 24u64)
+    let set_count: u32 = wire.get_u32_le(view, 28u64)
+    let expected_words: u64 = (block_count.to_u64() + 63u64) / 64u64
+    if bitset_words.to_u64() != expected_words {
+        return .None
+    }
+    let items_off: u64 = MTL1_HEADER_BYTES
+    let .Some(rules_off) = mbf_checked_add_mul(items_off, item_count.to_u64(), MTL1_ITEM_BYTES, total_len) else {
+        return .None
+    }
+    let .Some(sets_off) = mbf_checked_add_mul(rules_off, rule_count.to_u64(), MTL1_RULE_BYTES, total_len) else {
+        return .None
+    }
+    let set_stride: u64 = expected_words * 8u64
+    let .Some(end_off) = mbf_checked_add_mul(sets_off, set_count.to_u64(), set_stride, total_len) else {
+        return .None
+    }
+    if end_off != total_len {
+        return .None
+    }
+    let ii: u64 = 0u64
+    let prev_h: u64 = 0u64
+    while ii < item_count.to_u64() {
+        let io: u64 = items_off + ii * MTL1_ITEM_BYTES
+        let h: u64 = wire.get_u64_le(view, io)
+        let def_spd: f32 = wire.get_f32_le(view, io + 8u64)
+        let fr: u32 = wire.get_u32_le(view, io + 12u64)
+        let rc: u32 = wire.get_u32_le(view, io + 16u64)
+        if h == 0u64 || (ii > 0u64 && h <= prev_h) {
+            return .None
+        }
+        if !std.f32.is_finite(def_spd) || def_spd < 0.0f32 {
+            return .None
+        }
+        if rc > 0u32 && (fr > rule_count || rc > rule_count - fr) {
+            return .None
+        }
+        prev_h = h
+        ii += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < rule_count.to_u64() {
+        let ro: u64 = rules_off + ri * MTL1_RULE_BYTES
+        let sidx: u32 = wire.get_u32_le(view, ro)
+        let rfl: u32 = wire.get_u32_le(view, ro + 4u64)
+        let spd: f32 = wire.get_f32_le(view, ro + 8u64)
+        if sidx >= set_count || (rfl & 0xFFFF_FFF8u32) != 0u32 {
+            return .None
+        }
+        if (rfl & MTL1_RULE_HAS_SPEED) != 0u32 && (!std.f32.is_finite(spd) || spd < 0.0f32) {
+            return .None
+        }
+        ri += 1u64
+    }
+    .Some(ToolTable {
+        raw: move raw,
+        block_count,
+        bitset_words,
+        item_count,
+        rule_count,
+        set_count,
+        items_off,
+        rules_off,
+        sets_off,
+    })
+}
+
+/// Evaluates `Tool.getMiningSpeed` and `Tool.isCorrectForDrops` for `item_hash` against
+/// dense `block_id`, returning `(mining_speed, is_correct_for_drops)`.
+///
+/// Returns `(1.0, false)` when `item_hash` is `0` or has no `DataComponents.TOOL` entry.
+@budget(max_heap_allocs: 0)
+pub fn eval_tool_for_block(tbl: ToolTable, item_hash: u64, block_id: u32) -> (f32, bool) {
+    if item_hash == 0u64 || tbl.item_count == 0u32 {
+        return (1.0f32, false)
+    }
+    let view: [u8] = tbl.raw.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = tbl.item_count.to_u64()
+    let found_off: u64 = 0u64
+    let found: bool = false
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let io: u64 = tbl.items_off + mid * MTL1_ITEM_BYTES
+        let h: u64 = wire.get_u64_le(view, io)
+        if h == item_hash {
+            found_off = io
+            found = true
+            break
+        }
+        if h < item_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if !found {
+        return (1.0f32, false)
+    }
+    let def_spd: f32 = wire.get_f32_le(view, found_off + 8u64)
+    let fr: u64 = wire.get_u32_le(view, found_off + 12u64).to_u64()
+    let rc: u64 = wire.get_u32_le(view, found_off + 16u64).to_u64()
+    if block_id >= tbl.block_count || rc == 0u64 {
+        return (def_spd, false)
+    }
+    let words: u64 = tbl.bitset_words.to_u64()
+    let word_i: u64 = (block_id >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (block_id & 63u32).to_u64()
+    let got_speed: bool = false
+    let speed: f32 = def_spd
+    let got_correct: bool = false
+    let correct: bool = false
+    let ri: u64 = 0u64
+    while ri < rc && (!got_speed || !got_correct) {
+        let ro: u64 = tbl.rules_off + (fr + ri) * MTL1_RULE_BYTES
+        let rfl: u32 = wire.get_u32_le(view, ro + 4u64)
+        let want_s: bool = !got_speed && (rfl & MTL1_RULE_HAS_SPEED) != 0u32
+        let want_c: bool = !got_correct && (rfl & MTL1_RULE_HAS_CORRECT) != 0u32
+        if want_s || want_c {
+            let sidx: u64 = wire.get_u32_le(view, ro).to_u64()
+            let wo: u64 = tbl.sets_off + (sidx * words + word_i) * 8u64
+            if (wire.get_u64_le(view, wo) & bit) != 0u64 {
+                if want_s {
+                    speed = wire.get_f32_le(view, ro + 8u64)
+                    got_speed = true
+                }
+                if want_c {
+                    correct = (rfl & MTL1_RULE_CORRECT_FOR_DROPS) != 0u32
+                    got_correct = true
+                }
+            }
+        }
+        ri += 1u64
+    }
+    (speed, correct)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbf_pow_03_f32(exp: u64) -> f32 {
+    // 0.3^90 < 1e-47, below the smallest positive subnormal IEEE-754 f32 (~1.4e-45).
+    if exp >= 90u64 {
+        return 0.0f32
+    }
+    let acc: f64 = 1.0f64
+    let base: f64 = 0.3f64
+    let e: u64 = exp
+    while e > 0u64 {
+        if (e & 1u64) != 0u64 {
+            acc = acc * base
+        }
+        e = e >> 1u64
+        if e > 0u64 {
+            base = base * base
+        }
+    }
+    acc.to_f32()
+}
+
+/// Computes survival ticks to break a block state standing on the ground and out of
+/// water, matching Minecraft `26.4.1` `BlockBehaviour.getDestroyProgress` and
+/// `Player.getDestroySpeed`.
+///
+/// Pass `dig_speed_amp < 0` when neither Haste nor Conduit Power is active, and
+/// `fatigue_amp < 0` when Mining Fatigue is inactive (otherwise 0-based amplifier).
+/// Returns `0` when `hardness == 0.0` (and effective speed `> 0`), `1` when
+/// `progress >= 1.0`, `ceil(1.0 / progress)` otherwise, and `-1` when unknown,
+/// unbreakable (`hardness < 0`), non-positive speed, or overflowing `i32`.
+@budget(max_heap_allocs: 0)
+pub fn compute_block_break_ticks(
+    facts: MirroredBlockFacts,
+    tool_speed: f32,
+    tool_correct: bool,
+    mining_efficiency: f32,
+    block_break_speed: f32,
+    dig_speed_amp: i32,
+    fatigue_amp: i32,
+) -> i32 {
+    if (facts.flags & BLOCK_KNOWN) == 0u32 {
+        return -1i32
+    }
+    let hardness: f32 = facts.hardness
+    if !std.f32.is_finite(hardness) || hardness < 0.0f32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(tool_speed) || !std.f32.is_finite(mining_efficiency) || !std.f32.is_finite(block_break_speed) {
+        return -1i32
+    }
+    let speed: f32 = tool_speed
+    if speed > 1.0f32 {
+        speed = speed + mining_efficiency
+    }
+    if dig_speed_amp >= 0i32 {
+        let lvl: f32 = (dig_speed_amp.to_i64() + 1i64).to_f32()
+        speed = speed * (1.0f32 + lvl * 0.2f32)
+    }
+    if fatigue_amp >= 0i32 {
+        let mul: f32 = mbf_pow_03_f32(fatigue_amp.to_u64() + 1u64)
+        speed = speed * mul
+    }
+    speed = speed * block_break_speed
+    if !std.f32.is_finite(speed) || !(speed > 0.0f32) {
+        return -1i32
+    }
+    if hardness == 0.0f32 {
+        return 0i32
+    }
+    let has_correct: bool = (facts.flags & BLOCK_NEEDS_TOOL) == 0u32 || tool_correct
+    let div: f32 = if has_correct { 30.0f32 } else { 100.0f32 }
+    let progress: f32 = (speed / hardness) / div
+    if !(progress > 0.0f32) {
+        return -1i32
+    }
+    if progress >= 1.0f32 {
+        return 1i32
+    }
+    let ticks_f: f64 = std.f64.ceil(1.0f64 / progress.to_f64())
+    if !std.f64.is_finite(ticks_f) || ticks_f > 2_147_483_647.0f64 {
+        return -1i32
+    }
+    if ticks_f < 1.0f64 {
+        return 1i32
+    }
+    ticks_f.to_i32()
+}
+
+/// Evaluates `compute_block_break_ticks` for each state in `states` using `wm`'s
+/// `block_facts`, `tool_table`, and mirrored player `entity_id`'s inventory `slot`,
+/// active status effects, and per-slot mining attributes.
+///
+/// Writes `min(states.len(), out.len())` entries (filling `-1` when `entity_id` is
+/// absent, `slot >= PLAYER_TOTAL_SLOTS`, or a state is unknown/unbreakable).
+@budget(max_heap_allocs: 0)
+pub fn get_player_block_break_ticks(
+    wm: WorldMirror,
+    entity_id: u64,
+    slot: u32,
+    states: [u32],
+    mut out: [i32],
+) -> u32 {
+    let n: u64 = if states.len() < out.len() { states.len() } else { out.len() }
+    let capped: u64 = if n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { n }
+    if capped == 0u64 {
+        return 0u32
+    }
+    if entity_id == 0u64 || slot.to_u64() >= PLAYER_TOTAL_SLOTS || !player_exists(wm.players, entity_id) {
+        let i: u64 = 0u64
+        while i < capped {
+            out[i] = -1i32
+            i += 1u64
+        }
+        return capped.to_u32()
+    }
+    let item_hash: u64 = match get_player_slot(wm.players, entity_id, slot.to_u8()) {
+        .Some(ms) => if mirror_stack_is_empty(ms) { 0u64 } else { ms.item_hash },
+        .None => 0u64,
+    }
+    let (mining_eff, break_speed): (f32, f32) = get_player_slot_mining(wm.players, entity_id, slot.to_u8())
+    let haste_h: u64 = std.hash.xxh64("minecraft:haste", 0u64)
+    let conduit_h: u64 = std.hash.xxh64("minecraft:conduit_power", 0u64)
+    let fatigue_h: u64 = std.hash.xxh64("minecraft:mining_fatigue", 0u64)
+    let effs: [MirroredActiveEffect; 64] = [mirrored_active_effect_empty(); 64]
+    let ecnt: u64 = get_player_effects(wm.players, entity_id, mut effs).to_u64()
+    let dig_amp: i32 = -1i32
+    let fat_amp: i32 = -1i32
+    let ei: u64 = 0u64
+    while ei < ecnt {
+        let eh: u64 = effs[ei].effect_hash
+        let amp_u: u32 = effs[ei].amplifier
+        let amp: i32 = if amp_u > 0x7FFF_FFFFu32 { 0x7FFF_FFFFi32 } else { amp_u.to_i32() }
+        if eh == haste_h || eh == conduit_h {
+            if amp > dig_amp {
+                dig_amp = amp
+            }
+        } else if eh == fatigue_h {
+            if amp > fat_amp {
+                fat_amp = amp
+            }
+        }
+        ei += 1u64
+    }
+    let i: u64 = 0u64
+    while i < capped {
+        let st: u32 = states[i]
+        let facts: MirroredBlockFacts = get_block_facts(wm.block_facts, st)
+        if (facts.flags & BLOCK_KNOWN) == 0u32 {
+            out[i] = -1i32
+        } else {
+            let (t_spd, t_ok): (f32, bool) = if item_hash != 0u64 {
+                match get_state_block_id(wm.block_facts, st) {
+                    .Some(bid) => eval_tool_for_block(wm.tool_table, item_hash, bid),
+                    .None => (1.0f32, false),
+                }
+            } else {
+                (1.0f32, false)
+            }
+            out[i] = compute_block_break_ticks(facts, t_spd, t_ok, mining_eff, break_speed, dig_amp, fat_amp)
+        }
+        i += 1u64
+    }
+    capped.to_u32()
+}

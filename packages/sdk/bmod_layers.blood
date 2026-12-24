@@ -2847,6 +2847,416 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         bmod_decode_active_effect_list_slice(resp.view_of()[0u64..n], max_out, mut out)
     }
+    fn block_facts(states: [u32], mut out: [BlockFacts]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return 0u32
+        }
+        let raw_n: u64 = if states.len() < out.len() { states.len() } else { out.len() }
+        let total: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+        if total == 0u64 {
+            return 0u32
+        }
+        if total <= 16u64 {
+            let req: [u8; 68] = [0u8; 68]
+            wire.put_u32_le(mut req, 0u64, total.to_u32())
+            let i: u64 = 0u64
+            while i < total {
+                wire.put_u32_le(mut req, 4u64 + i * 4u64, states[i])
+                i += 1u64
+            }
+            let resp: [u8; 260] = [0u8; 260]
+            let req_len: u64 = 4u64 + total * 4u64
+            let need: u64 = 4u64 + total * BLOCK_FACTS_WIRE_BYTES
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_FACTS, req[0u64..req_len], mut resp[0u64..need]) else {
+                return 0u32
+            }
+            return bmod_decode_block_facts_slice(resp[0u64..n], total, mut out)
+        }
+        let max_batch: u64 = bmod_clamp_items(BMOD_BLOCK_FACTS_CHUNK, 4u64, BLOCK_FACTS_WIRE_BYTES)
+        let batch_cap: u64 = if total < max_batch { total } else { max_batch }
+        let req: Vec<u8> = Vec.filled<u8>(4u64 + batch_cap * 4u64, 0u8)
+        let resp: Vec<u8> = Vec.filled<u8>(4u64 + batch_cap * BLOCK_FACTS_WIRE_BYTES, 0u8)
+        let done: u64 = 0u64
+        while done < total {
+            let rem: u64 = total - done
+            let take: u64 = if rem < batch_cap { rem } else { batch_cap }
+            wire.put_u32_le(mut req.view_of_mut(), 0u64, take.to_u32())
+            let i: u64 = 0u64
+            while i < take {
+                wire.put_u32_le(mut req.view_of_mut(), 4u64 + i * 4u64, states[done + i])
+                i += 1u64
+            }
+            let req_len: u64 = 4u64 + take * 4u64
+            let need: u64 = 4u64 + take * BLOCK_FACTS_WIRE_BYTES
+            let resp_sl: [u8] = resp.view_of_mut()
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_FACTS, req.view_of()[0u64..req_len], mut resp_sl[0u64..need]) else {
+                break
+            }
+            let got: u64 = bmod_decode_block_facts_slice(resp.view_of()[0u64..n], take, mut out[done..done + take]).to_u64()
+            done += got
+            if got < take {
+                break
+            }
+        }
+        done.to_u32()
+    }
+    fn block_boxes(first: u32, mut out: [f32]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || out.len() < BLOCK_BOX_FLOATS {
+            return 0u32
+        }
+        let raw_boxes: u64 = out.len() / BLOCK_BOX_FLOATS
+        let total: u64 = if raw_boxes > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_boxes }
+        if total <= 10u64 {
+            let req: [u8; 8] = [0u8; 8]
+            wire.put_u32_le(mut req, 0u64, first)
+            wire.put_u32_le(mut req, 4u64, total.to_u32())
+            let resp: [u8; 244] = [0u8; 244]
+            let need: u64 = 4u64 + total * BLOCK_BOX_WIRE_BYTES
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_BOXES, req, mut resp[0u64..need]) else {
+                return 0u32
+            }
+            return bmod_decode_block_boxes_slice(resp[0u64..n], total, mut out)
+        }
+        let max_batch: u64 = bmod_clamp_items(BMOD_BLOCK_BOXES_CHUNK, 4u64, BLOCK_BOX_WIRE_BYTES)
+        let batch_cap: u64 = if total < max_batch { total } else { max_batch }
+        let resp: Vec<u8> = Vec.filled<u8>(4u64 + batch_cap * BLOCK_BOX_WIRE_BYTES, 0u8)
+        let req: [u8; 8] = [0u8; 8]
+        let done: u64 = 0u64
+        while done < total {
+            let cur_first: u64 = first.to_u64() + done
+            if cur_first > 0xFFFF_FFFFu64 {
+                break
+            }
+            let rem: u64 = total - done
+            let take: u64 = if rem < batch_cap { rem } else { batch_cap }
+            wire.put_u32_le(mut req, 0u64, cur_first.to_u32())
+            wire.put_u32_le(mut req, 4u64, take.to_u32())
+            let need: u64 = 4u64 + take * BLOCK_BOX_WIRE_BYTES
+            let resp_sl: [u8] = resp.view_of_mut()
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_BOXES, req, mut resp_sl[0u64..need]) else {
+                break
+            }
+            let f0: u64 = done * BLOCK_BOX_FLOATS
+            let f1: u64 = (done + take) * BLOCK_BOX_FLOATS
+            let got: u64 = bmod_decode_block_boxes_slice(resp.view_of()[0u64..n], take, mut out[f0..f1]).to_u64()
+            done += got
+            if got < take {
+                break
+            }
+        }
+        done.to_u32()
+    }
+    fn block_state_name(state: u32, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return -1i64
+        }
+        let max_bytes: u64 = bmod_clamp_items(out.len(), 12u64, 1u64)
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, state)
+        wire.put_u32_le(mut req, 4u64, max_bytes.to_u32())
+        let need: u64 = 12u64 + max_bytes
+        if max_bytes <= 256u64 {
+            let resp: [u8; 268] = [0u8; 268]
+            bmod_poison_read_i64_hdr(mut resp[0u64..12u64])
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_STATE_NAME, req, mut resp[0u64..need]) else {
+                return -1i64
+            }
+            return bmod_decode_read_i64_slice(resp[0u64..n], mut out, max_bytes, -1i64, 0u64)
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        bmod_poison_read_i64_hdr(mut resp.view_of_mut())
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_STATE_NAME, req, mut resp.view_of_mut()) else {
+            return -1i64
+        }
+        bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out, max_bytes, -1i64, 0u64)
+    }
+    fn block_state_id(name: str) -> Option<u32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return .None
+        }
+        let raw: [u8] = name
+        if raw.len() == 0u64 || raw.len() > BMOD_MAX_RESP_BYTES - 4u64 {
+            return .None
+        }
+        let resp: [u8; 5] = [0u8; 5]
+        let got: Option<u64> = if raw.len() <= 252u64 {
+            let req: [u8; 256] = [0u8; 256]
+            wire.put_u32_le(mut req, 0u64, raw.len().to_u32())
+            let i: u64 = 0u64
+            while i < raw.len() {
+                req[4u64 + i] = raw[i]
+                i += 1u64
+            }
+            bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_STATE_ID, req[0u64..4u64 + raw.len()], mut resp)
+        } else {
+            let req: Vec<u8> = bmod_encode_str_only(name)
+            bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_STATE_ID, req.view_of(), mut resp)
+        }
+        let .Some(n) = got else {
+            return .None
+        }
+        if n < 5u64 || resp[0u64] == 0u8 {
+            return .None
+        }
+        .Some(wire.get_u32_le(resp, 1u64))
+    }
+    fn block_break_ticks(player_id: u32, slot: u32, states: [u32], mut out: [i32]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return 0u32
+        }
+        let raw_n: u64 = if states.len() < out.len() { states.len() } else { out.len() }
+        let total: u64 = if raw_n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { raw_n }
+        if total == 0u64 {
+            return 0u32
+        }
+        if total <= 32u64 {
+            let req: [u8; 140] = [0u8; 140]
+            wire.put_u32_le(mut req, 0u64, player_id)
+            wire.put_u32_le(mut req, 4u64, slot)
+            wire.put_u32_le(mut req, 8u64, total.to_u32())
+            let i: u64 = 0u64
+            while i < total {
+                wire.put_u32_le(mut req, 12u64 + i * 4u64, states[i])
+                i += 1u64
+            }
+            let resp: [u8; 132] = [0u8; 132]
+            let req_len: u64 = 12u64 + total * 4u64
+            let need: u64 = 4u64 + total * 4u64
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_BREAK_TICKS, req[0u64..req_len], mut resp[0u64..need]) else {
+                return 0u32
+            }
+            return bmod_decode_i32_list_slice(resp[0u64..n], total, mut out)
+        }
+        let max_batch: u64 = bmod_clamp_items(BMOD_BLOCK_BREAK_CHUNK, 4u64, 4u64)
+        let batch_cap: u64 = if total < max_batch { total } else { max_batch }
+        let req: Vec<u8> = Vec.filled<u8>(12u64 + batch_cap * 4u64, 0u8)
+        let resp: Vec<u8> = Vec.filled<u8>(4u64 + batch_cap * 4u64, 0u8)
+        let done: u64 = 0u64
+        while done < total {
+            let rem: u64 = total - done
+            let take: u64 = if rem < batch_cap { rem } else { batch_cap }
+            wire.put_u32_le(mut req.view_of_mut(), 0u64, player_id)
+            wire.put_u32_le(mut req.view_of_mut(), 4u64, slot)
+            wire.put_u32_le(mut req.view_of_mut(), 8u64, take.to_u32())
+            let i: u64 = 0u64
+            while i < take {
+                wire.put_u32_le(mut req.view_of_mut(), 12u64 + i * 4u64, states[done + i])
+                i += 1u64
+            }
+            let req_len: u64 = 12u64 + take * 4u64
+            let need: u64 = 4u64 + take * 4u64
+            let resp_sl: [u8] = resp.view_of_mut()
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_BREAK_TICKS, req.view_of()[0u64..req_len], mut resp_sl[0u64..need]) else {
+                break
+            }
+            let got: u64 = bmod_decode_i32_list_slice(resp.view_of()[0u64..n], take, mut out[done..done + take]).to_u64()
+            done += got
+            if got < take {
+                break
+            }
+        }
+        done.to_u32()
+    }
+    fn get_blocks(dim: i32, x: i32, y: i32, z: i32, size_x: u32, size_y: u32, size_z: u32, mut out: [u32]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return 0u32
+        }
+        bmod_get_blocks_chunked(ctx, dim, x, y, z, size_x, size_y, size_z, BMOD_GET_BLOCKS_CHUNK_CELLS, mut out)
+    }
+}
+
+/// Per-call batch cap for `BmodWorldReadLayer.block_facts` (fits in the 64 KiB vtable scratch buffer).
+priv const BMOD_BLOCK_FACTS_CHUNK: u64 = 1024u64
+/// Per-call batch cap for `BmodWorldReadLayer.block_boxes` (fits in the 64 KiB vtable scratch buffer).
+priv const BMOD_BLOCK_BOXES_CHUNK: u64 = 1024u64
+/// Per-call batch cap for `BmodWorldReadLayer.block_break_ticks` (fits in the 64 KiB vtable scratch buffer).
+priv const BMOD_BLOCK_BREAK_CHUNK: u64 = 4096u64
+/// Per-call cell cap for `BmodWorldReadLayer.get_blocks` (`32 B` aligned req + `4 + 16368 * 4 = 65476 B <= 64 KiB`).
+pub const BMOD_GET_BLOCKS_CHUNK_CELLS: u64 = 16368u64
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_decode_block_facts_slice(src: [u8], max_out: u64, mut out: [BlockFacts]) -> u32 {
+    if src.len() < 4u64 {
+        return 0u32
+    }
+    let cnt: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    if cnt > max_out || cnt > out.len() || cnt > (src.len() - 4u64) / BLOCK_FACTS_WIRE_BYTES {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < cnt {
+        let off: u64 = 4u64 + i * BLOCK_FACTS_WIRE_BYTES
+        let .Some(f) = decode_block_facts(src[off..off + BLOCK_FACTS_WIRE_BYTES]) else {
+            return 0u32
+        }
+        out[i] = f
+        i += 1u64
+    }
+    cnt.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_decode_block_boxes_slice(src: [u8], max_boxes: u64, mut out: [f32]) -> u32 {
+    if src.len() < 4u64 {
+        return 0u32
+    }
+    let cnt: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    if cnt > max_boxes || cnt > out.len() / BLOCK_BOX_FLOATS || cnt > (src.len() - 4u64) / BLOCK_BOX_WIRE_BYTES {
+        return 0u32
+    }
+    let floats: u64 = cnt * BLOCK_BOX_FLOATS
+    let i: u64 = 0u64
+    while i < floats {
+        out[i] = wire.get_f32_le(src, 4u64 + i * 4u64)
+        i += 1u64
+    }
+    cnt.to_u32()
+}
+
+priv fn bmod_get_blocks_one(
+    ctx: VtableCallCtx,
+    dim: i32,
+    wx: i64,
+    wy: i64,
+    wz: i64,
+    sx: u32,
+    sy: u32,
+    sz: u32,
+    mut resp: [u8],
+    mut out: [u32],
+) -> bool needs { VtableInvoker } {
+    let sub_vol: u64 = sx.to_u64() * sy.to_u64() * sz.to_u64()
+    if sub_vol > out.len() {
+        return false
+    }
+    let i32_max: i64 = 2_147_483_647i64
+    if wx > i32_max || wy > i32_max || wz > i32_max {
+        let i: u64 = 0u64
+        while i < sub_vol {
+            out[i] = BLOCK_UNLOADED
+            i += 1u64
+        }
+        return true
+    }
+    let req: [u8; 28] = [0u8; 28]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, wx.to_i32())
+    wire.put_i32_le(mut req, 8u64, wy.to_i32())
+    wire.put_i32_le(mut req, 12u64, wz.to_i32())
+    wire.put_u32_le(mut req, 16u64, sx)
+    wire.put_u32_le(mut req, 20u64, sy)
+    wire.put_u32_le(mut req, 24u64, sz)
+    let need: u64 = 4u64 + sub_vol * 4u64
+    let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_GET_BLOCKS, req, mut resp[0u64..need]) else {
+        return false
+    }
+    if n < need || wire.get_u32_le(resp, 0u64).to_u64() != sub_vol {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < sub_vol {
+        out[i] = wire.get_u32_le(resp, 4u64 + i * 4u64)
+        i += 1u64
+    }
+    true
+}
+
+priv fn bmod_get_blocks_chunked(
+    ctx: VtableCallCtx,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    size_x: u32,
+    size_y: u32,
+    size_z: u32,
+    chunk_limit: u64,
+    mut out: [u32],
+) -> u32 needs { VtableInvoker } {
+    if size_x == 0u32 || size_y == 0u32 || size_z == 0u32 {
+        return 0u32
+    }
+    let sx_u: u64 = size_x.to_u64()
+    let sy_u: u64 = size_y.to_u64()
+    let sz_u: u64 = size_z.to_u64()
+    let xz: u64 = sx_u * sz_u
+    if xz > 0xFFFF_FFFFu64 / sy_u {
+        return 0u32
+    }
+    let vol: u64 = xz * sy_u
+    if vol > out.len() {
+        return 0u32
+    }
+    let max_cells: u64 = bmod_clamp_items(chunk_limit, 4u64, 4u64)
+    if max_cells == 0u64 {
+        return 0u32
+    }
+    let x0: i64 = x.to_i64()
+    let y0: i64 = y.to_i64()
+    let z0: i64 = z.to_i64()
+    if vol <= 64u64 && vol <= max_cells {
+        let resp: [u8; 260] = [0u8; 260]
+        if bmod_get_blocks_one(ctx, dim, x0, y0, z0, size_x, size_y, size_z, mut resp, mut out[0u64..vol]) {
+            return vol.to_u32()
+        }
+        return 0u32
+    }
+    let buf_cells: u64 = if vol < max_cells { vol } else { max_cells }
+    let resp: Vec<u8> = Vec.filled<u8>(4u64 + buf_cells * 4u64, 0u8)
+    let written: u64 = 0u64
+    if xz <= max_cells {
+        let step_y: u64 = max_cells / xz
+        let dy: u64 = 0u64
+        while dy < sy_u {
+            let rem_y: u64 = sy_u - dy
+            let take_y: u64 = if rem_y < step_y { rem_y } else { step_y }
+            let sub_vol: u64 = take_y * xz
+            if !bmod_get_blocks_one(ctx, dim, x0, y0 + dy.to_i64(), z0, size_x, take_y.to_u32(), size_z, mut resp.view_of_mut(), mut out[written..written + sub_vol]) {
+                return 0u32
+            }
+            written += sub_vol
+            dy += take_y
+        }
+        return written.to_u32()
+    }
+    if sx_u <= max_cells {
+        let step_z: u64 = max_cells / sx_u
+        let dy: u64 = 0u64
+        while dy < sy_u {
+            let dz: u64 = 0u64
+            while dz < sz_u {
+                let rem_z: u64 = sz_u - dz
+                let take_z: u64 = if rem_z < step_z { rem_z } else { step_z }
+                let sub_vol: u64 = take_z * sx_u
+                if !bmod_get_blocks_one(ctx, dim, x0, y0 + dy.to_i64(), z0 + dz.to_i64(), size_x, 1u32, take_z.to_u32(), mut resp.view_of_mut(), mut out[written..written + sub_vol]) {
+                    return 0u32
+                }
+                written += sub_vol
+                dz += take_z
+            }
+            dy += 1u64
+        }
+        return written.to_u32()
+    }
+    let dy: u64 = 0u64
+    while dy < sy_u {
+        let dz: u64 = 0u64
+        while dz < sz_u {
+            let dx: u64 = 0u64
+            while dx < sx_u {
+                let rem_x: u64 = sx_u - dx
+                let take_x: u64 = if rem_x < max_cells { rem_x } else { max_cells }
+                if !bmod_get_blocks_one(ctx, dim, x0 + dx.to_i64(), y0 + dy.to_i64(), z0 + dz.to_i64(), take_x.to_u32(), 1u32, 1u32, mut resp.view_of_mut(), mut out[written..written + take_x]) {
+                    return 0u32
+                }
+                written += take_x
+                dx += take_x
+            }
+            dz += 1u64
+        }
+        dy += 1u64
+    }
+    written.to_u32()
 }
 
 // ---------------------------------------------------------------------------

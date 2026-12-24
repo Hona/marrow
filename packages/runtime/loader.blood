@@ -5671,9 +5671,380 @@ priv fn svc_dispatch_world_read(
             marrow.WorldRead.player_effects(pid, mut tmp[0u64..req_cap])
         }
         svc_reply_active_effect_slice(out_ptr, out_cap, tmp, n_u32.to_u64())
+    } else if op == marrow.OP_WR_BLOCK_FACTS {
+        svc_wr_block_facts(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_BLOCK_BOXES {
+        svc_wr_block_boxes(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_BLOCK_STATE_NAME {
+        svc_wr_block_state_name(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_BLOCK_STATE_ID {
+        svc_wr_block_state_id(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_BLOCK_BREAK_TICKS {
+        svc_wr_block_break_ticks(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_GET_BLOCKS {
+        svc_wr_get_blocks(bh, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
+}
+
+priv fn svc_wr_block_facts(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() < 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let count: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+    if count > (in_bytes.len() - 4u64) / 4u64 || 4u64 + count * 4u64 != in_bytes.len() {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / marrow.BLOCK_FACTS_WIRE_BYTES
+    if count > hard { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let need: u64 = 4u64 + count * marrow.BLOCK_FACTS_WIRE_BYTES
+    if out_cap.to_u64() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let st_buf: [u32; 64] = [0u32; 64]
+    let fc_buf: [marrow.BlockFacts; 64] = [marrow.block_facts_empty(); 64]
+    let raw_buf: [u8; 1024] = [0u8; 1024]
+    let done: u64 = 0u64
+    while done < count {
+        let rem: u64 = count - done
+        let take: u64 = if rem < 64u64 { rem } else { 64u64 }
+        let i: u64 = 0u64
+        while i < take {
+            st_buf[i] = wire.get_u32_le(in_bytes, 4u64 + (done + i) * 4u64)
+            i += 1u64
+        }
+        let got_u32: u32 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.block_facts(st_buf[0u64..take], mut fc_buf[0u64..take])
+        }
+        let got: u64 = got_u32.to_u64()
+        let j: u64 = 0u64
+        while j < got {
+            let off: u64 = j * marrow.BLOCK_FACTS_WIRE_BYTES
+            let _ok: bool = marrow.encode_block_facts(mut raw_buf[off..off + marrow.BLOCK_FACTS_WIRE_BYTES], fc_buf[j])
+            j += 1u64
+        }
+        if got > 0u64 {
+            let bn: u64 = got * marrow.BLOCK_FACTS_WIRE_BYTES
+            sys.SysC.msys_mem_write(out_ptr + 4u64 + done * marrow.BLOCK_FACTS_WIRE_BYTES, raw_buf[0u64..bn])
+        }
+        done += got
+        if got < take { break }
+    }
+    let hdr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut hdr, 0u64, done.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    (4u64 + done * marrow.BLOCK_FACTS_WIRE_BYTES).to_i32()
+}
+
+priv fn svc_wr_block_boxes(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let first: u32 = wire.get_u32_le(in_bytes, 0u64)
+    let max_u32: u32 = wire.get_u32_le(in_bytes, 4u64)
+    let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / marrow.BLOCK_BOX_WIRE_BYTES
+    let req_boxes: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+    let out_max: u64 = (out_cap.to_u64() - 4u64) / marrow.BLOCK_BOX_WIRE_BYTES
+    let f_buf: [f32; 192] = [0.0f32; 192]
+    let raw_buf: [u8; 768] = [0u8; 768]
+    // Probe one extra box past out_max when req_boxes > out_max so insufficient out_cap fails with TOO_SMALL.
+    if req_boxes > out_max {
+        let probe_first: u64 = first.to_u64() + out_max
+        if probe_first <= 0xFFFF_FFFFu64 {
+            let probe_got: u32 = provide { RuntimeWorldRead(bh) } {
+                marrow.WorldRead.block_boxes(probe_first.to_u32(), mut f_buf[0u64..6u64])
+            }
+            if probe_got > 0u32 {
+                return abi_vtable.SVC_ERR_TOO_SMALL
+            }
+        }
+    }
+    let lim: u64 = if req_boxes < out_max { req_boxes } else { out_max }
+    let done: u64 = 0u64
+    while done < lim {
+        let cur_first: u64 = first.to_u64() + done
+        if cur_first > 0xFFFF_FFFFu64 { break }
+        let rem: u64 = lim - done
+        let take: u64 = if rem < 32u64 { rem } else { 32u64 }
+        let got_u32: u32 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.block_boxes(cur_first.to_u32(), mut f_buf[0u64..take * 6u64])
+        }
+        let got: u64 = got_u32.to_u64()
+        let floats: u64 = got * 6u64
+        let j: u64 = 0u64
+        while j < floats {
+            wire.put_f32_le(mut raw_buf, j * 4u64, f_buf[j])
+            j += 1u64
+        }
+        if got > 0u64 {
+            let bn: u64 = got * marrow.BLOCK_BOX_WIRE_BYTES
+            sys.SysC.msys_mem_write(out_ptr + 4u64 + done * marrow.BLOCK_BOX_WIRE_BYTES, raw_buf[0u64..bn])
+        }
+        done += got
+        if got < take { break }
+    }
+    let hdr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut hdr, 0u64, done.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    (4u64 + done * marrow.BLOCK_BOX_WIRE_BYTES).to_i32()
+}
+
+priv fn svc_wr_block_state_name(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let state: u32 = wire.get_u32_le(in_bytes, 0u64)
+    let max_u32: u32 = wire.get_u32_le(in_bytes, 4u64)
+    let hard: u64 = marrow.BMOD_MAX_RESP_BYTES - 12u64
+    let rm: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+    let cap: u64 = svc_clamp_resp_cap(max_u32, 12u64, 1u64, out_cap)
+    if cap <= 256u64 {
+        let tmp: [u8; 256] = [0u8; 256]
+        let total: i64 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.block_state_name(state, mut tmp[0u64..cap])
+        }
+        let want: u64 = if total <= 0i64 { 0u64 } else { let tu: u64 = total.to_u64(); if tu < rm { tu } else { rm } }
+        if out_cap.to_u64() < 12u64 + want { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let copy_n: u64 = if total <= 0i64 { 0u64 } else { let tu: u64 = total.to_u64(); if tu < cap { tu } else { cap } }
+        let hdr: [u8; 12] = [0u8; 12]
+        wire.put_i64_le(mut hdr, 0u64, total)
+        wire.put_u32_le(mut hdr, 8u64, copy_n.to_u32())
+        sys.SysC.msys_mem_write(out_ptr, hdr)
+        if copy_n > 0u64 {
+            sys.SysC.msys_mem_write(out_ptr + 12u64, tmp[0u64..copy_n])
+        }
+        return (12u64 + copy_n).to_i32()
+    }
+    let tmp: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let total: i64 = provide { RuntimeWorldRead(bh) } {
+        marrow.WorldRead.block_state_name(state, mut tmp.view_of_mut())
+    }
+    let want: u64 = if total <= 0i64 { 0u64 } else { let tu: u64 = total.to_u64(); if tu < rm { tu } else { rm } }
+    if out_cap.to_u64() < 12u64 + want { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let copy_n: u64 = if total <= 0i64 { 0u64 } else { let tu: u64 = total.to_u64(); if tu < cap { tu } else { cap } }
+    let hdr: [u8; 12] = [0u8; 12]
+    wire.put_i64_le(mut hdr, 0u64, total)
+    wire.put_u32_le(mut hdr, 8u64, copy_n.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    if copy_n > 0u64 {
+        sys.SysC.msys_mem_write(out_ptr + 12u64, tmp.view_of()[0u64..copy_n])
+    }
+    (12u64 + copy_n).to_i32()
+}
+
+priv fn svc_wr_block_state_id(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() < 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let nlen: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+    if nlen != in_bytes.len() - 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let raw: [u8] = in_bytes[4u64..4u64 + nlen]
+    let name: str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => return abi_vtable.SVC_ERR_BAD_ARG,
+    }
+    let res: Option<u32> = provide { RuntimeWorldRead(bh) } {
+        marrow.WorldRead.block_state_id(name)
+    }
+    let .Some(sid) = res else {
+        return svc_reply_u8(out_ptr, out_cap, 0u8)
+    }
+    let out_buf: [u8; 5] = [0u8; 5]
+    out_buf[0u64] = 1u8
+    wire.put_u32_le(mut out_buf, 1u64, sid)
+    svc_reply_bytes(out_ptr, out_cap, out_buf)
+}
+
+priv fn svc_wr_block_break_ticks(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() < 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+    let slot: u32 = wire.get_u32_le(in_bytes, 4u64)
+    let count: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+    if count > (in_bytes.len() - 12u64) / 4u64 || 12u64 + count * 4u64 != in_bytes.len() {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / 4u64
+    if count > hard { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let need: u64 = 4u64 + count * 4u64
+    if out_cap.to_u64() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let st_buf: [u32; 64] = [0u32; 64]
+    let tk_buf: [i32; 64] = [-1i32; 64]
+    let raw_buf: [u8; 256] = [0u8; 256]
+    let done: u64 = 0u64
+    while done < count {
+        let rem: u64 = count - done
+        let take: u64 = if rem < 64u64 { rem } else { 64u64 }
+        let i: u64 = 0u64
+        while i < take {
+            st_buf[i] = wire.get_u32_le(in_bytes, 12u64 + (done + i) * 4u64)
+            i += 1u64
+        }
+        let got_u32: u32 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.block_break_ticks(pid, slot, st_buf[0u64..take], mut tk_buf[0u64..take])
+        }
+        let got: u64 = got_u32.to_u64()
+        let j: u64 = 0u64
+        while j < got {
+            wire.put_i32_le(mut raw_buf, j * 4u64, tk_buf[j])
+            j += 1u64
+        }
+        if got > 0u64 {
+            sys.SysC.msys_mem_write(out_ptr + 4u64 + done * 4u64, raw_buf[0u64..got * 4u64])
+        }
+        done += got
+        if got < take { break }
+    }
+    let hdr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut hdr, 0u64, done.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    (4u64 + done * 4u64).to_i32()
+}
+
+priv fn svc_wr_write_u32_raw(dst_addr: u64, vals: [u32], count: u64) needs { sys.SysC } {
+    let chunk: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < count {
+        let rem: u64 = count - i
+        let batch: u64 = if rem < 64u64 { rem } else { 64u64 }
+        let j: u64 = 0u64
+        while j < batch {
+            wire.put_u32_le(mut chunk, j * 4u64, vals[i + j])
+            j += 1u64
+        }
+        sys.SysC.msys_mem_write(dst_addr + i * 4u64, chunk[0u64..batch * 4u64])
+        i += batch
+    }
+}
+
+priv fn svc_wr_get_blocks_sub(
+    bh: u64,
+    dim: i32,
+    wx: i64,
+    wy: i64,
+    wz: i64,
+    sx: u32,
+    sy: u32,
+    sz: u32,
+    mut scratch: [u32],
+    dst_addr: u64,
+) -> bool needs { sys.SysC } {
+    let sub_vol: u64 = sx.to_u64() * sy.to_u64() * sz.to_u64()
+    let i32_max: i64 = 2_147_483_647i64
+    if wx > i32_max || wy > i32_max || wz > i32_max {
+        let i: u64 = 0u64
+        while i < sub_vol {
+            scratch[i] = marrow.BLOCK_UNLOADED
+            i += 1u64
+        }
+        svc_wr_write_u32_raw(dst_addr, scratch, sub_vol)
+        return true
+    }
+    let got_u32: u32 = provide { RuntimeWorldRead(bh) } {
+        marrow.WorldRead.get_blocks(dim, wx.to_i32(), wy.to_i32(), wz.to_i32(), sx, sy, sz, mut scratch[0u64..sub_vol])
+    }
+    let got: u64 = got_u32.to_u64()
+    if got != sub_vol {
+        return false
+    }
+    svc_wr_write_u32_raw(dst_addr, scratch, sub_vol)
+    true
+}
+
+priv fn svc_wr_get_blocks(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 28u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+    let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+    let y: i32 = wire.get_i32_le(in_bytes, 8u64)
+    let z: i32 = wire.get_i32_le(in_bytes, 12u64)
+    let size_x: u32 = wire.get_u32_le(in_bytes, 16u64)
+    let size_y: u32 = wire.get_u32_le(in_bytes, 20u64)
+    let size_z: u32 = wire.get_u32_le(in_bytes, 24u64)
+    if size_x == 0u32 || size_y == 0u32 || size_z == 0u32 {
+        return svc_reply_u32(out_ptr, out_cap, 0u32)
+    }
+    let sx_u: u64 = size_x.to_u64()
+    let sy_u: u64 = size_y.to_u64()
+    let sz_u: u64 = size_z.to_u64()
+    let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / 4u64
+    let xz: u64 = sx_u * sz_u
+    if xz > hard / sy_u {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let vol: u64 = xz * sy_u
+    let need: u64 = 4u64 + vol * 4u64
+    if out_cap.to_u64() < need {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let x0: i64 = x.to_i64()
+    let y0: i64 = y.to_i64()
+    let z0: i64 = z.to_i64()
+    let hdr: [u8; 4] = [0u8; 4]
+    if vol <= 64u64 {
+        let tmp: [u32; 64] = [marrow.BLOCK_UNLOADED; 64]
+        if !svc_wr_get_blocks_sub(bh, dim, x0, y0, z0, size_x, size_y, size_z, mut tmp, out_ptr + 4u64) {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        wire.put_u32_le(mut hdr, 0u64, vol.to_u32())
+        sys.SysC.msys_mem_write(out_ptr, hdr)
+        return need.to_i32()
+    }
+    let max_cells: u64 = 4096u64
+    let buf_cells: u64 = if vol < max_cells { vol } else { max_cells }
+    let scratch: Vec<u32> = Vec.filled<u32>(buf_cells, marrow.BLOCK_UNLOADED)
+    let written: u64 = 0u64
+    if xz <= max_cells {
+        let step_y: u64 = max_cells / xz
+        let dy: u64 = 0u64
+        while dy < sy_u {
+            let rem_y: u64 = sy_u - dy
+            let take_y: u64 = if rem_y < step_y { rem_y } else { step_y }
+            let sub_vol: u64 = take_y * xz
+            if !svc_wr_get_blocks_sub(bh, dim, x0, y0 + dy.to_i64(), z0, size_x, take_y.to_u32(), size_z, mut scratch.view_of_mut(), out_ptr + 4u64 + written * 4u64) {
+                return svc_reply_u32(out_ptr, out_cap, 0u32)
+            }
+            written += sub_vol
+            dy += take_y
+        }
+    } else if sx_u <= max_cells {
+        let step_z: u64 = max_cells / sx_u
+        let dy: u64 = 0u64
+        while dy < sy_u {
+            let dz: u64 = 0u64
+            while dz < sz_u {
+                let rem_z: u64 = sz_u - dz
+                let take_z: u64 = if rem_z < step_z { rem_z } else { step_z }
+                let sub_vol: u64 = take_z * sx_u
+                if !svc_wr_get_blocks_sub(bh, dim, x0, y0 + dy.to_i64(), z0 + dz.to_i64(), size_x, 1u32, take_z.to_u32(), mut scratch.view_of_mut(), out_ptr + 4u64 + written * 4u64) {
+                    return svc_reply_u32(out_ptr, out_cap, 0u32)
+                }
+                written += sub_vol
+                dz += take_z
+            }
+            dy += 1u64
+        }
+    } else {
+        let dy: u64 = 0u64
+        while dy < sy_u {
+            let dz: u64 = 0u64
+            while dz < sz_u {
+                let dx: u64 = 0u64
+                while dx < sx_u {
+                    let rem_x: u64 = sx_u - dx
+                    let take_x: u64 = if rem_x < max_cells { rem_x } else { max_cells }
+                    if !svc_wr_get_blocks_sub(bh, dim, x0 + dx.to_i64(), y0 + dy.to_i64(), z0 + dz.to_i64(), take_x.to_u32(), 1u32, 1u32, mut scratch.view_of_mut(), out_ptr + 4u64 + written * 4u64) {
+                        return svc_reply_u32(out_ptr, out_cap, 0u32)
+                    }
+                    written += take_x
+                    dx += take_x
+                }
+                dz += 1u64
+            }
+            dy += 1u64
+        }
+    }
+    wire.put_u32_le(mut hdr, 0u64, written.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    (4u64 + written * 4u64).to_i32()
 }
 
 priv fn svc_sim_forced_chunk_count(st: marrow.SimState) -> u64 {

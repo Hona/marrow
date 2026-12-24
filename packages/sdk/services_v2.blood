@@ -1008,6 +1008,93 @@ pub shareable service WorldRead {
     /// `entity_query_box`, `PlayerVitals.target_entity` and the like. An entity spawned by
     /// `WorldWrite.spawn_entity` is not known under its returned id until the host mirrors it.
     fn entity_get(entity: ai.EntityId) -> Option<EntityInfo>
+    /// Writes static `BlockFacts` for `states[i]` into `out[i]` (up to `min(states.len(), out.len())`)
+    /// and returns the number of entries written. Resolves `MOD_BLOCK_STATE_BIT`-tagged mod block
+    /// definition indices (rejecting IDs with bit 31 set). Unknown states receive `flags == 0`.
+    fn block_facts(states: [u32], mut out: [BlockFacts]) -> u32
+    /// Writes collision boxes starting at pool index `first` as six `f32` values per box
+    /// (`min_x, min_y, min_z, max_x, max_y, max_z`, in block units) and returns the number of
+    /// boxes written (`0` when `first` is out of range or `out.len() < 6`).
+    fn block_boxes(first: u32, mut out: [f32]) -> u32
+    /// Writes the canonical UTF-8 name of `state` (`ns:path`, or `ns:path[k=v,...]` with properties
+    /// sorted by name) into `out` and returns the full byte length, or `-1` for an unknown state.
+    /// Pass an empty `out` to query the required length. Resolves `MOD_BLOCK_STATE_BIT`.
+    fn block_state_name(state: u32, mut out: [u8]) -> i64
+    /// Resolves `ns:path` to its default block-state ID, or `ns:path[k=v,...]` (sorted or unsorted
+    /// property order) to its exact block-state ID. Returns `.None` when unknown or malformed.
+    fn block_state_id(name: str) -> Option<u32>
+    /// Writes survival ticks to break each state in `states` using the stack in `slot` (`0..=41`)
+    /// of `player_id` (pass `LOCAL_PLAYER_ID` (`0`) for the local player), standing on the ground
+    /// and out of water per Minecraft `26.4.1` `BlockStateBase.getDestroyProgress`.
+    ///
+    /// Uses each item's registered default `DataComponents.TOOL` rules, per-slot `MAINHAND`
+    /// `MINING_EFFICIENCY` (including Efficiency enchantments) and `BLOCK_BREAK_SPEED` attributes,
+    /// and active Haste, Conduit Power, and Mining Fatigue effects (custom per-stack `TOOL`
+    /// component patches are not reflected). Writes `0` when `hardness == 0.0` (and speed `> 0`),
+    /// `1` when `progress >= 1.0`, `ceil(1.0 / progress)` otherwise, and `-1` when unknown,
+    /// unbreakable, the player/slot is invalid, speed `<= 0`, or the tick count overflows `i32`.
+    fn block_break_ticks(player_id: u32, slot: u32, states: [u32], mut out: [i32]) -> u32
+    /// Writes block-state IDs for `[x..x+size_x) x [y..y+size_y) x [z..z+size_z)` in `dim` into
+    /// `out` with `x` fastest, then `z`, then `y` (`out[((dy * size_z) + dz) * size_x + dx]`).
+    /// Cells in unloaded sections or outside build height receive `BLOCK_UNLOADED` (`0xFFFF_FFFF`).
+    /// Returns the number of cells written, or `0` when any extent is `0`, the volume overflows
+    /// `u32`, or `out` is too small.
+    fn get_blocks(dim: i32, x: i32, y: i32, z: i32, size_x: u32, size_y: u32, size_z: u32, mut out: [u32]) -> u32
+}
+
+/// `BlockFacts.flags` bit 0: state ID exists in the block-state registry (clear for unknown IDs).
+pub const BLOCK_KNOWN: u32 = 1u32
+/// `BlockFacts.flags` bit 1: state contains water (source, flowing, or waterlogged).
+pub const BLOCK_FLUID_WATER: u32 = 2u32
+/// `BlockFacts.flags` bit 2: state contains lava (source or flowing).
+pub const BLOCK_FLUID_LAVA: u32 = 4u32
+/// `BlockFacts.flags` bit 3: state's fluid is a source block (`FluidState.isSource`).
+pub const BLOCK_FLUID_SOURCE: u32 = 8u32
+/// `BlockFacts.flags` bit 4: state can be replaced by block placement (`BlockState.canBeReplaced`).
+pub const BLOCK_REPLACEABLE: u32 = 16u32
+/// `BlockFacts.flags` bit 5: block is a gravity-affected `FallingBlock`.
+pub const BLOCK_FALLS: u32 = 32u32
+/// `BlockFacts.flags` bit 6: state has a block entity (`BlockState.hasBlockEntity`).
+pub const BLOCK_ENTITY: u32 = 64u32
+/// `BlockFacts.flags` bit 7: state requires a matching tool for drops (`requiresCorrectToolForDrops`).
+pub const BLOCK_NEEDS_TOOL: u32 = 128u32
+/// `BlockFacts.flags` bit 8: collision shape depends on position, neighbors, or context; `block_boxes` holds a default sample.
+pub const BLOCK_SHAPE_VARIES: u32 = 256u32
+
+/// Sentinel block-state ID written by `WorldRead.get_blocks` for unloaded sections or coordinates outside build height.
+pub const BLOCK_UNLOADED: u32 = 0xFFFF_FFFFu32
+
+/// Wire byte length of one little-endian encoded `BlockFacts` record (`16` bytes).
+pub const BLOCK_FACTS_WIRE_BYTES: u64 = 16u64
+
+/// Number of `f32` values per collision box returned by `WorldRead.block_boxes` (`6`).
+pub const BLOCK_BOX_FLOATS: u64 = 6u64
+
+/// Wire byte length of one little-endian encoded collision box (`24` bytes).
+pub const BLOCK_BOX_WIRE_BYTES: u64 = 24u64
+
+/// Static facts of one block state sampled once from the frozen registry.
+@derive(Copy, Eq)
+pub struct BlockFacts {
+    /// Bitmask of `BLOCK_*` flags (`0` when the state ID is unknown).
+    pub flags: u32
+    /// Vanilla hardness (destroy speed); negative when unbreakable.
+    pub hardness: f32
+    /// Index of the first collision box for `WorldRead.block_boxes`.
+    pub first_box: u32
+    /// Number of collision boxes starting at `first_box` (`0` for no collision).
+    pub box_count: u32
+}
+
+/// Returns a zeroed `BlockFacts` representing an unknown block state (`flags == 0`).
+@budget(max_heap_allocs: 0)
+pub fn block_facts_empty() -> BlockFacts {
+    BlockFacts {
+        flags: 0u32
+        hardness: 0.0f32
+        first_box: 0u32
+        box_count: 0u32
+    }
 }
 
 /// `PlayerVitals.flags` bit 0: player is touching the ground (`Entity.onGround`).

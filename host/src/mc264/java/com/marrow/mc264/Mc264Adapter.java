@@ -73,6 +73,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.WritableRegistry;
 import net.minecraft.core.particles.ColorParticleOption;
@@ -192,8 +193,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MEM1_FLAG_HAS_PLAYER_NAMES = 1 << 5;
     private static final int MEM1_FLAG_HAS_PLAYER_VITALS = 1 << 6;
     private static final int MEM1_FLAG_HAS_PLAYER_EFFECTS = 1 << 7;
+    private static final int MEM1_FLAG_HAS_PLAYER_MINING = 1 << 8;
     private static final int MEM1_PLAYER_VITALS_HEADER_BYTES = 4;
     private static final int MEM1_PLAYER_EFFECTS_HEADER_BYTES = 4;
+    private static final int MEM1_PLAYER_MINING_HEADER_BYTES = 4;
     private static final int MEM1_PASSENGER_LINK_BYTES = 16;
     private static final int MEM1_HEADER_BYTES = 16;
     private static final int MEM1_PLAYER_BYTES = 64;
@@ -528,8 +531,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.clearEmittedRedstone();
         warnedNonMarrowRedstoneSet = false;
         lastTagsServer = null;
+        lastTagsClientLevel = null;
+        lastToolsServer = null;
+        lastToolsClientLevel = null;
         lastRecipesManager = null;
         clientVcatPublished = false;
+        synchronized (blockFactsPublishLock) {
+            publishedBlockFactsStates = -1;
+            publishedBlockFactsMods = -1;
+            publishedBlockFactsFluidTags = false;
+        }
         Minecraft mc = this.client;
         if (!activeSoundVoices.isEmpty()) {
             SoundManager sm = mc != null ? mc.getSoundManager() : null;
@@ -1127,6 +1138,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             publishEntityMirror(players, mirrorEntities, mirrorBatchBuf, tick, null, null);
             publishPlayerVitals(players, mirrorBatchBuf, tick, null, null, false, crosshair);
             publishPlayerEffects(players, mirrorBatchBuf, tick);
+            if (serverMiningScratch == null) {
+                serverMiningScratch = new Mc264BlockFacts.MiningScratch();
+            }
+            publishPlayerMining(players, mirrorBatchBuf, serverMiningScratch, tick);
             publishPassengerLinks(mirrorBatchBuf, tick);
         } finally {
             mirrorEntities.clear();
@@ -1164,6 +1179,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             publishEntityMirror(clientMirrorPlayers, clientMirrorEntities, clientMirrorBatchBuf, tick, local, fallbackMode);
             publishPlayerVitals(clientMirrorPlayers, clientMirrorBatchBuf, tick, local, fallbackMode, localJump, crosshair);
             publishPlayerEffects(clientMirrorPlayers, clientMirrorBatchBuf, tick);
+            if (clientMiningScratch == null) {
+                clientMiningScratch = new Mc264BlockFacts.MiningScratch();
+            }
+            publishPlayerMining(clientMirrorPlayers, clientMirrorBatchBuf, clientMiningScratch, tick);
         } finally {
             clientMirrorPlayers.clear();
             clientMirrorEntities.clear();
@@ -1536,6 +1555,52 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return runtime.publishEntityMirrorBatch(buf, 0, totalLen);
     }
 
+    private void publishPlayerMining(
+        List<? extends Player> players,
+        byte[] buf,
+        Mc264BlockFacts.MiningScratch scratch,
+        int tick
+    ) {
+        int pCount = Math.min(players.size(), MEM1_MAX_PLAYERS);
+        if (pCount == 0) {
+            return;
+        }
+        int maxEntry = PlayerInvSync.PLAYER_MINING_ENTRY_HEADER_BYTES
+            + PlayerInvSync.PLAYER_TOTAL_SLOTS * PlayerInvSync.PLAYER_MINING_SLOT_BYTES;
+        int pos = MEM1_HEADER_BYTES + MEM1_PLAYER_MINING_HEADER_BYTES;
+        int queued = 0;
+        for (int i = 0; i < pCount; i++) {
+            Player p = players.get(i);
+            if (p == null) {
+                continue;
+            }
+            if (queued > 0 && pos + maxEntry > MEM1_TARGET_BATCH_BYTES) {
+                flushPlayerMiningBatch(buf, pos, queued, tick);
+                pos = MEM1_HEADER_BYTES + MEM1_PLAYER_MINING_HEADER_BYTES;
+                queued = 0;
+            }
+            int w = Mc264BlockFacts.encodePlayerMiningEntry(p, liveEntityId(p.getId()), scratch, buf, pos);
+            if (w > 0) {
+                pos += w;
+                queued++;
+            }
+        }
+        if (queued > 0) {
+            flushPlayerMiningBatch(buf, pos, queued, tick);
+        }
+    }
+
+    private boolean flushPlayerMiningBatch(byte[] buf, int totalLen, int playerCount, int tick) {
+        putLe32(buf, 0, MEM1_MAGIC);
+        putLe16(buf, 4, MEM1_FLAG_HAS_PLAYER_MINING);
+        putLe16(buf, 6, 0);
+        putLe32(buf, 8, 0);
+        putLe32(buf, 12, tick);
+        putLe16(buf, MEM1_HEADER_BYTES, playerCount);
+        putLe16(buf, MEM1_HEADER_BYTES + 2, 0);
+        return runtime.publishEntityMirrorBatch(buf, 0, totalLen);
+    }
+
     private void syncClientPlayerInventory(Player player) {
         if (player == null) {
             return;
@@ -1656,6 +1721,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.remoteSaveTickCounter = 0;
         this.clientMirrorPlayers.clear();
         this.clientMirrorEntities.clear();
+        this.lastTagsClientLevel = null;
+        this.lastToolsClientLevel = null;
         runtime.onDisconnect();
     }
 
@@ -3551,6 +3618,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.setConfig(RenderpearlWorldBridge.CFG_MRHI_ARENA_REGION, ad.worldBridge.ensureSharedArenaConfig());
             }
         }
+        if (ad.runtime.isInitialized()) {
+            ad.publishBlockFactsIfNeeded();
+        }
     }
 
     public static void onClientTick(Minecraft mc) {
@@ -3589,6 +3659,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (vcat != null && ad.runtime.publishVanillaCatalogVcat(vcat)) {
                     ad.clientVcatPublished = true;
                 }
+            }
+        }
+        if (ad.runtime.isInitialized()) {
+            ad.publishBlockFactsIfNeeded();
+            if (remoteOnly && mc.level != null) {
+                ad.publishClientVanillaTagsIfNeeded(mc.level);
+                ad.publishClientToolTableIfNeeded(mc.level);
             }
         }
         ad.syncLocalCrosshair(mc);
@@ -4246,6 +4323,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverPlayerInvGens.clear();
         ad.runtime.playerInvSync().clearAll();
         ad.damageTypeByHash = null;
+        if (ad.runtime.isInitialized()) {
+            ad.publishBlockFactsIfNeeded();
+        }
         Path worldDir = srv.getWorldPath(LevelResource.ROOT);
         ad.runtime.onWorldLoad(worldDir);
     }
@@ -4411,8 +4491,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.client = mc;
         ClientLevel prev = ad.lastClientLevel;
         ad.lastClientLevel = newLevel;
-        if (prev != newLevel && ad.lightPass != null) {
-            ad.lightPass.clearLevel();
+        if (newLevel != prev) {
+            if (ad.lightPass != null) {
+                ad.lightPass.clearLevel();
+            }
+            ad.lastTagsClientLevel = null;
+            ad.lastToolsClientLevel = null;
         }
         if (newLevel == null) {
             if (ad.isClientChunkOwner()
@@ -4877,8 +4961,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final byte[] redstoneActionScratch = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];
     private boolean warnedNonMarrowRedstoneSet;
     private MinecraftServer lastTagsServer;
+    private ClientLevel lastTagsClientLevel;
+    private MinecraftServer lastToolsServer;
+    private ClientLevel lastToolsClientLevel;
     private Object lastRecipesManager;
     private boolean clientVcatPublished;
+    private final Object blockFactsPublishLock = new Object();
+    private volatile int publishedBlockFactsStates = -1;
+    private volatile int publishedBlockFactsMods = -1;
+    private volatile boolean publishedBlockFactsFluidTags;
+    private Mc264BlockFacts.MiningScratch serverMiningScratch;
+    private Mc264BlockFacts.MiningScratch clientMiningScratch;
 
     private static <T> Map<Long, long[]> collectRegistryTags(Registry<T> reg) {
         Map<Long, long[]> out = new HashMap<>();
@@ -4911,26 +5004,103 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return out;
     }
 
-    private void publishVanillaTagsIfNeeded(MinecraftServer srv) {
-        if (srv == null || srv == lastTagsServer || !runtime.isInitialized()) {
-            return;
-        }
+    private boolean publishVanillaTagsFrom(RegistryAccess access) {
         Map<Long, long[]> blocks = collectRegistryTags(BuiltInRegistries.BLOCK);
         Map<Long, long[]> items = collectRegistryTags(BuiltInRegistries.ITEM);
         Map<Long, long[]> fluids = collectRegistryTags(BuiltInRegistries.FLUID);
         Map<Long, long[]> entities = collectRegistryTags(BuiltInRegistries.ENTITY_TYPE);
-        Map<Long, long[]> biomes = srv.registryAccess()
-            .lookup(Registries.BIOME)
-            .map(Mc264Adapter::collectRegistryTags)
-            .orElse(null);
+        Map<Long, long[]> biomes = access != null
+            ? access.lookup(Registries.BIOME).map(Mc264Adapter::collectRegistryTags).orElse(null)
+            : null;
         int total = blocks.size() + items.size() + fluids.size() + entities.size()
             + (biomes != null ? biomes.size() : 0);
         if (total == 0) {
-            return;
+            return false;
         }
         byte[] mtag = HostCoreRuntime.encodeMtagV1(blocks, items, fluids, entities, biomes);
-        if (runtime.publishVanillaTagsMtag(mtag)) {
+        return runtime.publishVanillaTagsMtag(mtag);
+    }
+
+    private void publishVanillaTagsIfNeeded(MinecraftServer srv) {
+        if (srv == null || srv == lastTagsServer || !runtime.isInitialized()) {
+            return;
+        }
+        if (publishVanillaTagsFrom(srv.registryAccess())) {
             lastTagsServer = srv;
+        }
+    }
+
+    private void publishClientVanillaTagsIfNeeded(ClientLevel level) {
+        if (level == null || this.server != null || level == lastTagsClientLevel || !runtime.isInitialized()) {
+            return;
+        }
+        if (BuiltInRegistries.BLOCK.getTags().findAny().isEmpty()) {
+            return;
+        }
+        if (publishVanillaTagsFrom(level.registryAccess())) {
+            lastTagsClientLevel = level;
+        }
+    }
+
+    private void publishBlockFactsIfNeeded() {
+        if (!runtime.isInitialized()) {
+            return;
+        }
+        int stateCount = Block.BLOCK_STATE_REGISTRY.size();
+        if (stateCount <= 0) {
+            return;
+        }
+        int modCount = registeredBlocksByDefId.size();
+        // Vanilla 26.4.1 has 3 fluids (EMPTY, WATER, LAVA); only re-check fluid tags when extra fluids exist.
+        boolean needFluidTags = BuiltInRegistries.FLUID.size() > 3
+            && BuiltInRegistries.FLUID.getTags().findAny().isPresent();
+        if (stateCount == publishedBlockFactsStates
+            && modCount == publishedBlockFactsMods
+            && (!needFluidTags || publishedBlockFactsFluidTags)) {
+            return;
+        }
+        synchronized (blockFactsPublishLock) {
+            stateCount = Block.BLOCK_STATE_REGISTRY.size();
+            modCount = registeredBlocksByDefId.size();
+            boolean fluidTagsBound = BuiltInRegistries.FLUID.getTags().findAny().isPresent();
+            boolean needRefresh = stateCount != publishedBlockFactsStates
+                || modCount != publishedBlockFactsMods
+                || (BuiltInRegistries.FLUID.size() > 3 && fluidTagsBound && !publishedBlockFactsFluidTags);
+            if (!needRefresh || !runtime.isInitialized()) {
+                return;
+            }
+            byte[] mbf1 = Mc264BlockFacts.buildMbf1(registeredBlocksByDefId, fluidTagsBound);
+            if (mbf1 != null && runtime.publishBlockFactsRegion(mbf1)) {
+                publishedBlockFactsStates = stateCount;
+                publishedBlockFactsMods = modCount;
+                publishedBlockFactsFluidTags = fluidTagsBound;
+                runtime.diagnostics().info(
+                    "BLOCK_FACTS_OK",
+                    "Published MBF1=" + mbf1.length + " B (states=" + stateCount + ", modBlocks=" + modCount + ")"
+                );
+            }
+        }
+    }
+
+    private void publishToolTableIfNeeded(MinecraftServer srv) {
+        if (srv == null || srv == lastToolsServer || !runtime.isInitialized()) {
+            return;
+        }
+        byte[] mtl1 = Mc264BlockFacts.buildMtl1();
+        if (mtl1 != null && runtime.publishToolTableRegion(mtl1)) {
+            lastToolsServer = srv;
+            runtime.diagnostics().info("TOOL_TABLE_OK", "Published MTL1=" + mtl1.length + " B");
+        }
+    }
+
+    private void publishClientToolTableIfNeeded(ClientLevel level) {
+        if (level == null || this.server != null || level == lastToolsClientLevel || !runtime.isInitialized()) {
+            return;
+        }
+        byte[] mtl1 = Mc264BlockFacts.buildMtl1();
+        if (mtl1 != null && runtime.publishToolTableRegion(mtl1)) {
+            lastToolsClientLevel = level;
+            runtime.diagnostics().info("TOOL_TABLE_OK", "Published client MTL1=" + mtl1.length + " B");
         }
     }
 
@@ -5053,7 +5223,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.runtime.redstoneMirrorRing();
                 ad.runtime.redstoneActionRing();
             }
+            ad.publishBlockFactsIfNeeded();
             ad.publishVanillaTagsIfNeeded(srv);
+            ad.publishToolTableIfNeeded(srv);
             ad.publishVanillaCatalogAndRecipesIfNeeded(srv);
             ad.syncWatchedRedstone();
             if (ad.runtime.isEntityMirrorActive()) {
@@ -5095,6 +5267,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.warnedNonMarrowRedstoneSet = false;
         ad.hadPublishedWorldProbe = false;
         ad.lastTagsServer = null;
+        ad.lastToolsServer = null;
         ad.lastRecipesManager = null;
         ad.damageTypeByHash = null;
         ad.server = null;

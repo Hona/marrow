@@ -15,6 +15,8 @@ priv const CFG_SHADER_MSFU_HEX: str = "shader.msfu_hex"
 priv const CFG_SHADER_MSFU_REGION: str = "shader.msfu_region"
 priv const CFG_SHADER_BLOCK_STATES_REGION: str = "shader.block_states_region"
 priv const SHADER_BLOCK_STATES_REGION_MAX_BYTES: u64 = 16_777_216u64
+priv const CFG_BLOCK_FACTS_REGION: str = "marrow.block_facts_region"
+priv const CFG_TOOL_TABLE_REGION: str = "marrow.tool_table_region"
 priv const CFG_BLOODSTREAM_GEOM_DRAWN: str = "bloodstream.geom_drawn"
 priv const CFG_HOST_DIAG: str = "host.diag"
 priv const CFG_GL_HOST_SHADOW_ADDR: str = "gl.host_shadow_addr"
@@ -4100,6 +4102,8 @@ priv fn drain_agent_actions(
             && ck != CFG_SHADER_MSFU_REGION
             && ck != CFG_MRHI_ARENA_REGION
             && ck != CFG_SHADER_BLOCK_STATES_REGION
+            && ck != CFG_BLOCK_FACTS_REGION
+            && ck != CFG_TOOL_TABLE_REGION
             && ck != CFG_BLOODSTREAM_GEOM_DRAWN
             && ck != CFG_GL_HOST_SHADOW_ADDR
             && rt_cfg_would_change(ck, cv)
@@ -7656,6 +7660,10 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].mods = default_mod_metas()
     let _cfg_flushed: u32 = flush_mod_configs(core_sl59[0u64].game_dir, mut b_sl62[0u64])
     mod_cfg_reset_session(mut b_sl62[0u64])
+    world_mirror.clear_block_facts(mut core_sl59[0u64].world_mirror)
+    world_mirror.clear_tool_table(mut core_sl59[0u64].world_mirror)
+    world_mirror.clear_block_facts(mut b_sl62[0u64].world_mirror)
+    world_mirror.clear_tool_table(mut b_sl62[0u64].world_mirror)
     if b_sl62[0u64].config.lookup(CFG_SHADER_BLOCK_STATES_REGION).is_some() {
         b_sl62[0u64].config.insert(CFG_SHADER_BLOCK_STATES_REGION.clone(), "")
     }
@@ -9016,6 +9024,84 @@ priv fn rt_apply_shader_block_states_region(
     true
 }
 
+priv fn rt_apply_block_facts_region(
+    mut core: RuntimeCore,
+    val: str,
+) -> bool needs { sys.SysC, RtC } {
+    if val.len() == 0u64 || val == "0" {
+        if core.world_borrowed_to_bridge {
+            let bh: u64 = bridge_handle()
+            if bh != 0u64 {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                defer rt_box_put<HostBridge>(bh, move b_bx)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                world_mirror.clear_block_facts(mut b_sl[0u64].world_mirror)
+            }
+        } else {
+            world_mirror.clear_block_facts(mut core.world_mirror)
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    if addr == 0u64 || len < world_mirror.MBF1_HEADER_BYTES || len > world_mirror.MBF1_MAX_BYTES {
+        return false
+    }
+    let raw_buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut raw_buf.view_of_mut())
+    if core.world_borrowed_to_bridge {
+        let bh: u64 = bridge_handle()
+        if bh == 0u64 {
+            return false
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        return world_mirror.apply_block_facts_mbf1(mut b_sl[0u64].world_mirror, move raw_buf)
+    }
+    world_mirror.apply_block_facts_mbf1(mut core.world_mirror, move raw_buf)
+}
+
+priv fn rt_apply_tool_table_region(
+    mut core: RuntimeCore,
+    val: str,
+) -> bool needs { sys.SysC, RtC } {
+    if val.len() == 0u64 || val == "0" {
+        if core.world_borrowed_to_bridge {
+            let bh: u64 = bridge_handle()
+            if bh != 0u64 {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                defer rt_box_put<HostBridge>(bh, move b_bx)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                world_mirror.clear_tool_table(mut b_sl[0u64].world_mirror)
+            }
+        } else {
+            world_mirror.clear_tool_table(mut core.world_mirror)
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    if addr == 0u64 || len < world_mirror.MTL1_HEADER_BYTES || len > world_mirror.MTL1_MAX_BYTES {
+        return false
+    }
+    let raw_buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut raw_buf.view_of_mut())
+    if core.world_borrowed_to_bridge {
+        let bh: u64 = bridge_handle()
+        if bh == 0u64 {
+            return false
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        return world_mirror.apply_tool_table_mtl1(mut b_sl[0u64].world_mirror, move raw_buf)
+    }
+    world_mirror.apply_tool_table_mtl1(mut core.world_mirror, move raw_buf)
+}
+
 priv fn apply_config_inner(
     mut core: RuntimeCore,
     flags: u64,
@@ -9183,6 +9269,10 @@ priv fn apply_config_inner(
                 val = ""
             }
         }
+    } else if key == CFG_BLOCK_FACTS_REGION {
+        return if rt_apply_block_facts_region(mut core, val) { 0i32 } else { -2i32 }
+    } else if key == CFG_TOOL_TABLE_REGION {
+        return if rt_apply_tool_table_region(mut core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_BLOODSTREAM_GEOM_DRAWN {
         let .Some(drawn) = parse_bool_cfg(val) else {
             return -2i32
@@ -9549,6 +9639,8 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_SHADER_MSFU_REGION
         && key != CFG_MRHI_ARENA_REGION
         && key != CFG_SHADER_BLOCK_STATES_REGION
+        && key != CFG_BLOCK_FACTS_REGION
+        && key != CFG_TOOL_TABLE_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
         && key != CFG_GL_HOST_SHADOW_ADDR
         && rt_cfg_would_change(key, val)
