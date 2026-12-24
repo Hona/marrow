@@ -2,6 +2,8 @@ package com.marrow.probe;
 
 import java.io.*;
 import java.lang.classfile.*;
+import java.lang.classfile.constantpool.ClassEntry;
+import java.lang.classfile.constantpool.PoolEntry;
 import java.lang.classfile.instruction.ConstantInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.NewMultiArrayInstruction;
@@ -29,6 +31,7 @@ public final class BenchProbeSelfTest {
     public static void main(String[] args) throws Throwable {
         Path buildDir = Paths.get(args.length > 0 ? args[0] : "host/build").toAbsolutePath();
         Path jarPath = buildDir.resolve("bench-probe.jar");
+        Path offscreenJar = buildDir.resolve("offscreen-surface.jar");
         Path tmp = Files.createTempDirectory("marrow-probe-test-");
         try {
             testJarManifestAndJava8Classfile(jarPath);
@@ -55,7 +58,12 @@ public final class BenchProbeSelfTest {
             testMissingCompanionJarSkip(tmp);
             testRealPrismClasses();
             testHeadlessGlfwCreateWindowTransform(tmp);
-            testRenderpearlAndSdlHeadlessTransform(tmp);
+            testRenderpearlAndSdlHeadlessTransform(jarPath, offscreenJar, tmp);
+            testKind4LatchAndSdlSuppression(tmp);
+            testRenderpearlVerifyPngFormatsAndLoaderOrder(tmp);
+            testWaitChunksAndRequireSettled(jarPath, tmp);
+            testCameraMotionParsingAndStep(tmp);
+            testOffscreenSurfaceAgent(jarPath, offscreenJar, tmp);
             System.out.println("[BenchProbeSelfTest] ALL " + passed + " CHECKS PASSED");
         } finally {
             try (var s = Files.walk(tmp)) {
@@ -92,7 +100,8 @@ public final class BenchProbeSelfTest {
                     Set<Integer> captureConsts = new HashSet<>();
                     for (MethodModel mm : cm.methods()) {
                         String mn = mm.methodName().stringValue();
-                        if (mn.equals("recordFrame") || mn.equals("onGlfw") || mn.equals("onSdl") || mn.equals("onDisplay")) {
+                        if (mn.equals("recordFrame") || mn.equals("onGlfw") || mn.equals("onSdl") || mn.equals("onDisplay")
+                            || mn.equals("onRenderpearl") || mn.equals("onRenderpearlBlit")) {
                             mm.code().ifPresent(code -> {
                                 for (CodeElement ce : code) {
                                     boolean alloc = ce instanceof NewObjectInstruction
@@ -159,6 +168,29 @@ public final class BenchProbeSelfTest {
         long after = tmb.getThreadAllocatedBytes(tid);
         check(after - before == 0L, "onGlfw/recordFrame allocated bytes: " + (after - before));
         check(BenchProbeAgent.Hook.count == 17000, "count matches 17000, got " + BenchProbeAgent.Hook.count);
+
+        // Also verify ON_PRESENT / ON_BLIT Consumer fast path is zero-allocation (and onSdl is suppressed).
+        check(BenchProbeAgent.Hook.ON_PRESENT != null && BenchProbeAgent.Hook.ON_BLIT != null, "ON_PRESENT/ON_BLIT non-null");
+        Object surf = new Object(), view = new Object();
+        BenchProbeAgent.Hook.init();
+        BenchProbeAgent.Hook.markRenderpearlSeen();
+        BenchProbeAgent.Hook.ON_BLIT.accept(view);
+        BenchProbeAgent.Hook.ON_PRESENT.accept(surf);
+        check(BenchProbeAgent.Hook.state == 6, "state enters measuring Renderpearl (6)");
+        for (int i = 0; i < 12000; i++) {
+            BenchProbeAgent.Hook.ON_BLIT.accept(view);
+            BenchProbeAgent.Hook.onSdl(99L);
+            BenchProbeAgent.Hook.ON_PRESENT.accept(surf);
+        }
+        long b2 = tmb.getThreadAllocatedBytes(tid);
+        for (int i = 0; i < 5000; i++) {
+            BenchProbeAgent.Hook.ON_BLIT.accept(view);
+            BenchProbeAgent.Hook.onSdl(99L);
+            BenchProbeAgent.Hook.ON_PRESENT.accept(surf);
+        }
+        long a2 = tmb.getThreadAllocatedBytes(tid);
+        check(a2 - b2 == 0L, "ON_BLIT/ON_PRESENT/onSdl allocated bytes: " + (a2 - b2));
+        check(BenchProbeAgent.Hook.count == 17000, "Renderpearl count matches 17000, got " + BenchProbeAgent.Hook.count);
     }
 
     private static void testWarmupCountAndJsonFormat(Path tmp) throws Exception {
@@ -244,6 +276,59 @@ public final class BenchProbeSelfTest {
         mFinish.invoke(null);
         String jZero = Files.readString(outZero, StandardCharsets.UTF_8);
         check(jZero.contains("\"min_ms\":null,"), "zero-frame min_ms=null: " + jZero);
+        for (String k : new String[] { "p50_ms", "p95_ms", "p99_ms", "p999_ms", "max_ms", "avg_fps", "med_fps", "p1_low_fps", "p01_low_fps", "first_frame_ms", "sampling_start_ms", "present_hook_kind" }) {
+            check(jZero.contains("\"" + k + "\":null"), "zero-frame " + k + "=null: " + jZero);
+        }
+        check(jZero.contains("\"spikes_gt_16_7ms\":0,") && jZero.contains("\"spikes_gt_33_3ms\":0,") && jZero.contains("\"spikes_gt_100ms\":0,"),
+            "zero-frame spikes=0: " + jZero);
+
+        // Deterministic 10-frame summary metrics, spike thresholds, and unsorted frame_ns preservation.
+        Path outSum = tmp.resolve("summary-det.json");
+        System.setProperty("bench.probe.frames", "10");
+        System.setProperty("bench.probe.out", outSum.toString());
+        BenchProbeAgent.Hook.init();
+        long[] sbuf = (long[]) fSamples.get(null);
+        long[] vals = {
+            10_000_000L, 120_000_000L, 5_000_000L, 16_700_000L, 16_700_001L,
+            33_300_000L, 40_000_000L, 2_000_000L, 4_000_000L, 10_000_000L
+        };
+        System.arraycopy(vals, 0, sbuf, 0, vals.length);
+        BenchProbeAgent.Hook.count = vals.length;
+        mFinish.invoke(null);
+        String jSum = Files.readString(outSum, StandardCharsets.UTF_8);
+        // Sorted (ms): [2, 4, 5, 10, 10, 16.7, 16.700001, 33.3, 40, 120]
+        // >16.7ms: 16.700001, 33.3, 40, 120 -> 4; >33.3ms: 40, 120 -> 2; >100ms: 120 -> 1
+        // Nearest-rank (n=10): p50=idx 4 (10.0), p95=idx 9 (120.0), p99=idx 9 (120.0), p999=idx 9 (120.0)
+        check(jSum.contains("\"spikes_gt_16_7ms\":4,"), "spikes_gt_16_7ms=4: " + jSum);
+        check(jSum.contains("\"spikes_gt_33_3ms\":2,"), "spikes_gt_33_3ms=2: " + jSum);
+        check(jSum.contains("\"spikes_gt_100ms\":1,"), "spikes_gt_100ms=1: " + jSum);
+        check(jSum.contains("\"min_ms\":2.0000,"), "min_ms=2.0000: " + jSum);
+        check(jSum.contains("\"p50_ms\":10.0000,"), "p50_ms=10.0000: " + jSum);
+        check(jSum.contains("\"p95_ms\":120.0000,"), "p95_ms=120.0000: " + jSum);
+        check(jSum.contains("\"p99_ms\":120.0000,"), "p99_ms=120.0000: " + jSum);
+        check(jSum.contains("\"p999_ms\":120.0000,"), "p999_ms=120.0000: " + jSum);
+        check(jSum.contains("\"max_ms\":120.0000,"), "max_ms=120.0000: " + jSum);
+        check(jSum.contains("\"med_fps\":100.00,"), "med_fps=100.00: " + jSum);
+        check(jSum.contains("\"p1_low_fps\":8.33,"), "p1_low_fps=8.33: " + jSum);
+        check(jSum.contains("\"p01_low_fps\":8.33,"), "p01_low_fps=8.33: " + jSum);
+        check(jSum.contains("\"avg_fps\":38.80,"), "avg_fps=38.80: " + jSum);
+        check(jSum.contains("\"frame_ns\":[10000000,120000000,5000000,"), "frame_ns keeps chronological order: " + jSum);
+
+        // Cross-platform RSS / peak RSS check on JDK 25 (with --enable-native-access=ALL-UNNAMED).
+        Matcher mRss = Pattern.compile("\"rss_mb_steady\":([0-9]+\\.[0-9])").matcher(jSum);
+        Matcher mPeak = Pattern.compile("\"rss_mb_peak\":([0-9]+\\.[0-9])").matcher(jSum);
+        String osLow = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (osLow.contains("win") || osLow.contains("linux") || osLow.contains("mac")) {
+            check(mRss.find(), "rss_mb_steady populated on " + osLow + ": " + jSum);
+            check(mPeak.find(), "rss_mb_peak populated on " + osLow + ": " + jSum);
+            double rss = Double.parseDouble(mRss.group(1)), peak = Double.parseDouble(mPeak.group(1));
+            check(rss > 0.0 && peak >= rss, "rss_mb_peak >= rss_mb_steady > 0: " + rss + " / " + peak);
+            if (osLow.contains("win")) {
+                check(Pattern.compile("\"private_mb_steady\":[0-9]+\\.[0-9]").matcher(jSum).find(), "private_mb_steady on Windows: " + jSum);
+            } else if (osLow.contains("mac")) {
+                check(Pattern.compile("\"footprint_mb_peak\":[0-9]+\\.[0-9]").matcher(jSum).find(), "footprint_mb_peak on macOS: " + jSum);
+            }
+        }
         clearProbeProps();
     }
 
@@ -1988,6 +2073,8 @@ public final class BenchProbeSelfTest {
         System.clearProperty("bench.probe.durationMs");
         System.clearProperty("bench.probe.waitChunks");
         System.clearProperty("bench.probe.waitChunksTimeoutMs");
+        System.clearProperty("bench.probe.requireChunksSettled");
+        System.clearProperty("bench.probe.minChunks");
         System.clearProperty("bench.probe.waitWorld");
         System.clearProperty("bench.probe.world");
         System.clearProperty("bench.probe.hideHud");
@@ -1995,6 +2082,10 @@ public final class BenchProbeSelfTest {
         System.clearProperty("bench.probe.camera");
         System.clearProperty("bench.probe.time");
         System.clearProperty("bench.probe.rd");
+        System.clearProperty("bench.probe.panDegPerSec");
+        System.clearProperty("bench.probe.flyVel");
+        System.clearProperty("bench.probe.freezeCamera");
+        System.clearProperty("marrow.probe.terrainPending");
     }
 
     private static byte[] parseAndVerifyPng(byte[] png, int expW, int expH) throws Exception {
@@ -2758,64 +2849,193 @@ public final class BenchProbeSelfTest {
         }
     }
 
-    private static void testRenderpearlAndSdlHeadlessTransform(Path tmp) throws Exception {
+    private static String javaBinPath() {
+        return Paths.get(System.getProperty("java.home"), "bin",
+            System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win") ? "java.exe" : "java").toString();
+    }
+
+    private static Path compileSources25(Path srcRoot, Path clsDir, Map<String, String> relToCode) throws Exception {
+        Files.createDirectories(clsDir);
+        List<String> files = new ArrayList<>();
+        for (Map.Entry<String, String> e : relToCode.entrySet()) {
+            Path p = srcRoot.resolve(e.getKey());
+            Files.createDirectories(p.getParent());
+            Files.writeString(p, e.getValue(), StandardCharsets.UTF_8);
+            files.add(p.toString());
+        }
+        JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
+        check(jc != null, "System JavaCompiler available");
+        List<String> args = new ArrayList<>(List.of("--release", "25", "-d", clsDir.toString()));
+        args.addAll(files);
+        int rc = jc.run(null, null, null, args.toArray(new String[0]));
+        check(rc == 0, "compiled synthetic Java 25 sources into " + clsDir);
+        return clsDir;
+    }
+
+    private static Set<String> classPoolRefs(byte[] bytes) {
+        Set<String> out = new HashSet<>();
+        ClassModel cm = ClassFile.of().parse(bytes);
+        for (PoolEntry pe : cm.constantPool()) {
+            if (pe instanceof ClassEntry ce) out.add(ce.asInternalName());
+        }
+        return out;
+    }
+
+    private static void assertOnlyJavaClassRefsAdded(byte[] orig, byte[] patched, String label, Set<String> extraAllowed) {
+        Set<String> before = classPoolRefs(orig);
+        Set<String> after = classPoolRefs(patched);
+        for (String ref : after) {
+            if (!before.contains(ref) && !ref.startsWith("java/") && !extraAllowed.contains(ref)) {
+                check(false, label + " introduced non-java.* CONSTANT_Class: " + ref);
+            }
+            check(!ref.startsWith("com/marrow/"), label + " must not have com/marrow/* CONSTANT_Class: " + ref);
+        }
+    }
+
+    private static Path findRealMc264Jar() {
+        String env = System.getenv("MARROW_MC_JAR");
+        if (env != null && !env.isBlank()) {
+            Path p = Path.of(env);
+            if (Files.isRegularFile(p)) return p;
+        }
+        String tmpDir = System.getProperty("java.io.tmpdir");
+        if (tmpDir != null && !tmpDir.isBlank()) {
+            Path p = Path.of(tmpDir, "opencode", "mc-26.4.1", "client.jar");
+            if (Files.isRegularFile(p)) return p;
+        }
+        Path prism = prismRoot().resolve("libraries/com/mojang/minecraft/26.4.1/minecraft-26.4.1-client.jar");
+        if (Files.isRegularFile(prism)) return prism;
+        return null;
+    }
+
+    private static void testRenderpearlAndSdlHeadlessTransform(Path jarPath, Path offscreenJar, Path tmp) throws Exception {
         String prevHl = System.getProperty("marrow.headless");
         String prevProbeHl = System.getProperty("marrow.probe.headless");
         try {
-            // 1. Compile synthetic SDLVideo and FrontendGpuSurface + RenderSystem stubs.
-            Path srcDir = Files.createDirectories(tmp.resolve("rp-src"));
-            Path clsDir = Files.createDirectories(tmp.resolve("rp-cls"));
-            Path sdlSrc = srcDir.resolve("org/lwjgl/sdl/SDLVideo.java");
-            Files.createDirectories(sdlSrc.getParent());
-            Files.writeString(sdlSrc, """
-                package org.lwjgl.sdl;
-                import java.nio.ByteBuffer;
-                public final class SDLVideo {
-                    public static long lastFlags;
-                    public static int showCalls;
-                    public static boolean SDL_GL_SwapWindow(long win) { return true; }
-                    public static long SDL_CreateWindow(CharSequence title, int w, int h, long flags) { lastFlags = flags; return 303L; }
-                    public static long SDL_CreateWindow(ByteBuffer title, int w, int h, long flags) { lastFlags = flags; return 404L; }
-                    public static boolean SDL_ShowWindow(long win) { showCalls++; return false; }
-                }
-                """);
-            Path surfSrc = srcDir.resolve("com/mojang/renderpearl/frontend/FrontendGpuSurface.java");
-            Files.createDirectories(surfSrc.getParent());
-            Files.writeString(surfSrc, """
-                package com.mojang.renderpearl.frontend;
-                import java.util.Optional;
-                public class FrontendGpuSurface {
-                    public record Config(int width, int height) {}
-                    public int presents;
-                    public int w = 1280, h = 720;
-                    public Optional<Config> currentConfiguration() { return Optional.of(new Config(w, h)); }
-                    public void present() { presents++; }
-                }
-                """);
-            Path rsSrc = srcDir.resolve("com/mojang/blaze3d/systems/RenderSystem.java");
-            Files.createDirectories(rsSrc.getParent());
-            Files.writeString(rsSrc, """
-                package com.mojang.blaze3d.systems;
-                public final class RenderSystem {
-                    public record Info(String name, String vendorName, String backendName, String driverInfo) {}
-                    public static final class Dev {
-                        public Info getDeviceInfo() { return new Info("Apple M4", "Apple", "Metal", "3.2"); }
+            // 1. Compile synthetic SDLVideo (parent/app loader) and FrontendGpuSurface + RenderSystem (isolated game loader).
+            Path gameCls = compileSources25(tmp.resolve("rp-game-src"), tmp.resolve("rp-game-cls"), Map.of(
+                "com/mojang/renderpearl/api/commands/CommandEncoder.java", """
+                    package com.mojang.renderpearl.api.commands;
+                    public interface CommandEncoder {}
+                    """,
+                "com/mojang/renderpearl/api/textures/GpuTextureView.java", """
+                    package com.mojang.renderpearl.api.textures;
+                    public interface GpuTextureView {}
+                    """,
+                "com/mojang/renderpearl/frontend/FrontendGpuSurface.java", """
+                    package com.mojang.renderpearl.frontend;
+                    import com.mojang.renderpearl.api.commands.CommandEncoder;
+                    import com.mojang.renderpearl.api.textures.GpuTextureView;
+                    import java.util.Optional;
+                    public class FrontendGpuSurface {
+                        public record Config(int width, int height) {}
+                        public int presents, blits;
+                        public int w = 1280, h = 720;
+                        public Runnable onInnerPresent;
+                        public Optional<Config> currentConfiguration() { return Optional.of(new Config(w, h)); }
+                        public void blitFromTexture(CommandEncoder enc, GpuTextureView view) { blits++; }
+                        public void present() {
+                            presents++;
+                            if (onInnerPresent != null) onInnerPresent.run();
+                        }
                     }
-                    public static Dev tryGetDevice() { return new Dev(); }
-                }
-                """);
-            javax.tools.JavaCompiler jc = javax.tools.ToolProvider.getSystemJavaCompiler();
-            check(jc != null, "system JavaCompiler available for Renderpearl/SDL3 test");
-            int rc = jc.run(null, null, null, "--release", "25", "-d", clsDir.toString(),
-                sdlSrc.toString(), surfSrc.toString(), rsSrc.toString());
-            check(rc == 0, "compile synthetic SDLVideo/FrontendGpuSurface/RenderSystem");
+                    """,
+                "com/mojang/blaze3d/systems/RenderSystem.java", """
+                    package com.mojang.blaze3d.systems;
+                    public final class RenderSystem {
+                        public record Info(String name, String vendorName, String backendName, String driverInfo) {}
+                        public static final class Dev {
+                            public Info getDeviceInfo() { return new Info("Apple M4", "Apple", "Metal", "3.2"); }
+                        }
+                        public static Dev tryGetDevice() { return new Dev(); }
+                    }
+                    """
+            ));
+            // App loader also carries an uninitialized RenderSystem (tryGetDevice() == null) and SDLVideo,
+            // plus a Knot-like isolating ClassLoader that rejects ALL non-java.* parent classes.
+            Path appCls = compileSources25(tmp.resolve("rp-app-src"), tmp.resolve("rp-app-cls"), Map.of(
+                "org/lwjgl/sdl/SDLVideo.java", """
+                    package org.lwjgl.sdl;
+                    import java.nio.ByteBuffer;
+                    public final class SDLVideo {
+                        public static long lastFlags;
+                        public static int showCalls;
+                        public static boolean SDL_GL_SwapWindow(long win) { return true; }
+                        public static long SDL_CreateWindow(CharSequence title, int w, int h, long flags) { lastFlags = flags; return 303L; }
+                        public static long SDL_CreateWindow(ByteBuffer title, int w, int h, long flags) { lastFlags = flags; return 404L; }
+                        public static boolean SDL_ShowWindow(long win) { showCalls++; return false; }
+                    }
+                    """,
+                "com/mojang/blaze3d/systems/RenderSystem.java", """
+                    package com.mojang.blaze3d.systems;
+                    public final class RenderSystem {
+                        public static Object tryGetDevice() { return null; }
+                    }
+                    """,
+                "IsoRpMain.java", """
+                    import java.lang.reflect.*;
+                    import java.nio.file.*;
+                    public final class IsoRpMain {
+                        static final class IsolatingLoader extends ClassLoader {
+                            private final Path root;
+                            IsolatingLoader(Path root) { super(null); this.root = root; }
+                            @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                                synchronized (getClassLoadingLock(name)) {
+                                    Class<?> c = findLoadedClass(name);
+                                    if (c == null) {
+                                        if (name.startsWith("java.")) {
+                                            c = ClassLoader.getPlatformClassLoader().loadClass(name);
+                                        } else {
+                                            Path f = root.resolve(name.replace('.', '/') + ".class");
+                                            if (!Files.isRegularFile(f)) {
+                                                throw new ClassNotFoundException("isolated: " + name);
+                                            }
+                                            try {
+                                                byte[] b = Files.readAllBytes(f);
+                                                c = defineClass(name, b, 0, b.length);
+                                            } catch (Exception e) {
+                                                throw new ClassNotFoundException(name, e);
+                                            }
+                                        }
+                                    }
+                                    if (resolve) resolveClass(c);
+                                    return c;
+                                }
+                            }
+                        }
+                        public static void main(String[] args) throws Exception {
+                            IsolatingLoader iso = new IsolatingLoader(Path.of(args[0]));
+                            // Prove isolation rejects BenchProbeAgent$Hook when requested through iso.
+                            try {
+                                iso.loadClass("com.marrow.probe.BenchProbeAgent$Hook");
+                                throw new AssertionError("IsolatingLoader should reject Hook");
+                            } catch (ClassNotFoundException expected) {}
+                            Class<?> surfCls = iso.loadClass("com.mojang.renderpearl.frontend.FrontendGpuSurface");
+                            Class<?> encCls = iso.loadClass("com.mojang.renderpearl.api.commands.CommandEncoder");
+                            Class<?> viewCls = iso.loadClass("com.mojang.renderpearl.api.textures.GpuTextureView");
+                            Object surf = surfCls.getDeclaredConstructor().newInstance();
+                            // Load SDLVideo AFTER FrontendGpuSurface (overwrites swapCl with AppClassLoader)
+                            // and invoke SDL_GL_SwapWindow inside present() (simulating OpenGL GlSurface.present).
+                            Runnable innerSwap = () -> org.lwjgl.sdl.SDLVideo.SDL_GL_SwapWindow(77L);
+                            surfCls.getField("onInnerPresent").set(surf, innerSwap);
+                            Object view = Proxy.newProxyInstance(iso, new Class<?>[] { viewCls }, (p, m, a) -> null);
+                            Method mBlit = surfCls.getMethod("blitFromTexture", encCls, viewCls);
+                            Method mPresent = surfCls.getMethod("present");
+                            for (int i = 0; i < 6; i++) {
+                                mBlit.invoke(surf, null, view);
+                                mPresent.invoke(surf);
+                            }
+                            int presents = (Integer) surfCls.getField("presents").get(surf);
+                            int blits = (Integer) surfCls.getField("blits").get(surf);
+                            if (presents != 6 || blits != 6) throw new AssertionError("counts=" + presents + "/" + blits);
+                            System.out.println("ISO_RP_OK");
+                        }
+                    }
+                    """
+            ));
 
-            byte[] sdlOrig = Files.readAllBytes(clsDir.resolve("org/lwjgl/sdl/SDLVideo.class"));
-            byte[] surfOrig = Files.readAllBytes(clsDir.resolve("com/mojang/renderpearl/frontend/FrontendGpuSurface.class"));
-            byte[] surfCfg = Files.readAllBytes(clsDir.resolve("com/mojang/renderpearl/frontend/FrontendGpuSurface$Config.class"));
-            byte[] rsOrig = Files.readAllBytes(clsDir.resolve("com/mojang/blaze3d/systems/RenderSystem.class"));
-            byte[] rsDev = Files.readAllBytes(clsDir.resolve("com/mojang/blaze3d/systems/RenderSystem$Dev.class"));
-            byte[] rsInfo = Files.readAllBytes(clsDir.resolve("com/mojang/blaze3d/systems/RenderSystem$Info.class"));
+            byte[] sdlOrig = Files.readAllBytes(appCls.resolve("org/lwjgl/sdl/SDLVideo.class"));
+            byte[] surfOrig = Files.readAllBytes(gameCls.resolve("com/mojang/renderpearl/frontend/FrontendGpuSurface.class"));
 
             // 2. Headless SDL3 transform verifies, is idempotent, ORs SDL_WINDOW_HIDDEN (8L), and suppresses SDL_ShowWindow.
             System.setProperty("marrow.headless", "true");
@@ -2825,31 +3045,26 @@ public final class BenchProbeSelfTest {
             check(sdlErrs.isEmpty(), "headless synthetic SDLVideo verifies: " + sdlErrs);
             check(BenchProbeAgent.transformClass("org/lwjgl/sdl/SDLVideo", sdlHl) == null, "headless SDLVideo transform is idempotent");
 
-            // 3. FrontendGpuSurface.present() transform verifies and is idempotent.
+            // 3. FrontendGpuSurface present() + blitFromTexture() transform verifies, is idempotent, and adds only java.* ClassEntries.
             byte[] surfPatched = BenchProbeAgent.transformClass("com/mojang/renderpearl/frontend/FrontendGpuSurface", surfOrig);
             check(surfPatched != null, "transformClass patches FrontendGpuSurface");
-            var surfErrs = ClassFile.of().verify(surfPatched);
-            check(surfErrs.isEmpty(), "synthetic FrontendGpuSurface verifies: " + surfErrs);
+            try (var ucl = new java.net.URLClassLoader(new java.net.URL[] { gameCls.toUri().toURL() }, null)) {
+                ClassHierarchyResolver chr = ClassHierarchyResolver.ofResourceParsing(ucl)
+                    .orElse(ClassHierarchyResolver.defaultResolver());
+                var surfErrs = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(chr)).verify(surfPatched);
+                check(surfErrs.isEmpty(), "synthetic FrontendGpuSurface verifies: " + surfErrs);
+            }
             check(BenchProbeAgent.transformClass("com/mojang/renderpearl/frontend/FrontendGpuSurface", surfPatched) == null,
                 "FrontendGpuSurface transform is idempotent");
+            assertOnlyJavaClassRefsAdded(surfOrig, surfPatched, "synthetic FrontendGpuSurface (BenchProbe)", Set.of());
 
-            Map<String, byte[]> classes = Map.of(
-                "org.lwjgl.sdl.SDLVideo", sdlHl,
-                "com.mojang.renderpearl.frontend.FrontendGpuSurface", surfPatched,
-                "com.mojang.renderpearl.frontend.FrontendGpuSurface$Config", surfCfg,
-                "com.mojang.blaze3d.systems.RenderSystem", rsOrig,
-                "com.mojang.blaze3d.systems.RenderSystem$Dev", rsDev,
-                "com.mojang.blaze3d.systems.RenderSystem$Info", rsInfo
-            );
-            ClassLoader cl = new ClassLoader(BenchProbeSelfTest.class.getClassLoader()) {
+            ClassLoader sdlCl = new ClassLoader(BenchProbeSelfTest.class.getClassLoader()) {
                 @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
-                    byte[] bytes = classes.get(name);
-                    if (bytes != null) return defineClass(name, bytes, 0, bytes.length);
+                    if ("org.lwjgl.sdl.SDLVideo".equals(name)) return defineClass(name, sdlHl, 0, sdlHl.length);
                     throw new ClassNotFoundException(name);
                 }
             };
-
-            Class<?> sdl = cl.loadClass("org.lwjgl.sdl.SDLVideo");
+            Class<?> sdl = sdlCl.loadClass("org.lwjgl.sdl.SDLVideo");
             long w1 = (Long) sdl.getMethod("SDL_CreateWindow", CharSequence.class, int.class, int.class, long.class)
                 .invoke(null, "mc", 1280, 720, 0x10000000L);
             check(w1 == 303L, "SDL_CreateWindow CharSequence returns 303");
@@ -2862,55 +3077,77 @@ public final class BenchProbeSelfTest {
             check(shown, "headless SDL_ShowWindow returns true");
             check(((Integer) sdl.getField("showCalls").get(null)).intValue() == 0, "headless SDL_ShowWindow does not invoke original");
 
-            // 4. End-to-end Renderpearl present() sampling records 1280x720 and Metal DeviceInfo without GL11.
-            Path outJson = tmp.resolve("rp-trial.json");
-            System.setProperty("bench.probe.warmup", "1");
-            System.setProperty("bench.probe.frames", "3");
-            System.setProperty("bench.probe.durationMs", "0");
-            System.setProperty("bench.probe.settleMs", "0");
-            System.setProperty("bench.probe.waitChunks", "false");
-            System.setProperty("bench.probe.waitWorld", "false");
-            System.setProperty("bench.probe.delayFrames", "0");
-            System.setProperty("bench.probe.width", "1280");
-            System.setProperty("bench.probe.height", "720");
-            System.setProperty("bench.probe.out", outJson.toString());
-            System.setProperty("bench.probe.verifyPng", "");
-            System.setProperty("bench.probe.quit", "false");
-            BenchProbeAgent.Hook.init();
-            BenchProbeAgent.Hook.setSwapLoader(cl);
-            Class<?> surfCls = cl.loadClass("com.mojang.renderpearl.frontend.FrontendGpuSurface");
-            Object surf = surfCls.getDeclaredConstructor().newInstance();
-            Method mPresent = surfCls.getMethod("present");
-            for (int i = 0; i < 6; i++) mPresent.invoke(surf);
-            check(((Integer) surfCls.getField("presents").get(surf)).intValue() == 6, "wrapped present() calls original every frame");
-            check(BenchProbeAgent.Hook.state == 5, "Renderpearl trial finishes with state=5, got " + BenchProbeAgent.Hook.state);
-            check(BenchProbeAgent.Hook.count == 3, "Renderpearl trial records 3 frames");
-            String json = Files.readString(outJson);
+            // 4. End-to-end live -javaagent test inside an isolating ClassLoader (simulating KnotClassLoader)
+            //    with nested SDL_GL_SwapWindow and an uninitialized AppClassLoader RenderSystem.
+            Path outJson = tmp.resolve("rp-iso-trial.json");
+            Process proc = new ProcessBuilder(javaBinPath(), "--enable-native-access=ALL-UNNAMED",
+                "-javaagent:" + jarPath,
+                "-Dbench.probe.warmup=1", "-Dbench.probe.frames=3",
+                "-Dbench.probe.durationMs=0", "-Dbench.probe.settleMs=0",
+                "-Dbench.probe.waitChunks=false", "-Dbench.probe.waitWorld=false",
+                "-Dbench.probe.width=1280", "-Dbench.probe.height=720",
+                "-Dbench.probe.out=" + outJson, "-Dbench.probe.quit=false",
+                "-cp", appCls.toString(), "IsoRpMain", gameCls.toString())
+                .redirectErrorStream(true).start();
+            String log = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            int prc = proc.waitFor();
+            check(prc == 0 && log.contains("ISO_RP_OK"), "isolating-loader Renderpearl subprocess OK (rc=" + prc + "): " + log);
+            check(Files.isRegularFile(outJson), "isolating-loader Renderpearl wrote trial.json: " + log);
+            String json = Files.readString(outJson, StandardCharsets.UTF_8);
             check(json.contains("\"gl_width\":1280") && json.contains("\"gl_height\":720"), "Renderpearl viewport read from currentConfiguration(): " + json);
             check(json.contains("\"gl_vendor\":\"Apple\"") && json.contains("\"gl_renderer\":\"Apple M4\"") && json.contains("\"gl_version\":\"Metal 3.2\""),
-                "Renderpearl DeviceInfo captured: " + json);
+                "Renderpearl DeviceInfo captured from isolating loader (skipping null AppClassLoader dev): " + json);
+            check(json.contains("\"present_hook_kind\":4"), "nested SDL swap still latches present_hook_kind=4: " + json);
+            check(json.contains("\"measured_frames\":3"), "isolating-loader recorded 3 frames: " + json);
+            check(Pattern.compile("\"first_frame_ms\":[0-9]+\\.[0-9]{2}").matcher(json).find(), "first_frame_ms emitted: " + json);
+            check(Pattern.compile("\"sampling_start_ms\":[0-9]+\\.[0-9]{2}").matcher(json).find(), "sampling_start_ms emitted: " + json);
 
-            // 5. Real Minecraft 26.4.1 client.jar FrontendGpuSurface.class verification when MARROW_MC_JAR is set.
-            String mcJarEnv = System.getenv("MARROW_MC_JAR");
-            if (mcJarEnv != null && !mcJarEnv.isBlank()) {
-                Path mcJar = Path.of(mcJarEnv);
-                if (Files.isRegularFile(mcJar)) {
-                    try (var ucl = new java.net.URLClassLoader(
-                            new java.net.URL[] { mcJar.toUri().toURL() },
-                            BenchProbeSelfTest.class.getClassLoader());
-                         JarFile jf = new JarFile(mcJar.toFile())) {
-                        var entry = jf.getJarEntry("com/mojang/renderpearl/frontend/FrontendGpuSurface.class");
-                        check(entry != null, "MARROW_MC_JAR contains FrontendGpuSurface.class");
-                        byte[] raw = jf.getInputStream(entry).readAllBytes();
-                        byte[] patched = BenchProbeAgent.transformClass("com/mojang/renderpearl/frontend/FrontendGpuSurface", raw);
-                        check(patched != null, "transforms real 26.4.1 FrontendGpuSurface.class");
-                        ClassHierarchyResolver chr = ClassHierarchyResolver.ofResourceParsing(ucl)
-                            .orElse(ClassHierarchyResolver.defaultResolver())
-                            .orElse(cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(java.lang.constant.ConstantDescs.CD_Object));
-                        var realErrs = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(chr)).verify(patched);
-                        check(realErrs.isEmpty(), "real 26.4.1 FrontendGpuSurface verifies: " + realErrs);
+            // 5. Real Minecraft 26.4.1 client.jar FrontendGpuSurface.class verification when available
+            //    (BenchProbe alone, OffscreenSurface alone, and BOTH agent orders).
+            Path mcJar = findRealMc264Jar();
+            if (mcJar != null) {
+                try (var ucl = new java.net.URLClassLoader(
+                        new java.net.URL[] { mcJar.toUri().toURL() },
+                        BenchProbeSelfTest.class.getClassLoader());
+                     JarFile jf = new JarFile(mcJar.toFile())) {
+                    var entry = jf.getJarEntry("com/mojang/renderpearl/frontend/FrontendGpuSurface.class");
+                    check(entry != null, "client.jar contains FrontendGpuSurface.class");
+                    byte[] raw = jf.getInputStream(entry).readAllBytes();
+                    ClassHierarchyResolver chr = ClassHierarchyResolver.ofResourceParsing(ucl)
+                        .orElse(ClassHierarchyResolver.defaultResolver())
+                        .orElse(cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(java.lang.constant.ConstantDescs.CD_Object));
+                    ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(chr));
+                    String target = "com/mojang/renderpearl/frontend/FrontendGpuSurface";
+                    Set<String> backendRef = Set.of("com/mojang/renderpearl/backend/api/GpuSurfaceBackend");
+
+                    byte[] bpOnly = BenchProbeAgent.transformClass(target, raw);
+                    check(bpOnly != null, "BenchProbe transforms real 26.4.1 FrontendGpuSurface.class");
+                    check(cf.verify(bpOnly).isEmpty(), "real FrontendGpuSurface (BenchProbe) verifies: " + cf.verify(bpOnly));
+                    assertOnlyJavaClassRefsAdded(raw, bpOnly, "real FrontendGpuSurface (BenchProbe)", Set.of());
+
+                    if (Files.isRegularFile(offscreenJar)) {
+                        byte[] offOnly = OffscreenSurfaceAgent.transformClass(target, raw, ucl);
+                        check(offOnly != null, "OffscreenSurface transforms real 26.4.1 FrontendGpuSurface.class");
+                        check(cf.verify(offOnly).isEmpty(), "real FrontendGpuSurface (Offscreen) verifies: " + cf.verify(offOnly));
+                        check(OffscreenSurfaceAgent.transformClass(target, offOnly, ucl) == null, "OffscreenSurface transform is idempotent");
+                        assertOnlyJavaClassRefsAdded(raw, offOnly, "real FrontendGpuSurface (Offscreen)", backendRef);
+
+                        byte[] bpThenOff = OffscreenSurfaceAgent.transformClass(target, bpOnly, ucl);
+                        check(bpThenOff != null && cf.verify(bpThenOff).isEmpty(),
+                            "real FrontendGpuSurface (BenchProbe->Offscreen) verifies");
+                        assertOnlyJavaClassRefsAdded(raw, bpThenOff, "real FrontendGpuSurface (BP->Off)", backendRef);
+
+                        byte[] offThenBp = BenchProbeAgent.transformClass(target, offOnly);
+                        check(offThenBp != null && cf.verify(offThenBp).isEmpty(),
+                            "real FrontendGpuSurface (Offscreen->BenchProbe) verifies");
+                        assertOnlyJavaClassRefsAdded(raw, offThenBp, "real FrontendGpuSurface (Off->BP)", backendRef);
+
+                        System.out.println("[BenchProbeSelfTest] OK real 26.4.1 FrontendGpuSurface verified (raw="
+                            + raw.length + " bp=" + bpOnly.length + " off=" + offOnly.length
+                            + " bp+off=" + bpThenOff.length + " off+bp=" + offThenBp.length + " B)");
+                    } else {
                         System.out.println("[BenchProbeSelfTest] OK real 26.4.1 FrontendGpuSurface verified ("
-                            + raw.length + " -> " + patched.length + " B)");
+                            + raw.length + " -> " + bpOnly.length + " B)");
                     }
                 }
             }
@@ -2918,5 +3155,924 @@ public final class BenchProbeSelfTest {
             if (prevHl == null) System.clearProperty("marrow.headless"); else System.setProperty("marrow.headless", prevHl);
             if (prevProbeHl == null) System.clearProperty("marrow.probe.headless"); else System.setProperty("marrow.probe.headless", prevProbeHl);
         }
+    }
+
+    public static final class FakeSurface {
+        public record Cfg(int width, int height) {}
+        public final int w, h;
+        public FakeSurface(int w, int h) { this.w = w; this.h = h; }
+        public Optional<Cfg> currentConfiguration() { return Optional.of(new Cfg(w, h)); }
+    }
+
+    private static void testKind4LatchAndSdlSuppression(Path tmp) throws Exception {
+        clearProbeProps();
+        try {
+            // 1. With renderpearlSeen=true, onSdl firing before onRenderpearl must NOT double-increment
+            //    delay/boot, must NOT latch kind=2, and must finish cleanly on exact frame with kind=4.
+            Path out = tmp.resolve("kind4-latch.json");
+            System.setProperty("bench.probe.delayFrames", "3");
+            System.setProperty("bench.probe.warmup", "2");
+            System.setProperty("bench.probe.frames", "4");
+            System.setProperty("bench.probe.out", out.toString());
+            System.setProperty("bench.probe.quit", "false");
+            BenchProbeAgent.Hook.setMc(null, null);
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.markRenderpearlSeen();
+            FakeSurface surf = new FakeSurface(640, 360);
+            // Expected total frames: (3 delay + 1 ready) + 2 warmup + 4 measured = 10 frames.
+            for (int i = 0; i < 9; i++) {
+                BenchProbeAgent.Hook.onSdl(123L);
+                BenchProbeAgent.Hook.onRenderpearl(surf);
+                check(!Files.exists(out), "must not double-count onSdl at frame " + i);
+            }
+            BenchProbeAgent.Hook.onSdl(123L);
+            check(!Files.exists(out), "onSdl alone must not trigger final frame");
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            check(Files.isRegularFile(out), "kind=4 trial finished on exact 10th Renderpearl frame");
+            check(BenchProbeAgent.Hook.state == 5, "kind=4 state == 5, got " + BenchProbeAgent.Hook.state);
+            String j = Files.readString(out, StandardCharsets.UTF_8);
+            check(j.contains("\"present_hook_kind\":4"), "present_hook_kind=4: " + j);
+            check(j.contains("\"gl_width\":640") && j.contains("\"gl_height\":360"), "viewport from FakeSurface: " + j);
+
+            // 2. Without markRenderpearlSeen (reset by init()), onSdl still latches kind=2 normally.
+            Path outSdl = tmp.resolve("kind2-sdl.json");
+            System.setProperty("bench.probe.delayFrames", "0");
+            System.setProperty("bench.probe.warmup", "0");
+            System.setProperty("bench.probe.frames", "2");
+            System.setProperty("bench.probe.out", outSdl.toString());
+            BenchProbeAgent.Hook.init();
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onSdl(0L);
+            String js = Files.readString(outSdl, StandardCharsets.UTF_8);
+            check(js.contains("\"present_hook_kind\":2"), "onSdl latches kind=2 when Renderpearl absent: " + js);
+        } finally {
+            clearProbeProps();
+        }
+    }
+
+    private static void testRenderpearlVerifyPngFormatsAndLoaderOrder(Path tmp) throws Exception {
+        clearProbeProps();
+        Path rpCls = compileSources25(tmp.resolve("vpng-rp-src"), tmp.resolve("vpng-rp-cls"), Map.of(
+            "com/mojang/renderpearl/api/GpuFormat.java", """
+                package com.mojang.renderpearl.api;
+                public enum GpuFormat { RGBA8_UNORM, BGRA8_UNORM, RGBA16_FLOAT }
+                """,
+            "com/mojang/renderpearl/api/textures/GpuTexture.java", """
+                package com.mojang.renderpearl.api.textures;
+                import com.mojang.renderpearl.api.GpuFormat;
+                public interface GpuTexture {
+                    int getWidth(int mip);
+                    int getHeight(int mip);
+                    GpuFormat getFormat();
+                }
+                """,
+            "com/mojang/renderpearl/api/textures/GpuTextureView.java", """
+                package com.mojang.renderpearl.api.textures;
+                public interface GpuTextureView { GpuTexture texture(); }
+                """,
+            "com/mojang/renderpearl/api/buffers/GpuBufferSlice.java", """
+                package com.mojang.renderpearl.api.buffers;
+                import java.nio.ByteBuffer;
+                public interface GpuBufferSlice {
+                    interface MappedView extends AutoCloseable {
+                        ByteBuffer data();
+                        @Override void close();
+                    }
+                }
+                """,
+            "com/mojang/renderpearl/api/buffers/GpuBuffer.java", """
+                package com.mojang.renderpearl.api.buffers;
+                public interface GpuBuffer extends AutoCloseable {
+                    GpuBufferSlice.MappedView map(boolean r, boolean w);
+                    @Override void close();
+                }
+                """,
+            "com/mojang/renderpearl/api/commands/GpuFence.java", """
+                package com.mojang.renderpearl.api.commands;
+                public interface GpuFence extends AutoCloseable {
+                    boolean awaitCompletion(long timeoutNs);
+                    @Override void close();
+                }
+                """,
+            "com/mojang/renderpearl/api/commands/CommandEncoder.java", """
+                package com.mojang.renderpearl.api.commands;
+                import com.mojang.renderpearl.api.buffers.GpuBuffer;
+                import com.mojang.renderpearl.api.textures.GpuTexture;
+                public interface CommandEncoder {
+                    void copyTextureToBuffer(GpuTexture tex, GpuBuffer buf, long off, int mip);
+                    GpuFence createFence();
+                    void submit();
+                }
+                """,
+            "com/mojang/renderpearl/api/device/GpuDevice.java", """
+                package com.mojang.renderpearl.api.device;
+                import com.mojang.renderpearl.api.buffers.GpuBuffer;
+                import com.mojang.renderpearl.api.commands.CommandEncoder;
+                import java.util.function.Supplier;
+                public interface GpuDevice {
+                    GpuBuffer createBuffer(Supplier<String> label, int usage, long size);
+                    CommandEncoder createCommandEncoder();
+                }
+                """,
+            "com/mojang/blaze3d/systems/RenderSystem.java", """
+                package com.mojang.blaze3d.systems;
+                import com.mojang.renderpearl.api.GpuFormat;
+                import com.mojang.renderpearl.api.buffers.*;
+                import com.mojang.renderpearl.api.commands.*;
+                import com.mojang.renderpearl.api.device.GpuDevice;
+                import com.mojang.renderpearl.api.textures.*;
+                import java.nio.ByteBuffer;
+                import java.util.function.Supplier;
+                public final class RenderSystem {
+                    public static byte[] nextPixels = new byte[] { 10, 20, 30, 40 };
+                    public static int bufferCreates;
+                    public static GpuTextureView makeView(String fmtName) {
+                        GpuFormat fmt = GpuFormat.valueOf(fmtName);
+                        GpuTexture tex = new GpuTexture() {
+                            public int getWidth(int mip) { return 1; }
+                            public int getHeight(int mip) { return 1; }
+                            public GpuFormat getFormat() { return fmt; }
+                        };
+                        return () -> tex;
+                    }
+                    public static GpuDevice tryGetDevice() {
+                        return new GpuDevice() {
+                            public GpuBuffer createBuffer(Supplier<String> label, int usage, long size) {
+                                bufferCreates++;
+                                ByteBuffer bb = ByteBuffer.allocate((int) size);
+                                bb.put(nextPixels, 0, Math.min(nextPixels.length, (int) size));
+                                bb.rewind();
+                                return new GpuBuffer() {
+                                    public GpuBufferSlice.MappedView map(boolean r, boolean w) {
+                                        return new GpuBufferSlice.MappedView() {
+                                            public ByteBuffer data() { return bb; }
+                                            public void close() {}
+                                        };
+                                    }
+                                    public void close() {}
+                                };
+                            }
+                            public CommandEncoder createCommandEncoder() {
+                                return new CommandEncoder() {
+                                    public void copyTextureToBuffer(GpuTexture t, GpuBuffer b, long o, int m) {}
+                                    public GpuFence createFence() {
+                                        return new GpuFence() {
+                                            public boolean awaitCompletion(long ns) { return true; }
+                                            public void close() {}
+                                        };
+                                    }
+                                    public void submit() {}
+                                };
+                            }
+                        };
+                    }
+                }
+                """
+        ));
+        Path decoyCls = compileSources25(tmp.resolve("vpng-decoy-src"), tmp.resolve("vpng-decoy-cls"), Map.of(
+            "com/mojang/blaze3d/systems/RenderSystem.java",
+            "package com.mojang.blaze3d.systems; public final class RenderSystem { public static Object tryGetDevice() { return null; } }"
+        ));
+        try (var rpCl = new java.net.URLClassLoader(new java.net.URL[] { rpCls.toUri().toURL() }, null);
+             var decoyCl = new java.net.URLClassLoader(new java.net.URL[] { decoyCls.toUri().toURL() }, null)) {
+            Class<?> rs = rpCl.loadClass("com.mojang.blaze3d.systems.RenderSystem");
+            Method makeView = rs.getMethod("makeView", String.class);
+            FakeSurface surf = new FakeSurface(1, 1);
+
+            // 1. RGBA8_UNORM with decoy swapCl (null device) -> uses view's classloader, preserves R=10,G=20,B=30,A=255.
+            Path pRgba = tmp.resolve("rp-rgba.png"), jRgba = tmp.resolve("rp-rgba.json");
+            System.setProperty("bench.probe.warmup", "0");
+            System.setProperty("bench.probe.frames", "1");
+            System.setProperty("bench.probe.quit", "false");
+            System.setProperty("bench.probe.out", jRgba.toString());
+            System.setProperty("bench.probe.verifyPng", pRgba.toString());
+            BenchProbeAgent.Hook.init();
+            setSwapLoaderRaw(decoyCl);
+            BenchProbeAgent.Hook.onRenderpearlBlit(makeView.invoke(null, "RGBA8_UNORM"));
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            check(Files.isRegularFile(pRgba), "RGBA8_UNORM verifyPng written despite decoy swapCl");
+            byte[] dRgba = parseAndVerifyPng(Files.readAllBytes(pRgba), 1, 1);
+            check((dRgba[0] & 0xFF) == 10 && (dRgba[1] & 0xFF) == 20 && (dRgba[2] & 0xFF) == 30 && (dRgba[3] & 0xFF) == 255,
+                "RGBA8_UNORM pixels preserved: " + Arrays.toString(dRgba));
+
+            // 2. BGRA8_UNORM -> swaps R and B (30, 20, 10, 255).
+            Path pBgra = tmp.resolve("rp-bgra.png"), jBgra = tmp.resolve("rp-bgra.json");
+            System.setProperty("bench.probe.out", jBgra.toString());
+            System.setProperty("bench.probe.verifyPng", pBgra.toString());
+            BenchProbeAgent.Hook.init();
+            setSwapLoaderRaw(decoyCl);
+            BenchProbeAgent.Hook.onRenderpearlBlit(makeView.invoke(null, "BGRA8_UNORM"));
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            check(Files.isRegularFile(pBgra), "BGRA8_UNORM verifyPng written");
+            byte[] dBgra = parseAndVerifyPng(Files.readAllBytes(pBgra), 1, 1);
+            check((dBgra[0] & 0xFF) == 30 && (dBgra[1] & 0xFF) == 20 && (dBgra[2] & 0xFF) == 10 && (dBgra[3] & 0xFF) == 255,
+                "BGRA8_UNORM swaps R/B: " + Arrays.toString(dBgra));
+
+            // 3. RGBA16_FLOAT -> rejected cleanly before allocating readback buffer.
+            int beforeCreates = (Integer) rs.getField("bufferCreates").get(null);
+            Path pF16 = tmp.resolve("rp-f16.png"), jF16 = tmp.resolve("rp-f16.json");
+            System.setProperty("bench.probe.out", jF16.toString());
+            System.setProperty("bench.probe.verifyPng", pF16.toString());
+            BenchProbeAgent.Hook.init();
+            setSwapLoaderRaw(decoyCl);
+            Object vF16 = makeView.invoke(null, "RGBA16_FLOAT");
+            String err = captureStderr(() -> {
+                BenchProbeAgent.Hook.onRenderpearlBlit(vF16);
+                BenchProbeAgent.Hook.onRenderpearl(surf);
+                BenchProbeAgent.Hook.onRenderpearl(surf);
+            });
+            check(!Files.exists(pF16), "RGBA16_FLOAT verifyPng skipped");
+            check(err.contains("RGBA16_FLOAT") && err.contains("unsupported"), "clear log for unsupported format: " + err);
+            check(((Integer) rs.getField("bufferCreates").get(null)).intValue() == beforeCreates, "no readback buffer created for RGBA16_FLOAT");
+            check(Files.readString(jF16).contains("\"verify_png_written\":false"), "verify_png_written=false for RGBA16_FLOAT");
+
+            // 4. Defense-in-depth: even if kind != 4, lastBlitView != null routes captureVerifyPng to Renderpearl.
+            Path pDef = tmp.resolve("rp-def.png");
+            System.setProperty("bench.probe.verifyPng", pDef.toString());
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.onRenderpearlBlit(makeView.invoke(null, "RGBA8_UNORM"));
+            var fKind = BenchProbeAgent.Hook.class.getDeclaredField("kind"); fKind.setAccessible(true); fKind.setInt(null, 2);
+            var fW = BenchProbeAgent.Hook.class.getDeclaredField("glW"); fW.setAccessible(true); fW.setInt(null, 1);
+            var fH = BenchProbeAgent.Hook.class.getDeclaredField("glH"); fH.setAccessible(true); fH.setInt(null, 1);
+            var mCap = BenchProbeAgent.Hook.class.getDeclaredMethod("captureVerifyPng"); mCap.setAccessible(true);
+            mCap.invoke(null);
+            check(Files.isRegularFile(pDef), "captureVerifyPng uses Renderpearl when lastBlitView != null even if kind=2");
+        } finally {
+            setSwapLoaderRaw(null);
+            clearProbeProps();
+        }
+    }
+
+    public static final class FakeChunkSource {
+        public volatile int loaded;
+        public int getLoadedChunksCount() { return loaded; }
+    }
+    public static final class FakeChunkLevel {
+        public final FakeChunkSource cs = new FakeChunkSource();
+        public FakeChunkSource getChunkSource() { return cs; }
+    }
+    public static final class FakeLevelRenderer {
+        public volatile boolean allRendered;
+        public volatile int rendered = 42;
+        public boolean hasRenderedAllSections() { return allRendered; }
+        public int countRenderedSections() { return rendered; }
+    }
+    public static final class FakeLevelRenderer264 {
+        public volatile boolean allRendered = true;
+        public boolean hasRenderedAllSections() { return allRendered; }
+    }
+    public static final class FakeLevelExtractor264 {
+        public volatile int rendered = 123;
+        public int countRenderedSections() { return rendered; }
+    }
+    public static final class FakeMcChunks {
+        public static FakeMcChunks INST;
+        public FakeChunkLevel level = new FakeChunkLevel();
+        public Object screen, overlay;
+        public Object levelRenderer = new FakeLevelRenderer();
+        public Object levelExtractor;
+        public static FakeMcChunks getInstance() { return INST; }
+    }
+
+    private static void testWaitChunksAndRequireSettled(Path jarPath, Path tmp) throws Exception {
+        clearProbeProps();
+        try {
+            // 1. parseMinChunks
+            check(BenchProbeAgent.Hook.parseMinChunks(null, 12) == 0, "minChunks null -> 0");
+            check(BenchProbeAgent.Hook.parseMinChunks("  ", 12) == 0, "minChunks blank -> 0");
+            check(BenchProbeAgent.Hook.parseMinChunks("0", 12) == 0, "minChunks 0 -> 0");
+            check(BenchProbeAgent.Hook.parseMinChunks("100", 12) == 100, "minChunks 100 -> 100");
+            check(BenchProbeAgent.Hook.parseMinChunks("auto", 8) == 225, "minChunks auto rd=8 -> 225");
+            check(BenchProbeAgent.Hook.parseMinChunks("auto", 12) == 529, "minChunks auto rd=12 -> 529");
+            check(BenchProbeAgent.Hook.parseMinChunks("AUTO", 64) == 3969, "minChunks auto rd=64 capped at 32 -> 3969");
+            captureStderr(() -> {
+                check(BenchProbeAgent.Hook.parseMinChunks("auto", -1) == 0, "minChunks auto no rd -> 0");
+                check(BenchProbeAgent.Hook.parseMinChunks("-5", 12) == 0, "minChunks -5 -> 0");
+                check(BenchProbeAgent.Hook.parseMinChunks("abc", 12) == 0, "minChunks abc -> 0");
+            });
+
+            // 2. waitChunks=true happy path: respects hasRenderedAllSections, terrainPending, minChunks,
+            //    and resets the 1.5 s quiet window when loaded_chunks changes.
+            FakeMcChunks mc = new FakeMcChunks();
+            FakeLevelRenderer lr = (FakeLevelRenderer) mc.levelRenderer;
+            lr.allRendered = false;
+            lr.rendered = 77;
+            mc.level.cs.loaded = 10;
+            FakeMcChunks.INST = mc;
+            FakeSurface surf = new FakeSurface(320, 240);
+            Path outOk = tmp.resolve("wc-ok.json");
+            System.setProperty("bench.probe.world", "w");
+            System.setProperty("bench.probe.settle", "1");
+            System.setProperty("bench.probe.warmup", "0");
+            System.setProperty("bench.probe.frames", "1");
+            System.setProperty("bench.probe.waitChunks", "true");
+            System.setProperty("bench.probe.requireChunksSettled", "true");
+            System.setProperty("bench.probe.minChunks", "20");
+            System.setProperty("bench.probe.waitChunksTimeoutMs", "10000");
+            System.setProperty("bench.probe.out", outOk.toString());
+            System.setProperty("bench.probe.quit", "false");
+            System.setProperty("marrow.probe.terrainPending", "3");
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.setMc(FakeMcChunks.class.getName(), FakeMcChunks.class.getClassLoader());
+            BenchProbeAgent.Hook.onRenderpearl(surf); // enters state=1, begins chunk wait
+            check(BenchProbeAgent.Hook.state == 1, "enters chunk wait state=1");
+
+            // Flip hasRenderedAll=true while terrainPending=3 and loaded=10 (< 20).
+            lr.allRendered = true;
+            Thread.sleep(60L);
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            check(BenchProbeAgent.Hook.state == 1, "waits while terrainPending > 0");
+
+            System.setProperty("marrow.probe.terrainPending", "0");
+            Thread.sleep(60L);
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            check(BenchProbeAgent.Hook.state == 1, "waits while loaded_chunks < minChunks");
+
+            // Reach minChunks=25, wait 700ms, then bump to 30 to force a quiet-window reset.
+            mc.level.cs.loaded = 25;
+            Thread.sleep(60L);
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            Thread.sleep(700L);
+            mc.level.cs.loaded = 30;
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            // 950ms after bump (1650ms after first 25, < 1500ms after 30): must STILL be waiting!
+            Thread.sleep(950L);
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            check(BenchProbeAgent.Hook.state == 1, "quiet window reset when loaded_chunks changed 25->30");
+
+            // Wait remaining time past 1500ms after bump -> settles and starts sampling.
+            long deadline = System.nanoTime() + 3_000_000_000L;
+            while (BenchProbeAgent.Hook.state == 1 && System.nanoTime() < deadline) {
+                Thread.sleep(60L);
+                BenchProbeAgent.Hook.onRenderpearl(surf);
+            }
+            check(BenchProbeAgent.Hook.state == 6, "settles into sampling state=6, got " + BenchProbeAgent.Hook.state);
+            BenchProbeAgent.Hook.onRenderpearl(surf); // 1 measured frame -> finish
+            check(Files.isRegularFile(outOk), "waitChunks happy path wrote JSON");
+            String jOk = Files.readString(outOk, StandardCharsets.UTF_8);
+            check(jOk.contains("\"chunks_settled\":true"), "chunks_settled=true: " + jOk);
+            check(jOk.contains("\"loaded_chunks\":30"), "loaded_chunks=30: " + jOk);
+            check(jOk.contains("\"rendered_sections\":77"), "rendered_sections=77: " + jOk);
+
+            // 3. MC 26.4+ LevelExtractor.countRenderedSections() fallback when LevelRenderer lacks it.
+            FakeMcChunks mc264 = new FakeMcChunks();
+            mc264.levelRenderer = new FakeLevelRenderer264();
+            mc264.levelExtractor = new FakeLevelExtractor264();
+            mc264.level.cs.loaded = 55;
+            FakeMcChunks.INST = mc264;
+            Path out264 = tmp.resolve("wc-264.json");
+            System.setProperty("bench.probe.waitChunks", "false");
+            System.setProperty("bench.probe.out", out264.toString());
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.setMc(FakeMcChunks.class.getName(), FakeMcChunks.class.getClassLoader());
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            String j264 = Files.readString(out264, StandardCharsets.UTF_8);
+            check(j264.contains("\"loaded_chunks\":55") && j264.contains("\"rendered_sections\":123"),
+                "26.4+ LevelExtractor rendered_sections=123: " + j264);
+
+            // 4. Timeout with requireChunksSettled=false proceeds with chunks_settled=false.
+            FakeMcChunks.INST = mc;
+            lr.allRendered = false;
+            Path outTo = tmp.resolve("wc-timeout-ok.json");
+            System.setProperty("bench.probe.waitChunks", "true");
+            System.setProperty("bench.probe.requireChunksSettled", "false");
+            System.setProperty("bench.probe.waitChunksTimeoutMs", "120");
+            System.setProperty("bench.probe.out", outTo.toString());
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.setMc(FakeMcChunks.class.getName(), FakeMcChunks.class.getClassLoader());
+            captureStderr(() -> {
+                BenchProbeAgent.Hook.onRenderpearl(surf);
+                try { Thread.sleep(200L); } catch (InterruptedException ignored) {}
+                BenchProbeAgent.Hook.onRenderpearl(surf);
+                BenchProbeAgent.Hook.onRenderpearl(surf);
+            });
+            check(Files.isRegularFile(outTo) && Files.readString(outTo).contains("\"chunks_settled\":false"),
+                "timeout with requireChunksSettled=false proceeds and writes chunks_settled=false");
+
+            // 5. Timeout with requireChunksSettled=true rejects trial (state=-1, NO JSON).
+            Path outRej = tmp.resolve("wc-timeout-rej.json");
+            System.setProperty("bench.probe.requireChunksSettled", "true");
+            System.setProperty("bench.probe.out", outRej.toString());
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.setMc(FakeMcChunks.class.getName(), FakeMcChunks.class.getClassLoader());
+            captureStderr(() -> {
+                BenchProbeAgent.Hook.onRenderpearl(surf);
+                try { Thread.sleep(200L); } catch (InterruptedException ignored) {}
+                BenchProbeAgent.Hook.onRenderpearl(surf);
+                BenchProbeAgent.Hook.onRenderpearl(surf);
+            });
+            check(BenchProbeAgent.Hook.state == -1, "timeout with requireChunksSettled=true sets state=-1");
+            check(!Files.exists(outRej), "timeout with requireChunksSettled=true writes NO JSON");
+
+            // 6. Unavailable hook with requireChunksSettled=true rejects trial (state=-1, NO JSON).
+            mc.levelRenderer = new Object(); // lacks hasRenderedAllSections
+            Path outUn = tmp.resolve("wc-unavail-rej.json");
+            System.setProperty("bench.probe.out", outUn.toString());
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.setMc(FakeMcChunks.class.getName(), FakeMcChunks.class.getClassLoader());
+            captureStderr(() -> {
+                BenchProbeAgent.Hook.onRenderpearl(surf);
+                BenchProbeAgent.Hook.onRenderpearl(surf);
+            });
+            check(BenchProbeAgent.Hook.state == -1 && !Files.exists(outUn),
+                "unavailable hook with requireChunksSettled=true rejects without JSON");
+
+            // 7. Subprocess exit code != 0 on requireChunksSettled=true timeout.
+            Path subCls = compileSources(tmp.resolve("sub-wc-src"), tmp.resolve("sub-wc-cls"), Map.of(
+                "org/lwjgl/glfw/GLFW.java", """
+                    package org.lwjgl.glfw;
+                    public final class GLFW {
+                        public static void glfwSwapBuffers(long w) {}
+                        public static void glfwGetFramebufferSize(long w, int[] pw, int[] ph) { pw[0] = 640; ph[0] = 480; }
+                    }
+                    """,
+                "net/minecraft/client/Minecraft.java", """
+                    package net.minecraft.client;
+                    public final class Minecraft {
+                        public static final class LR { public boolean hasRenderedAllSections() { return false; } }
+                        public static final Minecraft INST = new Minecraft();
+                        public Object level = new Object();
+                        public Object screen, overlay;
+                        public LR levelRenderer = new LR();
+                        public static Minecraft getInstance() { return INST; }
+                    }
+                    """,
+                "SubWc.java", """
+                    public final class SubWc {
+                        public static void main(String[] args) throws Exception {
+                            net.minecraft.client.Minecraft.getInstance();
+                            for (int i = 0; i < 40; i++) {
+                                org.lwjgl.glfw.GLFW.glfwSwapBuffers(1L);
+                                Thread.sleep(20L);
+                            }
+                            System.exit(99);
+                        }
+                    }
+                    """
+            ));
+            Path subOut = tmp.resolve("sub-wc.json");
+            Process p = new ProcessBuilder(javaBinPath(), "--enable-native-access=ALL-UNNAMED",
+                "-javaagent:" + jarPath,
+                "-Dbench.probe.world=w", "-Dbench.probe.settle=1",
+                "-Dbench.probe.waitChunks=true", "-Dbench.probe.requireChunksSettled=true",
+                "-Dbench.probe.waitChunksTimeoutMs=100",
+                "-Dbench.probe.warmup=0", "-Dbench.probe.frames=2",
+                "-Dbench.probe.out=" + subOut, "-Dbench.probe.quit=true",
+                "-cp", subCls.toString(), "SubWc")
+                .redirectErrorStream(true).start();
+            String subLog = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            int subRc = p.waitFor();
+            check(subRc == 1 && !Files.exists(subOut), "requireChunksSettled subprocess exits 1 without JSON (rc=" + subRc + "): " + subLog);
+        } finally {
+            FakeMcChunks.INST = null;
+            BenchProbeAgent.Hook.setMc(null, null);
+            clearProbeProps();
+        }
+    }
+
+    public static final class FakeAbilities { public boolean mayfly, flying; }
+    public static final class FakeConn {
+        public int resets;
+        public int aboveGroundTickCount = 50;
+        public void resetPosition() { resets++; }
+    }
+    public static final class FakeSrvChunkCache {
+        public int moves;
+        public void move(FakeMotionPlayer sp) { moves++; }
+    }
+    public static final class FakeSrvLevel {
+        public final FakeSrvChunkCache cs = new FakeSrvChunkCache();
+        public FakeSrvChunkCache getChunkSource() { return cs; }
+    }
+    public static final class FakeMotionPlayer {
+        public final UUID id = UUID.fromString("00000000-0000-0000-0000-000000000001");
+        public final FakeAbilities abilities = new FakeAbilities();
+        public final FakeConn connection = new FakeConn();
+        public final FakeSrvLevel srvLevel = new FakeSrvLevel();
+        public double x, y, z, xo, yo, zo, xOld, yOld, zOld, dx = 9, dy = 9, dz = 9;
+        public float yRot, xRot, yRotO, xRotO, yHeadRot, yHeadRotO, yBodyRot, yBodyRotO;
+        public boolean noPhysics, noGravity;
+        public UUID getUUID() { return id; }
+        public FakeAbilities getAbilities() { return abilities; }
+        public FakeSrvLevel level() { return srvLevel; }
+        public void setNoGravity(boolean v) { noGravity = v; }
+        public void setYRot(float v) { yRot = v; }
+        public void setXRot(float v) { xRot = v; }
+        public void setYHeadRot(float v) { yHeadRot = v; }
+        public void setYBodyRot(float v) { yBodyRot = v; }
+        public void setDeltaMovement(double a, double b, double c) { dx = a; dy = b; dz = c; }
+        public void absSnapTo(double x, double y, double z, float yaw, float pitch) {
+            this.x = x; this.y = y; this.z = z; this.yRot = yaw % 360.0f; this.xRot = pitch;
+        }
+    }
+    public static final class FakePlayerList {
+        public final FakeMotionPlayer sp = new FakeMotionPlayer();
+        public FakeMotionPlayer getPlayer(UUID u) { return sp.id.equals(u) ? sp : null; }
+    }
+    public static final class FakeServer implements java.util.concurrent.Executor {
+        public final FakePlayerList pl = new FakePlayerList();
+        public int executed;
+        public FakePlayerList getPlayerList() { return pl; }
+        @Override public void execute(Runnable r) { executed++; r.run(); }
+    }
+    public static final class FakeMcMotion {
+        public static FakeMcMotion INST;
+        public Object level = new Object(), screen, overlay;
+        public FakeMotionPlayer player = new FakeMotionPlayer();
+        public FakeServer server = new FakeServer();
+        public static FakeMcMotion getInstance() { return INST; }
+        public FakeServer getSingleplayerServer() { return server; }
+    }
+
+    private static void testCameraMotionParsingAndStep(Path tmp) throws Exception {
+        clearProbeProps();
+        try {
+            check(BenchProbeAgent.Hook.parsePanDegPerSec(null) == 0.0, "pan null -> 0");
+            check(BenchProbeAgent.Hook.parsePanDegPerSec("36.5") == 36.5, "pan 36.5");
+            check(BenchProbeAgent.Hook.parsePanDegPerSec("-90") == -90.0, "pan -90");
+            check(BenchProbeAgent.Hook.parseFlyVel(null) == null, "flyVel null");
+            check(BenchProbeAgent.Hook.parseFlyVel("0,0,0") == null, "flyVel zero -> null");
+            check(Arrays.equals(BenchProbeAgent.Hook.parseFlyVel("16, 0, -8.5"), new double[] { 16.0, 0.0, -8.5 }), "flyVel valid");
+            captureStderr(() -> {
+                check(BenchProbeAgent.Hook.parsePanDegPerSec("NaN") == 0.0, "pan NaN -> 0");
+                check(BenchProbeAgent.Hook.parsePanDegPerSec("10f") == 0.0, "pan 10f -> 0");
+                check(BenchProbeAgent.Hook.parsePanDegPerSec("99999") == 0.0, "pan OOB -> 0");
+                check(BenchProbeAgent.Hook.parseFlyVel("1,2") == null, "flyVel 2 parts -> null");
+                check(BenchProbeAgent.Hook.parseFlyVel("1,Infinity,0") == null, "flyVel Inf -> null");
+                check(BenchProbeAgent.Hook.parseFlyVel("1,0x1p0,0") == null, "flyVel hex -> null");
+            });
+
+            var fActive = BenchProbeAgent.Hook.class.getDeclaredField("motionActive"); fActive.setAccessible(true);
+            var fStart = BenchProbeAgent.Hook.class.getDeclaredField("sampleStartNs"); fStart.setAccessible(true);
+            var mStep = BenchProbeAgent.Hook.class.getDeclaredMethod("stepCameraMotion", long.class); mStep.setAccessible(true);
+            FakeSurface surf = new FakeSurface(320, 240);
+
+            // 1. Default static & freezeCamera=true keep motionActive == false (zero per-frame overhead).
+            FakeMcMotion mc = new FakeMcMotion();
+            FakeMcMotion.INST = mc;
+            System.setProperty("bench.probe.world", "w");
+            System.setProperty("bench.probe.settle", "1");
+            System.setProperty("bench.probe.warmup", "0");
+            System.setProperty("bench.probe.frames", "5");
+            System.setProperty("bench.probe.camera", "10,70,-20,45,-10");
+            System.setProperty("bench.probe.freezeCamera", "true");
+            System.setProperty("bench.probe.out", "");
+            System.setProperty("bench.probe.quit", "false");
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.setMc(FakeMcMotion.class.getName(), FakeMcMotion.class.getClassLoader());
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            check(!fActive.getBoolean(null), "freezeCamera=true static keeps motionActive=false");
+            check(mc.player.x == 10.0 && mc.player.y == 70.0 && mc.player.z == -20.0 && mc.player.dx == 0.0, "freezeCamera snaps & zeroes delta");
+            check(mc.player.abilities.flying && mc.player.noGravity && !mc.player.noPhysics, "freezeCamera enables flying/noGravity without noPhysics");
+            check(mc.server.executed == 1 && mc.server.pl.sp.connection.resets == 1, "freezeCamera syncs ServerPlayer once");
+
+            // 2. Deterministic wall-clock pan + flight (exact same pose at t = 2.5 s regardless of frame count).
+            mc = new FakeMcMotion();
+            FakeMcMotion.INST = mc;
+            System.setProperty("bench.probe.freezeCamera", "false");
+            System.setProperty("bench.probe.panDegPerSec", "36");
+            System.setProperty("bench.probe.flyVel", "10,2,-4");
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.setMc(FakeMcMotion.class.getName(), FakeMcMotion.class.getClassLoader());
+            BenchProbeAgent.Hook.onRenderpearl(surf);
+            check(fActive.getBoolean(null), "pan+fly enables motionActive=true");
+            check(mc.player.abilities.flying && mc.player.noPhysics, "flyVel sets flying + noPhysics");
+            long t0 = fStart.getLong(null);
+            mStep.invoke(null, Long.valueOf(t0 + 2_500_000_000L));
+            check(Math.abs(mc.player.x - 35.0) < 1e-6 && Math.abs(mc.player.y - 75.0) < 1e-6 && Math.abs(mc.player.z - (-30.0)) < 1e-6,
+                "flyVel pos at 2.5s: " + mc.player.x + "," + mc.player.y + "," + mc.player.z);
+            check(mc.player.xo == mc.player.x && mc.player.yo == mc.player.y && mc.player.zo == mc.player.z, "xo/yo/zo match pos");
+            check(mc.player.dx == 0.0 && mc.player.dy == 0.0 && mc.player.dz == 0.0, "deltaMovement zeroed");
+            check(Math.abs(mc.player.yRot - 135.0f) < 1e-4f && mc.player.yRotO == mc.player.yRot
+                && mc.player.yHeadRot == mc.player.yRot && mc.player.yHeadRotO == mc.player.yRot,
+                "pan yaw=135 with matching yRotO/yHeadRot: " + mc.player.yRot);
+            check(Math.abs(mc.server.pl.sp.x - 35.0) < 1e-6 && mc.server.pl.sp.srvLevel.cs.moves >= 2
+                && mc.server.pl.sp.connection.aboveGroundTickCount == 0,
+                "ServerPlayer synced and ServerChunkCache.move called");
+        } finally {
+            FakeMcMotion.INST = null;
+            BenchProbeAgent.Hook.setMc(null, null);
+            clearProbeProps();
+        }
+    }
+
+    private static void testOffscreenSurfaceAgent(Path probeJar, Path offscreenJar, Path tmp) throws Exception {
+        check(Files.isRegularFile(offscreenJar), "offscreen-surface.jar exists: " + offscreenJar);
+        try (JarFile jf = new JarFile(offscreenJar.toFile())) {
+            var a = jf.getManifest().getMainAttributes();
+            check("com.marrow.probe.OffscreenSurfaceAgent".equals(a.getValue("Premain-Class")), "offscreen Premain-Class set");
+            Enumeration<JarEntry> en = jf.entries();
+            int clsCount = 0;
+            while (en.hasMoreElements()) {
+                JarEntry je = en.nextElement();
+                if (!je.getName().endsWith(".class")) continue;
+                clsCount++;
+                byte[] b = jf.getInputStream(je).readAllBytes();
+                check(ClassFile.of().verify(b).isEmpty(), je.getName() + " verifies cleanly");
+                for (String ref : classPoolRefs(b)) {
+                    check(!ref.startsWith("com/mojang/"), je.getName() + " must not statically reference " + ref);
+                }
+            }
+            check(clsCount >= 1, "offscreen-surface.jar has classes");
+        }
+
+        // parseInFlight validation (default 2, requires >= 1).
+        check(OffscreenSurfaceAgent.DEFAULT_IN_FLIGHT == 2, "default inFlight == 2");
+        check(OffscreenSurfaceAgent.parseInFlight(null) == 2, "parseInFlight(null) == 2");
+        check(OffscreenSurfaceAgent.parseInFlight("") == 2, "parseInFlight('') == 2");
+        check(OffscreenSurfaceAgent.parseInFlight("1") == 1 && OffscreenSurfaceAgent.parseInFlight("3") == 3, "parseInFlight 1/3");
+        for (String bad : new String[] { "0", "-1", "abc" }) {
+            boolean threw = false;
+            try { OffscreenSurfaceAgent.parseInFlight(bad); } catch (IllegalArgumentException expected) { threw = true; }
+            check(threw, "parseInFlight rejects " + bad);
+        }
+
+        // Compile synthetic Renderpearl backend (with package-private GpuFence impl, like VulkanCommandEncoder$1).
+        Path gameCls = compileSources25(tmp.resolve("off-game-src"), tmp.resolve("off-game-cls"), Map.of(
+            "com/mojang/renderpearl/api/device/SurfaceException.java", """
+                package com.mojang.renderpearl.api.device;
+                public class SurfaceException extends Exception {
+                    public SurfaceException(String msg) { super(msg); }
+                }
+                """,
+            "com/mojang/renderpearl/api/commands/GpuFence.java", """
+                package com.mojang.renderpearl.api.commands;
+                public interface GpuFence extends AutoCloseable {
+                    boolean awaitCompletion(long timeoutNs);
+                    @Override void close();
+                }
+                """,
+            "com/mojang/renderpearl/api/commands/CommandEncoder.java", """
+                package com.mojang.renderpearl.api.commands;
+                public interface CommandEncoder {}
+                """,
+            "com/mojang/renderpearl/api/textures/GpuTextureView.java", """
+                package com.mojang.renderpearl.api.textures;
+                public interface GpuTextureView {}
+                """,
+            "com/mojang/renderpearl/backend/api/CommandEncoderBackend.java", """
+                package com.mojang.renderpearl.backend.api;
+                import com.mojang.renderpearl.api.commands.GpuFence;
+                public interface CommandEncoderBackend {
+                    void submit();
+                    GpuFence createFence();
+                }
+                """,
+            "com/mojang/renderpearl/backend/api/GpuSurfaceBackend.java", """
+                package com.mojang.renderpearl.backend.api;
+                import com.mojang.renderpearl.api.device.SurfaceException;
+                import com.mojang.renderpearl.api.textures.GpuTextureView;
+                public interface GpuSurfaceBackend extends AutoCloseable {
+                    boolean isDXGI();
+                    void configure(String cfg) throws SurfaceException;
+                    boolean isSuboptimal();
+                    void acquireNextTexture() throws SurfaceException;
+                    void blitFromTexture(CommandEncoderBackend enc, GpuTextureView view);
+                    void present();
+                    @Override void close();
+                }
+                """,
+            "com/mojang/renderpearl/frontend/FrontendGpuSurface.java", """
+                package com.mojang.renderpearl.frontend;
+                import com.mojang.renderpearl.api.commands.CommandEncoder;
+                import com.mojang.renderpearl.api.device.SurfaceException;
+                import com.mojang.renderpearl.api.textures.GpuTextureView;
+                import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
+                import com.mojang.renderpearl.backend.api.GpuSurfaceBackend;
+                import java.util.Optional;
+                public class FrontendGpuSurface {
+                    public record Config(int width, int height) {}
+                    private final GpuSurfaceBackend backend;
+                    public FrontendGpuSurface(GpuSurfaceBackend backend) { this.backend = backend; }
+                    public GpuSurfaceBackend backendForTest() { return backend; }
+                    public Optional<Config> currentConfiguration() { return Optional.of(new Config(640, 360)); }
+                    public void acquireNextTexture() throws SurfaceException { backend.acquireNextTexture(); }
+                    public void blitFromTexture(CommandEncoder enc, GpuTextureView view) {
+                        backend.blitFromTexture((CommandEncoderBackend) enc, view);
+                    }
+                    public void present() { backend.present(); }
+                    public void close() { backend.close(); }
+                }
+                """,
+            "fake/FakeBackend.java", """
+                package fake;
+                import com.mojang.renderpearl.api.commands.*;
+                import com.mojang.renderpearl.api.device.SurfaceException;
+                import com.mojang.renderpearl.api.textures.GpuTextureView;
+                import com.mojang.renderpearl.backend.api.*;
+                import java.util.*;
+                public final class FakeBackend implements GpuSurfaceBackend {
+                    public int acquires, blits, presents, closes;
+                    public boolean failConfigure;
+                    public boolean isDXGI() { return true; }
+                    public void configure(String cfg) throws SurfaceException {
+                        if (failConfigure) throw new SurfaceException("boom:" + cfg);
+                    }
+                    public boolean isSuboptimal() { return true; }
+                    public void acquireNextTexture() { acquires++; }
+                    public void blitFromTexture(CommandEncoderBackend enc, GpuTextureView view) { blits++; }
+                    public void present() { presents++; }
+                    public void close() { closes++; }
+                }
+                """,
+            "fake/FakeEncoder.java", """
+                package fake;
+                import com.mojang.renderpearl.api.commands.*;
+                import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
+                import java.util.*;
+                public final class FakeEncoder implements CommandEncoderBackend, CommandEncoder {
+                    public int submitCalls, nextId;
+                    public int failFenceId = -1;
+                    public final List<Integer> awaited = new ArrayList<>();
+                    public final List<Integer> closed = new ArrayList<>();
+                    public void submit() { submitCalls++; }
+                    public GpuFence createFence() {
+                        final int id = ++nextId;
+                        // Package-private anonymous class mirrors VulkanCommandEncoder$1.
+                        return new GpuFence() {
+                            public boolean awaitCompletion(long timeoutNs) {
+                                awaited.add(id);
+                                return id != failFenceId;
+                            }
+                            public void close() { closed.add(id); }
+                        };
+                    }
+                }
+                """
+        ));
+
+        // (a) & (b): direct unit tests for inFlight = 1, 2, 3, no submit(), timeout, close drain, SurfaceException unwrap.
+        try (var ucl = new java.net.URLClassLoader(new java.net.URL[] { gameCls.toUri().toURL() }, null)) {
+            Class<?> cBe = ucl.loadClass("fake.FakeBackend");
+            Class<?> cEnc = ucl.loadClass("fake.FakeEncoder");
+            Class<?> cIface = ucl.loadClass("com.mojang.renderpearl.backend.api.GpuSurfaceBackend");
+            Class<?> cEncIface = ucl.loadClass("com.mojang.renderpearl.backend.api.CommandEncoderBackend");
+            Class<?> cViewIface = ucl.loadClass("com.mojang.renderpearl.api.textures.GpuTextureView");
+            Class<?> cSurfEx = ucl.loadClass("com.mojang.renderpearl.api.device.SurfaceException");
+            Method mAcq = cIface.getMethod("acquireNextTexture");
+            Method mBlit = cIface.getMethod("blitFromTexture", cEncIface, cViewIface);
+            Method mPres = cIface.getMethod("present");
+            Method mClose = cIface.getMethod("close");
+            Method mSub = cIface.getMethod("isSuboptimal");
+            Method mDxgi = cIface.getMethod("isDXGI");
+            Method mCfg = cIface.getMethod("configure", String.class);
+
+            for (int inFlight : new int[] { 1, 2, 3 }) {
+                Object inner = cBe.getDeclaredConstructor().newInstance();
+                Object enc = cEnc.getDeclaredConstructor().newInstance();
+                PrintStream origOut = System.out;
+                ByteArrayOutputStream cap = new ByteArrayOutputStream();
+                Object wrapped;
+                System.setOut(new PrintStream(cap, true, StandardCharsets.UTF_8));
+                try {
+                    wrapped = OffscreenSurfaceAgent.wrap(inner, inFlight);
+                } finally {
+                    System.setOut(origOut);
+                }
+                check(cap.toString(StandardCharsets.UTF_8).contains("[OffscreenSurface] wrapped fake.FakeBackend inFlight=" + inFlight),
+                    "logs wrap line for inFlight=" + inFlight);
+                check(OffscreenSurfaceAgent.wrap(wrapped, inFlight) == wrapped, "wrap is idempotent");
+                check(Boolean.FALSE.equals(mSub.invoke(wrapped)), "isSuboptimal -> false");
+                check(Boolean.TRUE.equals(mDxgi.invoke(wrapped)), "isDXGI delegates -> true");
+
+                @SuppressWarnings("unchecked")
+                List<Integer> awaited = (List<Integer>) cEnc.getField("awaited").get(enc);
+                @SuppressWarnings("unchecked")
+                List<Integer> closed = (List<Integer>) cEnc.getField("closed").get(enc);
+                List<Integer> expected = new ArrayList<>();
+                for (int k = 1; k <= 5; k++) {
+                    mAcq.invoke(wrapped);
+                    mBlit.invoke(wrapped, enc, null);
+                    mPres.invoke(wrapped);
+                    int waitId = k - inFlight + 1;
+                    if (waitId >= 1) expected.add(waitId);
+                    check(awaited.equals(expected), "inFlight=" + inFlight + " frame " + k + " awaited=" + awaited + " exp=" + expected);
+                    check(closed.equals(expected), "inFlight=" + inFlight + " frame " + k + " closed=" + closed + " exp=" + expected);
+                }
+                check(((Integer) cEnc.getField("submitCalls").get(enc)).intValue() == 0, "blitFromTexture MUST NOT call enc.submit()");
+                check(((Integer) cBe.getField("acquires").get(inner)).intValue() == 0, "acquireNextTexture is no-op");
+                check(((Integer) cBe.getField("blits").get(inner)).intValue() == 0, "inner.blitFromTexture skipped");
+                check(((Integer) cBe.getField("presents").get(inner)).intValue() == 0, "inner.present skipped");
+
+                // Add one unpresented pending fence (id=6), then close() -> drains remaining + pending + inner.close().
+                mBlit.invoke(wrapped, enc, null);
+                mClose.invoke(wrapped);
+                check(awaited.equals(List.of(1, 2, 3, 4, 5, 6)) && closed.equals(List.of(1, 2, 3, 4, 5, 6)),
+                    "close() drains all fences for inFlight=" + inFlight + ": " + awaited);
+                check(((Integer) cBe.getField("closes").get(inner)).intValue() == 1, "close() calls inner.close()");
+            }
+
+            // Timeout throws IllegalStateException and still closes the timed-out fence.
+            Object innerT = cBe.getDeclaredConstructor().newInstance();
+            Object encT = cEnc.getDeclaredConstructor().newInstance();
+            cEnc.getField("failFenceId").setInt(encT, 1);
+            Object wrapT = OffscreenSurfaceAgent.wrap(innerT, 2);
+            mBlit.invoke(wrapT, encT, null);
+            mPres.invoke(wrapT); // f1 queued, no wait yet
+            mBlit.invoke(wrapT, encT, null);
+            Throwable timeoutCause = null;
+            try { mPres.invoke(wrapT); } catch (java.lang.reflect.InvocationTargetException ite) { timeoutCause = ite.getCause(); }
+            check(timeoutCause instanceof IllegalStateException && timeoutCause.getMessage().contains("OFFSCREEN_FENCE_NOT_SIGNALED"),
+                "present() throws IllegalStateException on fence timeout, got " + timeoutCause);
+            check(cEnc.getField("closed").get(encT).equals(List.of(1)), "timed-out fence is still closed");
+
+            // Checked SurfaceException is unwrapped directly (not InvocationTargetException/UndeclaredThrowableException).
+            cBe.getField("failConfigure").setBoolean(innerT, true);
+            Throwable cfgCause = null;
+            try { mCfg.invoke(wrapT, "1080p"); } catch (java.lang.reflect.InvocationTargetException ite) { cfgCause = ite.getCause(); }
+            check(cSurfEx.isInstance(cfgCause) && "boom:1080p".equals(cfgCause.getMessage()),
+                "SurfaceException unwrapped cleanly, got " + cfgCause);
+        }
+
+        // (c): Live -javaagent:offscreen-surface.jar + -javaagent:bench-probe.jar inside an isolating ClassLoader.
+        Path appCls = compileSources25(tmp.resolve("off-app-src"), tmp.resolve("off-app-cls"), Map.of(
+            "IsoOffMain.java", """
+                import java.lang.reflect.*;
+                import java.nio.file.*;
+                import java.util.*;
+                public final class IsoOffMain {
+                    static final class IsolatingLoader extends ClassLoader {
+                        private final Path root;
+                        IsolatingLoader(Path root) { super(null); this.root = root; }
+                        @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                            synchronized (getClassLoadingLock(name)) {
+                                Class<?> c = findLoadedClass(name);
+                                if (c == null) {
+                                    if (name.startsWith("java.")) {
+                                        c = ClassLoader.getPlatformClassLoader().loadClass(name);
+                                    } else {
+                                        Path f = root.resolve(name.replace('.', '/') + ".class");
+                                        if (!Files.isRegularFile(f)) throw new ClassNotFoundException("isolated: " + name);
+                                        try {
+                                            byte[] b = Files.readAllBytes(f);
+                                            c = defineClass(name, b, 0, b.length);
+                                        } catch (Exception e) {
+                                            throw new ClassNotFoundException(name, e);
+                                        }
+                                    }
+                                }
+                                if (resolve) resolveClass(c);
+                                return c;
+                            }
+                        }
+                    }
+                    public static void main(String[] args) throws Exception {
+                        IsolatingLoader iso = new IsolatingLoader(Path.of(args[0]));
+                        try {
+                            iso.loadClass("com.marrow.probe.OffscreenSurfaceAgent");
+                            throw new AssertionError("IsolatingLoader should reject OffscreenSurfaceAgent");
+                        } catch (ClassNotFoundException expected) {}
+                        Class<?> cBe = iso.loadClass("fake.FakeBackend");
+                        Class<?> cEnc = iso.loadClass("fake.FakeEncoder");
+                        Class<?> cBeIface = iso.loadClass("com.mojang.renderpearl.backend.api.GpuSurfaceBackend");
+                        Class<?> cEncIface = iso.loadClass("com.mojang.renderpearl.api.commands.CommandEncoder");
+                        Class<?> cViewIface = iso.loadClass("com.mojang.renderpearl.api.textures.GpuTextureView");
+                        Class<?> cSurf = iso.loadClass("com.mojang.renderpearl.frontend.FrontendGpuSurface");
+                        Object inner = cBe.getDeclaredConstructor().newInstance();
+                        Object enc = cEnc.getDeclaredConstructor().newInstance();
+                        Object surf = cSurf.getConstructor(cBeIface).newInstance(inner);
+                        Object stored = cSurf.getMethod("backendForTest").invoke(surf);
+                        if (stored == inner || !Proxy.isProxyClass(stored.getClass())) {
+                            throw new AssertionError("backend was not wrapped by OffscreenSurfaceAgent");
+                        }
+                        Method mAcq = cSurf.getMethod("acquireNextTexture");
+                        Method mBlit = cSurf.getMethod("blitFromTexture", cEncIface, cViewIface);
+                        Method mPres = cSurf.getMethod("present");
+                        for (int i = 0; i < 4; i++) {
+                            mAcq.invoke(surf);
+                            mBlit.invoke(surf, enc, null);
+                            mPres.invoke(surf);
+                        }
+                        if (((Integer) cEnc.getField("submitCalls").get(enc)).intValue() != 0) {
+                            throw new AssertionError("duplicate submit() called!");
+                        }
+                        // Default inFlight=2: after 4 frames, fences 1, 2, 3 awaited.
+                        if (!cEnc.getField("awaited").get(enc).equals(List.of(1, 2, 3))) {
+                            throw new AssertionError("unexpected awaited: " + cEnc.getField("awaited").get(enc));
+                        }
+                        cSurf.getMethod("close").invoke(surf);
+                        if (!cEnc.getField("awaited").get(enc).equals(List.of(1, 2, 3, 4))) {
+                            throw new AssertionError("close did not drain: " + cEnc.getField("awaited").get(enc));
+                        }
+                        System.out.println("ISO_OFF_OK");
+                    }
+                }
+                """
+        ));
+        Path offOut = tmp.resolve("iso-off-trial.json");
+        Process p = new ProcessBuilder(javaBinPath(), "--enable-native-access=ALL-UNNAMED",
+            "-javaagent:" + probeJar, "-javaagent:" + offscreenJar,
+            "-Dbench.probe.warmup=0", "-Dbench.probe.frames=2",
+            "-Dbench.probe.out=" + offOut, "-Dbench.probe.quit=false",
+            "-cp", appCls.toString(), "IsoOffMain", gameCls.toString())
+            .redirectErrorStream(true).start();
+        String log = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        int rc = p.waitFor();
+        check(rc == 0 && log.contains("ISO_OFF_OK") && log.contains("[OffscreenSurface] wrapped fake.FakeBackend inFlight=2"),
+            "isolating-loader OffscreenSurface+BenchProbe subprocess OK (rc=" + rc + "): " + log);
+        check(Files.isRegularFile(offOut) && Files.readString(offOut).contains("\"present_hook_kind\":4"),
+            "combined OffscreenSurface+BenchProbe wrote kind=4 trial.json: " + log);
     }
 }

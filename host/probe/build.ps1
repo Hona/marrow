@@ -12,23 +12,47 @@ $Javac = if ($JdkBin) { Join-Path $JdkBin "javac.exe" } else { "javac" }
 $Java = if ($JdkBin) { Join-Path $JdkBin "java.exe" } else { "java" }
 $Jar = if ($JdkBin) { Join-Path $JdkBin "jar.exe" } else { "jar" }
 
+# "java -version" prints to stderr. Under "Stop", Windows PowerShell 5.1 turns
+# redirected native stderr into a terminating error, so read the banner under "Continue".
+function Get-JavaVersionLine([string]$Exe) {
+    $ErrorActionPreference = "Continue"
+    return (& $Exe -version 2>&1 | ForEach-Object { "$_" } | Select-Object -First 1)
+}
+
+function Get-JavaMajor([string]$VerLine) {
+    if ($VerLine -match '"1\.(\d+)') { return [int]$Matches[1] }
+    if ($VerLine -match '"(\d+)') { return [int]$Matches[1] }
+    if ($VerLine -match '\b(\d+)\.') { return [int]$Matches[1] }
+    return 0
+}
+
+$JdkMajor = Get-JavaMajor (Get-JavaVersionLine $Java)
+
 $ProbeClasses = Join-Path $BuildDir "classes-probe"
+$OffscreenClasses = Join-Path $BuildDir "classes-offscreen"
 $TestClasses = Join-Path $BuildDir "classes-probe-test"
 $SmokeDir = Join-Path $BuildDir "probe-smoke"
 $ProbeJar = Join-Path $BuildDir "bench-probe.jar"
+$OffscreenJar = Join-Path $BuildDir "offscreen-surface.jar"
 $Manifest = Join-Path $BuildDir "PROBE-MANIFEST.MF"
+$OffscreenManifest = Join-Path $BuildDir "OFFSCREEN-MANIFEST.MF"
 
-foreach ($d in @($ProbeClasses, $TestClasses, $SmokeDir)) {
+foreach ($d in @($ProbeClasses, $OffscreenClasses, $TestClasses, $SmokeDir)) {
     if (Test-Path $d) { Remove-Item -Recurse -Force $d }
 }
-if (Test-Path $ProbeJar) { Remove-Item -Force $ProbeJar }
-New-Item -ItemType Directory -Force -Path $ProbeClasses, $TestClasses, $SmokeDir | Out-Null
+foreach ($f in @($ProbeJar, $OffscreenJar)) {
+    if (Test-Path $f) { Remove-Item -Force $f }
+}
+New-Item -ItemType Directory -Force -Path $ProbeClasses, $OffscreenClasses, $TestClasses, $SmokeDir | Out-Null
 
 # 1. Informational LOC summary (matching build.sh) and zero em-dash check
 $AgentSrc = Join-Path $ProbeDir "BenchProbeAgent.java"
+$OffscreenSrc = Join-Path $ProbeDir "OffscreenSurfaceAgent.java"
 $Loc = (Get-Content $AgentSrc).Count
+$OffLoc = (Get-Content $OffscreenSrc).Count
 Write-Output ("  {0,4}  BenchProbeAgent.java (informational)" -f $Loc)
-foreach ($src in @($AgentSrc, (Join-Path $ProbeDir "BenchProbeSelfTest.java"), $MyInvocation.MyCommand.Path)) {
+Write-Output ("  {0,4}  OffscreenSurfaceAgent.java (informational)" -f $OffLoc)
+foreach ($src in @($AgentSrc, $OffscreenSrc, (Join-Path $ProbeDir "BenchProbeSelfTest.java"), $MyInvocation.MyCommand.Path)) {
     $raw = Get-Content -Raw -Encoding Utf8 $src
     if ($raw.Contains([char]0x2014)) { Write-Error "Em dash (U+2014) found in $src"; exit 1 }
 }
@@ -47,12 +71,33 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $Jar --create --file $ProbeJar --manifest $Manifest -C $ProbeClasses .
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+# 2b. Compile OffscreenSurfaceAgent.java (--release 25, zero Minecraft JAR dependency) when JDK >= 25
+if ($JdkMajor -ge 25) {
+    & $Javac --release 25 -Xlint:all -Werror -d $OffscreenClasses $OffscreenSrc
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    @(
+        "Manifest-Version: 1.0"
+        "Premain-Class: com.marrow.probe.OffscreenSurfaceAgent"
+        "Agent-Class: com.marrow.probe.OffscreenSurfaceAgent"
+        "Can-Retransform-Classes: true"
+        ""
+    ) | Set-Content -Encoding Ascii $OffscreenManifest
+    & $Jar --create --file $OffscreenJar --manifest $OffscreenManifest -C $OffscreenClasses .
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} else {
+    Write-Output "[build] skipping offscreen-surface.jar (requires JDK >= 25, found $JdkMajor)"
+}
+
 # 3. Compile and run BenchProbeSelfTest (Java 25 ClassFile.verify + zero-alloc + JSON + real JARs)
-$TestSrc = Join-Path $ProbeDir "BenchProbeSelfTest.java"
-& $Javac --release 25 -Xlint:all -Werror -cp $ProbeJar -d $TestClasses $TestSrc
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $Java -ea -cp "$ProbeJar;$TestClasses" com.marrow.probe.BenchProbeSelfTest $BuildDir
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if ($JdkMajor -ge 25) {
+    $TestSrc = Join-Path $ProbeDir "BenchProbeSelfTest.java"
+    & $Javac --release 25 -Xlint:all -Werror -cp "$ProbeJar;$OffscreenJar" -d $TestClasses $TestSrc
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $Java -ea --enable-native-access=ALL-UNNAMED -cp "$ProbeJar;$OffscreenJar;$TestClasses" com.marrow.probe.BenchProbeSelfTest $BuildDir
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} else {
+    Write-Output "[build] skipping BenchProbeSelfTest (requires JDK >= 25, found $JdkMajor)"
+}
 
 # 4. Live -javaagent smoke test (Java 8 bytecode target) run on Java 25 and Java 21 (if installed)
 $SmokeSrc = Join-Path $SmokeDir "src"
@@ -79,28 +124,28 @@ public final class ProbeSmoke {
 & $Javac --release 8 -Xlint:all,-options -Werror -d $SmokeCls (Join-Path $SmokeSrc "org\lwjgl\glfw\GLFW.java") (Join-Path $SmokeSrc "ProbeSmoke.java")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# "java -version" prints to stderr. Under "Stop", Windows PowerShell 5.1 turns
-# redirected native stderr into a terminating error, so read the banner under "Continue".
-function Get-JavaVersionLine([string]$Exe) {
-    $ErrorActionPreference = "Continue"
-    return (& $Exe -version 2>&1 | ForEach-Object { "$_" } | Select-Object -First 1)
-}
-
 $Runtimes = @($Java)
 $Java21 = if ($PrismRoot) { Join-Path $PrismRoot "java\java-runtime-delta\bin\java.exe" } else { "" }
 if ($Java21 -and (Test-Path $Java21) -and ($Java21 -ne $Java)) { $Runtimes += $Java21 }
 foreach ($rt in $Runtimes) {
     $ver = Get-JavaVersionLine $rt
+    $rtMajor = Get-JavaMajor $ver
+    $extra = @()
+    if ($rtMajor -ge 22) { $extra += "--enable-native-access=ALL-UNNAMED" }
     $trialOut = Join-Path $SmokeDir ("trial-" + [IO.Path]::GetRandomFileName() + ".json")
-    $stdout = (& $rt "-javaagent:$ProbeJar" "-Dbench.probe.warmup=3" "-Dbench.probe.frames=5" "-Dbench.probe.width=640" "-Dbench.probe.height=480" "-Dbench.probe.out=$trialOut" "-Dbench.probe.quit=true" -cp $SmokeCls ProbeSmoke) -join "`n"
+    $stdout = (& $rt @extra "-javaagent:$ProbeJar" "-Dbench.probe.warmup=3" "-Dbench.probe.frames=5" "-Dbench.probe.width=640" "-Dbench.probe.height=480" "-Dbench.probe.out=$trialOut" "-Dbench.probe.quit=true" -cp $SmokeCls ProbeSmoke) -join "`n"
     if ($LASTEXITCODE -ne 0) { Write-Error "Smoke failed on $rt (exit $LASTEXITCODE): $stdout"; exit $LASTEXITCODE }
     if ($stdout -notmatch '\[BenchProbe\] splash_done') { Write-Error "Missing splash_done marker on $rt"; exit 1 }
     $json = Get-Content -Raw -Encoding Utf8 $trialOut | ConvertFrom-Json
-    if ($json.gl_width -ne 1920 -or $json.gl_height -ne 1080 -or $json.frame_ns.Count -ne 5) {
+    if ($json.gl_width -ne 1920 -or $json.gl_height -ne 1080 -or $json.frame_ns.Count -ne 5 -or $json.present_hook_kind -ne 1) {
         Write-Error "Unexpected smoke JSON on $rt : $(Get-Content -Raw $trialOut)"
         exit 1
     }
-    Write-Output "[build] smoke OK ($ver): res=$($json.gl_width)x$($json.gl_height) frames=$($json.frame_ns.Count)"
+    if ($rtMajor -ge 22 -and ($null -eq $json.rss_mb_peak -or $json.rss_mb_peak -le 0)) {
+        Write-Error "Expected positive rss_mb_peak on $rt : $(Get-Content -Raw $trialOut)"
+        exit 1
+    }
+    Write-Output "[build] smoke OK ($ver): res=$($json.gl_width)x$($json.gl_height) frames=$($json.frame_ns.Count) rss_peak=$($json.rss_mb_peak)MB"
 }
 
 # 5. Live named JPMS module smoke test (matches NeoForge ModuleClassLoader on Java 21/25)
@@ -120,8 +165,11 @@ public final class GLFW {
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 foreach ($rt in $Runtimes) {
     $ver = Get-JavaVersionLine $rt
+    $rtMajor = Get-JavaMajor $ver
+    $extra = @()
+    if ($rtMajor -ge 22) { $extra += "--enable-native-access=ALL-UNNAMED" }
     $modTrial = Join-Path $SmokeDir ("trial-jpms-" + [IO.Path]::GetRandomFileName() + ".json")
-    & $rt "-javaagent:$ProbeJar" "-Dbench.probe.warmup=1" "-Dbench.probe.frames=3" "-Dbench.probe.out=$modTrial" "-Dbench.probe.quit=true" --module-path $ModOut -m org.lwjgl.glfw/org.lwjgl.glfw.GLFW
+    & $rt @extra "-javaagent:$ProbeJar" "-Dbench.probe.warmup=1" "-Dbench.probe.frames=3" "-Dbench.probe.out=$modTrial" "-Dbench.probe.quit=true" --module-path $ModOut -m org.lwjgl.glfw/org.lwjgl.glfw.GLFW
     if ($LASTEXITCODE -ne 0) { Write-Error "JPMS smoke failed on $rt (exit $LASTEXITCODE)"; exit $LASTEXITCODE }
     $mj = Get-Content -Raw -Encoding Utf8 $modTrial | ConvertFrom-Json
     if ($mj.gl_width -ne 2560 -or $mj.gl_height -ne 1440 -or $mj.frame_ns.Count -ne 3) { Write-Error "Unexpected JPMS JSON on $rt"; exit 1 }
@@ -129,3 +177,6 @@ foreach ($rt in $Runtimes) {
 }
 
 Write-Output "[build] OK: $ProbeJar ($((Get-Item $ProbeJar).Length) B)"
+if (Test-Path $OffscreenJar) {
+    Write-Output "[build] OK: $OffscreenJar ($((Get-Item $OffscreenJar).Length) B)"
+}
