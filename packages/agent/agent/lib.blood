@@ -3768,175 +3768,6 @@ priv fn handle_wait_request(
     .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
 }
 
-priv const MAX_UI_CAPTURE_DIM: i32 = 16384i32
-priv const MAX_UI_CAPTURE_BYTES: u64 = 256_000_000u64
-
-priv fn capture_ui_png(
-    mut ui_ctx: ui.UiContext,
-    mut gpu_ctx: gpu.GpuPipeline,
-    fb_w: i32,
-    fb_h: i32,
-    rx: i32,
-    ry: i32,
-    rw: i32,
-    rh: i32,
-) -> Vec<u8> needs { gl_api.GlDispatch } {
-    if !gpu_ctx.ready
-        || fb_w <= 0i32
-        || fb_h <= 0i32
-        || fb_w > MAX_UI_CAPTURE_DIM
-        || fb_h > MAX_UI_CAPTURE_DIM
-        || rx < 0i32
-        || ry < 0i32
-        || rw <= 0i32
-        || rh <= 0i32
-    {
-        return Vec.new()
-    }
-    if ui.has_pending_draws(ui_ctx) && !ui_ctx.gpu_ready {
-        gpu_ctx.last_error = "UI GPU pipeline is not initialized"
-        return Vec.new()
-    }
-    let byte_len: u64 = rw.to_u64() * rh.to_u64() * 4u64
-    if byte_len == 0u64 || byte_len > MAX_UI_CAPTURE_BYTES {
-        return Vec.new()
-    }
-    let tex: u32 = gl_api.GlDispatch.create_tex2d(
-        fb_w,
-        fb_h,
-        gl_api.GL_RGBA8,
-        gl_api.GL_RGBA,
-        gl_api.GL_UNSIGNED_BYTE,
-        gl_api.GL_NEAREST,
-        gl_api.GL_CLAMP_TO_EDGE,
-    )
-    if tex == 0u32 {
-        gpu_ctx.last_error = "failed to allocate UI screenshot texture"
-        return Vec.new()
-    }
-    let fbo: u32 = gl_api.GlDispatch.create_fbo(tex, 0u32, 0u32, 0u32)
-    if fbo == 0u32 {
-        gl_api.GlDispatch.delete_tex2d(tex)
-        gpu_ctx.last_error = "failed to allocate UI screenshot framebuffer"
-        return Vec.new()
-    }
-    let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
-    gl_api.GlDispatch.save_state()
-    gl_api.GlDispatch.bind_fbo(fbo, fb_w, fb_h)
-    gl_api.GlDispatch.set_depth_state(0i32, 0i32)
-    gl_api.GlDispatch.set_color_mask(true, true, true, true)
-    gl_api.GlDispatch.clear_color(0.0f32, 0.0f32, 0.0f32, 0.0f32)
-    ui.flush_gpu_gl(mut ui_ctx)
-    let got: i32 = gl_api.GlDispatch.read_pixels_sync(fbo, rx, ry, rw, rh, mut buf.view_of_mut())
-    gl_api.GlDispatch.restore_state()
-    gl_api.GlDispatch.delete_fbo(fbo)
-    gl_api.GlDispatch.delete_tex2d(tex)
-    if got < 0i32 || got.to_u64() != byte_len {
-        gpu_ctx.last_error = "UI screenshot RGBA8 readback failed"
-        return Vec.new()
-    }
-    unpremultiply_rgba8_in_place(mut buf.view_of_mut())
-    video.encode_png_frame(rw.to_u32(), rh.to_u32(), buf.view_of(), true)
-}
-
-priv fn unpremultiply_channel_u8(c: u8, a: u8) -> u8 {
-    let au: u32 = a.to_u32()
-    let v: u32 = (c.to_u32() * 255u32 + (au >> 1u32)) / au
-    if v >= 255u32 { 255u8 } else { v.to_u8() }
-}
-
-priv fn unpremultiply_rgba8_in_place(mut rgba: [u8]) {
-    let n: u64 = rgba.len()
-    let i: u64 = 0u64
-    while n - i >= 4u64 {
-        let a: u8 = rgba[i + 3u64]
-        if a > 0u8 && a < 255u8 {
-            rgba[i] = unpremultiply_channel_u8(rgba[i], a)
-            rgba[i + 1u64] = unpremultiply_channel_u8(rgba[i + 1u64], a)
-            rgba[i + 2u64] = unpremultiply_channel_u8(rgba[i + 2u64], a)
-        }
-        i += 4u64
-    }
-}
-
-priv fn handle_screenshot_request(
-    frame: wire.HostFrame,
-    mut ui_ctx: ui.UiContext,
-    mut gpu_ctx: gpu.GpuPipeline,
-    query: [u8],
-) -> std.bytes.Bytes needs { gl_api.GlDispatch } {
-    let default_stage: [u8] = "final"
-    let stage_key: [u8] = "stage"
-    let stage_raw: [u8] = match find_query_param_bytes(query, stage_key) {
-        .Some(v) => v,
-        .None => default_stage,
-    }
-    let stage_dec: std.bytes.Bytes = url_decode_query(stage_raw)
-    let stage: [u8] = if stage_dec.len() == 0u64 { default_stage } else { stage_dec.view_of() }
-    let is_final: bool = eq_str_bytes("final", stage)
-    let is_world: bool = eq_str_bytes("world", stage)
-    let is_ui: bool = eq_str_bytes("ui", stage)
-    if !is_final && !is_world && !is_ui {
-        return build_json_response(400u16, "{\"error\":\"bad_stage\"}")
-    }
-
-    let main_fbo: u32 = wire.get_u32_le(frame.bytes, wire.HF_MAIN_FBO_ID)
-    if main_fbo == 0u32 && gpu_ctx.wrap_fbo != 0u32 {
-        main_fbo = gpu_ctx.wrap_fbo
-    }
-    let fbo: u32 = if is_world && gpu_ctx.snapshot_fbo != 0u32 {
-        gpu_ctx.snapshot_fbo
-    } else {
-        main_fbo
-    }
-
-    let fb_w: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_WIDTH)
-    let fb_h: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_HEIGHT)
-    if fb_w <= 0i32 { fb_w = gpu_ctx.width }
-    if fb_h <= 0i32 { fb_h = gpu_ctx.height }
-
-    let rx: i32 = 0i32
-    let ry: i32 = 0i32
-    let rw: i32 = fb_w
-    let rh: i32 = fb_h
-
-    let reg_key: [u8] = "region"
-    match find_query_param_bytes(query, reg_key) {
-        .Some(rv) => {
-            if rv.len() > 0u64 {
-                let rstr: str = std.text.from_utf8_lossy(rv)
-                match parse_region_param(rstr) {
-                    .Some((px, py, pw, ph)) => {
-                        rx = px
-                        ry = py
-                        rw = pw
-                        rh = ph
-                    },
-                    .None => return build_json_response(400u16, "{\"error\":\"bad_region\"}"),
-                }
-            }
-        },
-        .None => (),
-    }
-
-    if fb_w <= 0i32 || fb_h <= 0i32 {
-        return build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}")
-    }
-    let .Some((gl_x, gl_y, gl_w, gl_h)) = region_to_gl_rect(rx, ry, rw, rh, fb_w, fb_h) else {
-        return build_json_response(400u16, "{\"error\":\"bad_region\"}")
-    }
-
-    let png: Vec<u8> = if is_ui {
-        capture_ui_png(mut ui_ctx, mut gpu_ctx, fb_w, fb_h, gl_x, gl_y, gl_w, gl_h)
-    } else {
-        gpu.capture_png(mut gpu_ctx, fbo, gl_x, gl_y, gl_w, gl_h)
-    }
-    if png.is_empty() {
-        return build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}")
-    }
-    build_http_response(200u16, "image/png", png.view_of())
-}
-
 priv fn try_park_host_screenshot(
     mut srv: AgentServer,
     frame: wire.HostFrame,
@@ -3955,12 +3786,8 @@ priv fn try_park_host_screenshot(
     if !eq_str_bytes("final", stage) && !eq_str_bytes("world", stage) {
         return .Some(build_json_response(400u16, "{\"error\":\"bad_stage\"}"))
     }
-    let fb_w: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_WIDTH)
-    let fb_h: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_HEIGHT)
-    if fb_w <= 0i32 || fb_h <= 0i32 {
-        return .Some(build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}"))
-    }
-    let rx: i32 = 0i32; let ry: i32 = 0i32; let rw: i32 = fb_w; let rh: i32 = fb_h
+    let has_reg: bool = false
+    let rx: i32 = 0i32; let ry: i32 = 0i32; let rw: i32 = 0i32; let rh: i32 = 0i32
     let reg_key: [u8] = "region"
     if find_query_param_bytes(query, reg_key) is .Some(rv) {
         if rv.len() > 0u64 {
@@ -3968,11 +3795,22 @@ priv fn try_park_host_screenshot(
             let .Some((px, py, pw, ph)) = parse_region_param(rstr) else {
                 return .Some(build_json_response(400u16, "{\"error\":\"bad_region\"}"))
             }
-            rx = px; ry = py; rw = pw; rh = ph
+            has_reg = true; rx = px; ry = py; rw = pw; rh = ph
         }
+    }
+    let fb_w: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_WIDTH)
+    let fb_h: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_HEIGHT)
+    if fb_w <= 0i32 || fb_h <= 0i32 {
+        return .Some(build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}"))
+    }
+    if !has_reg {
+        rx = 0i32; ry = 0i32; rw = fb_w; rh = fb_h
     }
     if rx < 0i32 || ry < 0i32 || rw <= 0i32 || rh <= 0i32 || rx > fb_w - rw || ry > fb_h - rh {
         return .Some(build_json_response(400u16, "{\"error\":\"bad_region\"}"))
+    }
+    if !srv.host_screenshot_enabled {
+        return .Some(build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}"))
     }
     if srv.pending_shots.len() >= 4u64 {
         return .Some(build_json_response(503u16, "{\"error\":\"screenshot_busy\"}"))
@@ -4053,7 +3891,7 @@ pub fn dispatch_http_request(
     mut gpu_ctx: gpu.GpuPipeline,
     client_id: i32,
     raw_req: [u8],
-) -> Option<Vec<u8>> needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> Option<Vec<u8>> needs { sys.SysC, std.sys.Clock, std.sys.Fs } {
     match dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, client_id, raw_req) {
         .Some(b) => .Some(std.bytes.Bytes.into_vec(move b)),
         .None => .None,
@@ -4067,19 +3905,13 @@ priv fn dispatch_http_bytes(
     mut gpu_ctx: gpu.GpuPipeline,
     client_id: i32,
     raw_req: [u8],
-) -> Option<std.bytes.Bytes> needs { gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> Option<std.bytes.Bytes> needs { std.sys.Clock, std.sys.Fs } {
     let now_ns: u64 = std.sys.Clock.now()
     // Omit dropped_commands here so runtime's enrich_state_http_response supplies live ring drop counts.
     match dispatch_http_core(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, raw_req, false) {
         .Reply(b) => .Some(move b),
         .Parked => .None,
-        .Screenshot(qs, qe) => {
-            if !gpu_ctx.ready && srv.host_screenshot_enabled {
-                try_park_host_screenshot(mut srv, frame, client_id, now_ns, raw_req[qs..qe])
-            } else {
-                .Some(handle_screenshot_request(frame, mut ui_ctx, mut gpu_ctx, raw_req[qs..qe]))
-            }
-        },
+        .Screenshot(qs, qe) => try_park_host_screenshot(mut srv, frame, client_id, now_ns, raw_req[qs..qe]),
         .ModReload(slot, norm_rel) => {
             if norm_rel.len() > 0u64 && !is_confined_no_symlink(srv.game_dir, "dev", norm_rel) {
                 return .Some(build_json_response(403u16, "{\"error\":\"forbidden_path\"}"))
@@ -4359,7 +4191,7 @@ priv fn dispatch_polled_request(
     mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
     got: i32,
-) -> (i32, Option<std.bytes.Bytes>) needs { gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> (i32, Option<std.bytes.Bytes>) needs { std.sys.Clock, std.sys.Fs } {
     let client_id: i32 = srv.cid_buf[0u64].to_i32()
         | (srv.cid_buf[1u64].to_i32() << 8i32)
         | (srv.cid_buf[2u64].to_i32() << 16i32)
@@ -4391,7 +4223,7 @@ pub fn poll_once(
     mut frame: wire.HostFrame,
     mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
-) -> u32 needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> u32 needs { sys.SysC, std.sys.Clock, std.sys.Fs } {
     if !prepare_poll_tick(mut srv, mut frame, mut ui_ctx) {
         return 0u32
     }

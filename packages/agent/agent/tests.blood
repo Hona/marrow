@@ -106,13 +106,6 @@ priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-priv fn mock_gl_no_context() -> std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> {
-    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_uninitialized(0u32)
-    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
-        st.init_error = -1i32
-    })
-    s
-}
 
 priv fn dispatch_http_local(
     mut srv: AgentServer,
@@ -121,7 +114,7 @@ priv fn dispatch_http_local(
     mut gpu_ctx: gpu.GpuPipeline,
     client_id: i32,
     raw_req: [u8],
-) -> Option<Vec<u8>> needs { gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Fs } {
     match dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, client_id, raw_req) {
         .Some(b) => .Some(std.bytes.Bytes.into_vec(move b)),
         .None => .None,
@@ -190,7 +183,7 @@ priv fn poll_once_with_ipc(
     mut frame: wire.HostFrame,
     mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
-) -> u32 needs { MockIpc, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> u32 needs { MockIpc, std.sys.Clock, std.sys.Fs } {
     if !prepare_poll_tick(mut srv, mut frame, mut ui_ctx) {
         return 0u32
     }
@@ -294,7 +287,7 @@ priv fn mock_ipc_exchange(
     mut gpu_ctx: gpu.GpuPipeline,
     client_id: i32,
     req: [u8],
-) -> Vec<u8> needs { MockIpc, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> Vec<u8> needs { MockIpc, std.sys.Clock, std.sys.Fs } {
     mock_ipc_enqueue(s, client_id, req)
     let _n: u32 = poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
     match mock_ipc_take_resp(s, client_id) {
@@ -556,9 +549,7 @@ test "note_loader_trap logs every trap and recompute_quarantined_count stays exa
 }
 
 test "record_log ring wrap past 512 and JSON escaping" {
-    let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
-    defer gl_api.mock_gl_close(move gl_s)
-    provide { gl_api.MockGlDispatch(gl_s), std.sys.Clock.Live, std.sys.SystemFs } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
         let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 40001u32)
         let i: u64 = 0u64
         while i < 600u64 {
@@ -575,7 +566,7 @@ test "record_log ring wrap past 512 and JSON escaping" {
 
         let frame: wire.HostFrame = make_frame()
         let ui_ctx: ui.UiContext = ui.UiContext.new()
-        let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+        let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
 
         // Full ring starts at seq 90 (601 - 512 + 1 = 90).
         let req_all: Vec<u8> = make_req("GET", "/logs", 40001u32, TEST_TOKEN, "", "")
@@ -701,7 +692,7 @@ priv fn send_act(
     mut u: ui.UiContext,
     mut g: gpu.GpuPipeline,
     body: str,
-) -> u16 needs { gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> u16 needs { std.sys.Clock, std.sys.Fs } {
     let req: Vec<u8> = make_req("POST", "/act", 40002u32, TEST_TOKEN, "", body)
     let .Some(resp) = dispatch_http_local(mut s, mut f, mut u, mut g, 0i32, req.view_of()) else {
         return 0u16
@@ -711,13 +702,11 @@ priv fn send_act(
 }
 
 test "POST /act dispatches all actions into server, frame, and ui.UiContext" {
-    let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
-    defer gl_api.mock_gl_close(move gl_s)
-    provide { gl_api.MockGlDispatch(gl_s), std.sys.Clock.Live, std.sys.SystemFs } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
         let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 40002u32)
         let frame: wire.HostFrame = make_frame()
         let ui_ctx: ui.UiContext = ui.UiContext.new()
-        let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+        let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
 
         // Prime UI tree with a button, slider, text input, and toggle.
         ui.begin_frame(mut ui_ctx, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
@@ -830,9 +819,7 @@ test "POST /act dispatches all actions into server, frame, and ui.UiContext" {
 }
 
 test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bodies" {
-    let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
-    defer gl_api.mock_gl_close(move gl_s)
-    provide { gl_api.MockGlDispatch(gl_s), std.sys.Clock.Live, std.sys.SystemFs } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
         let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40003u32)
         set_boot_metrics(mut srv, 1234u64, 56u64, 98765u64, 2u32)
         srv.mod_last_us[0u64] = 42u32
@@ -864,7 +851,7 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
         ui.set_owner_mod(mut ui_ctx, "bloodstream")
         let _p: bool = ui.panel(mut ui_ctx, "panel", "Bloodstream", marrow.rect(0.0f32, 0.0f32, 200.0f32, 100.0f32))
 
-        let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+        let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
         gpu_ctx.programs_cached = 5u32
         gpu_ctx.programs_compiled = 2u32
 
@@ -970,39 +957,6 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
         assert split_resp(dispatch_http_local(mut srv, mut zero_frame, mut ui_ctx, mut gpu_ctx, 0i32, r_shot.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 503u16
         assert split_resp(dispatch_http_local(mut srv, mut zero_frame, mut ui_ctx, mut gpu_ctx, 0i32, r_bad_reg.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 400u16
 
-        // Ready MockGlDispatch returns 200 image/png with exact requested crop dimensions.
-        let gl_ok: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
-        defer gl_api.mock_gl_close(move gl_ok)
-        provide { gl_api.MockGlDispatch(gl_ok) } {
-            let gpu_ok: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
-            assert gpu_ok.ready
-            let r_crop: Vec<u8> = make_req("GET", "/screenshot?region=0,0,340,64", 40003u32, TEST_TOKEN, "", "")
-            let .Some(b_crop) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ok, 0i32, r_crop.view_of()) else {
-                assert false
-                return
-            }
-            let (st_c, hdr_c, _body_c) = split_resp(b_crop.view_of())
-            assert st_c == 200u16
-            assert hdr_c.contains("Content-Type: image/png")
-            let .Some((_he, bs)) = find_header_end(b_crop.view_of()) else {
-                assert false
-                return
-            }
-            let png_bytes: [u8] = b_crop.view_of()[bs..b_crop.len()]
-            assert png_bytes.len() > 24u64
-            let ihdr_w: u32 = (png_bytes[16u64].to_u32() << 24u32)
-                | (png_bytes[17u64].to_u32() << 16u32)
-                | (png_bytes[18u64].to_u32() << 8u32)
-                | png_bytes[19u64].to_u32()
-            let ihdr_h: u32 = (png_bytes[20u64].to_u32() << 24u32)
-                | (png_bytes[21u64].to_u32() << 16u32)
-                | (png_bytes[22u64].to_u32() << 8u32)
-                | png_bytes[23u64].to_u32()
-            assert ihdr_w == 340u32 && ihdr_h == 64u32
-            gpu.destroy_gpu(mut gpu_ok)
-        }
-        assert gl_api.mock_gl_is_clean(gl_ok)
-
         // Immediate POST /wait (frames: 0, existing tree_has, matching state_eq, idle)
         let r_w0: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"frames\":0}")
         let .Some(b_w0) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_w0.view_of()) else {
@@ -1071,12 +1025,9 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
 }
 
 test "start_server, control.json, IPC HTTP/1.1 round-trip, async wait, and stop_server" {
-    let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
-    defer gl_api.mock_gl_close(move gl_s)
     let ipc_s: std.sync.Shared<std.sync.Mutex<MockIpcState>> = mock_ipc_new(41234i32, 4242u64)
     defer mock_ipc_close(move ipc_s)
     provide {
-        gl_api.MockGlDispatch(gl_s),
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Random.Live,
@@ -1119,7 +1070,7 @@ test "start_server, control.json, IPC HTTP/1.1 round-trip, async wait, and stop_
             let frame: wire.HostFrame = make_frame()
             wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 10u64)
             let ui_ctx: ui.UiContext = ui.UiContext.new()
-            let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+            let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
 
             // Idle poll returns 0 immediately.
             assert poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
@@ -1209,7 +1160,7 @@ priv fn hot_idle_poll_and_trap_check(
     mut frame: wire.HostFrame,
     mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
-) -> (u32, bool, bool) needs { MockIpc, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> (u32, bool, bool) needs { MockIpc, std.sys.Clock, std.sys.Fs } {
     let n: u32 = poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
     let q0: bool = is_mod_quarantined(srv, 0u32)
     let t1: bool = record_mod_trap(mut srv, 5u32, 100u64, "m5", "trap")
@@ -1227,12 +1178,9 @@ priv fn hot_auth_check(hdrs: str, tok: str, port: u32) -> u16 {
 }
 
 test "zero-heap-alloc hot idle poll, quarantine check, and trap recording" {
-    let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
-    defer gl_api.mock_gl_close(move gl_s)
     let ipc_s: std.sync.Shared<std.sync.Mutex<MockIpcState>> = mock_ipc_new(41235i32, 4243u64)
     defer mock_ipc_close(move ipc_s)
     provide {
-        gl_api.MockGlDispatch(gl_s),
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Random.Live,
@@ -1246,7 +1194,7 @@ test "zero-heap-alloc hot idle poll, quarantine check, and trap recording" {
             assert srv.ready
             let frame: wire.HostFrame = make_frame()
             let ui_ctx: ui.UiContext = ui.UiContext.new()
-            let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+            let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
 
             let (n, q0, t1) = hot_idle_poll_and_trap_check(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
             assert n == 0u32
@@ -1268,12 +1216,9 @@ test "zero-heap-alloc hot idle poll, quarantine check, and trap recording" {
     }
 }
 test "edge cases: NaN state floats, escaped Windows reload path, action defaults, and async tree_has wait" {
-    let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
-    defer gl_api.mock_gl_close(move gl_s)
     let ipc_s: std.sync.Shared<std.sync.Mutex<MockIpcState>> = mock_ipc_new(41236i32, 4244u64)
     defer mock_ipc_close(move ipc_s)
     provide {
-        gl_api.MockGlDispatch(gl_s),
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Random.Live,
@@ -1285,7 +1230,7 @@ test "edge cases: NaN state floats, escaped Windows reload path, action defaults
         wire.put_f32_le(mut frame.bytes, wire.HF_FPS_EWMA, 1.0f32 / 0.0f32)
         wire.put_f64_le(mut frame.bytes, wire.HF_CAM_POS, -1.0f64 / 0.0f64)
         let ui_ctx: ui.UiContext = ui.UiContext.new()
-        let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+        let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
 
         let rs: Vec<u8> = make_req("GET", "/state", 40004u32, TEST_TOKEN, "", "")
         let .Some(bs) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, rs.view_of()) else {
@@ -2805,167 +2750,51 @@ priv fn extract_single_stored_idat(png: [u8]) -> Option<Vec<u8>> {
     .None
 }
 
-priv fn call_log_contains(log: [gl_api.GlCallTag], tag: gl_api.GlCallTag) -> bool {
-    let i: u64 = 0u64
-    while i < log.len() {
-        if log[i] == tag {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
-priv fn call_log_index(log: [gl_api.GlCallTag], tag: gl_api.GlCallTag) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < log.len() {
-        if log[i] == tag {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
-}
-
-test "GET /screenshot?stage=ui uses a transparent UI-only FBO and preserves alpha" {
-    let gl_ok: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
-    defer gl_api.mock_gl_close(move gl_ok)
-    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
-        st.readback_bytes.push(10u8)
-        st.readback_bytes.push(20u8)
-        st.readback_bytes.push(30u8)
-        st.readback_bytes.push(0u8)
-        st.readback_bytes.push(40u8)
-        st.readback_bytes.push(50u8)
-        st.readback_bytes.push(60u8)
-        st.readback_bytes.push(128u8)
-    })
-    provide { gl_api.MockGlDispatch(gl_ok), std.sys.Clock.Live, std.sys.SystemFs } {
-        let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 41403u32)
+test "GET /screenshot parks for Renderpearl host readback and enforces cap and bounds" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, 41403u32)
+        srv.ready = true
+        srv.host_screenshot_enabled = true
         let frame: wire.HostFrame = make_frame()
-        wire.put_i32_le(mut frame.bytes, wire.HF_FB_WIDTH, 2i32)
-        wire.put_i32_le(mut frame.bytes, wire.HF_FB_HEIGHT, 1i32)
-        wire.put_u32_le(mut frame.bytes, wire.HF_MAIN_FBO_ID, 7u32)
+        wire.put_i32_le(mut frame.bytes, wire.HF_FB_WIDTH, 1280i32)
+        wire.put_i32_le(mut frame.bytes, wire.HF_FB_HEIGHT, 720i32)
         let ui_ctx: ui.UiContext = ui.UiContext.new()
-        let gpu_ok: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
-        assert gpu_ok.ready
-        gl_api.GlDispatch.bind_fbo(7u32, 2i32, 1i32)
+        let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
 
-        // stage=final reads directly without creating a scratch FBO and forces alpha to 255.
-        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
-            st.call_log.clear()
-        })
-        let r_fin: Vec<u8> = make_req("GET", "/screenshot?stage=final", 41403u32, TEST_TOKEN, "", "")
-        let .Some(b_fin) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ok, 0i32, r_fin.view_of()) else {
-            assert false
-            return
+        let r_ok: Vec<u8> = make_req("GET", "/screenshot?region=10,20,100,50", 41403u32, TEST_TOKEN, "", "")
+        assert dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 7i32, r_ok.view_of()) is .None
+        assert srv.pending_shots.len() == 1u64
+        assert srv.pending_shots[0u64].client_id == 7i32 && srv.pending_shots[0u64].rx == 10i32 && srv.pending_shots[0u64].rw == 100i32
+
+        // Fill remaining 3 slots, then verify 5th returns 503 screenshot_busy.
+        let i: i32 = 8i32
+        while i <= 10i32 {
+            assert dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, i, r_ok.view_of()) is .None
+            i += 1i32
         }
-        assert split_resp(b_fin.view_of()).0 == 200u16
-        let .Some((_hf, bsf)) = find_header_end(b_fin.view_of()) else { assert false; return }
-        let .Some(raw_fin) = extract_single_stored_idat(b_fin.view_of()[bsf..b_fin.len()]) else { assert false; return }
-        assert raw_fin.len() == 9u64
-        assert raw_fin[4u64] == 255u8 && raw_fin[8u64] == 255u8
-        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
-            assert !call_log_contains(st.call_log.view_of(), gl_api.GlCallTag.CreateFbo)
-            assert !call_log_contains(st.call_log.view_of(), gl_api.GlCallTag.ClearColor)
-        })
+        let .Some(busy) = dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 11i32, r_ok.view_of()) else { assert false; return }
+        assert std.text.from_utf8_lossy(busy.view_of()).contains("503")
 
-        // stage=ui allocates, clears to transparent, reads, restores FBO, deletes, and preserves alpha.
-        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
-            st.call_log.clear()
-        })
-        let r_ui: Vec<u8> = make_req("GET", "/screenshot?stage=ui", 41403u32, TEST_TOKEN, "", "")
-        let .Some(b_ui) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ok, 0i32, r_ui.view_of()) else {
-            assert false
-            return
-        }
-        assert split_resp(b_ui.view_of()).0 == 200u16
-        let .Some((_hu, bsu)) = find_header_end(b_ui.view_of()) else { assert false; return }
-        let .Some(raw_ui) = extract_single_stored_idat(b_ui.view_of()[bsu..b_ui.len()]) else { assert false; return }
-        assert raw_ui.len() == 9u64
-        assert raw_ui[1u64] == 10u8 && raw_ui[2u64] == 20u8 && raw_ui[3u64] == 30u8 && raw_ui[4u64] == 0u8
-        assert raw_ui[5u64] == 80u8 && raw_ui[6u64] == 100u8 && raw_ui[7u64] == 120u8 && raw_ui[8u64] == 128u8
-        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
-            let .Some(i_tex) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.CreateTex2d) else { assert false; return }
-            let .Some(i_fbo) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.CreateFbo) else { assert false; return }
-            let .Some(i_clr) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.ClearColor) else { assert false; return }
-            let .Some(i_rd) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.ReadPixelsSync) else { assert false; return }
-            let .Some(i_rst) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.RestoreState) else { assert false; return }
-            let .Some(i_dfbo) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.DeleteFbo) else { assert false; return }
-            let .Some(i_dtex) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.DeleteTex2d) else { assert false; return }
-            assert i_tex < i_fbo && i_fbo < i_clr && i_clr < i_rd && i_rd < i_rst && i_rst < i_dfbo && i_dfbo < i_dtex
-            assert st.bound_fbo == 7u32
-            assert st.live_fbos.is_empty()
-            assert st.live_textures.is_empty()
-            assert st.state_depth == 0u32
-        })
+        // OOB region and unsupported stage return 400.
+        let r_oob: Vec<u8> = make_req("GET", "/screenshot?region=1200,0,200,10", 41403u32, TEST_TOKEN, "", "")
+        let .Some(oob) = dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 12i32, r_oob.view_of()) else { assert false; return }
+        assert std.text.from_utf8_lossy(oob.view_of()).contains("400")
+        let r_stage: Vec<u8> = make_req("GET", "/screenshot?stage=ui", 41403u32, TEST_TOKEN, "", "")
+        let .Some(bad_st) = dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 13i32, r_stage.view_of()) else { assert false; return }
+        assert std.text.from_utf8_lossy(bad_st.view_of()).contains("400")
 
-        // Pending UI draws without initialized UI GPU pipeline return 503.
-        ui.begin_frame(mut ui_ctx, 2i32, 1i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
-        ui.rect_fill(mut ui_ctx, marrow.Rect { x: 0.0f32, y: 0.0f32, w: 1.0f32, h: 1.0f32 }, 0xFFFFFFFFu32, 0u8)
-        let .Some(b_uninit) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ok, 0i32, r_ui.view_of()) else {
-            assert false
-            return
-        }
-        assert split_resp(b_uninit.view_of()).0 == 503u16
-
-        // With UI GPU initialized, stage=ui flushes the UI into the scratch target.
-        ui.init_gpu_gl(mut ui_ctx)
-        let draws_before: u64 = std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(gl_ok, |mut st: gl_api.MockGlState| -> u64 {
-            st.draw_count
-        })
-        let .Some(b_drawn) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ok, 0i32, r_ui.view_of()) else {
-            assert false
-            return
-        }
-        assert split_resp(b_drawn.view_of()).0 == 200u16
-        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
-            assert st.draw_count > draws_before
-            assert st.bound_fbo == 7u32
-        })
-
-        // Allocation failure on scratch texture returns 503 without leaking.
-        gl_api.mock_gl_fail_next_alloc(gl_ok)
-        let .Some(b_oom) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ok, 0i32, r_ui.view_of()) else {
-            assert false
-            return
-        }
-        assert split_resp(b_oom.view_of()).0 == 503u16
-
-        ui.destroy_gpu_gl(mut ui_ctx)
-        gpu.destroy_gpu(mut gpu_ok)
+        // Disabled host screenshot returns 503 gpu_unavailable.
+        srv.host_screenshot_enabled = false
+        let .Some(unavail) = dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 14i32, r_ok.view_of()) else { assert false; return }
+        assert std.text.from_utf8_lossy(unavail.view_of()).contains("503")
     }
-    assert gl_api.mock_gl_is_clean(gl_ok)
-}
-
-test "unpremultiply_rgba8_in_place converts premultiplied UI pixels to straight alpha" {
-    // 50% white (128,128,128,128), half-gray + zero + clamped overbright, transparent, and opaque.
-    let px: [u8; 16] = [
-        128u8, 128u8, 128u8, 128u8,
-        64u8, 0u8, 200u8, 128u8,
-        10u8, 20u8, 30u8, 0u8,
-        12u8, 34u8, 56u8, 255u8,
-    ]
-    unpremultiply_rgba8_in_place(mut px)
-    assert px[0u64] == 255u8 && px[1u64] == 255u8 && px[2u64] == 255u8 && px[3u64] == 128u8
-    assert px[4u64] == 128u8 && px[5u64] == 0u8 && px[6u64] == 255u8 && px[7u64] == 128u8
-    assert px[8u64] == 10u8 && px[9u64] == 20u8 && px[10u64] == 30u8 && px[11u64] == 0u8
-    assert px[12u64] == 12u8 && px[13u64] == 34u8 && px[14u64] == 56u8 && px[15u64] == 255u8
-
-    let low: [u8; 8] = [1u8, 0u8, 2u8, 1u8, 1u8, 1u8, 0u8, 2u8]
-    unpremultiply_rgba8_in_place(mut low)
-    assert low[0u64] == 255u8 && low[1u64] == 0u8 && low[2u64] == 255u8 && low[3u64] == 1u8
-    assert low[4u64] == 128u8 && low[5u64] == 128u8 && low[6u64] == 0u8 && low[7u64] == 2u8
 }
 
 test "unmatched slider action for button expires after next complete frame and unblocks idle wait" {
-    let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
-    defer gl_api.mock_gl_close(move gl_s)
     let ipc_s: std.sync.Shared<std.sync.Mutex<MockIpcState>> = mock_ipc_new(41404i32, 4245u64)
     defer mock_ipc_close(move ipc_s)
     provide {
         MockIpcBackend(ipc_s),
-        gl_api.MockGlDispatch(gl_s),
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Random.Live,
@@ -3062,17 +2891,14 @@ priv fn hot_poll_record_bench_frame(
     mut frame: wire.HostFrame,
     mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
-) -> u32 needs { MockIpc, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> u32 needs { MockIpc, std.sys.Clock, std.sys.Fs } {
     poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
 }
 
 test "bench frame_ns ring records HF_DT_SEC keyed by HF_FRAME_INDEX, filters, wraps, and allocates zero" {
-    let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
-    defer gl_api.mock_gl_close(move gl_s)
     let ipc_s: std.sync.Shared<std.sync.Mutex<MockIpcState>> = mock_ipc_new(41290i32, 9101u64)
     defer mock_ipc_close(move ipc_s)
     provide {
-        gl_api.MockGlDispatch(gl_s),
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Random.Live,
@@ -3085,7 +2911,7 @@ test "bench frame_ns ring records HF_DT_SEC keyed by HF_FRAME_INDEX, filters, wr
             assert srv.ready
             let frame: wire.HostFrame = make_frame()
             let ui_ctx: ui.UiContext = ui.UiContext.new()
-            let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+            let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
 
             // 1. Empty server exposes an empty frame_ns array.
             let (st0, b0) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench", 1u64, "")
