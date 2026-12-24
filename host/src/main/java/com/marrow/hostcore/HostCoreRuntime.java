@@ -375,6 +375,12 @@ public final class HostCoreRuntime {
     /** Native config key carrying {@code "<addr>:<len>"} of the retained dynamic {@code MRG1} v1 registry ID region. */
     public static final String CFG_REGISTRY_IDS_DYNAMIC_REGION = "marrow.registry_ids_dynamic_region";
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the retained active {@code MLC2} v2 host localization region. */
+    public static final String CFG_HOST_LOCALE_REGION = "marrow.host_locale_region";
+
+    /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MSPR} v1 host UI sprite PNG bundle region. */
+    public static final String CFG_HOST_SPRITES_REGION = "marrow.host_sprites_region";
+
     /** Native config key carrying lowercase hex of the host-exported vanilla {@code VCAT} v1 registry catalog. */
     public static final String CFG_VANILLA_CATALOG_VCAT_HEX = "ui.vanilla_catalog_vcat_hex";
 
@@ -909,6 +915,8 @@ public final class HostCoreRuntime {
     private final ThreadLocal<int[]> clientCommandGuard = ThreadLocal.withInitial(() -> new int[1]);
     private final RetainedRegion registryIdsStaticRegion = new RetainedRegion(CFG_REGISTRY_IDS_STATIC_REGION, "REGISTRY_IDS_STATIC");
     private final RetainedRegion registryIdsDynamicRegion = new RetainedRegion(CFG_REGISTRY_IDS_DYNAMIC_REGION, "REGISTRY_IDS_DYNAMIC");
+    private final RetainedRegion hostLocaleRegion = new RetainedRegion(CFG_HOST_LOCALE_REGION, "HOST_LOCALE");
+    private final RetainedRegion hostSpritesRegion = new RetainedRegion(CFG_HOST_SPRITES_REGION, "HOST_SPRITES");
     private final RetainedRegion renderedSectionsRegion = new RetainedRegion(CFG_RENDERED_SECTIONS_REGION, "RENDERED_SECTIONS");
     private final ComponentInternBridge.DeltaSink componentDeltaSink =
         new ComponentInternBridge.DeltaSink() {
@@ -4705,6 +4713,8 @@ public final class HostCoreRuntime {
         clientCommandRegion.clearOnShutdown();
         registryIdsStaticRegion.clearOnShutdown();
         registryIdsDynamicRegion.clearOnShutdown();
+        hostLocaleRegion.clearOnShutdown();
+        hostSpritesRegion.clearOnShutdown();
         clearShaderBlockStatesRegionOnShutdown();
         clearShaderMsfuRegionOnShutdown();
         synchronized (chunkIngestConsumerLock) {
@@ -11191,6 +11201,55 @@ public final class HostCoreRuntime {
     /** Returns {@code true} while a dynamic world registry ID ({@code MRG1}) region is retained. */
     public boolean hasRegistryIdsDynamicRegion() {
         return registryIdsDynamicRegion.current() != null;
+    }
+
+    /**
+     * Copies a validated {@code MLC2} v2 active localization snapshot into a retained off-heap
+     * region and publishes {@code "<addr>:<len>"} under {@value #CFG_HOST_LOCALE_REGION} on both
+     * client and dedicated-server runtimes.
+     */
+    public boolean publishHostLocaleRegion(byte[] mlc2Bytes) {
+        if (shutdownDone || !HostAssetsCodec.hasValidMlc2Header(mlc2Bytes, HostAssetsCodec.MLC2_MAX_BYTES)) {
+            return false;
+        }
+        return hostLocaleRegion.publish(
+            mlc2Bytes, HostAssetsCodec.MLC2_HEADER_BYTES, HostAssetsCodec.MLC2_MAX_BYTES
+        );
+    }
+
+    /** Clears and retires any published {@code MLC2} v2 host localization region. */
+    public void clearHostLocaleRegion() {
+        hostLocaleRegion.clearOnShutdown();
+    }
+
+    /** Returns {@code true} while a host localization ({@code MLC2}) region is retained. */
+    public boolean hasHostLocaleRegion() {
+        return hostLocaleRegion.current() != null;
+    }
+
+    /**
+     * Copies a validated {@code MSPR} v1 UI sprite PNG bundle into a retained off-heap region and
+     * publishes {@code "<addr>:<len>"} under {@value #CFG_HOST_SPRITES_REGION}. Returns
+     * {@code false} on dedicated-server runtimes, after shutdown, or on invalid headers.
+     */
+    public boolean publishHostSpritesRegion(byte[] msprBytes) {
+        if (shutdownDone || dedicatedServer
+            || !HostAssetsCodec.hasValidMsprHeader(msprBytes, HostAssetsCodec.MSPR_MAX_BYTES)) {
+            return false;
+        }
+        return hostSpritesRegion.publish(
+            msprBytes, HostAssetsCodec.MSPR_HEADER_BYTES, HostAssetsCodec.MSPR_MAX_BYTES
+        );
+    }
+
+    /** Clears and retires any published {@code MSPR} v1 host sprite PNG bundle region. */
+    public void clearHostSpritesRegion() {
+        hostSpritesRegion.clearOnShutdown();
+    }
+
+    /** Returns {@code true} while a host sprite ({@code MSPR}) region is retained. */
+    public boolean hasHostSpritesRegion() {
+        return hostSpritesRegion.current() != null;
     }
 
     OffHeapRegion registryIdsStaticRegionForTest() {

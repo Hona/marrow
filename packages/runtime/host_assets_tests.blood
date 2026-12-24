@@ -1,0 +1,421 @@
+namespace runtime
+
+// Unit tests for Pillar 0 PR 1:
+//   - `compute_mrhi_ui_projection` and `rt_flush_mrhi_ui` on non-divisible `fb / gui_scale`
+//   - `MSPR` v1 host UI sprite bundle validation, lookup, lazy `OP_UI_SPRITE` load,
+//     animated fluid first-frame cropping, resource-pack override, reload invalidation,
+//     and dedicated-server rejection
+//   - `MLC2` v2 host locale region and `.clot` `MLC2` v2 / datapack `MLOC` v2 active-locale lookup
+
+priv fn ha_t_make_mlc2_one(tag: str, key: str, val: str) -> Vec<u8> {
+    let tb: [u8] = tag
+    let vb: [u8] = val
+    let is_en: bool = tag == "en_us"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RT_MLC2_HDR + RT_MLC2_DIR + RT_MLC2_ENTRY + vb.len())
+    out.push_u32_le(RT_MLC2_MAGIC)
+    out.push_u32_le(2u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(if is_en { 0u32 } else { RT_MLC2_NO_DEFAULT })
+    out.push_u32_le(1u32)
+    out.push_u32_le(vb.len().to_u32())
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out.push_byte(if i < tb.len() { tb[i] } else { 0u8 })
+        i += 1u64
+    }
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u64_le(std.hash.xxh64(key, 0u64))
+    out.push_u32_le(0u32)
+    out.push_u32_le(vb.len().to_u32())
+    out.push_bytes(vb)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ha_t_make_mlc2_de_en(key_both: str, de_val: str, en_val: str, key_en_only: str, en_only_val: str) -> Vec<u8> {
+    let h_both: u64 = std.hash.xxh64(key_both, 0u64)
+    let h_only: u64 = std.hash.xxh64(key_en_only, 0u64)
+    let dv: [u8] = de_val
+    let ev: [u8] = en_val
+    let ov: [u8] = en_only_val
+    let pool: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d_off: u32 = 0u32
+    pool.push_bytes(dv)
+    let e_off: u32 = pool.len().to_u32()
+    pool.push_bytes(ev)
+    let o_off: u32 = pool.len().to_u32()
+    pool.push_bytes(ov)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(RT_MLC2_MAGIC)
+    out.push_u32_le(2u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(1u32) // "de_de" < "en_us"
+    out.push_u32_le(3u32)
+    out.push_u32_le(pool.len().to_u32())
+    // dir 0: de_de
+    out.push_str("de_de")
+    let i: u64 = 5u64
+    while i < 16u64 { out.push_byte(0u8); i += 1u64 }
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    // dir 1: en_us
+    out.push_str("en_us")
+    i = 5u64
+    while i < 16u64 { out.push_byte(0u8); i += 1u64 }
+    out.push_u32_le(1u32)
+    out.push_u32_le(2u32)
+    // de_de entry
+    out.push_u64_le(h_both)
+    out.push_u32_le(d_off)
+    out.push_u32_le(dv.len().to_u32())
+    // en_us entries sorted ascending
+    if h_both < h_only {
+        out.push_u64_le(h_both)
+        out.push_u32_le(e_off)
+        out.push_u32_le(ev.len().to_u32())
+        out.push_u64_le(h_only)
+        out.push_u32_le(o_off)
+        out.push_u32_le(ov.len().to_u32())
+    } else {
+        out.push_u64_le(h_only)
+        out.push_u32_le(o_off)
+        out.push_u32_le(ov.len().to_u32())
+        out.push_u64_le(h_both)
+        out.push_u32_le(e_off)
+        out.push_u32_le(ev.len().to_u32())
+    }
+    out.push_bytes(pool.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ha_t_make_mspr_two(
+    epoch: u32,
+    k1: u64,
+    p1: [u8],
+    f1: u32,
+    k2: u64,
+    p2: [u8],
+    f2: u32,
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(RT_MSPR_MAGIC)
+    out.push_u32_le(RT_MSPR_VERSION)
+    out.push_u32_le(2u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le((p1.len() + p2.len()).to_u32())
+    out.push_u32_le(epoch)
+    if k1 < k2 {
+        out.push_u64_le(k1)
+        out.push_u32_le(0u32)
+        out.push_u32_le(p1.len().to_u32())
+        out.push_u32_le(f1)
+        out.push_u32_le(0u32)
+        out.push_u64_le(k2)
+        out.push_u32_le(p1.len().to_u32())
+        out.push_u32_le(p2.len().to_u32())
+        out.push_u32_le(f2)
+        out.push_u32_le(0u32)
+    } else {
+        out.push_u64_le(k2)
+        out.push_u32_le(p1.len().to_u32())
+        out.push_u32_le(p2.len().to_u32())
+        out.push_u32_le(f2)
+        out.push_u32_le(0u32)
+        out.push_u64_le(k1)
+        out.push_u32_le(0u32)
+        out.push_u32_le(p1.len().to_u32())
+        out.push_u32_le(f1)
+        out.push_u32_le(0u32)
+    }
+    out.push_bytes(p1)
+    out.push_bytes(p2)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "ui48 projection matches exact framebuffer / gui_scale on non-divisible viewports" {
+    // 3440x1440 at guiScale 3: layout viewport is ceiled (1147, 480), projection is (3440/3, 480).
+    let (lw, lh, isc): (i32, i32, i32) = compute_logical_gui_viewport(3440i32, 1440i32, 3.0f32)
+    assert lw == 1147i32 && lh == 480i32 && isc == 3i32
+    let (pw, ph, gs): (f32, f32, f32) = compute_mrhi_ui_projection(3440i32, 1440i32, lw, lh, isc.to_f32())
+    assert pw.to_bits() == (3440.0f32 / 3.0f32).to_bits()
+    assert ph.to_bits() == 480.0f32.to_bits()
+    assert gs == 3.0f32
+    // Logical x=664 maps to exact physical 1992.0 (within f32 rounding), not 1991.42.
+    let phys_x: f32 = (664.0f32 / pw) * 3440.0f32
+    assert phys_x > 1991.99f32 && phys_x < 1992.01f32
+
+    // 2560x1440 at guiScale 3 and 1280x720 at guiScale 2.
+    let (pw2, ph2, _): (f32, f32, f32) = compute_mrhi_ui_projection(2560i32, 1440i32, 854i32, 480i32, 3.0f32)
+    assert pw2.to_bits() == (2560.0f32 / 3.0f32).to_bits() && ph2 == 480.0f32
+    let (pw3, ph3, _): (f32, f32, f32) = compute_mrhi_ui_projection(1280i32, 720i32, 640i32, 360i32, 2.0f32)
+    assert pw3 == 640.0f32 && ph3 == 360.0f32
+
+    // Non-positive/NaN gui_scale falls back to 1.0.
+    let z: f32 = 0.0f32
+    let (pw4, ph4, gs4): (f32, f32, f32) = compute_mrhi_ui_projection(853i32, 480i32, 853i32, 480i32, z / z)
+    assert pw4 == 853.0f32 && ph4 == 480.0f32 && gs4 == 1.0f32
+}
+
+test "rt_flush_mrhi_ui emits exact 3440/3 push constants while keeping ceiled layout viewport" {
+    provide { sys.SysC, RtC } {
+        let ring_addr: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(65536u64))
+        assert ring_addr != 0u64
+        defer RtC.mrt_free(ring_addr)
+        dual_ring_init(ring_addr, 65536u64)
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = ring_addr
+        b0.mrhi_ui_kit_sent = true
+        b0.mrhi_ui_font_sent = true
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let u0: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame_logical(mut u0, 1147i32, 480i32, 3.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.rect_fill(mut u0, marrow.rect(664.0f32, 441.0f32, 9.0f32, 9.0f32), 0xFFCC00FFu32, 0u8)
+        let uh: u64 = rt_slot_new<ui.UiContext>(move u0)
+        defer { let _ = rt_slot_try_drop<ui.UiContext>(uh) }
+
+        assert rt_flush_mrhi_ui(bh, uh, 3440i32, 1440i32)
+        let payload: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+        let saw_pc: bool = false
+        while dual_ring_cmd_pop(ring_addr, mut payload.view_of_mut()) is .Some((op, _fl, plen)) {
+            if op == wire.CMD_MRHI_SUBMIT {
+                let cur: u64 = rhi.MRHI_HEADER_BYTES
+                while cur < plen {
+                    let rop: u16 = wire.get_u16_le(payload, cur)
+                    let rlen: u64 = wire.get_u32_le(payload, cur + 4u64).to_u64()
+                    if rop == rhi.CMD_PUSH_CONSTANTS {
+                        assert wire.get_u32_le(payload, cur + 8u64) == (3440.0f32 / 3.0f32).to_bits()
+                        assert wire.get_u32_le(payload, cur + 12u64) == 480.0f32.to_bits()
+                        assert wire.get_u32_le(payload, cur + 16u64) == 3.0f32.to_bits()
+                        saw_pc = true
+                    }
+                    cur += ((8u64 + rlen + 7u64) / 8u64) * 8u64
+                }
+            }
+        }
+        assert saw_pc
+    }
+}
+
+test "host MSPR sprites validate, load lazily without clot, crop fluid first frame, and override clot" {
+    provide { sys.SysC, RtC } {
+        let heart_px: Vec<u8> = Vec.filled<u8>(9u64 * 9u64 * 4u64, 0xCCu8)
+        let heart_png: Vec<u8> = image.encode_png_rgba8_compressed(9u32, 9u32, heart_px.view_of(), false)
+        // 4x16 animated fluid strip: top 4x4 frame is 0x22, remaining frames are 0x99.
+        let water_px: Vec<u8> = Vec.filled<u8>(4u64 * 16u64 * 4u64, 0x99u8)
+        let wi: u64 = 0u64
+        while wi < 4u64 * 4u64 * 4u64 {
+            water_px[wi] = 0x22u8
+            wi += 1u64
+        }
+        let water_png: Vec<u8> = image.encode_png_rgba8_compressed(4u32, 16u32, water_px.view_of(), false)
+
+        let k_heart: u64 = content.id_hash_full("minecraft:hud/heart/full")
+        let k_water: u64 = content.id_hash_full("minecraft:textures/block/water_still.png")
+        let mspr: Vec<u8> = ha_t_make_mspr_two(
+            3u32, k_heart, heart_png.view_of(), 0u32, k_water, water_png.view_of(), RT_MSPR_FLAG_FIRST_FRAME,
+        )
+        assert rt_host_sprites_validate(mspr.view_of()) == .Some(3u32)
+
+        // Reject bad flags, zero epoch, and unsorted hashes.
+        let bad_fl: Vec<u8> = mspr.clone()
+        wire.put_u32_le(mut bad_fl.view_of_mut(), RT_MSPR_HEADER_BYTES + 16u64, 0x80u32)
+        assert rt_host_sprites_validate(bad_fl.view_of()).is_none()
+        let bad_ep: Vec<u8> = mspr.clone()
+        wire.put_u32_le(mut bad_ep.view_of_mut(), 20u64, 0u32)
+        assert rt_host_sprites_validate(bad_ep.view_of()).is_none()
+        let bad_ord: Vec<u8> = mspr.clone()
+        let h0: u64 = std.bytes.load_u64_le(bad_ord.view_of(), RT_MSPR_HEADER_BYTES)
+        wire.put_u64_le(mut bad_ord.view_of_mut(), RT_MSPR_HEADER_BYTES + RT_MSPR_ENTRY_BYTES, h0)
+        assert rt_host_sprites_validate(bad_ord.view_of()).is_none()
+
+        // Install into a HostBridge with zero mounted .clot slots.
+        let b: HostBridge = HostBridge.new()
+        b.host_assets.sprites_raw = move mspr
+        b.host_assets.sprites_epoch = 3u32
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let out_addr: u64 = RtC.mrt_alloc_zero(4u64)
+        defer RtC.mrt_free(out_addr)
+        let out_b: [u8; 1] = [0u8; 1]
+        let req: [u8; 44] = [0u8; 44]
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+
+        assert marrow.encode_ui_sprite_req(mut req, k_heart, marrow.rect(0.0f32, 0.0f32, 9.0f32, 9.0f32), marrow.rect(0.0f32, 0.0f32, 9.0f32, 9.0f32), 0xFFFFFFFFu32)
+        assert svc_dispatch_ui_bytes_aux(mut ctx, bh, 0u64, marrow.OP_UI_SPRITE, req, out_addr, 4u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 1u8
+
+        assert marrow.encode_ui_sprite_req(mut req, k_water, marrow.rect(0.0f32, 0.0f32, 4.0f32, 4.0f32), marrow.rect(10.0f32, 0.0f32, 16.0f32, 16.0f32), 0x3F76E4FFu32)
+        assert svc_dispatch_ui_bytes_aux(mut ctx, bh, 0u64, marrow.OP_UI_SPRITE, req, out_addr, 4u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 1u8
+
+        // Verify water_still was cropped from 4x16 to its top 4x4 frame (all 0x22).
+        let ups: Vec<ui.UiSpriteUpload> = ui.drain_pending_sprite_uploads(mut ctx)
+        assert ups.len() == 2u64
+        assert ups[0u64].w == 9u32 && ups[0u64].h == 9u32
+        assert ups[1u64].w == 4u32 && ups[1u64].h == 4u32
+        assert ups[1u64].pixels.len() == 64u64 && ups[1u64].pixels[0u64] == 0x22u8 && ups[1u64].pixels[63u64] == 0x22u8
+
+        // Resource-pack override (RT_MSPR_FLAG_PACK_OVERRIDE) wins over mounted .clot sprite.
+        let clot_px: Vec<u8> = Vec.filled<u8>(4u64 * 4u64 * 4u64, 0x11u8)
+        let clot_png: Vec<u8> = image.encode_png_rgba8_compressed(4u32, 4u32, clot_px.view_of(), false)
+        let ov_px: Vec<u8> = Vec.filled<u8>(4u64 * 4u64 * 4u64, 0x77u8)
+        let ov_png: Vec<u8> = image.encode_png_rgba8_compressed(4u32, 4u32, ov_px.view_of(), false)
+        let mod_path: str = "assets/demo/textures/gui/sprites/badge.png"
+        let k_mod: u64 = content.id_hash_full(mod_path)
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb.add_asset(mod_path, clot_png.view_of())
+        let cimg: Vec<u8> = cb.finish()
+        let caddr: u64 = test_alloc_copy(cimg.view_of())
+        defer RtC.mrt_free(caddr)
+        let mspr_ov: Vec<u8> = ha_t_make_mspr_two(
+            4u32, k_mod, ov_png.view_of(), RT_MSPR_FLAG_PACK_OVERRIDE, k_heart, heart_png.view_of(), 0u32,
+        )
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b2.host_assets.sprites_used
+        b2.clot_addrs[0u64] = caddr
+        b2.clot_lens[0u64] = cimg.len()
+        b2.host_assets.sprites_raw = move mspr_ov
+        b2.host_assets.sprites_epoch = 4u32
+        rt_slot_put<HostBridge>(bh, move b2)
+
+        assert marrow.encode_ui_sprite_req(mut req, k_mod, marrow.rect(0.0f32, 0.0f32, 4.0f32, 4.0f32), marrow.rect(0.0f32, 0.0f32, 4.0f32, 4.0f32), 0xFFFFFFFFu32)
+        assert svc_dispatch_ui_bytes_aux(mut ctx, bh, 0u64, marrow.OP_UI_SPRITE, req, out_addr, 4u32) == 1i32
+        let ups2: Vec<ui.UiSpriteUpload> = ui.drain_pending_sprite_uploads(mut ctx)
+        assert ups2.len() == 1u64 && ups2[0u64].pixels[0u64] == 0x77u8
+    }
+}
+
+test "RuntimeData.localize serves host MLC2 and selects active locale in clot MLC2 before en_us" {
+    provide { sys.SysC, RtC } {
+        let clot_mlc2: Vec<u8> = ha_t_make_mlc2_de_en(
+            "item.demo.probe", "Die Sonde", "The Probe", "item.demo.note", "Read Me",
+        )
+        assert rt_loc_validate_mlc2(clot_mlc2.view_of())
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_LOCALIZATION, 2u32, clot_mlc2.view_of())
+        let cimg: Vec<u8> = cb.finish()
+        let caddr: u64 = test_alloc_copy(cimg.view_of())
+        defer RtC.mrt_free(caddr)
+
+        let b: HostBridge = HostBridge.new()
+        b.clot_addrs[0u64] = caddr
+        b.clot_lens[0u64] = cimg.len()
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let buf: [u8; 64] = [0u8; 64]
+        let h_probe: u64 = std.hash.xxh64("item.demo.probe", 0u64)
+        let h_note: u64 = std.hash.xxh64("item.demo.note", 0u64)
+        let h_wheat: u64 = std.hash.xxh64("block.minecraft.wheat", 0u64)
+
+        // Without host locale, .clot MLC2 defaults to en_us.
+        let n0: u32 = provide { RuntimeData(bh) } { RtData.localize(h_probe, mut buf) }
+        assert n0 == 9u32 && bytes_to_str(buf[0u64..9u64]) == "The Probe"
+        assert (provide { RuntimeData(bh) } { RtData.localize(h_wheat, mut buf) }) == 0u32
+
+        // Publish de_de host locale containing block.minecraft.wheat.
+        let host_de: Vec<u8> = ha_t_make_mlc2_one("de_de", "block.minecraft.wheat", "Weizenpflanzen")
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_host_locale_apply_mlc2(mut b2.host_assets, move host_de)
+        rt_slot_put<HostBridge>(bh, move b2)
+
+        // Vanilla key comes from host MLC2; mod key selects .clot de_de; en-only mod key falls back to en_us.
+        let nw: u32 = provide { RuntimeData(bh) } { RtData.localize(h_wheat, mut buf) }
+        assert nw == 14u32 && bytes_to_str(buf[0u64..14u64]) == "Weizenpflanzen"
+        let np: u32 = provide { RuntimeData(bh) } { RtData.localize(h_probe, mut buf) }
+        assert np == 9u32 && bytes_to_str(buf[0u64..9u64]) == "Die Sonde"
+        let nn: u32 = provide { RuntimeData(bh) } { RtData.localize(h_note, mut buf) }
+        assert nn == 7u32 && bytes_to_str(buf[0u64..7u64]) == "Read Me"
+
+        // Truncated/corrupt MLC2 is rejected without clobbering the active host locale.
+        let bad: Vec<u8> = Vec.filled<u8>(24u64, 0u8)
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert !rt_host_locale_apply_mlc2(mut b3.host_assets, move bad)
+        assert rt_host_locale_copy(b3.host_assets, h_wheat, mut buf) == 14i64
+        rt_slot_put<HostBridge>(bh, move b3)
+    }
+}
+
+test "apply_config_inner wires host locale and sprite regions, rejects sprites on server, and invalidates UI on reload" {
+    provide { sys.SysC, RtC } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let prev_uh: u64 = RtC.mrt_slot_get(SLOT_UI)
+        let bh: u64 = rt_slot_new<HostBridge>(HostBridge.new())
+        let uh: u64 = rt_slot_new<ui.UiContext>(ui.UiContext.new())
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        RtC.mrt_slot_set(SLOT_UI, uh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            RtC.mrt_slot_set(SLOT_UI, prev_uh)
+            let _ = rt_slot_try_drop<HostBridge>(bh)
+            let _ = rt_slot_try_drop<ui.UiContext>(uh)
+        }
+
+        let core: RuntimeCore = RuntimeCore.new()
+        let px1: Vec<u8> = Vec.filled<u8>(4u64 * 4u64 * 4u64, 0x33u8)
+        let png1: Vec<u8> = image.encode_png_rgba8_compressed(4u32, 4u32, px1.view_of(), false)
+        let px2: Vec<u8> = Vec.filled<u8>(4u64 * 4u64 * 4u64, 0xAAu8)
+        let png2: Vec<u8> = image.encode_png_rgba8_compressed(4u32, 4u32, px2.view_of(), false)
+        let k1: u64 = content.id_hash_full("minecraft:hud/food_full")
+        let k2: u64 = content.id_hash_full("minecraft:hud/armor_full")
+        let mspr1: Vec<u8> = ha_t_make_mspr_two(1u32, k1, png1.view_of(), 0u32, k2, png1.view_of(), 0u32)
+        let mspr2: Vec<u8> = ha_t_make_mspr_two(2u32, k1, png2.view_of(), 0u32, k2, png2.view_of(), 0u32)
+        let a1: u64 = test_alloc_copy(mspr1.view_of())
+        let a2: u64 = test_alloc_copy(mspr2.view_of())
+        defer RtC.mrt_free(a1)
+        defer RtC.mrt_free(a2)
+
+        // Pre-mark k1 as missing; first publish clears sprite misses.
+        {
+            let ubx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let usl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ubx)
+            ui.sprite_mark_missing(mut usl[0u64], k1)
+            assert ui.sprite_is_missing(usl[0u64], k1)
+            rt_box_put<ui.UiContext>(uh, move ubx)
+        }
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_SPRITES_REGION.clone(), "bad") == -2i32
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_SPRITES_REGION.clone(), "${a1}:${mspr1.len()}") == 0i32
+        {
+            let ubx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let usl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ubx)
+            assert !ui.sprite_is_missing(usl[0u64], k1)
+            assert rt_try_load_host_ui_sprite(mut usl[0u64], bh, k1, false)
+            assert ui.has_packed_sprites(usl[0u64])
+            rt_box_put<ui.UiContext>(uh, move ubx)
+        }
+
+        // Second publish (F3+T reload) resets packed sprites once a host sprite was used.
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_SPRITES_REGION.clone(), "${a2}:${mspr2.len()}") == 0i32
+        {
+            let ubx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let usl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ubx)
+            assert !ui.has_packed_sprites(usl[0u64])
+            assert rt_try_load_host_ui_sprite(mut usl[0u64], bh, k1, false)
+            let ups: Vec<ui.UiSpriteUpload> = ui.drain_pending_sprite_uploads(mut usl[0u64])
+            assert ups.len() == 1u64 && ups[0u64].pixels[0u64] == 0xAAu8
+            rt_box_put<ui.UiContext>(uh, move ubx)
+        }
+
+        // Dedicated server rejects host sprites region, accepts host locale region.
+        {
+            let bbx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let bsl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bbx)
+            bsl[0u64].host_flags = wire.HOST_FLAG_SERVER
+            rt_box_put<HostBridge>(bh, move bbx)
+        }
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_SPRITES_REGION.clone(), "${a1}:${mspr1.len()}") == -2i32
+        let loc: Vec<u8> = ha_t_make_mlc2_one("en_us", "entity.minecraft.cow", "Cow")
+        let la: u64 = test_alloc_copy(loc.view_of())
+        defer RtC.mrt_free(la)
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_LOCALE_REGION.clone(), "${la}:${loc.len()}") == 0i32
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_LOCALE_REGION.clone(), "") == 0i32
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_SPRITES_REGION.clone(), "") == 0i32
+    }
+}

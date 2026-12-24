@@ -913,6 +913,8 @@ pub struct HostBridge {
     pub recipes: ClientRecipesState
     /// Mirrored static and dynamic registry ID snapshots (`MRG1` v1) for `Data.registry_ids`.
     pub registry_ids: RegistryIdsState
+    /// Host-published active localization (`MLC2` v2) and UI sprite PNG bundle (`MSPR` v1).
+    pub host_assets: HostAssetsState
     /// Cached off-heap `DualSpscRing` address parsed from `CFG_BLOCK_CHANGE_RING` (`0` when unset).
     pub block_change_ring_addr: u64
     /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_BLOCK_CHANGE_RING`.
@@ -1500,6 +1502,7 @@ pub fn HostBridge.new() -> HostBridge {
         hud: rt_hud_state_new(),
         recipes: rt_recipes_state_new(),
         registry_ids: rt_registry_ids_state_new(),
+        host_assets: rt_host_assets_state_new(),
         block_change_ring_addr: 0u64,
         block_change_ring_len: 0u64,
         block_change_ring_cfg: "",
@@ -5033,9 +5036,94 @@ pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
     }
 }
 
-/// Binary-searches a mapped `.clot` `SECT_LOCALIZATION` (`MLOC` v1) section for `key_hash`
-/// and returns `(raw_val_addr, val_len)` on match.
-pub fn clot_locate_locale(clot_addr: u64, clot_len: u64, key_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+priv fn clot_locate_mloc1_at(base: u64, sec_len: u64, key_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    if sec_len < RT_MLOC_V1_HDR {
+        return .None
+    }
+    let magic: u32 = raw_read_u32(base)
+    let ver: u32 = raw_read_u32(base + 4u64)
+    if magic != RT_MLOC_MAGIC || ver != 1u32 {
+        return .None
+    }
+    let count: u64 = raw_read_u32(base + 8u64).to_u64()
+    let pool_len: u64 = raw_read_u32(base + 12u64).to_u64()
+    if count == 0u64 || count > (sec_len - RT_MLOC_V1_HDR) / RT_MLOC_V1_ENTRY {
+        return .None
+    }
+    let entries_bytes: u64 = count * RT_MLOC_V1_ENTRY
+    if pool_len > sec_len - RT_MLOC_V1_HDR - entries_bytes {
+        return .None
+    }
+    let entries_addr: u64 = base + RT_MLOC_V1_HDR
+    let pool_addr: u64 = entries_addr + entries_bytes
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = raw_read_u64(entries_addr + mid * RT_MLOC_V1_ENTRY)
+        if h < key_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= count || raw_read_u64(entries_addr + lo * RT_MLOC_V1_ENTRY) != key_hash {
+        return .None
+    }
+    let rec_addr: u64 = entries_addr + lo * RT_MLOC_V1_ENTRY
+    let val_off: u64 = raw_read_u32(rec_addr + 16u64).to_u64()
+    let val_len: u64 = raw_read_u32(rec_addr + 20u64).to_u64()
+    if val_off > pool_len || val_len > pool_len - val_off {
+        return .None
+    }
+    .Some((pool_addr + val_off, val_len))
+}
+
+priv fn clot_locate_mlc2_dir_at(
+    entries_addr: u64,
+    total_entries: u64,
+    pool_addr: u64,
+    pool_len: u64,
+    first: u64,
+    cnt: u64,
+    key_hash: u64,
+) -> Option<(u64, u64)> needs { sys.SysC } {
+    if cnt == 0u64 || first > total_entries || cnt > total_entries - first {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = cnt
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = raw_read_u64(entries_addr + (first + mid) * RT_MLC2_ENTRY)
+        if h < key_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= cnt {
+        return .None
+    }
+    let rec_addr: u64 = entries_addr + (first + lo) * RT_MLC2_ENTRY
+    if raw_read_u64(rec_addr) != key_hash {
+        return .None
+    }
+    let val_off: u64 = raw_read_u32(rec_addr + 8u64).to_u64()
+    let val_len: u64 = raw_read_u32(rec_addr + 12u64).to_u64()
+    if val_off > pool_len || val_len > pool_len - val_off {
+        return .None
+    }
+    .Some((pool_addr + val_off, val_len))
+}
+
+priv fn clot_locate_locale_tag(
+    clot_addr: u64,
+    clot_len: u64,
+    tag: [u8; 16],
+    exact_only: bool,
+    key_hash: u64,
+) -> Option<(u64, u64)> needs { sys.SysC } {
     let (sec_off, _elem, sec_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_LOCALIZATION) {
         .Some(v) => v,
         .None => return .None,
@@ -5046,38 +5134,101 @@ pub fn clot_locate_locale(clot_addr: u64, clot_len: u64, key_hash: u64) -> Optio
     let base: u64 = clot_addr + sec_off
     let magic: u32 = raw_read_u32(base)
     let ver: u32 = raw_read_u32(base + 4u64)
-    if magic != 0x434F4C4Du32 || ver != 1u32 {
+    if magic == RT_MLOC_MAGIC && ver == 1u32 {
+        if exact_only && !rt_loc_is_en_us(tag) {
+            return .None
+        }
+        return clot_locate_mloc1_at(base, sec_len, key_hash)
+    }
+    if magic == RT_MLC2_MAGIC && ver == 2u32 {
+        if sec_len < RT_MLC2_HDR {
+            return .None
+        }
+        let lc: u64 = raw_read_u32(base + 8u64).to_u64()
+        let def_idx: u32 = raw_read_u32(base + 12u64)
+        let te: u64 = raw_read_u32(base + 16u64).to_u64()
+        let plen: u64 = raw_read_u32(base + 20u64).to_u64()
+        if lc == 0u64 || lc > (sec_len - RT_MLC2_HDR) / RT_MLC2_DIR {
+            return .None
+        }
+        let eoff: u64 = RT_MLC2_HDR + lc * RT_MLC2_DIR
+        if te > (sec_len - eoff) / RT_MLC2_ENTRY {
+            return .None
+        }
+        let poff: u64 = eoff + te * RT_MLC2_ENTRY
+        if plen > sec_len - poff {
+            return .None
+        }
+        let matched: u32 = RT_MLC2_NO_DEFAULT
+        if tag[0u64] != 0u8 {
+            let dbuf: [u8; 24] = [0u8; 24]
+            let li: u64 = 0u64
+            while li < lc {
+                sys.SysC.msys_mem_copy(base + RT_MLC2_HDR + li * RT_MLC2_DIR, mut dbuf)
+                if rt_loc_cmp_tag16(rt_loc_read_tag16(dbuf, 0u64), tag) == Ordering.Equal {
+                    matched = li.to_u32()
+                    let first: u64 = std.bytes.load_u32_le(dbuf, 16u64).to_u64()
+                    let cnt: u64 = std.bytes.load_u32_le(dbuf, 20u64).to_u64()
+                    if clot_locate_mlc2_dir_at(base + eoff, te, base + poff, plen, first, cnt, key_hash) is .Some(hit) {
+                        return .Some(hit)
+                    }
+                    break
+                }
+                li += 1u64
+            }
+        }
+        if !exact_only && def_idx != RT_MLC2_NO_DEFAULT && def_idx != matched && def_idx.to_u64() < lc {
+            let daddr: u64 = base + RT_MLC2_HDR + def_idx.to_u64() * RT_MLC2_DIR
+            let first: u64 = raw_read_u32(daddr + 16u64).to_u64()
+            let cnt: u64 = raw_read_u32(daddr + 20u64).to_u64()
+            return clot_locate_mlc2_dir_at(base + eoff, te, base + poff, plen, first, cnt, key_hash)
+        }
         return .None
     }
-    let count: u64 = raw_read_u32(base + 8u64).to_u64()
-    let pool_len: u64 = raw_read_u32(base + 12u64).to_u64()
-    let entries_bytes: u64 = count * 24u64
-    if count == 0u64 || entries_bytes > sec_len - 16u64 || pool_len > sec_len - 16u64 - entries_bytes {
-        return .None
-    }
-    let entries_addr: u64 = base + 16u64
-    let pool_addr: u64 = entries_addr + entries_bytes
-    let lo: u64 = 0u64
-    let hi: u64 = count
-    while lo < hi {
-        let mid: u64 = lo + ((hi - lo) >> 1u64)
-        let h: u64 = raw_read_u64(entries_addr + mid * 24u64)
-        if h < key_hash {
-            lo = mid + 1u64
-        } else {
-            hi = mid
+    if magic == RT_MLOC_MAGIC && ver == 2u32 {
+        let lc: u64 = raw_read_u16(base + 8u64).to_u64()
+        let def_idx: u16 = raw_read_u16(base + 10u64)
+        if lc == 0u64 || lc > (sec_len - RT_MLOC_V2_HDR) / RT_MLOC_V2_DIR {
+            return .None
+        }
+        let dir_end: u64 = RT_MLOC_V2_HDR + lc * RT_MLOC_V2_DIR
+        let matched: u16 = RT_MLOC_V2_NO_DEFAULT
+        if tag[0u64] != 0u8 {
+            let dbuf: [u8; 24] = [0u8; 24]
+            let li: u64 = 0u64
+            while li < lc {
+                sys.SysC.msys_mem_copy(base + RT_MLOC_V2_HDR + li * RT_MLOC_V2_DIR, mut dbuf)
+                if rt_loc_cmp_tag16(rt_loc_read_tag16(dbuf, 0u64), tag) == Ordering.Equal {
+                    matched = li.to_u16()
+                    let boff: u64 = std.bytes.load_u32_le(dbuf, 16u64).to_u64()
+                    let blen: u64 = std.bytes.load_u32_le(dbuf, 20u64).to_u64()
+                    if boff >= dir_end && boff <= sec_len && blen <= sec_len - boff {
+                        if clot_locate_mloc1_at(base + boff, blen, key_hash) is .Some(hit) {
+                            return .Some(hit)
+                        }
+                    }
+                    break
+                }
+                li += 1u64
+            }
+        }
+        if !exact_only && def_idx != RT_MLOC_V2_NO_DEFAULT && def_idx != matched && def_idx.to_u64() < lc {
+            let daddr: u64 = base + RT_MLOC_V2_HDR + def_idx.to_u64() * RT_MLOC_V2_DIR
+            let boff: u64 = raw_read_u32(daddr + 16u64).to_u64()
+            let blen: u64 = raw_read_u32(daddr + 20u64).to_u64()
+            if boff >= dir_end && boff <= sec_len && blen <= sec_len - boff {
+                return clot_locate_mloc1_at(base + boff, blen, key_hash)
+            }
         }
     }
-    if lo >= count || raw_read_u64(entries_addr + lo * 24u64) != key_hash {
-        return .None
-    }
-    let rec_addr: u64 = entries_addr + lo * 24u64
-    let val_off: u64 = raw_read_u32(rec_addr + 16u64).to_u64()
-    let val_len: u64 = raw_read_u32(rec_addr + 20u64).to_u64()
-    if val_off > pool_len || val_len > pool_len - val_off {
-        return .None
-    }
-    .Some((pool_addr + val_off, val_len))
+    .None
+}
+
+/// Binary-searches a mapped `.clot` `SECT_LOCALIZATION` (`MLOC` v1, `MLC2` v2, or datapack
+/// `MLOC` v2) section for `key_hash` in the default (`en_us`) locale and returns
+/// `(raw_val_addr, val_len)` on match.
+pub fn clot_locate_locale(clot_addr: u64, clot_len: u64, key_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    clot_locate_locale_tag(clot_addr, clot_len, rt_loc_tag_en_us(), false, key_hash)
 }
 
 /// Scans a tagged 16-byte directory inside `SECT_BIN_TABLES` (`5`) for a subtable
@@ -5235,10 +5386,122 @@ priv fn clot_copy_asset_slot_mmap(
     mmap_slot_copy_span(slot, gen, arena_off + data_off, data_len, mut out)
 }
 
-priv fn clot_copy_locale_slot_mmap(
+priv fn clot_copy_mloc1_mmap_at(
+    slot: u32,
+    gen: u64,
+    sec_off: u64,
+    sec_len: u64,
+    key_hash: u64,
+    mut out: [u8],
+) -> i64 needs { sys.SysC } {
+    if sec_len < RT_MLOC_V1_HDR {
+        return CLOT_COPY_MISS
+    }
+    let lhdr: [u8; 16] = [0u8; 16]
+    if sys.SysC.msys_mmap_copy(slot, gen, sec_off, mut lhdr) != 16i64 {
+        return CLOT_COPY_STALE
+    }
+    let magic: u32 = std.bytes.load_u32_le(lhdr, 0u64)
+    let ver: u32 = std.bytes.load_u32_le(lhdr, 4u64)
+    if magic != RT_MLOC_MAGIC || ver != 1u32 {
+        return CLOT_COPY_MISS
+    }
+    let count: u64 = std.bytes.load_u32_le(lhdr, 8u64).to_u64()
+    let pool_len: u64 = std.bytes.load_u32_le(lhdr, 12u64).to_u64()
+    if count == 0u64 || count > (sec_len - RT_MLOC_V1_HDR) / RT_MLOC_V1_ENTRY {
+        return CLOT_COPY_MISS
+    }
+    let entries_bytes: u64 = count * RT_MLOC_V1_ENTRY
+    if pool_len > sec_len - RT_MLOC_V1_HDR - entries_bytes {
+        return CLOT_COPY_MISS
+    }
+    let entries_off: u64 = sec_off + RT_MLOC_V1_HDR
+    let pool_off: u64 = entries_off + entries_bytes
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    let h_buf: [u8; 8] = [0u8; 8]
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if sys.SysC.msys_mmap_copy(slot, gen, entries_off + mid * RT_MLOC_V1_ENTRY, mut h_buf) != 8i64 {
+            return CLOT_COPY_STALE
+        }
+        if std.bytes.load_u64_le(h_buf, 0u64) < key_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= count {
+        return CLOT_COPY_MISS
+    }
+    let rec: [u8; 24] = [0u8; 24]
+    if sys.SysC.msys_mmap_copy(slot, gen, entries_off + lo * RT_MLOC_V1_ENTRY, mut rec) != 24i64 {
+        return CLOT_COPY_STALE
+    }
+    if std.bytes.load_u64_le(rec, 0u64) != key_hash {
+        return CLOT_COPY_MISS
+    }
+    let val_off: u64 = std.bytes.load_u32_le(rec, 16u64).to_u64()
+    let val_len: u64 = std.bytes.load_u32_le(rec, 20u64).to_u64()
+    if val_off > pool_len || val_len > pool_len - val_off {
+        return CLOT_COPY_MISS
+    }
+    mmap_slot_copy_span(slot, gen, pool_off + val_off, val_len, mut out)
+}
+
+priv fn clot_copy_mlc2_dir_mmap(
+    slot: u32,
+    gen: u64,
+    entries_off: u64,
+    total_entries: u64,
+    pool_off: u64,
+    pool_len: u64,
+    first: u64,
+    cnt: u64,
+    key_hash: u64,
+    mut out: [u8],
+) -> i64 needs { sys.SysC } {
+    if cnt == 0u64 || first > total_entries || cnt > total_entries - first {
+        return CLOT_COPY_MISS
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = cnt
+    let h_buf: [u8; 8] = [0u8; 8]
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if sys.SysC.msys_mmap_copy(slot, gen, entries_off + (first + mid) * RT_MLC2_ENTRY, mut h_buf) != 8i64 {
+            return CLOT_COPY_STALE
+        }
+        if std.bytes.load_u64_le(h_buf, 0u64) < key_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= cnt {
+        return CLOT_COPY_MISS
+    }
+    let rec: [u8; 16] = [0u8; 16]
+    if sys.SysC.msys_mmap_copy(slot, gen, entries_off + (first + lo) * RT_MLC2_ENTRY, mut rec) != 16i64 {
+        return CLOT_COPY_STALE
+    }
+    if std.bytes.load_u64_le(rec, 0u64) != key_hash {
+        return CLOT_COPY_MISS
+    }
+    let val_off: u64 = std.bytes.load_u32_le(rec, 8u64).to_u64()
+    let val_len: u64 = std.bytes.load_u32_le(rec, 12u64).to_u64()
+    if val_off > pool_len || val_len > pool_len - val_off {
+        return CLOT_COPY_MISS
+    }
+    mmap_slot_copy_span(slot, gen, pool_off + val_off, val_len, mut out)
+}
+
+priv fn clot_copy_locale_slot_mmap_tag(
     slot: u32,
     gen: u64,
     clot_len: u64,
+    tag: [u8; 16],
+    exact_only: bool,
     key_hash: u64,
     mut out: [u8],
 ) -> i64 needs { sys.SysC } {
@@ -5260,47 +5523,108 @@ priv fn clot_copy_locale_slot_mmap(
     }
     let magic: u32 = std.bytes.load_u32_le(lhdr, 0u64)
     let ver: u32 = std.bytes.load_u32_le(lhdr, 4u64)
-    if magic != 0x434F4C4Du32 || ver != 1u32 {
-        return CLOT_COPY_MISS
+    if magic == RT_MLOC_MAGIC && ver == 1u32 {
+        if exact_only && !rt_loc_is_en_us(tag) {
+            return CLOT_COPY_MISS
+        }
+        return clot_copy_mloc1_mmap_at(slot, gen, sec_off, sec_len, key_hash, mut out)
     }
-    let count: u64 = std.bytes.load_u32_le(lhdr, 8u64).to_u64()
-    let pool_len: u64 = std.bytes.load_u32_le(lhdr, 12u64).to_u64()
-    let entries_bytes: u64 = count * 24u64
-    if count == 0u64 || entries_bytes > sec_len - 16u64 || pool_len > sec_len - 16u64 - entries_bytes {
-        return CLOT_COPY_MISS
-    }
-    let entries_off: u64 = sec_off + 16u64
-    let pool_off: u64 = entries_off + entries_bytes
-    let lo: u64 = 0u64
-    let hi: u64 = count
-    let h_buf: [u8; 8] = [0u8; 8]
-    while lo < hi {
-        let mid: u64 = lo + ((hi - lo) >> 1u64)
-        if sys.SysC.msys_mmap_copy(slot, gen, entries_off + mid * 24u64, mut h_buf) != 8i64 {
+    if magic == RT_MLC2_MAGIC && ver == 2u32 {
+        if sec_len < RT_MLC2_HDR {
+            return CLOT_COPY_MISS
+        }
+        let mhdr: [u8; 24] = [0u8; 24]
+        if sys.SysC.msys_mmap_copy(slot, gen, sec_off, mut mhdr) != 24i64 {
             return CLOT_COPY_STALE
         }
-        if std.bytes.load_u64_le(h_buf, 0u64) < key_hash {
-            lo = mid + 1u64
-        } else {
-            hi = mid
+        let lc: u64 = std.bytes.load_u32_le(mhdr, 8u64).to_u64()
+        let def_idx: u32 = std.bytes.load_u32_le(mhdr, 12u64)
+        let te: u64 = std.bytes.load_u32_le(mhdr, 16u64).to_u64()
+        let plen: u64 = std.bytes.load_u32_le(mhdr, 20u64).to_u64()
+        if lc == 0u64 || lc > (sec_len - RT_MLC2_HDR) / RT_MLC2_DIR {
+            return CLOT_COPY_MISS
+        }
+        let eoff: u64 = RT_MLC2_HDR + lc * RT_MLC2_DIR
+        if te > (sec_len - eoff) / RT_MLC2_ENTRY {
+            return CLOT_COPY_MISS
+        }
+        let poff: u64 = eoff + te * RT_MLC2_ENTRY
+        if plen > sec_len - poff {
+            return CLOT_COPY_MISS
+        }
+        let matched: u32 = RT_MLC2_NO_DEFAULT
+        let dbuf: [u8; 24] = [0u8; 24]
+        if tag[0u64] != 0u8 {
+            let li: u64 = 0u64
+            while li < lc {
+                if sys.SysC.msys_mmap_copy(slot, gen, sec_off + RT_MLC2_HDR + li * RT_MLC2_DIR, mut dbuf) != 24i64 {
+                    return CLOT_COPY_STALE
+                }
+                if rt_loc_cmp_tag16(rt_loc_read_tag16(dbuf, 0u64), tag) == Ordering.Equal {
+                    matched = li.to_u32()
+                    let first: u64 = std.bytes.load_u32_le(dbuf, 16u64).to_u64()
+                    let cnt: u64 = std.bytes.load_u32_le(dbuf, 20u64).to_u64()
+                    let rc: i64 = clot_copy_mlc2_dir_mmap(slot, gen, sec_off + eoff, te, sec_off + poff, plen, first, cnt, key_hash, mut out)
+                    if rc != CLOT_COPY_MISS {
+                        return rc
+                    }
+                    break
+                }
+                li += 1u64
+            }
+        }
+        if !exact_only && def_idx != RT_MLC2_NO_DEFAULT && def_idx != matched && def_idx.to_u64() < lc {
+            if sys.SysC.msys_mmap_copy(slot, gen, sec_off + RT_MLC2_HDR + def_idx.to_u64() * RT_MLC2_DIR, mut dbuf) != 24i64 {
+                return CLOT_COPY_STALE
+            }
+            let first: u64 = std.bytes.load_u32_le(dbuf, 16u64).to_u64()
+            let cnt: u64 = std.bytes.load_u32_le(dbuf, 20u64).to_u64()
+            return clot_copy_mlc2_dir_mmap(slot, gen, sec_off + eoff, te, sec_off + poff, plen, first, cnt, key_hash, mut out)
+        }
+        return CLOT_COPY_MISS
+    }
+    if magic == RT_MLOC_MAGIC && ver == 2u32 {
+        let lc: u64 = std.bytes.load_u16_le(lhdr, 8u64).to_u64()
+        let def_idx: u16 = std.bytes.load_u16_le(lhdr, 10u64)
+        if lc == 0u64 || lc > (sec_len - RT_MLOC_V2_HDR) / RT_MLOC_V2_DIR {
+            return CLOT_COPY_MISS
+        }
+        let dir_end: u64 = RT_MLOC_V2_HDR + lc * RT_MLOC_V2_DIR
+        let matched: u16 = RT_MLOC_V2_NO_DEFAULT
+        let dbuf: [u8; 24] = [0u8; 24]
+        if tag[0u64] != 0u8 {
+            let li: u64 = 0u64
+            while li < lc {
+                if sys.SysC.msys_mmap_copy(slot, gen, sec_off + RT_MLOC_V2_HDR + li * RT_MLOC_V2_DIR, mut dbuf) != 24i64 {
+                    return CLOT_COPY_STALE
+                }
+                if rt_loc_cmp_tag16(rt_loc_read_tag16(dbuf, 0u64), tag) == Ordering.Equal {
+                    matched = li.to_u16()
+                    let boff: u64 = std.bytes.load_u32_le(dbuf, 16u64).to_u64()
+                    let blen: u64 = std.bytes.load_u32_le(dbuf, 20u64).to_u64()
+                    if boff >= dir_end && boff <= sec_len && blen <= sec_len - boff {
+                        let rc: i64 = clot_copy_mloc1_mmap_at(slot, gen, sec_off + boff, blen, key_hash, mut out)
+                        if rc != CLOT_COPY_MISS {
+                            return rc
+                        }
+                    }
+                    break
+                }
+                li += 1u64
+            }
+        }
+        if !exact_only && def_idx != RT_MLOC_V2_NO_DEFAULT && def_idx != matched && def_idx.to_u64() < lc {
+            if sys.SysC.msys_mmap_copy(slot, gen, sec_off + RT_MLOC_V2_HDR + def_idx.to_u64() * RT_MLOC_V2_DIR, mut dbuf) != 24i64 {
+                return CLOT_COPY_STALE
+            }
+            let boff: u64 = std.bytes.load_u32_le(dbuf, 16u64).to_u64()
+            let blen: u64 = std.bytes.load_u32_le(dbuf, 20u64).to_u64()
+            if boff >= dir_end && boff <= sec_len && blen <= sec_len - boff {
+                return clot_copy_mloc1_mmap_at(slot, gen, sec_off + boff, blen, key_hash, mut out)
+            }
         }
     }
-    if lo >= count {
-        return CLOT_COPY_MISS
-    }
-    let rec: [u8; 24] = [0u8; 24]
-    if sys.SysC.msys_mmap_copy(slot, gen, entries_off + lo * 24u64, mut rec) != 24i64 {
-        return CLOT_COPY_STALE
-    }
-    if std.bytes.load_u64_le(rec, 0u64) != key_hash {
-        return CLOT_COPY_MISS
-    }
-    let val_off: u64 = std.bytes.load_u32_le(rec, 16u64).to_u64()
-    let val_len: u64 = std.bytes.load_u32_le(rec, 20u64).to_u64()
-    if val_off > pool_len || val_len > pool_len - val_off {
-        return CLOT_COPY_MISS
-    }
-    mmap_slot_copy_span(slot, gen, pool_off + val_off, val_len, mut out)
+    CLOT_COPY_MISS
 }
 
 /// Scans mounted `.clot` slots `0..255` in order and copies asset `path_hash` into `out`.
@@ -5340,6 +5664,44 @@ pub fn clot_slots_copy_asset(
     CLOT_COPY_MISS
 }
 
+/// Scans mounted `.clot` slots `0..255` in order and copies localization entry `key_hash` for
+/// `tag` (or also the section's default `en_us` locale when `exact_only` is `false`) into `out`.
+///
+/// Supports `MLOC` v1, `MLC2` v2, and datapack `MLOC` v2 sections, using generation-checked
+/// `sys.SysC.msys_mmap_copy` for `msys_mmap`-backed slots.
+pub fn clot_slots_copy_locale_tag(
+    addrs: [u64; 256],
+    lens: [u64; 256],
+    gens: [u64; 256],
+    tag: [u8; 16],
+    exact_only: bool,
+    key_hash: u64,
+    mut out: [u8],
+) -> i64 needs { sys.SysC } {
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        let addr: u64 = addrs[s]
+        let len: u64 = lens[s]
+        let gen: u64 = gens[s]
+        if gen != 0u64 {
+            let rc: i64 = clot_copy_locale_slot_mmap_tag(s.to_u32(), gen, len, tag, exact_only, key_hash, mut out)
+            if rc != CLOT_COPY_MISS {
+                return rc
+            }
+        } else if addr != 0u64 && len != 0u64 {
+            if clot_locate_locale_tag(addr, len, tag, exact_only, key_hash) is .Some((src, dlen)) {
+                let copy_n: u64 = if dlen < out.len() { dlen } else { out.len() }
+                if copy_n > 0u64 {
+                    sys.SysC.msys_mem_copy(src, mut out[0u64..copy_n])
+                }
+                return dlen.to_i64()
+            }
+        }
+        s += 1u64
+    }
+    CLOT_COPY_MISS
+}
+
 /// Scans mounted `.clot` slots `0..255` in order and copies localization entry `key_hash` into `out`.
 ///
 /// For active `msys_mmap`-backed slots (`gens[slot] != 0`), every header, index, and payload
@@ -5353,28 +5715,7 @@ pub fn clot_slots_copy_locale(
     key_hash: u64,
     mut out: [u8],
 ) -> i64 needs { sys.SysC } {
-    let s: u64 = 0u64
-    while s < MAX_MMAP_SLOTS.to_u64() {
-        let addr: u64 = addrs[s]
-        let len: u64 = lens[s]
-        let gen: u64 = gens[s]
-        if gen != 0u64 {
-            let rc: i64 = clot_copy_locale_slot_mmap(s.to_u32(), gen, len, key_hash, mut out)
-            if rc != CLOT_COPY_MISS {
-                return rc
-            }
-        } else if addr != 0u64 && len != 0u64 {
-            if clot_locate_locale(addr, len, key_hash) is .Some((src, dlen)) {
-                let copy_n: u64 = if dlen < out.len() { dlen } else { out.len() }
-                if copy_n > 0u64 {
-                    sys.SysC.msys_mem_copy(src, mut out[0u64..copy_n])
-                }
-                return dlen.to_i64()
-            }
-        }
-        s += 1u64
-    }
-    CLOT_COPY_MISS
+    clot_slots_copy_locale_tag(addrs, lens, gens, rt_loc_tag_en_us(), false, key_hash, mut out)
 }
 
 priv fn clot_recipe_count_slot_mmap(slot: u32, gen: u64, clot_len: u64) -> i64 needs { sys.SysC } {

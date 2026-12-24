@@ -4599,6 +4599,9 @@ priv fn svc_lazy_load_ui_sprite(
     if bh == 0u64 || sprite_key == 0u64 {
         return SVC_SPRITE_LOAD_MISS
     }
+    if rt_try_load_host_ui_sprite(mut ctx, bh, sprite_key, true) {
+        return SVC_SPRITE_LOAD_OK
+    }
     let b_bx43: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl43: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx43)
     let addrs: [u64; 256] = b_sl43[0u64].clot_addrs
@@ -4616,7 +4619,11 @@ priv fn svc_lazy_load_ui_sprite(
         si += 1u64
     }
     if !has_slot {
-        return SVC_SPRITE_LOAD_MISS
+        return if rt_try_load_host_ui_sprite(mut ctx, bh, sprite_key, false) {
+            SVC_SPRITE_LOAD_OK
+        } else {
+            SVC_SPRITE_LOAD_MISS
+        }
     }
 
     let empty: [u8; 0] = []
@@ -4681,6 +4688,9 @@ priv fn svc_lazy_load_ui_sprite(
         if ui.queue_sprite_rgba8(mut ctx, sprite_key, img.pixels.view_of(), img.width, img.height) {
             return SVC_SPRITE_LOAD_OK
         }
+    }
+    if rt_try_load_host_ui_sprite(mut ctx, bh, sprite_key, false) {
+        return SVC_SPRITE_LOAD_OK
     }
     SVC_SPRITE_LOAD_MISS
 }

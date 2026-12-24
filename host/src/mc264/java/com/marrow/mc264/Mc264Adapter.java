@@ -931,6 +931,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             publishedBlockFactsFluidTags = false;
         }
         resetRegistryIdsLocal();
+        lastServerLocaleLanguage = null;
+        if (!runtime.isDedicatedServer()) {
+            Mc264HostAssets.reset();
+        }
         Minecraft mc = this.client;
         if (!activeSoundVoices.isEmpty()) {
             SoundManager sm = mc != null ? mc.getSoundManager() : null;
@@ -5592,6 +5596,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clientRecipes.sync(mc, ad.runtime, ad::itemHash);
         }
         Mc264BlockAppearance.onClientTick(ad, mc);
+        Mc264HostAssets.onClientTick(ad, mc);
         ad.audio.syncBeforeHooks(mc);
         ad.syncLodBeforeHooks();
         ad.syncLocalPlayerId(mc);
@@ -6682,6 +6687,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clientRecipes.resetLocal();
         }
         ad.resetRegistryIdsLocal();
+        Mc264HostAssets.reset();
         CreativeTabPages.reset();
         Mc264ScreenText.reset();
         ad.runtime.clearMenuActionRing();
@@ -9060,6 +9066,41 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    private Object lastServerLocaleLanguage;
+
+    /** Publishes vanilla {@code en_us} translations on dedicated servers using only common APIs. */
+    private void publishServerDefaultLocaleIfNeeded() {
+        if (!runtime.isDedicatedServer() || !runtime.isInitialized()) {
+            return;
+        }
+        net.minecraft.locale.Language lang = net.minecraft.locale.Language.getInstance();
+        if (lang == null || lang == lastServerLocaleLanguage) {
+            return;
+        }
+        HashMap<String, String> raw = new HashMap<>(8192);
+        try (java.io.InputStream in = net.minecraft.locale.Language.class.getResourceAsStream("/assets/minecraft/lang/en_us.json")) {
+            if (in != null) {
+                net.minecraft.locale.Language.loadFromJson(in, raw::put);
+            }
+        } catch (java.io.IOException | RuntimeException ex) {
+            runtime.diagnostics().warn("HOST_LOCALE_READ", "Failed reading default en_us.json: " + ex);
+            return;
+        }
+        net.minecraft.locale.DeprecatedTranslationsInfo.loadFromDefaultResource().applyToMap(raw);
+        HashMap<String, String> resolved = new HashMap<>(raw.size() + 16);
+        for (Map.Entry<String, String> e : raw.entrySet()) {
+            String key = e.getKey();
+            if (lang.has(key)) {
+                resolved.put(key, lang.getOrDefault(key));
+            }
+        }
+        byte[] mlc2 = com.marrow.hostcore.HostAssetsCodec.encodeMlc2SingleLocale(
+            com.marrow.hostcore.HostAssetsCodec.DEFAULT_LOCALE, resolved);
+        if (mlc2 != null && runtime.publishHostLocaleRegion(mlc2)) {
+            lastServerLocaleLanguage = lang;
+        }
+    }
+
     private void resetRegistryIdsLocal() {
         synchronized (registryIdsPublishLock) {
             publishedStaticRegistrySizes = null;
@@ -9378,6 +9419,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ad.publishBlockFactsIfNeeded();
             ad.publishStaticRegistryIdsIfNeeded();
+            ad.publishServerDefaultLocaleIfNeeded();
             if (srv != null) {
                 Object rm = srv.getRecipeManager();
                 if (rm != ad.lastDynamicRecipesManager) {

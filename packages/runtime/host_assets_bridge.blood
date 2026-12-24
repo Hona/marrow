@@ -1,0 +1,432 @@
+namespace runtime
+
+// Host-published localization (`MLC2` v2) and UI sprite PNG bundle (`MSPR` v1) bridge.
+//
+// Published by `HostCoreRuntime` via retained off-heap regions:
+//   - `marrow.host_locale_region`   (client active locale + resource packs, or dedicated-server `en_us`)
+//   - `marrow.host_sprites_region`  (client-only `ResourceManager` GUI sprites and fluid still/flow PNGs)
+
+/// Config key carrying the host-published retained off-heap active localization (`MLC2` v2)
+/// region descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_HOST_LOCALE_REGION: str = "marrow.host_locale_region"
+
+/// Config key carrying the host-published retained off-heap UI sprite PNG bundle (`MSPR` v1)
+/// region descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_HOST_SPRITES_REGION: str = "marrow.host_sprites_region"
+
+/// Maximum byte size accepted for a host-published `MLC2` v2 localization region (16 MiB).
+pub const RT_HOST_LOCALE_MAX_BYTES: u64 = 16_777_216u64
+
+/// Little-endian magic word `"MSPR"` (`0x5250534D`) for host-published sprite PNG bundles.
+pub const RT_MSPR_MAGIC: u32 = 0x5250534Du32
+
+/// Binary format version accepted for `MSPR` host sprite PNG bundles.
+pub const RT_MSPR_VERSION: u32 = 1u32
+
+/// Fixed byte size of an `MSPR` v1 header (`24` bytes).
+pub const RT_MSPR_HEADER_BYTES: u64 = 24u64
+
+/// Fixed byte size of one `MSPR` v1 sorted alias entry (`24` bytes).
+pub const RT_MSPR_ENTRY_BYTES: u64 = 24u64
+
+/// Maximum byte size accepted for a host-published `MSPR` v1 sprite region (16 MiB).
+pub const RT_MSPR_MAX_BYTES: u64 = 16_777_216u64
+
+/// `MSPR` entry flag: crop a tall animated vertical strip (`h > w && h % w == 0`) to its first `w x w` frame.
+pub const RT_MSPR_FLAG_FIRST_FRAME: u32 = 1u32
+
+/// `MSPR` entry flag: provided by a non-vanilla, non-Marrow resource pack and overrides `.clot` assets.
+pub const RT_MSPR_FLAG_PACK_OVERRIDE: u32 = 2u32
+
+/// Bitmask of all defined `MSPR` v1 entry flags.
+pub const RT_MSPR_FLAG_MASK: u32 = 3u32
+
+/// Owned runtime copy of the host-published active localization table and UI sprite PNG bundle.
+pub struct HostAssetsState {
+    /// Validated `MLC2` v2 bytes, or empty when unpublished.
+    pub locale_raw: Vec<u8>
+    /// Active 16-byte zero-padded ASCII lowercase locale tag from `locale_raw`.
+    pub locale_tag: [u8; 16]
+    /// `true` when `locale_tag` was populated by a published `MLC2` v2 region.
+    pub has_locale_tag: bool
+    /// Validated `MSPR` v1 bytes, or empty when unpublished.
+    pub sprites_raw: Vec<u8>
+    /// Last published `MSPR` v1 reload epoch (`0` when unpublished).
+    pub sprites_epoch: u32
+    /// `true` once at least one sprite from the current `sprites_raw` was queued into `UiContext`.
+    pub sprites_used: bool
+}
+
+/// Returns an empty `HostAssetsState`.
+pub fn rt_host_assets_state_new() -> HostAssetsState {
+    HostAssetsState {
+        locale_raw: Vec.new<u8>()
+        locale_tag: [0u8; 16]
+        has_locale_tag: false
+        sprites_raw: Vec.new<u8>()
+        sprites_epoch: 0u32
+        sprites_used: false
+    }
+}
+
+priv fn rt_host_assets_clear_locale(mut st: HostAssetsState) {
+    st.locale_raw = Vec.new<u8>()
+    st.locale_tag = [0u8; 16]
+    st.has_locale_tag = false
+}
+
+priv fn rt_host_assets_clear_sprites(mut st: HostAssetsState) -> bool {
+    let was_used: bool = st.sprites_used
+    st.sprites_raw = Vec.new<u8>()
+    st.sprites_epoch = 0u32
+    st.sprites_used = false
+    was_used
+}
+
+priv fn rt_host_assets_reset_shutdown(mut b: HostBridge) {
+    rt_host_assets_clear_locale(mut b.host_assets)
+    let _u: bool = rt_host_assets_clear_sprites(mut b.host_assets)
+}
+
+/// Validates and installs a host-published `MLC2` v2 localization buffer.
+pub fn rt_host_locale_apply_mlc2(mut st: HostAssetsState, move raw: Vec<u8>) -> bool {
+    if raw.len() < RT_MLC2_HDR || raw.len() > RT_HOST_LOCALE_MAX_BYTES {
+        return false
+    }
+    if !rt_loc_validate_mlc2(raw.view_of()) {
+        return false
+    }
+    let lc: u32 = std.bytes.load_u32_le(raw.view_of(), 8u64)
+    if lc == 0u32 {
+        st.locale_tag = [0u8; 16]
+        st.has_locale_tag = false
+    } else {
+        st.locale_tag = rt_loc_read_tag16(raw.view_of(), RT_MLC2_HDR)
+        st.has_locale_tag = true
+    }
+    st.locale_raw = move raw
+    true
+}
+
+/// Binary-searches the validated host `MLC2` v2 buffer for `key_hash` with zero heap allocations.
+///
+/// Returns the full UTF-8 byte length on hit (copying up to `out.len()` bytes), or `CLOT_COPY_MISS`.
+@budget(max_heap_allocs: 0)
+pub fn rt_host_locale_copy(st: HostAssetsState, key_hash: u64, mut out: [u8]) -> i64 {
+    let raw: [u8] = st.locale_raw.view_of()
+    let n: u64 = raw.len()
+    if n < RT_MLC2_HDR {
+        return CLOT_COPY_MISS
+    }
+    let lc: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let te: u64 = std.bytes.load_u32_le(raw, 16u64).to_u64()
+    let plen: u64 = std.bytes.load_u32_le(raw, 20u64).to_u64()
+    if lc == 0u64 || te == 0u64 {
+        return CLOT_COPY_MISS
+    }
+    let eoff: u64 = RT_MLC2_HDR + lc * RT_MLC2_DIR
+    let poff: u64 = eoff + te * RT_MLC2_ENTRY
+    let first: u64 = std.bytes.load_u32_le(raw, RT_MLC2_HDR + 16u64).to_u64()
+    let cnt: u64 = std.bytes.load_u32_le(raw, RT_MLC2_HDR + 20u64).to_u64()
+    let lo: u64 = 0u64
+    let hi: u64 = cnt
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = std.bytes.load_u64_le(raw, eoff + (first + mid) * RT_MLC2_ENTRY)
+        if h < key_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= cnt {
+        return CLOT_COPY_MISS
+    }
+    let eo: u64 = eoff + (first + lo) * RT_MLC2_ENTRY
+    if std.bytes.load_u64_le(raw, eo) != key_hash {
+        return CLOT_COPY_MISS
+    }
+    let vo: u64 = std.bytes.load_u32_le(raw, eo + 8u64).to_u64()
+    let vl: u64 = std.bytes.load_u32_le(raw, eo + 12u64).to_u64()
+    if vo > plen || vl > plen - vo || poff + vo + vl > n {
+        return CLOT_COPY_MISS
+    }
+    let copy_n: u64 = if vl < out.len() { vl } else { out.len() }
+    let i: u64 = 0u64
+    while i < copy_n {
+        out[i] = raw[poff + vo + i]
+        i += 1u64
+    }
+    vl.to_i64()
+}
+
+/// Validates an `MSPR` v1 host sprite PNG bundle in full and returns its non-zero `epoch`.
+@budget(max_heap_allocs: 0)
+pub fn rt_host_sprites_validate(raw: [u8]) -> Option<u32> {
+    let n: u64 = raw.len()
+    if n < RT_MSPR_HEADER_BYTES || n > RT_MSPR_MAX_BYTES {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != RT_MSPR_MAGIC
+        || std.bytes.load_u32_le(raw, 4u64) != RT_MSPR_VERSION
+    {
+        return .None
+    }
+    let entry_count: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let blob_count: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
+    let pool_bytes: u64 = std.bytes.load_u32_le(raw, 16u64).to_u64()
+    let epoch: u32 = std.bytes.load_u32_le(raw, 20u64)
+    if epoch == 0u32 || blob_count > entry_count {
+        return .None
+    }
+    let rem: u64 = n - RT_MSPR_HEADER_BYTES
+    if entry_count > rem / RT_MSPR_ENTRY_BYTES {
+        return .None
+    }
+    let pool_off: u64 = RT_MSPR_HEADER_BYTES + entry_count * RT_MSPR_ENTRY_BYTES
+    if pool_bytes != n - pool_off || (entry_count == 0u64 && pool_bytes != 0u64) {
+        return .None
+    }
+    let prev_h: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entry_count {
+        let eo: u64 = RT_MSPR_HEADER_BYTES + i * RT_MSPR_ENTRY_BYTES
+        let h: u64 = std.bytes.load_u64_le(raw, eo)
+        if h == 0u64 || (i > 0u64 && h <= prev_h) {
+            return .None
+        }
+        let doff: u64 = std.bytes.load_u32_le(raw, eo + 8u64).to_u64()
+        let dlen: u64 = std.bytes.load_u32_le(raw, eo + 12u64).to_u64()
+        let flags: u32 = std.bytes.load_u32_le(raw, eo + 16u64)
+        let reserved: u32 = std.bytes.load_u32_le(raw, eo + 20u64)
+        if dlen == 0u64 || dlen > UI_LAZY_SPRITE_MAX_PNG_BYTES {
+            return .None
+        }
+        if doff > pool_bytes || dlen > pool_bytes - doff {
+            return .None
+        }
+        if (flags & (~RT_MSPR_FLAG_MASK)) != 0u32 || reserved != 0u32 {
+            return .None
+        }
+        prev_h = h
+        i += 1u64
+    }
+    .Some(epoch)
+}
+
+/// Binary-searches a validated `MSPR` v1 buffer for `key_hash`, returning `(abs_off, len, flags)`.
+@budget(max_heap_allocs: 0)
+pub fn rt_host_sprites_lookup(raw: [u8], key_hash: u64) -> Option<(u64, u64, u32)> {
+    let n: u64 = raw.len()
+    if key_hash == 0u64 || n < RT_MSPR_HEADER_BYTES {
+        return .None
+    }
+    let entry_count: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    if entry_count == 0u64 {
+        return .None
+    }
+    let pool_off: u64 = RT_MSPR_HEADER_BYTES + entry_count * RT_MSPR_ENTRY_BYTES
+    let lo: u64 = 0u64
+    let hi: u64 = entry_count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = std.bytes.load_u64_le(raw, RT_MSPR_HEADER_BYTES + mid * RT_MSPR_ENTRY_BYTES)
+        if h < key_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= entry_count {
+        return .None
+    }
+    let eo: u64 = RT_MSPR_HEADER_BYTES + lo * RT_MSPR_ENTRY_BYTES
+    if std.bytes.load_u64_le(raw, eo) != key_hash {
+        return .None
+    }
+    let doff: u64 = std.bytes.load_u32_le(raw, eo + 8u64).to_u64()
+    let dlen: u64 = std.bytes.load_u32_le(raw, eo + 12u64).to_u64()
+    let flags: u32 = std.bytes.load_u32_le(raw, eo + 16u64)
+    if pool_off > n || doff > n - pool_off || dlen > n - pool_off - doff {
+        return .None
+    }
+    .Some((pool_off + doff, dlen, flags))
+}
+
+priv fn rt_host_sprites_has_override(raw: [u8]) -> bool {
+    if raw.len() < RT_MSPR_HEADER_BYTES {
+        return false
+    }
+    let entry_count: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let i: u64 = 0u64
+    while i < entry_count {
+        let eo: u64 = RT_MSPR_HEADER_BYTES + i * RT_MSPR_ENTRY_BYTES
+        if (std.bytes.load_u32_le(raw, eo + 16u64) & RT_MSPR_FLAG_PACK_OVERRIDE) != 0u32 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rt_host_sprites_invalidate_ui(full_reset: bool) needs { sys.SysC, RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return
+    }
+    let ctx_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    defer rt_box_put<ui.UiContext>(uh, move ctx_bx)
+    let ctx_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_bx)
+    if full_reset {
+        ui.reset_sprites(mut ctx_sl[0u64])
+    } else {
+        ui.clear_sprite_misses(mut ctx_sl[0u64])
+    }
+}
+
+priv fn rt_apply_host_locale_region(val: str) -> bool needs { sys.SysC, RtC } {
+    if val.len() == 0u64 || val == "0" {
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_host_assets_clear_locale(mut b_sl[0u64].host_assets)
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    if addr == 0u64 || len < RT_MLC2_HDR || len > RT_HOST_LOCALE_MAX_BYTES {
+        return false
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let raw_buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut raw_buf.view_of_mut())
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    rt_host_locale_apply_mlc2(mut b_sl[0u64].host_assets, move raw_buf)
+}
+
+priv fn rt_apply_host_sprites_region(val: str) -> bool needs { sys.SysC, RtC } {
+    if val.len() == 0u64 || val == "0" {
+        let need_reset: bool = false
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            need_reset = rt_host_assets_clear_sprites(mut b_sl[0u64].host_assets)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        if need_reset {
+            rt_host_sprites_invalidate_ui(true)
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    if addr == 0u64 || len < RT_MSPR_HEADER_BYTES || len > RT_MSPR_MAX_BYTES {
+        return false
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let is_server: bool = false
+    {
+        let b_chk: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_cs: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_chk)
+        if (b_cs[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+            is_server = true
+        } else if b_cs[0u64].frame_addr != 0u64
+            && (raw_read_u32(b_cs[0u64].frame_addr + wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SERVER) != 0u32
+        {
+            is_server = true
+        }
+        rt_box_put<HostBridge>(bh, move b_chk)
+    }
+    if is_server {
+        return false
+    }
+    let raw_buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut raw_buf.view_of_mut())
+    let .Some(epoch) = rt_host_sprites_validate(raw_buf.view_of()) else {
+        return false
+    }
+    let has_override: bool = rt_host_sprites_has_override(raw_buf.view_of())
+    let full_reset: bool = false
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        full_reset = b_sl[0u64].host_assets.sprites_used || has_override
+        b_sl[0u64].host_assets.sprites_raw = move raw_buf
+        b_sl[0u64].host_assets.sprites_epoch = epoch
+        b_sl[0u64].host_assets.sprites_used = false
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    rt_host_sprites_invalidate_ui(full_reset)
+    true
+}
+
+priv fn rt_try_load_host_ui_sprite(
+    mut ctx: ui.UiContext,
+    bh: u64,
+    sprite_key: u64,
+    override_only: bool,
+) -> bool needs { sys.SysC } {
+    if bh == 0u64 || sprite_key == 0u64 {
+        return false
+    }
+    let png_buf: Vec<u8> = Vec.new<u8>()
+    let flags: u32 = 0u32
+    let matched: bool = false
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let raw: [u8] = b_sl[0u64].host_assets.sprites_raw.view_of()
+        if rt_host_sprites_lookup(raw, sprite_key) is .Some((off, dlen, fl)) {
+            if !override_only || (fl & RT_MSPR_FLAG_PACK_OVERRIDE) != 0u32 {
+                let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dlen)
+                copy.push_bytes(raw[off..off + dlen])
+                png_buf = std.bytes.Bytes.into_vec(move copy)
+                flags = fl
+                matched = true
+            }
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    if !matched {
+        return false
+    }
+    let decoded: Option<image.RgbaImage> = try {
+        .Some(image.decode_png_rgba8(png_buf.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(img) = decoded else {
+        return false
+    }
+    let w: u32 = img.width
+    let h: u32 = img.height
+    if (flags & RT_MSPR_FLAG_FIRST_FRAME) != 0u32 && w > 0u32 && h > w && (h % w) == 0u32 {
+        h = w
+    }
+    let need: u64 = w.to_u64() * h.to_u64() * 4u64
+    if need == 0u64 || img.pixels.len() < need {
+        return false
+    }
+    if !ui.queue_sprite_rgba8(mut ctx, sprite_key, img.pixels.view_of()[0u64..need], w, h) {
+        return false
+    }
+    let b_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx2)
+    b_sl2[0u64].host_assets.sprites_used = true
+    rt_box_put<HostBridge>(bh, move b_bx2)
+    true
+}
