@@ -174,7 +174,7 @@ sample/
 namespace sample
 
 /// Reads one packed file staged under assets/sample/.
-fn read_asset(path: str) -> Result<Vec<u8>, str> needs { marrow.Assets } {
+priv fn read_asset(path: str) -> Result<Vec<u8>, str> needs { marrow.Assets } {
     let h: u64 = std.hash.xxh64(path, 0u64)
     if !marrow.Assets.asset_exists(h) {
         return .Err("missing asset: ${path}")
