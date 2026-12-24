@@ -356,7 +356,10 @@ pub struct TransferResultExt {
     pub missing_mask: u64
     /// 64-bit bitmask of entries `0..64` populated as ghost fallback placeholders or pattern slots.
     pub ghost_mask: u64
-    /// Total number of missing entries (saturated at `255`, including entries at index `>= 64`).
+    /// Fewest entries that must stay missing (saturated at `255`, including entries at index `>= 64`).
+    ///
+    /// Always exact when all entries ask for the same count. With mixed counts the search stops after a
+    /// fixed number of steps, so a recipe with more than nine entries may report an upper bound.
     pub missing_count: u8
     /// Post-transfer `ContainerSession.screen_rev` (incremented on change, unchanged otherwise).
     pub new_rev: u32
@@ -1971,6 +1974,7 @@ priv fn cs_pull_exact_into_target_capped(
     to_pull == 0i64
 }
 
+/// Search budget for entries with mixed counts, a packing problem without a fast exact answer.
 priv const CS_TAG_SOLVE_MAX_STEPS: u64 = 4096u64
 
 priv fn cs_find_or_add_pool(
@@ -2780,8 +2784,7 @@ priv fn cs_try_fill_jei_batch_mask(
     order: [u64],
     batch_k: u32,
     item_max_stacks: [(u64, i32)],
-    stop_on_first: bool,
-    allow_partial: bool,
+    complete_only: bool,
     mut trial: Vec<SlotStack>,
     mut miss_flags: [u8],
     mut inv: PlayerInvMirror,
@@ -2867,7 +2870,7 @@ priv fn cs_try_fill_jei_batch_mask(
                 if !slot_ok {
                     miss_total += 1u64
                     cs_record_missing(ri, mut first_missing, mut miss_mask, mut miss_count, mut miss_flags)
-                    if stop_on_first {
+                    if complete_only {
                         break
                     }
                 }
@@ -2889,15 +2892,15 @@ priv fn cs_try_fill_jei_batch_mask(
                     if SlotStack.is_empty(cur) {
                         has_empty_real = true
                         break
-                    } else if allow_partial && cur.count.to_i64() < rc.to_i64() * k_i64 {
+                    } else if !complete_only && cur.count.to_i64() < rc.to_i64() * k_i64 {
                         short_occ_count += 1u64
                     }
                 }
             }
             ei += 1u64
         }
-        if has_empty_real || (allow_partial && miss_total >= 2u64 && short_occ_count >= 2u64) {
-            let max_miss_excl: u64 = if allow_partial { miss_total } else { 1u64 }
+        if has_empty_real || (!complete_only && miss_total >= 2u64 && short_occ_count >= 2u64) {
+            let max_miss_excl: u64 = if complete_only { 1u64 } else { miss_total }
             if cs_solve_jei_overlapping_tags(
                 s,
                 base,
@@ -2907,7 +2910,7 @@ priv fn cs_try_fill_jei_batch_mask(
                 order,
                 k_i64,
                 item_max_stacks,
-                allow_partial,
+                !complete_only,
                 max_miss_excl,
                 mut trial,
                 mut miss_flags,
@@ -3214,7 +3217,6 @@ pub fn apply_jei_recipe_transfer_ext(
             1u32,
             item_max_stacks,
             false,
-            opts.allow_partial_ghost,
             mut best_work,
             mut miss_flags,
             mut inv,
@@ -3285,7 +3287,6 @@ pub fn apply_jei_recipe_transfer_ext(
                 min_existing + 1u32,
                 item_max_stacks,
                 true,
-                false,
                 mut trial,
                 mut scratch_flags,
                 mut inv,
@@ -3313,7 +3314,6 @@ pub fn apply_jei_recipe_transfer_ext(
                 mid,
                 item_max_stacks,
                 true,
-                false,
                 mut trial,
                 mut scratch_flags,
                 mut inv,

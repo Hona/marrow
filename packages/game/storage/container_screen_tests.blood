@@ -1258,6 +1258,18 @@ test "partial recipe transfer fills as many slots as possible and marks the rest
     cst_assert_slots_from(short, 0u64, [named, two_named, two_named, none, cst_n(CST_WOOD_OAK, 4i32)])
 }
 
+test "a refused recipe transfer names only what no arrangement could supply" {
+    let none: SlotStack = SlotStack.empty()
+    let s: ContainerSession = cst_wood_session([none, none, none], [cst_n(CST_WOOD_OAK, 1i32), cst_n(CST_WOOD_BIRCH, 1i32)])
+    let before: Vec<SlotStack> = cst_snapshot_slots(s)
+    // Birch in slot 0 and oak in slot 1 leave only the coal missing.
+    let required: [(u64, i32, bool); 3] = [(CST_TAG_OB, 1i32, true), (CST_TAG_O, 1i32, true), (CST_ITEM_COAL, 1i32, false)]
+    let r: TransferResultExt = cst_transfer(mut s, required, .CraftOne, false)
+    assert r.status == .MissingIngredients && !r.changed
+    assert r.missing_count == 1u8 && r.missing_mask == 4u64 && r.missing_index == 2i32
+    cst_assert_slots_eq(s, before.view_of())
+}
+
 test "a nine slot craft that needs deep search is found even when partial transfer is allowed" {
     let none: SlotStack = SlotStack.empty()
     let a: u64 = 0x8301u64
@@ -1396,11 +1408,8 @@ test "recipe transfer matches an exhaustive search and conserves every item" {
         } else {
             assert r.status == (if allow_partial { .PartialGhost } else { .MissingIngredients })
             statuses[if allow_partial { 2u64 } else { 3u64 }] += 1u32
-            if allow_partial {
-                assert r.missing_count.to_u64() == fewest
-            } else {
-                // A refused transfer reports what a first pass could not place, which may be more than `fewest`.
-                assert r.missing_count.to_u64() >= fewest
+            assert r.missing_count.to_u64() == fewest
+            if !allow_partial {
                 cst_assert_slots_eq(s, before.view_of())
             }
         }
