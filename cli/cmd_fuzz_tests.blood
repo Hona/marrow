@@ -1,0 +1,624 @@
+namespace cli
+
+// Unit and property tests for `marrow fuzz` (`cli/fuzz_host.blood` and `cli/cmd_fuzz.blood`).
+
+priv fn fzt_make_set_slot_v2(slot: i32, amount: i32, item_hash: u64, pid: u64, meta_id: u32) -> [u8; 28] {
+    let p: [u8; 28] = [0u8; 28]
+    wire.put_i32_le(mut p, 0u64, slot)
+    wire.put_i32_le(mut p, 4u64, amount)
+    wire.put_u64_le(mut p, 8u64, item_hash)
+    wire.put_u64_le(mut p, 16u64, pid)
+    wire.put_u32_le(mut p, 24u64, meta_id)
+    p
+}
+
+priv fn fzt_make_set_carried_v2(amount: i32, item_hash: u64, pid: u64, meta_id: u32) -> [u8; 24] {
+    let p: [u8; 24] = [0u8; 24]
+    wire.put_i32_le(mut p, 0u64, amount)
+    wire.put_u32_le(mut p, 4u64, meta_id)
+    wire.put_u64_le(mut p, 8u64, item_hash)
+    wire.put_u64_le(mut p, 16u64, pid)
+    p
+}
+
+priv fn fzt_make_drop_items_1(key_bits: u64, amount: i64) -> [u8; 32] {
+    let p: [u8; 32] = [0u8; 32]
+    wire.put_u16_le(mut p, 0u64, 0u16)
+    wire.put_u16_le(mut p, 2u64, 1u16)
+    wire.put_u32_le(mut p, 4u64, 0u32)
+    wire.put_u64_le(mut p, 8u64, fuzz_pack_pos64(0i32, 64i32, 2i32))
+    wire.put_u64_le(mut p, 16u64, key_bits)
+    wire.put_i64_le(mut p, 24u64, amount)
+    p
+}
+
+priv fn fzt_make_intern(meta_id: u32, codec_flags: u32, blob: [u8], bad_hash: bool) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + blob.len())
+    b.push_u32_le(meta_id)
+    b.push_u32_le(codec_flags)
+    let h: u64 = std.hash.xxh64(blob, 0u64)
+    b.push_u64_le(if bad_hash { h ^ 1u64 } else { h })
+    b.push_bytes(blob)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn fzt_has_rej(rejs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < rejs.len() {
+        if rejs[i] == needle { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "cmd_fuzz_parse_args_and_aliases" {
+    let .Ok(h) = parse_fuzz_args(["fuzz", "--help"]) else { assert false; return }
+    assert h.show_help
+
+    let .Ok(st) = parse_fuzz_args(["fuzz", "--self-test", "--json"]) else { assert false; return }
+    assert st.self_test && st.as_json
+    assert st.seed == FUZZ_DEFAULT_SEED
+    assert st.max_episodes_per_proc == 500u64
+
+    let .Ok(o) = parse_fuzz_args([
+        "fuzz",
+        "--clot", "a.clot",
+        "--clot", "b.clot",
+        "--dll", "marrow.dll",
+        "--seed", "0x6D6172726F77",
+        "--runs", "25",
+        "--steps", "40",
+        "--fault-rate", "0.05",
+        "--blocks", "mod:one, mod:two",
+        "--block", "mod:three",
+        "--block", "mod:one",
+        "--oracle", "strict",
+        "--no-shrink",
+        "--out-dir", "repros",
+        "--max-episodes-per-proc", "120",
+        "--timeout-sec", "15",
+        "--json",
+    ]) else { assert false; return }
+    assert o.clots.len() == 2u64
+    assert o.dll_path == "marrow.dll"
+    assert o.seed == 0x6D6172726F77u64
+    assert o.runs == 25u64
+    assert o.steps == 40u64
+    assert o.fault_rate > 0.049f64 && o.fault_rate < 0.051f64
+    assert o.blocks.len() == 3u64
+    assert o.oracle == .Strict
+    assert o.no_shrink
+    assert o.out_repro == "repros"
+    assert o.max_episodes_per_proc == 120u64
+    assert o.timeout_ms == 15_000u64
+    assert o.as_json
+
+    let .Ok(o2) = parse_fuzz_args(["fuzz", "--clot", "a.clot", "--oracle", "no-dupe", "--out-repro", "r.json", "--timeout-ms", "2500"]) else {
+        assert false
+        return
+    }
+    assert o2.oracle == .NoDupe
+    assert o2.out_repro == "r.json"
+    assert o2.timeout_ms == 2500u64
+
+    // Rejections.
+    assert parse_fuzz_args(["fuzz"]) is .Err
+    assert parse_fuzz_args(["fuzz", "--clot"]) is .Err
+    assert parse_fuzz_args(["fuzz", "--clot", "a.clot", "--runs", "0"]) is .Err
+    assert parse_fuzz_args(["fuzz", "--clot", "a.clot", "--steps", "0"]) is .Err
+    assert parse_fuzz_args(["fuzz", "--clot", "a.clot", "--fault-rate", "1.5"]) is .Err
+    assert parse_fuzz_args(["fuzz", "--clot", "a.clot", "--fault-rate", "-0.1"]) is .Err
+    assert parse_fuzz_args(["fuzz", "--clot", "a.clot", "--oracle", "bogus"]) is .Err
+    assert parse_fuzz_args(["fuzz", "--clot", "a.clot", "--seed", "0x_1"]) is .Err
+    assert parse_fuzz_args(["fuzz", "--clot", "a.clot", "--timeout-ms", "10"]) is .Err
+    assert parse_fuzz_args(["fuzz", "--clot", "a.clot", "--timeout-sec", "0"]) is .Err
+    assert parse_fuzz_args(["fuzz", "--clot", "a.clot", "--max-episodes-per-proc", "0"]) is .Err
+    assert parse_fuzz_args(["fuzz", "--clot", "a.clot", "--unknown"]) is .Err
+}
+
+test "cmd_fuzz_pos64_and_canary_invariants" {
+    let coords: [(i32, i32, i32); 5] = [
+        (0i32, 64i32, 2i32),
+        (-1i32, 64i32, 2i32),
+        (-12345i32, -64i32, 98765i32),
+        (30_000_000i32, 319i32, -30_000_000i32),
+        (0i32, 0i32, 0i32),
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let (x, y, z) = coords[i]
+        let packed: u64 = fuzz_pack_pos64(x, y, z)
+        let (ux, uy, uz) = fuzz_unpack_pos64(packed)
+        assert ux == x && uy == y && uz == z
+        i += 1u64
+    }
+
+    // id28-colliding pair really collides under storage.fold_id28.
+    assert storage.fold_id28(FUZZ_COLLIDE_HASH_A) == storage.fold_id28(FUZZ_COLLIDE_HASH_B)
+
+    // 35/36 and 36/36 full-inventory profiles.
+    let no_mod: [FuzzItemInfo; 0] = []
+    let no_blk: [u64; 0] = []
+    let rng1: prim.SplitMix64 = storage.fuzz_rng(FUZZ_DEFAULT_SEED)
+    let inv35: Vec<FuzzInvEntry> = fuzz_build_canary_inventory(mut rng1, 1u64, no_mod, no_blk)
+    let main35: u64 = 0u64
+    let a: u64 = 0u64
+    while a < inv35.len() {
+        if inv35[a].slot < 36u8 { main35 += 1u64 }
+        a += 1u64
+    }
+    assert main35 == 35u64
+
+    let rng2: prim.SplitMix64 = storage.fuzz_rng(FUZZ_DEFAULT_SEED ^ 7u64)
+    let inv36: Vec<FuzzInvEntry> = fuzz_build_canary_inventory(mut rng2, 2u64, no_mod, no_blk)
+    let main36: u64 = 0u64
+    let b: u64 = 0u64
+    while b < inv36.len() {
+        if inv36[b].slot < 36u8 { main36 += 1u64 }
+        b += 1u64
+    }
+    assert main36 == 36u64
+
+    // Profile 3 includes META_ID_INVALID and both id28-colliding canaries.
+    let rng3: prim.SplitMix64 = storage.fuzz_rng(42u64)
+    let inv3: Vec<FuzzInvEntry> = fuzz_build_canary_inventory(mut rng3, 3u64, no_mod, no_blk)
+    let saw_inv_meta: bool = false
+    let saw_ca: bool = false
+    let saw_cb: bool = false
+    let c: u64 = 0u64
+    while c < inv3.len() {
+        if inv3[c].meta_id == storage.META_ID_INVALID { saw_inv_meta = true }
+        if inv3[c].item_hash == FUZZ_COLLIDE_HASH_A { saw_ca = true }
+        if inv3[c].item_hash == FUZZ_COLLIDE_HASH_B { saw_cb = true }
+        c += 1u64
+    }
+    assert saw_inv_meta && saw_ca && saw_cb
+
+    // Pre-seeded MCP1 canary patches are non-empty.
+    let v: FuzzValidator = FuzzValidator.new()
+    assert v.canary_patches.len() == 3u64
+    assert v.canary_patches[0u64].1.len() > 0u64
+    assert v.canary_patches[1u64].1.len() > 0u64
+    assert v.canary_patches[2u64].1.len() > 0u64
+}
+
+test "cmd_fuzz_validator_mc264_rules_and_leave" {
+    let v: FuzzValidator = FuzzValidator.new()
+    let empty_inv: [FuzzInvEntry; 0] = []
+    let empty_sh: [u64; 0] = []
+    FuzzValidator.reset_episode(mut v, empty_inv, empty_sh)
+
+    let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    let pick: u64 = std.hash.xxh64("minecraft:diamond_pickaxe", 0u64)
+    let pearl: u64 = std.hash.xxh64("minecraft:ender_pearl", 0u64)
+
+    // CMD_SET_PLAYER_SLOT rejects OVER_MAX_STACK, META_ID_INVALID, unknown meta, bad slot, bad player.
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 2i32, pick, FUZZ_PLAYER_EID, 0u32))
+    assert v.need_republish && v.saw_over_max_stack
+    assert fzt_has_rej(v.rejections.view_of(), "CMD_SET_PLAYER_SLOT_OVER_MAX_STACK")
+    v.need_republish = false
+
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 17i32, pearl, FUZZ_PLAYER_EID, 0u32))
+    assert v.need_republish
+    v.need_republish = false
+
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 1i32, iron, FUZZ_PLAYER_EID, storage.META_ID_INVALID))
+    assert v.need_republish && fzt_has_rej(v.rejections.view_of(), "CMD_SET_PLAYER_SLOT_META_ID_INVALID")
+    v.need_republish = false
+
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 1i32, iron, FUZZ_PLAYER_EID, 0x8000_0055u32))
+    assert v.need_republish && fzt_has_rej(v.rejections.view_of(), "CMD_SET_PLAYER_SLOT_UNKNOWN_META")
+    v.need_republish = false
+
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(41i32, 1i32, iron, FUZZ_PLAYER_EID, 0u32))
+    assert v.need_republish && fzt_has_rej(v.rejections.view_of(), "CMD_SET_PLAYER_SLOT_BAD_SLOT")
+    v.need_republish = false
+
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_CARRIED, 0u16, fzt_make_set_carried_v2(1i32, iron, 999u64, 0u32))
+    assert v.need_republish && fzt_has_rej(v.rejections.view_of(), "CMD_SET_CARRIED_NO_PLAYER")
+    v.need_republish = false
+
+    // CMD_COMPONENT_INTERN validation & batch poisoning.
+    let bad_h: Vec<u8> = fzt_make_intern(0x8000_0055u32, 0u32, "abc", true)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, bad_h.view_of())
+    assert fzt_has_rej(v.rejections.view_of(), "CMD_COMPONENT_HASH_MISMATCH")
+    let bad_f: Vec<u8> = fzt_make_intern(0x8000_0056u32, 1u32, "abc", false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, bad_f.view_of())
+    let bad_id: Vec<u8> = fzt_make_intern(storage.META_ID_INVALID, 0u32, "abc", false)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, bad_id.view_of())
+
+    FuzzValidator.begin_drain_batch(mut v)
+    let good_ci: Vec<u8> = fzt_make_intern(0x8000_0055u32, 0u32, "mcp1-blob", false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, good_ci.view_of())
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 10i32, iron, FUZZ_PLAYER_EID, 0x8000_0055u32))
+    assert v.slots[0u64].count == 10i32 && v.slots[0u64].meta_id == 0x8000_0055u32
+
+    // CMD_DROP_ITEMS: raw XXH64, folded (id28 << 32) | meta_id, META_ID_INVALID, unknown meta, > 256 entities.
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(iron, 64i64))
+    let folded_ok: u64 = storage.pack_folded_item_key(iron, 0x8000_0055u32).bits
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(folded_ok, 3i64))
+    assert storage.MassLedger.get(v.dropped_canaries, iron, 0u32) == 64i64
+    assert storage.MassLedger.get(v.dropped_canaries, iron, 0x8000_0055u32) == 3i64
+
+    let folded_inv: u64 = storage.pack_folded_item_key(iron, storage.META_ID_INVALID).bits
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(folded_inv, 1i64))
+    assert fzt_has_rej(v.rejections.view_of(), "CMD_DROP_ITEMS_META_ID_INVALID")
+
+    let folded_unk: u64 = storage.pack_folded_item_key(iron, 0x8000_9999u32).bits
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(folded_unk, 1i64))
+    assert fzt_has_rej(v.rejections.view_of(), "CMD_DROP_ITEMS_UNKNOWN_META")
+
+    // 257 pickaxes (max_stack = 1) exceeds MAX_ENTITIES_PER_DROP = 256.
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(pick, 257i64))
+    assert fzt_has_rej(v.rejections.view_of(), "CMD_DROP_ITEMS_TOO_MANY")
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(pick, 256i64))
+
+    // CMD_OPEN_SCREEN open/close and non-screen text flag (bit 4).
+    let os_p: [u8; 16] = [0u8; 16]
+    wire.put_u16_le(mut os_p, 2u64, 7u16)
+    assert FuzzValidator.apply_cmd(mut v, false, wire.CMD_OPEN_SCREEN, 1u16, os_p)
+    assert v.screen_open && v.active_screen_id == 7u16 && v.screen_dirty
+    v.screen_dirty = false
+    assert FuzzValidator.apply_cmd(mut v, false, wire.CMD_OPEN_SCREEN, 16u16, os_p)
+    assert v.screen_open && !v.screen_dirty
+    assert FuzzValidator.apply_cmd(mut v, false, wire.CMD_OPEN_SCREEN, 0u16, os_p)
+    assert !v.screen_open && v.active_screen_id == 0u16
+
+    // onPlayerLeave returnCarriedInventoryMenuItem: merges + overflows to drops when full.
+    let dirt: u64 = std.hash.xxh64("minecraft:dirt", 0u64)
+    let s: u64 = 0u64
+    while s < 36u64 {
+        v.slots[s] = FuzzSlot { item_hash: dirt, count: 64i32, max_stack: 64i32, meta_id: 0u32 }
+        s += 1u64
+    }
+    v.slots[5u64] = FuzzSlot { item_hash: pearl, count: 12i32, max_stack: 16i32, meta_id: 0u32 }
+    v.carried = FuzzSlot { item_hash: pearl, count: 10i32, max_stack: 16i32, meta_id: 0u32 }
+    FuzzValidator.finish_player_leave(mut v)
+    assert !v.player_joined
+    assert FuzzSlot.is_empty(v.carried)
+    assert v.slots[5u64].count == 16i32
+    assert storage.MassLedger.get(v.dropped_canaries, pearl, 0u32) == 6i64
+}
+
+test "cmd_fuzz_self_drop_and_retain_on_break_oracle" {
+    let v: FuzzValidator = FuzzValidator.new()
+    let bh: u64 = std.hash.xxh64("mod:chest", 0u64)
+    let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    FuzzValidator.register_item(mut v, "mod:chest", bh, 64i32, true)
+    let info: FuzzBlockInfo = FuzzBlockInfo { id: "mod:chest", id_hash: bh, wire_def_id: 1u32, has_gui: true, retains_on_break: false }
+    let sh: [u64; 1] = [bh]
+    let empty_inv: [FuzzInvEntry; 0] = []
+    let empty_pb: [FuzzPortBusEntry; 0] = []
+
+    // 1. Normal break (no suppress): vanilla adds +1 bare self-drop -> Ok.
+    FuzzValidator.reset_episode(mut v, empty_inv, sh)
+    FuzzValidator.record_block_place(mut v, 0u8, info, false)
+    assert FuzzValidator.finish_block_break(mut v, 0u8, false, 0u32)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
+
+    // 2. Normal break where mod ALSO drops 1 without OUT_SUPPRESS_VANILLA_DROPS -> SelfDropMismatch.
+    FuzzValidator.reset_episode(mut v, empty_inv, sh)
+    FuzzValidator.record_block_place(mut v, 0u8, info, false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(bh, 1i64))
+    assert FuzzValidator.finish_block_break(mut v, 0u8, false, 0u32)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .SelfDropMismatch
+
+    // 3. Mekanism pattern: set_block(0) + OUT_CANCEL_EVENT + OUT_SUPPRESS_VANILLA_DROPS + stateful self-drop.
+    let inv: [FuzzInvEntry; 1] = [FuzzInvEntry { slot: 0u8, item: "minecraft:iron_ingot", item_hash: iron, count: 4i32, max_stack: 64i32, meta_id: 0u32 }]
+    FuzzValidator.reset_episode(mut v, inv, sh)
+    FuzzValidator.record_block_place(mut v, 0u8, info, false)
+    // Simulate iron moved inside the chest (not yet drained).
+    v.slots[0u64] = FuzzSlot.empty()
+    v.in_block_break = true
+    let ci: Vec<u8> = fzt_make_intern(0x8000_0001u32, 0u32, "chest-nbt", false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci.view_of())
+    let sb: [u8; 20] = [0u8; 20]
+    wire.put_i32_le(mut sb, 0u64, 0i32)
+    wire.put_i32_le(mut sb, 4u64, 0i32)
+    wire.put_i32_le(mut sb, 8u64, 64i32)
+    wire.put_i32_le(mut sb, 12u64, 2i32)
+    wire.put_u32_le(mut sb, 16u64, 0u32)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_BLOCK, 0u16, sb)
+    let stateful_key: u64 = storage.pack_folded_item_key(bh, 0x8000_0001u32).bits
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(stateful_key, 1i64))
+    assert FuzzValidator.finish_block_break(mut v, 0u8, false, wire.OUT_CANCEL_EVENT | wire.OUT_SUPPRESS_VANILLA_DROPS)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .RetainedUnrecovered
+    assert !fuzz_violation_is_failure(.RetainedUnrecovered, .Auto)
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .Void
+    assert FuzzValidator.check_final(v, .NoDupe, empty_pb).0 == .Ok
+
+    // 4. Cancelled without set_block(0) and !committed keeps block placed.
+    FuzzValidator.reset_episode(mut v, empty_inv, sh)
+    FuzzValidator.record_block_place(mut v, 0u8, info, false)
+    assert !FuzzValidator.finish_block_break(mut v, 0u8, false, wire.OUT_CANCEL_EVENT)
+    assert v.target_a.active
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
+}
+
+test "cmd_fuzz_ui_tree_and_port_bus_parsers" {
+    let tree_js: str = r#"{"gui_size":[640,360],"gui_scale":2,"focused_id":"search.box","nodes":[{"id":"m.in.0","role":"slot","enabled":true,"visible":true,"bounds":{"x":10,"y":20,"w":18,"h":18}},{"id":"player.hotbar.0","role":"slot","enabled":true,"visible":true,"bounds":{"x":10,"y":100,"w":18,"h":18}},{"id":"hidden.slot","role":"slot","enabled":true,"visible":false,"bounds":{"x":1,"y":1,"w":18,"h":18}},{"id":"tab.cfg","role":"button","enabled":true,"visible":true,"bounds":{"x":50,"y":10,"w":20,"h":12}},{"id":"lbl","role":"label","enabled":true,"visible":true,"bounds":{"x":0,"y":0,"w":40,"h":8}}]}"#
+    let t: FuzzUiTree = fuzz_parse_ui_tree_json(tree_js)
+    assert t.has_focus
+    assert t.slots.len() == 2u64
+    assert !t.slots[0u64].is_player_slot && t.slots[0u64].cx == 19.0f32 && t.slots[0u64].cy == 29.0f32
+    assert t.slots[1u64].is_player_slot
+    assert t.buttons.len() == 1u64 && t.buttons[0u64].id == "tab.cfg"
+
+    // Strict hex parsing (bare and 0x/0X-prefixed, never decimal).
+    assert fuzz_parse_hex64("0000000000000010") == .Some(0x10u64)
+    assert fuzz_parse_hex64("000000000000002a") == .Some(0x2Au64)
+    assert fuzz_parse_hex64("0x000000000000002A") == .Some(0x2Au64)
+    assert fuzz_parse_hex64("0Xff") == .Some(0xFFu64)
+    assert fuzz_parse_hex64("ffffffffffffffff") == .Some(0xFFFF_FFFF_FFFF_FFFFu64)
+    assert fuzz_parse_hex64("") is .None
+    assert fuzz_parse_hex64("0x") is .None
+    assert fuzz_parse_hex64("10000000000000000") is .None
+    assert fuzz_parse_hex64("0x12_34") is .None
+    assert fuzz_parse_hex64("zzzz") is .None
+
+    let pb_js: str = r#"[{"dim":0,"x":-1,"y":64,"z":2,"access":3,"domain":0,"resource_hash_hex":"0000000000000010","meta_id":3,"amount":12},{"dim":0,"x":0,"y":64,"z":2,"access":2,"domain":0,"resource_hash_hex":"0x000000000000002a","meta_id":0,"amount":5},{"dim":0,"x":5,"y":64,"z":2,"access":3,"domain":1,"resource_hash_hex":"0000000000000099","meta_id":0,"amount":500},{"dim":0,"x":5,"y":64,"z":2,"access":3,"domain":"item","resource_hash_hex":"0x11","meta_id":0,"amount":0},{"domain":0,"resource_hash_hex":"0x22","meta_id":0,"amount":4}]"#
+    let pb: Vec<FuzzPortBusEntry> = fuzz_parse_port_bus_json(pb_js)
+    assert pb.len() == 2u64
+    assert pb[0u64].resource_hash == 0x10u64 && pb[0u64].meta_id == 3u32 && pb[0u64].amount == 12i64
+    assert pb[0u64].dim == 0i32 && pb[0u64].x == -1i32 && pb[0u64].y == 64i32 && pb[0u64].z == 2i32 && pb[0u64].access == 3u8
+    assert pb[1u64].resource_hash == 0x2Au64 && pb[1u64].x == 0i32 && pb[1u64].access == 2u8
+    assert fuzz_parse_port_bus_json("not json").len() == 0u64
+}
+
+test "cmd_fuzz_dual_ring_and_tier_a_headroom" {
+    provide { sys.SysC } {
+        // Null and unaligned guards must no-op cleanly.
+        assert fuzz_ring_pin_headroom(0u64, 0u64) == 0u64
+        assert fuzz_ring_pin_headroom(3u64, 0u64) == 0u64
+        fuzz_ring_restore_headroom(0u64, 123u64)
+        fuzz_ring_restore_headroom(5u64, 123u64)
+
+        let cap: u64 = 256u64
+        let addr: u64 = sys.SysC.msys_mem_alloc_zero(wire.RING_HEADER_BYTES + cap)
+        assert addr != 0u64
+        defer sys.SysC.msys_mem_free(addr)
+        assert fuzz_ring_init(addr, cap)
+
+        let payload: [u8; 28] = [0x5Au8; 28]
+        // 0 bytes headroom rejects even 1 command (4 + 8 + 28 = 40 B).
+        let s0: u64 = fuzz_ring_pin_headroom(addr, 0u64)
+        assert !fuzz_ring_cmd_push(addr, wire.CMD_SET_PLAYER_SLOT, 0u16, payload)
+        fuzz_ring_restore_headroom(addr, s0)
+        let out: [u8; 64] = [0u8; 64]
+        assert fuzz_ring_cmd_pop(addr, mut out) is .None
+
+        // 44 bytes headroom accepts exactly 1 command (40 B) and rejects the 2nd.
+        let s1: u64 = fuzz_ring_pin_headroom(addr, 44u64)
+        assert fuzz_ring_cmd_push(addr, wire.CMD_SET_PLAYER_SLOT, 3u16, payload)
+        assert !fuzz_ring_cmd_push(addr, wire.CMD_SET_PLAYER_SLOT, 4u16, payload)
+        fuzz_ring_restore_headroom(addr, s1)
+
+        let .Some((op, fl, plen)) = fuzz_ring_cmd_pop(addr, mut out) else { assert false; return }
+        assert op == wire.CMD_SET_PLAYER_SLOT && fl == 3u16 && plen == 28u32 && out[0u64] == 0x5Au8
+        assert fuzz_ring_cmd_pop(addr, mut out) is .None
+    }
+}
+
+test "cmd_fuzz_repro_json_roundtrip_all_17_ops" {
+    let ops: [FuzzOp; 17] = [
+        .SlotClick, .SlotKey, .DragSplit, .ClickOutside, .ClickButton,
+        .CloseKey, .ReopenSameTick, .ServerTick, .ClientTick, .BlockBreak,
+        .BlockPlace, .ItemAction, .PlayerLeaveAndRejoin, .SaveAndReload,
+        .NetC2s, .PortBusOp, .HostRepublishInv,
+    ]
+    let steps: Vec<FuzzStep> = Vec.new<FuzzStep>()
+    let i: u64 = 0u64
+    while i < 17u64 {
+        let s: FuzzStep = FuzzStep.new(ops[i])
+        s.target = (i % 2u64).to_u8()
+        s.node_idx = (i * 3u64).to_u16()
+        s.button = (i % 3u64).to_u8()
+        s.arg = i.to_u16()
+        s.flag_a = (i % 2u64) == 0u64
+        s.flag_b = (i % 3u64) == 0u64
+        s.dt_ms = if i == 0u64 { 50u32 } else { 250u32 }
+        s.param = 0x1234_5678u32
+        if ops[i] == .DragSplit {
+            s.drag_nodes = [1u16, 4u16, 9u16, 0u16, 0u16, 0u16]
+            s.drag_len = 3u8
+        }
+        if i == 5u64 {
+            s.fault = FuzzFault { ctl_mask: 0x06u8, ctl_skip: 1u16, ctl_count: 2u16, ring_limit_active: true, ring_headroom_recs: 2u8 }
+        }
+        steps.push(s)
+        i += 1u64
+    }
+    let ep: FuzzEpisode = FuzzEpisode {
+        clot_blake3: "deadbeef",
+        mc: "26.4.1",
+        blocks: ["ember:furnace", "ember:pedestal"],
+        initial_inv: [FuzzInvEntry {
+            slot: 7u8,
+            item: "minecraft:iron_ingot",
+            item_hash: std.hash.xxh64("minecraft:iron_ingot", 0u64),
+            count: 5i32,
+            max_stack: 64i32,
+            meta_id: 3u32,
+        }],
+        steps: move steps,
+        expected_violation: .MetaLoss,
+    }
+    let js: str = fuzz_encode_repro_json(ep)
+    let .Ok(dec) = fuzz_decode_repro_json(js) else { assert false; return }
+    assert dec.clot_blake3 == "deadbeef"
+    assert dec.mc == "26.4.1"
+    assert dec.blocks.len() == 2u64 && dec.blocks[1u64] == "ember:pedestal"
+    assert dec.initial_inv.len() == 1u64 && dec.initial_inv[0u64] == ep.initial_inv[0u64]
+    assert dec.steps.len() == 17u64
+    assert dec.expected_violation == .MetaLoss
+    let j: u64 = 0u64
+    while j < 17u64 {
+        assert dec.steps[j] == ep.steps[j]
+        j += 1u64
+    }
+
+    // Bare-hex item_hash_hex parses as hex (0x10, not decimal 10).
+    let .Ok(bh_ep) = fuzz_decode_repro_json(r#"{"schema":1,"blocks":[],"initial_inv":[{"slot":0,"item":"x:y","item_hash_hex":"0000000000000010","count":1,"max_stack":64,"meta_id":0}],"steps":[]}"#) else {
+        assert false
+        return
+    }
+    assert bh_ep.initial_inv[0u64].item_hash == 0x10u64
+
+    // Reject bad schema, out-of-range fault mask, and overflowing/zero max_stack.
+    assert fuzz_decode_repro_json(r#"{"schema":2,"blocks":[],"initial_inv":[],"steps":[]}"#) is .Err
+    assert fuzz_decode_repro_json(r#"{"schema":1,"blocks":[],"initial_inv":[],"steps":[{"op":"server_tick","fault":{"ctl_mask":64}}]}"#) is .Err
+    assert fuzz_decode_repro_json(r#"{"schema":1,"blocks":[],"initial_inv":[{"slot":0,"item":"x:y","count":1,"max_stack":18446744073709551615}],"steps":[]}"#) is .Err
+    assert fuzz_decode_repro_json(r#"{"schema":1,"blocks":[],"initial_inv":[{"slot":0,"item":"x:y","count":1,"max_stack":0}],"steps":[]}"#) is .Err
+    assert fuzz_decode_repro_json(r#"{"schema":1,"blocks":[],"initial_inv":[{"slot":0,"item":"x:y","count":1,"max_stack":100}],"steps":[]}"#) is .Err
+    assert fuzz_decode_repro_json(r#"{"schema":1,"blocks":[],"initial_inv":[{"slot":0,"item":"x:y","item_hash_hex":"xyz","count":1}],"steps":[]}"#) is .Err
+}
+
+test "cmd_fuzz_domain_face_port_exclusion_and_unknown_fixture" {
+    assert FH_EV_MOD_CAN_HARVEST == 128u16
+
+    // Worker internal flags parse cleanly.
+    let .Ok(wo) = parse_fuzz_args(["fuzz", "--worker", "--clot", "a.clot", "--worker-work-dir", "wd", "--worker-skip-block", "m:bad", "--worker-skip-block", "m:bad"]) else {
+        assert false
+        return
+    }
+    assert wo.worker_work_dir == "wd"
+    assert wo.worker_skip_blocks.len() == 1u64 && wo.worker_skip_blocks[0u64] == "m:bad"
+
+    let v: FuzzValidator = FuzzValidator.new()
+    let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    let inv: [FuzzInvEntry; 1] = [FuzzInvEntry { slot: 0u8, item: "minecraft:iron_ingot", item_hash: iron, count: 4i32, max_stack: 64i32, meta_id: 0u32 }]
+    let empty_sh: [u64; 0] = []
+    FuzzValidator.reset_episode(mut v, inv, empty_sh)
+
+    // Server-only opcode on client_cmd and client-only opcode on server_cmd -> CMD_WRONG_DOMAIN.
+    assert !FuzzValidator.apply_cmd(mut v, false, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 0i32, 0u64, FUZZ_PLAYER_EID, 0u32))
+    assert v.slots[0u64].count == 4i32
+    assert fzt_has_rej(v.rejections.view_of(), "CMD_WRONG_DOMAIN")
+    let snd: [u8; 32] = [0u8; 32]
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_SOUND, 0u16, snd)
+
+    // CMD_STORAGE_TRANSFER rejects face == 6, accepts face == 255 (FACE_NONE) when neighbor matches.
+    v.neighbor_active = true
+    v.neighbor_x = -1i32
+    v.neighbor_y = 64i32
+    v.neighbor_z = 2i32
+    let id_s: str = "minecraft:iron_ingot"
+    let st_hdr: [u8; 40] = [0u8; 40]
+    wire.put_i32_le(mut st_hdr, 0u64, 0i32)
+    wire.put_i32_le(mut st_hdr, 4u64, -1i32)
+    wire.put_i32_le(mut st_hdr, 8u64, 64i32)
+    wire.put_i32_le(mut st_hdr, 12u64, 2i32)
+    st_hdr[16u64] = 6u8
+    st_hdr[17u64] = 0u8
+    wire.put_u16_le(mut st_hdr, 18u64, id_s.len().to_u16())
+    wire.put_u32_le(mut st_hdr, 20u64, 0u32)
+    wire.put_i64_le(mut st_hdr, 24u64, 2i64)
+    wire.put_u64_le(mut st_hdr, 32u64, FUZZ_PLAYER_EID)
+    let stb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64 + id_s.len())
+    stb.push_bytes(st_hdr)
+    stb.push_str(id_s)
+    let st_raw: Vec<u8> = std.bytes.Bytes.into_vec(move stb)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_STORAGE_TRANSFER, 0u16, st_raw.view_of())
+    assert fzt_has_rej(v.rejections.view_of(), "CMD_STORAGE_TRANSFER_BAD_FACE")
+    st_raw[16u64] = 255u8
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_STORAGE_TRANSFER, 0u16, st_raw.view_of())
+    assert storage.MassLedger.get(v.external_ports, iron, 0u32) == 2i64
+
+    // QUERY_PORT_BUS_JSON excludes target_a (0,64,2) and target_b (2,64,2), includes external (-1,64,2).
+    FuzzValidator.reset_episode(mut v, inv, empty_sh)
+    v.slots[0u64] = FuzzSlot.empty()
+    let pb_targets: [FuzzPortBusEntry; 2] = [
+        FuzzPortBusEntry { dim: 0i32, x: 0i32, y: 64i32, z: 2i32, access: 3u8, resource_hash: iron, meta_id: 0u32, amount: 2i64 },
+        FuzzPortBusEntry { dim: 0i32, x: 2i32, y: 64i32, z: 2i32, access: 2u8, resource_hash: iron, meta_id: 0u32, amount: 2i64 },
+    ]
+    assert FuzzValidator.check_final(v, .Auto, pb_targets).0 == .Void
+    let pb_ext: [FuzzPortBusEntry; 1] = [
+        FuzzPortBusEntry { dim: 0i32, x: -1i32, y: 64i32, z: 2i32, access: 3u8, resource_hash: iron, meta_id: 0u32, amount: 4i64 },
+    ]
+    assert FuzzValidator.check_final(v, .Auto, pb_ext).0 == .Ok
+
+    // Unknown self-test fixture is rejected with an error report on --replay.
+    assert fuzz_is_known_self_test_fixture("dupe")
+    assert !fuzz_is_known_self_test_fixture("bogus")
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-fzt-unk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rp: str = pjoin(tmp.path(), "bad.json")
+        assert fs_write_text(rp, r#"{"schema":1,"clot_blake3":"self-test:bogus","mc":"26.4.1","blocks":[],"initial_inv":[],"steps":[],"expected_violation":"ok"}"#)
+        let opts: FuzzOptions = fz_default_options()
+        opts.replay_path = rp
+        let rep: FuzzReport = fz_run_replay_supervisor(opts, std.sys.Clock.now())
+        assert !rep.ok && rep.status == "error" && rep.error.contains("unknown self-test fixture")
+    }
+}
+
+test "cmd_fuzz_self_test_detects_shrinks_and_replays" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let rep: FuzzSelfTestReport = fuzz_run_self_test(false)
+        assert rep.ok
+        assert rep.cases.len() == 5u64
+        let i: u64 = 0u64
+        while i < 4u64 {
+            assert rep.cases[i].ok
+            assert rep.cases[i].raw_steps == 100u64
+            assert rep.cases[i].shrunk_steps <= 5u64
+            assert rep.cases[i].shrunk_inv <= 2u64
+            assert rep.cases[i].replay_ok
+            i += 1u64
+        }
+        // Dupe fixture keeps only the single necessary set_carried fault step.
+        assert rep.cases[0u64].shrunk_fault_steps == 1u64
+        // Clean retry-queuing control passes with Ok.
+        assert rep.cases[4u64].name == "clean_retry" && rep.cases[4u64].observed == .Ok && rep.cases[4u64].ok
+
+        let js: str = format_fuzz_self_test_json(rep)
+        let cur: std.json.Cursor = std.json.Cursor.new(js)
+        let valid: bool = try { let _r: [u8] = cur.raw()?; true } catch { std.json.Bad { .. } => false }
+        assert valid
+    }
+}
+
+test "cmd_fuzz_report_json_schema" {
+    let rep: FuzzReport = FuzzReport {
+        ok: false,
+        status: "fail",
+        error: "",
+        marrow_version: wire.MARROW_VERSION.clone(),
+        sdk_schema_hash: "0x0000000000000001",
+        clots: [FuzzClotMeta { path: "ember.clot", blake3: "aa", mods: ["ember"] }],
+        seed: FUZZ_DEFAULT_SEED,
+        runs: 10u64,
+        steps_per_run: 20u64,
+        total_steps: 150u64,
+        fault_rate: 0.05f64,
+        oracle: .Auto,
+        elapsed_ms: 12.5f64,
+        blocks_discovered: 3u64,
+        blocks_fuzzed: 1u64,
+        traps: 0u64,
+        violations: [FuzzViolation {
+            kind: .Dupe,
+            block_id: "ember:furnace",
+            episode: 2u64,
+            episode_seed: storage.episode_seed(FUZZ_DEFAULT_SEED, 2u64),
+            raw_steps: 20u64,
+            shrunk_steps: 2u64,
+            delta: [FuzzDeltaRow { item: "minecraft:iron_ingot", item_hash: 0x10u64, meta_id: 0u32, expected: 16i64, actual: 32i64 }],
+            host_rejections: ["CMD_SET_CARRIED_OVER_MAX_STACK"],
+            repro_path: "repro-1.json",
+            cand_repro_path: "",
+            raw_repro_path: "",
+        }],
+    }
+    let js: str = format_fuzz_report_json(rep)
+    assert js.contains("\"schema\":1")
+    assert js.contains("\"status\":\"fail\"")
+    assert js.contains("\"sdk_schema_hash\":")
+    assert js.contains("\"blocks_discovered\":3")
+    assert js.contains("\"blocks_fuzzed\":1")
+    assert js.contains("\"repro_path\":\"repro-1.json\"")
+    assert !js.contains("cand_repro_path")
+    let cur: std.json.Cursor = std.json.Cursor.new(js)
+    let valid: bool = try { let _r: [u8] = cur.raw()?; true } catch { std.json.Bad { .. } => false }
+    assert valid
+}

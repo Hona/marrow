@@ -1,0 +1,4135 @@
+namespace cli
+
+// In-process `Mc264Adapter`-faithful headless fake JVM, authoritative command
+// validator, conservation oracle, 17-action episode generator, and 3-pass
+// `ddmin` shrink driver for `marrow fuzz`.
+//
+// Loads the compiled `marrow.dll` / `libmarrow.so` / `libmarrow.dylib` strictly
+// through `sys.SysC` `msys_rt_*` (never depending on Tier 7 `runtime`, and never
+// unloading a mapped library per `BLD-001`).
+
+/// Default root SplitMix64 seed for `marrow fuzz` (`0x6D6172726F77`).
+pub const FUZZ_DEFAULT_SEED: u64 = storage.DEFAULT_FUZZ_SEED
+
+/// Default number of episodes executed by `marrow fuzz`.
+pub const FUZZ_DEFAULT_RUNS: u64 = 100u64
+
+/// Default number of generated actions per episode.
+pub const FUZZ_DEFAULT_STEPS: u64 = 60u64
+
+/// Default worker recycling limit in episodes per subprocess (`BLD-001`).
+pub const FUZZ_DEFAULT_MAX_EPISODES_PER_PROC: u64 = 500u64
+
+/// Default per-worker subprocess timeout in milliseconds (`60 s`).
+pub const FUZZ_DEFAULT_TIMEOUT_MS: u64 = 60_000u64
+
+/// Maximum number of `EpisodeShrinker` probes executed per live violation.
+pub const FUZZ_LIVE_SHRINK_MAX_PROBES: u64 = 256u64
+
+/// Number of `HOOK_SERVER_TICK`s drained with faults off during teardown.
+pub const FUZZ_TEARDOWN_TICKS: u64 = 8u64
+
+/// Additive `marrow_query` opcode `31` (`QUERY_PORT_BUS_JSON`).
+pub const FUZZ_QUERY_PORT_BUS_JSON: u64 = 31u64
+
+/// Maximum `ItemEntity` stacks allowed in one `CMD_DROP_ITEMS` batch (matches `Mc264Adapter`).
+pub const FUZZ_MAX_ENTITIES_PER_DROP: i64 = 256i64
+
+/// Tier B fault bit 0: fail `WorldWrite.set_player_slot`.
+pub const FUZZ_CTL_FAULT_SET_PLAYER_SLOT: u8 = 1u8 << 0u8
+/// Tier B fault bit 1: fail `WorldWrite.set_carried`.
+pub const FUZZ_CTL_FAULT_SET_CARRIED: u8 = 1u8 << 1u8
+/// Tier B fault bit 2: fail `WorldWrite.drop_item`.
+pub const FUZZ_CTL_FAULT_DROP_ITEM: u8 = 1u8 << 2u8
+/// Tier B fault bit 3: fail `WorldWrite.component_intern`.
+pub const FUZZ_CTL_FAULT_COMPONENT_INTERN: u8 = 1u8 << 3u8
+/// Tier B fault bit 4: fail `Save.save_blob`.
+pub const FUZZ_CTL_FAULT_SAVE_BLOB: u8 = 1u8 << 4u8
+/// Union of all Tier B `marrow.ctl.fuzz_fault` bits (`0x1F`).
+pub const FUZZ_CTL_FAULT_ALL: u8 = 0x1Fu8
+/// Shrink-mask bit 5: enable Tier A `server_cmd` ring headroom cap.
+pub const FUZZ_SHRINK_BIT_RING_LIMIT: u32 = 1u32 << 5u32
+
+/// First `id28`-colliding synthetic canary hash (shares `fold_id28` with `FUZZ_COLLIDE_HASH_B`).
+pub const FUZZ_COLLIDE_HASH_A: u64 = 0xA123_4567_89AB_CDEFu64
+/// Second `id28`-colliding synthetic canary hash (shares `fold_id28` with `FUZZ_COLLIDE_HASH_A`).
+pub const FUZZ_COLLIDE_HASH_B: u64 = 0xB123_4567_89AB_CDEFu64
+
+/// Local fake-JVM player entity ID.
+pub const FUZZ_PLAYER_EID: u64 = 1u64
+
+/// Number of player inventory slots (`0..41`, excluding carried slot `41`).
+pub const FUZZ_PLAYER_INV_SLOTS: u64 = 41u64
+
+priv const FH_MIRROR_SLOTS: u64 = 42u64
+priv const FH_MIRROR_SLOT_BYTES: u64 = 24u64
+priv const FH_MIRROR_BYTES: u64 = 1008u64
+priv const FH_RING_CAP: u64 = 65536u64
+priv const FH_PORT_RING_CAP: u64 = 16384u64
+priv const FH_RING_PREFIX_BYTES: u64 = 4u64
+priv const FH_RING_REC_UNIT_BYTES: u64 = 44u64
+priv const FH_CMD_SCRATCH_BYTES: u64 = 65536u64
+priv const FH_MAX_DRAIN_PER_CALL: u32 = 2048u32
+priv const FH_MAX_REJECTIONS: u64 = 32u64
+priv const FH_MAX_UI_NODES: u64 = 512u64
+priv const FH_MAX_PORT_ENTRIES: u64 = 4096u64
+priv const FH_MAX_QUERY_BYTES: u64 = 16_777_216u64
+
+priv const FH_FB_W: i32 = 1280i32
+priv const FH_FB_H: i32 = 720i32
+priv const FH_GUI_SCALE: f32 = 2.0f32
+
+priv const FH_MC_SCREEN_ANY: u32 = 1u32
+priv const FH_MC_SCREEN_MARROW: u32 = 4u32
+priv const FH_OPEN_SCREEN_FLAG_OPEN: u16 = 1u16
+priv const FH_OPEN_SCREEN_FLAG_RESPAWN: u16 = 4u16
+priv const FH_OPEN_SCREEN_FLAG_LEAVE_BED: u16 = 8u16
+priv const FH_OPEN_SCREEN_FLAG_TEXT: u16 = 16u16
+priv const FH_STORAGE_FLAG_SIMULATE: u16 = 1u16
+
+priv const FH_EV_MOD_SNEAKING: u16 = 16u16
+priv const FH_EV_MOD_COMMITTED: u16 = 64u16
+priv const FH_EV_MOD_CAN_HARVEST: u16 = 128u16
+priv const FH_PORT_DIR_EXTRACT: u8 = 1u8 << 1u8
+
+priv const FH_MOD_SHIFT: u8 = 1u8
+priv const FH_MOD_CTRL: u8 = 2u8
+priv const FH_KEY_1: u32 = 49u32
+priv const FH_KEY_E: u32 = 69u32
+priv const FH_KEY_Q: u32 = 81u32
+priv const FH_KEY_ESCAPE: u32 = 256u32
+priv const FH_KEY_LEFT_SHIFT: u32 = 340u32
+priv const FH_KEY_LEFT_CTRL: u32 = 341u32
+
+priv const FH_MID1_MAGIC: u32 = 0x3144_494Du32
+priv const FH_MID1_VERSION: u8 = 1u8
+priv const FH_MID1_OP_CLEAR_OWNER: u8 = 1u8
+priv const FH_MID1_OP_SET: u8 = 3u8
+priv const FH_MID1_FLAG_CUSTOM_NAME: u32 = 1u32
+priv const FH_MID1_FLAG_HAS_OTHER: u32 = 4u32
+priv const FH_MID1_FLAG_GLINT: u32 = 16u32
+
+priv const FH_TARGET_A_X: i32 = 0i32
+priv const FH_TARGET_A_Y: i32 = 64i32
+priv const FH_TARGET_A_Z: i32 = 2i32
+priv const FH_TARGET_B_X: i32 = 2i32
+priv const FH_TARGET_B_Y: i32 = 64i32
+priv const FH_TARGET_B_Z: i32 = 2i32
+
+priv const FH_META_PICK_DMG: u32 = 1u32
+priv const FH_META_PICK_ENCH: u32 = 2u32
+priv const FH_META_INGOT_NAME: u32 = 3u32
+
+// ---------------------------------------------------------------------------
+// Public configuration, episode, and result types
+// ---------------------------------------------------------------------------
+
+/// Conservation oracle strictness mode for `marrow fuzz --oracle`.
+@derive(Copy, Eq)
+pub enum FuzzOracleMode {
+    /// Strict equality on spill-on-break blocks; unrecovered stateful container drops become `retained_unrecovered`.
+    Auto,
+    /// Strict equality on every block; unrecovered stateful container drops fail as `void`.
+    Strict,
+    /// Only fail on `dupe`, `over_max_stack`, surplus `self_drop_mismatch`, `trap`, or `timeout`.
+    NoDupe,
+}
+
+/// Returns the canonical lowercase CLI/JSON name for `mode`.
+pub fn FuzzOracleMode.as_str(mode: FuzzOracleMode) -> str {
+    match mode {
+        .Auto => "auto",
+        .Strict => "strict",
+        .NoDupe => "no-dupe",
+    }
+}
+
+/// Parses `"auto"`, `"strict"`, or `"no-dupe"` into a `FuzzOracleMode`.
+pub fn parse_fuzz_oracle_mode(raw: str) -> Option<FuzzOracleMode> {
+    if raw == "auto" {
+        .Some(.Auto)
+    } else if raw == "strict" {
+        .Some(.Strict)
+    } else if raw == "no-dupe" {
+        .Some(.NoDupe)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when `kind` counts as a failing violation under `mode`.
+pub fn fuzz_violation_is_failure(kind: storage.ViolationKind, mode: FuzzOracleMode) -> bool {
+    match kind {
+        .Ok => false,
+        .RetainedUnrecovered => mode == .Strict,
+        .Void | .MetaLoss => mode != .NoDupe,
+        .Dupe | .OverMaxStack | .SelfDropMismatch | .Trap | .Timeout => true,
+    }
+}
+
+/// Parses a `ViolationKind` string tag emitted by `storage.ViolationKind.as_str`.
+pub fn parse_fuzz_violation_kind(raw: str) -> Option<storage.ViolationKind> {
+    if raw == "ok" { .Some(.Ok) }
+    else if raw == "dupe" { .Some(.Dupe) }
+    else if raw == "void" { .Some(.Void) }
+    else if raw == "meta_loss" { .Some(.MetaLoss) }
+    else if raw == "over_max_stack" { .Some(.OverMaxStack) }
+    else if raw == "self_drop_mismatch" { .Some(.SelfDropMismatch) }
+    else if raw == "retained_unrecovered" { .Some(.RetainedUnrecovered) }
+    else if raw == "trap" { .Some(.Trap) }
+    else if raw == "timeout" { .Some(.Timeout) }
+    else { .None }
+}
+
+/// Per-step deterministic fault-injection spec (Tier A ring headroom + Tier B `marrow.ctl.fuzz_fault`).
+@derive(Copy, Eq)
+pub struct FuzzFault {
+    /// Tier B `marrow.ctl.fuzz_fault` bitmask (`0..=0x1F`).
+    pub ctl_mask: u8
+    /// Number of matching Tier B calls to let pass before failing.
+    pub ctl_skip: u16
+    /// Number of matching Tier B calls to fail (`0xFFFF` means unlimited for the step).
+    pub ctl_count: u16
+    /// `true` when Tier A `server_cmd` headroom limiting is armed for this step.
+    pub ring_limit_active: bool
+    /// Free `server_cmd` record slots (`0..=3`) allowed when `ring_limit_active` is `true`.
+    pub ring_headroom_recs: u8
+}
+
+/// Returns an inactive `FuzzFault` (no faults injected).
+pub fn FuzzFault.none() -> FuzzFault {
+    FuzzFault {
+        ctl_mask: 0u8,
+        ctl_skip: 0u16,
+        ctl_count: 0u16,
+        ring_limit_active: false,
+        ring_headroom_recs: 0u8,
+    }
+}
+
+/// Returns `true` when neither Tier A nor Tier B fault injection is active.
+pub fn FuzzFault.is_none(f: FuzzFault) -> bool {
+    (f.ctl_mask == 0u8 || f.ctl_count == 0u16) && !f.ring_limit_active
+}
+
+/// Packs the monotonic enable bits of `f` for `storage.EpisodeShrinker` Pass 2.
+pub fn FuzzFault.to_shrink_mask(f: FuzzFault) -> u32 {
+    let b: u32 = if f.ctl_count > 0u16 { (f.ctl_mask & FUZZ_CTL_FAULT_ALL).to_u32() } else { 0u32 }
+    let a: u32 = if f.ring_limit_active { FUZZ_SHRINK_BIT_RING_LIMIT } else { 0u32 }
+    b | a
+}
+
+/// Applies a shrunk bitmask from `storage.EpisodeShrinker` Pass 2 back onto `f`.
+pub fn FuzzFault.with_shrink_mask(f: FuzzFault, mask: u32) -> FuzzFault {
+    let cm: u8 = (mask & FUZZ_CTL_FAULT_ALL.to_u32()).to_u8() & f.ctl_mask
+    let ra: bool = f.ring_limit_active && (mask & FUZZ_SHRINK_BIT_RING_LIMIT) != 0u32
+    FuzzFault {
+        ctl_mask: cm,
+        ctl_skip: if cm != 0u8 { f.ctl_skip } else { 0u16 },
+        ctl_count: if cm != 0u8 { f.ctl_count } else { 0u16 },
+        ring_limit_active: ra,
+        ring_headroom_recs: if ra { f.ring_headroom_recs } else { 0u8 },
+    }
+}
+
+/// The 17-action fuzzer alphabet driving the headless fake JVM.
+@derive(Copy, Eq)
+pub enum FuzzOp {
+    /// Click a visible `role == "slot"` node (`button`: 0=L, 1=R, 2=M; `shift`; `dt_ms`).
+    SlotClick,
+    /// Hover a slot node and press hotbar `0..8`, `Q` (`9`), or `Ctrl+Q` (`10`).
+    SlotKey,
+    /// Hold mouse button (`0`=L, `1`=R) and drag across `drag_nodes[0..drag_len]`.
+    DragSplit,
+    /// Click outside the GUI panel (`button`: 0=L, 1=R).
+    ClickOutside,
+    /// Click a visible enabled button/tab/toggle/checkbox node.
+    ClickButton,
+    /// Press `Escape` (`0`) or `E` (`1`), repeated `1` or `2` times.
+    CloseKey,
+    /// Interact with target `A` (`0`) or `B` (`1`) without closing first (same-tick reopen / `A -> B` switch).
+    ReopenSameTick,
+    /// Dispatch `count` (`0`, `1`, `2`, or `5`) `HOOK_SERVER_TICK`s.
+    ServerTick,
+    /// Dispatch `HOOK_CLIENT_TICK` and optionally `HOOK_FRAME_END`.
+    ClientTick,
+    /// Break target `A` or `B` in Survival mode (`committed`, `while_open`).
+    BlockBreak,
+    /// Place a block at target `A` or `B` (optionally re-placing a dropped stateful self-block).
+    BlockPlace,
+    /// Dispatch `HOOK_ITEM_ACTION` on target `A` (`0`), `B` (`1`), or air (`2`) with `held_slot`.
+    ItemAction,
+    /// Run `Mc264Adapter.onPlayerLeave` (with `returnCarriedInventoryMenuItem`) and optionally rejoin.
+    PlayerLeaveAndRejoin,
+    /// Dispatch `HOOK_WORLD_SAVE` followed by `HOOK_WORLD_LOAD` on the same `world_dir`.
+    SaveAndReload,
+    /// Push a C2S packet (`0`=RecipeTransfer, `1`=GhostSet, `2`=Malformed) and dispatch `HOOK_NET_C2S`.
+    NetC2s,
+    /// Update an adjacent mirrored vanilla container port and sync via `marrow.port_mirror_ring`.
+    PortBusOp,
+    /// Bump `HF_PLAYER_INV_GEN` and republish authoritative fake-JVM inventory and `MID1`.
+    HostRepublishInv,
+}
+
+/// Returns the canonical snake_case opcode tag for `op` in `repro.json`.
+pub fn FuzzOp.as_str(op: FuzzOp) -> str {
+    match op {
+        .SlotClick => "slot_click",
+        .SlotKey => "slot_key",
+        .DragSplit => "drag_split",
+        .ClickOutside => "click_outside",
+        .ClickButton => "click_button",
+        .CloseKey => "close_key",
+        .ReopenSameTick => "reopen_same_tick",
+        .ServerTick => "server_tick",
+        .ClientTick => "client_tick",
+        .BlockBreak => "block_break",
+        .BlockPlace => "block_place",
+        .ItemAction => "item_action",
+        .PlayerLeaveAndRejoin => "player_leave_rejoin",
+        .SaveAndReload => "save_and_reload",
+        .NetC2s => "net_c2s",
+        .PortBusOp => "port_bus_op",
+        .HostRepublishInv => "host_republish_inv",
+    }
+}
+
+/// Parses a canonical `repro.json` opcode tag into `FuzzOp`.
+pub fn parse_fuzz_op(raw: str) -> Option<FuzzOp> {
+    if raw == "slot_click" { .Some(.SlotClick) }
+    else if raw == "slot_key" { .Some(.SlotKey) }
+    else if raw == "drag_split" { .Some(.DragSplit) }
+    else if raw == "click_outside" { .Some(.ClickOutside) }
+    else if raw == "click_button" { .Some(.ClickButton) }
+    else if raw == "close_key" { .Some(.CloseKey) }
+    else if raw == "reopen_same_tick" { .Some(.ReopenSameTick) }
+    else if raw == "server_tick" { .Some(.ServerTick) }
+    else if raw == "client_tick" { .Some(.ClientTick) }
+    else if raw == "block_break" { .Some(.BlockBreak) }
+    else if raw == "block_place" { .Some(.BlockPlace) }
+    else if raw == "item_action" { .Some(.ItemAction) }
+    else if raw == "player_leave_rejoin" { .Some(.PlayerLeaveAndRejoin) }
+    else if raw == "save_and_reload" { .Some(.SaveAndReload) }
+    else if raw == "net_c2s" { .Some(.NetC2s) }
+    else if raw == "port_bus_op" { .Some(.PortBusOp) }
+    else if raw == "host_republish_inv" { .Some(.HostRepublishInv) }
+    else { .None }
+}
+
+/// One compact, deterministic, JSON-serializable action step in a fuzz episode.
+@derive(Copy, Eq)
+pub struct FuzzStep {
+    /// Action discriminant from the 17-action alphabet.
+    pub op: FuzzOp
+    /// Target block index (`0` = A, `1` = B, `2` = air for `ItemAction`).
+    pub target: u8
+    /// UI node index, block index, or slot selector (wrapped modulo available count).
+    pub node_idx: u16
+    /// Mouse button (`0`=L, `1`=R, `2`=M), key selector, or packet/port sub-kind.
+    pub button: u8
+    /// Secondary small count/repeat/face/held-slot argument.
+    pub arg: u16
+    /// Primary boolean flag (`shift`, `committed`, `from_dropped_stateful`, `sneaking`, `rejoin`, `frame_end`).
+    pub flag_a: bool
+    /// Secondary boolean flag (`while_open`).
+    pub flag_b: bool
+    /// Deterministic wall-clock delta in milliseconds applied before the step.
+    pub dt_ms: u32
+    /// Extra 32-bit parameter (for example `NetC2s` recipe/slot/rev seed).
+    pub param: u32
+    /// Up to 6 node indices for `DragSplit`.
+    pub drag_nodes: [u16; 6]
+    /// Active prefix length in `drag_nodes` (`0..=6`).
+    pub drag_len: u8
+    /// Deterministic per-step fault spec.
+    pub fault: FuzzFault
+}
+
+/// Constructs a zeroed `FuzzStep` for `op`.
+pub fn FuzzStep.new(op: FuzzOp) -> FuzzStep {
+    FuzzStep {
+        op,
+        target: 0u8,
+        node_idx: 0u16,
+        button: 0u8,
+        arg: 0u16,
+        flag_a: false,
+        flag_b: false,
+        dt_ms: 500u32,
+        param: 0u32,
+        drag_nodes: [0u16; 6],
+        drag_len: 0u8,
+        fault: FuzzFault.none(),
+    }
+}
+
+/// One initial player inventory entry seeded before an episode starts.
+@derive(Eq)
+pub struct FuzzInvEntry {
+    /// Player inventory slot index (`0..41`).
+    pub slot: u8
+    /// Human-readable item ID (for example `"minecraft:iron_ingot"`).
+    pub item: str
+    /// Canonical 64-bit `XXH64` item hash (or synthetic `id28`-colliding hash).
+    pub item_hash: u64
+    /// Stack quantity (`1..=max_stack`).
+    pub count: i32
+    /// Authoritative maximum stack size (`1..=99`).
+    pub max_stack: i32
+    /// Component metadata ID (`0`, pre-interned `1..=3`, or `META_ID_INVALID`).
+    pub meta_id: u32
+}
+
+/// Returns an owned copy of `e`.
+pub fn FuzzInvEntry.clone_entry(e: FuzzInvEntry) -> FuzzInvEntry {
+    FuzzInvEntry {
+        slot: e.slot,
+        item: e.item.clone(),
+        item_hash: e.item_hash,
+        count: e.count,
+        max_stack: e.max_stack,
+        meta_id: e.meta_id,
+    }
+}
+
+/// Standalone, deterministic episode specification (serialized as `repro.json`).
+pub struct FuzzEpisode {
+    /// Primary `.clot` BLAKE3 hex (or `"self-test:<fixture>"` for `--self-test` repros).
+    pub clot_blake3: str
+    /// Target Minecraft version string (`"26.4.1"`).
+    pub mc: str
+    /// Target block IDs (`blocks[0]` placed at A, optional `blocks[1]` placed at B).
+    pub blocks: Vec<str>
+    /// Initial player inventory entries (disjoint from `blocks`).
+    pub initial_inv: Vec<FuzzInvEntry>
+    /// Ordered action steps.
+    pub steps: Vec<FuzzStep>
+    /// Expected violation kind when saved as a `repro.json`.
+    pub expected_violation: storage.ViolationKind
+}
+
+/// Returns an owned copy of `ep`.
+pub fn FuzzEpisode.clone_episode(ep: FuzzEpisode) -> FuzzEpisode {
+    let blocks: Vec<str> = Vec.with_capacity<str>(ep.blocks.len())
+    let bi: u64 = 0u64
+    while bi < ep.blocks.len() {
+        blocks.push(ep.blocks[bi].clone())
+        bi += 1u64
+    }
+    let inv: Vec<FuzzInvEntry> = Vec.with_capacity<FuzzInvEntry>(ep.initial_inv.len())
+    let ii: u64 = 0u64
+    while ii < ep.initial_inv.len() {
+        inv.push(FuzzInvEntry.clone_entry(ep.initial_inv[ii]))
+        ii += 1u64
+    }
+    let steps: Vec<FuzzStep> = Vec.with_capacity<FuzzStep>(ep.steps.len())
+    let si: u64 = 0u64
+    while si < ep.steps.len() {
+        steps.push(ep.steps[si])
+        si += 1u64
+    }
+    FuzzEpisode {
+        clot_blake3: ep.clot_blake3.clone(),
+        mc: ep.mc.clone(),
+        blocks: move blocks,
+        initial_inv: move inv,
+        steps: move steps,
+        expected_violation: ep.expected_violation,
+    }
+}
+
+/// Materializes a `storage.ShrinkCandidate` from `orig`.
+pub fn fuzz_apply_shrink_candidate(orig: FuzzEpisode, cand: storage.ShrinkCandidate) -> FuzzEpisode {
+    let blocks: Vec<str> = Vec.with_capacity<str>(orig.blocks.len())
+    let bi: u64 = 0u64
+    while bi < orig.blocks.len() {
+        blocks.push(orig.blocks[bi].clone())
+        bi += 1u64
+    }
+    let inv: Vec<FuzzInvEntry> = Vec.with_capacity<FuzzInvEntry>(cand.inv_indices.len())
+    let ii: u64 = 0u64
+    while ii < cand.inv_indices.len() {
+        let idx: u64 = cand.inv_indices[ii]
+        if idx < orig.initial_inv.len() {
+            inv.push(FuzzInvEntry.clone_entry(orig.initial_inv[idx]))
+        }
+        ii += 1u64
+    }
+    let steps: Vec<FuzzStep> = Vec.with_capacity<FuzzStep>(cand.step_indices.len())
+    let si: u64 = 0u64
+    while si < cand.step_indices.len() {
+        let idx: u64 = cand.step_indices[si]
+        if idx < orig.steps.len() {
+            let st: FuzzStep = orig.steps[idx]
+            let fm: u32 = if si < cand.step_faults.len() { cand.step_faults[si] } else { 0u32 }
+            st.fault = FuzzFault.with_shrink_mask(st.fault, fm)
+            steps.push(st)
+        }
+        si += 1u64
+    }
+    FuzzEpisode {
+        clot_blake3: orig.clot_blake3.clone(),
+        mc: orig.mc.clone(),
+        blocks: move blocks,
+        initial_inv: move inv,
+        steps: move steps,
+        expected_violation: orig.expected_violation,
+    }
+}
+
+/// Builds the parallel `u32` fault-mask vector passed to `storage.EpisodeShrinker`.
+pub fn fuzz_episode_fault_masks(steps: [FuzzStep]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(steps.len())
+    let i: u64 = 0u64
+    while i < steps.len() {
+        out.push(FuzzFault.to_shrink_mask(steps[i].fault))
+        i += 1u64
+    }
+    out
+}
+
+/// One human-labeled mass delta row in a fuzz violation report.
+@derive(Eq)
+pub struct FuzzDeltaRow {
+    /// Resolved item ID (or `"0x..."` when unknown).
+    pub item: str
+    /// Canonical 64-bit item hash.
+    pub item_hash: u64
+    /// Component metadata ID.
+    pub meta_id: u32
+    /// Expected total count.
+    pub expected: i64
+    /// Observed total count.
+    pub actual: i64
+}
+
+/// Outcome of executing a single `FuzzEpisode`.
+pub struct FuzzEpisodeOutcome {
+    /// Observed violation kind (`.Ok` when conserved).
+    pub kind: storage.ViolationKind
+    /// 0-based step index where a mid-episode violation fired, if any.
+    pub fail_step: Option<u64>
+    /// Number of action steps executed before stopping or finishing.
+    pub steps_executed: u64
+    /// `true` when the runtime reported a trap or mod quarantine (worker must recycle).
+    pub trapped: bool
+    /// Labeled mass deltas for the violation.
+    pub deltas: Vec<FuzzDeltaRow>
+    /// Diagnostic codes rejected by the `Mc264Adapter`-faithful validator.
+    pub host_rejections: Vec<str>
+}
+
+/// One registered item known to the fake JVM.
+@derive(Eq)
+pub struct FuzzItemInfo {
+    /// Canonical `ns:path` name.
+    pub id: str
+    /// Canonical 64-bit `XXH64` hash.
+    pub id_hash: u64
+    /// Authoritative maximum stack size (`1..=99`).
+    pub max_stack: i32
+    /// `true` when loaded from a mounted `.clot` `MCNT` `TBL_ITEM`.
+    pub is_mod_item: bool
+}
+
+/// One registered block discovered from merged `MCNT` `TBL_BLOCK`.
+@derive(Eq)
+pub struct FuzzBlockInfo {
+    /// Canonical `ns:path` name.
+    pub id: str
+    /// Canonical 64-bit `XXH64` hash.
+    pub id_hash: u64
+    /// 1-based wire `def_id` (`raw_mcnt_index + 1`).
+    pub wire_def_id: u32
+    /// `true` when probing `HOOK_BLOCK_INTERACT` opened a screen or exposed a `slot` node.
+    pub has_gui: bool
+    /// `true` when the block retains contents in a stateful `MCP1` drop on break.
+    pub retains_on_break: bool
+}
+
+/// One clickable node hitbox parsed from `QUERY_UI_TREE_JSON` (never used as a mass oracle).
+@derive(Eq)
+pub struct FuzzUiNode {
+    /// Semantic node ID.
+    pub id: str
+    /// Logical center X coordinate (GUI pixels before `gui_scale`).
+    pub cx: f32
+    /// Logical center Y coordinate (GUI pixels before `gui_scale`).
+    pub cy: f32
+    /// `true` when `role == "slot"`.
+    pub is_slot: bool
+    /// `true` when the slot ID looks like a player-inventory slot.
+    pub is_player_slot: bool
+}
+
+/// Parsed snapshot of `QUERY_UI_TREE_JSON` used solely for hitboxes and `focused_id`.
+pub struct FuzzUiTree {
+    /// `true` when `focused_id` is a non-empty string (requires double-`Escape` to close).
+    pub has_focus: bool
+    /// Visible enabled `role == "slot"` hitboxes.
+    pub slots: Vec<FuzzUiNode>
+    /// Visible enabled interactive button/tab/checkbox/toggle hitboxes.
+    pub buttons: Vec<FuzzUiNode>
+}
+
+/// One parsed item-domain endpoint from `QUERY_PORT_BUS_JSON` (`31`).
+@derive(Copy, Eq)
+pub struct FuzzPortBusEntry {
+    /// Dimension ID of the endpoint block.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Port access bitmask (bit 0 insert, bit 1 extract).
+    pub access: u8
+    /// Canonical resource hash.
+    pub resource_hash: u64
+    /// Component metadata ID.
+    pub meta_id: u32
+    /// Stored item count.
+    pub amount: i64
+}
+
+/// Result of probing candidate `MCNT` blocks in `FuzzHost.discover_target_blocks`.
+pub struct FuzzDiscoveryResult {
+    /// Discovered target blocks eligible for fuzzing.
+    pub targets: Vec<FuzzBlockInfo>
+    /// Block ID (or `"<world_load>"`) that triggered a runtime trap during probing, if any.
+    pub trapped_block: Option<str>
+}
+
+// ---------------------------------------------------------------------------
+// Low-level bit, pos64, and JSON parsing helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fh_u64_wrap_add(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn fh_u64_wrap_sub(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+priv fn fh_i32_to_u32_bits(v: i32) -> u32 {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    wire.get_u32_le(tmp, 0u64)
+}
+
+priv fn fh_u64_to_i32_pair(v: u64) -> (i32, i32) {
+    let tmp: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut tmp, 0u64, v)
+    (wire.get_i32_le(tmp, 0u64), wire.get_i32_le(tmp, 4u64))
+}
+
+/// Packs `(x, y, z)` into Minecraft's 64-bit `BlockPos` layout matching `rt_unpack_pos64`.
+pub fn fuzz_pack_pos64(x: i32, y: i32, z: i32) -> u64 {
+    let ux: u64 = (fh_i32_to_u32_bits(x) & 0x03FF_FFFFu32).to_u64()
+    let uz: u64 = (fh_i32_to_u32_bits(z) & 0x03FF_FFFFu32).to_u64()
+    let uy: u64 = (fh_i32_to_u32_bits(y) & 0x0FFFu32).to_u64()
+    (ux << 38u64) | (uz << 12u64) | uy
+}
+
+/// Unpacks a 64-bit `BlockPos` produced by `fuzz_pack_pos64`.
+pub fn fuzz_unpack_pos64(pos64: u64) -> (i32, i32, i32) {
+    let ux: u32 = ((pos64 >> 38u64) & 0x03FF_FFFFu64).to_u32()
+    let uz: u32 = ((pos64 >> 12u64) & 0x03FF_FFFFu64).to_u32()
+    let uy: u32 = (pos64 & 0x0FFFu64).to_u32()
+    let x: i32 = if ux >= 0x0200_0000u32 { ux.to_i32() - 0x0400_0000i32 } else { ux.to_i32() }
+    let z: i32 = if uz >= 0x0200_0000u32 { uz.to_i32() - 0x0400_0000i32 } else { uz.to_i32() }
+    let y: i32 = if uy >= 0x0800u32 { uy.to_i32() - 0x1000i32 } else { uy.to_i32() }
+    (x, y, z)
+}
+
+/// Formats `v` as `0x` followed by 16 lowercase hexadecimal digits.
+pub fn fuzz_fmt_hex64(v: u64) -> str {
+    "0x${std.text.fmt_hex_u64(v, 16u64)}"
+}
+
+/// Parses a 64-bit unsigned integer strictly as hexadecimal (optional `0x`/`0X` prefix,
+/// `1..=16` hex digits, never falling back to decimal).
+pub fn fuzz_parse_hex64(raw: str) -> Option<u64> {
+    let t: str = raw.trim()
+    let n: u64 = t.len()
+    if n == 0u64 { return .None }
+    let start: u64 = if n >= 2u64 && t.byte(0u64) == '0' && (t.byte(1u64) == 'x' || t.byte(1u64) == 'X') {
+        2u64
+    } else {
+        0u64
+    }
+    let digits: u64 = n - start
+    if digits == 0u64 || digits > 16u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < n {
+        let b: u8 = t.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn fh_i64_in_i32(v: i64) -> bool {
+    v >= -2_147_483_648i64 && v <= 2_147_483_647i64
+}
+
+/// Returns `true` when `block_id` matches a known retain-on-break container naming pattern.
+pub fn fuzz_is_retain_on_break_name(block_id: str) -> bool {
+    block_id.contains("disk_drive")
+        || block_id.contains("disk_interface")
+        || block_id.contains("storage_block")
+        || block_id.contains("personal_chest")
+        || block_id.contains("personal_barrel")
+        || block_id.contains("qio_drive")
+        || block_id.contains("cardboard_box")
+        || block_id.contains("portable_grid")
+}
+
+priv fn fh_is_player_slot_id(id: str) -> bool {
+    id.contains("player") || id.contains("hotbar") || id.contains("pinv") || id.contains(".inv.") || id.starts_with("inv_")
+}
+
+priv fn fh_is_clickable_button_role(role: str) -> bool {
+    role == "button" || role == "tab" || role == "checkbox" || role == "toggle"
+}
+
+/// Parses `QUERY_UI_TREE_JSON` into slot/button hitboxes and `focused_id` state.
+pub fn fuzz_parse_ui_tree_json(raw: [u8]) -> FuzzUiTree {
+    let slots: Vec<FuzzUiNode> = Vec.new<FuzzUiNode>()
+    let buttons: Vec<FuzzUiNode> = Vec.new<FuzzUiNode>()
+    let has_focus: bool = false
+    if raw.len() < 2u64 {
+        return FuzzUiTree { has_focus, slots: move slots, buttons: move buttons }
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let nodes_opt: Option<std.json.Cursor> = try {
+        if root.kind()? != .Object {
+            .None
+        } else {
+            let fc: std.json.Cursor = root.field("focused_id")?
+            if fc.kind()? == .Str {
+                let fs: str = fc.as_str()?
+                if fs.len() > 0u64 {
+                    has_focus = true
+                }
+            }
+            let nc: std.json.Cursor = root.field("nodes")?
+            if nc.kind()? == .Array { .Some(nc) } else { .None }
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(iter_init) = nodes_opt else {
+        return FuzzUiTree { has_focus, slots: move slots, buttons: move buttons }
+    }
+    let iter: std.json.Cursor = iter_init
+    let seen: u64 = 0u64
+    while seen < FH_MAX_UI_NODES {
+        let next_el: Option<std.json.Cursor> = try {
+            iter.next_elem()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(el) = next_el else { break }
+        seen += 1u64
+        let parsed: Option<(str, str, bool, bool, f32, f32, f32, f32)> = try {
+            let id: str = el.str_or("id", "")?
+            let role: str = el.str_or("role", "")?
+            let enabled: bool = el.bool_or("enabled", true)?
+            let visible: bool = el.bool_or("visible", true)?
+            let bc: std.json.Cursor = el.field("bounds")?
+            let x: f64 = bc.field("x")?.as_f64()?
+            let y: f64 = bc.field("y")?.as_f64()?
+            let w: f64 = bc.field("w")?.as_f64()?
+            let h: f64 = bc.field("h")?.as_f64()?
+            .Some((move id, move role, enabled, visible, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32()))
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed is .Some((id, role, enabled, visible, x, y, w, h)) {
+            if enabled && visible && std.f32.is_finite(x) && std.f32.is_finite(y)
+                && std.f32.is_finite(w) && std.f32.is_finite(h) && w > 0.0f32 && h > 0.0f32
+            {
+                let cx: f32 = x + w * 0.5f32
+                let cy: f32 = y + h * 0.5f32
+                if role == "slot" {
+                    let is_p: bool = fh_is_player_slot_id(id)
+                    slots.push(FuzzUiNode { id: move id, cx, cy, is_slot: true, is_player_slot: is_p })
+                } else if fh_is_clickable_button_role(role) {
+                    buttons.push(FuzzUiNode { id: move id, cx, cy, is_slot: false, is_player_slot: false })
+                }
+            }
+        }
+    }
+    FuzzUiTree { has_focus, slots: move slots, buttons: move buttons }
+}
+
+/// Parses `QUERY_PORT_BUS_JSON` (`31`) and returns positive item-domain balances.
+/// Malformed or empty payloads return an empty vector cleanly.
+pub fn fuzz_parse_port_bus_json(raw: [u8]) -> Vec<FuzzPortBusEntry> {
+    let out: Vec<FuzzPortBusEntry> = Vec.new<FuzzPortBusEntry>()
+    if raw.len() < 2u64 {
+        return out
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let is_arr: bool = try { root.kind()? == .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr {
+        return out
+    }
+    let iter: std.json.Cursor = root
+    let seen: u64 = 0u64
+    while seen < FH_MAX_PORT_ENTRIES {
+        let next_el: Option<std.json.Cursor> = try {
+            iter.next_elem()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(el) = next_el else { break }
+        seen += 1u64
+        let parsed: Option<FuzzPortBusEntry> = try {
+            let dc: std.json.Cursor = el.field("domain")?
+            let is_item: bool = if dc.kind()? == .Str {
+                let ds: str = dc.as_str()?
+                ds == "item" || ds == "0"
+            } else {
+                dc.as_u64()? == 0u64
+            }
+            if !is_item {
+                .None
+            } else {
+                let dim_i: i64 = el.field("dim")?.as_i64()?
+                let x_i: i64 = el.field("x")?.as_i64()?
+                let y_i: i64 = el.field("y")?.as_i64()?
+                let z_i: i64 = el.field("z")?.as_i64()?
+                let acc_u: u64 = el.u64_or("access", 0u64)?
+                let rhex: str = el.str_or("resource_hash_hex", "")?
+                let meta_u: u64 = el.u64_or("meta_id", 0u64)?
+                let amt: i64 = el.field("amount")?.as_i64()?
+                if amt <= 0i64 || meta_u > 0xFFFF_FFFFu64 || acc_u > 255u64
+                    || !fh_i64_in_i32(dim_i) || !fh_i64_in_i32(x_i)
+                    || !fh_i64_in_i32(y_i) || !fh_i64_in_i32(z_i)
+                {
+                    .None
+                } else {
+                    match fuzz_parse_hex64(rhex) {
+                        .Some(rh) => if rh != 0u64 {
+                            .Some(FuzzPortBusEntry {
+                                dim: dim_i.to_i32(),
+                                x: x_i.to_i32(),
+                                y: y_i.to_i32(),
+                                z: z_i.to_i32(),
+                                access: acc_u.to_u8(),
+                                resource_hash: rh,
+                                meta_id: meta_u.to_u32(),
+                                amount: amt,
+                            })
+                        } else {
+                            .None
+                        },
+                        .None => .None,
+                    }
+                }
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed is .Some(entry) {
+            out.push(entry)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Off-heap memory, DualSpscRing, and PacketArena helpers (over `sys.SysC`)
+// ---------------------------------------------------------------------------
+
+priv fn fh_mem_write_u8(addr: u64, v: u8) needs { sys.SysC } {
+    let tmp: [u8; 1] = [v]
+    sys.SysC.msys_mem_write(addr, tmp)
+}
+
+priv fn fh_mem_write_u32(addr: u64, v: u32) needs { sys.SysC } {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut tmp, 0u64, v)
+    sys.SysC.msys_mem_write(addr, tmp)
+}
+
+priv fn fh_mem_write_i32(addr: u64, v: i32) needs { sys.SysC } {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    sys.SysC.msys_mem_write(addr, tmp)
+}
+
+priv fn fh_mem_write_u64(addr: u64, v: u64) needs { sys.SysC } {
+    let tmp: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut tmp, 0u64, v)
+    sys.SysC.msys_mem_write(addr, tmp)
+}
+
+priv fn fh_mem_write_i64(addr: u64, v: i64) needs { sys.SysC } {
+    let tmp: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut tmp, 0u64, v)
+    sys.SysC.msys_mem_write(addr, tmp)
+}
+
+priv fn fh_mem_write_f32(addr: u64, v: f32) needs { sys.SysC } {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_f32_le(mut tmp, 0u64, v)
+    sys.SysC.msys_mem_write(addr, tmp)
+}
+
+priv fn fh_mem_write_f64(addr: u64, v: f64) needs { sys.SysC } {
+    let tmp: [u8; 8] = [0u8; 8]
+    wire.put_f64_le(mut tmp, 0u64, v)
+    sys.SysC.msys_mem_write(addr, tmp)
+}
+
+priv fn fh_mem_read_u32(addr: u64) -> u32 needs { sys.SysC } {
+    let tmp: [u8; 4] = [0u8; 4]
+    sys.SysC.msys_mem_copy(addr, mut tmp)
+    wire.get_u32_le(tmp, 0u64)
+}
+
+priv fn fh_mem_read_u64(addr: u64) -> u64 needs { sys.SysC } {
+    let tmp: [u8; 8] = [0u8; 8]
+    sys.SysC.msys_mem_copy(addr, mut tmp)
+    wire.get_u64_le(tmp, 0u64)
+}
+
+/// Initializes a v2 `DualSpscRing` header (`192 + data_cap` bytes, power-of-two `data_cap`).
+pub fn fuzz_ring_init(ring_addr: u64, data_cap: u64) -> bool needs { sys.SysC } {
+    if ring_addr == 0u64 || (ring_addr & 7u64) != 0u64 || data_cap < 8u64 || (data_cap & (data_cap - 1u64)) != 0u64 {
+        return false
+    }
+    let zeros: [u8; 192] = [0u8; 192]
+    sys.SysC.msys_mem_write(ring_addr, zeros)
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_DROPPED, 0u64)
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, 0u64)
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_HEAD, 0u64)
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_CAP, data_cap)
+    true
+}
+
+priv fn fh_ring_write_wrapped(data_base: u64, cap: u64, pos: u64, src: [u8]) -> u64 needs { sys.SysC } {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return pos
+    }
+    let mask: u64 = cap - 1u64
+    let first: u64 = if cap - pos < n { cap - pos } else { n }
+    sys.SysC.msys_mem_write(data_base + pos, src[0u64..first])
+    if first < n {
+        sys.SysC.msys_mem_write(data_base, src[first..n])
+    }
+    (pos + n) & mask
+}
+
+priv fn fh_ring_read_wrapped(data_base: u64, cap: u64, pos: u64, mut dst: [u8]) -> u64 needs { sys.SysC } {
+    let n: u64 = dst.len()
+    if n == 0u64 {
+        return pos
+    }
+    let mask: u64 = cap - 1u64
+    let first: u64 = if cap - pos < n { cap - pos } else { n }
+    sys.SysC.msys_mem_copy(data_base + pos, mut dst[0u64..first])
+    if first < n {
+        sys.SysC.msys_mem_copy(data_base, mut dst[first..n])
+    }
+    (pos + n) & mask
+}
+
+/// Pushes one 4-byte length-prefixed payload onto a v2 `DualSpscRing`.
+pub fn fuzz_ring_push(ring_addr: u64, payload: [u8]) -> bool needs { sys.SysC } {
+    if ring_addr == 0u64 {
+        return false
+    }
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
+    if cap < 8u64 || (cap & (cap - 1u64)) != 0u64 || payload.len() > cap - FH_RING_PREFIX_BYTES {
+        return false
+    }
+    let total: u64 = FH_RING_PREFIX_BYTES + payload.len()
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+    let used: u64 = fh_u64_wrap_sub(head, tail)
+    if used > cap || cap - used < total {
+        return false
+    }
+    let pfx: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut pfx, 0u64, payload.len().to_u32())
+    let data_base: u64 = ring_addr + wire.RING_HEADER_BYTES
+    let p: u64 = fh_ring_write_wrapped(data_base, cap, head & (cap - 1u64), pfx)
+    let _end: u64 = fh_ring_write_wrapped(data_base, cap, p, payload)
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_HEAD, fh_u64_wrap_add(head, total))
+    true
+}
+
+/// Pushes one framed `(opcode, flags, payload)` command record onto a v2 `DualSpscRing`.
+pub fn fuzz_ring_cmd_push(ring_addr: u64, opcode: u16, flags: u16, payload: [u8]) -> bool needs { sys.SysC } {
+    if ring_addr == 0u64 || opcode == wire.CMD_WRAP {
+        return false
+    }
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
+    if cap < 16u64 || (cap & (cap - 1u64)) != 0u64 {
+        return false
+    }
+    let rec_len: u64 = wire.CMD_HEADER_BYTES + payload.len()
+    if rec_len > cap - FH_RING_PREFIX_BYTES {
+        return false
+    }
+    let total: u64 = FH_RING_PREFIX_BYTES + rec_len
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+    let used: u64 = fh_u64_wrap_sub(head, tail)
+    if used > cap || cap - used < total {
+        return false
+    }
+    let pfx: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut pfx, 0u64, rec_len.to_u32())
+    let hdr: [u8; 8] = [0u8; 8]
+    wire.put_u16_le(mut hdr, 0u64, opcode)
+    wire.put_u16_le(mut hdr, 2u64, flags)
+    wire.put_u32_le(mut hdr, 4u64, payload.len().to_u32())
+    let data_base: u64 = ring_addr + wire.RING_HEADER_BYTES
+    let p: u64 = fh_ring_write_wrapped(data_base, cap, head & (cap - 1u64), pfx)
+    p = fh_ring_write_wrapped(data_base, cap, p, hdr)
+    let _end: u64 = fh_ring_write_wrapped(data_base, cap, p, payload)
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_HEAD, fh_u64_wrap_add(head, total))
+    true
+}
+
+/// Pops one framed `(opcode, flags, payload_len)` command from a v2 `DualSpscRing`.
+pub fn fuzz_ring_cmd_pop(ring_addr: u64, mut out_payload: [u8]) -> Option<(u16, u16, u32)> needs { sys.SysC } {
+    if ring_addr == 0u64 {
+        return .None
+    }
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
+    if cap < 8u64 || (cap & (cap - 1u64)) != 0u64 {
+        return .None
+    }
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let avail: u64 = fh_u64_wrap_sub(head, tail)
+    if avail < FH_RING_PREFIX_BYTES || avail > cap {
+        return .None
+    }
+    let data_base: u64 = ring_addr + wire.RING_HEADER_BYTES
+    let pfx: [u8; 4] = [0u8; 4]
+    let p: u64 = fh_ring_read_wrapped(data_base, cap, tail & (cap - 1u64), mut pfx)
+    let rec_len: u64 = wire.get_u32_le(pfx, 0u64).to_u64()
+    let total: u64 = FH_RING_PREFIX_BYTES + rec_len
+    if total > avail || rec_len < wire.CMD_HEADER_BYTES {
+        sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, head)
+        return .None
+    }
+    let hdr: [u8; 8] = [0u8; 8]
+    p = fh_ring_read_wrapped(data_base, cap, p, mut hdr)
+    let op: u16 = wire.get_u16_le(hdr, 0u64)
+    let fl: u16 = wire.get_u16_le(hdr, 2u64)
+    let plen: u32 = wire.get_u32_le(hdr, 4u64)
+    let rem: u64 = rec_len - wire.CMD_HEADER_BYTES
+    if plen.to_u64() <= rem {
+        let take: u64 = if plen.to_u64() < out_payload.len() { plen.to_u64() } else { out_payload.len() }
+        if take > 0u64 {
+            let _end: u64 = fh_ring_read_wrapped(data_base, cap, p, mut out_payload[0u64..take])
+        }
+        sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, fh_u64_wrap_add(tail, total))
+        if op == wire.CMD_WRAP { return .None }
+        return .Some((op, fl, plen))
+    }
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, fh_u64_wrap_add(tail, total))
+    .None
+}
+
+/// Pins an empty v2 `DualSpscRing`'s free headroom to `headroom_bytes` (Tier A fault injection).
+/// Returns the saved real `TAIL` cursor to pass to `fuzz_ring_restore_headroom` before draining.
+pub fn fuzz_ring_pin_headroom(ring_addr: u64, headroom_bytes: u64) -> u64 needs { sys.SysC } {
+    if ring_addr == 0u64 || (ring_addr & 7u64) != 0u64 {
+        return 0u64
+    }
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+    if cap == 0u64 || head != tail || headroom_bytes >= cap {
+        return tail
+    }
+    let anchor: u64 = if head < cap { head + cap } else { head }
+    if anchor != head {
+        sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_HEAD, anchor)
+    }
+    let fake_used: u64 = cap - headroom_bytes
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, anchor - fake_used)
+    anchor
+}
+
+/// Restores `TAIL` to `saved_tail` after a Tier A headroom-limited dispatch.
+pub fn fuzz_ring_restore_headroom(ring_addr: u64, saved_tail: u64) needs { sys.SysC } {
+    if ring_addr == 0u64 || (ring_addr & 7u64) != 0u64 {
+        return
+    }
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, saved_tail)
+}
+
+priv fn fh_ring_discard_all(ring_addr: u64) needs { sys.SysC } {
+    if ring_addr == 0u64 { return }
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, head)
+}
+
+priv fn fh_ring_push_event(ring_addr: u64, kind: u16, mods: u16, a: i32, b: i32, c: u32) -> bool needs { sys.SysC } {
+    let rec: [u8; 16] = [0u8; 16]
+    wire.put_u16_le(mut rec, 0u64, kind)
+    wire.put_u16_le(mut rec, 2u64, mods)
+    wire.put_i32_le(mut rec, 4u64, a)
+    wire.put_i32_le(mut rec, 8u64, b)
+    wire.put_u32_le(mut rec, 12u64, c)
+    fuzz_ring_push(ring_addr, rec)
+}
+
+priv fn fh_packet_write_wrapped(half_addr: u64, pos: u64, src: [u8]) -> u64 needs { sys.SysC } {
+    let cap: u64 = wire.PACKET_RING_DATA_BYTES
+    let n: u64 = src.len()
+    if n == 0u64 { return pos }
+    let base: u64 = half_addr + wire.RING_DATA_OFF
+    let first: u64 = if cap - pos < n { cap - pos } else { n }
+    sys.SysC.msys_mem_write(base + pos, src[0u64..first])
+    if first < n {
+        sys.SysC.msys_mem_write(base, src[first..n])
+    }
+    (pos + n) % cap
+}
+
+priv fn fh_packet_push_c2s(arena_addr: u64, chan_hash: u64, sender: u32, payload: [u8]) -> bool needs { sys.SysC } {
+    if arena_addr == 0u64 || payload.len() > wire.PACKET_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let half: u64 = arena_addr + wire.PACKET_C2S_OFF
+    let w: u64 = fh_mem_read_u64(half + wire.RING_WRITE_OFF)
+    let r: u64 = fh_mem_read_u64(half + wire.RING_READ_OFF)
+    if w < r || (w - r) > wire.PACKET_RING_DATA_BYTES {
+        return false
+    }
+    let padded: u64 = (payload.len() + 7u64) & (~7u64)
+    let rec_bytes: u64 = wire.PACKET_HEADER_BYTES + padded
+    if rec_bytes > wire.PACKET_RING_DATA_BYTES - (w - r) {
+        return false
+    }
+    let hdr: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut hdr, 0u64, chan_hash)
+    wire.put_u32_le(mut hdr, 8u64, sender)
+    wire.put_u32_le(mut hdr, 12u64, payload.len().to_u32())
+    let p: u64 = fh_packet_write_wrapped(half, w % wire.PACKET_RING_DATA_BYTES, hdr)
+    p = fh_packet_write_wrapped(half, p, payload)
+    let pad_n: u64 = padded - payload.len()
+    if pad_n > 0u64 {
+        let zeros: [u8; 8] = [0u8; 8]
+        let _end: u64 = fh_packet_write_wrapped(half, p, zeros[0u64..pad_n])
+    }
+    fh_mem_write_u64(half + wire.RING_WRITE_OFF, w + rec_bytes)
+    true
+}
+
+priv fn fh_packet_discard_half(half_addr: u64) needs { sys.SysC } {
+    if half_addr == 0u64 { return }
+    let w: u64 = fh_mem_read_u64(half_addr + wire.RING_WRITE_OFF)
+    fh_mem_write_u64(half_addr + wire.RING_READ_OFF, w)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood `Mc264Adapter`-faithful state, command validator, and oracle
+// ---------------------------------------------------------------------------
+
+/// One authoritative item stack stored in `FuzzValidator`.
+@derive(Copy, Eq)
+pub struct FuzzSlot {
+    /// Canonical 64-bit item hash (`0` when empty).
+    pub item_hash: u64
+    /// Stack quantity (`0` when empty).
+    pub count: i32
+    /// Authoritative maximum stack size (`1..=99`, `0` when empty).
+    pub max_stack: i32
+    /// Component metadata ID (`0` when plain).
+    pub meta_id: u32
+}
+
+/// Returns an empty `FuzzSlot`.
+pub fn FuzzSlot.empty() -> FuzzSlot {
+    FuzzSlot { item_hash: 0u64, count: 0i32, max_stack: 0i32, meta_id: 0u32 }
+}
+
+/// Returns `true` when `s` holds no items.
+pub fn FuzzSlot.is_empty(s: FuzzSlot) -> bool {
+    s.item_hash == 0u64 || s.count <= 0i32
+}
+
+/// One placed target block slot (`A` or `B`) tracked by `FuzzValidator`.
+@derive(Eq)
+pub struct FuzzPlacedTarget {
+    /// `true` when a block currently occupies `(x, y, z)`.
+    pub active: bool
+    /// World X coordinate.
+    pub x: i32
+    /// World Y coordinate.
+    pub y: i32
+    /// World Z coordinate.
+    pub z: i32
+    /// Canonical block ID string.
+    pub block_id: str
+    /// Canonical 64-bit block hash.
+    pub block_hash: u64
+    /// 1-based wire `def_id`.
+    pub wire_def_id: u32
+    /// `true` if `CMD_SET_BLOCK(..., 0)` cleared this coordinate during the current break.
+    pub cleared_by_cmd: bool
+    /// `true` if the block retains contents in a stateful drop on break.
+    pub retains_on_break: bool
+}
+
+/// Pure-Blood, zero-FFI `Mc264Adapter`-faithful command validator and mass oracle.
+/// Shared by the live `FuzzHost` and `marrow fuzz --self-test` fixtures.
+pub struct FuzzValidator {
+    /// Registered item catalog (vanilla canaries + `MCNT` items + `MCNT` block items).
+    pub items: Vec<FuzzItemInfo>
+    /// Shared `id28` canonicalizer from `storage`.
+    pub canon: storage.Id28Canonicalizer
+    /// Authoritative 41-slot player inventory (`0..41`).
+    pub slots: [FuzzSlot; 41]
+    /// Authoritative cursor-carried stack (mirror slot `41`).
+    pub carried: FuzzSlot
+    /// Currently selected hotbar slot (`0..8`).
+    pub held_slot: u8
+    /// `true` while the fake player is connected.
+    pub player_joined: bool
+    /// Monotonic `HF_PLAYER_INV_GEN` counter.
+    pub inv_gen: u32
+    /// `true` when a rejected command or host mutation requires republishing `inv_gen + 1`.
+    pub need_republish: bool
+    /// `true` when a Marrow screen is currently open on the fake host.
+    pub screen_open: bool
+    /// Active Marrow screen ID from the last `CMD_OPEN_SCREEN`.
+    pub active_screen_id: u16
+    /// `true` when `screen_open` changed during the last drain.
+    pub screen_dirty: bool
+    /// `true` if any `CMD_OPEN_SCREEN` with the open flag arrived during the current probe.
+    pub saw_open_screen: bool
+    /// Interned `meta_id`s accepted by the host (JVM-range canaries + `CMD_COMPONENT_INTERN`).
+    pub interned_meta: Set<u32>
+    /// `meta_id`s newly interned by a mod during the current episode.
+    pub mod_interned_meta: Set<u32>
+    /// Pre-seeded canonical `MCP1` patch bytes for JVM-range canary `meta_id`s `1..=3`.
+    pub canary_patches: Vec<(u32, Vec<u8>)>
+    /// `meta_id`s poisoned by a malformed `CMD_COMPONENT_INTERN` in the current drain batch.
+    priv poisoned_meta: Set<u32>
+    priv poison_all_meta: bool
+    /// Starting canary multiset (strictly disjoint from `self_block_hashes`).
+    pub start_canaries: storage.MassLedger
+    /// Dropped canary items (from `CMD_DROP_ITEMS`, `CMD_DROP_ITEM`, and overflow).
+    pub dropped_canaries: storage.MassLedger
+    /// External mirrored neighbor-container item balances (from `PortBusOp` / `CMD_STORAGE_TRANSFER`).
+    pub external_ports: storage.MassLedger
+    /// Coordinates of active mirrored neighbor container (when `neighbor_active` is `true`).
+    pub neighbor_active: bool
+    /// Neighbor container X coordinate.
+    pub neighbor_x: i32
+    /// Neighbor container Y coordinate.
+    pub neighbor_y: i32
+    /// Neighbor container Z coordinate.
+    pub neighbor_z: i32
+    /// Exposed face on the neighbor container (`0..5` or `255` for `FACE_NONE`).
+    pub neighbor_face: u8
+    /// Neighbor container generation counter.
+    pub neighbor_gen: u64
+    /// Block hashes placed as episode targets (tracked separately from canaries).
+    pub self_block_hashes: Set<u64>
+    /// Expected total placed self-block counts (keyed by `(block_hash, 0)`).
+    pub expected_self: storage.MassLedger
+    /// Dropped self-block counts (keyed by `(block_hash, 0)`, ignoring `meta_id`).
+    pub dropped_self: storage.MassLedger
+    /// Pending stateful `(block_hash, meta_id)` self-drops eligible for re-place + drain.
+    pub stateful_self_drops: Vec<(u64, u32)>
+    /// `true` when any stateful `meta_id != 0` self-drop or newly-interned mod-item drop occurred.
+    pub saw_stateful_container_drop: bool
+    /// `true` when any `CMD_SET_PLAYER_SLOT`, `CMD_SET_CARRIED`, or `CMD_DROP_ITEM` hit `OVER_MAX_STACK`.
+    pub saw_over_max_stack: bool
+    /// `true` while executing a `BlockBreak` dispatch (keeps `target.active` until `out_flags` check).
+    pub in_block_break: bool
+    /// Placed target `A` (`0, 64, 2`).
+    pub target_a: FuzzPlacedTarget
+    /// Placed target `B` (`2, 64, 2`).
+    pub target_b: FuzzPlacedTarget
+    /// Recorded host rejection diagnostic strings (capped at `32`).
+    pub rejections: Vec<str>
+    /// Item-hash lookup map (`item_hash -> index in items`).
+    priv item_index: Map<u64, u64>
+}
+
+priv fn fh_empty_target(x: i32, y: i32, z: i32) -> FuzzPlacedTarget {
+    FuzzPlacedTarget {
+        active: false,
+        x,
+        y,
+        z,
+        block_id: "",
+        block_hash: 0u64,
+        wire_def_id: 0u32,
+        cleared_by_cmd: false,
+        retains_on_break: false,
+    }
+}
+
+priv fn fh_build_canary_patches() -> Vec<(u32, Vec<u8>)> {
+    let out: Vec<(u32, Vec<u8>)> = Vec.with_capacity<(u32, Vec<u8>)>(3u64)
+    let p1: component.ComponentPatch = component.ComponentPatch.new()
+    let d1: [u8; 4] = [42u8, 0u8, 0u8, 0u8]
+    component.ComponentPatch.set_key(mut p1, component.KEY_DAMAGE, d1)
+    out.push((FH_META_PICK_DMG, component.encode_patch(p1)))
+
+    let p2: component.ComponentPatch = component.ComponentPatch.new()
+    let d2: [u8; 4] = [100u8, 0u8, 0u8, 0u8]
+    component.ComponentPatch.set_key(mut p2, component.KEY_DAMAGE, d2)
+    let e2: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut e2, 0u64, std.hash.xxh64("minecraft:efficiency", 0u64))
+    wire.put_u32_le(mut e2, 8u64, 3u32)
+    component.ComponentPatch.set_key(mut p2, component.KEY_ENCHANTMENTS, e2)
+    out.push((FH_META_PICK_ENCH, component.encode_patch(p2)))
+
+    let p3: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p3, component.KEY_CUSTOM_NAME, "canary")
+    out.push((FH_META_INGOT_NAME, component.encode_patch(p3)))
+    out
+}
+
+/// Constructs a `FuzzValidator` pre-populated with the standard vanilla canary catalog.
+pub fn FuzzValidator.new() -> FuzzValidator {
+    let v: FuzzValidator = FuzzValidator {
+        items: Vec.new<FuzzItemInfo>(),
+        canon: storage.Id28Canonicalizer.new(),
+        slots: [FuzzSlot.empty(); 41],
+        carried: FuzzSlot.empty(),
+        held_slot: 0u8,
+        player_joined: false,
+        inv_gen: 0u32,
+        need_republish: false,
+        screen_open: false,
+        active_screen_id: 0u16,
+        screen_dirty: false,
+        saw_open_screen: false,
+        interned_meta: Set.new<u32>(),
+        mod_interned_meta: Set.new<u32>(),
+        canary_patches: fh_build_canary_patches(),
+        poisoned_meta: Set.new<u32>(),
+        poison_all_meta: false,
+        start_canaries: storage.MassLedger.new(),
+        dropped_canaries: storage.MassLedger.new(),
+        external_ports: storage.MassLedger.new(),
+        neighbor_active: false,
+        neighbor_x: FH_TARGET_A_X - 1i32,
+        neighbor_y: FH_TARGET_A_Y,
+        neighbor_z: FH_TARGET_A_Z,
+        neighbor_face: 255u8,
+        neighbor_gen: 0u64,
+        self_block_hashes: Set.new<u64>(),
+        expected_self: storage.MassLedger.new(),
+        dropped_self: storage.MassLedger.new(),
+        stateful_self_drops: Vec.new<(u64, u32)>(),
+        saw_stateful_container_drop: false,
+        saw_over_max_stack: false,
+        in_block_break: false,
+        target_a: fh_empty_target(FH_TARGET_A_X, FH_TARGET_A_Y, FH_TARGET_A_Z),
+        target_b: fh_empty_target(FH_TARGET_B_X, FH_TARGET_B_Y, FH_TARGET_B_Z),
+        rejections: Vec.new<str>(),
+        item_index: Map.new<u64, u64>(),
+    }
+    FuzzValidator.register_item(mut v, "minecraft:cobblestone", std.hash.xxh64("minecraft:cobblestone", 0u64), 64i32, false)
+    FuzzValidator.register_item(mut v, "minecraft:iron_ingot", std.hash.xxh64("minecraft:iron_ingot", 0u64), 64i32, false)
+    FuzzValidator.register_item(mut v, "minecraft:dirt", std.hash.xxh64("minecraft:dirt", 0u64), 64i32, false)
+    FuzzValidator.register_item(mut v, "minecraft:paper", std.hash.xxh64("minecraft:paper", 0u64), 64i32, false)
+    FuzzValidator.register_item(mut v, "minecraft:ender_pearl", std.hash.xxh64("minecraft:ender_pearl", 0u64), 16i32, false)
+    FuzzValidator.register_item(mut v, "minecraft:diamond_pickaxe", std.hash.xxh64("minecraft:diamond_pickaxe", 0u64), 1i32, false)
+    FuzzValidator.register_item(mut v, "marrow_fuzz:collide_a", FUZZ_COLLIDE_HASH_A, 64i32, false)
+    FuzzValidator.register_item(mut v, "marrow_fuzz:collide_b", FUZZ_COLLIDE_HASH_B, 64i32, false)
+    v
+}
+
+/// Registers an item in the fake JVM catalog and `Id28Canonicalizer`.
+pub fn FuzzValidator.register_item(
+    mut v: FuzzValidator,
+    id: str,
+    id_hash: u64,
+    max_stack: i32,
+    is_mod_item: bool,
+) {
+    if id_hash == 0u64 { return }
+    let ms: i32 = if max_stack <= 0i32 { 64i32 } else if max_stack > 99i32 { 99i32 } else { max_stack }
+    if v.item_index.lookup(id_hash) is .Some(idx) {
+        if ms != 64i32 {
+            v.items[idx].max_stack = ms
+        }
+        return
+    }
+    let idx: u64 = v.items.len()
+    v.items.push(FuzzItemInfo { id: id.clone(), id_hash, max_stack: ms, is_mod_item })
+    v.item_index.insert(id_hash, idx)
+    let _col: bool = storage.Id28Canonicalizer.register(mut v.canon, id_hash)
+}
+
+/// Looks up the authoritative `max_stack` for `item_hash`, or `.None` if unregistered.
+pub fn FuzzValidator.item_max_stack(v: FuzzValidator, item_hash: u64) -> Option<i32> {
+    match v.item_index.lookup(item_hash) {
+        .Some(idx) => .Some(v.items[idx].max_stack),
+        .None => .None,
+    }
+}
+
+/// Returns the human-readable item ID for `item_hash`, or `"0x..."` when unknown.
+pub fn FuzzValidator.item_name(v: FuzzValidator, item_hash: u64) -> str {
+    match v.item_index.lookup(item_hash) {
+        .Some(idx) => v.items[idx].id.clone(),
+        .None => fuzz_fmt_hex64(item_hash),
+    }
+}
+
+priv fn fh_record_rejection(mut v: FuzzValidator, msg: str) {
+    if v.rejections.len() < FH_MAX_REJECTIONS {
+        v.rejections.push(msg.clone())
+    }
+}
+
+/// Resets per-episode state while preserving the registered item catalog and monotonic `inv_gen`.
+pub fn FuzzValidator.reset_episode(mut v: FuzzValidator, initial_inv: [FuzzInvEntry], self_hashes: [u64]) {
+    v.slots = [FuzzSlot.empty(); 41]
+    v.carried = FuzzSlot.empty()
+    v.held_slot = 0u8
+    v.player_joined = true
+    v.need_republish = false
+    v.screen_open = false
+    v.active_screen_id = 0u16
+    v.screen_dirty = false
+    v.saw_open_screen = false
+    v.interned_meta.clear()
+    v.mod_interned_meta.clear()
+    let _m1: bool = v.interned_meta.insert(FH_META_PICK_DMG)
+    let _m2: bool = v.interned_meta.insert(FH_META_PICK_ENCH)
+    let _m3: bool = v.interned_meta.insert(FH_META_INGOT_NAME)
+    v.poisoned_meta.clear()
+    v.poison_all_meta = false
+    storage.MassLedger.clear(mut v.start_canaries)
+    storage.MassLedger.clear(mut v.dropped_canaries)
+    storage.MassLedger.clear(mut v.external_ports)
+    v.neighbor_active = false
+    v.neighbor_x = FH_TARGET_A_X - 1i32
+    v.neighbor_y = FH_TARGET_A_Y
+    v.neighbor_z = FH_TARGET_A_Z
+    v.neighbor_face = 255u8
+    v.self_block_hashes.clear()
+    storage.MassLedger.clear(mut v.expected_self)
+    storage.MassLedger.clear(mut v.dropped_self)
+    v.stateful_self_drops.clear()
+    v.saw_stateful_container_drop = false
+    v.saw_over_max_stack = false
+    v.in_block_break = false
+    v.target_a = fh_empty_target(FH_TARGET_A_X, FH_TARGET_A_Y, FH_TARGET_A_Z)
+    v.target_b = fh_empty_target(FH_TARGET_B_X, FH_TARGET_B_Y, FH_TARGET_B_Z)
+    v.rejections.clear()
+
+    let si: u64 = 0u64
+    while si < self_hashes.len() {
+        if self_hashes[si] != 0u64 {
+            let _ins: bool = v.self_block_hashes.insert(self_hashes[si])
+        }
+        si += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < initial_inv.len() {
+        let e: FuzzInvEntry = FuzzInvEntry.clone_entry(initial_inv[i])
+        let sidx: u64 = e.slot.to_u64()
+        if sidx < FUZZ_PLAYER_INV_SLOTS && e.item_hash != 0u64 && e.count > 0i32
+            && !v.self_block_hashes.contains(e.item_hash)
+        {
+            FuzzValidator.register_item(mut v, e.item, e.item_hash, e.max_stack, false)
+            let ms: i32 = FuzzValidator.item_max_stack(v, e.item_hash) ?? 64i32
+            let cnt: i32 = if e.count > ms { ms } else { e.count }
+            if e.meta_id != 0u32 && e.meta_id != storage.META_ID_INVALID {
+                let _im: bool = v.interned_meta.insert(e.meta_id)
+            }
+            let prev: FuzzSlot = v.slots[sidx]
+            if !FuzzSlot.is_empty(prev) {
+                storage.MassLedger.sub(mut v.start_canaries, prev.item_hash, prev.meta_id, prev.count.to_i64())
+            }
+            v.slots[sidx] = FuzzSlot { item_hash: e.item_hash, count: cnt, max_stack: ms, meta_id: e.meta_id }
+            storage.MassLedger.add(mut v.start_canaries, e.item_hash, e.meta_id, cnt.to_i64())
+        }
+        i += 1u64
+    }
+}
+
+/// Clears per-drain-batch `CMD_COMPONENT_INTERN` poisoning state.
+pub fn FuzzValidator.begin_drain_batch(mut v: FuzzValidator) {
+    v.poisoned_meta.clear()
+    v.poison_all_meta = false
+}
+
+priv fn fh_meta_is_valid(v: FuzzValidator, meta_id: u32) -> bool {
+    if meta_id == 0u32 {
+        return true
+    }
+    if meta_id == storage.META_ID_INVALID || v.poison_all_meta || v.poisoned_meta.contains(meta_id) {
+        return false
+    }
+    v.interned_meta.contains(meta_id)
+}
+
+priv fn fh_add_drop(mut v: FuzzValidator, item_hash: u64, meta_id: u32, amount: i64) {
+    if item_hash == 0u64 || amount <= 0i64 { return }
+    if v.self_block_hashes.contains(item_hash) {
+        storage.MassLedger.add(mut v.dropped_self, item_hash, 0u32, amount)
+        if meta_id != 0u32 && meta_id != storage.META_ID_INVALID {
+            v.saw_stateful_container_drop = true
+            let k: i64 = 0i64
+            while k < amount && v.stateful_self_drops.len() < 16u64 {
+                v.stateful_self_drops.push((item_hash, meta_id))
+                k += 1i64
+            }
+        }
+    } else {
+        storage.MassLedger.add(mut v.dropped_canaries, item_hash, meta_id, amount)
+        if meta_id != 0u32 && v.mod_interned_meta.contains(meta_id) {
+            v.saw_stateful_container_drop = true
+        }
+    }
+}
+
+priv fn fh_validate_inv_stack(
+    mut v: FuzzValidator,
+    op_name: str,
+    item_hash: u64,
+    amount: i32,
+    meta_id: u32,
+) -> Option<FuzzSlot> {
+    if amount <= 0i32 {
+        fh_record_rejection(mut v, "${op_name}_BAD_COUNT")
+        return .None
+    }
+    let .Some(ms) = FuzzValidator.item_max_stack(v, item_hash) else {
+        fh_record_rejection(mut v, "${op_name}_UNKNOWN_ITEM")
+        return .None
+    }
+    if meta_id == storage.META_ID_INVALID {
+        fh_record_rejection(mut v, "${op_name}_META_ID_INVALID")
+        return .None
+    }
+    if !fh_meta_is_valid(v, meta_id) {
+        fh_record_rejection(mut v, "${op_name}_UNKNOWN_META")
+        return .None
+    }
+    if amount > ms {
+        v.saw_over_max_stack = true
+        fh_record_rejection(mut v, "${op_name}_OVER_MAX_STACK")
+        return .None
+    }
+    if meta_id != 0u32 && v.mod_interned_meta.contains(meta_id) {
+        v.saw_stateful_container_drop = true
+    }
+    .Some(FuzzSlot { item_hash, count: amount, max_stack: ms, meta_id })
+}
+
+priv fn fh_is_server_only_cmd(opcode: u16) -> bool {
+    opcode == wire.CMD_SET_PLAYER_SLOT
+        || opcode == wire.CMD_SET_CARRIED
+        || opcode == wire.CMD_DROP_ITEM
+        || opcode == wire.CMD_DROP_ITEMS
+        || opcode == wire.CMD_COMPONENT_INTERN
+        || opcode == wire.CMD_PORT_MIRROR_SYNC
+        || opcode == wire.CMD_ENTITY_SYNC
+        || opcode == wire.CMD_ACT
+        || opcode == wire.CMD_PLAYER_XP
+        || opcode == wire.CMD_SERVER_SOUND
+        || opcode == wire.CMD_SET_BLOCK
+        || opcode == wire.CMD_BLOCK_BATCH
+        || opcode == wire.CMD_STORAGE_TRANSFER
+        || opcode == wire.CMD_CONSUME_HELD
+        || opcode == wire.CMD_STACK_MUTATE
+}
+
+priv fn fh_is_client_only_cmd(opcode: u16) -> bool {
+    opcode == wire.CMD_SOUND
+        || opcode == wire.CMD_PLAY_SOUND_OGG
+        || opcode == wire.CMD_SYNTH_MOUSE
+        || opcode == wire.CMD_MRHI_SUBMIT
+        || opcode == wire.CMD_MRHI_RESOURCE
+        || opcode == wire.CMD_INPUT_WRITE
+        || opcode == wire.CMD_SYNTH_KEY
+}
+
+/// Applies and validates one `server_cmd` (`is_server = true`) or `client_cmd` (`is_server = false`)
+/// record, matching `Mc264Adapter` and `HostCoreRuntime` fail-closed rules. Returns `true` when accepted.
+pub fn FuzzValidator.apply_cmd(mut v: FuzzValidator, is_server: bool, opcode: u16, flags: u16, payload: [u8]) -> bool {
+    if !is_server && fh_is_server_only_cmd(opcode) {
+        fh_record_rejection(mut v, "CMD_WRONG_DOMAIN")
+        return false
+    }
+    if is_server && fh_is_client_only_cmd(opcode) {
+        fh_record_rejection(mut v, "CMD_WRONG_DOMAIN")
+        return false
+    }
+    if opcode == wire.CMD_COMPONENT_INTERN {
+        if payload.len() < 4u64 {
+            v.poison_all_meta = true
+            fh_record_rejection(mut v, "CMD_COMPONENT_BAD_LEN")
+            return false
+        }
+        let meta_id: u32 = wire.get_u32_le(payload, 0u64)
+        if payload.len() < 16u64 {
+            let _p: bool = v.poisoned_meta.insert(meta_id)
+            fh_record_rejection(mut v, "CMD_COMPONENT_BAD_LEN")
+            return false
+        }
+        let codec_flags: u32 = wire.get_u32_le(payload, 4u64)
+        let expected_hash: u64 = wire.get_u64_le(payload, 8u64)
+        if codec_flags != 0u32 {
+            let _p: bool = v.poisoned_meta.insert(meta_id)
+            fh_record_rejection(mut v, "CMD_COMPONENT_BAD_FLAGS")
+            return false
+        }
+        let comp_bytes: [u8] = payload[16u64..payload.len()]
+        let actual_hash: u64 = std.hash.xxh64(comp_bytes, 0u64)
+        if actual_hash != expected_hash {
+            let _p: bool = v.poisoned_meta.insert(meta_id)
+            fh_record_rejection(mut v, "CMD_COMPONENT_HASH_MISMATCH")
+            return false
+        }
+        if meta_id == 0u32 || meta_id == storage.META_ID_INVALID {
+            let _p: bool = v.poisoned_meta.insert(meta_id)
+            fh_record_rejection(mut v, "CMD_COMPONENT_INTERN_REJECTED")
+            return false
+        }
+        let _i1: bool = v.interned_meta.insert(meta_id)
+        let _i2: bool = v.mod_interned_meta.insert(meta_id)
+        return true
+    }
+
+    if opcode == wire.CMD_SET_PLAYER_SLOT {
+        if payload.len() != 28u64 {
+            fh_record_rejection(mut v, "CMD_SET_PLAYER_SLOT_BAD_LEN")
+            v.need_republish = true
+            return false
+        }
+        let slot_id: i32 = wire.get_i32_le(payload, 0u64)
+        let amount: i32 = wire.get_i32_le(payload, 4u64)
+        let item_hash: u64 = wire.get_u64_le(payload, 8u64)
+        let pid: u64 = wire.get_u64_le(payload, 16u64)
+        let meta_id: u32 = wire.get_u32_le(payload, 24u64)
+        if !v.player_joined || pid != FUZZ_PLAYER_EID {
+            fh_record_rejection(mut v, "CMD_SET_PLAYER_SLOT_NO_PLAYER")
+            v.need_republish = true
+            return false
+        }
+        if slot_id < 0i32 || slot_id.to_u64() >= FUZZ_PLAYER_INV_SLOTS {
+            fh_record_rejection(mut v, "CMD_SET_PLAYER_SLOT_BAD_SLOT")
+            v.need_republish = true
+            return false
+        }
+        if amount < 0i32 {
+            fh_record_rejection(mut v, "CMD_SET_PLAYER_SLOT_BAD_COUNT")
+            v.need_republish = true
+            return false
+        }
+        if amount == 0i32 || item_hash == 0u64 {
+            v.slots[slot_id.to_u64()] = FuzzSlot.empty()
+            return true
+        }
+        let .Some(st) = fh_validate_inv_stack(mut v, "CMD_SET_PLAYER_SLOT", item_hash, amount, meta_id) else {
+            v.need_republish = true
+            return false
+        }
+        v.slots[slot_id.to_u64()] = st
+        return true
+    }
+
+    if opcode == wire.CMD_SET_CARRIED {
+        if payload.len() != 24u64 {
+            fh_record_rejection(mut v, "CMD_SET_CARRIED_BAD_LEN")
+            v.need_republish = true
+            return false
+        }
+        let amount: i32 = wire.get_i32_le(payload, 0u64)
+        let meta_id: u32 = wire.get_u32_le(payload, 4u64)
+        let item_hash: u64 = wire.get_u64_le(payload, 8u64)
+        let pid: u64 = wire.get_u64_le(payload, 16u64)
+        if !v.player_joined || pid != FUZZ_PLAYER_EID {
+            fh_record_rejection(mut v, "CMD_SET_CARRIED_NO_PLAYER")
+            v.need_republish = true
+            return false
+        }
+        if amount < 0i32 {
+            fh_record_rejection(mut v, "CMD_SET_CARRIED_BAD_COUNT")
+            v.need_republish = true
+            return false
+        }
+        if amount == 0i32 || item_hash == 0u64 {
+            v.carried = FuzzSlot.empty()
+            return true
+        }
+        let .Some(st) = fh_validate_inv_stack(mut v, "CMD_SET_CARRIED", item_hash, amount, meta_id) else {
+            v.need_republish = true
+            return false
+        }
+        v.carried = st
+        return true
+    }
+
+    if opcode == wire.CMD_DROP_ITEM {
+        if payload.len() != 24u64 {
+            fh_record_rejection(mut v, "CMD_DROP_ITEM_BAD_LEN")
+            v.need_republish = true
+            return false
+        }
+        let amount: i32 = wire.get_i32_le(payload, 0u64)
+        let meta_id: u32 = wire.get_u32_le(payload, 4u64)
+        let item_hash: u64 = wire.get_u64_le(payload, 8u64)
+        let pid: u64 = wire.get_u64_le(payload, 16u64)
+        if !v.player_joined || pid != FUZZ_PLAYER_EID {
+            fh_record_rejection(mut v, "CMD_DROP_ITEM_NO_PLAYER")
+            return false
+        }
+        if amount <= 0i32 || item_hash == 0u64 {
+            fh_record_rejection(mut v, "CMD_DROP_ITEM_BAD_COUNT")
+            return false
+        }
+        let .Some(st) = fh_validate_inv_stack(mut v, "CMD_DROP_ITEM", item_hash, amount, meta_id) else {
+            v.need_republish = true
+            return false
+        }
+        fh_add_drop(mut v, st.item_hash, st.meta_id, st.count.to_i64())
+        return true
+    }
+
+    if opcode == wire.CMD_DROP_ITEMS {
+        if payload.len() < 16u64 {
+            fh_record_rejection(mut v, "CMD_DROP_ITEMS_BAD_LEN")
+            return false
+        }
+        let count: u64 = wire.get_u16_le(payload, 2u64).to_u64()
+        if 16u64 + count * 16u64 > payload.len() {
+            fh_record_rejection(mut v, "CMD_DROP_ITEMS_BAD_LEN")
+            return false
+        }
+        let spawned: i64 = 0i64
+        let all_ok: bool = true
+        let i: u64 = 0u64
+        while i < count {
+            let base: u64 = 16u64 + i * 16u64
+            let key_bits: u64 = wire.get_u64_le(payload, base)
+            let amount: i64 = wire.get_i64_le(payload, base + 8u64)
+            i += 1u64
+            if key_bits == 0u64 || amount <= 0i64 || amount > 0x7FFF_FFFFi64 {
+                fh_record_rejection(mut v, "CMD_DROP_ITEMS_INVALID")
+                all_ok = false
+                continue
+            }
+            let ci: storage.CanonicalItem = storage.Id28Canonicalizer.resolve(v.canon, key_bits, 0u32)
+            if ci.meta_id == storage.META_ID_INVALID {
+                fh_record_rejection(mut v, "CMD_DROP_ITEMS_META_ID_INVALID")
+                all_ok = false
+                continue
+            }
+            if ci.status == .Empty || ci.status == .Invalid || ci.status == .FoldedUnknown || ci.status == .RawUnknown {
+                fh_record_rejection(mut v, "CMD_DROP_ITEMS_UNKNOWN_ITEM")
+                all_ok = false
+                continue
+            }
+            if !fh_meta_is_valid(v, ci.meta_id) {
+                fh_record_rejection(mut v, "CMD_DROP_ITEMS_UNKNOWN_META")
+                all_ok = false
+                continue
+            }
+            let max_stack: i64 = if ci.ambiguous {
+                fh_record_rejection(mut v, "CMD_DROP_ITEMS_AMBIGUOUS_ID28")
+                64i64
+            } else {
+                let ms_opt: Option<i32> = FuzzValidator.item_max_stack(v, ci.item_hash)
+                let .Some(ms) = ms_opt else {
+                    fh_record_rejection(mut v, "CMD_DROP_ITEMS_UNKNOWN_ITEM")
+                    all_ok = false
+                    continue
+                }
+                if ms > 0i32 { ms.to_i64() } else { 1i64 }
+            }
+            let needed: i64 = (amount + max_stack - 1i64) / max_stack
+            if needed > FUZZ_MAX_ENTITIES_PER_DROP - spawned {
+                fh_record_rejection(mut v, "CMD_DROP_ITEMS_TOO_MANY")
+                all_ok = false
+                continue
+            }
+            spawned += needed
+            fh_add_drop(mut v, ci.item_hash, ci.meta_id, amount)
+        }
+        return all_ok
+    }
+
+    if opcode == wire.CMD_CONSUME_HELD {
+        if payload.len() < 8u64 || !v.player_joined {
+            fh_record_rejection(mut v, "CMD_CONSUME_HELD_INVALID")
+            return false
+        }
+        let cnt: i32 = wire.get_i32_le(payload, 0u64)
+        let hand: i32 = wire.get_i32_le(payload, 4u64)
+        if cnt <= 0i32 || (hand != 0i32 && hand != 1i32) {
+            fh_record_rejection(mut v, "CMD_CONSUME_HELD_INVALID")
+            return false
+        }
+        let sidx: u64 = if hand == 1i32 { 40u64 } else { (v.held_slot % 9u8).to_u64() }
+        let cur: FuzzSlot = v.slots[sidx]
+        if FuzzSlot.is_empty(cur) || cur.count < cnt {
+            fh_record_rejection(mut v, "CMD_CONSUME_HELD_UNDERFLOW")
+            v.need_republish = true
+            return false
+        }
+        if cur.count == cnt {
+            v.slots[sidx] = FuzzSlot.empty()
+        } else {
+            v.slots[sidx].count = cur.count - cnt
+        }
+        v.need_republish = true
+        return true
+    }
+
+    if opcode == wire.CMD_OPEN_SCREEN {
+        if payload.len() < 16u64 {
+            fh_record_rejection(mut v, "CMD_OPEN_SCREEN_BAD_LEN")
+            return false
+        }
+        let open_bit: bool = (flags & FH_OPEN_SCREEN_FLAG_OPEN) != 0u16
+        let non_screen_bits: u16 = FH_OPEN_SCREEN_FLAG_RESPAWN | FH_OPEN_SCREEN_FLAG_LEAVE_BED | FH_OPEN_SCREEN_FLAG_TEXT
+        if !open_bit && (flags & non_screen_bits) != 0u16 {
+            return true
+        }
+        let screen_id: u16 = wire.get_u16_le(payload, 2u64)
+        if open_bit {
+            v.screen_open = true
+            v.active_screen_id = screen_id
+            v.screen_dirty = true
+            v.saw_open_screen = true
+        } else {
+            if v.screen_open || v.active_screen_id != 0u16 {
+                v.screen_dirty = true
+            }
+            v.screen_open = false
+            v.active_screen_id = 0u16
+        }
+        return true
+    }
+
+    if opcode == wire.CMD_SET_BLOCK {
+        let dim: i32 = 0i32
+        let x: i32 = 0i32
+        let y: i32 = 0i32
+        let z: i32 = 0i32
+        let state_id: u32 = 0u32
+        if payload.len() >= 20u64 {
+            dim = wire.get_i32_le(payload, 0u64)
+            x = wire.get_i32_le(payload, 4u64)
+            y = wire.get_i32_le(payload, 8u64)
+            z = wire.get_i32_le(payload, 12u64)
+            state_id = wire.get_u32_le(payload, 16u64)
+        } else if payload.len() == 16u64 {
+            x = wire.get_i32_le(payload, 0u64)
+            y = wire.get_i32_le(payload, 4u64)
+            z = wire.get_i32_le(payload, 8u64)
+            state_id = wire.get_u32_le(payload, 12u64)
+        } else {
+            fh_record_rejection(mut v, "CMD_SET_BLOCK_BAD_LEN")
+            return false
+        }
+        if dim == 0i32 && state_id == 0u32 {
+            if v.target_a.active && x == v.target_a.x && y == v.target_a.y && z == v.target_a.z {
+                v.target_a.cleared_by_cmd = true
+                if !v.in_block_break {
+                    v.target_a.active = false
+                }
+            }
+            if v.target_b.active && x == v.target_b.x && y == v.target_b.y && z == v.target_b.z {
+                v.target_b.cleared_by_cmd = true
+                if !v.in_block_break {
+                    v.target_b.active = false
+                }
+            }
+        }
+        return true
+    }
+
+    if opcode == wire.CMD_STORAGE_TRANSFER {
+        if payload.len() < 40u64 {
+            fh_record_rejection(mut v, "CMD_STORAGE_TRANSFER_BAD_LEN")
+            return false
+        }
+        let dim: i32 = wire.get_i32_le(payload, 0u64)
+        let x: i32 = wire.get_i32_le(payload, 4u64)
+        let y: i32 = wire.get_i32_le(payload, 8u64)
+        let z: i32 = wire.get_i32_le(payload, 12u64)
+        let face: u8 = payload[16u64]
+        let mode_flags: u8 = payload[17u64]
+        let id_len: u64 = wire.get_u16_le(payload, 18u64).to_u64()
+        let meta_id: u32 = wire.get_u32_le(payload, 20u64)
+        let delta: i64 = wire.get_i64_le(payload, 24u64)
+        if 40u64 + id_len != payload.len() {
+            fh_record_rejection(mut v, "CMD_STORAGE_TRANSFER_BAD_LEN")
+            return false
+        }
+        if delta == 0i64 { return true }
+        if face >= 6u8 && face != 255u8 {
+            fh_record_rejection(mut v, "CMD_STORAGE_TRANSFER_BAD_FACE")
+            return false
+        }
+        if meta_id == storage.META_ID_INVALID || !fh_meta_is_valid(v, meta_id) {
+            fh_record_rejection(mut v, "CMD_STORAGE_TRANSFER_BAD_META")
+            return false
+        }
+        if ((mode_flags.to_u16() | flags) & FH_STORAGE_FLAG_SIMULATE) != 0u16 {
+            return true
+        }
+        if !v.neighbor_active || dim != 0i32 || x != v.neighbor_x || y != v.neighbor_y || z != v.neighbor_z {
+            fh_record_rejection(mut v, "CMD_STORAGE_TRANSFER_NO_CONTAINER")
+            return false
+        }
+        let id_bytes: [u8] = payload[40u64..payload.len()]
+        let ih: u64 = std.hash.xxh64(id_bytes, 0u64)
+        if FuzzValidator.item_max_stack(v, ih) is .None {
+            fh_record_rejection(mut v, "CMD_STORAGE_TRANSFER_UNKNOWN_ITEM")
+            return false
+        }
+        if delta < 0i64 {
+            let have: i64 = storage.MassLedger.get(v.external_ports, ih, meta_id)
+            if have + delta < 0i64 {
+                fh_record_rejection(mut v, "CMD_STORAGE_TRANSFER_UNDERFLOW")
+                return false
+            }
+        }
+        storage.MassLedger.add(mut v.external_ports, ih, meta_id, delta)
+        return true
+    }
+
+    true
+}
+
+/// Models `Mc264Adapter.returnCarriedInventoryMenuItem`: returns any remaining
+/// host `carried` stack into `slots[0..36]` (merging matching stacks first,
+/// skipping `META_ID_INVALID` merges), dropping any overflow.
+pub fn FuzzValidator.return_carried_to_inventory(mut v: FuzzValidator) -> bool {
+    if FuzzSlot.is_empty(v.carried) {
+        return false
+    }
+    let st: FuzzSlot = v.carried
+    v.carried = FuzzSlot.empty()
+    let rem: i32 = st.count
+    let ms: i32 = if st.max_stack > 0i32 { st.max_stack } else { 64i32 }
+    if st.meta_id != storage.META_ID_INVALID && ms > 1i32 {
+        let i: u64 = 0u64
+        while i < 36u64 && rem > 0i32 {
+            let cur: FuzzSlot = v.slots[i]
+            if cur.item_hash == st.item_hash && cur.meta_id == st.meta_id && cur.count > 0i32 && cur.count < ms {
+                let room: i32 = ms - cur.count
+                let take: i32 = if rem < room { rem } else { room }
+                v.slots[i].count = cur.count + take
+                rem -= take
+            }
+            i += 1u64
+        }
+    }
+    let j: u64 = 0u64
+    while j < 36u64 && rem > 0i32 {
+        if FuzzSlot.is_empty(v.slots[j]) {
+            let take: i32 = if rem < ms { rem } else { ms }
+            v.slots[j] = FuzzSlot { item_hash: st.item_hash, count: take, max_stack: ms, meta_id: st.meta_id }
+            rem -= take
+        }
+        j += 1u64
+    }
+    if rem > 0i32 {
+        fh_add_drop(mut v, st.item_hash, st.meta_id, rem.to_i64())
+    }
+    v.need_republish = true
+    true
+}
+
+/// Completes the `Mc264Adapter.onPlayerLeave` tail after `HOOK_PLAYER_LEAVE` and `server_cmd` drain.
+pub fn FuzzValidator.finish_player_leave(mut v: FuzzValidator) {
+    let _ret: bool = FuzzValidator.return_carried_to_inventory(mut v)
+    v.player_joined = false
+    v.screen_open = false
+    v.active_screen_id = 0u16
+    v.screen_dirty = true
+}
+
+/// Records a block placement on target `0` (`A`) or `1` (`B`).
+/// When `from_stateful_drop` is `true`, consumes 1 matching dropped self-block instead of adding expected mass.
+pub fn FuzzValidator.record_block_place(
+    mut v: FuzzValidator,
+    target_idx: u8,
+    info: FuzzBlockInfo,
+    from_stateful_drop: bool,
+) {
+    let _ins: bool = v.self_block_hashes.insert(info.id_hash)
+    if from_stateful_drop {
+        storage.MassLedger.sub(mut v.dropped_self, info.id_hash, 0u32, 1i64)
+    } else {
+        storage.MassLedger.add(mut v.expected_self, info.id_hash, 0u32, 1i64)
+    }
+    if target_idx == 0u8 {
+        v.target_a.active = true
+        v.target_a.block_id = info.id.clone()
+        v.target_a.block_hash = info.id_hash
+        v.target_a.wire_def_id = info.wire_def_id
+        v.target_a.cleared_by_cmd = false
+        v.target_a.retains_on_break = info.retains_on_break
+    } else {
+        v.target_b.active = true
+        v.target_b.block_id = info.id.clone()
+        v.target_b.block_hash = info.id_hash
+        v.target_b.wire_def_id = info.wire_def_id
+        v.target_b.cleared_by_cmd = false
+        v.target_b.retains_on_break = info.retains_on_break
+    }
+}
+
+/// Applies `OUT_SUPPRESS_VANILLA_DROPS` and `OUT_CANCEL_EVENT` self-block accounting
+/// after a Survival `HOOK_BLOCK_BREAK` dispatch and `server_cmd` drain.
+/// Returns `true` when the block was actually removed.
+pub fn FuzzValidator.finish_block_break(mut v: FuzzValidator, target_idx: u8, committed: bool, out_flags: u32) -> bool {
+    v.in_block_break = false
+    let active: bool = if target_idx == 0u8 { v.target_a.active } else { v.target_b.active }
+    if !active { return false }
+    let cleared: bool = if target_idx == 0u8 { v.target_a.cleared_by_cmd } else { v.target_b.cleared_by_cmd }
+    let bh: u64 = if target_idx == 0u8 { v.target_a.block_hash } else { v.target_b.block_hash }
+    let cancelled: bool = (out_flags & wire.OUT_CANCEL_EVENT) != 0u32
+    let suppress: bool = (out_flags & wire.OUT_SUPPRESS_VANILLA_DROPS) != 0u32
+    if cancelled && !committed && !cleared {
+        return false
+    }
+    if target_idx == 0u8 {
+        v.target_a.active = false
+        v.target_a.cleared_by_cmd = false
+    } else {
+        v.target_b.active = false
+        v.target_b.cleared_by_cmd = false
+    }
+    if !suppress && !cancelled && bh != 0u64 {
+        storage.MassLedger.add(mut v.dropped_self, bh, 0u32, 1i64)
+    }
+    true
+}
+
+priv fn fh_is_target_pos(v: FuzzValidator, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    if dim != 0i32 { return false }
+    (x == v.target_a.x && y == v.target_a.y && z == v.target_a.z)
+        || (x == v.target_b.x && y == v.target_b.y && z == v.target_b.z)
+}
+
+/// Builds the current outside-machine canary `MassLedger` (`player_inv + carried + dropped + external_ports + external port_bus`).
+pub fn FuzzValidator.outside_canary_ledger(v: FuzzValidator, port_bus: [FuzzPortBusEntry]) -> storage.MassLedger {
+    let l: storage.MassLedger = storage.MassLedger.clone_ledger(v.dropped_canaries)
+    let i: u64 = 0u64
+    while i < FUZZ_PLAYER_INV_SLOTS {
+        let s: FuzzSlot = v.slots[i]
+        if !FuzzSlot.is_empty(s) && !v.self_block_hashes.contains(s.item_hash) {
+            storage.MassLedger.add(mut l, s.item_hash, s.meta_id, s.count.to_i64())
+        }
+        i += 1u64
+    }
+    if !FuzzSlot.is_empty(v.carried) && !v.self_block_hashes.contains(v.carried.item_hash) {
+        storage.MassLedger.add(mut l, v.carried.item_hash, v.carried.meta_id, v.carried.count.to_i64())
+    }
+    let ei: u64 = 0u64
+    while ei < v.external_ports.entries.len() {
+        let e: storage.MassEntry = v.external_ports.entries[ei]
+        if !v.self_block_hashes.contains(e.item_hash) {
+            storage.MassLedger.add(mut l, e.item_hash, e.meta_id, e.count)
+        }
+        ei += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < port_bus.len() {
+        let pe: FuzzPortBusEntry = port_bus[pi]
+        // Exclude target_a / target_b coordinates so a forgotten port_unregister cannot mask a void
+        // and a leftover port_sync_state mirror cannot double-count dropped machine contents.
+        if !fh_is_target_pos(v, pe.dim, pe.x, pe.y, pe.z) {
+            let ci: storage.CanonicalItem = storage.Id28Canonicalizer.resolve(v.canon, pe.resource_hash, pe.meta_id)
+            if ci.item_hash != 0u64 && !v.self_block_hashes.contains(ci.item_hash) {
+                storage.MassLedger.add(mut l, ci.item_hash, ci.meta_id, pe.amount)
+            }
+        }
+        pi += 1u64
+    }
+    l
+}
+
+priv fn fh_label_deltas(v: FuzzValidator, deltas: [storage.MassDelta]) -> Vec<FuzzDeltaRow> {
+    let out: Vec<FuzzDeltaRow> = Vec.with_capacity<FuzzDeltaRow>(deltas.len())
+    let i: u64 = 0u64
+    while i < deltas.len() {
+        let d: storage.MassDelta = deltas[i]
+        out.push(FuzzDeltaRow {
+            item: FuzzValidator.item_name(v, d.item_hash),
+            item_hash: d.item_hash,
+            meta_id: d.meta_id,
+            expected: d.expected,
+            actual: d.actual,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn fh_clone_strs(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Checks the mid-episode invariant `outside_machine <= start` (catches dupes on the exact step).
+pub fn FuzzValidator.check_mid_episode(v: FuzzValidator, mode: FuzzOracleMode) -> Option<(storage.ViolationKind, Vec<FuzzDeltaRow>)> {
+    let empty_pb: [FuzzPortBusEntry; 0] = []
+    let outside: storage.MassLedger = FuzzValidator.outside_canary_ledger(v, empty_pb)
+    let rep: storage.ConservationReport = storage.MassLedger.check_le(v.start_canaries, outside)
+    if rep.kind == .Dupe {
+        return .Some((.Dupe, fh_label_deltas(v, rep.deltas.view_of())))
+    }
+    if v.saw_over_max_stack {
+        return .Some((.OverMaxStack, fh_label_deltas(v, rep.deltas.view_of())))
+    }
+    if rep.kind == .MetaLoss && mode != .NoDupe {
+        // Defer mid-episode meta shift when a mod newly interned a container blob
+        // (for example a configured card or holder) so teardown can drain/classify it.
+        if !v.saw_stateful_container_drop {
+            return .Some((.MetaLoss, fh_label_deltas(v, rep.deltas.view_of())))
+        }
+    }
+    .None
+}
+
+/// Checks end-of-episode canary and self-block conservation after teardown.
+pub fn FuzzValidator.check_final(
+    v: FuzzValidator,
+    mode: FuzzOracleMode,
+    port_bus: [FuzzPortBusEntry],
+) -> (storage.ViolationKind, Vec<FuzzDeltaRow>) {
+    let outside: storage.MassLedger = FuzzValidator.outside_canary_ledger(v, port_bus)
+    let rep: storage.ConservationReport = storage.MassLedger.check_eq(v.start_canaries, outside)
+    if rep.kind == .Dupe {
+        return (.Dupe, fh_label_deltas(v, rep.deltas.view_of()))
+    }
+    if v.saw_over_max_stack {
+        return (.OverMaxStack, fh_label_deltas(v, rep.deltas.view_of()))
+    }
+    if rep.kind == .Void {
+        if mode == .NoDupe {
+            // Continue to check self-block surplus below.
+        } else if v.saw_stateful_container_drop && mode == .Auto {
+            return (.RetainedUnrecovered, fh_label_deltas(v, rep.deltas.view_of()))
+        } else {
+            return (.Void, fh_label_deltas(v, rep.deltas.view_of()))
+        }
+    } else if rep.kind == .MetaLoss {
+        if mode != .NoDupe {
+            return (.MetaLoss, fh_label_deltas(v, rep.deltas.view_of()))
+        }
+    }
+
+    // Self-block conservation (ignoring meta_id so bare -> stateful self-drop matches).
+    let actual_self: storage.MassLedger = storage.MassLedger.clone_ledger(v.dropped_self)
+    if v.target_a.active && v.target_a.block_hash != 0u64 {
+        storage.MassLedger.add(mut actual_self, v.target_a.block_hash, 0u32, 1i64)
+    }
+    if v.target_b.active && v.target_b.block_hash != 0u64 {
+        storage.MassLedger.add(mut actual_self, v.target_b.block_hash, 0u32, 1i64)
+    }
+    let i: u64 = 0u64
+    while i < FUZZ_PLAYER_INV_SLOTS {
+        let s: FuzzSlot = v.slots[i]
+        if !FuzzSlot.is_empty(s) && v.self_block_hashes.contains(s.item_hash) {
+            storage.MassLedger.add(mut actual_self, s.item_hash, 0u32, s.count.to_i64())
+        }
+        i += 1u64
+    }
+    if !FuzzSlot.is_empty(v.carried) && v.self_block_hashes.contains(v.carried.item_hash) {
+        storage.MassLedger.add(mut actual_self, v.carried.item_hash, 0u32, v.carried.count.to_i64())
+    }
+    let srep: storage.ConservationReport = if mode == .NoDupe {
+        storage.MassLedger.check_le(v.expected_self, actual_self)
+    } else {
+        storage.MassLedger.check_eq(v.expected_self, actual_self)
+    }
+    if srep.kind != .Ok {
+        return (.SelfDropMismatch, fh_label_deltas(v, srep.deltas.view_of()))
+    }
+    (.Ok, Vec.new<FuzzDeltaRow>())
+}
+
+/// Encodes the authoritative 42-slot (`1,008 B`) player inventory mirror into `out`.
+pub fn FuzzValidator.encode_inv_mirror(v: FuzzValidator, mut out: [u8]) {
+    if out.len() < FH_MIRROR_BYTES { return }
+    let i: u64 = 0u64
+    while i < FH_MIRROR_SLOTS {
+        let s: FuzzSlot = if i < FUZZ_PLAYER_INV_SLOTS { v.slots[i] } else { v.carried }
+        let off: u64 = i * FH_MIRROR_SLOT_BYTES
+        if FuzzSlot.is_empty(s) {
+            wire.put_u64_le(mut out, off, 0u64)
+            wire.put_i32_le(mut out, off + 8u64, 0i32)
+            wire.put_i32_le(mut out, off + 12u64, 0i32)
+            wire.put_u64_le(mut out, off + 16u64, 0u64)
+        } else {
+            wire.put_u64_le(mut out, off, s.item_hash)
+            wire.put_i32_le(mut out, off + 8u64, s.count)
+            wire.put_i32_le(mut out, off + 12u64, s.max_stack)
+            wire.put_u64_le(mut out, off + 16u64, s.meta_id.to_u64())
+        }
+        i += 1u64
+    }
+}
+
+/// Moves all current player inventory slots (`0..36`) into `dropped_canaries` / `dropped_self`
+/// so a teardown shift-click drain has free inventory room without altering total mass.
+priv fn fh_stash_player_inv_for_drain(mut v: FuzzValidator) {
+    let i: u64 = 0u64
+    while i < 36u64 {
+        let s: FuzzSlot = v.slots[i]
+        if !FuzzSlot.is_empty(s) {
+            fh_add_drop(mut v, s.item_hash, s.meta_id, s.count.to_i64())
+            v.slots[i] = FuzzSlot.empty()
+        }
+        i += 1u64
+    }
+    if !FuzzSlot.is_empty(v.carried) {
+        let c: FuzzSlot = v.carried
+        fh_add_drop(mut v, c.item_hash, c.meta_id, c.count.to_i64())
+        v.carried = FuzzSlot.empty()
+    }
+    v.need_republish = true
+}
+
+// ---------------------------------------------------------------------------
+// Canary catalog and deterministic 17-action episode generator
+// ---------------------------------------------------------------------------
+
+priv fn fh_canary_entry(slot: u8, id: str, count: i32, max_stack: i32, meta_id: u32) -> FuzzInvEntry {
+    FuzzInvEntry {
+        slot,
+        item: id.clone(),
+        item_hash: std.hash.xxh64(id, 0u64),
+        count,
+        max_stack,
+        meta_id,
+    }
+}
+
+/// Generates a deterministic canary inventory for `profile` (`0..=4`), excluding `blocked_hashes`.
+pub fn fuzz_build_canary_inventory(
+    mut rng: prim.SplitMix64,
+    profile: u64,
+    mod_items: [FuzzItemInfo],
+    blocked_hashes: [u64],
+) -> Vec<FuzzInvEntry> {
+    let inv: Vec<FuzzInvEntry> = Vec.with_capacity<FuzzInvEntry>(38u64)
+    let used: [bool; 41] = [false; 41]
+
+    // Core canaries: plain 64, 16-stack, 2x plain pickaxe, 2x stateful MCP1 pickaxe, stateful ingot.
+    let c_cob: i32 = (1u64 + rng.next_range(64u64)).to_i32()
+    let c_iron: i32 = (1u64 + rng.next_range(64u64)).to_i32()
+    let c_pearl: i32 = (1u64 + rng.next_range(16u64)).to_i32()
+    let c_siron: i32 = (1u64 + rng.next_range(32u64)).to_i32()
+
+    inv.push(fh_canary_entry(0u8, "minecraft:cobblestone", c_cob, 64i32, 0u32))
+    used[0u64] = true
+    inv.push(fh_canary_entry(1u8, "minecraft:iron_ingot", c_iron, 64i32, 0u32))
+    used[1u64] = true
+    inv.push(fh_canary_entry(2u8, "minecraft:ender_pearl", c_pearl, 16i32, 0u32))
+    used[2u64] = true
+    inv.push(fh_canary_entry(3u8, "minecraft:diamond_pickaxe", 1i32, 1i32, 0u32))
+    used[3u64] = true
+    inv.push(fh_canary_entry(4u8, "minecraft:diamond_pickaxe", 1i32, 1i32, 0u32))
+    used[4u64] = true
+    inv.push(fh_canary_entry(5u8, "minecraft:diamond_pickaxe", 1i32, 1i32, FH_META_PICK_DMG))
+    used[5u64] = true
+    inv.push(fh_canary_entry(6u8, "minecraft:diamond_pickaxe", 1i32, 1i32, FH_META_PICK_ENCH))
+    used[6u64] = true
+    inv.push(fh_canary_entry(7u8, "minecraft:iron_ingot", c_siron, 64i32, FH_META_INGOT_NAME))
+    used[7u64] = true
+
+    // Second matching partial stack for double-click PickupAllMatching and merge testing.
+    inv.push(fh_canary_entry(9u8, "minecraft:iron_ingot", (1u64 + rng.next_range(32u64)).to_i32(), 64i32, 0u32))
+    used[9u64] = true
+    inv.push(fh_canary_entry(10u8, "minecraft:ender_pearl", (1u64 + rng.next_range(16u64)).to_i32(), 16i32, 0u32))
+    used[10u64] = true
+
+    let p: u64 = profile % 5u64
+    if p == 3u64 || rng.next_range(3u64) == 0u64 {
+        inv.push(fh_canary_entry(11u8, "minecraft:paper", 1i32, 64i32, storage.META_ID_INVALID))
+        used[11u64] = true
+    }
+    if p == 3u64 || rng.next_range(4u64) == 0u64 {
+        inv.push(FuzzInvEntry {
+            slot: 12u8,
+            item: "marrow_fuzz:collide_a",
+            item_hash: FUZZ_COLLIDE_HASH_A,
+            count: (1u64 + rng.next_range(16u64)).to_i32(),
+            max_stack: 64i32,
+            meta_id: 0u32,
+        })
+        inv.push(FuzzInvEntry {
+            slot: 13u8,
+            item: "marrow_fuzz:collide_b",
+            item_hash: FUZZ_COLLIDE_HASH_B,
+            count: (1u64 + rng.next_range(16u64)).to_i32(),
+            max_stack: 64i32,
+            meta_id: 0u32,
+        })
+        used[12u64] = true
+        used[13u64] = true
+    }
+
+    // Seed up to 4 mod-owned items (disjoint from placed block hashes) in profile 4 or ~1/3 runs.
+    if mod_items.len() > 0u64 && (p == 4u64 || rng.next_range(3u64) == 0u64) {
+        let mod_slots: [u8; 4] = [8u8, 14u8, 15u8, 16u8]
+        let added: u64 = 0u64
+        let tries: u64 = 0u64
+        while added < 4u64 && tries < 12u64 {
+            tries += 1u64
+            let mi: u64 = rng.next_range(mod_items.len())
+            let it: FuzzItemInfo = FuzzItemInfo {
+                id: mod_items[mi].id.clone(),
+                id_hash: mod_items[mi].id_hash,
+                max_stack: mod_items[mi].max_stack,
+                is_mod_item: mod_items[mi].is_mod_item,
+            }
+            let blocked: bool = false
+            let bi: u64 = 0u64
+            while bi < blocked_hashes.len() {
+                if blocked_hashes[bi] == it.id_hash { blocked = true }
+                bi += 1u64
+            }
+            if blocked { continue }
+            let sl: u8 = mod_slots[added]
+            let ms: i32 = if it.max_stack > 0i32 { it.max_stack } else { 1i32 }
+            let cnt: i32 = if ms == 1i32 { 1i32 } else { (1u64 + rng.next_range(ms.to_u64())).to_i32() }
+            inv.push(FuzzInvEntry { slot: sl, item: it.id, item_hash: it.id_hash, count: cnt, max_stack: ms, meta_id: 0u32 })
+            used[sl.to_u64()] = true
+            added += 1u64
+        }
+    }
+
+    // Full-inventory profiles: 1 -> 35/36 full, 2 -> 36/36 full.
+    if p == 1u64 || p == 2u64 {
+        let leave_empty: u64 = if p == 1u64 { 1u64 } else { 0u64 }
+        let empty_slots: Vec<u64> = Vec.new<u64>()
+        let s: u64 = 0u64
+        while s < 36u64 {
+            if !used[s] { empty_slots.push(s) }
+            s += 1u64
+        }
+        let fill_n: u64 = if empty_slots.len() > leave_empty { empty_slots.len() - leave_empty } else { 0u64 }
+        let fi: u64 = 0u64
+        while fi < fill_n {
+            let sl: u8 = empty_slots[fi].to_u8()
+            inv.push(fh_canary_entry(sl, "minecraft:dirt", 64i32, 64i32, 0u32))
+            fi += 1u64
+        }
+    }
+
+    // Occasionally seed offhand slot 40.
+    if rng.next_range(3u64) == 0u64 {
+        inv.push(fh_canary_entry(40u8, "minecraft:cobblestone", 8i32, 64i32, 0u32))
+    }
+    inv
+}
+
+priv fn fh_gen_fault(mut rng: prim.SplitMix64, fault_rate: f64) -> FuzzFault {
+    if !(fault_rate > 0.0f64) {
+        return FuzzFault.none()
+    }
+    let roll: f64 = (rng.next_u64() & 0x00FF_FFFFu64).to_f64() / 16_777_216.0f64
+    if roll >= fault_rate {
+        return FuzzFault.none()
+    }
+    let pick: u64 = rng.next_range(3u64)
+    let f: FuzzFault = FuzzFault.none()
+    if pick == 0u64 || pick == 2u64 {
+        // Tier A: server_cmd headroom pinned to 0 or 1..3 records.
+        f.ring_limit_active = true
+        f.ring_headroom_recs = rng.next_range(4u64).to_u8()
+    }
+    if pick == 1u64 || pick == 2u64 {
+        // Tier B: marrow.ctl.fuzz_fault (single op 75%, multi-op 25%).
+        let mask: u8 = if rng.next_range(4u64) < 3u64 {
+            (1u8 << rng.next_range(5u64).to_u8())
+        } else {
+            (1u64 + rng.next_range(31u64)).to_u8()
+        }
+        f.ctl_mask = mask
+        f.ctl_skip = rng.next_range(3u64).to_u16()
+        let cpick: u64 = rng.next_range(4u64)
+        f.ctl_count = if cpick == 3u64 { 0xFFFFu16 } else { (cpick + 1u64).to_u16() }
+    }
+    f
+}
+
+priv fn fh_pick_dt_ms(mut rng: prim.SplitMix64) -> u32 {
+    let dts: [u32; 5] = [0u32, 50u32, 250u32, 251u32, 500u32]
+    dts[rng.next_range(5u64)]
+}
+
+/// Generates one deterministic `FuzzEpisode` from `ep_seed` using the 17-action alphabet.
+pub fn fuzz_generate_episode(
+    ep_seed: u64,
+    clot_blake3: str,
+    target_blocks: [FuzzBlockInfo],
+    mod_items: [FuzzItemInfo],
+    step_count: u64,
+    fault_rate: f64,
+    episode_idx: u64,
+) -> FuzzEpisode {
+    let rng: prim.SplitMix64 = storage.fuzz_rng(ep_seed)
+    let blocks: Vec<str> = Vec.new<str>()
+    let blocked_hashes: Vec<u64> = Vec.new<u64>()
+    if target_blocks.len() > 0u64 {
+        let idx_a: u64 = episode_idx % target_blocks.len()
+        blocks.push(target_blocks[idx_a].id.clone())
+        blocked_hashes.push(target_blocks[idx_a].id_hash)
+        let idx_b: u64 = if target_blocks.len() > 1u64 && rng.next_range(2u64) == 0u64 {
+            rng.next_range(target_blocks.len())
+        } else {
+            idx_a
+        }
+        blocks.push(target_blocks[idx_b].id.clone())
+        if target_blocks[idx_b].id_hash != target_blocks[idx_a].id_hash {
+            blocked_hashes.push(target_blocks[idx_b].id_hash)
+        }
+    }
+
+    let profile: u64 = (episode_idx + rng.next_range(5u64)) % 5u64
+    let initial_inv: Vec<FuzzInvEntry> = fuzz_build_canary_inventory(
+        mut rng,
+        profile,
+        mod_items,
+        blocked_hashes.view_of(),
+    )
+
+    let steps: Vec<FuzzStep> = Vec.with_capacity<FuzzStep>(step_count)
+    let i: u64 = 0u64
+    let last_slot: u16 = 0u16
+    while i < step_count {
+        let w: u64 = rng.next_range(100u64)
+        let st: FuzzStep = if w < 30u64 {
+            let s: FuzzStep = FuzzStep.new(.SlotClick)
+            // Bias 1/3 of clicks to repeat the previous slot with <250ms/boundary dt_ms (double-click).
+            if rng.next_range(3u64) == 0u64 {
+                s.node_idx = last_slot
+                let dts: [u32; 4] = [0u32, 50u32, 250u32, 251u32]
+                s.dt_ms = dts[rng.next_range(4u64)]
+            } else {
+                s.node_idx = rng.next_range(64u64).to_u16()
+                s.dt_ms = fh_pick_dt_ms(mut rng)
+            }
+            last_slot = s.node_idx
+            let bp: u64 = rng.next_range(10u64)
+            s.button = if bp < 6u64 { 0u8 } else if bp < 9u64 { 1u8 } else { 2u8 }
+            s.flag_a = rng.next_range(3u64) == 0u64
+            s
+        } else if w < 42u64 {
+            let s: FuzzStep = FuzzStep.new(.SlotKey)
+            s.node_idx = rng.next_range(64u64).to_u16()
+            s.button = rng.next_range(11u64).to_u8()
+            s.dt_ms = fh_pick_dt_ms(mut rng)
+            s
+        } else if w < 48u64 {
+            let s: FuzzStep = FuzzStep.new(.DragSplit)
+            s.button = rng.next_range(2u64).to_u8()
+            let dl: u64 = 2u64 + rng.next_range(5u64)
+            s.drag_len = dl.to_u8()
+            let di: u64 = 0u64
+            while di < dl {
+                s.drag_nodes[di] = rng.next_range(48u64).to_u16()
+                di += 1u64
+            }
+            s
+        } else if w < 52u64 {
+            let s: FuzzStep = FuzzStep.new(.ClickOutside)
+            s.button = rng.next_range(2u64).to_u8()
+            s
+        } else if w < 57u64 {
+            let s: FuzzStep = FuzzStep.new(.ClickButton)
+            s.node_idx = rng.next_range(16u64).to_u16()
+            s
+        } else if w < 64u64 {
+            let s: FuzzStep = FuzzStep.new(.CloseKey)
+            s.button = rng.next_range(2u64).to_u8()
+            s.arg = (1u64 + rng.next_range(2u64)).to_u16()
+            s
+        } else if w < 72u64 {
+            let s: FuzzStep = FuzzStep.new(.ReopenSameTick)
+            s.target = rng.next_range(2u64).to_u8()
+            s.dt_ms = if rng.next_range(2u64) == 0u64 { 0u32 } else { 50u32 }
+            s
+        } else if w < 80u64 {
+            let s: FuzzStep = FuzzStep.new(.ServerTick)
+            let counts: [u16; 4] = [0u16, 1u16, 2u16, 5u16]
+            s.arg = counts[rng.next_range(4u64)]
+            s
+        } else if w < 83u64 {
+            let s: FuzzStep = FuzzStep.new(.ClientTick)
+            s.flag_a = rng.next_range(2u64) == 0u64
+            s
+        } else if w < 87u64 {
+            let s: FuzzStep = FuzzStep.new(.BlockBreak)
+            s.target = rng.next_range(2u64).to_u8()
+            s.flag_a = rng.next_range(2u64) == 0u64
+            s.flag_b = rng.next_range(2u64) == 0u64
+            s
+        } else if w < 90u64 {
+            let s: FuzzStep = FuzzStep.new(.BlockPlace)
+            s.target = rng.next_range(2u64).to_u8()
+            s.node_idx = rng.next_range(2u64).to_u16()
+            s.flag_a = rng.next_range(2u64) == 0u64
+            s
+        } else if w < 92u64 {
+            let s: FuzzStep = FuzzStep.new(.ItemAction)
+            s.target = rng.next_range(3u64).to_u8()
+            s.arg = rng.next_range(9u64).to_u16()
+            s.flag_a = rng.next_range(2u64) == 0u64
+            s
+        } else if w < 94u64 {
+            let s: FuzzStep = FuzzStep.new(.PlayerLeaveAndRejoin)
+            s.flag_a = rng.next_range(4u64) != 0u64
+            s
+        } else if w < 96u64 {
+            FuzzStep.new(.SaveAndReload)
+        } else if w < 98u64 {
+            let s: FuzzStep = FuzzStep.new(.NetC2s)
+            s.button = rng.next_range(3u64).to_u8()
+            s.param = (rng.next_u64() & 0xFFFF_FFFFu64).to_u32()
+            s
+        } else if w < 99u64 {
+            let s: FuzzStep = FuzzStep.new(.PortBusOp)
+            s.button = rng.next_range(2u64).to_u8()
+            s.arg = rng.next_range(6u64).to_u16()
+            s.node_idx = (1u64 + rng.next_range(16u64)).to_u16()
+            s
+        } else {
+            FuzzStep.new(.HostRepublishInv)
+        }
+        st.fault = fh_gen_fault(mut rng, fault_rate)
+        steps.push(st)
+        i += 1u64
+    }
+
+    FuzzEpisode {
+        clot_blake3: clot_blake3.clone(),
+        mc: "26.4.1",
+        blocks: move blocks,
+        initial_inv: move initial_inv,
+        steps: move steps,
+        expected_violation: .Ok,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live in-process fake JVM (`FuzzHost`) over `sys.SysC` `msys_rt_*`
+// ---------------------------------------------------------------------------
+
+/// In-process headless fake JVM hosting a loaded `marrow` runtime `cdylib` and 1+ `.clot`s.
+/// Always call `FuzzHost.close` before dropping to shut down the runtime and free off-heap buffers
+/// (the `cdylib` itself stays mapped per `BLD-001`).
+pub struct FuzzHost {
+    priv rt: u64
+    priv entered: bool
+    priv initialized: bool
+    priv frame: u64
+    priv client_event: u64
+    priv server_event: u64
+    priv client_cmd: u64
+    priv server_cmd: u64
+    priv diag: u64
+    priv item_details: u64
+    priv port_mirror: u64
+    priv packet_arena: u64
+    priv player_inv: u64
+    priv game_dir: str
+    priv world_root: str
+    priv world_seq: u64
+    priv cur_world_dir: str
+    priv wall_time_ns: u64
+    priv frame_index: u64
+    priv server_tick: u64
+    priv last_trap_count: u32
+    priv last_quarantined: u32
+    priv pub_marrow_screen: i32
+    priv cmd_scratch: Vec<u8>
+    priv inv_scratch: Vec<u8>
+    priv last_ui: FuzzUiTree
+    priv ring_pinned: bool
+    priv ring_saved_tail: u64
+    /// Authoritative `Mc264Adapter`-faithful state and validator.
+    pub val: FuzzValidator
+    /// All blocks discovered from merged `MCNT` `TBL_BLOCK`.
+    pub all_blocks: Vec<FuzzBlockInfo>
+    /// Mod-owned items discovered from merged `MCNT` `TBL_ITEM`.
+    pub mod_items: Vec<FuzzItemInfo>
+    /// `true` once `QUERY_PORT_BUS_JSON` (`31`) succeeded, or `false` if unsupported/empty.
+    pub port_bus_supported: bool
+}
+
+priv fn fh_rt_last_error() -> str needs { sys.SysC } {
+    let buf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let n: u32 = sys.SysC.msys_rt_last_error(mut buf.view_of_mut())
+    if n == 0u32 { return "" }
+    let take: u64 = if n.to_u64() < buf.len() { n.to_u64() } else { buf.len() }
+    slice_to_str_lossy(buf.view_of()[0u64..take])
+}
+
+priv fn fh_rt_query_bytes(rt: u64, kind: u64, arg: u64) -> Option<Vec<u8>> needs { sys.SysC } {
+    let probe: [u8; 0] = []
+    let need: i64 = sys.SysC.msys_rt_query(rt, kind, arg, mut probe)
+    if need <= 0i64 || need.to_u64() > FH_MAX_QUERY_BYTES {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = sys.SysC.msys_rt_query(rt, kind, arg, mut buf.view_of_mut())
+    if got <= 0i64 {
+        return .None
+    }
+    if got.to_u64() < buf.len() {
+        return .Some(buf.slice(0u64, got.to_u64()))
+    }
+    .Some(move buf)
+}
+
+priv fn fh_rt_query_str(rt: u64, kind: u64, arg: u64) -> str needs { sys.SysC } {
+    match fh_rt_query_bytes(rt, kind, arg) {
+        .Some(b) => slice_to_str_lossy(b.view_of()),
+        .None => "",
+    }
+}
+
+priv fn fh_free_if_nonzero(addr: u64) needs { sys.SysC } {
+    if addr != 0u64 {
+        sys.SysC.msys_mem_free(addr)
+    }
+}
+
+/// Shuts down the loaded runtime (leaving the `cdylib` mapped per `BLD-001`) and frees off-heap buffers.
+pub fn FuzzHost.close(mut h: FuzzHost) needs { sys.SysC } {
+    if h.ring_pinned {
+        fuzz_ring_restore_headroom(h.server_cmd, h.ring_saved_tail)
+        h.ring_pinned = false
+    }
+    if h.initialized && h.rt != 0u64 {
+        let _c: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "marrow.ctl.fuzz_fault", "clear")
+        if h.frame != 0u64 {
+            let _sh: u32 = sys.SysC.msys_rt_dispatch(h.rt, h.frame, wire.HOOK_SHUTDOWN)
+        }
+        let _cm: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "marrow.player_item_details_ring", "")
+        let _cp: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "marrow.port_mirror_ring", "")
+        sys.SysC.msys_rt_shutdown(h.rt)
+        h.initialized = false
+    }
+    if h.entered && h.rt != 0u64 {
+        sys.SysC.msys_rt_thread_leave(h.rt)
+        h.entered = false
+    }
+    fh_free_if_nonzero(h.frame)
+    fh_free_if_nonzero(h.client_event)
+    fh_free_if_nonzero(h.server_event)
+    fh_free_if_nonzero(h.client_cmd)
+    fh_free_if_nonzero(h.server_cmd)
+    fh_free_if_nonzero(h.diag)
+    fh_free_if_nonzero(h.item_details)
+    fh_free_if_nonzero(h.port_mirror)
+    fh_free_if_nonzero(h.packet_arena)
+    fh_free_if_nonzero(h.player_inv)
+    h.frame = 0u64
+    h.client_event = 0u64
+    h.server_event = 0u64
+    h.client_cmd = 0u64
+    h.server_cmd = 0u64
+    h.diag = 0u64
+    h.item_details = 0u64
+    h.port_mirror = 0u64
+    h.packet_arena = 0u64
+    h.player_inv = 0u64
+}
+
+/// Loads `dll_path`, allocates `HostFrame` + dual SPSC rings, mounts `clot_paths`,
+/// runs `marrow_init`, verifies `ABI_VERSION` and `wire.ABI_SCHEMA_HASH`, and loads `MCNT`.
+pub fn FuzzHost.open(
+    dll_path: str,
+    clot_paths: [str],
+    work_dir: str,
+) -> Result<FuzzHost, str> needs { sys.SysC, std.sys.Fs } {
+    if clot_paths.len() == 0u64 {
+        return .Err("at least one --clot path is required")
+    }
+    if clot_paths.len() > 256u64 {
+        return .Err("too many --clot paths (max 256)")
+    }
+    let game_dir: str = pjoin(work_dir, "game")
+    let world_root: str = pjoin(work_dir, "worlds")
+    if !fs_mkdir_all(game_dir) || !fs_mkdir_all(world_root) {
+        return .Err("failed to create temporary fuzz directories under ${work_dir}")
+    }
+
+    let rt: u64 = sys.SysC.msys_rt_load(dll_path)
+    if rt == 0u64 {
+        let why: str = fh_rt_last_error()
+        return .Err("failed to load runtime library '${dll_path}': ${why}")
+    }
+
+    let h: FuzzHost = FuzzHost {
+        rt,
+        entered: false,
+        initialized: false,
+        frame: 0u64,
+        client_event: 0u64,
+        server_event: 0u64,
+        client_cmd: 0u64,
+        server_cmd: 0u64,
+        diag: 0u64,
+        item_details: 0u64,
+        port_mirror: 0u64,
+        packet_arena: 0u64,
+        player_inv: 0u64,
+        game_dir: game_dir.clone(),
+        world_root: move world_root,
+        world_seq: 0u64,
+        cur_world_dir: "",
+        wall_time_ns: 1_000_000_000u64,
+        frame_index: 0u64,
+        server_tick: 0u64,
+        last_trap_count: 0u32,
+        last_quarantined: 0u32,
+        pub_marrow_screen: -1i32,
+        cmd_scratch: Vec.filled<u8>(FH_CMD_SCRATCH_BYTES, 0u8),
+        inv_scratch: Vec.filled<u8>(FH_MIRROR_BYTES, 0u8),
+        last_ui: FuzzUiTree { has_focus: false, slots: Vec.new<FuzzUiNode>(), buttons: Vec.new<FuzzUiNode>() },
+        ring_pinned: false,
+        ring_saved_tail: 0u64,
+        val: FuzzValidator.new(),
+        all_blocks: Vec.new<FuzzBlockInfo>(),
+        mod_items: Vec.new<FuzzItemInfo>(),
+        port_bus_supported: false,
+    }
+
+    if sys.SysC.msys_rt_thread_enter(rt) < 0i32 {
+        return .Err("marrow runtime blood_thread_enter failed")
+    }
+    h.entered = true
+
+    let abi_ver: i32 = sys.SysC.msys_rt_abi_version(rt)
+    if abi_ver != wire.ABI_VERSION {
+        FuzzHost.close(mut h)
+        return .Err("runtime ABI version mismatch: got ${abi_ver}, expected ${wire.ABI_VERSION}")
+    }
+
+    // Verify ABI_SCHEMA_HASH pre-init before passing HostFrame or mounting .clot archives.
+    let hash_buf: [u8; 8] = [0u8; 8]
+    let hrc: i64 = sys.SysC.msys_rt_query(rt, wire.QUERY_ABI_SCHEMA_HASH, 0u64, mut hash_buf)
+    if hrc != 8i64 {
+        FuzzHost.close(mut h)
+        return .Err("QUERY_ABI_SCHEMA_HASH failed (rc=${hrc})")
+    }
+    let got_hash: u64 = wire.get_u64_le(hash_buf, 0u64)
+    if got_hash != wire.ABI_SCHEMA_HASH {
+        FuzzHost.close(mut h)
+        return .Err("ABI_SCHEMA_HASH mismatch: runtime=${fuzz_fmt_hex64(got_hash)} cli=${fuzz_fmt_hex64(wire.ABI_SCHEMA_HASH)}")
+    }
+
+    let ring_bytes: u64 = wire.RING_HEADER_BYTES + FH_RING_CAP
+    let port_bytes: u64 = wire.RING_HEADER_BYTES + FH_PORT_RING_CAP
+    h.frame = sys.SysC.msys_mem_alloc_zero(wire.HOST_FRAME_BYTES)
+    h.client_event = sys.SysC.msys_mem_alloc_zero(ring_bytes)
+    h.server_event = sys.SysC.msys_mem_alloc_zero(ring_bytes)
+    h.client_cmd = sys.SysC.msys_mem_alloc_zero(ring_bytes)
+    h.server_cmd = sys.SysC.msys_mem_alloc_zero(ring_bytes)
+    h.diag = sys.SysC.msys_mem_alloc_zero(ring_bytes)
+    h.item_details = sys.SysC.msys_mem_alloc_zero(ring_bytes)
+    h.port_mirror = sys.SysC.msys_mem_alloc_zero(port_bytes)
+    h.packet_arena = sys.SysC.msys_mem_alloc_zero(wire.PACKET_ARENA_BYTES)
+    h.player_inv = sys.SysC.msys_mem_alloc_zero(FH_MIRROR_BYTES)
+
+    if h.frame == 0u64 || h.client_event == 0u64 || h.server_event == 0u64
+        || h.client_cmd == 0u64 || h.server_cmd == 0u64 || h.diag == 0u64
+        || h.item_details == 0u64 || h.port_mirror == 0u64
+        || h.packet_arena == 0u64 || h.player_inv == 0u64
+    {
+        FuzzHost.close(mut h)
+        return .Err("failed to allocate off-heap HostFrame and SPSC rings")
+    }
+
+    if !fuzz_ring_init(h.client_event, FH_RING_CAP)
+        || !fuzz_ring_init(h.server_event, FH_RING_CAP)
+        || !fuzz_ring_init(h.client_cmd, FH_RING_CAP)
+        || !fuzz_ring_init(h.server_cmd, FH_RING_CAP)
+        || !fuzz_ring_init(h.diag, FH_RING_CAP)
+        || !fuzz_ring_init(h.item_details, FH_RING_CAP)
+        || !fuzz_ring_init(h.port_mirror, FH_PORT_RING_CAP)
+    {
+        FuzzHost.close(mut h)
+        return .Err("failed to initialize off-heap DualSpscRing headers")
+    }
+
+    // Populate HostFrame in live-world dual-ring headless integrated-singleplayer mode.
+    fh_mem_write_u32(h.frame + wire.HF_MAGIC, wire.FRAME_MAGIC)
+    fh_mem_write_u32(h.frame + wire.HF_ABI_VERSION, wire.ABI_VERSION.to_u32())
+    fh_mem_write_u32(h.frame + wire.HF_MC_VERSION_ID, wire.MC_26_4_1)
+    fh_mem_write_u32(h.frame + wire.HF_HOST_FLAGS, wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_SPLASH_DONE)
+    fh_mem_write_u64(h.frame + wire.HF_HOST_CAPS_MASK, wire.HCAP_FFM_25 | wire.HCAP_PLAYER_INV | wire.HCAP_SOUND_OPENAL)
+    fh_mem_write_u64(h.frame + wire.HF_WALL_TIME_NS, h.wall_time_ns)
+    fh_mem_write_f32(h.frame + wire.HF_DT_SEC, 0.05f32)
+    fh_mem_write_i32(h.frame + wire.HF_FB_WIDTH, FH_FB_W)
+    fh_mem_write_i32(h.frame + wire.HF_FB_HEIGHT, FH_FB_H)
+    fh_mem_write_i32(h.frame + wire.HF_WIN_WIDTH, FH_FB_W)
+    fh_mem_write_i32(h.frame + wire.HF_WIN_HEIGHT, FH_FB_H)
+    fh_mem_write_f32(h.frame + wire.HF_GUI_SCALE, FH_GUI_SCALE)
+    fh_mem_write_f32(h.frame + wire.HF_FOV_DEG, 70.0f32)
+    fh_mem_write_f32(h.frame + wire.HF_PLAYER_HEALTH, 20.0f32)
+    fh_mem_write_i32(h.frame + wire.HF_PLAYER_FOOD, 20i32)
+    fh_mem_write_i32(h.frame + wire.HF_RENDER_DISTANCE, 8i32)
+    fh_mem_write_u64(h.frame + wire.HF_LOCAL_PLAYER_ENTITY, FUZZ_PLAYER_EID)
+    fh_mem_write_i32(h.frame + wire.HF_PLAYER_BLOCK_POS, 0i32)
+    fh_mem_write_i32(h.frame + wire.HF_PLAYER_BLOCK_POS + 4u64, 64i32)
+    fh_mem_write_i32(h.frame + wire.HF_PLAYER_BLOCK_POS + 8u64, 0i32)
+    fh_mem_write_f64(h.frame + wire.HF_CAM_POS, 0.5f64)
+    fh_mem_write_f64(h.frame + wire.HF_CAM_POS + 8u64, 65.62f64)
+    fh_mem_write_f64(h.frame + wire.HF_CAM_POS + 16u64, 0.5f64)
+    fh_mem_write_u32(h.frame + wire.HF_CURSOR_GRABBED, 1u32)
+    fh_mem_write_u64(h.frame + wire.HF_CLIENT_EVENT_RING_ADDR, h.client_event)
+    fh_mem_write_u64(h.frame + wire.HF_SERVER_EVENT_RING_ADDR, h.server_event)
+    fh_mem_write_u64(h.frame + wire.HF_CLIENT_CMD_RING_ADDR, h.client_cmd)
+    fh_mem_write_u64(h.frame + wire.HF_SERVER_CMD_RING_ADDR, h.server_cmd)
+    fh_mem_write_u64(h.frame + wire.HF_DIAG_RING_ADDR, h.diag)
+    fh_mem_write_u64(h.frame + wire.HF_PACKET_ARENA_ADDR, h.packet_arena)
+    fh_mem_write_u64(h.frame + wire.HF_PLAYER_INV_ADDR, h.player_inv)
+
+    if sys.SysC.msys_rt_set_config(rt, 0u64, "game_dir", game_dir) != 0i32 {
+        FuzzHost.close(mut h)
+        return .Err("marrow_set_config(game_dir) failed")
+    }
+
+    // Mount all .clot files before marrow_init so all .bmod slots and merged MCNT initialize together.
+    let ci: u64 = 0u64
+    while ci < clot_paths.len() {
+        let cp: str = resolve_abs_path(clot_paths[ci])
+        let mapped: i64 = sys.SysC.msys_rt_mmap_clot(rt, ci, cp)
+        if mapped <= 0i64 {
+            let err: str = fh_rt_query_str(rt, wire.QUERY_LAST_ERROR, 0u64)
+            FuzzHost.close(mut h)
+            return .Err("marrow_mmap_clot failed for '${cp}' (rc=${mapped}): ${err}")
+        }
+        ci += 1u64
+    }
+
+    let init_rc: i32 = sys.SysC.msys_rt_init(rt, h.frame, 0u64)
+    if init_rc != 0i32 {
+        let err: str = fh_rt_query_str(rt, wire.QUERY_LAST_ERROR, 0u64)
+        FuzzHost.close(mut h)
+        return .Err("marrow_init failed (rc=${init_rc}): ${err}")
+    }
+    h.initialized = true
+
+    let _ss: i32 = sys.SysC.msys_rt_set_config(rt, 0u64, "marrow.ctl.session_state", "local_sp=1;remote=0")
+    let _mid: i32 = sys.SysC.msys_rt_set_config(rt, 0u64, "marrow.player_item_details_ring", "${h.item_details}:${ring_bytes}")
+    let _pm: i32 = sys.SysC.msys_rt_set_config(rt, 0u64, "marrow.port_mirror_ring", "${h.port_mirror}:${port_bytes}")
+    sys.SysC.msys_rt_on_resize(rt, h.frame, FH_FB_W, FH_FB_H)
+
+    // Probe QUERY_PORT_BUS_JSON (31) gracefully (returns <= 0 when absent).
+    let pb_probe: [u8; 0] = []
+    let pb_rc: i64 = sys.SysC.msys_rt_query(rt, FUZZ_QUERY_PORT_BUS_JSON, 0u64, mut pb_probe)
+    h.port_bus_supported = pb_rc > 0i64
+
+    // Drain any boot-time commands and snapshot baseline trap counters.
+    fh_drain_rings(mut h)
+    h.last_trap_count = fh_mem_read_u32(h.frame + wire.HF_TRAP_COUNT)
+    h.last_quarantined = fh_mem_read_u32(h.frame + wire.HF_QUARANTINED_COUNT)
+
+    // Load merged MCNT (TBL_BLOCK + TBL_ITEM).
+    fh_load_mcnt(mut h)
+    .Ok(move h)
+}
+
+priv fn fh_load_mcnt(mut h: FuzzHost) needs { sys.SysC } {
+    let .Some(raw) = fh_rt_query_bytes(h.rt, wire.QUERY_CLOT_SECTION, pack.SECT_CONTENT_DEFS) else {
+        return
+    }
+    let rv: [u8] = raw.view_of()
+    let bcount: u32 = content.count_of(rv, content.TBL_BLOCK)
+    let bi: u32 = 0u32
+    while bi < bcount {
+        if content.block_at(rv, bi) is .Some(bd) {
+            let name_b: [u8] = content.read_str(rv, bd.name_off, bd.name_len)
+            let name: str = if name_b.len() > 0u64 { slice_to_str_lossy(name_b) } else { fuzz_fmt_hex64(bd.id_hash) }
+            let retains: bool = fuzz_is_retain_on_break_name(name)
+            FuzzValidator.register_item(mut h.val, name, bd.id_hash, 64i32, false)
+            h.all_blocks.push(FuzzBlockInfo {
+                id: move name,
+                id_hash: bd.id_hash,
+                wire_def_id: bi + 1u32,
+                has_gui: false,
+                retains_on_break: retains,
+            })
+        }
+        bi += 1u32
+    }
+    let icount: u32 = content.count_of(rv, content.TBL_ITEM)
+    let ii: u32 = 0u32
+    while ii < icount {
+        if content.item_at(rv, ii) is .Some(id_def) {
+            let name_b: [u8] = content.read_str(rv, id_def.name_off, id_def.name_len)
+            let name: str = if name_b.len() > 0u64 { slice_to_str_lossy(name_b) } else { fuzz_fmt_hex64(id_def.id_hash) }
+            let ms: i32 = if id_def.max_stack == 0u16 { 64i32 } else if id_def.max_stack > 99u16 { 99i32 } else { id_def.max_stack.to_i32() }
+            FuzzValidator.register_item(mut h.val, name, id_def.id_hash, ms, true)
+            storage.Id28Canonicalizer.register_def_id(mut h.val.canon, ii, id_def.id_hash)
+            h.mod_items.push(FuzzItemInfo {
+                id: move name,
+                id_hash: id_def.id_hash,
+                max_stack: ms,
+                is_mod_item: true,
+            })
+        }
+        ii += 1u32
+    }
+}
+
+priv fn fh_check_trapped(mut h: FuzzHost) -> bool needs { sys.SysC } {
+    let tc: u32 = fh_mem_read_u32(h.frame + wire.HF_TRAP_COUNT)
+    let qc: u32 = fh_mem_read_u32(h.frame + wire.HF_QUARANTINED_COUNT)
+    let lt: i32 = sys.SysC.msys_rt_last_trap(h.rt)
+    if tc > h.last_trap_count || qc > h.last_quarantined || lt != 0i32 {
+        h.last_trap_count = tc
+        h.last_quarantined = qc
+        return true
+    }
+    false
+}
+
+priv fn fh_sync_screen_to_runtime(mut h: FuzzHost) needs { sys.SysC } {
+    let word: u32 = if h.val.screen_open { FH_MC_SCREEN_ANY | FH_MC_SCREEN_MARROW } else { 0u32 }
+    fh_mem_write_u32(h.frame + wire.HF_MC_SCREEN_OPEN, word)
+    fh_mem_write_u32(h.frame + wire.HF_CURSOR_GRABBED, if h.val.screen_open { 0u32 } else { 1u32 })
+    let want: i32 = if h.val.screen_open { 1i32 } else { 0i32 }
+    if h.pub_marrow_screen != want {
+        let val_s: str = if want == 1i32 { "1" } else { "0" }
+        let _rc: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "ui.marrow_screen_open", val_s)
+        h.pub_marrow_screen = want
+    }
+    h.val.screen_dirty = false
+}
+
+priv fn fh_push_mid1_clear_owner(ring: u64, owner: u64) needs { sys.SysC } {
+    let rec: [u8; 20] = [0u8; 20]
+    wire.put_u32_le(mut rec, 0u64, FH_MID1_MAGIC)
+    rec[4u64] = FH_MID1_VERSION
+    rec[5u64] = FH_MID1_OP_CLEAR_OWNER
+    wire.put_u16_le(mut rec, 6u64, 0u16)
+    wire.put_u64_le(mut rec, 8u64, owner)
+    wire.put_u32_le(mut rec, 16u64, 0u32)
+    let _ok: bool = fuzz_ring_push(ring, rec)
+}
+
+priv fn fh_push_mid1_slot(ring: u64, owner: u64, slot: u32, st: FuzzSlot) needs { sys.SysC } {
+    if FuzzSlot.is_empty(st) { return }
+    let dmg: u32 = if st.meta_id == FH_META_PICK_DMG { 42u32 } else if st.meta_id == FH_META_PICK_ENCH { 100u32 } else { 0u32 }
+    let max_dmg: u32 = if st.meta_id == FH_META_PICK_DMG || st.meta_id == FH_META_PICK_ENCH { 1561u32 } else { 0u32 }
+    let flags: u32 = if st.meta_id == FH_META_INGOT_NAME {
+        FH_MID1_FLAG_CUSTOM_NAME
+    } else if st.meta_id == FH_META_PICK_ENCH {
+        FH_MID1_FLAG_GLINT | FH_MID1_FLAG_HAS_OTHER
+    } else if st.meta_id != 0u32 {
+        FH_MID1_FLAG_HAS_OTHER
+    } else {
+        0u32
+    }
+    let cname: str = if st.meta_id == FH_META_INGOT_NAME { "canary" } else { "" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(60u64 + cname.len())
+    b.push_u32_le(FH_MID1_MAGIC)
+    b.push_byte(FH_MID1_VERSION)
+    b.push_byte(FH_MID1_OP_SET)
+    b.push_u16_le(0u16)
+    b.push_u64_le(owner)
+    b.push_u32_le(slot)
+    b.push_u32_le(if st.max_stack > 0i32 { st.max_stack.to_u32() } else { 64u32 })
+    b.push_u32_le(dmg)
+    b.push_u32_le(max_dmg)
+    b.push_u32_le(flags)
+    b.push_u64_le(0u64)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(cname.len().to_u16())
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    if cname.len() > 0u64 {
+        b.push_str(cname)
+    }
+    let _ok: bool = fuzz_ring_push(ring, b.view_of())
+}
+
+priv fn fh_publish_inventory(mut h: FuzzHost) needs { sys.SysC } {
+    FuzzValidator.encode_inv_mirror(h.val, mut h.inv_scratch.view_of_mut())
+    sys.SysC.msys_mem_write(h.player_inv, h.inv_scratch.view_of())
+    h.val.inv_gen = if h.val.inv_gen == 0xFFFF_FFFFu32 { 1u32 } else { h.val.inv_gen + 1u32 }
+    fh_mem_write_u32(h.frame + wire.HF_PLAYER_INV_GEN, h.val.inv_gen)
+
+    // Keep held-item header fields synced with current hotbar slot.
+    let hs: FuzzSlot = h.val.slots[(h.val.held_slot % 9u8).to_u64()]
+    fh_mem_write_u64(h.frame + wire.HF_HELD_ITEM_HASH, if FuzzSlot.is_empty(hs) { 0u64 } else { hs.item_hash })
+    fh_mem_write_i32(h.frame + wire.HF_HELD_ITEM_COUNT, if FuzzSlot.is_empty(hs) { 0i32 } else { hs.count })
+
+    // Publish MID1 item details (max_stack + stateful damage/custom_name flags).
+    fh_push_mid1_clear_owner(h.item_details, FUZZ_PLAYER_EID)
+    let i: u64 = 0u64
+    while i < FUZZ_PLAYER_INV_SLOTS {
+        let st: FuzzSlot = h.val.slots[i]
+        if !FuzzSlot.is_empty(st) && (st.max_stack != 64i32 || st.meta_id != 0u32) {
+            fh_push_mid1_slot(h.item_details, FUZZ_PLAYER_EID, i.to_u32(), st)
+        }
+        i += 1u64
+    }
+    if !FuzzSlot.is_empty(h.val.carried) && (h.val.carried.max_stack != 64i32 || h.val.carried.meta_id != 0u32) {
+        fh_push_mid1_slot(h.item_details, FUZZ_PLAYER_EID, 41u32, h.val.carried)
+    }
+    h.val.need_republish = false
+}
+
+priv fn fh_drain_one_cmd_ring(mut h: FuzzHost, ring_addr: u64, is_server: bool) needs { sys.SysC } {
+    let n: u32 = 0u32
+    while n < FH_MAX_DRAIN_PER_CALL {
+        let popped: Option<(u16, u16, u32)> = fuzz_ring_cmd_pop(ring_addr, mut h.cmd_scratch.view_of_mut())
+        let .Some((op, fl, plen)) = popped else { break }
+        n += 1u32
+        let take: u64 = if plen.to_u64() < h.cmd_scratch.len() { plen.to_u64() } else { h.cmd_scratch.len() }
+        let _ok: bool = FuzzValidator.apply_cmd(mut h.val, is_server, op, fl, h.cmd_scratch.view_of()[0u64..take])
+    }
+}
+
+priv fn fh_drain_rings(mut h: FuzzHost) needs { sys.SysC } {
+    if h.ring_pinned {
+        fuzz_ring_restore_headroom(h.server_cmd, h.ring_saved_tail)
+        h.ring_pinned = false
+    }
+    FuzzValidator.begin_drain_batch(mut h.val)
+    fh_drain_one_cmd_ring(mut h, h.server_cmd, true)
+    fh_drain_one_cmd_ring(mut h, h.client_cmd, false)
+    fh_ring_discard_all(h.diag)
+    fh_packet_discard_half(h.packet_arena + wire.PACKET_S2C_OFF)
+    if h.val.screen_dirty {
+        fh_sync_screen_to_runtime(mut h)
+    }
+    if h.val.need_republish && h.val.player_joined {
+        fh_publish_inventory(mut h)
+    }
+}
+
+priv fn fh_arm_fault(mut h: FuzzHost, fault: FuzzFault) needs { sys.SysC } {
+    if fault.ctl_mask != 0u8 && fault.ctl_count > 0u16 {
+        let spec: str = "mask=${fault.ctl_mask};skip=${fault.ctl_skip};count=${fault.ctl_count}"
+        let _rc: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "marrow.ctl.fuzz_fault", spec)
+    }
+    if fault.ring_limit_active {
+        // Ensure ring is drained before pinning headroom.
+        fh_drain_rings(mut h)
+        let bytes: u64 = fault.ring_headroom_recs.to_u64() * FH_RING_REC_UNIT_BYTES
+        h.ring_saved_tail = fuzz_ring_pin_headroom(h.server_cmd, bytes)
+        h.ring_pinned = true
+    }
+}
+
+priv fn fh_clear_faults(mut h: FuzzHost) needs { sys.SysC } {
+    if h.ring_pinned {
+        fuzz_ring_restore_headroom(h.server_cmd, h.ring_saved_tail)
+        h.ring_pinned = false
+    }
+    let _rc: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "marrow.ctl.fuzz_fault", "clear")
+}
+
+priv fn fh_advance_time_ms(mut h: FuzzHost, dt_ms: u32) needs { sys.SysC } {
+    if dt_ms > 0u32 {
+        h.wall_time_ns = std.u64.saturating_add(h.wall_time_ns, dt_ms.to_u64() * 1_000_000u64)
+        fh_mem_write_u64(h.frame + wire.HF_WALL_TIME_NS, h.wall_time_ns)
+    }
+}
+
+priv fn fh_dispatch(mut h: FuzzHost, hook_bit: u64) -> u32 needs { sys.SysC } {
+    fh_mem_write_u32(h.frame + wire.HF_OUT_FLAGS, 0u32)
+    sys.SysC.msys_rt_dispatch(h.rt, h.frame, hook_bit)
+}
+
+priv fn fh_set_key_bit(frame: u64, key: u32, down: bool) needs { sys.SysC } {
+    if key >= 512u32 { return }
+    let word_off: u64 = wire.HF_KEY_BITMAP + (key / 64u32).to_u64() * 8u64
+    let bit: u64 = 1u64 << (key % 64u32).to_u64()
+    let cur: u64 = fh_mem_read_u64(frame + word_off)
+    let next: u64 = if down { cur | bit } else { cur & (~bit) }
+    fh_mem_write_u64(frame + word_off, next)
+}
+
+priv fn fh_clear_input_frame(frame: u64) needs { sys.SysC } {
+    let zeros: [u8; 64] = [0u8; 64]
+    sys.SysC.msys_mem_write(frame + wire.HF_KEY_BITMAP, zeros)
+    fh_mem_write_u8(frame + wire.HF_KEY_MODS_MASK, 0u8)
+    fh_mem_write_u32(frame + wire.HF_MOUSE_BUTTONS, 0u32)
+    fh_mem_write_f32(frame + wire.HF_SCROLL_DX, 0.0f32)
+    fh_mem_write_f32(frame + wire.HF_SCROLL_DY, 0.0f32)
+}
+
+priv fn fh_clear_mailbox(frame: u64) needs { sys.SysC } {
+    fh_mem_write_u64(frame + wire.HF_COMBAT_LOOT_ACTOR, 0u64)
+    fh_mem_write_u64(frame + wire.HF_COMBAT_LOOT_TARGET, 0u64)
+    fh_mem_write_u64(frame + wire.HF_COMBAT_LOOT_HASH, 0u64)
+    fh_mem_write_u64(frame + wire.HF_COMBAT_LOOT_POS64, 0u64)
+    fh_mem_write_u8(frame + wire.HF_COMBAT_LOOT_FLAGS, 0u8)
+    fh_mem_write_u8(frame + wire.HF_COMBAT_LOOT_DROP_COUNT, 0u8)
+    fh_mem_write_u32(frame + wire.HF_COMBAT_LOOT_DROPS, 0u32)
+    fh_mem_write_u32(frame + wire.HF_INTERACT_FLAGS, 0u32)
+}
+
+priv fn fh_render_hud_and_refresh_tree(mut h: FuzzHost) needs { sys.SysC } {
+    h.frame_index += 1u64
+    fh_mem_write_u64(h.frame + wire.HF_FRAME_INDEX, h.frame_index)
+    let _of: u32 = fh_dispatch(mut h, wire.HOOK_HUD_2D)
+    match fh_rt_query_bytes(h.rt, wire.QUERY_UI_TREE_JSON, 0u64) {
+        .Some(raw) => { h.last_ui = fuzz_parse_ui_tree_json(raw.view_of()) },
+        .None => {
+            h.last_ui = FuzzUiTree { has_focus: false, slots: Vec.new<FuzzUiNode>(), buttons: Vec.new<FuzzUiNode>() }
+        },
+    }
+}
+
+priv fn fh_send_click_logical(mut h: FuzzHost, lx: f32, ly: f32, button: u8, shift: bool) needs { sys.SysC } {
+    let btn: u8 = button % 3u8
+    let bmask: u32 = 1u32 << btn.to_u32()
+    let mods: u8 = if shift { FH_MOD_SHIFT } else { 0u8 }
+    fh_mem_write_f32(h.frame + wire.HF_MOUSE_X, lx * FH_GUI_SCALE)
+    fh_mem_write_f32(h.frame + wire.HF_MOUSE_Y, ly * FH_GUI_SCALE)
+    fh_mem_write_u8(h.frame + wire.HF_KEY_MODS_MASK, mods)
+    if shift {
+        fh_set_key_bit(h.frame, FH_KEY_LEFT_SHIFT, true)
+    }
+    fh_mem_write_u32(h.frame + wire.HF_MOUSE_BUTTONS, bmask)
+    let _p: bool = fh_ring_push_event(h.client_event, wire.EV_MOUSE_BTN, mods.to_u16(), btn.to_i32(), 1i32, 0u32)
+    let _i1: u32 = fh_dispatch(mut h, wire.HOOK_INPUT)
+    fh_render_hud_and_refresh_tree(mut h)
+
+    // Release at the same wall_time_ns so double-click dt_ms stays exact.
+    fh_mem_write_u32(h.frame + wire.HF_MOUSE_BUTTONS, 0u32)
+    let _r: bool = fh_ring_push_event(h.client_event, wire.EV_MOUSE_BTN, mods.to_u16(), btn.to_i32(), 0i32, 0u32)
+    let _i2: u32 = fh_dispatch(mut h, wire.HOOK_INPUT)
+    fh_mem_write_u8(h.frame + wire.HF_KEY_MODS_MASK, 0u8)
+    if shift {
+        fh_set_key_bit(h.frame, FH_KEY_LEFT_SHIFT, false)
+    }
+    fh_render_hud_and_refresh_tree(mut h)
+}
+
+priv fn fh_send_key_tap(mut h: FuzzHost, key: u32, mods: u8) needs { sys.SysC } {
+    fh_mem_write_u8(h.frame + wire.HF_KEY_MODS_MASK, mods)
+    if (mods & FH_MOD_SHIFT) != 0u8 { fh_set_key_bit(h.frame, FH_KEY_LEFT_SHIFT, true) }
+    if (mods & FH_MOD_CTRL) != 0u8 { fh_set_key_bit(h.frame, FH_KEY_LEFT_CTRL, true) }
+    fh_set_key_bit(h.frame, key, true)
+    let _p: bool = fh_ring_push_event(h.client_event, wire.EV_KEY, mods.to_u16(), key.to_i32(), 1i32, 0u32)
+    let _i1: u32 = fh_dispatch(mut h, wire.HOOK_INPUT)
+    fh_render_hud_and_refresh_tree(mut h)
+
+    fh_set_key_bit(h.frame, key, false)
+    let _r: bool = fh_ring_push_event(h.client_event, wire.EV_KEY, mods.to_u16(), key.to_i32(), 0i32, 0u32)
+    let _i2: u32 = fh_dispatch(mut h, wire.HOOK_INPUT)
+    fh_mem_write_u8(h.frame + wire.HF_KEY_MODS_MASK, 0u8)
+    if (mods & FH_MOD_SHIFT) != 0u8 { fh_set_key_bit(h.frame, FH_KEY_LEFT_SHIFT, false) }
+    if (mods & FH_MOD_CTRL) != 0u8 { fh_set_key_bit(h.frame, FH_KEY_LEFT_CTRL, false) }
+}
+
+priv fn fh_dispatch_server_ticks(mut h: FuzzHost, count: u64, drain_each: bool) needs { sys.SysC } {
+    let i: u64 = 0u64
+    while i < count {
+        h.server_tick += 1u64
+        fh_mem_write_u64(h.frame + wire.HF_SERVER_TICK, h.server_tick)
+        fh_mem_write_i64(h.frame + wire.HF_WORLD_TIME_TICKS, h.server_tick.to_i64())
+        let _of: u32 = fh_dispatch(mut h, wire.HOOK_SERVER_TICK)
+        if drain_each {
+            fh_drain_rings(mut h)
+        }
+        i += 1u64
+    }
+}
+
+priv fn fh_join_player(mut h: FuzzHost) needs { sys.SysC } {
+    h.val.player_joined = true
+    fh_mem_write_u64(h.frame + wire.HF_LOCAL_PLAYER_ENTITY, FUZZ_PLAYER_EID)
+    fh_publish_inventory(mut h)
+    let (lo, hi): (i32, i32) = fh_u64_to_i32_pair(FUZZ_PLAYER_EID)
+    let _ok: bool = fh_ring_push_event(h.server_event, wire.EV_PLAYER_JOIN, 0u16, lo, hi, 0u32)
+    let _of: u32 = fh_dispatch(mut h, wire.HOOK_PLAYER_JOIN)
+}
+
+priv fn fh_leave_player(mut h: FuzzHost) needs { sys.SysC } {
+    if !h.val.player_joined { return }
+    let (lo, hi): (i32, i32) = fh_u64_to_i32_pair(FUZZ_PLAYER_EID)
+    let _ok: bool = fh_ring_push_event(h.server_event, wire.EV_PLAYER_LEAVE, 0u16, lo, hi, 0u32)
+    let _of: u32 = fh_dispatch(mut h, wire.HOOK_PLAYER_LEAVE)
+    // Match Mc264Adapter.onPlayerLeave: drain server_cmd BEFORE returnCarriedInventoryMenuItem and removePlayer.
+    fh_drain_rings(mut h)
+    FuzzValidator.finish_player_leave(mut h.val)
+    fh_mem_write_u64(h.frame + wire.HF_LOCAL_PLAYER_ENTITY, 0u64)
+    fh_sync_screen_to_runtime(mut h)
+    fh_push_mid1_clear_owner(h.item_details, FUZZ_PLAYER_EID)
+}
+
+priv fn fh_find_block_by_id(h: FuzzHost, id: str) -> Option<FuzzBlockInfo> {
+    let i: u64 = 0u64
+    while i < h.all_blocks.len() {
+        if h.all_blocks[i].id == id {
+            return .Some(FuzzBlockInfo {
+                id: h.all_blocks[i].id.clone(),
+                id_hash: h.all_blocks[i].id_hash,
+                wire_def_id: h.all_blocks[i].wire_def_id,
+                has_gui: h.all_blocks[i].has_gui,
+                retains_on_break: h.all_blocks[i].retains_on_break,
+            })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fh_find_block_by_hash(h: FuzzHost, bh: u64) -> Option<FuzzBlockInfo> {
+    let i: u64 = 0u64
+    while i < h.all_blocks.len() {
+        if h.all_blocks[i].id_hash == bh {
+            return .Some(FuzzBlockInfo {
+                id: h.all_blocks[i].id.clone(),
+                id_hash: h.all_blocks[i].id_hash,
+                wire_def_id: h.all_blocks[i].wire_def_id,
+                has_gui: h.all_blocks[i].has_gui,
+                retains_on_break: h.all_blocks[i].retains_on_break,
+            })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fh_place_target(mut h: FuzzHost, target_idx: u8, info: FuzzBlockInfo, meta_id: u32, from_stateful: bool) needs { sys.SysC } {
+    let x: i32 = if target_idx == 0u8 { FH_TARGET_A_X } else { FH_TARGET_B_X }
+    let y: i32 = if target_idx == 0u8 { FH_TARGET_A_Y } else { FH_TARGET_B_Y }
+    let z: i32 = if target_idx == 0u8 { FH_TARGET_A_Z } else { FH_TARGET_B_Z }
+    let pos64: u64 = fuzz_pack_pos64(x, y, z)
+    let (lo, hi): (i32, i32) = fh_u64_to_i32_pair(pos64)
+    fh_clear_mailbox(h.frame)
+    fh_mem_write_u64(h.frame + wire.HF_COMBAT_LOOT_ACTOR, FUZZ_PLAYER_EID)
+    fh_mem_write_u64(h.frame + wire.HF_HELD_ITEM_HASH, info.id_hash)
+    fh_mem_write_i32(h.frame + wire.HF_HELD_ITEM_COUNT, 1i32)
+    if meta_id != 0u32 {
+        fh_mem_write_u64(h.frame + wire.HF_COMBAT_LOOT_POS64, pos64)
+        fh_mem_write_u8(h.frame + wire.HF_COMBAT_LOOT_DROP_COUNT, 1u8)
+        fh_mem_write_u32(h.frame + wire.HF_COMBAT_LOOT_DROPS, meta_id)
+    }
+    let _ok: bool = fh_ring_push_event(h.server_event, wire.EV_BLOCK_PLACE, 1u16, lo, hi, info.wire_def_id & 0x000F_FFFFu32)
+    let out_flags: u32 = fh_dispatch(mut h, wire.HOOK_BLOCK_PLACE)
+    fh_clear_mailbox(h.frame)
+    if (out_flags & wire.OUT_CANCEL_EVENT) == 0u32 {
+        FuzzValidator.record_block_place(mut h.val, target_idx, info, from_stateful)
+    }
+    // Restore held item to current hotbar slot.
+    let hs: FuzzSlot = h.val.slots[(h.val.held_slot % 9u8).to_u64()]
+    fh_mem_write_u64(h.frame + wire.HF_HELD_ITEM_HASH, if FuzzSlot.is_empty(hs) { 0u64 } else { hs.item_hash })
+    fh_mem_write_i32(h.frame + wire.HF_HELD_ITEM_COUNT, if FuzzSlot.is_empty(hs) { 0i32 } else { hs.count })
+}
+
+priv fn fh_interact_target(mut h: FuzzHost, target_idx: u8, sneaking: bool) needs { sys.SysC } {
+    let active: bool = if target_idx == 0u8 { h.val.target_a.active } else { h.val.target_b.active }
+    if !active { return }
+    let x: i32 = if target_idx == 0u8 { h.val.target_a.x } else { h.val.target_b.x }
+    let y: i32 = if target_idx == 0u8 { h.val.target_a.y } else { h.val.target_b.y }
+    let z: i32 = if target_idx == 0u8 { h.val.target_a.z } else { h.val.target_b.z }
+    let def_id: u32 = if target_idx == 0u8 { h.val.target_a.wire_def_id } else { h.val.target_b.wire_def_id }
+    let pos64: u64 = fuzz_pack_pos64(x, y, z)
+    let (lo, hi): (i32, i32) = fh_u64_to_i32_pair(pos64)
+    let mods: u16 = 2u16 | (if sneaking { FH_EV_MOD_SNEAKING } else { 0u16 })
+    fh_clear_mailbox(h.frame)
+    fh_mem_write_u64(h.frame + wire.HF_COMBAT_LOOT_ACTOR, FUZZ_PLAYER_EID)
+    fh_mem_write_u64(h.frame + wire.HF_HELD_ITEM_HASH, 0u64)
+    fh_mem_write_i32(h.frame + wire.HF_HELD_ITEM_COUNT, 0i32)
+    let _ok: bool = fh_ring_push_event(h.server_event, wire.EV_BLOCK_INTERACT, mods, lo, hi, def_id & 0x000F_FFFFu32)
+    let _of: u32 = fh_dispatch(mut h, wire.HOOK_BLOCK_INTERACT)
+    fh_clear_mailbox(h.frame)
+}
+
+priv fn fh_break_target(mut h: FuzzHost, target_idx: u8, committed: bool) -> bool needs { sys.SysC } {
+    let active: bool = if target_idx == 0u8 { h.val.target_a.active } else { h.val.target_b.active }
+    if !active { return false }
+    let x: i32 = if target_idx == 0u8 { h.val.target_a.x } else { h.val.target_b.x }
+    let y: i32 = if target_idx == 0u8 { h.val.target_a.y } else { h.val.target_b.y }
+    let z: i32 = if target_idx == 0u8 { h.val.target_a.z } else { h.val.target_b.z }
+    let def_id: u32 = if target_idx == 0u8 { h.val.target_a.wire_def_id } else { h.val.target_b.wire_def_id }
+    if target_idx == 0u8 { h.val.target_a.cleared_by_cmd = false } else { h.val.target_b.cleared_by_cmd = false }
+    h.val.in_block_break = true
+    let pos64: u64 = fuzz_pack_pos64(x, y, z)
+    let (lo, hi): (i32, i32) = fh_u64_to_i32_pair(pos64)
+    // Survival break with valid harvest tool: set RT_EV_MOD_CAN_HARVEST (128), never RT_EV_MOD_CREATIVE (32).
+    let mods: u16 = 1u16 | FH_EV_MOD_CAN_HARVEST | (if committed { FH_EV_MOD_COMMITTED } else { 0u16 })
+    fh_clear_mailbox(h.frame)
+    fh_mem_write_u64(h.frame + wire.HF_COMBAT_LOOT_ACTOR, FUZZ_PLAYER_EID)
+    let _ok: bool = fh_ring_push_event(h.server_event, wire.EV_BLOCK_BREAK, mods, lo, hi, def_id & 0x000F_FFFFu32)
+    let out_flags: u32 = fh_dispatch(mut h, wire.HOOK_BLOCK_BREAK)
+    fh_clear_mailbox(h.frame)
+    fh_drain_rings(mut h)
+    FuzzValidator.finish_block_break(mut h.val, target_idx, committed, out_flags)
+}
+
+priv fn fh_close_screen_clean(mut h: FuzzHost) needs { sys.SysC } {
+    if !h.val.screen_open && h.last_ui.slots.len() == 0u64 {
+        return
+    }
+    let presses: u64 = if h.last_ui.has_focus { 2u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < presses {
+        fh_advance_time_ms(mut h, 50u32)
+        fh_send_key_tap(mut h, FH_KEY_ESCAPE, 0u8)
+        fh_drain_rings(mut h)
+        i += 1u64
+    }
+    if h.val.screen_open {
+        fh_advance_time_ms(mut h, 50u32)
+        fh_send_key_tap(mut h, FH_KEY_ESCAPE, 0u8)
+        fh_drain_rings(mut h)
+    }
+    if h.val.screen_open {
+        h.val.screen_open = false
+        h.val.active_screen_id = 0u16
+        fh_sync_screen_to_runtime(mut h)
+        fh_render_hud_and_refresh_tree(mut h)
+        fh_drain_rings(mut h)
+    }
+}
+
+priv fn fh_drain_target_gui_shift_click(mut h: FuzzHost, target_idx: u8) needs { sys.SysC } {
+    let active: bool = if target_idx == 0u8 { h.val.target_a.active } else { h.val.target_b.active }
+    if !active { return }
+    fh_stash_player_inv_for_drain(mut h.val)
+    fh_publish_inventory(mut h)
+    fh_interact_target(mut h, target_idx, false)
+    fh_drain_rings(mut h)
+    fh_render_hud_and_refresh_tree(mut h)
+    fh_drain_rings(mut h)
+
+    // Snapshot non-player slot centers and shift-click each once (capped at 64).
+    let pts: Vec<(f32, f32)> = Vec.new<(f32, f32)>()
+    let i: u64 = 0u64
+    while i < h.last_ui.slots.len() && pts.len() < 64u64 {
+        if !h.last_ui.slots[i].is_player_slot {
+            pts.push((h.last_ui.slots[i].cx, h.last_ui.slots[i].cy))
+        }
+        i += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < pts.len() {
+        let (cx, cy): (f32, f32) = pts[pi]
+        fh_advance_time_ms(mut h, 300u32)
+        fh_send_click_logical(mut h, cx, cy, 0u8, true)
+        fh_drain_rings(mut h)
+        fh_dispatch_server_ticks(mut h, 1u64, true)
+        pi += 1u64
+    }
+    fh_close_screen_clean(mut h)
+}
+
+priv fn fh_load_fresh_empty_world(mut h: FuzzHost) -> bool needs { sys.SysC, std.sys.Fs } {
+    fh_clear_faults(mut h)
+    fh_clear_input_frame(h.frame)
+    fh_clear_mailbox(h.frame)
+    fh_ring_discard_all(h.client_event)
+    fh_ring_discard_all(h.server_event)
+    fh_ring_discard_all(h.client_cmd)
+    fh_ring_discard_all(h.server_cmd)
+    fh_ring_discard_all(h.diag)
+    fh_ring_discard_all(h.item_details)
+    fh_ring_discard_all(h.port_mirror)
+    fh_packet_discard_half(h.packet_arena + wire.PACKET_C2S_OFF)
+    fh_packet_discard_half(h.packet_arena + wire.PACKET_S2C_OFF)
+
+    if h.cur_world_dir.len() > 0u64 {
+        fs_remove_tree_quiet(h.cur_world_dir)
+    }
+    h.world_seq += 1u64
+    let wdir: str = pjoin(h.world_root, "w_${h.world_seq}")
+    if !fs_mkdir_all(wdir) {
+        return false
+    }
+    h.cur_world_dir = wdir.clone()
+    h.val.player_joined = false
+    fh_mem_write_u64(h.frame + wire.HF_LOCAL_PLAYER_ENTITY, 0u64)
+    h.val.screen_open = false
+    h.val.active_screen_id = 0u16
+    fh_sync_screen_to_runtime(mut h)
+    let _rc: i32 = sys.SysC.msys_rt_set_config(h.rt, 0u64, "world_dir", wdir)
+    let _of: u32 = fh_dispatch(mut h, wire.HOOK_WORLD_LOAD)
+    fh_drain_rings(mut h)
+    h.last_ui = FuzzUiTree { has_focus: false, slots: Vec.new<FuzzUiNode>(), buttons: Vec.new<FuzzUiNode>() }
+    true
+}
+
+/// Probes candidate `MCNT` blocks (`HOOK_BLOCK_PLACE` -> `HOOK_BLOCK_INTERACT` -> `HOOK_HUD_2D`
+/// -> `QUERY_UI_TREE_JSON`) and returns the filtered target list plus any trap observed.
+/// When `filter` is empty, returns interactive GUI blocks (or all `MCNT` blocks if none opened a GUI).
+pub fn FuzzHost.discover_target_blocks(
+    mut h: FuzzHost,
+    filter: [str],
+    skip_blocks: [str],
+) -> FuzzDiscoveryResult needs { sys.SysC, std.sys.Fs } {
+    let candidates: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < h.all_blocks.len() {
+        let skipped: bool = false
+        let si: u64 = 0u64
+        while si < skip_blocks.len() {
+            if h.all_blocks[i].id == skip_blocks[si] {
+                skipped = true
+                break
+            }
+            si += 1u64
+        }
+        if !skipped {
+            if filter.len() == 0u64 {
+                candidates.push(i)
+            } else {
+                let fi: u64 = 0u64
+                let matched: bool = false
+                while fi < filter.len() {
+                    if h.all_blocks[i].id == filter[fi] {
+                        matched = true
+                        break
+                    }
+                    fi += 1u64
+                }
+                if matched { candidates.push(i) }
+            }
+        }
+        i += 1u64
+    }
+    if candidates.len() == 0u64 {
+        return FuzzDiscoveryResult { targets: Vec.new<FuzzBlockInfo>(), trapped_block: .None }
+    }
+
+    let empty_inv: [FuzzInvEntry; 0] = []
+    let empty_sh: [u64; 0] = []
+    let gui_out: Vec<FuzzBlockInfo> = Vec.new<FuzzBlockInfo>()
+    let all_out: Vec<FuzzBlockInfo> = Vec.new<FuzzBlockInfo>()
+    let trapped_block: Option<str> = .None
+
+    let _wl: bool = fh_load_fresh_empty_world(mut h)
+    FuzzValidator.reset_episode(mut h.val, empty_inv, empty_sh)
+    fh_join_player(mut h)
+    fh_drain_rings(mut h)
+    if fh_check_trapped(mut h) {
+        return FuzzDiscoveryResult { targets: Vec.new<FuzzBlockInfo>(), trapped_block: .Some("<world_load>") }
+    }
+
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        let bi: u64 = candidates[ci]
+        let info: FuzzBlockInfo = FuzzBlockInfo {
+            id: h.all_blocks[bi].id.clone(),
+            id_hash: h.all_blocks[bi].id_hash,
+            wire_def_id: h.all_blocks[bi].wire_def_id,
+            has_gui: false,
+            retains_on_break: h.all_blocks[bi].retains_on_break,
+        }
+        h.val.saw_open_screen = false
+        fh_place_target(mut h, 0u8, info, 0u32, false)
+        fh_drain_rings(mut h)
+        fh_interact_target(mut h, 0u8, false)
+        fh_drain_rings(mut h)
+        fh_render_hud_and_refresh_tree(mut h)
+        fh_drain_rings(mut h)
+        let is_gui: bool = h.val.saw_open_screen || h.last_ui.slots.len() > 0u64
+        h.all_blocks[bi].has_gui = is_gui
+        info.has_gui = is_gui
+        fh_close_screen_clean(mut h)
+        let _br: bool = fh_break_target(mut h, 0u8, true)
+        if h.val.saw_stateful_container_drop {
+            h.all_blocks[bi].retains_on_break = true
+            info.retains_on_break = true
+            h.val.saw_stateful_container_drop = false
+        }
+        if is_gui {
+            gui_out.push(FuzzBlockInfo {
+                id: info.id.clone(),
+                id_hash: info.id_hash,
+                wire_def_id: info.wire_def_id,
+                has_gui: true,
+                retains_on_break: info.retains_on_break,
+            })
+        }
+        let probe_id: str = info.id.clone()
+        all_out.push(move info)
+        if fh_check_trapped(mut h) {
+            trapped_block = .Some(move probe_id)
+            break
+        }
+        ci += 1u64
+    }
+
+    let chosen: Vec<FuzzBlockInfo> = if filter.len() > 0u64 {
+        move all_out
+    } else if gui_out.len() > 0u64 {
+        move gui_out
+    } else {
+        move all_out
+    }
+    FuzzDiscoveryResult { targets: move chosen, trapped_block: move trapped_block }
+}
+
+priv fn fh_face_offset(face: u8) -> (i32, i32, i32) {
+    let f: u8 = face % 6u8
+    if f == 0u8 { (0i32, -1i32, 0i32) }
+    else if f == 1u8 { (0i32, 1i32, 0i32) }
+    else if f == 2u8 { (0i32, 0i32, -1i32) }
+    else if f == 3u8 { (0i32, 0i32, 1i32) }
+    else if f == 4u8 { (-1i32, 0i32, 0i32) }
+    else { (1i32, 0i32, 0i32) }
+}
+
+priv fn fh_remove_neighbor_port(mut h: FuzzHost, x: i32, y: i32, z: i32, face: u8) needs { sys.SysC } {
+    h.val.neighbor_gen += 1u64
+    let pos64: u64 = fuzz_pack_pos64(x, y, z)
+    let rec: [u8; 24] = [0u8; 24]
+    wire.put_i32_le(mut rec, 0u64, 0i32)
+    rec[4u64] = if face == 255u8 { 255u8 } else { face % 6u8 }
+    rec[5u64] = 0u8
+    wire.put_u16_le(mut rec, 6u64, 0u16)
+    wire.put_u64_le(mut rec, 8u64, pos64)
+    wire.put_u64_le(mut rec, 16u64, h.val.neighbor_gen)
+    let _ok: bool = fuzz_ring_push(h.port_mirror, rec)
+}
+
+priv fn fh_publish_neighbor_port(mut h: FuzzHost, face: u8, item_hash: u64, meta_id: u32, amount: i64) needs { sys.SysC } {
+    h.val.neighbor_gen += 1u64
+    let pos64: u64 = fuzz_pack_pos64(h.val.neighbor_x, h.val.neighbor_y, h.val.neighbor_z)
+    let slot_cap: i64 = if amount > 64i64 { amount } else { 64i64 }
+    let rec: [u8; 64] = [0u8; 64]
+    // 24 B PORT_MIRROR_SYNC header: dim:i32, face:u8, kind:u8, slot_count:u16, pos64:u64, gen:u64
+    wire.put_i32_le(mut rec, 0u64, 0i32)
+    rec[4u64] = if face == 255u8 { 255u8 } else { face % 6u8 }
+    rec[5u64] = 0u8
+    wire.put_u16_le(mut rec, 6u64, 1u16)
+    wire.put_u64_le(mut rec, 8u64, pos64)
+    wire.put_u64_le(mut rec, 16u64, h.val.neighbor_gen)
+    // 40 B PortSlotDesc: slot_index:u16, kind:u8, access:u8, flags:u32, resource_hash:u64, amount:i64, cap:i64, meta_id:u32, gen:u32
+    wire.put_u16_le(mut rec, 24u64, 0u16)
+    rec[26u64] = 0u8
+    rec[27u64] = 3u8
+    wire.put_u32_le(mut rec, 28u64, 0u32)
+    wire.put_u64_le(mut rec, 32u64, item_hash)
+    wire.put_i64_le(mut rec, 40u64, amount)
+    wire.put_i64_le(mut rec, 48u64, slot_cap)
+    wire.put_u32_le(mut rec, 56u64, meta_id)
+    wire.put_u32_le(mut rec, 60u64, (h.val.neighbor_gen & 0xFFFF_FFFFu64).to_u32())
+    let _ok: bool = fuzz_ring_push(h.port_mirror, rec)
+}
+
+priv fn fh_exec_net_c2s(mut h: FuzzHost, st: FuzzStep) needs { sys.SysC } {
+    let kind: u8 = st.button % 3u8
+    let screen_id: u32 = if h.val.active_screen_id != 0u16 { h.val.active_screen_id.to_u32() } else { 1u32 }
+    if kind == 0u8 {
+        let w: net.BitWriter = net.BitWriter.with_capacity(32u64)
+        let pkt: net.JeiTransferC2sV2 = net.JeiTransferC2sV2 {
+            player_entity_id: FUZZ_PLAYER_EID,
+            screen_id,
+            screen_rev: st.param & 0x0Fu32,
+            recipe_id: (st.param >> 4u32) & 0xFFu32,
+            category_hash: 0u64,
+            mode: if (st.param & 0x1000u32) != 0u32 { .CraftStack } else { .CraftOne },
+            allow_partial_ghost: (st.param & 0x2000u32) != 0u32,
+        }
+        net.encode_jei_transfer_c2s_v2(pkt, mut w)
+        let bytes: Vec<u8> = net.BitWriter.finish(move w)
+        let ch: u64 = std.hash.xxh64("marrow:recipe_transfer", 0u64)
+        let _ok: bool = fh_packet_push_c2s(h.packet_arena, ch, FUZZ_PLAYER_EID.to_u32(), bytes.view_of())
+    } else if kind == 1u8 {
+        let w: net.BitWriter = net.BitWriter.with_capacity(40u64)
+        let pkt: net.GhostSetC2s = net.GhostSetC2s {
+            player_entity_id: FUZZ_PLAYER_EID,
+            screen_id,
+            screen_rev: st.param & 0x0Fu32,
+            slot_id: ((st.param >> 4u32) & 0x3Fu32).to_u16(),
+            item_hash: std.hash.xxh64("minecraft:iron_ingot", 0u64),
+            count: (1u32 + ((st.param >> 10u32) & 0x3Fu32)).to_i32(),
+            meta_id: if (st.param & 0x10000u32) != 0u32 { FH_META_INGOT_NAME } else { 0u32 },
+        }
+        let enc_res: Result<(), net.NetError> = try net.encode_ghost_set_c2s(pkt, mut w)
+        let enc_ok: bool = enc_res.is_ok()
+        if enc_ok {
+            let bytes: Vec<u8> = net.BitWriter.finish(move w)
+            let ch: u64 = std.hash.xxh64("marrow:ghost_set", 0u64)
+            let _ok: bool = fh_packet_push_c2s(h.packet_arena, ch, FUZZ_PLAYER_EID.to_u32(), bytes.view_of())
+        }
+    } else {
+        let bad: [u8; 5] = [0xFFu8, (st.param & 0xFFu32).to_u8(), 0xAAu8, 0x55u8, 0x00u8]
+        let ch_name: str = if (st.param & 1u32) == 0u32 { "marrow:recipe_transfer" } else { "marrow:ghost_set" }
+        let ch: u64 = std.hash.xxh64(ch_name, 0u64)
+        let _ok: bool = fh_packet_push_c2s(h.packet_arena, ch, FUZZ_PLAYER_EID.to_u32(), bad)
+    }
+    let _of: u32 = fh_dispatch(mut h, wire.HOOK_NET_C2S)
+}
+
+priv fn fh_exec_step(mut h: FuzzHost, ep: FuzzEpisode, st: FuzzStep) needs { sys.SysC } {
+    if !h.val.player_joined && st.op != .ServerTick && st.op != .SaveAndReload {
+        fh_join_player(mut h)
+        fh_drain_rings(mut h)
+    }
+
+    fh_advance_time_ms(mut h, st.dt_ms)
+    if !FuzzFault.is_none(st.fault) {
+        fh_arm_fault(mut h, st.fault)
+    }
+
+    match st.op {
+        .SlotClick => {
+            if h.last_ui.slots.len() > 0u64 {
+                let idx: u64 = st.node_idx.to_u64() % h.last_ui.slots.len()
+                let cx: f32 = h.last_ui.slots[idx].cx
+                let cy: f32 = h.last_ui.slots[idx].cy
+                fh_send_click_logical(mut h, cx, cy, st.button, st.flag_a)
+            }
+        },
+        .SlotKey => {
+            if h.last_ui.slots.len() > 0u64 {
+                let idx: u64 = st.node_idx.to_u64() % h.last_ui.slots.len()
+                let cx: f32 = h.last_ui.slots[idx].cx
+                let cy: f32 = h.last_ui.slots[idx].cy
+                fh_mem_write_f32(h.frame + wire.HF_MOUSE_X, cx * FH_GUI_SCALE)
+                fh_mem_write_f32(h.frame + wire.HF_MOUSE_Y, cy * FH_GUI_SCALE)
+                let ks: u8 = st.button % 11u8
+                if ks < 9u8 {
+                    fh_send_key_tap(mut h, FH_KEY_1 + ks.to_u32(), 0u8)
+                } else if ks == 9u8 {
+                    fh_send_key_tap(mut h, FH_KEY_Q, 0u8)
+                } else {
+                    fh_send_key_tap(mut h, FH_KEY_Q, FH_MOD_CTRL)
+                }
+            }
+        },
+        .DragSplit => {
+            if h.last_ui.slots.len() > 0u64 && st.drag_len > 0u8 {
+                let btn: u8 = st.button % 2u8
+                let bmask: u32 = 1u32 << btn.to_u32()
+                let dl: u64 = if st.drag_len > 6u8 { 6u64 } else { st.drag_len.to_u64() }
+                let di: u64 = 0u64
+                while di < dl && h.last_ui.slots.len() > 0u64 {
+                    let idx: u64 = st.drag_nodes[di].to_u64() % h.last_ui.slots.len()
+                    let cx: f32 = h.last_ui.slots[idx].cx
+                    let cy: f32 = h.last_ui.slots[idx].cy
+                    fh_mem_write_f32(h.frame + wire.HF_MOUSE_X, cx * FH_GUI_SCALE)
+                    fh_mem_write_f32(h.frame + wire.HF_MOUSE_Y, cy * FH_GUI_SCALE)
+                    if di == 0u64 {
+                        fh_mem_write_u32(h.frame + wire.HF_MOUSE_BUTTONS, bmask)
+                        let _p: bool = fh_ring_push_event(h.client_event, wire.EV_MOUSE_BTN, 0u16, btn.to_i32(), 1i32, 0u32)
+                        let _i: u32 = fh_dispatch(mut h, wire.HOOK_INPUT)
+                    }
+                    fh_render_hud_and_refresh_tree(mut h)
+                    di += 1u64
+                }
+                fh_mem_write_u32(h.frame + wire.HF_MOUSE_BUTTONS, 0u32)
+                let _r: bool = fh_ring_push_event(h.client_event, wire.EV_MOUSE_BTN, 0u16, btn.to_i32(), 0i32, 0u32)
+                let _i2: u32 = fh_dispatch(mut h, wire.HOOK_INPUT)
+                fh_render_hud_and_refresh_tree(mut h)
+            }
+        },
+        .ClickOutside => {
+            fh_send_click_logical(mut h, 2.0f32, 2.0f32, st.button % 2u8, false)
+        },
+        .ClickButton => {
+            if h.last_ui.buttons.len() > 0u64 {
+                let idx: u64 = st.node_idx.to_u64() % h.last_ui.buttons.len()
+                let cx: f32 = h.last_ui.buttons[idx].cx
+                let cy: f32 = h.last_ui.buttons[idx].cy
+                fh_send_click_logical(mut h, cx, cy, 0u8, false)
+            }
+        },
+        .CloseKey => {
+            let key: u32 = if (st.button % 2u8) == 0u8 { FH_KEY_ESCAPE } else { FH_KEY_E }
+            let rep: u64 = if st.arg >= 2u16 { 2u64 } else { 1u64 }
+            let ri: u64 = 0u64
+            while ri < rep {
+                fh_send_key_tap(mut h, key, 0u8)
+                ri += 1u64
+            }
+        },
+        .ReopenSameTick => {
+            let t: u8 = st.target % 2u8
+            fh_interact_target(mut h, t, false)
+            fh_drain_one_cmd_ring(mut h, h.client_cmd, false)
+            if h.val.screen_dirty {
+                fh_sync_screen_to_runtime(mut h)
+            }
+            fh_render_hud_and_refresh_tree(mut h)
+        },
+        .ServerTick => {
+            let cnt: u64 = if st.arg > 16u16 { 16u64 } else { st.arg.to_u64() }
+            fh_dispatch_server_ticks(mut h, cnt, false)
+        },
+        .ClientTick => {
+            let _c: u32 = fh_dispatch(mut h, wire.HOOK_CLIENT_TICK)
+            if st.flag_a {
+                let _f: u32 = fh_dispatch(mut h, wire.HOOK_FRAME_END)
+            }
+        },
+        .BlockBreak => {
+            let t: u8 = st.target % 2u8
+            if !st.flag_b && h.val.screen_open {
+                fh_send_key_tap(mut h, FH_KEY_ESCAPE, 0u8)
+            }
+            let _br: bool = fh_break_target(mut h, t, st.flag_a)
+        },
+        .BlockPlace => {
+            let t: u8 = st.target % 2u8
+            let active: bool = if t == 0u8 { h.val.target_a.active } else { h.val.target_b.active }
+            if !active && ep.blocks.len() > 0u64 {
+                if st.flag_a && h.val.stateful_self_drops.len() > 0u64 {
+                    let last_i: u64 = h.val.stateful_self_drops.len() - 1u64
+                    let (bh, mid): (u64, u32) = h.val.stateful_self_drops[last_i]
+                    if fh_find_block_by_hash(h, bh) is .Some(info) {
+                        let _pop: Result<(u64, u32), NotFound> = try h.val.stateful_self_drops.pop()
+                        fh_place_target(mut h, t, info, mid, true)
+                    }
+                } else {
+                    let bid: str = ep.blocks[st.node_idx.to_u64() % ep.blocks.len()]
+                    if fh_find_block_by_id(h, bid) is .Some(info) {
+                        fh_place_target(mut h, t, info, 0u32, false)
+                    }
+                }
+            }
+        },
+        .ItemAction => {
+            let sl: u8 = (st.arg % 9u16).to_u8()
+            h.val.held_slot = sl
+            let hs: FuzzSlot = h.val.slots[sl.to_u64()]
+            let ih: u64 = if FuzzSlot.is_empty(hs) { 0u64 } else { hs.item_hash }
+            let ic: i32 = if FuzzSlot.is_empty(hs) { 0i32 } else { hs.count }
+            fh_clear_mailbox(h.frame)
+            fh_mem_write_u64(h.frame + wire.HF_HELD_ITEM_HASH, ih)
+            fh_mem_write_i32(h.frame + wire.HF_HELD_ITEM_COUNT, ic)
+            fh_mem_write_u64(h.frame + wire.HF_COMBAT_LOOT_ACTOR, FUZZ_PLAYER_EID)
+            fh_mem_write_u64(h.frame + wire.HF_COMBAT_LOOT_HASH, ih)
+            fh_mem_write_u32(h.frame + wire.HF_INTERACT_FLAGS, if st.flag_a { 1u32 } else { 0u32 })
+            let tgt: u8 = st.target % 3u8
+            if tgt < 2u8 {
+                let active: bool = if tgt == 0u8 { h.val.target_a.active } else { h.val.target_b.active }
+                if active {
+                    let x: i32 = if tgt == 0u8 { h.val.target_a.x } else { h.val.target_b.x }
+                    let y: i32 = if tgt == 0u8 { h.val.target_a.y } else { h.val.target_b.y }
+                    let z: i32 = if tgt == 0u8 { h.val.target_a.z } else { h.val.target_b.z }
+                    let bh: u64 = if tgt == 0u8 { h.val.target_a.block_hash } else { h.val.target_b.block_hash }
+                    fh_mem_write_i32(h.frame + wire.HF_CLICKED_FACE, 2i32)
+                    fh_mem_write_u64(h.frame + wire.HF_COMBAT_LOOT_POS64, fuzz_pack_pos64(x, y, z))
+                    fh_mem_write_u64(h.frame + wire.HF_COMBAT_LOOT_TARGET, bh)
+                } else {
+                    fh_mem_write_i32(h.frame + wire.HF_CLICKED_FACE, -1i32)
+                }
+            } else {
+                fh_mem_write_i32(h.frame + wire.HF_CLICKED_FACE, -1i32)
+            }
+            let _of: u32 = fh_dispatch(mut h, wire.HOOK_ITEM_ACTION)
+            fh_clear_mailbox(h.frame)
+        },
+        .PlayerLeaveAndRejoin => {
+            fh_leave_player(mut h)
+            if st.flag_a {
+                fh_clear_faults(mut h)
+                fh_join_player(mut h)
+            }
+        },
+        .SaveAndReload => {
+            let had_save_fault: bool = (st.fault.ctl_mask & FUZZ_CTL_FAULT_SAVE_BLOB) != 0u8 && st.fault.ctl_count > 0u16
+            // Match Mc264Adapter shutdown order: PlayerList.removeAllForShutdown() before saveAllChunks().
+            if h.val.player_joined {
+                fh_leave_player(mut h)
+            }
+            let _sv: u32 = fh_dispatch(mut h, wire.HOOK_WORLD_SAVE)
+            fh_drain_rings(mut h)
+            fh_clear_faults(mut h)
+            if had_save_fault {
+                // Retry save with faults off so retry-safe mods pass while mods that drop dirty flags fail.
+                let _sv_retry: u32 = fh_dispatch(mut h, wire.HOOK_WORLD_SAVE)
+                fh_drain_rings(mut h)
+            }
+            fh_mem_write_u64(h.frame + wire.HF_LOCAL_PLAYER_ENTITY, 0u64)
+            h.val.screen_open = false
+            h.val.active_screen_id = 0u16
+            fh_sync_screen_to_runtime(mut h)
+            h.last_ui = FuzzUiTree { has_focus: false, slots: Vec.new<FuzzUiNode>(), buttons: Vec.new<FuzzUiNode>() }
+            let _ld: u32 = fh_dispatch(mut h, wire.HOOK_WORLD_LOAD)
+            fh_drain_rings(mut h)
+            fh_join_player(mut h)
+        },
+        .NetC2s => {
+            fh_exec_net_c2s(mut h, st)
+        },
+        .PortBusOp => {
+            let face: u8 = (st.arg % 6u16).to_u8()
+            let opp_face: u8 = face ^ 1u8
+            let (dx, dy, dz): (i32, i32, i32) = fh_face_offset(face)
+            let nx: i32 = FH_TARGET_A_X + dx
+            let ny: i32 = FH_TARGET_A_Y + dy
+            let nz: i32 = FH_TARGET_A_Z + dz
+            if h.val.neighbor_active
+                && (h.val.neighbor_x != nx || h.val.neighbor_y != ny || h.val.neighbor_z != nz || h.val.neighbor_face != opp_face)
+            {
+                let ox: i32 = h.val.neighbor_x
+                let oy: i32 = h.val.neighbor_y
+                let oz: i32 = h.val.neighbor_z
+                let oface: u8 = h.val.neighbor_face
+                fh_remove_neighbor_port(mut h, ox, oy, oz, oface)
+            }
+            h.val.neighbor_active = true
+            h.val.neighbor_x = nx
+            h.val.neighbor_y = ny
+            h.val.neighbor_z = nz
+            h.val.neighbor_face = opp_face
+            let want: i64 = (if st.node_idx == 0u16 { 1u16 } else { st.node_idx }).to_i64()
+            let pub_h: u64 = 0u64
+            let pub_m: u32 = 0u32
+            let pub_a: i64 = 0i64
+            if (st.button % 2u8) == 0u8 {
+                // Mass-conserving move from dropped_canaries into mirrored neighbor chest.
+                if h.val.dropped_canaries.entries.len() > 0u64 {
+                    let e: storage.MassEntry = h.val.dropped_canaries.entries[0u64]
+                    if e.count > 0i64 && e.meta_id != storage.META_ID_INVALID {
+                        let mv: i64 = if e.count < want { e.count } else { want }
+                        storage.MassLedger.sub(mut h.val.dropped_canaries, e.item_hash, e.meta_id, mv)
+                        storage.MassLedger.add(mut h.val.external_ports, e.item_hash, e.meta_id, mv)
+                        pub_h = e.item_hash
+                        pub_m = e.meta_id
+                        pub_a = storage.MassLedger.get(h.val.external_ports, e.item_hash, e.meta_id)
+                    }
+                }
+            } else if h.val.external_ports.entries.len() > 0u64 {
+                let e: storage.MassEntry = h.val.external_ports.entries[0u64]
+                if e.count > 0i64 {
+                    let mv: i64 = if e.count < want { e.count } else { want }
+                    storage.MassLedger.sub(mut h.val.external_ports, e.item_hash, e.meta_id, mv)
+                    storage.MassLedger.add(mut h.val.dropped_canaries, e.item_hash, e.meta_id, mv)
+                    pub_h = e.item_hash
+                    pub_m = e.meta_id
+                    pub_a = storage.MassLedger.get(h.val.external_ports, e.item_hash, e.meta_id)
+                }
+            }
+            if pub_a <= 0i64 {
+                pub_h = 0u64
+                pub_m = 0u32
+                pub_a = 0i64
+                let ei: u64 = 0u64
+                while ei < h.val.external_ports.entries.len() {
+                    let e: storage.MassEntry = h.val.external_ports.entries[ei]
+                    if e.count > 0i64 {
+                        pub_h = e.item_hash
+                        pub_m = e.meta_id
+                        pub_a = e.count
+                        break
+                    }
+                    ei += 1u64
+                }
+            }
+            fh_publish_neighbor_port(mut h, opp_face, pub_h, pub_m, pub_a)
+        },
+        .HostRepublishInv => {
+            fh_publish_inventory(mut h)
+        },
+    }
+
+    fh_drain_rings(mut h)
+    if !FuzzFault.is_none(st.fault) {
+        fh_clear_faults(mut h)
+    }
+}
+
+priv fn fh_query_port_bus(mut h: FuzzHost) -> Vec<FuzzPortBusEntry> needs { sys.SysC } {
+    match fh_rt_query_bytes(h.rt, FUZZ_QUERY_PORT_BUS_JSON, 0u64) {
+        .Some(raw) => {
+            h.port_bus_supported = true
+            fuzz_parse_port_bus_json(raw.view_of())
+        },
+        .None => Vec.new<FuzzPortBusEntry>(),
+    }
+}
+
+/// Executes one complete `FuzzEpisode` on a fresh empty `world_dir` (`HOOK_WORLD_LOAD`),
+/// checking mid-episode `outside <= start` and running the fault-free teardown oracle.
+pub fn FuzzHost.run_episode(
+    mut h: FuzzHost,
+    ep: FuzzEpisode,
+    mode: FuzzOracleMode,
+) -> FuzzEpisodeOutcome needs { sys.SysC, std.sys.Fs } {
+    let self_hashes: Vec<u64> = Vec.new<u64>()
+    let bi: u64 = 0u64
+    while bi < ep.blocks.len() {
+        if fh_find_block_by_id(h, ep.blocks[bi]) is .Some(info) {
+            self_hashes.push(info.id_hash)
+        }
+        bi += 1u64
+    }
+
+    if !fh_load_fresh_empty_world(mut h) {
+        return FuzzEpisodeOutcome {
+            kind: .Trap,
+            fail_step: .None,
+            steps_executed: 0u64,
+            trapped: true,
+            deltas: Vec.new<FuzzDeltaRow>(),
+            host_rejections: ["WORLD_DIR_CREATE_FAILED"],
+        }
+    }
+
+    FuzzValidator.reset_episode(mut h.val, ep.initial_inv.view_of(), self_hashes.view_of())
+    fh_join_player(mut h)
+    fh_drain_rings(mut h)
+
+    // Place target A (and B if listed) and open A's GUI so step 0 can interact immediately.
+    if ep.blocks.len() > 0u64 {
+        if fh_find_block_by_id(h, ep.blocks[0u64]) is .Some(info_a) {
+            fh_place_target(mut h, 0u8, info_a, 0u32, false)
+            fh_drain_rings(mut h)
+        }
+    }
+    if ep.blocks.len() > 1u64 {
+        if fh_find_block_by_id(h, ep.blocks[1u64]) is .Some(info_b) {
+            fh_place_target(mut h, 1u8, info_b, 0u32, false)
+            fh_drain_rings(mut h)
+        }
+    }
+    if h.val.target_a.active {
+        fh_interact_target(mut h, 0u8, false)
+        fh_drain_rings(mut h)
+        fh_render_hud_and_refresh_tree(mut h)
+        fh_drain_rings(mut h)
+    }
+
+    if fh_check_trapped(mut h) {
+        return FuzzEpisodeOutcome {
+            kind: .Trap,
+            fail_step: .None,
+            steps_executed: 0u64,
+            trapped: true,
+            deltas: Vec.new<FuzzDeltaRow>(),
+            host_rejections: fh_clone_strs(h.val.rejections.view_of()),
+        }
+    }
+
+    let si: u64 = 0u64
+    while si < ep.steps.len() {
+        fh_exec_step(mut h, ep, ep.steps[si])
+        if fh_check_trapped(mut h) {
+            fh_clear_faults(mut h)
+            return FuzzEpisodeOutcome {
+                kind: .Trap,
+                fail_step: .Some(si),
+                steps_executed: si + 1u64,
+                trapped: true,
+                deltas: Vec.new<FuzzDeltaRow>(),
+                host_rejections: fh_clone_strs(h.val.rejections.view_of()),
+            }
+        }
+        if FuzzValidator.check_mid_episode(h.val, mode) is .Some((mk, md)) {
+            fh_clear_faults(mut h)
+            return FuzzEpisodeOutcome {
+                kind: mk,
+                fail_step: .Some(si),
+                steps_executed: si + 1u64,
+                trapped: false,
+                deltas: move md,
+                host_rejections: fh_clone_strs(h.val.rejections.view_of()),
+            }
+        }
+        si += 1u64
+    }
+
+    // Teardown: ALWAYS faults OFF + K=8 ticks + close screen + retain-on-break drain + Survival break + K=8 ticks + save.
+    fh_clear_faults(mut h)
+    if !h.val.player_joined {
+        fh_join_player(mut h)
+        fh_drain_rings(mut h)
+    }
+    fh_dispatch_server_ticks(mut h, FUZZ_TEARDOWN_TICKS, true)
+    fh_close_screen_clean(mut h)
+
+    if mode != .NoDupe {
+        if h.val.target_a.active && h.val.target_a.retains_on_break {
+            fh_drain_target_gui_shift_click(mut h, 0u8)
+        }
+        if h.val.target_b.active && h.val.target_b.retains_on_break {
+            fh_drain_target_gui_shift_click(mut h, 1u8)
+        }
+    }
+
+    if h.val.target_a.active {
+        if !fh_break_target(mut h, 0u8, false) && h.val.target_a.active {
+            let _br: bool = fh_break_target(mut h, 0u8, true)
+        }
+    }
+    if h.val.target_b.active {
+        if !fh_break_target(mut h, 1u8, false) && h.val.target_b.active {
+            let _br: bool = fh_break_target(mut h, 1u8, true)
+        }
+    }
+
+    // Re-place + GUI shift-click drain any stateful (meta_id != 0) self-drop when canaries are still missing.
+    if mode != .NoDupe && h.val.stateful_self_drops.len() > 0u64 {
+        let empty_pb: [FuzzPortBusEntry; 0] = []
+        let pre_out: storage.MassLedger = FuzzValidator.outside_canary_ledger(h.val, empty_pb)
+        let pre_rep: storage.ConservationReport = storage.MassLedger.check_eq(h.val.start_canaries, pre_out)
+        if pre_rep.kind == .Void {
+            let attempts: u64 = 0u64
+            let limit: u64 = if h.val.stateful_self_drops.len() < 4u64 { h.val.stateful_self_drops.len() } else { 4u64 }
+            while attempts < limit && h.val.stateful_self_drops.len() > 0u64 && !h.val.target_a.active {
+                attempts += 1u64
+                let last_i: u64 = h.val.stateful_self_drops.len() - 1u64
+                let (bh, mid): (u64, u32) = h.val.stateful_self_drops[last_i]
+                let _pop: Result<(u64, u32), NotFound> = try h.val.stateful_self_drops.pop()
+                if fh_find_block_by_hash(h, bh) is .Some(info) {
+                    fh_place_target(mut h, 0u8, info, mid, true)
+                    fh_drain_rings(mut h)
+                    fh_drain_target_gui_shift_click(mut h, 0u8)
+                    if h.val.target_a.active {
+                        if !fh_break_target(mut h, 0u8, false) && h.val.target_a.active {
+                            let _br: bool = fh_break_target(mut h, 0u8, true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fh_dispatch_server_ticks(mut h, FUZZ_TEARDOWN_TICKS, true)
+    let _sv: u32 = fh_dispatch(mut h, wire.HOOK_WORLD_SAVE)
+    fh_drain_rings(mut h)
+
+    if fh_check_trapped(mut h) {
+        return FuzzEpisodeOutcome {
+            kind: .Trap,
+            fail_step: .None,
+            steps_executed: ep.steps.len(),
+            trapped: true,
+            deltas: Vec.new<FuzzDeltaRow>(),
+            host_rejections: fh_clone_strs(h.val.rejections.view_of()),
+        }
+    }
+
+    let pb: Vec<FuzzPortBusEntry> = fh_query_port_bus(mut h)
+    let pbi: u64 = 0u64
+    while pbi < pb.len() {
+        let pe: FuzzPortBusEntry = pb[pbi]
+        if pe.amount > 0i64 && (pe.access & FH_PORT_DIR_EXTRACT) != 0u8 && pe.dim == 0i32 {
+            let at_broken_a: bool = !h.val.target_a.active && pe.x == h.val.target_a.x && pe.y == h.val.target_a.y && pe.z == h.val.target_a.z
+            let at_broken_b: bool = !h.val.target_b.active && pe.x == h.val.target_b.x && pe.y == h.val.target_b.y && pe.z == h.val.target_b.z
+            if at_broken_a || at_broken_b {
+                fh_record_rejection(mut h.val, "ORPHANED_TARGET_PORT_BUS_ENDPOINT")
+                break
+            }
+        }
+        pbi += 1u64
+    }
+    let (kind, deltas): (storage.ViolationKind, Vec<FuzzDeltaRow>) =
+        FuzzValidator.check_final(h.val, mode, pb.view_of())
+    FuzzEpisodeOutcome {
+        kind,
+        fail_step: .None,
+        steps_executed: ep.steps.len(),
+        trapped: false,
+        deltas: move deltas,
+        host_rejections: fh_clone_strs(h.val.rejections.view_of()),
+    }
+}
+
+/// Runs the 3-pass `storage.EpisodeShrinker` (`ddmin` steps, fault stripping, `ddmin` inventory)
+/// against a live `FuzzHost`, stopping early if a probe traps.
+pub fn FuzzHost.shrink_episode(
+    mut h: FuzzHost,
+    orig: FuzzEpisode,
+    initial: FuzzEpisodeOutcome,
+    mode: FuzzOracleMode,
+    max_probes: u64,
+) -> (FuzzEpisode, FuzzEpisodeOutcome, bool) needs { sys.SysC, std.sys.Fs } {
+    let masks: Vec<u32> = fuzz_episode_fault_masks(orig.steps.view_of())
+    let sh: storage.EpisodeShrinker = storage.EpisodeShrinker.with_max_probes(
+        orig.steps.len(),
+        initial.fail_step,
+        masks.view_of(),
+        orig.initial_inv.len(),
+        initial.kind,
+        max_probes,
+    )
+    let best_ep: FuzzEpisode = FuzzEpisode.clone_episode(orig)
+    best_ep.expected_violation = initial.kind
+    let best_out: FuzzEpisodeOutcome = FuzzEpisodeOutcome {
+        kind: initial.kind,
+        fail_step: initial.fail_step,
+        steps_executed: initial.steps_executed,
+        trapped: initial.trapped,
+        deltas: fh_clone_deltas(initial.deltas.view_of()),
+        host_rejections: fh_clone_strs(initial.host_rejections.view_of()),
+    }
+    let saw_trap: bool = false
+    loop {
+        let next_opt: Option<storage.ShrinkCandidate> = storage.EpisodeShrinker.next_candidate(mut sh)
+        let .Some(cand) = next_opt else { break }
+        let trial_ep: FuzzEpisode = fuzz_apply_shrink_candidate(orig, cand)
+        let trial_out: FuzzEpisodeOutcome = FuzzHost.run_episode(mut h, trial_ep, mode)
+        if trial_out.trapped {
+            saw_trap = true
+            storage.EpisodeShrinker.report(mut sh, .Trap)
+            break
+        }
+        let obs: storage.ViolationKind = trial_out.kind
+        storage.EpisodeShrinker.report(mut sh, obs)
+        if obs == initial.kind {
+            trial_ep.expected_violation = initial.kind
+            best_ep = move trial_ep
+            best_out = move trial_out
+        }
+    }
+    (move best_ep, move best_out, saw_trap)
+}
+
+priv fn fh_clone_deltas(xs: [FuzzDeltaRow]) -> Vec<FuzzDeltaRow> {
+    let out: Vec<FuzzDeltaRow> = Vec.with_capacity<FuzzDeltaRow>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(FuzzDeltaRow {
+            item: xs[i].item.clone(),
+            item_hash: xs[i].item_hash,
+            meta_id: xs[i].meta_id,
+            expected: xs[i].expected,
+            actual: xs[i].actual,
+        })
+        i += 1u64
+    }
+    out
+}

@@ -27,7 +27,7 @@ pub const DEFAULT_PROP_CASES: u64 = 100u64
 pub const PROP_SUITE_COUNT: u64 = 6u64
 
 /// Total number of built-in property suites executed by `marrow prop` and `run_all_prop_suites`.
-pub const PROP_ALL_SUITE_COUNT: u64 = 8u64
+pub const PROP_ALL_SUITE_COUNT: u64 = 9u64
 
 priv const PROP_MAX_CASES: u64 = 1_000_000u64
 priv const PROP_ALL_HOOKS_MASK: u64 = manifest.HOOK_VALID_MASK
@@ -2360,6 +2360,25 @@ priv fn package_has_empty_os_caps(src: str) -> bool {
 // Runner and formatters
 // ---------------------------------------------------------------------------
 
+priv fn prop_storage_case(stream_seed: u64, case_idx: u64) -> Option<str> {
+    let ep_seed: u64 = storage.episode_seed(stream_seed, case_idx)
+    let steps: u64 = 24u64 + (case_idx % 17u64)
+    let rep: storage.ContainerFuzzReport = storage.fuzz_container_session(ep_seed, 1u64, steps)
+    if !rep.ok {
+        match rep.first_violation {
+            .Some(v) => {
+                let kind_s: str = storage.ViolationKind.as_str(v.kind)
+                return .Some("container conservation failed: kind=${kind_s} seed=${format_prop_seed_hex(v.episode_seed)} raw=${v.raw_steps} shrunk=${v.shrunk_steps}")
+            },
+            .None => return .Some("container conservation failed without violation detail"),
+        }
+    }
+    if rep.runs_completed != 1u64 || rep.total_steps != steps {
+        return .Some("container fuzz counts mismatch: runs=${rep.runs_completed} steps=${rep.total_steps}/${steps}")
+    }
+    .None
+}
+
 priv fn prop_suite_name(idx: u64) -> str {
     if idx == 0u64 { "pack" }
     else if idx == 1u64 { "manifest" }
@@ -2368,7 +2387,8 @@ priv fn prop_suite_name(idx: u64) -> str {
     else if idx == 4u64 { "launcher" }
     else if idx == 5u64 { "zip" }
     else if idx == 6u64 { "wire" }
-    else { "text" }
+    else if idx == 7u64 { "text" }
+    else { "storage" }
 }
 
 priv fn prop_run_single_suite(idx: u64, root_seed: u64, cases: u64) -> PropSuiteResult {
@@ -2395,8 +2415,10 @@ priv fn prop_run_single_suite(idx: u64, root_seed: u64, cases: u64) -> PropSuite
             prop_launcher_case(mut rng, c)
         } else if idx == 5u64 {
             prop_zip_case(mut rng, c)
-        } else {
+        } else if idx == 7u64 {
             prop_text_case(mut rng, c)
+        } else {
+            prop_storage_case(rng, c)
         }
         match err_opt {
             .None => { passed += 1u64 },
@@ -2467,8 +2489,8 @@ priv fn run_prop_suites(seed: u64, cases: u64) -> PropReport {
     prop_run_suite_count(seed, cases, PROP_SUITE_COUNT)
 }
 
-/// Runs all 8 deterministic property suites (`PROP_ALL_SUITE_COUNT`, adding `wire`
-/// and `text`) for `seed` with `cases` iterations per suite.
+/// Runs all 9 deterministic property suites (`PROP_ALL_SUITE_COUNT`, adding `wire`,
+/// `text`, and `storage`) for `seed` with `cases` iterations per suite.
 ///
 /// Pure helper with zero OS service requirements (`elapsed_ms` fields remain `0.0`).
 priv fn run_all_prop_suites(seed: u64, cases: u64) -> PropReport {
@@ -2661,6 +2683,7 @@ test "cmd_prop_all_suites_and_os_caps_helper" {
     assert js1.contains("\"name\":\"zip\"")
     assert js1.contains("\"name\":\"wire\"")
     assert js1.contains("\"name\":\"text\"")
+    assert js1.contains("\"name\":\"storage\"")
 
     let cur: std.json.Cursor = std.json.Cursor.new(js1)
     let valid_json: bool = try {

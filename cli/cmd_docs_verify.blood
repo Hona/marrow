@@ -754,7 +754,8 @@ priv fn run_docs_verify(root: str, as_json: bool) -> u8 needs { std.sys.Stdio, s
 
 test "cli_docs_verify_registered_subcommands_sync" {
     let reg: Vec<str> = registered_cli_subcommands()
-    assert reg.len() == 48u64
+    assert reg.len() == 49u64
+    assert dv_str_in_list(reg, "fuzz")
     assert dv_str_in_list(reg, "cache")
     assert dv_str_in_list(reg, "logo")
     assert dv_str_in_list(reg, "bench-ab")

@@ -81,6 +81,7 @@ const CLI_COMMANDS = [
   "check",
   "test",
   "prop",
+  "fuzz",
   "abi-gen",
   "build-host",
   "build",
