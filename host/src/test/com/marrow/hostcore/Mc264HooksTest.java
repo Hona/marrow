@@ -2042,6 +2042,24 @@ public final class Mc264HooksTest {
             "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/Container;");
         check(resolvePortInv.contains("com/marrow/mc264/Mc264Adapter.isVanillaWorldlyContainerHolder"),
             "Mc264Adapter.resolveBlockContainerForSync gates WorldlyContainerHolder via isVanillaWorldlyContainerHolder");
+        Set<String> contChgInv = methodInvokes(adapterBytes, "onContainerBlockEntityChanged",
+            Mc264Hooks.DESC_CONTAINER_CHANGED);
+        check(contChgInv.contains("com/marrow/mc264/Mc264Adapter.shouldTrackContainerPorts")
+                && contChgInv.contains("net/minecraft/world/level/block/entity/BlockEntity.isRemoved")
+                && contChgInv.contains("net/minecraft/world/level/block/entity/BlockEntity.getLevel")
+                && contChgInv.contains("net/minecraft/world/level/Level.isClientSide")
+                && contChgInv.contains("net/minecraft/world/level/block/entity/BlockEntity.getBlockPos")
+                && contChgInv.contains("com/marrow/mc264/Mc264Adapter.markContainerPortDirty"),
+            "Mc264Adapter.onContainerBlockEntityChanged guards active/removed/level/side/pos and marks port dirty");
+        check(contChgInv.stream().noneMatch(inv ->
+                inv.endsWith(".setChanged")
+                    || inv.endsWith(".blockEntityChanged")
+                    || inv.endsWith(".updateNeighbourForOutputSignal")),
+            "Mc264Adapter.onContainerBlockEntityChanged never invokes vanilla setChanged/comparator updates");
+        Set<String> beLoadedInv = methodInvokes(adapterBytes, "onBlockEntityLoaded",
+            "(Lnet/minecraft/world/level/block/entity/BlockEntity;)V");
+        check(beLoadedInv.contains("com/marrow/mc264/Mc264Adapter.onContainerBlockEntityChanged"),
+            "Mc264Adapter.onBlockEntityLoaded forwards Container block entities to onContainerBlockEntityChanged");
         boolean checksWch = false;
         boolean excludesMarrowBlockRef = false;
         for (java.lang.classfile.MethodModel mm : am.methods()) {
@@ -4629,15 +4647,525 @@ public final class Mc264HooksTest {
         }
     }
 
+    private static final Map<String, List<String[]>> CONTAINER_MIRROR_HOOKS = Map.ofEntries(
+        Map.entry(Mc264Hooks.CLS_BASE_CONTAINER_BLOCK_ENTITY, List.of(
+            new String[] { "removeItemNoUpdate", "(I)Lnet/minecraft/world/item/ItemStack;" },
+            new String[] { "clearContent", "()V" }
+        )),
+        Map.entry(Mc264Hooks.CLS_ABSTRACT_FURNACE_BLOCK_ENTITY, List.<String[]>of(
+            new String[] { "setItem", "(ILnet/minecraft/world/item/ItemStack;)V" }
+        )),
+        Map.entry(Mc264Hooks.CLS_HOPPER_BLOCK_ENTITY, List.of(
+            new String[] { "setItem", "(ILnet/minecraft/world/item/ItemStack;)V" },
+            new String[] { "removeItem", "(II)Lnet/minecraft/world/item/ItemStack;" }
+        )),
+        Map.entry(Mc264Hooks.CLS_DISPENSER_BLOCK_ENTITY, List.<String[]>of(
+            new String[] { "insertItem", "(Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/item/ItemStack;" }
+        )),
+        Map.entry(Mc264Hooks.CLS_CHISELED_BOOKSHELF_BLOCK_ENTITY, List.of(
+            new String[] { "setItem", "(ILnet/minecraft/world/item/ItemStack;)V" },
+            new String[] { "removeItem", "(II)Lnet/minecraft/world/item/ItemStack;" }
+        )),
+        Map.entry(Mc264Hooks.CLS_LIST_BACKED_CONTAINER, List.of(
+            new String[] { "setItemNoUpdate", "(ILnet/minecraft/world/item/ItemStack;)V" },
+            new String[] { "removeItemNoUpdate", "(I)Lnet/minecraft/world/item/ItemStack;" },
+            new String[] { "clearContent", "()V" }
+        )),
+        Map.entry(Mc264Hooks.CLS_DECORATED_POT_BLOCK_ENTITY, List.of(
+            new String[] { "setTheItem", "(Lnet/minecraft/world/item/ItemStack;)V" },
+            new String[] { "splitTheItem", "(I)Lnet/minecraft/world/item/ItemStack;" }
+        )),
+        Map.entry(Mc264Hooks.CLS_JUKEBOX_BLOCK_ENTITY, List.<String[]>of(
+            new String[] { "setTheItem", "(Lnet/minecraft/world/item/ItemStack;)V" }
+        ))
+    );
+
+    private static int countMethodCallsNamed(byte[] classBytes, String methodName, String methodDesc, String callee) {
+        int count = 0;
+        for (java.lang.classfile.MethodModel mm : ClassFile.of().parse(classBytes).methods()) {
+            if (!methodName.equals(mm.methodName().stringValue())
+                || !methodDesc.equals(mm.methodType().stringValue())
+                || mm.code().isEmpty()) {
+                continue;
+            }
+            for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                if (el instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                    && callee.equals(ii.name().stringValue())) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Verifies every return instruction in {@code methodName+methodDesc} is immediately preceded by
+     * {@code aload_0; invokestatic Mc264Adapter.onContainerBlockEntityChanged(Container)} with no
+     * intervening branch {@code LabelTarget}, and that vanilla {@code setChanged} call counts are unchanged.
+     */
+    private static void verifyContainerDirtyTail(
+        String internal, byte[] raw, byte[] patched, String methodName, String methodDesc
+    ) {
+        int rawSetChanged = countMethodCallsNamed(raw, methodName, methodDesc, "setChanged");
+        int patchedSetChanged = countMethodCallsNamed(patched, methodName, methodDesc, "setChanged");
+        check(patchedSetChanged == rawSetChanged,
+            "patched " + internal + "." + methodName + " preserves vanilla setChanged count ("
+                + rawSetChanged + " vs " + patchedSetChanged + ")");
+        boolean found = false;
+        int returns = 0;
+        for (java.lang.classfile.MethodModel mm : ClassFile.of().parse(patched).methods()) {
+            if (!methodName.equals(mm.methodName().stringValue())
+                || !methodDesc.equals(mm.methodType().stringValue())
+                || mm.code().isEmpty()) {
+                continue;
+            }
+            found = true;
+            java.lang.classfile.CodeElement prev2 = null;
+            java.lang.classfile.CodeElement prev1 = null;
+            for (java.lang.classfile.CodeElement el : mm.code().get()) {
+                if (!(el instanceof java.lang.classfile.Instruction)
+                    && !(el instanceof java.lang.classfile.instruction.LabelTarget)) {
+                    continue;
+                }
+                if (el instanceof java.lang.classfile.instruction.ReturnInstruction) {
+                    returns++;
+                    boolean okInvoke = prev1 instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                        && Mc264Hooks.ADAPTER.equals(ii.owner().asInternalName())
+                        && "onContainerBlockEntityChanged".equals(ii.name().stringValue())
+                        && Mc264Hooks.DESC_CONTAINER_CHANGED.equals(ii.type().stringValue());
+                    boolean okLoadThis = prev2 instanceof java.lang.classfile.instruction.LoadInstruction li
+                        && li.slot() == 0;
+                    check(okInvoke && okLoadThis,
+                        "patched " + internal + "." + methodName + methodDesc
+                            + " calls onContainerBlockEntityChanged(this) directly before every return (no bypass label)");
+                }
+                prev2 = prev1;
+                prev1 = el;
+            }
+        }
+        check(found && returns > 0,
+            "patched " + internal + "." + methodName + methodDesc + " exists and has >=1 return");
+    }
+
+    private static Map<String, byte[]> buildContainerMirrorBaseStubs() {
+        int pub = ClassFile.ACC_PUBLIC;
+        int pubStatic = pub | ClassFile.ACC_STATIC;
+        ClassFile cf = ClassFile.of();
+        ClassDesc cdCont = ClassDesc.ofInternalName("net/minecraft/world/Container");
+        ClassDesc cdLvl = ClassDesc.ofInternalName("net/minecraft/world/level/Level");
+        ClassDesc cdSrvLvl = ClassDesc.ofInternalName("net/minecraft/server/level/ServerLevel");
+        ClassDesc cdStack = ClassDesc.ofInternalName("net/minecraft/world/item/ItemStack");
+        ClassDesc cdNnl = ClassDesc.ofInternalName("net/minecraft/core/NonNullList");
+        ClassDesc cdBe = ClassDesc.ofInternalName(Mc264Hooks.CLS_BLOCK_ENTITY);
+        ClassDesc cdAd = ClassDesc.ofInternalName(Mc264Hooks.ADAPTER);
+        ClassDesc cdArrList = ClassDesc.of("java.util.ArrayList");
+        Map<String, byte[]> map = new HashMap<>();
+
+        map.put("net.minecraft.world.Container", cf.build(cdCont, cb ->
+            cb.withFlags(pub | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT)));
+        map.put("net.minecraft.world.level.Level", cf.build(cdLvl, cb -> {
+            cb.withFlags(pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void), pub, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void)).return_());
+        }));
+        map.put("net.minecraft.server.level.ServerLevel", cf.build(cdSrvLvl, cb -> {
+            cb.withFlags(pub).withSuperclass(cdLvl);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void), pub, c ->
+                c.aload(0).invokespecial(cdLvl, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void)).return_());
+        }));
+        map.put("net.minecraft.core.NonNullList", cf.build(cdNnl, cb -> {
+            cb.withFlags(pub).withSuperclass(cdArrList);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void), pub, c ->
+                c.aload(0).invokespecial(cdArrList, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void)).return_());
+        }));
+        map.put("net.minecraft.world.item.ItemStack", cf.build(cdStack, cb -> {
+            cb.withFlags(pub);
+            cb.withField("id", ConstantDescs.CD_int, pub);
+            cb.withField("count", ConstantDescs.CD_int, pub);
+            cb.withMethodBody("<init>",
+                MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int, ConstantDescs.CD_int), pub, c -> {
+                    c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void));
+                    c.aload(0).iload(1).putfield(cdStack, "id", ConstantDescs.CD_int);
+                    c.aload(0).iload(2).putfield(cdStack, "count", ConstantDescs.CD_int);
+                    c.return_();
+                });
+            cb.withMethodBody("isEmpty", MethodTypeDesc.of(ConstantDescs.CD_boolean), pub, c -> {
+                java.lang.classfile.Label yes = c.newLabel();
+                c.aload(0).getfield(cdStack, "id", ConstantDescs.CD_int).ifeq(yes);
+                c.aload(0).getfield(cdStack, "count", ConstantDescs.CD_int).ifle(yes);
+                c.iconst_0().ireturn();
+                c.labelBinding(yes).iconst_1().ireturn();
+            });
+            cb.withMethodBody("isSameItemSameComponents",
+                MethodTypeDesc.of(ConstantDescs.CD_boolean, cdStack, cdStack), pubStatic, c -> {
+                    java.lang.classfile.Label no = c.newLabel();
+                    c.aload(0).getfield(cdStack, "id", ConstantDescs.CD_int);
+                    c.aload(1).getfield(cdStack, "id", ConstantDescs.CD_int);
+                    c.if_icmpne(no);
+                    c.iconst_1().ireturn();
+                    c.labelBinding(no).iconst_0().ireturn();
+                });
+            cb.withMethodBody("limitSize", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int), pub, c -> {
+                java.lang.classfile.Label ok = c.newLabel();
+                c.aload(0).getfield(cdStack, "count", ConstantDescs.CD_int).iload(1).if_icmple(ok);
+                c.aload(0).iload(1).putfield(cdStack, "count", ConstantDescs.CD_int);
+                c.labelBinding(ok).return_();
+            });
+        }));
+        map.put(Mc264Hooks.CLS_BLOCK_ENTITY.replace('/', '.'), cf.build(cdBe, cb -> {
+            cb.withFlags(pub);
+            cb.withField("level", cdLvl, pub);
+            cb.withField("setChangedCalls", ConstantDescs.CD_int, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void), pub, c ->
+                c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void)).return_());
+            cb.withMethodBody("setChanged", MethodTypeDesc.of(ConstantDescs.CD_void), pub, c -> {
+                c.aload(0).aload(0).getfield(cdBe, "setChangedCalls", ConstantDescs.CD_int)
+                    .iconst_1().iadd().putfield(cdBe, "setChangedCalls", ConstantDescs.CD_int);
+                c.return_();
+            });
+        }));
+        map.put("com.marrow.mc264.Mc264Adapter", cf.build(cdAd, cb -> {
+            cb.withFlags(pub);
+            cb.withField("dirtyCalls", ConstantDescs.CD_int, pubStatic);
+            cb.withField("lastContainer", cdCont, pubStatic);
+            cb.withMethodBody("onContainerBlockEntityChanged",
+                MethodTypeDesc.of(ConstantDescs.CD_void, cdCont), pubStatic, c -> {
+                    c.getstatic(cdAd, "dirtyCalls", ConstantDescs.CD_int).iconst_1().iadd()
+                        .putstatic(cdAd, "dirtyCalls", ConstantDescs.CD_int);
+                    c.aload(0).putstatic(cdAd, "lastContainer", cdCont);
+                    c.return_();
+                });
+        }));
+        return map;
+    }
+
+    private static void exerciseFurnaceSetItem(ClassLoader cl, String label) throws Exception {
+        Class<?> stackCls = cl.loadClass("net.minecraft.world.item.ItemStack");
+        Class<?> srvLvlCls = cl.loadClass("net.minecraft.server.level.ServerLevel");
+        Class<?> nnlCls = cl.loadClass("net.minecraft.core.NonNullList");
+        Class<?> furnCls = cl.loadClass(Mc264Hooks.CLS_ABSTRACT_FURNACE_BLOCK_ENTITY.replace('/', '.'));
+        Class<?> adCls = cl.loadClass("com.marrow.mc264.Mc264Adapter");
+        var stackCtor = stackCls.getConstructor(int.class, int.class);
+        Object empty = stackCtor.newInstance(0, 0);
+        Object ironOre1 = stackCtor.newInstance(1, 1);
+        Object ironOre8 = stackCtor.newInstance(1, 8);
+        Object coal4 = stackCtor.newInstance(2, 4);
+        Object ironIngot4 = stackCtor.newInstance(3, 4);
+        Object goldOre1 = stackCtor.newInstance(4, 1);
+
+        Object furnace = furnCls.getConstructor().newInstance();
+        @SuppressWarnings("unchecked")
+        List<Object> items = (List<Object>) nnlCls.getConstructor().newInstance();
+        items.add(empty);
+        items.add(empty);
+        items.add(empty);
+        furnCls.getField("items").set(furnace, items);
+        furnCls.getField("level").set(furnace, srvLvlCls.getConstructor().newInstance());
+
+        Method setItem = furnCls.getMethod("setItem", int.class, stackCls);
+        var dirtyField = adCls.getField("dirtyCalls");
+        var lastField = adCls.getField("lastContainer");
+        var vanillaField = furnCls.getField("setChangedCalls");
+        dirtyField.setInt(null, 0);
+        lastField.set(null, null);
+
+        // Slot 0 new item: vanilla calls setChanged() once, hook also fires once (deduped in SyncTracker).
+        setItem.invoke(furnace, 0, ironOre1);
+        check(vanillaField.getInt(furnace) == 1 && dirtyField.getInt(null) == 1 && lastField.get(null) == furnace,
+            label + " furnace slot 0 new item fires hook and vanilla setChanged");
+        // Slot 0 same-item count change: vanilla skips setChanged(), hook MUST still fire.
+        setItem.invoke(furnace, 0, ironOre8);
+        check(vanillaField.getInt(furnace) == 1 && dirtyField.getInt(null) == 2 && items.get(0) == ironOre8,
+            label + " furnace slot 0 same-item count change fires hook without calling vanilla setChanged");
+        // Slot 1 (fuel): vanilla skips setChanged(), hook MUST still fire.
+        setItem.invoke(furnace, 1, coal4);
+        check(vanillaField.getInt(furnace) == 1 && dirtyField.getInt(null) == 3 && items.get(1) == coal4,
+            label + " furnace slot 1 (fuel) fires hook without calling vanilla setChanged");
+        // Slot 2 (output): vanilla skips setChanged(), hook MUST still fire.
+        setItem.invoke(furnace, 2, ironIngot4);
+        check(vanillaField.getInt(furnace) == 1 && dirtyField.getInt(null) == 4 && items.get(2) == ironIngot4,
+            label + " furnace slot 2 (output) fires hook without calling vanilla setChanged");
+        // Slot 0 cleared to empty: vanilla calls setChanged(), hook fires.
+        setItem.invoke(furnace, 0, empty);
+        check(vanillaField.getInt(furnace) == 2 && dirtyField.getInt(null) == 5 && items.get(0) == empty,
+            label + " furnace slot 0 clear fires hook and vanilla setChanged");
+        // Detached furnace (level == null): vanilla skips setChanged(), hook fires without throwing.
+        furnCls.getField("level").set(furnace, null);
+        setItem.invoke(furnace, 0, goldOre1);
+        check(vanillaField.getInt(furnace) == 2 && dirtyField.getInt(null) == 6 && items.get(0) == goldOre1,
+            label + " furnace slot 0 with null level fires hook safely without calling vanilla setChanged");
+    }
+
+    private static void testRealFurnaceSetItemExecution(byte[] patchedFurnace, String label) throws Exception {
+        java.lang.classfile.MethodModel realSetItem = null;
+        for (java.lang.classfile.MethodModel mm : ClassFile.of().parse(patchedFurnace).methods()) {
+            if ("setItem".equals(mm.methodName().stringValue())
+                && "(ILnet/minecraft/world/item/ItemStack;)V".equals(mm.methodType().stringValue())) {
+                realSetItem = mm;
+                break;
+            }
+        }
+        check(realSetItem != null, label + " patched 26.4.1 AbstractFurnaceBlockEntity has setItem");
+        final java.lang.classfile.MethodModel setItemModel = realSetItem;
+
+        int pub = ClassFile.ACC_PUBLIC;
+        Map<String, byte[]> map = buildContainerMirrorBaseStubs();
+        ClassDesc cdCont = ClassDesc.ofInternalName("net/minecraft/world/Container");
+        ClassDesc cdBe = ClassDesc.ofInternalName(Mc264Hooks.CLS_BLOCK_ENTITY);
+        ClassDesc cdFurn = ClassDesc.ofInternalName(Mc264Hooks.CLS_ABSTRACT_FURNACE_BLOCK_ENTITY);
+        ClassDesc cdNnl = ClassDesc.ofInternalName("net/minecraft/core/NonNullList");
+        ClassDesc cdStack = ClassDesc.ofInternalName("net/minecraft/world/item/ItemStack");
+        ClassDesc cdSrvLvl = ClassDesc.ofInternalName("net/minecraft/server/level/ServerLevel");
+        ClassHierarchyResolver resolver = resolverForByteMap(map);
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        byte[] harness = cf.build(cdFurn, cb -> {
+            cb.withFlags(pub).withSuperclass(cdBe).withInterfaceSymbols(cdCont);
+            cb.withField("items", cdNnl, pub);
+            cb.withField("cookingTotalTime", ConstantDescs.CD_int, pub);
+            cb.withField("cookingTimer", ConstantDescs.CD_int, pub);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void), pub, c ->
+                c.aload(0).invokespecial(cdBe, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void)).return_());
+            cb.withMethodBody("getMaxStackSize", MethodTypeDesc.of(ConstantDescs.CD_int, cdStack), pub, c ->
+                c.bipush(64).ireturn());
+            cb.withMethodBody("getTotalCookTime",
+                MethodTypeDesc.of(ConstantDescs.CD_int, cdSrvLvl, cdFurn),
+                pub | ClassFile.ACC_STATIC, c -> c.sipush(200).ireturn());
+            cb.transformMethod(setItemModel, java.lang.classfile.MethodTransform.ACCEPT_ALL);
+        });
+        map.put(Mc264Hooks.CLS_ABSTRACT_FURNACE_BLOCK_ENTITY.replace('/', '.'), harness);
+        ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+        exerciseFurnaceSetItem(cl, label);
+    }
+
+    private static void testContainerMirrorHooksSynthetic() throws Exception {
+        int pub = ClassFile.ACC_PUBLIC;
+        ClassDesc cdCont = ClassDesc.ofInternalName("net/minecraft/world/Container");
+        ClassDesc cdBe = ClassDesc.ofInternalName(Mc264Hooks.CLS_BLOCK_ENTITY);
+        ClassDesc cdBase = ClassDesc.ofInternalName(Mc264Hooks.CLS_BASE_CONTAINER_BLOCK_ENTITY);
+        ClassDesc cdFurn = ClassDesc.ofInternalName(Mc264Hooks.CLS_ABSTRACT_FURNACE_BLOCK_ENTITY);
+        ClassDesc cdHop = ClassDesc.ofInternalName(Mc264Hooks.CLS_HOPPER_BLOCK_ENTITY);
+        ClassDesc cdDisp = ClassDesc.ofInternalName(Mc264Hooks.CLS_DISPENSER_BLOCK_ENTITY);
+        ClassDesc cdBook = ClassDesc.ofInternalName(Mc264Hooks.CLS_CHISELED_BOOKSHELF_BLOCK_ENTITY);
+        ClassDesc cdLbc = ClassDesc.ofInternalName(Mc264Hooks.CLS_LIST_BACKED_CONTAINER);
+        ClassDesc cdShelf = ClassDesc.ofInternalName("net/minecraft/world/level/block/entity/ShelfStub");
+        ClassDesc cdPot = ClassDesc.ofInternalName(Mc264Hooks.CLS_DECORATED_POT_BLOCK_ENTITY);
+        ClassDesc cdJuke = ClassDesc.ofInternalName(Mc264Hooks.CLS_JUKEBOX_BLOCK_ENTITY);
+        ClassDesc cdStack = ClassDesc.ofInternalName("net/minecraft/world/item/ItemStack");
+        ClassDesc cdNnl = ClassDesc.ofInternalName("net/minecraft/core/NonNullList");
+        ClassDesc cdLvl = ClassDesc.ofInternalName("net/minecraft/world/level/Level");
+        ClassDesc cdSrvLvl = ClassDesc.ofInternalName("net/minecraft/server/level/ServerLevel");
+        MethodTypeDesc mVoid = MethodTypeDesc.of(ConstantDescs.CD_void);
+        MethodTypeDesc mSetItem = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int, cdStack);
+        MethodTypeDesc mRem1 = MethodTypeDesc.of(cdStack, ConstantDescs.CD_int);
+        MethodTypeDesc mRem2 = MethodTypeDesc.of(cdStack, ConstantDescs.CD_int, ConstantDescs.CD_int);
+        MethodTypeDesc mSetOne = MethodTypeDesc.of(ConstantDescs.CD_void, cdStack);
+        MethodTypeDesc mInsert = MethodTypeDesc.of(cdStack, cdStack);
+
+        for (boolean ded : new boolean[] { true, false }) {
+            Map<String, byte[]> map = buildContainerMirrorBaseStubs();
+            ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolverForByteMap(map)));
+
+            map.put(Mc264Hooks.CLS_BASE_CONTAINER_BLOCK_ENTITY.replace('/', '.'), cf.build(cdBase, cb -> {
+                cb.withFlags(pub).withSuperclass(cdBe).withInterfaceSymbols(cdCont);
+                cb.withField("held", cdStack, pub);
+                cb.withMethodBody("<init>", mVoid, pub, c -> c.aload(0).invokespecial(cdBe, "<init>", mVoid).return_());
+                cb.withMethodBody("removeItemNoUpdate", mRem1, pub, c ->
+                    c.aload(0).getfield(cdBase, "held", cdStack).areturn());
+                cb.withMethodBody("clearContent", mVoid, pub, c ->
+                    c.aload(0).aconst_null().putfield(cdBase, "held", cdStack).return_());
+            }));
+            // Mirrors 26.4.1 AbstractFurnaceBlockEntity.setItem: calls setChanged() only when
+            // slot == 0 && !(non-empty && sameItem) && level instanceof ServerLevel.
+            map.put(Mc264Hooks.CLS_ABSTRACT_FURNACE_BLOCK_ENTITY.replace('/', '.'), cf.build(cdFurn, cb -> {
+                cb.withFlags(pub).withSuperclass(cdBase);
+                cb.withField("items", cdNnl, pub);
+                cb.withMethodBody("<init>", mVoid, pub, c -> c.aload(0).invokespecial(cdBase, "<init>", mVoid).return_());
+                cb.withMethodBody("setItem", mSetItem, pub, c -> {
+                    java.lang.classfile.Label notSame = c.newLabel();
+                    java.lang.classfile.Label afterSame = c.newLabel();
+                    java.lang.classfile.Label done = c.newLabel();
+                    c.aload(0).getfield(cdFurn, "items", cdNnl).iload(1)
+                        .invokevirtual(cdNnl, "get", MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_int))
+                        .checkcast(cdStack).astore(3);
+                    c.aload(2).invokevirtual(cdStack, "isEmpty", MethodTypeDesc.of(ConstantDescs.CD_boolean)).ifne(notSame);
+                    c.aload(3).aload(2).invokestatic(cdStack, "isSameItemSameComponents",
+                        MethodTypeDesc.of(ConstantDescs.CD_boolean, cdStack, cdStack)).ifeq(notSame);
+                    c.iconst_1().goto_(afterSame);
+                    c.labelBinding(notSame).iconst_0();
+                    c.labelBinding(afterSame).istore(4);
+                    c.aload(0).getfield(cdFurn, "items", cdNnl).iload(1).aload(2)
+                        .invokevirtual(cdNnl, "set",
+                            MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_int, ConstantDescs.CD_Object))
+                        .pop();
+                    c.iload(1).ifne(done);
+                    c.iload(4).ifne(done);
+                    c.aload(0).getfield(cdBe, "level", cdLvl).instanceOf(cdSrvLvl).ifeq(done);
+                    c.aload(0).invokevirtual(cdFurn, "setChanged", mVoid);
+                    c.labelBinding(done).return_();
+                });
+            }));
+            map.put(Mc264Hooks.CLS_HOPPER_BLOCK_ENTITY.replace('/', '.'), cf.build(cdHop, cb -> {
+                cb.withFlags(pub).withSuperclass(cdBase);
+                cb.withMethodBody("<init>", mVoid, pub, c -> c.aload(0).invokespecial(cdBase, "<init>", mVoid).return_());
+                cb.withMethodBody("setItem", mSetItem, pub, c ->
+                    c.aload(0).aload(2).putfield(cdBase, "held", cdStack).return_());
+                cb.withMethodBody("removeItem", mRem2, pub, c ->
+                    c.aload(0).getfield(cdBase, "held", cdStack).areturn());
+            }));
+            map.put(Mc264Hooks.CLS_DISPENSER_BLOCK_ENTITY.replace('/', '.'), cf.build(cdDisp, cb -> {
+                cb.withFlags(pub).withSuperclass(cdBase);
+                cb.withMethodBody("<init>", mVoid, pub, c -> c.aload(0).invokespecial(cdBase, "<init>", mVoid).return_());
+                cb.withMethodBody("insertItem", mInsert, pub, c -> c.aload(1).areturn());
+            }));
+            map.put(Mc264Hooks.CLS_LIST_BACKED_CONTAINER.replace('/', '.'), cf.build(cdLbc, cb -> {
+                cb.withFlags(pub | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT).withInterfaceSymbols(cdCont);
+                cb.withMethod("peek", MethodTypeDesc.of(cdStack), pub | ClassFile.ACC_ABSTRACT, mb -> {});
+                cb.withMethodBody("setItemNoUpdate", mSetItem, pub, c -> c.return_());
+                cb.withMethodBody("removeItemNoUpdate", mRem1, pub, c ->
+                    c.aload(0).invokeinterface(cdLbc, "peek", MethodTypeDesc.of(cdStack)).areturn());
+                cb.withMethodBody("clearContent", mVoid, pub, c -> c.return_());
+            }));
+            map.put("net.minecraft.world.level.block.entity.ShelfStub", cf.build(cdShelf, cb -> {
+                cb.withFlags(pub).withSuperclass(cdBe).withInterfaceSymbols(cdLbc);
+                cb.withField("held", cdStack, pub);
+                cb.withMethodBody("<init>", mVoid, pub, c -> c.aload(0).invokespecial(cdBe, "<init>", mVoid).return_());
+                cb.withMethodBody("peek", MethodTypeDesc.of(cdStack), pub, c ->
+                    c.aload(0).getfield(cdShelf, "held", cdStack).areturn());
+            }));
+            map.put(Mc264Hooks.CLS_CHISELED_BOOKSHELF_BLOCK_ENTITY.replace('/', '.'), cf.build(cdBook, cb -> {
+                cb.withFlags(pub).withSuperclass(cdBe).withInterfaceSymbols(cdLbc);
+                cb.withField("held", cdStack, pub);
+                cb.withMethodBody("<init>", mVoid, pub, c -> c.aload(0).invokespecial(cdBe, "<init>", mVoid).return_());
+                cb.withMethodBody("peek", MethodTypeDesc.of(cdStack), pub, c ->
+                    c.aload(0).getfield(cdBook, "held", cdStack).areturn());
+                cb.withMethodBody("setItem", mSetItem, pub, c ->
+                    c.aload(0).aload(2).putfield(cdBook, "held", cdStack).return_());
+                cb.withMethodBody("removeItem", mRem2, pub, c ->
+                    c.aload(0).getfield(cdBook, "held", cdStack).areturn());
+            }));
+            map.put(Mc264Hooks.CLS_DECORATED_POT_BLOCK_ENTITY.replace('/', '.'), cf.build(cdPot, cb -> {
+                cb.withFlags(pub).withSuperclass(cdBe).withInterfaceSymbols(cdCont);
+                cb.withField("held", cdStack, pub);
+                cb.withMethodBody("<init>", mVoid, pub, c -> c.aload(0).invokespecial(cdBe, "<init>", mVoid).return_());
+                cb.withMethodBody("setTheItem", mSetOne, pub, c ->
+                    c.aload(0).aload(1).putfield(cdPot, "held", cdStack).return_());
+                cb.withMethodBody("splitTheItem", mRem1, pub, c ->
+                    c.aload(0).getfield(cdPot, "held", cdStack).areturn());
+            }));
+            map.put(Mc264Hooks.CLS_JUKEBOX_BLOCK_ENTITY.replace('/', '.'), cf.build(cdJuke, cb -> {
+                cb.withFlags(pub).withSuperclass(cdBe).withInterfaceSymbols(cdCont);
+                cb.withField("held", cdStack, pub);
+                cb.withMethodBody("<init>", mVoid, pub, c -> c.aload(0).invokespecial(cdBe, "<init>", mVoid).return_());
+                cb.withMethodBody("setTheItem", mSetOne, pub, c ->
+                    c.aload(0).aload(1).putfield(cdJuke, "held", cdStack).return_());
+            }));
+
+            ClassHierarchyResolver resolver = resolverForByteMap(map);
+            for (var entry : CONTAINER_MIRROR_HOOKS.entrySet()) {
+                String internal = entry.getKey();
+                String name = internal.replace('/', '.');
+                byte[] raw = map.get(name);
+                byte[] patched = Mc264Hooks.patchClass(internal, raw, ded, resolver);
+                check(patched != null && patched.length > 0, "patched synthetic " + internal + " ded=" + ded);
+                List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
+                check(errs.isEmpty(), "verified synthetic " + internal + " ded=" + ded + ": " + errs);
+                for (String[] sig : entry.getValue()) {
+                    verifyContainerDirtyTail(internal, raw, patched, sig[0], sig[1]);
+                }
+                map.put(name, patched);
+            }
+
+            ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+            exerciseFurnaceSetItem(cl, "synthetic(ded=" + ded + ")");
+
+            Class<?> stackCls = cl.loadClass("net.minecraft.world.item.ItemStack");
+            Class<?> adCls = cl.loadClass("com.marrow.mc264.Mc264Adapter");
+            var dirtyField = adCls.getField("dirtyCalls");
+            var lastField = adCls.getField("lastContainer");
+            Object sample = stackCls.getConstructor(int.class, int.class).newInstance(9, 3);
+            dirtyField.setInt(null, 0);
+            int expected = 0;
+
+            Class<?> baseCls = cl.loadClass(Mc264Hooks.CLS_BASE_CONTAINER_BLOCK_ENTITY.replace('/', '.'));
+            Object base = baseCls.getConstructor().newInstance();
+            baseCls.getField("held").set(base, sample);
+            check(baseCls.getMethod("removeItemNoUpdate", int.class).invoke(base, 0) == sample
+                    && dirtyField.getInt(null) == ++expected && lastField.get(null) == base,
+                "BaseContainerBlockEntity.removeItemNoUpdate fires hook and preserves return value");
+            baseCls.getMethod("clearContent").invoke(base);
+            check(dirtyField.getInt(null) == ++expected && lastField.get(null) == base
+                    && baseCls.getField("setChangedCalls").getInt(base) == 0,
+                "BaseContainerBlockEntity.clearContent fires hook without vanilla setChanged");
+
+            Class<?> hopCls = cl.loadClass(Mc264Hooks.CLS_HOPPER_BLOCK_ENTITY.replace('/', '.'));
+            Object hop = hopCls.getConstructor().newInstance();
+            hopCls.getMethod("setItem", int.class, stackCls).invoke(hop, 0, sample);
+            check(dirtyField.getInt(null) == ++expected && lastField.get(null) == hop,
+                "HopperBlockEntity.setItem fires hook");
+            check(hopCls.getMethod("removeItem", int.class, int.class).invoke(hop, 0, 1) == sample
+                    && dirtyField.getInt(null) == ++expected && lastField.get(null) == hop
+                    && hopCls.getField("setChangedCalls").getInt(hop) == 0,
+                "HopperBlockEntity.removeItem fires hook and preserves return value");
+
+            Class<?> dispCls = cl.loadClass(Mc264Hooks.CLS_DISPENSER_BLOCK_ENTITY.replace('/', '.'));
+            Object disp = dispCls.getConstructor().newInstance();
+            check(dispCls.getMethod("insertItem", stackCls).invoke(disp, sample) == sample
+                    && dirtyField.getInt(null) == ++expected && lastField.get(null) == disp
+                    && dispCls.getField("setChangedCalls").getInt(disp) == 0,
+                "DispenserBlockEntity.insertItem fires hook and preserves return value");
+
+            Class<?> bookCls = cl.loadClass(Mc264Hooks.CLS_CHISELED_BOOKSHELF_BLOCK_ENTITY.replace('/', '.'));
+            Object book = bookCls.getConstructor().newInstance();
+            bookCls.getMethod("setItem", int.class, stackCls).invoke(book, 2, sample);
+            check(dirtyField.getInt(null) == ++expected && lastField.get(null) == book,
+                "ChiseledBookShelfBlockEntity.setItem fires hook");
+            check(bookCls.getMethod("removeItem", int.class, int.class).invoke(book, 2, 1) == sample
+                    && dirtyField.getInt(null) == ++expected && lastField.get(null) == book
+                    && bookCls.getField("setChangedCalls").getInt(book) == 0,
+                "ChiseledBookShelfBlockEntity.removeItem fires hook and preserves return value");
+
+            Class<?> shelfCls = cl.loadClass("net.minecraft.world.level.block.entity.ShelfStub");
+            Object shelf = shelfCls.getConstructor().newInstance();
+            shelfCls.getField("held").set(shelf, sample);
+            shelfCls.getMethod("setItemNoUpdate", int.class, stackCls).invoke(shelf, 0, sample);
+            check(dirtyField.getInt(null) == ++expected && lastField.get(null) == shelf,
+                "ListBackedContainer.setItemNoUpdate fires hook");
+            check(shelfCls.getMethod("removeItemNoUpdate", int.class).invoke(shelf, 0) == sample
+                    && dirtyField.getInt(null) == ++expected && lastField.get(null) == shelf,
+                "ListBackedContainer.removeItemNoUpdate fires hook and preserves return value");
+            shelfCls.getMethod("clearContent").invoke(shelf);
+            check(dirtyField.getInt(null) == ++expected && lastField.get(null) == shelf
+                    && shelfCls.getField("setChangedCalls").getInt(shelf) == 0,
+                "ListBackedContainer.clearContent fires hook without vanilla setChanged");
+
+            Class<?> potCls = cl.loadClass(Mc264Hooks.CLS_DECORATED_POT_BLOCK_ENTITY.replace('/', '.'));
+            Object pot = potCls.getConstructor().newInstance();
+            potCls.getMethod("setTheItem", stackCls).invoke(pot, sample);
+            check(dirtyField.getInt(null) == ++expected && lastField.get(null) == pot,
+                "DecoratedPotBlockEntity.setTheItem fires hook");
+            check(potCls.getMethod("splitTheItem", int.class).invoke(pot, 1) == sample
+                    && dirtyField.getInt(null) == ++expected && lastField.get(null) == pot
+                    && potCls.getField("setChangedCalls").getInt(pot) == 0,
+                "DecoratedPotBlockEntity.splitTheItem fires hook and preserves return value");
+
+            Class<?> jukeCls = cl.loadClass(Mc264Hooks.CLS_JUKEBOX_BLOCK_ENTITY.replace('/', '.'));
+            Object juke = jukeCls.getConstructor().newInstance();
+            jukeCls.getMethod("setTheItem", stackCls).invoke(juke, sample);
+            check(dirtyField.getInt(null) == ++expected && lastField.get(null) == juke
+                    && jukeCls.getField("setChangedCalls").getInt(juke) == 0,
+                "JukeboxBlockEntity.setTheItem fires hook without vanilla setChanged");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 23, "expected 23 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 52,
-            "expected 52 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 53,
-            "expected 53 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 54, "expected 54 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 31, "expected 31 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 60,
+            "expected 60 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 61,
+            "expected 61 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 62, "expected 62 client target classes, got " + clientTargets.size());
         for (String cls : List.of(
             Mc264Hooks.CLS_ENTITY,
             Mc264Hooks.CLS_SERVER_PLAYER,
@@ -4800,7 +5328,23 @@ public final class Mc264HooksTest {
                     && hook.point() == ClassFileHooker.Point.TAIL
                     && hook.targetName().equals("onBlockEntityLoaded")),
                 "hooks BlockEntity.loadWithComponents tail (ded=" + ded + ")");
+            for (var entry : CONTAINER_MIRROR_HOOKS.entrySet()) {
+                String cls = entry.getKey();
+                check(Mc264Hooks.isTargetClass(cls, ded), "targets " + cls + " (ded=" + ded + ")");
+                List<ClassFileHooker.Hook> hooks = Mc264Hooks.hooksFor(cls, ded);
+                for (String[] sig : entry.getValue()) {
+                    check(hooks.stream().anyMatch(hook ->
+                        hook.methodName().equals(sig[0])
+                            && hook.methodDesc().equals(sig[1])
+                            && hook.point() == ClassFileHooker.Point.TAIL
+                            && hook.targetOwner().equals(Mc264Hooks.ADAPTER)
+                            && hook.targetName().equals("onContainerBlockEntityChanged")
+                            && hook.targetDesc().equals(Mc264Hooks.DESC_CONTAINER_CHANGED)),
+                        "hooks " + cls + "." + sig[0] + sig[1] + " tail (ded=" + ded + ")");
+                }
+            }
         }
+        testContainerMirrorHooksSynthetic();
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE, true).stream().anyMatch(hook ->
             hook.methodName().equals("destroyBlock")
                 && hook.point() == ClassFileHooker.Point.HEAD_VETO
@@ -5243,12 +5787,23 @@ public final class Mc264HooksTest {
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ToastManager");
                     }
+                    List<String[]> containerSigs = CONTAINER_MIRROR_HOOKS.get(internal);
+                    if (containerSigs != null) {
+                        for (String[] sig : containerSigs) {
+                            verifyContainerDirtyTail(internal, raw, patched, sig[0], sig[1]);
+                        }
+                        if (Mc264Hooks.CLS_ABSTRACT_FURNACE_BLOCK_ENTITY.equals(internal)) {
+                            testRealFurnaceSetItemExecution(patched, "real-26.4.1(client)");
+                        }
+                    }
                     if (Mc264Hooks.CLS_ENTITY.equals(internal)
                         || Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)
                         || Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE.equals(internal)
                         || Mc264Hooks.CLS_SERVER.equals(internal)
                         || Mc264Hooks.CLS_ENTITY_STORAGE.equals(internal)
                         || Mc264Hooks.CLS_LEVEL_CHUNK.equals(internal)
+                        || Mc264Hooks.CLS_BLOCK_ENTITY.equals(internal)
+                        || containerSigs != null
                         || Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS.equals(internal)
                         || Mc264Hooks.CLS_ORE_FEATURE.equals(internal)) {
                         byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
@@ -5257,6 +5812,14 @@ public final class Mc264HooksTest {
                             .filter(e -> !baseline.contains(String.valueOf(e.getMessage()).replaceAll(" @\\d+", " @*")))
                             .toList();
                         check(srvErrs.isEmpty(), "server ClassFile.verify introduced errors in " + internal + ": " + srvErrs);
+                        if (containerSigs != null) {
+                            for (String[] sig : containerSigs) {
+                                verifyContainerDirtyTail(internal, raw, srvPatched, sig[0], sig[1]);
+                            }
+                            if (Mc264Hooks.CLS_ABSTRACT_FURNACE_BLOCK_ENTITY.equals(internal)) {
+                                testRealFurnaceSetItemExecution(srvPatched, "real-26.4.1(server)");
+                            }
+                        }
                     }
                     verified++;
                 }

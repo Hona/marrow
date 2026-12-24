@@ -48,6 +48,22 @@ public final class Mc264Hooks {
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
     public static final String CLS_LEVEL_CHUNK = "net/minecraft/world/level/chunk/LevelChunk";
     public static final String CLS_BLOCK_ENTITY = "net/minecraft/world/level/block/entity/BlockEntity";
+    public static final String CLS_BASE_CONTAINER_BLOCK_ENTITY =
+        "net/minecraft/world/level/block/entity/BaseContainerBlockEntity";
+    public static final String CLS_ABSTRACT_FURNACE_BLOCK_ENTITY =
+        "net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity";
+    public static final String CLS_HOPPER_BLOCK_ENTITY =
+        "net/minecraft/world/level/block/entity/HopperBlockEntity";
+    public static final String CLS_DISPENSER_BLOCK_ENTITY =
+        "net/minecraft/world/level/block/entity/DispenserBlockEntity";
+    public static final String CLS_CHISELED_BOOKSHELF_BLOCK_ENTITY =
+        "net/minecraft/world/level/block/entity/ChiseledBookShelfBlockEntity";
+    public static final String CLS_LIST_BACKED_CONTAINER =
+        "net/minecraft/world/level/block/entity/ListBackedContainer";
+    public static final String CLS_DECORATED_POT_BLOCK_ENTITY =
+        "net/minecraft/world/level/block/entity/DecoratedPotBlockEntity";
+    public static final String CLS_JUKEBOX_BLOCK_ENTITY =
+        "net/minecraft/world/level/block/entity/JukeboxBlockEntity";
     public static final String CLS_SERVER_CHUNK_CACHE = "net/minecraft/server/level/ServerChunkCache";
     public static final String CLS_CHUNK_MAP = "net/minecraft/server/level/ChunkMap";
     public static final String CLS_CLIENT_LEVEL = "net/minecraft/client/multiplayer/ClientLevel";
@@ -126,6 +142,13 @@ public final class Mc264Hooks {
         "(Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"
         + "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;"
         + "ZLnet/minecraft/client/renderer/chunk/ChunkSectionsToRender;ZZ)V";
+
+    public static final String DESC_CONTAINER_CHANGED = "(Lnet/minecraft/world/Container;)V";
+
+    private static Hook containerDirtyTail(String methodName, String methodDesc) {
+        return Hook.tail(methodName, methodDesc, ADAPTER, "onContainerBlockEntityChanged",
+            DESC_CONTAINER_CHANGED, Arg.THIS);
+    }
 
     private static final Map<String, List<Hook>> COMMON_HOOKS = Map.ofEntries(
         Map.entry(CLS_REGISTRY_BUILDER, List.of(
@@ -226,6 +249,48 @@ public final class Mc264Hooks {
                 ADAPTER, "onBlockEntityLoaded",
                 "(Lnet/minecraft/world/level/block/entity/BlockEntity;)V",
                 Arg.THIS)
+        )),
+        // Vanilla Container block-entity slot mutators that can skip BlockEntity.setChanged() in 26.4.1
+        // (for example via /item replace, /item modify, and /loot replace, which call Container.setItem
+        // without setChanged()). Notify Marrow's mirror directly without calling vanilla setChanged().
+        Map.entry(CLS_BASE_CONTAINER_BLOCK_ENTITY, List.of(
+            containerDirtyTail("removeItemNoUpdate", "(I)Lnet/minecraft/world/item/ItemStack;"),
+            containerDirtyTail("clearContent", "()V")
+        )),
+        Map.entry(CLS_ABSTRACT_FURNACE_BLOCK_ENTITY, List.of(
+            // Vanilla only calls setChanged() on slot 0 when the item/components change; fuel (1),
+            // output (2), and same-item slot-0 count changes skip it (furnace, blast furnace, smoker).
+            containerDirtyTail("setItem", "(ILnet/minecraft/world/item/ItemStack;)V")
+        )),
+        Map.entry(CLS_HOPPER_BLOCK_ENTITY, List.of(
+            // Both overrides bypass BaseContainerBlockEntity and never call setChanged().
+            containerDirtyTail("setItem", "(ILnet/minecraft/world/item/ItemStack;)V"),
+            containerDirtyTail("removeItem", "(II)Lnet/minecraft/world/item/ItemStack;")
+        )),
+        Map.entry(CLS_DISPENSER_BLOCK_ENTITY, List.of(
+            // Merging into an existing stack calls ItemStack.grow without setChanged() (dispenser, dropper).
+            containerDirtyTail("insertItem", "(Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/item/ItemStack;")
+        )),
+        Map.entry(CLS_CHISELED_BOOKSHELF_BLOCK_ENTITY, List.of(
+            // updateState calls level.setBlockAndUpdate and gameEvent without calling setChanged().
+            containerDirtyTail("setItem", "(ILnet/minecraft/world/item/ItemStack;)V"),
+            containerDirtyTail("removeItem", "(II)Lnet/minecraft/world/item/ItemStack;")
+        )),
+        Map.entry(CLS_LIST_BACKED_CONTAINER, List.of(
+            // Default mutators shared by ShelfBlockEntity and ChiseledBookShelfBlockEntity.
+            containerDirtyTail("setItemNoUpdate", "(ILnet/minecraft/world/item/ItemStack;)V"),
+            containerDirtyTail("removeItemNoUpdate", "(I)Lnet/minecraft/world/item/ItemStack;"),
+            containerDirtyTail("clearContent", "()V")
+        )),
+        Map.entry(CLS_DECORATED_POT_BLOCK_ENTITY, List.of(
+            // ContainerSingleItem.setItem/removeItem/removeItemNoUpdate/clearContent route here without setChanged().
+            containerDirtyTail("setTheItem", "(Lnet/minecraft/world/item/ItemStack;)V"),
+            containerDirtyTail("splitTheItem", "(I)Lnet/minecraft/world/item/ItemStack;")
+        )),
+        Map.entry(CLS_JUKEBOX_BLOCK_ENTITY, List.of(
+            // JukeboxSongPlayer.stop skips onSongChanged/setChanged() when song is already null
+            // (non-disc /item replace or clearing a finished disc). splitTheItem delegates here too.
+            containerDirtyTail("setTheItem", "(Lnet/minecraft/world/item/ItemStack;)V")
         )),
         Map.entry(CLS_SERVER_CHUNK_CACHE, List.of(
             Hook.tail(

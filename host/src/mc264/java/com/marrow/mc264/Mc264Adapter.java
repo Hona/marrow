@@ -7837,7 +7837,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     /** Hook target at the tail of {@code BlockEntity.loadWithComponents(ValueInput)}. */
     public static void onBlockEntityLoaded(BlockEntity be) {
-        if (!(be instanceof SignBlockEntity) || be.isRemoved()) {
+        if (be == null || be.isRemoved()) {
+            return;
+        }
+        if (be instanceof Container container) {
+            onContainerBlockEntityChanged(container);
+        }
+        if (!(be instanceof SignBlockEntity)) {
             return;
         }
         Mc264Adapter ad = active;
@@ -7857,6 +7863,36 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         } else if (ad.shouldTrackServerSigns()) {
             ad.markSignDirtyChecked(ad.serverSignSync, dim, pos.getX(), pos.getY(), pos.getZ());
         }
+    }
+
+    /**
+     * Hook target at the tail of vanilla {@link Container} block-entity slot mutators that can skip
+     * {@code BlockEntity.setChanged()} (such as {@code AbstractFurnaceBlockEntity.setItem} for fuel,
+     * output, or same-item input count changes, {@code HopperBlockEntity},
+     * {@code ChiseledBookShelfBlockEntity}, {@code DecoratedPotBlockEntity},
+     * {@code JukeboxBlockEntity}, {@code DispenserBlockEntity.insertItem}, and no-update/clear
+     * methods on {@code BaseContainerBlockEntity} and {@code ListBackedContainer}).
+     *
+     * <p>Marks only Marrow's container port mirror dirty without calling vanilla
+     * {@code BlockEntity.setChanged()}, preserving vanilla chunk-dirty and comparator semantics.
+     */
+    public static void onContainerBlockEntityChanged(Container container) {
+        Mc264Adapter ad = active;
+        if (ad == null || !ad.shouldTrackContainerPorts()) {
+            return;
+        }
+        if (!(container instanceof BlockEntity be) || be.isRemoved()) {
+            return;
+        }
+        Level level = be.getLevel();
+        if (level == null || level.isClientSide() || !(level instanceof ServerLevel sl)) {
+            return;
+        }
+        BlockPos pos = be.getBlockPos();
+        if (pos == null) {
+            return;
+        }
+        ad.markContainerPortDirty(dimensionId(sl), pos, be.getBlockState());
     }
 
     /** Hook target at the tail of {@code BlockEntity.setChanged(Level, BlockPos, BlockState)}. */

@@ -183,6 +183,21 @@ public final class DedicatedServerTest {
             || !serverTargets.contains(Mc264Hooks.CLS_SERVER_PLAYER)) {
             throw new AssertionError("Mc264Hooks must target ServerPlayerGameMode and ServerPlayer on dedicated server");
         }
+        for (String containerCls : List.of(
+            Mc264Hooks.CLS_BLOCK_ENTITY,
+            Mc264Hooks.CLS_BASE_CONTAINER_BLOCK_ENTITY,
+            Mc264Hooks.CLS_ABSTRACT_FURNACE_BLOCK_ENTITY,
+            Mc264Hooks.CLS_HOPPER_BLOCK_ENTITY,
+            Mc264Hooks.CLS_DISPENSER_BLOCK_ENTITY,
+            Mc264Hooks.CLS_CHISELED_BOOKSHELF_BLOCK_ENTITY,
+            Mc264Hooks.CLS_LIST_BACKED_CONTAINER,
+            Mc264Hooks.CLS_DECORATED_POT_BLOCK_ENTITY,
+            Mc264Hooks.CLS_JUKEBOX_BLOCK_ENTITY
+        )) {
+            if (!serverTargets.contains(containerCls)) {
+                throw new AssertionError("Mc264Hooks must target container class on dedicated server: " + containerCls);
+            }
+        }
         if (!Mc264RenderAccelHooks.targetClasses(true).isEmpty()) {
             throw new AssertionError("Mc264RenderAccelHooks must not target any class on a dedicated server");
         }
@@ -234,7 +249,19 @@ public final class DedicatedServerTest {
                 if (getSer.invoke(rt) == null || !Boolean.TRUE.equals(hasBridge.invoke(rt))) {
                     throw new AssertionError("Mc264Adapter.install must register componentSerializer on dedicated server");
                 }
-                iface.getMethod("uninstall").invoke(adapter);
+                // Use MethodHandles.findStatic (like invokestatic) so we resolve only this entrypoint
+                // instead of Class.getMethod, which eagerly resolves every client-only method signature.
+                Class<?> containerCls = Class.forName("net.minecraft.world.Container", true, serverLoader);
+                java.lang.invoke.MethodHandle onContainerChanged = java.lang.invoke.MethodHandles.publicLookup()
+                    .findStatic(adCls, "onContainerBlockEntityChanged",
+                        java.lang.invoke.MethodType.methodType(void.class, containerCls));
+                try {
+                    onContainerChanged.invokeWithArguments(new Object[] { null });
+                    iface.getMethod("uninstall").invoke(adapter);
+                    onContainerChanged.invokeWithArguments(new Object[] { null });
+                } catch (Throwable t) {
+                    throw new AssertionError("onContainerBlockEntityChanged failed on dedicated server", t);
+                }
                 if (getSer.invoke(rt) != null || Boolean.TRUE.equals(hasBridge.invoke(rt))) {
                     throw new AssertionError("Mc264Adapter.uninstall must clear componentSerializer");
                 }
