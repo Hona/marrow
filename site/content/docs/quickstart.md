@@ -44,6 +44,16 @@ marrow install --prism /path/to/instance --mc 26.4.1 --dry-run
 marrow install --prism /path/to/instance --mc 26.4.1 --build-pack ./mods --assets-from ./jars --shaderpacks ./shaderpacks
 ```
 
+### On a dedicated server {#dedicated-server}
+
+Add the agent to the usual command. The server jar stays as Mojang ships it, and every player needs the same pack.
+
+```sh title=Terminal
+java -Xss8m --enable-native-access=ALL-UNNAMED -javaagent:marrow-agent-core.jar \
+  -Dmarrow.server=true -Dmarrow.mc=26.4.1 -Dmarrow.dll=libmarrow.so -Dmarrow.clot=pack.clot \
+  -jar server.jar nogui
+```
+
 ## 4. Scaffold, test, and fuse a mod {#scaffold}
 
 Create a starter mod with `marrow new`, test it directly in memory with `SimHost` and `@budget(max_heap_allocs: 0)` (no Minecraft launch required), and compile it into a BLAKE3-verified `.clot` image. Both `marrow test` and `marrow fuse --compile` work out-of-tree by passing `--sdk <dir>` or setting `MARROW_SDK` (they also check `$LOCALAPPDATA\marrow\sdk` on Windows, `$HOME/.local/share/marrow/sdk` on macOS/Linux, or an enclosing workspace checkout).

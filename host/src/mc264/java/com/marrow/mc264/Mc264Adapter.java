@@ -7,6 +7,7 @@ import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.ContainerTransfer;
 import com.marrow.hostcore.DualSpscRing;
 import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostAdapter;
 import com.marrow.hostcore.HostCoreAgent;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
@@ -172,11 +173,12 @@ import org.joml.Matrix4f;
  * changes on future releases surface directly as {@code javac} errors instead of runtime
  * {@code MVMAP} or {@code MethodHandle} failures.
  */
-public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener {
+public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener, HostAdapter {
     private static volatile Mc264Adapter active;
 
     private final HostCoreRuntime runtime;
-    private final RenderpearlWorldBridge worldBridge = new RenderpearlWorldBridge();
+    /** Null on a dedicated server, whose jar has no renderer to link against. */
+    private final RenderpearlWorldBridge worldBridge;
     private final MarrowOpenAlAudio audio;
     private byte[] lightBytes;
     private LightPass lightPass;
@@ -329,7 +331,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private int lastFbWidth;
     private int lastFbHeight;
     private final String[] cachedActionKeyNames = new String[HostAbi.ACTION_COUNT];
-    private final InputConstants.Key[] cachedActionKeys = new InputConstants.Key[HostAbi.ACTION_COUNT];
+    /** Keys by action. Not an array, which would load its element type on a dedicated server. */
+    private final HashMap<Integer, InputConstants.Key> cachedActionKeys = new HashMap<>();
     private int physicalMouseButtons;
     private int lastSentRawActions;
     private int lastSentYawBits;
@@ -359,6 +362,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public Mc264Adapter(HostCoreRuntime runtime) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.audio = new MarrowOpenAlAudio(this.runtime);
+        this.worldBridge = this.runtime.isDedicatedServer() ? null : new RenderpearlWorldBridge();
     }
 
     public static Mc264Adapter active() {
@@ -369,7 +373,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return runtime;
     }
 
-    /** Returns the canonical {@code Renderpearl} / {@code MRHI} world-render bridge. */
+    /** Returns the canonical {@code Renderpearl} / {@code MRHI} world-render bridge, or null on a dedicated server. */
     public RenderpearlWorldBridge worldBridge() {
         return worldBridge;
     }
@@ -407,6 +411,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     };
 
+    @Override
     public void install() {
         runtime.setBlockDefIdResolver(obj -> {
             if (obj instanceof MarrowBlockBases.MarrowBlockRef mb) {
@@ -506,6 +511,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         active = this;
     }
 
+    @Override
     public void uninstall() {
         releaseModHolds(this.client, true);
         desiredModHoldMask = 0;
@@ -517,7 +523,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setServerCommandListener(null);
         runtime.setClientCommandListener(null);
         audio.shutdown();
-        worldBridge.close();
+        if (worldBridge != null) {
+            worldBridge.close();
+        }
         marrowScreenOpen = false;
         if (active == this) {
             active = null;
@@ -632,16 +640,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private InputConstants.Key resolveBoundKey(int action, KeyMapping km) {
         if (km == null || km.isUnbound()) {
             cachedActionKeyNames[action] = null;
-            cachedActionKeys[action] = InputConstants.UNKNOWN;
+            cachedActionKeys.put(action, InputConstants.UNKNOWN);
             return InputConstants.UNKNOWN;
         }
         String name = km.saveString();
-        if (name != null && name.equals(cachedActionKeyNames[action]) && cachedActionKeys[action] != null) {
-            return cachedActionKeys[action];
+        InputConstants.Key cached = cachedActionKeys.get(action);
+        if (name != null && name.equals(cachedActionKeyNames[action]) && cached != null) {
+            return cached;
         }
         InputConstants.Key resolved = name != null ? InputConstants.getKey(name) : InputConstants.UNKNOWN;
         cachedActionKeyNames[action] = name;
-        cachedActionKeys[action] = resolved;
+        cachedActionKeys.put(action, resolved);
         return resolved;
     }
 
@@ -1155,7 +1164,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         clientMirrorPlayers.clear();
         clientMirrorEntities.clear();
-        Player local = mc.player;
+        Player local = asPlayer(mc.player);
         clientMirrorPlayers.add(local);
         List<AbstractClientPlayer> levelPlayers = mc.level.players();
         for (int i = 0; i < levelPlayers.size() && clientMirrorPlayers.size() < MEM1_MAX_PLAYERS; i++) {
@@ -2253,7 +2262,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return item == Items.AIR ? ItemStack.EMPTY : new ItemStack(item);
         }
         Minecraft mc = this.client;
-        ItemStack subtype = Mc264VanillaCatalog.resolveSubtypeIcon(keyBits, mc != null ? mc.level : null);
+        ItemStack subtype = Mc264VanillaCatalog.resolveSubtypeIcon(keyBits, mc != null ? asLevel(mc.level) : null);
         if (!subtype.isEmpty()) {
             return subtype;
         }
@@ -2784,7 +2793,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean loop = (flags & HostAbi.SOUND_LOOP) != 0;
         if ((flags & HostAbi.SOUND_UPDATE) != 0) {
             SoundInstance prev = activeSoundVoices.get(voiceId);
-            if (prev instanceof ModLoopingSound mls && !mls.isStopped() && sm.isActive(mls)) {
+            if (prev instanceof ModLoopingSound mls && !mls.isStopped() && sm.isActive(prev)) {
                 mls.update(volume, pitch, x, y, z);
                 return;
             }
@@ -2813,11 +2822,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         boolean ui2d = (flags & HostAbi.SOUND_UI_2D) != 0;
         SoundSource source = ui2d ? SoundSource.UI : SoundSource.BLOCKS;
         SoundInstance.Attenuation atten = ui2d ? SoundInstance.Attenuation.NONE : SoundInstance.Attenuation.LINEAR;
-        SoundInstance inst;
+        // Held as Object so that verifying this method on a dedicated server does not load SoundInstance.
+        Object voice;
         if (loop) {
-            inst = new ModLoopingSound(event, source, volume, pitch, ui2d, atten, x, y, z);
+            voice = new ModLoopingSound(event, source, volume, pitch, ui2d, atten, x, y, z);
         } else {
-            inst = new SimpleSoundInstance(
+            voice = new SimpleSoundInstance(
                 event.location(),
                 source,
                 volume,
@@ -2832,6 +2842,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ui2d
             );
         }
+        SoundInstance inst = (SoundInstance) voice;
         sm.play(inst);
         if (voiceId != 0L) {
             activeSoundVoices.put(voiceId, inst);
@@ -2904,7 +2915,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         int targetDim = (short) flags;
-        if ((short) dimensionId(lvl) != targetDim) {
+        if ((short) dimensionId(asLevel(lvl)) != targetDim) {
             return;
         }
         ParticleType<?> type = resolveParticleByHash32(partId);
@@ -2983,6 +2994,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             screen.charTyped(new CharacterEvent(cp));
             i += Character.charCount(cp);
         }
+    }
+
+    /**
+     * Widens a client level. Passing a {@code ClientLevel} where a {@link Level} is expected makes the verifier load
+     * {@code ClientLevel} together with this class, and a dedicated server does not have it.
+     */
+    private static Level asLevel(Object level) {
+        return (Level) level;
+    }
+
+    /** Widens a client player, for the same reason as {@link #asLevel}. */
+    private static Player asPlayer(Object player) {
+        return (Player) player;
     }
 
     /** Maps a {@link Level}'s dimension key to Marrow's compact integer dimension ID. */
@@ -3529,7 +3553,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     /** Allocates a fresh placeholder {@link EntityRendererProvider} instance for one entity type. */
-    public static EntityRendererProvider<MarrowEntity> newNoopEntityRendererProvider() {
+    private static MarrowNoopRendererProvider newNoopEntityRendererProvider() {
         return new MarrowNoopRendererProvider();
     }
 
@@ -3630,7 +3654,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.client = mc;
         if (mc.level != null) {
-            ad.runtime.setClientDimension(dimensionId(mc.level));
+            ad.runtime.setClientDimension(dimensionId(asLevel(mc.level)));
         }
         ad.syncViewport(mc);
         boolean remoteOnly = mc.level != null && !mc.isLocalServer() && !mc.hasSingleplayerServer() && ad.server == null;
@@ -3670,7 +3694,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.syncLocalCrosshair(mc);
         if (ad.runtime.isInitialized() && remoteOnly && mc.player != null) {
-            ad.syncClientPlayerInventory(mc.player);
+            ad.syncClientPlayerInventory(asPlayer(mc.player));
             if (ad.runtime.isEntityMirrorActive()) {
                 ad.streamClientEntityMirror(mc);
             }
@@ -3678,7 +3702,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.syncLogicalInput(mc);
         if (ad.isClientChunkOwner()) {
             if (mc.level != null) {
-                ad.drainClientChunkIngest(mc.level);
+                ad.drainClientChunkIngest(asLevel(mc.level));
             } else if (ad.chunkIngestTouched && ad.chunkIngestQueue.pendingUnloadCount() > 0) {
                 ad.drainChunkUnloadsOnly();
             }
@@ -3701,7 +3725,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             && mc.level != null
             && !mc.isLocalServer()
             && !mc.hasSingleplayerServer()) {
-            ad.syncClientWorldProbes(mc.level);
+            ad.syncClientWorldProbes(asLevel(mc.level));
         }
         if (mc.player != null && frame != null && frame.address() != 0L
             && ((out | ad.runtime.lastOutFlags()) & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0) {
@@ -3713,7 +3737,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 float vx = frame.getFloat(HostAbi.HF_OUT_MOVE_THRUST);
                 float vy = frame.getFloat(HostAbi.HF_OUT_MOVE_THRUST + 4L);
                 float vz = frame.getFloat(HostAbi.HF_OUT_MOVE_THRUST + 8L);
-                applyPlayerLocomotion(mc.player, moveFlags, flySpeed, walkMult, stepH, vx, vy, vz);
+                applyPlayerLocomotion(asPlayer(mc.player), moveFlags, flySpeed, walkMult, stepH, vx, vy, vz);
                 frame.putInt(HostAbi.HF_OUT_MOVE_FLAGS, 0);
                 frame.putFloat(HostAbi.HF_OUT_MOVE_FLY_SPEED, 0.0f);
                 frame.putFloat(HostAbi.HF_OUT_MOVE_WALK_MULT, 0.0f);
@@ -3944,7 +3968,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             AbstractContainerMenu menu = openClientMenu(mc);
             MultiPlayerGameMode gm = mc.gameMode;
-            Player player = mc.player;
+            Player player = asPlayer(mc.player);
             if (menu == null || gm == null || player == null) {
                 runtime.clearMenuActionRing();
                 break;
@@ -4520,7 +4544,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.chunkIngestTouched = true;
         if (!ad.chunkIngestQueue.enqueueColumnLoad(
-            dimensionId(level), pos.x(), pos.z(), level.getMinSectionY(), level.getMaxSectionY()
+            dimensionId(asLevel(level)), pos.x(), pos.z(), level.getMinSectionY(), level.getMaxSectionY()
         )) {
             ad.warnIfChunkQueueOverflowed();
         }
@@ -4534,7 +4558,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         ChunkPos pos = chunk.getPos();
-        ad.chunkIngestQueue.enqueueColumnUnload(dimensionId(level), pos.x(), pos.z());
+        ad.chunkIngestQueue.enqueueColumnUnload(dimensionId(asLevel(level)), pos.x(), pos.z());
         ad.warnIfChunkQueueOverflowed();
     }
 
@@ -4545,7 +4569,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (cache.getLevel() instanceof ClientLevel level) {
             ad.chunkIngestTouched = true;
-            ad.chunkIngestQueue.enqueueSection(dimensionId(level), pos.x(), pos.y(), pos.z(), false);
+            ad.chunkIngestQueue.enqueueSection(dimensionId(asLevel(level)), pos.x(), pos.y(), pos.z(), false);
             ad.warnIfChunkQueueOverflowed();
         }
     }
@@ -4558,7 +4582,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         if (cache.getLevel() instanceof ClientLevel level) {
-            ad.chunkIngestQueue.pruneColumns(dimensionId(level), cache::hasChunk);
+            ad.chunkIngestQueue.pruneColumns(dimensionId(asLevel(level)), cache::hasChunk);
             ad.warnIfChunkQueueOverflowed();
         }
     }
@@ -4652,7 +4676,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         warnIfChunkMirrorBudgetHit();
     }
 
-    private void drainClientChunkIngest(ClientLevel level) {
+    private void drainClientChunkIngest(Level level) {
         if (level == null || (!chunkIngestTouched && !runtime.isTerrainIngestActive())) {
             return;
         }

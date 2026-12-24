@@ -1380,22 +1380,18 @@ public final class HostCoreAgent {
                         throw new IllegalStateException("Failed to register MetalBackendAgent on macOS", e);
                     }
                 }
+                if (ded && ServerBundle.open(inst)) {
+                    diag264.info("SERVER_BUNDLE", "Opened the bundled server jar for the 26.4.1 adapter");
+                }
                 // 3. Now load and install Mc264Adapter.
                 Object ad264 = null;
                 try {
                     Class<?> adCls = Class.forName(
                         "com.marrow.mc264.Mc264Adapter", true, HostCoreAgent.class.getClassLoader());
-                    ad264 = adCls.getConstructor(HostCoreRuntime.class).newInstance(runtime);
-                    adCls.getMethod("install").invoke(ad264);
-                    final Object installedAd = ad264;
-                    final java.lang.reflect.Method uninstallFn = adCls.getMethod("uninstall");
-                    adapterCleanup = () -> {
-                        try {
-                            uninstallFn.invoke(installedAd);
-                        } catch (ReflectiveOperationException e) {
-                            diag264.warn("MC264_UNINSTALL_FAIL", "Mc264Adapter.uninstall failed: " + e);
-                        }
-                    };
+                    HostAdapter installedAd = (HostAdapter) adCls.getConstructor(HostCoreRuntime.class).newInstance(runtime);
+                    installedAd.install();
+                    ad264 = installedAd;
+                    adapterCleanup = installedAd::uninstall;
                 } catch (ClassNotFoundException e) {
                     throw new IllegalStateException(
                         "Minecraft 26.4.1 requires com.marrow.mc264.Mc264Adapter (rebuild host with MARROW_MC264_CP set)", e);
