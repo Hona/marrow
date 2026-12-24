@@ -2886,6 +2886,9 @@ priv fn svc_dispatch_core(
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let v: u64 = provide { RuntimeHost(bh) } { marrow.Host.time_ns() }
         svc_reply_u64(out_ptr, out_cap, v)
+    } else if op == marrow.OP_CORE_MONOTONIC_NS {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        svc_reply_u64(out_ptr, out_cap, sys.SysC.msys_monotonic_ns())
     } else if op == marrow.OP_CORE_MC_CODE {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let v: u32 = provide { RuntimeHost(bh) } { marrow.Host.mc_version() }

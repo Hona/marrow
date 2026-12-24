@@ -68,6 +68,38 @@ test "sdk_v2_capability_isolation_and_narrow_provide" {
     }
 }
 
+test "sdk_v2_core_monotonic_ns_is_deterministic_and_saturates" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.time_ns = 123_456u64
+    })
+    provide { SimHostV2(s) } {
+        assert Core.wall_time_ns() == 123_456u64
+        assert Core.monotonic_ns() == 0u64
+        assert Core.monotonic_ns() == 0u64
+    }
+    sim_set_monotonic_ns(s, 5_000u64)
+    provide { SimHostV2(s) } {
+        assert Core.monotonic_ns() == 5_000u64
+        assert Core.monotonic_ns() == 5_000u64
+        assert Core.wall_time_ns() == 123_456u64
+    }
+    sim_set_monotonic_step_ns(s, 250u64)
+    provide { SimHostV2(s) } {
+        assert Core.monotonic_ns() == 5_000u64
+        assert Core.monotonic_ns() == 5_250u64
+        assert Core.monotonic_ns() == 5_500u64
+        assert Core.wall_time_ns() == 123_456u64
+    }
+    sim_set_monotonic_ns(s, std.u64.MAX - 100u64)
+    provide { SimHostV2(s) } {
+        assert Core.monotonic_ns() == std.u64.MAX - 100u64
+        assert Core.monotonic_ns() == std.u64.MAX
+        assert Core.monotonic_ns() == std.u64.MAX
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. All 11 services exercised via `SimHostV2`
 // ---------------------------------------------------------------------------
@@ -111,6 +143,7 @@ test "sdk_v2_core_input_assets_net_admin_save_data" {
         assert Core.tick() == 7u64
         assert Core.dt() > 0.016f32 && Core.dt() < 0.017f32
         assert Core.wall_time_ns() == 999_000u64
+        assert Core.monotonic_ns() == 0u64
         assert Core.mc_code() == prim.MC_CODE_26_1_2
         assert Core.host_caps_mask() == (abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI)
         assert Core.rng_seed() == 0x1234_5678u64

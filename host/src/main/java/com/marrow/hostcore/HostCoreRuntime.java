@@ -3730,6 +3730,9 @@ public final class HostCoreRuntime {
         long tick = serverTickCount + 1L;
         serverTickCount = tick;
         hostFrame.putLong(HostAbi.HF_SERVER_TICK, tick);
+        if (hostFrame.getInt(HostAbi.HF_CLOCK_MODE) != HostAbi.CLOCK_MODE_STEP) {
+            hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
+        }
         int out = dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
         drainServerCommands();
         if (hasPendingNetC2s()) {

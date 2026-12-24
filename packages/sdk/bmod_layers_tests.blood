@@ -186,6 +186,7 @@ priv fn mock_dispatch(
         0x0013u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x0014u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x0015u32 => abi_vtable.SVC_ERR_OK,
+        0x0016u32 => { let _ = encode_u64_resp(mut out, 1_234_567_890u64); mock_finish(lm, 8u64) },
 
         // 1: Input
         0x0101u32 => {
@@ -770,6 +771,7 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             assert Core.set_clipboard("clip")
             assert Core.send_chat("hello")
             Core.suppress_vanilla_drops()
+            assert Core.monotonic_ns() == 1_234_567_890u64
 
             // 1: Input (8)
             assert Input.key_down(KEY_SPACE)
@@ -976,9 +978,9 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
         }
     }
 
-    // Verify all 136 distinct opcodes ran and every call forwarded `ctx` + valid `(svc_id, op)`.
+    // Verify all 137 distinct opcodes ran and every call forwarded `ctx` + valid `(svc_id, op)`.
     let ok: bool = std.sync.Shared.with_mutex<MockInvokerState, bool>(s, |mut st: MockInvokerState| -> bool {
-        if st.calls.len() != 136u64 {
+        if st.calls.len() != 137u64 {
             return false
         }
         let i: u64 = 0u64
@@ -1061,6 +1063,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert !Core.set_clipboard("blocked")
                         assert !Core.send_chat("blocked")
                         Core.suppress_vanilla_drops()
+                        assert Core.monotonic_ns() == 0u64
                     },
                     1u32 => {
                         assert !Input.key_down(KEY_SPACE)
@@ -1426,6 +1429,7 @@ priv layer ZeroAllocInvoker(): VtableInvoker {
             0x0013u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0014u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0015u32 => abi_vtable.SVC_ERR_OK,
+            0x0016u32 => { let _ = encode_u64_resp(mut out, 555u64); 8i32 },
             0x0101u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0107u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0108u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
@@ -1513,6 +1517,7 @@ priv fn bmod_zero_alloc_hot_paths() -> bool {
             if !Core.set_clipboard("clip") { ok = false }
             if !Core.send_chat("hi") { ok = false }
             Core.suppress_vanilla_drops()
+            if Core.monotonic_ns() != 555u64 { ok = false }
             if !Input.key_down(KEY_SPACE) { ok = false }
             if !Input.key_just_pressed(KEY_SPACE) { ok = false }
             if !Input.key_just_released(KEY_SPACE) { ok = false }
@@ -1591,6 +1596,7 @@ priv fn bmod_zero_alloc_hot_paths() -> bool {
             if Core.set_clipboard("blocked clipboard string longer than inline sso") { ok = false }
             if Core.send_chat("blocked chat string") { ok = false }
             Core.suppress_vanilla_drops()
+            if Core.monotonic_ns() != 0u64 { ok = false }
             if Net.send_server(1u64, "another payload that must not allocate when denied") { ok = false }
             if UiV2.scroll_offset("denied.scroll.id.long", rect(0.0f32, 0.0f32, 10.0f32, 10.0f32), 100.0f32, 20.0f32, 8.0f32) != 0.0f32 { ok = false }
             UiV2.set_scroll_offset("denied.scroll.id.long", 12.0f32)

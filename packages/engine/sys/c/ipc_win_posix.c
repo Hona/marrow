@@ -1013,6 +1013,31 @@ uint64_t msys_pid(void) {
 #endif
 }
 
+uint64_t msys_monotonic_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+        return 0u;
+    }
+    if (!QueryPerformanceCounter(&now) || now.QuadPart <= 0) {
+        return 0u;
+    }
+    uint64_t ticks = (uint64_t)now.QuadPart;
+    uint64_t hz = (uint64_t)freq.QuadPart;
+    return (ticks / hz) * UINT64_C(1000000000)
+        + ((ticks % hz) * UINT64_C(1000000000)) / hz;
+#else
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0) {
+        return 0u;
+    }
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+#endif
+}
+
 /* ---------------------------------------------------------------------------
  * Fail-closed owner-only atomic file write helper
  * --------------------------------------------------------------------------- */

@@ -671,7 +671,10 @@ pub service Host {
     fn frame() -> u64
     /// Returns elapsed seconds since the previous frame.
     fn dt() -> f32
-    /// Returns wall-clock or deterministic virtual-clock time in nanoseconds.
+    /// Returns the host timestamp in nanoseconds latched at the start of the
+    /// current tick or frame (or the deterministic virtual step clock). It stays
+    /// constant throughout a hook for deterministic simulation; call
+    /// `Core.monotonic_ns` to measure elapsed time inside a hook.
     fn time_ns() -> u64
     /// Returns current Minecraft world time in ticks (`24000` ticks per day).
     fn world_time() -> i64

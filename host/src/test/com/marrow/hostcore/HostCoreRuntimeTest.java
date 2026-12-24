@@ -60,6 +60,7 @@ public final class HostCoreRuntimeTest {
             testV11ShadedTerrainLastTrapWorldIdLatchAndClouds(tmp);
             testV11Adapter17ActionsDirtyGateAndHideGui(tmp);
             testV13VesselRuntimeGbufferHookFontsAndPacketArena(tmp);
+            testServerTickUpdatesWallTimeAndRespectsStepMode(tmp);
             testV13MidFrameShaderDisableAndPreBindRingMigration(tmp);
             testV15GbufferInterceptPropsAndPacketArena(tmp);
             testV20ProductionFixes(tmp);
@@ -2049,6 +2050,40 @@ public final class HostCoreRuntimeTest {
             }
         } finally {
             VesselRuntime.reset();
+        }
+    }
+
+    private static void testServerTickUpdatesWallTimeAndRespectsStepMode(Path tmp) throws Exception {
+        HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("srv-wall-time"), HostAbi.MC_1_21_1, true, false, true);
+        try {
+            rt.init(0L);
+            checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_WALL_TIME_NS), "HF_WALL_TIME_NS starts at 0 before first server tick");
+            long tBefore = System.nanoTime();
+            int spins = 0;
+            while (System.nanoTime() == tBefore && spins < 10_000_000) {
+                spins++;
+                Thread.yield();
+            }
+            rt.onServerTick();
+            long t1 = rt.hostFrame().getLong(HostAbi.HF_WALL_TIME_NS);
+            check(t1 > 0L, "dedicated server onServerTick populates HF_WALL_TIME_NS");
+            long tMid = System.nanoTime();
+            spins = 0;
+            while (System.nanoTime() == tMid && spins < 10_000_000) {
+                spins++;
+                Thread.yield();
+            }
+            rt.onServerTick();
+            long t2 = rt.hostFrame().getLong(HostAbi.HF_WALL_TIME_NS);
+            check(t2 > t1, "dedicated server onServerTick advances HF_WALL_TIME_NS across ticks");
+
+            rt.hostFrame().putInt(HostAbi.HF_CLOCK_MODE, HostAbi.CLOCK_MODE_STEP);
+            rt.hostFrame().putLong(HostAbi.HF_WALL_TIME_NS, 42_000_000L);
+            rt.onServerTick();
+            checkEq(42_000_000L, rt.hostFrame().getLong(HostAbi.HF_WALL_TIME_NS),
+                "onServerTick preserves HF_WALL_TIME_NS in CLOCK_MODE_STEP");
+        } finally {
+            rt.shutdown();
         }
     }
 

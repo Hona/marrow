@@ -1520,6 +1520,10 @@ pub struct SimState {
     pub dt: f32
     /// Simulated virtual clock timestamp in nanoseconds.
     pub time_ns: u64
+    /// Deterministic monotonic clock value returned by `Core.monotonic_ns` on `SimHostV2`.
+    pub monotonic_ns: u64
+    /// Optional deterministic increment added to `monotonic_ns` after each `Core.monotonic_ns` read on `SimHostV2`.
+    pub monotonic_step_ns: u64
     /// Simulated Minecraft world time in ticks (`24000` ticks per day).
     pub world_time: i64
     /// Simulated local player or camera world-space position.
@@ -1795,6 +1799,8 @@ pub fn SimState.new() -> SimState {
         frame: 0u64
         dt: 1.0f32 / 60.0f32
         time_ns: 0u64
+        monotonic_ns: 0u64
+        monotonic_step_ns: 0u64
         world_time: 0i64
         pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         yaw: 0.0f32

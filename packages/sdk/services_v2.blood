@@ -385,8 +385,16 @@ pub shareable service Core {
     fn tick() -> u64
     /// Returns elapsed seconds since the previous tick or frame.
     fn dt() -> f32
-    /// Returns wall-clock or deterministic virtual-clock time in nanoseconds.
+    /// Returns the host timestamp in nanoseconds latched at the start of the
+    /// current tick or frame (or the deterministic virtual step clock). It stays
+    /// constant throughout a hook for deterministic simulation; call
+    /// `Core.monotonic_ns` to measure elapsed time inside a hook.
     fn wall_time_ns() -> u64
+    /// Returns a live monotonic host clock in nanoseconds for measuring elapsed
+    /// time inside a hook. Does not share an epoch with `wall_time_ns`. In
+    /// `SimHostV2`, returns deterministic `SimState.monotonic_ns` (advancing by
+    /// `SimState.monotonic_step_ns` after each read when non-zero).
+    fn monotonic_ns() -> u64 { 0u64 }
     /// Returns the packed Minecraft version code (for example `10710`, `12101`, or `260102`).
     fn mc_code() -> u32
     /// Returns the bitmask of `abi_vtable.SVC_BIT_*` services supported by the active host.

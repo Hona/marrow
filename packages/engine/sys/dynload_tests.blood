@@ -81,3 +81,23 @@ test "retiring a module tells why its shutdown trapped" {
         assert trap[0u64] == 0u8
     }
 }
+
+test "msys_monotonic_ns is non-zero, monotonic, and advances" {
+    provide { SysC } {
+        let t0: u64 = SysC.msys_monotonic_ns()
+        assert t0 > 0u64
+        let prev: u64 = t0
+        let t1: u64 = t0
+        let i: u64 = 0u64
+        while i < 10_000_000u64 {
+            t1 = SysC.msys_monotonic_ns()
+            assert t1 >= prev
+            prev = t1
+            if t1 > t0 {
+                break
+            }
+            i += 1u64
+        }
+        assert t1 > t0
+    }
+}

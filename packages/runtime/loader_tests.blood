@@ -750,7 +750,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 136u32
+        assert total_ops == 137u32
 
         // Contiguous OP_WR_PLAYER_SELECTED_SLOT (0x070F) and bounds check at 0x0710.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -920,6 +920,7 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
                 assert marrow.Core.tick() == 77u64
                 assert marrow.Core.dt() > 0.019f32 && marrow.Core.dt() < 0.021f32
                 assert marrow.Core.wall_time_ns() == 999_000u64
+                assert marrow.Core.monotonic_ns() > 0u64
                 assert marrow.Core.mc_code() == wire.MC_26_1_2
                 assert marrow.Core.host_caps_mask() == abi_vtable.SVC_ALL_MASK
                 marrow.Core.log(marrow.LogLevel.Info, "hello")
@@ -1146,7 +1147,75 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
         }
 
         let distinct: u64 = std.sync.Shared.with_mutex<Vec<u32>, u64>(seen, |mut v: Vec<u32>| -> u64 { v.len() })
-        assert distinct == 127u64
+        assert distinct == 128u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_zero_alloc_monotonic_ns_probe(slot: u32, out_addr: u64, uh: u64, bh: u64) -> bool needs { sys.SysC } {
+    let r_ok: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot, marrow.OP_CORE_MONOTONIC_NS, 0u64, 0u32, out_addr, 8u32, uh, bh)
+    r_ok == 8i32
+}
+
+test "vtable_core_wall_time_constant_while_monotonic_advances" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let nb: HostBridge = HostBridge.new()
+        nb.time_ns = 999_000u64
+        std.hot.box_put<HostBridge>(bh, move nb)
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+        let slot: u32 = BUILTIN_MOD_COUNT
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let empty_in: [u8; 0] = []
+        let bad_in: [u8; 1] = [1u8]
+        let small_out: [u8; 7] = [0u8; 7]
+        let ok_out: [u8; 8] = [0u8; 8]
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_MONOTONIC_NS, bad_in, mut ok_out) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_MONOTONIC_NS, empty_in, mut small_out) == abi_vtable.SVC_ERR_TOO_SMALL
+        let out_addr: u64 = RtC.mrt_alloc_zero(8u64)
+        defer RtC.mrt_free(out_addr)
+        assert lt_zero_alloc_monotonic_ns_probe(slot, out_addr, uh, bh)
+
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64,
+            host_ctx: 0u64,
+            mod_slot: slot,
+            granted_caps: abi_vtable.SVC_BIT_CORE,
+        }
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                let w0: u64 = marrow.Core.wall_time_ns()
+                let m0: u64 = marrow.Core.monotonic_ns()
+                assert w0 == 999_000u64 && m0 > 0u64
+                let prev: u64 = m0
+                let m1: u64 = m0
+                let i: u64 = 0u64
+                while i < 1_000_000u64 {
+                    m1 = marrow.Core.monotonic_ns()
+                    assert m1 >= prev
+                    prev = m1
+                    if m1 > m0 {
+                        break
+                    }
+                    i += 1u64
+                }
+                assert m1 > m0
+                assert marrow.Core.wall_time_ns() == w0
+            }
+        }
+
+        RtC.mrt_slot_caps_set(slot, 0u64, BMOD_SLOT_FLAG_ACTIVE)
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_MONOTONIC_NS, empty_in, mut ok_out) == abi_vtable.SVC_ERR_DENIED
     }
 }
 

@@ -133,6 +133,8 @@ pub const OP_CORE_SET_CLIPBOARD: u32 = 0x0013u32
 pub const OP_CORE_SEND_CHAT: u32 = 0x0014u32
 /// Opcode for `Core.suppress_vanilla_drops`.
 pub const OP_CORE_SUPPRESS_VANILLA_DROPS: u32 = 0x0015u32
+/// Opcode for `Core.monotonic_ns`.
+pub const OP_CORE_MONOTONIC_NS: u32 = 0x0016u32
 
 // --- Service 1: Input (abi_vtable.SVC_INPUT) ---
 
@@ -407,7 +409,7 @@ pub fn op_local_index(op: u32) -> u32 {
 /// Returns the number of contiguous `1..=count` opcodes for `svc_id` (`0..10`), or `0` if unknown.
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
-        0u32 => 21u32,
+        0u32 => 22u32,
         1u32 => 8u32,
         2u32 => 3u32,
         3u32 => 4u32,
@@ -2657,6 +2659,19 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn wall_time_ns() -> u64 {
         std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.time_ns })
     }
+    fn monotonic_ns() -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            let cur: u64 = st.monotonic_ns
+            if st.monotonic_step_ns != 0u64 {
+                st.monotonic_ns = if st.monotonic_step_ns >= std.u64.MAX - cur {
+                    std.u64.MAX
+                } else {
+                    cur + st.monotonic_step_ns
+                }
+            }
+            cur
+        })
+    }
     fn mc_code() -> u32 {
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 { st.mc_version })
     }
@@ -4267,6 +4282,20 @@ pub fn sim_set_active_mod_slot(s: std.sync.Shared<std.sync.Mutex<SimState>>, mod
 pub fn sim_reset_state_handle(s: std.sync.Shared<std.sync.Mutex<SimState>>, mod_slot: u16) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         let _: Option<u64> = st.state_handles.remove(mod_slot.to_u64())
+    })
+}
+
+/// Sets `SimState.monotonic_ns` returned by `Core.monotonic_ns` on `SimHostV2`.
+pub fn sim_set_monotonic_ns(s: std.sync.Shared<std.sync.Mutex<SimState>>, ns: u64) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.monotonic_ns = ns
+    })
+}
+
+/// Sets `SimState.monotonic_step_ns` added after each `Core.monotonic_ns` read on `SimHostV2`.
+pub fn sim_set_monotonic_step_ns(s: std.sync.Shared<std.sync.Mutex<SimState>>, step_ns: u64) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.monotonic_step_ns = step_ns
     })
 }
 

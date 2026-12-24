@@ -1080,6 +1080,10 @@ pub shareable extern service SysC {
     /// Returns the current operating system process ID.
     fn msys_pid() -> u64 = "msys_pid"
 
+    /// Returns a live monotonic host clock reading in nanoseconds (QPC on Windows,
+    /// `CLOCK_MONOTONIC` on POSIX), or `0` if the OS clock query fails.
+    fn msys_monotonic_ns() -> u64 = "msys_monotonic_ns"
+
     /// Atomically writes `data` to `path` with strict current-user-only permissions
     /// (protected NTFS DACL on Windows; `O_CREAT | O_EXCL | O_NOFOLLOW` mode `0600`
     /// temp file plus `fsync` and atomic rename on POSIX). Fails closed with zero
