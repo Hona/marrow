@@ -1766,15 +1766,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         int tick = ++mirrorTick;
-        CrosshairSnapshot crosshair = runtime.isDedicatedServer() ? CrosshairSnapshot.NONE : this.localCrosshair;
         try {
             publishEntityMirror(players, mirrorEntities, mirrorBatchBuf, tick, null, null, 0);
-            publishPlayerVitals(players, mirrorBatchBuf, tick, null, null, false, crosshair, 0);
-            publishPlayerEffects(players, mirrorBatchBuf, tick);
-            if (serverMiningScratch == null) {
-                serverMiningScratch = new Mc264BlockFacts.MiningScratch();
-            }
-            publishPlayerMining(players, mirrorBatchBuf, serverMiningScratch, tick);
+            publishServerPlayerDetails(players, tick);
             publishPassengerLinks(mirrorBatchBuf, tick);
             if (runtime.isWorldReadActive()) {
                 serverEntityExtras.sync(mirrorEntities, this, runtime, tick);
@@ -1790,6 +1784,25 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         } else {
             serverItemDetails.onInactive(runtime);
         }
+    }
+
+    private void streamJoinedPlayer(ServerPlayer player) {
+        List<ServerPlayer> joined = List.of(player);
+        int tick = ++mirrorTick;
+        publishEntityMirror(joined, new ArrayList<>(), mirrorBatchBuf, tick, null, null,
+            MEM1_FLAG_HAS_PLAYER_XP | MEM1_FLAG_HAS_PLAYER_NAMES);
+        publishServerPlayerDetails(joined, tick);
+        forceRepublishServerPlayerInventory(player, liveEntityId(player.getId()));
+    }
+
+    private void publishServerPlayerDetails(List<ServerPlayer> players, int tick) {
+        CrosshairSnapshot crosshair = runtime.isDedicatedServer() ? CrosshairSnapshot.NONE : this.localCrosshair;
+        publishPlayerVitals(players, mirrorBatchBuf, tick, null, null, false, crosshair, 0);
+        publishPlayerEffects(players, mirrorBatchBuf, tick);
+        if (serverMiningScratch == null) {
+            serverMiningScratch = new Mc264BlockFacts.MiningScratch();
+        }
+        publishPlayerMining(players, mirrorBatchBuf, serverMiningScratch, tick);
     }
 
     private void streamClientEntityMirror(Minecraft mc) {
@@ -1888,7 +1901,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 Math.max(0, (MEM1_TARGET_BATCH_BYTES - MEM1_HEADER_BYTES - playerBytes) / MEM1_ENTITY_BYTES)
             );
             int ec = Math.min(maxE, totalEntities - cursor);
-            // A batch of the own player replaces no snapshot.
+            // A batch of a single player, the own or one that just joined, replaces no snapshot.
             int batchFlags = sourceFlags != 0 ? sourceFlags
                 : first ? (MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS) : 0;
             if (pc > 0) {
@@ -10157,6 +10170,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.acts.join(player, ad.server != null ? ad.server : player.level().getServer());
         ad.runtime.playerInvSync().registerPlayer(liveEntityId(player.getId()));
+        if (ad.runtime.isEntityMirrorActive()) {
+            ad.streamJoinedPlayer(player);
+        }
         ad.pushPlayerEvent(HostAbi.EV_PLAYER_JOIN, player);
         ad.runtime.dispatchIfActive(HostAbi.HOOK_PLAYER_JOIN);
     }

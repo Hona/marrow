@@ -1549,7 +1549,7 @@ pub shareable service WorldRead {
     fn player_selected_slot(_player_id: u64) -> u32
     /// Returns `(pos, yaw, pitch)` for `player_id`, or `.None` when absent.
     fn player_pose(_player_id: u32) -> Option<(Vec3d, f32, f32)>
-    /// Returns `(uuid_hi, uuid_lo)` for `player_id`, or `.None` when absent.
+    /// Returns `(uuid_hi, uuid_lo)` for `player_id`, or `.None` when absent or not yet mirrored.
     fn player_uuid(_player_id: u32) -> Option<(u64, u64)>
     /// Returns `(xp_level, xp_progress, xp_total)` for `player_id` (zeros when absent).
     fn player_xp(_player_id: u32) -> (i32, f32, i32)

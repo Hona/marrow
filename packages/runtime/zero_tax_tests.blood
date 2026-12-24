@@ -103,7 +103,7 @@ test "zero_tax_compute_active_hooks_and_caps_gating" {
     assert (compute_active_hooks(core, empty) & wire.HOOK_FRAME_END) != 0u64
     core.shader_host.dirty_config = false
 
-    // WorldRead-only command mod gets CLIENT_TICK, not HOOK_FRAME_END.
+    // WorldRead-only command mod gets CLIENT_TICK and SERVER_TICK, not HOOK_FRAME_END.
     core.loader.slots[0u64].active = true
     core.loader.slots[0u64].enabled = true
     core.loader.slots[0u64].hooks_mask = wire.HOOK_COMMAND_EXEC
@@ -111,6 +111,7 @@ test "zero_tax_compute_active_hooks_and_caps_gating" {
     core.loader.active_hooks_mask = wire.HOOK_COMMAND_EXEC
     let wr_only: u64 = compute_active_hooks(core, empty)
     assert (wr_only & wire.HOOK_CLIENT_TICK) != 0u64
+    assert (wr_only & wire.HOOK_SERVER_TICK) != 0u64
     assert (wr_only & wire.HOOK_FRAME_END) == 0u64
 
     // WorldWrite cap propagates into compute_active_caps without setting WORLD_READ.

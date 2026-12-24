@@ -493,7 +493,17 @@ priv fn rt_collect_eviction_anchors(pm: world_mirror.PlayerMirror, frame_bytes: 
     out
 }
 
-priv fn rt_refresh_players_for_eviction(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+priv fn rt_ring_of(b: HostBridge, key: str, cached_cfg: str, cached_addr: u64, cached_len: u64) -> (u64, u64) {
+    let .Some(cfg) = b.config.lookup(key) else {
+        return (0u64, 0u64)
+    }
+    if cfg == cached_cfg && cached_addr != 0u64 {
+        return (cached_addr, cached_len)
+    }
+    if rt_parse_ring_desc(cfg) is .Some(ring) { ring } else { (0u64, 0u64) }
+}
+
+priv fn rt_sync_entity_mirror_for_core(mut core: RuntimeCore) needs { sys.SysC, RtC } {
     if core.world_borrowed_to_bridge {
         return
     }
@@ -501,32 +511,21 @@ priv fn rt_refresh_players_for_eviction(mut core: RuntimeCore) needs { sys.SysC,
     if bh == 0u64 {
         return
     }
-    let em_addr: u64 = 0u64
-    let em_len: u64 = 0u64
-    {
-        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
-        defer rt_box_put<HostBridge>(bh, move b_bx)
-        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
-        if b_sl[0u64].config.lookup(CFG_ENTITY_MIRROR_RING) is .Some(raw_cfg) {
-            if raw_cfg.len() > 0u64 {
-                if raw_cfg == b_sl[0u64].entity_mirror_ring_cfg && b_sl[0u64].entity_mirror_ring_addr != 0u64 {
-                    em_addr = b_sl[0u64].entity_mirror_ring_addr
-                    em_len = b_sl[0u64].entity_mirror_ring_len
-                } else if rt_parse_ring_desc(raw_cfg) is .Some((a, l)) {
-                    em_addr = a
-                    em_len = l
-                }
-            }
-        }
-    }
-    if em_addr != 0u64 && em_len != 0u64 {
-        let _applied: u32 = rt_drain_entity_mirror_ring(
-            mut core.world_mirror,
-            em_addr,
-            em_len,
-            RT_ENTITY_MIRROR_DRAIN_MAX,
-        )
-    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let (em_addr, em_len): (u64, u64) = rt_ring_of(
+        b_sl[0u64], CFG_ENTITY_MIRROR_RING,
+        b_sl[0u64].entity_mirror_ring_cfg, b_sl[0u64].entity_mirror_ring_addr, b_sl[0u64].entity_mirror_ring_len,
+    )
+    let (id_addr, id_len): (u64, u64) = rt_ring_of(
+        b_sl[0u64], CFG_PLAYER_ITEM_DETAILS_RING, b_sl[0u64].player_item_details_ring_cfg,
+        b_sl[0u64].player_item_details_ring_addr, b_sl[0u64].player_item_details_ring_len,
+    )
+    rt_box_put<HostBridge>(bh, move b_bx)
+    let _em: u32 = rt_drain_entity_mirror_ring(mut core.world_mirror, em_addr, em_len, RT_ENTITY_MIRROR_DRAIN_MAX)
+    let _id: u32 = rt_drain_player_item_details_ring(
+        mut core.world_mirror.players, id_addr, id_len, RT_ITEM_DETAILS_DRAIN_MAX,
+    )
 }
 
 priv fn ing_apply_record(
@@ -9202,7 +9201,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                         let cur_secs: u64 = world_mirror.section_count(core.world_mirror.chunks)
                         let max_secs: u64 = world_mirror.section_max_capacity(core.world_mirror.chunks)
                         if cur_secs >= max_secs || max_secs - cur_secs < ingest_batch.to_u64() {
-                            rt_refresh_players_for_eviction(mut core)
+                            rt_sync_entity_mirror_for_core(mut core)
                             anchors = rt_collect_eviction_anchors(core.world_mirror.players, core.frame.bytes)
                             anchors_loaded = true
                         }
@@ -9461,6 +9460,9 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
         } else {
             rt_sync_bridge_pose_and_screen(core, false)
+        }
+        if (core.active_caps_mask & (wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_WORLD_WRITE)) != 0u64 {
+            rt_sync_entity_mirror_for_core(mut core)
         }
         let t_srv_end: u64 = std.sys.Clock.now()
         let srv_us: u64 = elapsed_us(t_start, t_srv_end)
@@ -9830,6 +9832,9 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                 rt_set_bridge_current_event(marrow.event_context_empty())
             }
             if want_kind == wire.EV_PLAYER_LEAVE {
+                core.pending_server_events.retain({ ev =>
+                    ev.kind != wire.EV_PLAYER_JOIN || rt_i32_pair_to_u64(ev.a, ev.b) != player_actor_eid
+                })
                 rt_mirror_remove_left_player(mut core, player_actor_eid)
             }
         }

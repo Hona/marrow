@@ -1,0 +1,212 @@
+namespace runtime
+
+priv struct PjtSeen {
+    pub hook_bit: u64
+    pub player_id: u32
+    pub name: str
+    pub uuid: Option<(u64, u64)>
+    pub pos: marrow.Vec3d
+    pub pose: Option<(marrow.Vec3d, f32, f32)>
+    pub listed: u32
+}
+
+priv layer PjtMockDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(_slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let pid: u32 = b.current_event.player_id
+        rt_slot_put<HostBridge>(bh, move b)
+        provide { RuntimeWorldRead(bh) } {
+            let ids: [u32; 8] = [0u32; 8]
+            let seen: PjtSeen = PjtSeen {
+                hook_bit: a1,
+                player_id: pid,
+                name: marrow.WorldRead.player_name(pid),
+                uuid: marrow.WorldRead.player_uuid(pid),
+                pos: marrow.WorldRead.player_pos(pid),
+                pose: marrow.WorldRead.player_pose(pid),
+                listed: marrow.WorldRead.player_list(mut ids),
+            }
+            let all: Vec<PjtSeen> = std.hot.box_take<Vec<PjtSeen>>(sh)
+            all.push(move seen)
+            std.hot.box_put<Vec<PjtSeen>>(sh, move all)
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn pjt_push_player(
+    ring: u64,
+    eid: u64,
+    uuid: (u64, u64),
+    name: str,
+    x: f64,
+    snapshot: bool,
+) -> bool needs { sys.SysC } {
+    let replace: u16 = if snapshot {
+        world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR | world_mirror.MEM1_FLAG_COMMIT_PLAYERS
+    } else {
+        0u16
+    }
+    let raw: [u8; 160] = [0u8; 160]
+    let at: u64 = world_mirror.MEM1_HEADER_BYTES + world_mirror.MEM1_PLAYER_BYTES
+    if !world_mirror.encode_entity_mirror_header(
+        mut raw, 0u64, replace | world_mirror.MEM1_FLAG_HAS_PLAYER_NAMES, 1u16, 0u32, 1u32,
+    ) || !world_mirror.encode_entity_mirror_player(
+        mut raw, world_mirror.MEM1_HEADER_BYTES, eid, uuid.0, uuid.1,
+        x, 64.0f64, -8.5f64, 90.0f32, 15.0f32, 0i32, 0u8, world_mirror.GAME_MODE_SURVIVAL,
+    ) {
+        return false
+    }
+    let n: u64 = world_mirror.encode_entity_mirror_player_name(mut raw, at, name)
+    n != 0u64 && dual_ring_push(ring, raw[0u64..at + n])
+}
+
+priv fn pjt_push_event(ring: u64, kind: u16, eid: i32) -> bool needs { sys.SysC } {
+    dual_ring_event_push(ring, wire.EventRecord { kind: kind, mods: 0u16, a: eid, b: 0i32, c: 0u32 })
+}
+
+priv fn pjt_check_identity(host_flags: u32, tick_hook: u64) needs {
+    sys.SysC,
+    RtC,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+    let se: u64 = test_glue_alloc_dual_ring(4096u64)
+    let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+    let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+    let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+    let em_cap: u64 = 2048u64
+    let em: u64 = test_glue_alloc_dual_ring(em_cap)
+    let id_cap: u64 = 512u64
+    let id: u64 = test_glue_alloc_dual_ring(id_cap)
+    let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+    defer RtC.mrt_free(ce)
+    defer RtC.mrt_free(se)
+    defer RtC.mrt_free(cc)
+    defer RtC.mrt_free(sc)
+    defer RtC.mrt_free(dg)
+    defer RtC.mrt_free(em)
+    defer RtC.mrt_free(id)
+    defer RtC.mrt_free(f_addr)
+
+    test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, host_flags)
+    raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+    raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+    raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+    raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+    raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+
+    rt_shutdown()
+    assert test_set_cfg(0u64, "game_dir", "") == 0i32
+    assert rt_init(f_addr, 0u64) == 0i32
+    defer rt_shutdown()
+    assert test_set_cfg(0u64, CFG_ENTITY_MIRROR_RING, "${em}:${dual_ring_total_bytes(em_cap)}") == 0i32
+    assert test_set_cfg(0u64, CFG_PLAYER_ITEM_DETAILS_RING, "${id}:${dual_ring_total_bytes(id_cap)}") == 0i32
+    let slot_emptied: [u8; 20] = [0u8; 20]
+    assert world_mirror.encode_mid1_control(mut slot_emptied, world_mirror.MID1_OP_CLEAR_SLOT, 7u64, 0u32)
+
+    let slot: u32 = BUILTIN_MOD_COUNT
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let bh: u64 = bridge_handle()
+    let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+    let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+    ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+    c0.mod_count = slot + 1u32
+    test_mount_module(mut c0, slot, wire.HOOK_PLAYER_JOIN | wire.HOOK_PLAYER_LEAVE)
+    c0.agent.mod_enabled[slot.to_u64()] = true
+    c0.active_caps_mask = c0.active_caps_mask | wire.ABI_CAP_WORLD_READ
+    sync_mod_tables(mut c0, mut b0)
+    rt_slot_put<HostBridge>(bh, move b0)
+    rt_slot_put<RuntimeCore>(ch, move c0)
+
+    let sh: u64 = std.hot.box_new<Vec<PjtSeen>>(Vec.new<PjtSeen>())
+    provide { PjtMockDyn(sh) } {
+        let tick: u32 = 0u32
+        while tick < 64u32 {
+            assert pjt_push_player(em, 7u64, (0xA1u64, 0xA2u64), "Ann", 1.5f64, true)
+            assert dual_ring_push(id, slot_emptied)
+            let _t: u32 = rt_dispatch_inner(f_addr, tick_hook)
+            tick += 1u32
+        }
+
+        assert pjt_push_player(em, 42u64, (0xB1u64, 0xB2u64), "Bob", 12.5f64, false)
+        assert pjt_push_event(se, wire.EV_PLAYER_JOIN, 42i32)
+        let _j1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_PLAYER_JOIN)
+
+        assert pjt_push_player(em, 43u64, (0u64, 0u64), "Zero", 3.5f64, false)
+        assert pjt_push_event(se, wire.EV_PLAYER_JOIN, 43i32)
+        let _j2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_PLAYER_JOIN)
+
+        assert pjt_push_event(se, wire.EV_PLAYER_JOIN, 44i32)
+        let _j3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_PLAYER_JOIN)
+
+        assert pjt_push_event(se, wire.EV_PLAYER_LEAVE, 42i32)
+        let _l1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_PLAYER_LEAVE)
+
+        let c1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        test_mount_module(mut c1, slot, wire.HOOK_PLAYER_LEAVE | wire.HOOK_SERVER_TICK)
+        rt_slot_put<RuntimeCore>(ch, move c1)
+        assert pjt_push_player(em, 45u64, (0xC1u64, 0xC2u64), "Cy", 5.5f64, false)
+        assert pjt_push_event(se, wire.EV_PLAYER_JOIN, 45i32)
+        assert pjt_push_event(se, wire.EV_PLAYER_LEAVE, 45i32)
+        let _l2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_PLAYER_LEAVE)
+        assert pjt_push_player(em, 7u64, (0xA1u64, 0xA2u64), "Ann", 1.5f64, true)
+        let _c: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+        let _t2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
+    }
+
+    let seen: Vec<PjtSeen> = std.hot.box_take<Vec<PjtSeen>>(sh)
+    assert seen.len() == 6u64
+
+    assert seen[0u64].hook_bit == wire.HOOK_PLAYER_JOIN && seen[0u64].player_id == 42u32
+    assert seen[0u64].name == "Bob"
+    assert seen[0u64].uuid == .Some((0xB1u64, 0xB2u64))
+    assert seen[0u64].pos.x == 12.5f64 && seen[0u64].pos.y == 64.0f64 && seen[0u64].pos.z == -8.5f64
+    let .Some((at, yaw, pitch)) = seen[0u64].pose else {
+        assert false
+        return
+    }
+    assert at.x == 12.5f64 && at.y == 64.0f64 && at.z == -8.5f64 && yaw == 90.0f32 && pitch == 15.0f32
+    assert seen[0u64].listed == 2u32
+
+    assert seen[1u64].player_id == 43u32 && seen[1u64].name == "Zero"
+    assert seen[1u64].uuid == .Some((0u64, 0u64))
+
+    assert seen[2u64].player_id == 44u32 && seen[2u64].name == ""
+    assert seen[2u64].uuid is .None
+    assert seen[2u64].pose is .None
+
+    assert seen[3u64].hook_bit == wire.HOOK_PLAYER_LEAVE && seen[3u64].player_id == 42u32
+    assert seen[3u64].name == "Bob"
+    assert seen[3u64].uuid == .Some((0xB1u64, 0xB2u64))
+
+    assert seen[4u64].hook_bit == wire.HOOK_PLAYER_LEAVE && seen[4u64].name == "Cy"
+    assert seen[5u64].hook_bit == wire.HOOK_SERVER_TICK && seen[5u64].listed == 1u32
+}
+
+test "player_join_and_leave_hooks_read_the_identity_of_that_player_on_a_dedicated_server" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        pjt_check_identity(wire.HOST_FLAG_SERVER, wire.HOOK_SERVER_TICK)
+    }
+}
+
+test "player_join_and_leave_hooks_read_the_identity_of_that_player_on_a_client_host" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        pjt_check_identity(0u32, wire.HOOK_CLIENT_TICK)
+    }
+}
+
+test "player_join_and_leave_hooks_read_the_identity_of_that_player_on_a_lan_host_whose_client_hangs" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        pjt_check_identity(0u32, wire.HOOK_SERVER_TICK)
+    }
+}

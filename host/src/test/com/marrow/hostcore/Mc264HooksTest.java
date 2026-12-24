@@ -2314,6 +2314,23 @@ public final class Mc264HooksTest {
                 && idxReturnCarried > idxDrainLeave && idxRemovePlayer > idxReturnCarried,
             "Mc264Adapter.onPlayerLeave runs dispatchIfActive -> drainServerCommandsForActor -> returnCarried -> removePlayer");
 
+        List<String> joinCalls = new ArrayList<>();
+        for (java.lang.classfile.MethodModel mm : am.methods()) {
+            if (!"onPlayerJoin".equals(mm.methodName().stringValue()) || mm.code().isEmpty()) {
+                continue;
+            }
+            for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                    joinCalls.add(ii.name().stringValue());
+                }
+            }
+        }
+        int idxMirrorGate = joinCalls.indexOf("isEntityMirrorActive");
+        int idxStreamJoined = joinCalls.indexOf("streamJoinedPlayer");
+        check(idxMirrorGate >= 0 && idxStreamJoined > idxMirrorGate
+                && joinCalls.indexOf("dispatchIfActive") > idxStreamJoined,
+            "Mc264Adapter.onPlayerJoin mirrors the joining player before HOOK_PLAYER_JOIN when a mod reads the world");
+
         // Verify #283 chunk-gen flush runs in onBeforeServerStop (pre-save) while drop warnings/reset run in onServerStop,
         // onBeforeDestroyBlock discards the shared suppress latch (no nested-break poisoning), and onServerPlayerDie syncs.
         Set<String> beforeStopInv = new java.util.HashSet<>();
