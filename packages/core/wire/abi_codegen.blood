@@ -1122,7 +1122,7 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     as_cg_java_int_dec(mut out, "Sound flag: modulate an active looping voice.", "SOUND_UPDATE", SOUND_UPDATE.to_u64())
     as_cg_java_int_dec(mut out, "Sound flag: stop an active voice.", "SOUND_STOP", SOUND_STOP.to_u64())
     as_cg_java_int_dec(mut out, "Sound flag: play as a non-positional 2D UI sound.", "SOUND_UI_2D", SOUND_UI_2D.to_u64())
-    out.push_str("    // Additive wire codec constants (preserve ABI_SCHEMA_HASH = 0xDDF946659267068CL)\n")
+    out.push_str("    // Additive wire codec constants (excluded from ABI_SCHEMA_HASH)\n")
     as_cg_java_int_dec(mut out, "Exact byte size of one CMD_SYNTH_MOUSE (opcode 36) payload.", "CMD_SYNTH_MOUSE_BYTES", CMD_SYNTH_MOUSE_BYTES)
     as_cg_java_int_dec(mut out, "Byte offset of x: f32 inside a CMD_SYNTH_MOUSE payload.", "CMD_SYNTH_MOUSE_OFF_X", CMD_SYNTH_MOUSE_OFF_X)
     as_cg_java_int_dec(mut out, "Byte offset of y: f32 inside a CMD_SYNTH_MOUSE payload.", "CMD_SYNTH_MOUSE_OFF_Y", CMD_SYNTH_MOUSE_OFF_Y)

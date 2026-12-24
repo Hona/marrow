@@ -275,8 +275,8 @@ test "checks additive CMD_*, OUT_CANCEL_INTERACT, and Vessel HOOK_* constants an
     assert (OUT_CANCEL_INTERACT & prior_outs) == 0u32
     assert OUT_CANCEL_INTERACT != OUT_CANCEL_EVENT
 
-    // HOOK_VESSEL_* occupy bits 40..44 inside the 64-bit mask without shifting 0..39.
-    assert HOOK_ACTIVE_COUNT == 45u64
+    // HOOK_VESSEL_* occupy bits 40..44 and HOOK_CLIENT_COMMAND occupies bit 45 without shifting 0..39.
+    assert HOOK_ACTIVE_COUNT == 46u64
     assert HOOK_SLOT_COUNT == 64u64
     assert HOOK_COMMAND_EXEC == (1u64 << 39u64)
     assert HOOK_VESSEL_TERRAIN_REBUILD == (1u64 << 40u64)
@@ -284,6 +284,7 @@ test "checks additive CMD_*, OUT_CANCEL_INTERACT, and Vessel HOOK_* constants an
     assert HOOK_VESSEL_ENTITY_CULL == (1u64 << 42u64)
     assert HOOK_VESSEL_HUD_CACHE == (1u64 << 43u64)
     assert HOOK_VESSEL_STATE_DEDUP == (1u64 << 44u64)
+    assert HOOK_CLIENT_COMMAND == (1u64 << 45u64)
 
     let core_mask: u64 = (1u64 << 40u64) - 1u64
     let vessel_hooks: [u64; 5] = [
@@ -299,5 +300,6 @@ test "checks additive CMD_*, OUT_CANCEL_INTERACT, and Vessel HOOK_* constants an
         vessel_mask = vessel_mask | bit
     }
     assert vessel_mask == (((1u64 << 5u64) - 1u64) << 40u64)
-    assert (core_mask | vessel_mask) == ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)
+    assert (HOOK_CLIENT_COMMAND & (core_mask | vessel_mask)) == 0u64
+    assert (core_mask | vessel_mask | HOOK_CLIENT_COMMAND) == ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)
 }

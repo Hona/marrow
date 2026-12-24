@@ -561,6 +561,10 @@ public final class Mc264Hooks {
                 Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_CLIENT_PACKET_LISTENER, List.of(
+            Hook.headVeto(
+                "sendCommand", "(Ljava/lang/String;)V",
+                ADAPTER, "onClientSendCommand", "(Ljava/lang/String;)Z",
+                Arg.aload(1)),
             Hook.tail(
                 "handleUpdateTags",
                 "(Lnet/minecraft/network/protocol/common/ClientboundUpdateTagsPacket;)V",

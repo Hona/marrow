@@ -5409,6 +5409,118 @@ test "loader_command_event_takes_sender_and_level_from_the_mailbox" {
     }
 }
 
+test "i336_loader_client_command_text_and_event_scoping" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let mb_addr: u64 = RtC.mrt_alloc_zero(CLIENT_COMMAND_MAILBOX_BYTES)
+        defer RtC.mrt_free(frame_addr)
+        defer RtC.mrt_free(mb_addr)
+
+        raw_write_u64(frame_addr + wire.HF_LOCAL_PLAYER_ENTITY, 19u64)
+        raw_write_u32(frame_addr + wire.HF_INTERACT_FLAGS, 3u32)
+        raw_write_u32(frame_addr + wire.HF_TARGET_BLOCK_ID, 77u32)
+        let cli_id: u16 = loader_hook_bit_id(wire.HOOK_CLIENT_COMMAND)
+        assert cli_id == 45u16
+        let filled: marrow.EventContext = loader_fill_event_from_frame(marrow.event_context_empty(), frame_addr, 0i32, 0u64, cli_id)
+        assert filled.hook_id == 45u16 && filled.player_id == 19u32 && filled.flags == 0u32 && filled.hand == 0u8 && filled.block_state_id == 0u32
+
+        let srv_bytes: [u8] = "srv cmd"
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, srv_bytes.len().to_u32())
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, srv_bytes)
+        let cli_bytes: [u8] = "cli cmd"
+        raw_write_u32(mb_addr, cli_bytes.len().to_u32())
+        sys.SysC.msys_mem_write(mb_addr + CLIENT_COMMAND_MAILBOX_HEADER_BYTES, cli_bytes)
+
+        let slot: u32 = BUILTIN_MOD_COUNT + 7u32
+        let nb: HostBridge = HostBridge.new()
+        nb.frame_addr = frame_addr
+        nb.client_command_mailbox_addr = mb_addr
+        nb.client_command_mailbox_len = CLIENT_COMMAND_MAILBOX_BYTES
+        rt_slot_put<HostBridge>(bh, move nb)
+        defer {
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: slot, granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+
+        // Outside both hooks: empty even with both mailboxes populated.
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+        // Inside HOOK_CLIENT_COMMAND: reads client mailbox, not HF_STATUS_DATA.
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        b1.current_event.hook_id = cli_id
+        rt_slot_put<HostBridge>(bh, move b1)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == "cli cmd"
+                let ce: marrow.CommandEvent = marrow.current_command_event()
+                assert ce.text == "cli cmd" && ce.perm_level == 0u8
+            }
+        }
+        // Truncated UTF-8 in client mailbox clamps cleanly; invalid UTF-8 yields empty.
+        let c_trunc: Vec<u8> = lt_fill_status_tail([0xC3u8])
+        sys.SysC.msys_mem_write(mb_addr + CLIENT_COMMAND_MAILBOX_HEADER_BYTES, c_trunc.view_of())
+        raw_write_u32(mb_addr, (wire.STATUS_MAX_BYTES + 1u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                let got: str = marrow.Core.command_text()
+                assert got.len() == wire.STATUS_MAX_BYTES - 1u64
+            }
+        }
+        let bad_utf8: [u8; 2] = [0xFFu8, 'a']
+        sys.SysC.msys_mem_write(mb_addr + CLIENT_COMMAND_MAILBOX_HEADER_BYTES, bad_utf8)
+        raw_write_u32(mb_addr, 2u32)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+        // Dedicated server and is_server_hook return empty for HOOK_CLIENT_COMMAND.
+        sys.SysC.msys_mem_write(mb_addr + CLIENT_COMMAND_MAILBOX_HEADER_BYTES, cli_bytes)
+        raw_write_u32(mb_addr, cli_bytes.len().to_u32())
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        b2.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move b2)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+        b3.is_server_hook = false
+        rt_slot_put<HostBridge>(bh, move b3)
+        raw_write_u32(frame_addr + wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+        // Inside HOOK_COMMAND_EXEC: reads HF_STATUS_DATA, not client mailbox.
+        raw_write_u32(frame_addr + wire.HF_HOST_FLAGS, 0u32)
+        let b4: HostBridge = rt_slot_take<HostBridge>(bh)
+        b4.current_event.hook_id = loader_hook_bit_id(wire.HOOK_COMMAND_EXEC)
+        rt_slot_put<HostBridge>(bh, move b4)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == "srv cmd"
+            }
+        }
+    }
+}
+
 test "op_core_command_text_utf8_truncation_matrix" {
     provide { sys.SysC, RtC } {
         ensure_slots()
@@ -6470,7 +6582,7 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
     provide { sys.SysC, RtC } {
         assert abi_vtable.VTABLE_BYTES == 192u64
         assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 192u64
-        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
         assert marrow.OP_WW_CHUNK_FORCE == 0x0814u32
         assert marrow.CHUNK_FORCE_REQ_WIRE_BYTES == 16u64
         assert marrow.WORLD_MAX_FORCED_CHUNKS == 4096u64
@@ -6823,7 +6935,7 @@ test "sdk_v2_focus_clipboard_chat_key_edges_runtime_dispatch_and_zero_alloc" {
     provide { sys.SysC, RtC } {
         assert abi_vtable.VTABLE_BYTES == 192u64
         assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 192u64
-        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
 
         ensure_slots()
         let bh: u64 = bridge_handle()
@@ -7122,7 +7234,7 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
     provide { sys.SysC, RtC } {
         assert abi_vtable.VTABLE_BYTES == 192u64
         assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 192u64
-        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
         assert wire.OUT_SUPPRESS_VANILLA_DROPS == (1u32 << 12u32)
         assert wire.CMD_COMPONENT_INTERN == 34u16
         assert wire.CMD_CHUNK_FORCE == 37u16
@@ -13376,7 +13488,7 @@ test "issue_244_hud_mirror_and_block_changes_vtable" {
         rt_hud_refresh_cfg_key(mut b_u, CFG_BLOCK_CHANGE_RING, "")
         assert b_u.hud_mirror_ring_addr == 0u64 && b_u.block_change_ring_addr == 0u64
         rt_slot_put<HostBridge>(bh, move b_u)
-        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
     }
 }
 
@@ -13986,7 +14098,7 @@ test "issue_286_client_recipes_mrb1_and_vtable" {
         rt_recipes_reset_shutdown(mut br)
         assert br.recipes.revision == 0u64 && br.recipes.recipe_count == 0u64 && br.recipes.raw.len() == 0u64
         rt_slot_put<HostBridge>(bh, move br)
-        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
     }
 }
 
@@ -14223,7 +14335,7 @@ test "issue_306_registry_ids_mrg1_and_vtable" {
         assert br.registry_ids.next_stamp == 1u64
         assert br.registry_ids.static_snap.count == 0u64 && br.registry_ids.dynamic_snap.count == 0u64
         rt_slot_put<HostBridge>(bh, move br)
-        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
     }
 }
 
@@ -14503,7 +14615,7 @@ test "issue_314_world_meta_and_server_address_vtable" {
         rt_world_meta_refresh_cfg_key(mut bu, CFG_WORLD_META_RING, "")
         assert bu.world_meta_ring_addr == 0u64 && bu.world_meta_ring_len == 0u64
         rt_slot_put<HostBridge>(bh, move bu)
-        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
     }
 }
 
@@ -14740,6 +14852,6 @@ test "issue_329_entity_extras_ring_and_vtable" {
         let bx: HostBridge = rt_slot_take<HostBridge>(bh)
         assert world_mirror.entity_extras_len(bx.world_mirror.entities) == 0u64
         rt_slot_put<HostBridge>(bh, move bx)
-        assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+        assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
     }
 }

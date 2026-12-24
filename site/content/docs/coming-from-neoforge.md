@@ -16,7 +16,7 @@ Your NeoForge instincts carry straight over to Marrow. You still separate conten
 |---|---|---|
 | neoforge.mods.toml | `marrow.blood` (+ `package.blood`) | Declares `caps` and `hooks` up front, checked at fuse time. |
 | DeferredRegister | `content.ContentPackBuilder` | Packs 16 fixed-stride tables into an `MCNT` blob in `.clot` slot 10. |
-| @SubscribeEvent / IEventBus | `hooks: [...]` + `on_*` functions | Static topological dispatch across 45 typed hooks; zero reflection. |
+| @SubscribeEvent / IEventBus | `hooks: [...]` + `on_*` functions | Static topological dispatch across 46 typed hooks; zero reflection. |
 | RegisterMenuScreensEvent | `kit_vanilla` + `marrow.Ui` | Immediate-mode, pixel-snapped screens; open with `World.open_screen`. |
 | IItemHandler / IEnergyStorage | `resource.Inventory` | One flat SoA container for items, fluids, and energy with `simulate: bool`. |
 | DataComponentType | `StackHandle.aux_val` + `component.ComponentInternTable` | 64-bit inline scalar for hot fields; interned canonical `MCP1` `ComponentPatch` bytes for structured data. |

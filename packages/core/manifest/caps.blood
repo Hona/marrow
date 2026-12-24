@@ -47,10 +47,10 @@ pub const CAP_HOST_MASK: u64 = 0x0007_0000u64
 /// Bitmask covering all assigned capability bits (engine and host).
 pub const CAP_VALID_MASK: u64 = CAP_ENGINE_MASK | CAP_HOST_MASK
 
-/// Number of canonical lifecycle and frame hook bits (`0..44`).
-pub const HOOK_COUNT: u32 = 45u32
-/// Bitmask covering all assigned lifecycle and frame hook bits (`0..44`).
-pub const HOOK_VALID_MASK: u64 = 0x0000_1FFF_FFFF_FFFFu64
+/// Number of canonical lifecycle and frame hook bits (`0..45`).
+pub const HOOK_COUNT: u32 = 46u32
+/// Bitmask covering all assigned lifecycle and frame hook bits (`0..45`).
+pub const HOOK_VALID_MASK: u64 = 0x0000_3FFF_FFFF_FFFFu64
 
 /// Hook bit: one-time mod initialization.
 pub const HOOK_INIT: u64 = 1u64 << 0u32
@@ -142,6 +142,8 @@ pub const HOOK_VESSEL_ENTITY_CULL: u64 = 1u64 << 42u64
 pub const HOOK_VESSEL_HUD_CACHE: u64 = 1u64 << 43u64
 /// Hook bit: Vessel render state deduplication boundary.
 pub const HOOK_VESSEL_STATE_DEDUP: u64 = 1u64 << 44u64
+/// Hook bit: client-only callback before a player-typed command leaves the client.
+pub const HOOK_CLIENT_COMMAND: u64 = 1u64 << 45u64
 
 /// Resolves a capability variant name (with or without a single leading `.`) to its bitmask.
 pub fn cap_from_name(name: str) -> Option<u64> {
@@ -353,6 +355,8 @@ pub fn hook_from_name(name: str) -> Option<u64> {
         .Some(HOOK_VESSEL_HUD_CACHE)
     } else if bytes_eq(key, "VesselStateDedup") || bytes_eq(key, "StateDedup") {
         .Some(HOOK_VESSEL_STATE_DEDUP)
+    } else if bytes_eq(key, "ClientCommand") {
+        .Some(HOOK_CLIENT_COMMAND)
     } else {
         .None
     }
@@ -406,6 +410,7 @@ pub fn hook_name(bit: u32) -> str {
         42u32 => "VesselEntityCull",
         43u32 => "VesselHudCache",
         44u32 => "VesselStateDedup",
+        45u32 => "ClientCommand",
         _ => "",
     }
 }
@@ -458,6 +463,7 @@ pub fn hook_fn_name(bit: u32) -> str {
         42u32 => "on_vessel_entity_cull",
         43u32 => "on_vessel_hud_cache",
         44u32 => "on_vessel_state_dedup",
+        45u32 => "on_client_command",
         _ => "",
     }
 }
@@ -510,6 +516,7 @@ pub fn hook_const_name(bit: u32) -> str {
         42u32 => "HOOK_VESSEL_ENTITY_CULL",
         43u32 => "HOOK_VESSEL_HUD_CACHE",
         44u32 => "HOOK_VESSEL_STATE_DEDUP",
+        45u32 => "HOOK_CLIENT_COMMAND",
         _ => "",
     }
 }
@@ -535,7 +542,7 @@ pub fn format_hooks(mask: u64) -> str {
     finish_utf8(b)
 }
 
-/// Canonical hook bits (`0..44`) not dispatched by the live `1.7.10`, `1.21.1`, or `26.1.2` hosts.
+/// Canonical hook bits (`0..45`) not dispatched by the live `1.7.10`, `1.21.1`, or `26.1.2` hosts.
 priv const UNWIRED_HOOKS_COMMON: u64 = HOOK_CHUNK_GEN
     | HOOK_WORLD_SHADOW
     | HOOK_WORLD_TRANSLUCENT
@@ -548,8 +555,9 @@ priv const UNWIRED_HOOKS_COMMON: u64 = HOOK_CHUNK_GEN
     | HOOK_LOOT_MODIFY
     | HOOK_VESSEL_ENTITY_CULL
     | HOOK_VESSEL_STATE_DEDUP
+    | HOOK_CLIENT_COMMAND
 
-/// Canonical hook bits (`0..44`) not dispatched by the live `1.21.1` or `26.1.2` hosts.
+/// Canonical hook bits (`0..45`) not dispatched by the live `1.21.1` or `26.1.2` hosts.
 ///
 /// Adds `HOOK_CHUNK_DECORATE` and `HOOK_VESSEL_TERRAIN_REBUILD`, which are mapped
 /// and dispatched through optional `Mc17PatchPlan` hooks on `1.7.10` but are never
@@ -567,7 +575,7 @@ pub fn has_host_hook_table(mc_code: u32) -> bool {
         || mc_code == wire.MC_1_7_10
 }
 
-/// Returns the bitmask of canonical hooks (`0..44`) dispatched by the live host
+/// Returns the bitmask of canonical hooks (`0..45`) dispatched by the live host
 /// for packed Minecraft version `mc_code` (`wire.MC_*`).
 ///
 /// For `wire.MC_26_4_1`, the mask comes directly from `wire.HostStatus.Wired` in
@@ -586,7 +594,7 @@ pub fn host_dispatched_hooks_mask(mc_code: u32) -> u64 {
     }
 }
 
-/// Returns the assigned hook bits in `hooks_mask` (`0..44`) that are not
+/// Returns the assigned hook bits in `hooks_mask` (`0..45`) that are not
 /// dispatched by the live host for packed Minecraft version `mc_code`.
 ///
 /// Unassigned bits outside `HOOK_VALID_MASK` are masked off. Unrecognized or
@@ -596,7 +604,7 @@ pub fn unwired_host_hooks(hooks_mask: u64, mc_code: u32) -> u64 {
     (hooks_mask & HOOK_VALID_MASK) & (~host_dispatched_hooks_mask(mc_code))
 }
 
-/// Returns the required capability bitmask (`CAP_*`) for hook `hook_bit` (`0..44`).
+/// Returns the required capability bitmask (`CAP_*`) for hook `hook_bit` (`0..45`).
 ///
 /// Matches the canonical Cap Gate table in `packages/core/wire` and
 /// `packages/core/wire/abi_schema.blood`. Returns `0` for hooks without an extra capability gate
@@ -649,6 +657,7 @@ pub fn hook_required_caps(hook_bit: u32) -> u64 {
         42u32 => CAP_RENDER,
         43u32 => CAP_RENDER | CAP_HUD,
         44u32 => CAP_RENDER,
+        45u32 => CAP_INPUT,
         _ => 0u64,
     }
 }
@@ -725,6 +734,7 @@ pub const HOOK_CLIENT_MASK: u64 = HOOK_CLIENT_TICK
     | HOOK_VESSEL_ENTITY_CULL
     | HOOK_VESSEL_HUD_CACHE
     | HOOK_VESSEL_STATE_DEDUP
+    | HOOK_CLIENT_COMMAND
 
 /// Hook bits whose canonical `wire.AbiDomain` is `.Server`.
 pub const HOOK_SERVER_MASK: u64 = HOOK_VALID_MASK & (~(HOOK_SHARED_MASK | HOOK_CLIENT_MASK))

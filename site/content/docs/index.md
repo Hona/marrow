@@ -45,7 +45,7 @@ description: Build Minecraft mods in Blood. Start with the quickstart, follow a 
 - [Coming from Forge 1.7.10](coming-from-forge-1710.md)
   Leave behind Forge 1.7.10, TileEntity HashMaps, OreDictionary, GuiContainer, and RetroFuturaGradle.
 - [Coming from Mixin](coming-from-mixin.md)
-  Replace fragile @Inject, @Redirect, @ModifyVariable, and @Accessor patches with 45 typed engine hooks, explicit capabilities, proxy classes, and per-mod trap isolation.
+  Replace fragile @Inject, @Redirect, @ModifyVariable, and @Accessor patches with 46 typed engine hooks, explicit capabilities, proxy classes, and per-mod trap isolation.
 - [Coming from Architectury](coming-from-architectury.md)
   Collapse common/, fabric/, and neoforge/ 3-subproject Gradle splits and @ExpectPlatform stubs into one Blood package targeting Minecraft 26.4.1.
 - [Coming from KubeJS & datapacks](coming-from-kubejs-datapacks.md)

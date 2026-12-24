@@ -318,6 +318,12 @@ public final class HostCoreRuntime {
     /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MRB1} v1 client recipe book region. */
     public static final String CFG_CLIENT_RECIPES_REGION = "marrow.client_recipes_region";
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the reusable client command mailbox region. */
+    public static final String CFG_CLIENT_COMMAND_REGION = "marrow.client_command_region";
+
+    /** Exact byte size of the client command mailbox: 4-byte LE UTF-8 length + {@link HostAbi#STATUS_MAX_BYTES}. */
+    public static final int CLIENT_COMMAND_MAILBOX_BYTES = 4 + (int) HostAbi.STATUS_MAX_BYTES;
+
     /** Native config key carrying {@code "<addr>:<len>"} of the retained static {@code MRG1} v1 registry ID region. */
     public static final String CFG_REGISTRY_IDS_STATIC_REGION = "marrow.registry_ids_static_region";
 
@@ -487,7 +493,7 @@ public final class HostCoreRuntime {
     public static final long QUERY_ABI_SCHEMA_HASH = 13L;
 
     /** Compiled ABI schema hash fingerprint verified against {@link HostAbi#ABI_SCHEMA_HASH}. */
-    public static final long COMPILED_ABI_SCHEMA_HASH = 0xDDF946659267068CL;
+    public static final long COMPILED_ABI_SCHEMA_HASH = 0x743CD49B553E7CC0L;
 
     /** Fixed 24-byte payload header length for {@link HostAbi#CMD_PORT_MIRROR_SYNC}. */
     public static final int CMD_PORT_MIRROR_HEADER_BYTES = 24;
@@ -830,6 +836,8 @@ public final class HostCoreRuntime {
     private final RetainedRegion blockFactsRegion = new RetainedRegion(CFG_BLOCK_FACTS_REGION, "BLOCK_FACTS");
     private final RetainedRegion toolTableRegion = new RetainedRegion(CFG_TOOL_TABLE_REGION, "TOOL_TABLE");
     private final RetainedRegion clientRecipesRegion = new RetainedRegion(CFG_CLIENT_RECIPES_REGION, "CLIENT_RECIPES");
+    private final RetainedRegion clientCommandRegion = new RetainedRegion(CFG_CLIENT_COMMAND_REGION, "CLIENT_COMMAND");
+    private final ThreadLocal<int[]> clientCommandGuard = ThreadLocal.withInitial(() -> new int[1]);
     private final RetainedRegion registryIdsStaticRegion = new RetainedRegion(CFG_REGISTRY_IDS_STATIC_REGION, "REGISTRY_IDS_STATIC");
     private final RetainedRegion registryIdsDynamicRegion = new RetainedRegion(CFG_REGISTRY_IDS_DYNAMIC_REGION, "REGISTRY_IDS_DYNAMIC");
     private final ComponentInternBridge.DeltaSink componentDeltaSink =
@@ -1039,6 +1047,7 @@ public final class HostCoreRuntime {
     private DualSpscRing batchMetaPoisonRing;
     private long batchMetaPoisonUntilHead;
     private int serverCmdDrainDepth;
+    private int clientCmdDrainDepth;
     private final PlayerInvSync.IntMetaPredicate batchPoisonedMetaPredicate =
         new PlayerInvSync.IntMetaPredicate() {
             @Override
@@ -4434,6 +4443,7 @@ public final class HostCoreRuntime {
         blockFactsRegion.clearOnShutdown();
         toolTableRegion.clearOnShutdown();
         clientRecipesRegion.clearOnShutdown();
+        clientCommandRegion.clearOnShutdown();
         registryIdsStaticRegion.clearOnShutdown();
         registryIdsDynamicRegion.clearOnShutdown();
         clearShaderBlockStatesRegionOnShutdown();
@@ -4715,6 +4725,125 @@ public final class HostCoreRuntime {
         }
         drainServerCommandsForActor(senderEntityId);
         return out;
+    }
+
+    /**
+     * Suppresses {@link #dispatchClientCommand(String)} on the calling thread while a mod-issued
+     * {@code Ui.send_chat("/...")} call runs {@code ClientPacketListener.sendCommand(String)}.
+     * Always pair with {@link #exitClientCommandSuppress()} in a {@code finally} block.
+     */
+    public void enterClientCommandSuppress() {
+        clientCommandGuard.get()[0]++;
+    }
+
+    /** Leaves a {@link #enterClientCommandSuppress()} scope on the calling thread. */
+    public void exitClientCommandSuppress() {
+        int[] depth = clientCommandGuard.get();
+        if (depth[0] > 0) {
+            depth[0]--;
+        }
+    }
+
+    /**
+     * Dispatches client-only {@link HostAbi#HOOK_CLIENT_COMMAND} before a player-typed command is
+     * sent to the server. Expects {@code command} without the leading {@code '/'} (matching
+     * {@code ClientPacketListener.sendCommand(String)}), so a double-slash command such as
+     * {@code //set} keeps its second {@code '/'}.
+     *
+     * <p>Uses a dedicated off-heap mailbox published under {@value #CFG_CLIENT_COMMAND_REGION}
+     * instead of {@code HF_STATUS_LEN}/{@code HF_STATUS_DATA} or {@code HF_COMBAT_LOOT_*}, so
+     * concurrent server {@link #dispatchCommandExec} and client {@code dispatchClientCommand} calls
+     * in singleplayer never overwrite each other. Returns {@code false} immediately on dedicated
+     * servers, when no mod subscribes to {@link HostAbi#HOOK_CLIENT_COMMAND}, when {@code command}
+     * is empty, or on same-thread re-entry / {@link #enterClientCommandSuppress()}.
+     *
+     * @return {@code true} when a subscribed mod cancelled the command ({@link HostAbi#OUT_CANCEL_EVENT})
+     */
+    public boolean dispatchClientCommand(String command) {
+        int out = dispatchClientCommandRaw(command);
+        return out > 0 && (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+    }
+
+    int dispatchClientCommandRaw(String command) {
+        if (shutdownDone || dedicatedServer || !initialized || command == null || command.isEmpty()
+            || (activeHooksMask & HostAbi.HOOK_CLIENT_COMMAND) == 0L) {
+            return 0;
+        }
+        int[] depth = clientCommandGuard.get();
+        if (depth[0] > 0) {
+            return 0;
+        }
+        byte[] utf8 = command.getBytes(StandardCharsets.UTF_8);
+        int n = clampUtf8Boundary(utf8, (int) HostAbi.STATUS_MAX_BYTES);
+        if (n <= 0) {
+            return 0;
+        }
+        depth[0]++;
+        try {
+            synchronized (eventContextLock) {
+                if (shutdownDone || !initialized || this.hostFrame == null
+                    || (activeHooksMask & HostAbi.HOOK_CLIENT_COMMAND) == 0L) {
+                    return 0;
+                }
+                OffHeapRegion mailbox = ensureClientCommandRegion();
+                if (mailbox == null) {
+                    return 0;
+                }
+                int prevLen = Math.max(0, Math.min(mailbox.getInt(0L), (int) HostAbi.STATUS_MAX_BYTES));
+                byte[] prevBytes = null;
+                if (prevLen > 0) {
+                    prevBytes = new byte[prevLen];
+                    mailbox.getBytes(4L, prevBytes, 0, prevLen);
+                }
+                try {
+                    mailbox.putBytes(4L, utf8, 0, n);
+                    if (prevLen > n) {
+                        mailbox.fillZero(4L + n, prevLen - n);
+                    }
+                    backend.releaseFence();
+                    mailbox.putInt(0L, n);
+                    backend.releaseFence();
+                    if (clientDimensionSet) {
+                        hostFrame.putInt(HostAbi.HF_DIMENSION_ID, clientDimensionId);
+                    }
+                    return dispatchIfActive(HostAbi.HOOK_CLIENT_COMMAND);
+                } finally {
+                    if (prevBytes != null) {
+                        mailbox.putBytes(4L, prevBytes, 0, prevLen);
+                        if (n > prevLen) {
+                            mailbox.fillZero(4L + prevLen, n - prevLen);
+                        }
+                        backend.releaseFence();
+                        mailbox.putInt(0L, prevLen);
+                    } else {
+                        mailbox.putInt(0L, 0);
+                        mailbox.fillZero(4L, n);
+                    }
+                    backend.releaseFence();
+                }
+            }
+        } finally {
+            depth[0]--;
+        }
+    }
+
+    private OffHeapRegion ensureClientCommandRegion() {
+        OffHeapRegion existing = clientCommandRegion.current();
+        if (existing != null) {
+            return existing;
+        }
+        if (!clientCommandRegion.publish(
+            new byte[CLIENT_COMMAND_MAILBOX_BYTES],
+            CLIENT_COMMAND_MAILBOX_BYTES,
+            CLIENT_COMMAND_MAILBOX_BYTES
+        )) {
+            return null;
+        }
+        return clientCommandRegion.current();
+    }
+
+    OffHeapRegion clientCommandRegionForTest() {
+        return clientCommandRegion.current();
     }
 
     /**
@@ -5338,21 +5467,33 @@ public final class HostCoreRuntime {
                 || (!batchRejectedMetaIds.isEmpty() && batchRejectedMetaIds.contains(Integer.valueOf(metaId))));
     }
 
-    /** Drains pending commands from {@code rings.clientCmd} (client/render thread only). */
+    /**
+     * Drains pending commands from {@code rings.clientCmd} in strict FIFO order (client/render
+     * thread only). Re-entrant calls return {@code 0} immediately so the active outer loop keeps
+     * FIFO order without overwriting {@code clientCmdScratch}.
+     */
     public int drainClientCommands() {
+        if (clientCmdDrainDepth > 0) {
+            return 0;
+        }
         int processed = 0;
-        while (processed < MAX_DRAIN_PER_CALL) {
-            int peek = rings.clientCmd.peekLength();
-            if (peek < 0) {
-                break;
+        clientCmdDrainDepth++;
+        try {
+            while (processed < MAX_DRAIN_PER_CALL) {
+                int peek = rings.clientCmd.peekLength();
+                if (peek < 0) {
+                    break;
+                }
+                byte[] buf = peek <= clientCmdScratch.length ? clientCmdScratch : new byte[peek];
+                int len = rings.clientCmd.tryPop(buf, 0, buf.length);
+                if (len < 0) {
+                    break;
+                }
+                processed++;
+                dispatchClientCommandRecord(buf, len);
             }
-            byte[] buf = peek <= clientCmdScratch.length ? clientCmdScratch : new byte[peek];
-            int len = rings.clientCmd.tryPop(buf, 0, buf.length);
-            if (len < 0) {
-                break;
-            }
-            processed++;
-            dispatchClientCommandRecord(buf, len);
+        } finally {
+            clientCmdDrainDepth--;
         }
         return processed;
     }

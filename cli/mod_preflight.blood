@@ -651,6 +651,21 @@ test "cli_mod_preflight_hook_caps_and_examples" {
             },
         }
 
+        // 9b. .ClientCommand requires .Input and rejects missing gate; passes with .Input and on_client_command().
+        let d_cc_miss: str = pjoin(base, "missing-client-cmd-gate")
+        mpf_write_case(d_cc_miss, "", ".ClientCommand", "namespace demo\npub fn on_client_command() needs { marrow.Core } {}\n")
+        match check_mod_dir_manifest_hooks(d_cc_miss) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("marrow.blood")
+                assert error.contains(".ClientCommand")
+                assert error.contains(".Input")
+            },
+        }
+        let d_cc_ok: str = pjoin(base, "client-cmd-ok")
+        mpf_write_case(d_cc_ok, ".Input", ".ClientCommand", "namespace demo\npub fn on_client_command() needs { marrow.Core } {}\n")
+        assert check_mod_dir_manifest_hooks(d_cc_ok) is .Ok
+
         // 10. Multi-line needs with comments, trailing comma, generic return type, and decoy literals passes.
         let d_multi: str = pjoin(base, "multi-ok")
         let multi_src: str = "namespace demo\npriv const DECOY: str = \"pub fn on_server_tick(x: i32) needs { marrow.Host } {}\"\npriv const RAW: str = r#\"pub fn on_server_tick() needs { std.sys.Fs } {}\"#\n// pub fn on_server_tick() needs { marrow.Host } {}\npub fn on_server_tick() -> Option<(u32, str)> needs {\n    marrow.Core,\n    // save comes from .WorldWrite\n    marrow.Save,\n    marrow.Data,\n} {\n    .None\n}\n"

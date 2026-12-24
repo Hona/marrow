@@ -114,3 +114,22 @@ marrow drive logs --since 0
 :::
 
 Live command feedback plate paired with crimson versus ice-blue additive slash bursts.
+
+## 5. Client-only commands {#client-command}
+
+To handle a command strictly on the client, including on servers without your mod, add `.ClientCommand` to `hooks` and `.Input` to `caps` in `marrow.blood`. `on_client_command` runs once before a player-typed command is signed or sent, with `marrow.Core.command_text()` holding the text without its leading `/` (a double-slash command like `//set` keeps its second `/`). Call `marrow.Core.cancel_event()` to keep the command on the client so nothing is sent to the server.
+
+```blood title=mymod/client_cmd.blood
+namespace mymod
+
+/// Intercepts `/mymod ...` before it leaves the client.
+pub fn on_client_command() needs { marrow.Core } {
+    let text: str = marrow.Core.command_text()
+    let parsed = cmd.parse(build_commands(), text, 0u8)
+    if !parsed.ok { return }
+    marrow.Core.cancel_event()
+    marrow.Core.log(.Info, "handled client command ${parsed.handler_id}")
+}
+```
+
+`on_client_command` is never dispatched on dedicated servers, does not fire for server-sent click-event commands (`sendUnattendedCommand`), and skips commands sent by mods via `Ui.send_chat("/...")` so forwarding cannot loop. It reads from a separate client mailbox, so it never collides with server-side `on_command_exec` in singleplayer. Tab completion and printing a reply into local chat are not included yet.

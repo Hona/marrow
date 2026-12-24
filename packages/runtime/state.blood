@@ -85,6 +85,17 @@ pub const CFG_HUD_MIRROR_RING: str = "marrow.hud_mirror_ring"
 /// region descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_CLIENT_RECIPES_REGION: str = "marrow.client_recipes_region"
 
+/// Config key carrying the host-published reusable off-heap client command mailbox
+/// descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+/// Layout: `u32` LE UTF-8 byte length at offset `0`, followed by `wire.STATUS_MAX_BYTES` UTF-8 bytes.
+pub const CFG_CLIENT_COMMAND_REGION: str = "marrow.client_command_region"
+
+/// Header byte size (`u32` LE UTF-8 byte length) of the client command mailbox region.
+pub const CLIENT_COMMAND_MAILBOX_HEADER_BYTES: u64 = 4u64
+
+/// Exact byte size of the client command mailbox region (`4 + wire.STATUS_MAX_BYTES`).
+pub const CLIENT_COMMAND_MAILBOX_BYTES: u64 = 4u64 + wire.STATUS_MAX_BYTES
+
 /// Config key carrying the host-published retained off-heap static built-in registry ID
 /// (`MRG1` v1) region descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_REGISTRY_IDS_STATIC_REGION: str = "marrow.registry_ids_static_region"
@@ -728,6 +739,12 @@ pub struct HostBridge {
     pub current_event: marrow.EventContext
     /// Validated UTF-8 command text decoded from `HF_STATUS_DATA` during `HOOK_COMMAND_EXEC` (empty otherwise).
     pub current_command_text: str
+    /// Validated UTF-8 command text decoded from the dedicated client command mailbox during `HOOK_CLIENT_COMMAND` (empty otherwise).
+    pub current_client_command_text: str
+    /// Cached off-heap address of the dedicated client command mailbox (`CFG_CLIENT_COMMAND_REGION`, `0` when unset).
+    pub client_command_mailbox_addr: u64
+    /// Cached byte length of the dedicated client command mailbox (`0` when unset).
+    pub client_command_mailbox_len: u64
     /// `true` strictly while dispatching a `HOOK_COMBAT_DAMAGE` hook.
     pub in_combat_damage: bool
     /// Active `HOOK_COMBAT_DAMAGE` mailbox snapshot (zeroed outside combat damage dispatch).
@@ -1336,6 +1353,9 @@ pub fn HostBridge.new() -> HostBridge {
         partial_tick: 0.0f32,
         current_event: marrow.event_context_empty(),
         current_command_text: "",
+        current_client_command_text: "",
+        client_command_mailbox_addr: 0u64,
+        client_command_mailbox_len: 0u64,
         in_combat_damage: false,
         current_combat_info: marrow.combat_event_info_empty(),
         screen_open: false,
@@ -8696,6 +8716,9 @@ pub fn compute_active_hooks(
     }
     let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE | mod_hooks
     let is_client: bool = (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+    if !is_client {
+        mask = mask & (~wire.HOOK_CLIENT_COMMAND)
+    }
     if (compute_active_caps(core, mods_meta) & (wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_WORLD_WRITE)) != 0u64 {
         if !is_client {
             mask = mask | wire.HOOK_SERVER_TICK

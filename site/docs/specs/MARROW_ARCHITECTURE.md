@@ -69,10 +69,10 @@ External `MarrowMC/*` mod repositories live outside this repo: `bloodstream`, `v
 
 `packages/core/wire/abi_schema.blood` is the single source of truth for the Java-to-Blood wire layout, checked with `marrow abi-gen --check`:
 - `wire.ABI_VERSION = 1`
-- `wire.ABI_SCHEMA_HASH = 0xDDF946659267068C` (XXH64, verified against `HostAbi.ABI_SCHEMA_HASH` at startup via `QUERY_ABI_SCHEMA_HASH = 13`)
+- `wire.ABI_SCHEMA_HASH = 0x743CD49B553E7CC0` (XXH64, verified against `HostAbi.ABI_SCHEMA_HASH` at startup via `QUERY_ABI_SCHEMA_HASH = 13`)
 - `wire.FRAME_MAGIC = 0x4D525731` (`"MRW1"`), `wire.HOST_FRAME_BYTES = 4096` (128-byte aligned, allocated off-heap via `Arena.global()`)
 - `wire.CHUNK_BUF_MAGIC = 0x4D43484B` (`"MCHK"`)
-- `HOOK_*`: 45 canonical hooks (bits `0..44`) in the 64-bit `active_hooks_mask` at `HostFrame` `0x010`. When a bit is `0`, Java skips the FFM crossing.
+- `HOOK_*`: 46 canonical hooks (bits `0..45`) in the 64-bit `active_hooks_mask` at `HostFrame` `0x010`. When a bit is `0`, Java skips the FFM crossing.
 - **5 disjoint `192 B` cache-line-padded SPSC rings** (`DualRingHeader`: `head` at `0`, `tail` at `64`, `cap` at `128`, `dropped` at `136`), anchored at `HostFrame` `0x3D0..0x3F0`: `clientEventRingAddr`, `serverEventRingAddr`, `clientCmdRingAddr`, `serverCmdRingAddr`, and `diagRingAddr`.
 - **10 exported C ABI entrypoints** (`packages/runtime/lib.blood`): `marrow_abi_version`, `marrow_init`, `marrow_shutdown`, `marrow_dispatch`, `marrow_on_resize`, `marrow_poll_control`, `marrow_reload_mod`, `marrow_mmap_clot`, `marrow_query`, and `marrow_set_config`. (Internal runtime callbacks `mrt_svc_dispatch` and `mrt_vtp_mesh_worker` are also exported for `.bmod` vtables and worker threads.)
 

@@ -35,7 +35,7 @@ export const SITE_COUNTS = {
   cliCommands: 47,
   workspacePackages: 66,
   workspaceEdges: 256,
-  hooks: 45,
+  hooks: 46,
   sdkV2Opcodes: 225,
   hostCoreSuites: 21,
   crossLangWireChecks: 952,
@@ -94,7 +94,7 @@ export const CAP_DEFS: CapDef[] = [
   { id: "Process", bit: 18, group: "host", service: "std.sys.Process", desc: "Spawn external operating-system processes." },
 ];
 
-// Core hook subset displayed in /playground (45 active hooks total in packages/core/wire).
+// Core hook subset displayed in /playground (46 active hooks total in packages/core/wire).
 export const HOOK_DEFS = [
   { id: "HOOK_INIT", bit: 0, fn: "on_init", label: "Init" },
   { id: "HOOK_SHUTDOWN", bit: 1, fn: "on_shutdown", label: "Shutdown" },

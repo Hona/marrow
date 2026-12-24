@@ -3346,7 +3346,7 @@ public final class Mc264HooksTest {
      * compiled {@code Mc264Adapter.onServerCommand} switch bytecode when present.
      */
     private static void testHostWiringMatchesSchema(Path adapterClass) throws Exception {
-        check(HostAbi.ABI_SCHEMA_HASH == 0xDDF946659267068CL, "ABI_SCHEMA_HASH preserved");
+        check(HostAbi.ABI_SCHEMA_HASH == 0x743CD49B553E7CC0L, "ABI_SCHEMA_HASH preserved");
         check(HostAbi.MC_LATEST == HostAbi.MC_26_4_1, "MC_LATEST is MC_26_4_1");
         check(HostAbi.HOST_STATUS_MC_VERSION == HostAbi.MC_LATEST,
             "HOST_STATUS_MC_VERSION matches MC_LATEST (" + HostAbi.MC_LATEST + ")");
@@ -4643,6 +4643,18 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.TAIL
                 && hook.targetName().equals("onClientRecipeBookChanged")),
             "client hooks ClientRecipeBook.rebuildCollections tail");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false).stream().anyMatch(hook ->
+            hook.methodName().equals("sendCommand")
+                && hook.methodDesc().equals("(Ljava/lang/String;)V")
+                && hook.point() == ClassFileHooker.Point.HEAD_VETO
+                && hook.targetName().equals("onClientSendCommand")
+                && hook.targetDesc().equals("(Ljava/lang/String;)Z")),
+            "client hooks ClientPacketListener.sendCommand headVeto");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false).stream().noneMatch(hook ->
+            hook.methodName().equals("sendUnattendedCommand")),
+            "client does not hook sendUnattendedCommand before vanilla confirmation");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, true).isEmpty(),
+            "dedicated server has no ClientPacketListener hooks");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false).stream().anyMatch(hook ->
             hook.methodName().equals("handleUpdateTags")
                 && hook.point() == ClassFileHooker.Point.TAIL

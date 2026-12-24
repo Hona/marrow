@@ -72,6 +72,7 @@ public final class HostCoreRuntimeTest {
             testIssue286ClientRecipesCodecAndRegion(tmp);
             testIssue306RegistryIdsCodecAndRegions(tmp);
             testIssue314WorldMetaAndServerAddress(tmp);
+            testIssue336ClientCommandHookAndIsolation(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             testChunkGenEntityTickAndWorldSeed(tmp);
@@ -1813,7 +1814,7 @@ public final class HostCoreRuntimeTest {
     private static void testIssue199PlayerInvWritesAndForceRepublish(Path tmp) throws Exception {
         check(HostAbi.isCmdWired(HostAbi.CMD_SET_PLAYER_SLOT), "i199: CMD_SET_PLAYER_SLOT marked Wired");
         check(HostAbi.isCmdWired(HostAbi.CMD_SET_CARRIED), "i199: CMD_SET_CARRIED marked Wired");
-        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i199: ABI_SCHEMA_HASH preserved");
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i199: ABI_SCHEMA_HASH preserved");
 
         Path gameDir = tmp.resolve("i199-game").toAbsolutePath().normalize();
         MockBackend b = new MockBackend();
@@ -2100,7 +2101,7 @@ public final class HostCoreRuntimeTest {
             checkEq("", be.configs.get(HostCoreRuntime.CFG_MENU_ITEM_DETAILS_RING), "i255: menu ring cleared on shutdown");
             check(rt.playerItemDetailsRingForTest() == null && rt.menuItemDetailsRingForTest() == null, "i255: rings released");
         }
-        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i255: ABI_SCHEMA_HASH preserved");
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i255: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue329EntityExtrasCodecAndSummary(Path tmp) throws Exception {
@@ -2208,7 +2209,7 @@ public final class HostCoreRuntimeTest {
         } finally {
             rt.shutdown();
         }
-        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i329: ABI_SCHEMA_HASH preserved");
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i329: ABI_SCHEMA_HASH preserved");
     }
     private static void testIssue306RegistryIdsCodecAndRegions(Path tmp) throws Exception {
         checkEq("marrow.registry_ids_static_region", HostCoreRuntime.CFG_REGISTRY_IDS_STATIC_REGION,
@@ -2362,7 +2363,263 @@ public final class HostCoreRuntimeTest {
             check(!rt.publishRegistryIdsStaticRegion(staticMrg1), "i306: static rejected after shutdown");
             check(!rt.publishRegistryIdsDynamicRegion(dynMrg1), "i306: dynamic rejected after shutdown");
         }
-        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i306: ABI_SCHEMA_HASH preserved");
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i306: ABI_SCHEMA_HASH preserved");
+    }
+
+    private static void testIssue336ClientCommandHookAndIsolation(Path tmp) throws Exception {
+        checkEq("marrow.client_command_region", HostCoreRuntime.CFG_CLIENT_COMMAND_REGION, "i336: cfg key");
+        checkEq(768, HostCoreRuntime.CLIENT_COMMAND_MAILBOX_BYTES, "i336: mailbox size 4 + 764");
+        checkEq(1L << 45, HostAbi.HOOK_CLIENT_COMMAND, "i336: hook bit 45");
+        checkEq(46, HostAbi.HOOK_ACTIVE_COUNT, "i336: HOOK_ACTIVE_COUNT");
+        check((HostAbi.HOOK_DOMAIN_CLIENT_MASK & HostAbi.HOOK_CLIENT_COMMAND) != 0L, "i336: client domain");
+        check((HostAbi.HOOK_DOMAIN_SERVER_MASK & HostAbi.HOOK_CLIENT_COMMAND) == 0L, "i336: not server domain");
+        check(HostAbi.isHookWired(45), "i336: wired on 26.4.1");
+        checkEq(HostAbi.CAP_INPUT, HostAbi.hookRequiredCaps(45), "i336: requires CAP_INPUT");
+        checkEq("ClientCommand", HostAbi.hookName(45), "i336: hookName(45)");
+
+        // 1. Dedicated server never dispatches or allocates the client command mailbox.
+        {
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostAbi.HOOK_CLIENT_COMMAND;
+            HostCoreRuntime srv = new HostCoreRuntime(
+                be, tmp.resolve("i336-srv"), HostAbi.MC_26_4_1, true, false, true
+            );
+            check(srv.init(0L), "i336: dedicated init");
+            be.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+            check(!srv.dispatchClientCommand("mymod list"), "i336: dedicated skips dispatch");
+            check(srv.clientCommandRegionForTest() == null, "i336: dedicated never allocates mailbox");
+            check(!be.dispatchedHooks.contains(HostAbi.HOOK_CLIENT_COMMAND), "i336: dedicated never calls backend");
+            srv.shutdown();
+        }
+
+        // 2. Client gating, mailbox reuse, isolation from server HF_STATUS_*, UTF-8 clamping,
+        //    double-slash preservation, cancel vs negative rc, suppression, re-entrancy, and shutdown.
+        {
+            MockBackend be = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(
+                be, tmp.resolve("i336-cli"), HostAbi.MC_26_4_1, true, false, false
+            );
+            check(!rt.dispatchClientCommand("mymod list"), "i336: skipped before init");
+            check(rt.init(0L), "i336: client init");
+
+            // Inactive hook: zero overhead, no mailbox allocated, no dispatch.
+            check(!rt.dispatchClientCommand("mymod list"), "i336: skipped when hook inactive");
+            check(rt.clientCommandRegionForTest() == null, "i336: no mailbox when inactive");
+            check(!be.dispatchedHooks.contains(HostAbi.HOOK_CLIENT_COMMAND), "i336: no dispatch when inactive");
+
+            // Activate HOOK_CLIENT_COMMAND and HOOK_COMMAND_EXEC.
+            OffHeapRegion frame = rt.hostFrame();
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_CLIENT_COMMAND | HostAbi.HOOK_COMMAND_EXEC);
+            be.hooksMask = HostAbi.HOOK_CLIENT_COMMAND | HostAbi.HOOK_COMMAND_EXEC;
+            rt.syncHooksMask();
+
+            // Null/empty commands are ignored.
+            check(!rt.dispatchClientCommand(null), "i336: null ignored");
+            check(!rt.dispatchClientCommand(""), "i336: empty ignored");
+            check(rt.clientCommandRegionForTest() == null, "i336: empty does not allocate mailbox");
+
+            // Rejecting CFG_CLIENT_COMMAND_REGION fails closed without dispatching.
+            be.rejectConfigKey = HostCoreRuntime.CFG_CLIENT_COMMAND_REGION;
+            be.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+            check(!rt.dispatchClientCommand("mymod list"), "i336: rejected cfg fails closed");
+            check(rt.clientCommandRegionForTest() == null, "i336: rejected cfg retains nothing");
+            check(!be.dispatchedHooks.contains(HostAbi.HOOK_CLIENT_COMMAND), "i336: rejected cfg skips dispatch");
+            be.rejectConfigKey = null;
+
+            // Seed server mailbox to prove client dispatch never touches HF_STATUS_* or HF_COMBAT_LOOT_*.
+            byte[] srvSentinel = "server secret".getBytes(StandardCharsets.UTF_8);
+            frame.putInt(HostAbi.HF_STATUS_LEN, srvSentinel.length);
+            frame.putBytes(HostAbi.HF_STATUS_DATA, srvSentinel, 0, srvSentinel.length);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0x1122L);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0x3344L);
+            frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) 3);
+
+            final String[] seenText = new String[1];
+            final int[] seenSrvLen = new int[1];
+            final boolean[] nestedResult = new boolean[1];
+            final boolean[] tryReenter = new boolean[1];
+            be.onDispatch = () -> {
+                long last = be.dispatchedHooks.get(be.dispatchedHooks.size() - 1);
+                if (last != HostAbi.HOOK_CLIENT_COMMAND) {
+                    return;
+                }
+                OffHeapRegion mb = rt.clientCommandRegionForTest();
+                int len = mb.getInt(0L);
+                byte[] buf = new byte[len];
+                mb.getBytes(4L, buf, 0, len);
+                seenText[0] = new String(buf, StandardCharsets.UTF_8);
+                seenSrvLen[0] = frame.getInt(HostAbi.HF_STATUS_LEN);
+                if (tryReenter[0]) {
+                    nestedResult[0] = rt.dispatchClientCommand("nested loop");
+                    checkEq(len, mb.getInt(0L), "i336: re-entry keeps outer mailbox len");
+                }
+            };
+
+            // Cancelled command.
+            be.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+            tryReenter[0] = true;
+            int beforeCount = be.dispatchedHooks.size();
+            check(rt.dispatchClientCommand("mymod list"), "i336: OUT_CANCEL_EVENT vetoes send");
+            check(!nestedResult[0], "i336: re-entrant dispatchClientCommand suppressed");
+            checkEq(beforeCount + 1, be.dispatchedHooks.size(), "i336: fired exactly once despite re-entry");
+            checkEq("mymod list", seenText[0], "i336: mailbox text matches");
+            checkEq(srvSentinel.length, seenSrvLen[0], "i336: server HF_STATUS_LEN untouched during dispatch");
+            tryReenter[0] = false;
+
+            OffHeapRegion mb = rt.clientCommandRegionForTest();
+            check(mb != null, "i336: mailbox retained");
+            long firstAddr = mb.address();
+            checkEq(Long.toUnsignedString(firstAddr) + ":768",
+                be.configs.get(HostCoreRuntime.CFG_CLIENT_COMMAND_REGION), "i336: descriptor published");
+            checkEq(0, mb.getInt(0L), "i336: mailbox len cleared in finally");
+            byte[] after = new byte[10];
+            mb.getBytes(4L, after, 0, after.length);
+            for (byte b : after) {
+                checkEq(0, b, "i336: mailbox bytes zeroed in finally");
+            }
+            // Server mailbox untouched after dispatch.
+            checkEq(srvSentinel.length, frame.getInt(HostAbi.HF_STATUS_LEN), "i336: server len preserved");
+            byte[] srvRead = new byte[srvSentinel.length];
+            frame.getBytes(HostAbi.HF_STATUS_DATA, srvRead, 0, srvRead.length);
+            checkEq("server secret", new String(srvRead, StandardCharsets.UTF_8), "i336: server data preserved");
+            checkEq(0x1122L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "i336: actor preserved");
+            checkEq(0x3344L, frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH), "i336: hash preserved");
+            checkEq(3, frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS), "i336: flags preserved");
+
+            // Uncancelled command and double-slash preservation; reuses same mailbox with no extra setConfig.
+            int cfgCallsBefore = be.setConfigCalls.get();
+            be.nextDispatchRc = 0;
+            check(!rt.dispatchClientCommand("/set stone"), "i336: uncancelled passes through");
+            checkEq("/set stone", seenText[0], "i336: double-slash keeps second slash");
+            checkEq(firstAddr, rt.clientCommandRegionForTest().address(), "i336: mailbox reused");
+            checkEq(cfgCallsBefore, be.setConfigCalls.get(), "i336: no extra setConfig per command");
+
+            // Negative dispatch return (error/re-entrant) never vetoes the player's command.
+            be.nextDispatchRc = -1;
+            check(!rt.dispatchClientCommand("help"), "i336: negative rc does not cancel");
+
+            // Outer mailbox contents are saved and restored if pre-populated.
+            byte[] outer = "outer cmd".getBytes(StandardCharsets.UTF_8);
+            mb.putBytes(4L, outer, 0, outer.length);
+            mb.putInt(0L, outer.length);
+            be.nextDispatchRc = 0;
+            check(!rt.dispatchClientCommand("inner"), "i336: inner dispatch");
+            checkEq("inner", seenText[0], "i336: inner text seen");
+            checkEq(outer.length, mb.getInt(0L), "i336: outer len restored");
+            byte[] outerRead = new byte[outer.length];
+            mb.getBytes(4L, outerRead, 0, outerRead.length);
+            checkEq("outer cmd", new String(outerRead, StandardCharsets.UTF_8), "i336: outer bytes restored");
+            mb.putInt(0L, 0);
+            mb.fillZero(4L, outer.length);
+
+            // Multi-byte UTF-8 truncation stays on a complete codepoint boundary (763 'a' + 2-byte U+00E9 -> 763).
+            String longCmd = "a".repeat(763) + "\u00E9";
+            check(!rt.dispatchClientCommand(longCmd), "i336: long utf8 dispatch");
+            checkEq(763, seenText[0].getBytes(StandardCharsets.UTF_8).length, "i336: utf8 clamped on boundary");
+
+            // Explicit suppression (used by Ui.send_chat("/...")) skips dispatch and restores on exit.
+            be.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+            int supBefore = be.dispatchedHooks.size();
+            rt.enterClientCommandSuppress();
+            try {
+                check(!rt.dispatchClientCommand("mymod list"), "i336: suppressed send_chat skips hook");
+            } finally {
+                rt.exitClientCommandSuppress();
+            }
+            checkEq(supBefore, be.dispatchedHooks.size(), "i336: suppressed send_chat made 0 dispatches");
+            check(rt.dispatchClientCommand("mymod list"), "i336: dispatch resumes after exitClientCommandSuppress");
+
+            // Re-entrant drainClientCommands returns 0 immediately without clobbering clientCmdScratch.
+            final int[] nestedCliDrain = new int[1];
+            final List<String> cliOrder = new ArrayList<>();
+            rt.setClientCommandListener(new HostCoreRuntime.ClientCommandListener() {
+                @Override
+                public void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {}
+
+                @Override
+                public boolean onClientCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                    if (opcode == HostAbi.CMD_CHAT) {
+                        String before = new String(payload, offset, length, StandardCharsets.UTF_8);
+                        nestedCliDrain[0] += rt.drainClientCommands();
+                        String afterDrain = new String(payload, offset, length, StandardCharsets.UTF_8);
+                        checkEq(before, afterDrain, "i336: clientCmdScratch intact across nested drain");
+                        cliOrder.add(before);
+                        return true;
+                    }
+                    return false;
+                }
+            });
+            byte[] c1 = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_CHAT, 0, "/one".getBytes(StandardCharsets.UTF_8), 0, 4);
+            byte[] c2 = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_CHAT, 0, "/two".getBytes(StandardCharsets.UTF_8), 0, 4);
+            check(rt.rings().clientCmd.tryPush(c1, 0, c1.length), "i336: push c1");
+            check(rt.rings().clientCmd.tryPush(c2, 0, c2.length), "i336: push c2");
+            checkEq(2, rt.drainClientCommands(), "i336: drained both client cmds");
+            checkEq(0, nestedCliDrain[0], "i336: nested drainClientCommands returned 0");
+            check(cliOrder.equals(List.of("/one", "/two")), "i336: client cmd FIFO preserved");
+
+            // 3. Concurrent server dispatchCommandExec and client dispatchClientCommand never clobber each other.
+            frame.putInt(HostAbi.HF_STATUS_LEN, 0);
+            be.nextDispatchRc = 0;
+            final AtomicInteger srvOk = new AtomicInteger();
+            final AtomicInteger cliOk = new AtomicInteger();
+            final List<String> raceErrors = new CopyOnWriteArrayList<>();
+            be.onDispatch = () -> {
+                long last = be.dispatchedHooks.get(be.dispatchedHooks.size() - 1);
+                if (last == HostAbi.HOOK_COMMAND_EXEC) {
+                    int sl = frame.getInt(HostAbi.HF_STATUS_LEN);
+                    byte[] sb = new byte[sl];
+                    frame.getBytes(HostAbi.HF_STATUS_DATA, sb, 0, sl);
+                    String s = new String(sb, StandardCharsets.UTF_8);
+                    if (!s.startsWith("srv-")) {
+                        raceErrors.add("server saw: " + s);
+                    } else if (frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS) != 2) {
+                        raceErrors.add("server saw perm level: " + frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS));
+                    } else if (mb.getInt(0L) != 0) {
+                        raceErrors.add("server saw non-empty client mailbox: " + mb.getInt(0L));
+                    } else {
+                        srvOk.incrementAndGet();
+                    }
+                } else if (last == HostAbi.HOOK_CLIENT_COMMAND) {
+                    int cl = mb.getInt(0L);
+                    byte[] cb = new byte[cl];
+                    mb.getBytes(4L, cb, 0, cl);
+                    String s = new String(cb, StandardCharsets.UTF_8);
+                    if (!s.startsWith("cli-")) {
+                        raceErrors.add("client saw: " + s);
+                    } else if (frame.getInt(HostAbi.HF_STATUS_LEN) != 0) {
+                        raceErrors.add("client saw non-empty server mailbox: " + frame.getInt(HostAbi.HF_STATUS_LEN));
+                    } else {
+                        cliOk.incrementAndGet();
+                    }
+                }
+            };
+            final int iters = 100;
+            Thread tSrv = new Thread(() -> {
+                for (int i = 0; i < iters; i++) {
+                    rt.dispatchCommandExec(42L, 2, "/srv-" + i);
+                }
+            }, "i336-srv-thread");
+            Thread tCli = new Thread(() -> {
+                for (int i = 0; i < iters; i++) {
+                    rt.dispatchClientCommand("cli-" + i);
+                }
+            }, "i336-cli-thread");
+            tSrv.start();
+            tCli.start();
+            tSrv.join(10_000L);
+            tCli.join(10_000L);
+            check(!tSrv.isAlive() && !tCli.isAlive(), "i336: concurrent threads finished");
+            check(raceErrors.isEmpty(), "i336: no cross-thread mailbox race: " + raceErrors);
+            checkEq(iters, srvOk.get(), "i336: all server commands observed cleanly");
+            checkEq(iters, cliOk.get(), "i336: all client commands observed cleanly");
+
+            // Shutdown clears and unpublishes the client command mailbox.
+            be.onDispatch = null;
+            rt.shutdown();
+            check(rt.clientCommandRegionForTest() == null, "i336: mailbox cleared on shutdown");
+            checkEq("", be.configs.get(HostCoreRuntime.CFG_CLIENT_COMMAND_REGION), "i336: empty cfg on shutdown");
+            check(!rt.dispatchClientCommand("mymod list"), "i336: skipped after shutdown");
+        }
     }
 
     private static void testIssue286ClientRecipesCodecAndRegion(Path tmp) throws Exception {
@@ -2484,7 +2741,7 @@ public final class HostCoreRuntimeTest {
                 checkEq("", be.configs.get(HostCoreRuntime.CFG_CLIENT_RECIPES_REGION), "i286: empty cfg on shutdown");
             }
         }
-        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i286: ABI_SCHEMA_HASH preserved");
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i286: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue228BlockFactsAndToolTableRegions(Path tmp) throws Exception {
@@ -2589,7 +2846,7 @@ public final class HostCoreRuntimeTest {
             checkEq("", be.configs.get(HostCoreRuntime.CFG_TOOL_TABLE_REGION), "i228: MTL1 cleared on shutdown");
             check(rt.blockFactsRegionForTest() == null && rt.toolTableRegionForTest() == null, "i228: regions released");
         }
-        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "i228: ABI_SCHEMA_HASH preserved");
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i228: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue200Mem1PlayerVitalsAndEffectsEncoding() {

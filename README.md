@@ -113,7 +113,7 @@ All figures below come directly from recorded receipts in [`tests/bench/receipts
 
 ## How it works & packages
 
-Marrow packs manifests, `MMET` v1 version metadata, hook tables, compiled mod code, and assets into a single `.clot` image verified with BLAKE3-256 and mapped directly with `mmap`. The JDK 25 Java host (`host/src/`) bridges unobfuscated vanilla Minecraft `26.4.1` over the 10-function `marrow_*` C ABI via FFM (`Arena.global()`, zero JNI, ASM, or Mixin), using `java.lang.classfile` (`ClassFileHooker` + `Mc264Hooks`) and 45 typed hooks (bits `0..44`). Mods declare `caps: []` by default and are quarantined automatically after 3 traps in 60 seconds.
+Marrow packs manifests, `MMET` v1 version metadata, hook tables, compiled mod code, and assets into a single `.clot` image verified with BLAKE3-256 and mapped directly with `mmap`. The JDK 25 Java host (`host/src/`) bridges unobfuscated vanilla Minecraft `26.4.1` over the 10-function `marrow_*` C ABI via FFM (`Arena.global()`, zero JNI, ASM, or Mixin), using `java.lang.classfile` (`ClassFileHooker` + `Mc264Hooks`) and 46 typed hooks (bits `0..45`). Mods declare `caps: []` by default and are quarantined automatically after 3 traps in 60 seconds.
 
 All **66** active Blood packages live in [`workspace.blood`](workspace.blood) under a strict dependency DAG (`Tier 0..7`, **256** edges, `0` cycles, `0` upward deps, `0` strict-wiring violations; `Tier(dep) < Tier(pkg)` across Tiers `0..5` and `7`, with acyclic intra-Tier-6 mod dependencies allowed):
 

@@ -654,7 +654,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
         @Override
         public void command(String command) {
-            client.player.connection.sendCommand(StringUtil.trimChatMessage(command));
+            // Suppress HOOK_CLIENT_COMMAND so a mod calling Ui.send_chat("/...") cannot loop.
+            runtime.enterClientCommandSuppress();
+            try {
+                client.player.connection.sendCommand(StringUtil.trimChatMessage(command));
+            } finally {
+                runtime.exitClientCommandSuppress();
+            }
         }
 
         @Override
@@ -9070,6 +9076,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.server = null;
             ad.runtime.resetNetC2sDrainSchedule();
         }
+    }
+
+    /**
+     * Head-veto target for {@code ClientPacketListener.sendCommand(String)}. Fires once per command
+     * the player submits from chat (already without its leading {@code '/'}), before signing or
+     * sending a packet. Returning {@code true} keeps the command on the client.
+     */
+    public static boolean onClientSendCommand(String command) {
+        Mc264Adapter ad = active;
+        if (ad == null || command == null) {
+            return false;
+        }
+        return ad.runtime.dispatchClientCommand(command);
     }
 
     /**

@@ -461,7 +461,7 @@ pub shareable service Core {
     fn state_handle_set(handle: u64)
     /// Returns the active event snapshot for the currently executing hook, or a zeroed `EventContext` if none.
     fn event_context() -> EventContext
-    /// Returns the active command text for `HOOK_COMMAND_EXEC` (without a leading `/`), or `""` when none.
+    /// Returns the active command text for `HOOK_COMMAND_EXEC` or `HOOK_CLIENT_COMMAND` (without a leading `/`), or `""` outside both hooks.
     fn command_text() -> str
     /// Marks the currently executing vetoable hook event as cancelled (`wire.OUT_CANCEL_EVENT`).
     fn cancel_event()

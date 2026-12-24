@@ -10,7 +10,7 @@ namespace wire
 // ---------------------------------------------------------------------------
 
 /// Deterministic XXH64 fingerprint of the Marrow ABI layout (must match Java `HostAbi.ABI_SCHEMA_HASH`).
-pub const ABI_SCHEMA_HASH: u64 = 0xDDF946659267068Cu64
+pub const ABI_SCHEMA_HASH: u64 = 0x743CD49B553E7CC0u64
 
 /// Canonical Marrow Core/SDK/CLI SemVer string (single source of truth; see `site/docs/specs/VERSIONING.md`).
 pub const MARROW_VERSION: str = "0.3.6"
@@ -1042,11 +1042,11 @@ pub const OUT_SUPPRESS_VANILLA_DROPS: u32 = 1u32 << 12u32
 pub const OUT_TEXT_INPUT: u32 = 1u32 << 13u32
 
 // ---------------------------------------------------------------------------
-// Hook mask bits (HF_ACTIVE_HOOKS_MASK, bits 0..39 core; 40..44 Vessel; 45..63 reserved)
+// Hook mask bits (HF_ACTIVE_HOOKS_MASK, bits 0..39 core; 40..44 Vessel; 45 client command; 46..63 reserved)
 // ---------------------------------------------------------------------------
 
-/// Number of active canonical `HOOK_*` bits (`0..44`: `0..39` core, `40..44` Vessel).
-pub const HOOK_ACTIVE_COUNT: u64 = 45u64
+/// Number of active canonical `HOOK_*` bits (`0..45`: `0..39` core, `40..44` Vessel, `45` client command).
+pub const HOOK_ACTIVE_COUNT: u64 = 46u64
 
 /// Total number of hook dispatch table slots in `.clot` `SECT_HOOK_TABLES` (`0..63`).
 pub const HOOK_SLOT_COUNT: u64 = 64u64
@@ -1185,6 +1185,9 @@ pub const HOOK_VESSEL_HUD_CACHE: u64 = 1u64 << 43u64
 
 /// Vessel live host hook: render state deduplication boundary (bit `44`).
 pub const HOOK_VESSEL_STATE_DEDUP: u64 = 1u64 << 44u64
+
+/// Client hook fired before a player-typed command leaves the client (bit `45`); set `OUT_CANCEL_EVENT` to keep it local.
+pub const HOOK_CLIENT_COMMAND: u64 = 1u64 << 45u64
 
 // ---------------------------------------------------------------------------
 // EventRecord.kind discriminants (EventRing, 1..23)
@@ -2753,13 +2756,14 @@ test "checks core ABI constants and HostFrame layout" {
     assert HOOK_COMMAND_EXEC == (1u64 << 39u64)
     assert HOOK_VESSEL_TERRAIN_REBUILD == (1u64 << 40u64)
     assert HOOK_VESSEL_STATE_DEDUP == (1u64 << 44u64)
-    assert HOOK_ACTIVE_COUNT == 45u64 && HOOK_SLOT_COUNT == 64u64
+    assert HOOK_CLIENT_COMMAND == (1u64 << 45u64)
+    assert HOOK_ACTIVE_COUNT == 46u64 && HOOK_SLOT_COUNT == 64u64
     assert EV_KEY == 1u16 && EV_CHUNK_LOAD == 9u16 && EV_LOOT_ROLL == 23u16
     assert CMD_SET_BLOCK == 1u16 && CMD_NET_SEND == 7u16 && CMD_ADD_STAT == 23u16
     assert CMD_STORAGE_TRANSFER == 24u16 && CMD_SELECT_HOTBAR == 25u16
     assert CMD_SET_PLAYER_SLOT == 26u16 && CMD_MARK_SECTION_DIRTY == 31u16 && CMD_WRAP == 0xFFFFu16
     assert BMOD_OP_ABI_VER == 0u64 && BMOD_OP_HOOKS_MASK == 6u64 && BMOD_OP_EXPORT_VTBL == 7u64
-    assert ABI_SCHEMA_HASH == 0xDDF946659267068Cu64
+    assert ABI_SCHEMA_HASH == 0x743CD49B553E7CC0u64
     assert QUERY_BOOT_US == 1u64 && QUERY_UI_TREE_JSON == 6u64 && QUERY_CMD_TREE == 12u64 && QUERY_ABI_SCHEMA_HASH == 13u64 && QUERY_SHADER_STATE == 14u64 && QUERY_SHADER_STAGE_FBOS == 15u64 && QUERY_SHADER_PACK_META == 16u64 && QUERY_SHADER_BLOCK_ENTITY_LUT == 17u64
     assert SHADER_PACK_META_BYTES == 16u64 && MC_ENTITY_UNMAPPED == 0u16
     assert CMD_SYNTH_MOUSE == 36u16 && CMD_SYNTH_MOUSE_BYTES == 16u64
@@ -3766,6 +3770,9 @@ test "checks HOOK_*, EV_*, CMD_*, QUERY_*, OUT_*, HOST_FLAG_* uniqueness" {
         assert (seen_hooks & vh) == 0u64
         seen_hooks = seen_hooks | vh
     }
+    assert HOOK_CLIENT_COMMAND == (1u64 << 45u64)
+    assert (seen_hooks & HOOK_CLIENT_COMMAND) == 0u64
+    seen_hooks = seen_hooks | HOOK_CLIENT_COMMAND
     assert seen_hooks == ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)
 
     let outs: [u32; 13] = [

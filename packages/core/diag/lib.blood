@@ -26,8 +26,8 @@ pub const NO_ACTIVE_SLOT: i32 = -1i32
 /// Hook bit for live configuration reloads (`wire.HOOK_CONFIG_RELOAD`, `1 << 38`).
 pub const HOOK_CONFIG_RELOAD: u64 = 1u64 << 38u64
 
-/// Maps a single `wire.HOOK_*` bitmask value (`0..44`) to its canonical human-readable name.
-/// Returns `"None"` for `0` and `"Unknown"` for unrecognized, reserved (`45..63`), or multi-bit values.
+/// Maps a single `wire.HOOK_*` bitmask value (`0..45`) to its canonical human-readable name.
+/// Returns `"None"` for `0` and `"Unknown"` for unrecognized, reserved (`46..63`), or multi-bit values.
 pub fn hook_name(hook_bit: u64) -> str {
     if hook_bit == 0u64 { return "None" }
     if hook_bit == wire.HOOK_INIT { return "Init" }
@@ -75,6 +75,7 @@ pub fn hook_name(hook_bit: u64) -> str {
     if hook_bit == wire.HOOK_VESSEL_ENTITY_CULL { return "VesselEntityCull" }
     if hook_bit == wire.HOOK_VESSEL_HUD_CACHE { return "VesselHudCache" }
     if hook_bit == wire.HOOK_VESSEL_STATE_DEDUP { return "VesselStateDedup" }
+    if hook_bit == wire.HOOK_CLIENT_COMMAND { return "ClientCommand" }
     "Unknown"
 }
 

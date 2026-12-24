@@ -3866,7 +3866,7 @@ test "cmd_ring_full_reports_drops" {
 
 test "query_abi_schema_hash_and_content_merge_budget" {
     provide { sys.SysC, RtC } {
-        let expected: u64 = 0xDDF9_4665_9267_068Cu64
+        let expected: u64 = 0x743C_D49B_553E_7CC0u64
         assert wire.compute_abi_schema_hash(wire.canonical_abi_schema()) == expected
         assert rt_query(QUERY_ABI_SCHEMA_HASH, 0u64, 0u64, 0u64) == 8i64
         let out_addr: u64 = RtC.mrt_alloc_zero(8u64)
@@ -7879,7 +7879,7 @@ test "issue 254: decode_mmet_marrow_version and load failure formatting edge cas
 
     let m_dot: str = format_load_failure_msg("swap", "fuse it again.", "")
     assert m_dot == "swap did not start: fuse it again."
-    assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+    assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
 }
 
 test "issue 254: load and reload failures emit MOD_SDK_MISMATCH and MOD_LOAD_FAILED to native diag ring without agent" {
@@ -9591,6 +9591,227 @@ test "v52_rt_command_text_live_sdk_scoped_to_dispatch" {
             assert st.seen[3u64].hook_bit == wire.HOOK_BLOCK_BREAK && st.seen[3u64].sdk_cmd == ""
             assert st.seen[4u64].hook_bit == wire.HOOK_SERVER_TICK && st.seen[4u64].sdk_cmd == ""
             std.hot.box_put<V52SdkDynState>(sh, move st)
+        }
+    }
+}
+
+priv struct I336CliCmdSeen {
+    pub hook_bit: u64
+    pub ev: marrow.EventContext
+    pub sdk_cmd: str
+    pub srv_bridge_cmd: str
+    pub cli_bridge_cmd: str
+    pub is_server_hook: bool
+}
+
+priv struct I336CliCmdState {
+    pub slot: u32
+    pub cancel_prefix: str
+    pub reload_count: u32
+    pub seen: Vec<I336CliCmdSeen>
+}
+
+priv layer I336CliCmdDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        if a1 == wire.HOOK_CONFIG_RELOAD {
+            let st_r: I336CliCmdState = std.hot.box_take<I336CliCmdState>(sh)
+            st_r.reload_count += 1u32
+            std.hot.box_put<I336CliCmdState>(sh, move st_r)
+            return 0i64
+        }
+        let sdk_cmd: str = v52_read_live_sdk_command_text(slot)
+        let st_chk: I336CliCmdState = std.hot.box_take<I336CliCmdState>(sh)
+        let want_cancel: bool = a1 == wire.HOOK_CLIENT_COMMAND
+            && st_chk.cancel_prefix.len() > 0u64
+            && sdk_cmd.starts_with(st_chk.cancel_prefix)
+        std.hot.box_put<I336CliCmdState>(sh, move st_chk)
+        if want_cancel {
+            let seen_ops: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+            defer std.sync.Shared.release_mutex<Vec<u32>>(move seen_ops)
+            let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+                vtable_addr: 0x1000_0000u64,
+                host_ctx: 0u64,
+                mod_slot: slot,
+                granted_caps: abi_vtable.SVC_ALL_MASK,
+            }
+            provide { LiveMrtInvoker(seen_ops) } {
+                provide { marrow.BmodCoreLayer(vctx) } {
+                    marrow.Core.cancel_event()
+                }
+            }
+        }
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let ev: marrow.EventContext = b.current_event
+        let srv_cmd: str = b.current_command_text.clone()
+        let cli_cmd: str = b.current_client_command_text.clone()
+        let is_srv: bool = b.is_server_hook
+        rt_slot_put<HostBridge>(bh, move b)
+        let st: I336CliCmdState = std.hot.box_take<I336CliCmdState>(sh)
+        if slot == st.slot {
+            st.seen.push(I336CliCmdSeen {
+                hook_bit: a1,
+                ev: ev,
+                sdk_cmd: move sdk_cmd,
+                srv_bridge_cmd: move srv_cmd,
+                cli_bridge_cmd: move cli_cmd,
+                is_server_hook: is_srv,
+            })
+        }
+        std.hot.box_put<I336CliCmdState>(sh, move st)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "i336_rt_client_command_dispatch_isolation_and_cancel" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            let mb_addr: u64 = RtC.mrt_alloc_zero(CLIENT_COMMAND_MAILBOX_BYTES)
+            defer RtC.mrt_free(f_addr)
+            defer RtC.mrt_free(mb_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, 0x0000_0002_0000_0033u64)
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 3u32)
+            raw_write_u32(f_addr + wire.HF_TARGET_BLOCK_ID, 99u32)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            // Descriptor validation: reject malformed, null, misaligned, and wrong-size regions.
+            assert test_set_cfg(0u64, CFG_CLIENT_COMMAND_REGION, "bad") == -2i32
+            assert test_set_cfg(0u64, CFG_CLIENT_COMMAND_REGION, "0:${CLIENT_COMMAND_MAILBOX_BYTES}") == -2i32
+            assert test_set_cfg(0u64, CFG_CLIENT_COMMAND_REGION, "${mb_addr + 1u64}:${CLIENT_COMMAND_MAILBOX_BYTES}") == -2i32
+            assert test_set_cfg(0u64, CFG_CLIENT_COMMAND_REGION, "${mb_addr}:16") == -2i32
+            assert test_set_cfg(0u64, CFG_CLIENT_COMMAND_REGION, "${mb_addr}:${CLIENT_COMMAND_MAILBOX_BYTES}") == 0i32
+
+            let slot: u32 = BUILTIN_MOD_COUNT
+            RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+            defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert b0.config.lookup(CFG_CLIENT_COMMAND_REGION) is .None
+            assert b0.client_command_mailbox_addr == mb_addr
+            assert b0.client_command_mailbox_len == CLIENT_COMMAND_MAILBOX_BYTES
+            ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+            c0.mod_count = slot + 1u32
+            test_mount_module(
+                mut c0,
+                slot,
+                wire.HOOK_CLIENT_COMMAND | wire.HOOK_COMMAND_EXEC | wire.HOOK_CLIENT_TICK | wire.HOOK_CONFIG_RELOAD,
+            )
+            c0.agent.mod_enabled[slot.to_u64()] = true
+            b0.mods[slot.to_u64()].hooks_mask = c0.loader.slots[slot.to_u64()].hooks_mask
+            sync_mod_tables(mut c0, mut b0)
+            c0.active_hooks_mask = compute_active_hooks(c0, b0.mods)
+            assert (c0.active_hooks_mask & wire.HOOK_CLIENT_COMMAND) != 0u64
+            rt_slot_put<HostBridge>(bh, move b0)
+            rt_slot_put<RuntimeCore>(ch, move c0)
+
+            let sh: u64 = std.hot.box_new<I336CliCmdState>(I336CliCmdState {
+                slot: slot,
+                cancel_prefix: "mymod",
+                reload_count: 0u32,
+                seen: Vec.new<I336CliCmdSeen>(),
+            })
+
+            // 1. Seed server HF_STATUS_* and client mailbox simultaneously; HOOK_CLIENT_COMMAND sees only
+            //    the client command, cancels it, zeroes the client mailbox, and leaves HF_STATUS_* intact.
+            let srv_cmd: [u8] = "say server-only"
+            raw_write_u32(f_addr + wire.HF_STATUS_LEN, srv_cmd.len().to_u32())
+            sys.SysC.msys_mem_write(f_addr + wire.HF_STATUS_DATA, srv_cmd)
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_ACTOR, 88u64)
+            raw_write_u8(f_addr + wire.HF_COMBAT_LOOT_FLAGS, 2u8)
+
+            let cli_cmd1: [u8] = "mymod list"
+            raw_write_u32(mb_addr, cli_cmd1.len().to_u32())
+            sys.SysC.msys_mem_write(mb_addr + CLIENT_COMMAND_MAILBOX_HEADER_BYTES, cli_cmd1)
+            assert v52_read_live_sdk_command_text(slot) == ""
+
+            provide { I336CliCmdDyn(sh) } {
+                let r1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_COMMAND)
+                assert (r1 & wire.OUT_CANCEL_EVENT) != 0u32
+                assert raw_read_u32(mb_addr) == 0u32
+                let mb_chk: [u8; 4] = [0xFFu8; 4]
+                sys.SysC.msys_mem_copy(mb_addr + CLIENT_COMMAND_MAILBOX_HEADER_BYTES, mut mb_chk)
+                assert v52_all_zero(mb_chk)
+                assert raw_read_u32(f_addr + wire.HF_STATUS_LEN) == srv_cmd.len().to_u32()
+                assert v52_read_live_sdk_command_text(slot) == ""
+
+                // 2. Non-matching command is not cancelled; HOOK_CLIENT_TICK sees empty command_text even
+                //    when the client mailbox is populated.
+                let cli_cmd2: [u8] = "help"
+                raw_write_u32(mb_addr, cli_cmd2.len().to_u32())
+                sys.SysC.msys_mem_write(mb_addr + CLIENT_COMMAND_MAILBOX_HEADER_BYTES, cli_cmd2)
+                let _rtick: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+                let r2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_COMMAND)
+                assert (r2 & wire.OUT_CANCEL_EVENT) == 0u32
+                assert raw_read_u32(mb_addr) == 0u32
+
+                // 3. HOOK_COMMAND_EXEC reads HF_STATUS_DATA and leaves the client mailbox untouched.
+                let cli_keep: [u8] = "mymod keep"
+                raw_write_u32(mb_addr, cli_keep.len().to_u32())
+                sys.SysC.msys_mem_write(mb_addr + CLIENT_COMMAND_MAILBOX_HEADER_BYTES, cli_keep)
+                let _rsrv: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMMAND_EXEC)
+                assert raw_read_u32(f_addr + wire.HF_STATUS_LEN) == 0u32
+                assert raw_read_u32(mb_addr) == cli_keep.len().to_u32()
+
+                // 4. Dedicated server (HOST_FLAG_SERVER) never dispatches HOOK_CLIENT_COMMAND.
+                let c_ded: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+                let b_ded: HostBridge = rt_slot_take<HostBridge>(bh)
+                let saved_flags: u32 = c_ded.host_flags
+                c_ded.host_flags = saved_flags | wire.HOST_FLAG_SERVER
+                assert (compute_active_hooks(c_ded, b_ded.mods) & wire.HOOK_CLIENT_COMMAND) == 0u64
+                rt_slot_put<HostBridge>(bh, move b_ded)
+                rt_slot_put<RuntimeCore>(ch, move c_ded)
+                let r_ded: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_COMMAND)
+                assert (r_ded & wire.OUT_CANCEL_EVENT) == 0u32
+                assert test_set_cfg(0u64, CFG_CLIENT_COMMAND_REGION, "${mb_addr}:${CLIENT_COMMAND_MAILBOX_BYTES}") == -2i32
+                let c_rest: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+                c_rest.host_flags = saved_flags
+                // 5. Unsubscribed HOOK_CLIENT_COMMAND still clears the client mailbox.
+                test_mount_module(mut c_rest, slot, wire.HOOK_CLIENT_TICK)
+                rt_slot_put<RuntimeCore>(ch, move c_rest)
+                let _runsub: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_COMMAND)
+                assert raw_read_u32(mb_addr) == 0u32
+            }
+
+            // Clearing descriptor zeroes the cached address without touching config.
+            assert test_set_cfg(0u64, CFG_CLIENT_COMMAND_REGION, "") == 0i32
+            let b_end: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert b_end.client_command_mailbox_addr == 0u64
+            assert b_end.client_command_mailbox_len == 0u64
+            assert b_end.current_client_command_text.len() == 0u64
+            rt_slot_put<HostBridge>(bh, move b_end)
+
+            let st: I336CliCmdState = std.hot.box_take<I336CliCmdState>(sh)
+            assert st.reload_count == 0u32
+            assert st.seen.len() == 4u64
+            assert st.seen[0u64].hook_bit == wire.HOOK_CLIENT_COMMAND
+            assert st.seen[0u64].ev.hook_id == 45u16
+            assert st.seen[0u64].ev.player_id == 0x33u32
+            assert st.seen[0u64].ev.flags == 0u32 && st.seen[0u64].ev.hand == 0u8 && st.seen[0u64].ev.block_state_id == 0u32
+            assert !st.seen[0u64].is_server_hook
+            assert st.seen[0u64].sdk_cmd == "mymod list"
+            assert st.seen[0u64].cli_bridge_cmd == "mymod list"
+            assert st.seen[0u64].srv_bridge_cmd == ""
+            assert st.seen[1u64].hook_bit == wire.HOOK_CLIENT_TICK && st.seen[1u64].sdk_cmd == ""
+            assert st.seen[2u64].hook_bit == wire.HOOK_CLIENT_COMMAND && st.seen[2u64].sdk_cmd == "help"
+            assert st.seen[3u64].hook_bit == wire.HOOK_COMMAND_EXEC && st.seen[3u64].sdk_cmd == "say server-only"
+            assert st.seen[3u64].ev.player_id == 88u32 && st.seen[3u64].ev.flags == 2u32
+            assert st.seen[3u64].is_server_hook && st.seen[3u64].cli_bridge_cmd == ""
+            std.hot.box_put<I336CliCmdState>(sh, move st)
         }
     }
 }

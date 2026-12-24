@@ -260,8 +260,8 @@ pub struct CommandEvent {
     pub perm_level: u8 = 0u8
 }
 
-/// Reads the active `HOOK_COMMAND_EXEC` invocation as a typed `CommandEvent`. In any other hook `text` is empty and
-/// `perm_level` is `0`.
+/// Reads the active `HOOK_COMMAND_EXEC` or `HOOK_CLIENT_COMMAND` invocation as a typed `CommandEvent`.
+/// In `HOOK_CLIENT_COMMAND`, `perm_level` is `0`. Outside both hooks, `text` is empty and `perm_level` is `0`.
 pub fn current_command_event() -> CommandEvent needs { Core } {
     let ev: EventContext = Core.event_context()
     let text: str = Core.command_text()

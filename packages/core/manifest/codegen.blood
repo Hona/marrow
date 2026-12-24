@@ -1108,7 +1108,7 @@ priv fn push_bmod_entry_fn(mut b: std.bytes.Bytes, clean_hooks: u64, keeps_state
 /// (deriving `hook_fn_name(bit)`), list matching canonical names, or supply one
 /// custom (or qualified `ns.fn`) function name per set bit in ascending order.
 ///
-/// Covers all `HOOK_COUNT` bits (`0..44`) in `HOOK_VALID_MASK`, including bits
+/// Covers all `HOOK_COUNT` bits (`0..45`) in `HOOK_VALID_MASK`, including bits
 /// `40..44` (`HOOK_VESSEL_*`, mapped via `hook_fn_name` to `on_vessel_*`, or
 /// overridden positionally via `hook_fns`), and strips unassigned bits `45..63`.
 /// Hooks are invoked with 0 arguments (`let _ = <ns>.<fn>()`) and
@@ -1196,7 +1196,7 @@ pub fn emit_bmod_entry_shim(mod_id: str, hooks_mask: u64, caps_mask: u64, hook_f
 /// `mod_namespaces` is indexed by the original `mods` index; empty entries fall
 /// back to the sanitized `mods[idx].id`.
 ///
-/// Covers all `HOOK_COUNT` bits (`0..44`) in `HOOK_VALID_MASK` (stripping bits
+/// Covers all `HOOK_COUNT` bits (`0..45`) in `HOOK_VALID_MASK` (stripping bits
 /// `45..63`) and emits dispatch code only for child slots subscribed to each
 /// bit, skipping empty or unsubscribed children without shifting later slot
 /// offsets. Like `emit_bmod_entry_shim`, hooks run with 0 arguments

@@ -7,7 +7,7 @@ public final class HostAbi {
     private HostAbi() {}
 
     /** Deterministic XXH64 fingerprint matching Blood wire.ABI_SCHEMA_HASH. */
-    public static final long ABI_SCHEMA_HASH = 0xDDF946659267068CL;
+    public static final long ABI_SCHEMA_HASH = 0x743CD49B553E7CC0L;
     /** Declarative ABI schema version. */
     public static final int ABI_SCHEMA_VERSION = 2;
     /** Wire ABI version returned by marrow_abi_version. */
@@ -116,7 +116,7 @@ public final class HostAbi {
     public static final int SOUND_STOP = 4;
     /** Sound flag: play as a non-positional 2D UI sound. */
     public static final int SOUND_UI_2D = 8;
-    // Additive wire codec constants (preserve ABI_SCHEMA_HASH = 0xDDF946659267068CL)
+    // Additive wire codec constants (excluded from ABI_SCHEMA_HASH)
     /** Exact byte size of one CMD_SYNTH_MOUSE (opcode 36) payload. */
     public static final int CMD_SYNTH_MOUSE_BYTES = 16;
     /** Byte offset of x: f32 inside a CMD_SYNTH_MOUSE payload. */
@@ -687,19 +687,19 @@ public final class HostAbi {
 
     // Hook mask bits (HF_ACTIVE_HOOKS_MASK)
     /** Number of active canonical HOOK_* bits. */
-    public static final int HOOK_ACTIVE_COUNT = 45;
+    public static final int HOOK_ACTIVE_COUNT = 46;
     /** Total number of hook dispatch slots. */
     public static final int HOOK_SLOT_COUNT = 64;
     /** Bitmask covering all assigned hook bits. */
-    public static final long HOOK_VALID_MASK = 0x00001FFFFFFFFFFFL;
+    public static final long HOOK_VALID_MASK = 0x00003FFFFFFFFFFFL;
     /** Bitmask of hooks dispatched on the Shared domain. */
     public static final long HOOK_DOMAIN_SHARED_MASK = 0x0000004000080003L;
     /** Bitmask of hooks dispatched on the Client domain. */
-    public static final long HOOK_DOMAIN_CLIENT_MASK = 0x00001F000807C3F4L;
+    public static final long HOOK_DOMAIN_CLIENT_MASK = 0x00003F000807C3F4L;
     /** Bitmask of hooks dispatched on the Server domain. */
     public static final long HOOK_DOMAIN_SERVER_MASK = 0x000000BFF7F03C08L;
     /** Bitmask of hooks marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long HOOK_WIRED_MASK = 0x00001FCE0FF07FFFL;
+    public static final long HOOK_WIRED_MASK = 0x00003FCE0FF07FFFL;
     /** Lifecycle hook fired once after runtime initialization. */
     public static final long HOOK_INIT = 1L << 0;
     /** Lifecycle hook fired once before runtime shutdown. */
@@ -795,6 +795,8 @@ public final class HostAbi {
     /** Render state deduplication boundary hook. */
     public static final long HOOK_STATE_DEDUP = 1L << 44;
     public static final long HOOK_VESSEL_STATE_DEDUP = HOOK_STATE_DEDUP;
+    /** Client hook fired before a player-typed command is sent; set OUT_CANCEL_EVENT to veto. */
+    public static final long HOOK_CLIENT_COMMAND = 1L << 45;
 
     // EventRecord.kind discriminants
     /** a = key_code:i32, b = action:i32 (0 up, 1 down, 2 repeat), c = scancode:u32, mods = key_mods_mask. */
@@ -1074,6 +1076,7 @@ public final class HostAbi {
             case 42: return CAP_RENDER;
             case 43: return CAP_RENDER | CAP_HUD;
             case 44: return CAP_RENDER;
+            case 45: return CAP_INPUT;
             default: return CAP_NONE;
         }
     }
@@ -1126,6 +1129,7 @@ public final class HostAbi {
             case 42: return "EntityCull";
             case 43: return "HudCache";
             case 44: return "StateDedup";
+            case 45: return "ClientCommand";
             default: return "";
         }
     }
@@ -1178,6 +1182,7 @@ public final class HostAbi {
             case 42: return DOMAIN_CLIENT;
             case 43: return DOMAIN_CLIENT;
             case 44: return DOMAIN_CLIENT;
+            case 45: return DOMAIN_CLIENT;
             default: return DOMAIN_SHARED;
         }
     }
