@@ -78,6 +78,7 @@ final class Mc264ItemDetails {
             || type == DataComponents.LORE
             || type == DataComponents.ENCHANTMENTS
             || type == DataComponents.STORED_ENCHANTMENTS
+            || type == DataComponents.ENCHANTMENT_GLINT_OVERRIDE
             || type == DataComponents.POTION_CONTENTS
             || type == DataComponents.WRITTEN_BOOK_CONTENT
             || type == DataComponents.WRITABLE_BOOK_CONTENT;
@@ -163,6 +164,9 @@ final class Mc264ItemDetails {
 
         if (stack.has(DataComponents.UNBREAKABLE)) {
             flags |= ItemDetailsCodec.FLAG_UNBREAKABLE;
+        }
+        if (stack.hasFoil()) {
+            flags |= ItemDetailsCodec.FLAG_GLINT;
         }
 
         String displayName = componentPlain(stack.getHoverName(), ItemDetailsCodec.MAX_NAME_BYTES);

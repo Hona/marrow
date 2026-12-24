@@ -3055,7 +3055,7 @@ test "issue_255_item_details_codecs_and_sim_host" {
         enchant_count: 2u32
         lore_lines: 3u32
         book_pages: 4u32
-        flags: ITEM_FLAG_CUSTOM_NAME | ITEM_FLAG_UNBREAKABLE | ITEM_FLAG_HAS_OTHER | ITEM_FLAG_STORED_ENCHANTS
+        flags: ITEM_FLAG_CUSTOM_NAME | ITEM_FLAG_UNBREAKABLE | ITEM_FLAG_HAS_OTHER | ITEM_FLAG_STORED_ENCHANTS | ITEM_FLAG_GLINT
     }
     let dbuf: [u8; 36] = [0u8; 36]
     let dshort: [u8; 35] = [0u8; 35]
@@ -3126,13 +3126,14 @@ test "issue_255_item_details_codecs_and_sim_host" {
     let sh: StackHandle = StackHandle { key: resource.key_from_bits(123u64), amount: 1i64, aux_val: 0u64 }
     sim_set_menu(s, 55u64, 9i32, 1i32, 0u32, [sh, stack_handle_empty()], stack_handle_empty(), [])
     let book: SimItemDetails = sim_item_details_new(
-        1u32, 0u32, 0u32, 0u64, ITEM_FLAG_STORED_ENCHANTS,
+        1u32, 0u32, 0u32, 0u64, ITEM_FLAG_STORED_ENCHANTS | ITEM_FLAG_GLINT,
         "Enchanted Book", "", [e], ["Rare"], "Guide", "Alex", ["P0", "P1"],
     )
     sim_set_menu_item_details(s, 0u32, move book)
     provide { SimHost(s) } {
         assert WorldRead.player_item_details(LOCAL_PLAYER_ID, 0u16) is .None
-        assert Ui.menu_item_details(0u32).is_some()
+        let .Some(bd) = Ui.menu_item_details(0u32) else { assert false; return }
+        assert bd.flags == ITEM_FLAG_STORED_ENCHANTS | ITEM_FLAG_GLINT
         assert Ui.menu_item_details(1u32) is .None
         assert Ui.menu_item_details(2u32) is .None
         let eo: [ItemEnchantment; 2] = [item_enchantment_empty(); 2]

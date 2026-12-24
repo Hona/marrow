@@ -43,8 +43,10 @@ public final class ItemDetailsCodec {
     public static final int FLAG_HAS_OTHER = 4;
     /** {@code ItemDetails.flags} bit 3: {@code enchant_count} includes {@code STORED_ENCHANTMENTS}. */
     public static final int FLAG_STORED_ENCHANTS = 8;
+    /** {@code ItemDetails.flags} bit 4: stack shows the enchantment glow. */
+    public static final int FLAG_GLINT = 16;
     /** Bitmask of all defined {@code FLAG_*} bits. */
-    public static final int FLAG_MASK = 15;
+    public static final int FLAG_MASK = 31;
 
     /** Maximum enchantments encoded per stack ({@code 64}). */
     public static final int MAX_ENCHANTMENTS = 64;

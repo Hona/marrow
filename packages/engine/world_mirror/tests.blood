@@ -3651,7 +3651,7 @@ test "issue_255_mid1_codec_store_bounds_and_player_mirror" {
     bad[text_start + 11u64] = 0xA9u8
     assert !item_details_apply_mid1(mut store, bad.view_of(), 42u32, false, true, 0u64)
     // Unknown flag rejected by encoder.
-    assert encode_mid1_set(1u64, 0u32, 1u32, 0u32, 0u32, 16u32, 0u64, [], "", "", "", "", [], []) is .None
+    assert encode_mid1_set(1u64, 0u32, 1u32, 0u32, 0u32, ITEM_FLAG_MASK + 1u32, 0u64, [], "", "", "", "", [], []) is .None
 
     // Owner filtering (menu mode): stale container_id and closed menu ignored; CLEAR_ALL still clears.
     let .Some(other_rec) = encode_mid1_set(99u64, 0u32, 64u32, 0u32, 0u32, 0u32, 0u64, [], "Stone", "", "", "", [], []) else {
@@ -3769,7 +3769,7 @@ test "issue_329_eex1_entity_extras_codec_lifecycle_and_zero_alloc" {
     let sword_det: MirroredItemDetails = MirroredItemDetails {
         max_stack: 1u32, damage: 999u32, max_damage: 250u32, potion_hash: 0u64,
         enchant_count: 2u32, lore_lines: 1u32, book_pages: 0u32,
-        flags: ITEM_FLAG_CUSTOM_NAME | ITEM_FLAG_UNBREAKABLE,
+        flags: ITEM_FLAG_CUSTOM_NAME | ITEM_FLAG_UNBREAKABLE | ITEM_FLAG_GLINT,
     }
     let shield: MirrorStack = MirrorStack { item_hash: 0x9988_7766u64, count: 1i32, max_stack: 1i32, meta_id: 0u32 }
     let shield_det: MirroredItemDetails = MirroredItemDetails {
@@ -3833,7 +3833,7 @@ test "issue_329_eex1_entity_extras_codec_lifecycle_and_zero_alloc" {
     assert got_sw.item_hash == sword.item_hash && got_sw.count == 1i32 && got_sw.meta_id == 77u32
     let .Some(got_swd) = get_entity_item_details(wm.entities, eid_zombie, ENTITY_HAND_MAIN) else { assert false; return }
     assert got_swd.damage == 250u32 && got_swd.max_damage == 250u32 && got_swd.enchant_count == 2u32
-    assert got_swd.flags == (ITEM_FLAG_CUSTOM_NAME | ITEM_FLAG_UNBREAKABLE)
+    assert got_swd.flags == (ITEM_FLAG_CUSTOM_NAME | ITEM_FLAG_UNBREAKABLE | ITEM_FLAG_GLINT)
     let .Some(got_pd) = get_entity_item_details(wm.entities, eid_drop, ENTITY_HAND_MAIN) else { assert false; return }
     assert got_pd.damage == 0u32 && got_pd.potion_hash == 0xDEAD_BEEF_0102_0304u64 && got_pd.lore_lines == 2u32
     assert mirror_stack_is_empty(get_entity_item(wm.entities, eid_drop, ENTITY_HAND_OFF))
