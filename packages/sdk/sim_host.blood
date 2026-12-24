@@ -1953,6 +1953,8 @@ pub struct SimAudioStream {
     pub gain: f32
     /// Whether `pos` is listener-relative.
     pub relative: bool
+    /// Last clamped width in degrees (`[0.0, AUDIO_MAX_SPREAD]`) passed to `Audio.stream_spread`.
+    pub spread: f32
     /// Queued, unplayed 48 kHz mono `i16` PCM samples (bounded by `AUDIO_MAX_QUEUED_SAMPLES`).
     pub queued: Vec<i16>
 }

@@ -2125,6 +2125,20 @@ public final class HostCoreRuntimeTest {
             AudioBridgeCodec.putLe64(badPlace, 12, Double.doubleToRawLongBits(Double.NaN));
             check(AudioBridgeCodec.decodeCommand(badPlace, 44) == null, "MAU1 place rejects NaN");
 
+            byte[] spread = new byte[16];
+            AudioBridgeCodec.putLe32(spread, 0, AudioBridgeCodec.MAU1_MAGIC);
+            AudioBridgeCodec.putLe32(spread, 4, AudioBridgeCodec.MAU1_OP_STREAM_SPREAD);
+            AudioBridgeCodec.putLe32(spread, 8, 9);
+            AudioBridgeCodec.putLe32(spread, 12, Float.floatToRawIntBits(500.0f));
+            AudioBridgeCodec.Command wide = AudioBridgeCodec.decodeCommand(spread, 16);
+            check(wide != null && wide.streamId() == 9 && wide.spread() == AudioBridgeCodec.MAX_SPREAD, "MAU1 spread clamps");
+            check(AudioBridgeCodec.decodeCommand(spread, 12) == null, "MAU1 spread rejects a short record");
+            AudioBridgeCodec.putLe32(spread, 12, Float.floatToRawIntBits(Float.NaN));
+            check(AudioBridgeCodec.decodeCommand(spread, 16) == null, "MAU1 spread rejects NaN");
+            check(AudioBridgeCodec.spreadRadius(0.0f, 5.0) == 0.0f, "no spread is a point");
+            check(Math.abs(AudioBridgeCodec.spreadRadius(60.0f, 5.0) - 2.5f) < 1.0e-4f, "60 degrees is half the distance");
+            check(Math.abs(AudioBridgeCodec.spreadRadius(180.0f, 5.0) - 5.0f) < 1.0e-4f, "180 degrees is the whole distance");
+
             // Minimal 48 kHz mono PCM16 WAV fixture roundtrip (no audio device touched).
             Path wavPath = tmp.resolve("mic-fixture.wav");
             ByteBuffer wav = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);

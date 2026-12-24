@@ -8019,6 +8019,24 @@ priv fn svc_dispatch_audio(
         let _c: bool = rt_audio_stream_close(mut b_sl[0u64], mod_slot, stream)
         rt_box_put<HostBridge>(bh, move b_bx)
         abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_AUDIO_STREAM_SPREAD {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let stream: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let degrees: f32 = wire.get_f32_le(in_bytes, 4u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _s: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+        let res: Result<bool, i32> = rt_audio_stream_spread(mut b_sl[0u64], mod_slot, stream, degrees)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        match res {
+            .Ok { value } => svc_reply_bool(out_ptr, out_cap, value),
+            .Err { error } => error,
+        }
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

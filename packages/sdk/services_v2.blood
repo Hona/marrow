@@ -1946,6 +1946,8 @@ pub const AUDIO_MAX_STREAMS_PER_MOD: u32 = 16u32
 pub const AUDIO_MAX_QUEUED_SAMPLES: u32 = 96000u32
 /// Upper clamp bound for `Audio.stream_place` `gain` (lower bound is `0.0`).
 pub const AUDIO_MAX_GAIN: f32 = 4.0f32
+/// Upper clamp bound for `Audio.stream_spread` `degrees` (lower bound is `0.0`).
+pub const AUDIO_MAX_SPREAD: f32 = 180.0f32
 
 /// `Mic.mic_state` value: no capture device is open.
 pub const MIC_CLOSED: u32 = 0u32
@@ -2007,6 +2009,13 @@ pub shareable service Audio {
     fn stream_queued(stream: u32) -> u32
     /// Stops and frees `stream`. Ignored for unknown, closed, or another mod's stream handle.
     fn stream_close(stream: u32)
+    /// Sets how wide `stream` sounds from where the listener stands, whatever the distance: from
+    /// `0.0`, a single point and the default, to `AUDIO_MAX_SPREAD`. On stereo speakers and
+    /// headphones a point straight to one side is heard in that ear only; a wide sound reaches the
+    /// other ear too, more quietly. About `120.0` suits a voice. `degrees` is clamped. Does nothing
+    /// where OpenAL lacks `AL_EXT_SOURCE_RADIUS`. Fails with `SVC_ERR_BAD_ARG` if `degrees` is
+    /// non-finite. Returns `false` for unknown, closed, or another mod's stream handle.
+    fn stream_spread(stream: u32, degrees: f32) -> bool
 }
 
 /// Service `14` (`abi_vtable.SVC_MIC`, client-only, `.Mic`): 48 kHz mono signed 16-bit PCM

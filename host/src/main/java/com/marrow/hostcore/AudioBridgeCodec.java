@@ -24,6 +24,8 @@ public final class AudioBridgeCodec {
     public static final int MAX_QUEUED_SAMPLES = 96_000;
     /** Upper clamp bound for stream linear gain. */
     public static final float MAX_GAIN = 4.0f;
+    /** Upper clamp bound for stream width in degrees. */
+    public static final float MAX_SPREAD = 180.0f;
     /** Maximum PCM16 samples carried in a single {@code MAU1} or {@code MAM1} record. */
     public static final int MAX_PCM_SAMPLES = 4_096;
     /** Maximum enumerated capture device names in one {@code MAM1_OP_MIC_DEVICES} record. */
@@ -61,6 +63,8 @@ public final class AudioBridgeCodec {
     public static final int MAU1_OP_MIC_CLOSE = 6;
     /** {@code MAU1} opcode: close all streams and microphone capture ({@code 8 B}). */
     public static final int MAU1_OP_CLOSE_ALL = 7;
+    /** {@code MAU1} opcode: set playback stream width in degrees ({@code 16 B}). */
+    public static final int MAU1_OP_STREAM_SPREAD = 8;
     /** Maximum byte size of one {@code MAU1} command record ({@code 16 + 4096 * 2}). */
     public static final int MAU1_MAX_RECORD_BYTES = 16 + MAX_PCM_SAMPLES * 2;
 
@@ -88,9 +92,14 @@ public final class AudioBridgeCodec {
         double z,
         float gain,
         boolean relative,
+        float spread,
         short[] pcm,
         String device
-    ) {}
+    ) {
+        private Command(int op, int streamId, short[] pcm, String device) {
+            this(op, streamId, 0.0, 0.0, 0.0, 1.0f, true, 0.0f, pcm, device);
+        }
+    }
 
     private AudioBridgeCodec() {}
 
@@ -119,6 +128,17 @@ public final class AudioBridgeCodec {
             ? Math.max(0.0f, Math.min(1.0f, vanillaVoiceFinalVolume))
             : 0.0f;
         return clampGain(streamGain) * vol;
+    }
+
+    /**
+     * Computes the {@code AL_SOURCE_RADIUS} that makes a source {@code distance} away span
+     * {@code spread} degrees. OpenAL Soft spreads a source over {@code 2 * asin(radius / distance)}.
+     */
+    public static float spreadRadius(float spread, double distance) {
+        if (!Float.isFinite(spread) || spread <= 0.0f || !Double.isFinite(distance)) {
+            return 0.0f;
+        }
+        return (float) (distance * Math.sin(Math.toRadians(Math.min(spread, MAX_SPREAD) * 0.5)));
     }
 
     /** Encodes a {@code MAM1_OP_STREAM_PROGRESS} record ({@code 20 B}) into {@code dst}. */
@@ -225,7 +245,19 @@ public final class AudioBridgeCodec {
                     yield null;
                 }
                 int sid = getLe32(src, 8);
-                yield sid == 0 ? null : new Command(op, sid, 0.0, 0.0, 0.0, 1.0f, true, null, "");
+                yield sid == 0 ? null : new Command(op, sid, null, "");
+            }
+            case MAU1_OP_STREAM_SPREAD -> {
+                if (len != 16) {
+                    yield null;
+                }
+                int sid = getLe32(src, 8);
+                float spread = Float.intBitsToFloat(getLe32(src, 12));
+                if (sid == 0 || !Float.isFinite(spread)) {
+                    yield null;
+                }
+                yield new Command(op, sid, 0.0, 0.0, 0.0, 1.0f, true,
+                    Math.max(0.0f, Math.min(MAX_SPREAD, spread)), null, "");
             }
             case MAU1_OP_STREAM_WRITE -> {
                 if (len < 16) {
@@ -242,7 +274,7 @@ public final class AudioBridgeCodec {
                     pcm[i] = (short) ((src[p] & 0xFF) | ((src[p + 1] & 0xFF) << 8));
                     p += 2;
                 }
-                yield new Command(op, sid, 0.0, 0.0, 0.0, 1.0f, true, pcm, "");
+                yield new Command(op, sid, pcm, "");
             }
             case MAU1_OP_STREAM_PLACE -> {
                 if (len != 44) {
@@ -259,7 +291,7 @@ public final class AudioBridgeCodec {
                     || !Float.isFinite(gain)) {
                     yield null;
                 }
-                yield new Command(op, sid, x, y, z, clampGain(gain), rel == 1, null, "");
+                yield new Command(op, sid, x, y, z, clampGain(gain), rel == 1, 0.0f, null, "");
             }
             case MAU1_OP_MIC_OPEN -> {
                 if (len < 12) {
@@ -270,10 +302,10 @@ public final class AudioBridgeCodec {
                     yield null;
                 }
                 String dev = nlen == 0 ? "" : new String(src, 12, nlen, StandardCharsets.UTF_8);
-                yield new Command(op, 0, 0.0, 0.0, 0.0, 1.0f, true, null, dev);
+                yield new Command(op, 0, null, dev);
             }
             case MAU1_OP_MIC_CLOSE, MAU1_OP_CLOSE_ALL ->
-                len == 8 ? new Command(op, 0, 0.0, 0.0, 0.0, 1.0f, true, null, "") : null;
+                len == 8 ? new Command(op, 0, null, "") : null;
             default -> null;
         };
     }

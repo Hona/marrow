@@ -23,6 +23,8 @@ pub const MAU1_OP_MIC_OPEN: u32 = 5u32
 pub const MAU1_OP_MIC_CLOSE: u32 = 6u32
 /// `MAU1` opcode: close all playback streams and microphone capture (`8 B`).
 pub const MAU1_OP_CLOSE_ALL: u32 = 7u32
+/// `MAU1` opcode: update playback stream width in degrees (`16 B`: magic, op, stream_id, `f32`).
+pub const MAU1_OP_STREAM_SPREAD: u32 = 8u32
 /// Maximum samples written in one `MAU1_OP_STREAM_WRITE` record (or `MAM1_OP_MIC_PCM` record).
 pub const AUDIO_RING_MAX_PCM_SAMPLES: u32 = 4096u32
 /// Maximum byte size of a single `MAU1` command record (`16 + 4096 * 2`).
@@ -68,6 +70,10 @@ pub struct AudioStreamEntry {
     pub gain: f32
     /// Whether `pos` is relative to the listener.
     pub relative: bool
+    /// `true` when `spread` changed since the last flush.
+    pub spread_dirty: bool
+    /// Last clamped width in degrees (`[0.0, marrow.AUDIO_MAX_SPREAD]`).
+    pub spread: f32
     /// Monotonic total samples accepted by `Audio.stream_write`.
     pub written_total: u64
     /// Monotonic total samples reported as played by the host (`<= written_total`).
@@ -139,6 +145,8 @@ priv fn rt_audio_empty_entry() -> AudioStreamEntry {
         pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
         gain: 1.0f32,
         relative: true,
+        spread_dirty: false,
+        spread: 0.0f32,
         written_total: 0u64,
         played_total: 0u64,
         unsent_pcm: Vec.new<i16>(),
@@ -331,6 +339,27 @@ pub fn rt_audio_stream_place(
     b.audio.streams[idx].gain = clamped
     b.audio.streams[idx].relative = relative
     b.audio.streams[idx].place_dirty = true
+    .Ok(true)
+}
+
+/// Sets the clamped width (`[0.0, AUDIO_MAX_SPREAD]` degrees) of `stream` owned by `mod_slot`.
+/// Rejects a non-finite width with `.Err(abi_vtable.SVC_ERR_BAD_ARG)`.
+@budget(max_heap_allocs: 0)
+pub fn rt_audio_stream_spread(mut b: HostBridge, mod_slot: u32, stream: u32, degrees: f32) -> Result<bool, i32> {
+    if !std.f32.is_finite(degrees) {
+        return .Err(abi_vtable.SVC_ERR_BAD_ARG)
+    }
+    let .Some(idx) = rt_audio_find_stream(b.audio, stream) else {
+        return .Ok(false)
+    }
+    if b.audio.streams[idx].owner_slot != mod_slot {
+        return .Ok(false)
+    }
+    let clamped: f32 = std.f32.max(0.0f32, std.f32.min(marrow.AUDIO_MAX_SPREAD, degrees))
+    if clamped != b.audio.streams[idx].spread {
+        b.audio.streams[idx].spread = clamped
+        b.audio.streams[idx].spread_dirty = true
+    }
     .Ok(true)
 }
 
@@ -893,6 +922,18 @@ pub fn rt_flush_pending_audio(mut b: HostBridge) -> u64 needs { sys.SysC } {
                 return sent
             }
             b.audio.streams[si].place_dirty = false
+            sent += 1u64
+        }
+        if b.audio.streams[si].spread_dirty {
+            let srec: [u8; 16] = [0u8; 16]
+            wire.put_u32_le(mut srec, 0u64, MAU1_MAGIC)
+            wire.put_u32_le(mut srec, 4u64, MAU1_OP_STREAM_SPREAD)
+            wire.put_u32_le(mut srec, 8u64, sid)
+            wire.put_f32_le(mut srec, 12u64, b.audio.streams[si].spread)
+            if !dual_ring_push(ring_addr, srec) {
+                return sent
+            }
+            b.audio.streams[si].spread_dirty = false
             sent += 1u64
         }
         let plen: u64 = b.audio.streams[si].unsent_pcm.len()

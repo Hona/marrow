@@ -22,7 +22,7 @@ If you like Fabric because it stays small and explicit, Marrow will feel familia
 
 ## 1. The 15-service capability-split SDK v3 {#sdk-v2-services}
 
-Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 15-service capability-split SDK v3 (**206 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access:
+Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 15-service capability-split SDK v3 (**207 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access:
 
 - `marrow.Core` (17 ops): timing, Minecraft version, host capabilities, logging, mod metadata, RNG seed, `cfg_get_str`, `state_handle_get`/`set`, and `event_context`.
 - `marrow.Input` (12 ops): keyboard, pointer, scroll, typed characters, active modifier keys, logical player action reads, and local player view angles.
@@ -37,7 +37,7 @@ Instead of hunting across dozens of Fabric API callback interfaces, every runtim
 - `marrow.Data` (5 ops): read-only tag membership, recipe count, definition ID lookup, canonical identifier hash lookup, and `read_clot_section` (`MCNT`/`MRC2`/`MMDL`/`MLOC2`).
 - `marrow.InputWrite` (3 ops, client-only): logical player action holds and clicks (`action_set_held`, `action_click`) and local player view turning (`turn_view`), gated by `.InputWrite`.
 - `marrow.MenuWrite` (4 ops, client-only): queued open container menu clicks, buttons, recipe placement, and merchant trade selection (`menu_click`, `menu_button`, `menu_place_recipe`, `menu_select_trade`), gated by `.MenuWrite`.
-- `marrow.Audio` (5 ops, client-only): streamed 48 kHz mono `i16` PCM playback (`stream_open`, `stream_write`, `stream_place`, `stream_queued`, `stream_close`), scaled by vanilla Master and Voice/Speech sliders, gated by `.Audio`.
+- `marrow.Audio` (6 ops, client-only): streamed 48 kHz mono `i16` PCM playback (`stream_open`, `stream_write`, `stream_place`, `stream_spread`, `stream_queued`, `stream_close`), scaled by vanilla Master and Voice/Speech sliders, gated by `.Audio`.
 - `marrow.Mic` (5 ops, client-only): 48 kHz mono `i16` PCM microphone capture (`mic_open`, `mic_close`, `mic_state`, `mic_read`, `mic_device`) with per-mod holds and independent read cursors, gated by `.Mic`.
 
 ## 2. Manifest and entrypoints {#manifest-and-entry}

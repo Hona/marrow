@@ -4380,6 +4380,19 @@ pub layer BmodAudioLayer(ctx: VtableCallCtx): Audio needs { VtableInvoker } {
         wire.put_u32_le(mut req, 0u64, stream)
         bmod_call_void(ctx, abi_vtable.SVC_AUDIO, OP_AUDIO_STREAM_CLOSE, req)
     }
+    fn stream_spread(stream: u32, degrees: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_AUDIO) {
+            return false
+        }
+        if !std.f32.is_finite(degrees) {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_AUDIO, OP_AUDIO_STREAM_SPREAD, abi_vtable.SVC_ERR_BAD_ARG)
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, stream)
+        wire.put_f32_le(mut req, 4u64, degrees)
+        bmod_call_bool(ctx, abi_vtable.SVC_AUDIO, OP_AUDIO_STREAM_SPREAD, req)
+    }
 }
 
 // ---------------------------------------------------------------------------

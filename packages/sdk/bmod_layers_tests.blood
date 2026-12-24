@@ -1240,6 +1240,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         let pcm: [i16; 2] = [100i16, -100i16]
                         assert Audio.stream_write(1u32, pcm) == 0u32
                         assert !Audio.stream_place(1u32, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 1.0f32, true)
+                        assert !Audio.stream_spread(1u32, 90.0f32)
                         assert Audio.stream_queued(1u32) == 0u32
                         Audio.stream_close(1u32)
                     },

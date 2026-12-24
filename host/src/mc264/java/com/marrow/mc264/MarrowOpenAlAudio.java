@@ -19,6 +19,7 @@ import org.lwjgl.openal.ALC11;
 import org.lwjgl.openal.ALCapabilities;
 import org.lwjgl.openal.ALUtil;
 import org.lwjgl.openal.EXTDisconnect;
+import org.lwjgl.openal.EXTSourceRadius;
 
 /**
  * Direct-typed OpenAL/ALC11 host bridge for client-only {@code marrow.Audio} and
@@ -53,6 +54,8 @@ final class MarrowOpenAlAudio {
         double z;
         float gain = 1.0f;
         boolean relative = true;
+        float spread;
+        float radius;
         long receivedTotal;
         long retiredTotal;
         long lastReportedPlayed;
@@ -69,6 +72,7 @@ final class MarrowOpenAlAudio {
     private final byte[] cmdBuf = new byte[AudioBridgeCodec.MAU1_MAX_RECORD_BYTES];
     private final byte[] mirrorBuf = new byte[AudioBridgeCodec.MAM1_MAX_RECORD_BYTES];
     private final short[] captureScratch = new short[CAPTURE_CHUNK_SAMPLES];
+    private final float[] listener = new float[3];
 
     private Object boundAlContext;
     private float lastVanillaVoiceVol = -1.0f;
@@ -179,6 +183,7 @@ final class MarrowOpenAlAudio {
                 case AudioBridgeCodec.MAU1_OP_STREAM_OPEN -> handleStreamOpen(cmd.streamId(), real && ctx != null, voiceVol);
                 case AudioBridgeCodec.MAU1_OP_STREAM_WRITE -> handleStreamWrite(cmd.streamId(), cmd.pcm(), real, ctx != null, voiceVol);
                 case AudioBridgeCodec.MAU1_OP_STREAM_PLACE -> handleStreamPlace(cmd, real && ctx != null, voiceVol);
+                case AudioBridgeCodec.MAU1_OP_STREAM_SPREAD -> handleStreamSpread(cmd);
                 case AudioBridgeCodec.MAU1_OP_STREAM_CLOSE -> handleStreamClose(cmd.streamId(), real && ctx != null);
                 case AudioBridgeCodec.MAU1_OP_MIC_OPEN -> handleMicOpen(cmd.device(), real);
                 case AudioBridgeCodec.MAU1_OP_MIC_CLOSE -> closeCapture("mod release");
@@ -272,6 +277,7 @@ final class MarrowOpenAlAudio {
             return;
         }
         st.alSource = src;
+        st.radius = 0.0f;
         AL10.alSourcei(src, AL10.AL_LOOPING, AL10.AL_FALSE);
         AL10.alSourcef(src, AL10.AL_PITCH, 1.0f);
         // Distance falloff is controlled by the mod through gain; OpenAL still pans via Listener.
@@ -303,6 +309,31 @@ final class MarrowOpenAlAudio {
         if (hasCtx) {
             ensureAlSource(st, voiceVol);
             applyPlacement(st, voiceVol);
+        }
+    }
+
+    private void handleStreamSpread(AudioBridgeCodec.Command cmd) {
+        StreamState st = streams.get(cmd.streamId());
+        if (st != null) {
+            st.spread = cmd.spread();
+        }
+    }
+
+    /**
+     * Keeps the width of {@code st} as the listener and the source move: OpenAL takes a radius in
+     * blocks, so the same radius is wide up close and a point far away.
+     */
+    private void applySpread(StreamState st, boolean supported) {
+        if (!supported || (st.spread <= 0.0f && st.radius == 0.0f)) {
+            return;
+        }
+        double dx = st.x - (st.relative ? 0.0f : listener[0]);
+        double dy = st.y - (st.relative ? 0.0f : listener[1]);
+        double dz = st.z - (st.relative ? 0.0f : listener[2]);
+        float radius = AudioBridgeCodec.spreadRadius(st.spread, Math.sqrt(dx * dx + dy * dy + dz * dz));
+        if (radius != st.radius) {
+            st.radius = radius;
+            AL10.alSourcef(st.alSource, EXTSourceRadius.AL_SOURCE_RADIUS, radius);
         }
     }
 
@@ -404,10 +435,18 @@ final class MarrowOpenAlAudio {
     }
 
     private void pollOpenAlStreams(float voiceVol, boolean volChanged) {
+        if (streams.isEmpty()) {
+            return;
+        }
+        boolean canSpread = AL.getCapabilities().AL_EXT_SOURCE_RADIUS;
+        if (canSpread) {
+            AL10.alGetListenerfv(AL10.AL_POSITION, listener);
+        }
         for (StreamState st : streams.values()) {
             if (st.alSource == 0) {
                 continue;
             }
+            applySpread(st, canSpread);
             if (volChanged) {
                 AL10.alSourcef(st.alSource, AL10.AL_GAIN, AudioBridgeCodec.effectiveGain(st.gain, voiceVol));
             }
