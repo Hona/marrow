@@ -725,10 +725,13 @@ public final class Mc264TerrainHooks {
                 String desc = mm.methodType().stringValue();
                 if ("setSectionMesh".equals(name) && setMeshDesc.equals(desc)) {
                     matched[0] = true;
-                    MethodTypeDesc repDesc = MethodTypeDesc.ofDescriptor("(Lnet/minecraft/client/renderer/chunk/SectionMesh;)V");
+                    MethodTypeDesc repDesc = MethodTypeDesc.ofDescriptor(
+                        "(Lnet/minecraft/client/renderer/chunk/SectionMesh;"
+                        + "Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection;)V");
                     cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
                         if (el instanceof ReturnInstruction ri && ri.opcode() == Opcode.ARETURN) {
                             code.dup();
+                            code.aload(0);
                             code.invokestatic(CD_ACCEL, "onSectionMeshReplaced", repDesc);
                         }
                         code.with(el);

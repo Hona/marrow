@@ -461,13 +461,14 @@ public final class RenderpearlTerrainAccel {
      * Invalidates cached {@code sw_occ} depth only when replacing an existing occluder mesh
      * (not when a brand-new {@code UNCOMPILED} section finishes compiling).
      */
-    public static void onSectionMeshReplaced(SectionMesh oldMesh) {
+    public static void onSectionMeshReplaced(SectionMesh oldMesh, SectionRenderDispatcher.RenderSection sec) {
         if (oldMesh instanceof CompiledSectionMesh && oldMesh instanceof MetaHolder mh) {
             MeshMeta meta = (MeshMeta) mh.marrow$getMeta();
-            if (meta != null && meta.occMask != 0) {
+            if (meta != null && meta.occMask != 0 && (meta.solid == null || meta.solid.ready)) {
                 bumpOccInvalidateEpoch();
             }
-        } else if (oldMesh == CompiledSectionMesh.EMPTY && hasAnyAllOpaqueSection) {
+        } else if (oldMesh == CompiledSectionMesh.EMPTY && hasAnyAllOpaqueSection
+            && sec != null && isAllOpaqueSection(sec.getSectionNode())) {
             bumpOccInvalidateEpoch();
         }
         bumpMeshUploadEpoch();
@@ -789,7 +790,7 @@ public final class RenderpearlTerrainAccel {
         if (mesh instanceof MetaHolder holder) {
             MeshMeta meta = (MeshMeta) holder.marrow$getMeta();
             if (meta != null) {
-                if (meta.occMask != 0) {
+                if (meta.occMask != 0 && (meta.solid == null || meta.solid.ready)) {
                     bumpOccInvalidateEpoch();
                 }
                 meta.clear();
@@ -827,8 +828,9 @@ public final class RenderpearlTerrainAccel {
                                 lm.vertexTexelOffset = (int) (off >>> 4);
                                 lm.bakedTexelOffset = (int) ((off + (long) lm.faceCount * FACE_BYTES) >>> 4);
                             } else {
+                                boolean wasReady = lm.ready;
                                 lm.vertexBuffer = null;
-                                if (ord == LAYER_SOLID && meta.occMask != 0) {
+                                if (wasReady && ord == LAYER_SOLID && meta.occMask != 0) {
                                     bumpOccInvalidateEpoch();
                                 }
                             }
@@ -871,8 +873,11 @@ public final class RenderpearlTerrainAccel {
                         lm.vertexTexelOffset = 0;
                         lm.bakedTexelOffset = 0;
                     }
+                    // uploadStagedAllocations calls freeAllocation before inserting brand-new keys;
+                    // only invalidate sw_occ when an already-ready solid buffer is actually freed.
+                    boolean wasReady = lm.ready;
                     lm.ready = false;
-                    if (ord == LAYER_SOLID && !isIndex && meta.occMask != 0) {
+                    if (wasReady && ord == LAYER_SOLID && !isIndex && meta.occMask != 0) {
                         bumpOccInvalidateEpoch();
                     }
                 }
@@ -1172,7 +1177,9 @@ public final class RenderpearlTerrainAccel {
             return true;
         }
         if (matrixEquals(st.scratchMvp, st.cachedLastSeenMvp)) {
-            if (st.cachedFrustumPadded || st.cachedSwOccSkipped || st.cachedOccStale) {
+            boolean staleReady = st.cachedOccStale
+                && (!st.cachedAnyFading || st.occStaleUploads >= OCC_STATIC_STALE_REFRESH);
+            if (st.cachedFrustumPadded || st.cachedSwOccSkipped || staleReady) {
                 if (st.staticCamFrames > 0) {
                     if (++st.staticPaddedFrames >= STATIC_UNPAD_FRAMES) {
                         st.forceFreshOcc = st.cachedSwOccSkipped || st.cachedOccStale || st.occPadded;
@@ -1690,7 +1697,13 @@ public final class RenderpearlTerrainAccel {
             if (prevNs != 0L) {
                 long dt = Math.max(MIN_FRAME_EMA_NS, Math.min(MAX_FRAME_EMA_NS, nowNs - prevNs));
                 long ema = st.emaFrameNs;
-                st.emaFrameNs = ema == 0L ? dt : ema + ((dt - ema) >> 3);
+                if (ema == 0L) {
+                    st.emaFrameNs = dt;
+                } else {
+                    // Cap upward step so a single hitch does not flip sw_occ on mid-spike.
+                    long capped = Math.min(dt, ema << 1);
+                    st.emaFrameNs = ema + ((capped - ema) >> 4);
+                }
             }
         }
         boolean hasMvp = st.curUseFrustum || st.curUseSwOcc;
@@ -1770,12 +1783,15 @@ public final class RenderpearlTerrainAccel {
             // Running sw_occ while translating zeroes minCullSlack and forces a full rebuild next frame.
             return (occNs + st.emaBaseRebuildNs) * 8L <= frameNs;
         }
-        if (occNs * 3L <= frameNs) {
+        // Pure rotation amortizes a padded zbuf across many uboHits and additive-upload reuses,
+        // so allow up to 1.0x frame time when padded (0.33x when unpadded).
+        long rotBudget = st.curPadFrustum ? frameNs : frameNs / 3L;
+        if (occNs <= rotBudget) {
             st.rotOccSkipStreak = 0;
             return true;
         }
         // Rare probe during pure rotation in case C2 finished compiling TerrainSwOccluder after settle.
-        if (occNs <= frameNs * 2L && ++st.rotOccSkipStreak >= 64) {
+        if (occNs <= frameNs * 4L && ++st.rotOccSkipStreak >= 64) {
             st.rotOccSkipStreak = 0;
             return true;
         }
@@ -1844,11 +1860,10 @@ public final class RenderpearlTerrainAccel {
         long ema = st.emaSwOccNs;
         if (ema == 0L) {
             st.emaSwOccNs = clamped;
-        } else if (clamped < ema) {
-            // Decay downward quickly once C2 finishes compiling TerrainSwOccluder.
-            st.emaSwOccNs = (ema + clamped) >>> 1;
         } else {
-            st.emaSwOccNs = ema + ((clamped - ema) >> 2);
+            // Decay cold-JIT/GC outliers quickly; stay symmetric (1/4) in steady state.
+            int shift = (clamped << 1) < ema ? 1 : 2;
+            st.emaSwOccNs = ema + ((clamped - ema) >> shift);
         }
     }
 
@@ -3561,7 +3576,7 @@ public final class RenderpearlTerrainAccel {
         int bakedTexelOffset;
         GpuBuffer indexBuffer;
         int firstIndex;
-        boolean ready;
+        volatile boolean ready;
 
         LayerMeta(int indexCount, IndexType indexType, boolean hasCustomIndexBuffer, BucketData buckets) {
             this.indexCount = indexCount;
