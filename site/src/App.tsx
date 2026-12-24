@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Footer } from "./components/Footer";
 import { TopNav } from "./components/TopNav";
-import { MOD_BY_ID, PACK_BY_ID, SHADER_BY_ID } from "./data/catalogData";
+import { MOD_BY_ID, PACK_BY_ID, SHADER_BY_ID, SIGNATURE_SHADER_BY_ID } from "./data/catalogData";
 import { RouterProvider, useRoute } from "./lib/router";
 import { StoreProvider, useStore } from "./lib/store";
 // Synchronous in SSR; wrapped behind React.lazy on the client via vite.config.ts.
@@ -67,7 +67,8 @@ function PageSwitch() {
     } else if (cleanPath === "/shaders") title = "Shaders | Marrow";
     else if (cleanPath === "/shaders/shared") title = "Shared Look | Marrow";
     else if (cleanPath.startsWith("/shaders/")) {
-      const sh = SHADER_BY_ID[cleanPath.slice("/shaders/".length)];
+      const slug = cleanPath.slice("/shaders/".length);
+      const sh = SIGNATURE_SHADER_BY_ID[slug] ?? SHADER_BY_ID[slug];
       title = sh ? `${sh.name} | Marrow` : "Not Found | Marrow";
     } else if (cleanPath === "/download") title = "Download | Marrow";
     else if (cleanPath === "/changelog") title = "Changelog | Marrow";

@@ -17,7 +17,7 @@ const StoreCtx = createContext<SiteStore | null>(null);
 
 export function StoreProvider({ children }: { children: ReactNode }) {
   const [stageMode, setStageMode] = useState<StageMode>("video");
-  const [compareLook, setCompareLook] = useState("comp");
+  const [compareLook, setCompareLook] = useState("solstice");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [playNonce, setPlayNonce] = useState(0);
 

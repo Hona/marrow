@@ -14,7 +14,7 @@ import {
 } from "../generated/registry";
 import {
   CATALOG_MC_VERSION,
-  DEFAULT_LOOK_PARAMS,
+  clampLookParams,
   PACK_BANNERS,
   SEED_MODS,
   SEED_PACKS,
@@ -169,7 +169,7 @@ function mergeShaders(): CatalogShader[] {
   for (const r of REGISTRY_SHADERS as readonly any[]) {
     const seed = seedShaderMap.get(r.id);
     const latest = latestNonYanked(r.versions);
-    const params: LookParams = { ...DEFAULT_LOOK_PARAMS, ...(latest?.params ?? seed?.params ?? {}) };
+    const params: LookParams = clampLookParams(latest?.params ?? seed?.params ?? {});
     out.push({
       id: r.id,
       name: r.name,

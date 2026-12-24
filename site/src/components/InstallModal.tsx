@@ -10,6 +10,7 @@ export interface InstallTarget {
   modIds: readonly string[];
   cliCommand: string;
   deepLink: string;
+  subtitle?: string;
 }
 
 export function InstallModal({
@@ -43,7 +44,9 @@ export function InstallModal({
   const isPack = target.kind === "pack";
   const subtitle = launched
     ? "Your browser should ask to open Marrow. Confirm inside the launcher."
-    : target.kind === "shader"
+    : target.subtitle
+      ? target.subtitle
+      : target.kind === "shader"
       ? "Adds to your shared Bloodstream library for every pack."
       : "Run the CLI command below to install for Minecraft 26.4.1 (PrismLauncher). Standalone launcher coming soon.";
 

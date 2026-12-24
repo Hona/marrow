@@ -4,19 +4,47 @@ import {
   CATALOG_PACKS,
   CATALOG_SHADERS,
   clampLookParams,
+  LOOK_TONEMAP_LABELS,
   lookApproxCssFilter,
   mediaSrcSet,
   mediaThumb,
   SHADER_BY_ID,
+  SIGNATURE_SHADER_BY_ID,
+  SIGNATURE_SHADERS,
   VANILLA_SHADER_BEFORE,
   type CatalogShader,
   type LookParams,
+  type SignatureGalleryItem,
+  type SignatureShader,
 } from "../data/catalogData";
 import { InstallModal, type InstallTarget } from "../components/InstallModal";
 import { PxCheck, PxCopy } from "../components/PixelIcons";
 import { SplitCompare } from "../components/SplitCompare";
 import { Link, useRoute } from "../lib/router";
 import { NotFoundPage } from "./NotFoundPage";
+
+type ShaderFilter = "all" | "signature" | "looks";
+
+const CARD_SIZES = "(min-width: 721px) 520px, calc(100vw - 64px)";
+
+function signatureInstallTarget(shader: SignatureShader): InstallTarget {
+  return {
+    kind: "mod",
+    id: "bloodstream",
+    name: "Bloodstream",
+    modIds: [],
+    cliCommand: "marrow add bloodstream",
+    deepLink: "marrow://install/mod/bloodstream",
+    subtitle: `${shader.name} is built into Bloodstream. Press B in game to swap live.`,
+  };
+}
+
+function lookBeforeAlt(beforeSrc: string): string {
+  if (beforeSrc.includes("/bs-v2-")) {
+    return `Vanilla Minecraft ${CATALOG_MC_VERSION} scene`;
+  }
+  return "Vanilla Minecraft sunset (earlier reference capture)";
+}
 
 export function lookParamsToQuery(name: string, summary: string, p: LookParams): string {
   const q = new URLSearchParams();
@@ -62,6 +90,8 @@ export function ShadersPage({ slug }: { slug?: string }) {
   const { path } = useRoute();
   if (slug === "shared") return <SharedShaderView fullPath={path} />;
   if (slug) {
+    const sig = SIGNATURE_SHADER_BY_ID[slug];
+    if (sig) return <SignatureShaderDetail key={sig.id} shader={sig} />;
     const shader = SHADER_BY_ID[slug];
     if (!shader) return <NotFoundPage />;
     return <ShaderDetail key={shader.id} shader={shader} />;
@@ -108,7 +138,18 @@ function SharedShaderView({ fullPath }: { fullPath: string }) {
 }
 
 function ShadersCatalog() {
+  const [filter, setFilter] = useState<ShaderFilter>("all");
   const [modalTarget, setModalTarget] = useState<InstallTarget | null>(null);
+
+  const showSignature = filter === "all" || filter === "signature";
+  const showLooks = filter === "all" || filter === "looks";
+  const CardHeading = filter === "all" ? "h3" : "h2";
+
+  const tabs: readonly { id: ShaderFilter; label: string }[] = [
+    { id: "all", label: "All" },
+    { id: "signature", label: `Signature (${SIGNATURE_SHADERS.length})` },
+    { id: "looks", label: `Looks (${CATALOG_SHADERS.length})` },
+  ];
 
   return (
     <div className="cat-shell">
@@ -116,74 +157,355 @@ function ShadersCatalog() {
         <div className="cat-head">
           <div>
             <h1 className="cat-title">Shaders</h1>
-            <p className="cat-sub">Native Bloodstream Looks. Swap live with B in every pack.</p>
+            <p className="cat-sub">
+              Bloodstream v2 on Minecraft {CATALOG_MC_VERSION}. {SIGNATURE_SHADERS.length} Signature Shaders, 30 classic presets, and installable community Looks.
+            </p>
           </div>
           <Link href="/submit/?type=shader" className="mc-btn mc-btn-sm">
             New look
           </Link>
         </div>
 
-        <div className="shader-grid">
-          {CATALOG_SHADERS.map((s, i) => (
-            <article key={s.id} className="shader-card">
-              <div className="shader-card-stage">
-                <SplitCompare
-                  left={{
-                    src: mediaThumb(s.beforeSrc),
-                    srcSet: mediaSrcSet(s.beforeSrc),
-                    sizes: "(min-width: 721px) 520px, calc(100vw - 64px)",
-                    alt: "Vanilla Minecraft sunset",
-                    eager: i === 0,
-                    priority: i === 0,
-                  }}
-                  right={
-                    s.afterSrc
-                      ? {
-                          src: mediaThumb(s.afterSrc),
-                          srcSet: mediaSrcSet(s.afterSrc),
-                          sizes: "(min-width: 721px) 520px, calc(100vw - 64px)",
-                          alt: `${s.name} Bloodstream Look`,
-                          eager: i === 0,
-                        }
-                      : <LookApproxPane src={s.beforeSrc} params={s.params} alt={`${s.name} preview`} />
-                  }
-                  leftLabel="Vanilla"
-                  rightLabel={s.name}
-                  defaultSplit={38}
-                  ariaLabel={`Compare Vanilla with ${s.name}`}
-                />
-              </div>
-              <div className="shader-card-foot">
-                <div className="shader-card-top">
-                  <Link href={`/shaders/${s.id}/`} className="shader-card-copy">
-                    <h2 className="mod-card-name">{s.name}</h2>
-                  </Link>
-                  <button
-                    type="button"
-                    className="mc-btn mc-btn-sm mc-btn-primary"
-                    onClick={() =>
-                      setModalTarget({
-                        kind: "shader",
-                        id: s.id,
-                        name: s.name,
-                        modIds: [],
-                        cliCommand: `marrow add shader:${s.id}`,
-                        deepLink: `marrow://install/shader/${s.id}`,
-                      })
-                    }
-                  >
-                    Install
-                  </button>
-                </div>
-                <p className="mod-card-desc">{s.summary}</p>
-              </div>
-            </article>
+        <div className="mc-tabs" role="tablist" aria-label="Shader type">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={filter === t.id}
+              className="mc-tab"
+              data-active={filter === t.id || undefined}
+              onClick={() => setFilter(t.id)}
+            >
+              {t.label}
+            </button>
           ))}
         </div>
 
+        {showSignature && (
+          <section aria-label="Signature Shaders">
+            {filter === "all" && (
+              <h2 className="mc-sec-label" style={{ marginTop: 8 }}>
+                Signature Shaders ({SIGNATURE_SHADERS.length}) · Built into Bloodstream
+              </h2>
+            )}
+            <div className="shader-grid">
+              {SIGNATURE_SHADERS.map((s, i) => (
+                <article key={s.id} className="shader-card">
+                  <div className="shader-card-stage">
+                    <SplitCompare
+                      left={{
+                        src: mediaThumb(s.beforeSrc),
+                        srcSet: mediaSrcSet(s.beforeSrc),
+                        sizes: CARD_SIZES,
+                        alt: s.beforeAlt,
+                        eager: i === 0,
+                        priority: i === 0,
+                      }}
+                      right={{
+                        src: mediaThumb(s.afterSrc),
+                        srcSet: mediaSrcSet(s.afterSrc),
+                        sizes: CARD_SIZES,
+                        alt: s.afterAlt,
+                        eager: i === 0,
+                      }}
+                      leftLabel="Vanilla"
+                      rightLabel={s.name}
+                      defaultSplit={38}
+                      ariaLabel={`Compare Vanilla Minecraft ${CATALOG_MC_VERSION} with ${s.name}`}
+                    />
+                  </div>
+                  <div className="shader-card-foot">
+                    <div className="shader-card-top">
+                      <Link href={`/shaders/${s.id}/`} className="shader-card-copy">
+                        <CardHeading className="mod-card-name">{s.name}</CardHeading>
+                        <span className="mc-tag">{s.category}</span>
+                      </Link>
+                      <button
+                        type="button"
+                        className="mc-btn mc-btn-sm"
+                        title="Built into Bloodstream. Press B in game to swap live."
+                        onClick={() => setModalTarget(signatureInstallTarget(s))}
+                      >
+                        Built in
+                      </button>
+                    </div>
+                    <p className="mod-card-desc">{s.summary}</p>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {showLooks && (
+          <section aria-label="Installable Looks">
+            {filter === "all" && (
+              <h2 className="mc-sec-label" style={{ marginTop: 28 }}>
+                Installable Looks ({CATALOG_SHADERS.length})
+              </h2>
+            )}
+            <div className="shader-grid">
+              {CATALOG_SHADERS.map((s, i) => {
+                const isFirst = !showSignature && i === 0;
+                return (
+                  <article key={s.id} className="shader-card">
+                    <div className="shader-card-stage">
+                      <SplitCompare
+                        left={{
+                          src: mediaThumb(s.beforeSrc),
+                          srcSet: mediaSrcSet(s.beforeSrc),
+                          sizes: CARD_SIZES,
+                          alt: lookBeforeAlt(s.beforeSrc),
+                          eager: isFirst,
+                          priority: isFirst,
+                        }}
+                        right={
+                          s.afterSrc
+                            ? {
+                                src: mediaThumb(s.afterSrc),
+                                srcSet: mediaSrcSet(s.afterSrc),
+                                sizes: CARD_SIZES,
+                                alt: `${s.name} Bloodstream Look`,
+                                eager: isFirst,
+                              }
+                            : <LookApproxPane src={s.beforeSrc} params={s.params} alt={`${s.name} preview`} />
+                        }
+                        leftLabel="Vanilla"
+                        rightLabel={s.name}
+                        defaultSplit={38}
+                        ariaLabel={`Compare Vanilla with ${s.name}`}
+                      />
+                    </div>
+                    <div className="shader-card-foot">
+                      <div className="shader-card-top">
+                        <Link href={`/shaders/${s.id}/`} className="shader-card-copy">
+                          <CardHeading className="mod-card-name">{s.name}</CardHeading>
+                        </Link>
+                        <button
+                          type="button"
+                          className="mc-btn mc-btn-sm mc-btn-primary"
+                          onClick={() =>
+                            setModalTarget({
+                              kind: "shader",
+                              id: s.id,
+                              name: s.name,
+                              modIds: [],
+                              cliCommand: `marrow add shader:${s.id}`,
+                              deepLink: `marrow://install/shader/${s.id}`,
+                            })
+                          }
+                        >
+                          Install
+                        </button>
+                      </div>
+                      <p className="mod-card-desc">{s.summary}</p>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         <p className="cat-footnote">
-          Native Bloodstream only. Full custom shader packs open with the Vulkan and Metal format.
+          Signature Shaders ship inside Bloodstream v2 for Minecraft {CATALOG_MC_VERSION} (Vulkan and Metal 3), alongside 30 classic presets. Press B in game to swap live. Community Looks install separately as pure settings with no code.
         </p>
+
+        {modalTarget && <InstallModal target={modalTarget} onClose={() => setModalTarget(null)} />}
+      </div>
+    </div>
+  );
+}
+
+function SignatureShaderDetail({ shader }: { shader: SignatureShader }) {
+  const [modalTarget, setModalTarget] = useState<InstallTarget | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [slideIdx, setSlideIdx] = useState(0);
+
+  const slides: readonly SignatureGalleryItem[] =
+    shader.gallery && shader.gallery.length > 0
+      ? shader.gallery
+      : [
+          {
+            src: shader.afterSrc,
+            alt: shader.afterAlt,
+            caption: `Captured on standalone Minecraft ${CATALOG_MC_VERSION} (Vulkan).`,
+            beforeSrc: shader.beforeSrc,
+            beforeAlt: shader.beforeAlt,
+          },
+        ];
+  const activeSlide = slides[slideIdx] ?? slides[0];
+
+  const copyShare = async () => {
+    if (typeof window === "undefined") return;
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Ignore clipboard failure.
+    }
+  };
+
+  const traits: readonly [string, string][] = [
+    ["Style", shader.style],
+    ["Sky", shader.sky],
+    ["Clouds", shader.clouds],
+    ["Water", shader.water],
+    ["Tonemap", LOOK_TONEMAP_LABELS[shader.tonemap]],
+    ["Catalog ID", String(shader.catalogId)],
+  ];
+
+  return (
+    <div className="cat-shell">
+      <div className="wrap cat-page">
+        <Link href="/shaders/" className="cat-crumb">
+          &lt; Shaders
+        </Link>
+
+        <div className="detail-head">
+          <div className="detail-head-copy">
+            <div className="detail-title-row">
+              <h1 className="detail-title">{shader.name}</h1>
+              <span className="mc-tag">Signature</span>
+              <span className="mc-tag">{shader.category}</span>
+            </div>
+            <p className="detail-sub">{shader.summary}</p>
+          </div>
+
+          <div className="detail-actions">
+            <button
+              type="button"
+              className="mc-btn mc-btn-primary"
+              onClick={() => setModalTarget(signatureInstallTarget(shader))}
+            >
+              Get Bloodstream
+            </button>
+            <button
+              type="button"
+              className="mc-btn mc-btn-icon"
+              onClick={copyShare}
+              aria-label="Copy share link"
+              title={copied ? "Copied" : "Copy share link"}
+            >
+              {copied ? <PxCheck size={12} /> : <PxCopy size={14} />}
+            </button>
+          </div>
+        </div>
+
+        <div className="mc-panel detail-media-panel">
+          <div className="detail-stage">
+            {activeSlide.beforeSrc ? (
+              <SplitCompare
+                key={activeSlide.src}
+                left={{
+                  src: activeSlide.beforeSrc,
+                  alt: activeSlide.beforeAlt ?? shader.beforeAlt,
+                  eager: true,
+                  priority: slideIdx === 0,
+                }}
+                right={{
+                  src: activeSlide.src,
+                  alt: activeSlide.alt,
+                  eager: true,
+                }}
+                leftLabel="Vanilla"
+                rightLabel={shader.name}
+                defaultSplit={42}
+                ariaLabel={`Compare Vanilla Minecraft ${CATALOG_MC_VERSION} with ${shader.name}`}
+              />
+            ) : (
+              <img
+                src={activeSlide.src}
+                alt={activeSlide.alt}
+                width={1280}
+                height={720}
+                fetchPriority="high"
+              />
+            )}
+          </div>
+          <div className="detail-media-bar">
+            {slides.length > 1 && (
+              <div className="detail-thumbs" aria-label="Screenshots">
+                {slides.map((item, i) => (
+                  <button
+                    key={item.src}
+                    type="button"
+                    className="detail-thumb"
+                    data-active={i === slideIdx || undefined}
+                    onClick={() => setSlideIdx(i)}
+                    aria-label={`View ${i + 1}: ${item.alt}`}
+                  >
+                    <img src={mediaThumb(item.src)} alt="" width={640} height={360} loading="lazy" decoding="async" />
+                  </button>
+                ))}
+              </div>
+            )}
+            <span className="detail-caption">{activeSlide.caption}</span>
+          </div>
+        </div>
+
+        <div className="detail-body">
+          <div className="mc-panel detail-main-panel">
+            <div className="detail-prose">
+              {shader.overview.map((p, i) => (
+                <p key={i}>{p}</p>
+              ))}
+            </div>
+
+            <h2 className="mc-sec-label">Pipeline traits</h2>
+            <div className="param-grid param-grid-3">
+              {traits.map(([k, v]) => (
+                <div key={k} className="mc-well param-slot">
+                  <span className="param-k">{k}</span>
+                  <span className="param-v">{v}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <aside className="mc-panel detail-rail">
+            <div className="rail-block">
+              <h2 className="rail-title">Availability</h2>
+              <div className="rail-safe">
+                <span className="mc-dot" />
+                <span>Built into Bloodstream</span>
+              </div>
+              <p style={{ margin: 0, fontSize: 13, color: "var(--mc-ink-2)" }}>
+                No extra download needed. Press B in game to swap live.
+              </p>
+            </div>
+
+            <div className="rail-block">
+              <h2 className="rail-title">Details</h2>
+              <dl className="rail-dl">
+                <dt>Included in</dt>
+                <dd>
+                  <Link href="/mods/bloodstream/">Bloodstream</Link>
+                </dd>
+                <dt>Catalog ID</dt>
+                <dd className="tnum">{shader.catalogId}</dd>
+                <dt>Minecraft</dt>
+                <dd className="tnum">{CATALOG_MC_VERSION}</dd>
+                <dt>Backends</dt>
+                <dd>Vulkan, Metal 3</dd>
+                <dt>License</dt>
+                <dd>MIT</dd>
+              </dl>
+            </div>
+
+            <div className="rail-block">
+              <Link
+                href="/mods/bloodstream/"
+                className="mc-btn mc-btn-sm"
+                style={{ width: "100%" }}
+              >
+                View Bloodstream
+              </Link>
+            </div>
+          </aside>
+        </div>
 
         {modalTarget && <InstallModal target={modalTarget} onClose={() => setModalTarget(null)} />}
       </div>
@@ -219,7 +541,7 @@ function ShaderDetail({ shader, isShared = false }: { shader: CatalogShader; isS
     ["Saturation", shader.params.saturation.toFixed(2)],
     ["Fog", shader.params.fog.toFixed(2)],
     ["Vignette", shader.params.vignette.toFixed(2)],
-    ["Tonemap", shader.params.tonemap.toUpperCase()],
+    ["Tonemap", LOOK_TONEMAP_LABELS[shader.params.tonemap] ?? shader.params.tonemap.toUpperCase()],
   ];
 
   return (
@@ -270,7 +592,7 @@ function ShaderDetail({ shader, isShared = false }: { shader: CatalogShader; isS
         <div className="mc-panel detail-media-panel">
           <div className="detail-stage">
             <SplitCompare
-              left={{ src: shader.beforeSrc, alt: "Vanilla Minecraft sunset", eager: true }}
+              left={{ src: shader.beforeSrc, alt: lookBeforeAlt(shader.beforeSrc), eager: true }}
               right={
                 shader.afterSrc
                   ? { src: shader.afterSrc, alt: `${shader.name} Bloodstream Look`, eager: true }

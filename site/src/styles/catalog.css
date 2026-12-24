@@ -745,6 +745,10 @@ a.mod-card:hover {
 }
 
 .shader-card-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
   min-width: 0;
 }
 
@@ -1238,6 +1242,10 @@ button.mc-row[aria-pressed="true"] {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
+}
+
+.param-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 @media (max-width: 560px) {

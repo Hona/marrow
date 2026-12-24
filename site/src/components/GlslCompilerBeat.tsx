@@ -10,9 +10,10 @@ export function GlslCompilerBeat() {
     <div>
       <div className="home-shader-note">
         <span>
+          <strong>1,020/1,020</strong> stages across 5 packs (3 draw-uniform modes) lower to Vulkan
+          GLSL 450 and Metal 3 MSL 3.0 with <span className="mono">BSZP</span> v1 bundles;{" "}
           <strong>1,200/1,200</strong> pass pairs (<strong>2,400/2,400</strong> stages) pass{" "}
-          <span className="mono">glslangValidator</span> across 5 external packs at GLSL 330/410
-          Core.
+          <span className="mono">glslangValidator</span> at GLSL 330/410 Core.
         </span>
         <span className="home-shader-note-actions">
           <button

@@ -99,14 +99,14 @@ export function HomePage() {
         <div className="wrap">
           <div className="sec-head" style={{ maxWidth: "none" }}>
             <div className="sec-head-row">
-              <h2 className="sec-title">Regular shaderpacks work here too</h2>
+              <h2 className="sec-title">Native HDR shaders and shaderpacks</h2>
               <Link href="/shaders/" className="text-link">
                 <span>Browse shaders</span>
                 <PxArrowRight size={10} />
               </Link>
             </div>
             <p className="sec-sub">
-              Bloodstream loads standard GLSL shaderpack zips alongside 30 built-in presets. Drag the slider to compare Marrow against Iris on the same scene.
+              Bloodstream runs a native Renderpearl HDR engine on Minecraft 26.4.1 with 14 original Signature Shaders, 30 classic presets, and GLSL shaderpack .zip lowering. Drag the slider to compare live captures.
             </p>
           </div>
           <ShaderWipeBeat />

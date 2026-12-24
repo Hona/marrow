@@ -101,6 +101,31 @@ const THUMB_FILES = new Set([
   "shader-makeup-marrow.webp",
   "standalone-showcase-light.webp",
   "standalone-showcase-dark.webp",
+  "bs-v2-van-s1-day.webp",
+  "bs-v2-van-s1-night.webp",
+  "bs-v2-van-s2-night.webp",
+  "bs-v2-van-s3-dusk.webp",
+  "bs-v2-van-s5-night.webp",
+  "bs-v2-van-s5-dusk.webp",
+  "bs-v2-solstice.webp",
+  "bs-v2-s5-solstice-dusk.webp",
+  "bs-v2-aetherblock.webp",
+  "bs-v2-sunlit-meadow.webp",
+  "bs-v2-neon-rain.webp",
+  "bs-v2-sumi-e.webp",
+  "bs-v2-borealis.webp",
+  "bs-v2-cathode-98.webp",
+  "bs-v2-ashen-hollow.webp",
+  "bs-v2-halcyon-35.webp",
+  "bs-v2-diorama.webp",
+  "bs-v2-comic-pop.webp",
+  "bs-v2-prism.webp",
+  "bs-v2-mirage.webp",
+  "bs-v2-flashline.webp",
+  "bs-v2-drawer-packs.webp",
+  "bs-v2-drawer-perf.webp",
+  "bs-v2-drawer-photo.webp",
+  "bs-v2-s5-glass-day.webp",
 ]);
 
 /** Returns the 640x360 WebP thumbnail path when one exists, else the original src. */
@@ -121,7 +146,7 @@ export const SEED_MODS: readonly CatalogMod[] = [
   {
     id: "bloodstream",
     name: "Bloodstream",
-    summary: "Built-in shader engine with 30 presets and a live in-game drawer.",
+    summary: "Native HDR shader engine with 14 Signature Shaders, 30 classic presets, and a live B drawer.",
     category: "visuals",
     categoryLabel: "Visuals",
     author: "MarrowMC",
@@ -134,51 +159,63 @@ export const SEED_MODS: readonly CatalogMod[] = [
     permissions: ["Graphics & shaders", "Read nearby world", "On-screen UI", "Keyboard shortcuts"],
     needsPcAccess: false,
     cover: {
-      src: "/media/standalone-sunset-comp.webp",
-      alt: "Sunset over a Minecraft valley with Bloodstream shaders active",
-      caption: "Complementary-style lighting running on standalone Marrow.",
-      videoWebm: "/media/bloodstream-drawer-loop.webm",
-      videoMp4: "/media/bloodstream-drawer-loop.mp4",
-      focus: "50% 45%",
+      src: "/media/bs-v2-solstice.webp",
+      alt: "Solstice Signature Shader over a Minecraft 26.4.1 river valley on Bloodstream",
+      caption: "Solstice running on standalone Minecraft 26.4.1 (Vulkan).",
+      focus: "50% 50%",
     },
     gallery: [
       {
-        src: "/media/bloodstream-drawer-loop-poster.webp",
-        alt: "Switching shader presets live in the Bloodstream drawer",
-        caption: "Press B to swap looks live without reloading the world.",
-        videoWebm: "/media/bloodstream-drawer-loop.webm",
-        videoMp4: "/media/bloodstream-drawer-loop.mp4",
+        src: "/media/bs-v2-solstice.webp",
+        alt: "Solstice Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+        caption: "Solstice: photoreal HDR flagship on Minecraft 26.4.1 (Vulkan).",
       },
       {
-        src: "/media/standalone-sunset-comp.webp",
-        alt: "Warm sunset sky and water reflections",
-        caption: "Warm sunset preset.",
+        src: "/media/bs-v2-neon-rain.webp",
+        alt: "Neon Rain Signature Shader with wet reflections and colored lighting at night on Minecraft 26.4.1",
+        caption: "Neon Rain: colored voxel lighting and wet stone reflections at night.",
       },
       {
-        src: "/media/standalone-sunset-bsl.webp",
-        alt: "Soft golden hour lighting with BSL shaderpack",
-        caption: "BSL shaderpack running through Bloodstream.",
+        src: "/media/bs-v2-sumi-e.webp",
+        alt: "Sumi-e Signature Shader with ink outlines and woodblock waves on Minecraft 26.4.1",
+        caption: "Sumi-e: ink outlines, paper grain, and woodblock water.",
       },
       {
-        src: "/media/standalone-sunset-solas.webp",
-        alt: "Crisp atmospheric sunset with Solas shaderpack",
-        caption: "Solas shaderpack.",
+        src: "/media/bs-v2-borealis.webp",
+        alt: "Borealis Signature Shader with arctic aurora over a snowy forest at night on Minecraft 26.4.1",
+        caption: "Borealis: arctic aurora curtains over a snowy taiga at night.",
       },
       {
-        src: "/media/standalone-drawer.webp",
-        alt: "Bloodstream in-game preset drawer open over gameplay",
-        caption: "In-game preset and tuning drawer.",
+        src: "/media/bs-v2-s5-solstice-dusk.webp",
+        alt: "Solstice Signature Shader lighting a stained glass and lantern showcase courtyard at dusk on Minecraft 26.4.1",
+        caption: "Solstice at dusk with stained glass, lanterns, and glowing ores.",
+      },
+      {
+        src: "/media/bs-v2-drawer-packs.webp",
+        alt: "Bloodstream in-game B drawer open on the Packs tab showing 14 Signature Shaders and 30 classic presets",
+        caption: "Press B for the live drawer: Packs, Tune, FX, Photo, and Perf tabs.",
+      },
+      {
+        src: "/media/bs-v2-drawer-perf.webp",
+        alt: "Bloodstream in-game B drawer open on the Perf tab showing live per-pass GPU timings",
+        caption: "Perf tab with live per-pass GPU timestamp timings sampled at 20 Hz.",
+      },
+      {
+        src: "/media/bs-v2-drawer-photo.webp",
+        alt: "Bloodstream in-game B drawer open on the Photo tab for Photo Mode controls",
+        caption: "Built-in Photo Mode tab for framing and capturing screenshots.",
       },
     ],
     overview: [
-      "Bloodstream adds shaders straight to vanilla Minecraft on Marrow, with no separate shader loader or restart when you switch looks.",
-      "It starts off by default. Press B in game to open the drawer, flip through 30 built-in grading presets, or load compatible shaderpack zips.",
+      "Bloodstream v2 is a native 11-pass HDR shader engine built directly on Minecraft 26.4.1 Renderpearl for Vulkan and Metal 3 MSL 3.0, with no separate shader loader or restart when you switch shaders.",
+      "It starts off by default. Press B in game to open the 5-tab drawer, swap across 14 original Signature Shaders, 30 classic presets, and installable community Looks, or press V for split-screen and \\ to peek at vanilla.",
     ],
     highlights: [
-      "30 built-in presets with instant switching",
-      "Clean-room runner for existing shaderpack zips",
-      "Automatic fallback to Off if a shaderpack crashes",
-      "Client only: works on any server",
+      "14 Signature Shaders and 30 classic presets with instant switching",
+      "11-pass native HDR Renderpearl engine on Vulkan and Metal 3 MSL 3.0",
+      "5 quality profiles and a live B drawer with 5 tabs (Packs, Tune, FX, Photo, Perf)",
+      "Built-in Photo Mode, V split-screen, and \\ vanilla peek",
+      "20 Hz GPU profiler with per-pass timings; client only on any server",
     ],
     versions: [
       {
@@ -700,7 +737,40 @@ export function buildGitHubNewFileUrl(filename: string, content: string, message
   return `${REGISTRY_REPO_URL}/new/main?${params.toString()}`;
 }
 
-export type LookTonemap = "aces" | "agx" | "neutral";
+export const LOOK_TONEMAPS = [
+  "aces",
+  "agx",
+  "agx-punchy",
+  "pbr-neutral",
+  "uncharted2",
+  "neutral",
+  "reinhard",
+  "reinhard-jodie",
+] as const;
+
+export type LookTonemap = (typeof LOOK_TONEMAPS)[number];
+
+const LOOK_TONEMAP_SET: ReadonlySet<string> = new Set(LOOK_TONEMAPS);
+
+export const LOOK_TONEMAP_LABELS: Record<LookTonemap, string> = {
+  aces: "ACES",
+  agx: "AgX",
+  "agx-punchy": "AgX Punchy",
+  "pbr-neutral": "PBR Neutral",
+  uncharted2: "Uncharted 2",
+  neutral: "Neutral",
+  reinhard: "Reinhard",
+  "reinhard-jodie": "Reinhard-Jodie",
+};
+
+export type LookCoreNumericKey =
+  | "warmth"
+  | "exposure"
+  | "bloom"
+  | "contrast"
+  | "saturation"
+  | "fog"
+  | "vignette";
 
 export interface LookParams {
   warmth: number;
@@ -711,7 +781,72 @@ export interface LookParams {
   fog: number;
   vignette: number;
   tonemap: LookTonemap;
+  /** Optional Bloodstream v2 Look parameters (mirrors MarrowMC/registry and shader_looks.blood). */
+  base_pack?: string;
+  style?: string;
+  cloud_mode?: string;
+  sky_mode?: string;
+  water_mode?: string;
+  clouds?: number;
+  godrays?: number;
+  ao?: number;
+  shadows?: number;
+  aurora?: number;
+  wetness?: number;
+  outline?: number;
+  halation?: number;
+  grain?: number;
+  iridescence?: number;
+  heat_haze?: number;
+  tilt_shift?: number;
+  sharpen?: number;
+  colored_light?: number;
+  emissive?: number;
 }
+
+const LOOK_V2_NUMERIC_BOUNDS = {
+  clouds: [0.0, 2.0],
+  godrays: [0.0, 1.0],
+  ao: [0.0, 2.0],
+  shadows: [0.0, 1.0],
+  aurora: [0.0, 2.0],
+  wetness: [-1.0, 1.0],
+  outline: [0.0, 2.0],
+  halation: [0.0, 2.0],
+  grain: [0.0, 2.0],
+  iridescence: [0.0, 2.0],
+  heat_haze: [0.0, 2.0],
+  tilt_shift: [0.0, 1.0],
+  sharpen: [0.0, 2.0],
+  colored_light: [0.0, 3.0],
+  emissive: [0.0, 3.0],
+} as const;
+
+const LOOK_V2_ENUM_KEYS = ["base_pack", "style", "cloud_mode", "sky_mode", "water_mode"] as const;
+
+const LOOK_V2_ENUM_SETS: Record<(typeof LOOK_V2_ENUM_KEYS)[number], ReadonlySet<string>> = {
+  base_pack: new Set([
+    "complementary-reimagined", "complementary-unbound", "bsl-shaders", "photon-shader",
+    "solas-shader", "bliss-shader", "makeup-ultra-fast-shaders", "rethinking-voxels",
+    "mellow", "super-duper-vanilla", "insanity-shader", "astralex", "miniature-shader",
+    "pastel-shaders", "nostalgia-shader", "hysteria-shaders", "potato-shaders",
+    "kappa-shader", "spooklementary", "vanillaa", "i-like-vanilla", "vanilla-plus-shader",
+    "visual-vibrance", "noble", "bsl-shaders-classic", "shrimple", "bloop-shaders",
+    "fastpbr", "lite-shaders", "clarityshader",
+    "solstice", "aetherblock", "sunlit-meadow", "neon-rain", "sumi-e", "borealis",
+    "cathode-98", "ashen-hollow", "halcyon-35", "diorama", "comic-pop", "prism",
+    "mirage", "flashline",
+  ]),
+  style: new Set([
+    "pbr", "cel-painterly", "sunlit-meadow", "neon-rain", "sumi-e", "borealis",
+    "cathode-98", "ashen-hollow", "halcyon-35", "diorama", "comic-pop", "prism", "mirage",
+  ]),
+  cloud_mode: new Set(["off", "blocky", "nubis", "painterly", "storm"]),
+  sky_mode: new Set([
+    "physical", "vivid", "pastel", "blood-moon", "arctic-aurora", "smog-noir", "woodblock", "desert-dust",
+  ]),
+  water_mode: new Set(["realistic", "stylized", "anime", "woodblock", "iridescent", "icy"]),
+};
 
 export interface CatalogShader {
   id: string;
@@ -728,6 +863,44 @@ export interface CatalogShader {
   afterSrc: string | null;
   params: LookParams;
   overview: readonly string[];
+}
+
+export type SignatureCategory =
+  | "Photoreal"
+  | "Vanilla+"
+  | "Painterly"
+  | "Stylized"
+  | "Retro"
+  | "Film"
+  | "Fast";
+
+export interface SignatureGalleryItem {
+  src: string;
+  alt: string;
+  caption: string;
+  /** Exact-camera vanilla before shot when shown as a SplitCompare slide. */
+  beforeSrc?: string;
+  beforeAlt?: string;
+}
+
+/** Built-in Bloodstream v2 Signature Shader (catalog IDs 31..44 in shader_presets.blood). */
+export interface SignatureShader {
+  id: string;
+  catalogId: number;
+  name: string;
+  summary: string;
+  category: SignatureCategory;
+  style: string;
+  sky: string;
+  clouds: string;
+  water: string;
+  tonemap: LookTonemap;
+  beforeSrc: string;
+  beforeAlt: string;
+  afterSrc: string;
+  afterAlt: string;
+  overview: readonly string[];
+  gallery?: readonly SignatureGalleryItem[];
 }
 
 export const VANILLA_SHADER_BEFORE = "/media/standalone-sunset-vanilla.webp";
@@ -750,8 +923,11 @@ export function clampLookParams(raw: Partial<Record<keyof LookParams, unknown>>)
     if (!Number.isFinite(n)) return fb;
     return Math.round(Math.min(hi, Math.max(lo, n)) * 100) / 100;
   };
-  const tm = raw.tonemap === "agx" || raw.tonemap === "neutral" ? raw.tonemap : "aces";
-  return {
+  const tm: LookTonemap =
+    typeof raw.tonemap === "string" && LOOK_TONEMAP_SET.has(raw.tonemap)
+      ? (raw.tonemap as LookTonemap)
+      : "aces";
+  const out: LookParams = {
     warmth: c(raw.warmth, -0.8, 0.8, DEFAULT_LOOK_PARAMS.warmth),
     exposure: c(raw.exposure, 0.5, 2.0, DEFAULT_LOOK_PARAMS.exposure),
     bloom: c(raw.bloom, 0.0, 1.5, DEFAULT_LOOK_PARAMS.bloom),
@@ -761,17 +937,363 @@ export function clampLookParams(raw: Partial<Record<keyof LookParams, unknown>>)
     vignette: c(raw.vignette, 0.0, 1.0, DEFAULT_LOOK_PARAMS.vignette),
     tonemap: tm,
   };
+  for (const key of LOOK_V2_ENUM_KEYS) {
+    const val = raw[key];
+    if (typeof val === "string" && LOOK_V2_ENUM_SETS[key].has(val)) {
+      out[key] = val;
+    }
+  }
+  for (const key of Object.keys(LOOK_V2_NUMERIC_BOUNDS) as (keyof typeof LOOK_V2_NUMERIC_BOUNDS)[]) {
+    const val = raw[key];
+    if (val === undefined || val === null || val === "") continue;
+    const n = typeof val === "number" ? val : Number(val);
+    if (!Number.isFinite(n)) continue;
+    const [lo, hi] = LOOK_V2_NUMERIC_BOUNDS[key];
+    out[key] = Math.round(Math.min(hi, Math.max(lo, n)) * 100) / 100;
+  }
+  return out;
 }
+
+const TONEMAP_CONTRAST_MUL: Record<LookTonemap, number> = {
+  aces: 1.04,
+  agx: 0.98,
+  "agx-punchy": 1.06,
+  "pbr-neutral": 1.0,
+  uncharted2: 1.02,
+  neutral: 1.0,
+  reinhard: 0.95,
+  "reinhard-jodie": 0.96,
+};
 
 /** Approximate CSS filter for live browser previews of custom/shared Looks. */
 export function lookApproxCssFilter(p: LookParams): string {
   const bright = (p.exposure * (1 + p.bloom * 0.08)).toFixed(3);
-  const contrast = (p.contrast * (p.tonemap === "aces" ? 1.04 : p.tonemap === "agx" ? 0.98 : 1)).toFixed(3);
+  const contrast = (p.contrast * (TONEMAP_CONTRAST_MUL[p.tonemap] ?? 1)).toFixed(3);
   const sat = p.saturation.toFixed(3);
   const sepia = p.warmth > 0 ? (p.warmth * 0.28).toFixed(3) : "0";
   const hue = p.warmth < 0 ? `${(p.warmth * 24).toFixed(1)}deg` : "0deg";
   return `brightness(${bright}) contrast(${contrast}) saturate(${sat}) sepia(${sepia}) hue-rotate(${hue})`;
 }
+
+const VAN_S1_DAY = "/media/bs-v2-van-s1-day.webp";
+const VAN_S1_DAY_ALT = "Vanilla Minecraft 26.4.1 river valley in daylight";
+const VAN_S2_NIGHT = "/media/bs-v2-van-s2-night.webp";
+const VAN_S2_NIGHT_ALT = "Vanilla Minecraft 26.4.1 snowy forest at night";
+const VAN_S5_NIGHT = "/media/bs-v2-van-s5-night.webp";
+const VAN_S5_NIGHT_ALT = "Vanilla Minecraft 26.4.1 showcase courtyard at night";
+const VAN_S5_DUSK = "/media/bs-v2-van-s5-dusk.webp";
+const VAN_S5_DUSK_ALT = "Vanilla Minecraft 26.4.1 showcase courtyard at dusk";
+
+// Built-in Bloodstream v2 Signature Shaders (IDs 31..44), kept separate from
+// installable registry Looks so players do not get duplicate rows in the B drawer.
+// Traits mirror packages/engine/gpu/shader_presets.blood and shader_styles.blood.
+export const SIGNATURE_SHADERS: readonly SignatureShader[] = [
+  {
+    id: "solstice",
+    catalogId: 31,
+    name: "Solstice",
+    summary: "Photoreal HDR flagship with physical sky, volumetric clouds, and crisp water reflections.",
+    category: "Photoreal",
+    style: "PBR",
+    sky: "Physical",
+    clouds: "Nubis",
+    water: "Realistic",
+    tonemap: "agx-punchy",
+    beforeSrc: VAN_S1_DAY,
+    beforeAlt: VAN_S1_DAY_ALT,
+    afterSrc: "/media/bs-v2-solstice.webp",
+    afterAlt: "Solstice Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+    overview: [
+      "Solstice is Bloodstream's flagship photoreal HDR shader. It pairs a physical sky, volumetric Nubis clouds, soft shadows, and realistic water with AgX Punchy tone mapping.",
+      "Built directly into Bloodstream for Minecraft 26.4.1 on Vulkan and Metal 3. Press B in game to switch to Solstice or scale it across 5 quality profiles.",
+    ],
+    gallery: [
+      {
+        src: "/media/bs-v2-solstice.webp",
+        alt: "Solstice Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+        caption: "Morning river valley on the Crimson quality profile (Minecraft 26.4.1, Vulkan).",
+        beforeSrc: VAN_S1_DAY,
+        beforeAlt: VAN_S1_DAY_ALT,
+      },
+      {
+        src: "/media/bs-v2-s5-solstice-dusk.webp",
+        alt: "Solstice Signature Shader lighting a stained glass and lantern showcase courtyard at dusk on Minecraft 26.4.1",
+        caption: "Dusk courtyard with colored voxel lighting, stained glass, and glowing ores.",
+        beforeSrc: VAN_S5_DUSK,
+        beforeAlt: VAN_S5_DUSK_ALT,
+      },
+      {
+        src: "/media/bs-v2-s5-glass-day.webp",
+        alt: "Solstice Signature Shader on the stained glass and water showcase courtyard in daylight on Minecraft 26.4.1",
+        caption: "Daylight stained glass refraction, metallic blocks, and clear pool caustics.",
+      },
+    ],
+  },
+  {
+    id: "aetherblock",
+    catalogId: 32,
+    name: "Aetherblock",
+    summary: "Bright blocky Vanilla+ lighting with sculpted voxel clouds, glowing ores, and clear water.",
+    category: "Vanilla+",
+    style: "PBR",
+    sky: "Vivid",
+    clouds: "Blocky",
+    water: "Stylized",
+    tonemap: "aces",
+    beforeSrc: VAN_S1_DAY,
+    beforeAlt: VAN_S1_DAY_ALT,
+    afterSrc: "/media/bs-v2-aetherblock.webp",
+    afterAlt: "Aetherblock Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+    overview: [
+      "Aetherblock keeps Minecraft's blocky silhouette intact while adding crisp shadows, vivid skies, 3D blocky clouds, and boosted emissive ores.",
+      "Styled for everyday survival with ACES tone mapping, readable shadows, subtle night aurora, and clean stylized water.",
+    ],
+  },
+  {
+    id: "sunlit-meadow",
+    catalogId: 33,
+    name: "Sunlit Meadow",
+    summary: "Warm cel-shaded painterly look with soft outlines, bright skies, and anime water.",
+    category: "Painterly",
+    style: "Cel painterly",
+    sky: "Vivid",
+    clouds: "Painterly",
+    water: "Anime",
+    tonemap: "agx-punchy",
+    beforeSrc: VAN_S1_DAY,
+    beforeAlt: VAN_S1_DAY_ALT,
+    afterSrc: "/media/bs-v2-sunlit-meadow.webp",
+    afterAlt: "Sunlit Meadow Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+    overview: [
+      "Sunlit Meadow shifts the world into a warm, hand-painted palette using three-band cel shading, subtle warm-brown outlines, and light paper grain.",
+      "Painterly clouds and bright turquoise anime water keep outdoor builds lively and easy to read.",
+    ],
+  },
+  {
+    id: "neon-rain",
+    catalogId: 34,
+    name: "Neon Rain",
+    summary: "Cyberpunk noir with rain-slick surfaces, heavy colored voxel light, and glowing bloom.",
+    category: "Stylized",
+    style: "Neon Rain",
+    sky: "Smog noir",
+    clouds: "Storm",
+    water: "Realistic",
+    tonemap: "aces",
+    beforeSrc: VAN_S5_NIGHT,
+    beforeAlt: VAN_S5_NIGHT_ALT,
+    afterSrc: "/media/bs-v2-neon-rain.webp",
+    afterAlt: "Neon Rain Signature Shader on a Minecraft 26.4.1 showcase courtyard at night",
+    overview: [
+      "Neon Rain coats stone and roofs in persistent wetness so lanterns, sea lanterns, and emissive blocks bounce across puddles with strong colored voxel lighting.",
+      "Cool smog-noir skies, storm clouds, halation, and fine film grain give night cities and bases a sharp retro-future mood.",
+    ],
+  },
+  {
+    id: "sumi-e",
+    catalogId: 35,
+    name: "Sumi-e",
+    summary: "Woodblock and ink print look with bold dark contours, paper grain, and patterned waves.",
+    category: "Painterly",
+    style: "Sumi-e",
+    sky: "Woodblock",
+    clouds: "Storm",
+    water: "Woodblock",
+    tonemap: "pbr-neutral",
+    beforeSrc: VAN_S1_DAY,
+    beforeAlt: VAN_S1_DAY_ALT,
+    afterSrc: "/media/bs-v2-sumi-e.webp",
+    afterAlt: "Sumi-e Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+    overview: [
+      "Sumi-e reimagines terrain as a woodblock print with four-band shading, strong charcoal ink outlines, muted parchment skies, and textured paper grain.",
+      "Rivers and oceans switch to stylized woodblock water with deep indigo bands and crisp white wave crests.",
+    ],
+  },
+  {
+    id: "borealis",
+    catalogId: 36,
+    name: "Borealis",
+    summary: "Cold arctic nights lit by bright aurora curtains, icy water, and glowing emissives.",
+    category: "Stylized",
+    style: "Borealis",
+    sky: "Arctic aurora",
+    clouds: "Nubis",
+    water: "Icy",
+    tonemap: "agx",
+    beforeSrc: VAN_S2_NIGHT,
+    beforeAlt: VAN_S2_NIGHT_ALT,
+    afterSrc: "/media/bs-v2-borealis.webp",
+    afterAlt: "Borealis Signature Shader over a Minecraft 26.4.1 snowy forest at night",
+    overview: [
+      "Borealis washes the sky in vivid teal and violet aurora ribbons paired with cool moonlight, crisp snow contrast, and icy water shading.",
+      "Lifted emissives and colored lighting make cabins, lanterns, and torches pop warmly against deep winter forests.",
+    ],
+  },
+  {
+    id: "cathode-98",
+    catalogId: 37,
+    name: "Cathode 98",
+    summary: "Late-90s retro look with 5-bit color dithering, soft CRT scanlines, and moody fog.",
+    category: "Retro",
+    style: "Cathode 98",
+    sky: "Physical",
+    clouds: "Blocky",
+    water: "Stylized",
+    tonemap: "reinhard-jodie",
+    beforeSrc: VAN_S1_DAY,
+    beforeAlt: VAN_S1_DAY_ALT,
+    afterSrc: "/media/bs-v2-cathode-98.webp",
+    afterAlt: "Cathode 98 Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+    overview: [
+      "Cathode 98 channels late-90s 3D hardware with 5-bit ordered dithering, CRT texture, gentle halation, and thicker distance fog.",
+      "Paired with blocky clouds and Reinhard-Jodie tone mapping so highlights roll off softly like an old glass monitor.",
+    ],
+  },
+  {
+    id: "ashen-hollow",
+    catalogId: 38,
+    name: "Ashen Hollow",
+    summary: "Gothic blood-moon atmosphere with crimson skies, deep fog, and stark desaturated stone.",
+    category: "Stylized",
+    style: "Ashen Hollow",
+    sky: "Blood moon",
+    clouds: "Storm",
+    water: "Realistic",
+    tonemap: "aces",
+    beforeSrc: VAN_S1_DAY,
+    beforeAlt: VAN_S1_DAY_ALT,
+    afterSrc: "/media/bs-v2-ashen-hollow.webp",
+    afterAlt: "Ashen Hollow Signature Shader over a Minecraft 26.4.1 river valley",
+    overview: [
+      "Ashen Hollow drains color from foliage and stone under a crimson blood-moon sky, heavy storm clouds, and dense red-tinted haze.",
+      "High ambient occlusion, subtle grain, and boosted emissives keep torches and dark castles dramatic and legible.",
+    ],
+  },
+  {
+    id: "halcyon-35",
+    catalogId: 39,
+    name: "Halcyon 35mm",
+    summary: "Warm analog cinema film with rich highlight halation, organic grain, and soft AgX roll-off.",
+    category: "Film",
+    style: "Halcyon 35mm",
+    sky: "Physical",
+    clouds: "Nubis",
+    water: "Realistic",
+    tonemap: "agx",
+    beforeSrc: VAN_S1_DAY,
+    beforeAlt: VAN_S1_DAY_ALT,
+    afterSrc: "/media/bs-v2-halcyon-35.webp",
+    afterAlt: "Halcyon 35mm Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+    overview: [
+      "Halcyon 35mm brings motion-picture warmth to the physical HDR pipeline with strong highlight halation, fine 35mm grain, and gentle edge vignette.",
+      "AgX tone mapping keeps bright skies and sunlit stone smooth without clipping color.",
+    ],
+  },
+  {
+    id: "diorama",
+    catalogId: 40,
+    name: "Diorama",
+    summary: "Tilt-shift miniature toybox with shallow focus, crisp contact shadows, and punchy color.",
+    category: "Stylized",
+    style: "Diorama",
+    sky: "Vivid",
+    clouds: "Painterly",
+    water: "Stylized",
+    tonemap: "pbr-neutral",
+    beforeSrc: VAN_S1_DAY,
+    beforeAlt: VAN_S1_DAY_ALT,
+    afterSrc: "/media/bs-v2-diorama.webp",
+    afterAlt: "Diorama Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+    overview: [
+      "Diorama uses tilt-shift depth of field, rich saturation, and strong ambient occlusion to make hillsides, villages, and bases read like tabletop models.",
+      "PBR Neutral tone mapping keeps bright painted blocks faithful without shifting hues.",
+    ],
+  },
+  {
+    id: "comic-pop",
+    catalogId: 41,
+    name: "Comic Pop",
+    summary: "Graphic novel shading with crisp black ink outlines, halftone dots, and bold color.",
+    category: "Stylized",
+    style: "Comic Pop",
+    sky: "Vivid",
+    clouds: "Painterly",
+    water: "Anime",
+    tonemap: "pbr-neutral",
+    beforeSrc: VAN_S1_DAY,
+    beforeAlt: VAN_S1_DAY_ALT,
+    afterSrc: "/media/bs-v2-comic-pop.webp",
+    afterAlt: "Comic Pop Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+    overview: [
+      "Comic Pop turns every frame into a printed panel with full-strength dark ink contours, three-band cel shading, halftone shadow dots, and subtle paper grain.",
+      "High contrast and PBR Neutral tone mapping keep bright greens, skies, and anime water snapping cleanly.",
+    ],
+  },
+  {
+    id: "prism",
+    catalogId: 42,
+    name: "Prism",
+    summary: "Dreamy pastel skies paired with shimmering iridescent water and soft glowing highlights.",
+    category: "Stylized",
+    style: "Prism",
+    sky: "Pastel",
+    clouds: "Painterly",
+    water: "Iridescent",
+    tonemap: "agx",
+    beforeSrc: VAN_S1_DAY,
+    beforeAlt: VAN_S1_DAY_ALT,
+    afterSrc: "/media/bs-v2-prism.webp",
+    afterAlt: "Prism Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+    overview: [
+      "Prism wraps the landscape in lavender and peach pastel skies, painterly clouds, and soft iridescent shimmer across water surfaces.",
+      "Gentle halation, subtle aurora, and AgX tone mapping keep bright scenes airy instead of washed out.",
+    ],
+  },
+  {
+    id: "mirage",
+    catalogId: 43,
+    name: "Mirage",
+    summary: "Scorched desert cinema with amber dust skies, strong sun shafts, and rising heat haze.",
+    category: "Film",
+    style: "Mirage",
+    sky: "Desert dust",
+    clouds: "Storm",
+    water: "Realistic",
+    tonemap: "agx-punchy",
+    beforeSrc: VAN_S1_DAY,
+    beforeAlt: VAN_S1_DAY_ALT,
+    afterSrc: "/media/bs-v2-mirage.webp",
+    afterAlt: "Mirage Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+    overview: [
+      "Mirage casts the world in dry, sun-baked amber with dusty skies, deep shadow contrast, strong godrays, and shimmering heat haze.",
+      "Surfaces stay bone dry with light halation, film grain, and AgX Punchy tone mapping for sweeping canyon and desert shots.",
+    ],
+  },
+  {
+    id: "flashline",
+    catalogId: 44,
+    name: "Flashline",
+    summary: "Ultra-fast, crisp clarity with minimal fog, zero vignette, and sharp readable sightlines.",
+    category: "Fast",
+    style: "PBR",
+    sky: "Vivid",
+    clouds: "Blocky",
+    water: "Stylized",
+    tonemap: "pbr-neutral",
+    beforeSrc: VAN_S1_DAY,
+    beforeAlt: VAN_S1_DAY_ALT,
+    afterSrc: "/media/bs-v2-flashline.webp",
+    afterAlt: "Flashline Signature Shader over a Minecraft 26.4.1 river valley in daylight",
+    overview: [
+      "Flashline is tuned for snappy, high-visibility play. It trims bloom, fog, and vignette down to the essentials while keeping clean shadows, vivid skies, and clear stylized water.",
+      "Pair it with the Flash quality profile in the B drawer for the lightest native HDR path.",
+    ],
+  },
+];
+
+export const SIGNATURE_SHADER_BY_ID: Record<string, SignatureShader> = Object.fromEntries(
+  SIGNATURE_SHADERS.map((s) => [s.id, s])
+);
 
 export const SEED_SHADERS: readonly CatalogShader[] = [
   {

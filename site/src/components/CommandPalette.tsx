@@ -76,7 +76,7 @@ function getBaseIndex(): BaseSearchIndex {
     makeItem({ id: "go-changelog", label: "Changelog", group: "Pages", hint: "/changelog/", keywords: "release notes versions history what changed", action: { kind: "route", to: "/changelog/" } }),
     makeItem({ id: "go-mods", label: "Mods", group: "Pages", hint: "/mods/", keywords: "catalog install", action: { kind: "route", to: "/mods/" } }),
     makeItem({ id: "go-packs", label: "Packs", group: "Pages", hint: "/packs/", keywords: "modpacks play", action: { kind: "route", to: "/packs/" } }),
-    makeItem({ id: "go-shaders", label: "Shaders", group: "Pages", hint: "/shaders/", keywords: "bloodstream looks", action: { kind: "route", to: "/shaders/" } }),
+    makeItem({ id: "go-shaders", label: "Shaders", group: "Pages", hint: "/shaders/", keywords: "bloodstream signature shaders looks solstice", action: { kind: "route", to: "/shaders/" } }),
     makeItem({ id: "go-submit", label: "Submit", group: "Pages", hint: "/submit/", keywords: "publish upload new pack look", action: { kind: "route", to: "/submit/" } }),
     makeItem({
       id: "go-docs",
@@ -90,7 +90,7 @@ function getBaseIndex(): BaseSearchIndex {
     makeItem({ id: "go-pg", label: "Playground", group: "Pages", hint: "/playground/", action: { kind: "route", to: "/playground/" } }),
     makeItem({ id: "go-bench", label: "Benchmarks", group: "Home", hint: "#benchmarks", action: { kind: "route", to: "/#benchmarks" } }),
     makeItem({ id: "act-video", label: "View showcase", group: "Actions", action: { kind: "play-demo" } }),
-    makeItem({ id: "act-compare", label: "Compare grading presets", group: "Actions", action: { kind: "compare-shaders" } }),
+    makeItem({ id: "act-compare", label: "Compare Signature Shaders", group: "Actions", action: { kind: "compare-shaders" } }),
     makeItem({
       id: "go-discord",
       label: "Discord community",

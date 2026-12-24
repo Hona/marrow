@@ -8,7 +8,7 @@
  */
 import { readdir, rm, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { CATALOG_MODS, CATALOG_PACKS, CATALOG_SHADERS } from "../src/data/catalogData";
+import { CATALOG_MODS, CATALOG_PACKS, CATALOG_SHADERS, SIGNATURE_SHADERS } from "../src/data/catalogData";
 import { SITE_COUNTS } from "../src/data/siteData";
 import { HERO_TRAILER } from "../src/data/trailer.generated";
 import { API_MANIFEST, API_METADATA, WORKSPACE_PACKAGE_COUNT } from "../src/generated/apiManifest";
@@ -191,9 +191,16 @@ const ROUTES: RouteSpec[] = [
     url: "/shaders",
     outFile: "shaders/index.html",
     title: "Shaders | Marrow",
-    description: "Native Bloodstream shaders and Looks. Install once, swap live across every pack.",
-    ogImage: DEFAULT_OG_IMAGE,
+    description: "Bloodstream v2 on Minecraft 26.4.1: 14 built-in Signature Shaders, 30 classic presets, and installable community Looks.",
+    ogImage: "/media/bs-v2-solstice.webp",
   },
+  ...SIGNATURE_SHADERS.map((sh) => ({
+    url: `/shaders/${sh.id}`,
+    outFile: `shaders/${sh.id}/index.html`,
+    title: `${sh.name} | Marrow`,
+    description: sh.summary,
+    ogImage: sh.afterSrc,
+  })),
   ...CATALOG_SHADERS.map((sh) => ({
     url: `/shaders/${sh.id}`,
     outFile: `shaders/${sh.id}/index.html`,
@@ -360,7 +367,7 @@ function buildLlmsTxt(): string {
 ## Platform & Bundled Modules
 - **Minecraft 26.4.1 only (JDK 25 FFM):** attach directly to unmodified vanilla via \`marrow-agent-core.jar\` (typed \`com.marrow.mc264\` + \`java.lang.classfile\` hooks, zero Forge, Fabric, Mixin, ASM, or JNI). Earlier multi-version support for 1.7.10, 1.21.1, and 26.1.2 (Java 8, JNI, MVMAP) is dropped and archived on \`archive/legacy-multi-version\`; Marrow does not load Forge, Fabric, or NeoForge JARs.
 - **CLI (\`cli\`, ${CLI_COMMAND_COUNT} commands):** ${CLI_COMMANDS.map((c) => `\`${c}\``).join(", ")}.
-- **Bloodstream ([MarrowMC/bloodstream](https://github.com/MarrowMC/bloodstream)):** ${SITE_COUNTS.gradingPresets} built-in instant-swap grading presets plus a GLSL \`330\`/\`410\` Core compiler for external OptiFine and Iris \`.zip\` shaderpacks.
+- **Bloodstream ([MarrowMC/bloodstream](https://github.com/MarrowMC/bloodstream)):** native 11-pass Renderpearl v2 HDR shader engine (Vulkan and Metal 3 MSL 3.0) with ${SITE_COUNTS.signatureShaders} original Signature Shaders and ${SITE_COUNTS.gradingPresets} classic presets (${SITE_COUNTS.builtinShaders} built-in total), plus Vulkan GLSL \`450\` lowering (\`BSZP\` v1 bundles) and GLSL \`330\`/\`410\` Core compilation for external OptiFine and Iris \`.zip\` shaderpacks.
 - **Vessel & Mod Ports:** performance modules ([MarrowMC/vessel](https://github.com/MarrowMC/vessel)) and five unofficial ports (\`LaserIO\`, \`JEI\`, \`Refined Storage 2\`, \`Ender IO\`, \`Mekanism\`) live under https://github.com/MarrowMC.
 
 ## Guides (${DOC_PAGES.length} guides across ${docGroups.length} groups: ${docGroups.join(", ")})

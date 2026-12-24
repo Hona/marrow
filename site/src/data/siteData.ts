@@ -12,15 +12,16 @@ export const VANILLA_LOOK: CompareLook = {
   id: "vanilla",
   name: "Vanilla",
   short: "Vanilla",
-  src: "/media/standalone-sunset-vanilla.webp",
+  src: "/media/bs-v2-van-s1-day.webp",
 };
 
-// Built-in 28-float UBO post-process grading presets (plus a separate .zip PassGraph compiler in packages/core/glsl).
+// Featured Bloodstream v2 Signature Shaders captured from the same Minecraft 26.4.1 Vulkan camera (S1_water, time=1200).
 export const COMPARE_LOOKS: CompareLook[] = [
-  { id: "comp", name: "Complementary Reimagined", short: "Complementary Reimagined", src: "/media/standalone-sunset-comp.webp" },
-  { id: "unbound", name: "Complementary Unbound", short: "Complementary Unbound", src: "/media/standalone-sunset-unbound.webp" },
-  { id: "bsl", name: "BSL", short: "BSL", src: "/media/standalone-sunset-bsl.webp" },
-  { id: "solas", name: "Solas", short: "Solas", src: "/media/standalone-sunset-solas.webp" },
+  { id: "solstice", name: "Solstice", short: "Solstice", src: "/media/bs-v2-solstice.webp" },
+  { id: "aetherblock", name: "Aetherblock", short: "Aetherblock", src: "/media/bs-v2-aetherblock.webp" },
+  { id: "sumi-e", name: "Sumi-e", short: "Sumi-e", src: "/media/bs-v2-sumi-e.webp" },
+  { id: "ashen-hollow", name: "Ashen Hollow", short: "Ashen Hollow", src: "/media/bs-v2-ashen-hollow.webp" },
+  { id: "prism", name: "Prism", short: "Prism", src: "/media/bs-v2-prism.webp" },
 ];
 
 export const LOOK_BY_ID = Object.fromEntries(
@@ -40,7 +41,9 @@ export const SITE_COUNTS = {
   hostCoreSuites: 21,
   crossLangWireChecks: 952,
   clotSections: 16,
+  signatureShaders: 14,
   gradingPresets: 30,
+  builtinShaders: 44,
   modPorts: 5,
   conventionalTags: 314,
 } as const;
@@ -218,9 +221,9 @@ export const CLOT_SECTIONS: ClotSection[] = [
     lookup: "O(log N)",
     offsetHex: "0x08A640",
     bytes: 98304,
-    elems: "30 presets",
-    desc: "SoA shader blob table sorted by xxh64(id) holding Bloodstream preset parameters and GLSL 330 templates.",
-    record: "hashes[N] + PresetDesc[30] + template slices",
+    elems: "44 shaders",
+    desc: "SoA shader blob table sorted by xxh64(id) holding compiled shader blobs and Bloodstream preset data.",
+    record: "hashes[N] + 28-byte entries + blob slices",
   },
   {
     id: 9,

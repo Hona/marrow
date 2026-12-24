@@ -6,6 +6,8 @@ import {
   CATALOG_SHADERS,
   clampLookParams,
   DEFAULT_LOOK_PARAMS,
+  LOOK_TONEMAP_LABELS,
+  LOOK_TONEMAPS,
   mediaThumb,
   MOD_BY_ID,
   PACK_BANNERS,
@@ -13,8 +15,8 @@ import {
   SHADER_BY_ID,
   slugifyId,
   VANILLA_SHADER_BEFORE,
+  type LookCoreNumericKey,
   type LookParams,
-  type LookTonemap,
   type ModCategory,
 } from "../data/catalogData";
 import { PxBook, PxCheck, PxCopy } from "../components/PixelIcons";
@@ -583,7 +585,7 @@ function BuildPackForm({ params }: { params: URLSearchParams }) {
 }
 
 const SLIDERS: readonly {
-  key: Exclude<keyof LookParams, "tonemap">;
+  key: LookCoreNumericKey;
   label: string;
   min: number;
   max: number;
@@ -599,7 +601,7 @@ const SLIDERS: readonly {
   { key: "vignette", label: "Vignette", min: 0.0, max: 1.0, step: 0.02 },
 ];
 
-const TONEMAPS: readonly LookTonemap[] = ["aces", "agx", "neutral"];
+const TONEMAPS = LOOK_TONEMAPS;
 
 function McSlider({
   label,
@@ -748,7 +750,7 @@ function BuildShaderForm({ params }: { params: URLSearchParams }) {
           />
         ))}
         <button type="button" className="mc-btn" style={{ fontSize: 14 }} onClick={cycleTonemap}>
-          Tonemap: {look.tonemap.toUpperCase()}
+          Tonemap: {LOOK_TONEMAP_LABELS[look.tonemap]}
         </button>
       </div>
 
