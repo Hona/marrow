@@ -154,6 +154,9 @@ priv fn rt_net_is_mine(b: HostBridge, target: u32) -> bool needs { sys.SysC } {
 /// channel for `NET_UNREAD_DROP_NS`, so a disabled or broken mod cannot fill the ring for the
 /// others. Returns the number of packets dropped.
 pub fn rt_net_drop_unread(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return 0u32
+    }
     let arena: u64 = b.packet_arena_addr
     if arena == 0u64 {
         return 0u32
@@ -215,6 +218,9 @@ pub fn rt_net_recv_with_flags(
     flags: u32,
     mut out: [u8],
 ) -> Option<(u32, u32)> needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return .None
+    }
     let arena: u64 = b.packet_arena_addr
     if arena == 0u64 {
         return .None
@@ -528,8 +534,15 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         let b_bx18: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx18)
         let b_sl18: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx18)
+        if player_id == NET_TARGET_TRACKING || player_id == NET_TARGET_SKIP_LOCAL || marrow.is_reserved_bulk_channel_hash(channel) {
+            return false
+        }
+        if b_sl18[0u64].sim_cmd_mode != SIM_CMD_LIVE {
+            rt_sim_sink_note_suppressed(b_sl18[0u64].sim_sink_handle)
+            return true
+        }
         let arena: u64 = b_sl18[0u64].packet_arena_addr
-        if arena == 0u64 || player_id == NET_TARGET_TRACKING || player_id == NET_TARGET_SKIP_LOCAL || marrow.is_reserved_bulk_channel_hash(channel) {
+        if arena == 0u64 {
             return false
         }
         let empty: [u8; 0] = []
@@ -541,8 +554,15 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         let b_bx19: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx19)
         let b_sl19: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx19)
+        if marrow.is_reserved_bulk_channel_hash(channel) {
+            return false
+        }
+        if b_sl19[0u64].sim_cmd_mode != SIM_CMD_LIVE {
+            rt_sim_sink_note_suppressed(b_sl19[0u64].sim_sink_handle)
+            return true
+        }
         let arena: u64 = b_sl19[0u64].packet_arena_addr
-        if arena == 0u64 || marrow.is_reserved_bulk_channel_hash(channel) {
+        if arena == 0u64 {
             return false
         }
         let empty: [u8; 0] = []
@@ -554,8 +574,15 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         let b_bx20: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx20)
         let b_sl20: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx20)
+        if marrow.is_reserved_bulk_channel_hash(channel) {
+            return false
+        }
+        if b_sl20[0u64].sim_cmd_mode != SIM_CMD_LIVE {
+            rt_sim_sink_note_suppressed(b_sl20[0u64].sim_sink_handle)
+            return true
+        }
         let arena: u64 = b_sl20[0u64].packet_arena_addr
-        if arena == 0u64 || marrow.is_reserved_bulk_channel_hash(channel) {
+        if arena == 0u64 {
             return false
         }
         let meta: [u8; 12] = [0u8; 12]
@@ -570,8 +597,15 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         let b_bx21: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx21)
         let b_sl21: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx21)
+        if payload.len() > NET_C2S_MAX_PAYLOAD_BYTES || marrow.is_reserved_bulk_channel_hash(channel) {
+            return false
+        }
+        if b_sl21[0u64].sim_cmd_mode != SIM_CMD_LIVE {
+            rt_sim_sink_note_suppressed(b_sl21[0u64].sim_sink_handle)
+            return true
+        }
         let arena: u64 = b_sl21[0u64].packet_arena_addr
-        if arena == 0u64 || payload.len() > NET_C2S_MAX_PAYLOAD_BYTES || marrow.is_reserved_bulk_channel_hash(channel) {
+        if arena == 0u64 {
             return false
         }
         let sender: u32 = rt_net_local_sender_id(b_sl21[0u64])
@@ -587,6 +621,9 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         let b_bx22: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx22)
         let b_sl22: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx22)
+        if b_sl22[0u64].sim_cmd_mode != SIM_CMD_LIVE {
+            return .None
+        }
         let arena: u64 = b_sl22[0u64].packet_arena_addr
         if arena == 0u64 {
             return .None
@@ -829,8 +866,14 @@ priv layer RuntimeGpu(h: u64): RtGpu needs { sys.SysC } {
         let b_bx40: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx40)
         let b_sl40: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx40)
-        b_sl40[0u64].sim.dirty_chunks.push((dim, x, y, z))
-        b_sl40[0u64].out_flags = b_sl40[0u64].out_flags | wire.OUT_DIRTY_CHUNKS
+        if b_sl40[0u64].sim_cmd_mode == SIM_CMD_FORECAST {
+            rt_sim_sink_note_suppressed(b_sl40[0u64].sim_sink_handle)
+            return
+        }
+        if b_sl40[0u64].sim_cmd_mode == SIM_CMD_LIVE {
+            b_sl40[0u64].sim.dirty_chunks.push((dim, x, y, z))
+            b_sl40[0u64].out_flags = b_sl40[0u64].out_flags | wire.OUT_DIRTY_CHUNKS
+        }
         if rt_bridge_has_cmd_ring(b_sl40[0u64]) {
             let payload: [u8; 16] = [0u8; 16]
             wire.put_i32_le(mut payload, 0u64, dim)

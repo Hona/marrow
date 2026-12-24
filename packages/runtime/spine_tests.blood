@@ -245,7 +245,7 @@ test "spine_ctl_router_binary_safe_blocking_and_queries" {
         assert sp_call_c_set_config_bytes(0u64, "marrow.ctl.xray.snap_build", bin_payload) == CTL_ERR_INVALID
         assert sp_call_c_set_config(0u64, "marrow.ctl.pack.swap_begin", "{}") == CTL_ERR_UNSUPPORTED
         assert sp_call_c_set_config(0u64, "marrow.ctl.pack.agent_result", "{}") == CTL_ERR_UNSUPPORTED
-        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.snapshot", "{}") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.snapshot", "{}") == CTL_ERR_INVALID
         assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "list") == CTL_ERR_UNSUPPORTED
         assert sp_call_c_set_config(0u64, "marrow.ctl.mod.quarantine", "set:foo") == CTL_ERR_UNSUPPORTED
         assert sp_call_c_set_config(0u64, "marrow.ctl.unknown_op", "") == CTL_ERR_UNSUPPORTED
@@ -310,10 +310,10 @@ test "spine_ctl_router_binary_safe_blocking_and_queries" {
         assert !rt_is_host_only_cfg_key(CFG_CLIENT_COMMAND_REGION)
         assert !rt_is_host_only_cfg_key(CFG_REGISTRY_IDS_STATIC_REGION)
 
-        // Invalid or unwired public feature config keys fail closed without storing into b.config.
+        // Invalid public feature config keys fail closed without storing into b.config.
         assert sp_call_c_set_config(0u64, "marrow.xray", "bogus") == CTL_ERR_INVALID
         assert sp_call_c_set_config(0u64, "marrow.xray.radius", "999") == CTL_ERR_INVALID
-        assert sp_call_c_set_config(0u64, "marrow.catchup.mode", "auto") == CTL_ERR_UNSUPPORTED
+        assert sp_call_c_set_config(0u64, "marrow.catchup.mode", "auto") == CTL_OK
 
         // POST /config queue (agent.pending_configs) rejects host-only keys and applies normal keys.
         {
@@ -368,7 +368,7 @@ test "spine_ctl_router_binary_safe_blocking_and_queries" {
         assert rt_query(QUERY_CLOT_SLOT_MCNT, 256u64, 0u64, 0u64) == -1i64
         assert rt_query(QUERY_XRAY_JSON, 0u64, 0u64, 0u64) > 0i64
         assert rt_query(QUERY_XRAY_SNAP, 0u64, 0u64, 0u64) == 0i64
-        assert rt_query(QUERY_TIMELINE_JSON, 0u64, 0u64, 0u64) == QUERY_STATUS_UNAVAILABLE
+        assert rt_query(QUERY_TIMELINE_JSON, 0u64, 0u64, 0u64) > 0i64
         assert rt_query(QUERY_TIMELINE_ACTION, 0u64, 0u64, 0u64) == 0i64
         assert rt_query(QUERY_AGENT_PACK_LOAD, 0u64, 0u64, 0u64) == 0i64
         assert rt_query(QUERY_CLIENT_NOTICE, 0u64, 0u64, 0u64) == 0i64

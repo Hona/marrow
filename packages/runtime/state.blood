@@ -1040,6 +1040,9 @@ pub struct HostBridge {
     pub world_query: Option<std.Box<WorldQueryState>>
     /// Latest server tick counter synced from `wire.HF_SERVER_TICK` (returned by `OP_CORE_TICK` on server hooks).
     pub server_tick: u64
+    /// Cached `SLOT_SIM_SINK` (`12`) handle while `sim_cmd_mode != SIM_CMD_LIVE` (`0` in live mode),
+    /// allowing `needs { sys.SysC }` command-push paths to borrow `SimCmdSink` without `RtC`.
+    pub sim_sink_handle: u64
     /// Outbound command routing mode (`SIM_CMD_LIVE`, `SIM_CMD_COALESCE`, or `SIM_CMD_FORECAST`).
     pub sim_cmd_mode: u8
     /// `true` when zero-alloc `PortBus` telemetry recording is active in `SLOT_PORT_TELEM`.
@@ -1664,6 +1667,7 @@ pub fn HostBridge.new() -> HostBridge {
         bulk_net: .None,
         world_query: .None,
         server_tick: 0u64,
+        sim_sink_handle: 0u64,
         sim_cmd_mode: SIM_CMD_LIVE,
         port_telem_enabled: false,
         port_telem_handle: 0u64,
@@ -3513,6 +3517,9 @@ pub fn rt_bridge_cmd_push_domain(
     flags: u16,
     payload: [u8],
 ) -> bool needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return rt_sim_sink_intercept_cmd(b.sim_sink_handle, b.sim_cmd_mode, b.ring_routes.is_dual, opcode, flags, payload)
+    }
     if b.ring_routes.is_dual {
         let target: u64 = if domain == CMD_DOMAIN_CLIENT {
             b.ring_routes.client_cmd
@@ -3554,6 +3561,9 @@ pub fn rt_bridge_cmd_push_domain(
 /// behind. Each ring has one producer, so the room is still there for the push that follows.
 /// A `false` is reported the same way as a failed push. Returns `true` when no ring is attached.
 pub fn rt_bridge_cmd_has_space(b: HostBridge, opcode: u16, payload_len: u64) -> bool needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return rt_sim_sink_has_space(opcode)
+    }
     if b.ring_routes.is_dual {
         let target: u64 = cmd_target_ring(b.ring_routes, b.is_server_hook, opcode)
         if target == 0u64 {

@@ -1,0 +1,1815 @@
+namespace runtime
+
+// Unit and integration tests for `SimCmdSink` (`SLOT_SIM_SINK = 12`),
+// `SnapshotStore` / `TimelineBox` (`SLOT_TIMELINE = 9`), time-sliced
+// fast-forward / offline catch-up, synchronous non-mutating `run_forecast`,
+// `timeline.bcfg`, `marrow.ctl.sim.*`, and `QUERY_TIMELINE_JSON` (`27`).
+
+priv const TLT_ORE_HASH: u64 = 0x1111_2222_3333_4444u64
+priv const TLT_INGOT_HASH: u64 = 0x5555_6666_7777_8888u64
+priv const TLT_SAVE_KEY: u64 = 1u64
+priv const TLT_MOD_ID: str = "tltmod"
+
+priv fn tlt_ring_used(ring_addr: u64) -> u64 needs { sys.SysC } {
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+    u64_wrap_sub(head, tail)
+}
+
+priv fn tlt_encode_storage(
+    mut buf: [u8],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    meta_id: u32,
+    delta: i64,
+    item_id: str,
+) -> u64 {
+    let raw: [u8] = item_id
+    rtw_write_storage_transfer_hdr(mut buf, dim, x, y, z, face, raw.len().to_u16(), meta_id, delta, 77u64)
+    let _: u64 = rt_copy_bytes_into(raw, mut buf[40u64..40u64 + raw.len()])
+    40u64 + raw.len()
+}
+
+priv fn tlt_query_timeline_str() -> str needs { sys.SysC, RtC } {
+    let need: i64 = rt_query(QUERY_TIMELINE_JSON, 0u64, 0u64, 0u64)
+    assert need > 0i64
+    let n: u64 = need.to_u64()
+    let addr: u64 = RtC.mrt_alloc_zero(n)
+    defer RtC.mrt_free(addr)
+    let got: i64 = rt_query(QUERY_TIMELINE_JSON, 0u64, addr, n)
+    assert got == need
+    let bytes: Vec<u8> = read_abi_bytes(addr, n)
+    bytes_to_str(bytes.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlt_live_push_zero_alloc(b: HostBridge, payload: [u8]) -> bool needs { sys.SysC } {
+    rt_bridge_cmd_has_space(b, wire.CMD_SET_BLOCK, payload.len())
+        && rt_bridge_cmd_push(b, wire.CMD_SET_BLOCK, 0u16, payload)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlt_noop_port_sync_zero_alloc(mut b: HostBridge, hash: u64, meta: u32, amt: i64) -> bool {
+    rtw_port_sync_state_for(mut b, 0u16, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, marrow.PORT_DOMAIN_ITEM, hash, meta, amt)
+}
+
+@derive(Copy)
+priv struct TltFactoryState {
+    pub now_h: u64
+    pub tick_advance_ns: u64
+    // Internal machine inventory (separate from staged PortBus balance to detect double-counting).
+    pub ore_internal: i64
+    pub ingot_internal: i64
+    pub dirty: bool
+    pub ticks_seen: u64
+    pub last_tick_val: u64
+    pub saw_server_hook: bool
+    pub saw_player_count: u32
+    pub saves_seen: u32
+    pub save_rewrites: u32
+    pub loads_seen: u32
+    pub load_saw_empty_bus: bool
+    // Behavior toggles:
+    //   0 = factory (smelts 1 ore -> 1 ingot per tick, touches chest/block/redstone/net/drop/dirty)
+    //   1 = idle (no-op port_sync_state + Save.mark_dirty every tick)
+    //   2 = pulse once at tick 50, then idle
+    //   3 = trap at `trap_at_tick`
+    //   4 = trap during `HOOK_WORLD_LOAD` (rollback trap test)
+    pub behavior: u8
+    pub trap_at_tick: u64
+    pub chest_key_bits: u64
+    pub chest_pulls_left: u32
+    pub emit_side_effects: bool
+    pub player_slot_blocked: bool
+}
+
+priv fn tlt_register_factory_ports(mut b: HostBridge, ore_staged: i64, ingot_staged: i64) {
+    let k_in: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, .Item)
+    let k_out: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(0i32, 1i32, 64i32, 1i32, world_mirror.FACE_DOWN, .Item)
+    let _r1: bool = world_mirror.PortBus.register_port(mut b.port_bus, k_in, 0u16, .Both, TLT_ORE_HASH, 0u32, ore_staged, 20i64, 0u32)
+    let _r2: bool = world_mirror.PortBus.register_port(mut b.port_bus, k_out, 0u16, .Both, TLT_INGOT_HASH, 0u32, ingot_staged, 10i64, 0u32)
+}
+
+priv layer TltFactoryDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(_slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 {
+            trap_out[0u64] = 0u8
+        }
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st: TltFactoryState = std.hot.box_take<TltFactoryState>(sh)
+        let bh: u64 = bridge_handle()
+        if a1 == wire.HOOK_WORLD_SAVE {
+            st.saves_seen += 1u32
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            // Reclaim staged PortBus balances into total (like Ender IO / Mekanism / RS2).
+            let k_in: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, .Item)
+            let k_out: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(0i32, 1i32, 64i32, 1i32, world_mirror.FACE_DOWN, .Item)
+            let staged_ore: i64 = match world_mirror.PortBus.get_port(b_sl[0u64].port_bus, k_in) {
+                .Some(v) => v.amount,
+                .None => 0i64,
+            }
+            let staged_ingot: i64 = match world_mirror.PortBus.get_port(b_sl[0u64].port_bus, k_out) {
+                .Some(v) => v.amount,
+                .None => 0i64,
+            }
+            let total_ore: i64 = st.ore_internal + staged_ore
+            let total_ingot: i64 = st.ingot_internal + staged_ingot
+            let empty_probe: [u8; 0] = []
+            let probe_sz: i64 = rt_save_blob_get_store(b_sl[0u64].save_blobs, 0u32, TLT_SAVE_KEY, mut empty_probe)
+            // Skip rewrite when `!dirty && probe_sz > 0` (exact EIO/RS2 in-place save contract).
+            if st.dirty || probe_sz <= 0i64 {
+                let blob: [u8; 32] = [0u8; 32]
+                wire.put_i64_le(mut blob, 0u64, st.ore_internal)
+                wire.put_i64_le(mut blob, 8u64, st.ingot_internal)
+                wire.put_i64_le(mut blob, 16u64, staged_ore)
+                wire.put_i64_le(mut blob, 24u64, staged_ingot)
+                let _ok: bool = rtw_save_blob(mut b_sl[0u64], TLT_SAVE_KEY, blob)
+                st.save_rewrites += 1u32
+                st.dirty = false
+            }
+            // Also try a player-inv flush on save (must be blocked in Forecast).
+            let _inv: bool = rt_inv_set_slot_bridge(b_sl[0u64], 77u64, 0i32, 1i32, TLT_ORE_HASH, 0u32)
+            // Re-stage back onto PortBus (if restore ever replayed post-save PortBus, total would double!).
+            let _ = total_ore
+            let _ = total_ingot
+            tlt_register_factory_ports(mut b_sl[0u64], staged_ore, staged_ingot)
+            rt_box_put<HostBridge>(bh, move b_bx)
+            std.hot.box_put<TltFactoryState>(sh, move st)
+            return 0i64
+        }
+        if a1 == wire.HOOK_WORLD_LOAD {
+            st.loads_seen += 1u32
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            // Confirm PortBus was cleared BEFORE HOOK_WORLD_LOAD!
+            st.load_saw_empty_bus = world_mirror.PortBus.len(b_sl[0u64].port_bus) == 0u64
+            let k_in: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, .Item)
+            let existing_ore: i64 = match world_mirror.PortBus.get_port(b_sl[0u64].port_bus, k_in) {
+                .Some(v) => v.amount,
+                .None => 0i64,
+            }
+            let blob: [u8; 32] = [0u8; 32]
+            let got: i64 = rtw_load_blob(b_sl[0u64], TLT_SAVE_KEY, mut blob)
+            if got == 32i64 {
+                st.ore_internal = wire.get_i64_le(blob, 0u64)
+                st.ingot_internal = wire.get_i64_le(blob, 8u64)
+                let staged_ore: i64 = wire.get_i64_le(blob, 16u64)
+                let staged_ingot: i64 = wire.get_i64_le(blob, 24u64)
+                // Add onto any leftover PortBus amount to prove zero double-count when cleared.
+                tlt_register_factory_ports(mut b_sl[0u64], existing_ore + staged_ore, staged_ingot)
+                st.dirty = false
+            }
+            // Emit commands on load (like LaserIO close_screen / redstone republish).
+            let _ch: bool = rt_bridge_cmd_push_domain(b_sl[0u64], CMD_DOMAIN_SERVER, wire.CMD_CHAT, 1u16, "reloaded")
+            let _rs: bool = rt_stage_pending_redstone_action(mut b_sl[0u64], 0i32, 1i32, 64i32, 1i32, RT_REDSTONE_OP_SET, 7u8)
+            let _rf: u64 = rt_flush_pending_redstone_actions(mut b_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_bx)
+            let trap_load: bool = st.behavior == 4u8
+            std.hot.box_put<TltFactoryState>(sh, move st)
+            if trap_load {
+                mock_write_trap(mut trap_out, "simulated rollback load trap")
+            }
+            return 0i64
+        }
+        if a1 == wire.HOOK_SERVER_TICK {
+            st.ticks_seen += 1u64
+            if st.now_h != 0u64 && st.tick_advance_ns > 0u64 {
+                let cur_ns: u64 = std.hot.box_take<u64>(st.now_h)
+                std.hot.box_put<u64>(st.now_h, cur_ns + st.tick_advance_ns)
+            }
+            let tick_val: u64 = provide { RuntimeHost(bh) } { RtHost.frame() }
+            st.last_tick_val = tick_val
+            let pids: [u32; 8] = [0u32; 8]
+            let pcnt: u32 = provide { RuntimeWorld(bh) } { RtWorld.player_list(mut pids) }
+            st.saw_player_count = pcnt
+
+            let should_trap: bool = st.behavior == 3u8 && st.ticks_seen >= st.trap_at_tick
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                st.saw_server_hook = b_sl[0u64].is_server_hook
+                // RS2-style unconditional mark_dirty every tick: must NOT defeat QUIET_WINDOW!
+                let _md: bool = save.DirtySaveTracker.mark_dirty(mut b_sl[0u64].dirty_saves, 0u64)
+
+                if st.behavior == 0u8 || st.behavior == 3u8 {
+                    let k_in: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, .Item)
+                    let k_out: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(0i32, 1i32, 64i32, 1i32, world_mirror.FACE_DOWN, .Item)
+                    let cur_ore: i64 = match world_mirror.PortBus.get_port(b_sl[0u64].port_bus, k_in) {
+                        .Some(v) => v.amount,
+                        .None => 0i64,
+                    }
+                    let cur_ing: i64 = match world_mirror.PortBus.get_port(b_sl[0u64].port_bus, k_out) {
+                        .Some(v) => v.amount,
+                        .None => 0i64,
+                    }
+                    if cur_ore > 0i64 && cur_ing < 10i64 {
+                        let _s1: bool = rtw_port_sync_state_for(mut b_sl[0u64], 0u16, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, marrow.PORT_DOMAIN_ITEM, TLT_ORE_HASH, 0u32, cur_ore - 1i64)
+                        let _s2: bool = rtw_port_sync_state_for(mut b_sl[0u64], 0u16, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_DOWN, marrow.PORT_DOMAIN_ITEM, TLT_INGOT_HASH, 0u32, cur_ing + 1i64)
+                        st.dirty = true
+                    }
+                    if st.chest_pulls_left > 0u32 && st.chest_key_bits != 0u64 {
+                        let rk: resource.ResourceKey = resource.ResourceKey { bits: st.chest_key_bits }
+                        let _tr: marrow.TransferResult = rtw_storage_transfer(mut b_sl[0u64], 0i32, 2i32, 64i32, 2i32, world_mirror.FACE_UP, rk, -2i64, false)
+                        st.chest_pulls_left -= 1u32
+                    }
+                    if st.emit_side_effects {
+                        rtw_set_block(mut b_sl[0u64], 0i32, 5i32, 64i32, 5i32, 999u32)
+                        let _ci: bool = rt_push_component_intern(b_sl[0u64], 0x8000_0042u32, "mcp1-test")
+                        let _dr: ai.EntityId = rtw_drop_item(
+                            mut b_sl[0u64],
+                            0i32,
+                            marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 },
+                            resource.ResourceStack { key: resource.ResourceKey { bits: TLT_INGOT_HASH }, amount: 1i64 },
+                        )
+                        let ok_slot: bool = rtw_set_player_slot(mut b_sl[0u64], 77u32, 0u16, marrow.stack_handle_empty())
+                        if !ok_slot {
+                            st.player_slot_blocked = true
+                        }
+                        let _snd: bool = rt_bridge_cmd_push(b_sl[0u64], wire.CMD_SOUND, 0u16, "beep")
+                        let _chat: bool = rt_bridge_cmd_push_domain(b_sl[0u64], CMD_DOMAIN_SERVER, wire.CMD_CHAT, 1u16, "hi")
+                        let _au: u32 = rt_audio_stream_open(mut b_sl[0u64], 0u32)
+                    }
+                } else if st.behavior == 1u8 {
+                    // No-op port_sync_state with identical value AND unfiltered empty port with non-zero hash.
+                    let _s1: bool = rtw_port_sync_state_for(mut b_sl[0u64], 0u16, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, marrow.PORT_DOMAIN_ITEM, TLT_ORE_HASH, 0u32, 5i64)
+                    let _s2: bool = rtw_port_sync_state_for(mut b_sl[0u64], 0u16, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_DOWN, marrow.PORT_DOMAIN_ITEM, TLT_INGOT_HASH, 9u32, 0i64)
+                } else if st.behavior == 2u8 {
+                    if st.ticks_seen == 50u64 {
+                        let _s1: bool = rtw_port_sync_state_for(mut b_sl[0u64], 0u16, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, marrow.PORT_DOMAIN_ITEM, TLT_ORE_HASH, 0u32, 6i64)
+                    } else {
+                        let cur_v: i64 = if st.ticks_seen > 50u64 { 6i64 } else { 5i64 }
+                        let _s1: bool = rtw_port_sync_state_for(mut b_sl[0u64], 0u16, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, marrow.PORT_DOMAIN_ITEM, TLT_ORE_HASH, 0u32, cur_v)
+                    }
+                }
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            if (st.behavior == 0u8 || st.behavior == 3u8) && st.emit_side_effects {
+                provide { RuntimeWorld(bh) } { RtWorld.redstone_set(0i32, 3i32, 64i32, 3i32, 12u8) }
+                let _pk: bool = provide { RuntimeHost(bh) } { RtHost.send_tracking(0i32, 0i32, 0i32, 0xCAFEu64, "sync") }
+            }
+            std.hot.box_put<TltFactoryState>(sh, move st)
+            if should_trap {
+                mock_write_trap(mut trap_out, "simulated factory trap")
+            }
+            return 0i64
+        }
+        std.hot.box_put<TltFactoryState>(sh, move st)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn tlt_install_mock_mod(mut core: RuntimeCore, hooks: u64) needs { RtC } {
+    core.loader.slots[0u64].active = true
+    core.loader.slots[0u64].enabled = true
+    core.loader.slots[0u64].quarantined = false
+    core.loader.slots[0u64].trap_count = 0u32
+    if core.agent.mod_ids.len() == 0u64 {
+        core.agent.mod_ids.push(TLT_MOD_ID.clone())
+    } else {
+        core.agent.mod_ids[0u64] = TLT_MOD_ID.clone()
+    }
+    core.loader.slots[0u64].hooks_mask = hooks
+    core.loader.slots[0u64].granted_caps = abi_vtable.SVC_ALL_MASK
+    loader_refresh_hooks(mut core.loader)
+    core.active_dyn_slots_valid = false
+    let bh: u64 = bridge_handle()
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    rt_slot_mod_id_set(mut b_sl[0u64], 0u32, TLT_MOD_ID)
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+test "timeline_sim_sink_100k_coalesce_no_overflow" {
+    provide { sys.SysC, RtC } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        let sc: u64 = rt_alloc_dual_ring(65536u64)
+        let cc: u64 = rt_alloc_dual_ring(65536u64)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(cc)
+
+        let b: HostBridge = HostBridge.new()
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.ring_routes.client_cmd = cc
+        b.is_server_hook = true
+        rt_sim_sink_enter(mut b, SIM_CMD_COALESCE)
+        rt_sim_sink_begin()
+
+        // Push 105,000+ commands across 1,500 distinct blocks, 600 distinct storage keys,
+        // 200 dirty sections, and 10,000 cosmetic commands into a 64 KiB ring.
+        let blk: [u8; 20] = [0u8; 20]
+        let i: u64 = 0u64
+        while i < 60_000u64 {
+            let x: i32 = (i % 1_500u64).to_i32()
+            wire.put_i32_le(mut blk, 0u64, 0i32)
+            wire.put_i32_le(mut blk, 4u64, x)
+            wire.put_i32_le(mut blk, 8u64, 64i32)
+            wire.put_i32_le(mut blk, 12u64, 0i32)
+            wire.put_u32_le(mut blk, 16u64, (100u64 + i).to_u32())
+            assert rt_bridge_cmd_push(b, wire.CMD_SET_BLOCK, 0u16, blk)
+            i += 1u64
+        }
+        let st_buf: [u8; 128] = [0u8; 128]
+        let j: u64 = 0u64
+        while j < 36_000u64 {
+            let x: i32 = (j % 600u64).to_i32()
+            let delta: i64 = if (x % 2i32) == 0i32 { 3i64 } else { -2i64 }
+            let n: u64 = tlt_encode_storage(mut st_buf, 0i32, x, 64i32, 1i32, 1u8, 0u32, delta, "minecraft:iron_ingot")
+            assert rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, st_buf[0u64..n])
+            j += 1u64
+        }
+        let d12: [u8; 12] = [0u8; 12]
+        let k: u64 = 0u64
+        while k < 10_000u64 {
+            wire.put_i32_le(mut d12, 0u64, (k % 200u64).to_i32())
+            wire.put_i32_le(mut d12, 4u64, 4i32)
+            wire.put_i32_le(mut d12, 8u64, 0i32)
+            assert rt_bridge_cmd_push(b, wire.CMD_MARK_SECTION_DIRTY, 0u16, d12)
+            assert rt_bridge_cmd_push(b, wire.CMD_SOUND, 0u16, "s")
+            k += 1u64
+        }
+
+        // Zero ring writes and zero drops during Coalesce!
+        assert tlt_ring_used(sc) == 0u64
+        assert tlt_ring_used(cc) == 0u64
+        assert dual_ring_dropped(sc) == 0u64
+        assert dual_ring_dropped(cc) == 0u64
+
+        let stats: SimSinkStats = rt_sim_sink_stats()
+        assert stats.intercepted == 116_000u64
+        assert stats.coalesced == 106_000u64
+        assert stats.suppressed == 10_000u64
+        assert stats.pending_records == 2_300u64 // 600 storage + 1500 blocks + 200 dirty
+
+        // Cannot flush while still in Coalesce mode.
+        assert rt_sim_sink_flush_step(mut b) == CTL_ERR_BAD_ARG
+        rt_sim_sink_leave(mut b)
+
+        // Drain in batches; verify every batch is <= 512 records and <= 48 KiB, zero drops.
+        let pop_buf: [u8; 256] = [0u8; 256]
+        let total_popped_srv: u64 = 0u64
+        let total_popped_cli: u64 = 0u64
+        let net_storage_sum: i64 = 0i64
+        let saw_insert: bool = false
+        let saw_block: bool = false
+        let batches: u64 = 0u64
+        loop {
+            let rc: i32 = rt_sim_sink_flush_step(mut b)
+            assert rc >= 0i32
+            if rc == 0i32 {
+                break
+            }
+            assert rc.to_u64() <= SIM_FLUSH_MAX_RECORDS
+            assert tlt_ring_used(sc) + tlt_ring_used(cc) <= SIM_FLUSH_MAX_BYTES
+            batches += 1u64
+            loop {
+                let .Some((op, _fl, _plen)) = dual_ring_cmd_pop(sc, mut pop_buf) else { break }
+                total_popped_srv += 1u64
+                if op == wire.CMD_STORAGE_TRANSFER {
+                    assert !saw_block
+                    let d: i64 = wire.get_i64_le(pop_buf, 24u64)
+                    if d < 0i64 {
+                        assert !saw_insert
+                        assert d == -120i64 // 60 * -2
+                    } else {
+                        saw_insert = true
+                        assert d == 180i64 // 60 * 3
+                    }
+                    net_storage_sum += d
+                } else if op == wire.CMD_SET_BLOCK {
+                    saw_block = true
+                    let x: i32 = wire.get_i32_le(pop_buf, 4u64)
+                    let sid: u32 = wire.get_u32_le(pop_buf, 16u64)
+                    // Last write for each x in 0..1500 is i = 58500 + x.
+                    assert sid == (100u64 + 58_500u64 + x.to_u64()).to_u32()
+                }
+            }
+            loop {
+                let .Some((op, _fl, _plen)) = dual_ring_cmd_pop(cc, mut pop_buf) else { break }
+                assert op == wire.CMD_MARK_SECTION_DIRTY
+                total_popped_cli += 1u64
+            }
+        }
+        assert batches >= 5u64
+        assert total_popped_srv == 2_100u64
+        assert total_popped_cli == 200u64
+        assert net_storage_sum == 300i64 * 180i64 - 300i64 * 120i64
+        assert dual_ring_dropped(sc) == 0u64
+        assert dual_ring_dropped(cc) == 0u64
+        assert rt_sim_sink_pending_count() == 0u64
+
+        // Oversized valid 50 KiB CMD_COMPONENT_INTERN flushes alone without deadlocking.
+        rt_sim_sink_enter(mut b, SIM_CMD_COALESCE)
+        let big: Vec<u8> = Vec.filled<u8>(51_200u64, 0xABu8)
+        assert rt_push_component_intern(b, 0x8000_0001u32, "small")
+        assert rt_push_component_intern(b, 0x8000_0002u32, big.view_of())
+        rt_sim_sink_leave(mut b)
+        assert rt_sim_sink_flush_step(mut b) == 1i32 // small only (small + 50 KiB > 48 KiB)
+        let _p0: Option<(u16, u16, u32)> = dual_ring_cmd_pop(sc, mut pop_buf)
+        assert rt_sim_sink_flush_step(mut b) == 1i32 // big flushes alone (fits in 64 KiB ring)
+        assert dual_ring_dropped(sc) == 0u64
+        assert rt_sim_sink_flush_step(mut b) == 0i32
+    }
+}
+
+test "timeline_sim_sink_order_conservation_and_drops" {
+    provide { sys.SysC, RtC } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        let sc: u64 = rt_alloc_dual_ring(65536u64)
+        let cc: u64 = rt_alloc_dual_ring(65536u64)
+        let rs_cap: u64 = 4096u64
+        let rs_total: u64 = dual_ring_total_bytes(rs_cap)
+        let rs: u64 = rt_alloc_dual_ring(rs_cap)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(rs)
+
+        let b: HostBridge = HostBridge.new()
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.ring_routes.client_cmd = cc
+        b.is_server_hook = true
+        b.config.insert(CFG_REDSTONE_ACTION_RING.clone(), "${rs}:${rs_total}")
+        assert world_mirror.load_section_empty(mut b.world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+        assert world_mirror.set_block(mut b.world_mirror.chunks, 0i32, 1i32, 64i32, 1i32, 10u32)
+        b.world_borrowed = true
+
+        rt_sim_sink_enter(mut b, SIM_CMD_COALESCE)
+        rt_sim_sink_begin()
+
+        // Push in REVERSE dependency order to prove flush_step reorders strictly.
+        assert rt_stage_pending_redstone_action(mut b, 0i32, 4i32, 64i32, 4i32, RT_REDSTONE_OP_SET, 3u8)
+        assert rt_stage_pending_redstone_action(mut b, 0i32, 4i32, 64i32, 4i32, RT_REDSTONE_OP_SET, 14u8)
+        assert rt_flush_pending_redstone_actions(mut b) == 0u64
+        assert rt_push_chunk_force(b, 0i32, 2i32, -3i32, true)
+        assert rt_push_chunk_force(b, 0i32, 2i32, -3i32, false)
+
+        let dc: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut dc, 0u64, 0i32)
+        wire.put_i32_le(mut dc, 4u64, 17i32)
+        wire.put_i32_le(mut dc, 8u64, 65i32)
+        wire.put_i32_le(mut dc, 12u64, 18i32)
+        assert rt_bridge_cmd_push(b, wire.CMD_DIRTY_CHUNK, 0u16, dc)
+        wire.put_i32_le(mut dc, 4u64, 20i32) // same section (1, 4, 1) -> deduped!
+        assert rt_bridge_cmd_push(b, wire.CMD_DIRTY_CHUNK, 0u16, dc)
+
+        // Drop 1,000 items of one key -> chunked into 256, 256, 256, 232.
+        let eid0: ai.EntityId = rtw_drop_item(
+            mut b, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 },
+            resource.ResourceStack { key: resource.ResourceKey { bits: 0x9000_0000_0000_0001u64 }, amount: 600i64 },
+        )
+        let eid1: ai.EntityId = rtw_drop_item(
+            mut b, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 },
+            resource.ResourceStack { key: resource.ResourceKey { bits: 0x9000_0000_0000_0001u64 }, amount: 400i64 },
+        )
+        assert eid0 != ai.ENTITY_NULL && eid1 != ai.ENTITY_NULL
+
+        // A -> B -> A block edit on a loaded chunk is elided; (2,64,2) is kept.
+        rtw_set_block(mut b, 0i32, 1i32, 64i32, 1i32, 20u32)
+        rtw_set_block(mut b, 0i32, 1i32, 64i32, 1i32, 10u32)
+        rtw_set_block(mut b, 0i32, 2i32, 64i32, 2i32, 55u32)
+
+        // Storage: insert B first, then extract A, plus net-zero C.
+        let sb: [u8; 128] = [0u8; 128]
+        let nb: u64 = tlt_encode_storage(mut sb, 0i32, 0i32, 64i32, 0i32, 1u8, 0x8000_0009u32, 40i64, "minecraft:gold_ingot")
+        assert rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, sb[0u64..nb])
+        let nb2: u64 = tlt_encode_storage(mut sb, 0i32, 0i32, 64i32, 0i32, 1u8, 0x8000_0009u32, -15i64, "minecraft:gold_ingot")
+        assert rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, sb[0u64..nb2])
+        let na: u64 = tlt_encode_storage(mut sb, 0i32, 0i32, 64i32, 0i32, 1u8, 0u32, -64i64, "minecraft:iron_ore")
+        assert rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, sb[0u64..na])
+        let nc1: u64 = tlt_encode_storage(mut sb, 0i32, 0i32, 64i32, 0i32, 1u8, 0u32, 12i64, "minecraft:coal")
+        assert rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, sb[0u64..nc1])
+        let nc2: u64 = tlt_encode_storage(mut sb, 0i32, 0i32, 64i32, 0i32, 1u8, 0u32, -12i64, "minecraft:coal")
+        assert rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, sb[0u64..nc2])
+
+        // Component intern pushed LAST: deduped on identical payload, rejected on mismatch.
+        assert rt_push_component_intern(b, 0x8000_0009u32, "patch-gold")
+        assert rt_push_component_intern(b, 0x8000_0009u32, "patch-gold")
+        assert !rt_push_component_intern(b, 0x8000_0009u32, "patch-CONFLICT")
+
+        // Flush and verify exact sequence!
+        rt_sim_sink_leave(mut b)
+        // 1 intern + 1 extract + 1 insert + 1 set_block + 4 drop chunks + 1 dirty + 1 chunk_force + 1 redstone = 11
+        assert rt_sim_sink_flush_step(mut b) == 11i32
+        assert rt_sim_sink_flush_step(mut b) == 0i32
+
+        let buf: [u8; 256] = [0u8; 256]
+        // 0: COMPONENT_INTERN
+        let .Some((op0, _, _)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert op0 == wire.CMD_COMPONENT_INTERN && wire.get_u32_le(buf, 0u64) == 0x8000_0009u32
+        // 1: STORAGE_TRANSFER extract (-64)
+        let .Some((op1, _, _)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert op1 == wire.CMD_STORAGE_TRANSFER && wire.get_i64_le(buf, 24u64) == -64i64
+        // 2: STORAGE_TRANSFER insert (+25)
+        let .Some((op2, _, _)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert op2 == wire.CMD_STORAGE_TRANSFER && wire.get_i64_le(buf, 24u64) == 25i64
+        // 3: SET_BLOCK (2, 64, 2) -> 55 (1,64,1 A->B->A was elided!)
+        let .Some((op3, _, _)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert op3 == wire.CMD_SET_BLOCK && wire.get_i32_le(buf, 4u64) == 2i32 && wire.get_u32_le(buf, 16u64) == 55u32
+        // 4..7: DROP_ITEMS 256, 256, 256, 232
+        let exp_drops: [u64; 4] = [256u64, 256u64, 256u64, 232u64]
+        let di: u64 = 0u64
+        while di < 4u64 {
+            let .Some((opd, _, _)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+            assert opd == wire.CMD_DROP_ITEMS && wire.get_u64_le(buf, 24u64) == exp_drops[di]
+            di += 1u64
+        }
+        // 8: CHUNK_FORCE (force = 0, last-write-wins)
+        let .Some((op8, _, _)) = dual_ring_cmd_pop(sc, mut buf) else { assert false; return }
+        assert op8 == wire.CMD_CHUNK_FORCE && buf[wire.CMD_CHUNK_FORCE_OFF_FORCE] == 0u8
+        assert dual_ring_cmd_pop(sc, mut buf).is_none()
+
+        // Client ring: exactly 1 deduped CMD_DIRTY_CHUNK.
+        let .Some((opc, _, _)) = dual_ring_cmd_pop(cc, mut buf) else { assert false; return }
+        assert opc == wire.CMD_DIRTY_CHUNK
+        assert dual_ring_cmd_pop(cc, mut buf).is_none()
+
+        // Redstone ring: exactly 1 LWW record (power = 14).
+        let rrec: [u8; 20] = [0u8; 20]
+        assert dual_ring_pop(rs, mut rrec) == 20i64
+        assert rrec[17u64] == 14u8
+        assert dual_ring_pop(rs, mut rrec) == DUAL_RING_EMPTY
+
+        // 256 distinct drop stack cap + per-stack cap -> ENTITY_NULL on overflow.
+        rt_sim_sink_enter(mut b, SIM_CMD_COALESCE)
+        rt_sim_sink_begin()
+        let si: u64 = 0u64
+        while si < SIM_DROP_MAX_DISTINCT {
+            let e: ai.EntityId = rtw_drop_item(
+                mut b, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 },
+                resource.ResourceStack { key: resource.ResourceKey { bits: 0xA000_0000_0000_0000u64 + si + 1u64 }, amount: 1i64 },
+            )
+            assert e != ai.ENTITY_NULL
+            si += 1u64
+        }
+        // 257th distinct stack rejected with ENTITY_NULL!
+        let over_distinct: ai.EntityId = rtw_drop_item(
+            mut b, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 },
+            resource.ResourceStack { key: resource.ResourceKey { bits: 0xB000_0000_0000_0001u64 }, amount: 1i64 },
+        )
+        assert over_distinct == ai.ENTITY_NULL
+        // Existing stack still accepts up to SIM_DROP_MAX_PER_STACK, then rejects overflow.
+        let fill_ok: ai.EntityId = rtw_drop_item(
+            mut b, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 },
+            resource.ResourceStack { key: resource.ResourceKey { bits: 0xA000_0000_0000_0001u64 }, amount: (SIM_DROP_MAX_PER_STACK - 1u64).to_i64() },
+        )
+        assert fill_ok != ai.ENTITY_NULL
+        let over_amt: ai.EntityId = rtw_drop_item(
+            mut b, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 },
+            resource.ResourceStack { key: resource.ResourceKey { bits: 0xA000_0000_0000_0001u64 }, amount: 1i64 },
+        )
+        assert over_amt == ai.ENTITY_NULL
+
+        // 32 B ring is smaller than one 44 B framed CMD_DROP_ITEMS -> non-retryable SIM_ERR_TOO_LARGE.
+        let tiny: u64 = rt_alloc_dual_ring(32u64)
+        defer RtC.mrt_free(tiny)
+        b.ring_routes.server_cmd = tiny
+        rt_sim_sink_leave(mut b)
+        assert b.sim_sink_handle == 0u64
+        assert rt_sim_sink_flush_step(mut b) == SIM_ERR_TOO_LARGE
+        assert dual_ring_dropped(tiny) == 0u64
+
+        // 64 B ring fits 1 record (44 B); second flush without draining returns SIM_FLUSH_ERR_RING_FULL (0 DROPPED).
+        let small: u64 = rt_alloc_dual_ring(64u64)
+        defer RtC.mrt_free(small)
+        b.ring_routes.server_cmd = small
+        assert rt_sim_sink_flush_step(mut b) == 1i32
+        assert rt_sim_sink_flush_step(mut b) == SIM_FLUSH_ERR_RING_FULL
+        assert dual_ring_dropped(small) == 0u64
+        b.world_borrowed = false
+    }
+}
+
+test "timeline_sim_sink_bypasses_sidebands_and_offline_players" {
+    provide { sys.SysC, RtC } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        let sc: u64 = rt_alloc_dual_ring(65536u64)
+        let cc: u64 = rt_alloc_dual_ring(65536u64)
+        let rs_total: u64 = dual_ring_total_bytes(4096u64)
+        let rs: u64 = rt_alloc_dual_ring(4096u64)
+        let au_total: u64 = dual_ring_total_bytes(4096u64)
+        let au: u64 = rt_alloc_dual_ring(4096u64)
+        let pkt: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(rs)
+        defer RtC.mrt_free(au)
+        defer RtC.mrt_free(pkt)
+
+        let bh: u64 = rt_slot_new<HostBridge>(HostBridge.new())
+        defer { let _: bool = rt_slot_try_drop<HostBridge>(bh) }
+
+        let live_stream: u32 = 0u32
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].ring_routes.is_dual = true
+            b_sl[0u64].ring_routes.server_cmd = sc
+            b_sl[0u64].ring_routes.client_cmd = cc
+            b_sl[0u64].packet_arena_addr = pkt
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].config.insert(CFG_REDSTONE_ACTION_RING.clone(), "${rs}:${rs_total}")
+            b_sl[0u64].config.insert(CFG_AUDIO_CMD_RING.clone(), "${au}:${au_total}")
+            let p: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(77u64, 1u64, 2u64, "Steve")
+            assert world_mirror.upsert_player(mut b_sl[0u64].world_mirror.players, p)
+
+            // Live mode: zero-alloc push, does NOT allocate SLOT_SIM_SINK!
+            let blk: [u8; 20] = [0u8; 20]
+            assert tlt_live_push_zero_alloc(b_sl[0u64], blk)
+            assert RtC.mrt_slot_get(SLOT_SIM_SINK) == 0u64
+            let pop_b: [u8; 64] = [0u8; 64]
+            assert dual_ring_cmd_pop(sc, mut pop_b).is_some()
+
+            // Open one live audio stream before entering sim mode.
+            live_stream = rt_audio_stream_open(mut b_sl[0u64], 0u32)
+            assert live_stream != 0u32
+            assert rt_flush_pending_audio(mut b_sl[0u64]) == 1u64
+            let _ap: i64 = dual_ring_pop(au, mut pop_b)
+
+            // Live player_list sees 1 player.
+            let ids: [u32; 4] = [0u32; 4]
+            assert rtw_player_list(b_sl[0u64], mut ids) == 1u32 && ids[0u64] == 77u32
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        let modes: [u8; 2] = [SIM_CMD_COALESCE, SIM_CMD_FORECAST]
+        let mi: u64 = 0u64
+        while mi < 2u64 {
+            let mode: u8 = modes[mi]
+            rt_sim_sink_begin()
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                rt_sim_sink_enter(mut b_sl[0u64], mode)
+
+                // Bypass 1: inv_bridge (all 3) + rtw_set_player_slot/carried -> false!
+                assert !rt_inv_set_slot_bridge(b_sl[0u64], 77u64, 0i32, 5i32, TLT_ORE_HASH, 0u32)
+                assert !rt_inv_set_carried_bridge(b_sl[0u64], 77u64, 5i32, TLT_ORE_HASH, 0u32)
+                assert !rt_inv_drop_item_bridge(b_sl[0u64], 77u64, 5i32, TLT_ORE_HASH, 0u32)
+                assert !rtw_set_player_slot(mut b_sl[0u64], 77u32, 0u16, marrow.stack_handle_empty())
+                assert !rtw_set_carried(mut b_sl[0u64], 77u32, marrow.stack_handle_empty())
+
+                // Bypass 3: server-domain CMD_CHAT -> suppressed (true, 0 ring bytes).
+                assert rt_bridge_cmd_push_domain(b_sl[0u64], CMD_DOMAIN_SERVER, wire.CMD_CHAT, 1u16, "broadcast")
+
+                // Server-routed one-shot sound is suppressed (true); player XP is blocked (false).
+                assert rt_bridge_cmd_push(b_sl[0u64], wire.CMD_SERVER_SOUND, 0u16, "sfx")
+                assert !rt_bridge_cmd_push(b_sl[0u64], wire.CMD_PLAYER_XP, 0u16, "xp")
+
+                // Blocked interactive opcodes -> false; spawn_entity -> ENTITY_NULL.
+                assert !rt_bridge_cmd_push(b_sl[0u64], wire.CMD_OPEN_SCREEN, 1u16, "x")
+                assert !rt_bridge_cmd_push(b_sl[0u64], wire.CMD_TELEPORT, 0u16, "x")
+                assert !rt_bridge_cmd_has_space(b_sl[0u64], wire.CMD_SET_PLAYER_SLOT, 28u64)
+                assert rtw_spawn_entity(mut b_sl[0u64], 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.8f32, 20.0f32) == ai.ENTITY_NULL
+
+                // Offline player_list == 0.
+                let ids: [u32; 4] = [0u32; 4]
+                assert rtw_player_list(b_sl[0u64], mut ids) == 0u32
+
+                // Audio sideband suppressed; live stream remains open.
+                assert rt_audio_stream_open(mut b_sl[0u64], 0u32) == 0u32
+                let pcm: [u8; 4] = [1u8, 0u8, 2u8, 0u8]
+                assert rt_audio_stream_write_le(mut b_sl[0u64], 0u32, live_stream, pcm, 2u64) == 0u32
+                assert !rt_audio_stream_close(mut b_sl[0u64], 0u32, live_stream)
+                assert rt_flush_pending_audio(mut b_sl[0u64]) == 0u64
+                assert b_sl[0u64].audio.streams.len() == 1u64
+
+                // Redstone sideband: never written mid-loop; discarded in Forecast.
+                assert rt_stage_pending_redstone_action(mut b_sl[0u64], 0i32, 0i32, 64i32, 0i32, RT_REDSTONE_OP_SET, 9u8)
+                assert rt_flush_pending_redstone_actions(mut b_sl[0u64]) == 0u64
+                assert b_sl[0u64].pending_redstone_actions.len() == 0u64
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // Bypass 2: layers.blood S2C/C2S short-circuited BEFORE raw_packet_push!
+            provide { RuntimeHost(bh) } {
+                assert RtHost.send_to(77u32, 0x1234u64, "hello")
+                assert RtHost.send_all(0x1234u64, "all")
+                assert RtHost.send_tracking(0i32, 0i32, 0i32, 0x1234u64, "trk")
+                assert RtHost.send_server(0x1234u64, "c2s")
+            }
+            let pout: [u8; 32] = [0u8; 32]
+            assert raw_packet_pop_channel(pkt + wire.PACKET_S2C_OFF, 0x1234u64, mut pout).is_none()
+            assert raw_packet_pop_channel(pkt + wire.PACKET_C2S_OFF, 0x1234u64, mut pout).is_none()
+
+            assert tlt_ring_used(sc) == 0u64
+            assert tlt_ring_used(cc) == 0u64
+            assert tlt_ring_used(rs) == 0u64
+            assert tlt_ring_used(au) == 0u64
+            if mode == SIM_CMD_FORECAST {
+                assert rt_sim_sink_pending_count() == 0u64
+            } else {
+                assert rt_sim_sink_pending_count() == 1u64 // only the 1 coalesced redstone action
+            }
+            mi += 1u64
+        }
+    }
+}
+
+test "timeline_forecast_exact_rollback_and_no_double_count" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let ok_run: bool = try {
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow_tl_fc_")?
+            let wdir: str = td.path().clone()
+            defer std.r#test.TempDir.close_quiet(move td)
+
+            let ce: u64 = rt_alloc_dual_ring(4096u64)
+            let se: u64 = rt_alloc_dual_ring(4096u64)
+            let cc: u64 = rt_alloc_dual_ring(65536u64)
+            let sc: u64 = rt_alloc_dual_ring(65536u64)
+            let dg: u64 = rt_alloc_dual_ring(4096u64)
+            let rs_total: u64 = dual_ring_total_bytes(4096u64)
+            let rs: u64 = rt_alloc_dual_ring(4096u64)
+            let pkt: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            defer RtC.mrt_free(rs)
+            defer RtC.mrt_free(pkt)
+
+            let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+            defer RtC.mrt_free(f_addr)
+            raw_write_u64(f_addr + wire.HF_PACKET_ARENA_ADDR, pkt)
+            raw_write_u64(f_addr + wire.HF_SERVER_TICK, 500u64)
+            raw_write_u64(f_addr + wire.HF_WORLD_TIME_TICKS, 1200u64)
+            raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, 77u64)
+
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+            defer {
+                rt_shutdown()
+                sp_reset_clean_core_flags()
+            }
+            assert rt_init(f_addr, 0u64) == 0i32
+
+            let chest_key: resource.ResourceKey = resource.key_new(.Item, 42u32, 0u32)
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].game_dir = wdir.clone()
+                c_sl[0u64].world_dir = wdir.clone()
+                c_sl[0u64].save_blobs.bound_world_dir = wsave_normalize_dir(wdir)
+                c_sl[0u64].save_blobs.bound_from_core_cfg = true
+                c_sl[0u64].save_blobs.loaded = true
+                wire.put_u64_le(mut c_sl[0u64].frame.bytes, wire.HF_SERVER_TICK, 500u64)
+                wire.put_i64_le(mut c_sl[0u64].frame.bytes, wire.HF_WORLD_TIME_TICKS, 1200i64)
+                assert world_mirror.load_section_empty(mut c_sl[0u64].world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+                assert world_mirror.set_block(mut c_sl[0u64].world_mirror.chunks, 0i32, 5i32, 64i32, 5i32, 123u32)
+                assert world_mirror.set_block(mut c_sl[0u64].world_mirror.chunks, 0i32, 6i32, 64i32, 6i32, 456u32)
+                let _rs0: bool = world_mirror.redstone_override_set(mut c_sl[0u64].world_mirror.redstone_overrides, 0i32, 3i32, 64i32, 3i32, 4u8)
+                let p: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(77u64, 1u64, 2u64, "Alex")
+                assert world_mirror.upsert_player(mut c_sl[0u64].world_mirror.players, p)
+                let pslots: [world_mirror.PortSlotDesc; 1] = [
+                    world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, chest_key.bits, 10i64, 64i64, 0u32),
+                ]
+                assert world_mirror.set_port(mut c_sl[0u64].world_mirror.ports, 0i32, 2i32, 64i32, 2i32, world_mirror.FACE_UP, 1u32, pslots)
+                // Clean dirty_saves (except slot 3 left intentionally dirty to test exact preservation!).
+                save.DirtySaveTracker.clear_all(mut c_sl[0u64].dirty_saves)
+                let _md3: bool = save.DirtySaveTracker.mark_dirty(mut c_sl[0u64].dirty_saves, 3u64)
+                c_sl[0u64].dirty_save_since_ns = 999_111u64
+                tlt_install_mock_mod(mut c_sl[0u64], wire.HOOK_SERVER_TICK | wire.HOOK_WORLD_SAVE | wire.HOOK_WORLD_LOAD)
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].config.insert(CFG_REDSTONE_ACTION_RING.clone(), "${rs}:${rs_total}")
+                // 6 ore staged (starves on tick 6), 4 ingot staged (cap 10, fills on tick 6).
+                tlt_register_factory_ports(mut b_sl[0u64], 6i64, 4i64)
+                assert rt_stage_pending_component_intern(mut b_sl[0u64], 0x8000_0077u32, "pre-existing")
+                b_sl[0u64].next_pending_entity_id = 50u32
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            let sh: u64 = std.hot.box_new<TltFactoryState>(TltFactoryState {
+                now_h: 0u64,
+                tick_advance_ns: 0u64,
+                ore_internal: 100i64,
+                ingot_internal: 20i64,
+                dirty: true,
+                ticks_seen: 0u64,
+                last_tick_val: 0u64,
+                saw_server_hook: false,
+                saw_player_count: 99u32,
+                saves_seen: 0u32,
+                save_rewrites: 0u32,
+                loads_seen: 0u32,
+                load_saw_empty_bus: false,
+                behavior: 0u8,
+                trap_at_tick: 0u64,
+                chest_key_bits: chest_key.bits,
+                chest_pulls_left: 3u32, // pulls 6 items (10 -> 4)
+                emit_side_effects: true,
+                player_slot_blocked: false,
+            })
+
+            provide { TltFactoryDyn(sh) } {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                // Pre-seed slot 0 with a clean matching blob (st.dirty = false, dirty_saves[0] = false).
+                let seed_blob: [u8; 32] = [0u8; 32]
+                wire.put_i64_le(mut seed_blob, 0u64, 100i64)
+                wire.put_i64_le(mut seed_blob, 8u64, 20i64)
+                wire.put_i64_le(mut seed_blob, 16u64, 6i64)
+                wire.put_i64_le(mut seed_blob, 24u64, 4i64)
+                assert rt_save_blob_put(mut c_sl[0u64], 0u32, TLT_MOD_ID, TLT_SAVE_KEY, seed_blob)
+                let _c0: bool = save.DirtySaveTracker.clear_dirty(mut c_sl[0u64].dirty_saves, 0u64)
+                // Even when st.dirty starts true and rewrites IDENTICAL bytes, digest matches -> stays !is_dirty(0)!
+                let rc: i32 = rt_timeline_run_forecast_with(mut c_sl[0u64], 10u64, 5_000u64, true)
+                assert rc == CTL_OK
+                // Exact rollback checks on core:
+                assert !c_sl[0u64].world_borrowed_to_bridge
+                assert !save.DirtySaveTracker.is_dirty(c_sl[0u64].dirty_saves, 0u64)
+                assert save.DirtySaveTracker.is_dirty(c_sl[0u64].dirty_saves, 3u64)
+                assert c_sl[0u64].dirty_save_since_ns == 999_111u64
+                assert wire.get_u64_le(c_sl[0u64].frame.bytes, wire.HF_SERVER_TICK) == 500u64
+                assert wire.get_i64_le(c_sl[0u64].frame.bytes, wire.HF_WORLD_TIME_TICKS) == 1200i64
+                assert raw_read_u64(f_addr + wire.HF_SERVER_TICK) == 500u64
+                assert world_mirror.get_block(c_sl[0u64].world_mirror.chunks, 0i32, 5i32, 64i32, 5i32) == 123u32
+                assert world_mirror.get_block(c_sl[0u64].world_mirror.chunks, 0i32, 6i32, 64i32, 6i32) == 456u32
+                assert world_mirror.redstone_override_get(c_sl[0u64].world_mirror.redstone_overrides, 0i32, 3i32, 64i32, 3i32) == .Some(4u8)
+                let .Some(cs) = world_mirror.get_port_slot(c_sl[0u64].world_mirror.ports, 0i32, 2i32, 64i32, 2i32, world_mirror.FACE_UP, 0u16) else {
+                    assert false
+                    return
+                }
+                assert cs.amount == 10i64
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+
+            // Zero disk writes!
+            let save_dir: str = path_join(wdir, save.WORLD_SAVE_REL_DIR)
+            assert !std.sys.Fs.exists(save_dir)?
+
+            // Zero ring writes across serverCmd, clientCmd, redstone, packet_arena!
+            assert tlt_ring_used(sc) == 0u64
+            assert tlt_ring_used(cc) == 0u64
+            assert tlt_ring_used(rs) == 0u64
+            let pout: [u8; 32] = [0u8; 32]
+            assert raw_packet_pop_channel(pkt + wire.PACKET_S2C_OFF, 0xCAFEu64, mut pout).is_none()
+            assert rt_sim_sink_pending_count() == 0u64
+
+            // Zero PortBus double-count + preserved bridge state!
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].sim_cmd_mode == SIM_CMD_LIVE
+                assert b_sl[0u64].sim_sink_handle == 0u64
+                assert !b_sl[0u64].is_server_hook
+                assert b_sl[0u64].next_pending_entity_id == 50u32
+                assert b_sl[0u64].pending_component_interns.len() == 1u64
+                assert b_sl[0u64].pending_component_interns[0u64].meta_id == 0x8000_0077u32
+                let k_in: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, .Item)
+                let k_out: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(0i32, 1i32, 64i32, 1i32, world_mirror.FACE_DOWN, .Item)
+                let .Some(vin) = world_mirror.PortBus.get_port(b_sl[0u64].port_bus, k_in) else { assert false; return }
+                let .Some(vout) = world_mirror.PortBus.get_port(b_sl[0u64].port_bus, k_out) else { assert false; return }
+                assert vin.amount == 6i64
+                assert vout.amount == 4i64
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            let st: TltFactoryState = std.hot.box_take<TltFactoryState>(sh)
+            assert st.ticks_seen == 10u64
+            assert st.last_tick_val == 510u64
+            assert st.saw_server_hook
+            assert st.saw_player_count == 0u32
+            assert st.player_slot_blocked
+            assert st.load_saw_empty_bus
+            assert st.ore_internal == 100i64 && st.ingot_internal == 20i64
+            std.hot.box_put<TltFactoryState>(sh, move st)
+
+            // Verify QUERY_TIMELINE_JSON: 0 user snapshots (ephemeral did not pollute ring!) + exact receipt.
+            let json: str = tlt_query_timeline_str()
+            let jraw: [u8] = json
+            let parsed_ok: bool = try {
+                let root: std.json.Cursor = std.json.Cursor.new(jraw)
+                assert root.field("total_bytes")?.as_u64()? == 0u64
+                let snaps: std.json.Cursor = root.field("snapshots")?
+                assert snaps.next_elem()?.is_none()
+                let rec: std.json.Cursor = root.field("last_receipt")?
+                assert rec.field("kind")?.as_str()? == "forecast"
+                assert rec.field("ticks_run")?.as_u64()? == 10u64
+                assert rec.field("stop_reason")?.as_str()? == "completed"
+                assert rec.field("first_starved_tick")?.as_u64()? == 6u64
+                assert rec.field("first_full_tick")?.as_u64()? == 6u64
+                assert rec.field("dropped_items")?.as_u64()? == 10u64
+                // Net items: -6 ore + 6 ingot - 6 chest = -6.
+                assert rec.field("domain_deltas")?.field("items")?.as_i64()? == -6i64
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            assert parsed_ok
+
+            // Pre-dirty incremental-save mod (mod.dirty == true, core.dirty_saves[0] == false):
+            // run_forecast must NOT write to disk, MUST keep slot 0 dirty so the next real
+            // HOOK_WORLD_SAVE + rt_save_world_blobs persists ore_internal == 150 (not stale 100).
+            {
+                let st_d: TltFactoryState = std.hot.box_take<TltFactoryState>(sh)
+                st_d.ore_internal = 150i64
+                st_d.dirty = true
+                st_d.emit_side_effects = false
+                st_d.chest_pulls_left = 0u32
+                std.hot.box_put<TltFactoryState>(sh, move st_d)
+            }
+            provide { TltFactoryDyn(sh) } {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                assert !save.DirtySaveTracker.is_dirty(c_sl[0u64].dirty_saves, 0u64)
+                assert rt_timeline_run_forecast_with(mut c_sl[0u64], 2u64, 5_000u64, true) == CTL_OK
+                assert save.DirtySaveTracker.is_dirty(c_sl[0u64].dirty_saves, 0u64)
+                assert !std.sys.Fs.exists(save_dir)?
+                // Subsequent real HOOK_WORLD_SAVE (mod sees !dirty && probe_sz > 0 and skips rewrite) + disk flush.
+                let st_after: TltFactoryState = std.hot.box_take<TltFactoryState>(sh)
+                assert !st_after.dirty && st_after.ore_internal == 150i64
+                let rw_before: u32 = st_after.save_rewrites
+                std.hot.box_put<TltFactoryState>(sh, move st_after)
+                sync_bridge_from_core(mut c_sl[0u64], true, false, f_addr)
+                let _of: u32 = dispatch_dynamic_mods_with(mut c_sl[0u64], f_addr, wire.HOOK_WORLD_SAVE)
+                commit_bridge_live_world(mut c_sl[0u64])
+                let st_after2: TltFactoryState = std.hot.box_take<TltFactoryState>(sh)
+                assert st_after2.save_rewrites == rw_before
+                std.hot.box_put<TltFactoryState>(sh, move st_after2)
+                assert rt_save_world_blobs(mut c_sl[0u64], wdir, 500u64) == 1u32
+                // Clear RAM and reload from disk to confirm 150 persisted.
+                rt_clear_world_saves(mut c_sl[0u64])
+                assert rt_load_world_blobs(mut c_sl[0u64], wdir) == 1u32
+                let disk_blob: [u8; 32] = [0u8; 32]
+                assert rt_save_blob_get(c_sl[0u64], 0u32, TLT_SAVE_KEY, mut disk_blob) == 32i64
+                assert wire.get_i64_le(disk_blob, 0u64) == 150i64
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok_run
+    }
+}
+
+test "timeline_snapshot_restore_rewind_and_eviction" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let ok_run: bool = try {
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow_tl_sn_")?
+            let wdir: str = td.path().clone()
+            defer std.r#test.TempDir.close_quiet(move td)
+
+            let ce: u64 = rt_alloc_dual_ring(4096u64)
+            let se: u64 = rt_alloc_dual_ring(4096u64)
+            let cc: u64 = rt_alloc_dual_ring(65536u64)
+            let sc: u64 = rt_alloc_dual_ring(65536u64)
+            let dg: u64 = rt_alloc_dual_ring(4096u64)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+            defer RtC.mrt_free(f_addr)
+            raw_write_u64(f_addr + wire.HF_SERVER_TICK, 100u64)
+
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+            defer {
+                rt_shutdown()
+                sp_reset_clean_core_flags()
+            }
+            assert rt_init(f_addr, 0u64) == 0i32
+
+            let norm_wdir: str = wsave_normalize_dir(wdir)
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].game_dir = wdir.clone()
+                c_sl[0u64].world_dir = wdir.clone()
+                c_sl[0u64].save_blobs.bound_world_dir = norm_wdir.clone()
+                c_sl[0u64].save_blobs.bound_from_core_cfg = true
+                c_sl[0u64].save_blobs.loaded = true
+                wire.put_u64_le(mut c_sl[0u64].frame.bytes, wire.HF_SERVER_TICK, 100u64)
+                assert world_mirror.load_section_empty(mut c_sl[0u64].world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+                assert world_mirror.set_block(mut c_sl[0u64].world_mirror.chunks, 0i32, 7i32, 64i32, 7i32, 777u32)
+                tlt_install_mock_mod(mut c_sl[0u64], wire.HOOK_SERVER_TICK | wire.HOOK_WORLD_SAVE | wire.HOOK_WORLD_LOAD)
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                tlt_register_factory_ports(mut b_sl[0u64], 8i64, 2i64)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            let sh: u64 = std.hot.box_new<TltFactoryState>(TltFactoryState {
+                now_h: 0u64, tick_advance_ns: 0u64,
+                ore_internal: 50i64, ingot_internal: 10i64, dirty: true,
+                ticks_seen: 0u64, last_tick_val: 0u64, saw_server_hook: false, saw_player_count: 0u32,
+                saves_seen: 0u32, save_rewrites: 0u32, loads_seen: 0u32, load_saw_empty_bus: false,
+                behavior: 0u8, trap_at_tick: 0u64, chest_key_bits: 0u64, chest_pulls_left: 0u32,
+                emit_side_effects: false, player_slot_blocked: false,
+            })
+
+            provide { TltFactoryDyn(sh) } {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+                let id1: i32 = rt_timeline_snapshot_with(mut c_sl[0u64], "snap-1", 1000u64)
+                assert id1 == 1i32
+                // Second snapshot while `!dirty && probe_sz > 0` must succeed in-place without rewrite!
+                let id2: i32 = rt_timeline_snapshot_with(mut c_sl[0u64], "snap-2", 2000u64)
+                assert id2 == 2i32
+                let st_mid: TltFactoryState = std.hot.box_take<TltFactoryState>(sh)
+                assert st_mid.saves_seen == 2u32 && st_mid.save_rewrites == 1u32
+                std.hot.box_put<TltFactoryState>(sh, move st_mid)
+
+                // Fast-forward 5 ticks (ore 8 -> 3, ingot 2 -> 7).
+                assert rt_timeline_start_ff(mut c_sl[0u64], 5u64, 5_000u64, 1_000u64, true, "ff") == CTL_OK
+                assert rt_timeline_step_ff_with(mut c_sl[0u64], 1_000u64) == CTL_OK
+                assert wire.get_u64_le(c_sl[0u64].frame.bytes, wire.HF_SERVER_TICK) == 105u64
+
+                // Clear dirty_saves, then rewind to latest (id = 0 -> 2).
+                save.DirtySaveTracker.clear_all(mut c_sl[0u64].dirty_saves)
+                assert rt_timeline_restore_with(mut c_sl[0u64], 0u64) == 2i32
+                assert !c_sl[0u64].world_borrowed_to_bridge
+                assert c_sl[0u64].save_blobs.loaded
+                assert c_sl[0u64].save_blobs.bound_world_dir == norm_wdir
+                assert save.DirtySaveTracker.is_dirty(c_sl[0u64].dirty_saves, 0u64)
+                assert wire.get_u64_le(c_sl[0u64].frame.bytes, wire.HF_SERVER_TICK) == 100u64
+                // Chunks were NOT wiped!
+                assert world_mirror.get_block(c_sl[0u64].world_mirror.chunks, 0i32, 7i32, 64i32, 7i32) == 777u32
+
+                // Verify zero PortBus double-count (8 ore, 2 ingot, NOT 16/4).
+                {
+                    let bh: u64 = bridge_handle()
+                    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                    let k_in: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, .Item)
+                    let k_out: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(0i32, 1i32, 64i32, 1i32, world_mirror.FACE_DOWN, .Item)
+                    let .Some(vin) = world_mirror.PortBus.get_port(b_sl[0u64].port_bus, k_in) else { assert false; return }
+                    let .Some(vout) = world_mirror.PortBus.get_port(b_sl[0u64].port_bus, k_out) else { assert false; return }
+                    assert vin.amount == 8i64 && vout.amount == 2i64
+                    rt_box_put<HostBridge>(bh, move b_bx)
+                }
+
+                // 32-slot eviction: push 34 more (total 36) -> keeps IDs 5..=36.
+                let i: u64 = 3u64
+                while i <= 36u64 {
+                    assert rt_timeline_snapshot_with(mut c_sl[0u64], "s", i * 1000u64) == i.to_i32()
+                    i += 1u64
+                }
+                assert rt_timeline_restore_with(mut c_sl[0u64], 1u64) == CTL_ERR_INVALID
+                assert rt_timeline_restore_with(mut c_sl[0u64], 4u64) == CTL_ERR_INVALID
+                assert rt_timeline_restore_with(mut c_sl[0u64], 5u64) == 5i32
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+
+            // Still zero disk writes from all 36 snapshots and restores!
+            assert !std.sys.Fs.exists(path_join(wdir, save.WORLD_SAVE_REL_DIR))?
+
+            // 64 MiB eviction + single > 64 MiB rejection (without evicting existing!).
+            let store: SnapshotStore = SnapshotStore.new()
+            let mib24: u64 = 24u64 * 1024u64 * 1024u64
+            let s1: i32 = rt_snapshot_store_push(mut store, TimelineSnapshot {
+                id: 0u64, tick: 1u64, world_time: 1i64, unix_ms: 1u64, label: "a",
+                total_bytes: mib24,
+                blobs: WorldSaveBlobsSnap { slots: Vec.new<SavedBlobSlot>(), next_write_seq: 0u64, total_bytes: mib24 },
+                ports: world_mirror.PortMirrorArena.with_capacity(4u64, 16u64),
+            })
+            let s2: i32 = rt_snapshot_store_push(mut store, TimelineSnapshot {
+                id: 0u64, tick: 2u64, world_time: 2i64, unix_ms: 2u64, label: "b",
+                total_bytes: mib24,
+                blobs: WorldSaveBlobsSnap { slots: Vec.new<SavedBlobSlot>(), next_write_seq: 0u64, total_bytes: mib24 },
+                ports: world_mirror.PortMirrorArena.with_capacity(4u64, 16u64),
+            })
+            assert s1 == 1i32 && s2 == 2i32 && store.items.len() == 2u64
+            // Single > 64 MiB rejected without evicting s1 or s2!
+            let huge: u64 = TIMELINE_MAX_SNAPSHOT_BYTES + 1u64
+            assert rt_snapshot_store_push(mut store, TimelineSnapshot {
+                id: 0u64, tick: 3u64, world_time: 3i64, unix_ms: 3u64, label: "huge",
+                total_bytes: huge,
+                blobs: WorldSaveBlobsSnap { slots: Vec.new<SavedBlobSlot>(), next_write_seq: 0u64, total_bytes: huge },
+                ports: world_mirror.PortMirrorArena.with_capacity(4u64, 16u64),
+            }) == SIM_ERR_TOO_LARGE
+            assert store.items.len() == 2u64 && store.total_bytes == mib24 * 2u64
+            // Third 24 MiB evicts s1 (24 + 24 + 24 = 72 > 64 -> keeps s2, s3 = 48 MiB).
+            let s3: i32 = rt_snapshot_store_push(mut store, TimelineSnapshot {
+                id: 0u64, tick: 4u64, world_time: 4i64, unix_ms: 4u64, label: "c",
+                total_bytes: mib24,
+                blobs: WorldSaveBlobsSnap { slots: Vec.new<SavedBlobSlot>(), next_write_seq: 0u64, total_bytes: mib24 },
+                ports: world_mirror.PortMirrorArena.with_capacity(4u64, 16u64),
+            })
+            assert s3 == 3i32 && store.items.len() == 2u64
+            assert store.items[0u64].id == 2u64 && store.items[1u64].id == 3u64
+            assert store.total_bytes == mib24 * 2u64
+
+            // Also verify rt_timeline_snapshot_with rejects a real > 64 MiB WorldSaveBlobs before cloning.
+            provide { TltFactoryDyn(sh) } {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                let big_blob: Vec<u8> = Vec.filled<u8>(TIMELINE_MAX_SNAPSHOT_BYTES + 64u64, 0x55u8)
+                c_sl[0u64].save_blobs.mod_ids[2u64] = "bigmod"
+                c_sl[0u64].save_blobs.buckets[2u64].insert(99u64, move big_blob)
+                assert rt_timeline_snapshot_with(mut c_sl[0u64], "too-big", 9999u64) == SIM_ERR_TOO_LARGE
+                wsave_reset_slot(mut c_sl[0u64].save_blobs, 2u64)
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok_run
+    }
+}
+
+test "timeline_quiet_window_exact_slicing_and_noop_port_sync" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Random.Live } {
+        let now_h: u64 = std.hot.box_new<u64>(1_000_000u64)
+        provide { MockVarClock(now_h) } {
+            let ce: u64 = rt_alloc_dual_ring(4096u64)
+            let se: u64 = rt_alloc_dual_ring(4096u64)
+            let cc: u64 = rt_alloc_dual_ring(65536u64)
+            let sc: u64 = rt_alloc_dual_ring(65536u64)
+            let dg: u64 = rt_alloc_dual_ring(4096u64)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+            defer RtC.mrt_free(f_addr)
+
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+            defer {
+                rt_shutdown()
+                sp_reset_clean_core_flags()
+            }
+            assert rt_init(f_addr, 0u64) == 0i32
+
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                tlt_install_mock_mod(mut c_sl[0u64], wire.HOOK_SERVER_TICK)
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                tlt_register_factory_ports(mut b_sl[0u64], 5i64, 0i64)
+                let g0: u64 = world_mirror.PortBus.generation(b_sl[0u64].port_bus)
+                // Direct zero-alloc no-op port_sync_state must NOT bump generation!
+                assert tlt_noop_port_sync_zero_alloc(mut b_sl[0u64], TLT_ORE_HASH, 0u32, 5i64)
+                assert world_mirror.PortBus.generation(b_sl[0u64].port_bus) == g0
+                // Changed value DOES bump generation.
+                assert tlt_noop_port_sync_zero_alloc(mut b_sl[0u64], TLT_ORE_HASH, 0u32, 4i64)
+                assert world_mirror.PortBus.generation(b_sl[0u64].port_bus) > g0
+                assert tlt_noop_port_sync_zero_alloc(mut b_sl[0u64], TLT_ORE_HASH, 0u32, 5i64)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            let sh: u64 = std.hot.box_new<TltFactoryState>(TltFactoryState {
+                now_h, tick_advance_ns: 1_000u64, // 1 us/tick
+                ore_internal: 0i64, ingot_internal: 0i64, dirty: false,
+                ticks_seen: 0u64, last_tick_val: 0u64, saw_server_hook: false, saw_player_count: 0u32,
+                saves_seen: 0u32, save_rewrites: 0u32, loads_seen: 0u32, load_saw_empty_bus: false,
+                behavior: 1u8, trap_at_tick: 0u64, chest_key_bits: 0u64, chest_pulls_left: 0u32,
+                emit_side_effects: false, player_slot_blocked: false,
+            })
+
+            provide { TltFactoryDyn(sh) } {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+                // 1. Idle mod calling no-op port_sync_state + mark_dirty every tick exits at 1,200!
+                //    Also verifies 999,999 is clamped to TIMELINE_MAX_TICKS (576,000).
+                assert rt_timeline_start_ff(mut c_sl[0u64], 999_999u64, 5_000u64, 1_000u64, false, "ff") == CTL_OK
+                // Busy while active; flush_step rejected while active; autosave paused!
+                assert rt_timeline_start_ff(mut c_sl[0u64], 10u64, 5_000u64, 25u64, false, "ff") == CTL_ERR_BAD_ARG
+                assert rt_timeline_dispatch_ctl_with(mut c_sl[0u64], "marrow.ctl.sim.flush_step", "") == CTL_ERR_BAD_ARG
+                assert rt_maybe_autosave_world_blobs(mut c_sl[0u64], 999_000_000_000u64) == 0u32
+
+                assert rt_timeline_step_ff_with(mut c_sl[0u64], 1_000u64) == CTL_OK
+                assert !c_sl[0u64].world_borrowed_to_bridge
+                let j1: str = rt_timeline_build_json(c_sl[0u64])
+                let r1: [u8] = j1
+                let ok1: bool = try {
+                    let rec: std.json.Cursor = std.json.Cursor.new(r1).field("last_receipt")?
+                    assert rec.field("ticks_requested")?.as_u64()? == TIMELINE_MAX_TICKS
+                    assert rec.field("ticks_run")?.as_u64()? == TIMELINE_QUIET_WINDOW
+                    assert rec.field("stop_reason")?.as_str()? == "steady_state_idle"
+                    true
+                } catch { std.json.Bad { .. } => false }
+                assert ok1
+
+                // 2. Pulse at tick 50 resets QUIET_WINDOW -> exits at 50 + 1,200 = 1,250.
+                let st2: TltFactoryState = std.hot.box_take<TltFactoryState>(sh)
+                st2.behavior = 2u8
+                st2.ticks_seen = 0u64
+                std.hot.box_put<TltFactoryState>(sh, move st2)
+                assert rt_timeline_start_ff(mut c_sl[0u64], 10_000u64, 5_000u64, 1_000u64, false, "ff") == CTL_OK
+                assert rt_timeline_step_ff_with(mut c_sl[0u64], 1_000u64) == CTL_OK
+                let j2: str = rt_timeline_build_json(c_sl[0u64])
+                let r2: [u8] = j2
+                let ok2: bool = try {
+                    let rec: std.json.Cursor = std.json.Cursor.new(r2).field("last_receipt")?
+                    assert rec.field("ticks_run")?.as_u64()? == 1_250u64
+                    assert rec.field("stop_reason")?.as_str()? == "steady_state_idle"
+                    true
+                } catch { std.json.Bad { .. } => false }
+                assert ok2
+
+                // 3. exact = true bypasses QUIET_WINDOW and runs all 2,000 ticks.
+                let st3: TltFactoryState = std.hot.box_take<TltFactoryState>(sh)
+                st3.behavior = 1u8
+                st3.ticks_seen = 0u64
+                std.hot.box_put<TltFactoryState>(sh, move st3)
+                assert rt_timeline_start_ff(mut c_sl[0u64], 2_000u64, 5_000u64, 1_000u64, true, "ff") == CTL_OK
+                assert rt_timeline_step_ff_with(mut c_sl[0u64], 1_000u64) == CTL_OK
+                let j3: str = rt_timeline_build_json(c_sl[0u64])
+                let r3: [u8] = j3
+                let ok3: bool = try {
+                    let rec: std.json.Cursor = std.json.Cursor.new(r3).field("last_receipt")?
+                    assert rec.field("ticks_run")?.as_u64()? == 2_000u64
+                    assert rec.field("stop_reason")?.as_str()? == "completed"
+                    true
+                } catch { std.json.Bad { .. } => false }
+                assert ok3
+
+                // 4. Time-slicing (1 ms/tick, 25 ms slice -> yields at tick 64 because clock checked every 64 ticks)
+                //    + cancel_ff + total budget_ms.
+                let st4: TltFactoryState = std.hot.box_take<TltFactoryState>(sh)
+                st4.tick_advance_ns = 1_000_000u64 // 1 ms/tick
+                st4.ticks_seen = 0u64
+                std.hot.box_put<TltFactoryState>(sh, move st4)
+                assert rt_timeline_start_ff(mut c_sl[0u64], 1_000u64, 200u64, 25u64, true, "ff") == CTL_OK
+                assert rt_timeline_step_ff_with(mut c_sl[0u64], 25u64) == 1i32 // still running!
+                assert !c_sl[0u64].world_borrowed_to_bridge
+                assert rt_timeline_has_active_job()
+                assert rt_timeline_cancel_ff(mut c_sl[0u64]) == CTL_OK
+                assert !rt_timeline_has_active_job()
+                let j4: str = rt_timeline_build_json(c_sl[0u64])
+                let r4: [u8] = j4
+                let ok4: bool = try {
+                    let rec: std.json.Cursor = std.json.Cursor.new(r4).field("last_receipt")?
+                    assert rec.field("ticks_run")?.as_u64()? == 64u64
+                    assert rec.field("stop_reason")?.as_str()? == "cancelled"
+                    true
+                } catch { std.json.Bad { .. } => false }
+                assert ok4
+
+                // Total budget_ms = 50 ms -> stops at tick 64 with "budget_ms".
+                assert rt_timeline_start_ff(mut c_sl[0u64], 1_000u64, 50u64, 25u64, true, "ff") == CTL_OK
+                assert rt_timeline_step_ff_with(mut c_sl[0u64], 25u64) == CTL_OK
+                let j5: str = rt_timeline_build_json(c_sl[0u64])
+                let r5: [u8] = j5
+                let ok5: bool = try {
+                    let rec: std.json.Cursor = std.json.Cursor.new(r5).field("last_receipt")?
+                    assert rec.field("ticks_run")?.as_u64()? == 64u64
+                    assert rec.field("stop_reason")?.as_str()? == "budget_ms"
+                    true
+                } catch { std.json.Bad { .. } => false }
+                assert ok5
+
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+        }
+    }
+}
+
+test "timeline_trap_abort_ff_and_forecast" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let ce: u64 = rt_alloc_dual_ring(4096u64)
+        let se: u64 = rt_alloc_dual_ring(4096u64)
+        let cc: u64 = rt_alloc_dual_ring(65536u64)
+        let sc: u64 = rt_alloc_dual_ring(65536u64)
+        let dg: u64 = rt_alloc_dual_ring(4096u64)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+        defer RtC.mrt_free(f_addr)
+        raw_write_u64(f_addr + wire.HF_SERVER_TICK, 200u64)
+
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        assert rt_init(f_addr, 0u64) == 0i32
+
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].save_blobs.loaded = true
+            wire.put_u64_le(mut c_sl[0u64].frame.bytes, wire.HF_SERVER_TICK, 200u64)
+            assert world_mirror.load_section_empty(mut c_sl[0u64].world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+            assert world_mirror.set_block(mut c_sl[0u64].world_mirror.chunks, 0i32, 5i32, 64i32, 5i32, 321u32)
+            tlt_install_mock_mod(mut c_sl[0u64], wire.HOOK_SERVER_TICK | wire.HOOK_WORLD_SAVE | wire.HOOK_WORLD_LOAD)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            tlt_register_factory_ports(mut b_sl[0u64], 10i64, 0i64)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        let sh: u64 = std.hot.box_new<TltFactoryState>(TltFactoryState {
+            now_h: 0u64, tick_advance_ns: 0u64,
+            ore_internal: 0i64, ingot_internal: 0i64, dirty: true,
+            ticks_seen: 0u64, last_tick_val: 0u64, saw_server_hook: false, saw_player_count: 0u32,
+            saves_seen: 0u32, save_rewrites: 0u32, loads_seen: 0u32, load_saw_empty_bus: false,
+            behavior: 3u8, trap_at_tick: 3u64, chest_key_bits: 0u64, chest_pulls_left: 0u32,
+            emit_side_effects: true, player_slot_blocked: false,
+        })
+
+        provide { TltFactoryDyn(sh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+            // Pre-seed clean blob so step-1 HOOK_WORLD_SAVE does not alter save_blobs.
+            let seed_t: [u8; 32] = [0u8; 32]
+            wire.put_i64_le(mut seed_t, 16u64, 10i64)
+            assert rt_save_blob_put(mut c_sl[0u64], 0u32, TLT_MOD_ID, TLT_SAVE_KEY, seed_t)
+            save.DirtySaveTracker.clear_all(mut c_sl[0u64].dirty_saves)
+
+            // access_blocked == true is rejected by snapshot, restore, and run_forecast without unblocking.
+            let _snap0: i32 = rt_timeline_snapshot_with(mut c_sl[0u64], "ok", 1u64)
+            assert _snap0 == 1i32
+            let drain_b: [u8; 64] = [0u8; 64]
+            while dual_ring_cmd_pop(sc, mut drain_b).is_some() {}
+            save.DirtySaveTracker.clear_all(mut c_sl[0u64].dirty_saves)
+            c_sl[0u64].save_blobs.access_blocked = true
+            assert rt_timeline_snapshot_with(mut c_sl[0u64], "blocked", 2u64) == CTL_ERR_DENIED
+            assert rt_timeline_restore_with(mut c_sl[0u64], 1u64) == CTL_ERR_DENIED
+            assert rt_timeline_run_forecast_with(mut c_sl[0u64], 10u64, 500u64, true) == CTL_ERR_DENIED
+            assert c_sl[0u64].save_blobs.access_blocked
+            c_sl[0u64].save_blobs.access_blocked = false
+
+            // Pending unflushed coalesced commands block snapshot (prevents split-brain vs host sidecar).
+            rt_sim_sink_begin()
+            {
+                let bh_p: u64 = bridge_handle()
+                let bp_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_p)
+                let bp_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bp_bx)
+                rt_sim_sink_enter(mut bp_sl[0u64], SIM_CMD_COALESCE)
+                assert rt_push_chunk_force(bp_sl[0u64], 0i32, 0i32, 0i32, true)
+                rt_sim_sink_leave(mut bp_sl[0u64])
+                rt_box_put<HostBridge>(bh_p, move bp_bx)
+            }
+            assert rt_timeline_snapshot_with(mut c_sl[0u64], "pending", 3u64) == CTL_ERR_BAD_ARG
+            rt_sim_sink_clear()
+
+            // Forecast aborts on 1st trap (tick 3) AND still rolls back completely!
+            assert rt_timeline_run_forecast_with(mut c_sl[0u64], 500u64, 5_000u64, true) == SIM_ERR_MOD_TRAP
+            assert !c_sl[0u64].world_borrowed_to_bridge
+            assert !save.DirtySaveTracker.any_dirty(c_sl[0u64].dirty_saves)
+            assert wire.get_u64_le(c_sl[0u64].frame.bytes, wire.HF_SERVER_TICK) == 200u64
+            assert world_mirror.get_block(c_sl[0u64].world_mirror.chunks, 0i32, 5i32, 64i32, 5i32) == 321u32
+            assert tlt_ring_used(sc) == 0u64
+            let jf: str = rt_timeline_build_json(c_sl[0u64])
+            let rf: [u8] = jf
+            let okf: bool = try {
+                let rec: std.json.Cursor = std.json.Cursor.new(rf).field("last_receipt")?
+                assert rec.field("ticks_run")?.as_u64()? == 3u64
+                assert rec.field("stop_reason")?.as_str()? == "mod_trap"
+                true
+            } catch { std.json.Bad { .. } => false }
+            assert okf
+
+            // Fast-forward also aborts immediately on trap at tick 2 (not waiting for 3rd trap quarantine).
+            let st2: TltFactoryState = std.hot.box_take<TltFactoryState>(sh)
+            st2.ticks_seen = 0u64
+            st2.trap_at_tick = 2u64
+            st2.emit_side_effects = false
+            std.hot.box_put<TltFactoryState>(sh, move st2)
+            assert rt_timeline_start_ff(mut c_sl[0u64], 500u64, 5_000u64, 1_000u64, true, "ff") == CTL_OK
+            assert rt_timeline_step_ff_with(mut c_sl[0u64], 1_000u64) == SIM_ERR_MOD_TRAP
+            assert !c_sl[0u64].world_borrowed_to_bridge
+            assert !rt_timeline_has_active_job()
+
+            // Trap during rollback HOOK_WORLD_LOAD also returns SIM_ERR_MOD_TRAP and records "mod_trap".
+            let st3: TltFactoryState = std.hot.box_take<TltFactoryState>(sh)
+            st3.behavior = 4u8
+            st3.ticks_seen = 0u64
+            std.hot.box_put<TltFactoryState>(sh, move st3)
+            assert rt_timeline_run_forecast_with(mut c_sl[0u64], 1u64, 5_000u64, true) == SIM_ERR_MOD_TRAP
+            assert !c_sl[0u64].world_borrowed_to_bridge
+            let jr: str = rt_timeline_build_json(c_sl[0u64])
+            assert jr.contains("\"stop_reason\":\"mod_trap\"")
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let bh: u64 = bridge_handle()
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        assert b_sl[0u64].sim_cmd_mode == SIM_CMD_LIVE
+        assert b_sl[0u64].sim_sink_handle == 0u64
+        assert !b_sl[0u64].is_server_hook
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+}
+
+test "timeline_bcfg_roundtrip_skew_cap_and_ctl_abi" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let ok_run: bool = try {
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow_tl_cfg_")?
+            let wdir: str = td.path().clone()
+            defer std.r#test.TempDir.close_quiet(move td)
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+            defer {
+                rt_shutdown()
+                sp_reset_clean_core_flags()
+            }
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+            assert rt_init(f_addr, 0u64) == 0i32
+
+            // Two-step QUERY_TIMELINE_JSON probe does NOT allocate SLOT_TIMELINE.
+            assert RtC.mrt_slot_get(SLOT_TIMELINE) == 0u64
+            let q0: str = tlt_query_timeline_str()
+            assert q0.contains("\"catchup_mode\":\"prompt\"")
+            assert RtC.mrt_slot_get(SLOT_TIMELINE) == 0u64
+
+            // Pure compute_catchup_ticks checks: clock skew, < 60s, 60s, 24h -> 8h cap.
+            let t0: u64 = 1_766_620_800_000u64
+            assert rt_timeline_compute_catchup_ticks(t0, t0 - 5_000u64, 576_000u64) == 0u64
+            assert rt_timeline_compute_catchup_ticks(t0, t0, 576_000u64) == 0u64
+            assert rt_timeline_compute_catchup_ticks(t0, t0 + 59_999u64, 576_000u64) == 0u64
+            assert rt_timeline_compute_catchup_ticks(t0, t0 + 60_000u64, 576_000u64) == 1_200u64
+            assert rt_timeline_compute_catchup_ticks(t0, t0 + 86_400_000u64, 999_999u64) == TIMELINE_MAX_TICKS
+
+            // Bind world_dir and save on dedicated -> must NOT write timeline.bcfg!
+            assert sp_call_c_set_config(0u64, "world_dir", wdir) == CTL_OK
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                wire.put_u64_le(mut c_sl[0u64].frame.bytes, wire.HF_SERVER_TICK, 24_000u64)
+                wire.put_i64_le(mut c_sl[0u64].frame.bytes, wire.HF_WORLD_TIME_TICKS, 24_000i64)
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            let bcfg_path: str = path_join(path_join(wdir, save.WORLD_SAVE_REL_DIR), TIMELINE_BCFG_FILE)
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t0};dedicated=1;headless=0;pack_hash=deadbeef00112233") == CTL_OK
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "save=${t0}") == CTL_OK
+            assert !std.sys.Fs.exists(bcfg_path)?
+
+            // Singleplayer save writes atomically with no leftover .tmp.
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t0};dedicated=0;headless=0;pack_hash=deadbeef00112233") == CTL_OK
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "save=${t0}") == CTL_OK
+            assert std.sys.Fs.exists(bcfg_path)?
+            assert !std.sys.Fs.exists("${bcfg_path}.tmp")?
+            let .Some(cfg) = rt_timeline_bcfg_read(wdir) else { assert false; return }
+            assert cfg.schema == 1u64 && cfg.last_saved_unix_ms == t0 && cfg.last_server_tick == 24_000u64
+            assert cfg.pack_hash == "deadbeef00112233" && cfg.max_ticks == TIMELINE_MAX_TICKS
+
+            // Empty factory (0 PortBus, 0 server-tick mods) -> returns 0 even after 24h.
+            let t_24h: u64 = t0 + 86_400_000u64
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t_24h};dedicated=0;headless=0;pack_hash=deadbeef00112233") == CTL_OK
+
+            // Add a server-tick mod -> now eligible!
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                tlt_install_mock_mod(mut c_sl[0u64], wire.HOOK_SERVER_TICK)
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+
+            // Clock skew & < 60s -> 0.
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t0 - 1000u64};dedicated=0;headless=0;pack_hash=deadbeef00112233") == CTL_OK
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t0 + 30_000u64};dedicated=0;headless=0;pack_hash=deadbeef00112233") == CTL_OK
+
+            // Headless defaults to off (0) unless marrow.catchup.mode=prompt is explicitly set!
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t_24h};dedicated=0;headless=1;pack_hash=deadbeef00112233") == CTL_OK
+            assert sp_call_c_set_config(0u64, "marrow.catchup.mode", "bogus") == CTL_ERR_INVALID
+            assert sp_call_c_set_config(0u64, "marrow.catchup.mode", "prompt") == CTL_OK
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t_24h};dedicated=0;headless=1;pack_hash=deadbeef00112233") == 1i32
+
+            let q1: str = tlt_query_timeline_str()
+            let r1: [u8] = q1
+            let ok1: bool = try {
+                let pc: std.json.Cursor = std.json.Cursor.new(r1).field("pending_catchup")?
+                assert pc.field("ticks")?.as_u64()? == TIMELINE_MAX_TICKS
+                assert pc.field("capped")?.as_bool()?
+                assert !pc.field("pack_hash_changed")?.as_bool()?
+                true
+            } catch { std.json.Bad { .. } => false }
+            assert ok1
+
+            // Case-insensitive pack_hash match (uppercase matches saved lowercase).
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t_24h};dedicated=0;headless=0;pack_hash=DEADBEEF00112233") == 1i32
+
+            // pack_hash mismatch -> returns 0 (no auto-prompt), keeps pending_catchup with pack_hash_changed=true.
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t_24h};dedicated=0;headless=0;pack_hash=0000111122223333") == CTL_OK
+            let q2: str = tlt_query_timeline_str()
+            assert q2.contains("\"pack_hash_changed\":true")
+
+            // skip_catchup clears pending_catchup and updates timeline.bcfg.
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.skip_catchup", "${t_24h}") == CTL_OK
+            let q3: str = tlt_query_timeline_str()
+            assert q3.contains("\"pending_catchup\":null")
+            let .Some(cfg2) = rt_timeline_bcfg_read(wdir) else { assert false; return }
+            assert cfg2.last_saved_unix_ms == t_24h
+
+            // Snapshot / restore / malformed JSON via c_set_config ABI.
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.snapshot", "{\"label\":\"abi\",\"unix_ms\":42}") == 1i32
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.restore", "{\"id\":1}") == 1i32
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.restore", "{}") == CTL_ERR_INVALID
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.start_ff", "{\"ticks\":0}") == CTL_ERR_INVALID
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.cancel_ff", "nope") == CTL_ERR_INVALID
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.flush_step", "") == 0i32
+
+            // Cross-world timeline.bcfg isolation: loading a world with no timeline.bcfg resets
+            // file_catchup_mode, max_ticks, and pack_hash (when omitted) instead of bleeding.
+            assert rt_timeline_bcfg_write(wdir, TimelineBcfg {
+                schema: 1u64,
+                last_saved_unix_ms: t0,
+                last_server_tick: 10u64,
+                last_world_time: 10i64,
+                pack_hash: "aaaa1111bbbb2222",
+                catchup_mode: CatchupMode.Off,
+                max_ticks: 1_234u64,
+            })
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t0};dedicated=0;headless=0;pack_hash=aaaa1111bbbb2222") == CTL_OK
+            let wdir_b: str = path_join(wdir, "world_b")
+            std.sys.Fs.make_dir_all(wdir_b)?
+            assert sp_call_c_set_config(0u64, "world_dir", wdir_b) == CTL_OK
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t0};dedicated=0;headless=0") == CTL_OK
+            {
+                let th: u64 = RtC.mrt_slot_get(SLOT_TIMELINE)
+                let t_bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(th)
+                let t_sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut t_bx)
+                assert t_sl[0u64].file_catchup_mode == CatchupMode.Prompt
+                assert t_sl[0u64].max_ticks == TIMELINE_MAX_TICKS
+                assert t_sl[0u64].pack_hash == TL_DEFAULT_PACK_HASH
+                rt_box_put<TimelineBox>(th, move t_bx)
+            }
+
+            // rt_shutdown while entered clears SLOT_BRIDGE.sim_cmd_mode/sim_sink_handle AND drops both slots.
+            rt_sim_sink_begin()
+            {
+                let bh_s: u64 = bridge_handle()
+                let bs_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_s)
+                let bs_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bs_bx)
+                rt_sim_sink_enter(mut bs_sl[0u64], SIM_CMD_COALESCE)
+                assert bs_sl[0u64].sim_sink_handle != 0u64
+                rt_box_put<HostBridge>(bh_s, move bs_bx)
+            }
+            assert RtC.mrt_slot_get(SLOT_TIMELINE) != 0u64
+            assert RtC.mrt_slot_get(SLOT_SIM_SINK) != 0u64
+            rt_shutdown()
+            assert RtC.mrt_slot_get(SLOT_TIMELINE) == 0u64
+            assert RtC.mrt_slot_get(SLOT_SIM_SINK) == 0u64
+            {
+                let bh_s: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+                if bh_s != 0u64 {
+                    let bs_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_s)
+                    let bs_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bs_bx)
+                    assert bs_sl[0u64].sim_cmd_mode == SIM_CMD_LIVE
+                    assert bs_sl[0u64].sim_sink_handle == 0u64
+                    // Also confirm rt_sim_sink_reset clears a stale handle even when SLOT_SIM_SINK == 0.
+                    bs_sl[0u64].sim_sink_handle = 0xDEADu64
+                    bs_sl[0u64].sim_cmd_mode = SIM_CMD_FORECAST
+                    rt_box_put<HostBridge>(bh_s, move bs_bx)
+                    rt_sim_sink_reset()
+                    let bs_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_s)
+                    let bs_sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bs_bx2)
+                    assert bs_sl2[0u64].sim_cmd_mode == SIM_CMD_LIVE
+                    assert bs_sl2[0u64].sim_sink_handle == 0u64
+                    rt_box_put<HostBridge>(bh_s, move bs_bx2)
+                }
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok_run
+    }
+}
+test "timeline_compaction_sidebands_net_recv_and_guards" {
+    provide { sys.SysC, RtC } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        // 1. Partial-flush block_orig compaction: A -> B flushed, then B -> A must NOT be elided.
+        let one_blk_ring: u64 = rt_alloc_dual_ring(32u64) // exactly 1 framed CMD_SET_BLOCK (4 + 8 + 20 = 32 B)
+        let sc: u64 = rt_alloc_dual_ring(65536u64)
+        let cc: u64 = rt_alloc_dual_ring(65536u64)
+        let rs_total: u64 = dual_ring_total_bytes(4096u64)
+        let rs: u64 = rt_alloc_dual_ring(4096u64)
+        let wq_total: u64 = dual_ring_total_bytes(4096u64)
+        let wq_req: u64 = rt_alloc_dual_ring(4096u64)
+        let wq_resp: u64 = rt_alloc_dual_ring(4096u64)
+        let bn_total: u64 = dual_ring_total_bytes(4096u64)
+        let bn_tx: u64 = rt_alloc_dual_ring(4096u64)
+        let bn_rx: u64 = rt_alloc_dual_ring(4096u64)
+        let pkt: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        let out_mem: u64 = RtC.mrt_alloc_zero(64u64)
+        defer RtC.mrt_free(one_blk_ring)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(rs)
+        defer RtC.mrt_free(wq_req)
+        defer RtC.mrt_free(wq_resp)
+        defer RtC.mrt_free(bn_tx)
+        defer RtC.mrt_free(bn_rx)
+        defer RtC.mrt_free(pkt)
+        defer RtC.mrt_free(out_mem)
+
+        let bh: u64 = rt_slot_new<HostBridge>(HostBridge.new())
+        defer { let _: bool = rt_slot_try_drop<HostBridge>(bh) }
+
+        let pop_buf: [u8; 64] = [0u8; 64]
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].ring_routes.is_dual = true
+            b_sl[0u64].ring_routes.server_cmd = one_blk_ring
+            b_sl[0u64].ring_routes.client_cmd = cc
+            b_sl[0u64].packet_arena_addr = pkt
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].sim.host_caps_mask = abi_vtable.SVC_ALL_MASK
+            b_sl[0u64].config.insert(CFG_REDSTONE_ACTION_RING.clone(), "${rs}:${rs_total}")
+            assert world_mirror.load_section_empty(mut b_sl[0u64].world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+            assert world_mirror.set_block(mut b_sl[0u64].world_mirror.chunks, 0i32, 1i32, 64i32, 1i32, 10u32)
+
+            // Invalid mode clears to SIM_CMD_LIVE and zeroes sim_sink_handle.
+            rt_sim_sink_enter(mut b_sl[0u64], SIM_CMD_COALESCE)
+            assert b_sl[0u64].sim_sink_handle != 0u64
+            rt_sim_sink_enter(mut b_sl[0u64], 99u8)
+            assert b_sl[0u64].sim_cmd_mode == SIM_CMD_LIVE && b_sl[0u64].sim_sink_handle == 0u64
+
+            rt_sim_sink_begin()
+            rt_sim_sink_enter(mut b_sl[0u64], SIM_CMD_COALESCE)
+            rtw_set_block(mut b_sl[0u64], 0i32, 1i32, 64i32, 1i32, 20u32) // A(10) -> B(20)
+            rtw_set_block(mut b_sl[0u64], 0i32, 2i32, 64i32, 2i32, 30u32) // stays pending
+            rt_sim_sink_leave(mut b_sl[0u64])
+            assert b_sl[0u64].sim_sink_handle == 0u64
+
+            // Flush only 1 of 2 blocks (partial flush leaves block_cursor == 1).
+            assert rt_sim_sink_flush_step(mut b_sl[0u64]) == 1i32
+            let .Some((op_a, _, _)) = dual_ring_cmd_pop(one_blk_ring, mut pop_buf) else { assert false; return }
+            assert op_a == wire.CMD_SET_BLOCK && wire.get_i32_le(pop_buf, 4u64) == 1i32 && wire.get_u32_le(pop_buf, 16u64) == 20u32
+
+            // Re-enter Coalesce and revert (1,64,1) B(20) -> A(10): must NOT be elided!
+            rt_sim_sink_enter(mut b_sl[0u64], SIM_CMD_COALESCE)
+            rtw_set_block(mut b_sl[0u64], 0i32, 1i32, 64i32, 1i32, 10u32)
+            rt_sim_sink_leave(mut b_sl[0u64])
+            b_sl[0u64].ring_routes.server_cmd = sc
+            assert rt_sim_sink_flush_step(mut b_sl[0u64]) == 2i32
+            let .Some((op_b, _, _)) = dual_ring_cmd_pop(sc, mut pop_buf) else { assert false; return }
+            assert op_b == wire.CMD_SET_BLOCK && wire.get_i32_le(pop_buf, 4u64) == 2i32 && wire.get_u32_le(pop_buf, 16u64) == 30u32
+            let .Some((op_c, _, _)) = dual_ring_cmd_pop(sc, mut pop_buf) else { assert false; return }
+            assert op_c == wire.CMD_SET_BLOCK && wire.get_i32_le(pop_buf, 4u64) == 1i32 && wire.get_u32_le(pop_buf, 16u64) == 10u32
+
+            // 2. Pre-existing b.pending_redstone_actions drain BEFORE s.redstone.
+            assert rt_stage_pending_redstone_action(mut b_sl[0u64], 0i32, 9i32, 64i32, 9i32, RT_REDSTONE_OP_SET, 2u8)
+            rt_sim_sink_begin()
+            rt_sim_sink_enter(mut b_sl[0u64], SIM_CMD_COALESCE)
+            assert rt_stage_pending_redstone_action(mut b_sl[0u64], 0i32, 9i32, 64i32, 9i32, RT_REDSTONE_OP_SET, 11u8)
+            rt_sim_sink_leave(mut b_sl[0u64])
+            assert rt_sim_sink_flush_step(mut b_sl[0u64]) == 2i32
+            let rrec: [u8; 20] = [0u8; 20]
+            assert dual_ring_pop(rs, mut rrec) == 20i64 && rrec[17u64] == 2u8
+            assert dual_ring_pop(rs, mut rrec) == 20i64 && rrec[17u64] == 11u8
+            assert b_sl[0u64].pending_redstone_actions.len() == 0u64
+
+            // 3. Ringless offline Coalesce rtw_drop_item does not strand pending_flush_cmds > 0.
+            let b_off: HostBridge = HostBridge.new()
+            rt_sim_sink_begin()
+            rt_sim_sink_enter(mut b_off, SIM_CMD_COALESCE)
+            let off_eid: ai.EntityId = rtw_drop_item(
+                mut b_off, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 },
+                resource.ResourceStack { key: resource.ResourceKey { bits: TLT_ORE_HASH }, amount: 3i64 },
+            )
+            assert off_eid != ai.ENTITY_NULL
+            assert rt_sim_sink_pending_count() == 0u64
+            rt_sim_sink_leave(mut b_off)
+
+            // 4. Bind world_query and bulk_net rings with queued inbound records, and queue a live C2S packet.
+            rt_world_query_refresh_cfg_key(mut b_sl[0u64], CFG_WORLD_QUERY_REQ_RING, "${wq_req}:${wq_total}")
+            rt_world_query_refresh_cfg_key(mut b_sl[0u64], CFG_WORLD_QUERY_RESP_RING, "${wq_resp}:${wq_total}")
+            rt_bulk_net_refresh_cfg_key(mut b_sl[0u64], CFG_BULK_NET_TX_RING, "${bn_tx}:${bn_total}")
+            rt_bulk_net_refresh_cfg_key(mut b_sl[0u64], CFG_BULK_NET_RX_RING, "${bn_rx}:${bn_total}")
+            assert dual_ring_push(wq_resp, [1u8, 2u8, 3u8, 4u8])
+            assert dual_ring_push(bn_rx, [5u8, 6u8, 7u8, 8u8])
+            assert raw_packet_push(pkt + wire.PACKET_C2S_OFF, 0xBEEFu64, 77u32, "keep-c2s")
+            b_sl[0u64].net_head_channel[1u64] = 0xBEEFu64
+            b_sl[0u64].net_head_since_ns[1u64] = 1u64
+            b_sl[0u64].time_ns = NET_UNREAD_DROP_NS + 10_000_000_000u64
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        let wq_resp_before: u64 = tlt_ring_used(wq_resp)
+        let bn_rx_before: u64 = tlt_ring_used(bn_rx)
+        let modes: [u8; 2] = [SIM_CMD_COALESCE, SIM_CMD_FORECAST]
+        let mi: u64 = 0u64
+        while mi < 2u64 {
+            let mode: u8 = modes[mi]
+            rt_sim_sink_begin()
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                rt_sim_sink_enter(mut b_sl[0u64], mode)
+
+                // Net.recv / rt_net_recv_with_flags / rt_net_drop_unread must not pop or drop live C2S.
+                assert rt_net_drop_unread(mut b_sl[0u64]) == 0u32
+                let nbuf: [u8; 32] = [0u8; 32]
+                assert rt_net_recv_with_flags(b_sl[0u64], 0xBEEFu64, 0u32, mut nbuf).is_none()
+
+                // world_query_bridge direct helpers + drain/flush suppressed.
+                assert rtw_wq_saved_regions_req(mut b_sl[0u64], 0i32) == 0u64
+                assert !rtw_wq_cancel(mut b_sl[0u64], 1u64)
+                assert rt_flush_pending_world_query(mut b_sl[0u64]) == 0u64
+                assert rt_drain_world_query_if_bound(mut b_sl[0u64]) == 0u32
+
+                // bulk_net_bridge drain/flush suppressed.
+                assert rt_flush_pending_bulk_net(mut b_sl[0u64]) == 0u64
+                assert rt_drain_bulk_net_if_bound(mut b_sl[0u64]) == 0u32
+
+                // rtw_player_effect does not mutate b.sim.player_effects in Forecast.
+                if mode == SIM_CMD_FORECAST {
+                    let before_eff: u64 = b_sl[0u64].sim.player_effects.len()
+                    let _pe: bool = rtw_player_effect(mut b_sl[0u64], 77u64, 0x25EA_940D_8CB5_4F62u64, 200i32, 0u8, false, true)
+                    assert b_sl[0u64].sim.player_effects.len() == before_eff
+                }
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // RuntimeHost.recv returns .None; entity_despawn returns false; mark_chunk_dirty skips sim.dirty_chunks.
+            let rbuf: [u8; 32] = [0u8; 32]
+            assert (provide { RuntimeHost(bh) } { RtHost.recv(0xBEEFu64, mut rbuf) }).is_none()
+            let transient: ai.EntityId = ai.EntityId.from_parts(9u32, RT_TRANSIENT_ENTITY_GEN)
+            assert !(provide { RuntimeWorld(bh) } { RtWorld.entity_despawn(transient) })
+            provide { RuntimeGpu(bh) } { RtGpu.mark_chunk_dirty(0i32, 0i32, 64i32, 0i32) }
+
+            // Vtable entrypoints for world_query and bulk_net fail closed without touching rings.
+            let dim4: [u8; 4] = [0u8; 4]
+            assert svc_wr_world_query(bh, 0u64, 0u32, marrow.OP_WR_SAVED_REGIONS_REQ, dim4, out_mem, 8u32) == abi_vtable.SVC_ERR_DENIED
+            let sub5: [u8; 5] = [1u8, 0u8, 0u8, 0u8, 1u8]
+            assert svc_dispatch_net_bulk(bh, 0u32, marrow.OP_NET_BULK_SUBSCRIBE, sub5, out_mem, 1u32) == 1i32
+            let sub_out: [u8; 1] = [9u8]
+            sys.SysC.msys_mem_copy(out_mem, mut sub_out)
+            assert sub_out[0u64] == 0u8
+            let poll4: [u8; 4] = [4u8, 0u8, 0u8, 0u8]
+            assert svc_dispatch_net_bulk(bh, 0u32, marrow.OP_NET_BULK_POLL, poll4, out_mem, 4u32) == 4i32
+
+            assert tlt_ring_used(wq_req) == 0u64
+            assert tlt_ring_used(wq_resp) == wq_resp_before
+            assert tlt_ring_used(bn_tx) == 0u64
+            assert tlt_ring_used(bn_rx) == bn_rx_before
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].sim.dirty_chunks.len() == 0u64
+                rt_sim_sink_leave(mut b_sl[0u64])
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            mi += 1u64
+        }
+
+        // Live C2S packet is still intact after both Coalesce and Forecast!
+        let keep_out: [u8; 32] = [0u8; 32]
+        let .Some((sender, plen)) = raw_packet_pop_channel(pkt + wire.PACKET_C2S_OFF, 0xBEEFu64, mut keep_out) else {
+            assert false
+            return
+        }
+        assert sender == 77u32 && plen == 8u32
+    }
+}

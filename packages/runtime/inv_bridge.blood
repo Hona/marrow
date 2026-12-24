@@ -612,6 +612,10 @@ pub fn rt_inv_set_slot_bridge(
     item_hash: u64,
     meta_id: u32,
 ) -> bool needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return false
+    }
     if b.ring_routes.is_dual {
         rt_inv_push_set_slot_v2(b.ring_routes.server_cmd, player_entity_id, slot_id, amount, item_hash, meta_id)
     } else {
@@ -629,6 +633,10 @@ pub fn rt_inv_set_carried_bridge(
     item_hash: u64,
     meta_id: u32,
 ) -> bool needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return false
+    }
     if b.ring_routes.is_dual {
         rt_inv_push_set_carried_v2(b.ring_routes.server_cmd, player_entity_id, amount, item_hash, meta_id)
     } else {
@@ -646,6 +654,10 @@ pub fn rt_inv_drop_item_bridge(
     item_hash: u64,
     meta_id: u32,
 ) -> bool needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return false
+    }
     if b.ring_routes.is_dual {
         rt_inv_push_drop_item_v2(b.ring_routes.server_cmd, player_entity_id, amount, item_hash, meta_id)
     } else {

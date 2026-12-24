@@ -1371,6 +1371,9 @@ pub fn rt_maybe_autosave_world_blobs(
     if core.world_borrowed_to_bridge {
         commit_bridge_live_world(mut core)
     }
+    if rt_timeline_has_active_job() {
+        return 0u32
+    }
     if !rt_has_pending_dirty_saves(core) {
         core.dirty_save_since_ns = 0u64
         return 0u32
@@ -1888,4 +1891,170 @@ pub fn rt_load_world_blobs(mut core: RuntimeCore, world_dir: str) -> u32 needs {
     }
     core.save_blobs.loaded = true
     loaded
+}
+
+/// One `(key, write_seq, bytes)` record inside a `WorldSaveBlobsSnap` slot.
+pub struct SavedBlobEntry {
+    /// Opaque `u64` blob key within the owning mod slot.
+    pub key: u64
+    /// Monotonic write sequence recorded when the blob was stored.
+    pub write_seq: u64
+    /// Independent deep copy of the blob payload bytes.
+    pub data: Vec<u8>
+}
+
+/// One non-empty or mod-bound slot captured inside a `WorldSaveBlobsSnap`.
+pub struct SavedBlobSlot {
+    /// Mod slot index (`0..255`).
+    pub slot: u32
+    /// Validated lowercase ASCII `mod_id` bound to `slot`.
+    pub mod_id: str
+    /// Monotonic slot-level write sequence.
+    pub slot_seq: u64
+    /// Cloned `(key, write_seq, bytes)` entries for this slot.
+    pub entries: Vec<SavedBlobEntry>
+}
+
+/// Compact in-memory deep copy of `WorldSaveBlobs` (only non-empty or bound slots).
+///
+/// Never touches the filesystem. Used by `SnapshotStore` (rewind) and ephemeral
+/// `run_forecast` rollback.
+pub struct WorldSaveBlobsSnap {
+    /// Captured non-empty or mod-bound slots in ascending slot order.
+    pub slots: Vec<SavedBlobSlot>
+    /// Store-wide monotonic write sequence counter at capture time.
+    pub next_write_seq: u64
+    /// Total payload and key/metadata byte footprint of `slots`.
+    pub total_bytes: u64
+}
+
+/// Computes the saturating byte footprint of cloning `blobs` into a `WorldSaveBlobsSnap`
+/// without allocating, so callers can reject snapshots above the 64 MiB cap before copying.
+@budget(max_heap_allocs: 0)
+pub fn rt_save_blobs_snapshot_bytes(blobs: WorldSaveBlobs) -> u64 {
+    let limit: u64 = wsave_slot_limit(blobs)
+    let total: u64 = 0u64
+    let s: u64 = 0u64
+    while s < limit {
+        let mid_len: u64 = blobs.mod_ids[s].len()
+        let b_len: u64 = blobs.buckets[s].len()
+        if mid_len > 0u64 || b_len > 0u64 {
+            total = std.u64.saturating_add(total, std.u64.saturating_add(16u64, mid_len))
+            let keys: [u64] = blobs.buckets[s].keys_view()
+            let ki: u64 = 0u64
+            while ki < keys.len() {
+                if blobs.buckets[s].get_view(keys[ki]) is .Some(v) {
+                    total = std.u64.saturating_add(total, std.u64.saturating_add(16u64, v.len()))
+                }
+                ki += 1u64
+            }
+        }
+        s += 1u64
+    }
+    total
+}
+
+/// Deep-clones all non-empty or mod-bound slots of `blobs` in memory with zero disk I/O.
+pub fn rt_save_blobs_clone_snapshot(blobs: WorldSaveBlobs) -> WorldSaveBlobsSnap {
+    let limit: u64 = wsave_slot_limit(blobs)
+    let slots: Vec<SavedBlobSlot> = Vec.new<SavedBlobSlot>()
+    let total: u64 = 0u64
+    let s: u64 = 0u64
+    while s < limit {
+        let mid_len: u64 = blobs.mod_ids[s].len()
+        let b_len: u64 = blobs.buckets[s].len()
+        if mid_len > 0u64 || b_len > 0u64 {
+            total = std.u64.saturating_add(total, std.u64.saturating_add(16u64, mid_len))
+            let keys: [u64] = blobs.buckets[s].keys_view()
+            let entries: Vec<SavedBlobEntry> = Vec.with_capacity<SavedBlobEntry>(keys.len())
+            let ki: u64 = 0u64
+            while ki < keys.len() {
+                let k: u64 = keys[ki]
+                if blobs.buckets[s].get_view(k) is .Some(v) {
+                    let data: Vec<u8> = sim_sink_copy_bytes(v.view_of())
+                    total = std.u64.saturating_add(total, std.u64.saturating_add(16u64, data.len()))
+                    let kseq: u64 = wsave_get_key_seq(blobs, s, k)
+                    entries.push(SavedBlobEntry { key: k, write_seq: kseq, data: move data })
+                }
+                ki += 1u64
+            }
+            slots.push(SavedBlobSlot {
+                slot: s.to_u32(),
+                mod_id: blobs.mod_ids[s].clone(),
+                slot_seq: wsave_get_slot_seq(blobs, s),
+                entries: move entries,
+            })
+        }
+        s += 1u64
+    }
+    WorldSaveBlobsSnap {
+        slots: move slots,
+        next_write_seq: blobs.next_write_seq,
+        total_bytes: total,
+    }
+}
+
+priv fn wsave_snap_has_mod_id(snap: WorldSaveBlobsSnap, mod_id: str) -> bool {
+    let i: u64 = 0u64
+    while i < snap.slots.len() {
+        if snap.slots[i].mod_id == mod_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Replaces `blobs`'s in-memory buckets with a deep copy of `snap`, preserving
+/// `bound_world_dir`, `bound_from_core_cfg`, and `failed_load_dirs`, and keeping
+/// `loaded = true` (so `Save.load_blob` never returns `-2` during `HOOK_WORLD_LOAD`).
+///
+/// When `mark_dirty` is `true` (time-travel rewind), marks every restored or cleared
+/// mod slot dirty in `dirty` so the next save persists the rewound state. When `false`
+/// (forecast rollback), leaves `dirty` untouched.
+pub fn rt_save_blobs_restore_snapshot(
+    mut blobs: WorldSaveBlobs,
+    snap: WorldSaveBlobsSnap,
+    mut dirty: save.DirtySaveTracker,
+    mark_dirty: bool,
+) {
+    let limit: u64 = wsave_slot_limit(blobs)
+    let s: u64 = 0u64
+    while s < limit {
+        let had_data: bool = blobs.buckets[s].len() > 0u64
+        let prev_mid: str = if mark_dirty && had_data && blobs.mod_ids[s].len() > 0u64 {
+            blobs.mod_ids[s].clone()
+        } else {
+            ""
+        }
+        wsave_reset_slot(mut blobs, s)
+        if mark_dirty && prev_mid.len() > 0u64 && !wsave_snap_has_mod_id(snap, prev_mid) {
+            blobs.mod_ids[s] = move prev_mid
+            let _md: bool = save.DirtySaveTracker.mark_dirty(mut dirty, s)
+        }
+        s += 1u64
+    }
+    let i: u64 = 0u64
+    while i < snap.slots.len() {
+        let idx: u64 = snap.slots[i].slot.to_u64()
+        if idx < limit {
+            blobs.mod_ids[idx] = snap.slots[i].mod_id.clone()
+            wsave_record_slot_seq(mut blobs, idx, snap.slots[i].slot_seq)
+            let ei: u64 = 0u64
+            while ei < snap.slots[i].entries.len() {
+                let k: u64 = snap.slots[i].entries[ei].key
+                let kseq: u64 = snap.slots[i].entries[ei].write_seq
+                let data: Vec<u8> = sim_sink_copy_bytes(snap.slots[i].entries[ei].data.view_of())
+                blobs.buckets[idx].insert(k, move data)
+                wsave_record_key_seq(mut blobs, idx, k, kseq)
+                ei += 1u64
+            }
+            if mark_dirty && snap.slots[i].mod_id.len() > 0u64 {
+                let _md: bool = save.DirtySaveTracker.mark_dirty(mut dirty, idx)
+            }
+        }
+        i += 1u64
+    }
+    blobs.next_write_seq = snap.next_write_seq
+    blobs.loaded = true
 }

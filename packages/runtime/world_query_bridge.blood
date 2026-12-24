@@ -219,6 +219,9 @@ pub fn rt_world_query_state_new() -> WorldQueryState {
 }
 
 priv fn wq_is_server_allowed(b: HostBridge) -> bool needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return false
+    }
     if (b.sim.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
         return false
     }
@@ -1261,6 +1264,9 @@ priv fn wq_refresh_cfg_in(mut st: WorldQueryState, key: str, val: str) {
 
 /// Drains `marrow.world_query_resp_ring` when allocated and bound (zero-alloc when unused).
 pub fn rt_drain_world_query_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return 0u32
+    }
     let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
         return 0u32
     }
@@ -1282,6 +1288,9 @@ pub fn rt_drain_world_query_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC 
 
 /// Flushes queued `MWQ1` control and query records into `marrow.world_query_req_ring` (zero-alloc when unused).
 pub fn rt_flush_pending_world_query(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return 0u64
+    }
     let .Some(bx) = std.mem.take<Option<std.Box<WorldQueryState>>>(mut b.world_query) else {
         return 0u64
     }
@@ -1522,6 +1531,15 @@ priv fn svc_wr_world_query(
     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     defer rt_box_put<HostBridge>(bh, move b_bx)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].sim_cmd_mode != SIM_CMD_LIVE {
+        if op != marrow.OP_WR_WORLD_QUERY_POLL
+            && op != marrow.OP_WR_WORLD_QUERY_TAKE
+            && op != marrow.OP_WR_TERRAIN_PREVIEW_INFO
+        {
+            rt_sim_sink_note_suppressed(b_sl[0u64].sim_sink_handle)
+        }
+        return abi_vtable.SVC_ERR_DENIED
+    }
     if !wq_is_server_allowed(b_sl[0u64]) {
         return abi_vtable.SVC_ERR_DENIED
     }

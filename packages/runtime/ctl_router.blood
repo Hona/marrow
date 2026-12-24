@@ -459,7 +459,7 @@ priv fn rt_dispatch_ctl(
         || key == "marrow.ctl.sim.flush_step"
         || key == "marrow.ctl.sim.skip_catchup"
     {
-        return CTL_ERR_UNSUPPORTED
+        return rt_timeline_dispatch_ctl(mut core, key, payload)
     }
 
     // =========================================================================
@@ -601,7 +601,7 @@ priv fn rt_query_ext(
     // QUERY_TIMELINE_ACTION returns 0 when the UI action queue is empty.
     // =========================================================================
     if kind == QUERY_TIMELINE_JSON {
-        return QUERY_STATUS_UNAVAILABLE
+        return rt_timeline_query_json(core, out_ptr, out_len)
     }
     if kind == QUERY_TIMELINE_ACTION {
         return 0i64
@@ -660,7 +660,7 @@ priv fn rt_apply_feature_cfg(
     // Keys: marrow.catchup.mode.
     // =========================================================================
     if key == "marrow.catchup.mode" {
-        return .Some(CTL_ERR_UNSUPPORTED)
+        return .Some(rt_timeline_set_catchup_mode(_val))
     }
 
     // =========================================================================
@@ -736,6 +736,7 @@ priv fn rt_shutdown_ext_slots() needs { RtC } {
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Drop and zero SLOT_TIMELINE and SLOT_SIM_SINK when allocated.
     // =========================================================================
+    rt_timeline_reset()
 
     // =========================================================================
     // [SECTION: MOD] - Shutdown reset for /mod command and notice state.

@@ -1,0 +1,1873 @@
+namespace runtime
+
+// Lazily boxed command coalescing sink and dry-run undo log (`SLOT_SIM_SINK = 12`).
+//
+// In `SIM_CMD_LIVE` (`0`), callers branch on `b.sim_cmd_mode != SIM_CMD_LIVE` and
+// never touch this module or `SLOT_SIM_SINK` (zero allocations, zero slot reads).
+//
+// In `SIM_CMD_COALESCE` (`1`), outbound server/sideband commands are folded into
+// bounded, heap-backed tables so a 576,000-tick catch-up cannot overflow the
+// 64 KiB `serverCmd` ring. `rt_sim_sink_flush_step` drains at most 512 records
+// and 48 KiB per call in strict dependency order:
+//   0. `CMD_COMPONENT_INTERN` (deduped by `meta_id`)
+//   1. `CMD_STORAGE_TRANSFER` extractions (`delta < 0`)
+//   2. `CMD_STORAGE_TRANSFER` insertions (`delta > 0`)
+//   3. `CMD_SET_BLOCK` (last-write-wins; drops `A -> B -> A` when pre-loop state is known)
+//   4. `CMD_DROP_ITEMS` (up to 256 distinct stacks, chunked `<= 256` items/record)
+//   5. `CMD_MARK_SECTION_DIRTY` / `CMD_DIRTY_CHUNK` (deduped, routed to `client_cmd`)
+//   6. `CMD_CHUNK_FORCE` (last-write-wins by `(dim, cx, cz)`)
+//   7. `MRS1` redstone actions (last-write-wins by `(dim, x, y, z, op)`)
+//
+// In `SIM_CMD_FORECAST` (`2`), all outbound commands are suppressed and the first
+// pre-mutation `world_mirror` block, redstone override, and port-slot values are
+// recorded so rollback leaves the live mirror untouched.
+
+/// Maximum records pushed by a single `marrow.ctl.sim.flush_step` call.
+pub const SIM_FLUSH_MAX_RECORDS: u64 = 512u64
+
+/// Maximum framed ring bytes pushed by a single `marrow.ctl.sim.flush_step` call (48 KiB).
+/// A single oversized `CMD_COMPONENT_INTERN` (up to `wire.CMD_MAX_PAYLOAD_BYTES`) is still
+/// allowed alone when `pushed == 0` and the destination ring has room, avoiding deadlock.
+pub const SIM_FLUSH_MAX_BYTES: u64 = 49_152u64
+
+/// Maximum distinct `(dim, block_pos, key_bits)` stacks aggregated for `CMD_DROP_ITEMS`.
+/// Once full, new distinct drops return `false` (`ENTITY_NULL`) so mods retain overflow.
+pub const SIM_DROP_MAX_DISTINCT: u64 = 256u64
+
+/// Maximum item count emitted in a single flushed `CMD_DROP_ITEMS` record.
+/// Matches the host's 256-entity-per-drop cap even for unstackable (`maxStack == 1`) items.
+pub const SIM_DROP_CHUNK_MAX: u64 = 256u64
+
+/// Maximum aggregated item count kept for one distinct `CMD_DROP_ITEMS` key (`256 * 64`).
+/// Further drops for that key return `false` (`ENTITY_NULL`) so mods retain overflow.
+pub const SIM_DROP_MAX_PER_STACK: u64 = 16_384u64
+
+/// Return code from `rt_sim_sink_flush_step` when records remain queued but the target
+/// ring cannot accept even one record yet (caller should drain the ring and retry).
+pub const SIM_FLUSH_ERR_RING_FULL: i32 = -5i32
+
+/// Return code from `rt_sim_sink_flush_step` when records remain queued and no destination
+/// command ring is bound.
+pub const SIM_FLUSH_ERR_NO_RING: i32 = -6i32
+
+priv const SIM_STORAGE_HDR_BYTES: u64 = 40u64
+priv const SIM_STORAGE_FLAG_SIMULATE: u16 = 1u16
+priv const SIM_DROP_HDR_BYTES: u64 = 16u64
+priv const SIM_DROP_ENTRY_BYTES: u64 = 16u64
+priv const SIM_BLOCK_BATCH_DUAL_HDR: u64 = 16u64
+priv const SIM_BLOCK_BATCH_LEGACY_HDR: u64 = 8u64
+priv const SIM_BLOCK_BATCH_ENTRY_BYTES: u64 = 16u64
+priv const SIM_REDSTONE_REC_BYTES: u64 = 20u64
+priv const SIM_DIRTY_MAX_ENTRIES: u64 = 16_384u64
+priv const SIM_REDSTONE_MAX_ENTRIES: u64 = 16_384u64
+priv const SIM_SET_BLOCK_MAX_ENTRIES: u64 = 262_144u64
+priv const SIM_STORAGE_MAX_ENTRIES: u64 = 65_536u64
+priv const SIM_I64_MAX: i64 = 9_223_372_036_854_775_807i64
+priv const SIM_I64_MIN: i64 = -9_223_372_036_854_775_807i64 - 1i64
+priv const SIM_I32_MAX_U64: u64 = 2_147_483_647u64
+
+/// Snapshot of `SimCmdSink` counters for receipts and diagnostics.
+@derive(Copy, Eq)
+pub struct SimSinkStats {
+    /// Total commands intercepted by the sink since the last clear.
+    pub intercepted: u64
+    /// Total commands folded into coalescing tables since the last clear.
+    pub coalesced: u64
+    /// Total commands suppressed or blocked since the last clear.
+    pub suppressed: u64
+    /// Total output records flushed out of the sink since the last clear.
+    pub flushed: u64
+    /// Total dropped item units accepted since the last clear.
+    pub dropped_items: u64
+    /// Monotonic counter incremented on real block, storage-transfer, or item-drop changes.
+    pub mutation_seq: u64
+    /// Remaining output records awaiting `marrow.ctl.sim.flush_step`.
+    pub pending_records: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SimBlockKey {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@derive(Copy, Eq)
+priv struct SimBlockEntry {
+    pub key: SimBlockKey
+    pub state_id: u32
+    pub orig_state: u32
+    pub has_orig: bool
+}
+
+@derive(Copy, Eq)
+priv struct SimBlockUndo {
+    pub key: SimBlockKey
+    pub old_state: u32
+}
+
+@derive(Copy, Eq)
+priv struct SimRedstoneUndo {
+    pub key: SimBlockKey
+    pub had_prev: bool
+    pub prev_power: u8
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SimPortSlotKey {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub face: u8
+    pub slot: u16
+}
+
+@derive(Copy, Eq)
+priv struct SimPortSlotUndo {
+    pub key: SimPortSlotKey
+    pub prev: world_mirror.PortSlotDesc
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SimStorageKey {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub face: u8
+    pub mode_flags: u8
+    pub flags: u16
+    pub meta_id: u32
+    pub id_hash: u64
+}
+
+priv struct SimStorageEntry {
+    pub key: SimStorageKey
+    pub delta: i64
+    pub player_entity_id: u64
+    pub id_bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SimDropKey {
+    pub dim_u16: u16
+    pub pos64: u64
+    pub key_bits: u64
+}
+
+@derive(Copy, Eq)
+priv struct SimDropEntry {
+    pub key: SimDropKey
+    pub remaining: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SimDirtyKey {
+    pub opcode: u16
+    pub flags: u16
+    pub dim: i32
+    pub sx: i32
+    pub sy: i32
+    pub sz: i32
+}
+
+@derive(Copy, Eq)
+priv struct SimDirtyEntry {
+    pub opcode: u16
+    pub flags: u16
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SimChunkKey {
+    pub dim: i32
+    pub cx: i32
+    pub cz: i32
+}
+
+@derive(Copy, Eq)
+priv struct SimChunkEntry {
+    pub key: SimChunkKey
+    pub force: u8
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SimRedstoneKey {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub op: u8
+}
+
+priv struct SimInternEntry {
+    pub meta_id: u32
+    pub payload: Vec<u8>
+}
+
+/// Heap-backed coalescing sink and dry-run undo store stored in `SLOT_SIM_SINK` (`12`).
+pub struct SimCmdSink {
+    priv interns: Vec<SimInternEntry>
+    priv intern_idx: Map<u32, u64>
+    priv intern_bytes: u64
+    priv intern_cursor: u64
+
+    priv storage: Vec<SimStorageEntry>
+    priv storage_idx: Map<SimStorageKey, u64>
+    priv storage_ext_cursor: u64
+    priv storage_ins_cursor: u64
+
+    priv blocks: Vec<SimBlockEntry>
+    priv block_idx: Map<SimBlockKey, u64>
+    priv block_orig: Map<SimBlockKey, u32>
+    priv block_cursor: u64
+
+    priv drops: Vec<SimDropEntry>
+    priv drop_idx: Map<SimDropKey, u64>
+    priv drop_cursor: u64
+
+    priv dirty: Vec<SimDirtyEntry>
+    priv dirty_idx: Map<SimDirtyKey, u64>
+    priv dirty_cursor: u64
+
+    priv chunk_forces: Vec<SimChunkEntry>
+    priv chunk_force_idx: Map<SimChunkKey, u64>
+    priv chunk_force_cursor: u64
+
+    priv redstone: Vec<PendingRedstoneAction>
+    priv redstone_idx: Map<SimRedstoneKey, u64>
+    priv redstone_cursor: u64
+
+    priv block_undo: Vec<SimBlockUndo>
+    priv block_undo_idx: Map<SimBlockKey, u64>
+    priv redstone_undo: Vec<SimRedstoneUndo>
+    priv redstone_undo_idx: Map<SimBlockKey, u64>
+    priv port_slot_undo: Vec<SimPortSlotUndo>
+    priv port_slot_undo_idx: Map<SimPortSlotKey, u64>
+
+    priv cmds_intercepted: u64
+    priv cmds_coalesced: u64
+    priv cmds_suppressed: u64
+    priv cmds_flushed: u64
+    priv drops_total_items: u64
+    priv mutation_seq: u64
+}
+
+/// Constructs an empty `SimCmdSink` with zero pre-allocated buffers.
+pub fn SimCmdSink.new() -> SimCmdSink {
+    SimCmdSink {
+        interns: Vec.new<SimInternEntry>(),
+        intern_idx: Map.new<u32, u64>(),
+        intern_bytes: 0u64,
+        intern_cursor: 0u64,
+        storage: Vec.new<SimStorageEntry>(),
+        storage_idx: Map.new<SimStorageKey, u64>(),
+        storage_ext_cursor: 0u64,
+        storage_ins_cursor: 0u64,
+        blocks: Vec.new<SimBlockEntry>(),
+        block_idx: Map.new<SimBlockKey, u64>(),
+        block_orig: Map.new<SimBlockKey, u32>(),
+        block_cursor: 0u64,
+        drops: Vec.new<SimDropEntry>(),
+        drop_idx: Map.new<SimDropKey, u64>(),
+        drop_cursor: 0u64,
+        dirty: Vec.new<SimDirtyEntry>(),
+        dirty_idx: Map.new<SimDirtyKey, u64>(),
+        dirty_cursor: 0u64,
+        chunk_forces: Vec.new<SimChunkEntry>(),
+        chunk_force_idx: Map.new<SimChunkKey, u64>(),
+        chunk_force_cursor: 0u64,
+        redstone: Vec.new<PendingRedstoneAction>(),
+        redstone_idx: Map.new<SimRedstoneKey, u64>(),
+        redstone_cursor: 0u64,
+        block_undo: Vec.new<SimBlockUndo>(),
+        block_undo_idx: Map.new<SimBlockKey, u64>(),
+        redstone_undo: Vec.new<SimRedstoneUndo>(),
+        redstone_undo_idx: Map.new<SimBlockKey, u64>(),
+        port_slot_undo: Vec.new<SimPortSlotUndo>(),
+        port_slot_undo_idx: Map.new<SimPortSlotKey, u64>(),
+        cmds_intercepted: 0u64,
+        cmds_coalesced: 0u64,
+        cmds_suppressed: 0u64,
+        cmds_flushed: 0u64,
+        drops_total_items: 0u64,
+        mutation_seq: 0u64,
+    }
+}
+
+priv fn sim_sink_copy_bytes(src: [u8]) -> Vec<u8> {
+    if src.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    buf.push_bytes(src)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_sink_unpack_block_pos(key: u64) -> (i32, i32, i32) {
+    let rx: u64 = (key >> 38u64) & 0x3FF_FFFFu64
+    let x: i32 = if rx >= 0x200_0000u64 { (rx.to_i64() - 0x400_0000i64).to_i32() } else { rx.to_i32() }
+    let rz: u64 = (key >> 12u64) & 0x3FF_FFFFu64
+    let z: i32 = if rz >= 0x200_0000u64 { (rz.to_i64() - 0x400_0000i64).to_i32() } else { rz.to_i32() }
+    let ry: u64 = key & 0xFFFu64
+    let y: i32 = if ry >= 0x800u64 { (ry.to_i64() - 0x1000i64).to_i32() } else { ry.to_i32() }
+    (x, y, z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_sink_checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a > SIM_I64_MAX - b {
+        .None
+    } else if b < 0i64 && a < SIM_I64_MIN - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_sink_framed_cmd_bytes(payload_len: u64) -> u64 {
+    std.u64.saturating_add(DUAL_RING_PREFIX_BYTES + wire.CMD_HEADER_BYTES, payload_len)
+}
+
+priv fn sim_sink_ensure_slot() -> u64 needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_SIM_SINK)
+    if h != 0u64 {
+        return h
+    }
+    let nh: u64 = rt_slot_new<SimCmdSink>(SimCmdSink.new())
+    RtC.mrt_slot_set(SLOT_SIM_SINK, nh)
+    nh
+}
+
+priv fn sim_sink_clear_queues(mut s: SimCmdSink) {
+    s.interns.clear()
+    s.intern_idx.clear()
+    s.intern_bytes = 0u64
+    s.intern_cursor = 0u64
+
+    s.storage.clear()
+    s.storage_idx.clear()
+    s.storage_ext_cursor = 0u64
+    s.storage_ins_cursor = 0u64
+
+    s.blocks.clear()
+    s.block_idx.clear()
+    s.block_orig.clear()
+    s.block_cursor = 0u64
+
+    s.drops.clear()
+    s.drop_idx.clear()
+    s.drop_cursor = 0u64
+
+    s.dirty.clear()
+    s.dirty_idx.clear()
+    s.dirty_cursor = 0u64
+
+    s.chunk_forces.clear()
+    s.chunk_force_idx.clear()
+    s.chunk_force_cursor = 0u64
+
+    s.redstone.clear()
+    s.redstone_idx.clear()
+    s.redstone_cursor = 0u64
+}
+
+priv fn sim_sink_clear_undo(mut s: SimCmdSink) {
+    s.block_undo.clear()
+    s.block_undo_idx.clear()
+    s.redstone_undo.clear()
+    s.redstone_undo_idx.clear()
+    s.port_slot_undo.clear()
+    s.port_slot_undo_idx.clear()
+}
+
+priv fn sim_sink_clear_all(mut s: SimCmdSink) {
+    sim_sink_clear_queues(mut s)
+    sim_sink_clear_undo(mut s)
+    s.cmds_intercepted = 0u64
+    s.cmds_coalesced = 0u64
+    s.cmds_suppressed = 0u64
+    s.cmds_flushed = 0u64
+    s.drops_total_items = 0u64
+    s.mutation_seq = 0u64
+}
+
+priv fn sim_sink_compact_if_flushing(mut s: SimCmdSink) {
+    if s.intern_cursor > 0u64 {
+        let rem: Vec<SimInternEntry> = Vec.new<SimInternEntry>()
+        s.intern_idx.clear()
+        let bytes: u64 = 0u64
+        let i: u64 = s.intern_cursor
+        while i < s.interns.len() {
+            let e: SimInternEntry = std.mem.replace<SimInternEntry>(
+                mut s.interns[i],
+                SimInternEntry { meta_id: 0u32, payload: Vec.new<u8>() },
+            )
+            bytes = std.u64.saturating_add(bytes, e.payload.len())
+            s.intern_idx.insert(e.meta_id, rem.len())
+            rem.push(move e)
+            i += 1u64
+        }
+        s.interns = move rem
+        s.intern_bytes = bytes
+        s.intern_cursor = 0u64
+    }
+    if s.storage_ext_cursor > 0u64 || s.storage_ins_cursor > 0u64 {
+        let rem: Vec<SimStorageEntry> = Vec.new<SimStorageEntry>()
+        s.storage_idx.clear()
+        let i: u64 = 0u64
+        while i < s.storage.len() {
+            let d: i64 = s.storage[i].delta
+            let keep: bool = (d < 0i64 && i >= s.storage_ext_cursor)
+                || (d > 0i64 && i >= s.storage_ins_cursor)
+            if keep {
+                let e: SimStorageEntry = std.mem.replace<SimStorageEntry>(
+                    mut s.storage[i],
+                    SimStorageEntry {
+                        key: SimStorageKey {
+                            dim: 0i32, x: 0i32, y: 0i32, z: 0i32,
+                            face: 0u8, mode_flags: 0u8, flags: 0u16,
+                            meta_id: 0u32, id_hash: 0u64,
+                        },
+                        delta: 0i64,
+                        player_entity_id: 0u64,
+                        id_bytes: Vec.new<u8>(),
+                    },
+                )
+                if !s.storage_idx.contains(e.key) {
+                    s.storage_idx.insert(e.key, rem.len())
+                }
+                rem.push(move e)
+            }
+            i += 1u64
+        }
+        s.storage = move rem
+        s.storage_ext_cursor = 0u64
+        s.storage_ins_cursor = 0u64
+    }
+    if s.block_cursor > 0u64 {
+        let rem: Vec<SimBlockEntry> = Vec.new<SimBlockEntry>()
+        s.block_idx.clear()
+        s.block_orig.clear()
+        let i: u64 = s.block_cursor
+        while i < s.blocks.len() {
+            let e: SimBlockEntry = s.blocks[i]
+            if !e.has_orig || e.state_id != e.orig_state {
+                s.block_idx.insert(e.key, rem.len())
+                if e.has_orig {
+                    s.block_orig.insert(e.key, e.orig_state)
+                }
+                rem.push(e)
+            }
+            i += 1u64
+        }
+        s.blocks = move rem
+        s.block_cursor = 0u64
+    }
+    if s.drop_cursor > 0u64 {
+        let rem: Vec<SimDropEntry> = Vec.new<SimDropEntry>()
+        s.drop_idx.clear()
+        let i: u64 = s.drop_cursor
+        while i < s.drops.len() {
+            let e: SimDropEntry = s.drops[i]
+            if e.remaining > 0u64 {
+                s.drop_idx.insert(e.key, rem.len())
+                rem.push(e)
+            }
+            i += 1u64
+        }
+        s.drops = move rem
+        s.drop_cursor = 0u64
+    }
+    if s.dirty_cursor > 0u64 {
+        let rem: Vec<SimDirtyEntry> = Vec.new<SimDirtyEntry>()
+        s.dirty_idx.clear()
+        let i: u64 = s.dirty_cursor
+        while i < s.dirty.len() {
+            let e: SimDirtyEntry = s.dirty[i]
+            let dk: SimDirtyKey = if e.opcode == wire.CMD_DIRTY_CHUNK {
+                SimDirtyKey { opcode: e.opcode, flags: e.flags, dim: e.dim, sx: e.x >> 4i32, sy: e.y >> 4i32, sz: e.z >> 4i32 }
+            } else {
+                SimDirtyKey { opcode: e.opcode, flags: e.flags, dim: e.dim, sx: e.x, sy: e.y, sz: e.z }
+            }
+            s.dirty_idx.insert(dk, rem.len())
+            rem.push(e)
+            i += 1u64
+        }
+        s.dirty = move rem
+        s.dirty_cursor = 0u64
+    }
+    if s.chunk_force_cursor > 0u64 {
+        let rem: Vec<SimChunkEntry> = Vec.new<SimChunkEntry>()
+        s.chunk_force_idx.clear()
+        let i: u64 = s.chunk_force_cursor
+        while i < s.chunk_forces.len() {
+            let e: SimChunkEntry = s.chunk_forces[i]
+            s.chunk_force_idx.insert(e.key, rem.len())
+            rem.push(e)
+            i += 1u64
+        }
+        s.chunk_forces = move rem
+        s.chunk_force_cursor = 0u64
+    }
+    if s.redstone_cursor > 0u64 {
+        let rem: Vec<PendingRedstoneAction> = Vec.new<PendingRedstoneAction>()
+        s.redstone_idx.clear()
+        let i: u64 = s.redstone_cursor
+        while i < s.redstone.len() {
+            let e: PendingRedstoneAction = s.redstone[i]
+            s.redstone_idx.insert(SimRedstoneKey { dim: e.dim, x: e.x, y: e.y, z: e.z, op: e.op }, rem.len())
+            rem.push(e)
+            i += 1u64
+        }
+        s.redstone = move rem
+        s.redstone_cursor = 0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_sink_pending_count_inner(s: SimCmdSink) -> u64 {
+    let total: u64 = 0u64
+    if s.intern_cursor < s.interns.len() {
+        total = std.u64.saturating_add(total, s.interns.len() - s.intern_cursor)
+    }
+    let si: u64 = s.storage_ext_cursor
+    while si < s.storage.len() {
+        if s.storage[si].delta < 0i64 {
+            total = std.u64.saturating_add(total, 1u64)
+        }
+        si += 1u64
+    }
+    let sj: u64 = s.storage_ins_cursor
+    while sj < s.storage.len() {
+        if s.storage[sj].delta > 0i64 {
+            total = std.u64.saturating_add(total, 1u64)
+        }
+        sj += 1u64
+    }
+    let bi: u64 = s.block_cursor
+    while bi < s.blocks.len() {
+        let e: SimBlockEntry = s.blocks[bi]
+        if !e.has_orig || e.state_id != e.orig_state {
+            total = std.u64.saturating_add(total, 1u64)
+        }
+        bi += 1u64
+    }
+    let di: u64 = s.drop_cursor
+    while di < s.drops.len() {
+        let rem: u64 = s.drops[di].remaining
+        if rem > 0u64 {
+            let chunks: u64 = (rem - 1u64) / SIM_DROP_CHUNK_MAX + 1u64
+            total = std.u64.saturating_add(total, chunks)
+        }
+        di += 1u64
+    }
+    if s.dirty_cursor < s.dirty.len() {
+        total = std.u64.saturating_add(total, s.dirty.len() - s.dirty_cursor)
+    }
+    if s.chunk_force_cursor < s.chunk_forces.len() {
+        total = std.u64.saturating_add(total, s.chunk_forces.len() - s.chunk_force_cursor)
+    }
+    if s.redstone_cursor < s.redstone.len() {
+        total = std.u64.saturating_add(total, s.redstone.len() - s.redstone_cursor)
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_sink_is_cosmetic_opcode(opcode: u16) -> bool {
+    opcode == wire.CMD_SOUND
+        || opcode == wire.CMD_SERVER_SOUND
+        || opcode == wire.CMD_PLAY_SOUND_OGG
+        || opcode == wire.CMD_PARTICLE_BATCH
+        || opcode == wire.CMD_CHAT
+        || opcode == wire.CMD_CLIPBOARD
+        || opcode == wire.CMD_CURSOR
+        || opcode == wire.CMD_INPUT_WRITE
+        || opcode == wire.CMD_NET_SEND
+        || opcode == wire.CMD_EFFECT_SYNC
+        || opcode == wire.CMD_ENTITY_SYNC
+        || opcode == wire.CMD_APPLY_DAMAGE
+        || opcode == wire.CMD_ACT
+        || opcode == wire.CMD_BAKE_ICON
+        || opcode == wire.CMD_SELECT_HOTBAR
+        || opcode == wire.CMD_SYNTH_MOUSE
+        || opcode == wire.CMD_SYNTH_KEY
+        || opcode == wire.CMD_GRANT_ADVANCEMENT
+        || opcode == wire.CMD_ADD_STAT
+        || opcode == wire.CMD_ENTITY_DESPAWN
+        || opcode == wire.CMD_MRHI_SUBMIT
+        || opcode == wire.CMD_MRHI_RESOURCE
+        || opcode == wire.CMD_WORLD_MIRROR_SYNC
+        || opcode == wire.CMD_PORT_MIRROR_SYNC
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_sink_is_coalesced_opcode(opcode: u16) -> bool {
+    opcode == wire.CMD_SET_BLOCK
+        || opcode == wire.CMD_BLOCK_BATCH
+        || opcode == wire.CMD_MARK_SECTION_DIRTY
+        || opcode == wire.CMD_DIRTY_CHUNK
+        || opcode == wire.CMD_STORAGE_TRANSFER
+        || opcode == wire.CMD_DROP_ITEMS
+        || opcode == wire.CMD_COMPONENT_INTERN
+        || opcode == wire.CMD_CHUNK_FORCE
+}
+
+/// Returns `true` when `opcode` is accepted (coalesced or cosmetically suppressed) while
+/// `HostBridge.sim_cmd_mode != SIM_CMD_LIVE`, or `false` for blocked/player-mutating opcodes.
+@budget(max_heap_allocs: 0)
+pub fn rt_sim_sink_has_space(opcode: u16) -> bool {
+    sim_sink_is_coalesced_opcode(opcode) || sim_sink_is_cosmetic_opcode(opcode)
+}
+
+priv fn sim_sink_put_block(mut s: SimCmdSink, key: SimBlockKey, state_id: u32) -> bool {
+    if s.block_idx.lookup(key) is .Some(idx) {
+        if s.blocks[idx].state_id != state_id {
+            s.blocks[idx].state_id = state_id
+            s.mutation_seq = std.u64.saturating_add(s.mutation_seq, 1u64)
+        }
+        s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
+        return true
+    }
+    if s.blocks.len() >= SIM_SET_BLOCK_MAX_ENTRIES {
+        return false
+    }
+    let orig_opt: Option<u32> = s.block_orig.lookup(key)
+    let has_orig: bool = orig_opt.is_some()
+    let orig_state: u32 = orig_opt ?? 0u32
+    if !has_orig || state_id != orig_state {
+        s.mutation_seq = std.u64.saturating_add(s.mutation_seq, 1u64)
+    }
+    let idx: u64 = s.blocks.len()
+    s.blocks.push(SimBlockEntry { key, state_id, orig_state, has_orig })
+    s.block_idx.insert(key, idx)
+    s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
+    true
+}
+
+priv fn sim_sink_handle_set_block(mut s: SimCmdSink, mode: u8, is_dual: bool, payload: [u8]) -> bool {
+    let dim: i32 = 0i32
+    let x: i32 = 0i32
+    let y: i32 = 0i32
+    let z: i32 = 0i32
+    let state_id: u32 = 0u32
+    if is_dual {
+        if payload.len() < 20u64 {
+            return false
+        }
+        dim = wire.get_i32_le(payload, 0u64)
+        x = wire.get_i32_le(payload, 4u64)
+        y = wire.get_i32_le(payload, 8u64)
+        z = wire.get_i32_le(payload, 12u64)
+        state_id = wire.get_u32_le(payload, 16u64)
+    } else {
+        if payload.len() < 16u64 {
+            return false
+        }
+        x = wire.get_i32_le(payload, 0u64)
+        y = wire.get_i32_le(payload, 4u64)
+        z = wire.get_i32_le(payload, 8u64)
+        state_id = wire.get_u32_le(payload, 12u64)
+    }
+    if mode == SIM_CMD_FORECAST {
+        // `rtw_set_block` already records `block_undo` and bumps `mutation_seq` on loaded
+        // mirror edits; for direct callers without a recorded undo entry, bump `mutation_seq`.
+        let key: SimBlockKey = SimBlockKey { dim, x, y, z }
+        if !s.block_undo_idx.contains(key) {
+            s.mutation_seq = std.u64.saturating_add(s.mutation_seq, 1u64)
+        }
+        s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+        return true
+    }
+    sim_sink_put_block(mut s, SimBlockKey { dim, x, y, z }, state_id)
+}
+
+priv fn sim_sink_handle_block_batch(mut s: SimCmdSink, mode: u8, is_dual: bool, payload: [u8]) -> bool {
+    let hdr: u64 = if is_dual { SIM_BLOCK_BATCH_DUAL_HDR } else { SIM_BLOCK_BATCH_LEGACY_HDR }
+    if payload.len() < hdr {
+        return false
+    }
+    let dim: i32 = if is_dual { wire.get_i32_le(payload, 0u64) } else { 0i32 }
+    let count: u64 = if is_dual {
+        wire.get_u32_le(payload, 4u64).to_u64()
+    } else {
+        wire.get_u32_le(payload, 0u64).to_u64()
+    }
+    let rem: u64 = payload.len() - hdr
+    if count > rem / SIM_BLOCK_BATCH_ENTRY_BYTES || count * SIM_BLOCK_BATCH_ENTRY_BYTES != rem {
+        return false
+    }
+    if mode == SIM_CMD_FORECAST {
+        if count > 0u64 {
+            s.mutation_seq = std.u64.saturating_add(s.mutation_seq, 1u64)
+        }
+        s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+        return true
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = hdr + i * SIM_BLOCK_BATCH_ENTRY_BYTES
+        let pos64: u64 = wire.get_u64_le(payload, off)
+        let state_id: u32 = wire.get_u32_le(payload, off + 8u64)
+        let (x, y, z): (i32, i32, i32) = sim_sink_unpack_block_pos(pos64)
+        if !sim_sink_put_block(mut s, SimBlockKey { dim, x, y, z }, state_id) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sim_sink_handle_intern(mut s: SimCmdSink, mode: u8, payload: [u8]) -> bool {
+    if payload.len() < 16u64 || payload.len() > wire.CMD_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    if mode == SIM_CMD_FORECAST {
+        s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+        return true
+    }
+    let meta_id: u32 = wire.get_u32_le(payload, 0u64)
+    if s.intern_idx.lookup(meta_id) is .Some(idx) {
+        if std.bytes.eq(s.interns[idx].payload.view_of(), payload) {
+            s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
+            return true
+        }
+        return false
+    }
+    if s.interns.len() >= marrow.COMPONENT_INTERN_MAX_PENDING
+        || s.intern_bytes > marrow.COMPONENT_INTERN_MAX_PENDING_BYTES
+        || payload.len() > marrow.COMPONENT_INTERN_MAX_PENDING_BYTES - s.intern_bytes
+    {
+        return false
+    }
+    let copied: Vec<u8> = sim_sink_copy_bytes(payload)
+    let idx: u64 = s.interns.len()
+    s.intern_bytes += copied.len()
+    s.interns.push(SimInternEntry { meta_id, payload: move copied })
+    s.intern_idx.insert(meta_id, idx)
+    s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
+    true
+}
+
+priv fn sim_sink_find_storage(s: SimCmdSink, key: SimStorageKey, id_bytes: [u8]) -> Option<u64> {
+    let .Some(first) = s.storage_idx.lookup(key) else {
+        return .None
+    }
+    if std.bytes.eq(s.storage[first].id_bytes.view_of(), id_bytes) {
+        return .Some(first)
+    }
+    // Collision-safe fallback when two distinct item IDs share the same 64-bit hash.
+    let i: u64 = first + 1u64
+    while i < s.storage.len() {
+        if s.storage[i].key == key && std.bytes.eq(s.storage[i].id_bytes.view_of(), id_bytes) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sim_sink_handle_storage(mut s: SimCmdSink, mode: u8, flags: u16, payload: [u8]) -> bool {
+    if payload.len() < SIM_STORAGE_HDR_BYTES || payload.len() > wire.CMD_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let dim: i32 = wire.get_i32_le(payload, 0u64)
+    let x: i32 = wire.get_i32_le(payload, 4u64)
+    let y: i32 = wire.get_i32_le(payload, 8u64)
+    let z: i32 = wire.get_i32_le(payload, 12u64)
+    let face: u8 = payload[16u64]
+    let mode_flags: u8 = payload[17u64]
+    let id_len: u64 = wire.get_u16_le(payload, 18u64).to_u64()
+    let meta_id: u32 = wire.get_u32_le(payload, 20u64)
+    let delta: i64 = wire.get_i64_le(payload, 24u64)
+    let player_eid: u64 = wire.get_u64_le(payload, 32u64)
+    if SIM_STORAGE_HDR_BYTES + id_len != payload.len() {
+        return false
+    }
+    if ((mode_flags.to_u16() | flags) & SIM_STORAGE_FLAG_SIMULATE) != 0u16 || delta == 0i64 {
+        s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+        return true
+    }
+    if mode == SIM_CMD_FORECAST {
+        s.mutation_seq = std.u64.saturating_add(s.mutation_seq, 1u64)
+        s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+        return true
+    }
+    let id_slice: [u8] = payload[SIM_STORAGE_HDR_BYTES..payload.len()]
+    let id_hash: u64 = std.hash.xxh64(id_slice, 0u64)
+    let key: SimStorageKey = SimStorageKey {
+        dim, x, y, z, face, mode_flags, flags, meta_id, id_hash,
+    }
+    if sim_sink_find_storage(s, key, id_slice) is .Some(idx) {
+        let .Some(sum) = sim_sink_checked_add_i64(s.storage[idx].delta, delta) else {
+            return false
+        }
+        s.storage[idx].delta = sum
+        if player_eid != 0u64 {
+            s.storage[idx].player_entity_id = player_eid
+        }
+        s.mutation_seq = std.u64.saturating_add(s.mutation_seq, 1u64)
+        s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
+        return true
+    }
+    if s.storage.len() >= SIM_STORAGE_MAX_ENTRIES {
+        return false
+    }
+    let idx: u64 = s.storage.len()
+    let copied_id: Vec<u8> = sim_sink_copy_bytes(id_slice)
+    s.storage.push(SimStorageEntry {
+        key,
+        delta,
+        player_entity_id: player_eid,
+        id_bytes: move copied_id,
+    })
+    if !s.storage_idx.contains(key) {
+        s.storage_idx.insert(key, idx)
+    }
+    s.mutation_seq = std.u64.saturating_add(s.mutation_seq, 1u64)
+    s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
+    true
+}
+
+priv fn sim_sink_handle_drop_items(mut s: SimCmdSink, mode: u8, payload: [u8]) -> bool {
+    if payload.len() < SIM_DROP_HDR_BYTES {
+        return false
+    }
+    let dim_u16: u16 = wire.get_u16_le(payload, 0u64)
+    let count: u64 = wire.get_u16_le(payload, 2u64).to_u64()
+    let pos64: u64 = wire.get_u64_le(payload, 8u64)
+    let rem: u64 = payload.len() - SIM_DROP_HDR_BYTES
+    if count > rem / SIM_DROP_ENTRY_BYTES || count * SIM_DROP_ENTRY_BYTES != rem {
+        return false
+    }
+    if count == 0u64 {
+        s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+        return true
+    }
+    if mode == SIM_CMD_FORECAST {
+        let total_add: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < count {
+            let off: u64 = SIM_DROP_HDR_BYTES + fi * SIM_DROP_ENTRY_BYTES
+            let amt: u64 = wire.get_u64_le(payload, off + 8u64)
+            if amt > 0u64 && amt <= SIM_I32_MAX_U64 {
+                total_add = std.u64.saturating_add(total_add, amt)
+            }
+            fi += 1u64
+        }
+        if total_add > 0u64 {
+            s.drops_total_items = std.u64.saturating_add(s.drops_total_items, total_add)
+            s.mutation_seq = std.u64.saturating_add(s.mutation_seq, 1u64)
+        }
+        s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+        return true
+    }
+    // Validate the whole batch atomically so rejected drops never partially commit.
+    let new_keys: u64 = 0u64
+    let vi: u64 = 0u64
+    while vi < count {
+        let off: u64 = SIM_DROP_HDR_BYTES + vi * SIM_DROP_ENTRY_BYTES
+        let key_bits: u64 = wire.get_u64_le(payload, off)
+        let amt: u64 = wire.get_u64_le(payload, off + 8u64)
+        if key_bits == 0u64 || amt == 0u64 || amt > SIM_DROP_MAX_PER_STACK {
+            return false
+        }
+        // Accumulate duplicates of the same key within this batch.
+        let batch_sum: u64 = amt
+        let seen_earlier: bool = false
+        let vj: u64 = 0u64
+        while vj < vi {
+            let joff: u64 = SIM_DROP_HDR_BYTES + vj * SIM_DROP_ENTRY_BYTES
+            if wire.get_u64_le(payload, joff) == key_bits {
+                seen_earlier = true
+                batch_sum = std.u64.saturating_add(batch_sum, wire.get_u64_le(payload, joff + 8u64))
+            }
+            vj += 1u64
+        }
+        let dk: SimDropKey = SimDropKey { dim_u16, pos64, key_bits }
+        if s.drop_idx.lookup(dk) is .Some(idx) {
+            let cur: u64 = s.drops[idx].remaining
+            if cur > SIM_DROP_MAX_PER_STACK || batch_sum > SIM_DROP_MAX_PER_STACK - cur {
+                return false
+            }
+        } else {
+            if batch_sum > SIM_DROP_MAX_PER_STACK {
+                return false
+            }
+            if !seen_earlier {
+                new_keys += 1u64
+                if s.drops.len() + new_keys > SIM_DROP_MAX_DISTINCT {
+                    return false
+                }
+            }
+        }
+        vi += 1u64
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = SIM_DROP_HDR_BYTES + i * SIM_DROP_ENTRY_BYTES
+        let key_bits: u64 = wire.get_u64_le(payload, off)
+        let amt: u64 = wire.get_u64_le(payload, off + 8u64)
+        let dk: SimDropKey = SimDropKey { dim_u16, pos64, key_bits }
+        if s.drop_idx.lookup(dk) is .Some(idx) {
+            s.drops[idx].remaining += amt
+        } else {
+            let idx: u64 = s.drops.len()
+            s.drops.push(SimDropEntry { key: dk, remaining: amt })
+            s.drop_idx.insert(dk, idx)
+        }
+        s.drops_total_items = std.u64.saturating_add(s.drops_total_items, amt)
+        i += 1u64
+    }
+    s.mutation_seq = std.u64.saturating_add(s.mutation_seq, 1u64)
+    s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
+    true
+}
+
+priv fn sim_sink_handle_dirty(mut s: SimCmdSink, mode: u8, opcode: u16, flags: u16, payload: [u8]) -> bool {
+    if mode == SIM_CMD_FORECAST {
+        s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+        return true
+    }
+    let dk: SimDirtyKey = if opcode == wire.CMD_MARK_SECTION_DIRTY {
+        if payload.len() < 12u64 {
+            return false
+        }
+        let sx: i32 = wire.get_i32_le(payload, 0u64)
+        let sy: i32 = wire.get_i32_le(payload, 4u64)
+        let sz: i32 = wire.get_i32_le(payload, 8u64)
+        SimDirtyKey { opcode, flags, dim: 0i32, sx, sy, sz }
+    } else {
+        if payload.len() < 16u64 {
+            return false
+        }
+        let dim: i32 = wire.get_i32_le(payload, 0u64)
+        let x: i32 = wire.get_i32_le(payload, 4u64)
+        let y: i32 = wire.get_i32_le(payload, 8u64)
+        let z: i32 = wire.get_i32_le(payload, 12u64)
+        SimDirtyKey { opcode, flags: 0u16, dim, sx: x >> 4i32, sy: y >> 4i32, sz: z >> 4i32 }
+    }
+    if s.dirty_idx.contains(dk) {
+        s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
+        return true
+    }
+    if s.dirty.len() >= SIM_DIRTY_MAX_ENTRIES {
+        s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+        return true
+    }
+    let entry: SimDirtyEntry = if opcode == wire.CMD_MARK_SECTION_DIRTY {
+        SimDirtyEntry { opcode, flags, dim: 0i32, x: dk.sx, y: dk.sy, z: dk.sz }
+    } else {
+        SimDirtyEntry {
+            opcode,
+            flags: 0u16,
+            dim: dk.dim,
+            x: wire.get_i32_le(payload, 4u64),
+            y: wire.get_i32_le(payload, 8u64),
+            z: wire.get_i32_le(payload, 12u64),
+        }
+    }
+    let idx: u64 = s.dirty.len()
+    s.dirty.push(entry)
+    s.dirty_idx.insert(dk, idx)
+    s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
+    true
+}
+
+priv fn sim_sink_handle_chunk_force(mut s: SimCmdSink, mode: u8, payload: [u8]) -> bool {
+    if payload.len() < wire.CMD_CHUNK_FORCE_BYTES {
+        return false
+    }
+    if mode == SIM_CMD_FORECAST {
+        s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+        return true
+    }
+    let dim: i32 = wire.get_i32_le(payload, wire.CMD_CHUNK_FORCE_OFF_DIM)
+    let cx: i32 = wire.get_i32_le(payload, wire.CMD_CHUNK_FORCE_OFF_CX)
+    let cz: i32 = wire.get_i32_le(payload, wire.CMD_CHUNK_FORCE_OFF_CZ)
+    let force: u8 = if payload[wire.CMD_CHUNK_FORCE_OFF_FORCE] != 0u8 { 1u8 } else { 0u8 }
+    let key: SimChunkKey = SimChunkKey { dim, cx, cz }
+    if s.chunk_force_idx.lookup(key) is .Some(idx) {
+        s.chunk_forces[idx].force = force
+        s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
+        return true
+    }
+    if s.chunk_forces.len() >= marrow.WORLD_MAX_FORCED_CHUNKS {
+        return false
+    }
+    let idx: u64 = s.chunk_forces.len()
+    s.chunk_forces.push(SimChunkEntry { key, force })
+    s.chunk_force_idx.insert(key, idx)
+    s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
+    true
+}
+
+priv fn sim_sink_intercept_inner(
+    mut s: SimCmdSink,
+    mode: u8,
+    is_dual: bool,
+    opcode: u16,
+    flags: u16,
+    payload: [u8],
+) -> bool {
+    s.cmds_intercepted = std.u64.saturating_add(s.cmds_intercepted, 1u64)
+    if sim_sink_is_cosmetic_opcode(opcode) {
+        s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+        return true
+    }
+    if mode == SIM_CMD_COALESCE && sim_sink_is_coalesced_opcode(opcode) {
+        sim_sink_compact_if_flushing(mut s)
+    }
+    if opcode == wire.CMD_COMPONENT_INTERN {
+        return sim_sink_handle_intern(mut s, mode, payload)
+    }
+    if opcode == wire.CMD_STORAGE_TRANSFER {
+        return sim_sink_handle_storage(mut s, mode, flags, payload)
+    }
+    if opcode == wire.CMD_SET_BLOCK {
+        return sim_sink_handle_set_block(mut s, mode, is_dual, payload)
+    }
+    if opcode == wire.CMD_BLOCK_BATCH {
+        return sim_sink_handle_block_batch(mut s, mode, is_dual, payload)
+    }
+    if opcode == wire.CMD_DROP_ITEMS {
+        return sim_sink_handle_drop_items(mut s, mode, payload)
+    }
+    if opcode == wire.CMD_MARK_SECTION_DIRTY || opcode == wire.CMD_DIRTY_CHUNK {
+        return sim_sink_handle_dirty(mut s, mode, opcode, flags, payload)
+    }
+    if opcode == wire.CMD_CHUNK_FORCE {
+        return sim_sink_handle_chunk_force(mut s, mode, payload)
+    }
+    // Player-inventory, screen, teleport, entity-spawn, exec, and unknown opcodes fail closed.
+    s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+    false
+}
+
+/// Ensures `SLOT_SIM_SINK` (`12`) is allocated and switches `b` into `mode`
+/// (`SIM_CMD_COALESCE` or `SIM_CMD_FORECAST`), caching the slot handle on `b`.
+/// Passing `SIM_CMD_LIVE` (or any value outside `SIM_CMD_COALESCE` / `SIM_CMD_FORECAST`)
+/// clears both `sim_cmd_mode` and `sim_sink_handle`.
+pub fn rt_sim_sink_enter(mut b: HostBridge, mode: u8) needs { RtC } {
+    if mode != SIM_CMD_COALESCE && mode != SIM_CMD_FORECAST {
+        b.sim_cmd_mode = SIM_CMD_LIVE
+        b.sim_sink_handle = 0u64
+        return
+    }
+    b.sim_sink_handle = sim_sink_ensure_slot()
+    b.sim_cmd_mode = mode
+}
+
+/// Switches `b` back to `SIM_CMD_LIVE` and clears its cached `SLOT_SIM_SINK` handle.
+@budget(max_heap_allocs: 0)
+pub fn rt_sim_sink_leave(mut b: HostBridge) {
+    b.sim_cmd_mode = SIM_CMD_LIVE
+    b.sim_sink_handle = 0u64
+}
+
+/// Intercepts one outbound `HostBridge` command when `mode != SIM_CMD_LIVE`,
+/// borrowing `SLOT_SIM_SINK` through the cached handle `h` (`b.sim_sink_handle`)
+/// so `rt_bridge_cmd_push_domain` keeps its `needs { sys.SysC }` signature.
+pub fn rt_sim_sink_intercept_cmd(
+    h: u64,
+    mode: u8,
+    is_dual: bool,
+    opcode: u16,
+    flags: u16,
+    payload: [u8],
+) -> bool {
+    if h == 0u64 {
+        return sim_sink_is_cosmetic_opcode(opcode)
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    defer rt_box_put<SimCmdSink>(h, move bx)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    sim_sink_intercept_inner(mut sl[0u64], mode, is_dual, opcode, flags, payload)
+}
+
+/// Zero-allocation increment of the suppressed-command counter for bypass paths
+/// (inventory, S2C packets, audio). No-ops when `h == 0`.
+@budget(max_heap_allocs: 0)
+pub fn rt_sim_sink_note_suppressed(h: u64) {
+    if h == 0u64 {
+        return
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    sl[0u64].cmds_intercepted = std.u64.saturating_add(sl[0u64].cmds_intercepted, 1u64)
+    sl[0u64].cmds_suppressed = std.u64.saturating_add(sl[0u64].cmds_suppressed, 1u64)
+    rt_box_put<SimCmdSink>(h, move bx)
+}
+
+/// Records an in-place `world_mirror.ports` storage transfer mutation for `QUIET_WINDOW`
+/// tracking (and increments `suppressed` when `is_forecast` is `true`).
+@budget(max_heap_allocs: 0)
+pub fn rt_sim_sink_note_storage_mutation(h: u64, is_forecast: bool) {
+    if h == 0u64 {
+        return
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    sl[0u64].mutation_seq = std.u64.saturating_add(sl[0u64].mutation_seq, 1u64)
+    if is_forecast {
+        sl[0u64].cmds_intercepted = std.u64.saturating_add(sl[0u64].cmds_intercepted, 1u64)
+        sl[0u64].cmds_suppressed = std.u64.saturating_add(sl[0u64].cmds_suppressed, 1u64)
+    }
+    rt_box_put<SimCmdSink>(h, move bx)
+}
+
+/// Records the authoritative pre-mutation block state of a loaded `world_mirror.chunks`
+/// cell for `Forecast` rollback or `Coalesce` `A -> B -> A` no-op elision.
+pub fn rt_sim_sink_record_block_before(
+    h: u64,
+    mode: u8,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    old_state: u32,
+    new_state: u32,
+) {
+    if h == 0u64 {
+        return
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    defer rt_box_put<SimCmdSink>(h, move bx)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    let key: SimBlockKey = SimBlockKey { dim, x, y, z }
+    if mode == SIM_CMD_FORECAST {
+        if !sl[0u64].block_undo_idx.contains(key) {
+            let idx: u64 = sl[0u64].block_undo.len()
+            sl[0u64].block_undo.push(SimBlockUndo { key, old_state })
+            sl[0u64].block_undo_idx.insert(key, idx)
+        }
+    } else if mode == SIM_CMD_COALESCE {
+        if sl[0u64].block_cursor > 0u64 {
+            sim_sink_compact_if_flushing(mut sl[0u64])
+        }
+        if !sl[0u64].block_orig.contains(key) && sl[0u64].block_orig.len() < SIM_SET_BLOCK_MAX_ENTRIES {
+            sl[0u64].block_orig.insert(key, old_state)
+        }
+    }
+    if old_state != new_state {
+        sl[0u64].mutation_seq = std.u64.saturating_add(sl[0u64].mutation_seq, 1u64)
+    }
+}
+
+/// Records the first pre-mutation `redstone_overrides` value at `(dim, x, y, z)` for `Forecast` rollback.
+pub fn rt_sim_sink_record_redstone_undo(h: u64, dim: i32, x: i32, y: i32, z: i32, prev: Option<u8>) {
+    if h == 0u64 {
+        return
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    defer rt_box_put<SimCmdSink>(h, move bx)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    let key: SimBlockKey = SimBlockKey { dim, x, y, z }
+    if !sl[0u64].redstone_undo_idx.contains(key) {
+        let idx: u64 = sl[0u64].redstone_undo.len()
+        let had_prev: bool = prev.is_some()
+        let prev_power: u8 = prev ?? 0u8
+        sl[0u64].redstone_undo.push(SimRedstoneUndo { key, had_prev, prev_power })
+        sl[0u64].redstone_undo_idx.insert(key, idx)
+    }
+}
+
+/// Records the first pre-mutation `PortSlotDesc` for `(dim, x, y, z, face, slot)` for `Forecast` rollback.
+pub fn rt_sim_sink_record_port_slot_undo(
+    h: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    slot: u16,
+    prev: world_mirror.PortSlotDesc,
+) {
+    if h == 0u64 {
+        return
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    defer rt_box_put<SimCmdSink>(h, move bx)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    let key: SimPortSlotKey = SimPortSlotKey { dim, x, y, z, face, slot }
+    if !sl[0u64].port_slot_undo_idx.contains(key) {
+        let idx: u64 = sl[0u64].port_slot_undo.len()
+        sl[0u64].port_slot_undo.push(SimPortSlotUndo { key, prev })
+        sl[0u64].port_slot_undo_idx.insert(key, idx)
+    }
+}
+
+/// Coalesces one `MRS1` redstone action in `Coalesce` mode (last-write-wins by
+/// `(dim, x, y, z, op)`) or discards it in `Forecast` mode.
+pub fn rt_sim_sink_stage_redstone(
+    h: u64,
+    mode: u8,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    op: u8,
+    power: u8,
+) -> bool {
+    if h == 0u64 {
+        return mode == SIM_CMD_FORECAST
+    }
+    let clamped: u8 = if power > 15u8 { 15u8 } else { power }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    defer rt_box_put<SimCmdSink>(h, move bx)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    sl[0u64].cmds_intercepted = std.u64.saturating_add(sl[0u64].cmds_intercepted, 1u64)
+    if mode == SIM_CMD_FORECAST {
+        sl[0u64].cmds_suppressed = std.u64.saturating_add(sl[0u64].cmds_suppressed, 1u64)
+        return true
+    }
+    sim_sink_compact_if_flushing(mut sl[0u64])
+    let key: SimRedstoneKey = SimRedstoneKey { dim, x, y, z, op }
+    if sl[0u64].redstone_idx.lookup(key) is .Some(idx) {
+        sl[0u64].redstone[idx].power = clamped
+        sl[0u64].cmds_coalesced = std.u64.saturating_add(sl[0u64].cmds_coalesced, 1u64)
+        return true
+    }
+    if sl[0u64].redstone.len() >= SIM_REDSTONE_MAX_ENTRIES {
+        return false
+    }
+    let idx: u64 = sl[0u64].redstone.len()
+    sl[0u64].redstone.push(PendingRedstoneAction { dim, x, y, z, op, power: clamped })
+    sl[0u64].redstone_idx.insert(key, idx)
+    sl[0u64].cmds_coalesced = std.u64.saturating_add(sl[0u64].cmds_coalesced, 1u64)
+    true
+}
+
+/// Replays recorded `Forecast` undo logs against `wm` and clears the undo tables.
+/// Pass `replay_ports = false` when the caller already restores `wm.ports` via `world_mirror.restore_ports`.
+pub fn rt_sim_sink_replay_undo(mut wm: world_mirror.WorldMirror, replay_ports: bool) needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_SIM_SINK)
+    if h == 0u64 {
+        return
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    defer rt_box_put<SimCmdSink>(h, move bx)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    let bi: u64 = 0u64
+    while bi < sl[0u64].block_undo.len() {
+        let u: SimBlockUndo = sl[0u64].block_undo[bi]
+        world_mirror.ensure_spare_pages(mut wm.chunks, 1u64)
+        let _ok: bool = world_mirror.set_block(mut wm.chunks, u.key.dim, u.key.x, u.key.y, u.key.z, u.old_state)
+        bi += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < sl[0u64].redstone_undo.len() {
+        let u: SimRedstoneUndo = sl[0u64].redstone_undo[ri]
+        if u.had_prev {
+            let _ok: bool = world_mirror.redstone_override_set(mut wm.redstone_overrides, u.key.dim, u.key.x, u.key.y, u.key.z, u.prev_power)
+        } else {
+            let _ok: bool = world_mirror.redstone_override_clear(mut wm.redstone_overrides, u.key.dim, u.key.x, u.key.y, u.key.z)
+        }
+        ri += 1u64
+    }
+    if replay_ports {
+        let pi: u64 = 0u64
+        while pi < sl[0u64].port_slot_undo.len() {
+            let u: SimPortSlotUndo = sl[0u64].port_slot_undo[pi]
+            let _ok: bool = world_mirror.set_port_slot(
+                mut wm.ports,
+                u.key.dim,
+                u.key.x,
+                u.key.y,
+                u.key.z,
+                u.key.face,
+                u.key.slot,
+                u.prev,
+            )
+            pi += 1u64
+        }
+    }
+    sim_sink_clear_undo(mut sl[0u64])
+}
+
+/// Ensures `SLOT_SIM_SINK` is allocated and clears all queued commands, undo logs, and counters.
+pub fn rt_sim_sink_begin() needs { RtC } {
+    let h: u64 = sim_sink_ensure_slot()
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    sim_sink_clear_all(mut sl[0u64])
+    rt_box_put<SimCmdSink>(h, move bx)
+}
+
+/// Clears all queued commands, undo logs, and counters when `SLOT_SIM_SINK` is allocated.
+pub fn rt_sim_sink_clear() needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_SIM_SINK)
+    if h == 0u64 {
+        return
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    sim_sink_clear_all(mut sl[0u64])
+    rt_box_put<SimCmdSink>(h, move bx)
+}
+
+/// Clears `HostBridge.sim_cmd_mode` and `sim_sink_handle` on `SLOT_BRIDGE` (when present),
+/// then drops and zeroes `SLOT_SIM_SINK` (`12`) when allocated.
+///
+/// Callers must NOT currently hold `SLOT_BRIDGE` taken via `rt_box_take`.
+pub fn rt_sim_sink_reset() needs { RtC } {
+    let bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rt_sim_sink_leave(mut b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_SIM_SINK)
+    if h == 0u64 {
+        return
+    }
+    RtC.mrt_slot_set(SLOT_SIM_SINK, 0u64)
+    let _dropped: bool = rt_slot_try_drop<SimCmdSink>(h)
+}
+
+/// Returns the current monotonic `mutation_seq` (`0` when `SLOT_SIM_SINK` is unallocated).
+@budget(max_heap_allocs: 0)
+pub fn rt_sim_sink_mutation_seq() -> u64 needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_SIM_SINK)
+    if h == 0u64 {
+        return 0u64
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    let seq: u64 = sl[0u64].mutation_seq
+    rt_box_put<SimCmdSink>(h, move bx)
+    seq
+}
+
+/// Returns the number of output records still waiting to be flushed (`0` when unallocated).
+@budget(max_heap_allocs: 0)
+pub fn rt_sim_sink_pending_count() -> u64 needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_SIM_SINK)
+    if h == 0u64 {
+        return 0u64
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    let n: u64 = sim_sink_pending_count_inner(sl[0u64])
+    rt_box_put<SimCmdSink>(h, move bx)
+    n
+}
+
+/// Returns a copy of `SimCmdSink` counters (`0`s when `SLOT_SIM_SINK` is unallocated).
+@budget(max_heap_allocs: 0)
+pub fn rt_sim_sink_stats() -> SimSinkStats needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_SIM_SINK)
+    if h == 0u64 {
+        return SimSinkStats {
+            intercepted: 0u64,
+            coalesced: 0u64,
+            suppressed: 0u64,
+            flushed: 0u64,
+            dropped_items: 0u64,
+            mutation_seq: 0u64,
+            pending_records: 0u64,
+        }
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    let st: SimSinkStats = SimSinkStats {
+        intercepted: sl[0u64].cmds_intercepted,
+        coalesced: sl[0u64].cmds_coalesced,
+        suppressed: sl[0u64].cmds_suppressed,
+        flushed: sl[0u64].cmds_flushed,
+        dropped_items: sl[0u64].drops_total_items,
+        mutation_seq: sl[0u64].mutation_seq,
+        pending_records: sim_sink_pending_count_inner(sl[0u64]),
+    }
+    rt_box_put<SimCmdSink>(h, move bx)
+    st
+}
+
+// Return values for `sim_sink_try_push_cmd`:
+//   0 = pushed
+//   1 = batch budget reached (stop this flush_step)
+//   2 = ring full (do not increment DROPPED)
+//   3 = no ring bound
+//   4 = framed record exceeds ring capacity (non-retryable)
+priv fn sim_sink_try_push_cmd(
+    is_dual: bool,
+    ring_addr: u64,
+    opcode: u16,
+    flags: u16,
+    payload: [u8],
+    mut pushed: u64,
+    mut bytes_used: u64,
+) -> u8 needs { sys.SysC } {
+    if pushed >= SIM_FLUSH_MAX_RECORDS {
+        return 1u8
+    }
+    let framed: u64 = sim_sink_framed_cmd_bytes(payload.len())
+    // Enforce the 48 KiB batch limit; allow one oversized record alone so a valid
+    // 48..64 KiB `CMD_COMPONENT_INTERN` never deadlocks the flush queue.
+    if pushed > 0u64 && (bytes_used >= SIM_FLUSH_MAX_BYTES || framed > SIM_FLUSH_MAX_BYTES - bytes_used) {
+        return 1u8
+    }
+    if ring_addr == 0u64 {
+        return 3u8
+    }
+    if is_dual {
+        if !dual_ring_hdr_valid_addr(ring_addr) {
+            return 3u8
+        }
+        let cap: u64 = dual_ring_cap(ring_addr)
+        if !dual_ring_is_valid_cap(cap) {
+            return 3u8
+        }
+        if framed > cap {
+            return 4u8
+        }
+        if !dual_ring_cmd_has_space(ring_addr, payload.len(), 0u64) {
+            return 2u8
+        }
+        if !dual_ring_cmd_push(ring_addr, opcode, flags, payload) {
+            return 2u8
+        }
+    } else {
+        if payload.len() > wire.CMD_MAX_PAYLOAD_BYTES {
+            return 4u8
+        }
+        if !legacy_cmd_has_space(ring_addr, payload.len()) {
+            return 2u8
+        }
+        if !legacy_cmd_push(ring_addr, opcode, flags, payload) {
+            return 2u8
+        }
+    }
+    pushed += 1u64
+    bytes_used = std.u64.saturating_add(bytes_used, framed)
+    0u8
+}
+
+priv fn sim_sink_try_push_storage(
+    is_dual: bool,
+    srv_ring: u64,
+    e: SimStorageEntry,
+    mut pushed: u64,
+    mut bytes_used: u64,
+) -> u8 needs { sys.SysC } {
+    let id_len: u64 = e.id_bytes.len()
+    if id_len <= 216u64 {
+        let buf: [u8; 256] = [0u8; 256]
+        rtw_write_storage_transfer_hdr(
+            mut buf,
+            e.key.dim,
+            e.key.x,
+            e.key.y,
+            e.key.z,
+            e.key.face,
+            id_len.to_u16(),
+            e.key.meta_id,
+            e.delta,
+            e.player_entity_id,
+        )
+        buf[17u64] = e.key.mode_flags
+        if id_len > 0u64 {
+            let _: u64 = rt_copy_bytes_into(e.id_bytes.view_of(), mut buf[SIM_STORAGE_HDR_BYTES..SIM_STORAGE_HDR_BYTES + id_len])
+        }
+        return sim_sink_try_push_cmd(
+            is_dual,
+            srv_ring,
+            wire.CMD_STORAGE_TRANSFER,
+            e.key.flags,
+            buf[0u64..SIM_STORAGE_HDR_BYTES + id_len],
+            mut pushed,
+            mut bytes_used,
+        )
+    }
+    let hdr: [u8; 40] = [0u8; 40]
+    rtw_write_storage_transfer_hdr(
+        mut hdr,
+        e.key.dim,
+        e.key.x,
+        e.key.y,
+        e.key.z,
+        e.key.face,
+        id_len.to_u16(),
+        e.key.meta_id,
+        e.delta,
+        e.player_entity_id,
+    )
+    hdr[17u64] = e.key.mode_flags
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SIM_STORAGE_HDR_BYTES + id_len)
+    out.push_bytes(hdr)
+    out.push_bytes(e.id_bytes.view_of())
+    sim_sink_try_push_cmd(
+        is_dual,
+        srv_ring,
+        wire.CMD_STORAGE_TRANSFER,
+        e.key.flags,
+        out.view_of(),
+        mut pushed,
+        mut bytes_used,
+    )
+}
+
+priv fn sim_sink_raw_ring_has_space(ring_addr: u64, ring_len: u64, rec_len: u64) -> bool needs { sys.SysC } {
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return false
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return false
+    }
+    let need: u64 = std.u64.saturating_add(DUAL_RING_PREFIX_BYTES, rec_len)
+    if need > cap {
+        return false
+    }
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+    let used: u64 = u64_wrap_sub(head, tail)
+    used <= cap && (cap - used) >= need
+}
+
+priv fn sim_sink_flush_redstone(
+    mut s: SimCmdSink,
+    mut b: HostBridge,
+    mut pushed: u64,
+    mut bytes_used: u64,
+    mut saw_full: bool,
+) needs { sys.SysC } {
+    if s.redstone_cursor >= s.redstone.len() {
+        return
+    }
+    let cfg_opt: Option<str> = b.config.lookup(CFG_REDSTONE_ACTION_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.redstone_action_ring_cfg,
+        mut b.redstone_action_ring_addr,
+        mut b.redstone_action_ring_len,
+    )
+    let ring_addr: u64 = b.redstone_action_ring_addr
+    let ring_len: u64 = b.redstone_action_ring_len
+    let has_ring: bool = ring_addr != 0u64
+        && ring_len >= wire.RING_HEADER_BYTES
+        && ring_addr <= std.u64.MAX - ring_len
+        && dual_ring_hdr_valid_addr(ring_addr)
+        && dual_ring_is_valid_cap(dual_ring_cap(ring_addr))
+        && dual_ring_total_bytes(dual_ring_cap(ring_addr)) <= ring_len
+    let framed: u64 = DUAL_RING_PREFIX_BYTES + SIM_REDSTONE_REC_BYTES
+    let rec: [u8; 20] = [0u8; 20]
+    if has_ring && b.pending_redstone_actions.len() > 0u64 {
+        let pn: u64 = b.pending_redstone_actions.len()
+        let pi: u64 = 0u64
+        while pi < pn {
+            if pushed >= SIM_FLUSH_MAX_RECORDS {
+                break
+            }
+            if pushed > 0u64 && (bytes_used >= SIM_FLUSH_MAX_BYTES || framed > SIM_FLUSH_MAX_BYTES - bytes_used) {
+                break
+            }
+            if !sim_sink_raw_ring_has_space(ring_addr, ring_len, SIM_REDSTONE_REC_BYTES) {
+                saw_full = true
+                break
+            }
+            rt_encode_redstone_rec(mut rec, b.pending_redstone_actions[pi])
+            if !dual_ring_push(ring_addr, rec) {
+                saw_full = true
+                break
+            }
+            pi += 1u64
+            pushed += 1u64
+            bytes_used = std.u64.saturating_add(bytes_used, framed)
+        }
+        if pi >= pn {
+            b.pending_redstone_actions.clear()
+        } else {
+            if pi > 0u64 {
+                let rem_p: u64 = pn - pi
+                let k: u64 = 0u64
+                while k < rem_p {
+                    b.pending_redstone_actions[k] = b.pending_redstone_actions[pi + k]
+                    k += 1u64
+                }
+                while b.pending_redstone_actions.len() > rem_p {
+                    let _ = try { b.pending_redstone_actions.pop()? } catch { NotFound { .. } => PendingRedstoneAction {
+                        dim: 0i32, x: 0i32, y: 0i32, z: 0i32, op: 0u8, power: 0u8,
+                    } }
+                }
+            }
+            return
+        }
+    }
+    while s.redstone_cursor < s.redstone.len() {
+        if pushed >= SIM_FLUSH_MAX_RECORDS {
+            return
+        }
+        if pushed > 0u64 && (bytes_used >= SIM_FLUSH_MAX_BYTES || framed > SIM_FLUSH_MAX_BYTES - bytes_used) {
+            return
+        }
+        let act: PendingRedstoneAction = s.redstone[s.redstone_cursor]
+        if has_ring {
+            if !sim_sink_raw_ring_has_space(ring_addr, ring_len, SIM_REDSTONE_REC_BYTES) {
+                saw_full = true
+                return
+            }
+            rt_encode_redstone_rec(mut rec, act)
+            if !dual_ring_push(ring_addr, rec) {
+                saw_full = true
+                return
+            }
+        } else {
+            // Retain into the live pending queue when no redstone action ring is bound yet.
+            if !rt_stage_pending_redstone_action(mut b, act.dim, act.x, act.y, act.z, act.op, act.power) {
+                saw_full = true
+                return
+            }
+        }
+        s.redstone_cursor += 1u64
+        pushed += 1u64
+        bytes_used = std.u64.saturating_add(bytes_used, framed)
+    }
+}
+
+priv fn sim_sink_flush_inner(mut s: SimCmdSink, mut b: HostBridge) -> i32 needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return CTL_ERR_BAD_ARG
+    }
+    let is_dual: bool = b.ring_routes.is_dual
+    let legacy_ring: u64 = if b.ring_routes.legacy_cmd != 0u64 { b.ring_routes.legacy_cmd } else { b.cmd_ring_addr }
+    let srv_ring: u64 = if is_dual { b.ring_routes.server_cmd } else { legacy_ring }
+    let cli_ring: u64 = if is_dual { b.ring_routes.client_cmd } else { legacy_ring }
+
+    let pushed: u64 = 0u64
+    let bytes_used: u64 = 0u64
+    let srv_blocked: u8 = 0u8
+    let saw_full: bool = false
+    let saw_no_ring: bool = false
+    let saw_too_large: bool = false
+
+    // Phase 0: CMD_COMPONENT_INTERN first so the host knows every new meta_id.
+    while srv_blocked == 0u8 && s.intern_cursor < s.interns.len() {
+        let rc: u8 = sim_sink_try_push_cmd(
+            is_dual,
+            srv_ring,
+            wire.CMD_COMPONENT_INTERN,
+            0u16,
+            s.interns[s.intern_cursor].payload.view_of(),
+            mut pushed,
+            mut bytes_used,
+        )
+        if rc == 0u8 {
+            s.intern_cursor += 1u64
+        } else {
+            srv_blocked = rc
+        }
+    }
+
+    // Phase 1: CMD_STORAGE_TRANSFER extractions (delta < 0) before insertions.
+    while srv_blocked == 0u8 && s.storage_ext_cursor < s.storage.len() {
+        if s.storage[s.storage_ext_cursor].delta >= 0i64 {
+            s.storage_ext_cursor += 1u64
+            continue
+        }
+        let rc: u8 = sim_sink_try_push_storage(is_dual, srv_ring, s.storage[s.storage_ext_cursor], mut pushed, mut bytes_used)
+        if rc == 0u8 {
+            s.storage_ext_cursor += 1u64
+        } else {
+            srv_blocked = rc
+        }
+    }
+
+    // Phase 2: CMD_STORAGE_TRANSFER insertions (delta > 0).
+    while srv_blocked == 0u8 && s.storage_ins_cursor < s.storage.len() {
+        if s.storage[s.storage_ins_cursor].delta <= 0i64 {
+            s.storage_ins_cursor += 1u64
+            continue
+        }
+        let rc: u8 = sim_sink_try_push_storage(is_dual, srv_ring, s.storage[s.storage_ins_cursor], mut pushed, mut bytes_used)
+        if rc == 0u8 {
+            s.storage_ins_cursor += 1u64
+        } else {
+            srv_blocked = rc
+        }
+    }
+
+    // Phase 3: CMD_SET_BLOCK (last-write-wins, skipping known A -> B -> A no-ops).
+    let blk20: [u8; 20] = [0u8; 20]
+    let blk16: [u8; 16] = [0u8; 16]
+    while srv_blocked == 0u8 && s.block_cursor < s.blocks.len() {
+        let e: SimBlockEntry = s.blocks[s.block_cursor]
+        if e.has_orig && e.state_id == e.orig_state {
+            s.block_cursor += 1u64
+            continue
+        }
+        let rc: u8 = if is_dual {
+            wire.put_i32_le(mut blk20, 0u64, e.key.dim)
+            wire.put_i32_le(mut blk20, 4u64, e.key.x)
+            wire.put_i32_le(mut blk20, 8u64, e.key.y)
+            wire.put_i32_le(mut blk20, 12u64, e.key.z)
+            wire.put_u32_le(mut blk20, 16u64, e.state_id)
+            sim_sink_try_push_cmd(true, srv_ring, wire.CMD_SET_BLOCK, 0u16, blk20, mut pushed, mut bytes_used)
+        } else {
+            wire.put_i32_le(mut blk16, 0u64, e.key.x)
+            wire.put_i32_le(mut blk16, 4u64, e.key.y)
+            wire.put_i32_le(mut blk16, 8u64, e.key.z)
+            wire.put_u32_le(mut blk16, 12u64, e.state_id)
+            sim_sink_try_push_cmd(false, srv_ring, wire.CMD_SET_BLOCK, 0u16, blk16, mut pushed, mut bytes_used)
+        }
+        if rc == 0u8 {
+            s.block_cursor += 1u64
+        } else {
+            srv_blocked = rc
+        }
+    }
+
+    // Phase 4: CMD_DROP_ITEMS (chunked to <= 256 items per record so entities <= 256).
+    let drop32: [u8; 32] = [0u8; 32]
+    while srv_blocked == 0u8 && s.drop_cursor < s.drops.len() {
+        let e: SimDropEntry = s.drops[s.drop_cursor]
+        if e.remaining == 0u64 {
+            s.drop_cursor += 1u64
+            continue
+        }
+        let chunk: u64 = if e.remaining > SIM_DROP_CHUNK_MAX { SIM_DROP_CHUNK_MAX } else { e.remaining }
+        wire.put_u16_le(mut drop32, 0u64, e.key.dim_u16)
+        wire.put_u16_le(mut drop32, 2u64, 1u16)
+        wire.put_u32_le(mut drop32, 4u64, 0u32)
+        wire.put_u64_le(mut drop32, 8u64, e.key.pos64)
+        wire.put_u64_le(mut drop32, 16u64, e.key.key_bits)
+        wire.put_u64_le(mut drop32, 24u64, chunk)
+        let rc: u8 = sim_sink_try_push_cmd(is_dual, srv_ring, wire.CMD_DROP_ITEMS, 0u16, drop32, mut pushed, mut bytes_used)
+        if rc == 0u8 {
+            let left: u64 = e.remaining - chunk
+            s.drops[s.drop_cursor].remaining = left
+            if left == 0u64 {
+                s.drop_cursor += 1u64
+            }
+        } else {
+            srv_blocked = rc
+        }
+    }
+
+    // Phase 5: CMD_MARK_SECTION_DIRTY / CMD_DIRTY_CHUNK (client-domain in dual mode).
+    // When `client_cmd == 0` in dual mode (dedicated server), drop visual re-mesh hints
+    // so they never block server-domain CHUNK_FORCE or REDSTONE.
+    let d12: [u8; 12] = [0u8; 12]
+    let d16: [u8; 16] = [0u8; 16]
+    let budget_hit: bool = srv_blocked == 1u8
+    while !budget_hit && srv_blocked == 0u8 && s.dirty_cursor < s.dirty.len() {
+        if is_dual && cli_ring == 0u64 {
+            s.dirty_cursor = s.dirty.len()
+            break
+        }
+        let e: SimDirtyEntry = s.dirty[s.dirty_cursor]
+        let rc: u8 = if e.opcode == wire.CMD_MARK_SECTION_DIRTY {
+            wire.put_i32_le(mut d12, 0u64, e.x)
+            wire.put_i32_le(mut d12, 4u64, e.y)
+            wire.put_i32_le(mut d12, 8u64, e.z)
+            sim_sink_try_push_cmd(is_dual, cli_ring, wire.CMD_MARK_SECTION_DIRTY, e.flags, d12, mut pushed, mut bytes_used)
+        } else {
+            wire.put_i32_le(mut d16, 0u64, e.dim)
+            wire.put_i32_le(mut d16, 4u64, e.x)
+            wire.put_i32_le(mut d16, 8u64, e.y)
+            wire.put_i32_le(mut d16, 12u64, e.z)
+            sim_sink_try_push_cmd(is_dual, cli_ring, wire.CMD_DIRTY_CHUNK, 0u16, d16, mut pushed, mut bytes_used)
+        }
+        if rc == 0u8 {
+            s.dirty_cursor += 1u64
+        } else if rc == 1u8 {
+            budget_hit = true
+        } else if rc == 2u8 {
+            saw_full = true
+            break
+        } else if rc == 4u8 {
+            saw_too_large = true
+            break
+        } else {
+            saw_no_ring = true
+            break
+        }
+    }
+
+    // Phase 6: CMD_CHUNK_FORCE (last-write-wins).
+    let cf16: [u8; 16] = [0u8; 16]
+    while !budget_hit && srv_blocked == 0u8 && s.chunk_force_cursor < s.chunk_forces.len() {
+        let e: SimChunkEntry = s.chunk_forces[s.chunk_force_cursor]
+        let written: u64 = wire.encode_cmd_chunk_force(
+            wire.ChunkForceCmd { dim: e.key.dim, cx: e.key.cx, cz: e.key.cz, force: e.force },
+            mut cf16,
+        )
+        if written != wire.CMD_CHUNK_FORCE_BYTES {
+            s.chunk_force_cursor += 1u64
+            continue
+        }
+        let rc: u8 = sim_sink_try_push_cmd(is_dual, srv_ring, wire.CMD_CHUNK_FORCE, 0u16, cf16, mut pushed, mut bytes_used)
+        if rc == 0u8 {
+            s.chunk_force_cursor += 1u64
+        } else {
+            srv_blocked = rc
+            if rc == 1u8 {
+                budget_hit = true
+            }
+        }
+    }
+
+    // Phase 7: MRS1 redstone actions (separate sideband ring).
+    if !budget_hit && srv_blocked == 0u8 {
+        sim_sink_flush_redstone(mut s, mut b, mut pushed, mut bytes_used, mut saw_full)
+    }
+
+    if srv_blocked == 2u8 {
+        saw_full = true
+    } else if srv_blocked == 3u8 {
+        saw_no_ring = true
+    } else if srv_blocked == 4u8 {
+        saw_too_large = true
+    }
+
+    s.cmds_flushed = std.u64.saturating_add(s.cmds_flushed, pushed)
+    let rem: u64 = sim_sink_pending_count_inner(s)
+    if rem == 0u64 {
+        sim_sink_clear_queues(mut s)
+    }
+    if pushed > 0u64 {
+        return pushed.to_i32()
+    }
+    if rem == 0u64 {
+        return 0i32
+    }
+    if saw_too_large {
+        SIM_ERR_TOO_LARGE
+    } else if saw_no_ring && !saw_full {
+        SIM_FLUSH_ERR_NO_RING
+    } else {
+        SIM_FLUSH_ERR_RING_FULL
+    }
+}
+
+/// Drains at most `SIM_FLUSH_MAX_RECORDS` (`512`) records and `SIM_FLUSH_MAX_BYTES` (`48 KiB`)
+/// from `SLOT_SIM_SINK` into `b`'s live command and redstone rings in strict dependency order.
+///
+/// Returns `> 0` for the number of records pushed, `0` when completely drained, or `< 0` on
+/// error (`SIM_FLUSH_ERR_RING_FULL` / `SIM_FLUSH_ERR_NO_RING` / `SIM_ERR_TOO_LARGE` / `CTL_ERR_BAD_ARG`).
+pub fn rt_sim_sink_flush_step(mut b: HostBridge) -> i32 needs { sys.SysC, RtC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return CTL_ERR_BAD_ARG
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_SIM_SINK)
+    if h == 0u64 {
+        return 0i32
+    }
+    let bx: std.Box<SimCmdSink> = rt_box_take<SimCmdSink>(h)
+    defer rt_box_put<SimCmdSink>(h, move bx)
+    let sl: [SimCmdSink] = std.Box.view_of_mut<SimCmdSink>(mut bx)
+    sim_sink_flush_inner(mut sl[0u64], mut b)
+}

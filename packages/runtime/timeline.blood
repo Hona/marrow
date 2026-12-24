@@ -1,0 +1,2722 @@
+namespace runtime
+
+// Lazily boxed simulation timeline engine (`SLOT_TIMELINE = 9`).
+//
+// Owns:
+//   - `SnapshotStore`: bounded in-memory rolling ring (32 slots, 64 MiB total,
+//     evicts oldest, rejects a single snapshot > 64 MiB, zero disk I/O).
+//   - Time-sliced fast-forward / offline catch-up stepper (`start_ff`, `step_ff`,
+//     `cancel_ff`) capped at 576,000 ticks (8 h at 20 TPS), checking `Clock.now()`
+//     every 64 ticks, aborting immediately on any mod trap/quarantine, and
+//     exiting early after `TIMELINE_QUIET_WINDOW` (1,200) consecutive quiet ticks
+//     unless `exact = true`.
+//   - Synchronous non-mutating `run_forecast`: captures an ephemeral in-memory
+//     snapshot (does not pollute the 32-slot user ring), runs in `SIM_CMD_FORECAST`,
+//     computes a measured `LastReceipt`, and always rolls back (even on trap or
+//     budget expiry) with zero disk writes and zero `serverCmd` writes.
+//   - Atomic `<world_dir>/data/marrow/timeline.bcfg` reader/writer (singleplayer
+//     only, clock-skew safe, 8 h cap, headless-safe default mode).
+//   - `QUERY_TIMELINE_JSON` (`27`) and `marrow.ctl.sim.*` control dispatch.
+
+/// Maximum number of retained user snapshots in `SnapshotStore`.
+pub const TIMELINE_MAX_SNAPSHOTS: u64 = 32u64
+
+/// Maximum combined in-memory byte footprint of `SnapshotStore` (64 MiB).
+pub const TIMELINE_MAX_SNAPSHOT_BYTES: u64 = 67_108_864u64
+
+/// Hard ceiling on fast-forward, catch-up, and forecast ticks (8 hours at 20 TPS).
+pub const TIMELINE_MAX_TICKS: u64 = 576_000u64
+
+/// Minimum elapsed offline wall time before prompting for catch-up (60 s = 1,200 ticks).
+pub const TIMELINE_MIN_CATCHUP_MS: u64 = 60_000u64
+
+/// Consecutive ticks without `PortBus` generation or `SimCmdSink` mutations before
+/// exiting early with `stop_reason = "steady_state_idle"` (bypassed when `exact = true`).
+pub const TIMELINE_QUIET_WINDOW: u64 = 1_200u64
+
+/// Tick stride between `std.sys.Clock.now()` budget checks inside the tight step loop.
+pub const TIMELINE_CLOCK_CHECK_INTERVAL: u64 = 64u64
+
+/// Default per-slice wall-clock budget for `marrow.ctl.sim.step_ff` (ms).
+pub const TIMELINE_DEFAULT_SLICE_MS: u64 = 25u64
+
+/// Default total wall-clock budget for `marrow.ctl.sim.start_ff` (ms).
+pub const TIMELINE_DEFAULT_FF_MAX_MS: u64 = 5_000u64
+
+/// Default wall-clock budget for synchronous `marrow.ctl.sim.run_forecast` (ms).
+pub const TIMELINE_DEFAULT_FORECAST_MAX_MS: u64 = 500u64
+
+/// Upper clamp on caller-supplied `max_ms` / `slice_ms` budgets (10 minutes).
+pub const TIMELINE_MAX_BUDGET_MS: u64 = 600_000u64
+
+/// Schema version persisted in `<world_dir>/data/marrow/timeline.bcfg`.
+pub const TIMELINE_BCFG_SCHEMA: u64 = 1u64
+
+/// File name persisted under `<world_dir>/data/marrow/`.
+pub const TIMELINE_BCFG_FILE: str = "timeline.bcfg"
+
+/// Maximum UTF-8 byte length of a user snapshot label.
+pub const TIMELINE_MAX_LABEL_BYTES: u64 = 256u64
+
+/// Maximum per-resource entries included in `LastReceipt.port_deltas`.
+pub const TIMELINE_MAX_RECEIPT_DELTAS: u64 = 128u64
+
+/// Return code when a simulation call aborts because a mod trapped or was quarantined.
+pub const SIM_ERR_MOD_TRAP: i32 = -7i32
+
+/// Return code when a single snapshot exceeds `TIMELINE_MAX_SNAPSHOT_BYTES` (64 MiB).
+pub const SIM_ERR_TOO_LARGE: i32 = -8i32
+
+/// Return code when reading or writing `timeline.bcfg` fails due to filesystem I/O.
+pub const SIM_ERR_IO: i32 = -9i32
+
+priv const TL_NS_PER_MS: u64 = 1_000_000u64
+priv const TL_NS_PER_TICK: u64 = 50_000_000u64
+priv const TL_MS_PER_TICK: u64 = 50u64
+priv const TL_BCFG_MAX_BYTES: u64 = 65_536u64
+priv const TL_MAX_PACK_HASH_BYTES: u64 = 128u64
+priv const TL_DEFAULT_PACK_HASH: str = "0000000000000000"
+priv const TL_SRC_PORT_BUS: u8 = 0u8
+priv const TL_SRC_WORLD_MIRROR: u8 = 1u8
+priv const TL_PORT_SCAN_EXACT_LIMIT: u64 = 256u64
+priv const TL_FLAG_SAW_NONEMPTY: u8 = 1u8
+priv const TL_FLAG_SAW_NONFULL: u8 = 2u8
+priv const TL_I32_MAX_U64: u64 = 2_147_483_647u64
+priv const TL_I64_MAX: i64 = 9_223_372_036_854_775_807i64
+priv const TL_I64_MIN: i64 = -9_223_372_036_854_775_807i64 - 1i64
+priv const TL_PORT_DESC_EST_BYTES: u64 = 48u64
+priv const TL_PORT_SLOT_EST_BYTES: u64 = 40u64
+
+/// Offline catch-up behavior policy (`marrow.catchup.mode` and `timeline.bcfg`).
+@derive(Copy, Eq)
+pub enum CatchupMode {
+    /// Queue a "Welcome back" catch-up prompt on eligible singleplayer world loads.
+    Prompt,
+    /// Queue an automatic catch-up run on eligible singleplayer world loads.
+    Auto,
+    /// Disable automatic catch-up prompts on world load.
+    Off,
+}
+
+/// Parsed representation of `<world_dir>/data/marrow/timeline.bcfg`.
+pub struct TimelineBcfg {
+    /// Schema version (`1`).
+    pub schema: u64
+    /// Real Unix epoch timestamp (ms) of the last singleplayer save.
+    pub last_saved_unix_ms: u64
+    /// `HF_SERVER_TICK` at the last singleplayer save.
+    pub last_server_tick: u64
+    /// `HF_WORLD_TIME_TICKS` at the last singleplayer save.
+    pub last_world_time: i64
+    /// Hex pack digest recorded at the last save.
+    pub pack_hash: str
+    /// Persisted catch-up mode (`prompt`, `auto`, or `off`).
+    pub catchup_mode: CatchupMode
+    /// Per-world maximum catch-up ticks (clamped to `TIMELINE_MAX_TICKS`).
+    pub max_ticks: u64
+}
+
+/// One retained in-memory factory snapshot inside `SnapshotStore`.
+pub struct TimelineSnapshot {
+    /// Monotonic snapshot identifier (`>= 1`).
+    pub id: u64
+    /// `server_tick` when captured.
+    pub tick: u64
+    /// `world_time` when captured.
+    pub world_time: i64
+    /// Caller-supplied Unix epoch timestamp (ms).
+    pub unix_ms: u64
+    /// Human-readable snapshot label.
+    pub label: str
+    /// Accounted in-memory byte footprint (blobs + mirrored ports + label).
+    pub total_bytes: u64
+    /// Deep copy of non-empty / mod-bound `WorldSaveBlobs` buckets.
+    pub blobs: WorldSaveBlobsSnap
+    /// Deep copy of `world_mirror.ports` (vanilla container mirror).
+    pub ports: world_mirror.PortMirrorArena
+}
+
+/// Bounded in-memory rolling ring of `TimelineSnapshot` entries (max 32 slots, 64 MiB).
+pub struct SnapshotStore {
+    /// Retained snapshots ordered oldest (`0`) to newest (`len - 1`).
+    pub items: Vec<TimelineSnapshot>
+    /// Sum of `total_bytes` across `items`.
+    pub total_bytes: u64
+    /// Maximum combined bytes allowed across `items`.
+    pub cap_bytes: u64
+    /// Maximum number of retained snapshots.
+    pub max_slots: u64
+    /// Next monotonic snapshot ID to assign (`>= 1`).
+    pub next_id: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct TlResourceKey {
+    pub source: u8
+    pub domain: u8
+    pub resource_hash: u64
+    pub meta_id: u32
+}
+
+@derive(Copy, Eq)
+priv struct TlResourceTotal {
+    pub key: TlResourceKey
+    pub amount: i64
+}
+
+priv struct TlBalanceSnap {
+    pub entries: Vec<TlResourceTotal>
+    pub index: Map<TlResourceKey, u64>
+}
+
+@derive(Copy, Eq, Hash)
+priv struct TlEndpointKey {
+    pub source: u8
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub face: u8
+    pub domain: u8
+}
+
+priv struct TlFillTracker {
+    pub flags: Map<TlEndpointKey, u8>
+    pub first_starved_tick: Option<u64>
+    pub first_full_tick: Option<u64>
+}
+
+/// One non-zero before/after resource delta in `LastReceipt`.
+@derive(Copy, Eq)
+pub struct TimelinePortDelta {
+    /// `0` for `PortBus`, `1` for `world_mirror.ports`.
+    pub source: u8
+    /// Domain ID (`0` item, `1` fluid, `2` energy, `3` chemical).
+    pub domain: u8
+    /// Canonical resource hash.
+    pub resource_hash: u64
+    /// Interned component metadata ID (`0` when plain).
+    pub meta_id: u32
+    /// Total quantity before the run.
+    pub before: i64
+    /// Total quantity after the run.
+    pub after: i64
+    /// Saturating `after - before`.
+    pub delta: i64
+}
+
+/// Measured outcome of the most recent fast-forward, catch-up, or forecast run.
+pub struct LastReceipt {
+    /// Run kind: `"ff"`, `"catchup"`, or `"forecast"`.
+    pub kind: str
+    /// Clamped tick count requested.
+    pub ticks_requested: u64
+    /// Actual ticks executed.
+    pub ticks_run: u64
+    /// Whether `TIMELINE_QUIET_WINDOW` early exit was disabled.
+    pub exact: bool
+    /// `server_tick` before the first simulated tick.
+    pub start_tick: u64
+    /// `server_tick` after the last simulated tick (before forecast rollback).
+    pub end_tick: u64
+    /// Measured wall-clock duration in nanoseconds across all slices.
+    pub wall_ns: u64
+    /// Stop reason: `"completed"`, `"steady_state_idle"`, `"budget_ms"`, `"mod_trap"`, or `"cancelled"`.
+    pub stop_reason: str
+    /// Commands folded into `SimCmdSink` coalescing tables.
+    pub coalesced_cmds: u64
+    /// Commands suppressed or blocked by `SimCmdSink`.
+    pub suppressed_cmds: u64
+    /// Output records awaiting `marrow.ctl.sim.flush_step` when the run ended.
+    pub pending_flush_cmds: u64
+    /// Total dropped item units accepted during the run.
+    pub dropped_items: u64
+    /// First 1-based simulated tick where a previously non-empty port hit `0`, if observed.
+    pub first_starved_tick: Option<u64>
+    /// First 1-based simulated tick where a previously non-full port hit `capacity`, if observed.
+    pub first_full_tick: Option<u64>
+    /// Combined net item delta across `PortBus` and `world_mirror.ports`.
+    pub delta_items: i64
+    /// Combined net fluid delta (mB) across `PortBus` and `world_mirror.ports`.
+    pub delta_fluid_mb: i64
+    /// Combined net energy delta (FE) across `PortBus` and `world_mirror.ports`.
+    pub delta_energy_fe: i64
+    /// Combined net chemical delta (mB) across `PortBus` and `world_mirror.ports`.
+    pub delta_chem_mb: i64
+    /// Non-zero per-resource deltas (capped at `TIMELINE_MAX_RECEIPT_DELTAS`).
+    pub port_deltas: Vec<TimelinePortDelta>
+}
+
+/// Eligible offline catch-up computed when loading a singleplayer world's `timeline.bcfg`.
+pub struct PendingCatchup {
+    /// Elapsed offline wall time in milliseconds (`now_unix_ms - last_saved_unix_ms`).
+    pub elapsed_ms: u64
+    /// Clamped ticks to simulate (`min(raw_ticks, max_ticks, TIMELINE_MAX_TICKS)`).
+    pub ticks: u64
+    /// Unclamped ticks (`elapsed_ms / 50`).
+    pub raw_ticks: u64
+    /// `true` when `raw_ticks > ticks`.
+    pub capped: bool
+    /// Saved Unix epoch timestamp (ms) from `timeline.bcfg`.
+    pub last_saved_unix_ms: u64
+    /// Load-time Unix epoch timestamp (ms) supplied by the host.
+    pub now_unix_ms: u64
+    /// Saved `server_tick` from `timeline.bcfg`.
+    pub last_server_tick: u64
+    /// Saved `world_time` from `timeline.bcfg`.
+    pub last_world_time: i64
+    /// Pack hash recorded in `timeline.bcfg`.
+    pub saved_pack_hash: str
+    /// Pack hash reported on world load.
+    pub current_pack_hash: str
+    /// `true` when `saved_pack_hash != current_pack_hash` (suppresses auto-prompt; manual allowed).
+    pub pack_hash_changed: bool
+    /// Effective catch-up mode at load time.
+    pub mode: CatchupMode
+}
+
+/// In-progress time-sliced fast-forward or offline catch-up job.
+pub struct CatchupJob {
+    /// Reason tag: `"ff"` or `"catchup"`.
+    pub reason: str
+    /// Clamped total ticks requested.
+    pub ticks_requested: u64
+    /// Ticks executed so far across all slices.
+    pub ticks_run: u64
+    /// Consecutive quiet ticks observed so far.
+    pub quiet_ticks: u64
+    /// Whether `TIMELINE_QUIET_WINDOW` early exit is disabled.
+    pub exact: bool
+    /// Default per-slice wall-clock budget (ms).
+    pub slice_ms: u64
+    /// Total wall-clock budget across all slices (ms).
+    pub max_ms: u64
+    /// Accumulated wall-clock time spent inside slices (ns).
+    pub elapsed_ns: u64
+    /// `server_tick` when the job began.
+    pub start_tick: u64
+    /// Latest simulated `server_tick`.
+    pub current_tick: u64
+    /// Latest simulated `world_time`.
+    pub current_world_time: i64
+    priv before_bal: TlBalanceSnap
+    priv fill: TlFillTracker
+}
+
+/// Root state stored lazily in `SLOT_TIMELINE` (`9`).
+pub struct TimelineBox {
+    /// Bounded in-memory user snapshot ring.
+    pub snapshots: SnapshotStore
+    /// Active time-sliced fast-forward / catch-up job, if running.
+    pub active_job: Option<CatchupJob>
+    /// Pending offline catch-up offer from the latest singleplayer world load.
+    pub pending_catchup: Option<PendingCatchup>
+    /// Receipt from the latest completed, stopped, cancelled, or aborted run.
+    pub last_receipt: Option<LastReceipt>
+    /// Runtime `marrow.catchup.mode` override value (valid when `catchup_mode_explicit`).
+    pub catchup_mode: CatchupMode
+    /// `true` once `marrow.catchup.mode` was explicitly set by host/config.
+    pub catchup_mode_explicit: bool
+    /// Last `catchup_mode` loaded from `timeline.bcfg`.
+    pub file_catchup_mode: CatchupMode
+    /// Last `max_ticks` loaded from `timeline.bcfg` (clamped to `TIMELINE_MAX_TICKS`).
+    pub max_ticks: u64
+    /// Last pack hash reported by `marrow.ctl.sim.world_time_ms`.
+    pub pack_hash: str
+    /// `true` when the latest `world_time_ms` `load=` reported a dedicated server.
+    pub last_dedicated: bool
+    /// `true` when the latest `world_time_ms` `load=` reported headless mode.
+    pub last_headless: bool
+}
+
+/// Constructs an empty `SnapshotStore` with default limits (32 slots, 64 MiB).
+pub fn SnapshotStore.new() -> SnapshotStore {
+    SnapshotStore {
+        items: Vec.new<TimelineSnapshot>(),
+        total_bytes: 0u64,
+        cap_bytes: TIMELINE_MAX_SNAPSHOT_BYTES,
+        max_slots: TIMELINE_MAX_SNAPSHOTS,
+        next_id: 1u64,
+    }
+}
+
+/// Constructs an empty `TimelineBox` with default settings.
+pub fn TimelineBox.new() -> TimelineBox {
+    TimelineBox {
+        snapshots: SnapshotStore.new(),
+        active_job: .None,
+        pending_catchup: .None,
+        last_receipt: .None,
+        catchup_mode: CatchupMode.Prompt,
+        catchup_mode_explicit: false,
+        file_catchup_mode: CatchupMode.Prompt,
+        max_ticks: TIMELINE_MAX_TICKS,
+        pack_hash: TL_DEFAULT_PACK_HASH,
+        last_dedicated: false,
+        last_headless: false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > TL_I64_MAX - b {
+        TL_I64_MAX
+    } else if b < 0i64 && a < TL_I64_MIN - b {
+        TL_I64_MIN
+    } else {
+        a + b
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0i64 && a > TL_I64_MAX + b {
+        TL_I64_MAX
+    } else if b > 0i64 && a < TL_I64_MIN + b {
+        TL_I64_MIN
+    } else {
+        a - b
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_mode_to_str(mode: CatchupMode) -> str {
+    match mode {
+        .Prompt => "prompt",
+        .Auto => "auto",
+        .Off => "off",
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_parse_mode(raw: str) -> Option<CatchupMode> {
+    if raw == "prompt" {
+        .Some(CatchupMode.Prompt)
+    } else if raw == "auto" {
+        .Some(CatchupMode.Auto)
+    } else if raw == "off" {
+        .Some(CatchupMode.Off)
+    } else {
+        .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_core_is_headless(core: RuntimeCore) -> bool {
+    if core.initialized {
+        (core.host_flags & wire.HOST_FLAG_HEADLESS) != 0u32
+    } else {
+        (core.config_flags & wire.HOST_FLAG_HEADLESS) != 0u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_effective_mode(tl: TimelineBox, headless: bool) -> CatchupMode {
+    if tl.catchup_mode_explicit {
+        tl.catchup_mode
+    } else if headless {
+        CatchupMode.Off
+    } else {
+        tl.file_catchup_mode
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_parse_u64_strict(s: str) -> Option<u64> {
+    let raw: [u8] = s
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_is_valid_hex(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0u64 || raw.len() > TL_MAX_PACK_HASH_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= '0' && c <= '9')
+            || (c >= 'a' && c <= 'f')
+            || (c >= 'A' && c <= 'F')
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_hex_eq_ignore_case(a: str, b: str) -> bool {
+    let ra: [u8] = a
+    let rb: [u8] = b
+    if ra.len() != rb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ra.len() {
+        if tl_ascii_lower(ra[i]) != tl_ascii_lower(rb[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_has_ctrl_byte(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] < 0x20u8 || raw[i] == 0x7Fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_clamp_budget_ms(raw: u64, fallback: u64) -> u64 {
+    if raw == 0u64 {
+        fallback
+    } else if raw > TIMELINE_MAX_BUDGET_MS {
+        TIMELINE_MAX_BUDGET_MS
+    } else {
+        raw
+    }
+}
+
+priv fn tl_ensure_slot() -> u64 needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_TIMELINE)
+    if h != 0u64 {
+        return h
+    }
+    let nh: u64 = rt_slot_new<TimelineBox>(TimelineBox.new())
+    RtC.mrt_slot_set(SLOT_TIMELINE, nh)
+    nh
+}
+
+/// Returns `true` when a time-sliced fast-forward or catch-up job is currently active.
+/// Allocates nothing and returns `false` immediately when `SLOT_TIMELINE` is unallocated.
+@budget(max_heap_allocs: 0)
+pub fn rt_timeline_has_active_job() -> bool needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_TIMELINE)
+    if h == 0u64 {
+        return false
+    }
+    let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+    let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+    let active: bool = sl[0u64].active_job.is_some()
+    rt_box_put<TimelineBox>(h, move bx)
+    active
+}
+
+/// Drops and zeroes both `SLOT_TIMELINE` (`9`) and `SLOT_SIM_SINK` (`12`) when allocated,
+/// and clears `HostBridge.sim_cmd_mode` / `sim_sink_handle` on `SLOT_BRIDGE` when present.
+///
+/// Callers must NOT currently hold `SLOT_BRIDGE` taken via `rt_box_take`.
+pub fn rt_timeline_reset() needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_TIMELINE)
+    if h != 0u64 {
+        RtC.mrt_slot_set(SLOT_TIMELINE, 0u64)
+        let _dropped: bool = rt_slot_try_drop<TimelineBox>(h)
+    }
+    rt_sim_sink_reset()
+}
+
+/// Validates and applies the public `marrow.catchup.mode` config key (`"prompt" | "auto" | "off"`).
+pub fn rt_timeline_set_catchup_mode(val: str) -> i32 needs { RtC } {
+    let .Some(mode) = tl_parse_mode(val) else {
+        return CTL_ERR_INVALID
+    }
+    let h: u64 = tl_ensure_slot()
+    let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+    let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+    sl[0u64].catchup_mode = mode
+    sl[0u64].catchup_mode_explicit = true
+    rt_box_put<TimelineBox>(h, move bx)
+    CTL_OK
+}
+
+// -----------------------------------------------------------------------------
+// Frame / bridge scalar helpers
+// -----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn tl_read_server_tick(core: RuntimeCore) -> u64 {
+    if core.frame.bytes.len() >= wire.HF_SERVER_TICK + 8u64 {
+        wire.get_u64_le(core.frame.bytes, wire.HF_SERVER_TICK)
+    } else {
+        0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_read_world_time(core: RuntimeCore) -> i64 {
+    if core.frame.bytes.len() >= wire.HF_WORLD_TIME_TICKS + 8u64 {
+        wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS)
+    } else {
+        core.world_mirror.world_time
+    }
+}
+
+priv fn tl_write_frame_ticks(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+    server_tick: u64,
+    world_time: i64,
+) needs { sys.SysC } {
+    if core.frame.bytes.len() >= wire.HF_SERVER_TICK + 8u64 {
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_SERVER_TICK, server_tick)
+    }
+    if core.frame.bytes.len() >= wire.HF_WORLD_TIME_TICKS + 8u64 {
+        wire.put_i64_le(mut core.frame.bytes, wire.HF_WORLD_TIME_TICKS, world_time)
+    }
+    if frame_addr != 0u64 {
+        raw_write_u64(frame_addr + wire.HF_SERVER_TICK, server_tick)
+        let wt_buf: [u8; 8] = [0u8; 8]
+        wire.put_i64_le(mut wt_buf, 0u64, world_time)
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_WORLD_TIME_TICKS, wt_buf)
+    }
+}
+
+priv fn tl_drain_port_mirror_once(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let _n: u32 = rt_sync_port_mirror_for_core(mut core, mut b_sl[0u64])
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn tl_set_bridge_sim_mode(mode: u8, is_server: bool) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    rt_sim_sink_enter(mut b_sl[0u64], mode)
+    b_sl[0u64].is_server_hook = is_server
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn tl_bridge_port_bus_len() -> u64 needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return 0u64
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let n: u64 = world_mirror.PortBus.len(b_sl[0u64].port_bus)
+    rt_box_put<HostBridge>(bh, move b_bx)
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_estimate_ports_bytes(arena: world_mirror.PortMirrorArena) -> u64 {
+    let n: u64 = world_mirror.port_count(arena)
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if world_mirror.port_at(arena, i) is .Some(d) {
+            let slot_b: u64 = std.u64.saturating_mul(d.slot_count.to_u64(), TL_PORT_SLOT_EST_BYTES)
+            total = std.u64.saturating_add(total, std.u64.saturating_add(TL_PORT_DESC_EST_BYTES, slot_b))
+        }
+        i += 1u64
+    }
+    total
+}
+
+// -----------------------------------------------------------------------------
+// Balance snapshots and starved/full transition tracking
+// -----------------------------------------------------------------------------
+
+priv fn tl_balance_new() -> TlBalanceSnap {
+    TlBalanceSnap {
+        entries: Vec.new<TlResourceTotal>(),
+        index: Map.new<TlResourceKey, u64>(),
+    }
+}
+
+priv fn tl_balance_add(mut bal: TlBalanceSnap, key: TlResourceKey, amount: i64) {
+    if amount <= 0i64 || key.resource_hash == 0u64 {
+        return
+    }
+    if bal.index.lookup(key) is .Some(idx) {
+        bal.entries[idx].amount = tl_sat_add_i64(bal.entries[idx].amount, amount)
+    } else {
+        let idx: u64 = bal.entries.len()
+        bal.entries.push(TlResourceTotal { key, amount })
+        bal.index.insert(key, idx)
+    }
+}
+
+priv fn tl_capture_balances_from(
+    bus: world_mirror.PortBus,
+    ports: world_mirror.PortMirrorArena,
+) -> TlBalanceSnap {
+    let bal: TlBalanceSnap = tl_balance_new()
+    let bn: u64 = world_mirror.PortBus.len(bus)
+    let bi: u64 = 0u64
+    while bi < bn {
+        if world_mirror.PortBus.get_at(bus, bi) is .Some(v) {
+            if v.amount > 0i64 && v.resource_hash != 0u64 {
+                tl_balance_add(
+                    mut bal,
+                    TlResourceKey {
+                        source: TL_SRC_PORT_BUS,
+                        domain: world_mirror.PortDomain.to_u8(v.key.domain),
+                        resource_hash: v.resource_hash,
+                        meta_id: v.meta_id,
+                    },
+                    v.amount,
+                )
+            }
+        }
+        bi += 1u64
+    }
+    let pn: u64 = world_mirror.port_count(ports)
+    let pi: u64 = 0u64
+    while pi < pn {
+        if world_mirror.port_at(ports, pi) is .Some(d) {
+            let sc: u64 = d.slot_count.to_u64()
+            let si: u64 = 0u64
+            while si < sc {
+                if world_mirror.get_port_slot(ports, d.dim, d.x, d.y, d.z, d.side, si.to_u16()) is .Some(sd) {
+                    if sd.amount > 0i64 && sd.resource_hash != 0u64 {
+                        tl_balance_add(
+                            mut bal,
+                            TlResourceKey {
+                                source: TL_SRC_WORLD_MIRROR,
+                                domain: sd.kind,
+                                resource_hash: sd.resource_hash,
+                                meta_id: sd.meta_id,
+                            },
+                            sd.amount,
+                        )
+                    }
+                }
+                si += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    bal
+}
+
+priv fn tl_capture_balances_live(core: RuntimeCore) -> TlBalanceSnap needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        let empty_bus: world_mirror.PortBus = world_mirror.PortBus.new()
+        return tl_capture_balances_from(empty_bus, core.world_mirror.ports)
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].world_borrowed {
+        tl_capture_balances_from(b_sl[0u64].port_bus, b_sl[0u64].world_mirror.ports)
+    } else {
+        tl_capture_balances_from(b_sl[0u64].port_bus, core.world_mirror.ports)
+    }
+}
+
+priv fn tl_fill_new() -> TlFillTracker {
+    TlFillTracker {
+        flags: Map.new<TlEndpointKey, u8>(),
+        first_starved_tick: .None,
+        first_full_tick: .None,
+    }
+}
+
+priv fn tl_fill_observe_one(
+    mut ft: TlFillTracker,
+    key: TlEndpointKey,
+    amount: i64,
+    capacity: i64,
+    tick_offset: u64,
+    record_transitions: bool,
+) {
+    if capacity <= 0i64 {
+        return
+    }
+    let prev: u8 = ft.flags.lookup(key) ?? 0u8
+    if record_transitions {
+        if ft.first_starved_tick.is_none() && (prev & TL_FLAG_SAW_NONEMPTY) != 0u8 && amount <= 0i64 {
+            ft.first_starved_tick = .Some(tick_offset)
+        }
+        if ft.first_full_tick.is_none() && (prev & TL_FLAG_SAW_NONFULL) != 0u8 && amount >= capacity {
+            ft.first_full_tick = .Some(tick_offset)
+        }
+    }
+    let next: u8 = prev
+        | (if amount > 0i64 { TL_FLAG_SAW_NONEMPTY } else { 0u8 })
+        | (if amount < capacity { TL_FLAG_SAW_NONFULL } else { 0u8 })
+    if next != prev {
+        ft.flags.insert(key, next)
+    }
+}
+
+priv fn tl_fill_scan(
+    mut ft: TlFillTracker,
+    bus: world_mirror.PortBus,
+    ports: world_mirror.PortMirrorArena,
+    tick_offset: u64,
+    record_transitions: bool,
+) {
+    if record_transitions && ft.first_starved_tick.is_some() && ft.first_full_tick.is_some() {
+        return
+    }
+    let bn: u64 = world_mirror.PortBus.len(bus)
+    let bi: u64 = 0u64
+    while bi < bn {
+        if world_mirror.PortBus.get_at(bus, bi) is .Some(v) {
+            let k: TlEndpointKey = TlEndpointKey {
+                source: TL_SRC_PORT_BUS,
+                dim: v.key.dim,
+                x: v.key.x,
+                y: v.key.y,
+                z: v.key.z,
+                face: v.key.face,
+                domain: world_mirror.PortDomain.to_u8(v.key.domain),
+            }
+            tl_fill_observe_one(mut ft, k, v.amount, v.capacity, tick_offset, record_transitions)
+        }
+        bi += 1u64
+    }
+    let pn: u64 = world_mirror.port_count(ports)
+    let pi: u64 = 0u64
+    while pi < pn {
+        if world_mirror.port_at(ports, pi) is .Some(d) {
+            let fs: world_mirror.PortFillSummary = world_mirror.port_fill_summary(ports, pi)
+            let k: TlEndpointKey = TlEndpointKey {
+                source: TL_SRC_WORLD_MIRROR,
+                dim: d.dim,
+                x: d.x,
+                y: d.y,
+                z: d.z,
+                face: d.side,
+                domain: d.kind_mask,
+            }
+            tl_fill_observe_one(mut ft, k, fs.total_count, fs.total_capacity, tick_offset, record_transitions)
+        }
+        pi += 1u64
+    }
+}
+
+priv fn tl_fill_seed_live(core: RuntimeCore) -> TlFillTracker needs { RtC } {
+    let ft: TlFillTracker = tl_fill_new()
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return ft
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].world_borrowed {
+        tl_fill_scan(mut ft, b_sl[0u64].port_bus, b_sl[0u64].world_mirror.ports, 0u64, false)
+    } else {
+        tl_fill_scan(mut ft, b_sl[0u64].port_bus, core.world_mirror.ports, 0u64, false)
+    }
+    ft
+}
+
+priv fn tl_build_receipt(
+    kind: str,
+    ticks_requested: u64,
+    ticks_run: u64,
+    exact: bool,
+    start_tick: u64,
+    end_tick: u64,
+    wall_ns: u64,
+    stop_reason: str,
+    stats: SimSinkStats,
+    before: TlBalanceSnap,
+    after: TlBalanceSnap,
+    first_starved_tick: Option<u64>,
+    first_full_tick: Option<u64>,
+) -> LastReceipt {
+    let deltas: Vec<TimelinePortDelta> = Vec.new<TimelinePortDelta>()
+    let d_items: i64 = 0i64
+    let d_fluid: i64 = 0i64
+    let d_energy: i64 = 0i64
+    let d_chem: i64 = 0i64
+
+    let bi: u64 = 0u64
+    while bi < before.entries.len() {
+        let be: TlResourceTotal = before.entries[bi]
+        let aft_amt: i64 = match after.index.lookup(be.key) {
+            .Some(ai) => after.entries[ai].amount,
+            .None => 0i64,
+        }
+        let diff: i64 = tl_sat_sub_i64(aft_amt, be.amount)
+        if diff != 0i64 {
+            if be.key.domain == world_mirror.PORT_KIND_ITEM {
+                d_items = tl_sat_add_i64(d_items, diff)
+            } else if be.key.domain == world_mirror.PORT_KIND_FLUID {
+                d_fluid = tl_sat_add_i64(d_fluid, diff)
+            } else if be.key.domain == world_mirror.PORT_KIND_ENERGY {
+                d_energy = tl_sat_add_i64(d_energy, diff)
+            } else if be.key.domain == world_mirror.PORT_KIND_CHEMICAL {
+                d_chem = tl_sat_add_i64(d_chem, diff)
+            }
+            if deltas.len() < TIMELINE_MAX_RECEIPT_DELTAS {
+                deltas.push(TimelinePortDelta {
+                    source: be.key.source,
+                    domain: be.key.domain,
+                    resource_hash: be.key.resource_hash,
+                    meta_id: be.key.meta_id,
+                    before: be.amount,
+                    after: aft_amt,
+                    delta: diff,
+                })
+            }
+        }
+        bi += 1u64
+    }
+
+    let ai: u64 = 0u64
+    while ai < after.entries.len() {
+        let ae: TlResourceTotal = after.entries[ai]
+        if !before.index.contains(ae.key) && ae.amount != 0i64 {
+            if ae.key.domain == world_mirror.PORT_KIND_ITEM {
+                d_items = tl_sat_add_i64(d_items, ae.amount)
+            } else if ae.key.domain == world_mirror.PORT_KIND_FLUID {
+                d_fluid = tl_sat_add_i64(d_fluid, ae.amount)
+            } else if ae.key.domain == world_mirror.PORT_KIND_ENERGY {
+                d_energy = tl_sat_add_i64(d_energy, ae.amount)
+            } else if ae.key.domain == world_mirror.PORT_KIND_CHEMICAL {
+                d_chem = tl_sat_add_i64(d_chem, ae.amount)
+            }
+            if deltas.len() < TIMELINE_MAX_RECEIPT_DELTAS {
+                deltas.push(TimelinePortDelta {
+                    source: ae.key.source,
+                    domain: ae.key.domain,
+                    resource_hash: ae.key.resource_hash,
+                    meta_id: ae.key.meta_id,
+                    before: 0i64,
+                    after: ae.amount,
+                    delta: ae.amount,
+                })
+            }
+        }
+        ai += 1u64
+    }
+
+    LastReceipt {
+        kind: kind.clone(),
+        ticks_requested,
+        ticks_run,
+        exact,
+        start_tick,
+        end_tick,
+        wall_ns,
+        stop_reason: stop_reason.clone(),
+        coalesced_cmds: stats.coalesced,
+        suppressed_cmds: stats.suppressed,
+        pending_flush_cmds: stats.pending_records,
+        dropped_items: stats.dropped_items,
+        first_starved_tick,
+        first_full_tick,
+        delta_items: d_items,
+        delta_fluid_mb: d_fluid,
+        delta_energy_fe: d_energy,
+        delta_chem_mb: d_chem,
+        port_deltas: move deltas,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// SnapshotStore (in-memory capture & restore, zero disk I/O)
+// -----------------------------------------------------------------------------
+
+priv fn tl_store_evict_oldest(mut store: SnapshotStore) {
+    let n: u64 = store.items.len()
+    if n == 0u64 {
+        return
+    }
+    let evicted_bytes: u64 = store.items[0u64].total_bytes
+    let next: Vec<TimelineSnapshot> = Vec.with_capacity<TimelineSnapshot>(n - 1u64)
+    let i: u64 = 1u64
+    while i < n {
+        let item: TimelineSnapshot = std.mem.replace<TimelineSnapshot>(
+            mut store.items[i],
+            TimelineSnapshot {
+                id: 0u64,
+                tick: 0u64,
+                world_time: 0i64,
+                unix_ms: 0u64,
+                label: "",
+                total_bytes: 0u64,
+                blobs: WorldSaveBlobsSnap { slots: Vec.new<SavedBlobSlot>(), next_write_seq: 0u64, total_bytes: 0u64 },
+                ports: world_mirror.PortMirrorArena.with_capacity(4u64, 16u64),
+            },
+        )
+        next.push(move item)
+        i += 1u64
+    }
+    store.items = move next
+    store.total_bytes = if store.total_bytes >= evicted_bytes { store.total_bytes - evicted_bytes } else { 0u64 }
+}
+
+/// Inserts `snap` into `store`, evicting oldest entries to stay within `max_slots` and
+/// `cap_bytes`. Rejects a single snapshot larger than `cap_bytes` without evicting anything.
+pub fn rt_snapshot_store_push(mut store: SnapshotStore, move snap: TimelineSnapshot) -> i32 {
+    if snap.total_bytes > store.cap_bytes || store.max_slots == 0u64 {
+        return SIM_ERR_TOO_LARGE
+    }
+    if store.next_id == 0u64 || store.next_id > TL_I32_MAX_U64 {
+        return CTL_ERR_INVALID
+    }
+    while store.items.len() >= store.max_slots
+        || (store.items.len() > 0u64 && store.total_bytes > store.cap_bytes - snap.total_bytes)
+    {
+        tl_store_evict_oldest(mut store)
+    }
+    let id: u64 = store.next_id
+    store.next_id = id + 1u64
+    snap.id = id
+    store.total_bytes = std.u64.saturating_add(store.total_bytes, snap.total_bytes)
+    store.items.push(move snap)
+    id.to_i32()
+}
+
+/// Captures an in-memory snapshot by running `HOOK_WORLD_SAVE` in place against
+/// `core.save_blobs` (skipping `rt_save_world_blobs`, zero disk writes) and cloning
+/// non-empty buckets plus `core.world_mirror.ports`.
+pub fn rt_timeline_snapshot_with(
+    mut core: RuntimeCore,
+    label: str,
+    unix_ms: u64,
+) -> i32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    if !core.initialized {
+        return CTL_ERR_INVALID
+    }
+    if label.len() > TIMELINE_MAX_LABEL_BYTES || tl_has_ctrl_byte(label) {
+        return CTL_ERR_INVALID
+    }
+    if rt_timeline_has_active_job() || rt_sim_sink_pending_count() > 0u64 {
+        return CTL_ERR_BAD_ARG
+    }
+    if core.world_borrowed_to_bridge {
+        commit_bridge_live_world(mut core)
+    }
+    if core.save_blobs.access_blocked {
+        return CTL_ERR_DENIED
+    }
+    let frame_addr: u64 = core.frame_addr
+    tl_drain_port_mirror_once(mut core)
+
+    if has_subscribed_dyn_mods_with(core, wire.HOOK_WORLD_SAVE) {
+        let traps_before: u64 = core.loader.total_traps
+        let quar_before: u32 = core.loader.quarantined_count
+        sync_bridge_from_core(mut core, true, false, frame_addr)
+        let _of: u32 = dispatch_dynamic_mods_with(mut core, frame_addr, wire.HOOK_WORLD_SAVE)
+        let _fl: u32 = flush_bridge_outputs(mut core, frame_addr)
+        if core.world_borrowed_to_bridge {
+            commit_bridge_live_world(mut core)
+        }
+        if core.loader.total_traps > traps_before || core.loader.quarantined_count > quar_before {
+            return SIM_ERR_MOD_TRAP
+        }
+    }
+
+    let blob_bytes: u64 = rt_save_blobs_snapshot_bytes(core.save_blobs)
+    let port_bytes: u64 = tl_estimate_ports_bytes(core.world_mirror.ports)
+    let total_bytes: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(blob_bytes, port_bytes),
+        label.len(),
+    )
+    if total_bytes > TIMELINE_MAX_SNAPSHOT_BYTES {
+        return SIM_ERR_TOO_LARGE
+    }
+
+    let blobs: WorldSaveBlobsSnap = rt_save_blobs_clone_snapshot(core.save_blobs)
+    let ports: world_mirror.PortMirrorArena = world_mirror.clone_ports(core.world_mirror.ports)
+    let snap: TimelineSnapshot = TimelineSnapshot {
+        id: 0u64,
+        tick: tl_read_server_tick(core),
+        world_time: tl_read_world_time(core),
+        unix_ms,
+        label: label.clone(),
+        total_bytes,
+        blobs: move blobs,
+        ports: move ports,
+    }
+    let h: u64 = tl_ensure_slot()
+    let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+    defer rt_box_put<TimelineBox>(h, move bx)
+    let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+    rt_snapshot_store_push(mut sl[0u64].snapshots, move snap)
+}
+
+/// Restores snapshot `snap_id` (`0` = latest) in memory without wiping `world_mirror.chunks`.
+///
+/// Clears `PortBus` before dispatching `HOOK_WORLD_LOAD` so mods that reclaim/re-stage
+/// `PortBus` balances during save/load never double-count.
+pub fn rt_timeline_restore_with(
+    mut core: RuntimeCore,
+    snap_id: u64,
+) -> i32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    if !core.initialized {
+        return CTL_ERR_INVALID
+    }
+    if rt_timeline_has_active_job() {
+        return CTL_ERR_BAD_ARG
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_TIMELINE)
+    if h == 0u64 {
+        return CTL_ERR_INVALID
+    }
+    if core.world_borrowed_to_bridge {
+        commit_bridge_live_world(mut core)
+    }
+    if core.save_blobs.access_blocked {
+        return CTL_ERR_DENIED
+    }
+
+    let restored_id: u64 = 0u64
+    let snap_tick: u64 = 0u64
+    let snap_wt: i64 = 0i64
+    {
+        let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+        defer rt_box_put<TimelineBox>(h, move bx)
+        let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+        let n: u64 = sl[0u64].snapshots.items.len()
+        if n == 0u64 {
+            return CTL_ERR_INVALID
+        }
+        let found: Option<u64> = if snap_id == 0u64 {
+            .Some(n - 1u64)
+        } else {
+            let idx_opt: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < n {
+                if sl[0u64].snapshots.items[i].id == snap_id {
+                    idx_opt = .Some(i)
+                    break
+                }
+                i += 1u64
+            }
+            idx_opt
+        }
+        let .Some(idx) = found else {
+            return CTL_ERR_INVALID
+        }
+        restored_id = sl[0u64].snapshots.items[idx].id
+        snap_tick = sl[0u64].snapshots.items[idx].tick
+        snap_wt = sl[0u64].snapshots.items[idx].world_time
+        rt_save_blobs_restore_snapshot(
+            mut core.save_blobs,
+            sl[0u64].snapshots.items[idx].blobs,
+            mut core.dirty_saves,
+            true,
+        )
+        world_mirror.restore_ports(mut core.world_mirror.ports, sl[0u64].snapshots.items[idx].ports)
+    }
+
+    // Replay any leftover block/redstone undo and discard superseded coalesced commands.
+    rt_sim_sink_replay_undo(mut core.world_mirror, false)
+    rt_sim_sink_clear()
+
+    // Always clear PortBus before HOOK_WORLD_LOAD (never replay post-save PortBus).
+    rt_clear_bridge_port_bus()
+
+    let frame_addr: u64 = core.frame_addr
+    tl_write_frame_ticks(mut core, frame_addr, snap_tick, snap_wt)
+    core.world_mirror.world_time = snap_wt
+    tl_set_bridge_sim_mode(SIM_CMD_LIVE, false)
+
+    let traps_before: u64 = core.loader.total_traps
+    let quar_before: u32 = core.loader.quarantined_count
+    if has_subscribed_dyn_mods_with(core, wire.HOOK_WORLD_LOAD) {
+        sync_bridge_from_core(mut core, true, false, frame_addr)
+        let _of: u32 = dispatch_dynamic_mods_with(mut core, frame_addr, wire.HOOK_WORLD_LOAD)
+        let _fl: u32 = flush_bridge_outputs(mut core, frame_addr)
+    }
+    if core.world_borrowed_to_bridge {
+        commit_bridge_live_world(mut core)
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rt_sim_sink_leave(mut b_sl[0u64])
+        b_sl[0u64].is_server_hook = false
+        b_sl[0u64].server_tick = snap_tick
+        b_sl[0u64].world_time = snap_wt
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    if core.loader.total_traps > traps_before || core.loader.quarantined_count > quar_before {
+        return SIM_ERR_MOD_TRAP
+    }
+    restored_id.to_i32()
+}
+
+// -----------------------------------------------------------------------------
+// Shared tight-loop stepper (used by `step_ff` and `run_forecast`)
+// -----------------------------------------------------------------------------
+
+priv struct TlSliceOutcome {
+    pub stop_reason: str
+    pub slice_ns: u64
+}
+
+priv fn tl_run_slice_with(
+    mut core: RuntimeCore,
+    mode: u8,
+    ticks_requested: u64,
+    exact: bool,
+    slice_budget_ns: u64,
+    rem_total_ns: u64,
+    mut ticks_run: u64,
+    mut quiet_ticks: u64,
+    mut cur_tick: u64,
+    mut cur_wt: i64,
+    mut fill: TlFillTracker,
+    keep_mode_on_exit: bool,
+) -> TlSliceOutcome needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    let frame_addr: u64 = core.frame_addr
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return TlSliceOutcome { stop_reason: "completed", slice_ns: 0u64 }
+    }
+
+    // Borrow `world_mirror` / `save_blobs` / `dirty_saves` once for the entire slice.
+    tl_write_frame_ticks(mut core, frame_addr, cur_tick, cur_wt)
+    sync_bridge_from_core(mut core, true, false, frame_addr)
+
+    let prev_pb_gen: u64 = 0u64
+    let prev_dt: f32 = 0.05f32
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        prev_dt = b_sl[0u64].dt_sec
+        rt_sim_sink_enter(mut b_sl[0u64], mode)
+        b_sl[0u64].is_server_hook = true
+        b_sl[0u64].dt_sec = 0.05f32
+        b_sl[0u64].server_tick = cur_tick
+        b_sl[0u64].world_time = cur_wt
+        prev_pb_gen = world_mirror.PortBus.generation(b_sl[0u64].port_bus)
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    let prev_mut_seq: u64 = rt_sim_sink_mutation_seq()
+    let traps_before: u64 = core.loader.total_traps
+    let quar_before: u32 = core.loader.quarantined_count
+    let has_srv_mods: bool = has_subscribed_dyn_mods_with(core, wire.HOOK_SERVER_TICK)
+
+    let t_start: u64 = std.sys.Clock.now()
+    let slice_ticks: u64 = 0u64
+    let stop_reason: str = ""
+    let deferred_fill_scan: bool = false
+
+    while ticks_run < ticks_requested {
+        cur_tick = std.u64.saturating_add(cur_tick, 1u64)
+        cur_wt = if cur_wt < TL_I64_MAX { cur_wt + 1i64 } else { cur_wt }
+        tl_write_frame_ticks(mut core, frame_addr, cur_tick, cur_wt)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].server_tick = cur_tick
+            b_sl[0u64].world_time = cur_wt
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].dt_sec = 0.05f32
+            if b_sl[0u64].world_borrowed {
+                b_sl[0u64].world_mirror.world_time = cur_wt
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        if has_srv_mods {
+            let _of: u32 = dispatch_dynamic_mods_with(mut core, frame_addr, wire.HOOK_SERVER_TICK)
+        }
+        ticks_run += 1u64
+        slice_ticks += 1u64
+
+        if core.loader.total_traps > traps_before || core.loader.quarantined_count > quar_before {
+            stop_reason = "mod_trap"
+            break
+        }
+
+        let cur_mut_seq: u64 = rt_sim_sink_mutation_seq()
+        let cur_pb_gen: u64 = 0u64
+        let changed: bool = false
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            cur_pb_gen = world_mirror.PortBus.generation(b_sl[0u64].port_bus)
+            changed = cur_pb_gen != prev_pb_gen || cur_mut_seq != prev_mut_seq
+            let need_fill: bool = fill.first_starved_tick.is_none() || fill.first_full_tick.is_none()
+            if need_fill && (changed || (deferred_fill_scan && (slice_ticks & (TIMELINE_CLOCK_CHECK_INTERVAL - 1u64)) == 0u64)) {
+                let p_total: u64 = world_mirror.PortBus.len(b_sl[0u64].port_bus)
+                    + (if b_sl[0u64].world_borrowed { world_mirror.port_count(b_sl[0u64].world_mirror.ports) } else { world_mirror.port_count(core.world_mirror.ports) })
+                if p_total <= TL_PORT_SCAN_EXACT_LIMIT || (slice_ticks & (TIMELINE_CLOCK_CHECK_INTERVAL - 1u64)) == 0u64 {
+                    if b_sl[0u64].world_borrowed {
+                        tl_fill_scan(mut fill, b_sl[0u64].port_bus, b_sl[0u64].world_mirror.ports, ticks_run, true)
+                    } else {
+                        tl_fill_scan(mut fill, b_sl[0u64].port_bus, core.world_mirror.ports, ticks_run, true)
+                    }
+                    deferred_fill_scan = false
+                } else {
+                    deferred_fill_scan = true
+                }
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        if changed {
+            quiet_ticks = 0u64
+            prev_pb_gen = cur_pb_gen
+            prev_mut_seq = cur_mut_seq
+        } else {
+            quiet_ticks += 1u64
+            if !exact && quiet_ticks >= TIMELINE_QUIET_WINDOW {
+                stop_reason = "steady_state_idle"
+                break
+            }
+        }
+
+        if (slice_ticks & (TIMELINE_CLOCK_CHECK_INTERVAL - 1u64)) == 0u64 && ticks_run < ticks_requested {
+            let now_ns: u64 = std.sys.Clock.now()
+            let dt_ns: u64 = if now_ns > t_start { now_ns - t_start } else { 0u64 }
+            if dt_ns >= rem_total_ns {
+                stop_reason = "budget_ms"
+                break
+            }
+            if dt_ns >= slice_budget_ns {
+                break
+            }
+        }
+    }
+
+    if deferred_fill_scan && (fill.first_starved_tick.is_none() || fill.first_full_tick.is_none()) {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].world_borrowed {
+            tl_fill_scan(mut fill, b_sl[0u64].port_bus, b_sl[0u64].world_mirror.ports, ticks_run, true)
+        } else {
+            tl_fill_scan(mut fill, b_sl[0u64].port_bus, core.world_mirror.ports, ticks_run, true)
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+
+    let t_end: u64 = std.sys.Clock.now()
+    let slice_ns: u64 = if t_end > t_start { t_end - t_start } else { 0u64 }
+    if stop_reason.len() == 0u64 {
+        if ticks_run >= ticks_requested {
+            stop_reason = "completed"
+        } else if slice_ns >= rem_total_ns {
+            stop_reason = "budget_ms"
+        }
+    }
+
+    // Always commit `world_mirror` back and reset `is_server_hook` on every exit path.
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if !keep_mode_on_exit {
+            rt_sim_sink_leave(mut b_sl[0u64])
+        }
+        b_sl[0u64].is_server_hook = false
+        b_sl[0u64].dt_sec = prev_dt
+        b_sl[0u64].out_flags = 0u32
+        b_sl[0u64].server_tick = cur_tick
+        b_sl[0u64].world_time = cur_wt
+        rt_commit_live_world_to_core(mut core, mut b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+
+    TlSliceOutcome { stop_reason: move stop_reason, slice_ns }
+}
+
+// -----------------------------------------------------------------------------
+// Time-sliced Fast-Forward / Catch-Up (`start_ff`, `step_ff`, `cancel_ff`)
+// -----------------------------------------------------------------------------
+
+/// Starts a time-sliced fast-forward or offline catch-up job.
+///
+/// Returns `0` on success, `-1` when a job is already active or unflushed coalesced
+/// commands remain in `SLOT_SIM_SINK`, or `-2` on invalid arguments.
+pub fn rt_timeline_start_ff(
+    mut core: RuntimeCore,
+    ticks: u64,
+    max_ms: u64,
+    slice_ms: u64,
+    exact: bool,
+    reason: str,
+) -> i32 needs { sys.SysC, RtC } {
+    if !core.initialized || ticks == 0u64 {
+        return CTL_ERR_INVALID
+    }
+    if reason != "ff" && reason != "catchup" {
+        return CTL_ERR_INVALID
+    }
+    if rt_timeline_has_active_job() || rt_sim_sink_pending_count() > 0u64 {
+        return CTL_ERR_BAD_ARG
+    }
+    if core.world_borrowed_to_bridge {
+        commit_bridge_live_world(mut core)
+    }
+    tl_drain_port_mirror_once(mut core)
+    rt_sim_sink_begin()
+
+    let clamped_ticks: u64 = if ticks > TIMELINE_MAX_TICKS { TIMELINE_MAX_TICKS } else { ticks }
+    let eff_max_ms: u64 = tl_clamp_budget_ms(max_ms, TIMELINE_DEFAULT_FF_MAX_MS)
+    let eff_slice_ms: u64 = tl_clamp_budget_ms(slice_ms, TIMELINE_DEFAULT_SLICE_MS)
+    let start_tick: u64 = tl_read_server_tick(core)
+    let start_wt: i64 = tl_read_world_time(core)
+    let before_bal: TlBalanceSnap = tl_capture_balances_live(core)
+    let fill: TlFillTracker = tl_fill_seed_live(core)
+
+    let job: CatchupJob = CatchupJob {
+        reason: reason.clone(),
+        ticks_requested: clamped_ticks,
+        ticks_run: 0u64,
+        quiet_ticks: 0u64,
+        exact,
+        slice_ms: eff_slice_ms,
+        max_ms: eff_max_ms,
+        elapsed_ns: 0u64,
+        start_tick,
+        current_tick: start_tick,
+        current_world_time: start_wt,
+        before_bal: move before_bal,
+        fill: move fill,
+    }
+    let h: u64 = tl_ensure_slot()
+    let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+    let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+    sl[0u64].active_job = .Some(move job)
+    if reason == "catchup" {
+        sl[0u64].pending_catchup = .None
+    }
+    rt_box_put<TimelineBox>(h, move bx)
+    CTL_OK
+}
+
+/// Executes one slice of the active fast-forward / catch-up job.
+///
+/// Returns `1` while still running, `0` when finished (ready for `flush_step`),
+/// `SIM_ERR_MOD_TRAP` (`-7`) when aborted by a mod trap/quarantine, or `-2` when no job is active.
+pub fn rt_timeline_step_ff_with(
+    mut core: RuntimeCore,
+    slice_ms_override: u64,
+) -> i32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    if !core.initialized {
+        return CTL_ERR_INVALID
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_TIMELINE)
+    if h == 0u64 {
+        return CTL_ERR_INVALID
+    }
+    // Move the job out while stepping so `SLOT_TIMELINE` is never held across mod dispatch.
+    let job_opt: Option<CatchupJob> = {
+        let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+        let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+        let taken: Option<CatchupJob> = std.mem.replace<Option<CatchupJob>>(mut sl[0u64].active_job, .None)
+        rt_box_put<TimelineBox>(h, move bx)
+        taken
+    }
+    let .Some(job) = job_opt else {
+        return CTL_ERR_INVALID
+    }
+
+    let eff_slice_ms: u64 = if slice_ms_override == 0u64 {
+        job.slice_ms
+    } else {
+        tl_clamp_budget_ms(slice_ms_override, job.slice_ms)
+    }
+    let slice_budget_ns: u64 = std.u64.saturating_mul(eff_slice_ms, TL_NS_PER_MS)
+    let total_budget_ns: u64 = std.u64.saturating_mul(job.max_ms, TL_NS_PER_MS)
+    let rem_total_ns: u64 = if total_budget_ns > job.elapsed_ns { total_budget_ns - job.elapsed_ns } else { 0u64 }
+
+    let out: TlSliceOutcome = if rem_total_ns == 0u64 {
+        TlSliceOutcome { stop_reason: "budget_ms", slice_ns: 0u64 }
+    } else {
+        tl_run_slice_with(
+            mut core,
+            SIM_CMD_COALESCE,
+            job.ticks_requested,
+            job.exact,
+            slice_budget_ns,
+            rem_total_ns,
+            mut job.ticks_run,
+            mut job.quiet_ticks,
+            mut job.current_tick,
+            mut job.current_world_time,
+            mut job.fill,
+            false,
+        )
+    }
+    job.elapsed_ns = std.u64.saturating_add(job.elapsed_ns, out.slice_ns)
+
+    if out.stop_reason.len() == 0u64 {
+        let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+        let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+        sl[0u64].active_job = .Some(move job)
+        rt_box_put<TimelineBox>(h, move bx)
+        return 1i32
+    }
+
+    let after_bal: TlBalanceSnap = tl_capture_balances_live(core)
+    let stats: SimSinkStats = rt_sim_sink_stats()
+    let is_trap: bool = out.stop_reason == "mod_trap"
+    let receipt: LastReceipt = tl_build_receipt(
+        job.reason,
+        job.ticks_requested,
+        job.ticks_run,
+        job.exact,
+        job.start_tick,
+        job.current_tick,
+        job.elapsed_ns,
+        out.stop_reason,
+        stats,
+        job.before_bal,
+        after_bal,
+        job.fill.first_starved_tick,
+        job.fill.first_full_tick,
+    )
+    let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+    let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+    sl[0u64].last_receipt = .Some(move receipt)
+    rt_box_put<TimelineBox>(h, move bx)
+    if is_trap { SIM_ERR_MOD_TRAP } else { CTL_OK }
+}
+
+/// Cancels any active fast-forward / catch-up job, recording a `"cancelled"` receipt.
+/// Already-coalesced commands stay in `SLOT_SIM_SINK` for `flush_step` so host and mod
+/// state remain consistent with the ticks that already ran.
+pub fn rt_timeline_cancel_ff(mut core: RuntimeCore) -> i32 needs { RtC } {
+    if core.world_borrowed_to_bridge {
+        commit_bridge_live_world(mut core)
+    }
+    tl_set_bridge_sim_mode(SIM_CMD_LIVE, false)
+    let h: u64 = RtC.mrt_slot_get(SLOT_TIMELINE)
+    if h == 0u64 {
+        return CTL_OK
+    }
+    let job_opt: Option<CatchupJob> = {
+        let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+        let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+        let taken: Option<CatchupJob> = std.mem.replace<Option<CatchupJob>>(mut sl[0u64].active_job, .None)
+        rt_box_put<TimelineBox>(h, move bx)
+        taken
+    }
+    if job_opt is .Some(job) {
+        let after_bal: TlBalanceSnap = tl_capture_balances_live(core)
+        let stats: SimSinkStats = rt_sim_sink_stats()
+        let receipt: LastReceipt = tl_build_receipt(
+            job.reason,
+            job.ticks_requested,
+            job.ticks_run,
+            job.exact,
+            job.start_tick,
+            job.current_tick,
+            job.elapsed_ns,
+            "cancelled",
+            stats,
+            job.before_bal,
+            after_bal,
+            job.fill.first_starved_tick,
+            job.fill.first_full_tick,
+        )
+        let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+        let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+        sl[0u64].last_receipt = .Some(move receipt)
+        rt_box_put<TimelineBox>(h, move bx)
+    }
+    CTL_OK
+}
+
+// -----------------------------------------------------------------------------
+// Synchronous non-mutating `run_forecast`
+// -----------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct TlBlobDigest {
+    pub key: u64
+    pub len: u64
+    pub hash: u64
+}
+
+priv struct TlSlotDigest {
+    pub slot: u32
+    pub mod_id_len: u64
+    pub mod_id_hash: u64
+    pub entries: Vec<TlBlobDigest>
+}
+
+// Captures lightweight (key, len, xxh64) digests for non-empty slots that are NOT
+// already marked dirty in `prev_dirty`, so `run_forecast` preserves dirty marks
+// only for slots whose in-place step-1 `HOOK_WORLD_SAVE` actually changed bytes.
+priv fn tl_capture_clean_slot_digests(
+    blobs: WorldSaveBlobs,
+    prev_dirty: save.DirtySaveTracker,
+) -> Vec<TlSlotDigest> {
+    let out: Vec<TlSlotDigest> = Vec.new<TlSlotDigest>()
+    let limit: u64 = wsave_slot_limit(blobs)
+    let s: u64 = 0u64
+    while s < limit {
+        if !save.DirtySaveTracker.is_dirty(prev_dirty, s) {
+            let mid_len: u64 = blobs.mod_ids[s].len()
+            let b_len: u64 = blobs.buckets[s].len()
+            if mid_len > 0u64 || b_len > 0u64 {
+                let mid_raw: [u8] = blobs.mod_ids[s]
+                let keys: [u64] = blobs.buckets[s].keys_view()
+                let entries: Vec<TlBlobDigest> = Vec.with_capacity<TlBlobDigest>(keys.len())
+                let ki: u64 = 0u64
+                while ki < keys.len() {
+                    let k: u64 = keys[ki]
+                    if blobs.buckets[s].get_view(k) is .Some(v) {
+                        entries.push(TlBlobDigest {
+                            key: k,
+                            len: v.len(),
+                            hash: std.hash.xxh64(v.view_of(), 0u64),
+                        })
+                    }
+                    ki += 1u64
+                }
+                out.push(TlSlotDigest {
+                    slot: s.to_u32(),
+                    mod_id_len: mid_len,
+                    mod_id_hash: std.hash.xxh64(mid_raw, 0u64),
+                    entries: move entries,
+                })
+            }
+        }
+        s += 1u64
+    }
+    out
+}
+
+priv fn tl_slot_digest_matches(blobs: WorldSaveBlobs, s: u64, d: TlSlotDigest) -> bool {
+    let mid_raw: [u8] = blobs.mod_ids[s]
+    if mid_raw.len() != d.mod_id_len || std.hash.xxh64(mid_raw, 0u64) != d.mod_id_hash {
+        return false
+    }
+    if blobs.buckets[s].len() != d.entries.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < d.entries.len() {
+        let e: TlBlobDigest = d.entries[i]
+        let .Some(v) = blobs.buckets[s].get_view(e.key) else {
+            return false
+        }
+        if v.len() != e.len || std.hash.xxh64(v.view_of(), 0u64) != e.hash {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tl_compute_restore_dirty(
+    blobs: WorldSaveBlobs,
+    prev_dirty: save.DirtySaveTracker,
+    pre_digests: Vec<TlSlotDigest>,
+) -> save.DirtySaveTracker {
+    let restore: save.DirtySaveTracker = prev_dirty
+    let limit: u64 = wsave_slot_limit(blobs)
+    let di: u64 = 0u64
+    let s: u64 = 0u64
+    while s < limit {
+        if !save.DirtySaveTracker.is_dirty(prev_dirty, s) {
+            let had_digest: bool = di < pre_digests.len() && pre_digests[di].slot.to_u64() == s
+            if had_digest {
+                if !tl_slot_digest_matches(blobs, s, pre_digests[di]) {
+                    let _md: bool = save.DirtySaveTracker.mark_dirty(mut restore, s)
+                }
+                di += 1u64
+            } else if blobs.buckets[s].len() > 0u64 {
+                let _md: bool = save.DirtySaveTracker.mark_dirty(mut restore, s)
+            }
+        }
+        s += 1u64
+    }
+    restore
+}
+
+/// Runs a synchronous "what-if" forecast of up to `ticks` (capped at `576,000`) within
+/// `max_ms` (default `500 ms`) and always rolls back to an ephemeral in-memory snapshot.
+///
+/// Never modifies the 32-slot user `SnapshotStore`, never writes to disk, never pushes
+/// to `serverCmd`/`clientCmd`/sideband rings, and restores `dirty_saves`, `server_tick`,
+/// `world_time`, `world_mirror.ports`, and mutated `world_mirror.chunks` blocks.
+pub fn rt_timeline_run_forecast_with(
+    mut core: RuntimeCore,
+    ticks: u64,
+    max_ms: u64,
+    exact: bool,
+) -> i32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    if !core.initialized || ticks == 0u64 {
+        return CTL_ERR_INVALID
+    }
+    if rt_timeline_has_active_job() || rt_sim_sink_pending_count() > 0u64 {
+        return CTL_ERR_BAD_ARG
+    }
+    if core.world_borrowed_to_bridge {
+        commit_bridge_live_world(mut core)
+    }
+    if core.save_blobs.access_blocked {
+        return CTL_ERR_DENIED
+    }
+    let frame_addr: u64 = core.frame_addr
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return CTL_ERR_INVALID
+    }
+    tl_drain_port_mirror_once(mut core)
+
+    // Save all scalars and pending queues that Forecast must leave intact.
+    let prev_dirty: save.DirtySaveTracker = core.dirty_saves
+    let prev_dirty_since: u64 = core.dirty_save_since_ns
+    let prev_loaded: bool = core.save_blobs.loaded
+    let prev_access_blocked: bool = core.save_blobs.access_blocked
+    let prev_tick: u64 = tl_read_server_tick(core)
+    let prev_wt: i64 = tl_read_world_time(core)
+    let prev_wm_wt: i64 = core.world_mirror.world_time
+
+    let before_bal: TlBalanceSnap = tl_capture_balances_live(core)
+    let fill: TlFillTracker = tl_fill_seed_live(core)
+
+    let saved_interns: Vec<PendingComponentIntern> = Vec.new<PendingComponentIntern>()
+    let saved_intern_bytes: u64 = 0u64
+    let saved_cf: Vec<PendingChunkForce> = Vec.new<PendingChunkForce>()
+    let prev_b_tick: u64 = 0u64
+    let prev_b_wt: i64 = 0i64
+    let prev_b_dt: f32 = 0.05f32
+    let prev_next_eid: u32 = 0u32
+    let prev_out_flags: u32 = 0u32
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        saved_interns = std.mem.replace<Vec<PendingComponentIntern>>(mut b_sl[0u64].pending_component_interns, Vec.new<PendingComponentIntern>())
+        saved_intern_bytes = b_sl[0u64].pending_component_intern_bytes
+        b_sl[0u64].pending_component_intern_bytes = 0u64
+        saved_cf = std.mem.replace<Vec<PendingChunkForce>>(mut b_sl[0u64].pending_chunk_forces, Vec.new<PendingChunkForce>())
+        prev_b_tick = b_sl[0u64].server_tick
+        prev_b_wt = b_sl[0u64].world_time
+        prev_b_dt = b_sl[0u64].dt_sec
+        prev_next_eid = b_sl[0u64].next_pending_entity_id
+        prev_out_flags = b_sl[0u64].out_flags
+        rt_sim_sink_enter(mut b_sl[0u64], SIM_CMD_FORECAST)
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+
+    rt_sim_sink_begin()
+
+    // 1. Capture ephemeral snapshot via in-place HOOK_WORLD_SAVE under SIM_CMD_FORECAST.
+    //    Keep a slot dirty after rollback only if it was already dirty OR step 1's save
+    //    actually changed its blob contents (so incremental-save mods that clear their own
+    //    dirty flag during HOOK_WORLD_SAVE never lose pre-forecast edits on the next disk save).
+    let save_trapped: bool = false
+    let restore_dirty: save.DirtySaveTracker = prev_dirty
+    if has_subscribed_dyn_mods_with(core, wire.HOOK_WORLD_SAVE) {
+        let pre_digests: Vec<TlSlotDigest> = tl_capture_clean_slot_digests(core.save_blobs, prev_dirty)
+        let tb: u64 = core.loader.total_traps
+        let qb: u32 = core.loader.quarantined_count
+        sync_bridge_from_core(mut core, true, false, frame_addr)
+        tl_set_bridge_sim_mode(SIM_CMD_FORECAST, true)
+        let _of: u32 = dispatch_dynamic_mods_with(mut core, frame_addr, wire.HOOK_WORLD_SAVE)
+        commit_bridge_live_world(mut core)
+        if core.loader.total_traps > tb || core.loader.quarantined_count > qb {
+            save_trapped = true
+        }
+        restore_dirty = tl_compute_restore_dirty(core.save_blobs, prev_dirty, pre_digests)
+    }
+
+    let blob_bytes: u64 = rt_save_blobs_snapshot_bytes(core.save_blobs)
+    let port_bytes: u64 = tl_estimate_ports_bytes(core.world_mirror.ports)
+    let too_large: bool = std.u64.saturating_add(blob_bytes, port_bytes) > TIMELINE_MAX_SNAPSHOT_BYTES
+
+    if save_trapped || too_large {
+        let keep_blocked: bool = prev_access_blocked || core.save_blobs.access_blocked
+        rt_sim_sink_replay_undo(mut core.world_mirror, true)
+        rt_sim_sink_clear()
+        core.dirty_saves = restore_dirty
+        core.dirty_save_since_ns = prev_dirty_since
+        core.save_blobs.loaded = prev_loaded
+        core.save_blobs.access_blocked = keep_blocked
+        core.world_mirror.world_time = prev_wm_wt
+        tl_write_frame_ticks(mut core, frame_addr, prev_tick, prev_wt)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].pending_component_interns = move saved_interns
+        b_sl[0u64].pending_component_intern_bytes = saved_intern_bytes
+        b_sl[0u64].pending_chunk_forces = move saved_cf
+        b_sl[0u64].server_tick = prev_b_tick
+        b_sl[0u64].world_time = prev_b_wt
+        b_sl[0u64].dt_sec = prev_b_dt
+        b_sl[0u64].next_pending_entity_id = prev_next_eid
+        b_sl[0u64].out_flags = prev_out_flags
+        b_sl[0u64].is_server_hook = false
+        rt_sim_sink_leave(mut b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if save.DirtySaveTracker.any_dirty(restore_dirty) && !save.DirtySaveTracker.any_dirty(prev_dirty) {
+            rt_refresh_active_hooks_mask(mut core, frame_addr)
+        }
+        return if save_trapped { SIM_ERR_MOD_TRAP } else { SIM_ERR_TOO_LARGE }
+    }
+
+    let eph_blobs: WorldSaveBlobsSnap = rt_save_blobs_clone_snapshot(core.save_blobs)
+    let eph_ports: world_mirror.PortMirrorArena = world_mirror.clone_ports(core.world_mirror.ports)
+
+    // 2. Run the synchronous forecast loop under SIM_CMD_FORECAST.
+    let clamped_ticks: u64 = if ticks > TIMELINE_MAX_TICKS { TIMELINE_MAX_TICKS } else { ticks }
+    let eff_max_ms: u64 = tl_clamp_budget_ms(max_ms, TIMELINE_DEFAULT_FORECAST_MAX_MS)
+    let budget_ns: u64 = std.u64.saturating_mul(eff_max_ms, TL_NS_PER_MS)
+    let ticks_run: u64 = 0u64
+    let quiet_ticks: u64 = 0u64
+    let cur_tick: u64 = prev_tick
+    let cur_wt: i64 = prev_wt
+
+    let out: TlSliceOutcome = tl_run_slice_with(
+        mut core,
+        SIM_CMD_FORECAST,
+        clamped_ticks,
+        exact,
+        budget_ns,
+        budget_ns,
+        mut ticks_run,
+        mut quiet_ticks,
+        mut cur_tick,
+        mut cur_wt,
+        mut fill,
+        true,
+    )
+    let stop_reason: str = if out.stop_reason.len() == 0u64 { "budget_ms" } else { out.stop_reason }
+
+    // 3. Measure post-forecast balances and sink stats BEFORE rolling back.
+    let after_bal: TlBalanceSnap = tl_capture_balances_live(core)
+    let stats: SimSinkStats = rt_sim_sink_stats()
+    let receipt: LastReceipt = tl_build_receipt(
+        "forecast",
+        clamped_ticks,
+        ticks_run,
+        exact,
+        prev_tick,
+        cur_tick,
+        out.slice_ns,
+        stop_reason,
+        stats,
+        before_bal,
+        after_bal,
+        fill.first_starved_tick,
+        fill.first_full_tick,
+    )
+    let is_trap: bool = stop_reason == "mod_trap"
+
+    // 4. Always roll back to the ephemeral snapshot (still under SIM_CMD_FORECAST so
+    //    `HOOK_WORLD_LOAD` cannot emit close_screen/redstone/net commands to the live host).
+    if core.world_borrowed_to_bridge {
+        commit_bridge_live_world(mut core)
+    }
+    rt_save_blobs_restore_snapshot(mut core.save_blobs, eph_blobs, mut core.dirty_saves, false)
+    world_mirror.restore_ports(mut core.world_mirror.ports, eph_ports)
+    rt_sim_sink_replay_undo(mut core.world_mirror, false)
+    rt_clear_bridge_port_bus()
+    tl_write_frame_ticks(mut core, frame_addr, prev_tick, prev_wt)
+    core.world_mirror.world_time = prev_wm_wt
+
+    let rollback_trapped: bool = false
+    if has_subscribed_dyn_mods_with(core, wire.HOOK_WORLD_LOAD) {
+        let rtb: u64 = core.loader.total_traps
+        let rqb: u32 = core.loader.quarantined_count
+        sync_bridge_from_core(mut core, true, false, frame_addr)
+        tl_set_bridge_sim_mode(SIM_CMD_FORECAST, true)
+        let _of: u32 = dispatch_dynamic_mods_with(mut core, frame_addr, wire.HOOK_WORLD_LOAD)
+        commit_bridge_live_world(mut core)
+        if core.loader.total_traps > rtb || core.loader.quarantined_count > rqb {
+            rollback_trapped = true
+        }
+        // Replay any block/redstone undo touched during rollback HOOK_WORLD_LOAD.
+        rt_sim_sink_replay_undo(mut core.world_mirror, true)
+    }
+    if core.world_borrowed_to_bridge {
+        commit_bridge_live_world(mut core)
+    }
+
+    // 5. Restore dirty tracking, ticks, queued host commands, and reset mode to Live.
+    let keep_blocked: bool = prev_access_blocked || core.save_blobs.access_blocked
+    rt_sim_sink_clear()
+    core.dirty_saves = restore_dirty
+    core.dirty_save_since_ns = prev_dirty_since
+    core.save_blobs.loaded = prev_loaded
+    core.save_blobs.access_blocked = keep_blocked
+    core.world_mirror.world_time = prev_wm_wt
+    tl_write_frame_ticks(mut core, frame_addr, prev_tick, prev_wt)
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].pending_component_interns = move saved_interns
+        b_sl[0u64].pending_component_intern_bytes = saved_intern_bytes
+        b_sl[0u64].pending_chunk_forces = move saved_cf
+        b_sl[0u64].server_tick = prev_b_tick
+        b_sl[0u64].world_time = prev_b_wt
+        b_sl[0u64].dt_sec = prev_b_dt
+        b_sl[0u64].next_pending_entity_id = prev_next_eid
+        b_sl[0u64].out_flags = prev_out_flags
+        b_sl[0u64].is_server_hook = false
+        rt_sim_sink_leave(mut b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+
+    if save.DirtySaveTracker.any_dirty(restore_dirty) && !save.DirtySaveTracker.any_dirty(prev_dirty) {
+        rt_refresh_active_hooks_mask(mut core, frame_addr)
+    }
+    if rollback_trapped && !is_trap {
+        receipt.stop_reason = "mod_trap"
+    }
+    let h: u64 = tl_ensure_slot()
+    let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+    let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+    sl[0u64].last_receipt = .Some(move receipt)
+    rt_box_put<TimelineBox>(h, move bx)
+
+    if is_trap || rollback_trapped { SIM_ERR_MOD_TRAP } else { CTL_OK }
+}
+
+// -----------------------------------------------------------------------------
+// `timeline.bcfg` atomic persistence & `world_time_ms` / `skip_catchup`
+// -----------------------------------------------------------------------------
+
+priv fn tl_bcfg_dir(world_dir: str) -> str {
+    let norm: str = wsave_normalize_dir(world_dir)
+    if norm.len() == 0u64 {
+        ""
+    } else {
+        path_join(norm, save.WORLD_SAVE_REL_DIR)
+    }
+}
+
+/// Encodes `cfg` in the canonical `timeline.bcfg` text format.
+pub fn rt_timeline_bcfg_encode(cfg: TimelineBcfg) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+    let ph: str = if tl_is_valid_hex(cfg.pack_hash) { cfg.pack_hash.clone() } else { TL_DEFAULT_PACK_HASH }
+    let mt: u64 = if cfg.max_ticks > TIMELINE_MAX_TICKS { TIMELINE_MAX_TICKS } else { cfg.max_ticks }
+    out.push_str("schema = ")
+    out.push_u64(TIMELINE_BCFG_SCHEMA)
+    out.push_str("\nlast_saved_unix_ms = ")
+    out.push_u64(cfg.last_saved_unix_ms)
+    out.push_str("\nlast_server_tick = ")
+    out.push_u64(cfg.last_server_tick)
+    out.push_str("\nlast_world_time = ")
+    out.push_i64(cfg.last_world_time)
+    out.push_str("\npack_hash = \"")
+    out.push_str(ph)
+    out.push_str("\"\ncatchup_mode = \"")
+    out.push_str(tl_mode_to_str(cfg.catchup_mode))
+    out.push_str("\"\nmax_ticks = ")
+    out.push_u64(mt)
+    out.push_byte('\n')
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Parses `timeline.bcfg` bytes, returning `.None` when missing required fields or unsupported schema.
+pub fn rt_timeline_bcfg_decode(raw: [u8]) -> Option<TimelineBcfg> {
+    if raw.len() == 0u64 || raw.len() > TL_BCFG_MAX_BYTES {
+        return .None
+    }
+    let doc: bcfg.BcfgDoc = bcfg.parse_bytes(raw)
+    let schema_s: str = bcfg.BcfgDoc.get_or(doc, "schema", "0")
+    let .Some(schema) = tl_parse_u64_strict(schema_s) else {
+        return .None
+    }
+    if schema != TIMELINE_BCFG_SCHEMA {
+        return .None
+    }
+    let .Some(saved_s) = bcfg.BcfgDoc.get(doc, "last_saved_unix_ms") else {
+        return .None
+    }
+    let .Some(last_saved_unix_ms) = tl_parse_u64_strict(saved_s) else {
+        return .None
+    }
+    let last_server_tick: u64 = match bcfg.BcfgDoc.get(doc, "last_server_tick") {
+        .Some(s) => tl_parse_u64_strict(s) ?? 0u64,
+        .None => 0u64,
+    }
+    let last_world_time: i64 = bcfg.BcfgDoc.get_i64_or(doc, "last_world_time", 0i64)
+    let ph_raw: str = bcfg.BcfgDoc.get_or(doc, "pack_hash", TL_DEFAULT_PACK_HASH)
+    let pack_hash: str = if tl_is_valid_hex(ph_raw) { ph_raw } else { TL_DEFAULT_PACK_HASH }
+    let mode_raw: str = bcfg.BcfgDoc.get_or(doc, "catchup_mode", "prompt")
+    let catchup_mode: CatchupMode = tl_parse_mode(mode_raw) ?? CatchupMode.Prompt
+    let max_ticks_raw: u64 = match bcfg.BcfgDoc.get(doc, "max_ticks") {
+        .Some(s) => tl_parse_u64_strict(s) ?? TIMELINE_MAX_TICKS,
+        .None => TIMELINE_MAX_TICKS,
+    }
+    let max_ticks: u64 = if max_ticks_raw > TIMELINE_MAX_TICKS { TIMELINE_MAX_TICKS } else { max_ticks_raw }
+    .Some(TimelineBcfg {
+        schema,
+        last_saved_unix_ms,
+        last_server_tick,
+        last_world_time,
+        pack_hash: move pack_hash,
+        catchup_mode,
+        max_ticks,
+    })
+}
+
+/// Reads `<world_dir>/data/marrow/timeline.bcfg`, returning `.None` when absent or invalid.
+pub fn rt_timeline_bcfg_read(world_dir: str) -> Option<TimelineBcfg> needs { std.sys.Fs } {
+    let dir: str = tl_bcfg_dir(world_dir)
+    if dir.len() == 0u64 {
+        return .None
+    }
+    let path: str = path_join(dir, TIMELINE_BCFG_FILE)
+    let data: Option<Vec<u8>> = try {
+        let b: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, TL_BCFG_MAX_BYTES)?
+        .Some(std.bytes.Bytes.into_vec(move b))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = data else {
+        return .None
+    }
+    rt_timeline_bcfg_decode(bytes.view_of())
+}
+
+/// Atomically writes `<world_dir>/data/marrow/timeline.bcfg` via `.tmp` durable write and rename.
+pub fn rt_timeline_bcfg_write(world_dir: str, cfg: TimelineBcfg) -> bool needs { std.sys.Fs } {
+    let dir: str = tl_bcfg_dir(world_dir)
+    if dir.len() == 0u64 {
+        return false
+    }
+    let mk_ok: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !mk_ok {
+        return false
+    }
+    let text: str = rt_timeline_bcfg_encode(cfg)
+    let raw: [u8] = text
+    let out_path: str = path_join(dir, TIMELINE_BCFG_FILE)
+    let tmp_path: str = "${out_path}.tmp"
+    if !wsave_write_temp_durable(tmp_path, raw) {
+        wsave_remove_quiet(tmp_path)
+        return false
+    }
+    if !wsave_rename_replace(tmp_path, out_path) {
+        wsave_remove_quiet(tmp_path)
+        return false
+    }
+    true
+}
+
+/// Computes clamped offline catch-up ticks from `(last_saved_unix_ms, now_unix_ms, max_ticks)`.
+/// Returns `0` on clock skew (`now <= last_saved`) or `elapsed < 60_000 ms`.
+@budget(max_heap_allocs: 0)
+pub fn rt_timeline_compute_catchup_ticks(last_saved_unix_ms: u64, now_unix_ms: u64, max_ticks: u64) -> u64 {
+    if last_saved_unix_ms == 0u64 || now_unix_ms <= last_saved_unix_ms {
+        return 0u64
+    }
+    let elapsed_ms: u64 = now_unix_ms - last_saved_unix_ms
+    if elapsed_ms < TIMELINE_MIN_CATCHUP_MS {
+        return 0u64
+    }
+    let raw_ticks: u64 = elapsed_ms / TL_MS_PER_TICK
+    let cap: u64 = if max_ticks > TIMELINE_MAX_TICKS { TIMELINE_MAX_TICKS } else { max_ticks }
+    if raw_ticks > cap { cap } else { raw_ticks }
+}
+
+priv fn tl_handle_world_time_ms(
+    mut core: RuntimeCore,
+    payload: [u8],
+) -> i32 needs { RtC, std.sys.Fs } {
+    let .Some(text) = ctl_decode_utf8(payload) else {
+        return CTL_ERR_INVALID
+    }
+    let parts: Vec<str> = text.split(";")
+    if parts.len() == 0u64 {
+        return CTL_ERR_INVALID
+    }
+    let saw_save: bool = false
+    let saw_load: bool = false
+    let saw_ded: bool = false
+    let saw_hl: bool = false
+    let saw_ph: bool = false
+    let unix_ms: u64 = 0u64
+    let dedicated: bool = false
+    let headless: bool = false
+    let pack_hash: str = TL_DEFAULT_PACK_HASH
+
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let .Some((k, v)) = ctl_split_kv(parts[i]) else {
+            return CTL_ERR_INVALID
+        }
+        if k == "save" && !saw_save && !saw_load {
+            let .Some(n) = tl_parse_u64_strict(v) else { return CTL_ERR_INVALID }
+            saw_save = true
+            unix_ms = n
+        } else if k == "load" && !saw_load && !saw_save {
+            let .Some(n) = tl_parse_u64_strict(v) else { return CTL_ERR_INVALID }
+            saw_load = true
+            unix_ms = n
+        } else if k == "dedicated" && !saw_ded {
+            let .Some(b) = ctl_parse_bit01(v) else { return CTL_ERR_INVALID }
+            saw_ded = true
+            dedicated = b
+        } else if k == "headless" && !saw_hl {
+            let .Some(b) = ctl_parse_bit01(v) else { return CTL_ERR_INVALID }
+            saw_hl = true
+            headless = b
+        } else if k == "pack_hash" && !saw_ph {
+            if !tl_is_valid_hex(v) {
+                return CTL_ERR_INVALID
+            }
+            saw_ph = true
+            pack_hash = v.clone()
+        } else {
+            return CTL_ERR_INVALID
+        }
+        i += 1u64
+    }
+    if !saw_save && !saw_load {
+        return CTL_ERR_INVALID
+    }
+
+    let is_srv_host: bool = (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32
+    let h: u64 = tl_ensure_slot()
+
+    if saw_save {
+        let (skip_ded, ph_use, mode_use, mt_use): (bool, str, CatchupMode, u64) = {
+            let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+            let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+            if saw_ph {
+                sl[0u64].pack_hash = pack_hash.clone()
+            }
+            if saw_ded {
+                sl[0u64].last_dedicated = dedicated
+            }
+            let sd: bool = is_srv_host || sl[0u64].last_dedicated || (saw_ded && dedicated)
+            let ph: str = sl[0u64].pack_hash.clone()
+            let md: CatchupMode = if sl[0u64].catchup_mode_explicit {
+                sl[0u64].catchup_mode
+            } else {
+                sl[0u64].file_catchup_mode
+            }
+            let mt: u64 = sl[0u64].max_ticks
+            rt_box_put<TimelineBox>(h, move bx)
+            (sd, ph, md, mt)
+        }
+        if skip_ded || core.world_dir.len() == 0u64 {
+            return CTL_OK
+        }
+        let cfg: TimelineBcfg = TimelineBcfg {
+            schema: TIMELINE_BCFG_SCHEMA,
+            last_saved_unix_ms: unix_ms,
+            last_server_tick: tl_read_server_tick(core),
+            last_world_time: tl_read_world_time(core),
+            pack_hash: move ph_use,
+            catchup_mode: mode_use,
+            max_ticks: mt_use,
+        }
+        return if rt_timeline_bcfg_write(core.world_dir, cfg) { CTL_OK } else { SIM_ERR_IO }
+    }
+
+    // `load=` path
+    let eff_ded: bool = is_srv_host || dedicated
+    let eff_hl: bool = (if saw_hl { headless } else { false }) || tl_core_is_headless(core)
+    {
+        let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+        let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+        sl[0u64].pending_catchup = .None
+        sl[0u64].last_dedicated = eff_ded
+        sl[0u64].last_headless = eff_hl
+        sl[0u64].file_catchup_mode = CatchupMode.Prompt
+        sl[0u64].max_ticks = TIMELINE_MAX_TICKS
+        sl[0u64].pack_hash = if saw_ph { pack_hash.clone() } else { TL_DEFAULT_PACK_HASH.clone() }
+        rt_box_put<TimelineBox>(h, move bx)
+    }
+    if eff_ded || core.world_dir.len() == 0u64 {
+        return CTL_OK
+    }
+    let .Some(cfg) = rt_timeline_bcfg_read(core.world_dir) else {
+        return CTL_OK
+    }
+    let eff_mode: CatchupMode = {
+        let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+        let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+        sl[0u64].file_catchup_mode = cfg.catchup_mode
+        sl[0u64].max_ticks = cfg.max_ticks
+        let m: CatchupMode = tl_effective_mode(sl[0u64], eff_hl)
+        rt_box_put<TimelineBox>(h, move bx)
+        m
+    }
+    if cfg.last_saved_unix_ms == 0u64 || unix_ms <= cfg.last_saved_unix_ms {
+        return CTL_OK
+    }
+    let elapsed_ms: u64 = unix_ms - cfg.last_saved_unix_ms
+    if elapsed_ms < TIMELINE_MIN_CATCHUP_MS {
+        return CTL_OK
+    }
+    let has_factory: bool = tl_bridge_port_bus_len() > 0u64
+        || has_subscribed_dyn_mods_with(core, wire.HOOK_SERVER_TICK)
+    if !has_factory {
+        return CTL_OK
+    }
+    let raw_ticks: u64 = elapsed_ms / TL_MS_PER_TICK
+    let ticks: u64 = rt_timeline_compute_catchup_ticks(cfg.last_saved_unix_ms, unix_ms, cfg.max_ticks)
+    if ticks == 0u64 {
+        return CTL_OK
+    }
+    if eff_mode == CatchupMode.Off {
+        return CTL_OK
+    }
+    let cur_ph: str = if saw_ph { pack_hash } else { cfg.pack_hash.clone() }
+    let ph_changed: bool = !tl_hex_eq_ignore_case(cfg.pack_hash, cur_ph)
+    let pending: PendingCatchup = PendingCatchup {
+        elapsed_ms,
+        ticks,
+        raw_ticks,
+        capped: raw_ticks > ticks,
+        last_saved_unix_ms: cfg.last_saved_unix_ms,
+        now_unix_ms: unix_ms,
+        last_server_tick: cfg.last_server_tick,
+        last_world_time: cfg.last_world_time,
+        saved_pack_hash: cfg.pack_hash,
+        current_pack_hash: move cur_ph,
+        pack_hash_changed: ph_changed,
+        mode: eff_mode,
+    }
+    let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+    let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+    sl[0u64].pending_catchup = .Some(move pending)
+    rt_box_put<TimelineBox>(h, move bx)
+    // Suppress automatic prompt when pack_hash changed; `pending_catchup` stays visible
+    // with `pack_hash_changed: true` so manual `/marrow catchup` can still warn and run.
+    if ph_changed { CTL_OK } else { 1i32 }
+}
+
+priv fn tl_handle_skip_catchup(core: RuntimeCore, payload: [u8]) -> i32 needs { RtC, std.sys.Fs } {
+    let .Some(raw_text) = ctl_decode_utf8(payload) else {
+        return CTL_ERR_INVALID
+    }
+    let .Some(unix_ms) = tl_parse_u64_strict(raw_text.trim()) else {
+        return CTL_ERR_INVALID
+    }
+    let is_srv_host: bool = (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32
+    let h: u64 = tl_ensure_slot()
+    let (skip_ded, ph_use, mode_use, mt_use): (bool, str, CatchupMode, u64) = {
+        let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+        let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+        sl[0u64].pending_catchup = .None
+        let sd: bool = is_srv_host || sl[0u64].last_dedicated
+        let ph: str = sl[0u64].pack_hash.clone()
+        let md: CatchupMode = if sl[0u64].catchup_mode_explicit {
+            sl[0u64].catchup_mode
+        } else {
+            sl[0u64].file_catchup_mode
+        }
+        let mt: u64 = sl[0u64].max_ticks
+        rt_box_put<TimelineBox>(h, move bx)
+        (sd, ph, md, mt)
+    }
+    if skip_ded || core.world_dir.len() == 0u64 {
+        return CTL_OK
+    }
+    let cfg: TimelineBcfg = TimelineBcfg {
+        schema: TIMELINE_BCFG_SCHEMA,
+        last_saved_unix_ms: unix_ms,
+        last_server_tick: tl_read_server_tick(core),
+        last_world_time: tl_read_world_time(core),
+        pack_hash: move ph_use,
+        catchup_mode: mode_use,
+        max_ticks: mt_use,
+    }
+    if rt_timeline_bcfg_write(core.world_dir, cfg) { CTL_OK } else { SIM_ERR_IO }
+}
+
+// -----------------------------------------------------------------------------
+// `marrow.ctl.sim.*` JSON parsing & dispatch
+// -----------------------------------------------------------------------------
+
+priv fn tl_parse_snapshot_json(payload: [u8]) -> Option<(str, u64)> {
+    let .Some(text) = ctl_decode_utf8(payload) else { return .None }
+    let raw: [u8] = text
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(rk is .Object) {
+        return .None
+    }
+    let label: str = ""
+    let unix_ms: u64 = 0u64
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .None }
+        if k == "label" {
+            let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .None }
+            label = move s
+        } else if k == "unix_ms" {
+            let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .None }
+            unix_ms = v
+        } else {
+            return .None
+        }
+    }
+    .Some((move label, unix_ms))
+}
+
+priv fn tl_parse_restore_json(payload: [u8]) -> Option<u64> {
+    let .Some(text) = ctl_decode_utf8(payload) else { return .None }
+    let raw: [u8] = text
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(rk is .Object) {
+        return .None
+    }
+    let saw_id: bool = false
+    let id: u64 = 0u64
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .None }
+        if k == "id" {
+            let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .None }
+            id = v
+            saw_id = true
+        } else {
+            return .None
+        }
+    }
+    if saw_id { .Some(id) } else { .None }
+}
+
+priv fn tl_parse_forecast_json(payload: [u8]) -> Option<(u64, u64, bool)> {
+    let .Some(text) = ctl_decode_utf8(payload) else { return .None }
+    let raw: [u8] = text
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(rk is .Object) {
+        return .None
+    }
+    let saw_ticks: bool = false
+    let ticks: u64 = 0u64
+    let max_ms: u64 = TIMELINE_DEFAULT_FORECAST_MAX_MS
+    let exact: bool = false
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .None }
+        if k == "ticks" {
+            ticks = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .None }
+            saw_ticks = true
+        } else if k == "max_ms" {
+            max_ms = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        } else if k == "exact" {
+            exact = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return .None }
+        } else {
+            return .None
+        }
+    }
+    if saw_ticks { .Some((ticks, max_ms, exact)) } else { .None }
+}
+
+priv fn tl_parse_start_ff_json(payload: [u8]) -> Option<(u64, u64, u64, bool, str)> {
+    let .Some(text) = ctl_decode_utf8(payload) else { return .None }
+    let raw: [u8] = text
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(rk is .Object) {
+        return .None
+    }
+    let saw_ticks: bool = false
+    let ticks: u64 = 0u64
+    let max_ms: u64 = TIMELINE_DEFAULT_FF_MAX_MS
+    let slice_ms: u64 = TIMELINE_DEFAULT_SLICE_MS
+    let exact: bool = false
+    let reason: str = "ff"
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .None }
+        if k == "ticks" {
+            ticks = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .None }
+            saw_ticks = true
+        } else if k == "max_ms" {
+            max_ms = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        } else if k == "slice_ms" {
+            slice_ms = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        } else if k == "exact" {
+            exact = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return .None }
+        } else if k == "reason" {
+            reason = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .None }
+        } else {
+            return .None
+        }
+    }
+    if saw_ticks { .Some((ticks, max_ms, slice_ms, exact, move reason)) } else { .None }
+}
+
+/// Dispatches `marrow.ctl.sim.*` using the caller-provided `LoaderDyn` (used by tests and `rt_timeline_dispatch_ctl`).
+pub fn rt_timeline_dispatch_ctl_with(
+    mut core: RuntimeCore,
+    key: str,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
+    if key == "marrow.ctl.sim.world_time_ms" {
+        return tl_handle_world_time_ms(mut core, payload)
+    }
+    if key == "marrow.ctl.sim.snapshot" {
+        let .Some((label, unix_ms)) = tl_parse_snapshot_json(payload) else {
+            return CTL_ERR_INVALID
+        }
+        return rt_timeline_snapshot_with(mut core, label, unix_ms)
+    }
+    if key == "marrow.ctl.sim.restore" {
+        let .Some(id) = tl_parse_restore_json(payload) else {
+            return CTL_ERR_INVALID
+        }
+        return rt_timeline_restore_with(mut core, id)
+    }
+    if key == "marrow.ctl.sim.run_forecast" {
+        let .Some((ticks, max_ms, exact)) = tl_parse_forecast_json(payload) else {
+            return CTL_ERR_INVALID
+        }
+        return rt_timeline_run_forecast_with(mut core, ticks, max_ms, exact)
+    }
+    if key == "marrow.ctl.sim.start_ff" {
+        let .Some((ticks, max_ms, slice_ms, exact, reason)) = tl_parse_start_ff_json(payload) else {
+            return CTL_ERR_INVALID
+        }
+        return rt_timeline_start_ff(mut core, ticks, max_ms, slice_ms, exact, reason)
+    }
+    if key == "marrow.ctl.sim.step_ff" {
+        let .Some(raw_text) = ctl_decode_utf8(payload) else {
+            return CTL_ERR_INVALID
+        }
+        let trimmed: str = raw_text.trim()
+        let slice_ms: u64 = if trimmed.len() == 0u64 {
+            0u64
+        } else {
+            let .Some(v) = tl_parse_u64_strict(trimmed) else { return CTL_ERR_INVALID }
+            v
+        }
+        return rt_timeline_step_ff_with(mut core, slice_ms)
+    }
+    if key == "marrow.ctl.sim.cancel_ff" {
+        if payload.len() != 0u64 {
+            return CTL_ERR_INVALID
+        }
+        return rt_timeline_cancel_ff(mut core)
+    }
+    if key == "marrow.ctl.sim.flush_step" {
+        if payload.len() != 0u64 || !core.initialized {
+            return CTL_ERR_INVALID
+        }
+        if rt_timeline_has_active_job() {
+            return CTL_ERR_BAD_ARG
+        }
+        let bh: u64 = bridge_handle()
+        if bh == 0u64 {
+            return if rt_sim_sink_pending_count() == 0u64 { 0i32 } else { SIM_FLUSH_ERR_NO_RING }
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        return rt_sim_sink_flush_step(mut b_sl[0u64])
+    }
+    if key == "marrow.ctl.sim.skip_catchup" {
+        return tl_handle_skip_catchup(core, payload)
+    }
+    CTL_ERR_UNSUPPORTED
+}
+
+/// Dispatches `marrow.ctl.sim.*` control keys against `LiveLoaderDyn`.
+pub fn rt_timeline_dispatch_ctl(
+    mut core: RuntimeCore,
+    key: str,
+    payload: [u8],
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
+    provide { LiveLoaderDyn } {
+        rt_timeline_dispatch_ctl_with(mut core, key, payload)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// `QUERY_TIMELINE_JSON` (`27`) encoder
+// -----------------------------------------------------------------------------
+
+priv fn tl_push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    let digits: [u8] = "0123456789abcdef"
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let nib: u64 = (v >> shift) & 0xFu64
+        out.push_byte(digits[nib])
+        i += 1u64
+    }
+}
+
+priv fn tl_push_ms_from_ns(mut out: std.bytes.Bytes, ns: u64) {
+    let whole: u64 = ns / TL_NS_PER_MS
+    let frac: u64 = (ns % TL_NS_PER_MS) / 1_000u64
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100u64 { out.push_byte('0') }
+    if frac < 10u64 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn tl_push_speedup_x(mut out: std.bytes.Bytes, ticks_run: u64, wall_ns: u64) {
+    if ticks_run == 0u64 {
+        out.push_str("0.00")
+        return
+    }
+    if wall_ns == 0u64 {
+        out.push_str("null")
+        return
+    }
+    // `ticks_run <= 576_000`, so `ticks_run * 50_000_000 * 100 <= 2.88e15` (fits cleanly in u64).
+    let sim_ns: u64 = std.u64.saturating_mul(ticks_run, TL_NS_PER_TICK)
+    let scaled: u64 = std.u64.saturating_mul(sim_ns, 100u64) / wall_ns
+    let whole: u64 = scaled / 100u64
+    let frac: u64 = scaled % 100u64
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 10u64 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn tl_push_opt_u64(mut out: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => out.push_u64(n),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn tl_push_receipt_json(mut out: std.bytes.Bytes, r: LastReceipt) {
+    out.push_str("{\"kind\":")
+    json_push_str(mut out, r.kind)
+    out.push_str(",\"ticks_requested\":")
+    out.push_u64(r.ticks_requested)
+    out.push_str(",\"ticks_run\":")
+    out.push_u64(r.ticks_run)
+    out.push_str(",\"exact\":")
+    out.push_str(if r.exact { "true" } else { "false" })
+    out.push_str(",\"start_tick\":")
+    out.push_u64(r.start_tick)
+    out.push_str(",\"end_tick\":")
+    out.push_u64(r.end_tick)
+    out.push_str(",\"wall_ns\":")
+    out.push_u64(r.wall_ns)
+    out.push_str(",\"wall_ms\":")
+    tl_push_ms_from_ns(mut out, r.wall_ns)
+    out.push_str(",\"speedup_x\":")
+    tl_push_speedup_x(mut out, r.ticks_run, r.wall_ns)
+    out.push_str(",\"stop_reason\":")
+    json_push_str(mut out, r.stop_reason)
+    out.push_str(",\"coalesced_cmds\":")
+    out.push_u64(r.coalesced_cmds)
+    out.push_str(",\"suppressed_cmds\":")
+    out.push_u64(r.suppressed_cmds)
+    out.push_str(",\"pending_flush_cmds\":")
+    out.push_u64(r.pending_flush_cmds)
+    out.push_str(",\"dropped_items\":")
+    out.push_u64(r.dropped_items)
+    out.push_str(",\"first_starved_tick\":")
+    tl_push_opt_u64(mut out, r.first_starved_tick)
+    out.push_str(",\"first_full_tick\":")
+    tl_push_opt_u64(mut out, r.first_full_tick)
+    out.push_str(",\"domain_deltas\":{\"items\":")
+    out.push_i64(r.delta_items)
+    out.push_str(",\"fluid_mb\":")
+    out.push_i64(r.delta_fluid_mb)
+    out.push_str(",\"energy_fe\":")
+    out.push_i64(r.delta_energy_fe)
+    out.push_str(",\"chem_mb\":")
+    out.push_i64(r.delta_chem_mb)
+    out.push_str("},\"port_deltas\":[")
+    let i: u64 = 0u64
+    while i < r.port_deltas.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let d: TimelinePortDelta = r.port_deltas[i]
+        out.push_str("{\"source\":\"")
+        out.push_str(if d.source == TL_SRC_PORT_BUS { "port_bus" } else { "world_mirror" })
+        out.push_str("\",\"domain\":")
+        out.push_u64(d.domain.to_u64())
+        out.push_str(",\"resource_hash_hex\":\"")
+        tl_push_hex_u64(mut out, d.resource_hash)
+        out.push_str("\",\"meta_id\":")
+        out.push_u64(d.meta_id.to_u64())
+        out.push_str(",\"before\":")
+        out.push_i64(d.before)
+        out.push_str(",\"after\":")
+        out.push_i64(d.after)
+        out.push_str(",\"delta\":")
+        out.push_i64(d.delta)
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("]}")
+}
+
+/// Builds the UTF-8 JSON snapshot for `QUERY_TIMELINE_JSON` (`27`) without allocating
+/// `SLOT_TIMELINE` when it has not been used yet.
+pub fn rt_timeline_build_json(core: RuntimeCore) -> str needs { RtC } {
+    let headless: bool = tl_core_is_headless(core)
+    let pending_flush: u64 = rt_sim_sink_pending_count()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let h: u64 = RtC.mrt_slot_get(SLOT_TIMELINE)
+    if h == 0u64 {
+        let mode: CatchupMode = if headless { CatchupMode.Off } else { CatchupMode.Prompt }
+        out.push_str("{\"catchup_mode\":\"")
+        out.push_str(tl_mode_to_str(mode))
+        out.push_str("\",\"snapshots\":[],\"total_bytes\":0,\"cap_bytes\":")
+        out.push_u64(TIMELINE_MAX_SNAPSHOT_BYTES)
+        out.push_str(",\"pending_flush_cmds\":")
+        out.push_u64(pending_flush)
+        out.push_str(",\"active_job\":null,\"pending_catchup\":null,\"last_receipt\":null}")
+        return try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+    }
+
+    let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+    let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+    tl_push_box_json(mut out, sl[0u64], headless, pending_flush)
+    rt_box_put<TimelineBox>(h, move bx)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn tl_push_box_json(mut out: std.bytes.Bytes, tl: TimelineBox, headless: bool, pending_flush: u64) {
+    let mode: CatchupMode = tl_effective_mode(tl, headless || tl.last_headless)
+    out.push_str("{\"catchup_mode\":\"")
+    out.push_str(tl_mode_to_str(mode))
+    out.push_str("\",\"snapshots\":[")
+    let i: u64 = 0u64
+    while i < tl.snapshots.items.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"id\":")
+        out.push_u64(tl.snapshots.items[i].id)
+        out.push_str(",\"tick\":")
+        out.push_u64(tl.snapshots.items[i].tick)
+        out.push_str(",\"world_time\":")
+        out.push_i64(tl.snapshots.items[i].world_time)
+        out.push_str(",\"unix_ms\":")
+        out.push_u64(tl.snapshots.items[i].unix_ms)
+        out.push_str(",\"label\":")
+        json_push_str(mut out, tl.snapshots.items[i].label)
+        out.push_str(",\"total_bytes\":")
+        out.push_u64(tl.snapshots.items[i].total_bytes)
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("],\"total_bytes\":")
+    out.push_u64(tl.snapshots.total_bytes)
+    out.push_str(",\"cap_bytes\":")
+    out.push_u64(tl.snapshots.cap_bytes)
+    out.push_str(",\"pending_flush_cmds\":")
+    out.push_u64(pending_flush)
+
+    out.push_str(",\"active_job\":")
+    match tl.active_job {
+        .Some(j) => {
+            out.push_str("{\"reason\":")
+            json_push_str(mut out, j.reason)
+            out.push_str(",\"ticks_requested\":")
+            out.push_u64(j.ticks_requested)
+            out.push_str(",\"ticks_run\":")
+            out.push_u64(j.ticks_run)
+            out.push_str(",\"quiet_ticks\":")
+            out.push_u64(j.quiet_ticks)
+            out.push_str(",\"exact\":")
+            out.push_str(if j.exact { "true" } else { "false" })
+            out.push_str(",\"slice_ms\":")
+            out.push_u64(j.slice_ms)
+            out.push_str(",\"max_ms\":")
+            out.push_u64(j.max_ms)
+            out.push_str(",\"elapsed_ms\":")
+            tl_push_ms_from_ns(mut out, j.elapsed_ns)
+            out.push_str(",\"start_tick\":")
+            out.push_u64(j.start_tick)
+            out.push_str(",\"current_tick\":")
+            out.push_u64(j.current_tick)
+            out.push_byte('}')
+        },
+        .None => out.push_str("null"),
+    }
+
+    out.push_str(",\"pending_catchup\":")
+    match tl.pending_catchup {
+        .Some(p) => {
+            out.push_str("{\"elapsed_ms\":")
+            out.push_u64(p.elapsed_ms)
+            out.push_str(",\"ticks\":")
+            out.push_u64(p.ticks)
+            out.push_str(",\"raw_ticks\":")
+            out.push_u64(p.raw_ticks)
+            out.push_str(",\"capped\":")
+            out.push_str(if p.capped { "true" } else { "false" })
+            out.push_str(",\"last_saved_unix_ms\":")
+            out.push_u64(p.last_saved_unix_ms)
+            out.push_str(",\"now_unix_ms\":")
+            out.push_u64(p.now_unix_ms)
+            out.push_str(",\"last_server_tick\":")
+            out.push_u64(p.last_server_tick)
+            out.push_str(",\"last_world_time\":")
+            out.push_i64(p.last_world_time)
+            out.push_str(",\"saved_pack_hash\":")
+            json_push_str(mut out, p.saved_pack_hash)
+            out.push_str(",\"current_pack_hash\":")
+            json_push_str(mut out, p.current_pack_hash)
+            out.push_str(",\"pack_hash_changed\":")
+            out.push_str(if p.pack_hash_changed { "true" } else { "false" })
+            out.push_str(",\"mode\":\"")
+            out.push_str(tl_mode_to_str(p.mode))
+            out.push_str("\"}")
+        },
+        .None => out.push_str("null"),
+    }
+
+    out.push_str(",\"last_receipt\":")
+    match tl.last_receipt {
+        .Some(r) => tl_push_receipt_json(mut out, r),
+        .None => out.push_str("null"),
+    }
+    out.push_byte('}')
+}
+
+/// Answers `QUERY_TIMELINE_JSON` (`27`) using the two-step `(NULL, 0)` sizing probe.
+pub fn rt_timeline_query_json(core: RuntimeCore, out_ptr: u64, out_len: u64) -> i64 needs { sys.SysC, RtC } {
+    let json: str = rt_timeline_build_json(core)
+    let raw: [u8] = json
+    write_query_bytes(raw, out_ptr, out_len)
+}
