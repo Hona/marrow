@@ -1,0 +1,447 @@
+namespace marrow
+
+// Pure-CPU 3D batching layout constants, little-endian codecs, and wireframe
+// builder for mods targeting `marrow.Gpu` without importing `packages/engine/gpu`.
+// Byte layouts match `MeshInstance` (64 B) and `BeamSegment` (48 B) in `lib.blood`
+// and `packages/engine/gpu/batch3d.blood`.
+
+/// Exact serialized byte stride of one `MeshInstance` record (64 bytes).
+pub const MESH_INSTANCE_BYTES: u64 = wire.MESH_INSTANCE_BYTES
+
+/// Exact serialized byte stride of one `BeamSegment` record (48 bytes).
+pub const BEAM_SEGMENT_BYTES: u64 = wire.BEAM_SEGMENT_BYTES
+
+/// Exact serialized byte stride of one packed 3D particle instance (32 bytes).
+pub const PARTICLE_INSTANCE_BYTES: u64 = 32u64
+
+/// Particle blend mode selecting additive HDR blending (matches `gpu.PARTICLE_BLEND_ADDITIVE`).
+pub const PARTICLE_BLEND_ADDITIVE: u32 = 2u32
+
+/// `MeshInstance.meta[2]` flag disabling directional/block shading (fullbright).
+pub const MESH_FLAG_UNSHADED: u16 = 1u16 << 4u16
+
+/// `BeamSegment.uv_flags[0]` mode interpreting `width` in world blocks.
+pub const BEAM_WORLD_WIDTH: u16 = 0u16
+
+/// `BeamSegment.uv_flags[0]` flag interpreting `width` in screen pixels.
+pub const BEAM_PIXEL_WIDTH: u16 = 1u16 << 0u16
+
+/// `BeamSegment.uv_flags[0]` flag rendering occluded segments as dashed x-ray lines.
+pub const BEAM_XRAY_DASH: u16 = 1u16 << 1u16
+
+/// `BeamSegment.uv_flags[0]` flag selecting additive HDR beam blending.
+pub const BEAM_ADDITIVE_HDR: u16 = 1u16 << 2u16
+
+priv const SDK_MAX_PREALLOC_BEAMS: u64 = 2_097_152u64
+
+/// Converts a canonical `0xRRGGBBAA` color into little-endian `0xAABBGGRR` so
+/// serialized bytes hold `[r, g, b, a]` for normalized `RGBA8_UNORM` attributes.
+pub fn pack_rgba_le(rgba: u32) -> u32 {
+    let r: u32 = (rgba >> 24u32) & 0xFFu32
+    let g: u32 = (rgba >> 16u32) & 0xFFu32
+    let b: u32 = (rgba >> 8u32) & 0xFFu32
+    let a: u32 = rgba & 0xFFu32
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+}
+
+/// Encodes a linear HDR emissive multiplier into unsigned `Q3.5` fixed point (`0.0..7.96875`).
+/// Non-positive and `NaN` values map to `0`; values above `7.96875` saturate to `255`.
+pub fn encode_hdr_q3_5(intensity: f32) -> u8 {
+    if !(intensity > 0.0f32) {
+        return 0u8
+    }
+    let max_val: f32 = 255.0f32 / 32.0f32
+    let clamped: f32 = if intensity >= max_val { max_val } else { intensity }
+    let scaled: f32 = std.f32.floor(clamped * 32.0f32 + 0.5f32)
+    if scaled >= 255.0f32 { 255u8 } else if !(scaled > 0.0f32) { 0u8 } else { scaled.to_u8() }
+}
+
+/// Returns an unrotated, unit-scale, full-UV, white `MeshInstance` at the camera origin.
+pub fn MeshInstance.identity() -> MeshInstance {
+    MeshInstance {
+        rel_pos_sx: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale_yz: [1.0f32, 1.0f32],
+        uv_rect: [0u16, 0u16, 65535u16, 65535u16],
+        rgba_le: 0xFFFFFFFFu32,
+        light_mat: [240u8, 240u8, 0u8, 255u8],
+        meta: [0u16, 0u16, 0u16, 0u16],
+    }
+}
+
+/// Serializes an already camera-relative `MeshInstance` (64 B) in exact little-endian
+/// layout into `out` at `off`. Performs zero heap allocations. Traps if `off + 64 > out.len()`.
+pub fn write_mesh_instance_rel_le(mut out: [u8], off: u64, inst: MeshInstance) {
+    wire.put_f32_le(mut out, off + 0u64, inst.rel_pos_sx[0])
+    wire.put_f32_le(mut out, off + 4u64, inst.rel_pos_sx[1])
+    wire.put_f32_le(mut out, off + 8u64, inst.rel_pos_sx[2])
+    wire.put_f32_le(mut out, off + 12u64, inst.rel_pos_sx[3])
+    wire.put_f32_le(mut out, off + 16u64, inst.quat[0])
+    wire.put_f32_le(mut out, off + 20u64, inst.quat[1])
+    wire.put_f32_le(mut out, off + 24u64, inst.quat[2])
+    wire.put_f32_le(mut out, off + 28u64, inst.quat[3])
+    wire.put_f32_le(mut out, off + 32u64, inst.scale_yz[0])
+    wire.put_f32_le(mut out, off + 36u64, inst.scale_yz[1])
+    wire.put_u16_le(mut out, off + 40u64, inst.uv_rect[0])
+    wire.put_u16_le(mut out, off + 42u64, inst.uv_rect[1])
+    wire.put_u16_le(mut out, off + 44u64, inst.uv_rect[2])
+    wire.put_u16_le(mut out, off + 46u64, inst.uv_rect[3])
+    wire.put_u32_le(mut out, off + 48u64, inst.rgba_le)
+    out[off + 52u64] = inst.light_mat[0]
+    out[off + 53u64] = inst.light_mat[1]
+    out[off + 54u64] = inst.light_mat[2]
+    out[off + 55u64] = inst.light_mat[3]
+    wire.put_u16_le(mut out, off + 56u64, inst.meta[0])
+    wire.put_u16_le(mut out, off + 58u64, inst.meta[1])
+    wire.put_u16_le(mut out, off + 60u64, inst.meta[2])
+    wire.put_u16_le(mut out, off + 62u64, inst.meta[3])
+}
+
+/// Serializes one `MeshInstance` (64 B) into `out` at `off`, computing
+/// `rel_pos = world_pos - cam_pos` in `f64` before narrowing to `f32` to avoid
+/// jitter far from the world origin. Preserves `inst.rel_pos_sx[3]` (`scale_x`).
+pub fn write_mesh_instance_le(
+    mut out: [u8],
+    off: u64,
+    inst: MeshInstance,
+    world_pos: [f64; 3],
+    cam_pos: [f64; 3],
+) {
+    let rel: MeshInstance = MeshInstance {
+        rel_pos_sx: [
+            (world_pos[0] - cam_pos[0]).to_f32(),
+            (world_pos[1] - cam_pos[1]).to_f32(),
+            (world_pos[2] - cam_pos[2]).to_f32(),
+            inst.rel_pos_sx[3],
+        ],
+        quat: inst.quat,
+        scale_yz: inst.scale_yz,
+        uv_rect: inst.uv_rect,
+        rgba_le: inst.rgba_le,
+        light_mat: inst.light_mat,
+        meta: inst.meta,
+    }
+    write_mesh_instance_rel_le(mut out, off, rel)
+}
+
+/// Reads one 64 B little-endian `MeshInstance` from `bytes` at `off`, or `.None` if truncated.
+pub fn read_mesh_instance_le(bytes: [u8], off: u64) -> Option<MeshInstance> {
+    if off > bytes.len() || bytes.len() - off < MESH_INSTANCE_BYTES {
+        return .None
+    }
+    .Some(MeshInstance {
+        rel_pos_sx: [
+            wire.get_f32_le(bytes, off + 0u64),
+            wire.get_f32_le(bytes, off + 4u64),
+            wire.get_f32_le(bytes, off + 8u64),
+            wire.get_f32_le(bytes, off + 12u64),
+        ],
+        quat: [
+            wire.get_f32_le(bytes, off + 16u64),
+            wire.get_f32_le(bytes, off + 20u64),
+            wire.get_f32_le(bytes, off + 24u64),
+            wire.get_f32_le(bytes, off + 28u64),
+        ],
+        scale_yz: [
+            wire.get_f32_le(bytes, off + 32u64),
+            wire.get_f32_le(bytes, off + 36u64),
+        ],
+        uv_rect: [
+            wire.get_u16_le(bytes, off + 40u64),
+            wire.get_u16_le(bytes, off + 42u64),
+            wire.get_u16_le(bytes, off + 44u64),
+            wire.get_u16_le(bytes, off + 46u64),
+        ],
+        rgba_le: wire.get_u32_le(bytes, off + 48u64),
+        light_mat: [
+            bytes[off + 52u64],
+            bytes[off + 53u64],
+            bytes[off + 54u64],
+            bytes[off + 55u64],
+        ],
+        meta: [
+            wire.get_u16_le(bytes, off + 56u64),
+            wire.get_u16_le(bytes, off + 58u64),
+            wire.get_u16_le(bytes, off + 60u64),
+            wire.get_u16_le(bytes, off + 62u64),
+        ],
+    })
+}
+
+/// Serializes one camera-relative `BeamSegment` (48 B) in exact little-endian layout
+/// into `out` at `off`. Performs zero heap allocations. Traps if `off + 48 > out.len()`.
+pub fn write_beam_segment_le(mut out: [u8], off: u64, seg: BeamSegment) {
+    wire.put_f32_le(mut out, off + 0u64, seg.rel_start[0])
+    wire.put_f32_le(mut out, off + 4u64, seg.rel_start[1])
+    wire.put_f32_le(mut out, off + 8u64, seg.rel_start[2])
+    wire.put_f32_le(mut out, off + 12u64, seg.width)
+    wire.put_f32_le(mut out, off + 16u64, seg.rel_end[0])
+    wire.put_f32_le(mut out, off + 20u64, seg.rel_end[1])
+    wire.put_f32_le(mut out, off + 24u64, seg.rel_end[2])
+    wire.put_f32_le(mut out, off + 28u64, seg.glow_or_dash)
+    wire.put_u32_le(mut out, off + 32u64, seg.rgba_start)
+    wire.put_u32_le(mut out, off + 36u64, seg.rgba_end)
+    wire.put_u16_le(mut out, off + 40u64, seg.uv_flags[0])
+    wire.put_u16_le(mut out, off + 42u64, seg.uv_flags[1])
+    wire.put_u16_le(mut out, off + 44u64, seg.uv_flags[2])
+    wire.put_u16_le(mut out, off + 46u64, seg.uv_flags[3])
+}
+
+/// Reads one 48 B little-endian `BeamSegment` from `bytes` at `off`, or `.None` if truncated.
+pub fn read_beam_segment_le(bytes: [u8], off: u64) -> Option<BeamSegment> {
+    if off > bytes.len() || bytes.len() - off < BEAM_SEGMENT_BYTES {
+        return .None
+    }
+    .Some(BeamSegment {
+        rel_start: [
+            wire.get_f32_le(bytes, off + 0u64),
+            wire.get_f32_le(bytes, off + 4u64),
+            wire.get_f32_le(bytes, off + 8u64),
+        ],
+        width: wire.get_f32_le(bytes, off + 12u64),
+        rel_end: [
+            wire.get_f32_le(bytes, off + 16u64),
+            wire.get_f32_le(bytes, off + 20u64),
+            wire.get_f32_le(bytes, off + 24u64),
+        ],
+        glow_or_dash: wire.get_f32_le(bytes, off + 28u64),
+        rgba_start: wire.get_u32_le(bytes, off + 32u64),
+        rgba_end: wire.get_u32_le(bytes, off + 36u64),
+        uv_flags: [
+            wire.get_u16_le(bytes, off + 40u64),
+            wire.get_u16_le(bytes, off + 42u64),
+            wire.get_u16_le(bytes, off + 44u64),
+            wire.get_u16_le(bytes, off + 46u64),
+        ],
+    })
+}
+
+/// Reusable builder for packed 48 B `BeamSegment` wireframes, selection cages, and HDR beams.
+pub struct WireframeBuilder {
+    /// Tightly packed little-endian 48 B `BeamSegment` records.
+    pub bytes: Vec<u8>,
+    /// Number of segments appended since creation or `clear`.
+    pub segment_count: u32,
+    /// Camera world position subtracted in `f64` from world-space line endpoints.
+    pub cam_pos: [f64; 3],
+}
+
+/// Creates an empty `WireframeBuilder` anchored at camera origin `(0, 0, 0)`.
+pub fn WireframeBuilder.new() -> WireframeBuilder {
+    WireframeBuilder {
+        bytes: Vec.new<u8>(),
+        segment_count: 0u32,
+        cam_pos: [0.0f64, 0.0f64, 0.0f64],
+    }
+}
+
+/// Creates an empty `WireframeBuilder` pre-sized for `seg_cap` segments (`seg_cap * 48 B`).
+/// Returns an empty unreserved builder when `seg_cap` is zero or exceeds the pre-allocation ceiling.
+pub fn WireframeBuilder.with_capacity(seg_cap: u64) -> WireframeBuilder {
+    if seg_cap == 0u64 || seg_cap > SDK_MAX_PREALLOC_BEAMS {
+        return WireframeBuilder.new()
+    }
+    WireframeBuilder {
+        bytes: Vec.with_capacity<u8>(seg_cap * BEAM_SEGMENT_BYTES),
+        segment_count: 0u32,
+        cam_pos: [0.0f64, 0.0f64, 0.0f64],
+    }
+}
+
+/// Resets the builder for a new frame anchored at `cam_pos`, retaining buffer capacity.
+pub fn WireframeBuilder.begin(mut b: WireframeBuilder, cam_pos: [f64; 3]) {
+    b.bytes.clear()
+    b.segment_count = 0u32
+    b.cam_pos = cam_pos
+}
+
+/// Clears all emitted segments while keeping `cam_pos` and allocated buffer capacity.
+pub fn WireframeBuilder.clear(mut b: WireframeBuilder) {
+    b.bytes.clear()
+    b.segment_count = 0u32
+}
+
+priv fn sdk_beam_segment_is_finite(seg: BeamSegment) -> bool {
+    std.f32.is_finite(seg.rel_start[0])
+        && std.f32.is_finite(seg.rel_start[1])
+        && std.f32.is_finite(seg.rel_start[2])
+        && std.f32.is_finite(seg.width)
+        && std.f32.is_finite(seg.rel_end[0])
+        && std.f32.is_finite(seg.rel_end[1])
+        && std.f32.is_finite(seg.rel_end[2])
+        && std.f32.is_finite(seg.glow_or_dash)
+}
+
+priv fn sdk_vec3_f64_is_finite(v: [f64; 3]) -> bool {
+    std.f64.is_finite(v[0]) && std.f64.is_finite(v[1]) && std.f64.is_finite(v[2])
+}
+
+/// Appends one pre-packed camera-relative `BeamSegment` (48 B).
+/// Ignores segments with non-finite fields or when `segment_count` is already `u32.MAX`.
+pub fn WireframeBuilder.push_segment(mut b: WireframeBuilder, seg: BeamSegment) {
+    if !sdk_beam_segment_is_finite(seg) || b.segment_count == std.u32.MAX {
+        return
+    }
+    let off: u64 = b.bytes.len()
+    let i: u64 = 0u64
+    while i < BEAM_SEGMENT_BYTES {
+        b.bytes.push(0u8)
+        i += 1u64
+    }
+    write_beam_segment_le(mut b.bytes.view_of_mut(), off, seg)
+    b.segment_count += 1u32
+}
+
+/// Appends one world-space pixel-width wireframe line segment in canonical `0xRRGGBBAA` color.
+pub fn WireframeBuilder.push_line(
+    mut b: WireframeBuilder,
+    start_world: [f64; 3],
+    end_world: [f64; 3],
+    rgba: u32,
+    width_px: f32,
+    flags: u16,
+) {
+    let col: u32 = pack_rgba_le(rgba)
+    let seg: BeamSegment = BeamSegment {
+        rel_start: [
+            (start_world[0] - b.cam_pos[0]).to_f32(),
+            (start_world[1] - b.cam_pos[1]).to_f32(),
+            (start_world[2] - b.cam_pos[2]).to_f32(),
+        ],
+        width: width_px,
+        rel_end: [
+            (end_world[0] - b.cam_pos[0]).to_f32(),
+            (end_world[1] - b.cam_pos[1]).to_f32(),
+            (end_world[2] - b.cam_pos[2]).to_f32(),
+        ],
+        glow_or_dash: 0.0f32,
+        rgba_start: col,
+        rgba_end: col,
+        uv_flags: [flags | BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16],
+    }
+    b.push_segment(seg)
+}
+
+/// Appends one world-space HDR beam segment with `width_world` thickness (in blocks),
+/// `glow` core boost multiplier, and canonical `0xRRGGBBAA` start/end colors.
+pub fn WireframeBuilder.push_beam(
+    mut b: WireframeBuilder,
+    start_world: [f64; 3],
+    end_world: [f64; 3],
+    width_world: f32,
+    glow: f32,
+    rgba_start: u32,
+    rgba_end: u32,
+) {
+    let seg: BeamSegment = BeamSegment {
+        rel_start: [
+            (start_world[0] - b.cam_pos[0]).to_f32(),
+            (start_world[1] - b.cam_pos[1]).to_f32(),
+            (start_world[2] - b.cam_pos[2]).to_f32(),
+        ],
+        width: width_world,
+        rel_end: [
+            (end_world[0] - b.cam_pos[0]).to_f32(),
+            (end_world[1] - b.cam_pos[1]).to_f32(),
+            (end_world[2] - b.cam_pos[2]).to_f32(),
+        ],
+        glow_or_dash: glow,
+        rgba_start: pack_rgba_le(rgba_start),
+        rgba_end: pack_rgba_le(rgba_end),
+        uv_flags: [BEAM_WORLD_WIDTH | BEAM_ADDITIVE_HDR, 0u16, 0u16, 0u16],
+    }
+    b.push_segment(seg)
+}
+
+/// Appends the 12 edges of an axis-aligned wireframe box `[min_x..max_x] x [min_y..max_y]
+/// x [min_z..max_z]` in canonical `0xRRGGBBAA` color.
+pub fn push_line_box(
+    mut b: WireframeBuilder,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    rgba: u32,
+    width_px: f32,
+) {
+    if !sdk_vec3_f64_is_finite(b.cam_pos) || !std.f32.is_finite(width_px)
+        || !std.f64.is_finite(min_x) || !std.f64.is_finite(min_y) || !std.f64.is_finite(min_z)
+        || !std.f64.is_finite(max_x) || !std.f64.is_finite(max_y) || !std.f64.is_finite(max_z)
+    {
+        return
+    }
+    let f: u16 = BEAM_PIXEL_WIDTH
+    b.push_line([min_x, min_y, min_z], [max_x, min_y, min_z], rgba, width_px, f)
+    b.push_line([max_x, min_y, min_z], [max_x, min_y, max_z], rgba, width_px, f)
+    b.push_line([max_x, min_y, max_z], [min_x, min_y, max_z], rgba, width_px, f)
+    b.push_line([min_x, min_y, max_z], [min_x, min_y, min_z], rgba, width_px, f)
+    b.push_line([min_x, max_y, min_z], [max_x, max_y, min_z], rgba, width_px, f)
+    b.push_line([max_x, max_y, min_z], [max_x, max_y, max_z], rgba, width_px, f)
+    b.push_line([max_x, max_y, max_z], [min_x, max_y, max_z], rgba, width_px, f)
+    b.push_line([min_x, max_y, max_z], [min_x, max_y, min_z], rgba, width_px, f)
+    b.push_line([min_x, min_y, min_z], [min_x, max_y, min_z], rgba, width_px, f)
+    b.push_line([max_x, min_y, min_z], [max_x, max_y, min_z], rgba, width_px, f)
+    b.push_line([max_x, min_y, max_z], [max_x, max_y, max_z], rgba, width_px, f)
+    b.push_line([min_x, min_y, max_z], [min_x, max_y, max_z], rgba, width_px, f)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_batch3d_roundtrip_zero_alloc() -> bool {
+    let mb: [u8; 64] = [0u8; 64]
+    let inst: MeshInstance = MeshInstance.identity()
+    inst.rel_pos_sx[3] = 2.5f32
+    inst.rgba_le = pack_rgba_le(0x11223344u32)
+    inst.light_mat[2] = encode_hdr_q3_5(3.0f32)
+    inst.meta[2] = MESH_FLAG_UNSHADED
+    // Far-from-origin f64 subtraction keeps sub-block precision.
+    write_mesh_instance_le(mut mb, 0u64, inst, [10_000_001.25f64, 64.5f64, -5_000_000.75f64], [10_000_000.0f64, 64.0f64, -5_000_000.0f64])
+    let .Some(got) = read_mesh_instance_le(mb, 0u64) else { return false }
+    if got.rel_pos_sx[0] != 1.25f32 || got.rel_pos_sx[1] != 0.5f32 || got.rel_pos_sx[2] != -0.75f32 || got.rel_pos_sx[3] != 2.5f32 {
+        return false
+    }
+    if got.rgba_le != 0x44332211u32 || got.light_mat[2] != 96u8 || got.meta[2] != MESH_FLAG_UNSHADED {
+        return false
+    }
+    let bb: [u8; 48] = [0u8; 48]
+    let seg: BeamSegment = BeamSegment {
+        rel_start: [1.0f32, 2.0f32, 3.0f32],
+        width: 0.125f32,
+        rel_end: [4.0f32, 5.0f32, 6.0f32],
+        glow_or_dash: 2.0f32,
+        rgba_start: pack_rgba_le(0xFF0000FFu32),
+        rgba_end: pack_rgba_le(0x00FF0080u32),
+        uv_flags: [BEAM_WORLD_WIDTH | BEAM_ADDITIVE_HDR, 7u16, 9u16, 0u16],
+    }
+    write_beam_segment_le(mut bb, 0u64, seg)
+    let .Some(gs) = read_beam_segment_le(bb, 0u64) else { return false }
+    gs.rel_end[2] == 6.0f32 && gs.width == 0.125f32 && gs.uv_flags[0] == BEAM_ADDITIVE_HDR && gs.uv_flags[1] == 7u16
+        && read_mesh_instance_le(mb, 1u64) is .None && read_beam_segment_le(bb, 1u64) is .None
+}
+
+test "sdk_batch3d_codecs_and_wireframe_builder" {
+    assert MESH_INSTANCE_BYTES == 64u64
+    assert BEAM_SEGMENT_BYTES == 48u64
+    assert PARTICLE_INSTANCE_BYTES == 32u64
+    assert PARTICLE_BLEND_ADDITIVE == 2u32
+    assert encode_hdr_q3_5(-1.0f32) == 0u8
+    assert encode_hdr_q3_5(0.0f32) == 0u8
+    assert encode_hdr_q3_5(0.0f32 / 0.0f32) == 0u8
+    assert encode_hdr_q3_5(100.0f32) == 255u8
+    assert sdk_batch3d_roundtrip_zero_alloc()
+
+    let wf: WireframeBuilder = WireframeBuilder.with_capacity(16u64)
+    WireframeBuilder.begin(mut wf, [100.0f64, 64.0f64, 200.0f64])
+    push_line_box(mut wf, 100.0f64, 64.0f64, 200.0f64, 101.0f64, 65.0f64, 201.0f64, 0xFF8800FFu32, 1.5f32)
+    assert wf.segment_count == 12u32 && wf.bytes.len() == 12u64 * 48u64
+    // Non-finite bounds are ignored without corrupting the buffer.
+    push_line_box(mut wf, 0.0f64 / 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64, 0xFFFFFFFFu32, 1.0f32)
+    assert wf.segment_count == 12u32
+    wf.push_beam([100.0f64, 64.0f64, 200.0f64], [104.0f64, 64.0f64, 200.0f64], 0.05f32, 1.5f32, 0xFF0000FFu32, 0xFFFFFFFFu32)
+    assert wf.segment_count == 13u32
+    let .Some(last) = read_beam_segment_le(wf.bytes.view_of(), 12u64 * 48u64) else { assert false; return }
+    assert last.rel_end[0] == 4.0f32 && last.uv_flags[0] == (BEAM_WORLD_WIDTH | BEAM_ADDITIVE_HDR)
+    WireframeBuilder.clear(mut wf)
+    assert wf.segment_count == 0u32 && wf.bytes.len() == 0u64
+}
