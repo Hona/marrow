@@ -27,6 +27,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
@@ -46,7 +47,9 @@ public final class ClassFileHooker {
     public enum Point {
         HEAD,
         HEAD_VETO,
+        HEAD_OVERRIDE_REF,
         TAIL,
+        TAIL_FILTER_RETURN,
         BEFORE_INVOKE,
         AFTER_INVOKE,
         REDIRECT_INVOKE,
@@ -75,6 +78,13 @@ public final class ClassFileHooker {
             }
         }
         record NullConst() implements Arg {}
+        record Field(String owner, String name, String desc) implements Arg {
+            public Field {
+                Objects.requireNonNull(owner, "owner");
+                Objects.requireNonNull(name, "name");
+                Objects.requireNonNull(desc, "desc");
+            }
+        }
 
         Arg THIS = new This();
         Arg NULL = new NullConst();
@@ -89,6 +99,7 @@ public final class ClassFileHooker {
         static Arg fconst(float value) { return new FloatConst(value); }
         static Arg dconst(double value) { return new DoubleConst(value); }
         static Arg sconst(String value) { return new StringConst(value); }
+        static Arg field(String owner, String name, String desc) { return new Field(owner, name, desc); }
 
         default void emit(CodeBuilder cb) {
             switch (this) {
@@ -100,6 +111,10 @@ public final class ClassFileHooker {
                 case DoubleConst(double value) -> cb.loadConstant(value);
                 case StringConst(String value) -> cb.loadConstant(value);
                 case NullConst() -> cb.aconst_null();
+                case Field(String owner, String name, String desc) -> {
+                    cb.aload(0);
+                    cb.getfield(ClassDesc.ofInternalName(owner), name, ClassDesc.ofDescriptor(desc));
+                }
             }
         }
     }
@@ -204,10 +219,22 @@ public final class ClassFileHooker {
                 List.of(args), null, invertVeto, vetoReturnTrue, false);
         }
 
+        public static Hook headOverrideRef(String methodName, String methodDesc,
+                String targetOwner, String targetName, String targetDesc, Arg... args) {
+            return new Hook(methodName, methodDesc, Point.HEAD_OVERRIDE_REF, targetOwner, targetName, targetDesc,
+                List.of(args), null, false, false, false);
+        }
+
         public static Hook tail(String methodName, String methodDesc,
                 String targetOwner, String targetName, String targetDesc, Arg... args) {
             return new Hook(methodName, methodDesc, Point.TAIL, targetOwner, targetName, targetDesc,
                 List.of(args), null, false, false, false);
+        }
+
+        public static Hook tailFilterReturn(String methodName, String methodDesc,
+                String targetOwner, String targetName, String targetDesc, Arg... extraArgs) {
+            return new Hook(methodName, methodDesc, Point.TAIL_FILTER_RETURN, targetOwner, targetName, targetDesc,
+                List.of(extraArgs), null, false, false, false);
         }
 
         public static Hook beforeInvoke(String methodName, String methodDesc, InvokeMatch match,
@@ -250,7 +277,7 @@ public final class ClassFileHooker {
         if (loader != null) {
             base = ClassHierarchyResolver.ofResourceParsing(loader).orElse(base);
         }
-        return base.cached();
+        return base.cached(ConcurrentHashMap::new);
     }
 
     /**
@@ -260,7 +287,7 @@ public final class ClassFileHooker {
     public static ClassHierarchyResolver resolverForJar(JarFile jar) {
         Objects.requireNonNull(jar, "jar");
         ClassHierarchyResolver fromJar = ClassHierarchyResolver.ofResourceParsing(cd -> openJarClass(jar, cd));
-        return fromJar.orElse(ClassHierarchyResolver.defaultResolver()).cached();
+        return fromJar.orElse(ClassHierarchyResolver.defaultResolver()).cached(ConcurrentHashMap::new);
     }
 
     /**
@@ -271,7 +298,7 @@ public final class ClassFileHooker {
     public static ClassHierarchyResolver offlineResolver(ClassHierarchyResolver primary) {
         ClassHierarchyResolver base = primary != null ? primary : ClassHierarchyResolver.defaultResolver();
         return base.orElse(cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(ConstantDescs.CD_Object))
-            .cached();
+            .cached(ConcurrentHashMap::new);
     }
 
     private static InputStream openJarClass(JarFile jar, ClassDesc cd) {
@@ -431,6 +458,17 @@ public final class ClassFileHooker {
                         matched[idx] = true;
                         anyChanged[0] = true;
                     }
+                    case HEAD_OVERRIDE_REF -> {
+                        emitCall(cb, h);
+                        Label cont = cb.newLabel();
+                        cb.dup();
+                        cb.ifnull(cont);
+                        cb.areturn();
+                        cb.labelBinding(cont);
+                        cb.pop();
+                        matched[idx] = true;
+                        anyChanged[0] = true;
+                    }
                     case HEAD_FILTER_INT_ARG0 -> {
                         cb.iload(arg0Slot);
                         cb.invokestatic(
@@ -463,7 +501,7 @@ public final class ClassFileHooker {
                 for (int k = 0; k < indices.size(); k++) {
                     int idx = indices.get(k);
                     Hook h = allHooks.get(idx);
-                    if (h.point() == Point.TAIL) {
+                    if (h.point() == Point.TAIL || h.point() == Point.TAIL_FILTER_RETURN) {
                         emitCall(cb, h);
                         matched[idx] = true;
                         anyChanged[0] = true;

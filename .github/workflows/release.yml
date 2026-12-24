@@ -162,6 +162,8 @@ jobs:
           fetch_jar lwjgl-sdl.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-sdl/3.4.3-mojang/lwjgl-sdl-3.4.3-mojang.jar" "aabafe0964d7cc00ee316640c5bed52b3e630760"
           fetch_jar lwjgl-spvc.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-spvc/3.4.3-mojang/lwjgl-spvc-3.4.3-mojang.jar" "4b81afdf569715e1e9a089b376960c77de292f4e"
           fetch_jar lwjgl-shaderc.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-shaderc/3.4.3-mojang/lwjgl-shaderc-3.4.3-mojang.jar" "f6ee5cf5ecc748953ab4fbe68701e748e4c6d884"
+          fetch_jar lwjgl-vulkan.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-vulkan/3.4.3-mojang/lwjgl-vulkan-3.4.3-mojang.jar" "37381cbc0ef0f70bfe9eb8bfe8357177fa540943"
+          fetch_jar lwjgl-vma.jar "https://libraries.minecraft.net/org/lwjgl/lwjgl-vma/3.4.3-mojang/lwjgl-vma-3.4.3-mojang.jar" "aaf7b659b09a460ede3029a6ae003f63fd1d37b1"
           cp_str="$(printf '%s:' "$mc_dir"/*.jar)"
           echo "MARROW_MC264_JAR=$mc_dir/client.jar" >> "$GITHUB_ENV"
           echo "MARROW_MC264_CP=${cp_str%:}" >> "$GITHUB_ENV"

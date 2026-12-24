@@ -56,8 +56,33 @@ public final class ClassFileHookerTest {
         return a == 10 ? b * 3 : b;
     }
 
+    public static String maybeOverride(int x, String secret) {
+        return x == 99 ? "override:" + secret : null;
+    }
+
+    public static String filterReturn(String orig, String secret) {
+        return orig + ":" + secret;
+    }
+
+    public static boolean filterBoolReturn(boolean orig, int flag) {
+        return orig || flag == 1;
+    }
+
     public static final class Sample {
+        private final String secret = "s42";
         public Sample() {}
+
+        public String label(int x) {
+            return "lbl:" + x + ":" + secret;
+        }
+
+        public String wrap(int x) {
+            return "w:" + x;
+        }
+
+        public boolean flag(int x) {
+            return x > 0;
+        }
 
         public static int helper(int x) {
             return x + 1;
@@ -215,6 +240,27 @@ public final class ClassFileHookerTest {
             dupThrew = true;
         }
         check(dupThrew, "duplicate REDIRECT_INVOKE throws");
+
+        // 5. HEAD_OVERRIDE_REF, TAIL_FILTER_RETURN, and Arg.field (private instance field read).
+        byte[] patched2 = ClassFileHooker.apply(raw, List.of(
+            Hook.headOverrideRef("label", "(I)Ljava/lang/String;",
+                owner, "maybeOverride", "(ILjava/lang/String;)Ljava/lang/String;",
+                Arg.iload(1), Arg.field(sampleOwner, "secret", "Ljava/lang/String;")),
+            Hook.tailFilterReturn("wrap", "(I)Ljava/lang/String;",
+                owner, "filterReturn", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                Arg.field(sampleOwner, "secret", "Ljava/lang/String;")),
+            Hook.tailFilterReturn("flag", "(I)Z",
+                owner, "filterBoolReturn", "(ZI)Z", Arg.iconst(1))
+        ), List.of(), resolver);
+        check(patched2 != null, "patched2 non-null");
+        List<VerifyError> errs2 = ClassFileHooker.verify(patched2, resolver);
+        check(errs2.isEmpty(), "ClassFile.verify clean for override/filter/field: " + errs2);
+        Class<?> cls2 = new DefiningLoader(ClassFileHookerTest.class.getClassLoader()).define(Sample.class.getName(), patched2);
+        Object inst2 = cls2.getDeclaredConstructor().newInstance();
+        checkEq("lbl:7:s42", cls2.getMethod("label", int.class).invoke(inst2, 7), "HEAD_OVERRIDE_REF null falls through");
+        checkEq("override:s42", cls2.getMethod("label", int.class).invoke(inst2, 99), "HEAD_OVERRIDE_REF non-null returns early");
+        checkEq("w:3:s42", cls2.getMethod("wrap", int.class).invoke(inst2, 3), "TAIL_FILTER_RETURN ref with Arg.field");
+        checkEq(Boolean.TRUE, cls2.getMethod("flag", int.class).invoke(inst2, -5), "TAIL_FILTER_RETURN boolean");
 
         System.out.println("[ClassFileHookerTest] PASS (" + checks + " checks)");
     }

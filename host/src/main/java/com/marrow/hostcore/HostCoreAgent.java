@@ -1287,6 +1287,8 @@ public final class HostCoreAgent {
             if (mcVersion == HostAbi.MC_26_4_1) {
                 final boolean ded = server;
                 final HostDiagRing diag264 = runtime.diagnostics();
+                final Map<ClassLoader, ClassHierarchyResolver> resolverCache264 =
+                    java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
                 final ClassFileTransformer tx264 = new ClassFileTransformer() {
                     @Override
                     public byte[] transform(
@@ -1300,14 +1302,34 @@ public final class HostCoreAgent {
                             || className.startsWith("com/marrow/")
                             || className.startsWith("java/")
                             || className.startsWith("jdk/")
-                            || className.startsWith("sun/")
-                            || !Mc264Hooks.isTargetClass(className, ded)) {
+                            || className.startsWith("sun/")) {
+                            return null;
+                        }
+                        boolean hitCore = Mc264Hooks.isTargetClass(className, ded);
+                        boolean hitAccel = Mc264RenderAccelHooks.isTargetClass(className, ded);
+                        if (!hitCore && !hitAccel) {
                             return null;
                         }
                         try {
-                            java.lang.classfile.ClassHierarchyResolver resolver =
-                                ClassFileHooker.offlineResolver(ClassFileHooker.resolverFor(loader));
-                            return Mc264Hooks.patchClass(className, classfileBuffer, ded, resolver);
+                            ClassHierarchyResolver resolver = resolverCache264.computeIfAbsent(
+                                loader, cl -> ClassFileHooker.offlineResolver(ClassFileHooker.resolverFor(cl)));
+                            byte[] cur = classfileBuffer;
+                            boolean changed = false;
+                            if (hitCore) {
+                                byte[] p = Mc264Hooks.patchClass(className, cur, ded, resolver);
+                                if (p != null) {
+                                    cur = p;
+                                    changed = true;
+                                }
+                            }
+                            if (hitAccel) {
+                                byte[] p = Mc264RenderAccelHooks.patchClass(className, cur, ded, resolver);
+                                if (p != null) {
+                                    cur = p;
+                                    changed = true;
+                                }
+                            }
+                            return changed ? cur : null;
                         } catch (Throwable t) {
                             diag264.error("MC264_TRANSFORM_ERROR", "Failed transforming " + className + ": " + t);
                             if (t instanceof VirtualMachineError vme) {
@@ -1317,10 +1339,13 @@ public final class HostCoreAgent {
                         }
                     }
                 };
-                // 1. Eagerly initialize Mc264Hooks and ClassFileHooker (neither references net.minecraft.*)
+                // 1. Eagerly initialize Mc264Hooks, Mc264RenderAccelHooks, and ClassFileHooker (none references net.minecraft.*)
                 //    BEFORE registering tx264 to prevent re-entrant LinkageError inside transform().
-                int targetCount264 = Mc264Hooks.targetClasses(ded).size();
-                ClassFileHooker.offlineResolver(ClassFileHooker.resolverFor(HostCoreAgent.class.getClassLoader()));
+                int targetCount264 = Mc264Hooks.targetClasses(ded).size() + Mc264RenderAccelHooks.targetClasses(ded).size();
+                Mc264RenderAccelHooks.setClotPaths(clotProp);
+                resolverCache264.put(
+                    HostCoreAgent.class.getClassLoader(),
+                    ClassFileHooker.offlineResolver(ClassFileHooker.resolverFor(HostCoreAgent.class.getClassLoader())));
                 // 2. Register transformers BEFORE loading Mc264Adapter so JVM verification of Mc264Adapter
                 //    cannot load any net.minecraft.* target class (e.g. ClientboundCustomPayloadPacket) unpatched.
                 adapterTransformer = tx264;
