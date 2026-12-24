@@ -72,73 +72,113 @@ vec3 multiBounceAo(float vis, vec3 albedo) {
 }
 
 // ============================================================================
-// Half-Res Bilateral Upsamplers
+// Fused Half-Res Bilateral Upsamplers (1 shared 4-tap opaqueDepth read, rational weights!)
 // ============================================================================
-vec4 upsampleSkyAware(sampler2D halfTex, vec2 uv) {
-    ivec2 hSz = textureSize(halfTex, 0);
-    if (hSz.x <= 2 || hSz.y <= 2) return textureLod(halfTex, uv, 0.0);
+void upsampleSkyCloudAndVol(vec2 uv, bool wantCloud, bool wantVol, out vec4 outCloud, out vec4 outVol) {
+    outCloud = vec4(0.0, 0.0, 0.0, 1.0);
+    outVol = vec4(0.0, 0.0, 0.0, 1.0);
+    if (!wantCloud && !wantVol) return;
+
+    ivec2 hSz = wantCloud ? textureSize(u12, 0) : textureSize(u13, 0);
+    if (hSz.x <= 2 || hSz.y <= 2) {
+        if (wantCloud) outCloud = textureLod(u12, uv, 0.0);
+        if (wantVol)   outVol   = textureLod(u13, uv, 0.0);
+        return;
+    }
+    vec2 invHSz = 1.0 / vec2(hSz);
     vec2 tc = uv * vec2(hSz) - 0.5;
     ivec2 i0 = ivec2(floor(tc));
     vec2 f = tc - vec2(i0);
     float bw[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
     ivec2 offs[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+    ivec2 hMax = hSz - 1;
 
-    vec4 sum = vec4(0.0);
+    vec4 cSum = vec4(0.0);
+    vec4 vSum = vec4(0.0);
     float wSum = 0.0;
     for (int i = 0; i < 4; i++) {
-        ivec2 c = clamp(i0 + offs[i], ivec2(0), hSz - 1);
-        vec2 cuv = (vec2(c) + 0.5) / vec2(hSz);
+        ivec2 c = clamp(i0 + offs[i], ivec2(0), hMax);
+        vec2 cuv = (vec2(c) + 0.5) * invHSz;
         if (textureLod(u6, cuv, 0.0).r <= 1e-6) {
             float w = bw[i] + 1e-4;
-            sum += texelFetch(halfTex, c, 0) * w;
+            if (wantCloud) cSum += texelFetch(u12, c, 0) * w;
+            if (wantVol)   vSum += texelFetch(u13, c, 0) * w;
             wSum += w;
         }
     }
-    return (wSum > 1e-5) ? (sum / wSum) : vec4(0.0, 0.0, 0.0, 1.0);
+    if (wSum > 1e-5) {
+        float invW = 1.0 / wSum;
+        if (wantCloud) outCloud = cSum * invW;
+        if (wantVol)   outVol   = vSum * invW;
+    }
 }
 
-vec4 upsampleDepthNormal(sampler2D halfTex, vec2 uv, float linZ, vec3 N, bool useNormal, vec4 fallback) {
-    ivec2 hSz = textureSize(halfTex, 0);
-    if (hSz.x <= 2 || hSz.y <= 2) return fallback;
+void upsampleGiAndVol(vec2 uv, float linZ, vec3 N, bool wantGi, bool wantVol, out vec4 outGi, out vec4 outVol) {
+    outGi = vec4(0.0, 0.0, 0.0, 1.0);
+    outVol = vec4(0.0, 0.0, 0.0, 1.0);
+    if (!wantGi && !wantVol) return;
+
+    ivec2 hSz = wantGi ? textureSize(u11, 0) : textureSize(u13, 0);
+    if (hSz.x <= 2 || hSz.y <= 2) return;
+    if (wantGi && wantVol) {
+        ivec2 vSz = textureSize(u13, 0);
+        if (vSz != hSz) wantVol = false;
+    }
+
+    vec2 invHSz = 1.0 / vec2(hSz);
     vec2 tc = uv * vec2(hSz) - 0.5;
     ivec2 i0 = ivec2(floor(tc));
     vec2 f = tc - vec2(i0);
     float bw[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
     ivec2 offs[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+    ivec2 hMax = hSz - 1;
     float p32 = bs.projMat[3][2];
     float p22 = bs.projMat[2][2];
     float invZ = 1.0 / max(linZ, 0.25);
 
-    vec4 sum = vec4(0.0);
-    float wSum = 0.0;
+    vec4 gSum = vec4(0.0);
+    float gW = 0.0;
+    vec4 vSum = vec4(0.0);
+    float vW = 0.0;
     float bestDiff = 1e9;
-    vec4 bestVal = fallback;
+    ivec2 bestC = clamp(i0, ivec2(0), hMax);
+    bool hasBest = false;
 
     for (int i = 0; i < 4; i++) {
-        ivec2 c = clamp(i0 + offs[i], ivec2(0), hSz - 1);
-        vec2 cuv = (vec2(c) + 0.5) / vec2(hSz);
+        ivec2 c = clamp(i0 + offs[i], ivec2(0), hMax);
+        vec2 cuv = (vec2(c) + 0.5) * invHSz;
         float rd = textureLod(u6, cuv, 0.0).r;
         if (rd <= 1e-6) continue;
         float sz = p32 / max(rd + p22, 1e-7);
         float rel = abs(sz - linZ) * invZ;
-        vec4 val = texelFetch(halfTex, c, 0);
         if (rel < bestDiff) {
             bestDiff = rel;
-            bestVal = val;
+            bestC = c;
+            hasBest = true;
         }
-        float wd = exp(-rel * 28.0);
-        float wn = 1.0;
-        if (useNormal) {
+        // Fast rational depth weight (replaces exp(-rel * 28.0), zero SFU exp!).
+        float r = rel * 24.0;
+        float wd = 1.0 / (1.0 + r * r);
+        float wb = (bw[i] + 1e-3) * wd;
+        if (wantVol) {
+            vSum += texelFetch(u13, c, 0) * wb;
+            vW += wb;
+        }
+        if (wantGi && wd > 0.01) {
             vec3 sn = octDecode(textureLod(u3, cuv, 0.0).rg);
             float dn = max(dot(N, sn), 0.0);
             float dn2 = dn * dn;
-            wn = dn2 * dn2 + 0.02;
+            float wg = wb * (dn2 * dn2 + 0.02);
+            gSum += texelFetch(u11, c, 0) * wg;
+            gW += wg;
         }
-        float w = (bw[i] + 1e-3) * wd * wn;
-        sum += val * w;
-        wSum += w;
     }
-    return (wSum > 1e-4) ? (sum / wSum) : bestVal;
+    if (wantGi) {
+        outGi = (gW > 1e-4) ? (gSum / gW) : (hasBest ? texelFetch(u11, bestC, 0) : vec4(0.0, 0.0, 0.0, 1.0));
+    }
+    if (wantVol) {
+        outVol = (vW > 1e-4) ? (vSum / vW) : (hasBest ? texelFetch(u13, bestC, 0) : vec4(0.0, 0.0, 0.0, 1.0));
+    }
 }
 
 // Fast 4-tap screen-space AO fallback for Flash profile (when GI pass is skipped).
@@ -339,14 +379,13 @@ vec3 renderSky(vec2 uv, vec3 rayDir, vec3 sunDir, vec3 moonDir, vec3 sunIrr) {
         }
     }
 
-    if (bsHasFlag(BSV2_FLAG_FX_CLOUDS) && cloudMode != CLOUD_OFF) {
-        vec4 cl = upsampleSkyAware(u12, uv);
-        col = col * clamp(cl.a, 0.0, 1.0) + sanitizeHdr(cl.rgb, 24.0);
-    }
-
-    if (bsHasFlag(BSV2_FLAG_FX_GODRAYS) && bs.quality1.y > 0.5) {
-        vec4 vf = upsampleSkyAware(u13, uv);
-        col = col * clamp(vf.a, 0.0, 1.0) + sanitizeHdr(vf.rgb, 12.0);
+    bool wantCloud = bsHasFlag(BSV2_FLAG_FX_CLOUDS) && cloudMode != CLOUD_OFF;
+    bool wantVol = bsHasFlag(BSV2_FLAG_FX_GODRAYS) && bs.quality1.y > 0.5;
+    if (wantCloud || wantVol) {
+        vec4 cl, vf;
+        upsampleSkyCloudAndVol(uv, wantCloud, wantVol, cl, vf);
+        if (wantCloud) col = col * clamp(cl.a, 0.0, 1.0) + sanitizeHdr(cl.rgb, 24.0);
+        if (wantVol)   col = col * clamp(vf.a, 0.0, 1.0) + sanitizeHdr(vf.rgb, 12.0);
     }
 
     if (fluid == 1) {
@@ -675,12 +714,18 @@ void main() {
     // ------------------------------------------------------------------------
     // Ambient, GTAO/SSGI & Playable Twilight/Night Sky-Hemisphere IBL
     // ------------------------------------------------------------------------
+    bool wantGi = bsHasFlag(BSV2_FLAG_FX_GI) && bsHasFlag(BS_HOST_FLAG_HAS_HALF_DEPTH) && bs.ctrl.y > 0u;
+    bool hasVol = bsHasFlag(BSV2_FLAG_FX_GODRAYS) && (bs.quality1.y > 0.5) && (fluid <= 1);
     vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
-    if (bsHasFlag(BSV2_FLAG_FX_GI) && textureSize(u11, 0).x > 2 && bs.ctrl.y > 0u) {
-        gi = upsampleDepthNormal(u11, uv, linZ, N, true, vec4(0.0, 0.0, 0.0, 1.0));
-        gi.rgb = sanitizeHdr(gi.rgb, 12.0);
-        gi.a = sanitizeFloat(gi.a, 0.05, 1.0);
-    } else if (bsHasFlag(BSV2_FLAG_FX_GI)) {
+    vec4 volFogUp = vec4(0.0, 0.0, 0.0, 1.0);
+    if (wantGi || hasVol) {
+        upsampleGiAndVol(uv, linZ, N, wantGi, hasVol, gi, volFogUp);
+        if (wantGi) {
+            gi.rgb = sanitizeHdr(gi.rgb, 12.0);
+            gi.a = sanitizeFloat(gi.a, 0.05, 1.0);
+        }
+    }
+    if (!wantGi && bsHasFlag(BSV2_FLAG_FX_GI)) {
         gi.a = evalFastAo4(uv, linZ, rotPhi);
     }
 
@@ -800,7 +845,7 @@ void main() {
 
     vec3 warmTorch = vec3(1.0, 0.56, 0.21);
     vec3 blChroma = warmTorch;
-    if (bsHasFlag(BSV2_FLAG_FX_COLORED_LIGHT) && bs.voxelOrigin.w > 0.5 && blockLight > 0.005) {
+    if (bsHasFlag(BSV2_FLAG_FX_COLORED_LIGHT) && bsHasFlag(BS_HOST_FLAG_HAS_EMITTERS) && bs.voxelOrigin.w > 0.5 && blockLight > 0.005) {
         vec4 vl = sampleVoxelLight(u14, worldRel + geoN * 0.35, bs.voxelOrigin.xyz);
         float vlMax = max(vl.r, max(vl.g, vl.b));
         if (vlMax > 0.002) {
@@ -895,7 +940,7 @@ void main() {
         skyRefl += blChroma * (blIntensity * 0.20 * (1.0 - skyVis * 0.6));
 
         int ssrSteps = int(floor(bs.quality1.z + 0.5));
-        if (bsHasFlag(BSV2_FLAG_FX_SSR) && envRough < 0.28 && maxF >= 0.04 && dist < 80.0 && bs.ctrl.w == 1u && ssrSteps >= 12) {
+        if (bsHasFlag(BSV2_FLAG_FX_SSR) && envRough < 0.26 && maxF >= 0.05 && dist < 80.0 && bs.ctrl.w == 1u && ssrSteps >= 12) {
             int wetSteps = (bs.ctrl.y <= 2u) ? 8 : ((bs.ctrl.y == 3u) ? 12 : 16);
             vec4 ssr = traceOpaqueSsr(worldRel + geoN * 0.03, R, envRough, jitter, min(ssrSteps, wetSteps));
             skyRefl = mix(skyRefl, ssr.rgb, ssr.a);
@@ -974,20 +1019,17 @@ void main() {
         vec3 transW = exp(-(vec3(0.28, 0.095, 0.052) / clarity) * dist);
         vec3 uwFog = vec3(0.012, 0.085, 0.15) * (0.25 + 0.75 * bs.env1.y) * (0.35 + 0.65 * isDay);
         col = col * transW + uwFog * (vec3(1.0) - transW);
-        if (bsHasFlag(BSV2_FLAG_FX_GODRAYS) && bs.quality1.y > 0.5) {
-            vec4 vf = upsampleDepthNormal(u13, uv, linZ, N, false, vec4(0.0, 0.0, 0.0, 1.0));
-            col = col * clamp(vf.a, 0.0, 1.0) + sanitizeHdr(vf.rgb, 12.0);
+        if (hasVol) {
+            col = col * clamp(volFogUp.a, 0.0, 1.0) + sanitizeHdr(volFogUp.rgb, 12.0);
         }
     } else if (fluid == 2) {
         col = mix(col, vec3(1.45, 0.28, 0.03), 1.0 - exp(-dist * 1.15));
     } else if (fluid == 3) {
         col = mix(col, vec3(0.42, 0.54, 0.68), 1.0 - exp(-dist * 0.72));
     } else {
-        bool hasVol = bsHasFlag(BSV2_FLAG_FX_GODRAYS) && (bs.quality1.y > 0.5);
         col = bsApplyAerialPerspective(col, worldRel, u10, sunDir, !hasVol);
         if (hasVol) {
-            vec4 vf = upsampleDepthNormal(u13, uv, linZ, N, false, vec4(0.0, 0.0, 0.0, 1.0));
-            col = col * clamp(vf.a, 0.0, 1.0) + sanitizeHdr(vf.rgb, 12.0);
+            col = col * clamp(volFogUp.a, 0.0, 1.0) + sanitizeHdr(volFogUp.rgb, 12.0);
         }
     }
 

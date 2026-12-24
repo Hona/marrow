@@ -106,7 +106,7 @@ vec3 evalWaterWaveNormal(
     vec2 dir = vec2(0.86, 0.51);
     const mat2 gRot = mat2(-0.73736888, -0.67549029, 0.67549029, -0.73736888);
 
-    int octaves = clamp(maxOctaves, 3, 6);
+    int octaves = clamp(maxOctaves, 2, 6);
     if (waterMode == WATER_ANIME || waterMode == WATER_WOODBLOCK) octaves = min(octaves, 4);
 
     for (int i = 0; i < octaves; i++) {

@@ -98,6 +98,7 @@ final class BloodstreamPipelines implements AutoCloseable {
     CompiledRenderPipeline volumetrics;
     CompiledRenderPipeline deferred;
     CompiledRenderPipeline water;
+    CompiledRenderPipeline waterNoCull;
     CompiledRenderPipeline taa;
     CompiledRenderPipeline bloomDown;
     CompiledRenderPipeline bloomUp;
@@ -191,12 +192,13 @@ final class BloodstreamPipelines implements AutoCloseable {
                     SHADOW_PC_BYTES, DS_SHADOW, true, CT_EMPTY,
                     PrimitiveTopology.QUADS, targets.shadowSubpass);
 
+                // Vanilla RenderPipelines.terrain defaults cull=true for all layers (cross.json bakes both sides).
                 shadowTerrainCutout = compile(
                     device, "bs:shadow_terrain_cutout",
                     shadowVert, BloodstreamSpirv.shadowCutoutFrag(),
                     CHUNK_VBS, CHUNK_ATTRIBS,
                     List.of(ubo("u0", 0), texel("u1", 1), tex("u2", 2), tex("u3", 3)),
-                    SHADOW_PC_BYTES, DS_SHADOW, false, CT_EMPTY,
+                    SHADOW_PC_BYTES, DS_SHADOW, true, CT_EMPTY,
                     PrimitiveTopology.QUADS, targets.shadowSubpass);
 
                 shadowColor = compile(
@@ -204,7 +206,7 @@ final class BloodstreamPipelines implements AutoCloseable {
                     shadowVert, BloodstreamSpirv.shadowColorFrag(),
                     CHUNK_VBS, CHUNK_ATTRIBS,
                     List.of(ubo("u0", 0), texel("u1", 1), tex("u2", 2), tex("u3", 3)),
-                    SHADOW_PC_BYTES, DS_COLOR_SHADOW, false, CT_1_OPAQUE,
+                    SHADOW_PC_BYTES, DS_COLOR_SHADOW, true, CT_1_OPAQUE,
                     PrimitiveTopology.QUADS, targets.colorShadowLayout.subpass(0));
 
                 depthClear = compile(
@@ -227,7 +229,7 @@ final class BloodstreamPipelines implements AutoCloseable {
                     device, "bs:terrain_gbuf_cutout",
                     gbufVert, BloodstreamSpirv.terrainGbufCutoutFrag(),
                     CHUNK_VBS, CHUNK_ATTRIBS, gbufUnis,
-                    0, DS_OPAQUE, false, CT_4_OPAQUE,
+                    0, DS_OPAQUE, true, CT_4_OPAQUE,
                     PrimitiveTopology.QUADS, targets.gbufferSubpass);
 
                 skyLut = compileFullscreen(
@@ -250,16 +252,26 @@ final class BloodstreamPipelines implements AutoCloseable {
                     uboPlusTextures(2, 14),
                     0, CT_1_OPAQUE, targets.hdrLayout.subpass(0));
 
-                List<CreateInfo.Uniform> waterUnis = new ArrayList<>(14);
+                List<CreateInfo.Uniform> waterUnis = new ArrayList<>(15);
                 waterUnis.add(ubo("u0", 0));
                 waterUnis.add(ubo("u1", 1));
                 waterUnis.add(texel("u2", 2));
-                for (int b = 3; b <= 13; b++) {
+                for (int b = 3; b <= 14; b++) {
                     waterUnis.add(tex("u" + b, b));
                 }
+                byte[] waterVertSpv = BloodstreamSpirv.waterVert();
+                byte[] waterFragSpv = BloodstreamSpirv.waterFrag();
+                // Above water: cull=true skips backward-up shoreline quads & back-facing glass/ice/water.
+                // Underwater (fluidInCam == 1): waterNoCull preserves Snell's window in open ocean.
                 water = compile(
                     device, "bs:water",
-                    BloodstreamSpirv.waterVert(), BloodstreamSpirv.waterFrag(),
+                    waterVertSpv, waterFragSpv,
+                    CHUNK_VBS, CHUNK_ATTRIBS, waterUnis,
+                    0, DS_OPAQUE, true, CT_1_TRANSLUCENT,
+                    PrimitiveTopology.QUADS, targets.hdrTranslucentSubpass);
+                waterNoCull = compile(
+                    device, "bs:water_nocull",
+                    waterVertSpv, waterFragSpv,
                     CHUNK_VBS, CHUNK_ATTRIBS, waterUnis,
                     0, DS_OPAQUE, false, CT_1_TRANSLUCENT,
                     PrimitiveTopology.QUADS, targets.hdrTranslucentSubpass);
@@ -868,6 +880,7 @@ final class BloodstreamPipelines implements AutoCloseable {
         volumetrics = closePipe(volumetrics);
         deferred = closePipe(deferred);
         water = closePipe(water);
+        waterNoCull = closePipe(waterNoCull);
         taa = closePipe(taa);
         bloomDown = closePipe(bloomDown);
         bloomUp = closePipe(bloomUp);

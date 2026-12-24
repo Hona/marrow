@@ -259,39 +259,49 @@ float evalCloudDensity(vec3 p, float hFrac, float coverage, int mode, int styleM
         if (!withDetail) {
             return smoothstep(th, th + 0.16, base * (0.38 + 0.62 * prof)) * smoothstep(0.0, 0.10, prof);
         }
+        // Exact upper-bound early-out: skip puff fetch if even puff == 1.0 cannot cross th!
+        float pScale = 0.36 + 0.64 * prof;
+        if ((base * 0.68 + 0.32) * pScale <= th) return 0.0;
         // 3D-offset cauliflower billows (puffy rounded edges, crisp yet soft!).
         float puff = textureLod(u4, uv * 2.8 + hFrac * vec2(0.09, -0.06), 0.0).g;
-        float field = (base * 0.68 + puff * 0.32) * (0.36 + 0.64 * prof);
+        float field = (base * 0.68 + puff * 0.32) * pScale;
         return smoothstep(th, th + 0.13, field) * smoothstep(0.0, 0.10, prof);
     }
 
-    // CLOUD_NUBIS (2): realistic wide, flat-bottomed, puffy-topped cumulus!
-    vec2 uv = (p.xz + wind) * 0.00018;
+    // CLOUD_NUBIS (2): crisp, sculpted, multi-scale cauliflower cumulus (zero extra texture taps!).
+    vec2 uv = (p.xz + wind) * 0.00020;
     vec2 n0 = textureLod(u4, uv, 0.0).rg;
     float macro = stretchPerlin(n0.x);
-    float topH = mix(0.42, 0.98, macro);
-    float prof = smoothstep(0.0, 0.14, hFrac) * (1.0 - smoothstep(topH * 0.30, topH, hFrac));
+    float topH = mix(0.38, 0.99, macro);
+    float prof = smoothstep(0.0, 0.12, hFrac) * (1.0 - smoothstep(topH * 0.32, topH, hFrac));
     if (prof <= 0.005) return 0.0;
 
-    float th = clamp(0.84 - coverage * 0.56, 0.24, 0.78);
-    float base = macro * 0.66 + n0.y * 0.34;
+    // Slightly lower base threshold compensates for stronger cauliflower edge erosion (~40% sky cover).
+    float th = clamp(0.80 - coverage * 0.56, 0.22, 0.75);
+    float base = macro * 0.62 + n0.y * 0.38;
+    float profScale = 0.34 + 0.66 * prof;
     if (!withDetail) {
         // Fast 1-tap coarse density for sun-march self-shadowing!
-        return clamp((base * (0.38 + 0.62 * prof) - th) * 4.2, 0.0, 1.0) * smoothstep(0.0, 0.08, prof);
+        return clamp((base * profScale - th) * 4.8, 0.0, 1.0) * smoothstep(0.0, 0.08, prof);
     }
 
-    // 3D-varied cauliflower Worley billows + crisp high-freq Perlin-Worley edge erosion.
-    vec2 bUv = uv * 2.9 + hFrac * vec2(0.11, -0.075);
+    // Exact upper-bound early-out: skip billow fetch if even billow == 1.0 cannot cross th!
+    if ((base * 0.56 + 0.44) * profScale <= th) return 0.0;
+
+    // Stronger 3D-offset Worley cauliflower lobes break up smooth oval blobs.
+    vec2 bUv = uv * 3.5 + hFrac * vec2(0.14, -0.095);
     float billow = textureLod(u4, bUv, 0.0).g;
-    float rawField = (base * 0.64 + billow * 0.36) * (0.36 + 0.64 * prof);
-    float shape = smoothstep(th, th + 0.14, rawField);
+    float rawField = (base * 0.56 + billow * 0.44) * profScale;
+    float shape = smoothstep(th, th + 0.16, rawField);
     if (shape <= 0.004) return 0.0;
 
-    vec2 dUv = (p.xz + wind * 1.35) * 0.00118 + hFrac * vec2(0.19, -0.13);
-    float det = textureLod(u4, dUv, 0.0).b;
-    float erode = mix(1.0 - det, det, hFrac * 0.55) * 0.44;
-    float eroded = smoothstep(0.04, 0.68, shape - erode * (1.0 - shape * 0.58));
-    return eroded * smoothstep(0.0, 0.07, prof);
+    // Read BOTH .g (Worley) and .b (Perlin-Worley) from ONE fetch for 2 crisp erosion scales!
+    vec2 dUv = (p.xz + wind * 1.35) * 0.00155 + hFrac * vec2(0.24, -0.16);
+    vec2 detGb = textureLod(u4, dUv, 0.0).gb;
+    float det = detGb.x * 0.42 + detGb.y * 0.58;
+    float erode = mix(1.0 - det, 1.0 - det * 0.85, hFrac) * 0.52;
+    float remapped = clamp((shape - erode) / max(1.0 - erode, 0.25), 0.0, 1.0);
+    return smoothstep(0.0, 0.46, remapped) * smoothstep(0.0, 0.07, prof);
 }
 
 vec4 renderVolumetricClouds(
@@ -345,23 +355,27 @@ vec4 renderVolumetricClouds(
     int steps = clamp(int(floor(bs.quality1.x + 0.5)), 6, 24);
     // Keep Borealis wispy so the aurora & stars dominate the night sky!
     float densMul = clamp(density, 0.20, 1.8);
-    if (styleMode == STYLE_BOREALIS) densMul *= 0.42;
+    bool isNubisRich = (mode == CLOUD_NUBIS) && (styleMode != STYLE_BOREALIS);
+    if (styleMode == STYLE_BOREALIS) densMul *= 0.30;
 
     float dt = (t1 - t0) / float(steps);
     float cosTheta = dot(dir, lightDir);
-    float extScale = ((mode == CLOUD_PAINTERLY) ? 0.046 : ((mode == CLOUD_STORM) ? 0.038 : 0.048)) * densMul;
+    float extScale = ((mode == CLOUD_PAINTERLY) ? 0.046 : ((mode == CLOUD_STORM) ? 0.038 : 0.072)) * densMul;
+    float extDtLog2 = -extScale * dt * BS_LOG2E;
 
     // Precompute 3-octave Wrenninge phase weights outside the march loop!
-    float ph0 = phaseDualHG(cosTheta, 0.78, -0.28, 0.72);
-    float ph1 = phaseDualHG(cosTheta, 0.43, -0.15, 0.72) * 0.52;
-    float ph2 = phaseDualHG(cosTheta, 0.24, -0.08, 0.72) * 0.27;
-    float backMask = clamp(0.5 - 0.5 * cosTheta, 0.0, 1.0) * 0.60;
+    float ph0 = phaseDualHG(cosTheta, isNubisRich ? 0.82 : 0.78, isNubisRich ? -0.30 : -0.28, isNubisRich ? 0.76 : 0.72);
+    float ph1 = phaseDualHG(cosTheta, 0.43, -0.15, 0.72) * (isNubisRich ? 0.46 : 0.52);
+    float ph2 = phaseDualHG(cosTheta, 0.24, -0.08, 0.72) * (isNubisRich ? 0.20 : 0.27);
+    float backMask = clamp((isNubisRich ? 0.65 : 0.50) - 0.5 * cosTheta, 0.0, 1.0) * (isNubisRich ? 0.78 : 0.60);
 
-    // Rich warm golden-cream sunlit tops + soft cool slate-lavender/periwinkle undersides!
+    // Rich warm-ivory/golden sunlit tops + sculpted cool slate-blue/periwinkle undersides!
     float skyL = max(bsLuma(skyHor), 0.025);
-    vec3 sunCloudCol = lightCol * mix(vec3(1.03, 1.0, 0.95), vec3(1.22, 0.94, 0.72), lowSun);
-    vec3 ambBot = mix(skyHor * vec3(0.56, 0.64, 0.88), vec3(0.46, 0.50, 0.78) * skyL * 1.15, 0.48);
-    vec3 ambTop = skyZen * 0.58 + skyHor * 0.55;
+    vec3 sunCloudCol = lightCol * mix(vec3(1.04, 1.0, 0.94), isNubisRich ? vec3(1.28, 0.92, 0.66) : vec3(1.22, 0.94, 0.72), lowSun);
+    vec3 ambBot = isNubisRich
+        ? mix(skyZen * vec3(0.42, 0.52, 0.88), vec3(0.24, 0.32, 0.64) * skyL, 0.55) * 0.78
+        : mix(skyHor * vec3(0.56, 0.64, 0.88), vec3(0.46, 0.50, 0.78) * skyL * 1.15, 0.48);
+    vec3 ambTop = isNubisRich ? (skyZen * 0.52 + skyHor * 0.56) : (skyZen * 0.58 + skyHor * 0.55);
 
     if (mode == CLOUD_PAINTERLY) {
         // Dreamy cerulean-lavender shaded bellies + creamy warm-ivory tops!
@@ -408,18 +422,26 @@ vec4 renderVolumetricClouds(
                 if (sunTau > 4.2) break;
             }
 
-            float msEnergy = exp(-sunTau) * ph0 + exp(-sunTau * 0.46) * ph1 + exp(-sunTau * 0.21) * ph2;
-            float powder = mix(1.0, 1.0 - exp(-d * dt * extScale * 2.8), backMask);
-            float directGain = 1.85;
+            if (isNubisRich) {
+                // Sculpted 3D optical-depth contrast between sunlit crowns and self-shadowed bellies.
+                sunTau = sunTau * 1.35 + (1.0 - hFrac) * d * 0.95;
+            }
+            float tauL2 = -sunTau * BS_LOG2E;
+            float msEnergy = exp2(tauL2) * ph0 + exp2(tauL2 * 0.46) * ph1 + exp2(tauL2 * 0.21) * ph2;
+            float powder = isNubisRich
+                ? mix(1.0, 0.32 + 1.25 * (1.0 - exp2(d * extDtLog2 * 2.8)), backMask)
+                : mix(1.0, 1.0 - exp2(d * extDtLog2 * 2.8), backMask);
+            float directGain = isNubisRich ? 2.15 : 1.85;
             if (mode == CLOUD_PAINTERLY) {
-                float rim = smoothstep(0.08, 0.62, exp(-sunTau * 0.85));
+                float rim = smoothstep(0.08, 0.62, exp2(tauL2 * 0.85));
                 msEnergy = mix(msEnergy, rim * (0.24 + 0.34 * min(ph0, 1.2)), 0.58);
                 powder = 1.0;
                 directGain = 1.18;
             }
 
-            vec3 direct = sunCloudCol * (min(msEnergy, 1.45) * powder * directGain);
-            vec3 amb = mix(ambBot, ambTop, smoothstep(0.0, 0.88, hFrac)) * (0.58 + 0.42 * exp(-d * 1.1));
+            vec3 direct = sunCloudCol * (min(msEnergy, isNubisRich ? 1.65 : 1.45) * powder * directGain);
+            float ambOcc = isNubisRich ? (0.40 + 0.60 * exp2(-d * 1.85)) : (0.58 + 0.42 * exp2(-d * (1.1 * BS_LOG2E)));
+            vec3 amb = mix(ambBot, ambTop, smoothstep(isNubisRich ? 0.08 : 0.0, isNubisRich ? 0.82 : 0.88, hFrac)) * ambOcc;
             vec3 S = direct + amb;
 
             // Soft highlight rolloff on Painterly clouds so Diorama & Comic Pop (PBR Neutral)
@@ -427,10 +449,10 @@ vec4 renderVolumetricClouds(
             if (mode == CLOUD_PAINTERLY) {
                 S = S / (vec3(1.0) + S * 0.26);
             } else {
-                S = S / (vec3(1.0) + S * 0.08);
+                S = S / (vec3(1.0) + S * 0.07);
             }
 
-            float stepT = exp(-d * extScale * dt);
+            float stepT = exp2(d * extDtLog2);
             accum += trans * S * (1.0 - stepT);
             trans *= stepT;
         }
@@ -509,7 +531,7 @@ void main() {
         if (histValid && cloudMode != CLOUD_BLOCKY) {
             vec3 rp = reprojectSkyUv(rayDir);
             if (rp.z > 0.5) {
-                bool prevWasSky = !hasGiDepth || (textureLod(u8, rp.xy, 0.0).r > 5e5);
+                bool prevWasSky = !hasGiDepth || (textureLod(u8, rp.xy, 0.0).r >= BS_HALF_DEPTH_SKY_THRESH);
                 if (prevWasSky) {
                     vec4 prevC = textureLod(u6, rp.xy, 0.0);
                     prevC.rgb = sanitizeHdr(prevC.rgb, 24.0);
@@ -539,7 +561,7 @@ void main() {
             float godrayStr = clamp(ppGodrayStrength(), 0.0, 2.5);
             float hFogDens = spHeightFogDensity();
             float hFogY = spHeightFogY();
-            bool useVoxel = bsHasFlag(BSV2_FLAG_FX_COLORED_LIGHT) && (bs.voxelOrigin.w > 0.5);
+            bool useVoxel = bsHasFlag(BSV2_FLAG_FX_COLORED_LIGHT) && bsHasFlag(BS_HOST_FLAG_HAS_EMITTERS) && (bs.voxelOrigin.w > 0.5);
             float colLightStr = spColoredLightStrength();
 
             // Crisp diagonal golden-peach god rays at low sun (sunDir.y < 0.48), clean at noon!
@@ -571,7 +593,9 @@ void main() {
             }
 
             const float EXP_K = 2.05;
-            float invExpNorm = 1.0 / (exp(EXP_K) - 1.0);
+            float spanNorm = (maxDist - tNear) / (exp2(EXP_K * BS_LOG2E) - 1.0);
+            float expGrow = exp2((EXP_K * BS_LOG2E) / float(steps));
+            float expCur = 1.0;
             float fTrans = 1.0;
             vec3 fAccum = vec3(0.0);
             vec3 localAccum = vec3(0.0);
@@ -580,8 +604,8 @@ void main() {
 
             for (int i = 0; i < steps; i++) {
                 if (fTrans < 0.05) break;
-                float uNext = float(i + 1) / float(steps);
-                float tNext = tNear + (maxDist - tNear) * (exp(uNext * EXP_K) - 1.0) * invExpNorm;
+                expCur *= expGrow;
+                float tNext = tNear + (expCur - 1.0) * spanNorm;
                 float dt = max(tNext - tPrev, 0.01);
                 float tMid = tPrev + dt * jitter;
                 tPrev = tNext;
@@ -622,12 +646,14 @@ void main() {
                     float sigma = (baseSigma + hTerm) * eyeSky * nearGate;
 
                     vec3 shaftAdd = vec3(0.0);
-                    if (doSunShaft) {
+                    if (doSunShaft && nearGate > 0.001) {
                         float sh = bsSampleShadowFast(u3, sRel);
-                        float vis = sh * cSh * eyeSky * nearGate;
-                        // Slightly stronger shaft contrast in valleys/gorges (low altitude).
-                        float valley = 0.72 + 0.55 * exp(-max(sWorld.y - 68.0, 0.0) * 0.025);
-                        shaftAdd = lightIrr * warmShaftTint * (vis * shaftPhase * shaftCoeff * valley);
+                        if (sh > 0.0) {
+                            float vis = sh * cSh * eyeSky * nearGate;
+                            // Slightly stronger shaft contrast in valleys/gorges (low altitude).
+                            float valley = 0.72 + 0.55 * exp2(-max(sWorld.y - 68.0, 0.0) * (0.025 * BS_LOG2E));
+                            shaftAdd = lightIrr * warmShaftTint * (vis * shaftPhase * shaftCoeff * valley);
+                        }
                     }
 
                     if (useVoxel && tMid < 36.0 && colLightStr > 0.01) {
@@ -642,7 +668,7 @@ void main() {
                         }
                     }
 
-                    float stepT = exp(-sigma * dt);
+                    float stepT = exp2(-sigma * dt * BS_LOG2E);
                     fAccum += fTrans * (ambFog * (1.0 - stepT) + shaftAdd * dt);
                     fTrans *= stepT;
                 }
@@ -664,10 +690,10 @@ void main() {
                 if (hasGiDepth) {
                     float prevZ = textureLod(u8, rp.xy, 0.0).r;
                     if (isSky) {
-                        ok = prevZ > 5e5;
+                        ok = prevZ >= BS_HALF_DEPTH_SKY_THRESH;
                     } else {
                         float rel = abs(prevZ - linZ) / max(linZ, 0.5);
-                        ok = (prevZ < 5e5) && (rel < 0.12);
+                        ok = (prevZ < BS_HALF_DEPTH_SKY_THRESH) && (rel < 0.12);
                         alpha = mix(0.14, 0.40, clamp(rel * 6.0, 0.0, 1.0));
                     }
                 } else {

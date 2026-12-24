@@ -69,7 +69,7 @@ $Shaders = @(
     @{ Method = "volumetricsFrag";        File = "volumetrics.frag";         Pc = 0;  Expect = @(0, 1, 2, 3, 4, 5, 6, 7, 8) },
     @{ Method = "deferredFrag";           File = "deferred.frag";            Pc = 0;  Expect = @(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) },
     @{ Method = "waterVert";              File = "water.vert";               Pc = 0;  Expect = @(0, 2, 3) },
-    @{ Method = "waterFrag";              File = "water.frag";               Pc = 0;  Expect = @(0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13) },
+    @{ Method = "waterFrag";              File = "water.frag";               Pc = 0;  Expect = @(0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14) },
     @{ Method = "taaFrag";                File = "taa.frag";                 Pc = 0;  Expect = @(0, 1, 2, 3, 4, 5) },
     @{ Method = "bloomDownFrag";          File = "bloom_down.frag";          Pc = 32; Expect = @(0) },
     @{ Method = "bloomUpFrag";            File = "bloom_up.frag";            Pc = 16; Expect = @(0) },

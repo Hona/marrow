@@ -297,6 +297,14 @@ vec3 bsApplyAerialPerspective(
         }
     }
 
+    if ((skyMode == SKY_PHYSICAL || skyMode == SKY_VIVID) && dist > 40.0) {
+        // Subtle warm golden-morning/sunset aerial perspective in distant valleys (keeps scene crisp!).
+        float lowSun = smoothstep(-0.04, 0.06, sunDir.y) * (1.0 - smoothstep(0.18, 0.48, sunDir.y));
+        float sunFwd = clamp(dot(rayDir, sunDir) * 0.5 + 0.5, 0.0, 1.0);
+        float valley = 1.0 - smoothstep(0.0, 0.28, max(rayDir.y, 0.0));
+        float warmW = lowSun * (sunFwd * sunFwd) * valley * smoothstep(40.0, 145.0, dist) * (1.0 - rain * 0.85);
+        hazeCol = mix(hazeCol, hazeCol * vec3(1.22, 1.02, 0.82) + vec3(0.14, 0.075, 0.03), warmW * 0.55);
+    }
     col = mix(col, hazeCol, clamp(hazeAmt, 0.0, 0.92));
 
     // Smooth chunk render-distance border dissolve into exact sky LUT color (prevents jagged far specks).

@@ -62,6 +62,27 @@ vec3 evalLensFlare(vec2 uv, float strength) {
     vec2 sunUv = (sc.xy / sc.w) * 0.5 + 0.5;
     if (sunUv.x < -0.05 || sunUv.x > 1.05 || sunUv.y < -0.05 || sunUv.y > 1.05) return vec3(0.0);
 
+    // Evaluate cheap flare geometry first so ~85% of pixels skip the 5-tap depth occlusion test!
+    float aspect = max(bs.viewport.x * bs.viewport.w, 0.25);
+    vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
+    vec2 s = (sunUv - 0.5) * vec2(aspect, 1.0);
+
+    vec3 flare = vec3(0.0);
+    flare += vec3(1.0, 0.72, 0.42) * (1.0 - smoothstep(0.0, 0.085, length(p + s * 0.45))) * 0.35;
+    flare += vec3(0.45, 0.85, 1.0) * (1.0 - smoothstep(0.0, 0.045, length(p + s * 0.95))) * 0.42;
+    flare += vec3(1.0, 0.55, 0.78) * (1.0 - smoothstep(0.02, 0.12, length(p + s * 1.45))) * 0.24;
+    float ringD = abs(length(p - s * 0.15) - 0.34);
+    if (ringD < 0.09) {
+        flare += vec3(0.85, 0.78, 1.0) * exp2(-ringD * ringD * (900.0 * BS_LOG2E)) * 0.18;
+    }
+    if (spAnamorphicBloom() > 0.05) {
+        vec2 ds = p - s;
+        if (abs(ds.y) < 0.12) {
+            flare += vec3(0.45, 0.78, 1.25) * exp2((-abs(ds.y) * 58.0 - abs(ds.x) * 2.2) * BS_LOG2E) * 0.65;
+        }
+    }
+    if (max(flare.r, max(flare.g, flare.b)) < 1e-4) return vec3(0.0);
+
     float vis = 0.0;
     const vec2 offs[5] = vec2[5](
         vec2(0.0, 0.0), vec2(0.008, 0.0), vec2(-0.008, 0.0), vec2(0.0, 0.012), vec2(0.0, -0.012)
@@ -75,21 +96,6 @@ vec3 evalLensFlare(vec2 uv, float strength) {
     float amp = vis * smoothstep(-0.05, 0.18, min(edge.x, edge.y))
               * (1.0 - bsSaturate(bs.env0.x) * 0.95)
               * smoothstep(-0.02, 0.10, sunDir.y) * strength * 0.14;
-
-    float aspect = max(bs.viewport.x * bs.viewport.w, 0.25);
-    vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
-    vec2 s = (sunUv - 0.5) * vec2(aspect, 1.0);
-
-    vec3 flare = vec3(0.0);
-    flare += vec3(1.0, 0.72, 0.42) * (1.0 - smoothstep(0.0, 0.085, length(p + s * 0.45))) * 0.35;
-    flare += vec3(0.45, 0.85, 1.0) * (1.0 - smoothstep(0.0, 0.045, length(p + s * 0.95))) * 0.42;
-    flare += vec3(1.0, 0.55, 0.78) * (1.0 - smoothstep(0.02, 0.12, length(p + s * 1.45))) * 0.24;
-    float ringD = abs(length(p - s * 0.15) - 0.34);
-    flare += vec3(0.85, 0.78, 1.0) * exp(-ringD * ringD * 900.0) * 0.18;
-    if (spAnamorphicBloom() > 0.05) {
-        vec2 ds = p - s;
-        flare += vec3(0.45, 0.78, 1.25) * exp(-abs(ds.y) * 58.0) * exp(-abs(ds.x) * 2.2) * 0.65;
-    }
     return flare * amp;
 }
 

@@ -141,7 +141,8 @@ float bsEvalCascadeShadow(
     float filterPx = (1.30 + (taps > 8 ? 0.55 : 0.0)) * softMul / (1.0 + float(c) * 0.28);
 
     // Fernando (2005) PCSS with ALL-LIT and ALL-BLOCKED fast early-out!
-    bool doPcss = usePcss && (c <= 1);
+    // Crimson c0 spans 38 m (2048^2); restrict PCSS to c==0 on Crimson, c<=1 on Overdrive.
+    bool doPcss = usePcss && (c == 0 || (c == 1 && bs.ctrl.y >= 4u));
     if (doPcss) {
         float searchPx = clamp(5.2 * softMul / (1.0 + float(c) * 0.55), 2.0, 9.5);
         float blockerSum = 0.0;

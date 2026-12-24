@@ -37,8 +37,15 @@ const uint BSV2_FLAG_FX_SHADOW_CACHE  = 1u << 20u;
 const uint BSV2_FLAG_FX_DOF           = 1u << 21u;
 const uint BSV2_FLAG_FX_MOTION_BLUR   = 1u << 22u;
 const uint BSV2_FLAG_FX_PROFILER_HUD  = 1u << 23u;
-// Host-only ctrl.x bit set by BloodstreamEngine when TerrainShaderAccel.compactQuadActive is true.
-const uint BS_HOST_FLAG_COMPACT_QUAD  = 1u << 30u;
+// Host-only ctrl.x bits set by BloodstreamEngine (never populated from BSV2 wire packets).
+const uint BS_HOST_FLAG_HAS_EMITTERS   = 1u << 28u; // voxelLight valid and emitterCount > 0
+const uint BS_HOST_FLAG_HAS_HALF_DEPTH = 1u << 29u; // giDepth[curr] holds valid R16_FLOAT linear depth
+const uint BS_HOST_FLAG_COMPACT_QUAD   = 1u << 30u; // TerrainShaderAccel.compactQuadActive
+
+// R16_FLOAT half-res linear depth sky sentinel (fits cleanly below FP16 max 65504.0).
+const float BS_HALF_DEPTH_SKY        = 60000.0;
+const float BS_HALF_DEPTH_SKY_THRESH = 50000.0;
+const float BS_LOG2E                 = 1.4426950408889634;
 
 // Material IDs (matches CONTRACT.md Section 6).
 const uint MAT_DEFAULT         = 0u;
@@ -181,7 +188,8 @@ layout(set = 0, binding = BS_FRAME_BINDING, std140) uniform BsFrame {
     vec4 cardinal;             // 1664 (down, up, northSouth, eastWest)
     vec4 biomeWaterCol;        // 1680 (linear rgb, endFlashIntensity)
     vec4 prevJitter;           // 1696 (prevJitterNdcX, prevJitterNdcY, prevSplitPos, hasPrevFinal01)
-    vec4 _reserved[5];         // 1712 (80 B -> total 1792 B)
+    // 1712 (80 B -> total 1792 B): [0..3] = mat4(prevViewProj * invViewMat), [4] = prevViewProj * vec4(camDelta.xyz, 0).
+    vec4 _reserved[5];
 } bs;
 #endif
 
@@ -376,6 +384,14 @@ vec3 bsIridescence(float phase) {
 
 bool bsHasFlag(uint bit) {
     return (bs.ctrl.x & bit) != 0u;
+}
+
+mat4 bsViewToPrevClip() {
+    return mat4(bs._reserved[0], bs._reserved[1], bs._reserved[2], bs._reserved[3]);
+}
+
+vec4 bsCamDeltaClip() {
+    return bs._reserved[4];
 }
 
 // PackParams (pp[0..6])

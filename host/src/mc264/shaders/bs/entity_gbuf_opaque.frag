@@ -1,6 +1,7 @@
 #version 450
 
 // Vanilla-redirected opaque entity G-buffer fragment shader (with Sampler1 hurt/white overlay).
+layout(early_fragment_tests) in;
 #define BS_NO_FRAME_UBO
 #include "bs_common.glsl"
 

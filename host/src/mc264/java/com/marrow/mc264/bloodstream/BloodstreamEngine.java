@@ -76,8 +76,16 @@ public final class BloodstreamEngine implements AutoCloseable {
     public static final String CFG_V2_HOST = "bloodstream.v2_host";
 
     private static final int FRAME_UBO_BYTES = 1792;
+    /** Host-only {@code BsFrame.ctrl.x} bit: {@code voxelLight} is valid and has at least one emitter. */
+    private static final int HOST_FLAG_HAS_EMITTERS = 1 << 28;
+    /** Host-only {@code BsFrame.ctrl.x} bit: {@code giDepthView[curr]} holds valid half-res linear depth. */
+    private static final int HOST_FLAG_HAS_HALF_DEPTH = 1 << 29;
     /** Host-only {@code BsFrame.ctrl.x} bit mirroring {@link com.marrow.mc264.TerrainShaderAccel#compactQuadActive}. */
     private static final int HOST_FLAG_COMPACT_QUAD = 1 << 30;
+    private static final int HOST_FLAG_MASK =
+        HOST_FLAG_HAS_EMITTERS | HOST_FLAG_HAS_HALF_DEPTH | HOST_FLAG_COMPACT_QUAD;
+    /** Throttle idle {@code mainColor -> prevFinalTex} snapshots to ~30 Hz when the drawer is closed. */
+    private static final long PREV_FINAL_IDLE_INTERVAL_NS = 33_000_000L;
     private static final float Z_NEAR = 0.05f;
     private static final float TWO_PI = (float) (Math.PI * 2.0);
     private static final float SUN_TILT_COS = (float) Math.cos(Math.toRadians(22.0));
@@ -96,7 +104,7 @@ public final class BloodstreamEngine implements AutoCloseable {
     private static final float[] Q_GI_STEPS = { 0f, 4f, 4f, 6f, 8f };
     private static final float[] Q_CLOUD_STEPS = { 6f, 10f, 14f, 20f, 28f };
     private static final float[] Q_VOL_STEPS = { 0f, 8f, 12f, 16f, 24f };
-    private static final float[] Q_SSR_STEPS = { 6f, 12f, 16f, 24f, 32f };
+    private static final float[] Q_SSR_STEPS = { 0f, 12f, 16f, 24f, 32f };
     private static final float[] Q_CONTACT_SHADOW = { 0f, 0f, 1f, 1f, 1f };
 
     // Precomputed 8-phase Halton(2, 3) offsets centered on [-0.5, +0.5].
@@ -142,6 +150,7 @@ public final class BloodstreamEngine implements AutoCloseable {
     private final Matrix4f invViewProj = new Matrix4f();
     private final Matrix4f unjitteredViewProj = new Matrix4f();
     private final Matrix4f prevViewProj = new Matrix4f();
+    private final Matrix4f viewToPrevClip = new Matrix4f();
     private final float[] mat16 = new float[16];
     private final ByteBuffer bloomDownPc = ByteBuffer.allocateDirect(BloodstreamPipelines.BLOOM_DOWN_PC_BYTES)
         .order(ByteOrder.LITTLE_ENDIAN);
@@ -169,6 +178,7 @@ public final class BloodstreamEngine implements AutoCloseable {
     private int prevDimension = Integer.MIN_VALUE;
     private ClientLevel prevLevel;
     private long lastFrameNs;
+    private long lastPrevFinalNs;
     private double accumTimeSec;
     private float wetnessSmooth;
     private float eyeSkySmooth = 1.0f;
@@ -684,7 +694,7 @@ public final class BloodstreamEngine implements AutoCloseable {
         long uboAlign = Math.max(256L, device.getDeviceInfo().limits().minUniformOffsetAlignment());
         final long tSh0 = DEBUG_CPU ? System.nanoTime() : 0L;
         shadowPass.prepare(
-            device, encoder, targets, levelRenderer, st, dimension,
+            device, encoder, targets, level, levelRenderer, st, dimension,
             !lrs.sectionUpdateRenderStates.isEmpty(),
             camX, camY, camZ, slX, slY, slZ, invViewMat, uboAlign);
         final long tSh1 = DEBUG_CPU ? System.nanoTime() : 0L;
@@ -710,6 +720,16 @@ public final class BloodstreamEngine implements AutoCloseable {
             seqIb = auto.getBuffer(maxSeqIdx);
             seqIt = auto.type();
         }
+
+        final boolean runGi = st.fxGi() && profile > 0;
+        viewToPrevClip.set(prevViewProj).mul(invViewMat);
+        final float fdcx = (float) dcx;
+        final float fdcy = (float) dcy;
+        final float fdcz = (float) dcz;
+        final float cdcX = prevViewProj.m00() * fdcx + prevViewProj.m10() * fdcy + prevViewProj.m20() * fdcz;
+        final float cdcY = prevViewProj.m01() * fdcx + prevViewProj.m11() * fdcy + prevViewProj.m21() * fdcz;
+        final float cdcZ = prevViewProj.m02() * fdcx + prevViewProj.m12() * fdcy + prevViewProj.m22() * fdcz;
+        final float cdcW = prevViewProj.m03() * fdcx + prevViewProj.m13() * fdcy + prevViewProj.m23() * fdcz;
 
         // Upload BsFrameUbo (1,792 B) and BsLightsUbo (1,024 B) in TransientMemory (256 B aligned).
         GpuBufferSlice frameUbo;
@@ -757,7 +777,13 @@ public final class BloodstreamEngine implements AutoCloseable {
                 (float) (voxelLight.originY() - camY),
                 (float) (voxelLight.originZ() - camZ),
                 voxelLight.isValid() ? 1.0f : 0.0f);
-            int ctrlFlags = st.flags() & ~HOST_FLAG_COMPACT_QUAD;
+            int ctrlFlags = st.flags() & ~HOST_FLAG_MASK;
+            if (voxelLight.isValid() && voxelLight.emitterCount() > 0) {
+                ctrlFlags |= HOST_FLAG_HAS_EMITTERS;
+            }
+            if (runGi) {
+                ctrlFlags |= HOST_FLAG_HAS_HALF_DEPTH;
+            }
             if (com.marrow.mc264.TerrainShaderAccel.compactQuadActive) {
                 ctrlFlags |= HOST_FLAG_COMPACT_QUAD;
             }
@@ -775,9 +801,9 @@ public final class BloodstreamEngine implements AutoCloseable {
                 srgbToLinear((waterRgb & 0xFF) / 255.0f),
                 endFlash);
             putVec4(bb, 1696, prevJitterNdcX, prevJitterNdcY, prevSplitPos, targets.hasPrevFinal ? 1.0f : 0.0f);
-            for (int off = 1712; off < FRAME_UBO_BYTES; off += 8) {
-                bb.putLong(off, 0L);
-            }
+            // _reserved[0..3] (1712..1775) = prevViewProj * invViewMat; _reserved[4] (1776..1791) = prevViewProj * (camDelta, 0).
+            putMat4(bb, 1712, viewToPrevClip);
+            putVec4(bb, 1776, cdcX, cdcY, cdcZ, cdcW);
             frameUbo = mv.slice();
         }
 
@@ -864,7 +890,6 @@ public final class BloodstreamEngine implements AutoCloseable {
         profiler.mark(encoder, BloodstreamProfiler.TS_AFTER_SKY);
 
         // Pass 3: Half-res GI / GTAO (2-MRT).
-        boolean runGi = st.fxGi() && profile > 0;
         GpuTextureView giCurrView = noise.giDummy();
         if (runGi) {
             try (RenderPass pass = encoder.createRenderPass(targets.giDesc[curr])) {
@@ -952,7 +977,7 @@ public final class BloodstreamEngine implements AutoCloseable {
         // Pass 6: Forward HDR Translucent -> hdrScene + mainDepth.
         try (RenderPass pass = encoder.createRenderPass(targets.hdrTranslucentDesc(mainDepthView))) {
             if (hasTransTerrain) {
-                pass.setPipeline(pipelines.water);
+                pass.setPipeline(fluidInCam == 1 ? pipelines.waterNoCull : pipelines.water);
                 pass.setUniform("u0", frameUbo);
                 pass.setUniform("u1", lightsUbo);
                 pass.setUniform("u3", matLutView, targets.nearestClamp);
@@ -966,6 +991,7 @@ public final class BloodstreamEngine implements AutoCloseable {
                 pass.setUniform("u11", voxelView, targets.linearClamp);
                 pass.setUniform("u12", noise.noise(), targets.linearRepeat);
                 pass.setUniform("u13", waterMaskView, targets.nearestClamp);
+                pass.setUniform("u14", runGi ? targets.giDepthView[curr] : noise.depthDummy(), targets.nearestClamp);
                 transBatch.draw(pass, "u2", seqIb, seqIt, maxIndirect, nonZeroFirstInst);
             }
             RenderSystem.bindDefaultUniforms(pass);
@@ -1018,7 +1044,7 @@ public final class BloodstreamEngine implements AutoCloseable {
         GpuTextureView bloom0View = noise.bloomDummy();
         GpuTextureView bloom2View = noise.bloomDummy();
         if (runBloom) {
-            int levels = profile == 0 ? 3 : BloodstreamTargets.BLOOM_LEVELS;
+            int levels = profile == 0 ? 2 : BloodstreamTargets.BLOOM_LEVELS;
             float threshold = Math.max(0.0f, st.bloomThreshold());
             float knee = Math.max(0.1f, threshold * 0.5f);
             float anamorphic = st.anamorphicBloom();
@@ -1116,10 +1142,12 @@ public final class BloodstreamEngine implements AutoCloseable {
 
         // Snapshot mainColor -> prevFinalTex when transitions are enabled and no sweep is active
         // (keeps prevFinalTex frozen for the duration of an active transition sweep).
-        if (st.transMode() != 0 && !st.transActive()) {
+        if (st.transMode() != 0 && !st.transActive()
+            && (!targets.hasPrevFinal || st.drawerOpen() || (nowNs - lastPrevFinalNs) >= PREV_FINAL_IDLE_INTERVAL_NS)) {
             GpuTexture dst = targets.ensurePrevFinalTex(device, mainColorFmt);
             encoder.copyTextureToTexture(mainColorView.texture(), dst, 0, 0, 0, 0, 0, w, h);
             targets.hasPrevFinal = true;
+            lastPrevFinalNs = nowNs;
         }
 
         // Record CPU swap latency if a pack/look/profile change just completed its first frame.
@@ -1446,6 +1474,7 @@ public final class BloodstreamEngine implements AutoCloseable {
         skyPack = -1;
         skyStateSeq = -1;
         lastFrameNs = 0L;
+        lastPrevFinalNs = 0L;
         lastIncomingPackChangeSeq = -1;
         lastRenderedPackChangeSeq = -1;
         pendingSwapStartNs = 0L;

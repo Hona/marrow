@@ -90,7 +90,7 @@ final class BloodstreamNoise implements AutoCloseable {
         waterMaskDummyTex = create1x1R32f(device, encoder, "bs_dummy_water_mask", -1.0f);
         waterMaskDummyView = device.createTextureView(waterMaskDummyTex);
 
-        depthDummyTex = create1x1R32f(device, encoder, "bs_dummy_depth_r32f", 1.0e6f);
+        depthDummyTex = create1x1R16f(device, encoder, "bs_dummy_depth_r16f", 60000.0f);
         depthDummyView = device.createTextureView(depthDummyTex);
 
         exposureDummyTex = create1x1R16f(device, encoder, "bs_dummy_exposure", 1.0f);

@@ -6,7 +6,7 @@
 // !histValid or off-screen, monotonic out-of-bounds break, cache-friendly maxUvRad=0.16,
 // and far-distance LOD (>100m reduced, >140m early-out).
 // MRT0: giTex[curr]   RGBA16_FLOAT (rgb = linear HDR 1-bounce indirect, a = GTAO visibility 0..1)
-// MRT1: giDepth[curr] R32_FLOAT    (linear view-space depth in meters; 1e6 for sky)
+// MRT1: giDepth[curr] R16_FLOAT    (linear view-space depth in meters; 60000.0 for sky)
 #include "bs_common.glsl"
 
 layout(set = 0, binding = 1) uniform sampler2D u1; // opaqueDepth (nearest, clamp)
@@ -43,13 +43,13 @@ void main() {
     float rawDepth = textureLod(u1, uv, 0.0).r;
     if (rawDepth <= 1e-6) {
         outGi = vec4(0.0, 0.0, 0.0, 1.0);
-        outDepth = 1e6;
+        outDepth = BS_HALF_DEPTH_SKY;
         return;
     }
 
     float p32 = bs.projMat[3][2];
     float p22 = bs.projMat[2][2];
-    float linZ = clamp(p32 / max(rawDepth + p22, 1e-7), 0.01, 1e5);
+    float linZ = clamp(p32 / max(rawDepth + p22, 1e-7), 0.01, 45000.0);
     outDepth = linZ;
 
     // Far-distance early-out (keeps giDepth valid for volumetrics reprojection!).
@@ -101,9 +101,9 @@ void main() {
     bool histValid = (bs.ctrl.w == 1u);
     bool doSsgi = (bs.ctrl.y >= 2u) && (spGiStrength() > 0.005) && (linZ < 90.0);
     float emBoost = max(spEmissiveBoost(), 0.8);
-    // Precompute view->prevClip matrix once per pixel (avoids 2 mat4 muls inside bounce branch!).
-    mat4 viewToPrevClip = bs.prevViewProj * bs.invViewMat;
-    vec4 camDeltaClip = bs.prevViewProj * vec4(bs.camDelta.xyz, 0.0);
+    // Precomputed once per frame on CPU in BsFrame._reserved[0..4].
+    mat4 viewToPrevClip = bsViewToPrevClip();
+    vec4 camDeltaClip = bsCamDeltaClip();
 
     float invSlices = 1.0 / float(sliceCount);
     float invSteps = 1.0 / float(stepsPerSide);
@@ -188,7 +188,8 @@ void main() {
                         // Fallback to gbuf0/gbuf2 ONLY when !histValid or reprojection went off-screen.
                         if (!gotPrev) {
                             vec4 sg2 = textureLod(u4, sUv, 0.0);
-                            vec3 sAlb = srgbToLinear(textureLod(u3, sUv, 0.0).rgb);
+                            vec3 sRaw = textureLod(u3, sUv, 0.0).rgb;
+                            vec3 sAlb = sRaw * sRaw; // fast 1-frame fallback (avoids pow in inner loop)
                             sRad = sAlb * (sg2.a * emBoost * 3.8 + sg2.g * sg2.g * 0.35 + sg2.r * sg2.r * 0.45);
                         }
                         vec3 contrib = sRad * (sectorFrac * nDotW * falloff * 1.25);
@@ -221,7 +222,7 @@ void main() {
             if (puv.x >= 0.0 && puv.x <= 1.0 && puv.y >= 0.0 && puv.y <= 1.0) {
                 float prevZ = textureLod(u7, puv, 0.0).r;
                 float relDiff = abs(prevZ - linZ) / max(linZ, 0.25);
-                if (prevZ < 5e5 && relDiff < 0.10) {
+                if (prevZ < BS_HALF_DEPTH_SKY_THRESH && relDiff < 0.10) {
                     vec4 hist = textureLod(u6, puv, 0.0);
                     hist.rgb = sanitizeHdr(hist.rgb, 12.0);
                     hist.a = sanitizeFloat(hist.a, 0.05, 1.0);

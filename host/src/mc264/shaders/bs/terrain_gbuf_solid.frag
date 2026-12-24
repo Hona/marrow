@@ -1,6 +1,7 @@
 #version 450
 
-// Solid terrain G-buffer fragment shader. No discard -> full hardware Early-Z.
+// Solid terrain G-buffer fragment shader. No discard, no gl_FragDepth -> full hardware Early-Z.
+layout(early_fragment_tests) in;
 #define BS_FRAGMENT_STAGE
 #include "bs_common.glsl"
 #include "bs_terrain.glsl"

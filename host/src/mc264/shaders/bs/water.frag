@@ -24,6 +24,7 @@ layout(set = 0, binding = 10) uniform sampler2D u10; // volFogTex[curr] (linear,
 layout(set = 0, binding = 11) uniform sampler2D u11; // voxelLightTex (linear, clamp)
 layout(set = 0, binding = 12) uniform sampler2D u12; // noiseTex (linear, repeat)
 layout(set = 0, binding = 13) uniform sampler2D u13; // waterMask (nearest, clamp, R32F or 1x1 -1)
+layout(set = 0, binding = 14) uniform sampler2D u14; // giDepth[curr] (nearest, clamp, R16F linear Z or 1x1 60000)
 
 layout(location = 0) in vec2 vUv;
 layout(location = 1) in vec3 vTint;
@@ -35,8 +36,8 @@ layout(location = 5) flat in uint vMatId;
 layout(location = 0) out vec4 outColor;
 
 // Pre-projected clip-space SSR (1 vec4 MAD/step, up to 110m for full hillside/tree reflections!).
-vec4 traceWaterSsr(vec3 worldRel, vec3 R, float jitter, int maxSteps, int binSteps) {
-    int steps = clamp(maxSteps, 6, 32);
+vec4 traceWaterSsr(vec3 worldRel, vec3 R, float jitter, int maxSteps, int binSteps, bool hasHalfDepth) {
+    int steps = clamp(maxSteps, 4, 24);
     const float maxDist = 110.0;
     vec3 start = worldRel + R * 0.08;
     vec4 c0 = bs.viewProj * vec4(start, 1.0);
@@ -58,9 +59,15 @@ vec4 traceWaterSsr(vec3 worldRel, vec3 R, float jitter, int maxSteps, int binSte
         vec2 suv = (clip.xy / clip.w) * 0.5 + 0.5;
         if (suv.x <= 0.001 || suv.x >= 0.999 || suv.y <= 0.001 || suv.y >= 0.999) break;
 
-        float rd = textureLod(u6, suv, 0.0).r;
-        if (rd > 1e-6) {
-            float sz = p32 / max(rd + p22, 1e-7);
+        // Coarse march against half-res R16_FLOAT linear depth (8x smaller L2 footprint, no divide!).
+        float sz;
+        if (hasHalfDepth) {
+            sz = textureLod(u14, suv, 0.0).r;
+        } else {
+            float rd = textureLod(u6, suv, 0.0).r;
+            sz = (rd > 1e-6) ? (p32 / max(rd + p22, 1e-7)) : BS_HALF_DEPTH_SKY;
+        }
+        if (sz < BS_HALF_DEPTH_SKY_THRESH) {
             float dz = clip.w - sz;
             float thick = max((t - tPrev) * 1.85, 0.42) + sz * 0.05;
             if (dz > 0.008 && dz < thick) {
@@ -109,10 +116,12 @@ void main() {
     vec3 dyBed = vec3(0.0);
 
     if (vMatId == MAT_WATER) {
-        // Water skips the 16x16 blockAtlas fetch entirely!
-        bedRel0 = reconstructWorldRel(screenUv, max(opRawZ, 1e-5));
-        dxBed = dFdx(bedRel0);
-        dyBed = dFdy(bedRel0);
+        // Water skips the 16x16 blockAtlas fetch entirely! Flash also skips seabed normal derivatives.
+        if (bs.ctrl.y > 0u) {
+            bedRel0 = reconstructWorldRel(screenUv, max(opRawZ, 1e-5));
+            dxBed = dFdx(bedRel0);
+            dyBed = dFdy(bedRel0);
+        }
         ivec2 wmSz = textureSize(u13, 0);
         if (wmSz.x > 1) {
             float wmDepth = texelFetch(u13, clamp(ivec2(gl_FragCoord.xy), ivec2(0), wmSz - 1), 0).r;
@@ -145,9 +154,10 @@ void main() {
     int waterMode = spWaterMode();
     int styleMode = spStyleMode();
     uint profile = bs.ctrl.y;
-    int ssrCap = (profile == 0u) ? 6 : ((profile == 1u) ? 10 : ((profile == 2u) ? 14 : ((profile == 3u) ? 18 : 24)));
+    bool hasHalfDepth = bsHasFlag(BS_HOST_FLAG_HAS_HALF_DEPTH);
+    int ssrCap = (profile == 0u) ? 0 : ((profile == 1u) ? 8 : ((profile == 2u) ? 12 : ((profile == 3u) ? 16 : 22)));
     int ssrSteps = min(int(floor(bs.quality1.z + 0.5)), ssrCap);
-    int binSteps = (profile <= 2u) ? 3 : 4;
+    int binSteps = (profile <= 2u) ? 2 : 3;
     float jitter = ignTemporal(gl_FragCoord.xy, bs.camBlockPos.w);
     float skyLight = clamp(vLight.y, 0.0, 1.0);
     float blockLight = clamp(vLight.x, 0.0, 1.0);
@@ -155,7 +165,7 @@ void main() {
 
     // Local colored blocklight.
     vec3 localBl = vec3(1.0, 0.56, 0.21) * (blockLight * blockLight * 0.65);
-    if (bsHasFlag(BSV2_FLAG_FX_COLORED_LIGHT) && bs.voxelOrigin.w > 0.5 && blockLight > 0.01) {
+    if (bsHasFlag(BSV2_FLAG_FX_COLORED_LIGHT) && bsHasFlag(BS_HOST_FLAG_HAS_EMITTERS) && bs.voxelOrigin.w > 0.5 && blockLight > 0.01) {
         vec4 vl = sampleVoxelLight(u11, vWorldRel + geoN * 0.25, bs.voxelOrigin.xyz);
         float vm = max(vl.r, max(vl.g, vl.b));
         if (vm > 0.002) {
@@ -199,7 +209,7 @@ void main() {
         bool isHoriz = abs(rawGeoN.y) > 0.65;
         float waveAmp = spWaterWaveAmp();
         float pixelFootprintM = max(dist * 2.0 * bs.viewport.w / max(abs(bs.projMat[1][1]), 0.5), 0.005);
-        int waveOct = (profile == 0u) ? 3 : ((profile == 1u) ? 4 : ((profile == 2u) ? 5 : 6));
+        int waveOct = (profile == 0u) ? 2 : ((profile == 1u) ? 4 : ((profile == 2u) ? 5 : 6));
 
         if (isHoriz) {
             vec3 wn = evalWaterWaveNormal(u12, worldPosMod.xz, timeSec, waveAmp, pixelFootprintM, waterMode, waveOct);
@@ -218,7 +228,7 @@ void main() {
 
         // Seabed geometric normal (eliminates vertical-cliff caustic streaks & steep-bank foam!).
         vec3 seabedN = vec3(0.0, 1.0, 0.0);
-        if (opRawZ > 1e-6) {
+        if (profile > 0u && opRawZ > 1e-6) {
             float maxDerivSq = max(dot(dxBed, dxBed), dot(dyBed, dyBed));
             if (maxDerivSq < 6.0) {
                 vec3 sn = safeNormalize(cross(dxBed, dyBed), vec3(0.0, 1.0, 0.0));
@@ -258,24 +268,24 @@ void main() {
         }
         refrCol = sanitizeHdr(refrCol, 32.0);
 
-        if (fluid == 1 && isHoriz && rawGeoN.y > 0.5 && V.y < 0.0) {
-            // Looking UP from underwater: Snell's window (~48.6 deg critical angle).
+        if (fluid == 1 && isHoriz && V.y < 0.0) {
+            // Looking UP from underwater: Snell's window (~48.6 deg critical angle; covers UP & backward-UP faces).
             isSnell = true;
             baseCol = refrCol * vec3(0.78, 0.96, 1.05);
             fresnel = 1.0 - smoothstep(0.60, 0.72, nDotV);
             doRefl = true;
             doSpec = false;
-            reqSsrSteps = max(ssrSteps / 2, 6);
+            reqSsrSteps = (ssrSteps > 0) ? max(ssrSteps / 2, 4) : 0;
         } else {
             // 2-tap dual-layer Worley caustics projected along refracted light ray,
-            // weighted by seabedN (ZERO vertical cliff stretching!) and scaled down at night!
+            // weighted by seabedN (ZERO vertical cliff stretching!) and skipped on Flash.
             float causStr = spWaterCaustics();
-            if (causStr > 0.01 && refrRawZ > 1e-6 && optDepth < 18.0 && dist < 52.0 && dim == 0) {
+            if (profile > 0u && causStr > 0.01 && refrRawZ > 1e-6 && optDepth < 18.0 && dist < 52.0 && dim == 0) {
                 float slopeW = clamp(seabedN.y * 0.85 + 0.15, 0.0, 1.0)
                              * smoothstep(0.0, 0.35, max(dot(seabedN, lightDir), 0.0));
-                if (slopeW > 0.01 && (surfSh > 0.01 || optDepth > 3.0)) {
+                if (slopeW > 0.01 && (surfSh > 0.01 || (optDepth > 3.0 && profile >= 2u))) {
                     vec3 bedRel = (refrUv == screenUv) ? bedRel0 : reconstructWorldRel(refrUv, refrRawZ);
-                    float bedSh = (optDepth < 1.5) ? surfSh : bsSampleShadowFast(u7, bedRel + vec3(0.0, 0.10, 0.0));
+                    float bedSh = (optDepth < 2.5 || profile <= 1u) ? surfSh : bsSampleShadowFast(u7, bedRel + vec3(0.0, 0.10, 0.0));
                     if (bedSh > 0.01) {
                         vec3 bedWorld = bs.camPosMod.xyz + bedRel;
                         float dyBelow = bedWorld.y - worldPosMod.y;
@@ -350,7 +360,7 @@ void main() {
 
             // Shoreline contact foam + stylized ukiyo-e wave crests!
             float foamStr = spWaterFoam();
-            if (foamStr > 0.01 && isHoriz) {
+            if (foamStr > 0.01 && isHoriz && (waterMode == WATER_WOODBLOCK || waterDepth < 0.65)) {
                 float fn = textureLod(u12, worldPosMod.xz * 0.22 + vec2(timeSec * 0.025, -timeSec * 0.018), 0.0).r;
                 float foam = 0.0;
                 if (waterMode == WATER_ANIME || waterMode == WATER_STYLIZED) {
@@ -398,7 +408,7 @@ void main() {
         specRough = 0.10;
         specF0 = 0.04;
         doRefl = true;
-        reqSsrSteps = max(ssrSteps / 2, 6);
+        reqSsrSteps = (ssrSteps > 0) ? max(ssrSteps / 2, 4) : 0;
     } else if (vMatId == MAT_SLIME_HONEY) {
         vec2 refrUv = clamp(screenUv + geoN.xy * 0.008, vec2(0.001), vec2(0.999));
         if (linearizeDepth(textureLod(u6, refrUv, 0.0).r) < surfLinZ) refrUv = screenUv;
@@ -438,7 +448,7 @@ void main() {
         specRough = 0.05;
         specF0 = 0.04;
         doRefl = true;
-        reqSsrSteps = max(ssrSteps / 2, 6);
+        reqSsrSteps = (ssrSteps > 0) ? max(ssrSteps / 2, 4) : 0;
     }
 
     // ------------------------------------------------------------------------
@@ -465,7 +475,8 @@ void main() {
                     if (rc.w > 0.05) {
                         vec2 ruv = (rc.xy / rc.w) * 0.5 + 0.5;
                         if (ruv.x > 0.002 && ruv.x < 0.998 && ruv.y > 0.002 && ruv.y < 0.998
-                            && textureLod(u6, ruv, 0.0).r <= 1e-6) {
+                            && (hasHalfDepth ? (textureLod(u14, ruv, 0.0).r >= BS_HALF_DEPTH_SKY_THRESH)
+                                             : (textureLod(u6, ruv, 0.0).r <= 1e-6))) {
                             vec4 cl = textureLod(u9, ruv, 0.0);
                             reflCol = reflCol * clamp(cl.a, 0.0, 1.0) + sanitizeHdr(cl.rgb, 24.0);
                         }
@@ -475,8 +486,8 @@ void main() {
             }
         }
 
-        if (bsHasFlag(BSV2_FLAG_FX_SSR) && reqSsrSteps > 0 && fresnel >= 0.035 && dist <= 145.0 && (isSnell || R.y > -0.02)) {
-            vec4 ssr = traceWaterSsr(vWorldRel, R, jitter, reqSsrSteps, binSteps);
+        if (bsHasFlag(BSV2_FLAG_FX_SSR) && reqSsrSteps > 0 && fresnel >= 0.05 && dist <= 145.0 && (isSnell || R.y > -0.02)) {
+            vec4 ssr = traceWaterSsr(vWorldRel, R, jitter, reqSsrSteps, binSteps, hasHalfDepth);
             reflCol = mix(reflCol, ssr.rgb, ssr.a * (isSnell ? 0.65 : 1.0));
         }
 

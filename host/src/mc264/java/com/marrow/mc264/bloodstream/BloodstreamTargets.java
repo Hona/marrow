@@ -31,7 +31,8 @@ final class BloodstreamTargets implements AutoCloseable {
     static final Vector4fc CLEAR_ZERO = new Vector4f(0.0f, 0.0f, 0.0f, 0.0f);
     static final Vector4fc CLEAR_TRANSMIT = new Vector4f(0.0f, 0.0f, 0.0f, 1.0f);
     static final Vector4fc CLEAR_COLOR_SHADOW = new Vector4f(1.0f, 1.0f, 1.0f, 0.0f);
-    static final Vector4fc CLEAR_FAR_DEPTH = new Vector4f(1.0e6f, 0.0f, 0.0f, 0.0f);
+    // Fits cleanly below R16_FLOAT max (65504); matches BS_HALF_DEPTH_SKY in bs_common.glsl.
+    static final Vector4fc CLEAR_FAR_DEPTH = new Vector4f(60000.0f, 0.0f, 0.0f, 0.0f);
 
     private static final int RT_SAMPLE = GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_TEXTURE_BINDING;
     private static final int RT_SAMPLE_DST = RT_SAMPLE | GpuTexture.USAGE_COPY_DST;
@@ -59,7 +60,8 @@ final class BloodstreamTargets implements AutoCloseable {
     // taaTex[2] stays RGBA16_FLOAT for zero temporal accumulation drift.
     final RenderPassLayout hdrLayout = RenderPassLayout.simple("bs_hdr", GpuFormat.RG11B10_FLOAT);
     final RenderPassLayout rgba16fLayout = RenderPassLayout.simple("bs_rgba16f", GpuFormat.RGBA16_FLOAT);
-    final RenderPassLayout giLayout = RenderPassLayout.simple("bs_gi", GpuFormat.RGBA16_FLOAT, GpuFormat.R32_FLOAT);
+    // R16_FLOAT half-res linear depth is 8x smaller than full-res D32_FLOAT (fits in L2 for SSR/GI/vol).
+    final RenderPassLayout giLayout = RenderPassLayout.simple("bs_gi", GpuFormat.RGBA16_FLOAT, GpuFormat.R16_FLOAT);
     final RenderPassLayout volLayout = RenderPassLayout.simple("bs_vol", GpuFormat.RGBA16_FLOAT, GpuFormat.RGBA16_FLOAT);
 
     final RenderPassLayout hdrTranslucentLayout = RenderPassLayout.simple(
@@ -239,7 +241,7 @@ final class BloodstreamTargets implements AutoCloseable {
             giView[i] = device.createTextureView(giTex[i]);
             encoder.clearColorTexture(giTex[i], CLEAR_TRANSMIT);
 
-            giDepthTex[i] = device.createTexture("bs_gi_depth_" + i, RT_SAMPLE_DST, GpuFormat.R32_FLOAT, halfW, halfH, 1, 1);
+            giDepthTex[i] = device.createTexture("bs_gi_depth_" + i, RT_SAMPLE_DST, GpuFormat.R16_FLOAT, halfW, halfH, 1, 1);
             giDepthView[i] = device.createTextureView(giDepthTex[i]);
             encoder.clearColorTexture(giDepthTex[i], CLEAR_FAR_DEPTH);
 
