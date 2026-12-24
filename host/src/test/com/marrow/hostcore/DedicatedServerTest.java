@@ -10,18 +10,26 @@ import java.lang.classfile.MethodModel;
 import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.ConstantInstruction;
+import java.lang.classfile.instruction.NewMultiArrayInstruction;
 import java.lang.classfile.instruction.NewObjectInstruction;
 import java.lang.classfile.instruction.NewReferenceArrayInstruction;
+import java.lang.classfile.instruction.TypeCheckInstruction;
 import java.lang.constant.ClassDesc;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * The {@code 26.4.1} adapter must load on a dedicated server, whose jar has no client classes. Naming one in a method
@@ -29,18 +37,59 @@ import java.util.TreeSet;
  * place in the hierarchy it has to know, such as a {@code ClientLevel} passed as a {@code Level}.
  */
 public final class DedicatedServerTest {
-    private static final List<String> CLIENT_ONLY =
-        List.of("net/minecraft/client/", "com/mojang/blaze3d/", "com/mojang/renderpearl/", "org/lwjgl/");
+    private static final String ADAPTER_PKG = "com/marrow/mc264/";
+    private static final List<String> CLIENT_ONLY = List.of(
+        "net/minecraft/client/",
+        "com/mojang/blaze3d/",
+        "com/mojang/renderpearl/",
+        "com/mojang/realmsclient/",
+        "org/lwjgl/"
+    );
+
+    /** Top-level {@code com.marrow.mc264} classes that are only ever loaded on a client. */
+    private static final Set<String> CLIENT_ONLY_ADAPTER_CLASSES = Set.of(
+        "AnimatedSpriteAccel",
+        "EntityCullBridge",
+        "HudCacheBridge",
+        "LightPass",
+        "LightShaders",
+        "Passes",
+        "RenderpearlBuiltinPipelines",
+        "RenderpearlFrameAccel",
+        "RenderpearlItemIconBaker",
+        "RenderpearlMrhiReplayer",
+        "RenderpearlVulkanAccel",
+        "RenderpearlWorldBridge"
+    );
 
     private DedicatedServerTest() {}
 
     private static boolean clientOnly(String internalName) {
-        return CLIENT_ONLY.stream().anyMatch(internalName::startsWith);
+        String base = stripArray(internalName);
+        return CLIENT_ONLY.stream().anyMatch(base::startsWith);
+    }
+
+    private static boolean clientOnlyAdapter(String internalName) {
+        String base = stripArray(internalName);
+        if (!base.startsWith(ADAPTER_PKG)) {
+            return false;
+        }
+        String rel = base.substring(ADAPTER_PKG.length());
+        if (rel.startsWith("metal/")) {
+            return true;
+        }
+        int dollar = rel.indexOf('$');
+        String top = dollar >= 0 ? rel.substring(0, dollar) : rel;
+        return CLIENT_ONLY_ADAPTER_CLASSES.contains(top);
+    }
+
+    private static boolean blockedOnServer(String internalName) {
+        return clientOnly(internalName) || clientOnlyAdapter(internalName);
     }
 
     private static boolean hasClientSupertype(ClassModel type) {
-        return type.superclass().map(ClassEntry::asInternalName).filter(DedicatedServerTest::clientOnly).isPresent()
-            || type.interfaces().stream().map(ClassEntry::asInternalName).anyMatch(DedicatedServerTest::clientOnly);
+        return type.superclass().map(ClassEntry::asInternalName).filter(DedicatedServerTest::blockedOnServer).isPresent()
+            || type.interfaces().stream().map(ClassEntry::asInternalName).anyMatch(DedicatedServerTest::blockedOnServer);
     }
 
     /** Client classes that verifying {@code type} loads, each with the method that needs it. */
@@ -49,7 +98,7 @@ public final class DedicatedServerTest {
         for (MethodModel method : type.methods()) {
             ClassHierarchyResolver recording = desc -> {
                 String name = internalName(desc);
-                if (clientOnly(name)) {
+                if (blockedOnServer(name)) {
                     found.add(method.methodName().stringValue() + " needs " + name);
                 }
                 return game.getClassInfo(desc);
@@ -64,7 +113,7 @@ public final class DedicatedServerTest {
         return found;
     }
 
-    /** Client classes that creating {@code type} uses. */
+    /** Client classes that initializing or constructing {@code type} references directly. */
     private static Set<String> usedByInitializers(ClassModel type) {
         Set<String> found = new TreeSet<>();
         for (MethodModel method : type.methods()) {
@@ -72,16 +121,26 @@ public final class DedicatedServerTest {
             if (!name.startsWith("<") || method.code().isEmpty()) {
                 continue;
             }
+            boolean isClinit = "<clinit>".equals(name);
             for (CodeElement element : method.code().get()) {
-                ClassEntry used = switch (element) {
-                    case NewObjectInstruction i -> i.className();
-                    case NewReferenceArrayInstruction i -> i.componentType();
-                    case FieldInstruction i -> i.owner();
-                    case InvokeInstruction i -> i.owner();
+                String used = switch (element) {
+                    case NewObjectInstruction i -> i.className().asInternalName();
+                    case NewReferenceArrayInstruction i -> i.componentType().asInternalName();
+                    case NewMultiArrayInstruction i -> i.arrayType().asInternalName();
+                    case TypeCheckInstruction i -> i.type().asInternalName();
+                    case FieldInstruction i -> i.owner().asInternalName();
+                    case InvokeInstruction i -> i.owner().asInternalName();
+                    case ConstantInstruction i when i.constantValue() instanceof ClassDesc cd -> internalName(cd);
                     default -> null;
                 };
-                if (used != null && clientOnly(used.asInternalName())) {
-                    found.add(name + " uses " + used.asInternalName());
+                if (used == null) {
+                    continue;
+                }
+                String base = stripArray(used);
+                // <init> may guard a client-only adapter helper (such as RenderpearlWorldBridge) behind
+                // isDedicatedServer(), which verifyLiveLifecycle checks directly; <clinit> cannot.
+                if (clientOnly(base) || (isClinit && clientOnlyAdapter(base))) {
+                    found.add(name + " uses " + base);
                 }
             }
         }
@@ -89,21 +148,106 @@ public final class DedicatedServerTest {
     }
 
     private static String internalName(ClassDesc desc) {
-        String descriptor = desc.descriptorString();
-        return descriptor.startsWith("L") ? descriptor.substring(1, descriptor.length() - 1) : descriptor;
+        return stripArray(desc.descriptorString());
     }
 
-    public static void main(String[] args) throws IOException {
-        Path dir = Path.of("host", "build", "core-classes-agent", "com", "marrow", "mc264");
+    private static String stripArray(String nameOrDesc) {
+        int i = 0;
+        while (i < nameOrDesc.length() && nameOrDesc.charAt(i) == '[') {
+            i++;
+        }
+        String rest = nameOrDesc.substring(i);
+        if (rest.length() >= 2 && rest.charAt(0) == 'L' && rest.charAt(rest.length() - 1) == ';') {
+            return rest.substring(1, rest.length() - 1);
+        }
+        return rest;
+    }
+
+    private static void verifyServerHookTargets() {
+        for (String target : Mc264Hooks.targetClasses(true)) {
+            if (clientOnly(target)) {
+                throw new AssertionError("Mc264Hooks targets client-only class on dedicated server: " + target);
+            }
+        }
+        if (!Mc264RenderAccelHooks.targetClasses(true).isEmpty()) {
+            throw new AssertionError("Mc264RenderAccelHooks must not target any class on a dedicated server");
+        }
+        if (!Mc264SceneHooks.targetClasses(true).isEmpty()) {
+            throw new AssertionError("Mc264SceneHooks must not target any class on a dedicated server");
+        }
+    }
+
+    /**
+     * Loads, constructs, installs, and uninstalls {@code Mc264Adapter} inside an isolated class loader that refuses
+     * every client-only game and adapter class, exercising the real JVM verifier and initializers.
+     */
+    private static void verifyLiveLifecycle(List<URL> urls) throws Exception {
+        Path tmpDir = Files.createTempDirectory("marrow-ded-test");
+        try (URLClassLoader serverLoader = new URLClassLoader(
+            urls.toArray(URL[]::new), ClassLoader.getPlatformClassLoader()
+        ) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (blockedOnServer(name.replace('.', '/'))) {
+                    throw new ClassNotFoundException("blocked client-only class on dedicated server: " + name);
+                }
+                return super.loadClass(name, resolve);
+            }
+        }) {
+            Class<?> nbCls = Class.forName("com.marrow.hostcore.NativeBackend", true, serverLoader);
+            Method createNb = nbCls.getDeclaredMethod("create");
+            createNb.setAccessible(true);
+            Object backend = createNb.invoke(null);
+
+            Class<?> rtCls = Class.forName("com.marrow.hostcore.HostCoreRuntime", true, serverLoader);
+            Constructor<?> rtCtor = rtCls.getDeclaredConstructor(
+                nbCls, Path.class, int.class, boolean.class, boolean.class, boolean.class);
+            rtCtor.setAccessible(true);
+            Object rt = rtCtor.newInstance(backend, tmpDir, HostAbi.MC_26_4_1, false, false, true);
+            try {
+                Class<?> adCls = Class.forName("com.marrow.mc264.Mc264Adapter", true, serverLoader);
+                Object adapter = adCls.getConstructor(rtCls).newInstance(rt);
+                Class<?> iface = Class.forName("com.marrow.hostcore.HostAdapter", true, serverLoader);
+                if (!iface.isInstance(adapter)) {
+                    throw new AssertionError("Mc264Adapter must implement HostAdapter");
+                }
+                iface.getMethod("install").invoke(adapter);
+                iface.getMethod("uninstall").invoke(adapter);
+            } finally {
+                rtCls.getMethod("shutdown").invoke(rt);
+            }
+        } finally {
+            try (Stream<Path> files = Files.walk(tmpDir)) {
+                for (Path file : files.sorted(Comparator.reverseOrder()).toList()) {
+                    Files.deleteIfExists(file);
+                }
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        verifyServerHookTargets();
+        Path agentClasses = Path.of("host", "build", "core-classes-agent");
+        Path bridgeClasses = Path.of("host", "build", "core-classes-bridge");
+        Path dir = agentClasses.resolve("com").resolve("marrow").resolve("mc264");
         String gameJars = System.getenv("MARROW_MC264_CP");
         if (!Files.isDirectory(dir) || gameJars == null || gameJars.isBlank()) {
             System.out.println("[DedicatedServerTest] SKIPPED: com.marrow.mc264 was not compiled");
             return;
         }
         List<URL> urls = new ArrayList<>();
-        urls.add(Path.of("host", "build", "core-classes-agent").toUri().toURL());
-        for (String jar : gameJars.split(File.pathSeparator)) {
-            urls.add(Path.of(jar.trim()).toUri().toURL());
+        if (Files.isDirectory(bridgeClasses)) {
+            urls.add(bridgeClasses.toUri().toURL());
+        }
+        urls.add(agentClasses.toUri().toURL());
+        for (String jar : gameJars.split(Pattern.quote(File.pathSeparator))) {
+            String trimmed = jar.trim();
+            if (!trimmed.isEmpty()) {
+                Path p = Path.of(trimmed);
+                if (Files.exists(p)) {
+                    urls.add(p.toUri().toURL());
+                }
+            }
         }
         int checked = 0;
         List<String> failures = new ArrayList<>();
@@ -112,8 +256,8 @@ public final class DedicatedServerTest {
             ClassHierarchyResolver game = ClassHierarchyResolver.ofResourceParsing(loader).cached();
             for (Path file : classes) {
                 ClassModel type = ClassFile.of().parse(Files.readAllBytes(file));
-                // A dedicated server never creates the renderer or a class that extends a client one.
-                if (file.getFileName().toString().startsWith("Renderpearl") || hasClientSupertype(type)) {
+                // A dedicated server never loads client-only adapter helpers or subclasses of client types.
+                if (clientOnlyAdapter(type.thisClass().asInternalName()) || hasClientSupertype(type)) {
                     continue;
                 }
                 checked++;
@@ -128,6 +272,7 @@ public final class DedicatedServerTest {
         if (checked == 0 || !failures.isEmpty()) {
             throw new AssertionError("a dedicated server cannot load the adapter:\n  " + String.join("\n  ", failures));
         }
-        System.out.println("[DedicatedServerTest] PASS (" + checked + " classes)");
+        verifyLiveLifecycle(urls);
+        System.out.println("[DedicatedServerTest] PASS (" + checked + " classes + live lifecycle)");
     }
 }

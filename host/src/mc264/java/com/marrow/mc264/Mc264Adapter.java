@@ -230,7 +230,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MMA1_OP_PLACE_RECIPE = 3;
     private static final int MMA1_OP_SELECT_TRADE = 4;
     private static final int MENU_MAX_ACTIONS_PER_TICK = 256;
-    private static final ContainerInput[] CONTAINER_INPUTS = ContainerInput.values();
+    /** Loaded lazily so {@code Mc264Adapter.<clinit>} does not initialize Netty codecs during {@code premain}. */
+    private static final class ContainerInputs {
+        static final ContainerInput[] VALUES = ContainerInput.values();
+    }
 
     private static final int SYNC_ENTITY_MOUNT = 0x0100;
     private static final int SYNC_ENTITY_DISMOUNT = 0x0200;
@@ -331,8 +334,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private int lastFbWidth;
     private int lastFbHeight;
     private final String[] cachedActionKeyNames = new String[HostAbi.ACTION_COUNT];
-    /** Keys by action. Not an array, which would load its element type on a dedicated server. */
-    private final HashMap<Integer, InputConstants.Key> cachedActionKeys = new HashMap<>();
+    /** {@code InputConstants.Key} by action, held as {@code Object[]} so a dedicated server never loads that type. */
+    private final Object[] cachedActionKeys = new Object[HostAbi.ACTION_COUNT];
     private int physicalMouseButtons;
     private int lastSentRawActions;
     private int lastSentYawBits;
@@ -422,6 +425,23 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             return 0;
         });
+        if (!runtime.isDedicatedServer()) {
+            installClientCommandListener();
+        }
+        runtime.setServerCommandListener(this);
+        runtime.installDefaultNetS2cSender(defaultNetS2cSender);
+        if (!runtime.isDedicatedServer()) {
+            runtime.installDefaultNetC2sSender(defaultNetC2sSender);
+        }
+        runtime.setPackSourceWrapper(sources -> {
+            runtime.ensureContentLoaded();
+            return MarrowPackResources.wrapSources(sources, runtime.getVirtualPack());
+        });
+        runtime.installIntoBridge();
+        active = this;
+    }
+
+    private void installClientCommandListener() {
         runtime.setClientCommandListener(new HostCoreRuntime.ClientCommandListener() {
             @Override
             public void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {
@@ -498,17 +518,6 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 return false;
             }
         });
-        runtime.setServerCommandListener(this);
-        runtime.installDefaultNetS2cSender(defaultNetS2cSender);
-        if (!runtime.isDedicatedServer()) {
-            runtime.installDefaultNetC2sSender(defaultNetC2sSender);
-        }
-        runtime.setPackSourceWrapper(sources -> {
-            runtime.ensureContentLoaded();
-            return MarrowPackResources.wrapSources(sources, runtime.getVirtualPack());
-        });
-        runtime.installIntoBridge();
-        active = this;
     }
 
     @Override
@@ -640,17 +649,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private InputConstants.Key resolveBoundKey(int action, KeyMapping km) {
         if (km == null || km.isUnbound()) {
             cachedActionKeyNames[action] = null;
-            cachedActionKeys.put(action, InputConstants.UNKNOWN);
+            cachedActionKeys[action] = InputConstants.UNKNOWN;
             return InputConstants.UNKNOWN;
         }
         String name = km.saveString();
-        InputConstants.Key cached = cachedActionKeys.get(action);
+        InputConstants.Key cached = (InputConstants.Key) cachedActionKeys[action];
         if (name != null && name.equals(cachedActionKeyNames[action]) && cached != null) {
             return cached;
         }
         InputConstants.Key resolved = name != null ? InputConstants.getKey(name) : InputConstants.UNKNOWN;
         cachedActionKeyNames[action] = name;
-        cachedActionKeys.put(action, resolved);
+        cachedActionKeys[action] = resolved;
         return resolved;
     }
 
@@ -3983,7 +3992,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             int arg2 = le32(buf, 20);
             switch (op) {
                 case MMA1_OP_CLICK -> {
-                    if (arg2 < 0 || arg2 >= CONTAINER_INPUTS.length) {
+                    if (arg2 < 0 || arg2 >= ContainerInputs.VALUES.length) {
                         runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped menu_click with invalid kind=" + arg2);
                         continue;
                     }
@@ -3992,7 +4001,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         runtime.diagnostics().warn("MENU_ACTION_BAD", "Dropped menu_click with out-of-range slot=" + arg0);
                         continue;
                     }
-                    gm.handleContainerInput(containerId, arg0, arg1, CONTAINER_INPUTS[arg2], player);
+                    gm.handleContainerInput(containerId, arg0, arg1, ContainerInputs.VALUES[arg2], player);
                     executed++;
                 }
                 case MMA1_OP_BUTTON -> {

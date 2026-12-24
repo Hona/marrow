@@ -46,7 +46,7 @@ marrow install --prism /path/to/instance --mc 26.4.1 --build-pack ./mods --asset
 
 ### On a dedicated server {#dedicated-server}
 
-Add the agent to the usual command. The server jar stays as Mojang ships it, and every player needs the same pack.
+Add the agent to the usual command. The server jar stays as Mojang ships it, and every player needs the same pack. Use `marrow.dll` on Windows or `libmarrow.dylib` on macOS for `-Dmarrow.dll`.
 
 ```sh title=Terminal
 java -Xss8m --enable-native-access=ALL-UNNAMED -javaagent:marrow-agent-core.jar \

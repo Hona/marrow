@@ -198,7 +198,7 @@ pub fn send_kiln_toggle(slot_id: u32) -> bool needs { marrow.Net } {
 You never call `org.lwjgl.input.Keyboard` or maintain a RetroFuturaGradle script. On `26.4.1`, `marrow-agent-core.jar` routes SDL3 input into `marrow.Input` (both keycodes like `marrow.KEY_C` and logical action reads honoring player keybinds) and shares `HostFrame` off-heap over JDK 25 FFM.
 
 ```sh title="Terminal (Minecraft 26.4.1)"
-# Build and verify marrow-agent-core.jar (14 host-core suites, JDK 25)
+# Build and verify marrow-agent-core.jar (18 host-core suites, JDK 25)
 pwsh -NoProfile -File host/src/build-core.ps1
 
 # Resolve JDK 25 launch plan and create a deterministic 26.4.1 arena
