@@ -295,7 +295,7 @@ const SEED_RUNTIME = {
   host_abi: 1,
   net_abi: 1,
   sdk_version: 3,
-  sdk_schema_hash: "0x445ABFAD2B0A9CFA",
+  sdk_schema_hash: "0x57A83DF823EDF11F",
   latest: { stable: "0.3.5" },
   tracks: { latest: CATALOG_MC_VERSION, lts: null },
   releases: [
@@ -310,7 +310,7 @@ const SEED_RUNTIME = {
       marrow_abi: 4,
       host_abi: 1,
       net_abi: 1,
-      sdk_schema_hash: "0x445ABFAD2B0A9CFA",
+      sdk_schema_hash: "0x57A83DF823EDF11F",
       released: "2026-12-24",
       url: "https://github.com/MarrowMC/marrow/releases/tag/v0.3.5",
     },
