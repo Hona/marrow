@@ -1,0 +1,964 @@
+namespace marrow
+
+// Bulk, paced, cancellable, policy-gated networking types, wire codecs, and
+// `SimHost` state for `marrow.Net` (`SVC_NET`, local opcodes `5..=14`).
+//
+// All `*_bps` fields are in bytes per second. Operator `marrow.net.bulk.*`
+// properties are hard-enforced by the host. Because bulk payloads are opaque
+// bytes, `marrow.share.*` (exposed via `Net.share_allowed`) is a canonical
+// cooperative check for server mods; `marrow.net.bulk.mod.<id>.enabled=false`
+// is the hard per-mod kill-switch.
+
+/// Reserved custom-payload channel name used by the host for `MBL1` bulk frames.
+pub const BULK_CHANNEL_NAME: str = "marrow:bulk"
+
+/// `BulkEvent.kind`: a complete inbound bulk payload is ready for `Net.bulk_take`.
+pub const BULK_EVENT_RX_READY: u8 = 0u8
+/// `BulkEvent.kind`: an outbound bulk transfer finished or terminated.
+pub const BULK_EVENT_TX_DONE: u8 = 1u8
+
+/// `BulkEvent.status`: transfer succeeded.
+pub const BULK_STATUS_OK: u8 = 0u8
+/// `BulkEvent.status`: transfer was cancelled locally, by the peer, or on dimension change.
+pub const BULK_STATUS_CANCELLED: u8 = 1u8
+/// `BulkEvent.status`: target peer is absent, lacks `marrow:bulk`, or is not subscribed to the channel.
+pub const BULK_STATUS_PEER_MISSING: u8 = 2u8
+/// `BulkEvent.status`: transfer was blocked by operator policy (`marrow.net.bulk.*`).
+pub const BULK_STATUS_POLICY_DENIED: u8 = 3u8
+/// `BulkEvent.status`: payload or peer queue exceeded the configured byte or stream limit.
+pub const BULK_STATUS_OVER_LIMIT: u8 = 4u8
+/// `BulkEvent.status`: peer disconnected before the transfer finished.
+pub const BULK_STATUS_DISCONNECTED: u8 = 5u8
+
+/// `Net.bulk_send_*` flag: automatically cancel this transfer if the peer changes dimension.
+pub const BULK_FLAG_CANCEL_ON_DIM: u32 = 1u32
+/// Bitmask of all valid `Net.bulk_send_*` flags.
+pub const BULK_FLAG_VALID_MASK: u32 = 1u32
+
+/// `NetLinkStats.flags` bit: the underlying transport is connected and currently writable.
+pub const NET_LINK_FLAG_WRITABLE: u32 = 1u32
+/// `NetLinkStats.flags` bit: the peer uses an in-memory integrated-server connection.
+pub const NET_LINK_FLAG_MEMORY_LOCAL: u32 = 2u32
+/// `NetLinkStats.flags` bit: the peer supports the optional `marrow:bulk` (`MBL1`) channel.
+pub const NET_LINK_FLAG_BULK_PEER: u32 = 4u32
+
+/// `BulkPolicy.flags` bit: bulk transfers are enabled (`marrow.net.bulk.enabled`).
+pub const BULK_POLICY_FLAG_ENABLED: u32 = 1u32
+/// `BulkPolicy.flags` bit: cooperative spatial sharing is enabled (`marrow.share.enabled`).
+pub const BULK_POLICY_FLAG_SHARE_ENABLED: u32 = 2u32
+
+/// Hard maximum server-to-client bulk payload size in bytes (`4 MiB`).
+pub const BULK_MAX_S2C_BYTES: u32 = 4u32 * 1024u32 * 1024u32
+/// Hard maximum client-to-server bulk payload size in bytes (`256 KiB`).
+pub const BULK_MAX_C2S_BYTES: u32 = 256u32 * 1024u32
+
+/// Default per-player S2C bulk rate limit in bytes per second (`2048 KiB/s`).
+pub const BULK_DEFAULT_PLAYER_BPS: u32 = 2048u32 * 1024u32
+/// Default global server S2C bulk rate limit in bytes per second (`16384 KiB/s`).
+pub const BULK_DEFAULT_SERVER_BPS: u32 = 16384u32 * 1024u32
+/// Default per-player C2S bulk rate limit in bytes per second (`256 KiB/s`).
+pub const BULK_DEFAULT_C2S_BPS: u32 = 256u32 * 1024u32
+/// Default cooperative `marrow.share.max_radius_chunks` (Chebyshev chunk distance).
+pub const BULK_DEFAULT_MAX_SHARE_RADIUS_CHUNKS: u32 = 256u32
+
+/// Maximum bulk channel subscriptions allowed per mod on one side.
+pub const BULK_MAX_SUBS_PER_MOD: u32 = 256u32
+
+/// `Net.bulk_take` return code when `id` is unknown, already taken, or owned by another mod/side.
+pub const BULK_TAKE_MISSING: i64 = -1i64
+/// `Net.bulk_take` return code when `out` is smaller than the payload (payload is kept).
+pub const BULK_TAKE_TOO_SMALL: i64 = -4i64
+
+/// Encoded little-endian byte length of `BulkEvent` (`24` bytes).
+pub const BULK_EVENT_WIRE_BYTES: u64 = 24u64
+/// Encoded little-endian byte length of `NetLinkStats` (`32` bytes).
+pub const NET_LINK_STATS_WIRE_BYTES: u64 = 32u64
+/// Encoded little-endian byte length of `BulkPolicy` (`32` bytes).
+pub const BULK_POLICY_WIRE_BYTES: u64 = 32u64
+
+/// Fixed request header size for `OP_NET_BULK_SEND_PLAYER` (`20` bytes).
+pub const BULK_SEND_PLAYER_HDR_WIRE_BYTES: u64 = 20u64
+/// Fixed request header size for `OP_NET_BULK_SEND_SERVER` (`16` bytes).
+pub const BULK_SEND_SERVER_HDR_WIRE_BYTES: u64 = 16u64
+/// Fixed response header size for `OP_NET_BULK_TAKE` (`12` bytes: `status_or_len: i64, copied: u32`).
+pub const BULK_TAKE_RESP_HDR_WIRE_BYTES: u64 = 12u64
+
+/// Completion or arrival notification returned by `Net.bulk_poll`.
+@derive(Copy, Eq)
+pub struct BulkEvent {
+    /// Transfer ID (`bulk_send_*` return value for `TxDone`, or handle for `Net.bulk_take` on `RxReady`).
+    pub id: u64
+    /// Remote player entity ID on the server, or `0` (the server) on the client.
+    pub peer_id: u32
+    /// Mod-scoped 32-bit bulk channel identifier.
+    pub channel: u32
+    /// Event kind (`BULK_EVENT_RX_READY = 0`, `BULK_EVENT_TX_DONE = 1`).
+    pub kind: u8
+    /// Outcome status (`BULK_STATUS_*`, `0 = Ok`).
+    pub status: u8
+    /// Reserved padding (always `0`).
+    pub reserved: u16
+    /// Total payload byte length of the transfer.
+    pub len: u32
+}
+
+/// Live outbound pacing and writability snapshot returned by `Net.link_stats`.
+@derive(Copy, Eq)
+pub struct NetLinkStats {
+    /// Unsent bulk payload bytes currently queued for this peer.
+    pub queued_bytes: u64
+    /// Netty `bytesBeforeUnwritable()` headroom (or high cap on memory-local links).
+    pub bytes_before_unwritable: u64
+    /// Recently measured outbound bulk throughput in bytes per second.
+    pub rate_bps: u32
+    /// Configured outbound bulk rate limit in bytes per second.
+    pub limit_bps: u32
+    /// Number of queued or in-flight outbound bulk streams for this peer.
+    pub active_streams: u32
+    /// Bitmask of `NET_LINK_FLAG_*` (`1 = WRITABLE`, `2 = MEMORY_LOCAL`, `4 = BULK_PEER`).
+    pub flags: u32
+}
+
+/// Active bulk-transfer and cooperative sharing policy returned by `Net.bulk_policy`.
+@derive(Copy, Eq)
+pub struct BulkPolicy {
+    /// Per-player S2C rate limit in bytes per second.
+    pub player_bps: u32
+    /// Global server S2C rate limit in bytes per second.
+    pub server_bps: u32
+    /// Per-player C2S rate limit in bytes per second.
+    pub c2s_bps: u32
+    /// Maximum allowed S2C bulk message size in bytes (at most `BULK_MAX_S2C_BYTES`).
+    pub max_s2c_bytes: u32
+    /// Maximum allowed C2S bulk message size in bytes (at most `BULK_MAX_C2S_BYTES`).
+    pub max_c2s_bytes: u32
+    /// Cooperative maximum chunk sharing radius (Chebyshev distance) around each player.
+    pub max_share_radius_chunks: u32
+    /// Bitmask of `BULK_POLICY_FLAG_*` (`1 = BULK_ENABLED`, `2 = SHARE_ENABLED`).
+    pub flags: u32
+    /// Reserved field (always `0`).
+    pub reserved: u32
+}
+
+/// Returns a zeroed `BulkEvent`.
+@budget(max_heap_allocs: 0)
+pub fn bulk_event_empty() -> BulkEvent {
+    BulkEvent {
+        id: 0u64,
+        peer_id: 0u32,
+        channel: 0u32,
+        kind: 0u8,
+        status: 0u8,
+        reserved: 0u16,
+        len: 0u32,
+    }
+}
+
+/// Returns a zeroed `NetLinkStats`.
+@budget(max_heap_allocs: 0)
+pub fn net_link_stats_empty() -> NetLinkStats {
+    NetLinkStats {
+        queued_bytes: 0u64,
+        bytes_before_unwritable: 0u64,
+        rate_bps: 0u32,
+        limit_bps: 0u32,
+        active_streams: 0u32,
+        flags: 0u32,
+    }
+}
+
+/// Returns a zeroed `BulkPolicy`.
+@budget(max_heap_allocs: 0)
+pub fn bulk_policy_empty() -> BulkPolicy {
+    BulkPolicy {
+        player_bps: 0u32,
+        server_bps: 0u32,
+        c2s_bps: 0u32,
+        max_s2c_bytes: 0u32,
+        max_c2s_bytes: 0u32,
+        max_share_radius_chunks: 0u32,
+        flags: 0u32,
+        reserved: 0u32,
+    }
+}
+
+/// Returns the default `BulkPolicy` matching the host defaults.
+@budget(max_heap_allocs: 0)
+pub fn bulk_policy_default() -> BulkPolicy {
+    BulkPolicy {
+        player_bps: BULK_DEFAULT_PLAYER_BPS,
+        server_bps: BULK_DEFAULT_SERVER_BPS,
+        c2s_bps: BULK_DEFAULT_C2S_BPS,
+        max_s2c_bytes: BULK_MAX_S2C_BYTES,
+        max_c2s_bytes: BULK_MAX_C2S_BYTES,
+        max_share_radius_chunks: BULK_DEFAULT_MAX_SHARE_RADIUS_CHUNKS,
+        flags: BULK_POLICY_FLAG_ENABLED | BULK_POLICY_FLAG_SHARE_ENABLED,
+        reserved: 0u32,
+    }
+}
+
+/// Encodes `ev` into `out` (`24` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn encode_bulk_event(mut out: [u8], ev: BulkEvent) -> bool {
+    if out.len() < BULK_EVENT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, ev.id)
+    wire.put_u32_le(mut out, 8u64, ev.peer_id)
+    wire.put_u32_le(mut out, 12u64, ev.channel)
+    out[16u64] = ev.kind
+    out[17u64] = ev.status
+    out[18u64] = (ev.reserved & 0xFFu16).to_u8()
+    out[19u64] = ((ev.reserved >> 8u16) & 0xFFu16).to_u8()
+    wire.put_u32_le(mut out, 20u64, ev.len)
+    true
+}
+
+/// Decodes a `BulkEvent` from `src` (`24` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn decode_bulk_event(src: [u8]) -> Option<BulkEvent> {
+    if src.len() < BULK_EVENT_WIRE_BYTES {
+        return .None
+    }
+    let r0: u16 = src[18u64].to_u16()
+    let r1: u16 = src[19u64].to_u16()
+    .Some(BulkEvent {
+        id: wire.get_u64_le(src, 0u64),
+        peer_id: wire.get_u32_le(src, 8u64),
+        channel: wire.get_u32_le(src, 12u64),
+        kind: src[16u64],
+        status: src[17u64],
+        reserved: r0 | (r1 << 8u16),
+        len: wire.get_u32_le(src, 20u64),
+    })
+}
+
+/// Encodes `stats` into `out` (`32` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn encode_net_link_stats(mut out: [u8], stats: NetLinkStats) -> bool {
+    if out.len() < NET_LINK_STATS_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, stats.queued_bytes)
+    wire.put_u64_le(mut out, 8u64, stats.bytes_before_unwritable)
+    wire.put_u32_le(mut out, 16u64, stats.rate_bps)
+    wire.put_u32_le(mut out, 20u64, stats.limit_bps)
+    wire.put_u32_le(mut out, 24u64, stats.active_streams)
+    wire.put_u32_le(mut out, 28u64, stats.flags)
+    true
+}
+
+/// Decodes a `NetLinkStats` from `src` (`32` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn decode_net_link_stats(src: [u8]) -> Option<NetLinkStats> {
+    if src.len() < NET_LINK_STATS_WIRE_BYTES {
+        return .None
+    }
+    .Some(NetLinkStats {
+        queued_bytes: wire.get_u64_le(src, 0u64),
+        bytes_before_unwritable: wire.get_u64_le(src, 8u64),
+        rate_bps: wire.get_u32_le(src, 16u64),
+        limit_bps: wire.get_u32_le(src, 20u64),
+        active_streams: wire.get_u32_le(src, 24u64),
+        flags: wire.get_u32_le(src, 28u64),
+    })
+}
+
+/// Encodes `pol` into `out` (`32` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn encode_bulk_policy(mut out: [u8], pol: BulkPolicy) -> bool {
+    if out.len() < BULK_POLICY_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, pol.player_bps)
+    wire.put_u32_le(mut out, 4u64, pol.server_bps)
+    wire.put_u32_le(mut out, 8u64, pol.c2s_bps)
+    wire.put_u32_le(mut out, 12u64, pol.max_s2c_bytes)
+    wire.put_u32_le(mut out, 16u64, pol.max_c2s_bytes)
+    wire.put_u32_le(mut out, 20u64, pol.max_share_radius_chunks)
+    wire.put_u32_le(mut out, 24u64, pol.flags)
+    wire.put_u32_le(mut out, 28u64, pol.reserved)
+    true
+}
+
+/// Decodes a `BulkPolicy` from `src` (`32` bytes, little-endian).
+@budget(max_heap_allocs: 0)
+pub fn decode_bulk_policy(src: [u8]) -> Option<BulkPolicy> {
+    if src.len() < BULK_POLICY_WIRE_BYTES {
+        return .None
+    }
+    .Some(BulkPolicy {
+        player_bps: wire.get_u32_le(src, 0u64),
+        server_bps: wire.get_u32_le(src, 4u64),
+        c2s_bps: wire.get_u32_le(src, 8u64),
+        max_s2c_bytes: wire.get_u32_le(src, 12u64),
+        max_c2s_bytes: wire.get_u32_le(src, 16u64),
+        max_share_radius_chunks: wire.get_u32_le(src, 20u64),
+        flags: wire.get_u32_le(src, 24u64),
+        reserved: wire.get_u32_le(src, 28u64),
+    })
+}
+
+/// Returns `true` when `channel` is the reserved `xxh64("marrow:bulk", 0)` hash.
+@budget(max_heap_allocs: 0)
+pub fn is_reserved_bulk_channel_hash(channel: u64) -> bool {
+    channel == std.hash.xxh64(BULK_CHANNEL_NAME, 0u64)
+}
+
+/// Inclusive chunk rectangle used by `SimHost` and runtime `Net.share_allowed` checks.
+@derive(Copy, Eq)
+pub struct BulkDeniedRect {
+    /// When `true`, matches every dimension regardless of `dim`.
+    pub all_dims: bool
+    /// Dimension identifier when `all_dims` is `false`.
+    pub dim: i32
+    /// Inclusive minimum chunk X.
+    pub min_cx: i32
+    /// Inclusive minimum chunk Z.
+    pub min_cz: i32
+    /// Inclusive maximum chunk X.
+    pub max_cx: i32
+    /// Inclusive maximum chunk Z.
+    pub max_cz: i32
+}
+
+/// Evaluates whether `(dim, cx, cz)` is permitted under a cooperative `marrow.share.*` policy
+/// for a player currently at `(player_dim, player_cx, player_cz)`.
+@budget(max_heap_allocs: 0)
+pub fn bulk_share_eval(
+    pol: BulkPolicy,
+    denied_dims: [i32],
+    denied_rects: [BulkDeniedRect],
+    player_dim: i32,
+    player_cx: i32,
+    player_cz: i32,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+) -> bool {
+    if (pol.flags & BULK_POLICY_FLAG_SHARE_ENABLED) == 0u32 || player_dim != dim {
+        return false
+    }
+    let dx_raw: i64 = cx.to_i64() - player_cx.to_i64()
+    let dz_raw: i64 = cz.to_i64() - player_cz.to_i64()
+    let dx: u64 = if dx_raw < 0i64 { (-dx_raw).to_u64() } else { dx_raw.to_u64() }
+    let dz: u64 = if dz_raw < 0i64 { (-dz_raw).to_u64() } else { dz_raw.to_u64() }
+    let rad: u64 = pol.max_share_radius_chunks.to_u64()
+    if dx > rad || dz > rad {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < denied_dims.len() {
+        if denied_dims[i] == dim {
+            return false
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < denied_rects.len() {
+        let r: BulkDeniedRect = denied_rects[j]
+        if (r.all_dims || r.dim == dim)
+            && cx >= r.min_cx && cx <= r.max_cx
+            && cz >= r.min_cz && cz <= r.max_cz
+        {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// SimHost in-memory bulk-net state and test helpers
+// ---------------------------------------------------------------------------
+
+/// One simulated remote peer subscription `(peer_id, channel)` in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimBulkPeerSub {
+    /// Peer ID (`0` = server on client).
+    pub peer_id: u32
+    /// Subscribed 32-bit bulk channel.
+    pub channel: u32
+}
+
+/// One simulated `NetLinkStats` entry keyed by `peer_id` in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimBulkLinkEntry {
+    /// Peer ID (`0` = server on client).
+    pub peer_id: u32
+    /// Simulated link snapshot.
+    pub stats: NetLinkStats
+}
+
+/// One simulated server-side player chunk position for `Net.share_allowed` in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimBulkPlayerPos {
+    /// Player entity ID.
+    pub player_id: u32
+    /// Player's active dimension ID.
+    pub dim: i32
+    /// Player's current chunk X.
+    pub cx: i32
+    /// Player's current chunk Z.
+    pub cz: i32
+}
+
+/// One queued simulated outbound bulk transfer in `SimHost`.
+pub struct SimBulkTx {
+    /// Assigned transfer ID.
+    pub id: u64
+    /// Target peer ID (`0` = server).
+    pub peer_id: u32
+    /// 32-bit bulk channel.
+    pub channel: u32
+    /// Priority (`0` highest .. `255` lowest).
+    pub priority: u8
+    /// `BULK_FLAG_*` bitmask.
+    pub flags: u32
+    /// Copied payload bytes.
+    pub data: Vec<u8>
+}
+
+/// One queued simulated inbound bulk payload awaiting `Net.bulk_take` in `SimHost`.
+pub struct SimBulkRx {
+    /// Assigned RX handle ID.
+    pub id: u64
+    /// Sender peer ID (`0` = server).
+    pub peer_id: u32
+    /// 32-bit bulk channel.
+    pub channel: u32
+    /// Payload bytes.
+    pub data: Vec<u8>
+}
+
+/// In-memory bulk-networking state embedded inside `SimState`.
+pub struct SimBulkNetState {
+    /// Active simulated `BulkPolicy`.
+    pub policy: BulkPolicy
+    /// Next outbound transfer ID (`>= 1`).
+    pub next_tx_id: u64
+    /// Next inbound RX ID (`>= (1 << 62) + 1`).
+    pub next_rx_id: u64
+    /// Local subscribed channels.
+    pub local_subs: Vec<u32>
+    /// Remote peer subscribed `(peer_id, channel)` pairs.
+    pub peer_subs: Vec<SimBulkPeerSub>
+    /// Per-peer simulated `NetLinkStats` overrides.
+    pub links: Vec<SimBulkLinkEntry>
+    /// Per-player chunk positions for `Net.share_allowed`.
+    pub player_pos: Vec<SimBulkPlayerPos>
+    /// Denied dimension IDs for `Net.share_allowed`.
+    pub denied_dims: Vec<i32>
+    /// Denied inclusive chunk rectangles for `Net.share_allowed`.
+    pub denied_rects: Vec<BulkDeniedRect>
+    /// Queued outbound transfers.
+    pub tx_queue: Vec<SimBulkTx>
+    /// Completed inbound payloads awaiting `Net.bulk_take`.
+    pub rx_blobs: Vec<SimBulkRx>
+    /// Pending FIFO `BulkEvent` notifications.
+    pub events: Vec<BulkEvent>
+}
+
+/// Creates an empty `SimBulkNetState` with default `BulkPolicy` and zero heap allocations.
+pub fn SimBulkNetState.new() -> SimBulkNetState {
+    SimBulkNetState {
+        policy: bulk_policy_default(),
+        next_tx_id: 1u64,
+        next_rx_id: (1u64 << 62u64) + 1u64,
+        local_subs: Vec.new<u32>(),
+        peer_subs: Vec.new<SimBulkPeerSub>(),
+        links: Vec.new<SimBulkLinkEntry>(),
+        player_pos: Vec.new<SimBulkPlayerPos>(),
+        denied_dims: Vec.new<i32>(),
+        denied_rects: Vec.new<BulkDeniedRect>(),
+        tx_queue: Vec.new<SimBulkTx>(),
+        rx_blobs: Vec.new<SimBulkRx>(),
+        events: Vec.new<BulkEvent>(),
+    }
+}
+
+priv fn sim_bulk_copy_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(src.len(), 0u8)
+    if src.len() > 0u64 {
+        let _n: u64 = copy_bytes_into(src, mut out.view_of_mut())
+    }
+    out
+}
+
+priv fn sim_bulk_subscribe_locked(mut bn: SimBulkNetState, channel: u32, accept: bool) -> bool {
+    let i: u64 = 0u64
+    while i < bn.local_subs.len() {
+        if bn.local_subs[i] == channel {
+            if !accept {
+                let last: u64 = bn.local_subs.len() - 1u64
+                if i != last {
+                    bn.local_subs[i] = bn.local_subs[last]
+                }
+                let _p: u32 = bn.local_subs.pop() ?? 0u32
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if !accept {
+        return true
+    }
+    if bn.local_subs.len() >= BULK_MAX_SUBS_PER_MOD.to_u64() {
+        return false
+    }
+    bn.local_subs.push(channel)
+    true
+}
+
+priv fn sim_bulk_peer_has_locked(bn: SimBulkNetState, peer_id: u32, channel: u32) -> bool {
+    let i: u64 = 0u64
+    while i < bn.peer_subs.len() {
+        if bn.peer_subs[i].peer_id == peer_id && bn.peer_subs[i].channel == channel {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sim_bulk_send_locked(
+    mut bn: SimBulkNetState,
+    peer_id: u32,
+    channel: u32,
+    priority: u8,
+    flags: u32,
+    data: [u8],
+    max_bytes: u32,
+) -> u64 {
+    if (flags & (~BULK_FLAG_VALID_MASK)) != 0u32 {
+        return 0u64
+    }
+    if (bn.policy.flags & BULK_POLICY_FLAG_ENABLED) == 0u32 {
+        return 0u64
+    }
+    if data.len() > max_bytes.to_u64() {
+        return 0u64
+    }
+    if !sim_bulk_peer_has_locked(bn, peer_id, channel) {
+        return 0u64
+    }
+    let id: u64 = bn.next_tx_id
+    bn.next_tx_id += 1u64
+    bn.tx_queue.push(SimBulkTx {
+        id,
+        peer_id,
+        channel,
+        priority,
+        flags,
+        data: sim_bulk_copy_vec(data),
+    })
+    id
+}
+
+priv fn sim_bulk_cancel_locked(mut bn: SimBulkNetState, id: u64) -> bool {
+    let any: bool = false
+    if id == 0u64 {
+        let i: u64 = 0u64
+        while i < bn.tx_queue.len() {
+            bn.events.push(BulkEvent {
+                id: bn.tx_queue[i].id,
+                peer_id: bn.tx_queue[i].peer_id,
+                channel: bn.tx_queue[i].channel,
+                kind: BULK_EVENT_TX_DONE,
+                status: BULK_STATUS_CANCELLED,
+                reserved: 0u16,
+                len: bn.tx_queue[i].data.len().to_u32(),
+            })
+            any = true
+            i += 1u64
+        }
+        bn.tx_queue.clear()
+        return any
+    }
+    let kept: Vec<SimBulkTx> = Vec.with_capacity<SimBulkTx>(bn.tx_queue.len())
+    let old: Vec<SimBulkTx> = std.mem.replace<Vec<SimBulkTx>>(mut bn.tx_queue, Vec.new<SimBulkTx>())
+    let n: u64 = old.len()
+    let i: u64 = 0u64
+    while i < n {
+        let item: SimBulkTx = std.mem.replace<SimBulkTx>(
+            mut old[i],
+            SimBulkTx { id: 0u64, peer_id: 0u32, channel: 0u32, priority: 0u8, flags: 0u32, data: Vec.new<u8>() },
+        )
+        if item.id == id && !any {
+            bn.events.push(BulkEvent {
+                id: item.id,
+                peer_id: item.peer_id,
+                channel: item.channel,
+                kind: BULK_EVENT_TX_DONE,
+                status: BULK_STATUS_CANCELLED,
+                reserved: 0u16,
+                len: item.data.len().to_u32(),
+            })
+            any = true
+        } else {
+            kept.push(move item)
+        }
+        i += 1u64
+    }
+    bn.tx_queue = move kept
+    any
+}
+
+priv fn sim_bulk_poll_locked(mut bn: SimBulkNetState, max_n: u64) -> Vec<BulkEvent> {
+    let avail: u64 = bn.events.len()
+    let take: u64 = if max_n < avail { max_n } else { avail }
+    let out: Vec<BulkEvent> = Vec.with_capacity<BulkEvent>(take)
+    let i: u64 = 0u64
+    while i < take {
+        out.push(bn.events[i])
+        i += 1u64
+    }
+    if take > 0u64 {
+        let rem: u64 = avail - take
+        let j: u64 = 0u64
+        while j < rem {
+            bn.events[j] = bn.events[j + take]
+            j += 1u64
+        }
+        let k: u64 = 0u64
+        while k < take {
+            let _d: BulkEvent = bn.events.pop() ?? bulk_event_empty()
+            k += 1u64
+        }
+    }
+    out
+}
+
+priv fn sim_bulk_take_locked(mut bn: SimBulkNetState, id: u64, out_len: u64) -> (i64, Vec<u8>) {
+    let i: u64 = 0u64
+    while i < bn.rx_blobs.len() {
+        if bn.rx_blobs[i].id == id {
+            let need: u64 = bn.rx_blobs[i].data.len()
+            if out_len < need {
+                return (BULK_TAKE_TOO_SMALL, Vec.new<u8>())
+            }
+            let payload: Vec<u8> = std.mem.replace<Vec<u8>>(mut bn.rx_blobs[i].data, Vec.new<u8>())
+            let last: u64 = bn.rx_blobs.len() - 1u64
+            if i != last {
+                let tail: SimBulkRx = std.mem.replace<SimBulkRx>(
+                    mut bn.rx_blobs[last],
+                    SimBulkRx { id: 0u64, peer_id: 0u32, channel: 0u32, data: Vec.new<u8>() },
+                )
+                bn.rx_blobs[i] = move tail
+            }
+            let _p: SimBulkRx = bn.rx_blobs.pop() ?? SimBulkRx { id: 0u64, peer_id: 0u32, channel: 0u32, data: Vec.new<u8>() }
+            return (need.to_i64(), move payload)
+        }
+        i += 1u64
+    }
+    (BULK_TAKE_MISSING, Vec.new<u8>())
+}
+
+priv fn sim_bulk_link_stats_locked(bn: SimBulkNetState, peer_id: u32) -> NetLinkStats {
+    let queued: u64 = 0u64
+    let active: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bn.tx_queue.len() {
+        if bn.tx_queue[i].peer_id == peer_id {
+            queued += bn.tx_queue[i].data.len()
+            active += 1u32
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < bn.links.len() {
+        if bn.links[j].peer_id == peer_id {
+            let st: NetLinkStats = bn.links[j].stats
+            if queued > 0u64 || active > 0u32 {
+                st.queued_bytes = queued
+                st.active_streams = active
+            }
+            return st
+        }
+        j += 1u64
+    }
+    let has_sub: bool = false
+    let k: u64 = 0u64
+    while k < bn.peer_subs.len() {
+        if bn.peer_subs[k].peer_id == peer_id {
+            has_sub = true
+            break
+        }
+        k += 1u64
+    }
+    if !has_sub && active == 0u32 {
+        return net_link_stats_empty()
+    }
+    NetLinkStats {
+        queued_bytes: queued,
+        bytes_before_unwritable: 65536u64,
+        rate_bps: 0u32,
+        limit_bps: if peer_id == 0u32 { bn.policy.c2s_bps } else { bn.policy.player_bps },
+        active_streams: active,
+        flags: NET_LINK_FLAG_WRITABLE | (if has_sub { NET_LINK_FLAG_BULK_PEER } else { 0u32 }),
+    }
+}
+
+priv fn sim_bulk_share_allowed_locked(bn: SimBulkNetState, player_id: u32, dim: i32, cx: i32, cz: i32) -> bool {
+    if player_id == 0u32 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bn.player_pos.len() {
+        let p: SimBulkPlayerPos = bn.player_pos[i]
+        if p.player_id == player_id {
+            return bulk_share_eval(
+                bn.policy,
+                bn.denied_dims.view_of(),
+                bn.denied_rects.view_of(),
+                p.dim,
+                p.cx,
+                p.cz,
+                dim,
+                cx,
+                cz,
+            )
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Sets the simulated `BulkPolicy` returned by `Net.bulk_policy` in `SimHost`.
+pub fn sim_bulk_set_policy(s: std.sync.Shared<std.sync.Mutex<SimState>>, pol: BulkPolicy) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.bulk_net.policy = pol
+    })
+}
+
+/// Adds or removes a simulated remote peer subscription `(peer_id, channel)` in `SimHost`.
+pub fn sim_bulk_set_peer_channel(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    peer_id: u32,
+    channel: u32,
+    subscribed: bool,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.bulk_net.peer_subs.len() {
+            if st.bulk_net.peer_subs[i].peer_id == peer_id && st.bulk_net.peer_subs[i].channel == channel {
+                if !subscribed {
+                    let last: u64 = st.bulk_net.peer_subs.len() - 1u64
+                    if i != last {
+                        st.bulk_net.peer_subs[i] = st.bulk_net.peer_subs[last]
+                    }
+                    let _p: SimBulkPeerSub = st.bulk_net.peer_subs.pop() ?? SimBulkPeerSub { peer_id: 0u32, channel: 0u32 }
+                }
+                return
+            }
+            i += 1u64
+        }
+        if subscribed {
+            st.bulk_net.peer_subs.push(SimBulkPeerSub { peer_id, channel })
+        }
+    })
+}
+
+/// Sets a simulated `NetLinkStats` snapshot for `peer_id` in `SimHost`.
+pub fn sim_bulk_set_link_stats(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    peer_id: u32,
+    stats: NetLinkStats,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.bulk_net.links.len() {
+            if st.bulk_net.links[i].peer_id == peer_id {
+                st.bulk_net.links[i].stats = stats
+                return
+            }
+            i += 1u64
+        }
+        st.bulk_net.links.push(SimBulkLinkEntry { peer_id, stats })
+    })
+}
+
+/// Sets a simulated server player's `(dim, cx, cz)` for `Net.share_allowed` in `SimHost`.
+pub fn sim_bulk_set_player_pos(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.bulk_net.player_pos.len() {
+            if st.bulk_net.player_pos[i].player_id == player_id {
+                st.bulk_net.player_pos[i] = SimBulkPlayerPos { player_id, dim, cx, cz }
+                return
+            }
+            i += 1u64
+        }
+        st.bulk_net.player_pos.push(SimBulkPlayerPos { player_id, dim, cx, cz })
+    })
+}
+
+/// Adds a denied dimension ID for `Net.share_allowed` in `SimHost`.
+pub fn sim_bulk_add_denied_dim(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if !st.bulk_net.denied_dims.contains(dim) {
+            st.bulk_net.denied_dims.push(dim)
+        }
+    })
+}
+
+/// Adds a denied inclusive chunk rectangle for `Net.share_allowed` in `SimHost`.
+pub fn sim_bulk_add_denied_rect(s: std.sync.Shared<std.sync.Mutex<SimState>>, rect: BulkDeniedRect) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let r: BulkDeniedRect = rect
+        if r.min_cx > r.max_cx {
+            let t: i32 = r.min_cx
+            r.min_cx = r.max_cx
+            r.max_cx = t
+        }
+        if r.min_cz > r.max_cz {
+            let t: i32 = r.min_cz
+            r.min_cz = r.max_cz
+            r.max_cz = t
+        }
+        st.bulk_net.denied_rects.push(r)
+    })
+}
+
+/// Clears all simulated denied dimensions and rectangles in `SimHost`.
+pub fn sim_bulk_clear_share_rules(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.bulk_net.denied_dims.clear()
+        st.bulk_net.denied_rects.clear()
+    })
+}
+
+/// Enqueues a simulated inbound bulk payload and emits a matching `RxReady` event; returns its RX ID.
+pub fn sim_bulk_push_rx(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    peer_id: u32,
+    channel: u32,
+    data: [u8],
+) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        if !st.bulk_net.local_subs.contains(channel) {
+            return 0u64
+        }
+        let id: u64 = st.bulk_net.next_rx_id
+        st.bulk_net.next_rx_id += 1u64
+        let len: u32 = data.len().to_u32()
+        st.bulk_net.rx_blobs.push(SimBulkRx {
+            id,
+            peer_id,
+            channel,
+            data: sim_bulk_copy_vec(data),
+        })
+        st.bulk_net.events.push(BulkEvent {
+            id,
+            peer_id,
+            channel,
+            kind: BULK_EVENT_RX_READY,
+            status: BULK_STATUS_OK,
+            reserved: 0u16,
+            len,
+        })
+        id
+    })
+}
+
+/// Completes a simulated outbound transfer `id` with `status`, emitting `TxDone`.
+pub fn sim_bulk_complete_tx(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    id: u64,
+    status: u8,
+) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let found: bool = false
+        let old: Vec<SimBulkTx> = std.mem.replace<Vec<SimBulkTx>>(mut st.bulk_net.tx_queue, Vec.new<SimBulkTx>())
+        let kept: Vec<SimBulkTx> = Vec.with_capacity<SimBulkTx>(old.len())
+        let i: u64 = 0u64
+        while i < old.len() {
+            let item: SimBulkTx = std.mem.replace<SimBulkTx>(
+                mut old[i],
+                SimBulkTx { id: 0u64, peer_id: 0u32, channel: 0u32, priority: 0u8, flags: 0u32, data: Vec.new<u8>() },
+            )
+            if item.id == id && !found {
+                st.bulk_net.events.push(BulkEvent {
+                    id: item.id,
+                    peer_id: item.peer_id,
+                    channel: item.channel,
+                    kind: BULK_EVENT_TX_DONE,
+                    status,
+                    reserved: 0u16,
+                    len: item.data.len().to_u32(),
+                })
+                found = true
+            } else {
+                kept.push(move item)
+            }
+            i += 1u64
+        }
+        st.bulk_net.tx_queue = move kept
+        found
+    })
+}
+
+/// Simulates a dimension change for `peer_id`, cancelling queued transfers flagged with `BULK_FLAG_CANCEL_ON_DIM`.
+pub fn sim_bulk_change_peer_dim(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    peer_id: u32,
+    new_dim: i32,
+) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        let pi: u64 = 0u64
+        while pi < st.bulk_net.player_pos.len() {
+            if st.bulk_net.player_pos[pi].player_id == peer_id {
+                st.bulk_net.player_pos[pi].dim = new_dim
+                break
+            }
+            pi += 1u64
+        }
+        let cancelled: u32 = 0u32
+        let old: Vec<SimBulkTx> = std.mem.replace<Vec<SimBulkTx>>(mut st.bulk_net.tx_queue, Vec.new<SimBulkTx>())
+        let kept: Vec<SimBulkTx> = Vec.with_capacity<SimBulkTx>(old.len())
+        let i: u64 = 0u64
+        while i < old.len() {
+            let item: SimBulkTx = std.mem.replace<SimBulkTx>(
+                mut old[i],
+                SimBulkTx { id: 0u64, peer_id: 0u32, channel: 0u32, priority: 0u8, flags: 0u32, data: Vec.new<u8>() },
+            )
+            if item.peer_id == peer_id && (item.flags & BULK_FLAG_CANCEL_ON_DIM) != 0u32 {
+                st.bulk_net.events.push(BulkEvent {
+                    id: item.id,
+                    peer_id: item.peer_id,
+                    channel: item.channel,
+                    kind: BULK_EVENT_TX_DONE,
+                    status: BULK_STATUS_CANCELLED,
+                    reserved: 0u16,
+                    len: item.data.len().to_u32(),
+                })
+                cancelled += 1u32
+            } else {
+                kept.push(move item)
+            }
+            i += 1u64
+        }
+        st.bulk_net.tx_queue = move kept
+        cancelled
+    })
+}
+
+/// Returns the number of queued simulated outbound bulk transfers in `SimHost`.
+pub fn sim_bulk_queued_tx_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.bulk_net.tx_queue.len()
+    })
+}
+
+/// Returns `true` when `channel` is locally subscribed in `SimHost`.
+pub fn sim_bulk_is_subscribed(s: std.sync.Shared<std.sync.Mutex<SimState>>, channel: u32) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.bulk_net.local_subs.contains(channel)
+    })
+}

@@ -589,6 +589,50 @@ pub shareable service Net {
     /// Messages on other channels never hold this one up. A channel that no mod reads for 30 seconds
     /// loses its waiting messages.
     fn recv(channel: u64, mut out: [u8]) -> Option<(u32, u32)>
+    /// Subscribes (`accept = true`) or unsubscribes (`accept = false`) the calling mod to bulk
+    /// `channel` on the active side (server hooks and dedicated servers affect the server side;
+    /// client hooks affect the client side). On an integrated server, call from both a server hook
+    /// and a client hook when both sides receive bulk payloads. Returns `false` if the per-mod
+    /// (`256`) or per-peer (`4096`) subscription cap is reached.
+    fn bulk_subscribe(channel: u32, accept: bool) -> bool
+    /// Returns `true` when `player_id` (`0` on the client means the connected server) supports
+    /// `marrow:bulk` and is subscribed to the calling mod's bulk `channel`.
+    fn peer_has_channel(player_id: u32, channel: u32) -> bool
+    /// Server-only: queues a paced, auto-fragmented bulk payload (`<= 4 MiB`, `32 KiB` frames) to
+    /// `player_id` on `channel` with `priority` (`0` highest .. `255` lowest) and `BULK_FLAG_*`
+    /// (`1 = BULK_FLAG_CANCEL_ON_DIM`). Returns a non-zero transfer ID, or `0` if rejected
+    /// immediately (oversized, disabled, unsubscribed, or ring full). Calling from a client hook
+    /// fails with `SVC_ERR_DENIED`.
+    fn bulk_send_player(player_id: u32, channel: u32, priority: u8, flags: u32, data: [u8]) -> u64
+    /// Client-only: queues a paced, auto-fragmented bulk payload (`<= 256 KiB`, `16 KiB` frames) to
+    /// the server on `channel` with `priority` (`0` highest .. `255` lowest) and `BULK_FLAG_*`.
+    /// Returns a non-zero transfer ID, or `0` if rejected immediately (including before the local
+    /// player is in a world). Calling from a server hook or dedicated server fails with
+    /// `SVC_ERR_DENIED`.
+    fn bulk_send_server(channel: u32, priority: u8, flags: u32, data: [u8]) -> u64
+    /// Cancels outbound bulk transfer `id` owned by the calling mod on the active side (`0` cancels
+    /// all queued/in-flight bulk transfers for the calling mod on the active side), dropping unsent
+    /// frames and sending `MBL1` `CANCEL` for started streams. Returns `true` if any transfer matched.
+    fn bulk_cancel(id: u64) -> bool
+    /// Pops up to `out.len()` pending `BulkEvent` notifications for the calling mod on the active
+    /// side in FIFO order and returns the number written.
+    fn bulk_poll(mut out: [BulkEvent]) -> u32
+    /// Copies a completed inbound bulk payload identified by `id` (from `BULK_EVENT_RX_READY`) into
+    /// `out`, frees the stored buffer, and returns the byte length copied. Returns `-1`
+    /// (`BULK_TAKE_MISSING`) if absent, or `-4` (`BULK_TAKE_TOO_SMALL`) without freeing if `out`
+    /// is smaller than the payload.
+    fn bulk_take(id: u64, mut out: [u8]) -> i64
+    /// Returns the latest `NetLinkStats` snapshot for `player_id` (`0` on the client = server).
+    fn link_stats(player_id: u32) -> NetLinkStats
+    /// Returns the active `BulkPolicy` on the calling side (local operator policy on the server;
+    /// server-advertised policy on the client, or defaults before receiving `MBL1` `POLICY`).
+    fn bulk_policy() -> BulkPolicy
+    /// Server-only: evaluates the operator's cooperative `marrow.share.*` spatial privacy policy
+    /// (`enabled`, `max_radius_chunks`, `denied_dims`, `denied_rects`) for `player_id` and chunk
+    /// `(dim, cx, cz)`. Because bulk payloads are opaque bytes, this check is cooperative;
+    /// `marrow.net.bulk.mod.<id>.enabled=false` is the hard per-mod kill-switch. Calling from a
+    /// client hook fails with `SVC_ERR_DENIED`.
+    fn share_allowed(player_id: u32, dim: i32, cx: i32, cz: i32) -> bool
 }
 
 /// Service `4` (`abi_vtable.SVC_ADMIN`): privileged host command execution, weather,

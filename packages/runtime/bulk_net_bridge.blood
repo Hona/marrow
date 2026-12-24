@@ -1,0 +1,1740 @@
+namespace runtime
+
+// Off-heap `MBN1` (`0x314E_424D`) sideband bridge for `marrow.Net` bulk
+// transfers (`SVC_NET`, local opcodes `5..=14`) over the lazy `8 MiB`
+// `marrow.bulk_net_tx_ring` and `marrow.bulk_net_rx_ring` `DualSpscRing`s.
+//
+// Client (`SIDE_CLIENT = 0`) and server (`SIDE_SERVER = 1`) state are kept
+// strictly separate inside `BulkNetState` so an integrated server / LAN host
+// never leaks guest bulk traffic or events into the local client (or vice
+// versa). `HostBridge` stores `Option<std.Box<BulkNetState>>` so `HostBridge`
+// stays small (BLD-042) and allocates zero bytes when bulk net is unused.
+
+/// Config key carrying the lazy off-heap `MBN1` TX `DualSpscRing` descriptor (`"<addr>:<len>"`).
+pub const CFG_BULK_NET_TX_RING: str = "marrow.bulk_net_tx_ring"
+/// Config key carrying the lazy off-heap `MBN1` RX `DualSpscRing` descriptor (`"<addr>:<len>"`).
+pub const CFG_BULK_NET_RX_RING: str = "marrow.bulk_net_rx_ring"
+
+/// Little-endian FourCC `"MBN1"` for `marrow.bulk_net_{tx,rx}_ring` records.
+pub const MBN1_MAGIC: u32 = 0x314E_424Du32
+/// Current `MBN1` sideband record version.
+pub const MBN1_VERSION: u8 = 1u8
+/// Common `MBN1` header byte length.
+pub const MBN1_HDR_BYTES: u64 = 8u64
+
+/// `MBN1` logical side tag: client.
+pub const MBN1_SIDE_CLIENT: u8 = 0u8
+/// `MBN1` logical side tag: server.
+pub const MBN1_SIDE_SERVER: u8 = 1u8
+/// `MBN1` logical side tag: both client and server (reset records).
+pub const MBN1_SIDE_BOTH: u8 = 2u8
+
+/// `MBN1` TX opcode: subscribe/unsubscribe `(mod_id_hash, channel)` (`24` B).
+pub const MBN1_TX_SUBSCRIBE: u8 = 1u8
+/// `MBN1` TX opcode: enqueue outbound bulk payload (`40 + len` B).
+pub const MBN1_TX_SEND: u8 = 2u8
+/// `MBN1` TX opcode: cancel outbound stream (`24` B; `id == 0` cancels all for mod).
+pub const MBN1_TX_CANCEL: u8 = 3u8
+/// `MBN1` TX opcode: cancel all streams and drop subscriptions for one mod (`16` B).
+pub const MBN1_TX_MOD_RESET: u8 = 4u8
+/// `MBN1` TX opcode: reset all streams and subscriptions (`8` B).
+pub const MBN1_TX_RESET_ALL: u8 = 5u8
+
+/// `MBN1` RX opcode: `BulkEvent` notification (`40` B).
+pub const MBN1_RX_EVENT: u8 = 1u8
+/// `MBN1` RX opcode: completed inbound bulk payload (`32 + len` B).
+pub const MBN1_RX_DATA: u8 = 2u8
+/// `MBN1` RX opcode: `BulkPolicy` plus per-mod overrides (`40 + n * 16` B).
+pub const MBN1_RX_POLICY: u8 = 3u8
+/// `MBN1` RX opcode: cooperative `marrow.share.*` denied dims and rects.
+pub const MBN1_RX_SHARE_RULES: u8 = 4u8
+/// `MBN1` RX opcode: remote peer subscription delta (`16 + n * 12` B).
+pub const MBN1_RX_PEER_SUBS: u8 = 5u8
+/// `MBN1` RX opcode: per-peer `NetLinkStats` snapshot (`44` B).
+pub const MBN1_RX_LINK_STATS: u8 = 6u8
+/// `MBN1` RX opcode: authoritative server player `(dim, cx, cz)` (`24` B).
+pub const MBN1_RX_PLAYER_POS: u8 = 7u8
+/// `MBN1` RX opcode: remove disconnected peer state (`12` B).
+pub const MBN1_RX_PEER_REMOVE: u8 = 8u8
+/// `MBN1` RX opcode: reset world-scoped peer/stream state (`8` B).
+pub const MBN1_RX_RESET: u8 = 9u8
+
+priv const MBN1_SUBS_FLAG_RESET: u16 = 1u16
+priv const MBN1_SUBS_FLAG_REMOVE: u16 = 2u16
+
+priv const BULK_NET_TX_CONTROL_RESERVE_BYTES: u64 = 64u64 * 1024u64
+priv const BULK_NET_MAX_SUBS_PER_MOD: u64 = 256u64
+priv const BULK_NET_MAX_SUBS_PER_SIDE: u64 = 4096u64
+priv const BULK_NET_MAX_PENDING_CTRL: u64 = 4096u64
+priv const BULK_NET_MAX_EVENTS_PER_SIDE: u64 = 4096u64
+priv const BULK_NET_MAX_RX_BLOB_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const BULK_NET_MAX_RX_BLOB_BYTES_PER_MOD: u64 = 8u64 * 1024u64 * 1024u64
+priv const BULK_NET_MAX_RX_DRAIN_PER_CALL: u32 = 256u32
+priv const BULK_NET_MAX_RX_REC_BYTES: u64 = 32u64 + 4u64 * 1024u64 * 1024u64
+priv const BULK_NET_TX_ID_LIMIT: u64 = 1u64 << 62u64
+priv const BULK_NET_SLOT_FALLBACK_TAG: u64 = 0x4D42_4E53_0000_0000u64
+
+/// Fixed-size queued `MBN1` control record (`<= 24` bytes) awaiting flush to `tx_ring`.
+@derive(Copy, Eq)
+pub struct BulkCtrlCmd {
+    /// Valid prefix byte length inside `bytes` (`8`, `16`, or `24`).
+    pub len: u8
+    /// Encoded little-endian `MBN1` control record bytes.
+    pub bytes: [u8; 24]
+}
+
+/// Cached per-mod policy override delivered by `MBN1_RX_POLICY`.
+@derive(Copy, Eq)
+pub struct BulkModPolicy {
+    /// `xxh64(mod_id, 0)`.
+    pub mod_hash: u64
+    /// Effective per-player S2C rate limit in bytes/s.
+    pub player_bps: u32
+    /// `false` when `marrow.net.bulk.mod.<id>.enabled=false`.
+    pub enabled: bool
+    /// `true` when `marrow.net.bulk.mod.<id>.player_kbps` is set.
+    pub has_player_bps: bool
+}
+
+/// Local subscription `(mod_hash, channel)` on one logical side.
+@derive(Copy, Eq)
+pub struct BulkSubEntry {
+    /// `xxh64(mod_id, 0)`.
+    pub mod_hash: u64
+    /// Mod-scoped 32-bit bulk channel.
+    pub channel: u32
+}
+
+/// Remote peer subscription `(peer_id, mod_hash, channel)` on one logical side.
+@derive(Copy, Eq)
+pub struct BulkPeerSubEntry {
+    /// Player entity ID on the server, or `0` on the client.
+    pub peer_id: u32
+    /// `xxh64(mod_id, 0)`.
+    pub mod_hash: u64
+    /// Mod-scoped 32-bit bulk channel.
+    pub channel: u32
+}
+
+/// Cached `NetLinkStats` snapshot for one peer on one logical side.
+@derive(Copy, Eq)
+pub struct BulkLinkEntry {
+    /// Player entity ID on the server, or `0` on the client.
+    pub peer_id: u32
+    /// Latest host-published link stats.
+    pub stats: marrow.NetLinkStats
+}
+
+/// In-flight outbound transfer tracked for `Net.bulk_cancel` return values and mod cleanup.
+@derive(Copy, Eq)
+pub struct BulkActiveTx {
+    /// Native-assigned transfer ID.
+    pub id: u64
+    /// Owning mod's `xxh64(mod_id, 0)`.
+    pub mod_hash: u64
+    /// Target peer ID.
+    pub peer_id: u32
+    /// Mod-scoped 32-bit bulk channel.
+    pub channel: u32
+}
+
+/// One queued `BulkEvent` tagged with its owning mod hash.
+@derive(Copy, Eq)
+pub struct BulkQueuedEvent {
+    /// Owning mod's `xxh64(mod_id, 0)`.
+    pub mod_hash: u64
+    /// Event payload returned by `Net.bulk_poll`.
+    pub ev: marrow.BulkEvent
+}
+
+/// One completed inbound bulk payload awaiting `Net.bulk_take`.
+pub struct BulkRxBlob {
+    /// Host-assigned RX ID (`>= (1 << 62) + 1`).
+    pub id: u64
+    /// Owning mod's `xxh64(mod_id, 0)`.
+    pub mod_hash: u64
+    /// Complete reassembled payload bytes.
+    pub data: Vec<u8>
+}
+
+/// Mapping from runtime mod slot index to the `mod_hash` it used on bulk net.
+@derive(Copy, Eq)
+pub struct BulkSlotHash {
+    /// Runtime mod slot index.
+    pub slot: u32
+    /// `xxh64(mod_id, 0)` (or deterministic fallback when unnamed).
+    pub mod_hash: u64
+}
+
+/// Isolated bulk-net state for a single logical side (client or server).
+pub struct BulkNetSideState {
+    /// Active `BulkPolicy` for this side.
+    pub policy: marrow.BulkPolicy
+    /// Per-mod operator overrides (populated on server side).
+    pub mod_policies: Vec<BulkModPolicy>
+    /// Local mod subscriptions on this side.
+    pub local_subs: Vec<BulkSubEntry>
+    /// Remote peer subscriptions learned via `MBN1_RX_PEER_SUBS`.
+    pub peer_subs: Vec<BulkPeerSubEntry>
+    /// Latest per-peer `NetLinkStats`.
+    pub links: Vec<BulkLinkEntry>
+    /// Active outbound transfers awaiting `TxDone` or `bulk_cancel`.
+    pub active_tx: Vec<BulkActiveTx>
+    /// FIFO pending `BulkEvent` queue across mods on this side.
+    pub events: Vec<BulkQueuedEvent>
+    /// Completed inbound payloads awaiting `Net.bulk_take`.
+    pub rx_blobs: Vec<BulkRxBlob>
+    /// Total bytes stored across `rx_blobs`.
+    pub rx_blob_bytes: u64
+}
+
+/// Heap-boxed runtime state backing `marrow.Net` bulk operations on `HostBridge`.
+pub struct BulkNetState {
+    /// Cached `marrow.bulk_net_tx_ring` base address (`0` when unbound).
+    pub tx_ring_addr: u64
+    /// Cached `marrow.bulk_net_tx_ring` total byte length.
+    pub tx_ring_len: u64
+    /// Cached raw `CFG_BULK_NET_TX_RING` descriptor string.
+    pub tx_ring_cfg: str
+    /// Cached `marrow.bulk_net_rx_ring` base address (`0` when unbound).
+    pub rx_ring_addr: u64
+    /// Cached `marrow.bulk_net_rx_ring` total byte length.
+    pub rx_ring_len: u64
+    /// Cached raw `CFG_BULK_NET_RX_RING` descriptor string.
+    pub rx_ring_cfg: str
+    /// Next native-assigned outbound transfer ID (`1 .. (1 << 62)`).
+    pub next_tx_id: u64
+    /// Client-side isolated state (`MBN1_SIDE_CLIENT`).
+    pub client: BulkNetSideState
+    /// Server-side isolated state (`MBN1_SIDE_SERVER`).
+    pub server: BulkNetSideState
+    /// Cooperative `marrow.share.denied_dims` (server side).
+    pub denied_dims: Vec<i32>
+    /// Cooperative `marrow.share.denied_rects` (server side).
+    pub denied_rects: Vec<marrow.BulkDeniedRect>
+    /// Authoritative server player `(dim, cx, cz)` tuples for `Net.share_allowed`.
+    pub player_pos: Vec<marrow.SimBulkPlayerPos>
+    /// Known `(slot, mod_hash)` bindings for cleanup on reload/disable/quarantine.
+    pub slot_hashes: Vec<BulkSlotHash>
+    /// FIFO small `MBN1` control records waiting to be pushed into `tx_ring`.
+    pub pending_ctrl: Vec<BulkCtrlCmd>
+}
+
+priv fn bn_side_new() -> BulkNetSideState {
+    BulkNetSideState {
+        policy: marrow.bulk_policy_default(),
+        mod_policies: Vec.new<BulkModPolicy>(),
+        local_subs: Vec.new<BulkSubEntry>(),
+        peer_subs: Vec.new<BulkPeerSubEntry>(),
+        links: Vec.new<BulkLinkEntry>(),
+        active_tx: Vec.new<BulkActiveTx>(),
+        events: Vec.new<BulkQueuedEvent>(),
+        rx_blobs: Vec.new<BulkRxBlob>(),
+        rx_blob_bytes: 0u64,
+    }
+}
+
+/// Allocates a fresh `BulkNetState` with default policies and empty queues.
+pub fn rt_bulk_net_state_new() -> BulkNetState {
+    BulkNetState {
+        tx_ring_addr: 0u64,
+        tx_ring_len: 0u64,
+        tx_ring_cfg: "",
+        rx_ring_addr: 0u64,
+        rx_ring_len: 0u64,
+        rx_ring_cfg: "",
+        next_tx_id: 1u64,
+        client: bn_side_new(),
+        server: bn_side_new(),
+        denied_dims: Vec.new<i32>(),
+        denied_rects: Vec.new<marrow.BulkDeniedRect>(),
+        player_pos: Vec.new<marrow.SimBulkPlayerPos>(),
+        slot_hashes: Vec.new<BulkSlotHash>(),
+        pending_ctrl: Vec.new<BulkCtrlCmd>(),
+    }
+}
+
+priv fn bn_is_dedicated_server(b: HostBridge) -> bool needs { sys.SysC } {
+    if (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return true
+    }
+    if (b.sim.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+        return true
+    }
+    b.frame_addr != 0u64
+        && (raw_read_u32(b.frame_addr + wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SERVER) != 0u32
+}
+
+priv fn bn_active_side(b: HostBridge) -> u8 needs { sys.SysC } {
+    if b.is_server_hook || bn_is_dedicated_server(b) {
+        MBN1_SIDE_SERVER
+    } else {
+        MBN1_SIDE_CLIENT
+    }
+}
+
+priv fn bn_resolve_mod_hash(b: HostBridge, mod_slot: u32) -> u64 {
+    let su: u64 = mod_slot.to_u64()
+    if su < b.mod_ids.len() && b.mod_ids[su].len() > 0u64 {
+        let h: u64 = std.hash.xxh64(b.mod_ids[su], 0u64)
+        if h != 0u64 {
+            return h
+        }
+    }
+    if svc_find_mod_meta_idx(b.mods, mod_slot) is .Some(mi) {
+        if b.mods[mi].id.len() > 0u64 {
+            let h: u64 = std.hash.xxh64(b.mods[mi].id, 0u64)
+            if h != 0u64 {
+                return h
+            }
+        }
+    }
+    BULK_NET_SLOT_FALLBACK_TAG | (su + 1u64)
+}
+
+priv fn bn_record_slot_hash(mut st: BulkNetState, slot: u32, mod_hash: u64) {
+    let i: u64 = 0u64
+    while i < st.slot_hashes.len() {
+        if st.slot_hashes[i].slot == slot {
+            st.slot_hashes[i].mod_hash = mod_hash
+            return
+        }
+        i += 1u64
+    }
+    st.slot_hashes.push(BulkSlotHash { slot, mod_hash })
+}
+
+priv fn bn_put_hdr(mut dst: [u8], op: u8, side: u8) {
+    wire.put_u32_le(mut dst, 0u64, MBN1_MAGIC)
+    dst[4u64] = MBN1_VERSION
+    dst[5u64] = op
+    dst[6u64] = side
+    dst[7u64] = 0u8
+}
+
+priv fn bn_queue_ctrl(mut st: BulkNetState, cmd: BulkCtrlCmd) {
+    if st.pending_ctrl.len() >= BULK_NET_MAX_PENDING_CTRL {
+        let n: u64 = st.pending_ctrl.len()
+        let i: u64 = 1u64
+        while i < n {
+            st.pending_ctrl[i - 1u64] = st.pending_ctrl[i]
+            i += 1u64
+        }
+        st.pending_ctrl[n - 1u64] = cmd
+        return
+    }
+    st.pending_ctrl.push(cmd)
+}
+
+priv fn bn_queue_subscribe(mut st: BulkNetState, side: u8, mod_hash: u64, channel: u32, accept: bool) {
+    let buf: [u8; 24] = [0u8; 24]
+    bn_put_hdr(mut buf, MBN1_TX_SUBSCRIBE, side)
+    wire.put_u64_le(mut buf, 8u64, mod_hash)
+    wire.put_u32_le(mut buf, 16u64, channel)
+    buf[20u64] = if accept { 1u8 } else { 0u8 }
+    bn_queue_ctrl(mut st, BulkCtrlCmd { len: 24u8, bytes: buf })
+}
+
+priv fn bn_queue_cancel(mut st: BulkNetState, side: u8, mod_hash: u64, id: u64) {
+    let buf: [u8; 24] = [0u8; 24]
+    bn_put_hdr(mut buf, MBN1_TX_CANCEL, side)
+    wire.put_u64_le(mut buf, 8u64, mod_hash)
+    wire.put_u64_le(mut buf, 16u64, id)
+    bn_queue_ctrl(mut st, BulkCtrlCmd { len: 24u8, bytes: buf })
+}
+
+priv fn bn_queue_mod_reset(mut st: BulkNetState, mod_hash: u64) {
+    let buf: [u8; 24] = [0u8; 24]
+    bn_put_hdr(mut buf, MBN1_TX_MOD_RESET, MBN1_SIDE_BOTH)
+    wire.put_u64_le(mut buf, 8u64, mod_hash)
+    bn_queue_ctrl(mut st, BulkCtrlCmd { len: 16u8, bytes: buf })
+}
+
+priv fn bn_queue_reset_all(mut st: BulkNetState) {
+    let buf: [u8; 24] = [0u8; 24]
+    bn_put_hdr(mut buf, MBN1_TX_RESET_ALL, MBN1_SIDE_BOTH)
+    bn_queue_ctrl(mut st, BulkCtrlCmd { len: 8u8, bytes: buf })
+}
+
+priv fn bn_ring_valid(ring_addr: u64, ring_len: u64) -> bool needs { sys.SysC } {
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return false
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    dual_ring_is_valid_cap(cap) && dual_ring_total_bytes(cap) <= ring_len
+}
+
+priv fn bn_ring_has_space(ring_addr: u64, ring_len: u64, payload_len: u64, reserve: u64) -> bool needs { sys.SysC } {
+    if !bn_ring_valid(ring_addr, ring_len) {
+        return false
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    let need: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(DUAL_RING_PREFIX_BYTES, payload_len),
+        reserve,
+    )
+    if need > cap {
+        return false
+    }
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+    let used: u64 = u64_wrap_sub(head, tail)
+    used <= cap && (cap - used) >= need
+}
+
+priv fn bn_flush_ctrl_in(mut st: BulkNetState) -> u64 needs { sys.SysC } {
+    if st.pending_ctrl.len() == 0u64 {
+        return 0u64
+    }
+    let addr: u64 = st.tx_ring_addr
+    let rlen: u64 = st.tx_ring_len
+    if !bn_ring_valid(addr, rlen) {
+        return 0u64
+    }
+    let sent: u64 = 0u64
+    let n: u64 = st.pending_ctrl.len()
+    while sent < n {
+        let cmd: BulkCtrlCmd = st.pending_ctrl[sent]
+        let clen: u64 = cmd.len.to_u64()
+        if !bn_ring_has_space(addr, rlen, clen, 0u64) {
+            break
+        }
+        if !dual_ring_push(addr, cmd.bytes[0u64..clen]) {
+            break
+        }
+        sent += 1u64
+    }
+    if sent > 0u64 {
+        let rem: u64 = n - sent
+        let i: u64 = 0u64
+        while i < rem {
+            st.pending_ctrl[i] = st.pending_ctrl[i + sent]
+            i += 1u64
+        }
+        let k: u64 = 0u64
+        while k < sent {
+            let _d: BulkCtrlCmd = st.pending_ctrl.pop() ?? BulkCtrlCmd { len: 0u8, bytes: [0u8; 24] }
+            k += 1u64
+        }
+    }
+    sent
+}
+
+priv fn bn_side_has_local_sub(ss: BulkNetSideState, mod_hash: u64, channel: u32) -> bool {
+    let i: u64 = 0u64
+    while i < ss.local_subs.len() {
+        if ss.local_subs[i].mod_hash == mod_hash && ss.local_subs[i].channel == channel {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bn_side_has_any_local_sub(ss: BulkNetSideState, mod_hash: u64) -> bool {
+    let i: u64 = 0u64
+    while i < ss.local_subs.len() {
+        if ss.local_subs[i].mod_hash == mod_hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bn_side_peer_has(ss: BulkNetSideState, peer_id: u32, mod_hash: u64, channel: u32) -> bool {
+    let i: u64 = 0u64
+    while i < ss.peer_subs.len() {
+        let e: BulkPeerSubEntry = ss.peer_subs[i]
+        if e.peer_id == peer_id && e.mod_hash == mod_hash && e.channel == channel {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bn_side_mod_enabled(ss: BulkNetSideState, mod_hash: u64) -> bool {
+    let i: u64 = 0u64
+    while i < ss.mod_policies.len() {
+        if ss.mod_policies[i].mod_hash == mod_hash {
+            return ss.mod_policies[i].enabled
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bn_side_effective_policy(ss: BulkNetSideState, mod_hash: u64) -> marrow.BulkPolicy {
+    let pol: marrow.BulkPolicy = ss.policy
+    let i: u64 = 0u64
+    while i < ss.mod_policies.len() {
+        let mp: BulkModPolicy = ss.mod_policies[i]
+        if mp.mod_hash == mod_hash {
+            if !mp.enabled {
+                pol.flags = pol.flags & (~marrow.BULK_POLICY_FLAG_ENABLED)
+                pol.player_bps = 0u32
+            } else if mp.has_player_bps && mp.player_bps < pol.player_bps {
+                pol.player_bps = mp.player_bps
+            }
+            return pol
+        }
+        i += 1u64
+    }
+    pol
+}
+
+priv fn bn_side_push_event(mut ss: BulkNetSideState, mod_hash: u64, ev: marrow.BulkEvent) {
+    if ss.events.len() >= BULK_NET_MAX_EVENTS_PER_SIDE {
+        let n: u64 = ss.events.len()
+        let i: u64 = 1u64
+        while i < n {
+            ss.events[i - 1u64] = ss.events[i]
+            i += 1u64
+        }
+        ss.events[n - 1u64] = BulkQueuedEvent { mod_hash, ev }
+        return
+    }
+    ss.events.push(BulkQueuedEvent { mod_hash, ev })
+}
+
+priv fn bn_side_remove_active_tx(mut ss: BulkNetSideState, mod_hash: u64, id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < ss.active_tx.len() {
+        if ss.active_tx[i].id == id && ss.active_tx[i].mod_hash == mod_hash {
+            let last: u64 = ss.active_tx.len() - 1u64
+            if i != last {
+                ss.active_tx[i] = ss.active_tx[last]
+            }
+            let _d: BulkActiveTx = ss.active_tx.pop() ?? BulkActiveTx { id: 0u64, mod_hash: 0u64, peer_id: 0u32, channel: 0u32 }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bn_side_remove_all_active_tx_for_mod(mut ss: BulkNetSideState, mod_hash: u64) -> bool {
+    let any: bool = false
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    let n: u64 = ss.active_tx.len()
+    while r < n {
+        if ss.active_tx[r].mod_hash == mod_hash {
+            any = true
+        } else {
+            if w != r {
+                ss.active_tx[w] = ss.active_tx[r]
+            }
+            w += 1u64
+        }
+        r += 1u64
+    }
+    while ss.active_tx.len() > w {
+        let _d: BulkActiveTx = ss.active_tx.pop() ?? BulkActiveTx { id: 0u64, mod_hash: 0u64, peer_id: 0u32, channel: 0u32 }
+    }
+    any
+}
+
+priv fn bn_side_clear_mod(mut ss: BulkNetSideState, mod_hash: u64) {
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    let n: u64 = ss.local_subs.len()
+    while r < n {
+        if ss.local_subs[r].mod_hash != mod_hash {
+            if w != r {
+                ss.local_subs[w] = ss.local_subs[r]
+            }
+            w += 1u64
+        }
+        r += 1u64
+    }
+    while ss.local_subs.len() > w {
+        let _d: BulkSubEntry = ss.local_subs.pop() ?? BulkSubEntry { mod_hash: 0u64, channel: 0u32 }
+    }
+    let _tx: bool = bn_side_remove_all_active_tx_for_mod(mut ss, mod_hash)
+    let ew: u64 = 0u64
+    let er: u64 = 0u64
+    let en: u64 = ss.events.len()
+    while er < en {
+        if ss.events[er].mod_hash != mod_hash {
+            if ew != er {
+                ss.events[ew] = ss.events[er]
+            }
+            ew += 1u64
+        }
+        er += 1u64
+    }
+    while ss.events.len() > ew {
+        let _d: BulkQueuedEvent = ss.events.pop() ?? BulkQueuedEvent { mod_hash: 0u64, ev: marrow.bulk_event_empty() }
+    }
+    let i: u64 = 0u64
+    while i < ss.rx_blobs.len() {
+        if ss.rx_blobs[i].mod_hash == mod_hash {
+            let blen: u64 = ss.rx_blobs[i].data.len()
+            ss.rx_blob_bytes = if blen >= ss.rx_blob_bytes { 0u64 } else { ss.rx_blob_bytes - blen }
+            let last: u64 = ss.rx_blobs.len() - 1u64
+            if i != last {
+                let tail: BulkRxBlob = std.mem.replace<BulkRxBlob>(
+                    mut ss.rx_blobs[last],
+                    BulkRxBlob { id: 0u64, mod_hash: 0u64, data: Vec.new<u8>() },
+                )
+                ss.rx_blobs[i] = move tail
+            }
+            let _d: BulkRxBlob = ss.rx_blobs.pop() ?? BulkRxBlob { id: 0u64, mod_hash: 0u64, data: Vec.new<u8>() }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn bn_side_reset_world(mut ss: BulkNetSideState) {
+    ss.peer_subs.clear()
+    ss.links.clear()
+    ss.active_tx.clear()
+    ss.events.clear()
+    ss.rx_blobs.clear()
+    ss.rx_blob_bytes = 0u64
+}
+
+priv fn bn_side_remove_peer(mut ss: BulkNetSideState, peer_id: u32) {
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    let n: u64 = ss.peer_subs.len()
+    while r < n {
+        if ss.peer_subs[r].peer_id != peer_id {
+            if w != r {
+                ss.peer_subs[w] = ss.peer_subs[r]
+            }
+            w += 1u64
+        }
+        r += 1u64
+    }
+    while ss.peer_subs.len() > w {
+        let _d: BulkPeerSubEntry = ss.peer_subs.pop() ?? BulkPeerSubEntry { peer_id: 0u32, mod_hash: 0u64, channel: 0u32 }
+    }
+    let i: u64 = 0u64
+    while i < ss.links.len() {
+        if ss.links[i].peer_id == peer_id {
+            let last: u64 = ss.links.len() - 1u64
+            if i != last {
+                ss.links[i] = ss.links[last]
+            }
+            let _d: BulkLinkEntry = ss.links.pop() ?? BulkLinkEntry { peer_id: 0u32, stats: marrow.net_link_stats_empty() }
+            break
+        }
+        i += 1u64
+    }
+    let tw: u64 = 0u64
+    let tr: u64 = 0u64
+    let tn: u64 = ss.active_tx.len()
+    while tr < tn {
+        if ss.active_tx[tr].peer_id != peer_id {
+            if tw != tr {
+                ss.active_tx[tw] = ss.active_tx[tr]
+            }
+            tw += 1u64
+        }
+        tr += 1u64
+    }
+    while ss.active_tx.len() > tw {
+        let _d: BulkActiveTx = ss.active_tx.pop() ?? BulkActiveTx { id: 0u64, mod_hash: 0u64, peer_id: 0u32, channel: 0u32 }
+    }
+}
+
+priv fn bn_side_subscribe(mut ss: BulkNetSideState, mod_hash: u64, channel: u32, accept: bool) -> (bool, bool) {
+    let mod_cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ss.local_subs.len() {
+        let e: BulkSubEntry = ss.local_subs[i]
+        if e.mod_hash == mod_hash {
+            if e.channel == channel {
+                if !accept {
+                    let last: u64 = ss.local_subs.len() - 1u64
+                    if i != last {
+                        ss.local_subs[i] = ss.local_subs[last]
+                    }
+                    let _d: BulkSubEntry = ss.local_subs.pop() ?? BulkSubEntry { mod_hash: 0u64, channel: 0u32 }
+                    return (true, true)
+                }
+                return (true, false)
+            }
+            mod_cnt += 1u64
+        }
+        i += 1u64
+    }
+    if !accept {
+        return (true, false)
+    }
+    if mod_cnt >= BULK_NET_MAX_SUBS_PER_MOD || ss.local_subs.len() >= BULK_NET_MAX_SUBS_PER_SIDE {
+        return (false, false)
+    }
+    ss.local_subs.push(BulkSubEntry { mod_hash, channel })
+    (true, true)
+}
+
+priv fn bn_side_apply_event(mut ss: BulkNetSideState, src: [u8]) -> bool {
+    if src.len() != 40u64 {
+        return false
+    }
+    let mod_hash: u64 = wire.get_u64_le(src, 8u64)
+    let .Some(ev) = marrow.decode_bulk_event(src[16u64..40u64]) else {
+        return false
+    }
+    if mod_hash == 0u64 {
+        return false
+    }
+    if ev.kind == marrow.BULK_EVENT_TX_DONE {
+        let _rm: bool = bn_side_remove_active_tx(mut ss, mod_hash, ev.id)
+    }
+    bn_side_push_event(mut ss, mod_hash, ev)
+    true
+}
+
+priv fn bn_side_apply_rx_data(mut ss: BulkNetSideState, src: [u8], max_msg: u64) -> bool {
+    if src.len() < 32u64 {
+        return false
+    }
+    let mod_hash: u64 = wire.get_u64_le(src, 8u64)
+    let rx_id: u64 = wire.get_u64_le(src, 16u64)
+    let peer_id: u32 = wire.get_u32_le(src, 24u64)
+    let channel: u32 = wire.get_u32_le(src, 28u64)
+    let plen: u64 = src.len() - 32u64
+    if mod_hash == 0u64 || rx_id == 0u64 || plen > max_msg {
+        return false
+    }
+    if !bn_side_has_local_sub(ss, mod_hash, channel) {
+        return false
+    }
+    if plen > BULK_NET_MAX_RX_BLOB_BYTES || ss.rx_blob_bytes > BULK_NET_MAX_RX_BLOB_BYTES - plen {
+        return false
+    }
+    let mod_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ss.rx_blobs.len() {
+        if ss.rx_blobs[i].mod_hash == mod_hash {
+            mod_bytes += ss.rx_blobs[i].data.len()
+        }
+        i += 1u64
+    }
+    if plen > BULK_NET_MAX_RX_BLOB_BYTES_PER_MOD || mod_bytes > BULK_NET_MAX_RX_BLOB_BYTES_PER_MOD - plen {
+        return false
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(plen, 0u8)
+    if plen > 0u64 {
+        let dst: [u8] = buf.view_of_mut()
+        let k: u64 = 0u64
+        while k < plen {
+            dst[k] = src[32u64 + k]
+            k += 1u64
+        }
+    }
+    ss.rx_blobs.push(BulkRxBlob { id: rx_id, mod_hash, data: move buf })
+    ss.rx_blob_bytes += plen
+    bn_side_push_event(mut ss, mod_hash, marrow.BulkEvent {
+        id: rx_id,
+        peer_id,
+        channel,
+        kind: marrow.BULK_EVENT_RX_READY,
+        status: marrow.BULK_STATUS_OK,
+        reserved: 0u16,
+        len: plen.to_u32(),
+    })
+    true
+}
+
+priv fn bn_side_apply_policy(mut ss: BulkNetSideState, src: [u8]) -> bool {
+    if src.len() < 40u64 || ((src.len() - 40u64) % 16u64) != 0u64 {
+        return false
+    }
+    let .Some(pol) = marrow.decode_bulk_policy(src[8u64..40u64]) else {
+        return false
+    }
+    ss.policy = pol
+    ss.mod_policies.clear()
+    let count: u64 = (src.len() - 40u64) / 16u64
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = 40u64 + i * 16u64
+        ss.mod_policies.push(BulkModPolicy {
+            mod_hash: wire.get_u64_le(src, off),
+            player_bps: wire.get_u32_le(src, off + 8u64),
+            enabled: src[off + 12u64] != 0u8,
+            has_player_bps: src[off + 13u64] != 0u8,
+        })
+        i += 1u64
+    }
+    true
+}
+
+priv fn bn_side_apply_peer_subs(mut ss: BulkNetSideState, src: [u8]) -> bool {
+    if src.len() < 16u64 {
+        return false
+    }
+    let peer_id: u32 = wire.get_u32_le(src, 8u64)
+    let flags: u16 = wire.get_u16_le(src, 12u64)
+    let count: u64 = wire.get_u16_le(src, 14u64).to_u64()
+    if src.len() != 16u64 + count * 12u64 {
+        return false
+    }
+    let reset: bool = (flags & MBN1_SUBS_FLAG_RESET) != 0u16
+    let remove: bool = (flags & MBN1_SUBS_FLAG_REMOVE) != 0u16
+    if reset {
+        let w: u64 = 0u64
+        let r: u64 = 0u64
+        let n: u64 = ss.peer_subs.len()
+        while r < n {
+            if ss.peer_subs[r].peer_id != peer_id {
+                if w != r {
+                    ss.peer_subs[w] = ss.peer_subs[r]
+                }
+                w += 1u64
+            }
+            r += 1u64
+        }
+        while ss.peer_subs.len() > w {
+            let _d: BulkPeerSubEntry = ss.peer_subs.pop() ?? BulkPeerSubEntry { peer_id: 0u32, mod_hash: 0u64, channel: 0u32 }
+        }
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = 16u64 + i * 12u64
+        let mod_hash: u64 = wire.get_u64_le(src, off)
+        let channel: u32 = wire.get_u32_le(src, off + 8u64)
+        if mod_hash != 0u64 {
+            if remove {
+                let j: u64 = 0u64
+                while j < ss.peer_subs.len() {
+                    let e: BulkPeerSubEntry = ss.peer_subs[j]
+                    if e.peer_id == peer_id && e.mod_hash == mod_hash && e.channel == channel {
+                        let last: u64 = ss.peer_subs.len() - 1u64
+                        if j != last {
+                            ss.peer_subs[j] = ss.peer_subs[last]
+                        }
+                        let _d: BulkPeerSubEntry = ss.peer_subs.pop() ?? BulkPeerSubEntry { peer_id: 0u32, mod_hash: 0u64, channel: 0u32 }
+                        break
+                    }
+                    j += 1u64
+                }
+            } else if !bn_side_peer_has(ss, peer_id, mod_hash, channel) {
+                ss.peer_subs.push(BulkPeerSubEntry { peer_id, mod_hash, channel })
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bn_side_apply_link_stats(mut ss: BulkNetSideState, src: [u8]) -> bool {
+    if src.len() != 44u64 {
+        return false
+    }
+    let peer_id: u32 = wire.get_u32_le(src, 8u64)
+    let .Some(stats) = marrow.decode_net_link_stats(src[12u64..44u64]) else {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ss.links.len() {
+        if ss.links[i].peer_id == peer_id {
+            ss.links[i].stats = stats
+            return true
+        }
+        i += 1u64
+    }
+    ss.links.push(BulkLinkEntry { peer_id, stats })
+    true
+}
+
+priv fn bn_apply_share_rules(mut st: BulkNetState, src: [u8]) -> bool {
+    if src.len() < 16u64 {
+        return false
+    }
+    let nd: u64 = wire.get_u32_le(src, 8u64).to_u64()
+    let nr: u64 = wire.get_u32_le(src, 12u64).to_u64()
+    if nd > 65536u64 || nr > 65536u64 {
+        return false
+    }
+    let need: u64 = 16u64 + nd * 4u64 + nr * 24u64
+    if src.len() != need {
+        return false
+    }
+    st.denied_dims.clear()
+    st.denied_rects.clear()
+    let i: u64 = 0u64
+    while i < nd {
+        st.denied_dims.push(wire.get_i32_le(src, 16u64 + i * 4u64))
+        i += 1u64
+    }
+    let base: u64 = 16u64 + nd * 4u64
+    let j: u64 = 0u64
+    while j < nr {
+        let off: u64 = base + j * 24u64
+        let min_cx: i32 = wire.get_i32_le(src, off + 8u64)
+        let min_cz: i32 = wire.get_i32_le(src, off + 12u64)
+        let max_cx: i32 = wire.get_i32_le(src, off + 16u64)
+        let max_cz: i32 = wire.get_i32_le(src, off + 20u64)
+        let r: marrow.BulkDeniedRect = marrow.BulkDeniedRect {
+            all_dims: wire.get_u32_le(src, off) != 0u32,
+            dim: wire.get_i32_le(src, off + 4u64),
+            min_cx: if min_cx <= max_cx { min_cx } else { max_cx },
+            min_cz: if min_cz <= max_cz { min_cz } else { max_cz },
+            max_cx: if min_cx <= max_cx { max_cx } else { min_cx },
+            max_cz: if min_cz <= max_cz { max_cz } else { min_cz },
+        }
+        st.denied_rects.push(r)
+        j += 1u64
+    }
+    true
+}
+
+priv fn bn_apply_player_pos(mut st: BulkNetState, src: [u8]) -> bool {
+    if src.len() != 24u64 {
+        return false
+    }
+    let player_id: u32 = wire.get_u32_le(src, 8u64)
+    let dim: i32 = wire.get_i32_le(src, 12u64)
+    let cx: i32 = wire.get_i32_le(src, 16u64)
+    let cz: i32 = wire.get_i32_le(src, 20u64)
+    if player_id == 0u32 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.player_pos.len() {
+        if st.player_pos[i].player_id == player_id {
+            st.player_pos[i] = marrow.SimBulkPlayerPos { player_id, dim, cx, cz }
+            return true
+        }
+        i += 1u64
+    }
+    st.player_pos.push(marrow.SimBulkPlayerPos { player_id, dim, cx, cz })
+    true
+}
+
+priv fn bn_remove_player_pos(mut st: BulkNetState, player_id: u32) {
+    let i: u64 = 0u64
+    while i < st.player_pos.len() {
+        if st.player_pos[i].player_id == player_id {
+            let last: u64 = st.player_pos.len() - 1u64
+            if i != last {
+                st.player_pos[i] = st.player_pos[last]
+            }
+            let _d: marrow.SimBulkPlayerPos = st.player_pos.pop()
+                ?? marrow.SimBulkPlayerPos { player_id: 0u32, dim: 0i32, cx: 0i32, cz: 0i32 }
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Applies one decoded `MBN1` RX record to `st`. Returns `true` when accepted.
+pub fn rt_bulk_net_apply_rx_record(mut st: BulkNetState, src: [u8]) -> bool {
+    if src.len() < MBN1_HDR_BYTES {
+        return false
+    }
+    if wire.get_u32_le(src, 0u64) != MBN1_MAGIC || src[4u64] != MBN1_VERSION {
+        return false
+    }
+    let op: u8 = src[5u64]
+    let side: u8 = src[6u64]
+    if op == MBN1_RX_EVENT {
+        if side == MBN1_SIDE_CLIENT { return bn_side_apply_event(mut st.client, src) }
+        if side == MBN1_SIDE_SERVER { return bn_side_apply_event(mut st.server, src) }
+        return false
+    }
+    if op == MBN1_RX_DATA {
+        if side == MBN1_SIDE_CLIENT {
+            return bn_side_apply_rx_data(mut st.client, src, marrow.BULK_MAX_S2C_BYTES.to_u64())
+        }
+        if side == MBN1_SIDE_SERVER {
+            return bn_side_apply_rx_data(mut st.server, src, marrow.BULK_MAX_C2S_BYTES.to_u64())
+        }
+        return false
+    }
+    if op == MBN1_RX_POLICY {
+        if side == MBN1_SIDE_CLIENT { return bn_side_apply_policy(mut st.client, src) }
+        if side == MBN1_SIDE_SERVER { return bn_side_apply_policy(mut st.server, src) }
+        return false
+    }
+    if op == MBN1_RX_SHARE_RULES {
+        return side == MBN1_SIDE_SERVER && bn_apply_share_rules(mut st, src)
+    }
+    if op == MBN1_RX_PEER_SUBS {
+        if side == MBN1_SIDE_CLIENT { return bn_side_apply_peer_subs(mut st.client, src) }
+        if side == MBN1_SIDE_SERVER { return bn_side_apply_peer_subs(mut st.server, src) }
+        return false
+    }
+    if op == MBN1_RX_LINK_STATS {
+        if side == MBN1_SIDE_CLIENT { return bn_side_apply_link_stats(mut st.client, src) }
+        if side == MBN1_SIDE_SERVER { return bn_side_apply_link_stats(mut st.server, src) }
+        return false
+    }
+    if op == MBN1_RX_PLAYER_POS {
+        return side == MBN1_SIDE_SERVER && bn_apply_player_pos(mut st, src)
+    }
+    if op == MBN1_RX_PEER_REMOVE {
+        if src.len() != 12u64 { return false }
+        let peer_id: u32 = wire.get_u32_le(src, 8u64)
+        if side == MBN1_SIDE_CLIENT {
+            bn_side_remove_peer(mut st.client, peer_id)
+            return true
+        }
+        if side == MBN1_SIDE_SERVER {
+            bn_side_remove_peer(mut st.server, peer_id)
+            bn_remove_player_pos(mut st, peer_id)
+            return true
+        }
+        return false
+    }
+    if op == MBN1_RX_RESET {
+        if src.len() != 8u64 { return false }
+        if side == MBN1_SIDE_CLIENT || side == MBN1_SIDE_BOTH {
+            bn_side_reset_world(mut st.client)
+        }
+        if side == MBN1_SIDE_SERVER || side == MBN1_SIDE_BOTH {
+            bn_side_reset_world(mut st.server)
+            st.player_pos.clear()
+        }
+        return side <= MBN1_SIDE_BOTH
+    }
+    false
+}
+
+priv fn bn_drain_rx_in(mut st: BulkNetState, diag_ring_addr: u64) -> u32 needs { sys.SysC } {
+    let addr: u64 = st.rx_ring_addr
+    let rlen: u64 = st.rx_ring_len
+    if !bn_ring_valid(addr, rlen) {
+        return 0u32
+    }
+    let applied: u32 = 0u32
+    let steps: u32 = 0u32
+    let small: [u8; 256] = [0u8; 256]
+    let empty: [u8; 0] = []
+    while steps < BULK_NET_MAX_RX_DRAIN_PER_CALL {
+        let peek: i64 = dual_ring_peek_len(addr)
+        if peek == DUAL_RING_EMPTY {
+            break
+        }
+        if peek < 0i64 {
+            if diag_ring_addr != 0u64 {
+                let _d: bool = dual_ring_diag_push(
+                    diag_ring_addr,
+                    DIAG_SEV_WARN,
+                    DIAG_NO_MOD_SLOT,
+                    "BULK_NET_RX_RING_CORRUPT",
+                    "corrupt header or record framing in marrow.bulk_net_rx_ring",
+                )
+            }
+            break
+        }
+        let rec_len: u64 = peek.to_u64()
+        if rec_len <= 256u64 {
+            let got: i64 = dual_ring_pop(addr, mut small[0u64..rec_len])
+            if got == peek && rt_bulk_net_apply_rx_record(mut st, small[0u64..rec_len]) {
+                applied += 1u32
+            }
+        } else if rec_len <= BULK_NET_MAX_RX_REC_BYTES {
+            let buf: Vec<u8> = Vec.filled<u8>(rec_len, 0u8)
+            let got: i64 = dual_ring_pop(addr, mut buf.view_of_mut())
+            if got == peek && rt_bulk_net_apply_rx_record(mut st, buf.view_of()[0u64..rec_len]) {
+                applied += 1u32
+            }
+        } else {
+            let _skip: i64 = dual_ring_pop(addr, mut empty)
+        }
+        steps += 1u32
+    }
+    applied
+}
+
+priv fn bn_ensure_box(mut b: HostBridge) -> std.Box<BulkNetState> {
+    if std.mem.take<Option<std.Box<BulkNetState>>>(mut b.bulk_net) is .Some(bx) {
+        return move bx
+    }
+    std.Box.new<BulkNetState>(rt_bulk_net_state_new())
+}
+
+/// Refreshes cached `MBN1` ring descriptors when `marrow_set_config` updates either bulk-net key.
+pub fn rt_bulk_net_refresh_cfg_key(mut b: HostBridge, key: str, val: str) {
+    if key != CFG_BULK_NET_TX_RING && key != CFG_BULK_NET_RX_RING {
+        return
+    }
+    if val.len() == 0u64 && b.bulk_net is .None {
+        return
+    }
+    let bx: std.Box<BulkNetState> = bn_ensure_box(mut b)
+    let sl: [BulkNetState] = std.Box.view_of_mut<BulkNetState>(mut bx)
+    bn_refresh_cfg_in(mut sl[0u64], key, val)
+    b.bulk_net = .Some(move bx)
+}
+
+priv fn bn_refresh_cfg_in(mut st: BulkNetState, key: str, val: str) {
+    if key == CFG_BULK_NET_TX_RING {
+        rt_refresh_menu_ring_cfg(
+            .Some(val.clone()),
+            mut st.tx_ring_cfg,
+            mut st.tx_ring_addr,
+            mut st.tx_ring_len,
+        )
+    } else if key == CFG_BULK_NET_RX_RING {
+        rt_refresh_menu_ring_cfg(
+            .Some(val.clone()),
+            mut st.rx_ring_cfg,
+            mut st.rx_ring_addr,
+            mut st.rx_ring_len,
+        )
+    }
+}
+
+/// Drains `marrow.bulk_net_rx_ring` when allocated and bound (zero-alloc when unused).
+pub fn rt_drain_bulk_net_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let .Some(bx) = std.mem.take<Option<std.Box<BulkNetState>>>(mut b.bulk_net) else {
+        return 0u32
+    }
+    let diag: u64 = b.diag_ring_addr
+    let sl: [BulkNetState] = std.Box.view_of_mut<BulkNetState>(mut bx)
+    let n: u32 = if sl[0u64].rx_ring_addr != 0u64 {
+        bn_drain_rx_in(mut sl[0u64], diag)
+    } else {
+        0u32
+    }
+    b.bulk_net = .Some(move bx)
+    n
+}
+
+/// Flushes queued `MBN1` control records into `marrow.bulk_net_tx_ring` (zero-alloc when unused).
+pub fn rt_flush_pending_bulk_net(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    let .Some(bx) = std.mem.take<Option<std.Box<BulkNetState>>>(mut b.bulk_net) else {
+        return 0u64
+    }
+    let sl: [BulkNetState] = std.Box.view_of_mut<BulkNetState>(mut bx)
+    let n: u64 = bn_flush_ctrl_in(mut sl[0u64])
+    b.bulk_net = .Some(move bx)
+    n
+}
+
+priv fn bn_close_slot_in(mut st: BulkNetState, slot: u32, fallback_hash: u64) {
+    let found_hash: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.slot_hashes.len() {
+        if st.slot_hashes[i].slot == slot {
+            found_hash = st.slot_hashes[i].mod_hash
+            let last: u64 = st.slot_hashes.len() - 1u64
+            if i != last {
+                st.slot_hashes[i] = st.slot_hashes[last]
+            }
+            let _d: BulkSlotHash = st.slot_hashes.pop() ?? BulkSlotHash { slot: 0u32, mod_hash: 0u64 }
+            break
+        }
+        i += 1u64
+    }
+    if found_hash != 0u64 {
+        bn_side_clear_mod(mut st.client, found_hash)
+        bn_side_clear_mod(mut st.server, found_hash)
+        bn_queue_mod_reset(mut st, found_hash)
+    }
+    if fallback_hash != 0u64 && fallback_hash != found_hash {
+        let had: bool = bn_side_has_any_local_sub(st.client, fallback_hash)
+            || bn_side_has_any_local_sub(st.server, fallback_hash)
+        if had {
+            bn_side_clear_mod(mut st.client, fallback_hash)
+            bn_side_clear_mod(mut st.server, fallback_hash)
+            bn_queue_mod_reset(mut st, fallback_hash)
+        }
+    }
+}
+
+/// Cancels all bulk streams and clears subscriptions for `slot` (reload/disable/quarantine/unload).
+pub fn rt_bulk_net_close_slot(mut b: HostBridge, slot: u32) {
+    if b.bulk_net is .None {
+        return
+    }
+    let fb: u64 = bn_resolve_mod_hash(b, slot)
+    let .Some(bx) = std.mem.take<Option<std.Box<BulkNetState>>>(mut b.bulk_net) else {
+        return
+    }
+    let sl: [BulkNetState] = std.Box.view_of_mut<BulkNetState>(mut bx)
+    bn_close_slot_in(mut sl[0u64], slot, fb)
+    b.bulk_net = .Some(move bx)
+}
+
+/// Cancels all bulk streams and clears subscriptions for slots `base_slot .. base_slot + count`.
+pub fn rt_bulk_net_close_range(mut b: HostBridge, base_slot: u32, count: u32) {
+    if b.bulk_net is .None || base_slot >= MAX_MOD_SLOTS || count == 0u32 {
+        return
+    }
+    let max_n: u32 = MAX_MOD_SLOTS - base_slot
+    let lim: u32 = if count < max_n { count } else { max_n }
+    let i: u32 = 0u32
+    while i < lim {
+        rt_bulk_net_close_slot(mut b, base_slot + i)
+        i += 1u32
+    }
+}
+
+/// Clears all bulk streams and subscriptions across all slots, optionally queueing `MBN1_TX_RESET_ALL`.
+pub fn rt_bulk_net_close_all(mut b: HostBridge, notify_host: bool) {
+    let .Some(bx) = std.mem.take<Option<std.Box<BulkNetState>>>(mut b.bulk_net) else {
+        return
+    }
+    let sl: [BulkNetState] = std.Box.view_of_mut<BulkNetState>(mut bx)
+    bn_close_all_in(mut sl[0u64], notify_host)
+    b.bulk_net = .Some(move bx)
+}
+
+priv fn bn_close_all_in(mut st: BulkNetState, notify_host: bool) {
+    bn_side_reset_world(mut st.client)
+    bn_side_reset_world(mut st.server)
+    st.client.local_subs.clear()
+    st.server.local_subs.clear()
+    st.player_pos.clear()
+    st.slot_hashes.clear()
+    st.pending_ctrl.clear()
+    if notify_host {
+        bn_queue_reset_all(mut st)
+    }
+}
+
+/// Resets world-scoped bulk state while keeping local mod subscriptions and re-queueing them.
+pub fn rt_bulk_net_reset_world(mut b: HostBridge) {
+    let .Some(bx) = std.mem.take<Option<std.Box<BulkNetState>>>(mut b.bulk_net) else {
+        return
+    }
+    let sl: [BulkNetState] = std.Box.view_of_mut<BulkNetState>(mut bx)
+    bn_reset_world_in(mut sl[0u64])
+    b.bulk_net = .Some(move bx)
+}
+
+priv fn bn_reset_world_in(mut st: BulkNetState) {
+    bn_side_reset_world(mut st.client)
+    bn_side_reset_world(mut st.server)
+    st.player_pos.clear()
+    st.pending_ctrl.clear()
+    let ci: u64 = 0u64
+    while ci < st.client.local_subs.len() {
+        let e: BulkSubEntry = st.client.local_subs[ci]
+        bn_queue_subscribe(mut st, MBN1_SIDE_CLIENT, e.mod_hash, e.channel, true)
+        ci += 1u64
+    }
+    let si: u64 = 0u64
+    while si < st.server.local_subs.len() {
+        let e: BulkSubEntry = st.server.local_subs[si]
+        bn_queue_subscribe(mut st, MBN1_SIDE_SERVER, e.mod_hash, e.channel, true)
+        si += 1u64
+    }
+}
+
+/// Releases all bulk-net state and cached ring descriptors on runtime shutdown.
+pub fn rt_bulk_net_reset_shutdown(mut b: HostBridge) {
+    b.bulk_net = .None
+}
+
+priv fn bn_alloc_tx_id(mut st: BulkNetState) -> u64 {
+    let id: u64 = st.next_tx_id
+    if id == 0u64 || id >= BULK_NET_TX_ID_LIMIT {
+        id = 1u64
+    }
+    let next: u64 = id + 1u64
+    st.next_tx_id = if next >= BULK_NET_TX_ID_LIMIT { 1u64 } else { next }
+    id
+}
+
+priv fn bn_send_in(
+    mut st: BulkNetState,
+    side: u8,
+    mod_slot: u32,
+    mod_hash: u64,
+    peer_id: u32,
+    channel: u32,
+    priority: u8,
+    flags: u32,
+    data: [u8],
+) -> u64 needs { sys.SysC } {
+    if (flags & (~marrow.BULK_FLAG_VALID_MASK)) != 0u32 {
+        return 0u64
+    }
+    let is_srv: bool = side == MBN1_SIDE_SERVER
+    if is_srv && peer_id == 0u32 {
+        return 0u64
+    }
+    let pol: marrow.BulkPolicy = if is_srv { st.server.policy } else { st.client.policy }
+    if (pol.flags & marrow.BULK_POLICY_FLAG_ENABLED) == 0u32 {
+        return 0u64
+    }
+    if is_srv && !bn_side_mod_enabled(st.server, mod_hash) {
+        return 0u64
+    }
+    let hard_max: u32 = if is_srv { marrow.BULK_MAX_S2C_BYTES } else { marrow.BULK_MAX_C2S_BYTES }
+    let pol_max: u32 = if is_srv { pol.max_s2c_bytes } else { pol.max_c2s_bytes }
+    let max_bytes: u32 = if pol_max < hard_max { pol_max } else { hard_max }
+    if data.len() > max_bytes.to_u64() {
+        return 0u64
+    }
+    let has_peer: bool = if is_srv {
+        bn_side_peer_has(st.server, peer_id, mod_hash, channel)
+    } else {
+        bn_side_peer_has(st.client, 0u32, mod_hash, channel)
+    }
+    if !has_peer {
+        return 0u64
+    }
+    // Flush queued control records first so SUBSCRIBE/CANCEL/MOD_RESET stay ordered before SEND.
+    let _fl: u64 = bn_flush_ctrl_in(mut st)
+    if st.pending_ctrl.len() > 0u64 {
+        return 0u64
+    }
+    let rec_len: u64 = 40u64 + data.len()
+    if !bn_ring_has_space(st.tx_ring_addr, st.tx_ring_len, rec_len, BULK_NET_TX_CONTROL_RESERVE_BYTES) {
+        return 0u64
+    }
+    let id: u64 = bn_alloc_tx_id(mut st)
+    let hdr: [u8; 40] = [0u8; 40]
+    bn_put_hdr(mut hdr, MBN1_TX_SEND, side)
+    wire.put_u64_le(mut hdr, 8u64, id)
+    wire.put_u64_le(mut hdr, 16u64, mod_hash)
+    wire.put_u32_le(mut hdr, 24u64, if is_srv { peer_id } else { 0u32 })
+    wire.put_u32_le(mut hdr, 28u64, channel)
+    hdr[32u64] = priority
+    wire.put_u32_le(mut hdr, 36u64, flags)
+    let empty: [u8; 0] = []
+    if !dual_ring_push_parts(st.tx_ring_addr, hdr, data, empty) {
+        return 0u64
+    }
+    bn_record_slot_hash(mut st, mod_slot, mod_hash)
+    let entry: BulkActiveTx = BulkActiveTx {
+        id,
+        mod_hash,
+        peer_id: if is_srv { peer_id } else { 0u32 },
+        channel,
+    }
+    if is_srv {
+        st.server.active_tx.push(entry)
+    } else {
+        st.client.active_tx.push(entry)
+    }
+    id
+}
+
+priv fn bn_side_poll_into(
+    mut ss: BulkNetSideState,
+    mod_hash: u64,
+    max_n: u64,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if out_cap < 4u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.BULK_EVENT_WIRE_BYTES
+    let lim: u64 = if max_n < fit { max_n } else { fit }
+    let count: u64 = 0u64
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    let n: u64 = ss.events.len()
+    let ev_buf: [u8; 24] = [0u8; 24]
+    while r < n {
+        let qe: BulkQueuedEvent = ss.events[r]
+        if count < lim && qe.mod_hash == mod_hash {
+            let _ok: bool = marrow.encode_bulk_event(mut ev_buf, qe.ev)
+            sys.SysC.msys_mem_write(out_ptr + 4u64 + count * marrow.BULK_EVENT_WIRE_BYTES, ev_buf)
+            count += 1u64
+        } else {
+            if w != r {
+                ss.events[w] = qe
+            }
+            w += 1u64
+        }
+        r += 1u64
+    }
+    while ss.events.len() > w {
+        let _d: BulkQueuedEvent = ss.events.pop() ?? BulkQueuedEvent { mod_hash: 0u64, ev: marrow.bulk_event_empty() }
+    }
+    let hdr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut hdr, 0u64, count.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    (4u64 + count * marrow.BULK_EVENT_WIRE_BYTES).to_i32()
+}
+
+priv fn bn_reply_take_status(out_ptr: u64, out_cap: u32, status: i64) -> i32 needs { sys.SysC } {
+    let hdr: [u8; 12] = [0u8; 12]
+    wire.put_i64_le(mut hdr, 0u64, status)
+    wire.put_u32_le(mut hdr, 8u64, 0u32)
+    svc_reply_bytes(out_ptr, out_cap, hdr)
+}
+
+priv fn bn_side_take_into(
+    mut ss: BulkNetSideState,
+    mod_hash: u64,
+    id: u64,
+    max_bytes: u64,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if out_cap < 12u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let i: u64 = 0u64
+    while i < ss.rx_blobs.len() {
+        if ss.rx_blobs[i].id == id && ss.rx_blobs[i].mod_hash == mod_hash {
+            let need: u64 = ss.rx_blobs[i].data.len()
+            let out_avail: u64 = out_cap.to_u64() - 12u64
+            if need > max_bytes || need > out_avail {
+                return bn_reply_take_status(out_ptr, out_cap, marrow.BULK_TAKE_TOO_SMALL)
+            }
+            let hdr: [u8; 12] = [0u8; 12]
+            wire.put_i64_le(mut hdr, 0u64, need.to_i64())
+            wire.put_u32_le(mut hdr, 8u64, need.to_u32())
+            let rc: i32 = svc_reply_hdr_payload(out_ptr, out_cap, hdr, ss.rx_blobs[i].data.view_of())
+            if rc < 0i32 {
+                return rc
+            }
+            ss.rx_blob_bytes = if need >= ss.rx_blob_bytes { 0u64 } else { ss.rx_blob_bytes - need }
+            let last: u64 = ss.rx_blobs.len() - 1u64
+            if i != last {
+                let tail: BulkRxBlob = std.mem.replace<BulkRxBlob>(
+                    mut ss.rx_blobs[last],
+                    BulkRxBlob { id: 0u64, mod_hash: 0u64, data: Vec.new<u8>() },
+                )
+                ss.rx_blobs[i] = move tail
+            }
+            let _d: BulkRxBlob = ss.rx_blobs.pop() ?? BulkRxBlob { id: 0u64, mod_hash: 0u64, data: Vec.new<u8>() }
+            return rc
+        }
+        i += 1u64
+    }
+    bn_reply_take_status(out_ptr, out_cap, marrow.BULK_TAKE_MISSING)
+}
+
+priv fn bn_side_link_stats(ss: BulkNetSideState, peer_id: u32) -> marrow.NetLinkStats {
+    let i: u64 = 0u64
+    while i < ss.links.len() {
+        if ss.links[i].peer_id == peer_id {
+            return ss.links[i].stats
+        }
+        i += 1u64
+    }
+    marrow.net_link_stats_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bn_share_allowed_in(st: BulkNetState, player_id: u32, dim: i32, cx: i32, cz: i32) -> bool {
+    if player_id == 0u32 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.player_pos.len() {
+        let p: marrow.SimBulkPlayerPos = st.player_pos[i]
+        if p.player_id == player_id {
+            return marrow.bulk_share_eval(
+                st.server.policy,
+                st.denied_dims.view_of(),
+                st.denied_rects.view_of(),
+                p.dim,
+                p.cx,
+                p.cz,
+                dim,
+                cx,
+                cz,
+            )
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bn_dispatch_with_state(
+    mut st: BulkNetState,
+    diag_ring_addr: u64,
+    side: u8,
+    mod_slot: u32,
+    mod_hash: u64,
+    local_sender_ok: bool,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if st.rx_ring_addr != 0u64 {
+        let _dr: u32 = bn_drain_rx_in(mut st, diag_ring_addr)
+    }
+    let is_srv: bool = side == MBN1_SIDE_SERVER
+    if op == marrow.OP_NET_BULK_SUBSCRIBE {
+        let channel: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let accept: bool = in_bytes[4u64] == 1u8
+        let (ok, changed): (bool, bool) = if is_srv {
+            bn_side_subscribe(mut st.server, mod_hash, channel, accept)
+        } else {
+            bn_side_subscribe(mut st.client, mod_hash, channel, accept)
+        }
+        if ok && accept {
+            bn_record_slot_hash(mut st, mod_slot, mod_hash)
+        }
+        if changed {
+            bn_queue_subscribe(mut st, side, mod_hash, channel, accept)
+            let _fl: u64 = bn_flush_ctrl_in(mut st)
+        }
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_NET_PEER_HAS_CHANNEL {
+        let peer_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let channel: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let has: bool = if is_srv {
+            peer_id != 0u32 && bn_side_peer_has(st.server, peer_id, mod_hash, channel)
+        } else {
+            peer_id == 0u32 && bn_side_peer_has(st.client, 0u32, mod_hash, channel)
+        }
+        return svc_reply_bool(out_ptr, out_cap, has)
+    }
+    if op == marrow.OP_NET_BULK_SEND_PLAYER {
+        let player_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let channel: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let priority: u8 = in_bytes[8u64]
+        let flags: u32 = wire.get_u32_le(in_bytes, 12u64)
+        let data: [u8] = in_bytes[20u64..in_bytes.len()]
+        let id: u64 = bn_send_in(mut st, MBN1_SIDE_SERVER, mod_slot, mod_hash, player_id, channel, priority, flags, data)
+        return svc_reply_u64(out_ptr, out_cap, id)
+    }
+    if op == marrow.OP_NET_BULK_SEND_SERVER {
+        if !local_sender_ok {
+            return svc_reply_u64(out_ptr, out_cap, 0u64)
+        }
+        let channel: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let priority: u8 = in_bytes[4u64]
+        let flags: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let data: [u8] = in_bytes[16u64..in_bytes.len()]
+        let id: u64 = bn_send_in(mut st, MBN1_SIDE_CLIENT, mod_slot, mod_hash, 0u32, channel, priority, flags, data)
+        return svc_reply_u64(out_ptr, out_cap, id)
+    }
+    if op == marrow.OP_NET_BULK_CANCEL {
+        let id: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let matched: bool = if id == 0u64 {
+            if is_srv {
+                bn_side_remove_all_active_tx_for_mod(mut st.server, mod_hash)
+            } else {
+                bn_side_remove_all_active_tx_for_mod(mut st.client, mod_hash)
+            }
+        } else if is_srv {
+            bn_side_remove_active_tx(mut st.server, mod_hash, id)
+        } else {
+            bn_side_remove_active_tx(mut st.client, mod_hash, id)
+        }
+        let send_ctrl: bool = matched || (id == 0u64 && (if is_srv {
+            bn_side_has_any_local_sub(st.server, mod_hash)
+        } else {
+            bn_side_has_any_local_sub(st.client, mod_hash)
+        }))
+        if send_ctrl {
+            bn_queue_cancel(mut st, side, mod_hash, id)
+            let _fl: u64 = bn_flush_ctrl_in(mut st)
+        }
+        return svc_reply_bool(out_ptr, out_cap, matched)
+    }
+    if op == marrow.OP_NET_BULK_POLL {
+        let max_n: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        return if is_srv {
+            bn_side_poll_into(mut st.server, mod_hash, max_n, out_ptr, out_cap)
+        } else {
+            bn_side_poll_into(mut st.client, mod_hash, max_n, out_ptr, out_cap)
+        }
+    }
+    if op == marrow.OP_NET_BULK_TAKE {
+        let id: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let max_bytes: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        return if is_srv {
+            bn_side_take_into(mut st.server, mod_hash, id, max_bytes, out_ptr, out_cap)
+        } else {
+            bn_side_take_into(mut st.client, mod_hash, id, max_bytes, out_ptr, out_cap)
+        }
+    }
+    if op == marrow.OP_NET_LINK_STATS {
+        let peer_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let stats: marrow.NetLinkStats = if is_srv {
+            if peer_id == 0u32 { marrow.net_link_stats_empty() } else { bn_side_link_stats(st.server, peer_id) }
+        } else if peer_id == 0u32 {
+            bn_side_link_stats(st.client, 0u32)
+        } else {
+            marrow.net_link_stats_empty()
+        }
+        let out_buf: [u8; 32] = [0u8; 32]
+        let _ok: bool = marrow.encode_net_link_stats(mut out_buf, stats)
+        return svc_reply_bytes(out_ptr, out_cap, out_buf)
+    }
+    if op == marrow.OP_NET_BULK_POLICY {
+        let pol: marrow.BulkPolicy = if is_srv {
+            bn_side_effective_policy(st.server, mod_hash)
+        } else {
+            st.client.policy
+        }
+        let out_buf: [u8; 32] = [0u8; 32]
+        let _ok: bool = marrow.encode_bulk_policy(mut out_buf, pol)
+        return svc_reply_bytes(out_ptr, out_cap, out_buf)
+    }
+    if op == marrow.OP_NET_SHARE_ALLOWED {
+        let player_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let dim: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let cx: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let cz: i32 = wire.get_i32_le(in_bytes, 12u64)
+        return svc_reply_bool(out_ptr, out_cap, bn_share_allowed_in(st, player_id, dim, cx, cz))
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn bn_validate_req(op: u32, in_bytes: [u8], out_cap: u32) -> i32 {
+    if op == marrow.OP_NET_BULK_SUBSCRIBE {
+        if in_bytes.len() != 5u64 || in_bytes[4u64] > 1u8 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_NET_PEER_HAS_CHANNEL {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_NET_BULK_SEND_PLAYER {
+        if in_bytes.len() < marrow.BULK_SEND_PLAYER_HDR_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let plen: u64 = wire.get_u32_le(in_bytes, 16u64).to_u64()
+        if in_bytes.len() - marrow.BULK_SEND_PLAYER_HDR_WIRE_BYTES != plen { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_NET_BULK_SEND_SERVER {
+        if in_bytes.len() < marrow.BULK_SEND_SERVER_HDR_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let plen: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+        if in_bytes.len() - marrow.BULK_SEND_SERVER_HDR_WIRE_BYTES != plen { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_NET_BULK_CANCEL {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_NET_BULK_POLL {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_NET_BULK_TAKE {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_NET_LINK_STATS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.NET_LINK_STATS_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_NET_BULK_POLICY {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.BULK_POLICY_WIRE_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if op == marrow.OP_NET_SHARE_ALLOWED {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        return abi_vtable.SVC_ERR_OK
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn bn_dispatch_on_bridge(
+    mut b: HostBridge,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    let side: u8 = bn_active_side(b)
+    // Enforce strict side gating on server-only and client-only bulk opcodes.
+    if op == marrow.OP_NET_BULK_SEND_PLAYER || op == marrow.OP_NET_SHARE_ALLOWED {
+        if side != MBN1_SIDE_SERVER || (b.sim.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+    } else if op == marrow.OP_NET_BULK_SEND_SERVER {
+        if side != MBN1_SIDE_CLIENT {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+    }
+    // Zero-alloc fast path for read/cancel/send ops when bulk net has never been initialized.
+    if b.bulk_net is .None && op != marrow.OP_NET_BULK_SUBSCRIBE {
+        if op == marrow.OP_NET_PEER_HAS_CHANNEL
+            || op == marrow.OP_NET_BULK_CANCEL
+            || op == marrow.OP_NET_SHARE_ALLOWED
+        {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        if op == marrow.OP_NET_BULK_SEND_PLAYER || op == marrow.OP_NET_BULK_SEND_SERVER {
+            return svc_reply_u64(out_ptr, out_cap, 0u64)
+        }
+        if op == marrow.OP_NET_BULK_POLL {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        if op == marrow.OP_NET_BULK_TAKE {
+            return bn_reply_take_status(out_ptr, out_cap, marrow.BULK_TAKE_MISSING)
+        }
+        if op == marrow.OP_NET_LINK_STATS {
+            let out_buf: [u8; 32] = [0u8; 32]
+            return svc_reply_bytes(out_ptr, out_cap, out_buf)
+        }
+        if op == marrow.OP_NET_BULK_POLICY {
+            let out_buf: [u8; 32] = [0u8; 32]
+            let _ok: bool = marrow.encode_bulk_policy(mut out_buf, marrow.bulk_policy_default())
+            return svc_reply_bytes(out_ptr, out_cap, out_buf)
+        }
+    }
+    let mod_hash: u64 = bn_resolve_mod_hash(b, mod_slot)
+    let diag: u64 = b.diag_ring_addr
+    // Match #327: refuse live client bulk_send_server before the local player is in a world.
+    let local_sender_ok: bool = b.is_headless_sim || rt_net_local_sender_id(b) != 0u32
+    let bx: std.Box<BulkNetState> = bn_ensure_box(mut b)
+    let sl: [BulkNetState] = std.Box.view_of_mut<BulkNetState>(mut bx)
+    let rc: i32 = bn_dispatch_with_state(
+        mut sl[0u64],
+        diag,
+        side,
+        mod_slot,
+        mod_hash,
+        local_sender_ok,
+        op,
+        in_bytes,
+        out_ptr,
+        out_cap,
+    )
+    b.bulk_net = .Some(move bx)
+    rc
+}
+
+/// Dispatches `SVC_NET` bulk opcodes (`OP_NET_BULK_SUBSCRIBE..=OP_NET_SHARE_ALLOWED`).
+pub fn svc_dispatch_net_bulk(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let vrc: i32 = bn_validate_req(op, in_bytes, out_cap)
+    if vrc != abi_vtable.SVC_ERR_OK {
+        return vrc
+    }
+    if out_cap > 0u32 && out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    bn_dispatch_on_bridge(mut b_sl[0u64], mod_slot, op, in_bytes, out_ptr, out_cap)
+}

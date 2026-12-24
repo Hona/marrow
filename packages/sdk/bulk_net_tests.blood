@@ -1,0 +1,387 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn bn369_codec_zero_alloc() -> bool {
+    let ev: BulkEvent = BulkEvent {
+        id: 0x4000_0000_0000_002Au64,
+        peer_id: 77u32,
+        channel: 0xCAFE_BABEu32,
+        kind: BULK_EVENT_TX_DONE,
+        status: BULK_STATUS_POLICY_DENIED,
+        reserved: 0x1234u16,
+        len: 4_194_304u32,
+    }
+    let eb: [u8; 24] = [0u8; 24]
+    let es: [u8; 23] = [0u8; 23]
+    if encode_bulk_event(mut es, ev) { return false }
+    if decode_bulk_event(es) is .Some(_) { return false }
+    if !encode_bulk_event(mut eb, ev) { return false }
+    if decode_bulk_event(eb) != .Some(ev) { return false }
+
+    let ls: NetLinkStats = NetLinkStats {
+        queued_bytes: 0x0001_0002_0003_0004u64,
+        bytes_before_unwritable: 65536u64,
+        rate_bps: 1_048_576u32,
+        limit_bps: BULK_DEFAULT_PLAYER_BPS,
+        active_streams: 3u32,
+        flags: NET_LINK_FLAG_WRITABLE | NET_LINK_FLAG_MEMORY_LOCAL | NET_LINK_FLAG_BULK_PEER,
+    }
+    let lb: [u8; 32] = [0u8; 32]
+    let lshort: [u8; 31] = [0u8; 31]
+    if encode_net_link_stats(mut lshort, ls) { return false }
+    if decode_net_link_stats(lshort) is .Some(_) { return false }
+    if !encode_net_link_stats(mut lb, ls) { return false }
+    if decode_net_link_stats(lb) != .Some(ls) { return false }
+
+    let pol: BulkPolicy = bulk_policy_default()
+    let pb: [u8; 32] = [0u8; 32]
+    if encode_bulk_policy(mut lshort, pol) { return false }
+    if decode_bulk_policy(lshort) is .Some(_) { return false }
+    if !encode_bulk_policy(mut pb, pol) { return false }
+    if decode_bulk_policy(pb) != .Some(pol) { return false }
+
+    let dims: [i32; 1] = [-1i32]
+    let rects: [BulkDeniedRect; 1] = [BulkDeniedRect {
+        all_dims: false,
+        dim: 0i32,
+        min_cx: -5i32,
+        min_cz: -5i32,
+        max_cx: 5i32,
+        max_cz: 5i32,
+    }]
+    if !bulk_share_eval(pol, dims, rects, 0i32, 0i32, 0i32, 0i32, 256i32, -256i32) { return false }
+    if bulk_share_eval(pol, dims, rects, 0i32, 0i32, 0i32, 0i32, 257i32, 0i32) { return false }
+    if bulk_share_eval(pol, dims, rects, 0i32, 0i32, 0i32, 0i32, 5i32, -5i32) { return false }
+    if bulk_share_eval(pol, dims, rects, -1i32, 0i32, 0i32, -1i32, 0i32, 0i32) { return false }
+    // Extreme i32 coordinates must not overflow.
+    if bulk_share_eval(pol, dims, rects, 0i32, std.i32.MIN, 0i32, 0i32, std.i32.MAX, 0i32) { return false }
+    if !bulk_share_eval(pol, dims, rects, 0i32, std.i32.MIN, std.i32.MAX, 0i32, std.i32.MIN + 10i32, std.i32.MAX - 10i32) {
+        return false
+    }
+    if !is_reserved_bulk_channel_hash(channel_hash("marrow:bulk")) { return false }
+    if is_reserved_bulk_channel_hash(channel_hash("marrow:raw")) { return false }
+    true
+}
+
+test "issue_369_bulk_net_codecs_and_share_eval_zero_alloc" {
+    assert bn369_codec_zero_alloc()
+    assert OP_NET_BULK_SUBSCRIBE == 0x0305u32
+    assert OP_NET_PEER_HAS_CHANNEL == 0x0306u32
+    assert OP_NET_BULK_SEND_PLAYER == 0x0307u32
+    assert OP_NET_BULK_SEND_SERVER == 0x0308u32
+    assert OP_NET_BULK_CANCEL == 0x0309u32
+    assert OP_NET_BULK_POLL == 0x030Au32
+    assert OP_NET_BULK_TAKE == 0x030Bu32
+    assert OP_NET_LINK_STATS == 0x030Cu32
+    assert OP_NET_BULK_POLICY == 0x030Du32
+    assert OP_NET_SHARE_ALLOWED == 0x030Eu32
+    assert op_count_for_service(abi_vtable.SVC_NET) == 14u32
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x0169688CC992D764u64)
+    assert is_compatible_sdk_schema_hash(0xA948C1F3E0C4EE92u64)
+    assert is_compatible_sdk_schema_hash(0xE9C0C37F0C3634E2u64)
+}
+
+test "issue_369_sim_host_bulk_net_lifecycle_and_policy" {
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+
+    let reserved: u64 = channel_hash("marrow:bulk")
+    provide { SimHost(s) } {
+        // Reserved marrow:bulk cannot be spoofed via Net.send_*.
+        assert !Net.send_server(reserved, "x")
+        assert !Net.send_player(1u32, reserved, "x")
+        assert !Net.send_tracking(0i32, 0i32, 0i32, reserved, "x")
+
+        assert Net.bulk_policy() == bulk_policy_default()
+        assert !Net.peer_has_channel(7u32, 10u32)
+        assert Net.bulk_send_player(7u32, 10u32, 0u8, 0u32, "hello") == 0u64
+        assert Net.bulk_send_player(0u32, 10u32, 0u8, 0u32, "hello") == 0u64
+        assert Net.bulk_send_server(10u32, 0u8, 0u32, "hello") == 0u64
+
+        // Subscribe up to 256 channels per mod; 257th rejected.
+        let c: u32 = 0u32
+        while c < 256u32 {
+            assert Net.bulk_subscribe(c, true)
+            c += 1u32
+        }
+        assert Net.bulk_subscribe(10u32, true)
+        assert !Net.bulk_subscribe(256u32, true)
+        assert Net.bulk_subscribe(255u32, false)
+        assert Net.bulk_subscribe(256u32, true)
+    }
+    assert sim_bulk_is_subscribed(s, 10u32)
+    assert !sim_bulk_is_subscribed(s, 255u32)
+
+    sim_bulk_set_peer_channel(s, 7u32, 10u32, true)
+    sim_bulk_set_peer_channel(s, 0u32, 10u32, true)
+
+    let id1: u64 = 0u64
+    let id2: u64 = 0u64
+    let id3: u64 = 0u64
+    provide { SimHost(s) } {
+        assert Net.peer_has_channel(7u32, 10u32)
+        assert Net.peer_has_channel(0u32, 10u32)
+        // Unknown flag rejected.
+        assert Net.bulk_send_player(7u32, 10u32, 5u8, 2u32, "bad") == 0u64
+        // Oversized C2S rejected.
+        let big_c2s: Vec<u8> = Vec.filled<u8>(BULK_MAX_C2S_BYTES.to_u64() + 1u64, 1u8)
+        assert Net.bulk_send_server(10u32, 0u8, 0u32, big_c2s.view_of()) == 0u64
+
+        id1 = Net.bulk_send_player(7u32, 10u32, 1u8, BULK_FLAG_CANCEL_ON_DIM, "dim-scoped")
+        id2 = Net.bulk_send_player(7u32, 10u32, 2u8, 0u32, "keep-me")
+        id3 = Net.bulk_send_server(10u32, 0u8, 0u32, "req")
+        assert id1 != 0u64 && id2 != 0u64 && id3 != 0u64
+
+        let st7: NetLinkStats = Net.link_stats(7u32)
+        assert st7.queued_bytes == 17u64 && st7.active_streams == 2u32
+        assert (st7.flags & NET_LINK_FLAG_BULK_PEER) != 0u32
+    }
+    assert sim_bulk_queued_tx_count(s) == 3u64
+    assert sim_bulk_change_peer_dim(s, 7u32, -1i32) == 1u32
+    assert sim_bulk_complete_tx(s, id2, BULK_STATUS_OK)
+    assert sim_bulk_push_rx(s, 7u32, 255u32, "unsub") == 0u64
+    let rx_id: u64 = sim_bulk_push_rx(s, 7u32, 10u32, "payload-9")
+    assert rx_id != 0u64
+    let rx_empty: u64 = sim_bulk_push_rx(s, 0u32, 10u32, "")
+    assert rx_empty != 0u64
+
+    provide { SimHost(s) } {
+        assert Net.bulk_cancel(id3)
+        assert !Net.bulk_cancel(id3)
+        let evs: [BulkEvent; 8] = [bulk_event_empty(); 8]
+        let n: u32 = Net.bulk_poll(mut evs)
+        assert n == 5u32
+        assert evs[0u64].id == id1 && evs[0u64].kind == BULK_EVENT_TX_DONE && evs[0u64].status == BULK_STATUS_CANCELLED
+        assert evs[1u64].id == id2 && evs[1u64].kind == BULK_EVENT_TX_DONE && evs[1u64].status == BULK_STATUS_OK
+        assert evs[2u64].id == rx_id && evs[2u64].kind == BULK_EVENT_RX_READY && evs[2u64].len == 9u32
+        assert evs[3u64].id == rx_empty && evs[3u64].kind == BULK_EVENT_RX_READY && evs[3u64].len == 0u32
+        assert evs[4u64].id == id3 && evs[4u64].status == BULK_STATUS_CANCELLED
+
+        // bulk_take: too small (-4) keeps payload; exact copies and frees; repeat is -1.
+        let tiny: [u8; 4] = [0u8; 4]
+        assert Net.bulk_take(rx_id, mut tiny) == BULK_TAKE_TOO_SMALL
+        let buf: [u8; 16] = [0u8; 16]
+        assert Net.bulk_take(rx_id, mut buf) == 9i64
+        assert std.bytes.eq(buf[0u64..9u64], "payload-9")
+        assert Net.bulk_take(rx_id, mut buf) == BULK_TAKE_MISSING
+        let zero: [u8; 0] = []
+        assert Net.bulk_take(rx_empty, mut zero) == 0i64
+        assert Net.bulk_take(rx_empty, mut zero) == BULK_TAKE_MISSING
+
+        // Cancel-all (id == 0).
+        let _a: u64 = Net.bulk_send_player(7u32, 10u32, 0u8, 0u32, "a")
+        let _b: u64 = Net.bulk_send_player(7u32, 10u32, 0u8, 0u32, "b")
+        assert Net.bulk_cancel(0u64)
+        assert !Net.bulk_cancel(0u64)
+    }
+
+    // Cooperative share_allowed + side caps.
+    sim_bulk_set_player_pos(s, 7u32, 0i32, 10i32, 20i32)
+    sim_bulk_add_denied_dim(s, 1i32)
+    sim_bulk_add_denied_rect(s, BulkDeniedRect {
+        all_dims: false, dim: 0i32, min_cx: 15i32, min_cz: 25i32, max_cx: 12i32, max_cz: 22i32,
+    })
+    provide { SimHost(s) } {
+        assert Net.share_allowed(7u32, 0i32, 10i32, 20i32)
+        assert !Net.share_allowed(7u32, 0i32, 13i32, 23i32)
+        assert !Net.share_allowed(7u32, -1i32, 10i32, 20i32)
+        assert !Net.share_allowed(99u32, 0i32, 10i32, 20i32)
+        assert !Net.share_allowed(0u32, 0i32, 10i32, 20i32)
+    }
+    sim_bulk_set_player_pos(s, 7u32, 1i32, 0i32, 0i32)
+    provide { SimHost(s) } {
+        assert !Net.share_allowed(7u32, 1i32, 0i32, 0i32)
+    }
+    // Client-only host_caps_mask blocks server-only calls; server-only blocks bulk_send_server.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+    })
+    provide { SimHost(s) } {
+        assert Net.bulk_send_player(7u32, 10u32, 0u8, 0u32, "x") == 0u64
+        assert !Net.share_allowed(7u32, 0i32, 0i32, 0i32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_UI)
+    })
+    provide { SimHost(s) } {
+        assert Net.bulk_send_server(10u32, 0u8, 0u32, "x") == 0u64
+    }
+}
+
+priv struct Bn369MockState {
+    priv calls: u32
+    priv denied: u32
+    priv last_op: u32
+    priv take_mode: u32 // 0=ok("xyz"), 1=too_small(-4), 2=missing(-1), 3=status_only_poison
+}
+
+priv layer Bn369MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Bn369MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        if code == abi_vtable.SVC_ERR_DENIED {
+            std.sync.Shared.with_mutex<Bn369MockState, ()>(ms, |mut st: Bn369MockState| {
+                st.denied += 1u32
+            })
+        }
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_NET
+        let tmode: u32 = std.sync.Shared.with_mutex<Bn369MockState, u32>(ms, |mut st: Bn369MockState| -> u32 {
+            st.calls += 1u32
+            st.last_op = op
+            st.take_mode
+        })
+        if op == OP_NET_BULK_SUBSCRIBE {
+            assert in_bytes.len() == 5u64
+            assert wire.get_u32_le(in_bytes, 0u64) == 42u32 && in_bytes[4u64] == 1u8
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if op == OP_NET_PEER_HAS_CHANNEL {
+            assert in_bytes.len() == 8u64
+            out_buf[0u64] = if wire.get_u32_le(in_bytes, 0u64) == 9u32 && wire.get_u32_le(in_bytes, 4u64) == 42u32 { 1u8 } else { 0u8 }
+            return 1i32
+        }
+        if op == OP_NET_BULK_SEND_PLAYER {
+            assert in_bytes.len() == 23u64
+            assert wire.get_u32_le(in_bytes, 0u64) == 9u32
+            assert wire.get_u32_le(in_bytes, 4u64) == 42u32
+            assert in_bytes[8u64] == 7u8
+            assert wire.get_u32_le(in_bytes, 12u64) == BULK_FLAG_CANCEL_ON_DIM
+            assert wire.get_u32_le(in_bytes, 16u64) == 3u32
+            assert std.bytes.eq(in_bytes[20u64..23u64], "abc")
+            wire.put_u64_le(mut out_buf, 0u64, 101u64)
+            return 8i32
+        }
+        if op == OP_NET_BULK_SEND_SERVER {
+            assert in_bytes.len() == 18u64
+            assert wire.get_u32_le(in_bytes, 0u64) == 42u32
+            assert in_bytes[4u64] == 2u8
+            assert wire.get_u32_le(in_bytes, 8u64) == 0u32
+            assert wire.get_u32_le(in_bytes, 12u64) == 2u32
+            assert std.bytes.eq(in_bytes[16u64..18u64], "hi")
+            wire.put_u64_le(mut out_buf, 0u64, 202u64)
+            return 8i32
+        }
+        if op == OP_NET_BULK_CANCEL {
+            assert in_bytes.len() == 8u64 && wire.get_u64_le(in_bytes, 0u64) == 101u64
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if op == OP_NET_BULK_POLL {
+            assert in_bytes.len() == 4u64
+            wire.put_u32_le(mut out_buf, 0u64, 1u32)
+            let ev: BulkEvent = BulkEvent { id: 55u64, peer_id: 9u32, channel: 42u32, kind: BULK_EVENT_RX_READY, status: BULK_STATUS_OK, reserved: 0u16, len: 3u32 }
+            assert encode_bulk_event(mut out_buf[4u64..28u64], ev)
+            return 28i32
+        }
+        if op == OP_NET_BULK_TAKE {
+            assert in_bytes.len() == 12u64 && wire.get_u64_le(in_bytes, 0u64) == 55u64
+            if tmode == 1u32 {
+                wire.put_i64_le(mut out_buf, 0u64, BULK_TAKE_TOO_SMALL)
+                wire.put_u32_le(mut out_buf, 8u64, 0u32)
+                return 12i32
+            }
+            if tmode == 2u32 {
+                wire.put_i64_le(mut out_buf, 0u64, BULK_TAKE_MISSING)
+                wire.put_u32_le(mut out_buf, 8u64, 0u32)
+                return 12i32
+            }
+            if tmode == 3u32 {
+                return 0i32
+            }
+            wire.put_i64_le(mut out_buf, 0u64, 3i64)
+            wire.put_u32_le(mut out_buf, 8u64, 3u32)
+            out_buf[12u64] = 120u8
+            out_buf[13u64] = 121u8
+            out_buf[14u64] = 122u8
+            return 15i32
+        }
+        if op == OP_NET_LINK_STATS {
+            assert in_bytes.len() == 4u64
+            let ls: NetLinkStats = NetLinkStats { queued_bytes: 12u64, bytes_before_unwritable: 34u64, rate_bps: 56u32, limit_bps: 78u32, active_streams: 1u32, flags: NET_LINK_FLAG_WRITABLE }
+            assert encode_net_link_stats(mut out_buf, ls)
+            return 32i32
+        }
+        if op == OP_NET_BULK_POLICY {
+            assert in_bytes.len() == 0u64
+            assert encode_bulk_policy(mut out_buf, bulk_policy_default())
+            return 32i32
+        }
+        if op == OP_NET_SHARE_ALLOWED {
+            assert in_bytes.len() == 16u64
+            assert wire.get_u32_le(in_bytes, 0u64) == 9u32
+            assert wire.get_i32_le(in_bytes, 4u64) == -1i32
+            assert wire.get_i32_le(in_bytes, 8u64) == -3i32
+            assert wire.get_i32_le(in_bytes, 12u64) == 4i32
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bn369_bmod_zero_alloc(ctx: VtableCallCtx) -> bool needs { VtableInvoker } {
+    provide { Net = BmodNetLayer(ctx) } {
+        if !Net.bulk_subscribe(42u32, true) { return false }
+        if !Net.peer_has_channel(9u32, 42u32) { return false }
+        if !Net.bulk_cancel(101u64) { return false }
+        let evs: [BulkEvent; 4] = [bulk_event_empty(); 4]
+        if Net.bulk_poll(mut evs) != 1u32 || evs[0u64].id != 55u64 { return false }
+        let buf: [u8; 8] = [0u8; 8]
+        if Net.bulk_take(55u64, mut buf) != 3i64 { return false }
+        if !std.bytes.eq(buf[0u64..3u64], "xyz") { return false }
+        if Net.link_stats(9u32).queued_bytes != 12u64 { return false }
+        if Net.bulk_policy() != bulk_policy_default() { return false }
+        if !Net.share_allowed(9u32, -1i32, -3i32, 4i32) { return false }
+        true
+    }
+}
+
+test "issue_369_bmod_net_layer_bulk_wire_and_zero_alloc" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_NET)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms: std.sync.Shared<std.sync.Mutex<Bn369MockState>> = std.sync.Shared.new_mutex<Bn369MockState>(
+        Bn369MockState { calls: 0u32, denied: 0u32, last_op: 0u32, take_mode: 0u32 }
+    )
+    defer std.sync.Shared.release_mutex<Bn369MockState>(move ms)
+    provide { VtableInvoker = Bn369MockInvoker(ms) } {
+        assert bn369_bmod_zero_alloc(ctx)
+        provide { Net = BmodNetLayer(ctx) } {
+            assert Net.bulk_send_player(9u32, 42u32, 7u8, BULK_FLAG_CANCEL_ON_DIM, "abc") == 101u64
+            assert Net.bulk_send_server(42u32, 2u8, 0u32, "hi") == 202u64
+            let buf: [u8; 8] = [0u8; 8]
+            std.sync.Shared.with_mutex<Bn369MockState, ()>(ms, |mut st: Bn369MockState| { st.take_mode = 1u32 })
+            assert Net.bulk_take(55u64, mut buf) == BULK_TAKE_TOO_SMALL
+            std.sync.Shared.with_mutex<Bn369MockState, ()>(ms, |mut st: Bn369MockState| { st.take_mode = 2u32 })
+            assert Net.bulk_take(55u64, mut buf) == BULK_TAKE_MISSING
+            std.sync.Shared.with_mutex<Bn369MockState, ()>(ms, |mut st: Bn369MockState| { st.take_mode = 3u32 })
+            assert Net.bulk_take(55u64, mut buf) == BULK_TAKE_MISSING
+            // Oversized C2S short-circuits without invoking vtable.
+            let before_big: u32 = std.sync.Shared.with_mutex<Bn369MockState, u32>(ms, |mut st: Bn369MockState| -> u32 { st.calls })
+            let big: Vec<u8> = Vec.filled<u8>(BULK_MAX_C2S_BYTES.to_u64() + 1u64, 0u8)
+            assert Net.bulk_send_server(42u32, 0u8, 0u32, big.view_of()) == 0u64
+            let after_big: u32 = std.sync.Shared.with_mutex<Bn369MockState, u32>(ms, |mut st: Bn369MockState| -> u32 { st.calls })
+            assert before_big == after_big
+        }
+        let before: u32 = std.sync.Shared.with_mutex<Bn369MockState, u32>(ms, |mut st: Bn369MockState| -> u32 { st.calls })
+        provide { Net = BmodNetLayer(ctx_no) } {
+            let evs: [BulkEvent; 2] = [bulk_event_empty(); 2]
+            let buf: [u8; 4] = [0u8; 4]
+            assert !Net.bulk_subscribe(1u32, true)
+            assert !Net.peer_has_channel(0u32, 1u32)
+            assert Net.bulk_send_player(1u32, 1u32, 0u8, 0u32, "a") == 0u64
+            assert Net.bulk_send_server(1u32, 0u8, 0u32, "a") == 0u64
+            assert !Net.bulk_cancel(0u64)
+            assert Net.bulk_poll(mut evs) == 0u32
+            assert Net.bulk_take(1u64, mut buf) == BULK_TAKE_MISSING
+            assert Net.link_stats(0u32) == net_link_stats_empty()
+            assert Net.bulk_policy() == bulk_policy_empty()
+            assert !Net.share_allowed(1u32, 0i32, 0i32, 0i32)
+        }
+        let after: u32 = std.sync.Shared.with_mutex<Bn369MockState, u32>(ms, |mut st: Bn369MockState| -> u32 { st.calls })
+        assert before == after
+    }
+    assert std.sync.Shared.with_mutex<Bn369MockState, u32>(ms, |mut st: Bn369MockState| -> u32 { st.denied }) == 10u32
+}

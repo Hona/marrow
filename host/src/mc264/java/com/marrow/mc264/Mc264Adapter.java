@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.BulkNetScheduler;
 import com.marrow.hostcore.ChunkIngestBridge;
 import com.marrow.hostcore.ChunkIngestQueue;
 import com.marrow.hostcore.ClientText;
@@ -372,6 +373,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final byte[] mirrorBatchBuf = new byte[64 * 1024];
     /** Does {@code WorldWrite.act}; server thread only. */
     private final WorldActs acts;
+    /** Server-safe {@code marrow:bulk} ({@code MBL1}) bridge with isolated server/client schedulers. */
+    private final Mc264BulkNet bulkNet;
     /** What is around the local player on another's server; client thread only. */
     private final SenseFeed clientSenses = new SenseFeed();
     private final byte[] serverInvBuf = new byte[PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES];
@@ -624,6 +627,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.worldBridge = this.runtime.isDedicatedServer() ? null : new RenderpearlWorldBridge();
         this.clientRecipes = this.runtime.isDedicatedServer() ? null : new Mc264ClientRecipes();
         this.acts = new WorldActs(this.runtime);
+        this.bulkNet = new Mc264BulkNet(this.runtime);
         this.stackSerializer = new Mc264StackSerializer(
             this::resolveRegistryAccess,
             this::resolveItemByHash,
@@ -637,6 +641,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public HostCoreRuntime runtime() {
         return runtime;
+    }
+
+    public Mc264BulkNet bulkNet() {
+        return bulkNet;
     }
 
     /** Returns the canonical {@code Renderpearl} / {@code MRHI} world-render bridge, or null on a dedicated server. */
@@ -864,6 +872,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setServerCommandListener(null);
         runtime.setClientCommandListener(null);
         audio.shutdown();
+        bulkNet.shutdown();
         if (!runtime.isDedicatedServer() && runtime.isAgentEnabled()) {
             Mc264AgentDriver.reset(true);
             runtime.inputNormalizer().setKeyModsMask(0);
@@ -5646,6 +5655,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         // mods seeing confirmed >= sent also observe reverted/updated block state on this tick.
         ad.syncClientBlockAcks(mc);
         ad.syncPerfAccelHooks();
+        ad.bulkNet.onClientTickBefore(
+            ad.currentClientConnection(),
+            mc.level != null,
+            mc.level != null ? dimensionId(asLevel(mc.level)) : 0
+        );
         int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
         ad.dispatchPerfHooksOnTick();
         if (remoteOnly && ad.activeRemoteServerDir != null
@@ -5667,6 +5681,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264ScreenText.syncMirror(mc, ad.runtime, ad.marrowScreenOpen);
         }
         ad.audio.drainAfterTick(mc);
+        ad.bulkNet.onClientTickAfter(ad.currentClientConnection());
         if (ad.runtime.isInitialized()
             && ad.server == null
             && mc.level != null
@@ -6605,6 +6620,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             lod.onWorldChanged(ad.runtime);
         }
         ad.audio.onWorldClosed();
+        ad.bulkNet.onClientDisconnect();
         if (ad.runtime.isAgentEnabled()) {
             Mc264AgentDriver.reset(false);
             ad.runtime.inputNormalizer().setKeyModsMask(0);
@@ -9239,6 +9255,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.acts.stop(srv);
             }
             ad.drainServerChunkIngest(srv);
+            ad.bulkNet.onServerTickBefore(srv);
         }
         ad.runtime.onServerTick(srv);
         if (ad.runtime.isInitialized()) {
@@ -9257,6 +9274,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (ad.runtime.redstoneActionRingAddress() != 0L) {
                 ad.drainRedstoneActions();
             }
+            ad.bulkNet.onServerTickAfter(srv);
             ad.syncServerWorldProbes();
             if (ad.runtime.isAgentEnabled()) {
                 Mc264ServerState.publish(srv, ad.runtime);
@@ -9359,6 +9377,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.pendingHandshakes.clear();
             ad.transientToMcId.clear();
             ad.acts.stop(srv);
+            ad.bulkNet.onServerStop();
             EntityMoves.stop(srv);
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();
@@ -9591,6 +9610,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (v.ok()) {
                 if (player != null) {
                     ad.pendingHandshakes.remove(player.getUUID());
+                    ad.bulkNet.onServerSawMarrowClient(player);
                 }
             } else {
                 ad.runtime.diagnostics().warn(v.code(), v.message());
@@ -9610,6 +9630,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 "Rejected oversized inbound C2S payload channel='" + channel
                     + "' len=" + data.length + " max=" + MarrowPayload.MAX_C2S_PAYLOAD_BYTES
             );
+            return true;
+        }
+        if (BulkNetScheduler.CHANNEL.equals(channel)) {
+            ad.bulkNet.onServerPayload(player, data);
             return true;
         }
         long senderId = player != null ? Integer.toUnsignedLong(player.getId()) : 0L;
@@ -9688,6 +9712,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return netConn != null && netConn.isMemoryConnection();
         }
     };
+
+    private Connection currentClientConnection() {
+        Minecraft mc = this.client;
+        ClientPacketListener conn = mc != null ? mc.getConnection() : null;
+        return conn != null ? conn.getConnection() : null;
+    }
 
     private static byte[] copyPayloadSlice(byte[] payload, int off, int len) {
         return (off == 0 && len == payload.length)
@@ -9934,6 +9964,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     new MarrowPayload(MarrowPayload.typeFor(VersionPolicy.HANDSHAKE_CHANNEL), reply)
                 ));
             }
+            ad.bulkNet.onClientSawMarrowServer(ad.currentClientConnection());
             return true;
         }
         if (data.length > MarrowPayload.MAX_PAYLOAD_BYTES) {
@@ -9942,6 +9973,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 "Rejected oversized inbound S2C payload channel='" + channel
                     + "' len=" + data.length + " max=" + MarrowPayload.MAX_PAYLOAD_BYTES
             );
+            return true;
+        }
+        if (BulkNetScheduler.CHANNEL.equals(channel)) {
+            ad.bulkNet.onClientPayload(ad.currentClientConnection(), data);
             return true;
         }
         if (!ad.runtime.decodeAndEnqueueRemotePayload(true, 0L, channel, data)) {
@@ -10113,6 +10148,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.serverPlayerInvGens.remove(eidKey);
             ad.serverItemDetails.removePlayer(eid, ad.runtime);
             ad.runtime.playerInvSync().removePlayer(eid);
+            ad.bulkNet.onPlayerLeave(player);
         }
         // Dismount before PlayerList.remove saves playerdata or applies UNLOADED_WITH_PLAYER so a
         // non-saveable MarrowEntity (even nested under a saveable root vehicle) is never written

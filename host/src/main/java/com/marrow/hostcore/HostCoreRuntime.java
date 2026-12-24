@@ -288,6 +288,21 @@ public final class HostCoreRuntime {
     public static final long GPU_META_RING_CAPACITY = 64L * 1024L;
 
     /**
+     * Native config key publishing the lazy off-heap bulk-net outbound ({@code MBN1}, native to JVM)
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_BULK_NET_TX_RING = "marrow.bulk_net_tx_ring";
+
+    /**
+     * Native config key publishing the lazy off-heap bulk-net inbound ({@code MBN1}, JVM to native)
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_BULK_NET_RX_RING = "marrow.bulk_net_rx_ring";
+
+    /** Circular data byte capacity of each lazy off-heap bulk-net ring ({@code 8 MiB}). */
+    public static final long BULK_NET_RING_CAPACITY = 8L * 1024L * 1024L;
+
+    /**
      * Native config key carrying the unsigned decimal {@code abi_vtable.SVC_BIT_*} mask
      * advertised by {@code Core.host_caps_mask}.
      */
@@ -849,6 +864,13 @@ public final class HostCoreRuntime {
         new SidebandRing(CFG_LOD_CMD_RING, "LOD_CMD", LOD_CMD_RING_CAPACITY);
     private final SidebandRing gpuMetaMirror =
         new SidebandRing(CFG_GPU_META_RING, "GPU_META", GPU_META_RING_CAPACITY);
+    private final SidebandRing bulkNetTx =
+        new SidebandRing(CFG_BULK_NET_TX_RING, "BULK_NET_TX", BULK_NET_RING_CAPACITY);
+    private final SidebandRing bulkNetRx =
+        new SidebandRing(CFG_BULK_NET_RX_RING, "BULK_NET_RX", BULK_NET_RING_CAPACITY);
+    private final AtomicLong bulkNetResetEpoch = new AtomicLong();
+    private volatile BulkNetScheduler.Policy bulkNetPolicy =
+        BulkNetScheduler.Policy.fromProperties(System.getProperties(), null);
     private final Object worldMetaLock = new Object();
     private volatile long worldMetaClearSeq;
     private final byte[] blockAcksScratch = new byte[WorldMetaCodec.BLOCK_ACKS_SET_BYTES];
@@ -1942,6 +1964,10 @@ public final class HostCoreRuntime {
             if (lcRb > 0) { reboundAny = true; } else if (lcRb < 0) { allNonZero = false; }
             int gmRb = gpuMetaMirror.rebindIfZeroLocked();
             if (gmRb > 0) { reboundAny = true; } else if (gmRb < 0) { allNonZero = false; }
+            int bntRb = bulkNetTx.rebindIfZeroLocked();
+            if (bntRb > 0) { reboundAny = true; } else if (bntRb < 0) { allNonZero = false; }
+            int bnrRb = bulkNetRx.rebindIfZeroLocked();
+            if (bnrRb > 0) { reboundAny = true; } else if (bnrRb < 0) { allNonZero = false; }
         }
 
         synchronized (chunkIngestLock) {
@@ -2017,6 +2043,12 @@ public final class HostCoreRuntime {
         }
         if (initialized && worldMetaMirror.isAllocated()) {
             worldMetaMirror.publishIfNeeded();
+        }
+        if (initialized && bulkNetTx.isAllocated()) {
+            bulkNetTx.publishIfNeeded();
+        }
+        if (initialized && bulkNetRx.isAllocated()) {
+            bulkNetRx.publishIfNeeded();
         }
     }
 
@@ -2266,6 +2298,12 @@ public final class HostCoreRuntime {
         if (gpuMetaMirror.isAllocated()) {
             gpuMetaMirror.publishIfNeeded();
         }
+        if (bulkNetTx.isAllocated()) {
+            bulkNetTx.publishIfNeeded();
+        }
+        if (bulkNetRx.isAllocated()) {
+            bulkNetRx.publishIfNeeded();
+        }
         if (!hasContentDefs) {
             contentLoaded = false;
         }
@@ -2345,10 +2383,13 @@ public final class HostCoreRuntime {
             }
             if (shouldForwardProperty(name)) {
                 keys.add(name);
-            } else if (!KNOWN_HOST_ONLY_PROPERTIES.contains(name)) {
+            } else if (!KNOWN_HOST_ONLY_PROPERTIES.contains(name)
+                    && !BulkNetScheduler.isKnownProperty(name)) {
                 ignored.add(name);
             }
         }
+        this.bulkNetPolicy = BulkNetScheduler.Policy.fromProperties(
+            props, msg -> diagRing.warn("BULK_NET_POLICY", msg));
         Collections.sort(ignored);
         for (int i = 0; i < ignored.size(); i++) {
             String propName = ignored.get(i);
@@ -2445,6 +2486,9 @@ public final class HostCoreRuntime {
             if (!ok) {
                 return false;
             }
+        }
+        if (name.startsWith("marrow.net.bulk.") || name.startsWith("marrow.share.")) {
+            return false;
         }
         String ns = name.substring(nsStart, dot);
         return !isHostOnlyPropertyNamespace(ns);
@@ -4298,6 +4342,12 @@ public final class HostCoreRuntime {
             if (gpuMetaMirror.isAllocated()) {
                 gpuMetaMirror.publishIfNeeded();
             }
+            if (bulkNetTx.isAllocated()) {
+                bulkNetTx.publishIfNeeded();
+            }
+            if (bulkNetRx.isAllocated()) {
+                bulkNetRx.publishIfNeeded();
+            }
         }
         // Do not discard unread ChunkIngestRing records at loadLevel completion: spawn chunks
         // published during loadLevel must survive for the first tick (stale records from a prior
@@ -4514,6 +4564,7 @@ public final class HostCoreRuntime {
         clearWorldMetaMirror();
         lodCmd.clear();
         gpuMetaMirror.clear();
+        clearBulkNetRings();
         emittedRedstone.clear();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
@@ -4598,6 +4649,8 @@ public final class HostCoreRuntime {
         worldMetaMirror.clearOnShutdown();
         lodCmd.clearOnShutdown();
         gpuMetaMirror.clearOnShutdown();
+        bulkNetTx.clearOnShutdown();
+        bulkNetRx.clearOnShutdown();
         emittedRedstone.clear();
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
@@ -4796,6 +4849,12 @@ public final class HostCoreRuntime {
         }
         if (gpuMetaMirror.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             gpuMetaMirror.publishIfNeeded();
+        }
+        if (bulkNetTx.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            bulkNetTx.publishIfNeeded();
+        }
+        if (bulkNetRx.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            bulkNetRx.publishIfNeeded();
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
@@ -8425,6 +8484,11 @@ public final class HostCoreRuntime {
         return (activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L;
     }
 
+    /** Returns {@code true} when any enabled, non-quarantined mod holds {@link HostAbi#CAP_NET}. */
+    public boolean isNetActive() {
+        return (activeCapsMask & HostAbi.CAP_NET) != 0L;
+    }
+
     /** Returns {@code true} on a client when any enabled, non-quarantined mod holds {@link HostAbi#CAP_WORLD_READ}. */
     public boolean isBlockAckMirrorActive() {
         return !isDedicatedServer() && isWorldReadActive();
@@ -10332,6 +10396,93 @@ public final class HostCoreRuntime {
         }
     }
 
+    /** Returns the active operator {@link BulkNetScheduler.Policy} parsed from system properties. */
+    public BulkNetScheduler.Policy bulkNetPolicy() {
+        return bulkNetPolicy;
+    }
+
+    /** Replaces the active operator {@link BulkNetScheduler.Policy}. */
+    public void setBulkNetPolicy(BulkNetScheduler.Policy policy) {
+        this.bulkNetPolicy = Objects.requireNonNull(policy, "policy");
+    }
+
+    /** Returns the monotonic epoch incremented whenever the bulk-net sideband rings are cleared. */
+    public long bulkNetResetEpoch() {
+        return bulkNetResetEpoch.get();
+    }
+
+    /** Returns {@code true} when either lazy {@code MBN1} bulk-net ring has been allocated. */
+    public boolean isBulkNetAllocated() {
+        return bulkNetTx.isAllocated() || bulkNetRx.isAllocated();
+    }
+
+    /** Lazily allocates and publishes both {@code 8 MiB} {@code MBN1} bulk-net rings. */
+    public void ensureBulkNetRings() {
+        bulkNetTxRing();
+        bulkNetRxRing();
+    }
+
+    /** Returns the lazy {@code 8 MiB} {@value #CFG_BULK_NET_TX_RING} region, or {@code null} after shutdown. */
+    public OffHeapRegion bulkNetTxRing() {
+        DualSpscRing ring = bulkNetTx.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            bulkNetTx.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the lazy {@code 8 MiB} {@value #CFG_BULK_NET_RX_RING} region, or {@code null} after shutdown. */
+    public OffHeapRegion bulkNetRxRing() {
+        DualSpscRing ring = bulkNetRx.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            bulkNetRx.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of {@value #CFG_BULK_NET_TX_RING}, or {@code 0L} when unallocated. */
+    public long bulkNetTxRingAddress() {
+        return bulkNetTx.address();
+    }
+
+    /** Returns the native address of {@value #CFG_BULK_NET_RX_RING}, or {@code 0L} when unallocated. */
+    public long bulkNetRxRingAddress() {
+        return bulkNetRx.address();
+    }
+
+    /** Pops the next exact-sized {@code MBN1} TX record from {@value #CFG_BULK_NET_TX_RING}, or {@code null}. */
+    public byte[] pollBulkNetTx() {
+        return bulkNetTx.pollAlloc(BulkNetScheduler.MAX_MBN1_TX_RECORD_BYTES);
+    }
+
+    /**
+     * Attempts to push one {@code MBN1} RX record into {@value #CFG_BULK_NET_RX_RING} without
+     * dropping on full; data records leave {@link BulkNetScheduler#RX_RING_CONTROL_RESERVE_BYTES}
+     * free so small control records are never starved.
+     */
+    public boolean tryPushBulkNetRx(byte[] rec, boolean isData) {
+        if (rec == null || rec.length == 0) {
+            return false;
+        }
+        long reserve = isData ? BulkNetScheduler.RX_RING_CONTROL_RESERVE_BYTES : 0L;
+        return bulkNetRx.tryPush(rec, 0, rec.length, reserve);
+    }
+
+    /** Clears unread {@code MBN1} bulk-net ring records when allocated and emits a reset marker. */
+    public void clearBulkNetRings() {
+        if (bulkNetTx.isAllocated()) {
+            bulkNetTx.clear();
+        }
+        if (bulkNetRx.isAllocated()) {
+            bulkNetRx.clear();
+            if (!shutdownDone) {
+                byte[] rst = BulkNetScheduler.encodeMbn1Reset(BulkNetScheduler.SIDE_BOTH);
+                bulkNetRx.push(rst, 0, rst.length);
+            }
+        }
+        bulkNetResetEpoch.incrementAndGet();
+    }
+
     /**
      * Stores or clears ({@code power <= 0}) the mod-emitted redstone signal ({@code 0..15}) at
      * {@code (dim, x, y, z)} and returns the previous emitted power ({@code 0} if unset).
@@ -10682,6 +10833,34 @@ public final class HostCoreRuntime {
                     diagRing.warn(tag + "_RING_CORRUPT", "Resetting corrupt " + cfgKey + ": " + ex.getMessage());
                     r.reset();
                     return -1;
+                }
+            }
+        }
+
+        byte[] pollAlloc(int maxBytes) {
+            if (shutdownDone) {
+                return null;
+            }
+            synchronized (lock) {
+                DualSpscRing r = this.ring;
+                if (r == null) {
+                    return null;
+                }
+                try {
+                    int len = r.peekLength();
+                    if (len < 0) {
+                        return null;
+                    }
+                    if (len > maxBytes) {
+                        r.tryPop(new byte[0], 0, 0);
+                        diagRing.warn(tag + "_RING_OVERSIZE", "Dropped oversized " + cfgKey + " record len=" + len);
+                        return null;
+                    }
+                    return r.tryPop();
+                } catch (IllegalStateException ex) {
+                    diagRing.warn(tag + "_RING_CORRUPT", "Resetting corrupt " + cfgKey + ": " + ex.getMessage());
+                    r.reset();
+                    return null;
                 }
             }
         }
@@ -11797,8 +11976,17 @@ public final class HostCoreRuntime {
                 if (target == NET_TARGET_TRACKING) { sentTracking = true; break; }
                 continue;
             }
-            String wireChannel = resolvePacketChannelName(chanHash);
             boolean pktTracking = (target == NET_TARGET_TRACKING);
+            if (chanHash == BulkNetScheduler.CHANNEL_HASH) {
+                diagRing.warn("NET_BULK_SPOOF", "Blocked outbound S2C Net.send_* targeting reserved marrow:bulk");
+                allOk = false;
+                if (pktTracking) {
+                    sentTracking = true;
+                    break;
+                }
+                continue;
+            }
+            String wireChannel = resolvePacketChannelName(chanHash);
             int wirePeer = (pktTracking || target == NET_TARGET_BROADCAST) ? 0 : target;
             byte[] wireBytes = CHANNEL_MARROW_RAW.equals(wireChannel)
                 ? encodeMarrowRawFrame(chanHash, wirePeer, body)
@@ -11917,6 +12105,11 @@ public final class HostCoreRuntime {
             long chanHash = meta[2];
             if (WorldIdentity.isReservedChannelHash(chanHash)) {
                 diagRing.warn("NET_RESERVED_CHANNEL", "Dropped mod C2S packet targeting reserved channel marrow:world_id");
+                allOk = false;
+                continue;
+            }
+            if (chanHash == BulkNetScheduler.CHANNEL_HASH) {
+                diagRing.warn("NET_BULK_SPOOF", "Blocked outbound C2S Net.send_* targeting reserved marrow:bulk");
                 allOk = false;
                 continue;
             }
@@ -12110,7 +12303,9 @@ public final class HostCoreRuntime {
 
     /** Registers a validated {@code namespace:path} custom network channel for codec synthesis. */
     public boolean registerNetChannel(String channelId) {
-        if (shutdownDone || !McntDefs.isValidChannelId(channelId) || WorldIdentity.isReservedChannel(channelId)) {
+        if (shutdownDone || !McntDefs.isValidChannelId(channelId)
+                || WorldIdentity.isReservedChannel(channelId)
+                || BulkNetScheduler.CHANNEL.equals(channelId)) {
             return false;
         }
         if (McntDefs.DEFAULT_CHANNELS.contains(channelId)
@@ -12135,7 +12330,9 @@ public final class HostCoreRuntime {
 
     /** Returns {@code true} when {@code channelId} is a built-in or registered custom channel. */
     public boolean isNetChannelAllowed(String channelId) {
-        if (channelId == null || !McntDefs.isValidChannelId(channelId) || WorldIdentity.isReservedChannel(channelId)) {
+        if (channelId == null || !McntDefs.isValidChannelId(channelId)
+                || WorldIdentity.isReservedChannel(channelId)
+                || BulkNetScheduler.CHANNEL.equals(channelId)) {
             return false;
         }
         return McntDefs.DEFAULT_CHANNELS.contains(channelId)
@@ -12162,7 +12359,7 @@ public final class HostCoreRuntime {
         if (shutdownDone || channel == null || channel.isEmpty() || wireData == null) {
             return false;
         }
-        if (serverToClient && dedicatedServer) {
+        if ((serverToClient && dedicatedServer) || BulkNetScheduler.CHANNEL.equals(channel)) {
             return false;
         }
         final long chanHash;
@@ -12178,6 +12375,10 @@ public final class HostCoreRuntime {
             chanHash = Xxh64.le64(wireData, 0);
             if (WorldIdentity.isReservedChannelHash(chanHash)) {
                 diagRing.warn("NET_RESERVED_CHANNEL", "Rejected inbound marrow:raw frame for reserved channel marrow:world_id");
+                return false;
+            }
+            if (chanHash == BulkNetScheduler.CHANNEL_HASH) {
+                diagRing.warn("NET_BULK_SPOOF", "Rejected reserved marrow:bulk channel hash in marrow:raw");
                 return false;
             }
             int wirePeer = Xxh64.le32(wireData, 8);

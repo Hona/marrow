@@ -298,3 +298,11 @@ marrow drive shot --stage ui -o sync-rejected.png
 :::
 
 The server increments the counter only when ScreenTable.validate_click passes every check.
+
+## Large paced transfers (`marrow:bulk`)
+
+For multi-megabyte payloads such as distant terrain, use the bulk methods on `marrow.Net` instead of `send_player` or `send_server`. Both sides opt in per channel with `Net.bulk_subscribe(channel, true)` and check `Net.peer_has_channel(player_id, channel)` (`0` on the client means the server). Vanilla peers and peers without the mod never receive bulk frames.
+
+- **Limits and pacing:** `Net.bulk_send_player` (server-only) accepts up to `4 MiB` and splits it into `32 KiB` frames. `Net.bulk_send_server` (client-only) accepts up to `256 KiB` and splits it into `16 KiB` frames. The host drains at tick end only while the Netty channel is writable with more than `16 KiB` before unwritable (bypassed on in-memory singleplayer links), gated by token buckets, fair round-robin across players and mods, `priority` (`0` highest to `255` lowest), and an MSPT guard (halved above `45 ms`, paused above `55 ms`).
+- **Cancel and receive:** Call `Net.bulk_cancel(id)` (`0` cancels all for your mod on the active side) or pass `BULK_FLAG_CANCEL_ON_DIM` to drop transfers on dimension change. Poll completions with `Net.bulk_poll` and read completed payloads with `Net.bulk_take` (`-1` if missing, `-4` if the buffer is too small without freeing).
+- **Operator policy:** `marrow.net.bulk.enabled`, `marrow.net.bulk.player_kbps` (default `2048` KiB/s), `marrow.net.bulk.server_kbps` (default `16384` KiB/s), `marrow.net.bulk.c2s_kbps` (default `256` KiB/s), `marrow.net.bulk.mod.<id>.enabled`, and `marrow.net.bulk.mod.<id>.player_kbps` are hard-enforced by the host. Spatial privacy keys (`marrow.share.enabled`, `marrow.share.max_radius_chunks`, `marrow.share.denied_dims`, `marrow.share.denied_rects`) are exposed as a cooperative server-mod check via `Net.share_allowed`. Because bulk payloads are opaque bytes, `marrow.net.bulk.mod.<id>.enabled=false` is the hard per-mod kill-switch.

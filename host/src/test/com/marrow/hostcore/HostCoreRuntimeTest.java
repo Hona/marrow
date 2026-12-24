@@ -77,6 +77,7 @@ public final class HostCoreRuntimeTest {
             testIssue351BlockAcksCodecTrackerAndGating(tmp);
             testIssue368WorldIdentityCodecPersistenceAndSpoofBlock(tmp);
             testIssue359LodBridgeCodecRingsAndProps(tmp);
+            testIssue369BulkNetSchedulerAndPolicy(tmp);
             testIssue336ClientCommandHookAndIsolation(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
@@ -6710,6 +6711,348 @@ public final class HostCoreRuntimeTest {
                 rt.shutdown();
             }
         }
+    }
+
+    private static void testIssue369BulkNetSchedulerAndPolicy(Path tmp) throws Exception {
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i369: ABI_SCHEMA_HASH preserved");
+        checkEq(0x314C_424D, BulkNetScheduler.MBL1_MAGIC, "i369: MBL1 magic");
+        checkEq(0x314E_424D, BulkNetScheduler.MBN1_MAGIC, "i369: MBN1 magic");
+        checkEq("marrow:bulk", BulkNetScheduler.CHANNEL, "i369: channel name");
+        checkEq("marrow.bulk_net_tx_ring", HostCoreRuntime.CFG_BULK_NET_TX_RING, "i369: tx cfg key");
+        checkEq("marrow.bulk_net_rx_ring", HostCoreRuntime.CFG_BULK_NET_RX_RING, "i369: rx cfg key");
+        checkEq(8L * 1024L * 1024L, HostCoreRuntime.BULK_NET_RING_CAPACITY, "i369: 8 MiB ring cap");
+        check(McntDefs.DEFAULT_CHANNELS.contains(BulkNetScheduler.CHANNEL), "i369: marrow:bulk in DEFAULT_CHANNELS");
+
+        // 1. HostCoreRuntime: lazy rings, known properties, anti-spoofing, and reset epoch.
+        MockBackend be = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(be, tmp.resolve("i369-rt"), HostAbi.MC_26_4_1, true, false, true);
+        try {
+            check(!rt.isBulkNetAllocated(), "i369: bulk rings are lazy");
+            checkEq(0L, rt.bulkNetTxRingAddress(), "i369: tx addr 0 before ensure");
+            checkEq(0L, rt.bulkNetRxRingAddress(), "i369: rx addr 0 before ensure");
+
+            java.util.Properties props = new java.util.Properties();
+            props.setProperty("marrow.net.bulk.enabled", "true");
+            props.setProperty("marrow.net.bulk.player_kbps", "1024");
+            props.setProperty("marrow.net.bulk.server_kbps", "4096");
+            props.setProperty("marrow.net.bulk.c2s_kbps", "128");
+            props.setProperty("marrow.net.bulk.mod.horizon.enabled", "true");
+            props.setProperty("marrow.net.bulk.mod.horizon.player_kbps", "512");
+            props.setProperty("marrow.net.bulk.mod.blocked.enabled", "false");
+            props.setProperty("marrow.share.enabled", "true");
+            props.setProperty("marrow.share.max_radius_chunks", "64");
+            props.setProperty("marrow.share.denied_dims", "minecraft:the_nether, 1, mymod:secret");
+            props.setProperty("marrow.share.denied_rects", "minecraft:overworld:10,20,5,15; *:100,100,105,105");
+            props.setProperty("marrow.net.bulk.enabeld_typo", "true");
+            rt.forwardSystemProperties(props);
+            int ignoredCount = 0;
+            boolean sawTypo = false;
+            for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                if ("IGNORED_PROPERTY".equals(e.code())) {
+                    ignoredCount++;
+                    if (e.message().contains("enabeld_typo")) {
+                        sawTypo = true;
+                    }
+                }
+            }
+            checkEq(1, ignoredCount, "i369: only typo property triggers IGNORED_PROPERTY");
+            check(sawTypo, "i369: typo property flagged");
+
+            BulkNetScheduler.Policy pol = rt.bulkNetPolicy();
+            check(pol.bulkEnabled && pol.shareEnabled, "i369: policy flags enabled");
+            checkEq(1024L * 1024L, pol.playerBps, "i369: playerBps");
+            checkEq(4096L * 1024L, pol.serverBps, "i369: serverBps");
+            checkEq(128L * 1024L, pol.c2sBps, "i369: c2sBps");
+            checkEq(64, pol.maxShareRadiusChunks, "i369: maxShareRadiusChunks");
+            checkEq(512L * 1024L, pol.effectiveModPlayerBps(Xxh64.hash("horizon")), "i369: per-mod playerBps");
+            check(!pol.isModEnabled(Xxh64.hash("blocked")), "i369: blocked mod disabled");
+            check(pol.isShareAllowed(0, 0, 0, 0, 64, -64), "i369: share within radius");
+            check(!pol.isShareAllowed(0, 0, 0, 0, 65, 0), "i369: share beyond radius");
+            check(!pol.isShareAllowed(0, 0, 0, 0, 7, 17), "i369: share inside swapped denied rect");
+            check(!pol.isShareAllowed(42, 100, 100, 42, 102, 105), "i369: share inside wildcard denied rect");
+            check(!pol.isShareAllowed(-1, 0, 0, -1, 0, 0), "i369: nether denied by name");
+            check(!pol.isShareAllowed(1, 0, 0, 1, 0, 0), "i369: end denied by id");
+            check(!pol.isShareAllowed("mymod:secret".hashCode(), 0, 0, "mymod:secret".hashCode(), 0, 0), "i369: custom dim denied");
+            check(!pol.isShareAllowed(0, 0, 0, 2, 0, 0), "i369: cross-dim denied");
+            check(!pol.isShareAllowed(0, Integer.MIN_VALUE, 0, 0, Integer.MAX_VALUE, 0), "i369: i32 overflow safe");
+
+            // Anti-spoofing.
+            check(!rt.registerNetChannel(BulkNetScheduler.CHANNEL), "i369: cannot register marrow:bulk");
+            check(!rt.isNetChannelAllowed(BulkNetScheduler.CHANNEL), "i369: marrow:bulk not a raw mod channel");
+            check(!rt.decodeAndEnqueueRemotePayload(false, 1L, BulkNetScheduler.CHANNEL, new byte[] { 1 }), "i369: direct marrow:bulk rejected");
+            byte[] spoofRaw = HostCoreRuntime.encodeMarrowRawFrame(BulkNetScheduler.CHANNEL_HASH, 1, new byte[] { 1, 2 });
+            check(!rt.decodeAndEnqueueRemotePayload(false, 1L, HostCoreRuntime.CHANNEL_MARROW_RAW, spoofRaw), "i369: spoofed hash in marrow:raw rejected");
+
+            // Lazy ring allocation, TX pollAlloc, RX push reserve, and clearBulkNetRings.
+            rt.ensureBulkNetRings();
+            check(rt.isBulkNetAllocated(), "i369: rings allocated after ensure");
+            DualSpscRing tx = DualSpscRing.attach(rt.bulkNetTxRing());
+            DualSpscRing rx = DualSpscRing.attach(rt.bulkNetRxRing());
+            checkEq(HostCoreRuntime.BULK_NET_RING_CAPACITY, tx.capacity(), "i369: tx 8 MiB");
+            checkEq(HostCoreRuntime.BULK_NET_RING_CAPACITY, rx.capacity(), "i369: rx 8 MiB");
+            check(rt.pollBulkNetTx() == null, "i369: empty tx returns null");
+            byte[] sample = BulkNetScheduler.encodeMbn1Reset(BulkNetScheduler.SIDE_SERVER);
+            check(tx.tryPush(sample), "i369: push sample tx");
+            byte[] popped = rt.pollBulkNetTx();
+            check(Arrays.equals(sample, popped), "i369: pollBulkNetTx exact");
+            // Two 4 MiB data records cannot both fit because of 64 KiB control reserve.
+            byte[] fourMib = new byte[4 * 1024 * 1024];
+            check(rt.tryPushBulkNetRx(fourMib, true), "i369: first 4 MiB rx fits");
+            check(!rt.tryPushBulkNetRx(fourMib, true), "i369: second 4 MiB rx blocked by control reserve");
+            check(rt.tryPushBulkNetRx(sample, false), "i369: control record still fits in reserve");
+            long ep0 = rt.bulkNetResetEpoch();
+            rt.clearBulkNetRings();
+            check(rt.bulkNetResetEpoch() == ep0 + 1L, "i369: reset epoch incremented");
+            byte[] rst = rx.tryPop();
+            check(rst != null && rst.length == 8 && (rst[5] & 0xFF) == BulkNetScheduler.MBN1_RX_RESET
+                && (rst[6] & 0xFF) == BulkNetScheduler.SIDE_BOTH, "i369: clear emits RX_RESET(SIDE_BOTH)");
+        } finally {
+            rt.shutdown();
+        }
+
+        // 2. S2C 4 MiB (128 x 32 KiB) & C2S 256 KiB (16 x 16 KiB) fragmentation + reassembly + 0-byte + vanilla untouched.
+        long modA = Xxh64.hash("horizon");
+        long modB = Xxh64.hash("atlas");
+        BulkNetScheduler.Policy fastPol = new BulkNetScheduler.Policy(
+            true, true, 16L * 1024L * 1024L, 64L * 1024L * 1024L, 256L * 1024L,
+            BulkNetScheduler.S2C_MAX_MSG_BYTES, BulkNetScheduler.C2S_MAX_MSG_BYTES, 256,
+            Map.of(), new int[0], List.of());
+        BulkNetScheduler srv = new BulkNetScheduler(true, fastPol);
+        BulkNetScheduler cli = new BulkNetScheduler(false, BulkNetScheduler.Policy.defaults());
+        BulkNetScheduler.LinkState wide = new BulkNetScheduler.LinkState(true, true, 64L * 1024L * 1024L, false);
+
+        // Vanilla peer (never sent MHS1/HELLO): zero frames sent, enqueue returns PEER_MISSING.
+        srv.updatePlayerPos(99, 0, 0, 0);
+        checkEq(BulkNetScheduler.STATUS_PEER_MISSING, srv.enqueueTx(1L, modA, 99, 1, 0, 0, new byte[10]), "i369: vanilla peer missing");
+        List<byte[]> vanillaOut = new ArrayList<>();
+        srv.drainTick(1_000_000_000L, 10.0, pid -> wide, (pid, f) -> { if (pid == 99) vanillaOut.add(f); return true; });
+        checkEq(0, vanillaOut.size(), "i369: vanilla peer receives zero frames");
+
+        // Handshake between srv (peer 1) and cli (peer 0).
+        check(srv.subscribe(modA, 1, true), "i369: srv sub");
+        check(cli.subscribe(modA, 1, true), "i369: cli sub");
+        srv.onMarrowPeerReady(1, false);
+        cli.onMarrowPeerReady(0, false);
+        long t = 2_000_000_000L;
+        final long tHs = t;
+        srv.drainTick(tHs, 10.0, pid -> wide, (pid, f) -> {
+            if (pid == 1) check(cli.onInboundFrame(0, f, tHs, false) == BulkNetScheduler.InboundResult.ACCEPTED, "i369: cli accepts srv ctrl");
+            return true;
+        });
+        cli.drainTick(tHs, 0.0, pid -> wide, (pid, f) -> {
+            check(srv.onInboundFrame(1, f, tHs, false) == BulkNetScheduler.InboundResult.ACCEPTED, "i369: srv accepts cli hello");
+            return true;
+        });
+        check(srv.peerHasChannel(1, modA, 1) && cli.peerHasChannel(0, modA, 1), "i369: mutual subscription");
+        check(!srv.peerHasChannel(1, modA, 2), "i369: unsubscribed channel false");
+
+        // 4 MiB S2C + 0-byte S2C; > 4 MiB rejected.
+        byte[] s2cBig = new byte[BulkNetScheduler.S2C_MAX_MSG_BYTES];
+        for (int i = 0; i < s2cBig.length; i += 4093) s2cBig[i] = (byte) (i * 31 + 7);
+        s2cBig[s2cBig.length - 1] = (byte) 0xAB;
+        checkEq(BulkNetScheduler.STATUS_OVER_LIMIT, srv.enqueueTx(2L, modA, 1, 1, 0, 0, new byte[BulkNetScheduler.S2C_MAX_MSG_BYTES + 1]), "i369: >4 MiB rejected");
+        checkEq(BulkNetScheduler.STATUS_OK, srv.enqueueTx(3L, modA, 1, 1, 0, 0, s2cBig), "i369: 4 MiB queued");
+        checkEq(BulkNetScheduler.STATUS_OK, srv.enqueueTx(4L, modA, 1, 1, 10, 0, new byte[0]), "i369: 0-byte queued");
+        int[] s2cDataFrames = new int[1];
+        t += 1_000_000_000L;
+        final long tS2c = t;
+        long sentS2c = srv.drainTick(tS2c, 10.0, pid -> wide, (pid, f) -> {
+            if ((f[5] & 0xFF) == BulkNetScheduler.MBL1_OP_DATA) {
+                s2cDataFrames[0]++;
+                int flen = BulkNetScheduler.le32(f, 36);
+                check(flen <= BulkNetScheduler.S2C_FRAG_BYTES, "i369: S2C frag <= 32 KiB");
+                check(cli.onInboundFrame(0, f, tS2c, false) == BulkNetScheduler.InboundResult.ACCEPTED, "i369: cli accepts S2C frag");
+            }
+            return true;
+        });
+        checkEq((long) s2cBig.length, sentS2c, "i369: all 4 MiB sent");
+        checkEq(129, s2cDataFrames[0], "i369: 128 x 32 KiB + 1 empty frame");
+        List<byte[]> cliRxData = new ArrayList<>();
+        cli.flushRx(new BulkNetScheduler.RxSink() {
+            @Override public boolean pushControl(byte[] r) { return true; }
+            @Override public boolean pushData(byte[] r) { cliRxData.add(r); return true; }
+        });
+        checkEq(2, cliRxData.size(), "i369: cli reassembled 2 messages");
+        check(Arrays.equals(s2cBig, Arrays.copyOfRange(cliRxData.get(0), 32, cliRxData.get(0).length)), "i369: 4 MiB byte-exact");
+        checkEq(32, cliRxData.get(1).length, "i369: 0-byte message delivered");
+
+        // 256 KiB C2S (16 x 16 KiB, every frame < 32,767 B).
+        byte[] c2sBig = new byte[BulkNetScheduler.C2S_MAX_MSG_BYTES];
+        Arrays.fill(c2sBig, (byte) 0x3C);
+        checkEq(BulkNetScheduler.STATUS_OVER_LIMIT, cli.enqueueTx(5L, modA, 0, 1, 0, 0, new byte[BulkNetScheduler.C2S_MAX_MSG_BYTES + 1]), "i369: >256 KiB C2S rejected");
+        checkEq(BulkNetScheduler.STATUS_OK, cli.enqueueTx(6L, modA, 0, 1, 0, 0, c2sBig), "i369: 256 KiB C2S queued");
+        int[] c2sFrames = new int[1];
+        t += 1_000_000_000L;
+        final long tC2s = t;
+        long sentC2s = cli.drainTick(tC2s, 0.0, pid -> wide, (pid, f) -> {
+            if ((f[5] & 0xFF) == BulkNetScheduler.MBL1_OP_DATA) {
+                c2sFrames[0]++;
+                check(f.length < HostCoreRuntime.MAX_C2S_PAYLOAD_BYTES, "i369: C2S frame < 32,767 B");
+                check(BulkNetScheduler.le32(f, 36) == BulkNetScheduler.C2S_FRAG_BYTES, "i369: C2S frag 16 KiB");
+                check(srv.onInboundFrame(1, f, tC2s, false) == BulkNetScheduler.InboundResult.ACCEPTED, "i369: srv accepts C2S frag");
+            }
+            return true;
+        });
+        checkEq((long) c2sBig.length, sentC2s, "i369: 256 KiB C2S sent");
+        checkEq(16, c2sFrames[0], "i369: 16 x 16 KiB C2S frames");
+        // Next C2S byte in the same second is rejected by c2s_kbps=256 flood defense!
+        byte[] extraC2s = BulkNetScheduler.encodeData(77L, modA, 1, 16, 0, new byte[16], 0, 16);
+        check(srv.onInboundFrame(1, extraC2s, tC2s, false) == BulkNetScheduler.InboundResult.REJECTED_RATE_LIMIT, "i369: C2S rate limit enforced");
+
+        // 3. Backpressure, memory-local bypass, token buckets, queue cap, MSPT guard.
+        BulkNetScheduler.Policy pacePol = new BulkNetScheduler.Policy(
+            true, true, 128L * 1024L, 128L * 1024L, 256L * 1024L,
+            BulkNetScheduler.S2C_MAX_MSG_BYTES, BulkNetScheduler.C2S_MAX_MSG_BYTES, 256,
+            Map.of(
+                modB, new BulkNetScheduler.ModPolicy("atlas", modB, true, true, 32L * 1024L),
+                Xxh64.hash("dead"), new BulkNetScheduler.ModPolicy("dead", Xxh64.hash("dead"), false, false, 0L)
+            ),
+            new int[0], List.of());
+        BulkNetScheduler ps = new BulkNetScheduler(true, pacePol);
+        byte[] helloAB = BulkNetScheduler.encodeHello(BulkNetScheduler.HELLO_FLAG_RESET,
+            List.of(new BulkNetScheduler.SubKey(modA, 1), new BulkNetScheduler.SubKey(modB, 1),
+                new BulkNetScheduler.SubKey(Xxh64.hash("dead"), 1)), 0, 3);
+        check(ps.onInboundFrame(1, helloAB, 10_000_000_000L, false) == BulkNetScheduler.InboundResult.ACCEPTED, "i369: helloAB");
+        checkEq(BulkNetScheduler.STATUS_POLICY_DENIED, ps.enqueueTx(1L, Xxh64.hash("dead"), 1, 1, 0, 0, new byte[8]), "i369: mod kill-switch");
+        // 8192 KiB queue cap.
+        checkEq(BulkNetScheduler.STATUS_OK, ps.enqueueTx(10L, modA, 1, 1, 0, 0, new byte[4 * 1024 * 1024]), "i369: q 4 MiB");
+        checkEq(BulkNetScheduler.STATUS_OK, ps.enqueueTx(11L, modA, 1, 1, 0, 0, new byte[4 * 1024 * 1024]), "i369: q 8 MiB");
+        checkEq(BulkNetScheduler.STATUS_OVER_LIMIT, ps.enqueueTx(12L, modA, 1, 1, 0, 0, new byte[1]), "i369: q > 8192 KiB rejected");
+        check(ps.cancel(modA, 11L), "i369: cancel 11");
+
+        // Unwritable and exact 16 KiB headroom send 0 bytes.
+        checkEq(0L, ps.drainTick(10_000_000_000L, 10.0, pid -> new BulkNetScheduler.LinkState(true, false, 65536L, false), (p, f) -> true), "i369: unwritable 0");
+        checkEq(0L, ps.drainTick(11_000_000_000L, 10.0, pid -> new BulkNetScheduler.LinkState(true, true, 16384L, false), (p, f) -> true), "i369: 16 KiB headroom 0");
+        // MSPT > 55 pauses; 45 < MSPT <= 55 halves (bucket is full at 128 KiB -> 64 KiB).
+        checkEq(0L, ps.drainTick(11_050_000_000L, 60.0, pid -> wide, (p, f) -> true), "i369: MSPT 60 paused");
+        checkEq(64L * 1024L, ps.drainTick(11_050_000_000L, 50.0, pid -> wide, (p, f) -> true), "i369: MSPT 50 halved");
+        // Remaining 64 KiB, constrained by 48 KiB headroom (48 - 16 = 32 KiB) when mock does not decrement mid-tick.
+        long capped = ps.drainTick(11_050_000_000L, 45.0, pid -> new BulkNetScheduler.LinkState(true, true, 48L * 1024L, false), (p, f) -> true);
+        checkEq(32L * 1024L, capped, "i369: headroom stops at 16 KiB reserve");
+        // Cancel started stream emits MBL1_CANCEL even while MSPT is paused.
+        check(ps.cancel(modA, 10L), "i369: cancel started 10");
+        boolean[] sawCancel = new boolean[1];
+        ps.drainTick(11_050_000_000L, 80.0, pid -> wide, (p, f) -> {
+            if ((f[5] & 0xFF) == BulkNetScheduler.MBL1_OP_CANCEL && BulkNetScheduler.le64(f, 8) == 10L) sawCancel[0] = true;
+            return true;
+        });
+        check(sawCancel[0], "i369: MBL1_CANCEL sent for started stream");
+
+        // Per-mod rate limit (32 KiB/s) enforced below player 128 KiB/s.
+        checkEq(BulkNetScheduler.STATUS_OK, ps.enqueueTx(20L, modB, 1, 1, 0, 0, new byte[128 * 1024]), "i369: modB queued");
+        long modB0 = ps.drainTick(12_000_000_000L, 10.0, pid -> wide, (p, f) -> true);
+        check(modB0 <= 32L * 1024L / 20L, "i369: modB initial 1-tick cap");
+        long modB1 = ps.drainTick(13_000_000_000L, 10.0, pid -> wide, (p, f) -> true);
+        checkEq(32L * 1024L, modB1, "i369: modB 32 KiB/s cap");
+
+        // Memory-local bypasses 128 KiB/s bucket and watermark.
+        check(ps.cancel(modB, 0L), "i369: cancel modB");
+        checkEq(BulkNetScheduler.STATUS_OK, ps.enqueueTx(21L, modA, 1, 1, 0, 0, new byte[512 * 1024]), "i369: mem queued");
+        long memSent = ps.drainTick(13_000_000_000L, 10.0, pid -> new BulkNetScheduler.LinkState(true, true, 0L, true), (p, f) -> true);
+        checkEq(512L * 1024L, memSent, "i369: memory-local bypasses rate & watermark");
+
+        // 4. Fair round-robin across players and mods + priority (0..255) within a mod + CANCEL_ON_DIM + disconnect.
+        BulkNetScheduler rr = new BulkNetScheduler(true, fastPol);
+        rr.onInboundFrame(1, helloAB, 1_000_000_000L, false);
+        rr.onInboundFrame(2, helloAB, 1_000_000_000L, false);
+        rr.drainTick(1_000_000_000L, 10.0, pid -> wide, (p, f) -> true);
+        rr.enqueueTx(100L, modA, 1, 1, 200, 0, new byte[64 * 1024]);
+        rr.enqueueTx(101L, modA, 1, 1, 0, 0, new byte[32 * 1024]); // higher priority
+        rr.enqueueTx(102L, modB, 1, 1, 50, 0, new byte[64 * 1024]);
+        rr.enqueueTx(200L, modA, 2, 1, 10, 0, new byte[64 * 1024]);
+        List<String> order = new ArrayList<>();
+        rr.drainTick(2_000_000_000L, 10.0, pid -> wide, (p, f) -> {
+            if ((f[5] & 0xFF) == BulkNetScheduler.MBL1_OP_DATA) {
+                order.add(p + ":" + BulkNetScheduler.le64(f, 8));
+            }
+            return true;
+        });
+        // First 4 frames: peer1 modA prio0 (101), peer2 modA (200), peer1 modB (102), peer2 modA (200), then peer1 modA prio200 (100).
+        checkEq("1:101", order.get(0), "i369: rr[0] p1 modA high prio");
+        checkEq("2:200", order.get(1), "i369: rr[1] p2 modA");
+        checkEq("1:102", order.get(2), "i369: rr[2] p1 modB");
+        checkEq("2:200", order.get(3), "i369: rr[3] p2 modA");
+        checkEq("1:100", order.get(4), "i369: rr[4] p1 modA low prio");
+
+        // CANCEL_ON_DIM + cross-mod cancel + disconnect + modReset + resetWorld.
+        rr.updatePlayerPos(1, 0, 0, 0);
+        rr.enqueueTx(300L, modA, 1, 1, 0, BulkNetScheduler.BULK_FLAG_CANCEL_ON_DIM, new byte[100]);
+        rr.enqueueTx(301L, modA, 1, 1, 0, 0, new byte[100]);
+        check(!rr.cancel(modB, 300L), "i369: cross-mod cancel blocked");
+        rr.updatePlayerPos(1, -1, 0, 0);
+        checkEq(100L, rr.peerQueuedTxBytes(1), "i369: CANCEL_ON_DIM dropped only flagged stream");
+        rr.onPeerDisconnect(1);
+        checkEq(0L, rr.peerQueuedTxBytes(1), "i369: disconnect clears peer");
+        check(rr.subscribe(modA, 9, true), "i369: rr sub");
+        rr.resetWorld();
+        checkEq(1, rr.localSubscriptionCount(), "i369: resetWorld keeps local subs");
+        List<Integer> rxOps = new ArrayList<>();
+        rr.flushRx(new BulkNetScheduler.RxSink() {
+            @Override public boolean pushControl(byte[] r) { rxOps.add(r[5] & 0xFF); return true; }
+            @Override public boolean pushData(byte[] r) { return true; }
+        });
+        checkEq(BulkNetScheduler.MBN1_RX_RESET, rxOps.get(0).intValue(), "i369: RX_RESET flushed before RX_POLICY");
+        checkEq(BulkNetScheduler.MBN1_RX_POLICY, rxOps.get(1).intValue(), "i369: RX_POLICY follows RX_RESET");
+        rr.onModReset(modA);
+        checkEq(0, rr.localSubscriptionCount(), "i369: onModReset drops mod subs");
+
+        // 5. C2S flood defense: max streams (8), max reassembly (512 KiB), 30s expiry, malformed/dup/oob/mismatch, HELLO bounds.
+        BulkNetScheduler.Policy floodPol = new BulkNetScheduler.Policy(
+            true, true, 1024L * 1024L, 4096L * 1024L, 16L * 1024L * 1024L,
+            BulkNetScheduler.S2C_MAX_MSG_BYTES, BulkNetScheduler.C2S_MAX_MSG_BYTES, 256,
+            Map.of(), new int[0], List.of());
+        BulkNetScheduler fs = new BulkNetScheduler(true, floodPol);
+        fs.subscribe(modA, 1, true);
+        long ft = 100_000_000_000L;
+        check(fs.onInboundFrame(5, new byte[] { 1, 2, 3 }, ft, false) == BulkNetScheduler.InboundResult.REJECTED_MALFORMED, "i369: short frame");
+        check(fs.onInboundFrame(5, BulkNetScheduler.encodePolicy(floodPol), ft, false) == BulkNetScheduler.InboundResult.REJECTED_POLICY, "i369: C2S POLICY rejected");
+        check(fs.onInboundFrame(0, helloAB, ft, false) == BulkNetScheduler.InboundResult.REJECTED_UNKNOWN_PEER, "i369: peer 0 rejected on server");
+        // 8 concurrent streams OK, 9th rejected.
+        for (int i = 1; i <= 8; i++) {
+            byte[] f = BulkNetScheduler.encodeData(i, modA, 1, 4096, 0, new byte[1024], 0, 1024);
+            check(fs.onInboundFrame(5, f, ft, false) == BulkNetScheduler.InboundResult.ACCEPTED, "i369: stream " + i);
+        }
+        check(fs.onInboundFrame(5, BulkNetScheduler.encodeData(9, modA, 1, 4096, 0, new byte[1024], 0, 1024), ft, false)
+            == BulkNetScheduler.InboundResult.REJECTED_LIMIT, "i369: 9th C2S stream rejected");
+        // Duplicate, out-of-bounds, mismatched total_len, and gap.
+        check(fs.onInboundFrame(5, BulkNetScheduler.encodeData(1, modA, 1, 4096, 0, new byte[1024], 0, 1024), ft, false)
+            == BulkNetScheduler.InboundResult.REJECTED_DUPLICATE, "i369: duplicate frag rejected");
+        check(fs.onInboundFrame(5, BulkNetScheduler.encodeData(1, modA, 1, 4096, 4000, new byte[200], 0, 200), ft, false)
+            == BulkNetScheduler.InboundResult.REJECTED_SEQUENCE, "i369: oob frag rejected");
+        check(fs.onInboundFrame(5, BulkNetScheduler.encodeData(1, modA, 1, 8192, 1024, new byte[1024], 0, 1024), ft, false)
+            == BulkNetScheduler.InboundResult.REJECTED_SEQUENCE, "i369: mismatched total_len rejected");
+        check(fs.onInboundFrame(5, BulkNetScheduler.encodeData(2, modA, 1, 4096, 2048, new byte[1024], 0, 1024), ft, false)
+            == BulkNetScheduler.InboundResult.REJECTED_SEQUENCE, "i369: gap frag rejected");
+        // MBL1_CANCEL frees stream 3.
+        check(fs.onInboundFrame(5, BulkNetScheduler.encodeCancel(3, false), ft, false) == BulkNetScheduler.InboundResult.ACCEPTED, "i369: cancel rx");
+        checkEq(5, fs.peerInFlightRxCount(5), "i369: 5 streams remain");
+        // 30 s stale-stream expiry frees remaining 5.
+        ft += BulkNetScheduler.STALE_STREAM_TIMEOUT_NANOS;
+        fs.drainTick(ft, 10.0, pid -> wide, (p, f) -> true);
+        checkEq(0, fs.peerInFlightRxCount(5), "i369: stale streams expired");
+        checkEq(0L, fs.peerInFlightRxBytes(5), "i369: stale reassembly bytes freed");
+        // Reassembly cap: 2 x 200 KiB = 400 KiB OK, 3rd 200 KiB (600 KiB > 512 KiB) rejected.
+        check(fs.onInboundFrame(5, BulkNetScheduler.encodeData(50, modA, 1, 200 * 1024, 0, new byte[1024], 0, 1024), ft, false) == BulkNetScheduler.InboundResult.ACCEPTED, "i369: r1");
+        check(fs.onInboundFrame(5, BulkNetScheduler.encodeData(51, modA, 1, 200 * 1024, 0, new byte[1024], 0, 1024), ft, false) == BulkNetScheduler.InboundResult.ACCEPTED, "i369: r2");
+        check(fs.onInboundFrame(5, BulkNetScheduler.encodeData(52, modA, 1, 200 * 1024, 0, new byte[1024], 0, 1024), ft, false) == BulkNetScheduler.InboundResult.REJECTED_LIMIT, "i369: >512 KiB reassembly rejected");
+        // HELLO > 256/mod rejected atomically; > 4096/peer rejected.
+        List<BulkNetScheduler.SubKey> tooManyMod = new ArrayList<>();
+        for (int i = 0; i < 257; i++) tooManyMod.add(new BulkNetScheduler.SubKey(modA, i));
+        check(fs.onInboundFrame(6, BulkNetScheduler.encodeHello(BulkNetScheduler.HELLO_FLAG_RESET, tooManyMod, 0, 257), ft, false)
+            == BulkNetScheduler.InboundResult.REJECTED_LIMIT, "i369: HELLO >256/mod rejected");
+        check(!fs.peerHasChannel(6, modA, 0), "i369: rejected HELLO did not mutate state");
+        for (int batch = 0; batch < 4; batch++) {
+            List<BulkNetScheduler.SubKey> chunk = new ArrayList<>();
+            for (int m = 0; m < 4; m++) {
+                long mh = 1000L + batch * 4 + m;
+                for (int c = 0; c < 256; c++) chunk.add(new BulkNetScheduler.SubKey(mh, c));
+            }
+            int fl = batch == 0 ? BulkNetScheduler.HELLO_FLAG_RESET : 0;
+            check(fs.onInboundFrame(6, BulkNetScheduler.encodeHello(fl, chunk, 0, 1024), ft, false)
+                == BulkNetScheduler.InboundResult.ACCEPTED, "i369: HELLO batch " + batch);
+        }
+        check(fs.onInboundFrame(6, BulkNetScheduler.encodeHello(0, List.of(new BulkNetScheduler.SubKey(9999L, 0)), 0, 1), ft, false)
+            == BulkNetScheduler.InboundResult.REJECTED_LIMIT, "i369: HELLO >4096/peer rejected");
     }
 
     private static void deleteRecursive(Path root) throws IOException {

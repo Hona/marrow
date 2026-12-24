@@ -1880,6 +1880,8 @@ pub struct SimState {
     pub block_acks_sent: u32
     /// Simulated highest server-confirmed block-action sequence read by `WorldRead.block_acks`.
     pub block_acks_confirmed: u32
+    /// Simulated bulk-networking state for `Net.bulk_*`, `link_stats`, and `share_allowed`.
+    pub bulk_net: SimBulkNetState
     /// Simulated client-only per-mod read-only `Files` folder state for `SimHost`.
     pub files: SimFilesState
     /// Simulated client-only unlocked recipe book state for `SimHost`.
@@ -2403,6 +2405,7 @@ pub fn SimState.new() -> SimState {
         block_changes: SimBlockChangeRing.new()
         block_acks_sent: 0u32
         block_acks_confirmed: 0u32
+        bulk_net: SimBulkNetState.new()
         files: SimFilesState.new()
         recipes: SimRecipesState.new()
         world_info: Vec.new<SimWorldInfoEntry>()

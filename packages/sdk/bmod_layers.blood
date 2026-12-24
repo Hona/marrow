@@ -1709,6 +1709,185 @@ pub layer BmodNetLayer(ctx: VtableCallCtx): Net needs { VtableInvoker } {
         }
         bmod_decode_net_recv_slice(resp.view_of()[0u64..n], mut out)
     }
+    fn bulk_subscribe(channel: u32, accept: bool) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return false
+        }
+        let req: [u8; 5] = [0u8; 5]
+        wire.put_u32_le(mut req, 0u64, channel)
+        req[4u64] = if accept { 1u8 } else { 0u8 }
+        bmod_call_bool(ctx, abi_vtable.SVC_NET, OP_NET_BULK_SUBSCRIBE, req)
+    }
+    fn peer_has_channel(player_id: u32, channel: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u32_le(mut req, 4u64, channel)
+        bmod_call_bool(ctx, abi_vtable.SVC_NET, OP_NET_PEER_HAS_CHANNEL, req)
+    }
+    fn bulk_send_player(player_id: u32, channel: u32, priority: u8, flags: u32, data: [u8]) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return 0u64
+        }
+        if data.len() > BULK_MAX_S2C_BYTES.to_u64() {
+            return 0u64
+        }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(BULK_SEND_PLAYER_HDR_WIRE_BYTES + data.len())
+        w.push_u32_le(player_id)
+        w.push_u32_le(channel)
+        w.push_u32_le(priority.to_u32())
+        w.push_u32_le(flags)
+        w.push_u32_le(data.len().to_u32())
+        w.push_bytes(data)
+        let req: Vec<u8> = w.into_vec()
+        bmod_call_u64(ctx, abi_vtable.SVC_NET, OP_NET_BULK_SEND_PLAYER, req.view_of())
+    }
+    fn bulk_send_server(channel: u32, priority: u8, flags: u32, data: [u8]) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return 0u64
+        }
+        if data.len() > BULK_MAX_C2S_BYTES.to_u64() {
+            return 0u64
+        }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(BULK_SEND_SERVER_HDR_WIRE_BYTES + data.len())
+        w.push_u32_le(channel)
+        w.push_u32_le(priority.to_u32())
+        w.push_u32_le(flags)
+        w.push_u32_le(data.len().to_u32())
+        w.push_bytes(data)
+        let req: Vec<u8> = w.into_vec()
+        bmod_call_u64(ctx, abi_vtable.SVC_NET, OP_NET_BULK_SEND_SERVER, req.view_of())
+    }
+    fn bulk_cancel(id: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, id)
+        bmod_call_bool(ctx, abi_vtable.SVC_NET, OP_NET_BULK_CANCEL, req)
+    }
+    fn bulk_poll(mut out: [BulkEvent]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) || out.len() == 0u64 {
+            return 0u32
+        }
+        let max_out: u64 = bmod_clamp_items(out.len(), 4u64, BULK_EVENT_WIRE_BYTES)
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, max_out.to_u32())
+        let need: u64 = 4u64 + max_out * BULK_EVENT_WIRE_BYTES
+        if max_out <= 32u64 {
+            let resp: [u8; 772] = [0u8; 772]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_BULK_POLL, req, mut resp[0u64..need]) else {
+                return 0u32
+            }
+            return bmod_decode_bulk_event_list(resp[0u64..n], max_out, mut out)
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_BULK_POLL, req, mut resp.view_of_mut()) else {
+            return 0u32
+        }
+        bmod_decode_bulk_event_list(resp.view_of()[0u64..n], max_out, mut out)
+    }
+    fn bulk_take(id: u64, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return BULK_TAKE_MISSING
+        }
+        let cap_s2c: u64 = BULK_MAX_S2C_BYTES.to_u64()
+        let max_bytes: u64 = if out.len() < cap_s2c { out.len() } else { cap_s2c }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, id)
+        wire.put_u32_le(mut req, 8u64, max_bytes.to_u32())
+        let need: u64 = BULK_TAKE_RESP_HDR_WIRE_BYTES + max_bytes
+        if max_bytes <= 256u64 {
+            let resp: [u8; 268] = [0u8; 268]
+            bmod_poison_read_i64_hdr(mut resp)
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_BULK_TAKE, req, mut resp[0u64..need]) else {
+                return BULK_TAKE_MISSING
+            }
+            return bmod_decode_bulk_take_slice(resp[0u64..n], mut out)
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        bmod_poison_read_i64_hdr(mut resp.view_of_mut())
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_BULK_TAKE, req, mut resp.view_of_mut()) else {
+            return BULK_TAKE_MISSING
+        }
+        bmod_decode_bulk_take_slice(resp.view_of()[0u64..n], mut out)
+    }
+    fn link_stats(player_id: u32) -> NetLinkStats {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return net_link_stats_empty()
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        let resp: [u8; 32] = [0u8; 32]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_LINK_STATS, req, mut resp) else {
+            return net_link_stats_empty()
+        }
+        decode_net_link_stats(resp[0u64..n]) ?? net_link_stats_empty()
+    }
+    fn bulk_policy() -> BulkPolicy {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return bulk_policy_empty()
+        }
+        let req: [u8; 0] = []
+        let resp: [u8; 32] = [0u8; 32]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_NET, OP_NET_BULK_POLICY, req, mut resp) else {
+            return bulk_policy_empty()
+        }
+        decode_bulk_policy(resp[0u64..n]) ?? bulk_policy_empty()
+    }
+    fn share_allowed(player_id: u32, dim: i32, cx: i32, cz: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_NET) {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, dim)
+        wire.put_i32_le(mut req, 8u64, cx)
+        wire.put_i32_le(mut req, 12u64, cz)
+        bmod_call_bool(ctx, abi_vtable.SVC_NET, OP_NET_SHARE_ALLOWED, req)
+    }
+}
+
+priv fn bmod_decode_bulk_event_list(src: [u8], max_out: u64, mut out: [BulkEvent]) -> u32 {
+    let .Some(raw_count) = decode_u32_resp(src) else { return 0u32 }
+    let count: u64 = raw_count.to_u64()
+    let lim: u64 = if max_out < out.len() { max_out } else { out.len() }
+    let avail: u64 = if src.len() >= 4u64 { (src.len() - 4u64) / BULK_EVENT_WIRE_BYTES } else { 0u64 }
+    let n: u64 = if count < lim { count } else { lim }
+    let m: u64 = if n < avail { n } else { avail }
+    let i: u64 = 0u64
+    while i < m {
+        let off: u64 = 4u64 + i * BULK_EVENT_WIRE_BYTES
+        out[i] = decode_bulk_event(src[off..(off + BULK_EVENT_WIRE_BYTES)]) ?? bulk_event_empty()
+        i += 1u64
+    }
+    m.to_u32()
+}
+
+priv fn bmod_decode_bulk_take_slice(src: [u8], mut out: [u8]) -> i64 {
+    let .Some(status_or_len) = prim.read_i64_le(src, 0u64) else { return BULK_TAKE_MISSING }
+    let .Some(copied_u32) = prim.read_u32_le(src, 8u64) else { return BULK_TAKE_MISSING }
+    if status_or_len < 0i64 {
+        if copied_u32 != 0u32 {
+            return BULK_TAKE_MISSING
+        }
+        return if status_or_len == BULK_TAKE_TOO_SMALL { BULK_TAKE_TOO_SMALL } else { BULK_TAKE_MISSING }
+    }
+    let total: u64 = status_or_len.to_u64()
+    let copied: u64 = copied_u32.to_u64()
+    let avail: u64 = src.len() - BULK_TAKE_RESP_HDR_WIRE_BYTES
+    if copied != total || copied > avail || copied > out.len() {
+        return BULK_TAKE_MISSING
+    }
+    if copied > 0u64 {
+        let _w: u64 = copy_bytes_into(
+            src[BULK_TAKE_RESP_HDR_WIRE_BYTES..(BULK_TAKE_RESP_HDR_WIRE_BYTES + copied)],
+            mut out,
+        )
+    }
+    status_or_len
 }
 
 // ---------------------------------------------------------------------------

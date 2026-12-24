@@ -525,7 +525,7 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx18)
         let b_sl18: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx18)
         let arena: u64 = b_sl18[0u64].packet_arena_addr
-        if arena == 0u64 || player_id == NET_TARGET_TRACKING || player_id == NET_TARGET_SKIP_LOCAL {
+        if arena == 0u64 || player_id == NET_TARGET_TRACKING || player_id == NET_TARGET_SKIP_LOCAL || marrow.is_reserved_bulk_channel_hash(channel) {
             return false
         }
         let empty: [u8; 0] = []
@@ -538,7 +538,7 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx19)
         let b_sl19: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx19)
         let arena: u64 = b_sl19[0u64].packet_arena_addr
-        if arena == 0u64 {
+        if arena == 0u64 || marrow.is_reserved_bulk_channel_hash(channel) {
             return false
         }
         let empty: [u8; 0] = []
@@ -551,7 +551,7 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx20)
         let b_sl20: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx20)
         let arena: u64 = b_sl20[0u64].packet_arena_addr
-        if arena == 0u64 {
+        if arena == 0u64 || marrow.is_reserved_bulk_channel_hash(channel) {
             return false
         }
         let meta: [u8; 12] = [0u8; 12]
@@ -567,7 +567,7 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx21)
         let b_sl21: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx21)
         let arena: u64 = b_sl21[0u64].packet_arena_addr
-        if arena == 0u64 || payload.len() > NET_C2S_MAX_PAYLOAD_BYTES {
+        if arena == 0u64 || payload.len() > NET_C2S_MAX_PAYLOAD_BYTES || marrow.is_reserved_bulk_channel_hash(channel) {
             return false
         }
         let sender: u32 = rt_net_local_sender_id(b_sl21[0u64])

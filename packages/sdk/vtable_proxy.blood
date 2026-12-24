@@ -2719,16 +2719,25 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
 
     // --- 3: Net ---
     fn send_server(channel: u64, payload: [u8]) -> bool {
+        if is_reserved_bulk_channel_hash(channel) {
+            return false
+        }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             send_packet_locked(mut st, PacketTarget.Server, channel, payload)
         })
     }
     fn send_player(player_id: u32, channel: u64, payload: [u8]) -> bool {
+        if is_reserved_bulk_channel_hash(channel) {
+            return false
+        }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             send_packet_locked(mut st, PacketTarget.Player { player_id }, channel, payload)
         })
     }
     fn send_tracking(dim: i32, cx: i32, cz: i32, channel: u64, payload: [u8]) -> bool {
+        if is_reserved_bulk_channel_hash(channel) {
+            return false
+        }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             send_packet_locked(mut st, PacketTarget.Tracking { dim, cx, cz }, channel, payload)
         })
@@ -2744,6 +2753,93 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         } else {
             .None
         }
+    }
+    fn bulk_subscribe(channel: u32, accept: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_bulk_subscribe_locked(mut st.bulk_net, channel, accept)
+        })
+    }
+    fn peer_has_channel(player_id: u32, channel: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_bulk_peer_has_locked(st.bulk_net, player_id, channel)
+        })
+    }
+    fn bulk_send_player(player_id: u32, channel: u32, priority: u8, flags: u32, data: [u8]) -> u64 {
+        if player_id == 0u32 {
+            return 0u64
+        }
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return 0u64
+            }
+            let cap: u32 = if st.bulk_net.policy.max_s2c_bytes < BULK_MAX_S2C_BYTES {
+                st.bulk_net.policy.max_s2c_bytes
+            } else {
+                BULK_MAX_S2C_BYTES
+            }
+            sim_bulk_send_locked(mut st.bulk_net, player_id, channel, priority, flags, data, cap)
+        })
+    }
+    fn bulk_send_server(channel: u32, priority: u8, flags: u32, data: [u8]) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return 0u64
+            }
+            let cap: u32 = if st.bulk_net.policy.max_c2s_bytes < BULK_MAX_C2S_BYTES {
+                st.bulk_net.policy.max_c2s_bytes
+            } else {
+                BULK_MAX_C2S_BYTES
+            }
+            sim_bulk_send_locked(mut st.bulk_net, 0u32, channel, priority, flags, data, cap)
+        })
+    }
+    fn bulk_cancel(id: u64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_bulk_cancel_locked(mut st.bulk_net, id)
+        })
+    }
+    fn bulk_poll(mut out: [BulkEvent]) -> u32 {
+        if out.len() == 0u64 {
+            return 0u32
+        }
+        let max_n: u64 = out.len()
+        let got: Vec<BulkEvent> = std.sync.Shared.with_mutex<SimState, Vec<BulkEvent>>(s, |mut st: SimState| -> Vec<BulkEvent> {
+            sim_bulk_poll_locked(mut st.bulk_net, max_n)
+        })
+        let i: u64 = 0u64
+        while i < got.len() && i < out.len() {
+            out[i] = got[i]
+            i += 1u64
+        }
+        i.to_u32()
+    }
+    fn bulk_take(id: u64, mut out: [u8]) -> i64 {
+        let out_len: u64 = out.len()
+        let (rc, payload): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(s, |mut st: SimState| -> (i64, Vec<u8>) {
+            sim_bulk_take_locked(mut st.bulk_net, id, out_len)
+        })
+        if rc > 0i64 {
+            let _w: u64 = copy_bytes_into(payload.view_of(), mut out)
+        }
+        rc
+    }
+    fn link_stats(player_id: u32) -> NetLinkStats {
+        std.sync.Shared.with_mutex<SimState, NetLinkStats>(s, |mut st: SimState| -> NetLinkStats {
+            sim_bulk_link_stats_locked(st.bulk_net, player_id)
+        })
+    }
+    fn bulk_policy() -> BulkPolicy {
+        std.sync.Shared.with_mutex<SimState, BulkPolicy>(s, |mut st: SimState| -> BulkPolicy {
+            st.bulk_net.policy
+        })
+    }
+    fn share_allowed(player_id: u32, dim: i32, cx: i32, cz: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return false
+            }
+            sim_bulk_share_allowed_locked(st.bulk_net, player_id, dim, cx, cz)
+        })
     }
 
     // --- 4: Admin ---

@@ -927,6 +927,8 @@ pub struct HostBridge {
     pub net_head_channel: [u64; 2]
     /// `time_ns` when `net_head_channel` reached the head or was last read, per half.
     pub net_head_since_ns: [u64; 2]
+    /// Lazy heap-boxed `MBN1` bulk-networking state (`None` until first use or ring bind).
+    pub bulk_net: Option<std.Box<BulkNetState>>
 }
 
 /// Active in-memory `.mvid` (`MVID1`) lossless stream accumulator flushed atomically on stop.
@@ -1493,6 +1495,7 @@ pub fn HostBridge.new() -> HostBridge {
         lod: rt_lod_state_new(),
         net_head_channel: [0u64; 2],
         net_head_since_ns: [0u64; 2],
+        bulk_net: .None,
     }
 }
 

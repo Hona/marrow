@@ -22,12 +22,12 @@ If you like Fabric because it stays small and explicit, Marrow will feel familia
 
 ## 1. The 16-service capability-split SDK v3 {#sdk-v2-services}
 
-Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 16-service capability-split SDK v3 (**242 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access:
+Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 16-service capability-split SDK v3 (**252 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access:
 
 - `marrow.Core` (17 ops): timing, Minecraft version, host capabilities, logging, mod metadata, RNG seed, `cfg_get_str`, `state_handle_get`/`set`, and `event_context`.
 - `marrow.Input` (12 ops): keyboard, pointer, scroll, typed characters, active modifier keys, logical player action reads, and local player view angles.
 - `marrow.Assets` (3 ops): read-only `.clot` pack asset reads, localization lookup, and asset existence probes.
-- `marrow.Net` (4 ops): framed channel messaging across server, player, and chunk-tracking scopes.
+- `marrow.Net` (14 ops): framed channel messaging across server, player, and chunk-tracking scopes, plus paced, cancellable, policy-gated bulk transfers over optional `marrow:bulk` (`bulk_subscribe`, `peer_has_channel`, `bulk_send_player`, `bulk_send_server`, `bulk_cancel`, `bulk_poll`, `bulk_take`, `link_stats`, `bulk_policy`, and cooperative `share_allowed`).
 - `marrow.Admin` (4 ops): privileged host command execution, weather, world time, and server broadcast control.
 - `marrow.Ui` (56 ops): capability-safe 2D UI service with kit primitives plus clip, layer, tooltip, drag-and-drop, and composition helpers, `gui_screen_open`/`id`, `set_clipboard`, `send_chat`, `open_local_screen`, `close_local_screen`, read-only open-menu queries (`menu_info`, `menu_slots`, `menu_carried`, `menu_data`, `menu_offers`, `menu_item_details`, `menu_item_enchantments`, `menu_item_text`), read-only displayed HUD queries (`client_message_next`, `boss_bar`, `sidebar_line`), read-only client recipe book queries (`recipes_revision`, `recipes`, `recipe_ingredient`), `server_address`, and open vanilla text-editor queries (`sign_editor`, `book_editor`).
 - `marrow.Gpu` (30 ops): rendering, FOV and camera overrides, `camera_pose`, textures, instanced meshes (`mesh_upload_v32`/`mesh_unregister`), persistent 16-byte distant-terrain LOD regions (`lod_upsert`/`lod_remove`/`lod_set_visible`/`lod_clear`), `memory_info`, skeletal bones, particles, lines, beams, and lights ([`light_draw`](first-lights.md)).

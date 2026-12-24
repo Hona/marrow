@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (16 services, 242 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (16 services, 252 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(16u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(242u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(252u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 17u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -90,11 +90,21 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 1u32, name: "OP_ASSETS_READ_ASSET", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 2u32, name: "OP_ASSETS_LOCALIZE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 3u32, name: "OP_ASSETS_ASSET_EXISTS", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 3u32, name: "Net", side: .Common, cap_bit: 1u64 << 3u64, op_count: 4u32 })
+    svcs.push(SdkServiceSpec { id: 3u32, name: "Net", side: .Common, cap_bit: 1u64 << 3u64, op_count: 14u32 })
     ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 1u32, name: "OP_NET_SEND_SERVER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 2u32, name: "OP_NET_SEND_PLAYER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 3u32, name: "OP_NET_SEND_TRACKING", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 4u32, name: "OP_NET_RECV", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 5u32, name: "OP_NET_BULK_SUBSCRIBE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 6u32, name: "OP_NET_PEER_HAS_CHANNEL", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 7u32, name: "OP_NET_BULK_SEND_PLAYER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 8u32, name: "OP_NET_BULK_SEND_SERVER", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 9u32, name: "OP_NET_BULK_CANCEL", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 10u32, name: "OP_NET_BULK_POLL", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 11u32, name: "OP_NET_BULK_TAKE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 12u32, name: "OP_NET_LINK_STATS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 13u32, name: "OP_NET_BULK_POLICY", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 3u32, local_idx: 14u32, name: "OP_NET_SHARE_ALLOWED", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 4u32, name: "Admin", side: .Server, cap_bit: 1u64 << 4u64, op_count: 4u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 1u32, name: "OP_ADMIN_EXEC_CMD", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 2u32, name: "OP_ADMIN_SET_WEATHER", wire_rev: 1u32 })
@@ -499,6 +509,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     if cur != 0u64 {
         out.push(cur)
     }
+    // 242-opcode ABI v4 snapshot (16 services, #359/#383 Gpu LOD terrain and memory_info).
+    let p242_counts: [u32; 16] = [17u32, 12u32, 3u32, 4u32, 4u32, 56u32, 30u32, 46u32, 32u32, 5u32, 6u32, 9u32, 5u32, 6u32, 5u32, 2u32]
+    if sdk_schema_hash_prefix(schema, p242_counts) is .Some(h242) {
+        if !out.contains(h242) {
+            out.push(h242)
+        }
+    }
     // 237-opcode ABI v4 snapshot (16 services, #368/#381 WorldRead world/dimension identity).
     let p237_counts: [u32; 16] = [17u32, 12u32, 3u32, 4u32, 4u32, 56u32, 25u32, 46u32, 32u32, 5u32, 6u32, 9u32, 5u32, 6u32, 5u32, 2u32]
     if sdk_schema_hash_prefix(schema, p237_counts) is .Some(h237) {
@@ -772,7 +789,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 16u64
-    assert validate_sdk_schema(schema) == .Ok(242u32)
+    assert validate_sdk_schema(schema) == .Ok(252u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -855,7 +872,18 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_GPU_LOD_SET_VISIBLE: u32 = 0x061Cu32")
     assert emitted.contains("pub const OP_GPU_LOD_CLEAR: u32 = 0x061Du32")
     assert emitted.contains("pub const OP_GPU_MEMORY_INFO: u32 = 0x061Eu32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 242u32")
+    assert emitted.contains("pub const OP_NET_BULK_SUBSCRIBE: u32 = 0x0305u32")
+    assert emitted.contains("pub const OP_NET_PEER_HAS_CHANNEL: u32 = 0x0306u32")
+    assert emitted.contains("pub const OP_NET_BULK_SEND_PLAYER: u32 = 0x0307u32")
+    assert emitted.contains("pub const OP_NET_BULK_SEND_SERVER: u32 = 0x0308u32")
+    assert emitted.contains("pub const OP_NET_BULK_CANCEL: u32 = 0x0309u32")
+    assert emitted.contains("pub const OP_NET_BULK_POLL: u32 = 0x030Au32")
+    assert emitted.contains("pub const OP_NET_BULK_TAKE: u32 = 0x030Bu32")
+    assert emitted.contains("pub const OP_NET_LINK_STATS: u32 = 0x030Cu32")
+    assert emitted.contains("pub const OP_NET_BULK_POLICY: u32 = 0x030Du32")
+    assert emitted.contains("pub const OP_NET_SHARE_ALLOWED: u32 = 0x030Eu32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 252u32")
+    assert emitted.contains("0x0169688CC992D764u64 => true,")
     assert emitted.contains("0xA948C1F3E0C4EE92u64 => true,")
     assert emitted.contains("0xE9C0C37F0C3634E2u64 => true,")
     assert emitted.contains("0xF8D420A21541E146u64 => true,")
@@ -994,6 +1022,10 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
     assert sdk_schema_hash_prefix(schema, p237) == .Some(0xA948_C1F3_E0C4_EE92u64)
     assert sdk_schema_is_compat_prefix_63(schema, p237, 0xA948_C1F3_E0C4_EE92u64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_abi_v4_prefix(schema, p237, 0xA948_C1F3_E0C4_EE92u64)
+    let p242: [u32; 16] = [17u32, 12u32, 3u32, 4u32, 4u32, 56u32, 30u32, 46u32, 32u32, 5u32, 6u32, 9u32, 5u32, 6u32, 5u32, 2u32]
+    assert sdk_schema_hash_prefix(schema, p242) == .Some(0x0169_688C_C992_D764u64)
+    assert sdk_schema_is_compat_prefix_63(schema, p242, 0x0169_688C_C992_D764u64 & 0x7FFF_FFFF_FFFF_FFFFu64)
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p242, 0x0169_688C_C992_D764u64)
     assert sdk_schema_is_compat_prefix_63(schema, p153, 0x8609_CD48_96C8_48AFu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p169, 0xADA5_1886_094E_9D5Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p174, 0xB0DC_C11B_2FC9_317Au64 & 0x7FFF_FFFF_FFFF_FFFFu64)

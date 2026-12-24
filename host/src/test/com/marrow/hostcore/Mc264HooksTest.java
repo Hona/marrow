@@ -5259,12 +5259,12 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 31, "expected 31 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 60,
-            "expected 60 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 61,
-            "expected 61 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 62, "expected 62 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 32, "expected 32 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 61,
+            "expected 61 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 62,
+            "expected 62 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 63, "expected 63 client target classes, got " + clientTargets.size());
         for (String cls : List.of(
             Mc264Hooks.CLS_ENTITY,
             Mc264Hooks.CLS_SERVER_PLAYER,
@@ -5558,6 +5558,11 @@ public final class Mc264HooksTest {
         McntDefs.EnchantmentDef enc = new McntDefs.EnchantmentDef(0, "marrow:test", 1L, 0, 11, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0);
         check(McntDefs.synthesizeEnchantmentJson(enc, HostAbi.MC_26_4_1, "marrow:test") != null, "McntDefs accepts MC_26_4_1");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER_LIST, true), "server targets PlayerList");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CONNECTION, true), "server targets Connection");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CONNECTION, false), "client targets Connection");
+        check("marrow.bulk_net_tx_ring".equals(HostCoreRuntime.CFG_BULK_NET_TX_RING), "bulk net tx config key");
+        check("marrow.bulk_net_rx_ring".equals(HostCoreRuntime.CFG_BULK_NET_RX_RING), "bulk net rx config key");
+        check(HostCoreRuntime.BULK_NET_RING_CAPACITY == 8L * 1024L * 1024L, "bulk net ring capacity is 8 MiB");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MINECRAFT, true), "dedicated server skips Minecraft client");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MINECRAFT, false), "client targets Minecraft");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REGISTRY_BUILDER, true), "server targets BuiltinRegistryBuilder");
@@ -5732,6 +5737,19 @@ public final class Mc264HooksTest {
                                     .contains(Mc264Hooks.ENTITY_MOVES + "." + name),
                                 "patched 26.4.1 ServerLevel.EntityCallbacks." + name + " calls EntityMoves");
                         }
+                    } else if (Mc264Hooks.CLS_CONNECTION.equals(internal)) {
+                        check(methodInvokes(patched, "channelActive", "(Lio/netty/channel/ChannelHandlerContext;)V")
+                                .contains(Mc264Hooks.BULK_NET + ".onChannelActive"),
+                            "patched 26.4.1 Connection.channelActive calls Mc264BulkNet.onChannelActive");
+                        check(methodInvokes(patched, "channelInactive", "(Lio/netty/channel/ChannelHandlerContext;)V")
+                                .contains(Mc264Hooks.BULK_NET + ".onChannelInactive"),
+                            "patched 26.4.1 Connection.channelInactive calls Mc264BulkNet.onChannelInactive");
+                    } else if (Mc264Hooks.CLS_PLAYER_LIST.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "placeNewPlayer",
+                            "(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V");
+                        check(inv.contains(Mc264Hooks.BULK_NET + ".onPlaceNewPlayer")
+                                && inv.contains(Mc264Hooks.ADAPTER + ".onPlayerJoin"),
+                            "patched 26.4.1 PlayerList.placeNewPlayer calls Mc264BulkNet.onPlaceNewPlayer and onPlayerJoin");
                     } else if (Mc264Hooks.CLS_ORE_FEATURE.equals(internal)) {
                         check(methodInvokes(patched, "place",
                                 "(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z")

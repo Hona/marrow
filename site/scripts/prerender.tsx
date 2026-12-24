@@ -345,11 +345,11 @@ function buildLlmsTxt(): string {
 - Runtime metadata & release list: ${ORIGIN}/registry/v1/runtime.json
 
 ## Public SDK v3 (\`packages/sdk\`, package \`marrow\`)
-16-service capability-split, side-scoped mod SDK v3 (242 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
+16-service capability-split, side-scoped mod SDK v3 (252 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
 1. \`marrow.Core\`: timing, Minecraft version, host capabilities, logging, mod metadata, and deterministic RNG seed queries.
 2. \`marrow.Input\`: keyboard, pointer, buttons, scroll, typed characters, and active modifier keys.
 3. \`marrow.Assets\`: read-only pack assets, localization lookup, and asset existence probes.
-4. \`marrow.Net\`: framed channel messaging across server, player, and chunk-tracking scopes.
+4. \`marrow.Net\`: framed channel messaging across server, player, and chunk-tracking scopes, plus paced, cancellable, policy-gated bulk transfers over optional \`marrow:bulk\` and cooperative \`share_allowed\`.
 5. \`marrow.Admin\`: privileged host commands, weather, world time, and server broadcasts.
 6. \`marrow.Ui\`: immediate-mode kit primitives, clipping, layers, tooltips, local screen close, clipboard, chat, connected server address, open sign/book editor queries, and composition for Minecraft-native, integer-snapped UIs emitting a semantic UI tree.
 7. \`marrow.Gpu\`: meshes, persistent 16-byte LOD terrain regions (\`lod_upsert\`/\`lod_remove\`/\`lod_set_visible\`/\`lod_clear\`), \`memory_info\`, skeletal bones, particles, VFX, camera overrides, FOV, textures, lines, and volumetric beams.

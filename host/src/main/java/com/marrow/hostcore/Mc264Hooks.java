@@ -26,6 +26,7 @@ public final class Mc264Hooks {
     public static final String WORLD_IDENTITY_CLIENT = "com/marrow/mc264/Mc264WorldIdentityClient";
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
     public static final String ENTITY_MOVES = "com/marrow/mc264/EntityMoves";
+    public static final String BULK_NET = "com/marrow/mc264/Mc264BulkNet";
 
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
@@ -103,6 +104,7 @@ public final class Mc264Hooks {
     public static final String CLS_GUI_GRAPHICS_EXTRACTOR =
         "net/minecraft/client/gui/GuiGraphicsExtractor";
     public static final String CLS_ABSTRACT_CONTAINER_MENU = "net/minecraft/world/inventory/AbstractContainerMenu";
+    public static final String CLS_CONNECTION = "net/minecraft/network/Connection";
     public static final String CLS_SERVER_COMMON_NET = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
     public static final String CLS_SERVER_GAME_NET = "net/minecraft/server/network/ServerGamePacketListenerImpl";
     public static final String CLS_CLIENT_COMMON_NET = "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl";
@@ -470,7 +472,28 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/server/network/ServerCommonPacketListenerImpl;Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)Z",
                 Arg.THIS, Arg.aload(1))
         )),
+        Map.entry(CLS_CONNECTION, List.of(
+            // Track Connection -> Netty Channel weakly without reflection (Connection.channel is private).
+            Hook.tail(
+                "channelActive",
+                "(Lio/netty/channel/ChannelHandlerContext;)V",
+                BULK_NET, "onChannelActive",
+                "(Lnet/minecraft/network/Connection;Lio/netty/channel/ChannelHandlerContext;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tail(
+                "channelInactive",
+                "(Lio/netty/channel/ChannelHandlerContext;)V",
+                BULK_NET, "onChannelInactive",
+                "(Lnet/minecraft/network/Connection;Lio/netty/channel/ChannelHandlerContext;)V",
+                Arg.THIS, Arg.aload(1))
+        )),
         Map.entry(CLS_PLAYER_LIST, List.of(
+            Hook.tail(
+                "placeNewPlayer",
+                "(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V",
+                BULK_NET, "onPlaceNewPlayer",
+                "(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;)V",
+                Arg.aload(1), Arg.aload(2)),
             Hook.tail(
                 "placeNewPlayer",
                 "(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V",

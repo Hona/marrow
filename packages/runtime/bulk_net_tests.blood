@@ -1,0 +1,287 @@
+namespace runtime
+
+priv fn bnt_set_side(bh: u64, is_srv: bool) needs { RtC } {
+    let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+    sl[0u64].is_server_hook = is_srv
+    rt_box_put<HostBridge>(bh, move bx)
+}
+
+priv fn bnt_push_peer_sub(rx_addr: u64, side: u8, peer_id: u32, flags: u16, mod_hash: u64, channel: u32) needs { sys.SysC } {
+    let rec: [u8; 28] = [0u8; 28]
+    bn_put_hdr(mut rec, MBN1_RX_PEER_SUBS, side)
+    wire.put_u32_le(mut rec, 8u64, peer_id)
+    rec[12u64] = (flags & 0xFFu16).to_u8()
+    rec[13u64] = ((flags >> 8u16) & 0xFFu16).to_u8()
+    rec[14u64] = 1u8
+    rec[15u64] = 0u8
+    wire.put_u64_le(mut rec, 16u64, mod_hash)
+    wire.put_u32_le(mut rec, 24u64, channel)
+    assert dual_ring_push(rx_addr, rec)
+}
+
+priv fn bnt_push_rx_data(rx_addr: u64, side: u8, mod_hash: u64, rx_id: u64, peer_id: u32, channel: u32, data: [u8]) needs { sys.SysC } {
+    let hdr: [u8; 32] = [0u8; 32]
+    bn_put_hdr(mut hdr, MBN1_RX_DATA, side)
+    wire.put_u64_le(mut hdr, 8u64, mod_hash)
+    wire.put_u64_le(mut hdr, 16u64, rx_id)
+    wire.put_u32_le(mut hdr, 24u64, peer_id)
+    wire.put_u32_le(mut hdr, 28u64, channel)
+    let empty: [u8; 0] = []
+    assert dual_ring_push_parts(rx_addr, hdr, data, empty)
+}
+
+priv fn bnt_make_send_player_req(player_id: u32, channel: u32, prio: u8, flags: u32, data: [u8]) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(20u64 + data.len())
+    w.push_u32_le(player_id)
+    w.push_u32_le(channel)
+    w.push_u32_le(prio.to_u32())
+    w.push_u32_le(flags)
+    w.push_u32_le(data.len().to_u32())
+    w.push_bytes(data)
+    w.into_vec()
+}
+
+priv fn bnt_make_send_server_req(channel: u32, prio: u8, flags: u32, data: [u8]) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(16u64 + data.len())
+    w.push_u32_le(channel)
+    w.push_u32_le(prio.to_u32())
+    w.push_u32_le(flags)
+    w.push_u32_le(data.len().to_u32())
+    w.push_bytes(data)
+    w.into_vec()
+}
+
+test "issue_369_runtime_bulk_net_side_gating_isolation_and_rings" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        let ring_cap: u64 = 256u64 * 1024u64
+        let ring_len: u64 = dual_ring_total_bytes(ring_cap)
+        let tx_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        let rx_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        let frame: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        assert tx_addr != 0u64 && rx_addr != 0u64 && frame != 0u64 && arena != 0u64
+        defer RtC.mrt_free(tx_addr)
+        defer RtC.mrt_free(rx_addr)
+        defer RtC.mrt_free(frame)
+        defer RtC.mrt_free(arena)
+        assert dual_ring_init(tx_addr, ring_cap)
+        assert dual_ring_init(rx_addr, ring_cap)
+
+        let slot_a: u32 = BUILTIN_MOD_COUNT
+        let slot_b: u32 = BUILTIN_MOD_COUNT + 1u32
+        RtC.mrt_slot_caps_set(slot_a, abi_vtable.SVC_BIT_NET, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, abi_vtable.SVC_BIT_NET, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+
+        let hash_a: u64 = std.hash.xxh64("horizon", 0u64)
+        let hash_b: u64 = std.hash.xxh64("other_mod", 0u64)
+
+        let b0: HostBridge = HostBridge.new()
+        assert b0.bulk_net is .None
+        b0.is_headless_sim = false
+        b0.frame_addr = frame
+        b0.packet_arena_addr = arena
+        rt_slot_mod_id_set(mut b0, slot_a, "horizon")
+        rt_slot_mod_id_set(mut b0, slot_b, "other_mod")
+        rt_bulk_net_refresh_cfg_key(mut b0, CFG_BULK_NET_TX_RING, "${tx_addr}:${ring_len}")
+        rt_bulk_net_refresh_cfg_key(mut b0, CFG_BULK_NET_RX_RING, "${rx_addr}:${ring_len}")
+        rt_slot_put<HostBridge>(bh, move b0)
+
+        // Reserved marrow:bulk hash cannot be spoofed through RuntimeHost.send_*.
+        let res_ch: u64 = marrow.channel_hash("marrow:bulk")
+        provide { RuntimeHost(bh) } {
+            assert !RtHost.send_to(1u32, res_ch, "x")
+            assert !RtHost.send_all(res_ch, "x")
+            assert !RtHost.send_tracking(0i32, 0i32, 0i32, res_ch, "x")
+            assert !RtHost.send_server(res_ch, "x")
+        }
+
+        let b1: [u8; 1] = [0u8; 1]
+        let u8out: [u8; 8] = [0u8; 8]
+        let sp_req: Vec<u8> = bnt_make_send_player_req(20u32, 7u32, 3u8, marrow.BULK_FLAG_CANCEL_ON_DIM, "land")
+        let ss_req: Vec<u8> = bnt_make_send_server_req(7u32, 1u8, 0u32, "ask")
+        let sh_req: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut sh_req, 0u64, 20u32)
+        wire.put_i32_le(mut sh_req, 4u64, 0i32)
+        wire.put_i32_le(mut sh_req, 8u64, 5i32)
+        wire.put_i32_le(mut sh_req, 12u64, 5i32)
+
+        // Side gating: client hook rejects bulk_send_player and share_allowed with SVC_ERR_DENIED.
+        bnt_set_side(bh, false)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_SEND_PLAYER, sp_req.view_of(), mut u8out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SHARE_ALLOWED, sh_req, mut b1) == abi_vtable.SVC_ERR_DENIED
+
+        // Side gating: server hook rejects bulk_send_server with SVC_ERR_DENIED.
+        bnt_set_side(bh, true)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_SEND_SERVER, ss_req.view_of(), mut u8out) == abi_vtable.SVC_ERR_DENIED
+
+        // Subscribe slot_a on both server and client sides (integrated server).
+        let sub_req: [u8; 5] = [0u8; 5]
+        wire.put_u32_le(mut sub_req, 0u64, 7u32)
+        sub_req[4u64] = 1u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_SUBSCRIBE, sub_req, mut b1) == 1i32 && b1[0u64] == 1u8
+        bnt_set_side(bh, false)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_SUBSCRIBE, sub_req, mut b1) == 1i32 && b1[0u64] == 1u8
+
+        let pop: [u8; 128] = [0u8; 128]
+        assert dual_ring_pop(tx_addr, mut pop) == 24i64 && pop[5u64] == MBN1_TX_SUBSCRIBE && pop[6u64] == MBN1_SIDE_SERVER && wire.get_u64_le(pop, 8u64) == hash_a
+        assert dual_ring_pop(tx_addr, mut pop) == 24i64 && pop[5u64] == MBN1_TX_SUBSCRIBE && pop[6u64] == MBN1_SIDE_CLIENT && wire.get_u64_le(pop, 8u64) == hash_a
+
+        // Publish remote peer subscriptions for guest 20 on server and server (0) on client.
+        bnt_push_peer_sub(rx_addr, MBN1_SIDE_SERVER, 20u32, 1u16, hash_a, 7u32)
+        bnt_push_peer_sub(rx_addr, MBN1_SIDE_CLIENT, 0u32, 1u16, hash_a, 7u32)
+
+        // #327: client bulk_send_server refuses before HF_LOCAL_PLAYER_ENTITY is set.
+        bnt_set_side(bh, false)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_SEND_SERVER, ss_req.view_of(), mut u8out) == 8i32
+        assert wire.get_u64_le(u8out, 0u64) == 0u64
+        raw_write_u64(frame + wire.HF_LOCAL_PLAYER_ENTITY, 10u64)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_SEND_SERVER, ss_req.view_of(), mut u8out) == 8i32
+        let cid: u64 = wire.get_u64_le(u8out, 0u64)
+        assert cid != 0u64
+        assert dual_ring_pop(tx_addr, mut pop) == 43i64 && pop[5u64] == MBN1_TX_SEND && pop[6u64] == MBN1_SIDE_CLIENT
+        assert wire.get_u64_le(pop, 8u64) == cid && std.bytes.eq(pop[40u64..43u64], "ask")
+
+        // Server bulk_send_player to guest 20.
+        bnt_set_side(bh, true)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_SEND_PLAYER, sp_req.view_of(), mut u8out) == 8i32
+        let sid: u64 = wire.get_u64_le(u8out, 0u64)
+        assert sid != 0u64 && sid != cid
+        assert dual_ring_pop(tx_addr, mut pop) == 44i64 && pop[5u64] == MBN1_TX_SEND && pop[6u64] == MBN1_SIDE_SERVER
+        assert wire.get_u32_le(pop, 24u64) == 20u32 && pop[32u64] == 3u8 && wire.get_u32_le(pop, 36u64) == marrow.BULK_FLAG_CANCEL_ON_DIM
+
+        // Cross-mod and cross-side cancel isolation.
+        let creq: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut creq, 0u64, sid)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_b, marrow.OP_NET_BULK_CANCEL, creq, mut b1) == 1i32 && b1[0u64] == 0u8
+        bnt_set_side(bh, false)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_CANCEL, creq, mut b1) == 1i32 && b1[0u64] == 0u8
+        bnt_set_side(bh, true)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_CANCEL, creq, mut b1) == 1i32 && b1[0u64] == 1u8
+        assert dual_ring_pop(tx_addr, mut pop) == 24i64 && pop[5u64] == MBN1_TX_CANCEL && wire.get_u64_le(pop, 16u64) == sid
+
+        // LAN/integrated-server RX isolation: server RX blob is invisible to client side and to slot_b.
+        let rx_srv: u64 = (1u64 << 62u64) + 11u64
+        let big_payload: Vec<u8> = Vec.filled<u8>(300u64, 0x5Au8)
+        bnt_push_rx_data(rx_addr, MBN1_SIDE_SERVER, hash_a, rx_srv, 20u32, 7u32, big_payload.view_of())
+        // Also push unsubscribed blob for hash_b -> dropped.
+        bnt_push_rx_data(rx_addr, MBN1_SIDE_SERVER, hash_b, rx_srv + 1u64, 20u32, 7u32, "drop")
+
+        let preq: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut preq, 0u64, 8u32)
+        let presp: [u8; 100] = [0u8; 100]
+        bnt_set_side(bh, false)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_POLL, preq, mut presp) == 4i32
+        assert wire.get_u32_le(presp, 0u64) == 0u32
+        let treq: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut treq, 0u64, rx_srv)
+        wire.put_u32_le(mut treq, 8u64, 300u32)
+        let tresp: Vec<u8> = Vec.filled<u8>(312u64, 0u8)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_TAKE, treq, mut tresp.view_of_mut()) == 12i32
+        assert prim.read_i64_le(tresp.view_of(), 0u64) == .Some(marrow.BULK_TAKE_MISSING)
+
+        bnt_set_side(bh, true)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_b, marrow.OP_NET_BULK_POLL, preq, mut presp) == 4i32
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_b, marrow.OP_NET_BULK_TAKE, treq, mut tresp.view_of_mut()) == 12i32
+        assert prim.read_i64_le(tresp.view_of(), 0u64) == .Some(marrow.BULK_TAKE_MISSING)
+
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_POLL, preq, mut presp) == 28i32
+        assert wire.get_u32_le(presp, 0u64) == 1u32
+        let .Some(ev) = marrow.decode_bulk_event(presp[4u64..28u64]) else { assert false; return }
+        assert ev.id == rx_srv && ev.peer_id == 20u32 && ev.len == 300u32 && ev.kind == marrow.BULK_EVENT_RX_READY
+
+        // Too small (-4) does not free; exact (300) copies and frees; second take returns -1.
+        wire.put_u32_le(mut treq, 8u64, 299u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_TAKE, treq, mut tresp.view_of_mut()) == 12i32
+        assert prim.read_i64_le(tresp.view_of(), 0u64) == .Some(marrow.BULK_TAKE_TOO_SMALL)
+        wire.put_u32_le(mut treq, 8u64, 300u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_TAKE, treq, mut tresp.view_of_mut()) == 312i32
+        assert prim.read_i64_le(tresp.view_of(), 0u64) == .Some(300i64)
+        assert tresp[12u64] == 0x5Au8 && tresp[311u64] == 0x5Au8
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_TAKE, treq, mut tresp.view_of_mut()) == 12i32
+        assert prim.read_i64_le(tresp.view_of(), 0u64) == .Some(marrow.BULK_TAKE_MISSING)
+
+        // Policy + per-mod override + share_rules + player_pos + peer_remove.
+        let pol_rec: [u8; 56] = [0u8; 56]
+        bn_put_hdr(mut pol_rec, MBN1_RX_POLICY, MBN1_SIDE_SERVER)
+        let pol: marrow.BulkPolicy = marrow.bulk_policy_default()
+        pol.max_share_radius_chunks = 10u32
+        assert marrow.encode_bulk_policy(mut pol_rec[8u64..40u64], pol)
+        wire.put_u64_le(mut pol_rec, 40u64, hash_a)
+        wire.put_u32_le(mut pol_rec, 48u64, 0u32)
+        pol_rec[52u64] = 0u8 // horizon disabled
+        pol_rec[53u64] = 0u8
+        assert dual_ring_push(rx_addr, pol_rec)
+
+        let sr_rec: [u8; 44] = [0u8; 44]
+        bn_put_hdr(mut sr_rec, MBN1_RX_SHARE_RULES, MBN1_SIDE_SERVER)
+        wire.put_u32_le(mut sr_rec, 8u64, 1u32)
+        wire.put_u32_le(mut sr_rec, 12u64, 1u32)
+        wire.put_i32_le(mut sr_rec, 16u64, -1i32)
+        wire.put_u32_le(mut sr_rec, 20u64, 0u32)
+        wire.put_i32_le(mut sr_rec, 24u64, 0i32)
+        wire.put_i32_le(mut sr_rec, 28u64, 4i32)
+        wire.put_i32_le(mut sr_rec, 32u64, 4i32)
+        wire.put_i32_le(mut sr_rec, 36u64, 6i32)
+        wire.put_i32_le(mut sr_rec, 40u64, 6i32)
+        assert dual_ring_push(rx_addr, sr_rec)
+
+        let pp_rec: [u8; 24] = [0u8; 24]
+        bn_put_hdr(mut pp_rec, MBN1_RX_PLAYER_POS, MBN1_SIDE_SERVER)
+        wire.put_u32_le(mut pp_rec, 8u64, 20u32)
+        wire.put_i32_le(mut pp_rec, 12u64, 0i32)
+        wire.put_i32_le(mut pp_rec, 16u64, 0i32)
+        wire.put_i32_le(mut pp_rec, 20u64, 0i32)
+        assert dual_ring_push(rx_addr, pp_rec)
+
+        // Disabled mod sees BULK_ENABLED cleared and cannot send.
+        let pbuf: [u8; 32] = [0u8; 32]
+        let empty: [u8; 0] = []
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_POLICY, empty, mut pbuf) == 32i32
+        let .Some(eff_a) = marrow.decode_bulk_policy(pbuf) else { assert false; return }
+        assert (eff_a.flags & marrow.BULK_POLICY_FLAG_ENABLED) == 0u32
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_SEND_PLAYER, sp_req.view_of(), mut u8out) == 8i32
+        assert wire.get_u64_le(u8out, 0u64) == 0u64
+
+        // share_allowed: (5,5) is in denied rect; (10,0) allowed; (11,0) over radius.
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SHARE_ALLOWED, sh_req, mut b1) == 1i32 && b1[0u64] == 0u8
+        wire.put_i32_le(mut sh_req, 8u64, 10i32)
+        wire.put_i32_le(mut sh_req, 12u64, 0i32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SHARE_ALLOWED, sh_req, mut b1) == 1i32 && b1[0u64] == 1u8
+        wire.put_i32_le(mut sh_req, 8u64, 11i32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SHARE_ALLOWED, sh_req, mut b1) == 1i32 && b1[0u64] == 0u8
+
+        // World reset preserves & re-queues local_subs, clears player_pos and peer_subs.
+        let bx1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl1: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx1)
+        rt_bulk_net_reset_world(mut sl1[0u64])
+        assert rt_flush_pending_bulk_net(mut sl1[0u64]) == 2u64
+        rt_box_put<HostBridge>(bh, move bx1)
+        assert dual_ring_pop(tx_addr, mut pop) == 24i64 && pop[5u64] == MBN1_TX_SUBSCRIBE
+        assert dual_ring_pop(tx_addr, mut pop) == 24i64 && pop[5u64] == MBN1_TX_SUBSCRIBE
+        wire.put_i32_le(mut sh_req, 8u64, 0i32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_SHARE_ALLOWED, sh_req, mut b1) == 1i32 && b1[0u64] == 0u8
+
+        // Slot close (reload/disable/quarantine) emits MBN1_TX_MOD_RESET(SIDE_BOTH, hash_a).
+        let bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx2)
+        rt_bulk_net_close_slot(mut sl2[0u64], slot_a)
+        assert rt_flush_pending_bulk_net(mut sl2[0u64]) == 1u64
+        rt_box_put<HostBridge>(bh, move bx2)
+        assert dual_ring_pop(tx_addr, mut pop) == 16i64 && pop[5u64] == MBN1_TX_MOD_RESET && pop[6u64] == MBN1_SIDE_BOTH && wire.get_u64_le(pop, 8u64) == hash_a
+
+        // Dedicated server flag also blocks bulk_send_server even when is_server_hook == false.
+        bnt_set_side(bh, false)
+        raw_write_u32(frame + wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot_a, marrow.OP_NET_BULK_SEND_SERVER, ss_req.view_of(), mut u8out) == abi_vtable.SVC_ERR_DENIED
+    }
+}

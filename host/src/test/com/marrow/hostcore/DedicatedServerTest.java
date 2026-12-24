@@ -182,8 +182,9 @@ public final class DedicatedServerTest {
             }
         }
         if (!serverTargets.contains(Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE)
-            || !serverTargets.contains(Mc264Hooks.CLS_SERVER_PLAYER)) {
-            throw new AssertionError("Mc264Hooks must target ServerPlayerGameMode and ServerPlayer on dedicated server");
+            || !serverTargets.contains(Mc264Hooks.CLS_SERVER_PLAYER)
+            || !serverTargets.contains(Mc264Hooks.CLS_CONNECTION)) {
+            throw new AssertionError("Mc264Hooks must target ServerPlayerGameMode, ServerPlayer, and Connection on dedicated server");
         }
         for (String containerCls : List.of(
             Mc264Hooks.CLS_BLOCK_ENTITY,
@@ -262,7 +263,30 @@ public final class DedicatedServerTest {
                 java.lang.invoke.MethodHandle onContainerChanged = java.lang.invoke.MethodHandles.publicLookup()
                     .findStatic(adCls, "onContainerBlockEntityChanged",
                         java.lang.invoke.MethodType.methodType(void.class, containerCls));
+                Class<?> bulkCls = Class.forName("com.marrow.mc264.Mc264BulkNet", true, serverLoader);
+                Class<?> connCls = Class.forName("net.minecraft.network.Connection", false, serverLoader);
+                Class<?> ctxCls = Class.forName("io.netty.channel.ChannelHandlerContext", false, serverLoader);
+                Class<?> spCls = Class.forName("net.minecraft.server.level.ServerPlayer", false, serverLoader);
+                java.lang.invoke.MethodHandle onChAct = java.lang.invoke.MethodHandles.publicLookup()
+                    .findStatic(bulkCls, "onChannelActive",
+                        java.lang.invoke.MethodType.methodType(void.class, connCls, ctxCls));
+                java.lang.invoke.MethodHandle onChInact = java.lang.invoke.MethodHandles.publicLookup()
+                    .findStatic(bulkCls, "onChannelInactive",
+                        java.lang.invoke.MethodType.methodType(void.class, connCls, ctxCls));
+                java.lang.invoke.MethodHandle onPlace = java.lang.invoke.MethodHandles.publicLookup()
+                    .findStatic(bulkCls, "onPlaceNewPlayer",
+                        java.lang.invoke.MethodType.methodType(void.class, connCls, spCls));
+                java.lang.invoke.MethodHandle getBulk = java.lang.invoke.MethodHandles.publicLookup()
+                    .findVirtual(adCls, "bulkNet", java.lang.invoke.MethodType.methodType(bulkCls));
                 try {
+                    onChAct.invokeWithArguments(new Object[] { null, null });
+                    onChInact.invokeWithArguments(new Object[] { null, null });
+                    onPlace.invokeWithArguments(new Object[] { null, null });
+                    Object bn = getBulk.invoke(adapter);
+                    if (bn == null || bulkCls.getMethod("serverScheduler").invoke(bn) == null
+                        || bulkCls.getMethod("clientScheduler").invoke(bn) != null) {
+                        throw new AssertionError("Mc264BulkNet on dedicated server must have serverScheduler only");
+                    }
                     onContainerChanged.invokeWithArguments(new Object[] { null });
                     iface.getMethod("uninstall").invoke(adapter);
                     onContainerChanged.invokeWithArguments(new Object[] { null });
