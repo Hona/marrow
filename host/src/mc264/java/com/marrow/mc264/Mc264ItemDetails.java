@@ -20,11 +20,16 @@ import net.minecraft.core.component.DataComponentType;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.locale.Language;
 import net.minecraft.nbt.ByteArrayTag;
-import net.minecraft.nbt.CollectionTag;
+import net.minecraft.nbt.ByteTag;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.DoubleTag;
+import net.minecraft.nbt.FloatTag;
 import net.minecraft.nbt.IntArrayTag;
+import net.minecraft.nbt.IntTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.LongArrayTag;
+import net.minecraft.nbt.LongTag;
+import net.minecraft.nbt.ShortTag;
 import net.minecraft.nbt.StringTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
@@ -56,6 +61,8 @@ import net.minecraft.world.item.enchantment.ItemEnchantments;
 final class Mc264ItemDetails {
     private static final int MAX_PLAYERS = 256;
     private static final int MENU_MAX_SLOTS = 512;
+    /** Maximum emitted SNBT container nesting depth (matches {@code Mc264StackSerializer.MAX_NBT_DEPTH}). */
+    static final int MAX_CUSTOM_DATA_DEPTH = 64;
 
     private Mc264ItemDetails() {}
 
@@ -63,6 +70,7 @@ final class Mc264ItemDetails {
     static final class EncodeScratch {
         private byte[] recBuf;
         private final byte[] ctrlBuf = new byte[ItemDetailsCodec.MID1_HEADER_BYTES];
+        private final boolean[] customDataTooLarge = new boolean[1];
         private long[] enchHashes;
         private int[] enchLevels;
         private ArrayList<String> lore;
@@ -164,99 +172,292 @@ final class Mc264ItemDetails {
 
     /**
      * Returns the stack's {@code CUSTOM_DATA} as SNBT for {@code ITEM_TEXT_CUSTOM_DATA}, without the entries
-     * Marrow keeps there, or {@code null} when nothing is left. Stops soon after
-     * {@link ItemDetailsCodec#MAX_TOTAL_TEXT_BYTES}, which the codec then reports as too large.
+     * Marrow keeps there, or {@code null} when absent, empty after stripping Marrow's entries, or rejected
+     * by the {@link ItemDetailsCodec#MAX_TOTAL_TEXT_BYTES} UTF-8 cap or {@link #MAX_CUSTOM_DATA_DEPTH}
+     * nesting cap (in which case {@code tooLarge[0]} is set to {@code true}).
      */
-    static String customDataSnbt(ItemStack stack) {
+    static String customDataSnbt(ItemStack stack, boolean[] tooLarge) {
+        if (tooLarge != null) {
+            tooLarge[0] = false;
+        }
         CustomData data = stack.get(DataComponents.CUSTOM_DATA);
         if (data == null) {
             return null;
+        }
+        if (data.isEmpty()) {
+            return "{}";
         }
         CompoundTag tag = data.copyTag();
         if (tag.keySet().removeIf(Mc264ItemDetails::isMarrowDataKey) && tag.isEmpty()) {
             return null;
         }
-        StringBuilder out = new StringBuilder();
-        appendSnbt(out, tag);
-        return out.toString();
+        SnbtWriter writer = new SnbtWriter(ItemDetailsCodec.MAX_TOTAL_TEXT_BYTES);
+        if (!writer.appendTag(tag, 0)) {
+            if (tooLarge != null) {
+                tooLarge[0] = true;
+            }
+            return null;
+        }
+        return writer.out.toString();
     }
 
-    /** Matches {@code marrow:mcp1} and the {@code marrow_mcp1} family of {@code custom_data.blood}. */
+    /** Matches {@code marrow:mcp1} and the exact wrapper keys of {@code custom_data.blood}. */
     private static boolean isMarrowDataKey(String key) {
-        return key.equals(Mc264StackSerializer.CUSTOM_DATA_RAW_MCP1_TAG)
-            || key.startsWith("marrow_") && key.endsWith("mcp1");
+        return switch (key) {
+            case Mc264StackSerializer.CUSTOM_DATA_RAW_MCP1_TAG,
+                "marrow_mcp1",
+                "marrow_rs_mcp1",
+                "marrow_eio_mcp1",
+                "marrow_lio_mcp1",
+                "marrow_mek_mcp1" -> true;
+            default -> false;
+        };
     }
 
     /**
-     * Appends {@code tag} in the form {@code nbt.parse_snbt} reads. {@link Tag#toString()} is no option: it
-     * has no size limit and prints lists of mixed types and control characters that parser rejects.
+     * Bounded SNBT writer producing the exact form {@code nbt.parse_snbt} reads. {@link Tag#toString()}
+     * is not used because it has no UTF-8 byte or depth limit and prints mixed lists and control
+     * characters that {@code nbt.parse_snbt} rejects.
      */
-    private static void appendSnbt(StringBuilder out, Tag tag) {
-        if (tag instanceof CompoundTag compound) {
-            out.append('{');
-            String sep = "";
-            for (String key : new TreeSet<>(compound.keySet())) {
-                if (out.length() > ItemDetailsCodec.MAX_TOTAL_TEXT_BYTES) {
-                    return;
-                }
-                out.append(sep);
-                appendQuoted(out, key);
-                out.append(':');
-                appendSnbt(out, compound.get(key));
-                sep = ",";
-            }
-            out.append('}');
-        } else if (tag instanceof CollectionTag list) {
-            out.append(list instanceof ByteArrayTag ? "[B;"
-                : list instanceof IntArrayTag ? "[I;"
-                : list instanceof LongArrayTag ? "[L;" : "[");
-            // Like the binary format, a list of mixed types holds its non-compounds as {"":value}.
-            boolean compounds = list instanceof ListTag
-                && (list.stream().map(Tag::getId).distinct().limit(2).count() > 1
-                    || !list.isEmpty() && list.get(0) instanceof CompoundTag);
-            String sep = "";
-            for (Tag element : list) {
-                if (out.length() > ItemDetailsCodec.MAX_TOTAL_TEXT_BYTES) {
-                    return;
-                }
-                out.append(sep);
-                boolean wrap = compounds
-                    && !(element instanceof CompoundTag c && (c.size() != 1 || !c.contains("")));
-                if (wrap) {
-                    out.append("{\"\":");
-                }
-                appendSnbt(out, element);
-                if (wrap) {
-                    out.append('}');
-                }
-                sep = ",";
-            }
-            out.append(']');
-        } else if (tag instanceof StringTag string) {
-            appendQuoted(out, string.value());
-        } else {
-            out.append(tag);
-        }
-    }
+    private static final class SnbtWriter {
+        private final StringBuilder out = new StringBuilder();
+        private final int maxUtf8Bytes;
+        private int utf8Bytes;
 
-    private static void appendQuoted(StringBuilder out, String s) {
-        out.append('"');
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c < ' ') {
-                out.append("\\u").append(HexFormat.of().toHexDigits(c));
-            } else {
-                if (c == '"' || c == '\\') {
-                    out.append('\\');
-                }
-                out.append(c);
-            }
+        private SnbtWriter(int maxUtf8Bytes) {
+            this.maxUtf8Bytes = maxUtf8Bytes;
         }
-        out.append('"');
+
+        private boolean appendAscii(char c) {
+            if (utf8Bytes >= maxUtf8Bytes) {
+                return false;
+            }
+            out.append(c);
+            utf8Bytes++;
+            return true;
+        }
+
+        private boolean appendAscii(String s) {
+            int n = s.length();
+            if (n > maxUtf8Bytes - utf8Bytes) {
+                return false;
+            }
+            out.append(s);
+            utf8Bytes += n;
+            return true;
+        }
+
+        private boolean appendTag(Tag tag, int depth) {
+            if (tag == null) {
+                return false;
+            }
+            if (tag instanceof CompoundTag compound) {
+                if (depth >= MAX_CUSTOM_DATA_DEPTH || !appendAscii('{')) {
+                    return false;
+                }
+                int size = compound.size();
+                if (size > 0) {
+                    // Minimum 5 bytes per entry: `"":0` plus `,` (or closing `}` on the last entry).
+                    if (size > (maxUtf8Bytes - utf8Bytes) / 5) {
+                        return false;
+                    }
+                    boolean first = true;
+                    for (String key : new TreeSet<>(compound.keySet())) {
+                        if (!first && !appendAscii(',')) {
+                            return false;
+                        }
+                        first = false;
+                        if (!appendQuoted(key) || !appendAscii(':') || !appendTag(compound.get(key), depth + 1)) {
+                            return false;
+                        }
+                    }
+                }
+                return appendAscii('}');
+            }
+            if (tag instanceof ByteArrayTag bytes) {
+                byte[] arr = bytes.getAsByteArray();
+                if (!appendAscii("[B;") || arr.length > (maxUtf8Bytes - utf8Bytes) / 3) {
+                    return false;
+                }
+                for (int i = 0; i < arr.length; i++) {
+                    if ((i > 0 && !appendAscii(','))
+                        || !appendAscii(Byte.toString(arr[i]))
+                        || !appendAscii('b')) {
+                        return false;
+                    }
+                }
+                return appendAscii(']');
+            }
+            if (tag instanceof IntArrayTag ints) {
+                int[] arr = ints.getAsIntArray();
+                if (!appendAscii("[I;") || arr.length > (maxUtf8Bytes - utf8Bytes) / 2) {
+                    return false;
+                }
+                for (int i = 0; i < arr.length; i++) {
+                    if ((i > 0 && !appendAscii(',')) || !appendAscii(Integer.toString(arr[i]))) {
+                        return false;
+                    }
+                }
+                return appendAscii(']');
+            }
+            if (tag instanceof LongArrayTag longs) {
+                long[] arr = longs.getAsLongArray();
+                if (!appendAscii("[L;") || arr.length > (maxUtf8Bytes - utf8Bytes) / 3) {
+                    return false;
+                }
+                for (int i = 0; i < arr.length; i++) {
+                    if ((i > 0 && !appendAscii(','))
+                        || !appendAscii(Long.toString(arr[i]))
+                        || !appendAscii('L')) {
+                        return false;
+                    }
+                }
+                return appendAscii(']');
+            }
+            if (tag instanceof ListTag list) {
+                if (depth >= MAX_CUSTOM_DATA_DEPTH || !appendAscii('[')) {
+                    return false;
+                }
+                int size = list.size();
+                if (size > 0) {
+                    // Minimum 2 bytes per element: `0` plus `,` (or closing `]` on the last element).
+                    if (size > (maxUtf8Bytes - utf8Bytes) / 2) {
+                        return false;
+                    }
+                    // Like vanilla's binary format, a compound or mixed-type list wraps non-compounds
+                    // and single-`""`-key compounds as {"":value}.
+                    boolean compounds = false;
+                    byte firstId = 0;
+                    for (int i = 0; i < size; i++) {
+                        Tag el = list.get(i);
+                        if (el == null) {
+                            return false;
+                        }
+                        byte id = el.getId();
+                        if (i == 0) {
+                            firstId = id;
+                            if (id == Tag.TAG_COMPOUND) {
+                                compounds = true;
+                                break;
+                            }
+                        } else if (id != firstId) {
+                            compounds = true;
+                            break;
+                        }
+                    }
+                    for (int i = 0; i < size; i++) {
+                        if (i > 0 && !appendAscii(',')) {
+                            return false;
+                        }
+                        Tag element = list.get(i);
+                        if (element == null) {
+                            return false;
+                        }
+                        boolean wrap = compounds
+                            && !(element instanceof CompoundTag c && (c.size() != 1 || !c.contains("")));
+                        int childDepth = depth + 1;
+                        if (wrap) {
+                            if (childDepth >= MAX_CUSTOM_DATA_DEPTH || !appendAscii("{\"\":")) {
+                                return false;
+                            }
+                            childDepth++;
+                        }
+                        if (!appendTag(element, childDepth)) {
+                            return false;
+                        }
+                        if (wrap && !appendAscii('}')) {
+                            return false;
+                        }
+                    }
+                }
+                return appendAscii(']');
+            }
+            if (tag instanceof StringTag string) {
+                return appendQuoted(string.value());
+            }
+            if (tag instanceof ByteTag b) {
+                return appendAscii(Byte.toString(b.value())) && appendAscii('b');
+            }
+            if (tag instanceof ShortTag s) {
+                return appendAscii(Short.toString(s.value())) && appendAscii('s');
+            }
+            if (tag instanceof IntTag n) {
+                return appendAscii(Integer.toString(n.value()));
+            }
+            if (tag instanceof LongTag l) {
+                return appendAscii(Long.toString(l.value())) && appendAscii('L');
+            }
+            if (tag instanceof FloatTag f) {
+                return appendAscii(Float.toString(f.value())) && appendAscii('f');
+            }
+            if (tag instanceof DoubleTag d) {
+                return appendAscii(Double.toString(d.value())) && appendAscii('d');
+            }
+            // Fail closed on EndTag or any unexpected Tag implementation.
+            return false;
+        }
+
+        private boolean appendQuoted(String s) {
+            if (s == null || !appendAscii('"')) {
+                return false;
+            }
+            // Every UTF-16 char emits at least one UTF-8 byte, plus one byte for the closing quote.
+            if (s.length() >= maxUtf8Bytes - utf8Bytes) {
+                return false;
+            }
+            HexFormat hex = HexFormat.of();
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c < ' ' || c == 0x7F) {
+                    if (6 > maxUtf8Bytes - utf8Bytes) {
+                        return false;
+                    }
+                    out.append("\\u").append(hex.toHexDigits(c));
+                    utf8Bytes += 6;
+                } else if (c == '"' || c == '\\') {
+                    if (2 > maxUtf8Bytes - utf8Bytes) {
+                        return false;
+                    }
+                    out.append('\\').append(c);
+                    utf8Bytes += 2;
+                } else if (c < 0x80) {
+                    if (!appendAscii(c)) {
+                        return false;
+                    }
+                } else if (c < 0x800) {
+                    if (2 > maxUtf8Bytes - utf8Bytes) {
+                        return false;
+                    }
+                    out.append(c);
+                    utf8Bytes += 2;
+                } else if (Character.isHighSurrogate(c)) {
+                    if (i + 1 < s.length() && Character.isLowSurrogate(s.charAt(i + 1))) {
+                        if (4 > maxUtf8Bytes - utf8Bytes) {
+                            return false;
+                        }
+                        out.append(c).append(s.charAt(++i));
+                        utf8Bytes += 4;
+                    } else if (!appendAscii('?')) {
+                        return false;
+                    }
+                } else if (Character.isLowSurrogate(c)) {
+                    if (!appendAscii('?')) {
+                        return false;
+                    }
+                } else {
+                    if (3 > maxUtf8Bytes - utf8Bytes) {
+                        return false;
+                    }
+                    out.append(c);
+                    utf8Bytes += 3;
+                }
+            }
+            return appendAscii('"');
+        }
     }
 
     private static int encodeStack(
-        EncodeScratch sc, long ownerId, int slot, ItemStack stack, String customData
+        EncodeScratch sc, long ownerId, int slot, ItemStack stack, boolean includeCustomData
     ) {
         byte[] dst = sc.ensureRecBuf();
         sc.lore.clear();
@@ -400,6 +601,11 @@ final class Mc264ItemDetails {
             flags |= ItemDetailsCodec.FLAG_HAS_OTHER;
         }
 
+        String customData = null;
+        sc.customDataTooLarge[0] = false;
+        if (includeCustomData) {
+            customData = customDataSnbt(stack, sc.customDataTooLarge);
+        }
         int len = ItemDetailsCodec.encodeSet(
             dst,
             ownerId,
@@ -419,6 +625,7 @@ final class Mc264ItemDetails {
             sc.lore,
             sc.pages,
             customData,
+            sc.customDataTooLarge[0],
             false
         );
         sc.lore.clear();
@@ -435,7 +642,7 @@ final class Mc264ItemDetails {
             return false;
         }
         // The summary has no text, and custom data already sets FLAG_HAS_OTHER as a patched component.
-        int len = encodeStack(sc, 0L, 0, stack, null);
+        int len = encodeStack(sc, 0L, 0, stack, false);
         return len > 0
             && ItemDetailsCodec.copySummaryFromMid1Set(sc.recBuf, len, dst, off) == ItemDetailsCodec.SUMMARY_BYTES;
     }
@@ -580,7 +787,7 @@ final class Mc264ItemDetails {
                         }
                     }
                 } else {
-                    int n = encodeStack(scratch, eid, s, cur, customDataSnbt(cur));
+                    int n = encodeStack(scratch, eid, s, cur, true);
                     if (n > 0 && runtime.publishPlayerItemDetails(scratch.recBuf, 0, n)) {
                         if (prev == null) {
                             prev = new ItemStack[PlayerInvSync.PLAYER_TOTAL_SLOTS];
@@ -691,7 +898,7 @@ final class Mc264ItemDetails {
                         }
                     }
                 } else {
-                    int n = encodeStack(scratch, ownerId, i, cur, customDataSnbt(cur));
+                    int n = encodeStack(scratch, ownerId, i, cur, true);
                     if (n > 0 && runtime.publishMenuItemDetails(scratch.recBuf, 0, n)) {
                         if (slots == null) {
                             slots = new ItemStack[MENU_MAX_SLOTS];

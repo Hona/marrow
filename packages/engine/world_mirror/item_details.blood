@@ -637,11 +637,15 @@ pub fn item_details_apply_mid1(
         if data_len == 0u64 || data_len == MID1_CUSTOM_DATA_TOO_LARGE {
             return false
         }
+        let dropped_summary: MirroredItemDetails = summary
+        dropped_summary.flags = dropped_summary.flags | ITEM_FLAG_HAS_OTHER
         let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() - data_len)
-        rest.push_bytes(payload[0u64..38u64])
+        rest.push_bytes(payload[0u64..12u64])
+        rest.push_u32_le(dropped_summary.flags)
+        rest.push_bytes(payload[16u64..38u64])
         rest.push_u16_le(MID1_CUSTOM_DATA_TOO_LARGE.to_u16())
         rest.push_bytes(payload[MID1_SET_FIXED_BYTES..payload.len() - data_len])
-        return item_details_put_validated(mut store, owner_id, slot, summary, rest.view_of())
+        return item_details_put_validated(mut store, owner_id, slot, dropped_summary, rest.view_of())
     }
     false
 }

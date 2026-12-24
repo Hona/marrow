@@ -1208,29 +1208,138 @@ public final class Mc264StackSerializerTest {
             }
         }
 
-        private static String snbtOf(String customData) throws Exception {
+        private static String snbtOf(String customData, boolean[] tooLarge) throws Exception {
             ItemStack stack = new ItemStack(Items.STICK);
             stack.set(DataComponents.CUSTOM_DATA,
                 CustomData.of(net.minecraft.nbt.TagParser.parseCompoundFully(customData)));
-            return Mc264ItemDetails.customDataSnbt(stack);
+            return Mc264ItemDetails.customDataSnbt(stack, tooLarge);
+        }
+
+        private static String snbtOfTag(CompoundTag tag, boolean[] tooLarge) {
+            ItemStack stack = new ItemStack(Items.STICK);
+            stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+            return Mc264ItemDetails.customDataSnbt(stack, tooLarge);
         }
 
         private static void testCustomDataSnbt() throws Exception {
-            check(Mc264ItemDetails.customDataSnbt(new ItemStack(Items.STICK)) == null, "no custom data");
-            checkEq("{}", snbtOf("{}"), "empty compound stays apart from none");
+            boolean[] tooLarge = new boolean[1];
+            check(Mc264ItemDetails.customDataSnbt(new ItemStack(Items.STICK), tooLarge) == null && !tooLarge[0],
+                "no custom data");
+            checkEq("{}", snbtOf("{}", tooLarge), "empty compound stays apart from none");
+            check(!tooLarge[0], "empty compound not too large");
             // The same text is parsed by "parse_snbt reads custom data as the host writes it" in packages/core/nbt.
             checkEq(
                 "{\"a b\":[B;1b,-2b],\"i\":[I;1,-2],\"id\":\"say \\\"hi\\\" \\\\ \u5251 \\u0001\","
                     + "\"l\":[L;3L],\"mixed\":[{\"\":1},{\"\":\"two\"},{\"k\":2s}],\"n\":{\"d\":1.5d,\"f\":0.1f}}",
                 snbtOf("{n:{f:0.1f,d:1.5d},id:'say \"hi\" \\\\ \u5251 \\x01',mixed:[1,'two',{k:2s}],"
-                    + "l:[L;3L],i:[I;1,-2],'a b':[B;1b,-2b]}"),
+                    + "l:[L;3L],i:[I;1,-2],'a b':[B;1b,-2b]}", tooLarge),
                 "keys sorted, strings escaped, mixed list wrapped");
-            checkEq(null, snbtOf("{'marrow:mcp1':[B;1b],marrow_mcp1:[B;1b],marrow_eio_mcp1:[B;1b]}"),
+            check(!tooLarge[0], "sample compound not too large");
+
+            // Exact Marrow wrapper keys are stripped without mutating the live stack; unrelated keys stay.
+            checkEq(null, snbtOf("{'marrow:mcp1':[B;1b],marrow_mcp1:[B;1b],marrow_rs_mcp1:[B;1b],"
+                + "marrow_eio_mcp1:[B;1b],marrow_lio_mcp1:[B;1b],marrow_mek_mcp1:[B;1b]}", tooLarge),
                 "Marrow's own entries are not the server's");
-            checkEq("{\"id\":\"X\"}", snbtOf("{'marrow:mcp1':[B;1b],id:X}"), "server entry beside Marrow's own");
-            int max = com.marrow.hostcore.ItemDetailsCodec.MAX_TOTAL_TEXT_BYTES;
-            int cut = snbtOf("{big:[I;" + "1,".repeat(200_000) + "1]}").length();
-            check(cut > max && cut < max + 100, "writing stops soon after the limit: " + cut);
+            check(!tooLarge[0], "stripped-only compound is absent, not too large");
+            checkEq("{\"marrow_other_mcp1\":1}", snbtOf("{marrow_other_mcp1:1}", tooLarge),
+                "non-wrapper marrow_*_mcp1 key preserved");
+            ItemStack live = new ItemStack(Items.STICK);
+            CompoundTag liveTag = new CompoundTag();
+            liveTag.putByteArray(Mc264StackSerializer.CUSTOM_DATA_RAW_MCP1_TAG, new byte[] { 1 });
+            liveTag.putString("id", "X");
+            live.set(DataComponents.CUSTOM_DATA, CustomData.of(liveTag));
+            checkEq("{\"id\":\"X\"}", Mc264ItemDetails.customDataSnbt(live, tooLarge),
+                "server entry beside Marrow's own");
+            check(live.get(DataComponents.CUSTOM_DATA).copyTag()
+                .contains(Mc264StackSerializer.CUSTOM_DATA_RAW_MCP1_TAG),
+                "customDataSnbt does not mutate live ItemStack custom_data");
+
+            // Single-empty-key compound inside a compound list is wrapped unambiguously, matching binary NBT.
+            CompoundTag wrapRoot = new CompoundTag();
+            net.minecraft.nbt.ListTag wrapList = new net.minecraft.nbt.ListTag();
+            CompoundTag singleEmpty = new CompoundTag();
+            singleEmpty.putInt("", 1);
+            CompoundTag twoKeys = new CompoundTag();
+            twoKeys.putInt("", 1);
+            twoKeys.putInt("a", 2);
+            wrapList.add(singleEmpty);
+            wrapList.add(new CompoundTag());
+            wrapList.add(twoKeys);
+            wrapRoot.put("w", wrapList);
+            checkEq("{\"w\":[{\"\":{\"\":1}},{},{\"\":1,\"a\":2}]}",
+                snbtOfTag(wrapRoot, tooLarge), "wrapper compound preserved");
+
+            // Control chars (including NUL and DEL), valid surrogate pairs, unpaired surrogates, and special floats.
+            CompoundTag edge = new CompoundTag();
+            edge.putString("s", "\u0000\n\r\t\u001f\u007f\uD83D\uDD25\uD800\uDC00\uD800x\uDC00");
+            edge.putFloat("fnan", Float.NaN);
+            edge.putFloat("finf", Float.POSITIVE_INFINITY);
+            edge.putFloat("fninf", Float.NEGATIVE_INFINITY);
+            @SuppressWarnings("removal")
+            Tag negZeroF = new net.minecraft.nbt.FloatTag(-0.0f);
+            edge.put("fnz", negZeroF);
+            edge.putFloat("fmin", Float.MIN_VALUE);
+            edge.putFloat("fmax", Float.MAX_VALUE);
+            edge.putDouble("dnan", Double.NaN);
+            edge.putDouble("dinf", Double.POSITIVE_INFINITY);
+            edge.putDouble("dninf", Double.NEGATIVE_INFINITY);
+            @SuppressWarnings("removal")
+            Tag negZeroD = new net.minecraft.nbt.DoubleTag(-0.0d);
+            edge.put("dnz", negZeroD);
+            edge.putDouble("dmin", Double.MIN_VALUE);
+            edge.putDouble("dmax", Double.MAX_VALUE);
+            edge.putDouble("dsci", 1.0e-5d);
+            checkEq(
+                "{\"dinf\":Infinityd,\"dmax\":1.7976931348623157E308d,\"dmin\":4.9E-324d,"
+                    + "\"dnan\":NaNd,\"dninf\":-Infinityd,\"dnz\":-0.0d,\"dsci\":1.0E-5d,"
+                    + "\"finf\":Infinityf,\"fmax\":3.4028235E38f,\"fmin\":1.4E-45f,"
+                    + "\"fnan\":NaNf,\"fninf\":-Infinityf,\"fnz\":-0.0f,"
+                    + "\"s\":\"\\u0000\\u000a\\u000d\\u0009\\u001f\\u007f\uD83D\uDD25\uD800\uDC00?x?\"}",
+                snbtOfTag(edge, tooLarge), "escapes, surrogates, and float/double edge cases");
+            check(!tooLarge[0], "edge compound fits");
+
+            // EndTag fails closed instead of emitting unquoted END.
+            CompoundTag withEnd = new CompoundTag();
+            withEnd.put("bad", net.minecraft.nbt.EndTag.INSTANCE);
+            check(snbtOfTag(withEnd, tooLarge) == null && tooLarge[0], "EndTag fails closed");
+
+            // UTF-8 byte budget enforced strictly (arrays, escaped control-char strings, and 3-byte CJK).
+            int max = ItemDetailsCodec.MAX_TOTAL_TEXT_BYTES;
+            check(snbtOf("{big:[I;" + "1,".repeat(200_000) + "1]}", tooLarge) == null && tooLarge[0],
+                "huge int array rejected as too large");
+            CompoundTag ctrlBomb = new CompoundTag();
+            ctrlBomb.putString("k", "\u0001".repeat(6_000)); // 36,000 escaped UTF-8 bytes
+            check(snbtOfTag(ctrlBomb, tooLarge) == null && tooLarge[0],
+                "control-char expansion rejected inside quoted string");
+            CompoundTag cjkExact = new CompoundTag();
+            // {"k":"..."} overhead is 8 bytes; 10920 * 3 + 8 = 32768 exact.
+            cjkExact.putString("k", "\u4E2D".repeat((max - 8) / 3));
+            String cjkOk = snbtOfTag(cjkExact, tooLarge);
+            check(cjkOk != null && !tooLarge[0]
+                && cjkOk.getBytes(StandardCharsets.UTF_8).length == max,
+                "exact 32 KiB UTF-8 CJK compound fits");
+            CompoundTag cjkOver = new CompoundTag();
+            cjkOver.putString("k", "\u4E2D".repeat((max - 8) / 3 + 1));
+            check(snbtOfTag(cjkOver, tooLarge) == null && tooLarge[0],
+                "32 KiB + 3 UTF-8 CJK compound rejected early");
+
+            // Nesting depth cap: 64 containers fit, 65 and 512 fail closed as too large.
+            for (int depth : new int[] { Mc264ItemDetails.MAX_CUSTOM_DATA_DEPTH,
+                Mc264ItemDetails.MAX_CUSTOM_DATA_DEPTH + 1, 512 }) {
+                CompoundTag cur = new CompoundTag();
+                cur.putInt("v", 1);
+                for (int d = 1; d < depth; d++) {
+                    CompoundTag outer = new CompoundTag();
+                    outer.put("a", cur);
+                    cur = outer;
+                }
+                String res = snbtOfTag(cur, tooLarge);
+                if (depth <= Mc264ItemDetails.MAX_CUSTOM_DATA_DEPTH) {
+                    check(res != null && !tooLarge[0], "depth " + depth + " accepted");
+                } else {
+                    check(res == null && tooLarge[0], "depth " + depth + " rejected as too large");
+                }
+            }
         }
 
         private static void deleteRecursive(Path root) throws IOException {

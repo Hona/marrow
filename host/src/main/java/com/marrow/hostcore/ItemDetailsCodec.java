@@ -266,8 +266,10 @@ public final class ItemDetailsCodec {
      * truncated to fit the {@code MID1} limits.
      *
      * <p>{@code customData} is written whole or not at all, because a cut compound could pass for a
-     * complete one. When it does not fit in the text budget the other fields leave, its length is
-     * {@link #CUSTOM_DATA_TOO_LARGE}. {@code null} means the stack has none.
+     * complete one. When {@code customDataTooLarge} is {@code true} or {@code customData} does not
+     * fit in the text budget the other fields leave, its length is {@link #CUSTOM_DATA_TOO_LARGE}
+     * and {@link #FLAG_HAS_OTHER} is set. {@code null} with {@code customDataTooLarge == false}
+     * means the stack has none.
      *
      * @return exact number of bytes written, or {@code 0} if {@code dst} is null/too small or
      *     {@code slot < 0}
@@ -291,6 +293,7 @@ public final class ItemDetailsCodec {
         List<String> lore,
         List<String> pages,
         String customData,
+        boolean customDataTooLarge,
         boolean alreadyTruncated
     ) {
         if (dst == null || slot < 0 || dst.length < MID1_HEADER_BYTES + MID1_SET_FIXED_BYTES) {
@@ -415,7 +418,10 @@ public final class ItemDetailsCodec {
 
         byte[] dataBytes = EMPTY_BYTES;
         int dataLen = 0;
-        if (customData != null) {
+        if (customDataTooLarge) {
+            dataLen = CUSTOM_DATA_TOO_LARGE;
+            trunc[0] = true;
+        } else if (customData != null) {
             byte[] raw = customData.length() <= rem ? customData.getBytes(StandardCharsets.UTF_8) : null;
             if (raw != null && raw.length <= rem) {
                 dataBytes = raw;
