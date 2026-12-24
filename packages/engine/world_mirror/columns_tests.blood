@@ -1,0 +1,192 @@
+namespace world_mirror
+
+@budget(max_heap_allocs: 0)
+priv fn wm_t_encode_zero_alloc(
+    cm: ChunkMirror,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    no_light: bool,
+    no_biomes: bool,
+    mut out: [u8],
+) -> i64 {
+    encode_column_mcs1(
+        cm, dim, cx, cz,
+        wire.MCS1_FLAG_FROM_LOADED | wire.MCS1_FLAG_LIGHT_CORRECT,
+        no_light, no_biomes,
+        wire.MCS1_STATUS_FULL, wire.MCS1_ACCURACY_EXACT_LOADED,
+        mut out,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wm_t_unload_col_zero_alloc(mut cm: ChunkMirror, dim: i32, cx: i32, cz: i32) -> Option<ColumnSummary> {
+    unload_column(mut cm, dim, cx, cz)
+}
+
+test "issue_361_column_index_grow_unload_and_sorted_pagination" {
+    let cm: ChunkMirror = ChunkMirror.new()
+    assert column_count(cm) == 0u64
+    assert !is_column_loaded(cm, 0i32, 0i32, 0i32)
+    assert column_summary(cm, 0i32, 0i32, 0i32) is .None
+
+    // Insert 80 distinct columns to force chunk_grow (64 -> 128) and col_rebuild_table.
+    let i: i32 = 0i32
+    while i < 80i32 {
+        let cx: i32 = 40i32 - i
+        let cz: i32 = (i * 7i32) - 100i32
+        assert load_section_empty(mut cm, 0i32, cx, 0i32, cz, 15u8)
+        i += 1i32
+    }
+    // Also add a tall column outside -64..=64 and a Nether column.
+    assert load_section_empty(mut cm, 0i32, 0i32, -100i32, 0i32, 0u8)
+    assert load_section_empty(mut cm, 0i32, 0i32, 100i32, 0i32, 15u8)
+    assert load_section_empty(mut cm, -1i32, 0i32, 0i32, 0i32, 0u8)
+    assert chunk_check_invariants(cm)
+    assert column_count(cm) == 82u64
+
+    // Tall column span >= 64 sets section_mask = u64::MAX and unloads completely in O(sections).
+    let .Some(tall) = wm_t_unload_col_zero_alloc(mut cm, 0i32, 0i32, 0i32) else { assert false; return }
+    assert tall.section_count == 2u16 && tall.min_section_y == -100i16 && tall.section_mask == std.u64.MAX
+    assert !is_column_loaded(cm, 0i32, 0i32, 0i32)
+    assert !is_section_loaded(cm, 0i32, 0i32, -100i32, 0i32)
+    assert !is_section_loaded(cm, 0i32, 0i32, 100i32, 0i32)
+    assert chunk_check_invariants(cm)
+
+    // Remove every even-indexed column to exercise swap-remove + backward-shift deletion.
+    let r: i32 = 0i32
+    while r < 80i32 {
+        let cx: i32 = 40i32 - r
+        let cz: i32 = (r * 7i32) - 100i32
+        assert unload_section(mut cm, 0i32, cx, 0i32, cz)
+        r += 2i32
+    }
+    assert chunk_check_invariants(cm)
+    assert column_count(cm) == 41u64
+
+    // Paginate all 40 remaining Overworld columns in pages of 13 and verify strict (cx, cz) order.
+    let all: Vec<ColumnSummary> = Vec.new<ColumnSummary>()
+    let page: [ColumnSummary; 13] = [column_summary_empty(); 13]
+    let off: u32 = 0u32
+    while true {
+        let n: u32 = loaded_columns(cm, 0i32, off, mut page)
+        if n == 0u32 { break }
+        let k: u64 = 0u64
+        while k < n.to_u64() {
+            all.push(page[k])
+            k += 1u64
+        }
+        off += n
+    }
+    assert all.len() == 40u64
+    let si: u64 = 1u64
+    while si < all.len() {
+        let a: ColumnSummary = all[si - 1u64]
+        let b: ColumnSummary = all[si]
+        assert a.cx < b.cx || (a.cx == b.cx && a.cz < b.cz)
+        si += 1u64
+    }
+    assert loaded_columns(cm, -1i32, 0u32, mut page) == 1u32
+    assert unload_dimension(mut cm, 0i32) == 40u32
+    assert column_count(cm) == 1u64
+    assert chunk_check_invariants(cm)
+    clear_all_chunks(mut cm)
+    assert column_count(cm) == 0u64
+    assert chunk_check_invariants(cm)
+}
+
+test "issue_361_encode_column_mcs1_tiers_alternating_light_and_zero_alloc" {
+    let cm: ChunkMirror = ChunkMirror.with_capacity(8u64)
+    let empty_op: [u64; 0] = []
+    let empty_u8: [u8; 0] = []
+    let empty_bio: [u32; 0] = []
+
+    // sy = 2 (inserted first, out of order): DENSE (>256 distinct states, >65535 IDs) -> RAW_U32.
+    let dense: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        dense[i] = (70000u64 + (i % 300u64)).to_u32()
+        i += 1u64
+    }
+    assert load_section(mut cm, 0i32, -2i32, 2i32, 3i32, dense.view_of(), empty_u8, empty_u8, empty_bio, empty_op)
+
+    // sy = -4: UNIFORM with alternating-nibble uniform packed byte 0x35 for sky light!
+    let alt_sky: Vec<u8> = Vec.filled<u8>(2048u64, 0x35u8)
+    let uni_blk: Vec<u8> = Vec.filled<u8>(2048u64, 0x77u8)
+    let bio64: Vec<u32> = Vec.filled<u32>(64u64, 9u32)
+    assert load_section_uniform(mut cm, 0i32, -2i32, -4i32, 3i32, 123456u32, uni_blk.view_of(), alt_sky.view_of(), bio64.view_of(), empty_op)
+
+    // sy = -1: PAL4 (3 states) + non-uniform biomes.
+    let pal4: [u32; 3] = [0u32, 65536u32, 99999u32]
+    let idx4: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let k: u64 = 0u64
+    while k < 4096u64 {
+        idx4[k] = (k % 3u64).to_u8()
+        k += 1u64
+    }
+    let bio_mix: Vec<u32> = Vec.filled<u32>(64u64, 1u32)
+    bio_mix[63u64] = 2u32
+    assert load_section_paletted(mut cm, 0i32, -2i32, -1i32, 3i32, pal4, idx4.view_of(), empty_u8, empty_u8, bio_mix.view_of(), empty_op)
+
+    // sy = 0: PAL8 (20 states).
+    let pal8: Vec<u32> = Vec.filled<u32>(20u64, 0u32)
+    let p: u64 = 0u64
+    while p < 20u64 {
+        pal8[p] = (100u64 + p).to_u32()
+        p += 1u64
+    }
+    let idx8: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let k8: u64 = 0u64
+    while k8 < 4096u64 {
+        idx8[k8] = (k8 % 20u64).to_u8()
+        k8 += 1u64
+    }
+    assert load_section_paletted(mut cm, 0i32, -2i32, 0i32, 3i32, pal8.view_of(), idx8.view_of(), empty_u8, empty_u8, empty_bio, empty_op)
+    assert chunk_check_invariants(cm)
+
+    // Generation bumps on block, light, and biome edits.
+    let g0: u32 = column_generation(cm, 0i32, -2i32, 3i32)
+    assert set_biome_at(mut cm, 0i32, -32i32, -64i32, 48i32, 10u32)
+    let g1: u32 = column_generation(cm, 0i32, -2i32, 3i32)
+    assert g1 != g0
+    assert set_block_light_at(mut cm, 0i32, -32i32, -64i32, 48i32, 12u8)
+    let g2: u32 = column_generation(cm, 0i32, -2i32, 3i32)
+    assert g2 != g1
+    assert set_block(mut cm, 0i32, -32i32, 32i32, 48i32, 77777u32)
+    let g3: u32 = column_generation(cm, 0i32, -2i32, 3i32)
+    assert g3 != g2
+
+    // Zero-alloc size probe, short prefix, and full encode.
+    let probe: [u8; 0] = []
+    assert wm_t_encode_zero_alloc(cm, 0i32, 99i32, 99i32, false, false, mut probe) == -1i64
+    let need: i64 = wm_t_encode_zero_alloc(cm, 0i32, -2i32, 3i32, false, false, mut probe)
+    assert need > 32i64
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    assert wm_t_encode_zero_alloc(cm, 0i32, -2i32, 3i32, false, false, mut buf.view_of_mut()) == need
+    let short_b: [u8; 50] = [0u8; 50]
+    assert wm_t_encode_zero_alloc(cm, 0i32, -2i32, 3i32, false, false, mut short_b) == need
+    assert std.bytes.eq(short_b, buf.view_of()[0u64..50u64])
+
+    // Verify header and first section (sy=-4) has HAS_SKY (due to 0x35 alternating nibbles) and HAS_BLOCK.
+    let bv = buf.view_of()
+    assert wire.get_u32_le(bv, 0u64) == wire.MCS1_MAGIC
+    assert wire.mcs1_u16_to_i16(wire.get_u16_le(bv, 20u64)) == -4i16
+    assert wire.get_u16_le(bv, 22u64) == 4u16
+    assert wire.get_u32_le(bv, 28u64) == g3
+    assert wire.mcs1_u16_to_i16(wire.get_u16_le(bv, 32u64)) == -4i16
+    assert bv[34u64] == wire.MCS1_MODE_UNIFORM
+    assert (bv[35u64] & wire.MCS1_SEC_HAS_SKY) != 0u8
+    assert (bv[35u64] & wire.MCS1_SEC_HAS_BLOCK) != 0u8
+    assert wire.get_u32_le(bv, 40u64) == 123456u32
+    // First byte of sky light array (at 32 + 8 + 4 = 44) must preserve 0x35.
+    assert bv[44u64] == 0x35u8 && bv[44u64 + 2047u64] == 0x35u8
+
+    // NO_LIGHT and NO_BIOMES produce strictly smaller valid snapshots and clear LIGHT_CORRECT.
+    let need_nl: i64 = wm_t_encode_zero_alloc(cm, 0i32, -2i32, 3i32, true, false, mut probe)
+    let need_nb: i64 = wm_t_encode_zero_alloc(cm, 0i32, -2i32, 3i32, true, true, mut probe)
+    assert need_nl < need && need_nb < need_nl
+    let hdr_nl: [u8; 32] = [0u8; 32]
+    assert wm_t_encode_zero_alloc(cm, 0i32, -2i32, 3i32, true, true, mut hdr_nl) == need_nb
+    assert (wire.get_u16_le(hdr_nl, 6u64) & wire.MCS1_FLAG_LIGHT_CORRECT) == 0u16
+    assert (wire.get_u16_le(hdr_nl, 6u64) & wire.MCS1_FLAG_FROM_LOADED) != 0u16
+}

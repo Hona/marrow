@@ -1,0 +1,483 @@
+namespace runtime
+
+priv fn cs361_build_uniform_flagged(
+    dim: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    state_id: u16,
+    sky_fill: u8,
+    blk_fill: u8,
+    extra_flags: u16,
+    biome_opt: Option<u32>,
+) -> Vec<u8> {
+    let has_bio: bool = biome_opt is .Some(_)
+    let total: u64 = 40u64 + (if has_bio { 256u64 } else { 0u64 })
+    let flags: u16 = ((sky_fill & 0x0Fu8).to_u16() << 4u16)
+        | ((blk_fill & 0x0Fu8).to_u16() << 8u16)
+        | (if has_bio { ING_FLAG_BIOMES } else { 0u16 })
+        | extra_flags
+    let v: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let b = v.view_of_mut()
+    wire.put_u32_le(mut b, 0u64, total.to_u32())
+    b[4u64] = ING_OP_UNIFORM
+    b[5u64] = 0u8
+    wire.put_u16_le(mut b, 6u64, flags)
+    wire.put_i32_le(mut b, 8u64, dim)
+    wire.put_i32_le(mut b, 12u64, sx)
+    wire.put_i32_le(mut b, 16u64, sy)
+    wire.put_i32_le(mut b, 20u64, sz)
+    wire.put_u16_le(mut b, 24u64, 1u16)
+    wire.put_u16_le(mut b, 26u64, 0u16)
+    wire.put_u32_le(mut b, 28u64, 1u32)
+    wire.put_u16_le(mut b, 32u64, state_id)
+    if biome_opt is .Some(bv) {
+        let i: u64 = 0u64
+        while i < 64u64 {
+            wire.put_u32_le(mut b, 40u64 + i * 4u64, bv)
+            i += 1u64
+        }
+    }
+    v
+}
+
+priv fn cs361_build_unload_col(dim: i32, cx: i32, cz: i32, flags: u16) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    let b = v.view_of_mut()
+    wire.put_u32_le(mut b, 0u64, 32u32)
+    b[4u64] = ING_OP_UNLOAD_COL
+    wire.put_u16_le(mut b, 6u64, flags)
+    wire.put_i32_le(mut b, 8u64, dim)
+    wire.put_i32_le(mut b, 12u64, cx)
+    wire.put_i32_le(mut b, 16u64, 0i32)
+    wire.put_i32_le(mut b, 20u64, cz)
+    wire.put_u32_le(mut b, 28u64, 2u32)
+    v
+}
+
+priv fn cs361_init_ingest_ring(ring_addr: u64, cap: u64) needs { sys.SysC } {
+    raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 0u64)
+    raw_write_u64(ring_addr + wire.RING_OFF_TAIL, 0u64)
+    raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+    raw_write_u64(ring_addr + wire.RING_OFF_DROPPED, 0u64)
+}
+
+test "issue_361_chunk_events_coalescing_kinds_and_ring_wrap" {
+    provide { sys.SysC, RtC } {
+        let cap: u64 = 65536u64
+        let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+        assert ring_addr != 0u64
+        defer RtC.mrt_free(ring_addr)
+        cs361_init_ingest_ring(ring_addr, cap)
+
+        let cm: world_mirror.ChunkMirror = world_mirror.ChunkMirror.new()
+        let st: ChunkEventState = rt_chunk_event_state_new()
+        let no_anchors: [world_mirror.SectionKey; 0] = []
+        let warns: Vec<str> = Vec.new<str>()
+        let ut: bool = false
+
+        // 1. Load a full 24-section column (-4..=19) out of order (sy=5 first, then rest) -> 1 coalesced LOAD event.
+        let r5: Vec<u8> = cs361_build_uniform_flagged(0i32, 3i32, 5i32, -2i32, 105u16, 15u8, 0u8, 0u16, .Some(12u32))
+        assert test_push_ingest_rec(ring_addr, r5.view_of())
+        let sy: i32 = -4i32
+        while sy <= 19i32 {
+            if sy != 5i32 {
+                let ef: u16 = if sy == 19i32 { ING_FLAG_COLUMN_END } else { 0u16 }
+                let rec: Vec<u8> = cs361_build_uniform_flagged(0i32, 3i32, sy, -2i32, (100i32 + sy).to_u16(), 14u8, 2u8, ef, .Some(12u32))
+                assert test_push_ingest_rec(ring_addr, rec.view_of())
+            }
+            sy += 1i32
+        }
+        assert drain_chunk_ingest_ring_tracked(mut cm, mut st, true, ring_addr, 64u32, false, mut ut, no_anchors, 0u64, mut warns) == 24u32
+        assert !st.polled
+
+        // 2. Unload BEFORE polling does not populate evicting_columns.
+        let r_other: Vec<u8> = cs361_build_uniform_flagged(0i32, 9i32, 0i32, 9i32, 7u16, 15u8, 0u8, ING_FLAG_COLUMN_END, .None)
+        let u_other: Vec<u8> = cs361_build_unload_col(0i32, 9i32, 9i32, 0u16)
+        assert test_push_ingest_rec(ring_addr, r_other.view_of())
+        assert test_push_ingest_rec(ring_addr, u_other.view_of())
+        assert drain_chunk_ingest_ring_tracked(mut cm, mut st, true, ring_addr, 64u32, false, mut ut, no_anchors, 0u64, mut warns) == 2u32
+        assert st.evicting_columns.len() == 0u64
+
+        let evs: [marrow.ChunkEvent; 8] = [marrow.chunk_event_empty(); 8]
+        assert rt_chunk_events_read(mut st, 0u64, mut evs) == 2u32
+        assert st.polled
+        assert evs[0u64].seq == 1u64
+        assert evs[0u64].dim == 0i32 && evs[0u64].cx == 3i32 && evs[0u64].cz == -2i32
+        assert evs[0u64].kind_mask == marrow.CHUNK_EVENT_LOAD
+        assert evs[0u64].min_section_y == -4i16
+        assert evs[0u64].section_mask == 0x00FF_FFFFu64
+        assert evs[0u64].generation == world_mirror.column_generation(cm, 0i32, 3i32, -2i32)
+        // Same-pass load + unload coalesced to LOAD | UNLOAD.
+        assert evs[1u64].seq == 2u64
+        assert evs[1u64].kind_mask == (marrow.CHUNK_EVENT_LOAD | marrow.CHUNK_EVENT_UNLOAD)
+
+        // 3. BLOCKS, LIGHT, BIOME, and coalesced LIGHT | BIOME on existing sections.
+        let r_lgt: Vec<u8> = cs361_build_uniform_flagged(0i32, 3i32, 0i32, -2i32, 100u16, 8u8, 6u8, ING_FLAG_REASON_LIGHT_ONLY, .Some(12u32))
+        let r_bio: Vec<u8> = cs361_build_uniform_flagged(0i32, 3i32, 2i32, -2i32, 102u16, 14u8, 2u8, ING_FLAG_REASON_BIOME_ONLY, .Some(99u32))
+        assert test_push_ingest_rec(ring_addr, r_lgt.view_of())
+        assert test_push_ingest_rec(ring_addr, r_bio.view_of())
+        assert drain_chunk_ingest_ring_tracked(mut cm, mut st, true, ring_addr, 64u32, false, mut ut, no_anchors, 0u64, mut warns) == 2u32
+        assert rt_chunk_events_read(mut st, 2u64, mut evs) == 1u32
+        assert evs[0u64].kind_mask == (marrow.CHUNK_EVENT_LIGHT | marrow.CHUNK_EVENT_BIOME)
+        assert evs[0u64].min_section_y == 0i16 && evs[0u64].section_mask == 0x05u64
+
+        let r_blk: Vec<u8> = cs361_build_uniform_flagged(0i32, 3i32, 1i32, -2i32, 222u16, 14u8, 2u8, ING_FLAG_PLAYER_EDIT, .Some(12u32))
+        assert test_push_ingest_rec(ring_addr, r_blk.view_of())
+        assert drain_chunk_ingest_ring_tracked(mut cm, mut st, true, ring_addr, 64u32, false, mut ut, no_anchors, 0u64, mut warns) == 1u32
+        assert rt_chunk_events_read(mut st, 3u64, mut evs) == 1u32
+        assert evs[0u64].kind_mask == marrow.CHUNK_EVENT_BLOCKS
+
+        // 4. Snapshot reflects the exact same moment (blocks + light + biomes + generation).
+        let e0: [u8; 0] = []
+        let need: i64 = world_mirror.encode_column_mcs1(
+            cm, 0i32, 3i32, -2i32, wire.MCS1_FLAG_FROM_LOADED | wire.MCS1_FLAG_LIGHT_CORRECT,
+            false, false, wire.MCS1_STATUS_FULL, wire.MCS1_ACCURACY_EXACT_LOADED, mut e0,
+        )
+        assert need > 32i64
+        let snap: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+        assert world_mirror.encode_column_mcs1(
+            cm, 0i32, 3i32, -2i32, wire.MCS1_FLAG_FROM_LOADED | wire.MCS1_FLAG_LIGHT_CORRECT,
+            false, false, wire.MCS1_STATUS_FULL, wire.MCS1_ACCURACY_EXACT_LOADED, mut snap.view_of_mut(),
+        ) == need
+        let .Ok(rd) = marrow.Mcs1Reader.open(snap.view_of()) else { assert false; return }
+        assert rd.header.section_count == 24u16 && rd.header.generation == evs[0u64].generation
+        let .Some(s0) = rd.find_section(snap.view_of(), 0i16) else { assert false; return }
+        assert s0.sky_light_at(snap.view_of(), 0u32, 0u32, 0u32) == 8u8
+        assert s0.block_light_at(snap.view_of(), 0u32, 0u32, 0u32) == 6u8
+        let .Some(s1) = rd.find_section(snap.view_of(), 1i16) else { assert false; return }
+        assert s1.state_at(snap.view_of(), 0u32, 0u32, 0u32) == .Some(222u32)
+        let .Some(s2) = rd.find_section(snap.view_of(), 2i16) else { assert false; return }
+        assert s2.biome_at(snap.view_of(), 0u32, 0u32, 0u32) == .Some(99u32)
+
+        // 5. Unload AFTER polling: immediately unloaded for get_block/is_column_loaded, retained in grace list.
+        let u_main: Vec<u8> = cs361_build_unload_col(0i32, 3i32, -2i32, 0u16)
+        assert test_push_ingest_rec(ring_addr, u_main.view_of())
+        assert drain_chunk_ingest_ring_tracked(mut cm, mut st, true, ring_addr, 64u32, false, mut ut, no_anchors, 0u64, mut warns) == 1u32
+        assert !world_mirror.is_column_loaded(cm, 0i32, 3i32, -2i32)
+        assert world_mirror.get_block(cm, 0i32, 48i32, 16i32, -32i32) == 0u32
+        assert st.evicting_columns.len() == 1u64
+        let g_need: i64 = rt_chunk_events_read_evicting(st, 0i32, 3i32, -2i32, false, false, mut e0)
+        assert g_need == need
+        let g_buf: Vec<u8> = Vec.filled<u8>(g_need.to_u64(), 0u8)
+        assert rt_chunk_events_read_evicting(st, 0i32, 3i32, -2i32, false, false, mut g_buf.view_of_mut()) == g_need
+        let .Ok(grd) = marrow.Mcs1Reader.open(g_buf.view_of()) else { assert false; return }
+        assert grd.header.is_unloading() && grd.header.is_from_loaded() && grd.header.is_light_correct()
+
+        // Held through end of current tick (tick 1), expired at end of next tick (tick 2).
+        rt_chunk_events_end_tick(mut st, false, false)
+        assert st.evicting_columns.len() == 1u64
+        rt_chunk_events_end_tick(mut st, false, false)
+        assert st.evicting_columns.len() == 0u64 && st.evicting_bytes == 0u64
+
+        // 6. Meta flag on UNLOAD_COL is rejected without advancing tail.
+        let bad_u: Vec<u8> = cs361_build_unload_col(0i32, 1i32, 1i32, ING_FLAG_REASON_LIGHT_ONLY)
+        assert test_push_ingest_rec(ring_addr, bad_u.view_of())
+        let tail_before: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+        assert drain_chunk_ingest_ring_tracked(mut cm, mut st, true, ring_addr, 64u32, false, mut ut, no_anchors, 0u64, mut warns) == 0u32
+        assert sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL) == tail_before
+
+        // 7. Ring wrap past 16,384 produces a seq gap; u64::MAX wrap stays sorted.
+        let wrap_st: ChunkEventState = rt_chunk_event_state_new()
+        let total_push: u64 = marrow.CHUNK_EVENT_RING_CAP.to_u64() + 10u64
+        let i: u64 = 0u64
+        while i < total_push {
+            let _s: u64 = rt_chunk_events_push(mut wrap_st, 0i32, i.to_i32(), 0i32, marrow.CHUNK_EVENT_LOAD, 0i16, 1u64, 1u32)
+            i += 1u64
+        }
+        assert wrap_st.len == marrow.CHUNK_EVENT_RING_CAP.to_u64()
+        let peek: [marrow.ChunkEvent; 2] = [marrow.chunk_event_empty(); 2]
+        assert rt_chunk_events_read(mut wrap_st, 0u64, mut peek) == 2u32
+        assert peek[0u64].seq == 11u64 && peek[1u64].seq == 12u64
+        assert rt_chunk_events_read(mut wrap_st, total_push - 1u64, mut peek) == 1u32
+        assert peek[0u64].seq == total_push
+        assert rt_chunk_events_read(mut wrap_st, total_push, mut peek) == 0u32
+
+        wrap_st.next_seq = std.u64.MAX
+        assert rt_chunk_events_push(mut wrap_st, 0i32, 1i32, 1i32, marrow.CHUNK_EVENT_BLOCKS, 0i16, 1u64, 2u32) == std.u64.MAX
+        assert rt_chunk_events_push(mut wrap_st, 0i32, 2i32, 2i32, marrow.CHUNK_EVENT_BLOCKS, 0i16, 1u64, 3u32) == 1u64
+        assert wrap_st.len == 1u64
+        assert rt_chunk_events_read(mut wrap_st, 0u64, mut peek) == 1u32 && peek[0u64].seq == 1u64
+    }
+}
+
+test "issue_361_evicting_columns_caps_singleplayer_and_epoch_reset" {
+    let st: ChunkEventState = rt_chunk_event_state_new()
+    // 64-column FIFO cap.
+    let i: i32 = 0i32
+    while i < 70i32 {
+        let h: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+        assert wire.mcs1_write_header(mut h.view_of_mut(), wire.MCS1_FLAG_UNLOADING, 0i32, i, 0i32, 0i16, 0u16, 10u8, 0u8, 1u32)
+        rt_chunk_events_store_evicting(mut st, 0i32, i, 0i32, 1u32, move h)
+        i += 1i32
+    }
+    assert st.evicting_columns.len() == 64u64
+    assert st.evicting_bytes == 64u64 * 32u64
+    let e0: [u8; 0] = []
+    assert rt_chunk_events_read_evicting(st, 0i32, 5i32, 0i32, false, false, mut e0) == -1i64
+    assert rt_chunk_events_read_evicting(st, 0i32, 6i32, 0i32, false, false, mut e0) == 32i64
+    assert rt_chunk_events_read_evicting(st, 0i32, 69i32, 0i32, false, false, mut e0) == 32i64
+
+    // 16 MiB FIFO cap (5 x 4 MiB -> keeps only latest 4 = 16 MiB).
+    rt_chunk_events_clear_evicting(mut st)
+    let four_mib: u64 = 4u64 * 1024u64 * 1024u64
+    let k: i32 = 0i32
+    while k < 5i32 {
+        let big: Vec<u8> = Vec.filled<u8>(four_mib, 0u8)
+        rt_chunk_events_store_evicting(mut st, 0i32, k, 1i32, 1u32, move big)
+        k += 1i32
+    }
+    assert st.evicting_columns.len() == 4u64
+    assert st.evicting_bytes == marrow.CHUNK_EVICT_GRACE_MAX_BYTES
+    assert st.evicting_columns[0u64].cx == 1i32 && st.evicting_columns[3u64].cx == 4i32
+
+    // Single entry > 16 MiB is rejected without wiping existing entries.
+    let too_big: Vec<u8> = Vec.filled<u8>(marrow.CHUNK_EVICT_GRACE_MAX_BYTES + 1u64, 0u8)
+    rt_chunk_events_store_evicting(mut st, 0i32, 99i32, 1i32, 1u32, move too_big)
+    assert st.evicting_columns.len() == 4u64
+
+    // Singleplayer (both srv and cli ticks observed): waits for both sides to finish next tick.
+    rt_chunk_events_clear_evicting(mut st)
+    rt_chunk_events_end_tick(mut st, true, false)
+    rt_chunk_events_end_tick(mut st, false, false)
+    let sp: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    rt_chunk_events_store_evicting(mut st, 0i32, 1i32, 2i32, 1u32, move sp)
+    rt_chunk_events_end_tick(mut st, true, false)
+    rt_chunk_events_end_tick(mut st, true, false)
+    assert st.evicting_columns.len() == 1u64
+    rt_chunk_events_end_tick(mut st, false, false)
+    assert st.evicting_columns.len() == 1u64
+    rt_chunk_events_end_tick(mut st, false, false)
+    assert st.evicting_columns.len() == 0u64
+
+    // Dedicated server: expires at end of 2nd server tick.
+    let ds: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    rt_chunk_events_store_evicting(mut st, 0i32, 2i32, 2i32, 1u32, move ds)
+    rt_chunk_events_end_tick(mut st, true, true)
+    assert st.evicting_columns.len() == 1u64
+    rt_chunk_events_end_tick(mut st, true, true)
+    assert st.evicting_columns.len() == 0u64
+
+    // dim_epoch change clears evicting_columns only; world_epoch change clears both and keeps seq monotonic.
+    rt_chunk_events_observe_identity(mut st, 1u64, 1u64, 0i32)
+    let s1: u64 = rt_chunk_events_push(mut st, 0i32, 0i32, 0i32, marrow.CHUNK_EVENT_LOAD, 0i16, 1u64, 1u32)
+    rt_chunk_events_store_evicting(mut st, 0i32, 0i32, 0i32, 1u32, Vec.filled<u8>(32u64, 0u8))
+    rt_chunk_events_observe_identity(mut st, 1u64, 2u64, -1i32)
+    assert st.evicting_columns.len() == 0u64 && st.len == 1u64
+    rt_chunk_events_store_evicting(mut st, -1i32, 0i32, 0i32, 1u32, Vec.filled<u8>(32u64, 0u8))
+    rt_chunk_events_observe_identity(mut st, 2u64, 3u64, 0i32)
+    assert st.evicting_columns.len() == 0u64 && st.len == 0u64
+    let s2: u64 = rt_chunk_events_push(mut st, 0i32, 1i32, 0i32, marrow.CHUNK_EVENT_LOAD, 0i16, 1u64, 1u32)
+    assert s2 == s1 + 1u64
+}
+
+test "issue_361_vtable_chunk_snapshot_events_loaded_chunks_and_world_epoch" {
+    provide { sys.SysC, RtC } {
+        let wm_cap: u64 = 16384u64
+        let wm_len: u64 = dual_ring_total_bytes(wm_cap)
+        let wm_addr: u64 = RtC.mrt_alloc_zero(wm_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert wm_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(wm_addr)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(wm_addr, wm_cap)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = f_addr
+        b0.world_borrowed = true
+        b0.world_mirror.chunks = world_mirror.ChunkMirror.new()
+        b0.config.insert(CFG_WORLD_META_RING.clone(), "${wm_addr}:${wm_len}")
+        // Populate 24-section column (0, -1, 2) plus (0, 5, -3) and (0, -1, -4).
+        let sy: i32 = -4i32
+        while sy <= 19i32 {
+            assert world_mirror.load_section_empty(mut b0.world_mirror.chunks, 0i32, -1i32, sy, 2i32, 15u8)
+            sy += 1i32
+        }
+        assert world_mirror.set_block(mut b0.world_mirror.chunks, 0i32, -16i32, 0i32, 32i32, 90001u32)
+        assert world_mirror.load_section_empty(mut b0.world_mirror.chunks, 0i32, 5i32, 0i32, -3i32, 12u8)
+        assert world_mirror.load_section_empty(mut b0.world_mirror.chunks, 0i32, -1i32, 0i32, -4i32, 8u8)
+        let _ev1: u64 = rt_chunk_events_push(mut b0.chunk_events, 0i32, -1i32, 2i32, marrow.CHUNK_EVENT_LOAD, -4i16, 0x00FF_FFFFu64, 1u32)
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_wr: u32 = 21u32
+        let slot_nocap: u32 = 22u32
+        let wr_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_wr, wr_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_wr, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+
+        // Raw vtable gating, BAD_ARG, and TOO_SMALL.
+        let req20: [u8; 20] = [0u8; 20]
+        let req12: [u8; 12] = [0u8; 12]
+        let req4: [u8; 4] = [0u8; 4]
+        let out3: [u8; 3] = [0u8; 3]
+        let out11: [u8; 11] = [0u8; 11]
+        let out64: [u8; 64] = [0u8; 64]
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_CHUNK_SNAPSHOT, req20, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_CHUNK_EVENTS, req12, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_LOADED_CHUNKS, req12, mut out64) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_CHUNK_SNAPSHOT, req4, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_CHUNK_SNAPSHOT, req20, mut out11) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_CHUNK_EVENTS, req4, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_CHUNK_EVENTS, req12, mut out3) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_LOADED_CHUNKS, req4, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_LOADED_CHUNKS, req12, mut out3) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Unknown snapshot flag -> SVC_ERR_BAD_ARG.
+        wire.put_u32_le(mut req20, 12u64, 8u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_CHUNK_SNAPSHOT, req20, mut out64) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Undersized raw vtable out_cap when max_bytes > out_cap - 12 -> SVC_ERR_TOO_SMALL.
+        wire.put_i32_le(mut req20, 0u64, 0i32)
+        wire.put_i32_le(mut req20, 4u64, -1i32)
+        wire.put_i32_le(mut req20, 8u64, 2i32)
+        wire.put_u32_le(mut req20, 12u64, 0u32)
+        wire.put_u32_le(mut req20, 16u64, 4096u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_CHUNK_SNAPSHOT, req20, mut out64) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        let ctx_wr: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_wr, granted_caps: wr_caps,
+        }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                // Empty probe + short prefix + full 24-section snapshot.
+                let e0: [u8; 0] = []
+                assert marrow.WorldRead.chunk_snapshot(0i32, 99i32, 99i32, 0u32, mut e0) == -1i64
+                let need: i64 = marrow.WorldRead.chunk_snapshot(0i32, -1i32, 2i32, 0u32, mut e0)
+                assert need > 2000i64
+                let short_b: [u8; 32] = [0u8; 32]
+                assert marrow.WorldRead.chunk_snapshot(0i32, -1i32, 2i32, 0u32, mut short_b) == need
+                let full: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+                assert marrow.WorldRead.chunk_snapshot(0i32, -1i32, 2i32, 0u32, mut full.view_of_mut()) == need
+                assert std.bytes.eq(short_b, full.view_of()[0u64..32u64])
+                let .Ok(rd) = marrow.Mcs1Reader.open(full.view_of()) else { assert false; return }
+                assert rd.header.section_count == 24u16 && rd.header.min_section_y == -4i16
+                let .Some(s0) = rd.find_section(full.view_of(), 0i16) else { assert false; return }
+                assert s0.state_at(full.view_of(), 0u32, 0u32, 0u32) == .Some(90001u32)
+
+                // NO_LIGHT and NO_BIOMES.
+                let need_nb: i64 = marrow.WorldRead.chunk_snapshot(
+                    0i32, -1i32, 2i32, marrow.CHUNK_SNAPSHOT_NO_LIGHT | marrow.CHUNK_SNAPSHOT_NO_BIOMES, mut e0,
+                )
+                assert need_nb > 32i64 && need_nb < need
+
+                // loaded_chunks pagination (deterministic ascending (cx, cz)).
+                let page: [marrow.ChunkCoord; 2] = [marrow.chunk_coord_empty(); 2]
+                assert marrow.WorldRead.loaded_chunks(0i32, 0u32, mut page) == 2u32
+                assert page[0u64].cx == -1i32 && page[0u64].cz == -4i32
+                assert page[1u64].cx == -1i32 && page[1u64].cz == 2i32 && page[1u64].section_count == 24u16
+                assert marrow.WorldRead.loaded_chunks(0i32, 2u32, mut page) == 1u32
+                assert page[0u64].cx == 5i32 && page[0u64].cz == -3i32
+                assert marrow.WorldRead.loaded_chunks(0i32, 3u32, mut page) == 0u32
+
+                // Empty chunk_events poll arms grace list; also verify SdkSide.Common on dedicated server.
+                let ev0: [marrow.ChunkEvent; 0] = []
+                assert marrow.WorldRead.chunk_events(0u64, mut ev0) == 0u32
+                {
+                    let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+                    assert bs.chunk_events.polled
+                    bs.is_server_hook = true
+                    bs.host_flags = wire.HOST_FLAG_SERVER
+                    rt_slot_put<HostBridge>(bh, move bs)
+                }
+                let evs: [marrow.ChunkEvent; 4] = [marrow.chunk_event_empty(); 4]
+                assert marrow.WorldRead.chunk_events(0u64, mut evs) == 1u32
+                assert evs[0u64].seq == 1u64 && evs[0u64].kind_mask == marrow.CHUNK_EVENT_LOAD
+                assert marrow.WorldRead.chunk_snapshot(0i32, -1i32, 2i32, 0u32, mut e0) == need
+
+                // MWM1_OP_WORLD_IDENTITY_SET with new world_epoch clears chunk_events.
+                let id: marrow.WorldIdentity = marrow.world_identity_empty()
+                id.world_epoch = 7u64
+                id.dim_epoch = 1u64
+                id.source = marrow.WORLD_SOURCE_LOCAL
+                id.confidence = marrow.WORLD_CONFIDENCE_AUTHORITATIVE
+                let id_rec: [u8; 64] = [0u8; 64]
+                assert rt_world_meta_encode_world_identity_set(mut id_rec, id)
+                assert dual_ring_push(wm_addr, id_rec)
+                assert marrow.WorldRead.chunk_events(0u64, mut evs) == 0u32
+            }
+        }
+    }
+}
+
+test "issue_361_rt_dispatch_ingest_grace_expiry_world_load_and_shutdown" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let cap: u64 = 16384u64
+        let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert ring_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(ring_addr)
+        defer RtC.mrt_free(f_addr)
+        cs361_init_ingest_ring(ring_addr, cap)
+
+        raw_write_u32(f_addr + wire.HF_MAGIC, wire.FRAME_MAGIC)
+        raw_write_u32(f_addr + wire.HF_ABI_VERSION, wire.ABI_VERSION.to_u32())
+        raw_write_u32(f_addr + wire.HF_MC_VERSION_ID, wire.MC_26_4_1)
+        raw_write_u64(f_addr + wire.HF_MAIN_CHUNK_BUF_ADDR, ring_addr)
+
+        rt_shutdown()
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        assert bh != 0u64
+
+        // Arm grace list by polling chunk_events.
+        let evs: [marrow.ChunkEvent; 8] = [marrow.chunk_event_empty(); 8]
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.chunk_events(0u64, mut evs) }) == 0u32
+
+        // Tick 1: load + unload column (0, 4, 5) in the same tick.
+        let r0: Vec<u8> = cs361_build_uniform_flagged(0i32, 4i32, 0i32, 5i32, 333u16, 15u8, 4u8, ING_FLAG_COLUMN_END, .Some(7u32))
+        let u0: Vec<u8> = cs361_build_unload_col(0i32, 4i32, 5i32, 0u16)
+        assert test_push_ingest_rec(ring_addr, r0.view_of())
+        assert test_push_ingest_rec(ring_addr, u0.view_of())
+        let _t1: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+
+        // Still retained after end of tick 1 (held until end of next tick).
+        let e0: [u8; 0] = []
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.chunk_events(0u64, mut evs) }) == 1u32
+        assert evs[0u64].kind_mask == (marrow.CHUNK_EVENT_LOAD | marrow.CHUNK_EVENT_UNLOAD)
+        let need: i64 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.chunk_snapshot(0i32, 4i32, 5i32, marrow.CHUNK_SNAPSHOT_ALLOW_UNLOADING, mut e0)
+        }
+        assert need > 32i64
+
+        // Tick 2: expired at end of next tick.
+        let _t2: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        assert (provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.chunk_snapshot(0i32, 4i32, 5i32, marrow.CHUNK_SNAPSHOT_ALLOW_UNLOADING, mut e0)
+        }) == -1i64
+
+        // HOOK_WORLD_LOAD clears chunk_events and evicting_columns immediately.
+        let r1: Vec<u8> = cs361_build_uniform_flagged(0i32, 6i32, 0i32, 6i32, 444u16, 15u8, 0u8, ING_FLAG_COLUMN_END, .None)
+        let u1: Vec<u8> = cs361_build_unload_col(0i32, 6i32, 6i32, 0u16)
+        assert test_push_ingest_rec(ring_addr, r1.view_of())
+        assert test_push_ingest_rec(ring_addr, u1.view_of())
+        let _t3: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        assert (provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.chunk_snapshot(0i32, 6i32, 6i32, marrow.CHUNK_SNAPSHOT_ALLOW_UNLOADING, mut e0)
+        }) > 32i64
+        let _wl: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD)
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.chunk_events(0u64, mut evs) }) == 0u32
+        assert (provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.chunk_snapshot(0i32, 6i32, 6i32, marrow.CHUNK_SNAPSHOT_ALLOW_UNLOADING, mut e0)
+        }) == -1i64
+
+        // rt_shutdown resets next_seq and polled.
+        rt_shutdown()
+        assert rt_init(f_addr, 0u64) == 0i32
+        let bh2: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh2)
+        assert !b2.chunk_events.polled && b2.chunk_events.next_seq == 1u64 && b2.chunk_events.len == 0u64
+        rt_slot_put<HostBridge>(bh2, move b2)
+    }
+}

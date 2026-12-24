@@ -41,6 +41,16 @@ public final class ChunkIngestQueue {
     /** Default maximum 32-byte column-unload records pushed per tick drain. */
     public static final int DEFAULT_MAX_UNLOADS_PER_DRAIN = 4_096;
 
+    /** Maximum same-tick load+unload columns preserved or flushed per drain cycle when {@code CAP_WORLD_READ} is active. */
+    public static final int DEFAULT_MAX_TRANSIENT_COLUMNS = 64;
+
+    /** Section enqueue reason: initial column load or block-state edit (dominates light/biome). */
+    public static final int REASON_BLOCKS = 1;
+    /** Section enqueue reason: sky or block light update only. */
+    public static final int REASON_LIGHT = 2;
+    /** Section enqueue reason: biome update only. */
+    public static final int REASON_BIOME = 4;
+
     private static final long MAX_SAFE_CHUNK_DELTA = 2_000_000_000L;
 
     /** Dimension-qualified chunk column coordinate. */
@@ -68,6 +78,18 @@ public final class ChunkIngestQueue {
         WriteOutcome write(OffHeapRegion ring, int dim, int sx, int sy, int sz, int generation, boolean playerEdit);
     }
 
+    /**
+     * Callback that reads a live section on the owning thread and writes it into {@code ring} with
+     * {@link ChunkIngestBridge#FLAG_META_MASK} metadata bits (reason and {@code FLAG_COLUMN_END}).
+     */
+    @FunctionalInterface
+    public interface FlaggedSectionWriter {
+        WriteOutcome write(
+            OffHeapRegion ring, int dim, int sx, int sy, int sz,
+            int generation, boolean playerEdit, int extraFlags
+        );
+    }
+
     /** Predicate checking whether column {@code (cx, cz)} is still loaded in a dimension. */
     @FunctionalInterface
     public interface ColumnPredicate {
@@ -86,6 +108,12 @@ public final class ChunkIngestQueue {
     private final LinkedHashSet<ColumnKey> pendingUnloads = new LinkedHashSet<>();
     private final LinkedHashSet<SectionKey> pendingPriority = new LinkedHashSet<>();
     private final LinkedHashSet<SectionKey> pendingLoads = new LinkedHashSet<>();
+    // Absent entry means REASON_BLOCKS for any queued SectionKey.
+    private final HashMap<SectionKey, Integer> sectionReasons = new HashMap<>();
+    private final HashMap<ColumnKey, Integer> pendingPerColumn = new HashMap<>();
+    // Columns unloaded before their pending load drained, kept within bound when preserveTransient is requested.
+    private final HashMap<ColumnKey, Long> transientColumns = new HashMap<>();
+    private int transientFlushedThisCycle;
     private long loadedSections;
     private int emittedSections;
     private int nextGeneration = 1;
@@ -162,13 +190,66 @@ public final class ChunkIngestQueue {
         return best;
     }
 
+    private void incPendingColLocked(ColumnKey col) {
+        Integer cur = pendingPerColumn.get(col);
+        pendingPerColumn.put(col, cur == null ? 1 : cur + 1);
+    }
+
+    private int decPendingColLocked(ColumnKey col) {
+        Integer cur = pendingPerColumn.get(col);
+        if (cur == null || cur <= 1) {
+            pendingPerColumn.remove(col);
+            return 0;
+        }
+        int next = cur - 1;
+        pendingPerColumn.put(col, next);
+        return next;
+    }
+
+    private void mergeReasonLocked(SectionKey key, int reason, boolean newlyAdded) {
+        if ((reason & REASON_BLOCKS) != 0) {
+            sectionReasons.remove(key);
+            return;
+        }
+        int masked = reason & (REASON_LIGHT | REASON_BIOME);
+        if (masked == 0) {
+            sectionReasons.remove(key);
+            return;
+        }
+        if (newlyAdded) {
+            sectionReasons.put(key, masked);
+        } else {
+            Integer prev = sectionReasons.get(key);
+            if (prev != null) {
+                sectionReasons.put(key, prev | masked);
+            }
+        }
+    }
+
+    private static int reasonToExtraFlags(int reason, boolean columnEnd) {
+        int flags = columnEnd ? ChunkIngestBridge.FLAG_COLUMN_END : 0;
+        if ((reason & REASON_BLOCKS) == 0) {
+            if ((reason & REASON_LIGHT) != 0) {
+                flags |= ChunkIngestBridge.FLAG_REASON_LIGHT_ONLY;
+            }
+            if ((reason & REASON_BIOME) != 0) {
+                flags |= ChunkIngestBridge.FLAG_REASON_BIOME_ONLY;
+            }
+        }
+        return flags;
+    }
+
     private void cancelPendingSectionsLocked(ColumnKey col, long range) {
         int minSy = unpackMinSy(range);
         int maxSy = unpackMaxSy(range);
         for (int sy = minSy; sy <= maxSy; sy++) {
             SectionKey key = new SectionKey(col.dim(), col.cx(), sy, col.cz());
-            pendingPriority.remove(key);
-            pendingLoads.remove(key);
+            boolean removed = pendingPriority.remove(key);
+            removed |= pendingLoads.remove(key);
+            if (removed) {
+                sectionReasons.remove(key);
+                decPendingColLocked(col);
+            }
         }
     }
 
@@ -184,8 +265,9 @@ public final class ChunkIngestQueue {
         int maxSy = unpackMaxSy(range);
         for (int sy = minSy; sy <= maxSy; sy++) {
             SectionKey key = new SectionKey(col.dim(), col.cx(), sy, col.cz());
-            if (!pendingPriority.contains(key)) {
-                pendingLoads.add(key);
+            sectionReasons.remove(key);
+            if (!pendingPriority.contains(key) && pendingLoads.add(key)) {
+                incPendingColLocked(col);
             }
         }
     }
@@ -311,14 +393,21 @@ public final class ChunkIngestQueue {
         }
     }
 
-    private void requeueHeadLocked(SectionKey key, ColumnKey col, boolean playerEdit, long startEpoch) {
-        if (this.epoch == startEpoch && loadedColumns.containsKey(col) && !deferredColumns.contains(col)) {
+    private void requeueHeadLocked(SectionKey key, ColumnKey col, boolean playerEdit, int reason, long startEpoch) {
+        if (this.epoch == startEpoch
+            && (loadedColumns.containsKey(col) || transientColumns.containsKey(col))
+            && !deferredColumns.contains(col)) {
+            boolean wasQueued = pendingPriority.contains(key) || pendingLoads.contains(key);
             if (playerEdit) {
                 pendingLoads.remove(key);
                 pendingPriority.addFirst(key);
             } else if (!pendingPriority.contains(key)) {
                 pendingLoads.addFirst(key);
             }
+            if (!wasQueued) {
+                incPendingColLocked(col);
+            }
+            mergeReasonLocked(key, playerEdit ? REASON_BLOCKS : reason, !wasQueued);
         }
     }
 
@@ -353,6 +442,7 @@ public final class ChunkIngestQueue {
             return true;
         }
         ColumnKey col = new ColumnKey(dim, cx, cz);
+        transientColumns.remove(col);
         long range = packRange(minSy, maxSy);
         int newSecs = sectionCount(range);
         Long prevRange = loadedColumns.put(col, range);
@@ -369,6 +459,7 @@ public final class ChunkIngestQueue {
         for (int sy = minSy; sy <= maxSy; sy++) {
             SectionKey key = new SectionKey(dim, cx, sy, cz);
             if (pendingPriority.contains(key) || pendingLoads.contains(key)) {
+                sectionReasons.remove(key);
                 continue;
             }
             if (pendingPriority.size() + pendingLoads.size() >= maxPendingSections) {
@@ -377,12 +468,38 @@ public final class ChunkIngestQueue {
                 continue;
             }
             pendingLoads.add(key);
+            sectionReasons.remove(key);
+            incPendingColLocked(col);
         }
         if (!allQueued && !emittedColumns.containsKey(col)
             && newSecs <= maxPendingSections && newSecs <= maxMirrorSections) {
             // Keep overflowed new columns in the deferred set so they are re-queued once the burst
             // drains (for example when teleporting at RD 32 before the prior view finishes).
             deferredColumns.add(col);
+        }
+        return allQueued;
+    }
+
+    /**
+     * Queues every section in {@code [minSy, maxSy]} of an already-loaded column as a biome-only
+     * update ({@link #REASON_BIOME}). Sections belonging to unloaded columns are ignored.
+     */
+    public synchronized boolean enqueueColumnBiomes(int dim, int cx, int cz, int minSy, int maxSy) {
+        if (maxSy < minSy) {
+            return true;
+        }
+        ColumnKey col = new ColumnKey(dim, cx, cz);
+        Long range = loadedColumns.get(col);
+        if (range == null) {
+            return false;
+        }
+        int lo = Math.max(minSy, unpackMinSy(range));
+        int hi = Math.min(maxSy, unpackMaxSy(range));
+        boolean allQueued = true;
+        for (int sy = lo; sy <= hi; sy++) {
+            if (!enqueueSection(dim, cx, sy, cz, false, REASON_BIOME)) {
+                allQueued = false;
+            }
         }
         return allQueued;
     }
@@ -396,6 +513,14 @@ public final class ChunkIngestQueue {
      * block edits drain ahead of bulk initial loads.
      */
     public synchronized boolean enqueueSection(int dim, int sx, int sy, int sz, boolean playerEdit) {
+        return enqueueSection(dim, sx, sy, sz, playerEdit, REASON_BLOCKS);
+    }
+
+    /**
+     * Queues a single dirty section for a currently loaded column with an explicit {@code REASON_*}
+     * bitmask ({@link #REASON_BLOCKS}, {@link #REASON_LIGHT}, {@link #REASON_BIOME}).
+     */
+    public synchronized boolean enqueueSection(int dim, int sx, int sy, int sz, boolean playerEdit, int reason) {
         ColumnKey col = new ColumnKey(dim, sx, sz);
         Long range = loadedColumns.get(col);
         if (range == null || sy < unpackMinSy(range) || sy > unpackMaxSy(range)) {
@@ -404,13 +529,16 @@ public final class ChunkIngestQueue {
         if (deferredColumns.contains(col)) {
             return true;
         }
+        int effReason = playerEdit ? REASON_BLOCKS : reason;
         SectionKey key = new SectionKey(dim, sx, sy, sz);
         if (playerEdit) {
             if (pendingPriority.contains(key)) {
+                sectionReasons.remove(key);
                 return true;
             }
             if (pendingLoads.remove(key)) {
                 pendingPriority.add(key);
+                sectionReasons.remove(key);
                 return true;
             }
             if (pendingPriority.size() + pendingLoads.size() >= maxPendingSections) {
@@ -418,9 +546,12 @@ public final class ChunkIngestQueue {
                 return false;
             }
             pendingPriority.add(key);
+            sectionReasons.remove(key);
+            incPendingColLocked(col);
             return true;
         }
         if (pendingPriority.contains(key) || pendingLoads.contains(key)) {
+            mergeReasonLocked(key, effReason, false);
             return true;
         }
         if (pendingPriority.size() + pendingLoads.size() >= maxPendingSections) {
@@ -428,6 +559,8 @@ public final class ChunkIngestQueue {
             return false;
         }
         pendingLoads.add(key);
+        mergeReasonLocked(key, effReason, true);
+        incPendingColLocked(col);
         return true;
     }
 
@@ -436,17 +569,188 @@ public final class ChunkIngestQueue {
      * an {@code OP_UNLOAD_COLUMN} record if at least one section of the column was already emitted.
      */
     public synchronized void enqueueColumnUnload(int dim, int cx, int cz) {
+        enqueueColumnUnload(dim, cx, cz, false);
+    }
+
+    /**
+     * Marks column {@code (dim, cx, cz)} unloaded. When {@code preserveTransient} is {@code true}
+     * (used when {@code CAP_WORLD_READ} is active) and the column still has queued sections that
+     * have not yet been drained, those queued sections stay scheduled (within
+     * {@link #DEFAULT_MAX_TRANSIENT_COLUMNS} and {@code maxPendingUnloads}) and
+     * {@code OP_UNLOAD_COLUMN} is emitted once the last queued section drains or is skipped.
+     */
+    public synchronized void enqueueColumnUnload(int dim, int cx, int cz, boolean preserveTransient) {
         ColumnKey col = new ColumnKey(dim, cx, cz);
         Long range = loadedColumns.remove(col);
-        deferredColumns.remove(col);
+        boolean wasDeferred = deferredColumns.remove(col);
         if (range != null) {
             loadedSections -= sectionCount(range);
+            Integer pend = pendingPerColumn.get(col);
+            if (preserveTransient
+                && !wasDeferred
+                && pend != null && pend > 0
+                && !emittedColumns.containsKey(col)
+                && transientColumns.size() < DEFAULT_MAX_TRANSIENT_COLUMNS
+                && (long) pendingUnloads.size() + transientColumns.size() < maxPendingUnloads) {
+                transientColumns.put(col, range);
+                return;
+            }
             cancelPendingSectionsLocked(col, range);
+        }
+        Long tr = transientColumns.remove(col);
+        if (tr != null) {
+            cancelPendingSectionsLocked(col, tr);
         }
         Integer prevEmitted = emittedColumns.remove(col);
         if (prevEmitted != null) {
             emittedSections -= prevEmitted;
             addPendingUnloadLocked(col);
+        }
+    }
+
+    /** Returns {@code true} when column {@code (dim, cx, cz)} has at least one queued section. */
+    public synchronized boolean hasPendingColumnSections(int dim, int cx, int cz) {
+        Integer n = pendingPerColumn.get(new ColumnKey(dim, cx, cz));
+        return n != null && n > 0;
+    }
+
+    /**
+     * Synchronously flushes any still-queued sections of an unloading column directly into
+     * {@code ring} while the caller still holds the live chunk object, then writes (or queues)
+     * {@code OP_UNLOAD_COLUMN}. Bounded to {@link #DEFAULT_MAX_TRANSIENT_COLUMNS} flushes per
+     * {@link #drain} cycle and {@code maxPendingUnloads}; stops cleanly on ring-full without
+     * leaving an un-unloaded ghost column in the native mirror.
+     *
+     * @return {@code true} if the column's pending sections were flushed before unloading.
+     */
+    public boolean flushAndUnloadColumn(
+        OffHeapRegion ring,
+        int dim,
+        int cx,
+        int cz,
+        int minSy,
+        int maxSy,
+        FlaggedSectionWriter writer
+    ) {
+        Objects.requireNonNull(ring, "ring");
+        Objects.requireNonNull(writer, "writer");
+        ColumnKey col = new ColumnKey(dim, cx, cz);
+        synchronized (drainLock) {
+            boolean needUnloadDrain;
+            boolean shouldFlush;
+            synchronized (this) {
+                Long range = loadedColumns.get(col);
+                Integer pend = pendingPerColumn.get(col);
+                shouldFlush = range != null
+                    && !deferredColumns.contains(col)
+                    && pend != null && pend > 0
+                    && maxSy >= minSy
+                    && transientFlushedThisCycle < DEFAULT_MAX_TRANSIENT_COLUMNS
+                    && pendingUnloads.size() < maxPendingUnloads
+                    && (emittedColumns.containsKey(col)
+                        || (long) emittedSections + sectionCount(range) <= maxMirrorSections);
+                needUnloadDrain = shouldFlush && pendingUnloads.contains(col);
+            }
+            if (!shouldFlush) {
+                enqueueColumnUnload(dim, cx, cz, false);
+                return false;
+            }
+            if (needUnloadDrain) {
+                drainUnloadsLocked(ring, DEFAULT_MAX_UNLOADS_PER_DRAIN);
+                synchronized (this) {
+                    if (pendingUnloads.contains(col)) {
+                        enqueueColumnUnload(dim, cx, cz, false);
+                        return false;
+                    }
+                }
+            }
+            int[] toWrite;
+            int[] reasons;
+            boolean[] edits;
+            int count = 0;
+            long startEpoch;
+            synchronized (this) {
+                Long range = loadedColumns.get(col);
+                if (range == null || deferredColumns.contains(col)) {
+                    enqueueColumnUnload(dim, cx, cz, false);
+                    return false;
+                }
+                int lo = Math.max(minSy, unpackMinSy(range));
+                int hi = Math.min(maxSy, unpackMaxSy(range));
+                int span = hi >= lo ? (hi - lo + 1) : 0;
+                toWrite = new int[span];
+                reasons = new int[span];
+                edits = new boolean[span];
+                for (int sy = lo; sy <= hi; sy++) {
+                    SectionKey key = new SectionKey(dim, cx, sy, cz);
+                    boolean isPri = pendingPriority.contains(key);
+                    if (isPri || pendingLoads.contains(key)) {
+                        toWrite[count] = sy;
+                        Integer r = sectionReasons.get(key);
+                        reasons[count] = isPri ? REASON_BLOCKS : (r != null ? r : REASON_BLOCKS);
+                        edits[count] = isPri;
+                        count++;
+                    }
+                }
+                if (count == 0) {
+                    enqueueColumnUnload(dim, cx, cz, false);
+                    return false;
+                }
+                transientFlushedThisCycle++;
+                startEpoch = this.epoch;
+            }
+            boolean anyWritten = false;
+            boolean allDone = true;
+            for (int i = 0; i < count; i++) {
+                int gen;
+                synchronized (this) {
+                    if (this.epoch != startEpoch) {
+                        return false;
+                    }
+                    gen = allocGenerationLocked();
+                }
+                int extra = reasonToExtraFlags(reasons[i], i == count - 1);
+                WriteOutcome outcome = writer.write(ring, dim, cx, toWrite[i], cz, gen, edits[i], extra);
+                if (outcome == WriteOutcome.RING_FULL) {
+                    allDone = false;
+                    break;
+                }
+                if (outcome == WriteOutcome.WRITTEN) {
+                    anyWritten = true;
+                }
+            }
+            boolean needUnload;
+            int unloadGen = 0;
+            synchronized (this) {
+                if (this.epoch != startEpoch) {
+                    return false;
+                }
+                Long range = loadedColumns.remove(col);
+                deferredColumns.remove(col);
+                transientColumns.remove(col);
+                if (range != null) {
+                    loadedSections -= sectionCount(range);
+                    cancelPendingSectionsLocked(col, range);
+                }
+                Integer prevEmitted = emittedColumns.remove(col);
+                if (prevEmitted != null) {
+                    emittedSections -= prevEmitted;
+                }
+                needUnload = anyWritten || prevEmitted != null;
+                if (needUnload) {
+                    unloadGen = allocGenerationLocked();
+                }
+            }
+            if (needUnload) {
+                if (!allDone || !ChunkIngestBridge.writeUnloadColumnIfFits(ring, dim, cx, cz, unloadGen)) {
+                    synchronized (this) {
+                        if (this.epoch == startEpoch) {
+                            addPendingUnloadLocked(col);
+                        }
+                    }
+                }
+            }
+            return allDone && anyWritten;
         }
     }
 
@@ -486,6 +790,10 @@ public final class ChunkIngestQueue {
         loadedSections = 0L;
         pendingPriority.clear();
         pendingLoads.clear();
+        sectionReasons.clear();
+        pendingPerColumn.clear();
+        transientColumns.clear();
+        transientFlushedThisCycle = 0;
         for (ColumnKey col : emittedColumns.keySet()) {
             addPendingUnloadLocked(col);
         }
@@ -506,6 +814,10 @@ public final class ChunkIngestQueue {
         pendingUnloads.clear();
         pendingPriority.clear();
         pendingLoads.clear();
+        sectionReasons.clear();
+        pendingPerColumn.clear();
+        transientColumns.clear();
+        transientFlushedThisCycle = 0;
         loadedSections = 0L;
         emittedSections = 0;
         evictedColumns = 0L;
@@ -533,6 +845,26 @@ public final class ChunkIngestQueue {
         int minSy,
         int maxSy,
         SectionWriter writer
+    ) {
+        Objects.requireNonNull(writer, "writer");
+        return writeColumnNowFlagged(
+            ring, dim, cx, cz, minSy, maxSy,
+            (r, d, sx, sy, sz, gen, pe, extra) -> writer.write(r, d, sx, sy, sz, gen, pe)
+        );
+    }
+
+    /**
+     * Same as {@link #writeColumnNow}, passing {@link ChunkIngestBridge#FLAG_COLUMN_END} on
+     * {@code sy == maxSy} to {@code writer}.
+     */
+    public boolean writeColumnNowFlagged(
+        OffHeapRegion ring,
+        int dim,
+        int cx,
+        int cz,
+        int minSy,
+        int maxSy,
+        FlaggedSectionWriter writer
     ) {
         Objects.requireNonNull(ring, "ring");
         Objects.requireNonNull(writer, "writer");
@@ -568,15 +900,20 @@ public final class ChunkIngestQueue {
                     gen = allocGenerationLocked();
                     startEpoch = this.epoch;
                 }
-                WriteOutcome outcome = writer.write(ring, dim, cx, sy, cz, gen, false);
+                int extra = sy == maxSy ? ChunkIngestBridge.FLAG_COLUMN_END : 0;
+                WriteOutcome outcome = writer.write(ring, dim, cx, sy, cz, gen, false, extra);
                 synchronized (this) {
                     if (outcome == WriteOutcome.RING_FULL) {
                         return false;
                     }
                     if (this.epoch == startEpoch) {
                         SectionKey key = new SectionKey(dim, cx, sy, cz);
-                        pendingPriority.remove(key);
-                        pendingLoads.remove(key);
+                        boolean removed = pendingPriority.remove(key);
+                        removed |= pendingLoads.remove(key);
+                        if (removed) {
+                            sectionReasons.remove(key);
+                            decPendingColLocked(col);
+                        }
                     }
                     if (outcome == WriteOutcome.WRITTEN) {
                         Long curRange = this.epoch == startEpoch ? loadedColumns.get(col) : null;
@@ -636,10 +973,32 @@ public final class ChunkIngestQueue {
         List<Anchor> anchors,
         SectionWriter writer
     ) {
+        Objects.requireNonNull(writer, "writer");
+        return drainFlagged(
+            ring, maxUnloads, maxSections, anchors,
+            (r, d, sx, sy, sz, gen, pe, extra) -> writer.write(r, d, sx, sy, sz, gen, pe)
+        );
+    }
+
+    /**
+     * Same as {@link #drain(OffHeapRegion, int, int, List, SectionWriter)}, supplying per-section
+     * {@link ChunkIngestBridge#FLAG_META_MASK} bits ({@code REASON_LIGHT_ONLY},
+     * {@code REASON_BIOME_ONLY}, {@code COLUMN_END}) to {@code writer}.
+     */
+    public int drainFlagged(
+        OffHeapRegion ring,
+        int maxUnloads,
+        int maxSections,
+        List<Anchor> anchors,
+        FlaggedSectionWriter writer
+    ) {
         Objects.requireNonNull(ring, "ring");
         Objects.requireNonNull(anchors, "anchors");
         Objects.requireNonNull(writer, "writer");
         synchronized (drainLock) {
+            synchronized (this) {
+                transientFlushedThisCycle = 0;
+            }
             if (maxSections > 0) {
                 synchronized (this) {
                     if (!deferredColumns.isEmpty()) {
@@ -664,6 +1023,9 @@ public final class ChunkIngestQueue {
                 SectionKey key;
                 ColumnKey col;
                 boolean playerEdit;
+                int reason;
+                int extraFlags;
+                boolean isTransient;
                 int gen;
                 long startEpoch;
                 List<ColumnKey> victims = null;
@@ -682,12 +1044,26 @@ public final class ChunkIngestQueue {
                         break;
                     }
                     col = new ColumnKey(key.dim(), key.sx(), key.sz());
+                    Integer rObj = sectionReasons.remove(key);
+                    reason = playerEdit ? REASON_BLOCKS : (rObj != null ? rObj : REASON_BLOCKS);
+                    int remInCol = decPendingColLocked(col);
+                    extraFlags = reasonToExtraFlags(reason, remInCol == 0);
                     Long range = loadedColumns.get(col);
+                    isTransient = false;
+                    if (range == null) {
+                        range = transientColumns.get(col);
+                        isTransient = range != null;
+                    }
                     if (range == null || deferredColumns.contains(col)) {
                         continue;
                     }
                     int colSecs = sectionCount(range);
                     if (!emittedColumns.containsKey(col) && (long) emittedSections + colSecs > maxMirrorSections) {
+                        if (isTransient) {
+                            transientColumns.remove(col);
+                            cancelPendingSectionsLocked(col, range);
+                            continue;
+                        }
                         if (colSecs > maxMirrorSections || anchors.isEmpty()) {
                             deferColumnLocked(col, range);
                             continue;
@@ -744,21 +1120,37 @@ public final class ChunkIngestQueue {
                     }
                     if (ringFull) {
                         synchronized (this) {
-                            requeueHeadLocked(key, col, playerEdit, startEpoch);
+                            requeueHeadLocked(key, col, playerEdit, reason, startEpoch);
                         }
                         break;
                     }
                 }
 
-                WriteOutcome outcome = writer.write(ring, key.dim(), key.sx(), key.sy(), key.sz(), gen, playerEdit);
+                WriteOutcome outcome = writer.write(ring, key.dim(), key.sx(), key.sy(), key.sz(), gen, playerEdit, extraFlags);
+                boolean emitTransientUnload = false;
+                int transientUnloadGen = 0;
                 synchronized (this) {
                     if (outcome == WriteOutcome.WRITTEN) {
                         Long curRange = this.epoch == startEpoch ? loadedColumns.get(col) : null;
+                        Long trRange = (curRange == null && this.epoch == startEpoch) ? transientColumns.get(col) : null;
                         if (curRange != null) {
                             int curSecs = sectionCount(curRange);
                             Integer prev = emittedColumns.put(col, curSecs);
                             emittedSections += prev == null ? curSecs : (curSecs - prev);
                             deferredColumns.remove(col);
+                        } else if (trRange != null) {
+                            int curSecs = sectionCount(trRange);
+                            Integer prev = emittedColumns.put(col, curSecs);
+                            emittedSections += prev == null ? curSecs : (curSecs - prev);
+                            if (!pendingPerColumn.containsKey(col)) {
+                                transientColumns.remove(col);
+                                Integer removedEm = emittedColumns.remove(col);
+                                if (removedEm != null) {
+                                    emittedSections -= removedEm;
+                                }
+                                emitTransientUnload = true;
+                                transientUnloadGen = allocGenerationLocked();
+                            }
                         } else {
                             // Column was unloaded or cleared while this section was being written.
                             addPendingUnloadLocked(col);
@@ -766,7 +1158,29 @@ public final class ChunkIngestQueue {
                         sectionsWritten++;
                         written++;
                     } else if (outcome == WriteOutcome.RING_FULL) {
-                        requeueHeadLocked(key, col, playerEdit, startEpoch);
+                        requeueHeadLocked(key, col, playerEdit, reason, startEpoch);
+                        break;
+                    } else if (this.epoch == startEpoch
+                        && transientColumns.containsKey(col)
+                        && !pendingPerColumn.containsKey(col)) {
+                        transientColumns.remove(col);
+                        Integer removedEm = emittedColumns.remove(col);
+                        if (removedEm != null) {
+                            emittedSections -= removedEm;
+                            emitTransientUnload = true;
+                            transientUnloadGen = allocGenerationLocked();
+                        }
+                    }
+                }
+                if (emitTransientUnload) {
+                    if (ChunkIngestBridge.writeUnloadColumnIfFits(ring, col.dim(), col.cx(), col.cz(), transientUnloadGen)) {
+                        written++;
+                    } else {
+                        synchronized (this) {
+                            if (this.epoch == startEpoch) {
+                                addPendingUnloadLocked(col);
+                            }
+                        }
                         break;
                     }
                 }
@@ -854,6 +1268,11 @@ public final class ChunkIngestQueue {
      */
     public synchronized boolean needsAnchors() {
         return !deferredColumns.isEmpty() || loadedSections > maxMirrorSections;
+    }
+
+    /** Returns the number of same-tick load+unload columns currently preserved awaiting drain. */
+    public synchronized int transientColumnCount() {
+        return transientColumns.size();
     }
 
     /** Returns {@code true} when there are no pending unloads and no pending sections. */

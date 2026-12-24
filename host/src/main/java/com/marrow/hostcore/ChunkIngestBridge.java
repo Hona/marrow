@@ -104,8 +104,17 @@ public final class ChunkIngestBridge {
     public static final int FLAG_BLOCK_FILL_SHIFT = 8;
     public static final int FLAG_BLOCK_FILL_MASK = 0x0F << FLAG_BLOCK_FILL_SHIFT;
     public static final int FLAG_HAS_BIOMES_64 = 1 << 12;
+    /** Data record was queued for a light-only section update (no block edit). */
+    public static final int FLAG_REASON_LIGHT_ONLY = 1 << 13;
+    /** Data record was queued for a biome-only section update (no block edit). */
+    public static final int FLAG_REASON_BIOME_ONLY = 1 << 14;
+    /** Data record is the last currently queued section of its chunk column. */
+    public static final int FLAG_COLUMN_END = 1 << 15;
+    /** Bitmask of data-record metadata flags (bits 13..15, forbidden on unload records). */
+    public static final int FLAG_META_MASK =
+        FLAG_REASON_LIGHT_ONLY | FLAG_REASON_BIOME_ONLY | FLAG_COLUMN_END;
 
-    /** Bitmask of all defined {@code flags} bits accepted by canonical records ({@code 0x1FFF}). */
+    /** Bitmask of all defined {@code flags} bits accepted by canonical records ({@code 0xFFFF}). */
     public static final int VALID_FLAGS_MASK =
         FLAG_PLAYER_EDIT
             | FLAG_HAS_SKY_ARRAY
@@ -113,10 +122,13 @@ public final class ChunkIngestBridge {
             | FLAG_LEGACY_HAS_MSB
             | FLAG_SKY_FILL_MASK
             | FLAG_BLOCK_FILL_MASK
-            | FLAG_HAS_BIOMES_64;
+            | FLAG_HAS_BIOMES_64
+            | FLAG_META_MASK;
 
     private static final int OPTIONAL_ARRAYS_MASK =
         FLAG_HAS_SKY_ARRAY | FLAG_HAS_BLOCK_ARRAY | FLAG_LEGACY_HAS_MSB | FLAG_HAS_BIOMES_64;
+    private static final int UNLOAD_FORBIDDEN_FLAGS_MASK =
+        OPTIONAL_ARRAYS_MASK | FLAG_META_MASK;
 
     // Section geometry and packing constants.
     public static final int SECTION_VOLUME = 4096;
@@ -235,6 +247,21 @@ public final class ChunkIngestBridge {
         /** Returns {@code true} if a 64-entry {@code u32} biome array was decoded into {@link #biomes}. */
         public boolean hasBiomes64() {
             return (flags & FLAG_HAS_BIOMES_64) != 0;
+        }
+
+        /** Returns {@code true} if {@link #FLAG_REASON_LIGHT_ONLY} is set. */
+        public boolean isReasonLightOnly() {
+            return (flags & FLAG_REASON_LIGHT_ONLY) != 0;
+        }
+
+        /** Returns {@code true} if {@link #FLAG_REASON_BIOME_ONLY} is set. */
+        public boolean isReasonBiomeOnly() {
+            return (flags & FLAG_REASON_BIOME_ONLY) != 0;
+        }
+
+        /** Returns {@code true} if {@link #FLAG_COLUMN_END} is set. */
+        public boolean isColumnEnd() {
+            return (flags & FLAG_COLUMN_END) != 0;
         }
 
         /** Returns the uniform sky-light fill nibble ({@code 0..15}) from {@code flags} bits 4..7. */
@@ -593,8 +620,8 @@ public final class ChunkIngestBridge {
             throw new IllegalArgumentException("longCount out of u16 range: " + longCount);
         }
         if (opMode == OP_UNLOAD_SECTION || opMode == OP_UNLOAD_COLUMN) {
-            if (paletteLen != 0 || longCount != 0 || (flags & OPTIONAL_ARRAYS_MASK) != 0) {
-                throw new IllegalArgumentException("Unload records must have zero payload and no array flags");
+            if (paletteLen != 0 || longCount != 0 || (flags & UNLOAD_FORBIDDEN_FLAGS_MASK) != 0) {
+                throw new IllegalArgumentException("Unload records must have zero payload and no array or meta flags");
             }
             return RECORD_HEADER_BYTES;
         }
@@ -651,6 +678,25 @@ public final class ChunkIngestBridge {
         int blockFill,
         boolean hasBiomes64
     ) {
+        return packFlags(playerEdit, hasSkyArray, hasBlockArray, skyFill, blockFill, hasBiomes64, 0);
+    }
+
+    /**
+     * Packs the canonical 16-bit {@code ChunkIngestRecord.flags} word including optional
+     * {@link #FLAG_META_MASK} bits (13..15).
+     */
+    public static int packFlags(
+        boolean playerEdit,
+        boolean hasSkyArray,
+        boolean hasBlockArray,
+        int skyFill,
+        int blockFill,
+        boolean hasBiomes64,
+        int extraFlags
+    ) {
+        if ((extraFlags & ~FLAG_META_MASK) != 0) {
+            throw new IllegalArgumentException("extraFlags outside FLAG_META_MASK: 0x" + Integer.toHexString(extraFlags));
+        }
         if (skyFill < 0 || skyFill > MAX_LIGHT_FILL) {
             throw new IllegalArgumentException("skyFill out of range [0, 15]: " + skyFill);
         }
@@ -672,7 +718,7 @@ public final class ChunkIngestBridge {
         if (hasBiomes64) {
             flags |= FLAG_HAS_BIOMES_64;
         }
-        return flags;
+        return flags | extraFlags;
     }
 
     /** Extracts the sky-light fill nibble ({@code 0..15}) from {@code flags}. */
@@ -726,6 +772,29 @@ public final class ChunkIngestBridge {
         byte[] blockLight2048,
         int[] biomes64
     ) {
+        return writeUniform(
+            ring, dim, sx, sy, sz, generation, playerEdit, stateIdU16,
+            skyFill, blockFill, skyLight2048, blockLight2048, biomes64, 0
+        );
+    }
+
+    /** Enqueues an {@link #OP_UNIFORM} section record with optional {@link #FLAG_META_MASK} bits. */
+    public static boolean writeUniform(
+        OffHeapRegion ring,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int generation,
+        boolean playerEdit,
+        int stateIdU16,
+        int skyFill,
+        int blockFill,
+        byte[] skyLight2048,
+        byte[] blockLight2048,
+        int[] biomes64,
+        int extraFlags
+    ) {
         if (stateIdU16 < 0 || stateIdU16 > MAX_U16) {
             throw new IllegalArgumentException("stateIdU16 out of range [0, 65535]: " + stateIdU16);
         }
@@ -735,7 +804,8 @@ public final class ChunkIngestBridge {
             blockLight2048 != null,
             skyFill,
             blockFill,
-            biomes64 != null
+            biomes64 != null,
+            extraFlags
         );
         return writeRecord(
             ring, OP_UNIFORM, 0, flags, dim, sx, sy, sz, generation,
@@ -809,13 +879,40 @@ public final class ChunkIngestBridge {
             byte[] blockLight2048,
             int[] biomes64
         ) {
+            return writeUniformIfFits(
+                ring, dim, sx, sy, sz, generation, playerEdit, stateIdU16,
+                skyFill, blockFill, skyLight2048, blockLight2048, biomes64, 0
+            );
+        }
+
+        /**
+         * Writes an {@link #OP_UNIFORM} section record with optional {@link #FLAG_META_MASK} bits
+         * if {@code ring} currently has contiguous space for it.
+         */
+        public boolean writeUniformIfFits(
+            OffHeapRegion ring,
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            int generation,
+            boolean playerEdit,
+            int stateIdU16,
+            int skyFill,
+            int blockFill,
+            byte[] skyLight2048,
+            byte[] blockLight2048,
+            int[] biomes64,
+            int extraFlags
+        ) {
             int flags = packFlags(
                 playerEdit,
                 skyLight2048 != null,
                 blockLight2048 != null,
                 skyFill,
                 blockFill,
-                biomes64 != null
+                biomes64 != null,
+                extraFlags
             );
             int totalBytes = computeRecordBytes(OP_UNIFORM, 1, 0, flags);
             if (!hasSpace(ring, totalBytes)) {
@@ -823,7 +920,7 @@ public final class ChunkIngestBridge {
             }
             return writeUniform(
                 ring, dim, sx, sy, sz, generation, playerEdit, stateIdU16,
-                skyFill, blockFill, skyLight2048, blockLight2048, biomes64
+                skyFill, blockFill, skyLight2048, blockLight2048, biomes64, extraFlags
             );
         }
 
@@ -848,6 +945,32 @@ public final class ChunkIngestBridge {
             byte[] blockLight2048,
             int[] biomes64
         ) {
+            return encodeAndWriteIfFits(
+                ring, dim, sx, sy, sz, generation, playerEdit, states4096,
+                skyFill, blockFill, skyLight2048, blockLight2048, biomes64, 0
+            );
+        }
+
+        /**
+         * Encodes {@code states4096} with optional {@link #FLAG_META_MASK} bits and writes the
+         * canonical record into {@code ring} if contiguous space is available.
+         */
+        public boolean encodeAndWriteIfFits(
+            OffHeapRegion ring,
+            int dim,
+            int sx,
+            int sy,
+            int sz,
+            int generation,
+            boolean playerEdit,
+            short[] states4096,
+            int skyFill,
+            int blockFill,
+            byte[] skyLight2048,
+            byte[] blockLight2048,
+            int[] biomes64,
+            int extraFlags
+        ) {
             if (states4096 == null || states4096.length < SECTION_VOLUME) {
                 throw new IllegalArgumentException("states4096 must have length >= " + SECTION_VOLUME);
             }
@@ -857,7 +980,8 @@ public final class ChunkIngestBridge {
                 blockLight2048 != null,
                 skyFill,
                 blockFill,
-                biomes64 != null
+                biomes64 != null,
+                extraFlags
             );
 
             int[] ht = this.hashTable;
@@ -909,7 +1033,7 @@ public final class ChunkIngestBridge {
                 }
                 return writeUniform(
                     ring, dim, sx, sy, sz, generation, playerEdit, pal[0] & MAX_U16,
-                    skyFill, blockFill, skyLight2048, blockLight2048, biomes64
+                    skyFill, blockFill, skyLight2048, blockLight2048, biomes64, extraFlags
                 );
             }
 
@@ -1947,7 +2071,7 @@ public final class ChunkIngestBridge {
                 return bpe == 0
                     && paletteLen == 0
                     && longCount == 0
-                    && (flags & OPTIONAL_ARRAYS_MASK) == 0;
+                    && (flags & UNLOAD_FORBIDDEN_FLAGS_MASK) == 0;
             default:
                 return false;
         }

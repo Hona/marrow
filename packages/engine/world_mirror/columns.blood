@@ -1,0 +1,775 @@
+namespace world_mirror
+
+// O(1) per-column intrusive index, deterministic column listing, O(sections)
+// column unloading, and zero-allocation canonical `MCS1` v1 snapshot encoding
+// backed directly by `ChunkMirror`'s flat SoA pools.
+
+/// Summary metadata for one loaded chunk column `(dim, cx, cz)`.
+@derive(Copy, Eq)
+pub struct ColumnSummary {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Chunk column X coordinate (`block_x >> 4`).
+    pub cx: i32
+    /// Chunk column Z coordinate (`block_z >> 4`).
+    pub cz: i32
+    /// Lowest loaded section Y coordinate (clamped to `i16` range).
+    pub min_section_y: i16
+    /// Number of loaded sections in this column (clamped to `u16::MAX`).
+    pub section_count: u16
+    /// Latest monotonic column revision counter (non-zero once loaded).
+    pub generation: u32
+    /// Bitmask of loaded sections relative to `min_section_y` (`std.u64.MAX` if span >= 64).
+    pub section_mask: u64
+}
+
+/// Returns a zeroed `ColumnSummary`.
+@budget(max_heap_allocs: 0)
+pub fn column_summary_empty() -> ColumnSummary {
+    ColumnSummary {
+        dim: 0i32,
+        cx: 0i32,
+        cz: 0i32,
+        min_section_y: 0i16,
+        section_count: 0u16,
+        generation: 0u32,
+        section_mask: 0u64,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ColumnEntry {
+    pub dim: i32
+    pub cx: i32
+    pub cz: i32
+    pub head_slot: u32
+    pub count: u32
+    pub generation: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_column_entry() -> ColumnEntry {
+    ColumnEntry {
+        dim: 0i32,
+        cx: 0i32,
+        cz: 0i32,
+        head_slot: WM_NONE_U32,
+        count: 0u32,
+        generation: 0u32,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ColumnSecRef {
+    pub sy: i16
+    pub slot: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wm_hash_col(dim: i32, cx: i32, cz: i32) -> u64 {
+    let h0: u64 = std.rand.splitmix_mix(dim.to_u32().to_u64() ^ WM_HASH_SEED)
+    let h1: u64 = std.rand.splitmix_mix(cx.to_u32().to_u64() ^ h0)
+    std.rand.splitmix_mix(cz.to_u32().to_u64() ^ h1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wm_clamp_sy_i16(sy: i32) -> i16 {
+    if sy < -32768i32 {
+        -32768i16
+    } else if sy > 32767i32 {
+        32767i16
+    } else {
+        sy.to_i16()
+    }
+}
+
+priv fn extend_i32(mut v: Vec<i32>, add: u64, fill: i32) {
+    let i: u64 = 0u64
+    while i < add {
+        v.push(fill)
+        i += 1u64
+    }
+}
+
+priv fn extend_col_entries(mut v: Vec<ColumnEntry>, add: u64) {
+    let empty: ColumnEntry = empty_column_entry()
+    let i: u64 = 0u64
+    while i < add {
+        v.push(empty)
+        i += 1u64
+    }
+}
+
+priv fn col_rebuild_table(mut cm: ChunkMirror, new_tcap: u64) {
+    let new_mask: u64 = new_tcap - 1u64
+    let next: Vec<u32> = Vec.filled<u32>(new_tcap, WM_NONE_U32)
+    let i: u64 = 0u64
+    while i < cm.col_count {
+        let e: ColumnEntry = cm.col_entries[i]
+        let idx: u64 = wm_hash_col(e.dim, e.cx, e.cz) & new_mask
+        while next[idx] != WM_NONE_U32 {
+            idx = (idx + 1u64) & new_mask
+        }
+        next[idx] = i.to_u32()
+        i += 1u64
+    }
+    cm.col_table = move next
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_find_table_idx(cm: ChunkMirror, dim: i32, cx: i32, cz: i32) -> Option<u64> {
+    let cap: u64 = cm.col_table.len()
+    let mask: u64 = cm.table_mask
+    let idx: u64 = wm_hash_col(dim, cx, cz) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let ei: u32 = cm.col_table[idx]
+        if ei == WM_NONE_U32 {
+            return .None
+        }
+        let e: ColumnEntry = cm.col_entries[ei.to_u64()]
+        if e.dim == dim && e.cx == cx && e.cz == cz {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_find_entry_idx(cm: ChunkMirror, dim: i32, cx: i32, cz: i32) -> u32 {
+    if col_find_table_idx(cm, dim, cx, cz) is .Some(ti) {
+        cm.col_table[ti]
+    } else {
+        WM_NONE_U32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_link_slot(mut cm: ChunkMirror, dim: i32, cx: i32, sy: i32, cz: i32, slot: u32) {
+    let su: u64 = slot.to_u64()
+    cm.slot_sy[su] = sy
+    let ei: u32 = col_find_entry_idx(cm, dim, cx, cz)
+    if ei == WM_NONE_U32 {
+        let new_ei: u64 = cm.col_count
+        cm.col_entries[new_ei] = ColumnEntry {
+            dim: dim,
+            cx: cx,
+            cz: cz,
+            head_slot: slot,
+            count: 1u32,
+            generation: 0u32,
+        }
+        cm.col_count = new_ei + 1u64
+        cm.slot_col_prev[su] = WM_NONE_U32
+        cm.slot_col_next[su] = WM_NONE_U32
+        let mask: u64 = cm.table_mask
+        let idx: u64 = wm_hash_col(dim, cx, cz) & mask
+        while cm.col_table[idx] != WM_NONE_U32 {
+            idx = (idx + 1u64) & mask
+        }
+        cm.col_table[idx] = new_ei.to_u32()
+        return
+    }
+    let eu: u64 = ei.to_u64()
+    let old_head: u32 = cm.col_entries[eu].head_slot
+    cm.slot_col_prev[su] = WM_NONE_U32
+    cm.slot_col_next[su] = old_head
+    if old_head != WM_NONE_U32 {
+        cm.slot_col_prev[old_head.to_u64()] = slot
+    }
+    cm.col_entries[eu].head_slot = slot
+    cm.col_entries[eu].count += 1u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_unlink_slot(mut cm: ChunkMirror, dim: i32, cx: i32, cz: i32, slot: u32) {
+    let su: u64 = slot.to_u64()
+    let prev: u32 = cm.slot_col_prev[su]
+    let next: u32 = cm.slot_col_next[su]
+    cm.slot_col_prev[su] = WM_NONE_U32
+    cm.slot_col_next[su] = WM_NONE_U32
+    cm.slot_sy[su] = 0i32
+    if prev != WM_NONE_U32 {
+        cm.slot_col_next[prev.to_u64()] = next
+    }
+    if next != WM_NONE_U32 {
+        cm.slot_col_prev[next.to_u64()] = prev
+    }
+    let .Some(ti) = col_find_table_idx(cm, dim, cx, cz) else {
+        return
+    }
+    let ei: u32 = cm.col_table[ti]
+    let eu: u64 = ei.to_u64()
+    if cm.col_entries[eu].head_slot == slot {
+        cm.col_entries[eu].head_slot = next
+    }
+    if cm.col_entries[eu].count > 1u32 {
+        cm.col_entries[eu].count -= 1u32
+        cm.next_gen = wm_next_gen(cm.next_gen)
+        cm.col_entries[eu].generation = cm.next_gen
+        return
+    }
+    // Remove `ti` from `col_table` via backward-shift deletion.
+    let cap: u64 = cm.col_table.len()
+    let mask: u64 = cm.table_mask
+    let cur: u64 = ti
+    let scan: u64 = (cur + 1u64) & mask
+    while cm.col_table[scan] != WM_NONE_U32 {
+        let sei: u32 = cm.col_table[scan]
+        let se: ColumnEntry = cm.col_entries[sei.to_u64()]
+        let home: u64 = wm_hash_col(se.dim, se.cx, se.cz) & mask
+        if wm_cyclic_dist(cur, home, cap, mask) < wm_cyclic_dist(scan, home, cap, mask) {
+            cm.col_table[cur] = sei
+            cur = scan
+        }
+        scan = (scan + 1u64) & mask
+    }
+    cm.col_table[cur] = WM_NONE_U32
+
+    // Swap-remove `eu` from dense `col_entries[0..col_count]`.
+    let last: u64 = cm.col_count - 1u64
+    if eu != last {
+        let moved: ColumnEntry = cm.col_entries[last]
+        cm.col_entries[eu] = moved
+        if col_find_table_idx(cm, moved.dim, moved.cx, moved.cz) is .Some(mti) {
+            cm.col_table[mti] = ei
+        }
+    }
+    cm.col_entries[last] = empty_column_entry()
+    cm.col_count = last
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_touch_gen(mut cm: ChunkMirror, dim: i32, cx: i32, cz: i32, gen: u32) {
+    let ei: u32 = col_find_entry_idx(cm, dim, cx, cz)
+    if ei != WM_NONE_U32 {
+        cm.col_entries[ei.to_u64()].generation = gen
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_bump_gen(mut cm: ChunkMirror, dim: i32, cx: i32, cz: i32) {
+    let ei: u32 = col_find_entry_idx(cm, dim, cx, cz)
+    if ei != WM_NONE_U32 {
+        cm.next_gen = wm_next_gen(cm.next_gen)
+        cm.col_entries[ei.to_u64()].generation = cm.next_gen
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_clear_all(mut cm: ChunkMirror) {
+    let cap: u64 = cm.col_table.len()
+    let i: u64 = 0u64
+    while i < cap {
+        cm.col_table[i] = WM_NONE_U32
+        i += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < cm.col_count {
+        cm.col_entries[ci] = empty_column_entry()
+        ci += 1u64
+    }
+    cm.col_count = 0u64
+    let s: u64 = 0u64
+    while s < cm.allocated {
+        cm.slot_col_prev[s] = WM_NONE_U32
+        cm.slot_col_next[s] = WM_NONE_U32
+        cm.slot_sy[s] = 0i32
+        s += 1u64
+    }
+}
+
+priv fn col_check_invariants(cm: ChunkMirror) -> bool {
+    if cm.col_table.len() != cm.table.len() || cm.col_entries.len() != cm.slot_cap {
+        return false
+    }
+    if cm.col_count > cm.count || cm.col_count > cm.slot_cap {
+        return false
+    }
+    let total_secs: u64 = 0u64
+    let seen_slot: Vec<u8> = Vec.filled<u8>(cm.slot_cap, 0u8)
+    let i: u64 = 0u64
+    while i < cm.col_count {
+        let e: ColumnEntry = cm.col_entries[i]
+        if e.count == 0u32 || e.head_slot == WM_NONE_U32 {
+            return false
+        }
+        if col_find_entry_idx(cm, e.dim, e.cx, e.cz) != i.to_u32() {
+            return false
+        }
+        let walked: u32 = 0u32
+        let prev: u32 = WM_NONE_U32
+        let cur: u32 = e.head_slot
+        while cur != WM_NONE_U32 {
+            let cu: u64 = cur.to_u64()
+            if cu >= cm.allocated || seen_slot[cu] != 0u8 {
+                return false
+            }
+            if cm.slot_col_prev[cu] != prev {
+                return false
+            }
+            let sy: i32 = cm.slot_sy[cu]
+            if chunk_find_slot(cm, e.dim, e.cx, sy, e.cz) != cur {
+                return false
+            }
+            seen_slot[cu] = 1u8
+            prev = cur
+            cur = cm.slot_col_next[cu]
+            walked += 1u32
+            if walked > e.count {
+                return false
+            }
+        }
+        if walked != e.count {
+            return false
+        }
+        total_secs += walked.to_u64()
+        i += 1u64
+    }
+    let table_live: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < cm.col_table.len() {
+        let ei: u32 = cm.col_table[ti]
+        if ei != WM_NONE_U32 {
+            if ei.to_u64() >= cm.col_count {
+                return false
+            }
+            table_live += 1u64
+        }
+        ti += 1u64
+    }
+    total_secs == cm.count && table_live == cm.col_count
+}
+
+/// Returns the number of loaded chunk columns across all dimensions in `cm`.
+@budget(max_heap_allocs: 0)
+pub fn column_count(cm: ChunkMirror) -> u64 {
+    cm.col_count
+}
+
+/// Returns `true` when at least one section of column `(dim, cx, cz)` is loaded in `cm` (O(1)).
+@budget(max_heap_allocs: 0)
+pub fn is_column_loaded(cm: ChunkMirror, dim: i32, cx: i32, cz: i32) -> bool {
+    col_find_entry_idx(cm, dim, cx, cz) != WM_NONE_U32
+}
+
+/// Returns the latest monotonic generation of column `(dim, cx, cz)`, or `0` when unloaded.
+@budget(max_heap_allocs: 0)
+pub fn column_generation(cm: ChunkMirror, dim: i32, cx: i32, cz: i32) -> u32 {
+    let ei: u32 = col_find_entry_idx(cm, dim, cx, cz)
+    if ei == WM_NONE_U32 {
+        0u32
+    } else {
+        cm.col_entries[ei.to_u64()].generation
+    }
+}
+
+/// Returns the summary of loaded column `(dim, cx, cz)`, or `.None` when unloaded.
+@budget(max_heap_allocs: 0)
+pub fn column_summary(cm: ChunkMirror, dim: i32, cx: i32, cz: i32) -> Option<ColumnSummary> {
+    let ei: u32 = col_find_entry_idx(cm, dim, cx, cz)
+    if ei == WM_NONE_U32 {
+        return .None
+    }
+    let e: ColumnEntry = cm.col_entries[ei.to_u64()]
+    if e.count == 0u32 || e.head_slot == WM_NONE_U32 {
+        return .None
+    }
+    let min_sy: i32 = cm.slot_sy[e.head_slot.to_u64()]
+    let cur: u32 = cm.slot_col_next[e.head_slot.to_u64()]
+    let steps: u32 = 1u32
+    while cur != WM_NONE_U32 && steps < e.count {
+        let sy: i32 = cm.slot_sy[cur.to_u64()]
+        if sy < min_sy {
+            min_sy = sy
+        }
+        cur = cm.slot_col_next[cur.to_u64()]
+        steps += 1u32
+    }
+    let mask: u64 = 0u64
+    let cur2: u32 = e.head_slot
+    let steps2: u32 = 0u32
+    while cur2 != WM_NONE_U32 && steps2 < e.count {
+        let sy: i32 = cm.slot_sy[cur2.to_u64()]
+        let diff: i64 = sy.to_i64() - min_sy.to_i64()
+        if diff >= 0i64 && diff < 64i64 {
+            mask = mask | (1u64 << diff.to_u64())
+        } else {
+            mask = std.u64.MAX
+        }
+        cur2 = cm.slot_col_next[cur2.to_u64()]
+        steps2 += 1u32
+    }
+    let sc: u16 = if e.count > 65535u32 { 65535u16 } else { e.count.to_u16() }
+    .Some(ColumnSummary {
+        dim: e.dim,
+        cx: e.cx,
+        cz: e.cz,
+        min_section_y: wm_clamp_sy_i16(min_sy),
+        section_count: sc,
+        generation: e.generation,
+        section_mask: mask,
+    })
+}
+
+/// Unloads every section belonging to column `(dim, cx, cz)` in O(sections-in-column) time and
+/// returns the column's pre-unload `ColumnSummary`, or `.None` when the column was not loaded.
+@budget(max_heap_allocs: 0)
+pub fn unload_column(mut cm: ChunkMirror, dim: i32, cx: i32, cz: i32) -> Option<ColumnSummary> {
+    let .Some(sum) = column_summary(cm, dim, cx, cz) else {
+        return .None
+    }
+    while true {
+        let ei: u32 = col_find_entry_idx(cm, dim, cx, cz)
+        if ei == WM_NONE_U32 {
+            break
+        }
+        let head: u32 = cm.col_entries[ei.to_u64()].head_slot
+        if head == WM_NONE_U32 {
+            break
+        }
+        let sy: i32 = cm.slot_sy[head.to_u64()]
+        if !unload_section(mut cm, dim, cx, sy, cz) {
+            break
+        }
+    }
+    .Some(sum)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_summary_less(a: ColumnSummary, b: ColumnSummary) -> bool {
+    a.cx < b.cx || (a.cx == b.cx && a.cz < b.cz)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_heap_sift_down(mut items: [ColumnSummary], start: u64, count: u64) {
+    let root: u64 = start
+    while true {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= count {
+            break
+        }
+        let best: u64 = root
+        if col_summary_less(items[best], items[left]) {
+            best = left
+        }
+        let right: u64 = left + 1u64
+        if right < count && col_summary_less(items[best], items[right]) {
+            best = right
+        }
+        if best == root {
+            break
+        }
+        let tmp: ColumnSummary = items[root]
+        items[root] = items[best]
+        items[best] = tmp
+        root = best
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_sort_summaries(mut items: [ColumnSummary]) {
+    let n: u64 = items.len()
+    if n <= 1u64 {
+        return
+    }
+    let i: u64 = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        col_heap_sift_down(mut items, i, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: ColumnSummary = items[0u64]
+        items[0u64] = items[end]
+        items[end] = tmp
+        col_heap_sift_down(mut items, 0u64, end)
+    }
+}
+
+/// Copies up to `out.len()` loaded columns in `dim`, sorted deterministically by ascending
+/// `(cx, cz)`, starting at `offset`. Returns the number of entries written.
+///
+/// Note: `min_section_y` and `section_mask` are left `0` in the returned summaries to avoid
+/// walking every column's section list during pagination; use `column_summary` when needed.
+pub fn loaded_columns(cm: ChunkMirror, dim: i32, offset: u32, mut out: [ColumnSummary]) -> u32 {
+    if out.len() == 0u64 || cm.col_count == 0u64 || offset.to_u64() >= cm.col_count {
+        return 0u32
+    }
+    let match_n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cm.col_count {
+        if cm.col_entries[i].dim == dim {
+            match_n += 1u64
+        }
+        i += 1u64
+    }
+    let off: u64 = offset.to_u64()
+    if match_n <= off {
+        return 0u32
+    }
+    let list: Vec<ColumnSummary> = Vec.with_capacity<ColumnSummary>(match_n)
+    let j: u64 = 0u64
+    while j < cm.col_count {
+        let e: ColumnEntry = cm.col_entries[j]
+        if e.dim == dim {
+            let sc: u16 = if e.count > 65535u32 { 65535u16 } else { e.count.to_u16() }
+            list.push(ColumnSummary {
+                dim: e.dim,
+                cx: e.cx,
+                cz: e.cz,
+                min_section_y: 0i16,
+                section_count: sc,
+                generation: e.generation,
+                section_mask: 0u64,
+            })
+        }
+        j += 1u64
+    }
+    col_sort_summaries(mut list.view_of_mut())
+    let avail: u64 = match_n - off
+    let n: u64 = if avail < out.len() { avail } else { out.len() }
+    let k: u64 = 0u64
+    while k < n {
+        out[k] = list[off + k]
+        k += 1u64
+    }
+    n.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wm_encode_section_mcs1(
+    cm: ChunkMirror,
+    sy: i16,
+    su: u64,
+    no_light: bool,
+    no_biomes: bool,
+    mut out: [u8],
+    pos0: u64,
+) -> u64 {
+    let kind: u8 = cm.state_kind[su]
+    let mode: u8 = wire.MCS1_MODE_UNIFORM
+    let pal_len: u16 = 1u16
+    let uni_state: u32 = cm.uniform_state[su]
+    let sp: u64 = if cm.state_page[su] == WM_NONE_U32 { 0u64 } else { cm.state_page[su].to_u64() }
+    if kind == STATE_KIND_PAL4 {
+        let pl: u8 = cm.p4_len[sp]
+        if pl > 0u8 {
+            mode = wire.MCS1_MODE_PAL4
+            pal_len = pl.to_u16()
+        } else {
+            uni_state = 0u32
+        }
+    } else if kind == STATE_KIND_PAL8 {
+        let pl: u16 = cm.p8_len[sp]
+        if pl > 0u16 {
+            mode = wire.MCS1_MODE_PAL8
+            pal_len = pl
+        } else {
+            uni_state = 0u32
+        }
+    } else if kind == STATE_KIND_DENSE {
+        mode = wire.MCS1_MODE_RAW_U32
+        pal_len = 0u16
+    }
+
+    let sec_flags: u8 = 0u8
+    let sky_fill: u8 = 0u8
+    let blk_fill: u8 = 0u8
+    let sky_repeat: bool = false
+    let sky_repeat_byte: u8 = 0u8
+    let blk_repeat: bool = false
+    let blk_repeat_byte: u8 = 0u8
+    let slp: u32 = cm.sl_page[su]
+    let blp: u32 = cm.bl_page[su]
+    if !no_light {
+        if slp == WM_NONE_U32 {
+            let ub: u8 = cm.uniform_sl[su]
+            let lo: u8 = ub & 0x0Fu8
+            let hi: u8 = (ub >> 4u8) & 0x0Fu8
+            if lo == hi {
+                sky_fill = lo
+            } else {
+                sec_flags = sec_flags | wire.MCS1_SEC_HAS_SKY
+                sky_repeat = true
+                sky_repeat_byte = ub
+            }
+        } else {
+            sec_flags = sec_flags | wire.MCS1_SEC_HAS_SKY
+        }
+        if blp == WM_NONE_U32 {
+            let ub: u8 = cm.uniform_bl[su]
+            let lo: u8 = ub & 0x0Fu8
+            let hi: u8 = (ub >> 4u8) & 0x0Fu8
+            if lo == hi {
+                blk_fill = lo
+            } else {
+                sec_flags = sec_flags | wire.MCS1_SEC_HAS_BLOCK
+                blk_repeat = true
+                blk_repeat_byte = ub
+            }
+        } else {
+            sec_flags = sec_flags | wire.MCS1_SEC_HAS_BLOCK
+        }
+    }
+
+    let b_base: u64 = su * SECTION_BIOME_COUNT
+    let bio_uni: bool = false
+    let bio_first: u32 = 0u32
+    if !no_biomes {
+        sec_flags = sec_flags | wire.MCS1_SEC_HAS_BIOMES
+        bio_first = cm.biomes[b_base]
+        bio_uni = true
+        let bi: u64 = 1u64
+        while bi < SECTION_BIOME_COUNT {
+            if cm.biomes[b_base + bi] != bio_first {
+                bio_uni = false
+                break
+            }
+            bi += 1u64
+        }
+        if bio_uni {
+            sec_flags = sec_flags | wire.MCS1_SEC_UNIFORM_BIOME
+        }
+    }
+
+    let shdr: [u8; 8] = [0u8; 8]
+    let _ok: bool = wire.mcs1_write_section_header(mut shdr, sy, mode, sec_flags, sky_fill, blk_fill, pal_len)
+    let pos: u64 = wire.mcs1_sink_bytes(mut out, pos0, shdr)
+
+    if mode == wire.MCS1_MODE_UNIFORM {
+        pos = wire.mcs1_sink_u32_le(mut out, pos, uni_state)
+    } else if mode == wire.MCS1_MODE_PAL4 {
+        let p_off: u64 = sp * SECTION_PAL4_CAP
+        let d_off: u64 = sp * SECTION_PAL4_BYTES
+        pos = wire.mcs1_sink_u32_slice_le(mut out, pos, cm.p4_pal.view_of()[p_off..(p_off + pal_len.to_u64())])
+        pos = wire.mcs1_sink_bytes(mut out, pos, cm.p4_data.view_of()[d_off..(d_off + SECTION_PAL4_BYTES)])
+    } else if mode == wire.MCS1_MODE_PAL8 {
+        let p_off: u64 = sp * SECTION_PAL8_CAP
+        let d_off: u64 = sp * SECTION_VOL
+        pos = wire.mcs1_sink_u32_slice_le(mut out, pos, cm.p8_pal.view_of()[p_off..(p_off + pal_len.to_u64())])
+        pos = wire.mcs1_sink_bytes(mut out, pos, cm.p8_data.view_of()[d_off..(d_off + SECTION_VOL)])
+    } else {
+        let d_off: u64 = sp * SECTION_VOL
+        pos = wire.mcs1_sink_u32_slice_le(mut out, pos, cm.states.view_of()[d_off..(d_off + SECTION_VOL)])
+    }
+
+    if (sec_flags & wire.MCS1_SEC_HAS_SKY) != 0u8 {
+        if sky_repeat {
+            pos = wire.mcs1_sink_repeat(mut out, pos, sky_repeat_byte, SECTION_LIGHT_BYTES)
+        } else {
+            let l_off: u64 = slp.to_u64() * SECTION_LIGHT_BYTES
+            pos = wire.mcs1_sink_bytes(mut out, pos, cm.sky_light.view_of()[l_off..(l_off + SECTION_LIGHT_BYTES)])
+        }
+    }
+    if (sec_flags & wire.MCS1_SEC_HAS_BLOCK) != 0u8 {
+        if blk_repeat {
+            pos = wire.mcs1_sink_repeat(mut out, pos, blk_repeat_byte, SECTION_LIGHT_BYTES)
+        } else {
+            let l_off: u64 = blp.to_u64() * SECTION_LIGHT_BYTES
+            pos = wire.mcs1_sink_bytes(mut out, pos, cm.block_light.view_of()[l_off..(l_off + SECTION_LIGHT_BYTES)])
+        }
+    }
+    if !no_biomes {
+        if bio_uni {
+            pos = wire.mcs1_sink_u32_le(mut out, pos, bio_first)
+        } else {
+            pos = wire.mcs1_sink_u32_slice_le(mut out, pos, cm.biomes.view_of()[b_base..(b_base + SECTION_BIOME_COUNT)])
+        }
+    }
+    pos
+}
+
+/// Encodes loaded column `(dim, cx, cz)` into canonical `MCS1` v1 bytes with zero heap allocations.
+///
+/// Writes up to `out.len()` leading bytes and returns the full encoded byte length (so passing an
+/// empty `out` queries the exact required size). Returns `-1` when the column is unloaded, has more
+/// than `wire.MCS1_MAX_SECTIONS` (`256`) sections, contains a section Y outside `i16`, or receives
+/// invalid `header_flags` or `accuracy`.
+@budget(max_heap_allocs: 0)
+pub fn encode_column_mcs1(
+    cm: ChunkMirror,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    header_flags: u16,
+    no_light: bool,
+    no_biomes: bool,
+    status: u8,
+    accuracy: u8,
+    mut out: [u8],
+) -> i64 {
+    if (header_flags & (~wire.MCS1_FLAG_VALID_MASK)) != 0u16
+        || accuracy > wire.MCS1_ACCURACY_SAVED_DISK
+    {
+        return -1i64
+    }
+    let ei: u32 = col_find_entry_idx(cm, dim, cx, cz)
+    if ei == WM_NONE_U32 {
+        return -1i64
+    }
+    let e: ColumnEntry = cm.col_entries[ei.to_u64()]
+    if e.count == 0u32 || e.count > wire.MCS1_MAX_SECTIONS.to_u32() {
+        return -1i64
+    }
+    let secs: [ColumnSecRef; 256] = [ColumnSecRef { sy: 0i16, slot: 0u32 }; 256]
+    let n: u64 = 0u64
+    let cur: u32 = e.head_slot
+    while cur != WM_NONE_U32 && n < 256u64 {
+        let sy_i32: i32 = cm.slot_sy[cur.to_u64()]
+        if sy_i32 < -32768i32 || sy_i32 > 32767i32 {
+            return -1i64
+        }
+        let item: ColumnSecRef = ColumnSecRef { sy: sy_i32.to_i16(), slot: cur }
+        // Insertion sort into ascending `sy` order.
+        let ins: u64 = n
+        while ins > 0u64 && secs[ins - 1u64].sy > item.sy {
+            secs[ins] = secs[ins - 1u64]
+            ins -= 1u64
+        }
+        secs[ins] = item
+        n += 1u64
+        cur = cm.slot_col_next[cur.to_u64()]
+    }
+    if n == 0u64 || cur != WM_NONE_U32 {
+        return -1i64
+    }
+    let flags: u16 = if no_light {
+        header_flags & (~wire.MCS1_FLAG_LIGHT_CORRECT)
+    } else {
+        header_flags
+    }
+    let hdr: [u8; 32] = [0u8; 32]
+    if !wire.mcs1_write_header(
+        mut hdr,
+        flags,
+        dim,
+        cx,
+        cz,
+        secs[0u64].sy,
+        n.to_u16(),
+        status,
+        accuracy,
+        e.generation,
+    ) {
+        return -1i64
+    }
+    let pos: u64 = wire.mcs1_sink_bytes(mut out, 0u64, hdr)
+    let i: u64 = 0u64
+    while i < n {
+        pos = wm_encode_section_mcs1(
+            cm,
+            secs[i].sy,
+            secs[i].slot.to_u64(),
+            no_light,
+            no_biomes,
+            mut out,
+            pos,
+        )
+        i += 1u64
+    }
+    pos.to_i64()
+}

@@ -79,6 +79,7 @@ public final class HostCoreRuntimeTest {
             testIssue359LodBridgeCodecRingsAndProps(tmp);
             testIssue369BulkNetSchedulerAndPolicy(tmp);
             testIssue362BlockAppearanceCodecAndGating(tmp);
+            testIssue361ChunkSnapshotCodecAndIngestFlags();
             testIssue336ClientCommandHookAndIsolation(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
@@ -7224,6 +7225,96 @@ public final class HostCoreRuntimeTest {
         }
         check(fs.onInboundFrame(6, BulkNetScheduler.encodeHello(0, List.of(new BulkNetScheduler.SubKey(9999L, 0)), 0, 1), ft, false)
             == BulkNetScheduler.InboundResult.REJECTED_LIMIT, "i369: HELLO >4096/peer rejected");
+    }
+
+    private static void testIssue361ChunkSnapshotCodecAndIngestFlags() {
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i361: ABI_SCHEMA_HASH preserved");
+        checkEq(0x3153_434D, ChunkSnapshotCodec.MAGIC, "i361: MCS1 magic");
+        checkEq(32, ChunkSnapshotCodec.HEADER_BYTES, "i361: MCS1 header bytes");
+        checkEq(8, ChunkSnapshotCodec.SECTION_HEADER_BYTES, "i361: MCS1 section header bytes");
+        checkEq(10, ChunkSnapshotCodec.STATUS_FULL, "i361: MC 26.4.1 ChunkStatus.FULL index");
+
+        int[] pal4 = new int[4096];
+        for (int i = 0; i < 4096; i++) pal4[i] = 70_000 + (i % 5);
+        int[] pal8 = new int[4096];
+        for (int i = 0; i < 4096; i++) pal8[i] = 100_000 + (i % 20);
+        int[] pal16 = new int[4096];
+        for (int i = 0; i < 4096; i++) pal16[i] = 200_000 + (i % 300);
+        int[] raw32 = new int[4096];
+        for (int i = 0; i < 4096; i++) raw32[i] = 0x8000_0000 + i;
+
+        byte[] skyMix = new byte[2048];
+        skyMix[0] = 0x35;
+        skyMix[1] = (byte) 0xF0;
+        byte[] blkUni = new byte[2048];
+        Arrays.fill(blkUni, (byte) 0x77);
+        int[] bioUni = new int[64];
+        Arrays.fill(bioUni, 42);
+        int[] bioMix = new int[64];
+        for (int i = 0; i < 64; i++) bioMix[i] = 500 + i;
+
+        ChunkSnapshotCodec.Encoder enc = new ChunkSnapshotCodec.Encoder();
+        byte[] encoded = enc.encodeColumn(
+            ChunkSnapshotCodec.FLAG_FROM_LOADED | ChunkSnapshotCodec.FLAG_LIGHT_CORRECT,
+            -1, -7, 12, (short) -4,
+            ChunkSnapshotCodec.STATUS_FULL,
+            ChunkSnapshotCodec.ACCURACY_SAVED_DISK,
+            99,
+            new ChunkSnapshotCodec.SectionData[] {
+                ChunkSnapshotCodec.SectionData.uniform((short) -4, 0x0002_3456, 15, null, 0, blkUni, bioUni),
+                ChunkSnapshotCodec.SectionData.ofStates((short) -2, pal4, 0, skyMix, 3, null, bioMix),
+                ChunkSnapshotCodec.SectionData.ofStates((short) 0, pal8, 0, null, 0, null, null),
+                ChunkSnapshotCodec.SectionData.ofStates((short) 5, pal16, 12, null, 1, null, bioUni),
+                ChunkSnapshotCodec.SectionData.ofStates((short) 19, raw32, 15, null, 0, null, null),
+            }
+        );
+        ChunkSnapshotCodec.Header hdr = ChunkSnapshotCodec.validate(encoded, 0, encoded.length);
+        checkEq(1, hdr.version(), "i361: version");
+        checkEq(-1, hdr.dim(), "i361: dim");
+        checkEq(-7, hdr.cx(), "i361: cx");
+        checkEq(12, hdr.cz(), "i361: cz");
+        checkEq(-4, hdr.minSectionY(), "i361: minSectionY");
+        checkEq(5, hdr.sectionCount(), "i361: sectionCount");
+        checkEq(99, hdr.generation(), "i361: generation");
+        // Verify section 0 collapsed uniform blkUni (0x77 -> blockFill=7) and uniform biome.
+        checkEq(ChunkSnapshotCodec.MODE_UNIFORM, encoded[34] & 0xFF, "i361: s0 mode UNIFORM");
+        checkEq(ChunkSnapshotCodec.SEC_HAS_BIOMES | ChunkSnapshotCodec.SEC_UNIFORM_BIOME, encoded[35] & 0xFF, "i361: s0 secFlags");
+        checkEq(7, encoded[37] & 0xFF, "i361: s0 blockFill collapsed");
+        // Verify section 1 is PAL4 at offset 32 + 16 = 48.
+        checkEq(ChunkSnapshotCodec.MODE_PAL4, encoded[48 + 2] & 0xFF, "i361: s1 mode PAL4");
+
+        // Reject truncation, trailing byte, bad magic, and OOB PAL4 index.
+        boolean rejected = false;
+        try { ChunkSnapshotCodec.validate(encoded, 0, encoded.length - 1); } catch (IllegalArgumentException e) { rejected = true; }
+        check(rejected, "i361: rejects truncated MCS1");
+
+        byte[] trail = Arrays.copyOf(encoded, encoded.length + 1);
+        rejected = false;
+        try { ChunkSnapshotCodec.validate(trail, 0, trail.length); } catch (IllegalArgumentException e) { rejected = true; }
+        check(rejected, "i361: rejects trailing byte");
+
+        byte[] badMagic = encoded.clone();
+        badMagic[0] ^= 1;
+        rejected = false;
+        try { ChunkSnapshotCodec.validate(badMagic, 0, badMagic.length); } catch (IllegalArgumentException e) { rejected = true; }
+        check(rejected, "i361: rejects bad magic");
+
+        byte[] badPal4 = encoded.clone();
+        badPal4[48 + 8 + 5 * 4] = 0x05;
+        rejected = false;
+        try { ChunkSnapshotCodec.validate(badPal4, 0, badPal4.length); } catch (IllegalArgumentException e) { rejected = true; }
+        check(rejected, "i361: rejects OOB PAL4 index");
+
+        // Verify packFlags rejects bits outside FLAG_META_MASK and accepts bits 13..15.
+        int packed = ChunkIngestBridge.packFlags(
+            false, false, false, 15, 0, false,
+            ChunkIngestBridge.FLAG_REASON_LIGHT_ONLY | ChunkIngestBridge.FLAG_REASON_BIOME_ONLY | ChunkIngestBridge.FLAG_COLUMN_END
+        );
+        checkEq(ChunkIngestBridge.FLAG_META_MASK, packed & ChunkIngestBridge.FLAG_META_MASK, "i361: packFlags meta bits");
+        rejected = false;
+        try { ChunkIngestBridge.packFlags(false, false, false, 0, 0, false, ChunkIngestBridge.FLAG_PLAYER_EDIT); }
+        catch (IllegalArgumentException e) { rejected = true; }
+        check(rejected, "i361: packFlags rejects non-meta extraFlags");
     }
 
     private static void deleteRecursive(Path root) throws IOException {

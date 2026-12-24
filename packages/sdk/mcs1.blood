@@ -1,0 +1,1734 @@
+namespace marrow
+
+// Canonical `MCS1` v1 bulk chunk-column snapshot reader (`Mcs1Reader`),
+// `WorldRead.chunk_snapshot` / `chunk_events` / `loaded_chunks` types,
+// little-endian vtable codecs, and `SimHost` chunk snapshot/event helpers.
+//
+// `Mcs1Reader` and every `Mcs1Section` accessor are pure Blood with
+// `@budget(max_heap_allocs: 0)` and strict bounds and palette-index validation,
+// so mods can hand raw `MCS1` bytes straight into background jobs.
+
+/// Little-endian FourCC magic for canonical `MCS1` chunk snapshots (`"MCS1"`, `0x3153_434D`).
+pub const MCS1_MAGIC: u32 = wire.MCS1_MAGIC
+/// Current `MCS1` wire format version (`1`).
+pub const MCS1_VERSION: u16 = wire.MCS1_VERSION
+/// Fixed byte length of the `MCS1` column header (`32`).
+pub const MCS1_HEADER_BYTES: u64 = wire.MCS1_HEADER_BYTES
+/// Fixed byte length of each `MCS1` section header (`8`).
+pub const MCS1_SECTION_HEADER_BYTES: u64 = wire.MCS1_SECTION_HEADER_BYTES
+/// Maximum number of sections permitted in one `MCS1` column snapshot (`256`).
+pub const MCS1_MAX_SECTIONS: u16 = wire.MCS1_MAX_SECTIONS
+/// Number of voxels in one `16x16x16` chunk section (`4,096`).
+pub const MCS1_SECTION_VOL: u64 = wire.MCS1_SECTION_VOL
+/// Byte length of one nibble-packed `16x16x16` sky or block light array (`2,048`).
+pub const MCS1_LIGHT_BYTES: u64 = wire.MCS1_LIGHT_BYTES
+/// Number of `4x4x4` quart-biome entries per section (`64`).
+pub const MCS1_BIOME_COUNT: u64 = wire.MCS1_BIOME_COUNT
+/// Byte length of a full `64 x u32` quart-biome array (`256`).
+pub const MCS1_BIOME_BYTES: u64 = wire.MCS1_BIOME_BYTES
+/// Byte length of a uniform `1 x u32` biome entry (`4`).
+pub const MCS1_UNIFORM_BIOME_BYTES: u64 = wire.MCS1_UNIFORM_BIOME_BYTES
+/// Hard upper bound on a single `MCS1` snapshot payload (`8 MiB`).
+pub const MCS1_MAX_SNAPSHOT_BYTES: u64 = wire.MCS1_MAX_SNAPSHOT_BYTES
+
+/// `MCS1` header flag: snapshot was served from the bounded unloading grace list.
+pub const MCS1_FLAG_UNLOADING: u16 = wire.MCS1_FLAG_UNLOADING
+/// `MCS1` header flag: included sky and block light arrays reflect finished lighting.
+pub const MCS1_FLAG_LIGHT_CORRECT: u16 = wire.MCS1_FLAG_LIGHT_CORRECT
+/// `MCS1` header flag: saved chunk data was upgraded in memory through DataFixerUpper.
+pub const MCS1_FLAG_UPGRADED_DFU: u16 = wire.MCS1_FLAG_UPGRADED_DFU
+/// `MCS1` header flag: snapshot is a non-persistent terrain preview.
+pub const MCS1_FLAG_PREVIEW_ONLY: u16 = wire.MCS1_FLAG_PREVIEW_ONLY
+/// `MCS1` header flag: snapshot includes at least one mod terrain preview.
+pub const MCS1_FLAG_HAS_MOD_PREVIEW: u16 = wire.MCS1_FLAG_HAS_MOD_PREVIEW
+/// `MCS1` header flag: at least one active worldgen mod did not supply a terrain preview.
+pub const MCS1_FLAG_UNPREVIEWED_GEN_MOD: u16 = wire.MCS1_FLAG_UNPREVIEWED_GEN_MOD
+/// `MCS1` header flag: terrain preview ended early or omitted part of the column.
+pub const MCS1_FLAG_PREVIEW_PARTIAL: u16 = wire.MCS1_FLAG_PREVIEW_PARTIAL
+/// `MCS1` header flag: snapshot came from a live loaded (or just-unloaded) chunk column.
+pub const MCS1_FLAG_FROM_LOADED: u16 = wire.MCS1_FLAG_FROM_LOADED
+/// Bitmask of all defined `MCS1` header `flags` bits (`0x00FF`).
+pub const MCS1_FLAG_VALID_MASK: u16 = wire.MCS1_FLAG_VALID_MASK
+
+/// `MCS1` `accuracy`: exact live loaded chunk data (`0`).
+pub const MCS1_ACCURACY_EXACT_LOADED: u8 = wire.MCS1_ACCURACY_EXACT_LOADED
+/// `MCS1` `accuracy`: coarse base-noise preview (`1`).
+pub const MCS1_ACCURACY_BASE_NOISE: u8 = wire.MCS1_ACCURACY_BASE_NOISE
+/// `MCS1` `accuracy`: shaped terrain without placed features or structures (`2`).
+pub const MCS1_ACCURACY_TERRAIN_NO_FEATURES: u8 = wire.MCS1_ACCURACY_TERRAIN_NO_FEATURES
+/// `MCS1` `accuracy`: chunk read from saved region storage on disk (`3`).
+pub const MCS1_ACCURACY_SAVED_DISK: u8 = wire.MCS1_ACCURACY_SAVED_DISK
+/// Minecraft 26.4.1 `ChunkStatus.FULL.getIndex()` (`10`).
+pub const MCS1_STATUS_FULL: u8 = wire.MCS1_STATUS_FULL
+
+/// `MCS1` section `mode`: single uniform `u32` block state (`palette_len = 1`, `0 B` states).
+pub const MCS1_MODE_UNIFORM: u8 = wire.MCS1_MODE_UNIFORM
+/// `MCS1` section `mode`: 4-bit nibble-packed palette indices (`palette_len = 1..=16`, `2,048 B` states).
+pub const MCS1_MODE_PAL4: u8 = wire.MCS1_MODE_PAL4
+/// `MCS1` section `mode`: 8-bit palette indices (`palette_len = 1..=256`, `4,096 B` states).
+pub const MCS1_MODE_PAL8: u8 = wire.MCS1_MODE_PAL8
+/// `MCS1` section `mode`: 16-bit LE palette indices (`palette_len = 1..=4,096`, `8,192 B` states).
+pub const MCS1_MODE_PAL16: u8 = wire.MCS1_MODE_PAL16
+/// `MCS1` section `mode`: raw 32-bit LE block state IDs (`palette_len = 0`, `16,384 B` states).
+pub const MCS1_MODE_RAW_U32: u8 = wire.MCS1_MODE_RAW_U32
+
+/// `MCS1` section `sec_flags`: payload includes a `2,048 B` sky light nibble array.
+pub const MCS1_SEC_HAS_SKY: u8 = wire.MCS1_SEC_HAS_SKY
+/// `MCS1` section `sec_flags`: payload includes a `2,048 B` block light nibble array.
+pub const MCS1_SEC_HAS_BLOCK: u8 = wire.MCS1_SEC_HAS_BLOCK
+/// `MCS1` section `sec_flags`: payload includes biome data (`4 B` if `UNIFORM_BIOME`, else `256 B`).
+pub const MCS1_SEC_HAS_BIOMES: u8 = wire.MCS1_SEC_HAS_BIOMES
+/// `MCS1` section `sec_flags`: biome payload is a single uniform `u32` (requires `MCS1_SEC_HAS_BIOMES`).
+pub const MCS1_SEC_UNIFORM_BIOME: u8 = wire.MCS1_SEC_UNIFORM_BIOME
+/// Bitmask of all defined `MCS1` section `sec_flags` bits (`0x0F`).
+pub const MCS1_SEC_FLAG_VALID_MASK: u8 = wire.MCS1_SEC_FLAG_VALID_MASK
+
+/// `WorldRead.chunk_snapshot` flag: omit sky and block light arrays (and clear `MCS1_FLAG_LIGHT_CORRECT`).
+pub const CHUNK_SNAPSHOT_NO_LIGHT: u32 = 1u32
+/// `WorldRead.chunk_snapshot` flag: omit per-section quart-biome payloads.
+pub const CHUNK_SNAPSHOT_NO_BIOMES: u32 = 2u32
+/// `WorldRead.chunk_snapshot` flag: allow reading a just-unloaded column from the grace list (`MCS1_FLAG_UNLOADING`).
+pub const CHUNK_SNAPSHOT_ALLOW_UNLOADING: u32 = 4u32
+/// Bitmask of all valid `WorldRead.chunk_snapshot` `flags` bits (`0x07`).
+pub const CHUNK_SNAPSHOT_FLAG_MASK: u32 = 7u32
+/// Fixed little-endian request size for `OP_WR_CHUNK_SNAPSHOT` (`dim, cx, cz, flags, max_bytes`).
+pub const CHUNK_SNAPSHOT_REQ_WIRE_BYTES: u64 = 20u64
+/// Fixed little-endian response header size for `OP_WR_CHUNK_SNAPSHOT` (`total: i64, copied: u32`).
+pub const CHUNK_SNAPSHOT_RESP_HDR_BYTES: u64 = 12u64
+/// Maximum single `WorldRead.chunk_snapshot` payload size (`8 MiB`).
+pub const CHUNK_SNAPSHOT_MAX_BYTES: u64 = wire.MCS1_MAX_SNAPSHOT_BYTES
+
+/// `ChunkEvent.kind_mask` bit: one or more new sections of the column were loaded (`1`).
+pub const CHUNK_EVENT_LOAD: u16 = 1u16
+/// `ChunkEvent.kind_mask` bit: the column was unloaded (`2`).
+pub const CHUNK_EVENT_UNLOAD: u16 = 2u16
+/// `ChunkEvent.kind_mask` bit: block states changed in one or more loaded sections (`4`).
+pub const CHUNK_EVENT_BLOCKS: u16 = 4u16
+/// `ChunkEvent.kind_mask` bit: sky or block light changed in one or more loaded sections (`8`).
+pub const CHUNK_EVENT_LIGHT: u16 = 8u16
+/// `ChunkEvent.kind_mask` bit: biomes changed in one or more loaded sections (`16`).
+pub const CHUNK_EVENT_BIOME: u16 = 16u16
+/// Bitmask of all valid `ChunkEvent.kind_mask` bits (`0x001F`).
+pub const CHUNK_EVENT_KIND_MASK: u16 = 0x001Fu16
+/// Maximum number of `ChunkEvent` records retained in the runtime and `SimHost` circular ring (`16,384`).
+pub const CHUNK_EVENT_RING_CAP: u32 = 16384u32
+/// Fixed little-endian wire size of one `ChunkEvent` record (`40` bytes).
+pub const CHUNK_EVENT_WIRE_BYTES: u64 = 40u64
+/// Fixed little-endian request size for `OP_WR_CHUNK_EVENTS` (`after_seq: u64, max_out: u32`).
+pub const CHUNK_EVENTS_REQ_WIRE_BYTES: u64 = 12u64
+
+/// Fixed little-endian wire size of one `ChunkCoord` record (`16` bytes).
+pub const CHUNK_COORD_WIRE_BYTES: u64 = 16u64
+/// Fixed little-endian request size for `OP_WR_LOADED_CHUNKS` (`dim: i32, offset: u32, max_out: u32`).
+pub const LOADED_CHUNKS_REQ_WIRE_BYTES: u64 = 12u64
+/// Maximum number of `ChunkCoord` entries returned by one `OP_WR_LOADED_CHUNKS` vtable call (`16,384`).
+pub const LOADED_CHUNKS_MAX_BATCH: u32 = 16384u32
+
+/// Maximum number of unloading chunk columns retained in the grace list (`64`).
+pub const CHUNK_EVICT_GRACE_MAX_COLS: u64 = 64u64
+/// Maximum total `MCS1` bytes retained across all unloading grace-list columns (`16 MiB`).
+pub const CHUNK_EVICT_GRACE_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// One coalesced chunk-column lifecycle or change event returned by `WorldRead.chunk_events`.
+@derive(Copy, Eq)
+pub struct ChunkEvent {
+    /// Strictly increasing 1-based sequence number. A gap signals missed events; rescan via `loaded_chunks`.
+    pub seq: u64
+    /// Bitmask of affected sections relative to `min_section_y` (`1 << (sy - min_section_y)`, or `std.u64.MAX` when span >= 64).
+    pub section_mask: u64
+    /// Numeric dimension ID (`0` Overworld, `-1` Nether, `1` End, or custom dimension ID).
+    pub dim: i32
+    /// Chunk column X coordinate (`block_x >> 4`).
+    pub cx: i32
+    /// Chunk column Z coordinate (`block_z >> 4`).
+    pub cz: i32
+    /// Bitmask of `CHUNK_EVENT_*` kinds coalesced for `(dim, cx, cz)` in one drain pass.
+    pub kind_mask: u16
+    /// Lowest affected section Y coordinate corresponding to bit 0 of `section_mask`.
+    pub min_section_y: i16
+    /// Column revision counter after applying the change (or immediately before unload).
+    pub generation: u32
+    /// Reserved for future use (always `0`).
+    pub reserved: u32
+}
+
+/// Returns a zeroed `ChunkEvent` value.
+@budget(max_heap_allocs: 0)
+pub fn chunk_event_empty() -> ChunkEvent {
+    ChunkEvent {
+        seq: 0u64,
+        section_mask: 0u64,
+        dim: 0i32,
+        cx: 0i32,
+        cz: 0i32,
+        kind_mask: 0u16,
+        min_section_y: 0i16,
+        generation: 0u32,
+        reserved: 0u32,
+    }
+}
+
+/// Summary of one loaded chunk column returned by `WorldRead.loaded_chunks`.
+@derive(Copy, Eq)
+pub struct ChunkCoord {
+    /// Chunk column X coordinate (`block_x >> 4`).
+    pub cx: i32
+    /// Chunk column Z coordinate (`block_z >> 4`).
+    pub cz: i32
+    /// Latest monotonic column revision counter (matches `Mcs1Header.generation`).
+    pub generation: u32
+    /// Number of currently loaded `16x16x16` sections in this column.
+    pub section_count: u16
+    /// Reserved column status flags (`0`).
+    pub flags: u16
+}
+
+/// Returns a zeroed `ChunkCoord` value.
+@budget(max_heap_allocs: 0)
+pub fn chunk_coord_empty() -> ChunkCoord {
+    ChunkCoord {
+        cx: 0i32,
+        cz: 0i32,
+        generation: 0u32,
+        section_count: 0u16,
+        flags: 0u16,
+    }
+}
+
+/// Encodes a `ChunkEvent` into `CHUNK_EVENT_WIRE_BYTES` (`40`) little-endian bytes.
+/// Returns `false` when `dst` is too short, `kind_mask` has unknown bits, or `reserved != 0`.
+@budget(max_heap_allocs: 0)
+pub fn encode_chunk_event(mut dst: [u8], ev: ChunkEvent) -> bool {
+    if !prim.has_range(dst.len(), 0u64, CHUNK_EVENT_WIRE_BYTES)
+        || (ev.kind_mask & (~CHUNK_EVENT_KIND_MASK)) != 0u16
+        || ev.reserved != 0u32
+    {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, ev.seq)
+    wire.put_u64_le(mut dst, 8u64, ev.section_mask)
+    wire.put_i32_le(mut dst, 16u64, ev.dim)
+    wire.put_i32_le(mut dst, 20u64, ev.cx)
+    wire.put_i32_le(mut dst, 24u64, ev.cz)
+    wire.put_u16_le(mut dst, 28u64, ev.kind_mask)
+    wire.put_u16_le(mut dst, 30u64, wire.mcs1_i16_to_u16(ev.min_section_y))
+    wire.put_u32_le(mut dst, 32u64, ev.generation)
+    wire.put_u32_le(mut dst, 36u64, 0u32)
+    true
+}
+
+/// Decodes a `ChunkEvent` from `CHUNK_EVENT_WIRE_BYTES` (`40`) little-endian bytes.
+/// Returns `.None` when `src` is too short, `kind_mask` has unknown bits, or `reserved != 0`.
+@budget(max_heap_allocs: 0)
+pub fn decode_chunk_event(src: [u8]) -> Option<ChunkEvent> {
+    if !prim.has_range(src.len(), 0u64, CHUNK_EVENT_WIRE_BYTES) {
+        return .None
+    }
+    let kind_mask: u16 = wire.get_u16_le(src, 28u64)
+    let reserved: u32 = wire.get_u32_le(src, 36u64)
+    if (kind_mask & (~CHUNK_EVENT_KIND_MASK)) != 0u16 || reserved != 0u32 {
+        return .None
+    }
+    .Some(ChunkEvent {
+        seq: wire.get_u64_le(src, 0u64),
+        section_mask: wire.get_u64_le(src, 8u64),
+        dim: wire.get_i32_le(src, 16u64),
+        cx: wire.get_i32_le(src, 20u64),
+        cz: wire.get_i32_le(src, 24u64),
+        kind_mask: kind_mask,
+        min_section_y: wire.mcs1_u16_to_i16(wire.get_u16_le(src, 30u64)),
+        generation: wire.get_u32_le(src, 32u64),
+        reserved: 0u32,
+    })
+}
+
+/// Encodes a `ChunkCoord` into `CHUNK_COORD_WIRE_BYTES` (`16`) little-endian bytes.
+/// Returns `false` when `dst` is too short.
+@budget(max_heap_allocs: 0)
+pub fn encode_chunk_coord(mut dst: [u8], c: ChunkCoord) -> bool {
+    if !prim.has_range(dst.len(), 0u64, CHUNK_COORD_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut dst, 0u64, c.cx)
+    wire.put_i32_le(mut dst, 4u64, c.cz)
+    wire.put_u32_le(mut dst, 8u64, c.generation)
+    wire.put_u16_le(mut dst, 12u64, c.section_count)
+    wire.put_u16_le(mut dst, 14u64, c.flags)
+    true
+}
+
+/// Decodes a `ChunkCoord` from `CHUNK_COORD_WIRE_BYTES` (`16`) little-endian bytes.
+/// Returns `.None` when `src` is too short.
+@budget(max_heap_allocs: 0)
+pub fn decode_chunk_coord(src: [u8]) -> Option<ChunkCoord> {
+    if !prim.has_range(src.len(), 0u64, CHUNK_COORD_WIRE_BYTES) {
+        return .None
+    }
+    .Some(ChunkCoord {
+        cx: wire.get_i32_le(src, 0u64),
+        cz: wire.get_i32_le(src, 4u64),
+        generation: wire.get_u32_le(src, 8u64),
+        section_count: wire.get_u16_le(src, 12u64),
+        flags: wire.get_u16_le(src, 14u64),
+    })
+}
+
+/// Returns the flat YZX voxel index `(ly * 16 + lz) * 16 + lx` for local coordinates in `0..16`.
+@budget(max_heap_allocs: 0)
+pub fn mcs1_voxel_idx(lx: u32, ly: u32, lz: u32) -> u32 {
+    wire.mcs1_voxel_idx(lx, ly, lz)
+}
+
+/// Returns the flat YZX quart-biome index `(qy * 4 + qz) * 4 + qx` for quart coordinates in `0..4`.
+@budget(max_heap_allocs: 0)
+pub fn mcs1_biome_idx(qx: u32, qy: u32, qz: u32) -> u32 {
+    wire.mcs1_biome_idx(qx, qy, qz)
+}
+
+/// Validation error returned by `Mcs1Reader`.
+@derive(Copy, Eq)
+pub enum Mcs1Error {
+    /// Buffer ended before the 32-byte header, an 8-byte section header, or a section payload.
+    Truncated,
+    /// Header `magic` was not `MCS1_MAGIC` (`0x3153_434D`).
+    BadMagic,
+    /// Header `version` was not `MCS1_VERSION` (`1`).
+    UnsupportedVersion,
+    /// Header `flags` set a reserved bit outside `MCS1_FLAG_VALID_MASK`.
+    InvalidFlags,
+    /// Header `section_count` exceeded `MCS1_MAX_SECTIONS` (`256`).
+    TooManySections,
+    /// Header `accuracy` was outside `0..=3`.
+    InvalidAccuracy,
+    /// Header `reserved` field was non-zero.
+    InvalidReserved,
+    /// Section `mode` was outside `0..=4`.
+    InvalidMode,
+    /// Section `sec_flags` set a reserved bit or set `UNIFORM_BIOME` without `HAS_BIOMES`.
+    InvalidSectionFlags,
+    /// Section `sky_fill` or `block_fill` exceeded `15`.
+    InvalidLightFill,
+    /// Section `palette_len` did not match the allowed range for `mode`.
+    InvalidPaletteLen,
+    /// Section `sy` was below `min_section_y` or not strictly ascending across sections.
+    InvalidSectionOrder,
+    /// A `PAL4`, `PAL8`, or `PAL16` voxel index was `>= palette_len`.
+    PaletteIndexOutOfRange,
+    /// Extra unconsumed bytes remained after the final section.
+    TrailingBytes,
+    /// Requested section index was `>= header.section_count`.
+    SectionOutOfRange,
+}
+
+/// Parsed and validated 32-byte `MCS1` v1 column header.
+@derive(Copy, Eq)
+pub struct Mcs1Header {
+    /// Format version (`1`).
+    pub version: u16
+    /// Bitmask of `MCS1_FLAG_*` bits.
+    pub flags: u16
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Chunk column X coordinate.
+    pub cx: i32
+    /// Chunk column Z coordinate.
+    pub cz: i32
+    /// Lowest section Y coordinate in the column.
+    pub min_section_y: i16
+    /// Number of encoded sections following the header.
+    pub section_count: u16
+    /// `ChunkStatus.getIndex()` (`10` = `FULL` on Minecraft 26.4.1).
+    pub status: u8
+    /// Data accuracy class (`MCS1_ACCURACY_*`).
+    pub accuracy: u8
+    /// Column revision counter at snapshot time.
+    pub generation: u32
+}
+
+/// Returns `true` when `h` was served from the unloading grace list (`MCS1_FLAG_UNLOADING`).
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Header.is_unloading(h: Mcs1Header) -> bool {
+    (h.flags & MCS1_FLAG_UNLOADING) != 0u16
+}
+
+/// Returns `true` when `h` carries `MCS1_FLAG_LIGHT_CORRECT`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Header.is_light_correct(h: Mcs1Header) -> bool {
+    (h.flags & MCS1_FLAG_LIGHT_CORRECT) != 0u16
+}
+
+/// Returns `true` when `h` carries `MCS1_FLAG_FROM_LOADED`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Header.is_from_loaded(h: Mcs1Header) -> bool {
+    (h.flags & MCS1_FLAG_FROM_LOADED) != 0u16
+}
+
+/// Validated byte-offset descriptor for one `16x16x16` section inside an `MCS1` buffer.
+@derive(Copy, Eq)
+pub struct Mcs1Section {
+    /// Section Y coordinate (`block_y >> 4`).
+    pub sy: i16
+    /// Block-state storage mode (`MCS1_MODE_*`).
+    pub mode: u8
+    /// Bitmask of `MCS1_SEC_*` flags.
+    pub sec_flags: u8
+    /// Uniform sky light nibble (`0..=15`) used when `!has_sky_array()`.
+    pub sky_fill: u8
+    /// Uniform block light nibble (`0..=15`) used when `!has_block_array()`.
+    pub block_fill: u8
+    /// Number of `u32` palette entries (`1` uniform, `1..=16` PAL4, `1..=256` PAL8, `1..=4096` PAL16, `0` RAW_U32).
+    pub palette_len: u16
+    /// Byte offset of `palette: u32[palette_len]` inside the `MCS1` buffer.
+    pub palette_off: u64
+    /// Byte offset of the packed `states` array inside the `MCS1` buffer.
+    pub states_off: u64
+    /// Byte length of the packed `states` array (`0`, `2048`, `4096`, `8192`, or `16384`).
+    pub states_len: u64
+    /// Byte offset of the optional `2,048 B` sky light array (valid when `has_sky_array()`).
+    pub sky_off: u64
+    /// Byte offset of the optional `2,048 B` block light array (valid when `has_block_array()`).
+    pub block_off: u64
+    /// Byte offset of the optional biome array (valid when `has_biomes()`).
+    pub biomes_off: u64
+    /// Byte length of the biome array (`0`, `4`, or `256`).
+    pub biomes_len: u64
+    /// Exclusive end byte offset of this section inside the `MCS1` buffer.
+    pub end_off: u64
+}
+
+/// Returns `true` when `sec` stores a single uniform block state.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.is_uniform(sec: Mcs1Section) -> bool {
+    sec.mode == MCS1_MODE_UNIFORM
+}
+
+/// Returns `true` when `sec` carries an inline `2,048 B` sky light nibble array.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.has_sky_array(sec: Mcs1Section) -> bool {
+    (sec.sec_flags & MCS1_SEC_HAS_SKY) != 0u8
+}
+
+/// Returns `true` when `sec` carries an inline `2,048 B` block light nibble array.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.has_block_array(sec: Mcs1Section) -> bool {
+    (sec.sec_flags & MCS1_SEC_HAS_BLOCK) != 0u8
+}
+
+/// Returns `true` when `sec` carries biome data (either `1` uniform or `64` quart entries).
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.has_biomes(sec: Mcs1Section) -> bool {
+    (sec.sec_flags & MCS1_SEC_HAS_BIOMES) != 0u8
+}
+
+/// Returns `true` when `sec` carries a single uniform `u32` biome ID.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.is_uniform_biome(sec: Mcs1Section) -> bool {
+    (sec.sec_flags & (MCS1_SEC_HAS_BIOMES | MCS1_SEC_UNIFORM_BIOME))
+        == (MCS1_SEC_HAS_BIOMES | MCS1_SEC_UNIFORM_BIOME)
+}
+
+/// Reads palette entry `idx` from `buf`, returning `.None` if out of range or `buf` is short.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.palette_entry(sec: Mcs1Section, buf: [u8], idx: u16) -> Option<u32> {
+    if idx >= sec.palette_len {
+        return .None
+    }
+    let off: u64 = sec.palette_off + idx.to_u64() * 4u64
+    prim.read_u32_le(buf, off)
+}
+
+/// Reads the `u32` block-state ID at flat YZX voxel index `vidx` (`0..4096`).
+/// Returns `.None` when `vidx >= 4096`, `buf` is short, or a palette index is out of range.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.state_at_idx(sec: Mcs1Section, buf: [u8], vidx: u32) -> Option<u32> {
+    if vidx >= 4096u32 {
+        return .None
+    }
+    let vu: u64 = vidx.to_u64()
+    if sec.mode == MCS1_MODE_UNIFORM {
+        return sec.palette_entry(buf, 0u16)
+    }
+    if sec.mode == MCS1_MODE_PAL4 {
+        let boff: u64 = sec.states_off + (vu >> 1u64)
+        if !prim.has_range(buf.len(), boff, 1u64) {
+            return .None
+        }
+        let b: u8 = buf[boff]
+        let pi: u16 = if (vidx & 1u32) == 0u32 { (b & 0x0Fu8).to_u16() } else { ((b >> 4u8) & 0x0Fu8).to_u16() }
+        return sec.palette_entry(buf, pi)
+    }
+    if sec.mode == MCS1_MODE_PAL8 {
+        let boff: u64 = sec.states_off + vu
+        if !prim.has_range(buf.len(), boff, 1u64) {
+            return .None
+        }
+        return sec.palette_entry(buf, buf[boff].to_u16())
+    }
+    if sec.mode == MCS1_MODE_PAL16 {
+        let boff: u64 = sec.states_off + (vu << 1u64)
+        let .Some(pi) = prim.read_u16_le(buf, boff) else {
+            return .None
+        }
+        return sec.palette_entry(buf, pi)
+    }
+    if sec.mode == MCS1_MODE_RAW_U32 {
+        let boff: u64 = sec.states_off + (vu << 2u64)
+        return prim.read_u32_le(buf, boff)
+    }
+    .None
+}
+
+/// Reads the `u32` block-state ID at local section coordinates `(lx, ly, lz)` in `0..16`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.state_at(sec: Mcs1Section, buf: [u8], lx: u32, ly: u32, lz: u32) -> Option<u32> {
+    if lx >= 16u32 || ly >= 16u32 || lz >= 16u32 {
+        return .None
+    }
+    sec.state_at_idx(buf, mcs1_voxel_idx(lx, ly, lz))
+}
+
+/// Unpacks all `4,096` YZX `u32` block-state IDs of `sec` into `out[0..4096]` with zero heap
+/// allocations. Returns `false` if `out.len() < 4096`, `buf` is truncated, or any palette index
+/// is out of range.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.unpack_states(sec: Mcs1Section, buf: [u8], mut out: [u32]) -> bool {
+    if out.len() < MCS1_SECTION_VOL {
+        return false
+    }
+    let pal_bytes: u64 = sec.palette_len.to_u64() * 4u64
+    if !prim.has_range(buf.len(), sec.palette_off, pal_bytes)
+        || !prim.has_range(buf.len(), sec.states_off, sec.states_len)
+    {
+        return false
+    }
+    if sec.mode == MCS1_MODE_UNIFORM {
+        if sec.palette_len != 1u16 {
+            return false
+        }
+        let st: u32 = wire.get_u32_le(buf, sec.palette_off)
+        let i: u64 = 0u64
+        while i < MCS1_SECTION_VOL {
+            out[i] = st
+            i += 1u64
+        }
+        return true
+    }
+    if sec.mode == MCS1_MODE_PAL4 {
+        if sec.palette_len == 0u16 || sec.palette_len > 16u16 || sec.states_len != wire.MCS1_PAL4_STATE_BYTES {
+            return false
+        }
+        let pl: u8 = sec.palette_len.to_u8()
+        let p: u64 = 0u64
+        while p < wire.MCS1_PAL4_STATE_BYTES {
+            let b: u8 = buf[sec.states_off + p]
+            let lo: u8 = b & 0x0Fu8
+            let hi: u8 = (b >> 4u8) & 0x0Fu8
+            if lo >= pl || hi >= pl {
+                return false
+            }
+            out[p << 1u64] = wire.get_u32_le(buf, sec.palette_off + lo.to_u64() * 4u64)
+            out[(p << 1u64) + 1u64] = wire.get_u32_le(buf, sec.palette_off + hi.to_u64() * 4u64)
+            p += 1u64
+        }
+        return true
+    }
+    if sec.mode == MCS1_MODE_PAL8 {
+        if sec.palette_len == 0u16 || sec.palette_len > 256u16 || sec.states_len != wire.MCS1_PAL8_STATE_BYTES {
+            return false
+        }
+        let pl: u16 = sec.palette_len
+        let i: u64 = 0u64
+        while i < MCS1_SECTION_VOL {
+            let pi: u16 = buf[sec.states_off + i].to_u16()
+            if pi >= pl {
+                return false
+            }
+            out[i] = wire.get_u32_le(buf, sec.palette_off + pi.to_u64() * 4u64)
+            i += 1u64
+        }
+        return true
+    }
+    if sec.mode == MCS1_MODE_PAL16 {
+        if sec.palette_len == 0u16 || sec.palette_len > wire.MCS1_PAL16_MAX_LEN || sec.states_len != wire.MCS1_PAL16_STATE_BYTES {
+            return false
+        }
+        let pl: u16 = sec.palette_len
+        let i: u64 = 0u64
+        while i < MCS1_SECTION_VOL {
+            let pi: u16 = wire.get_u16_le(buf, sec.states_off + (i << 1u64))
+            if pi >= pl {
+                return false
+            }
+            out[i] = wire.get_u32_le(buf, sec.palette_off + pi.to_u64() * 4u64)
+            i += 1u64
+        }
+        return true
+    }
+    if sec.mode == MCS1_MODE_RAW_U32 {
+        if sec.palette_len != 0u16 || sec.states_len != wire.MCS1_RAW_U32_STATE_BYTES {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < MCS1_SECTION_VOL {
+            out[i] = wire.get_u32_le(buf, sec.states_off + (i << 2u64))
+            i += 1u64
+        }
+        return true
+    }
+    false
+}
+
+/// Reads the sky light nibble (`0..=15`) at flat YZX voxel index `vidx` (`0..4096`).
+/// Returns `0` when `vidx >= 4096` or `buf` is short.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.sky_light_at_idx(sec: Mcs1Section, buf: [u8], vidx: u32) -> u8 {
+    if vidx >= 4096u32 {
+        return 0u8
+    }
+    if !sec.has_sky_array() {
+        return sec.sky_fill & 0x0Fu8
+    }
+    let off: u64 = sec.sky_off + (vidx >> 1u32).to_u64()
+    if !prim.has_range(buf.len(), off, 1u64) {
+        return 0u8
+    }
+    let b: u8 = buf[off]
+    if (vidx & 1u32) == 0u32 { b & 0x0Fu8 } else { (b >> 4u8) & 0x0Fu8 }
+}
+
+/// Reads the sky light nibble (`0..=15`) at local section coordinates `(lx, ly, lz)` in `0..16`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.sky_light_at(sec: Mcs1Section, buf: [u8], lx: u32, ly: u32, lz: u32) -> u8 {
+    if lx >= 16u32 || ly >= 16u32 || lz >= 16u32 {
+        return 0u8
+    }
+    sec.sky_light_at_idx(buf, mcs1_voxel_idx(lx, ly, lz))
+}
+
+/// Reads the block light nibble (`0..=15`) at flat YZX voxel index `vidx` (`0..4096`).
+/// Returns `0` when `vidx >= 4096` or `buf` is short.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.block_light_at_idx(sec: Mcs1Section, buf: [u8], vidx: u32) -> u8 {
+    if vidx >= 4096u32 {
+        return 0u8
+    }
+    if !sec.has_block_array() {
+        return sec.block_fill & 0x0Fu8
+    }
+    let off: u64 = sec.block_off + (vidx >> 1u32).to_u64()
+    if !prim.has_range(buf.len(), off, 1u64) {
+        return 0u8
+    }
+    let b: u8 = buf[off]
+    if (vidx & 1u32) == 0u32 { b & 0x0Fu8 } else { (b >> 4u8) & 0x0Fu8 }
+}
+
+/// Reads the block light nibble (`0..=15`) at local section coordinates `(lx, ly, lz)` in `0..16`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.block_light_at(sec: Mcs1Section, buf: [u8], lx: u32, ly: u32, lz: u32) -> u8 {
+    if lx >= 16u32 || ly >= 16u32 || lz >= 16u32 {
+        return 0u8
+    }
+    sec.block_light_at_idx(buf, mcs1_voxel_idx(lx, ly, lz))
+}
+
+/// Copies (or expands from `sky_fill`) the `2,048 B` nibble-packed YZX sky light array into `out`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.copy_sky_light(sec: Mcs1Section, buf: [u8], mut out: [u8]) -> bool {
+    if out.len() < MCS1_LIGHT_BYTES {
+        return false
+    }
+    if !sec.has_sky_array() {
+        let nib: u8 = sec.sky_fill & 0x0Fu8
+        let packed: u8 = nib | (nib << 4u8)
+        let i: u64 = 0u64
+        while i < MCS1_LIGHT_BYTES {
+            out[i] = packed
+            i += 1u64
+        }
+        return true
+    }
+    if !prim.has_range(buf.len(), sec.sky_off, MCS1_LIGHT_BYTES) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < MCS1_LIGHT_BYTES {
+        out[i] = buf[sec.sky_off + i]
+        i += 1u64
+    }
+    true
+}
+
+/// Copies (or expands from `block_fill`) the `2,048 B` nibble-packed YZX block light array into `out`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.copy_block_light(sec: Mcs1Section, buf: [u8], mut out: [u8]) -> bool {
+    if out.len() < MCS1_LIGHT_BYTES {
+        return false
+    }
+    if !sec.has_block_array() {
+        let nib: u8 = sec.block_fill & 0x0Fu8
+        let packed: u8 = nib | (nib << 4u8)
+        let i: u64 = 0u64
+        while i < MCS1_LIGHT_BYTES {
+            out[i] = packed
+            i += 1u64
+        }
+        return true
+    }
+    if !prim.has_range(buf.len(), sec.block_off, MCS1_LIGHT_BYTES) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < MCS1_LIGHT_BYTES {
+        out[i] = buf[sec.block_off + i]
+        i += 1u64
+    }
+    true
+}
+
+/// Reads the `u32` biome ID at flat YZX quart index `qidx` (`0..64`), or `.None` when biomes
+/// were omitted (`NO_BIOMES`), `qidx >= 64`, or `buf` is short.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.biome_at_quart_idx(sec: Mcs1Section, buf: [u8], qidx: u32) -> Option<u32> {
+    if !sec.has_biomes() || qidx >= 64u32 {
+        return .None
+    }
+    if sec.is_uniform_biome() {
+        return prim.read_u32_le(buf, sec.biomes_off)
+    }
+    prim.read_u32_le(buf, sec.biomes_off + qidx.to_u64() * 4u64)
+}
+
+/// Reads the `u32` biome ID at quart coordinates `(qx, qy, qz)` in `0..4`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.biome_at_quart(sec: Mcs1Section, buf: [u8], qx: u32, qy: u32, qz: u32) -> Option<u32> {
+    if qx >= 4u32 || qy >= 4u32 || qz >= 4u32 {
+        return .None
+    }
+    sec.biome_at_quart_idx(buf, mcs1_biome_idx(qx, qy, qz))
+}
+
+/// Reads the `u32` biome ID covering local voxel coordinates `(lx, ly, lz)` in `0..16`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.biome_at(sec: Mcs1Section, buf: [u8], lx: u32, ly: u32, lz: u32) -> Option<u32> {
+    if lx >= 16u32 || ly >= 16u32 || lz >= 16u32 {
+        return .None
+    }
+    sec.biome_at_quart_idx(buf, mcs1_biome_idx(lx >> 2u32, ly >> 2u32, lz >> 2u32))
+}
+
+/// Copies (or expands from `UNIFORM_BIOME`) all `64` YZX quart-biome IDs into `out[0..64]`.
+/// Returns `false` when biomes were omitted, `out.len() < 64`, or `buf` is short.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Section.copy_biomes(sec: Mcs1Section, buf: [u8], mut out: [u32]) -> bool {
+    if !sec.has_biomes() || out.len() < MCS1_BIOME_COUNT {
+        return false
+    }
+    if sec.is_uniform_biome() {
+        let .Some(b0) = prim.read_u32_le(buf, sec.biomes_off) else {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < MCS1_BIOME_COUNT {
+            out[i] = b0
+            i += 1u64
+        }
+        return true
+    }
+    if !prim.has_range(buf.len(), sec.biomes_off, MCS1_BIOME_BYTES) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < MCS1_BIOME_COUNT {
+        out[i] = wire.get_u32_le(buf, sec.biomes_off + (i << 2u64))
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation validating cursor over a canonical `MCS1` v1 byte slice.
+@derive(Copy, Eq)
+pub struct Mcs1Reader {
+    /// Validated 32-byte column header.
+    pub header: Mcs1Header
+    /// Exact validated byte length of the `MCS1` buffer.
+    pub total_bytes: u64
+    /// Current byte offset of the next section to read.
+    priv cursor: u64
+    /// Zero-based index of the next section to read (`0..=header.section_count`).
+    priv next_index: u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcs1_parse_section_at(buf: [u8], off: u64, check_palette_indices: bool) -> Result<Mcs1Section, Mcs1Error> {
+    if !prim.has_range(buf.len(), off, MCS1_SECTION_HEADER_BYTES) {
+        return .Err(.Truncated)
+    }
+    let sy: i16 = wire.mcs1_u16_to_i16(wire.get_u16_le(buf, off))
+    let mode: u8 = buf[off + 2u64]
+    let sec_flags: u8 = buf[off + 3u64]
+    let sky_fill: u8 = buf[off + 4u64]
+    let block_fill: u8 = buf[off + 5u64]
+    let palette_len: u16 = wire.get_u16_le(buf, off + 6u64)
+
+    let .Some(states_len) = wire.mcs1_mode_states_bytes(mode) else {
+        return .Err(.InvalidMode)
+    }
+    if !wire.mcs1_sec_flags_valid(sec_flags) {
+        return .Err(.InvalidSectionFlags)
+    }
+    if sky_fill > wire.MCS1_MAX_LIGHT_FILL || block_fill > wire.MCS1_MAX_LIGHT_FILL {
+        return .Err(.InvalidLightFill)
+    }
+    if !wire.mcs1_palette_len_valid(mode, palette_len) {
+        return .Err(.InvalidPaletteLen)
+    }
+    let palette_off: u64 = off + MCS1_SECTION_HEADER_BYTES
+    let palette_bytes: u64 = palette_len.to_u64() * 4u64
+    let sky_len: u64 = if (sec_flags & MCS1_SEC_HAS_SKY) != 0u8 { MCS1_LIGHT_BYTES } else { 0u64 }
+    let block_len: u64 = if (sec_flags & MCS1_SEC_HAS_BLOCK) != 0u8 { MCS1_LIGHT_BYTES } else { 0u64 }
+    let biomes_len: u64 = wire.mcs1_biomes_bytes(sec_flags)
+    let payload_len: u64 = palette_bytes + states_len + sky_len + block_len + biomes_len
+    if !prim.has_range(buf.len(), palette_off, payload_len) {
+        return .Err(.Truncated)
+    }
+    let states_off: u64 = palette_off + palette_bytes
+    let sky_off: u64 = states_off + states_len
+    let block_off: u64 = sky_off + sky_len
+    let biomes_off: u64 = block_off + block_len
+    let end_off: u64 = biomes_off + biomes_len
+
+    if check_palette_indices {
+        if mode == MCS1_MODE_PAL4 && palette_len < 16u16 {
+            let pl: u8 = palette_len.to_u8()
+            let i: u64 = 0u64
+            while i < wire.MCS1_PAL4_STATE_BYTES {
+                let b: u8 = buf[states_off + i]
+                if (b & 0x0Fu8) >= pl || ((b >> 4u8) & 0x0Fu8) >= pl {
+                    return .Err(.PaletteIndexOutOfRange)
+                }
+                i += 1u64
+            }
+        } else if mode == MCS1_MODE_PAL8 && palette_len < 256u16 {
+            let pl: u8 = palette_len.to_u8()
+            let i: u64 = 0u64
+            while i < wire.MCS1_PAL8_STATE_BYTES {
+                if buf[states_off + i] >= pl {
+                    return .Err(.PaletteIndexOutOfRange)
+                }
+                i += 1u64
+            }
+        } else if mode == MCS1_MODE_PAL16 {
+            let i: u64 = 0u64
+            while i < MCS1_SECTION_VOL {
+                let pi: u16 = wire.get_u16_le(buf, states_off + (i << 1u64))
+                if pi >= palette_len {
+                    return .Err(.PaletteIndexOutOfRange)
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    .Ok(Mcs1Section {
+        sy: sy,
+        mode: mode,
+        sec_flags: sec_flags,
+        sky_fill: sky_fill,
+        block_fill: block_fill,
+        palette_len: palette_len,
+        palette_off: palette_off,
+        states_off: states_off,
+        states_len: states_len,
+        sky_off: sky_off,
+        block_off: block_off,
+        biomes_off: biomes_off,
+        biomes_len: biomes_len,
+        end_off: end_off,
+    })
+}
+
+/// Parses and validates only the 32-byte `MCS1` v1 column header from `buf`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Reader.open_header(buf: [u8]) -> Result<Mcs1Header, Mcs1Error> {
+    if buf.len() < MCS1_HEADER_BYTES {
+        return .Err(.Truncated)
+    }
+    if wire.get_u32_le(buf, 0u64) != MCS1_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let version: u16 = wire.get_u16_le(buf, 4u64)
+    if version != MCS1_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    let flags: u16 = wire.get_u16_le(buf, 6u64)
+    if (flags & (~MCS1_FLAG_VALID_MASK)) != 0u16 {
+        return .Err(.InvalidFlags)
+    }
+    let section_count: u16 = wire.get_u16_le(buf, 22u64)
+    if section_count > MCS1_MAX_SECTIONS {
+        return .Err(.TooManySections)
+    }
+    let status: u8 = buf[24u64]
+    let accuracy: u8 = buf[25u64]
+    if accuracy > MCS1_ACCURACY_SAVED_DISK {
+        return .Err(.InvalidAccuracy)
+    }
+    if wire.get_u16_le(buf, 26u64) != 0u16 {
+        return .Err(.InvalidReserved)
+    }
+    .Ok(Mcs1Header {
+        version: version,
+        flags: flags,
+        dim: wire.get_i32_le(buf, 8u64),
+        cx: wire.get_i32_le(buf, 12u64),
+        cz: wire.get_i32_le(buf, 16u64),
+        min_section_y: wire.mcs1_u16_to_i16(wire.get_u16_le(buf, 20u64)),
+        section_count: section_count,
+        status: status,
+        accuracy: accuracy,
+        generation: wire.get_u32_le(buf, 28u64),
+    })
+}
+
+/// Strictly validates an entire `MCS1` v1 buffer (header, every section header, bounds, strictly
+/// ascending `sy >= min_section_y`, every `PAL4`/`PAL8`/`PAL16` palette index, and exact length
+/// with no trailing bytes) with zero heap allocations. Pass `buf[0..len]` using the byte count
+/// returned by `WorldRead.chunk_snapshot`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Reader.open(buf: [u8]) -> Result<Mcs1Reader, Mcs1Error> {
+    let hdr: Mcs1Header = match Mcs1Reader.open_header(buf) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let cur: u64 = MCS1_HEADER_BYTES
+    let prev_sy: i16 = 0i16
+    let i: u16 = 0u16
+    while i < hdr.section_count {
+        let sec: Mcs1Section = match mcs1_parse_section_at(buf, cur, true) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        if i == 0u16 {
+            if sec.sy < hdr.min_section_y {
+                return .Err(.InvalidSectionOrder)
+            }
+        } else if sec.sy <= prev_sy {
+            return .Err(.InvalidSectionOrder)
+        }
+        prev_sy = sec.sy
+        cur = sec.end_off
+        i += 1u16
+    }
+    if cur != buf.len() {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(Mcs1Reader {
+        header: hdr,
+        total_bytes: cur,
+        cursor: MCS1_HEADER_BYTES,
+        next_index: 0u16,
+    })
+}
+
+/// Rewinds `r` back to section `0`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Reader.reset(mut r: Mcs1Reader) {
+    r.cursor = MCS1_HEADER_BYTES
+    r.next_index = 0u16
+}
+
+/// Returns the number of unread sections remaining in `r`.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Reader.remaining(r: Mcs1Reader) -> u16 {
+    if r.next_index >= r.header.section_count {
+        0u16
+    } else {
+        r.header.section_count - r.next_index
+    }
+}
+
+/// Advances `r` and returns the next `Mcs1Section` from `buf`, or `.Ok(.None)` at the end.
+/// Re-checks section header bounds against `buf` so passing a shorter slice fails closed.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Reader.next_section(mut r: Mcs1Reader, buf: [u8]) -> Result<Option<Mcs1Section>, Mcs1Error> {
+    if r.next_index >= r.header.section_count {
+        return .Ok(.None)
+    }
+    let sec: Mcs1Section = match mcs1_parse_section_at(buf, r.cursor, false) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    r.cursor = sec.end_off
+    r.next_index += 1u16
+    .Ok(.Some(sec))
+}
+
+/// Returns section `index` (`0..header.section_count`) without modifying `r`'s cursor.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Reader.section_at(r: Mcs1Reader, buf: [u8], index: u16) -> Result<Mcs1Section, Mcs1Error> {
+    if index >= r.header.section_count {
+        return .Err(.SectionOutOfRange)
+    }
+    let cur: u64 = MCS1_HEADER_BYTES
+    let i: u16 = 0u16
+    while i <= index {
+        let sec: Mcs1Section = match mcs1_parse_section_at(buf, cur, false) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        if i == index {
+            return .Ok(sec)
+        }
+        cur = sec.end_off
+        i += 1u16
+    }
+    .Err(.SectionOutOfRange)
+}
+
+/// Finds the section with coordinate `sy` without modifying `r`'s cursor, or `.None` if absent.
+@budget(max_heap_allocs: 0)
+pub fn Mcs1Reader.find_section(r: Mcs1Reader, buf: [u8], sy: i16) -> Option<Mcs1Section> {
+    if sy < r.header.min_section_y {
+        return .None
+    }
+    let cur: u64 = MCS1_HEADER_BYTES
+    let i: u16 = 0u16
+    while i < r.header.section_count {
+        let .Ok(sec) = mcs1_parse_section_at(buf, cur, false) else {
+            return .None
+        }
+        if sec.sy == sy {
+            return .Some(sec)
+        }
+        if sec.sy > sy {
+            return .None
+        }
+        cur = sec.end_off
+        i += 1u16
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// SimHost chunk event ring, evicting grace list, and MCS1 snapshot encoder
+// ---------------------------------------------------------------------------
+
+/// Bounded circular `ChunkEvent` ring stored in `SimState` for `WorldRead.chunk_events`.
+pub struct SimChunkEventRing {
+    /// Circular backing storage (capped at `CHUNK_EVENT_RING_CAP`).
+    pub entries: Vec<ChunkEvent>
+    /// Index of the oldest retained entry inside `entries`.
+    pub head: u64
+    /// Number of valid retained entries (`0..=CHUNK_EVENT_RING_CAP`).
+    pub len: u64
+    /// Next 1-based sequence number assigned to pushed events (monotonic across clears).
+    pub next_seq: u64
+    /// `true` once a mod has polled `WorldRead.chunk_events` (arms the unloading grace list).
+    pub polled: bool
+}
+
+/// Returns an empty `SimChunkEventRing` with `next_seq = 1`.
+pub fn SimChunkEventRing.new() -> SimChunkEventRing {
+    SimChunkEventRing {
+        entries: Vec.new<ChunkEvent>(),
+        head: 0u64,
+        len: 0u64,
+        next_seq: 1u64,
+        polled: false,
+    }
+}
+
+/// One simulated per-column generation counter stored in `SimState`.
+@derive(Copy, Eq)
+pub struct SimChunkGenEntry {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Packed `(cx, cz)` key from `pack_chunk_pos`.
+    pub key: u64
+    /// Latest non-zero generation counter.
+    pub generation: u32
+}
+
+/// One simulated unloading chunk column retained in `SimState`'s grace list.
+pub struct SimEvictingChunk {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Chunk column X coordinate.
+    pub cx: i32
+    /// Chunk column Z coordinate.
+    pub cz: i32
+    /// Full encoded `MCS1` v1 snapshot (with `MCS1_FLAG_UNLOADING` set).
+    pub mcs1: Vec<u8>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_u32_to_i32(bits: u32) -> i32 {
+    if bits >= 0x8000_0000u32 {
+        (bits.to_i64() - 4294967296i64).to_i32()
+    } else {
+        bits.to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_unpack_chunk_pos(key: u64) -> (i32, i32) {
+    let cx_bits: u32 = ((key >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+    let cz_bits: u32 = (key & 0xFFFF_FFFFu64).to_u32()
+    (sim_u32_to_i32(cx_bits), sim_u32_to_i32(cz_bits))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_unpack_block_pos(key: u64) -> (i32, i32, i32) {
+    let rx: u64 = (key >> 38u64) & 0x3FF_FFFFu64
+    let x: i32 = if rx >= 0x200_0000u64 { (rx.to_i64() - 0x400_0000i64).to_i32() } else { rx.to_i32() }
+    let rz: u64 = (key >> 12u64) & 0x3FF_FFFFu64
+    let z: i32 = if rz >= 0x200_0000u64 { (rz.to_i64() - 0x400_0000i64).to_i32() } else { rz.to_i32() }
+    let ry: u64 = key & 0xFFFu64
+    let y: i32 = if ry >= 0x800u64 { (ry.to_i64() - 0x1000i64).to_i32() } else { ry.to_i32() }
+    (x, y, z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_dim_section_range(st: SimState, dim: i32) -> (i32, i32) {
+    if sim_world_info_locked(st, dim) is .Some(wi) {
+        if wi.height >= 16i32 {
+            let min_sy: i32 = wi.min_y >> 4i32
+            let cnt: i32 = wi.height / 16i32
+            let clamped_cnt: i32 = if cnt > 256i32 { 256i32 } else { cnt }
+            let lo: i32 = if min_sy < -128i32 { -128i32 } else if min_sy > 127i32 { 127i32 } else { min_sy }
+            let hi0: i32 = lo + clamped_cnt - 1i32
+            let hi: i32 = if hi0 > 127i32 { 127i32 } else { hi0 }
+            return (lo, hi)
+        }
+    }
+    if dim == 0i32 {
+        (-4i32, 19i32)
+    } else {
+        (0i32, 15i32)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_chunk_gen_get(st: SimState, dim: i32, key: u64) -> u32 {
+    let i: u64 = 0u64
+    while i < st.chunk_gens.len() {
+        if st.chunk_gens[i].dim == dim && st.chunk_gens[i].key == key {
+            return st.chunk_gens[i].generation
+        }
+        i += 1u64
+    }
+    1u32
+}
+
+@overflow(wrap)
+priv fn sim_chunk_gen_bump(mut st: SimState, dim: i32, key: u64) -> u32 {
+    let next: u32 = st.chunk_next_gen + 1u32
+    let g: u32 = if next == 0u32 { 1u32 } else { next }
+    st.chunk_next_gen = g
+    let i: u64 = 0u64
+    while i < st.chunk_gens.len() {
+        if st.chunk_gens[i].dim == dim && st.chunk_gens[i].key == key {
+            st.chunk_gens[i].generation = g
+            return g
+        }
+        i += 1u64
+    }
+    st.chunk_gens.push(SimChunkGenEntry { dim: dim, key: key, generation: g })
+    g
+}
+
+priv fn sim_remove_evicting_chunk(mut st: SimState, dim: i32, cx: i32, cz: i32) {
+    let kept: Vec<SimEvictingChunk> = Vec.new<SimEvictingChunk>()
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < st.evicting_chunks.len() {
+        if st.evicting_chunks[i].dim == dim && st.evicting_chunks[i].cx == cx && st.evicting_chunks[i].cz == cz {
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        return
+    }
+    let old: Vec<SimEvictingChunk> = std.mem.replace<Vec<SimEvictingChunk>>(mut st.evicting_chunks, move kept)
+    let j: u64 = 0u64
+    let n: u64 = old.len()
+    let rev: Vec<SimEvictingChunk> = Vec.with_capacity<SimEvictingChunk>(n)
+    while j < n {
+        let item: SimEvictingChunk = old.pop() catch { NotFound { .. } => break }
+        if !(item.dim == dim && item.cx == cx && item.cz == cz) {
+            rev.push(move item)
+        }
+        j += 1u64
+    }
+    while rev.len() > 0u64 {
+        let item: SimEvictingChunk = rev.pop() catch { NotFound { .. } => break }
+        st.evicting_chunks.push(move item)
+    }
+}
+
+priv fn sim_store_evicting_chunk(mut st: SimState, dim: i32, cx: i32, cz: i32, move mcs1: Vec<u8>) {
+    sim_remove_evicting_chunk(mut st, dim, cx, cz)
+    let add_bytes: u64 = mcs1.len()
+    if add_bytes == 0u64 || add_bytes > CHUNK_EVICT_GRACE_MAX_BYTES {
+        return
+    }
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.evicting_chunks.len() {
+        total += st.evicting_chunks[i].mcs1.len()
+        i += 1u64
+    }
+    let drop_n: u64 = 0u64
+    while drop_n < st.evicting_chunks.len()
+        && (st.evicting_chunks.len() - drop_n >= CHUNK_EVICT_GRACE_MAX_COLS
+            || total + add_bytes > CHUNK_EVICT_GRACE_MAX_BYTES)
+    {
+        total -= st.evicting_chunks[drop_n].mcs1.len()
+        drop_n += 1u64
+    }
+    if drop_n > 0u64 {
+        let old: Vec<SimEvictingChunk> = std.mem.replace<Vec<SimEvictingChunk>>(mut st.evicting_chunks, Vec.new<SimEvictingChunk>())
+        let keep_n: u64 = old.len() - drop_n
+        let rev: Vec<SimEvictingChunk> = Vec.with_capacity<SimEvictingChunk>(keep_n)
+        let k: u64 = 0u64
+        while k < keep_n {
+            let item: SimEvictingChunk = old.pop() catch { NotFound { .. } => break }
+            rev.push(move item)
+            k += 1u64
+        }
+        while rev.len() > 0u64 {
+            let item: SimEvictingChunk = rev.pop() catch { NotFound { .. } => break }
+            st.evicting_chunks.push(move item)
+        }
+    }
+    st.evicting_chunks.push(SimEvictingChunk { dim: dim, cx: cx, cz: cz, mcs1: move mcs1 })
+}
+
+/// Appends a `ChunkEvent` to `st.chunk_events` (assigning the next 1-based `seq`) and returns `seq`.
+pub fn sim_push_chunk_event_locked(
+    mut st: SimState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    kind_mask: u16,
+    min_section_y: i16,
+    section_mask: u64,
+    generation: u32,
+) -> u64 {
+    let seq: u64 = if st.chunk_events.next_seq == 0u64 { 1u64 } else { st.chunk_events.next_seq }
+    st.chunk_events.next_seq = if seq == std.u64.MAX { 1u64 } else { seq + 1u64 }
+    let ev: ChunkEvent = ChunkEvent {
+        seq: seq,
+        section_mask: section_mask,
+        dim: dim,
+        cx: cx,
+        cz: cz,
+        kind_mask: kind_mask & CHUNK_EVENT_KIND_MASK,
+        min_section_y: min_section_y,
+        generation: generation,
+        reserved: 0u32,
+    }
+    let cap: u64 = CHUNK_EVENT_RING_CAP.to_u64()
+    if st.chunk_events.entries.len() < cap {
+        st.chunk_events.entries.push(ev)
+        st.chunk_events.len = st.chunk_events.entries.len()
+    } else {
+        let idx: u64 = (st.chunk_events.head + st.chunk_events.len) % cap
+        st.chunk_events.entries[idx] = ev
+        if st.chunk_events.len == cap {
+            st.chunk_events.head = (st.chunk_events.head + 1u64) % cap
+        } else {
+            st.chunk_events.len += 1u64
+        }
+    }
+    seq
+}
+
+/// Clears all retained simulated `ChunkEvent` entries while keeping `next_seq` monotonic and
+/// preserving `polled`.
+@budget(max_heap_allocs: 0)
+pub fn sim_clear_chunk_events_locked(mut st: SimState) {
+    st.chunk_events.entries.clear()
+    st.chunk_events.head = 0u64
+    st.chunk_events.len = 0u64
+}
+
+/// Marks `st.chunk_events.polled = true` and copies up to `out.len()` retained `ChunkEvent`
+/// entries with `seq > after_seq` in ascending `seq` order.
+@budget(max_heap_allocs: 0)
+pub fn sim_chunk_events_locked(mut st: SimState, after_seq: u64, mut out: [ChunkEvent]) -> u32 {
+    st.chunk_events.polled = true
+    if st.chunk_events.len == 0u64 || out.len() == 0u64 {
+        return 0u32
+    }
+    let cap: u64 = st.chunk_events.entries.len()
+    let lo: u64 = 0u64
+    let hi: u64 = st.chunk_events.len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let idx: u64 = (st.chunk_events.head + mid) % cap
+        if st.chunk_events.entries[idx].seq <= after_seq {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let avail: u64 = st.chunk_events.len - lo
+    let n: u64 = if avail < out.len() { avail } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = st.chunk_events.entries[(st.chunk_events.head + lo + i) % cap]
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Copies up to `out.len()` simulated loaded chunks in `dim` sorted by ascending `(cx, cz)`,
+/// starting at `offset`.
+pub fn sim_loaded_chunks_locked(st: SimState, dim: i32, offset: u32, mut out: [ChunkCoord]) -> u32 {
+    if out.len() == 0u64 {
+        return 0u32
+    }
+    let .Some(idx) = find_dim_idx(st, dim) else {
+        return 0u32
+    }
+    let (min_sy, max_sy): (i32, i32) = sim_dim_section_range(st, dim)
+    let sc: u16 = (max_sy - min_sy + 1i32).to_u16()
+    let list: Vec<ChunkCoord> = Vec.new<ChunkCoord>()
+    let lc = st.dims[idx].loaded_chunks.items_view()
+    let i: u64 = 0u64
+    while i < lc.len() {
+        let key: u64 = lc[i]
+        let (cx, cz): (i32, i32) = sim_unpack_chunk_pos(key)
+        list.push(ChunkCoord {
+            cx: cx,
+            cz: cz,
+            generation: sim_chunk_gen_get(st, dim, key),
+            section_count: sc,
+            flags: 0u16,
+        })
+        i += 1u64
+    }
+    let fc = st.dims[idx].forced_chunks.items_view()
+    let j: u64 = 0u64
+    while j < fc.len() {
+        let key: u64 = fc[j]
+        if !st.dims[idx].loaded_chunks.contains(key) {
+            let (cx, cz): (i32, i32) = sim_unpack_chunk_pos(key)
+            list.push(ChunkCoord {
+                cx: cx,
+                cz: cz,
+                generation: sim_chunk_gen_get(st, dim, key),
+                section_count: sc,
+                flags: 0u16,
+            })
+        }
+        j += 1u64
+    }
+    let off: u64 = offset.to_u64()
+    if list.len() <= off {
+        return 0u32
+    }
+    // Insertion sort is simple and deterministic; SimHost worlds have modest chunk counts.
+    let si: u64 = 1u64
+    while si < list.len() {
+        let item: ChunkCoord = list[si]
+        let k: u64 = si
+        while k > 0u64 {
+            let prev: ChunkCoord = list[k - 1u64]
+            if prev.cx > item.cx || (prev.cx == item.cx && prev.cz > item.cz) {
+                list[k] = prev
+                k -= 1u64
+            } else {
+                break
+            }
+        }
+        list[k] = item
+        si += 1u64
+    }
+    let avail: u64 = list.len() - off
+    let n: u64 = if avail < out.len() { avail } else { out.len() }
+    let wi: u64 = 0u64
+    while wi < n {
+        out[wi] = list[off + wi]
+        wi += 1u64
+    }
+    n.to_u32()
+}
+
+priv fn sim_encode_loaded_chunk_mcs1(
+    st: SimState,
+    dim_idx: u64,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    extra_flags: u16,
+    no_light: bool,
+    no_biomes: bool,
+    mut out: [u8],
+) -> i64 {
+    let (min_sy, max_sy): (i32, i32) = sim_dim_section_range(st, dim)
+    let sec_cnt: u64 = (max_sy - min_sy + 1i32).to_u64()
+    let has_blk: Vec<u8> = Vec.filled<u8>(sec_cnt, 0u8)
+    let has_lgt: Vec<u8> = Vec.filled<u8>(sec_cnt, 0u8)
+    let has_bio: Vec<u8> = Vec.filled<u8>(sec_cnt, 0u8)
+    let top_y: Vec<i32> = Vec.filled<i32>(256u64, -32768i32)
+    let any_blk_in_col: bool = false
+
+    let bkeys = st.dims[dim_idx].blocks.keys_view()
+    let bi: u64 = 0u64
+    while bi < bkeys.len() {
+        let k: u64 = bkeys[bi]
+        let (x, y, z): (i32, i32, i32) = sim_unpack_block_pos(k)
+        if (x >> 4i32) == cx && (z >> 4i32) == cz {
+            let v: u32 = st.dims[dim_idx].blocks.lookup(k) ?? 0u32
+            if v != 0u32 {
+                any_blk_in_col = true
+                let col_i: u64 = (((z & 15i32) << 4i32) | (x & 15i32)).to_u64()
+                if y > top_y[col_i] {
+                    top_y[col_i] = y
+                }
+                let sy: i32 = y >> 4i32
+                if sy >= min_sy && sy <= max_sy {
+                    has_blk[(sy - min_sy).to_u64()] = 1u8
+                }
+            }
+        }
+        bi += 1u64
+    }
+    if !no_light {
+        let lkeys = st.dims[dim_idx].lights.keys_view()
+        let li: u64 = 0u64
+        while li < lkeys.len() {
+            let (x, y, z): (i32, i32, i32) = sim_unpack_block_pos(lkeys[li])
+            if (x >> 4i32) == cx && (z >> 4i32) == cz {
+                let sy: i32 = y >> 4i32
+                if sy >= min_sy && sy <= max_sy {
+                    has_lgt[(sy - min_sy).to_u64()] = 1u8
+                }
+            }
+            li += 1u64
+        }
+    }
+    if !no_biomes {
+        let mkeys = st.dims[dim_idx].biomes.keys_view()
+        let mi: u64 = 0u64
+        while mi < mkeys.len() {
+            let (x, y, z): (i32, i32, i32) = sim_unpack_block_pos(mkeys[mi])
+            if (x >> 4i32) == cx && (z >> 4i32) == cz {
+                let sy: i32 = y >> 4i32
+                if sy >= min_sy && sy <= max_sy {
+                    has_bio[(sy - min_sy).to_u64()] = 1u8
+                }
+            }
+            mi += 1u64
+        }
+    }
+
+    let hdr_flags: u16 = MCS1_FLAG_FROM_LOADED | extra_flags | (if no_light { 0u16 } else { MCS1_FLAG_LIGHT_CORRECT })
+    let gen: u32 = sim_chunk_gen_get(st, dim, pack_chunk_pos(cx, cz))
+    let hdr: [u8; 32] = [0u8; 32]
+    if !wire.mcs1_write_header(
+        mut hdr, hdr_flags, dim, cx, cz, min_sy.to_i16(), sec_cnt.to_u16(),
+        MCS1_STATUS_FULL, MCS1_ACCURACY_EXACT_LOADED, gen,
+    ) {
+        return -1i64
+    }
+    let pos: u64 = wire.mcs1_sink_bytes(mut out, 0u64, hdr)
+    let base_x: i32 = cx * 16i32
+    let base_z: i32 = cz * 16i32
+    let si: u64 = 0u64
+    while si < sec_cnt {
+        let sy: i32 = min_sy + si.to_i32()
+        let base_y: i32 = sy * 16i32
+        let mode: u8 = MCS1_MODE_UNIFORM
+        let pal: Vec<u32> = Vec.new<u32>()
+        let states_buf: Vec<u8> = Vec.new<u8>()
+        if has_blk[si] == 0u8 {
+            pal.push(0u32)
+        } else {
+            let raw: Vec<u32> = Vec.filled<u32>(MCS1_SECTION_VOL, 0u32)
+            let pmap: Map<u32, u16> = Map.new<u32, u16>()
+            let overflow_raw: bool = false
+            let ly: u32 = 0u32
+            while ly < 16u32 {
+                let lz: u32 = 0u32
+                while lz < 16u32 {
+                    let lx: u32 = 0u32
+                    while lx < 16u32 {
+                        let v: u32 = st.dims[dim_idx].blocks.lookup(
+                            pack_block_pos(base_x + lx.to_i32(), base_y + ly.to_i32(), base_z + lz.to_i32())
+                        ) ?? 0u32
+                        raw[mcs1_voxel_idx(lx, ly, lz).to_u64()] = v
+                        if !overflow_raw && !pmap.contains(v) {
+                            if pal.len() >= 2047u64 {
+                                overflow_raw = true
+                            } else {
+                                let pi: u16 = pal.len().to_u16()
+                                pal.push(v)
+                                pmap.insert(v, pi)
+                            }
+                        }
+                        lx += 1u32
+                    }
+                    lz += 1u32
+                }
+                ly += 1u32
+            }
+            if overflow_raw {
+                mode = MCS1_MODE_RAW_U32
+                pal.clear()
+                states_buf = Vec.filled<u8>(wire.MCS1_RAW_U32_STATE_BYTES, 0u8)
+                let sv = states_buf.view_of_mut()
+                let ri: u64 = 0u64
+                while ri < MCS1_SECTION_VOL {
+                    wire.put_u32_le(mut sv, ri << 2u64, raw[ri])
+                    ri += 1u64
+                }
+            } else if pal.len() == 1u64 {
+                mode = MCS1_MODE_UNIFORM
+            } else if pal.len() <= 16u64 {
+                mode = MCS1_MODE_PAL4
+                states_buf = Vec.filled<u8>(wire.MCS1_PAL4_STATE_BYTES, 0u8)
+                let ri: u64 = 0u64
+                while ri < wire.MCS1_PAL4_STATE_BYTES {
+                    let lo: u8 = (pmap.lookup(raw[ri << 1u64]) ?? 0u16).to_u8() & 0x0Fu8
+                    let hi: u8 = (pmap.lookup(raw[(ri << 1u64) + 1u64]) ?? 0u16).to_u8() & 0x0Fu8
+                    states_buf[ri] = lo | (hi << 4u8)
+                    ri += 1u64
+                }
+            } else if pal.len() <= 256u64 {
+                mode = MCS1_MODE_PAL8
+                states_buf = Vec.filled<u8>(wire.MCS1_PAL8_STATE_BYTES, 0u8)
+                let ri: u64 = 0u64
+                while ri < MCS1_SECTION_VOL {
+                    states_buf[ri] = (pmap.lookup(raw[ri]) ?? 0u16).to_u8()
+                    ri += 1u64
+                }
+            } else {
+                mode = MCS1_MODE_PAL16
+                states_buf = Vec.filled<u8>(wire.MCS1_PAL16_STATE_BYTES, 0u8)
+                let sv = states_buf.view_of_mut()
+                let ri: u64 = 0u64
+                while ri < MCS1_SECTION_VOL {
+                    wire.put_u16_le(mut sv, ri << 1u64, pmap.lookup(raw[ri]) ?? 0u16)
+                    ri += 1u64
+                }
+            }
+        }
+
+        let sf: u8 = 0u8
+        let sky_fill: u8 = 0u8
+        let blk_fill: u8 = 0u8
+        let sky_arr: Vec<u8> = Vec.new<u8>()
+        let blk_arr: Vec<u8> = Vec.new<u8>()
+        if !no_light {
+            let need_sky_scan: bool = has_lgt[si] != 0u8
+            if !need_sky_scan && any_blk_in_col {
+                let ci: u64 = 0u64
+                while ci < 256u64 {
+                    if top_y[ci] > base_y {
+                        need_sky_scan = true
+                        break
+                    }
+                    ci += 1u64
+                }
+            }
+            if !need_sky_scan {
+                sky_fill = 15u8
+                blk_fill = 0u8
+            } else {
+                sky_arr = Vec.filled<u8>(MCS1_LIGHT_BYTES, 0u8)
+                blk_arr = Vec.filled<u8>(MCS1_LIGHT_BYTES, 0u8)
+                let first_s: u8 = 0u8
+                let first_b: u8 = 0u8
+                let uni_s: bool = true
+                let uni_b: bool = true
+                let ly: u32 = 0u32
+                while ly < 16u32 {
+                    let wy: i32 = base_y + ly.to_i32()
+                    let lz: u32 = 0u32
+                    while lz < 16u32 {
+                        let lx: u32 = 0u32
+                        while lx < 16u32 {
+                            let bl: u8 = 0u8
+                            let sl: u8 = 0u8
+                            if has_lgt[si] != 0u8
+                                && st.dims[dim_idx].lights.lookup(pack_block_pos(base_x + lx.to_i32(), wy, base_z + lz.to_i32())) is .Some(pk)
+                            {
+                                bl = pk & 0x0Fu8
+                                sl = (pk >> 4u8) & 0x0Fu8
+                            } else {
+                                let col_i: u64 = ((lz << 4u32) | lx).to_u64()
+                                sl = if wy >= top_y[col_i] { 15u8 } else { 0u8 }
+                            }
+                            let vi: u32 = mcs1_voxel_idx(lx, ly, lz)
+                            if vi == 0u32 {
+                                first_s = sl
+                                first_b = bl
+                            } else {
+                                if sl != first_s { uni_s = false }
+                                if bl != first_b { uni_b = false }
+                            }
+                            let byte_i: u64 = (vi >> 1u32).to_u64()
+                            if (vi & 1u32) == 0u32 {
+                                sky_arr[byte_i] = (sky_arr[byte_i] & 0xF0u8) | sl
+                                blk_arr[byte_i] = (blk_arr[byte_i] & 0xF0u8) | bl
+                            } else {
+                                sky_arr[byte_i] = (sky_arr[byte_i] & 0x0Fu8) | (sl << 4u8)
+                                blk_arr[byte_i] = (blk_arr[byte_i] & 0x0Fu8) | (bl << 4u8)
+                            }
+                            lx += 1u32
+                        }
+                        lz += 1u32
+                    }
+                    ly += 1u32
+                }
+                if uni_s {
+                    sky_fill = first_s
+                    sky_arr.clear()
+                } else {
+                    sf = sf | MCS1_SEC_HAS_SKY
+                }
+                if uni_b {
+                    blk_fill = first_b
+                    blk_arr.clear()
+                } else {
+                    sf = sf | MCS1_SEC_HAS_BLOCK
+                }
+            }
+        }
+
+        let bio_arr: [u32; 64] = [0u32; 64]
+        let bio_uni: bool = true
+        let bio_first: u32 = 0u32
+        if !no_biomes {
+            sf = sf | MCS1_SEC_HAS_BIOMES
+            if has_bio[si] != 0u8 {
+                let qy: u32 = 0u32
+                while qy < 4u32 {
+                    let qz: u32 = 0u32
+                    while qz < 4u32 {
+                        let qx: u32 = 0u32
+                        while qx < 4u32 {
+                            let bv: u32 = st.dims[dim_idx].biomes.lookup(
+                                pack_block_pos(base_x + (qx * 4u32).to_i32(), base_y + (qy * 4u32).to_i32(), base_z + (qz * 4u32).to_i32())
+                            ) ?? 0u32
+                            let qi: u64 = mcs1_biome_idx(qx, qy, qz).to_u64()
+                            bio_arr[qi] = bv
+                            if qi == 0u64 {
+                                bio_first = bv
+                            } else if bv != bio_first {
+                                bio_uni = false
+                            }
+                            qx += 1u32
+                        }
+                        qz += 1u32
+                    }
+                    qy += 1u32
+                }
+            }
+            if bio_uni {
+                sf = sf | MCS1_SEC_UNIFORM_BIOME
+            }
+        }
+
+        let shdr: [u8; 8] = [0u8; 8]
+        let _ok: bool = wire.mcs1_write_section_header(mut shdr, sy.to_i16(), mode, sf, sky_fill, blk_fill, pal.len().to_u16())
+        pos = wire.mcs1_sink_bytes(mut out, pos, shdr)
+        pos = wire.mcs1_sink_u32_slice_le(mut out, pos, pal.view_of())
+        pos = wire.mcs1_sink_bytes(mut out, pos, states_buf.view_of())
+        if (sf & MCS1_SEC_HAS_SKY) != 0u8 {
+            pos = wire.mcs1_sink_bytes(mut out, pos, sky_arr.view_of())
+        }
+        if (sf & MCS1_SEC_HAS_BLOCK) != 0u8 {
+            pos = wire.mcs1_sink_bytes(mut out, pos, blk_arr.view_of())
+        }
+        if !no_biomes {
+            if bio_uni {
+                pos = wire.mcs1_sink_u32_le(mut out, pos, bio_first)
+            } else {
+                pos = wire.mcs1_sink_u32_slice_le(mut out, pos, bio_arr)
+            }
+        }
+        si += 1u64
+    }
+    pos.to_i64()
+}
+
+/// Encodes a simulated `MCS1` v1 snapshot for `(dim, cx, cz)` into `out` (copying up to `out.len()`
+/// leading bytes and returning the full byte length, or `-1` when unloaded or `flags` is invalid).
+pub fn sim_chunk_snapshot_locked(st: SimState, dim: i32, cx: i32, cz: i32, flags: u32, mut out: [u8]) -> i64 {
+    if (flags & (~CHUNK_SNAPSHOT_FLAG_MASK)) != 0u32 {
+        return -1i64
+    }
+    let no_light: bool = (flags & CHUNK_SNAPSHOT_NO_LIGHT) != 0u32
+    let no_biomes: bool = (flags & CHUNK_SNAPSHOT_NO_BIOMES) != 0u32
+    let allow_unloading: bool = (flags & CHUNK_SNAPSHOT_ALLOW_UNLOADING) != 0u32
+    let key: u64 = pack_chunk_pos(cx, cz)
+    if find_dim_idx(st, dim) is .Some(idx) {
+        if st.dims[idx].loaded_chunks.contains(key) || st.dims[idx].forced_chunks.contains(key) {
+            return sim_encode_loaded_chunk_mcs1(st, idx, dim, cx, cz, 0u16, no_light, no_biomes, mut out)
+        }
+    }
+    if allow_unloading {
+        let i: u64 = 0u64
+        while i < st.evicting_chunks.len() {
+            if st.evicting_chunks[i].dim == dim && st.evicting_chunks[i].cx == cx && st.evicting_chunks[i].cz == cz {
+                return wire.mcs1_filter_into(
+                    st.evicting_chunks[i].mcs1.view_of(),
+                    no_light,
+                    no_biomes,
+                    MCS1_FLAG_UNLOADING,
+                    mut out,
+                )
+            }
+            i += 1u64
+        }
+    }
+    -1i64
+}
+
+/// Updates simulated loaded state for `(dim, cx, cz)`, emitting `CHUNK_EVENT_LOAD` or
+/// `CHUNK_EVENT_UNLOAD` and populating `st.evicting_chunks` when `st.chunk_events.polled` is set.
+pub fn sim_set_chunk_loaded_locked(mut st: SimState, dim: i32, cx: i32, cz: i32, loaded: bool) {
+    let key: u64 = pack_chunk_pos(cx, cz)
+    let (min_sy, max_sy): (i32, i32) = sim_dim_section_range(st, dim)
+    let cnt: u64 = (max_sy - min_sy + 1i32).to_u64()
+    let mask: u64 = if cnt >= 64u64 { std.u64.MAX } else { (1u64 << cnt) - 1u64 }
+    if loaded {
+        let idx: u64 = ensure_dim_idx(mut st, dim)
+        let was_loaded: bool = st.dims[idx].loaded_chunks.contains(key) || st.dims[idx].forced_chunks.contains(key)
+        let _: bool = st.dims[idx].loaded_chunks.insert(key)
+        sim_remove_evicting_chunk(mut st, dim, cx, cz)
+        if !was_loaded {
+            let g: u32 = sim_chunk_gen_bump(mut st, dim, key)
+            let _seq: u64 = sim_push_chunk_event_locked(mut st, dim, cx, cz, CHUNK_EVENT_LOAD, min_sy.to_i16(), mask, g)
+        }
+        return
+    }
+    let .Some(idx) = find_dim_idx(st, dim) else {
+        return
+    }
+    if !st.dims[idx].loaded_chunks.contains(key) {
+        return
+    }
+    let still_forced: bool = st.dims[idx].forced_chunks.contains(key)
+    let g: u32 = sim_chunk_gen_get(st, dim, key)
+    if !still_forced && st.chunk_events.polled {
+        let empty: [u8; 0] = []
+        let need: i64 = sim_encode_loaded_chunk_mcs1(st, idx, dim, cx, cz, MCS1_FLAG_UNLOADING, false, false, mut empty)
+        if need > 0i64 && need.to_u64() <= CHUNK_EVICT_GRACE_MAX_BYTES {
+            let snap: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+            let _w: i64 = sim_encode_loaded_chunk_mcs1(st, idx, dim, cx, cz, MCS1_FLAG_UNLOADING, false, false, mut snap.view_of_mut())
+            sim_store_evicting_chunk(mut st, dim, cx, cz, move snap)
+        }
+    }
+    let _: bool = st.dims[idx].loaded_chunks.remove(key)
+    if !still_forced {
+        let _seq: u64 = sim_push_chunk_event_locked(mut st, dim, cx, cz, CHUNK_EVENT_UNLOAD, min_sy.to_i16(), mask, g)
+    }
+}

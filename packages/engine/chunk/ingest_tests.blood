@@ -357,11 +357,14 @@ test "sky light, block light, and biomes follow the voxel body in that order" {
 test "header fields that do not fit the op mode are rejected with the matching error" {
     let msb: u16 = INGEST_FLAG_LEGACY_HAS_MSB
     // (op_mode, bpe, flags, palette_len, long_count, error).
-    let cases: [(u8, u8, u16, u16, u16, IngestError); 37] = [
+    let cases: [(u8, u8, u16, u16, u16, IngestError); 40] = [
         (99u8, 0u8, 0u16, 1u16, 0u16, .UnknownOpMode),
-        (INGEST_OP_UNIFORM, 0u8, 0x2000u16, 1u16, 0u16, .InvalidFlags),
-        (INGEST_OP_UNIFORM, 0u8, 0x4000u16, 1u16, 0u16, .InvalidFlags),
-        (INGEST_OP_UNIFORM, 0u8, 0x8000u16, 1u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNLOAD_SECTION, 0u8, INGEST_FLAG_REASON_LIGHT_ONLY, 0u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNLOAD_SECTION, 0u8, INGEST_FLAG_REASON_BIOME_ONLY, 0u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNLOAD_SECTION, 0u8, INGEST_FLAG_COLUMN_END, 0u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNLOAD_COLUMN, 0u8, INGEST_FLAG_REASON_LIGHT_ONLY, 0u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNLOAD_COLUMN, 0u8, INGEST_FLAG_REASON_BIOME_ONLY, 0u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNLOAD_COLUMN, 0u8, INGEST_FLAG_COLUMN_END, 0u16, 0u16, .InvalidFlags),
         (INGEST_OP_UNIFORM, 0u8, msb, 1u16, 0u16, .InvalidFlags),
         (INGEST_OP_UNIFORM, 1u8, 0u16, 1u16, 0u16, .InvalidBpe),
         (INGEST_OP_UNIFORM, 0u8, 0u16, 0u16, 0u16, .InvalidPaletteLen),
@@ -399,6 +402,15 @@ test "header fields that do not fit the op mode are rejected with the matching e
     for c in cases {
         assert ingest_expected_bytes(c.0, c.1, c.2, c.3, c.4) == .Err(c.5)
     }
+    let meta: u16 = INGEST_FLAG_REASON_LIGHT_ONLY | INGEST_FLAG_REASON_BIOME_ONLY | INGEST_FLAG_COLUMN_END
+    assert ingest_expected_bytes(INGEST_OP_UNIFORM, 0u8, meta, 1u16, 0u16) == .Ok(40u64)
+    assert ingest_expected_bytes(INGEST_OP_INDIRECT_PALETTED, 4u8, INGEST_FLAG_REASON_LIGHT_ONLY, 2u16, 256u16) == .Ok(2088u64)
+    assert ingest_expected_bytes(INGEST_OP_DIRECT_GLOBAL, 16u8, INGEST_FLAG_COLUMN_END, 0u16, 1024u16) == .Ok(8224u64)
+    let rec: ChunkIngestRecord = ChunkIngestRecord {
+        total_bytes: 40u32, op_mode: INGEST_OP_UNIFORM, bpe: 0u8, flags: meta,
+        dim: 0i32, sx: 0i32, sy: 0i32, sz: 0i32, palette_len: 1u16, long_count: 0u16, generation: 1u32,
+    }
+    assert rec.is_reason_light_only() && rec.is_reason_biome_only() && rec.is_column_end()
 }
 
 test "a rejected record leaves the section and biome buffer untouched" {

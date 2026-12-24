@@ -4427,6 +4427,24 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_biome_tints(b_sl[0u64], biome_ids, mut out)
     }
+    fn chunk_snapshot(dim: i32, cx: i32, cz: i32, flags: u32, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rt_current_chunk_snapshot(mut b_sl[0u64], dim, cx, cz, flags, mut out)
+    }
+    fn chunk_events(after_seq: u64, mut out: [marrow.ChunkEvent]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rt_current_chunk_events(mut b_sl[0u64], after_seq, mut out)
+    }
+    fn loaded_chunks(dim: i32, offset: u32, mut out: [marrow.ChunkCoord]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rt_current_loaded_chunks(mut b_sl[0u64], dim, offset, mut out)
+    }
 }
 
 priv fn rtw_block_acks(mut b: HostBridge) -> (u32, u32) needs { sys.SysC } {

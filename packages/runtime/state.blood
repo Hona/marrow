@@ -911,6 +911,8 @@ pub struct HostBridge {
     pub block_change_ring_cfg: str
     /// Bounded circular ring of mirrored block state changes for `WorldRead.block_changes`.
     pub block_changes: BlockChangeRingState
+    /// Bounded circular `ChunkEvent` ring and unloading grace list for `WorldRead.chunk_events`/`chunk_snapshot`.
+    pub chunk_events: ChunkEventState
     /// Cached off-heap `DualSpscRing` address parsed from `CFG_WORLD_META_RING` (`0` when unset).
     pub world_meta_ring_addr: u64
     /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_WORLD_META_RING`.
@@ -1492,6 +1494,7 @@ pub fn HostBridge.new() -> HostBridge {
         block_change_ring_len: 0u64,
         block_change_ring_cfg: "",
         block_changes: rt_block_change_state_new(),
+        chunk_events: rt_chunk_event_state_new(),
         world_meta_ring_addr: 0u64,
         world_meta_ring_len: 0u64,
         world_meta_ring_cfg: "",

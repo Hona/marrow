@@ -4065,6 +4065,72 @@ public final class Mc264HooksTest {
             "writeColumnNow returns false on RING_FULL");
         check(syncQ.pendingSectionCount() == 2, "writeColumnNow keeps unwritten sections queued on RING_FULL");
 
+        // #361: reason flags (bits 13..15), COLUMN_END, transient load+unload preservation, and flushAndUnloadColumn.
+        OffHeapRegion fRing = ChunkIngestBridge.allocateRing(backend, 16384L);
+        ChunkIngestQueue fq = new ChunkIngestQueue(256, 128, 256);
+        ChunkIngestQueue.FlaggedSectionWriter flaggedWriter = (r, d, sx, sy, sz, gen, pe, extra) ->
+            enc.writeUniformIfFits(r, d, sx, sy, sz, gen, pe, sy + 200, 15, 0, null, null, null, extra)
+                ? ChunkIngestQueue.WriteOutcome.WRITTEN
+                : ChunkIngestQueue.WriteOutcome.RING_FULL;
+        check(!fq.enqueueColumnBiomes(0, 50, 50, 0, 1), "enqueueColumnBiomes ignores unloaded column");
+        check(fq.enqueueColumnLoad(0, 1, 1, 0, 2), "fq load (1,1)");
+        check(fq.drainFlagged(fRing, 16, 16, List.of(), flaggedWriter) == 3, "fq drains 3 sections");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.sy == 0 && !rec.isColumnEnd(), "sy=0 not COLUMN_END");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.sy == 1 && !rec.isColumnEnd(), "sy=1 not COLUMN_END");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.sy == 2 && rec.isColumnEnd()
+            && !rec.isReasonLightOnly() && !rec.isReasonBiomeOnly(), "sy=2 has COLUMN_END only");
+
+        // Light-only, biome-only, light+biome coalesced, and block-edit dominance.
+        check(fq.enqueueSection(0, 1, 0, 1, false, ChunkIngestQueue.REASON_LIGHT), "enqueue light sy=0");
+        check(fq.enqueueSection(0, 1, 0, 1, false, ChunkIngestQueue.REASON_BIOME), "merge biome sy=0");
+        check(fq.enqueueSection(0, 1, 1, 1, false, ChunkIngestQueue.REASON_LIGHT), "enqueue light sy=1");
+        check(fq.enqueueSection(0, 1, 1, 1, true), "block edit dominates light sy=1");
+        check(fq.enqueueColumnBiomes(0, 1, 1, 2, 2), "enqueueColumnBiomes sy=2");
+        check(fq.drainFlagged(fRing, 16, 16, List.of(), flaggedWriter) == 3, "fq drains 3 tagged updates");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.sy == 1 && rec.isPlayerEdit()
+            && !rec.isReasonLightOnly() && !rec.isReasonBiomeOnly(), "block edit clears light-only");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.sy == 0
+            && rec.isReasonLightOnly() && rec.isReasonBiomeOnly() && !rec.isColumnEnd(), "sy=0 light+biome");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.sy == 2
+            && !rec.isReasonLightOnly() && rec.isReasonBiomeOnly() && rec.isColumnEnd(), "sy=2 biome+COLUMN_END");
+
+        // Same-tick load+unload with preserveTransient=true drains sections then OP_UNLOAD_COLUMN.
+        check(fq.enqueueColumnLoad(0, 2, 2, 0, 1), "fq load transient (2,2)");
+        fq.enqueueColumnUnload(0, 2, 2, true);
+        check(fq.transientColumnCount() == 1 && fq.pendingSectionCount() == 2, "transient column preserved");
+        check(fq.drainFlagged(fRing, 16, 16, List.of(), flaggedWriter) == 3, "transient drains 2 secs + unload");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.opMode == ChunkIngestBridge.OP_UNIFORM && rec.sy == 0, "tr sy=0");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.opMode == ChunkIngestBridge.OP_UNIFORM && rec.sy == 1 && rec.isColumnEnd(), "tr sy=1 end");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.opMode == ChunkIngestBridge.OP_UNLOAD_COLUMN && rec.sx == 2 && rec.sz == 2, "tr unload");
+        check(fq.transientColumnCount() == 0 && fq.emittedColumnCount() == 1, "transient cleaned up");
+
+        // flushAndUnloadColumn writes live pending sections + OP_UNLOAD_COLUMN synchronously.
+        check(fq.enqueueColumnLoad(0, 3, 3, 0, 1), "fq load (3,3)");
+        check(fq.flushAndUnloadColumn(fRing, 0, 3, 3, 0, 1, flaggedWriter), "flushAndUnloadColumn succeeds");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.sx == 3 && rec.sy == 0 && !rec.isColumnEnd(), "flush sy=0");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.sx == 3 && rec.sy == 1 && rec.isColumnEnd(), "flush sy=1 end");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.opMode == ChunkIngestBridge.OP_UNLOAD_COLUMN && rec.sx == 3, "flush unload");
+        check(!fq.hasPendingColumnSections(0, 3, 3) && fq.pendingUnloadCount() == 0, "flush leaves no ghost");
+
+        // flushAndUnloadColumn partial RING_FULL still queues OP_UNLOAD_COLUMN for written sections.
+        check(fq.enqueueColumnLoad(0, 4, 4, 0, 1), "fq load (4,4)");
+        ChunkIngestQueue.FlaggedSectionWriter failSecond = (r, d, sx, sy, sz, gen, pe, extra) ->
+            sy == 1 ? ChunkIngestQueue.WriteOutcome.RING_FULL : flaggedWriter.write(r, d, sx, sy, sz, gen, pe, extra);
+        check(!fq.flushAndUnloadColumn(fRing, 0, 4, 4, 0, 1, failSecond), "partial flush returns false");
+        check(fq.pendingUnloadCount() == 1 && !fq.hasPendingColumnSections(0, 4, 4), "partial flush queues unload");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.sx == 4 && rec.sy == 0, "partial flush wrote sy=0");
+        check(fq.drainUnloadsOnly(fRing, 8) == 1, "partial flush unload drains");
+        check(ChunkIngestBridge.readSection(fRing, rec) && rec.opMode == ChunkIngestBridge.OP_UNLOAD_COLUMN && rec.sx == 4, "partial unload rec");
+
+        // 64-column transient preservation bound.
+        ChunkIngestQueue capQ = new ChunkIngestQueue(512, 256, 512);
+        for (int i = 0; i < 70; i++) {
+            capQ.enqueueColumnLoad(0, i, 0, 0, 0);
+            capQ.enqueueColumnUnload(0, i, 0, true);
+        }
+        check(capQ.transientColumnCount() == ChunkIngestQueue.DEFAULT_MAX_TRANSIENT_COLUMNS,
+            "transientColumnCount capped at 64");
+
         // HostCoreRuntime publishes HF_MAIN_CHUNK_BUF_ADDR and reads queued records back.
         Path tmp = Files.createTempDirectory("marrow-chunk-ingest-test-");
         HostCoreRuntime rt = new HostCoreRuntime(backend, tmp, HostAbi.MC_26_4_1, true, false, false);
@@ -5533,6 +5599,18 @@ public final class Mc264HooksTest {
                     && hook.targetName().equals("onClientViewChanged")),
                 "client looks for lost chunks after " + method);
         }
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, false).stream().anyMatch(hook ->
+            hook.methodName().equals("replaceBiomes")
+                && hook.methodDesc().equals("(IILnet/minecraft/network/FriendlyByteBuf;)V")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetName().equals("onClientBiomesReplaced")),
+            "client hooks ClientChunkCache.replaceBiomes tail");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CHUNK_MAP, true).stream().anyMatch(hook ->
+            hook.methodName().equals("resendBiomesForChunks")
+                && hook.methodDesc().equals("(Ljava/util/List;)V")
+                && hook.point() == ClassFileHooker.Point.TAIL
+                && hook.targetName().equals("onServerBiomesChanged")),
+            "server hooks ChunkMap.resendBiomesForChunks tail");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_COMMANDS, true).stream()
             .map(ClassFileHooker.Hook::methodName).toList().equals(List.of("performCommand")),
             "commands are caught once, where typed, console and command block commands meet");
@@ -6040,6 +6118,26 @@ public final class Mc264HooksTest {
                                 + ackOrder);
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ClientLevel");
+                    } else if (Mc264Hooks.CLS_CLIENT_CHUNK_CACHE.equals(internal)) {
+                        java.util.List<String> bioOrder = new java.util.ArrayList<>();
+                        for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
+                            if ("replaceBiomes".equals(mm.methodName().stringValue())
+                                && "(IILnet/minecraft/network/FriendlyByteBuf;)V".equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                        bioOrder.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                                    }
+                                }
+                            }
+                        }
+                        int lcIdx = bioOrder.indexOf("net/minecraft/world/level/chunk/LevelChunk.replaceBiomes");
+                        int hookIdx = bioOrder.lastIndexOf(Mc264Hooks.ADAPTER + ".onClientBiomesReplaced");
+                        check(lcIdx >= 0 && hookIdx > lcIdx,
+                            "patched 26.4.1 ClientChunkCache.replaceBiomes calls onClientBiomesReplaced after LevelChunk.replaceBiomes: "
+                                + bioOrder);
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ClientChunkCache");
                     } else if (Mc264Hooks.CLS_ABSTRACT_SIGN_EDIT_SCREEN.equals(internal)) {
                         check(methodInvokes(patched, "init", "()V")
                                 .contains(Mc264Hooks.SCREEN_TEXT + ".onSignEditInit"),

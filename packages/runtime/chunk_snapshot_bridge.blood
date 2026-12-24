@@ -1,0 +1,1095 @@
+namespace runtime
+
+// Runtime backing for `WorldRead.chunk_snapshot`, `WorldRead.chunk_events`, and
+// `WorldRead.loaded_chunks` (#361):
+//   - Coalesces `ChunkEvent` records per `(dim, cx, cz)` per `ChunkIngestRing`
+//     drain pass into a bounded 16,384-entry circular ring (`seq` monotonic,
+//     1-based; gaps tell mods to rescan via `loaded_chunks`).
+//   - Retains a bounded `evicting_columns` grace list (64 columns / 16 MiB,
+//     armed only after a mod polls `chunk_events`, held until the end of the
+//     next tick, cleared immediately on world or dimension change) so fast
+//     flight never loses a column before a mod can read it with
+//     `CHUNK_SNAPSHOT_ALLOW_UNLOADING`.
+//   - Kept in a dedicated file with small stack frames (BLD-042).
+
+/// One just-unloaded chunk column retained in the bounded grace list.
+pub struct EvictingColumn {
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Chunk column X coordinate.
+    pub cx: i32
+    /// Chunk column Z coordinate.
+    pub cz: i32
+    /// Column generation immediately before unload.
+    pub generation: u32
+    /// `ChunkEventState.srv_tick` when this column was evicted.
+    pub born_srv_tick: u64
+    /// `ChunkEventState.cli_tick` when this column was evicted.
+    pub born_cli_tick: u64
+    /// Full encoded `MCS1` v1 snapshot (with `MCS1_FLAG_UNLOADING | MCS1_FLAG_FROM_LOADED | MCS1_FLAG_LIGHT_CORRECT`).
+    pub mcs1: Vec<u8>
+}
+
+/// Bounded `ChunkEvent` circular ring and `evicting_columns` grace list stored on `HostBridge`.
+pub struct ChunkEventState {
+    /// Circular backing storage (lazily grown up to `marrow.CHUNK_EVENT_RING_CAP = 16,384`).
+    pub entries: Vec<marrow.ChunkEvent>
+    /// Index of the oldest retained entry in `entries`.
+    pub head: u64
+    /// Number of valid retained entries (`0..=CHUNK_EVENT_RING_CAP`).
+    pub len: u64
+    /// Next 1-based sequence number assigned to pushed events (monotonic across world clears).
+    pub next_seq: u64
+    /// `true` once any mod has called `WorldRead.chunk_events` (arms `evicting_columns`).
+    pub polled: bool
+    /// FIFO grace list of recently unloaded columns (at most 64 columns and 16 MiB total).
+    pub evicting_columns: Vec<EvictingColumn>
+    /// Total `mcs1.len()` bytes currently retained across `evicting_columns`.
+    pub evicting_bytes: u64
+    /// Completed `HOOK_SERVER_TICK` count since init/reset.
+    pub srv_tick: u64
+    /// Completed `HOOK_CLIENT_TICK` count since init/reset.
+    pub cli_tick: u64
+    /// `true` once a `HOOK_SERVER_TICK` completed in the current world.
+    pub saw_srv_tick: bool
+    /// `true` once a `HOOK_CLIENT_TICK` completed in the current world.
+    pub saw_cli_tick: bool
+    /// Last observed `WorldIdentity.world_epoch`.
+    pub last_world_epoch: u64
+    /// Last observed `WorldIdentity.dim_epoch`.
+    pub last_dim_epoch: u64
+    /// Last observed `WorldIdentity.dim`.
+    pub last_dim: i32
+    /// `true` once a live chunk event has been recorded (distinguishes live mode from `SimState`).
+    pub touched: bool
+}
+
+/// Creates a fresh empty `ChunkEventState` with `next_seq = 1` and zero heap allocations.
+pub fn rt_chunk_event_state_new() -> ChunkEventState {
+    ChunkEventState {
+        entries: Vec.new<marrow.ChunkEvent>(),
+        head: 0u64,
+        len: 0u64,
+        next_seq: 1u64,
+        polled: false,
+        evicting_columns: Vec.new<EvictingColumn>(),
+        evicting_bytes: 0u64,
+        srv_tick: 0u64,
+        cli_tick: 0u64,
+        saw_srv_tick: false,
+        saw_cli_tick: false,
+        last_world_epoch: 0u64,
+        last_dim_epoch: 0u64,
+        last_dim: 0i32,
+        touched: false,
+    }
+}
+
+/// Clears all retained unloading grace-list columns immediately.
+pub fn rt_chunk_events_clear_evicting(mut st: ChunkEventState) {
+    if st.evicting_columns.len() > 0u64 {
+        st.evicting_columns.clear()
+    }
+    st.evicting_bytes = 0u64
+}
+
+/// Clears retained `ChunkEvent` records and `evicting_columns` on a world change or reset,
+/// keeping `next_seq` monotonic so existing mod cursors never wedge and keeping `polled` armed.
+pub fn rt_chunk_events_clear_world(mut st: ChunkEventState) {
+    st.entries.clear()
+    st.head = 0u64
+    st.len = 0u64
+    rt_chunk_events_clear_evicting(mut st)
+    st.saw_srv_tick = false
+    st.saw_cli_tick = false
+}
+
+/// Clears world state and resets observed identity epochs to zero (used by `rt_world_meta_clear_local`).
+pub fn rt_chunk_events_clear_local(mut st: ChunkEventState) {
+    rt_chunk_events_clear_world(mut st)
+    st.last_world_epoch = 0u64
+    st.last_dim_epoch = 0u64
+    st.last_dim = 0i32
+}
+
+/// Fully resets `st` on `rt_init` or `rt_shutdown` (including `next_seq = 1` and `polled = false`).
+pub fn rt_chunk_events_reset(mut st: ChunkEventState) {
+    rt_chunk_events_clear_local(mut st)
+    st.next_seq = 1u64
+    st.polled = false
+    st.srv_tick = 0u64
+    st.cli_tick = 0u64
+    st.touched = false
+}
+
+/// Observes the latest `WorldIdentity` epochs, clearing `chunk_events` and `evicting_columns` on
+/// any `world_epoch` change, and clearing `evicting_columns` immediately on a dimension change.
+pub fn rt_chunk_events_observe_identity(
+    mut st: ChunkEventState,
+    world_epoch: u64,
+    dim_epoch: u64,
+    dim: i32,
+) {
+    if world_epoch != st.last_world_epoch {
+        st.last_world_epoch = world_epoch
+        st.last_dim_epoch = dim_epoch
+        st.last_dim = dim
+        rt_chunk_events_clear_world(mut st)
+        return
+    }
+    if dim_epoch != st.last_dim_epoch || dim != st.last_dim {
+        st.last_dim_epoch = dim_epoch
+        st.last_dim = dim
+        rt_chunk_events_clear_evicting(mut st)
+    }
+}
+
+/// Appends one `ChunkEvent` to `st`, assigning the next 1-based monotonic `seq` and evicting the
+/// oldest entry when the `16,384`-entry ring is full.
+pub fn rt_chunk_events_push(
+    mut st: ChunkEventState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    kind_mask: u16,
+    min_section_y: i16,
+    section_mask: u64,
+    generation: u32,
+) -> u64 {
+    let seq: u64 = if st.next_seq == 0u64 { 1u64 } else { st.next_seq }
+    // Keep the retained ring strictly sorted if `seq` ever wraps past `u64::MAX`.
+    if st.len > 0u64 {
+        let cap_cur: u64 = st.entries.len()
+        let last_idx: u64 = (st.head + st.len - 1u64) % cap_cur
+        if seq <= st.entries[last_idx].seq {
+            st.entries.clear()
+            st.head = 0u64
+            st.len = 0u64
+        }
+    }
+    st.next_seq = if seq == std.u64.MAX { 1u64 } else { seq + 1u64 }
+    let ev: marrow.ChunkEvent = marrow.ChunkEvent {
+        seq: seq,
+        section_mask: section_mask,
+        dim: dim,
+        cx: cx,
+        cz: cz,
+        kind_mask: kind_mask & marrow.CHUNK_EVENT_KIND_MASK,
+        min_section_y: min_section_y,
+        generation: generation,
+        reserved: 0u32,
+    }
+    let cap: u64 = marrow.CHUNK_EVENT_RING_CAP.to_u64()
+    if st.entries.len() < cap {
+        st.entries.push(ev)
+        st.len = st.entries.len()
+    } else {
+        let idx: u64 = (st.head + st.len) % cap
+        st.entries[idx] = ev
+        if st.len == cap {
+            st.head = (st.head + 1u64) % cap
+        } else {
+            st.len += 1u64
+        }
+    }
+    st.touched = true
+    seq
+}
+
+/// Arms `st.polled = true` and copies up to `out.len()` retained `ChunkEvent` entries with
+/// `seq > after_seq` in ascending `seq` order (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn rt_chunk_events_read(mut st: ChunkEventState, after_seq: u64, mut out: [marrow.ChunkEvent]) -> u32 {
+    st.polled = true
+    if st.len == 0u64 || out.len() == 0u64 {
+        return 0u32
+    }
+    let cap: u64 = st.entries.len()
+    let lo: u64 = 0u64
+    let hi: u64 = st.len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let idx: u64 = (st.head + mid) % cap
+        if st.entries[idx].seq <= after_seq {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let avail: u64 = st.len - lo
+    let n: u64 = if avail < out.len() { avail } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = st.entries[(st.head + lo + i) % cap]
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Removes any grace-list entry for `(dim, cx, cz)` (called when a column reloads or is replaced).
+pub fn rt_chunk_events_remove_evicting(mut st: ChunkEventState, dim: i32, cx: i32, cz: i32) {
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < st.evicting_columns.len() {
+        let e_dim: i32 = st.evicting_columns[i].dim
+        let e_cx: i32 = st.evicting_columns[i].cx
+        let e_cz: i32 = st.evicting_columns[i].cz
+        if e_dim == dim && e_cx == cx && e_cz == cz {
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        return
+    }
+    let old: Vec<EvictingColumn> = std.mem.replace<Vec<EvictingColumn>>(mut st.evicting_columns, Vec.new<EvictingColumn>())
+    let n: u64 = old.len()
+    let rev: Vec<EvictingColumn> = Vec.with_capacity<EvictingColumn>(n)
+    let kept_bytes: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        let item: EvictingColumn = old.pop() catch { NotFound { .. } => break }
+        if !(item.dim == dim && item.cx == cx && item.cz == cz) {
+            kept_bytes += item.mcs1.len()
+            rev.push(move item)
+        }
+        j += 1u64
+    }
+    while rev.len() > 0u64 {
+        let item: EvictingColumn = rev.pop() catch { NotFound { .. } => break }
+        st.evicting_columns.push(move item)
+    }
+    st.evicting_bytes = kept_bytes
+}
+
+/// Inserts an encoded `MCS1` snapshot into `st.evicting_columns`, enforcing the FIFO
+/// `64`-column and `16 MiB` caps.
+pub fn rt_chunk_events_store_evicting(
+    mut st: ChunkEventState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    generation: u32,
+    move mcs1: Vec<u8>,
+) {
+    rt_chunk_events_remove_evicting(mut st, dim, cx, cz)
+    let add_bytes: u64 = mcs1.len()
+    if add_bytes == 0u64 || add_bytes > marrow.CHUNK_EVICT_GRACE_MAX_BYTES {
+        return
+    }
+    let cur_len: u64 = st.evicting_columns.len()
+    let cur_bytes: u64 = st.evicting_bytes
+    let drop_n: u64 = 0u64
+    while drop_n < cur_len
+        && (cur_len - drop_n >= marrow.CHUNK_EVICT_GRACE_MAX_COLS
+            || cur_bytes > marrow.CHUNK_EVICT_GRACE_MAX_BYTES - add_bytes)
+    {
+        cur_bytes -= st.evicting_columns[drop_n].mcs1.len()
+        drop_n += 1u64
+    }
+    if drop_n > 0u64 {
+        let old: Vec<EvictingColumn> = std.mem.replace<Vec<EvictingColumn>>(mut st.evicting_columns, Vec.new<EvictingColumn>())
+        let keep_n: u64 = old.len() - drop_n
+        let rev: Vec<EvictingColumn> = Vec.with_capacity<EvictingColumn>(keep_n)
+        let k: u64 = 0u64
+        while k < keep_n {
+            let item: EvictingColumn = old.pop() catch { NotFound { .. } => break }
+            rev.push(move item)
+            k += 1u64
+        }
+        while rev.len() > 0u64 {
+            let item: EvictingColumn = rev.pop() catch { NotFound { .. } => break }
+            st.evicting_columns.push(move item)
+        }
+    }
+    st.evicting_columns.push(EvictingColumn {
+        dim: dim,
+        cx: cx,
+        cz: cz,
+        generation: generation,
+        born_srv_tick: st.srv_tick,
+        born_cli_tick: st.cli_tick,
+        mcs1: move mcs1,
+    })
+    st.evicting_bytes = cur_bytes + add_bytes
+    st.touched = true
+}
+
+/// Captures `(dim, cx, cz)` from `cm` into `st.evicting_columns` when `st.polled` is `true`.
+pub fn rt_chunk_events_capture_evicting(
+    mut st: ChunkEventState,
+    cm: world_mirror.ChunkMirror,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+) {
+    if !st.polled || !world_mirror.is_column_loaded(cm, dim, cx, cz) {
+        return
+    }
+    let flags: u16 = wire.MCS1_FLAG_UNLOADING | wire.MCS1_FLAG_FROM_LOADED | wire.MCS1_FLAG_LIGHT_CORRECT
+    let empty: [u8; 0] = []
+    let need: i64 = world_mirror.encode_column_mcs1(
+        cm, dim, cx, cz, flags, false, false,
+        wire.MCS1_STATUS_FULL, wire.MCS1_ACCURACY_EXACT_LOADED, mut empty,
+    )
+    if need <= 0i64 || need.to_u64() > marrow.CHUNK_EVICT_GRACE_MAX_BYTES {
+        return
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let written: i64 = world_mirror.encode_column_mcs1(
+        cm, dim, cx, cz, flags, false, false,
+        wire.MCS1_STATUS_FULL, wire.MCS1_ACCURACY_EXACT_LOADED, mut buf.view_of_mut(),
+    )
+    if written != need {
+        return
+    }
+    let gen: u32 = world_mirror.column_generation(cm, dim, cx, cz)
+    rt_chunk_events_store_evicting(mut st, dim, cx, cz, gen, move buf)
+}
+
+/// Reads an unloading column snapshot from `st.evicting_columns` (applying `no_light`/`no_biomes`)
+/// with zero heap allocations. Returns `-1` when absent.
+@budget(max_heap_allocs: 0)
+pub fn rt_chunk_events_read_evicting(
+    st: ChunkEventState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    no_light: bool,
+    no_biomes: bool,
+    mut out: [u8],
+) -> i64 {
+    let i: u64 = 0u64
+    while i < st.evicting_columns.len() {
+        if st.evicting_columns[i].dim == dim
+            && st.evicting_columns[i].cx == cx
+            && st.evicting_columns[i].cz == cz
+        {
+            return wire.mcs1_filter_into(
+                st.evicting_columns[i].mcs1.view_of(),
+                no_light,
+                no_biomes,
+                wire.MCS1_FLAG_UNLOADING,
+                mut out,
+            )
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_evicting_is_expired(
+    born_srv: u64,
+    born_cli: u64,
+    srv_tick: u64,
+    cli_tick: u64,
+    saw_srv: bool,
+    saw_cli: bool,
+    is_dedicated: bool,
+) -> bool {
+    let srv_age: u64 = if srv_tick >= born_srv { srv_tick - born_srv } else { 2u64 }
+    let cli_age: u64 = if cli_tick >= born_cli { cli_tick - born_cli } else { 2u64 }
+    if is_dedicated || (saw_srv && !saw_cli) {
+        return srv_age >= 2u64
+    }
+    if saw_cli && !saw_srv {
+        return cli_age >= 2u64
+    }
+    // Singleplayer (both tick loops active): hold until both sides finish the next tick,
+    // with a 4-tick bound if one side is paused.
+    (srv_age >= 2u64 && cli_age >= 2u64) || srv_age >= 4u64 || cli_age >= 4u64
+}
+
+/// Advances the grace-list tick counter at the end of a client or server tick and drops entries
+/// whose "end of the next tick" window has elapsed. Zero heap allocations when nothing expires.
+pub fn rt_chunk_events_end_tick(mut st: ChunkEventState, is_server_tick: bool, is_dedicated: bool) {
+    if is_server_tick {
+        st.srv_tick += 1u64
+        st.saw_srv_tick = true
+    } else {
+        st.cli_tick += 1u64
+        st.saw_cli_tick = true
+    }
+    if st.evicting_columns.len() == 0u64 {
+        return
+    }
+    let any_expired: bool = false
+    let i: u64 = 0u64
+    while i < st.evicting_columns.len() {
+        if rt_evicting_is_expired(
+            st.evicting_columns[i].born_srv_tick,
+            st.evicting_columns[i].born_cli_tick,
+            st.srv_tick,
+            st.cli_tick,
+            st.saw_srv_tick,
+            st.saw_cli_tick,
+            is_dedicated,
+        ) {
+            any_expired = true
+            break
+        }
+        i += 1u64
+    }
+    if !any_expired {
+        return
+    }
+    let old: Vec<EvictingColumn> = std.mem.replace<Vec<EvictingColumn>>(mut st.evicting_columns, Vec.new<EvictingColumn>())
+    let n: u64 = old.len()
+    let rev: Vec<EvictingColumn> = Vec.new<EvictingColumn>()
+    let kept_bytes: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        let item: EvictingColumn = old.pop() catch { NotFound { .. } => break }
+        if !rt_evicting_is_expired(
+            item.born_srv_tick,
+            item.born_cli_tick,
+            st.srv_tick,
+            st.cli_tick,
+            st.saw_srv_tick,
+            st.saw_cli_tick,
+            is_dedicated,
+        ) {
+            kept_bytes += item.mcs1.len()
+            rev.push(move item)
+        }
+        j += 1u64
+    }
+    while rev.len() > 0u64 {
+        let item: EvictingColumn = rev.pop() catch { NotFound { .. } => break }
+        st.evicting_columns.push(move item)
+    }
+    st.evicting_bytes = kept_bytes
+}
+
+priv fn rt_chunk_events_on_tick_end(bh: u64, is_server_tick: bool, is_dedicated: bool) needs { RtC } {
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    rt_chunk_events_end_tick(mut b_sl[0u64].chunk_events, is_server_tick, is_dedicated)
+}
+
+@derive(Copy, Eq)
+priv struct PendingChunkEvent {
+    pub dim: i32
+    pub cx: i32
+    pub cz: i32
+    pub kind_mask: u16
+    pub min_section_y: i16
+    pub section_mask: u64
+    pub generation: u32
+    pub has_section: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_clamp_sy_i16(sy: i32) -> i16 {
+    if sy < -32768i32 {
+        -32768i16
+    } else if sy > 32767i32 {
+        32767i16
+    } else {
+        sy.to_i16()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_merge_pending_chunk_event(
+    cur: PendingChunkEvent,
+    kind: u16,
+    min_sy: i16,
+    sec_mask: u64,
+    has_sec: bool,
+    gen: u32,
+) -> PendingChunkEvent {
+    let out: PendingChunkEvent = cur
+    out.kind_mask = out.kind_mask | (kind & marrow.CHUNK_EVENT_KIND_MASK)
+    if gen != 0u32 {
+        out.generation = gen
+    }
+    if !has_sec {
+        return out
+    }
+    if !out.has_section {
+        out.min_section_y = min_sy
+        out.section_mask = sec_mask
+        out.has_section = true
+        return out
+    }
+    if min_sy == out.min_section_y {
+        out.section_mask = out.section_mask | sec_mask
+    } else if min_sy < out.min_section_y {
+        let shift: i32 = out.min_section_y.to_i32() - min_sy.to_i32()
+        if shift >= 64i32 {
+            out.section_mask = std.u64.MAX
+        } else {
+            let su: u64 = shift.to_u64()
+            if (out.section_mask >> (64u64 - su)) != 0u64 {
+                out.section_mask = std.u64.MAX
+            } else {
+                out.section_mask = (out.section_mask << su) | sec_mask
+            }
+        }
+        out.min_section_y = min_sy
+    } else {
+        let shift: i32 = min_sy.to_i32() - out.min_section_y.to_i32()
+        if shift >= 64i32 {
+            out.section_mask = std.u64.MAX
+        } else {
+            let su: u64 = shift.to_u64()
+            if (sec_mask >> (64u64 - su)) != 0u64 {
+                out.section_mask = std.u64.MAX
+            } else {
+                out.section_mask = out.section_mask | (sec_mask << su)
+            }
+        }
+    }
+    out
+}
+
+priv fn rt_batch_record_chunk_event(
+    mut batch: Vec<PendingChunkEvent>,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    kind: u16,
+    min_sy: i16,
+    sec_mask: u64,
+    has_sec: bool,
+    gen: u32,
+) {
+    let n: u64 = batch.len()
+    // Fast path: sections of the same column typically arrive back-to-back.
+    if n > 0u64 {
+        let last: u64 = n - 1u64
+        if batch[last].dim == dim && batch[last].cx == cx && batch[last].cz == cz {
+            batch[last] = rt_merge_pending_chunk_event(batch[last], kind, min_sy, sec_mask, has_sec, gen)
+            return
+        }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if batch[i].dim == dim && batch[i].cx == cx && batch[i].cz == cz {
+            batch[i] = rt_merge_pending_chunk_event(batch[i], kind, min_sy, sec_mask, has_sec, gen)
+            return
+        }
+        i += 1u64
+    }
+    batch.push(PendingChunkEvent {
+        dim: dim,
+        cx: cx,
+        cz: cz,
+        kind_mask: kind & marrow.CHUNK_EVENT_KIND_MASK,
+        min_section_y: if has_sec { min_sy } else { 0i16 },
+        section_mask: if has_sec { sec_mask } else { 0u64 },
+        generation: gen,
+        has_section: has_sec,
+    })
+}
+
+priv fn rt_batch_flush_chunk_events(mut st: ChunkEventState, batch: [PendingChunkEvent]) {
+    let i: u64 = 0u64
+    while i < batch.len() {
+        let p: PendingChunkEvent = batch[i]
+        let _seq: u64 = rt_chunk_events_push(
+            mut st, p.dim, p.cx, p.cz, p.kind_mask, p.min_section_y, p.section_mask, p.generation,
+        )
+        i += 1u64
+    }
+}
+
+/// Drains up to `max_records` from `ring_addr` into `cm`, coalescing `ChunkEvent` records per
+/// `(dim, cx, cz)` into `ev_state` and populating `ev_state.evicting_columns` on `UNLOAD_COLUMN`
+/// when `track_events` is `true` and `ev_state.polled` is armed.
+priv fn drain_chunk_ingest_ring_tracked(
+    mut cm: world_mirror.ChunkMirror,
+    mut ev_state: ChunkEventState,
+    track_events: bool,
+    ring_addr: u64,
+    max_records: u32,
+    forward_terrain: bool,
+    mut unloaded_terrain: bool,
+    anchors: [world_mirror.SectionKey],
+    diag_ring_addr: u64,
+    mut warn_logs: Vec<str>,
+) -> u32 needs { sys.SysC, RtC } {
+    unloaded_terrain = false
+    let (ok, cap, head, tail): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, max_records)
+    if !ok {
+        return 0u32
+    }
+    let queue_terrain: bool = forward_terrain && rt_gl_aux_terrain_ingest_ready()
+    let rec_buf: [u8; 16384] = [0u8; 16384]
+    let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let pal_indices: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let sky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let blk: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let biomes: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
+    let batch: Vec<PendingChunkEvent> = Vec.new<PendingChunkEvent>()
+    let consumed: u32 = 0u32
+    let applied: u32 = 0u32
+    let wrapped: bool = false
+    let last_dropped: Option<world_mirror.SectionKey> = .None
+    while consumed < max_records && tail < head {
+        let rec_len: u64 = ing_ring_read_next_record(ring_addr, cap, head, mut tail, mut wrapped, mut rec_buf)
+        if rec_len == 0u64 {
+            break
+        }
+        let op_mode: u8 = rec_buf[4u64]
+        let bpe: u8 = rec_buf[5u64]
+        let flags: u16 = wire.get_u16_le(rec_buf, 6u64)
+        let dim: i32 = wire.get_i32_le(rec_buf, 8u64)
+        let sx: i32 = wire.get_i32_le(rec_buf, 12u64)
+        let sy: i32 = wire.get_i32_le(rec_buf, 16u64)
+        let sz: i32 = wire.get_i32_le(rec_buf, 20u64)
+        let pal_len: u16 = wire.get_u16_le(rec_buf, 24u64)
+        let long_cnt: u16 = wire.get_u16_le(rec_buf, 26u64)
+
+        let was_sec_loaded: bool = false
+        let prev_col_gen: u32 = 0u32
+        let pre_unload_sum: Option<world_mirror.ColumnSummary> = .None
+        if track_events {
+            let expected: u64 = ing_expected_record_len(op_mode, bpe, flags, pal_len, long_cnt)
+            if expected == rec_len && expected != 0u64 {
+                if op_mode == ING_OP_UNLOAD_COL {
+                    pre_unload_sum = world_mirror.column_summary(cm, dim, sx, sz)
+                    if pre_unload_sum is .Some(_) {
+                        rt_chunk_events_capture_evicting(mut ev_state, cm, dim, sx, sz)
+                    }
+                } else if op_mode == ING_OP_UNLOAD_SEC {
+                    was_sec_loaded = world_mirror.is_section_loaded(cm, dim, sx, sy, sz)
+                    prev_col_gen = world_mirror.column_generation(cm, dim, sx, sz)
+                } else {
+                    was_sec_loaded = world_mirror.is_section_loaded(cm, dim, sx, sy, sz)
+                }
+            }
+        }
+
+        let res: IngApplyResult = ing_apply_record(
+            mut cm,
+            rec_buf[0u64..rec_len],
+            anchors,
+            mut last_dropped,
+            mut states.view_of_mut(),
+            mut pal_indices.view_of_mut(),
+            mut sky.view_of_mut(),
+            mut blk.view_of_mut(),
+            mut biomes.view_of_mut(),
+        )
+        if res.outcome == ING_OUT_INVALID {
+            break
+        }
+        if res.outcome == ING_OUT_EVICTED || res.outcome == ING_OUT_DROPPED {
+            let was_ev: bool = res.outcome == ING_OUT_EVICTED
+            let ev_cnt: u64 = world_mirror.section_evicted_count(cm)
+            let dr_cnt: u64 = world_mirror.section_dropped_count(cm)
+            if ing_should_warn_full(ev_cnt, dr_cnt, was_ev) {
+                let msg: str = ing_format_full_warning(cm, res)
+                if diag_ring_addr != 0u64 {
+                    let _d: bool = dual_ring_diag_push(
+                        diag_ring_addr,
+                        DIAG_SEV_WARN,
+                        DIAG_NO_MOD_SLOT,
+                        "CHUNK_MIRROR_FULL",
+                        msg,
+                    )
+                }
+                warn_logs.push(move msg)
+            }
+        }
+        if res.outcome != ING_OUT_DROPPED {
+            if track_events {
+                if op_mode == ING_OP_UNLOAD_COL {
+                    if pre_unload_sum is .Some(sum) {
+                        rt_batch_record_chunk_event(
+                            mut batch, dim, sx, sz, marrow.CHUNK_EVENT_UNLOAD,
+                            sum.min_section_y, sum.section_mask, true, sum.generation,
+                        )
+                    }
+                } else if op_mode == ING_OP_UNLOAD_SEC {
+                    if was_sec_loaded && !world_mirror.is_column_loaded(cm, dim, sx, sz) {
+                        rt_batch_record_chunk_event(
+                            mut batch, dim, sx, sz, marrow.CHUNK_EVENT_UNLOAD,
+                            rt_clamp_sy_i16(sy), 1u64, true, prev_col_gen,
+                        )
+                    }
+                } else {
+                    if res.outcome == ING_OUT_EVICTED {
+                        let v: world_mirror.SectionKey = res.victim
+                        if !world_mirror.is_column_loaded(cm, v.dim, v.sx, v.sz) {
+                            rt_batch_record_chunk_event(
+                                mut batch, v.dim, v.sx, v.sz, marrow.CHUNK_EVENT_UNLOAD,
+                                rt_clamp_sy_i16(v.sy), 1u64, true, 0u32,
+                            )
+                        }
+                    }
+                    let kind: u16 = if !was_sec_loaded {
+                        rt_chunk_events_remove_evicting(mut ev_state, dim, sx, sz)
+                        marrow.CHUNK_EVENT_LOAD
+                    } else {
+                        let k: u16 = 0u16
+                        if (flags & ING_FLAG_REASON_LIGHT_ONLY) != 0u16 {
+                            k = k | marrow.CHUNK_EVENT_LIGHT
+                        }
+                        if (flags & ING_FLAG_REASON_BIOME_ONLY) != 0u16 {
+                            k = k | marrow.CHUNK_EVENT_BIOME
+                        }
+                        if k == 0u16 { marrow.CHUNK_EVENT_BLOCKS } else { k }
+                    }
+                    let gen: u32 = world_mirror.column_generation(cm, dim, sx, sz)
+                    rt_batch_record_chunk_event(
+                        mut batch, dim, sx, sz, kind,
+                        rt_clamp_sy_i16(sy), 1u64, true, gen,
+                    )
+                }
+            }
+            if queue_terrain {
+                rt_gl_aux_terrain_enqueue_record(rec_buf[0u64..rec_len])
+            }
+            applied += 1u32
+        }
+        tail += rec_len
+        sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, tail)
+        consumed += 1u32
+    }
+    if track_events && batch.len() > 0u64 {
+        rt_batch_flush_chunk_events(mut ev_state, batch.view_of())
+    }
+    applied
+}
+
+priv fn rt_drain_chunk_ingest_for_dispatch(
+    mut cm: world_mirror.ChunkMirror,
+    ring_addr: u64,
+    max_records: u32,
+    forward_terrain: bool,
+    mut unloaded_terrain: bool,
+    anchors: [world_mirror.SectionKey],
+    diag_ring_addr: u64,
+    mut warn_logs: Vec<str>,
+) -> u32 needs { sys.SysC, RtC } {
+    let (ok, _c, _h, _t): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, max_records)
+    if !ok {
+        unloaded_terrain = false
+        return 0u32
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return drain_chunk_ingest_ring_inner(
+            mut cm, ring_addr, max_records, forward_terrain, mut unloaded_terrain,
+            anchors, diag_ring_addr, mut warn_logs,
+        )
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    // Observe pending world_epoch / dim_epoch updates before applying the new batch of chunks.
+    rt_chunk_events_sync_world_meta(mut b_sl[0u64])
+    drain_chunk_ingest_ring_tracked(
+        mut cm,
+        mut b_sl[0u64].chunk_events,
+        true,
+        ring_addr,
+        max_records,
+        forward_terrain,
+        mut unloaded_terrain,
+        anchors,
+        diag_ring_addr,
+        mut warn_logs,
+    )
+}
+
+priv fn rt_chunk_events_sync_world_meta(mut b: HostBridge) needs { sys.SysC } {
+    if b.world_meta_ring_addr != 0u64 {
+        let _drained: u32 = rt_drain_world_meta_if_bound(mut b)
+    } else if b.config.contains(CFG_WORLD_META_RING) {
+        let _synced: u32 = rt_sync_world_meta_from_bridge(mut b)
+    }
+    let id: marrow.WorldIdentity = b.world_meta.world_identity
+    rt_chunk_events_observe_identity(mut b.chunk_events, id.world_epoch, id.dim_epoch, id.dim)
+}
+
+/// Reads a consistent `MCS1` v1 snapshot for `(dim, cx, cz)` from `b`'s live `ChunkMirror` (or
+/// `evicting_columns` when `CHUNK_SNAPSHOT_ALLOW_UNLOADING` is set), falling back to `b.sim` only
+/// in standalone headless-sim mode.
+pub fn rt_current_chunk_snapshot(
+    mut b: HostBridge,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    flags: u32,
+    mut out: [u8],
+) -> i64 needs { sys.SysC } {
+    rt_chunk_events_sync_world_meta(mut b)
+    if (flags & (~marrow.CHUNK_SNAPSHOT_FLAG_MASK)) != 0u32 {
+        return -1i64
+    }
+    let no_light: bool = (flags & marrow.CHUNK_SNAPSHOT_NO_LIGHT) != 0u32
+    let no_biomes: bool = (flags & marrow.CHUNK_SNAPSHOT_NO_BIOMES) != 0u32
+    let allow_unloading: bool = (flags & marrow.CHUNK_SNAPSHOT_ALLOW_UNLOADING) != 0u32
+    if rt_bridge_uses_live_world(b)
+        || world_mirror.column_count(b.world_mirror.chunks) > 0u64
+        || b.chunk_events.touched
+    {
+        let hdr_flags: u16 = wire.MCS1_FLAG_FROM_LOADED | wire.MCS1_FLAG_LIGHT_CORRECT
+        let live: i64 = world_mirror.encode_column_mcs1(
+            b.world_mirror.chunks, dim, cx, cz, hdr_flags, no_light, no_biomes,
+            wire.MCS1_STATUS_FULL, wire.MCS1_ACCURACY_EXACT_LOADED, mut out,
+        )
+        if live >= 0i64 {
+            return live
+        }
+        if allow_unloading {
+            return rt_chunk_events_read_evicting(b.chunk_events, dim, cx, cz, no_light, no_biomes, mut out)
+        }
+        return -1i64
+    }
+    marrow.sim_chunk_snapshot_locked(b.sim, dim, cx, cz, flags, mut out)
+}
+
+/// Arms the unloading grace list and reads coalesced `ChunkEvent` records with `seq > after_seq`.
+pub fn rt_current_chunk_events(
+    mut b: HostBridge,
+    after_seq: u64,
+    mut out: [marrow.ChunkEvent],
+) -> u32 needs { sys.SysC } {
+    rt_chunk_events_sync_world_meta(mut b)
+    if rt_bridge_uses_live_world(b) || b.chunk_events.touched {
+        return rt_chunk_events_read(mut b.chunk_events, after_seq, mut out)
+    }
+    b.chunk_events.polled = true
+    marrow.sim_chunk_events_locked(mut b.sim, after_seq, mut out)
+}
+
+/// Copies up to `out.len()` loaded chunk columns in `dim` in ascending `(cx, cz)` order starting
+/// at `offset`.
+pub fn rt_current_loaded_chunks(
+    mut b: HostBridge,
+    dim: i32,
+    offset: u32,
+    mut out: [marrow.ChunkCoord],
+) -> u32 needs { sys.SysC } {
+    rt_chunk_events_sync_world_meta(mut b)
+    if out.len() == 0u64 {
+        return 0u32
+    }
+    if rt_bridge_uses_live_world(b)
+        || world_mirror.column_count(b.world_mirror.chunks) > 0u64
+        || b.chunk_events.touched
+    {
+        let want: u64 = out.len()
+        if want <= 64u64 {
+            let tmp: [world_mirror.ColumnSummary; 64] = [world_mirror.column_summary_empty(); 64]
+            let n_u32: u32 = world_mirror.loaded_columns(b.world_mirror.chunks, dim, offset, mut tmp[0u64..want])
+            let n: u64 = n_u32.to_u64()
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = marrow.ChunkCoord {
+                    cx: tmp[i].cx,
+                    cz: tmp[i].cz,
+                    generation: tmp[i].generation,
+                    section_count: tmp[i].section_count,
+                    flags: 0u16,
+                }
+                i += 1u64
+            }
+            return n_u32
+        }
+        let tmp: Vec<world_mirror.ColumnSummary> = Vec.filled<world_mirror.ColumnSummary>(want, world_mirror.column_summary_empty())
+        let n_u32: u32 = world_mirror.loaded_columns(b.world_mirror.chunks, dim, offset, mut tmp.view_of_mut())
+        let n: u64 = n_u32.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = marrow.ChunkCoord {
+                cx: tmp[i].cx,
+                cz: tmp[i].cz,
+                generation: tmp[i].generation,
+                section_count: tmp[i].section_count,
+                flags: 0u16,
+            }
+            i += 1u64
+        }
+        return n_u32
+    }
+    marrow.sim_loaded_chunks_locked(b.sim, dim, offset, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Vtable dispatch handlers (called from `loader.blood` `svc_dispatch_world_read`)
+// ---------------------------------------------------------------------------
+
+priv fn svc_wr_chunk_snapshot(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != marrow.CHUNK_SNAPSHOT_REQ_WIRE_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+    let cx: i32 = wire.get_i32_le(in_bytes, 4u64)
+    let cz: i32 = wire.get_i32_le(in_bytes, 8u64)
+    let flags: u32 = wire.get_u32_le(in_bytes, 12u64)
+    let max_u32: u32 = wire.get_u32_le(in_bytes, 16u64)
+    if (flags & (~marrow.CHUNK_SNAPSHOT_FLAG_MASK)) != 0u32 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 12u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hard: u64 = marrow.CHUNK_SNAPSHOT_MAX_BYTES
+    let rm: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+    let empty: [u8; 0] = []
+    let total: i64 = provide { RuntimeWorldRead(bh) } {
+        marrow.WorldRead.chunk_snapshot(dim, cx, cz, flags, mut empty)
+    }
+    let oversized: bool = total > 0i64 && total.to_u64() > hard
+    let want: u64 = if total <= 0i64 || oversized {
+        0u64
+    } else {
+        let tu: u64 = total.to_u64()
+        if tu < rm { tu } else { rm }
+    }
+    if out_cap.to_u64() < 12u64 + want {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let hdr: [u8; 12] = [0u8; 12]
+    wire.put_i64_le(mut hdr, 0u64, total)
+    wire.put_u32_le(mut hdr, 8u64, want.to_u32())
+    if want == 0u64 {
+        return svc_reply_bytes(out_ptr, out_cap, hdr)
+    }
+    if want <= 256u64 {
+        let tmp: [u8; 256] = [0u8; 256]
+        let total2: i64 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.chunk_snapshot(dim, cx, cz, flags, mut tmp[0u64..want])
+        }
+        let copy_n: u64 = if total2 <= 0i64 { 0u64 } else { let t2: u64 = total2.to_u64(); if t2 < want { t2 } else { want } }
+        wire.put_i64_le(mut hdr, 0u64, total2)
+        wire.put_u32_le(mut hdr, 8u64, copy_n.to_u32())
+        return svc_reply_hdr_payload(out_ptr, out_cap, hdr, tmp[0u64..copy_n])
+    }
+    let tmp: Vec<u8> = Vec.filled<u8>(want, 0u8)
+    let total2: i64 = provide { RuntimeWorldRead(bh) } {
+        marrow.WorldRead.chunk_snapshot(dim, cx, cz, flags, mut tmp.view_of_mut())
+    }
+    let copy_n: u64 = if total2 <= 0i64 { 0u64 } else { let t2: u64 = total2.to_u64(); if t2 < want { t2 } else { want } }
+    wire.put_i64_le(mut hdr, 0u64, total2)
+    wire.put_u32_le(mut hdr, 8u64, copy_n.to_u32())
+    svc_reply_hdr_payload(out_ptr, out_cap, hdr, tmp.view_of()[0u64..copy_n])
+}
+
+priv fn svc_wr_chunk_events(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != marrow.CHUNK_EVENTS_REQ_WIRE_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 4u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let after_seq: u64 = wire.get_u64_le(in_bytes, 0u64)
+    let max_u32: u32 = wire.get_u32_le(in_bytes, 8u64)
+    let hard: u64 = marrow.CHUNK_EVENT_RING_CAP.to_u64()
+    let fit_n: u64 = (out_cap.to_u64() - 4u64) / marrow.CHUNK_EVENT_WIRE_BYTES
+    let req0: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+    let req_n: u64 = if req0 < fit_n { req0 } else { fit_n }
+    if req_n == 0u64 {
+        let empty: [marrow.ChunkEvent; 0] = []
+        let _n: u32 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.chunk_events(after_seq, mut empty)
+        }
+        return svc_reply_u32(out_ptr, out_cap, 0u32)
+    }
+    if req_n <= 32u64 {
+        let tmp: [marrow.ChunkEvent; 32] = [marrow.chunk_event_empty(); 32]
+        let n_u32: u32 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.chunk_events(after_seq, mut tmp[0u64..req_n])
+        }
+        let n: u64 = n_u32.to_u64()
+        let total: u64 = 4u64 + n * marrow.CHUNK_EVENT_WIRE_BYTES
+        let out_buf: [u8; 1284] = [0u8; 1284]
+        wire.put_u32_le(mut out_buf, 0u64, n_u32)
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = 4u64 + i * marrow.CHUNK_EVENT_WIRE_BYTES
+            let _ok: bool = marrow.encode_chunk_event(mut out_buf[off..(off + marrow.CHUNK_EVENT_WIRE_BYTES)], tmp[i])
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out_buf[0u64..total])
+    }
+    let tmp: Vec<marrow.ChunkEvent> = Vec.filled<marrow.ChunkEvent>(req_n, marrow.chunk_event_empty())
+    let n_u32: u32 = provide { RuntimeWorldRead(bh) } {
+        marrow.WorldRead.chunk_events(after_seq, mut tmp.view_of_mut())
+    }
+    let n: u64 = n_u32.to_u64()
+    let total: u64 = 4u64 + n * marrow.CHUNK_EVENT_WIRE_BYTES
+    let out_vec: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let ov = out_vec.view_of_mut()
+    wire.put_u32_le(mut ov, 0u64, n_u32)
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = 4u64 + i * marrow.CHUNK_EVENT_WIRE_BYTES
+        let _ok: bool = marrow.encode_chunk_event(mut ov[off..(off + marrow.CHUNK_EVENT_WIRE_BYTES)], tmp[i])
+        i += 1u64
+    }
+    svc_reply_bytes(out_ptr, out_cap, out_vec.view_of())
+}
+
+priv fn svc_wr_loaded_chunks(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != marrow.LOADED_CHUNKS_REQ_WIRE_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 4u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+    let offset: u32 = wire.get_u32_le(in_bytes, 4u64)
+    let max_u32: u32 = wire.get_u32_le(in_bytes, 8u64)
+    let hard: u64 = marrow.LOADED_CHUNKS_MAX_BATCH.to_u64()
+    let fit_n: u64 = (out_cap.to_u64() - 4u64) / marrow.CHUNK_COORD_WIRE_BYTES
+    let req0: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+    let req_n: u64 = if req0 < fit_n { req0 } else { fit_n }
+    if req_n == 0u64 {
+        return svc_reply_u32(out_ptr, out_cap, 0u32)
+    }
+    if req_n <= 64u64 {
+        let tmp: [marrow.ChunkCoord; 64] = [marrow.chunk_coord_empty(); 64]
+        let n_u32: u32 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.loaded_chunks(dim, offset, mut tmp[0u64..req_n])
+        }
+        let n: u64 = n_u32.to_u64()
+        let total: u64 = 4u64 + n * marrow.CHUNK_COORD_WIRE_BYTES
+        let out_buf: [u8; 1028] = [0u8; 1028]
+        wire.put_u32_le(mut out_buf, 0u64, n_u32)
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = 4u64 + i * marrow.CHUNK_COORD_WIRE_BYTES
+            let _ok: bool = marrow.encode_chunk_coord(mut out_buf[off..(off + marrow.CHUNK_COORD_WIRE_BYTES)], tmp[i])
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out_buf[0u64..total])
+    }
+    let tmp: Vec<marrow.ChunkCoord> = Vec.filled<marrow.ChunkCoord>(req_n, marrow.chunk_coord_empty())
+    let n_u32: u32 = provide { RuntimeWorldRead(bh) } {
+        marrow.WorldRead.loaded_chunks(dim, offset, mut tmp.view_of_mut())
+    }
+    let n: u64 = n_u32.to_u64()
+    let total: u64 = 4u64 + n * marrow.CHUNK_COORD_WIRE_BYTES
+    let out_vec: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let ov = out_vec.view_of_mut()
+    wire.put_u32_le(mut ov, 0u64, n_u32)
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = 4u64 + i * marrow.CHUNK_COORD_WIRE_BYTES
+        let _ok: bool = marrow.encode_chunk_coord(mut ov[off..(off + marrow.CHUNK_COORD_WIRE_BYTES)], tmp[i])
+        i += 1u64
+    }
+    svc_reply_bytes(out_ptr, out_cap, out_vec.view_of())
+}

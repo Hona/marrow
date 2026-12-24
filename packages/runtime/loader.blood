@@ -6267,6 +6267,12 @@ priv fn svc_dispatch_world_read(
         svc_wr_block_appearance(bh, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WR_BIOME_TINTS {
         svc_wr_biome_tints(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_CHUNK_SNAPSHOT {
+        svc_wr_chunk_snapshot(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_CHUNK_EVENTS {
+        svc_wr_chunk_events(bh, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_LOADED_CHUNKS {
+        svc_wr_loaded_chunks(bh, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

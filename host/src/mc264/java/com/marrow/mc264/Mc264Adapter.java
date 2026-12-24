@@ -7635,14 +7635,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 return true;
             }
             this.chunkIngestTouched = true;
-            boolean ingested = chunkIngestQueue.writeColumnNow(
+            boolean ingested = chunkIngestQueue.writeColumnNowFlagged(
                 ring,
                 dim,
                 cx,
                 cz,
                 chunk.getMinSectionY(),
                 chunk.getMaxSectionY(),
-                (r, d, sx, sy, sz, gen, playerEdit) -> writeChunkSection(r, sl, chunk, d, sx, sy, sz, gen, playerEdit)
+                (r, d, sx, sy, sz, gen, playerEdit, extraFlags) ->
+                    writeChunkSection(r, sl, chunk, d, sx, sy, sz, gen, playerEdit, extraFlags)
             );
             if (!ingested) {
                 return false;
@@ -7812,7 +7813,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     ad.warnIfChunkQueueOverflowed();
                 }
             } else {
-                ad.chunkIngestQueue.enqueueColumnUnload(dim, pos.x(), pos.z());
+                boolean canFlush = !ad.serverStopping
+                    && ad.runtime.isWorldReadActive()
+                    && ad.chunkIngestQueue.hasPendingColumnSections(dim, pos.x(), pos.z())
+                    && level instanceof ServerLevel sl
+                    && sl.getServer() != null
+                    && Thread.currentThread() == sl.getServer().getRunningThread();
+                OffHeapRegion ring = canFlush ? ad.chunkIngestRingForDrain(true) : null;
+                if (ring != null) {
+                    ad.chunkIngestQueue.flushAndUnloadColumn(
+                        ring, dim, pos.x(), pos.z(), chunk.getMinSectionY(), chunk.getMaxSectionY(),
+                        (r, d, sx, sy, sz, gen, pe, extra) ->
+                            ad.writeChunkSection(r, level, chunk, d, sx, sy, sz, gen, pe, extra)
+                    );
+                } else {
+                    ad.chunkIngestQueue.enqueueColumnUnload(dim, pos.x(), pos.z());
+                }
                 ad.warnIfChunkQueueOverflowed();
             }
         }
@@ -8179,7 +8195,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         ad.chunkIngestTouched = true;
-        ad.chunkIngestQueue.enqueueSection(dimensionId(level), pos.x(), pos.y(), pos.z(), false);
+        ad.chunkIngestQueue.enqueueSection(
+            dimensionId(level), pos.x(), pos.y(), pos.z(), false, ChunkIngestQueue.REASON_LIGHT
+        );
         ad.warnIfChunkQueueOverflowed();
     }
 
@@ -8194,7 +8212,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (level != null && !level.isClientSide()) {
                     ChunkPos pos = lc.getPos();
                     ad.chunkIngestTouched = true;
-                    ad.chunkIngestQueue.enqueueColumnLoad(
+                    ad.chunkIngestQueue.enqueueColumnBiomes(
                         dimensionId(level), pos.x(), pos.z(), lc.getMinSectionY(), lc.getMaxSectionY()
                     );
                 }
@@ -8348,7 +8366,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (!ad.chunkIngestTouched && !ad.runtime.isTerrainIngestActive()) {
             return;
         }
-        ad.chunkIngestQueue.enqueueColumnUnload(dim, pos.x(), pos.z());
+        boolean canFlush = ad.lastClientLevel == level
+            && ad.runtime.isWorldReadActive()
+            && ad.chunkIngestQueue.hasPendingColumnSections(dim, pos.x(), pos.z());
+        OffHeapRegion ring = canFlush ? ad.chunkIngestRingForDrain(true) : null;
+        if (ring != null) {
+            Level commonLevel = asLevel(level);
+            ad.chunkIngestQueue.flushAndUnloadColumn(
+                ring, dim, pos.x(), pos.z(), chunk.getMinSectionY(), chunk.getMaxSectionY(),
+                (r, d, sx, sy, sz, gen, pe, extra) ->
+                    ad.writeChunkSection(r, commonLevel, chunk, d, sx, sy, sz, gen, pe, extra)
+            );
+        } else {
+            ad.chunkIngestQueue.enqueueColumnUnload(dim, pos.x(), pos.z());
+        }
         ad.warnIfChunkQueueOverflowed();
     }
 
@@ -8359,7 +8390,29 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (cache.getLevel() instanceof ClientLevel level) {
             ad.chunkIngestTouched = true;
-            ad.chunkIngestQueue.enqueueSection(dimensionId(asLevel(level)), pos.x(), pos.y(), pos.z(), false);
+            ad.chunkIngestQueue.enqueueSection(
+                dimensionId(asLevel(level)), pos.x(), pos.y(), pos.z(), false, ChunkIngestQueue.REASON_LIGHT
+            );
+            ad.warnIfChunkQueueOverflowed();
+        }
+    }
+
+    /** Queues a biome-only refresh after {@code ClientChunkCache.replaceBiomes(int, int, FriendlyByteBuf)}. */
+    public static void onClientBiomesReplaced(ClientChunkCache cache, int cx, int cz) {
+        Mc264Adapter ad = active;
+        if (ad == null || cache == null || !ad.shouldEnqueueChunkIngest() || !ad.isClientChunkOwner()) {
+            return;
+        }
+        if (cache.getLevel() instanceof ClientLevel level) {
+            Level commonLevel = asLevel(level);
+            LevelChunk chunk = commonLevel.getChunkSource().getChunkNow(cx, cz);
+            if (chunk == null || chunk.isEmpty()) {
+                return;
+            }
+            ad.chunkIngestTouched = true;
+            ad.chunkIngestQueue.enqueueColumnBiomes(
+                dimensionId(commonLevel), cx, cz, chunk.getMinSectionY(), chunk.getMaxSectionY()
+            );
             ad.warnIfChunkQueueOverflowed();
         }
     }
@@ -8449,17 +8502,17 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 anchors = list;
             }
         }
-        chunkIngestQueue.drain(
+        chunkIngestQueue.drainFlagged(
             ring,
             ChunkIngestQueue.DEFAULT_MAX_UNLOADS_PER_DRAIN,
             ChunkIngestQueue.DEFAULT_MAX_SECTIONS_PER_DRAIN,
             anchors,
-            (r, dim, sx, sy, sz, gen, playerEdit) -> {
+            (r, dim, sx, sy, sz, gen, playerEdit, extraFlags) -> {
                 ServerLevel level = levelForDim(dim);
                 if (level == null) {
                     return ChunkIngestQueue.WriteOutcome.SKIP;
                 }
-                return writeLevelSection(r, level, dim, sx, sy, sz, gen, playerEdit);
+                return writeLevelSection(r, level, dim, sx, sy, sz, gen, playerEdit, extraFlags);
             }
         );
         warnIfChunkMirrorBudgetHit();
@@ -8495,16 +8548,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             BlockPos bp = mc.player.blockPosition();
             anchors = List.of(new ChunkIngestQueue.Anchor(activeDim, bp.getX() >> 4, bp.getZ() >> 4));
         }
-        chunkIngestQueue.drain(
+        chunkIngestQueue.drainFlagged(
             ring,
             ChunkIngestQueue.DEFAULT_MAX_UNLOADS_PER_DRAIN,
             ChunkIngestQueue.DEFAULT_MAX_SECTIONS_PER_DRAIN,
             anchors,
-            (r, dim, sx, sy, sz, gen, playerEdit) -> {
+            (r, dim, sx, sy, sz, gen, playerEdit, extraFlags) -> {
                 if (dim != activeDim) {
                     return ChunkIngestQueue.WriteOutcome.SKIP;
                 }
-                return writeLevelSection(r, level, dim, sx, sy, sz, gen, playerEdit);
+                return writeLevelSection(r, level, dim, sx, sy, sz, gen, playerEdit, extraFlags);
             }
         );
         warnIfChunkMirrorBudgetHit();
@@ -8518,10 +8571,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         int sy,
         int sz,
         int generation,
-        boolean playerEdit
+        boolean playerEdit,
+        int extraFlags
     ) {
         LevelChunk chunk = level.getChunkSource().getChunkNow(sx, sz);
-        return writeChunkSection(ring, level, chunk, dim, sx, sy, sz, generation, playerEdit);
+        return writeChunkSection(ring, level, chunk, dim, sx, sy, sz, generation, playerEdit, extraFlags);
     }
 
     private ChunkIngestQueue.WriteOutcome writeChunkSection(
@@ -8533,7 +8587,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         int sy,
         int sz,
         int generation,
-        boolean playerEdit
+        boolean playerEdit,
+        int extraFlags
     ) {
         if (chunk == null || chunk.isEmpty()) {
             return ChunkIngestQueue.WriteOutcome.SKIP;
@@ -8640,7 +8695,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (section.hasOnlyAir()) {
             ok = chunkEncoder.writeUniformIfFits(
                 ring, dim, sx, sy, sz, generation, playerEdit, 0,
-                skyFill, blockFill, skyArr, blockArr, biomes
+                skyFill, blockFill, skyArr, blockArr, biomes, extraFlags
             );
         } else {
             PalettedContainer<BlockState> states = section.getStates();
@@ -8678,7 +8733,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ok = chunkEncoder.encodeAndWriteIfFits(
                 ring, dim, sx, sy, sz, generation, playerEdit, dst,
-                skyFill, blockFill, skyArr, blockArr, biomes
+                skyFill, blockFill, skyArr, blockArr, biomes, extraFlags
             );
         }
         return ok ? ChunkIngestQueue.WriteOutcome.WRITTEN : ChunkIngestQueue.WriteOutcome.RING_FULL;

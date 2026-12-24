@@ -324,8 +324,11 @@ priv const ING_FLAG_SKY_ARR: u16 = 1u16 << 1u16
 priv const ING_FLAG_BLK_ARR: u16 = 1u16 << 2u16
 priv const ING_FLAG_LEGACY_MSB: u16 = 1u16 << 3u16
 priv const ING_FLAG_BIOMES: u16 = 1u16 << 12u16
-priv const ING_FLAG_RESERVED: u16 = 0xE000u16
-priv const ING_UNLOAD_FORBIDDEN: u16 = ING_FLAG_SKY_ARR | ING_FLAG_BLK_ARR | ING_FLAG_LEGACY_MSB | ING_FLAG_BIOMES
+priv const ING_FLAG_REASON_LIGHT_ONLY: u16 = 1u16 << 13u16
+priv const ING_FLAG_REASON_BIOME_ONLY: u16 = 1u16 << 14u16
+priv const ING_FLAG_COLUMN_END: u16 = 1u16 << 15u16
+priv const ING_FLAG_RESERVED: u16 = 0x0000u16
+priv const ING_UNLOAD_FORBIDDEN: u16 = ING_FLAG_SKY_ARR | ING_FLAG_BLK_ARR | ING_FLAG_LEGACY_MSB | ING_FLAG_BIOMES | ING_FLAG_REASON_LIGHT_ONLY | ING_FLAG_REASON_BIOME_ONLY | ING_FLAG_COLUMN_END
 
 priv fn ing_align8(n: u64) -> u64 {
     (n + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
@@ -565,15 +568,8 @@ priv fn ing_apply_record(
         return ing_result(ING_OUT_APPLIED, dim, sx, sy, sz, zk)
     }
     if op_mode == ING_OP_UNLOAD_COL {
-        let cy: i32 = -64i32
-        while cy <= 64i32 {
-            if world_mirror.section_count(cm) == 0u64 {
-                break
-            }
-            if world_mirror.unload_section(mut cm, dim, sx, cy, sz) {
-                last_dropped = .None
-            }
-            cy += 1i32
+        if world_mirror.unload_column(mut cm, dim, sx, sz) is .Some(_) {
+            last_dropped = .None
         }
         return ing_result(ING_OUT_APPLIED, dim, sx, sy, sz, zk)
     }
@@ -8563,6 +8559,11 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         b_init_sl[0u64].sim.world_identity = marrow.world_identity_empty()
         b_init_sl[0u64].sim.dim_names.clear()
         rt_appearance_reset_sim(mut b_init_sl[0u64])
+        rt_chunk_events_reset(mut b_init_sl[0u64].chunk_events)
+        b_init_sl[0u64].sim.chunk_events = marrow.SimChunkEventRing.new()
+        b_init_sl[0u64].sim.chunk_gens.clear()
+        b_init_sl[0u64].sim.chunk_next_gen = 0u32
+        b_init_sl[0u64].sim.evicting_chunks.clear()
         rt_box_put<HostBridge>(init_bh, move b_init_bx)
     }
     sync_bridge_for_bmod_init(core_sl56[0u64])
@@ -8927,6 +8928,11 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].sim.world_identity = marrow.world_identity_empty()
     b_sl62[0u64].sim.dim_names.clear()
     rt_appearance_reset_sim(mut b_sl62[0u64])
+    rt_chunk_events_reset(mut b_sl62[0u64].chunk_events)
+    b_sl62[0u64].sim.chunk_events = marrow.SimChunkEventRing.new()
+    b_sl62[0u64].sim.chunk_gens.clear()
+    b_sl62[0u64].sim.chunk_next_gen = 0u32
+    b_sl62[0u64].sim.evicting_chunks.clear()
     b_sl62[0u64].hud_mirror_ring_addr = 0u64
     b_sl62[0u64].hud_mirror_ring_len = 0u64
     b_sl62[0u64].hud_mirror_ring_cfg = ""
@@ -9193,7 +9199,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                             anchors_loaded = true
                         }
                     }
-                    let _drained_chunks: u32 = drain_chunk_ingest_ring_inner(
+                    let _drained_chunks: u32 = rt_drain_chunk_ingest_for_dispatch(
                         mut core.world_mirror.chunks,
                         ingest_addr,
                         ingest_batch,
@@ -10020,6 +10026,10 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         }
         let _bn_idle: u64 = rt_flush_pending_bulk_net(mut b_log_sl[0u64])
         rt_box_put<HostBridge>(bh, move b_log_bx)
+    }
+
+    if (hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CLIENT_TICK) && bh != 0u64 {
+        rt_chunk_events_on_tick_end(bh, hook_bit == wire.HOOK_SERVER_TICK, (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32)
     }
 
     if (hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CLIENT_TICK)

@@ -4246,6 +4246,175 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         done.to_u32()
     }
+    fn chunk_snapshot(dim: i32, cx: i32, cz: i32, flags: u32, mut out: [u8]) -> i64 {
+        bmod_call_chunk_snapshot(ctx, dim, cx, cz, flags, mut out)
+    }
+    fn chunk_events(after_seq: u64, mut out: [ChunkEvent]) -> u32 {
+        bmod_call_chunk_events(ctx, after_seq, mut out)
+    }
+    fn loaded_chunks(dim: i32, offset: u32, mut out: [ChunkCoord]) -> u32 {
+        bmod_call_loaded_chunks(ctx, dim, offset, mut out)
+    }
+}
+
+priv fn bmod_call_chunk_snapshot(
+    ctx: VtableCallCtx,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    flags: u32,
+    mut out: [u8],
+) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || (flags & (~CHUNK_SNAPSHOT_FLAG_MASK)) != 0u32 {
+        return -1i64
+    }
+    let hard: u64 = CHUNK_SNAPSHOT_MAX_BYTES
+    let capped: u64 = if out.len() < hard { out.len() } else { hard }
+    let max_bytes: u64 = bmod_clamp_items(capped, CHUNK_SNAPSHOT_RESP_HDR_BYTES, 1u64)
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, cx)
+    wire.put_i32_le(mut req, 8u64, cz)
+    wire.put_u32_le(mut req, 12u64, flags)
+    wire.put_u32_le(mut req, 16u64, max_bytes.to_u32())
+    let need: u64 = CHUNK_SNAPSHOT_RESP_HDR_BYTES + max_bytes
+    if max_bytes <= 256u64 {
+        let resp: [u8; 268] = [0u8; 268]
+        bmod_poison_read_i64_hdr(mut resp[0u64..12u64])
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CHUNK_SNAPSHOT, req, mut resp[0u64..need]) else {
+            return -1i64
+        }
+        if n >= 8u64 {
+            let raw_total: i64 = wire.get_i64_le(resp, 0u64)
+            if raw_total > hard.to_i64() || raw_total < -1i64 {
+                return -1i64
+            }
+        }
+        return bmod_decode_read_i64_slice(resp[0u64..n], mut out, max_bytes, -1i64, hard)
+    }
+    let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    bmod_poison_read_i64_hdr(mut resp.view_of_mut())
+    let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CHUNK_SNAPSHOT, req, mut resp.view_of_mut()) else {
+        return -1i64
+    }
+    if n >= 8u64 {
+        let raw_total: i64 = wire.get_i64_le(resp.view_of(), 0u64)
+        if raw_total > hard.to_i64() || raw_total < -1i64 {
+            return -1i64
+        }
+    }
+    bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out, max_bytes, -1i64, hard)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_decode_chunk_event_list(src: [u8], max_out: u64, mut out: [ChunkEvent]) -> u32 {
+    let .Some(raw_count) = decode_u32_resp(src) else { return 0u32 }
+    let count: u64 = raw_count.to_u64()
+    let lim: u64 = if max_out < out.len() { max_out } else { out.len() }
+    let avail: u64 = if src.len() >= 4u64 { (src.len() - 4u64) / CHUNK_EVENT_WIRE_BYTES } else { 0u64 }
+    if count > lim || count > avail {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = 4u64 + i * CHUNK_EVENT_WIRE_BYTES
+        let .Some(ev) = decode_chunk_event(src[off..(off + CHUNK_EVENT_WIRE_BYTES)]) else {
+            return 0u32
+        }
+        out[i] = ev
+        i += 1u64
+    }
+    count.to_u32()
+}
+
+priv fn bmod_call_chunk_events(
+    ctx: VtableCallCtx,
+    after_seq: u64,
+    mut out: [ChunkEvent],
+) -> u32 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+        return 0u32
+    }
+    let hard: u64 = CHUNK_EVENT_RING_CAP.to_u64()
+    let capped: u64 = if out.len() < hard { out.len() } else { hard }
+    let max_out: u64 = bmod_clamp_items(capped, 4u64, CHUNK_EVENT_WIRE_BYTES)
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut req, 0u64, after_seq)
+    wire.put_u32_le(mut req, 8u64, max_out.to_u32())
+    if max_out == 0u64 {
+        // Still invoke the host so polling with an empty slice arms the unloading grace list.
+        let resp0: [u8; 4] = [0u8; 4]
+        let _r: Option<u64> = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CHUNK_EVENTS, req, mut resp0)
+        return 0u32
+    }
+    let need: u64 = 4u64 + max_out * CHUNK_EVENT_WIRE_BYTES
+    if max_out <= 32u64 {
+        let resp: [u8; 1284] = [0u8; 1284]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CHUNK_EVENTS, req, mut resp[0u64..need]) else {
+            return 0u32
+        }
+        return bmod_decode_chunk_event_list(resp[0u64..n], max_out, mut out)
+    }
+    let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_CHUNK_EVENTS, req, mut resp.view_of_mut()) else {
+        return 0u32
+    }
+    bmod_decode_chunk_event_list(resp.view_of()[0u64..n], max_out, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_decode_chunk_coord_list(src: [u8], max_out: u64, mut out: [ChunkCoord]) -> u32 {
+    let .Some(raw_count) = decode_u32_resp(src) else { return 0u32 }
+    let count: u64 = raw_count.to_u64()
+    let lim: u64 = if max_out < out.len() { max_out } else { out.len() }
+    let avail: u64 = if src.len() >= 4u64 { (src.len() - 4u64) / CHUNK_COORD_WIRE_BYTES } else { 0u64 }
+    if count > lim || count > avail {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = 4u64 + i * CHUNK_COORD_WIRE_BYTES
+        let .Some(c) = decode_chunk_coord(src[off..(off + CHUNK_COORD_WIRE_BYTES)]) else {
+            return 0u32
+        }
+        out[i] = c
+        i += 1u64
+    }
+    count.to_u32()
+}
+
+priv fn bmod_call_loaded_chunks(
+    ctx: VtableCallCtx,
+    dim: i32,
+    offset: u32,
+    mut out: [ChunkCoord],
+) -> u32 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || out.len() == 0u64 {
+        return 0u32
+    }
+    let hard: u64 = LOADED_CHUNKS_MAX_BATCH.to_u64()
+    let capped: u64 = if out.len() < hard { out.len() } else { hard }
+    let max_out: u64 = bmod_clamp_items(capped, 4u64, CHUNK_COORD_WIRE_BYTES)
+    if max_out == 0u64 {
+        return 0u32
+    }
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_u32_le(mut req, 4u64, offset)
+    wire.put_u32_le(mut req, 8u64, max_out.to_u32())
+    let need: u64 = 4u64 + max_out * CHUNK_COORD_WIRE_BYTES
+    if max_out <= 64u64 {
+        let resp: [u8; 1028] = [0u8; 1028]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_LOADED_CHUNKS, req, mut resp[0u64..need]) else {
+            return 0u32
+        }
+        return bmod_decode_chunk_coord_list(resp[0u64..n], max_out, mut out)
+    }
+    let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_LOADED_CHUNKS, req, mut resp.view_of_mut()) else {
+        return 0u32
+    }
+    bmod_decode_chunk_coord_list(resp.view_of()[0u64..n], max_out, mut out)
 }
 
 @budget(max_heap_allocs: 0)

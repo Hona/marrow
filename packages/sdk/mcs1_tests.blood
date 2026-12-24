@@ -1,0 +1,473 @@
+namespace marrow
+
+priv fn mcs1_t_push_bytes(mut v: Vec<u8>, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        v.push(src[i])
+        i += 1u64
+    }
+}
+
+priv fn mcs1_t_push_u16(mut v: Vec<u8>, x: u16) {
+    let b: [u8; 2] = [0u8; 2]
+    wire.put_u16_le(mut b, 0u64, x)
+    mcs1_t_push_bytes(mut v, b)
+}
+
+priv fn mcs1_t_push_u32(mut v: Vec<u8>, x: u32) {
+    let b: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut b, 0u64, x)
+    mcs1_t_push_bytes(mut v, b)
+}
+
+priv fn mcs1_t_build_all_modes() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let hdr: [u8; 32] = [0u8; 32]
+    let flags: u16 = MCS1_FLAG_FROM_LOADED | MCS1_FLAG_LIGHT_CORRECT | MCS1_FLAG_UNLOADING
+    assert wire.mcs1_write_header(
+        mut hdr, flags, -1i32, -7i32, 12i32, -4i16, 5u16,
+        MCS1_STATUS_FULL, MCS1_ACCURACY_EXACT_LOADED, 0x0001_0203u32,
+    )
+    mcs1_t_push_bytes(mut out, hdr)
+
+    // Section 0 (sy=-4): UNIFORM, state > 65535, uniform light fills, uniform biome.
+    let s0: [u8; 8] = [0u8; 8]
+    assert wire.mcs1_write_section_header(
+        mut s0, -4i16, MCS1_MODE_UNIFORM, MCS1_SEC_HAS_BIOMES | MCS1_SEC_UNIFORM_BIOME, 15u8, 3u8, 1u16,
+    )
+    mcs1_t_push_bytes(mut out, s0)
+    mcs1_t_push_u32(mut out, 0x0002_3456u32)
+    mcs1_t_push_u32(mut out, 42u32)
+
+    // Section 1 (sy=-2, sparse gap): PAL4 (len=5), states > 65535, inline sky+block light, 64 biomes.
+    let s1: [u8; 8] = [0u8; 8]
+    assert wire.mcs1_write_section_header(
+        mut s1, -2i16, MCS1_MODE_PAL4, MCS1_SEC_HAS_SKY | MCS1_SEC_HAS_BLOCK | MCS1_SEC_HAS_BIOMES, 0u8, 0u8, 5u16,
+    )
+    mcs1_t_push_bytes(mut out, s1)
+    let p4: [u32; 5] = [0u32, 70000u32, 131073u32, 0x00AB_CDEFu32, 0xFFFF_FFFEu32]
+    let pi: u64 = 0u64
+    while pi < 5u64 {
+        mcs1_t_push_u32(mut out, p4[pi])
+        pi += 1u64
+    }
+    let i: u64 = 0u64
+    while i < 2048u64 {
+        let lo: u8 = ((i * 2u64) % 5u64).to_u8()
+        let hi: u8 = ((i * 2u64 + 1u64) % 5u64).to_u8()
+        out.push(lo | (hi << 4u8))
+        i += 1u64
+    }
+    let li: u64 = 0u64
+    while li < 2048u64 {
+        let lo: u8 = ((li * 2u64) & 15u64).to_u8()
+        let hi: u8 = ((li * 2u64 + 3u64) & 15u64).to_u8()
+        out.push(lo | (hi << 4u8))
+        li += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < 2048u64 {
+        let lo: u8 = ((bi + 1u64) & 15u64).to_u8()
+        let hi: u8 = ((bi + 9u64) & 15u64).to_u8()
+        out.push(lo | (hi << 4u8))
+        bi += 1u64
+    }
+    let qi: u64 = 0u64
+    while qi < 64u64 {
+        mcs1_t_push_u32(mut out, (1000u64 + qi).to_u32())
+        qi += 1u64
+    }
+
+    // Section 2 (sy=0): PAL8 (len=20), no light arrays, no biomes.
+    let s2: [u8; 8] = [0u8; 8]
+    assert wire.mcs1_write_section_header(mut s2, 0i16, MCS1_MODE_PAL8, 0u8, 7u8, 2u8, 20u16)
+    mcs1_t_push_bytes(mut out, s2)
+    let p8i: u64 = 0u64
+    while p8i < 20u64 {
+        mcs1_t_push_u32(mut out, (80000u64 + p8i * 17u64).to_u32())
+        p8i += 1u64
+    }
+    let k8: u64 = 0u64
+    while k8 < 4096u64 {
+        out.push((k8 % 20u64).to_u8())
+        k8 += 1u64
+    }
+
+    // Section 3 (sy=5): PAL16 (len=300), states > 65535, uniform biome.
+    let s3: [u8; 8] = [0u8; 8]
+    assert wire.mcs1_write_section_header(
+        mut s3, 5i16, MCS1_MODE_PAL16, MCS1_SEC_HAS_BIOMES | MCS1_SEC_UNIFORM_BIOME, 0u8, 14u8, 300u16,
+    )
+    mcs1_t_push_bytes(mut out, s3)
+    let p16i: u64 = 0u64
+    while p16i < 300u64 {
+        mcs1_t_push_u32(mut out, (200000u64 + p16i).to_u32())
+        p16i += 1u64
+    }
+    let k16: u64 = 0u64
+    while k16 < 4096u64 {
+        mcs1_t_push_u16(mut out, (k16 % 300u64).to_u16())
+        k16 += 1u64
+    }
+    mcs1_t_push_u32(mut out, 0x0001_0007u32)
+
+    // Section 4 (sy=19): RAW_U32 (palette_len=0), states > 65535, no biomes.
+    let s4: [u8; 8] = [0u8; 8]
+    assert wire.mcs1_write_section_header(mut s4, 19i16, MCS1_MODE_RAW_U32, 0u8, 15u8, 0u8, 0u16)
+    mcs1_t_push_bytes(mut out, s4)
+    let kr: u64 = 0u64
+    while kr < 4096u64 {
+        mcs1_t_push_u32(mut out, (0x0010_0000u64 + kr * 3u64).to_u32())
+        kr += 1u64
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcs1_t_verify_zero_alloc(
+    buf: [u8],
+    mut states_out: [u32],
+    mut sky_out: [u8],
+    mut blk_out: [u8],
+    mut bio_out: [u32],
+    mut filt_out: [u8],
+) -> bool {
+    let .Ok(r) = Mcs1Reader.open(buf) else { return false }
+    if r.header.version != 1u16
+        || !r.header.is_unloading()
+        || !r.header.is_light_correct()
+        || !r.header.is_from_loaded()
+        || r.header.dim != -1i32
+        || r.header.cx != -7i32
+        || r.header.cz != 12i32
+        || r.header.min_section_y != -4i16
+        || r.header.section_count != 5u16
+        || r.header.status != MCS1_STATUS_FULL
+        || r.header.accuracy != MCS1_ACCURACY_EXACT_LOADED
+        || r.header.generation != 0x0001_0203u32
+        || r.remaining() != 5u16
+    {
+        return false
+    }
+
+    // Section 0: UNIFORM
+    let .Ok(.Some(s0)) = r.next_section(buf) else { return false }
+    if s0.sy != -4i16 || !s0.is_uniform() || !s0.is_uniform_biome() { return false }
+    if s0.state_at(buf, 15u32, 15u32, 15u32) != .Some(0x0002_3456u32) { return false }
+    if s0.state_at(buf, 16u32, 0u32, 0u32) is .Some(_) { return false }
+    if !s0.unpack_states(buf, mut states_out) || states_out[4095u64] != 0x0002_3456u32 { return false }
+    if s0.sky_light_at(buf, 3u32, 4u32, 5u32) != 15u8 || s0.block_light_at(buf, 3u32, 4u32, 5u32) != 3u8 { return false }
+    if !s0.copy_sky_light(buf, mut sky_out) || sky_out[0u64] != 0xFFu8 { return false }
+    if !s0.copy_block_light(buf, mut blk_out) || blk_out[2047u64] != 0x33u8 { return false }
+    if s0.biome_at(buf, 12u32, 8u32, 4u32) != .Some(42u32) { return false }
+    if !s0.copy_biomes(buf, mut bio_out) || bio_out[63u64] != 42u32 { return false }
+
+    // Section 1: PAL4 + light arrays + 64 biomes
+    let .Ok(.Some(s1)) = r.next_section(buf) else { return false }
+    if s1.sy != -2i16 || s1.mode != MCS1_MODE_PAL4 || !s1.has_sky_array() || !s1.has_block_array() { return false }
+    let p4: [u32; 5] = [0u32, 70000u32, 131073u32, 0x00AB_CDEFu32, 0xFFFF_FFFEu32]
+    // YZX: (ly=2, lz=3, lx=5) -> (2*16+3)*16+5 = 565, 565 % 5 = 0; lx=4 -> 564 % 5 = 4
+    if s1.state_at(buf, 4u32, 2u32, 3u32) != .Some(0xFFFF_FFFEu32) { return false }
+    if s1.state_at(buf, 5u32, 2u32, 3u32) != .Some(0u32) { return false }
+    if !s1.unpack_states(buf, mut states_out) { return false }
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        if states_out[i] != p4[i % 5u64] { return false }
+        i += 1u64
+    }
+    if s1.sky_light_at_idx(buf, 0u32) != 0u8 || s1.sky_light_at_idx(buf, 1u32) != 3u8 { return false }
+    if s1.block_light_at_idx(buf, 0u32) != 1u8 || s1.block_light_at_idx(buf, 1u32) != 9u8 { return false }
+    if !s1.copy_sky_light(buf, mut sky_out) || !s1.copy_block_light(buf, mut blk_out) { return false }
+    if s1.biome_at_quart(buf, 1u32, 2u32, 3u32) != .Some(1000u32 + (2u32 * 16u32 + 3u32 * 4u32 + 1u32)) { return false }
+    if s1.biome_at(buf, 7u32, 11u32, 15u32) != .Some(1000u32 + (2u32 * 16u32 + 3u32 * 4u32 + 1u32)) { return false }
+    if !s1.copy_biomes(buf, mut bio_out) || bio_out[63u64] != 1063u32 { return false }
+
+    // Section 2: PAL8, no biomes
+    let .Ok(.Some(s2)) = r.next_section(buf) else { return false }
+    if s2.sy != 0i16 || s2.mode != MCS1_MODE_PAL8 || s2.has_biomes() { return false }
+    if s2.biome_at_quart_idx(buf, 0u32) is .Some(_) { return false }
+    if s2.copy_biomes(buf, mut bio_out) { return false }
+    if s2.state_at_idx(buf, 19u32) != .Some(80000u32 + 19u32 * 17u32) { return false }
+    if !s2.unpack_states(buf, mut states_out) || states_out[4095u64] != 80000u32 + (4095u32 % 20u32) * 17u32 { return false }
+
+    // Section 3: PAL16
+    let .Ok(.Some(s3)) = r.next_section(buf) else { return false }
+    if s3.sy != 5i16 || s3.mode != MCS1_MODE_PAL16 { return false }
+    if s3.state_at_idx(buf, 299u32) != .Some(200299u32) { return false }
+    if !s3.unpack_states(buf, mut states_out) || states_out[4095u64] != 200000u32 + (4095u32 % 300u32) { return false }
+    if s3.biome_at_quart(buf, 3u32, 3u32, 3u32) != .Some(0x0001_0007u32) { return false }
+
+    // Section 4: RAW_U32
+    let .Ok(.Some(s4)) = r.next_section(buf) else { return false }
+    if s4.sy != 19i16 || s4.mode != MCS1_MODE_RAW_U32 || s4.palette_len != 0u16 { return false }
+    if s4.state_at_idx(buf, 4095u32) != .Some(0x0010_0000u32 + 4095u32 * 3u32) { return false }
+    if !s4.unpack_states(buf, mut states_out) || states_out[123u64] != 0x0010_0000u32 + 369u32 { return false }
+
+    if r.next_section(buf) != .Ok(.None) || r.remaining() != 0u16 { return false }
+    if r.find_section(buf, -3i16) is .Some(_) { return false }
+    if r.find_section(buf, 5i16) != .Some(s3) { return false }
+    if r.section_at(buf, 4u16) != .Ok(s4) { return false }
+    if r.section_at(buf, 5u16) != .Err(.SectionOutOfRange) { return false }
+    r.reset()
+    if r.remaining() != 5u16 { return false }
+
+    // Zero-alloc filter stripping light and biomes.
+    let flen: i64 = wire.mcs1_filter_into(buf, true, true, 0u16, mut filt_out)
+    if flen <= 0i64 || flen.to_u64() >= buf.len() { return false }
+    let .Ok(rf) = Mcs1Reader.open(filt_out[0u64..flen.to_u64()]) else { return false }
+    if rf.header.is_light_correct() || !rf.header.is_unloading() { return false }
+    let .Some(fs1) = rf.find_section(filt_out[0u64..flen.to_u64()], -2i16) else { return false }
+    if fs1.has_sky_array() || fs1.has_block_array() || fs1.has_biomes() { return false }
+    if fs1.state_at(filt_out[0u64..flen.to_u64()], 4u32, 2u32, 3u32) != .Some(0xFFFF_FFFEu32) { return false }
+
+    // Zero-alloc ChunkEvent and ChunkCoord codecs.
+    let ev: ChunkEvent = ChunkEvent {
+        seq: 99u64, section_mask: 0x00FF_FFFFu64, dim: -1i32, cx: -12i32, cz: 34i32,
+        kind_mask: CHUNK_EVENT_LOAD | CHUNK_EVENT_LIGHT | CHUNK_EVENT_BIOME,
+        min_section_y: -4i16, generation: 77u32, reserved: 0u32,
+    }
+    let eb: [u8; 40] = [0u8; 40]
+    if !encode_chunk_event(mut eb, ev) || decode_chunk_event(eb) != .Some(ev) { return false }
+    let cc: ChunkCoord = ChunkCoord { cx: -5i32, cz: 8i32, generation: 11u32, section_count: 24u16, flags: 0u16 }
+    let cb: [u8; 16] = [0u8; 16]
+    if !encode_chunk_coord(mut cb, cc) || decode_chunk_coord(cb) != .Some(cc) { return false }
+    true
+}
+
+test "issue_361_mcs1_reader_all_five_modes_and_zero_alloc" {
+    let buf: Vec<u8> = mcs1_t_build_all_modes()
+    let states_out: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let sky_out: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let blk_out: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let bio_out: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
+    let filt_out: Vec<u8> = Vec.filled<u8>(buf.len(), 0u8)
+    assert mcs1_t_verify_zero_alloc(
+        buf.view_of(),
+        mut states_out.view_of_mut(),
+        mut sky_out.view_of_mut(),
+        mut blk_out.view_of_mut(),
+        mut bio_out.view_of_mut(),
+        mut filt_out.view_of_mut(),
+    )
+
+    // Empty 0-section snapshot is valid.
+    let h0: [u8; 32] = [0u8; 32]
+    assert wire.mcs1_write_header(mut h0, 0u16, 0i32, 0i32, 0i32, 0i16, 0u16, 0u8, MCS1_ACCURACY_BASE_NOISE, 1u32)
+    let .Ok(r0) = Mcs1Reader.open(h0) else { assert false; return }
+    assert r0.header.section_count == 0u16 && r0.remaining() == 0u16
+    assert r0.next_section(h0) == .Ok(.None)
+
+    // Reject bad ChunkEvent kind_mask and reserved.
+    let bad_ev: ChunkEvent = ChunkEvent {
+        seq: 1u64, section_mask: 1u64, dim: 0i32, cx: 0i32, cz: 0i32,
+        kind_mask: 0x0020u16, min_section_y: 0i16, generation: 1u32, reserved: 0u32,
+    }
+    let eb: [u8; 40] = [0u8; 40]
+    assert !encode_chunk_event(mut eb, bad_ev)
+    bad_ev.kind_mask = CHUNK_EVENT_LOAD
+    bad_ev.reserved = 1u32
+    assert !encode_chunk_event(mut eb, bad_ev)
+    wire.put_u32_le(mut eb, 36u64, 1u32)
+    assert decode_chunk_event(eb) is .None
+    assert decode_chunk_event(eb[0u64..39u64]) is .None
+    assert decode_chunk_coord(eb[0u64..15u64]) is .None
+}
+
+test "issue_361_mcs1_reader_rejects_malformed_truncated_and_oob_palette" {
+    let good: Vec<u8> = mcs1_t_build_all_modes()
+    // Header truncations 0..31.
+    let cut: u64 = 0u64
+    while cut < 32u64 {
+        assert Mcs1Reader.open(good.view_of()[0u64..cut]) == .Err(.Truncated)
+        cut += 1u64
+    }
+    // Truncated at end - 1 and inside section 0.
+    assert Mcs1Reader.open(good.view_of()[0u64..35u64]) == .Err(.Truncated)
+    assert Mcs1Reader.open(good.view_of()[0u64..43u64]) == .Err(.Truncated)
+    assert Mcs1Reader.open(good.view_of()[0u64..(good.len() - 1u64)]) == .Err(.Truncated)
+
+    // Trailing byte.
+    let trail: Vec<u8> = good.slice(0u64, good.len())
+    trail.push(0u8)
+    assert Mcs1Reader.open(trail.view_of()) == .Err(.TrailingBytes)
+
+    // Header field errors.
+    let h: [u8; 32] = [0u8; 32]
+    assert wire.mcs1_write_header(mut h, 0u16, 0i32, 0i32, 0i32, 0i16, 0u16, 0u8, 0u8, 1u32)
+    let m: [u8; 32] = h
+    m[0u64] = 0u8
+    assert Mcs1Reader.open(m) == .Err(.BadMagic)
+    m = h; wire.put_u16_le(mut m, 4u64, 2u16)
+    assert Mcs1Reader.open(m) == .Err(.UnsupportedVersion)
+    m = h; wire.put_u16_le(mut m, 6u64, 0x0100u16)
+    assert Mcs1Reader.open(m) == .Err(.InvalidFlags)
+    m = h; wire.put_u16_le(mut m, 22u64, 257u16)
+    assert Mcs1Reader.open(m) == .Err(.TooManySections)
+    m = h; m[25u64] = 4u8
+    assert Mcs1Reader.open(m) == .Err(.InvalidAccuracy)
+    m = h; wire.put_u16_le(mut m, 26u64, 1u16)
+    assert Mcs1Reader.open(m) == .Err(.InvalidReserved)
+
+    // Section header errors (1-section uniform buffer = 32 + 8 + 4 = 44 B).
+    let base: [u8; 44] = [0u8; 44]
+    assert wire.mcs1_write_header(mut base[0u64..32u64], 0u16, 0i32, 0i32, 0i32, 0i16, 1u16, 10u8, 0u8, 1u32)
+    assert wire.mcs1_write_section_header(mut base[32u64..40u64], 0i16, MCS1_MODE_UNIFORM, 0u8, 0u8, 0u8, 1u16)
+    assert Mcs1Reader.open(base) is .Ok(_)
+
+    let sb: [u8; 44] = base
+    sb[34u64] = 5u8
+    assert Mcs1Reader.open(sb) == .Err(.InvalidMode)
+    sb = base; sb[35u64] = 0x10u8
+    assert Mcs1Reader.open(sb) == .Err(.InvalidSectionFlags)
+    sb = base; sb[35u64] = MCS1_SEC_UNIFORM_BIOME
+    assert Mcs1Reader.open(sb) == .Err(.InvalidSectionFlags)
+    sb = base; sb[36u64] = 16u8
+    assert Mcs1Reader.open(sb) == .Err(.InvalidLightFill)
+    sb = base; sb[37u64] = 16u8
+    assert Mcs1Reader.open(sb) == .Err(.InvalidLightFill)
+    sb = base; wire.put_u16_le(mut sb, 38u64, 0u16)
+    assert Mcs1Reader.open(sb) == .Err(.InvalidPaletteLen)
+    sb = base; wire.put_u16_le(mut sb, 38u64, 2u16)
+    assert Mcs1Reader.open(sb) == .Err(.InvalidPaletteLen)
+    sb = base; sb[34u64] = MCS1_MODE_PAL4; wire.put_u16_le(mut sb, 38u64, 17u16)
+    assert Mcs1Reader.open(sb) == .Err(.InvalidPaletteLen)
+    sb = base; sb[34u64] = MCS1_MODE_PAL8; wire.put_u16_le(mut sb, 38u64, 257u16)
+    assert Mcs1Reader.open(sb) == .Err(.InvalidPaletteLen)
+    sb = base; sb[34u64] = MCS1_MODE_PAL16; wire.put_u16_le(mut sb, 38u64, 4097u16)
+    assert Mcs1Reader.open(sb) == .Err(.InvalidPaletteLen)
+    sb = base; sb[34u64] = MCS1_MODE_RAW_U32; wire.put_u16_le(mut sb, 38u64, 1u16)
+    assert Mcs1Reader.open(sb) == .Err(.InvalidPaletteLen)
+    // sy < min_section_y.
+    sb = base; wire.put_u16_le(mut sb, 32u64, wire.mcs1_i16_to_u16(-1i16))
+    assert Mcs1Reader.open(sb) == .Err(.InvalidSectionOrder)
+
+    // Duplicate and descending sy.
+    let two: [u8; 56] = [0u8; 56]
+    assert wire.mcs1_write_header(mut two[0u64..32u64], 0u16, 0i32, 0i32, 0i32, 0i16, 2u16, 10u8, 0u8, 1u32)
+    assert wire.mcs1_write_section_header(mut two[32u64..40u64], 2i16, MCS1_MODE_UNIFORM, 0u8, 0u8, 0u8, 1u16)
+    assert wire.mcs1_write_section_header(mut two[44u64..52u64], 2i16, MCS1_MODE_UNIFORM, 0u8, 0u8, 0u8, 1u16)
+    assert Mcs1Reader.open(two) == .Err(.InvalidSectionOrder)
+    wire.put_u16_le(mut two, 44u64, wire.mcs1_i16_to_u16(1i16))
+    assert Mcs1Reader.open(two) == .Err(.InvalidSectionOrder)
+
+    // Out-of-range palette indices in PAL4 (low & high nibble), PAL8, PAL16.
+    let .Ok(rg) = Mcs1Reader.open(good.view_of()) else { assert false; return }
+    let .Ok(s1) = rg.section_at(good.view_of(), 1u16) else { assert false; return }
+    let .Ok(s2) = rg.section_at(good.view_of(), 2u16) else { assert false; return }
+    let .Ok(s3) = rg.section_at(good.view_of(), 3u16) else { assert false; return }
+
+    let bad_p4_lo: Vec<u8> = good.slice(0u64, good.len())
+    bad_p4_lo[s1.states_off + 10u64] = 0x05u8
+    assert Mcs1Reader.open(bad_p4_lo.view_of()) == .Err(.PaletteIndexOutOfRange)
+
+    let bad_p4_hi: Vec<u8> = good.slice(0u64, good.len())
+    bad_p4_hi[s1.states_off + 2047u64] = 0x50u8
+    assert Mcs1Reader.open(bad_p4_hi.view_of()) == .Err(.PaletteIndexOutOfRange)
+
+    let bad_p8: Vec<u8> = good.slice(0u64, good.len())
+    bad_p8[s2.states_off + 4095u64] = 20u8
+    assert Mcs1Reader.open(bad_p8.view_of()) == .Err(.PaletteIndexOutOfRange)
+
+    let bad_p16: Vec<u8> = good.slice(0u64, good.len())
+    let bp16 = bad_p16.view_of_mut()
+    wire.put_u16_le(mut bp16, s3.states_off + 100u64, 300u16)
+    assert Mcs1Reader.open(bad_p16.view_of()) == .Err(.PaletteIndexOutOfRange)
+
+    // Wrong/short buffer passed to section accessors fails closed without trapping.
+    let tiny: [u8; 4] = [0u8; 4]
+    assert s1.state_at_idx(tiny, 0u32) is .None
+    assert s1.sky_light_at_idx(tiny, 0u32) == 0u8
+    assert s1.biome_at_quart_idx(tiny, 0u32) is .None
+}
+
+test "issue_361_sim_host_chunk_snapshot_events_and_loaded_chunks" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+
+    assert OP_WR_CHUNK_SNAPSHOT == 0x0732u32
+    assert OP_WR_CHUNK_EVENTS == 0x0733u32
+    assert OP_WR_LOADED_CHUNKS == 0x0734u32
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x6E2B532A79972E5Eu64)
+    assert is_compatible_sdk_schema_hash(0xA948C1F3E0C4EE92u64)
+
+    // Unload before polling chunk_events does NOT populate grace list.
+    sim_set_chunk_loaded(s, 0i32, 9i32, 9i32, true)
+    sim_set_chunk_loaded(s, 0i32, 9i32, 9i32, false)
+    provide { SimHost(s) } {
+        let e0: [u8; 0] = []
+        assert WorldRead.chunk_snapshot(0i32, 9i32, 9i32, CHUNK_SNAPSHOT_ALLOW_UNLOADING, mut e0) == -1i64
+        // Poll arms grace list and returns the 2 events (LOAD, UNLOAD).
+        let evs: [ChunkEvent; 8] = [chunk_event_empty(); 8]
+        assert WorldRead.chunk_events(0u64, mut evs) == 2u32
+        assert evs[0u64].kind_mask == CHUNK_EVENT_LOAD && evs[1u64].kind_mask == CHUNK_EVENT_UNLOAD
+    }
+
+    // Load multiple chunks out of order (including negative coords) and populate block/light/biome.
+    sim_set_chunk_loaded(s, 0i32, 2i32, -1i32, true)
+    sim_set_chunk_loaded(s, 0i32, -1i32, 5i32, true)
+    sim_set_chunk_loaded(s, 0i32, -1i32, -3i32, true)
+    sim_set_chunk_loaded(s, -1i32, 0i32, 0i32, true)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let idx: u64 = ensure_dim_idx(mut st, 0i32)
+        st.dims[idx].lights.insert(pack_block_pos(-16i32, 0i32, 80i32), 0xA5u8)
+        st.dims[idx].biomes.insert(pack_block_pos(-16i32, 0i32, 80i32), 77u32)
+    })
+    provide { SimHost(s) } {
+        WorldWrite.set_block(0i32, -16i32, 0i32, 80i32, 70001u32)
+        let coords: [ChunkCoord; 2] = [chunk_coord_empty(); 2]
+        assert WorldRead.loaded_chunks(0i32, 0u32, mut coords) == 2u32
+        assert coords[0u64].cx == -1i32 && coords[0u64].cz == -3i32
+        assert coords[1u64].cx == -1i32 && coords[1u64].cz == 5i32
+        assert coords[1u64].section_count == 24u16
+        assert WorldRead.loaded_chunks(0i32, 2u32, mut coords) == 1u32
+        assert coords[0u64].cx == 2i32 && coords[0u64].cz == -1i32
+        assert WorldRead.loaded_chunks(0i32, 3u32, mut coords) == 0u32
+
+        let e0: [u8; 0] = []
+        assert WorldRead.chunk_snapshot(0i32, -1i32, 5i32, 0x80u32, mut e0) == -1i64
+        let need: i64 = WorldRead.chunk_snapshot(0i32, -1i32, 5i32, 0u32, mut e0)
+        assert need > 32i64
+        let short_b: [u8; 16] = [0u8; 16]
+        assert WorldRead.chunk_snapshot(0i32, -1i32, 5i32, 0u32, mut short_b) == need
+        let full: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+        assert WorldRead.chunk_snapshot(0i32, -1i32, 5i32, 0u32, mut full.view_of_mut()) == need
+        assert std.bytes.eq(short_b, full.view_of()[0u64..16u64])
+
+        let .Ok(r) = Mcs1Reader.open(full.view_of()) else { assert false; return }
+        assert r.header.section_count == 24u16 && r.header.min_section_y == -4i16
+        let .Some(sec0) = r.find_section(full.view_of(), 0i16) else { assert false; return }
+        assert sec0.state_at(full.view_of(), 0u32, 0u32, 0u32) == .Some(70001u32)
+        assert sec0.block_light_at(full.view_of(), 0u32, 0u32, 0u32) == 5u8
+        assert sec0.sky_light_at(full.view_of(), 0u32, 0u32, 0u32) == 10u8
+        assert sec0.biome_at_quart(full.view_of(), 0u32, 0u32, 0u32) == .Some(77u32)
+    }
+
+    // Unload after polling -> readable via ALLOW_UNLOADING with MCS1_FLAG_UNLOADING and NO_LIGHT|NO_BIOMES.
+    sim_set_chunk_loaded(s, 0i32, -1i32, 5i32, false)
+    provide { SimHost(s) } {
+        assert !WorldRead.is_loaded(0i32, -1i32, 5i32)
+        let e0: [u8; 0] = []
+        assert WorldRead.chunk_snapshot(0i32, -1i32, 5i32, 0u32, mut e0) == -1i64
+        let fl: u32 = CHUNK_SNAPSHOT_ALLOW_UNLOADING | CHUNK_SNAPSHOT_NO_LIGHT | CHUNK_SNAPSHOT_NO_BIOMES
+        let need: i64 = WorldRead.chunk_snapshot(0i32, -1i32, 5i32, fl, mut e0)
+        assert need > 32i64
+        let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+        assert WorldRead.chunk_snapshot(0i32, -1i32, 5i32, fl, mut buf.view_of_mut()) == need
+        let .Ok(r) = Mcs1Reader.open(buf.view_of()) else { assert false; return }
+        assert r.header.is_unloading() && !r.header.is_light_correct()
+        let .Some(sec0) = r.find_section(buf.view_of(), 0i16) else { assert false; return }
+        assert !sec0.has_biomes() && sec0.state_at(buf.view_of(), 0u32, 0u32, 0u32) == .Some(70001u32)
+    }
+
+    // world_epoch change clears events and evicting chunks.
+    let id: WorldIdentity = world_identity_empty()
+    id.world_epoch = 2u64
+    sim_set_world_identity(s, id)
+    provide { SimHost(s) } {
+        let evs: [ChunkEvent; 8] = [chunk_event_empty(); 8]
+        assert WorldRead.chunk_events(0u64, mut evs) == 0u32
+        let e0: [u8; 0] = []
+        assert WorldRead.chunk_snapshot(0i32, -1i32, 5i32, CHUNK_SNAPSHOT_ALLOW_UNLOADING, mut e0) == -1i64
+    }
+}

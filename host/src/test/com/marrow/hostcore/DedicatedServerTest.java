@@ -241,6 +241,13 @@ public final class DedicatedServerTest {
             rtCtor.setAccessible(true);
             Object rt = rtCtor.newInstance(backend, tmpDir, HostAbi.MC_26_4_1, false, false, true);
             try {
+                Class<?> cscCls = Class.forName("com.marrow.hostcore.ChunkSnapshotCodec", true, serverLoader);
+                if (cscCls.getField("MAGIC").getInt(null) != ChunkSnapshotCodec.MAGIC) {
+                    throw new AssertionError("ChunkSnapshotCodec.MAGIC mismatch on dedicated server");
+                }
+                if (!Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, true).isEmpty()) {
+                    throw new AssertionError("Dedicated server must not hook ClientChunkCache");
+                }
                 Class<?> wiCls = Class.forName("com.marrow.mc264.Mc264WorldIdentity", true, serverLoader);
                 Object wi = wiCls.getConstructor().newInstance();
                 if (wiCls.getMethod("tracker").invoke(wi) == null) {

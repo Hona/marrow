@@ -328,6 +328,18 @@ pub struct ChunkMirror {
     priv dropped_count: u64
     /// Optional 1-bit-per-state fluid classification bitset (lazily grown on `set_state_fluid`).
     priv fluid_bits: Vec<u64>
+    /// Open-addressed hash table mapping `(dim, cx, cz)` to index in `col_entries` (or `WM_NONE_U32`).
+    priv col_table: Vec<u32>
+    /// Dense swap-remove array of loaded chunk columns (`0..col_count` active, `len == slot_cap`).
+    priv col_entries: Vec<ColumnEntry>
+    /// Number of currently loaded chunk columns.
+    priv col_count: u64
+    /// Intrusive per-column doubly-linked list previous pool slot (`len == slot_cap`).
+    priv slot_col_prev: Vec<u32>
+    /// Intrusive per-column doubly-linked list next pool slot (`len == slot_cap`).
+    priv slot_col_next: Vec<u32>
+    /// Cached section Y coordinate per occupied pool slot (`len == slot_cap`).
+    priv slot_sy: Vec<i32>
 }
 
 priv fn chunk_mirror_alloc(initial_cap: u64, initial_pages: u64, max_cap: u64) -> ChunkMirror {
@@ -386,6 +398,12 @@ priv fn chunk_mirror_alloc(initial_cap: u64, initial_pages: u64, max_cap: u64) -
         evicted_count: 0u64,
         dropped_count: 0u64,
         fluid_bits: Vec.new<u64>(),
+        col_table: Vec.filled<u32>(table_cap, WM_NONE_U32),
+        col_entries: Vec.filled<ColumnEntry>(initial_cap, empty_column_entry()),
+        col_count: 0u64,
+        slot_col_prev: Vec.filled<u32>(initial_cap, WM_NONE_U32),
+        slot_col_next: Vec.filled<u32>(initial_cap, WM_NONE_U32),
+        slot_sy: Vec.filled<i32>(initial_cap, 0i32),
     }
 }
 
@@ -1159,6 +1177,10 @@ priv fn chunk_grow(mut cm: ChunkMirror) -> bool {
     extend_u32(mut cm.generation, add, 0u32)
     extend_u16(mut cm.non_air_count, add, 0u16)
     extend_u32(mut cm.free_slots, add, 0u32)
+    extend_col_entries(mut cm.col_entries, add)
+    extend_u32(mut cm.slot_col_prev, add, WM_NONE_U32)
+    extend_u32(mut cm.slot_col_next, add, WM_NONE_U32)
+    extend_i32(mut cm.slot_sy, add, 0i32)
     cm.slot_cap = new_cap
 
     let new_tcap: u64 = wm_next_pow2(new_cap * 2u64, 4u64, MAX_SECTIONS * 2u64)
@@ -1180,6 +1202,7 @@ priv fn chunk_grow(mut cm: ChunkMirror) -> bool {
         }
         cm.table = move next
         cm.table_mask = new_mask
+        col_rebuild_table(mut cm, new_tcap)
     }
     true
 }
@@ -1271,8 +1294,12 @@ priv fn chunk_alloc_pool_slot(mut cm: ChunkMirror) -> Option<u32> {
 }
 
 priv fn chunk_remove_table_at(mut cm: ChunkMirror, hole: u64) {
+    let rem_dim: i32 = cm.table[hole].dim
+    let rem_sx: i32 = cm.table[hole].sx
+    let rem_sz: i32 = cm.table[hole].sz
     let freed: u32 = cm.table[hole].pool_slot
     let fu: u64 = freed.to_u64()
+    col_unlink_slot(mut cm, rem_dim, rem_sx, rem_sz, freed)
     chunk_release_state_page(mut cm, fu)
     chunk_release_bl_page(mut cm, fu)
     chunk_release_sl_page(mut cm, fu)
@@ -1322,6 +1349,7 @@ priv fn chunk_obtain_slot(mut cm: ChunkMirror, dim: i32, sx: i32, sy: i32, sz: i
         occupied: 1u8,
     }
     cm.count += 1u64
+    col_link_slot(mut cm, dim, sx, sy, sz, slot)
     .Some(slot)
 }
 
@@ -1381,6 +1409,8 @@ pub fn load_section(
         chunk_store_states_non_uniform_u32(mut cm, slot_u, states, derive_opaque)
     }
     chunk_store_aux_and_finish(mut cm, slot_u, non_air, block_light, sky_light, biomes, opaque)
+    let g: u32 = cm.generation[slot_u]
+    col_touch_gen(mut cm, dim, sx, sz, g)
     true
 }
 
@@ -1414,6 +1444,8 @@ pub fn load_section_uniform(
     let slot_u: u64 = slot.to_u64()
     let non_air: u16 = chunk_store_uniform_state(mut cm, slot_u, state_id, opaque.len() == 0u64)
     chunk_store_aux_and_finish(mut cm, slot_u, non_air, block_light, sky_light, biomes, opaque)
+    let g: u32 = cm.generation[slot_u]
+    col_touch_gen(mut cm, dim, sx, sz, g)
     true
 }
 
@@ -1502,6 +1534,8 @@ pub fn load_section_paletted(
         }
     }
     chunk_store_aux_and_finish(mut cm, slot_u, non_air, block_light, sky_light, biomes, opaque)
+    let g: u32 = cm.generation[slot_u]
+    col_touch_gen(mut cm, dim, sx, sz, g)
     true
 }
 
@@ -1587,6 +1621,8 @@ pub fn load_section_u16(
     cm.next_gen = wm_next_gen(cm.next_gen)
     cm.generation[slot_u] = cm.next_gen
     cm.non_air_count[slot_u] = non_air
+    let g: u32 = cm.next_gen
+    col_touch_gen(mut cm, dim, sx, sz, g)
     true
 }
 
@@ -1617,6 +1653,8 @@ pub fn load_section_empty(mut cm: ChunkMirror, dim: i32, sx: i32, sy: i32, sz: i
     cm.next_gen = wm_next_gen(cm.next_gen)
     cm.generation[slot_u] = cm.next_gen
     cm.non_air_count[slot_u] = 0u16
+    let g: u32 = cm.next_gen
+    col_touch_gen(mut cm, dim, sx, sz, g)
     true
 }
 
@@ -1680,6 +1718,7 @@ pub fn clear_all_chunks(mut cm: ChunkMirror) {
         cm.p8_len[p8i] = 0u16
         p8i += 1u64
     }
+    col_clear_all(mut cm)
     cm.count = 0u64
     cm.allocated = 0u64
     cm.free_len = 0u64
@@ -2278,6 +2317,8 @@ pub fn set_block_with_opacity(
     }
     cm.next_gen = wm_next_gen(cm.next_gen)
     cm.generation[slot_u] = cm.next_gen
+    let g: u32 = cm.next_gen
+    col_touch_gen(mut cm, dim, coord_to_section(x), coord_to_section(z), g)
     true
 }
 
@@ -2334,6 +2375,7 @@ pub fn set_block_light_at(mut cm: ChunkMirror, dim: i32, x: i32, y: i32, z: i32,
         p = np
     }
     cm.block_light[p.to_u64() * SECTION_LIGHT_BYTES + (vidx >> 1u32).to_u64()] = next
+    col_bump_gen(mut cm, dim, coord_to_section(x), coord_to_section(z))
     true
 }
 
@@ -2390,6 +2432,7 @@ pub fn set_sky_light_at(mut cm: ChunkMirror, dim: i32, x: i32, y: i32, z: i32, v
         p = np
     }
     cm.sky_light[p.to_u64() * SECTION_LIGHT_BYTES + (vidx >> 1u32).to_u64()] = next
+    col_bump_gen(mut cm, dim, coord_to_section(x), coord_to_section(z))
     true
 }
 
@@ -2412,7 +2455,10 @@ pub fn set_biome_at(mut cm: ChunkMirror, dim: i32, x: i32, y: i32, z: i32, biome
         return false
     }
     let bi: u64 = biome_idx(coord_to_local(x), coord_to_local(y), coord_to_local(z)).to_u64()
-    cm.biomes[slot.to_u64() * SECTION_BIOME_COUNT + bi] = biome_id
+    if cm.biomes[slot.to_u64() * SECTION_BIOME_COUNT + bi] != biome_id {
+        cm.biomes[slot.to_u64() * SECTION_BIOME_COUNT + bi] = biome_id
+        col_bump_gen(mut cm, dim, coord_to_section(x), coord_to_section(z))
+    }
     true
 }
 
@@ -2720,5 +2766,5 @@ priv fn chunk_check_invariants(cm: ChunkMirror) -> bool {
         used_dense[fp] = 2u8
         fd += 1u64
     }
-    true
+    col_check_invariants(cm)
 }

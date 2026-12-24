@@ -162,6 +162,7 @@ pub fn rt_world_meta_clear_local(mut b: HostBridge) {
     b.world_meta.world_identity = marrow.world_identity_empty()
     b.world_meta.dim_names.clear()
     b.world_meta.touched = false
+    rt_chunk_events_clear_local(mut b.chunk_events)
 }
 
 @budget(max_heap_allocs: 0)
@@ -1264,6 +1265,10 @@ pub fn rt_drain_world_meta_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC }
         b.world_meta_ring_len,
         RT_WORLD_META_DRAIN_MAX,
     )
+    if applied > 0u32 {
+        let wid: marrow.WorldIdentity = b.world_meta.world_identity
+        rt_chunk_events_observe_identity(mut b.chunk_events, wid.world_epoch, wid.dim_epoch, wid.dim)
+    }
     if applied == 0u32
         && b.diag_ring_addr != 0u64
         && dual_ring_peek_len(b.world_meta_ring_addr) == DUAL_RING_CORRUPT

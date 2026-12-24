@@ -1727,6 +1727,30 @@ pub shareable service WorldRead {
     /// Unknown biome IDs receive `biome_tint_empty()`. Client-only: denied with `SVC_ERR_DENIED`
     /// on `.Server` hooks, and returns `0` on a dedicated server.
     fn biome_tints(biome_ids: [u32], mut out: [BiomeTint]) -> u32
+    /// Encodes a consistent, single-moment `MCS1` v1 snapshot (blocks, sky/block light, and quart
+    /// biomes) of chunk column `(dim, cx, cz)` into `out` and returns the full byte length, or `-1`
+    /// when the column is unloaded or `flags` contains unknown bits.
+    ///
+    /// `flags` is a bitmask of `CHUNK_SNAPSHOT_NO_LIGHT` (`1`), `CHUNK_SNAPSHOT_NO_BIOMES` (`2`),
+    /// and `CHUNK_SNAPSHOT_ALLOW_UNLOADING` (`4`, which also checks the bounded 64-column / 16 MiB
+    /// unloading grace list and sets `MCS1_FLAG_UNLOADING`). Pass an empty `out` to query the
+    /// required byte length; when `out` is shorter than the returned length, `out` receives the
+    /// leading `out.len()` bytes (matching `dimension_name` and `block_state_name`). Raw vtable
+    /// callers with an undersized response buffer receive `SVC_ERR_TOO_SMALL` (`-4`). Parse the
+    /// returned `out[0..len]` slice with `Mcs1Reader.open`.
+    fn chunk_snapshot(dim: i32, cx: i32, cz: i32, flags: u32, mut out: [u8]) -> i64
+    /// Copies up to `out.len()` coalesced `ChunkEvent` records with `seq > after_seq` in ascending
+    /// `seq` order (matching `block_changes`) and returns the count written. Works on remote
+    /// clients, singleplayer, and dedicated servers.
+    ///
+    /// The ring retains at most `CHUNK_EVENT_RING_CAP` (`16,384`) events and clears on `world_epoch`
+    /// change, world reset, or shutdown (keeping `seq` monotonic). A gap between `after_seq` and
+    /// `out[0].seq` signals missed events; rescan with `loaded_chunks`. Calling `chunk_events` also
+    /// arms the bounded unloading grace list for `CHUNK_SNAPSHOT_ALLOW_UNLOADING`.
+    fn chunk_events(after_seq: u64, mut out: [ChunkEvent]) -> u32
+    /// Copies up to `out.len()` currently loaded chunk columns in `dim`, ordered deterministically
+    /// by ascending `(cx, cz)`, starting at `offset`, and returns the count written.
+    fn loaded_chunks(dim: i32, offset: u32, mut out: [ChunkCoord]) -> u32
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).

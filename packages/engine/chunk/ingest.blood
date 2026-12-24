@@ -59,8 +59,17 @@ pub const INGEST_FLAG_LIGHT_FILL_MASK: u16 = 0x000Fu16
 /// `flags` bit 12: payload includes `64 x u32` little-endian quart biome IDs or tint packs (`256 B`).
 pub const INGEST_FLAG_HAS_BIOMES_64: u16 = 1u16 << 12u16
 
-/// Reserved high `flags` bits (`13..=15`) that must be zero in canonical records.
-pub const INGEST_FLAG_RESERVED_MASK: u16 = 0xE000u16
+/// `flags` bit 13: data record was queued for a light-only section update (no block edit).
+pub const INGEST_FLAG_REASON_LIGHT_ONLY: u16 = 1u16 << 13u16
+
+/// `flags` bit 14: data record was queued for a biome-only section update (no block edit).
+pub const INGEST_FLAG_REASON_BIOME_ONLY: u16 = 1u16 << 14u16
+
+/// `flags` bit 15: data record is the last currently queued section of its chunk column.
+pub const INGEST_FLAG_COLUMN_END: u16 = 1u16 << 15u16
+
+/// Reserved `flags` bits that must be zero in canonical records (all 16 bits are now assigned).
+pub const INGEST_FLAG_RESERVED_MASK: u16 = 0x0000u16
 
 /// Maximum `bpe` accepted for `INGEST_OP_INDIRECT_PALETTED`.
 pub const INGEST_MAX_INDIRECT_BPE: u8 = 8u8
@@ -122,6 +131,9 @@ priv const ING_UNLOAD_FORBIDDEN_FLAGS: u16 =
     | INGEST_FLAG_HAS_BLOCK_ARRAY
     | INGEST_FLAG_LEGACY_HAS_MSB
     | INGEST_FLAG_HAS_BIOMES_64
+    | INGEST_FLAG_REASON_LIGHT_ONLY
+    | INGEST_FLAG_REASON_BIOME_ONLY
+    | INGEST_FLAG_COLUMN_END
 
 /// Exact canonical 32-byte little-endian `ChunkIngestRecord` header (`0x00..0x20`).
 @repr(C)
@@ -174,6 +186,21 @@ pub fn ChunkIngestRecord.has_legacy_msb(rec: ChunkIngestRecord) -> bool {
 /// Returns `true` when `rec` carries the optional `64 x u32` quart biome table.
 pub fn ChunkIngestRecord.has_biomes(rec: ChunkIngestRecord) -> bool {
     (rec.flags & INGEST_FLAG_HAS_BIOMES_64) != 0u16
+}
+
+/// Returns `true` when `rec` carries `INGEST_FLAG_REASON_LIGHT_ONLY`.
+pub fn ChunkIngestRecord.is_reason_light_only(rec: ChunkIngestRecord) -> bool {
+    (rec.flags & INGEST_FLAG_REASON_LIGHT_ONLY) != 0u16
+}
+
+/// Returns `true` when `rec` carries `INGEST_FLAG_REASON_BIOME_ONLY`.
+pub fn ChunkIngestRecord.is_reason_biome_only(rec: ChunkIngestRecord) -> bool {
+    (rec.flags & INGEST_FLAG_REASON_BIOME_ONLY) != 0u16
+}
+
+/// Returns `true` when `rec` carries `INGEST_FLAG_COLUMN_END`.
+pub fn ChunkIngestRecord.is_column_end(rec: ChunkIngestRecord) -> bool {
+    (rec.flags & INGEST_FLAG_COLUMN_END) != 0u16
 }
 
 /// Extracts the uniform sky light fill nibble (`0..=15`) from `rec.flags`.

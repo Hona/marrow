@@ -4914,7 +4914,10 @@ public final class VirtualPackV2Test {
         checkEq(32, ChunkIngestBridge.RECORD_HEADER_BYTES, "RECORD_HEADER_BYTES");
         checkEq(0xFFFFFFFF, ChunkIngestBridge.WRAP_MARKER, "WRAP_MARKER");
         checkEq(0x0008, ChunkIngestBridge.FLAG_LEGACY_HAS_MSB, "FLAG_LEGACY_HAS_MSB");
-        checkEq(0x1FFF, ChunkIngestBridge.VALID_FLAGS_MASK, "VALID_FLAGS_MASK");
+        checkEq(0xFFFF, ChunkIngestBridge.VALID_FLAGS_MASK, "VALID_FLAGS_MASK");
+        checkEq(1 << 13, ChunkIngestBridge.FLAG_REASON_LIGHT_ONLY, "FLAG_REASON_LIGHT_ONLY");
+        checkEq(1 << 14, ChunkIngestBridge.FLAG_REASON_BIOME_ONLY, "FLAG_REASON_BIOME_ONLY");
+        checkEq(1 << 15, ChunkIngestBridge.FLAG_COLUMN_END, "FLAG_COLUMN_END");
         checkEq(9, ChunkIngestBridge.MIN_DIRECT_BPE, "MIN_DIRECT_BPE");
         checkEq(16, ChunkIngestBridge.MAX_DIRECT_BPE, "MAX_DIRECT_BPE");
         checkEq(4096, ChunkIngestBridge.LEGACY_LSB_BYTES, "LEGACY_LSB_BYTES");
@@ -5276,8 +5279,14 @@ public final class VirtualPackV2Test {
             @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNLOAD_SECTION, 0, ChunkIngestBridge.FLAG_LEGACY_HAS_MSB, 0, 0, 0, 0, 1, null, null, null, null, null); }
         }, "FLAG_LEGACY_HAS_MSB on unload");
         expectIae(new Runnable() {
-            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_LEGACY_1710_SPLIT, 0, 1 << 13, 0, 0, 0, 0, 1, null, null, null, null, null); }
-        }, "reserved flag bit 13 on legacy");
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, 1 << 16, 0, 0, 0, 0, 1, onePal, null, null, null, null); }
+        }, "out-of-range flag bit 16 on uniform");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNLOAD_SECTION, 0, ChunkIngestBridge.FLAG_REASON_LIGHT_ONLY, 0, 0, 0, 0, 1, null, null, null, null, null); }
+        }, "FLAG_REASON_LIGHT_ONLY on unload section");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNLOAD_COLUMN, 0, ChunkIngestBridge.FLAG_COLUMN_END, 0, 0, 0, 0, 1, null, null, null, null, null); }
+        }, "FLAG_COLUMN_END on unload column");
         expectIae(new Runnable() {
             @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, ChunkIngestBridge.FLAG_HAS_SKY_ARRAY, 0, 0, 0, 0, 1, onePal, null, shortLight, null, null); }
         }, "short sky light");
@@ -5361,17 +5370,17 @@ public final class VirtualPackV2Test {
         }, "legacy total_bytes missing body");
         checkEq(0L, ChunkIngestBridge.tail(ring), "tail unchanged after short legacy total_bytes");
 
-        // Reserved flag bit 13 rejected on read without advancing tail.
+        // Meta flag bit 13 on OP_UNLOAD_COLUMN rejected on read without advancing tail.
         ChunkIngestBridge.resetRing(ring);
-        ring.fillZero(rBase, 6176L);
-        ring.putInt(rBase + ChunkIngestBridge.REC_OFF_TOTAL_BYTES, 6176);
-        ring.putByte(rBase + ChunkIngestBridge.REC_OFF_OP_MODE, (byte) ChunkIngestBridge.OP_LEGACY_1710_SPLIT);
-        ring.putShort(rBase + ChunkIngestBridge.REC_OFF_FLAGS, (short) (1 << 13));
-        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 6176L);
+        ring.fillZero(rBase, 32L);
+        ring.putInt(rBase + ChunkIngestBridge.REC_OFF_TOTAL_BYTES, 32);
+        ring.putByte(rBase + ChunkIngestBridge.REC_OFF_OP_MODE, (byte) ChunkIngestBridge.OP_UNLOAD_COLUMN);
+        ring.putShort(rBase + ChunkIngestBridge.REC_OFF_FLAGS, (short) ChunkIngestBridge.FLAG_REASON_LIGHT_ONLY);
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 32L);
         expectIse(new Runnable() {
             @Override public void run() { ChunkIngestBridge.readSection(ring); }
-        }, "reserved flag bit 13 on read");
-        checkEq(0L, ChunkIngestBridge.tail(ring), "tail unchanged after reserved flag bit");
+        }, "meta flag bit 13 on unload column read");
+        checkEq(0L, ChunkIngestBridge.tail(ring), "tail unchanged after forbidden unload meta flag");
 
         // Uniform record with paletteLen == 0 rejected on read without advancing tail.
         ChunkIngestBridge.resetRing(ring);

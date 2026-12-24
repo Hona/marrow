@@ -4421,6 +4421,105 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         cn.to_u32()
     }
 
+    fn chunk_snapshot(dim: i32, cx: i32, cz: i32, flags: u32, mut out: [u8]) -> i64 {
+        let out_len: u64 = out.len()
+        let (total, bytes): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(
+            s,
+            |mut st: SimState| -> (i64, Vec<u8>) {
+                let empty: [u8; 0] = []
+                let need: i64 = sim_chunk_snapshot_locked(st, dim, cx, cz, flags, mut empty)
+                if need <= 0i64 || out_len == 0u64 {
+                    return (need, Vec.new<u8>())
+                }
+                let want: u64 = if need.to_u64() < out_len { need.to_u64() } else { out_len }
+                let buf: Vec<u8> = Vec.filled<u8>(want, 0u8)
+                let _n2: i64 = sim_chunk_snapshot_locked(st, dim, cx, cz, flags, mut buf.view_of_mut())
+                (need, move buf)
+            },
+        )
+        let i: u64 = 0u64
+        while i < bytes.len() && i < out.len() {
+            out[i] = bytes[i]
+            i += 1u64
+        }
+        total
+    }
+    fn chunk_events(after_seq: u64, mut out: [ChunkEvent]) -> u32 {
+        let hard: u64 = CHUNK_EVENT_RING_CAP.to_u64()
+        let want: u64 = if out.len() < hard { out.len() } else { hard }
+        if want <= 32u64 {
+            let (cnt, buf): (u32, [ChunkEvent; 32]) = std.sync.Shared.with_mutex<SimState, (u32, [ChunkEvent; 32])>(
+                s,
+                |mut st: SimState| -> (u32, [ChunkEvent; 32]) {
+                    let tmp: [ChunkEvent; 32] = [chunk_event_empty(); 32]
+                    let n: u32 = sim_chunk_events_locked(mut st, after_seq, mut tmp[0u64..want])
+                    (n, tmp)
+                },
+            )
+            let cn: u64 = if cnt.to_u64() < want { cnt.to_u64() } else { want }
+            let i: u64 = 0u64
+            while i < cn {
+                out[i] = buf[i]
+                i += 1u64
+            }
+            return cn.to_u32()
+        }
+        let (cnt, buf): (u32, Vec<ChunkEvent>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<ChunkEvent>)>(
+            s,
+            |mut st: SimState| -> (u32, Vec<ChunkEvent>) {
+                let tmp: Vec<ChunkEvent> = Vec.filled<ChunkEvent>(want, chunk_event_empty())
+                let n: u32 = sim_chunk_events_locked(mut st, after_seq, mut tmp.view_of_mut())
+                (n, move tmp)
+            },
+        )
+        let cn: u64 = if cnt.to_u64() < want { cnt.to_u64() } else { want }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = buf[i]
+            i += 1u64
+        }
+        cn.to_u32()
+    }
+    fn loaded_chunks(dim: i32, offset: u32, mut out: [ChunkCoord]) -> u32 {
+        if out.len() == 0u64 {
+            return 0u32
+        }
+        let hard: u64 = LOADED_CHUNKS_MAX_BATCH.to_u64()
+        let want: u64 = if out.len() < hard { out.len() } else { hard }
+        if want <= 64u64 {
+            let (cnt, buf): (u32, [ChunkCoord; 64]) = std.sync.Shared.with_mutex<SimState, (u32, [ChunkCoord; 64])>(
+                s,
+                |mut st: SimState| -> (u32, [ChunkCoord; 64]) {
+                    let tmp: [ChunkCoord; 64] = [chunk_coord_empty(); 64]
+                    let n: u32 = sim_loaded_chunks_locked(st, dim, offset, mut tmp[0u64..want])
+                    (n, tmp)
+                },
+            )
+            let cn: u64 = if cnt.to_u64() < want { cnt.to_u64() } else { want }
+            let i: u64 = 0u64
+            while i < cn {
+                out[i] = buf[i]
+                i += 1u64
+            }
+            return cn.to_u32()
+        }
+        let (cnt, buf): (u32, Vec<ChunkCoord>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<ChunkCoord>)>(
+            s,
+            |mut st: SimState| -> (u32, Vec<ChunkCoord>) {
+                let tmp: Vec<ChunkCoord> = Vec.filled<ChunkCoord>(want, chunk_coord_empty())
+                let n: u32 = sim_loaded_chunks_locked(st, dim, offset, mut tmp.view_of_mut())
+                (n, move tmp)
+            },
+        )
+        let cn: u64 = if cnt.to_u64() < want { cnt.to_u64() } else { want }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = buf[i]
+            i += 1u64
+        }
+        cn.to_u32()
+    }
+
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
@@ -6865,6 +6964,12 @@ pub fn sim_set_biome_tint(
 pub fn sim_set_world_identity(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: WorldIdentity) {
     let clean: WorldIdentity = world_identity_sanitize(id)
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if clean.world_epoch != st.world_identity.world_epoch {
+            sim_clear_chunk_events_locked(mut st)
+            st.evicting_chunks.clear()
+        } else if clean.dim_epoch != st.world_identity.dim_epoch || clean.dim != st.world_identity.dim {
+            st.evicting_chunks.clear()
+        }
         st.world_identity = clean
     })
 }
@@ -6872,6 +6977,10 @@ pub fn sim_set_world_identity(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: 
 /// Resets the simulated `WorldIdentity` to `world_identity_empty()`.
 pub fn sim_clear_world_identity(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if st.world_identity.world_epoch != 0u64 {
+            sim_clear_chunk_events_locked(mut st)
+            st.evicting_chunks.clear()
+        }
         st.world_identity = world_identity_empty()
     })
 }
@@ -7169,16 +7278,41 @@ pub fn sim_drop_menu_actions_for_slot(s: std.sync.Shared<std.sync.Mutex<SimState
 // Test harness convenience helpers for v2 simulation fields
 // ---------------------------------------------------------------------------
 
-/// Marks chunk `(cx, cz)` in `dim` as loaded (`true`) or unloaded (`false`) for `WorldRead.is_loaded`.
+/// Marks chunk `(cx, cz)` in `dim` as loaded (`true`) or unloaded (`false`) for `WorldRead.is_loaded`,
+/// `loaded_chunks`, `chunk_snapshot`, and `chunk_events`.
 pub fn sim_set_chunk_loaded(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, cx: i32, cz: i32, loaded: bool) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-        let key: u64 = pack_chunk_pos(cx, cz)
-        if loaded {
-            let idx: u64 = ensure_dim_idx(mut st, dim)
-            let _: bool = st.dims[idx].loaded_chunks.insert(key)
-        } else if find_dim_idx(st, dim) is .Some(idx) {
-            let _: bool = st.dims[idx].loaded_chunks.remove(key)
-        }
+        sim_set_chunk_loaded_locked(mut st, dim, cx, cz, loaded)
+    })
+}
+
+/// Appends a simulated `ChunkEvent` to `s` and returns its assigned 1-based `seq`.
+pub fn sim_push_chunk_event(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    kind_mask: u16,
+    min_section_y: i16,
+    section_mask: u64,
+    generation: u32,
+) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        sim_push_chunk_event_locked(mut st, dim, cx, cz, kind_mask, min_section_y, section_mask, generation)
+    })
+}
+
+/// Clears all simulated `ChunkEvent` entries on `s`, keeping `next_seq` monotonic.
+pub fn sim_clear_chunk_events(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_clear_chunk_events_locked(mut st)
+    })
+}
+
+/// Clears all simulated unloading grace-list chunk snapshots on `s`.
+pub fn sim_clear_evicting_chunks(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.evicting_chunks.clear()
     })
 }
 

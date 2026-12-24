@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (16 services, 260 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (16 services, 263 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(16u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(260u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(263u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 22u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -203,7 +203,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 28u32, name: "OP_GPU_LOD_SET_VISIBLE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 29u32, name: "OP_GPU_LOD_CLEAR", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 30u32, name: "OP_GPU_MEMORY_INFO", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 49u32 })
+    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 52u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 3u32, name: "OP_WR_RAYCAST", wire_rev: 1u32 })
@@ -253,6 +253,9 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 47u32, name: "OP_WR_APPEARANCE_EPOCH", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 48u32, name: "OP_WR_BLOCK_APPEARANCE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 49u32, name: "OP_WR_BIOME_TINTS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 50u32, name: "OP_WR_CHUNK_SNAPSHOT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 51u32, name: "OP_WR_CHUNK_EVENTS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 52u32, name: "OP_WR_LOADED_CHUNKS", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 32u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 1u32, name: "OP_WW_SET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 2u32, name: "OP_WW_FILL_BOX", wire_rev: 1u32 })
@@ -516,6 +519,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 260-opcode ABI v4 snapshot (16 services, #362/#387 WorldRead block appearance and biome tints).
+    let p260_counts: [u32; 16] = [22u32, 12u32, 3u32, 14u32, 4u32, 56u32, 30u32, 49u32, 32u32, 5u32, 6u32, 9u32, 5u32, 6u32, 5u32, 2u32]
+    if sdk_schema_hash_prefix(schema, p260_counts) is .Some(h260) {
+        if !out.contains(h260) {
+            out.push(h260)
+        }
     }
     // 257-opcode ABI v4 snapshot (16 services, #366/#385 Core background job pool).
     let p257_counts: [u32; 16] = [22u32, 12u32, 3u32, 14u32, 4u32, 56u32, 30u32, 46u32, 32u32, 5u32, 6u32, 9u32, 5u32, 6u32, 5u32, 2u32]
@@ -811,7 +821,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 16u64
-    assert validate_sdk_schema(schema) == .Ok(260u32)
+    assert validate_sdk_schema(schema) == .Ok(263u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -883,6 +893,9 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_WR_APPEARANCE_EPOCH: u32 = 0x072Fu32")
     assert emitted.contains("pub const OP_WR_BLOCK_APPEARANCE: u32 = 0x0730u32")
     assert emitted.contains("pub const OP_WR_BIOME_TINTS: u32 = 0x0731u32")
+    assert emitted.contains("pub const OP_WR_CHUNK_SNAPSHOT: u32 = 0x0732u32")
+    assert emitted.contains("pub const OP_WR_CHUNK_EVENTS: u32 = 0x0733u32")
+    assert emitted.contains("pub const OP_WR_LOADED_CHUNKS: u32 = 0x0734u32")
     assert emitted.contains("pub const OP_WW_ACT: u32 = 0x081Fu32")
     assert emitted.contains("pub const OP_WW_ENTITY_MOUNT: u32 = 0x081Cu32")
     assert emitted.contains("pub const OP_WW_ENTITY_DISMOUNT: u32 = 0x081Du32")
@@ -912,7 +925,8 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_NET_LINK_STATS: u32 = 0x030Cu32")
     assert emitted.contains("pub const OP_NET_BULK_POLICY: u32 = 0x030Du32")
     assert emitted.contains("pub const OP_NET_SHARE_ALLOWED: u32 = 0x030Eu32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 260u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 263u32")
+    assert emitted.contains("0x6E2B532A79972E5Eu64 => true,")
     assert emitted.contains("0x04393F27529464E3u64 => true,")
     assert emitted.contains("0x6B2EB085AE82C46Cu64 => true,")
     assert emitted.contains("0x0169688CC992D764u64 => true,")
@@ -1066,6 +1080,10 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
     assert sdk_schema_hash_prefix(schema, p257) == .Some(0x0439_3F27_5294_64E3u64)
     assert sdk_schema_is_compat_prefix_63(schema, p257, 0x0439_3F27_5294_64E3u64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_abi_v4_prefix(schema, p257, 0x0439_3F27_5294_64E3u64)
+    let p260: [u32; 16] = [22u32, 12u32, 3u32, 14u32, 4u32, 56u32, 30u32, 49u32, 32u32, 5u32, 6u32, 9u32, 5u32, 6u32, 5u32, 2u32]
+    assert sdk_schema_hash_prefix(schema, p260) == .Some(0x6E2B_532A_7997_2E5Eu64)
+    assert sdk_schema_is_compat_prefix_63(schema, p260, 0x6E2B_532A_7997_2E5Eu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p260, 0x6E2B_532A_7997_2E5Eu64)
     assert sdk_schema_is_compat_prefix_63(schema, p153, 0x8609_CD48_96C8_48AFu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p169, 0xADA5_1886_094E_9D5Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p174, 0xB0DC_C11B_2FC9_317Au64 & 0x7FFF_FFFF_FFFF_FFFFu64)
