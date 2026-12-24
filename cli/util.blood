@@ -27,6 +27,18 @@ priv fn err_line(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
+priv fn cli_err_out(as_json: bool, msg: str) needs { std.sys.Stdio } {
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.len() + 24u64)
+        jb.push_str("{\"ok\":false,\"error\":")
+        json_push_str(mut jb, msg)
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        err_line("error: ${msg}")
+    }
+}
+
 priv fn path_sep() -> str {
     if is_win() { "\\" } else { "/" }
 }
@@ -531,7 +543,7 @@ pub fn resolve_sdk_root(explicit_sdk: str, hint_dir: str) -> Result<str, str> ne
             return .Ok(move ws)
         }
     }
-    .Err("could not locate Marrow SDK; pass --sdk <dir>, set MARROW_SDK, or run inside a Marrow workspace")
+    .Err("could not locate Marrow SDK; run 'marrow sdk install', pass --sdk <dir>, set MARROW_SDK, or run inside a Marrow workspace")
 }
 
 /// Returns the minimal ordered transitive list of Marrow SDK package paths

@@ -1,7 +1,7 @@
 namespace cli
 
 // Subcommand:
-//   marrow launch-plan --version <1.7.10|1.21.1|26.1.2> --game-dir <dir> [--prism-root <dir>] [--audio null|wave] [--out-wav <path>] [--write-options] [--json]
+//   marrow launch-plan --version <1.7.10|1.21.1|26.1.2|26.4.1> --game-dir <dir> [--prism-root <dir>] [--audio null|wave] [--out-wav <path>] [--write-options] [--json]
 
 /// Target Java feature release for modern Marrow standalone launches (Java 25 LTS).
 pub const LAUNCH_PLAN_JAVA_MAJOR: u32 = 25u32
@@ -14,7 +14,7 @@ pub const LAUNCH_PLAN_AUDIO_WAVE: str = "wave"
 
 /// Parsed CLI options for `marrow launch-plan`.
 pub struct LaunchPlanOptions {
-    /// Target vanilla Minecraft version (`"1.7.10"`, `"1.21.1"`, or `"26.1.2"`).
+    /// Target vanilla Minecraft version (`"1.7.10"`, `"1.21.1"`, `"26.1.2"`, or `"26.4.1"`).
     pub version: str
     /// Target isolated Minecraft game directory (receives `options.txt` with `--write-options`).
     pub game_dir: str
@@ -36,7 +36,7 @@ pub struct LaunchPlanOptions {
 pub struct LaunchPlanReport {
     /// True when the launch plan resolved cleanly.
     pub ok: bool
-    /// Target vanilla Minecraft version (`"1.7.10"`, `"1.21.1"`, or `"26.1.2"`).
+    /// Target vanilla Minecraft version (`"1.7.10"`, `"1.21.1"`, `"26.1.2"`, or `"26.4.1"`).
     pub version: str
     /// Resolved PrismLauncher data root directory (empty when unset).
     pub prism_root: str
@@ -234,7 +234,7 @@ pub fn parse_launch_plan_args(args: Vec<str>) -> Result<LaunchPlanOptions, str> 
             as_json = true
         } else if a == "--version" {
             if i + 1u64 >= args.len() {
-                return .Err("missing value for --version (expected 1.7.10, 1.21.1, or 26.1.2)")
+                return .Err("missing value for --version (expected 1.7.10, 1.21.1, 26.1.2, or 26.4.1)")
             }
             i += 1u64
             version = args[i].clone()
@@ -271,10 +271,10 @@ pub fn parse_launch_plan_args(args: Vec<str>) -> Result<LaunchPlanOptions, str> 
     }
 
     if version.len() == 0u64 {
-        return .Err("missing required option --version <1.7.10|1.21.1|26.1.2>")
+        return .Err("missing required option --version <1.7.10|1.21.1|26.1.2|26.4.1>")
     }
-    if !launcher.is_mc_1_7_10(version) && version != "1.21.1" && version != "26.1.2" {
-        return .Err("unsupported --version '${version}' (expected 1.7.10, 1.21.1, or 26.1.2)")
+    if !launcher.is_mc_1_7_10(version) && version != "1.21.1" && version != "26.1.2" && version != "26.4.1" {
+        return .Err("unsupported --version '${version}' (expected 1.7.10, 1.21.1, 26.1.2, or 26.4.1)")
     }
     if game_dir.len() == 0u64 {
         return .Err("missing required option --game-dir <dir>")
@@ -484,8 +484,8 @@ pub fn format_launch_plan_text(report: LaunchPlanReport) -> str {
 }
 
 priv fn lp_print_usage() needs { std.sys.Stdio } {
-    out_line("usage: marrow launch-plan --version <1.7.10|1.21.1|26.1.2> --game-dir <dir> [options]")
-    out_line("  --version <1.7.10|1.21.1|26.1.2>  target vanilla Minecraft version (required)")
+    out_line("usage: marrow launch-plan --version <1.7.10|1.21.1|26.1.2|26.4.1> --game-dir <dir> [options]")
+    out_line("  --version <1.7.10|1.21.1|26.1.2|26.4.1>  target vanilla Minecraft version (required)")
     out_line("  --game-dir <dir>           target Minecraft game directory (required)")
     out_line("  --prism-root <dir>         override default PrismLauncher data root")
     out_line("  --audio <null|wave>        OpenAL Soft routing mode (default: null)")
@@ -496,10 +496,11 @@ priv fn lp_print_usage() needs { std.sys.Stdio } {
 }
 
 priv fn cmd_launch_plan(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let want_json: bool = has_flag(args, "--json")
     let opts: LaunchPlanOptions = match parse_launch_plan_args(args) {
         .Ok { value } => move value,
         .Err { error } => {
-            err_line("error: ${error}")
+            cli_err_out(want_json, error)
             return 2u8
         },
     }
@@ -537,7 +538,7 @@ priv fn cmd_launch_plan(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,
             let meta_json: str = match fs_read_text(probe_meta) {
                 .Some(txt) => move txt,
                 .None => {
-                    err_line("error: failed to read '${probe_meta}'")
+                    cli_err_out(opts.as_json, "failed to read '${probe_meta}'")
                     return 1u8
                 },
             }
@@ -545,7 +546,7 @@ priv fn cmd_launch_plan(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,
                 launcher.parse_minecraft_meta(meta_json, os, host_cpu().launcher_arch())?
             } catch {
                 e => {
-                    err_line("error: invalid metadata in '${probe_meta}': ${format_launcher_err(e)}")
+                    cli_err_out(opts.as_json, "invalid metadata in '${probe_meta}': ${format_launcher_err(e)}")
                     return 1u8
                 },
             }
@@ -563,24 +564,24 @@ priv fn cmd_launch_plan(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,
     ) {
         .Ok { value } => move value,
         .Err { error } => {
-            err_line("error: ${error}")
+            cli_err_out(opts.as_json, error)
             return 2u8
         },
     }
 
     if opts.write_options {
         if fs_exists(opts.game_dir) && !fs_is_dir(opts.game_dir) {
-            err_line("error: game directory path '${opts.game_dir}' is not a directory")
+            cli_err_out(opts.as_json, "game directory path '${opts.game_dir}' is not a directory")
             return 1u8
         }
         let opts_path: str = lp_join_os(opts.game_dir, "options.txt", os)
         if fs_is_dir(opts_path) {
-            err_line("error: '${opts_path}' is a directory")
+            cli_err_out(opts.as_json, "'${opts_path}' is a directory")
             return 1u8
         }
         let opts_txt: str = lp_render_options_txt(opts.version, opts.audio_mode, opts.out_wav)
         if !fs_write_text(opts_path, opts_txt) {
-            err_line("error: failed to write '${opts_path}'")
+            cli_err_out(opts.as_json, "failed to write '${opts_path}'")
             return 1u8
         }
         report.options_written = true
@@ -694,4 +695,41 @@ test "cli_launch_plan_1_7_10_support" {
 
     assert parse_launch_plan_args(["launch-plan", "--version", "1.6.4", "--game-dir", "tmp/gd"]) is .Err
     assert parse_launch_plan_args(["launch-plan", "--version", "1.99.0", "--game-dir", "tmp/gd"]) is .Err
+}
+
+test "cli_issue_65_launch_plan_26_4_1_and_json_errors" {
+    assert default_suggested_lwjgl("26.4.1") == "3.4.1"
+    let opts: LaunchPlanOptions = match parse_launch_plan_args([
+        "launch-plan", "--version", "26.4.1", "--game-dir", "tmp/gd264", "--json",
+    ]) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    assert opts.version == "26.4.1" && opts.as_json
+    let penv: launcher.PrismEnv = launcher.PrismEnv { appdata: "", home: "/home/dev", xdg_data_home: "" }
+    match resolve_launch_plan_for_os(opts, launcher.OsKind.Linux, penv, "/opt/jdk25", "", false) {
+        .Ok { value } => assert value.ok && value.version == "26.4.1" && value.lwjgl_version == "3.4.1",
+        .Err { .. } => assert false,
+    }
+    assert lp_render_options_txt("26.4.1", "null", "").contains("onboardAccessibility:false\n")
+
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        assert cmd_launch_plan(["launch-plan", "--version", "1.6.4", "--game-dir", "tmp/gd", "--json"]) == 2u8
+        let ej: str = install_capture_take(out_cap)
+        assert is_valid_json_text(ej.trim()) && ej.contains("\"ok\":false") && ej.contains("26.4.1")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert cmd_launch_plan(["launch-plan", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("26.4.1")
+    }
 }

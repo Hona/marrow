@@ -1191,8 +1191,9 @@ priv fn region_to_gl_rect(
     .Some((rx, gl_y, rw, rh))
 }
 
-/// Maps a DOM/web or shorthand key name case-insensitively (for example `"KeyB"`, `"keyb"`,
-/// `"Escape"`, `"escape"`, `"F6"`, `"Space"`, `"space"`, `"digit5"`) to its standard GLFW key code.
+/// Maps a DOM/web, snake_case, kebab-case, or shorthand key name case-insensitively
+/// (for example `"KeyB"`, `"keyb"`, `"Escape"`, `"left_shift"`, `"F6"`, `"space"`, `"digit5"`)
+/// to its standard GLFW key code.
 pub fn parse_key_name(name: str) -> Option<u32> {
     let b: [u8] = name
     if b.len() == 1u64 {
@@ -1203,21 +1204,40 @@ pub fn parse_key_name(name: str) -> Option<u32> {
         if (c >= '0' && c <= '9') || c == ' ' {
             return .Some(c.to_u32())
         }
+        return .None
     }
-    if b.len() == 4u64 && eq_str_bytes_icase("key", b[0u64..3u64]) {
-        let c: u8 = prim.ascii_lower_byte(b[3u64])
+    let norm: [u8; 32] = [0u8; 32]
+    let nlen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch != '_' && ch != '-' {
+            if nlen >= 32u64 {
+                return .None
+            }
+            norm[nlen] = prim.ascii_lower_byte(ch)
+            nlen += 1u64
+        }
+        i += 1u64
+    }
+    if nlen < 2u64 {
+        return .None
+    }
+    let nb: [u8] = norm[0u64..nlen]
+    if nlen == 4u64 && eq_str_bytes("key", nb[0u64..3u64]) {
+        let c: u8 = nb[3u64]
         if c >= 'a' && c <= 'z' {
             return .Some((c - 32u8).to_u32())
         }
     }
-    if b.len() == 6u64 && eq_str_bytes_icase("digit", b[0u64..5u64]) {
-        let c: u8 = b[5u64]
+    if nlen == 6u64 && eq_str_bytes("digit", nb[0u64..5u64]) {
+        let c: u8 = nb[5u64]
         if c >= '0' && c <= '9' {
             return .Some(c.to_u32())
         }
     }
-    if b.len() >= 2u64 && b.len() <= 3u64 && prim.ascii_lower_byte(b[0u64]) == 'f' {
-        match parse_u64_ascii(b[1u64..b.len()]) {
+    if nlen <= 3u64 && nb[0u64] == 'f' {
+        match parse_u64_ascii(nb[1u64..nlen]) {
             .Some(fn_num) => {
                 if fn_num >= 1u64 && fn_num <= 12u64 {
                     return .Some((289u64 + fn_num).to_u32())
@@ -1226,40 +1246,41 @@ pub fn parse_key_name(name: str) -> Option<u32> {
             .None => (),
         }
     }
-    if eq_str_bytes_icase("space", b) { return .Some(32u32) }
-    if eq_str_bytes_icase("escape", b) || eq_str_bytes_icase("esc", b) { return .Some(256u32) }
-    if eq_str_bytes_icase("enter", b) || eq_str_bytes_icase("return", b) { return .Some(257u32) }
-    if eq_str_bytes_icase("tab", b) { return .Some(258u32) }
-    if eq_str_bytes_icase("backspace", b) { return .Some(259u32) }
-    if eq_str_bytes_icase("insert", b) { return .Some(260u32) }
-    if eq_str_bytes_icase("delete", b) { return .Some(261u32) }
-    if eq_str_bytes_icase("arrowright", b) || eq_str_bytes_icase("right", b) { return .Some(262u32) }
-    if eq_str_bytes_icase("arrowleft", b) || eq_str_bytes_icase("left", b) { return .Some(263u32) }
-    if eq_str_bytes_icase("arrowdown", b) || eq_str_bytes_icase("down", b) { return .Some(264u32) }
-    if eq_str_bytes_icase("arrowup", b) || eq_str_bytes_icase("up", b) { return .Some(265u32) }
-    if eq_str_bytes_icase("pageup", b) { return .Some(266u32) }
-    if eq_str_bytes_icase("pagedown", b) { return .Some(267u32) }
-    if eq_str_bytes_icase("home", b) { return .Some(268u32) }
-    if eq_str_bytes_icase("end", b) { return .Some(269u32) }
-    if eq_str_bytes_icase("shiftleft", b) || eq_str_bytes_icase("leftshift", b) { return .Some(340u32) }
-    if eq_str_bytes_icase("controlleft", b) || eq_str_bytes_icase("leftcontrol", b) { return .Some(341u32) }
-    if eq_str_bytes_icase("altleft", b) || eq_str_bytes_icase("leftalt", b) { return .Some(342u32) }
-    if eq_str_bytes_icase("superleft", b) || eq_str_bytes_icase("metaleft", b) { return .Some(343u32) }
-    if eq_str_bytes_icase("shiftright", b) || eq_str_bytes_icase("rightshift", b) { return .Some(344u32) }
-    if eq_str_bytes_icase("controlright", b) || eq_str_bytes_icase("rightcontrol", b) { return .Some(345u32) }
-    if eq_str_bytes_icase("altright", b) || eq_str_bytes_icase("rightalt", b) { return .Some(346u32) }
-    if eq_str_bytes_icase("superright", b) || eq_str_bytes_icase("metaright", b) { return .Some(347u32) }
-    if eq_str_bytes_icase("minus", b) { return .Some(45u32) }
-    if eq_str_bytes_icase("equal", b) { return .Some(61u32) }
-    if eq_str_bytes_icase("bracketleft", b) { return .Some(91u32) }
-    if eq_str_bytes_icase("bracketright", b) { return .Some(93u32) }
-    if eq_str_bytes_icase("backslash", b) { return .Some(92u32) }
-    if eq_str_bytes_icase("semicolon", b) { return .Some(59u32) }
-    if eq_str_bytes_icase("quote", b) { return .Some(39u32) }
-    if eq_str_bytes_icase("backquote", b) { return .Some(96u32) }
-    if eq_str_bytes_icase("comma", b) { return .Some(44u32) }
-    if eq_str_bytes_icase("period", b) { return .Some(46u32) }
-    if eq_str_bytes_icase("slash", b) { return .Some(47u32) }
+    if eq_str_bytes("space", nb) { return .Some(32u32) }
+    if eq_str_bytes("escape", nb) || eq_str_bytes("esc", nb) { return .Some(256u32) }
+    if eq_str_bytes("enter", nb) || eq_str_bytes("return", nb) { return .Some(257u32) }
+    if eq_str_bytes("tab", nb) { return .Some(258u32) }
+    if eq_str_bytes("backspace", nb) { return .Some(259u32) }
+    if eq_str_bytes("insert", nb) { return .Some(260u32) }
+    if eq_str_bytes("delete", nb) { return .Some(261u32) }
+    if eq_str_bytes("arrowright", nb) || eq_str_bytes("right", nb) { return .Some(262u32) }
+    if eq_str_bytes("arrowleft", nb) || eq_str_bytes("left", nb) { return .Some(263u32) }
+    if eq_str_bytes("arrowdown", nb) || eq_str_bytes("down", nb) { return .Some(264u32) }
+    if eq_str_bytes("arrowup", nb) || eq_str_bytes("up", nb) { return .Some(265u32) }
+    if eq_str_bytes("pageup", nb) { return .Some(266u32) }
+    if eq_str_bytes("pagedown", nb) { return .Some(267u32) }
+    if eq_str_bytes("home", nb) { return .Some(268u32) }
+    if eq_str_bytes("end", nb) { return .Some(269u32) }
+    if eq_str_bytes("capslock", nb) { return .Some(280u32) }
+    if eq_str_bytes("shiftleft", nb) || eq_str_bytes("leftshift", nb) || eq_str_bytes("shift", nb) { return .Some(340u32) }
+    if eq_str_bytes("controlleft", nb) || eq_str_bytes("leftcontrol", nb) || eq_str_bytes("ctrlleft", nb) || eq_str_bytes("leftctrl", nb) || eq_str_bytes("ctrl", nb) || eq_str_bytes("control", nb) { return .Some(341u32) }
+    if eq_str_bytes("altleft", nb) || eq_str_bytes("leftalt", nb) || eq_str_bytes("alt", nb) { return .Some(342u32) }
+    if eq_str_bytes("superleft", nb) || eq_str_bytes("leftsuper", nb) || eq_str_bytes("metaleft", nb) || eq_str_bytes("leftmeta", nb) || eq_str_bytes("super", nb) { return .Some(343u32) }
+    if eq_str_bytes("shiftright", nb) || eq_str_bytes("rightshift", nb) { return .Some(344u32) }
+    if eq_str_bytes("controlright", nb) || eq_str_bytes("rightcontrol", nb) || eq_str_bytes("ctrlright", nb) || eq_str_bytes("rightctrl", nb) { return .Some(345u32) }
+    if eq_str_bytes("altright", nb) || eq_str_bytes("rightalt", nb) { return .Some(346u32) }
+    if eq_str_bytes("superright", nb) || eq_str_bytes("rightsuper", nb) || eq_str_bytes("metaright", nb) || eq_str_bytes("rightmeta", nb) { return .Some(347u32) }
+    if eq_str_bytes("minus", nb) { return .Some(45u32) }
+    if eq_str_bytes("equal", nb) { return .Some(61u32) }
+    if eq_str_bytes("bracketleft", nb) { return .Some(91u32) }
+    if eq_str_bytes("bracketright", nb) { return .Some(93u32) }
+    if eq_str_bytes("backslash", nb) { return .Some(92u32) }
+    if eq_str_bytes("semicolon", nb) { return .Some(59u32) }
+    if eq_str_bytes("quote", nb) { return .Some(39u32) }
+    if eq_str_bytes("backquote", nb) { return .Some(96u32) }
+    if eq_str_bytes("comma", nb) { return .Some(44u32) }
+    if eq_str_bytes("period", nb) { return .Some(46u32) }
+    if eq_str_bytes("slash", nb) { return .Some(47u32) }
     .None
 }
 
@@ -2370,6 +2391,7 @@ pub fn parse_action_json(body: str) -> Option<AgentAction> {
     match parse_action_bytes(raw) {
         .Parsed(act) => .Some(move act),
         .InvalidCommand(_) => .None,
+        .InvalidKey(_) => .None,
         .NotCore => .None,
     }
 }
@@ -2377,6 +2399,7 @@ pub fn parse_action_json(body: str) -> Option<AgentAction> {
 priv enum ActionParse {
     Parsed(AgentAction),
     InvalidCommand(str),
+    InvalidKey(str),
     NotCore,
 }
 
@@ -2446,7 +2469,7 @@ priv fn parse_action_bytes(raw: [u8]) -> ActionParse {
                     std.json.Bad { .. } => return .NotCore,
                 }
                 let .Some(mapped) = parse_key_name(kname) else {
-                    return .NotCore
+                    return .InvalidKey(move kname)
                 }
                 mapped
             },
@@ -2865,6 +2888,10 @@ priv fn encode_state_json(
     out.push_str(if effective_splash_done(srv, frame) { "true" } else { "false" })
     out.push_str(",\"active_job_id\":")
     push_dec_u64(mut out, bot.active_job_id(srv.bot_ctrl).to_u64())
+    if bot.last_result(srv.bot_ctrl) is .Some(lr) {
+        out.push_str(",\"last_job\":")
+        push_job_result_json(mut out, lr)
+    }
     out.push_str(",\"recording\":")
     out.push_str(if is_recording_active(srv) { "true" } else { "false" })
     out.push_str(",\"tracing\":")
@@ -3138,7 +3165,7 @@ priv fn handle_bench_request(
     build_json_response(200u16, encode_bench_json(srv, frame, gpu_ctx, limit, since, until))
 }
 
-priv fn encode_logs_json(srv: AgentServer, since: u64) -> str {
+priv fn encode_logs_json(srv: AgentServer, since: u64, mod_filter: [u8], hide_slow_frame: bool) -> str {
     let n: u64 = srv.logs.len()
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + n * 48u64)
     out.push_str("{\"next_seq\":")
@@ -3150,7 +3177,14 @@ priv fn encode_logs_json(srv: AgentServer, since: u64) -> str {
     while i < n {
         let idx: u64 = (start + i) % n
         let entry: LogEntry = srv.logs[idx]
-        if entry.seq >= since {
+        let mod_ok: bool = if mod_filter.len() == 0u64 {
+            true
+        } else {
+            let mid_b: [u8] = entry.mod_id
+            eq_bytes(mid_b, mod_filter)
+        }
+        let slow_skip: bool = hide_slow_frame && entry.mod_id == "runtime" && entry.msg.contains("slow_frame")
+        if entry.seq >= since && mod_ok && !slow_skip {
             if emitted > 0u64 {
                 out.push_byte(',')
             }
@@ -3173,12 +3207,51 @@ priv fn encode_logs_json(srv: AgentServer, since: u64) -> str {
     finish_utf8(out)
 }
 
+priv fn push_job_result_json(mut out: std.bytes.Bytes, r: bot.JobResult) {
+    out.push_str("{\"job_id\":")
+    push_dec_u64(mut out, r.job_id.to_u64())
+    out.push_str(",\"kind\":")
+    push_json_str(mut out, bot.job_kind_name(r.kind), 32u64)
+    out.push_str(",\"state\":")
+    push_json_str(mut out, bot.job_state_name(r.state), 32u64)
+    out.push_str(",\"reason\":")
+    push_json_str(mut out, r.reason, MAX_LOG_STR_BYTES)
+    out.push_str(",\"elapsed_ticks\":")
+    push_dec_u64(mut out, r.elapsed_ticks.to_u64())
+    out.push_byte('}')
+}
+
 priv fn encode_wait_ok_json(frame_idx: u64) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
     out.push_str("{\"ok\":true,\"frame\":")
     push_dec_u64(mut out, frame_idx)
     out.push_byte('}')
     finish_utf8(out)
+}
+
+priv fn encode_wait_job_done_json(b: bot.BotController, jid: u32, frame_idx: u64) -> str {
+    match bot.job_result(b, jid) {
+        .Some(r) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+            out.push_str("{\"ok\":")
+            out.push_str(if r.state == .Succeeded { "true" } else { "false" })
+            out.push_str(",\"frame\":")
+            push_dec_u64(mut out, frame_idx)
+            out.push_str(",\"job_id\":")
+            push_dec_u64(mut out, r.job_id.to_u64())
+            out.push_str(",\"kind\":")
+            push_json_str(mut out, bot.job_kind_name(r.kind), 32u64)
+            out.push_str(",\"state\":")
+            push_json_str(mut out, bot.job_state_name(r.state), 32u64)
+            out.push_str(",\"reason\":")
+            push_json_str(mut out, r.reason, MAX_LOG_STR_BYTES)
+            out.push_str(",\"elapsed_ticks\":")
+            push_dec_u64(mut out, r.elapsed_ticks.to_u64())
+            out.push_byte('}')
+            finish_utf8(out)
+        },
+        .None => encode_wait_ok_json(frame_idx),
+    }
 }
 
 priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, expected: str) -> bool {
@@ -3279,7 +3352,15 @@ priv fn drain_next_wait(
             let satisfied: bool = wait_is_satisfied(srv, frame, ui_ctx, srv.waits[i], cur_frame)
             if satisfied {
                 let cid: i32 = srv.waits[i].client_id
-                let resp: std.bytes.Bytes = build_json_response(200u16, encode_wait_ok_json(cur_frame))
+                let wbody: str = match srv.waits[i].kind {
+                    .JobDone => encode_wait_job_done_json(
+                        srv.bot_ctrl,
+                        (srv.waits[i].target_frame & 0xFFFFFFFFu64).to_u32(),
+                        cur_frame,
+                    ),
+                    _ => encode_wait_ok_json(cur_frame),
+                }
+                let resp: std.bytes.Bytes = build_json_response(200u16, wbody)
                 srv.waits[i].active = false
                 if srv.active_wait_count > 0u32 {
                     srv.active_wait_count -= 1u32
@@ -3633,7 +3714,7 @@ priv fn handle_wait_request(
                 return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
             }
             if is_bot_job_done(srv.bot_ctrl, jid.to_u32()) {
-                return .Some(build_json_response(200u16, encode_wait_ok_json(cur_frame)))
+                return .Some(build_json_response(200u16, encode_wait_job_done_json(srv.bot_ctrl, jid.to_u32(), cur_frame)))
             }
             let pw: PendingWait = PendingWait {
                 client_id: client_id,
@@ -4024,6 +4105,14 @@ priv fn dispatch_http_core(
                 out.push_byte('}')
                 return .Reply(build_json_response(400u16, finish_utf8(out)))
             },
+            .InvalidKey(bad_key) => {
+                let msg: str = "unknown key '${bad_key}'; valid keys: a-z, 0-9, f1-f12, space, escape, enter, tab, backspace, insert, delete, home, end, page_up, page_down, arrow_up/down/left/right, shift, left_shift, right_shift, ctrl, left_ctrl, right_ctrl, alt, left_alt, right_alt, left_super, right_super, caps_lock, bracket_left, bracket_right, minus, equal, backslash, semicolon, quote, backquote, comma, period, slash"
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                out.push_str("{\"error\":\"unknown_key\",\"message\":")
+                push_json_str(mut out, msg, MAX_LOG_STR_BYTES)
+                out.push_byte('}')
+                return .Reply(build_json_response(400u16, finish_utf8(out)))
+            },
             .NotCore => return .Reply(handle_bot_media_action(mut srv, frame, mut ui_ctx, body)),
         }
     }
@@ -4061,7 +4150,25 @@ priv fn dispatch_http_core(
                 }
             },
         }
-        return .Reply(build_json_response(200u16, encode_logs_json(srv, since)))
+        let mod_key: [u8] = "mod"
+        let mod_dec: std.bytes.Bytes = match find_query_param_bytes(query, mod_key) {
+            .None => std.bytes.Bytes.new(),
+            .Some(mv) => if mv.len() > 0u64 { url_decode_query(mv) } else { std.bytes.Bytes.new() },
+        }
+        let hide_key: [u8] = "hide_slow_frame"
+        let hide_slow_frame: bool = match find_query_param_bytes(query, hide_key) {
+            .None => false,
+            .Some(hv) => {
+                if hv.len() == 0u64 || eq_str_bytes("0", hv) || eq_str_bytes("false", hv) {
+                    false
+                } else if eq_str_bytes("1", hv) || eq_str_bytes("true", hv) {
+                    true
+                } else {
+                    return .Reply(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+                }
+            },
+        }
+        return .Reply(build_json_response(200u16, encode_logs_json(srv, since, mod_dec.view_of(), hide_slow_frame)))
     }
     if eq_str_bytes("/events", path) {
         if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }

@@ -30,6 +30,11 @@ pub const DEFAULT_STUCK_MIN_DIST: f64 = 0.05f64
 /// Default maximum turn rate in degrees per tick used by `Goto` and `Follow`.
 pub const DEFAULT_TURN_RATE_DEG: f32 = 45.0f32
 
+/// Maximum eye-to-hit block reach distance in blocks enforced by `Dig`, `Interact`, and `Place`.
+pub const MAX_BLOCK_REACH_DIST: f64 = 6.0f64
+
+priv const MAX_BLOCK_REACH_SQ: f64 = MAX_BLOCK_REACH_DIST * MAX_BLOCK_REACH_DIST
+
 /// Sentinel `VirtualInput.hotbar_slot` meaning "keep the currently selected slot".
 pub const HOTBAR_UNCHANGED: i8 = -1i8
 
@@ -236,7 +241,7 @@ pub struct JobResult {
     /// Terminal lifecycle state.
     pub state: JobState
     /// Short machine-readable reason (`"ok"`, `"broken"`, `"stuck"`, `"timeout"`, `"cancelled"`,
-    /// `"empty_path"`, `"invalid_pose"`, or `"invalid_target"`).
+    /// `"empty_path"`, `"invalid_pose"`, `"invalid_target"`, or `"out_of_reach"`).
     pub reason: str
     /// Number of ticks the job executed while active before terminating.
     pub elapsed_ticks: u32
@@ -1524,6 +1529,13 @@ priv fn step_active_once(
             0.5f32,
             0.5f32,
         )
+        let rdx: f64 = hx - pose.x
+        let rdy: f64 = hy - pose.eye_y
+        let rdz: f64 = hz - pose.z
+        if !(rdx * rdx + rdy * rdy + rdz * rdz <= MAX_BLOCK_REACH_SQ) {
+            finish_active(mut b, .Failed, "out_of_reach", tick)
+            return VirtualInput.zero()
+        }
         let (vi, may_press): (VirtualInput, bool) = aim_before_press(mut b, pose, hx, hy, hz)
         if !may_press {
             return vi
@@ -1550,6 +1562,13 @@ priv fn step_active_once(
             b.active.u,
             b.active.v,
         )
+        let rdx: f64 = hx - pose.x
+        let rdy: f64 = hy - pose.eye_y
+        let rdz: f64 = hz - pose.z
+        if !(rdx * rdx + rdy * rdy + rdz * rdz <= MAX_BLOCK_REACH_SQ) {
+            finish_active(mut b, .Failed, "out_of_reach", tick)
+            return VirtualInput.zero()
+        }
         let (vi, may_press): (VirtualInput, bool) = aim_before_press(mut b, pose, hx, hy, hz)
         vi.sneak = b.active.sneak
         if kind == .Place {

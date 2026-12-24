@@ -248,6 +248,29 @@ pub fn gen_new_tests(mod_ns: str, use_ui: bool, use_gpu: bool, use_world: bool) 
 
 priv const NEW_USAGE: str = "usage: marrow new <mod-id> [--dir <path>] [--ui] [--gpu] [--world|--sim] [--json]"
 
+/// Returns `true` when `id` is a valid mod identifier (1..=64 ASCII bytes, starting with `[a-z]`,
+/// followed by `[a-z0-9_-]`).
+pub fn is_valid_mod_id(id: str) -> bool {
+    let n: u64 = id.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    let first: u8 = id.byte(0u64)
+    if first < 'a' || first > 'z' {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let c: u8 = id.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
 priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     if args.len() < 2u64 {
         err_line(NEW_USAGE)
@@ -258,7 +281,7 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let use_ui: bool = false
     let use_gpu: bool = false
     let use_world: bool = false
-    let as_json: bool = false
+    let as_json: bool = has_flag(args, "--json")
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -280,13 +303,17 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         } else if a.len() > 0u64 && a.byte(0u64) != '-' && mod_id.len() == 0u64 {
             mod_id = a
         } else {
-            err_line("error: unknown argument: ${a}")
+            cli_err_out(as_json, "unknown argument: ${a}")
             return 2u8
         }
         i += 1u64
     }
     if mod_id.len() == 0u64 {
-        err_line("error: missing <mod-id>")
+        cli_err_out(as_json, "missing <mod-id>")
+        return 2u8
+    }
+    if !is_valid_mod_id(mod_id) {
+        cli_err_out(as_json, "invalid mod id '${mod_id}': expected lowercase ASCII letters, digits, '-' or '_' starting with a letter")
         return 2u8
     }
     let mod_ns: str = sanitize_ident(mod_id)
@@ -294,7 +321,7 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         out_dir = mod_id.clone()
     }
     if !fs_mkdir_all(out_dir) {
-        err_line("error: cannot create directory ${out_dir}")
+        cli_err_out(as_json, "cannot create directory ${out_dir}")
         return 1u8
     }
     let p_pkg: str = pjoin(out_dir, "package.blood")
@@ -313,7 +340,7 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let ok3: bool = fs_write_text(p_lib, gen_new_lib(mod_ns, use_ui, use_gpu, use_world))
     let ok4: bool = fs_write_text(p_tst, gen_new_tests(mod_ns, use_ui, use_gpu, use_world))
     if !ok1 || !ok2 || !ok3 || !ok4 {
-        err_line("error: failed to write one or more files into ${out_dir}")
+        cli_err_out(as_json, "failed to write one or more files into ${out_dir}")
         return 1u8
     }
     if as_json {
@@ -1299,7 +1326,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let root: str = "."
     let run_blood: bool = false
     let strict_wiring: bool = false
-    let as_json: bool = false
+    let as_json: bool = has_flag(args, "--json")
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
@@ -1315,7 +1342,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         } else if a.len() > 0u64 && a.byte(0u64) != '-' {
             root = a
         } else {
-            err_line(CHECK_USAGE)
+            cli_err_out(as_json, CHECK_USAGE)
             return 2u8
         }
         i += 1u64
@@ -1348,7 +1375,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     }
 
     if names.len() == 0u64 {
-        err_line("error: no Marrow package.blood manifests found under ${root}")
+        cli_err_out(as_json, "no Marrow package.blood manifests found under ${root}")
         return 1u8
     }
 
@@ -1361,7 +1388,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
             match find_name_idx(names, dname) {
                 .Some(didx) => edges.push((pi.to_u32(), didx)),
                 .None => {
-                    err_line("error: package '${names[pi]}' depends on unknown package '${dname}'")
+                    cli_err_out(as_json, "package '${names[pi]}' depends on unknown package '${dname}'")
                     return 1u8
                 },
             }
@@ -1680,7 +1707,7 @@ priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
 // 4. `marrow build <mod-dir> [--dev|--release] [-o <out>] [--sdk <dir>]`
 // ---------------------------------------------------------------------------
 
-priv const BUILD_USAGE: str = "usage: marrow build <mod-or-mods-dir> [--dev|--release] [-o <out.bmod.ext>] [--sdk <dir>] [--json]"
+priv const BUILD_USAGE: str = "usage: marrow build <mod-or-mods-dir> [--dev|--release] [-o <out.bmod.ext>] [--sdk <dir>] [--db <dir>] [--json]"
 
 priv fn resolve_mod_id_from_dir(mod_dir: str) -> str needs { std.sys.Fs } {
     let mp: str = pjoin(mod_dir, "marrow.blood")
@@ -1716,7 +1743,17 @@ priv fn build_mod_library(
     release: bool,
     out_path: str,
 ) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    match compile_mods_to_bmod(mod_dir, "", sdk_dir, true, release, "") {
+    build_mod_library_with_db(mod_dir, sdk_dir, release, out_path, "")
+}
+
+priv fn build_mod_library_with_db(
+    mod_dir: str,
+    sdk_dir: str,
+    release: bool,
+    out_path: str,
+    db_dir: str,
+) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    match compile_mods_to_bmod_with_db(mod_dir, "", sdk_dir, true, release, "", db_dir) {
         .Ok { value } => {
             let parent: str = pparent(out_path)
             if (parent.len() > 0u64 && !fs_mkdir_all(parent)) || !fs_write_bytes(out_path, value.bmod_bytes.view_of()) {
@@ -1737,7 +1774,8 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let release: bool = false
     let out_path: str = ""
     let sdk_dir: str = ""
-    let as_json: bool = false
+    let db_dir: str = ""
+    let as_json: bool = has_flag(args, "--json")
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
@@ -1754,18 +1792,33 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         } else if a == "--sdk" && i + 1u64 < args.len() {
             i += 1u64
             sdk_dir = args[i].clone()
+        } else if a == "--db" {
+            match fuse_take_flag_val(args, mut i, "--db") {
+                .Ok { value } => db_dir = move value,
+                .Err { error } => {
+                    cli_err_out(as_json, error)
+                    return 2u8
+                },
+            }
+        } else if a.starts_with("--db=") {
+            let v: str = a[5u64..a.len()].clone()
+            if v.len() == 0u64 || fuse_has_control_chars(v) {
+                cli_err_out(as_json, "--db received an invalid path")
+                return 2u8
+            }
+            db_dir = move v
         } else if a == "--json" {
             as_json = true
         } else if a.len() > 0u64 && a.byte(0u64) != '-' && mod_dir.len() == 0u64 {
             mod_dir = a
         } else {
-            err_line("error: unknown argument: ${a}")
+            cli_err_out(as_json, "unknown argument: ${a}")
             return 2u8
         }
         i += 1u64
     }
     if mod_dir.len() == 0u64 {
-        err_line("error: missing <mod-dir>")
+        cli_err_out(as_json, "missing <mod-dir>")
         return 2u8
     }
     if out_path.len() == 0u64 {
@@ -1777,7 +1830,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     }
 
     let t0: u64 = std.sys.Clock.now()
-    let failure: str = match build_mod_library(mod_dir, sdk_dir, release, out_path) {
+    let failure: str = match build_mod_library_with_db(mod_dir, sdk_dir, release, out_path, db_dir) {
         .Ok { .. } => "",
         .Err { error } => move error,
     }
@@ -2230,5 +2283,78 @@ test "cli_check_warns_on_unwired_host_hooks_non_fatal" {
         assert js.contains("\"ok\":true")
         assert js.contains("\"warnings\":[")
         assert js.contains("not dispatched by the 1.21.1 host")
+    }
+}
+
+test "cli_issue_65_new_id_validation_check_json_and_build_db" {
+    assert is_valid_mod_id("a")
+    assert is_valid_mod_id("demo")
+    assert is_valid_mod_id("my_mod-2")
+    let id64: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < 64u64 {
+        id64.push_byte('a')
+        k += 1u64
+    }
+    assert is_valid_mod_id(bytes_to_str_lossy(id64))
+    let id65: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k2: u64 = 0u64
+    while k2 < 65u64 {
+        id65.push_byte('a')
+        k2 += 1u64
+    }
+    assert !is_valid_mod_id(bytes_to_str_lossy(id65))
+    assert !is_valid_mod_id("")
+    assert !is_valid_mod_id("Bad")
+    assert !is_valid_mod_id("1abc")
+    assert !is_valid_mod_id("-abc")
+    assert !is_valid_mod_id("_abc")
+    assert !is_valid_mod_id("Bad Name!")
+    assert !is_valid_mod_id("../escape")
+
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-i65-new-check-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+        assert fs_mkdir_all(base)
+
+        let ghost: str = pjoin(base, "ghost-mod")
+        assert cmd_new(["new", "Bad Name!", "--dir", ghost.clone()]) == 2u8
+        assert !fs_exists(ghost)
+        assert install_capture_take(out_cap).len() == 0u64
+        assert install_capture_take(err_cap).contains("invalid mod id 'Bad Name!'")
+
+        assert cmd_new(["new", "Bad Name!", "--dir", ghost.clone(), "--json"]) == 2u8
+        assert !fs_exists(ghost)
+        let nj: str = install_capture_take(out_cap)
+        assert is_valid_json_text(nj.trim()) && nj.contains("\"ok\":false") && nj.contains("Bad Name!")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert cmd_check(["check", base.clone(), "--json"]) == 1u8
+        let cj: str = install_capture_take(out_cap)
+        assert is_valid_json_text(cj.trim()) && cj.contains("\"ok\":false") && cj.contains("no Marrow package.blood")
+        assert cmd_check(["check", "--bogus", "--json"]) == 2u8
+        let cbj: str = install_capture_take(out_cap)
+        assert is_valid_json_text(cbj.trim()) && cbj.contains("\"ok\":false")
+
+        assert cmd_build(["build", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("--db <dir>")
+        assert cmd_build(["build", "--db", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("\"ok\":false")
+        assert cmd_build(["build", "--db=", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("\"ok\":false")
     }
 }

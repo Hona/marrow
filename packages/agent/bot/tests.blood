@@ -2026,3 +2026,43 @@ test "use_item enforces timeout_ticks and releases use_hold on expiry" {
     let .Some(r_cap2) = job_result(ctrl, j_cap2) else { assert false; return }
     assert r_cap2.state == .TimedOut && r_cap2.elapsed_ticks == 3u32
 }
+
+test "block_reach_enforces_max_6_blocks_for_dig_interact_place" {
+    assert MAX_BLOCK_REACH_DIST == 6.0f64
+    let ctrl: BotController = BotController.new()
+    // Exact eye at (0.0, 1.5, 0.5) so WEST face center of (6, 1, 0) is (6.0, 1.5, 0.5) -> dist 6.0 exactly.
+    let exact_pose: BotPose = BotPose {
+        x: 0.0f64
+        y: 0.0f64
+        z: 0.5f64
+        eye_y: 1.5f64
+        yaw: -90.0f32
+        pitch: 0.0f32
+        vx: 0.0f32
+        vy: 0.0f32
+        vz: 0.0f32
+        on_ground: true
+        in_water: false
+    }
+    let j_edge: u32 = enqueue_interact(mut ctrl, 6i32, 1i32, 0i32, mesh.FACE_WEST, 0.5f32, 0.5f32, false)
+    let vi_edge: VirtualInput = step_past_turn(mut ctrl, exact_pose, 1u64)
+    assert vi_edge.use_hold
+    let .Some(re) = job_result(ctrl, j_edge) else { assert false; return }
+    assert re.state == .Succeeded
+
+    // Beyond 6.0 blocks fails immediately with out_of_reach and zero input for Dig, Interact, and Place.
+    let far_jobs: [u32; 3] = [
+        enqueue_dig(mut ctrl, 7i32, 1i32, 0i32, mesh.FACE_WEST, 10u32, 20u32),
+        enqueue_interact(mut ctrl, 7i32, 1i32, 0i32, mesh.FACE_WEST, 0.5f32, 0.5f32, false),
+        enqueue_place(mut ctrl, 7i32, 1i32, 0i32, mesh.FACE_WEST, 0.5f32, 0.5f32, false, 1i8),
+    ]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let vi: VirtualInput = step_tick(mut ctrl, exact_pose, false, 10u64 + i)
+        assert vi == VirtualInput.zero()
+        let .Some(rf) = job_result(ctrl, far_jobs[i]) else { assert false; return }
+        assert rf.state == .Failed && rf.reason == "out_of_reach" && rf.elapsed_ticks == 0u32
+        i += 1u64
+    }
+    assert is_idle(ctrl)
+}

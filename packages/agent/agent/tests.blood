@@ -1450,7 +1450,7 @@ test "wave6 state splash_done, bot_media flags, and wait predicates (pure)" {
     assert ss == 200u16
     let (sj_ok, bw_j) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 3000u64, "{\"job_done\":1}")
     assert sj_ok == 200u16
-    assert bw_j == "{\"ok\":true,\"frame\":12}"
+    assert bw_j == "{\"ok\":false,\"frame\":12,\"job_id\":1,\"kind\":\"move\",\"state\":\"cancelled\",\"reason\":\"cancelled\",\"elapsed_ticks\":1}"
     let (si_ok, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 3000u64, "{\"idle\":true}")
     assert si_ok == 200u16
 }
@@ -3285,4 +3285,103 @@ test "GET /bench continuous frame-1 spike counters reset only on reset_frame_spi
         std.json.Bad { .. } => false,
     }
     assert ok3
+}
+
+test "issue_65_job_done_outcome_last_job_keys_and_log_filters" {
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, 40199u32)
+    let frame: wire.HostFrame = make_frame()
+    wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 50u64)
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Initial GET /state has no last_job.
+    let (s0, b0) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 100u64, "")
+    assert s0 == 200u16 && !b0.contains("\"last_job\":")
+
+    // Enqueue a far dig job, park wait, step tick -> fails out_of_reach, deferred drain emits full outcome.
+    let (sd, bd) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 200u64, "{\"type\":\"dig\",\"x\":20,\"y\":64,\"z\":0}")
+    assert sd == 200u16 && bd == "{\"ok\":true,\"job_id\":1}"
+    let (sp, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 200u64, "{\"job_done\":1}")
+    assert sp == 0u16
+    let pose: bot.BotPose = bot.bot_pose(0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32)
+    let _ = bot.step_tick(mut srv.bot_ctrl, pose, false, 1u64)
+    let .Some((_, cid, resp_bytes)) = drain_next_wait(mut srv, 0u64, frame, ui_ctx, 51u64, 300u64) else {
+        assert false
+        return
+    }
+    let _ = cid
+    let (dst, dbody) = (split_resp(resp_bytes.view_of()).0, split_resp(resp_bytes.view_of()).2)
+    assert dst == 200u16
+    assert dbody == "{\"ok\":false,\"frame\":51,\"job_id\":1,\"kind\":\"dig\",\"state\":\"failed\",\"reason\":\"out_of_reach\",\"elapsed_ticks\":0}"
+
+    // GET /state includes last_job after completion.
+    let (s1, b1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 300u64, "")
+    assert s1 == 200u16
+    assert b1.contains("\"last_job\":{\"job_id\":1,\"kind\":\"dig\",\"state\":\"failed\",\"reason\":\"out_of_reach\",\"elapsed_ticks\":0}")
+
+    // Succeeded job reports ok:true on immediate /wait.
+    let (sm, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 400u64, "{\"type\":\"move\",\"forward\":true,\"ticks\":1}")
+    assert sm == 200u16
+    let _ = bot.step_tick(mut srv.bot_ctrl, pose, false, 2u64)
+    let (sw, bw) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 500u64, "{\"job_done\":2}")
+    assert sw == 200u16
+    assert bw == "{\"ok\":true,\"frame\":50,\"job_id\":2,\"kind\":\"move\",\"state\":\"succeeded\",\"reason\":\"ok\",\"elapsed_ticks\":1}"
+
+    // snake_case / kebab-case key names and aliases.
+    assert parse_key_name("left_shift") == .Some(340u32)
+    assert parse_key_name("right_shift") == .Some(344u32)
+    assert parse_key_name("left_control") == .Some(341u32)
+    assert parse_key_name("left_ctrl") == .Some(341u32)
+    assert parse_key_name("right_control") == .Some(345u32)
+    assert parse_key_name("right_ctrl") == .Some(345u32)
+    assert parse_key_name("left_alt") == .Some(342u32)
+    assert parse_key_name("right_alt") == .Some(346u32)
+    assert parse_key_name("left_super") == .Some(343u32)
+    assert parse_key_name("right_super") == .Some(347u32)
+    assert parse_key_name("page_up") == .Some(266u32)
+    assert parse_key_name("page_down") == .Some(267u32)
+    assert parse_key_name("arrow_up") == .Some(265u32)
+    assert parse_key_name("arrow_down") == .Some(264u32)
+    assert parse_key_name("arrow_left") == .Some(263u32)
+    assert parse_key_name("arrow_right") == .Some(262u32)
+    assert parse_key_name("bracket_left") == .Some(91u32)
+    assert parse_key_name("bracket_right") == .Some(93u32)
+    assert parse_key_name("caps_lock") == .Some(280u32)
+    assert parse_key_name("shift") == .Some(340u32)
+    assert parse_key_name("ctrl") == .Some(341u32)
+    assert parse_key_name("alt") == .Some(342u32)
+    assert parse_key_name("left-shift") == .Some(340u32)
+    assert parse_key_name("_") is .None
+    assert parse_key_name("-a") is .None
+    assert parse_key_name("") is .None
+
+    // Unknown key returns 400 unknown_key with JSON-escaped message.
+    let (sk, bk) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 600u64, "{\"type\":\"key\",\"key\":\"bogus\\\"key\"}")
+    assert sk == 400u16
+    let ck: std.json.Cursor = std.json.Cursor.new(bk)
+    let key_err_ok: bool = try {
+        let ec: str = ck.field("error")?.as_str()?
+        let em: str = ck.field("message")?.as_str()?
+        ec == "unknown_key" && em.contains("bogus\"key") && em.contains("valid keys:")
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert key_err_ok
+
+    // GET /logs ?mod= and ?hide_slow_frame=1 filtering while preserving next_seq.
+    record_log(mut srv, 1u8, "runtime", "[Marrow] slow_frame frame=1 total_ms=80", "")
+    record_log(mut srv, 0u8, "runtime", "loaded pack", "")
+    record_log(mut srv, 0u8, "alpha", "hello alpha", "")
+    record_log(mut srv, 2u8, "beta", "trap boom", "oob")
+
+    let (la, ba) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs?hide_slow_frame=1", 700u64, "")
+    assert la == 200u16 && ba.contains("\"next_seq\":5") && !ba.contains("slow_frame") && ba.contains("loaded pack") && ba.contains("hello alpha")
+    let (lm, bm) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs?mod=alpha&hide_slow_frame=1", 700u64, "")
+    assert lm == 200u16 && bm.contains("\"next_seq\":5") && bm.contains("hello alpha") && !bm.contains("loaded pack") && !bm.contains("trap boom")
+    let (lr, br) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs?mod=runtime&hide_slow_frame=1", 700u64, "")
+    assert lr == 200u16 && br.contains("loaded pack") && !br.contains("slow_frame")
+    let (lall, ball) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs", 700u64, "")
+    assert lall == 200u16 && ball.contains("slow_frame")
+    let (lbad, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs?hide_slow_frame=maybe", 700u64, "")
+    assert lbad == 400u16
 }

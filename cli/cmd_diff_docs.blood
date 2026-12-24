@@ -2890,7 +2890,7 @@ priv fn doc_print_item_detail(it: DocItem) needs { std.sys.Stdio } {
 
 priv const DOCS_USAGE: str = "usage: marrow docs [--root <dir>] [--symbol <name>] [--pkg <name>] [--out <file.json>] [--json] [--site-schema] | marrow docs --verify [--root <dir>] [--json]"
 
-priv fn cmd_docs(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn cmd_docs(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let root: str = ""
     let root_set: bool = false
     let symbol: str = ""
@@ -2945,8 +2945,23 @@ priv fn cmd_docs(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     if !root_set {
         if fs_exists("workspace.blood") {
             root = "."
-        } else {
+        } else if fs_is_dir("packages") {
             root = "packages"
+        } else {
+            match resolve_sdk_root("", ".") {
+                .Ok { value } => {
+                    root = if fs_exists(pjoin(value, "workspace.blood")) {
+                        move value
+                    } else if fs_is_dir(pjoin(value, "packages")) {
+                        pjoin(value, "packages")
+                    } else {
+                        move value
+                    }
+                },
+                .Err { .. } => {
+                    root = "packages"
+                },
+            }
         }
     }
 
@@ -2990,7 +3005,7 @@ priv fn cmd_docs(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             pkg_dir: ""
         })
     } else {
-        err_line("error: docs root not found: ${root}")
+        cli_err_out(as_json, "docs root not found: ${root} (run 'marrow sdk install', pass --root <sdk-or-repo-dir>, or set MARROW_SDK)")
         return 1u8
     }
 
@@ -3650,7 +3665,7 @@ test "cli_diff_png_crop_sum_abs_and_max_mae_gate" {
 }
 
 test "cli_docs_help_and_unknown_flag_exit_codes" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
         defer { std.sync.Shared.release_mutex(move cap) }
         provide { E2eCaptureStdio(cap) } {
@@ -3702,5 +3717,28 @@ test "docs_all_workspace_packages_have_summaries" {
             i += 1u64
         }
         assert doc_package_summary("unknown_workspace_pkg").len() == 0u64
+    }
+}
+
+test "cli_issue_65_docs_missing_root_hint_and_json" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let missing: str = pjoin(std.sys.temp_dir(), "marrow-i65-missing-docs-root")
+        assert cmd_docs(["docs", "--root", missing, "--json"]) == 1u8
+        let dj: str = install_capture_take(out_cap)
+        assert is_valid_json_text(dj.trim())
+        assert dj.contains("\"ok\":false")
+        assert dj.contains("marrow sdk install")
+        assert dj.contains("MARROW_SDK")
+        assert install_capture_take(err_cap).len() == 0u64
     }
 }

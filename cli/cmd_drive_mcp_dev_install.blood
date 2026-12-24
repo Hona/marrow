@@ -135,7 +135,39 @@ priv fn is_valid_json_number(s: str) -> bool {
     i == n
 }
 
-priv const DRIVE_USAGE: str = "usage: marrow drive <state|tree|act|wait|shot|bench|logs|cmd|look|goto|place|interact> [args...] [--game-dir <dir>] [--json]"
+priv const DRIVE_USAGE: str = "usage: marrow drive <state|tree|act|wait|shot|bench|logs|cmd|chat|look|goto|place|interact> [args...] [--game-dir <dir>] [--json]"
+
+priv fn drive_verb_usage(verb: str) -> Option<str> {
+    if verb == "state" {
+        .Some("usage: marrow drive state [--game-dir <dir>] [--json]")
+    } else if verb == "tree" {
+        .Some("usage: marrow drive tree [--game-dir <dir>] [--json]")
+    } else if verb == "act" {
+        .Some("usage: marrow drive act <json | key|click|slider|toggle|cmd|chat|look|goto|place|interact|reload ...> [--game-dir <dir>] [--json]")
+    } else if verb == "wait" {
+        .Some("usage: marrow drive wait [<frames> | --frames <n> | --job <id> | <json>] [--timeout-ms <ms>] [--game-dir <dir>] [--json]")
+    } else if verb == "shot" || verb == "screenshot" {
+        .Some("usage: marrow drive shot [-o <file.png>] [--stage <final|world|ui>] [--region <x,y,w,h>] [--game-dir <dir>] [--json]")
+    } else if verb == "bench" {
+        .Some("usage: marrow drive bench [--game-dir <dir>] [--json]")
+    } else if verb == "logs" {
+        .Some("usage: marrow drive logs [<since> | --since <seq>] [--mod <id>] [--all] [--game-dir <dir>] [--json]")
+    } else if verb == "cmd" {
+        .Some("usage: marrow drive cmd <slash-cmd> [--game-dir <dir>] [--json]")
+    } else if verb == "chat" {
+        .Some("usage: marrow drive chat <text> [--game-dir <dir>] [--json]")
+    } else if verb == "look" {
+        .Some("usage: marrow drive look <yaw> <pitch> [--game-dir <dir>] [--json]")
+    } else if verb == "goto" {
+        .Some("usage: marrow drive goto <x> <y> <z> [--game-dir <dir>] [--json]")
+    } else if verb == "place" {
+        .Some("usage: marrow drive place <x> <y> <z> [--game-dir <dir>] [--json]")
+    } else if verb == "interact" {
+        .Some("usage: marrow drive interact <x> <y> <z> [face] [--game-dir <dir>] [--json]")
+    } else {
+        .None
+    }
+}
 
 /// Validated HTTP request plan parsed from `marrow drive ...` arguments.
 pub struct DrivePlan {
@@ -217,9 +249,43 @@ priv fn build_cmd_act_json(parts: Vec<str>, start_idx: u64) -> Result<str, str> 
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
     }
+    if !cmd_text.starts_with("/") {
+        return .Err("slash command must start with '/' (use 'marrow drive chat <text>' to send public chat)")
+    }
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
     jb.push_str("{\"type\":\"cmd\",\"text\":")
     json_push_str(mut jb, cmd_text)
+    jb.push_byte('}')
+    .Ok(bytes_to_str_lossy(jb))
+}
+
+priv fn build_chat_act_json(parts: Vec<str>, start_idx: u64) -> Result<str, str> {
+    if start_idx >= parts.len() {
+        return .Err("usage: marrow drive chat <text>")
+    }
+    let tb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = start_idx
+    while i < parts.len() {
+        if i > start_idx {
+            tb.push_byte(' ')
+        }
+        tb.push_str(parts[i])
+        i += 1u64
+    }
+    let chat_text: str = bytes_to_str_lossy(tb)
+    if chat_text.len() == 0u64 {
+        return .Err("chat text must be non-empty")
+    }
+    if chat_text.starts_with("/") {
+        return .Err("chat message cannot start with '/' (use 'marrow drive cmd <slash-cmd>' to run a command)")
+    }
+    match validate_e2e_cmd_text(chat_text) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"type\":\"chat\",\"text\":")
+    json_push_str(mut jb, chat_text)
     jb.push_byte('}')
     .Ok(bytes_to_str_lossy(jb))
 }
@@ -310,6 +376,8 @@ priv fn build_act_payload(pos: Vec<str>) -> Result<str, str> {
         return .Ok(bytes_to_str_lossy(jb))
     } else if first == "cmd" && pos.len() >= 2u64 {
         return build_cmd_act_json(pos, 1u64)
+    } else if first == "chat" && pos.len() >= 2u64 {
+        return build_chat_act_json(pos, 1u64)
     } else if first == "look" && pos.len() == 3u64 {
         return build_look_act_json(pos[1u64], pos[2u64])
     } else if first == "goto" && pos.len() == 4u64 {
@@ -365,6 +433,7 @@ pub fn is_valid_drive_verb(verb: str) -> bool {
         || verb == "bench"
         || verb == "logs"
         || verb == "cmd"
+        || verb == "chat"
         || verb == "look"
         || verb == "goto"
         || verb == "place"
@@ -382,8 +451,11 @@ pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, 
     let stage: str = ""
     let crop_region: str = ""
     let since: str = ""
+    let mod_filter: str = ""
+    let show_all_logs: bool = false
     let out_opt: Option<str> = .None
     let frames_opt: Option<str> = .None
+    let job_opt: Option<str> = .None
     let timeout_ms: u32 = 5000u32
     let pos: Vec<str> = Vec.new<str>()
 
@@ -394,10 +466,12 @@ pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, 
             || a == "--stage"
             || a == "--region"
             || a == "--since"
+            || a == "--mod"
             || a == "--timeout-ms"
             || a == "-o"
             || a == "--out"
             || a == "--frames"
+            || a == "--job"
         {
             if i + 1u64 >= args.len() {
                 return .Err("missing value for ${a}")
@@ -412,6 +486,8 @@ pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, 
                 crop_region = move v
             } else if a == "--since" {
                 since = move v
+            } else if a == "--mod" {
+                mod_filter = move v
             } else if a == "-o" || a == "--out" {
                 if v.len() == 0u64 {
                     return .Err("missing value for ${a}")
@@ -419,12 +495,16 @@ pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, 
                 out_opt = .Some(move v)
             } else if a == "--frames" {
                 frames_opt = .Some(move v)
+            } else if a == "--job" {
+                job_opt = .Some(move v)
             } else {
                 match parse_u32_dec_opt(v) {
                     .Some(tv) => timeout_ms = tv,
                     .None => return .Err("invalid --timeout-ms value '${v}' (expected non-negative integer)"),
                 }
             }
+        } else if a == "--all" {
+            show_all_logs = true
         } else if a == "--json" {
             as_json = true
         } else {
@@ -440,6 +520,15 @@ pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, 
     if frames_opt is .Some && sub != "wait" {
         return .Err("--frames is only valid with 'marrow drive wait'")
     }
+    if job_opt is .Some && sub != "wait" {
+        return .Err("--job is only valid with 'marrow drive wait'")
+    }
+    if mod_filter.len() > 0u64 && sub != "logs" {
+        return .Err("--mod is only valid with 'marrow drive logs'")
+    }
+    if show_all_logs && sub != "logs" {
+        return .Err("--all is only valid with 'marrow drive logs'")
+    }
 
     let method: str = "GET"
     let path: str = "/state"
@@ -454,20 +543,36 @@ pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, 
         }
         path = "/${sub}"
     } else if sub == "logs" {
+        let eff_since: str = ""
         if since.len() > 0u64 {
             if pos.len() > 0u64 {
                 return .Err("unexpected argument '${pos[0u64]}' for 'marrow drive logs'")
             }
-            path = "/logs?since="
-            path.push(url_encode_query(since))
+            eff_since = url_encode_query(since)
         } else if pos.len() == 1u64 && is_all_digits(pos[0u64]) {
-            path = "/logs?since="
-            path.push(pos[0u64])
+            eff_since = pos[0u64].clone()
         } else if pos.len() > 0u64 {
             return .Err("unexpected argument '${pos[0u64]}' for 'marrow drive logs'")
-        } else {
-            path = "/logs"
         }
+        let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+        pb.push_str("/logs")
+        let has_q: bool = false
+        if eff_since.len() > 0u64 {
+            pb.push_str("?since=")
+            pb.push_str(eff_since)
+            has_q = true
+        }
+        if mod_filter.len() > 0u64 {
+            pb.push_byte(if has_q { '&' } else { '?' })
+            pb.push_str("mod=")
+            pb.push_str(url_encode_query(mod_filter))
+            has_q = true
+        }
+        if !show_all_logs {
+            pb.push_byte(if has_q { '&' } else { '?' })
+            pb.push_str("hide_slow_frame=1")
+        }
+        path = bytes_to_str_lossy(pb)
     } else if sub == "act" {
         method = "POST"
         path = "/act"
@@ -479,6 +584,13 @@ pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, 
         method = "POST"
         path = "/act"
         body = match build_cmd_act_json(pos, 0u64) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+    } else if sub == "chat" {
+        method = "POST"
+        path = "/act"
+        body = match build_chat_act_json(pos, 0u64) {
             .Ok { value } => move value,
             .Err { error } => return .Err(move error),
         }
@@ -527,45 +639,67 @@ pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, 
         method = "POST"
         path = "/wait"
         timeout_ms = if timeout_ms < 15000u32 { 15000u32 } else { timeout_ms }
-        match frames_opt {
-            .Some(fs) => {
+        if frames_opt is .Some && job_opt is .Some {
+            return .Err("cannot combine --frames with --job")
+        }
+        match job_opt {
+            .Some(js) => {
                 if pos.len() > 0u64 {
-                    return .Err("unexpected positional argument '${pos[0u64]}' with --frames")
+                    return .Err("unexpected positional argument '${pos[0u64]}' with --job")
                 }
-                let frames: u64 = match parse_u64_dec_opt(fs.trim()) {
+                let jid: u64 = match parse_u64_dec_opt(js.trim()) {
                     .Some(v) => v,
-                    .None => return .Err("invalid --frames value '${fs}' (expected non-negative integer)"),
+                    .None => return .Err("invalid --job value '${js}' (expected positive 32-bit job id)"),
+                }
+                if jid == 0u64 || jid > 4294967295u64 {
+                    return .Err("invalid --job value '${js}' (expected positive 32-bit job id)")
                 }
                 let jb: std.bytes.Bytes = std.bytes.Bytes.new()
-                jb.push_str("{\"frames\":")
-                jb.push_u64(frames)
+                jb.push_str("{\"job_done\":")
+                jb.push_u64(jid)
                 jb.push_byte('}')
                 body = bytes_to_str_lossy(jb)
             },
-            .None => {
-                if pos.len() == 0u64 {
-                    body = "{\"frames\":1}"
-                } else if pos.len() > 1u64 {
-                    return .Err("unexpected argument '${pos[1u64]}' for 'marrow drive wait'")
-                } else {
-                    let w0: str = pos[0u64].trim()
-                    if w0.len() > 0u64 && w0.byte(0u64) == '{' {
-                        if !is_complete_json_object(w0) {
-                            return .Err("invalid JSON wait payload")
-                        }
-                        body = move w0
-                    } else {
-                        let frames: u64 = match parse_u64_dec_opt(w0) {
-                            .Some(v) => v,
-                            .None => return .Err("invalid wait argument '${pos[0u64]}' (expected frame count, --frames <n>, or JSON object)"),
-                        }
-                        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
-                        jb.push_str("{\"frames\":")
-                        jb.push_u64(frames)
-                        jb.push_byte('}')
-                        body = bytes_to_str_lossy(jb)
+            .None => match frames_opt {
+                .Some(fs) => {
+                    if pos.len() > 0u64 {
+                        return .Err("unexpected positional argument '${pos[0u64]}' with --frames")
                     }
-                }
+                    let frames: u64 = match parse_u64_dec_opt(fs.trim()) {
+                        .Some(v) => v,
+                        .None => return .Err("invalid --frames value '${fs}' (expected non-negative integer)"),
+                    }
+                    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+                    jb.push_str("{\"frames\":")
+                    jb.push_u64(frames)
+                    jb.push_byte('}')
+                    body = bytes_to_str_lossy(jb)
+                },
+                .None => {
+                    if pos.len() == 0u64 {
+                        body = "{\"frames\":1}"
+                    } else if pos.len() > 1u64 {
+                        return .Err("unexpected argument '${pos[1u64]}' for 'marrow drive wait'")
+                    } else {
+                        let w0: str = pos[0u64].trim()
+                        if w0.len() > 0u64 && w0.byte(0u64) == '{' {
+                            if !is_complete_json_object(w0) {
+                                return .Err("invalid JSON wait payload")
+                            }
+                            body = move w0
+                        } else {
+                            let frames: u64 = match parse_u64_dec_opt(w0) {
+                                .Some(v) => v,
+                                .None => return .Err("invalid wait argument '${pos[0u64]}' (expected frame count, --frames <n>, --job <id>, or JSON object)"),
+                            }
+                            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+                            jb.push_str("{\"frames\":")
+                            jb.push_u64(frames)
+                            jb.push_byte('}')
+                            body = bytes_to_str_lossy(jb)
+                        }
+                    }
+                },
             },
         }
     } else if is_shot_verb {
@@ -607,7 +741,7 @@ pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, 
         }
         path = bytes_to_str_lossy(pb)
     } else {
-        return .Err("unknown drive verb '${sub}' (expected state|tree|act|wait|shot|bench|logs|cmd|look|goto|place|interact)")
+        return .Err("unknown drive verb '${sub}' (expected state|tree|act|wait|shot|bench|logs|cmd|chat|look|goto|place|interact)")
     }
 
     .Ok(DrivePlan {
@@ -624,14 +758,22 @@ pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, 
 }
 
 priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, sys.SysC } {
-    if args.len() >= 2u64 && (args[1u64] == "-h" || args[1u64] == "--help") {
-        out_line(DRIVE_USAGE)
+    if has_flag(args, "-h") || has_flag(args, "--help") {
+        if args.len() >= 2u64 {
+            match drive_verb_usage(args[1u64]) {
+                .Some(u) => out_line(u),
+                .None => out_line(DRIVE_USAGE),
+            }
+        } else {
+            out_line(DRIVE_USAGE)
+        }
         return 0u8
     }
+    let want_json: bool = has_flag(args, "--json")
     let plan: DrivePlan = match parse_drive_args(args, default_game_dir()) {
         .Ok { value } => move value,
         .Err { error } => {
-            err_line("error: ${error}")
+            cli_err_out(want_json, error)
             return 2u8
         },
     }
@@ -639,7 +781,7 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let ci: ControlInfo = match load_control(plan.game_dir) {
         .Ok { value } => move value,
         .Err { error } => {
-            err_line("error: ${error}")
+            cli_err_out(want_json, error)
             return 1u8
         },
     }
@@ -647,14 +789,14 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     let resp: HttpResp = match http_local_request(ci.port, ci.token, plan.method, plan.path, plan.body, plan.max_resp, plan.timeout_ms) {
         .Ok { value } => move value,
         .Err { error } => {
-            err_line("error: ${error}")
+            cli_err_out(want_json, error)
             return 1u8
         },
     }
 
     if resp.status < 200u32 || resp.status >= 300u32 {
         let msg: str = slice_to_str_lossy(resp.body.view_of())
-        err_line("error: HTTP ${resp.status}: ${msg}")
+        cli_err_out(want_json, "HTTP ${resp.status}: ${msg}")
         return 1u8
     }
 
@@ -663,7 +805,7 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
         if plan.out_path.len() > 0u64 {
             let out_png: str = plan.out_path
             if !fs_write_bytes(out_png, resp.body.view_of()) {
-                err_line("error: failed to write ${out_png}")
+                cli_err_out(as_json, "failed to write ${out_png}")
                 return 1u8
             }
             if as_json {
@@ -700,7 +842,7 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
 // 8. `marrow dev <mod-dir> [--game-dir <dir>] [--sdk <dir>] [--slot <n>] [--once]`
 // ---------------------------------------------------------------------------
 
-priv const DEV_USAGE: str = "usage: marrow dev <mod-or-mods-dir> [--game-dir <dir>] [--sdk <dir>] [--slot <n>] [--once] [--poll-ms 200]"
+priv const DEV_USAGE: str = "usage: marrow dev <mod-or-mods-dir> [--game-dir <dir>] [--sdk <dir>] [--db <dir>] [--slot <n>] [--once] [--poll-ms 200] [--json]"
 
 priv fn fingerprint_blood_sources(dir: str, rel: str, seed: u64) -> u64 needs { std.sys.Fs } {
     let cur: str = if rel.len() == 0u64 { dir.clone() } else { pjoin(dir, rel) }
@@ -809,39 +951,222 @@ priv fn dev_reload(
     }
 }
 
+priv struct DevRebuildOutcome {
+    priv ok: bool
+    priv reloaded: bool
+}
+
+priv struct DevTrapLog {
+    priv seq: u64
+    priv level: u64
+    priv mod_id: str
+    priv msg: str
+    priv trap_msg: str
+}
+
+priv fn dev_push_mod_ids_json(mut jb: std.bytes.Bytes, mod_ids: Vec<str>) {
+    jb.push_byte('[')
+    let i: u64 = 0u64
+    while i < mod_ids.len() {
+        if i > 0u64 {
+            jb.push_byte(',')
+        }
+        json_push_str(mut jb, mod_ids[i])
+        i += 1u64
+    }
+    jb.push_byte(']')
+}
+
+priv fn dev_format_trap_json(ev: DevTrapLog) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"event\":\"trap\",\"seq\":")
+    jb.push_u64(ev.seq)
+    jb.push_str(",\"level\":")
+    jb.push_u64(ev.level)
+    jb.push_str(",\"mod_id\":")
+    json_push_str(mut jb, ev.mod_id)
+    jb.push_str(",\"msg\":")
+    json_push_str(mut jb, ev.msg)
+    jb.push_str(",\"trap_msg\":")
+    json_push_str(mut jb, ev.trap_msg)
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+priv fn dev_collect_trap_logs(
+    logs_json: str,
+    watched_mods: Vec<str>,
+    mut next_seq: u64,
+) -> Vec<DevTrapLog> {
+    let out: Vec<DevTrapLog> = Vec.new<DevTrapLog>()
+    if eb_json_field_u64(logs_json, "next_seq") is .Some(ns) && ns > next_seq {
+        next_seq = ns
+    }
+    for entry in eb_json_field_arr_elems(logs_json, "entries") {
+        let seq: u64 = eb_json_field_u64(entry, "seq") ?? 0u64
+        if seq + 1u64 > next_seq {
+            next_seq = seq + 1u64
+        }
+        let mid: str = eb_json_field_str(entry, "mod_id") ?? ""
+        if watched_mods.len() > 0u64 && !str_vec_contains(watched_mods, mid) {
+            continue
+        }
+        let msg: str = eb_json_field_str(entry, "msg") ?? ""
+        let trap_msg: str = eb_json_field_str(entry, "trap_msg") ?? ""
+        let is_trap: bool = trap_msg.len() > 0u64
+            || msg.contains("quarantined")
+            || msg.contains("trap")
+            || msg.contains("Trap")
+        if is_trap {
+            let level: u64 = eb_json_field_u64(entry, "level") ?? 2u64
+            out.push(DevTrapLog {
+                seq: seq
+                level: level
+                mod_id: move mid
+                msg: move msg
+                trap_msg: move trap_msg
+            })
+        }
+    }
+    out
+}
+
+priv fn dev_fetch_log_seq_opt(ci: ControlInfo) -> Option<u64> needs { sys.SysC } {
+    match http_local_request(ci.port, ci.token, "GET", "/logs?since=18446744073709551615", "", 65536u64, 1000u32) {
+        .Ok { value } => {
+            if value.status != 200u32 {
+                return .None
+            }
+            let body: str = slice_to_str_lossy(value.body.view_of())
+            eb_json_field_u64(body, "next_seq")
+        },
+        .Err { .. } => .None,
+    }
+}
+
+priv fn dev_poll_traps(
+    ci: ControlInfo,
+    mut log_seq: u64,
+    watched_mods: Vec<str>,
+    as_json: bool,
+) needs { std.sys.Stdio, sys.SysC } {
+    if watched_mods.len() == 0u64 {
+        return
+    }
+    let path: str = "/logs?since=${log_seq}"
+    match http_local_request(ci.port, ci.token, "GET", path, "", 262144u64, 1000u32) {
+        .Ok { value } => {
+            if value.status != 200u32 {
+                return
+            }
+            let body: str = slice_to_str_lossy(value.body.view_of())
+            let traps: Vec<DevTrapLog> = dev_collect_trap_logs(body, watched_mods, mut log_seq)
+            let ti: u64 = 0u64
+            while ti < traps.len() {
+                let ev: DevTrapLog = traps[ti]
+                if as_json {
+                    out_line(dev_format_trap_json(ev))
+                } else if ev.trap_msg.len() > 0u64 {
+                    err_line("dev: trap [${ev.mod_id}] ${ev.msg}: ${ev.trap_msg}")
+                } else {
+                    err_line("dev: trap [${ev.mod_id}] ${ev.msg}")
+                }
+                ti += 1u64
+            }
+        },
+        .Err { .. } => (),
+    }
+}
+
 priv fn dev_rebuild_once(
     mod_dir: str,
     sdk_dir: str,
+    db_dir: str,
     game_dir: str,
     slot_arg: Option<u32>,
     lib_name: str,
-) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    as_json: bool,
+    mut watched_mods: Vec<str>,
+    mut log_seq: u64,
+) -> DevRebuildOutcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let t0: u64 = std.sys.Clock.now()
     let lib_path: str = pjoin(pjoin(pjoin(game_dir, ".marrow"), "dev"), lib_name)
-    let mod_ids: Vec<str> = match build_mod_library(mod_dir, sdk_dir, false, lib_path) {
+    let mod_ids: Vec<str> = match build_mod_library_with_db(mod_dir, sdk_dir, false, lib_path, db_dir) {
         .Ok { value } => move value,
         .Err { error } => {
-            err_line("dev: build failed, the game keeps the previous build: ${error}")
-            return false
+            let dt_ms: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0f64
+            if as_json {
+                let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":false,\"event\":\"build\",\"ms\":")
+                json_push_f64(mut jb, dt_ms, 2u8)
+                jb.push_str(",\"error\":")
+                json_push_str(mut jb, error)
+                jb.push_byte('}')
+                out_line(bytes_to_str_lossy(jb))
+            } else {
+                err_line("dev: build failed, the game keeps the previous build: ${error}")
+            }
+            return DevRebuildOutcome { ok: false, reloaded: false }
         },
     }
+    watched_mods = mod_ids.clone()
+    let dt_ms: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0f64
     let label: str = std.text.join(mod_ids, " + ")
-    let built: str = "built ${label} in ${fmt_f64_2((std.sys.Clock.now() - t0).to_f64() / 1000000.0f64)} ms"
+    let built: str = "built ${label} in ${fmt_f64_2(dt_ms)} ms"
     let ci: ControlInfo = match load_control(game_dir) {
         .Ok { value } => move value,
         .Err { error } => {
-            out_line("dev: ${built}, no running game to reload (${error})")
-            return true
+            if as_json {
+                let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":true,\"event\":\"build\",\"reloaded\":false,\"mods\":")
+                dev_push_mod_ids_json(mut jb, mod_ids)
+                jb.push_str(",\"ms\":")
+                json_push_f64(mut jb, dt_ms, 2u8)
+                jb.push_str(",\"note\":")
+                json_push_str(mut jb, "no running game to reload (${error})")
+                jb.push_byte('}')
+                out_line(bytes_to_str_lossy(jb))
+            } else {
+                out_line("dev: ${built}, no running game to reload (${error})")
+            }
+            return DevRebuildOutcome { ok: true, reloaded: false }
         },
+    }
+    if dev_fetch_log_seq_opt(ci) is .Some(ns) {
+        log_seq = ns
     }
     match dev_reload(ci, slot_arg, mod_ids[0u64], lib_name) {
         .Ok { value } => {
-            out_line("dev: ${built}, ${value}")
-            true
+            if as_json {
+                let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":true,\"event\":\"reload\",\"reloaded\":true,\"mods\":")
+                dev_push_mod_ids_json(mut jb, mod_ids)
+                jb.push_str(",\"ms\":")
+                json_push_f64(mut jb, dt_ms, 2u8)
+                jb.push_str(",\"detail\":")
+                json_push_str(mut jb, value)
+                jb.push_byte('}')
+                out_line(bytes_to_str_lossy(jb))
+            } else {
+                out_line("dev: ${built}, ${value}")
+            }
+            DevRebuildOutcome { ok: true, reloaded: true }
         },
         .Err { error } => {
-            err_line("dev: ${built}, reload failed: ${error}")
-            false
+            if as_json {
+                let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":false,\"event\":\"reload\",\"reloaded\":false,\"mods\":")
+                dev_push_mod_ids_json(mut jb, mod_ids)
+                jb.push_str(",\"ms\":")
+                json_push_f64(mut jb, dt_ms, 2u8)
+                jb.push_str(",\"error\":")
+                json_push_str(mut jb, error)
+                jb.push_byte('}')
+                out_line(bytes_to_str_lossy(jb))
+            } else {
+                err_line("dev: ${built}, reload failed: ${error}")
+            }
+            DevRebuildOutcome { ok: false, reloaded: false }
         },
     }
 }
@@ -857,12 +1182,14 @@ priv fn clamp_poll_ms(p: u64) -> i64 {
 }
 
 priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let as_json: bool = has_flag(args, "--json")
     if args.len() < 2u64 {
-        err_line(DEV_USAGE)
+        cli_err_out(as_json, DEV_USAGE)
         return 2u8
     }
     let mod_dir: str = ""
     let sdk_dir: str = ""
+    let db_dir: str = ""
     let game_dir: str = default_game_dir()
     let slot: Option<u32> = .None
     let once: bool = false
@@ -880,11 +1207,26 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
         } else if a == "--sdk" && i + 1u64 < args.len() {
             i += 1u64
             sdk_dir = args[i].clone()
+        } else if a == "--db" {
+            match fuse_take_flag_val(args, mut i, "--db") {
+                .Ok { value } => db_dir = move value,
+                .Err { error } => {
+                    cli_err_out(as_json, error)
+                    return 2u8
+                },
+            }
+        } else if a.starts_with("--db=") {
+            let v: str = a[5u64..a.len()].clone()
+            if v.len() == 0u64 || fuse_has_control_chars(v) {
+                cli_err_out(as_json, "--db received an invalid path")
+                return 2u8
+            }
+            db_dir = move v
         } else if a == "--slot" && i + 1u64 < args.len() {
             i += 1u64
             slot = parse_u32_dec_opt(args[i])
             if slot is .None {
-                err_line("error: --slot expects a number, got '${args[i]}'")
+                cli_err_out(as_json, "--slot expects a number, got '${args[i]}'")
                 return 2u8
             }
         } else if a == "--poll-ms" && i + 1u64 < args.len() {
@@ -892,43 +1234,87 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
             poll_ms = clamp_poll_ms(parse_u64_or(args[i], 200u64))
         } else if a == "--once" {
             once = true
+        } else if a == "--json" {
+            as_json = true
         } else if a.len() > 0u64 && a.byte(0u64) != '-' && mod_dir.len() == 0u64 {
             mod_dir = a
         } else {
-            err_line("error: unknown argument: ${a}")
+            cli_err_out(as_json, "unknown argument: ${a}")
             return 2u8
         }
         i += 1u64
     }
     if mod_dir.len() == 0u64 {
-        err_line("error: missing <mod-dir>")
+        cli_err_out(as_json, "missing <mod-dir>")
         return 2u8
     }
     if !fs_is_dir(mod_dir) {
-        err_line("error: mod folder not found: ${mod_dir}")
+        cli_err_out(as_json, "mod folder not found: ${mod_dir}")
         return 1u8
     }
     let lib_name: str = resolve_mod_id_from_dir(mod_dir)
     lib_name.push(cdylib_ext())
     if !is_safe_dev_rel_path(lib_name) {
-        err_line("error: '${lib_name}' is not a safe library name under .marrow/dev")
+        cli_err_out(as_json, "'${lib_name}' is not a safe library name under .marrow/dev")
         return 1u8
     }
 
+    let watched_mods: Vec<str> = Vec.new<str>()
+    let log_seq: u64 = 0u64
     let last_fp: u64 = fingerprint_blood_sources(mod_dir, "", 0u64)
-    let ok: bool = dev_rebuild_once(mod_dir, sdk_dir, game_dir, slot, lib_name)
+    let outcome: DevRebuildOutcome = dev_rebuild_once(
+        mod_dir,
+        sdk_dir,
+        db_dir,
+        game_dir,
+        slot,
+        lib_name,
+        as_json,
+        mut watched_mods,
+        mut log_seq,
+    )
     if once {
-        return if ok { 0u8 } else { 1u8 }
+        if outcome.reloaded {
+            if load_control(game_dir) is .Ok { value: ci } {
+                std.sys.Clock.sleep(std.time.millis(100i64))
+                dev_poll_traps(ci, mut log_seq, watched_mods, as_json)
+            }
+        }
+        return if outcome.ok { 0u8 } else { 1u8 }
     }
 
-    out_line("dev: watching ${mod_dir}/**/*.blood every ${poll_ms} ms (Ctrl+C to stop)")
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"event\":\"watching\",\"dir\":")
+        json_push_str(mut jb, mod_dir)
+        jb.push_str(",\"poll_ms\":")
+        jb.push_u64(poll_ms.to_u64())
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        out_line("dev: watching ${mod_dir}/**/*.blood every ${poll_ms} ms (Ctrl+C to stop)")
+    }
     let watching: bool = true
     while watching {
         std.sys.Clock.sleep(std.time.millis(poll_ms))
         let fp: u64 = fingerprint_blood_sources(mod_dir, "", 0u64)
         if fp != last_fp {
             last_fp = fp
-            let _ = dev_rebuild_once(mod_dir, sdk_dir, game_dir, slot, lib_name)
+            let _ = dev_rebuild_once(
+                mod_dir,
+                sdk_dir,
+                db_dir,
+                game_dir,
+                slot,
+                lib_name,
+                as_json,
+                mut watched_mods,
+                mut log_seq,
+            )
+        } else if watched_mods.len() > 0u64 {
+            if load_control(game_dir) is .Ok { value: ci } {
+                dev_poll_traps(ci, mut log_seq, watched_mods, as_json)
+            }
         }
     }
     0u8
@@ -3167,8 +3553,8 @@ priv fn mcp_tools_list_json() -> str {
     b.push_str("{\"tools\":[")
     b.push_str("{\"name\":\"mc_state\",\"description\":\"Read live game, camera, virtual clock, and loaded mod state (GET /state).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
     b.push_str("{\"name\":\"mc_tree\",\"description\":\"Read the live semantic UI tree emitted by Marrow mods (GET /tree).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-    b.push_str("{\"name\":\"mc_act\",\"description\":\"Send a virtual input, UI, command, or mod_reload action without stealing focus (POST /act).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"value\":{\"type\":\"number\"},\"checked\":{\"type\":\"boolean\"},\"slot\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}},\"required\":[\"type\"]}},")
-    b.push_str("{\"name\":\"mc_wait\",\"description\":\"Advance deterministic frames or wait for a predicate (POST /wait).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frames\":{\"type\":\"integer\",\"minimum\":1}}}},")
+    b.push_str("{\"name\":\"mc_act\",\"description\":\"Send a virtual input, UI, command, or mod_reload action without stealing focus (POST /act).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"value\":{\"type\":\"number\"},\"checked\":{\"type\":\"boolean\"},\"slot\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"z\":{\"type\":\"number\"},\"yaw\":{\"type\":\"number\"},\"pitch\":{\"type\":\"number\"},\"face\":{\"type\":[\"string\",\"integer\"],\"description\":\"Block face (down|up|north|south|west|east or 0..5)\"},\"button\":{\"type\":\"integer\",\"minimum\":0},\"action\":{\"type\":\"string\",\"description\":\"Press or slot action (tap, down, up, pickup_all, ...)\"},\"target\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3,\"description\":\"Target [x,y,z] coordinates\"}},\"required\":[\"type\"]}},")
+    b.push_str("{\"name\":\"mc_wait\",\"description\":\"Advance deterministic frames or wait for a predicate (POST /wait).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frames\":{\"type\":\"integer\",\"minimum\":0},\"tree_has\":{\"type\":\"string\"},\"state_eq\":{\"type\":\"object\"},\"idle\":{\"type\":\"boolean\"},\"splash_done\":{\"type\":\"boolean\"},\"job_done\":{\"type\":\"integer\",\"minimum\":1},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0}}}},")
     b.push_str("{\"name\":\"mc_bench\",\"description\":\"Read live frame-time and per-mod telemetry (GET /bench).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
     b.push_str("{\"name\":\"mc_logs\",\"description\":\"Read host and mod log ring entries (GET /logs).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\",\"minimum\":0}}}},")
     b.push_str("{\"name\":\"mc_screenshot\",\"description\":\"Capture a PNG framebuffer screenshot without stealing focus (GET /screenshot).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"stage\":{\"type\":\"string\",\"enum\":[\"final\",\"world\",\"ui\"]},\"region\":{\"type\":\"string\",\"description\":\"Optional x,y,w,h crop region\"}}}}")
@@ -3382,14 +3768,26 @@ priv fn mcp_dispatch_line(line: str, game_dir: str) -> Option<str> needs { std.s
     }
 }
 
+priv const MCP_USAGE: str = "usage: marrow mcp [--game-dir <dir>]"
+
 priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, sys.SysC } {
     let game_dir: str = default_game_dir()
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "--game-dir" && i + 1u64 < args.len() {
+        if a == "-h" || a == "--help" {
+            out_line(MCP_USAGE)
+            return 0u8
+        } else if a == "--game-dir" {
+            if i + 1u64 >= args.len() {
+                err_line("error: missing value for --game-dir")
+                return 2u8
+            }
             i += 1u64
             game_dir = args[i].clone()
+        } else {
+            err_line("error: unknown argument: ${a}")
+            return 2u8
         }
         i += 1u64
     }
@@ -4774,5 +5172,117 @@ test "cli_install_create_flatworld_and_skip_core_lib_dup" {
         assert cmd_install(["install", "--prism", inst21.clone(), "--mc", "1.21.1", "--create-flatworld", "../evil"]) == 2u8
         assert cmd_install(["install", "--prism", inst21, "--mc", "1.21.1", "--create-flatworld", "CON"]) == 2u8
     }
+    }
+}
+
+test "cli_issue_65_drive_mcp_and_dev_ergonomics" {
+    // 65.1: wait --job
+    match parse_drive_args(["drive", "wait", "--job", "7"], ".") {
+        .Ok { value } => assert value.method == "POST" && value.path == "/wait" && value.body == "{\"job_done\":7}",
+        .Err { .. } => assert false,
+    }
+    assert parse_drive_args(["drive", "wait", "--job", "0"], ".") is .Err
+    assert parse_drive_args(["drive", "wait", "--job", "abc"], ".") is .Err
+    assert parse_drive_args(["drive", "wait", "--job", "1", "--frames", "2"], ".") is .Err
+    assert parse_drive_args(["drive", "state", "--job", "1"], ".") is .Err
+
+    // 65.3: drive cmd requires leading '/' and drive chat emits chat action
+    match parse_drive_args(["drive", "cmd", "hello"], ".") {
+        .Err { error } => assert error.contains("must start with '/'") && error.contains("marrow drive chat"),
+        .Ok { .. } => assert false,
+    }
+    assert is_valid_drive_verb("chat")
+    match parse_drive_args(["drive", "chat", "hello", "world"], ".") {
+        .Ok { value } => assert value.method == "POST" && value.path == "/act" && value.body == "{\"type\":\"chat\",\"text\":\"hello world\"}",
+        .Err { .. } => assert false,
+    }
+    assert parse_drive_args(["drive", "chat", "/time set 0"], ".") is .Err
+    assert parse_drive_args(["drive", "chat"], ".") is .Err
+    assert parse_drive_args(["drive", "chat", ""], ".") is .Err
+
+    // 65.5: drive logs --mod / --all
+    match parse_drive_args(["drive", "logs"], ".") {
+        .Ok { value } => assert value.path == "/logs?hide_slow_frame=1",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "logs", "--all"], ".") {
+        .Ok { value } => assert value.path == "/logs",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "logs", "--mod", "demo"], ".") {
+        .Ok { value } => assert value.path == "/logs?mod=demo&hide_slow_frame=1",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "logs", "--since", "12", "--mod", "demo", "--all"], ".") {
+        .Ok { value } => assert value.path == "/logs?since=12&mod=demo",
+        .Err { .. } => assert false,
+    }
+    match parse_drive_args(["drive", "logs", "5"], ".") {
+        .Ok { value } => assert value.path == "/logs?since=5&hide_slow_frame=1",
+        .Err { .. } => assert false,
+    }
+    assert parse_drive_args(["drive", "state", "--mod", "demo"], ".") is .Err
+    assert parse_drive_args(["drive", "state", "--all"], ".") is .Err
+
+    // 62.8: MCP inputSchema fields
+    let tools_json: str = mcp_tools_list_json()
+    assert_valid_json_str(tools_json)
+    for k in ["\"x\":", "\"y\":", "\"z\":", "\"yaw\":", "\"pitch\":", "\"face\":", "\"button\":", "\"action\":", "\"target\":", "\"tree_has\":", "\"state_eq\":", "\"idle\":", "\"splash_done\":", "\"job_done\":", "\"timeout_ms\":"] {
+        assert tools_json.contains(k)
+    }
+
+    // 62.2: dev trap log extraction
+    let logs_sample: str = "{\"next_seq\":10,\"entries\":[{\"seq\":7,\"level\":0,\"mod_id\":\"alpha\",\"msg\":\"normal\",\"trap_msg\":\"\"},{\"seq\":8,\"level\":2,\"mod_id\":\"other\",\"msg\":\"mod quarantined\",\"trap_msg\":\"x\"},{\"seq\":9,\"level\":2,\"mod_id\":\"alpha\",\"msg\":\"mod quarantined after 3 traps in 60 frames\",\"trap_msg\":\"div0\"}]}"
+    let cur_seq: u64 = 1u64
+    let traps: Vec<DevTrapLog> = dev_collect_trap_logs(logs_sample, ["alpha"], mut cur_seq)
+    assert cur_seq == 10u64
+    assert traps.len() == 1u64
+    let tj: str = dev_format_trap_json(traps[0u64])
+    assert_valid_json_str(tj)
+    assert tj.contains("\"event\":\"trap\"") && tj.contains("\"mod_id\":\"alpha\"") && tj.contains("\"trap_msg\":\"div0\"")
+
+    // 65.6 / 65.8 / 62.9: cmd_mcp, cmd_drive, cmd_dev help and --json errors
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        assert cmd_mcp(["mcp", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("usage: marrow mcp [--game-dir <dir>]")
+        assert cmd_mcp(["mcp", "-h"]) == 0u8
+        assert install_capture_take(out_cap).contains("usage: marrow mcp [--game-dir <dir>]")
+        assert cmd_mcp(["mcp", "--bogus"]) == 2u8
+        assert cmd_mcp(["mcp", "--game-dir"]) == 2u8
+        let _ = install_capture_take(err_cap)
+
+        assert cmd_drive(["drive", "interact", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("usage: marrow drive interact <x> <y> <z> [face]")
+        assert cmd_drive(["drive", "wait", "-h"]) == 0u8
+        assert install_capture_take(out_cap).contains("--job <id>")
+        assert cmd_drive(["drive", "bogus", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("usage: marrow drive <")
+
+        assert cmd_drive(["drive", "bogus", "--json"]) == 2u8
+        let dj: str = install_capture_take(out_cap)
+        assert_valid_json_str(dj.trim())
+        assert dj.contains("\"ok\":false") && dj.contains("unknown drive verb")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert cmd_dev(["dev", "--help"]) == 0u8
+        let dh: str = install_capture_take(out_cap)
+        assert dh.contains("--db <dir>") && dh.contains("--json")
+        assert cmd_dev(["dev", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("\"ok\":false")
+        assert cmd_dev(["dev", "--db", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("\"ok\":false")
     }
 }

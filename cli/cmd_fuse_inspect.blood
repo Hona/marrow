@@ -4315,6 +4315,7 @@ priv fn emit_and_build_fused_bmod(
     release: bool,
     export_dir: str,
     no_export_content: bool,
+    db_dir: str,
 ) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     fs_remove_tree_quiet(ws_dir)
     let ws_cleanup: str = ws_dir.clone()
@@ -4421,10 +4422,19 @@ priv fn emit_and_build_fused_bmod(
     let abs_out: str = pjoin_os(abs_ws, out_name)
 
     let abs_blood: str = resolve_abs_path(find_blood_exe())
-    let salt: u64 = std.hash.xxh64(abs_ws, prim.CANONICAL_SEED) ^ std.sys.Clock.now()
-    let db: str = temp_db_path("fuse", salt)
+    let owns_db: bool = db_dir.len() == 0u64
+    let db: str = if owns_db {
+        let salt: u64 = std.hash.xxh64(abs_ws, prim.CANONICAL_SEED) ^ std.sys.Clock.now()
+        temp_db_path("fuse", salt)
+    } else {
+        resolve_abs_path(db_dir)
+    }
     let db_cleanup: str = db.clone()
-    defer fs_remove_tree_quiet(db_cleanup)
+    defer {
+        if owns_db {
+            fs_remove_tree_quiet(db_cleanup)
+        }
+    }
 
     let bargs: Vec<str> = Vec.new<str>()
     bargs.push("--no-color")
@@ -4909,6 +4919,18 @@ priv fn compile_mods_to_bmod(
     release: bool,
     export_dir: str,
 ) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    compile_mods_to_bmod_with_db(mods_dir, mc_ver, sdk_dir, allow_host_caps, release, export_dir, "")
+}
+
+priv fn compile_mods_to_bmod_with_db(
+    mods_dir: str,
+    mc_ver: str,
+    sdk_dir: str,
+    allow_host_caps: bool,
+    release: bool,
+    export_dir: str,
+    db_dir: str,
+) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let t0: u64 = std.sys.Clock.now()
     let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
     let mod_dirs: Vec<str> = Vec.new<str>()
@@ -4982,6 +5004,7 @@ priv fn compile_mods_to_bmod(
         release,
         export_dir,
         export_dir.len() == 0u64,
+        db_dir,
     )
 }
 
@@ -4994,6 +5017,20 @@ priv fn fuse_compile_mods_dir_with_outputs(
     release: bool,
     extra: FuseExtraOptions,
     excluded_keys: Vec<str>,
+) -> FuseRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    fuse_compile_mods_dir_with_outputs_and_db(mods_dir, mc_ver, sdk_dir, allow_host_caps, include_c_tags, release, extra, excluded_keys, "")
+}
+
+priv fn fuse_compile_mods_dir_with_outputs_and_db(
+    mods_dir: str,
+    mc_ver: str,
+    sdk_dir: str,
+    allow_host_caps: bool,
+    include_c_tags: bool,
+    release: bool,
+    extra: FuseExtraOptions,
+    excluded_keys: Vec<str>,
+    db_dir: str,
 ) -> FuseRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let t_fuse0: u64 = std.sys.Clock.now()
     if fuse_mc_code(mc_ver) is .None {
@@ -5018,13 +5055,14 @@ priv fn fuse_compile_mods_dir_with_outputs(
         }
     }
     let t_compile0: u64 = std.sys.Clock.now()
-    let build_out: FusedBuildOutput = match compile_mods_to_bmod(
+    let build_out: FusedBuildOutput = match compile_mods_to_bmod_with_db(
         mods_dir,
         mc_ver,
         sdk_dir,
         allow_host_caps,
         release,
         export_dir,
+        db_dir,
     ) {
         .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err(error),
@@ -5275,11 +5313,12 @@ priv fn fuse_take_flag_val(args: Vec<str>, mut i: u64, flag: str) -> Result<str,
     .Ok(move v)
 }
 
-priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--json]"
+priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--db <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--json]"
 
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let as_json: bool = has_flag(args, "--json")
     if args.len() < 2u64 {
-        err_line("${FUSE_HELP_USAGE} | marrow fuse --c-tags-only -o <out.clot> [--json]")
+        cli_err_out(as_json, "${FUSE_HELP_USAGE} | marrow fuse --c-tags-only -o <out.clot> [--json]")
         return 2u8
     }
     let mods_dir: str = ""
@@ -5288,13 +5327,13 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let dispatch_path: str = ""
     let mc_arg: Option<str> = .None
     let sdk_dir: str = ""
+    let db_dir: str = ""
     let extra: FuseExtraOptions = fuse_extra_opts_empty()
     let compile_mode: bool = false
     let release_mode: bool = FUSE_DEFAULT_RELEASE
     let allow_host: bool = false
     let include_c_tags: bool = false
     let c_tags_only: bool = false
-    let as_json: bool = false
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -5316,25 +5355,40 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             mc_arg = .Some(args[i].clone())
         } else if a == "--sdk" {
             if i + 1u64 >= args.len() {
-                err_line("error: --sdk requires a directory argument")
+                cli_err_out(as_json, "--sdk requires a directory argument")
                 return 2u8
             }
             i += 1u64
             sdk_dir = args[i].clone()
         } else if a.starts_with("--sdk=") {
             sdk_dir = a[6u64..a.len()].clone()
+        } else if a == "--db" {
+            match fuse_take_flag_val(args, mut i, "--db") {
+                .Ok { value } => db_dir = move value,
+                .Err { error } => {
+                    cli_err_out(as_json, error)
+                    return 2u8
+                },
+            }
+        } else if a.starts_with("--db=") {
+            let v: str = a[5u64..a.len()].clone()
+            if v.len() == 0u64 || fuse_has_control_chars(v) {
+                cli_err_out(as_json, "--db received an invalid path")
+                return 2u8
+            }
+            db_dir = move v
         } else if a == "--merge-clot" {
             match fuse_take_flag_val(args, mut i, "--merge-clot") {
                 .Ok { value } => extra.merge_clots.push(move value),
                 .Err { error } => {
-                    err_line("error: ${error}")
+                    cli_err_out(as_json, error)
                     return 2u8
                 },
             }
         } else if a.starts_with("--merge-clot=") {
             let v: str = a[13u64..a.len()].clone()
             if v.len() == 0u64 || fuse_has_control_chars(v) {
-                err_line("error: --merge-clot received an invalid path")
+                cli_err_out(as_json, "--merge-clot received an invalid path")
                 return 2u8
             }
             extra.merge_clots.push(move v)
@@ -5342,14 +5396,14 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             match fuse_take_flag_val(args, mut i, "--assets-dir") {
                 .Ok { value } => extra.assets_dirs.push(move value),
                 .Err { error } => {
-                    err_line("error: ${error}")
+                    cli_err_out(as_json, error)
                     return 2u8
                 },
             }
         } else if a.starts_with("--assets-dir=") {
             let v: str = a[13u64..a.len()].clone()
             if v.len() == 0u64 || fuse_has_control_chars(v) {
-                err_line("error: --assets-dir received an invalid path")
+                cli_err_out(as_json, "--assets-dir received an invalid path")
                 return 2u8
             }
             extra.assets_dirs.push(move v)
@@ -5357,14 +5411,14 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             match fuse_take_flag_val(args, mut i, "--assets-from") {
                 .Ok { value } => extra.upstream_dirs.push(move value),
                 .Err { error } => {
-                    err_line("error: ${error}")
+                    cli_err_out(as_json, error)
                     return 2u8
                 },
             }
         } else if a.starts_with("--assets-from=") {
             let v: str = a[14u64..a.len()].clone()
             if v.len() == 0u64 || fuse_has_control_chars(v) {
-                err_line("error: --assets-from received an invalid path")
+                cli_err_out(as_json, "--assets-from received an invalid path")
                 return 2u8
             }
             extra.upstream_dirs.push(move v)
@@ -5372,14 +5426,14 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             match fuse_take_flag_val(args, mut i, "--include-upstream") {
                 .Ok { value } => extra.upstream_dirs.push(move value),
                 .Err { error } => {
-                    err_line("error: ${error}")
+                    cli_err_out(as_json, error)
                     return 2u8
                 },
             }
         } else if a.starts_with("--include-upstream=") {
             let v: str = a[19u64..a.len()].clone()
             if v.len() == 0u64 || fuse_has_control_chars(v) {
-                err_line("error: --include-upstream received an invalid path")
+                cli_err_out(as_json, "--include-upstream received an invalid path")
                 return 2u8
             }
             extra.upstream_dirs.push(move v)
@@ -5393,7 +5447,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             match fuse_apply_profile_arg(args, mut i, mut release_mode) {
                 .Ok { .. } => (),
                 .Err { error } => {
-                    err_line("error: ${error}")
+                    cli_err_out(as_json, error)
                     return 2u8
                 },
             }
@@ -5408,35 +5462,35 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         } else if a.len() > 0u64 && a.byte(0u64) != '-' && mods_dir.len() == 0u64 {
             mods_dir = a
         } else {
-            err_line("error: unknown argument: ${a}")
+            cli_err_out(as_json, "unknown argument: ${a}")
             return 2u8
         }
         i += 1u64
     }
     if c_tags_only {
         if compile_mode {
-            err_line("error: --c-tags-only cannot be combined with --compile")
+            cli_err_out(as_json, "--c-tags-only cannot be combined with --compile")
             return 2u8
         }
         if !fuse_extra_opts_is_empty(extra) {
-            err_line("error: --c-tags-only cannot be combined with --merge-clot, --assets-dir, --assets-from, or --include-upstream")
+            cli_err_out(as_json, "--c-tags-only cannot be combined with --merge-clot, --assets-dir, --assets-from, or --include-upstream")
             return 2u8
         }
         if out_clot.len() == 0u64 {
-            err_line("error: -o <out.clot> is required with --c-tags-only")
+            cli_err_out(as_json, "-o <out.clot> is required with --c-tags-only")
             return 2u8
         }
         if mods_dir.len() > 0u64 {
-            err_line("error: --c-tags-only cannot be combined with <mods-dir>")
+            cli_err_out(as_json, "--c-tags-only cannot be combined with <mods-dir>")
             return 2u8
         }
         if lock_path.len() > 0u64 || dispatch_path.len() > 0u64 {
-            err_line("error: --c-tags-only does not emit --lock or --dispatch files")
+            cli_err_out(as_json, "--c-tags-only does not emit --lock or --dispatch files")
             return 2u8
         }
     } else {
         if mods_dir.len() == 0u64 || out_clot.len() == 0u64 {
-            err_line("error: both <mods-dir> and -o <out.clot> are required")
+            cli_err_out(as_json, "both <mods-dir> and -o <out.clot> are required")
             return 2u8
         }
         let out_dir: str = pparent(out_clot)
@@ -5475,7 +5529,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                 }
             },
             .Err { error } => {
-                err_line("error: ${error}")
+                cli_err_out(as_json, error)
                 return 1u8
             },
         }
@@ -5485,13 +5539,13 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         build_c_tags_only_clot()
     } else if compile_mode {
         let excluded_keys: Vec<str> = fuse_build_excluded_output_keys(out_clot, lock_path, dispatch_path)
-        fuse_compile_mods_dir_with_outputs(mods_dir, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode, extra, excluded_keys)
+        fuse_compile_mods_dir_with_outputs_and_db(mods_dir, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode, extra, excluded_keys, db_dir)
     } else {
         let opt_sdk: str = if sdk_dir.len() > 0u64 {
             match resolve_sdk_root(sdk_dir, mods_dir) {
                 .Ok { value } => move value,
                 .Err { error } => {
-                    err_line("error: ${error}")
+                    cli_err_out(as_json, error)
                     return 1u8
                 },
             }
@@ -5515,20 +5569,20 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         auto_exported_mcnt_mods: move run.auto_exported_mcnt_mods
     }
     if res.err.len() > 0u64 {
-        err_line("error: ${res.err}")
+        cli_err_out(as_json, res.err)
         return 1u8
     }
     if !fs_write_bytes(out_clot, res.image.view_of()) {
-        err_line("error: failed to write ${out_clot}")
+        cli_err_out(as_json, "failed to write ${out_clot}")
         return 1u8
     }
     if !c_tags_only {
         if !fs_write_text(lock_path, res.lock_text) {
-            err_line("error: failed to write ${lock_path}")
+            cli_err_out(as_json, "failed to write ${lock_path}")
             return 1u8
         }
         if dispatch_path.len() > 0u64 && !fs_write_text(dispatch_path, res.dispatch_text) {
-            err_line("error: failed to write ${dispatch_path}")
+            cli_err_out(as_json, "failed to write ${dispatch_path}")
             return 1u8
         }
     }
@@ -5768,9 +5822,28 @@ priv fn format_inspect_json(
     bytes_to_str_lossy(jb)
 }
 
-priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, sys.SysC } {
+priv fn format_mmap_open_err(path: str, code: i64, exists: bool) -> str {
+    if code == -1i64 {
+        "invalid file path: ${path}"
+    } else if code == -2i64 {
+        if !exists {
+            "file not found: ${path}"
+        } else {
+            "cannot open ${path} for reading"
+        }
+    } else if code == -3i64 {
+        "not a regular file: ${path}"
+    } else if code == -6i64 {
+        "file too large to map: ${path}"
+    } else {
+        "failed to mmap ${path} (code ${code})"
+    }
+}
+
+priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sys.SysC } {
+    let want_json: bool = has_flag(args, "--json")
     if args.len() < 2u64 {
-        err_line("usage: marrow inspect <file.clot> [--json]")
+        cli_err_out(want_json, "usage: marrow inspect <file.clot> [--json]")
         return 2u8
     }
     let hi: u64 = 1u64
@@ -5782,7 +5855,7 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
         hi += 1u64
     }
     let path: str = ""
-    let as_json: bool = false
+    let as_json: bool = want_json
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
@@ -5794,7 +5867,7 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
         i += 1u64
     }
     if path.len() == 0u64 {
-        err_line("error: missing <file.clot>")
+        cli_err_out(want_json, "missing <file.clot>")
         return 2u8
     }
 
@@ -5802,20 +5875,20 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
     let sz: i64 = sys.SysC.msys_mmap_open(0u32, path)
     let mmap_ns: u64 = std.sys.Clock.now() - t0
     if sz < 0i64 {
-        err_line("error: failed to mmap ${path} (code ${sz})")
+        cli_err_out(want_json, format_mmap_open_err(path, sz, fs_exists(path)))
         return 1u8
     }
     let n: u64 = sz.to_u64()
     let min_bytes: u64 = pack.HEADER_BYTES + pack.DIR_BYTES
     if n < min_bytes {
         sys.SysC.msys_mmap_close(0u32)
-        err_line("error: ${path} is too small (${n} B) to be a valid .clot image")
+        cli_err_out(want_json, "${path} is too small (${n} B) to be a valid .clot image")
         return 1u8
     }
     let addr: u64 = sys.SysC.msys_mmap_addr(0u32)
     if addr == 0u64 {
         sys.SysC.msys_mmap_close(0u32)
-        err_line("error: failed to map address for ${path}")
+        cli_err_out(want_json, "failed to map address for ${path}")
         return 1u8
     }
     let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(n)
@@ -5827,7 +5900,7 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
     match pack.verify_header(raw) {
         .Ok { .. } => (),
         .Err { error } => {
-            err_line("error: invalid .clot header: ${format_clot_err(error)}")
+            cli_err_out(want_json, "invalid .clot header: ${format_clot_err(error)}")
             return 1u8
         },
     }
@@ -8776,5 +8849,51 @@ test "cli_fuse_synthesizes_missing_client_item_defs_for_26" {
         assert pack.lookup_asset(raw21, "assets/vat/items/vat.json") is .None
         assert pack.lookup_asset(raw21, "assets/vat/items/block_only.json") is .None
         assert r21.warnings.len() == 0u64
+    }
+}
+
+test "cli_issue_65_fuse_inspect_errors_json_and_db_flag" {
+    assert format_mmap_open_err("a.clot", -1i64, false) == "invalid file path: a.clot"
+    assert format_mmap_open_err("a.clot", -2i64, false) == "file not found: a.clot"
+    assert format_mmap_open_err("a.clot", -2i64, true) == "cannot open a.clot for reading"
+    assert format_mmap_open_err("a.clot", -3i64, true) == "not a regular file: a.clot"
+    assert format_mmap_open_err("a.clot", -6i64, true) == "file too large to map: a.clot"
+    assert format_mmap_open_err("a.clot", -5i64, true) == "failed to mmap a.clot (code -5)"
+
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let missing: str = pjoin(std.sys.temp_dir(), "marrow-i65-does-not-exist.clot")
+        assert cmd_inspect(["inspect", missing.clone()]) == 1u8
+        assert install_capture_take(out_cap).len() == 0u64
+        assert install_capture_take(err_cap).contains("file not found:")
+
+        assert cmd_inspect(["inspect", missing.clone(), "--json"]) == 1u8
+        let ij: str = install_capture_take(out_cap)
+        assert_valid_json_str(ij.trim())
+        assert ij.contains("\"ok\":false") && ij.contains("file not found:")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert cmd_fuse(["fuse", "nope", "--json"]) == 2u8
+        let fj: str = install_capture_take(out_cap)
+        assert_valid_json_str(fj.trim())
+        assert fj.contains("\"ok\":false")
+        assert install_capture_take(err_cap).len() == 0u64
+
+        assert cmd_fuse(["fuse", "--db", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("\"ok\":false")
+        assert cmd_fuse(["fuse", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("--db <dir>")
     }
 }
