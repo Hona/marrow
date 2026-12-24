@@ -23,7 +23,8 @@ Marrow therefore separates three things that change at different speeds:
 - **Single source of truth:** `wire.MARROW_VERSION` (in `packages/core/wire/lib.blood`), mirrored by `cli.CLI_VERSION` and `HostCoreRuntime.MARROW_VERSION` (via `VersionPolicy`).
 - **Git tags:** `vMAJOR.MINOR.PATCH` for stable releases, `vMAJOR.MINOR.PATCH-beta.N` (or `-rc.N`) for prereleases.
 - **Immutability:** Once a tag is published as a GitHub Release, never move or overwrite it. Fix mistakes by shipping the next patch tag. (The unreleased, broken pre-spec `v0.3.0` tag is removed once before cutting `v0.3.1`.)
-- **Pre-`1.0` (`0.x.y`):**
+- **Early-stage patch-only rule (current `0.3.x` policy, hard rule):** While Marrow is in early development, **every** release is a patch bump (`v0.3.4`, `v0.3.5`, ...), including new features and SDK/ABI changes. Do not cut a minor (`v0.4.0`) or major (`v1.0.0`) release unless the repo owner explicitly approves one. Binary compatibility is still enforced by `ABI_VTABLE_VERSION` and `SDK_SCHEMA_HASH` (never silently load an incompatible `.bmod`).
+- **Later pre-`1.0` (`0.x.y`, once the owner lifts the patch-only rule):**
   - `0.x.Z` (patch): bug fixes, security fixes, and non-breaking improvements. Never renumbers existing opcodes or breaks `marrow.blood` / `.clot` compatibility.
   - `0.X.0` (minor): may include breaking SDK or ABI changes; bumps `ABI_VTABLE_VERSION` whenever `.bmod` binary compatibility changes.
 - **`1.0.0` and later:**

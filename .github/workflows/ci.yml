@@ -7,10 +7,9 @@ on:
   pull_request:
   workflow_dispatch:
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+# Concurrency is scoped per job (and per matrix OS) so a slow macos-15 runner
+# queue never blocks fast Linux and Windows checks on main. In-progress main
+# runs are never cancelled; only superseded pull_request runs are cancelled.
 permissions:
   contents: read
 
@@ -18,6 +17,9 @@ jobs:
   hygiene-gate:
     name: Hygiene gate
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-hygiene-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 10
     steps:
       - name: Check out repository
@@ -86,7 +88,7 @@ jobs:
             }
             if ($rel -match '(?i)^site/public/media/.*bloodstream-demo\.mp4$') {
               Add-Violation 'forbidden_demo_mp4' "$rel (legacy demo MP4 must not live in site/public/media/)"
-            } elseif ($rel -match '(?i)^site/public/media/[^/]+\.mp4$') {
+            } elseif ($rel -match '(?i)^site/public/media/(?:trailer/)?[^/]+\.mp4$') {
               # Allow compact H.264 landing-page fallback MP4s under site/public/media/ (bloodstream-demo.mp4 is blocked above).
             } elseif ($forbiddenExt.IsMatch($rel)) {
               Add-Violation 'forbidden_binary_or_dir' "$rel (forbidden binary, archive, or build artifact)"
@@ -181,6 +183,9 @@ jobs:
   c11-shim:
     name: C11 shim (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ github.workflow }}-c11-${{ matrix.os }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -271,6 +276,9 @@ jobs:
   host-java:
     name: Host Java (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ github.workflow }}-host-java-${{ matrix.os }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 20
     env:
       ALSOFT_DRIVERS: "null"
@@ -340,6 +348,9 @@ jobs:
   script-self-tests:
     name: Script self-tests (Bun)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-scripts-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 10
     steps:
       - name: Check out repository
@@ -365,6 +376,9 @@ jobs:
   blood-workspace:
     name: Blood workspace (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ github.workflow }}-blood-${{ matrix.os }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 45
     # Never expose toolchain secrets or repository URLs to untrusted fork pull requests.
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
@@ -1102,6 +1116,9 @@ jobs:
   site-check:
     name: Site check
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-site-check-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 20
     needs:
       - blood-workspace

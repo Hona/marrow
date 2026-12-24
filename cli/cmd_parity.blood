@@ -2840,7 +2840,7 @@ test "cli_sdk_install_real_workspace_and_full_extras" {
             .Err(_) => { assert false; return },
         }
         assert !def_sum.full
-        assert def_sum.package_count >= 46u64
+        assert def_sum.package_count >= 44u64
         let def_ws: str = fs_read_text(pjoin(def_dest, "workspace.blood")) ?? ""
         let expected_def_rels: Vec<str> = [
             "packages/sdk",
@@ -2880,10 +2880,9 @@ test "cli_sdk_install_real_workspace_and_full_extras" {
             "kits/studio",
             "packages/engine/chunk",
             "packages/core/diag",
+            "packages/engine/gl_api",
             "packages/engine/gpu",
             "packages/core/http",
-            "packages/core/mappings",
-            "packages/core/patch",
             "packages/engine/world_mirror",
         ]
         let fi: u64 = 0u64
@@ -2922,7 +2921,7 @@ test "cli_sdk_install_real_workspace_and_full_extras" {
             .Err(_) => { assert false; return },
         }
         assert full_sum.full
-        assert full_sum.package_count == def_sum.package_count + 8u64
+        assert full_sum.package_count == def_sum.package_count + full_only_rels.len()
         let full_ws: str = fs_read_text(pjoin(full_dest, "workspace.blood")) ?? ""
         let fci: u64 = 0u64
         while fci < full_only_rels.len() {

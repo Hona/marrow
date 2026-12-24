@@ -51,7 +51,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $cfgRepo = if ($null -ne $env:CFG_REPO) { $env:CFG_REPO.Trim() } else { '' }
           $repo = if ($cfgRepo) { $cfgRepo } else { 'anomalyco/blood' }
-          $ver = if ($env:CFG_VER_LINUX) { $env:CFG_VER_LINUX.Trim() } elseif ($env:CFG_VER_GLOBAL) { $env:CFG_VER_GLOBAL.Trim() } else { '0.0.19' }
+          $ver = if ($env:CFG_VER_LINUX) { $env:CFG_VER_LINUX.Trim() } elseif ($env:CFG_VER_GLOBAL) { $env:CFG_VER_GLOBAL.Trim() } else { '0.0.22' }
           $ver = $ver.TrimStart('v')
           $url = if ($env:CFG_URL_LINUX) { $env:CFG_URL_LINUX.Trim() } elseif ($env:CFG_URL_GLOBAL) { $env:CFG_URL_GLOBAL.Trim() } else { '' }
           $hasUrl = [bool]$url

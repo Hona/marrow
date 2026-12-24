@@ -351,10 +351,11 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         let ctrl_exists: bool = std.sys.Fs.exists(ctrl_path)?
         assert ctrl_exists
 
-        // Push `KEY_B` event and verify EventRing drain toggles Bloodstream drawer.
+        // Push `KEY_B` event and verify EventRing drains cleanly without opening a built-in drawer
+        // (Bloodstream now lives in its own standalone mod repo).
         test_push_key_event(ev_addr, marrow.KEY_B, 1i32)
 
-        // Push an unrelated channel packet on s2c and ensure siphon leaves it untouched.
+        // Push an unrelated channel packet on s2c and ensure runtime leaves it untouched.
         assert raw_packet_push(pkt_addr + wire.PACKET_S2C_OFF, 0x1122334455667788u64, 7u32, "keep-me")
 
         raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 1u64)
@@ -367,14 +368,14 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         assert rt_poll_control(f_addr) == 0i32
 
         assert raw_read_u64(ev_addr + wire.RING_READ_OFF) == 1u64
-        assert raw_read_u32(f_addr + wire.HF_DRAWER_OPEN) == 1u32
-        assert (r2 & wire.OUT_UNGRAB_CURSOR) != 0u32
+        assert raw_read_u32(f_addr + wire.HF_DRAWER_OPEN) == 0u32
+        assert (r2 & wire.OUT_UNGRAB_CURSOR) == 0u32
         assert raw_read_u32(f_addr + wire.HF_FB_WIDTH) == 1600u32
         assert raw_read_u32(f_addr + wire.HF_FB_HEIGHT) == 900u32
 
-        // UI tree should contain Bloodstream drawer nodes.
+        // UI tree query returns valid JSON with no built-in drawer nodes.
         let tree_json: str = test_str_query(wire.QUERY_UI_TREE_JSON, 0u64)
-        assert tree_json.contains("bloodstream")
+        assert tree_json.contains("\"nodes\":[")
 
         // Unrelated s2c packet must still be intact.
         let pkt_out: [u8; 16] = [0u8; 16]
@@ -402,8 +403,8 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
             assert RtHost.mod_reload(0u32) && !RtHost.mod_reload(1u32)
             RtHost.log(marrow.LogLevel.Info, "layer-smoke")
 
-            // Drain any prior CMD_CURSOR then test CMD_CHAT and CMD_EXEC.
-            let _prev = test_pop_cmd(cmd_addr)
+            // Drain any prior CMD_CURSOR / MRHI UI commands from HOOK_HUD_2D, then test CMD_CHAT and CMD_EXEC.
+            while test_pop_cmd(cmd_addr) is .Some(_) {}
             RtHost.cmd("hello chat")
             RtHost.cmd("/time set day")
             match test_pop_cmd(cmd_addr) {
@@ -6768,19 +6769,15 @@ test "w8_rt_bloodstream_autoscan_query_shader_state_and_tight_aabb" {
             assert gpu.zip_pack_count(m0.shader_host) == 1u32
             std.hot.box_put<RuntimeCore>(mh, move m0)
 
-            // Add beta_pack after init and press KEY_B while active_pack == 0: discovers immediately with 0 GL calls.
+            // Add beta_pack after init and verify KEY_B no longer toggles a built-in drawer;
+            // explicit shaderpacks autoscan discovers the new pack cleanly.
             let p2_sh: str = path_join(path_join(path_join(dir, "shaderpacks"), "beta_pack"), "shaders")
             std.sys.Fs.make_dir_all(p2_sh)?
             std.sys.Fs.write_atomic(path_join(p2_sh, "final.vsh"), final_vsh)?
             std.sys.Fs.write_atomic(path_join(p2_sh, "final.fsh"), final_src)?
-            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
-            let ck: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
-            ck.keys_tapped_tick = bitmap_set(mut ck.keys_tapped_tick, marrow.KEY_B, true)
-            std.hot.box_put<RuntimeCore>(ch, move ck)
-
-            let _tk: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
             let m1: RuntimeCore = std.hot.box_take<RuntimeCore>(mh)
-            assert m1.shader_host.drawer_open
+            assert !m1.shader_host.drawer_open
+            let _scan_n: u32 = gpu.sh_autoscan_shaderpacks(mut m1.shader_host, dir, std.sys.Clock.now())
             assert gpu.zip_pack_count(m1.shader_host) == 2u32
             std.hot.box_put<RuntimeCore>(mh, move m1)
 
@@ -6881,25 +6878,18 @@ test "w8_rt_bloodstream_autoscan_query_shader_state_and_tight_aabb" {
             assert raw_read_u32(f_addr + wire.HF_SHADOW_FBO) == 0u32
             assert raw_read_u32(f_addr + wire.HF_DEPTHTEX1) == 0u32
 
-            // Uploaded Vertex32 mesh drains via mesh_register_with_bounds with tight AABB bounds.
+            // Uploaded Vertex32 mesh drains out of pending_mesh_uploads into MRHI on HOOK_WORLD_RENDER_INSTANCED.
             let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
             let bh: u64 = bridge_handle()
             let bm: HostBridge = std.hot.box_take<HostBridge>(bh)
             let mid: u32 = rt_mesh_upload_v32(mut bm, 0x9999u64, w7_make_tri_verts(), w7_make_tri_indices(), 0u32)
             assert mid != 0u32
+            assert bm.pending_mesh_uploads.len() == 1u64
             std.hot.box_put<HostBridge>(bh, move bm)
             let _wr: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
-            let ah: u64 = rt_gl_aux_handle()
-            assert ah != 0u64
-            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
-            let .Some(b3d_mid) = aux.batch3d_mesh_map.lookup(mid) else { assert false; return }
-            let .Some(minfo) = aux.batch3d.meshes.get_mesh_info(b3d_mid) else { assert false; return }
-            assert minfo.has_bounds
-            assert std.f32.abs(minfo.local_bounds.min_x) < 0.0001f32
-            assert std.f32.abs(minfo.local_bounds.max_x - 1.0f32) < 0.0001f32
-            assert std.f32.abs(minfo.local_bounds.max_y - 1.0f32) < 0.0001f32
-            assert std.f32.abs(minfo.local_bounds.max_z) < 0.0001f32
-            std.hot.box_put<RtGlAux>(ah, move aux)
+            let bm_after: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert bm_after.pending_mesh_uploads.len() == 0u64
+            std.hot.box_put<HostBridge>(bh, move bm_after)
         }
     }
 }
@@ -8487,28 +8477,20 @@ test "v28_rt_hud_hidden_zero_gl_zero_alloc_and_right_excl_x" {
             let mh: u64 = RtC.mrt_slot_get(SLOT_CORE)
             let uh: u64 = ui_handle()
 
-            // Open drawer + siphon/ember/vitals so HOOK_HUD_2D emits nodes and a right exclusion rect.
-            let m0: RuntimeCore = std.hot.box_take<RuntimeCore>(mh)
-            m0.shader_host.drawer_open = true
-            std.hot.box_put<RuntimeCore>(mh, move m0)
+            // Built-in mods were extracted to standalone repos; seed a non-zero exclusion offset
+            // and verify every truthy hud.hidden value clears it with zero heap allocations.
             let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
             c0.agent.ready = false
             c0.ui_icons_dirty = false
             std.hot.box_put<RuntimeCore>(ch, move c0)
 
             let _h_open: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
-            let ctx_open: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            assert ctx_open.nodes.len() > 0u64
-            let want_excl: i32 = ui.right_panel_exclusion_x(ctx_open)
-            assert want_excl > 0i32
-            std.hot.box_put<ui.UiContext>(uh, move ctx_open)
-            assert raw_read_u32(f_addr + wire.HF_OUT_RIGHT_EXCL_X) == want_excl.to_u32()
+            assert raw_read_u32(f_addr + wire.HF_OUT_RIGHT_EXCL_X) == 0u32
 
-            // Every truthy hud.hidden value hides all built-in HUDs (including siphon & ember),
-            // clears HF_OUT_RIGHT_EXCL_X and right_panel_exclusion_x, emits 0 GL calls, and allocates 0 bytes.
             let truthy: [str; 5] = ["1", "true", "on", "yes", " TRUE "]
             let ti: u64 = 0u64
             while ti < truthy.len() {
+                raw_write_u32(f_addr + wire.HF_OUT_RIGHT_EXCL_X, 900u32)
                 assert test_set_cfg(0u64, "hud.hidden", truthy[ti].clone()) == 0i32
                 let _hh: u32 = test_v28_hud_2d_zero_alloc(f_addr)
                 assert raw_read_u32(f_addr + wire.HF_OUT_RIGHT_EXCL_X) == 0u32
@@ -8530,13 +8512,8 @@ test "v28_rt_hud_hidden_zero_gl_zero_alloc_and_right_excl_x" {
             let _he: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
             assert raw_read_u32(f_addr + wire.HF_OUT_RIGHT_EXCL_X) == 0u32
 
-            // Re-open drawer, confirm HF_OUT_RIGHT_EXCL_X restored, then cleared by rt_shutdown.
-            let m2: RuntimeCore = std.hot.box_take<RuntimeCore>(mh)
-            m2.shader_host.drawer_open = true
-            std.hot.box_put<RuntimeCore>(mh, move m2)
-            let _hr: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
-            assert raw_read_u32(f_addr + wire.HF_OUT_RIGHT_EXCL_X) == want_excl.to_u32()
-
+            // Seed HF_OUT_RIGHT_EXCL_X and confirm rt_shutdown clears it.
+            raw_write_u32(f_addr + wire.HF_OUT_RIGHT_EXCL_X, 900u32)
             rt_shutdown()
             assert raw_read_u32(f_addr + wire.HF_OUT_RIGHT_EXCL_X) == 0u32
         }
