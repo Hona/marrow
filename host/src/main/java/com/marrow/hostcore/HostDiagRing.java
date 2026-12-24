@@ -286,6 +286,25 @@ public final class HostDiagRing {
      * error is echoed to {@code System.err} once, instead of only the first error sharing {@code code}.
      */
     boolean record(Severity severity, String code, int modSlot, String message, boolean echoEachInserted) {
+        return record(severity, code, modSlot, message, echoEachInserted, true);
+    }
+
+    /**
+     * Records a diagnostic entry without printing the default {@code [Marrow ERROR]} line to
+     * {@code System.err}, for callers that emit their own formatted stderr line.
+     */
+    boolean recordWithoutEcho(Severity severity, String code, int modSlot, String message) {
+        return record(severity, code, modSlot, message, false, false);
+    }
+
+    private boolean record(
+        Severity severity,
+        String code,
+        int modSlot,
+        String message,
+        boolean echoEachInserted,
+        boolean allowStderrEcho
+    ) {
         Objects.requireNonNull(severity, "severity");
         String rawCode = code == null ? "" : code;
         String rawMsg = message == null ? "" : message;
@@ -345,7 +364,7 @@ public final class HostDiagRing {
                 }
                 inserted = true;
             }
-            if (severity == Severity.ERROR) {
+            if (allowStderrEcho && severity == Severity.ERROR) {
                 boolean firstForCode = !echoedErrorCodes.contains(safeCode)
                     && echoedErrorCodes.size() < MAX_ECHOED_ERROR_CODES
                     && echoedErrorCodes.add(safeCode);

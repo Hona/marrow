@@ -796,3 +796,290 @@ test "bszn v2_host_ready builds cached BSZP on frame 1, tracks dim/profile, unlo
         }
     }
 }
+
+priv fn bszp_rt_make_bad_lower_zip() -> Vec<u8> {
+    let zw: zip.ZipWriter = zip.ZipWriter.new()
+    let dvs: str = "#version 330 compatibility\nstruct CloudsParameters { float a; };\nflat out CloudsParameters clouds_params;\nvoid main() { clouds_params.a = 1.0; gl_Position = ftransform(); }\n"
+    let dfs: str = "#version 330 compatibility\nstruct CloudsParameters { float a; };\nflat in CloudsParameters clouds_params;\nvoid main() { gl_FragData[0] = vec4(clouds_params.a); }\n"
+    let fvs: str = "#version 120\nvarying vec2 uv;\nvoid main() { uv = gl_MultiTexCoord0.xy; gl_Position = ftransform(); }\n"
+    let ffs: str = "#version 120\nuniform sampler2D colortex0;\nvarying vec2 uv;\nvoid main() { gl_FragData[0] = texture2D(colortex0, uv); }\n"
+    let ok: bool = try {
+        zw.add_file("shaders/deferred.vsh", dvs, false)?
+        zw.add_file("shaders/deferred.fsh", dfs, false)?
+        zw.add_file("shaders/final.vsh", fvs, false)?
+        zw.add_file("shaders/final.fsh", ffs, false)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert ok
+    zip.ZipWriter.finish(move zw)
+}
+
+priv fn bszp_rt_pop_shader_zip_diags(dg: u64) -> Vec<str> needs { sys.SysC } {
+    let out: Vec<str> = Vec.new<str>()
+    while test_pop_diag_record(dg) is .Some((sev, slot_u, code, msg)) {
+        if code == DIAG_SHADER_ZIP_ERROR {
+            assert sev == DIAG_SEV_ERROR
+            assert slot_u == 0xFFFFu16
+            assert !has_ctrl_char(msg)
+            assert msg.len() <= MAX_BS_ZIP_DIAG_BYTES
+            out.push(move msg)
+        }
+    }
+    out
+}
+
+test "issue 342: rt_format_bs_zip_error_diag sanitizes control chars and bounds UTF-8 length" {
+    assert rt_format_bs_zip_error_diag("photon-v1-4", "core pass 'deferred' failed")
+        == "photon-v1-4: core pass 'deferred' failed"
+    assert rt_format_bs_zip_error_diag("", "zip pack index 1099 out of range")
+        == "zip pack index 1099 out of range"
+    assert rt_format_bs_zip_error_diag("  \r\n ", " \t\r\n ") == "unknown error"
+    assert rt_format_bs_zip_error_diag("pack-a", "") == "pack-a: unknown error"
+    assert rt_format_bs_zip_error_diag("pack\r\na", "line1 \r\n line2\tline3")
+        == "pack a: line1 line2 line3"
+
+    // ESC (0x1B), DEL (0x7F), C1 NEL (0xC2 0x85), and U+2028 (0xE2 0x80 0xA8) become single spaces.
+    let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    cb.push_byte('a')
+    cb.push_byte(0x1Bu8)
+    cb.push_byte('b')
+    cb.push_byte(0x7Fu8)
+    cb.push_byte('c')
+    cb.push_byte(0xC2u8)
+    cb.push_byte(0x85u8)
+    cb.push_byte('d')
+    cb.push_byte(0xE2u8)
+    cb.push_byte(0x80u8)
+    cb.push_byte(0xA8u8)
+    cb.push_byte('e')
+    let ctrl_s: str = std.text.from_utf8_lossy(cb.view_of())
+    assert rt_format_bs_zip_error_diag("p", ctrl_s) == "p: a b c d e"
+
+    // Trailing control chars and spaces do not trigger spurious truncation.
+    assert rt_sanitize_bs_zip_line("abcd\r\n   ", 4u64) == "abcd"
+
+    // Oversized pack and reason stay within MAX_BS_ZIP_DIAG_BYTES on valid UTF-8 boundaries.
+    let long_p: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    let pi: u64 = 0u64
+    while pi < 200u64 {
+        long_p.push_byte('p')
+        pi += 1u64
+    }
+    let long_r: std.bytes.Bytes = std.bytes.Bytes.with_capacity(900u64)
+    let ri: u64 = 0u64
+    while ri < 300u64 {
+        // 3-byte UTF-8 U+2603 (snowman) to verify truncation never splits a code point.
+        long_r.push_byte(0xE2u8)
+        long_r.push_byte(0x98u8)
+        long_r.push_byte(0x83u8)
+        ri += 1u64
+    }
+    let formatted: str = rt_format_bs_zip_error_diag(
+        std.text.from_utf8_lossy(long_p.view_of()),
+        std.text.from_utf8_lossy(long_r.view_of()),
+    )
+    let f_raw: [u8] = formatted
+    assert f_raw.len() <= MAX_BS_ZIP_DIAG_BYTES
+    assert std.bytes.is_valid_utf8(f_raw)
+    assert formatted.ends_with("...")
+    assert formatted.contains("...: ")
+    assert wire.ABI_SCHEMA_HASH == 0x743C_D49B_553E_7CC0u64
+    assert marrow.SDK_SCHEMA_HASH == 0x67E8_573C_303F_5493u64
+}
+
+test "issue 342: Blood-side shader_zip_error emits SHADER_ZIP_ERROR once per transition without agent" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let gdir: str = test_temp_subdir("rt-i342-shader-zip-diag")
+        lt_rm_tree_quiet(gdir)
+        defer lt_rm_tree_quiet(gdir)
+        let sp_dir: str = "${gdir}/shaderpacks"
+        let ok_zip: Vec<u8> = bszp_rt_make_test_zip()
+        let bad_lower_zip: Vec<u8> = bszp_rt_make_bad_lower_zip()
+        let corrupt_zip: Vec<u8> = Vec.new<u8>()
+        corrupt_zip.push(0x50u8)
+        corrupt_zip.push(0x4Bu8)
+        corrupt_zip.push(0x03u8)
+        corrupt_zip.push(0x04u8)
+        corrupt_zip.push(0xFFu8)
+        corrupt_zip.push(0x00u8)
+        corrupt_zip.push(0xDEu8)
+        corrupt_zip.push(0xADu8)
+        let plain_text: str = "this is not a zip file"
+        let wrote: bool = try {
+            std.sys.Fs.make_dir_all(sp_dir)?
+            std.sys.Fs.write("${sp_dir}/Demo-Pack-1.0.zip", ok_zip)?
+            std.sys.Fs.write("${sp_dir}/photon_v1.4.zip", bad_lower_zip)?
+            std.sys.Fs.write("${sp_dir}/corrupt.zip", corrupt_zip)?
+            std.sys.Fs.write_atomic("${sp_dir}/notazip.zip", plain_text)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert wrote
+
+        let dg: u64 = test_glue_alloc_dual_ring(16384u64)
+        defer RtC.mrt_free(dg)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        // HOST_FLAG_AGENT intentionally omitted (-Dmarrow.agent=false).
+        test_init_offheap_frame(f_addr, 0u64, cmd_addr, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+        raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+        raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+
+        rt_shutdown()
+        bsv2_test_scrub_singleton()
+        assert test_set_cfg(0u64, "game_dir", gdir) == 0i32
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "photon_v1.4") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer {
+            rt_shutdown()
+            bsv2_test_scrub_singleton()
+            let _c: i32 = test_set_cfg(0u64, "game_dir", "")
+        }
+        assert test_set_cfg(0u64, "bloodstream.v2_host", "1") == 0i32
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+
+        // 1. Lowering failure emits SHADER_ZIP_ERROR once on frame 1; later frames/ticks do not spam.
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 1u64)
+        let _f1: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let d1: Vec<str> = bszp_rt_pop_shader_zip_diags(dg)
+        assert d1.len() == 1u64
+        assert d1[0u64].starts_with("photon-v1-4: ")
+        assert d1[0u64].contains("deferred")
+        assert d1[0u64].contains("failed to lower")
+        let photon_err: str = ""
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            assert cs[0u64].shader_zip_status == "error"
+            photon_err = cs[0u64].shader_zip_error.clone()
+            // Repeating the exact same (pack, err) directly is suppressed.
+            rt_set_bs_zip_status_core(mut cs[0u64], "photon-v1-4", "error", photon_err, dg)
+            rt_box_put<RuntimeCore>(ch, move cx)
+        }
+        assert d1[0u64] == "photon-v1-4: ${photon_err}"
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 2u64)
+        let _f2: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let _t2: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "photon_v1.4") == 0i32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 3u64)
+        let _f3: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        assert bszp_rt_pop_shader_zip_diags(dg).len() == 0u64
+
+        // 2. Corrupt zip (valid PK local header, invalid archive body) emits once.
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "corrupt") == 0i32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 4u64)
+        let _f4: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let d2: Vec<str> = bszp_rt_pop_shader_zip_diags(dg)
+        assert d2.len() == 1u64
+        assert d2[0u64].starts_with("corrupt: ")
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 5u64)
+        let _f5: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        assert bszp_rt_pop_shader_zip_diags(dg).len() == 0u64
+
+        // 3. Plain non-zip file (no PK header) is skipped by scan and emits once.
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "notazip") == 0i32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 6u64)
+        let _f6: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let d3: Vec<str> = bszp_rt_pop_shader_zip_diags(dg)
+        assert d3.len() == 1u64
+        assert d3[0u64] == "notazip: shaderpack not found: notazip"
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 7u64)
+        let _f7: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        assert bszp_rt_pop_shader_zip_diags(dg).len() == 0u64
+
+        // 4. Missing pack emits once; clearing to "" then re-selecting the same pack emits again.
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "DoesNotExist.zip") == 0i32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 8u64)
+        let _f8: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let d4: Vec<str> = bszp_rt_pop_shader_zip_diags(dg)
+        assert d4.len() == 1u64
+        assert d4[0u64] == "DoesNotExist.zip: shaderpack not found: DoesNotExist.zip"
+
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "") == 0i32
+        assert bszp_rt_pop_shader_zip_diags(dg).len() == 0u64
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "DoesNotExist.zip") == 0i32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 9u64)
+        let _f9: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let d5: Vec<str> = bszp_rt_pop_shader_zip_diags(dg)
+        assert d5.len() == 1u64
+        assert d5[0u64] == "DoesNotExist.zip: shaderpack not found: DoesNotExist.zip"
+
+        // 5. Valid pack succeeds without emitting, then switching back to photon_v1.4 emits again.
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "Demo-Pack-1.0") == 0i32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 10u64)
+        let _f10: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        assert test_set_cfg(0u64, "bloodstream.zip_status", "loaded") == 0i32
+        assert bszp_rt_pop_shader_zip_diags(dg).len() == 0u64
+
+        // Host-reported error is not re-emitted (Java already prints [bloodstream-zip] ERROR).
+        assert test_set_cfg(0u64, "bloodstream.zip_status", "error") == 0i32
+        assert test_set_cfg(0u64, "bloodstream.zip_error", "java side failure") == 0i32
+        assert bszp_rt_pop_shader_zip_diags(dg).len() == 0u64
+
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "photon_v1.4") == 0i32
+        raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 11u64)
+        let _f11: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+        let d6: Vec<str> = bszp_rt_pop_shader_zip_diags(dg)
+        assert d6.len() == 1u64
+        assert d6[0u64] == "photon-v1-4: ${photon_err}"
+
+        // 6. Dedup transitions: new error, new pack, and resets on "", "none", "loaded", "ok".
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            rt_set_bs_zip_status_core(mut cs[0u64], "photon-v1-4", "error", "err-2", dg)
+            rt_set_bs_zip_status_core(mut cs[0u64], "photon-v1-4", "error", "err-2", dg)
+            rt_set_bs_zip_status_core(mut cs[0u64], "other-pack", "error", "err-2", dg)
+            rt_set_bs_zip_status_core(mut cs[0u64], "", "", "", dg)
+            rt_set_bs_zip_status_core(mut cs[0u64], "other-pack", "error", "err-2", dg)
+            rt_set_bs_zip_status_core(mut cs[0u64], "", "none", "", dg)
+            rt_set_bs_zip_status_core(mut cs[0u64], "other-pack", "error", "err-2", dg)
+            assert rt_apply_bs_zip_status_cfg(mut cs[0u64], false, "loaded")
+            rt_set_bs_zip_status_core(mut cs[0u64], "other-pack", "error", "err-2", dg)
+            assert rt_apply_bs_zip_status_cfg(mut cs[0u64], false, "ok")
+            rt_set_bs_zip_status_core(mut cs[0u64], "other-pack", "error", "err-2", dg)
+            rt_box_put<RuntimeCore>(ch, move cx)
+        }
+        let d7: Vec<str> = bszp_rt_pop_shader_zip_diags(dg)
+        assert d7.len() == 6u64
+        assert d7[0u64] == "photon-v1-4: err-2"
+        assert d7[1u64] == "other-pack: err-2"
+        assert d7[2u64] == "other-pack: err-2"
+        assert d7[3u64] == "other-pack: err-2"
+        assert d7[4u64] == "other-pack: err-2"
+        assert d7[5u64] == "other-pack: err-2"
+
+        // 7. Out-of-range numeric pack emits once without a pack prefix; repeat is deduped.
+        assert test_set_cfg(0u64, "bloodstream.zip_pack", "") == 0i32
+        assert test_set_cfg(0u64, "bloodstream.pack", "1099") == 0i32
+        assert test_set_cfg(0u64, "bloodstream.pack", "1099") == 0i32
+        {
+            let cx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let cs: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut cx)
+            let empty_k: Vec<(str, f32)> = Vec.new<(str, f32)>()
+            apply_pack_and_knobs(mut cs[0u64], 1099i32, true, empty_k)
+            let empty_k2: Vec<(str, f32)> = Vec.new<(str, f32)>()
+            apply_pack_and_knobs(mut cs[0u64], 1098i32, true, empty_k2)
+            rt_box_put<RuntimeCore>(ch, move cx)
+        }
+        let d8: Vec<str> = bszp_rt_pop_shader_zip_diags(dg)
+        assert d8.len() == 2u64
+        assert d8[0u64].starts_with("zip pack index 1099 out of range")
+        assert d8[1u64].starts_with("zip pack index 1098 out of range")
+
+        // 8. rt_shutdown + rt_init resets dedup and emits pre-boot out-of-range pack during rt_init.
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", gdir) == 0i32
+        assert test_set_cfg(0u64, "bloodstream.pack", "1098") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        let d9: Vec<str> = bszp_rt_pop_shader_zip_diags(dg)
+        assert d9.len() == 1u64
+        assert d9[0u64].starts_with("zip pack index 1098 out of range")
+    }
+}

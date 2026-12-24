@@ -4262,7 +4262,7 @@ priv fn apply_pack_and_knobs(
     pack_idx: i32,
     instant: bool,
     knobs: Vec<(str, f32)>,
-) {
+) needs { sys.SysC } {
     if pack_idx >= 0i32 {
         let pidx: u32 = pack_idx.to_u32()
         if pidx >= gpu.BS_ZIP_PACK_ID_BASE {
@@ -4271,6 +4271,7 @@ priv fn apply_pack_and_knobs(
                 let was_same: bool = core.shader_host.active_zip_pack == .Some(zidx)
                 if gpu.select_zip_pack(mut core.shader_host, zidx, true) && !was_same {
                     core.bszp_last_req_sig = ""
+                    rt_reset_bs_zip_error_dedup(mut core)
                     gpu.bs_bump_pack_seq(mut core.shader_host)
                 }
             } else if !core.shader_host_scanned {
@@ -4280,13 +4281,14 @@ priv fn apply_pack_and_knobs(
                 gpu.bs_as_push_log(mut core.shader_host, gpu.BS_AS_LOG_ERROR, "bloodstream: ${zerr}")
                 gpu.quarantine_to_off(mut core.shader_host, zerr)
                 gpu.bs_bump_pack_seq(mut core.shader_host)
-                core.shader_zip_status = "error"
-                core.shader_zip_error = move zerr
+                rt_set_bs_zip_status_core(mut core, "", "error", zerr, 0u64)
             }
         } else if pidx >= gpu.BS_LOOK_PACK_ID_BASE && pidx < gpu.BS_LOOK_PACK_ID_BASE + gpu.BS_MAX_CUSTOM_LOOKS.to_u32() {
             let _ok: bool = gpu.bs_select_custom_look_ex(mut core.shader_host, pidx - gpu.BS_LOOK_PACK_ID_BASE, true, instant)
+            rt_reset_bs_zip_error_dedup(mut core)
         } else {
             gpu.select_pack_logical(mut core.shader_host, pidx, true, instant)
+            rt_reset_bs_zip_error_dedup(mut core)
         }
     }
     let i: u64 = 0u64

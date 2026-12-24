@@ -3952,6 +3952,9 @@ public final class HostCoreRuntime {
             dispatchClientHookWithDimension(HostAbi.HOOK_NET_S2C);
         }
         drainClientCommands();
+        if (drainNativeDiag() > 0) {
+            publishDiagnostics();
+        }
         return out;
     }
 
@@ -6060,6 +6063,92 @@ public final class HostCoreRuntime {
             || "CLOT_MOUNT_FAIL".equals(code);
     }
 
+    /** Native diagnostic code emitted when a Blood-side {@code .zip} shaderpack fails to load or lower. */
+    static final String DIAG_SHADER_ZIP_ERROR = "SHADER_ZIP_ERROR";
+    private static final int MAX_SHADER_ZIP_ERROR_CHARS = 640;
+
+    private static boolean isShaderZipControlCodePoint(int cp) {
+        return cp < 0x20
+            || cp == 0x7F
+            || (cp >= 0x80 && cp <= 0x9F)
+            || cp == 0x2028
+            || cp == 0x2029
+            || (cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE);
+    }
+
+    /** Sanitizes a native {@code SHADER_ZIP_ERROR} message into one bounded, control-free line. */
+    static String sanitizeShaderZipError(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "unknown error";
+        }
+        int len = raw.length();
+        StringBuilder sb = new StringBuilder(Math.min(len, MAX_SHADER_ZIP_ERROR_CHARS));
+        boolean pendingSpace = false;
+        boolean lastSpace = true;
+        boolean truncated = false;
+        for (int i = 0; i < len; ) {
+            int cp = raw.codePointAt(i);
+            int charCount = Character.charCount(cp);
+            i += charCount;
+            if (isShaderZipControlCodePoint(cp)) {
+                if (sb.length() > 0) {
+                    pendingSpace = true;
+                }
+                continue;
+            }
+            if (cp == ' ') {
+                if (sb.length() == 0 || pendingSpace) {
+                    continue;
+                }
+                if (sb.length() + 1 > MAX_SHADER_ZIP_ERROR_CHARS) {
+                    pendingSpace = true;
+                    continue;
+                }
+                sb.append(' ');
+                lastSpace = true;
+                continue;
+            }
+            boolean needSpace = pendingSpace && !lastSpace;
+            int needed = (needSpace ? 1 : 0) + charCount;
+            if (sb.length() + needed > MAX_SHADER_ZIP_ERROR_CHARS) {
+                truncated = true;
+                break;
+            }
+            if (needSpace) {
+                sb.append(' ');
+            }
+            pendingSpace = false;
+            sb.appendCodePoint(cp);
+            lastSpace = false;
+        }
+        if (truncated) {
+            int cut = Math.min(sb.length(), MAX_SHADER_ZIP_ERROR_CHARS - 3);
+            if (cut > 0 && Character.isHighSurrogate(sb.charAt(cut - 1))) {
+                cut--;
+            }
+            sb.setLength(cut);
+            sb.append("...");
+            return sb.toString();
+        }
+        int end = sb.length();
+        while (end > 0 && sb.charAt(end - 1) == ' ') {
+            end--;
+        }
+        return end == 0 ? "unknown error" : sb.substring(0, end);
+    }
+
+    private void recordShaderZipError(int modSlot, String message) {
+        String clean = sanitizeShaderZipError(message);
+        boolean inserted = diagRing.recordWithoutEcho(
+            HostDiagRing.Severity.ERROR, DIAG_SHADER_ZIP_ERROR, modSlot, clean);
+        if (inserted) {
+            java.io.PrintStream err = System.err;
+            if (err != null) {
+                err.println("[bloodstream-zip] ERROR " + clean);
+            }
+        }
+    }
+
     private void recordLoadFailure(String code, int modSlot, String message) {
         boolean inserted = diagRing.record(HostDiagRing.Severity.ERROR, code, modSlot, message, true);
         if (inserted && !dedicatedServer) {
@@ -6147,6 +6236,8 @@ public final class HostCoreRuntime {
                         String msg = new String(buf, NATIVE_DIAG_HEADER_BYTES + codeLen, msgLen, StandardCharsets.UTF_8);
                         if (sev == HostDiagRing.Severity.ERROR && isModLoadFailureCode(code)) {
                             recordLoadFailure(code, modSlot, msg);
+                        } else if (sev == HostDiagRing.Severity.ERROR && DIAG_SHADER_ZIP_ERROR.equals(code)) {
+                            recordShaderZipError(modSlot, msg);
                         } else {
                             diagRing.record(sev, code, modSlot, msg);
                             if (sev == HostDiagRing.Severity.WARN

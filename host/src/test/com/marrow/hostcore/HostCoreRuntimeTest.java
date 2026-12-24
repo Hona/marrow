@@ -77,6 +77,7 @@ public final class HostCoreRuntimeTest {
             testIssue336ClientCommandHookAndIsolation(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
+            testIssue342ShaderZipErrorDiagnostics(tmp);
             testChunkGenEntityTickAndWorldSeed(tmp);
             testSurvivalBlockInteractAndSaveLifecycle(tmp);
             testComponentSerializerBindingAndEpoch(tmp);
@@ -4368,6 +4369,172 @@ public final class HostCoreRuntimeTest {
             System.setErr(prevErr);
             rtSrv.shutdown();
         }
+    }
+
+    private static void testIssue342ShaderZipErrorDiagnostics(Path tmp) throws Exception {
+        Path dir = Files.createDirectories(tmp.resolve("i342"));
+        String lowerMsg = "photon-v1-4: core pass 'deferred' failed to lower: "
+            + "unsupported interface variable type CloudsParameters on clouds_params";
+        String ctrlRaw = "bad-pack: line1 \r\n line2\t\u001b[31mred\u0000mid\u007fend\u0085nel\u2028ls\u2029ps\r\n";
+        String ctrlClean = "bad-pack: line1 line2 [31mred mid end nel ls ps";
+        String noPackMsg = "zip pack index 1099 out of range (discovered 1)";
+        String missingMsg = "DoesNotExist.zip: shaderpack not found: DoesNotExist.zip";
+        String oversized = "huge-pack: " + "x".repeat(900);
+
+        // 1. Client with agentEnabled=false (-Dmarrow.agent=false): init, onFrameBegin, and onClientTick
+        //    drain SHADER_ZIP_ERROR into diagnostics() and print a single sanitized [bloodstream-zip] ERROR
+        //    line to stderr with no [Marrow ERROR] duplicate and no repeated-record spam.
+        MockBackend bOff = new MockBackend();
+        bOff.hooksMask = HostAbi.HOOK_FRAME_BEGIN;
+        HostCoreRuntime rtOff = new HostCoreRuntime(
+            bOff, dir.resolve("client-no-agent"), HostAbi.MC_26_4_1, true, false, false);
+        java.io.PrintStream prevErr = System.err;
+        try {
+            bOff.onInit = () -> {
+                rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.ERROR, -1, HostCoreRuntime.DIAG_SHADER_ZIP_ERROR, lowerMsg));
+                rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.ERROR, -1, HostCoreRuntime.DIAG_SHADER_ZIP_ERROR, lowerMsg));
+            };
+            ByteArrayOutputStream initBuf = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(initBuf, true, StandardCharsets.UTF_8));
+            try {
+                check(rtOff.init(0L), "i342: init succeeds with agentEnabled=false");
+            } finally {
+                System.setErr(prevErr);
+            }
+            String initErr = initBuf.toString(StandardCharsets.UTF_8);
+            checkEq(1, countDiag(rtOff.diagnostics(), "SHADER_ZIP_ERROR"), "i342: init records 1, drops dup");
+            check(hasDiag(rtOff.diagnostics(), HostDiagRing.Severity.ERROR, "SHADER_ZIP_ERROR"),
+                "i342: SHADER_ZIP_ERROR severity ERROR");
+            checkEq(1, countOccurrences(initErr, "[bloodstream-zip] ERROR " + lowerMsg),
+                "i342: init prints [bloodstream-zip] ERROR once: " + initErr);
+            checkEq(0, countOccurrences(initErr, "[Marrow ERROR]"),
+                "i342: no redundant [Marrow ERROR] line: " + initErr);
+            check(!bOff.configs.containsKey(HostCoreRuntime.CFG_HOST_DIAG),
+                "i342: host.diag not pushed when agentEnabled=false");
+            check(!rtOff.hasPendingLoadFailureNotices(),
+                "i342: shader zip error does not queue mod load failure notice");
+
+            // Frame 1: HOOK_FRAME_BEGIN pushes a message with CR/LF and control chars; drained immediately.
+            bOff.onDispatch = () -> {
+                rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.ERROR, -1, "SHADER_ZIP_ERROR", ctrlRaw));
+                // Same error after sanitization is also deduplicated.
+                rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.ERROR, -1, "SHADER_ZIP_ERROR", ctrlClean));
+            };
+            ByteArrayOutputStream frameBuf = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(frameBuf, true, StandardCharsets.UTF_8));
+            try {
+                rtOff.onFrameBegin();
+            } finally {
+                System.setErr(prevErr);
+                bOff.onDispatch = null;
+            }
+            String frameErr = frameBuf.toString(StandardCharsets.UTF_8);
+            String expectedFrameLine = "[bloodstream-zip] ERROR " + ctrlClean;
+            check(frameErr.equals(expectedFrameLine + System.lineSeparator()),
+                "i342: onFrameBegin prints exactly one sanitized line, got: " + frameErr);
+            checkEq(2, countDiag(rtOff.diagnostics(), "SHADER_ZIP_ERROR"),
+                "i342: sanitized duplicate dropped in diagRing");
+
+            // Client tick: empty-pack error, oversized error, and blank/control-only error.
+            rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                HostDiagRing.Severity.ERROR, -1, "SHADER_ZIP_ERROR", noPackMsg));
+            rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                HostDiagRing.Severity.ERROR, -1, "SHADER_ZIP_ERROR", oversized));
+            rtOff.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                HostDiagRing.Severity.ERROR, -1, "SHADER_ZIP_ERROR", "\r\n\t  "));
+            ByteArrayOutputStream tickBuf = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(tickBuf, true, StandardCharsets.UTF_8));
+            try {
+                rtOff.onClientTick();
+            } finally {
+                System.setErr(prevErr);
+            }
+            String tickErr = tickBuf.toString(StandardCharsets.UTF_8);
+            String[] tickLines = tickErr.split("\\R");
+            checkEq(3, tickLines.length, "i342: 3 single-line stderr records on tick: " + tickErr);
+            check(tickLines[0].equals("[bloodstream-zip] ERROR " + noPackMsg),
+                "i342: empty-pack format: " + tickLines[0]);
+            String prefix = "[bloodstream-zip] ERROR ";
+            check(tickLines[1].startsWith(prefix + "huge-pack: ")
+                && tickLines[1].endsWith("...")
+                && tickLines[1].length() == prefix.length() + 640,
+                "i342: oversized message bounded to 640 chars: len=" + tickLines[1].length());
+            check(tickLines[2].equals("[bloodstream-zip] ERROR unknown error"),
+                "i342: blank/control-only becomes unknown error: " + tickLines[2]);
+            checkEq(0, countOccurrences(tickErr, "[Marrow ERROR]"),
+                "i342: no [Marrow ERROR] on tick: " + tickErr);
+
+            // Surrogate-safe truncation and non-truncating trailing whitespace/newlines.
+            String exact640 = "a".repeat(640);
+            check(HostCoreRuntime.sanitizeShaderZipError(exact640 + "\r\n   ").equals(exact640),
+                "i342: trailing CR/LF/spaces do not truncate exact 640-char message");
+            String surr = "a".repeat(636) + "\uD83D\uDE00" + "zzzz";
+            String surrOut = HostCoreRuntime.sanitizeShaderZipError(surr);
+            check(surrOut.equals("a".repeat(636) + "..."),
+                "i342: truncation does not split UTF-16 surrogate pair: " + surrOut);
+        } finally {
+            System.setErr(prevErr);
+            rtOff.shutdown();
+        }
+
+        // 2. Client with agentEnabled=true: onFrameBegin drains SHADER_ZIP_ERROR and publishes host.diag.
+        MockBackend bOn = new MockBackend();
+        bOn.hooksMask = HostAbi.HOOK_FRAME_BEGIN;
+        HostCoreRuntime rtOn = new HostCoreRuntime(
+            bOn, dir.resolve("client-agent"), HostAbi.MC_26_4_1, true, true, false);
+        try {
+            check(rtOn.init(0L), "i342-on: init succeeds");
+            rtOn.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                HostDiagRing.Severity.ERROR, -1, "SHADER_ZIP_ERROR", missingMsg));
+            ByteArrayOutputStream onBuf = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(onBuf, true, StandardCharsets.UTF_8));
+            try {
+                rtOn.onFrameBegin();
+            } finally {
+                System.setErr(prevErr);
+            }
+            String onErr = onBuf.toString(StandardCharsets.UTF_8);
+            checkEq(1, countOccurrences(onErr, "[bloodstream-zip] ERROR " + missingMsg),
+                "i342-on: echoed once on frame begin: " + onErr);
+            checkEq(0, countOccurrences(onErr, "[Marrow ERROR]"),
+                "i342-on: no [Marrow ERROR] duplicate: " + onErr);
+            String hostDiag = String.valueOf(bOn.configs.get(HostCoreRuntime.CFG_HOST_DIAG));
+            check(hostDiag.contains("\"SHADER_ZIP_ERROR\"") && hostDiag.contains(missingMsg),
+                "i342-on: host.diag published immediately: " + hostDiag);
+        } finally {
+            System.setErr(prevErr);
+            rtOn.shutdown();
+        }
+
+        // 3. Dedicated server with agentEnabled=false: drains safely without client notices.
+        MockBackend bSrv = new MockBackend();
+        HostCoreRuntime rtSrv = new HostCoreRuntime(
+            bSrv, dir.resolve("ded-srv"), HostAbi.MC_26_4_1, true, false, true);
+        try {
+            check(rtSrv.init(0L), "i342-srv: init succeeds");
+            rtSrv.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                HostDiagRing.Severity.ERROR, -1, "SHADER_ZIP_ERROR", noPackMsg));
+            ByteArrayOutputStream srvBuf = new ByteArrayOutputStream();
+            System.setErr(new java.io.PrintStream(srvBuf, true, StandardCharsets.UTF_8));
+            try {
+                rtSrv.onServerTick();
+            } finally {
+                System.setErr(prevErr);
+            }
+            String srvErr = srvBuf.toString(StandardCharsets.UTF_8);
+            checkEq(1, countOccurrences(srvErr, "[bloodstream-zip] ERROR " + noPackMsg),
+                "i342-srv: echoed once on server tick: " + srvErr);
+            check(!rtSrv.hasPendingLoadFailureNotices(), "i342-srv: no client notices queued");
+        } finally {
+            System.setErr(prevErr);
+            rtSrv.shutdown();
+        }
+
+        checkEq(0x743CD49B553E7CC0L, HostAbi.ABI_SCHEMA_HASH, "i342: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testChunkGenEntityTickAndWorldSeed(Path tmp) throws Exception {

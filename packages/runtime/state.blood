@@ -1190,6 +1190,12 @@ pub struct RuntimeCore {
     pub shader_zip_status: str
     /// Latest `bloodstream.zip_error` string mirrored to `GET /state`.
     pub shader_zip_error: str
+    /// `true` once a Blood-side `SHADER_ZIP_ERROR` diagnostic was emitted for the current error.
+    pub shader_zip_err_emitted: bool
+    /// Pack label of the last emitted Blood-side `SHADER_ZIP_ERROR` diagnostic.
+    pub shader_zip_last_err_pack: str
+    /// Error text of the last emitted Blood-side `SHADER_ZIP_ERROR` diagnostic.
+    pub shader_zip_last_err_msg: str
 }
 
 /// Constructs an empty `wire.HostFrame`.
@@ -2302,6 +2308,9 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         bszp_host_has_pack: false,
         shader_zip_status: "",
         shader_zip_error: "",
+        shader_zip_err_emitted: false,
+        shader_zip_last_err_pack: "",
+        shader_zip_last_err_msg: "",
     }
     core.shader_host.active_pack = 0u32
     core.shader_host.committed_pack = 0u32
