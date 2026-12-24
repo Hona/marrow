@@ -693,12 +693,27 @@ test "marrow.blood parses cleanly as PkgKind.Kit" {
     assert parsed.name == "Vanilla UI Kit"
     assert parsed.version == "0.1.0"
     assert parsed.side == manifest.Side.Client
-    assert parsed.mc.len() == 2u64
+    assert parsed.mc.len() == 3u64
     assert parsed.mc[0u64] == "1.21.1"
     assert parsed.mc[1u64] == "26.1.2"
+    assert parsed.mc[2u64] == "26.4.1"
     assert parsed.caps_mask != 0u64
     assert parsed.hooks_mask == 0u64
     assert parsed.deps.len() == 0u64
+}
+
+test "a 26.4.1 mod can depend on either official kit" {
+    let mod_src: str = "Mod { id: \"charms\" name: \"Charms\" version: \"0.1.0\" side: .Client mc: [\"26.4.1\"] caps: [] hooks: [] deps: [] }"
+    let paths: [str; 2] = ["kits/vanilla/marrow.blood", "kits/studio/marrow.blood"]
+    for path in paths {
+        let bytes: Vec<u8> = provide { std.sys.SystemFs } {
+            std.sys.Fs.read(path)?
+        }
+        let kit: manifest.ModManifest = manifest.parse_manifest(std.text.from_utf8_lossy(bytes.view_of()))?
+        let shared: Vec<str> = manifest.common_mc_versions([manifest.parse_manifest(mod_src)?, kit])
+        assert shared.len() == 1u64
+        assert shared[0u64] == "26.4.1"
+    }
 }
 
 priv fn assert_tooltip_clamped_and_snapped(mx: f32, my: f32, vw: i32, vh: i32, title: str, lines: [str]) {
