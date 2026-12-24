@@ -5246,6 +5246,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             MinecraftServer srv = server;
             return srv != null && !srv.isDedicatedServer();
         }
+
+        @Override
+        public boolean isLocalOwnerTracking(int dim, int cx, int cz) {
+            return isLocalOwnerTrackingChunk(dim, cx, cz);
+        }
     };
 
     private final HostCoreRuntime.NetC2sSender defaultNetC2sSender = new HostCoreRuntime.NetC2sSender() {
@@ -5346,6 +5351,27 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             "NET_S2C_NO_PLAYER",
             "Target player entityId=" + playerEntityId + " is not connected for channel='" + channel + "'"
         );
+        return false;
+    }
+
+    private boolean isLocalOwnerTrackingChunk(int dim, int cx, int cz) {
+        MinecraftServer srv = this.server;
+        if (srv == null || srv.isDedicatedServer()) {
+            return false;
+        }
+        ServerLevel lvl = levelForDim(dim);
+        if (lvl == null) {
+            return false;
+        }
+        List<ServerPlayer> trackers = lvl.getChunkSource().chunkMap.getPlayers(new ChunkPos(cx, cz), false);
+        if (trackers == null || trackers.isEmpty()) {
+            return false;
+        }
+        for (ServerPlayer sp : trackers) {
+            if (sp != null && sp.connection != null && srv.isSingleplayerOwner(sp.nameAndId())) {
+                return true;
+            }
+        }
         return false;
     }
 

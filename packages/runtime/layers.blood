@@ -70,7 +70,7 @@ pub fn rt_net_local_sender_id(b: HostBridge) -> u32 needs { sys.SysC } {
 }
 
 priv fn rt_net_normalize_sender(is_server_hook: bool, sender: u32) -> u32 {
-    if !is_server_hook && sender == NET_TARGET_TRACKING {
+    if !is_server_hook && (sender == NET_TARGET_TRACKING || sender == NET_TARGET_BROADCAST) {
         0u32
     } else {
         sender
@@ -86,21 +86,27 @@ priv fn rt_net_normalize_recv(is_server_hook: bool, got: Option<(u32, u32)>) -> 
 
 /// Non-destructively peeks the head packet in the active `PacketArena` half-ring
 /// (`PACKET_C2S_OFF` during server hooks, `PACKET_S2C_OFF` otherwise), returning
-/// `(channel_hash, sender, total_payload_len)`.
+/// `(channel_hash, sender, total_payload_len)`. On a shared LAN S2C ring
+/// (`wire.RING_LIMIT_OFF != 0`), skips packets not addressed to the local player without
+/// modifying `RING_READ_OFF` or copying their bytes into `out`.
 pub fn rt_net_peek_head(b: HostBridge, mut out: [u8]) -> Option<(u64, u32, u32)> needs { sys.SysC } {
     let arena: u64 = b.packet_arena_addr
     if arena == 0u64 {
         return .None
     }
-    let off: u64 = if b.is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
-    match raw_packet_peek_head(arena + off, mut out) {
-        .Some((ch, sender, plen)) => .Some((ch, rt_net_normalize_sender(b.is_server_hook, sender), plen)),
+    let is_srv: bool = b.is_server_hook
+    let off: u64 = if is_srv { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+    let me: u32 = if is_srv { 0u32 } else { rt_net_local_sender_id(b) }
+    match raw_packet_peek_head_filtered(arena + off, !is_srv, me, mut out) {
+        .Some((ch, sender, plen)) => .Some((ch, rt_net_normalize_sender(is_srv, sender), plen)),
         .None => .None,
     }
 }
 
 /// Non-destructively peeks the active `PacketArena` half-ring for `channel` without consuming it.
-/// When `scan` is `true`, scans past unrelated head-of-line channels.
+/// When `scan` is `true`, scans past unrelated head-of-line channels. On a shared LAN S2C ring
+/// (`wire.RING_LIMIT_OFF != 0`), skips packets not addressed to the local player without
+/// modifying `RING_READ_OFF` or copying their bytes into `out`.
 pub fn rt_net_peek(
     b: HostBridge,
     channel: u64,
@@ -111,13 +117,11 @@ pub fn rt_net_peek(
     if arena == 0u64 {
         return .None
     }
-    let off: u64 = if b.is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
-    let got: Option<(u32, u32)> = if scan {
-        raw_packet_peek_channel_scan(arena + off, channel, mut out)
-    } else {
-        raw_packet_peek_channel(arena + off, channel, mut out)
-    }
-    rt_net_normalize_recv(b.is_server_hook, got)
+    let is_srv: bool = b.is_server_hook
+    let off: u64 = if is_srv { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+    let me: u32 = if is_srv { 0u32 } else { rt_net_local_sender_id(b) }
+    let got: Option<(u32, u32)> = raw_packet_peek_channel_filtered(arena + off, channel, scan, !is_srv, me, mut out)
+    rt_net_normalize_recv(is_srv, got)
 }
 
 /// Age at which packets nobody reads are dropped from the head of a `PacketArena` half-ring.
@@ -126,10 +130,24 @@ pub const NET_UNREAD_DROP_NS: u64 = 30_000_000_000u64
 pub const NET_UNREAD_DROP_FULL_NS: u64 = 2_000_000_000u64
 
 /// Whether a client-bound packet for `target` is meant for the player on this machine. While a world
-/// is open to LAN, packets for the other players pass through the same ring.
+/// is open to LAN (`wire.RING_LIMIT_OFF != 0`), packets for other players pass through the same ring;
+/// filtering is bypassed only on server hooks or when `wire.RING_LIMIT_OFF == 0`.
 priv fn rt_net_is_mine(b: HostBridge, target: u32) -> bool needs { sys.SysC } {
-    let me: u32 = rt_net_local_sender_id(b)
-    b.is_server_hook || target == 0u32 || target == NET_TARGET_TRACKING || me == 0u32 || target == me
+    if b.is_server_hook {
+        return true
+    }
+    let arena: u64 = b.packet_arena_addr
+    if arena == 0u64 {
+        return false
+    }
+    let half: u64 = arena + wire.PACKET_S2C_OFF
+    if !legacy_ring_valid_addr(half, wire.PACKET_HALF_BYTES) {
+        return false
+    }
+    if sys.SysC.msys_atomic_load_u64_acq(half + wire.RING_LIMIT_OFF) == 0u64 {
+        return true
+    }
+    raw_packet_target_is_local(rt_net_local_sender_id(b), target)
 }
 
 /// Drops packets of the channel at the head of the active half-ring when no mod has read that
@@ -141,8 +159,11 @@ pub fn rt_net_drop_unread(mut b: HostBridge) -> u32 needs { sys.SysC } {
         return 0u32
     }
     // On a dedicated server the host sends client-bound packets on; nobody reads them here.
-    if !b.is_server_hook && b.frame_addr != 0u64
-        && (raw_read_u32(b.frame_addr + wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SERVER) != 0u32
+    // Check `b.host_flags` directly because `sync_bridge_from_core` sets it before `b.frame_addr`.
+    if !b.is_server_hook
+        && ((b.host_flags & wire.HOST_FLAG_SERVER) != 0u32
+            || (b.frame_addr != 0u64
+                && (raw_read_u32(b.frame_addr + wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SERVER) != 0u32))
     {
         return 0u32
     }
@@ -159,8 +180,13 @@ pub fn rt_net_drop_unread(mut b: HostBridge) -> u32 needs { sys.SysC } {
         return 0u32
     }
     let age: u64 = b.time_ns - b.net_head_since_ns[side]
-    let used: u64 = raw_read_u64(half + wire.RING_WRITE_OFF) - raw_read_u64(half + wire.RING_READ_OFF)
-    let limit: u64 = if used * 2u64 >= wire.PACKET_RING_DATA_BYTES { NET_UNREAD_DROP_FULL_NS } else { NET_UNREAD_DROP_NS }
+    let r: u64 = sys.SysC.msys_atomic_load_u64_acq(half + wire.RING_READ_OFF)
+    let w: u64 = sys.SysC.msys_atomic_load_u64_acq(half + wire.RING_WRITE_OFF)
+    if w < r {
+        return 0u32
+    }
+    let used: u64 = w - r
+    let limit: u64 = if used >= wire.PACKET_RING_DATA_BYTES / 2u64 { NET_UNREAD_DROP_FULL_NS } else { NET_UNREAD_DROP_NS }
     if age < limit {
         return 0u32
     }
@@ -181,6 +207,8 @@ pub fn rt_net_drop_unread(mut b: HostBridge) -> u32 needs { sys.SysC } {
 
 /// Reads or peeks a packet for `channel` from the active `PacketArena` half-ring using
 /// `NET_RECV_FLAG_PEEK` (non-destructive) and `NET_RECV_FLAG_SCAN` (targeted past unrelated heads).
+/// On a shared LAN S2C ring (`wire.RING_LIMIT_OFF != 0`), never returns or copies packets addressed
+/// to other players (or `NET_TARGET_SKIP_LOCAL` tracking packets).
 pub fn rt_net_recv_with_flags(
     b: HostBridge,
     channel: u64,
@@ -191,19 +219,17 @@ pub fn rt_net_recv_with_flags(
     if arena == 0u64 {
         return .None
     }
-    let off: u64 = if b.is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+    let is_srv: bool = b.is_server_hook
+    let off: u64 = if is_srv { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+    let me: u32 = if is_srv { 0u32 } else { rt_net_local_sender_id(b) }
     let peek: bool = (flags & NET_RECV_FLAG_PEEK) != 0u32
     let scan: bool = (flags & NET_RECV_FLAG_SCAN) != 0u32
-    let got: Option<(u32, u32)> = if peek && scan {
-        raw_packet_peek_channel_scan(arena + off, channel, mut out)
-    } else if peek {
-        raw_packet_peek_channel(arena + off, channel, mut out)
-    } else if scan {
-        raw_packet_pop_channel_targeted(arena + off, channel, mut out)
+    let got: Option<(u32, u32)> = if peek {
+        raw_packet_peek_channel_filtered(arena + off, channel, scan, !is_srv, me, mut out)
     } else {
-        raw_packet_pop_channel(arena + off, channel, mut out)
+        raw_packet_pop_channel_filtered(arena + off, channel, scan, !is_srv, me, mut out)
     }
-    rt_net_normalize_recv(b.is_server_hook, got)
+    rt_net_normalize_recv(is_srv, got)
 }
 
 // Internal-only runtime dispatch services (not part of the public marrow SDK).
@@ -498,7 +524,7 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx18)
         let b_sl18: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx18)
         let arena: u64 = b_sl18[0u64].packet_arena_addr
-        if arena == 0u64 || player_id == NET_TARGET_TRACKING {
+        if arena == 0u64 || player_id == NET_TARGET_TRACKING || player_id == NET_TARGET_SKIP_LOCAL {
             return false
         }
         let ok: bool = raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, player_id, payload)
@@ -575,10 +601,8 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         }
         let is_srv: bool = b_sl22[0u64].is_server_hook
         let off: u64 = if is_srv { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
-        let got: Option<(u32, u32)> = raw_packet_pop_channel_targeted(arena + off, channel, mut out)
-        while got is .Some((target, _len)) && !rt_net_is_mine(b_sl22[0u64], target) {
-            got = raw_packet_pop_channel_targeted(arena + off, channel, mut out)
-        }
+        let me: u32 = if is_srv { 0u32 } else { rt_net_local_sender_id(b_sl22[0u64]) }
+        let got: Option<(u32, u32)> = raw_packet_pop_channel_filtered(arena + off, channel, true, !is_srv, me, mut out)
         let side: u64 = if is_srv { 1u64 } else { 0u64 }
         if got.is_some() && b_sl22[0u64].net_head_channel[side] == channel {
             b_sl22[0u64].net_head_since_ns[side] = b_sl22[0u64].time_ns

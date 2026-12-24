@@ -153,9 +153,18 @@ pub const NET_SEND_FLAG_TRACKING: u16 = 1u16 << 0u16
 /// Byte length of the `(dim: i32, cx: i32, cz: i32)` payload on a tracking `CMD_NET_SEND`.
 pub const NET_SEND_TRACKING_BYTES: u64 = 12u64
 
+/// Sentinel `PacketArena` S2C target value marking a broadcast packet for all connected players.
+/// Matches `HostCoreRuntime.NET_TARGET_BROADCAST` (`0xFFFFFFFF`).
+pub const NET_TARGET_BROADCAST: u32 = 0xFFFF_FFFFu32
+
 /// Sentinel `PacketArena` S2C target value marking a packet queued by `Net.send_tracking`.
 /// Matches `HostCoreRuntime.NET_TARGET_TRACKING` (`0x80000000`).
 pub const NET_TARGET_TRACKING: u32 = 0x8000_0000u32
+
+/// Sentinel `PacketArena` S2C target value written by the LAN host forwarder onto a
+/// `NET_TARGET_TRACKING` record before advancing `wire.RING_LIMIT_OFF` when the local owner does
+/// not track that chunk. Matches `HostCoreRuntime.NET_TARGET_SKIP_LOCAL` (`0x80000001`).
+pub const NET_TARGET_SKIP_LOCAL: u32 = 0x8000_0001u32
 
 /// Maximum wire byte length of a Minecraft 26.4.1 `ServerboundCustomPayloadPacket` payload.
 pub const NET_C2S_MAX_WIRE_BYTES: u64 = 32767u64
@@ -3130,28 +3139,73 @@ priv struct PacketScanHit {
     pub channel: u64
     pub sender: u32
     pub plen: u32
+    pub limited: bool
+}
+
+/// Whether a client-bound `PacketArena` target belongs to `local_id` while shared-ring filtering
+/// is active (`wire.RING_LIMIT_OFF != 0`). When `local_id == 0`, only broadcast and tracked
+/// packets match so guest packets never leak while the local player entity is absent.
+@budget(max_heap_allocs: 0)
+priv fn raw_packet_target_is_local(local_id: u32, target: u32) -> bool {
+    if target == NET_TARGET_SKIP_LOCAL {
+        return false
+    }
+    target == 0u32
+        || target == NET_TARGET_BROADCAST
+        || target == NET_TARGET_TRACKING
+        || (local_id != 0u32 && target == local_id)
+}
+
+/// Whether a client-bound `PacketArena` target is known not to belong to `local_id` and may be
+/// discarded immediately. While `local_id == 0`, player-targeted packets are held rather than
+/// dropped in case they belong to the local player once its entity ID is populated.
+@budget(max_heap_allocs: 0)
+priv fn raw_packet_target_is_foreign(local_id: u32, target: u32) -> bool {
+    target == NET_TARGET_SKIP_LOCAL
+        || (local_id != 0u32 && !raw_packet_target_is_local(local_id, target))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_packet_readable_bound(half_addr: u64) -> (u64, bool) needs { sys.SysC } {
+    // Read the limit before the write cursor so steady-state advances cannot outrun w.
+    // Re-read the limit when it was 0 so a concurrent 0 -> (w0 | 1) arm followed by a push
+    // cannot expose unforwarded packets past w0.
+    let limit: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_LIMIT_OFF)
+    let w: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_WRITE_OFF)
+    if limit == 0u64 {
+        limit = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_LIMIT_OFF)
+    }
+    if limit == 0u64 {
+        (w, false)
+    } else if limit - 1u64 > w {
+        (w, true)
+    } else {
+        (limit - 1u64, true)
+    }
 }
 
 /// Write cursor of a `PacketArena` half-ring as its reader may see it: capped at `wire.RING_LIMIT_OFF`.
+@budget(max_heap_allocs: 0)
 pub fn raw_packet_readable_end(half_addr: u64) -> u64 needs { sys.SysC } {
-    // The limit is read first: it never passes the write cursor, which only grows.
-    let limit: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_LIMIT_OFF)
-    let w: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_WRITE_OFF)
-    if limit == 0u64 || limit - 1u64 > w { w } else { limit - 1u64 }
+    let (end, _limited): (u64, bool) = raw_packet_readable_bound(half_addr)
+    end
 }
 
+@budget(max_heap_allocs: 0)
 priv fn raw_packet_scan_find(
     half_addr: u64,
     want_any: bool,
     want_channel: u64,
     scan_all: bool,
+    filter_s2c: bool,
+    local_id: u32,
 ) -> Option<PacketScanHit> needs { sys.SysC } {
     if !legacy_ring_valid_addr(half_addr, wire.PACKET_HALF_BYTES) {
         return .None
     }
     let data_bytes: u64 = wire.PACKET_RING_DATA_BYTES
     let r0: u64 = sys.SysC.msys_atomic_load_u64_acq(half_addr + wire.RING_READ_OFF)
-    let w: u64 = raw_packet_readable_end(half_addr)
+    let (w, limited): (u64, bool) = raw_packet_readable_bound(half_addr)
     if w < r0 || (r0 & 7u64) != 0u64 || (w & 7u64) != 0u64 {
         return .None
     }
@@ -3159,6 +3213,7 @@ priv fn raw_packet_scan_find(
     if total == 0u64 || total > data_bytes {
         return .None
     }
+    let check_target: bool = filter_s2c && limited
     let data_base: u64 = half_addr + wire.RING_DATA_OFF
     let hdr: [u8; 16] = [0u8; 16]
     let cur: u64 = r0
@@ -3181,24 +3236,28 @@ priv fn raw_packet_scan_find(
         if step > avail {
             return .None
         }
-        if want_any || ch == want_channel {
-            return .Some(PacketScanHit {
-                start_r: r0,
-                match_cur: cur,
-                step: step,
-                channel: ch,
-                sender: sender,
-                plen: plen_u32,
-            })
-        }
-        if !scan_all {
-            return .None
+        if !check_target || raw_packet_target_is_local(local_id, sender) {
+            if want_any || ch == want_channel {
+                return .Some(PacketScanHit {
+                    start_r: r0,
+                    match_cur: cur,
+                    step: step,
+                    channel: ch,
+                    sender: sender,
+                    plen: plen_u32,
+                    limited: limited,
+                })
+            }
+            if !scan_all {
+                return .None
+            }
         }
         cur += step
     }
     .None
 }
 
+@budget(max_heap_allocs: 0)
 priv fn raw_packet_copy_hit(half_addr: u64, hit: PacketScanHit, mut out: [u8]) needs { sys.SysC } {
     let plen: u64 = hit.plen.to_u64()
     let copy_n: u64 = if plen < out.len() { plen } else { out.len() }
@@ -3210,87 +3269,8 @@ priv fn raw_packet_copy_hit(half_addr: u64, hit: PacketScanHit, mut out: [u8]) n
     }
 }
 
-/// Peeks the head packet of a `PacketArena` half-ring and pops it only when its
-/// `channel_hash` equals `want_channel` (leaving unrelated channels untouched).
-///
-/// Uses monotonic 8-byte-aligned `u64` byte offsets with seamless circular byte wrap matching
-/// `wire.packet_pop_into` and `HostCoreRuntime`, with acquire/release atomic cursor accesses.
-///
-/// Head-of-line: checks only the head packet and never scans past unrelated channels. If the
-/// head packet belongs to a different channel, returns `.None` without advancing `RING_READ_OFF`,
-/// so later queued packets for `want_channel` stay blocked until the head packet is drained.
-pub fn raw_packet_pop_channel(
-    half_addr: u64,
-    want_channel: u64,
-    mut out: [u8],
-) -> Option<(u32, u32)> needs { sys.SysC } {
-    let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, false) else {
-        return .None
-    }
-    raw_packet_copy_hit(half_addr, hit, mut out)
-    sys.SysC.msys_atomic_store_u64_rel(half_addr + wire.RING_READ_OFF, hit.start_r + hit.step)
-    .Some((hit.sender, hit.plen))
-}
-
-/// Non-destructively inspects the head packet of a `PacketArena` half-ring without advancing
-/// `RING_READ_OFF`, copying up to `out.len()` payload bytes and returning
-/// `(channel_hash, sender, total_payload_len)`.
-pub fn raw_packet_peek_head(
-    half_addr: u64,
-    mut out: [u8],
-) -> Option<(u64, u32, u32)> needs { sys.SysC } {
-    let .Some(hit) = raw_packet_scan_find(half_addr, true, 0u64, false) else {
-        return .None
-    }
-    raw_packet_copy_hit(half_addr, hit, mut out)
-    .Some((hit.channel, hit.sender, hit.plen))
-}
-
-/// Non-destructively inspects the head packet of a `PacketArena` half-ring and returns
-/// `(sender, total_payload_len)` only when its `channel_hash` equals `want_channel`,
-/// leaving `RING_READ_OFF` untouched.
-pub fn raw_packet_peek_channel(
-    half_addr: u64,
-    want_channel: u64,
-    mut out: [u8],
-) -> Option<(u32, u32)> needs { sys.SysC } {
-    let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, false) else {
-        return .None
-    }
-    raw_packet_copy_hit(half_addr, hit, mut out)
-    .Some((hit.sender, hit.plen))
-}
-
-/// Non-destructively scans a `PacketArena` half-ring past unrelated head-of-line channels and
-/// returns `(sender, total_payload_len)` for the first packet matching `want_channel`,
-/// leaving both `RING_READ_OFF` and `RING_WRITE_OFF` untouched.
-pub fn raw_packet_peek_channel_scan(
-    half_addr: u64,
-    want_channel: u64,
-    mut out: [u8],
-) -> Option<(u32, u32)> needs { sys.SysC } {
-    let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, true) else {
-        return .None
-    }
-    raw_packet_copy_hit(half_addr, hit, mut out)
-    .Some((hit.sender, hit.plen))
-}
-
-/// Pops the first packet matching `want_channel` from a `PacketArena` half-ring, scanning past
-/// unrelated head-of-line channels while preserving exact FIFO order of every remaining packet.
-///
-/// When the match is at the head, behaves identically to `raw_packet_pop_channel` with zero
-/// compaction. Otherwise shifts the preceding prefix `[start_r, match_cur)` forward by `step`
-/// bytes across the circular buffer and advances only `RING_READ_OFF` with release ordering,
-/// leaving `RING_WRITE_OFF` strictly monotonic and producer-owned.
-pub fn raw_packet_pop_channel_targeted(
-    half_addr: u64,
-    want_channel: u64,
-    mut out: [u8],
-) -> Option<(u32, u32)> needs { sys.SysC } {
-    let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, true) else {
-        return .None
-    }
+@budget(max_heap_allocs: 0)
+priv fn raw_packet_pop_hit(half_addr: u64, hit: PacketScanHit, mut out: [u8]) -> (u32, u32) needs { sys.SysC } {
     let data_bytes: u64 = wire.PACKET_RING_DATA_BYTES
     let data_base: u64 = half_addr + wire.RING_DATA_OFF
     raw_packet_copy_hit(half_addr, hit, mut out)
@@ -3307,7 +3287,169 @@ pub fn raw_packet_pop_channel_targeted(
         }
     }
     sys.SysC.msys_atomic_store_u64_rel(half_addr + wire.RING_READ_OFF, new_r)
+    (hit.sender, hit.plen)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_packet_drop_foreign_head(half_addr: u64, local_id: u32) needs { sys.SysC } {
+    let guard: u32 = 0u32
+    while guard < 8192u32 {
+        guard += 1u32
+        let .Some(hit) = raw_packet_scan_find(half_addr, true, 0u64, false, false, 0u32) else {
+            return
+        }
+        if !hit.limited || !raw_packet_target_is_foreign(local_id, hit.sender) {
+            return
+        }
+        sys.SysC.msys_atomic_store_u64_rel(half_addr + wire.RING_READ_OFF, hit.start_r + hit.step)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_packet_peek_head_filtered(
+    half_addr: u64,
+    filter_s2c: bool,
+    local_id: u32,
+    mut out: [u8],
+) -> Option<(u64, u32, u32)> needs { sys.SysC } {
+    let .Some(hit) = raw_packet_scan_find(half_addr, true, 0u64, false, filter_s2c, local_id) else {
+        return .None
+    }
+    raw_packet_copy_hit(half_addr, hit, mut out)
+    .Some((hit.channel, hit.sender, hit.plen))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_packet_peek_channel_filtered(
+    half_addr: u64,
+    want_channel: u64,
+    scan_all: bool,
+    filter_s2c: bool,
+    local_id: u32,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, scan_all, filter_s2c, local_id) else {
+        return .None
+    }
+    raw_packet_copy_hit(half_addr, hit, mut out)
     .Some((hit.sender, hit.plen))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_packet_pop_channel_filtered(
+    half_addr: u64,
+    want_channel: u64,
+    scan_all: bool,
+    filter_s2c: bool,
+    local_id: u32,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    if filter_s2c {
+        raw_packet_drop_foreign_head(half_addr, local_id)
+        if scan_all {
+            let none: [u8; 0] = []
+            let guard: u32 = 0u32
+            while guard < 8192u32 {
+                guard += 1u32
+                let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, true, false, 0u32) else {
+                    break
+                }
+                if !hit.limited || !raw_packet_target_is_foreign(local_id, hit.sender) {
+                    break
+                }
+                let _dropped: (u32, u32) = raw_packet_pop_hit(half_addr, hit, mut none)
+            }
+        }
+    }
+    let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, scan_all, filter_s2c, local_id) else {
+        return .None
+    }
+    .Some(raw_packet_pop_hit(half_addr, hit, mut out))
+}
+
+/// Peeks the head packet of a `PacketArena` half-ring and pops it only when its
+/// `channel_hash` equals `want_channel` (leaving unrelated channels untouched).
+///
+/// Uses monotonic 8-byte-aligned `u64` byte offsets with seamless circular byte wrap matching
+/// `wire.packet_pop_into` and `HostCoreRuntime`, with acquire/release atomic cursor accesses.
+///
+/// Head-of-line: checks only the head packet and never scans past unrelated channels. If the
+/// head packet belongs to a different channel, returns `.None` without advancing `RING_READ_OFF`,
+/// so later queued packets for `want_channel` stay blocked until the head packet is drained.
+pub fn raw_packet_pop_channel(
+    half_addr: u64,
+    want_channel: u64,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, false, false, 0u32) else {
+        return .None
+    }
+    raw_packet_copy_hit(half_addr, hit, mut out)
+    sys.SysC.msys_atomic_store_u64_rel(half_addr + wire.RING_READ_OFF, hit.start_r + hit.step)
+    .Some((hit.sender, hit.plen))
+}
+
+/// Non-destructively inspects the head packet of a `PacketArena` half-ring without advancing
+/// `RING_READ_OFF`, copying up to `out.len()` payload bytes and returning
+/// `(channel_hash, sender, total_payload_len)`.
+pub fn raw_packet_peek_head(
+    half_addr: u64,
+    mut out: [u8],
+) -> Option<(u64, u32, u32)> needs { sys.SysC } {
+    let .Some(hit) = raw_packet_scan_find(half_addr, true, 0u64, false, false, 0u32) else {
+        return .None
+    }
+    raw_packet_copy_hit(half_addr, hit, mut out)
+    .Some((hit.channel, hit.sender, hit.plen))
+}
+
+/// Non-destructively inspects the head packet of a `PacketArena` half-ring and returns
+/// `(sender, total_payload_len)` only when its `channel_hash` equals `want_channel`,
+/// leaving `RING_READ_OFF` untouched.
+pub fn raw_packet_peek_channel(
+    half_addr: u64,
+    want_channel: u64,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, false, false, 0u32) else {
+        return .None
+    }
+    raw_packet_copy_hit(half_addr, hit, mut out)
+    .Some((hit.sender, hit.plen))
+}
+
+/// Non-destructively scans a `PacketArena` half-ring past unrelated head-of-line channels and
+/// returns `(sender, total_payload_len)` for the first packet matching `want_channel`,
+/// leaving both `RING_READ_OFF` and `RING_WRITE_OFF` untouched.
+pub fn raw_packet_peek_channel_scan(
+    half_addr: u64,
+    want_channel: u64,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, true, false, 0u32) else {
+        return .None
+    }
+    raw_packet_copy_hit(half_addr, hit, mut out)
+    .Some((hit.sender, hit.plen))
+}
+
+/// Pops the first packet matching `want_channel` from a `PacketArena` half-ring, scanning past
+/// unrelated head-of-line channels while preserving exact FIFO order of every remaining packet.
+///
+/// When the match is at the head, behaves identically to `raw_packet_pop_channel` with zero
+/// compaction. Otherwise shifts the preceding prefix `[start_r, match_cur)` forward by `step`
+/// bytes across the circular buffer and advances only `RING_READ_OFF` with release ordering,
+/// leaving `RING_WRITE_OFF` strictly monotonic and producer-owned.
+@budget(max_heap_allocs: 0)
+pub fn raw_packet_pop_channel_targeted(
+    half_addr: u64,
+    want_channel: u64,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    let .Some(hit) = raw_packet_scan_find(half_addr, false, want_channel, true, false, 0u32) else {
+        return .None
+    }
+    .Some(raw_packet_pop_hit(half_addr, hit, mut out))
 }
 
 /// Pops one `wire.EventRecord` from a legacy Wave 1 256-byte-header `EventRing` at `ring_addr`.

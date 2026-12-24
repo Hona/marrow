@@ -8825,10 +8825,18 @@ test "a LAN host's client reads only forwarded packets and never another player'
             assert RtHost.recv(other, mut buf) == .Some((0u32, 1u32)) && buf[0u64] == 'z'
         }
 
-        // A dedicated server sends client-bound packets on and must not expire them.
+        // A dedicated server sends client-bound packets on and must not expire them,
+        // including when only b.host_flags is set (before b.frame_addr is synced).
         assert raw_packet_push(s2c, other, 0u32, "z")
         raw_write_u64(s2c + wire.RING_LIMIT_OFF, 0u64)
         let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        b.frame_addr = 0u64
+        b.host_flags = wire.HOST_FLAG_SERVER
+        assert rt_net_drop_unread(mut b) == 0u32
+        b.time_ns += NET_UNREAD_DROP_NS
+        assert rt_net_drop_unread(mut b) == 0u32
+        b.host_flags = 0u32
+        b.frame_addr = frame
         raw_write_u32(frame + wire.HF_HOST_FLAGS, wire.HOST_FLAG_SERVER)
         assert rt_net_drop_unread(mut b) == 0u32
         b.time_ns += NET_UNREAD_DROP_NS
@@ -8838,6 +8846,197 @@ test "a LAN host's client reads only forwarded packets and never another player'
         b.time_ns += NET_UNREAD_DROP_NS
         assert rt_net_drop_unread(mut b) == 1u32
         rt_slot_put<HostBridge>(bh, move b)
+    }
+}
+
+test "LAN host peek, OP_NET_RECV flags, broadcast, tracking skip, and me=0 stay isolated" {
+    provide { sys.SysC, RtC } {
+        let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        let out_mem: u64 = RtC.mrt_alloc_zero(64u64)
+        assert arena != 0u64 && out_mem != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(out_mem)
+
+        let s2c: u64 = arena + wire.PACKET_S2C_OFF
+        let voice: u64 = marrow.channel_hash("voice:lan")
+        let other: u64 = marrow.channel_hash("other:lan")
+
+        let b0: HostBridge = HostBridge.new()
+        b0.packet_arena_addr = arena
+        b0.local_player_entity_id = 0u64
+        b0.time_ns = 10_000_000_000u64
+
+        // RING_LIMIT_OFF == 0 bypasses filtering (singleplayer and remote clients).
+        assert rt_net_is_mine(b0, 8u32)
+        b0.local_player_entity_id = 7u64
+        assert rt_net_is_mine(b0, 8u32)
+
+        // RING_LIMIT_OFF != 0 enforces filtering and never fails open when me == 0.
+        raw_write_u64(s2c + wire.RING_LIMIT_OFF, 1u64)
+        b0.local_player_entity_id = 0u64
+        assert rt_net_is_mine(b0, 0u32)
+        assert rt_net_is_mine(b0, NET_TARGET_BROADCAST)
+        assert rt_net_is_mine(b0, NET_TARGET_TRACKING)
+        assert !rt_net_is_mine(b0, 7u32)
+        assert !rt_net_is_mine(b0, 8u32)
+        assert !rt_net_is_mine(b0, NET_TARGET_SKIP_LOCAL)
+
+        b0.local_player_entity_id = 7u64
+        assert rt_net_is_mine(b0, 7u32)
+        assert rt_net_is_mine(b0, NET_TARGET_BROADCAST)
+        assert !rt_net_is_mine(b0, 8u32)
+        assert !rt_net_is_mine(b0, NET_TARGET_SKIP_LOCAL)
+        b0.is_server_hook = true
+        assert rt_net_is_mine(b0, 8u32)
+        b0.is_server_hook = false
+
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        defer { let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh) }
+
+        // send_to rejects the reserved NET_TARGET_SKIP_LOCAL sentinel.
+        provide { RuntimeHost(bh) } {
+            assert !RtHost.send_to(NET_TARGET_SKIP_LOCAL, voice, "nope")
+        }
+
+        // Queue guest, untracked, host, broadcast, and tracked packets below RING_LIMIT_OFF.
+        assert raw_packet_push(s2c, voice, 8u32, "SECRET99")
+        assert raw_packet_push(s2c, other, 8u32, "OTHER999")
+        assert raw_packet_push(s2c, other, 7u32, "ok")
+        assert raw_packet_push(s2c, voice, NET_TARGET_SKIP_LOCAL, "UNTRK999")
+        assert raw_packet_push(s2c, voice, 7u32, "hi")
+        assert raw_packet_push(s2c, voice, NET_TARGET_BROADCAST, "bc")
+        assert raw_packet_push(s2c, voice, NET_TARGET_TRACKING, "tk")
+        raw_write_u64(s2c + wire.RING_LIMIT_OFF, raw_read_u64(s2c + wire.RING_WRITE_OFF) | 1u64)
+
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        let buf: [u8; 8] = ['X'; 8]
+        assert rt_net_peek_head(b1, mut buf) == .Some((other, 7u32, 2u32))
+        assert buf[0u64] == 'o' && buf[1u64] == 'k' && buf[2u64] == 'X' && buf[7u64] == 'X'
+        assert raw_read_u64(s2c + wire.RING_READ_OFF) == 0u64
+
+        buf = ['X'; 8]
+        assert rt_net_peek(b1, voice, mut buf, false) is .None
+        assert buf[0u64] == 'X' && buf[7u64] == 'X'
+
+        assert rt_net_peek(b1, voice, mut buf, true) == .Some((7u32, 2u32))
+        assert buf[0u64] == 'h' && buf[1u64] == 'i' && buf[2u64] == 'X' && buf[7u64] == 'X'
+        assert raw_read_u64(s2c + wire.RING_READ_OFF) == 0u64
+
+        buf = ['X'; 8]
+        assert rt_net_recv_with_flags(b1, voice, NET_RECV_FLAG_PEEK, mut buf) is .None
+        assert buf[0u64] == 'X' && buf[7u64] == 'X'
+
+        assert rt_net_recv_with_flags(b1, voice, NET_RECV_FLAG_PEEK | NET_RECV_FLAG_SCAN, mut buf) == .Some((7u32, 2u32))
+        assert buf[0u64] == 'h' && buf[1u64] == 'i' && buf[2u64] == 'X' && buf[7u64] == 'X'
+        assert raw_read_u64(s2c + wire.RING_READ_OFF) == 0u64
+        rt_slot_put<HostBridge>(bh, move b1)
+
+        // 16-byte OP_NET_RECV with PEEK|SCAN and SCAN enforces the same filter.
+        let rreq: [u8; 16] = [0u8; 16]
+        let rresp: [u8; 64] = [0u8; 64]
+        wire.put_u64_le(mut rreq, 0u64, voice)
+        wire.put_u32_le(mut rreq, 8u64, 16u32)
+        wire.put_u32_le(mut rreq, 12u64, NET_RECV_FLAG_PEEK | NET_RECV_FLAG_SCAN)
+        let n_pk: i32 = svc_dispatch_net(bh, marrow.OP_NET_RECV, rreq, out_mem, 64u32)
+        assert n_pk > 0i32
+        sys.SysC.msys_mem_copy(out_mem, mut rresp[0u64..n_pk.to_u64()])
+        let .Some(.Some((pk_sid, pk_len, pk_bytes))) = marrow.decode_net_recv_resp(rresp[0u64..n_pk.to_u64()]) else { assert false; return }
+        assert pk_sid == 7u32 && pk_len == 2u32 && bytes_to_str(pk_bytes.view_of()) == "hi"
+        assert raw_read_u64(s2c + wire.RING_READ_OFF) == 0u64
+
+        wire.put_u32_le(mut rreq, 12u64, NET_RECV_FLAG_SCAN)
+        let n_sc: i32 = svc_dispatch_net(bh, marrow.OP_NET_RECV, rreq, out_mem, 64u32)
+        assert n_sc > 0i32
+        sys.SysC.msys_mem_copy(out_mem, mut rresp[0u64..n_sc.to_u64()])
+        let .Some(.Some((sc_sid, sc_len, sc_bytes))) = marrow.decode_net_recv_resp(rresp[0u64..n_sc.to_u64()]) else { assert false; return }
+        assert sc_sid == 7u32 && sc_len == 2u32 && bytes_to_str(sc_bytes.view_of()) == "hi"
+
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        buf = ['X'; 8]
+        assert rt_net_recv_with_flags(b2, other, 0u32, mut buf) == .Some((7u32, 2u32))
+        assert buf[0u64] == 'o' && buf[1u64] == 'k'
+        buf = ['X'; 8]
+        assert rt_net_recv_with_flags(b2, voice, 0u32, mut buf) == .Some((0u32, 2u32))
+        assert buf[0u64] == 'b' && buf[1u64] == 'c'
+        rt_slot_put<HostBridge>(bh, move b2)
+
+        provide { RuntimeHost(bh) } {
+            buf = ['X'; 8]
+            assert RtHost.recv(voice, mut buf) == .Some((0u32, 2u32))
+            assert buf[0u64] == 't' && buf[1u64] == 'k'
+
+            // Direct RtHost.recv never copies skipped guest bytes into mut out.
+            assert raw_packet_push(s2c, voice, 8u32, "SECRET99")
+            raw_write_u64(s2c + wire.RING_LIMIT_OFF, raw_read_u64(s2c + wire.RING_WRITE_OFF) | 1u64)
+            buf = ['X'; 8]
+            assert RtHost.recv(voice, mut buf) is .None
+            let i: u64 = 0u64
+            while i < 8u64 {
+                assert buf[i] == 'X'
+                i += 1u64
+            }
+
+            assert raw_packet_push(s2c, voice, 8u32, "SECRET99")
+            assert raw_packet_push(s2c, voice, 7u32, "yo")
+            raw_write_u64(s2c + wire.RING_LIMIT_OFF, raw_read_u64(s2c + wire.RING_WRITE_OFF) | 1u64)
+            buf = ['X'; 8]
+            assert RtHost.recv(voice, mut buf) == .Some((7u32, 2u32))
+            assert buf[0u64] == 'y' && buf[1u64] == 'o' && buf[2u64] == 'X' && buf[7u64] == 'X'
+        }
+
+        // While me == 0 and RING_LIMIT_OFF != 0, targeted packets are hidden (and held until me is known).
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+        b3.local_player_entity_id = 0u64
+        assert raw_packet_push(s2c, voice, 8u32, "guest")
+        assert raw_packet_push(s2c, voice, 7u32, "host")
+        assert raw_packet_push(s2c, voice, NET_TARGET_SKIP_LOCAL, "skip")
+        assert raw_packet_push(s2c, voice, NET_TARGET_BROADCAST, "all")
+        raw_write_u64(s2c + wire.RING_LIMIT_OFF, raw_read_u64(s2c + wire.RING_WRITE_OFF) | 1u64)
+        buf = ['X'; 8]
+        assert rt_net_peek_head(b3, mut buf) == .Some((voice, 0u32, 3u32))
+        assert buf[0u64] == 'a' && buf[3u64] == 'X'
+        rt_slot_put<HostBridge>(bh, move b3)
+
+        provide { RuntimeHost(bh) } {
+            buf = ['X'; 8]
+            assert RtHost.recv(voice, mut buf) == .Some((0u32, 3u32)) && buf[0u64] == 'a'
+            buf = ['X'; 8]
+            assert RtHost.recv(voice, mut buf) is .None && buf[0u64] == 'X'
+        }
+
+        let b4: HostBridge = rt_slot_take<HostBridge>(bh)
+        b4.local_player_entity_id = 7u64
+        rt_slot_put<HostBridge>(bh, move b4)
+        provide { RuntimeHost(bh) } {
+            buf = ['X'; 8]
+            assert RtHost.recv(voice, mut buf) == .Some((7u32, 4u32)) && buf[0u64] == 'h'
+            assert RtHost.recv(voice, mut buf) is .None
+        }
+
+        // Clearing RING_LIMIT_OFF bypasses filtering for singleplayer and remote clients.
+        raw_write_u64(s2c + wire.RING_LIMIT_OFF, 0u64)
+        assert raw_packet_push(s2c, voice, 8u32, "sp")
+        provide { RuntimeHost(bh) } {
+            assert RtHost.recv(voice, mut buf) == .Some((8u32, 2u32)) && buf[0u64] == 's'
+        }
+
+        // rt_net_drop_unread guards w < r and avoids overflowing used * 2 on huge corrupt w.
+        let b5: HostBridge = rt_slot_take<HostBridge>(bh)
+        raw_write_u64(s2c + wire.RING_READ_OFF, 64u64)
+        raw_write_u64(s2c + wire.RING_WRITE_OFF, 16u64)
+        raw_write_u64(s2c + wire.RING_LIMIT_OFF, 0u64)
+        assert rt_net_drop_unread(mut b5) == 0u32
+
+        raw_write_u64(s2c + wire.RING_READ_OFF, 0u64)
+        raw_write_u64(s2c + wire.RING_WRITE_OFF, 0u64)
+        assert raw_packet_push(s2c, other, 0u32, "old")
+        let valid_w: u64 = raw_read_u64(s2c + wire.RING_WRITE_OFF)
+        raw_write_u64(s2c + wire.RING_LIMIT_OFF, valid_w | 1u64)
+        raw_write_u64(s2c + wire.RING_WRITE_OFF, 0xFFFF_FFFF_FFFF_FFF8u64)
+        assert rt_net_drop_unread(mut b5) == 0u32
+        b5.time_ns += NET_UNREAD_DROP_FULL_NS
+        assert rt_net_drop_unread(mut b5) == 1u32
+        rt_slot_put<HostBridge>(bh, move b5)
     }
 }
 

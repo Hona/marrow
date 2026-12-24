@@ -2232,10 +2232,184 @@ public final class HostCoreRuntimeTest {
             checkEq(sp.packetArena().loadLongAcquire(wOff) | 1L, sp.packetArena().loadLongAcquire(limitOff), "limit follows the forwarder");
             sp.onServerStop();
             checkEq(0L, sp.packetArena().loadLongAcquire(limitOff), "closing the world lifts the limit");
+            sp.packetArena().storeLongRelease(limitOff, 1L);
             check(sp.pushNetS2c("demo:sp", new byte[] {1}, 0, 1), "a packet from a remote server");
             checkEq(0L, sp.packetArena().loadLongAcquire(limitOff), "a remote client has no limit");
+
+            // Real inbound remote S2C path (decodeAndEnqueueRemotePayload -> pushRemotePacketLocked)
+            // clears a stale RING_LIMIT_OFF, while inbound C2S leaves a LAN host's limit intact.
+            byte[] rawFrame = ByteBuffer.allocate(16 + 2).order(ByteOrder.LITTLE_ENDIAN)
+                .putLong(ch).putInt(0).putInt(2).put((byte) 'r').put((byte) 'm').array();
+            long curW = sp.packetArena().loadLongAcquire(wOff);
+            sp.packetArena().storeLongRelease(limitOff, curW | 1L);
+            check(sp.decodeAndEnqueueRemotePayload(false, 9L, HostCoreRuntime.CHANNEL_MARROW_RAW, rawFrame),
+                "i222: inbound guest C2S accepted");
+            checkEq(curW | 1L, sp.packetArena().loadLongAcquire(limitOff),
+                "i222: inbound C2S preserves LAN S2C read limit");
+            check(sp.decodeAndEnqueueRemotePayload(true, 0L, HostCoreRuntime.CHANNEL_MARROW_RAW, rawFrame),
+                "i222: inbound remote S2C accepted");
+            checkEq(0L, sp.packetArena().loadLongAcquire(limitOff),
+                "i222: inbound remote S2C clears RING_LIMIT_OFF");
         } finally {
             sp.shutdown();
+        }
+
+        // 4. Open-to-LAN transition race, peek arming at offset 0, misaligned w guard,
+        //    send_tracking local-owner skip (including wrap boundary), pollPendingNetS2cNotify,
+        //    and sendNetS2c alignment with RING_LIMIT_OFF.
+        MockBackend lanB = new MockBackend();
+        lanB.hooksMask = HostAbi.HOOK_PLAYER_JOIN | HostAbi.HOOK_SERVER_TICK | HostAbi.HOOK_NET_S2C;
+        HostCoreRuntime lan = new HostCoreRuntime(lanB, tmp.resolve("i222-lan"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            lan.init(0L);
+            AtomicBoolean localOnly = new AtomicBoolean(true);
+            AtomicBoolean ownerTracking = new AtomicBoolean(true);
+            List<SentS2c> sent = new ArrayList<>();
+            lan.installDefaultNetS2cSender(new HostCoreRuntime.NetS2cSender() {
+                @Override
+                public boolean sendS2c(long p, String c, byte[] b, int o, int l) {
+                    sent.add(new SentS2c(false, p, 0, 0, 0, c, Arrays.copyOfRange(b, o, o + l)));
+                    return true;
+                }
+                @Override
+                public boolean sendS2cTracking(int d, int x, int z, String c, byte[] b, int o, int l) {
+                    sent.add(new SentS2c(true, 0L, d, x, z, c, Arrays.copyOfRange(b, o, o + l)));
+                    return true;
+                }
+                @Override
+                public boolean isLocalOnly() { return localOnly.get(); }
+                @Override
+                public boolean sharesLocalPacketArena() { return true; }
+                @Override
+                public boolean isLocalOwnerTracking(int d, int x, int z) { return ownerTracking.get(); }
+            });
+            OffHeapRegion arena = lan.packetArena();
+            long rOff = HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF;
+            long wOff = HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF;
+            long limitOff = HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF;
+            long ch = Xxh64.hash("demo:lan");
+
+            // 4a. While local-only, s2cForwardedWriteOff tracks w so unread pre-LAN packets are not forwarded.
+            pushRawPacketArena(arena, HostAbi.PACKET_S2C_OFF, ch, 0, "pre".getBytes(StandardCharsets.UTF_8));
+            check(lan.handleServerNetSendCommand(0, empty, 0, 0), "i222: pre-LAN local-only ok");
+            checkEq(0L, arena.loadLongAcquire(limitOff), "i222: local-only keeps limit 0");
+            long preW = arena.loadLongAcquire(wOff);
+            check(lan.pollPendingNetS2cNotify(), "i222: pre-LAN notify fires");
+
+            // 4b. Flip isLocalOnly -> false and dispatch HOOK_PLAYER_JOIN without drainServerCommands():
+            //     RING_LIMIT_OFF must already be armed to preW | 1L before the hook runs and pushes join sync.
+            localOnly.set(false);
+            long[] seenLimit = new long[] { -1L };
+            lanB.onDispatch = () -> {
+                seenLimit[0] = arena.loadLongAcquire(limitOff);
+                pushRawPacketArena(arena, HostAbi.PACKET_S2C_OFF, ch, 9, "join".getBytes(StandardCharsets.UTF_8));
+            };
+            lan.dispatchIfActive(HostAbi.HOOK_PLAYER_JOIN);
+            lanB.onDispatch = null;
+            checkEq(preW | 1L, seenLimit[0], "i222: HOOK_PLAYER_JOIN sees RING_LIMIT_OFF armed at preW");
+            checkEq(preW | 1L, arena.loadLongAcquire(limitOff), "i222: join packet stays behind limit");
+
+            // A subsequent server hook must not bump RING_LIMIT_OFF past the unforwarded join packet,
+            // and pollPendingNetS2cNotify must not wake the client for unforwarded bytes.
+            lan.onServerTick();
+            checkEq(preW | 1L, arena.loadLongAcquire(limitOff), "i222: onServerTick keeps unforwarded join behind limit");
+            check(!lan.pollPendingNetS2cNotify(), "i222: unforwarded packet does not trigger S2C notify");
+
+            // Forward only the join packet (not the unread pre-LAN packet), then notify wakes the client.
+            check(lan.handleServerNetSendCommand(0, empty, 0, 0), "i222: forward join packet");
+            checkEq(1, sent.size(), "i222: pre-LAN packet not re-forwarded");
+            checkEq(9L, sent.get(0).playerId, "i222: forwarded join packet target");
+            long afterJoinW = arena.loadLongAcquire(wOff);
+            checkEq(afterJoinW | 1L, arena.loadLongAcquire(limitOff), "i222: limit advances past join");
+            check(lan.pollPendingNetS2cNotify(), "i222: forwarded packet triggers S2C notify");
+            check(Arrays.equals("pre".getBytes(StandardCharsets.UTF_8), lan.popNetS2c("demo:lan")), "i222: pop pre");
+            check(Arrays.equals("join".getBytes(StandardCharsets.UTF_8), lan.popNetS2c("demo:lan")), "i222: pop join");
+            check(!lan.pollPendingNetS2cNotify(), "i222: empty ring does not notify");
+
+            // 4c. sendNetS2c on LAN advances RING_LIMIT_OFF when caught up (no double send),
+            //     and refuses to jump past an unforwarded packet ahead of it.
+            sent.clear();
+            check(lan.sendNetS2c(0L, "demo:lan", "api1".getBytes(StandardCharsets.UTF_8)), "i222: lan sendNetS2c ok");
+            checkEq(1, sent.size(), "i222: lan sendNetS2c sent once on wire");
+            long afterApi1W = arena.loadLongAcquire(wOff);
+            checkEq(afterApi1W | 1L, arena.loadLongAcquire(limitOff), "i222: lan sendNetS2c advances limit when caught up");
+            check(lan.handleServerNetSendCommand(0, empty, 0, 0), "i222: doorbell after sendNetS2c");
+            checkEq(1, sent.size(), "i222: lan sendNetS2c not double-forwarded");
+            check(Arrays.equals("api1".getBytes(StandardCharsets.UTF_8), lan.popNetS2c("demo:lan")), "i222: pop api1");
+
+            pushRawPacketArena(arena, HostAbi.PACKET_S2C_OFF, ch, 9, "queued".getBytes(StandardCharsets.UTF_8));
+            check(lan.sendNetS2c(0L, "demo:lan", "api2".getBytes(StandardCharsets.UTF_8)), "i222: lan sendNetS2c behind queued");
+            checkEq(afterApi1W | 1L, arena.loadLongAcquire(limitOff),
+                "i222: lan sendNetS2c does not skip unforwarded queued packet");
+            check(lan.handleServerNetSendCommand(0, empty, 0, 0), "i222: drain queued + api2");
+            check(lan.popNetS2c("demo:lan") != null && lan.popNetS2c("demo:lan") != null, "i222: drain local");
+
+            // 4d. send_tracking marks untracked records NET_TARGET_SKIP_LOCAL before advancing limit,
+            //     including when the 16-byte header wraps at PACKET_RING_DATA_BYTES - 8.
+            sent.clear();
+            byte[] trk = encodeTrackingPayload(0, 10, 20);
+            ownerTracking.set(true);
+            pushRawPacketArena(arena, HostAbi.PACKET_S2C_OFF, ch, HostCoreRuntime.NET_TARGET_TRACKING,
+                "near".getBytes(StandardCharsets.UTF_8));
+            check(lan.handleServerNetSendCommand(HostCoreRuntime.NET_SEND_FLAG_TRACKING, trk, 0, trk.length),
+                "i222: forward tracked chunk");
+            long[] meta = new long[3];
+            check(Arrays.equals("near".getBytes(StandardCharsets.UTF_8), lan.popAnyPacketArena(true, meta)),
+                "i222: pop tracked");
+            checkEq(HostCoreRuntime.NET_TARGET_TRACKING, (int) meta[0], "i222: tracked keeps NET_TARGET_TRACKING");
+
+            ownerTracking.set(false);
+            long wrapPos = HostAbi.PACKET_RING_DATA_BYTES - 8L;
+            arena.storeLongRelease(rOff, wrapPos);
+            arena.storeLongRelease(wOff, wrapPos);
+            arena.storeLongRelease(limitOff, wrapPos | 1L);
+            pushRawPacketArena(arena, HostAbi.PACKET_S2C_OFF, ch, HostCoreRuntime.NET_TARGET_TRACKING,
+                "far".getBytes(StandardCharsets.UTF_8));
+            check(lan.handleServerNetSendCommand(HostCoreRuntime.NET_SEND_FLAG_TRACKING, trk, 0, trk.length),
+                "i222: forward untracked wrapped chunk");
+            checkEq(2, sent.size(), "i222: untracked chunk still forwarded to remote guests");
+            checkEq(arena.loadLongAcquire(wOff) | 1L, arena.loadLongAcquire(limitOff),
+                "i222: limit advances past wrapped untracked chunk");
+            check(Arrays.equals("far".getBytes(StandardCharsets.UTF_8), lan.popAnyPacketArena(true, meta)),
+                "i222: pop wrapped untracked");
+            checkEq(HostCoreRuntime.NET_TARGET_SKIP_LOCAL, (int) meta[0],
+                "i222: wrapped untracked marked NET_TARGET_SKIP_LOCAL");
+
+            // 4e. Corrupt odd/misaligned w must not be masked by w | 1L.
+            long goodLimit = arena.loadLongAcquire(limitOff);
+            arena.storeLongRelease(wOff, arena.loadLongAcquire(rOff) + 9L);
+            check(lan.handleServerNetSendCommand(0, empty, 0, 0), "i222: misaligned w handled safely");
+            checkEq(goodLimit, arena.loadLongAcquire(limitOff), "i222: misaligned w does not overwrite limit");
+            arena.storeLongRelease(limitOff, 0L);
+            lan.syncS2cReadLimitForServer();
+            checkEq(0L, arena.loadLongAcquire(limitOff), "i222: sync ignores misaligned w");
+        } finally {
+            lan.shutdown();
+        }
+
+        // 4f. peekOutboundS2cMeta arms RING_LIMIT_OFF even when s2cForwardedWriteOff == r == 0.
+        MockBackend zeroB = new MockBackend();
+        HostCoreRuntime zero = new HostCoreRuntime(zeroB, tmp.resolve("i222-zero"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            zero.init(0L);
+            zero.setNetS2cSender(new HostCoreRuntime.NetS2cSender() {
+                @Override
+                public boolean sendS2c(long p, String c, byte[] b, int o, int l) { return true; }
+                @Override
+                public boolean sharesLocalPacketArena() { return true; }
+            });
+            OffHeapRegion arena = zero.packetArena();
+            long limitOff = HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF;
+            long ch = Xxh64.hash("demo:zero");
+            pushRawPacketArena(arena, HostAbi.PACKET_S2C_OFF, ch, HostCoreRuntime.NET_TARGET_TRACKING,
+                "t0".getBytes(StandardCharsets.UTF_8));
+            checkEq(0L, arena.loadLongAcquire(limitOff), "i222: starts unarmed at 0");
+            // Non-tracking doorbell peeks the tracking record at offset 0 and breaks before reading it.
+            check(zero.handleServerNetSendCommand(0, empty, 0, 0), "i222: peek tracking at offset 0");
+            checkEq(1L, arena.loadLongAcquire(limitOff), "i222: peek arms RING_LIMIT_OFF to 0 | 1");
+            check(!zero.pollPendingNetS2cNotify(), "i222: stalled tracking record does not notify client");
+        } finally {
+            zero.shutdown();
         }
     }
 

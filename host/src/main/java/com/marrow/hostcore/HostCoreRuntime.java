@@ -96,6 +96,11 @@ public final class HostCoreRuntime {
     static final String CHANNEL_MARROW_RAW = "marrow:raw";
     static final int NET_TARGET_BROADCAST = 0xFFFFFFFF;
     static final int NET_TARGET_TRACKING = 0x80000000;
+    /**
+     * Sentinel written onto a shared-arena {@link #NET_TARGET_TRACKING} record before advancing
+     * {@link HostAbi#RING_LIMIT_OFF} when the local singleplayer owner does not track that chunk.
+     */
+    static final int NET_TARGET_SKIP_LOCAL = 0x80000001;
     /** {@code CMD_NET_SEND} flag bit carrying a 12-byte {@code (dim, cx, cz)} chunk-tracking target. */
     public static final int NET_SEND_FLAG_TRACKING = 1;
     /** Byte length of the little-endian {@code (dim: i32, cx: i32, cz: i32)} tracking payload. */
@@ -601,6 +606,16 @@ public final class HostCoreRuntime {
          */
         default boolean sharesLocalPacketArena() {
             return false;
+        }
+
+        /**
+         * Returns {@code true} when the local singleplayer owner sharing this JVM's
+         * {@code PacketArena} currently tracks chunk {@code (cx, cz)} in dimension {@code dim}.
+         * Used when forwarding {@code Net.send_tracking} on a LAN host so untracked records are
+         * marked {@link #NET_TARGET_SKIP_LOCAL} before {@link HostAbi#RING_LIMIT_OFF} advances.
+         */
+        default boolean isLocalOwnerTracking(int dim, int cx, int cz) {
+            return true;
         }
     }
 
@@ -3442,6 +3457,7 @@ public final class HostCoreRuntime {
         if (hostFrame.getInt(HostAbi.HF_CLOCK_MODE) != HostAbi.CLOCK_MODE_STEP) {
             hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
         }
+        syncS2cReadLimitForServer();
         int out = dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
         drainServerCommands();
         drainPendingNetC2s();
@@ -4164,6 +4180,9 @@ public final class HostCoreRuntime {
     private int dispatchCoreLocked(long hookBit) {
         if (!initialized) {
             return 0;
+        }
+        if ((hookBit & HostAbi.HOOK_DOMAIN_SERVER_MASK) != 0L) {
+            syncS2cReadLimitForServer();
         }
         if (componentDeltaPublishPending && hookBit != HostAbi.HOOK_SHUTDOWN) {
             publishComponentDeltaRingIfNeeded();
@@ -8497,6 +8516,13 @@ public final class HostCoreRuntime {
     }
 
     boolean enqueueNetS2cLocal(long playerEntityId, String channel, byte[] payload, int off, int len) {
+        return enqueueNetS2cLocal(playerEntityId, channel, payload, off, len, false, false);
+    }
+
+    private boolean enqueueNetS2cLocal(
+        long playerEntityId, String channel, byte[] payload, int off, int len,
+        boolean localOnly, boolean sharedLocal
+    ) {
         if (shutdownDone || dedicatedServer || channel == null || channel.isEmpty() || payload == null) {
             return false;
         }
@@ -8505,12 +8531,60 @@ public final class HostCoreRuntime {
             return false;
         }
         long chanHash = Xxh64.hash(channel);
-        if (pushPacketArenaGuarded(HostAbi.PACKET_S2C_OFF, chanHash, (int) playerEntityId, payload, off, len)) {
-            this.pendingS2cNotify = true;
+        boolean ok;
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            synchronized (ringRebindLock) {
+                ok = pushLocalS2cLocked(chanHash, (int) playerEntityId, payload, off, len, localOnly, sharedLocal);
+            }
+        } else {
+            ok = pushLocalS2cLocked(chanHash, (int) playerEntityId, payload, off, len, localOnly, sharedLocal);
+        }
+        if (ok) {
             return true;
         }
         diagRing.warn("NET_S2C_RING_FULL", "Dropped S2C packet channel='" + channel + "' len=" + len);
         return false;
+    }
+
+    private boolean pushLocalS2cLocked(
+        long chanHash, int targetId, byte[] payload, int off, int len,
+        boolean localOnly, boolean sharedLocal
+    ) {
+        synchronized (packetArenaLock) {
+            OffHeapRegion cur = ensurePacketArenaLocked();
+            if (cur == null) {
+                return false;
+            }
+            long rBefore = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF);
+            long wBefore = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
+            boolean caughtUp = (s2cForwardedWriteOff == wBefore || rBefore == wBefore);
+            if (!localOnly && sharedLocal && caughtUp
+                && cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF) == 0L) {
+                setS2cForwarded(cur, wBefore);
+            }
+            if (!tryPushPacketArena(cur, HostAbi.PACKET_S2C_OFF, chanHash, targetId, payload, off, len)) {
+                return false;
+            }
+            long wAfter = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
+            if (localOnly) {
+                if ((wAfter & 7L) == 0L) {
+                    s2cForwardedWriteOff = wAfter;
+                }
+                cur.storeLongRelease(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF, 0L);
+                this.pendingS2cNotify = true;
+            } else if (sharedLocal) {
+                // sendNetS2c already sent this packet on the wire. Release it to the local client
+                // only when no unforwarded records precede it so queued mod packets are not skipped
+                // and the next CMD_NET_SEND does not forward it a second time.
+                if (caughtUp) {
+                    setS2cForwarded(cur, wAfter);
+                    this.pendingS2cNotify = true;
+                }
+            } else {
+                this.pendingS2cNotify = true;
+            }
+            return true;
+        }
     }
 
     /** Delivers a server-to-client custom payload over the installed {@link NetS2cSender} and S2C {@code PacketArena}. */
@@ -8552,7 +8626,7 @@ public final class HostCoreRuntime {
             );
         }
         if (!dedicatedServer && (!isAdapterDefault || localOnly || sharedLocal)) {
-            if (enqueueNetS2cLocal(playerEntityId, channel, payload, off, len)) {
+            if (enqueueNetS2cLocal(playerEntityId, channel, payload, off, len, localOnly, sharedLocal)) {
                 delivered = true;
             }
         }
@@ -8615,7 +8689,7 @@ public final class HostCoreRuntime {
             return false;
         }
         if (sender.isLocalOnly()) {
-            clearS2cReadLimit();
+            syncLocalOnlyS2cCursor();
             notifyNetS2cPending();
             return true;
         }
@@ -8634,7 +8708,22 @@ public final class HostCoreRuntime {
                 // Leave the tracking record at the head for its paired CMD_NET_SEND(dim, cx, cz).
                 break;
             }
-            byte[] body = readOutboundS2c(sharedLocal, meta);
+            boolean skipLocal = false;
+            if (sharedLocal && target == NET_TARGET_TRACKING) {
+                try {
+                    skipLocal = !sender.isLocalOwnerTracking(dim, cx, cz);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    diagRing.error(
+                        "NET_S2C_SENDER_FAIL",
+                        "NetS2cSender.isLocalOwnerTracking threw dim=" + dim
+                            + " cx=" + cx + " cz=" + cz + ": " + t
+                    );
+                }
+            }
+            byte[] body = readOutboundS2c(sharedLocal, meta, skipLocal);
             if (body == null) {
                 break;
             }
@@ -8701,7 +8790,9 @@ public final class HostCoreRuntime {
             }
         }
         if (sharedLocal) {
-            notifyNetS2cPending();
+            if (drained > 0) {
+                notifyNetS2cPending();
+            }
         } else if (isTracking && !sentTracking) {
             diagRing.error(
                 "NET_S2C_TRACKING_MISSING",
@@ -8799,8 +8890,12 @@ public final class HostCoreRuntime {
     /**
      * Moves the scan cursor of a shared arena and lets the local client read up to it. The client may
      * shift packets it reads past, but only below this limit, so the cursor always sits on a record.
+     * Ignores misaligned offsets so an odd corrupt cursor cannot be masked by {@code writeOff | 1L}.
      */
     private void setS2cForwarded(OffHeapRegion arena, long writeOff) {
+        if ((writeOff & 7L) != 0L) {
+            return;
+        }
         s2cForwardedWriteOff = writeOff;
         arena.storeLongRelease(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF, writeOff | 1L);
     }
@@ -8811,6 +8906,54 @@ public final class HostCoreRuntime {
             OffHeapRegion cur = this.packetArena;
             if (cur != null) {
                 cur.storeLongRelease(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF, 0L);
+            }
+        }
+    }
+
+    /** Clears the S2C read limit and keeps {@link #s2cForwardedWriteOff} aligned with {@code w} while local-only. */
+    private void syncLocalOnlyS2cCursor() {
+        synchronized (packetArenaLock) {
+            OffHeapRegion cur = this.packetArena;
+            if (cur == null) {
+                return;
+            }
+            long w = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
+            if ((w & 7L) == 0L) {
+                s2cForwardedWriteOff = w;
+            }
+            if (cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF) != 0L) {
+                cur.storeLongRelease(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF, 0L);
+            }
+        }
+    }
+
+    /**
+     * Keeps the shared S2C read limit aligned with the installed {@link NetS2cSender} before server
+     * hooks push new packets. While local-only, tracks {@code RING_WRITE_OFF} and leaves the limit
+     * clear so pre-LAN packets are not re-forwarded. Once {@link NetS2cSender#isLocalOnly()} flips
+     * to {@code false} (open to LAN), arms {@link HostAbi#RING_LIMIT_OFF} at the current
+     * {@code RING_WRITE_OFF | 1L} before any hook writes guest-bound packets.
+     */
+    void syncS2cReadLimitForServer() {
+        if (dedicatedServer || shutdownDone) {
+            return;
+        }
+        NetS2cSender sender = this.netS2cSender;
+        if (sender == null || !sender.sharesLocalPacketArena()) {
+            return;
+        }
+        if (sender.isLocalOnly()) {
+            syncLocalOnlyS2cCursor();
+            return;
+        }
+        synchronized (packetArenaLock) {
+            OffHeapRegion cur = this.packetArena;
+            if (cur == null) {
+                return;
+            }
+            if (cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF) == 0L) {
+                long w = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
+                setS2cForwarded(cur, w);
             }
         }
     }
@@ -8826,7 +8969,10 @@ public final class HostCoreRuntime {
             }
             long r = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF);
             long w = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
-            if ((r & 7L) != 0L || (w & 7L) != 0L || Long.compareUnsigned(w, r) <= 0) {
+            if ((r & 7L) != 0L || (w & 7L) != 0L || Long.compareUnsigned(w, r) < 0) {
+                return false;
+            }
+            if (w == r) {
                 setS2cForwarded(cur, w);
                 return false;
             }
@@ -8834,12 +8980,14 @@ public final class HostCoreRuntime {
                 || Long.compareUnsigned(s2cForwardedWriteOff, w) > 0
                 || (s2cForwardedWriteOff & 7L) != 0L) {
                 setS2cForwarded(cur, r);
+            } else if (cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF) == 0L) {
+                setS2cForwarded(cur, s2cForwardedWriteOff);
             }
             return peekPacketArenaMetaAt(cur, HostAbi.PACKET_S2C_OFF, s2cForwardedWriteOff, w, metaOut);
         }
     }
 
-    private byte[] readOutboundS2c(boolean sharedLocal, long[] metaOut) {
+    private byte[] readOutboundS2c(boolean sharedLocal, long[] metaOut, boolean skipLocal) {
         if (!sharedLocal) {
             return popAnyPacketArena(true, metaOut);
         }
@@ -8850,7 +8998,10 @@ public final class HostCoreRuntime {
             }
             long r = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF);
             long w = cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
-            if ((r & 7L) != 0L || (w & 7L) != 0L || Long.compareUnsigned(w, r) <= 0) {
+            if ((r & 7L) != 0L || (w & 7L) != 0L || Long.compareUnsigned(w, r) < 0) {
+                return null;
+            }
+            if (w == r) {
                 setS2cForwarded(cur, w);
                 return null;
             }
@@ -8858,6 +9009,8 @@ public final class HostCoreRuntime {
                 || Long.compareUnsigned(s2cForwardedWriteOff, w) > 0
                 || (s2cForwardedWriteOff & 7L) != 0L) {
                 setS2cForwarded(cur, r);
+            } else if (cur.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF) == 0L) {
+                setS2cForwarded(cur, s2cForwardedWriteOff);
             }
             long pos = s2cForwardedWriteOff;
             if (!peekPacketArenaMetaAt(cur, HostAbi.PACKET_S2C_OFF, pos, w, metaOut)) {
@@ -8870,6 +9023,12 @@ public final class HostCoreRuntime {
             if (plen > 0) {
                 long payloadPos = Long.remainderUnsigned(pos + HostAbi.PACKET_HEADER_BYTES, dataBytes);
                 ringReadBytes(cur, dataBase, dataBytes, payloadPos, out, 0, plen);
+            }
+            if (skipLocal && (int) metaOut[0] == NET_TARGET_TRACKING) {
+                // Mark the record before the release store on RING_LIMIT_OFF exposes it to the client.
+                long rPos = Long.remainderUnsigned(pos, dataBytes);
+                long secondOff = (rPos + 8L == dataBytes) ? 0L : (rPos + 8L);
+                cur.putInt(dataBase + secondOff, NET_TARGET_SKIP_LOCAL);
             }
             long step = HostAbi.PACKET_HEADER_BYTES + ((Integer.toUnsignedLong(plen) + 7L) & ~7L);
             setS2cForwarded(cur, pos + step);
@@ -8991,6 +9150,9 @@ public final class HostCoreRuntime {
             OffHeapRegion cur = ensurePacketArenaLocked();
             if (cur == null) {
                 return false;
+            }
+            if (serverToClient) {
+                clearS2cReadLimit();
             }
             boolean ok = tryPushPacketArena(cur, halfOff, chanHash, peerOrTarget, wireData, bodyOff, bodyLen);
             if (ok && serverToClient) {
@@ -9300,8 +9462,8 @@ public final class HostCoreRuntime {
             OffHeapRegion arena = this.packetArena;
             if (arena != null) {
                 long r = arena.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF);
-                long w = arena.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
-                if (r == w) {
+                long w = readableS2cEnd(arena);
+                if (Long.compareUnsigned(w, r) <= 0) {
                     this.lastNotifiedS2cWriteOff = -1L;
                 } else if (notify) {
                     this.lastNotifiedS2cWriteOff = w;
@@ -9312,6 +9474,19 @@ public final class HostCoreRuntime {
             }
         }
         return notify;
+    }
+
+    private static long readableS2cEnd(OffHeapRegion arena) {
+        long limit = arena.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF);
+        long w = arena.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF);
+        if (limit == 0L) {
+            limit = arena.loadLongAcquire(HostAbi.PACKET_S2C_OFF + HostAbi.RING_LIMIT_OFF);
+        }
+        if (limit == 0L) {
+            return w;
+        }
+        long cap = limit - 1L;
+        return Long.compareUnsigned(cap, w) > 0 ? w : cap;
     }
 
     private boolean peekJeiC2sHeadLocked(long[] metaOut) {
