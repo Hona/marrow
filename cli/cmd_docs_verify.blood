@@ -200,12 +200,33 @@ priv fn dv_has_bare_marrow_sim(code: str) -> bool {
     false
 }
 
+priv fn dv_has_leading_import(code: str) -> bool {
+    let n: u64 = code.len()
+    let i: u64 = 0u64
+    while i < n && (code.byte(i) == ' ' || code.byte(i) == '\t') {
+        i += 1u64
+    }
+    if !dv_contains_ident_at(code, i, "import") {
+        return false
+    }
+    let p: u64 = i + 6u64
+    let saw_space: bool = false
+    while p < n && (code.byte(p) == ' ' || code.byte(p) == '\t') {
+        saw_space = true
+        p += 1u64
+    }
+    saw_space && p < n && doc_is_ident_start(code.byte(p))
+}
+
 priv fn dv_check_blood_block(file: str, lines: Vec<DvLine>, mut errs: Vec<DocsVerifyError>) {
     let in_triple: bool = false
     let i: u64 = 0u64
     while i < lines.len() {
         let ln: u64 = lines[i].line_no
         let code: str = dv_strip_strings_and_comment(lines[i].text, mut in_triple)
+        if dv_has_leading_import(code) {
+            dv_push_err(mut errs, file, ln, "forbidden Blood 'import' statement (declare deps in package.blood and use dot paths)")
+        }
         if dv_has_let_mut(code) {
             dv_push_err(mut errs, file, ln, "forbidden Blood syntax 'let mut' (bindings are mutable with plain 'let')")
         }
@@ -375,6 +396,23 @@ priv fn dv_is_blood_bin(tok: str) -> bool {
     tok == "blood" || tok == "./blood" || tok == "blood.exe" || tok.ends_with("/blood") || tok.ends_with("\\blood.exe")
 }
 
+priv fn dv_collect_subcmd_args(toks: Vec<str>, start_idx: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = start_idx
+    while i < toks.len() {
+        let t: str = toks[i].clone()
+        if t.contains("$")
+            || t == "..."
+            || (t.len() >= 2u64 && t.byte(0u64) == '<' && t.byte(t.len() - 1u64) == '>')
+        {
+            return .None
+        }
+        out.push(move t)
+        i += 1u64
+    }
+    .Some(move out)
+}
+
 priv fn dv_check_shell_block(
     file: str,
     lines: Vec<DvLine>,
@@ -450,6 +488,46 @@ priv fn dv_check_shell_block(
                                     }
                                 }
                             }
+                        }
+                    } else if sub == "bench-ab" {
+                        match dv_collect_subcmd_args(toks, base_idx + 1u64) {
+                            .Some(sargs) => {
+                                match parse_bench_ab_args(sargs.view_of()) {
+                                    .Ok(_) => (),
+                                    .Err(error) => dv_push_err(mut errs, file, ln, "invalid 'marrow bench-ab' usage: ${error}"),
+                                }
+                            },
+                            .None => (),
+                        }
+                    } else if sub == "diff-png" {
+                        match dv_collect_subcmd_args(toks, base_idx + 1u64) {
+                            .Some(sargs) => {
+                                match parse_diff_png_args(sargs) {
+                                    .Ok(_) => (),
+                                    .Err(error) => dv_push_err(mut errs, file, ln, "invalid 'marrow diff-png' usage: ${error}"),
+                                }
+                            },
+                            .None => (),
+                        }
+                    } else if sub == "launch-plan" {
+                        match dv_collect_subcmd_args(toks, base_idx + 1u64) {
+                            .Some(sargs) => {
+                                match parse_launch_plan_args(sargs) {
+                                    .Ok(_) => (),
+                                    .Err(error) => dv_push_err(mut errs, file, ln, "invalid 'marrow launch-plan' usage: ${error}"),
+                                }
+                            },
+                            .None => (),
+                        }
+                    } else if sub == "record" {
+                        match dv_collect_subcmd_args(toks, base_idx + 1u64) {
+                            .Some(sargs) => {
+                                match parse_record_args(sargs.view_of()) {
+                                    .Ok(_) => (),
+                                    .Err(error) => dv_push_err(mut errs, file, ln, "invalid 'marrow record' usage: ${error}"),
+                                }
+                            },
+                            .None => (),
                         }
                     }
                 }
@@ -1012,5 +1090,74 @@ test "cli_docs_verify_synthetic_clean_and_dirty_fixtures" {
         assert is_valid_json_text(js)
         assert js.contains("\"ok\":false")
         assert js.contains("\"errors\":12")
+    }
+}
+
+test "cli_docs_verify_rejects_import_and_bad_subcmd_args" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-docs-verify-extra-tmp")
+        let _pre_rm: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        defer {
+            let _post_rm: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        assert !dv_has_leading_import("// import foo")
+        assert !dv_has_leading_import("import: 1u32")
+        assert !dv_has_leading_import("let import_ok: bool = true")
+        assert dv_has_leading_import("import foo")
+        assert dv_has_leading_import("    import abi_vtable")
+
+        let ok_root: str = pjoin(base, "ok")
+        assert fs_mkdir_all(ok_root)
+        let ok_md: std.bytes.Bytes = std.bytes.Bytes.new()
+        ok_md.push_str("```blood\n")
+        ok_md.push_str("// import foo\n")
+        ok_md.push_str("let s: str = \"import foo\"\n")
+        ok_md.push_str("let _c: bool = true\n")
+        ok_md.push_str("```\n")
+        ok_md.push_str("```sh\n")
+        ok_md.push_str("marrow bench-ab --run --arms A,B --clot perf.clot --out perf-ab.json\n")
+        ok_md.push_str("marrow diff-png a.png b.png --out-diff d.png\n")
+        ok_md.push_str("marrow launch-plan --version 1.7.10 --game-dir ./run --json\n")
+        ok_md.push_str("marrow record --scenario s.json --out out.webm\n")
+        ok_md.push_str("```\n")
+        assert fs_write_text(pjoin(ok_root, "README.md"), bytes_to_str_lossy(ok_md))
+        let rep_ok: DocsVerifyReport = verify_docs_root(ok_root)
+        assert rep_ok.errors.len() == 0u64
+
+        let bad_root: str = pjoin(base, "bad")
+        assert fs_mkdir_all(bad_root)
+        let bad_md: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad_md.push_str("```blood\n")                                    // line 1
+        bad_md.push_str("namespace demo\n")                                 // line 2
+        bad_md.push_str("import foo\n")                                     // line 3
+        bad_md.push_str("```\n")                                         // line 4
+        bad_md.push_str("```sh\n")                                       // line 5
+        bad_md.push_str("marrow bench-ab --clot perf.clot\n")               // line 6
+        bad_md.push_str("marrow diff-png a.png\n")                          // line 7
+        bad_md.push_str("marrow launch-plan --bogus\n")                     // line 8
+        bad_md.push_str("marrow record --scenario s.json\n")                // line 9
+        bad_md.push_str("```\n")                                         // line 10
+        assert fs_write_text(pjoin(bad_root, "README.md"), bytes_to_str_lossy(bad_md))
+        let rep_bad: DocsVerifyReport = verify_docs_root(bad_root)
+        assert rep_bad.errors.len() == 5u64
+
+        let has_imp: bool = false
+        let has_bab: bool = false
+        let has_dp: bool = false
+        let has_lp: bool = false
+        let has_rec: bool = false
+        let i: u64 = 0u64
+        while i < rep_bad.errors.len() {
+            let ln: u64 = rep_bad.errors[i].line
+            let m: str = rep_bad.errors[i].message.clone()
+            if ln == 3u64 && m.contains("import") { has_imp = true }
+            if ln == 6u64 && m.contains("bench-ab") { has_bab = true }
+            if ln == 7u64 && m.contains("diff-png") { has_dp = true }
+            if ln == 8u64 && m.contains("launch-plan") { has_lp = true }
+            if ln == 9u64 && m.contains("record") { has_rec = true }
+            i += 1u64
+        }
+        assert has_imp && has_bab && has_dp && has_lp && has_rec
     }
 }

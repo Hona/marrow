@@ -16,7 +16,7 @@ Blood uses **Zero-RC, strict ownership**. On 64-bit hosts, `buf<T>` is 24 bytes 
 | `mut x: T` | exclusive borrow | `f(mut x)` | Write `mut` at the declaration **and** at the call. Dot-call receivers supply `mut` automatically. |
 | `move x: T` | ownership transfer | `f(move x)` | Write `move` at the declaration **and** at the call. Dot-call receivers supply `move` automatically. |
 
-`let` is mutable by default: write `let n: u64 = 0`, then `n += 1`. Do not write `let mut` (`mut` still parses as a legacy no-op, but is not house style).
+`let` is mutable by default: write `let n: u64 = 0`, then `n += 1`. Do not write `let mut` (Blood `0.0.21+` removed it and rejects it with a compile error; it is no longer a legacy no-op).
 
 ### 1.2 Bare read params (borrow)
 

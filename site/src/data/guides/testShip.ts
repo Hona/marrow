@@ -157,9 +157,10 @@ pub fn format_summary() -> (str, str, str) {
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+        code: `# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 marrow drive goto 0 64 0
 marrow drive look 0 12
+marrow drive shot --stage final -o before.png
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"clip.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'
 marrow drive wait --frames 30
@@ -197,11 +198,11 @@ marrow diff-png before.png after.png --diff-out diff.png --json`,
     title: "Bundling & sharing UI kits",
     short: "Bundling & kits",
     readTime: "3 min",
-    summary: "Publish mods, reusable libraries, UI kits, and modpacks as source-only .marrow archives with SemVer ranges and a non-transitive capability firewall.",
+    summary: "Author mods, reusable libraries, UI kits, and modpacks with SemVer ranges, a non-transitive capability firewall, and the source-only .marrow verification format.",
     blocks: [
       {
         type: "p",
-        text: "Every shareable package uses one `marrow.blood` manifest tagged with a `manifest.PkgKind`. Packs never ship precompiled binaries; they distribute source-only `.marrow` archives alongside a BLAKE3-verified `.clot` pack image.",
+        text: "Every shareable package uses one `marrow.blood` manifest tagged with a `manifest.PkgKind`. Packs never ship precompiled binaries. `.marrow` (`MRWPKG01`) is currently the source-archive verification format (`manifest.validate_marrow_archive`); local and CI workflows build directly from folders into a BLAKE3-verified `.clot` pack image via `marrow fuse --compile`.",
       },
       { type: "h2", id: "kinds", text: "Four package kinds" },
       {
@@ -267,7 +268,7 @@ marrow diff-png before.png after.png --diff-out diff.png --json`,
         type: "list",
         items: [
           "Every archive begins with the `MRWPKG01` magic header and is bounded to 4,096 entries, 64 MiB uncompressed, and a 100:1 expansion ratio (rejecting zip bombs and path traversal).",
-          "`manifest.validate_marrow_archive` rejects forbidden precompiled binary extensions (`.dll`, `.so`, `.dylib`, `.exe`, `.class`, `.jar`, `.wasm`).",
+          "`manifest.validate_marrow_archive` rejects forbidden precompiled binary extensions (`.dll`, `.so`, `.dylib`, `.exe`, `.class`, `.jar`, `.wasm`). There is no CLI subcommand to build or unpack `.marrow` archives yet; local and CI workflows build directly from source folders with `marrow fuse --compile`.",
           "Only Blood source and static assets are distributed. `marrow fuse --compile` accepts a single mod directory or a parent `mods/` directory (run `marrow sdk install` once, or pass `--sdk <dir>` / set `MARROW_SDK` out-of-tree), defaults to `--release`, auto-harvests `MCNT`, supports `--assets-from` and `--merge-clot`, compiles external Blood mods into embedded `BWIN`/`BMAC`/`BLNX` (`BMOD` alias) alongside `MMAP`, `MCPT`, and `ASSET_VFS`, and writes `pack.clot` locally.",
         ],
       },

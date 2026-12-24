@@ -8,7 +8,8 @@
 
 <p align="center">
   Native Blood execution, compact <code>.clot</code> modpacks, and deny-by-default sandboxing.<br />
-  Attaches directly to unmodified vanilla Minecraft 1.7.10, 1.21.1, and 26.1.2, with zero Forge, Fabric, NeoForge, ASM, or Mixin.
+  Attaches directly to unmodified vanilla Minecraft with zero Forge, Fabric, NeoForge, ASM, or Mixin.<br />
+  <code>main</code> targets latest stable Minecraft <strong>26.4.1</strong> (JDK 25); for 1.7.10 and 1.21.1, see <code>archive/legacy-multi-version</code>.
 </p>
 
 <p align="center">

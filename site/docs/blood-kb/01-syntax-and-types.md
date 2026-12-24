@@ -215,7 +215,7 @@ let s: str = "hi"
 let t = s          // moves or copies depending on type
 ```
 
-- **`let` is mutable by default.** `let mut x = ..` parses as a legacy no-op; do not write it.
+- **`let` is mutable by default.** Blood `0.0.21+` removed `let mut` and rejects `let mut x = ..` with a compile error (no longer a legacy no-op); do not write it.
 - Local variables may shadow top-level names.
 - Parameters are **read borrows by default**. Add `mut` for an exclusive mutable borrow, `move` to take ownership:
   ```blood
@@ -622,7 +622,7 @@ test "shapes" {
 
 | Topic | Rust / C instinct | Blood 0.0.13 rule |
 |---|---|---|
-| Mutability | `let mut x` to mutate | `let x = 0` is mutable by default; `let mut` is a legacy no-op - avoid |
+| Mutability | `let mut x` to mutate | `let x = 0` is mutable by default; Blood `0.0.21+` rejects `let mut` with a compile error (removed) |
 | References | `&T`, `&mut T`, `*p`, lifetimes | No reference/deref syntax or lifetimes. Params borrow by default; `mut x: T` exclusive borrow with `f(mut x)`; `move x: T` ownership with `f(move x)`; dot calls auto-supply `mut`; `view T` for view returns |
 | Paths | `std::u64::MAX`, `use` imports | Dot paths only: `std.u64.MAX`. No `use`/`mod`; per-file `namespace a.b`; no imports |
 | Attributes | `#[derive(Copy)]` | `@derive(Copy, Eq, ...)`; item attributes use `@`; doc comments `///` directly above item |

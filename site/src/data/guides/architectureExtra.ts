@@ -171,8 +171,6 @@ void main() {
         label: "compile_pack.blood",
         code: `namespace my_pack_tools
 
-import glsl
-
 /// Compiles a shaderpack .zip for the Overworld (dim_id = 0) with the HIGH profile
 /// and one explicit option override, returning the resolved pass graph.
 pub fn compile_overworld(zip_bytes: [u8]) -> Result<glsl.CompiledPassGraph, glsl.GlslErr> {
@@ -232,8 +230,6 @@ pub fn inspect_graph(g: glsl.CompiledPassGraph) {
         lang: "blood",
         label: "upgrade_core_410.blood",
         code: `namespace my_pack_tools
-
-import glsl
 
 /// Upgrades a legacy GLSL 120 fragment stage for macOS OpenGL 4.1 Core.
 pub fn upgrade_for_macos(legacy_fsh: str) -> glsl.UpgradeResult {
@@ -440,9 +436,6 @@ test "minimal shaderpack resolves fallback and formats" {
         label: "build_mcpt.blood",
         code: `namespace my_patch_tool
 
-import patch
-import wire
-
 /// Packs Vessel's 34 built-in AOT targets plus one optional custom hook into MCPT1 bytes.
 pub fn build_patch_table() -> Vec<u8> fails { patch.PatchError } {
     let b: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
@@ -487,9 +480,6 @@ pub fn build_patch_table() -> Vec<u8> fails { patch.PatchError } {
         lang: "blood",
         label: "build_mvmap.blood",
         code: `namespace my_mapping_tool
-
-import mappings
-import wire
 
 /// Builds and verifies a tiny MVMAP v1 lookup table for Minecraft 1.21.1.
 pub fn demo_mvmap() -> Vec<u8> fails { mappings.MvmapError } {
@@ -547,7 +537,7 @@ pub fn demo_mvmap() -> Vec<u8> fails { mappings.MvmapError } {
       },
       {
         type: "p",
-        text: "Marrow bundles no performance mods. They live in their own repository, [MarrowMC/vessel](https://github.com/MarrowMC/vessel). To measure any mods folder against vanilla or another loader, fuse it with `marrow fuse --compile <mods-dir> -o perf.clot` and pass it to `marrow bench-ab --clot perf.clot`.",
+        text: "Marrow bundles no performance mods. They live in their own repository, [MarrowMC/vessel](https://github.com/MarrowMC/vessel). To measure any mods folder against vanilla or another loader, fuse it with `marrow fuse --compile <mods-dir> -o perf.clot` and pass it to `marrow bench-ab --run --arms A,B --clot perf.clot --out perf-ab.json`.",
       },
     ],
   },
@@ -796,9 +786,6 @@ provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.Ui = marrow.BmodUiLaye
         label: "check_bmod.blood",
         code: `namespace my_loader
 
-import abi_vtable
-import wire
-
 /// Validates an external .bmod header against an approved capability and hook policy.
 pub fn verify_hud_bmod(mod_id_hash: u64, fn_dispatch: u64) -> abi_vtable.VtableErr {
     let hdr: abi_vtable.BmodHeader = abi_vtable.BmodHeader {
@@ -918,8 +905,6 @@ pub fn verify_hud_bmod(mod_id_hash: u64, fn_dispatch: u64) -> abi_vtable.VtableE
         label: "build_patch.blood",
         code: `namespace my_items
 
-import component
-
 /// Builds a canonical MCP1 patch for a damaged, enchanted blade regardless of insert order.
 pub fn make_blade_patch() -> component.ComponentPatch {
     let p: component.ComponentPatch = component.ComponentPatch.new()
@@ -962,8 +947,6 @@ pub fn make_blade_patch() -> component.ComponentPatch {
         lang: "blood",
         label: "intern_and_sync.blood",
         code: `namespace my_sync
-
-import component
 
 test "intern deduplicates patches and roundtrips MCD1 delta" {
     let server: component.ComponentInternTable = component.ComponentInternTable.new()
@@ -1014,9 +997,6 @@ test "intern deduplicates patches and roundtrips MCD1 delta" {
             lang: "blood",
             code: `namespace my_bridge
 
-import component
-import nbt
-
 test "legacy 1.7.10 NBT roundtrips through ComponentPatch" {
     let doc: nbt.NbtDoc = nbt.NbtDoc.new()
     let _ = nbt.NbtDoc.put_byte(mut doc, doc.root, "Unbreakable", 1i8)
@@ -1040,8 +1020,6 @@ test "legacy 1.7.10 NBT roundtrips through ComponentPatch" {
             label: "Direct bounded NbtDoc (nbt)",
             lang: "blood",
             code: `namespace my_nbt
-
-import nbt
 
 /// Decodes raw, gzip, or zlib NBT with explicit size, depth, and node limits.
 pub fn read_bounded(raw: [u8]) -> nbt.NbtDoc fails { nbt.NbtError } {
@@ -1097,8 +1075,6 @@ pub fn format_root(doc: nbt.NbtDoc) -> str {
         lang: "blood",
         label: "meta_id_guard.blood",
         code: `namespace my_storage_tests
-
-import storage
 
 test "distinct meta_id prevents enchantment or durability merge" {
     let sword_hash: u64 = 0x1122_3344_5566_7788u64

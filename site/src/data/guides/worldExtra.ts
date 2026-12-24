@@ -610,7 +610,7 @@ marrow inspect pack.clot --json`,
           {
             label: "marrow drive",
             lang: "shell",
-            code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+            code: `# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 marrow drive act '{"type":"cmd","text":"/fill -1 64 4 2 68 4 minecraft:polished_blackstone hollow"}'
 marrow drive goto 0 64 1
 marrow drive look 0 -7
@@ -651,7 +651,7 @@ pub const CINDER_FOG_RGBA: u32 = 0x4B1D52FFu32`,
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+        code: `# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"portal-violet.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive goto 0 64 4
 marrow drive wait --frames 180
@@ -934,7 +934,7 @@ marrow inspect pack.clot --json`,
           {
             label: "marrow drive",
             lang: "shell",
-            code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+            code: `# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 marrow drive act '{"type":"cmd","text":"/summon ember:ember_relic 0 65 3"}'
 marrow drive goto 0 64 0
 marrow drive look 0 2
@@ -974,7 +974,7 @@ pub const RING_SPEED: f32 = 2.0f32`,
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+        code: `# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"relic-2x.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 30
 marrow drive shot --stage final -o relic-2x-f30.png
@@ -1241,7 +1241,7 @@ marrow inspect pack.clot --json`,
           {
             label: "marrow drive",
             lang: "shell",
-            code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+            code: `# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 marrow drive act '{"type":"cmd","text":"/time set 18000"}'
 marrow drive cmd "/setblock 0 64 2 ember:forge"
 marrow drive goto 0 64 0
@@ -1289,7 +1289,7 @@ pub const HUM_BASE_HZ: f32 = 90.0f32`,
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+        code: `# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"effects-jade.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive interact 0 64 2
 marrow drive wait --frames 12

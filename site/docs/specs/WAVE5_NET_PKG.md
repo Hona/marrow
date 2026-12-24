@@ -251,17 +251,19 @@ pub struct CommandDef {
 
 - `runtime` brackets every hook, `exports` call, `PacketRouter` callback, and `CommandDef` handler with a thread-local `ActiveCall { slot: i32, hook_bit: u64, phase: u8, start_ns: u64 }`.
 - **Blood Traps & JVM Exceptions:** Native panics/budget traps caught by `blood_cdylib_last_trap()` and Java `Throwable`s caught in `host` (tagged by `CmdRing` emitter slot or `SECT_CLASS_PATCHES` owner slot) roll back pending command writes for that call and feed `agent.TrapTracker`.
-- **3-in-60 Quarantine:** Hitting `3` traps within `60` frames (client) or `60` ticks (server) quarantines only the culprit `slot`, clears unshared `active_hooks_mask` bits, writes `<gameDir>/.marrow/crash-<ts>.json`, and flags the mod `#F17471` in `Probe` with 1-click `Reload` recovery while Minecraft keeps running. Fatal boot/JVM crashes write the same JSON via shutdown hook.
+- **3-in-60 Quarantine:** Hitting `3` traps within a rolling `60` seconds (`BMOD_TRAP_WINDOW_NS = 60_000_000_000u64`) quarantines only the culprit `slot`, clears unshared `active_hooks_mask` bits, and flags the mod `#F17471` in `Probe` with 1-click `Reload` recovery while Minecraft keeps running. Writing `<gameDir>/.marrow/crash-<ts>.json` (on quarantine or fatal shutdown) is planned; only the JSON codec (`encode_crash_json` in `packages/core/diag/crash.blood`) is implemented so far.
 - **Zero Silent Telemetry:** Marrow sends zero background network telemetry (`0` phone-home packets).
 
 ### 4.2 Structured `<gameDir>/.marrow/crash-<ts>.json` & `marrow doctor`
+
+> **Status:** The `.marrow/crash-<ts>.json` codec is implemented in `packages/core/diag/crash.blood` (`encode_crash_json`), and is not yet written to disk by `runtime` or inspected by `marrow doctor`.
 
 - **Crash Receipt Schema (`crash-<ts>.json`, paths & tokens scrubbed):**
   `{ "schema_version": 1, "timestamp_utc": "...", "outcome": "quarantined|fatal", "culprit": { "slot": 4, "id": "siphon", "version": "0.2.0", "kind": "Mod", "hook": "ServerTick", "caps_mask": "0x1c0" }, "trap": { "source": "blood|jvm|gl", "code": 1, "message": "...", "frames": [...] }, "host": { "mc_version": "1.21.1", "os": "win32", "arch": "x86_64", "jvm": "21.0.6", "gl_renderer": "...", "gl_driver": "..." }, "pack": { "clot_blake3": "...", "lock_verified": true, "mods": [...] }, "recent_logs": [...] }`.
 - **`marrow doctor [--game-dir <dir>] [--json]`:** Runs 6 pure-Blood diagnostics in `< 250 ms` with `[PASS]/[WARN]/[FAIL]` + exact fix command:
   1. **JDK & Native Access:** Verifies Java `8` (`1.7.10`), `21` (`1.21.1`), or `25` + `--enable-native-access=ALL-UNNAMED` (`26.1.2`).
   2. **OpenGL & Driver:** Verifies GL `>= 3.3` Core (`4.3` Tier B), program-binary cache, and flags software renderers (`GDI Generic`/`llvmpipe`).
-  3. **Pack & SemVer Health:** Verifies `pack.clot` BLAKE3-256, `marrow.lock` v2 parity, SemVer/`breaks`, and recent `crash-*.json` quarantines.
+  3. **Pack & SemVer Health:** Verifies `pack.clot` BLAKE3-256, `marrow.lock` v2 parity, SemVer/`breaks`, and recent `crash-*.json` quarantines (once disk persistence is wired; currently codec-only via `encode_crash_json`).
   4. **Capability Firewall:** Audits `SECT_CAP_BITMAP` against `Pack.allow_caps` for unapproved `.Fs`/`.NetRaw`/`.Process`.
   5. **Disk & Shadow Cleanup:** Verifies `>= 512 MiB` free space, atomic rename in `.marrow/`, and sweeps retired Windows `bmod_s*_g*.dll` files.
   6. **Duplicate JVM Classes:** Scans classpath & `mods/*.jar` ZIP Central Directories for duplicate class collisions or conflicting legacy agents.

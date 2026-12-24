@@ -350,7 +350,7 @@ marrow fuse --compile ember -o pack.clot`,
         lang: "shell",
         label: "test-blade.sh",
         code: `# Launch headless client with fixed seed 0x6D6172726F77 (once per run)
-# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 marrow drive act '{"type":"cmd","text":"/give @p ember:blade 1"}'
 marrow drive act '{"type":"cmd","text":"/summon minecraft:zombie 0 64 3"}'
 marrow drive look 0 12
@@ -400,7 +400,7 @@ pub const SLASH_COLOR: u32 = 0x38BDF8FFu32`,
         lang: "shell",
         label: "Terminal",
         code: `# Re-run the exact same sequence with --seed 0x6D6172726F77
-# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"slash-ice.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 8
 marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'
@@ -414,7 +414,7 @@ marrow diff-png impact-crimson.png impact-ice.png --out-diff impact-diff.png`,
       { type: "h2", id: "compare", text: "7. Compare both videos side by side" },
       {
         type: "p",
-        text: "Both runs used `--seed 0x6D6172726F77` and `--fixed-step`, so the zombie pose, knockback arc, grass pixels, and spark positions are **identical**. Only the slash color changed.",
+        text: "Both runs used `--seed 0x6D6172726F77` and `pace: \"fixed_step\"`, so the zombie pose, knockback arc, grass pixels, and spark positions are **identical**. Only the slash color changed.",
       },
       {
         type: "demo",
@@ -536,7 +536,7 @@ pub fn make_wisp_rig() -> (anim.Skeleton, anim.AnimClip) {
         bind_scale: (1.0f32, 1.0f32, 1.0f32)
     }
     let skel = anim.Skeleton { bones: [core] }
-    let kfs = [
+    let kfs: Vec<anim.Keyframe> = [
         anim.Keyframe { time_s: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: anim.InterpMode.CatmullRom },
         anim.Keyframe { time_s: 0.8f32, x: 0.0f32, y: WISP_BOB_HEIGHT, z: 0.0f32, interp: anim.InterpMode.CatmullRom },
         anim.Keyframe { time_s: 1.6f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: anim.InterpMode.Linear },
@@ -562,7 +562,7 @@ pub fn make_wisp_rig() -> (anim.Skeleton, anim.AnimClip) {
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+        code: `# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 marrow drive act '{"type":"cmd","text":"/summon ember:cinder_wisp 0 65 1"}'
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"wisp-follow.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive goto 10 64 1
@@ -696,7 +696,7 @@ test "forge connects to neighbor and accepts raw iron" {
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+        code: `# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 marrow fuse --compile ember -o pack.clot
 marrow drive cmd "/setblock 0 64 2 ember:forge"
 marrow drive cmd "/setblock 1 64 2 minecraft:chest"

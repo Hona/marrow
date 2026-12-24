@@ -361,6 +361,8 @@ Expose one loader-free, mod-agnostic distant-LOD contract (compatible with nativ
 
 ### 3.2 New `HOOK_*` Bits (Slots `40..46` of Existing 64-Slot `SECT_HOOK_TABLES`)
 
+> **Historical draft:** This table predates the current hook map and renderer contract. See `packages/core/wire/lib.blood` (bits `40..44`) for the authoritative hook definitions and `site/docs/specs/RENDERPEARL_RHI.md` for the authoritative renderer specification.
+
 Existing `HOOK_INIT` (`0`) through `HOOK_COMMAND_EXEC` (`39`) stay unchanged. Adding `7` bits (`40..46`) requires **zero** `.clot` header or section directory changes (`HOOK_SLOT_COUNT = 64`). When a bit is `0` in `MarrowBridge.activeHooksMask`, the hook exits in one `long` mask test. Returning `OUT_CANCEL_EVENT` (`1 << 0`) from a replacement hook skips the vanilla method body.
 
 | Bit | Constant | Purpose | `OUT_CANCEL_EVENT` Semantics |

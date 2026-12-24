@@ -1096,11 +1096,9 @@ public class FogMixin {
           filename: "POST /config",
           lang: "shell",
           code: `# Set a deep ember fog tint via the loopback agent (or marrow_set_config).
+# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod).
 # Pass "0" to restore vanilla fog; FogRenderer fast-paths when alpha is 0.
-curl -X POST http://127.0.0.1:<port>/config \\
-  -H "Authorization: Bearer <token>" \\
-  -H "Content-Type: application/json" \\
-  -d '{"key":"fog.rgba","value":"0x8F2D1AFF"}'`,
+curl -sf -X POST "http://127.0.0.1:\$PORT/config" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"key":"fog.rgba","value":"0x8F2D1AFF"}'`,
         },
       },
       {

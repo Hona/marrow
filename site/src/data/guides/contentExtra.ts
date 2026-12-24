@@ -940,7 +940,7 @@ marrow fuse --compile ember -o pack.clot`,
           {
             label: "CLI (marrow drive)",
             lang: "shell",
-            code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+            code: `# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 marrow drive act '{"type":"cmd","text":"/give @p ember:blade 1"}'
 marrow drive act '{"type":"cmd","text":"/enchant @p ember:scorching 2"}'
 marrow drive act '{"type":"cmd","text":"/summon minecraft:zombie 0 64 3"}'
@@ -983,7 +983,7 @@ pub const BURN_AMPLIFIER: u8 = 2u8`,
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+        code: `# POSIX shell; read port and token from <gameDir>/.marrow/control.json (Windows PowerShell: use curl.exe or Invoke-RestMethod, or run marrow record --scenario <script.json> --out <video.webm>)
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"scorch-amp2.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 8
 marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'

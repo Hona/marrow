@@ -380,7 +380,7 @@ pub fn save_accessories(world_tick: u64, payload: [u8]) -> bool needs { marrow.S
         world_tick,
         payload,
         true,
-    )
+    )?
     marrow.Save.save_blob(BLOB_KEY_PRIMARY, encoded)
 }
 
@@ -1413,7 +1413,7 @@ pub fn save_warps(world_tick: u64, payload: [u8]) -> bool needs { marrow.Save } 
         world_tick,
         payload,
         true,
-    )
+    )?
     marrow.Save.save_blob(WARP_BLOB_KEY, envelope_bytes)
 }
 

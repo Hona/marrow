@@ -497,7 +497,7 @@ pub fn draw_relic_batch(
     main_fbo: u32,
     w: i32,
     h: i32,
-) needs { sys.SysC } {
+) needs { sys.SysC, gl_api.GlDispatch } {
     let i: u64 = 0u64
     while i < mats.len() {
         anim.mat3x4_write_le(mats[i], mut bone_bytes, i * anim.BONE_MAT_BYTES)
@@ -798,6 +798,31 @@ pub fn search_and_save_profile(
           },
         ],
       },
+      {
+        type: "callout",
+        tone: "info",
+        title: "Adding the jei package",
+        text: "`jei` lives in [MarrowMC/jei](https://github.com/MarrowMC/jei) and is not bundled in `marrow sdk install`. Place it alongside your mod folder, add `Dep { name: \"jei\", caps: [] }` in `package.blood`, and add `deps: [\"jei\"]` in `marrow.blood`.",
+      },
+      {
+        type: "code",
+        tabs: [
+          {
+            label: "package.blood",
+            lang: "blood",
+            code: `// Place MarrowMC/jei alongside my_mod/ in the same parent folder.
+deps: [
+    Dep { name: "marrow", caps: [] },
+    Dep { name: "jei", caps: [] },
+]`,
+          },
+          {
+            label: "marrow.blood",
+            lang: "blood",
+            code: `deps: ["jei"]`,
+          },
+        ],
+      },
       { type: "h2", id: "jei-steps", text: "5. Migration steps" },
       {
         type: "steps",
@@ -921,7 +946,7 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
         steps: [
           {
             title: "Measure before you switch",
-            text: "Fuse the performance mods you want into one `.clot` and compare it with vanilla: `marrow bench-ab --clot perf.clot`.",
+            text: "Fuse the performance mods you want into one `.clot` and compare it with vanilla: `marrow bench-ab --run --arms A,B --clot perf.clot --out perf-ab.json`.",
           },
           {
             title: "Press B to pick a Bloodstream preset",
@@ -1161,11 +1186,9 @@ pub fn draw_settings_drawer(
           {
             label: "Live update & dev loop",
             lang: "shell",
-            code: `# Push a live config update to a running --agent instance (Bearer token required):
-curl -X POST http://127.0.0.1:40104/config \\
-  -H "Authorization: Bearer $MARROW_TOKEN" \\
-  -H "Content-Type: application/json" \\
-  -d '{"key":"server.kiln_speed","value":"6"}'
+            code: `# Push a live config update to a running --agent instance (POSIX shell; read port and token from <gameDir>/.marrow/control.json).
+# Windows PowerShell: use curl.exe or Invoke-RestMethod with the same Bearer header and JSON body.
+curl -sf -X POST "http://127.0.0.1:\$PORT/config" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"key":"server.kiln_speed","value":"6"}'
 
 # Watch, rebuild, and hot-reload *.blood changes:
 marrow dev ./examples/ember --game-dir ./run`,
@@ -1376,6 +1399,26 @@ pub fn build_pack_clot(
       {
         type: "p",
         text: "When porting an MIT/BSD/Apache-2.0/CC0/Unlicense mod, `marrow import-assets` scans the archive through a ZIP firewall, applies the license and path rules in the mod's own `import.bcfg`, packs atlas PNGs plus standalone sprites, merges `lang`/`tags`/`data_maps`, and **automatically generates `assets/<ns>/items/<id>.json` for Minecraft `26.1.2`** whenever an upstream `1.21.1` archive omits it.",
+      },
+      {
+        type: "code",
+        lang: "text",
+        label: "sample_tech/import.bcfg",
+        code: `# Required: mod_id and permissive SPDX license (other keys are optional).
+mod_id = sample_tech
+display_name = Sample Tech
+license = MIT
+upstream_repo = org/sample-tech
+upstream_sha = 0123456789abcdef0123456789abcdef01234567
+upstream_mc = 1.21.1
+authors = "Sample Team"
+allowed_asset_ns = sample_tech, sample_core
+allowed_data_ns = sample_tech
+denied_prefixes = assets/sample_tech/wip/, banner.png
+denied_exts = .ogg, psd
+include_c_tags = true
+normalize_recipes_26 = true
+synthesize_26_items = true`,
       },
       {
         type: "code-compare",

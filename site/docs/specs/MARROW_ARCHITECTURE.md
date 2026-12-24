@@ -622,7 +622,7 @@ pub fn poll_once(mut srv: AgentServer, mut frame: wire.HostFrame, ui: ui.UiConte
 - **`triage` 7 Canonical Endpoints & Security Rules:**
   - Writes `<gameDir>/.marrow/control.json` (`0600` on POSIX) with a 256-bit CSPRNG `token` and bound `port`. Every request requires `Authorization: Bearer <token>`, `Host: 127.0.0.1:<port>`, and **zero** `Origin` / `Sec-Fetch-Site` headers (`403` otherwise).
   - `GET /state`, `GET /tree`, `POST /act` (virtual cursor/input isolation - never warps OS cursor), `GET /screenshot?stage=final|world|ui&region=x,y,w,h` (`image/png`), `POST /wait`, `GET /bench` (emits `frame_min_us` and `frame_max_us` alongside `frame_p50_us`/`frame_p95_us`/`frame_p99_us`, `f4a6ffb`), `GET /logs?since=<seq>`.
-  - Quarantines any mod trapping **3 times within 60 frames** (`enabled = false`, `quarantined_count += 1`) without crashing Minecraft.
+  - Quarantines any mod trapping **3 times within 60 seconds** (`BMOD_TRAP_WINDOW_NS = 60_000_000_000u64`, `enabled = false`, `quarantined_count += 1`) without crashing Minecraft.
 
 ---
 

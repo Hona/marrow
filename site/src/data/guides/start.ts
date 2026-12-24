@@ -439,7 +439,7 @@ marrow dev coords --game-dir ./run`,
       { type: "h2", id: "state", text: "3. Preserve state across reloads" },
       {
         type: "p",
-        text: "A mod starts fresh after a reload unless its `marrow.blood` says `keeps_state: true`. Then it defines `on_state_save`, which returns up to 64 KiB, and `on_state_load`, which receives those bytes in the next build. Treat them as input from another version of your mod. Both end up behind the entry point that every mod library exports:",
+        text: "A mod starts fresh after a reload unless its `marrow.blood` says `keeps_state: true`. Then it defines `on_state_save`, which returns up to 64 KiB, and `on_state_load`, which receives those bytes in the next build. Treat them as input from another version of your mod. In the example below, `on_client_tick` replaces the earlier `on_client_tick` from `coords/lib.blood` (Step 2 of the first mod guide) so the package does not hit `duplicate_definition`. Both end up behind the entry point that every mod library exports:",
       },
       {
         type: "code",
@@ -476,6 +476,7 @@ priv fn set_ticks(v: u64) needs { marrow.Core } {
 }
 
 /// Counts client ticks.
+/// Replaces the earlier \`on_client_tick\` in \`coords/lib.blood\` (Step 2) to avoid \`duplicate_definition\`.
 pub fn on_client_tick() -> bool needs { marrow.Core } {
     set_ticks(ticks() + 1u64)
     true
