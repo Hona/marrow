@@ -3096,6 +3096,7 @@ priv fn sync_bridge_from_core(
     b_sl21[0u64].cmd_ring_addr = wire.get_u64_le(core.frame.bytes, wire.HF_CMD_RING_ADDR)
     b_sl21[0u64].packet_arena_addr = wire.get_u64_le(core.frame.bytes, wire.HF_PACKET_ARENA_ADDR)
     b_sl21[0u64].is_server_hook = is_server
+    let _unread: u32 = rt_net_drop_unread(mut b_sl21[0u64])
     b_sl21[0u64].clot_addr = core.clot_addr
     b_sl21[0u64].clot_len = core.clot_len
     b_sl21[0u64].clot_addrs = core.clot_addrs

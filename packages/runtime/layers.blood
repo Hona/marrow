@@ -120,6 +120,52 @@ pub fn rt_net_peek(
     rt_net_normalize_recv(b.is_server_hook, got)
 }
 
+/// Age at which packets nobody reads are dropped from the head of a `PacketArena` half-ring.
+pub const NET_UNREAD_DROP_NS: u64 = 30_000_000_000u64
+/// Age at which they are dropped once the half-ring is at least half full.
+pub const NET_UNREAD_DROP_FULL_NS: u64 = 2_000_000_000u64
+
+/// Drops packets of the channel at the head of the active half-ring when no mod has read that
+/// channel for `NET_UNREAD_DROP_NS`, so a disabled or broken mod cannot fill the ring for the
+/// others. Returns the number of packets dropped.
+pub fn rt_net_drop_unread(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let arena: u64 = b.packet_arena_addr
+    if arena == 0u64 {
+        return 0u32
+    }
+    let half: u64 = arena + (if b.is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF })
+    let side: u64 = if b.is_server_hook { 1u64 } else { 0u64 }
+    let none: [u8; 0] = []
+    let .Some((channel, _sender, _len)) = raw_packet_peek_head(half, mut none) else {
+        b.net_head_channel[side] = 0u64
+        return 0u32
+    }
+    if channel != b.net_head_channel[side] || b.time_ns < b.net_head_since_ns[side] {
+        b.net_head_channel[side] = channel
+        b.net_head_since_ns[side] = b.time_ns
+        return 0u32
+    }
+    let age: u64 = b.time_ns - b.net_head_since_ns[side]
+    let used: u64 = raw_read_u64(half + wire.RING_WRITE_OFF) - raw_read_u64(half + wire.RING_READ_OFF)
+    let limit: u64 = if used * 2u64 >= wire.PACKET_RING_DATA_BYTES { NET_UNREAD_DROP_FULL_NS } else { NET_UNREAD_DROP_NS }
+    if age < limit {
+        return 0u32
+    }
+    let dropped: u32 = 0u32
+    while raw_packet_pop_channel(half, channel, mut none).is_some() {
+        dropped += 1u32
+    }
+    b.net_head_channel[side] = 0u64
+    let _d: bool = dual_ring_diag_push(
+        b.diag_ring_addr,
+        DIAG_SEV_WARN,
+        DIAG_NO_MOD_SLOT,
+        "NET_UNREAD_DROPPED",
+        "dropped ${dropped} mod message(s) that no mod read, on channel hash ${channel}",
+    )
+    dropped
+}
+
 /// Reads or peeks a packet for `channel` from the active `PacketArena` half-ring using
 /// `NET_RECV_FLAG_PEEK` (non-destructive) and `NET_RECV_FLAG_SCAN` (targeted past unrelated heads).
 pub fn rt_net_recv_with_flags(
@@ -516,7 +562,12 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         }
         let is_srv: bool = b_sl22[0u64].is_server_hook
         let off: u64 = if is_srv { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
-        rt_net_normalize_recv(is_srv, raw_packet_pop_channel(arena + off, channel, mut out))
+        let got: Option<(u32, u32)> = raw_packet_pop_channel_targeted(arena + off, channel, mut out)
+        let side: u64 = if is_srv { 1u64 } else { 0u64 }
+        if got.is_some() && b_sl22[0u64].net_head_channel[side] == channel {
+            b_sl22[0u64].net_head_since_ns[side] = b_sl22[0u64].time_ns
+        }
+        rt_net_normalize_recv(is_srv, got)
     }
     fn asset(path_hash: u64, mut out: [u8]) -> i64 {
         let b_bx23: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

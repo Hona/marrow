@@ -554,6 +554,8 @@ pub shareable service Net {
     fn send_tracking(dim: i32, cx: i32, cz: i32, channel: u64, payload: [u8]) -> bool
     /// Receives the next queued payload for `channel` into `out`, returning `.Some((sender_id, payload_len))`
     /// with the original byte length (copying `min(payload_len, out.len())` bytes), or `.None` if empty.
+    /// Messages on other channels never hold this one up. A channel that no mod reads for 30 seconds
+    /// loses its waiting messages.
     fn recv(channel: u64, mut out: [u8]) -> Option<(u32, u32)>
 }
 

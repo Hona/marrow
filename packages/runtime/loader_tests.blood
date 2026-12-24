@@ -8522,6 +8522,53 @@ test "f1_net_send_server_sender_stamp_and_peek_targeted_pop" {
     }
 }
 
+test "one mod's unread messages neither block nor fill the ring for the others" {
+    provide { sys.SysC, RtC } {
+        let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        assert arena != 0u64
+        defer RtC.mrt_free(arena)
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.packet_arena_addr = arena
+        b0.is_server_hook = true
+        b0.time_ns = 5_000_000_000u64
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+        let c2s: u64 = arena + wire.PACKET_C2S_OFF
+        let broken: u64 = marrow.channel_hash("broken:chan")
+        let voice: u64 = marrow.channel_hash("voice:chan")
+        assert raw_packet_push(c2s, broken, 1u32, "x") && raw_packet_push(c2s, broken, 1u32, "y")
+        assert raw_packet_push(c2s, voice, 2u32, "hi") && raw_packet_push(c2s, voice, 3u32, "yo")
+
+        let buf: [u8; 8] = [0u8; 8]
+        provide { RuntimeHost(bh) } {
+            assert RtHost.recv(voice, mut buf) == .Some((2u32, 2u32)) && buf[0u64] == 'h'
+            assert RtHost.recv(voice, mut buf) == .Some((3u32, 2u32)) && buf[0u64] == 'y'
+            assert RtHost.recv(voice, mut buf) is .None
+        }
+
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_net_drop_unread(mut b) == 0u32
+        b.time_ns += NET_UNREAD_DROP_NS - 1u64
+        assert rt_net_drop_unread(mut b) == 0u32
+        b.time_ns += 1u64
+        assert rt_net_drop_unread(mut b) == 2u32
+        assert raw_packet_peek_head(c2s, mut buf) is .None
+
+        // A ring half full of unread packets is cleared sooner.
+        let big: Vec<u8> = Vec.filled<u8>(wire.PACKET_RING_DATA_BYTES / 2u64, 0u8)
+        assert raw_packet_push(c2s, broken, 1u32, big.view_of())
+        assert rt_net_drop_unread(mut b) == 0u32
+        b.time_ns += NET_UNREAD_DROP_FULL_NS
+        assert rt_net_drop_unread(mut b) == 1u32
+        rt_slot_put<HostBridge>(bh, move b)
+    }
+}
+
 priv struct MockPerSlotState {
     priv loaded: Vec<str>
     priv hdr_hooks: u64

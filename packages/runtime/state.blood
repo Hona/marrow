@@ -709,6 +709,10 @@ pub struct HostBridge {
     pub audio_cmd_ring_cfg: str
     /// Client-only `marrow.Audio` playback streams and `marrow.Mic` capture state.
     pub audio: AudioBridgeState
+    /// Channel of the oldest unread packet, per `PacketArena` half (`0` client-bound, `1` server-bound).
+    pub net_head_channel: [u64; 2]
+    /// `time_ns` when `net_head_channel` reached the head or was last read, per half.
+    pub net_head_since_ns: [u64; 2]
 }
 
 /// Active in-memory `.mvid` (`MVID1`) lossless stream accumulator flushed atomically on stop.
@@ -1138,6 +1142,8 @@ pub fn HostBridge.new() -> HostBridge {
         audio_cmd_ring_len: 0u64,
         audio_cmd_ring_cfg: "",
         audio: rt_audio_state_new(),
+        net_head_channel: [0u64; 2],
+        net_head_since_ns: [0u64; 2],
     }
 }
 
