@@ -46,13 +46,13 @@ find_jdk25_bin() {
     if [ -n "${MARROW_PRISM_DIR:-}" ]; then
         candidates+=(
             "$MARROW_PRISM_DIR/java/java-runtime-epsilon/bin"
-            "$MARROW_PRISM_DIR/java/java-runtime-epsilon/java.bundle/Contents/Home/bin"
+            "$MARROW_PRISM_DIR/java/java-runtime-epsilon/jre.bundle/Contents/Home/bin"
         )
     fi
     if [ "$(uname -s)" = "Darwin" ]; then
         candidates+=(
             "$HOME/Library/Application Support/PrismLauncher/java/java-runtime-epsilon/bin"
-            "$HOME/Library/Application Support/PrismLauncher/java/java-runtime-epsilon/java.bundle/Contents/Home/bin"
+            "$HOME/Library/Application Support/PrismLauncher/java/java-runtime-epsilon/jre.bundle/Contents/Home/bin"
             "/opt/homebrew/opt/openjdk@25/bin"
             "/usr/local/opt/openjdk@25/bin"
         )
