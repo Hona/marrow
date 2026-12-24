@@ -1012,3 +1012,18 @@ test "inv_bridge inventory sync keeps has_pose false and preserves HostFrame pla
         rt_slot_put<HostBridge>(bh, move b_done)
     }
 }
+
+test "inv_bridge leaves the carried stack to a vanilla screen and draws it otherwise" {
+    let core: RuntimeCore = RuntimeCore.new()
+    core.inv.carried = RtInvSlot { item_key: IB_TEST_KEY_IRON, amount: 4i32, max_stack: 64i32, meta_hash: 0u64 }
+    // HF_MC_SCREEN_OPEN: none, a vanilla screen, a vanilla container, a Marrow screen.
+    let words: [u32; 4] = [0u32, 1u32, 3u32, 5u32]
+    let drawn: [bool; 4] = [true, false, false, true]
+    for i in 0u64..4u64 {
+        wire.put_u32_le(mut core.frame.bytes, wire.HF_MC_SCREEN_OPEN, words[i])
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 50.0f32, false, false, 0.0f32)
+        rt_inv_draw_core_carried(mut ctx, core)
+        assert (ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) > 0u32) == drawn[i]
+    }
+}
