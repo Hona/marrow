@@ -3568,6 +3568,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.players[i].name.clone()
         })
     }
+    fn entity_get(entity: ai.EntityId) -> Option<EntityInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<EntityInfo>>(s, |mut st: SimState| -> Option<EntityInfo> {
+            sim_entity_get_locked(st, entity)
+        })
+    }
     fn player_vitals(player_id: u32) -> Option<PlayerVitals> {
         std.sync.Shared.with_mutex<SimState, Option<PlayerVitals>>(s, |mut st: SimState| -> Option<PlayerVitals> {
             sim_player_vitals_locked(st, player_id)
@@ -5454,6 +5459,55 @@ pub fn decode_active_effect(src: [u8]) -> Option<ActiveEffect> {
         effect_hash: wire.get_u64_le(src, 0u64)
         amplifier: wire.get_u32_le(src, 8u64)
         duration_ticks: wire.get_i32_le(src, 12u64)
+    })
+}
+
+/// Encodes an `EntityInfo` into `ENTITY_INFO_WIRE_BYTES` (`124`) little-endian bytes.
+/// Returns `false` when `dst` is shorter than that.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_info(mut dst: [u8], e: EntityInfo) -> bool {
+    if dst.len() < ENTITY_INFO_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, e.type_hash)
+    wire.put_i32_le(mut dst, 8u64, e.dim)
+    wire.put_u32_le(mut dst, 12u64, e.flags)
+    wire.put_f64_le(mut dst, 16u64, e.pos.x)
+    wire.put_f64_le(mut dst, 24u64, e.pos.y)
+    wire.put_f64_le(mut dst, 32u64, e.pos.z)
+    wire.put_f64_le(mut dst, 40u64, e.vel.x)
+    wire.put_f64_le(mut dst, 48u64, e.vel.y)
+    wire.put_f64_le(mut dst, 56u64, e.vel.z)
+    wire.put_f64_le(mut dst, 64u64, e.bb_min.x)
+    wire.put_f64_le(mut dst, 72u64, e.bb_min.y)
+    wire.put_f64_le(mut dst, 80u64, e.bb_min.z)
+    wire.put_f64_le(mut dst, 88u64, e.bb_max.x)
+    wire.put_f64_le(mut dst, 96u64, e.bb_max.y)
+    wire.put_f64_le(mut dst, 104u64, e.bb_max.z)
+    wire.put_f32_le(mut dst, 112u64, e.yaw)
+    wire.put_f32_le(mut dst, 116u64, e.pitch)
+    wire.put_f32_le(mut dst, 120u64, e.health)
+    true
+}
+
+/// Decodes an `EntityInfo` from `ENTITY_INFO_WIRE_BYTES` (`124`) little-endian bytes,
+/// returning `.None` when `src` is too short.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_info(src: [u8]) -> Option<EntityInfo> {
+    if src.len() < ENTITY_INFO_WIRE_BYTES {
+        return .None
+    }
+    .Some(EntityInfo {
+        type_hash: wire.get_u64_le(src, 0u64)
+        dim: wire.get_i32_le(src, 8u64)
+        flags: wire.get_u32_le(src, 12u64)
+        pos: Vec3d { x: wire.get_f64_le(src, 16u64), y: wire.get_f64_le(src, 24u64), z: wire.get_f64_le(src, 32u64) }
+        vel: Vec3d { x: wire.get_f64_le(src, 40u64), y: wire.get_f64_le(src, 48u64), z: wire.get_f64_le(src, 56u64) }
+        bb_min: Vec3d { x: wire.get_f64_le(src, 64u64), y: wire.get_f64_le(src, 72u64), z: wire.get_f64_le(src, 80u64) }
+        bb_max: Vec3d { x: wire.get_f64_le(src, 88u64), y: wire.get_f64_le(src, 96u64), z: wire.get_f64_le(src, 104u64) }
+        yaw: wire.get_f32_le(src, 112u64)
+        pitch: wire.get_f32_le(src, 116u64)
+        health: wire.get_f32_le(src, 120u64)
     })
 }
 

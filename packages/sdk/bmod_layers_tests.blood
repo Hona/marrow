@@ -1163,6 +1163,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert WorldRead.rider_input(ai.EntityId { bits: 9u64 }) == rider_input_empty()
                         assert WorldRead.player_name(0u32) == ""
                         assert WorldRead.player_vitals(0u32) is .None
+                        assert WorldRead.entity_get(ai.EntityId { bits: 9u64 }) is .None
                         let pe: [ActiveEffect; 2] = [active_effect_empty(); 2]
                         assert WorldRead.player_effects(0u32, mut pe) == 0u32
                     },

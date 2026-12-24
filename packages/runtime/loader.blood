@@ -5600,6 +5600,19 @@ priv fn svc_dispatch_world_read(
         } else {
             svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, name)
         }
+    } else if op == marrow.OP_WR_ENTITY_GET {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let entity: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let res: Option<marrow.EntityInfo> = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.entity_get(entity)
+        }
+        let .Some(e) = res else {
+            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        }
+        let out_buf: [u8; 125] = [0u8; 125]
+        out_buf[0u64] = 1u8
+        let _ok: bool = marrow.encode_entity_info(mut out_buf[1u64..125u64], e)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
     } else if op == marrow.OP_WR_PLAYER_VITALS {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let pid: u32 = wire.get_u32_le(in_bytes, 0u64)

@@ -2772,6 +2772,21 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let stack_out: [u8; 69] = [0u8; 69]
         bmod_call_opt_str_with_buf(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_NAME, req, "", mut stack_out, 256u64)
     }
+    fn entity_get(entity: ai.EntityId) -> Option<EntityInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return .None
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let out: [u8; 125] = [0u8; 125]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_GET, req, mut out) else {
+            return .None
+        }
+        if n < 1u64 + ENTITY_INFO_WIRE_BYTES || out[0u64] != 1u8 {
+            return .None
+        }
+        decode_entity_info(out[1u64..1u64 + ENTITY_INFO_WIRE_BYTES])
+    }
     fn player_vitals(player_id: u32) -> Option<PlayerVitals> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
             return .None

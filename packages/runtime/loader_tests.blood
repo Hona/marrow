@@ -661,9 +661,9 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 187u32
+        assert total_ops == 188u32
 
-        // Contiguous WorldRead opcodes through OP_WR_PLAYER_EFFECTS (0x0717) and bounds check at 0x0718.
+        // Contiguous WorldRead opcodes through OP_WR_ENTITY_GET (0x0718) and bounds check at 0x0719.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_SELECTED_SLOT) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_XP) == wr_bit
@@ -672,7 +672,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_NAME) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_VITALS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_EFFECTS) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0718u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_GET) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0719u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_POSE (0x081E) and bounds check at 0x081F.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -9471,6 +9472,12 @@ test "issue_101_entity_mirror_ring_and_locomotion" {
         assert world_mirror.encode_entity_mirror_player(mut batch, 16u64, p_local, 1u64, 2u64, 4.0f64, 64.0f64, -2.0f64, 45.0f32, 10.0f32, 0i32, 2u8, 1u8)
         assert world_mirror.encode_entity_mirror_player(mut batch, 80u64, p_remote, 3u64, 4u64, 12.0f64, 65.0f64, 6.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
         let zombie: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(z_eid, 0x5555u64, 0i32, 6.0f64, 64.0f64, 0.0f64, 0.3f64, 1.95f64, 20.0f32)
+        zombie.vx = 0.5f64
+        zombie.vy = -0.25f64
+        zombie.vz = 0.125f64
+        zombie.yaw = 30.0f32
+        zombie.pitch = -5.0f32
+        zombie.flags = world_mirror.ENTITY_FLAG_ON_FIRE
         assert world_mirror.encode_entity_mirror_entity(mut batch, 144u64, zombie)
         assert dual_ring_push(em_addr, batch)
 
@@ -9479,6 +9486,41 @@ test "issue_101_entity_mirror_ring_and_locomotion" {
         provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
             assert marrow.WorldRead.entity_query_box(0i32, bmin, bmax, mut ebuf) == 1u32
             assert ebuf[0u64].bits == z_eid
+
+            let zid: ai.EntityId = ai.EntityId { bits: z_eid }
+            let .Some(z) = marrow.WorldRead.entity_get(zid) else { assert false; return }
+            assert z.type_hash == 0x5555u64 && z.dim == 0i32 && z.flags == marrow.ENTITY_FLAG_ON_FIRE
+            assert z.pos.x == 6.0f64 && z.pos.y == 64.0f64 && z.pos.z == 0.0f64
+            assert z.vel.x == 0.5f64 && z.vel.y == -0.25f64 && z.vel.z == 0.125f64
+            assert z.bb_min.x == 6.0f64 - 0.3f64 && z.bb_min.y == 64.0f64 && z.bb_min.z == 0.0f64 - 0.3f64
+            assert z.bb_max.x == 6.0f64 + 0.3f64 && z.bb_max.y == 64.0f64 + 1.95f64 && z.bb_max.z == 0.3f64
+            assert z.yaw == 30.0f32 && z.pitch == -5.0f32 && z.health == 20.0f32
+            assert marrow.entity_health(zid) == .Some(20.0f32) && marrow.entity_type(zid) == .Some(0x5555u64)
+            assert marrow.WorldRead.entity_get(ai.ENTITY_NULL) is .None
+            assert marrow.WorldRead.entity_get(ai.EntityId { bits: z_eid + 1u64 }) is .None
+
+            // The same through the vtable call a .bmod makes.
+            let in_addr: u64 = RtC.mrt_alloc_zero(8u64)
+            let out_addr: u64 = RtC.mrt_alloc_zero(128u64)
+            assert in_addr != 0u64 && out_addr != 0u64
+            defer RtC.mrt_free(in_addr)
+            defer RtC.mrt_free(out_addr)
+            let caps: u64 = abi_vtable.SVC_BIT_WORLD_READ
+            raw_write_u64(in_addr, z_eid)
+            assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_WR_ENTITY_GET, in_addr, 8u32, out_addr, 125u32, 0u64, bh) == 125i32
+            let got: [u8; 125] = [0u8; 125]
+            sys.SysC.msys_mem_copy(out_addr, mut got)
+            assert got[0u64] == 1u8
+            let .Some(dz) = marrow.decode_entity_info(got[1u64..125u64]) else { assert false; return }
+            assert dz.type_hash == z.type_hash && dz.dim == z.dim && dz.flags == z.flags
+            assert dz.pos.x == z.pos.x && dz.pos.y == z.pos.y && dz.pos.z == z.pos.z
+            assert dz.vel.x == z.vel.x && dz.vel.y == z.vel.y && dz.vel.z == z.vel.z
+            assert dz.bb_min.x == z.bb_min.x && dz.bb_min.y == z.bb_min.y && dz.bb_min.z == z.bb_min.z
+            assert dz.bb_max.x == z.bb_max.x && dz.bb_max.y == z.bb_max.y && dz.bb_max.z == z.bb_max.z
+            assert dz.yaw == z.yaw && dz.pitch == z.pitch && dz.health == z.health
+            raw_write_u64(in_addr, z_eid + 1u64)
+            assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_WR_ENTITY_GET, in_addr, 8u32, out_addr, 125u32, 0u64, bh) == 1i32
+            assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32, marrow.OP_WR_ENTITY_GET, in_addr, 4u32, out_addr, 125u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
 
             assert marrow.WorldRead.player_list(mut pbuf) == 2u32
             let lp: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)

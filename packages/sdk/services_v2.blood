@@ -964,6 +964,11 @@ pub shareable service WorldRead {
     /// for `player_id` into `out` and returns the count written (`0` when absent or empty).
     /// Pass `LOCAL_PLAYER_ID` (`0`) for the local player.
     fn player_effects(player_id: u32, mut out: [ActiveEffect]) -> u32
+    /// Returns the latest mirrored state of `entity` (players included), or `.None` when it is null,
+    /// unknown, or not mirrored: on a client, outside what the client has loaded. Ids come from
+    /// `entity_query_box`, `PlayerVitals.target_entity` and the like. An entity spawned by
+    /// `WorldWrite.spawn_entity` is not known under its returned id until the host mirrors it.
+    fn entity_get(entity: ai.EntityId) -> Option<EntityInfo>
 }
 
 /// `PlayerVitals.flags` bit 0: player is touching the ground (`Entity.onGround`).
@@ -1015,6 +1020,51 @@ pub const PLAYER_VITALS_WIRE_BYTES: u64 = 120u64
 
 /// Fixed little-endian vtable wire size of a serialized `ActiveEffect` (`16` bytes).
 pub const ACTIVE_EFFECT_WIRE_BYTES: u64 = 16u64
+
+/// Fixed little-endian vtable wire size of a serialized `EntityInfo` (`124` bytes).
+pub const ENTITY_INFO_WIRE_BYTES: u64 = 124u64
+
+/// `EntityInfo.flags` bit 0: the entity is touching the ground.
+pub const ENTITY_FLAG_ON_GROUND: u32 = 1u32 << 0u32
+/// `EntityInfo.flags` bit 1: the entity is sneaking.
+pub const ENTITY_FLAG_SNEAKING: u32 = 1u32 << 1u32
+/// `EntityInfo.flags` bit 2: the entity is sprinting.
+pub const ENTITY_FLAG_SPRINTING: u32 = 1u32 << 2u32
+/// `EntityInfo.flags` bit 3: the entity is swimming.
+pub const ENTITY_FLAG_SWIMMING: u32 = 1u32 << 3u32
+/// `EntityInfo.flags` bit 4: the entity is invisible.
+pub const ENTITY_FLAG_INVISIBLE: u32 = 1u32 << 4u32
+/// `EntityInfo.flags` bit 5: the entity is glowing.
+pub const ENTITY_FLAG_GLOWING: u32 = 1u32 << 5u32
+/// `EntityInfo.flags` bit 6: the entity is on fire.
+pub const ENTITY_FLAG_ON_FIRE: u32 = 1u32 << 6u32
+/// `EntityInfo.flags` bit 7: the entity is no longer alive.
+pub const ENTITY_FLAG_DEAD: u32 = 1u32 << 7u32
+
+/// Latest mirrored state of one entity, returned by `WorldRead.entity_get`.
+@derive(Copy)
+pub struct EntityInfo {
+    /// `xxh64("ns:path", 0)` of the entity type (for example `"minecraft:zombie"`), `0` when unknown.
+    pub type_hash: u64
+    /// Dimension identifier (`0` Overworld, `-1` Nether, `1` End, or custom).
+    pub dim: i32
+    /// Bitmask of `ENTITY_FLAG_*` bits.
+    pub flags: u32
+    /// Feet-center position.
+    pub pos: Vec3d
+    /// Velocity in blocks per tick.
+    pub vel: Vec3d
+    /// Lower corner of the axis-aligned bounding box.
+    pub bb_min: Vec3d
+    /// Upper corner of the axis-aligned bounding box.
+    pub bb_max: Vec3d
+    /// Yaw in degrees.
+    pub yaw: f32
+    /// Pitch in degrees.
+    pub pitch: f32
+    /// Current health points; `0.0` for an entity that is not living (an item, an arrow, a boat).
+    pub health: f32
+}
 
 /// Snapshot of a player's health, food, air, armor, movement state, vehicle, and crosshair target.
 @derive(Copy, Eq)

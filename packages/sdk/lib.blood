@@ -734,6 +734,30 @@ pub fn player_add_impulse(player_id: u32, ix: f32, iy: f32, iz: f32) -> bool nee
     WorldWrite.player_set_move(player_id, MOVE_ADD_IMPULSE, 0.0f32, 0.0f32, 0.0f32, ix, iy, iz)
 }
 
+/// Returns the feet-center position of `entity`, or `.None` when `WorldRead.entity_get` has no such entity.
+pub fn entity_pos(entity: ai.EntityId) -> Option<Vec3d> needs { WorldRead } {
+    let .Some(e) = WorldRead.entity_get(entity) else { return .None }
+    .Some(e.pos)
+}
+
+/// Returns the `(yaw, pitch)` in degrees of `entity`, or `.None` when `WorldRead.entity_get` has no such entity.
+pub fn entity_look(entity: ai.EntityId) -> Option<(f32, f32)> needs { WorldRead } {
+    let .Some(e) = WorldRead.entity_get(entity) else { return .None }
+    .Some((e.yaw, e.pitch))
+}
+
+/// Returns the health (`0.0` when it is not living) of `entity`, or `.None` when `WorldRead.entity_get` has no such entity.
+pub fn entity_health(entity: ai.EntityId) -> Option<f32> needs { WorldRead } {
+    let .Some(e) = WorldRead.entity_get(entity) else { return .None }
+    .Some(e.health)
+}
+
+/// Returns the type hash (`EntityInfo.type_hash`) of `entity`, or `.None` when `WorldRead.entity_get` has no such entity.
+pub fn entity_type(entity: ai.EntityId) -> Option<u64> needs { WorldRead } {
+    let .Some(e) = WorldRead.entity_get(entity) else { return .None }
+    .Some(e.type_hash)
+}
+
 /// Explicitly updates `player_id`'s flight capability (`allow_flight`), active `flying` state,
 /// and optional `fly_speed` (applied when `> 0.0`). Pass `LOCAL_PLAYER_ID` (`0`) for the local player.
 pub fn player_set_flight(player_id: u32, allow_flight: bool, flying: bool, fly_speed: f32) -> bool needs { WorldWrite } {

@@ -2927,6 +2927,42 @@ pub fn sim_remove_ride_links_for_locked(mut st: SimState, entity: ai.EntityId) {
     }
 }
 
+/// Returns the simulated `EntityInfo` of `entity`, or `.None` when it is null or not alive. The type
+/// hash is the one registered for its definition with `sim_register_def` under `content.TBL_ENTITY`.
+pub fn sim_entity_get_locked(st: SimState, entity: ai.EntityId) -> Option<EntityInfo> {
+    let .Some(idx) = ai.EntityWorld.index_of(st.entities, entity) else {
+        return .None
+    }
+    let i: u64 = idx.to_u64()
+    let hash_key: u64 = (content.TBL_ENTITY.to_u8().to_u64() << 32u64) | st.entities.def_id[i].to_u64()
+    let hw: f64 = st.entities.half_w[i].to_f64()
+    let x: f64 = st.entities.px[i]
+    let y: f64 = st.entities.py[i]
+    let z: f64 = st.entities.pz[i]
+    let yaw: f32 = st.entities.yaw[i]
+    let pitch: f32 = st.entities.pitch[i]
+    let pi: u64 = 0u64
+    while pi < st.entity_poses.len() {
+        if st.entity_poses[pi].entity.bits == entity.bits {
+            yaw = st.entity_poses[pi].yaw
+            pitch = st.entity_poses[pi].pitch
+        }
+        pi += 1u64
+    }
+    .Some(EntityInfo {
+        type_hash: st.canonical_hashes.lookup(hash_key) ?? 0u64
+        dim: st.entities.dim[i]
+        flags: 0u32
+        pos: Vec3d { x: x, y: y, z: z }
+        vel: Vec3d { x: st.entities.vx[i].to_f64(), y: st.entities.vy[i].to_f64(), z: st.entities.vz[i].to_f64() }
+        bb_min: Vec3d { x: x - hw, y: y, z: z - hw }
+        bb_max: Vec3d { x: x + hw, y: y + st.entities.height[i].to_f64(), z: z + hw }
+        yaw: yaw
+        pitch: pitch
+        health: st.entities.hp[i]
+    })
+}
+
 /// Updates the simulated position and rotation of `entity` in `st`, rejecting null IDs,
 /// non-finite values, and unknown entities.
 pub fn sim_entity_set_pose_locked(

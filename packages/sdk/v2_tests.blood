@@ -1997,6 +1997,40 @@ test "sim_host_v2_read_clot_section_oversized_leaves_buffer_untouched" {
     }
 }
 
+test "sim_host_entity_get_and_helpers_read_a_spawned_entity" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let zombie: u64 = std.hash.xxh64("minecraft:zombie", 0u64)
+    sim_register_def(s, content.TBL_ENTITY.to_u8(), zombie, 404u32)
+
+    provide { SimHost(s) } {
+        let id: ai.EntityId = WorldWrite.spawn_entity(404u32, -1i32, Vec3d { x: 1.0f64, y: 70.0f64, z: -3.0f64 }, 0.5f32, 2.0f32, 20.0f32)
+        assert WorldWrite.entity_set_pose(id, 2.0f64, 71.0f64, -4.0f64, 90.0f32, -15.0f32)
+        let .Some(e) = WorldRead.entity_get(id) else { assert false; return }
+        assert e.type_hash == zombie && e.dim == -1i32 && e.health == 20.0f32
+        assert e.bb_min.x == 1.5f64 && e.bb_min.y == 71.0f64 && e.bb_min.z == -4.5f64
+        assert e.bb_max.x == 2.5f64 && e.bb_max.y == 73.0f64 && e.bb_max.z == -3.5f64
+        let .Some(p) = entity_pos(id) else { assert false; return }
+        assert p.x == 2.0f64 && p.y == 71.0f64 && p.z == -4.0f64
+        assert entity_look(id) == .Some((90.0f32, -15.0f32))
+        assert entity_health(id) == .Some(20.0f32)
+        assert entity_type(id) == .Some(zombie)
+
+        let bytes: [u8; 124] = [0u8; 124]
+        assert encode_entity_info(mut bytes, e)
+        let .Some(d) = decode_entity_info(bytes) else { assert false; return }
+        assert d.type_hash == e.type_hash && d.dim == e.dim && d.health == e.health
+        assert d.bb_max.x == e.bb_max.x && d.bb_max.y == e.bb_max.y && d.bb_max.z == e.bb_max.z
+        assert !encode_entity_info(mut bytes[0u64..123u64], e)
+        assert decode_entity_info(bytes[0u64..123u64]) is .None
+
+        assert WorldWrite.entity_despawn(id)
+        assert WorldRead.entity_get(id) is .None
+        assert entity_pos(id) is .None
+        assert entity_health(ai.ENTITY_NULL) is .None
+    }
+}
+
 test "sdk_player_movement_helpers_encode_flags_and_vectors" {
     assert MOVE_ADD_IMPULSE == (1u32 << 4u32)
     assert MOVE_UPDATE_FLIGHT == (1u32 << 5u32)
