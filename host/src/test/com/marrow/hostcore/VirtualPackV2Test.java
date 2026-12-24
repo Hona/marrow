@@ -76,6 +76,8 @@ public final class VirtualPackV2Test {
             testMc264AdvancementNormalizationAndDeferral();
             testMc264LootTableNormalization();
             testMc264MarrowLootTablePromotion();
+            testMc264CraftingTransmuteAndUnloadedItemNamespace();
+            testGenericEmptyParentModelFallback();
             testMc264CookingTimeDefaults();
             testMc264BlockstateAdaptation();
             testMc264EmptyAnimationFrames();
@@ -7523,6 +7525,199 @@ public final class VirtualPackV2Test {
         VirtualPackV2 vp261 = new VirtualPackV2(HostAbi.MC_26_1_2);
         vp261.mountClotImage(0, clot, true);
         check(!vp261.resourceExists(true, "demo", "loot_table/blocks/infuser.json"), "26.1.2 does not promote");
+
+        // Promoted marrow_loot_table checks entity_properties.predicate entity_type against MCNT TBL_ENTITY.
+        String entOkLegacy = "{\"type\":\"minecraft:block\",\"pools\":[{\"conditions\":["
+            + "{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"type\":\"demo:bot\"}}"
+            + "],\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:infuser\"}],\"rolls\":1}]}";
+        String entBadLegacy = "{\"type\":\"minecraft:block\",\"pools\":[{\"conditions\":["
+            + "{\"condition\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"type\":\"demo:ghost\"}}"
+            + "],\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:infuser\"}],\"rolls\":1}]}";
+        String entBad264 = "{\"type\":\"minecraft:block\",\"pools\":[{\"condition\":"
+            + "{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:entity_type\":\"demo:ghost\"}},"
+            + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:infuser\"}],\"rolls\":1}]}";
+        String entBadList = "{\"type\":\"minecraft:block\",\"pools\":[{\"condition\":"
+            + "{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:entity_type\":[\"demo:bot\",\"demo:ghost\"]}},"
+            + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:infuser\"}],\"rolls\":1}]}";
+        String entVanilla = "{\"type\":\"minecraft:block\",\"pools\":[{\"condition\":"
+            + "{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:entity_type\":\"minecraft:player\"}},"
+            + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:infuser\"}],\"rolls\":1}]}";
+        String entItemPred = "{\"type\":\"minecraft:block\",\"pools\":[{\"condition\":"
+            + "{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:entity_type\":\"minecraft:item\"}},"
+            + "\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"demo:infuser\"}],\"rolls\":1}]}";
+        VfsSection entVfs = buildVfs(
+            entry("data/demo/marrow_loot_table/blocks/ent_ok.json", entOkLegacy),
+            entry("data/demo/marrow_loot_table/blocks/ent_bad_legacy.json", entBadLegacy),
+            entry("data/demo/marrow_loot_table/blocks/ent_bad_264.json", entBad264),
+            entry("data/demo/marrow_loot_table/blocks/ent_bad_list.json", entBadList),
+            entry("data/demo/marrow_loot_table/blocks/ent_vanilla.json", entVanilla),
+            entry("data/demo/marrow_loot_table/blocks/ent_item.json", entItemPred),
+            entry("data/demo/loot_table/blocks/direct_bad_ent.json", entBad264)
+        );
+        VirtualPackV2 vpEnt = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpEnt.mountClotImage(0, buildClotImageWithMcnt(entVfs.vfs, entVfs.count, entVfs.arena, buildMinimalMcnt("demo:infuser")), true);
+        vpEnt.mountClotImage(1, buildMcntOnlyClotImage(buildMcntWithEntities("demo:bot")), true);
+        check(vpEnt.resourceExists(true, "demo", "loot_table/blocks/ent_ok.json"), "promoted loot keeps registered mod entity");
+        check(!vpEnt.resourceExists(true, "demo", "loot_table/blocks/ent_bad_legacy.json"), "promoted loot rejects unregistered legacy entity");
+        check(!vpEnt.resourceExists(true, "demo", "loot_table/blocks/ent_bad_264.json"), "promoted loot rejects unregistered 26.4.1 entity_type");
+        check(!vpEnt.resourceExists(true, "demo", "loot_table/blocks/ent_bad_list.json"), "promoted loot rejects list containing unregistered entity");
+        check(vpEnt.resourceExists(true, "demo", "loot_table/blocks/ent_vanilla.json"), "promoted loot keeps vanilla entity_type");
+        check(vpEnt.resourceExists(true, "demo", "loot_table/blocks/ent_item.json"), "promoted loot keeps minecraft:item entity_type");
+        check(!vpEnt.resourceExists(true, "demo", "loot_table/blocks/direct_bad_ent.json"), "direct loot_table rejects unregistered 26.4.1 entity_type");
+    }
+
+    private static void testMc264CraftingTransmuteAndUnloadedItemNamespace() {
+        String txValid = "{\"type\":\"minecraft:crafting_transmute\",\"group\":\"box_dye\","
+            + "\"input\":\"#demo:boxes\",\"material\":\"#c:dyes/black\",\"result\":{\"id\":\"demo:black_box\"}}";
+        String txVanilla = "{\"type\":\"minecraft:crafting_transmute\",\"group\":\"shulker_box_dye\","
+            + "\"input\":\"#minecraft:shulker_boxes\",\"material\":\"minecraft:black_dye\","
+            + "\"result\":{\"id\":\"minecraft:black_shulker_box\"}}";
+        String txMissInputTag = "{\"type\":\"minecraft:crafting_transmute\","
+            + "\"input\":\"#demo:missing_boxes\",\"material\":\"minecraft:black_dye\",\"result\":{\"id\":\"demo:black_box\"}}";
+        String txMissMatTag = "{\"type\":\"minecraft:crafting_transmute\","
+            + "\"input\":\"#demo:boxes\",\"material\":\"#c:dyes/missing\",\"result\":{\"id\":\"demo:black_box\"}}";
+        String txLegacyObj = "{\"type\":\"minecraft:crafting_transmute\","
+            + "\"input\":{\"tag\":\"demo:boxes\"},\"material\":{\"item\":\"minecraft:black_dye\"},\"result\":{\"id\":\"demo:black_box\"}}";
+        String txUnloadedMat = "{\"type\":\"minecraft:crafting_transmute\","
+            + "\"input\":\"#demo:boxes\",\"material\":\"absentmod:dye\",\"result\":{\"id\":\"demo:black_box\"}}";
+        String crossModRecipe = "{\"type\":\"minecraft:crafting_shapeless\","
+            + "\"ingredients\":[\"demo:box\",\"absentmod:tube\"],\"result\":{\"id\":\"demo:black_box\"}}";
+        String crossModResult = "{\"type\":\"minecraft:crafting_shapeless\","
+            + "\"ingredients\":[\"demo:box\"],\"result\":{\"id\":\"absentmod:tube\"}}";
+        String brewValid = "{\"type\":\"minecraft:brewing\","
+            + "\"input\":{\"item\":\"minecraft:lingering_potion\",\"potion_contents\":{\"potions\":\"minecraft:awkward\"}},"
+            + "\"reagent\":{\"item\":\"minecraft:blaze_powder\"},\"output\":{\"id\":\"minecraft:lingering_potion\"}}";
+
+        VfsSection vfs = buildVfs(
+            entry("data/demo/tags/item/boxes.json", "{\"values\":[\"demo:box\"]}"),
+            entry("data/c/tags/item/dyes/black.json", "{\"values\":[\"minecraft:black_dye\"]}"),
+            entry("data/demo/recipe/tx_valid.json", txValid),
+            entry("data/demo/recipe/tx_vanilla.json", txVanilla),
+            entry("data/demo/recipe/tx_miss_input.json", txMissInputTag),
+            entry("data/demo/recipe/tx_miss_mat.json", txMissMatTag),
+            entry("data/demo/recipe/tx_legacy.json", txLegacyObj),
+            entry("data/demo/recipe/tx_unloaded_mat.json", txUnloadedMat),
+            entry("data/demo/recipe/cross_mod.json", crossModRecipe),
+            entry("data/demo/recipe/cross_mod_result.json", crossModResult),
+            entry("data/demo/recipe/brew_valid.json", brewValid)
+        );
+        byte[] clot = buildClotImageWithMcnt(vfs.vfs, vfs.count, vfs.arena, buildMinimalMcnt("demo:box", "demo:black_box"));
+
+        // 26.4.1 with MCNT present: valid transmute & brewing pass; missing tags, legacy objects, and unloaded namespaces skipped.
+        VirtualPackV2 vp264 = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp264.mountClotImage(0, clot, true);
+        checkStr(txValid, vp264.getResource(true, "demo", "recipe/tx_valid.json"), "26.4.1 valid crafting_transmute kept");
+        checkStr(txVanilla, vp264.getResource(true, "demo", "recipe/tx_vanilla.json"), "26.4.1 vanilla-style crafting_transmute kept");
+        checkStr(brewValid, vp264.getResource(true, "demo", "recipe/brew_valid.json"), "26.4.1 minecraft:brewing object input kept");
+        check(vp264.getResource(true, "demo", "recipe/tx_miss_input.json") == null, "26.4.1 transmute missing input tag skipped");
+        check(vp264.getResource(true, "demo", "recipe/tx_miss_mat.json") == null, "26.4.1 transmute missing material tag skipped");
+        check(vp264.getResource(true, "demo", "recipe/tx_legacy.json") == null, "26.4.1 transmute legacy object input skipped");
+        check(vp264.getResource(true, "demo", "recipe/tx_unloaded_mat.json") == null, "26.4.1 transmute unloaded-ns material skipped");
+        check(vp264.getResource(true, "demo", "recipe/cross_mod.json") == null, "26.4.1 cross-mod recipe with unloaded ns skipped");
+        check(vp264.getResource(true, "demo", "recipe/cross_mod_result.json") == null, "26.4.1 cross-mod result with unloaded ns skipped");
+        Map<String, String> reasons = vp264.unloadedServerData();
+        check(reasons.get("data/demo/recipe/tx_miss_input.json").contains("input:"), "missing input tag reason names field");
+        check(reasons.get("data/demo/recipe/tx_miss_mat.json").contains("material:"), "missing material tag reason names field");
+        check(reasons.get("data/demo/recipe/cross_mod.json").contains("absentmod:tube"), "unloaded ns reason names item");
+
+        // Mounting the companion mod's MCNT enables the cross-mod recipes.
+        vp264.mountClotImage(1, buildMcntOnlyClotImage(buildMinimalMcnt("absentmod:tube", "absentmod:dye")), true);
+        checkStr(crossModRecipe, vp264.getResource(true, "demo", "recipe/cross_mod.json"), "cross-mod recipe kept once ns mounted");
+        checkStr(txUnloadedMat, vp264.getResource(true, "demo", "recipe/tx_unloaded_mat.json"), "transmute kept once material ns mounted");
+
+        // Assets-only mount without MCNT items keeps cross-mod recipe (knownItemNamespaces is empty).
+        VirtualPackV2 vpNoMcnt = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vpNoMcnt.mountSlot(0, vfs.vfs, vfs.arena);
+        checkStr(crossModRecipe, vpNoMcnt.getResource(true, "demo", "recipe/cross_mod.json"), "no-MCNT mount keeps cross-mod recipe");
+        check(vpNoMcnt.getResource(true, "demo", "recipe/tx_miss_input.json") == null, "no-MCNT mount still skips missing tag");
+    }
+
+    private static void testGenericEmptyParentModelFallback() {
+        String emptyLeaf = "{\"textures\":{\"particle\":\"demo:block/casing\"}}";
+        String emptyElemsLeaf = "{\"parent\":\"\",\"elements\":[]}";
+        String solidLeaf = "{\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"north\":{\"texture\":\"#all\"}}}]}";
+        String loaderLeaf = "{\"loader\":\"demo:custom_loader\"}";
+        String chestRaw = "{\"parent\":\"demo:block/empty\"}";
+        String chestFb = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/chest\"}}";
+        String crateRaw = "{\"parent\":\"demo:block/empty_elems\"}";
+        String crateFb = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/crate\"}}";
+        String noFbRaw = "{\"parent\":\"demo:block/empty\"}";
+        String withElemsRaw = "{\"parent\":\"demo:block/empty\",\"elements\":[{\"from\":[0,0,0],\"to\":[8,8,8],\"faces\":{}}]}";
+        String solidChildRaw = "{\"parent\":\"demo:block/solid\"}";
+        String loaderChildRaw = "{\"parent\":\"demo:block/loader_leaf\"}";
+        String missingChildRaw = "{\"parent\":\"demo:block/does_not_exist\"}";
+        String vanillaChildRaw = "{\"parent\":\"minecraft:block/cube_all\"}";
+        String chain1 = "{\"parent\":\"demo:block/empty\"}";
+        String chain2 = "{\"parent\":\"demo:block/chain1\"}";
+        String chain3 = "{\"parent\":\"demo:block/chain2\"}";
+        String chain4 = "{\"parent\":\"demo:block/chain3\"}";
+        String chain5 = "{\"parent\":\"demo:block/chain4\"}";
+        String cycA = "{\"parent\":\"demo:block/cyc_b\"}";
+        String cycB = "{\"parent\":\"demo:block/cyc_a\"}";
+        String cycSelf = "{\"parent\":\"demo:block/cyc_self\"}";
+        String genericFb = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/fb\"}}";
+
+        VfsSection vfs = buildVfs(
+            entry("assets/demo/models/block/empty.json", emptyLeaf),
+            entry("assets/demo/models/block/empty_elems.json", emptyElemsLeaf),
+            entry("assets/demo/models/block/solid.json", solidLeaf),
+            entry("assets/demo/models/block/loader_leaf.json", loaderLeaf),
+            entry("assets/demo/models/block/chest.json", chestRaw),
+            entry("assets/demo/models/marrow_fallback/block/chest.json", chestFb),
+            entry("assets/demo/models/block/crate.json", crateRaw),
+            entry("assets/demo/models/marrow_fallback/block/crate.json", crateFb),
+            entry("assets/demo/models/block/no_fb.json", noFbRaw),
+            entry("assets/demo/models/block/with_elems.json", withElemsRaw),
+            entry("assets/demo/models/marrow_fallback/block/with_elems.json", genericFb),
+            entry("assets/demo/models/block/solid_child.json", solidChildRaw),
+            entry("assets/demo/models/marrow_fallback/block/solid_child.json", genericFb),
+            entry("assets/demo/models/block/loader_child.json", loaderChildRaw),
+            entry("assets/demo/models/marrow_fallback/block/loader_child.json", genericFb),
+            entry("assets/demo/models/block/missing_child.json", missingChildRaw),
+            entry("assets/demo/models/marrow_fallback/block/missing_child.json", genericFb),
+            entry("assets/demo/models/block/vanilla_child.json", vanillaChildRaw),
+            entry("assets/demo/models/marrow_fallback/block/vanilla_child.json", genericFb),
+            entry("assets/demo/models/block/chain1.json", chain1),
+            entry("assets/demo/models/block/chain2.json", chain2),
+            entry("assets/demo/models/block/chain3.json", chain3),
+            entry("assets/demo/models/block/chain4.json", chain4),
+            entry("assets/demo/models/marrow_fallback/block/chain4.json", genericFb),
+            entry("assets/demo/models/block/chain5.json", chain5),
+            entry("assets/demo/models/marrow_fallback/block/chain5.json", genericFb),
+            entry("assets/demo/models/block/cyc_a.json", cycA),
+            entry("assets/demo/models/block/cyc_b.json", cycB),
+            entry("assets/demo/models/marrow_fallback/block/cyc_a.json", genericFb),
+            entry("assets/demo/models/block/cyc_self.json", cycSelf),
+            entry("assets/demo/models/marrow_fallback/block/cyc_self.json", genericFb)
+        );
+
+        int[] versions = { HostAbi.MC_1_21_1, HostAbi.MC_26_4_1 };
+        for (int ver : versions) {
+            VirtualPackV2 vp = new VirtualPackV2(ver);
+            vp.mountSlot(0, vfs.vfs, vfs.arena);
+            // Query before ensureIndex() to exercise the unindexed hasModelFallback fast path.
+            checkStr(chestFb, vp.getResource(false, "demo", "models/block/chest.json"), ver + " empty parent uses fallback");
+            checkStr(chestRaw, vp.getRaw("assets/demo/models/block/chest.json"), ver + " getRaw preserves original chest");
+            checkStr(crateFb, vp.getResource(false, "demo", "models/block/crate.json"), ver + " empty elements parent uses fallback");
+            checkStr(noFbRaw, vp.getResource(false, "demo", "models/block/no_fb.json"), ver + " empty parent without fallback untouched");
+            checkStr(withElemsRaw, vp.getResource(false, "demo", "models/block/with_elems.json"), ver + " child with elements untouched");
+            checkStr(solidChildRaw, vp.getResource(false, "demo", "models/block/solid_child.json"), ver + " solid parent untouched");
+            checkStr(loaderChildRaw, vp.getResource(false, "demo", "models/block/loader_child.json"), ver + " loader parent untouched");
+            checkStr(missingChildRaw, vp.getResource(false, "demo", "models/block/missing_child.json"), ver + " missing parent untouched");
+            checkStr(vanillaChildRaw, vp.getResource(false, "demo", "models/block/vanilla_child.json"), ver + " vanilla parent untouched");
+            // chain4 -> chain3 -> chain2 -> chain1 -> empty (4 hops, within MAX_EMPTY_PARENT_DEPTH = 4).
+            checkStr(genericFb, vp.getResource(false, "demo", "models/block/chain4.json"), ver + " depth-4 empty parent uses fallback");
+            // chain5 requires 5 hops to reach empty, exceeding MAX_EMPTY_PARENT_DEPTH = 4.
+            checkStr(chain5, vp.getResource(false, "demo", "models/block/chain5.json"), ver + " depth-5 parent stops safely");
+            // Cycles terminate without activating fallback.
+            checkStr(cycA, vp.getResource(false, "demo", "models/block/cyc_a.json"), ver + " 2-node parent cycle safe");
+            checkStr(cycSelf, vp.getResource(false, "demo", "models/block/cyc_self.json"), ver + " self parent cycle safe");
+
+            // Also verify via listResources (builds index and populates hasModelFallbacks = 1).
+            Map<String, String> listed = new LinkedHashMap<String, String>();
+            vp.listResources(false, "demo", "models/block/", (rel, bytes) -> listed.put(rel, new String(bytes, StandardCharsets.UTF_8)));
+            checkEq(chestFb, listed.get("models/block/chest.json"), ver + " listResources serves chest fallback");
+        }
     }
 
     private static void checkEq(Object expected, Object actual, String msg) {

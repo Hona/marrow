@@ -67,14 +67,13 @@ priv fn make_asset_ns_path(mod_id: str, rel_path: str) -> str {
     } catch {
         std.NotFound { .. } => rel_path.len(),
     }
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(mod_id.len() + rel_path.len() + 2u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(mod_id.len() + rel_path.len() + 9u64)
+    b.push_str("assets/")
     if slash > 0u64 && slash + 1u64 < rel_path.len() {
-        b.push_str(rel_path[0u64..slash])
-        b.push_byte(':')
-        b.push_str(rel_path[slash + 1u64..rel_path.len()])
+        b.push_str(rel_path)
     } else {
         b.push_str(mod_id)
-        b.push_byte(':')
+        b.push_byte('/')
         b.push_str(rel_path)
     }
     bytes_to_str_lossy(b)
@@ -2448,10 +2447,16 @@ priv struct FuseAssetStage {
     pub tc: datapack.TagCompiler
     /// `true` once at least one tag JSON file was staged.
     pub has_dp_tags: bool
-    /// Raw recipes staged for compilation once the merged `MTAG` is ready.
+    /// Raw vanilla (`recipe/` and `recipes/`) recipes staged for compilation once the merged `MTAG` is ready.
     pub staged_recipes: Vec<StagedRecipe>
-    /// Deduplication set of claimed `recipe_id_hash` values (first-wins).
+    /// Deduplication set of `recipe_id_hash` values claimed by vanilla `recipe/` files or pre-compiled `MRC2` (first-wins).
     pub seen_recipes: Map<u64, bool>
+    /// Deferred `data/<ns>/marrow_recipe/` recipes compiled only when no `recipe/` or `MRC2` entry claims the same ID.
+    pub staged_marrow_recipes: Vec<StagedRecipe>
+    /// Deduplication set of `recipe_id_hash` values claimed by `marrow_recipe/` entries (first-wins).
+    pub seen_marrow_recipes: Map<u64, bool>
+    /// `recipe_id_hash` values in an earlier merged `.clot` `MRC2` backed solely by `data/<ns>/marrow_recipe/`.
+    pub mrcp_marrow_recipes: Map<u64, bool>
     /// Model and blockstate compiler accumulating `assets/*/models|blockstates/**`.
     pub mc: datapack.ModelCompiler
     /// `true` once at least one model or blockstate JSON file was staged.
@@ -2571,6 +2576,9 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         has_dp_tags: false
         staged_recipes: Vec.new<StagedRecipe>()
         seen_recipes: Map.new<u64, bool>()
+        staged_marrow_recipes: Vec.new<StagedRecipe>()
+        seen_marrow_recipes: Map.new<u64, bool>()
+        mrcp_marrow_recipes: Map.new<u64, bool>()
         mc: datapack.ModelCompiler.new()
         has_dp_models: false
         seen_models: Map.new<u64, bool>()
@@ -3273,7 +3281,8 @@ priv fn fuse_stage_datapack_file_owned(mut st: FuseAssetStage, pack_path: str, r
         if !st.saw_c_tag_ref && fuse_data_path_refs_c_tag(pack_path, raw) {
             st.saw_c_tag_ref = true
         }
-        if fuse_classify_recipe_pack_path(pack_path) != 0u8 {
+        let recipe_kind: u8 = fuse_classify_recipe_pack_path(pack_path)
+        if recipe_kind != 0u8 {
             let ph: u64 = std.hash.xxh64(pack_path, 0u64)
             if !st.seen_recipe_checks.contains(ph) {
                 st.seen_recipe_checks.insert(ph, true)
@@ -3286,9 +3295,18 @@ priv fn fuse_stage_datapack_file_owned(mut st: FuseAssetStage, pack_path: str, r
         }
         if !fuse_is_tag_pack_path(pack_path) && datapack.parse_recipe_path(pack_path) is .Some(recipe_id) {
             let rh: u64 = datapack.id_hash(recipe_id)
-            if !st.seen_recipes.contains(rh) {
-                st.seen_recipes.insert(rh, true)
-                st.staged_recipes.push(StagedRecipe {
+            if recipe_kind != 0u8 {
+                if !st.seen_recipes.contains(rh) {
+                    st.seen_recipes.insert(rh, true)
+                    let _ = st.mrcp_marrow_recipes.remove(rh)
+                    st.staged_recipes.push(StagedRecipe {
+                        recipe_id: move recipe_id
+                        raw: fuse_clone_slice(raw)
+                    })
+                }
+            } else if !st.seen_recipes.contains(rh) && !st.seen_marrow_recipes.contains(rh) {
+                st.seen_marrow_recipes.insert(rh, true)
+                st.staged_marrow_recipes.push(StagedRecipe {
                     recipe_id: move recipe_id
                     raw: fuse_clone_slice(raw)
                 })
@@ -3379,48 +3397,8 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
         .Err { error } => return .Err("${label}: invalid .clot digest: ${format_clot_err(error)}"),
     }
 
-    // Slot 4: SECT_ASSET_VFS (deduplicated by xxh64(path), first-mod precedence).
-    let n: u64 = pack.asset_count(raw).to_u64()
-    let vfs_sec: [u8] = pack.section_slice(raw, pack.SECT_ASSET_VFS)
-    let arena: [u8] = pack.section_slice(raw, pack.SECT_DATA_ARENA)
-    if n > 0u64 {
-        if n * FUSE_ASSET_STRIDE_BYTES != vfs_sec.len() {
-            return .Err("${label}: malformed SECT_ASSET_VFS stride")
-        }
-        let i: u64 = 0u64
-        while i < n {
-            let stored_h: u64 = std.bytes.load_u64_le(vfs_sec, i * 8u64)
-            let p_off: u64 = std.bytes.load_u32_le(vfs_sec, 8u64 * n + i * 4u64).to_u64()
-            let p_len: u64 = std.bytes.load_u32_le(vfs_sec, 12u64 * n + i * 4u64).to_u64()
-            let d_off: u64 = std.bytes.load_u64_le(vfs_sec, 16u64 * n + i * 8u64)
-            let d_len: u64 = std.bytes.load_u32_le(vfs_sec, 24u64 * n + i * 4u64).to_u64()
-            if p_off > arena.len() || p_len > arena.len() - p_off || d_off > arena.len() || d_len > arena.len() - d_off {
-                return .Err("${label}: SECT_ASSET_VFS entry ${i} out of DATA_ARENA bounds")
-            }
-            let p_bytes: [u8] = arena[p_off..p_off + p_len]
-            let d_bytes: [u8] = arena[d_off..d_off + d_len]
-            if fuse_try_utf8_str(p_bytes) is .Some(p_str) {
-                if std.hash.xxh64(p_str, 0u64) != stored_h {
-                    return .Err("${label}: SECT_ASSET_VFS hash mismatch for '${p_str}'")
-                }
-                if !(skip_license && p_str == importer.LICENSE_ASSET_PATH) {
-                    if defer_synth_items
-                        && !real_item_defs.contains(stored_h)
-                        && fuse_is_bare_synthesized_client_item(p_str, d_bytes)
-                    {
-                        fuse_stage_defer_synth_vfs(mut st, p_str, d_bytes)
-                    } else {
-                        let _added: bool = fuse_stage_add_vfs(mut st, mut cb, p_str, d_bytes)
-                    }
-                    if p_str.starts_with("data/") || p_str.starts_with("assets/") {
-                        fuse_stage_datapack_file(mut st, p_str, d_bytes)
-                    }
-                }
-            }
-            i += 1u64
-        }
-    }
-
+    // Read pre-compiled slots 10..13 before slot 4 so `seen_recipes`, `seen_models`, and
+    // `seen_blockstates` are seeded and already-compiled JSON entries are not re-compiled.
     // Slot 10: SECT_CONTENT_DEFS (`MCNT` with optional `MSH2`/`MBSP`) or `MTAG`.
     let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
     if s10.len() >= 4u64 {
@@ -3441,7 +3419,10 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
         }
     }
 
-    // Slot 11: SECT_RECIPE_GRAPH (`MRC2`).
+    // Slot 11: SECT_RECIPE_GRAPH (`MRC2`). Track newly claimed hashes so entries backed
+    // solely by `data/<ns>/marrow_recipe/` in slot 4 can still yield to a later `recipe/`.
+    let clot_s11_new: Vec<u64> = Vec.new<u64>()
+    let clot_s11_set: Map<u64, bool> = Map.new<u64, bool>()
     let s11: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
     if s11.len() > 0u64 {
         if datapack.verify_mrcp2(s11) {
@@ -3453,6 +3434,8 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
                     if datapack.mrcp2_recipe_at(s11, ri) is .Some(rec) {
                         if !st.seen_recipes.contains(rec.recipe_id_hash) {
                             st.seen_recipes.insert(rec.recipe_id_hash, true)
+                            clot_s11_set.insert(rec.recipe_id_hash, true)
+                            clot_s11_new.push(rec.recipe_id_hash)
                         }
                     }
                     ri += 1u32
@@ -3511,6 +3494,88 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
         } else if st.raw_mloc_fallback.len() == 0u64 {
             st.raw_mloc_fallback = fuse_clone_slice(s13)
         }
+    }
+
+    // Slot 4: SECT_ASSET_VFS (deduplicated by xxh64(path), first-mod precedence).
+    // Every entry still passes through `fuse_stage_add_vfs` so tag merging, `saw_c_tag_ref`,
+    // client item tracking, and block PNG atlas tracking stay intact.
+    let clot_saw_vanilla_recipe: Map<u64, bool> = Map.new<u64, bool>()
+    let clot_saw_marrow_recipe: Map<u64, bool> = Map.new<u64, bool>()
+    let n: u64 = pack.asset_count(raw).to_u64()
+    let vfs_sec: [u8] = pack.section_slice(raw, pack.SECT_ASSET_VFS)
+    let arena: [u8] = pack.section_slice(raw, pack.SECT_DATA_ARENA)
+    if n > 0u64 {
+        if n * FUSE_ASSET_STRIDE_BYTES != vfs_sec.len() {
+            return .Err("${label}: malformed SECT_ASSET_VFS stride")
+        }
+        let i: u64 = 0u64
+        while i < n {
+            let stored_h: u64 = std.bytes.load_u64_le(vfs_sec, i * 8u64)
+            let p_off: u64 = std.bytes.load_u32_le(vfs_sec, 8u64 * n + i * 4u64).to_u64()
+            let p_len: u64 = std.bytes.load_u32_le(vfs_sec, 12u64 * n + i * 4u64).to_u64()
+            let d_off: u64 = std.bytes.load_u64_le(vfs_sec, 16u64 * n + i * 8u64)
+            let d_len: u64 = std.bytes.load_u32_le(vfs_sec, 24u64 * n + i * 4u64).to_u64()
+            if p_off > arena.len() || p_len > arena.len() - p_off || d_off > arena.len() || d_len > arena.len() - d_off {
+                return .Err("${label}: SECT_ASSET_VFS entry ${i} out of DATA_ARENA bounds")
+            }
+            let p_bytes: [u8] = arena[p_off..p_off + p_len]
+            let d_bytes: [u8] = arena[d_off..d_off + d_len]
+            if fuse_try_utf8_str(p_bytes) is .Some(p_str) {
+                if std.hash.xxh64(p_str, 0u64) != stored_h {
+                    return .Err("${label}: SECT_ASSET_VFS hash mismatch for '${p_str}'")
+                }
+                if !(skip_license && p_str == importer.LICENSE_ASSET_PATH) {
+                    if defer_synth_items
+                        && !real_item_defs.contains(stored_h)
+                        && fuse_is_bare_synthesized_client_item(p_str, d_bytes)
+                    {
+                        fuse_stage_defer_synth_vfs(mut st, p_str, d_bytes)
+                    } else {
+                        let _added: bool = fuse_stage_add_vfs(mut st, mut cb, p_str, d_bytes)
+                    }
+                    if p_str.starts_with("data/") || p_str.starts_with("assets/") {
+                        if clot_s11_new.len() > 0u64
+                            && p_str.starts_with("data/")
+                            && !fuse_is_tag_pack_path(p_str)
+                        {
+                            if datapack.parse_recipe_path(p_str) is .Some(rid) {
+                                let rh: u64 = datapack.id_hash(rid)
+                                if clot_s11_set.contains(rh) {
+                                    if fuse_classify_recipe_pack_path(p_str) != 0u8 {
+                                        clot_saw_vanilla_recipe.insert(rh, true)
+                                        // Stage vanilla JSON ahead of an earlier merged .clot's
+                                        // marrow_recipe-only MRC2 entry so `recipe/` wins.
+                                        if st.mrcp_marrow_recipes.contains(rh) {
+                                            let _ = st.mrcp_marrow_recipes.remove(rh)
+                                            st.staged_recipes.push(StagedRecipe {
+                                                recipe_id: move rid
+                                                raw: fuse_clone_slice(d_bytes)
+                                            })
+                                        }
+                                    } else {
+                                        clot_saw_marrow_recipe.insert(rh, true)
+                                    }
+                                }
+                            }
+                        }
+                        fuse_stage_datapack_file(mut st, p_str, d_bytes)
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    let ci_r: u64 = 0u64
+    while ci_r < clot_s11_new.len() {
+        let rh: u64 = clot_s11_new[ci_r]
+        if clot_saw_marrow_recipe.contains(rh) && !clot_saw_vanilla_recipe.contains(rh) {
+            let _ = st.seen_recipes.remove(rh)
+            if !st.seen_marrow_recipes.contains(rh) {
+                st.seen_marrow_recipes.insert(rh, true)
+            }
+            st.mrcp_marrow_recipes.insert(rh, true)
+        }
+        ci_r += 1u64
     }
 
     // Slot 5: SECT_BIN_TABLES (extract `MTAG`/`MCNT` for structured merging; keep other FourCC subtables).
@@ -3635,9 +3700,8 @@ priv fn fuse_stage_ingest_mod_dir(
                 let full: str = pjoin(adir, rel)
                 match fs_read_bytes(full) {
                     .Some(data) => {
-                        let ns_path: str = make_asset_ns_path(mod_id, rel)
-                        let _ = fuse_stage_add_vfs(mut st, mut cb, ns_path, data.view_of())
-                        let pack_path: str = pjoin("assets", rel)
+                        let pack_path: str = make_asset_ns_path(mod_id, rel)
+                        let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
                         fuse_stage_datapack_file(mut st, pack_path, data.view_of())
                     },
                     .None => return .Err("cannot read asset ${full}"),
@@ -4121,8 +4185,13 @@ priv fn fuse_stage_finalize_sections(
         Vec.new<u8>()
     }
 
-    // 2. MRC2 (slot 11).
-    let want_mrcp: bool = emit_empty_dp || st.staged_recipes.len() > 0u64 || st.saw_mrcp || st.mrcps.len() > 0u64
+    // 2. MRC2 (slot 11). Compile vanilla `recipe/` entries first, then deferred
+    // `marrow_recipe/` entries whose `recipe_id_hash` was not claimed by any `recipe/` or `MRC2`.
+    let want_mrcp: bool = emit_empty_dp
+        || st.staged_recipes.len() > 0u64
+        || st.staged_marrow_recipes.len() > 0u64
+        || st.saw_mrcp
+        || st.mrcps.len() > 0u64
     if want_mrcp {
         let rc: datapack.RecipeCompiler = datapack.RecipeCompiler.new(mc_code)
         let ri: u64 = 0u64
@@ -4135,6 +4204,20 @@ priv fn fuse_stage_finalize_sections(
                 mut warnings,
             )
             ri += 1u64
+        }
+        let mri: u64 = 0u64
+        while mri < st.staged_marrow_recipes.len() {
+            let mrh: u64 = datapack.id_hash(st.staged_marrow_recipes[mri].recipe_id)
+            if !st.seen_recipes.contains(mrh) {
+                let _ = rc.add_json(
+                    st.staged_marrow_recipes[mri].recipe_id,
+                    st.staged_marrow_recipes[mri].raw.view_of(),
+                    loaded_mods,
+                    mtag_bytes.view_of(),
+                    mut warnings,
+                )
+            }
+            mri += 1u64
         }
         let dp_mrcp: Vec<u8> = rc.finish_with_tags(mtag_bytes.view_of())
         let mrcp_inputs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(st.mrcps.len() + 1u64)
@@ -6827,8 +6910,8 @@ test "cli_fuse_inspect_all_16_sections_and_mod_cap" {
         assert !(ok_bytes[bi] == 0xE2u8 && ok_bytes[bi + 1u64] == 0x80u8 && ok_bytes[bi + 2u64] == 0x94u8)
         bi += 1u64
     }
-    assert make_asset_ns_path("demo", "other/tex.png") == "other:tex.png"
-    assert make_asset_ns_path("demo", "flat.png") == "demo:flat.png"
+    assert make_asset_ns_path("demo", "other/tex.png") == "assets/other/tex.png"
+    assert make_asset_ns_path("demo", "flat.png") == "assets/demo/flat.png"
 }
 
 priv fn assert_valid_json_str(s: str) {
@@ -6986,7 +7069,7 @@ test "cli_fuse_include_and_only_c_tags" {
         assert pack.mod_count(inc_raw) == 1u32
         assert slice_to_str_lossy(pack.mod_id_slice(inc_raw, 0u32)) == "demo"
         assert pack.asset_count(inc_raw).to_u64() == expected_plus_one
-        let .Some(hello_raw) = pack.lookup_asset(inc_raw, "demo:hello.txt") else {
+        let .Some(hello_raw) = pack.lookup_asset(inc_raw, "assets/demo/hello.txt") else {
             assert false
             return
         }
@@ -7275,7 +7358,7 @@ test "cli_fuse_single_mod_dir_and_multi_mod_dir" {
         assert pack.mod_count(solo_raw) == 1u32
         assert slice_to_str_lossy(pack.mod_id_slice(solo_raw, 0u32)) == "solo"
         assert pack.asset_count(solo_raw) == 1u32
-        let .Some(note_raw) = pack.lookup_asset(solo_raw, "solo:note.txt") else {
+        let .Some(note_raw) = pack.lookup_asset(solo_raw, "assets/solo/note.txt") else {
             assert false
             return
         }
@@ -7826,7 +7909,7 @@ test "cli_fuse_merge_clot_vfs_loc_bwin_and_precedence" {
         let _ = cba.add_mod("moda", "1.0.0", 2u8, 0u64, 0u64)
         cba.add_asset("assets/app/a.txt", "A")
         cba.add_asset("assets/shared/dup.txt", "first-a")
-        cba.add_asset("app:shared.txt", "from-clot-a")
+        cba.add_asset("assets/app/shared.txt", "from-clot-a")
         let bwin_a: Vec<u8> = [0x4Du8, 0x5Au8, 1u8, 2u8, 3u8, 4u8]
         let mmap_a: Vec<u8> = [0x4Du8, 0x56u8, 0x31u8]
         let btags_a: [u32; 2] = [FOURCC_MMAP, FOURCC_BWIN]
@@ -7894,7 +7977,7 @@ test "cli_fuse_merge_clot_vfs_loc_bwin_and_precedence" {
         assert_vfs_hashes_strictly_sorted(raw)
 
         // VFS first-mod precedence + mod data/ inclusion.
-        assert pack.lookup_asset(raw, "app:shared.txt") is .Some(v) && std.bytes.eq(v, "from-mod")
+        assert pack.lookup_asset(raw, "assets/app/shared.txt") is .Some(v) && std.bytes.eq(v, "from-mod")
         assert pack.lookup_asset(raw, "assets/shared/dup.txt") is .Some(v) && std.bytes.eq(v, "first-a")
         assert pack.lookup_asset(raw, "assets/app/a.txt") is .Some(v) && std.bytes.eq(v, "A")
         assert pack.lookup_asset(raw, "assets/b/b.txt") is .Some(v) && std.bytes.eq(v, "B")
@@ -9548,8 +9631,8 @@ test "cli_fuse_plain_uses_solve_pack_v2_provides_and_selected_indices" {
         assert std.bytes.load_u16_le(multi_init, 0u64) == 0u16
         assert std.bytes.load_u16_le(multi_init, 2u64) == 1u16
         assert pack.hook_table_slice(multi_raw, 3u64).len() == 0u64
-        assert pack.lookup_asset(multi_raw, "corelib:v1.txt") is .None
-        assert pack.lookup_asset(multi_raw, "corelib:v2.txt") is .Some(_)
+        assert pack.lookup_asset(multi_raw, "assets/corelib/v1.txt") is .None
+        assert pack.lookup_asset(multi_raw, "assets/corelib/v2.txt") is .Some(_)
         assert multi_res.lock_text.contains("2.0.0")
         assert !multi_res.lock_text.contains("1.0.0")
         assert multi_res.dispatch_text.contains("corelib_new.on_init()")
@@ -9791,9 +9874,9 @@ test "cli_fuse_synthesizes_missing_client_item_defs_for_26" {
             && std.bytes.eq(v, "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/sub/wand\"}}")
         assert pack.lookup_asset(raw26, "assets/vat/items/from_dir.json") is .Some(v)
             && std.bytes.eq(v, "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"vat:item/from_dir\"}}")
-        // Explicit mod-dir item def stored as `vat:items/...` is preserved and not shadowed.
-        assert pack.lookup_asset(raw26, "vat:items/custom_mod.json") is .Some(v) && std.bytes.eq(v, explicit_mod)
-        assert pack.lookup_asset(raw26, "assets/vat/items/custom_mod.json") is .None
+        // Explicit mod-dir item def stored under canonical `assets/vat/items/...` is preserved and not shadowed.
+        assert pack.lookup_asset(raw26, "assets/vat/items/custom_mod.json") is .Some(v) && std.bytes.eq(v, explicit_mod)
+        assert pack.lookup_asset(raw26, "vat:items/custom_mod.json") is .None
         // Explicit assets-dir item def is preserved untouched.
         assert pack.lookup_asset(raw26, "assets/vat/items/custom_dir.json") is .Some(v) && std.bytes.eq(v, explicit_dir)
         // Item model wins over block model when both exist; block-only MCNT item falls back to block model.
@@ -9923,7 +10006,7 @@ test "cli_fuse_builds_per_namespace_block_atlases" {
         let cyan16: Vec<u8> = fuse_test_solid_png(16u32, 16u32, 20u8, 220u8, 220u8, 255u8)
         let mag16: Vec<u8> = fuse_test_solid_png(16u32, 16u32, 220u8, 20u8, 220u8, 255u8)
 
-        // Mod dir with its own assets/ (staged under legacy `<ns>:<rel>` keys).
+        // Mod dir with its own assets/ (staged under canonical `assets/<ns>/<rel>` keys).
         let mod_dir: str = pjoin(base, "hostmod")
         assert fs_mkdir_all(pjoin(mod_dir, "assets/hostmod/textures/block"))
         assert fs_write_text(
@@ -10011,11 +10094,11 @@ test "cli_fuse_builds_per_namespace_block_atlases" {
             && slice_to_str_lossy(gm).contains("assets/gamma/textures/block/from_clot.png")
         assert importer.load_atlas_page_rgba8(raw, "marrow/gamma/atlas_main.png").is_some()
 
-        // Mod-dir legacy `<ns>:<rel>` block PNGs also produce a scoped atlas with matching standalone VFS asset key.
+        // Mod-dir canonical `assets/<ns>/<rel>` block PNGs produce a scoped atlas with matching standalone VFS asset key.
         let .Some(hm_mf) = pack.lookup_asset(raw, "marrow/hostmod/atlas_manifest.json") else { assert false; return }
         let hm_str: str = slice_to_str_lossy(hm_mf)
         assert hm_str.contains("assets/hostmod/textures/block/brick.png")
-        assert hm_str.contains("\"path\":\"assets/hostmod/textures/block/tall.png\",\"width\":16,\"height\":384,\"asset\":\"hostmod:textures/block/tall.png\"")
+        assert hm_str.contains("\"path\":\"assets/hostmod/textures/block/tall.png\",\"width\":16,\"height\":384,\"asset\":\"assets/hostmod/textures/block/tall.png\"")
         assert importer.load_atlas_page_rgba8(raw, "marrow/hostmod/atlas_main.png").is_some()
 
         // Existing unscoped and prebuilt scoped manifests are preserved untouched.
@@ -10086,5 +10169,252 @@ test "cli_fuse_builds_per_namespace_block_atlases" {
                 assert false
             },
         }
+    }
+}
+
+priv fn fuse_test_shapeless_json(out_id: str) -> str {
+    "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:iron_ingot\"],\"result\":{\"id\":\"${out_id}\",\"count\":1}}"
+}
+
+priv fn fuse_test_mrcp2_first_output(mrcp: [u8], recipe_id: str) -> Option<u64> {
+    let want: u64 = datapack.id_hash(recipe_id)
+    let n: u32 = datapack.mrcp2_recipe_count(mrcp)
+    let i: u32 = 0u32
+    while i < n {
+        if datapack.mrcp2_recipe_at(mrcp, i) is .Some(rec) {
+            if rec.recipe_id_hash == want && rec.out_len > 0u16 {
+                if datapack.mrcp2_output_at(mrcp, rec.out_off) is .Some(ov) {
+                    return .Some(ov.id_hash)
+                }
+            }
+        }
+        i += 1u32
+    }
+    .None
+}
+
+test "cli_fuse_mod_dir_assets_canonical_beats_assets_dir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-asset-prec-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mod_dir: str = pjoin(base, "mod")
+        assert fs_mkdir_all(pjoin(mod_dir, "assets/demo/blockstates"))
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"demo\"\n    name: \"Demo\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        let mod_bs: str = "{\"variants\":{\"\":{\"model\":\"demo:block/override\"}}}"
+        let ext_bs: str = "{\"variants\":{\"\":{\"model\":\"demo:block/upstream\"}}}"
+        let ext_only: str = "{\"variants\":{\"\":{\"model\":\"demo:block/other\"}}}"
+        assert fs_write_text(pjoin(mod_dir, "assets/demo/blockstates/connector.json"), mod_bs)
+        assert fs_write_text(pjoin(mod_dir, "assets/flat.txt"), "flat-mod")
+
+        let ext_dir: str = pjoin(base, "ext")
+        assert fs_mkdir_all(pjoin(ext_dir, "assets/demo/blockstates"))
+        assert fs_write_text(pjoin(ext_dir, "assets/demo/blockstates/connector.json"), ext_bs)
+        assert fs_write_text(pjoin(ext_dir, "assets/demo/blockstates/other.json"), ext_only)
+        assert fs_write_text(pjoin(ext_dir, "assets/demo/flat.txt"), "flat-ext")
+
+        let extra: FuseExtraOptions = fuse_extra_opts_empty()
+        extra.assets_dirs.push(ext_dir)
+        let run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, extra)
+        assert run.summary.err.len() == 0u64
+        let raw: [u8] = run.summary.image.view_of()
+        assert_vfs_hashes_strictly_sorted(raw)
+        assert pack.lookup_asset(raw, "assets/demo/blockstates/connector.json") is .Some(v) && std.bytes.eq(v, mod_bs)
+        assert pack.lookup_asset(raw, "demo:blockstates/connector.json") is .None
+        assert pack.lookup_asset(raw, "assets/demo/blockstates/other.json") is .Some(o) && std.bytes.eq(o, ext_only)
+        assert pack.lookup_asset(raw, "assets/demo/flat.txt") is .Some(f) && std.bytes.eq(f, "flat-mod")
+        assert pack.lookup_asset(raw, "demo:flat.txt") is .None
+        assert pack.asset_count(raw) == 3u32
+    }
+}
+
+test "cli_fuse_recipe_beats_marrow_recipe_in_mrc2" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-recipe-prec-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mod_dir: str = pjoin(base, "mod")
+        assert fs_mkdir_all(mod_dir)
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"demo\"\n    name: \"Demo\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+
+        // dir_a: same-dir collision (`marrow_recipe/` sorts before `recipe/`),
+        // cross-dir `marrow_recipe/` shadowed by dir_b `recipe/`,
+        // `marrow_recipe/` shadowed by later `auto_clots` `recipe/`,
+        // plus first-wins among two `recipe/` and among two `marrow_recipe/`.
+        let dir_a: str = pjoin(base, "dir_a")
+        assert fs_mkdir_all(pjoin(dir_a, "data/demo/marrow_recipe"))
+        assert fs_mkdir_all(pjoin(dir_a, "data/demo/recipe"))
+        assert fs_write_text(pjoin(dir_a, "data/demo/marrow_recipe/same_dir.json"), fuse_test_shapeless_json("demo:stale_same"))
+        assert fs_write_text(pjoin(dir_a, "data/demo/recipe/same_dir.json"), fuse_test_shapeless_json("demo:win_same"))
+        assert fs_write_text(pjoin(dir_a, "data/demo/marrow_recipe/later_dir.json"), fuse_test_shapeless_json("demo:stale_later"))
+        assert fs_write_text(pjoin(dir_a, "data/demo/marrow_recipe/from_auto.json"), fuse_test_shapeless_json("demo:stale_auto"))
+        assert fs_write_text(pjoin(dir_a, "data/demo/recipe/dup_van.json"), fuse_test_shapeless_json("demo:van_first"))
+        assert fs_write_text(pjoin(dir_a, "data/demo/marrow_recipe/dup_mr.json"), fuse_test_shapeless_json("demo:mr_first"))
+
+        let dir_b: str = pjoin(base, "dir_b")
+        assert fs_mkdir_all(pjoin(dir_b, "data/demo/marrow_recipe"))
+        assert fs_mkdir_all(pjoin(dir_b, "data/demo/recipe"))
+        assert fs_write_text(pjoin(dir_b, "data/demo/recipe/later_dir.json"), fuse_test_shapeless_json("demo:win_later"))
+        assert fs_write_text(pjoin(dir_b, "data/demo/recipe/dup_van.json"), fuse_test_shapeless_json("demo:van_second"))
+        assert fs_write_text(pjoin(dir_b, "data/demo/marrow_recipe/dup_mr.json"), fuse_test_shapeless_json("demo:mr_second"))
+
+        // Earlier merged .clot carrying a pre-compiled MRC2 entry backed solely by marrow_recipe/.
+        let warns: Vec<str> = Vec.new<str>()
+        let loaded: [u64; 2] = [datapack.id_hash("minecraft"), datapack.id_hash("demo")]
+        let empty_mt: [u8; 0] = []
+        let stale_clot_json: str = fuse_test_shapeless_json("demo:stale_clot_mr")
+        let rc_old: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_26_4_1)
+        assert rc_old.add_json("demo:clot_promoted", stale_clot_json, loaded, empty_mt, mut warns)
+        let mr_old: Vec<u8> = rc_old.finish_with_tags(empty_mt)
+        let cb_old: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = cb_old.add_mod("demo", "0.1.0", 2u8, 0u64, 0u64)
+        cb_old.add_asset("data/demo/marrow_recipe/clot_promoted.json", stale_clot_json)
+        cb_old.set_section_bytes(pack.SECT_RECIPE_GRAPH, 1u32, mr_old.view_of())
+        let old_clot: str = pjoin(base, "old.clot")
+        assert fs_write_bytes(old_clot, pack.ClotBuilder.finish(move cb_old).view_of())
+
+        // Later auto_clot promoting `from_auto` (slot 4 only) and `clot_promoted` (slot 4 + slot 11).
+        let win_clot_json: str = fuse_test_shapeless_json("demo:win_clot_promoted")
+        let rc_auto: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_26_4_1)
+        assert rc_auto.add_json("demo:clot_promoted", win_clot_json, loaded, empty_mt, mut warns)
+        let mr_auto: Vec<u8> = rc_auto.finish_with_tags(empty_mt)
+        let cb_auto: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = cb_auto.add_mod("demo", "0.1.0", 2u8, 0u64, 0u64)
+        cb_auto.add_asset("data/demo/recipe/from_auto.json", fuse_test_shapeless_json("demo:win_auto"))
+        cb_auto.add_asset("data/demo/recipe/clot_promoted.json", win_clot_json)
+        cb_auto.set_section_bytes(pack.SECT_RECIPE_GRAPH, 1u32, mr_auto.view_of())
+        let auto_clot: str = pjoin(base, "auto.clot")
+        assert fs_write_bytes(auto_clot, pack.ClotBuilder.finish(move cb_auto).view_of())
+
+        let extra: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: [old_clot.clone()]
+            assets_dirs: [dir_a.clone(), dir_b.clone()]
+            upstream_dirs: Vec.new<str>()
+            auto_clots: [auto_clot.clone()]
+            no_export_content: false
+            no_vessel_patches: false
+        }
+        let run1: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, extra)
+        assert run1.summary.err.len() == 0u64
+        let s11: [u8] = pack.section_slice(run1.summary.image.view_of(), pack.SECT_RECIPE_GRAPH)
+        assert datapack.verify_mrcp2(s11)
+        assert datapack.mrcp2_recipe_count(s11) == 6u32
+        assert fuse_test_mrcp2_first_output(s11, "demo:same_dir") == .Some(datapack.id_hash("demo:win_same"))
+        assert fuse_test_mrcp2_first_output(s11, "demo:later_dir") == .Some(datapack.id_hash("demo:win_later"))
+        assert fuse_test_mrcp2_first_output(s11, "demo:from_auto") == .Some(datapack.id_hash("demo:win_auto"))
+        assert fuse_test_mrcp2_first_output(s11, "demo:clot_promoted") == .Some(datapack.id_hash("demo:win_clot_promoted"))
+        assert fuse_test_mrcp2_first_output(s11, "demo:dup_van") == .Some(datapack.id_hash("demo:van_first"))
+        assert fuse_test_mrcp2_first_output(s11, "demo:dup_mr") == .Some(datapack.id_hash("demo:mr_first"))
+
+        // Deterministic MRC2 bytes across repeated runs.
+        let extra2: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: [old_clot]
+            assets_dirs: [dir_a, dir_b]
+            upstream_dirs: Vec.new<str>()
+            auto_clots: [auto_clot]
+            no_export_content: false
+            no_vessel_patches: false
+        }
+        let run2: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, extra2)
+        assert run2.summary.err.len() == 0u64
+        assert std.bytes.eq(s11, pack.section_slice(run2.summary.image.view_of(), pack.SECT_RECIPE_GRAPH))
+    }
+}
+
+test "cli_fuse_merged_clot_seeds_compiled_slots_before_vfs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-slot-order-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let warns: Vec<str> = Vec.new<str>()
+        let loaded: [u64; 2] = [datapack.id_hash("minecraft"), datapack.id_hash("demo")]
+        let empty_mt: [u8; 0] = []
+
+        // Pre-compile MRC2 (output `demo:from_s11`) and MMDL (1 model + 1 blockstate).
+        let rc: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_26_4_1)
+        assert rc.add_json(
+            "demo:pre",
+            "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:iron_ingot\"],\"result\":{\"id\":\"demo:from_s11\",\"count\":1}}",
+            loaded,
+            empty_mt,
+            mut warns,
+        )
+        let mrcp: Vec<u8> = rc.finish_with_tags(empty_mt)
+
+        let mc: datapack.ModelCompiler = datapack.ModelCompiler.new()
+        assert mc.add_model_json("demo:block/box", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/box\"}}", mut warns)
+        assert mc.add_blockstate_json("demo:box", "{\"variants\":{\"\":{\"model\":\"demo:block/box\"}}}", mut warns)
+        let mmdl: Vec<u8> = mc.finish()
+
+        let png16: Vec<u8> = fuse_test_solid_png(16u32, 16u32, 90u8, 180u8, 90u8, 255u8)
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = cb1.add_mod("demo", "0.1.0", 2u8, 0u64, 0u64)
+        // Slot 4 carries a different output + a `#c:` tag ref for `demo:pre` to prove:
+        // (1) `demo:pre` is NOT re-staged/re-compiled over slot 11, and
+        // (2) `saw_c_tag_ref`, tag merging, and block PNG tracking still run on slot 4.
+        cb1.add_asset(
+            "data/demo/recipe/pre.json",
+            "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"#c:ingots/iron\"],\"result\":{\"id\":\"demo:from_vfs\",\"count\":1}}",
+        )
+        cb1.add_asset("assets/demo/models/block/box.json", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/vfs\"}}")
+        cb1.add_asset("assets/demo/blockstates/box.json", "{\"variants\":{\"\":{\"model\":\"demo:block/vfs\"}}}")
+        cb1.add_asset("assets/demo/textures/block/box.png", png16.view_of())
+        cb1.add_asset("data/demo/tags/item/parts.json", "{\"replace\":false,\"values\":[\"demo:a\"]}")
+        cb1.set_section_bytes(pack.SECT_RECIPE_GRAPH, 1u32, mrcp.view_of())
+        cb1.set_section_bytes(pack.SECT_MODELS_PACK, 2u32, mmdl.view_of())
+        let clot1_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb1)
+
+        // Direct stage check: slot 4 JSONs already present in slots 11..12 were not staged for recompilation.
+        let st: FuseAssetStage = fuse_stage_new(false)
+        let out_cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        assert fuse_stage_ingest_clot_bytes(mut st, mut out_cb, "c1.clot", clot1_bytes.view_of(), false) is .Ok { .. }
+        assert st.staged_recipes.len() == 0u64
+        assert st.staged_marrow_recipes.len() == 0u64
+        assert !st.has_dp_models
+        assert st.saw_c_tag_ref
+        assert st.block_png_buckets.len() == 1u64
+        assert st.staged_tags.len() == 1u64
+
+        // Full fuse with a second .clot sharing the tag still merges tags, emits c:* tags,
+        // packs the scoped block atlas, and preserves slot 11/12 counts and pre-compiled output.
+        let cb2: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = cb2.add_mod("demo2", "0.1.0", 2u8, 0u64, 0u64)
+        cb2.add_asset("data/demo/tags/item/parts.json", "{\"replace\":false,\"values\":[\"demo:b\"]}")
+        let clot1_path: str = pjoin(base, "c1.clot")
+        let clot2_path: str = pjoin(base, "c2.clot")
+        assert fs_write_bytes(clot1_path, clot1_bytes.view_of())
+        assert fs_write_bytes(clot2_path, pack.ClotBuilder.finish(move cb2).view_of())
+
+        let mod_dir: str = pjoin(base, "mod")
+        assert fs_mkdir_all(mod_dir)
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"demo\"\n    name: \"Demo\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        let extra: FuseExtraOptions = fuse_extra_opts_empty()
+        extra.merge_clots.push(clot1_path)
+        extra.merge_clots.push(clot2_path)
+        let run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, extra)
+        assert run.summary.err.len() == 0u64
+        let raw: [u8] = run.summary.image.view_of()
+        let s11: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+        let s12: [u8] = pack.section_slice(raw, pack.SECT_MODELS_PACK)
+        assert datapack.mrcp2_recipe_count(s11) == 1u32
+        assert fuse_test_mrcp2_first_output(s11, "demo:pre") == .Some(datapack.id_hash("demo:from_s11"))
+        assert datapack.mmdl_model_count(s12) == 1u32
+        assert datapack.mmdl_blockstate_count(s12) == 1u32
+        assert pack.lookup_asset(raw, "data/demo/tags/item/parts.json") is .Some(pt)
+            && std.bytes.eq(pt, "{\"values\":[\"demo:a\",\"demo:b\"]}")
+        assert pack.lookup_asset(raw, "data/c/tags/item/ingots/iron.json").is_some()
+        assert pack.lookup_asset(raw, "marrow/demo/atlas_manifest.json").is_some()
     }
 }

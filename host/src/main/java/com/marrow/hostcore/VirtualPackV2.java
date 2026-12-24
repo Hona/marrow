@@ -297,6 +297,7 @@ public final class VirtualPackV2 {
     private static final int MAX_REGISTRY_JSON_DEPTH = 128;
     private static final int MAX_MODEL_JSON_DEPTH = 64;
     private static final int MAX_MODEL_FLATTEN_DEPTH = 8;
+    private static final int MAX_EMPTY_PARENT_DEPTH = 4;
     private static final int MAX_MODEL_CACHE_ENTRIES = 16384;
     private static final String LOADER_NEOFORGE_COMPOSITE = "neoforge:composite";
     private static final String LOADER_NEOFORGE_FLUID_CONTAINER = "neoforge:fluid_container";
@@ -1589,6 +1590,7 @@ public final class VirtualPackV2 {
             }
             Map<String, Integer> tagFirstSlot = null;
             Map<String, List<Integer>> tagMultiSlots = null;
+            boolean hasModelFallbacks = false;
 
             for (int si = 0; si < MAX_SLOTS; si++) {
                 Slot s = snap[si];
@@ -1627,6 +1629,9 @@ public final class VirtualPackV2 {
                         }
                         clientNs.add(ns);
                         addPath(clientMap, ns, rel);
+                        if (!hasModelFallbacks && rel.startsWith(PFX_MODELS_FALLBACK)) {
+                            hasModelFallbacks = true;
+                        }
                     } else if (key.startsWith(PFX_DATA)) {
                         int sep = key.indexOf('/', PFX_DATA.length());
                         if (sep <= PFX_DATA.length()) {
@@ -1697,10 +1702,14 @@ public final class VirtualPackV2 {
                             }
                             clientNs.add(ns);
                             addPath(clientMap, ns, rel);
+                            if (!hasModelFallbacks && rel.startsWith(PFX_MODELS_FALLBACK)) {
+                                hasModelFallbacks = true;
+                            }
                         }
                     }
                 }
             }
+            pub.hasModelFallbacks = hasModelFallbacks ? 1 : -1;
 
             // Evaluate RegistryDataLoader JSON payloads against the winning slot (slot-0 precedence)
             // before synthesizing missing MCNT enchantments and generated item tags.
@@ -2119,7 +2128,7 @@ public final class VirtualPackV2 {
                         String dstKey = PFX_DATA + ns + "/" + dstRel;
                         byte[] payload = lookupExactAcrossSlots(snap, srcKey);
                         byte[] promoted = tryPromoteMarrowLootTableFor264(
-                            payload, knownItemIds, knownItemNamespaces, snap
+                            payload, mcVersion, knownItemIds, knownItemNamespaces, knownEntityIds, snap
                         );
                         if (promoted == null) {
                             continue;
@@ -3581,10 +3590,12 @@ public final class VirtualPackV2 {
 
     private static boolean isUnknownModItem(
         String id,
+        int mcVersion,
         Set<String> knownItemIds,
         Set<String> knownItemNamespaces
     ) {
-        if (id == null || id.isEmpty() || id.charAt(0) == '#' || knownItemIds == null || knownItemNamespaces == null) {
+        if (id == null || id.isEmpty() || id.charAt(0) == '#'
+            || knownItemIds == null || knownItemNamespaces == null || knownItemNamespaces.isEmpty()) {
             return false;
         }
         int colon = id.indexOf(':');
@@ -3592,7 +3603,12 @@ public final class VirtualPackV2 {
             return false;
         }
         String ns = id.substring(0, colon);
-        if (NS_MINECRAFT.equals(ns) || !knownItemNamespaces.contains(ns)) {
+        if (NS_MINECRAFT.equals(ns)) {
+            return false;
+        }
+        // Marrow is standalone on 26.4.1+: no external loader can register items outside MCNT,
+        // so items in unloaded non-minecraft namespaces are also unknown once MCNT items exist.
+        if (mcVersion < HostAbi.MC_26_4_1 && !knownItemNamespaces.contains(ns)) {
             return false;
         }
         return !knownItemIds.contains(id);
@@ -3673,7 +3689,9 @@ public final class VirtualPackV2 {
             return recipeSkipReason(root, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags);
         }
         if (kind == SD_KIND_LOOT_TABLE) {
-            String reason = lootValSkipReason(root, null, knownItemIds, knownItemNamespaces, 0);
+            String reason = lootValSkipReason(
+                root, null, false, mcVersion, knownItemIds, knownItemNamespaces, knownEntityIds, 0
+            );
             if (reason != null) {
                 return reason;
             }
@@ -3739,9 +3757,14 @@ public final class VirtualPackV2 {
         if (isNonMinecraftNamespaced(recipeType)) {
             return "unsupported recipe type '" + recipeType + "'";
         }
-        String[] singleFields = { "ingredient", "template", "base", "addition" };
+        boolean isBrewing = "minecraft:brewing".equals(normalizeResourceId(recipeType));
+        String[] singleFields = { "ingredient", "template", "base", "addition", "input", "material" };
         for (int i = 0; i < singleFields.length; i++) {
             String field = singleFields[i];
+            // 26.4.1 minecraft:brewing uses an object `input` (item + potion_contents), not an Ingredient.
+            if (isBrewing && "input".equals(field)) {
+                continue;
+            }
             String r = recipeIngredientSkipReason(root.get(field), field, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, 0);
             if (r != null) {
                 return r;
@@ -3772,7 +3795,7 @@ public final class VirtualPackV2 {
         JsonVal result = root.get("result");
         if (result instanceof JsonStr) {
             String resId = ((JsonStr) result).value;
-            if (isUnknownModItem(resId, knownItemIds, knownItemNamespaces)) {
+            if (isUnknownModItem(resId, mcVersion, knownItemIds, knownItemNamespaces)) {
                 return "result: references unregistered item '" + resId + "'";
             }
             return null;
@@ -3780,11 +3803,11 @@ public final class VirtualPackV2 {
         if (result instanceof JsonObj) {
             JsonObj resObj = (JsonObj) result;
             String resId = resObj.getString("id");
-            if (isUnknownModItem(resId, knownItemIds, knownItemNamespaces)) {
+            if (isUnknownModItem(resId, mcVersion, knownItemIds, knownItemNamespaces)) {
                 return "result.id: references unregistered item '" + resId + "'";
             }
             String resItem = resObj.getString("item");
-            if (isUnknownModItem(resItem, knownItemIds, knownItemNamespaces)) {
+            if (isUnknownModItem(resItem, mcVersion, knownItemIds, knownItemNamespaces)) {
                 return "result.item: references unregistered item '" + resItem + "'";
             }
             if (hasNonMinecraftMapKey(resObj.getObject("components"))) {
@@ -3817,7 +3840,7 @@ public final class VirtualPackV2 {
                 }
                 return null;
             }
-            if (isUnknownModItem(s, knownItemIds, knownItemNamespaces)) {
+            if (isUnknownModItem(s, mcVersion, knownItemIds, knownItemNamespaces)) {
                 return fieldPath + ": references unregistered item '" + s + "'";
             }
             return null;
@@ -3850,7 +3873,7 @@ public final class VirtualPackV2 {
                     return fieldPath + ": use \"#" + tag + "\" instead of {\"tag\": ...}";
                 }
             }
-            if (isUnknownModItem(item, knownItemIds, knownItemNamespaces)) {
+            if (isUnknownModItem(item, mcVersion, knownItemIds, knownItemNamespaces)) {
                 return fieldPath + ": references unregistered item '" + item + "'";
             }
             if (mcVersion >= HostAbi.MC_26_1_2 && isMissingModItemTag(tag, vfsItemTags)) {
@@ -3882,8 +3905,11 @@ public final class VirtualPackV2 {
     private static String lootValSkipReason(
         JsonVal val,
         String parentKey,
+        boolean inEntityPredicate,
+        int mcVersion,
         Set<String> knownItemIds,
         Set<String> knownItemNamespaces,
+        Set<String> knownEntityIds,
         int depth
     ) {
         if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
@@ -3892,7 +3918,10 @@ public final class VirtualPackV2 {
         if (val instanceof JsonArr) {
             JsonArr arr = (JsonArr) val;
             for (int i = 0; i < arr.items.size(); i++) {
-                String r = lootValSkipReason(arr.items.get(i), null, knownItemIds, knownItemNamespaces, depth + 1);
+                String r = lootValSkipReason(
+                    arr.items.get(i), null, false, mcVersion,
+                    knownItemIds, knownItemNamespaces, knownEntityIds, depth + 1
+                );
                 if (r != null) {
                     return r;
                 }
@@ -3902,7 +3931,21 @@ public final class VirtualPackV2 {
         if (val instanceof JsonObj) {
             JsonObj obj = (JsonObj) val;
             String type = obj.getString("type");
-            if (isNonMinecraftNamespaced(type)) {
+            if (inEntityPredicate) {
+                if (hasNonMinecraftMapKey(obj)) {
+                    return "uses non-vanilla entity predicate key";
+                }
+                String er = entityTypeValSkipReason(obj.get("type"), knownEntityIds);
+                if (er == null) {
+                    er = entityTypeValSkipReason(obj.get("minecraft:entity_type"), knownEntityIds);
+                }
+                if (er == null) {
+                    er = entityTypeValSkipReason(obj.get("entity_type"), knownEntityIds);
+                }
+                if (er != null) {
+                    return er;
+                }
+            } else if (isNonMinecraftNamespaced(type)) {
                 return "unsupported loot type '" + type + "'";
             }
             String cond = obj.getString("condition");
@@ -3921,9 +3964,9 @@ public final class VirtualPackV2 {
             if (isNonMinecraftNamespaced(ser)) {
                 return "unsupported loot serializer '" + ser + "'";
             }
-            if ("minecraft:item".equals(type) || "item".equals(type)) {
+            if (!inEntityPredicate && ("minecraft:item".equals(type) || "item".equals(type))) {
                 String name = obj.getString("name");
-                if (isUnknownModItem(name, knownItemIds, knownItemNamespaces)) {
+                if (isUnknownModItem(name, mcVersion, knownItemIds, knownItemNamespaces)) {
                     return "references unregistered item '" + name + "'";
                 }
             }
@@ -3931,6 +3974,8 @@ public final class VirtualPackV2 {
                 || hasNonMinecraftMapKey(obj.getObject("predicates"))) {
                 return "uses non-vanilla component or predicate key";
             }
+            String condOrType = !inEntityPredicate ? normalizeResourceId(type != null ? type : cond) : null;
+            boolean isEntityProps = "minecraft:entity_properties".equals(condOrType);
             boolean inComponentMap = isComponentOrPredicateMapKey(parentKey);
             for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
                 String k = e.getKey();
@@ -3939,7 +3984,11 @@ public final class VirtualPackV2 {
                 }
                 JsonVal child = e.getValue();
                 if (child instanceof JsonObj || child instanceof JsonArr) {
-                    String r = lootValSkipReason(child, k, knownItemIds, knownItemNamespaces, depth + 1);
+                    boolean childEntityPred = isEntityProps && "predicate".equals(k) && child instanceof JsonObj;
+                    String r = lootValSkipReason(
+                        child, k, childEntityPred, mcVersion,
+                        knownItemIds, knownItemNamespaces, knownEntityIds, depth + 1
+                    );
                     if (r != null) {
                         return r;
                     }
@@ -3962,11 +4011,11 @@ public final class VirtualPackV2 {
             JsonObj icon = display.getObject("icon");
             if (icon != null) {
                 String iconId = icon.getString("id");
-                if (isUnknownModItem(iconId, knownItemIds, knownItemNamespaces)) {
+                if (isUnknownModItem(iconId, mcVersion, knownItemIds, knownItemNamespaces)) {
                     return "display.icon: references unregistered item '" + iconId + "'";
                 }
                 String iconItem = icon.getString("item");
-                if (isUnknownModItem(iconItem, knownItemIds, knownItemNamespaces)) {
+                if (isUnknownModItem(iconItem, mcVersion, knownItemIds, knownItemNamespaces)) {
                     return "display.icon: references unregistered item '" + iconItem + "'";
                 }
                 if (hasNonMinecraftMapKey(icon.getObject("components"))) {
@@ -4144,7 +4193,7 @@ public final class VirtualPackV2 {
             }
             return null;
         }
-        if (isUnknownModItem(ref, knownItemIds, knownItemNamespaces)) {
+        if (isUnknownModItem(ref, mcVersion, knownItemIds, knownItemNamespaces)) {
             return "references unregistered item '" + ref + "'";
         }
         return null;
@@ -6370,8 +6419,10 @@ public final class VirtualPackV2 {
      */
     private static byte[] tryPromoteMarrowLootTableFor264(
         byte[] rawBytes,
+        int mcVersion,
         Set<String> knownItemIds,
         Set<String> knownItemNamespaces,
+        Set<String> knownEntityIds,
         Slot[] blockDefSlots
     ) {
         String text = decodeStrictUtf8(rawBytes);
@@ -6390,7 +6441,7 @@ public final class VirtualPackV2 {
         if (normalizeLootTableFor264(root, blockDefSlots, true, changed, 0) != null) {
             return null;
         }
-        if (lootValSkipReason(root, null, knownItemIds, knownItemNamespaces, 0) != null) {
+        if (lootValSkipReason(root, null, false, mcVersion, knownItemIds, knownItemNamespaces, knownEntityIds, 0) != null) {
             return null;
         }
         if (hasNonVanillaCopyComponents(root, 0)) {
@@ -6400,8 +6451,11 @@ public final class VirtualPackV2 {
     }
 
     private static boolean hasNonVanillaCopyComponents(JsonVal val, int depth) {
-        if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
+        if (val == null) {
             return false;
+        }
+        if (depth > MAX_REGISTRY_JSON_DEPTH) {
+            return true;
         }
         if (val instanceof JsonArr) {
             JsonArr arr = (JsonArr) val;
@@ -7458,6 +7512,8 @@ public final class VirtualPackV2 {
         final Object legacySoundsLock = new Object();
         volatile boolean legacySoundsReady;
         volatile boolean legacySoundsTruncated;
+        /** 0 = unknown (index not built yet), 1 = has models/marrow_fallback/, -1 = none. */
+        volatile int hasModelFallbacks;
         final Object modelEdgeLock = new Object();
         final Map<String, String> committedModelEdges = new HashMap<String, String>();
         final ConcurrentHashMap<LegacyCacheKey, LegacyTextureHit> legacyTextureCache =
@@ -10000,7 +10056,9 @@ public final class VirtualPackV2 {
             || path.startsWith(PFX_MODELS_FALLBACK)) {
             return raw;
         }
-        if (!mightNeedModelNormalization(raw, mcVersion)) {
+        if (!mightNeedModelNormalization(raw, mcVersion)
+            && !(containsAscii(raw, "parent")
+                && hasModelFallback(pub, namespace, path.substring(PFX_MODELS.length())))) {
             return raw;
         }
         ConcurrentHashMap<String, byte[]> cache = pub.modelCache;
@@ -10032,7 +10090,6 @@ public final class VirtualPackV2 {
     private static boolean mightNeedCustomModelRewrite(byte[] raw) {
         return containsAscii(raw, "loader")
             || containsAscii(raw, "children")
-            || containsAscii(raw, "nothing")
             || containsAscii(raw, PARENT_BUILTIN_ENTITY)
             || containsAscii(raw, PARENT_ITEM_TEMPLATE_SKULL)
             || containsAscii(raw, PARENT_NEOFORGE_BUCKET)
@@ -10093,6 +10150,83 @@ public final class VirtualPackV2 {
             || (hasChildren && !hasElements && hasNoParent);
     }
 
+    private static boolean hasModelFallback(PublishedSlots pub, String namespace, String rel) {
+        if (pub.hasModelFallbacks < 0) {
+            return false;
+        }
+        String fbRel = PFX_MODELS_FALLBACK + rel;
+        Slot[] snap = pub.slots;
+        return findExactSlot(snap, PFX_ASSETS + namespace + "/" + fbRel) != null
+            || findExactSlot(snap, namespace + ":" + fbRel) != null;
+    }
+
+    /**
+     * Returns {@code true} when {@code parentRef} resolves within {@link #MAX_EMPTY_PARENT_DEPTH}
+     * hops (cycle-safe) to a mounted VFS model with no {@code loader}, no non-empty
+     * {@code elements} or {@code children}, and no (or empty) {@code parent}.
+     */
+    private static boolean isEmptyVfsParentModel(Slot[] snap, String parentRef, boolean is26, String selfId) {
+        String[] visited = new String[MAX_EMPTY_PARENT_DEPTH + 1];
+        int visitedCount = 0;
+        if (selfId != null && !selfId.isEmpty()) {
+            visited[visitedCount++] = selfId;
+        }
+        String cur = parentRef;
+        for (int depth = 0; depth < MAX_EMPTY_PARENT_DEPTH; depth++) {
+            if (cur == null || cur.isEmpty() || !isSafeResourceRef(cur)) {
+                return false;
+            }
+            String norm = normalizeResourceId(cur);
+            if (norm == null || norm.isEmpty()) {
+                return false;
+            }
+            if (isEmptyParentRef(cur) || isEmptyParentRef(norm) || (is26 && PARENT_MC_BUILTIN_ENTITY.equals(norm))) {
+                return true;
+            }
+            for (int i = 0; i < visitedCount; i++) {
+                if (norm.equals(visited[i])) {
+                    return false;
+                }
+            }
+            visited[visitedCount++] = norm;
+            int colon = norm.indexOf(':');
+            if (colon <= 0 || colon + 1 >= norm.length()) {
+                return false;
+            }
+            String pNs = norm.substring(0, colon);
+            String pSub = norm.substring(colon + 1);
+            if (!isSafeNamespace(pNs) || !isSafePath(pSub) || pSub.startsWith("marrow_fallback/")) {
+                return false;
+            }
+            byte[] pRaw = lookupCanonicalAcrossSlots(snap, PFX_ASSETS + pNs + "/", pNs + ":", PFX_MODELS + pSub + SFX_JSON);
+            JsonObj pObj = parseJsonObj(pRaw);
+            if (pObj == null || pObj.get("loader") != null) {
+                return false;
+            }
+            JsonVal pElems = pObj.get("elements");
+            if (pElems != null && (!(pElems instanceof JsonArr) || !((JsonArr) pElems).items.isEmpty())) {
+                return false;
+            }
+            JsonObj pChildren = pObj.getObject("children");
+            if (pChildren != null && !pChildren.fields.isEmpty()) {
+                return false;
+            }
+            JsonVal nextParentVal = pObj.get("parent");
+            if (nextParentVal == null) {
+                return true;
+            }
+            if (!(nextParentVal instanceof JsonStr)) {
+                return false;
+            }
+            String nextParent = ((JsonStr) nextParentVal).value;
+            if (nextParent.isEmpty()) {
+                return true;
+            }
+            cur = nextParent;
+        }
+        return false;
+    }
+
     private static byte[] lookupValidModelFallback(Slot[] snap, String namespace, String rel) {
         byte[] fallback = lookupCanonicalAcrossSlots(
             snap,
@@ -10129,22 +10263,37 @@ public final class VirtualPackV2 {
         boolean hasNoParent = parent == null || parent.isEmpty();
         boolean isEmptyParent = isEmptyParentRef(parent) || (is26 && PARENT_MC_BUILTIN_ENTITY.equals(parent));
         boolean isNeoForgeBucketParent = PARENT_NEOFORGE_BUCKET.equals(parent);
-        boolean hasElements = root.getArray("elements") != null;
+        JsonArr elementsArr = root.getArray("elements");
+        boolean hasElements = elementsArr != null;
+        boolean hasNonEmptyElements = elementsArr != null && !elementsArr.items.isEmpty();
         boolean hasChildren = root.getObject("children") != null;
+        boolean needsFallback = hasCustomLoader
+            || isEmptyParent
+            || isNeoForgeBucketParent
+            || (hasChildren && !hasElements && hasNoParent);
+
+        byte[] fallback = null;
+        if (!needsFallback && !hasNonEmptyElements && !hasNoParent && pub.hasModelFallbacks >= 0) {
+            fallback = lookupValidModelFallback(snap, namespace, rel);
+            if (fallback != null) {
+                String selfId = namespace + ":" + rel.substring(0, rel.length() - SFX_JSON.length());
+                if (isEmptyVfsParentModel(snap, parent, is26, selfId)) {
+                    isEmptyParent = true;
+                    needsFallback = true;
+                }
+            }
+        }
         boolean hasGeometryParent = !hasNoParent
             && !isEmptyParent
             && !isNeoForgeBucketParent
             && !PARENT_BLOCK_BASE.equals(parent)
             && !PARENT_MC_BLOCK_BASE.equals(parent);
 
-        boolean needsFallback = hasCustomLoader
-            || isEmptyParent
-            || isNeoForgeBucketParent
-            || (hasChildren && !hasElements && hasNoParent);
-
         // 1. Prefer explicit marrow_fallback JSON whenever present in the mounted VFS.
         if (needsFallback) {
-            byte[] fallback = lookupValidModelFallback(snap, namespace, rel);
+            if (fallback == null) {
+                fallback = lookupValidModelFallback(snap, namespace, rel);
+            }
             if (fallback != null) {
                 return is26
                     ? applyModel26PostPassToBytes(pub, namespace, rel, fallback, outBlockAtlasItems)
@@ -10463,6 +10612,16 @@ public final class VirtualPackV2 {
             if (fallback != null) {
                 outFromFallback[0] = true;
                 return parseJsonObj(fallback);
+            }
+        } else {
+            JsonArr elems = obj.getArray("elements");
+            String parent = obj.getString("parent");
+            if ((elems == null || elems.items.isEmpty()) && parent != null && !parent.isEmpty()) {
+                byte[] fallback = lookupValidModelFallback(snap, ns, sub + SFX_JSON);
+                if (fallback != null && isEmptyVfsParentModel(snap, parent, true, ns + ":" + sub)) {
+                    outFromFallback[0] = true;
+                    return parseJsonObj(fallback);
+                }
             }
         }
         outFromFallback[0] = false;
@@ -11437,7 +11596,9 @@ public final class VirtualPackV2 {
             String ns = nsEntry.getKey();
             String dirPrefix = PFX_ASSETS + ns + "/";
             String colonPrefix = ns + ":";
-            for (String rel : nsEntry.getValue()) {
+            TreeSet<String> nsRels = nsEntry.getValue();
+            boolean anyFallbacks = pub.hasModelFallbacks >= 0;
+            for (String rel : nsRels) {
                 if (!rel.endsWith(SFX_JSON) || rel.startsWith(PFX_MODELS_FALLBACK)) {
                     continue;
                 }
@@ -11452,12 +11613,14 @@ public final class VirtualPackV2 {
                 }
                 boolean hasEsc = containsAscii(raw, "\\/") || containsAscii(raw, "\\u");
                 if (isBlock) {
-                    if (!hasEsc && !containsAscii(raw, PFX_SPRITE_ITEM) && !mightNeedCustomModelRewrite(raw)) {
+                    if (!hasEsc && !containsAscii(raw, PFX_SPRITE_ITEM) && !mightNeedCustomModelRewrite(raw)
+                        && !(anyFallbacks && nsRels.contains(PFX_MODELS_FALLBACK + rel.substring(PFX_MODELS.length())))) {
                         continue;
                     }
                 } else {
                     if (!hasEsc && (!containsAscii(raw, PFX_SPRITE_ITEM) || !containsAscii(raw, PFX_SPRITE_BLOCK))
-                        && !mightNeedCustomModelRewrite(raw)) {
+                        && !mightNeedCustomModelRewrite(raw)
+                        && !(anyFallbacks && nsRels.contains(PFX_MODELS_FALLBACK + rel.substring(PFX_MODELS.length())))) {
                         continue;
                     }
                 }

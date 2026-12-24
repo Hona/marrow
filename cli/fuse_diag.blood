@@ -305,12 +305,17 @@ priv fn fuse_validate_recipe_json(pack_path: str, raw: [u8], mc_code: u32) -> Ve
         return out
     }
 
-    let single_fields: [str; 4] = ["ingredient", "template", "base", "addition"]
+    let is_brewing: bool = rtype == "minecraft:brewing" || rtype == "brewing"
+    let single_fields: [str; 6] = ["ingredient", "template", "base", "addition", "input", "material"]
     let fi: u64 = 0u64
-    while fi < 4u64 {
+    while fi < single_fields.len() {
         let fname: str = single_fields[fi]
-        if root.get(fname) is .Some(fn_node) {
-            fuse_check_recipe_ingredient_26(fn_node, fname, pack_path, mut out, 0u64)
+        // 26.4.1 `minecraft:brewing` uses an object `input` (`{"item": ..., "potion_contents": ...}`),
+        // not a flat crafting `Ingredient`.
+        if !(is_brewing && fname == "input") {
+            if root.get(fname) is .Some(fn_node) {
+                fuse_check_recipe_ingredient_26(fn_node, fname, pack_path, mut out, 0u64)
+            }
         }
         fi += 1u64
     }
@@ -970,6 +975,21 @@ test "cli_fuse_recipe_and_tag_validation_164" {
 
     let d_pl: Vec<FuseDataDiag> = fuse_validate_recipe_json("data/demo/recipes/old.json", ok_r, wire.MC_26_4_1)
     assert d_pl.len() == 1u64 && d_pl[0u64].is_error && d_pl[0u64].reason.contains("recipe/")
+
+    // crafting_transmute validates `input` and `material` as 26.4.1 ingredients and accepts `result.id`.
+    let ok_tx: str = "{\"type\":\"minecraft:crafting_transmute\",\"group\":\"shulker_box_dye\",\"input\":\"#minecraft:shulker_boxes\",\"material\":\"minecraft:black_dye\",\"result\":{\"id\":\"minecraft:black_shulker_box\"}}"
+    assert fuse_validate_recipe_json("data/demo/recipe/tx_ok.json", ok_tx, wire.MC_26_4_1).len() == 0u64
+    let bad_tx: str = "{\"type\":\"minecraft:crafting_transmute\",\"input\":{\"tag\":\"minecraft:shulker_boxes\"},\"material\":{\"item\":\"minecraft:black_dye\"},\"result\":{\"id\":\"minecraft:black_shulker_box\"}}"
+    let d_tx: Vec<FuseDataDiag> = fuse_validate_recipe_json("data/demo/recipe/tx_bad.json", bad_tx, wire.MC_26_4_1)
+    assert d_tx.len() == 2u64
+    assert d_tx[0u64].is_error
+    assert d_tx[0u64].reason == "input: use \"#minecraft:shulker_boxes\" instead of {\"tag\": ...}"
+    assert d_tx[1u64].is_error
+    assert d_tx[1u64].reason == "material: use \"minecraft:black_dye\" instead of {\"item\": ...}"
+
+    // 26.4.1 minecraft:brewing keeps its object `input` schema without a legacy-ingredient error.
+    let ok_brew: str = "{\"type\":\"minecraft:brewing\",\"input\":{\"item\":\"minecraft:lingering_potion\",\"potion_contents\":{\"potions\":\"minecraft:awkward\"}},\"reagent\":{\"item\":\"minecraft:blaze_powder\"},\"output\":{\"id\":\"minecraft:lingering_potion\"}}"
+    assert fuse_validate_recipe_json("data/demo/recipe/brew_ok.json", ok_brew, wire.MC_26_4_1).len() == 0u64
 
     // marrow_recipe/ is ignored by vanilla recipe checks.
     assert fuse_validate_recipe_json("data/demo/marrow_recipe/x.json", bad_item, wire.MC_26_4_1).len() == 0u64
