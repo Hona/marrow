@@ -130,15 +130,29 @@ public final class AudioBridgeCodec {
         return clampGain(streamGain) * vol;
     }
 
+    /** Clamps a finite stream spread to {@code [0.0, MAX_SPREAD]}; returns {@code 0.0f} if non-finite. */
+    public static float clampSpread(float spread) {
+        if (!Float.isFinite(spread) || spread <= 0.0f) {
+            return 0.0f;
+        }
+        return Math.min(spread, MAX_SPREAD);
+    }
+
     /**
      * Computes the {@code AL_SOURCE_RADIUS} that makes a source {@code distance} away span
      * {@code spread} degrees. OpenAL Soft spreads a source over {@code 2 * asin(radius / distance)}.
+     * Always returns a finite, non-negative {@code float}.
      */
     public static float spreadRadius(float spread, double distance) {
-        if (!Float.isFinite(spread) || spread <= 0.0f || !Double.isFinite(distance)) {
+        float clamped = clampSpread(spread);
+        if (clamped <= 0.0f || !Double.isFinite(distance) || distance <= 0.0) {
             return 0.0f;
         }
-        return (float) (distance * Math.sin(Math.toRadians(Math.min(spread, MAX_SPREAD) * 0.5)));
+        double radius = distance * Math.sin(Math.toRadians(clamped * 0.5));
+        if (!Double.isFinite(radius) || radius <= 0.0) {
+            return 0.0f;
+        }
+        return radius >= Float.MAX_VALUE ? Float.MAX_VALUE : (float) radius;
     }
 
     /** Encodes a {@code MAM1_OP_STREAM_PROGRESS} record ({@code 20 B}) into {@code dst}. */
@@ -257,7 +271,7 @@ public final class AudioBridgeCodec {
                     yield null;
                 }
                 yield new Command(op, sid, 0.0, 0.0, 0.0, 1.0f, true,
-                    Math.max(0.0f, Math.min(MAX_SPREAD, spread)), null, "");
+                    clampSpread(spread), null, "");
             }
             case MAU1_OP_STREAM_WRITE -> {
                 if (len < 16) {

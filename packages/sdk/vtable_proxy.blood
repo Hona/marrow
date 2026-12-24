@@ -5153,7 +5153,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if st.audio.streams[idx].owner_slot != owner {
                 return false
             }
-            st.audio.streams[idx].spread = std.f32.max(0.0f32, std.f32.min(AUDIO_MAX_SPREAD, degrees))
+            let clamped: f32 = if degrees <= 0.0f32 { 0.0f32 } else if degrees > AUDIO_MAX_SPREAD { AUDIO_MAX_SPREAD } else { degrees }
+            st.audio.streams[idx].spread = clamped
             true
         })
     }
@@ -5328,8 +5329,8 @@ pub fn sim_audio_stream_placement(
     })
 }
 
-/// Returns the width in degrees of simulated stream `stream`, or `.None` if not open.
-pub fn sim_audio_stream_width(s: std.sync.Shared<std.sync.Mutex<SimState>>, stream: u32) -> Option<f32> {
+/// Returns the spread in degrees of simulated stream `stream`, or `.None` if not open.
+pub fn sim_audio_stream_spread(s: std.sync.Shared<std.sync.Mutex<SimState>>, stream: u32) -> Option<f32> {
     std.sync.Shared.with_mutex<SimState, Option<f32>>(s, |mut st: SimState| -> Option<f32> {
         let .Some(idx) = sim_audio_find_stream(st.audio, stream) else {
             return .None

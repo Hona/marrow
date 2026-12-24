@@ -2500,16 +2500,24 @@ test "sim_host audio streams and mic capture enforce ownership, bounds, and inde
         let inf32: f32 = std.f32.from_bits(0x7F80_0000u32)
         assert !Audio.stream_place(s1, Vec3d { x: nan64, y: 0.0f64, z: 0.0f64 }, 1.0f32, true)
         assert !Audio.stream_place(s1, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, inf32, true)
-        assert (sim_audio_stream_width(s, s1) ?? -1.0f32) == 0.0f32
-        assert Audio.stream_spread(s1, -5.0f32) && (sim_audio_stream_width(s, s1) ?? -1.0f32) == 0.0f32
-        assert Audio.stream_spread(s1, 400.0f32) && (sim_audio_stream_width(s, s1) ?? -1.0f32) == AUDIO_MAX_SPREAD
-        assert Audio.stream_spread(s1, 120.0f32) && !Audio.stream_spread(s1, inf32) && !Audio.stream_spread(s1 + 1u32, 10.0f32)
+        let nan32: f32 = std.f32.from_bits(0x7FC0_0000u32)
+        let ninf32: f32 = std.f32.from_bits(0xFF80_0000u32)
+        let nzero32: f32 = std.f32.from_bits(0x8000_0000u32)
+        assert (sim_audio_stream_spread(s, s1) ?? -1.0f32) == 0.0f32
+        assert Audio.stream_spread(s1, -5.0f32) && std.f32.to_bits(sim_audio_stream_spread(s, s1) ?? -1.0f32) == 0u32
+        assert Audio.stream_spread(s1, nzero32) && std.f32.to_bits(sim_audio_stream_spread(s, s1) ?? -1.0f32) == 0u32
+        assert Audio.stream_spread(s1, 400.0f32) && (sim_audio_stream_spread(s, s1) ?? -1.0f32) == AUDIO_MAX_SPREAD
+        assert Audio.stream_spread(s1, 120.0f32)
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.audio.last_error = 0i32 })
+        assert !Audio.stream_spread(s1, inf32) && !Audio.stream_spread(s1, ninf32) && !Audio.stream_spread(s1, nan32)
+        assert std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 { st.audio.last_error }) == abi_vtable.SVC_ERR_BAD_ARG
+        assert !Audio.stream_spread(s1 + 1u32, 10.0f32) && (sim_audio_stream_spread(s, s1) ?? -1.0f32) == 120.0f32
 
-        // Another mod cannot write, place, query, or close s1.
+        // Another mod cannot write, place, spread, query, or close s1.
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 2u16 })
         assert Audio.stream_write(s1, pcm) == 0u32
         assert !Audio.stream_place(s1, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 0.5f32, true)
-        assert !Audio.stream_spread(s1, 10.0f32) && (sim_audio_stream_width(s, s1) ?? -1.0f32) == 120.0f32
+        assert !Audio.stream_spread(s1, 10.0f32) && (sim_audio_stream_spread(s, s1) ?? -1.0f32) == 120.0f32
         assert Audio.stream_queued(s1) == 0u32
         Audio.stream_close(s1)
 
@@ -2546,6 +2554,7 @@ test "sim_host audio streams and mic capture enforce ownership, bounds, and inde
 
         sim_audio_close_slot(s, 1u32)
         assert Audio.stream_queued(s1) == 0u32
+        assert sim_audio_stream_spread(s, s1) is .None
         assert Mic.mic_state() == MIC_CLOSED
 
         // Headless mode refuses capture and hides devices.

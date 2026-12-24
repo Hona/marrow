@@ -128,7 +128,7 @@ Every mod crosses two capability firewalls:
 | `10` | `Data` | 5 | `.WorldRead`, `.Assets`, `.Gen`, or `.Machine` | Common |
 | `11` | `InputWrite` | 3 | `.InputWrite` | Client |
 | `12` | `MenuWrite` | 4 | `.MenuWrite` | Client |
-| `13` | `Audio` | 5 | `.Audio` | Client |
+| `13` | `Audio` | 6 | `.Audio` | Client |
 | `14` | `Mic` | 5 | `.Mic` | Client |
 
 - **No silent defaults:** Service traits have no silent fallback bodies; denied or broken `.bmod` calls fail loudly via `VtableInvoker.on_error`.

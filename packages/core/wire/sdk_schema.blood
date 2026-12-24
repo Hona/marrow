@@ -763,6 +763,10 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
     assert sdk_schema_hash_prefix(schema, p200) == .Some(0x0779_CE30_8668_042Au64)
     assert sdk_schema_is_compat_prefix_63(schema, p200, 0x0779_CE30_8668_042Au64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_abi_v4_prefix(schema, p200, 0x0779_CE30_8668_042Au64)
+    let p206: [u32; 15] = [17u32, 12u32, 3u32, 4u32, 4u32, 50u32, 25u32, 34u32, 30u32, 5u32, 5u32, 3u32, 4u32, 5u32, 5u32]
+    assert sdk_schema_hash_prefix(schema, p206) == .Some(0xF774_DC41_F9F4_0B9Du64)
+    assert sdk_schema_is_compat_prefix_63(schema, p206, 0xF774_DC41_F9F4_0B9Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p206, 0xF774_DC41_F9F4_0B9Du64)
     assert sdk_schema_is_compat_prefix_63(schema, p153, 0x8609_CD48_96C8_48AFu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p169, 0xADA5_1886_094E_9D5Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p174, 0xB0DC_C11B_2FC9_317Au64 & 0x7FFF_FFFF_FFFF_FFFFu64)

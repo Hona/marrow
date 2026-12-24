@@ -1,7 +1,7 @@
 namespace runtime
 
 // Off-heap client-only streamed audio playback and microphone capture bridge:
-// - `MAU1` (Blood -> Java): stream open/write/place/close, mic open/close, close-all.
+// - `MAU1` (Blood -> Java): stream open/write/place/spread/close, mic open/close, close-all.
 // - `MAM1` (Java -> Blood): monotonic stream playback progress, mic state, mic PCM,
 //   enumerated capture device names, and world-close reset.
 //
@@ -355,7 +355,13 @@ pub fn rt_audio_stream_spread(mut b: HostBridge, mod_slot: u32, stream: u32, deg
     if b.audio.streams[idx].owner_slot != mod_slot {
         return .Ok(false)
     }
-    let clamped: f32 = std.f32.max(0.0f32, std.f32.min(marrow.AUDIO_MAX_SPREAD, degrees))
+    let clamped: f32 = if degrees <= 0.0f32 {
+        0.0f32
+    } else if degrees > marrow.AUDIO_MAX_SPREAD {
+        marrow.AUDIO_MAX_SPREAD
+    } else {
+        degrees
+    }
     if clamped != b.audio.streams[idx].spread {
         b.audio.streams[idx].spread = clamped
         b.audio.streams[idx].spread_dirty = true
@@ -778,6 +784,7 @@ priv fn rt_audio_has_pending(st: AudioBridgeState) -> bool {
     while i < st.streams.len() {
         if !st.streams[i].open_sent
             || st.streams[i].place_dirty
+            || st.streams[i].spread_dirty
             || st.streams[i].unsent_off < st.streams[i].unsent_pcm.len()
         {
             return true

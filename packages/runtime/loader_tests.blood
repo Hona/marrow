@@ -663,6 +663,11 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         }
         assert total_ops == 207u32
 
+        // Contiguous Audio opcodes through OP_AUDIO_STREAM_SPREAD (0x0D06) and bounds check at 0x0D07.
+        let au_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_AUDIO)
+        assert required_cap_for_op(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_SPREAD) == au_bit
+        assert required_cap_for_op(abi_vtable.SVC_AUDIO, 0x0D07u32) == 0u64
+
         // Contiguous Ui opcodes through OP_UI_MENU_ITEM_TEXT (0x0532) and bounds check at 0x0533.
         let ui_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_UI)
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_CLIENT_MESSAGE_NEXT) == ui_bit
@@ -11317,19 +11322,24 @@ test "issue_192_audio_and_mic_vtable_ownership_bounds_and_lifecycle" {
         let empty: [u8; 0] = []
         let u32_out: [u8; 4] = [0u8; 4]
         let bool_out: [u8; 1] = [0u8; 1]
+        let spread_req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut spread_req, 0u64, 1u32)
+        wire.put_f32_le(mut spread_req, 4u64, 60.0f32)
         assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_nocap, marrow.OP_AUDIO_STREAM_OPEN, empty, mut u32_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_nocap, marrow.OP_AUDIO_STREAM_SPREAD, spread_req, mut bool_out) == abi_vtable.SVC_ERR_DENIED
         assert lt_raw_mrt_call(abi_vtable.SVC_MIC, slot_nocap, marrow.OP_MIC_STATE, empty, mut u32_out) == abi_vtable.SVC_ERR_DENIED
 
         let b_srv: HostBridge = rt_slot_take<HostBridge>(bh)
         b_srv.is_server_hook = true
         rt_slot_put<HostBridge>(bh, move b_srv)
         assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_a, marrow.OP_AUDIO_STREAM_OPEN, empty, mut u32_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_a, marrow.OP_AUDIO_STREAM_SPREAD, spread_req, mut bool_out) == abi_vtable.SVC_ERR_DENIED
         assert lt_raw_mrt_call(abi_vtable.SVC_MIC, slot_a, marrow.OP_MIC_STATE, empty, mut u32_out) == abi_vtable.SVC_ERR_DENIED
         let b_cli: HostBridge = rt_slot_take<HostBridge>(bh)
         b_cli.is_server_hook = false
         rt_slot_put<HostBridge>(bh, move b_cli)
 
-        // 2. Non-finite stream_place returns SVC_ERR_BAD_ARG.
+        // 2. Non-finite stream_place and stream_spread return SVC_ERR_BAD_ARG.
         let bad_place: [u8; 36] = [0u8; 36]
         wire.put_u32_le(mut bad_place, 0u64, 1u32)
         wire.put_f64_le(mut bad_place, 4u64, std.f64.from_bits(0x7FF8_0000_0000_0000u64))
@@ -11337,6 +11347,15 @@ test "issue_192_audio_and_mic_vtable_ownership_bounds_and_lifecycle" {
         wire.put_f64_le(mut bad_place, 4u64, 0.0f64)
         wire.put_f32_le(mut bad_place, 28u64, std.f32.from_bits(0x7F80_0000u32))
         assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_a, marrow.OP_AUDIO_STREAM_PLACE, bad_place, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
+        let empty_out: [u8; 0] = []
+        assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_a, marrow.OP_AUDIO_STREAM_SPREAD, empty, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_a, marrow.OP_AUDIO_STREAM_SPREAD, spread_req, mut empty_out) == abi_vtable.SVC_ERR_TOO_SMALL
+        wire.put_f32_le(mut spread_req, 4u64, std.f32.from_bits(0x7FC0_0000u32))
+        assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_a, marrow.OP_AUDIO_STREAM_SPREAD, spread_req, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_f32_le(mut spread_req, 4u64, std.f32.from_bits(0x7F80_0000u32))
+        assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_a, marrow.OP_AUDIO_STREAM_SPREAD, spread_req, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_f32_le(mut spread_req, 4u64, std.f32.from_bits(0xFF80_0000u32))
+        assert lt_raw_mrt_call(abi_vtable.SVC_AUDIO, slot_a, marrow.OP_AUDIO_STREAM_SPREAD, spread_req, mut bool_out) == abi_vtable.SVC_ERR_BAD_ARG
 
         // 3. Stream ownership, gain clamping, MAU1 flush, and MAM1 monotonic progress.
         let sa: u32 = 0u32
@@ -11377,6 +11396,26 @@ test "issue_192_audio_and_mic_vtable_ownership_bounds_and_lifecycle" {
         assert dual_ring_pop(ac_addr, mut rbuf) == 24i64
         assert wire.get_u32_le(rbuf, 4u64) == MAU1_OP_STREAM_WRITE && wire.get_u32_le(rbuf, 12u64) == 4u32
         assert marrow.pcm_u16_to_i16(wire.get_u16_le(rbuf, 22u64)) == -32768i16
+
+        // Standalone stream_spread updates flush without any other pending audio command,
+        // clamp negatives to +0.0, and skip redundant updates.
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Audio = marrow.BmodAudioLayer(ctx_a) } {
+                assert marrow.Audio.stream_spread(sa, -5.0f32)
+            }
+        }
+        let b_sp: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_flush_pending_audio(mut b_sp) == 1u64
+        assert rt_audio_stream_spread(mut b_sp, slot_a, sa, std.f32.from_bits(0x8000_0000u32)) == .Ok(true)
+        assert rt_flush_pending_audio(mut b_sp) == 0u64
+        assert rt_audio_stream_spread(mut b_sp, slot_a, sa, 120.0f32) == .Ok(true)
+        assert rt_flush_pending_audio(mut b_sp) == 1u64
+        rt_slot_put<HostBridge>(bh, move b_sp)
+        assert dual_ring_pop(ac_addr, mut rbuf) == 16i64
+        assert wire.get_u32_le(rbuf, 4u64) == MAU1_OP_STREAM_SPREAD && wire.get_u32_le(rbuf, 8u64) == sa
+        assert wire.get_u32_le(rbuf, 12u64) == 0u32
+        assert dual_ring_pop(ac_addr, mut rbuf) == 16i64
+        assert wire.get_u32_le(rbuf, 4u64) == MAU1_OP_STREAM_SPREAD && wire.get_f32_le(rbuf, 12u64) == 120.0f32
 
         // Push MAM1_OP_STREAM_PROGRESS (3 of 4 played) and MAM1_OP_MIC_DEVICES.
         let prog: [u8; 20] = [0u8; 20]
@@ -11460,6 +11499,10 @@ test "issue_192_audio_and_mic_vtable_ownership_bounds_and_lifecycle" {
         clear_bridge_input_write_range(slot_a, 1u32)
         let b_qa: HostBridge = rt_slot_take<HostBridge>(bh)
         assert b_qa.audio.streams.len() == 0u64
+        assert rt_audio_stream_spread(mut b_qa, slot_a, sa, 60.0f32) == .Ok(false)
+        let sa_new: u32 = rt_audio_stream_open(mut b_qa, slot_a)
+        assert sa_new != 0u32 && b_qa.audio.streams[0u64].spread == 0.0f32 && !b_qa.audio.streams[0u64].spread_dirty
+        assert rt_audio_stream_close(mut b_qa, slot_a, sa_new)
         assert b_qa.audio.mic_hold_count == 1u32
         assert b_qa.audio.mic_state == marrow.MIC_LIVE
         assert rt_flush_pending_audio(mut b_qa) == 1u64

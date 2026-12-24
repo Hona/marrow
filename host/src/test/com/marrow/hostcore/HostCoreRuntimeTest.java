@@ -2125,19 +2125,43 @@ public final class HostCoreRuntimeTest {
             AudioBridgeCodec.putLe64(badPlace, 12, Double.doubleToRawLongBits(Double.NaN));
             check(AudioBridgeCodec.decodeCommand(badPlace, 44) == null, "MAU1 place rejects NaN");
 
-            byte[] spread = new byte[16];
+            byte[] spread = new byte[20];
             AudioBridgeCodec.putLe32(spread, 0, AudioBridgeCodec.MAU1_MAGIC);
             AudioBridgeCodec.putLe32(spread, 4, AudioBridgeCodec.MAU1_OP_STREAM_SPREAD);
             AudioBridgeCodec.putLe32(spread, 8, 9);
             AudioBridgeCodec.putLe32(spread, 12, Float.floatToRawIntBits(500.0f));
             AudioBridgeCodec.Command wide = AudioBridgeCodec.decodeCommand(spread, 16);
-            check(wide != null && wide.streamId() == 9 && wide.spread() == AudioBridgeCodec.MAX_SPREAD, "MAU1 spread clamps");
+            check(wide != null && wide.streamId() == 9 && wide.spread() == AudioBridgeCodec.MAX_SPREAD, "MAU1 spread clamps high");
+            AudioBridgeCodec.putLe32(spread, 12, Float.floatToRawIntBits(-10.0f));
+            AudioBridgeCodec.Command negSpread = AudioBridgeCodec.decodeCommand(spread, 16);
+            check(negSpread != null && Float.floatToRawIntBits(negSpread.spread()) == 0, "MAU1 spread clamps negative to +0.0");
+            AudioBridgeCodec.putLe32(spread, 12, Float.floatToRawIntBits(-0.0f));
+            AudioBridgeCodec.Command negZero = AudioBridgeCodec.decodeCommand(spread, 16);
+            check(negZero != null && Float.floatToRawIntBits(negZero.spread()) == 0, "MAU1 spread normalizes -0.0 to +0.0");
             check(AudioBridgeCodec.decodeCommand(spread, 12) == null, "MAU1 spread rejects a short record");
+            check(AudioBridgeCodec.decodeCommand(spread, 20) == null, "MAU1 spread rejects a long record");
+            AudioBridgeCodec.putLe32(spread, 8, 0);
+            check(AudioBridgeCodec.decodeCommand(spread, 16) == null, "MAU1 spread rejects streamId 0");
+            AudioBridgeCodec.putLe32(spread, 8, 9);
             AudioBridgeCodec.putLe32(spread, 12, Float.floatToRawIntBits(Float.NaN));
             check(AudioBridgeCodec.decodeCommand(spread, 16) == null, "MAU1 spread rejects NaN");
+            AudioBridgeCodec.putLe32(spread, 12, Float.floatToRawIntBits(Float.POSITIVE_INFINITY));
+            check(AudioBridgeCodec.decodeCommand(spread, 16) == null, "MAU1 spread rejects +Inf");
+            AudioBridgeCodec.putLe32(spread, 12, Float.floatToRawIntBits(Float.NEGATIVE_INFINITY));
+            check(AudioBridgeCodec.decodeCommand(spread, 16) == null, "MAU1 spread rejects -Inf");
             check(AudioBridgeCodec.spreadRadius(0.0f, 5.0) == 0.0f, "no spread is a point");
+            check(AudioBridgeCodec.spreadRadius(-10.0f, 5.0) == 0.0f, "negative spread is a point");
+            check(AudioBridgeCodec.spreadRadius(Float.NaN, 5.0) == 0.0f, "NaN spread is a point");
+            check(AudioBridgeCodec.spreadRadius(Float.POSITIVE_INFINITY, 5.0) == 0.0f, "+Inf spread is a point");
+            check(AudioBridgeCodec.spreadRadius(Float.NEGATIVE_INFINITY, 5.0) == 0.0f, "-Inf spread is a point");
+            check(AudioBridgeCodec.spreadRadius(120.0f, 0.0) == 0.0f, "zero distance is zero radius");
+            check(AudioBridgeCodec.spreadRadius(120.0f, -5.0) == 0.0f, "negative distance is zero radius");
+            check(AudioBridgeCodec.spreadRadius(120.0f, Double.NaN) == 0.0f, "NaN distance is zero radius");
+            check(AudioBridgeCodec.spreadRadius(120.0f, Double.POSITIVE_INFINITY) == 0.0f, "Inf distance is zero radius");
+            check(AudioBridgeCodec.spreadRadius(120.0f, 1.0e100) == Float.MAX_VALUE, "huge finite distance clamps to Float.MAX_VALUE");
             check(Math.abs(AudioBridgeCodec.spreadRadius(60.0f, 5.0) - 2.5f) < 1.0e-4f, "60 degrees is half the distance");
             check(Math.abs(AudioBridgeCodec.spreadRadius(180.0f, 5.0) - 5.0f) < 1.0e-4f, "180 degrees is the whole distance");
+            check(Math.abs(AudioBridgeCodec.spreadRadius(500.0f, 5.0) - 5.0f) < 1.0e-4f, "over-180 degrees clamps to whole distance");
 
             // Minimal 48 kHz mono PCM16 WAV fixture roundtrip (no audio device touched).
             Path wavPath = tmp.resolve("mic-fixture.wav");
