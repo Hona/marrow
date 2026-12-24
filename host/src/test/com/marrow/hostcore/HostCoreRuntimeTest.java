@@ -52,6 +52,7 @@ public final class HostCoreRuntimeTest {
             testTrackV4TerrainHelpersAndFogEncoding(tmp);
             testOnWorldSaveSyncsWorldDirConfig(tmp);
             testClotSlotLimit256AndOrderIndependentPackHash(tmp);
+            testIssue155LiveSdkHostBridges(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1170,6 +1171,92 @@ public final class HostCoreRuntimeTest {
             rt.shutdown();
         }
     }
+    private static void testIssue155LiveSdkHostBridges(Path tmp) throws Exception {
+        // 1. Host service capability masks for dedicated, remote client-only, and integrated hosts.
+        checkEq(0x079DL, HostCoreRuntime.computeHostServiceCapsMask(true, false), "dedicated server excludes client-only SVC bits");
+        checkEq(0x079DL, HostCoreRuntime.computeHostServiceCapsMask(true, true), "dedicated server ignores hasLocalServer");
+        checkEq(0x1EEFL, HostCoreRuntime.computeHostServiceCapsMask(false, false), "remote client excludes Admin and WorldWrite");
+        checkEq(0x1FFFL, HostCoreRuntime.computeHostServiceCapsMask(false, true), "integrated host advertises SVC_ALL_MASK");
+
+        MockBackend srvBackend = new MockBackend();
+        HostCoreRuntime srvRt = new HostCoreRuntime(srvBackend, tmp.resolve("i155-srv"), HostAbi.MC_26_4_1, true, false, true);
+        try {
+            check(srvRt.init(0L), "i155 dedicated init succeeds");
+            checkEq(Long.toUnsignedString(HostCoreRuntime.SVC_DEDICATED_SERVER_MASK),
+                srvBackend.configs.get(HostCoreRuntime.CFG_HOST_SVC_CAPS_MASK),
+                "dedicated init publishes 0x079D host_svc_caps_mask");
+            int callsBefore = srvBackend.setConfigCalls.get();
+            check(srvRt.publishHostServiceCapsMask(HostCoreRuntime.SVC_DEDICATED_SERVER_MASK), "repeat publish returns true");
+            checkEq(callsBefore, srvBackend.setConfigCalls.get(), "repeat publish skips redundant setConfig");
+            check(!srvRt.publishHostServiceCapsMask(1L << 20), "out-of-range SVC bit rejected");
+            check(srvRt.publishHostServiceCapsMask(HostCoreRuntime.SVC_CLIENT_REMOTE_MASK), "mask transition accepted");
+            checkEq(Long.toUnsignedString(HostCoreRuntime.SVC_CLIENT_REMOTE_MASK),
+                srvBackend.configs.get(HostCoreRuntime.CFG_HOST_SVC_CAPS_MASK),
+                "updated mask forwarded to backend");
+
+            // 2. Emitted redstone table clamping, clearing, and MRS1 sideband ring roundtrip.
+            checkEq(0, srvRt.getEmittedRedstone(0, 1, 64, 2), "emitted redstone defaults to 0");
+            checkEq(0, srvRt.setEmittedRedstone(0, 1, 64, 2, 22), "first set returns prev 0");
+            checkEq(15, srvRt.getEmittedRedstone(0, 1, 64, 2), "emitted redstone clamps to 15");
+            checkEq(0, srvRt.getEmittedRedstone(-1, 1, 64, 2), "emitted redstone is dimension-scoped");
+            checkEq(15, srvRt.setEmittedRedstone(0, 1, 64, 2, 0), "clearing returns prev 15");
+            checkEq(0, srvRt.getEmittedRedstone(0, 1, 64, 2), "cleared redstone reads 0");
+
+            OffHeapRegion mirrorReg = srvRt.redstoneMirrorRing();
+            OffHeapRegion actionReg = srvRt.redstoneActionRing();
+            check(mirrorReg != null && actionReg != null, "redstone sideband rings allocated");
+            check(srvBackend.configs.get(HostCoreRuntime.CFG_REDSTONE_MIRROR_RING) != null, "redstone mirror ring cfg published");
+            check(srvBackend.configs.get(HostCoreRuntime.CFG_REDSTONE_ACTION_RING) != null, "redstone action ring cfg published");
+            check(srvRt.publishRedstoneSignal(-1, 10, 64, -5, 19), "publishRedstoneSignal pushes MRS1 record");
+            DualSpscRing mirrorView = DualSpscRing.attach(mirrorReg);
+            byte[] popped = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];
+            checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, mirrorView.tryPop(popped), "MRS1 mirror record length is 20");
+            ByteBuffer bb = ByteBuffer.wrap(popped).order(ByteOrder.LITTLE_ENDIAN);
+            checkEq(-1, bb.getInt(0), "MRS1 dim");
+            checkEq(10, bb.getInt(4), "MRS1 x");
+            checkEq(64, bb.getInt(8), "MRS1 y");
+            checkEq(-5, bb.getInt(12), "MRS1 z");
+            checkEq(HostCoreRuntime.REDSTONE_OP_MIRROR, popped[16], "MRS1 op mirror");
+            checkEq(15, popped[17] & 0xFF, "MRS1 power clamped to 15");
+
+            DualSpscRing actionView = DualSpscRing.attach(actionReg);
+            byte[] act = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];
+            HostCoreRuntime.encodeRedstoneRecord(act, 0, 1, -3, 70, 9, HostCoreRuntime.REDSTONE_OP_SET, 11);
+            check(actionView.tryPush(act, 0, act.length), "push MRS1 SET action");
+            byte[] actOut = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];
+            checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, srvRt.pollRedstoneAction(actOut), "pollRedstoneAction returns 20");
+            check(Arrays.equals(act, actOut), "MRS1 SET action roundtrips byte-for-byte");
+
+            // 3. Multi-kind MTAG v1 encoding and publishVanillaTagsMtag.
+            Map<Long, long[]> blockTags = Collections.singletonMap(Long.valueOf(0x20L), new long[] { 0x200L, 0x100L, 0x200L });
+            Map<Long, long[]> itemTags = Collections.singletonMap(Long.valueOf(0x10L), new long[] { 0xF000_0000_0000_0001L, 0x05L });
+            Map<Long, long[]> fluidTags = Collections.singletonMap(Long.valueOf(0x30L), new long[] { 0x300L });
+            byte[] mtag = HostCoreRuntime.encodeMtagV1(blockTags, itemTags, fluidTags, null, null);
+            ByteBuffer mb = ByteBuffer.wrap(mtag).order(ByteOrder.LITTLE_ENDIAN);
+            checkEq(0x4741544D, mb.getInt(0), "MTAG magic");
+            checkEq(1, mb.getInt(4), "MTAG version");
+            checkEq(3, mb.getInt(8), "MTAG total tag count");
+            checkEq(5, mb.getInt(12), "MTAG deduplicated member count");
+            checkEq(0, mb.getInt(16), "MTAG kind_offs[0] Block start");
+            checkEq(1, mb.getInt(20), "MTAG kind_offs[1] Item start");
+            checkEq(2, mb.getInt(24), "MTAG kind_offs[2] Fluid start");
+            checkEq(3, mb.getInt(28), "MTAG kind_offs[3] EntityType start");
+            checkEq(3, mb.getInt(36), "MTAG kind_offs[5] end");
+            // Unsigned sort in Item members: 0x05 before 0xF000_0000_0000_0001L.
+            int memBase = 48 + 3 * 16;
+            checkEq(0x05L, mb.getLong(memBase + 2 * 8), "MTAG item member[0] unsigned sorted");
+            checkEq(0xF000_0000_0000_0001L, mb.getLong(memBase + 3 * 8), "MTAG item member[1] unsigned sorted");
+            check(srvRt.publishVanillaTagsMtag(mtag), "publishVanillaTagsMtag succeeds");
+            String hex = srvBackend.configs.get(HostCoreRuntime.CFG_VANILLA_TAGS_MTAG_HEX);
+            check(hex != null && hex.length() == mtag.length * 2, "published MTAG hex length matches");
+            check(!srvRt.publishVanillaTagsMtag(new byte[8]), "truncated MTAG rejected");
+        } finally {
+            srvRt.shutdown();
+        }
+        checkEq(0L, srvRt.redstoneMirrorRingAddress(), "redstone mirror ring cleared on shutdown");
+        checkEq(0L, srvRt.redstoneActionRingAddress(), "redstone action ring cleared on shutdown");
+    }
+
     private static void deleteRecursive(Path root) throws IOException {
         if (root == null || !Files.exists(root)) return;
         Files.walkFileTree(root, new SimpleFileVisitor<Path>() {

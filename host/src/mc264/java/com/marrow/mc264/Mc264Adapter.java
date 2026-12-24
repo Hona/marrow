@@ -37,7 +37,10 @@ import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.client.renderer.entity.NoopRenderer;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderSet;
 import net.minecraft.core.Registry;
 import net.minecraft.core.WritableRegistry;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -284,6 +287,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lastMenuOpen = false;
         lastMenuSnapLen = 0;
         lastMenuSnapHash = 0L;
+        watchedRedstone.clear();
+        runtime.clearEmittedRedstone();
+        warnedNonMarrowRedstoneSet = false;
+        lastTagsServer = null;
         damageTypeByHash = null;
         client = null;
         server = null;
@@ -1387,6 +1394,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.setClientDimension(dimensionId(mc.level));
         }
         ad.syncViewport(mc);
+        if (ad.runtime.isInitialized()) {
+            boolean remoteOnly = mc.level != null && !mc.isLocalServer() && !mc.hasSingleplayerServer() && ad.server == null;
+            ad.runtime.publishHostServiceCapsMask(HostCoreRuntime.computeHostServiceCapsMask(false, !remoteOnly));
+        }
         ad.syncScreenOpenFlag(mc);
         ad.syncMenuMirror(mc);
         OffHeapRegion frame = ad.runtime.hostFrame();
@@ -1897,6 +1908,149 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return runtime.setConfig("agent.world_probe_json", sb.toString()) == 0;
     }
 
+    private static final int MAX_WATCHED_REDSTONE = 4096;
+    private static final int MAX_REDSTONE_ACTIONS_PER_TICK = 1024;
+    private final Map<HostCoreRuntime.RedstonePos, Integer> watchedRedstone = new HashMap<>();
+    private final byte[] redstoneActionScratch = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];
+    private boolean warnedNonMarrowRedstoneSet;
+    private MinecraftServer lastTagsServer;
+
+    private static <T> Map<Long, long[]> collectRegistryTags(Registry<T> reg) {
+        Map<Long, long[]> out = new HashMap<>();
+        if (reg == null) {
+            return out;
+        }
+        reg.getTags().forEach((HolderSet.Named<T> named) -> {
+            Identifier tagId = named.key().location();
+            long tagHash = Xxh64.hash(tagId.toString());
+            int sz = named.size();
+            long[] members = new long[sz];
+            int n = 0;
+            for (int i = 0; i < sz; i++) {
+                Holder<T> h = named.get(i);
+                Optional<ResourceKey<T>> rk = h.unwrapKey();
+                if (rk.isPresent()) {
+                    members[n++] = Xxh64.hash(rk.get().identifier().toString());
+                } else {
+                    Identifier key = reg.getKey(h.value());
+                    if (key != null) {
+                        members[n++] = Xxh64.hash(key.toString());
+                    }
+                }
+            }
+            if (n < members.length) {
+                members = java.util.Arrays.copyOf(members, n);
+            }
+            out.put(Long.valueOf(tagHash), members);
+        });
+        return out;
+    }
+
+    private void publishVanillaTagsIfNeeded(MinecraftServer srv) {
+        if (srv == null || srv == lastTagsServer || !runtime.isInitialized()) {
+            return;
+        }
+        Map<Long, long[]> blocks = collectRegistryTags(BuiltInRegistries.BLOCK);
+        Map<Long, long[]> items = collectRegistryTags(BuiltInRegistries.ITEM);
+        Map<Long, long[]> fluids = collectRegistryTags(BuiltInRegistries.FLUID);
+        Map<Long, long[]> entities = collectRegistryTags(BuiltInRegistries.ENTITY_TYPE);
+        Map<Long, long[]> biomes = srv.registryAccess()
+            .lookup(Registries.BIOME)
+            .map(Mc264Adapter::collectRegistryTags)
+            .orElse(null);
+        int total = blocks.size() + items.size() + fluids.size() + entities.size()
+            + (biomes != null ? biomes.size() : 0);
+        if (total == 0) {
+            return;
+        }
+        byte[] mtag = HostCoreRuntime.encodeMtagV1(blocks, items, fluids, entities, biomes);
+        if (runtime.publishVanillaTagsMtag(mtag)) {
+            lastTagsServer = srv;
+        }
+    }
+
+    private void syncWatchedRedstone() {
+        if (watchedRedstone.isEmpty()) {
+            return;
+        }
+        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        for (Map.Entry<HostCoreRuntime.RedstonePos, Integer> e : watchedRedstone.entrySet()) {
+            HostCoreRuntime.RedstonePos rp = e.getKey();
+            ServerLevel lvl = levelForDim(rp.dim());
+            if (lvl == null) {
+                continue;
+            }
+            cursor.set(rp.x(), rp.y(), rp.z());
+            if (!lvl.hasChunk(rp.x() >> 4, rp.z() >> 4)) {
+                continue;
+            }
+            int sig = lvl.getBestOwnOrNeighbourSignal(cursor);
+            if (sig != e.getValue().intValue() && runtime.publishRedstoneSignal(rp.dim(), rp.x(), rp.y(), rp.z(), sig)) {
+                e.setValue(Integer.valueOf(sig));
+            }
+        }
+    }
+
+    private void drainRedstoneActions() {
+        int processed = 0;
+        while (processed < MAX_REDSTONE_ACTIONS_PER_TICK) {
+            int len = runtime.pollRedstoneAction(redstoneActionScratch);
+            if (len < 0) {
+                break;
+            }
+            processed++;
+            if (len != HostCoreRuntime.REDSTONE_REC_BYTES) {
+                continue;
+            }
+            int dim = le32(redstoneActionScratch, 0);
+            int x = le32(redstoneActionScratch, 4);
+            int y = le32(redstoneActionScratch, 8);
+            int z = le32(redstoneActionScratch, 12);
+            byte op = redstoneActionScratch[16];
+            int power = redstoneActionScratch[17] & 0xFF;
+            if (op == HostCoreRuntime.REDSTONE_OP_SET) {
+                int clamped = Math.min(15, power);
+                int prev = runtime.setEmittedRedstone(dim, x, y, z, clamped);
+                ServerLevel lvl = levelForDim(dim);
+                if (lvl == null) {
+                    continue;
+                }
+                BlockPos pos = new BlockPos(x, y, z);
+                if (!lvl.hasChunk(x >> 4, z >> 4)) {
+                    continue;
+                }
+                BlockState bs = lvl.getBlockState(pos);
+                if (bs.getBlock() instanceof MarrowBlock mb) {
+                    if (clamped > 0) {
+                        mb.markDynamicSignalSource();
+                    }
+                    if (prev != clamped) {
+                        lvl.updateNeighborsAt(pos, mb, null);
+                        for (Direction dir : Direction.values()) {
+                            BlockPos nb = pos.relative(dir);
+                            if (lvl.hasChunk(nb.getX() >> 4, nb.getZ() >> 4)) {
+                                lvl.updateNeighborsAt(nb, mb, null);
+                            }
+                        }
+                    }
+                    runtime.publishRedstoneSignal(dim, x, y, z, lvl.getBestOwnOrNeighbourSignal(pos));
+                } else if (clamped > 0 && !warnedNonMarrowRedstoneSet) {
+                    warnedNonMarrowRedstoneSet = true;
+                    runtime.diagnostics().warn(
+                        "REDSTONE_SET_NON_MARROW_BLOCK",
+                        "WorldWrite.redstone_set targeted a non-Marrow block at (" + dim + "," + x + "," + y + "," + z
+                            + "); only MarrowBlock instances emit live redstone power"
+                    );
+                }
+            } else if (op == HostCoreRuntime.REDSTONE_OP_WATCH) {
+                HostCoreRuntime.RedstonePos rp = new HostCoreRuntime.RedstonePos(dim, x, y, z);
+                if (!watchedRedstone.containsKey(rp) && watchedRedstone.size() < MAX_WATCHED_REDSTONE) {
+                    watchedRedstone.put(rp, Integer.valueOf(-1));
+                }
+            }
+        }
+    }
+
     public static void onServerTick(MinecraftServer srv) {
         Mc264Adapter ad = active;
         if (ad == null) {
@@ -1906,10 +2060,22 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (srv != null && !ad.pendingHandshakes.isEmpty()) {
             ad.sweepExpiredHandshakes(srv);
         }
-        if (ad.runtime.isInitialized() && ad.runtime.activeHooksMask() != 0L) {
-            ad.streamEntityMirror(srv);
+        if (ad.runtime.isInitialized()) {
+            ad.runtime.publishHostServiceCapsMask(
+                HostCoreRuntime.computeHostServiceCapsMask(ad.runtime.isDedicatedServer(), true)
+            );
+            ad.runtime.redstoneMirrorRing();
+            ad.runtime.redstoneActionRing();
+            ad.publishVanillaTagsIfNeeded(srv);
+            ad.syncWatchedRedstone();
+            if (ad.runtime.activeHooksMask() != 0L) {
+                ad.streamEntityMirror(srv);
+            }
         }
         ad.runtime.onServerTick(srv);
+        if (ad.runtime.isInitialized()) {
+            ad.drainRedstoneActions();
+        }
     }
 
     public static void onServerSave(MinecraftServer srv) {
@@ -1929,6 +2095,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.onServerStop();
         ad.pendingHandshakes.clear();
         ad.transientToMcId.clear();
+        ad.watchedRedstone.clear();
+        ad.runtime.clearEmittedRedstone();
+        ad.warnedNonMarrowRedstoneSet = false;
+        ad.lastTagsServer = null;
         ad.damageTypeByHash = null;
         ad.server = null;
     }

@@ -697,8 +697,13 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
         let nb: HostBridge = HostBridge.new()
         let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
         let pkt_addr: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        let mesh_clot: Vec<u8> = lst_build_mmdl_quad_clot(0xBEEFu64)
+        let mesh_clot_addr: u64 = test_alloc_copy(mesh_clot.view_of())
         defer RtC.mrt_free(cmd_addr)
         defer RtC.mrt_free(pkt_addr)
+        defer RtC.mrt_free(mesh_clot_addr)
+        nb.clot_addrs[0u64] = mesh_clot_addr
+        nb.clot_lens[0u64] = mesh_clot.len()
 
         nb.mc_version = wire.MC_26_1_2
         nb.frame_index = 77u64

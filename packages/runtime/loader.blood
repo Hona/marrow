@@ -2039,6 +2039,7 @@ priv fn reload_bmod_slot_with_dyn(
     slot: u32,
     path: str,
     frame_addr: u64,
+    host_caps_mask: u64,
     mc_code: u32,
 ) -> Result<BmodInstalled, BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
     let root: u32 = loader_resolve_root_slot(ldr, slot)
@@ -2055,7 +2056,7 @@ priv fn reload_bmod_slot_with_dyn(
         file,
         frame_addr,
         pack_caps,
-        abi_vtable.SVC_ALL_MASK,
+        host_caps_mask,
         mc_code,
         mods.view_of(),
     )

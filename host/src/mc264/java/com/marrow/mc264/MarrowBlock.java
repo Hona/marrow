@@ -47,6 +47,7 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder {
     private final int wireDefId;
     private final int stateBits;
     private final boolean signalSource;
+    private volatile boolean dynamicSignalSource;
     private final VoxelShape outlineShape;
     private final VoxelShape collisionShape;
     private final HostCoreRuntime runtime;
@@ -184,14 +185,48 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder {
         return collisionShape;
     }
 
+    /** Marks this block type as a redstone signal source after a live {@code redstone_set} call. */
+    public void markDynamicSignalSource() {
+        this.dynamicSignalSource = true;
+    }
+
+    private int emittedSignal(BlockGetter level, BlockPos pos) {
+        if (runtime == null || !(level instanceof Level lvl) || pos == null) {
+            return 0;
+        }
+        return runtime.getEmittedRedstone(Mc264Adapter.dimensionId(lvl), pos.getX(), pos.getY(), pos.getZ());
+    }
+
     @Override
     protected boolean isSignalSource(BlockState state) {
-        return signalSource;
+        return signalSource || dynamicSignalSource;
     }
 
     @Override
     protected int getSignal(BlockState state, BlockGetter level, BlockPos pos, Direction direction) {
-        return 0;
+        return emittedSignal(level, pos);
+    }
+
+    @Override
+    protected int getDirectSignal(BlockState state, BlockGetter level, BlockPos pos, Direction direction) {
+        return emittedSignal(level, pos);
+    }
+
+    @Override
+    protected int ownSignal(BlockState state, BlockGetter level, BlockPos pos) {
+        return emittedSignal(level, pos);
+    }
+
+    @Override
+    protected void onPlace(BlockState state, Level level, BlockPos pos, BlockState oldState, boolean movedByPiston) {
+        super.onPlace(state, level, pos, oldState, movedByPiston);
+        if (runtime != null && !level.isClientSide()) {
+            runtime.publishRedstoneSignal(
+                Mc264Adapter.dimensionId(level),
+                pos.getX(), pos.getY(), pos.getZ(),
+                level.getBestOwnOrNeighbourSignal(pos)
+            );
+        }
     }
 
     @Override
@@ -297,12 +332,23 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder {
     protected void affectNeighborsAfterRemoval(BlockState state, ServerLevel level, BlockPos pos, boolean movedByPiston) {
         super.affectNeighborsAfterRemoval(state, level, pos, movedByPiston);
         if (runtime != null) {
+            int dim = Mc264Adapter.dimensionId(level);
+            if (runtime.setEmittedRedstone(dim, pos.getX(), pos.getY(), pos.getZ(), 0) != 0) {
+                level.updateNeighborsAt(pos, this, null);
+                for (Direction dir : Direction.values()) {
+                    BlockPos nb = pos.relative(dir);
+                    if (level.hasChunk(nb.getX() >> 4, nb.getZ() >> 4)) {
+                        level.updateNeighborsAt(nb, this, null);
+                    }
+                }
+            }
+            runtime.publishRedstoneSignal(dim, pos.getX(), pos.getY(), pos.getZ(), 0);
             runtime.onBlockEvent(
                 false,
                 true,
                 HostAbi.EV_BLOCK_BREAK,
                 0L,
-                Mc264Adapter.dimensionId(level),
+                dim,
                 pos.getX(), pos.getY(), pos.getZ(),
                 0,
                 this,
@@ -324,15 +370,21 @@ public final class MarrowBlock extends Block implements WorldlyContainerHolder {
     ) {
         super.neighborChanged(state, level, pos, neighborBlock, orientation, movedByPiston);
         if (runtime != null && !level.isClientSide()) {
+            int dim = Mc264Adapter.dimensionId(level);
+            int neighborSig = level.getBestNeighborSignal(pos);
+            runtime.publishRedstoneSignal(
+                dim, pos.getX(), pos.getY(), pos.getZ(), level.getBestOwnOrNeighbourSignal(pos)
+            );
             runtime.onBlockEvent(
                 false,
                 false,
                 HostAbi.EV_NEIGHBOR_CHANGED,
                 0L,
-                Mc264Adapter.dimensionId(level),
-                pos.getX(), pos.getY(), pos.getZ(),
+                dim,
+                WorldEventGate.packBlockPos(pos.getX(), pos.getY(), pos.getZ()),
                 0,
-                this,
+                this.wireDefId,
+                neighborSig & 0x0F,
                 0,
                 false,
                 ItemStack.EMPTY

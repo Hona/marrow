@@ -52,6 +52,82 @@ pub const CFG_MENU_MIRROR_RING: str = "marrow.menu_mirror_ring"
 /// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_MENU_ACTION_RING: str = "marrow.menu_action_ring"
 
+/// Config key carrying the host-published off-heap live redstone signal mirror (`MRS1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_REDSTONE_MIRROR_RING: str = "marrow.redstone_mirror_ring"
+
+/// Config key carrying the host-published off-heap live redstone action (`MRS1`)
+/// `DualSpscRing` descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_REDSTONE_ACTION_RING: str = "marrow.redstone_action_ring"
+
+/// Config key carrying the unsigned decimal `abi_vtable.SVC_BIT_*` mask advertised by the
+/// active host adapter for `Core.host_caps_mask` (empty resets to the `host_flags` default).
+pub const CFG_HOST_SVC_CAPS_MASK: str = "marrow.host_svc_caps_mask"
+
+/// Config key carrying lowercase hex of host-exported vanilla `MTAG` v1 tag tables.
+pub const CFG_VANILLA_TAGS_MTAG_HEX: str = "ui.vanilla_tags_mtag_hex"
+
+/// Bitmask of client-only `abi_vtable.SVC_BIT_*` services excluded on dedicated servers.
+pub const RT_SVC_CLIENT_ONLY_MASK: u64 = abi_vtable.SVC_BIT_INPUT
+    | abi_vtable.SVC_BIT_UI
+    | abi_vtable.SVC_BIT_GPU
+    | abi_vtable.SVC_BIT_INPUT_WRITE
+    | abi_vtable.SVC_BIT_MENU_WRITE
+
+/// Bitmask of server-only `abi_vtable.SVC_BIT_*` services excluded on remote client-only sessions.
+pub const RT_SVC_SERVER_ONLY_MASK: u64 = abi_vtable.SVC_BIT_ADMIN | abi_vtable.SVC_BIT_WORLD_WRITE
+
+/// `abi_vtable.SVC_BIT_*` mask advertised by a dedicated server host (`0x079D`).
+pub const RT_SVC_DEDICATED_SERVER_MASK: u64 = abi_vtable.SVC_ALL_MASK & (~RT_SVC_CLIENT_ONLY_MASK)
+
+/// `abi_vtable.SVC_BIT_*` mask advertised by a remote client-only host (`0x1EEF`).
+pub const RT_SVC_CLIENT_REMOTE_MASK: u64 = abi_vtable.SVC_ALL_MASK & (~RT_SVC_SERVER_ONLY_MASK)
+
+/// Returns the default `abi_vtable.SVC_BIT_*` host capability mask for `host_flags`.
+@budget(max_heap_allocs: 0)
+pub fn rt_default_host_svc_caps(host_flags: u32) -> u64 {
+    if (host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        RT_SVC_DEDICATED_SERVER_MASK
+    } else {
+        abi_vtable.SVC_ALL_MASK
+    }
+}
+
+/// Fixed byte length of one `MRS1` redstone sideband ring record (`dim, x, y, z, op, power, pad`).
+pub const RT_REDSTONE_REC_BYTES: u64 = 20u64
+
+/// `MRS1` record opcode: host-to-native mirrored redstone signal strength (`0..=15`).
+pub const RT_REDSTONE_OP_MIRROR: u8 = 0u8
+
+/// `MRS1` record opcode: native-to-host emitted redstone signal update (`0..=15`).
+pub const RT_REDSTONE_OP_SET: u8 = 1u8
+
+/// `MRS1` record opcode: native-to-host watch subscription for a queried block position.
+pub const RT_REDSTONE_OP_WATCH: u8 = 2u8
+
+/// Maximum queued `MRS1` redstone actions retained on `HostBridge` before dropping new entries.
+pub const RT_REDSTONE_MAX_PENDING: u64 = 4096u64
+
+/// Maximum distinct live block positions subscribed for `MRS1` redstone polling.
+pub const RT_REDSTONE_MAX_WATCHED: u64 = 4096u64
+
+/// One queued native-to-host `MRS1` redstone action awaiting flush to `CFG_REDSTONE_ACTION_RING`.
+@derive(Copy, Eq)
+pub struct PendingRedstoneAction {
+    /// Target dimension identifier.
+    pub dim: i32
+    /// Target block X coordinate.
+    pub x: i32
+    /// Target block Y coordinate.
+    pub y: i32
+    /// Target block Z coordinate.
+    pub z: i32
+    /// `RT_REDSTONE_OP_SET` (`1`) or `RT_REDSTONE_OP_WATCH` (`2`).
+    pub op: u8
+    /// Clamped signal strength (`0..=15`) for `RT_REDSTONE_OP_SET`, or `0` for `WATCH`.
+    pub power: u8
+}
+
 /// Optional `OP_NET_RECV` flag bit (`16 B` request payload) requesting a non-destructive peek
 /// without advancing `RING_READ_OFF` (leaving the queued packet for subsequent readers).
 pub const NET_RECV_FLAG_PEEK: u32 = 1u32 << 0u32
@@ -162,6 +238,11 @@ priv const CLOT_MMDL_HEADER_BYTES: u64 = 16u64
 priv const CLOT_MMDL_ENTRY_BYTES: u64 = 24u64
 priv const CLOT_BAKED_QUAD_BYTES: u64 = 32u64
 priv const CLOT_MMDL_MAX_ENTRIES: u64 = 65536u64
+priv const RT_MTAG_MAGIC: u32 = 0x4741_544Du32
+priv const RT_MTAG_VERSION: u32 = 1u32
+priv const RT_MTAG_HEADER_BYTES: u64 = 48u64
+priv const RT_MTAG_DEF_BYTES: u64 = 16u64
+priv const RT_MTAG_KIND_COUNT: u64 = 5u64
 
 priv const MAX_MMAP_SLOTS: u32 = 256u32
 
@@ -541,6 +622,30 @@ pub struct HostBridge {
     pub menu_action_ring_cfg: str
     /// Mirrored open client container menu snapshot and bounded FIFO `MenuWrite` action queue.
     pub menu: MenuMirrorState
+    /// Cached `MTAG` v1 CSR tables loaded from mounted `.clot` `SECT_BIN_TABLES` (`0..255`).
+    pub clot_mtag_tables: Vec<Vec<u8>>
+    /// Decoded host-exported vanilla `MTAG` v1 CSR table from `CFG_VANILLA_TAGS_MTAG_HEX`.
+    pub vanilla_mtag: Vec<u8>
+    /// Byte length of the last decoded `CFG_VANILLA_TAGS_MTAG_HEX` string.
+    pub vanilla_mtag_len: u64
+    /// `xxh64` digest of the last decoded `CFG_VANILLA_TAGS_MTAG_HEX` string.
+    pub vanilla_mtag_hash: u64
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_REDSTONE_MIRROR_RING` (`0` when unset).
+    pub redstone_mirror_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_REDSTONE_MIRROR_RING`.
+    pub redstone_mirror_ring_len: u64
+    /// Cached raw `CFG_REDSTONE_MIRROR_RING` descriptor matching `(redstone_mirror_ring_addr, redstone_mirror_ring_len)`.
+    pub redstone_mirror_ring_cfg: str
+    /// Cached off-heap `DualSpscRing` address parsed from `CFG_REDSTONE_ACTION_RING` (`0` when unset).
+    pub redstone_action_ring_addr: u64
+    /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_REDSTONE_ACTION_RING`.
+    pub redstone_action_ring_len: u64
+    /// Cached raw `CFG_REDSTONE_ACTION_RING` descriptor matching `(redstone_action_ring_addr, redstone_action_ring_len)`.
+    pub redstone_action_ring_cfg: str
+    /// Bounded FIFO queue of `MRS1` redstone actions awaiting flush to `CFG_REDSTONE_ACTION_RING`.
+    pub pending_redstone_actions: Vec<PendingRedstoneAction>
+    /// Distinct `(dim, x, y, z)` positions already sent an `RT_REDSTONE_OP_WATCH` subscription.
+    pub redstone_watched: world_mirror.RedstoneOverrides
 }
 
 /// Active in-memory `.mvid` (`MVID1`) lossless stream accumulator flushed atomically on stop.
@@ -606,6 +711,10 @@ pub struct RuntimeCore {
     pub config_flags: u32
     /// Combined host flags active for this session (`wire.HOST_FLAG_*`).
     pub host_flags: u32
+    /// Active `abi_vtable.SVC_BIT_*` mask advertised by `Core.host_caps_mask` and passed to `.bmod` loads.
+    pub host_svc_caps_mask: u64
+    /// `true` when `CFG_HOST_SVC_CAPS_MASK` was explicitly set by the host adapter.
+    pub host_svc_caps_explicit: bool
     /// Absolute path to the Minecraft game directory.
     pub game_dir: str
     /// Absolute path to the active Minecraft world save directory (for `.msav` persistence).
@@ -934,6 +1043,18 @@ pub fn HostBridge.new() -> HostBridge {
         menu_action_ring_len: 0u64,
         menu_action_ring_cfg: "",
         menu: rt_menu_state_new(),
+        clot_mtag_tables: Vec.new<Vec<u8>>(),
+        vanilla_mtag: Vec.new<u8>(),
+        vanilla_mtag_len: 0u64,
+        vanilla_mtag_hash: 0u64,
+        redstone_mirror_ring_addr: 0u64,
+        redstone_mirror_ring_len: 0u64,
+        redstone_mirror_ring_cfg: "",
+        redstone_action_ring_addr: 0u64,
+        redstone_action_ring_len: 0u64,
+        redstone_action_ring_cfg: "",
+        pending_redstone_actions: Vec.new<PendingRedstoneAction>(),
+        redstone_watched: world_mirror.RedstoneOverrides.with_capacity(4u64),
     }
 }
 
@@ -1565,6 +1686,8 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         initialized: false,
         config_flags: 0u32,
         host_flags: 0u32,
+        host_svc_caps_mask: abi_vtable.SVC_ALL_MASK,
+        host_svc_caps_explicit: false,
         game_dir: "",
         world_dir: "",
         clot_path: "",
@@ -3286,6 +3409,137 @@ pub fn clot_locate_model_quads(clot_addr: u64, clot_len: u64, model_key: u64) ->
     .None
 }
 
+priv fn rt_mmdl_hdr_is_metadata(hdr48: [u8], sec_len: u64) -> bool {
+    if sec_len < 48u64 || hdr48.len() < 48u64 {
+        return false
+    }
+    if wire.get_u32_le(hdr48, 0u64) != CLOT_MMDL_MAGIC || wire.get_u32_le(hdr48, 4u64) != 1u32 {
+        return false
+    }
+    if (wire.get_u32_le(hdr48, 28u64) & 1u32) == 0u32 {
+        return false
+    }
+    let mc: u64 = wire.get_u32_le(hdr48, 8u64).to_u64()
+    let bc: u64 = wire.get_u32_le(hdr48, 12u64).to_u64()
+    let tc: u64 = wire.get_u32_le(hdr48, 16u64).to_u64()
+    let dc: u64 = wire.get_u32_le(hdr48, 20u64).to_u64()
+    let vc: u64 = wire.get_u32_le(hdr48, 24u64).to_u64()
+    if mc > (sec_len - 48u64) / 64u64 { return false }
+    let bs_off: u64 = 48u64 + mc * 64u64
+    if bc > (sec_len - bs_off) / 24u64 { return false }
+    let tex_off: u64 = bs_off + bc * 24u64
+    if tc > (sec_len - tex_off) / 24u64 { return false }
+    let disp_off: u64 = tex_off + tc * 24u64
+    if dc > (sec_len - disp_off) / 40u64 { return false }
+    let var_off: u64 = disp_off + dc * 40u64
+    if vc > (sec_len - var_off) / 32u64 { return false }
+    if var_off + vc * 32u64 != sec_len { return false }
+    wire.get_u32_le(hdr48, 32u64).to_u64() == bs_off
+        && wire.get_u32_le(hdr48, 36u64).to_u64() == tex_off
+        && wire.get_u32_le(hdr48, 40u64).to_u64() == disp_off
+        && wire.get_u32_le(hdr48, 44u64).to_u64() == var_off
+}
+
+priv fn rt_clot_slot_read_bytes(
+    slot: u32,
+    addr: u64,
+    gen: u64,
+    off: u64,
+    mut out: [u8],
+) -> bool needs { sys.SysC } {
+    if gen != 0u64 {
+        sys.SysC.msys_mmap_copy(slot, gen, off, mut out) == out.len().to_i64()
+    } else {
+        sys.SysC.msys_mem_copy(addr + off, mut out)
+        true
+    }
+}
+
+/// Scans mounted `.clot` slots `0..255` for a baked `MMDL` v1 `BakedQuad` (`32 B`) model
+/// matching `model_key` inside `SECT_MODELS_PACK` (`12`), returning its copied quad bytes.
+///
+/// Skips compact `MMDL` v1 metadata-only tables, malformed headers, and stale mmap slots.
+/// Uses generation-checked `msys_mmap_copy` when `gens[slot] != 0`.
+pub fn clot_slots_copy_mmdl_quads(
+    addrs: [u64; 256],
+    lens: [u64; 256],
+    gens: [u64; 256],
+    model_key: u64,
+) -> Option<Vec<u8>> needs { sys.SysC } {
+    if model_key == 0u64 {
+        return .None
+    }
+    let max_quads_v: u64 = marrow.MESH_UPLOAD_MAX_VERT_BYTES / (4u64 * mesh.VERTEX32_BYTES)
+    let max_quads_i: u64 = marrow.MESH_UPLOAD_MAX_INDICES / 6u64
+    let max_quads: u64 = if max_quads_v < max_quads_i { max_quads_v } else { max_quads_i }
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        let addr: u64 = addrs[s]
+        let len: u64 = lens[s]
+        let gen: u64 = gens[s]
+        if addr != 0u64 && len != 0u64 {
+            let slot_u: u32 = s.to_u32()
+            let bounds: Option<(u64, u64, u64)> = if gen != 0u64 {
+                clot_section_bounds_mmap(slot_u, gen, len, pack.SECT_MODELS_PACK)
+            } else {
+                clot_section_bounds(addr, len, pack.SECT_MODELS_PACK)
+            }
+            if bounds is .Some((sec_off, _elem, sec_len)) {
+                if sec_len >= CLOT_MMDL_HEADER_BYTES {
+                    let hdr: [u8; 48] = [0u8; 48]
+                    let hlen: u64 = if sec_len >= 48u64 { 48u64 } else { CLOT_MMDL_HEADER_BYTES }
+                    if rt_clot_slot_read_bytes(slot_u, addr, gen, sec_off, mut hdr[0u64..hlen]) {
+                        let magic: u32 = wire.get_u32_le(hdr, 0u64)
+                        let ver: u32 = wire.get_u32_le(hdr, 4u64)
+                        let is_meta: bool = hlen == 48u64 && rt_mmdl_hdr_is_metadata(hdr, sec_len)
+                        if magic == CLOT_MMDL_MAGIC && ver == 1u32 && !is_meta {
+                            let count: u64 = wire.get_u32_le(hdr, 8u64).to_u64()
+                            let entries_bytes: u64 = count * CLOT_MMDL_ENTRY_BYTES
+                            if count > 0u64 && count <= CLOT_MMDL_MAX_ENTRIES && entries_bytes <= sec_len - CLOT_MMDL_HEADER_BYTES {
+                                let min_qbase: u64 = CLOT_MMDL_HEADER_BYTES + entries_bytes
+                                let raw_qoff: u64 = wire.get_u32_le(hdr, 12u64).to_u64()
+                                let quads_base: u64 = if raw_qoff == 0u64 { min_qbase } else { raw_qoff }
+                                if quads_base >= min_qbase && quads_base <= sec_len {
+                                    let entry: [u8; 24] = [0u8; 24]
+                                    let i: u64 = 0u64
+                                    while i < count {
+                                        let e_off: u64 = sec_off + CLOT_MMDL_HEADER_BYTES + i * CLOT_MMDL_ENTRY_BYTES
+                                        if !rt_clot_slot_read_bytes(slot_u, addr, gen, e_off, mut entry) {
+                                            break
+                                        }
+                                        if wire.get_u64_le(entry, 0u64) == model_key {
+                                            let quad_off: u64 = wire.get_u32_le(entry, 8u64).to_u64()
+                                            let quad_count: u64 = wire.get_u16_le(entry, 16u64).to_u64()
+                                            let rem_q: u64 = sec_len - quads_base
+                                            if quad_count > 0u64
+                                                && quad_count <= max_quads
+                                                && quad_off <= rem_q / CLOT_BAKED_QUAD_BYTES
+                                            {
+                                                let rel_off: u64 = quad_off * CLOT_BAKED_QUAD_BYTES
+                                                let byte_len: u64 = quad_count * CLOT_BAKED_QUAD_BYTES
+                                                if byte_len <= rem_q - rel_off {
+                                                    let out: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+                                                    if rt_clot_slot_read_bytes(slot_u, addr, gen, sec_off + quads_base + rel_off, mut out.view_of_mut()) {
+                                                        return .Some(move out)
+                                                    }
+                                                }
+                                            }
+                                            return .None
+                                        }
+                                        i += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s += 1u64
+    }
+    .None
+}
+
 /// Resolves a pre-patched JVM class's `(raw_addr, byte_len)` inside `mmap`'d `.clot`
 /// `SECT_CLASS_PATCHES` without copying the whole `.clot` image.
 pub fn clot_locate_class_patch(clot_addr: u64, clot_len: u64, name_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
@@ -3466,6 +3720,7 @@ pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
     b.cached_clot_len = b.clot_len
     b.sim.content_pack = Vec.new<u8>()
     b.extra_content_packs.clear()
+    b.clot_mtag_tables.clear()
     b.block_hash_by_def_id.clear()
     let have_primary: bool = false
     let si: u64 = 0u64
@@ -3502,6 +3757,27 @@ pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
                 }
             } else if gen != 0u64 && sys.SysC.msys_mmap_gen(slot_u) != gen {
                 b.cached_clot_gens[si] = 0u64
+            }
+            // Fused `.clot` packs with both `MCNT` and `MTAG` place `MTAG` in `SECT_BIN_TABLES`.
+            if gen != 0u64 {
+                let probe: [u8; 0] = []
+                let mlen: i64 = clot_copy_bin_subtable_slot_mmap(slot_u, gen, len, RT_MTAG_MAGIC, mut probe)
+                if mlen >= RT_MTAG_HEADER_BYTES.to_i64() && mlen.to_u64() <= MAX_CONTENT_SECTION_BYTES {
+                    let mbuf: Vec<u8> = Vec.filled<u8>(mlen.to_u64(), 0u8)
+                    if clot_copy_bin_subtable_slot_mmap(slot_u, gen, len, RT_MTAG_MAGIC, mut mbuf.view_of_mut()) == mlen {
+                        b.clot_mtag_tables.push(move mbuf)
+                    } else {
+                        b.cached_clot_gens[si] = 0u64
+                    }
+                } else if mlen == CLOT_COPY_STALE {
+                    b.cached_clot_gens[si] = 0u64
+                }
+            } else if clot_locate_bin_subtable(addr, len, RT_MTAG_MAGIC) is .Some((maddr, mlen)) {
+                if mlen >= RT_MTAG_HEADER_BYTES && mlen <= MAX_CONTENT_SECTION_BYTES {
+                    let mbuf: Vec<u8> = Vec.filled<u8>(mlen, 0u8)
+                    sys.SysC.msys_mem_copy(maddr, mut mbuf.view_of_mut())
+                    b.clot_mtag_tables.push(move mbuf)
+                }
             }
         }
         si += 1u64

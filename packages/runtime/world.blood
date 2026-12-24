@@ -290,6 +290,220 @@ priv fn rt_find_tag_idx(st: marrow.SimState, tag_hash: u64) -> Option<u64> {
     .None
 }
 
+@budget(max_heap_allocs: 0)
+priv fn rt_mtag_has_kind(raw: [u8], kind_code: u64, tag_hash: u64, entry_hash: u64) -> bool {
+    let n: u64 = raw.len()
+    if n < RT_MTAG_HEADER_BYTES || kind_code >= RT_MTAG_KIND_COUNT || tag_hash == 0u64 || entry_hash == 0u64 {
+        return false
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != RT_MTAG_MAGIC
+        || std.bytes.load_u32_le(raw, 4u64) != RT_MTAG_VERSION
+    {
+        return false
+    }
+    let tag_n: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let mem_n: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
+    let avail: u64 = n - RT_MTAG_HEADER_BYTES
+    if tag_n > avail / RT_MTAG_DEF_BYTES {
+        return false
+    }
+    let mem_base: u64 = RT_MTAG_HEADER_BYTES + tag_n * RT_MTAG_DEF_BYTES
+    let rem: u64 = n - mem_base
+    if mem_n > rem / 8u64 || mem_n * 8u64 != rem {
+        return false
+    }
+    let start: u64 = std.bytes.load_u32_le(raw, 16u64 + kind_code * 4u64).to_u64()
+    let end: u64 = std.bytes.load_u32_le(raw, 20u64 + kind_code * 4u64).to_u64()
+    if start > end || end > tag_n {
+        return false
+    }
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let off: u64 = RT_MTAG_HEADER_BYTES + mid * RT_MTAG_DEF_BYTES
+        let h: u64 = std.bytes.load_u64_le(raw, off)
+        if h < tag_hash {
+            lo = mid + 1u64
+        } else if h > tag_hash {
+            hi = mid
+        } else {
+            let m_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+            let m_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+            if m_off > mem_n || m_len > mem_n - m_off {
+                return false
+            }
+            let mlo: u64 = 0u64
+            let mhi: u64 = m_len
+            while mlo < mhi {
+                let mmid: u64 = mlo + ((mhi - mlo) >> 1u64)
+                let v: u64 = std.bytes.load_u64_le(raw, mem_base + (m_off + mmid) * 8u64)
+                if v < entry_hash {
+                    mlo = mmid + 1u64
+                } else if v > entry_hash {
+                    mhi = mmid
+                } else {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_mtag_has_any_std_kind(raw: [u8], tag_hash: u64, entry_hash: u64) -> bool {
+    let k: u64 = 0u64
+    while k < RT_MTAG_KIND_COUNT {
+        if rt_mtag_has_kind(raw, k, tag_hash, entry_hash) {
+            return true
+        }
+        k += 1u64
+    }
+    false
+}
+
+priv fn rtw_sync_vanilla_mtag(mut b: HostBridge) {
+    let .Some(hex) = b.config.lookup(CFG_VANILLA_TAGS_MTAG_HEX) else {
+        if b.vanilla_mtag_len != 0u64 || b.vanilla_mtag.len() != 0u64 {
+            b.vanilla_mtag.clear()
+            b.vanilla_mtag_len = 0u64
+            b.vanilla_mtag_hash = 0u64
+        }
+        return
+    }
+    if hex.len() == 0u64 {
+        if b.vanilla_mtag_len != 0u64 || b.vanilla_mtag.len() != 0u64 {
+            b.vanilla_mtag.clear()
+            b.vanilla_mtag_len = 0u64
+            b.vanilla_mtag_hash = 0u64
+        }
+        return
+    }
+    let hlen: u64 = hex.len()
+    let hdig: u64 = std.hash.xxh64(hex, 0u64)
+    if hlen == b.vanilla_mtag_len && hdig == b.vanilla_mtag_hash {
+        return
+    }
+    b.vanilla_mtag_len = hlen
+    b.vanilla_mtag_hash = hdig
+    let .Some(decoded) = decode_hex_strict(hex, MAX_MC_FONT_CFG_VAL_BYTES / 2u64) else {
+        b.vanilla_mtag.clear()
+        return
+    }
+    if decoded.len() < RT_MTAG_HEADER_BYTES
+        || std.bytes.load_u32_le(decoded.view_of(), 0u64) != RT_MTAG_MAGIC
+        || std.bytes.load_u32_le(decoded.view_of(), 4u64) != RT_MTAG_VERSION
+    {
+        b.vanilla_mtag.clear()
+        return
+    }
+    b.vanilla_mtag = move decoded
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtw_mtag_has_all(b: HostBridge, tag_hash: u64, entry_hash: u64, kind_filter: Option<u64>) -> bool {
+    if entry_hash == 0u64 {
+        return false
+    }
+    let primary: [u8] = b.sim.content_pack.view_of()
+    if match kind_filter {
+        .Some(k) => rt_mtag_has_kind(primary, k, tag_hash, entry_hash),
+        .None => rt_mtag_has_any_std_kind(primary, tag_hash, entry_hash),
+    } {
+        return true
+    }
+    let ei: u64 = 0u64
+    while ei < b.extra_content_packs.len() {
+        let raw: [u8] = b.extra_content_packs[ei].view_of()
+        if match kind_filter {
+            .Some(k) => rt_mtag_has_kind(raw, k, tag_hash, entry_hash),
+            .None => rt_mtag_has_any_std_kind(raw, tag_hash, entry_hash),
+        } {
+            return true
+        }
+        ei += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < b.clot_mtag_tables.len() {
+        let raw: [u8] = b.clot_mtag_tables[bi].view_of()
+        if match kind_filter {
+            .Some(k) => rt_mtag_has_kind(raw, k, tag_hash, entry_hash),
+            .None => rt_mtag_has_any_std_kind(raw, tag_hash, entry_hash),
+        } {
+            return true
+        }
+        bi += 1u64
+    }
+    let vraw: [u8] = b.vanilla_mtag.view_of()
+    match kind_filter {
+        .Some(k) => rt_mtag_has_kind(vraw, k, tag_hash, entry_hash),
+        .None => rt_mtag_has_any_std_kind(vraw, tag_hash, entry_hash),
+    }
+}
+
+priv fn rtw_resolve_canon_hash(b: HostBridge, table_idx: u8, def_id: u32) -> Option<u64> {
+    if b.sim.canonical_hashes.lookup(rtw_def_hash_key(table_idx, def_id)) is .Some(h) {
+        return .Some(h)
+    }
+    if svc_mcnt_id_hash(b.sim.content_pack.view_of(), table_idx, def_id) is .Some(h) {
+        return .Some(h)
+    }
+    let ei: u64 = 0u64
+    while ei < b.extra_content_packs.len() {
+        if svc_mcnt_id_hash(b.extra_content_packs[ei].view_of(), table_idx, def_id) is .Some(h) {
+            return .Some(h)
+        }
+        ei += 1u64
+    }
+    .None
+}
+
+priv fn rtw_tag_has(mut b: HostBridge, tag_hash: u64, key: resource.ResourceKey) -> bool needs { sys.SysC } {
+    if tag_hash == 0u64 || resource.key_is_empty(key) {
+        return false
+    }
+    if rt_find_tag_idx(b.sim, tag_hash) is .Some(idx) {
+        if b.sim.tag_members[idx].contains(key.bits) {
+            return true
+        }
+    }
+    sync_bridge_content_pack(mut b)
+    rtw_sync_vanilla_mtag(mut b)
+    // Raw 64-bit `xxh64("ns:path", 0)` wrapped via `resource.key_from_bits`.
+    if rtw_mtag_has_all(b, tag_hash, key.bits, .None) {
+        return true
+    }
+    // Packed `ResourceKey` (`kind | def_id | meta_hash`) resolved via `canonical_hashes` / `MCNT`.
+    let .Some(kind) = resource.key_kind(key) else {
+        return false
+    }
+    let def_id: u32 = resource.key_id(key)
+    match kind {
+        .Item => {
+            if rtw_resolve_canon_hash(b, content.TBL_ITEM.to_u8(), def_id) is .Some(h) {
+                if h != key.bits && (rtw_mtag_has_all(b, tag_hash, h, .Some(1u64)) || rtw_mtag_has_all(b, tag_hash, h, .Some(0u64))) {
+                    return true
+                }
+            }
+            if rtw_resolve_canon_hash(b, content.TBL_BLOCK.to_u8(), def_id) is .Some(bh) {
+                if bh != key.bits && (rtw_mtag_has_all(b, tag_hash, bh, .Some(0u64)) || rtw_mtag_has_all(b, tag_hash, bh, .Some(1u64))) {
+                    return true
+                }
+            }
+            false
+        },
+        .Fluid => {
+            if rtw_resolve_canon_hash(b, content.TBL_FLUID.to_u8(), def_id) is .Some(h) {
+                return h != key.bits && rtw_mtag_has_all(b, tag_hash, h, .Some(2u64))
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
 priv const RT_TRANSIENT_ENTITY_GEN: u32 = 0x8000_0000u32
 
 priv fn rt_bridge_uses_live_world(b: HostBridge) -> bool {
@@ -631,8 +845,194 @@ priv fn rtw_raycast(
     }
 }
 
-priv fn rtw_redstone_get(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> u8 {
+priv const RT_REDSTONE_DRAIN_MAX: u32 = 1024u32
+
+/// Clears queued `MRS1` redstone actions and watched-position subscriptions on `b`.
+pub fn rt_pending_redstone_clear(mut b: HostBridge) {
+    b.pending_redstone_actions.clear()
+    world_mirror.redstone_override_clear_all(mut b.redstone_watched)
+    b.redstone_mirror_ring_addr = 0u64
+    b.redstone_mirror_ring_len = 0u64
+    b.redstone_mirror_ring_cfg = ""
+    b.redstone_action_ring_addr = 0u64
+    b.redstone_action_ring_len = 0u64
+    b.redstone_action_ring_cfg = ""
+}
+
+priv fn rt_encode_redstone_rec(mut out: [u8], act: PendingRedstoneAction) {
+    wire.put_i32_le(mut out, 0u64, act.dim)
+    wire.put_i32_le(mut out, 4u64, act.x)
+    wire.put_i32_le(mut out, 8u64, act.y)
+    wire.put_i32_le(mut out, 12u64, act.z)
+    out[16u64] = act.op
+    out[17u64] = if act.power > 15u8 { 15u8 } else { act.power }
+    out[18u64] = 0u8
+    out[19u64] = 0u8
+}
+
+/// Stages one `MRS1` redstone action on `b`, coalescing in place by `(dim, x, y, z, op)`.
+/// Returns `false` when `RT_REDSTONE_MAX_PENDING` distinct entries are already queued.
+pub fn rt_stage_pending_redstone_action(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    op: u8,
+    power: u8,
+) -> bool {
+    let clamped: u8 = if power > 15u8 { 15u8 } else { power }
+    let i: u64 = 0u64
+    while i < b.pending_redstone_actions.len() {
+        let e: PendingRedstoneAction = b.pending_redstone_actions[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z && e.op == op {
+            b.pending_redstone_actions[i].power = clamped
+            return true
+        }
+        i += 1u64
+    }
+    if b.pending_redstone_actions.len() >= RT_REDSTONE_MAX_PENDING {
+        return false
+    }
+    b.pending_redstone_actions.push(PendingRedstoneAction { dim, x, y, z, op, power: clamped })
+    true
+}
+
+/// Flushes queued `MRS1` redstone actions in FIFO order into `CFG_REDSTONE_ACTION_RING`
+/// (`"marrow.redstone_action_ring"`), retaining any unsent suffix when unbound or full.
+pub fn rt_flush_pending_redstone_actions(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.pending_redstone_actions.len() == 0u64 {
+        return 0u64
+    }
+    let cfg_opt: Option<str> = b.config.lookup(CFG_REDSTONE_ACTION_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.redstone_action_ring_cfg,
+        mut b.redstone_action_ring_addr,
+        mut b.redstone_action_ring_len,
+    )
+    let ring_addr: u64 = b.redstone_action_ring_addr
+    let ring_len: u64 = b.redstone_action_ring_len
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u64
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u64
+    }
+    let sent: u64 = 0u64
+    let idx: u64 = 0u64
+    let n: u64 = b.pending_redstone_actions.len()
+    let rec: [u8; 20] = [0u8; 20]
+    while idx < n {
+        rt_encode_redstone_rec(mut rec, b.pending_redstone_actions[idx])
+        if !dual_ring_push(ring_addr, rec) {
+            break
+        }
+        sent += 1u64
+        idx += 1u64
+    }
+    if idx >= n {
+        b.pending_redstone_actions.clear()
+    } else if idx > 0u64 {
+        let rem: u64 = n - idx
+        let k: u64 = 0u64
+        while k < rem {
+            b.pending_redstone_actions[k] = b.pending_redstone_actions[idx + k]
+            k += 1u64
+        }
+        while b.pending_redstone_actions.len() > rem {
+            let _ = try { b.pending_redstone_actions.pop()? } catch { NotFound { .. } => PendingRedstoneAction {
+                dim: 0i32, x: 0i32, y: 0i32, z: 0i32, op: 0u8, power: 0u8,
+            } }
+        }
+    }
+    sent
+}
+
+/// Drains host-published `MRS1` redstone signal updates from `CFG_REDSTONE_MIRROR_RING`
+/// (`"marrow.redstone_mirror_ring"`) into `b.world_mirror.redstone_overrides`.
+pub fn rt_sync_redstone_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if !rt_bridge_uses_live_world(b) {
+        return 0u32
+    }
+    let cfg_opt: Option<str> = b.config.lookup(CFG_REDSTONE_MIRROR_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.redstone_mirror_ring_cfg,
+        mut b.redstone_mirror_ring_addr,
+        mut b.redstone_mirror_ring_len,
+    )
+    let ring_addr: u64 = b.redstone_mirror_ring_addr
+    let ring_len: u64 = b.redstone_mirror_ring_len
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u32
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u32
+    }
+    let cur_len: i64 = dual_ring_peek_len(ring_addr)
+    if cur_len == DUAL_RING_EMPTY {
+        return 0u32
+    }
+    let rec: [u8; 20] = [0u8; 20]
+    let applied: u32 = 0u32
+    let seen: u32 = 0u32
+    while seen < RT_REDSTONE_DRAIN_MAX && cur_len >= 0i64 {
+        seen += 1u32
+        if cur_len.to_u64() != RT_REDSTONE_REC_BYTES {
+            let drop_buf: [u8; 0] = []
+            let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
+        } else {
+            let got: i64 = dual_ring_pop(ring_addr, mut rec)
+            if got == RT_REDSTONE_REC_BYTES.to_i64() {
+                if rec[16u64] == RT_REDSTONE_OP_MIRROR {
+                    let dim: i32 = wire.get_i32_le(rec, 0u64)
+                    let x: i32 = wire.get_i32_le(rec, 4u64)
+                    let y: i32 = wire.get_i32_le(rec, 8u64)
+                    let z: i32 = wire.get_i32_le(rec, 12u64)
+                    let pwr: u8 = if rec[17u64] > 15u8 { 15u8 } else { rec[17u64] }
+                    let _ok: bool = world_mirror.redstone_override_set(mut b.world_mirror.redstone_overrides, dim, x, y, z, pwr)
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        }
+        cur_len = dual_ring_peek_len(ring_addr)
+    }
+    if applied == 0u32 && b.diag_ring_addr != 0u64 && cur_len == DUAL_RING_CORRUPT {
+        let _d: bool = dual_ring_diag_push(
+            b.diag_ring_addr,
+            DIAG_SEV_WARN,
+            DIAG_NO_MOD_SLOT,
+            "REDSTONE_MIRROR_RING_CORRUPT",
+            "corrupt header or record framing in marrow.redstone_mirror_ring",
+        )
+    }
+    applied
+}
+
+priv fn rtw_redstone_get(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> u8 needs { sys.SysC } {
     if rt_bridge_uses_live_world(b) {
+        let _synced: u32 = rt_sync_redstone_mirror_from_bridge(mut b)
+        if world_mirror.redstone_override_get(b.redstone_watched, dim, x, y, z).is_none()
+            && world_mirror.redstone_override_count(b.redstone_watched) < RT_REDSTONE_MAX_WATCHED
+        {
+            let _w: bool = world_mirror.redstone_override_set(mut b.redstone_watched, dim, x, y, z, 1u8)
+            if rt_stage_pending_redstone_action(mut b, dim, x, y, z, RT_REDSTONE_OP_WATCH, 0u8) {
+                let _fl: u64 = rt_flush_pending_redstone_actions(mut b)
+            }
+        }
         world_mirror.redstone_override_get(b.world_mirror.redstone_overrides, dim, x, y, z) ?? 0u8
     } else {
         let .Some(idx) = rt_find_dim_idx(b.sim, dim) else {
@@ -2071,13 +2471,17 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
     fn redstone_get(dim: i32, x: i32, y: i32, z: i32) -> u8 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        rtw_redstone_get(b, dim, x, y, z)
+        rtw_redstone_get(mut b, dim, x, y, z)
     }
     fn redstone_set(dim: i32, x: i32, y: i32, z: i32, power: u8) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
         if rt_bridge_uses_live_world(b) {
-            let _ok: bool = world_mirror.redstone_override_set(mut b.world_mirror.redstone_overrides, dim, x, y, z, power)
+            let clamped: u8 = if power > 15u8 { 15u8 } else { power }
+            let _ok: bool = world_mirror.redstone_override_set(mut b.world_mirror.redstone_overrides, dim, x, y, z, clamped)
+            if rt_stage_pending_redstone_action(mut b, dim, x, y, z, RT_REDSTONE_OP_SET, clamped) {
+                let _fl: u64 = rt_flush_pending_redstone_actions(mut b)
+            }
         } else {
             let idx: u64 = rt_ensure_dim_idx(mut b.sim, dim)
             let clamped: u8 = if power > 15u8 { 15u8 } else { power }
@@ -3427,7 +3831,7 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
     fn redstone_get(dim: i32, x: i32, y: i32, z: i32) -> u8 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        rtw_redstone_get(b, dim, x, y, z)
+        rtw_redstone_get(mut b, dim, x, y, z)
     }
     fn entity_query_box(dim: i32, min_p: marrow.Vec3d, max_p: marrow.Vec3d, mut out: [ai.EntityId]) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
@@ -4032,10 +4436,7 @@ priv layer RuntimeData(h: u64): RtData needs { sys.SysC } {
     fn tag_has(tag_hash: u64, key: resource.ResourceKey) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        let .Some(idx) = rt_find_tag_idx(b.sim, tag_hash) else {
-            return false
-        }
-        b.sim.tag_members[idx].contains(key.bits)
+        rtw_tag_has(mut b, tag_hash, key)
     }
     fn recipe_count() -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)

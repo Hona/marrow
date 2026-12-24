@@ -1100,6 +1100,7 @@ priv fn sync_bridge_for_bmod_init(core: RuntimeCore) needs { sys.SysC, RtC } {
     defer std.hot.box_put<HostBridge>(bh, move b)
     b.mc_version = core.mc_version
     b.host_flags = core.host_flags
+    b.sim.host_caps_mask = core.host_svc_caps_mask
     b.clot_addr = core.clot_addr
     b.clot_len = core.clot_len
     b.clot_addrs = core.clot_addrs
@@ -1212,7 +1213,7 @@ priv fn rt_load_clot_bmod_slot_with_dyn(
         cache_dir,
         frame_addr,
         abi_vtable.SVC_ALL_MASK,
-        abi_vtable.SVC_ALL_MASK,
+        core.host_svc_caps_mask,
         core.mc_version,
     )
     if loaded_slot >= 0i32 {
@@ -2973,6 +2974,7 @@ priv fn sync_bridge_from_core(
         b.mc_version = core.mc_version
     }
     b.host_flags = core.host_flags
+    b.sim.host_caps_mask = core.host_svc_caps_mask
     b.frame_index = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
     let dt: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
     b.dt_sec = if dt > 0.0f32 && std.f32.is_finite(dt) { dt } else { 1.0f32 / 60.0f32 }
@@ -3293,7 +3295,7 @@ priv fn reload_slot_with_dyn(
     let mod_id: str = prepare_dynamic_mod_context(core, root, wire.HOOK_INIT)
     let lent: bool = lend_live_world_to_bridge(mut core)
     let res: Result<BmodInstalled, BmodLoadError> =
-        reload_bmod_slot_with_dyn(mut core.loader, root, path, core.frame_addr, core.mc_version)
+        reload_bmod_slot_with_dyn(mut core.loader, root, path, core.frame_addr, core.host_svc_caps_mask, core.mc_version)
     if lent {
         commit_bridge_live_world(mut core)
     }
@@ -3831,6 +3833,7 @@ priv fn flush_bridge_outputs(
     let _chat_n: u64 = rt_flush_pending_chats(mut b)
     let _intern_n: u64 = rt_flush_pending_component_interns(mut b)
     let _cf_n: u64 = rt_flush_pending_chunk_forces(mut b)
+    let _rs_n: u64 = rt_flush_pending_redstone_actions(mut b)
     let _iw_ok: bool = rt_flush_pending_input_write(mut b)
     let mti: u64 = 0u64
     while mti < toggles.len() {
@@ -4303,7 +4306,7 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
 
 priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
     // Host diagnostics are for GET /state readers, not a setting mods should reload for.
-    if key == CFG_HOST_DIAG {
+    if key == CFG_HOST_DIAG || key == CFG_HOST_SVC_CAPS_MASK {
         return false
     }
     if key == "bloodstream.zip_pack" && !rt_is_valid_zip_pack_cfg(val) {
@@ -6648,6 +6651,9 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core.mc_version = if mc_ver != 0u32 { mc_ver } else { wire.MC_26_1_2 }
     core.mc_ver_str = format_mc_version(core.mc_version)
     core.host_flags = hflags | core.config_flags
+    if !core.host_svc_caps_explicit {
+        core.host_svc_caps_mask = rt_default_host_svc_caps(core.host_flags)
+    }
     core.gl_loader = gl_loader
     core.gl_attempted = false
     core.gl_ready = false
@@ -6740,7 +6746,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
             core.game_dir,
             frame_addr,
             abi_vtable.SVC_ALL_MASK,
-            abi_vtable.SVC_ALL_MASK,
+            core.host_svc_caps_mask,
             core.mc_version,
         )
         set_active_mod_id("runtime")
@@ -6939,6 +6945,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core.local_player_entity_id = 0u64
     core.inv = RtInvState.new()
     core.pending_server_events.clear()
+    core.host_svc_caps_mask = abi_vtable.SVC_ALL_MASK
+    core.host_svc_caps_explicit = false
     core.last_control_poll_ns = 0u64
     core.has_polled_control = false
     core.shader_host_enabled = true
@@ -6999,6 +7007,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_menu_close_local(mut b)
     rt_pending_component_interns_clear(mut b)
     rt_pending_chunk_forces_clear(mut b)
+    rt_pending_redstone_clear(mut b)
     rt_input_write_clear_all(mut b)
     b.raw_actions = 0u32
     b.prev_actions_down = 0u32
@@ -7009,6 +7018,11 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b.last_sent_hold_mask = 0u32
     b.prev_keys_down = [0u64; 8]
     b.extra_content_packs.clear()
+    b.clot_mtag_tables.clear()
+    b.vanilla_mtag.clear()
+    b.vanilla_mtag_len = 0u64
+    b.vanilla_mtag_hash = 0u64
+    b.sim.host_caps_mask = abi_vtable.SVC_ALL_MASK
     b.block_hash_by_def_id.clear()
     b.pending_logs.clear()
     b.active_mod_id = "runtime"
@@ -8603,6 +8617,26 @@ priv fn apply_config_inner(
         }
         core.mc_jar_path = val.clone()
         core.ui_icons_dirty = true
+    } else if key == CFG_HOST_SVC_CAPS_MASK {
+        if val.len() == 0u64 {
+            core.host_svc_caps_explicit = false
+            core.host_svc_caps_mask = rt_default_host_svc_caps(core.host_flags)
+        } else {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(val)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            let .Some(mask) = parsed else {
+                return -2i32
+            }
+            if (mask & (~abi_vtable.SVC_ALL_MASK)) != 0u64 {
+                return -2i32
+            }
+            core.host_svc_caps_explicit = true
+            core.host_svc_caps_mask = mask
+        }
     } else if key == CFG_VESSEL_WORKER_THREADS {
         let .Some(clamped) = worker_pool_parse_threads(val) else {
             return -2i32
@@ -8664,9 +8698,13 @@ priv fn apply_config_inner(
         || key == "bloodstream.gbuffers_enabled"
         || key == "bloodstream.pack"
         || key == "pack"
+    let is_svc_caps_key: bool = key == CFG_HOST_SVC_CAPS_MASK
     let bh: u64 = bridge_handle()
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     let _ov: bool = b.mod_cfg.host_overrides.insert(key.clone())
+    if is_svc_caps_key {
+        b.sim.host_caps_mask = core.host_svc_caps_mask
+    }
     b.config.insert(key, val)
     if is_bs_cfg_key {
         write_terrain_draw_pass_mask(mut core, if core.initialized { core.frame_addr } else { 0u64 }, 0u32)

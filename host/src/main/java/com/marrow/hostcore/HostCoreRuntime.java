@@ -159,6 +159,64 @@ public final class HostCoreRuntime {
     public static final long MENU_ACTION_RING_CAPACITY = 16L * 1024L;
 
     /**
+     * Native config key publishing the off-heap live redstone signal mirror ({@code MRS1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_REDSTONE_MIRROR_RING = "marrow.redstone_mirror_ring";
+
+    /** Circular data byte capacity of the off-heap live redstone mirror ring ({@code 64 KiB}). */
+    public static final long REDSTONE_MIRROR_RING_CAPACITY = 64L * 1024L;
+
+    /**
+     * Native config key publishing the off-heap live redstone action ({@code MRS1})
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_REDSTONE_ACTION_RING = "marrow.redstone_action_ring";
+
+    /** Circular data byte capacity of the off-heap live redstone action ring ({@code 64 KiB}). */
+    public static final long REDSTONE_ACTION_RING_CAPACITY = 64L * 1024L;
+
+    /** Fixed byte length of one {@code MRS1} redstone sideband ring record. */
+    public static final int REDSTONE_REC_BYTES = 20;
+
+    /** {@code MRS1} opcode: host-to-native mirrored redstone signal ({@code 0..15}). */
+    public static final byte REDSTONE_OP_MIRROR = 0;
+
+    /** {@code MRS1} opcode: native-to-host emitted redstone signal ({@code 0..15}). */
+    public static final byte REDSTONE_OP_SET = 1;
+
+    /** {@code MRS1} opcode: native-to-host watch subscription for a queried block position. */
+    public static final byte REDSTONE_OP_WATCH = 2;
+
+    /**
+     * Native config key carrying the unsigned decimal {@code abi_vtable.SVC_BIT_*} mask
+     * advertised by {@code Core.host_caps_mask}.
+     */
+    public static final String CFG_HOST_SVC_CAPS_MASK = "marrow.host_svc_caps_mask";
+
+    /** Bitmask covering all 13 {@code abi_vtable.SVC_BIT_*} service groups ({@code 0x1FFF}). */
+    public static final long SVC_ALL_MASK = 0x1FFFL;
+
+    /** Client-only {@code abi_vtable.SVC_BIT_*} bits ({@code Input|Ui|Gpu|InputWrite|MenuWrite}). */
+    public static final long SVC_CLIENT_ONLY_BITS =
+        (1L << 1) | (1L << 5) | (1L << 6) | (1L << 11) | (1L << 12);
+
+    /** Server-only {@code abi_vtable.SVC_BIT_*} bits ({@code Admin|WorldWrite}). */
+    public static final long SVC_SERVER_ONLY_BITS = (1L << 4) | (1L << 8);
+
+    /** {@code Core.host_caps_mask} advertised on a dedicated server ({@code 0x079D}). */
+    public static final long SVC_DEDICATED_SERVER_MASK = SVC_ALL_MASK & ~SVC_CLIENT_ONLY_BITS;
+
+    /** {@code Core.host_caps_mask} advertised on a remote client-only session ({@code 0x1EEF}). */
+    public static final long SVC_CLIENT_REMOTE_MASK = SVC_ALL_MASK & ~SVC_SERVER_ONLY_BITS;
+
+    /** Maximum raw byte length accepted for {@link #CFG_VANILLA_TAGS_MTAG_HEX} before hex encoding. */
+    public static final int MAX_VANILLA_TAGS_MTAG_BYTES = 5_242_880 / 2;
+
+    /** Immutable dimension-scoped block coordinate key for live redstone state. */
+    public record RedstonePos(int dim, int x, int y, int z) {}
+
+    /**
      * Native config key publishing the retained dense UTF-8 LF-delimited
      * {@code Block.BLOCK_STATE_REGISTRY} off-heap region formatted as {@code "<addr>:<len>"}.
      */
@@ -435,6 +493,13 @@ public final class HostCoreRuntime {
         new SidebandRing(CFG_MENU_MIRROR_RING, "MENU_MIRROR", MENU_MIRROR_RING_CAPACITY);
     private final SidebandRing menuAction =
         new SidebandRing(CFG_MENU_ACTION_RING, "MENU_ACTION", MENU_ACTION_RING_CAPACITY);
+    private final SidebandRing redstoneMirror =
+        new SidebandRing(CFG_REDSTONE_MIRROR_RING, "REDSTONE_MIRROR", REDSTONE_MIRROR_RING_CAPACITY);
+    private final SidebandRing redstoneAction =
+        new SidebandRing(CFG_REDSTONE_ACTION_RING, "REDSTONE_ACTION", REDSTONE_ACTION_RING_CAPACITY);
+    private final ConcurrentHashMap<RedstonePos, Integer> emittedRedstone =
+        new ConcurrentHashMap<RedstonePos, Integer>();
+    private volatile long publishedHostSvcCapsMask = -1L;
     private final Object blockStatesRegionLock = new Object();
     private OffHeapRegion blockStatesRegion;
     private long blockStatesPublishedAddr;
@@ -1170,6 +1235,10 @@ public final class HostCoreRuntime {
             if (mmRb > 0) { reboundAny = true; } else if (mmRb < 0) { allNonZero = false; }
             int maRb = menuAction.rebindIfZeroLocked();
             if (maRb > 0) { reboundAny = true; } else if (maRb < 0) { allNonZero = false; }
+            int rmRb = redstoneMirror.rebindIfZeroLocked();
+            if (rmRb > 0) { reboundAny = true; } else if (rmRb < 0) { allNonZero = false; }
+            int raRb = redstoneAction.rebindIfZeroLocked();
+            if (raRb > 0) { reboundAny = true; } else if (raRb < 0) { allNonZero = false; }
         }
 
         synchronized (chunkIngestLock) {
@@ -1218,6 +1287,12 @@ public final class HostCoreRuntime {
         }
         if (initialized && menuAction.isAllocated()) {
             menuAction.publishIfNeeded();
+        }
+        if (initialized && redstoneMirror.isAllocated()) {
+            redstoneMirror.publishIfNeeded();
+        }
+        if (initialized && redstoneAction.isAllocated()) {
+            redstoneAction.publishIfNeeded();
         }
     }
 
@@ -1405,6 +1480,7 @@ public final class HostCoreRuntime {
             hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, chunkIngestRingAddress());
         }
         publishBridgeAddresses();
+        publishHostServiceCapsMask(computeHostServiceCapsMask(dedicatedServer, true));
 
         int rc = backend.init(hostFrame.address(), glLoaderAddr);
         if (rc != 0) {
@@ -1432,6 +1508,12 @@ public final class HostCoreRuntime {
         }
         if (menuAction.isAllocated()) {
             menuAction.publishIfNeeded();
+        }
+        if (redstoneMirror.isAllocated()) {
+            redstoneMirror.publishIfNeeded();
+        }
+        if (redstoneAction.isAllocated()) {
+            redstoneAction.publishIfNeeded();
         }
         if (!hasContentDefs) {
             contentLoaded = false;
@@ -3276,6 +3358,12 @@ public final class HostCoreRuntime {
             if (menuAction.isAllocated()) {
                 menuAction.publishIfNeeded();
             }
+            if (redstoneMirror.isAllocated()) {
+                redstoneMirror.publishIfNeeded();
+            }
+            if (redstoneAction.isAllocated()) {
+                redstoneAction.publishIfNeeded();
+            }
         }
         // Do not discard unread ChunkIngestRing records at loadLevel completion: spawn chunks
         // published during loadLevel must survive for the first tick (stale records from a prior
@@ -3433,6 +3521,9 @@ public final class HostCoreRuntime {
         clearEntityMirrorRing();
         menuMirror.clear();
         menuAction.clear();
+        redstoneMirror.clear();
+        redstoneAction.clear();
+        emittedRedstone.clear();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
         }
@@ -3490,6 +3581,10 @@ public final class HostCoreRuntime {
         clearEntityMirrorRingOnShutdown();
         menuMirror.clearOnShutdown();
         menuAction.clearOnShutdown();
+        redstoneMirror.clearOnShutdown();
+        redstoneAction.clearOnShutdown();
+        emittedRedstone.clear();
+        publishedHostSvcCapsMask = -1L;
         clearShaderBlockStatesRegionOnShutdown();
         clearShaderMsfuRegionOnShutdown();
         synchronized (chunkIngestConsumerLock) {
@@ -3642,6 +3737,12 @@ public final class HostCoreRuntime {
         }
         if (menuAction.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             menuAction.publishIfNeeded();
+        }
+        if (redstoneMirror.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            redstoneMirror.publishIfNeeded();
+        }
+        if (redstoneAction.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            redstoneAction.publishIfNeeded();
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
@@ -6003,6 +6104,158 @@ public final class HostCoreRuntime {
         menuAction.clear();
     }
 
+    /**
+     * Returns the {@code abi_vtable.SVC_BIT_*} mask supported for a host side and local-server
+     * availability: dedicated servers exclude client-only services ({@code 0x079D}), remote
+     * client-only sessions exclude server-only services ({@code 0x1EEF}), and integrated hosts
+     * advertise {@link #SVC_ALL_MASK} ({@code 0x1FFF}).
+     */
+    public static long computeHostServiceCapsMask(boolean dedicatedServer, boolean hasLocalServer) {
+        if (dedicatedServer) {
+            return SVC_DEDICATED_SERVER_MASK;
+        }
+        return hasLocalServer ? SVC_ALL_MASK : SVC_CLIENT_REMOTE_MASK;
+    }
+
+    /**
+     * Publishes the active {@code abi_vtable.SVC_BIT_*} mask to native runtime via
+     * {@value #CFG_HOST_SVC_CAPS_MASK}, skipping redundant writes when unchanged.
+     * Returns {@code true} when accepted or already published.
+     */
+    public boolean publishHostServiceCapsMask(long mask) {
+        if (shutdownDone || (mask & ~SVC_ALL_MASK) != 0L) {
+            return false;
+        }
+        if (mask == publishedHostSvcCapsMask) {
+            return true;
+        }
+        if (!backend.isBound()) {
+            return false;
+        }
+        int rc = backend.setConfig(0L, CFG_HOST_SVC_CAPS_MASK, Long.toUnsignedString(mask));
+        if (rc == 0) {
+            publishedHostSvcCapsMask = mask;
+            return true;
+        }
+        diagRing.warn("HOST_SVC_CAPS_REJECTED", "setConfig rejected " + CFG_HOST_SVC_CAPS_MASK + " rc=" + rc);
+        return false;
+    }
+
+    /** Returns the last {@code abi_vtable.SVC_BIT_*} mask published to native, or {@code -1L} if none. */
+    public long publishedHostServiceCapsMask() {
+        return publishedHostSvcCapsMask;
+    }
+
+    /**
+     * Returns the off-heap live redstone signal mirror ({@code MRS1}) {@link DualSpscRing}
+     * backing region, lazily allocating it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion redstoneMirrorRing() {
+        DualSpscRing ring = redstoneMirror.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            redstoneMirror.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the redstone mirror ring, or {@code 0L} when unallocated. */
+    public long redstoneMirrorRingAddress() {
+        return redstoneMirror.address();
+    }
+
+    /**
+     * Encodes and pushes one {@code 20 B} {@code MRS1} mirrored redstone signal record
+     * ({@code power} clamped to {@code 0..15}) into {@value #CFG_REDSTONE_MIRROR_RING}.
+     */
+    public boolean publishRedstoneSignal(int dim, int x, int y, int z, int power) {
+        byte[] rec = new byte[REDSTONE_REC_BYTES];
+        encodeRedstoneRecord(rec, 0, dim, x, y, z, REDSTONE_OP_MIRROR, power);
+        return redstoneMirror.push(rec, 0, REDSTONE_REC_BYTES);
+    }
+
+    /** Encodes one {@code 20 B} little-endian {@code MRS1} record into {@code dst} at {@code off}. */
+    public static void encodeRedstoneRecord(
+        byte[] dst, int off, int dim, int x, int y, int z, byte op, int power
+    ) {
+        int clamped = power < 0 ? 0 : Math.min(15, power);
+        Xxh64.putLe32(dst, off, dim);
+        Xxh64.putLe32(dst, off + 4, x);
+        Xxh64.putLe32(dst, off + 8, y);
+        Xxh64.putLe32(dst, off + 12, z);
+        dst[off + 16] = op;
+        dst[off + 17] = (byte) clamped;
+        dst[off + 18] = 0;
+        dst[off + 19] = 0;
+    }
+
+    /**
+     * Returns the off-heap live redstone action ({@code MRS1}) {@link DualSpscRing}
+     * backing region, lazily allocating it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion redstoneActionRing() {
+        DualSpscRing ring = redstoneAction.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            redstoneAction.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the redstone action ring, or {@code 0L} when unallocated. */
+    public long redstoneActionRingAddress() {
+        return redstoneAction.address();
+    }
+
+    /**
+     * Pops one raw {@code MRS1} redstone action record from {@value #CFG_REDSTONE_ACTION_RING}
+     * into {@code dst}, returning the record length or {@code -1} when empty or unallocated.
+     */
+    public int pollRedstoneAction(byte[] dst) {
+        return redstoneAction.poll(dst);
+    }
+
+    /**
+     * Stores or clears ({@code power <= 0}) the mod-emitted redstone signal ({@code 0..15}) at
+     * {@code (dim, x, y, z)} and returns the previous emitted power ({@code 0} if unset).
+     */
+    public int setEmittedRedstone(int dim, int x, int y, int z, int power) {
+        int clamped = power < 0 ? 0 : Math.min(15, power);
+        RedstonePos key = new RedstonePos(dim, x, y, z);
+        Integer prev = clamped == 0 ? emittedRedstone.remove(key) : emittedRedstone.put(key, Integer.valueOf(clamped));
+        return prev != null ? prev.intValue() : 0;
+    }
+
+    /** Returns the mod-emitted redstone signal ({@code 0..15}) at {@code (dim, x, y, z)}. */
+    public int getEmittedRedstone(int dim, int x, int y, int z) {
+        if (emittedRedstone.isEmpty()) {
+            return 0;
+        }
+        Integer v = emittedRedstone.get(new RedstonePos(dim, x, y, z));
+        return v != null ? v.intValue() : 0;
+    }
+
+    /** Clears all stored mod-emitted redstone signals (called on server stop and shutdown). */
+    public void clearEmittedRedstone() {
+        emittedRedstone.clear();
+    }
+
+    /**
+     * Publishes a compiled {@code MTAG} v1 CSR byte buffer to native runtime via
+     * {@value #CFG_VANILLA_TAGS_MTAG_HEX}. Rejects {@code null}, empty, or oversized payloads.
+     */
+    public boolean publishVanillaTagsMtag(byte[] mtag) {
+        if (shutdownDone || mtag == null || mtag.length < MTAG_V1_HEADER_BYTES) {
+            return false;
+        }
+        if (mtag.length > MAX_VANILLA_TAGS_MTAG_BYTES) {
+            diagRing.warn("VANILLA_TAGS_TOO_LARGE", "Skipped MTAG publish bytes=" + mtag.length);
+            return false;
+        }
+        if (!backend.isBound()) {
+            return false;
+        }
+        return setConfig(0L, CFG_VANILLA_TAGS_MTAG_HEX, toLowerHex(mtag)) == 0;
+    }
+
     private final class SidebandRing {
         private final String cfgKey;
         private final String tag;
@@ -6645,54 +6898,71 @@ public final class HostCoreRuntime {
      * matching {@code packages/game/datapack/tags.blood} ({@code TagRegistryKind.Item = 1}).
      */
     public static byte[] encodeMtagV1(Map<Long, long[]> itemTags) {
-        List<Long> tagKeys = new ArrayList<Long>();
-        if (itemTags != null) {
-            for (Long k : itemTags.keySet()) {
-                if (k != null && k.longValue() != 0L) {
-                    tagKeys.add(k);
-                }
-            }
-        }
-        Collections.sort(tagKeys, new Comparator<Long>() {
-            @Override
-            public int compare(Long a, Long b) {
-                return Long.compareUnsigned(a.longValue(), b.longValue());
-            }
-        });
-        int tagN = tagKeys.size();
-        int[] memOffs = new int[tagN];
-        int[] memLens = new int[tagN];
+        return encodeMtagV1(null, itemTags, null, null, null);
+    }
+
+    /**
+     * Encodes all 5 standard tag registry kinds ({@code Block=0}, {@code Item=1}, {@code Fluid=2},
+     * {@code EntityType=3}, {@code Biome=4}) into the {@code MTAG} v1 CSR format matching
+     * {@code packages/game/datapack/tags.blood}. Any kind map may be {@code null} or empty.
+     */
+    public static byte[] encodeMtagV1(
+        Map<Long, long[]> blockTags,
+        Map<Long, long[]> itemTags,
+        Map<Long, long[]> fluidTags,
+        Map<Long, long[]> entityTypeTags,
+        Map<Long, long[]> biomeTags
+    ) {
+        List<Map<Long, long[]>> kinds = Arrays.asList(blockTags, itemTags, fluidTags, entityTypeTags, biomeTags);
+        int[] kindOffs = new int[6];
+        List<Long> allTagKeys = new ArrayList<Long>();
+        List<Integer> allMemOffs = new ArrayList<Integer>();
+        List<Integer> allMemLens = new ArrayList<Integer>();
         List<Long> allMembers = new ArrayList<Long>();
-        for (int i = 0; i < tagN; i++) {
-            long[] raw = itemTags.get(tagKeys.get(i));
-            memOffs[i] = allMembers.size();
-            if (raw == null || raw.length == 0) {
-                memLens[i] = 0;
+        Comparator<Long> unsignedCmp = Long::compareUnsigned;
+        for (int k = 0; k < 5; k++) {
+            kindOffs[k] = allTagKeys.size();
+            Map<Long, long[]> map = kinds.get(k);
+            if (map == null || map.isEmpty()) {
                 continue;
             }
-            Long[] boxed = new Long[raw.length];
-            int n = 0;
-            for (int j = 0; j < raw.length; j++) {
-                if (raw[j] != 0L) {
-                    boxed[n++] = Long.valueOf(raw[j]);
+            List<Long> tagKeys = new ArrayList<Long>(map.size());
+            for (Long key : map.keySet()) {
+                if (key != null && key.longValue() != 0L) {
+                    tagKeys.add(key);
                 }
             }
-            Arrays.sort(boxed, 0, n, new Comparator<Long>() {
-                @Override
-                public int compare(Long a, Long b) {
-                    return Long.compareUnsigned(a.longValue(), b.longValue());
-                }
-            });
-            int kept = 0;
-            for (int j = 0; j < n; j++) {
-                if (kept > 0 && allMembers.get(allMembers.size() - 1).longValue() == boxed[j].longValue()) {
+            Collections.sort(tagKeys, unsignedCmp);
+            for (int i = 0; i < tagKeys.size(); i++) {
+                Long tk = tagKeys.get(i);
+                allTagKeys.add(tk);
+                allMemOffs.add(Integer.valueOf(allMembers.size()));
+                long[] raw = map.get(tk);
+                if (raw == null || raw.length == 0) {
+                    allMemLens.add(Integer.valueOf(0));
                     continue;
                 }
-                allMembers.add(boxed[j]);
-                kept++;
+                Long[] boxed = new Long[raw.length];
+                int n = 0;
+                for (int j = 0; j < raw.length; j++) {
+                    if (raw[j] != 0L) {
+                        boxed[n++] = Long.valueOf(raw[j]);
+                    }
+                }
+                Arrays.sort(boxed, 0, n, unsignedCmp);
+                int kept = 0;
+                for (int j = 0; j < n; j++) {
+                    if (kept > 0 && allMembers.get(allMembers.size() - 1).longValue() == boxed[j].longValue()) {
+                        continue;
+                    }
+                    allMembers.add(boxed[j]);
+                    kept++;
+                }
+                allMemLens.add(Integer.valueOf(kept));
             }
-            memLens[i] = kept;
         }
+        int tagN = allTagKeys.size();
+        kindOffs[5] = tagN;
         int memN = allMembers.size();
         byte[] out = new byte[MTAG_V1_HEADER_BYTES + tagN * MTAG_V1_DEF_BYTES + memN * 8];
         int p = 0;
@@ -6700,19 +6970,15 @@ public final class HostCoreRuntime {
         Xxh64.putLe32(out, p, MTAG_V1_VERSION); p += 4;
         Xxh64.putLe32(out, p, tagN); p += 4;
         Xxh64.putLe32(out, p, memN); p += 4;
-        // kind_offs[0..5]: Block=[0,0), Item=[0,tagN), Fluid/EntityType/Biome=[tagN,tagN).
-        Xxh64.putLe32(out, p, 0); p += 4;
-        Xxh64.putLe32(out, p, 0); p += 4;
-        Xxh64.putLe32(out, p, tagN); p += 4;
-        Xxh64.putLe32(out, p, tagN); p += 4;
-        Xxh64.putLe32(out, p, tagN); p += 4;
-        Xxh64.putLe32(out, p, tagN); p += 4;
+        for (int k = 0; k < 6; k++) {
+            Xxh64.putLe32(out, p, kindOffs[k]); p += 4;
+        }
         Xxh64.putLe32(out, p, 0); p += 4;
         Xxh64.putLe32(out, p, 0); p += 4;
         for (int i = 0; i < tagN; i++) {
-            putLe64(out, p, tagKeys.get(i).longValue()); p += 8;
-            Xxh64.putLe32(out, p, memOffs[i]); p += 4;
-            Xxh64.putLe32(out, p, memLens[i]); p += 4;
+            putLe64(out, p, allTagKeys.get(i).longValue()); p += 8;
+            Xxh64.putLe32(out, p, allMemOffs.get(i).intValue()); p += 4;
+            Xxh64.putLe32(out, p, allMemLens.get(i).intValue()); p += 4;
         }
         for (int i = 0; i < memN; i++) {
             putLe64(out, p, allMembers.get(i).longValue()); p += 8;

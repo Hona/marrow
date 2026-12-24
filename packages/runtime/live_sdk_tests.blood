@@ -1,0 +1,298 @@
+namespace runtime
+
+// Regression tests for issue #155: live Data.tag_has, WorldRead/WorldWrite redstone,
+// Gpu.mesh_register, and Core.host_caps_mask.
+
+priv fn lst_build_mtag_single(kind_code: u64, tag_hash: u64, member_a: u64, member_b: u64) -> Vec<u8> {
+    let lo: u64 = if member_a <= member_b { member_a } else { member_b }
+    let hi: u64 = if member_a <= member_b { member_b } else { member_a }
+    let mem_n: u32 = if lo == hi { 1u32 } else { 2u32 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64 + 16u64 + mem_n.to_u64() * 8u64)
+    out.push_u32_le(RT_MTAG_MAGIC)
+    out.push_u32_le(RT_MTAG_VERSION)
+    out.push_u32_le(1u32)
+    out.push_u32_le(mem_n)
+    let k: u64 = 0u64
+    while k < 6u64 {
+        out.push_u32_le(if k <= kind_code { 0u32 } else { 1u32 })
+        k += 1u64
+    }
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u64_le(tag_hash)
+    out.push_u32_le(0u32)
+    out.push_u32_le(mem_n)
+    out.push_u64_le(lo)
+    if mem_n == 2u32 {
+        out.push_u64_le(hi)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn lst_to_lower_hex(raw: [u8]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        out.push_byte(digits[((b >> 4u8) & 0x0Fu8).to_u64()])
+        out.push_byte(digits[(b & 0x0Fu8).to_u64()])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn lst_build_mmdl_quad_clot(model_key: u64) -> Vec<u8> {
+    let mmdl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + 24u64 + 32u64)
+    mmdl.push_u32_le(CLOT_MMDL_MAGIC)
+    mmdl.push_u32_le(1u32)
+    mmdl.push_u32_le(1u32)
+    mmdl.push_u32_le(0u32)
+    // 24-byte ModelEntry
+    mmdl.push_u64_le(model_key)
+    mmdl.push_u32_le(0u32)
+    mmdl.push_u32_le(0u32)
+    mmdl.push_u16_le(1u16)
+    mmdl.push_u16_le(0xFFFFu16)
+    mmdl.push_u16_le(0u16)
+    mmdl.push_byte(0u8)
+    mmdl.push_byte(0u8)
+    // 32-byte MmdlQuad: unit quad on y = 1.0 in [0, 1] x [0, 1].
+    let qbuf: [u8; 32] = [0u8; 32]
+    let q: gpu.MmdlQuad = gpu.MmdlQuad {
+        v_packed: [
+            gpu.icon_pack_mmdl_vertex(0.0f32, 1.0f32, 0.0f32, 0u8),
+            gpu.icon_pack_mmdl_vertex(0.0f32, 1.0f32, 1.0f32, 1u8),
+            gpu.icon_pack_mmdl_vertex(1.0f32, 1.0f32, 1.0f32, 2u8),
+            gpu.icon_pack_mmdl_vertex(1.0f32, 1.0f32, 0.0f32, 3u8),
+        ],
+        uv_unorm16: [0u16, 0u16, 65535u16, 65535u16],
+        oct_normal: 0u16,
+        tex_id: 0u16,
+        cull_face: 1u8,
+        tint_idx: 0xFFu8,
+        emissive: 0u8,
+        uv_rot_flags: 0u8,
+    }
+    let _ok: bool = gpu.write_mmdl_quad_le(mut qbuf, 0u64, q)
+    mmdl.push_bytes(qbuf)
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_MODELS_PACK, 1u32, mmdl.view_of())
+    pack.ClotBuilder.finish(move cb)
+}
+
+test "issue_155_tag_has_reads_mounted_clot_slots_bin_tables_and_vanilla_mtag" {
+    provide { sys.SysC, RtC } {
+        let tag_item: u64 = content.id_hash_full("c:ingots/iron")
+        let iron: u64 = content.id_hash_full("minecraft:iron_ingot")
+        let steel: u64 = content.id_hash_full("demo:steel_ingot")
+        let tag_fluid: u64 = content.id_hash_full("minecraft:water")
+        let water: u64 = content.id_hash_full("minecraft:water")
+        let tag_block: u64 = content.id_hash_full("minecraft:logs")
+        let oak_log: u64 = content.id_hash_full("minecraft:oak_log")
+
+        // Slot 0: MTAG in SECT_CONTENT_DEFS (slot 10).
+        let mt0: Vec<u8> = lst_build_mtag_single(1u64, tag_item, iron, iron)
+        let cb0: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.set_section_bytes(mut cb0, pack.SECT_CONTENT_DEFS, 1u32, mt0.view_of())
+        let c0: Vec<u8> = pack.ClotBuilder.finish(move cb0)
+        let a0: u64 = test_alloc_copy(c0.view_of())
+        defer RtC.mrt_free(a0)
+
+        // Slot 3: fused MTAG in SECT_BIN_TABLES (slot 5) under FourCC MTAG.
+        let mt1: Vec<u8> = lst_build_mtag_single(2u64, tag_fluid, water, water)
+        let c1: Vec<u8> = lt_build_bin_tables_clot(RT_MTAG_MAGIC, mt1.view_of(), 0u32, "")
+        let a1: u64 = test_alloc_copy(c1.view_of())
+        defer RtC.mrt_free(a1)
+
+        // Host-exported vanilla MTAG via CFG_VANILLA_TAGS_MTAG_HEX.
+        let mt_van: Vec<u8> = lst_build_mtag_single(0u64, tag_block, oak_log, oak_log)
+        let van_hex: str = lst_to_lower_hex(mt_van.view_of())
+
+        let b: HostBridge = HostBridge.new()
+        b.clot_addrs[0u64] = a0
+        b.clot_lens[0u64] = c0.len()
+        b.clot_addrs[3u64] = a1
+        b.clot_lens[3u64] = c1.len()
+        b.config.insert(CFG_VANILLA_TAGS_MTAG_HEX.clone(), move van_hex)
+        // Packed ResourceKey resolved via canonical_hashes.
+        b.sim.canonical_hashes.insert(rtw_def_hash_key(content.TBL_ITEM.to_u8(), 7u32), iron)
+        b.sim.canonical_hashes.insert(rtw_def_hash_key(content.TBL_FLUID.to_u8(), 2u32), water)
+
+        assert rtw_tag_has(mut b, tag_item, resource.key_from_bits(iron))
+        assert !rtw_tag_has(mut b, tag_item, resource.key_from_bits(steel))
+        assert rtw_tag_has(mut b, tag_item, resource.key_new(.Item, 7u32, 99u32))
+        assert rtw_tag_has(mut b, tag_fluid, resource.key_from_bits(water))
+        assert rtw_tag_has(mut b, tag_fluid, resource.key_new(.Fluid, 2u32, 0u32))
+        assert rtw_tag_has(mut b, tag_block, resource.key_from_bits(oak_log))
+        assert !rtw_tag_has(mut b, tag_block, resource.key_empty())
+        assert !rtw_tag_has(mut b, 0u64, resource.key_from_bits(iron))
+
+        // Clearing vanilla MTAG config clears cached entries.
+        b.config.insert(CFG_VANILLA_TAGS_MTAG_HEX.clone(), "")
+        assert !rtw_tag_has(mut b, tag_block, resource.key_from_bits(oak_log))
+        assert rtw_tag_has(mut b, tag_item, resource.key_from_bits(iron))
+    }
+}
+
+test "issue_155_redstone_live_mirror_and_action_rings" {
+    provide { sys.SysC, RtC } {
+        let cap: u64 = 1024u64
+        let total: u64 = dual_ring_total_bytes(cap)
+        let mr_addr: u64 = RtC.mrt_alloc_zero(total)
+        let ar_addr: u64 = RtC.mrt_alloc_zero(total)
+        defer RtC.mrt_free(mr_addr)
+        defer RtC.mrt_free(ar_addr)
+        assert dual_ring_init(mr_addr, cap)
+        assert dual_ring_init(ar_addr, cap)
+
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b: HostBridge = HostBridge.new()
+        b.is_headless_sim = false
+        b.frame_addr = 0x1000u64
+        b.config.insert(CFG_REDSTONE_MIRROR_RING.clone(), "${mr_addr}:${total}")
+        b.config.insert(CFG_REDSTONE_ACTION_RING.clone(), "${ar_addr}:${total}")
+        std.hot.box_put<HostBridge>(bh, move b)
+        defer {
+            let _cur: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        // First live redstone_get returns 0 and emits one WATCH record (not duplicated on repeat).
+        provide { RuntimeWorld(bh) } {
+            assert RtWorld.redstone_get(-1i32, 4i32, 64i32, -8i32) == 0u8
+            assert RtWorld.redstone_get(-1i32, 4i32, 64i32, -8i32) == 0u8
+        }
+        let rec: [u8; 20] = [0u8; 20]
+        assert dual_ring_pop(ar_addr, mut rec) == 20i64
+        assert wire.get_i32_le(rec, 0u64) == -1i32
+        assert wire.get_i32_le(rec, 4u64) == 4i32
+        assert wire.get_i32_le(rec, 8u64) == 64i32
+        assert wire.get_i32_le(rec, 12u64) == -8i32
+        assert rec[16u64] == RT_REDSTONE_OP_WATCH
+        assert dual_ring_pop(ar_addr, mut rec) == DUAL_RING_EMPTY
+
+        // Host publishes mirrored signal 13 -> live redstone_get reads 13.
+        let mrec: [u8; 20] = [0u8; 20]
+        rt_encode_redstone_rec(mut mrec, PendingRedstoneAction {
+            dim: -1i32, x: 4i32, y: 64i32, z: -8i32, op: RT_REDSTONE_OP_MIRROR, power: 13u8,
+        })
+        assert dual_ring_push(mr_addr, mrec)
+        provide { RuntimeWorld(bh) } {
+            assert RtWorld.redstone_get(-1i32, 4i32, 64i32, -8i32) == 13u8
+            // redstone_set clamps to 15 and pushes a SET action.
+            RtWorld.redstone_set(0i32, 1i32, 70i32, 2i32, 42u8)
+            assert RtWorld.redstone_get(0i32, 1i32, 70i32, 2i32) == 15u8
+        }
+        assert dual_ring_pop(ar_addr, mut rec) == 20i64
+        assert wire.get_i32_le(rec, 0u64) == 0i32
+        assert wire.get_i32_le(rec, 4u64) == 1i32
+        assert wire.get_i32_le(rec, 8u64) == 70i32
+        assert wire.get_i32_le(rec, 12u64) == 2i32
+        assert rec[16u64] == RT_REDSTONE_OP_SET
+        assert rec[17u64] == 15u8
+    }
+}
+
+test "issue_155_mesh_register_uploads_mmdl_to_mrhi_and_rejects_missing" {
+    provide { sys.SysC, RtC } {
+        let key: u64 = 0xCAFE_BABEu64
+        let clot: Vec<u8> = lst_build_mmdl_quad_clot(key)
+        let c_addr: u64 = test_alloc_copy(clot.view_of())
+        defer RtC.mrt_free(c_addr)
+
+        let cmd_cap: u64 = 16384u64
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cmd_cap))
+        let dg_cap: u64 = 1024u64
+        let dg_addr: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(dg_cap))
+        defer RtC.mrt_free(cmd_addr)
+        defer RtC.mrt_free(dg_addr)
+        assert dual_ring_init(cmd_addr, cmd_cap)
+        assert dual_ring_init(dg_addr, dg_cap)
+
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let b: HostBridge = HostBridge.new()
+        b.clot_addrs[2u64] = c_addr
+        b.clot_lens[2u64] = clot.len()
+        b.diag_ring_addr = dg_addr
+        b.ring_routes.is_dual = true
+        b.ring_routes.client_cmd = cmd_addr
+        b.cmd_ring_addr = cmd_addr
+        std.hot.box_put<HostBridge>(bh, move b)
+        defer {
+            let _cur: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        // Missing asset_hash returns 0 and emits GPU_MESH_NOT_FOUND diagnostic.
+        let miss: u32 = provide { RuntimeGpu(bh) } { RtGpu.mesh_register(0xDEADu64) }
+        assert miss == 0u32
+        let dbuf: [u8; 256] = [0u8; 256]
+        let dn: i64 = dual_ring_pop(dg_addr, mut dbuf)
+        assert dn >= 8i64
+        let code_len: u64 = wire.get_u16_le(dbuf, 4u64).to_u64()
+        assert bytes_to_str(dbuf[8u64..8u64 + code_len]) == "GPU_MESH_NOT_FOUND"
+
+        // Valid MMDL v1 mesh in slot 2 decodes to 4 Vertex32 (128 B) + 6 indices and registers once.
+        let mid: u32 = provide { RuntimeGpu(bh) } { RtGpu.mesh_register(key) }
+        assert mid == 1u32
+        let mid_dup: u32 = provide { RuntimeGpu(bh) } { RtGpu.mesh_register(key) }
+        assert mid_dup == mid
+        let b_mid: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_mid.pending_mesh_uploads.len() == 1u64
+        assert b_mid.pending_mesh_uploads[0u64].verts_32b.len() == 128u64
+        assert b_mid.pending_mesh_uploads[0u64].indices.len() == 6u64
+        std.hot.box_put<HostBridge>(bh, move b_mid)
+
+        // Flushing MRHI drains the upload and populates mrhi_mesh_indices[mid] == 6.
+        rt_flush_mrhi_vfx(bh, 320i32, 240i32)
+        let b_after: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_after.pending_mesh_uploads.len() == 0u64
+        assert b_after.mrhi_mesh_indices.lookup(mid) == .Some(6u32)
+        std.hot.box_put<HostBridge>(bh, move b_after)
+    }
+}
+
+test "issue_155_host_caps_mask_respects_server_flag_and_config" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live } {
+        assert RT_SVC_DEDICATED_SERVER_MASK == 0x079Du64
+        assert RT_SVC_CLIENT_REMOTE_MASK == 0x1EEFu64
+        assert rt_default_host_svc_caps(wire.HOST_FLAG_SERVER) == 0x079Du64
+        assert rt_default_host_svc_caps(0u32) == abi_vtable.SVC_ALL_MASK
+
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        defer {
+            let _cur: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.host_flags = wire.HOST_FLAG_SERVER
+        core.host_svc_caps_mask = rt_default_host_svc_caps(core.host_flags)
+        sync_bridge_for_bmod_init(core)
+        let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b0.sim.host_caps_mask == RT_SVC_DEDICATED_SERVER_MASK
+        std.hot.box_put<HostBridge>(bh, move b0)
+
+        // Explicit config updates mask, rejects invalid/out-of-range, and empty resets to default.
+        assert !rt_cfg_would_change(CFG_HOST_SVC_CAPS_MASK, "7919")
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_SVC_CAPS_MASK.clone(), "not-a-num") == -2i32
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_SVC_CAPS_MASK.clone(), "999999") == -2i32
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_SVC_CAPS_MASK.clone(), "${RT_SVC_CLIENT_REMOTE_MASK}") == 0i32
+        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b1.sim.host_caps_mask == RT_SVC_CLIENT_REMOTE_MASK
+        std.hot.box_put<HostBridge>(bh, move b1)
+
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_SVC_CAPS_MASK.clone(), "") == 0i32
+        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b2.sim.host_caps_mask == RT_SVC_DEDICATED_SERVER_MASK
+        std.hot.box_put<HostBridge>(bh, move b2)
+    }
+}

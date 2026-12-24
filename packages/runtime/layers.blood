@@ -644,18 +644,7 @@ priv layer RuntimeGpu(h: u64): RtGpu needs { sys.SysC } {
     fn mesh_register(asset_hash: u64) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        if asset_hash == 0u64 {
-            return 0u32
-        }
-        let i: u64 = 0u64
-        while i < b.sim.mesh_hashes.len() {
-            if b.sim.mesh_hashes[i] == asset_hash {
-                return (i + 1u64).to_u32()
-            }
-            i += 1u64
-        }
-        b.sim.mesh_hashes.push(asset_hash)
-        b.sim.mesh_hashes.len().to_u32()
+        rt_mesh_register_from_clot(mut b, asset_hash)
     }
     fn mesh_draw_instanced(mesh_id: u32, instances: [marrow.MeshInstance]) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
@@ -716,6 +705,136 @@ priv layer RuntimeGpu(h: u64): RtGpu needs { sys.SysC } {
         b.sim.material_hints.push((target_hash, hint))
         b.sim.material_hints.len().to_u16()
     }
+}
+
+priv fn rt_mmdl_rect_corner_uv(uv_rect: [u16; 4], corner_rot: u8) -> [u16; 2] {
+    let idx: u8 = corner_rot & 3u8
+    if idx == 0u8 {
+        [uv_rect[0], uv_rect[1]]
+    } else if idx == 1u8 {
+        [uv_rect[2], uv_rect[1]]
+    } else if idx == 2u8 {
+        [uv_rect[2], uv_rect[3]]
+    } else {
+        [uv_rect[0], uv_rect[3]]
+    }
+}
+
+priv fn rt_decode_mmdl_quads_to_v32(quad_bytes: [u8]) -> Option<(Vec<u8>, Vec<u32>)> {
+    if quad_bytes.len() == 0u64 || quad_bytes.len() % gpu.ICON_MMDL_QUAD_BYTES != 0u64 {
+        return .None
+    }
+    let qcount: u64 = quad_bytes.len() / gpu.ICON_MMDL_QUAD_BYTES
+    let max_qv: u64 = marrow.MESH_UPLOAD_MAX_VERT_BYTES / (4u64 * mesh.VERTEX32_BYTES)
+    let max_qi: u64 = marrow.MESH_UPLOAD_MAX_INDICES / 6u64
+    if qcount == 0u64 || qcount > max_qv || qcount > max_qi {
+        return .None
+    }
+    let verts: Vec<u8> = Vec.filled<u8>(qcount * 4u64 * mesh.VERTEX32_BYTES, 0u8)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(qcount * 6u64)
+    let qi: u64 = 0u64
+    while qi < qcount {
+        let .Some(q) = gpu.read_mmdl_quad_le(quad_bytes, qi * gpu.ICON_MMDL_QUAD_BYTES) else {
+            return .None
+        }
+        let u0: (f32, f32, f32, u8) = gpu.icon_unpack_mmdl_vertex(q.v_packed[0])
+        let u1: (f32, f32, f32, u8) = gpu.icon_unpack_mmdl_vertex(q.v_packed[1])
+        let u2: (f32, f32, f32, u8) = gpu.icon_unpack_mmdl_vertex(q.v_packed[2])
+        let u3: (f32, f32, f32, u8) = gpu.icon_unpack_mmdl_vertex(q.v_packed[3])
+        let (nx, ny, nz): (f32, f32, f32) = if q.oct_normal != 0u16 {
+            gpu.icon_decode_oct_u16(q.oct_normal)
+        } else {
+            let e1: math.V3 = math.v3(u1.0 - u0.0, u1.1 - u0.1, u1.2 - u0.2)
+            let e2: math.V3 = math.v3(u2.0 - u0.0, u2.1 - u0.1, u2.2 - u0.2)
+            let cr: math.V3 = math.v3_cross(e1, e2)
+            let len_sq: f32 = cr.x * cr.x + cr.y * cr.y + cr.z * cr.z
+            if len_sq > 1.0e-12f32 && std.f32.is_finite(len_sq) {
+                let inv_l: f32 = 1.0f32 / std.f32.sqrt(len_sq)
+                (cr.x * inv_l, cr.y * inv_l, cr.z * inv_l)
+            } else {
+                (0.0f32, 1.0f32, 0.0f32)
+            }
+        }
+        let (onx, ony): (i16, i16) = mesh.oct_encode_snorm16(nx, ny, nz)
+        let rot: u8 = q.uv_rot_flags & 3u8
+        let pts: [(f32, f32, f32, u8); 4] = [u0, u1, u2, u3]
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let pt: (f32, f32, f32, u8) = pts[c]
+            let uv: [u16; 2] = rt_mmdl_rect_corner_uv(q.uv_unorm16, pt.3 + rot)
+            let v: mesh.Vertex32 = mesh.Vertex32 {
+                pos: [pt.0, pt.1, pt.2],
+                oct_norm_tan: [onx, ony, 0i16, 0i16],
+                uv: uv,
+                joints: [0u8, 0u8, 0u8, 0u8],
+                weights: [255u8, 0u8, 0u8, 0u8],
+            }
+            if !mesh.write_vertex32_le(mut verts.view_of_mut(), (qi * 4u64 + c) * mesh.VERTEX32_BYTES, v) {
+                return .None
+            }
+            c += 1u64
+        }
+        let base: u32 = (qi * 4u64).to_u32()
+        indices.push(base)
+        indices.push(base + 1u32)
+        indices.push(base + 2u32)
+        indices.push(base)
+        indices.push(base + 2u32)
+        indices.push(base + 3u32)
+        qi += 1u64
+    }
+    .Some((move verts, move indices))
+}
+
+priv fn rt_warn_mesh_not_found(mut b: HostBridge, asset_hash: u64, reason: str) needs { sys.SysC } {
+    let msg: str = "GPU_MESH_NOT_FOUND: Gpu.mesh_register(${asset_hash}) failed (${reason}); returning 0"
+    let slot_i16: i16 = if b.active_mod_slot != NO_ACTIVE_MOD_SLOT && b.active_mod_slot < 32768u32 {
+        b.active_mod_slot.to_i32().to_i16()
+    } else {
+        DIAG_NO_MOD_SLOT
+    }
+    let _d: bool = dual_ring_diag_push(
+        b.diag_ring_addr,
+        DIAG_SEV_WARN,
+        slot_i16,
+        "GPU_MESH_NOT_FOUND",
+        msg,
+    )
+    b.pending_logs.push(PendingLog {
+        level: DIAG_SEV_WARN,
+        mod_id: b.active_mod_id.clone(),
+        msg: msg,
+    })
+}
+
+/// Resolves a baked `MMDL` v1 mesh keyed by `asset_hash` from mounted `.clot` slots,
+/// decodes its `BakedQuad` records into `Vertex32` + CCW `u32` indices, and stages it via
+/// `rt_mesh_upload_v32`. Returns an existing handle on repeat lookup, or `0` (with a
+/// `GPU_MESH_NOT_FOUND` warning) when `asset_hash` is missing or invalid.
+pub fn rt_mesh_register_from_clot(mut b: HostBridge, asset_hash: u64) -> u32 needs { sys.SysC } {
+    if asset_hash == 0u64 {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < b.sim.mesh_hashes.len() {
+        if b.sim.mesh_hashes[i] == asset_hash {
+            return (i + 1u64).to_u32()
+        }
+        i += 1u64
+    }
+    let .Some(quad_bytes) = clot_slots_copy_mmdl_quads(b.clot_addrs, b.clot_lens, b.clot_gens, asset_hash) else {
+        rt_warn_mesh_not_found(mut b, asset_hash, "no baked MMDL v1 mesh in mounted .clot slots")
+        return 0u32
+    }
+    let .Some((verts, indices)) = rt_decode_mmdl_quads_to_v32(quad_bytes.view_of()) else {
+        rt_warn_mesh_not_found(mut b, asset_hash, "invalid or oversized MMDL v1 quad data")
+        return 0u32
+    }
+    let mid: u32 = rt_mesh_upload_v32(mut b, asset_hash, move verts, move indices, 0u32)
+    if mid == 0u32 {
+        rt_warn_mesh_not_found(mut b, asset_hash, "mesh upload rejected")
+    }
+    mid
 }
 
 /// Registers or replaces a raw indexed 32-byte `Vertex32` mesh for `asset_hash` on `HostBridge`

@@ -478,7 +478,7 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
             assert tid > 0u32
             let px: [u8; 16] = [255u8; 16]
             assert RtGpu.tex_upload(tid, 0u32, 0u32, 2u32, 2u32, px)
-            assert RtGpu.mesh_register(0x1234u64) > 0u32
+            assert RtGpu.mesh_register(0x1234u64) == 0u32
             RtGpu.mark_chunk_dirty(0i32, 16i32, 64i32, -16i32)
 
 
