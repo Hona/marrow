@@ -6875,6 +6875,20 @@ priv fn svc_dispatch_world_write(
         }
         let r: marrow.ActReply = provide { RuntimeWorldWrite(bh) } { marrow.WorldWrite.act(pid, a) }
         svc_reply_u8(out_ptr, out_cap, marrow.act_reply_id(r))
+    } else if op == marrow.OP_WW_ENTITY_SET_VELOCITY {
+        if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let entity: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let vx: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 8u64))
+        let vy: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 12u64))
+        let vz: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 16u64))
+        if !std.f32.is_finite(vx) || !std.f32.is_finite(vy) || !std.f32.is_finite(vz) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.entity_set_velocity(entity, vx, vy, vz)
+        }
+        svc_reply_bool(out_ptr, out_cap, ok)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

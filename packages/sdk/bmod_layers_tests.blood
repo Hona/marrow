@@ -1239,6 +1239,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert !WorldWrite.entity_dismount(ai.EntityId { bits: 1u64 })
                         assert !WorldWrite.entity_set_pose(ai.EntityId { bits: 2u64 }, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32)
                         assert WorldWrite.act(1u32, Act.guard(1.0f32, 1.0f32)) == .Denied
+                        assert !WorldWrite.entity_set_velocity(ai.EntityId { bits: 2u64 }, 0.0f32, 0.0f32, 0.0f32)
                     },
                     9u32 => {
                         let b: [u8; 8] = [0u8; 8]

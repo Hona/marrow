@@ -3295,6 +3295,7 @@ priv layer V2tGatedCloseWorldWrite(
     fn entity_dismount(rider: ai.EntityId) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_dismount(rider) } }
     fn entity_set_pose(entity: ai.EntityId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_set_pose(entity, x, y, z, yaw, pitch) } }
     fn act(player_id: u32, a: marrow.Act) -> marrow.ActReply { provide { marrow.SimHost(s) } { marrow.WorldWrite.act(player_id, a) } }
+    fn entity_set_velocity(entity: ai.EntityId, vx: f32, vy: f32, vz: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_set_velocity(entity, vx, vy, vz) } }
 }
 
 priv fn v2t_forge_interact_event(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> marrow.EventContext {

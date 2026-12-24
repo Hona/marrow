@@ -4357,6 +4357,41 @@ pub fn sim_entity_set_pose_locked(
     true
 }
 
+/// Updates the simulated velocity of `entity` in `st`, rejecting null IDs, players,
+/// non-finite values, and unknown entities.
+pub fn sim_entity_set_velocity_locked(
+    mut st: SimState,
+    entity: ai.EntityId,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+) -> bool {
+    if entity.bits == 0u64
+        || !std.f32.is_finite(vx) || !std.f32.is_finite(vy) || !std.f32.is_finite(vz)
+    {
+        return false
+    }
+    let pi: u64 = 0u64
+    while pi < st.players.len() {
+        if st.players[pi].entity_id.bits == entity.bits {
+            return false
+        }
+        pi += 1u64
+    }
+    ai.EntityWorld.set_vel(mut st.entities, entity, vx, vy, vz)
+}
+
+/// Returns the simulated velocity of `entity` from `EntityWorld`, or `.None` when absent.
+pub fn sim_entity_velocity(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> Option<(f32, f32, f32)> {
+    std.sync.Shared.with_mutex<SimState, Option<(f32, f32, f32)>>(s, |mut st: SimState| -> Option<(f32, f32, f32)> {
+        let .Some(idx) = ai.EntityWorld.index_of(st.entities, entity) else {
+            return .None
+        }
+        let i: u64 = idx.to_u64()
+        .Some((st.entities.vx[i], st.entities.vy[i], st.entities.vz[i]))
+    })
+}
+
 /// Sets the simulated `RiderInput` returned by `WorldRead.rider_input(rider)`.
 pub fn sim_set_rider_input(s: std.sync.Shared<std.sync.Mutex<SimState>>, rider: ai.EntityId, input: RiderInput) {
     if rider.bits == 0u64 {

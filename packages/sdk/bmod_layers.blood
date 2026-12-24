@@ -4388,6 +4388,17 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         }
         if n < 1u64 { .Denied } else { act_reply_of(out[0u64]) }
     }
+    fn entity_set_velocity(entity: ai.EntityId, vx: f32, vy: f32, vz: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return false
+        }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u32_le(mut req, 8u64, vx.to_bits())
+        wire.put_u32_le(mut req, 12u64, vy.to_bits())
+        wire.put_u32_le(mut req, 16u64, vz.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_VELOCITY, req)
+    }
 }
 
 // ---------------------------------------------------------------------------

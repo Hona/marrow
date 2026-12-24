@@ -4965,6 +4965,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_act_locked(mut st, player_id, a)
         })
     }
+    fn entity_set_velocity(entity: ai.EntityId, vx: f32, vy: f32, vz: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_entity_set_velocity_locked(mut st, entity, vx, vy, vz)
+        })
+    }
 
     // --- 9: Save ---
     fn save_blob(key: u64, data: [u8]) -> bool {

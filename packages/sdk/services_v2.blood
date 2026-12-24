@@ -2064,6 +2064,12 @@ pub shareable service WorldWrite {
     /// leaves alone what the player may not touch. `WorldRead.senses` tells how it went. Check what
     /// a client asks for before you pass it on: mana, cooldown, which spell.
     fn act(player_id: u32, a: Act) -> ActReply
+    /// Sets `entity`'s server velocity `(vx, vy, vz)` in blocks per tick. Rejects null IDs,
+    /// players, and non-finite values (`SVC_ERR_BAD_ARG` across the vtable). The velocity is
+    /// applied by vanilla movement physics: horizontal motion slows by ground friction or air
+    /// drag, gravity pulls it down unless the entity ignores gravity, and upward velocity
+    /// rises then falls. Call every tick to maintain a speed.
+    fn entity_set_velocity(entity: ai.EntityId, vx: f32, vy: f32, vz: f32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

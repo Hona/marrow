@@ -1201,6 +1201,7 @@ priv const RT_ENTITY_MIRROR_DRAIN_MAX: u32 = 256u32
 priv const RT_SYNC_ENTITY_MOUNT: u16 = 0x0100u16
 priv const RT_SYNC_ENTITY_DISMOUNT: u16 = 0x0200u16
 priv const RT_SYNC_ENTITY_POSE: u16 = 0x0400u16
+priv const RT_SYNC_ENTITY_VELOCITY: u16 = 0x0800u16
 priv const RT_SYNC_PLAYER_LOCOMOTION: u16 = 0x4000u16
 priv const RT_VCAT_CFG_KEY: str = "ui.vanilla_catalog_vcat_hex"
 priv const RT_VCAT_MAGIC: u32 = 0x54414356u32
@@ -5002,7 +5003,48 @@ priv fn rtw_entity_set_pose(
     ok
 }
 
-/// Live capability-split implementation of `marrow.WorldWrite` (`SVC_WORLD_WRITE`, 19 methods).
+priv fn rtw_entity_set_velocity(
+    mut b: HostBridge,
+    entity: ai.EntityId,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+) -> bool needs { sys.SysC } {
+    if entity.bits == 0u64
+        || !std.f32.is_finite(vx) || !std.f32.is_finite(vy) || !std.f32.is_finite(vz)
+    {
+        return false
+    }
+    let payload: [u8; 28] = [0u8; 28]
+    wire.put_u32_le(mut payload, 0u64, (entity.bits & 0xFFFF_FFFFu64).to_u32())
+    wire.put_u16_le(mut payload, 4u64, RT_SYNC_ENTITY_VELOCITY)
+    wire.put_u16_le(mut payload, 6u64, 0u16)
+    wire.put_u64_le(mut payload, 8u64, entity.bits)
+    wire.put_f32_le(mut payload, 16u64, vx)
+    wire.put_f32_le(mut payload, 20u64, vy)
+    wire.put_f32_le(mut payload, 24u64, vz)
+    if rt_bridge_uses_live_world(b) {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let is_transient: bool = (entity.bits >> 32u64).to_u32() == RT_TRANSIENT_ENTITY_GEN
+            && (entity.bits & 0xFFFF_FFFFu64) != 0u64
+        if world_mirror.player_exists(b.world_mirror.players, entity.bits) {
+            return false
+        }
+        let known: bool = is_transient
+            || world_mirror.get_entity(b.world_mirror.entities, entity.bits).is_some()
+        if !known || !rt_bridge_has_cmd_ring(b) {
+            return false
+        }
+        return rt_bridge_cmd_push(b, wire.CMD_ENTITY_SYNC, 0u16, payload)
+    }
+    let ok: bool = marrow.sim_entity_set_velocity_locked(mut b.sim, entity, vx, vy, vz)
+    if ok && rt_bridge_has_cmd_ring(b) {
+        let _p: bool = rt_bridge_cmd_push(b, wire.CMD_ENTITY_SYNC, 0u16, payload)
+    }
+    ok
+}
+
+/// Live capability-split implementation of `marrow.WorldWrite` (`SVC_WORLD_WRITE`, 32 methods).
 pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
         let b_bx57: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -5358,6 +5400,12 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_act(mut b_sl[0u64], player_id, a)
+    }
+    fn entity_set_velocity(entity: ai.EntityId, vx: f32, vy: f32, vz: f32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_set_velocity(mut b_sl[0u64], entity, vx, vy, vz)
     }
 }
 

@@ -308,6 +308,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int SYNC_ENTITY_MOUNT = 0x0100;
     private static final int SYNC_ENTITY_DISMOUNT = 0x0200;
     private static final int SYNC_ENTITY_POSE = 0x0400;
+    private static final int SYNC_ENTITY_VELOCITY = 0x0800;
     private static final int SYNC_PLAYER_LOCOMOTION = 0x4000;
     private static final int MOVE_ALLOW_FLIGHT = 1 << 0;
     private static final int MOVE_FLYING = 1 << 1;
@@ -2592,6 +2593,24 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     for (Entity passenger : target.getPassengers()) {
                         target.positionRider(passenger);
                     }
+                    yield true;
+                }
+                if ((mask & SYNC_ENTITY_VELOCITY) != 0) {
+                    if (length < 28) {
+                        yield false;
+                    }
+                    long entityBits = le64(payload, offset + 8);
+                    float vx = Float.intBitsToFloat(le32(payload, offset + 16));
+                    float vy = Float.intBitsToFloat(le32(payload, offset + 20));
+                    float vz = Float.intBitsToFloat(le32(payload, offset + 24));
+                    if (!Float.isFinite(vx) || !Float.isFinite(vy) || !Float.isFinite(vz)) {
+                        yield false;
+                    }
+                    Entity target = resolveTargetEntity(srv, entityBits, (int) entityBits);
+                    if (target == null || target instanceof ServerPlayer) {
+                        yield false;
+                    }
+                    target.setDeltaMovement(new Vec3(vx, vy, vz));
                     yield true;
                 }
                 if ((mask & SYNC_PLAYER_LOCOMOTION) == 0 || length < 34) {
