@@ -32,6 +32,10 @@ import net.minecraft.server.packs.resources.IoSupplier;
  */
 public final class MarrowPackResources extends AbstractPackMetadataResources implements PackResources {
     public static final String PACK_ID = "marrow:virtual";
+    private static final String WG_FEATURE_DIR = "worldgen/feature";
+    private static final String WG_FEATURE_PFX = "worldgen/feature/";
+    private static final String WG_CONFIGURED_DIR = "worldgen/configured_feature";
+    private static final String WG_CONFIGURED_PFX = "worldgen/configured_feature/";
 
     private final VirtualPackV2 vpack;
 
@@ -59,11 +63,20 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
         if (type == null || id == null) {
             return null;
         }
-        byte[] data = vpack.getResource(type == PackType.SERVER_DATA, id.getNamespace(), id.getPath());
+        boolean serverData = type == PackType.SERVER_DATA;
+        String path = id.getPath();
+        byte[] data = vpack.getResource(serverData, id.getNamespace(), path);
+        if (data == null && serverData && path.startsWith(WG_FEATURE_PFX)) {
+            byte[] legacy = vpack.getResource(true, id.getNamespace(), WG_CONFIGURED_PFX + path.substring(WG_FEATURE_PFX.length()));
+            if (legacy != null) {
+                data = VirtualPackV2.translateConfiguredFeature264(legacy);
+            }
+        }
         if (data == null) {
             return null;
         }
-        return () -> new ByteArrayInputStream(data);
+        final byte[] bytes = data;
+        return () -> new ByteArrayInputStream(bytes);
     }
 
     @Override
@@ -72,6 +85,11 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
             return;
         }
         boolean serverData = type == PackType.SERVER_DATA;
+        boolean mapWg = serverData && (WG_FEATURE_DIR.equals(prefix)
+            || prefix.startsWith(WG_FEATURE_PFX)
+            || "worldgen".equals(prefix)
+            || "worldgen/".equals(prefix));
+        java.util.HashSet<String> emittedFeatures = mapWg ? new java.util.HashSet<>() : null;
         for (String path : vpack.listPaths(serverData, namespace, prefix)) {
             Identifier id = Identifier.tryBuild(namespace, path);
             if (id == null) {
@@ -79,7 +97,33 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
             }
             byte[] data = vpack.getResource(serverData, namespace, path);
             if (data != null) {
+                if (emittedFeatures != null && path.startsWith(WG_FEATURE_PFX)) {
+                    emittedFeatures.add(path);
+                }
                 out.accept(id, () -> new ByteArrayInputStream(data));
+            }
+        }
+        if (mapWg) {
+            String legacyPrefix = prefix.startsWith(WG_FEATURE_PFX)
+                ? WG_CONFIGURED_PFX + prefix.substring(WG_FEATURE_PFX.length())
+                : WG_CONFIGURED_DIR;
+            for (String legacyPath : vpack.listPaths(true, namespace, legacyPrefix)) {
+                if (!legacyPath.startsWith(WG_CONFIGURED_PFX)) {
+                    continue;
+                }
+                String mapped = WG_FEATURE_PFX + legacyPath.substring(WG_CONFIGURED_PFX.length());
+                if (emittedFeatures.contains(mapped)) {
+                    continue;
+                }
+                Identifier id = Identifier.tryBuild(namespace, mapped);
+                if (id == null) {
+                    continue;
+                }
+                byte[] legacy = vpack.getResource(true, namespace, legacyPath);
+                if (legacy != null) {
+                    byte[] translated = VirtualPackV2.translateConfiguredFeature264(legacy);
+                    out.accept(id, () -> new ByteArrayInputStream(translated));
+                }
             }
         }
     }

@@ -2031,6 +2031,8 @@ priv fn rt_event_from_frame(
     let clicked: i32 = wire.get_i32_le(frame_bytes, wire.HF_CLICKED_FACE)
     if clicked >= 0i32 && clicked <= 5i32 {
         ctx.face = clicked.to_u8()
+    } else if hook_bit == wire.HOOK_ITEM_ACTION && clicked < 0i32 {
+        ctx.face = 255u8
     } else {
         let tf: u8 = frame_bytes[wire.HF_TARGET_BLOCK_FACE]
         if tf <= 5u8 {

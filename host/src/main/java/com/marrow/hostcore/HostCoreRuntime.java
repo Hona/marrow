@@ -4393,6 +4393,126 @@ public final class HostCoreRuntime {
         return out;
     }
 
+    /**
+     * Dispatches an authoritative server-side {@link HostAbi#HOOK_CHUNK_LOAD} or
+     * {@link HostAbi#HOOK_CHUNK_UNLOAD} event with an {@link HostAbi#EV_CHUNK_LOAD} /
+     * {@link HostAbi#EV_CHUNK_UNLOAD} record ({@code a=cx, b=cz, c=dimId}) on the server event ring.
+     */
+    public void onChunkLoadEvent(int dimId, int cx, int cz, boolean loaded) {
+        if (shutdownDone || !initialized) {
+            return;
+        }
+        long hookBit = loaded ? HostAbi.HOOK_CHUNK_LOAD : HostAbi.HOOK_CHUNK_UNLOAD;
+        if ((activeHooksMask & hookBit) == 0L) {
+            return;
+        }
+        int evKind = loaded ? HostAbi.EV_CHUNK_LOAD : HostAbi.EV_CHUNK_UNLOAD;
+        byte[] rec = new byte[serverEventScratch.length];
+        encodeEventRecord(rec, 0, evKind, 0, cx, cz, dimId);
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone) {
+                return;
+            }
+            if (!tryPushEventRing(false, rec, 0, rec.length)) {
+                diagRing.warn(
+                    "SERVER_EVENT_RING_FULL",
+                    "Dropped chunk event kind=" + evKind + " dim=" + dimId + " cx=" + cx + " cz=" + cz
+                );
+                return;
+            }
+            int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+            boolean prevActive = serverDimensionDispatchActive;
+            serverDimensionId = dimId;
+            serverDimensionDispatchActive = true;
+            try {
+                frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+                if (loaded) {
+                    dispatchIfActive(HostAbi.HOOK_CHUNK_LOAD);
+                } else {
+                    dispatchIfActive(HostAbi.HOOK_CHUNK_UNLOAD);
+                }
+            } finally {
+                serverDimensionDispatchActive = prevActive;
+                frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
+            }
+        }
+        drainServerCommands();
+    }
+
+    /**
+     * Dispatches a cancellable server-side held-item use ({@code useOn} block or {@code use} in air)
+     * on {@link HostAbi#HOOK_ITEM_ACTION}, populating the combat/loot mailbox and {@code HF_HELD_STACK}.
+     *
+     * @return {@code true} when a mod sets {@link HostAbi#OUT_CANCEL_EVENT} or
+     *     {@link HostAbi#OUT_CANCEL_INTERACT}
+     */
+    public boolean dispatchItemAction(
+        long playerEntityId,
+        int dimId,
+        int x,
+        int y,
+        int z,
+        int face,
+        int blockStateId,
+        int handOrdinal,
+        boolean sneaking,
+        long heldItemHash,
+        int count,
+        Object heldStack,
+        boolean inAir
+    ) {
+        if (shutdownDone) {
+            return false;
+        }
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
+        if ((activeHooksMask & HostAbi.HOOK_ITEM_ACTION) == 0L) {
+            return false;
+        }
+        int interactFlags = (sneaking ? WorldEventGate.EV_FLAG_SNEAKING : 0)
+            | ((handOrdinal & 1) != 0 ? WorldEventGate.EV_FLAG_OFFHAND : 0);
+        int metaId = resolveHeldStackMeta(heldStack);
+        long pos64 = inAir ? 0L : WorldEventGate.packBlockPos(x, y, z);
+        int clampedFace = (!inAir && face >= 0 && face <= 5) ? face : -1;
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone) {
+                return false;
+            }
+            int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+            int prevTargetBlock = frame.getInt(HostAbi.HF_TARGET_BLOCK_ID);
+            byte prevTargetFace = frame.getByte(HostAbi.HF_TARGET_BLOCK_FACE);
+            int prevFace = frame.getInt(HostAbi.HF_CLICKED_FACE);
+            int prevFlags = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+            long prevHeldHash = frame.getLong(HostAbi.HF_HELD_STACK);
+            int prevHeldCount = frame.getInt(HostAbi.HF_HELD_STACK + 8L);
+            int prevHeldMeta = frame.getInt(HostAbi.HF_HELD_STACK + 12L);
+            try {
+                frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+                frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, inAir ? 0 : blockStateId);
+                frame.putByte(HostAbi.HF_TARGET_BLOCK_FACE, inAir ? (byte) 255 : (byte) (clampedFace & 0xFF));
+                writeUseOnTarget(playerEntityId, heldItemHash, pos64, clampedFace, interactFlags, count, metaId);
+                out = dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
+            } finally {
+                pendingItemActionSnapshot.remove();
+                clearUntargetedItemActionMailboxLocked(frame);
+                frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
+                frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, prevTargetBlock);
+                frame.putByte(HostAbi.HF_TARGET_BLOCK_FACE, prevTargetFace);
+                frame.putInt(HostAbi.HF_CLICKED_FACE, prevFace);
+                frame.putInt(HostAbi.HF_INTERACT_FLAGS, prevFlags);
+                frame.putLong(HostAbi.HF_HELD_STACK, prevHeldHash);
+                frame.putInt(HostAbi.HF_HELD_STACK + 8L, prevHeldCount);
+                frame.putInt(HostAbi.HF_HELD_STACK + 12L, prevHeldMeta);
+            }
+        }
+        drainServerCommands();
+        return (out & (HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT)) != 0;
+    }
+
     private static final class ItemActionSnapshot {
         final long actorId;
         final long itemHash;

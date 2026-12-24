@@ -6,20 +6,26 @@ import com.marrow.hostcore.HostCoreRuntime.VcatEntry;
 import com.marrow.hostcore.Xxh64;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.context.ContextMap;
 import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.item.CreativeModeTab;
+import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.alchemy.PotionContents;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
 import net.minecraft.world.item.crafting.RecipeType;
@@ -54,7 +60,74 @@ final class Mc264VanillaCatalog {
     private static final long TYPE_STONECUTTING = Xxh64.hash("minecraft:stonecutting");
     private static final long TYPE_SMITHING_TRANSFORM = Xxh64.hash("minecraft:smithing_transform");
 
+    private static final String[] FIREWORK_STAR_VARIANTS = {
+        "small_ball", "large_ball", "star", "creeper", "burst", "flicker", "trail", "fade"
+    };
+    private static volatile Map<Long, ItemStack> subtypeIcons;
+    private static volatile boolean subtypeIconsHaveEnchants;
+
     private Mc264VanillaCatalog() {}
+
+    /**
+     * Resolves canonical synthetic subtype icon hashes used by JEI (potions, splash/lingering
+     * potions, tipped arrows, enchanted books, suspicious stews, colored shields, and fireworks)
+     * into real component-bearing {@link ItemStack}s for {@link RenderpearlItemIconBaker}.
+     */
+    static ItemStack resolveSubtypeIcon(long keyBits, Level level) {
+        Map<Long, ItemStack> map = subtypeIcons;
+        boolean needEnchants = !subtypeIconsHaveEnchants && level != null;
+        if (map == null || needEnchants) {
+            try {
+                HashMap<Long, ItemStack> built = new HashMap<>(1024);
+                BuiltInRegistries.POTION.listElements().forEach(ref -> {
+                    if (!ref.isBound()) return;
+                    String path = ref.key().identifier().getPath();
+                    built.put(Xxh64.hash("minecraft:potion/" + path), PotionContents.createItemStack(Items.POTION, ref));
+                    built.put(Xxh64.hash("minecraft:splash_potion/" + path), PotionContents.createItemStack(Items.SPLASH_POTION, ref));
+                    built.put(Xxh64.hash("minecraft:lingering_potion/" + path), PotionContents.createItemStack(Items.LINGERING_POTION, ref));
+                    built.put(Xxh64.hash("minecraft:tipped_arrow/" + path), PotionContents.createItemStack(Items.TIPPED_ARROW, ref));
+                });
+                BuiltInRegistries.MOB_EFFECT.listElements().forEach(ref -> {
+                    String path = ref.key().identifier().getPath();
+                    built.put(Xxh64.hash("minecraft:suspicious_stew/" + path), new ItemStack(Items.SUSPICIOUS_STEW));
+                });
+                for (DyeColor dye : DyeColor.values()) {
+                    ItemStack shield = new ItemStack(Items.SHIELD);
+                    shield.set(DataComponents.BASE_COLOR, dye);
+                    built.put(Xxh64.hash("minecraft:shield/" + dye.getName()), shield);
+                    built.put(Xxh64.hash("minecraft:firework_star/" + dye.getName()), new ItemStack(Items.FIREWORK_STAR));
+                }
+                for (int flight = 1; flight <= 3; flight++) {
+                    built.put(Xxh64.hash("minecraft:firework_rocket/flight_" + flight), new ItemStack(Items.FIREWORK_ROCKET));
+                    built.put(Xxh64.hash("minecraft:firework_rocket/flight_" + flight + "_star"), new ItemStack(Items.FIREWORK_ROCKET));
+                }
+                for (String v : FIREWORK_STAR_VARIANTS) {
+                    built.put(Xxh64.hash("minecraft:firework_star/" + v), new ItemStack(Items.FIREWORK_STAR));
+                }
+                boolean hasEnch = false;
+                if (level != null) {
+                    var enchReg = level.registryAccess().lookup(Registries.ENCHANTMENT).orElse(null);
+                    if (enchReg != null) {
+                        ItemStack book = new ItemStack(Items.ENCHANTED_BOOK);
+                        for (Identifier eid : enchReg.keySet()) {
+                            String p = eid.getPath();
+                            for (int lvl = 1; lvl <= 10; lvl++) {
+                                built.put(Xxh64.hash("minecraft:enchanted_book/" + p + "/" + lvl), book);
+                            }
+                        }
+                        hasEnch = true;
+                    }
+                }
+                subtypeIcons = built;
+                subtypeIconsHaveEnchants = hasEnch;
+                map = built;
+            } catch (RuntimeException ex) {
+                return ItemStack.EMPTY;
+            }
+        }
+        ItemStack hit = map.get(keyBits);
+        return hit != null ? hit.copy() : ItemStack.EMPTY;
+    }
 
     /** Builds a {@code VCAT} v1 snapshot covering all registered items (excluding air) and source fluids. */
     static byte[] buildVcat() {

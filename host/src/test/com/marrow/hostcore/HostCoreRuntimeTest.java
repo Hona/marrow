@@ -1154,6 +1154,23 @@ public final class HostCoreRuntimeTest {
         int tb2 = bb.getShort(p + 6) & 0xFFFF;
         checkEq(raw.length, p + 20 + id2 + nm2 + tb2, "VCAT no trailing bytes");
         checkEq(Xxh64.hash("minecraft:smithing"), HostCoreRuntime.vanillaRecipeCategoryHash(7), "smithing category hash");
+
+        String legacyOre = "{\"type\":\"minecraft:ore\",\"config\":{\"size\":9,\"discard_chance_on_air_exposure\":0.0,"
+            + "\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:tag_match\",\"tag\":\"minecraft:stone_ore_replaceables\"},"
+            + "\"state\":{\"Name\":\"mekanism:osmium_ore\"}}]}}";
+        String translated = new String(
+            VirtualPackV2.translateConfiguredFeature264(legacyOre.getBytes(StandardCharsets.UTF_8)),
+            StandardCharsets.UTF_8
+        );
+        check(!translated.contains("\"config\""), "26.4 feature flattens config wrapper");
+        check(translated.contains("\"size\":9"), "26.4 feature preserves size");
+        check(translated.contains("\"state\":\"mekanism:osmium_ore\""), "26.4 feature collapses bare Name state");
+        String withProps = "{\"type\":\"minecraft:ore\",\"state\":{\"Name\":\"minecraft:oak_log\",\"Properties\":{\"axis\":\"y\"}}}";
+        String keptProps = new String(
+            VirtualPackV2.translateConfiguredFeature264(withProps.getBytes(StandardCharsets.UTF_8)),
+            StandardCharsets.UTF_8
+        );
+        check(keptProps.contains("\"Properties\""), "26.4 feature keeps state with Properties");
     }
 
     private static byte[] buildClotWithMmet(int mcCode, long requiredPackHash) throws IOException {

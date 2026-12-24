@@ -2775,6 +2775,71 @@ public final class VirtualPackV2 {
         return WG_KIND_NONE;
     }
 
+    /**
+     * Translates a pre-26.4 {@code worldgen/configured_feature/*.json} payload into Minecraft
+     * {@code 26.4.1}'s flattened {@code worldgen/feature/*.json} shape: hoists keys from the
+     * top-level {@code "config"} object and collapses bare {@code "state": {"Name": "ns:id"}}
+     * objects (without {@code "Properties"}) to {@code "state": "ns:id"}.
+     */
+    public static byte[] translateConfiguredFeature264(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return bytes;
+        }
+        JsonObj root = parseJsonObj(bytes);
+        if (root == null) {
+            return bytes;
+        }
+        boolean changed = false;
+        JsonVal cfgVal = root.fields.get("config");
+        if (cfgVal instanceof JsonObj) {
+            root.fields.remove("config");
+            JsonObj cfg = (JsonObj) cfgVal;
+            for (Map.Entry<String, JsonVal> e : cfg.fields.entrySet()) {
+                if (!root.fields.containsKey(e.getKey())) {
+                    root.fields.put(e.getKey(), e.getValue());
+                }
+            }
+            changed = true;
+        }
+        if (collapseBareBlockStateNames(root, 0)) {
+            changed = true;
+        }
+        return changed ? serializeJson(root) : bytes;
+    }
+
+    private static boolean collapseBareBlockStateNames(JsonVal val, int depth) {
+        if (depth > 16 || val == null) {
+            return false;
+        }
+        boolean changed = false;
+        if (val instanceof JsonObj) {
+            JsonObj obj = (JsonObj) val;
+            for (Map.Entry<String, JsonVal> e : new ArrayList<Map.Entry<String, JsonVal>>(obj.fields.entrySet())) {
+                JsonVal child = e.getValue();
+                if ("state".equals(e.getKey()) && child instanceof JsonObj) {
+                    JsonObj so = (JsonObj) child;
+                    JsonVal nameVal = so.fields.get("Name");
+                    if (so.fields.size() == 1 && nameVal instanceof JsonStr) {
+                        obj.fields.put("state", nameVal);
+                        changed = true;
+                        continue;
+                    }
+                }
+                if (collapseBareBlockStateNames(child, depth + 1)) {
+                    changed = true;
+                }
+            }
+        } else if (val instanceof JsonArr) {
+            JsonArr arr = (JsonArr) val;
+            for (int i = 0; i < arr.items.size(); i++) {
+                if (collapseBareBlockStateNames(arr.items.get(i), depth + 1)) {
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
     private static boolean isValidWorldgenFeatureJson(String namespace, String rel) {
         if (namespace == null || rel == null || !rel.endsWith(SFX_JSON)) {
             return false;

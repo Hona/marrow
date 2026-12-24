@@ -2176,6 +2176,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (item != null) {
             return item == Items.AIR ? ItemStack.EMPTY : new ItemStack(item);
         }
+        Minecraft mc = this.client;
+        ItemStack subtype = Mc264VanillaCatalog.resolveSubtypeIcon(keyBits, mc != null ? mc.level : null);
+        if (!subtype.isEmpty()) {
+            return subtype;
+        }
         int rawKind = (int) (keyBits >>> 60);
         int id28 = (int) ((keyBits >>> 32) & 0x0FFF_FFFFL);
         int metaId = (int) keyBits;
@@ -4228,6 +4233,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         } else {
             ad.chunkIngestQueue.enqueueColumnUnload(dim, pos.x(), pos.z());
             ad.warnIfChunkQueueOverflowed();
+        }
+        if (ad.runtime.isInitialized()) {
+            ad.runtime.onChunkLoadEvent(dim, pos.x(), pos.z(), loaded);
         }
     }
 

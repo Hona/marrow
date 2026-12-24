@@ -1,19 +1,24 @@
 package com.marrow.mc264;
 
-import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.Xxh64;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
 
 /** Typed Minecraft {@code 26.4.1} item subclass backing a Marrow-registered item definition. */
 public class MarrowItem extends Item {
     private final int defId;
     private final HostCoreRuntime runtime;
+    private long cachedItemHash;
 
     public MarrowItem(int defId, Item.Properties properties, HostCoreRuntime runtime) {
         super(properties);
@@ -26,49 +31,66 @@ public class MarrowItem extends Item {
         return defId;
     }
 
+    private long itemHash() {
+        long h = cachedItemHash;
+        if (h == 0L) {
+            Identifier id = BuiltInRegistries.ITEM.getKey(this);
+            if (id != null) {
+                h = Xxh64.hash(id.toString());
+                cachedItemHash = h;
+            }
+        }
+        return h;
+    }
+
     @Override
     public InteractionResult useOn(UseOnContext ctx) {
         if (runtime == null) {
             return InteractionResult.PASS;
         }
         Level level = ctx.getLevel();
+        if (level.isClientSide()) {
+            return InteractionResult.PASS;
+        }
         Player player = ctx.getPlayer();
         BlockPos pos = ctx.getClickedPos();
-        int rc = runtime.onBlockEvent(
-            level.isClientSide(),
-            false,
-            HostAbi.EV_ITEM_USE,
+        ItemStack stack = ctx.getItemInHand();
+        boolean handled = runtime.dispatchItemAction(
             player != null ? player.getId() : 0L,
             Mc264Adapter.dimensionId(level),
             pos.getX(), pos.getY(), pos.getZ(),
             ctx.getClickedFace().get3DDataValue(),
-            level.getBlockState(pos),
+            Block.getId(level.getBlockState(pos)),
             ctx.getHand().ordinal(),
             player != null && player.isShiftKeyDown(),
-            ctx.getItemInHand()
+            itemHash(),
+            stack != null ? stack.getCount() : 0,
+            stack,
+            false
         );
-        return rc != 0 ? InteractionResult.SUCCESS : InteractionResult.PASS;
+        return handled ? InteractionResult.SUCCESS : InteractionResult.PASS;
     }
 
     @Override
     public InteractionResult use(Level level, Player player, InteractionHand hand) {
-        if (runtime == null) {
+        if (runtime == null || level.isClientSide()) {
             return InteractionResult.PASS;
         }
         BlockPos pos = player.blockPosition();
-        int rc = runtime.onBlockEvent(
-            level.isClientSide(),
-            false,
-            HostAbi.EV_ITEM_USE,
+        ItemStack stack = player.getItemInHand(hand);
+        boolean handled = runtime.dispatchItemAction(
             player.getId(),
             Mc264Adapter.dimensionId(level),
             pos.getX(), pos.getY(), pos.getZ(),
+            -1,
             0,
-            this,
             hand.ordinal(),
             player.isShiftKeyDown(),
-            player.getItemInHand(hand)
+            itemHash(),
+            stack != null ? stack.getCount() : 0,
+            stack,
+            true
         );
-        return rc != 0 ? InteractionResult.SUCCESS : InteractionResult.PASS;
+        return handled ? InteractionResult.SUCCESS : InteractionResult.PASS;
     }
 }
