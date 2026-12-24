@@ -15,6 +15,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
+import java.util.function.ObjIntConsumer;
 import java.util.jar.JarFile;
 import java.util.zip.CRC32;
 import java.util.zip.Deflater;
@@ -748,7 +749,11 @@ public final class BenchProbeAgent {
             return null;
         }
     }
-    /** Wraps SDLVideo.SDL_CreateWindowWithProperties(I)J with a branchless call to Hook.applyHeadlessSdlProps. */
+    /**
+     * Wraps SDLVideo.SDL_CreateWindowWithProperties(I)J with a branchless {@code java.*}-only
+     * lookup of {@code Hook.APPLY_HEADLESS_SDL_PROPS} so isolating classloaders (e.g. KnotClassLoader)
+     * never receive a {@code CONSTANT_Class} reference to {@code BenchProbeAgent$Hook}.
+     */
     public static byte[] patchSdlCreateWindowWithPropertiesHeadless(byte[] b) {
         if (b == null || b.length < 24 || i4(b, 0) != 0xCAFEBABE || u2(b, 6) < 49) return null;
         try {
@@ -772,7 +777,8 @@ public final class BenchProbeAgent {
                 else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) p += 2;
                 else if (tag == 15) p += 3; else return null;
             }
-            if (ni == 0 || di == 0 || ci == 0 || cpCount + 9 >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
+            int cpAdd = 35;
+            if (ni == 0 || di == 0 || ci == 0 || cpCount + cpAdd >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
             int cpEnd = p, thisCls = u2(b, p + 2); p += 6; p += u2(b, p) * 2 + 2;
             int fc = u2(b, p); p += 2; for (int i = 0; i < fc; i++) p = skipMember(b, p);
             int mcPos = p, mCount = u2(b, p), mStart = p + 2, ts = -1, te = -1, ta = 0, tac = 0; p = mStart;
@@ -781,36 +787,80 @@ public final class BenchProbeAgent {
                 if (mn == ni && md == di && (ma & 0x0508) == 0x0008) { ts = ms; te = p; ta = ma; tac = ac; break; }
             }
             if (ts < 0) return null;
-            int base = cpCount, oRef = base + 2, hRef = base + 8, oAc = 0, wAc = 0, ap = ts + 8;
+            int base = cpCount, oRef = base + 2, cIface = base + 4, mAccept = base + 8;
+            int sHookBin = base + 10, sHookField = base + 12, mSysCl = base + 18;
+            int mForName = base + 24, mGetField = base + 28, mFieldGet = base + 34;
+            int oAc = 0, wAc = 0, ap = ts + 8;
             byte[] code = new byte[] {
-                0x1A,
+                0x13, (byte) (sHookBin >>> 8), (byte) sHookBin,
+                0x03, // iconst_0
+                (byte) 0xB8, (byte) (mSysCl >>> 8), (byte) mSysCl,
+                (byte) 0xB8, (byte) (mForName >>> 8), (byte) mForName,
+                0x13, (byte) (sHookField >>> 8), (byte) sHookField,
+                (byte) 0xB6, (byte) (mGetField >>> 8), (byte) mGetField,
+                0x01, // aconst_null
+                (byte) 0xB6, (byte) (mFieldGet >>> 8), (byte) mFieldGet,
+                (byte) 0xC0, (byte) (cIface >>> 8), (byte) cIface,
                 0x13, (byte) (thisCls >>> 8), (byte) thisCls,
-                (byte) 0xB8, (byte) (hRef >>> 8), (byte) hRef,
-                0x1A,
+                0x1A, // iload_0
+                (byte) 0xB9, (byte) (mAccept >>> 8), (byte) mAccept, 0x03, 0x00,
+                0x1A, // iload_0
                 (byte) 0xB8, (byte) (oRef >>> 8), (byte) oRef,
-                (byte) 0xAD
+                (byte) 0xAD // lreturn
             };
-            ByteArrayOutputStream oA = new ByteArrayOutputStream(), wA = new ByteArrayOutputStream(), out = new ByteArrayOutputStream(b.length + 256);
+            ByteArrayOutputStream oA = new ByteArrayOutputStream(), wA = new ByteArrayOutputStream(), out = new ByteArrayOutputStream(b.length + 768);
             for (int i = 0; i < tac; i++, ap += 6 + i4(b, ap + 2)) {
                 int an = u2(b, ap), al = 6 + i4(b, ap + 2);
                 if (an == ci || an == ei) { oA.write(b, ap, al); oAc++; }
                 if (an != ci) { wA.write(b, ap, al); wAc++; }
             }
             DataOutputStream d = new DataOutputStream(out);
-            d.write(b, 0, 8); d.writeShort(cpCount + 9); d.write(b, 10, cpEnd - 10);
+            d.write(b, 0, 8); d.writeShort(cpCount + cpAdd); d.write(b, 10, cpEnd - 10);
+            // base + 0..2: this.$$probe$SDL_CreateWindowWithProperties
             d.writeByte(1); d.writeUTF(renamed);
             d.writeByte(12); d.writeShort(base); d.writeShort(di);
             d.writeByte(10); d.writeShort(thisCls); d.writeShort(base + 1);
-            d.writeByte(1); d.writeUTF(HOOK_INT);
+            // base + 3..8: java/util/function/ObjIntConsumer.accept(Ljava/lang/Object;I)V
+            d.writeByte(1); d.writeUTF("java/util/function/ObjIntConsumer");
             d.writeByte(7); d.writeShort(base + 3);
-            d.writeByte(1); d.writeUTF("applyHeadlessSdlProps");
-            d.writeByte(1); d.writeUTF("(ILjava/lang/Class;)V");
+            d.writeByte(1); d.writeUTF("accept");
+            d.writeByte(1); d.writeUTF("(Ljava/lang/Object;I)V");
             d.writeByte(12); d.writeShort(base + 5); d.writeShort(base + 6);
-            d.writeByte(10); d.writeShort(base + 4); d.writeShort(base + 7);
+            d.writeByte(11); d.writeShort(cIface); d.writeShort(base + 7);
+            // base + 9..12: String constants for HOOK_BIN and APPLY_HEADLESS_SDL_PROPS
+            d.writeByte(1); d.writeUTF(HOOK_BIN);
+            d.writeByte(8); d.writeShort(base + 9);
+            d.writeByte(1); d.writeUTF("APPLY_HEADLESS_SDL_PROPS");
+            d.writeByte(8); d.writeShort(base + 11);
+            // base + 13..18: java/lang/ClassLoader.getSystemClassLoader()Ljava/lang/ClassLoader;
+            d.writeByte(1); d.writeUTF("java/lang/ClassLoader");
+            d.writeByte(7); d.writeShort(base + 13);
+            d.writeByte(1); d.writeUTF("getSystemClassLoader");
+            d.writeByte(1); d.writeUTF("()Ljava/lang/ClassLoader;");
+            d.writeByte(12); d.writeShort(base + 15); d.writeShort(base + 16);
+            d.writeByte(10); d.writeShort(base + 14); d.writeShort(base + 17);
+            // base + 19..28: java/lang/Class.forName & getField
+            d.writeByte(1); d.writeUTF("java/lang/Class");
+            d.writeByte(7); d.writeShort(base + 19);
+            d.writeByte(1); d.writeUTF("forName");
+            d.writeByte(1); d.writeUTF("(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
+            d.writeByte(12); d.writeShort(base + 21); d.writeShort(base + 22);
+            d.writeByte(10); d.writeShort(base + 20); d.writeShort(base + 23);
+            d.writeByte(1); d.writeUTF("getField");
+            d.writeByte(1); d.writeUTF("(Ljava/lang/String;)Ljava/lang/reflect/Field;");
+            d.writeByte(12); d.writeShort(base + 25); d.writeShort(base + 26);
+            d.writeByte(10); d.writeShort(base + 20); d.writeShort(base + 27);
+            // base + 29..34: java/lang/reflect/Field.get
+            d.writeByte(1); d.writeUTF("java/lang/reflect/Field");
+            d.writeByte(7); d.writeShort(base + 29);
+            d.writeByte(1); d.writeUTF("get");
+            d.writeByte(1); d.writeUTF("(Ljava/lang/Object;)Ljava/lang/Object;");
+            d.writeByte(12); d.writeShort(base + 31); d.writeShort(base + 32);
+            d.writeByte(10); d.writeShort(base + 30); d.writeShort(base + 33);
             d.write(b, cpEnd, mcPos - cpEnd); d.writeShort(mCount + 1); d.write(b, mStart, ts - mStart);
             d.writeShort((ta & ~7) | 0x1002); d.writeShort(base); d.writeShort(di); d.writeShort(oAc); d.write(oA.toByteArray());
             d.writeShort(ta & ~0x20); d.writeShort(ni); d.writeShort(di); d.writeShort(wAc + 1);
-            d.writeShort(ci); d.writeInt(12 + code.length); d.writeShort(2); d.writeShort(1);
+            d.writeShort(ci); d.writeInt(12 + code.length); d.writeShort(3); d.writeShort(1);
             d.writeInt(code.length); d.write(code); d.writeInt(0); d.write(wA.toByteArray()); d.write(b, te, b.length - te);
             return out.toByteArray();
         } catch (Throwable t) {
@@ -1002,6 +1052,7 @@ public final class BenchProbeAgent {
         public static final Consumer<Object> ON_PRESENT = Hook::onRenderpearl;
         public static final Consumer<Object> ON_BLIT = Hook::onRenderpearlBlit;
         public static final LongConsumer ON_SDL = Hook::onSdl;
+        public static final ObjIntConsumer<Class<?>> APPLY_HEADLESS_SDL_PROPS = (cls, props) -> applyHeadlessSdlProps(props, cls);
         private static final Runnable SERVER_SYNC_TASK = Hook::runServerSync;
         // Keeps Hook's CONSTANT_String literals interned so HotSpot's one-time
         // ConstantPool::resolve_string_constants on first C2 (tier 4) submission
