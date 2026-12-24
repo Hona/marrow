@@ -191,8 +191,14 @@ pub struct ConstDirectives {
     pub center_depth_halflife: f32,
     /// OpenGL internal format (`u16`) for `colortex0..15` (default `FMT_RGBA8`).
     pub colortex_formats: [u16; 16],
+    /// OpenGL internal format (`u16`) for `shadowcolor0..1` (default `FMT_RGBA8`).
+    pub shadowcolor_formats: [u16; 2],
     /// Enables hardware PCF comparison on shadow depth textures (`shadowHardwareFiltering`).
     pub shadow_hardware_filtering: bool,
+    /// Enables hardware PCF comparison on `shadowtex0` (`shadowHardwareFiltering` or `shadowHardwareFiltering0`).
+    pub shadow_hardware_filtering0: bool,
+    /// Enables hardware PCF comparison on `shadowtex1` (`shadowHardwareFiltering` or `shadowHardwareFiltering1`).
+    pub shadow_hardware_filtering1: bool,
     /// Enables mipmap generation on shadow depth textures (`generateShadowMipmap`).
     pub generate_shadow_mipmap: bool,
 }
@@ -216,7 +222,10 @@ pub fn ConstDirectives.defaults() -> ConstDirectives {
             FMT_RGBA8, FMT_RGBA8, FMT_RGBA8, FMT_RGBA8,
             FMT_RGBA8, FMT_RGBA8, FMT_RGBA8, FMT_RGBA8,
         ],
+        shadowcolor_formats: [FMT_RGBA8, FMT_RGBA8],
         shadow_hardware_filtering: false,
+        shadow_hardware_filtering0: false,
+        shadow_hardware_filtering1: false,
         generate_shadow_mipmap: false,
     }
 }
@@ -1054,6 +1063,9 @@ pub enum BuiltinVendorTag {
     Other,
 }
 
+/// Packed `MC_VERSION` integer for Minecraft Java Edition `26.4.1`.
+pub const DEFAULT_MC_VERSION_264: u32 = 260401u32
+
 /// Configuration for seeding standard OptiFine/Iris preprocessor macros via `seed_builtin_macros`.
 @derive(Copy, Eq)
 pub struct BuiltinMacroConfig {
@@ -1103,6 +1115,11 @@ pub fn BuiltinMacroConfig.defaults(mc_version: u32, gl_version: u32) -> BuiltinM
         old_hand_light: false,
         is_iris: false,
     }
+}
+
+/// Returns a `BuiltinMacroConfig` targeting Minecraft `26.4.1` (`DEFAULT_MC_VERSION_264`).
+pub fn BuiltinMacroConfig.defaults_264(gl_version: u32) -> BuiltinMacroConfig {
+    BuiltinMacroConfig.defaults(DEFAULT_MC_VERSION_264, gl_version)
 }
 
 /// Inserts `key = val` into `env` only when `key` is not already present.
@@ -1566,11 +1583,33 @@ priv fn parse_format_const_index(name: [u8]) -> Option<u8> {
     parse_colortex_index_bytes(stem)
 }
 
+/// Maps a `const` shadow color format identifier (`shadowcolorFormat`, `shadowcolor0Format`,
+/// `shadowcolor1Format`) to its `shadowcolor` index `0..=1`.
+priv fn parse_shadowcolor_format_index(name: [u8]) -> Option<u8> {
+    if !ends_with_ci(name, "Format") || name.len() <= 6u64 {
+        return .None
+    }
+    let stem: [u8] = name[0u64..name.len() - 6u64]
+    if std.bytes.eq(stem, "shadowcolor") || std.bytes.eq(stem, "shadowcolor0") {
+        .Some(0u8)
+    } else if std.bytes.eq(stem, "shadowcolor1") {
+        .Some(1u8)
+    } else {
+        .None
+    }
+}
+
 /// Applies a single `const <ty> <name> = <val>;` directive into `out`.
 priv fn apply_const_directive(ty: [u8], name: [u8], val: [u8], mut out: ConstDirectives) {
     if parse_format_const_index(name) is .Some(slot) {
         if parse_colortex_format(raw_to_str(val)) is .Some(fmt) {
             out.colortex_formats[slot.to_u64()] = fmt
+        }
+        return
+    }
+    if parse_shadowcolor_format_index(name) is .Some(sc_slot) {
+        if parse_colortex_format(raw_to_str(val)) is .Some(fmt) {
+            out.shadowcolor_formats[sc_slot.to_u64()] = fmt
         }
         return
     }
@@ -1618,14 +1657,36 @@ priv fn apply_const_directive(ty: [u8], name: [u8], val: [u8], mut out: ConstDir
         if parse_glsl_f32(raw_to_str(val)) is .Some(v) {
             out.center_depth_halflife = v
         }
-    } else if std.bytes.eq(name, "shadowHardwareFiltering")
-        || std.bytes.eq(name, "shadowHardwareFiltering0")
-    {
+    } else if std.bytes.eq(name, "shadowHardwareFiltering") {
         if std.bytes.eq(ty, "bool") || ascii_eq_ci(val, "true") || ascii_eq_ci(val, "false") {
             if ascii_eq_ci(val, "true") {
                 out.shadow_hardware_filtering = true
+                out.shadow_hardware_filtering0 = true
+                out.shadow_hardware_filtering1 = true
             } else if ascii_eq_ci(val, "false") {
                 out.shadow_hardware_filtering = false
+                out.shadow_hardware_filtering0 = false
+                out.shadow_hardware_filtering1 = false
+            }
+        }
+    } else if std.bytes.eq(name, "shadowHardwareFiltering0") {
+        if std.bytes.eq(ty, "bool") || ascii_eq_ci(val, "true") || ascii_eq_ci(val, "false") {
+            if ascii_eq_ci(val, "true") {
+                out.shadow_hardware_filtering0 = true
+                out.shadow_hardware_filtering = true
+            } else if ascii_eq_ci(val, "false") {
+                out.shadow_hardware_filtering0 = false
+                out.shadow_hardware_filtering = out.shadow_hardware_filtering1
+            }
+        }
+    } else if std.bytes.eq(name, "shadowHardwareFiltering1") {
+        if std.bytes.eq(ty, "bool") || ascii_eq_ci(val, "true") || ascii_eq_ci(val, "false") {
+            if ascii_eq_ci(val, "true") {
+                out.shadow_hardware_filtering1 = true
+                out.shadow_hardware_filtering = true
+            } else if ascii_eq_ci(val, "false") {
+                out.shadow_hardware_filtering1 = false
+                out.shadow_hardware_filtering = out.shadow_hardware_filtering0
             }
         }
     } else if std.bytes.eq(name, "generateShadowMipmap") || std.bytes.eq(name, "shadowtexMipmap") {

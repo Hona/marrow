@@ -1,0 +1,615 @@
+namespace glsl
+
+priv fn vkt_lower_ok(vs: str, fs: str, opts: VkLowerOpts) -> VkLoweredProgram {
+    match lower_program_vulkan450(vs, fs, opts) {
+        .Ok(p) => move p,
+        .Err(e) => {
+            dbg(e.message)
+            assert false
+            VkLoweredProgram {
+                vertex_src: "",
+                fragment_src: "",
+                layout: VkProgramLayout {
+                    ubo_binding: .None,
+                    ubo_bytes: 0u32,
+                    ubo_used_in_vertex: false,
+                    ubo_used_in_fragment: false,
+                    fields: Vec.new<VkUniformField>(),
+                    draw_ubo_binding: .None,
+                    draw_ubo_bytes: 0u32,
+                    push_constant_bytes: 0u32,
+                    draw_used_in_vertex: false,
+                    draw_used_in_fragment: false,
+                    draw_fields: Vec.new<VkUniformField>(),
+                    extra_ubos: Vec.new<VkExtraUboBinding>(),
+                    samplers: Vec.new<VkSamplerBinding>(),
+                    vertex_inputs: Vec.new<VkInterfaceVar>(),
+                    varyings: Vec.new<VkVaryingBinding>(),
+                    fragment_outputs: Vec.new<VkInterfaceVar>(),
+                    total_bindings: 0u32,
+                    exceeds_metal_16_bindings: false,
+                },
+                warnings: Vec.new<str>(),
+            }
+        },
+    }
+}
+
+priv fn vkt_lower_err_kind(vs: str, fs: str, opts: VkLowerOpts) -> VkLowerErrorKind {
+    match lower_program_vulkan450(vs, fs, opts) {
+        .Ok(_) => {
+            assert false
+            .SyntaxError
+        },
+        .Err(e) => e.kind,
+    }
+}
+
+priv fn vkt_min_vs() -> str {
+    "#version 330 core\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n"
+}
+
+priv fn vkt_min_fs() -> str {
+    "#version 330 core\nlayout(location = 0) out vec4 o;\nvoid main() { o = vec4(1.0); }\n"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vkt_zero_alloc_helpers() -> bool {
+    align_ubo_256(0u32) == 0u32
+        && align_ubo_256(1u32) == 256u32
+        && align_ubo_256(256u32) == 256u32
+        && align_ubo_256(257u32) == 512u32
+        && is_per_draw_uniform("chunkOffset")
+        && !is_per_draw_uniform("frameTimeCounter")
+        && is_begin_stage("begin")
+        && is_begin_stage("begin12")
+        && !is_begin_stage("begin0")
+        && !is_begin_stage("begin100")
+        && is_setup_stage("setup")
+        && is_setup_stage("setup1")
+        && !is_setup_stage("setup_extra")
+}
+
+test "vk450 zero-alloc layout and stage helpers" {
+    assert vkt_zero_alloc_helpers()
+}
+
+test "vk450 std140 offsets for bools, vec3 packing, arrays, matrices, structs, and defaults" {
+    let vs: str = "#version 410 core\nuniform bool flag = false;\nuniform bvec2 bv2;\nuniform bvec3 bv3;\nuniform float afterBv3 = 192.0;\nvoid main() { float k = (flag && bv2.x && bv3.z) ? afterBv3 : 0.0; gl_Position = vec4(k, 0.0, 0.0, 1.0); }\n"
+    let fs: std.bytes.Bytes = std.bytes.Bytes.new()
+    fs.push_str("#version 410 core\n")
+    fs.push_str("#define ARR_N 3\n")
+    fs.push_str("const int VEC_N = 2;\n")
+    fs.push_str("struct Inner { vec4 a; float b; };\n")
+    fs.push_str("struct MarrowFogParams { vec4 color; float density; float start; float end; float scale; };\n")
+    fs.push_str("struct Outer { Inner inner; float tail; } g_outer;\n")
+    fs.push_str("uniform float afterBv3 = 192.0;\n")
+    fs.push_str("uniform float arr[ARR_N];\n")
+    fs.push_str("uniform float afterArr;\n")
+    fs.push_str("uniform mat2 m2;\n")
+    fs.push_str("uniform float afterM2;\n")
+    fs.push_str("uniform mat3 m3;\n")
+    fs.push_str("uniform mat4 m4;\n")
+    fs.push_str("uniform vec4[VEC_N] v4arr;\n")
+    fs.push_str("uniform MarrowFogParams marrow_Fog;\n")
+    fs.push_str("uniform Outer uOuter;\n")
+    fs.push_str("uniform vec3 tint = vec3(1.0, 0.5, 0.25), unusedTint;\n")
+    fs.push_str("uniform float afterTint;\n")
+    fs.push_str("layout(location = 0) out vec4 o;\n")
+    fs.push_str("void main() {\n")
+    fs.push_str("    float s = afterBv3 + arr[2] + afterArr + m2[0].x + afterM2 + m3[0].x + m4[0].x + v4arr[1].x;\n")
+    fs.push_str("    s += marrow_Fog.density + uOuter.tail + g_outer.tail + tint.x + afterTint;\n")
+    fs.push_str("    o = vec4(s);\n")
+    fs.push_str("}\n")
+
+    let opts: VkLowerOpts = VkLowerOpts.defaults()
+    opts.draw_uniform_mode = .SingleUbo
+    let p: VkLoweredProgram = vkt_lower_ok(vs, bytes_buf_to_str(fs), opts)
+
+    assert p.layout.ubo_binding == .Some(0u32)
+    assert p.layout.ubo_used_in_vertex
+    assert p.layout.ubo_used_in_fragment
+    assert VkProgramLayout.find_field_index(p.layout, "unusedTint") == .None
+
+    // Verify exact std140 byte offsets:
+    // flag: 0 (4), bv2: 8 (8), bv3: 16 (12), afterBv3: 28 (4)
+    // arr[3]: 32 (48, stride 16), afterArr: 80 (4)
+    // m2: 96 (32, stride 16), afterM2: 128 (4)
+    // m3: 144 (48, stride 16), m4: 192 (64, stride 16)
+    // v4arr[2]: 256 (32, stride 16)
+    // marrow_Fog: 288 (32) [color@0, density@16, start@20, end@24, scale@28]
+    // Inner: a@0(16), b@16(4) -> size 32; Outer: inner@0(32), tail@32(4) -> size 48
+    // uOuter: 320 (48)
+    // tint: 368 (12), afterTint: 380 (4) -> total 384 (256-aligned 512)
+    let f_flag: u64 = VkProgramLayout.find_field_index(p.layout, "flag") ?? 999u64
+    assert p.layout.fields[f_flag].offset == 0u32 && p.layout.fields[f_flag].size == 4u32
+    assert p.layout.fields[f_flag].ty == .Bool
+    assert p.layout.fields[f_flag].default_value == .Some("false")
+    assert !p.layout.fields[f_flag].is_array && p.layout.fields[f_flag].element_count == 1u32
+
+    let f_bv2: u64 = VkProgramLayout.find_field_index(p.layout, "bv2") ?? 999u64
+    assert p.layout.fields[f_bv2].offset == 8u32 && p.layout.fields[f_bv2].size == 8u32
+
+    let f_bv3: u64 = VkProgramLayout.find_field_index(p.layout, "bv3") ?? 999u64
+    assert p.layout.fields[f_bv3].offset == 16u32 && p.layout.fields[f_bv3].size == 12u32
+
+    let f_ab: u64 = VkProgramLayout.find_field_index(p.layout, "afterBv3") ?? 999u64
+    assert p.layout.fields[f_ab].offset == 28u32 && p.layout.fields[f_ab].size == 4u32
+    assert p.layout.fields[f_ab].default_value == .Some("192.0")
+    assert p.layout.fields[f_ab].used_in_vertex && p.layout.fields[f_ab].used_in_fragment
+
+    let f_arr: u64 = VkProgramLayout.find_field_index(p.layout, "arr") ?? 999u64
+    assert p.layout.fields[f_arr].offset == 32u32 && p.layout.fields[f_arr].size == 48u32
+    assert p.layout.fields[f_arr].stride == 16u32 && p.layout.fields[f_arr].is_array && p.layout.fields[f_arr].element_count == 3u32
+
+    let f_aa: u64 = VkProgramLayout.find_field_index(p.layout, "afterArr") ?? 999u64
+    assert p.layout.fields[f_aa].offset == 80u32
+
+    let f_m2: u64 = VkProgramLayout.find_field_index(p.layout, "m2") ?? 999u64
+    assert p.layout.fields[f_m2].offset == 96u32 && p.layout.fields[f_m2].size == 32u32 && p.layout.fields[f_m2].stride == 16u32
+
+    let f_am2: u64 = VkProgramLayout.find_field_index(p.layout, "afterM2") ?? 999u64
+    assert p.layout.fields[f_am2].offset == 128u32
+
+    let f_m3: u64 = VkProgramLayout.find_field_index(p.layout, "m3") ?? 999u64
+    assert p.layout.fields[f_m3].offset == 144u32 && p.layout.fields[f_m3].size == 48u32
+
+    let f_m4: u64 = VkProgramLayout.find_field_index(p.layout, "m4") ?? 999u64
+    assert p.layout.fields[f_m4].offset == 192u32 && p.layout.fields[f_m4].size == 64u32
+
+    let f_v4: u64 = VkProgramLayout.find_field_index(p.layout, "v4arr") ?? 999u64
+    assert p.layout.fields[f_v4].offset == 256u32 && p.layout.fields[f_v4].size == 32u32 && p.layout.fields[f_v4].element_count == 2u32
+
+    let f_fog: u64 = VkProgramLayout.find_field_index(p.layout, "marrow_Fog") ?? 999u64
+    assert p.layout.fields[f_fog].offset == 288u32 && p.layout.fields[f_fog].size == 32u32
+    assert p.layout.fields[f_fog].members.len() == 5u64
+    assert p.layout.fields[f_fog].members[0u64].offset == 0u32
+    assert p.layout.fields[f_fog].members[1u64].offset == 16u32
+    assert p.layout.fields[f_fog].members[4u64].offset == 28u32
+
+    let f_out: u64 = VkProgramLayout.find_field_index(p.layout, "uOuter") ?? 999u64
+    assert p.layout.fields[f_out].offset == 320u32 && p.layout.fields[f_out].size == 48u32
+    assert p.layout.fields[f_out].members[0u64].size == 32u32
+    assert p.layout.fields[f_out].members[1u64].offset == 32u32
+
+    let f_tint: u64 = VkProgramLayout.find_field_index(p.layout, "tint") ?? 999u64
+    assert p.layout.fields[f_tint].offset == 368u32 && p.layout.fields[f_tint].size == 12u32
+    assert p.layout.fields[f_tint].default_value == .Some("vec3(1.0, 0.5, 0.25)")
+
+    let f_at: u64 = VkProgramLayout.find_field_index(p.layout, "afterTint") ?? 999u64
+    assert p.layout.fields[f_at].offset == 380u32
+
+    assert p.layout.ubo_bytes == 384u32
+    assert VkProgramLayout.ubo_bytes_aligned_256(p.layout) == 512u32
+
+    // Initializers stripped, structs hoisted into VS too, trailing global `Outer g_outer;` preserved.
+    assert !p.vertex_src.contains("= false")
+    assert !p.fragment_src.contains("= 192.0")
+    assert p.vertex_src.contains("struct Inner {")
+    assert p.vertex_src.contains("struct Outer {")
+    assert p.vertex_src.contains("struct MarrowFogParams {")
+    assert p.fragment_src.contains("Outer g_outer;")
+    assert p.vertex_src.contains("float arr[3];")
+    assert p.fragment_src.contains("layout(set = 0, binding = 0, std140) uniform MarrowIrisUbo {")
+}
+
+test "vk450 omits empty UBO and supports compact_unused_uniforms=false and cross-stage collision padding" {
+    let p0: VkLoweredProgram = vkt_lower_ok(vkt_min_vs(), vkt_min_fs(), VkLowerOpts.defaults())
+    assert p0.layout.ubo_binding == .None
+    assert p0.layout.ubo_bytes == 0u32
+    assert p0.layout.total_bindings == 0u32
+    assert !p0.vertex_src.contains("MarrowIrisUbo")
+    assert !p0.fragment_src.contains("MarrowIrisUbo")
+
+    let fs_only: str = "#version 330 core\nuniform float t;\nuniform float dead;\nout vec4 o;\nvoid main() { o = vec4(t); }\n"
+    let p1: VkLoweredProgram = vkt_lower_ok(vkt_min_vs(), fs_only, VkLowerOpts.defaults())
+    assert p1.layout.ubo_binding == .Some(0u32)
+    assert !p1.layout.ubo_used_in_vertex && p1.layout.ubo_used_in_fragment
+    assert !p1.vertex_src.contains("MarrowIrisUbo")
+    assert p1.fragment_src.contains("MarrowIrisUbo")
+    assert p1.layout.fields.len() == 1u64
+
+    let keep_opts: VkLowerOpts = VkLowerOpts.defaults()
+    keep_opts.compact_unused_uniforms = false
+    let p2: VkLoweredProgram = vkt_lower_ok(vkt_min_vs(), fs_only, keep_opts)
+    assert p2.layout.fields.len() == 2u64
+
+    // Cross-stage collision: VS has `const float sharedName = 1.0;`, FS has `uniform float sharedName;`.
+    let vs_col: str = "#version 330 core\nuniform float uA;\nconst float sharedName = 1.0;\nvoid main() { gl_Position = vec4(uA + sharedName); }\n"
+    let fs_col: str = "#version 330 core\nuniform float sharedName;\nout vec4 o;\nvoid main() { o = vec4(sharedName); }\n"
+    let p3: VkLoweredProgram = vkt_lower_ok(vs_col, fs_col, VkLowerOpts.defaults())
+    assert p3.vertex_src.contains("marrow_ubo_pad_1_sharedName;")
+    assert p3.fragment_src.contains("    float sharedName;\n")
+    assert !p3.fragment_src.contains("marrow_ubo_pad_")
+
+    // Incompatible uniform type across VS and FS fails loud.
+    let vs_bad: str = "#version 330 core\nuniform float x;\nvoid main() { gl_Position = vec4(x); }\n"
+    let fs_bad: str = "#version 330 core\nuniform vec2 x;\nout vec4 o;\nvoid main() { o = vec4(x, 0.0, 1.0); }\n"
+    assert vkt_lower_err_kind(vs_bad, fs_bad, VkLowerOpts.defaults()) == .UniformTypeMismatch
+}
+
+test "vk450 draw uniform modes: tight push constant, spill to MarrowDrawUbo, separate, and single" {
+    let vs: str = "#version 410 core\nuniform float frameTimeCounter;\nuniform float alphaTestRef;\nuniform mat4 marrow_ModelViewMatrix;\nuniform int entityId;\nuniform vec3 chunkOffset;\nuniform vec4 entityColor;\nuniform int renderStage;\nvoid main() { gl_Position = marrow_ModelViewMatrix * vec4(chunkOffset, frameTimeCounter + alphaTestRef + float(entityId + renderStage) + entityColor.x); }\n"
+    let fs: str = "#version 410 core\nuniform sampler2D gtexture;\nout vec4 o;\nvoid main() { o = texture(gtexture, vec2(0.0)); }\n"
+
+    // Default: tight packing fits 64 + 16 + 12 + 4 + 4 + 4 = 104 -> 112 B <= 128 B push constant!
+    let p_pc: VkLoweredProgram = vkt_lower_ok(vs, fs, VkLowerOpts.defaults())
+    assert p_pc.layout.ubo_binding == .Some(0u32)
+    assert p_pc.layout.draw_ubo_binding == .None
+    assert p_pc.layout.push_constant_bytes == 112u32
+    assert p_pc.layout.samplers[0u64].binding == 1u32
+    assert p_pc.vertex_src.contains("layout(push_constant, std140) uniform MarrowDrawPush {")
+    assert !p_pc.fragment_src.contains("MarrowDrawPush")
+
+    // Spill when > 128 B.
+    let vs_big: str = "#version 410 core\nuniform float frameTimeCounter;\nuniform mat4 marrow_ModelViewMatrix;\nuniform mat4 marrow_mvp;\nuniform float alphaTestRef;\nvoid main() { gl_Position = (marrow_mvp * marrow_ModelViewMatrix) * vec4(frameTimeCounter + alphaTestRef); }\n"
+    let p_spill: VkLoweredProgram = vkt_lower_ok(vs_big, fs, VkLowerOpts.defaults())
+    assert p_spill.layout.push_constant_bytes == 0u32
+    assert p_spill.layout.draw_ubo_binding == .Some(1u32)
+    assert p_spill.layout.draw_ubo_bytes == 144u32
+    assert VkProgramLayout.draw_ubo_bytes_aligned_256(p_spill.layout) == 256u32
+    assert p_spill.layout.samplers[0u64].binding == 2u32
+    assert p_spill.vertex_src.contains("layout(set = 0, binding = 1, std140) uniform MarrowDrawUbo {")
+
+    // SeparateDrawUbo forces binding 1 even when <= 128 B.
+    let o_sep: VkLowerOpts = VkLowerOpts.defaults()
+    o_sep.draw_uniform_mode = .SeparateDrawUbo
+    let p_sep: VkLoweredProgram = vkt_lower_ok(vs, fs, o_sep)
+    assert p_sep.layout.push_constant_bytes == 0u32
+    assert p_sep.layout.draw_ubo_binding == .Some(1u32)
+    assert p_sep.layout.samplers[0u64].binding == 2u32
+
+    // SingleUbo folds everything into binding 0 and preserves is_per_draw.
+    let o_one: VkLowerOpts = VkLowerOpts.defaults()
+    o_one.draw_uniform_mode = .SingleUbo
+    let p_one: VkLoweredProgram = vkt_lower_ok(vs, fs, o_one)
+    assert p_one.layout.ubo_binding == .Some(0u32)
+    assert p_one.layout.draw_ubo_binding == .None
+    assert p_one.layout.push_constant_bytes == 0u32
+    assert p_one.layout.draw_fields.is_empty()
+    assert p_one.layout.samplers[0u64].binding == 1u32
+    let ci: u64 = VkProgramLayout.find_field_index(p_one.layout, "chunkOffset") ?? 999u64
+    assert p_one.layout.fields[ci].is_per_draw
+}
+
+test "vk450 sampler compaction, dedup, macro reachability, extra UBO, and Metal 16-binding flag" {
+    let vs: str = "#version 410 core\nlayout(std140) uniform RegionChunkOffsets { vec4 u_Off[4]; };\nuniform sampler2D noisetex;\nuniform sampler2D deadVs;\nvoid main() { gl_Position = u_Off[0] + textureLod(noisetex, vec2(0.0), 0.0); }\n"
+    let fs: std.bytes.Bytes = std.bytes.Bytes.new()
+    fs.push_str("#version 410 core\n")
+    fs.push_str("uniform sampler2D noisetex, deadFs, macroLive, macroDead;\n")
+    fs.push_str("uniform isampler2D iTex;\n")
+    fs.push_str("uniform usampler2D uTex;\n")
+    fs.push_str("#if 0\nuniform sampler2D inactiveTex;\n#endif\n")
+    fs.push_str("#define USE_LIVE(uv) texture(macroLive, uv)\n")
+    fs.push_str("#define USE_DEAD(uv) texture(macroDead, uv)\n")
+    fs.push_str("out vec4 o;\n")
+    fs.push_str("void main() {\n")
+    fs.push_str("    o = texture(noisetex, vec2(0.0)) + USE_LIVE(vec2(0.5)) + vec4(texelFetch(iTex, ivec2(0), 0)) + vec4(texelFetch(uTex, ivec2(0), 0));\n")
+    fs.push_str("}\n")
+    let p: VkLoweredProgram = vkt_lower_ok(vs, bytes_buf_to_str(fs), VkLowerOpts.defaults())
+    assert p.layout.extra_ubos.len() == 1u64
+    assert p.layout.extra_ubos[0u64].name == "RegionChunkOffsets"
+    assert p.layout.extra_ubos[0u64].binding == 0u32
+    assert p.vertex_src.contains("layout(set = 0, binding = 0, std140) uniform RegionChunkOffsets")
+    assert p.layout.samplers.len() == 4u64
+    assert p.layout.samplers[0u64].name == "noisetex" && p.layout.samplers[0u64].binding == 1u32
+    assert p.layout.samplers[0u64].used_in_vertex && p.layout.samplers[0u64].used_in_fragment
+    assert p.layout.samplers[1u64].name == "macroLive" && p.layout.samplers[1u64].binding == 2u32
+    assert p.layout.samplers[2u64].kind == .ISampler2D && p.layout.samplers[2u64].binding == 3u32
+    assert p.layout.samplers[3u64].kind == .USampler2D && p.layout.samplers[3u64].binding == 4u32
+    assert !p.layout.exceeds_metal_16_bindings
+    assert !p.fragment_src.contains("deadFs")
+    assert !p.fragment_src.contains("inactiveTex")
+
+    // Incompatible sampler kind across VS/FS fails loud.
+    let fs_mis: str = "#version 410 core\nuniform usampler2D noisetex;\nout vec4 o;\nvoid main() { o = vec4(texelFetch(noisetex, ivec2(0), 0)); }\n"
+    assert vkt_lower_err_kind(vs, fs_mis, VkLowerOpts.defaults()) == .SamplerTypeMismatch
+
+    // 1 UBO + 15 samplers = 16 (fits in 0..15); 1 UBO + 16 samplers = 17 (sets exceeds_metal_16_bindings).
+    let count: u64 = 15u64
+    while count <= 16u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("#version 410 core\nuniform float u;\n")
+        let i: u64 = 0u64
+        while i < count {
+            b.push_str("uniform sampler2D s${i};\n")
+            i += 1u64
+        }
+        b.push_str("out vec4 o;\nvoid main() { vec4 c = vec4(u);\n")
+        i = 0u64
+        while i < count {
+            b.push_str("c += texture(s${i}, vec2(0.0));\n")
+            i += 1u64
+        }
+        b.push_str("o = c; }\n")
+        let pm: VkLoweredProgram = vkt_lower_ok(vkt_min_vs(), bytes_buf_to_str(b), VkLowerOpts.defaults())
+        assert pm.layout.total_bindings == (count + 1u64).to_u32()
+        assert pm.layout.exceeds_metal_16_bindings == (count == 16u64)
+        count += 1u64
+    }
+}
+
+test "vk450 varying slot allocation, flat reconciliation, unused/missing IO, and VS-only demotion" {
+    let vs: std.bytes.Bytes = std.bytes.Bytes.new()
+    vs.push_str("#version 410 core\n")
+    vs.push_str("in vec3 aPosition;\n")
+    vs.push_str("in vec4 unusedAttr;\n")
+    vs.push_str("out mat4 vMat4;\n")
+    vs.push_str("out mat2 vMat2Arr[2];\n")
+    vs.push_str("out mat3 vMat3;\n")
+    vs.push_str("flat out float vFlatMismatch;\n")
+    vs.push_str("out int vInt;\n")
+    vs.push_str("noperspective centroid out vec2 vNp;\n")
+    vs.push_str("out vec3 vOnlyWritten;\n")
+    vs.push_str("out vec3 vOnlyDead;\n")
+    vs.push_str("void main() {\n")
+    vs.push_str("    vMat4 = mat4(1.0); vMat2Arr[0] = mat2(1.0); vMat2Arr[1] = mat2(1.0); vMat3 = mat3(1.0);\n")
+    vs.push_str("    vFlatMismatch = 1.0; vInt = 2; vNp = vec2(0.5); vOnlyWritten = aPosition;\n")
+    vs.push_str("    gl_Position = vec4(aPosition, 1.0);\n")
+    vs.push_str("}\n")
+
+    let fs: std.bytes.Bytes = std.bytes.Bytes.new()
+    fs.push_str("#version 410 core\n")
+    fs.push_str("in mat4 vMat4;\n")
+    fs.push_str("in mat2 vMat2Arr[2];\n")
+    fs.push_str("in mat3 vMat3;\n")
+    fs.push_str("in float vFlatMismatch;\n")
+    fs.push_str("in int vInt;\n")
+    fs.push_str("noperspective centroid in vec2 vNp;\n")
+    fs.push_str("in vec4 vUnusedAbsent;\n")
+    fs.push_str("in vec3 vUsedAbsent;\n")
+    fs.push_str("out vec4 fragColor;\n")
+    fs.push_str("void main() {\n")
+    fs.push_str("    fragColor = vMat4[0] + vec4(vMat2Arr[1][0], vNp) + vec4(vMat3[0] + vUsedAbsent, vFlatMismatch + float(vInt));\n")
+    fs.push_str("}\n")
+
+    let p: VkLoweredProgram = vkt_lower_ok(bytes_buf_to_str(vs), bytes_buf_to_str(fs), VkLowerOpts.defaults())
+    assert p.layout.vertex_inputs.len() == 1u64
+    assert p.layout.vertex_inputs[0u64].name == "aPosition" && p.layout.vertex_inputs[0u64].location == 0u32
+    assert p.layout.fragment_outputs.len() == 1u64
+    assert p.layout.fragment_outputs[0u64].location == 0u32
+
+    // vMat4@0(4), vMat2Arr@4(4), vMat3@8(3), vFlatMismatch@11(1), vInt@12(1), vNp@13(1), vUsedAbsent@14(1)
+    assert p.layout.varyings.len() == 7u64
+    assert p.layout.varyings[0u64].location == 0u32 && p.layout.varyings[0u64].slots == 4u32
+    assert p.layout.varyings[1u64].location == 4u32 && p.layout.varyings[1u64].slots == 4u32
+    assert p.layout.varyings[2u64].location == 8u32 && p.layout.varyings[2u64].slots == 3u32
+    assert p.layout.varyings[3u64].location == 11u32 && p.layout.varyings[3u64].is_flat
+    assert p.layout.varyings[4u64].location == 12u32 && p.layout.varyings[4u64].is_flat
+    assert p.layout.varyings[5u64].location == 13u32 && p.layout.varyings[5u64].is_noperspective && p.layout.varyings[5u64].is_centroid
+    assert p.layout.varyings[6u64].location == 14u32 && p.layout.varyings[6u64].synthesized_in_vertex
+
+    assert !p.fragment_src.contains("vUnusedAbsent")
+    assert !p.vertex_src.contains("vOnlyDead")
+    assert p.vertex_src.contains("vec3 vOnlyWritten;\n")
+    assert !p.vertex_src.contains("out vec3 vOnlyWritten")
+    assert p.vertex_src.contains("vUsedAbsent = vec3(0.0);")
+    assert p.fragment_src.contains("layout(location = 11) flat in float vFlatMismatch;")
+    assert p.fragment_src.contains("layout(location = 12) flat in int vInt;")
+
+    // Strict flags fail loud.
+    let strict_i: VkLowerOpts = VkLowerOpts.defaults()
+    strict_i.strict_varying_interp = true
+    assert vkt_lower_err_kind(bytes_buf_to_str(vs), bytes_buf_to_str(fs), strict_i) == .VaryingInterpMismatch
+
+    let strict_m: VkLowerOpts = VkLowerOpts.defaults()
+    strict_m.fail_on_missing_vs_output = true
+    assert vkt_lower_err_kind(bytes_buf_to_str(vs), bytes_buf_to_str(fs), strict_m) == .MissingVertexOutput
+
+    // Type mismatch fails loud.
+    let vs_tm: str = "#version 410 core\nout vec3 v;\nvoid main() { v = vec3(1.0); gl_Position = vec4(0.0); }\n"
+    let fs_tm: str = "#version 410 core\nin vec4 v;\nout vec4 o;\nvoid main() { o = v; }\n"
+    assert vkt_lower_err_kind(vs_tm, fs_tm, VkLowerOpts.defaults()) == .VaryingTypeMismatch
+}
+
+test "vk450 sampler2DShadow 4-tap PCF, fn params, overload mangling, legacy shadow2D, and per-stage tracking" {
+    // VS samples shadowtex0 as plain sampler2D; FS samples it as sampler2DShadow.
+    let vs: str = "#version 410 core\nuniform sampler2D shadowtex0;\nvoid main() { gl_Position = vec4(textureLod(shadowtex0, vec2(0.5), 0.0).r); }\n"
+    let fs: std.bytes.Bytes = std.bytes.Bytes.new()
+    fs.push_str("#version 410 core\n")
+    fs.push_str("uniform sampler2DShadow shadowtex0;\n")
+    fs.push_str("uniform sampler2D shadowtex1;\n")
+    fs.push_str("float sampleDepth(sampler2D s, vec3 p) { return texture(s, p.xy).r; }\n")
+    fs.push_str("float sampleDepth(sampler2DShadow s, vec3 p) { return texture(s, p); }\n")
+    fs.push_str("float helperShadow(in sampler2DShadow tex, vec3 p) {\n")
+    fs.push_str("    return texture(tex, p, 0.0) + textureLod(tex, p, 0.0) + textureProj(tex, vec4(p, 1.0)) + textureOffset(tex, p, ivec2(1, 0)) + textureGather(tex, p.xy, p.z).x;\n")
+    fs.push_str("}\n")
+    fs.push_str("float helperPlain(sampler2D shadowtex0, vec2 uv) { return texture(shadowtex0, uv).r; }\n")
+    fs.push_str("out vec4 o;\n")
+    fs.push_str("void main() {\n")
+    fs.push_str("    vec3 p = vec3(0.5, 0.5, 0.25);\n")
+    fs.push_str("    float a = sampleDepth(shadowtex0, p) + sampleDepth(shadowtex1, p);\n")
+    fs.push_str("    float b = helperShadow(shadowtex0, p) + helperPlain(shadowtex1, p.xy);\n")
+    fs.push_str("    vec4 c = shadow2D(shadowtex0, p) + shadow2DLod(shadowtex0, p, 0.0) + shadow2DProj(shadowtex0, vec4(p, 1.0));\n")
+    fs.push_str("    o = vec4(a + b) + c;\n")
+    fs.push_str("}\n")
+
+    let p: VkLoweredProgram = vkt_lower_ok(vs, bytes_buf_to_str(fs), VkLowerOpts.defaults())
+    assert p.layout.samplers.len() == 2u64
+    assert p.layout.samplers[0u64].name == "shadowtex0" && p.layout.samplers[0u64].is_shadow
+    assert p.layout.samplers[1u64].name == "shadowtex1" && !p.layout.samplers[1u64].is_shadow
+
+    // VS keeps plain textureLod and does not inject PCF helpers.
+    assert p.vertex_src.contains("textureLod(shadowtex0")
+    assert !p.vertex_src.contains("marrow_shadow_pcf")
+
+    // FS rewrites shadow declarations, params, colliding overloads, and calls.
+    assert !p.fragment_src.contains("sampler2DShadow")
+    assert p.fragment_src.contains("float marrow_shadow_pcf(sampler2D s, vec3 p)")
+    assert p.fragment_src.contains("texelFetch(s, c, 0).r")
+    assert p.fragment_src.contains("float sampleDepth(sampler2D s, vec3 p) { return texture(s, p.xy).r; }")
+    assert p.fragment_src.contains("float sampleDepth_marrow_sh1(sampler2D s, vec3 p) { return marrow_shadow_pcf(s, p); }")
+    assert p.fragment_src.contains("sampleDepth_marrow_sh1(shadowtex0, p) + sampleDepth(shadowtex1, p)")
+    assert p.fragment_src.contains("float helperShadow(in sampler2D tex, vec3 p)")
+    assert p.fragment_src.contains("marrow_shadow_pcf_lod(tex, p, 0.0)")
+    assert p.fragment_src.contains("marrow_shadow_pcf_proj(tex, vec4(p, 1.0))")
+    assert p.fragment_src.contains("marrow_shadow_pcf_offset(tex, p, ivec2(1, 0))")
+    assert p.fragment_src.contains("marrow_shadow_gather(tex, p.xy, p.z)")
+    // Local sampler2D param shadowing global shadowtex0 must stay plain `texture`.
+    assert p.fragment_src.contains("float helperPlain(sampler2D shadowtex0, vec2 uv) { return texture(shadowtex0, uv).r; }")
+    assert p.fragment_src.contains("marrow_shadow2d_pcf(shadowtex0, p)")
+    assert p.fragment_src.contains("marrow_shadow2d_pcf_lod(shadowtex0, p, 0.0)")
+    assert p.fragment_src.contains("marrow_shadow2d_pcf_proj(shadowtex0, vec4(p, 1.0))")
+}
+
+test "vk450 builtins, extensions, invariant, early-return Z-remap, and MC_VERSION" {
+    let vs: std.bytes.Bytes = std.bytes.Bytes.new()
+    vs.push_str("#version 120\n")
+    vs.push_str("#extension GL_ARB_shader_texture_lod : enable\n")
+    vs.push_str("#extension GL_ARB_gpu_shader5 : require\n")
+    vs.push_str("#extension GL_ARB_shading_language_420pack : enable\n")
+    vs.push_str("#extension GL_EXT_gpu_shader4 : enable\n")
+    vs.push_str("#extension GL_ARB_shader_image_load_store : enable\n")
+    vs.push_str("invariant gl_Position;\n")
+    vs.push_str("#define QUAD_ID (gl_VertexID + gl_InstanceID)\n")
+    vs.push_str("void main(void) {\n")
+    vs.push_str("    if (gl_VertexID == 0) { gl_Position = vec4(0.0, 0.0, -1.0, 1.0); return; }\n")
+    vs.push_str("    float q = float(QUAD_ID + gl_InstanceID) + float(MC_VERSION);\n")
+    vs.push_str("    gl_Position = vec4(q, 0.0, 1.0, 1.0);\n")
+    vs.push_str("}\n")
+    let fs: str = "#version 120\n#if MC_VERSION >= 260401\nvoid main() { gl_FragColor = vec4(1.0); }\n#else\n#error old mc version\n#endif\n"
+
+    let p: VkLoweredProgram = vkt_lower_ok(bytes_buf_to_str(vs), fs, VkLowerOpts.defaults())
+    assert p.vertex_src.starts_with("#version 450\n")
+    assert !p.vertex_src.contains("#extension")
+    assert !p.vertex_src.contains("gl_VertexID")
+    assert !p.vertex_src.contains("gl_InstanceID")
+    assert p.vertex_src.contains("#define QUAD_ID (gl_VertexIndex + gl_InstanceIndex)")
+    assert p.vertex_src.contains("invariant gl_Position;")
+    assert p.vertex_src.contains("#define MC_VERSION 260401")
+    assert p.vertex_src.contains("void marrow_user_main(void)")
+    assert p.vertex_src.contains("marrow_user_main();\n    gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n}")
+    assert p.fragment_src.contains("layout(location = 0) out vec4 marrow_frag0;")
+    assert p.fragment_src.contains("marrow_frag0 = vec4(1.0);")
+
+    // Disabling Z-remap leaves `main` unwrapped when no varying zero-init is needed.
+    let no_z: VkLowerOpts = VkLowerOpts.defaults()
+    no_z.remap_gl_z_to_zero_one = false
+    let pz: VkLoweredProgram = vkt_lower_ok(vkt_min_vs(), vkt_min_fs(), no_z)
+    assert !pz.vertex_src.contains("marrow_user_main")
+
+    // Missing main fails loud when Z-remap is enabled.
+    assert vkt_lower_err_kind("#version 450\nfloat x = 1.0;\n", vkt_min_fs(), VkLowerOpts.defaults()) == .MissingMain
+
+    // Overriding mc_version activates the #else #error branch.
+    let old_mc: VkLowerOpts = VkLowerOpts.defaults()
+    old_mc.mc_version = 12101u32
+    assert vkt_lower_err_kind(vkt_min_vs(), fs, old_mc) == .PreprocessorError
+}
+
+test "vk450 fail-loud on unsupported active features and ignores inactive branches" {
+    let vs: str = vkt_min_vs()
+    assert vkt_lower_err_kind(vs, "uniform sampler3D s;\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .UnsupportedOpaqueType
+    assert vkt_lower_err_kind(vs, "uniform sampler2DArray s;\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .UnsupportedOpaqueType
+    assert vkt_lower_err_kind(vs, "layout(rgba8) uniform image2D im;\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .UnsupportedOpaqueType
+    assert vkt_lower_err_kind(vs, "layout(rgba16f) uniform image3D im;\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .UnsupportedOpaqueType
+    assert vkt_lower_err_kind(vs, "layout(r32ui) uniform uimage3D im;\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .UnsupportedOpaqueType
+    assert vkt_lower_err_kind(vs, "layout(r32i) uniform iimage2D im;\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .UnsupportedOpaqueType
+    assert vkt_lower_err_kind(vs, "uniform sampler2D s[2];\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .UnsupportedOpaqueType
+    assert vkt_lower_err_kind(vs, "layout(std430, binding=0) buffer B { uint d[]; };\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .UnsupportedStorageBuffer
+    assert vkt_lower_err_kind(vs, "#extension GL_ARB_shader_image_load_store : require\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .UnsupportedExtension
+    assert vkt_lower_err_kind(vs, "uniform double d;\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .UnsupportedType
+    assert vkt_lower_err_kind(vs, "uniform float a[0];\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .InvalidArraySize
+    assert vkt_lower_err_kind(vs, "uniform float a[NOPE];\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .InvalidArraySize
+    assert vkt_lower_err_kind(vs, "struct S { float x; };\nin S v;\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .UnsupportedVarying
+    assert vkt_lower_err_kind(vs, "layout(location=0, component=1) in float v;\nout vec4 o;\nvoid main(){o=vec4(v);}\n", VkLowerOpts.defaults()) == .UnsupportedVarying
+    assert vkt_lower_err_kind(vs, "in double v;\nout vec4 o;\nvoid main(){o=vec4(0.0);}\n", VkLowerOpts.defaults()) == .UnsupportedVarying
+
+    // max_color_attachments == 4 rejects gl_FragData[4] and allows gl_FragData[3] and strips unused marrow_frag5.
+    let o4: VkLowerOpts = VkLowerOpts.defaults()
+    o4.max_color_attachments = 4u32
+    assert vkt_lower_err_kind(vs, "void main() { gl_FragData[4] = vec4(1.0); }\n", o4) == .TooManyColorAttachments
+    let ok3: VkLoweredProgram = vkt_lower_ok(
+        vs,
+        "layout(location = 5) out vec4 marrow_frag5;\nvoid main() { gl_FragData[3] = vec4(1.0); }\n",
+        o4,
+    )
+    assert ok3.layout.fragment_outputs.len() == 1u64
+    assert ok3.layout.fragment_outputs[0u64].location == 3u32
+
+    // Inactive #if 0 hides all unsupported features cleanly.
+    let inactive: str = "#if 0\nuniform sampler3D s;\nuniform image2D im;\nbuffer B { uint x; };\n#error nope\n#endif\nout vec4 o;\nvoid main(){o=vec4(1.0);}\n"
+    let pi: VkLoweredProgram = vkt_lower_ok(vs, inactive, VkLowerOpts.defaults())
+    assert pi.layout.samplers.is_empty()
+}
+
+test "vk450 end-to-end with upgrade_to_core_with_mc_version" {
+    let raw_vs: str = "#version 120\nvarying vec2 uv;\nvoid main() { uv = gl_MultiTexCoord0.xy; gl_Position = ftransform(); }\n"
+    let raw_fs: str = "#version 120\nuniform sampler2DShadow shadowtex0;\nvarying vec2 uv;\nvoid main() { float s = shadow2D(shadowtex0, vec3(uv, 0.5)).r; gl_FragData[0] = vec4(s) + gl_Fog.color; }\n"
+    let vo: UpgradeOpts = UpgradeOpts.new(450u16)
+    vo.is_fullscreen_pass = true
+    let fo: UpgradeOpts = UpgradeOpts.new(450u16)
+    let vu: UpgradeResult = upgrade_to_core_with_mc_version(raw_vs, .Vertex, vo, .LegacyGl, PbrMapMacros.none(), DEFAULT_MC_VERSION_264)
+    let fu: UpgradeResult = upgrade_to_core_with_mc_version(raw_fs, .Fragment, fo, .LegacyGl, PbrMapMacros.none(), DEFAULT_MC_VERSION_264)
+    let p: VkLoweredProgram = vkt_lower_ok(vu.source, fu.source, VkLowerOpts.defaults())
+    assert p.vertex_src.contains("gl_VertexIndex")
+    assert !p.vertex_src.contains("gl_VertexID")
+    assert p.fragment_src.contains("marrow_shadow_pcf(shadowtex0")
+    assert VkProgramLayout.find_field_index(p.layout, "marrow_Fog") is .Some(_)
+    assert p.layout.push_constant_bytes == 64u32
+}
+
+test "metadata: program.*.enabled, shadowcolor*Format, shadowHardwareFiltering0/1, MC_VERSION 264, and setup/begin" {
+    let psrc: str = "program.shadow.enabled = SHADOW_CASTING\nprogram.world0/shadow.enabled = SHADOW_CASTING && !LOW\nprogram.world-1/shadow.enabled = false\nprogram.composite1.enabled = true\nprogram.composite1.enabled = BLOOM\n"
+    let props: ShaderProps = parse_shader_properties(psrc)
+    assert props.extras.is_empty()
+    assert props.program_enabled.len() == 4u64
+    assert ShaderProps.program_enabled_expr(props, "composite1") == .Some("BLOOM")
+    assert ShaderProps.program_enabled_expr_for_dim(props, 0i32, "shadow") == .Some("SHADOW_CASTING && !LOW")
+    assert ShaderProps.program_enabled_expr_for_dim(props, 1i32, "shadow") == .Some("SHADOW_CASTING")
+
+    let env: Map<str, str> = Map.new<str, str>()
+    seed_builtin_macros(mut env, BuiltinMacroConfig.defaults_264(450u32))
+    assert env.get_cloned_str("MC_VERSION") == .Some("260401")
+    env.insert("SHADOW_CASTING", "true")
+    env.insert("LOW", "false")
+    env.insert("BLOOM", "false")
+    assert ShaderProps.is_program_enabled(props, 0i32, "shadow", env) == .Ok(true)
+    assert ShaderProps.is_program_enabled(props, -1i32, "shadow", env) == .Ok(false)
+    assert ShaderProps.is_program_enabled(props, 0i32, "composite1", env) == .Ok(false)
+    assert ShaderProps.is_program_enabled(props, 0i32, "final", env) == .Ok(true)
+
+    let cd: ConstDirectives = ConstDirectives.defaults()
+    assert cd.shadowcolor_formats[0u64] == FMT_RGBA8 && cd.shadowcolor_formats[1u64] == FMT_RGBA8
+    assert !cd.shadow_hardware_filtering0 && !cd.shadow_hardware_filtering1
+    scan_const_directives(
+        "const int shadowcolor0Format = RGBA16F;\nconst int shadowcolor1Format = R32F;\nconst bool shadowHardwareFiltering = true;\nconst bool shadowHardwareFiltering1 = false;\n",
+        mut cd,
+    )
+    assert cd.shadowcolor_formats[0u64] == FMT_RGBA16F
+    assert cd.shadowcolor_formats[1u64] == FMT_R32F
+    assert cd.shadow_hardware_filtering0
+    assert !cd.shadow_hardware_filtering1
+    assert cd.shadow_hardware_filtering
+    scan_const_directives("const bool shadowHardwareFiltering0 = false;\nconst int shadowcolorFormat = RG16F;\n", mut cd)
+    assert !cd.shadow_hardware_filtering0 && !cd.shadow_hardware_filtering
+    assert cd.shadowcolor_formats[0u64] == FMT_RG16F
+
+    // setup* and begin* appear before shadow and final in CompiledPassGraph.
+    let files: SourceMap = SourceMap.new()
+    files.insert("shaders/shaders.properties", psrc)
+    files.insert("shaders/setup.vsh", vkt_min_vs())
+    files.insert("shaders/setup.fsh", vkt_min_fs())
+    files.insert("shaders/begin.vsh", vkt_min_vs())
+    files.insert("shaders/begin.fsh", vkt_min_fs())
+    files.insert("shaders/begin2.vsh", vkt_min_vs())
+    files.insert("shaders/begin2.fsh", vkt_min_fs())
+    files.insert("shaders/shadow.vsh", vkt_min_vs())
+    files.insert("shaders/shadow.fsh", vkt_min_fs())
+    files.insert("shaders/final.vsh", vkt_min_vs())
+    files.insert("shaders/final.fsh", vkt_min_fs())
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    match compile_shaderpack_map(files, 0i32, "", no_ov.view_of()) {
+        .Ok(g) => {
+            assert g.passes.len() == 5u64
+            assert g.passes[0u64].stage == "setup" && g.passes[0u64].kind == .Prepare
+            assert g.passes[1u64].stage == "begin" && g.passes[1u64].kind == .Prepare
+            assert g.passes[2u64].stage == "begin2" && g.passes[2u64].kind == .Prepare
+            assert g.passes[3u64].stage == "shadow" && g.passes[3u64].kind == .Shadow
+            assert g.passes[4u64].stage == "final" && g.passes[4u64].kind == .Final
+            assert CompiledPassGraph.is_program_enabled(g, "shadow", env) == .Ok(true)
+            assert CompiledPassGraph.program_enabled_expr(g, "shadow") == .Some("SHADOW_CASTING && !LOW")
+        },
+        .Err(_) => assert false,
+    }
+}

@@ -182,6 +182,15 @@ pub struct PropEntry {
     pub value: str,
 }
 
+/// Conditional program enablement rule parsed from `program.<pass>.enabled = <expr>`.
+@derive(Eq)
+pub struct ProgramEnabled {
+    /// Target pass key, optionally dimension-prefixed (for example `"shadow"` or `"world0/shadow"`).
+    pub pass: str,
+    /// Trimmed boolean or option expression string (for example `"SHADOW_CASTING"` or `"false"`).
+    pub expr: str,
+}
+
 /// Parsed representation of `shaders/shaders.properties`.
 pub struct ShaderProps {
     /// All `profile.<NAME>` definitions in last-write-wins order.
@@ -202,6 +211,8 @@ pub struct ShaderProps {
     pub flips: Vec<FlipOverride>,
     /// Buffer sizing overrides from `size.buffer.colortexN`.
     pub buffer_sizes: Vec<BufferSizeSpec>,
+    /// Conditional program enablement rules from `program.<pass>.enabled`.
+    pub program_enabled: Vec<ProgramEnabled>,
     /// Cloud rendering mode (`clouds`).
     pub clouds: CloudsMode,
     /// Vanilla directional face lighting toggle (`oldLighting`).
@@ -242,6 +253,7 @@ pub fn ShaderProps.new() -> ShaderProps {
         blends: Vec.new<PassBlend>(),
         flips: Vec.new<FlipOverride>(),
         buffer_sizes: Vec.new<BufferSizeSpec>(),
+        program_enabled: Vec.new<ProgramEnabled>(),
         clouds: .Default,
         old_lighting: .Default,
         old_hand_light: .Default,
@@ -274,6 +286,55 @@ pub fn ShaderProps.sun_path_rotation(props: ShaderProps) -> Option<f32> {
         i += 1u64
     }
     out
+}
+
+/// Returns the raw `program.<pass>.enabled` expression for an exact `pass` key, or `.None`.
+pub fn ShaderProps.program_enabled_expr(props: ShaderProps, pass: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < props.program_enabled.len() {
+        if props.program_enabled.get_view(i) is .Some(entry) {
+            if entry.pass == pass {
+                return .Some(entry.expr.clone())
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the `program.<pass>.enabled` expression for `stage` in dimension `dim_id`,
+/// preferring `world<dim_id>/<stage>` over an unqualified `<stage>` rule.
+pub fn ShaderProps.program_enabled_expr_for_dim(
+    props: ShaderProps,
+    dim_id: i32,
+    stage: str,
+) -> Option<str> {
+    let dim_key: str = concat3(concat_str_i32("world", dim_id), "/", stage)
+    if ShaderProps.program_enabled_expr(props, dim_key) is .Some(expr) {
+        return .Some(move expr)
+    }
+    ShaderProps.program_enabled_expr(props, stage)
+}
+
+/// Evaluates whether `stage` is enabled in dimension `dim_id` under `env`.
+/// Returns `.Ok(true)` when no `program.<pass>.enabled` rule targets `stage`.
+pub fn ShaderProps.is_program_enabled(
+    props: ShaderProps,
+    dim_id: i32,
+    stage: str,
+    env: Map<str, str>,
+) -> Result<bool, ExprErr> {
+    let expr: str = match ShaderProps.program_enabled_expr_for_dim(props, dim_id, stage) {
+        .Some(e) => move e,
+        .None => return .Ok(true),
+    }
+    if str_eq_ci(expr, "true") {
+        return .Ok(true)
+    }
+    if str_eq_ci(expr, "false") {
+        return .Ok(false)
+    }
+    eval_prop_expr(expr, env)
 }
 
 /// Single block-state property filter inside `block.properties` (such as `waterlogged=true`).
@@ -825,6 +886,19 @@ priv fn upsert_buffer_size(mut list: Vec<BufferSizeSpec>, spec: BufferSizeSpec) 
     list.push(spec)
 }
 
+/// Inserts or updates a `ProgramEnabled` rule keyed by `pass` (last write wins).
+priv fn upsert_program_enabled(mut list: Vec<ProgramEnabled>, move item: ProgramEnabled) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].pass == item.pass {
+            list[i] = move item
+            return
+        }
+        i += 1u64
+    }
+    list.push(move item)
+}
+
 /// Returns `true` when `tok` looks like a floating-point relative scale token.
 priv fn is_float_size_token(tok: str) -> bool {
     let raw: [u8] = tok
@@ -908,6 +982,17 @@ pub fn parse_shader_properties(src: str) -> ShaderProps {
             parse_flip_entry(kb[5u64..kb.len()], val, mut props.flips)
         } else if starts_at(kb, 0u64, "bufferFlip.") && kb.len() > 11u64 {
             has_buffer_flip = true
+        } else if starts_at(kb, 0u64, "program.")
+            && kb.len() > 16u64
+            && std.bytes.eq(kb[kb.len() - 8u64..kb.len()], ".enabled")
+        {
+            let pass: str = raw_to_str(kb[8u64..kb.len() - 8u64])
+            if !val.is_empty() {
+                upsert_program_enabled(mut props.program_enabled, ProgramEnabled {
+                    pass: move pass,
+                    expr: move val,
+                })
+            }
         } else if starts_at(kb, 0u64, "size.buffer.") && kb.len() > 12u64 {
             if parse_colortex_index_bytes(kb[12u64..kb.len()]) is .Some(buf_idx) {
                 let toks: Vec<str> = split_ws_tokens(val)

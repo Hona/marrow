@@ -362,6 +362,51 @@ pub fn CompiledPassGraph.resolve_stage_binding(
     .None
 }
 
+/// Returns the raw `program.<pass>.enabled` expression for `stage` in `graph.dim_id`, or `.None`.
+pub fn CompiledPassGraph.program_enabled_expr(graph: CompiledPassGraph, stage: str) -> Option<str> {
+    ShaderProps.program_enabled_expr_for_dim(graph.props, graph.dim_id, stage)
+}
+
+/// Evaluates whether `stage` is enabled in `graph.dim_id` under `env`.
+/// Returns `.Ok(true)` when no `program.<pass>.enabled` rule targets `stage`.
+pub fn CompiledPassGraph.is_program_enabled(
+    graph: CompiledPassGraph,
+    stage: str,
+    env: Map<str, str>,
+) -> Result<bool, ExprErr> {
+    ShaderProps.is_program_enabled(graph.props, graph.dim_id, stage, env)
+}
+
+/// Returns `true` when `stage` matches `<prefix>` or `<prefix><1..99>`.
+priv fn is_numbered_stage_prefix(stage: str, prefix: str) -> bool {
+    let sb: [u8] = stage
+    let pb: [u8] = prefix
+    if !starts_at(sb, 0u64, prefix) {
+        return false
+    }
+    if sb.len() == pb.len() {
+        return true
+    }
+    let tail: [u8] = sb[pb.len()..sb.len()]
+    if tail[0u64] == '0' {
+        return false
+    }
+    match parse_u64_strict(tail) {
+        .Some(n) => n >= 1u64 && n <= 99u64,
+        .None => false,
+    }
+}
+
+/// Returns `true` when `stage` is an Iris/OptiFine `setup` or `setup1`..`setup99` pass.
+pub fn is_setup_stage(stage: str) -> bool {
+    is_numbered_stage_prefix(stage, "setup")
+}
+
+/// Returns `true` when `stage` is an Iris/OptiFine `begin` or `begin1`..`begin99` pass.
+pub fn is_begin_stage(stage: str) -> bool {
+    is_numbered_stage_prefix(stage, "begin")
+}
+
 /// Returns the immediate parent stage in the canonical OptiFine/Iris inheritance chain,
 /// or `.None` for root stages (`gbuffers_basic`, `shadow`, `shadowcomp*`, `prepare*`,
 /// `deferred*`, `composite*`, `final`).
@@ -461,6 +506,8 @@ priv fn stage_pair_exists(files: SourceMap, dim_prefix: str, stage: str) -> bool
 /// Returns the ordered list of canonical stages (plus existing numbered stages `..99`).
 priv fn canonical_stage_order(files: SourceMap, dim_prefix: str) -> Vec<StageCandidate> {
     let out: Vec<StageCandidate> = Vec.new<StageCandidate>()
+    push_numbered_stages(files, dim_prefix, "setup", .Prepare, mut out)
+    push_numbered_stages(files, dim_prefix, "begin", .Prepare, mut out)
     out.push(StageCandidate { name: "shadow", kind: .Shadow })
     out.push(StageCandidate { name: "shadow_solid", kind: .Shadow })
     out.push(StageCandidate { name: "shadow_cutout", kind: .Shadow })

@@ -597,6 +597,7 @@ priv struct CompatStmtScope {
 priv struct CompatState {
     priv stage: GlslStage,
     priv target_version: u16,
+    priv mc_version: u32,
     priv draw_buffers: [i8; 8],
     priv has_any_draw_buf: bool,
     priv strip_layout_binding: bool,
@@ -5150,7 +5151,9 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
     if st.mc_macro_emit_mask != 0u16 {
         let mm: u16 = st.mc_macro_emit_mask
         if (mm & CM_VERSION) != 0u16 {
-            d.push_str("#ifndef MC_VERSION\n#define MC_VERSION 12101\n#endif\n")
+            d.push_str("#ifndef MC_VERSION\n#define MC_VERSION ")
+            d.push_u64(st.mc_version.to_u64())
+            d.push_str("\n#endif\n")
         }
         if (mm & CM_GL_VERSION) != 0u16 {
             d.push_str("#ifndef MC_GL_VERSION\n#define MC_GL_VERSION ")
@@ -6282,10 +6285,25 @@ pub fn upgrade_to_core_with_pbr(
     layout: GbufferVertexLayout,
     pbr: PbrMapMacros,
 ) -> UpgradeResult {
+    upgrade_to_core_with_mc_version(src, stage, opts, layout, pbr, 12101u32)
+}
+
+/// Upgrades a preprocessed GLSL shader `src` for `stage` to OpenGL Core profile using `layout`,
+/// `pbr`, and an explicit packed `mc_version` (for example `DEFAULT_MC_VERSION_264`; `0` keeps the
+/// legacy `12101` default).
+pub fn upgrade_to_core_with_mc_version(
+    src: str,
+    stage: GlslStage,
+    opts: UpgradeOpts,
+    layout: GbufferVertexLayout,
+    pbr: PbrMapMacros,
+    mc_version: u32,
+) -> UpgradeResult {
     let orig_raw: [u8] = src
     let raw: [u8] = strip_bom(orig_raw)
     let warnings: Vec<str> = Vec.new<str>()
     let target: u16 = compat_resolve_target(opts.target_version, mut warnings)
+    let eff_mc: u32 = if mc_version == 0u32 { 12101u32 } else { mc_version }
     let eff_layout: GbufferVertexLayout = if opts.is_fullscreen_pass { .LegacyGl } else { layout }
     let slots: CompatAttrSlots = compat_layout_slots(eff_layout)
     let scan: CompatPrescan = compat_prescan(raw, stage, slots.int_uv)
@@ -6295,6 +6313,7 @@ pub fn upgrade_to_core_with_pbr(
     let st: CompatState = CompatState {
         stage: stage,
         target_version: target,
+        mc_version: eff_mc,
         draw_buffers: opts.draw_buffers,
         has_any_draw_buf: compat_has_any_draw_buf(opts.draw_buffers),
         strip_layout_binding: opts.strip_layout_binding,

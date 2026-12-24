@@ -1,0 +1,4625 @@
+namespace glsl
+
+// Pure-Blood paired-stage lowering pass from Core-profile (or legacy-upgraded) OptiFine/Iris
+// GLSL into Vulkan GLSL 450 compatible with Renderpearl (single descriptor set 0, explicit
+// bindings and interface locations, PipelineValidator rules) and Metal 3 MSL 3.0 via SPIRV-Cross
+// with decoration bindings enabled.
+
+/// Maximum push-constant block size in bytes permitted by Vulkan 1.0 and Renderpearl.
+pub const VK_MAX_PUSH_CONSTANT_BYTES: u32 = 128u32
+
+/// Maximum `set = 0` binding slots (`0..15`) compatible with Metal 3 sampler and UBO limits.
+pub const VK_METAL_MAX_BINDINGS: u32 = 16u32
+
+/// Default maximum fragment color attachment count (matches MRHI and Metal 3 `8` MRT limit).
+pub const VK_DEFAULT_MAX_COLOR_ATTACHMENTS: u32 = 8u32
+
+/// Uniform block name emitted for packed per-frame and general non-opaque uniforms.
+pub const VK_IRIS_UBO_NAME: str = "MarrowIrisUbo"
+
+/// Uniform block name emitted for separated per-draw uniforms when placed in a UBO.
+pub const VK_DRAW_UBO_NAME: str = "MarrowDrawUbo"
+
+/// Push-constant block name emitted for separated per-draw uniforms when `<= 128` bytes.
+pub const VK_DRAW_PUSH_NAME: str = "MarrowDrawPush"
+
+/// Maximum recursive struct nesting depth allowed when computing `std140` layouts.
+priv const VK_MAX_STRUCT_DEPTH: u32 = 16u32
+
+/// Maximum array element count accepted on a lowered uniform or varying.
+priv const VK_MAX_ARRAY_LEN: u32 = 65536u32
+
+/// Shadow PCF helper bitmask flags.
+priv const VK_SH_BASE: u32 = 1u32
+priv const VK_SH_LOD: u32 = 2u32
+priv const VK_SH_PROJ: u32 = 4u32
+priv const VK_SH_PROJ_LOD: u32 = 8u32
+priv const VK_SH_OFFSET: u32 = 16u32
+priv const VK_SH_LOD_OFFSET: u32 = 32u32
+priv const VK_SH_PROJ_OFFSET: u32 = 64u32
+priv const VK_SH_GRAD: u32 = 128u32
+priv const VK_SH_GATHER: u32 = 256u32
+priv const VK_SH_LEGACY: u32 = 512u32
+priv const VK_SH_LEGACY_LOD: u32 = 1024u32
+priv const VK_SH_LEGACY_PROJ: u32 = 2048u32
+priv const VK_SH_LEGACY_PROJ_LOD: u32 = 4096u32
+
+/// Placement policy for per-draw uniforms (`marrow_ModelViewMatrix`, `chunkOffset`, `alphaTestRef`, etc.).
+@derive(Copy, Eq)
+pub enum VkDrawUniformMode {
+    /// Emit per-draw uniforms in a `std140` `push_constant` block when `<= 128` bytes, otherwise
+    /// spill into `MarrowDrawUbo` at the next `set = 0` binding. On Metal 3, `SpvcMslTranslator`
+    /// remaps push constants to buffer slot 30 so `binding = 0` stays free for `MarrowIrisUbo`.
+    PushConstantOrDrawUbo,
+    /// Always emit active per-draw uniforms in `MarrowDrawUbo` at the next `set = 0` binding.
+    SeparateDrawUbo,
+    /// Fold all active non-opaque uniforms into the single `MarrowIrisUbo` at `binding = 0`.
+    SingleUbo,
+}
+
+/// Non-opaque GLSL value type supported inside a lowered `std140` uniform block.
+@derive(Copy, Eq)
+pub enum VkUniformType {
+    /// 32-bit float scalar (`float`).
+    Float,
+    /// 2-component float vector (`vec2`).
+    Vec2,
+    /// 3-component float vector (`vec3`).
+    Vec3,
+    /// 4-component float vector (`vec4`).
+    Vec4,
+    /// 32-bit signed integer scalar (`int`).
+    Int,
+    /// 2-component signed integer vector (`ivec2`).
+    IVec2,
+    /// 3-component signed integer vector (`ivec3`).
+    IVec3,
+    /// 4-component signed integer vector (`ivec4`).
+    IVec4,
+    /// 32-bit unsigned integer scalar (`uint`).
+    UInt,
+    /// 2-component unsigned integer vector (`uvec2`).
+    UVec2,
+    /// 3-component unsigned integer vector (`uvec3`).
+    UVec3,
+    /// 4-component unsigned integer vector (`uvec4`).
+    UVec4,
+    /// Boolean scalar (`bool`, stored as 4-byte `uint` in `std140` SPIR-V).
+    Bool,
+    /// 2-component boolean vector (`bvec2`, stored as 8-byte `uvec2` in `std140` SPIR-V).
+    BVec2,
+    /// 3-component boolean vector (`bvec3`, 16-byte aligned, 12-byte size in `std140` SPIR-V).
+    BVec3,
+    /// 4-component boolean vector (`bvec4`, stored as 16-byte `uvec4` in `std140` SPIR-V).
+    BVec4,
+    /// 2x2 column-major float matrix (`mat2`).
+    Mat2,
+    /// 3x3 column-major float matrix (`mat3`).
+    Mat3,
+    /// 4x4 column-major float matrix (`mat4`).
+    Mat4,
+    /// 2x3 column-major float matrix (`mat2x3`).
+    Mat2x3,
+    /// 2x4 column-major float matrix (`mat2x4`).
+    Mat2x4,
+    /// 3x2 column-major float matrix (`mat3x2`).
+    Mat3x2,
+    /// 3x4 column-major float matrix (`mat3x4`).
+    Mat3x4,
+    /// 4x2 column-major float matrix (`mat4x2`).
+    Mat4x2,
+    /// 4x3 column-major float matrix (`mat4x3`).
+    Mat4x3,
+    /// User-defined or synthesized `struct` (such as `MarrowFogParams`).
+    Struct,
+}
+
+/// Returns the canonical GLSL keyword for `ty` (`"struct"` for `.Struct`).
+pub fn VkUniformType.glsl_name(ty: VkUniformType) -> str {
+    match ty {
+        .Float => "float",
+        .Vec2 => "vec2",
+        .Vec3 => "vec3",
+        .Vec4 => "vec4",
+        .Int => "int",
+        .IVec2 => "ivec2",
+        .IVec3 => "ivec3",
+        .IVec4 => "ivec4",
+        .UInt => "uint",
+        .UVec2 => "uvec2",
+        .UVec3 => "uvec3",
+        .UVec4 => "uvec4",
+        .Bool => "bool",
+        .BVec2 => "bvec2",
+        .BVec3 => "bvec3",
+        .BVec4 => "bvec4",
+        .Mat2 => "mat2",
+        .Mat3 => "mat3",
+        .Mat4 => "mat4",
+        .Mat2x3 => "mat2x3",
+        .Mat2x4 => "mat2x4",
+        .Mat3x2 => "mat3x2",
+        .Mat3x4 => "mat3x4",
+        .Mat4x2 => "mat4x2",
+        .Mat4x3 => "mat4x3",
+        .Struct => "struct",
+    }
+}
+
+/// Supported combined 2D image sampler descriptor kind after `sampler2DShadow` lowering.
+@derive(Copy, Eq)
+pub enum VkSamplerKind {
+    /// Floating-point 2D sampler (`sampler2D`, including lowered `sampler2DShadow`).
+    Sampler2D,
+    /// Signed integer 2D sampler (`isampler2D`).
+    ISampler2D,
+    /// Unsigned integer 2D sampler (`usampler2D`).
+    USampler2D,
+}
+
+/// Returns the emitted GLSL 450 type keyword for `kind`.
+pub fn VkSamplerKind.glsl_name(kind: VkSamplerKind) -> str {
+    match kind {
+        .Sampler2D => "sampler2D",
+        .ISampler2D => "isampler2D",
+        .USampler2D => "usampler2D",
+    }
+}
+
+/// Classification of a fatal Vulkan GLSL 450 lowering failure.
+@derive(Copy, Eq)
+pub enum VkLowerErrorKind {
+    /// An active `#if` or `#elif` expression could not be evaluated.
+    BadConditional,
+    /// An active `#error` directive was encountered.
+    PreprocessorError,
+    /// An active `#extension ... : require` requests an unsupported extension.
+    UnsupportedExtension,
+    /// An active opaque uniform uses an unsupported type (`sampler3D`, `sampler2DArray`, `image*`, or sampler array).
+    UnsupportedOpaqueType,
+    /// An active `buffer` shader storage buffer object (SSBO) block was declared.
+    UnsupportedStorageBuffer,
+    /// An active uniform uses an unsupported value type (such as `double`, `atomic_uint`, or unknown struct).
+    UnsupportedType,
+    /// An active interface variable uses a struct, 64-bit type, or non-zero `component` decoration.
+    UnsupportedVarying,
+    /// A uniform is declared with incompatible types or array dimensions across declarations or stages.
+    UniformTypeMismatch,
+    /// A sampler is declared with incompatible base kinds across declarations or stages.
+    SamplerTypeMismatch,
+    /// A vertex `out` and fragment `in` share a name with incompatible types or array dimensions.
+    VaryingTypeMismatch,
+    /// A vertex `out` and fragment `in` disagree on interpolation qualifiers under `strict_varying_interp`.
+    VaryingInterpMismatch,
+    /// A referenced fragment `in` has no matching vertex `out` under `fail_on_missing_vs_output`.
+    MissingVertexOutput,
+    /// A fragment output location meets or exceeds `max_color_attachments`.
+    TooManyColorAttachments,
+    /// A uniform or interface array dimension is non-constant, zero, negative, or oversized.
+    InvalidArraySize,
+    /// A required `void main()` entry point is missing when wrapping the vertex shader.
+    MissingMain,
+    /// A top-level declaration or layout qualifier could not be parsed cleanly.
+    SyntaxError,
+}
+
+/// Structured error returned by `lower_program_vulkan450`.
+@derive(Eq)
+pub struct VkLowerError {
+    /// Failure category.
+    pub kind: VkLowerErrorKind,
+    /// Shader stage where the error occurred.
+    pub stage: GlslStage,
+    /// 1-based line number in the input stage (or `0` when cross-stage).
+    pub line: u32,
+    /// Offending identifier, type, or extension name when applicable.
+    pub symbol: str,
+    /// Human-readable diagnostic message.
+    pub message: str,
+}
+
+/// Options controlling `lower_program_vulkan450`.
+pub struct VkLowerOpts {
+    /// Packed `MC_VERSION` seeded during preprocessing (`0` selects `DEFAULT_MC_VERSION_264`).
+    pub mc_version: u32,
+    /// Remap vertex `gl_Position.z` from OpenGL `[-w, w]` to Vulkan/Metal `[0, w]` in a `main()` wrapper.
+    pub remap_gl_z_to_zero_one: bool,
+    /// Placement strategy for per-draw uniforms.
+    pub draw_uniform_mode: VkDrawUniformMode,
+    /// Maximum permitted fragment color attachment count (locations `0..max_color_attachments`).
+    pub max_color_attachments: u32,
+    /// Drop active non-opaque uniforms that are never referenced in either stage when `true`.
+    pub compact_unused_uniforms: bool,
+    /// Drop unreferenced vertex `in` attributes so `PipelineValidator` never demands unused VBO slots.
+    pub strip_unused_vertex_inputs: bool,
+    /// Fail with `.VaryingInterpMismatch` instead of reconciling `flat`/`noperspective`/`centroid`.
+    pub strict_varying_interp: bool,
+    /// Fail with `.MissingVertexOutput` instead of synthesizing a zeroed vertex `out`.
+    pub fail_on_missing_vs_output: bool,
+    /// Emit `#define` headers for referenced seeded built-in macros and `extra_defines`.
+    pub emit_builtin_defines: bool,
+    /// Host OS tag seeded as `MC_OS_*`.
+    pub os: BuiltinOsTag,
+    /// Host GPU vendor tag seeded as `MC_GL_VENDOR_*`.
+    pub vendor: BuiltinVendorTag,
+    /// Define `IS_IRIS` during preprocessing when `true`.
+    pub is_iris: bool,
+    /// Optional PBR capability macros (`MC_NORMAL_MAP`, `MC_SPECULAR_MAP`).
+    pub pbr: PbrMapMacros,
+    /// Preserve active `#line` directives in the lowered output when `true`.
+    pub preserve_line_directives: bool,
+    /// Additional `(name, value)` object-like macros seeded before preprocessing.
+    pub extra_defines: Vec<(str, str)>,
+}
+
+/// Returns default `VkLowerOpts` targeting Minecraft `26.4.1`, Vulkan 1.0, and Metal 3 MSL 3.0.
+pub fn VkLowerOpts.defaults() -> VkLowerOpts {
+    VkLowerOpts {
+        mc_version: DEFAULT_MC_VERSION_264,
+        remap_gl_z_to_zero_one: true,
+        draw_uniform_mode: .PushConstantOrDrawUbo,
+        max_color_attachments: VK_DEFAULT_MAX_COLOR_ATTACHMENTS,
+        compact_unused_uniforms: true,
+        strip_unused_vertex_inputs: true,
+        strict_varying_interp: false,
+        fail_on_missing_vs_output: false,
+        emit_builtin_defines: true,
+        os: .None,
+        vendor: .None,
+        is_iris: false,
+        pbr: PbrMapMacros.none(),
+        preserve_line_directives: false,
+        extra_defines: Vec.new<(str, str)>(),
+    }
+}
+
+/// `std140` layout of a single member inside a uniform `struct` (offsets relative to struct start).
+@derive(Eq)
+pub struct VkStructMember {
+    /// Member identifier.
+    pub name: str,
+    /// Classified value type.
+    pub ty: VkUniformType,
+    /// Exact GLSL type name (for example `"vec4"` or nested struct name).
+    pub type_name: str,
+    /// Byte offset relative to the enclosing struct's base offset.
+    pub offset: u32,
+    /// Total `std140` byte size of this member (including trailing array/struct padding).
+    pub size: u32,
+    /// `true` when declared as an array (`T name[N]`).
+    pub is_array: bool,
+    /// Element count (`1` for non-arrays, `N` for `T name[N]`).
+    pub element_count: u32,
+    /// `std140` array element stride when `is_array`, `16` for non-array matrices, else `0`.
+    pub stride: u32,
+}
+
+/// `std140` layout descriptor for one field inside `MarrowIrisUbo`, `MarrowDrawUbo`, or `MarrowDrawPush`.
+@derive(Eq)
+pub struct VkUniformField {
+    /// Uniform identifier as declared in the shader.
+    pub name: str,
+    /// Classified value type.
+    pub ty: VkUniformType,
+    /// Exact GLSL type name (for example `"float"` or `"MarrowFogParams"`).
+    pub type_name: str,
+    /// Byte offset from the start of its owning block.
+    pub offset: u32,
+    /// Total `std140` byte size of this field (for `vec3`, `12`; for arrays, `element_count * stride`).
+    pub size: u32,
+    /// `true` when declared as an array (`T name[N]`).
+    pub is_array: bool,
+    /// Element count (`1` for non-arrays, `N` for `T name[N]`).
+    pub element_count: u32,
+    /// `std140` array element stride when `is_array`, `16` for non-array matrices, else `0`.
+    pub stride: u32,
+    /// Stripped GLSL default initializer expression (for example `"false"` or `"192.0"`), if present.
+    pub default_value: Option<str>,
+    /// `true` when `name` is classified as a per-draw uniform.
+    pub is_per_draw: bool,
+    /// `true` when referenced (or retained) in the vertex stage.
+    pub used_in_vertex: bool,
+    /// `true` when referenced (or retained) in the fragment stage.
+    pub used_in_fragment: bool,
+    /// Relative `std140` member layout when `ty == .Struct` (empty otherwise).
+    pub members: Vec<VkStructMember>,
+}
+
+/// Descriptor binding assigned to an active, deduplicated 2D sampler in `set = 0`.
+@derive(Eq)
+pub struct VkSamplerBinding {
+    /// Sampler uniform identifier.
+    pub name: str,
+    /// Assigned `set = 0` descriptor binding index.
+    pub binding: u32,
+    /// Emitted GLSL 450 sampler kind.
+    pub kind: VkSamplerKind,
+    /// `true` when declared as `sampler2DShadow` in at least one active stage of this program.
+    pub is_shadow: bool,
+    /// `true` when referenced in the vertex stage.
+    pub used_in_vertex: bool,
+    /// `true` when referenced in the fragment stage.
+    pub used_in_fragment: bool,
+}
+
+/// Descriptor binding assigned to a pre-existing named `uniform Block { ... };` in `set = 0`.
+@derive(Eq)
+pub struct VkExtraUboBinding {
+    /// Uniform block type name (for example `"RegionChunkOffsets"`).
+    pub name: str,
+    /// Assigned `set = 0` descriptor binding index.
+    pub binding: u32,
+    /// `true` when present in the vertex stage.
+    pub used_in_vertex: bool,
+    /// `true` when present in the fragment stage.
+    pub used_in_fragment: bool,
+}
+
+/// Vertex input attribute or fragment color output with an explicit `layout(location = N)`.
+@derive(Eq)
+pub struct VkInterfaceVar {
+    /// Variable identifier.
+    pub name: str,
+    /// Assigned base `location` index.
+    pub location: u32,
+    /// Number of consecutive location slots consumed (`1` for scalar/vec, `C` for `matCxR`, times `element_count`).
+    pub slots: u32,
+    /// Canonical GLSL element type name.
+    pub type_name: str,
+    /// `true` when declared as an array.
+    pub is_array: bool,
+    /// Element count (`1` for non-arrays).
+    pub element_count: u32,
+}
+
+/// Paired vertex `out` / fragment `in` varying with a matched explicit `layout(location = N)`.
+@derive(Eq)
+pub struct VkVaryingBinding {
+    /// Varying identifier.
+    pub name: str,
+    /// Assigned base `location` index shared by VS `out` and FS `in`.
+    pub location: u32,
+    /// Number of consecutive location slots consumed.
+    pub slots: u32,
+    /// Canonical GLSL element type name.
+    pub type_name: str,
+    /// `true` when declared as an array.
+    pub is_array: bool,
+    /// Element count (`1` for non-arrays).
+    pub element_count: u32,
+    /// `true` when emitted with `flat`.
+    pub is_flat: bool,
+    /// `true` when emitted with `noperspective`.
+    pub is_noperspective: bool,
+    /// `true` when emitted with `centroid`.
+    pub is_centroid: bool,
+    /// `true` when the vertex shader lacked this output and a zeroed dummy `out` was synthesized.
+    pub synthesized_in_vertex: bool,
+}
+
+/// Complete `set = 0` descriptor, push-constant, `std140`, and interface layout for a lowered program.
+pub struct VkProgramLayout {
+    /// `set = 0` binding of `MarrowIrisUbo`, or `.None` when no frame uniforms are emitted.
+    pub ubo_binding: Option<u32>,
+    /// Exact 16-byte-aligned `std140` byte size of `MarrowIrisUbo` (`0` when absent).
+    pub ubo_bytes: u32,
+    /// `true` when `MarrowIrisUbo` is emitted in the vertex stage.
+    pub ubo_used_in_vertex: bool,
+    /// `true` when `MarrowIrisUbo` is emitted in the fragment stage.
+    pub ubo_used_in_fragment: bool,
+    /// Ordered `std140` fields inside `MarrowIrisUbo`.
+    pub fields: Vec<VkUniformField>,
+    /// `set = 0` binding of `MarrowDrawUbo`, or `.None` when absent or placed in push constants.
+    pub draw_ubo_binding: Option<u32>,
+    /// Exact 16-byte-aligned `std140` byte size of `MarrowDrawUbo` (`0` when absent).
+    pub draw_ubo_bytes: u32,
+    /// Exact 16-byte-aligned `std140` byte size of `MarrowDrawPush` (`0` when absent, always `<= 128`).
+    pub push_constant_bytes: u32,
+    /// `true` when `MarrowDrawUbo` or `MarrowDrawPush` is emitted in the vertex stage.
+    pub draw_used_in_vertex: bool,
+    /// `true` when `MarrowDrawUbo` or `MarrowDrawPush` is emitted in the fragment stage.
+    pub draw_used_in_fragment: bool,
+    /// Ordered `std140` fields inside `MarrowDrawPush` or `MarrowDrawUbo`.
+    pub draw_fields: Vec<VkUniformField>,
+    /// Pre-existing named uniform blocks (such as `RegionChunkOffsets`) assigned `set = 0` bindings.
+    pub extra_ubos: Vec<VkExtraUboBinding>,
+    /// Compacted, deduplicated active 2D sampler bindings in `set = 0`.
+    pub samplers: Vec<VkSamplerBinding>,
+    /// Active vertex input attributes with explicit locations.
+    pub vertex_inputs: Vec<VkInterfaceVar>,
+    /// Active paired inter-stage varyings with matching locations.
+    pub varyings: Vec<VkVaryingBinding>,
+    /// Active fragment color outputs with explicit locations.
+    pub fragment_outputs: Vec<VkInterfaceVar>,
+    /// Total consecutive `set = 0` descriptor bindings allocated (`0..total_bindings`).
+    pub total_bindings: u32,
+    /// `true` when `total_bindings > 16` (exceeds Metal 3's 16-slot `0..15` limit).
+    pub exceeds_metal_16_bindings: bool,
+}
+
+/// Rounds `bytes` up to a multiple of `256` bytes (common `minUniformBufferOffsetAlignment`).
+pub fn align_ubo_256(bytes: u32) -> u32 {
+    vk_align_up(bytes, 256u32)
+}
+
+/// Returns `layout.ubo_bytes` rounded up to a 256-byte boundary.
+pub fn VkProgramLayout.ubo_bytes_aligned_256(layout: VkProgramLayout) -> u32 {
+    align_ubo_256(layout.ubo_bytes)
+}
+
+/// Returns `layout.draw_ubo_bytes` rounded up to a 256-byte boundary.
+pub fn VkProgramLayout.draw_ubo_bytes_aligned_256(layout: VkProgramLayout) -> u32 {
+    align_ubo_256(layout.draw_ubo_bytes)
+}
+
+/// Looks up a field index in `layout.fields` by exact name.
+pub fn VkProgramLayout.find_field_index(layout: VkProgramLayout, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < layout.fields.len() {
+        if layout.fields[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Looks up a field index in `layout.draw_fields` by exact name.
+pub fn VkProgramLayout.find_draw_field_index(layout: VkProgramLayout, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < layout.draw_fields.len() {
+        if layout.draw_fields[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Looks up a sampler index in `layout.samplers` by exact name.
+pub fn VkProgramLayout.find_sampler_index(layout: VkProgramLayout, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < layout.samplers.len() {
+        if layout.samplers[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `name` is treated as a per-draw uniform by `VkDrawUniformMode`.
+pub fn is_per_draw_uniform(name: str) -> bool {
+    name == "marrow_ModelViewMatrix"
+        || name == "marrow_ModelViewMatrixInverse"
+        || name == "marrow_NormalMatrix"
+        || name == "marrow_mvp"
+        || name == "marrow_mvp_inv"
+        || name == "modelViewMatrix"
+        || name == "modelViewMatrixInverse"
+        || name == "normalMatrix"
+        || name == "chunkOffset"
+        || name == "entityColor"
+        || name == "entityId"
+        || name == "blockEntityId"
+        || name == "currentRenderedItemId"
+        || name == "renderStage"
+        || name == "alphaTestRef"
+}
+
+/// Lowered Vulkan GLSL 450 vertex/fragment program pair and its reflected binding layout.
+pub struct VkLoweredProgram {
+    /// Lowered `#version 450` vertex shader source.
+    pub vertex_src: str,
+    /// Lowered `#version 450` fragment shader source.
+    pub fragment_src: str,
+    /// Explicit descriptor, push-constant, `std140`, and interface layout.
+    pub layout: VkProgramLayout,
+    /// Non-fatal diagnostics (stripped extensions, reconciled interpolation, synthesized outputs).
+    pub warnings: Vec<str>,
+}
+
+// ============================================================================
+// Internal data structures
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct VkSpan {
+    priv start: u64,
+    priv end: u64,
+}
+
+priv struct VkEdit {
+    priv start: u64,
+    priv end: u64,
+    priv replacement: str,
+}
+
+priv struct VkMacroDef {
+    priv name: str,
+    priv body: str,
+}
+
+priv struct VkPreprocStage {
+    priv source: str,
+    priv macros: Map<str, str>,
+    priv active_defines: Vec<VkMacroDef>,
+    priv kept_extensions: Vec<str>,
+}
+
+priv struct VkRawStructField {
+    priv name: str,
+    priv type_name: str,
+    priv is_array: bool,
+    priv element_count: u32,
+}
+
+priv struct VkStructDef {
+    priv name: str,
+    priv fields: Vec<VkRawStructField>,
+    priv decl_start: u64,
+    priv decl_end: u64,
+    priv body_end: u64,
+    priv has_trailing_decls: bool,
+    priv line: u32,
+}
+
+priv struct VkRawUniform {
+    priv name: str,
+    priv ty: VkUniformType,
+    priv type_name: str,
+    priv is_array: bool,
+    priv element_count: u32,
+    priv default_value: Option<str>,
+    priv line: u32,
+}
+
+priv struct VkRawSampler {
+    priv name: str,
+    priv kind: VkSamplerKind,
+    priv is_shadow: bool,
+    priv line: u32,
+}
+
+priv struct VkRawExtraUbo {
+    priv name: str,
+    priv header_start: u64,
+    priv uniform_kw_start: u64,
+    priv line: u32,
+}
+
+priv struct VkRawIo {
+    priv name: str,
+    priv type_name: str,
+    priv is_array: bool,
+    priv element_count: u32,
+    priv explicit_loc: Option<u32>,
+    priv is_flat: bool,
+    priv is_noperspective: bool,
+    priv is_centroid: bool,
+    priv is_invariant: bool,
+    priv line: u32,
+}
+
+priv struct VkFnSig {
+    priv name: str,
+    priv erased_sig: str,
+    priv param_count: u32,
+    priv shadow_mask: u64,
+}
+
+priv struct VkShadowOverload {
+    priv name: str,
+    priv param_count: u32,
+    priv shadow_mask: u64,
+    priv mangled: str,
+}
+
+priv struct VkParsedStage {
+    priv source: str,
+    priv kept_extensions: Vec<str>,
+    priv active_defines: Vec<VkMacroDef>,
+    priv structs: Vec<VkStructDef>,
+    priv uniforms: Vec<VkRawUniform>,
+    priv samplers: Vec<VkRawSampler>,
+    priv extra_ubos: Vec<VkRawExtraUbo>,
+    priv inputs: Vec<VkRawIo>,
+    priv outputs: Vec<VkRawIo>,
+    priv removed_spans: Vec<VkSpan>,
+    priv shadow_names: Map<str, bool>,
+    priv shadow_overloads: Vec<VkShadowOverload>,
+    priv uniform_names: Map<str, bool>,
+    priv non_uniform_globals: Map<str, bool>,
+    priv refs: Map<str, bool>,
+    priv legacy_frag_mask: u32,
+    priv int_env: Map<str, str>,
+}
+
+priv struct VkMergedUniform {
+    priv name: str,
+    priv ty: VkUniformType,
+    priv type_name: str,
+    priv is_array: bool,
+    priv element_count: u32,
+    priv default_value: Option<str>,
+    priv is_per_draw: bool,
+    priv used_in_vertex: bool,
+    priv used_in_fragment: bool,
+}
+
+@derive(Copy, Eq)
+priv struct VkLayoutQuals {
+    priv has_location: bool,
+    priv location: u32,
+    priv has_component: bool,
+    priv component: u32,
+}
+
+// ============================================================================
+// Small helpers
+// ============================================================================
+
+priv fn vk_err(kind: VkLowerErrorKind, stage: GlslStage, line: u32, symbol: str, message: str) -> VkLowerError {
+    VkLowerError {
+        kind: kind,
+        stage: stage,
+        line: line,
+        symbol: symbol.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn vk_align_up(val: u32, align: u32) -> u32 {
+    if align <= 1u32 {
+        return val
+    }
+    let rem: u32 = val % align
+    if rem == 0u32 {
+        val
+    } else {
+        let add: u32 = align - rem
+        if val > std.u32.MAX - add {
+            std.u32.MAX
+        } else {
+            val + add
+        }
+    }
+}
+
+priv fn vk_is_reserved_pp_macro(name: str) -> bool {
+    let nb: [u8] = name
+    name == "VULKAN"
+        || starts_at(nb, 0u64, "__")
+        || starts_at(nb, 0u64, "GL_")
+}
+
+priv fn vk_clone_str_map(src: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.with_capacity<str, str>(src.len() + 16u64)
+    let keys: [str] = src.keys_view()
+    let vals: [str] = src.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out.insert(keys[i].clone(), vals[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn vk_clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn vk_clone_struct_def(sd: VkStructDef) -> VkStructDef {
+    let fs: Vec<VkRawStructField> = Vec.with_capacity<VkRawStructField>(sd.fields.len())
+    let i: u64 = 0u64
+    while i < sd.fields.len() {
+        fs.push(VkRawStructField {
+            name: sd.fields[i].name.clone(),
+            type_name: sd.fields[i].type_name.clone(),
+            is_array: sd.fields[i].is_array,
+            element_count: sd.fields[i].element_count,
+        })
+        i += 1u64
+    }
+    VkStructDef {
+        name: sd.name.clone(),
+        fields: move fs,
+        decl_start: sd.decl_start,
+        decl_end: sd.decl_end,
+        body_end: sd.body_end,
+        has_trailing_decls: sd.has_trailing_decls,
+        line: sd.line,
+    }
+}
+
+priv fn vk_clone_raw_io(r: VkRawIo) -> VkRawIo {
+    VkRawIo {
+        name: r.name.clone(),
+        type_name: r.type_name.clone(),
+        is_array: r.is_array,
+        element_count: r.element_count,
+        explicit_loc: r.explicit_loc,
+        is_flat: r.is_flat,
+        is_noperspective: r.is_noperspective,
+        is_centroid: r.is_centroid,
+        is_invariant: r.is_invariant,
+        line: r.line,
+    }
+}
+
+priv fn vk_parse_value_type(name: [u8]) -> Option<VkUniformType> {
+    if std.bytes.eq(name, "float") { .Some(.Float) }
+    else if std.bytes.eq(name, "vec2") { .Some(.Vec2) }
+    else if std.bytes.eq(name, "vec3") { .Some(.Vec3) }
+    else if std.bytes.eq(name, "vec4") { .Some(.Vec4) }
+    else if std.bytes.eq(name, "int") { .Some(.Int) }
+    else if std.bytes.eq(name, "ivec2") { .Some(.IVec2) }
+    else if std.bytes.eq(name, "ivec3") { .Some(.IVec3) }
+    else if std.bytes.eq(name, "ivec4") { .Some(.IVec4) }
+    else if std.bytes.eq(name, "uint") { .Some(.UInt) }
+    else if std.bytes.eq(name, "uvec2") { .Some(.UVec2) }
+    else if std.bytes.eq(name, "uvec3") { .Some(.UVec3) }
+    else if std.bytes.eq(name, "uvec4") { .Some(.UVec4) }
+    else if std.bytes.eq(name, "bool") { .Some(.Bool) }
+    else if std.bytes.eq(name, "bvec2") { .Some(.BVec2) }
+    else if std.bytes.eq(name, "bvec3") { .Some(.BVec3) }
+    else if std.bytes.eq(name, "bvec4") { .Some(.BVec4) }
+    else if std.bytes.eq(name, "mat2") || std.bytes.eq(name, "mat2x2") { .Some(.Mat2) }
+    else if std.bytes.eq(name, "mat3") || std.bytes.eq(name, "mat3x3") { .Some(.Mat3) }
+    else if std.bytes.eq(name, "mat4") || std.bytes.eq(name, "mat4x4") { .Some(.Mat4) }
+    else if std.bytes.eq(name, "mat2x3") { .Some(.Mat2x3) }
+    else if std.bytes.eq(name, "mat2x4") { .Some(.Mat2x4) }
+    else if std.bytes.eq(name, "mat3x2") { .Some(.Mat3x2) }
+    else if std.bytes.eq(name, "mat3x4") { .Some(.Mat3x4) }
+    else if std.bytes.eq(name, "mat4x2") { .Some(.Mat4x2) }
+    else if std.bytes.eq(name, "mat4x3") { .Some(.Mat4x3) }
+    else { .None }
+}
+
+priv fn vk_canonical_type_name(name: [u8]) -> str {
+    if vk_parse_value_type(name) is .Some(ty) {
+        VkUniformType.glsl_name(ty).clone()
+    } else {
+        raw_to_str(name)
+    }
+}
+
+priv fn vk_is_matrix_type(ty: VkUniformType) -> bool {
+    match ty {
+        .Mat2 | .Mat3 | .Mat4 | .Mat2x3 | .Mat2x4 | .Mat3x2 | .Mat3x4 | .Mat4x2 | .Mat4x3 => true,
+        _ => false,
+    }
+}
+
+priv fn vk_is_int_io_type(type_name: str) -> bool {
+    type_name == "int"
+        || type_name == "ivec2"
+        || type_name == "ivec3"
+        || type_name == "ivec4"
+        || type_name == "uint"
+        || type_name == "uvec2"
+        || type_name == "uvec3"
+        || type_name == "uvec4"
+}
+
+priv fn vk_io_elem_slots(type_name: str) -> Option<u32> {
+    let tb: [u8] = type_name
+    match vk_parse_value_type(tb) {
+        .Some(ty) => match ty {
+            .Float | .Vec2 | .Vec3 | .Vec4
+            | .Int | .IVec2 | .IVec3 | .IVec4
+            | .UInt | .UVec2 | .UVec3 | .UVec4 => .Some(1u32),
+            .Mat2 | .Mat2x3 | .Mat2x4 => .Some(2u32),
+            .Mat3 | .Mat3x2 | .Mat3x4 => .Some(3u32),
+            .Mat4 | .Mat4x2 | .Mat4x3 => .Some(4u32),
+            .Bool | .BVec2 | .BVec3 | .BVec4 | .Struct => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn vk_zero_expr_for_io(type_name: str) -> str {
+    if type_name == "float" { "0.0" }
+    else if type_name == "int" { "0" }
+    else if type_name == "uint" { "0u" }
+    else if type_name == "ivec2" || type_name == "ivec3" || type_name == "ivec4" {
+        concat3(type_name, "(0)", "")
+    } else if type_name == "uvec2" || type_name == "uvec3" || type_name == "uvec4" {
+        concat3(type_name, "(0u)", "")
+    } else {
+        concat3(type_name, "(0.0)", "")
+    }
+}
+
+priv fn vk_is_opaque_type(name: [u8]) -> bool {
+    compat_is_sampler_type(name)
+        || compat_is_image_type(name)
+        || std.bytes.eq(name, "sampler")
+        || std.bytes.eq(name, "samplerShadow")
+        || std.bytes.eq(name, "atomic_uint")
+        || starts_at(name, 0u64, "subpassInput")
+        || starts_at(name, 0u64, "isubpassInput")
+        || starts_at(name, 0u64, "usubpassInput")
+        || std.bytes.eq(name, "texture1D")
+        || std.bytes.eq(name, "texture2D")
+        || std.bytes.eq(name, "texture3D")
+        || std.bytes.eq(name, "textureCube")
+        || std.bytes.eq(name, "texture2DArray")
+        || std.bytes.eq(name, "texture1DArray")
+        || std.bytes.eq(name, "textureCubeArray")
+        || std.bytes.eq(name, "texture2DMS")
+        || std.bytes.eq(name, "texture2DMSArray")
+        || std.bytes.eq(name, "textureBuffer")
+        || std.bytes.eq(name, "texture2DRect")
+        || starts_at(name, 0u64, "itexture")
+        || starts_at(name, 0u64, "utexture")
+}
+
+priv fn vk_parse_supported_sampler(name: [u8]) -> Option<(VkSamplerKind, bool)> {
+    if std.bytes.eq(name, "sampler2D") {
+        .Some((.Sampler2D, false))
+    } else if std.bytes.eq(name, "sampler2DShadow") {
+        .Some((.Sampler2D, true))
+    } else if std.bytes.eq(name, "isampler2D") {
+        .Some((.ISampler2D, false))
+    } else if std.bytes.eq(name, "usampler2D") {
+        .Some((.USampler2D, false))
+    } else {
+        .None
+    }
+}
+
+priv fn vk_is_precision_qual(tok: [u8]) -> bool {
+    std.bytes.eq(tok, "highp") || std.bytes.eq(tok, "mediump") || std.bytes.eq(tok, "lowp")
+}
+
+priv fn vk_is_memory_qual(tok: [u8]) -> bool {
+    std.bytes.eq(tok, "coherent")
+        || std.bytes.eq(tok, "volatile")
+        || std.bytes.eq(tok, "restrict")
+        || std.bytes.eq(tok, "readonly")
+        || std.bytes.eq(tok, "writeonly")
+}
+
+priv fn vk_is_core_in_450_or_gl_only_ext(name: [u8]) -> bool {
+    std.bytes.eq(name, "GL_ARB_shader_texture_lod")
+        || std.bytes.eq(name, "GL_ARB_explicit_attrib_location")
+        || std.bytes.eq(name, "GL_ARB_explicit_uniform_location")
+        || std.bytes.eq(name, "GL_ARB_gpu_shader5")
+        || std.bytes.eq(name, "GL_ARB_separate_shader_objects")
+        || std.bytes.eq(name, "GL_ARB_shading_language_420pack")
+        || std.bytes.eq(name, "GL_ARB_shading_language_packing")
+        || std.bytes.eq(name, "GL_ARB_arrays_of_arrays")
+        || std.bytes.eq(name, "GL_ARB_derivative_control")
+        || std.bytes.eq(name, "GL_ARB_texture_gather")
+        || std.bytes.eq(name, "GL_ARB_texture_query_lod")
+        || std.bytes.eq(name, "GL_ARB_texture_query_levels")
+        || std.bytes.eq(name, "GL_ARB_texture_rg")
+        || std.bytes.eq(name, "GL_ARB_texture_rectangle")
+        || std.bytes.eq(name, "GL_ARB_texture_cube_map_array")
+        || std.bytes.eq(name, "GL_ARB_uniform_buffer_object")
+        || std.bytes.eq(name, "GL_ARB_draw_buffers")
+        || std.bytes.eq(name, "GL_ARB_draw_instanced")
+        || std.bytes.eq(name, "GL_ARB_enhanced_layouts")
+        || std.bytes.eq(name, "GL_ARB_fragment_coord_conventions")
+        || std.bytes.eq(name, "GL_ARB_conservative_depth")
+        || std.bytes.eq(name, "GL_ARB_cull_distance")
+        || std.bytes.eq(name, "GL_ARB_shader_bit_encoding")
+        || std.bytes.eq(name, "GL_ARB_shader_precision")
+        || std.bytes.eq(name, "GL_ARB_sample_shading")
+        || std.bytes.eq(name, "GL_ARB_shader_texture_image_samples")
+        || std.bytes.eq(name, "GL_ARB_shading_language_include")
+        || std.bytes.eq(name, "GL_EXT_gpu_shader4")
+        || std.bytes.eq(name, "GL_EXT_shader_texture_lod")
+        || std.bytes.eq(name, "GL_EXT_texture_array")
+        || std.bytes.eq(name, "GL_EXT_draw_buffers")
+        || std.bytes.eq(name, "GL_EXT_draw_instanced")
+        || std.bytes.eq(name, "GL_GOOGLE_include_directive")
+        || std.bytes.eq(name, "GL_GOOGLE_cpp_style_line_directive")
+}
+
+priv fn vk_is_vulkan_safe_ext(name: [u8]) -> bool {
+    std.bytes.eq(name, "GL_EXT_control_flow_attributes")
+        || std.bytes.eq(name, "GL_KHR_vulkan_glsl")
+}
+
+/// Evaluates an integer constant expression using `pass_graph.blood`'s GLSL preprocessor evaluator.
+priv fn vk_eval_int_const(expr: str, env: Map<str, str>) -> Option<i64> {
+    let trimmed: str = expr.trim().clone()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let expanded: str = match pg_expand_pp_expr(trimmed, env) {
+        .Ok(s) => move s,
+        .Err(_) => return .None,
+    }
+    let raw: [u8] = expanded
+    // Reject any remaining bare identifier (unlike `#if`, an unknown array-size ident is not `0`).
+    let ci: u64 = 0u64
+    while ci < raw.len() {
+        let c: u8 = raw[ci]
+        if is_ident_start(c) {
+            let ie: u64 = scan_ident_end(raw, ci, raw.len())
+            let id: [u8] = raw[ci..ie]
+            if !std.bytes.eq(id, "true") && !std.bytes.eq(id, "false") {
+                return .None
+            }
+            ci = ie
+        } else if c >= 48u8 && c <= 57u8 {
+            ci += 1u64
+            while ci < raw.len() && is_ident_cont(raw[ci]) {
+                ci += 1u64
+            }
+        } else {
+            ci += 1u64
+        }
+    }
+    let cur: ExprCursor = ExprCursor { pos: 0u64, depth: 0u32 }
+    expr_skip_ws(raw, mut cur)
+    if cur.pos >= raw.len() {
+        return .None
+    }
+    let val: i64 = match pg_expr_log_or(raw, env, mut cur, true) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    expr_skip_ws(raw, mut cur)
+    if cur.pos < raw.len() {
+        return .None
+    }
+    .Some(val)
+}
+
+priv fn vk_parse_array_len(
+    expr: str,
+    env: Map<str, str>,
+    stage: GlslStage,
+    line: u32,
+    symbol: str,
+) -> Result<u32, VkLowerError> {
+    match vk_eval_int_const(expr, env) {
+        .Some(v) => {
+            if v <= 0i64 || v > VK_MAX_ARRAY_LEN.to_i64() {
+                .Err(vk_err(
+                    .InvalidArraySize,
+                    stage,
+                    line,
+                    symbol,
+                    "array size must be in 1..=${VK_MAX_ARRAY_LEN}, got ${expr}",
+                ))
+            } else {
+                .Ok(v.to_u32())
+            }
+        },
+        .None => .Err(vk_err(
+            .InvalidArraySize,
+            stage,
+            line,
+            symbol,
+            "could not evaluate constant array size: ${expr}",
+        )),
+    }
+}
+
+// ============================================================================
+// Stage 1: Comment-stripping GLSL preprocessor (keeps active #define / #undef)
+// ============================================================================
+
+/// Strips C-style block comments (replaced with one ASCII space) and `//` line comments
+/// from a single spliced logical line, returning the updated `in_block` state.
+priv fn vk_strip_line_comments(line: [u8], in_block_init: bool, mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    let in_block: bool = in_block_init
+    while i < n {
+        if in_block {
+            if is_block_close_at(line, i, n) {
+                out.push_byte(32u8)
+                in_block = false
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if is_line_comment_at(line, i, n) {
+            break
+        } else if is_block_open_at(line, i, n) {
+            in_block = true
+            i += 2u64
+        } else {
+            let c: u8 = line[i]
+            if c != 13u8 {
+                out.push_byte(c)
+            }
+            i += 1u64
+        }
+    }
+    in_block
+}
+
+priv fn vk_build_seed_env(opts: VkLowerOpts, caller_env: Map<str, str>) -> Map<str, str> {
+    let env: Map<str, str> = vk_clone_str_map(caller_env)
+    let ei: u64 = 0u64
+    while ei < opts.extra_defines.len() {
+        let k: str = opts.extra_defines[ei].0.clone()
+        let v: str = opts.extra_defines[ei].1.clone()
+        env.insert(move k, move v)
+        ei += 1u64
+    }
+    let eff_mc: u32 = if opts.mc_version == 0u32 { DEFAULT_MC_VERSION_264 } else { opts.mc_version }
+    let cfg: BuiltinMacroConfig = BuiltinMacroConfig.defaults(eff_mc, 450u32)
+    cfg.os = opts.os
+    cfg.vendor = opts.vendor
+    cfg.is_iris = opts.is_iris
+    cfg.normal_map = opts.pbr.normal_map
+    cfg.specular_map = opts.pbr.specular_map
+    seed_builtin_macros(mut env, cfg)
+    seed_macro_if_absent(mut env, "__VERSION__", "450")
+    seed_macro_if_absent(mut env, "VULKAN", "100")
+    env
+}
+
+priv fn vk_preprocess_stage(
+    src: str,
+    stage: GlslStage,
+    seed_env: Map<str, str>,
+    opts: VkLowerOpts,
+    mut warnings: Vec<str>,
+) -> Result<VkPreprocStage, VkLowerError> {
+    let orig_raw: [u8] = src
+    let raw: [u8] = strip_bom(orig_raw)
+    let n: u64 = raw.len()
+    let macros: Map<str, str> = vk_clone_str_map(seed_env)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 64u64)
+    let stack: Vec<CondFrame> = Vec.with_capacity<CondFrame>(16u64)
+    let overflow_depth: u32 = 0u32
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+    let clean: std.bytes.Bytes = std.bytes.Bytes.new()
+    let active_defines: Vec<VkMacroDef> = Vec.new<VkMacroDef>()
+    let kept_extensions: Vec<str> = Vec.new<str>()
+    let pos: u64 = 0u64
+    let line_no: u32 = 1u32
+    let in_block: bool = false
+
+    while pos < n {
+        let span: LogicalLine = read_logical_line(raw, pos, mut joined)
+        let line: [u8] = if span.spliced { joined.view_of() } else { raw[pos..span.first_end] }
+        let next_line_no: u32 = add_u32_sat(line_no, span.phys_lines)
+        in_block = vk_strip_line_comments(line, in_block, mut clean)
+        let cl: [u8] = clean.view_of()
+        let clen: u64 = cl.len()
+
+        let active: bool = if overflow_depth > 0u32 {
+            false
+        } else if stack.len() == 0u64 {
+            true
+        } else {
+            stack[stack.len() - 1u64].cur_active
+        }
+
+        let ls: u64 = skip_hspace(cl, 0u64, clen)
+        if ls < clen && cl[ls] == '#' {
+            let kw_s: u64 = skip_hspace(cl, ls + 1u64, clen)
+            let kw_e: u64 = scan_ident_end(cl, kw_s, clen)
+            let kw: [u8] = cl[kw_s..kw_e]
+            let rest: [u8] = cl[kw_e..clen]
+            let rest_str: str = raw_to_str(std.bytes.trim_ascii(rest))
+
+            if std.bytes.eq(kw, "if") {
+                if overflow_depth > 0u32 || stack.len() >= PG_MAX_COND_DEPTH {
+                    if overflow_depth < std.u32.MAX {
+                        overflow_depth += 1u32
+                    }
+                } else {
+                    let take: bool = if active {
+                        match pg_eval_pp_cond_checked(rest_str, macros) {
+                            .Ok(b) => b,
+                            .Err(ep) => return .Err(vk_err(
+                                .BadConditional,
+                                stage,
+                                line_no,
+                                rest_str,
+                                glsl_cond_err_message(ep.1),
+                            )),
+                        }
+                    } else {
+                        false
+                    }
+                    stack.push(CondFrame {
+                        parent_active: active,
+                        branch_taken: take,
+                        cur_active: active && take,
+                        saw_else: false,
+                    })
+                }
+            } else if std.bytes.eq(kw, "ifdef") || std.bytes.eq(kw, "ifndef") {
+                if overflow_depth > 0u32 || stack.len() >= PG_MAX_COND_DEPTH {
+                    if overflow_depth < std.u32.MAX {
+                        overflow_depth += 1u32
+                    }
+                } else {
+                    let invert: bool = std.bytes.eq(kw, "ifndef")
+                    let id_s: u64 = skip_hspace(rest, 0u64, rest.len())
+                    let id_e: u64 = scan_ident_end(rest, id_s, rest.len())
+                    let take: bool = false
+                    if active && id_e > id_s {
+                        let ident: str = raw_to_str(rest[id_s..id_e])
+                        let is_def: bool = pg_macro_is_defined(macros, ident)
+                        take = if invert { !is_def } else { is_def }
+                    }
+                    stack.push(CondFrame {
+                        parent_active: active,
+                        branch_taken: take,
+                        cur_active: active && take,
+                        saw_else: false,
+                    })
+                }
+            } else if std.bytes.eq(kw, "elif") {
+                if overflow_depth == 0u32 && stack.len() > 0u64 {
+                    let ti: u64 = stack.len() - 1u64
+                    let top: CondFrame = stack[ti]
+                    if !top.saw_else {
+                        let take: bool = if top.parent_active && !top.branch_taken {
+                            match pg_eval_pp_cond_checked(rest_str, macros) {
+                                .Ok(b) => b,
+                                .Err(ep) => return .Err(vk_err(
+                                    .BadConditional,
+                                    stage,
+                                    line_no,
+                                    rest_str,
+                                    glsl_cond_err_message(ep.1),
+                                )),
+                            }
+                        } else {
+                            false
+                        }
+                        stack[ti] = CondFrame {
+                            parent_active: top.parent_active,
+                            branch_taken: top.branch_taken || take,
+                            cur_active: top.parent_active && !top.branch_taken && take,
+                            saw_else: false,
+                        }
+                    }
+                }
+            } else if std.bytes.eq(kw, "else") {
+                if overflow_depth == 0u32 && stack.len() > 0u64 {
+                    let ti: u64 = stack.len() - 1u64
+                    let top: CondFrame = stack[ti]
+                    if !top.saw_else {
+                        stack[ti] = CondFrame {
+                            parent_active: top.parent_active,
+                            branch_taken: true,
+                            cur_active: top.parent_active && !top.branch_taken,
+                            saw_else: true,
+                        }
+                    }
+                }
+            } else if std.bytes.eq(kw, "endif") {
+                if overflow_depth > 0u32 {
+                    overflow_depth -= 1u32
+                } else if stack.len() > 0u64 {
+                    stack.truncate(stack.len() - 1u64)
+                }
+            } else if active && std.bytes.eq(kw, "version") {
+                // Replaced by `#version 450` in the emitted header.
+            } else if active && std.bytes.eq(kw, "extension") {
+                let ns: u64 = skip_hspace(rest, 0u64, rest.len())
+                let ne: u64 = scan_ident_end(rest, ns, rest.len())
+                let ename: [u8] = rest[ns..ne]
+                let cs: u64 = skip_hspace(rest, ne, rest.len())
+                let bs: u64 = if cs < rest.len() && rest[cs] == ':' {
+                    skip_hspace(rest, cs + 1u64, rest.len())
+                } else {
+                    cs
+                }
+                let be: u64 = scan_ident_end(rest, bs, rest.len())
+                let beh: [u8] = rest[bs..be]
+                let ename_str: str = raw_to_str(ename)
+                if vk_is_core_in_450_or_gl_only_ext(ename) {
+                    warnings.push("stripped GL extension ${ename_str}")
+                } else if vk_is_vulkan_safe_ext(ename) {
+                    let ext_line: str = "#extension ${ename_str} : ${raw_to_str(beh)}"
+                    if !kept_extensions.contains(ext_line) {
+                        kept_extensions.push(move ext_line)
+                    }
+                } else if std.bytes.eq(ename, "all") {
+                    if std.bytes.eq(beh, "warn") || std.bytes.eq(beh, "disable") {
+                        warnings.push("stripped #extension all : ${raw_to_str(beh)}")
+                    }
+                } else if std.bytes.eq(beh, "require") {
+                    return .Err(vk_err(
+                        .UnsupportedExtension,
+                        stage,
+                        line_no,
+                        ename_str,
+                        "required extension is not supported in Vulkan GLSL 450: ${ename_str}",
+                    ))
+                } else {
+                    warnings.push("stripped optional unsupported extension ${ename_str}")
+                }
+            } else if active && std.bytes.eq(kw, "define") {
+                let ns: u64 = skip_hspace(rest, 0u64, rest.len())
+                let ne: u64 = scan_ident_end(rest, ns, rest.len())
+                if ne > ns {
+                    let mname: str = raw_to_str(rest[ns..ne])
+                    if !vk_is_reserved_pp_macro(mname) {
+                        let is_fn: bool = ne < rest.len() && rest[ne] == '('
+                        let was_def: bool = pg_macro_is_defined(macros, mname)
+                        let body_start: u64 = ne
+                        if is_fn {
+                            let rp: u64 = std.bytes.find_byte(rest, ne + 1u64, rest.len(), ')')
+                            body_start = if rp < rest.len() { rp + 1u64 } else { rest.len() }
+                            macros.insert(mname.clone(), "")
+                        } else {
+                            let body_trim: str = raw_to_str(std.bytes.trim_ascii(rest[ne..rest.len()]))
+                            let stored: str = if body_trim == PROFILE_OPT_DISABLED {
+                                "0"
+                            } else if body_trim == "true" {
+                                "1"
+                            } else {
+                                body_trim.clone()
+                            }
+                            macros.insert(mname.clone(), move stored)
+                        }
+                        let raw_body: str = raw_to_str(std.bytes.trim_ascii(rest[body_start..rest.len()]))
+                        active_defines.push(VkMacroDef { name: mname.clone(), body: move raw_body })
+                        if was_def {
+                            out.push_str("#undef ")
+                            out.push_str(mname)
+                            out.push_byte(10u8)
+                        }
+                        out.push_str("#define ")
+                        out.push_bytes(std.bytes.trim_ascii(rest[ns..rest.len()]))
+                        out.push_byte(10u8)
+                    }
+                }
+            } else if active && std.bytes.eq(kw, "undef") {
+                let ns: u64 = skip_hspace(rest, 0u64, rest.len())
+                let ne: u64 = scan_ident_end(rest, ns, rest.len())
+                if ne > ns {
+                    let mname: str = raw_to_str(rest[ns..ne])
+                    if !vk_is_reserved_pp_macro(mname) {
+                        macros.insert(mname.clone(), PROFILE_OPT_DISABLED.clone())
+                        out.push_str("#undef ")
+                        out.push_str(mname)
+                        out.push_byte(10u8)
+                    }
+                }
+            } else if active && std.bytes.eq(kw, "line") {
+                if opts.preserve_line_directives {
+                    out.push_str("#line ")
+                    out.push_str(rest_str)
+                    out.push_byte(10u8)
+                }
+            } else if active && std.bytes.eq(kw, "pragma") {
+                let ps: u64 = skip_hspace(rest, 0u64, rest.len())
+                let pe: u64 = scan_ident_end(rest, ps, rest.len())
+                let pkw: [u8] = rest[ps..pe]
+                if !std.bytes.eq(pkw, "optionNV") && !std.bytes.eq(pkw, "STDGL") {
+                    out.push_str("#pragma ")
+                    out.push_str(rest_str)
+                    out.push_byte(10u8)
+                }
+            } else if active && std.bytes.eq(kw, "error") {
+                return .Err(vk_err(
+                    .PreprocessorError,
+                    stage,
+                    line_no,
+                    "#error",
+                    if rest_str.is_empty() { "active #error directive" } else { rest_str },
+                ))
+            }
+        } else if active && ls < clen {
+            out.push_bytes(cl)
+            out.push_byte(10u8)
+        }
+
+        if span.next_pos >= n {
+            break
+        }
+        line_no = next_line_no
+        pos = span.next_pos
+    }
+
+    .Ok(VkPreprocStage {
+        source: bytes_buf_to_str(out),
+        macros: move macros,
+        active_defines: move active_defines,
+        kept_extensions: move kept_extensions,
+    })
+}
+
+// ============================================================================
+// Stage 2: Top-level structural parser (comment-free, #if-free GLSL)
+// ============================================================================
+
+priv fn vk_skip_ws(raw: [u8], pos: u64, end: u64) -> u64 {
+    let p: u64 = pos
+    while p < end && is_ws(raw[p]) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn vk_skip_ws_line(raw: [u8], pos: u64, end: u64, mut line: u32) -> u64 {
+    let p: u64 = pos
+    while p < end && is_ws(raw[p]) {
+        if raw[p] == 10u8 {
+            line = add_u32_sat(line, 1u32)
+        }
+        p += 1u64
+    }
+    p
+}
+
+priv fn vk_count_newlines(raw: [u8], start: u64, end: u64) -> u32 {
+    let c: u32 = 0u32
+    let p: u64 = start
+    while p < end {
+        if raw[p] == 10u8 {
+            c = add_u32_sat(c, 1u32)
+        }
+        p += 1u64
+    }
+    c
+}
+
+priv fn vk_is_at_line_start(raw: [u8], pos: u64) -> bool {
+    let p: u64 = pos
+    while p > 0u64 {
+        let prev: u8 = raw[p - 1u64]
+        if prev == 10u8 {
+            return true
+        }
+        if !is_hspace(prev) {
+            return false
+        }
+        p -= 1u64
+    }
+    true
+}
+
+priv fn vk_skip_directive_line(raw: [u8], pos: u64, end: u64) -> u64 {
+    let nl: u64 = std.bytes.find_byte(raw, pos, end, 10u8)
+    if nl < end { nl + 1u64 } else { end }
+}
+
+priv fn vk_find_matching(raw: [u8], open_pos: u64, end: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    if open_pos >= end || raw[open_pos] != open_ch {
+        return .None
+    }
+    let depth: u32 = 0u32
+    let p: u64 = open_pos
+    while p < end {
+        if raw[p] == '#' && vk_is_at_line_start(raw, p) {
+            p = vk_skip_directive_line(raw, p, end)
+            continue
+        }
+        let c: u8 = raw[p]
+        if c == open_ch {
+            depth += 1u32
+        } else if c == close_ch {
+            depth -= 1u32
+            if depth == 0u32 {
+                return .Some(p)
+            }
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn vk_find_stmt_semi(raw: [u8], pos: u64, end: u64) -> u64 {
+    let p: u64 = pos
+    let pd: u32 = 0u32
+    let bd: u32 = 0u32
+    let kd: u32 = 0u32
+    while p < end {
+        if raw[p] == '#' && vk_is_at_line_start(raw, p) {
+            p = vk_skip_directive_line(raw, p, end)
+            continue
+        }
+        let c: u8 = raw[p]
+        if c == '(' { pd += 1u32 }
+        else if c == ')' && pd > 0u32 { pd -= 1u32 }
+        else if c == '{' { bd += 1u32 }
+        else if c == '}' && bd > 0u32 { bd -= 1u32 }
+        else if c == '[' { kd += 1u32 }
+        else if c == ']' && kd > 0u32 { kd -= 1u32 }
+        else if c == ';' && pd == 0u32 && bd == 0u32 && kd == 0u32 {
+            return p + 1u64
+        }
+        p += 1u64
+    }
+    end
+}
+
+priv fn vk_parse_layout_clause(
+    raw: [u8],
+    lp: u64,
+    rp: u64,
+    env: Map<str, str>,
+    mut q: VkLayoutQuals,
+) {
+    let p: u64 = lp + 1u64
+    while p < rp {
+        p = vk_skip_ws(raw, p, rp)
+        if p >= rp { break }
+        let ks: u64 = p
+        let ke: u64 = scan_ident_end(raw, ks, rp)
+        let key: [u8] = raw[ks..ke]
+        p = vk_skip_ws(raw, ke, rp)
+        if p < rp && raw[p] == '=' {
+            p = vk_skip_ws(raw, p + 1u64, rp)
+            let vs: u64 = p
+            let pd: u32 = 0u32
+            while p < rp {
+                let c: u8 = raw[p]
+                if c == '(' { pd += 1u32 }
+                else if c == ')' && pd > 0u32 { pd -= 1u32 }
+                else if c == ',' && pd == 0u32 { break }
+                p += 1u64
+            }
+            let vstr: str = raw_to_str(std.bytes.trim_ascii(raw[vs..p]))
+            if std.bytes.eq(key, "location") {
+                if vk_eval_int_const(vstr, env) is .Some(v) && v >= 0i64 && v <= 1024i64 {
+                    q.has_location = true
+                    q.location = v.to_u32()
+                }
+            } else if std.bytes.eq(key, "component") {
+                if vk_eval_int_const(vstr, env) is .Some(v) && v >= 0i64 && v <= 16i64 {
+                    q.has_component = true
+                    q.component = v.to_u32()
+                }
+            }
+        } else {
+            while p < rp && raw[p] != ',' {
+                p += 1u64
+            }
+        }
+        if p < rp && raw[p] == ',' {
+            p += 1u64
+        }
+    }
+}
+
+priv fn vk_parse_struct_fields(
+    raw: [u8],
+    lb: u64,
+    rb: u64,
+    env: Map<str, str>,
+    stage: GlslStage,
+    line: u32,
+) -> Result<Vec<VkRawStructField>, VkLowerError> {
+    let fields: Vec<VkRawStructField> = Vec.new<VkRawStructField>()
+    let p: u64 = lb + 1u64
+    while p < rb {
+        p = vk_skip_ws(raw, p, rb)
+        if p >= rb { break }
+        if raw[p] == '#' && vk_is_at_line_start(raw, p) {
+            p = vk_skip_directive_line(raw, p, rb)
+            continue
+        }
+        if raw[p] == ';' {
+            p += 1u64
+            continue
+        }
+        // Skip optional precision / layout / memory qualifiers inside struct.
+        let ty_name: str = ""
+        loop {
+            p = vk_skip_ws(raw, p, rb)
+            if p >= rb { break }
+            let ie: u64 = scan_ident_end(raw, p, rb)
+            if ie == p { break }
+            let tok: [u8] = raw[p..ie]
+            if vk_is_precision_qual(tok) || vk_is_memory_qual(tok) || std.bytes.eq(tok, "precise") {
+                p = ie
+            } else if std.bytes.eq(tok, "layout") {
+                let lp: u64 = vk_skip_ws(raw, ie, rb)
+                if lp < rb && raw[lp] == '(' {
+                    if vk_find_matching(raw, lp, rb, '(', ')') is .Some(rp) {
+                        p = rp + 1u64
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            } else {
+                ty_name = vk_canonical_type_name(tok)
+                p = ie
+                break
+            }
+        }
+        if ty_name.is_empty() {
+            p = vk_find_stmt_semi(raw, p, rb)
+            continue
+        }
+        // Optional type-level array suffix `T[N]`.
+        let ty_is_arr: bool = false
+        let ty_arr_len: u32 = 1u32
+        p = vk_skip_ws(raw, p, rb)
+        if p < rb && raw[p] == '[' {
+            let kb: u64 = match vk_find_matching(raw, p, rb, '[', ']') {
+                .Some(r) => r,
+                .None => return .Err(vk_err(.SyntaxError, stage, line, ty_name, "unclosed '[' in struct field")),
+            }
+            let aexpr: str = raw_to_str(raw[p + 1u64..kb])
+            ty_arr_len = match vk_parse_array_len(aexpr, env, stage, line, ty_name) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(move e),
+            }
+            ty_is_arr = true
+            p = kb + 1u64
+        }
+        // Comma-separated member declarators up to `;`.
+        while p < rb {
+            p = vk_skip_ws(raw, p, rb)
+            if p >= rb || raw[p] == ';' {
+                if p < rb { p += 1u64 }
+                break
+            }
+            let ne: u64 = scan_ident_end(raw, p, rb)
+            if ne == p {
+                p = vk_find_stmt_semi(raw, p, rb)
+                break
+            }
+            let fname: str = raw_to_str(raw[p..ne])
+            p = vk_skip_ws(raw, ne, rb)
+            let is_arr: bool = ty_is_arr
+            let arr_len: u32 = ty_arr_len
+            if p < rb && raw[p] == '[' {
+                if is_arr {
+                    return .Err(vk_err(.UnsupportedType, stage, line, fname, "multi-dimensional struct field array is not supported"))
+                }
+                let kb: u64 = match vk_find_matching(raw, p, rb, '[', ']') {
+                    .Some(r) => r,
+                    .None => return .Err(vk_err(.SyntaxError, stage, line, fname, "unclosed '[' in struct field")),
+                }
+                let aexpr: str = raw_to_str(raw[p + 1u64..kb])
+                arr_len = match vk_parse_array_len(aexpr, env, stage, line, fname) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(move e),
+                }
+                is_arr = true
+                p = vk_skip_ws(raw, kb + 1u64, rb)
+                if p < rb && raw[p] == '[' {
+                    return .Err(vk_err(.UnsupportedType, stage, line, fname, "multi-dimensional struct field array is not supported"))
+                }
+            }
+            fields.push(VkRawStructField {
+                name: move fname,
+                type_name: ty_name.clone(),
+                is_array: is_arr,
+                element_count: arr_len,
+            })
+            if p < rb && raw[p] == ',' {
+                p += 1u64
+            } else if p < rb && raw[p] == ';' {
+                p += 1u64
+                break
+            } else {
+                p = vk_find_stmt_semi(raw, p, rb)
+                break
+            }
+        }
+    }
+    .Ok(move fields)
+}
+
+priv fn vk_find_struct_index(structs: [VkStructDef], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < structs.len() {
+        if structs[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn vk_record_declarator_names(raw: [u8], start: u64, end: u64, mut out: Map<str, bool>) {
+    let p: u64 = start
+    while p < end {
+        p = vk_skip_ws(raw, p, end)
+        if p >= end || raw[p] == ';' { break }
+        let ne: u64 = scan_ident_end(raw, p, end)
+        if ne == p { break }
+        let nm: str = raw_to_str(raw[p..ne])
+        out.insert(move nm, true)
+        p = ne
+        let pd: u32 = 0u32
+        let bd: u32 = 0u32
+        let kd: u32 = 0u32
+        while p < end {
+            let c: u8 = raw[p]
+            if c == '(' { pd += 1u32 }
+            else if c == ')' && pd > 0u32 { pd -= 1u32 }
+            else if c == '{' { bd += 1u32 }
+            else if c == '}' && bd > 0u32 { bd -= 1u32 }
+            else if c == '[' { kd += 1u32 }
+            else if c == ']' && kd > 0u32 { kd -= 1u32 }
+            else if (c == ',' || c == ';') && pd == 0u32 && bd == 0u32 && kd == 0u32 {
+                break
+            }
+            p += 1u64
+        }
+        if p < end && raw[p] == ',' {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn vk_sort_spans(mut spans: Vec<VkSpan>) {
+    let n: u64 = spans.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: VkSpan = spans[i]
+        let j: u64 = i
+        while j > 0u64 && spans[j - 1u64].start > key.start {
+            spans[j] = spans[j - 1u64]
+            j -= 1u64
+        }
+        spans[j] = key
+        i += 1u64
+    }
+}
+
+priv fn vk_sort_edits(mut edits: Vec<VkEdit>) {
+    let n: u64 = edits.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && edits[j - 1u64].start > edits[j].start {
+            let a_s: u64 = edits[j - 1u64].start
+            let a_e: u64 = edits[j - 1u64].end
+            let a_r: str = edits[j - 1u64].replacement.clone()
+            edits[j - 1u64] = VkEdit {
+                start: edits[j].start,
+                end: edits[j].end,
+                replacement: edits[j].replacement.clone(),
+            }
+            edits[j] = VkEdit { start: a_s, end: a_e, replacement: move a_r }
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn vk_scan_idents_into(raw: [u8], start: u64, end: u64, mut refs: Map<str, bool>) {
+    let p: u64 = start
+    let prev_dot: bool = false
+    while p < end {
+        let c: u8 = raw[p]
+        if is_ident_start(c) {
+            let ie: u64 = scan_ident_end(raw, p, end)
+            if !prev_dot {
+                let id: str = raw_to_str(raw[p..ie])
+                if !refs.contains_str(id) {
+                    refs.insert(move id, true)
+                }
+            }
+            prev_dot = false
+            p = ie
+        } else if c >= 48u8 && c <= 57u8 {
+            p += 1u64
+            while p < end && (is_ident_cont(raw[p]) || raw[p] == '.') {
+                p += 1u64
+            }
+            prev_dot = false
+        } else if is_ws(c) {
+            p += 1u64
+        } else {
+            prev_dot = c == '.'
+            p += 1u64
+        }
+    }
+}
+
+priv fn vk_collect_refs_and_legacy_frag(
+    raw: [u8],
+    removed: [VkSpan],
+    defines: [VkMacroDef],
+    int_env: Map<str, str>,
+    stage: GlslStage,
+    max_color_attachments: u32,
+    mut refs: Map<str, bool>,
+) -> Result<u32, VkLowerError> {
+    let n: u64 = raw.len()
+    let p: u64 = 0u64
+    let ri: u64 = 0u64
+    let prev_dot: bool = false
+    let frag_mask: u32 = 0u32
+    let line: u32 = 1u32
+
+    while p < n {
+        while ri < removed.len() && removed[ri].end <= p {
+            ri += 1u64
+        }
+        if ri < removed.len() && p >= removed[ri].start && p < removed[ri].end {
+            line = add_u32_sat(line, vk_count_newlines(raw, p, removed[ri].end))
+            p = removed[ri].end
+            prev_dot = false
+            continue
+        }
+        if raw[p] == '#' && vk_is_at_line_start(raw, p) {
+            let nl: u64 = vk_skip_directive_line(raw, p, n)
+            line = add_u32_sat(line, 1u32)
+            p = nl
+            prev_dot = false
+            continue
+        }
+        let c: u8 = raw[p]
+        if is_ident_start(c) {
+            let ie: u64 = scan_ident_end(raw, p, n)
+            if !prev_dot {
+                let idb: [u8] = raw[p..ie]
+                if stage is .Fragment && std.bytes.eq(idb, "gl_FragColor") {
+                    if max_color_attachments == 0u32 {
+                        return .Err(vk_err(.TooManyColorAttachments, stage, line, "gl_FragColor", "fragment output location 0 exceeds max_color_attachments 0"))
+                    }
+                    frag_mask = frag_mask | 1u32
+                    refs.insert("marrow_frag0", true)
+                } else if stage is .Fragment && std.bytes.eq(idb, "gl_FragData") {
+                    let lb: u64 = vk_skip_ws(raw, ie, n)
+                    if lb < n && raw[lb] == '[' {
+                        if vk_find_matching(raw, lb, n, '[', ']') is .Some(rb) {
+                            let idx_s: str = raw_to_str(raw[lb + 1u64..rb])
+                            match vk_eval_int_const(idx_s, int_env) {
+                                .Some(iv) => {
+                                    if iv < 0i64 || iv >= max_color_attachments.to_i64() || iv >= 32i64 {
+                                        return .Err(vk_err(
+                                            .TooManyColorAttachments,
+                                            stage,
+                                            line,
+                                            "gl_FragData",
+                                            "gl_FragData[${idx_s}] exceeds max_color_attachments ${max_color_attachments}",
+                                        ))
+                                    }
+                                    let k: u32 = iv.to_u32()
+                                    frag_mask = frag_mask | (1u32 << k)
+                                    refs.insert(concat_str_u64("marrow_frag", k.to_u64()), true)
+                                },
+                                .None => return .Err(vk_err(
+                                    .SyntaxError,
+                                    stage,
+                                    line,
+                                    "gl_FragData",
+                                    "non-constant gl_FragData index: ${idx_s}",
+                                )),
+                            }
+                        }
+                    }
+                } else {
+                    let id: str = raw_to_str(idb)
+                    if !refs.contains_str(id) {
+                        refs.insert(move id, true)
+                    }
+                }
+            }
+            prev_dot = false
+            p = ie
+        } else if c >= 48u8 && c <= 57u8 {
+            p += 1u64
+            while p < n && (is_ident_cont(raw[p]) || raw[p] == '.') {
+                p += 1u64
+            }
+            prev_dot = false
+        } else if is_ws(c) {
+            if c == 10u8 {
+                line = add_u32_sat(line, 1u32)
+            }
+            p += 1u64
+        } else {
+            prev_dot = c == '.'
+            p += 1u64
+        }
+    }
+
+    // Fixed-point expansion over reachable active `#define` bodies so uniforms/samplers used
+    // solely through an invoked macro remain marked live, while dead macros stay ignored.
+    let visited: Vec<bool> = Vec.with_capacity<bool>(defines.len())
+    let di: u64 = 0u64
+    while di < defines.len() {
+        visited.push(false)
+        di += 1u64
+    }
+    let changed: bool = true
+    while changed {
+        changed = false
+        di = 0u64
+        while di < defines.len() {
+            if !visited[di] && refs.contains_str(defines[di].name) {
+                visited[di] = true
+                let bb: [u8] = defines[di].body
+                vk_scan_idents_into(bb, 0u64, bb.len(), mut refs)
+                changed = true
+            }
+            di += 1u64
+        }
+    }
+    .Ok(frag_mask)
+}
+
+priv fn vk_parse_stage(
+    move pp: VkPreprocStage,
+    stage: GlslStage,
+    max_color_attachments: u32,
+) -> Result<VkParsedStage, VkLowerError> {
+    let raw: [u8] = pp.source
+    let n: u64 = raw.len()
+    let int_env: Map<str, str> = vk_clone_str_map(pp.macros)
+    let structs: Vec<VkStructDef> = Vec.new<VkStructDef>()
+    let uniforms: Vec<VkRawUniform> = Vec.new<VkRawUniform>()
+    let samplers: Vec<VkRawSampler> = Vec.new<VkRawSampler>()
+    let extra_ubos: Vec<VkRawExtraUbo> = Vec.new<VkRawExtraUbo>()
+    let inputs: Vec<VkRawIo> = Vec.new<VkRawIo>()
+    let outputs: Vec<VkRawIo> = Vec.new<VkRawIo>()
+    let removed_spans: Vec<VkSpan> = Vec.new<VkSpan>()
+    let shadow_names: Map<str, bool> = Map.new<str, bool>()
+    let fn_sigs: Vec<VkFnSig> = Vec.new<VkFnSig>()
+    let uniform_names: Map<str, bool> = Map.new<str, bool>()
+    let non_uniform_globals: Map<str, bool> = Map.new<str, bool>()
+
+    let p: u64 = 0u64
+    let line: u32 = 1u32
+
+    while p < n {
+        p = vk_skip_ws_line(raw, p, n, mut line)
+        if p >= n { break }
+        if raw[p] == '#' && vk_is_at_line_start(raw, p) {
+            p = vk_skip_directive_line(raw, p, n)
+            line = add_u32_sat(line, 1u32)
+            continue
+        }
+        if raw[p] == ';' {
+            p += 1u64
+            continue
+        }
+        if raw[p] == '{' {
+            let next_p: u64 = match vk_find_matching(raw, p, n, '{', '}') {
+                .Some(rb) => rb + 1u64,
+                .None => n,
+            }
+            line = add_u32_sat(line, vk_count_newlines(raw, p, next_p))
+            p = next_p
+            continue
+        }
+
+        let stmt_start: u64 = p
+        let stmt_line: u32 = line
+        let lq: VkLayoutQuals = VkLayoutQuals {
+            has_location: false,
+            location: 0u32,
+            has_component: false,
+            component: 0u32,
+        }
+        let saw_layout: bool = false
+        let is_uniform: bool = false
+        let is_buffer: bool = false
+        let is_in: bool = false
+        let is_out: bool = false
+        let is_const: bool = false
+        let is_flat: bool = false
+        let is_nopersp: bool = false
+        let is_centroid: bool = false
+        let is_invariant: bool = false
+        let uniform_kw_start: u64 = p
+        let q: u64 = p
+
+        // Consume leading qualifiers and `layout(...)` clauses.
+        loop {
+            q = vk_skip_ws(raw, q, n)
+            if q >= n { break }
+            let ie: u64 = scan_ident_end(raw, q, n)
+            if ie == q { break }
+            let tok: [u8] = raw[q..ie]
+            if std.bytes.eq(tok, "layout") {
+                let lp: u64 = vk_skip_ws(raw, ie, n)
+                if lp < n && raw[lp] == '(' {
+                    if vk_find_matching(raw, lp, n, '(', ')') is .Some(rp) {
+                        saw_layout = true
+                        vk_parse_layout_clause(raw, lp, rp, int_env, mut lq)
+                        q = rp + 1u64
+                        continue
+                    }
+                }
+                break
+            } else if std.bytes.eq(tok, "uniform") {
+                is_uniform = true
+                uniform_kw_start = q
+                q = ie
+            } else if std.bytes.eq(tok, "buffer") {
+                is_buffer = true
+                q = ie
+            } else if std.bytes.eq(tok, "in") {
+                is_in = true
+                q = ie
+            } else if std.bytes.eq(tok, "out") {
+                is_out = true
+                q = ie
+            } else if std.bytes.eq(tok, "attribute") {
+                if stage is .Vertex { is_in = true }
+                q = ie
+            } else if std.bytes.eq(tok, "varying") {
+                if stage is .Vertex { is_out = true } else { is_in = true }
+                q = ie
+            } else if std.bytes.eq(tok, "const") {
+                is_const = true
+                q = ie
+            } else if std.bytes.eq(tok, "flat") {
+                is_flat = true
+                q = ie
+            } else if std.bytes.eq(tok, "noperspective") {
+                is_nopersp = true
+                q = ie
+            } else if std.bytes.eq(tok, "smooth") {
+                q = ie
+            } else if std.bytes.eq(tok, "centroid") {
+                is_centroid = true
+                q = ie
+            } else if std.bytes.eq(tok, "sample") {
+                q = ie
+            } else if std.bytes.eq(tok, "invariant") {
+                is_invariant = true
+                q = ie
+            } else if std.bytes.eq(tok, "precise") || vk_is_precision_qual(tok) || vk_is_memory_qual(tok) {
+                q = ie
+            } else {
+                break
+            }
+        }
+
+        q = vk_skip_ws(raw, q, n)
+
+        // Standalone default layout qualifier (`layout(std140) uniform;`, `layout(early_fragment_tests) in;`).
+        if q < n && raw[q] == ';' {
+            let stmt_end: u64 = q + 1u64
+            if saw_layout && is_uniform {
+                removed_spans.push(VkSpan { start: stmt_start, end: stmt_end })
+            }
+            line = add_u32_sat(line, vk_count_newlines(raw, p, stmt_end))
+            p = stmt_end
+            continue
+        }
+
+        // Reject active SSBO `buffer` blocks immediately.
+        if is_buffer {
+            let be: u64 = scan_ident_end(raw, q, n)
+            let bname: str = if be > q { raw_to_str(raw[q..be]) } else { "buffer" }
+            return .Err(vk_err(
+                .UnsupportedStorageBuffer,
+                stage,
+                stmt_line,
+                bname,
+                "shader storage buffer (SSBO) blocks are not supported by Renderpearl: ${bname}",
+            ))
+        }
+
+        // `precision highp float;` and `invariant gl_Position;`
+        let first_e: u64 = scan_ident_end(raw, q, n)
+        if first_e == q {
+            let stmt_end: u64 = vk_find_stmt_semi(raw, q, n)
+            line = add_u32_sat(line, vk_count_newlines(raw, p, stmt_end))
+            p = stmt_end
+            continue
+        }
+        let first_tok: [u8] = raw[q..first_e]
+        if std.bytes.eq(first_tok, "precision") {
+            let stmt_end: u64 = vk_find_stmt_semi(raw, first_e, n)
+            line = add_u32_sat(line, vk_count_newlines(raw, p, stmt_end))
+            p = stmt_end
+            continue
+        }
+        if is_invariant && !is_in && !is_out && !is_uniform {
+            let after_inv: u64 = vk_skip_ws(raw, first_e, n)
+            if after_inv < n && (raw[after_inv] == ';' || raw[after_inv] == ',') {
+                let stmt_end: u64 = vk_find_stmt_semi(raw, first_e, n)
+                line = add_u32_sat(line, vk_count_newlines(raw, p, stmt_end))
+                p = stmt_end
+                continue
+            }
+        }
+
+        // Handle `struct Name { ... } [decls];` (standalone or inline with `uniform`).
+        let inline_struct_name: str = ""
+        let after_type: u64 = first_e
+        if std.bytes.eq(first_tok, "struct") {
+            let ns: u64 = vk_skip_ws(raw, first_e, n)
+            let ne: u64 = scan_ident_end(raw, ns, n)
+            let sname: str = if ne > ns { raw_to_str(raw[ns..ne]) } else { "" }
+            let lb: u64 = vk_skip_ws(raw, ne, n)
+            if lb < n && raw[lb] == '{' {
+                let rb: u64 = match vk_find_matching(raw, lb, n, '{', '}') {
+                    .Some(r) => r,
+                    .None => return .Err(vk_err(.SyntaxError, stage, stmt_line, sname, "unclosed struct body")),
+                }
+                let sfields: Vec<VkRawStructField> = match vk_parse_struct_fields(raw, lb, rb, int_env, stage, stmt_line) {
+                    .Ok(fs) => move fs,
+                    .Err(e) => return .Err(move e),
+                }
+                let after_rb: u64 = vk_skip_ws(raw, rb + 1u64, n)
+                let stmt_end: u64 = vk_find_stmt_semi(raw, rb + 1u64, n)
+                let has_trail: bool = after_rb < n && raw[after_rb] != ';'
+                if !sname.is_empty() {
+                    non_uniform_globals.insert(sname.clone(), true)
+                    if is_uniform {
+                        structs.push(VkStructDef {
+                            name: sname.clone(),
+                            fields: move sfields,
+                            decl_start: stmt_start,
+                            decl_end: stmt_start, // already removed via uniform span
+                            body_end: stmt_start,
+                            has_trailing_decls: false,
+                            line: stmt_line,
+                        })
+                    } else {
+                        structs.push(VkStructDef {
+                            name: sname.clone(),
+                            fields: move sfields,
+                            decl_start: stmt_start,
+                            decl_end: stmt_end,
+                            body_end: rb + 1u64,
+                            has_trailing_decls: has_trail,
+                            line: stmt_line,
+                        })
+                    }
+                }
+                if !is_uniform && !is_in && !is_out {
+                    if has_trail {
+                        vk_record_declarator_names(raw, after_rb, stmt_end, mut non_uniform_globals)
+                    }
+                    line = add_u32_sat(line, vk_count_newlines(raw, p, stmt_end))
+                    p = stmt_end
+                    continue
+                }
+                if sname.is_empty() {
+                    return .Err(vk_err(.UnsupportedType, stage, stmt_line, "struct", "anonymous inline struct uniform or varying is not supported"))
+                }
+                inline_struct_name = move sname
+                after_type = rb + 1u64
+            } else if !sname.is_empty() {
+                inline_struct_name = move sname
+                after_type = ne
+            }
+        }
+
+        let type_raw_str: str = if !inline_struct_name.is_empty() {
+            inline_struct_name.clone()
+        } else {
+            vk_canonical_type_name(first_tok)
+        }
+        let type_raw_bytes: [u8] = type_raw_str
+
+        // Named interface block: `uniform BlockName { ... } [inst];` or `out gl_PerVertex { ... };`
+        let peek_after: u64 = vk_skip_ws(raw, after_type, n)
+        if inline_struct_name.is_empty() && peek_after < n && raw[peek_after] == '{' {
+            let rb: u64 = match vk_find_matching(raw, peek_after, n, '{', '}') {
+                .Some(r) => r,
+                .None => return .Err(vk_err(.SyntaxError, stage, stmt_line, type_raw_str, "unclosed interface block")),
+            }
+            let stmt_end: u64 = vk_find_stmt_semi(raw, rb + 1u64, n)
+            if is_uniform {
+                extra_ubos.push(VkRawExtraUbo {
+                    name: type_raw_str.clone(),
+                    header_start: stmt_start,
+                    uniform_kw_start: uniform_kw_start,
+                    line: stmt_line,
+                })
+                non_uniform_globals.insert(type_raw_str.clone(), true)
+            } else if (is_in || is_out) && type_raw_str != "gl_PerVertex" {
+                return .Err(vk_err(
+                    .UnsupportedVarying,
+                    stage,
+                    stmt_line,
+                    type_raw_str,
+                    "custom in/out interface blocks are not supported: ${type_raw_str}",
+                ))
+            }
+            line = add_u32_sat(line, vk_count_newlines(raw, p, stmt_end))
+            p = stmt_end
+            continue
+        }
+
+        // Optional type-level array suffix `T[N]`.
+        let ty_is_arr: bool = false
+        let ty_arr_expr: str = ""
+        let cur: u64 = peek_after
+        if cur < n && raw[cur] == '[' {
+            if vk_find_matching(raw, cur, n, '[', ']') is .Some(kb) {
+                ty_is_arr = true
+                ty_arr_expr = raw_to_str(raw[cur + 1u64..kb])
+                cur = vk_skip_ws(raw, kb + 1u64, n)
+            }
+        }
+
+        // Check if this is a function prototype or definition: `<type> <name> ( ... ) { ... } | ;`
+        let decl_ne: u64 = scan_ident_end(raw, cur, n)
+        let after_decl_name: u64 = vk_skip_ws(raw, decl_ne, n)
+        if !is_uniform && !is_in && !is_out && decl_ne > cur && after_decl_name < n && raw[after_decl_name] == '(' {
+            let fn_name: str = raw_to_str(raw[cur..decl_ne])
+            let rp: u64 = match vk_find_matching(raw, after_decl_name, n, '(', ')') {
+                .Some(r) => r,
+                .None => n,
+            }
+            if rp < n {
+                let (esig, pcnt, smask): (str, u32, u64) = vk_extract_fn_sig(raw, after_decl_name, rp)
+                fn_sigs.push(VkFnSig {
+                    name: fn_name.clone(),
+                    erased_sig: move esig,
+                    param_count: pcnt,
+                    shadow_mask: smask,
+                })
+            }
+            non_uniform_globals.insert(move fn_name, true)
+            let after_rp: u64 = vk_skip_ws(raw, rp + 1u64, n)
+            let fn_end: u64 = if after_rp < n && raw[after_rp] == '{' {
+                match vk_find_matching(raw, after_rp, n, '{', '}') {
+                    .Some(rb) => rb + 1u64,
+                    .None => n,
+                }
+            } else {
+                vk_find_stmt_semi(raw, after_rp, n)
+            }
+            line = add_u32_sat(line, vk_count_newlines(raw, p, fn_end))
+            p = fn_end
+            continue
+        }
+
+        let stmt_end: u64 = vk_find_stmt_semi(raw, cur, n)
+
+        // Loose `uniform` declaration.
+        if is_uniform {
+            removed_spans.push(VkSpan { start: stmt_start, end: stmt_end })
+            let is_opaque: bool = vk_is_opaque_type(type_raw_bytes)
+            let sup_samp: Option<(VkSamplerKind, bool)> = vk_parse_supported_sampler(type_raw_bytes)
+            if is_opaque && sup_samp is .None {
+                return .Err(vk_err(
+                    .UnsupportedOpaqueType,
+                    stage,
+                    stmt_line,
+                    type_raw_str,
+                    "unsupported active opaque uniform type: ${type_raw_str}",
+                ))
+            }
+            let val_ty_opt: Option<VkUniformType> = if is_opaque {
+                .None
+            } else if vk_parse_value_type(type_raw_bytes) is .Some(vt) {
+                .Some(vt)
+            } else if vk_find_struct_index(structs.view_of(), type_raw_str) is .Some(_) {
+                .Some(.Struct)
+            } else {
+                return .Err(vk_err(
+                    .UnsupportedType,
+                    stage,
+                    stmt_line,
+                    type_raw_str,
+                    "unsupported active uniform type: ${type_raw_str}",
+                ))
+            }
+
+            let dp: u64 = cur
+            while dp < stmt_end {
+                dp = vk_skip_ws(raw, dp, stmt_end)
+                if dp >= stmt_end || raw[dp] == ';' { break }
+                let ne: u64 = scan_ident_end(raw, dp, stmt_end)
+                if ne == dp { break }
+                let uname: str = raw_to_str(raw[dp..ne])
+                dp = vk_skip_ws(raw, ne, stmt_end)
+                let is_arr: bool = ty_is_arr
+                let arr_expr: str = ty_arr_expr.clone()
+                if dp < stmt_end && raw[dp] == '[' {
+                    if is_arr {
+                        return .Err(vk_err(.UnsupportedType, stage, stmt_line, uname, "multi-dimensional uniform array is not supported"))
+                    }
+                    let kb: u64 = match vk_find_matching(raw, dp, stmt_end, '[', ']') {
+                        .Some(r) => r,
+                        .None => return .Err(vk_err(.SyntaxError, stage, stmt_line, uname, "unclosed '[' in uniform declaration")),
+                    }
+                    is_arr = true
+                    arr_expr = raw_to_str(raw[dp + 1u64..kb])
+                    dp = vk_skip_ws(raw, kb + 1u64, stmt_end)
+                    if dp < stmt_end && raw[dp] == '[' {
+                        return .Err(vk_err(.UnsupportedType, stage, stmt_line, uname, "multi-dimensional uniform array is not supported"))
+                    }
+                }
+                let def_val: Option<str> = .None
+                if dp < stmt_end && raw[dp] == '=' {
+                    let vs: u64 = vk_skip_ws(raw, dp + 1u64, stmt_end)
+                    let vp: u64 = vs
+                    let pd: u32 = 0u32
+                    let bd: u32 = 0u32
+                    let kd: u32 = 0u32
+                    while vp < stmt_end {
+                        let c: u8 = raw[vp]
+                        if c == '(' { pd += 1u32 }
+                        else if c == ')' && pd > 0u32 { pd -= 1u32 }
+                        else if c == '{' { bd += 1u32 }
+                        else if c == '}' && bd > 0u32 { bd -= 1u32 }
+                        else if c == '[' { kd += 1u32 }
+                        else if c == ']' && kd > 0u32 { kd -= 1u32 }
+                        else if (c == ',' || c == ';') && pd == 0u32 && bd == 0u32 && kd == 0u32 {
+                            break
+                        }
+                        vp += 1u64
+                    }
+                    let trimmed_def: str = raw_to_str(std.bytes.trim_ascii(raw[vs..vp]))
+                    if !trimmed_def.is_empty() {
+                        def_val = .Some(move trimmed_def)
+                    }
+                    dp = vp
+                }
+                if sup_samp is .Some((skind, is_sh)) {
+                    if is_arr {
+                        return .Err(vk_err(.UnsupportedOpaqueType, stage, stmt_line, uname, "sampler arrays are not supported: ${uname}"))
+                    }
+                    if is_sh {
+                        shadow_names.insert(uname.clone(), true)
+                    }
+                    non_uniform_globals.insert(uname.clone(), true)
+                    samplers.push(VkRawSampler {
+                        name: move uname,
+                        kind: skind,
+                        is_shadow: is_sh,
+                        line: stmt_line,
+                    })
+                } else if val_ty_opt is .Some(vty) {
+                    let elem_cnt: u32 = if is_arr {
+                        match vk_parse_array_len(arr_expr, int_env, stage, stmt_line, uname) {
+                            .Ok(v) => v,
+                            .Err(e) => return .Err(move e),
+                        }
+                    } else {
+                        1u32
+                    }
+                    uniform_names.insert(uname.clone(), true)
+                    uniforms.push(VkRawUniform {
+                        name: move uname,
+                        ty: vty,
+                        type_name: type_raw_str.clone(),
+                        is_array: is_arr,
+                        element_count: elem_cnt,
+                        default_value: move def_val,
+                        line: stmt_line,
+                    })
+                }
+                if dp < stmt_end && raw[dp] == ',' {
+                    dp += 1u64
+                } else {
+                    break
+                }
+            }
+            line = add_u32_sat(line, vk_count_newlines(raw, p, stmt_end))
+            p = stmt_end
+            continue
+        }
+
+        // Stage I/O (`in` / `out` / legacy `attribute` / `varying`).
+        if is_in || is_out {
+            // Preserve built-in redeclarations such as `layout(origin_upper_left) in vec4 gl_FragCoord;`
+            // and `layout(depth_greater) out float gl_FragDepth;`.
+            if decl_ne > cur && starts_at(raw, cur, "gl_") {
+                line = add_u32_sat(line, vk_count_newlines(raw, p, stmt_end))
+                p = stmt_end
+                continue
+            }
+            if lq.has_component && lq.component != 0u32 {
+                let sym: str = if decl_ne > cur { raw_to_str(raw[cur..decl_ne]) } else { type_raw_str.clone() }
+                return .Err(vk_err(
+                    .UnsupportedVarying,
+                    stage,
+                    stmt_line,
+                    sym,
+                    "Renderpearl rejects non-zero component layout decoration on interface variable ${sym}",
+                ))
+            }
+            if vk_io_elem_slots(type_raw_str) is .None {
+                let sym: str = if decl_ne > cur { raw_to_str(raw[cur..decl_ne]) } else { type_raw_str.clone() }
+                return .Err(vk_err(
+                    .UnsupportedVarying,
+                    stage,
+                    stmt_line,
+                    sym,
+                    "unsupported interface variable type ${type_raw_str} on ${sym} (structs, bools, and 64-bit types are rejected)",
+                ))
+            }
+            removed_spans.push(VkSpan { start: stmt_start, end: stmt_end })
+            let dp: u64 = cur
+            let decl_idx: u32 = 0u32
+            while dp < stmt_end {
+                dp = vk_skip_ws(raw, dp, stmt_end)
+                if dp >= stmt_end || raw[dp] == ';' { break }
+                let ne: u64 = scan_ident_end(raw, dp, stmt_end)
+                if ne == dp { break }
+                let vname: str = raw_to_str(raw[dp..ne])
+                dp = vk_skip_ws(raw, ne, stmt_end)
+                let is_arr: bool = ty_is_arr
+                let arr_expr: str = ty_arr_expr.clone()
+                if dp < stmt_end && raw[dp] == '[' {
+                    if is_arr {
+                        return .Err(vk_err(.UnsupportedVarying, stage, stmt_line, vname, "multi-dimensional interface array is not supported"))
+                    }
+                    let kb: u64 = match vk_find_matching(raw, dp, stmt_end, '[', ']') {
+                        .Some(r) => r,
+                        .None => return .Err(vk_err(.SyntaxError, stage, stmt_line, vname, "unclosed '[' in interface declaration")),
+                    }
+                    is_arr = true
+                    arr_expr = raw_to_str(raw[dp + 1u64..kb])
+                    dp = vk_skip_ws(raw, kb + 1u64, stmt_end)
+                    if dp < stmt_end && raw[dp] == '[' {
+                        return .Err(vk_err(.UnsupportedVarying, stage, stmt_line, vname, "multi-dimensional interface array is not supported"))
+                    }
+                }
+                let elem_cnt: u32 = if is_arr {
+                    match vk_parse_array_len(arr_expr, int_env, stage, stmt_line, vname) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(move e),
+                    }
+                } else {
+                    1u32
+                }
+                let exp_loc: Option<u32> = if lq.has_location && decl_idx == 0u32 {
+                    .Some(lq.location)
+                } else {
+                    .None
+                }
+                non_uniform_globals.insert(vname.clone(), true)
+                let item: VkRawIo = VkRawIo {
+                    name: move vname,
+                    type_name: type_raw_str.clone(),
+                    is_array: is_arr,
+                    element_count: elem_cnt,
+                    explicit_loc: exp_loc,
+                    is_flat: is_flat,
+                    is_noperspective: is_nopersp,
+                    is_centroid: is_centroid,
+                    is_invariant: is_invariant,
+                    line: stmt_line,
+                }
+                if is_in {
+                    inputs.push(move item)
+                } else {
+                    outputs.push(move item)
+                }
+                decl_idx += 1u32
+                if dp < stmt_end && raw[dp] == ',' {
+                    dp += 1u64
+                } else {
+                    break
+                }
+            }
+            line = add_u32_sat(line, vk_count_newlines(raw, p, stmt_end))
+            p = stmt_end
+            continue
+        }
+
+        // Plain global or `const` declaration: record names and integer constants for array sizes.
+        vk_record_declarator_names(raw, cur, stmt_end, mut non_uniform_globals)
+        if is_const && !ty_is_arr && (type_raw_str == "int" || type_raw_str == "uint") {
+            let dp: u64 = cur
+            while dp < stmt_end {
+                dp = vk_skip_ws(raw, dp, stmt_end)
+                let ne: u64 = scan_ident_end(raw, dp, stmt_end)
+                if ne == dp { break }
+                let cname: str = raw_to_str(raw[dp..ne])
+                dp = vk_skip_ws(raw, ne, stmt_end)
+                if dp < stmt_end && raw[dp] == '=' {
+                    let vs: u64 = vk_skip_ws(raw, dp + 1u64, stmt_end)
+                    let vp: u64 = vs
+                    let pd: u32 = 0u32
+                    while vp < stmt_end {
+                        let c: u8 = raw[vp]
+                        if c == '(' { pd += 1u32 }
+                        else if c == ')' && pd > 0u32 { pd -= 1u32 }
+                        else if (c == ',' || c == ';') && pd == 0u32 { break }
+                        vp += 1u64
+                    }
+                    let vexpr: str = raw_to_str(raw[vs..vp])
+                    if vk_eval_int_const(vexpr, int_env) is .Some(iv) {
+                        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+                        b.push_i64(iv)
+                        int_env.insert(move cname, bytes_buf_to_str(b))
+                    }
+                    dp = vp
+                }
+                if dp < stmt_end && raw[dp] == ',' {
+                    dp += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+
+        line = add_u32_sat(line, vk_count_newlines(raw, p, stmt_end))
+        p = stmt_end
+    }
+
+    vk_sort_spans(mut removed_spans)
+    let refs: Map<str, bool> = Map.new<str, bool>()
+    let legacy_frag_mask: u32 = match vk_collect_refs_and_legacy_frag(
+        raw,
+        removed_spans.view_of(),
+        pp.active_defines.view_of(),
+        int_env,
+        stage,
+        max_color_attachments,
+        mut refs,
+    ) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(move e),
+    }
+
+    .Ok(VkParsedStage {
+        source: move pp.source,
+        kept_extensions: move pp.kept_extensions,
+        active_defines: move pp.active_defines,
+        structs: move structs,
+        uniforms: move uniforms,
+        samplers: move samplers,
+        extra_ubos: move extra_ubos,
+        inputs: move inputs,
+        outputs: move outputs,
+        removed_spans: move removed_spans,
+        shadow_names: move shadow_names,
+        shadow_overloads: vk_compute_shadow_overloads(fn_sigs.view_of()),
+        uniform_names: move uniform_names,
+        non_uniform_globals: move non_uniform_globals,
+        refs: move refs,
+        legacy_frag_mask: legacy_frag_mask,
+        int_env: move int_env,
+    })
+}
+
+// ============================================================================
+// Stage 3: std140 layout & paired-stage resolution
+// ============================================================================
+
+/// Returns `(base_align, elem_size)` for a non-struct `VkUniformType` under GLSL 4.50 `std140`.
+priv fn vk_std140_primitive(ty: VkUniformType) -> (u32, u32) {
+    match ty {
+        .Float | .Int | .UInt | .Bool => (4u32, 4u32),
+        .Vec2 | .IVec2 | .UVec2 | .BVec2 => (8u32, 8u32),
+        .Vec3 | .IVec3 | .UVec3 | .BVec3 => (16u32, 12u32),
+        .Vec4 | .IVec4 | .UVec4 | .BVec4 => (16u32, 16u32),
+        .Mat2 | .Mat2x3 | .Mat2x4 => (16u32, 32u32),
+        .Mat3 | .Mat3x2 | .Mat3x4 => (16u32, 48u32),
+        .Mat4 | .Mat4x2 | .Mat4x3 => (16u32, 64u32),
+        .Struct => (16u32, 16u32),
+    }
+}
+
+/// Computes `(base_align, total_size, members)` for struct `name` under GLSL 4.50 `std140`.
+priv fn vk_std140_struct(
+    name: str,
+    all_structs: [VkStructDef],
+    depth: u32,
+    stage: GlslStage,
+) -> Result<(u32, u32, Vec<VkStructMember>), VkLowerError> {
+    if depth > VK_MAX_STRUCT_DEPTH {
+        return .Err(vk_err(.UnsupportedType, stage, 0u32, name, "struct nesting exceeds limit: ${name}"))
+    }
+    let idx: u64 = match vk_find_struct_index(all_structs, name) {
+        .Some(i) => i,
+        .None => return .Err(vk_err(.UnsupportedType, stage, 0u32, name, "unknown struct type in uniform: ${name}")),
+    }
+    let max_align: u32 = 16u32
+    let cursor: u32 = 0u32
+    let out: Vec<VkStructMember> = Vec.with_capacity<VkStructMember>(all_structs[idx].fields.len())
+    let fi: u64 = 0u64
+    while fi < all_structs[idx].fields.len() {
+        let fname: str = all_structs[idx].fields[fi].name.clone()
+        let ftname: str = all_structs[idx].fields[fi].type_name.clone()
+        let is_arr: bool = all_structs[idx].fields[fi].is_array
+        let ecnt: u32 = all_structs[idx].fields[fi].element_count
+        let ftb: [u8] = ftname
+        let (fty, elem_align, elem_size): (VkUniformType, u32, u32) = if vk_parse_value_type(ftb) is .Some(vt) {
+            let (a, s): (u32, u32) = vk_std140_primitive(vt)
+            (vt, a, s)
+        } else {
+            let (sa, ss, _): (u32, u32, Vec<VkStructMember>) = match vk_std140_struct(ftname, all_structs, depth + 1u32, stage) {
+                .Ok(r) => move r,
+                .Err(e) => return .Err(move e),
+            }
+            (.Struct, sa, ss)
+        }
+        let field_align: u32 = if is_arr { vk_align_up(elem_align, 16u32) } else { elem_align }
+        let stride: u32 = if is_arr {
+            vk_align_up(elem_size, field_align)
+        } else if vk_is_matrix_type(fty) {
+            16u32
+        } else {
+            0u32
+        }
+        let field_size: u32 = if is_arr { stride * ecnt } else { elem_size }
+        if field_align > max_align {
+            max_align = field_align
+        }
+        let off: u32 = vk_align_up(cursor, field_align)
+        cursor = off + field_size
+        out.push(VkStructMember {
+            name: move fname,
+            ty: fty,
+            type_name: move ftname,
+            offset: off,
+            size: field_size,
+            is_array: is_arr,
+            element_count: ecnt,
+            stride: stride,
+        })
+        fi += 1u64
+    }
+    let struct_align: u32 = vk_align_up(max_align, 16u32)
+    let struct_size: u32 = vk_align_up(cursor, struct_align)
+    .Ok((struct_align, struct_size, move out))
+}
+
+priv fn vk_pack_std140_fields(
+    items: [VkMergedUniform],
+    all_structs: [VkStructDef],
+) -> Result<(Vec<VkUniformField>, u32), VkLowerError> {
+    let out: Vec<VkUniformField> = Vec.with_capacity<VkUniformField>(items.len())
+    let cursor: u32 = 0u32
+    let i: u64 = 0u64
+    while i < items.len() {
+        let ty: VkUniformType = items[i].ty
+        let is_arr: bool = items[i].is_array
+        let ecnt: u32 = items[i].element_count
+        let (elem_align, elem_size, members): (u32, u32, Vec<VkStructMember>) = if ty == .Struct {
+            match vk_std140_struct(items[i].type_name, all_structs, 0u32, .Vertex) {
+                .Ok(r) => move r,
+                .Err(e) => return .Err(move e),
+            }
+        } else {
+            let (a, s): (u32, u32) = vk_std140_primitive(ty)
+            (a, s, Vec.new<VkStructMember>())
+        }
+        let field_align: u32 = if is_arr { vk_align_up(elem_align, 16u32) } else { elem_align }
+        let stride: u32 = if is_arr {
+            vk_align_up(elem_size, field_align)
+        } else if vk_is_matrix_type(ty) {
+            16u32
+        } else {
+            0u32
+        }
+        let field_size: u32 = if is_arr { stride * ecnt } else { elem_size }
+        let off: u32 = vk_align_up(cursor, field_align)
+        cursor = off + field_size
+        out.push(VkUniformField {
+            name: items[i].name.clone(),
+            ty: ty,
+            type_name: items[i].type_name.clone(),
+            offset: off,
+            size: field_size,
+            is_array: is_arr,
+            element_count: ecnt,
+            stride: stride,
+            default_value: vk_clone_opt_str(items[i].default_value),
+            is_per_draw: items[i].is_per_draw,
+            used_in_vertex: items[i].used_in_vertex,
+            used_in_fragment: items[i].used_in_fragment,
+            members: move members,
+        })
+        i += 1u64
+    }
+    let total: u32 = if out.is_empty() { 0u32 } else { vk_align_up(cursor, 16u32) }
+    .Ok((move out, total))
+}
+
+priv fn vk_clone_merged_uniform(u: VkMergedUniform) -> VkMergedUniform {
+    VkMergedUniform {
+        name: u.name.clone(),
+        ty: u.ty,
+        type_name: u.type_name.clone(),
+        is_array: u.is_array,
+        element_count: u.element_count,
+        default_value: vk_clone_opt_str(u.default_value),
+        is_per_draw: u.is_per_draw,
+        used_in_vertex: u.used_in_vertex,
+        used_in_fragment: u.used_in_fragment,
+    }
+}
+
+/// Orders per-draw uniforms to minimize `std140` padding (16B multiples first, then `vec3`
+/// paired with a 4B scalar, then 8B vectors, then remaining 4B scalars) so common geometry
+/// draws fit inside the 128-byte push-constant budget.
+priv fn vk_order_draw_uniforms_tight(items: [VkMergedUniform]) -> Vec<VkMergedUniform> {
+    let big: Vec<u64> = Vec.new<u64>()
+    let v3: Vec<u64> = Vec.new<u64>()
+    let v2: Vec<u64> = Vec.new<u64>()
+    let sc: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].is_array || items[i].ty == .Struct {
+            big.push(i)
+        } else {
+            let (a, s): (u32, u32) = vk_std140_primitive(items[i].ty)
+            if a == 16u32 && s == 12u32 { v3.push(i) }
+            else if a == 16u32 { big.push(i) }
+            else if a == 8u32 { v2.push(i) }
+            else { sc.push(i) }
+        }
+        i += 1u64
+    }
+    let out: Vec<VkMergedUniform> = Vec.with_capacity<VkMergedUniform>(items.len())
+    let bi: u64 = 0u64
+    while bi < big.len() {
+        out.push(vk_clone_merged_uniform(items[big[bi]]))
+        bi += 1u64
+    }
+    let si: u64 = 0u64
+    let v3i: u64 = 0u64
+    while v3i < v3.len() {
+        out.push(vk_clone_merged_uniform(items[v3[v3i]]))
+        if si < sc.len() {
+            out.push(vk_clone_merged_uniform(items[sc[si]]))
+            si += 1u64
+        }
+        v3i += 1u64
+    }
+    let v2i: u64 = 0u64
+    while v2i < v2.len() {
+        out.push(vk_clone_merged_uniform(items[v2[v2i]]))
+        v2i += 1u64
+    }
+    while si < sc.len() {
+        out.push(vk_clone_merged_uniform(items[sc[si]]))
+        si += 1u64
+    }
+    out
+}
+
+priv fn vk_structs_equal(a: VkStructDef, b: VkStructDef) -> bool {
+    if a.fields.len() != b.fields.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.fields.len() {
+        if a.fields[i].name != b.fields[i].name
+            || a.fields[i].type_name != b.fields[i].type_name
+            || a.fields[i].is_array != b.fields[i].is_array
+            || a.fields[i].element_count != b.fields[i].element_count
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn vk_collect_needed_structs(
+    name: str,
+    all_structs: [VkStructDef],
+    mut seen: Map<str, bool>,
+    mut order: Vec<str>,
+    depth: u32,
+) {
+    if depth > VK_MAX_STRUCT_DEPTH || seen.contains_str(name) {
+        return
+    }
+    let idx: u64 = match vk_find_struct_index(all_structs, name) {
+        .Some(i) => i,
+        .None => return,
+    }
+    seen.insert(name.clone(), true)
+    let fi: u64 = 0u64
+    while fi < all_structs[idx].fields.len() {
+        let ft: str = all_structs[idx].fields[fi].type_name.clone()
+        let ftb: [u8] = ft
+        if vk_parse_value_type(ftb) is .None {
+            vk_collect_needed_structs(ft, all_structs, mut seen, mut order, depth + 1u32)
+        }
+        fi += 1u64
+    }
+    order.push(name.clone())
+}
+
+priv fn vk_merge_stage_uniforms(
+    raw_list: [VkRawUniform],
+    refs: Map<str, bool>,
+    is_vs: bool,
+    compact_unused: bool,
+    mut merged: Vec<VkMergedUniform>,
+    mut index: Map<str, u64>,
+    mut warnings: Vec<str>,
+) -> Result<(), VkLowerError> {
+    let stage: GlslStage = if is_vs { .Vertex } else { .Fragment }
+    let i: u64 = 0u64
+    while i < raw_list.len() {
+        let used: bool = !compact_unused || refs.contains_str(raw_list[i].name)
+        if !used {
+            i += 1u64
+            continue
+        }
+        if index.get_cloned_str(raw_list[i].name) is .Some(slot) {
+            if merged[slot].ty != raw_list[i].ty
+                || merged[slot].type_name != raw_list[i].type_name
+                || merged[slot].is_array != raw_list[i].is_array
+                || merged[slot].element_count != raw_list[i].element_count
+            {
+                return .Err(vk_err(
+                    .UniformTypeMismatch,
+                    stage,
+                    raw_list[i].line,
+                    raw_list[i].name,
+                    "uniform ${raw_list[i].name} declared with incompatible types (${merged[slot].type_name} vs ${raw_list[i].type_name})",
+                ))
+            }
+            if is_vs { merged[slot].used_in_vertex = true } else { merged[slot].used_in_fragment = true }
+            if raw_list[i].default_value is .Some(dv) {
+                if merged[slot].default_value is .Some(prev) {
+                    if prev != dv {
+                        warnings.push("uniform ${raw_list[i].name} has differing default initializers; keeping ${prev}")
+                    }
+                } else {
+                    merged[slot].default_value = .Some(dv.clone())
+                }
+            }
+        } else {
+            let slot: u64 = merged.len()
+            let nm: str = raw_list[i].name.clone()
+            let pd: bool = is_per_draw_uniform(nm)
+            index.insert(nm.clone(), slot)
+            merged.push(VkMergedUniform {
+                name: move nm,
+                ty: raw_list[i].ty,
+                type_name: raw_list[i].type_name.clone(),
+                is_array: raw_list[i].is_array,
+                element_count: raw_list[i].element_count,
+                default_value: vk_clone_opt_str(raw_list[i].default_value),
+                is_per_draw: pd,
+                used_in_vertex: is_vs,
+                used_in_fragment: !is_vs,
+            })
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn vk_merge_stage_samplers(
+    raw_list: [VkRawSampler],
+    refs: Map<str, bool>,
+    is_vs: bool,
+    mut merged: Vec<VkSamplerBinding>,
+    mut index: Map<str, u64>,
+) -> Result<(), VkLowerError> {
+    let stage: GlslStage = if is_vs { .Vertex } else { .Fragment }
+    let i: u64 = 0u64
+    while i < raw_list.len() {
+        if !refs.contains_str(raw_list[i].name) {
+            i += 1u64
+            continue
+        }
+        if index.get_cloned_str(raw_list[i].name) is .Some(slot) {
+            if merged[slot].kind != raw_list[i].kind {
+                return .Err(vk_err(
+                    .SamplerTypeMismatch,
+                    stage,
+                    raw_list[i].line,
+                    raw_list[i].name,
+                    "sampler ${raw_list[i].name} declared with incompatible kinds",
+                ))
+            }
+            if raw_list[i].is_shadow { merged[slot].is_shadow = true }
+            if is_vs { merged[slot].used_in_vertex = true } else { merged[slot].used_in_fragment = true }
+        } else {
+            let slot: u64 = merged.len()
+            let nm: str = raw_list[i].name.clone()
+            index.insert(nm.clone(), slot)
+            merged.push(VkSamplerBinding {
+                name: move nm,
+                binding: 0u32,
+                kind: raw_list[i].kind,
+                is_shadow: raw_list[i].is_shadow,
+                used_in_vertex: is_vs,
+                used_in_fragment: !is_vs,
+            })
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn vk_slots_free(used: [bool], base: u32, count: u32) -> bool {
+    let k: u32 = 0u32
+    while k < count {
+        let idx: u64 = (base + k).to_u64()
+        if idx < used.len() && used[idx] {
+            return false
+        }
+        k += 1u32
+    }
+    true
+}
+
+priv fn vk_mark_slots(mut used: Vec<bool>, base: u32, count: u32) {
+    let need: u64 = (base + count).to_u64()
+    if used.len() < need {
+        used.reserve(need - used.len())
+        while used.len() < need {
+            used.push(false)
+        }
+    }
+    let k: u32 = 0u32
+    while k < count {
+        used[(base + k).to_u64()] = true
+        k += 1u32
+    }
+}
+
+priv fn vk_alloc_free_slots(mut used: Vec<bool>, count: u32) -> u32 {
+    let base: u32 = 0u32
+    while !vk_slots_free(used.view_of(), base, count) {
+        base += 1u32
+    }
+    vk_mark_slots(mut used, base, count)
+    base
+}
+
+priv fn vk_dedup_io(
+    raw_list: [VkRawIo],
+    stage: GlslStage,
+) -> Result<Vec<VkRawIo>, VkLowerError> {
+    let out: Vec<VkRawIo> = Vec.new<VkRawIo>()
+    let idx: Map<str, u64> = Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < raw_list.len() {
+        if idx.get_cloned_str(raw_list[i].name) is .Some(slot) {
+            if out[slot].type_name != raw_list[i].type_name
+                || out[slot].is_array != raw_list[i].is_array
+                || out[slot].element_count != raw_list[i].element_count
+            {
+                return .Err(vk_err(
+                    .VaryingTypeMismatch,
+                    stage,
+                    raw_list[i].line,
+                    raw_list[i].name,
+                    "duplicate interface variable ${raw_list[i].name} has conflicting type",
+                ))
+            }
+            if out[slot].explicit_loc is .None && raw_list[i].explicit_loc is .Some(l) {
+                out[slot].explicit_loc = .Some(l)
+            }
+            out[slot].is_flat = out[slot].is_flat || raw_list[i].is_flat
+            out[slot].is_noperspective = out[slot].is_noperspective || raw_list[i].is_noperspective
+            out[slot].is_centroid = out[slot].is_centroid || raw_list[i].is_centroid
+            out[slot].is_invariant = out[slot].is_invariant || raw_list[i].is_invariant
+        } else {
+            let slot: u64 = out.len()
+            idx.insert(raw_list[i].name.clone(), slot)
+            out.push(vk_clone_raw_io(raw_list[i]))
+        }
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+// ============================================================================
+// Stage 4: Code emission & token-level rewriting
+// ============================================================================
+
+priv fn vk_push_struct_decl(mut out: std.bytes.Bytes, sd: VkStructDef) {
+    out.push_str("struct ")
+    out.push_str(sd.name)
+    out.push_str(" {\n")
+    let i: u64 = 0u64
+    while i < sd.fields.len() {
+        out.push_str("    ")
+        out.push_str(sd.fields[i].type_name)
+        out.push_byte(32u8)
+        out.push_str(sd.fields[i].name)
+        if sd.fields[i].is_array {
+            out.push_byte('[')
+            out.push_u64(sd.fields[i].element_count.to_u64())
+            out.push_byte(']')
+        }
+        out.push_str(";\n")
+        i += 1u64
+    }
+    out.push_str("};\n")
+}
+
+priv fn vk_push_ubo_block(
+    mut out: std.bytes.Bytes,
+    header: str,
+    fields: [VkUniformField],
+    stage_uniform_names: Map<str, bool>,
+    stage_non_uniform_globals: Map<str, bool>,
+) {
+    out.push_str(header)
+    out.push_str(" {\n")
+    let i: u64 = 0u64
+    while i < fields.len() {
+        out.push_str("    ")
+        out.push_str(fields[i].type_name)
+        out.push_byte(32u8)
+        // Avoid colliding with a stage-local global/const/function/varying when the field is
+        // only declared as a uniform in the partner stage; binary std140 layout stays identical.
+        let collides: bool = !stage_uniform_names.contains_str(fields[i].name)
+            && stage_non_uniform_globals.contains_str(fields[i].name)
+        if collides {
+            out.push_str("marrow_ubo_pad_")
+            out.push_u64(i)
+            out.push_byte('_')
+        }
+        out.push_str(fields[i].name)
+        if fields[i].is_array {
+            out.push_byte('[')
+            out.push_u64(fields[i].element_count.to_u64())
+            out.push_byte(']')
+        }
+        out.push_str(";\n")
+        i += 1u64
+    }
+    out.push_str("};\n")
+}
+
+priv fn vk_push_shadow_helpers(mut out: std.bytes.Bytes, mask: u32) {
+    if mask == 0u32 {
+        return
+    }
+    out.push_str("float marrow_shadow_tap(sampler2D s, ivec2 c, ivec2 sz, float z) {\n")
+    out.push_str("    if (any(lessThan(c, ivec2(0))) || any(greaterThanEqual(c, sz))) { return 1.0; }\n")
+    out.push_str("    return z <= texelFetch(s, c, 0).r ? 1.0 : 0.0;\n")
+    out.push_str("}\n")
+    out.push_str("float marrow_shadow_pcf(sampler2D s, vec3 p) {\n")
+    out.push_str("    if (any(lessThan(p.xy, vec2(0.0))) || any(greaterThan(p.xy, vec2(1.0)))) { return 1.0; }\n")
+    out.push_str("    ivec2 sz = textureSize(s, 0);\n")
+    out.push_str("    vec2 tc = p.xy * vec2(sz) - vec2(0.5);\n")
+    out.push_str("    vec2 fl = floor(tc);\n")
+    out.push_str("    vec2 f = tc - fl;\n")
+    out.push_str("    ivec2 c0 = ivec2(fl);\n")
+    out.push_str("    float d00 = marrow_shadow_tap(s, c0, sz, p.z);\n")
+    out.push_str("    float d10 = marrow_shadow_tap(s, c0 + ivec2(1, 0), sz, p.z);\n")
+    out.push_str("    float d01 = marrow_shadow_tap(s, c0 + ivec2(0, 1), sz, p.z);\n")
+    out.push_str("    float d11 = marrow_shadow_tap(s, c0 + ivec2(1, 1), sz, p.z);\n")
+    out.push_str("    return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);\n")
+    out.push_str("}\n")
+    out.push_str("float marrow_shadow_pcf(sampler2D s, vec3 p, float bias) { return marrow_shadow_pcf(s, p); }\n")
+    if (mask & VK_SH_LOD) != 0u32 {
+        out.push_str("float marrow_shadow_pcf_lod(sampler2D s, vec3 p, float lod) { return marrow_shadow_pcf(s, p); }\n")
+    }
+    if (mask & VK_SH_PROJ) != 0u32 {
+        out.push_str("float marrow_shadow_pcf_proj(sampler2D s, vec4 p) { return marrow_shadow_pcf(s, p.xyz / p.w); }\n")
+        out.push_str("float marrow_shadow_pcf_proj(sampler2D s, vec4 p, float bias) { return marrow_shadow_pcf(s, p.xyz / p.w); }\n")
+    }
+    if (mask & VK_SH_PROJ_LOD) != 0u32 {
+        out.push_str("float marrow_shadow_pcf_proj_lod(sampler2D s, vec4 p, float lod) { return marrow_shadow_pcf(s, p.xyz / p.w); }\n")
+    }
+    if (mask & VK_SH_OFFSET) != 0u32 {
+        out.push_str("float marrow_shadow_pcf_offset(sampler2D s, vec3 p, ivec2 off) { return marrow_shadow_pcf(s, vec3(p.xy + vec2(off) / vec2(textureSize(s, 0)), p.z)); }\n")
+        out.push_str("float marrow_shadow_pcf_offset(sampler2D s, vec3 p, ivec2 off, float bias) { return marrow_shadow_pcf_offset(s, p, off); }\n")
+    }
+    if (mask & VK_SH_LOD_OFFSET) != 0u32 {
+        out.push_str("float marrow_shadow_pcf_lod_offset(sampler2D s, vec3 p, float lod, ivec2 off) { return marrow_shadow_pcf(s, vec3(p.xy + vec2(off) / vec2(textureSize(s, 0)), p.z)); }\n")
+    }
+    if (mask & VK_SH_PROJ_OFFSET) != 0u32 {
+        out.push_str("float marrow_shadow_pcf_proj_offset(sampler2D s, vec4 p, ivec2 off) { vec3 q = p.xyz / p.w; return marrow_shadow_pcf(s, vec3(q.xy + vec2(off) / vec2(textureSize(s, 0)), q.z)); }\n")
+        out.push_str("float marrow_shadow_pcf_proj_offset(sampler2D s, vec4 p, ivec2 off, float bias) { return marrow_shadow_pcf_proj_offset(s, p, off); }\n")
+    }
+    if (mask & VK_SH_GRAD) != 0u32 {
+        out.push_str("float marrow_shadow_pcf_grad(sampler2D s, vec3 p, vec2 dx, vec2 dy) { return marrow_shadow_pcf(s, p); }\n")
+    }
+    if (mask & VK_SH_GATHER) != 0u32 {
+        out.push_str("vec4 marrow_shadow_gather(sampler2D s, vec2 uv, float refz) {\n")
+        out.push_str("    ivec2 sz = textureSize(s, 0);\n")
+        out.push_str("    ivec2 c0 = ivec2(floor(uv * vec2(sz) - vec2(0.5)));\n")
+        out.push_str("    return vec4(marrow_shadow_tap(s, c0 + ivec2(0, 1), sz, refz), marrow_shadow_tap(s, c0 + ivec2(1, 1), sz, refz), marrow_shadow_tap(s, c0 + ivec2(1, 0), sz, refz), marrow_shadow_tap(s, c0, sz, refz));\n")
+        out.push_str("}\n")
+    }
+    if (mask & VK_SH_LEGACY) != 0u32 {
+        out.push_str("vec4 marrow_shadow2d_pcf(sampler2D s, vec3 p) { float d = marrow_shadow_pcf(s, p); return vec4(d, d, d, 1.0); }\n")
+        out.push_str("vec4 marrow_shadow2d_pcf(sampler2D s, vec3 p, float bias) { return marrow_shadow2d_pcf(s, p); }\n")
+    }
+    if (mask & VK_SH_LEGACY_LOD) != 0u32 {
+        out.push_str("vec4 marrow_shadow2d_pcf_lod(sampler2D s, vec3 p, float lod) { float d = marrow_shadow_pcf(s, p); return vec4(d, d, d, 1.0); }\n")
+    }
+    if (mask & VK_SH_LEGACY_PROJ) != 0u32 {
+        out.push_str("vec4 marrow_shadow2d_pcf_proj(sampler2D s, vec4 p) { float d = marrow_shadow_pcf(s, p.xyz / p.w); return vec4(d, d, d, 1.0); }\n")
+        out.push_str("vec4 marrow_shadow2d_pcf_proj(sampler2D s, vec4 p, float bias) { return marrow_shadow2d_pcf_proj(s, p); }\n")
+    }
+    if (mask & VK_SH_LEGACY_PROJ_LOD) != 0u32 {
+        out.push_str("vec4 marrow_shadow2d_pcf_proj_lod(sampler2D s, vec4 p, float lod) { float d = marrow_shadow_pcf(s, p.xyz / p.w); return vec4(d, d, d, 1.0); }\n")
+    }
+}
+
+/// Maps a texture/shadow sampling function name to `(replacement, helper_bit, always_shadow)`.
+priv fn vk_match_shadow_call(id: [u8]) -> Option<(str, u32, bool)> {
+    if std.bytes.eq(id, "texture") { .Some(("marrow_shadow_pcf", VK_SH_BASE, false)) }
+    else if std.bytes.eq(id, "textureLod") { .Some(("marrow_shadow_pcf_lod", VK_SH_BASE | VK_SH_LOD, false)) }
+    else if std.bytes.eq(id, "textureProj") { .Some(("marrow_shadow_pcf_proj", VK_SH_BASE | VK_SH_PROJ, false)) }
+    else if std.bytes.eq(id, "textureProjLod") { .Some(("marrow_shadow_pcf_proj_lod", VK_SH_BASE | VK_SH_PROJ_LOD, false)) }
+    else if std.bytes.eq(id, "textureOffset") { .Some(("marrow_shadow_pcf_offset", VK_SH_BASE | VK_SH_OFFSET, false)) }
+    else if std.bytes.eq(id, "textureLodOffset") { .Some(("marrow_shadow_pcf_lod_offset", VK_SH_BASE | VK_SH_LOD_OFFSET, false)) }
+    else if std.bytes.eq(id, "textureProjOffset") { .Some(("marrow_shadow_pcf_proj_offset", VK_SH_BASE | VK_SH_PROJ_OFFSET, false)) }
+    else if std.bytes.eq(id, "textureGrad") { .Some(("marrow_shadow_pcf_grad", VK_SH_BASE | VK_SH_GRAD, false)) }
+    else if std.bytes.eq(id, "textureGather") { .Some(("marrow_shadow_gather", VK_SH_BASE | VK_SH_GATHER, false)) }
+    else if std.bytes.eq(id, "shadow2D") { .Some(("marrow_shadow2d_pcf", VK_SH_BASE | VK_SH_LEGACY, true)) }
+    else if std.bytes.eq(id, "shadow2DLod") || std.bytes.eq(id, "shadow2DLodARB") {
+        .Some(("marrow_shadow2d_pcf_lod", VK_SH_BASE | VK_SH_LEGACY_LOD, true))
+    } else if std.bytes.eq(id, "shadow2DProj") {
+        .Some(("marrow_shadow2d_pcf_proj", VK_SH_BASE | VK_SH_LEGACY_PROJ, true))
+    } else if std.bytes.eq(id, "shadow2DProjLod") || std.bytes.eq(id, "shadow2DProjLodARB") {
+        .Some(("marrow_shadow2d_pcf_proj_lod", VK_SH_BASE | VK_SH_LEGACY_PROJ_LOD, true))
+    } else {
+        .None
+    }
+}
+
+priv fn vk_first_arg_is_shadow(
+    raw: [u8],
+    after_id: u64,
+    end: u64,
+    stage_shadows: Map<str, bool>,
+    fn_shadows: [str],
+    fn_non_shadows: [str],
+) -> bool {
+    let lp: u64 = vk_skip_ws(raw, after_id, end)
+    if lp >= end || raw[lp] != '(' {
+        return false
+    }
+    let as_: u64 = vk_skip_ws(raw, lp + 1u64, end)
+    let ae: u64 = scan_ident_end(raw, as_, end)
+    if ae == as_ {
+        return false
+    }
+    let ac: u64 = vk_skip_ws(raw, ae, end)
+    if ac >= end || raw[ac] != ',' {
+        return false
+    }
+    let arg: str = raw_to_str(raw[as_..ae])
+    let i: u64 = 0u64
+    while i < fn_shadows.len() {
+        if fn_shadows[i] == arg { return true }
+        i += 1u64
+    }
+    i = 0u64
+    while i < fn_non_shadows.len() {
+        if fn_non_shadows[i] == arg { return false }
+        i += 1u64
+    }
+    stage_shadows.contains_str(arg)
+}
+
+priv fn vk_extract_fn_sampler_params(
+    raw: [u8],
+    lp: u64,
+    rp: u64,
+    mut fn_shadows: Vec<str>,
+    mut fn_non_shadows: Vec<str>,
+) {
+    fn_shadows.clear()
+    fn_non_shadows.clear()
+    let p: u64 = lp + 1u64
+    while p < rp {
+        let ps: u64 = p
+        let pd: u32 = 0u32
+        while p < rp {
+            let c: u8 = raw[p]
+            if c == '(' { pd += 1u32 }
+            else if c == ')' && pd > 0u32 { pd -= 1u32 }
+            else if c == ',' && pd == 0u32 { break }
+            p += 1u64
+        }
+        let pe: u64 = p
+        let q: u64 = ps
+        let saw_shadow: bool = false
+        let saw_plain: bool = false
+        let last_id: str = ""
+        while q < pe {
+            q = vk_skip_ws(raw, q, pe)
+            if q >= pe { break }
+            if raw[q] == '[' {
+                if vk_find_matching(raw, q, pe, '[', ']') is .Some(kb) {
+                    q = kb + 1u64
+                    continue
+                }
+                break
+            }
+            let ie: u64 = scan_ident_end(raw, q, pe)
+            if ie == q {
+                q += 1u64
+                continue
+            }
+            let tok: [u8] = raw[q..ie]
+            if std.bytes.eq(tok, "sampler2DShadow") {
+                saw_shadow = true
+            } else if std.bytes.eq(tok, "sampler2D") || std.bytes.eq(tok, "isampler2D") || std.bytes.eq(tok, "usampler2D") {
+                saw_plain = true
+            } else if !std.bytes.eq(tok, "in") && !std.bytes.eq(tok, "out") && !std.bytes.eq(tok, "inout")
+                && !std.bytes.eq(tok, "const") && !vk_is_precision_qual(tok)
+            {
+                last_id = raw_to_str(tok)
+            }
+            q = ie
+        }
+        if !last_id.is_empty() {
+            if saw_shadow {
+                fn_shadows.push(move last_id)
+            } else if saw_plain {
+                fn_non_shadows.push(move last_id)
+            }
+        }
+        if p < rp && raw[p] == ',' {
+            p += 1u64
+        }
+    }
+}
+
+/// Extracts `(erased_sig, param_count, shadow_param_mask)` from a function parameter list `raw[lp..=rp]`.
+/// `sampler2DShadow` is erased to `sampler2D` in `erased_sig` while setting bit `k` of `shadow_param_mask`.
+priv fn vk_extract_fn_sig(raw: [u8], lp: u64, rp: u64) -> (str, u32, u64) {
+    let inner: [u8] = std.bytes.trim_ascii(raw[lp + 1u64..rp])
+    if inner.len() == 0u64 || std.bytes.eq(inner, "void") {
+        return ("", 0u32, 0u64)
+    }
+    let sig: std.bytes.Bytes = std.bytes.Bytes.new()
+    let p: u64 = lp + 1u64
+    let idx: u32 = 0u32
+    let mask: u64 = 0u64
+    while p < rp {
+        let ps: u64 = p
+        let pd: u32 = 0u32
+        while p < rp {
+            let c: u8 = raw[p]
+            if c == '(' { pd += 1u32 }
+            else if c == ')' && pd > 0u32 { pd -= 1u32 }
+            else if c == ',' && pd == 0u32 { break }
+            p += 1u64
+        }
+        let pe: u64 = p
+        let q: u64 = ps
+        let ty: str = ""
+        let has_arr: bool = false
+        while q < pe {
+            q = vk_skip_ws(raw, q, pe)
+            if q >= pe { break }
+            if raw[q] == '[' {
+                has_arr = true
+                if vk_find_matching(raw, q, pe, '[', ']') is .Some(kb) {
+                    q = kb + 1u64
+                    continue
+                }
+                break
+            }
+            let ie: u64 = scan_ident_end(raw, q, pe)
+            if ie == q {
+                q += 1u64
+                continue
+            }
+            let tok: [u8] = raw[q..ie]
+            if ty.is_empty() {
+                if !std.bytes.eq(tok, "in") && !std.bytes.eq(tok, "out") && !std.bytes.eq(tok, "inout")
+                    && !std.bytes.eq(tok, "const") && !std.bytes.eq(tok, "precise")
+                    && !vk_is_precision_qual(tok) && !vk_is_memory_qual(tok)
+                {
+                    if std.bytes.eq(tok, "sampler2DShadow") {
+                        ty = "sampler2D"
+                        if idx < 64u32 {
+                            mask = mask | (1u64 << idx.to_u64())
+                        }
+                    } else {
+                        ty = vk_canonical_type_name(tok)
+                    }
+                }
+            }
+            q = ie
+        }
+        if idx > 0u32 {
+            sig.push_byte(',')
+        }
+        sig.push_str(ty)
+        if has_arr {
+            sig.push_str("[]")
+        }
+        idx += 1u32
+        if p < rp && raw[p] == ',' {
+            p += 1u64
+        }
+    }
+    (bytes_buf_to_str(sig), idx, mask)
+}
+
+/// Identifies user functions whose `sampler2DShadow` overload collides with a distinct overload
+/// (typically `sampler2D`) once `sampler2DShadow` is erased to `sampler2D`.
+priv fn vk_compute_shadow_overloads(sigs: [VkFnSig]) -> Vec<VkShadowOverload> {
+    let out: Vec<VkShadowOverload> = Vec.new<VkShadowOverload>()
+    let i: u64 = 0u64
+    while i < sigs.len() {
+        if sigs[i].shadow_mask != 0u64 {
+            let collides: bool = false
+            let j: u64 = 0u64
+            while j < sigs.len() {
+                if i != j
+                    && sigs[j].name == sigs[i].name
+                    && sigs[j].erased_sig == sigs[i].erased_sig
+                    && sigs[j].shadow_mask != sigs[i].shadow_mask
+                {
+                    collides = true
+                    break
+                }
+                j += 1u64
+            }
+            if collides {
+                let dup: bool = false
+                let k: u64 = 0u64
+                while k < out.len() {
+                    if out[k].name == sigs[i].name
+                        && out[k].param_count == sigs[i].param_count
+                        && out[k].shadow_mask == sigs[i].shadow_mask
+                    {
+                        dup = true
+                        break
+                    }
+                    k += 1u64
+                }
+                if !dup {
+                    let mangled: str = "${sigs[i].name}_marrow_sh${sigs[i].shadow_mask}"
+                    out.push(VkShadowOverload {
+                        name: sigs[i].name.clone(),
+                        param_count: sigs[i].param_count,
+                        shadow_mask: sigs[i].shadow_mask,
+                        mangled: move mangled,
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn vk_has_shadow_overload_name(overloads: [VkShadowOverload], id: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < overloads.len() {
+        if std.bytes.eq(id, overloads[i].name) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn vk_lookup_shadow_overload(
+    overloads: [VkShadowOverload],
+    id: [u8],
+    param_count: u32,
+    mask: u64,
+) -> Option<str> {
+    if mask == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < overloads.len() {
+        if overloads[i].param_count == param_count
+            && overloads[i].shadow_mask == mask
+            && std.bytes.eq(id, overloads[i].name)
+        {
+            return .Some(overloads[i].mangled.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn vk_is_shadow_ident(
+    arg: str,
+    stage_shadows: Map<str, bool>,
+    fn_shadows: [str],
+    fn_non_shadows: [str],
+) -> bool {
+    let i: u64 = 0u64
+    while i < fn_shadows.len() {
+        if fn_shadows[i] == arg { return true }
+        i += 1u64
+    }
+    i = 0u64
+    while i < fn_non_shadows.len() {
+        if fn_non_shadows[i] == arg { return false }
+        i += 1u64
+    }
+    stage_shadows.contains_str(arg)
+}
+
+/// Computes `(arg_count, shadow_arg_mask)` for a call expression `raw[lp..=rp]`.
+priv fn vk_call_shadow_arg_mask(
+    raw: [u8],
+    lp: u64,
+    rp: u64,
+    stage_shadows: Map<str, bool>,
+    fn_shadows: [str],
+    fn_non_shadows: [str],
+) -> (u32, u64) {
+    let inner: [u8] = std.bytes.trim_ascii(raw[lp + 1u64..rp])
+    if inner.len() == 0u64 {
+        return (0u32, 0u64)
+    }
+    let p: u64 = lp + 1u64
+    let idx: u32 = 0u32
+    let mask: u64 = 0u64
+    while p < rp {
+        let as_: u64 = p
+        let pd: u32 = 0u32
+        let kd: u32 = 0u32
+        while p < rp {
+            let c: u8 = raw[p]
+            if c == '(' { pd += 1u32 }
+            else if c == ')' && pd > 0u32 { pd -= 1u32 }
+            else if c == '[' { kd += 1u32 }
+            else if c == ']' && kd > 0u32 { kd -= 1u32 }
+            else if c == ',' && pd == 0u32 && kd == 0u32 { break }
+            p += 1u64
+        }
+        let arg_trim: [u8] = std.bytes.trim_ascii(raw[as_..p])
+        if arg_trim.len() > 0u64 && scan_ident_end(arg_trim, 0u64, arg_trim.len()) == arg_trim.len() {
+            let arg_s: str = raw_to_str(arg_trim)
+            if idx < 64u32 && vk_is_shadow_ident(arg_s, stage_shadows, fn_shadows, fn_non_shadows) {
+                mask = mask | (1u64 << idx.to_u64())
+            }
+        }
+        idx += 1u32
+        if p < rp && raw[p] == ',' {
+            p += 1u64
+        }
+    }
+    (idx, mask)
+}
+
+priv fn vk_rewrite_directive_line(
+    raw: [u8],
+    start: u64,
+    end: u64,
+    stage: GlslStage,
+    stage_shadows: Map<str, bool>,
+    shadow_overloads: [VkShadowOverload],
+    int_env: Map<str, str>,
+    mut shadow_mask: u32,
+    mut out: std.bytes.Bytes,
+) {
+    let kw_s: u64 = skip_hspace(raw, start + 1u64, end)
+    let kw_e: u64 = scan_ident_end(raw, kw_s, end)
+    if !std.bytes.eq(raw[kw_s..kw_e], "define") {
+        out.push_bytes(raw[start..end])
+        return
+    }
+    let ns: u64 = skip_hspace(raw, kw_e, end)
+    let ne: u64 = scan_ident_end(raw, ns, end)
+    let body_s: u64 = if ne < end && raw[ne] == '(' {
+        let rp: u64 = std.bytes.find_byte(raw, ne + 1u64, end, ')')
+        if rp < end { rp + 1u64 } else { end }
+    } else {
+        ne
+    }
+    out.push_bytes(raw[start..body_s])
+    let empty: Vec<str> = Vec.new<str>()
+    let p: u64 = body_s
+    let prev_dot: bool = false
+    while p < end {
+        let c: u8 = raw[p]
+        if is_ident_start(c) {
+            let ie: u64 = scan_ident_end(raw, p, end)
+            let id: [u8] = raw[p..ie]
+            if !prev_dot && std.bytes.eq(id, "gl_VertexID") {
+                out.push_str("gl_VertexIndex")
+            } else if !prev_dot && std.bytes.eq(id, "gl_InstanceID") {
+                out.push_str("gl_InstanceIndex")
+            } else if !prev_dot && std.bytes.eq(id, "texelFetch2D") {
+                out.push_str("texelFetch")
+            } else if !prev_dot && std.bytes.eq(id, "sampler2DShadow") {
+                out.push_str("sampler2D")
+            } else if !prev_dot && stage is .Fragment && std.bytes.eq(id, "gl_FragColor") {
+                out.push_str("marrow_frag0")
+            } else if !prev_dot && stage is .Fragment && std.bytes.eq(id, "gl_FragData") {
+                let lb: u64 = vk_skip_ws(raw, ie, end)
+                if lb < end && raw[lb] == '[' {
+                    if vk_find_matching(raw, lb, end, '[', ']') is .Some(rb) {
+                        if vk_eval_int_const(raw_to_str(raw[lb + 1u64..rb]), int_env) is .Some(iv) && iv >= 0i64 {
+                            out.push_str("marrow_frag")
+                            out.push_u64(iv.to_u64())
+                            p = rb + 1u64
+                            prev_dot = false
+                            continue
+                        }
+                    }
+                }
+                out.push_bytes(id)
+            } else if !prev_dot && vk_match_shadow_call(id) is .Some((rep, bit, always_sh)) {
+                let lp: u64 = vk_skip_ws(raw, ie, end)
+                if lp < end && raw[lp] == '('
+                    && (always_sh || vk_first_arg_is_shadow(raw, ie, end, stage_shadows, empty.view_of(), empty.view_of()))
+                {
+                    out.push_str(rep)
+                    shadow_mask = shadow_mask | bit
+                } else {
+                    out.push_bytes(id)
+                }
+            } else if !prev_dot && !shadow_overloads.is_empty() && vk_has_shadow_overload_name(shadow_overloads, id) {
+                let lp: u64 = vk_skip_ws(raw, ie, end)
+                let emitted: bool = false
+                if lp < end && raw[lp] == '(' {
+                    if vk_find_matching(raw, lp, end, '(', ')') is .Some(rp) {
+                        let (acnt, amask): (u32, u64) = vk_call_shadow_arg_mask(
+                            raw, lp, rp, stage_shadows, empty.view_of(), empty.view_of(),
+                        )
+                        if vk_lookup_shadow_overload(shadow_overloads, id, acnt, amask) is .Some(mangled) {
+                            out.push_str(mangled)
+                            emitted = true
+                        }
+                    }
+                }
+                if !emitted {
+                    out.push_bytes(id)
+                }
+            } else {
+                out.push_bytes(id)
+            }
+            prev_dot = false
+            p = ie
+        } else if c >= 48u8 && c <= 57u8 {
+            let s: u64 = p
+            p += 1u64
+            while p < end && (is_ident_cont(raw[p]) || raw[p] == '.') {
+                p += 1u64
+            }
+            out.push_bytes(raw[s..p])
+            prev_dot = false
+        } else {
+            out.push_byte(c)
+            if !is_ws(c) {
+                prev_dot = c == '.'
+            }
+            p += 1u64
+        }
+    }
+}
+
+priv fn vk_rewrite_body(
+    parsed: VkParsedStage,
+    stage: GlslStage,
+    edits: [VkEdit],
+    wrap_main: bool,
+    user_main_name: str,
+    mut shadow_mask: u32,
+    mut renamed_main: bool,
+) -> std.bytes.Bytes {
+    let raw: [u8] = parsed.source
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 256u64)
+    let p: u64 = 0u64
+    let ei: u64 = 0u64
+    let brace_depth: u32 = 0u32
+    let paren_depth: u32 = 0u32
+    let prev_dot: bool = false
+    let prev_was_void: bool = false
+    let fn_shadows: Vec<str> = Vec.new<str>()
+    let fn_non_shadows: Vec<str> = Vec.new<str>()
+    let pending_fn_params: bool = false
+
+    while p < n {
+        while ei < edits.len() && edits[ei].end <= p && edits[ei].start < p {
+            ei += 1u64
+        }
+        if ei < edits.len() && p == edits[ei].start {
+            let rep: str = edits[ei].replacement.clone()
+            let eend: u64 = edits[ei].end
+            ei += 1u64
+            if !rep.is_empty() {
+                out.push_str(rep)
+            } else if eend < n && raw[eend] == 10u8 && (out.len() == 0u64 || out.byte(out.len() - 1u64) == 10u8) {
+                // Swallow the trailing newline of a fully removed declaration line.
+                p = eend + 1u64
+                prev_dot = false
+                prev_was_void = false
+                continue
+            }
+            p = eend
+            prev_dot = false
+            prev_was_void = false
+            continue
+        }
+
+        if raw[p] == '#' && vk_is_at_line_start(raw, p) {
+            let nl: u64 = vk_skip_directive_line(raw, p, n)
+            vk_rewrite_directive_line(
+                raw, p, nl, stage, parsed.shadow_names, parsed.shadow_overloads.view_of(),
+                parsed.int_env, mut shadow_mask, mut out,
+            )
+            p = nl
+            prev_dot = false
+            continue
+        }
+
+        let c: u8 = raw[p]
+        if is_ident_start(c) {
+            let ie: u64 = scan_ident_end(raw, p, n)
+            let id: [u8] = raw[p..ie]
+            let is_void_tok: bool = std.bytes.eq(id, "void")
+
+            if !prev_dot && wrap_main && brace_depth == 0u32 && paren_depth == 0u32
+                && prev_was_void && std.bytes.eq(id, "main")
+            {
+                let lp: u64 = vk_skip_ws(raw, ie, n)
+                if lp < n && raw[lp] == '(' {
+                    if vk_find_matching(raw, lp, n, '(', ')') is .Some(rp) {
+                        let inner: [u8] = std.bytes.trim_ascii(raw[lp + 1u64..rp])
+                        if inner.len() == 0u64 || std.bytes.eq(inner, "void") {
+                            let after_rp: u64 = vk_skip_ws(raw, rp + 1u64, n)
+                            if after_rp < n && raw[after_rp] == '{' {
+                                renamed_main = true
+                            }
+                            out.push_str(user_main_name)
+                            p = ie
+                            prev_dot = false
+                            prev_was_void = false
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // Detect top-level function parameter list for lexical `sampler2DShadow` tracking.
+            if !prev_dot && brace_depth == 0u32 && paren_depth == 0u32 {
+                let lp: u64 = vk_skip_ws(raw, ie, n)
+                if lp < n && raw[lp] == '(' {
+                    if vk_find_matching(raw, lp, n, '(', ')') is .Some(rp) {
+                        let after_rp: u64 = vk_skip_ws(raw, rp + 1u64, n)
+                        if after_rp < n && raw[after_rp] == '{' {
+                            vk_extract_fn_sampler_params(raw, lp, rp, mut fn_shadows, mut fn_non_shadows)
+                            pending_fn_params = true
+                        }
+                    }
+                }
+            }
+
+            if !prev_dot && std.bytes.eq(id, "gl_VertexID") {
+                out.push_str("gl_VertexIndex")
+            } else if !prev_dot && std.bytes.eq(id, "gl_InstanceID") {
+                out.push_str("gl_InstanceIndex")
+            } else if !prev_dot && std.bytes.eq(id, "texelFetch2D") {
+                out.push_str("texelFetch")
+            } else if !prev_dot && std.bytes.eq(id, "sampler2DShadow") {
+                out.push_str("sampler2D")
+            } else if !prev_dot && stage is .Fragment && std.bytes.eq(id, "gl_FragColor") {
+                out.push_str("marrow_frag0")
+            } else if !prev_dot && stage is .Fragment && std.bytes.eq(id, "gl_FragData") {
+                let lb: u64 = vk_skip_ws(raw, ie, n)
+                if lb < n && raw[lb] == '[' {
+                    if vk_find_matching(raw, lb, n, '[', ']') is .Some(rb) {
+                        if vk_eval_int_const(raw_to_str(raw[lb + 1u64..rb]), parsed.int_env) is .Some(iv) && iv >= 0i64 {
+                            out.push_str("marrow_frag")
+                            out.push_u64(iv.to_u64())
+                            p = rb + 1u64
+                            prev_dot = false
+                            prev_was_void = false
+                            continue
+                        }
+                    }
+                }
+                out.push_bytes(id)
+            } else if !prev_dot && vk_match_shadow_call(id) is .Some((rep, bit, always_sh)) {
+                let lp: u64 = vk_skip_ws(raw, ie, n)
+                if lp < n && raw[lp] == '('
+                    && (always_sh || vk_first_arg_is_shadow(
+                        raw, ie, n, parsed.shadow_names, fn_shadows.view_of(), fn_non_shadows.view_of(),
+                    ))
+                {
+                    out.push_str(rep)
+                    shadow_mask = shadow_mask | bit
+                } else {
+                    out.push_bytes(id)
+                }
+            } else if !prev_dot && !parsed.shadow_overloads.is_empty()
+                && vk_has_shadow_overload_name(parsed.shadow_overloads.view_of(), id)
+            {
+                let lp: u64 = vk_skip_ws(raw, ie, n)
+                let emitted: bool = false
+                if lp < n && raw[lp] == '(' {
+                    if vk_find_matching(raw, lp, n, '(', ')') is .Some(rp) {
+                        if brace_depth == 0u32 && paren_depth == 0u32 {
+                            let (_, dcnt, dmask): (str, u32, u64) = vk_extract_fn_sig(raw, lp, rp)
+                            if dmask != 0u64 {
+                                if vk_lookup_shadow_overload(parsed.shadow_overloads.view_of(), id, dcnt, dmask) is .Some(mangled) {
+                                    out.push_str(mangled)
+                                    emitted = true
+                                }
+                            }
+                        }
+                        if !emitted {
+                            let (acnt, amask): (u32, u64) = vk_call_shadow_arg_mask(
+                                raw, lp, rp, parsed.shadow_names, fn_shadows.view_of(), fn_non_shadows.view_of(),
+                            )
+                            if vk_lookup_shadow_overload(parsed.shadow_overloads.view_of(), id, acnt, amask) is .Some(mangled) {
+                                out.push_str(mangled)
+                                emitted = true
+                            }
+                        }
+                    }
+                }
+                if !emitted {
+                    out.push_bytes(id)
+                }
+            } else {
+                out.push_bytes(id)
+            }
+
+            prev_dot = false
+            prev_was_void = is_void_tok && brace_depth == 0u32 && paren_depth == 0u32
+            p = ie
+        } else if c >= 48u8 && c <= 57u8 {
+            let s: u64 = p
+            p += 1u64
+            while p < n && (is_ident_cont(raw[p]) || raw[p] == '.') {
+                p += 1u64
+            }
+            out.push_bytes(raw[s..p])
+            prev_dot = false
+            prev_was_void = false
+        } else {
+            if c == '(' {
+                paren_depth += 1u32
+            } else if c == ')' && paren_depth > 0u32 {
+                paren_depth -= 1u32
+            } else if c == '{' {
+                brace_depth += 1u32
+                if brace_depth == 1u32 {
+                    pending_fn_params = false
+                }
+            } else if c == '}' && brace_depth > 0u32 {
+                brace_depth -= 1u32
+                if brace_depth == 0u32 {
+                    fn_shadows.clear()
+                    fn_non_shadows.clear()
+                    pending_fn_params = false
+                }
+            } else if c == ';' && brace_depth == 0u32 && paren_depth == 0u32 && pending_fn_params {
+                fn_shadows.clear()
+                fn_non_shadows.clear()
+                pending_fn_params = false
+            }
+            out.push_byte(c)
+            if !is_ws(c) {
+                prev_dot = c == '.'
+                prev_was_void = false
+            }
+            p += 1u64
+        }
+    }
+    out
+}
+
+priv fn vk_build_stage_edits(
+    parsed: VkParsedStage,
+    hoisted_structs: Map<str, bool>,
+    extra_ubos: [VkExtraUboBinding],
+) -> Vec<VkEdit> {
+    let edits: Vec<VkEdit> = Vec.with_capacity<VkEdit>(
+        parsed.removed_spans.len() + parsed.structs.len() + parsed.extra_ubos.len(),
+    )
+    let i: u64 = 0u64
+    while i < parsed.removed_spans.len() {
+        edits.push(VkEdit {
+            start: parsed.removed_spans[i].start,
+            end: parsed.removed_spans[i].end,
+            replacement: "",
+        })
+        i += 1u64
+    }
+    i = 0u64
+    while i < parsed.structs.len() {
+        if hoisted_structs.contains_str(parsed.structs[i].name)
+            && parsed.structs[i].decl_end > parsed.structs[i].decl_start
+        {
+            if parsed.structs[i].has_trailing_decls {
+                edits.push(VkEdit {
+                    start: parsed.structs[i].decl_start,
+                    end: parsed.structs[i].body_end,
+                    replacement: parsed.structs[i].name.clone(),
+                })
+            } else {
+                edits.push(VkEdit {
+                    start: parsed.structs[i].decl_start,
+                    end: parsed.structs[i].decl_end,
+                    replacement: "",
+                })
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < parsed.extra_ubos.len() {
+        let binding: u32 = 0u32
+        let found: bool = false
+        let j: u64 = 0u64
+        while j < extra_ubos.len() {
+            if extra_ubos[j].name == parsed.extra_ubos[i].name {
+                binding = extra_ubos[j].binding
+                found = true
+                break
+            }
+            j += 1u64
+        }
+        if found {
+            edits.push(VkEdit {
+                start: parsed.extra_ubos[i].header_start,
+                end: parsed.extra_ubos[i].uniform_kw_start,
+                replacement: "layout(set = 0, binding = ${binding}, std140) ",
+            })
+        }
+        i += 1u64
+    }
+    vk_sort_edits(mut edits)
+    edits
+}
+
+priv fn vk_push_seeded_defines(
+    mut out: std.bytes.Bytes,
+    seed_env: Map<str, str>,
+    refs: Map<str, bool>,
+) {
+    let keys: [str] = seed_env.keys_view()
+    let vals: [str] = seed_env.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: str = keys[i]
+        let v: str = vals[i]
+        if !vk_is_reserved_pp_macro(k) && v != PROFILE_OPT_DISABLED && refs.contains_str(k) {
+            out.push_str("#define ")
+            out.push_str(k)
+            if !v.is_empty() {
+                out.push_byte(32u8)
+                out.push_str(v)
+            }
+            out.push_byte(10u8)
+        }
+        i += 1u64
+    }
+}
+
+priv fn vk_push_io_decl(
+    mut out: std.bytes.Bytes,
+    loc: u32,
+    is_invariant: bool,
+    is_flat: bool,
+    is_nopersp: bool,
+    is_centroid: bool,
+    dir: str,
+    type_name: str,
+    name: str,
+    is_array: bool,
+    element_count: u32,
+) {
+    out.push_str("layout(location = ")
+    out.push_u64(loc.to_u64())
+    out.push_str(") ")
+    if is_invariant { out.push_str("invariant ") }
+    if is_flat { out.push_str("flat ") }
+    else if is_nopersp { out.push_str("noperspective ") }
+    if is_centroid && !is_flat { out.push_str("centroid ") }
+    out.push_str(dir)
+    out.push_byte(32u8)
+    out.push_str(type_name)
+    out.push_byte(32u8)
+    out.push_str(name)
+    if is_array {
+        out.push_byte('[')
+        out.push_u64(element_count.to_u64())
+        out.push_byte(']')
+    }
+    out.push_str(";\n")
+}
+
+// ============================================================================
+// Public entry points
+// ============================================================================
+
+/// Lowers a paired vertex and fragment shader (typically output from `upgrade_to_core*`) into
+/// Vulkan GLSL 450 suitable for `glslc --target-env=vulkan1.0`, `spirv-val`, Renderpearl's
+/// `PipelineValidator`, and `spirv-cross --msl --msl-version 30000 --msl-decoration-binding`.
+pub fn lower_program_vulkan450(
+    vertex_src: str,
+    fragment_src: str,
+    opts: VkLowerOpts,
+) -> Result<VkLoweredProgram, VkLowerError> {
+    let empty_env: Map<str, str> = Map.new<str, str>()
+    lower_program_vulkan450_with_env(vertex_src, fragment_src, opts, empty_env)
+}
+
+/// Lowers a paired vertex and fragment shader into Vulkan GLSL 450, seeding preprocessor
+/// evaluation with `macro_env` before applying `opts.extra_defines` and built-in `MC_*` defaults.
+pub fn lower_program_vulkan450_with_env(
+    vertex_src: str,
+    fragment_src: str,
+    opts: VkLowerOpts,
+    macro_env: Map<str, str>,
+) -> Result<VkLoweredProgram, VkLowerError> {
+    let warnings: Vec<str> = Vec.new<str>()
+    let seed_env: Map<str, str> = vk_build_seed_env(opts, macro_env)
+
+    // 1. Preprocess both stages (strip comments, evaluate #if/#ifdef/#elif/#else/#endif, keep #define/#undef).
+    let vs_pp: VkPreprocStage = match vk_preprocess_stage(vertex_src, .Vertex, seed_env, opts, mut warnings) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(move e),
+    }
+    let fs_pp: VkPreprocStage = match vk_preprocess_stage(fragment_src, .Fragment, seed_env, opts, mut warnings) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(move e),
+    }
+
+    // 2. Parse top-level declarations and collect active identifier references.
+    let vs: VkParsedStage = match vk_parse_stage(move vs_pp, .Vertex, opts.max_color_attachments) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(move e),
+    }
+    let fs: VkParsedStage = match vk_parse_stage(move fs_pp, .Fragment, opts.max_color_attachments) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(move e),
+    }
+
+    // 3. Merge struct definitions across VS and FS (checking compatibility on shared names).
+    let all_structs: Vec<VkStructDef> = Vec.new<VkStructDef>()
+    let si: u64 = 0u64
+    while si < vs.structs.len() {
+        if vk_find_struct_index(all_structs.view_of(), vs.structs[si].name) is .None {
+            all_structs.push(vk_clone_struct_def(vs.structs[si]))
+        }
+        si += 1u64
+    }
+    si = 0u64
+    while si < fs.structs.len() {
+        if vk_find_struct_index(all_structs.view_of(), fs.structs[si].name) is .Some(prev) {
+            if !vk_structs_equal(all_structs[prev], fs.structs[si]) {
+                // Only fatal if referenced by a shared UBO; checked below when collecting hoisted structs.
+                warnings.push("struct ${fs.structs[si].name} differs between vertex and fragment stages")
+            }
+        } else {
+            all_structs.push(vk_clone_struct_def(fs.structs[si]))
+        }
+        si += 1u64
+    }
+
+    // 4. Merge and deduplicate non-opaque uniforms across VS and FS.
+    let merged_u: Vec<VkMergedUniform> = Vec.new<VkMergedUniform>()
+    let u_index: Map<str, u64> = Map.new<str, u64>()
+    if vk_merge_stage_uniforms(vs.uniforms.view_of(), vs.refs, true, opts.compact_unused_uniforms, mut merged_u, mut u_index, mut warnings) is .Err(e) {
+        return .Err(move e)
+    }
+    if vk_merge_stage_uniforms(fs.uniforms.view_of(), fs.refs, false, opts.compact_unused_uniforms, mut merged_u, mut u_index, mut warnings) is .Err(e) {
+        return .Err(move e)
+    }
+
+    let frame_raw: Vec<VkMergedUniform> = Vec.new<VkMergedUniform>()
+    let draw_raw: Vec<VkMergedUniform> = Vec.new<VkMergedUniform>()
+    let ui: u64 = 0u64
+    while ui < merged_u.len() {
+        if opts.draw_uniform_mode != .SingleUbo && merged_u[ui].is_per_draw {
+            draw_raw.push(vk_clone_merged_uniform(merged_u[ui]))
+        } else {
+            frame_raw.push(vk_clone_merged_uniform(merged_u[ui]))
+        }
+        ui += 1u64
+    }
+    let draw_ordered: Vec<VkMergedUniform> = if opts.draw_uniform_mode == .PushConstantOrDrawUbo && draw_raw.len() > 1u64 {
+        vk_order_draw_uniforms_tight(draw_raw.view_of())
+    } else {
+        move draw_raw
+    }
+
+    let (fields, ubo_bytes): (Vec<VkUniformField>, u32) = match vk_pack_std140_fields(frame_raw.view_of(), all_structs.view_of()) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(move e),
+    }
+    let (draw_fields, draw_bytes): (Vec<VkUniformField>, u32) = match vk_pack_std140_fields(draw_ordered.view_of(), all_structs.view_of()) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(move e),
+    }
+
+    let ubo_in_vs: bool = false
+    let ubo_in_fs: bool = false
+    ui = 0u64
+    while ui < fields.len() {
+        if fields[ui].used_in_vertex { ubo_in_vs = true }
+        if fields[ui].used_in_fragment { ubo_in_fs = true }
+        ui += 1u64
+    }
+    let draw_in_vs: bool = false
+    let draw_in_fs: bool = false
+    ui = 0u64
+    while ui < draw_fields.len() {
+        if draw_fields[ui].used_in_vertex { draw_in_vs = true }
+        if draw_fields[ui].used_in_fragment { draw_in_fs = true }
+        ui += 1u64
+    }
+
+    // Collect structs transitively referenced by emitted uniform blocks.
+    let hoisted_seen: Map<str, bool> = Map.new<str, bool>()
+    let hoisted_order: Vec<str> = Vec.new<str>()
+    ui = 0u64
+    while ui < fields.len() {
+        if fields[ui].ty == .Struct {
+            vk_collect_needed_structs(fields[ui].type_name, all_structs.view_of(), mut hoisted_seen, mut hoisted_order, 0u32)
+        }
+        ui += 1u64
+    }
+    ui = 0u64
+    while ui < draw_fields.len() {
+        if draw_fields[ui].ty == .Struct {
+            vk_collect_needed_structs(draw_fields[ui].type_name, all_structs.view_of(), mut hoisted_seen, mut hoisted_order, 0u32)
+        }
+        ui += 1u64
+    }
+    // Verify any hoisted struct defined in both VS and FS matches identically.
+    let hi: u64 = 0u64
+    while hi < hoisted_order.len() {
+        let sn: str = hoisted_order[hi]
+        if vk_find_struct_index(vs.structs.view_of(), sn) is .Some(vi) {
+            if vk_find_struct_index(fs.structs.view_of(), sn) is .Some(fi) {
+                if !vk_structs_equal(vs.structs[vi], fs.structs[fi]) {
+                    return .Err(vk_err(
+                        .UniformTypeMismatch,
+                        .Fragment,
+                        fs.structs[fi].line,
+                        sn,
+                        "uniform struct ${sn} has incompatible definitions in vertex and fragment stages",
+                    ))
+                }
+            }
+        }
+        hi += 1u64
+    }
+
+    // 5. Assign consecutive `set = 0` descriptor bindings: UBO(s) first, then extra UBOs, then samplers.
+    let next_binding: u32 = 0u32
+    let ubo_binding: Option<u32> = if !fields.is_empty() {
+        let b: u32 = next_binding
+        next_binding += 1u32
+        .Some(b)
+    } else {
+        .None
+    }
+
+    let draw_ubo_binding: Option<u32> = .None
+    let draw_ubo_bytes: u32 = 0u32
+    let push_constant_bytes: u32 = 0u32
+    if !draw_fields.is_empty() {
+        if opts.draw_uniform_mode == .PushConstantOrDrawUbo && draw_bytes <= VK_MAX_PUSH_CONSTANT_BYTES {
+            push_constant_bytes = draw_bytes
+        } else {
+            draw_ubo_binding = .Some(next_binding)
+            draw_ubo_bytes = draw_bytes
+            next_binding += 1u32
+        }
+    }
+
+    let extra_ubos: Vec<VkExtraUboBinding> = Vec.new<VkExtraUboBinding>()
+    let eu_idx: Map<str, u64> = Map.new<str, u64>()
+    let eui: u64 = 0u64
+    while eui < vs.extra_ubos.len() {
+        let nm: str = vs.extra_ubos[eui].name.clone()
+        if eu_idx.get_cloned_str(nm) is .Some(slot) {
+            extra_ubos[slot].used_in_vertex = true
+        } else {
+            eu_idx.insert(nm.clone(), extra_ubos.len())
+            extra_ubos.push(VkExtraUboBinding {
+                name: move nm,
+                binding: next_binding,
+                used_in_vertex: true,
+                used_in_fragment: false,
+            })
+            next_binding += 1u32
+        }
+        eui += 1u64
+    }
+    eui = 0u64
+    while eui < fs.extra_ubos.len() {
+        let nm: str = fs.extra_ubos[eui].name.clone()
+        if eu_idx.get_cloned_str(nm) is .Some(slot) {
+            extra_ubos[slot].used_in_fragment = true
+        } else {
+            eu_idx.insert(nm.clone(), extra_ubos.len())
+            extra_ubos.push(VkExtraUboBinding {
+                name: move nm,
+                binding: next_binding,
+                used_in_vertex: false,
+                used_in_fragment: true,
+            })
+            next_binding += 1u32
+        }
+        eui += 1u64
+    }
+
+    let samplers: Vec<VkSamplerBinding> = Vec.new<VkSamplerBinding>()
+    let s_index: Map<str, u64> = Map.new<str, u64>()
+    if vk_merge_stage_samplers(vs.samplers.view_of(), vs.refs, true, mut samplers, mut s_index) is .Err(e) {
+        return .Err(move e)
+    }
+    if vk_merge_stage_samplers(fs.samplers.view_of(), fs.refs, false, mut samplers, mut s_index) is .Err(e) {
+        return .Err(move e)
+    }
+    let smi: u64 = 0u64
+    while smi < samplers.len() {
+        samplers[smi].binding = next_binding
+        next_binding += 1u32
+        smi += 1u64
+    }
+    let total_bindings: u32 = next_binding
+    let exceeds_metal: bool = total_bindings > VK_METAL_MAX_BINDINGS
+
+    // 6. Resolve vertex inputs (VS `in`).
+    let vs_in_dedup: Vec<VkRawIo> = match vk_dedup_io(vs.inputs.view_of(), .Vertex) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(move e),
+    }
+    let vs_in_used_slots: Vec<bool> = Vec.new<bool>()
+    let vs_in_live: Vec<VkRawIo> = Vec.new<VkRawIo>()
+    let vi: u64 = 0u64
+    while vi < vs_in_dedup.len() {
+        if !opts.strip_unused_vertex_inputs || vs.refs.contains_str(vs_in_dedup[vi].name) {
+            let es: u32 = vk_io_elem_slots(vs_in_dedup[vi].type_name) ?? 1u32
+            let slots: u32 = es * vs_in_dedup[vi].element_count
+            if vs_in_dedup[vi].explicit_loc is .Some(loc) {
+                if !vk_slots_free(vs_in_used_slots.view_of(), loc, slots) {
+                    return .Err(vk_err(
+                        .SyntaxError,
+                        .Vertex,
+                        vs_in_dedup[vi].line,
+                        vs_in_dedup[vi].name,
+                        "overlapping explicit vertex input location ${loc} on ${vs_in_dedup[vi].name}",
+                    ))
+                }
+                vk_mark_slots(mut vs_in_used_slots, loc, slots)
+            }
+            vs_in_live.push(vk_clone_raw_io(vs_in_dedup[vi]))
+        }
+        vi += 1u64
+    }
+    let vertex_inputs: Vec<VkInterfaceVar> = Vec.with_capacity<VkInterfaceVar>(vs_in_live.len())
+    vi = 0u64
+    while vi < vs_in_live.len() {
+        let es: u32 = vk_io_elem_slots(vs_in_live[vi].type_name) ?? 1u32
+        let slots: u32 = es * vs_in_live[vi].element_count
+        let loc: u32 = match vs_in_live[vi].explicit_loc {
+            .Some(l) => l,
+            .None => {
+                let canon: Option<u32> = lookup_vertex_attr_location(vs_in_live[vi].name)
+                if canon is .Some(cl) && vk_slots_free(vs_in_used_slots.view_of(), cl, slots) {
+                    vk_mark_slots(mut vs_in_used_slots, cl, slots)
+                    cl
+                } else {
+                    vk_alloc_free_slots(mut vs_in_used_slots, slots)
+                }
+            },
+        }
+        vertex_inputs.push(VkInterfaceVar {
+            name: vs_in_live[vi].name.clone(),
+            location: loc,
+            slots: slots,
+            type_name: vs_in_live[vi].type_name.clone(),
+            is_array: vs_in_live[vi].is_array,
+            element_count: vs_in_live[vi].element_count,
+        })
+        vi += 1u64
+    }
+
+    // 7. Resolve paired inter-stage varyings (VS `out` <-> FS `in`).
+    let vs_out_dedup: Vec<VkRawIo> = match vk_dedup_io(vs.outputs.view_of(), .Vertex) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(move e),
+    }
+    let fs_in_dedup: Vec<VkRawIo> = match vk_dedup_io(fs.inputs.view_of(), .Fragment) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(move e),
+    }
+    let vs_out_map: Map<str, u64> = Map.new<str, u64>()
+    vi = 0u64
+    while vi < vs_out_dedup.len() {
+        vs_out_map.insert(vs_out_dedup[vi].name.clone(), vi)
+        vi += 1u64
+    }
+    let paired_vs_out: Map<str, bool> = Map.new<str, bool>()
+    let varyings: Vec<VkVaryingBinding> = Vec.new<VkVaryingBinding>()
+    let varying_invariant: Vec<bool> = Vec.new<bool>()
+    let next_var_loc: u32 = 0u32
+    let need_vs_zero_init: bool = false
+
+    let fi: u64 = 0u64
+    while fi < fs_in_dedup.len() {
+        let fnm: str = fs_in_dedup[fi].name.clone()
+        if !fs.refs.contains_str(fnm) {
+            fi += 1u64
+            continue
+        }
+        let ftype: str = fs_in_dedup[fi].type_name.clone()
+        let farr: bool = fs_in_dedup[fi].is_array
+        let fcnt: u32 = fs_in_dedup[fi].element_count
+        let force_flat: bool = vk_is_int_io_type(ftype)
+        let is_flat: bool = fs_in_dedup[fi].is_flat || force_flat
+        let is_nopersp: bool = fs_in_dedup[fi].is_noperspective
+        let is_centroid: bool = fs_in_dedup[fi].is_centroid
+        let is_inv: bool = false
+        let synth: bool = false
+
+        if vs_out_map.get_cloned_str(fnm) is .Some(vidx) {
+            if vs_out_dedup[vidx].type_name != ftype
+                || vs_out_dedup[vidx].is_array != farr
+                || vs_out_dedup[vidx].element_count != fcnt
+            {
+                return .Err(vk_err(
+                    .VaryingTypeMismatch,
+                    .Fragment,
+                    fs_in_dedup[fi].line,
+                    fnm,
+                    "varying ${fnm} type mismatch between VS (${vs_out_dedup[vidx].type_name}) and FS (${ftype})",
+                ))
+            }
+            let v_flat: bool = vs_out_dedup[vidx].is_flat || force_flat
+            let v_nopersp: bool = vs_out_dedup[vidx].is_noperspective
+            let v_cent: bool = vs_out_dedup[vidx].is_centroid
+            if v_flat != is_flat {
+                if opts.strict_varying_interp {
+                    return .Err(vk_err(
+                        .VaryingInterpMismatch,
+                        .Fragment,
+                        fs_in_dedup[fi].line,
+                        fnm,
+                        "varying ${fnm} has mismatched flat interpolation between VS and FS",
+                    ))
+                }
+                warnings.push("reconciled flat interpolation on varying ${fnm}")
+                is_flat = true
+            }
+            if !is_flat && v_nopersp != is_nopersp {
+                if opts.strict_varying_interp {
+                    return .Err(vk_err(
+                        .VaryingInterpMismatch,
+                        .Fragment,
+                        fs_in_dedup[fi].line,
+                        fnm,
+                        "varying ${fnm} has mismatched noperspective interpolation between VS and FS",
+                    ))
+                }
+                warnings.push("reconciled noperspective interpolation on varying ${fnm}")
+                is_nopersp = true
+            }
+            if !is_flat && v_cent != is_centroid {
+                if opts.strict_varying_interp {
+                    return .Err(vk_err(
+                        .VaryingInterpMismatch,
+                        .Fragment,
+                        fs_in_dedup[fi].line,
+                        fnm,
+                        "varying ${fnm} has mismatched centroid qualifier between VS and FS",
+                    ))
+                }
+                warnings.push("reconciled centroid qualifier on varying ${fnm}")
+                is_centroid = true
+            }
+            is_inv = vs_out_dedup[vidx].is_invariant
+            paired_vs_out.insert(fnm.clone(), true)
+            if !vs.refs.contains_str(fnm) {
+                need_vs_zero_init = true
+            }
+        } else {
+            if opts.fail_on_missing_vs_output {
+                return .Err(vk_err(
+                    .MissingVertexOutput,
+                    .Fragment,
+                    fs_in_dedup[fi].line,
+                    fnm,
+                    "fragment input ${fnm} has no matching vertex output",
+                ))
+            }
+            synth = true
+            need_vs_zero_init = true
+            warnings.push("synthesized zeroed vertex output for missing varying ${fnm}")
+        }
+        if is_flat {
+            is_nopersp = false
+            is_centroid = false
+        }
+        let es: u32 = vk_io_elem_slots(ftype) ?? 1u32
+        let slots: u32 = es * fcnt
+        let loc: u32 = next_var_loc
+        next_var_loc += slots
+        varyings.push(VkVaryingBinding {
+            name: move fnm,
+            location: loc,
+            slots: slots,
+            type_name: move ftype,
+            is_array: farr,
+            element_count: fcnt,
+            is_flat: is_flat,
+            is_noperspective: is_nopersp,
+            is_centroid: is_centroid,
+            synthesized_in_vertex: synth,
+        })
+        varying_invariant.push(is_inv)
+        fi += 1u64
+    }
+
+    // VS-only outputs that are still referenced in VS are demoted to plain private globals.
+    let demoted_vs_outs: Vec<VkRawIo> = Vec.new<VkRawIo>()
+    vi = 0u64
+    while vi < vs_out_dedup.len() {
+        if !paired_vs_out.contains_str(vs_out_dedup[vi].name) && vs.refs.contains_str(vs_out_dedup[vi].name) {
+            demoted_vs_outs.push(vk_clone_raw_io(vs_out_dedup[vi]))
+        }
+        vi += 1u64
+    }
+
+    // 8. Resolve fragment outputs (FS `out` + any direct legacy `gl_FragColor`/`gl_FragData[k]`).
+    let fs_out_raw: Vec<VkRawIo> = match vk_dedup_io(fs.outputs.view_of(), .Fragment) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(move e),
+    }
+    let fk: u32 = 0u32
+    while fk < 32u32 {
+        if (fs.legacy_frag_mask & (1u32 << fk)) != 0u32 {
+            let fname: str = concat_str_u64("marrow_frag", fk.to_u64())
+            let exists: bool = false
+            let oi: u64 = 0u64
+            while oi < fs_out_raw.len() {
+                if fs_out_raw[oi].name == fname {
+                    exists = true
+                    break
+                }
+                oi += 1u64
+            }
+            if !exists {
+                fs_out_raw.push(VkRawIo {
+                    name: move fname,
+                    type_name: "vec4",
+                    is_array: false,
+                    element_count: 1u32,
+                    explicit_loc: .Some(fk),
+                    is_flat: false,
+                    is_noperspective: false,
+                    is_centroid: false,
+                    is_invariant: false,
+                    line: 0u32,
+                })
+            }
+        }
+        fk += 1u32
+    }
+    let fs_out_used_slots: Vec<bool> = Vec.new<bool>()
+    let fs_out_live: Vec<VkRawIo> = Vec.new<VkRawIo>()
+    let foi: u64 = 0u64
+    while foi < fs_out_raw.len() {
+        if fs.refs.contains_str(fs_out_raw[foi].name) {
+            let es: u32 = vk_io_elem_slots(fs_out_raw[foi].type_name) ?? 1u32
+            let slots: u32 = es * fs_out_raw[foi].element_count
+            if fs_out_raw[foi].explicit_loc is .Some(loc) {
+                if loc + slots > opts.max_color_attachments {
+                    return .Err(vk_err(
+                        .TooManyColorAttachments,
+                        .Fragment,
+                        fs_out_raw[foi].line,
+                        fs_out_raw[foi].name,
+                        "fragment output ${fs_out_raw[foi].name} at location ${loc} exceeds max_color_attachments ${opts.max_color_attachments}",
+                    ))
+                }
+                if !vk_slots_free(fs_out_used_slots.view_of(), loc, slots) {
+                    return .Err(vk_err(
+                        .SyntaxError,
+                        .Fragment,
+                        fs_out_raw[foi].line,
+                        fs_out_raw[foi].name,
+                        "overlapping explicit fragment output location ${loc} on ${fs_out_raw[foi].name}",
+                    ))
+                }
+                vk_mark_slots(mut fs_out_used_slots, loc, slots)
+            }
+            fs_out_live.push(vk_clone_raw_io(fs_out_raw[foi]))
+        }
+        foi += 1u64
+    }
+    let fragment_outputs: Vec<VkInterfaceVar> = Vec.with_capacity<VkInterfaceVar>(fs_out_live.len())
+    foi = 0u64
+    while foi < fs_out_live.len() {
+        let es: u32 = vk_io_elem_slots(fs_out_live[foi].type_name) ?? 1u32
+        let slots: u32 = es * fs_out_live[foi].element_count
+        let loc: u32 = match fs_out_live[foi].explicit_loc {
+            .Some(l) => l,
+            .None => vk_alloc_free_slots(mut fs_out_used_slots, slots),
+        }
+        if loc + slots > opts.max_color_attachments {
+            return .Err(vk_err(
+                .TooManyColorAttachments,
+                .Fragment,
+                fs_out_live[foi].line,
+                fs_out_live[foi].name,
+                "fragment output ${fs_out_live[foi].name} at location ${loc} exceeds max_color_attachments ${opts.max_color_attachments}",
+            ))
+        }
+        fragment_outputs.push(VkInterfaceVar {
+            name: fs_out_live[foi].name.clone(),
+            location: loc,
+            slots: slots,
+            type_name: fs_out_live[foi].type_name.clone(),
+            is_array: fs_out_live[foi].is_array,
+            element_count: fs_out_live[foi].element_count,
+        })
+        foi += 1u64
+    }
+
+    // 9. Rewrite stage bodies.
+    let vs_emit_structs: bool = ubo_in_vs || draw_in_vs
+    let fs_emit_structs: bool = ubo_in_fs || draw_in_fs
+    let empty_map: Map<str, bool> = Map.new<str, bool>()
+    let vs_edits: Vec<VkEdit> = if vs_emit_structs {
+        vk_build_stage_edits(vs, hoisted_seen, extra_ubos.view_of())
+    } else {
+        vk_build_stage_edits(vs, empty_map, extra_ubos.view_of())
+    }
+    let fs_edits: Vec<VkEdit> = if fs_emit_structs {
+        vk_build_stage_edits(fs, hoisted_seen, extra_ubos.view_of())
+    } else {
+        vk_build_stage_edits(fs, empty_map, extra_ubos.view_of())
+    }
+
+    let wrap_vs_main: bool = opts.remap_gl_z_to_zero_one || need_vs_zero_init
+    let user_main_name: str = if !vs.refs.contains_str("marrow_user_main") {
+        "marrow_user_main"
+    } else {
+        "marrow_user_main_vk450"
+    }
+    let vs_shadow_mask: u32 = 0u32
+    let vs_renamed_main: bool = false
+    let vs_body: std.bytes.Bytes = vk_rewrite_body(
+        vs, .Vertex, vs_edits.view_of(), wrap_vs_main, user_main_name, mut vs_shadow_mask, mut vs_renamed_main,
+    )
+    if wrap_vs_main && !vs_renamed_main {
+        return .Err(vk_err(.MissingMain, .Vertex, 0u32, "main", "vertex shader is missing a `void main()` definition"))
+    }
+
+    let fs_shadow_mask: u32 = 0u32
+    let fs_renamed_main: bool = false
+    let fs_body: std.bytes.Bytes = vk_rewrite_body(
+        fs, .Fragment, fs_edits.view_of(), false, "", mut fs_shadow_mask, mut fs_renamed_main,
+    )
+
+    // 10. Assemble final vertex shader.
+    let vs_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vs_body.len() + 1024u64)
+    vs_out.push_str("#version 450\n")
+    let ki: u64 = 0u64
+    while ki < vs.kept_extensions.len() {
+        vs_out.push_str(vs.kept_extensions[ki])
+        vs_out.push_byte(10u8)
+        ki += 1u64
+    }
+    if vs_emit_structs {
+        hi = 0u64
+        while hi < hoisted_order.len() {
+            if vk_find_struct_index(all_structs.view_of(), hoisted_order[hi]) is .Some(sidx) {
+                vk_push_struct_decl(mut vs_out, all_structs[sidx])
+            }
+            hi += 1u64
+        }
+    }
+    if ubo_in_vs {
+        if ubo_binding is .Some(b) {
+            let hdr: str = "layout(set = 0, binding = ${b}, std140) uniform ${VK_IRIS_UBO_NAME}"
+            vk_push_ubo_block(mut vs_out, hdr, fields.view_of(), vs.uniform_names, vs.non_uniform_globals)
+        }
+    }
+    if draw_in_vs {
+        if push_constant_bytes > 0u32 {
+            let hdr: str = "layout(push_constant, std140) uniform ${VK_DRAW_PUSH_NAME}"
+            vk_push_ubo_block(mut vs_out, hdr, draw_fields.view_of(), vs.uniform_names, vs.non_uniform_globals)
+        } else if draw_ubo_binding is .Some(b) {
+            let hdr: str = "layout(set = 0, binding = ${b}, std140) uniform ${VK_DRAW_UBO_NAME}"
+            vk_push_ubo_block(mut vs_out, hdr, draw_fields.view_of(), vs.uniform_names, vs.non_uniform_globals)
+        }
+    }
+    smi = 0u64
+    while smi < samplers.len() {
+        if samplers[smi].used_in_vertex {
+            vs_out.push_str("layout(set = 0, binding = ")
+            vs_out.push_u64(samplers[smi].binding.to_u64())
+            vs_out.push_str(") uniform ")
+            vs_out.push_str(VkSamplerKind.glsl_name(samplers[smi].kind))
+            vs_out.push_byte(32u8)
+            vs_out.push_str(samplers[smi].name)
+            vs_out.push_str(";\n")
+        }
+        smi += 1u64
+    }
+    vi = 0u64
+    while vi < vertex_inputs.len() {
+        vk_push_io_decl(
+            mut vs_out,
+            vertex_inputs[vi].location,
+            false, false, false, false,
+            "in",
+            vertex_inputs[vi].type_name,
+            vertex_inputs[vi].name,
+            vertex_inputs[vi].is_array,
+            vertex_inputs[vi].element_count,
+        )
+        vi += 1u64
+    }
+    vi = 0u64
+    while vi < varyings.len() {
+        vk_push_io_decl(
+            mut vs_out,
+            varyings[vi].location,
+            varying_invariant[vi],
+            varyings[vi].is_flat,
+            varyings[vi].is_noperspective,
+            varyings[vi].is_centroid,
+            "out",
+            varyings[vi].type_name,
+            varyings[vi].name,
+            varyings[vi].is_array,
+            varyings[vi].element_count,
+        )
+        vi += 1u64
+    }
+    vi = 0u64
+    while vi < demoted_vs_outs.len() {
+        vs_out.push_str(demoted_vs_outs[vi].type_name)
+        vs_out.push_byte(32u8)
+        vs_out.push_str(demoted_vs_outs[vi].name)
+        if demoted_vs_outs[vi].is_array {
+            vs_out.push_byte('[')
+            vs_out.push_u64(demoted_vs_outs[vi].element_count.to_u64())
+            vs_out.push_byte(']')
+        }
+        vs_out.push_str(";\n")
+        vi += 1u64
+    }
+    vk_push_shadow_helpers(mut vs_out, vs_shadow_mask)
+    if opts.emit_builtin_defines {
+        vk_push_seeded_defines(mut vs_out, seed_env, vs.refs)
+    }
+    vs_out.push_bytes(vs_body.view_of())
+    if wrap_vs_main {
+        if vs_out.len() > 0u64 && vs_out.byte(vs_out.len() - 1u64) != 10u8 {
+            vs_out.push_byte(10u8)
+        }
+        vs_out.push_str("void main() {\n")
+        vi = 0u64
+        while vi < varyings.len() {
+            let zexpr: str = vk_zero_expr_for_io(varyings[vi].type_name)
+            if varyings[vi].is_array {
+                vs_out.push_str("    for (int marrow_zi = 0; marrow_zi < ")
+                vs_out.push_u64(varyings[vi].element_count.to_u64())
+                vs_out.push_str("; marrow_zi++) { ")
+                vs_out.push_str(varyings[vi].name)
+                vs_out.push_str("[marrow_zi] = ")
+                vs_out.push_str(zexpr)
+                vs_out.push_str("; }\n")
+            } else {
+                vs_out.push_str("    ")
+                vs_out.push_str(varyings[vi].name)
+                vs_out.push_str(" = ")
+                vs_out.push_str(zexpr)
+                vs_out.push_str(";\n")
+            }
+            vi += 1u64
+        }
+        vs_out.push_str("    ")
+        vs_out.push_str(user_main_name)
+        vs_out.push_str("();\n")
+        if opts.remap_gl_z_to_zero_one {
+            vs_out.push_str("    gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n")
+        }
+        vs_out.push_str("}\n")
+    }
+
+    // 11. Assemble final fragment shader.
+    let fs_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fs_body.len() + 1024u64)
+    fs_out.push_str("#version 450\n")
+    ki = 0u64
+    while ki < fs.kept_extensions.len() {
+        fs_out.push_str(fs.kept_extensions[ki])
+        fs_out.push_byte(10u8)
+        ki += 1u64
+    }
+    if fs_emit_structs {
+        hi = 0u64
+        while hi < hoisted_order.len() {
+            if vk_find_struct_index(all_structs.view_of(), hoisted_order[hi]) is .Some(sidx) {
+                vk_push_struct_decl(mut fs_out, all_structs[sidx])
+            }
+            hi += 1u64
+        }
+    }
+    if ubo_in_fs {
+        if ubo_binding is .Some(b) {
+            let hdr: str = "layout(set = 0, binding = ${b}, std140) uniform ${VK_IRIS_UBO_NAME}"
+            vk_push_ubo_block(mut fs_out, hdr, fields.view_of(), fs.uniform_names, fs.non_uniform_globals)
+        }
+    }
+    if draw_in_fs {
+        if push_constant_bytes > 0u32 {
+            let hdr: str = "layout(push_constant, std140) uniform ${VK_DRAW_PUSH_NAME}"
+            vk_push_ubo_block(mut fs_out, hdr, draw_fields.view_of(), fs.uniform_names, fs.non_uniform_globals)
+        } else if draw_ubo_binding is .Some(b) {
+            let hdr: str = "layout(set = 0, binding = ${b}, std140) uniform ${VK_DRAW_UBO_NAME}"
+            vk_push_ubo_block(mut fs_out, hdr, draw_fields.view_of(), fs.uniform_names, fs.non_uniform_globals)
+        }
+    }
+    smi = 0u64
+    while smi < samplers.len() {
+        if samplers[smi].used_in_fragment {
+            fs_out.push_str("layout(set = 0, binding = ")
+            fs_out.push_u64(samplers[smi].binding.to_u64())
+            fs_out.push_str(") uniform ")
+            fs_out.push_str(VkSamplerKind.glsl_name(samplers[smi].kind))
+            fs_out.push_byte(32u8)
+            fs_out.push_str(samplers[smi].name)
+            fs_out.push_str(";\n")
+        }
+        smi += 1u64
+    }
+    vi = 0u64
+    while vi < varyings.len() {
+        vk_push_io_decl(
+            mut fs_out,
+            varyings[vi].location,
+            false,
+            varyings[vi].is_flat,
+            varyings[vi].is_noperspective,
+            varyings[vi].is_centroid,
+            "in",
+            varyings[vi].type_name,
+            varyings[vi].name,
+            varyings[vi].is_array,
+            varyings[vi].element_count,
+        )
+        vi += 1u64
+    }
+    foi = 0u64
+    while foi < fragment_outputs.len() {
+        vk_push_io_decl(
+            mut fs_out,
+            fragment_outputs[foi].location,
+            false, false, false, false,
+            "out",
+            fragment_outputs[foi].type_name,
+            fragment_outputs[foi].name,
+            fragment_outputs[foi].is_array,
+            fragment_outputs[foi].element_count,
+        )
+        foi += 1u64
+    }
+    vk_push_shadow_helpers(mut fs_out, fs_shadow_mask)
+    if opts.emit_builtin_defines {
+        vk_push_seeded_defines(mut fs_out, seed_env, fs.refs)
+    }
+    fs_out.push_bytes(fs_body.view_of())
+
+    let layout: VkProgramLayout = VkProgramLayout {
+        ubo_binding: ubo_binding,
+        ubo_bytes: ubo_bytes,
+        ubo_used_in_vertex: ubo_in_vs,
+        ubo_used_in_fragment: ubo_in_fs,
+        fields: move fields,
+        draw_ubo_binding: draw_ubo_binding,
+        draw_ubo_bytes: draw_ubo_bytes,
+        push_constant_bytes: push_constant_bytes,
+        draw_used_in_vertex: draw_in_vs,
+        draw_used_in_fragment: draw_in_fs,
+        draw_fields: move draw_fields,
+        extra_ubos: move extra_ubos,
+        samplers: move samplers,
+        vertex_inputs: move vertex_inputs,
+        varyings: move varyings,
+        fragment_outputs: move fragment_outputs,
+        total_bindings: total_bindings,
+        exceeds_metal_16_bindings: exceeds_metal,
+    }
+
+    .Ok(VkLoweredProgram {
+        vertex_src: bytes_buf_to_str(vs_out),
+        fragment_src: bytes_buf_to_str(fs_out),
+        layout: move layout,
+        warnings: move warnings,
+    })
+}
