@@ -33,6 +33,15 @@ priv const MRHI_UI_ITEM_COLS: u32 = 64u32
 priv const MRHI_UI_ITEM_MAX_SLOTS: u32 = 4096u32
 priv const MRHI_UI_ITEM_MAX_BAKES_PER_FRAME: u32 = 64u32 // Matches RenderpearlItemIconBaker.MAX_BAKES_PER_FRAME
 priv const MRHI_UPLOAD_RESERVE_BYTES: u64 = 4096u64
+priv const MRHI_NEAR_PLANE: f32 = 0.05f32 // Matches Camera.PROJECTION_Z_NEAR
+// A `BEAM_PIXEL_WIDTH` line is pulled toward the camera by this many times half its width, so a surface it lies on
+// does not cut into it unless it is seen at less than about 7 degrees.
+priv const MRHI_LINE_PULL: f32 = 8.0f32
+priv const MRHI_LINE_PULL_MAX: f32 = 0.125f32 // Largest share of the distance, for very wide lines
+// The pull and half the width together stay below the thickness of a carpet (0.0625) up and down and of a
+// glass pane (0.125) sideways, so a line does not show through them.
+priv const MRHI_LINE_ROOM_UP: f32 = 0.06f32
+priv const MRHI_LINE_ROOM_SIDE: f32 = 0.12f32
 
 priv const MRHI_CHUNK_BYTES: u64 = 16384u64 // 16 KiB inline fallback when no shared arena is registered
 priv const MRHI_ARENA_MIN_CHUNK_BYTES: u64 = 65_536u64 // Stop splitting into a non-empty slab below 64 KiB
@@ -795,7 +804,97 @@ priv fn mrhi_v32_pass_for_flags(eff_flags: u32) -> u32 {
     }
 }
 
-priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], fbh: i32, mut vfx: marrow.SimGpuVfxState) {
+/// Returns the unit view direction of a Minecraft camera at `yaw_deg` and `pitch_deg`.
+@budget(max_heap_allocs: 0)
+priv fn mrhi_look_dir(yaw_deg: f32, pitch_deg: f32) -> math.V3 {
+    let yaw: f64 = (yaw_deg * math.DEG_TO_RAD).to_f64()
+    let pitch: f64 = (pitch_deg * math.DEG_TO_RAD).to_f64()
+    let flat: f64 = std.f64.cos(pitch)
+    math.v3((-std.f64.sin(yaw) * flat).to_f32(), (-std.f64.sin(pitch)).to_f32(), (std.f64.cos(yaw) * flat).to_f32())
+}
+
+/// Interpolates two packed colors byte by byte.
+@budget(max_heap_allocs: 0)
+priv fn mrhi_lerp_rgba(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0u32
+    let sh: u32 = 0u32
+    while sh < 32u32 {
+        let v: f32 = math.lerp(((a >> sh) & 0xFFu32).to_f32(), ((b >> sh) & 0xFFu32).to_f32(), t)
+        out = out | (mrhi_clamp_u8(v / 255.0f32) << sh)
+        sh += 8u32
+    }
+    out
+}
+
+priv fn mrhi_put_beam_quad(mut vv: Vec<u8>, mut iv: Vec<u32>, p0: math.V3, p1: math.V3, off0: math.V3, off1: math.V3, c0: u32, c1: u32) {
+    let bv: u32 = (vv.len() / 24u64).to_u32()
+    let a0: math.V3 = math.v3_sub(p0, off0); let a1: math.V3 = math.v3_add(p0, off0)
+    let b1: math.V3 = math.v3_add(p1, off1); let b0: math.V3 = math.v3_sub(p1, off1)
+    mrhi_put_vfx_vert(mut vv, a0.x, a0.y, a0.z, 0.0f32, 0.0f32, c0)
+    mrhi_put_vfx_vert(mut vv, a1.x, a1.y, a1.z, 0.0f32, 1.0f32, c0)
+    mrhi_put_vfx_vert(mut vv, b1.x, b1.y, b1.z, 1.0f32, 1.0f32, c1)
+    mrhi_put_vfx_vert(mut vv, b0.x, b0.y, b0.z, 1.0f32, 0.0f32, c1)
+    iv.push(bv); iv.push(bv + 1u32); iv.push(bv + 2u32)
+    iv.push(bv); iv.push(bv + 2u32); iv.push(bv + 3u32)
+}
+
+/// Returns the factor that pulls a line from `a` to `b` toward the camera. `depth` is the depth of its deeper end.
+/// The factor is the same for both ends, so no point between them moves further than the limits.
+@budget(max_heap_allocs: 0)
+priv fn mrhi_line_pull(a: math.V3, b: math.V3, half: math.V3, depth: f32) -> f32 {
+    let x: f32 = (MRHI_LINE_ROOM_SIDE - std.f32.abs(half.x) * depth) / std.f32.max(std.f32.abs(a.x), std.f32.abs(b.x))
+    let y: f32 = (MRHI_LINE_ROOM_UP - std.f32.abs(half.y) * depth) / std.f32.max(std.f32.abs(a.y), std.f32.abs(b.y))
+    let z: f32 = (MRHI_LINE_ROOM_SIDE - std.f32.abs(half.z) * depth) / std.f32.max(std.f32.abs(a.z), std.f32.abs(b.z))
+    let want: f32 = std.f32.min(math.v3_len(half) * MRHI_LINE_PULL, MRHI_LINE_PULL_MAX)
+    1.0f32 - std.f32.max(std.f32.min(want, std.f32.min(x, std.f32.min(y, z))), 0.0f32)
+}
+
+/// Appends one piece of a `BEAM_PIXEL_WIDTH` line. `half` is half its width in blocks at a depth of one block.
+priv fn mrhi_put_px_line(mut vv: Vec<u8>, mut iv: Vec<u32>, a: math.V3, b: math.V3, ca: u32, cb: u32, half: math.V3, look: math.V3) {
+    let pull: f32 = mrhi_line_pull(a, b, half, std.f32.max(math.v3_dot(a, look), math.v3_dot(b, look)))
+    let p0: math.V3 = math.v3_scale(a, pull)
+    let p1: math.V3 = math.v3_scale(b, pull)
+    let c0: u32 = ca
+    let c1: u32 = cb
+    let d0: f32 = math.v3_dot(p0, look)
+    let d1: f32 = math.v3_dot(p1, look)
+    // Depth has no pixel size behind the camera: cut the line at the near plane.
+    if d0 < MRHI_NEAR_PLANE && d1 > MRHI_NEAR_PLANE {
+        let t: f32 = (MRHI_NEAR_PLANE - d0) / (d1 - d0)
+        p0 = math.v3_lerp(p0, p1, t)
+        c0 = mrhi_lerp_rgba(c0, c1, t)
+        d0 = MRHI_NEAR_PLANE
+    } else if d1 < MRHI_NEAR_PLANE && d0 > MRHI_NEAR_PLANE {
+        let t: f32 = (MRHI_NEAR_PLANE - d1) / (d0 - d1)
+        p1 = math.v3_lerp(p1, p0, t)
+        c1 = mrhi_lerp_rgba(c1, c0, t)
+        d1 = MRHI_NEAR_PLANE
+    }
+    // A pixel covers more blocks the deeper it is, so each end gets the width for its own depth.
+    mrhi_put_beam_quad(mut vv, mut iv, p0, p1, math.v3_scale(half, d0), math.v3_scale(half, d1), c0, c1)
+}
+
+/// Returns how many extra quads the long lines of this frame may be split into: an eighth of the `cap` bytes of its
+/// stream, and only while all it holds stays under half of `cap`. A stream that does not fit is not drawn at all.
+@budget(max_heap_allocs: 0)
+priv fn mrhi_split_budget(b: HostBridge, cap: u64) -> u64 {
+    // Upper bounds in bytes: 120 for a quad with its indices, 176 for a mesh instance, 512 for the state of a draw.
+    let used: u64 = 4096u64 + b.sim.vfx.decals_64b.len() * 2u64
+    for d in b.sim.vfx.vfx_draws { used += 512u64 + d.verts_24b.len() + d.indices.len() * 4u64 }
+    for d in b.sim.beam_draws { used += 512u64 + d.segments.len() * 120u64 }
+    for d in b.sim.volumetric_beams { used += 512u64 + d.segments.len() * 120u64 }
+    for d in b.sim.particle_draws { used += 512u64 + d.instances_32b.len() * 4u64 }
+    for d in b.sim.mesh_draws { used += 512u64 + d.instances.len() * 176u64 }
+    for d in b.sim.bone_uploads { used += 512u64 + d.mats_3x4.len() * 4u64 }
+    if used >= cap / 2u64 { 0u64 } else { std.num.min(cap / 2u64 - used, cap / 8u64) / 120u64 }
+}
+
+/// Turns queued segments into camera-facing quads. `look` is the unit view direction and `fov_deg` the vertical field of view.
+/// `extra` is how many more quads than segments the frame may still use.
+priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], fbh: i32, fov_deg: f32, look: math.V3, mut extra: u64, mut vfx: marrow.SimGpuVfxState) {
+    // `BEAM_PIXEL_WIDTH`: half of one pixel in blocks, one block in front of the camera.
+    let fh: f32 = if fbh > 0i32 { fbh.to_f32() } else { 720.0f32 }
+    let half_px: f32 = std.f64.tan((fov_deg * 0.5f32 * math.DEG_TO_RAD).to_f64()).to_f32() / fh
     let ci: u64 = 0u64
     while ci < calls.len() {
         let n: u64 = calls[ci].segments.len()
@@ -811,29 +910,27 @@ priv fn mrhi_append_beams(calls: [marrow.BeamDrawCall], fbh: i32, mut vfx: marro
                 let mid: math.V3 = math.v3_scale(math.v3_add(p0, p1), -0.5f32) // toward camera at origin
                 let sr: math.V3 = math.v3_cross(dir, mid)
                 let side: math.V3 = if math.v3_len(sr) > 1.0e-5f32 { math.v3_norm(sr) } else { math.v3(0.0f32, 1.0f32, 0.0f32) }
-                let hw: f32 = if (sg.uv_flags[0u64] & marrow.BEAM_PIXEL_WIDTH) != 0u16 {
-                    // Convert screen-pixel width to camera-relative world half-width (~70 deg vFOV: tan(35 deg) ~= 0.7).
-                    let dist: f32 = math.v3_len(mid)
-                    let d: f32 = if dist > 0.1f32 { dist } else { 0.1f32 }
-                    let fh: f32 = if fbh > 0i32 { fbh.to_f32() } else { 720.0f32 }
+                if (sg.uv_flags[0u64] & marrow.BEAM_PIXEL_WIDTH) != 0u16 {
+                    // Widen parallel to the screen, so both edges of the line keep the depth of its middle.
+                    let flat: math.V3 = math.v3_norm(math.v3_sub(side, math.v3_scale(look, math.v3_dot(side, look))))
                     let px_w: f32 = if sg.width > 0.25f32 { sg.width } else { 1.0f32 }
-                    let w: f32 = px_w * d * 0.7f32 / fh
-                    if w > 0.0005f32 { w } else { 0.0005f32 }
-                } else if sg.width > 0.002f32 {
-                    sg.width * 0.5f32
+                    let half: math.V3 = math.v3_scale(flat, px_w * half_px)
+                    // How far a line may be pulled depends on its far end, so a long one goes in up to 32 pieces.
+                    // Without room for more quads the rest goes in one piece, which is only pulled less.
+                    let len: f32 = math.v3_len(dir)
+                    let t: f32 = 0.0f32
+                    while t < 1.0f32 {
+                        let a: math.V3 = math.v3_lerp(p0, p1, t)
+                        let u: f32 = t + std.f32.max(std.f32.max(2.0f32, math.v3_len(a) * 0.5f32) / len, 0.03125f32)
+                        let e: f32 = 1.0f32
+                        if u < 0.999f32 && extra > 0u64 { e = u; extra -= 1u64 }
+                        mrhi_put_px_line(mut vv, mut iv, a, math.v3_lerp(p0, p1, e), mrhi_lerp_rgba(sg.rgba_start, sg.rgba_end, t), mrhi_lerp_rgba(sg.rgba_start, sg.rgba_end, e), half, look)
+                        t = e
+                    }
                 } else {
-                    0.015f32
+                    let off: math.V3 = math.v3_scale(side, if sg.width > 0.002f32 { sg.width * 0.5f32 } else { 0.015f32 })
+                    mrhi_put_beam_quad(mut vv, mut iv, p0, p1, off, off, sg.rgba_start, sg.rgba_end)
                 }
-                let off: math.V3 = math.v3_scale(side, hw)
-                let a0: math.V3 = math.v3_sub(p0, off); let a1: math.V3 = math.v3_add(p0, off)
-                let b1: math.V3 = math.v3_add(p1, off); let b0: math.V3 = math.v3_sub(p1, off)
-                let bv: u32 = (si * 4u64).to_u32()
-                mrhi_put_vfx_vert(mut vv, a0.x, a0.y, a0.z, 0.0f32, 0.0f32, sg.rgba_start)
-                mrhi_put_vfx_vert(mut vv, a1.x, a1.y, a1.z, 0.0f32, 1.0f32, sg.rgba_start)
-                mrhi_put_vfx_vert(mut vv, b1.x, b1.y, b1.z, 1.0f32, 1.0f32, sg.rgba_end)
-                mrhi_put_vfx_vert(mut vv, b0.x, b0.y, b0.z, 1.0f32, 0.0f32, sg.rgba_end)
-                iv.push(bv); iv.push(bv + 1u32); iv.push(bv + 2u32)
-                iv.push(bv); iv.push(bv + 2u32); iv.push(bv + 3u32)
                 si += 1u64
             }
             let mat: u32 = if calls[ci].additive { marrow.GPU_MAT_VFX_ADDITIVE } else { marrow.GPU_MAT_VFX_ALPHA }
@@ -1500,13 +1597,17 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
     mrhi_drain_uploads(mut b_sl3[0u64])
 
     // 2. Fold beams and particles into the single coalesced 24 B VFX stream.
+    let fov: f32 = b_sl3[0u64].fov_deg
+    let look: math.V3 = mrhi_look_dir(b_sl3[0u64].cam_yaw, b_sl3[0u64].cam_pitch)
+    let want_cap: u64 = if b_sl3[0u64].mrhi_arena_addr != 0u64 { MRHI_ARENA_EMIT_BUF_BYTES } else { MRHI_EMIT_BUF_BYTES }
+    let extra: u64 = mrhi_split_budget(b_sl3[0u64], want_cap)
     if b_sl3[0u64].sim.beam_draws.len() > 0u64 {
         let bd: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b_sl3[0u64].sim.beam_draws, Vec.new<marrow.BeamDrawCall>())
-        mrhi_append_beams(bd.view_of(), fbh, mut b_sl3[0u64].sim.vfx)
+        mrhi_append_beams(bd.view_of(), fbh, fov, look, mut extra, mut b_sl3[0u64].sim.vfx)
     }
     if b_sl3[0u64].sim.volumetric_beams.len() > 0u64 {
         let vb: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(mut b_sl3[0u64].sim.volumetric_beams, Vec.new<marrow.BeamDrawCall>())
-        mrhi_append_beams(vb.view_of(), fbh, mut b_sl3[0u64].sim.vfx)
+        mrhi_append_beams(vb.view_of(), fbh, fov, look, mut extra, mut b_sl3[0u64].sim.vfx)
     }
     if b_sl3[0u64].sim.particle_draws.len() > 0u64 {
         let pd: Vec<marrow.ParticleDrawBatch> = std.mem.replace<Vec<marrow.ParticleDrawBatch>>(mut b_sl3[0u64].sim.particle_draws, Vec.new<marrow.ParticleDrawBatch>())
@@ -1520,7 +1621,6 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
             || b_sl3[0u64].sim.bone_uploads.len() > 0u64
             || b_sl3[0u64].sim.mesh_draws.len() > 0u64
         if has_world || b_sl3[0u64].sim.vfx.post_passes.len() > 0u64 {
-            let want_cap: u64 = if b_sl3[0u64].mrhi_arena_addr != 0u64 { MRHI_ARENA_EMIT_BUF_BYTES } else { MRHI_EMIT_BUF_BYTES }
             let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut b_sl3[0u64].mrhi_scratch, Vec.new<u8>())
             if buf.len() < want_cap {
                 buf = Vec.filled<u8>(want_cap, 0u8)
