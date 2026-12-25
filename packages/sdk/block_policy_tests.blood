@@ -1,0 +1,78 @@
+namespace marrow
+
+test "block_policy_codecs_flags_and_simhost" {
+    assert IMITATE_SHAPE == (1u32 << 2u32)
+    assert IMITATE_COLLISION_SHAPE == (1u32 << 3u32)
+    assert IMITATE_EMPTY_OUTLINE == (1u32 << 4u32)
+    assert IMITATE_EXPLOSION_RESISTANCE == (1u32 << 5u32)
+    assert IMITATE_REDSTONE == (1u32 << 6u32)
+    assert IMITATE_CLONE_GHOST_SUFFIX == (1u32 << 7u32)
+    assert IMITATE_FLAGS_MASK == 0xFFu32
+    assert ED_FLAG_PISTON_IGNORE == (1u32 << 14u32)
+
+    let r_name: CollisionRule = collision_rule_keyed(COLL_MATCH_PLAYER_NAME_HASH, false, 0u64, std.hash.xxh64("Steve", 0u64))
+    let r_hostile: CollisionRule = collision_rule(COLL_MATCH_HOSTILE, true)
+    let buf: [u8; 24] = [0u8; 24]
+    assert !encode_collision_rule(mut buf[0u64..23u64], 0u64, r_name)
+    assert encode_collision_rule(mut buf, 0u64, r_name)
+    assert decode_collision_rule(buf, 0u64) == .Some(r_name)
+    buf[0u64] = 99u8
+    assert decode_collision_rule(buf, 0u64) is .None
+    buf[0u64] = COLL_MATCH_ALL
+    buf[1u64] = 2u8
+    assert decode_collision_rule(buf, 0u64) is .None
+    buf[1u64] = 1u8
+    buf[2u64] = 1u8
+    assert decode_collision_rule(buf, 0u64) is .None
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    provide { SimHost(s) } {
+        let rules: [CollisionRule; 2] = [r_name, r_hostile]
+        assert !WorldWrite.set_collision_policy(0u32, 0u32, rules)
+        assert !WorldWrite.set_collision_policy(1u32, 0x10u32, rules)
+        assert WorldWrite.set_collision_policy(1u32, COLL_POLICY_INSET_CONTACT, rules)
+
+        let coords: [i32; 6] = [10i32, 64i32, 10i32, 11i32, 64i32, 10i32]
+        let bad_coords: [i32; 4] = [1i32, 2i32, 3i32, 4i32]
+        assert WorldWrite.set_block_collision_policy(0i32, 1u32, bad_coords) == 0u32
+        assert WorldWrite.set_block_collision_policy(0i32, 99u32, coords) == 0u32
+        assert WorldWrite.set_block_collision_policy(0i32, 1u32, coords) == 2u32
+
+        assert sim_eval_collision_policy(s, 0i32, 10i32, 64i32, 10i32, COLL_MATCH_HOSTILE, 0u64, 0u64) == .Some((true, true))
+        assert sim_eval_collision_policy(s, 0i32, 10i32, 64i32, 10i32, COLL_MATCH_PLAYER, 0u64, std.hash.xxh64("Steve", 0u64)) == .Some((false, true))
+        assert sim_eval_collision_policy(s, 0i32, 10i32, 64i32, 10i32, COLL_MATCH_PASSIVE, 0u64, 0u64) == .Some((false, true))
+
+        // Delete policy clears its bindings too.
+        let empty_rules: [CollisionRule; 0] = []
+        assert WorldWrite.set_collision_policy(1u32, 0u32, empty_rules)
+        assert sim_eval_collision_policy(s, 0i32, 10i32, 64i32, 10i32, COLL_MATCH_HOSTILE, 0u64, 0u64) is .None
+
+        // Blast resistance overrides.
+        assert WorldWrite.set_block_blast_resistance(0i32, 1i32, 64i32, 2i32, 20000.0f32, BLAST_FLAG_NO_ENTITY_DESTROY)
+        assert !WorldWrite.set_block_blast_resistance(0i32, 1i32, 64i32, 2i32, 20000.0f32, 0x4u32)
+        assert !WorldWrite.set_block_blast_resistance(0i32, 1i32, 64i32, 2i32, std.f32.from_bits(0x7FC0_0000u32), 0u32)
+        assert WorldWrite.set_block_blast_resistance(0i32, 1i32, 64i32, 2i32, -1.0f32, 0u32)
+
+        // Imitate flags including IMITATE_EMPTY_OUTLINE with state_id = 0.
+        assert WorldWrite.set_block_imitate(0i32, 1i32, 64i32, 2i32, 0u32, 0.0f32, IMITATE_EMPTY_OUTLINE)
+        assert WorldWrite.set_block_imitate(0i32, 1i32, 64i32, 3i32, 42u32, 0.0f32,
+            IMITATE_SHAPE | IMITATE_COLLISION_SHAPE | IMITATE_EXPLOSION_RESISTANCE | IMITATE_REDSTONE | IMITATE_CLONE_GHOST_SUFFIX)
+        assert !WorldWrite.set_block_imitate(0i32, 1i32, 64i32, 3i32, 42u32, 0.0f32, 1u32 << 8u32)
+
+        // Batched block tints + cap denial.
+        assert Gpu.set_block_tint_batch(0i32, 0x96FFC8FFu32, coords) == 2u32
+        assert Gpu.set_block_tint_batch(0i32, 0x96FFC8FFu32, bad_coords) == 0u32
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_GPU)
+        })
+        assert Gpu.set_block_tint_batch(0i32, 0xFF0000FFu32, coords) == 0u32
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+        })
+        let one: [i32; 3] = [10i32, 64i32, 10i32]
+        assert Gpu.set_block_tint_batch(0i32, 0u32, one) == 1u32
+        let none: [i32; 0] = []
+        assert Gpu.set_block_tint_batch(0i32, 0u32, none) == 1u32
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

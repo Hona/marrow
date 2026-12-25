@@ -22,10 +22,10 @@ public final class HostCallCodec {
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
     //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..30 world/SNBT/item/shape/menu/container/team ops)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
-    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter; 130..199 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear; 134..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
-    //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean; 421..499 reserved)
+    //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
     //   500..599 CombatEntityCodec  (500..510 cooking/default-snbt/explode/projectiles/attack-strength/start-use/anvil/use-state/potions; 511..599 reserved for entity/combat/projectile/brewing ops)
     //   600..699 ClientMediaCodec   (600..606 creative-tab variants, client voices, local velocity, slot clear, world capture, look sens; 607..699 reserved)
     //   700+     Unassigned (allocate a new 100-wide block here before adding constants)
@@ -60,6 +60,57 @@ public final class HostCallCodec {
     public static final int HC_BLOCK_UPDATE_SHAPE = 127;
     public static final int HC_ROLL_BLOCK_LOOT = 128;
     public static final int HC_ITEM_SET_ENCHANT_FILTER = 129;
+    public static final int HC_SET_COLLISION_POLICY = 130;
+    public static final int HC_SET_BLOCK_COLLISION_POLICY = 131;
+    public static final int HC_SET_BLOCK_BLAST_RESISTANCE = 132;
+    public static final int HC_BLOCK_POLICY_CLEAR_SLOT = 133;
+
+    // --- Selective collision policy, blast resistance, and marrow:block_sync (MBS1) constants ---
+    public static final int COLL_MATCH_ALL = 0;
+    public static final int COLL_MATCH_HOSTILE = 1;
+    public static final int COLL_MATCH_PASSIVE = 2;
+    public static final int COLL_MATCH_PLAYER = 3;
+    public static final int COLL_MATCH_PLAYER_NAME_HASH = 4;
+    public static final int COLL_MATCH_PLAYER_UUID = 5;
+    public static final int COLL_MATCH_ITEM_ENTITY = 6;
+    public static final int COLL_MATCH_NON_LIVING = 7;
+    public static final int COLL_MATCH_PROJECTILE = 8;
+    public static final int COLL_MATCH_MAX = 8;
+    public static final int COLL_POLICY_DEFAULT_SOLID = 1 << 0;
+    public static final int COLL_POLICY_INSET_CONTACT = 1 << 1;
+    public static final int COLL_POLICY_FLAGS_MASK = COLL_POLICY_DEFAULT_SOLID | COLL_POLICY_INSET_CONTACT;
+    public static final int COLL_RULE_BYTES = 24;
+    public static final int COLL_POLICY_MAX_RULES = 32;
+    public static final int COLL_POLICY_MAX_PER_SLOT = 4096;
+    public static final int COLL_POLICY_BATCH_MAX = 4096;
+    public static final int COLL_POLICY_MAX_BLOCKS = 65_536;
+    public static final int BLAST_FLAG_NO_ENTITY_DESTROY = 1 << 0;
+    public static final int BLAST_FLAGS_MASK = BLAST_FLAG_NO_ENTITY_DESTROY;
+    public static final float BLAST_RESISTANCE_MAX = 3_600_000.0f;
+    public static final int BLAST_RESISTANCE_MAX_ENTRIES = 65_536;
+
+    /** Reserved S2C-only host channel syncing block imitates and selective collision policies. */
+    public static final String CHANNEL_BLOCK_SYNC = "marrow:block_sync";
+    /** {@code xxh64("marrow:block_sync", 0)}. */
+    public static final long CHANNEL_BLOCK_SYNC_HASH = Xxh64.hash(CHANNEL_BLOCK_SYNC);
+    /** Little-endian {@code "MBS1"} magic for {@link #CHANNEL_BLOCK_SYNC} S2C frames. */
+    public static final int MBS1_MAGIC = 0x3153_424D;
+    public static final int MBS1_VERSION = 1;
+    public static final int MBS1_IMITATE_SET = 1;
+    public static final int MBS1_POLICY_SET = 2;
+    public static final int MBS1_BLOCK_POLICY_SET = 3;
+    public static final int MBS1_CLEAR_SLOT = 4;
+    public static final int MBS1_RESET_ALL = 5;
+
+    /** Returns {@code true} when {@code channel} is the reserved {@link #CHANNEL_BLOCK_SYNC} channel. */
+    public static boolean isReservedChannel(String channel) {
+        return CHANNEL_BLOCK_SYNC.equals(channel);
+    }
+
+    /** Returns {@code true} when {@code chanHash} matches {@link #CHANNEL_BLOCK_SYNC_HASH}. */
+    public static boolean isReservedChannelHash(long chanHash) {
+        return chanHash == CHANNEL_BLOCK_SYNC_HASH;
+    }
 
     // --- BE NBT, block-state queries, roll_block_loot, and enchant-filter constants ---
     public static final int BE_NBT_MAX_BYTES = 2_097_152;

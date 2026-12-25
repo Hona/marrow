@@ -66,11 +66,18 @@ public final class ClientVfxCodec {
     public static final int SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD = 419;
     /** Set or clear one mod slot's vanilla rain/snow column lean ({@code Gpu.set_weather_lean}). */
     public static final int SYNC_OP_SET_WEATHER_LEAN = 420;
+    /** Set or clear batched client-side per-position {@code 0xRRGGBBAA} block-tint overrides. */
+    public static final int SYNC_OP_SET_BLOCK_TINT_BATCH = 421;
+
+    /** Maximum {@code (x, y, z)} triples per {@link #SYNC_OP_SET_BLOCK_TINT_BATCH} call. */
+    public static final int BLOCK_TINT_BATCH_MAX = 4096;
+    /** Maximum active client-side per-position block-tint overrides across all slots. */
+    public static final int BLOCK_TINT_MAX_ENTRIES = 65_536;
 
     /** Returns {@code true} when {@code op} is a client-only {@link ClientVfxCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
         return (op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND)
-            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_SET_WEATHER_LEAN);
+            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_SET_BLOCK_TINT_BATCH);
     }
 
     /** Returns {@code true} when {@code op} is a common (client or server) {@link ClientVfxCodec} sync op. */

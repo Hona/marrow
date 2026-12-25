@@ -27,8 +27,20 @@ pub const LEVEL_EVENT_DESTROY_BLOCK: u32 = 2001u32
 pub const IMITATE_CLONE_ITEM: u32 = 1u32 << 0u32
 /// `WorldWrite.set_block_imitate` flag bit 1: delegate `MarrowBlock.getDestroyProgress` (capped by `max_destroy_progress` when `> 0.0`).
 pub const IMITATE_DESTROY_PROGRESS: u32 = 1u32 << 1u32
+/// `WorldWrite.set_block_imitate` flag bit 2: delegate `MarrowBlock.{getShape, getInteractionShape, getVisualShape}` (synced to clients).
+pub const IMITATE_SHAPE: u32 = 1u32 << 2u32
+/// `WorldWrite.set_block_imitate` flag bit 3: delegate `MarrowBlock.getCollisionShape` (synced to clients).
+pub const IMITATE_COLLISION_SHAPE: u32 = 1u32 << 3u32
+/// `WorldWrite.set_block_imitate` flag bit 4: return `Shapes.empty()` from `getShape`, `getInteractionShape`, and `getVisualShape` (may be passed with `state_id = 0` when used alone; synced to clients).
+pub const IMITATE_EMPTY_OUTLINE: u32 = 1u32 << 4u32
+/// `WorldWrite.set_block_imitate` flag bit 5: delegate explosion resistance in `ExplosionDamageCalculator.getBlockExplosionResistance` when no explicit `set_block_blast_resistance` is set.
+pub const IMITATE_EXPLOSION_RESISTANCE: u32 = 1u32 << 5u32
+/// `WorldWrite.set_block_imitate` flag bit 6: delegate `MarrowBlock.{getSignal, getDirectSignal}` when no explicit `redstone_set_sided` signal is emitted.
+pub const IMITATE_REDSTONE: u32 = 1u32 << 6u32
+/// `WorldWrite.set_block_imitate` flag bit 7: append `"..?"` to `DataComponents.ITEM_NAME` on pick-block (`IMITATE_CLONE_ITEM`).
+pub const IMITATE_CLONE_GHOST_SUFFIX: u32 = 1u32 << 7u32
 /// Bitmask of all valid `IMITATE_*` flags.
-pub const IMITATE_FLAGS_MASK: u32 = IMITATE_CLONE_ITEM | IMITATE_DESTROY_PROGRESS
+pub const IMITATE_FLAGS_MASK: u32 = IMITATE_CLONE_ITEM | IMITATE_DESTROY_PROGRESS | IMITATE_SHAPE | IMITATE_COLLISION_SHAPE | IMITATE_EMPTY_OUTLINE | IMITATE_EXPLOSION_RESISTANCE | IMITATE_REDSTONE | IMITATE_CLONE_GHOST_SUFFIX
 
 /// Returns `true` when `BlockFacts.flags` marks `face` (`0=down, 1=up, 2=north, 3=south, 4=west, 5=east`) sturdy (`SupportType.FULL`).
 @budget(max_heap_allocs: 0)

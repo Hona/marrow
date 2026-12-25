@@ -9782,6 +9782,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.stopActiveSoundVoices();
         Mc264MimicModels.reset();
+        Mc264CollisionPolicy.resetRemoteClient();
         Mc264LodRenderer lod = ad.lodRenderer;
         if (lod != null) {
             lod.onWorldChanged(ad.runtime);
@@ -12017,6 +12018,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264ClientVoices.reset();
             if (newLevel == null) {
                 Mc264ClientParticles.reset();
+                Mc264CollisionPolicy.resetRemoteClient();
             } else {
                 Mc264ClientParticles.onWorldSwap();
             }
@@ -14098,7 +14100,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ServerPlayer player = listener instanceof ServerGamePacketListenerImpl game ? game.player : null;
         if (WorldIdentity.isReservedChannel(channel)
             || PackSyncCodec.CHANNEL_CFG_SYNC.equals(channel)
-            || com.marrow.hostcore.WearablesCodec.CHANNEL_TRAITS.equals(channel)) {
+            || com.marrow.hostcore.WearablesCodec.CHANNEL_TRAITS.equals(channel)
+            || com.marrow.hostcore.HostCallCodec.CHANNEL_BLOCK_SYNC.equals(channel)) {
             // S2C-only host channels; drop any C2S attempt without exposing it to mods.
             return true;
         }
@@ -14665,6 +14668,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             return true;
         }
+        if (com.marrow.hostcore.HostCallCodec.CHANNEL_BLOCK_SYNC.equals(channel)) {
+            if (ad.server == null) {
+                Mc264CollisionPolicy.onClientPayload(ad, data);
+            }
+            return true;
+        }
         if (PackSyncCodec.CHANNEL_CFG_SYNC.equals(channel)) {
             if (ad.packSyncClient != null) {
                 ad.packSyncClient.onClientCfgSyncPayload(listener, data);
@@ -14762,6 +14771,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.streamJoinedPlayer(player);
         }
         ad.playerOps.onPlayerJoin(player);
+        Mc264CollisionPolicy.syncAllToPlayer(ad, player);
         ad.pushPlayerEvent(HostAbi.EV_PLAYER_JOIN, player);
         ad.runtime.dispatchIfActive(HostAbi.HOOK_PLAYER_JOIN);
     }

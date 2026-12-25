@@ -94,6 +94,8 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     private volatile long blockHash;
     private volatile McntDefs.BlockExtras extras = McntDefs.BlockExtras.NONE;
     private volatile TagKey<Block> supportTagKey;
+    private volatile BooleanProperty canEmitProp;
+    private volatile BooleanProperty opaqueProp;
     private volatile boolean unbreakableWhenActive;
     private volatile boolean bypassSpawnProtection;
     private volatile boolean protectFromEndPlatform;
@@ -530,6 +532,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         } else {
             this.supportTagKey = null;
         }
+        Property<?> ce = this.getStateDefinition().getProperty("can_emit");
+        this.canEmitProp = (this.extras.hasFlag(McntDefs.MBLX_SIGNAL_SOURCE_PROP) && ce instanceof BooleanProperty bp) ? bp : null;
+        Property<?> oq = this.getStateDefinition().getProperty("opaque");
+        this.opaqueProp = (this.extras.hasFlag(McntDefs.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE) && oq instanceof BooleanProperty bp) ? bp : null;
     }
 
     boolean isAlwaysWaterlogged() {
@@ -1147,14 +1153,55 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
 
     @Override
     protected VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext ctx) {
+        if (Mc264BlockExtras.hasAnyImitates()) {
+            VoxelShape im = Mc264BlockExtras.resolveImitateShape(this, level, pos, ctx);
+            if (im != null) return im;
+        }
         VoxelShape ov = overrideShapeFor(state);
         return ov != null ? ov : outlineFor(state);
     }
 
     @Override
+    protected VoxelShape getInteractionShape(BlockState state, BlockGetter level, BlockPos pos) {
+        if (Mc264BlockExtras.hasAnyImitates()) {
+            VoxelShape im = Mc264BlockExtras.resolveImitateInteractionShape(this, level, pos);
+            if (im != null) return im;
+        }
+        return super.getInteractionShape(state, level, pos);
+    }
+
+    @Override
+    protected VoxelShape getVisualShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext ctx) {
+        if (Mc264BlockExtras.hasAnyImitates()) {
+            VoxelShape im = Mc264BlockExtras.resolveImitateVisualShape(this, level, pos, ctx);
+            if (im != null) return im;
+        }
+        return super.getVisualShape(state, level, pos, ctx);
+    }
+
+    @Override
     protected VoxelShape getCollisionShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext ctx) {
+        if (Mc264CollisionPolicy.hasAnyBlockPolicies()) {
+            Mc264CollisionPolicy.Verdict v = Mc264CollisionPolicy.evaluate(level, pos, ctx);
+            if (v == Mc264CollisionPolicy.Verdict.PASS) return Shapes.empty();
+            if (v == Mc264CollisionPolicy.Verdict.SOLID_INSET) return Mc264CollisionPolicy.insetShape();
+            if (v == Mc264CollisionPolicy.Verdict.SOLID) {
+                if (Mc264BlockExtras.hasAnyImitates()) {
+                    VoxelShape im = Mc264BlockExtras.resolveImitateCollisionShape(this, level, pos, ctx);
+                    if (im != null && !im.isEmpty()) return im;
+                }
+                if (!this.hasCollision) return Shapes.block();
+                VoxelShape ov = overrideShapeFor(state);
+                VoxelShape base = ov != null ? ov : collisionFor(state);
+                return base.isEmpty() ? Shapes.block() : base;
+            }
+        }
         if (!this.hasCollision) {
             return Shapes.empty();
+        }
+        if (Mc264BlockExtras.hasAnyImitates()) {
+            VoxelShape im = Mc264BlockExtras.resolveImitateCollisionShape(this, level, pos, ctx);
+            if (im != null) return im;
         }
         VoxelShape ov = overrideShapeFor(state);
         return ov != null ? ov : collisionFor(state);
@@ -1162,8 +1209,37 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
 
     @Override
     protected VoxelShape getOcclusionShape(BlockState state) {
+        if (this.extras != null && this.extras.hasFlag(McntDefs.MBLX_EMPTY_OCCLUSION)) {
+            return Shapes.empty();
+        }
         VoxelShape ov = overrideShapeFor(state);
         return ov != null ? ov : outlineFor(state);
+    }
+
+    @Override
+    protected boolean skipRendering(BlockState state, BlockState adjacentState, Direction side) {
+        if (this.extras != null && this.extras.hasFlag(McntDefs.MBLX_SKIP_SAME_NEIGHBOR)
+            && adjacentState != null && adjacentState.is(this)) {
+            return true;
+        }
+        return super.skipRendering(state, adjacentState, side);
+    }
+
+    @Override
+    protected int getLightDampening(BlockState state) {
+        if (this.extras != null && this.extras.hasFlag(McntDefs.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE)) {
+            if (state != null) {
+                if ((this.stateBits & McntDefs.STATE_ACTIVE) != 0 && Boolean.TRUE.equals(state.getValue(ACTIVE))) {
+                    return 15;
+                }
+                BooleanProperty oq = this.opaqueProp;
+                if (oq != null && Boolean.TRUE.equals(state.getValue(oq))) {
+                    return 15;
+                }
+            }
+            return 0;
+        }
+        return super.getLightDampening(state);
     }
 
     /** Returns {@code true} when this block was declared with {@link McntDefs#BLK_AIR}. */
@@ -1224,30 +1300,51 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
 
     @Override
     protected boolean isSignalSource(BlockState state) {
+        BooleanProperty ce = this.canEmitProp;
+        if (ce != null && state != null) {
+            return Boolean.TRUE.equals(state.getValue(ce));
+        }
         return signalSource || dynamicSignalSource;
     }
 
     @Override
     protected int getSignal(BlockState state, BlockGetter level, BlockPos pos, Direction direction) {
-        if (runtime == null || !(level instanceof Level lvl) || pos == null || direction == null) {
+        if (!(level instanceof Level lvl) || pos == null || direction == null) {
             return 0;
         }
-        int outFace = direction.getOpposite().get3DDataValue();
-        return runtime.getEmittedRedstoneWeak(Mc264Adapter.dimensionId(lvl), pos.getX(), pos.getY(), pos.getZ(), outFace);
+        if (runtime != null) {
+            int outFace = direction.getOpposite().get3DDataValue();
+            int sig = runtime.getEmittedRedstoneWeak(Mc264Adapter.dimensionId(lvl), pos.getX(), pos.getY(), pos.getZ(), outFace);
+            if (sig != 0) return sig;
+        }
+        return Mc264BlockExtras.hasAnyImitates()
+            ? Mc264BlockExtras.resolveImitateSignal(this, lvl, pos, direction, false)
+            : 0;
     }
 
     @Override
     protected int getDirectSignal(BlockState state, BlockGetter level, BlockPos pos, Direction direction) {
-        if (runtime == null || !(level instanceof Level lvl) || pos == null || direction == null) {
+        if (!(level instanceof Level lvl) || pos == null || direction == null) {
             return 0;
         }
-        int outFace = direction.getOpposite().get3DDataValue();
-        return runtime.getEmittedRedstoneStrong(Mc264Adapter.dimensionId(lvl), pos.getX(), pos.getY(), pos.getZ(), outFace);
+        if (runtime != null) {
+            int outFace = direction.getOpposite().get3DDataValue();
+            int sig = runtime.getEmittedRedstoneStrong(Mc264Adapter.dimensionId(lvl), pos.getX(), pos.getY(), pos.getZ(), outFace);
+            if (sig != 0) return sig;
+        }
+        return Mc264BlockExtras.hasAnyImitates()
+            ? Mc264BlockExtras.resolveImitateSignal(this, lvl, pos, direction, true)
+            : 0;
     }
 
     @Override
     protected int ownSignal(BlockState state, BlockGetter level, BlockPos pos) {
-        return emittedSignal(level, pos);
+        int sig = emittedSignal(level, pos);
+        if (sig != 0) return sig;
+        if (Mc264BlockExtras.hasAnyImitates() && level instanceof Level lvl) {
+            return Mc264BlockExtras.resolveImitateOwnSignal(this, lvl, pos);
+        }
+        return 0;
     }
 
     @Override
@@ -1508,6 +1605,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             }
             runtime.setPosMiningOverride(dim, pos.getX(), pos.getY(), pos.getZ(), null);
             Mc264BlockExtras.clearImitate(dim, pos);
+            Mc264CollisionPolicy.clearPos(level, dim, pos);
             Mc264Adapter.onMarrowBlockRemoved(level, pos);
             runtime.publishRedstoneSignal(dim, pos.getX(), pos.getY(), pos.getZ(), 0);
             runtime.onBlockEvent(

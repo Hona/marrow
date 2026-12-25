@@ -774,6 +774,7 @@ public final class Mc264RegistrySwap {
                 com.marrow.hostcore.McntExtDir.Parsed ext = com.marrow.hostcore.McntExtDir.parse(raw);
                 runtime.mergeSpawnEggDefs(ext.spawnEggs());
                 runtime.mergeExtCombatDefs(ext);
+                runtime.mergeExtBlockDefs(ext);
             } catch (IllegalArgumentException ex) {
                 if (runtime.diagnostics() != null) {
                     runtime.diagnostics().warn("MCNT_MEXT_INVALID", "Ignoring malformed slot MEXT: " + ex.getMessage());

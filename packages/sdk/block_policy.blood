@@ -1,0 +1,533 @@
+namespace marrow
+
+// Per-entity selective block collision policies, per-position blast-resistance overrides,
+// and batched client-side per-position block tints (plus deterministic `SimHost` state).
+
+/// `CollisionRule.match_kind`: matches every non-null entity.
+pub const COLL_MATCH_ALL: u8 = 0u8
+/// `CollisionRule.match_kind`: matches hostile entities (`entity instanceof Enemy`).
+pub const COLL_MATCH_HOSTILE: u8 = 1u8
+/// `CollisionRule.match_kind`: matches passive mobs (`entity instanceof Mob && !(entity instanceof Enemy)`).
+pub const COLL_MATCH_PASSIVE: u8 = 2u8
+/// `CollisionRule.match_kind`: matches any `Player`.
+pub const COLL_MATCH_PLAYER: u8 = 3u8
+/// `CollisionRule.match_kind`: matches a `Player` whose username `xxh64(name, 0)` equals `key_lo`.
+pub const COLL_MATCH_PLAYER_NAME_HASH: u8 = 4u8
+/// `CollisionRule.match_kind`: matches a `Player` whose UUID equals `(key_hi, key_lo)`.
+pub const COLL_MATCH_PLAYER_UUID: u8 = 5u8
+/// `CollisionRule.match_kind`: matches dropped `ItemEntity` instances.
+pub const COLL_MATCH_ITEM_ENTITY: u8 = 6u8
+/// `CollisionRule.match_kind`: matches non-living entities (`!(entity instanceof LivingEntity)`).
+pub const COLL_MATCH_NON_LIVING: u8 = 7u8
+/// `CollisionRule.match_kind`: matches `Projectile` entities.
+pub const COLL_MATCH_PROJECTILE: u8 = 8u8
+/// Highest valid `COLL_MATCH_*` discriminant.
+pub const COLL_MATCH_MAX: u8 = 8u8
+
+/// `WorldWrite.set_collision_policy` flag bit 0: treat unmatched entities (and null-entity contexts) as solid.
+pub const COLL_POLICY_DEFAULT_SOLID: u32 = 1u32 << 0u32
+/// `WorldWrite.set_collision_policy` flag bit 1: return `Shapes.box(0.002, 0.002, 0.002, 0.998, 0.998, 0.998)`
+/// when solid so `entityInside` still fires on contact.
+pub const COLL_POLICY_INSET_CONTACT: u32 = 1u32 << 1u32
+/// Bitmask of all valid `COLL_POLICY_*` flags.
+pub const COLL_POLICY_FLAGS_MASK: u32 = COLL_POLICY_DEFAULT_SOLID | COLL_POLICY_INSET_CONTACT
+
+/// Fixed little-endian wire size of one `CollisionRule` (`24` bytes).
+pub const COLL_RULE_BYTES: u64 = 24u64
+/// Maximum rules allowed in one `WorldWrite.set_collision_policy` definition (`32`).
+pub const COLL_POLICY_MAX_RULES: u64 = 32u64
+/// Maximum collision policies allowed per mod slot (`4096`).
+pub const COLL_POLICY_MAX_PER_SLOT: u64 = 4096u64
+/// Maximum `(x, y, z)` block triples per `WorldWrite.set_block_collision_policy` call (`4096`).
+pub const COLL_POLICY_BATCH_MAX: u64 = 4096u64
+/// Maximum total active per-position collision-policy bindings across all slots (`65536`).
+pub const COLL_POLICY_MAX_BLOCKS: u64 = 65_536u64
+
+/// `WorldWrite.set_block_blast_resistance` flag bit 0: block `WitherBoss`, `EnderDragon`, and
+/// dangerous (blue) `WitherSkull` block destruction at this position.
+pub const BLAST_FLAG_NO_ENTITY_DESTROY: u32 = 1u32 << 0u32
+/// Bitmask of all valid `BLAST_FLAG_*` bits.
+pub const BLAST_FLAGS_MASK: u32 = BLAST_FLAG_NO_ENTITY_DESTROY
+/// Maximum stored per-position blast resistance (matches vanilla bedrock, `3_600_000.0`).
+pub const BLAST_RESISTANCE_MAX: f32 = 3_600_000.0f32
+/// Maximum total active per-position blast-resistance overrides (`65536`).
+pub const BLAST_RESISTANCE_MAX_ENTRIES: u64 = 65_536u64
+
+/// Maximum `(x, y, z)` block triples per `Gpu.set_block_tint_batch` call (`4096`).
+pub const BLOCK_TINT_BATCH_MAX: u64 = 4096u64
+/// Maximum total active client-side per-position block-tint overrides (`65536`).
+pub const BLOCK_TINT_MAX_ENTRIES: u64 = 65_536u64
+
+/// One ordered 24-byte rule inside a `WorldWrite.set_collision_policy` table.
+///
+/// The host evaluates rules in order in pure Java on both server and client with zero per-tick
+/// FFM crossings; the first matching rule decides `solid` (`1`) vs pass (`0`).
+@derive(Copy, Eq)
+pub struct CollisionRule {
+    /// Entity predicate (`COLL_MATCH_*`).
+    pub match_kind: u8
+    /// `1` for solid collision, `0` for pass-through (`Shapes.empty()`).
+    pub solid: u8
+    /// Must be `0`.
+    pub pad: u16
+    /// Must be `0`.
+    pub reserved: u32
+    /// High 64 bits of player UUID for `COLL_MATCH_PLAYER_UUID` (`0` otherwise).
+    pub key_hi: u64
+    /// Low 64 bits of player UUID (`COLL_MATCH_PLAYER_UUID`) or `xxh64(name, 0)` (`COLL_MATCH_PLAYER_NAME_HASH`).
+    pub key_lo: u64
+}
+
+/// Builds an unkeyed `CollisionRule` (`key_hi = 0`, `key_lo = 0`).
+@budget(max_heap_allocs: 0)
+pub fn collision_rule(match_kind: u8, solid: bool) -> CollisionRule {
+    CollisionRule {
+        match_kind: match_kind,
+        solid: if solid { 1u8 } else { 0u8 },
+        pad: 0u16,
+        reserved: 0u32,
+        key_hi: 0u64,
+        key_lo: 0u64,
+    }
+}
+
+/// Builds a keyed `CollisionRule` for `COLL_MATCH_PLAYER_NAME_HASH` or `COLL_MATCH_PLAYER_UUID`.
+@budget(max_heap_allocs: 0)
+pub fn collision_rule_keyed(match_kind: u8, solid: bool, key_hi: u64, key_lo: u64) -> CollisionRule {
+    CollisionRule {
+        match_kind: match_kind,
+        solid: if solid { 1u8 } else { 0u8 },
+        pad: 0u16,
+        reserved: 0u32,
+        key_hi: key_hi,
+        key_lo: key_lo,
+    }
+}
+
+/// Returns `true` when `r` has a valid `match_kind`, `solid` in `0..=1`, and zeroed padding fields.
+@budget(max_heap_allocs: 0)
+pub fn collision_rule_valid(r: CollisionRule) -> bool {
+    r.match_kind <= COLL_MATCH_MAX && r.solid <= 1u8 && r.pad == 0u16 && r.reserved == 0u32
+}
+
+/// Encodes one `CollisionRule` into `dst[off .. off + 24]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_collision_rule(mut dst: [u8], off: u64, r: CollisionRule) -> bool {
+    if !collision_rule_valid(r) || off > dst.len() || dst.len() - off < COLL_RULE_BYTES {
+        return false
+    }
+    dst[off] = r.match_kind
+    dst[off + 1u64] = r.solid
+    wire.put_u16_le(mut dst, off + 2u64, 0u16)
+    wire.put_u32_le(mut dst, off + 4u64, 0u32)
+    wire.put_u64_le(mut dst, off + 8u64, r.key_hi)
+    wire.put_u64_le(mut dst, off + 16u64, r.key_lo)
+    true
+}
+
+/// Decodes and validates one `CollisionRule` from `src[off .. off + 24]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_collision_rule(src: [u8], off: u64) -> Option<CollisionRule> {
+    if off > src.len() || src.len() - off < COLL_RULE_BYTES {
+        return .None
+    }
+    let r: CollisionRule = CollisionRule {
+        match_kind: src[off],
+        solid: src[off + 1u64],
+        pad: wire.get_u16_le(src, off + 2u64),
+        reserved: wire.get_u32_le(src, off + 4u64),
+        key_hi: wire.get_u64_le(src, off + 8u64),
+        key_lo: wire.get_u64_le(src, off + 16u64),
+    }
+    if !collision_rule_valid(r) { return .None }
+    .Some(r)
+}
+
+/// Recorded collision policy in `SimHost`.
+pub struct SimCollisionPolicy {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Mod-scoped policy ID (`!= 0`).
+    pub policy_id: u32
+    /// `COLL_POLICY_*` flags.
+    pub flags: u32
+    /// Ordered rules.
+    pub rules: Vec<CollisionRule>
+}
+
+/// Recorded per-position collision-policy binding in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimBlockCollisionBinding {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Bound `policy_id` (`!= 0`).
+    pub policy_id: u32
+}
+
+/// Recorded per-position blast-resistance override in `SimHost`.
+@derive(Copy)
+pub struct SimBlockBlastOverride {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Clamped explosion resistance (`0.0..=BLAST_RESISTANCE_MAX`).
+    pub resistance: f32
+    /// `BLAST_FLAG_*` flags.
+    pub flags: u32
+}
+
+/// Recorded client-side per-position block tint in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimBlockTint {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Canonical `0xRRGGBBAA` tint (`!= 0`).
+    pub tint_rgba: u32
+}
+
+/// Deterministic `SimHost` state for collision policies, blast-resistance overrides, and block tints.
+pub struct SimBlockPolicyState {
+    /// Active collision policies keyed by `(owner_slot, policy_id)`.
+    pub policies: Vec<SimCollisionPolicy>
+    /// Active per-position collision-policy bindings.
+    pub bindings: Vec<SimBlockCollisionBinding>
+    /// Active per-position blast-resistance overrides.
+    pub blast_overrides: Vec<SimBlockBlastOverride>
+    /// Active client-side per-position block tints.
+    pub tints: Vec<SimBlockTint>
+}
+
+/// Returns an empty `SimBlockPolicyState`.
+pub fn sim_block_policy_state_new() -> SimBlockPolicyState {
+    SimBlockPolicyState {
+        policies: Vec.new<SimCollisionPolicy>(),
+        bindings: Vec.new<SimBlockCollisionBinding>(),
+        blast_overrides: Vec.new<SimBlockBlastOverride>(),
+        tints: Vec.new<SimBlockTint>(),
+    }
+}
+
+/// Applies `WorldWrite.set_collision_policy` against `SimBlockPolicyState`.
+pub fn sim_set_collision_policy_locked(
+    mut st: SimBlockPolicyState,
+    slot: u32,
+    policy_id: u32,
+    flags: u32,
+    rules: [CollisionRule],
+) -> bool {
+    if policy_id == 0u32 || (flags & (~COLL_POLICY_FLAGS_MASK)) != 0u32 || rules.len() > COLL_POLICY_MAX_RULES {
+        return false
+    }
+    if rules.len() == 0u64 {
+        let i: u64 = 0u64
+        while i < st.policies.len() {
+            if st.policies[i].owner_slot == slot && st.policies[i].policy_id == policy_id {
+                let _rm = st.policies.swap_remove(i) ?? SimCollisionPolicy { owner_slot: 0u32, policy_id: 0u32, flags: 0u32, rules: Vec.new<CollisionRule>() }
+                break
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < st.bindings.len() {
+            if st.bindings[j].owner_slot == slot && st.bindings[j].policy_id == policy_id {
+                let _rm = st.bindings.swap_remove(j) ?? SimBlockCollisionBinding { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, policy_id: 0u32 }
+            } else {
+                j += 1u64
+            }
+        }
+        return true
+    }
+    let copied: Vec<CollisionRule> = Vec.with_capacity<CollisionRule>(rules.len())
+    let k: u64 = 0u64
+    while k < rules.len() {
+        if !collision_rule_valid(rules[k]) { return false }
+        copied.push(rules[k])
+        k += 1u64
+    }
+    let slot_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.policies.len() {
+        if st.policies[i].owner_slot == slot {
+            if st.policies[i].policy_id == policy_id {
+                st.policies[i].flags = flags
+                st.policies[i].rules = move copied
+                return true
+            }
+            slot_count += 1u64
+        }
+        i += 1u64
+    }
+    if slot_count >= COLL_POLICY_MAX_PER_SLOT { return false }
+    st.policies.push(SimCollisionPolicy { owner_slot: slot, policy_id, flags, rules: move copied })
+    true
+}
+
+/// Applies `WorldWrite.set_block_collision_policy` against `SimBlockPolicyState`.
+pub fn sim_set_block_collision_policy_locked(
+    mut st: SimBlockPolicyState,
+    slot: u32,
+    dim: i32,
+    policy_id: u32,
+    coords: [i32],
+) -> u32 {
+    if coords.len() == 0u64 || (coords.len() % 3u64) != 0u64 { return 0u32 }
+    let count: u64 = coords.len() / 3u64
+    if count > COLL_POLICY_BATCH_MAX { return 0u32 }
+    if policy_id != 0u32 {
+        let exists: bool = false
+        let p: u64 = 0u64
+        while p < st.policies.len() {
+            if st.policies[p].owner_slot == slot && st.policies[p].policy_id == policy_id {
+                exists = true
+                break
+            }
+            p += 1u64
+        }
+        if !exists { return 0u32 }
+    }
+    let applied: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let x: i32 = coords[i * 3u64]
+        let y: i32 = coords[i * 3u64 + 1u64]
+        let z: i32 = coords[i * 3u64 + 2u64]
+        let found: Option<u64> = .None
+        let j: u64 = 0u64
+        while j < st.bindings.len() {
+            let b: SimBlockCollisionBinding = st.bindings[j]
+            if b.dim == dim && b.x == x && b.y == y && b.z == z {
+                found = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        if policy_id == 0u32 {
+            if found is .Some(idx) {
+                if st.bindings[idx].owner_slot == slot {
+                    let _rm = st.bindings.swap_remove(idx) ?? SimBlockCollisionBinding { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, policy_id: 0u32 }
+                    applied += 1u32
+                }
+            }
+        } else if found is .Some(idx) {
+            st.bindings[idx] = SimBlockCollisionBinding { owner_slot: slot, dim, x, y, z, policy_id }
+            applied += 1u32
+        } else if st.bindings.len() < COLL_POLICY_MAX_BLOCKS {
+            st.bindings.push(SimBlockCollisionBinding { owner_slot: slot, dim, x, y, z, policy_id })
+            applied += 1u32
+        }
+        i += 1u64
+    }
+    applied
+}
+
+/// Applies `WorldWrite.set_block_blast_resistance` against `SimBlockPolicyState`.
+pub fn sim_set_block_blast_resistance_locked(
+    mut st: SimBlockPolicyState,
+    slot: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    resistance: f32,
+    flags: u32,
+) -> bool {
+    if !resistance.is_finite() || (flags & (~BLAST_FLAGS_MASK)) != 0u32 { return false }
+    let i: u64 = 0u64
+    while i < st.blast_overrides.len() {
+        let e: SimBlockBlastOverride = st.blast_overrides[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            if resistance < 0.0f32 {
+                let _rm = st.blast_overrides.swap_remove(i) ?? SimBlockBlastOverride { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, resistance: 0.0f32, flags: 0u32 }
+                return true
+            }
+            let clamped: f32 = if resistance > BLAST_RESISTANCE_MAX { BLAST_RESISTANCE_MAX } else { resistance }
+            st.blast_overrides[i] = SimBlockBlastOverride { owner_slot: slot, dim, x, y, z, resistance: clamped, flags }
+            return true
+        }
+        i += 1u64
+    }
+    if resistance < 0.0f32 { return true }
+    if st.blast_overrides.len() >= BLAST_RESISTANCE_MAX_ENTRIES { return false }
+    let clamped: f32 = if resistance > BLAST_RESISTANCE_MAX { BLAST_RESISTANCE_MAX } else { resistance }
+    st.blast_overrides.push(SimBlockBlastOverride { owner_slot: slot, dim, x, y, z, resistance: clamped, flags })
+    true
+}
+
+/// Applies `Gpu.set_block_tint_batch` against `SimBlockPolicyState`.
+pub fn sim_set_block_tint_batch_locked(
+    mut st: SimBlockPolicyState,
+    slot: u32,
+    dim: i32,
+    tint_rgba: u32,
+    coords: [i32],
+) -> u32 {
+    if (coords.len() % 3u64) != 0u64 { return 0u32 }
+    let count: u64 = coords.len() / 3u64
+    if count > BLOCK_TINT_BATCH_MAX { return 0u32 }
+    if count == 0u64 {
+        if tint_rgba == 0u32 {
+            return sim_block_tint_clear_slot_locked(mut st, slot)
+        }
+        return 0u32
+    }
+    let applied: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let x: i32 = coords[i * 3u64]
+        let y: i32 = coords[i * 3u64 + 1u64]
+        let z: i32 = coords[i * 3u64 + 2u64]
+        let found: Option<u64> = .None
+        let j: u64 = 0u64
+        while j < st.tints.len() {
+            let t: SimBlockTint = st.tints[j]
+            if t.dim == dim && t.x == x && t.y == y && t.z == z {
+                found = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        if tint_rgba == 0u32 {
+            if found is .Some(idx) {
+                if st.tints[idx].owner_slot == slot {
+                    let _rm = st.tints.swap_remove(idx) ?? SimBlockTint { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, tint_rgba: 0u32 }
+                    applied += 1u32
+                }
+            }
+        } else if found is .Some(idx) {
+            st.tints[idx] = SimBlockTint { owner_slot: slot, dim, x, y, z, tint_rgba }
+            applied += 1u32
+        } else if st.tints.len() < BLOCK_TINT_MAX_ENTRIES {
+            st.tints.push(SimBlockTint { owner_slot: slot, dim, x, y, z, tint_rgba })
+            applied += 1u32
+        }
+        i += 1u64
+    }
+    applied
+}
+
+/// Clears all server-side collision policies, bindings, and blast overrides owned by `slot`.
+pub fn sim_block_policy_clear_slot_locked(mut st: SimBlockPolicyState, slot: u32) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.policies.len() {
+        if st.policies[i].owner_slot == slot {
+            let _rm = st.policies.swap_remove(i) ?? SimCollisionPolicy { owner_slot: 0u32, policy_id: 0u32, flags: 0u32, rules: Vec.new<CollisionRule>() }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    i = 0u64
+    while i < st.bindings.len() {
+        if st.bindings[i].owner_slot == slot {
+            let _rm = st.bindings.swap_remove(i) ?? SimBlockCollisionBinding { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, policy_id: 0u32 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    i = 0u64
+    while i < st.blast_overrides.len() {
+        if st.blast_overrides[i].owner_slot == slot {
+            let _rm = st.blast_overrides.swap_remove(i) ?? SimBlockBlastOverride { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, resistance: 0.0f32, flags: 0u32 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Clears all client-side per-position block tints owned by `slot`.
+pub fn sim_block_tint_clear_slot_locked(mut st: SimBlockPolicyState, slot: u32) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.tints.len() {
+        if st.tints[i].owner_slot == slot {
+            let _rm = st.tints.swap_remove(i) ?? SimBlockTint { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, tint_rgba: 0u32 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Evaluates the `SimHost` collision policy bound at `(dim, x, y, z)` for a synthetic entity sample.
+/// Returns `.None` when no policy is bound, or `.Some((solid, inset_contact))`.
+pub fn sim_eval_collision_policy(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    match_kind: u8,
+    key_hi: u64,
+    key_lo: u64,
+) -> Option<(bool, bool)> {
+    std.sync.Shared.with_mutex<SimState, Option<(bool, bool)>>(s, |mut st: SimState| -> Option<(bool, bool)> {
+        let owner: u32 = 0u32
+        let pid: u32 = 0u32
+        let i: u64 = 0u64
+        while i < st.block_policy.bindings.len() {
+            let b: SimBlockCollisionBinding = st.block_policy.bindings[i]
+            if b.dim == dim && b.x == x && b.y == y && b.z == z {
+                owner = b.owner_slot
+                pid = b.policy_id
+                break
+            }
+            i += 1u64
+        }
+        if pid == 0u32 { return .None }
+        let p: u64 = 0u64
+        while p < st.block_policy.policies.len() {
+            if st.block_policy.policies[p].owner_slot == owner && st.block_policy.policies[p].policy_id == pid {
+                let flags: u32 = st.block_policy.policies[p].flags
+                let inset: bool = (flags & COLL_POLICY_INSET_CONTACT) != 0u32
+                let r: u64 = 0u64
+                while r < st.block_policy.policies[p].rules.len() {
+                    let rule: CollisionRule = st.block_policy.policies[p].rules[r]
+                    let hit: bool = if rule.match_kind == COLL_MATCH_ALL {
+                        true
+                    } else if rule.match_kind == COLL_MATCH_PLAYER_NAME_HASH {
+                        (match_kind == COLL_MATCH_PLAYER || match_kind == COLL_MATCH_PLAYER_NAME_HASH) && rule.key_lo == key_lo
+                    } else if rule.match_kind == COLL_MATCH_PLAYER_UUID {
+                        (match_kind == COLL_MATCH_PLAYER || match_kind == COLL_MATCH_PLAYER_UUID) && rule.key_hi == key_hi && rule.key_lo == key_lo
+                    } else {
+                        rule.match_kind == match_kind
+                    }
+                    if hit {
+                        return .Some((rule.solid == 1u8, inset))
+                    }
+                    r += 1u64
+                }
+                return .Some(((flags & COLL_POLICY_DEFAULT_SOLID) != 0u32, inset))
+            }
+            p += 1u64
+        }
+        .None
+    })
+}

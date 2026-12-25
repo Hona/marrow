@@ -6310,6 +6310,7 @@ priv fn flush_bridge_outputs(
     rt_client_vfx_flush_pending(mut b_sl37[0u64])
     rt_client_media_flush_pending(mut b_sl37[0u64])
     rt_rwe_flush_pending(mut b_sl37[0u64])
+    rt_block_policy_flush_pending(mut b_sl37[0u64])
     let sb_traps: Vec<ServicePendingTrap> = rt_sb_take_pending_traps(mut b_sl37[0u64])
     let sb_now_ns: u64 = b_sl37[0u64].time_ns
     let bridge_dirty_saves: bool = b_sl37[0u64].world_borrowed

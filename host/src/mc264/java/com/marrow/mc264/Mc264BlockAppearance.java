@@ -230,6 +230,7 @@ public final class Mc264BlockAppearance {
         TerrainStrandSubdivider.clearCache();
         Mc264MimicModels.onModelsReloaded(modelManager);
         Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        Mc264BlockTintsClient.applyFromAdapter(ad);
         if (ad == null || modelManager == null) {
             return;
         }

@@ -2790,6 +2790,12 @@ pub shareable service Gpu {
     /// unload, quarantine, pack swap, world change, disconnect, and shutdown. Client-only; returns
     /// `false` on server, audio, job, and dedicated-server calls or without `.Render`.
     fn set_weather_lean(rain_x: f32, rain_z: f32, snow_x: f32, snow_z: f32) -> bool
+    /// Sets or clears a batched client-side per-position `0xRRGGBBAA` tint override on Marrow blocks
+    /// at `coords` (packed `(x, y, z)` triples, up to `BLOCK_TINT_BATCH_MAX = 4096` per call).
+    /// `tint_rgba == 0` clears matching entries owned by the calling mod slot (or all tints owned by
+    /// this slot when `coords` is empty). Auto-cleared on disable, quarantine, unload, disconnect, and
+    /// `clear_block_mimics`. Returns the number of positions updated or cleared. Client-only.
+    fn set_block_tint_batch(dim: i32, tint_rgba: u32, coords: [i32]) -> u32
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
@@ -5093,6 +5099,21 @@ pub shareable service WorldWrite {
     /// Sets the custom output stack, XP level cost (`>= 0`), and right-slot material cost (`>= 0`)
     /// for the active `.AnvilEval` dispatch, skipping vanilla `AnvilMenu.createResult`.
     fn anvil_set_result(result: StackHandle, xp_cost: i32, material_cost: i32) -> bool
+    /// Defines, replaces, or deletes (when `rules` is empty) a mod-slot-scoped per-entity selective
+    /// collision policy (`policy_id != 0`, up to `COLL_POLICY_MAX_RULES = 32` rules,
+    /// `COLL_POLICY_MAX_PER_SLOT = 4096` policies/mod). Evaluated in pure Java on both server and
+    /// client (synced to remote clients) with zero per-tick FFM crossings. Server-only.
+    fn set_collision_policy(policy_id: u32, flags: u32, rules: [CollisionRule]) -> bool
+    /// Binds or clears (`policy_id == 0`) a mod-slot-scoped collision policy across packed `(x, y, z)`
+    /// triples in `coords` (up to `COLL_POLICY_BATCH_MAX = 4096` per call, `65536` total cap).
+    /// Auto-cleared when a `MarrowBlock` is removed, on mod disable/quarantine/unload, and on server stop.
+    /// Returns the number of positions updated or cleared. Server-only.
+    fn set_block_collision_policy(dim: i32, policy_id: u32, coords: [i32]) -> u32
+    /// Sets or clears (`resistance < 0.0`) a per-position explosion-resistance override (clamped to
+    /// `BLAST_RESISTANCE_MAX = 3_600_000.0`) with optional `BLAST_FLAG_NO_ENTITY_DESTROY` (blocks
+    /// Wither, Ender Dragon, and dangerous Wither skull destruction). Auto-cleared on block removal,
+    /// mod disable/quarantine/unload, and server stop. Server-only.
+    fn set_block_blast_resistance(dim: i32, x: i32, y: i32, z: i32, resistance: f32, flags: u32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

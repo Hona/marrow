@@ -104,6 +104,8 @@ priv struct MextSpans {
     pub mskl: TableSpan
     pub has_msmt: bool
     pub msmt: TableSpan
+    pub has_mbtn: bool
+    pub mbtn: TableSpan
 }
 
 priv fn empty_mext_spans() -> MextSpans {
@@ -125,6 +127,8 @@ priv fn empty_mext_spans() -> MextSpans {
         mskl: empty_span()
         has_msmt: false
         msmt: empty_span()
+        has_mbtn: false
+        mbtn: empty_span()
     }
 }
 
@@ -368,6 +372,10 @@ priv fn append_mext_tables(
         .Err { error } => return .Err(error),
         .Ok { value } => { if value is .Some(r) { recs.push(r) } },
     }
+    match append_mbtn_subtable(mut b, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { if value is .Some(r) { recs.push(r) } },
+    }
     if recs.len() == 0u64 {
         return .Ok(0u32)
     }
@@ -580,6 +588,12 @@ priv fn validate_mext_header(raw: [u8], layout: DirLayout) -> Result<MextSpans, 
                     .Err { error } => return .Err(error),
                     .Ok { value } => { spans.has_msmt = true; spans.msmt = value },
                 }
+            } else if tag == BLOCK_TINT_MAGIC {
+                if e_ver.to_u32() != BLOCK_TINT_VERSION { return .Err(.BadVersion) }
+                match validate_fixed_subtable_header(raw, e_off, e_len, BLOCK_TINT_MAGIC, STRIDE_BLOCK_TINT, BLOCK_TINT_VERSION, BLOCK_TINT_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { spans.has_mbtn = true; spans.mbtn = value },
+                }
             } else if (e_flags & MEXT_ENTRY_FLAG_REQUIRED) != 0u16 {
                 return .Err(.BadVersion)
             }
@@ -650,11 +664,13 @@ priv fn validate_mext_body(raw: [u8], layout: DirLayout, spans: MextSpans) -> Re
             i += 1u64
         }
     }
-    match validate_mext_combat_body(raw, po, pl, spans) {
-        .Err { error } => return .Err(error),
-        .Ok { value } => { let _ = value },
+    if validate_mext_combat_body(raw, po, pl, spans) is .Err(e) {
+        return .Err(e)
     }
-    validate_mext_skull_body(raw, po, pl, spans)
+    if validate_mext_skull_body(raw, po, pl, spans) is .Err(e) {
+        return .Err(e)
+    }
+    validate_mext_block_body(raw, spans)
 }
 
 /// Returns the number of custom `GameEvent` definitions in this view's `MEXT`/`MGEV` table.

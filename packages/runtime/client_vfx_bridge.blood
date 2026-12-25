@@ -54,6 +54,9 @@ pub struct ClientVfxBridgeState {
     /// 1024-bit mask of mod slots awaiting `SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT`.
     /// 1024-bit mask of mod slots that have created at least one retained block scene.
     pub active_scenes: [u64; 16]
+    /// 1024-bit mask of mod slots with active per-position block-tint overrides.
+    pub active_block_tints: [u64; 16]
+    /// 1024-bit mask of mod slots awaiting `SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT`.
     pub pending_clear_filters: [u64; 16]
 }
 
@@ -64,6 +67,7 @@ pub fn client_vfx_bridge_state_new() -> ClientVfxBridgeState {
         active_filters: [0u64; 16],
         active_weather: [0u64; 16],
         active_scenes: [0u64; 16],
+        active_block_tints: [0u64; 16],
         pending_clear_filters: [0u64; 16],
     }
 }
@@ -77,14 +81,16 @@ pub fn rt_client_vfx_clear_slot(mut b: HostBridge, slot: u32) {
     marrow.sim_clear_weather_lean_slot_locked(mut b.sim, slot)
     let w: u64 = (slot / 64u32).to_u64()
     let bit: u64 = 1u64 << (slot % 64u32).to_u64()
-    if ((b.client_vfx.active_filters[w] | b.client_vfx.active_weather[w] | b.client_vfx.active_scenes[w]) & bit) != 0u64 {
+    if ((b.client_vfx.active_filters[w] | b.client_vfx.active_weather[w] | b.client_vfx.active_scenes[w] | b.client_vfx.active_block_tints[w]) & bit) != 0u64 {
         b.client_vfx.active_filters[w] = b.client_vfx.active_filters[w] & (~bit)
         b.client_vfx.active_weather[w] = b.client_vfx.active_weather[w] & (~bit)
         b.client_vfx.active_scenes[w] = b.client_vfx.active_scenes[w] & (~bit)
+        b.client_vfx.active_block_tints[w] = b.client_vfx.active_block_tints[w] & (~bit)
         b.client_vfx.pending_clear_filters[w] = b.client_vfx.pending_clear_filters[w] | bit
     }
     let _cleared_scenes: u32 = marrow.sim_block_scene_clear_slot_locked(mut b.sim.block_scene, slot)
     marrow.sim_clear_client_particle_wind_field_locked(mut b.sim.client_vfx, slot)
+    let _cleared_tints: u32 = marrow.sim_block_tint_clear_slot_locked(mut b.sim.block_policy, slot)
 }
 
 /// Flushes pending quarantined/unloaded particle-filter clears (host handler is thread-safe).

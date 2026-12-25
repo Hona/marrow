@@ -7832,6 +7832,30 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_anvil_set_result(mut b_sl[0u64], result, xp_cost, material_cost)
     }
+    fn set_collision_policy(policy_id: u32, flags: u32, rules: [marrow.CollisionRule]) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        rtw_set_collision_policy(mut b_sl[0u64], slot, policy_id, flags, rules)
+    }
+    fn set_block_collision_policy(dim: i32, policy_id: u32, coords: [i32]) -> u32 {
+        if h == 0u64 { return 0u32 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        rtw_set_block_collision_policy(mut b_sl[0u64], slot, dim, policy_id, coords)
+    }
+    fn set_block_blast_resistance(dim: i32, x: i32, y: i32, z: i32, resistance: f32, flags: u32) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        rtw_set_block_blast_resistance(mut b_sl[0u64], slot, dim, x, y, z, resistance, flags)
+    }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)
     }
@@ -8094,7 +8118,14 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         {
             return false
         }
-        let req: [u8; 28] = [0u8; 28]
+        let slot: u32 = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let s: u32 = b_sl[0u64].active_mod_slot
+            rt_box_put<HostBridge>(h, move b_bx)
+            s
+        }
+        let req: [u8; 32] = [0u8; 32]
         wire.put_i32_le(mut req, 0u64, dim)
         wire.put_i32_le(mut req, 4u64, x)
         wire.put_i32_le(mut req, 8u64, y)
@@ -8102,7 +8133,15 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         wire.put_u32_le(mut req, 16u64, state_id)
         wire.put_u32_le(mut req, 20u64, max_destroy_progress.to_bits())
         wire.put_u32_le(mut req, 24u64, flags)
-        rtw_hc_bool(rt_host_sync_ctx_take(h), HC_SET_BLOCK_IMITATE, req)
+        wire.put_u32_le(mut req, 28u64, slot)
+        let ok: bool = rtw_hc_bool(rt_host_sync_ctx_take(h), HC_SET_BLOCK_IMITATE, req)
+        if ok && flags != 0u32 && slot < MAX_MOD_SLOTS {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_block_policy_mark_slot(mut b_sl[0u64], slot)
+            rt_box_put<HostBridge>(h, move b_bx)
+        }
+        ok
     }
     fn dispense_set_result(item_hash: u64, meta_id: u32, count: u32) -> bool {
         if h == 0u64 || count > 99u32 { return false }

@@ -1399,6 +1399,10 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == HC_BLOCK_ENTITY_NBT_SET
         || op == HC_ROLL_BLOCK_LOOT
         || op == HC_ITEM_SET_ENCHANT_FILTER
+        || op == HC_SET_COLLISION_POLICY
+        || op == HC_SET_BLOCK_COLLISION_POLICY
+        || op == HC_SET_BLOCK_BLAST_RESISTANCE
+        || op == HC_BLOCK_POLICY_CLEAR_SLOT
         // 200..299: DebugScreenCodec (6 mutating)
         || op == SYNC_OP_DEBUG_OVERLAY_CONTROL
         || op == SYNC_OP_DEBUG_REGISTER_ENTRY
@@ -1441,6 +1445,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_UI_BLOCK_SCENE
         || op == SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD
         || op == SYNC_OP_SET_WEATHER_LEAN
+        || op == SYNC_OP_SET_BLOCK_TINT_BATCH
         // 600..699: ClientMediaCodec (7 mutating; capture_world_poll consumes completed captures)
         || op == SYNC_OP_CREATIVE_TAB_SET_STACKS
         || op == SYNC_OP_CLIENT_SOUND_VOICE

@@ -47,6 +47,15 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.BooleanProperty;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.core.Direction;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Dedicated-server-safe helpers and {@link com.marrow.hostcore.Mc264Hooks} callbacks for Pillar H
@@ -65,17 +74,30 @@ public final class Mc264BlockExtras {
     /** {@code WorldWrite.set_block_imitate} flag bits. */
     public static final int IMITATE_CLONE_ITEM = 1 << 0;
     public static final int IMITATE_DESTROY_PROGRESS = 1 << 1;
-    public static final int IMITATE_FLAGS_MASK = IMITATE_CLONE_ITEM | IMITATE_DESTROY_PROGRESS;
+    public static final int IMITATE_SHAPE = 1 << 2;
+    public static final int IMITATE_COLLISION_SHAPE = 1 << 3;
+    public static final int IMITATE_EMPTY_OUTLINE = 1 << 4;
+    public static final int IMITATE_EXPLOSION_RESISTANCE = 1 << 5;
+    public static final int IMITATE_REDSTONE = 1 << 6;
+    public static final int IMITATE_CLONE_GHOST_SUFFIX = 1 << 7;
+    public static final int IMITATE_FLAGS_MASK =
+        IMITATE_CLONE_ITEM | IMITATE_DESTROY_PROGRESS | IMITATE_SHAPE | IMITATE_COLLISION_SHAPE
+            | IMITATE_EMPTY_OUTLINE | IMITATE_EXPLOSION_RESISTANCE | IMITATE_REDSTONE
+            | IMITATE_CLONE_GHOST_SUFFIX;
 
     record DimPos(int dim, long posLong) {}
-    record ImitateEntry(BlockState state, float maxDestroyProgress, int flags) {}
+    record ImitateEntry(BlockState state, float maxDestroyProgress, int flags, int ownerSlot) {}
+    record ImitateSnapshot(int dim, long posLong, BlockState state, float maxDestroyProgress, int flags, int ownerSlot) {}
 
     private static final Set<Block> BURNING_PATH_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<Block> WATER_EXTINGUISH_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final ConcurrentHashMap<DimPos, ImitateEntry> IMITATES = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<DimPos, ImitateEntry> REMOTE_IMITATES = new ConcurrentHashMap<>();
+    private static final ThreadLocal<Boolean> IN_IMITATE = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static volatile int burningCount;
     private static volatile int extinguishCount;
     private static volatile int imitateCount;
+    private static volatile int remoteImitateCount;
     private static volatile boolean hasPlainEntities;
 
     private Mc264BlockExtras() {}
@@ -88,9 +110,73 @@ public final class Mc264BlockExtras {
         return hasPlainEntities;
     }
 
+    static boolean hasAnyImitates() {
+        return imitateCount != 0 || remoteImitateCount != 0;
+    }
+
+    static int remoteImitateCount() {
+        return remoteImitateCount;
+    }
+
     static void reset() {
         IMITATES.clear();
         imitateCount = 0;
+        Mc264CollisionPolicy.reset();
+    }
+
+    static void resetRemoteClient() {
+        REMOTE_IMITATES.clear();
+        remoteImitateCount = 0;
+    }
+
+    static boolean clearImitatesBySlot(int slot) {
+        if (imitateCount == 0 || slot < 0) return false;
+        boolean removed = IMITATES.entrySet().removeIf(e -> e.getValue().ownerSlot() == slot);
+        if (removed) imitateCount = IMITATES.size();
+        return removed;
+    }
+
+    static void clearRemoteImitatesBySlot(int slot) {
+        if (remoteImitateCount == 0 || slot < 0) return;
+        if (REMOTE_IMITATES.entrySet().removeIf(e -> e.getValue().ownerSlot() == slot)) {
+            remoteImitateCount = REMOTE_IMITATES.size();
+        }
+    }
+
+    static List<ImitateSnapshot> snapshotImitates() {
+        if (imitateCount == 0) return List.of();
+        ArrayList<ImitateSnapshot> out = new ArrayList<>(IMITATES.size());
+        for (Map.Entry<DimPos, ImitateEntry> e : IMITATES.entrySet()) {
+            ImitateEntry v = e.getValue();
+            out.add(new ImitateSnapshot(e.getKey().dim(), e.getKey().posLong(),
+                v.state(), v.maxDestroyProgress(), v.flags(), v.ownerSlot()));
+        }
+        return out;
+    }
+
+    static void applyRemoteImitate(Mc264Adapter ad, int dim, long posLong, int stateId, float maxProg, int flags, int ownerSlot) {
+        if (!Float.isFinite(maxProg) || maxProg < 0.0f || (flags & ~IMITATE_FLAGS_MASK) != 0) return;
+        DimPos key = new DimPos(dim, posLong);
+        if (flags == 0 || (stateId == 0 && flags != IMITATE_EMPTY_OUTLINE)) {
+            if (REMOTE_IMITATES.remove(key) != null) remoteImitateCount = REMOTE_IMITATES.size();
+            return;
+        }
+        BlockState target = null;
+        if (stateId != 0) {
+            target = ad != null ? ad.resolveBlockState(stateId, "remote_block_imitate") : null;
+            if (target == null || target.isAir()) return;
+        }
+        if (!REMOTE_IMITATES.containsKey(key) && REMOTE_IMITATES.size() >= MAX_IMITATE_ENTRIES) return;
+        REMOTE_IMITATES.put(key, new ImitateEntry(target, maxProg, flags, ownerSlot));
+        remoteImitateCount = REMOTE_IMITATES.size();
+    }
+
+    private static ImitateEntry lookupImitate(Level lvl, int dim, long posLong) {
+        DimPos key = new DimPos(dim, posLong);
+        if (lvl.isClientSide() && remoteImitateCount > 0) {
+            return REMOTE_IMITATES.get(key);
+        }
+        return imitateCount > 0 ? IMITATES.get(key) : null;
     }
 
     static void registerBlockFlags(Block blk, McntDefs.BlockExtras ex) {
@@ -186,7 +272,7 @@ public final class Mc264BlockExtras {
     }
 
     private static int hcSetBlockImitate(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
-        if (inLen != 28) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (inLen != 28 && inLen != 32) return HostCallCodec.HC_ERR_BAD_ARG;
         int dim = HostCallCodec.getLe32(in, 0);
         int x = HostCallCodec.getLe32(in, 4);
         int y = HostCallCodec.getLe32(in, 8);
@@ -194,49 +280,208 @@ public final class Mc264BlockExtras {
         int stateId = HostCallCodec.getLe32(in, 16);
         float maxProg = Float.intBitsToFloat(HostCallCodec.getLe32(in, 20));
         int flags = HostCallCodec.getLe32(in, 24);
+        int ownerSlot = inLen == 32 ? HostCallCodec.getLe32(in, 28) : -1;
         if (!Float.isFinite(maxProg) || maxProg < 0.0f || (flags & ~IMITATE_FLAGS_MASK) != 0) {
             return replyBool(out, outCap, false);
         }
-        DimPos key = new DimPos(dim, BlockPos.asLong(x, y, z));
-        if (stateId == 0 || flags == 0) {
-            if (IMITATES.remove(key) != null) imitateCount = IMITATES.size();
+        long posLong = BlockPos.asLong(x, y, z);
+        DimPos key = new DimPos(dim, posLong);
+        if (flags == 0 || (stateId == 0 && flags != IMITATE_EMPTY_OUTLINE)) {
+            ImitateEntry prev = IMITATES.remove(key);
+            if (prev != null) {
+                imitateCount = IMITATES.size();
+                if ((prev.flags & IMITATE_REDSTONE) != 0) {
+                    notifyImitateRedstone(ad, dim, x, y, z);
+                }
+                Mc264CollisionPolicy.broadcastImitateDelta(ad, dim, posLong, 0, 0.0f, 0, ownerSlot);
+            }
             return replyBool(out, outCap, true);
         }
-        BlockState target = ad.resolveBlockState(stateId, "set_block_imitate");
-        if (target == null || target.isAir() || target.getBlock() instanceof MarrowBlock) {
-            return replyBool(out, outCap, false);
+        BlockState target = null;
+        if (stateId != 0) {
+            target = ad.resolveBlockState(stateId, "set_block_imitate");
+            if (target == null || target.isAir()) {
+                return replyBool(out, outCap, false);
+            }
         }
         if (!IMITATES.containsKey(key) && IMITATES.size() >= MAX_IMITATE_ENTRIES) {
             return replyBool(out, outCap, false);
         }
-        IMITATES.put(key, new ImitateEntry(target, maxProg, flags));
+        ImitateEntry prev = IMITATES.put(key, new ImitateEntry(target, maxProg, flags, ownerSlot));
         imitateCount = IMITATES.size();
+        if (((flags & IMITATE_REDSTONE) != 0) || (prev != null && (prev.flags & IMITATE_REDSTONE) != 0)) {
+            notifyImitateRedstone(ad, dim, x, y, z);
+        }
+        int wireSid = target != null ? Block.getId(target) : 0;
+        Mc264CollisionPolicy.broadcastImitateDelta(ad, dim, posLong, wireSid, maxProg, flags, ownerSlot);
         return replyBool(out, outCap, true);
+    }
+
+    private static void notifyImitateRedstone(Mc264Adapter ad, int dim, int x, int y, int z) {
+        if (ad == null) return;
+        MinecraftServer srv = ad.server();
+        if (srv == null || !srv.isSameThread()) return;
+        ServerLevel sl = ad.levelForDim(dim);
+        if (sl == null || !sl.hasChunk(x >> 4, z >> 4)) return;
+        BlockPos pos = new BlockPos(x, y, z);
+        if (!sl.isInValidBounds(pos)) return;
+        Block blk = sl.getBlockState(pos).getBlock();
+        sl.updateNeighborsAt(pos, blk, null);
     }
 
     static void clearImitate(int dim, BlockPos pos) {
         if (imitateCount == 0 || pos == null) return;
-        if (IMITATES.remove(new DimPos(dim, pos.asLong())) != null) {
+        long pl = pos.asLong();
+        ImitateEntry prev = IMITATES.remove(new DimPos(dim, pl));
+        if (prev != null) {
             imitateCount = IMITATES.size();
+            Mc264CollisionPolicy.broadcastImitateDelta(Mc264Adapter.activeAdapter(), dim, pl, 0, 0.0f, 0, prev.ownerSlot());
         }
     }
 
     static ItemStack resolveImitateClone(LevelReader level, BlockPos pos, boolean includeData) {
-        if (imitateCount == 0 || pos == null || !(level instanceof Level lvl)) return null;
-        ImitateEntry e = IMITATES.get(new DimPos(Mc264Adapter.dimensionId(lvl), pos.asLong()));
-        if (e == null || (e.flags & IMITATE_CLONE_ITEM) == 0) return null;
-        return e.state.getCloneItemStack(level, pos, includeData);
+        if (!hasAnyImitates() || pos == null || !(level instanceof Level lvl) || Boolean.TRUE.equals(IN_IMITATE.get())) {
+            return null;
+        }
+        ImitateEntry e = lookupImitate(lvl, Mc264Adapter.dimensionId(lvl), pos.asLong());
+        if (e == null || e.state == null || (e.flags & IMITATE_CLONE_ITEM) == 0) return null;
+        IN_IMITATE.set(Boolean.TRUE);
+        try {
+            ItemStack stack = e.state.getCloneItemStack(level, pos, includeData);
+            if (stack != null && !stack.isEmpty() && (e.flags & IMITATE_CLONE_GHOST_SUFFIX) != 0) {
+                stack = stack.copy();
+                Component base = stack.getItemName();
+                stack.set(DataComponents.ITEM_NAME, base.copy().append("..?"));
+            }
+            return stack;
+        } finally {
+            IN_IMITATE.set(Boolean.FALSE);
+        }
     }
 
     static float applyImitateDestroyProgress(BlockGetter level, BlockPos pos, Player player, float fallback) {
-        if (imitateCount == 0 || pos == null || player == null || !(level instanceof Level lvl)) return fallback;
-        ImitateEntry e = IMITATES.get(new DimPos(Mc264Adapter.dimensionId(lvl), pos.asLong()));
-        if (e == null || (e.flags & IMITATE_DESTROY_PROGRESS) == 0) return fallback;
-        float p = e.state.getDestroyProgress(player, level, pos);
-        if (e.maxDestroyProgress > 0.0f && p > e.maxDestroyProgress) {
-            p = e.maxDestroyProgress;
+        if (!hasAnyImitates() || pos == null || player == null || Boolean.TRUE.equals(IN_IMITATE.get())) {
+            return fallback;
         }
-        return p;
+        Level lvl = Mc264CollisionPolicy.levelOf(level);
+        if (lvl == null) return fallback;
+        ImitateEntry e = lookupImitate(lvl, Mc264Adapter.dimensionId(lvl), pos.asLong());
+        if (e == null || e.state == null || (e.flags & IMITATE_DESTROY_PROGRESS) == 0) return fallback;
+        IN_IMITATE.set(Boolean.TRUE);
+        try {
+            float p = e.state.getDestroyProgress(player, level, pos);
+            if (e.maxDestroyProgress > 0.0f && p > e.maxDestroyProgress) {
+                p = e.maxDestroyProgress;
+            }
+            return p;
+        } finally {
+            IN_IMITATE.set(Boolean.FALSE);
+        }
+    }
+
+    static VoxelShape resolveImitateShape(Block self, BlockGetter level, BlockPos pos, CollisionContext ctx) {
+        if (!hasAnyImitates() || pos == null || Boolean.TRUE.equals(IN_IMITATE.get())) return null;
+        Level lvl = Mc264CollisionPolicy.levelOf(level);
+        if (lvl == null) return null;
+        ImitateEntry e = lookupImitate(lvl, Mc264Adapter.dimensionId(lvl), pos.asLong());
+        if (e == null) return null;
+        if ((e.flags & IMITATE_EMPTY_OUTLINE) != 0) return Shapes.empty();
+        if ((e.flags & IMITATE_SHAPE) == 0 || e.state == null || e.state.getBlock() == self) return null;
+        IN_IMITATE.set(Boolean.TRUE);
+        try {
+            return e.state.getShape(level, pos, ctx);
+        } finally {
+            IN_IMITATE.set(Boolean.FALSE);
+        }
+    }
+
+    static VoxelShape resolveImitateInteractionShape(Block self, BlockGetter level, BlockPos pos) {
+        if (!hasAnyImitates() || pos == null || Boolean.TRUE.equals(IN_IMITATE.get())) return null;
+        Level lvl = Mc264CollisionPolicy.levelOf(level);
+        if (lvl == null) return null;
+        ImitateEntry e = lookupImitate(lvl, Mc264Adapter.dimensionId(lvl), pos.asLong());
+        if (e == null) return null;
+        if ((e.flags & IMITATE_EMPTY_OUTLINE) != 0) return Shapes.empty();
+        if ((e.flags & IMITATE_SHAPE) == 0 || e.state == null || e.state.getBlock() == self) return null;
+        IN_IMITATE.set(Boolean.TRUE);
+        try {
+            return e.state.getInteractionShape(level, pos);
+        } finally {
+            IN_IMITATE.set(Boolean.FALSE);
+        }
+    }
+
+    static VoxelShape resolveImitateVisualShape(Block self, BlockGetter level, BlockPos pos, CollisionContext ctx) {
+        if (!hasAnyImitates() || pos == null || Boolean.TRUE.equals(IN_IMITATE.get())) return null;
+        Level lvl = Mc264CollisionPolicy.levelOf(level);
+        if (lvl == null) return null;
+        ImitateEntry e = lookupImitate(lvl, Mc264Adapter.dimensionId(lvl), pos.asLong());
+        if (e == null) return null;
+        if ((e.flags & IMITATE_EMPTY_OUTLINE) != 0) return Shapes.empty();
+        if ((e.flags & IMITATE_SHAPE) == 0 || e.state == null || e.state.getBlock() == self) return null;
+        IN_IMITATE.set(Boolean.TRUE);
+        try {
+            return e.state.getVisualShape(level, pos, ctx);
+        } finally {
+            IN_IMITATE.set(Boolean.FALSE);
+        }
+    }
+
+    static VoxelShape resolveImitateCollisionShape(Block self, BlockGetter level, BlockPos pos, CollisionContext ctx) {
+        if (!hasAnyImitates() || pos == null || Boolean.TRUE.equals(IN_IMITATE.get())) return null;
+        Level lvl = Mc264CollisionPolicy.levelOf(level);
+        if (lvl == null) return null;
+        ImitateEntry e = lookupImitate(lvl, Mc264Adapter.dimensionId(lvl), pos.asLong());
+        if (e == null || (e.flags & IMITATE_COLLISION_SHAPE) == 0 || e.state == null || e.state.getBlock() == self) {
+            return null;
+        }
+        IN_IMITATE.set(Boolean.TRUE);
+        try {
+            return e.state.getCollisionShape(level, pos, ctx);
+        } finally {
+            IN_IMITATE.set(Boolean.FALSE);
+        }
+    }
+
+    static float resolveImitateExplosionResistance(Level lvl, int dim, long posLong, Block self) {
+        if (!hasAnyImitates() || lvl == null) return -1.0f;
+        ImitateEntry e = lookupImitate(lvl, dim, posLong);
+        if (e == null || (e.flags & IMITATE_EXPLOSION_RESISTANCE) == 0 || e.state == null || e.state.getBlock() == self) {
+            return -1.0f;
+        }
+        return e.state.getBlock().getExplosionResistance();
+    }
+
+    static int resolveImitateOwnSignal(Block self, Level lvl, BlockPos pos) {
+        if (!hasAnyImitates() || lvl == null || pos == null || Boolean.TRUE.equals(IN_IMITATE.get())) {
+            return 0;
+        }
+        ImitateEntry e = lookupImitate(lvl, Mc264Adapter.dimensionId(lvl), pos.asLong());
+        if (e == null || (e.flags & IMITATE_REDSTONE) == 0 || e.state == null || e.state.getBlock() == self) {
+            return 0;
+        }
+        IN_IMITATE.set(Boolean.TRUE);
+        try {
+            return e.state.getOwnSignal(lvl, pos);
+        } finally {
+            IN_IMITATE.set(Boolean.FALSE);
+        }
+    }
+
+    static int resolveImitateSignal(Block self, Level lvl, BlockPos pos, Direction direction, boolean direct) {
+        if (!hasAnyImitates() || lvl == null || pos == null || direction == null || Boolean.TRUE.equals(IN_IMITATE.get())) {
+            return 0;
+        }
+        ImitateEntry e = lookupImitate(lvl, Mc264Adapter.dimensionId(lvl), pos.asLong());
+        if (e == null || (e.flags & IMITATE_REDSTONE) == 0 || e.state == null || e.state.getBlock() == self) {
+            return 0;
+        }
+        IN_IMITATE.set(Boolean.TRUE);
+        try {
+            return direct ? e.state.getDirectSignal(lvl, pos, direction) : e.state.getSignal(lvl, pos, direction);
+        } finally {
+            IN_IMITATE.set(Boolean.FALSE);
+        }
     }
 
     /** Returns {@code true} when {@code entity} is a {@link LivingEntity} wearing {@code minecraft:frost_walker}. */

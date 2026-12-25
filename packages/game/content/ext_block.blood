@@ -1,0 +1,246 @@
+namespace content
+
+// `MEXT` v1 sub-table `MBTN` for declarative static `BlockTintSource` registrations
+// (`BlockColors.register` on Minecraft `26.4.1`). Keeps `MBLX` v1/v2 binary-compatible.
+//
+// `MBTN` v1 record (16 B, LE, sorted strictly ascending by `(block_hash, tint_index)`):
+//   0..8   block_hash  u64  `xxh64("ns:path", 0)` (non-zero)
+//   8      tint_index  u8   model quad `tintindex` (`0..=BLOCK_TINT_MAX_INDEX`)
+//   9      tint_kind   u8   `BLOCK_TINT_GRASS..=BLOCK_TINT_CONSTANT` (`1..=5`)
+//   10..12 reserved    u16  0
+//   12..16 tint_argb   u32  `0xAARRGGBB` for `BLOCK_TINT_CONSTANT` (`0` for biome kinds)
+
+/// `BlockTintDef.tint_kind`: no static tint (rejected inside serialized `MBTN` records).
+pub const BLOCK_TINT_NONE: u8 = 0u8
+/// `BlockTintDef.tint_kind`: vanilla `BlockTintSources.grass()`.
+pub const BLOCK_TINT_GRASS: u8 = 1u8
+/// `BlockTintDef.tint_kind`: vanilla `BlockTintSources.foliage()`.
+pub const BLOCK_TINT_FOLIAGE: u8 = 2u8
+/// `BlockTintDef.tint_kind`: vanilla `BlockTintSources.dryFoliage()`.
+pub const BLOCK_TINT_DRY_FOLIAGE: u8 = 3u8
+/// `BlockTintDef.tint_kind`: vanilla `BlockTintSources.water()`.
+pub const BLOCK_TINT_WATER: u8 = 4u8
+/// `BlockTintDef.tint_kind`: vanilla `BlockTintSources.constant(tint_argb)`.
+pub const BLOCK_TINT_CONSTANT: u8 = 5u8
+/// Highest valid `BLOCK_TINT_*` kind in `MBTN` v1.
+pub const BLOCK_TINT_MAX: u8 = 5u8
+/// Highest valid `tint_index` layer in `MBTN` v1 (`0..=7`).
+pub const BLOCK_TINT_MAX_INDEX: u8 = 7u8
+
+/// One declarative static `BlockTintSource` binding in `MEXT`/`MBTN` v1 (`16` bytes).
+@derive(Copy, Eq)
+pub struct BlockTintDef {
+    /// Target block `xxh64("ns:path", 0)`.
+    pub block_hash: u64
+    /// Model quad `tintindex` layer (`0..=7`).
+    pub tint_index: u8
+    /// Tint source kind (`BLOCK_TINT_GRASS..=BLOCK_TINT_CONSTANT`).
+    pub tint_kind: u8
+    /// Constant `0xAARRGGBB` color when `tint_kind == BLOCK_TINT_CONSTANT` (otherwise `0`).
+    pub tint_argb: u32
+}
+
+@derive(Copy)
+priv struct BlockTintEntry {
+    pub seq: u64
+    pub def: BlockTintDef
+}
+
+/// Registers a static `BlockTintSource` for `tintindex: 0` on block `ns:path`.
+///
+/// Use `BLOCK_TINT_CONSTANT` with an `0xAARRGGBB` color (for example `0xFF748E00`), or one of
+/// `BLOCK_TINT_GRASS`, `BLOCK_TINT_FOLIAGE`, `BLOCK_TINT_DRY_FOLIAGE`, `BLOCK_TINT_WATER` with `0`.
+pub fn ContentPackBuilder.set_block_tint(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    tint_kind: u8,
+    tint_argb: u32,
+) {
+    add_block_tint_by_hash(mut b, id_hash(ns, path), 0u8, tint_kind, tint_argb)
+}
+
+/// Registers a static `BlockTintSource` for model quad layer `tint_index` (`0..=7`) on block `ns:path`.
+pub fn ContentPackBuilder.set_block_tint_layer(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    tint_index: u8,
+    tint_kind: u8,
+    tint_argb: u32,
+) {
+    add_block_tint_by_hash(mut b, id_hash(ns, path), tint_index, tint_kind, tint_argb)
+}
+
+/// Registers a static `BlockTintSource` by precomputed block `xxh64("ns:path", 0)`.
+pub fn ContentPackBuilder.set_block_tint_hash(
+    mut b: ContentPackBuilder,
+    block_hash: u64,
+    tint_index: u8,
+    tint_kind: u8,
+    tint_argb: u32,
+) {
+    add_block_tint_by_hash(mut b, block_hash, tint_index, tint_kind, tint_argb)
+}
+
+priv fn add_block_tint_by_hash(
+    mut b: ContentPackBuilder,
+    block_hash: u64,
+    tint_index: u8,
+    tint_kind: u8,
+    tint_argb: u32,
+) {
+    let d: BlockTintDef = BlockTintDef {
+        block_hash: block_hash
+        tint_index: tint_index
+        tint_kind: tint_kind
+        tint_argb: if tint_kind == BLOCK_TINT_CONSTANT { tint_argb } else { 0u32 }
+    }
+    b.block_tints.push(BlockTintEntry { seq: b.block_tints.len(), def: d })
+}
+
+priv fn append_mbtn_subtable(
+    mut b: ContentPackBuilder,
+    mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.block_tints.len()
+    if n == 0u64 {
+        return .Ok(.None)
+    }
+    if n > BLOCK_TINT_MAX_COUNT {
+        return .Err(.TableOutOfBounds)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let d: BlockTintDef = b.block_tints[i].def
+        if d.block_hash == 0u64
+            || d.tint_index > BLOCK_TINT_MAX_INDEX
+            || d.tint_kind == BLOCK_TINT_NONE
+            || d.tint_kind > BLOCK_TINT_MAX
+        {
+            return .Err(.MalformedPacket)
+        }
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.block_tints.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: BlockTintEntry, c: BlockTintEntry| -> Ordering {
+            if a.def.block_hash < c.def.block_hash { .Less }
+            else if a.def.block_hash > c.def.block_hash { .Greater }
+            else if a.def.tint_index < c.def.tint_index { .Less }
+            else if a.def.tint_index > c.def.tint_index { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    let uniq: Vec<BlockTintDef> = Vec.with_capacity<BlockTintDef>(n)
+    i = 0u64
+    while i < n {
+        let d: BlockTintDef = b.block_tints[i].def
+        if uniq.len() > 0u64
+            && uniq[uniq.len() - 1u64].block_hash == d.block_hash
+            && uniq[uniq.len() - 1u64].tint_index == d.tint_index
+        {
+            uniq[uniq.len() - 1u64] = d
+        } else {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    out.push_u32_le(BLOCK_TINT_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_BLOCK_TINT)
+    out.push_u32_le(BLOCK_TINT_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: BlockTintDef = uniq[i]
+        out.push_u64_le(d.block_hash)
+        out.push_byte(d.tint_index)
+        out.push_byte(d.tint_kind)
+        out.push_u16_le(0u16)
+        out.push_u32_le(d.tint_argb)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    .Ok(.Some(MextDirRec {
+        tag_magic: BLOCK_TINT_MAGIC
+        off: start.to_u32()
+        len: len.to_u32()
+        version: BLOCK_TINT_VERSION.to_u16()
+        flags: 0u16
+    }))
+}
+
+priv fn validate_mext_block_body(raw: [u8], spans: MextSpans) -> Result<(), ContentError> {
+    if spans.has_mbtn {
+        let prev_h: u64 = 0u64
+        let prev_idx: u8 = 0u8
+        let i: u64 = 0u64
+        while i < spans.mbtn.count {
+            let at: u64 = spans.mbtn.off + i * spans.mbtn.stride
+            let h: u64 = wire.get_u64_le(raw, at)
+            let idx: u8 = raw[at + 8u64]
+            let kind: u8 = raw[at + 9u64]
+            let rsv: u16 = wire.get_u16_le(raw, at + 10u64)
+            let argb: u32 = wire.get_u32_le(raw, at + 12u64)
+            if h == 0u64
+                || idx > BLOCK_TINT_MAX_INDEX
+                || kind == BLOCK_TINT_NONE
+                || kind > BLOCK_TINT_MAX
+                || rsv != 0u16
+                || (kind != BLOCK_TINT_CONSTANT && argb != 0u32)
+            {
+                return .Err(.MalformedPacket)
+            }
+            if i > 0u64 && (h < prev_h || (h == prev_h && idx <= prev_idx)) {
+                return .Err(.MalformedPacket)
+            }
+            prev_h = h
+            prev_idx = idx
+            i += 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn merge_mext_block_tables(raw: [u8], view: ContentPackView, mut b: ContentPackBuilder) {
+    let n: u32 = ContentPackView.block_tint_count(view)
+    let i: u32 = 0u32
+    while i < n {
+        if ContentPackView.block_tint_at(view, raw, i) is .Some(d) {
+            add_block_tint_by_hash(mut b, d.block_hash, d.tint_index, d.tint_kind, d.tint_argb)
+        }
+        i += 1u32
+    }
+}
+
+/// Returns the number of static `BlockTintSource` bindings in this view's `MEXT`/`MBTN` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.block_tint_count(v: ContentPackView) -> u32 {
+    v.block_tints.count.to_u32()
+}
+
+/// Returns the `BlockTintDef` at sorted index `idx` from this view's `MEXT`/`MBTN` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.block_tint_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<BlockTintDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.block_tints.count || raw.len() < v.total_bytes {
+        return .None
+    }
+    let at: u64 = v.block_tints.off + i * v.block_tints.stride
+    .Some(BlockTintDef {
+        block_hash: wire.get_u64_le(raw, at)
+        tint_index: raw[at + 8u64]
+        tint_kind: raw[at + 9u64]
+        tint_argb: wire.get_u32_le(raw, at + 12u64)
+    })
+}

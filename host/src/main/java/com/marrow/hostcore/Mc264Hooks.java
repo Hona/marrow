@@ -39,6 +39,8 @@ public final class Mc264Hooks {
     public static final String WEARABLES = "com/marrow/mc264/Mc264Wearables";
     public static final String ATTRIBUTES = "com/marrow/mc264/Mc264Attributes";
     public static final String BLOCK_EXTRAS = "com/marrow/mc264/Mc264BlockExtras";
+    public static final String COLLISION_POLICY = "com/marrow/mc264/Mc264CollisionPolicy";
+    public static final String BLOCK_TINTS_CLIENT = "com/marrow/mc264/Mc264BlockTintsClient";
     public static final String REDSTONE_WIRE = "com/marrow/mc264/Mc264RedstoneWire";
     public static final String BLOCK_ENTITY_NBT = "com/marrow/mc264/Mc264BlockEntityNbt";
     public static final String FLUIDS_CLIENT = "com/marrow/mc264/Mc264FluidsClient";
@@ -137,6 +139,11 @@ public final class Mc264Hooks {
     public static final String CLS_MODEL_BLOCK_RENDERER = "net/minecraft/client/renderer/block/ModelBlockRenderer";
     public static final String CLS_SECTION_BUFFER_BUILDER = "com/mojang/blaze3d/vertex/SectionBufferBuilder";
     public static final String CLS_ITEM_MODELS = "net/minecraft/client/renderer/item/ItemModels";
+    public static final String CLS_BLOCK_COLORS = "net/minecraft/client/color/block/BlockColors";
+    public static final String CLS_EXPLOSION_DAMAGE_CALC = "net/minecraft/world/level/ExplosionDamageCalculator";
+    public static final String CLS_WITHER_SKULL = "net/minecraft/world/entity/projectile/hurtingprojectile/WitherSkull";
+    public static final String CLS_WITHER_BOSS = "net/minecraft/world/entity/boss/wither/WitherBoss";
+    public static final String CLS_ENDER_DRAGON = "net/minecraft/world/entity/boss/enderdragon/EnderDragon";
     public static final String CLS_GUI = "net/minecraft/client/gui/Gui";
     public static final String CLS_HUD = "net/minecraft/client/gui/Hud";
     public static final String CLS_CHAT_COMPONENT = "net/minecraft/client/gui/components/ChatComponent";
@@ -1802,6 +1809,44 @@ public final class Mc264Hooks {
                 ADAPTER, "onBuildCreativeTabContents",
                 "(Lnet/minecraft/world/item/CreativeModeTab;Lnet/minecraft/world/item/CreativeModeTab$ItemDisplayParameters;)V",
                 Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_EXPLOSION_DAMAGE_CALC, List.of(
+            Hook.tailFilterReturn(
+                "getBlockExplosionResistance",
+                "(Lnet/minecraft/world/level/Explosion;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;)Ljava/util/Optional;",
+                COLLISION_POLICY, "filterExplosionResistance",
+                "(Ljava/util/Optional;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;)Ljava/util/Optional;",
+                Arg.aload(2), Arg.aload(3), Arg.aload(4), Arg.aload(5))
+        )),
+        Map.entry(CLS_WITHER_SKULL, List.of(
+            Hook.tailFilterReturn(
+                "getBlockExplosionResistance",
+                "(Lnet/minecraft/world/level/Explosion;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;F)F",
+                COLLISION_POLICY, "filterWitherSkullResistance",
+                "(FLnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;F)F",
+                Arg.aload(2), Arg.aload(3), Arg.fload(6))
+        )),
+        Map.entry(CLS_WITHER_BOSS, List.of(
+            Hook.redirectInvoke(
+                "customServerAiStep",
+                "(Lnet/minecraft/server/level/ServerLevel;)V",
+                InvokeMatch.first(
+                    "net/minecraft/server/level/ServerLevel",
+                    "destroyBlock",
+                    "(Lnet/minecraft/core/BlockPos;ZLnet/minecraft/world/entity/Entity;)Z"),
+                COLLISION_POLICY, "onWitherDestroyBlock",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;ZLnet/minecraft/world/entity/Entity;)Z")
+        )),
+        Map.entry(CLS_ENDER_DRAGON, List.of(
+            Hook.redirectInvoke(
+                "checkWalls",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/phys/AABB;)Z",
+                InvokeMatch.first(
+                    "net/minecraft/server/level/ServerLevel",
+                    "removeBlock",
+                    "(Lnet/minecraft/core/BlockPos;Z)Z"),
+                COLLISION_POLICY, "onDragonRemoveBlock",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Z)Z")
         ))
     );
 
@@ -2367,6 +2412,13 @@ public final class Mc264Hooks {
                 MIMIC_MODELS, "onItemModelsBootstrap",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
                 Arg.aload(0))
+        )),
+        Map.entry(CLS_BLOCK_COLORS, List.of(
+            Hook.tailFilterReturn(
+                "createDefault",
+                "()Lnet/minecraft/client/color/block/BlockColors;",
+                BLOCK_TINTS_CLIENT, "onCreateDefault",
+                "(Lnet/minecraft/client/color/block/BlockColors;)Lnet/minecraft/client/color/block/BlockColors;")
         )),
         Map.entry(CLS_GUI, List.of(
             Hook.head("extractRenderState", "(Lnet/minecraft/client/DeltaTracker;ZZ)V",

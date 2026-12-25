@@ -469,6 +469,15 @@ pub const STRIDE_SMITHING_TMPL: u32 = 56u32
 /// Maximum `MSMT` records in one sub-table (`4096`).
 pub const SMITHING_TMPL_MAX_COUNT: u64 = 4096u64
 
+/// Little-endian 4-byte magic word (`"MBTN"`, `0x4E54424D`) for the `MEXT` static block-tint sub-table.
+pub const BLOCK_TINT_MAGIC: u32 = 0x4E54_424Du32
+/// Binary format version of the `MBTN` sub-table (`1`).
+pub const BLOCK_TINT_VERSION: u32 = 1u32
+/// Fixed byte stride of one `MBTN` record (`16` bytes).
+pub const STRIDE_BLOCK_TINT: u32 = 16u32
+/// Maximum `MBTN` records in one sub-table (`8192`).
+pub const BLOCK_TINT_MAX_COUNT: u64 = 8192u64
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 

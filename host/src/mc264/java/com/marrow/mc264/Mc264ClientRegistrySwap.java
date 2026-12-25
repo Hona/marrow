@@ -264,6 +264,7 @@ public final class Mc264ClientRegistrySwap {
                 throw failure;
             }
         }
+        Mc264BlockTintsClient.applyFromAdapter(adapter);
         MarrowCreativeReset.resetScreenState();
         CreativeTabPages.reset();
     }
@@ -349,6 +350,9 @@ public final class Mc264ClientRegistrySwap {
             newParticles -> rollbacks[1] = appendParticleProvidersWithRollback(adapter, newParticles),
             () -> runClientRollbacks(rollbacks)
         );
+        if (result.ok()) {
+            Mc264BlockTintsClient.applyFromAdapter(adapter);
+        }
         if (result.ok() && (result.addedItems() > 0 || result.addedTabs() > 0)) {
             CreativeTabPages.reset();
         }

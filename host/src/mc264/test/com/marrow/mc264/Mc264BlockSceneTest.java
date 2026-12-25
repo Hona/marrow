@@ -39,7 +39,7 @@ public final class Mc264BlockSceneTest {
             check(!ClientVfxCodec.isCommonSyncOp(op), "!isCommonSyncOp " + op);
         }
         check(!ClientVfxCodec.isClientSyncOp(413), "!isClientSyncOp 413");
-        check(!ClientVfxCodec.isClientSyncOp(421), "!isClientSyncOp 421");
+        check(!ClientVfxCodec.isClientSyncOp(422), "!isClientSyncOp 422");
         check(ClientVfxCodec.isValidWorldBlockFlags(
             ClientVfxCodec.WORLD_BLOCK_FULLBRIGHT | ClientVfxCodec.WORLD_BLOCK_CLIP_UV_ADJUST | ClientVfxCodec.WORLD_BLOCK_GRAYSCALE),
             "valid world block flags");

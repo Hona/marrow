@@ -7561,14 +7561,20 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 97, "expected 97 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 178,
-            "expected 178 base client target classes when agent=false, got "
+        check(serverTargets.size() == 101, "expected 101 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 183,
+            "expected 183 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 179,
-            "expected 179 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 184,
+            "expected 184 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 180, "expected 180 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 185, "expected 185 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EXPLOSION_DAMAGE_CALC, true), "server targets ExplosionDamageCalculator");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WITHER_SKULL, true), "server targets WitherSkull");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WITHER_BOSS, true), "server targets WitherBoss");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ENDER_DRAGON, true), "server targets EnderDragon");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_COLORS, true), "server skips BlockColors");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_COLORS, false), "client targets BlockColors");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WORLD_DIMENSIONS, true), "server targets WorldDimensions");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WORLD_DIMENSIONS, false, false, false),
             "base client targets WorldDimensions");

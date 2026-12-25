@@ -695,7 +695,7 @@ priv fn rt_try_svc_dynamic_port_io(
         let buf: [u8; 128] = [0u8; 128]
         sys.SysC.msys_mem_copy(in_ptr, mut buf[0u64..in_len.to_u64()])
         let .Some(req) = marrow.decode_port_io_req(buf[0u64..in_len.to_u64()]) else { return .None }
-        if !rt_is_dynamic_port_endpoint(bh, req.key.dim, req.key.x, req.key.y, req.key.z, req.key.face, req.key.domain, false) {
+        if !rt_is_dynamic_port_endpoint(bh, req.key.dim, req.key.x, req.key.y, req.key.z, req.key.face, req.key.domain, true) {
             return .None
         }
         let pio_op: u8 = if is_in { marrow.PORT_IO_OP_INSERT } else { marrow.PORT_IO_OP_EXTRACT }
@@ -704,7 +704,7 @@ priv fn rt_try_svc_dynamic_port_io(
                 bh, mod_slot, pio_op,
                 req.key.dim, req.key.x, req.key.y, req.key.z, req.key.face, req.key.domain,
                 marrow.PORT_IO_SLOT_ANY, req.resource_hash, req.meta_id, req.amount, req.simulate,
-                false, locked_here,
+                true, locked_here,
             )
         }
         return .Some(svc_reply_i64(out_ptr, out_cap, moved))

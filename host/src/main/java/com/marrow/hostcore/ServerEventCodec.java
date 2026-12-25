@@ -158,6 +158,7 @@ public final class ServerEventCodec {
     public static final int ED_FLAG_SPECTATOR = 1 << 11;
     public static final int ED_FLAG_PICKUP_DELAY = 1 << 12;
     public static final int ED_FLAG_IS_PASSENGER = 1 << 13;
+    public static final int ED_FLAG_PISTON_IGNORE = 1 << 14;
 
     /** Exact wire size of one {@code EntityEffect} entry ({@code 20 B}). */
     public static final int ENTITY_EFFECT_BYTES = 20;

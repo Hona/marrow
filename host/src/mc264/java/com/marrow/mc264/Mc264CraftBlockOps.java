@@ -93,6 +93,26 @@ public final class Mc264CraftBlockOps {
         if (ex.hasFlag(McntDefs.MBLX_INSTRUMENT_BASS)) {
             props.instrument(net.minecraft.world.level.block.state.properties.NoteBlockInstrument.BASS);
         }
+        if (ex.hasFlag(McntDefs.MBLX_FORCE_SOLID_ON)) {
+            props.forceSolidOn();
+        }
+        if (ex.hasFlag(McntDefs.MBLX_NO_LOOT_TABLE)) {
+            props.noLootTable();
+        }
+        if (ex.hasFlag(McntDefs.MBLX_NO_MOB_SPAWN)) {
+            props.isValidSpawn((s, w, p, t) -> false);
+        }
+        if (ex.hasFlag(McntDefs.MBLX_LIGHT_FROM_PROP)) {
+            props.lightLevel(state -> {
+                for (net.minecraft.world.level.block.state.properties.Property<?> prop : state.getProperties()) {
+                    if ("light".equals(prop.getName())
+                        && prop instanceof net.minecraft.world.level.block.state.properties.IntegerProperty ip) {
+                        return Math.clamp(state.getValue(ip).intValue(), 0, 15);
+                    }
+                }
+                return 0;
+            });
+        }
         if (ex.bounceLiving() > 0.0f) {
             props.bounceRestitution(ex.bounceLiving());
         }

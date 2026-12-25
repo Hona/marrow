@@ -222,7 +222,15 @@ public final class McntDefs {
     public static final int MBLX_NEIGHBOR_EVENT = 1 << 16;
     public static final int MBLX_INSTRUMENT_BASS = 1 << 17;
     public static final int MBLX_FULL_SHADE_BRIGHTNESS = 1 << 18;
-    public static final int MBLX_FLAGS_MASK = (1 << 19) - 1;
+    public static final int MBLX_SKIP_SAME_NEIGHBOR = 1 << 19;
+    public static final int MBLX_EMPTY_OCCLUSION = 1 << 20;
+    public static final int MBLX_LIGHT_DAMPEN_WHEN_ACTIVE = 1 << 21;
+    public static final int MBLX_FORCE_SOLID_ON = 1 << 22;
+    public static final int MBLX_NO_LOOT_TABLE = 1 << 23;
+    public static final int MBLX_LIGHT_FROM_PROP = 1 << 24;
+    public static final int MBLX_SIGNAL_SOURCE_PROP = 1 << 25;
+    public static final int MBLX_NO_MOB_SPAWN = 1 << 26;
+    public static final int MBLX_FLAGS_MASK = (1 << 27) - 1;
     public static final int PUSH_DEFAULT = 0;
     public static final int PUSH_PULL = 1;
     public static final int PUSH_POPPED = 2;
@@ -1596,7 +1604,8 @@ public final class McntDefs {
         PackSyncCodec.CHANNEL_CFG_SYNC,
         PackSyncCodec.CHANNEL_XRAY,
         PackSyncCodec.CHANNEL_SCREEN,
-        WearablesCodec.CHANNEL_TRAITS
+        WearablesCodec.CHANNEL_TRAITS,
+        HostCallCodec.CHANNEL_BLOCK_SYNC
     );
 
     private static final ConcurrentHashMap<Integer, ItemDef88> ITEM_DEFS = new ConcurrentHashMap<>();

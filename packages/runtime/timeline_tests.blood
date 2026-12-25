@@ -2043,7 +2043,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_BLOCK_UPDATE_SHAPE,
             SYNC_OP_CLIPBOARD_GET,
         ]
-        let mut_ops: [u32; 73] = [
+        let mut_ops: [u32; 78] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2105,9 +2105,14 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_UI_BLOCK_SCENE,
             SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD,
             SYNC_OP_SET_WEATHER_LEAN,
+            SYNC_OP_SET_BLOCK_TINT_BATCH,
             HC_BLOCK_ENTITY_NBT_SET,
             HC_ROLL_BLOCK_LOOT,
             HC_ITEM_SET_ENCHANT_FILTER,
+            HC_SET_COLLISION_POLICY,
+            HC_SET_BLOCK_COLLISION_POLICY,
+            HC_SET_BLOCK_BLAST_RESISTANCE,
+            HC_BLOCK_POLICY_CLEAR_SLOT,
             SYNC_OP_CLIPBOARD_SET,
             SYNC_OP_EXPLODE,
             SYNC_OP_CREATIVE_TAB_SET_STACKS,

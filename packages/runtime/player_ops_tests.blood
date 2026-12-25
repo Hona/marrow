@@ -199,7 +199,7 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
 }
 
 test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
-    let ops: [u32; 100] = [
+    let ops: [u32; 105] = [
         // 1..49: player / XP orb / entity inspect
         SYNC_OP_DAMAGE_PLAYER_ITEM,
         SYNC_OP_ENDER_CHEST_SLOTS,
@@ -285,6 +285,7 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         SYNC_OP_UI_BLOCK_SCENE,
         SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD,
         SYNC_OP_SET_WEATHER_LEAN,
+        SYNC_OP_SET_BLOCK_TINT_BATCH,
         // 120..122: RWE1 batched redstone wire evaluator (HostCallCodec 100..199)
         HC_REDSTONE_WIRE_PROBE_BOX,
         HC_REDSTONE_WIRE_PROBE_BATCH,
@@ -297,6 +298,11 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         HC_BLOCK_UPDATE_SHAPE,
         HC_ROLL_BLOCK_LOOT,
         HC_ITEM_SET_ENCHANT_FILTER,
+        // 130..133: collision policies, blast resistance, slot clear (HostCallCodec 100..199)
+        HC_SET_COLLISION_POLICY,
+        HC_SET_BLOCK_COLLISION_POLICY,
+        HC_SET_BLOCK_BLAST_RESISTANCE,
+        HC_BLOCK_POLICY_CLEAR_SLOT,
         // 211..212: client-only clipboard get/set_large (DebugScreenCodec 200..299)
         SYNC_OP_CLIPBOARD_GET,
         SYNC_OP_CLIPBOARD_SET,

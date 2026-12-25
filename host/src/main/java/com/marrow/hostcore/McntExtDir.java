@@ -109,6 +109,20 @@ public final class McntExtDir {
     public static final int STRIDE_SMITHING_TMPL = 56;
     public static final int SMITHING_TMPL_MAX_COUNT = 4096;
 
+    /** Little-endian {@code "MBTN"} magic word ({@code 0x4E54424D}) for static block-tint bindings. */
+    public static final int MBTN_MAGIC = 0x4E54_424D;
+    public static final int MBTN_VERSION = 1;
+    public static final int STRIDE_BLOCK_TINT = 16;
+    public static final int BLOCK_TINT_MAX_COUNT = 8192;
+    public static final int BLOCK_TINT_NONE = 0;
+    public static final int BLOCK_TINT_GRASS = 1;
+    public static final int BLOCK_TINT_FOLIAGE = 2;
+    public static final int BLOCK_TINT_DRY_FOLIAGE = 3;
+    public static final int BLOCK_TINT_WATER = 4;
+    public static final int BLOCK_TINT_CONSTANT = 5;
+    public static final int BLOCK_TINT_MAX = 5;
+    public static final int BLOCK_TINT_MAX_INDEX = 7;
+
     /** One validated {@code MEXT} directory entry. */
     public record DirEntry(int tagMagic, int offset, int length, int version, int flags) {}
 
@@ -192,6 +206,9 @@ public final class McntExtDir {
         String additionSlotIconsCsv
     ) {}
 
+    /** Decoded 16-byte {@code MBTN} declarative static {@code BlockTintSource} binding. */
+    public record BlockTintDef(long blockHash, int tintIndex, int tintKind, int tintArgb) {}
+
     /** Parsed {@code MEXT} payload bundle (empty when {@link #MCNT_FLAG_EXT_DIR} is clear). */
     public record Parsed(
         Map<Integer, DirEntry> entries,
@@ -201,12 +218,13 @@ public final class McntExtDir {
         ItemExt2Def[] itemExt2,
         ItemAttrModDef[] itemAttrMods,
         SkullDef[] skulls,
-        SmithingTemplateDef[] smithingTemplates
+        SmithingTemplateDef[] smithingTemplates,
+        BlockTintDef[] blockTints
     ) {
         public static final Parsed EMPTY = new Parsed(
             Map.of(), new GameEventDef[0], new SpawnEggDef[0],
             new ProjectileExtraDef[0], new ItemExt2Def[0], new ItemAttrModDef[0],
-            new SkullDef[0], new SmithingTemplateDef[0]);
+            new SkullDef[0], new SmithingTemplateDef[0], new BlockTintDef[0]);
     }
 
     private record Range(long start, long end) {}
@@ -350,13 +368,48 @@ public final class McntExtDir {
         SmithingTemplateDef[] smithingTemplates = msmt != null
             ? parseSmithingTemplates(mcnt, msmt, (int) poolOff, (int) poolLen)
             : new SmithingTemplateDef[0];
+        DirEntry mbtn = entries.get(Integer.valueOf(MBTN_MAGIC));
+        BlockTintDef[] blockTints = mbtn != null ? parseBlockTints(mcnt, mbtn) : new BlockTintDef[0];
         return new Parsed(Collections.unmodifiableMap(entries), gameEvents, spawnEggs,
-            projExtras, itemExt2, itemAttrMods, skulls, smithingTemplates);
+            projExtras, itemExt2, itemAttrMods, skulls, smithingTemplates, blockTints);
     }
 
     private static boolean isKnownTag(int tag) {
         return tag == MGEV_MAGIC || tag == MSEG_MAGIC || tag == MPRJ_MAGIC
-            || tag == MIT2_MAGIC || tag == MIAM_MAGIC || tag == MSKL_MAGIC || tag == MSMT_MAGIC;
+            || tag == MIT2_MAGIC || tag == MIAM_MAGIC || tag == MSKL_MAGIC || tag == MSMT_MAGIC || tag == MBTN_MAGIC;
+    }
+
+    private static BlockTintDef[] parseBlockTints(byte[] mcnt, DirEntry e) {
+        if (e.version() != MBTN_VERSION) {
+            throw new IllegalArgumentException("unsupported MBTN version: " + e.version());
+        }
+        int cnt = validateFixedHeader(mcnt, e, MBTN_MAGIC, STRIDE_BLOCK_TINT, MBTN_VERSION, BLOCK_TINT_MAX_COUNT, "MBTN");
+        BlockTintDef[] out = new BlockTintDef[cnt];
+        long prevHash = 0L;
+        int prevIdx = -1;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_BLOCK_TINT;
+            long h = le64(mcnt, at);
+            int idx = mcnt[at + 8] & 0xFF;
+            int kind = mcnt[at + 9] & 0xFF;
+            int rsv = le16u(mcnt, at + 10);
+            int argb = Xxh64.le32(mcnt, at + 12);
+            if (h == 0L || idx > BLOCK_TINT_MAX_INDEX || kind == BLOCK_TINT_NONE || kind > BLOCK_TINT_MAX
+                || rsv != 0 || (kind != BLOCK_TINT_CONSTANT && argb != 0)) {
+                throw new IllegalArgumentException("MBTN invalid record at " + i);
+            }
+            if (i > 0) {
+                int cmp = Long.compareUnsigned(h, prevHash);
+                if (cmp < 0 || (cmp == 0 && idx <= prevIdx)) {
+                    throw new IllegalArgumentException("MBTN (block_hash, tint_index) unsorted or duplicate at " + i);
+                }
+            }
+            out[i] = new BlockTintDef(h, idx, kind, argb);
+            prevHash = h;
+            prevIdx = idx;
+        }
+        return out;
     }
 
     private static GameEventDef[] parseGameEvents(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {

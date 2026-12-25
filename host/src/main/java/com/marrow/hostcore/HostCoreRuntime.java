@@ -1912,6 +1912,7 @@ public final class HostCoreRuntime {
     private volatile Map<Long, List<McntExtDir.ItemAttrModDef>> itemAttrModsByItemHash = Collections.emptyMap();
     private volatile Map<Long, McntExtDir.SkullDef> skullsByBlockHash = Collections.emptyMap();
     private volatile Map<Long, McntExtDir.SmithingTemplateDef> smithingTemplatesByItemHash = Collections.emptyMap();
+    private volatile McntExtDir.BlockTintDef[] blockTintDefs = new McntExtDir.BlockTintDef[0];
     private static final ThreadLocal<float[]> LAST_ARMOR_PIERCE_OUT = ThreadLocal.withInitial(() -> new float[] { -1.0f });
     private volatile McntDefs.FluidDef[] fluidDefs = new McntDefs.FluidDef[0];
     private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
@@ -5918,6 +5919,7 @@ public final class HostCoreRuntime {
         this.itemAttrModsByItemHash = Collections.emptyMap();
         this.skullsByBlockHash = Collections.emptyMap();
         this.smithingTemplatesByItemHash = Collections.emptyMap();
+        this.blockTintDefs = new McntExtDir.BlockTintDef[0];
         this.fluidDefs = new McntDefs.FluidDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -6117,6 +6119,7 @@ public final class HostCoreRuntime {
                 this.spawnEggsByItemHash = Collections.unmodifiableMap(mergedEggs);
             }
             mergeExtCombatDefs(ext);
+            mergeExtBlockDefs(ext);
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_MEXT_INVALID", "Ignoring malformed MEXT extension directory: " + e.getMessage());
         }
@@ -6206,6 +6209,7 @@ public final class HostCoreRuntime {
         this.itemAttrModsByItemHash = Collections.emptyMap();
         this.skullsByBlockHash = Collections.emptyMap();
         this.smithingTemplatesByItemHash = Collections.emptyMap();
+        this.blockTintDefs = new McntExtDir.BlockTintDef[0];
         this.fluidDefs = new McntDefs.FluidDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -15037,6 +15041,21 @@ public final class HostCoreRuntime {
     public McntExtDir.SkullDef skullDef(long blockHash) { return skullsByBlockHash.get(Long.valueOf(blockHash)); }
     /** Returns the {@code MEXT}/{@code MSMT} {@code SmithingTemplateItem} descriptor for {@code itemHash}, or {@code null}. */
     public McntExtDir.SmithingTemplateDef smithingTemplate(long itemHash) { return smithingTemplatesByItemHash.get(Long.valueOf(itemHash)); }
+    /** Returns a defensive copy of loaded {@code MEXT}/{@code MBTN} static block-tint definitions. */
+    public McntExtDir.BlockTintDef[] blockTintDefs() { return blockTintDefs.clone(); }
+    /** Merges {@code MBTN} static block-tint definitions from a parsed {@code MEXT} bundle. */
+    public void mergeExtBlockDefs(McntExtDir.Parsed ext) {
+        if (ext == null || ext.blockTints().length == 0) return;
+        McntExtDir.BlockTintDef[] add = ext.blockTints();
+        McntExtDir.BlockTintDef[] prev = this.blockTintDefs;
+        if (prev.length == 0) {
+            this.blockTintDefs = add.clone();
+            return;
+        }
+        McntExtDir.BlockTintDef[] merged = java.util.Arrays.copyOf(prev, prev.length + add.length);
+        System.arraycopy(add, 0, merged, prev.length, add.length);
+        this.blockTintDefs = merged;
+    }
     /** Merges {@code MPRJ}, {@code MIT2}, and {@code MIAM} sub-tables from a parsed {@code MEXT} bundle. */
     public void mergeExtCombatDefs(McntExtDir.Parsed ext) {
         if (ext == null) return;
@@ -15567,6 +15586,11 @@ public final class HostCoreRuntime {
 
     private void publishPortMirrorRingIfNeeded() {
         if (shutdownDone || !initialized || !backend.isBound()) {
+            return;
+        }
+        if (isInHostCall() || isInNativeDispatch()) {
+            this.portMirrorPublishPending = true;
+            deferPostDispatch(this::publishPortMirrorRingIfNeeded);
             return;
         }
         synchronized (portMirrorPublishLock) {
@@ -19947,7 +19971,7 @@ public final class HostCoreRuntime {
         if (shutdownDone || channel == null || channel.isEmpty() || payload == null) {
             return false;
         }
-        if (WorldIdentity.isReservedChannel(channel) || PackSyncCodec.isReservedChannel(channel) || WearablesCodec.isReservedChannel(channel)) {
+        if (WorldIdentity.isReservedChannel(channel) || PackSyncCodec.isReservedChannel(channel) || WearablesCodec.isReservedChannel(channel) || HostCallCodec.isReservedChannel(channel)) {
             diagRing.warn("NET_RESERVED_CHANNEL", "Rejected mod S2C send on reserved channel='" + channel + "'");
             return false;
         }
@@ -20081,7 +20105,7 @@ public final class HostCoreRuntime {
             drained++;
             target = (int) meta[0];
             long chanHash = meta[2];
-            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash) || WearablesCodec.isReservedChannelHash(chanHash)) {
+            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash) || WearablesCodec.isReservedChannelHash(chanHash) || HostCallCodec.isReservedChannelHash(chanHash)) {
                 diagRing.warn("NET_RESERVED_CHANNEL", "Dropped mod S2C packet targeting reserved host channel");
                 allOk = false;
                 if (target == NET_TARGET_TRACKING) { sentTracking = true; break; }
@@ -20252,7 +20276,7 @@ public final class HostCoreRuntime {
             drained++;
             int senderId = (int) meta[0];
             long chanHash = meta[2];
-            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash) || WearablesCodec.isReservedChannelHash(chanHash)) {
+            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash) || WearablesCodec.isReservedChannelHash(chanHash) || HostCallCodec.isReservedChannelHash(chanHash)) {
                 diagRing.warn("NET_RESERVED_CHANNEL", "Dropped mod C2S packet targeting reserved host channel");
                 allOk = false;
                 continue;
@@ -20464,7 +20488,7 @@ public final class HostCoreRuntime {
     public boolean registerNetChannel(String channelId) {
         if (shutdownDone || !McntDefs.isValidChannelId(channelId)
                 || WorldIdentity.isReservedChannel(channelId)
-                || PackSyncCodec.isReservedChannel(channelId) || WearablesCodec.isReservedChannel(channelId)
+                || PackSyncCodec.isReservedChannel(channelId) || WearablesCodec.isReservedChannel(channelId) || HostCallCodec.isReservedChannel(channelId)
                 || BulkNetScheduler.CHANNEL.equals(channelId)
                 || LossyNetTransport.CHANNEL.equals(channelId)) {
             return false;
@@ -20493,7 +20517,7 @@ public final class HostCoreRuntime {
     public boolean isNetChannelAllowed(String channelId) {
         if (channelId == null || !McntDefs.isValidChannelId(channelId)
                 || WorldIdentity.isReservedChannel(channelId)
-                || PackSyncCodec.isReservedChannel(channelId) || WearablesCodec.isReservedChannel(channelId)
+                || PackSyncCodec.isReservedChannel(channelId) || WearablesCodec.isReservedChannel(channelId) || HostCallCodec.isReservedChannel(channelId)
                 || BulkNetScheduler.CHANNEL.equals(channelId)
                 || LossyNetTransport.CHANNEL.equals(channelId)) {
             return false;
@@ -20525,7 +20549,7 @@ public final class HostCoreRuntime {
         if ((serverToClient && dedicatedServer)
                 || BulkNetScheduler.CHANNEL.equals(channel)
                 || LossyNetTransport.CHANNEL.equals(channel)
-                || PackSyncCodec.isReservedChannel(channel) || WearablesCodec.isReservedChannel(channel)) {
+                || PackSyncCodec.isReservedChannel(channel) || WearablesCodec.isReservedChannel(channel) || HostCallCodec.isReservedChannel(channel)) {
             return false;
         }
         final long chanHash;
@@ -20539,7 +20563,7 @@ public final class HostCoreRuntime {
                 return false;
             }
             chanHash = Xxh64.le64(wireData, 0);
-            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash) || WearablesCodec.isReservedChannelHash(chanHash)) {
+            if (WorldIdentity.isReservedChannelHash(chanHash) || PackSyncCodec.isReservedChannelHash(chanHash) || WearablesCodec.isReservedChannelHash(chanHash) || HostCallCodec.isReservedChannelHash(chanHash)) {
                 diagRing.warn("NET_RESERVED_CHANNEL", "Rejected inbound marrow:raw frame for reserved host channel");
                 return false;
             }

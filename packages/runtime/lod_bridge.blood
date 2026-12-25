@@ -746,6 +746,7 @@ pub fn rt_lod_clear_slot(mut b: HostBridge, slot: u32) -> u32 {
     rt_terrain_subdiv_clear_slot(mut b.lod.terrain_subdiv, slot)
     rt_client_vfx_clear_slot(mut b, slot)
     rt_client_media_clear_slot(mut b, slot)
+    rt_block_policy_clear_slot(mut b, slot)
     removed
 }
 
