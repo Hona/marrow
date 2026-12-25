@@ -41,6 +41,7 @@ public final class Mc264FluidsClient {
     public static Map<Fluid, FluidModel> onBakeFluidModels(Map<Fluid, FluidModel> orig, MaterialBaker baker) {
         List<Mc264Fluids.MarrowFlowingFluid> fluids = Mc264Fluids.registeredFluids();
         if (fluids.isEmpty() || baker == null) {
+            Mc264FluidBoxModel.onFluidModelsBaked(orig);
             return orig;
         }
         Map<Fluid, FluidModel> out = new HashMap<>(orig != null ? orig : Map.of());
@@ -64,6 +65,7 @@ public final class Mc264FluidsClient {
             String dbg = "marrow:fluid/" + fid;
             out.put(f, unbaked.bake(baker, () -> dbg));
         }
+        Mc264FluidBoxModel.onFluidModelsBaked(out);
         return out;
     }
 

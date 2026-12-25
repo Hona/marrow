@@ -1,0 +1,56 @@
+namespace runtime
+
+test "pillar_p_pr2_set_block_shape_dispatch_denial_and_slot_clear" {
+    provide { sys.SysC, RtC } {
+        let in_addr: u64 = RtC.mrt_alloc_zero(512u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(64u64)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let b: HostBridge = HostBridge.new()
+        let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
+        defer {
+            let _drop: std.Box<HostBridge> = std.hot.box_take<std.Box<HostBridge>>(bh)
+        }
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        let boxes: [content.QuarterBox; 1] = [
+            content.QuarterBox { min_x: 20i16, min_y: 20i16, min_z: 20i16, max_x: 44i16, max_y: 44i16, max_z: 44i16 },
+        ]
+        let req: [u8; 412] = [0u8; 412]
+        let n: u64 = marrow.encode_set_block_shape_req(mut req, 0i32, 2i32, -60i32, 3i32, marrow.BLOCK_SHAPE_CH_ALL, boxes, 0x99u64)
+        assert n == 40u64
+        sys.SysC.msys_mem_write(in_addr, req[0u64..n])
+
+        // Capability denial.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, 0u64, fl, 0u64, 4u32, marrow.OP_WW_SET_BLOCK_SHAPE, in_addr, 40u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Offline happy path.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, fl, 0u64, 4u32, marrow.OP_WW_SET_BLOCK_SHAPE, in_addr, 40u32, out_addr, 1u32, 0u64, bh) == 1i32
+        let one: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_copy(out_addr, mut one)
+        assert one[0u64] == 1u8
+
+        // Bad channel mask rejected.
+        req[16u64] = 0x10u8
+        sys.SysC.msys_mem_write(in_addr, req[0u64..n])
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, fl, 0u64, 4u32, marrow.OP_WW_SET_BLOCK_SHAPE, in_addr, 40u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Slot clear removes dynamic shape and marks HC_BLOCK_POLICY_CLEAR_SLOT pending.
+        let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+        assert sl[0u64].sim.block_policy.shapes.len() == 1u64
+        rt_block_policy_clear_slot(mut sl[0u64], 4u32)
+        assert sl[0u64].sim.block_policy.shapes.len() == 0u64
+        assert (sl[0u64].block_policy.pending_clear[0u64] & (1u64 << 4u64)) != 0u64
+
+        // Live client-hook denial.
+        sl[0u64].is_headless_sim = false
+        sl[0u64].frame_addr = 0x1000u64
+        sl[0u64].is_server_hook = false
+        rt_box_put<HostBridge>(bh, move bx)
+        req[16u64] = marrow.BLOCK_SHAPE_CH_ALL
+        sys.SysC.msys_mem_write(in_addr, req[0u64..n])
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, fl, 0u64, 4u32, marrow.OP_WW_SET_BLOCK_SHAPE, in_addr, 40u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+    }
+}

@@ -72,8 +72,10 @@ pub const MBLX_NO_WATERLOG_FULL_CUBE: u32 = 1u32 << 28u32
 pub const MBLX_SUSTAIN_PLANT_WHEN_FULL: u32 = 1u32 << 29u32
 /// `MBLX` flag: treat non-waterlogged states as climbable for non-spectator `Player` entities only (toggleable at runtime via `WorldWrite.set_block_flag_override`).
 pub const MBLX_CLIMBABLE_PLAYER_DRY: u32 = 1u32 << 30u32
-/// Bitmask of all defined `MBLX_*` flags.
-pub const MBLX_FLAGS_MASK: u32 = (1u32 << 31u32) - 1u32
+/// `MBLX` flag: enable `BlockBehaviour.Properties.dynamicShape()` and consult per-position `WorldWrite.set_block_shape` overrides on outline, collision, and raycast queries.
+pub const MBLX_DYNAMIC_SHAPE: u32 = 1u32 << 31u32
+/// Bitmask of all defined `MBLX_*` flags (all 32 bits assigned; add future flags via `MEXT`).
+pub const MBLX_FLAGS_MASK: u32 = 0xFFFF_FFFFu32
 
 /// `BlockExtras.push_reaction`: keep the default `MarrowBlock` rule (`IMMOVEABLE` unless `BLK_TICKLESS`).
 pub const PUSH_DEFAULT: u8 = 0u8

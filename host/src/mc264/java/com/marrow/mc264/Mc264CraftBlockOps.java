@@ -146,6 +146,9 @@ public final class Mc264CraftBlockOps {
         if (ex.hasFlag(McntDefs.MBLX_NO_MOB_SPAWN)) {
             props.isValidSpawn((s, w, p, t) -> false);
         }
+        if (ex.hasFlag(McntDefs.MBLX_DYNAMIC_SHAPE)) {
+            props.dynamicShape();
+        }
 
         if (ex.hasFlag(McntDefs.MBLX_LIGHT_FROM_PROP)) {
             props.lightLevel(state -> {

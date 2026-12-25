@@ -1196,6 +1196,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             VoxelShape im = Mc264BlockExtras.resolveImitateShape(this, level, pos, ctx);
             if (im != null) return im;
         }
+        if (Mc264DynamicShapes.hasAny() && this.extras != null && this.extras.hasFlag(McntDefs.MBLX_DYNAMIC_SHAPE)) {
+            VoxelShape dyn = Mc264DynamicShapes.resolveOutline(level, pos);
+            if (dyn != null) return dyn;
+        }
         VoxelShape ov = overrideShapeFor(state);
         return applyOffset(state, pos, ov != null ? ov : outlineFor(state));
     }
@@ -1205,6 +1209,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         if (Mc264BlockExtras.hasAnyImitates()) {
             VoxelShape im = Mc264BlockExtras.resolveImitateInteractionShape(this, level, pos);
             if (im != null) return im;
+        }
+        if (Mc264DynamicShapes.hasAny() && this.extras != null && this.extras.hasFlag(McntDefs.MBLX_DYNAMIC_SHAPE)) {
+            VoxelShape dyn = Mc264DynamicShapes.resolveRaycast(level, pos);
+            if (dyn != null) return dyn;
         }
         return super.getInteractionShape(state, level, pos);
     }
@@ -1229,6 +1237,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
                     VoxelShape im = Mc264BlockExtras.resolveImitateCollisionShape(this, level, pos, ctx);
                     if (im != null && !im.isEmpty()) return im;
                 }
+                if (Mc264DynamicShapes.hasAny() && this.extras != null && this.extras.hasFlag(McntDefs.MBLX_DYNAMIC_SHAPE)) {
+                    VoxelShape dyn = Mc264DynamicShapes.resolveCollision(level, pos);
+                    if (dyn != null && !dyn.isEmpty()) return dyn;
+                }
                 if (!this.hasCollision) return Shapes.block();
                 VoxelShape ov = overrideShapeFor(state);
                 VoxelShape base = ov != null ? ov : collisionFor(state);
@@ -1241,6 +1253,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         if (Mc264BlockExtras.hasAnyImitates()) {
             VoxelShape im = Mc264BlockExtras.resolveImitateCollisionShape(this, level, pos, ctx);
             if (im != null) return im;
+        }
+        if (Mc264DynamicShapes.hasAny() && this.extras != null && this.extras.hasFlag(McntDefs.MBLX_DYNAMIC_SHAPE)) {
+            VoxelShape dyn = Mc264DynamicShapes.resolveCollision(level, pos);
+            if (dyn != null) return dyn;
         }
         VoxelShape ov = overrideShapeFor(state);
         return applyOffset(state, pos, ov != null ? ov : collisionFor(state));
@@ -1898,6 +1914,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     protected ItemStack getCloneItemStack(LevelReader level, BlockPos pos, BlockState state, boolean includeData) {
         ItemStack imitated = Mc264BlockExtras.resolveImitateClone(level, pos, includeData);
         if (imitated != null && !imitated.isEmpty()) return imitated;
+        if (Mc264DynamicShapes.hasAny()) {
+            ItemStack dynPick = Mc264DynamicShapes.resolveCloneItem(level, pos);
+            if (dynPick != null && !dynPick.isEmpty()) return dynPick;
+        }
         long ch = this.extras.cloneItemHash();
         if (ch != 0L) {
             ItemStack cloned = Mc264CraftBlockOps.resolveCloneItem(ch);

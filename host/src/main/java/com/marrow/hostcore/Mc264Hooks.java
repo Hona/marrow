@@ -2272,7 +2272,17 @@ public final class Mc264Hooks {
                 "(ZLnet/minecraft/core/BlockPos;F)V",
                 Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "isDestroying", "Z"),
                 Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyBlockPos", "Lnet/minecraft/core/BlockPos;"),
-                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyProgress", "F"))
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyProgress", "F")),
+            // Keep mining progress when components update on the same MITX_FLAG_NO_BREAK_RESET item.
+            Hook.redirectInvoke(
+                "sameDestroyTarget",
+                "(Lnet/minecraft/core/BlockPos;)Z",
+                InvokeMatch.first(
+                    CLS_ITEM_STACK,
+                    "isSameItemSameComponents",
+                    "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)Z"),
+                WORLD_OPS, "isSameItemForDestroy",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)Z")
         )),
         Map.entry(CLS_MINECRAFT, List.of(
             Hook.tail("<init>", "(Lnet/minecraft/client/main/GameConfig;)V",

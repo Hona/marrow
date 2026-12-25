@@ -921,6 +921,7 @@ public final class Mc264MimicModels {
         Identifier id = Identifier.fromNamespaceAndPath("marrow", "retextured");
         Registry.register(registry, id, RetexturedItemModel.Unbaked.MAP_CODEC);
         Mc264LayeredItemModel.register(registry);
+        Mc264FluidBoxModel.register(registry);
     }
 
     /**

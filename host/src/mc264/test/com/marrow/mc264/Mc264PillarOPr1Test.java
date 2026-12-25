@@ -91,7 +91,7 @@ public final class Mc264PillarOPr1Test {
         checkEq(1 << 24, McntDefs.MBLX_LIGHT_FROM_PROP, "MBLX_LIGHT_FROM_PROP");
         checkEq(1 << 25, McntDefs.MBLX_SIGNAL_SOURCE_PROP, "MBLX_SIGNAL_SOURCE_PROP");
         checkEq(1 << 26, McntDefs.MBLX_NO_MOB_SPAWN, "MBLX_NO_MOB_SPAWN");
-        checkEq((1 << 31) - 1, McntDefs.MBLX_FLAGS_MASK, "MBLX_FLAGS_MASK");
+        checkEq(0xFFFF_FFFF, McntDefs.MBLX_FLAGS_MASK, "MBLX_FLAGS_MASK");
 
         checkEq(1 << 14, ServerEventCodec.ED_FLAG_PISTON_IGNORE, "ED_FLAG_PISTON_IGNORE");
         check(McntDefs.DEFAULT_CHANNELS.contains(HostCallCodec.CHANNEL_BLOCK_SYNC), "marrow:block_sync in DEFAULT_CHANNELS");

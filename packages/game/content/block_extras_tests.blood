@@ -69,13 +69,15 @@ test "MBLX block extras omit default, round-trip, validate, and survive merge" {
     assert gc.clone_item_hash == id_hash("moda", "cabbage_seeds")
     assert std.bytes.eq(v1.read_str(sl1, gc.support_tag_off, gc.support_tag_len), "minecraft:dirt")
 
-    // Reject invalid flag, missing tag, stray tag, negative fall_damage_mult, NaN bounce.
-    let bad1: ContentPackBuilder = ContentPackBuilder.new()
-    bad1.add_block("m", "a", be_plain_block())
+    // Bit 31 (MBLX_DYNAMIC_SHAPE) is now assigned (all 32 MBLX bits valid); verify it encodes cleanly.
+    let dyn1: ContentPackBuilder = ContentPackBuilder.new()
+    dyn1.add_block("m", "a", be_plain_block())
     let e1: BlockExtras = block_extras_default()
-    e1.flags = 1u32 << 31u32
-    assert bad1.set_block_extras("m", "a", e1)
-    assert bad1.finish_checked() is .Err(.MalformedPacket)
+    e1.flags = MBLX_DYNAMIC_SHAPE
+    assert dyn1.set_block_extras("m", "a", e1)
+    assert dyn1.finish_checked() is .Ok(_)
+
+    // Reject missing tag, stray tag, negative fall_damage_mult, NaN bounce.
 
     let bad2: ContentPackBuilder = ContentPackBuilder.new()
     bad2.add_block("m", "a", be_plain_block())

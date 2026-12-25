@@ -1085,6 +1085,31 @@ public final class Mc264WorldOps {
     }
 
     /**
+     * Redirect target for {@code MultiPlayerGameMode.sameDestroyTarget}: preserves block-breaking
+     * progress when components update on the same {@code MITX_FLAG_NO_BREAK_RESET} Marrow item
+     * (never imports client classes).
+     */
+    public static boolean isSameItemForDestroy(ItemStack current, ItemStack destroying) {
+        if (ItemStack.isSameItemSameComponents(current, destroying)) {
+            return true;
+        }
+        if (current == null || destroying == null || current.isEmpty() || destroying.isEmpty()) {
+            return false;
+        }
+        Item item = current.getItem();
+        if (item != destroying.getItem()) {
+            return false;
+        }
+        if (item instanceof MarrowItem mi) {
+            return mi.isNoBreakReset();
+        }
+        if (item instanceof MarrowBlockItem mbi) {
+            return mbi.isNoBreakReset();
+        }
+        return false;
+    }
+
+    /**
      * Redirect target for {@code ServerPlaceRecipe.placeRecipe}: preserves shaped width and height
      * for {@link MarrowCustomRecipe} instances that declare optional shaped display metadata.
      */

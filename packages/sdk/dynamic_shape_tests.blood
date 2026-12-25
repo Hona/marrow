@@ -1,0 +1,59 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn dyn_shape_codec_zero_alloc() -> bool {
+    let boxes: [content.QuarterBox; 2] = [
+        content.QuarterBox { min_x: 20i16, min_y: 20i16, min_z: 20i16, max_x: 44i16, max_y: 44i16, max_z: 44i16 },
+        content.QuarterBox { min_x: -8i16, min_y: 24i16, min_z: 24i16, max_x: 20i16, max_y: 40i16, max_z: 40i16 },
+    ]
+    let buf: [u8; 412] = [0u8; 412]
+    let n: u64 = encode_set_block_shape_req(mut buf, 0i32, 4i32, -60i32, 9i32, BLOCK_SHAPE_CH_ALL, boxes, 0xCAFEu64)
+    if n != 52u64 { return false }
+    let .Some(b0) = decode_quarter_box_le(buf, 28u64) else { return false }
+    let .Some(b1) = decode_quarter_box_le(buf, 40u64) else { return false }
+    b0 == boxes[0u64] && b1 == boxes[1u64]
+}
+
+test "pillar_p_pr2_dynamic_shape_codecs_and_simhost" {
+    assert dyn_shape_codec_zero_alloc()
+    assert content.MBLX_DYNAMIC_SHAPE == (1u32 << 31u32)
+    assert content.MITX_FLAG_NO_BREAK_RESET == (1u32 << 18u32)
+    assert BLOCK_SHAPE_CH_OUTLINE == 1u8
+    assert BLOCK_SHAPE_CH_COLLISION == 2u8
+    assert BLOCK_SHAPE_CH_RAYCAST == 4u8
+    assert DYN_SHAPE_MAX_BOXES == 32u64
+
+    let bad_deg: content.QuarterBox = content.QuarterBox { min_x: 10i16, min_y: 0i16, min_z: 0i16, max_x: 10i16, max_y: 16i16, max_z: 16i16 }
+    let bad_oob: content.QuarterBox = content.QuarterBox { min_x: -33i16, min_y: 0i16, min_z: 0i16, max_x: 16i16, max_y: 16i16, max_z: 16i16 }
+    assert !quarter_box_shape_valid(bad_deg)
+    assert !quarter_box_shape_valid(bad_oob)
+
+    let s = sim_new()
+    defer sim_close(move s)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 2u16 })
+    let box1: [content.QuarterBox; 1] = [
+        content.QuarterBox { min_x: 16i16, min_y: 16i16, min_z: 16i16, max_x: 48i16, max_y: 48i16, max_z: 48i16 },
+    ]
+    let empty: [content.QuarterBox; 0] = []
+    let too_many: [content.QuarterBox; 33] = [box1[0u64]; 33]
+    provide { SimHost(s) } {
+        assert !WorldWrite.set_block_shape(0i32, 1i32, 2i32, 3i32, 8u8, box1, 0u64)
+        assert !WorldWrite.set_block_shape(0i32, 1i32, 2i32, 3i32, 0u8, box1, 0u64)
+        assert !WorldWrite.set_block_shape(0i32, 1i32, 2i32, 3i32, BLOCK_SHAPE_CH_ALL, too_many, 0u64)
+        assert !WorldWrite.set_block_shape(0i32, 1i32, 2i32, 3i32, BLOCK_SHAPE_CH_ALL, [bad_deg], 0u64)
+        assert WorldWrite.set_block_shape(0i32, 1i32, 2i32, 3i32, BLOCK_SHAPE_CH_ALL, box1, 0x111u64)
+        // Pick-only update preserves outline/collision/raycast.
+        assert WorldWrite.set_block_shape(0i32, 1i32, 2i32, 3i32, 0u8, empty, 0x222u64)
+        // Clear collision only.
+        assert WorldWrite.set_block_shape(0i32, 1i32, 2i32, 3i32, BLOCK_SHAPE_CH_COLLISION, empty, 0u64)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.block_policy.shapes.len() == 1u64
+        assert st.block_policy.shapes[0u64].outline.len() == 1u64
+        assert st.block_policy.shapes[0u64].collision.len() == 0u64
+        assert st.block_policy.shapes[0u64].raycast.len() == 1u64
+        assert st.block_policy.shapes[0u64].pick_item_hash == 0x222u64
+        assert sim_block_policy_clear_slot_locked(mut st.block_policy, 2u32) == 1u32
+        assert st.block_policy.shapes.len() == 0u64
+    })
+}
