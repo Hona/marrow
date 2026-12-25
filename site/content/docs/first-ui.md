@@ -87,3 +87,13 @@ marrow drive shot --stage ui -o forge-ui-dark.png
 :::
 
 Same pixel-aligned Minecraft layout in light stone and dark slate.
+
+## 4. Keyboard focus and Tab order {#focus}
+
+While a screen is open, enabled buttons, toggles, checkboxes, cycle buttons, tabs, list rows, and slots automatically join the same draw-order `Tab` / `Shift+Tab` focus order as text fields.
+
+- **Move focus:** `Tab` and `Shift+Tab` walk visible, enabled controls in draw order and wrap at both ends. Disabled controls, empty IDs, clipped-out rows, and drag/tooltip-layer widgets are skipped.
+- **Activate:** `Enter`, keypad `Enter`, or `Space` presses the focused button, toggle, tab, or slot on the initial key press (held-key auto-repeats are ignored). Holding `Shift` while activating a focused slot emits `SlotAction.QuickMove`.
+- **Focus outline:** The focused control draws a crisp, pixel-snapped `1px` (`0px` radius) outline using the active theme's `border_focus` token and reports `focused: true` in `GET /tree`. Mouse clicks do not attach focus outlines to non-text controls, and clicking outside clears focus.
+- **Text fields:** Text fields keep their normal behavior (`Space` inserts a space, `Enter` submits, and the first `Escape` blurs the field).
+- **Opt out or add custom widgets:** Direct `ui.UiContext` callers can pass `focusable: false` via `ui.button_ex`, `ui.toggle_ex`, `ui.tab_ex`, `ui.compact_button_ex`, `ui.list_row_styled_ex`, `ui.item_slot_ex`, `ui.slot_ex_focusable`, `ui.sense_ex`, `kit_vanilla.mc_button_ex` / `mc_checkbox_ex` / `mc_slot_ex`, or `kit_studio.bevel_button_ex` / `checkbox_ex`. Custom `UiContext` widgets can call `ui.step_focus` and `ui.draw_focus_outline`.

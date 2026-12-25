@@ -5429,6 +5429,7 @@ priv fn rt_finish_escape_press(
             core.pending_builtin_screen = 0u16
             core.typed_chars.clear()
             core.typed_keys.clear()
+            core.typed_keys_repeat_mask = 0u64
             core.keys_tapped_frame = [0u64; 8]
             core.keys_tapped_tick = [0u64; 8]
         }
@@ -5688,7 +5689,11 @@ priv fn drain_agent_actions(
                 core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, code, true)
                 core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, code, true)
                 if code < 512u32 && core.typed_keys.len() < MAX_TYPED_KEYS {
+                    let tk_idx: u64 = core.typed_keys.len()
                     core.typed_keys.push(code)
+                    if tk_idx < 64u64 {
+                        core.typed_keys_repeat_mask = core.typed_keys_repeat_mask & (~(1u64 << tk_idx))
+                    }
                 }
                 if code < 512u32 && rt_is_focused_typing_key(code) {
                     core.agent_typing_key_pending = true
@@ -6812,6 +6817,8 @@ priv fn rt_clear_consumed_escape_keys(mut core: RuntimeCore) needs { RtC } {
     core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, marrow.KEY_ESCAPE, false)
     core.keys_down = bitmap_set(mut core.keys_down, marrow.KEY_ESCAPE, false)
     let tk_n: u64 = core.typed_keys.len()
+    let old_rep: u64 = core.typed_keys_repeat_mask
+    let new_rep: u64 = 0u64
     let tk_w: u64 = 0u64
     let tk_i: u64 = 0u64
     while tk_i < tk_n {
@@ -6820,6 +6827,9 @@ priv fn rt_clear_consumed_escape_keys(mut core: RuntimeCore) needs { RtC } {
             if tk_w != tk_i {
                 core.typed_keys[tk_w] = kc
             }
+            if tk_i < 64u64 && tk_w < 64u64 && ((old_rep >> tk_i) & 1u64) != 0u64 {
+                new_rep = new_rep | (1u64 << tk_w)
+            }
             tk_w += 1u64
         }
         tk_i += 1u64
@@ -6827,6 +6837,7 @@ priv fn rt_clear_consumed_escape_keys(mut core: RuntimeCore) needs { RtC } {
     while core.typed_keys.len() > tk_w {
         let _dropped: u32 = core.typed_keys.pop() ?? 0u32
     }
+    core.typed_keys_repeat_mask = new_rep
     let bh: u64 = bridge_handle()
     if bh != 0u64 {
         let b_bx48: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -10397,6 +10408,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].key_mods = 0u8
     core_sl56[0u64].typed_chars.clear()
     core_sl56[0u64].typed_keys.clear()
+    core_sl56[0u64].typed_keys_repeat_mask = 0u64
     core_sl56[0u64].hud_popover_slots = [0u64; 16]
     core_sl56[0u64].hud_focus_slot = NO_ACTIVE_MOD_SLOT
     rt_reset_focused_capture_state(mut core_sl56[0u64])
@@ -10798,6 +10810,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_reset_focused_capture_state(mut core_sl59[0u64])
     core_sl59[0u64].typed_chars.clear()
     core_sl59[0u64].typed_keys.clear()
+    core_sl59[0u64].typed_keys_repeat_mask = 0u64
     core_sl59[0u64].agent.active_mods = 0u32
     core_sl59[0u64].agent.failed_mods = 0u32
     core_sl59[0u64].agent.host_synth_input = false
@@ -12072,7 +12085,13 @@ priv fn rt_dispatch_hud_pre(
         rt_virt_menu_begin_hud(mut b_vm_pre_sl[0u64], mut ctx_begin_sl68[0u64])
         rt_box_put<HostBridge>(bh, move b_vm_pre_bx)
     }
+    let any_screen_open: bool = hud_screen_open || rt_bridge_screen_open(bh) || rt_has_open_marrow_panel(core)
+    if hud_screen_closed && !any_screen_open && !rt_wants_text_input(ctx_begin_sl68[0u64]) {
+        ui.clear_focus(mut ctx_begin_sl68[0u64])
+    }
     ui.begin_frame_logical(mut ctx_begin_sl68[0u64], log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
+    // Gate non-text Tab/Enter/Space navigation to open screens so in-world Tab/Space never triggers HUD chips.
+    ui.set_focus_nav_enabled(mut ctx_begin_sl68[0u64], any_screen_open && !builtin_open_before)
     if hud_hidden || hud_screen_closed {
         ui.clear_exclusions(mut ctx_begin_sl68[0u64])
         ui.reset_double_click(mut ctx_begin_sl68[0u64])
@@ -12092,7 +12111,8 @@ priv fn rt_dispatch_hud_pre(
         }
         let tki: u64 = 0u64
         while tki < core.typed_keys.len() {
-            ui.push_key_input(mut ctx_begin_sl68[0u64], core.typed_keys[tki])
+            let is_rep: bool = tki < 64u64 && ((core.typed_keys_repeat_mask >> tki) & 1u64) != 0u64
+            ui.push_key_input_ex(mut ctx_begin_sl68[0u64], core.typed_keys[tki], is_rep)
             tki += 1u64
         }
     }
@@ -12160,6 +12180,9 @@ priv fn rt_dispatch_hud_post(
         }
         let clip_write: Option<str> = ui.text_field_take_clipboard_write(mut ctx_cur_sl70[0u64])
         let keep_ui_visible: bool = !ph.hud_hidden || core.builtin_screen != 0u16
+        if keep_ui_visible {
+            ui.settle_focus_order(mut ctx_cur_sl70[0u64])
+        }
         rt_prune_stale_ctx_focus(mut ctx_cur_sl70[0u64], !keep_ui_visible)
         let wants_text: bool = keep_ui_visible && rt_wants_text_input(ctx_cur_sl70[0u64])
         if wants_text {
@@ -12405,6 +12428,11 @@ priv fn rt_dispatch_input_boxed(
                 while core_sl[0u64].typed_keys.len() > prev_typed_keys_len {
                     let _ = try { core_sl[0u64].typed_keys.pop()? } catch { NotFound { .. } => 0u32 }
                 }
+                if prev_typed_keys_len == 0u64 {
+                    core_sl[0u64].typed_keys_repeat_mask = 0u64
+                } else if prev_typed_keys_len < 64u64 {
+                    core_sl[0u64].typed_keys_repeat_mask = core_sl[0u64].typed_keys_repeat_mask & ((1u64 << prev_typed_keys_len) - 1u64)
+                }
                 while core_sl[0u64].typed_chars.len() > prev_typed_chars_len {
                     let _ = try { core_sl[0u64].typed_chars.pop()? } catch { NotFound { .. } => 0u32 }
                 }
@@ -12525,6 +12553,7 @@ priv fn rt_dispatch_post_core(
         core.actions_tapped_frame = 0u32
         core.typed_chars.clear()
         core.typed_keys.clear()
+        core.typed_keys_repeat_mask = 0u64
         core.scroll_y = 0.0f32
     }
 

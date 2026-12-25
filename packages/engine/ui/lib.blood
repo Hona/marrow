@@ -952,9 +952,14 @@ pub struct UiContext {
     priv scroll_drag_key: u64
     priv scroll_drag_anchor_y: f32
     priv scroll_drag_start_offset: f32
+    priv key_repeat_mask: u16
     priv focus_order: Vec<str>
     priv prev_focus_order: Vec<str>
     priv tab_pending_dir: i8
+    priv tab_wrap_back_target: bool
+    priv focus_moved_this_frame: bool
+    priv focus_nav_enabled: bool
+    priv focus_tracked_hash: u64
     priv focus_id: u64
     priv focus_owner_hash: u64
     priv drag_icon_drawn: bool
@@ -1187,9 +1192,14 @@ pub fn UiContext.new() -> UiContext {
         scroll_drag_key: 0u64
         scroll_drag_anchor_y: 0.0f32
         scroll_drag_start_offset: 0.0f32
-        focus_order: Vec.new<str>()
-        prev_focus_order: Vec.new<str>()
+        key_repeat_mask: 0u16
+        focus_order: Vec.with_capacity<str>(64u64)
+        prev_focus_order: Vec.with_capacity<str>(64u64)
         tab_pending_dir: 0i8
+        tab_wrap_back_target: false
+        focus_moved_this_frame: false
+        focus_nav_enabled: true
+        focus_tracked_hash: 0u64
         focus_id: 0u64
         focus_owner_hash: 0u64
         drag_icon_drawn: false
@@ -1618,6 +1628,7 @@ pub fn begin_frame(
     mclicked: bool,
     scroll_y: f32,
 ) {
+    settle_focus_order(mut ctx)
     let safe_w: i32 = if w > 0i32 { w } else { 0i32 }
     let safe_h: i32 = if h > 0i32 { h } else { 0i32 }
     let safe_scale: f32 = if gui_scale > 0.0f32 && std.f32.is_finite(gui_scale) {
@@ -1665,6 +1676,7 @@ pub fn begin_frame(
         kq_i += 1u64
     }
     ctx.key_count = 0u8
+    ctx.key_repeat_mask = 0u16
     ctx.owner_mod = ""
     if !mdown {
         ctx.active_id = ""
@@ -1782,6 +1794,9 @@ pub fn begin_frame(
     std.mem.swap<Vec<str>>(mut ctx.focus_order, mut ctx.prev_focus_order)
     ctx.focus_order.clear()
     ctx.tab_pending_dir = 0i8
+    ctx.tab_wrap_back_target = false
+    ctx.focus_moved_this_frame = false
+    ctx.focus_nav_enabled = true
     ctx.focus_id = 0u64
     ctx.focus_owner_hash = 0u64
     ctx.capture_mouse = false
@@ -2302,11 +2317,26 @@ pub fn drain_chars(mut ctx: UiContext) -> Vec<u32> {
 /// `marrow.KEY_ENTER`, or `marrow.KEY_ESCAPE`) to the 16-entry per-frame
 /// `key_queue`, silently dropping entries once full.
 pub fn push_key_input(mut ctx: UiContext, keycode: u32) {
+    push_key_input_ex(mut ctx, keycode, false)
+}
+
+/// Appends one GLFW/LWJGL key code to the 16-entry per-frame `key_queue`, tagging
+/// whether it is an OS auto-repeat event (`is_repeat = true`) so edge-triggered
+/// widget activation (`Enter` / `Space`) ignores held-key repeats.
+pub fn push_key_input_ex(mut ctx: UiContext, keycode: u32, is_repeat: bool) {
     let n: u64 = ctx.key_count.to_u64()
     if n >= MAX_KEY_QUEUE {
         return
     }
     ctx.key_queue[n] = keycode
+    if n < 16u64 {
+        let bit: u16 = 1u16 << n.to_u16()
+        if is_repeat {
+            ctx.key_repeat_mask = ctx.key_repeat_mask | bit
+        } else {
+            ctx.key_repeat_mask = ctx.key_repeat_mask & (~bit)
+        }
+    }
     ctx.key_count = (n + 1u64).to_u8()
 }
 
@@ -2317,6 +2347,7 @@ pub fn drain_keys(mut ctx: UiContext) -> Vec<u32> {
     let n: u64 = if raw_n > MAX_KEY_QUEUE { MAX_KEY_QUEUE } else { raw_n }
     if n == 0u64 {
         ctx.key_count = 0u8
+        ctx.key_repeat_mask = 0u16
         return Vec.new<u32>()
     }
     let out: Vec<u32> = Vec.with_capacity<u32>(n)
@@ -2327,6 +2358,7 @@ pub fn drain_keys(mut ctx: UiContext) -> Vec<u32> {
         i += 1u64
     }
     ctx.key_count = 0u8
+    ctx.key_repeat_mask = 0u16
     out
 }
 
@@ -2424,10 +2456,13 @@ pub fn apply_text_input(mut ctx: UiContext, val: str, max_bytes: u64) -> str {
     }
     ctx.char_count = 0u16
 
+    let old_rep: u16 = ctx.key_repeat_mask
+    let new_rep: u16 = 0u16
     let write_k: u64 = 0u64
     let ki: u64 = 0u64
     while ki < kn {
         let kc: u32 = ctx.key_queue[ki]
+        let is_rep: bool = ki < 16u64 && ((old_rep >> ki.to_u16()) & 1u16) != 0u16
         ctx.key_queue[ki] = 0u32
         let handled: bool = if !blurred {
             if kc == marrow.KEY_BACKSPACE {
@@ -2444,14 +2479,20 @@ pub fn apply_text_input(mut ctx: UiContext, val: str, max_bytes: u64) -> str {
         }
         if !handled {
             ctx.key_queue[write_k] = kc
+            if is_rep && write_k < 16u64 {
+                new_rep = new_rep | (1u16 << write_k.to_u16())
+            }
             write_k += 1u64
         }
         ki += 1u64
     }
     ctx.key_count = write_k.to_u8()
+    ctx.key_repeat_mask = new_rep
     if blurred {
         ctx.focused_id = ""
         ctx.focus_id = 0u64
+        ctx.focus_tracked_hash = 0u64
+        ctx.tab_wrap_back_target = false
     }
     try {
         std.text.from_utf8_slice(std.Vec.view_of(buf))?
@@ -3009,16 +3050,19 @@ pub fn set_capture_mouse(mut ctx: UiContext, cap: bool) {
 @budget(max_heap_allocs: 0)
 pub fn set_focus(mut ctx: UiContext, id: u64) {
     ctx.tab_pending_dir = 0i8
+    ctx.tab_wrap_back_target = false
     if id == 0u64 {
         ctx.focus_id = 0u64
         ctx.focus_owner_hash = 0u64
         ctx.focused_id = ""
+        ctx.focus_tracked_hash = 0u64
         return
     }
     ctx.focus_id = id
     ctx.focus_owner_hash = if ctx.owner_mod.len() > 0u64 { prim.id_hash_full(ctx.owner_mod) } else { 0u64 }
     if ctx.focused_id.len() > 0u64 && prim.id_hash_full(ctx.focused_id) != id {
         ctx.focused_id = ""
+        ctx.focus_tracked_hash = 0u64
     }
 }
 
@@ -3067,6 +3111,8 @@ pub fn apply_pending_focus(mut ctx: UiContext, id: str) {
         ctx.focused_id = move full_id
         ctx.focus_id = 0u64
         ctx.tab_pending_dir = 0i8
+        ctx.tab_wrap_back_target = false
+        ctx.focus_tracked_hash = 0u64
     }
 }
 
@@ -3076,6 +3122,469 @@ pub fn is_widget_focused(ctx: UiContext, id: str) -> bool {
         return false
     }
     ctx.focused_id == qualify_id(ctx.owner_mod, id)
+}
+
+/// Result of registering and stepping one focusable non-text widget for the current frame.
+@derive(Copy, Eq)
+pub struct FocusState {
+    /// `true` when this widget currently holds keyboard focus.
+    pub focused: bool
+    /// `true` on the single frame a non-repeat Enter, keypad Enter, or Space press activated this widget.
+    pub activated: bool
+}
+
+/// Returns `true` when `role` joins keyboard `Tab` / `Shift+Tab` focus order and
+/// `Enter` / `Space` activation by default in `sense`.
+@budget(max_heap_allocs: 0)
+pub fn role_is_focusable(role: marrow.UiRole) -> bool {
+    match role {
+        .Button => true,
+        .Toggle => true,
+        .Tab => true,
+        .Slot => true,
+        _ => false,
+    }
+}
+
+/// Enables or disables `Tab` / `Shift+Tab` focus traversal and `Enter` / `Space`
+/// activation for non-text widgets on the current frame. Resets to `true` in `begin_frame`.
+@budget(max_heap_allocs: 0)
+pub fn set_focus_nav_enabled(mut ctx: UiContext, enabled: bool) {
+    ctx.focus_nav_enabled = enabled
+}
+
+/// Returns whether non-text widget keyboard focus navigation is enabled for the current frame.
+@budget(max_heap_allocs: 0)
+pub fn focus_nav_enabled(ctx: UiContext) -> bool {
+    ctx.focus_nav_enabled
+}
+
+/// Draws the active theme's crisp, integer-pixel-snapped `0px`-radius focus outline
+/// (`active_tokens.border_focus`, 1 logical pixel wide) around `r`.
+pub fn draw_focus_outline(mut ctx: UiContext, r: marrow.Rect) {
+    let bw: u8 = clamp_border_u8(ui_scale(ctx))
+    rect_border(mut ctx, r, ctx.active_tokens.border_focus, 0u8, bw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn focus_no_nav_mods(ctx: UiContext) -> bool {
+    !ctx.ctrl_down && !ctx.alt_down
+}
+
+@budget(max_heap_allocs: 0)
+priv fn focus_order_contains(order: [str], target: str) -> bool {
+    let i: u64 = 0u64
+    while i < order.len() {
+        if order[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn focus_nodes_contain_live(nodes: [UiNode], target: str) -> bool {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].enabled && nodes[i].visible && nodes[i].id == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn focus_is_sole_widget(ctx: UiContext, full_id: str) -> bool {
+    ctx.focus_order.len() == 1u64
+        && ctx.prev_focus_order.len() == 1u64
+        && ctx.prev_focus_order[0u64] == full_id
+}
+
+priv fn focus_register_order(mut ctx: UiContext, full_id: str) -> u64 {
+    let i: u64 = 0u64
+    while i < ctx.focus_order.len() {
+        if ctx.focus_order[i] == full_id {
+            return i
+        }
+        i += 1u64
+    }
+    let idx: u64 = ctx.focus_order.len()
+    ctx.focus_order.push(full_id.clone())
+    idx
+}
+
+@budget(max_heap_allocs: 0)
+priv fn focus_take_tab_key(mut ctx: UiContext) -> bool {
+    let raw_kn: u64 = ctx.key_count.to_u64()
+    let kn: u64 = if raw_kn > MAX_KEY_QUEUE { MAX_KEY_QUEUE } else { raw_kn }
+    let old_rep: u16 = ctx.key_repeat_mask
+    let new_rep: u16 = 0u16
+    let write_k: u64 = 0u64
+    let found: bool = false
+    let ki: u64 = 0u64
+    while ki < kn {
+        let kc: u32 = ctx.key_queue[ki]
+        let is_rep: bool = ki < 16u64 && ((old_rep >> ki.to_u16()) & 1u16) != 0u16
+        ctx.key_queue[ki] = 0u32
+        if !found && kc == input.KEY_TAB {
+            found = true
+        } else {
+            ctx.key_queue[write_k] = kc
+            if is_rep && write_k < 16u64 {
+                new_rep = new_rep | (1u16 << write_k.to_u16())
+            }
+            write_k += 1u64
+        }
+        ki += 1u64
+    }
+    ctx.key_count = write_k.to_u8()
+    ctx.key_repeat_mask = new_rep
+    found
+}
+
+priv fn focus_enter_unfocused(mut ctx: UiContext, full_id: str) -> bool {
+    let hit_self: bool = false
+    if ctx.shift_down && ctx.prev_focus_order.len() > 0u64 {
+        let last_i: u64 = ctx.prev_focus_order.len() - 1u64
+        ctx.focused_id = ctx.prev_focus_order[last_i].clone()
+        ctx.tab_pending_dir = 0i8
+        if ctx.focused_id == full_id {
+            ctx.tab_wrap_back_target = false
+            hit_self = true
+        } else {
+            ctx.tab_wrap_back_target = true
+        }
+    } else if ctx.shift_down {
+        ctx.focused_id = full_id.clone()
+        ctx.tab_pending_dir = -1i8
+        ctx.tab_wrap_back_target = false
+        hit_self = true
+    } else {
+        ctx.focused_id = full_id.clone()
+        ctx.tab_pending_dir = 0i8
+        ctx.tab_wrap_back_target = false
+        hit_self = true
+    }
+    ctx.focus_moved_this_frame = true
+    ctx.focus_tracked_hash = prim.id_hash_full(ctx.focused_id)
+    hit_self
+}
+
+priv fn focus_move_from(mut ctx: UiContext, full_id: str, focus_idx: u64, dir: i8) {
+    if dir == -1i8 {
+        if focus_idx > 0u64 && focus_idx <= ctx.focus_order.len() {
+            ctx.focused_id = ctx.focus_order[focus_idx - 1u64].clone()
+            ctx.tab_pending_dir = 0i8
+            ctx.tab_wrap_back_target = false
+        } else if ctx.prev_focus_order.len() > 0u64 {
+            let last_p: u64 = ctx.prev_focus_order.len() - 1u64
+            ctx.focused_id = ctx.prev_focus_order[last_p].clone()
+            ctx.tab_pending_dir = 0i8
+            ctx.tab_wrap_back_target = ctx.focused_id != full_id
+        } else {
+            ctx.focused_id = full_id.clone()
+            ctx.tab_pending_dir = -1i8
+            ctx.tab_wrap_back_target = false
+        }
+    } else if dir == 1i8 {
+        if ctx.focus_order.len() > 0u64 {
+            ctx.focused_id = ctx.focus_order[0u64].clone()
+        } else {
+            ctx.focused_id = full_id.clone()
+        }
+        ctx.tab_pending_dir = 1i8
+        ctx.tab_wrap_back_target = false
+    } else {
+        return
+    }
+    ctx.focus_moved_this_frame = true
+    ctx.focus_tracked_hash = prim.id_hash_full(ctx.focused_id)
+}
+
+priv fn focus_pick_survivor(ctx: UiContext, gone_id: str, backwards: bool) -> str {
+    let cur_n: u64 = ctx.focus_order.len()
+    if cur_n == 0u64 {
+        return ""
+    }
+    let prev_n: u64 = ctx.prev_focus_order.len()
+    let found_idx: u64 = prev_n
+    let i: u64 = 0u64
+    while i < prev_n {
+        if ctx.prev_focus_order[i] == gone_id {
+            found_idx = i
+            break
+        }
+        i += 1u64
+    }
+    if found_idx < prev_n {
+        let step: u64 = 1u64
+        while step < prev_n {
+            let cand_i: u64 = if backwards {
+                (found_idx + prev_n - step) % prev_n
+            } else {
+                (found_idx + step) % prev_n
+            }
+            if focus_order_contains(ctx.focus_order.view_of(), ctx.prev_focus_order[cand_i]) {
+                return ctx.prev_focus_order[cand_i].clone()
+            }
+            step += 1u64
+        }
+    }
+    if backwards {
+        ctx.focus_order[cur_n - 1u64].clone()
+    } else {
+        ctx.focus_order[0u64].clone()
+    }
+}
+
+/// Finalizes per-frame `Tab` / `Shift+Tab` focus bookkeeping after widgets finish drawing.
+/// Resolves backward wrap targets whose previous tail widget disappeared, and clears
+/// (or advances on an unconsumed `Tab`) focus when a tracked focused widget was not
+/// drawn this frame. Called automatically at the start of `begin_frame`.
+pub fn settle_focus_order(mut ctx: UiContext) {
+    if ctx.tab_wrap_back_target {
+        ctx.tab_wrap_back_target = false
+        if !focus_order_contains(ctx.focus_order.view_of(), ctx.focused_id) {
+            if ctx.focus_order.len() > 0u64 {
+                let last_i: u64 = ctx.focus_order.len() - 1u64
+                ctx.focused_id = ctx.focus_order[last_i].clone()
+                ctx.focus_tracked_hash = prim.id_hash_full(ctx.focused_id)
+            } else {
+                ctx.focused_id = ""
+                ctx.focus_tracked_hash = 0u64
+            }
+        }
+        return
+    }
+    if ctx.focused_id.len() == 0u64 || ctx.focus_tracked_hash == 0u64 {
+        return
+    }
+    if prim.id_hash_full(ctx.focused_id) != ctx.focus_tracked_hash {
+        return
+    }
+    if focus_order_contains(ctx.focus_order.view_of(), ctx.focused_id)
+        || focus_nodes_contain_live(ctx.nodes.view_of(), ctx.focused_id)
+    {
+        return
+    }
+    let gone_id: str = std.mem.replace<str>(mut ctx.focused_id, "")
+    ctx.focus_tracked_hash = 0u64
+    if ctx.focus_nav_enabled
+        && ctx.focus_order.len() > 0u64
+        && !ctx.mouse_clicked
+        && !ctx.focus_moved_this_frame
+        && focus_no_nav_mods(ctx)
+        && ctx.key_count > 0u8
+        && focus_take_tab_key(mut ctx)
+    {
+        let next_id: str = focus_pick_survivor(ctx, gone_id, ctx.shift_down)
+        if next_id.len() > 0u64 {
+            ctx.focus_tracked_hash = prim.id_hash_full(next_id)
+            ctx.focused_id = move next_id
+            ctx.focus_moved_this_frame = true
+        }
+    }
+}
+
+priv fn step_focus_raw(
+    mut ctx: UiContext,
+    raw_id: str,
+    full_id: str,
+    r: marrow.Rect,
+    hovered: bool,
+    enabled: bool,
+    focusable: bool,
+) -> FocusState {
+    if raw_id.len() == 0u64 || full_id.len() == 0u64 {
+        return FocusState { focused: false, activated: false }
+    }
+    let can_focus: bool = enabled && focusable && ctx.current_layer < LAYER_DRAG && rect_visible(ctx, r)
+    if !can_focus {
+        if ctx.focused_id.len() > 0u64 && ctx.focused_id == full_id {
+            if ctx.tab_wrap_back_target {
+                ctx.tab_wrap_back_target = false
+                if ctx.focus_order.len() > 0u64 {
+                    let last_i: u64 = ctx.focus_order.len() - 1u64
+                    ctx.focused_id = ctx.focus_order[last_i].clone()
+                    ctx.focus_tracked_hash = prim.id_hash_full(ctx.focused_id)
+                } else {
+                    ctx.focused_id = ""
+                    ctx.focus_tracked_hash = 0u64
+                }
+                ctx.tab_pending_dir = -1i8
+            } else if ctx.tab_pending_dir == 1i8 {
+                if ctx.focus_order.len() > 0u64 {
+                    ctx.focused_id = ctx.focus_order[0u64].clone()
+                    ctx.focus_tracked_hash = prim.id_hash_full(ctx.focused_id)
+                } else {
+                    ctx.focused_id = ""
+                    ctx.focus_tracked_hash = 0u64
+                }
+            } else {
+                ctx.focused_id = ""
+                ctx.focus_tracked_hash = 0u64
+                if ctx.focus_nav_enabled
+                    && !ctx.mouse_clicked
+                    && !ctx.focus_moved_this_frame
+                    && focus_no_nav_mods(ctx)
+                    && ctx.key_count > 0u8
+                    && focus_take_tab_key(mut ctx)
+                {
+                    if ctx.shift_down {
+                        if ctx.focus_order.len() > 0u64 {
+                            let last_i: u64 = ctx.focus_order.len() - 1u64
+                            ctx.focused_id = ctx.focus_order[last_i].clone()
+                            ctx.focus_tracked_hash = prim.id_hash_full(ctx.focused_id)
+                            ctx.tab_pending_dir = 0i8
+                        } else if ctx.prev_focus_order.len() > 0u64
+                            && ctx.prev_focus_order[ctx.prev_focus_order.len() - 1u64] != full_id
+                        {
+                            let last_p: u64 = ctx.prev_focus_order.len() - 1u64
+                            ctx.focused_id = ctx.prev_focus_order[last_p].clone()
+                            ctx.focus_tracked_hash = prim.id_hash_full(ctx.focused_id)
+                            ctx.tab_wrap_back_target = true
+                        } else {
+                            ctx.tab_pending_dir = -1i8
+                        }
+                    } else {
+                        if ctx.focus_order.len() > 0u64 {
+                            ctx.focused_id = ctx.focus_order[0u64].clone()
+                            ctx.focus_tracked_hash = prim.id_hash_full(ctx.focused_id)
+                        }
+                        ctx.tab_pending_dir = 1i8
+                    }
+                    ctx.focus_moved_this_frame = true
+                }
+            }
+        }
+        return FocusState { focused: false, activated: false }
+    }
+
+    if ctx.focus_id != 0u64 && matches_pending_focus(ctx, full_id, raw_id) {
+        ctx.focused_id = full_id.clone()
+        ctx.focus_id = 0u64
+        ctx.tab_pending_dir = 0i8
+        ctx.tab_wrap_back_target = false
+        ctx.focus_tracked_hash = prim.id_hash_full(full_id)
+    }
+
+    if !ctx.focus_nav_enabled {
+        if ctx.mouse_clicked && !hovered && ctx.focused_id.len() > 0u64 && ctx.focused_id == full_id {
+            ctx.focused_id = ""
+            ctx.focus_tracked_hash = 0u64
+        }
+        let is_foc: bool = ctx.focused_id.len() > 0u64 && ctx.focused_id == full_id
+        return FocusState { focused: is_foc, activated: false }
+    }
+
+    let focus_idx: u64 = focus_register_order(mut ctx, full_id)
+    let skip_input: bool = ctx.focus_moved_this_frame
+    if ctx.tab_pending_dir == 1i8 {
+        ctx.focused_id = full_id.clone()
+        ctx.tab_pending_dir = 0i8
+        ctx.tab_wrap_back_target = false
+        ctx.focus_tracked_hash = prim.id_hash_full(full_id)
+        skip_input = true
+    } else if ctx.tab_pending_dir == -1i8 {
+        ctx.focused_id = full_id.clone()
+        ctx.tab_wrap_back_target = false
+        ctx.focus_tracked_hash = prim.id_hash_full(full_id)
+        skip_input = true
+    } else if ctx.tab_wrap_back_target && ctx.focused_id == full_id {
+        ctx.tab_wrap_back_target = false
+        ctx.focus_tracked_hash = prim.id_hash_full(full_id)
+        skip_input = true
+    } else if ctx.mouse_clicked && !hovered && ctx.focused_id.len() > 0u64 && ctx.focused_id == full_id {
+        ctx.focused_id = ""
+        ctx.focus_tracked_hash = 0u64
+    } else if ctx.focused_id.len() == 0u64
+        && !ctx.mouse_clicked
+        && !skip_input
+        && focus_no_nav_mods(ctx)
+        && ctx.key_count > 0u8
+        && focus_take_tab_key(mut ctx)
+    {
+        let _hit: bool = focus_enter_unfocused(mut ctx, full_id)
+        skip_input = true
+    }
+
+    let activated: bool = false
+    let tabbed_out: bool = false
+    if ctx.focused_id.len() > 0u64 && ctx.focused_id == full_id && !skip_input && ctx.key_count > 0u8 {
+        let raw_kn: u64 = ctx.key_count.to_u64()
+        let kn: u64 = if raw_kn > MAX_KEY_QUEUE { MAX_KEY_QUEUE } else { raw_kn }
+        let old_rep: u16 = ctx.key_repeat_mask
+        let new_rep: u16 = 0u16
+        let write_k: u64 = 0u64
+        let ki: u64 = 0u64
+        let no_nav_mods: bool = focus_no_nav_mods(ctx)
+        let tab_move_dir: i8 = 0i8
+        while ki < kn {
+            let kc: u32 = ctx.key_queue[ki]
+            let is_rep: bool = ki < 16u64 && ((old_rep >> ki.to_u16()) & 1u16) != 0u16
+            ctx.key_queue[ki] = 0u32
+            let handled: bool = false
+            if !tabbed_out && no_nav_mods && kc == input.KEY_TAB {
+                handled = true
+                tabbed_out = true
+                tab_move_dir = if ctx.shift_down { -1i8 } else { 1i8 }
+            } else if !tabbed_out
+                && no_nav_mods
+                && (kc == marrow.KEY_ENTER || kc == KEY_KP_ENTER || kc == marrow.KEY_SPACE)
+            {
+                handled = true
+                if !is_rep {
+                    activated = true
+                }
+            }
+            if !handled {
+                ctx.key_queue[write_k] = kc
+                if is_rep && write_k < 16u64 {
+                    new_rep = new_rep | (1u16 << write_k.to_u16())
+                }
+                write_k += 1u64
+            }
+            ki += 1u64
+        }
+        ctx.key_count = write_k.to_u8()
+        ctx.key_repeat_mask = new_rep
+        if tab_move_dir != 0i8 {
+            let sole: bool = focus_is_sole_widget(ctx, full_id)
+            focus_move_from(mut ctx, full_id, focus_idx, tab_move_dir)
+            if sole {
+                tabbed_out = false
+            }
+        }
+    }
+
+    let focused: bool = ctx.focused_id.len() > 0u64 && ctx.focused_id == full_id && !tabbed_out
+    if focused {
+        ctx.focus_tracked_hash = prim.id_hash_full(full_id)
+    }
+    FocusState { focused, activated }
+}
+
+/// Registers a non-text widget (`id` qualified with `ctx.owner_mod`) in the shared
+/// draw-order `Tab` / `Shift+Tab` focus ring and consumes edge-triggered `Enter`,
+/// keypad `Enter`, or `Space` presses while focused. Skips (and clears stale focus
+/// from) disabled, `focusable == false`, empty-ID, clipped-out, or drag/tooltip-layer
+/// widgets. Mouse clicks do not move focus onto non-text widgets; clicking outside
+/// clears existing focus.
+pub fn step_focus(
+    mut ctx: UiContext,
+    id: str,
+    r: marrow.Rect,
+    hovered: bool,
+    enabled: bool,
+    focusable: bool,
+) -> FocusState {
+    if id.len() == 0u64 {
+        return FocusState { focused: false, activated: false }
+    }
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    step_focus_raw(mut ctx, id, full_id, r, hovered, enabled, focusable)
 }
 
 /// Queues a synthetic one-shot click for the widget with qualified identifier `id`.
@@ -4305,13 +4814,29 @@ pub fn list_row_styled(
     accent_rgba: u32,
     r: marrow.Rect,
 ) -> (bool, bool) {
+    list_row_styled_ex(mut ctx, id, display, node_label, meta, selected, accent_rgba, r, true)
+}
+
+/// Variant of `list_row_styled` with an explicit `focusable` flag for `Tab` order.
+pub fn list_row_styled_ex(
+    mut ctx: UiContext,
+    id: str,
+    display: str,
+    node_label: str,
+    meta: str,
+    selected: bool,
+    accent_rgba: u32,
+    r: marrow.Rect,
+    focusable: bool,
+) -> (bool, bool) {
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let hovered: bool = is_hovered(ctx, sr)
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
+    let fs: FocusState = step_focus_raw(mut ctx, id, full_id, sr, hovered, true, focusable)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id) || fs.activated
     if rect_visible(ctx, sr) {
         let tok: theme.ThemeTokens = ctx.active_tokens
         let dark: bool = theme_is_dark(tok)
@@ -4320,7 +4845,7 @@ pub fn list_row_styled(
 
         if selected {
             rect_fill(mut ctx, sr, tok.surface_3, 0u8)
-            rect_border(mut ctx, sr, if hovered { tok.border_focus } else { tok.border_inner }, 0u8, bw)
+            rect_border(mut ctx, sr, if hovered || fs.focused { tok.border_focus } else { tok.border_inner }, 0u8, bw)
             if sr.w > s * 3.0f32 && sr.h > s * 2.0f32 {
                 rect_fill(
                     mut ctx,
@@ -4329,8 +4854,13 @@ pub fn list_row_styled(
                     0u8,
                 )
             }
-        } else if hovered {
-            rect_fill(mut ctx, sr, tok.surface_2, 0u8)
+        } else {
+            if hovered {
+                rect_fill(mut ctx, sr, tok.surface_2, 0u8)
+            }
+            if fs.focused {
+                draw_focus_outline(mut ctx, sr)
+            }
         }
 
         let pad_l: f32 = if selected { s * 5.0f32 } else { s * 3.0f32 }
@@ -4356,7 +4886,7 @@ pub fn list_row_styled(
         }
     }
 
-    record_node(mut ctx, full_id, marrow.UiRole.Button, node_label, 0.0f32, selected || clicked, false, sr)
+    record_node(mut ctx, full_id, marrow.UiRole.Button, node_label, 0.0f32, selected || clicked, fs.focused, sr)
     (clicked, hovered)
 }
 
@@ -4377,17 +4907,26 @@ pub fn list_row(
 /// Draws a compact, borderless clickable HUD action chip (such as `[+]` or `[-]`)
 /// that stays flat at rest and highlights sharply on hover.
 pub fn compact_button(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> bool {
+    compact_button_ex(mut ctx, id, label, r, true)
+}
+
+/// Variant of `compact_button` with an explicit `focusable` flag for `Tab` order.
+pub fn compact_button_ex(mut ctx: UiContext, id: str, label: str, r: marrow.Rect, focusable: bool) -> bool {
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let hovered: bool = is_hovered(ctx, sr)
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
+    let fs: FocusState = step_focus_raw(mut ctx, id, full_id, sr, hovered, true, focusable)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id) || fs.activated
     let tok: theme.ThemeTokens = ctx.active_tokens
     let dark: bool = theme_is_dark(tok)
     if hovered {
         rect_fill(mut ctx, sr, tok.slot_hover, 0u8)
+    }
+    if fs.focused {
+        draw_focus_outline(mut ctx, sr)
     }
     let s: f32 = ui_scale(ctx)
     if sr.w > 0.0f32 && sr.h > 0.0f32 && label.len() > 0u64 {
@@ -4397,7 +4936,7 @@ pub fn compact_button(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -
         let col: u32 = if hovered { theme_hover_text_color(tok, dark) } else { tok.text_muted }
         draw_text_themed(mut ctx, label, tx, ty, s, col)
     }
-    record_node(mut ctx, full_id, marrow.UiRole.Button, label, 0.0f32, clicked, false, sr)
+    record_node(mut ctx, full_id, marrow.UiRole.Button, label, 0.0f32, clicked, fs.focused, sr)
     clicked
 }
 
@@ -4580,14 +5119,15 @@ priv fn panel_impl(mut ctx: UiContext, id: str, title: str, r: marrow.Rect) -> b
     true
 }
 
-priv fn tab_impl(mut ctx: UiContext, id: str, label: str, active: bool, r: marrow.Rect) -> bool {
+priv fn tab_impl(mut ctx: UiContext, id: str, label: str, active: bool, r: marrow.Rect, focusable: bool) -> bool {
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let hovered: bool = is_hovered(ctx, sr)
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
+    let fs: FocusState = step_focus_raw(mut ctx, id, full_id, sr, hovered, true, focusable)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id) || fs.activated
     let tok: theme.ThemeTokens = ctx.active_tokens
     let dark: bool = theme_is_dark(tok)
     let s: f32 = ui_scale(ctx)
@@ -4619,6 +5159,9 @@ priv fn tab_impl(mut ctx: UiContext, id: str, label: str, active: bool, r: marro
                 0u8,
             )
         }
+        if fs.focused {
+            draw_focus_outline(mut ctx, draw_r)
+        }
         if label.len() > 0u64 {
             let pad: f32 = s * 2.0f32
             let max_w: f32 = max_f32(draw_r.w - pad * 2.0f32, 0.0f32)
@@ -4645,26 +5188,37 @@ priv fn tab_impl(mut ctx: UiContext, id: str, label: str, active: bool, r: marro
         label,
         0.0f32,
         active || clicked,
-        false,
+        fs.focused,
         sr,
     )
     clicked
 }
 
-priv fn button_impl(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> bool {
+priv fn button_impl(
+    mut ctx: UiContext,
+    id: str,
+    label: str,
+    r: marrow.Rect,
+    enabled: bool,
+    focusable: bool,
+) -> bool {
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    let hovered: bool = is_hovered(ctx, sr)
+    let hovered: bool = enabled && is_hovered(ctx, sr)
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
+    let fs: FocusState = step_focus_raw(mut ctx, id, full_id, sr, hovered, enabled, focusable)
+    let injected: bool = enabled && consume_click_raw(mut ctx, full_id)
+    let clicked: bool = enabled && ((hovered && ctx.mouse_clicked) || injected || fs.activated)
     let pressed: bool = hovered && ctx.mouse_down
     let tok: theme.ThemeTokens = ctx.active_tokens
     let dark: bool = theme_is_dark(tok)
     let hc: bool = theme_is_high_contrast(tok)
     let s: f32 = ui_scale(ctx)
-    let spr: u32 = if dark {
+    let spr: u32 = if !enabled {
+        theme.SPR_BTN_DISABLED
+    } else if dark {
         if pressed {
             theme.SPR_BTN_DARK_PRESSED
         } else if hovered {
@@ -4679,7 +5233,9 @@ priv fn button_impl(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> 
     }
     let tint: u32 = if pressed && !dark { MC_BTN_PRESSED_TINT } else { 0xFFFFFFFFu32 }
     draw_nine_slice_scaled(mut ctx, spr, sr, s, true, tint)
-    if hc {
+    if fs.focused {
+        draw_focus_outline(mut ctx, sr)
+    } else if hc {
         rect_border(mut ctx, sr, if hovered { tok.border_focus } else { tok.border_outer }, 0u8, clamp_border_u8(s))
     }
     if label.len() > 0u64 {
@@ -4690,7 +5246,9 @@ priv fn button_impl(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> 
         let tx: f32 = snap_px(max_f32(sr.x + pad, sr.x + (sr.w - tw) * 0.5f32))
         let press_off: f32 = if pressed { s } else { 0.0f32 }
         let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32 + press_off)
-        let col: u32 = if pressed {
+        let col: u32 = if !enabled {
+            tok.text_disabled
+        } else if pressed {
             tok.text_secondary
         } else if hovered {
             if hc { tok.border_focus } else { MC_TEXT_HOVER }
@@ -4701,7 +5259,7 @@ priv fn button_impl(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> 
         }
         draw_text_shadow(mut ctx, shown, tx, ty, s, col)
     }
-    record_node(mut ctx, full_id, marrow.UiRole.Button, label, 0.0f32, clicked, false, sr)
+    record_node_raw(mut ctx, full_id, marrow.UiRole.Button, label, 0.0f32, clicked, enabled, fs.focused, sr)
     clicked
 }
 
@@ -4823,14 +5381,24 @@ priv fn slider_impl(
     next
 }
 
-priv fn toggle_impl(mut ctx: UiContext, id: str, label: str, on: bool, r: marrow.Rect) -> bool {
+priv fn toggle_impl(
+    mut ctx: UiContext,
+    id: str,
+    label: str,
+    on: bool,
+    r: marrow.Rect,
+    enabled: bool,
+    focusable: bool,
+) -> bool {
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    let hovered: bool = is_hovered(ctx, sr)
+    let hovered: bool = enabled && is_hovered(ctx, sr)
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
+    let fs: FocusState = step_focus_raw(mut ctx, id, full_id, sr, hovered, enabled, focusable)
+    let injected: bool = enabled && consume_click_raw(mut ctx, full_id)
+    let clicked: bool = enabled && ((hovered && ctx.mouse_clicked) || injected || fs.activated)
     let next: bool = if clicked { !on } else { on }
     let tok: theme.ThemeTokens = ctx.active_tokens
     let dark: bool = theme_is_dark(tok)
@@ -4856,13 +5424,18 @@ priv fn toggle_impl(mut ctx: UiContext, id: str, label: str, on: bool, r: marrow
     if hovered && box_sz > 0.0f32 {
         rect_border(mut ctx, box_r, tok.border_focus, 0u8, bw)
     }
+    if fs.focused {
+        draw_focus_outline(mut ctx, sr)
+    }
 
     if label.len() > 0u64 {
         let max_lw: f32 = max_f32(bx - sr.x - s * 4.0f32, 0.0f32)
         if max_lw > 0.0f32 {
             let shown: str = truncate_text_ctx(ctx, label, max_lw, s)
             let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
-            let col: u32 = if hovered {
+            let col: u32 = if !enabled {
+                tok.text_disabled
+            } else if hovered {
                 theme_hover_text_color(tok, dark)
             } else if next {
                 tok.text_primary
@@ -4873,14 +5446,15 @@ priv fn toggle_impl(mut ctx: UiContext, id: str, label: str, on: bool, r: marrow
         }
     }
 
-    record_node(
+    record_node_raw(
         mut ctx,
         full_id,
         marrow.UiRole.Toggle,
         label,
         if next { 1.0f32 } else { 0.0f32 },
         next,
-        false,
+        enabled,
+        fs.focused,
         sr,
     )
     next
@@ -5122,14 +5696,34 @@ pub fn panel(mut ctx: UiContext, id: str, title: str, r: marrow.Rect) -> bool {
     panel_impl(mut ctx, id, title, r)
 }
 
-/// Draws a tactile beveled Minecraft navigation tab at `r` and returns `true` when clicked.
+/// Draws a tactile beveled Minecraft navigation tab at `r` and returns `true` when
+/// clicked or activated with `Enter` / `Space` while focused.
 pub fn tab(mut ctx: UiContext, id: str, label: str, active: bool, r: marrow.Rect) -> bool {
-    tab_impl(mut ctx, id, label, active, r)
+    tab_impl(mut ctx, id, label, active, r, true)
 }
 
-/// Draws a beveled Minecraft stone-slate push button at `r` and returns `true` when clicked.
+/// Variant of `tab` with an explicit `focusable` flag for `Tab` order.
+pub fn tab_ex(mut ctx: UiContext, id: str, label: str, active: bool, r: marrow.Rect, focusable: bool) -> bool {
+    tab_impl(mut ctx, id, label, active, r, focusable)
+}
+
+/// Draws a beveled Minecraft stone-slate push button at `r` and returns `true` when
+/// clicked or activated with `Enter` / `Space` while focused.
 pub fn button(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> bool {
-    button_impl(mut ctx, id, label, r)
+    button_impl(mut ctx, id, label, r, true, true)
+}
+
+/// Variant of `button` with explicit `enabled` and `focusable` flags.
+/// Disabled buttons render with `SPR_BTN_DISABLED`, ignore clicks and keys, and leave `Tab` order.
+pub fn button_ex(
+    mut ctx: UiContext,
+    id: str,
+    label: str,
+    r: marrow.Rect,
+    enabled: bool,
+    focusable: bool,
+) -> bool {
+    button_impl(mut ctx, id, label, r, enabled, focusable)
 }
 
 /// Draws a notched Minecraft slider clamped to `[lo, hi]` and returns its updated value.
@@ -5146,8 +5740,23 @@ pub fn slider(
 }
 
 /// Draws a square beveled Minecraft checkbox toggle at `r` and returns its updated state.
+/// Toggles on click or when activated with `Enter` / `Space` while focused.
 pub fn toggle(mut ctx: UiContext, id: str, label: str, on: bool, r: marrow.Rect) -> bool {
-    toggle_impl(mut ctx, id, label, on, r)
+    toggle_impl(mut ctx, id, label, on, r, true, true)
+}
+
+/// Variant of `toggle` with explicit `enabled` and `focusable` flags.
+/// Disabled toggles ignore clicks and keys and leave `Tab` order.
+pub fn toggle_ex(
+    mut ctx: UiContext,
+    id: str,
+    label: str,
+    on: bool,
+    r: marrow.Rect,
+    enabled: bool,
+    focusable: bool,
+) -> bool {
+    toggle_impl(mut ctx, id, label, on, r, enabled, focusable)
 }
 
 /// Draws drop-shadowed proportional bitmap text at `(x, y)` tinted with `rgba`.
@@ -5665,24 +6274,62 @@ pub fn push_ui_layer(mut ctx: UiContext, layer: marrow.UiLayer) {
 }
 
 /// Performs layer-aware hit-testing, focus tracking, and `UiNode` emission for custom widgets.
+/// Interactive roles (`Button`, `Toggle`, `Tab`, `Slot`) join `Tab` / `Shift+Tab` focus order
+/// and set `clicked = true` on edge-triggered `Enter` / `Space` while focused.
 pub fn sense(mut ctx: UiContext, id: str, role: marrow.UiRole, label: str, r: marrow.Rect) -> marrow.Interaction {
+    sense_ex(mut ctx, id, role, label, r, true, role_is_focusable(role))
+}
+
+/// Variant of `sense` with explicit `enabled` and `focusable` flags.
+pub fn sense_ex(
+    mut ctx: UiContext,
+    id: str,
+    role: marrow.UiRole,
+    label: str,
+    r: marrow.Rect,
+    enabled: bool,
+    focusable: bool,
+) -> marrow.Interaction {
     let full_id: str = qualify_id(ctx.owner_mod, id)
+    if !enabled {
+        let _fs: FocusState = step_focus_raw(mut ctx, id, full_id, r, false, false, false)
+        record_node_raw(mut ctx, full_id, role, label, 0.0f32, false, false, false, r)
+        return marrow.interaction_none()
+    }
     let hovered: bool = is_hovered(ctx, r)
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
     let right_clicked: bool = hovered && ctx.mouse_right_clicked
     let double_clicked: bool = hovered && ctx.mouse_double_clicked
     let held: bool = hovered && ctx.mouse_down
-    if full_id.len() > 0u64 && ctx.focus_id != 0u64 && matches_pending_focus(ctx, full_id, id) {
-        ctx.focused_id = full_id.clone()
-        ctx.focus_id = 0u64
-        ctx.tab_pending_dir = 0i8
+    let focused: bool = false
+    let activated: bool = false
+    if focusable {
+        let fs: FocusState = step_focus_raw(mut ctx, id, full_id, r, hovered, true, true)
+        focused = fs.focused
+        activated = fs.activated
+    } else {
+        if full_id.len() > 0u64 && ctx.focus_id != 0u64 && matches_pending_focus(ctx, full_id, id) {
+            ctx.focused_id = full_id.clone()
+            ctx.focus_id = 0u64
+            ctx.tab_pending_dir = 0i8
+            ctx.tab_wrap_back_target = false
+            ctx.focus_tracked_hash = 0u64
+        } else if role_is_focusable(role)
+            && ctx.focused_id.len() > 0u64
+            && ctx.focused_id == full_id
+            && ctx.focus_tracked_hash != 0u64
+            && ctx.focus_tracked_hash == prim.id_hash_full(full_id)
+        {
+            let _fs: FocusState = step_focus_raw(mut ctx, id, full_id, r, hovered, true, false)
+        }
+        focused = ctx.focused_id.len() > 0u64 && ctx.focused_id == full_id
     }
-    let focused: bool = ctx.focused_id.len() > 0u64 && ctx.focused_id == full_id
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id) || activated
     let hms: u32 = if hovered && ctx.hover_id == full_id { ctx.hover_ms } else { 0u32 }
-    record_node(mut ctx, full_id, role, label, 0.0f32, clicked || focused, focused, r)
+    let node_checked: bool = if role == marrow.UiRole.Toggle { clicked } else { clicked || focused }
+    record_node(mut ctx, full_id, role, label, 0.0f32, node_checked, focused, r)
     marrow.Interaction {
         hovered
         held
@@ -5866,6 +6513,20 @@ pub fn slot_ex(
     r: marrow.Rect,
     flags: u8,
 ) -> SlotExEvent {
+    slot_ex_focusable(mut ctx, id, stack, r, flags, true)
+}
+
+/// Variant of `slot_ex` with an explicit `focusable` flag for `Tab` order.
+/// Pressing `Enter` or `Space` while focused activates the slot (`PickupAll`,
+/// or `QuickMove` when `Shift` is held) and draws the theme's 1px focus outline.
+pub fn slot_ex_focusable(
+    mut ctx: UiContext,
+    id: str,
+    stack: marrow.ItemView,
+    r: marrow.Rect,
+    flags: u8,
+    focusable: bool,
+) -> SlotExEvent {
     let publish_hover: bool = (flags & marrow.SLOT_FLAG_NO_HOVER_PUBLISH) == 0u8
     let prev_item: Option<marrow.ItemView> = if !publish_hover {
         if ctx.hovered_item is .Some(ref_i) {
@@ -5893,15 +6554,20 @@ pub fn slot_ex(
             ctx.capture_mouse = true
         }
         let full_id: str = qualify_id(ctx.owner_mod, id)
+        let fs: FocusState = step_focus_raw(mut ctx, id, full_id, sr, hovered, true, focusable)
         let injected: bool = consume_click_raw(mut ctx, full_id)
-        clicked = (hovered && ctx.mouse_clicked) || injected
+        clicked = (hovered && ctx.mouse_clicked) || injected || fs.activated
         right_clicked = hovered && ctx.mouse_right_clicked
         shift_clicked = (clicked || right_clicked) && ctx.shift_down
         held = hovered && ctx.mouse_down
         item(mut ctx, id, marrow.item_view_clone(stack), sr)
+        if fs.focused && sr.w > 0.0f32 && sr.h > 0.0f32 {
+            draw_focus_outline(mut ctx, sr)
+        }
         if ctx.nodes.len() > 0u64 {
             let last: u64 = ctx.nodes.len() - 1u64
             ctx.nodes[last].checked = hovered
+            ctx.nodes[last].focused = fs.focused || held
         }
         if hovered && publish_hover && occupied {
             ctx.hovered_ingredient = key
@@ -5920,6 +6586,7 @@ pub fn slot_ex(
             dark,
             true,
             stack.id,
+            focusable,
         )
         hovered = ev.hovered
         clicked = ev.clicked

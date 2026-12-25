@@ -834,55 +834,6 @@ pub fn draw_text_field_flags(
     draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight, opts)
 }
 
-priv fn tf_register_focus_order(mut ctx: UiContext, full_id: str) -> u64 {
-    let i: u64 = 0u64
-    while i < ctx.focus_order.len() {
-        if ctx.focus_order[i] == full_id {
-            return i
-        }
-        i += 1u64
-    }
-    let idx: u64 = ctx.focus_order.len()
-    ctx.focus_order.push(full_id.clone())
-    idx
-}
-
-priv fn tf_take_tab_key(mut ctx: UiContext) -> bool {
-    let raw_kn: u64 = ctx.key_count.to_u64()
-    let kn: u64 = if raw_kn > MAX_KEY_QUEUE { MAX_KEY_QUEUE } else { raw_kn }
-    let write_k: u64 = 0u64
-    let found: bool = false
-    let ki: u64 = 0u64
-    while ki < kn {
-        let kc: u32 = ctx.key_queue[ki]
-        ctx.key_queue[ki] = 0u32
-        if !found && kc == input.KEY_TAB {
-            found = true
-        } else {
-            ctx.key_queue[write_k] = kc
-            write_k += 1u64
-        }
-        ki += 1u64
-    }
-    ctx.key_count = write_k.to_u8()
-    found
-}
-
-priv fn tf_prev_order_next(ctx: UiContext, full_id: str) -> str {
-    let n: u64 = ctx.prev_focus_order.len()
-    if n == 0u64 {
-        return ""
-    }
-    let i: u64 = 0u64
-    while i < n {
-        if ctx.prev_focus_order[i] == full_id {
-            return ctx.prev_focus_order[(i + 1u64) % n].clone()
-        }
-        i += 1u64
-    }
-    ""
-}
-
 priv fn draw_text_field_impl(
     mut ctx: UiContext,
     id: str,
@@ -900,15 +851,23 @@ priv fn draw_text_field_impl(
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let has_id: bool = full_id.len() > 0u64
-    let focus_idx: u64 = if has_id { tf_register_focus_order(mut ctx, full_id) } else { 0u64 }
-    let was_focused: bool = has_id && ctx.focused_id == full_id
-    let skip_tab_input: bool = false
+    let focus_idx: u64 = if has_id { focus_register_order(mut ctx, full_id) } else { 0u64 }
+    let was_focused: bool = has_id && ctx.focused_id == full_id && !ctx.tab_wrap_back_target
+    let skip_tab_input: bool = ctx.focus_moved_this_frame
     if has_id && ctx.tab_pending_dir == 1i8 {
         ctx.focused_id = full_id.clone()
         ctx.tab_pending_dir = 0i8
+        ctx.tab_wrap_back_target = false
+        ctx.focus_tracked_hash = prim.id_hash_full(full_id)
         skip_tab_input = true
     } else if has_id && ctx.tab_pending_dir == -1i8 {
         ctx.focused_id = full_id.clone()
+        ctx.tab_wrap_back_target = false
+        ctx.focus_tracked_hash = prim.id_hash_full(full_id)
+        skip_tab_input = true
+    } else if has_id && ctx.tab_wrap_back_target && ctx.focused_id == full_id {
+        ctx.tab_wrap_back_target = false
+        ctx.focus_tracked_hash = prim.id_hash_full(full_id)
         skip_tab_input = true
     }
     let hovered: bool = is_hovered(ctx, sr)
@@ -920,30 +879,21 @@ priv fn draw_text_field_impl(
     if (clicked || right_clicked) && has_id {
         ctx.focused_id = full_id.clone()
         ctx.tab_pending_dir = 0i8
+        ctx.tab_wrap_back_target = false
+        ctx.focus_tracked_hash = prim.id_hash_full(full_id)
         skip_tab_input = false
     } else if ctx.mouse_clicked && !hovered && has_id && ctx.focused_id == full_id && !skip_tab_input {
         ctx.focused_id = ""
+        ctx.focus_tracked_hash = 0u64
     } else if has_id
         && ctx.focused_id.len() == 0u64
         && !ctx.mouse_clicked
+        && !skip_tab_input
         && (tf_current_mods(ctx) & (input.MOD_CTRL | input.MOD_ALT | input.MOD_SUPER)) == 0u8
         && ctx.key_count > 0u8
-        && tf_take_tab_key(mut ctx)
+        && focus_take_tab_key(mut ctx)
     {
-        if ctx.shift_down && ctx.prev_focus_order.len() > 0u64 {
-            let last_i: u64 = ctx.prev_focus_order.len() - 1u64
-            ctx.focused_id = ctx.prev_focus_order[last_i].clone()
-            ctx.tab_pending_dir = 0i8
-            if ctx.focused_id == full_id {
-                skip_tab_input = true
-            }
-        } else if ctx.shift_down {
-            ctx.focused_id = full_id.clone()
-            ctx.tab_pending_dir = -1i8
-            skip_tab_input = true
-        } else {
-            ctx.focused_id = full_id.clone()
-            ctx.tab_pending_dir = 0i8
+        if focus_enter_unfocused(mut ctx, full_id) {
             skip_tab_input = true
         }
     }
@@ -1047,12 +997,15 @@ priv fn draw_text_field_impl(
 
         let raw_kn: u64 = ctx.key_count.to_u64()
         let kn: u64 = if raw_kn > MAX_KEY_QUEUE { MAX_KEY_QUEUE } else { raw_kn }
+        let old_rep: u16 = ctx.key_repeat_mask
+        let new_rep: u16 = 0u16
         let write_k: u64 = 0u64
         let ki: u64 = 0u64
         let no_nav_mods: bool = (mods & (input.MOD_CTRL | input.MOD_ALT | input.MOD_SUPER)) == 0u8
         let tab_move_dir: i8 = 0i8
         while ki < kn {
             let kc: u32 = ctx.key_queue[ki]
+            let is_rep: bool = ki < 16u64 && ((old_rep >> ki.to_u16()) & 1u16) != 0u16
             ctx.key_queue[ki] = 0u32
             let handled: bool = false
             if !blurred && no_nav_mods && kc == input.KEY_TAB {
@@ -1158,42 +1111,32 @@ priv fn draw_text_field_impl(
             }
             if !handled {
                 ctx.key_queue[write_k] = kc
+                if is_rep && write_k < 16u64 {
+                    new_rep = new_rep | (1u16 << write_k.to_u16())
+                }
                 write_k += 1u64
             }
             ki += 1u64
         }
         ctx.key_count = write_k.to_u8()
+        ctx.key_repeat_mask = new_rep
 
-        if tab_move_dir == -1i8 {
-            if focus_idx > 0u64 && focus_idx <= ctx.focus_order.len() {
-                ctx.focused_id = ctx.focus_order[focus_idx - 1u64].clone()
-                ctx.tab_pending_dir = 0i8
-            } else if ctx.prev_focus_order.len() > 0u64 {
-                let last_p: u64 = ctx.prev_focus_order.len() - 1u64
-                ctx.focused_id = ctx.prev_focus_order[last_p].clone()
-                ctx.tab_pending_dir = 0i8
-            } else {
-                ctx.focused_id = full_id.clone()
-                ctx.tab_pending_dir = -1i8
+        if tab_move_dir != 0i8 {
+            let sole: bool = focus_is_sole_widget(ctx, full_id)
+            focus_move_from(mut ctx, full_id, focus_idx, tab_move_dir)
+            if sole {
+                tabbed_out = false
             }
-        } else if tab_move_dir == 1i8 {
-            let prev_next: str = tf_prev_order_next(ctx, full_id)
-            if prev_next.len() > 0u64 {
-                ctx.focused_id = prev_next
-            } else if ctx.focus_order.len() > 0u64 {
-                ctx.focused_id = ctx.focus_order[0u64].clone()
-            } else {
-                ctx.focused_id = full_id.clone()
-            }
-            ctx.tab_pending_dir = 1i8
         }
 
         if changed && !history_browsed && !submitted {
             ctx.text_fields.entries[idx].history_index = -1i64
             ctx.text_fields.entries[idx].history_draft = ""
         }
-        if blurred && !tabbed_out {
+        if blurred && !tabbed_out && tab_move_dir == 0i8 {
             ctx.focused_id = ""
+            ctx.focus_tracked_hash = 0u64
+            ctx.tab_wrap_back_target = false
         }
         if clipboard_write is .Some(cw) {
             ctx.text_fields.clipboard = cw.clone()
@@ -1202,6 +1145,9 @@ priv fn draw_text_field_impl(
     }
 
     let focused: bool = has_id && ctx.focused_id == full_id && !tabbed_out
+    if focused {
+        ctx.focus_tracked_hash = prim.id_hash_full(full_id)
+    }
     let caret_on: bool = false
     if focused {
         if ctx.has_frame_time {

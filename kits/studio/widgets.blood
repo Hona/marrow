@@ -393,19 +393,33 @@ pub fn checkbox(
     x: f32,
     y: f32,
 ) -> bool {
+    checkbox_ex(mut ctx, th, id, checked, x, y, true)
+}
+
+/// Variant of `checkbox` with an explicit `focusable` flag for `Tab` order.
+pub fn checkbox_ex(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    checked: bool,
+    x: f32,
+    y: f32,
+    focusable: bool,
+) -> bool {
     let r: layout.Rect = layout.rect(snap_f32(x), snap_f32(y), CHECKBOX_SIZE, CHECKBOX_SIZE)
     let mr: marrow.Rect = to_mrect(r)
     let hovered: bool = ui.is_hovered(ctx, mr)
     if hovered { ui.set_capture_mouse(mut ctx, true) }
+    let fs: ui.FocusState = ui.step_focus(mut ctx, id, mr, hovered, true, focusable)
     let injected: bool = poll_injected_click(mut ctx, id, marrow.UiRole.Button)
-    let clicked: bool = (hovered && ctx.mouse_clicked) || injected
+    let clicked: bool = (hovered && ctx.mouse_clicked) || injected || fs.activated
     let next: bool = if clicked { !checked } else { checked }
 
     ui.draw_nine_slice_snapped(mut ctx, theme.SPR_CHECK_DARK_OFF, mr, COL_WHITE)
     if next {
         draw_pixel_checkmark(mut ctx, r.x, r.y, th.tokens.success)
     }
-    if hovered {
+    if hovered || fs.focused {
         draw_frame_1px(mut ctx, r, th.tokens.border_focus)
     } else if is_high_contrast(th) {
         draw_frame_1px(mut ctx, r, th.tokens.border_outer)
@@ -419,14 +433,15 @@ pub fn checkbox(
         if next { 1.0f32 } else { 0.0f32 },
         next,
         true,
-        hovered && ctx.mouse_down,
+        fs.focused || (hovered && ctx.mouse_down),
         mr,
     )
     next
 }
 
 /// Draws a chunky dark-slate beveled push button at `r` using
-/// `theme.SPR_BTN_DARK_IDLE` or `theme.SPR_BTN_DARK_HOVER`, returning `true` when clicked.
+/// `theme.SPR_BTN_DARK_IDLE` or `theme.SPR_BTN_DARK_HOVER`, returning `true` when
+/// clicked or activated with `Enter` / `Space` while focused.
 pub fn bevel_button(
     mut ctx: ui.UiContext,
     th: StudioTheme,
@@ -434,12 +449,25 @@ pub fn bevel_button(
     label: str,
     r: layout.Rect,
 ) -> bool {
+    bevel_button_ex(mut ctx, th, id, label, r, true)
+}
+
+/// Variant of `bevel_button` with an explicit `focusable` flag for `Tab` order.
+pub fn bevel_button_ex(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    label: str,
+    r: layout.Rect,
+    focusable: bool,
+) -> bool {
     let sr: layout.Rect = snap_lrect(r)
     let mr: marrow.Rect = to_mrect(sr)
     let hovered: bool = ui.is_hovered(ctx, mr)
     if hovered { ui.set_capture_mouse(mut ctx, true) }
+    let fs: ui.FocusState = ui.step_focus(mut ctx, id, mr, hovered, true, focusable)
     let injected: bool = poll_injected_click(mut ctx, id, marrow.UiRole.Button)
-    let clicked: bool = (hovered && ctx.mouse_clicked) || injected
+    let clicked: bool = (hovered && ctx.mouse_clicked) || injected || fs.activated
     let pressed: bool = hovered && ctx.mouse_down
 
     if !layout.rect_is_empty(sr) {
@@ -450,7 +478,9 @@ pub fn bevel_button(
         }
         let tint: u32 = if pressed { 0xD0D4DCFFu32 } else { COL_WHITE }
         ui.draw_nine_slice_snapped(mut ctx, spr, mr, tint)
-        if is_high_contrast(th) {
+        if fs.focused {
+            draw_frame_1px(mut ctx, sr, th.tokens.border_focus)
+        } else if is_high_contrast(th) {
             let rim: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
             draw_frame_1px(mut ctx, sr, rim)
         }
@@ -465,7 +495,7 @@ pub fn bevel_button(
         }
     }
 
-    ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, label, 0.0f32, clicked, true, pressed, mr)
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, label, 0.0f32, clicked, true, fs.focused || pressed, mr)
     clicked
 }
 
@@ -638,13 +668,16 @@ pub fn row_item(
     let mr: marrow.Rect = to_mrect(sr)
     let hovered: bool = ui.is_hovered(ctx, mr)
     if hovered { ui.set_capture_mouse(mut ctx, true) }
+    let fs: ui.FocusState = ui.step_focus(mut ctx, id, mr, hovered, true, true)
     let injected: bool = poll_injected_click(mut ctx, id, marrow.UiRole.Button)
-    let clicked: bool = (hovered && ctx.mouse_clicked) || injected
+    let clicked: bool = (hovered && ctx.mouse_clicked) || injected || fs.activated
 
     if !layout.rect_is_empty(sr) {
         if active {
             fill_sharp(mut ctx, sr.x, sr.y, sr.w, sr.h, th.tokens.surface_3)
-            let rim: u32 = if is_high_contrast(th) {
+            let rim: u32 = if fs.focused {
+                th.tokens.border_focus
+            } else if is_high_contrast(th) {
                 th.tokens.border_outer
             } else {
                 COL_ROW_ACTIVE_RIM
@@ -653,9 +686,14 @@ pub fn row_item(
             if sr.w >= 4.0f32 && sr.h > 2.0f32 {
                 fill_sharp(mut ctx, sr.x + 1.0f32, sr.y + 1.0f32, 2.0f32, sr.h - 2.0f32, th.tokens.accent)
             }
-        } else if hovered {
-            let hbg: u32 = if is_high_contrast(th) { th.tokens.surface_2 } else { COL_ROW_HOVER }
-            fill_sharp(mut ctx, sr.x, sr.y, sr.w, sr.h, hbg)
+        } else {
+            if hovered {
+                let hbg: u32 = if is_high_contrast(th) { th.tokens.surface_2 } else { COL_ROW_HOVER }
+                fill_sharp(mut ctx, sr.x, sr.y, sr.w, sr.h, hbg)
+            }
+            if fs.focused {
+                draw_frame_1px(mut ctx, sr, th.tokens.border_focus)
+            }
         }
 
         let has_dot: bool = (dot_rgba & 0xFFu32) != 0u32
@@ -693,7 +731,7 @@ pub fn row_item(
         }
     }
 
-    ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, left_label, 0.0f32, active || clicked, true, hovered && ctx.mouse_down, mr)
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, left_label, 0.0f32, active || clicked, true, fs.focused || (hovered && ctx.mouse_down), mr)
     (clicked, hovered)
 }
 
@@ -732,6 +770,7 @@ pub fn tab_bar(
 
     // First pass: evaluate clicks so switching updates visuals and `UiNode` on the same frame.
     let hovered_idx: i32 = -1i32
+    let focused_idx: i32 = -1i32
     let i: u64 = 0u64
     let cur_x: f32 = sr.x
     while i < n {
@@ -741,14 +780,19 @@ pub fn tab_bar(
             base_w
         }
         let tr: layout.Rect = layout.rect(cur_x, sr.y, tw, sr.h)
+        let tmr: marrow.Rect = to_mrect(tr)
         let tid: str = "${id_prefix}.${i}"
-        let hov: bool = ui.is_hovered(ctx, to_mrect(tr))
+        let hov: bool = ui.is_hovered(ctx, tmr)
         if hov {
             hovered_idx = i.to_i32()
             ui.set_capture_mouse(mut ctx, true)
         }
+        let fs: ui.FocusState = ui.step_focus(mut ctx, tid, tmr, hov, true, true)
+        if fs.focused {
+            focused_idx = i.to_i32()
+        }
         let inj: bool = poll_injected_click(mut ctx, tid, marrow.UiRole.Tab)
-        if (hov && ctx.mouse_clicked) || inj {
+        if (hov && ctx.mouse_clicked) || inj || fs.activated {
             next_active = i.to_u32()
         }
         cur_x += tw + gap
@@ -767,6 +811,7 @@ pub fn tab_bar(
         }
         let is_act: bool = i == next_active.to_u64()
         let is_hov: bool = i.to_i32() == hovered_idx
+        let is_foc: bool = i.to_i32() == focused_idx
         let tr: layout.Rect = if is_act {
             layout.rect(cur_x, sr.y, tw, sr.h)
         } else {
@@ -783,7 +828,9 @@ pub fn tab_bar(
                 COL_TAB_OFF_TINT
             }
             ui.draw_nine_slice_snapped(mut ctx, theme.SPR_TAB_TOP_OFF, to_mrect(tr), tint)
-            if hc {
+            if is_foc {
+                draw_frame_1px(mut ctx, tr, th.tokens.border_focus)
+            } else if hc {
                 let rim: u32 = if is_hov { th.tokens.border_focus } else { th.tokens.border_inner }
                 draw_frame_1px(mut ctx, tr, rim)
             }
@@ -796,7 +843,7 @@ pub fn tab_bar(
                 draw_text_shadowed(mut ctx, fit, lx, ly, ink)
             }
         }
-        ui.push_ui_node(mut ctx, "${id_prefix}.${i}", marrow.UiRole.Tab, labels[i], 0.0f32, is_act, true, false, to_mrect(tr))
+        ui.push_ui_node(mut ctx, "${id_prefix}.${i}", marrow.UiRole.Tab, labels[i], 0.0f32, is_act, true, is_foc, to_mrect(tr))
         cur_x += tw + gap
         i += 1u64
     }
@@ -804,7 +851,9 @@ pub fn tab_bar(
     if !layout.rect_is_empty(active_rect) {
         let on_tint: u32 = if hc { COL_HC_TAB_ON_TINT } else { COL_TAB_ON_TINT }
         ui.draw_nine_slice_snapped(mut ctx, theme.SPR_TAB_TOP_ON, to_mrect(active_rect), on_tint)
-        if hc {
+        if next_active.to_i32() == focused_idx {
+            draw_frame_1px(mut ctx, active_rect, th.tokens.border_focus)
+        } else if hc {
             draw_frame_1px(mut ctx, active_rect, th.tokens.border_outer)
             if active_rect.w > 2.0f32 {
                 fill_sharp(

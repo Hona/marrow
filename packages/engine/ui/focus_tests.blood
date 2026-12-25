@@ -1,0 +1,609 @@
+namespace ui
+
+// Tests for shared draw-order Tab / Shift+Tab focus traversal, edge-triggered
+// Enter / Space activation, pixel-snapped theme focus outlines, text field
+// isolation, and recovery when focused widgets disappear or become disabled.
+
+priv const FT_FOCUS_COL: u32 = 0x12AB34FFu32
+
+priv fn ft_ctx_with_sentinel_focus() -> UiContext {
+    let ctx: UiContext = UiContext.new()
+    let tok: theme.ThemeTokens = theme.vanilla_dark()
+    tok.border_focus = FT_FOCUS_COL
+    set_theme_tokens(mut ctx, tok, 1u32)
+    ctx
+}
+
+priv fn ft_count_focus_borders(mut ctx: UiContext, color: u32) -> (u64, marrow.Rect, u8, u8) {
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    let count: u64 = 0u64
+    let last_r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let last_rad: u8 = 255u8
+    let last_bw: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let base: u64 = i * UI_INSTANCE_BYTES
+        let flags: u8 = raw[base + 31u64]
+        let rgba: u32 = unpack_rgba_le(wire.get_u32_le(raw, base + 24u64))
+        if (flags & FLAG_BORDER) != 0u8 && rgba == color {
+            count += 1u64
+            last_r = marrow.rect(
+                wire.get_f32_le(raw, base),
+                wire.get_f32_le(raw, base + 4u64),
+                wire.get_f32_le(raw, base + 8u64),
+                wire.get_f32_le(raw, base + 12u64),
+            )
+            last_rad = raw[base + 28u64]
+            last_bw = raw[base + 29u64]
+        }
+        i += 1u64
+    }
+    (count, last_r, last_rad, last_bw)
+}
+
+priv fn ft_rect_eq(a: marrow.Rect, b: marrow.Rect) -> bool {
+    a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+}
+
+priv fn ft_node_focused(ctx: UiContext, id: str) -> bool {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return ctx.nodes[i].focused
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ft_draw_mixed(mut ctx: UiContext, tog_on: bool) -> (bool, bool, bool, bool, marrow.SlotAction) {
+    let _p: bool = panel(mut ctx, "pnl", "Screen", marrow.rect(4.0f32, 4.0f32, 260.0f32, 180.0f32))
+    text(mut ctx, "lbl", "Title", 10.0f32, 28.0f32, COLOR_TEXT)
+    let tf: TextFieldEvent = draw_text_field(mut ctx, "tf", marrow.rect(10.0f32, 40.0f32, 120.0f32, 18.0f32), "", 64u32)
+    let b: bool = button(mut ctx, "btn", "Run", marrow.rect(10.0f32, 64.0f32, 80.0f32, 20.0f32))
+    let t: bool = toggle(mut ctx, "tog", "Auto", tog_on, marrow.rect(10.0f32, 90.0f32, 100.0f32, 16.0f32))
+    let tb: bool = tab(mut ctx, "tb", "Cfg", false, marrow.rect(10.0f32, 112.0f32, 50.0f32, 18.0f32))
+    let sl: marrow.SlotAction = slot(mut ctx, "sl", marrow.item_view_empty(), marrow.rect(10.0f32, 136.0f32, 18.0f32, 18.0f32))
+    (tf.focused, b, t, tb, sl)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ft_hot_focus_step(mut ctx: UiContext, r: marrow.Rect) -> bool {
+    set_focus_nav_enabled(mut ctx, true)
+    let nav: bool = focus_nav_enabled(ctx)
+    let ok_role: bool = role_is_focusable(marrow.UiRole.Button)
+        && role_is_focusable(marrow.UiRole.Toggle)
+        && role_is_focusable(marrow.UiRole.Tab)
+        && role_is_focusable(marrow.UiRole.Slot)
+        && !role_is_focusable(marrow.UiRole.Panel)
+        && !role_is_focusable(marrow.UiRole.Text)
+        && !role_is_focusable(marrow.UiRole.Slider)
+        && !role_is_focusable(marrow.UiRole.Input)
+    let fs: FocusState = step_focus(mut ctx, "btn0", r, false, true, true)
+    nav && ok_role && !fs.activated
+}
+
+test "tab and shift tab walk mixed text field button toggle tab and slot in draw order" {
+    let ctx: UiContext = ft_ctx_with_sentinel_focus()
+
+    // Initial unfocused frame populates prev_focus_order on next begin_frame.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = ft_draw_mixed(mut ctx, false)
+    assert ctx.focused_id == ""
+
+    // Forward Tab: "" -> tf -> btn -> tog -> tb -> sl -> tf (wrap).
+    let expected_fwd: [str; 6] = ["tf", "btn", "tog", "tb", "sl", "tf"]
+    let i: u64 = 0u64
+    while i < expected_fwd.len() {
+        begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        push_key_input(mut ctx, input.KEY_TAB)
+        let _ = ft_draw_mixed(mut ctx, false)
+        assert ctx.focused_id == expected_fwd[i]
+        assert ctx.key_count == 0u8
+        assert !ft_node_focused(ctx, "pnl")
+        assert !ft_node_focused(ctx, "lbl")
+        if i < 5u64 {
+            assert ft_node_focused(ctx, expected_fwd[i])
+        }
+        i += 1u64
+    }
+
+    // UI tree JSON reflects focused_id and per-node focused flag accurately.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = ft_draw_mixed(mut ctx, false)
+    assert ctx.focused_id == "btn"
+    let js: str = encode_tree_json(ctx)
+    assert js.contains("\"focused_id\":\"btn\"")
+    assert ft_node_focused(ctx, "btn")
+    assert !ft_node_focused(ctx, "tf")
+    assert !ft_node_focused(ctx, "tog")
+    assert !ft_node_focused(ctx, "sl")
+
+    // Ctrl+Tab and Alt+Tab do not move focus or consume KEY_TAB.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = ft_draw_mixed(mut ctx, false)
+    assert ctx.focused_id == "btn" && ctx.key_count == 1u8
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, false, true)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = ft_draw_mixed(mut ctx, false)
+    assert ctx.focused_id == "btn" && ctx.key_count == 1u8
+
+    // Backward Shift+Tab: btn -> tf -> sl (wrap) -> tb -> tog -> btn.
+    let expected_back: [str; 5] = ["tf", "sl", "tb", "tog", "btn"]
+    let j: u64 = 0u64
+    while j < expected_back.len() {
+        begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        set_shift_down(mut ctx, true)
+        push_key_input(mut ctx, input.KEY_TAB)
+        let _ = ft_draw_mixed(mut ctx, false)
+        assert ctx.focused_id == expected_back[j]
+        assert ctx.key_count == 0u8
+        j += 1u64
+    }
+
+    // Shift+Tab from unfocused with populated prev_focus_order picks the last widget.
+    clear_focus(mut ctx)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_shift_down(mut ctx, true)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = ft_draw_mixed(mut ctx, false)
+    assert ctx.focused_id == "sl" && ft_node_focused(ctx, "sl")
+
+    // Shift+Tab from unfocused on frame 1 (empty prev_focus_order) also lands on the last widget.
+    let fresh: UiContext = ft_ctx_with_sentinel_focus()
+    begin_frame(mut fresh, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_shift_down(mut fresh, true)
+    push_key_input(mut fresh, input.KEY_TAB)
+    let _ = ft_draw_mixed(mut fresh, false)
+    assert fresh.focused_id == "sl"
+}
+
+test "tab handles empty and single focus order and skips disabled or unfocusable widgets" {
+    let ctx: UiContext = ft_ctx_with_sentinel_focus()
+    let r: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 80.0f32, 20.0f32)
+
+    // Empty focus_order: only non-focusable, disabled, anonymous, clipped, or overlay widgets.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = panel(mut ctx, "p", "P", marrow.rect(0.0f32, 0.0f32, 200.0f32, 150.0f32))
+    text(mut ctx, "t", "hi", 10.0f32, 10.0f32, COLOR_TEXT)
+    assert !button_ex(mut ctx, "dis", "Dis", r, false, true)
+    assert !button_ex(mut ctx, "nf", "NF", r, true, false)
+    assert !toggle_ex(mut ctx, "tdis", "TD", false, r, false, true)
+    assert !toggle_ex(mut ctx, "tnf", "TN", false, r, true, false)
+    assert !tab_ex(mut ctx, "tbnf", "Tab", false, r, false)
+    assert !compact_button_ex(mut ctx, "cbnf", "+", r, false)
+    let _ = slot_ex_focusable(mut ctx, "snf", marrow.item_view_empty(), marrow.rect(10.0f32, 40.0f32, 18.0f32, 18.0f32), 0u8, false)
+    assert !button(mut ctx, "", "Anon", r)
+    assert !button(mut ctx, "zero", "Zero", marrow.rect(10.0f32, 10.0f32, 0.0f32, 20.0f32))
+    assert !button(mut ctx, "nan", "NaN", marrow.rect(std.f32.NAN, 10.0f32, 20.0f32, 20.0f32))
+    let _c: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 50.0f32, 50.0f32))
+    assert !button(mut ctx, "clipped", "Out", marrow.rect(100.0f32, 100.0f32, 40.0f32, 20.0f32))
+    pop_clip(mut ctx)
+    push_layer(mut ctx, LAYER_DRAG)
+    assert !button(mut ctx, "drag_btn", "D", r)
+    pop_layer(mut ctx)
+    push_layer(mut ctx, LAYER_TOOLTIP)
+    let _ = slot(mut ctx, "tip_slot", marrow.item_view_empty(), marrow.rect(10.0f32, 40.0f32, 18.0f32, 18.0f32))
+    pop_layer(mut ctx)
+    assert ctx.focused_id == ""
+    assert ctx.key_count == 1u8
+
+    // Single focusable widget stays focused on Tab and Shift+Tab without a 1-frame flicker.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_TAB)
+    assert !button(mut ctx, "only", "Only", r)
+    assert ctx.focused_id == "only" && ft_node_focused(ctx, "only")
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_TAB)
+    assert !button(mut ctx, "only", "Only", r)
+    assert ctx.focused_id == "only" && ft_node_focused(ctx, "only")
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_shift_down(mut ctx, true)
+    push_key_input(mut ctx, input.KEY_TAB)
+    assert !button(mut ctx, "only", "Only", r)
+    assert ctx.focused_id == "only" && ft_node_focused(ctx, "only")
+
+    // Skipping disabled and focusable:false between two enabled buttons in both directions.
+    clear_focus(mut ctx)
+    let ra: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 60.0f32, 20.0f32)
+    let rb: marrow.Rect = marrow.rect(10.0f32, 40.0f32, 60.0f32, 20.0f32)
+    let rc: marrow.Rect = marrow.rect(10.0f32, 70.0f32, 60.0f32, 20.0f32)
+    let rd: marrow.Rect = marrow.rect(10.0f32, 100.0f32, 60.0f32, 20.0f32)
+    let step: u64 = 0u64
+    let want: [str; 4] = ["a", "d", "a", "d"]
+    while step < 4u64 {
+        begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        if step >= 2u64 {
+            set_shift_down(mut ctx, true)
+        }
+        push_key_input(mut ctx, input.KEY_TAB)
+        let _ = button(mut ctx, "a", "A", ra)
+        let _ = button_ex(mut ctx, "b_dis", "B", rb, false, true)
+        let _ = toggle_ex(mut ctx, "c_nf", "C", false, rc, true, false)
+        let _ = slot_ex_focusable(mut ctx, "s_nf", marrow.item_view_empty(), marrow.rect(80.0f32, 70.0f32, 18.0f32, 18.0f32), 0u8, false)
+        let _ = button(mut ctx, "d", "D", rd)
+        assert ctx.focused_id == want[step]
+        step += 1u64
+    }
+}
+
+test "enter and space activate focused widgets edge triggered and consume keys" {
+    let ctx: UiContext = ft_ctx_with_sentinel_focus()
+    let rb: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 80.0f32, 20.0f32)
+    let rt: marrow.Rect = marrow.rect(10.0f32, 40.0f32, 100.0f32, 16.0f32)
+    let rs: marrow.Rect = marrow.rect(10.0f32, 64.0f32, 18.0f32, 18.0f32)
+    let rnf: marrow.Rect = marrow.rect(36.0f32, 64.0f32, 18.0f32, 18.0f32)
+
+    // Unfocused: Enter and Space do not activate and remain in key_queue.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_ENTER)
+    push_key_input(mut ctx, marrow.KEY_SPACE)
+    assert !button(mut ctx, "btn", "Go", rb)
+    assert !toggle(mut ctx, "tog", "Opt", false, rt)
+    assert slot(mut ctx, "sl", marrow.item_view_empty(), rs) == marrow.SlotAction.None
+    assert ctx.key_count == 2u8
+
+    // Focus btn: Enter, keypad Enter (335), and Space activate once and consume the key.
+    ctx.focused_id = "btn"
+    let act_keys: [u32; 3] = [marrow.KEY_ENTER, 335u32, marrow.KEY_SPACE]
+    let ki: u64 = 0u64
+    while ki < act_keys.len() {
+        begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        push_key_input(mut ctx, act_keys[ki])
+        assert button(mut ctx, "btn", "Go", rb)
+        assert !button(mut ctx, "other", "Other", marrow.rect(100.0f32, 10.0f32, 80.0f32, 20.0f32))
+        assert ctx.key_count == 0u8
+
+        // Held-key auto-repeat is consumed without re-activating.
+        begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        push_key_input_ex(mut ctx, act_keys[ki], true)
+        assert !button(mut ctx, "btn", "Go", rb)
+        assert ctx.key_count == 0u8
+
+        // Idle frame after press does not re-activate.
+        begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        assert !button(mut ctx, "btn", "Go", rb)
+        ki += 1u64
+    }
+
+    // Ctrl+Enter and Alt+Space do not activate; Escape stays unconsumed for screen close.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, marrow.KEY_ENTER)
+    assert !button(mut ctx, "btn", "Go", rb)
+    assert ctx.key_count == 1u8
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_ESCAPE)
+    assert !button(mut ctx, "btn", "Go", rb)
+    assert ctx.key_count == 1u8 && ctx.key_queue[0u64] == marrow.KEY_ESCAPE
+
+    // Same-frame Tab + Space moves focus without activating the destination button.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_TAB)
+    push_key_input(mut ctx, marrow.KEY_SPACE)
+    assert !button(mut ctx, "btn", "Go", rb)
+    assert !button(mut ctx, "other", "Other", marrow.rect(100.0f32, 10.0f32, 80.0f32, 20.0f32))
+    assert ctx.focused_id == "other"
+
+    // Focused toggle flips on Space and Enter, ignores repeat, and stays unchecked on focus alone.
+    ctx.focused_id = "tog"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert !toggle(mut ctx, "tog", "Opt", false, rt)
+    assert ctx.nodes[0u64].focused && !ctx.nodes[0u64].checked
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_SPACE)
+    assert toggle(mut ctx, "tog", "Opt", false, rt)
+    assert ctx.nodes[0u64].checked && ctx.key_count == 0u8
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input_ex(mut ctx, marrow.KEY_SPACE, true)
+    assert toggle(mut ctx, "tog", "Opt", true, rt)
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_ENTER)
+    assert !toggle(mut ctx, "tog", "Opt", true, rt)
+
+    // Focused slot (framed and SLOT_FLAG_NO_FRAME): Enter/Space -> PickupAll, Shift -> QuickMove, repeat -> None.
+    ctx.focused_id = "sl"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_ENTER)
+    assert slot(mut ctx, "sl", marrow.item_view_empty(), rs) == marrow.SlotAction.PickupAll
+    assert ctx.nodes[0u64].focused && ctx.key_count == 0u8
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_shift_down(mut ctx, true)
+    push_key_input(mut ctx, marrow.KEY_SPACE)
+    assert slot(mut ctx, "sl", marrow.item_view_empty(), rs) == marrow.SlotAction.QuickMove
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input_ex(mut ctx, marrow.KEY_ENTER, true)
+    assert slot(mut ctx, "sl", marrow.item_view_empty(), rs) == marrow.SlotAction.None
+
+    ctx.focused_id = "sl_nf"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_SPACE)
+    let ev_nf: SlotExEvent = slot_ex(mut ctx, "sl_nf", marrow.item_view_empty(), rnf, marrow.SLOT_FLAG_NO_FRAME)
+    assert ev_nf.clicked && ev_nf.action == marrow.SlotAction.PickupAll
+    assert ctx.nodes[0u64].focused
+
+    // Disabled button and toggle reject Enter/Space and clear stale focus.
+    ctx.focused_id = "dis_b"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_ENTER)
+    assert !button_ex(mut ctx, "dis_b", "No", rb, false, true)
+    assert ctx.focused_id == "" && !ctx.nodes[0u64].enabled && !ctx.nodes[0u64].focused
+
+    ctx.focused_id = "dis_t"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_SPACE)
+    assert !toggle_ex(mut ctx, "dis_t", "No", false, rt, false, true)
+    assert ctx.focused_id == "" && !ctx.nodes[0u64].enabled && !ctx.nodes[0u64].focused
+
+    // sense() joins focus for interactive roles and keeps Toggle checked=false when only focused.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let ip: marrow.Interaction = sense(mut ctx, "sp", marrow.UiRole.Panel, "P", rb)
+    let isl: marrow.Interaction = sense(mut ctx, "ssl", marrow.UiRole.Slider, "S", rb)
+    let it: marrow.Interaction = sense(mut ctx, "st", marrow.UiRole.Toggle, "T", rt)
+    assert !ip.focused && !isl.focused && it.focused && !it.clicked
+    assert !ctx.nodes[2u64].checked
+
+    // set_focus_nav_enabled(false) suppresses Tab and Space for non-text widgets; resets next frame.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_focus_nav_enabled(mut ctx, false)
+    push_key_input(mut ctx, marrow.KEY_SPACE)
+    let it2: marrow.Interaction = sense(mut ctx, "st", marrow.UiRole.Toggle, "T", rt)
+    assert !it2.clicked && ctx.key_count == 1u8
+
+    clear_focus(mut ctx)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert focus_nav_enabled(ctx)
+    set_focus_nav_enabled(mut ctx, false)
+    push_key_input(mut ctx, input.KEY_TAB)
+    assert !button(mut ctx, "hud_chip", "+", rb)
+    assert ctx.focused_id == "" && ctx.key_count == 1u8
+}
+
+test "space and enter inside focused text field do not press adjacent buttons" {
+    let ctx: UiContext = ft_ctx_with_sentinel_focus()
+    let r_pre: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 60.0f32, 20.0f32)
+    let r_tf: marrow.Rect = marrow.rect(10.0f32, 36.0f32, 140.0f32, 18.0f32)
+    let r_post: marrow.Rect = marrow.rect(10.0f32, 60.0f32, 60.0f32, 20.0f32)
+
+    text_field_set_text(mut ctx, "tf", "hi")
+    ctx.focused_id = "tf"
+
+    // Space types ' ' into tf without activating either adjacent button.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_char_input(mut ctx, 0x20u32)
+    push_key_input(mut ctx, marrow.KEY_SPACE)
+    let pre1: bool = button(mut ctx, "pre", "Pre", r_pre)
+    let ev1: TextFieldEvent = draw_text_field(mut ctx, "tf", r_tf, "", 64u32)
+    let post1: bool = button(mut ctx, "post", "Post", r_post)
+    assert !pre1 && !post1 && ev1.focused && ev1.changed && ev1.text == "hi "
+
+    // Space + Tab in the same frame inserts ' ' and moves focus to post without clicking post.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_char_input(mut ctx, 0x20u32)
+    push_key_input(mut ctx, marrow.KEY_SPACE)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let pre2: bool = button(mut ctx, "pre", "Pre", r_pre)
+    let ev2: TextFieldEvent = draw_text_field(mut ctx, "tf", r_tf, "", 64u32)
+    let post2: bool = button(mut ctx, "post", "Post", r_post)
+    assert !pre2 && !post2 && !ev2.focused && ev2.text == "hi  " && ctx.focused_id == "post"
+
+    // Enter inside focused tf submits and blurs tf without clicking adjacent buttons.
+    ctx.focused_id = "tf"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_ENTER)
+    let pre3: bool = button(mut ctx, "pre", "Pre", r_pre)
+    let ev3: TextFieldEvent = draw_text_field(mut ctx, "tf", r_tf, "", 64u32)
+    let post3: bool = button(mut ctx, "post", "Post", r_post)
+    assert !pre3 && !post3 && ev3.submitted && !ev3.focused && ctx.focused_id == ""
+
+    // key_repeat_mask stays aligned when an earlier key is consumed from key_queue.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input_ex(mut ctx, input.KEY_TAB, false)
+    push_key_input_ex(mut ctx, marrow.KEY_ENTER, true)
+    assert focus_take_tab_key(mut ctx)
+    assert ctx.key_count == 1u8 && ctx.key_queue[0u64] == marrow.KEY_ENTER
+    assert ctx.key_repeat_mask == 1u16
+}
+
+test "focus outline is crisp 1px sharp only on focused widget and not on mouse click" {
+    let ctx: UiContext = ft_ctx_with_sentinel_focus()
+    let rb_raw: marrow.Rect = marrow.rect(10.2f32, 10.6f32, 80.0f32, 20.0f32)
+    let rb: marrow.Rect = snap_rect(rb_raw)
+    let rt: marrow.Rect = marrow.rect(10.0f32, 40.0f32, 100.0f32, 16.0f32)
+    let rs: marrow.Rect = marrow.rect(10.0f32, 64.0f32, 18.0f32, 18.0f32)
+    let rnf: marrow.Rect = marrow.rect(36.0f32, 64.0f32, 18.0f32, 18.0f32)
+
+    // Unfocused: zero focus-color borders.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = button(mut ctx, "btn", "Go", rb_raw)
+    let _ = toggle(mut ctx, "tog", "Opt", false, rt)
+    let _ = slot(mut ctx, "sl", marrow.item_view_empty(), rs)
+    let _ = slot_ex(mut ctx, "sl_nf", marrow.item_view_empty(), rnf, marrow.SLOT_FLAG_NO_FRAME)
+    let (c0, _, _, _): (u64, marrow.Rect, u8, u8) = ft_count_focus_borders(mut ctx, FT_FOCUS_COL)
+    assert c0 == 0u64
+
+    // Mouse-clicking an unfocused button activates it without leaving keyboard focus or outline.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 20.0f32, 20.0f32, true, true, 0.0f32)
+    assert button(mut ctx, "btn", "Go", rb_raw)
+    assert ctx.focused_id == ""
+    let (cm, _, _, _): (u64, marrow.Rect, u8, u8) = ft_count_focus_borders(mut ctx, FT_FOCUS_COL)
+    assert cm == 0u64
+
+    // Tab through each widget and verify exactly one 1px, 0px-radius, snapped focus outline.
+    let rects: [marrow.Rect; 4] = [rb, rt, rs, rnf]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        push_key_input(mut ctx, input.KEY_TAB)
+        let _ = button(mut ctx, "btn", "Go", rb_raw)
+        let _ = toggle(mut ctx, "tog", "Opt", false, rt)
+        let _ = slot(mut ctx, "sl", marrow.item_view_empty(), rs)
+        let _ = slot_ex(mut ctx, "sl_nf", marrow.item_view_empty(), rnf, marrow.SLOT_FLAG_NO_FRAME)
+        let (cnt, got_r, rad, bw): (u64, marrow.Rect, u8, u8) = ft_count_focus_borders(mut ctx, FT_FOCUS_COL)
+        assert cnt == 1u64
+        assert rad == 0u8 && bw == 1u8
+        assert ft_rect_eq(got_r, rects[i])
+        i += 1u64
+    }
+
+    // Clicking outside clears keyboard focus and removes the outline.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 250.0f32, 180.0f32, true, true, 0.0f32)
+    let _ = button(mut ctx, "btn", "Go", rb_raw)
+    let _ = toggle(mut ctx, "tog", "Opt", false, rt)
+    let _ = slot(mut ctx, "sl", marrow.item_view_empty(), rs)
+    let _ = slot_ex(mut ctx, "sl_nf", marrow.item_view_empty(), rnf, marrow.SLOT_FLAG_NO_FRAME)
+    assert ctx.focused_id == ""
+    let (co, _, _, _): (u64, marrow.Rect, u8, u8) = ft_count_focus_borders(mut ctx, FT_FOCUS_COL)
+    assert co == 0u64
+
+    // Steady-state step_focus with inline IDs and preallocated focus_order is zero-alloc.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert ft_hot_focus_step(mut ctx, rb)
+}
+
+test "disappearing and newly disabled focused widget recovery" {
+    let ctx: UiContext = ft_ctx_with_sentinel_focus()
+    let ra: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 60.0f32, 20.0f32)
+    let rb: marrow.Rect = marrow.rect(10.0f32, 40.0f32, 60.0f32, 20.0f32)
+    let rc: marrow.Rect = marrow.rect(10.0f32, 70.0f32, 60.0f32, 20.0f32)
+
+    // 1. b focused, then disappears with no key: next begin_frame clears focus, then Tab picks a.
+    ctx.focused_id = "b"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "b", "B", rb)
+    let _ = button(mut ctx, "c", "C", rc)
+    assert ctx.focused_id == "b"
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "c", "C", rc)
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert ctx.focused_id == ""
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "c", "C", rc)
+    assert ctx.focused_id == "a"
+
+    // 2. b focused, disappears on the same frame Tab is pressed: settle_focus_order picks c.
+    ctx.focused_id = "b"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "b", "B", rb)
+    let _ = button(mut ctx, "c", "C", rc)
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "c", "C", rc)
+    settle_focus_order(mut ctx)
+    assert ctx.focused_id == "c" && ctx.key_count == 0u8
+
+    // 3. b focused, disappears on the same frame Shift+Tab is pressed: picks a.
+    ctx.focused_id = "b"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "b", "B", rb)
+    let _ = button(mut ctx, "c", "C", rc)
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_shift_down(mut ctx, true)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "c", "C", rc)
+    settle_focus_order(mut ctx)
+    assert ctx.focused_id == "a"
+
+    // 4. a focused, tail c disappears on Shift+Tab: settle_focus_order wraps to b.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "b", "B", rb)
+    let _ = button(mut ctx, "c", "C", rc)
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_shift_down(mut ctx, true)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "b", "B", rb)
+    settle_focus_order(mut ctx)
+    assert ctx.focused_id == "b"
+
+    // 5. b focused, tail c disappears on forward Tab: wraps directly to a (never ghost c).
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "b", "B", rb)
+    let _ = button(mut ctx, "c", "C", rc)
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "b", "B", rb)
+    assert ctx.focused_id == "a"
+
+    // 6. Focused b becomes disabled on Tab -> advances to c; when last, wraps to a.
+    ctx.focused_id = "b"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button_ex(mut ctx, "b", "B", rb, false, true)
+    let _ = button(mut ctx, "c", "C", rc)
+    assert ctx.focused_id == "c"
+
+    ctx.focused_id = "b"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button_ex(mut ctx, "b", "B", rb, false, true)
+    assert ctx.focused_id == "a"
+
+    // 7. a focused, tail c becomes disabled on Shift+Tab -> wraps to b on the same frame.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "b", "B", rb)
+    let _ = button(mut ctx, "c", "C", rc)
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_shift_down(mut ctx, true)
+    push_key_input(mut ctx, input.KEY_TAB)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button(mut ctx, "b", "B", rb)
+    let _ = button_ex(mut ctx, "c", "C", rc, false, true)
+    assert ctx.focused_id == "b"
+
+    // 8. Focused b becomes focusable:false (no key) -> focus clears immediately.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = button(mut ctx, "a", "A", ra)
+    let _ = button_ex(mut ctx, "b", "B", rb, true, false)
+    assert ctx.focused_id == ""
+
+    // 9. All widgets disappear -> settle_focus_order clears focus cleanly.
+    ctx.focused_id = "a"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = button(mut ctx, "a", "A", ra)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    settle_focus_order(mut ctx)
+    assert ctx.focused_id == ""
+
+    // 10. Manually assigned ctx.focused_id before begin_frame is preserved.
+    ctx.focused_id = "manual_target"
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert ctx.focused_id == "manual_target"
+}

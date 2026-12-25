@@ -1265,3 +1265,76 @@ test "sdk_vanilla_button_text_contrast_across_themes_and_states" {
     provide { marrow.SimHost(s) } { let _: bool = mc_button_sdk(hc, "b.hd", "ON", false, r) }
     assert vtest_btn_glyph_eq(s, 0xA0A0A0FFu32, true)
 }
+
+priv fn vtest_count_focus_frames(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, color: u32) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.surfaces.len() {
+            let (_, _, sty): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[i]
+            if sty.rgba1 == color && sty.border_half_px == 2u8 && sty.radius_px == 0u8 {
+                count += 1u64
+            }
+            i += 1u64
+        }
+        count
+    })
+}
+
+test "kit_vanilla sdk widgets emit 1px sharp focus outline only when focused and enabled" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let dark: VanillaTheme = VanillaTheme.dark()
+    let opts: [str; 2] = ["Low", "High"]
+    let r: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 80.0f32, 20.0f32)
+
+    // Unfocused: zero focus frames.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.pointer_x = 500.0f32
+        st.pointer_y = 500.0f32
+        st.focused_id = ""
+    })
+    provide { marrow.SimHost(s) } {
+        let _ = mc_button_sdk(dark, "b", "Go", true, r)
+        let _ = mc_cycle_button_sdk(dark, "cy", "Mode", opts, 0u32, r)
+        let _ = mc_checkbox_sdk(dark, "ck", "On", false, 10.0f32, 40.0f32)
+        let _ = mc_toggle_sdk(dark, "tg", "Tog", false, r)
+        let _ = mc_tab_sdk(dark, "tb", "Tab", false, r)
+        let _ = mc_redstone_button_sdk(dark, "rs", REDSTONE_IGNORE, 10.0f32, 70.0f32)
+        let _ = mc_list_row_sdk(dark, "rw", "Row", false, r)
+    }
+    assert vtest_count_focus_frames(s, dark.tokens.border_focus) == 0u64
+
+    let ids: [str; 7] = ["b", "cy", "ck", "tg", "tb", "rs", "rw"]
+    let i: u64 = 0u64
+    while i < ids.len() {
+        marrow.sim_advance_frame(s)
+        let target: str = ids[i].clone()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.pointer_x = 500.0f32
+            st.pointer_y = 500.0f32
+            st.focused_id = target.clone()
+        })
+        provide { marrow.SimHost(s) } {
+            let _ = mc_button_sdk(dark, "b", "Go", true, r)
+            let _ = mc_cycle_button_sdk(dark, "cy", "Mode", opts, 0u32, r)
+            let _ = mc_checkbox_sdk(dark, "ck", "On", false, 10.0f32, 40.0f32)
+            let _ = mc_toggle_sdk(dark, "tg", "Tog", false, r)
+            let _ = mc_tab_sdk(dark, "tb", "Tab", false, r)
+            let _ = mc_redstone_button_sdk(dark, "rs", REDSTONE_IGNORE, 10.0f32, 70.0f32)
+            let _ = mc_list_row_sdk(dark, "rw", "Row", false, r)
+        }
+        assert vtest_count_focus_frames(s, dark.tokens.border_focus) == 1u64
+        i += 1u64
+    }
+
+    // Disabled mc_button_sdk never draws a focus outline.
+    marrow.sim_advance_frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.focused_id = "b_dis"
+    })
+    provide { marrow.SimHost(s) } {
+        let _ = mc_button_sdk(dark, "b_dis", "No", false, r)
+    }
+    assert vtest_count_focus_frames(s, dark.tokens.border_focus) == 0u64
+}

@@ -180,8 +180,9 @@ priv fn button_text_style(th: VanillaTheme, enabled: bool, hovered: bool) -> (u3
 
 /// Draws a chunky beveled 9-slice Minecraft push button at `r` with centered text
 /// (flat dark ink on enabled light-stone buttons, shadowed light text otherwise).
-/// Returns `true` only when `enabled` is `true` and the button is clicked on the
-/// current frame. Disabled buttons render with `SPR_BTN_DISABLED` and ignore clicks.
+/// Returns `true` only when `enabled` is `true` and the button is clicked or
+/// activated with `Enter` / `Space` while focused on the current frame. Disabled
+/// buttons render with `SPR_BTN_DISABLED`, ignore clicks and keys, and leave `Tab` order.
 pub fn mc_button(
     mut ctx: ui.UiContext,
     th: VanillaTheme,
@@ -189,6 +190,19 @@ pub fn mc_button(
     label: str,
     enabled: bool,
     r: marrow.Rect,
+) -> bool {
+    mc_button_ex(mut ctx, th, id, label, enabled, r, true)
+}
+
+/// Variant of `mc_button` with an explicit `focusable` flag for `Tab` order.
+pub fn mc_button_ex(
+    mut ctx: ui.UiContext,
+    th: VanillaTheme,
+    id: str,
+    label: str,
+    enabled: bool,
+    r: marrow.Rect,
+    focusable: bool,
 ) -> bool {
     let sr: marrow.Rect = snap_rect(r)
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
@@ -198,8 +212,9 @@ pub fn mc_button(
     if hovered {
         ui.set_capture_mouse(mut ctx, true)
     }
+    let fs: ui.FocusState = ui.step_focus(mut ctx, id, sr, hovered, enabled, focusable)
     let injected: bool = enabled && ui.consume_click(mut ctx, id)
-    let clicked: bool = (enabled && hovered && ctx.mouse_clicked) || injected
+    let clicked: bool = enabled && ((hovered && ctx.mouse_clicked) || injected || fs.activated)
     let pressed: bool = enabled && hovered && ctx.mouse_down
 
     let dark_btn: bool = enabled && is_dark_like(th)
@@ -221,7 +236,9 @@ pub fn mc_button(
     let tint: u32 = if pressed && !dark_btn { COLOR_BTN_PRESSED_TINT } else { COLOR_WHITE }
     ui.draw_nine_slice_snapped(mut ctx, spr, sr, tint)
 
-    if is_high_contrast(th) {
+    if fs.focused {
+        ui.rect_border(mut ctx, sr, th.tokens.border_focus, 0u8, 1u8)
+    } else if is_high_contrast(th) {
         let rim: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
         ui.rect_border(mut ctx, sr, rim, 0u8, 1u8)
     }
@@ -235,7 +252,7 @@ pub fn mc_button(
         ui.draw_rich_text(mut ctx, label, tx, ty, 1.0f32, col, shadow)
     }
 
-    ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, label, 0.0f32, clicked, enabled, pressed, sr)
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, label, 0.0f32, clicked, enabled, fs.focused || pressed, sr)
     clicked
 }
 
@@ -256,7 +273,8 @@ priv fn draw_tab_oriented(
     if hovered {
         ui.set_capture_mouse(mut ctx, true)
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id)
+    let fs: ui.FocusState = ui.step_focus(mut ctx, id, sr, hovered, true, true)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id) || fs.activated
     let pressed: bool = hovered && ctx.mouse_down
 
     let dark_top: bool = th.mode == theme.ThemeMode.Dark && !side_tab
@@ -312,7 +330,10 @@ priv fn draw_tab_oriented(
         )
     }
 
-    if is_high_contrast(th) {
+    if fs.focused {
+        let foc_r: marrow.Rect = if is_high_contrast(th) { sr } else { draw_r }
+        ui.rect_border(mut ctx, foc_r, th.tokens.border_focus, 0u8, 1u8)
+    } else if is_high_contrast(th) {
         let rim: u32 = if active || hovered { th.tokens.border_focus } else { th.tokens.border_outer }
         ui.rect_border(mut ctx, sr, rim, 0u8, 1u8)
     }
@@ -334,7 +355,7 @@ priv fn draw_tab_oriented(
         ui.draw_rich_text(mut ctx, label, tx, ty, 1.0f32, col, use_text_shadow(th))
     }
 
-    ui.push_ui_node(mut ctx, id, marrow.UiRole.Tab, label, 0.0f32, active || clicked, true, pressed, sr)
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Tab, label, 0.0f32, active || clicked, true, fs.focused || pressed, sr)
     clicked
 }
 
@@ -378,6 +399,20 @@ pub fn mc_checkbox(
     x: f32,
     y: f32,
 ) -> bool {
+    mc_checkbox_ex(mut ctx, th, id, label, checked, x, y, true)
+}
+
+/// Variant of `mc_checkbox` with an explicit `focusable` flag for `Tab` order.
+pub fn mc_checkbox_ex(
+    mut ctx: ui.UiContext,
+    th: VanillaTheme,
+    id: str,
+    label: str,
+    checked: bool,
+    x: f32,
+    y: f32,
+    focusable: bool,
+) -> bool {
     let sx: f32 = snap_px(x)
     let sy: f32 = snap_px(y)
     let box_r: marrow.Rect = marrow.rect(sx, sy, CHECK_SIZE, CHECK_SIZE)
@@ -388,16 +423,17 @@ pub fn mc_checkbox(
     if hovered {
         ui.set_capture_mouse(mut ctx, true)
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id)
+    let fs: ui.FocusState = ui.step_focus(mut ctx, id, hit_r, hovered, true, focusable)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id) || fs.activated
     let next: bool = if clicked { !checked } else { checked }
 
     let spr: u32 = if next { theme.SPR_CHECK_ON } else { theme.SPR_CHECK_OFF }
     let tint: u32 = if is_dark_like(th) { COLOR_DARK_CHECK_TINT } else { COLOR_WHITE }
     ui.draw_nine_slice_snapped(mut ctx, spr, box_r, tint)
 
-    if is_high_contrast(th) || hovered {
+    if is_high_contrast(th) || hovered || fs.focused {
         let rim: u32 = if is_high_contrast(th) {
-            if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
+            if hovered || fs.focused { th.tokens.border_focus } else { th.tokens.border_outer }
         } else {
             th.tokens.border_focus
         }
@@ -418,7 +454,7 @@ pub fn mc_checkbox(
     }
 
     let val: f32 = if next { 1.0f32 } else { 0.0f32 }
-    ui.push_ui_node(mut ctx, id, marrow.UiRole.Toggle, label, val, next, true, hovered, hit_r)
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Toggle, label, val, next, true, fs.focused, hit_r)
     next
 }
 
@@ -443,6 +479,21 @@ pub fn mc_slot(
     durability01: f32,
     cooldown01: f32,
     r: marrow.Rect,
+) -> ui.SlotEvent {
+    mc_slot_ex(mut ctx, th, id, item_key, amount, durability01, cooldown01, r, true)
+}
+
+/// Variant of `mc_slot` with an explicit `focusable` flag for `Tab` order.
+pub fn mc_slot_ex(
+    mut ctx: ui.UiContext,
+    th: VanillaTheme,
+    id: str,
+    item_key: u64,
+    amount: i64,
+    durability01: f32,
+    cooldown01: f32,
+    r: marrow.Rect,
+    focusable: bool,
 ) -> ui.SlotEvent {
     let sr: marrow.Rect = snap_rect(r)
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
@@ -470,8 +521,9 @@ pub fn mc_slot(
                 ctx.hovered_ingredient = item_key
             }
         }
+        let fs: ui.FocusState = ui.step_focus(mut ctx, id, sr, hovered, true, focusable)
         let injected: bool = ui.consume_click(mut ctx, id)
-        let clicked: bool = (hovered && ctx.mouse_clicked) || injected
+        let clicked: bool = (hovered && ctx.mouse_clicked) || injected || fs.activated
         let right_clicked: bool = hovered && ctx.mouse_right_clicked
         let shift_clicked: bool = (clicked || right_clicked) && ctx.shift_down
         let held: bool = hovered && ctx.mouse_down
@@ -481,7 +533,9 @@ pub fn mc_slot(
             let veil: u32 = if dark { COLOR_SLOT_VEIL_DARK } else { COLOR_SLOT_VEIL_LIGHT }
             ui.rect_fill(mut ctx, sr, veil, 0u8)
         }
-        if is_high_contrast(th) {
+        if fs.focused {
+            ui.rect_border(mut ctx, sr, th.tokens.border_focus, 0u8, 1u8)
+        } else if is_high_contrast(th) {
             let rim: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_inner }
             ui.rect_border(mut ctx, sr, rim, 0u8, 1u8)
         }
@@ -492,7 +546,7 @@ pub fn mc_slot(
         } else {
             "item:${item_key}"
         }
-        ui.push_ui_node(mut ctx, id, marrow.UiRole.Slot, lbl, amount.to_f32(), clicked, true, held, sr)
+        ui.push_ui_node(mut ctx, id, marrow.UiRole.Slot, lbl, amount.to_f32(), clicked, true, fs.focused || held, sr)
         return ui.SlotEvent {
             hovered
             clicked
@@ -509,7 +563,7 @@ pub fn mc_slot(
     let pass_amount: i64 = if has_badge { 1i64 } else { amount }
     let node_idx: u64 = ctx.nodes.len()
     // Draw the vanilla 13 px durability bar via `ui.draw_durability_bar`.
-    let ev: ui.SlotEvent = ui.item_slot(mut ctx, id, item_key, pass_amount, -1.0f32, cooldown01, sr, dark)
+    let ev: ui.SlotEvent = ui.item_slot_ex(mut ctx, id, item_key, pass_amount, -1.0f32, cooldown01, sr, dark, focusable)
     if has_badge {
         if node_idx < ctx.nodes.len() {
             ctx.nodes[node_idx].value = amount.to_f32()
@@ -529,9 +583,12 @@ pub fn mc_slot(
     if item_key != 0u64 {
         ui.draw_durability_bar(mut ctx, sr, durability01)
     }
+    let slot_focused: bool = node_idx < ctx.nodes.len() && ctx.nodes[node_idx].focused && ui.is_widget_focused(ctx, id)
     if is_high_contrast(th) {
-        let rim: u32 = if ev.hovered { th.tokens.border_focus } else { th.tokens.border_inner }
+        let rim: u32 = if ev.hovered || slot_focused { th.tokens.border_focus } else { th.tokens.border_inner }
         ui.rect_border(mut ctx, sr, rim, 0u8, 1u8)
+    } else if slot_focused && th.tokens.border_focus != ui.active_tokens(ctx).border_focus {
+        ui.rect_border(mut ctx, sr, th.tokens.border_focus, 0u8, 1u8)
     }
     ev
 }
@@ -684,18 +741,22 @@ pub fn mc_progress_arrow_clickable(mut ctx: ui.UiContext, id: str, progress01: f
     if hovered {
         ui.set_capture_mouse(mut ctx, true)
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id)
+    let fs: ui.FocusState = ui.step_focus(mut ctx, id, r, hovered, true, true)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id) || fs.activated
     ui.draw_tiled_rect(mut ctx, theme.SPR_ARROW_BG, r, 1.0f32, false, COLOR_WHITE)
     if p > 0.0f32 {
         let fill_px: f32 = clamp_f32(std.f32.round(p * ARROW_W), 1.0f32, ARROW_W)
         draw_tiled_fill_snapped(mut ctx, theme.SPR_ARROW_FILL, r, fill_px, false, COLOR_WHITE)
+    }
+    if fs.focused {
+        ui.draw_focus_outline(mut ctx, r)
     }
     if hovered {
         let empty: [str; 0] = []
         mc_tooltip(mut ctx, "Show Recipes", empty)
     }
     let lbl: str = format_pct_label(p)
-    ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, lbl, p, clicked, true, hovered, r)
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, lbl, p, clicked, true, fs.focused, r)
     clicked
 }
 
@@ -982,7 +1043,8 @@ pub fn mc_side_config_cube(
             ui.set_capture_mouse(mut ctx, true)
         }
         let face_id: str = format_pair(id, "_", side_face_slug(face))
-        let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, face_id)
+        let fs: ui.FocusState = ui.step_focus(mut ctx, face_id, fr, hovered, true, true)
+        let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, face_id) || fs.activated
         if clicked {
             clicked_face = face
         }
@@ -1004,7 +1066,9 @@ pub fn mc_side_config_cube(
                 is_high_contrast(th),
             )
         }
-        if is_high_contrast(th) {
+        if fs.focused {
+            ui.rect_border(mut ctx, fr, th.tokens.border_focus, 0u8, 1u8)
+        } else if is_high_contrast(th) {
             let rim: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
             ui.rect_border(mut ctx, fr, rim, 0u8, 1u8)
         }
@@ -1018,7 +1082,7 @@ pub fn mc_side_config_cube(
             mode.to_f32(),
             mode != SIDE_NONE,
             true,
-            hovered,
+            fs.focused,
             fr,
         )
         face += 1i32
@@ -1062,7 +1126,8 @@ pub fn mc_redstone_button(
     if hovered {
         ui.set_capture_mouse(mut ctx, true)
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id)
+    let fs: ui.FocusState = ui.step_focus(mut ctx, id, r, hovered, true, true)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id) || fs.activated
     let pressed: bool = hovered && ctx.mouse_down
     let next: u8 = if clicked { (cur + 1u8) % REDSTONE_MODE_COUNT } else { cur }
 
@@ -1083,7 +1148,9 @@ pub fn mc_redstone_button(
     let tint: u32 = if pressed && !dark_btn { COLOR_BTN_PRESSED_TINT } else { COLOR_WHITE }
     ui.draw_nine_slice_snapped(mut ctx, btn_spr, r, tint)
 
-    if is_high_contrast(th) {
+    if fs.focused {
+        ui.rect_border(mut ctx, r, th.tokens.border_focus, 0u8, 1u8)
+    } else if is_high_contrast(th) {
         let rim: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
         ui.rect_border(mut ctx, r, rim, 0u8, 1u8)
     }
@@ -1107,7 +1174,7 @@ pub fn mc_redstone_button(
         next.to_f32(),
         next != REDSTONE_IGNORE,
         true,
-        pressed,
+        fs.focused || pressed,
         r,
     )
     next
@@ -1506,7 +1573,8 @@ pub fn mc_list_row(
     if hovered {
         ui.set_capture_mouse(mut ctx, true)
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id)
+    let fs: ui.FocusState = ui.step_focus(mut ctx, id, sr, hovered, true, true)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id) || fs.activated
     if selected {
         let sel_bg: u32 = if is_high_contrast(th) {
             th.tokens.accent
@@ -1519,6 +1587,9 @@ pub fn mc_list_row(
     } else if hovered {
         let hov_bg: u32 = if is_dark_like(th) { COLOR_ROW_HOVER_DARK } else { COLOR_ROW_HOVER_LIGHT }
         ui.rect_fill(mut ctx, sr, hov_bg, 0u8)
+    }
+    if fs.focused {
+        ui.rect_border(mut ctx, sr, th.tokens.border_focus, 0u8, 1u8)
     }
 
     if label.len() > 0u64 {
@@ -1534,6 +1605,6 @@ pub fn mc_list_row(
         ui.draw_rich_text(mut ctx, label, sr.x + 4.0f32, ty, 1.0f32, col, shadow)
     }
 
-    ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, label, 0.0f32, selected || clicked, true, hovered, sr)
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, label, 0.0f32, selected || clicked, true, fs.focused, sr)
     clicked
 }

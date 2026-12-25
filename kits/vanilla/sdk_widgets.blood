@@ -273,11 +273,14 @@ priv fn sdk_draw_button_visual(
     enabled: bool,
     hovered: bool,
     pressed: bool,
+    focused: bool,
     sr: marrow.Rect,
 ) needs { marrow.Ui } {
     let (spr, tint): (u32, u32) = sdk_button_sprite(th, enabled, hovered, pressed)
     marrow.Ui.nine_slice(spr, sr, 1.0f32, false, tint)
-    if is_high_contrast(th) {
+    if focused {
+        sdk_frame_1px(sr, th.tokens.border_focus)
+    } else if is_high_contrast(th) {
         let rim: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
         sdk_frame_1px(sr, rim)
     }
@@ -459,7 +462,7 @@ pub fn mc_button_sdk(
     let hovered: bool = enabled && inter.hovered
     let clicked: bool = enabled && inter.clicked
     let pressed: bool = enabled && inter.held
-    sdk_draw_button_visual(th, label, enabled, hovered, pressed, sr)
+    sdk_draw_button_visual(th, label, enabled, hovered, pressed, enabled && inter.focused, sr)
     clicked
 }
 
@@ -497,7 +500,7 @@ pub fn mc_cycle_button_sdk(
     }
     let show_opt: str = options[next.to_u64()]
     let show_lbl: str = if prefix.len() > 0u64 { format_pair(prefix, ": ", show_opt) } else { show_opt.clone() }
-    sdk_draw_button_visual(th, show_lbl, true, inter.hovered, inter.held, sr)
+    sdk_draw_button_visual(th, show_lbl, true, inter.hovered, inter.held, inter.focused, sr)
     next
 }
 
@@ -527,9 +530,9 @@ pub fn mc_checkbox_sdk(
     let spr: u32 = if next { theme.SPR_CHECK_ON } else { theme.SPR_CHECK_OFF }
     let tint: u32 = if is_dark_like(th) { COLOR_DARK_CHECK_TINT } else { COLOR_WHITE }
     marrow.Ui.nine_slice(spr, box_r, 1.0f32, false, tint)
-    if is_high_contrast(th) || inter.hovered {
+    if is_high_contrast(th) || inter.hovered || inter.focused {
         let rim: u32 = if is_high_contrast(th) {
-            if inter.hovered { th.tokens.border_focus } else { th.tokens.border_outer }
+            if inter.hovered || inter.focused { th.tokens.border_focus } else { th.tokens.border_outer }
         } else {
             th.tokens.border_focus
         }
@@ -588,6 +591,9 @@ pub fn mc_toggle_sdk(
             let rim: u32 = if inter.hovered { th.tokens.border_focus } else { th.tokens.border_outer }
             sdk_frame_1px(box_r, rim)
         }
+    }
+    if inter.focused {
+        sdk_frame_1px(sr, th.tokens.border_focus)
     }
     if label.len() > 0u64 && bx > sr.x + 2.0f32 {
         let ty: f32 = snap_px(sr.y + (sr.h - sdk_line_h()) * 0.5f32)
@@ -770,6 +776,10 @@ pub fn mc_slot_sdk(
     } else {
         flags | marrow.SLOT_FLAG_NO_FRAME
     }
+    // Draw resting high-contrast rim before slot_ex so a focused slot's 1px outline stays on top.
+    if is_high_contrast(th) {
+        sdk_frame_1px(sr, th.tokens.border_inner)
+    }
     let act: marrow.SlotAction = marrow.Ui.slot_ex(id, stack, sr, eff_flags)
     let hovered: bool = marrow.Ui.hit_test(sr)
 
@@ -804,9 +814,8 @@ pub fn mc_slot_sdk(
         let veil: u32 = if dark { COLOR_SLOT_VEIL_DARK } else { COLOR_SLOT_VEIL_LIGHT }
         sdk_fill_rect(inner, veil)
     }
-    if is_high_contrast(th) {
-        let rim: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_inner }
-        sdk_frame_1px(sr, rim)
+    if is_high_contrast(th) && hovered {
+        sdk_frame_1px(sr, th.tokens.border_focus)
     }
     act
 }
@@ -1025,6 +1034,9 @@ pub fn mc_progress_arrow_clickable_sdk(id: str, progress01: f32, x: f32, y: f32)
     }
     let lbl: str = format_pct_label(p)
     let inter: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Button, lbl, p, false, true, r)
+    if inter.focused {
+        sdk_frame_1px(r, marrow.Ui.tokens().border_focus)
+    }
     if inter.hovered {
         marrow.Ui.capture_mouse()
         let empty: [str; 0] = []
@@ -1240,6 +1252,7 @@ priv fn sdk_draw_tab_visual(
     label: str,
     active: bool,
     hovered: bool,
+    focused: bool,
     side_tab: bool,
     sr: marrow.Rect,
 ) needs { marrow.Ui } {
@@ -1286,7 +1299,10 @@ priv fn sdk_draw_tab_visual(
             COLOR_ROW_HOVER_DARK,
         )
     }
-    if is_high_contrast(th) {
+    if focused {
+        let foc_r: marrow.Rect = if is_high_contrast(th) { sr } else { draw_r }
+        sdk_frame_1px(foc_r, th.tokens.border_focus)
+    } else if is_high_contrast(th) {
         let rim: u32 = if active || hovered { th.tokens.border_focus } else { th.tokens.border_outer }
         sdk_frame_1px(sr, rim)
     }
@@ -1324,7 +1340,7 @@ priv fn sdk_tab_oriented(
     if inter.hovered {
         marrow.Ui.capture_mouse()
     }
-    sdk_draw_tab_visual(th, label, active || inter.clicked, inter.hovered, side_tab, sr)
+    sdk_draw_tab_visual(th, label, active || inter.clicked, inter.hovered, inter.focused, side_tab, sr)
     inter.clicked
 }
 
@@ -1381,6 +1397,7 @@ pub fn mc_tabs_sdk(
 
     let next_active: u32 = clamped
     let hovered_idx: i32 = -1i32
+    let focused_idx: i32 = -1i32
     let i: u64 = 0u64
     let cur_x: f32 = sr.x
     while i < n {
@@ -1398,6 +1415,9 @@ pub fn mc_tabs_sdk(
         )
         if inter.hovered {
             hovered_idx = i.to_i32()
+        }
+        if inter.focused {
+            focused_idx = i.to_i32()
         }
         if inter.clicked {
             next_active = i.to_u32()
@@ -1418,7 +1438,7 @@ pub fn mc_tabs_sdk(
         if i == next_active.to_u64() {
             active_r = tr
         } else if tw > 0.0f32 {
-            sdk_draw_tab_visual(th, labels[i], false, i.to_i32() == hovered_idx, false, tr)
+            sdk_draw_tab_visual(th, labels[i], false, i.to_i32() == hovered_idx, i.to_i32() == focused_idx, false, tr)
         }
         cur_x += tw + SDK_TAB_GAP
         i += 1u64
@@ -1429,6 +1449,7 @@ pub fn mc_tabs_sdk(
             labels[next_active.to_u64()],
             true,
             next_active.to_i32() == hovered_idx,
+            next_active.to_i32() == focused_idx,
             false,
             active_r,
         )
@@ -1738,7 +1759,9 @@ pub fn mc_side_config_cube_sdk(
                 is_high_contrast(th),
             )
         }
-        if is_high_contrast(th) {
+        if inter.focused {
+            sdk_frame_1px(fr, th.tokens.border_focus)
+        } else if is_high_contrast(th) {
             let rim: u32 = if inter.hovered { th.tokens.border_focus } else { th.tokens.border_outer }
             sdk_frame_1px(fr, rim)
         }
@@ -1774,7 +1797,9 @@ pub fn mc_redstone_button_sdk(
     let next: u8 = if inter.clicked { (cur + 1u8) % REDSTONE_MODE_COUNT } else { cur }
     let (btn_spr, tint): (u32, u32) = sdk_button_sprite(th, true, inter.hovered, inter.held)
     marrow.Ui.nine_slice(btn_spr, r, 1.0f32, false, tint)
-    if is_high_contrast(th) {
+    if inter.focused {
+        sdk_frame_1px(r, th.tokens.border_focus)
+    } else if is_high_contrast(th) {
         let rim: u32 = if inter.hovered { th.tokens.border_focus } else { th.tokens.border_outer }
         sdk_frame_1px(r, rim)
     }
@@ -1962,6 +1987,9 @@ pub fn mc_list_row_sdk(
     } else if inter.hovered {
         let hov_bg: u32 = if is_dark_like(th) { COLOR_ROW_HOVER_DARK } else { COLOR_ROW_HOVER_LIGHT }
         sdk_fill_rect(sr, hov_bg)
+    }
+    if inter.focused {
+        sdk_frame_1px(sr, th.tokens.border_focus)
     }
     if label.len() > 0u64 {
         let ty: f32 = snap_px(sr.y + (sr.h - sdk_line_h()) * 0.5f32)

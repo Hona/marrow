@@ -1296,3 +1296,97 @@ test "ui_vtable_measure_text_flags_and_borderless_text_edit" {
         rt_slot_put<ui.UiContext>(uh, move u_bd)
     }
 }
+
+test "ui_vtable_sense_ex_tab_focus_toggle_checked_and_repeat_mask" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+            let _du: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_u)
+        }
+        let slot: u32 = BUILTIN_MOD_COUNT
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let nb: HostBridge = HostBridge.new()
+        nb.active_mod_id = "probe"
+        nb.active_mod_slot = slot
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        let nu: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame_logical(mut nu, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.push_key_input(mut nu, marrow.KEY_TAB)
+        rt_slot_put<ui.UiContext>(uh, move nu)
+
+        let vctx: marrow.VtableCallCtx = lt_mock_vctx(slot, abi_vtable.SVC_ALL_MASK)
+        let in_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        defer RtC.mrt_free(in_s)
+        defer RtC.mrt_free(out_s)
+
+        let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: 80.0f32, h: 18.0f32 }
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                let it: marrow.Interaction = marrow.Ui.sense_ex("tog", marrow.UiRole.Toggle, "Opt", 0.0f32, false, true, r)
+                assert it.focused && !it.clicked
+            }
+        }
+        // Focused-but-unclicked Toggle stays checked=false in the live UI tree (matching SimHost).
+        let u1: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert u1.nodes.len() == 1u64 && u1.nodes[0u64].focused && !u1.nodes[0u64].checked
+        // Repeat Space does not activate; fresh Space activates and flips checked=true.
+        ui.begin_frame_logical(mut u1, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.push_key_input_ex(mut u1, marrow.KEY_SPACE, true)
+        rt_slot_put<ui.UiContext>(uh, move u1)
+
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                let it_rep: marrow.Interaction = marrow.Ui.sense_ex("tog", marrow.UiRole.Toggle, "Opt", 0.0f32, false, true, r)
+                assert it_rep.focused && !it_rep.clicked
+            }
+        }
+
+        let u2: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        ui.begin_frame_logical(mut u2, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.push_key_input_ex(mut u2, marrow.KEY_SPACE, false)
+        rt_slot_put<ui.UiContext>(uh, move u2)
+
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                let it_act: marrow.Interaction = marrow.Ui.sense_ex("tog", marrow.UiRole.Toggle, "Opt", 0.0f32, false, true, r)
+                assert it_act.focused && it_act.clicked
+            }
+        }
+
+        // Disabling the focused widget via OP_UI_SENSE_EX clears focus immediately.
+        let u3: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert u3.nodes[0u64].checked && u3.nodes[0u64].value == 1.0f32
+        ui.begin_frame_logical(mut u3, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        rt_slot_put<ui.UiContext>(uh, move u3)
+
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                let it_dis: marrow.Interaction = marrow.Ui.sense_ex("tog", marrow.UiRole.Toggle, "Opt", 1.0f32, true, false, r)
+                assert !it_dis.focused && !it_dis.clicked
+            }
+        }
+        let u4: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        assert u4.focused_id == "" && !u4.nodes[0u64].enabled && !u4.nodes[0u64].focused
+        rt_slot_put<ui.UiContext>(uh, move u4)
+    }
+
+    // apply_client_event_ex records EV_KEY press (bit 0 = 0) vs repeat (bit 1 = 1) in typed_keys_repeat_mask.
+    let core: RuntimeCore = RuntimeCore.new()
+    let ev_press: wire.EventRecord = wire.EventRecord { kind: wire.EV_KEY, mods: 0u16, a: marrow.KEY_ENTER.to_i32(), b: 1i32, c: 0u32 }
+    let ev_rep: wire.EventRecord = wire.EventRecord { kind: wire.EV_KEY, mods: 0u16, a: marrow.KEY_ENTER.to_i32(), b: 2i32, c: 0u32 }
+    let _p: bool = apply_client_event_ex(mut core, ev_press, false, false)
+    let _r: bool = apply_client_event_ex(mut core, ev_rep, false, false)
+    assert core.typed_keys.len() == 2u64
+    assert core.typed_keys_repeat_mask == 2u64
+}
