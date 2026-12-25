@@ -2911,6 +2911,136 @@ test "world_read_block_facts_and_get_blocks_sim_host" {
     std.sync.Shared.release_mutex<SimState>(move s)
 }
 
+test "issue_830_sim_host_partial_block_state_id" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let no_box: [f32; 0] = []
+    sim_register_block_state(s, 0u32, "minecraft:air", true, 0u32, 0.0f32, no_box)
+    sim_register_block_state(s, 1u32, "minecraft:stone", true, 0u32, 1.5f32, no_box)
+    sim_register_block_state(s, 2u32, "minecraft:oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]", false, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 3u32, "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]", true, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 4u32, "minecraft:oak_stairs[facing=east,half=top,shape=straight,waterlogged=false]", false, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 5u32, "minecraft:oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=true]", false, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 6u32, "minecraft:oak_stairs[facing=east,half=top,shape=inner_left,waterlogged=true]", false, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 7u32, "minecraft:campfire[facing=north,lit=false,signal_fire=false,waterlogged=false]", false, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 8u32, "minecraft:campfire[facing=north,lit=true,signal_fire=false,waterlogged=false]", true, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 9u32, "minecraft:campfire[facing=south,lit=false,signal_fire=false,waterlogged=false]", false, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 10u32, "minecraft:campfire[facing=south,lit=true,signal_fire=false,waterlogged=false]", false, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 11u32, "minecraft:nodefault[a=1,b=2]", false, 0u32, 1.0f32, no_box)
+    // State IDs > 65535 (#707).
+    sim_register_block_state(s, 65536u32, "modpack:pillar[axis=x,lit=false,waterlogged=false]", false, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 70000u32, "modpack:pillar[axis=y,lit=true,waterlogged=false]", true, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 70001u32, "modpack:pillar[axis=z,lit=true,waterlogged=false]", false, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 70002u32, "modpack:pillar[axis=x,lit=true,waterlogged=true]", false, 0u32, 2.0f32, no_box)
+    sim_register_block_state(s, 70003u32, "modpack:plain", true, 0u32, 1.0f32, no_box)
+
+    // 512-byte boundary states.
+    let pad: str = ""
+    let pi: u64 = 0u64
+    while pi < 501u64 {
+        pad.push("x")
+        pi += 1u64
+    }
+    let d512: str = "m:b[a=0,z=${pad}]"
+    let v512: str = "m:b[a=1,z=${pad}]"
+    let v513: str = "m:b[a=12,z=${pad}]"
+    sim_register_block_state(s, 80000u32, d512, true, 0u32, 1.0f32, no_box)
+    sim_register_block_state(s, 80001u32, v512, false, 0u32, 1.0f32, no_box)
+    sim_register_block_state(s, 80002u32, v513, false, 0u32, 1.0f32, no_box)
+
+    let many: str = "m:b["
+    let mi: u64 = 0u64
+    while mi < 33u64 {
+        if mi > 0u64 { many.push(",") }
+        many.push("p${mi}=1")
+        mi += 1u64
+    }
+    many.push("]")
+    let short_in_long_merge: str = "m:b[a=${pad}]"
+    let over_in: str = "m:b[a=0123456789${pad}]"
+
+    provide { SimHost(s) } {
+        // Bare IDs.
+        assert WorldRead.block_state_id("minecraft:air") == .Some(0u32)
+        assert WorldRead.block_state_id("minecraft:stone") == .Some(1u32)
+        assert WorldRead.block_state_id("minecraft:oak_stairs") == .Some(3u32)
+        assert WorldRead.block_state_id("minecraft:campfire") == .Some(8u32)
+        assert WorldRead.block_state_id("modpack:pillar") == .Some(70000u32)
+        assert WorldRead.block_state_id("modpack:plain") == .Some(70003u32)
+        assert WorldRead.block_state_id("minecraft:nodefault") is .None
+        assert WorldRead.block_state_id("minecraft:missing") is .None
+        assert WorldRead.block_state_id("") is .None
+
+        // Full sorted and unsorted IDs.
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]") == .Some(3u32)
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east,half=top,shape=inner_left,waterlogged=true]") == .Some(6u32)
+        assert WorldRead.block_state_id("minecraft:oak_stairs[waterlogged=true,shape=inner_left,half=top,facing=east]") == .Some(6u32)
+        assert WorldRead.block_state_id("minecraft:nodefault[b=2,a=1]") == .Some(11u32)
+        assert WorldRead.block_state_id("modpack:pillar[axis=x,lit=false,waterlogged=false]") == .Some(65536u32)
+        assert WorldRead.block_state_id("modpack:pillar[waterlogged=true,axis=x,lit=true]") == .Some(70002u32)
+
+        // Partial subsets (1 of N, sorted/unsorted, non-false default, > 65535).
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east]") == .Some(2u32)
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=north]") == .Some(3u32)
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east,half=top]") == .Some(4u32)
+        assert WorldRead.block_state_id("minecraft:oak_stairs[half=top,facing=east]") == .Some(4u32)
+        assert WorldRead.block_state_id("minecraft:oak_stairs[waterlogged=true,facing=east]") == .Some(5u32)
+        assert WorldRead.block_state_id("minecraft:campfire[facing=south]") == .Some(10u32)
+        assert WorldRead.block_state_id("minecraft:campfire[lit=false]") == .Some(7u32)
+        assert WorldRead.block_state_id("minecraft:campfire[lit=false,facing=south]") == .Some(9u32)
+        assert WorldRead.block_state_id("modpack:pillar[axis=y]") == .Some(70000u32)
+        assert WorldRead.block_state_id("modpack:pillar[axis=z]") == .Some(70001u32)
+        assert WorldRead.block_state_id("modpack:pillar[waterlogged=true,axis=x]") == .Some(70002u32)
+        assert WorldRead.block_state_id("modpack:pillar[lit=false,axis=x]") == .Some(65536u32)
+        assert WorldRead.block_state_id("minecraft:nodefault[a=1]") is .None
+
+        // Duplicate keys, unknown props/values, empty brackets, and malformed syntax.
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east,facing=east]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east,facing=north]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east,half=top,facing=east]") is .None
+        assert WorldRead.block_state_id("modpack:pillar[axis=z,axis=z]") is .None
+        assert WorldRead.block_state_id("minecraft:missing[facing=east]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[bogus=1]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east,zzz=1]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[fac=east]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[FACING=east]") is .None
+        assert WorldRead.block_state_id("minecraft:stone[facing=east]") is .None
+        assert WorldRead.block_state_id("modpack:plain[axis=x]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=up]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=EAST]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[half=middle,facing=east]") is .None
+        assert WorldRead.block_state_id("modpack:pillar[axis=w]") is .None
+        assert WorldRead.block_state_id("[]") is .None
+        assert WorldRead.block_state_id("minecraft:stone[]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[]") is .None
+        assert WorldRead.block_state_id("modpack:pillar[]") is .None
+        assert WorldRead.block_state_id("[facing=east]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east]x") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs][facing=east]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[[facing=east]]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east][half=top]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east,]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[,facing=east]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east,,half=top]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[=east]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east=west]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing=east, half=top]") is .None
+        assert WorldRead.block_state_id("minecraft:oak_stairs[facing = east]") is .None
+
+        // 512-byte and 32-property limits.
+        assert WorldRead.block_state_id(v513) == .Some(80002u32)
+        assert WorldRead.block_state_id("m:b[a=1]") == .Some(80001u32)
+        assert WorldRead.block_state_id("m:b[a=12]") is .None
+        assert WorldRead.block_state_id(short_in_long_merge) is .None
+        assert WorldRead.block_state_id(over_in) is .None
+        assert WorldRead.block_state_id(many) is .None
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}
+
 test "issue_244_sim_host_client_hud_and_block_changes_and_codecs" {
     // Wire codecs round-trip and reject short or invalid inputs with zero heap allocations.
     let cm_in: ClientMessage = ClientMessage {
