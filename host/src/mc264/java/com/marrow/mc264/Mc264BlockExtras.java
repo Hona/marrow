@@ -36,6 +36,7 @@ import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.CollisionGetter;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.LevelReader;
@@ -86,18 +87,22 @@ public final class Mc264BlockExtras {
             | IMITATE_CLONE_GHOST_SUFFIX;
 
     record DimPos(int dim, long posLong) {}
-    record ImitateEntry(BlockState state, float maxDestroyProgress, int flags, int ownerSlot) {}
+    record ImitateEntry(BlockState state, float maxDestroyProgress, int flags, int ownerSlot, boolean largeCollision) {}
     record ImitateSnapshot(int dim, long posLong, BlockState state, float maxDestroyProgress, int flags, int ownerSlot) {}
 
     private static final Set<Block> BURNING_PATH_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<Block> WATER_EXTINGUISH_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final ConcurrentHashMap<DimPos, ImitateEntry> IMITATES = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<DimPos, ImitateEntry> REMOTE_IMITATES = new ConcurrentHashMap<>();
+    private static final Object IMITATE_LOCK = new Object();
+    private static final Object REMOTE_IMITATE_LOCK = new Object();
     private static final ThreadLocal<Boolean> IN_IMITATE = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static volatile int burningCount;
     private static volatile int extinguishCount;
     private static volatile int imitateCount;
     private static volatile int remoteImitateCount;
+    private static volatile int largeImitateCount;
+    private static volatile int remoteLargeImitateCount;
     private static volatile boolean hasPlainEntities;
 
     private Mc264BlockExtras() {}
@@ -114,13 +119,32 @@ public final class Mc264BlockExtras {
         return imitateCount != 0 || remoteImitateCount != 0;
     }
 
+    static boolean hasAnyLargeImitates() {
+        return largeImitateCount != 0 || remoteLargeImitateCount != 0;
+    }
+
+    static int largeImitateCount() {
+        return largeImitateCount;
+    }
+
     static int remoteImitateCount() {
         return remoteImitateCount;
     }
 
+    static int remoteLargeImitateCount() {
+        return remoteLargeImitateCount;
+    }
+
+    private static boolean isLargeCollision(BlockState state, int flags) {
+        return state != null && (flags & IMITATE_COLLISION_SHAPE) != 0 && state.hasLargeCollisionShape();
+    }
+
     static void reset() {
-        IMITATES.clear();
-        imitateCount = 0;
+        synchronized (IMITATE_LOCK) {
+            IMITATES.clear();
+            imitateCount = 0;
+            largeImitateCount = 0;
+        }
         Mc264CollisionPolicy.reset();
         Mc264FakePlayer.reset();
         Mc264VirtualRedstone.reset();
@@ -128,21 +152,53 @@ public final class Mc264BlockExtras {
     }
 
     static void resetRemoteClient() {
-        REMOTE_IMITATES.clear();
-        remoteImitateCount = 0;
+        synchronized (REMOTE_IMITATE_LOCK) {
+            REMOTE_IMITATES.clear();
+            remoteImitateCount = 0;
+            remoteLargeImitateCount = 0;
+        }
     }
 
     static boolean clearImitatesBySlot(int slot) {
         if (imitateCount == 0 || slot < 0) return false;
-        boolean removed = IMITATES.entrySet().removeIf(e -> e.getValue().ownerSlot() == slot);
-        if (removed) imitateCount = IMITATES.size();
-        return removed;
+        synchronized (IMITATE_LOCK) {
+            boolean removed = false;
+            int largeRemoved = 0;
+            var it = IMITATES.entrySet().iterator();
+            while (it.hasNext()) {
+                ImitateEntry v = it.next().getValue();
+                if (v.ownerSlot() == slot) {
+                    it.remove();
+                    removed = true;
+                    if (v.largeCollision()) largeRemoved++;
+                }
+            }
+            if (removed) {
+                imitateCount = IMITATES.size();
+                if (largeRemoved != 0) largeImitateCount -= largeRemoved;
+            }
+            return removed;
+        }
     }
 
     static void clearRemoteImitatesBySlot(int slot) {
         if (remoteImitateCount == 0 || slot < 0) return;
-        if (REMOTE_IMITATES.entrySet().removeIf(e -> e.getValue().ownerSlot() == slot)) {
-            remoteImitateCount = REMOTE_IMITATES.size();
+        synchronized (REMOTE_IMITATE_LOCK) {
+            boolean removed = false;
+            int largeRemoved = 0;
+            var it = REMOTE_IMITATES.entrySet().iterator();
+            while (it.hasNext()) {
+                ImitateEntry v = it.next().getValue();
+                if (v.ownerSlot() == slot) {
+                    it.remove();
+                    removed = true;
+                    if (v.largeCollision()) largeRemoved++;
+                }
+            }
+            if (removed) {
+                remoteImitateCount = REMOTE_IMITATES.size();
+                if (largeRemoved != 0) remoteLargeImitateCount -= largeRemoved;
+            }
         }
     }
 
@@ -161,7 +217,13 @@ public final class Mc264BlockExtras {
         if (!Float.isFinite(maxProg) || maxProg < 0.0f || (flags & ~IMITATE_FLAGS_MASK) != 0) return;
         DimPos key = new DimPos(dim, posLong);
         if (flags == 0 || (stateId == 0 && flags != IMITATE_EMPTY_OUTLINE)) {
-            if (REMOTE_IMITATES.remove(key) != null) remoteImitateCount = REMOTE_IMITATES.size();
+            synchronized (REMOTE_IMITATE_LOCK) {
+                ImitateEntry prev = REMOTE_IMITATES.remove(key);
+                if (prev != null) {
+                    remoteImitateCount = REMOTE_IMITATES.size();
+                    if (prev.largeCollision()) remoteLargeImitateCount--;
+                }
+            }
             return;
         }
         BlockState target = null;
@@ -169,9 +231,14 @@ public final class Mc264BlockExtras {
             target = ad != null ? ad.resolveBlockState(stateId, "remote_block_imitate") : null;
             if (target == null || target.isAir()) return;
         }
-        if (!REMOTE_IMITATES.containsKey(key) && REMOTE_IMITATES.size() >= MAX_IMITATE_ENTRIES) return;
-        REMOTE_IMITATES.put(key, new ImitateEntry(target, maxProg, flags, ownerSlot));
-        remoteImitateCount = REMOTE_IMITATES.size();
+        ImitateEntry next = new ImitateEntry(target, maxProg, flags, ownerSlot, isLargeCollision(target, flags));
+        synchronized (REMOTE_IMITATE_LOCK) {
+            if (!REMOTE_IMITATES.containsKey(key) && REMOTE_IMITATES.size() >= MAX_IMITATE_ENTRIES) return;
+            ImitateEntry prev = REMOTE_IMITATES.put(key, next);
+            remoteImitateCount = REMOTE_IMITATES.size();
+            int delta = (next.largeCollision() ? 1 : 0) - (prev != null && prev.largeCollision() ? 1 : 0);
+            if (delta != 0) remoteLargeImitateCount += delta;
+        }
     }
 
     private static ImitateEntry lookupImitate(Level lvl, int dim, long posLong) {
@@ -291,9 +358,15 @@ public final class Mc264BlockExtras {
         long posLong = BlockPos.asLong(x, y, z);
         DimPos key = new DimPos(dim, posLong);
         if (flags == 0 || (stateId == 0 && flags != IMITATE_EMPTY_OUTLINE)) {
-            ImitateEntry prev = IMITATES.remove(key);
+            ImitateEntry prev;
+            synchronized (IMITATE_LOCK) {
+                prev = IMITATES.remove(key);
+                if (prev != null) {
+                    imitateCount = IMITATES.size();
+                    if (prev.largeCollision()) largeImitateCount--;
+                }
+            }
             if (prev != null) {
-                imitateCount = IMITATES.size();
                 if ((prev.flags & IMITATE_REDSTONE) != 0) {
                     notifyImitateRedstone(ad, dim, x, y, z);
                 }
@@ -308,11 +381,17 @@ public final class Mc264BlockExtras {
                 return replyBool(out, outCap, false);
             }
         }
-        if (!IMITATES.containsKey(key) && IMITATES.size() >= MAX_IMITATE_ENTRIES) {
-            return replyBool(out, outCap, false);
+        ImitateEntry next = new ImitateEntry(target, maxProg, flags, ownerSlot, isLargeCollision(target, flags));
+        ImitateEntry prev;
+        synchronized (IMITATE_LOCK) {
+            if (!IMITATES.containsKey(key) && IMITATES.size() >= MAX_IMITATE_ENTRIES) {
+                return replyBool(out, outCap, false);
+            }
+            prev = IMITATES.put(key, next);
+            imitateCount = IMITATES.size();
+            int delta = (next.largeCollision() ? 1 : 0) - (prev != null && prev.largeCollision() ? 1 : 0);
+            if (delta != 0) largeImitateCount += delta;
         }
-        ImitateEntry prev = IMITATES.put(key, new ImitateEntry(target, maxProg, flags, ownerSlot));
-        imitateCount = IMITATES.size();
         if (((flags & IMITATE_REDSTONE) != 0) || (prev != null && (prev.flags & IMITATE_REDSTONE) != 0)) {
             notifyImitateRedstone(ad, dim, x, y, z);
         }
@@ -336,9 +415,15 @@ public final class Mc264BlockExtras {
     static void clearImitate(int dim, BlockPos pos) {
         if (imitateCount == 0 || pos == null) return;
         long pl = pos.asLong();
-        ImitateEntry prev = IMITATES.remove(new DimPos(dim, pl));
+        ImitateEntry prev;
+        synchronized (IMITATE_LOCK) {
+            prev = IMITATES.remove(new DimPos(dim, pl));
+            if (prev != null) {
+                imitateCount = IMITATES.size();
+                if (prev.largeCollision()) largeImitateCount--;
+            }
+        }
         if (prev != null) {
-            imitateCount = IMITATES.size();
             Mc264CollisionPolicy.broadcastImitateDelta(Mc264Adapter.activeAdapter(), dim, pl, 0, 0.0f, 0, prev.ownerSlot());
         }
     }
@@ -429,6 +514,27 @@ public final class Mc264BlockExtras {
         } finally {
             IN_IMITATE.set(Boolean.FALSE);
         }
+    }
+
+    /**
+     * {@code redirectInvoke} hook replacing {@code BlockState.hasLargeCollisionShape()} inside
+     * {@code BlockCollisions.computeNext()}.
+     *
+     * <p>Minecraft computes {@code BlockStateBase.Cache.largeCollisionShape} once at registration
+     * from the base {@link MarrowBlock} shape, so {@code BlockCollisions} skips the 1-block outer
+     * cursor shell for a {@link MarrowBlock} imitating a fence, wall, or closed fence gate via
+     * {@link #IMITATE_COLLISION_SHAPE}. Returning {@code true} for those positions lets entities
+     * collide with shapes extending past the unit cube without disabling static shape caching on
+     * unrelated blocks.
+     */
+    public static boolean hasLargeCollisionShape(BlockState state, CollisionGetter level, BlockPos pos) {
+        if (state.hasLargeCollisionShape()) return true;
+        if (largeImitateCount == 0 && remoteLargeImitateCount == 0) return false;
+        if (pos == null || !(state.getBlock() instanceof MarrowBlock)) return false;
+        Level lvl = Mc264CollisionPolicy.levelOf(level);
+        if (lvl == null) return false;
+        ImitateEntry e = lookupImitate(lvl, Mc264Adapter.dimensionId(lvl), pos.asLong());
+        return e != null && e.largeCollision() && e.state.getBlock() != state.getBlock();
     }
 
     static VoxelShape resolveImitateCollisionShape(Block self, BlockGetter level, BlockPos pos, CollisionContext ctx) {
