@@ -2724,6 +2724,7 @@ priv fn package_blood_policy_error(src: str) -> Option<str> {
 
 priv const PACK_ASSET_MAX_DEPTH: u32 = 64u32
 priv const PACK_ASSET_WARN_CAP: u64 = 16u64
+priv const PACK_ASSET_WARN_PCT: u64 = 80u64
 
 priv struct PackAssetScan {
     priv file_issues: Vec<manifest.ArchiveError>
@@ -2745,6 +2746,7 @@ priv fn walk_pack_asset_dir(
     excluded_rels: Vec<str>,
     ci: bool,
     max_bytes: u64,
+    max_entry_bytes: u64,
     mut scan: PackAssetScan,
 ) needs { std.sys.Fs } {
     let rel_dir: str = if sub_prefix.len() == 0u64 {
@@ -2791,7 +2793,7 @@ priv fn walk_pack_asset_dir(
                             reason: "directory nesting exceeds maximum depth of ${PACK_ASSET_MAX_DEPTH}"
                         })
                     } else {
-                        walk_pack_asset_dir(mod_dir, root_name, sub_rel, depth + 1u32, excluded_rels, ci, max_bytes, mut scan)
+                        walk_pack_asset_dir(mod_dir, root_name, sub_rel, depth + 1u32, excluded_rels, ci, max_bytes, max_entry_bytes, mut scan)
                     }
                 } else if st.kind == std.sys.FileKind.File {
                     scan.file_count += 1u64
@@ -2799,6 +2801,12 @@ priv fn walk_pack_asset_dir(
                         scan.file_issues.push(manifest.ArchiveError {
                             path: rel.clone()
                             reason: move reason
+                        })
+                    }
+                    if st.len > max_entry_bytes {
+                        scan.file_issues.push(manifest.ArchiveError {
+                            path: rel.clone()
+                            reason: manifest.format_entry_size_limit_reason(st.len, max_entry_bytes)
                         })
                     }
                     let key: str = prim.ascii_to_lower(rel)
@@ -2836,6 +2844,7 @@ priv fn scan_mod_pack_assets_with_limits(
     mod_dir: str,
     excluded_keys: Vec<str>,
     max_bytes: u64,
+    max_entry_bytes: u64,
     max_entries: u64,
 ) -> PackAssetScan needs { std.sys.Fs } {
     let scan: PackAssetScan = PackAssetScan {
@@ -2876,7 +2885,7 @@ priv fn scan_mod_pack_assets_with_limits(
                     } else {
                         fuse_collect_excluded_rels(root_dir, excluded_keys, ci)
                     }
-                    walk_pack_asset_dir(mod_dir, root_name, "", 1u32, excluded_rels, ci, max_bytes, mut scan)
+                    walk_pack_asset_dir(mod_dir, root_name, "", 1u32, excluded_rels, ci, max_bytes, max_entry_bytes, mut scan)
                 }
             },
         }
@@ -2902,8 +2911,62 @@ priv fn scan_mod_pack_assets(mod_dir: str, excluded_keys: Vec<str>) -> PackAsset
         mod_dir,
         excluded_keys,
         manifest.MAX_ASSETS_ARCHIVE_BYTES,
+        manifest.MAX_ASSETS_ENTRY_BYTES,
         manifest.MAX_ASSETS_ARCHIVE_ENTRIES.to_u64(),
     )
+}
+
+priv fn pack_asset_usage_pct(used_bytes: u64, max_bytes: u64, overflowed: bool) -> u64 {
+    if max_bytes == 0u64 {
+        return 0u64
+    }
+    if overflowed {
+        return 100u64
+    }
+    if used_bytes <= std.u64.MAX / 100u64 {
+        (used_bytes * 100u64) / max_bytes
+    } else {
+        let step: u64 = max_bytes / 100u64
+        if step == 0u64 { 100u64 } else { used_bytes / step }
+    }
+}
+
+priv fn format_pack_asset_bytes(bytes: u64) -> str {
+    if bytes >= 1_048_576u64 {
+        let whole: u64 = bytes / 1_048_576u64
+        let rem: u64 = bytes % 1_048_576u64
+        if rem == 0u64 {
+            return "${whole} MiB"
+        }
+        let tenths: u64 = (rem * 10u64) / 1_048_576u64
+        return "${whole}.${tenths} MiB"
+    }
+    if bytes >= 1024u64 {
+        let whole: u64 = bytes / 1024u64
+        let rem: u64 = bytes % 1024u64
+        if rem == 0u64 {
+            return "${whole} KiB"
+        }
+        let tenths: u64 = (rem * 10u64) / 1024u64
+        return "${whole}.${tenths} KiB"
+    }
+    "${bytes} B"
+}
+
+priv fn format_pack_asset_usage_line(
+    mod_id: str,
+    scan: PackAssetScan,
+    max_bytes: u64,
+    max_entries: u64,
+) -> str {
+    let used_s: str = if scan.overflowed { ">u64 max" } else { format_pack_asset_bytes(scan.total_bytes) }
+    let limit_s: str = format_pack_asset_bytes(max_bytes)
+    let pct_s: str = if scan.overflowed {
+        ">100%"
+    } else {
+        "${pack_asset_usage_pct(scan.total_bytes, max_bytes, false)}%"
+    }
+    "assets: mod '${mod_id}': ${used_s} / ${limit_s} unpacked (${pct_s}, ${scan.file_count}/${max_entries} files)"
 }
 
 priv fn format_pack_asset_scan_error(scan: PackAssetScan) -> str {
@@ -2936,15 +2999,12 @@ priv fn format_pack_asset_scan_error(scan: PackAssetScan) -> str {
     }
 }
 
-priv fn collect_mod_pack_asset_warnings_with_limits(
+priv fn append_pack_asset_warnings(
     mod_id: str,
-    mod_dir: str,
-    excluded_keys: Vec<str>,
+    scan: PackAssetScan,
     max_bytes: u64,
-    max_entries: u64,
     mut out: Vec<str>,
-) needs { std.sys.Fs } {
-    let scan: PackAssetScan = scan_mod_pack_assets_with_limits(mod_dir, excluded_keys, max_bytes, max_entries)
+) {
     let show_n: u64 = if scan.file_issues.len() < PACK_ASSET_WARN_CAP {
         scan.file_issues.len()
     } else {
@@ -2969,6 +3029,27 @@ priv fn collect_mod_pack_asset_warnings_with_limits(
         }
         li += 1u64
     }
+    if !scan.saw_over && max_bytes > 0u64 {
+        let pct: u64 = pack_asset_usage_pct(scan.total_bytes, max_bytes, false)
+        if pct >= PACK_ASSET_WARN_PCT {
+            let used_s: str = format_pack_asset_bytes(scan.total_bytes)
+            let limit_s: str = format_pack_asset_bytes(max_bytes)
+            out.push("mod '${mod_id}': unpacked assets use ${pct}% of the ${limit_s} marrow pack limit (${used_s}, ${scan.total_bytes} / ${max_bytes} bytes)")
+        }
+    }
+}
+
+priv fn collect_mod_pack_asset_warnings_with_limits(
+    mod_id: str,
+    mod_dir: str,
+    excluded_keys: Vec<str>,
+    max_bytes: u64,
+    max_entry_bytes: u64,
+    max_entries: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let scan: PackAssetScan = scan_mod_pack_assets_with_limits(mod_dir, excluded_keys, max_bytes, max_entry_bytes, max_entries)
+    append_pack_asset_warnings(mod_id, scan, max_bytes, mut out)
 }
 
 priv fn collect_mod_pack_asset_warnings(
@@ -2982,14 +3063,25 @@ priv fn collect_mod_pack_asset_warnings(
         mod_dir,
         excluded_keys,
         manifest.MAX_ASSETS_ARCHIVE_BYTES,
+        manifest.MAX_ASSETS_ENTRY_BYTES,
         manifest.MAX_ASSETS_ARCHIVE_ENTRIES.to_u64(),
         mut out,
     )
 }
 
-priv fn check_collect_pack_asset_warnings(mod_dir: str, mut warnings: Vec<str>) needs { std.sys.Fs } {
+priv fn check_collect_pack_asset_warnings(
+    mod_dir: str,
+    mut warnings: Vec<str>,
+    mut usage_lines: Vec<str>,
+) needs { std.sys.Fs } {
     let mod_id: str = resolve_mod_id_from_dir(mod_dir)
-    collect_mod_pack_asset_warnings(mod_id, mod_dir, Vec.new<str>(), mut warnings)
+    let max_bytes: u64 = manifest.MAX_ASSETS_ARCHIVE_BYTES
+    let max_entries: u64 = manifest.MAX_ASSETS_ARCHIVE_ENTRIES.to_u64()
+    let scan: PackAssetScan = scan_mod_pack_assets(mod_dir, Vec.new<str>())
+    if scan.file_count > 0u64 {
+        usage_lines.push(format_pack_asset_usage_line(mod_id, scan, max_bytes, max_entries))
+    }
+    append_pack_asset_warnings(mod_id, scan, max_bytes, mut warnings)
 }
 
 priv fn write_zip_layer(mod_dir: str, rels: [str]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {

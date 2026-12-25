@@ -341,7 +341,12 @@ test "pack reports exact asset errors, leaves no partial marrow, and check and f
         let ok_az: Vec<u8> = fs_read_bytes(packed[1u64].path) ?? Vec.new<u8>()
         assert verify_source_assets_bytes(ok_az.view_of(), packed[1u64].blake3) == .Ok(7u64)
 
-        // Clean mod produces zero warnings in check and fuse.
+        // Clean mod produces zero warnings in check and fuse, and reports unpacked asset usage.
+        assert REG_MAX_LAYER_BYTES == manifest.MAX_ASSETS_ARCHIVE_PACKED_BYTES
+        assert cmd_check(["check", src.clone()]) == 0u8
+        let clean_ct: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap).len() == 0u64
+        assert clean_ct.contains("assets: mod 'demo':") && clean_ct.contains("/ 256 MiB unpacked (0%, 7/32768 files)")
         assert cmd_check(["check", src.clone(), "--json"]) == 0u8
         let clean_cj: str = install_capture_take(out_cap)
         assert install_capture_take(err_cap).len() == 0u64
@@ -458,15 +463,15 @@ test "pack reports exact asset errors, leaves no partial marrow, and check and f
         assert (fs_read_text(prev_marrow) ?? "") == "PREV"
         fs_remove_quiet(zeros_fp)
 
-        // 5. Real > 64 MiB unpacked asset fails pack with exact file + total size and no .marrow,
-        //    and triggers check and fuse warnings.
+        // 5. Real > 64 MiB single asset fails pack on the per-entry cap with exact file + size
+        //    and no .marrow, and triggers check and fuse warnings (without allocating 256 MiB).
         let big_src: str = pjoin_os(root, "big-src")
         assert fs_write_text(pjoin_os(big_src, "marrow.blood"), man_txt)
         assert fs_write_text(pjoin_os(big_src, "package.blood"), "Package {\n    name: \"demo\"\n    caps: []\n}\n")
         assert fs_write_text(pjoin_os(big_src, "lib.blood"), "namespace demo\n")
         let big_dir: str = pjoin_os(big_src, "assets/demo/data")
         assert fs_mkdir_all(big_dir)
-        let big_len: u64 = manifest.MAX_ASSETS_ARCHIVE_BYTES + 1u64
+        let big_len: u64 = manifest.MAX_ASSETS_ENTRY_BYTES + 1u64
         let big_buf: Vec<u8> = Vec.filled<u8>(big_len, 0u8)
         std.sys.Fs.write(pjoin_os(big_dir, "big.bin"), big_buf)?
         let big_out: str = pjoin_os(root, "big-out")
@@ -477,6 +482,7 @@ test "pack reports exact asset errors, leaves no partial marrow, and check and f
                 assert error.contains("67108865 bytes")
                 assert error.contains("64 MiB")
                 assert error.contains("67108864 bytes")
+                assert error.contains("per-entry")
             },
         }
         assert !fs_exists(pjoin_os(big_out, "demo-0.1.0.marrow"))
@@ -487,20 +493,62 @@ test "pack reports exact asset errors, leaves no partial marrow, and check and f
         assert install_capture_take(err_cap).len() == 0u64
         assert big_cj.contains("\"ok\":true")
         assert big_cj.contains("assets/demo/data/big.bin")
-        assert big_cj.contains("67108865 bytes") && big_cj.contains("64 MiB")
+        assert big_cj.contains("67108865 bytes") && big_cj.contains("64 MiB") && big_cj.contains("per-entry")
 
         let big_man: manifest.ModManifest = manifest.parse_manifest(man_txt)?
         let big_fw: Vec<str> = fuse_detect_unpackable_asset_warnings([move big_man], [big_src.clone()], [0u32], Vec.new<str>())
         assert big_fw.len() == 1u64
         assert big_fw[0u64].contains("assets/demo/data/big.bin")
-        assert big_fw[0u64].contains("67108865 bytes") && big_fw[0u64].contains("64 MiB")
+        assert big_fw[0u64].contains("67108865 bytes") && big_fw[0u64].contains("64 MiB") && big_fw[0u64].contains("per-entry")
 
-        // 6. Entry-count limit and per-file warning cap.
+        // 6. Total unpacked, per-entry, entry-count, 80% usage warning, and per-file warning cap.
         let lim_w: Vec<str> = Vec.new<str>()
-        collect_mod_pack_asset_warnings_with_limits("demo", src, Vec.new<str>(), 10u64, 2u64, mut lim_w)
+        collect_mod_pack_asset_warnings_with_limits("demo", src, Vec.new<str>(), 10u64, 100u64, 2u64, mut lim_w)
         let joined_lw: str = std.text.join(lim_w, "\n")
         assert joined_lw.contains("7 files, exceeding the 2-entry limit")
         assert joined_lw.contains("exceeding the 10 bytes limit")
+        assert !joined_lw.contains("per-entry")
+        assert !joined_lw.contains("unpacked assets use")
+
+        let pct_src: str = pjoin_os(root, "pct-src")
+        let pct_fp: str = pjoin_os(pct_src, "assets/demo/data/chunk.bin")
+        assert fs_write_bytes(pct_fp, Vec.filled<u8>(79u64, 1u8).view_of())
+        let w79: Vec<str> = Vec.new<str>()
+        collect_mod_pack_asset_warnings_with_limits("demo", pct_src, Vec.new<str>(), 100u64, 100u64, 16u64, mut w79)
+        assert w79.is_empty()
+
+        assert fs_write_bytes(pct_fp, Vec.filled<u8>(80u64, 1u8).view_of())
+        let w80: Vec<str> = Vec.new<str>()
+        collect_mod_pack_asset_warnings_with_limits("demo", pct_src, Vec.new<str>(), 100u64, 100u64, 16u64, mut w80)
+        assert w80.len() == 1u64
+        assert w80[0u64].contains("80%") && w80[0u64].contains("80 / 100 bytes")
+        assert !w80[0u64].contains("marrow pack will refuse")
+
+        assert fs_write_bytes(pct_fp, Vec.filled<u8>(100u64, 1u8).view_of())
+        let w100: Vec<str> = Vec.new<str>()
+        collect_mod_pack_asset_warnings_with_limits("demo", pct_src, Vec.new<str>(), 100u64, 100u64, 16u64, mut w100)
+        assert w100.len() == 1u64 && w100[0u64].contains("100%")
+
+        // Two files each within the per-entry cap (60 + 41 = 101 > 100) trigger only the total cap.
+        assert fs_write_bytes(pct_fp, Vec.filled<u8>(60u64, 1u8).view_of())
+        assert fs_write_bytes(pjoin_os(pct_src, "assets/demo/data/chunk2.bin"), Vec.filled<u8>(41u64, 2u8).view_of())
+        let w101: Vec<str> = Vec.new<str>()
+        collect_mod_pack_asset_warnings_with_limits("demo", pct_src, Vec.new<str>(), 100u64, 64u64, 16u64, mut w101)
+        assert w101.len() == 1u64
+        assert w101[0u64].contains("assets/demo/data/chunk2.bin")
+        assert w101[0u64].contains("101 bytes") && w101[0u64].contains("100 bytes limit")
+        assert !w101[0u64].contains("unpacked assets use")
+
+        // Overflow-safe percentage math and 256 MiB 80% boundary (214,748,364 -> 79%, 214,748,365 -> 80%).
+        assert pack_asset_usage_pct(214_748_364u64, manifest.MAX_ASSETS_ARCHIVE_BYTES, false) == 79u64
+        assert pack_asset_usage_pct(214_748_365u64, manifest.MAX_ASSETS_ARCHIVE_BYTES, false) == 80u64
+        assert pack_asset_usage_pct(std.u64.MAX, std.u64.MAX, false) == 100u64
+        assert pack_asset_usage_pct(0u64, 0u64, false) == 0u64
+        assert pack_asset_usage_pct(1u64, 100u64, true) == 100u64
+        assert format_pack_asset_bytes(59_768_832u64) == "57 MiB"
+        assert format_pack_asset_bytes(1_572_864u64) == "1.5 MiB"
+        assert format_pack_asset_bytes(2048u64) == "2 KiB"
+        assert format_pack_asset_bytes(42u64) == "42 B"
 
         let many_src: str = pjoin_os(root, "many-src")
         let mi: u64 = 0u64

@@ -24,7 +24,7 @@ pub const SANDBOX_EXPORTER_TIMEOUT_MS: u64 = 10_000u64
 pub const SANDBOX_MAX_CAPTURE_BYTES: u64 = 1_048_576u64
 
 priv const SANDBOX_MAX_SOURCE_BYTES: u64 = 16_777_216u64
-/// Maximum compressed archive file size (`72 MiB`: `64 MiB` payload + `8 MiB` ZIP header slack).
+/// Maximum compressed `.marrow` code archive file size (`72 MiB`: `64 MiB` payload + `8 MiB` ZIP header slack).
 priv const SANDBOX_MAX_ARCHIVE_FILE_BYTES: u64 = 75_497_472u64
 priv const SANDBOX_MAX_PKG_NAME_LEN: u64 = 64u64
 priv const SANDBOX_MAX_INTERP_DEPTH: u32 = 32u32
@@ -1650,6 +1650,14 @@ pub fn check_archive_file_sandbox(
 ) -> Vec<SandboxViolation> needs { std.sys.Fs } {
     let out: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
     let label: str = doc_normalize_path(archive_path)
+    let path_raw: [u8] = archive_path
+    let is_zip: bool = prim.has_ext_ci(path_raw, ".zip")
+    let max_file_bytes: u64 = if is_zip {
+        manifest.MAX_ASSETS_ARCHIVE_PACKED_BYTES
+    } else {
+        SANDBOX_MAX_ARCHIVE_FILE_BYTES
+    }
+    let max_file_mib: u64 = max_file_bytes / 1_048_576u64
     match parity_lstat_res(archive_path) {
         .Err(_) => {
             sb_push(mut out, "missing_file", label, 0u64, "archive does not exist or cannot be read")
@@ -1664,8 +1672,8 @@ pub fn check_archive_file_sandbox(
                 sb_push(mut out, "archive_invalid", label, 0u64, "archive path is not a regular file")
                 return out
             }
-            if st.len > SANDBOX_MAX_ARCHIVE_FILE_BYTES {
-                sb_push(mut out, "file_too_large", label, 0u64, "archive exceeds 72 MiB sandbox file size limit")
+            if st.len > max_file_bytes {
+                sb_push(mut out, "file_too_large", label, 0u64, "archive exceeds ${max_file_mib} MiB sandbox file size limit")
                 return out
             }
         },
@@ -1674,13 +1682,12 @@ pub fn check_archive_file_sandbox(
         sb_push(mut out, "unreadable_file", label, 0u64, "cannot read archive bytes")
         return out
     }
-    if bytes.len() > SANDBOX_MAX_ARCHIVE_FILE_BYTES {
-        sb_push(mut out, "file_too_large", label, 0u64, "archive exceeds 72 MiB sandbox file size limit")
+    if bytes.len() > max_file_bytes {
+        sb_push(mut out, "file_too_large", label, 0u64, "archive exceeds ${max_file_mib} MiB sandbox file size limit")
         return out
     }
     let raw: [u8] = bytes.view_of()
-    let path_raw: [u8] = archive_path
-    if prim.has_ext_ci(path_raw, ".zip") {
+    if is_zip {
         if manifest.validate_assets_archive_detailed(raw) is .Err { error } {
             sb_push(mut out, "archive_invalid", label, 0u64, "assets .zip failed strict archive validation: ${manifest.format_archive_error(error)}")
         }
