@@ -13,7 +13,7 @@ In Java modding, JEI scans your classpath for `@JeiPlugin`, registers mutable ca
 |---|---|---|
 | IModPlugin (@JeiPlugin) | `jei.JeiCatalog` + `craft.RecipeIndex` registration | No classpath annotation scanning or reflection. Populate and call `build()` once. |
 | IRecipeCategory\<T> | `craft.RecipeKind` + `machine_type: u32` | Covers `Shaped`, `Shapeless`, `Smelting`, `Processing`, `Smithing`, `Brewing`, and `Custom`. |
-| IRecipeLayoutBuilder | `craft.Ingredient` + `craft.Output` | Supports `.item`, `.tag`, `.catalyst`, `.tag_catalyst`, `.guaranteed`, and `.chance(key, count, chance_bps)`. |
+| IRecipeLayoutBuilder | `craft.Ingredient` + `craft.Output` | Supports `.item`, `.tag`, `.catalyst`, `.tag_catalyst`, `.with_slot(slot)` (entries sharing a `slot` are OR alternatives; default `INGREDIENT_SLOT_AUTO` gets its own slot), `.guaranteed`, and `.chance(key, count, chance_bps)`. |
 | IRecipeRegistration | `craft.RecipeIndex.add_recipe` / `add_simple` + `build()` | Compiles flat CSR postings for `R` (`recipes_producing`) and `U` (`recipes_using`) lookups. |
 | IRecipeCatalystRegistration | `craft.Ingredient.catalyst` / `tag_catalyst` + `recipes_for_machine` | Catalysts are non-consumed inputs indexed right alongside the recipe graph. |
 | IRecipeTransferHandler | `net.JeiTransferC2sV2` / `net.JeiTransferResultS2c` (`"marrow:recipe_transfer"`) | Client sends a fixed `30 B` `net.JeiTransferC2sV2` (`PKT_JEI_TRANSFER_V2_C2S`) carrying player, `screen_id`, `screen_rev`, `recipe_id`, `category_hash`, `mode`, and `allow_partial_ghost`. Server validates reach and revision atomically and replies with a `48 B` `net.JeiTransferResultS2c` (`missing_mask`, `ghost_mask`, and `JeiTransferStatus`). |

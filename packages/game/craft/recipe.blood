@@ -25,6 +25,13 @@ pub const RECIPE_MAX_ENTRIES: u64 = 65535u64
 /// Sentinel recipe index returned when a recipe cannot be represented in `RecipeIndex`.
 pub const RECIPE_INVALID_INDEX: u32 = 0xFFFF_FFFFu32
 
+/// Sentinel `Ingredient.slot` value giving an ingredient its own distinct input slot.
+///
+/// Entries of the same recipe sharing any `slot` value other than `INGREDIENT_SLOT_AUTO`
+/// are alternatives (logical OR) for that single slot. `RecipeIndex.add_recipe` replaces
+/// each `INGREDIENT_SLOT_AUTO` with a distinct unused slot in `0..=65534`.
+pub const INGREDIENT_SLOT_AUTO: u16 = 0xFFFFu16
+
 priv const RECIPE_FP_SEED: u64 = 0x4D52_5752_4650_0001u64
 priv const RECIPE_U32_MAX: u64 = 0xFFFF_FFFFu64
 
@@ -109,6 +116,7 @@ pub fn recipe_fingerprint(recipes: RecipeIndex, recipe_idx: u32) -> u64 {
             | (if ing.reusable { 4u8 } else { 0u8 })
         fp_hash_u64(mut h, ing.key_or_tag)
         fp_hash_u8(mut h, flags)
+        fp_hash_u16(mut h, ing.slot)
         fp_hash_u64(mut h, ing.count.to_u64())
         ii += 1u64
     }
@@ -139,6 +147,11 @@ pub fn is_processing_kind(kind: RecipeKind) -> bool {
 }
 
 /// Single input requirement of a `RecipeDef`.
+///
+/// Entries of the same recipe sharing an explicit `slot` (anything other than
+/// `INGREDIENT_SLOT_AUTO`) are alternatives (logical OR) for that single slot.
+/// Entries with `INGREDIENT_SLOT_AUTO` each receive their own distinct required slot
+/// when added to a `RecipeIndex`.
 @derive(Copy, Eq)
 pub struct Ingredient {
     /// Item key when `is_tag` is `false`, or tag ID when `is_tag` is `true`.
@@ -149,6 +162,8 @@ pub struct Ingredient {
     pub match_meta: bool
     /// `true` for catalysts/containers (such as buckets) that are required but not consumed.
     pub reusable: bool
+    /// Logical input slot index (`0..=65534`), or `INGREDIENT_SLOT_AUTO` (`0xFFFF`) for a distinct slot.
+    pub slot: u16 = INGREDIENT_SLOT_AUTO
     /// Required quantity per craft (or minimum simultaneous quantity when `reusable` is `true`).
     pub count: i64
 }
@@ -160,6 +175,7 @@ pub fn Ingredient.item(key: u64, count: i64) -> Ingredient {
         is_tag: false
         match_meta: false
         reusable: false
+        slot: INGREDIENT_SLOT_AUTO
         count: count
     }
 }
@@ -171,6 +187,7 @@ pub fn Ingredient.tag(tag_id: u64, count: i64) -> Ingredient {
         is_tag: true
         match_meta: false
         reusable: false
+        slot: INGREDIENT_SLOT_AUTO
         count: count
     }
 }
@@ -182,6 +199,7 @@ pub fn Ingredient.catalyst(key: u64, count: i64) -> Ingredient {
         is_tag: false
         match_meta: false
         reusable: true
+        slot: INGREDIENT_SLOT_AUTO
         count: count
     }
 }
@@ -193,8 +211,57 @@ pub fn Ingredient.tag_catalyst(tag_id: u64, count: i64) -> Ingredient {
         is_tag: true
         match_meta: false
         reusable: true
+        slot: INGREDIENT_SLOT_AUTO
         count: count
     }
+}
+
+/// Returns a copy of `ing` assigned to logical input `slot` (or `INGREDIENT_SLOT_AUTO`).
+pub fn Ingredient.with_slot(ing: Ingredient, slot: u16) -> Ingredient {
+    Ingredient {
+        key_or_tag: ing.key_or_tag
+        is_tag: ing.is_tag
+        match_meta: ing.match_meta
+        reusable: ing.reusable
+        slot: slot
+        count: ing.count
+    }
+}
+
+/// Returns `true` when `ings[lo..hi]` contains at least two positive-count entries
+/// sharing the same explicit `slot` (anything other than `INGREDIENT_SLOT_AUTO`).
+priv fn ings_have_alt_slot(ings: [Ingredient], lo: u64, hi: u64) -> bool {
+    let seen_lo: [u64; 4] = [0u64; 4]
+    let hi_slots: Vec<u16> = Vec.new<u16>()
+    let i: u64 = lo
+    while i < hi {
+        let ing: Ingredient = ings[i]
+        if ing.count > 0i64 && ing.slot != INGREDIENT_SLOT_AUTO {
+            let s: u64 = ing.slot.to_u64()
+            if s < 256u64 {
+                let w: u64 = s >> 6u64
+                let bit: u64 = 1u64 << (s & 63u64)
+                if (seen_lo[w] & bit) != 0u64 {
+                    return true
+                }
+                seen_lo[w] = seen_lo[w] | bit
+            } else {
+                hi_slots.push(ing.slot)
+            }
+        }
+        i += 1u64
+    }
+    if hi_slots.len() > 1u64 {
+        hi_slots.sort()
+        let j: u64 = 1u64
+        while j < hi_slots.len() {
+            if hi_slots[j] == hi_slots[j - 1u64] {
+                return true
+            }
+            j += 1u64
+        }
+    }
+    false
 }
 
 /// Single output slot of a `RecipeDef`.
@@ -358,10 +425,88 @@ priv fn recipe_index_add_with_limit(
     let r_idx: u32 = idx.recipes.len().to_u32()
     let in_off: u32 = idx.ingredients.len().to_u32()
     let out_off: u32 = idx.outputs.len().to_u32()
+    let has_auto: bool = false
+    let has_explicit: bool = false
     let i: u64 = 0u64
     while i < ins.len() {
-        idx.ingredients.push(ins[i])
+        if ins[i].slot == INGREDIENT_SLOT_AUTO {
+            has_auto = true
+        } else {
+            has_explicit = true
+        }
         i += 1u64
+    }
+    if !has_auto {
+        i = 0u64
+        while i < ins.len() {
+            idx.ingredients.push(ins[i])
+            i += 1u64
+        }
+    } else if !has_explicit {
+        // ins.len() <= RECIPE_MAX_ENTRIES (65535), so every index fits in 0..=65534.
+        i = 0u64
+        while i < ins.len() {
+            let ing: Ingredient = ins[i]
+            ing.slot = i.to_u16()
+            idx.ingredients.push(ing)
+            i += 1u64
+        }
+    } else if ins.len() <= 256u64 {
+        let used: [u64; 4] = [0u64; 4]
+        i = 0u64
+        while i < ins.len() {
+            let s: u16 = ins[i].slot
+            if s < 256u16 {
+                let su: u64 = s.to_u64()
+                let w: u64 = su >> 6u64
+                used[w] = used[w] | (1u64 << (su & 63u64))
+            }
+            i += 1u64
+        }
+        let next_free: u64 = 0u64
+        i = 0u64
+        while i < ins.len() {
+            let ing: Ingredient = ins[i]
+            if ing.slot == INGREDIENT_SLOT_AUTO {
+                while (used[next_free >> 6u64] & (1u64 << (next_free & 63u64))) != 0u64 {
+                    next_free += 1u64
+                }
+                let w: u64 = next_free >> 6u64
+                used[w] = used[w] | (1u64 << (next_free & 63u64))
+                ing.slot = next_free.to_u16()
+                next_free += 1u64
+            }
+            idx.ingredients.push(ing)
+            i += 1u64
+        }
+    } else {
+        let used_big: Vec<u64> = Vec.filled<u64>(1024u64, 0u64)
+        i = 0u64
+        while i < ins.len() {
+            let s: u16 = ins[i].slot
+            if s != INGREDIENT_SLOT_AUTO {
+                let su: u64 = s.to_u64()
+                let w: u64 = su >> 6u64
+                used_big[w] = used_big[w] | (1u64 << (su & 63u64))
+            }
+            i += 1u64
+        }
+        let next_free: u64 = 0u64
+        i = 0u64
+        while i < ins.len() {
+            let ing: Ingredient = ins[i]
+            if ing.slot == INGREDIENT_SLOT_AUTO {
+                while (used_big[next_free >> 6u64] & (1u64 << (next_free & 63u64))) != 0u64 {
+                    next_free += 1u64
+                }
+                let w: u64 = next_free >> 6u64
+                used_big[w] = used_big[w] | (1u64 << (next_free & 63u64))
+                ing.slot = next_free.to_u16()
+                next_free += 1u64
+            }
+            idx.ingredients.push(ing)
+            i += 1u64
+        }
     }
     i = 0u64
     while i < outs.len() {

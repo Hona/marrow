@@ -180,6 +180,9 @@ priv fn solve_emc_inner(
             let total_in: i64 = 0i64
             let consumed_count: u32 = 0u32
             let valid: bool = true
+            let has_alt: bool = ings_have_alt_slot(recipes.ingredients.view_of(), i_lo, i_hi)
+            let done_lo: [u64; 4] = [0u64; 4]
+            let done_hi: Vec<u16> = Vec.new<u16>()
             let ii: u64 = i_lo
             while ii < i_hi {
                 let ing: Ingredient = recipes.ingredients[ii]
@@ -187,36 +190,112 @@ priv fn solve_emc_inner(
                     valid = false
                     break
                 }
-                if !ing.reusable && ing.count > 0i64 {
-                    let unit_in: i64 = if ing.is_tag {
-                        if use_tags == 0u8 {
-                            EMC_UNSET
+                if ing.count == 0i64 {
+                    ii += 1u64
+                    continue
+                }
+                if !has_alt || ing.slot == INGREDIENT_SLOT_AUTO {
+                    if !ing.reusable {
+                        let unit_in: i64 = if ing.is_tag {
+                            if use_tags == 0u8 {
+                                EMC_UNSET
+                            } else {
+                                tag_min_emc(all_keys.view_of(), dist.view_of(), tags, ing.key_or_tag)
+                            }
                         } else {
-                            tag_min_emc(all_keys.view_of(), dist.view_of(), tags, ing.key_or_tag)
+                            let s_opt: Option<u64> = bsearch_u64(all_keys.view_of(), ing.key_or_tag)
+                            match s_opt {
+                                .Some(is_idx) => dist[is_idx]
+                                .None => EMC_UNSET
+                            }
                         }
+                        if unit_in <= 0i64 {
+                            valid = false
+                            break
+                        }
+                        let term_opt: Option<i64> = checked_mul_i64(ing.count, unit_in)
+                        let .Some(term) = term_opt else {
+                            valid = false
+                            break
+                        }
+                        let sum_opt: Option<i64> = checked_add_i64(total_in, term)
+                        let .Some(sv) = sum_opt else {
+                            valid = false
+                            break
+                        }
+                        total_in = sv
+                        consumed_count += 1u32
+                    }
+                } else {
+                    let su: u64 = ing.slot.to_u64()
+                    let already: bool = if su < 256u64 {
+                        let w: u64 = su >> 6u64
+                        let bit: u64 = 1u64 << (su & 63u64)
+                        if (done_lo[w] & bit) != 0u64 {
+                            true
+                        } else {
+                            done_lo[w] = done_lo[w] | bit
+                            false
+                        }
+                    } else if done_hi.contains(ing.slot) {
+                        true
                     } else {
-                        let s_opt: Option<u64> = bsearch_u64(all_keys.view_of(), ing.key_or_tag)
-                        match s_opt {
-                            .Some(is_idx) => dist[is_idx]
-                            .None => EMC_UNSET
+                        done_hi.push(ing.slot)
+                        false
+                    }
+                    if !already {
+                        let slot_best: i64 = EMC_UNSET
+                        let slot_reusable: bool = false
+                        let jj: u64 = ii
+                        while jj < i_hi {
+                            let alt: Ingredient = recipes.ingredients[jj]
+                            if alt.count < 0i64 {
+                                valid = false
+                                break
+                            }
+                            if alt.count > 0i64 && alt.slot == ing.slot {
+                                if alt.reusable {
+                                    slot_reusable = true
+                                } else {
+                                    let unit_in: i64 = if alt.is_tag {
+                                        if use_tags == 0u8 {
+                                            EMC_UNSET
+                                        } else {
+                                            tag_min_emc(all_keys.view_of(), dist.view_of(), tags, alt.key_or_tag)
+                                        }
+                                    } else {
+                                        match bsearch_u64(all_keys.view_of(), alt.key_or_tag) {
+                                            .Some(is_idx) => dist[is_idx]
+                                            .None => EMC_UNSET
+                                        }
+                                    }
+                                    if unit_in > 0i64 {
+                                        if checked_mul_i64(alt.count, unit_in) is .Some(term) {
+                                            if slot_best == EMC_UNSET || term < slot_best {
+                                                slot_best = term
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            jj += 1u64
+                        }
+                        if !valid {
+                            break
+                        }
+                        if !slot_reusable {
+                            if slot_best <= 0i64 {
+                                valid = false
+                                break
+                            }
+                            let .Some(sv) = checked_add_i64(total_in, slot_best) else {
+                                valid = false
+                                break
+                            }
+                            total_in = sv
+                            consumed_count += 1u32
                         }
                     }
-                    if unit_in <= 0i64 {
-                        valid = false
-                        break
-                    }
-                    let term_opt: Option<i64> = checked_mul_i64(ing.count, unit_in)
-                    let .Some(term) = term_opt else {
-                        valid = false
-                        break
-                    }
-                    let sum_opt: Option<i64> = checked_add_i64(total_in, term)
-                    let .Some(sv) = sum_opt else {
-                        valid = false
-                        break
-                    }
-                    total_in = sv
-                    consumed_count += 1u32
                 }
                 ii += 1u64
             }

@@ -22,6 +22,7 @@ priv const MODE_CRAFT_FRESH: u8 = 1u8
 priv const FRAME_ITEM: u8 = 0u8
 priv const FRAME_RECIPE: u8 = 1u8
 priv const FRAME_TAG: u8 = 2u8
+priv const FRAME_ALT: u8 = 3u8
 
 priv const UNDO_AVAIL: u8 = 0u8
 priv const UNDO_SURPLUS: u8 = 1u8
@@ -155,12 +156,23 @@ priv struct TagPick {
 }
 
 @derive(Copy, Eq)
+priv struct AltIng {
+    pub key_or_tag: u64
+    pub is_tag: bool
+    pub match_meta: bool
+    pub reusable: bool
+    pub count: i64
+}
+
+@derive(Copy, Eq)
 priv struct CoalIng {
     pub key_or_tag: u64
     pub is_tag: bool
     pub match_meta: bool
     pub reusable: bool
     pub count: i64
+    pub alt_off: u32
+    pub alt_len: u32
 }
 
 @derive(Copy, Eq)
@@ -189,6 +201,7 @@ priv struct Frame {
     pub saw_overflow: bool
     pub tried_any: bool
     pub child_is_tag: bool
+    pub child_is_alt: bool
     pub child_reusable: bool
     pub in_cycle_fallback: bool
     pub has_order_state: bool
@@ -212,6 +225,7 @@ priv struct Frame {
     pub pin_borrow_base: u32
     pub first_cycle_cursor: u32
     pub coal_saved_len: u32
+    pub alt_saved_len: u32
     pub child_slot: u32
     pub child_need: i64
     pub child_tag_id: u64
@@ -237,6 +251,7 @@ priv struct SolverState {
     pub pin_borrows: Vec<PinBorrow>
     pub picks: Vec<TagPick>
     pub coal_ings: Vec<CoalIng>
+    pub alt_ings: Vec<AltIng>
     pub coal_undo_lo: Vec<u32>
     pub coal_undo_hi: Vec<u32>
     pub order_stack: Vec<RecipeOrderState>
@@ -302,6 +317,7 @@ priv fn state_new(max_steps: u32) -> SolverState {
         pin_borrows: Vec.new<PinBorrow>()
         picks: Vec.new<TagPick>()
         coal_ings: Vec.new<CoalIng>()
+        alt_ings: Vec.new<AltIng>()
         coal_undo_lo: Vec.new<u32>()
         coal_undo_hi: Vec.new<u32>()
         order_stack: Vec.new<RecipeOrderState>()
@@ -406,8 +422,20 @@ priv fn dummy_pick() -> TagPick {
     TagPick { owner_depth: 0u32, key: 0u64, count: 0i64 }
 }
 
+priv fn dummy_alt() -> AltIng {
+    AltIng { key_or_tag: 0u64, is_tag: false, match_meta: false, reusable: false, count: 0i64 }
+}
+
 priv fn dummy_coal() -> CoalIng {
-    CoalIng { key_or_tag: 0u64, is_tag: false, match_meta: false, reusable: false, count: 0i64 }
+    CoalIng {
+        key_or_tag: 0u64
+        is_tag: false
+        match_meta: false
+        reusable: false
+        count: 0i64
+        alt_off: 0u32
+        alt_len: 0u32
+    }
 }
 
 priv fn dummy_step() -> CraftStep {
@@ -434,6 +462,7 @@ priv fn dummy_frame() -> Frame {
         saw_overflow: false
         tried_any: false
         child_is_tag: false
+        child_is_alt: false
         child_reusable: false
         in_cycle_fallback: false
         has_order_state: false
@@ -457,6 +486,7 @@ priv fn dummy_frame() -> Frame {
         pin_borrow_base: 0u32
         first_cycle_cursor: NO_CURSOR
         coal_saved_len: 0u32
+        alt_saved_len: 0u32
         child_slot: 0u32
         child_need: 0i64
         child_tag_id: 0u64
@@ -484,7 +514,7 @@ priv fn truncate_picks(mut st: SolverState, keep: u64) {
     }
 }
 
-priv fn truncate_coal(mut st: SolverState, keep: u64) {
+priv fn truncate_coal(mut st: SolverState, keep: u64, keep_alt: u64) {
     while st.coal_ings.len() > keep {
         let _: CoalIng = try { st.coal_ings.pop()? } catch { std.NotFound { .. } => dummy_coal() }
     }
@@ -494,6 +524,44 @@ priv fn truncate_coal(mut st: SolverState, keep: u64) {
     while st.coal_undo_hi.len() > keep {
         let _: u32 = st.coal_undo_hi.pop() ?? 0u32
     }
+    while st.alt_ings.len() > keep_alt {
+        let _: AltIng = try { st.alt_ings.pop()? } catch { std.NotFound { .. } => dummy_alt() }
+    }
+}
+
+priv fn coal_is_flex(ci: CoalIng) -> bool {
+    ci.is_tag || ci.alt_len > 0u32
+}
+
+priv fn coal_has_alt(st: SolverState, start: u64, end: u64) -> bool {
+    let i: u64 = start
+    while i < end {
+        if st.coal_ings[i].alt_len > 0u32 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn coal_matches_item(st: SolverState, tags: TagStore, ci: CoalIng, key: u64) -> bool {
+    if ci.alt_len > 0u32 {
+        let i: u64 = ci.alt_off.to_u64()
+        let end: u64 = i + ci.alt_len.to_u64()
+        while i < end {
+            let alt: AltIng = st.alt_ings[i]
+            if alt.is_tag {
+                if TagStore.has(tags, alt.key_or_tag, key) {
+                    return true
+                }
+            } else if alt.key_or_tag == key {
+                return true
+            }
+            i += 1u64
+        }
+        return false
+    }
+    ci.is_tag && TagStore.has(tags, ci.key_or_tag, key)
 }
 
 priv fn dummy_order_state() -> RecipeOrderState {
@@ -523,11 +591,11 @@ priv fn pop_order_state(mut st: SolverState, has: bool) -> bool {
 
 priv fn coalesce_has_deferred_exact(st: SolverState, start: u64, end: u64) -> bool {
     let i: u64 = start
-    while i < end && !st.coal_ings[i].is_tag {
+    while i < end && !coal_is_flex(st.coal_ings[i]) {
         i += 1u64
     }
     while i < end {
-        if !st.coal_ings[i].is_tag {
+        if !coal_is_flex(st.coal_ings[i]) {
             return true
         }
         i += 1u64
@@ -537,7 +605,7 @@ priv fn coalesce_has_deferred_exact(st: SolverState, start: u64, end: u64) -> bo
 
 priv fn reorder_coal_exact_first(mut st: SolverState, start: u64, end: u64) -> bool {
     let first_tag: u64 = start
-    while first_tag < end && !st.coal_ings[first_tag].is_tag {
+    while first_tag < end && !coal_is_flex(st.coal_ings[first_tag]) {
         first_tag += 1u64
     }
     if first_tag >= end {
@@ -546,7 +614,7 @@ priv fn reorder_coal_exact_first(mut st: SolverState, start: u64, end: u64) -> b
     let has_exact: bool = false
     let scan: u64 = first_tag + 1u64
     while scan < end {
-        if !st.coal_ings[scan].is_tag {
+        if !coal_is_flex(st.coal_ings[scan]) {
             has_exact = true
             break
         }
@@ -560,7 +628,7 @@ priv fn reorder_coal_exact_first(mut st: SolverState, start: u64, end: u64) -> b
     let r_i: u64 = first_tag
     while r_i < end {
         let item: CoalIng = st.coal_ings[r_i]
-        if item.is_tag {
+        if coal_is_flex(item) {
             tags_tmp.push(item)
         } else {
             st.coal_ings[w] = item
@@ -585,7 +653,7 @@ priv fn find_competing_earlier_tag(
 ) -> Option<u64> {
     let t: u64 = start
     while t < pos {
-        if st.coal_ings[t].is_tag {
+        if coal_is_flex(st.coal_ings[t]) {
             let u_lo: u64 = st.coal_undo_lo[t].to_u64()
             let u_hi: u64 = st.coal_undo_hi[t].to_u64()
             let ui: u64 = u_lo
@@ -702,6 +770,7 @@ priv fn reset_for_preview(mut st: SolverState) {
     st.pin_borrows.clear()
     st.picks.clear()
     st.coal_ings.clear()
+    st.alt_ings.clear()
     st.coal_undo_lo.clear()
     st.coal_undo_hi.clear()
     st.order_stack.clear()
@@ -937,6 +1006,79 @@ priv fn guaranteed_out_for(recipes: RecipeIndex, r_idx: u32, key: u64) -> Option
     .Some(total)
 }
 
+priv fn push_coal_singleton(mut st: SolverState, base: u64, ing: AltIng) -> bool {
+    let found_idx: Option<u64> = .None
+    let c: u64 = base
+    while c < st.coal_ings.len() {
+        let ci: CoalIng = st.coal_ings[c]
+        if ci.alt_len == 0u32
+            && ci.key_or_tag == ing.key_or_tag
+            && ci.is_tag == ing.is_tag
+            && ci.match_meta == ing.match_meta
+            && ci.reusable == ing.reusable
+        {
+            found_idx = .Some(c)
+            break
+        }
+        c += 1u64
+    }
+    match found_idx {
+        .Some(c_idx) => {
+            let existing: CoalIng = st.coal_ings[c_idx]
+            if ing.reusable {
+                if ing.count > existing.count {
+                    st.coal_ings[c_idx] = CoalIng {
+                        key_or_tag: existing.key_or_tag
+                        is_tag: existing.is_tag
+                        match_meta: existing.match_meta
+                        reusable: existing.reusable
+                        count: ing.count
+                        alt_off: 0u32
+                        alt_len: 0u32
+                    }
+                }
+            } else {
+                let .Some(sv) = checked_add_i64(existing.count, ing.count) else {
+                    return false
+                }
+                st.coal_ings[c_idx] = CoalIng {
+                    key_or_tag: existing.key_or_tag
+                    is_tag: existing.is_tag
+                    match_meta: existing.match_meta
+                    reusable: existing.reusable
+                    count: sv
+                    alt_off: 0u32
+                    alt_len: 0u32
+                }
+            }
+        }
+        .None => {
+            st.coal_ings.push(CoalIng {
+                key_or_tag: ing.key_or_tag
+                is_tag: ing.is_tag
+                match_meta: ing.match_meta
+                reusable: ing.reusable
+                count: ing.count
+                alt_off: 0u32
+                alt_len: 0u32
+            })
+            st.coal_undo_lo.push(0u32)
+            st.coal_undo_hi.push(0u32)
+        }
+    }
+    true
+}
+
+priv fn ing_to_alt(ing: Ingredient) -> AltIng {
+    AltIng {
+        key_or_tag: ing.key_or_tag
+        is_tag: ing.is_tag
+        match_meta: ing.match_meta
+        reusable: ing.reusable
+        count: ing.count
+    }
+}
+
 priv fn coalesce_recipe_ings(
     mut st: SolverState,
     recipes: RecipeIndex,
@@ -947,87 +1089,146 @@ priv fn coalesce_recipe_ings(
     let r: RecipeDef = recipes.recipes[r_idx.to_u64()]
     let i_lo: u64 = r.in_off.to_u64()
     let i_hi: u64 = i_lo + r.in_len.to_u64()
-    let ii: u64 = i_lo
-    while ii < i_hi {
-        let ing: Ingredient = recipes.ingredients[ii]
-        if ing.count < 0i64 {
-            return (COAL_INVALID, 0u32)
-        }
-        if ing.count > 0i64 {
-            let found_idx: Option<u64> = .None
-            let c: u64 = base
-            while c < st.coal_ings.len() {
-                let ci: CoalIng = st.coal_ings[c]
-                if ci.key_or_tag == ing.key_or_tag
-                    && ci.is_tag == ing.is_tag
-                    && ci.match_meta == ing.match_meta
-                    && ci.reusable == ing.reusable
-                {
-                    found_idx = .Some(c)
-                    break
-                }
-                c += 1u64
+    let all_ings: [Ingredient] = recipes.ingredients.view_of()
+    let shared_slot: bool = ings_have_alt_slot(all_ings, i_lo, i_hi)
+    let has_alt_slot: bool = false
+    if !shared_slot {
+        let ii: u64 = i_lo
+        while ii < i_hi {
+            let ing: Ingredient = all_ings[ii]
+            if ing.count < 0i64 {
+                return (COAL_INVALID, 0u32)
             }
-            match found_idx {
-                .Some(c_idx) => {
-                    let existing: CoalIng = st.coal_ings[c_idx]
-                    if ing.reusable {
-                        if ing.count > existing.count {
-                            st.coal_ings[c_idx] = CoalIng {
-                                key_or_tag: existing.key_or_tag
-                                is_tag: existing.is_tag
-                                match_meta: existing.match_meta
-                                reusable: existing.reusable
-                                count: ing.count
+            if ing.count > 0i64 {
+                if !push_coal_singleton(mut st, base, ing_to_alt(ing)) {
+                    return (COAL_OVERFLOW, 0u32)
+                }
+            }
+            ii += 1u64
+        }
+    } else {
+        let done_lo: [u64; 4] = [0u64; 4]
+        let done_hi: Vec<u16> = Vec.new<u16>()
+        let ii: u64 = i_lo
+        while ii < i_hi {
+            let ing: Ingredient = all_ings[ii]
+            if ing.count < 0i64 {
+                return (COAL_INVALID, 0u32)
+            }
+            if ing.count == 0i64 {
+                ii += 1u64
+                continue
+            }
+            if ing.slot == INGREDIENT_SLOT_AUTO {
+                if !push_coal_singleton(mut st, base, ing_to_alt(ing)) {
+                    return (COAL_OVERFLOW, 0u32)
+                }
+                ii += 1u64
+                continue
+            }
+            let su: u64 = ing.slot.to_u64()
+            let already: bool = if su < 256u64 {
+                let w: u64 = su >> 6u64
+                let bit: u64 = 1u64 << (su & 63u64)
+                if (done_lo[w] & bit) != 0u64 {
+                    true
+                } else {
+                    done_lo[w] = done_lo[w] | bit
+                    false
+                }
+            } else if done_hi.contains(ing.slot) {
+                true
+            } else {
+                done_hi.push(ing.slot)
+                false
+            }
+            if !already {
+                let alt_start: u64 = st.alt_ings.len()
+                let seen_keys: Set<u64> = Set.new<u64>()
+                let use_seen: bool = false
+                let jj: u64 = ii
+                while jj < i_hi {
+                    let cand: Ingredient = all_ings[jj]
+                    if cand.count < 0i64 {
+                        return (COAL_INVALID, 0u32)
+                    }
+                    if cand.count > 0i64 && cand.slot == ing.slot {
+                        let ca: AltIng = ing_to_alt(cand)
+                        let check_linear: bool = true
+                        if !use_seen && st.alt_ings.len() - alt_start >= 64u64 {
+                            let pk: u64 = alt_start
+                            while pk < st.alt_ings.len() {
+                                let _: bool = seen_keys.insert(st.alt_ings[pk].key_or_tag)
+                                pk += 1u64
+                            }
+                            use_seen = true
+                        }
+                        if use_seen && seen_keys.insert(ca.key_or_tag) {
+                            check_linear = false
+                        }
+                        let dup: bool = false
+                        if check_linear {
+                            let k: u64 = alt_start
+                            while k < st.alt_ings.len() {
+                                if st.alt_ings[k] == ca {
+                                    dup = true
+                                    break
+                                }
+                                k += 1u64
                             }
                         }
-                    } else {
-                        let sum_opt: Option<i64> = checked_add_i64(existing.count, ing.count)
-                        let .Some(sv) = sum_opt else {
-                            return (COAL_OVERFLOW, 0u32)
-                        }
-                        st.coal_ings[c_idx] = CoalIng {
-                            key_or_tag: existing.key_or_tag
-                            is_tag: existing.is_tag
-                            match_meta: existing.match_meta
-                            reusable: existing.reusable
-                            count: sv
+                        if !dup {
+                            if st.alt_ings.len() >= RECIPE_U32_MAX {
+                                return (COAL_OVERFLOW, 0u32)
+                            }
+                            st.alt_ings.push(ca)
                         }
                     }
+                    jj += 1u64
                 }
-                .None => {
+                let alt_cnt: u64 = st.alt_ings.len() - alt_start
+                if alt_cnt == 1u64 {
+                    let only: AltIng = try { st.alt_ings.pop()? } catch { std.NotFound { .. } => dummy_alt() }
+                    if !push_coal_singleton(mut st, base, only) {
+                        return (COAL_OVERFLOW, 0u32)
+                    }
+                } else if alt_cnt > 1u64 {
                     st.coal_ings.push(CoalIng {
-                        key_or_tag: ing.key_or_tag
-                        is_tag: ing.is_tag
-                        match_meta: ing.match_meta
-                        reusable: ing.reusable
-                        count: ing.count
+                        key_or_tag: 0u64
+                        is_tag: false
+                        match_meta: false
+                        reusable: false
+                        count: 0i64
+                        alt_off: alt_start.to_u32()
+                        alt_len: alt_cnt.to_u32()
                     })
                     st.coal_undo_lo.push(0u32)
                     st.coal_undo_hi.push(0u32)
+                    has_alt_slot = true
                 }
             }
+            ii += 1u64
         }
-        ii += 1u64
     }
-    // Move each exact (non-tag) ingredient ahead of earlier tags only when it belongs to an
-    // earlier tag, preventing an overlapping tag from claiming stock needed by an exact input
-    // while keeping disjoint exact inputs in place so earlier tags can borrow them as catalysts.
+    // Move each exact (non-tag, single-choice) ingredient ahead of earlier flexible slots only
+    // when it overlaps an earlier tag or alternative slot, preventing the flexible slot from
+    // claiming stock needed by an exact input while keeping disjoint exact inputs in place so
+    // earlier flexible slots can borrow them as catalysts.
     let end: u64 = st.coal_ings.len()
     let first_tag: u64 = base
-    while first_tag < end && !st.coal_ings[first_tag].is_tag {
+    while first_tag < end && !coal_is_flex(st.coal_ings[first_tag]) {
         first_tag += 1u64
     }
-    if first_tag < end && tags.tag_ids.len() > 0u64 {
+    if first_tag < end && (tags.tag_ids.len() > 0u64 || has_alt_slot) {
         let scan: u64 = first_tag + 1u64
         while scan < end {
             let item: CoalIng = st.coal_ings[scan]
-            if !item.is_tag {
+            if !coal_is_flex(item) {
                 let dst: u64 = scan
                 let t: u64 = first_tag
                 while t < scan {
                     let prev: CoalIng = st.coal_ings[t]
-                    if prev.is_tag && TagStore.has(tags, prev.key_or_tag, item.key_or_tag) {
+                    if coal_matches_item(st, tags, prev, item.key_or_tag) {
                         dst = t
                         break
                     }
@@ -1073,6 +1274,237 @@ priv fn make_tag_frame(tag_id: u64, need: i64, flags: u8, owner_depth: u32) -> F
     f.need = need
     f.rem = need
     f
+}
+
+priv fn make_alt_frame(alt_off: u32, alt_len: u32, crafts: i64, allow_missing: bool, owner_depth: u32) -> Frame {
+    let f: Frame = dummy_frame()
+    f.kind = FRAME_ALT
+    f.allow_missing = allow_missing
+    f.owner_depth = owner_depth
+    f.slot = NO_CURSOR
+    f.need = crafts
+    f.rem = crafts
+    f.range_start = alt_off
+    f.range_end = alt_off + alt_len
+    f.cursor = alt_off
+    f
+}
+
+priv fn alt_req_qty(alt: AltIng, crafts: i64) -> Option<i64> {
+    if alt.reusable {
+        .Some(alt.count)
+    } else {
+        checked_mul_i64(alt.count, crafts)
+    }
+}
+
+priv fn alt_stock_avail(
+    st: SolverState,
+    tags: TagStore,
+    alt: AltIng,
+    unlock_base: u32,
+    pin_borrow_base: u32,
+) -> i64 {
+    if !alt.is_tag {
+        let .Some(ms) = st.key_map.lookup(alt.key_or_tag) else {
+            return 0i64
+        }
+        let idx: u64 = ms.to_u64()
+        let total: i64 = sat_add_i64(st.surplus[idx], st.avail[idx])
+        if alt.reusable && unlock_base > 0u32 {
+            total = sat_add_i64(total, ancestor_pinned_avail(st, ms, unlock_base, pin_borrow_base))
+        }
+        return total
+    }
+    let (t_lo, t_hi): (u32, u32) = TagStore.members_range(tags, alt.key_or_tag)
+    let total: i64 = 0i64
+    let i: u64 = t_lo.to_u64()
+    let end: u64 = t_hi.to_u64()
+    while i < end {
+        if st.key_map.lookup(tags.members[i]) is .Some(ms) {
+            let idx: u64 = ms.to_u64()
+            total = sat_add_i64(total, st.surplus[idx])
+            total = sat_add_i64(total, st.avail[idx])
+            if alt.reusable && unlock_base > 0u32 {
+                total = sat_add_i64(total, ancestor_pinned_avail(st, ms, unlock_base, pin_borrow_base))
+            }
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn alt_all_consumed(st: SolverState, a_lo: u32, a_hi: u32) -> bool {
+    let i: u64 = a_lo.to_u64()
+    let end: u64 = a_hi.to_u64()
+    while i < end {
+        if st.alt_ings[i].reusable {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn alt_is_directly_active(st: SolverState, tags: TagStore, alt: AltIng) -> bool {
+    if alt.is_tag {
+        let (t_lo, t_hi): (u32, u32) = TagStore.members_range(tags, alt.key_or_tag)
+        return tag_all_members_active(st, tags, t_lo, t_hi)
+    }
+    match st.key_map.lookup(alt.key_or_tag) {
+        .Some(ms) => st.active_depth[ms.to_u64()] > 0u32
+        .None => false
+    }
+}
+
+priv fn alt_all_active(st: SolverState, tags: TagStore, a_lo: u32, a_hi: u32) -> bool {
+    if a_lo >= a_hi {
+        return false
+    }
+    let i: u64 = a_lo.to_u64()
+    let end: u64 = a_hi.to_u64()
+    while i < end {
+        if !alt_is_directly_active(st, tags, st.alt_ings[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn alt_first_inactive(
+    st: SolverState,
+    tags: TagStore,
+    a_lo: u32,
+    a_hi: u32,
+    crafts: i64,
+) -> Option<(AltIng, i64)> {
+    let i: u64 = a_lo.to_u64()
+    let end: u64 = a_hi.to_u64()
+    while i < end {
+        let alt: AltIng = st.alt_ings[i]
+        if !alt_is_directly_active(st, tags, alt) {
+            if alt_req_qty(alt, crafts) is .Some(req) {
+                return .Some((alt, req))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn alt_best_partial_idx(
+    st: SolverState,
+    tags: TagStore,
+    a_lo: u32,
+    a_hi: u32,
+    crafts: i64,
+    unlock_base: u32,
+    pin_borrow_base: u32,
+) -> u32 {
+    let best_idx: u32 = NO_CURSOR
+    let best_short: i64 = I64_MAX
+    let i: u32 = a_lo
+    while i < a_hi {
+        let alt: AltIng = st.alt_ings[i.to_u64()]
+        if !alt_is_directly_active(st, tags, alt) {
+            if alt_req_qty(alt, crafts) is .Some(req) {
+                let av: i64 = alt_stock_avail(st, tags, alt, unlock_base, pin_borrow_base)
+                if av > 0i64 {
+                    let short: i64 = if av >= req { 0i64 } else { req - av }
+                    if best_idx == NO_CURSOR || short < best_short {
+                        best_idx = i
+                        best_short = short
+                    }
+                }
+            }
+        }
+        i += 1u32
+    }
+    best_idx
+}
+
+priv fn drain_alt_stock(
+    mut st: SolverState,
+    tags: TagStore,
+    alt: AltIng,
+    qty: i64,
+    owner_depth: u32,
+    unlock_base: u32,
+    pin_borrow_base: u32,
+) -> i64 {
+    if alt.is_tag {
+        let (t_lo, t_hi): (u32, u32) = TagStore.members_range(tags, alt.key_or_tag)
+        return drain_tag_stock(
+            mut st, tags, t_lo, t_hi, qty, alt.reusable, owner_depth, unlock_base, pin_borrow_base,
+        )
+    }
+    let s: u32 = intern_key(mut st, alt.key_or_tag)
+    let rem: i64 = drain_slot(mut st, s, qty, alt.reusable, unlock_base, pin_borrow_base)
+    let taken: i64 = qty - rem
+    if !alt.reusable && taken > 0i64 {
+        st.picks.push(TagPick { owner_depth: owner_depth, key: alt.key_or_tag, count: taken })
+    }
+    rem
+}
+
+priv fn drain_alt_whole_crafts(
+    mut st: SolverState,
+    tags: TagStore,
+    a_lo: u32,
+    a_hi: u32,
+    crafts: i64,
+    owner_depth: u32,
+) -> (i64, u32) {
+    let rem_c: i64 = crafts
+    let first_drained: u32 = NO_CURSOR
+    let i: u32 = a_lo
+    while i < a_hi && rem_c > 0i64 {
+        let alt: AltIng = st.alt_ings[i.to_u64()]
+        if alt.count > 0i64 {
+            let av: i64 = alt_stock_avail(st, tags, alt, 0u32, 0u32)
+            let can_c: i64 = av / alt.count
+            let take_c: i64 = if can_c < rem_c { can_c } else { rem_c }
+            if take_c > 0i64 {
+                let take_q: i64 = take_c * alt.count
+                let cp: Frame = dummy_frame()
+                save_cp(mut cp, st)
+                let left: i64 = drain_alt_stock(mut st, tags, alt, take_q, owner_depth, 0u32, 0u32)
+                if left == 0i64 {
+                    if first_drained == NO_CURSOR {
+                        first_drained = i
+                    }
+                    rem_c -= take_c
+                } else {
+                    rollback_frame(mut st, cp)
+                }
+            }
+        }
+        i += 1u32
+    }
+    (rem_c, first_drained)
+}
+
+priv fn mark_alt_short_seq(mut st: SolverState, tags: TagStore, a_lo: u32, a_hi: u32) {
+    let i: u64 = a_lo.to_u64()
+    let end: u64 = a_hi.to_u64()
+    while i < end {
+        let alt: AltIng = st.alt_ings[i]
+        if alt.is_tag {
+            let (t_lo, t_hi): (u32, u32) = TagStore.members_range(tags, alt.key_or_tag)
+            let mi: u64 = t_lo.to_u64()
+            let mend: u64 = t_hi.to_u64()
+            while mi < mend {
+                if st.key_map.lookup(tags.members[mi]) is .Some(ms) {
+                    st.short_seq_of[ms.to_u64()] = st.short_seq
+                }
+                mi += 1u64
+            }
+        } else if st.key_map.lookup(alt.key_or_tag) is .Some(ms) {
+            st.short_seq_of[ms.to_u64()] = st.short_seq
+        }
+        i += 1u64
+    }
 }
 
 priv fn pack_flags(allow_stock: u8, allow_missing: u8, reusable: u8) -> u8 {
@@ -1182,7 +1614,7 @@ priv fn emit_step_inputs(
     let ce: u64 = coal_end.to_u64()
     while ci < ce {
         let ing: CoalIng = st.coal_ings[ci]
-        if !ing.reusable && !ing.is_tag && ing.count > 0i64 {
+        if !ing.reusable && !ing.is_tag && ing.alt_len == 0u32 && ing.count > 0i64 {
             let .Some(prod) = checked_mul_i64(ing.count, crafts) else {
                 return .None
             }
@@ -1415,9 +1847,10 @@ priv fn run_solver(
         } else if f.kind == FRAME_RECIPE {
             if f.phase == 0u8 {
                 let saved_coal: u32 = st.coal_ings.len().to_u32()
+                let saved_alt: u32 = st.alt_ings.len().to_u32()
                 let (coal_status, coal_end): (u8, u32) = coalesce_recipe_ings(mut st, recipes, tags, f.slot)
                 if coal_status == COAL_OVERFLOW {
-                    truncate_coal(mut st, saved_coal.to_u64())
+                    truncate_coal(mut st, saved_coal.to_u64(), saved_alt.to_u64())
                     has_child_res = true
                     child_ok = false
                     child_cycle = false
@@ -1425,7 +1858,7 @@ priv fn run_solver(
                     continue
                 }
                 if coal_status == COAL_INVALID {
-                    truncate_coal(mut st, saved_coal.to_u64())
+                    truncate_coal(mut st, saved_coal.to_u64(), saved_alt.to_u64())
                     has_child_res = true
                     child_ok = false
                     child_cycle = false
@@ -1433,13 +1866,14 @@ priv fn run_solver(
                     continue
                 }
                 f.coal_saved_len = saved_coal
+                f.alt_saved_len = saved_alt
                 f.range_start = saved_coal
                 f.range_end = coal_end
                 f.cursor = saved_coal
                 f.unlock_base = st.unlocks.len().to_u32()
                 f.pin_borrow_base = st.pin_borrows.len().to_u32()
                 let has_order: bool = !f.allow_missing
-                    && tags.tag_ids.len() > 0u64
+                    && (tags.tag_ids.len() > 0u64 || coal_has_alt(st, saved_coal.to_u64(), coal_end.to_u64()))
                     && coalesce_has_deferred_exact(st, saved_coal.to_u64(), coal_end.to_u64())
                 f.has_order_state = has_order
                 if has_order {
@@ -1481,11 +1915,55 @@ priv fn run_solver(
                         f.saw_overflow = true
                     }
                     if f.allow_missing && !child_overflow {
-                        if !f.child_is_tag {
+                        if f.child_is_alt {
+                            let ci_alt: CoalIng = st.coal_ings[f.cursor.to_u64()]
+                            let a_lo: u32 = ci_alt.alt_off
+                            let a_hi: u32 = ci_alt.alt_off + ci_alt.alt_len
+                            if alt_all_active(st, tags, a_lo, a_hi) {
+                                truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
+                                discard_owner_picks(mut st, cur_depth)
+                                truncate_coal(mut st, f.coal_saved_len.to_u64(), f.alt_saved_len.to_u64())
+                                has_child_res = true
+                                child_ok = false
+                                child_cycle = true
+                                child_overflow = f.saw_overflow
+                                continue
+                            }
+                            let .Some((fb_alt, fb_req)) = alt_first_inactive(st, tags, a_lo, a_hi, f.need) else {
+                                truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
+                                discard_owner_picks(mut st, cur_depth)
+                                truncate_coal(mut st, f.coal_saved_len.to_u64(), f.alt_saved_len.to_u64())
+                                has_child_res = true
+                                child_ok = false
+                                child_cycle = f.saw_cycle
+                                child_overflow = true
+                                continue
+                            }
+                            let rem_a: i64 = drain_alt_stock(
+                                mut st,
+                                tags,
+                                fb_alt,
+                                fb_req,
+                                cur_depth,
+                                f.unlock_base,
+                                f.pin_borrow_base,
+                            )
+                            let miss_key: u64 = if fb_alt.is_tag {
+                                let (t_lo, t_hi): (u32, u32) = TagStore.members_range(tags, fb_alt.key_or_tag)
+                                tag_first_inactive_member(st, tags, t_lo, t_hi, fb_alt.key_or_tag)
+                            } else {
+                                fb_alt.key_or_tag
+                            }
+                            let miss_slot: u32 = intern_key(mut st, miss_key)
+                            if !add_missing(mut st, miss_slot, rem_a) {
+                                return (false, false, false)
+                            }
+                            f.cursor += 1u32
+                        } else if !f.child_is_tag {
                             if st.active_depth[f.child_slot.to_u64()] > 0u32 {
                                 truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
                                 discard_owner_picks(mut st, cur_depth)
-                                truncate_coal(mut st, f.coal_saved_len.to_u64())
+                                truncate_coal(mut st, f.coal_saved_len.to_u64(), f.alt_saved_len.to_u64())
                                 has_child_res = true
                                 child_ok = false
                                 child_cycle = true
@@ -1509,7 +1987,7 @@ priv fn run_solver(
                             if tag_all_members_active(st, tags, t_lo, t_hi) {
                                 truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
                                 discard_owner_picks(mut st, cur_depth)
-                                truncate_coal(mut st, f.coal_saved_len.to_u64())
+                                truncate_coal(mut st, f.coal_saved_len.to_u64(), f.alt_saved_len.to_u64())
                                 has_child_res = true
                                 child_ok = false
                                 child_cycle = true
@@ -1544,7 +2022,7 @@ priv fn run_solver(
                             let want_retry: bool = false
                             let use_exact_first: bool = false
                             let promo_dst: u64 = 0u64
-                            if !f.child_is_tag {
+                            if !f.child_is_tag && !f.child_is_alt {
                                 let thresh: u64 = if st.last_memo_fail_seq >= ro.child_short_seq {
                                     ro.entry_short_seq
                                 } else {
@@ -1604,7 +2082,7 @@ priv fn run_solver(
                         let prev_cycle: bool = pop_order_state(mut st, f.has_order_state)
                         truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
                         discard_owner_picks(mut st, cur_depth)
-                        truncate_coal(mut st, f.coal_saved_len.to_u64())
+                        truncate_coal(mut st, f.coal_saved_len.to_u64(), f.alt_saved_len.to_u64())
                         has_child_res = true
                         child_ok = false
                         child_cycle = f.saw_cycle || prev_cycle
@@ -1616,54 +2094,71 @@ priv fn run_solver(
 
             if f.cursor < f.range_end {
                 let ci: CoalIng = st.coal_ings[f.cursor.to_u64()]
-                let req: i64 = if ci.reusable {
-                    ci.count
-                } else {
-                    let prod_opt: Option<i64> = checked_mul_i64(ci.count, f.need)
-                    let .Some(pv) = prod_opt else {
-                        let prev_cycle: bool = pop_order_state(mut st, f.has_order_state)
-                        truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
-                        discard_owner_picks(mut st, cur_depth)
-                        truncate_coal(mut st, f.coal_saved_len.to_u64())
-                        has_child_res = true
-                        child_ok = false
-                        child_cycle = f.saw_cycle || prev_cycle
-                        child_overflow = true
-                        continue
+                if ci.alt_len > 0u32 {
+                    save_cp(mut f, st)
+                    if f.has_order_state {
+                        st.coal_undo_lo[f.cursor.to_u64()] = st.undo.len().to_u32()
                     }
-                    pv
-                }
-                save_cp(mut f, st)
-                if f.has_order_state {
-                    st.coal_undo_lo[f.cursor.to_u64()] = st.undo.len().to_u32()
-                    if !ci.is_tag {
-                        st.short_seq += 1u64
-                        let top_i: u64 = st.order_stack.len() - 1u64
-                        st.order_stack[top_i].child_short_seq = st.short_seq
-                    }
-                }
-                f.child_is_tag = ci.is_tag
-                f.child_reusable = ci.reusable
-                f.child_need = req
-                let am_bit: u8 = if f.allow_missing { 1u8 } else { 0u8 }
-                let re_bit: u8 = if ci.reusable { 1u8 } else { 0u8 }
-                let u_base: u32 = f.unlock_base
-                let pb_base: u32 = f.pin_borrow_base
-                if ci.is_tag {
-                    f.child_tag_id = ci.key_or_tag
-                    let tf: Frame = make_tag_frame(ci.key_or_tag, req, pack_flags(1u8, am_bit, re_bit), cur_depth)
-                    tf.unlock_base = u_base
-                    tf.pin_borrow_base = pb_base
+                    f.child_is_tag = false
+                    f.child_is_alt = true
+                    f.child_reusable = false
+                    f.child_need = f.need
+                    let af: Frame = make_alt_frame(ci.alt_off, ci.alt_len, f.need, f.allow_missing, cur_depth)
+                    af.unlock_base = f.unlock_base
+                    af.pin_borrow_base = f.pin_borrow_base
                     st.stack.push(move f)
-                    st.stack.push(move tf)
+                    st.stack.push(move af)
                 } else {
-                    let c_slot: u32 = intern_key(mut st, ci.key_or_tag)
-                    f.child_slot = c_slot
-                    let itf: Frame = make_item_frame(c_slot, req, pack_flags(1u8, am_bit, re_bit))
-                    itf.unlock_base = u_base
-                    itf.pin_borrow_base = pb_base
-                    st.stack.push(move f)
-                    st.stack.push(move itf)
+                    let req: i64 = if ci.reusable {
+                        ci.count
+                    } else {
+                        let prod_opt: Option<i64> = checked_mul_i64(ci.count, f.need)
+                        let .Some(pv) = prod_opt else {
+                            let prev_cycle: bool = pop_order_state(mut st, f.has_order_state)
+                            truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
+                            discard_owner_picks(mut st, cur_depth)
+                            truncate_coal(mut st, f.coal_saved_len.to_u64(), f.alt_saved_len.to_u64())
+                            has_child_res = true
+                            child_ok = false
+                            child_cycle = f.saw_cycle || prev_cycle
+                            child_overflow = true
+                            continue
+                        }
+                        pv
+                    }
+                    save_cp(mut f, st)
+                    if f.has_order_state {
+                        st.coal_undo_lo[f.cursor.to_u64()] = st.undo.len().to_u32()
+                        if !ci.is_tag {
+                            st.short_seq += 1u64
+                            let top_i: u64 = st.order_stack.len() - 1u64
+                            st.order_stack[top_i].child_short_seq = st.short_seq
+                        }
+                    }
+                    f.child_is_tag = ci.is_tag
+                    f.child_is_alt = false
+                    f.child_reusable = ci.reusable
+                    f.child_need = req
+                    let am_bit: u8 = if f.allow_missing { 1u8 } else { 0u8 }
+                    let re_bit: u8 = if ci.reusable { 1u8 } else { 0u8 }
+                    let u_base: u32 = f.unlock_base
+                    let pb_base: u32 = f.pin_borrow_base
+                    if ci.is_tag {
+                        f.child_tag_id = ci.key_or_tag
+                        let tf: Frame = make_tag_frame(ci.key_or_tag, req, pack_flags(1u8, am_bit, re_bit), cur_depth)
+                        tf.unlock_base = u_base
+                        tf.pin_borrow_base = pb_base
+                        st.stack.push(move f)
+                        st.stack.push(move tf)
+                    } else {
+                        let c_slot: u32 = intern_key(mut st, ci.key_or_tag)
+                        f.child_slot = c_slot
+                        let itf: Frame = make_item_frame(c_slot, req, pack_flags(1u8, am_bit, re_bit))
+                        itf.unlock_base = u_base
+                        itf.pin_borrow_base = pb_base
+                        st.stack.push(move f)
+                        st.stack.push(move itf)
+                    }
                 }
             } else {
                 // All ingredients satisfied: release catalysts, record exact inputs, emit outputs and step.
@@ -1672,7 +2167,7 @@ priv fn run_solver(
                 if !release_unlocks(mut st, f.unlock_base) {
                     truncate_unlocks(mut st, f.unlock_base.to_u64())
                     discard_owner_picks(mut st, cur_depth)
-                    truncate_coal(mut st, f.coal_saved_len.to_u64())
+                    truncate_coal(mut st, f.coal_saved_len.to_u64(), f.alt_saved_len.to_u64())
                     has_child_res = true
                     child_ok = false
                     child_cycle = f.saw_cycle || prev_cycle
@@ -1688,14 +2183,14 @@ priv fn run_solver(
                 )
                 let .Some((in_off, in_len)) = in_opt else {
                     discard_owner_picks(mut st, cur_depth)
-                    truncate_coal(mut st, f.coal_saved_len.to_u64())
+                    truncate_coal(mut st, f.coal_saved_len.to_u64(), f.alt_saved_len.to_u64())
                     has_child_res = true
                     child_ok = false
                     child_cycle = f.saw_cycle || prev_cycle
                     child_overflow = true
                     continue
                 }
-                truncate_coal(mut st, f.coal_saved_len.to_u64())
+                truncate_coal(mut st, f.coal_saved_len.to_u64(), f.alt_saved_len.to_u64())
                 let r: RecipeDef = recipes.recipes[f.slot.to_u64()]
                 let o_lo: u64 = r.out_off.to_u64()
                 let o_hi: u64 = o_lo + r.out_len.to_u64()
@@ -1746,7 +2241,7 @@ priv fn run_solver(
                 child_cycle = f.saw_cycle
                 child_overflow = false
             }
-        } else {
+        } else if f.kind == FRAME_TAG {
             // FRAME_TAG
             if f.phase == 0u8 {
                 let (t_lo, t_hi): (u32, u32) = TagStore.members_range(tags, f.tag_id)
@@ -1867,6 +2362,269 @@ priv fn run_solver(
                 child_cycle = f.saw_cycle
                 child_overflow = f.saw_overflow
             }
+        } else {
+            // FRAME_ALT: logical OR over st.alt_ings[range_start..range_end] for f.need crafts.
+            // Phase 0: satisfy from stock (first full single-alt match, else whole-craft split).
+            // Phase 1: strict try of alternatives with partial stock (> 0).
+            // Phase 2: strict try of alternatives with zero stock.
+            // Phase 3: strict whole-craft split (drain stocked whole crafts, craft the rest).
+            // Phase 4/5: preview (allow_missing) preferring smallest-shortfall partial stock,
+            // then declaration order, skipping cyclic choices when a non-cyclic one exists.
+            if f.phase == 0u8 {
+                let satisfied: bool = false
+                let si: u32 = f.range_start
+                while si < f.range_end {
+                    let alt: AltIng = st.alt_ings[si.to_u64()]
+                    if alt_req_qty(alt, f.need) is .Some(req) {
+                        if alt_stock_avail(st, tags, alt, f.unlock_base, f.pin_borrow_base) >= req {
+                            save_cp(mut f, st)
+                            let left: i64 = drain_alt_stock(
+                                mut st, tags, alt, req, f.owner_depth, f.unlock_base, f.pin_borrow_base,
+                            )
+                            if left == 0i64 {
+                                satisfied = true
+                                break
+                            }
+                            rollback_frame(mut st, f)
+                        }
+                    }
+                    si += 1u32
+                }
+                if !satisfied && f.need > 1i64 && alt_all_consumed(st, f.range_start, f.range_end) {
+                    save_cp(mut f, st)
+                    let (rem_c, _): (i64, u32) = drain_alt_whole_crafts(
+                        mut st, tags, f.range_start, f.range_end, f.need, f.owner_depth,
+                    )
+                    if rem_c == 0i64 {
+                        satisfied = true
+                    } else {
+                        rollback_frame(mut st, f)
+                    }
+                }
+                if satisfied {
+                    has_child_res = true
+                    child_ok = true
+                    child_cycle = false
+                    child_overflow = false
+                    continue
+                }
+                if !f.allow_missing {
+                    mark_alt_short_seq(mut st, tags, f.range_start, f.range_end)
+                }
+                f.rem = f.need
+                f.slot = NO_CURSOR
+                f.first_cycle_cursor = NO_CURSOR
+                f.in_cycle_fallback = false
+                f.phase = 1u8
+                f.cursor = f.range_start
+                has_child_res = false
+            } else if has_child_res {
+                has_child_res = false
+                let tried_idx: u32 = f.child_slot
+                let tried_alt: AltIng = st.alt_ings[tried_idx.to_u64()]
+                let in_preview: bool = f.phase >= 4u8
+                if child_ok {
+                    let more_preview: bool = if f.phase == 4u8 { true } else { f.cursor + 1u32 < f.range_end }
+                    if in_preview && child_cycle && !f.in_cycle_fallback && more_preview {
+                        if f.first_cycle_cursor == NO_CURSOR {
+                            f.first_cycle_cursor = tried_idx
+                        }
+                        f.saw_cycle = true
+                        rollback_frame(mut st, f)
+                        if f.phase == 4u8 {
+                            f.phase = 5u8
+                            f.cursor = f.range_start
+                        } else {
+                            f.cursor += 1u32
+                        }
+                    } else {
+                        if !tried_alt.is_tag && !tried_alt.reusable {
+                            st.picks.push(TagPick {
+                                owner_depth: f.owner_depth
+                                key: tried_alt.key_or_tag
+                                count: f.child_need
+                            })
+                        }
+                        has_child_res = true
+                        child_ok = true
+                        child_overflow = false
+                        continue
+                    }
+                } else {
+                    rollback_frame(mut st, f)
+                    if child_cycle {
+                        f.saw_cycle = true
+                    }
+                    if child_overflow {
+                        f.saw_overflow = true
+                    }
+                    if f.in_cycle_fallback {
+                        f.cursor = f.range_end
+                    } else if f.phase == 4u8 {
+                        f.phase = 5u8
+                        f.cursor = f.range_start
+                    } else {
+                        f.cursor += 1u32
+                    }
+                }
+            }
+
+            let pick_idx: u32 = NO_CURSOR
+            let pick_req: i64 = 0i64
+            let pick_am: u8 = 0u8
+            loop {
+                if f.phase == 1u8 || f.phase == 2u8 || f.phase == 3u8 {
+                    let want_partial: bool = f.phase == 1u8
+                    let want_zero: bool = f.phase == 2u8
+                    while f.cursor < f.range_end {
+                        let ci_idx: u32 = f.cursor
+                        let alt: AltIng = st.alt_ings[ci_idx.to_u64()]
+                        if want_partial || want_zero {
+                            let av: i64 = alt_stock_avail(st, tags, alt, f.unlock_base, f.pin_borrow_base)
+                            if (want_partial && av <= 0i64) || (want_zero && av > 0i64) {
+                                f.cursor += 1u32
+                                continue
+                            }
+                        }
+                        let .Some(req) = alt_req_qty(alt, f.rem) else {
+                            f.saw_overflow = true
+                            f.cursor += 1u32
+                            continue
+                        }
+                        if alt_is_directly_active(st, tags, alt) {
+                            f.saw_cycle = true
+                            f.cursor += 1u32
+                            continue
+                        }
+                        pick_idx = ci_idx
+                        pick_req = req
+                        pick_am = 0u8
+                        break
+                    }
+                    if pick_idx != NO_CURSOR {
+                        break
+                    }
+                    if f.phase == 1u8 {
+                        f.phase = 2u8
+                        f.cursor = f.range_start
+                        continue
+                    }
+                    if f.phase == 2u8 {
+                        if f.need > 1i64 && alt_all_consumed(st, f.range_start, f.range_end) {
+                            let (rem_c, first_drained): (i64, u32) = drain_alt_whole_crafts(
+                                mut st, tags, f.range_start, f.range_end, f.need, f.owner_depth,
+                            )
+                            if rem_c < f.need {
+                                f.rem = rem_c
+                                f.slot = first_drained
+                                if rem_c == 0i64 {
+                                    break
+                                }
+                                f.phase = 3u8
+                                f.cursor = f.range_start
+                                continue
+                            }
+                        }
+                        f.phase = 3u8
+                        f.cursor = f.range_end
+                        continue
+                    }
+                    if !f.allow_missing {
+                        break
+                    }
+                    f.saw_cycle = false
+                    f.saw_overflow = false
+                    f.first_cycle_cursor = NO_CURSOR
+                    f.in_cycle_fallback = false
+                    let best_p: u32 = alt_best_partial_idx(
+                        st, tags, f.range_start, f.range_end, f.rem, f.unlock_base, f.pin_borrow_base,
+                    )
+                    let pref: u32 = if best_p != NO_CURSOR { best_p } else { f.slot }
+                    if pref != NO_CURSOR {
+                        let p_alt: AltIng = st.alt_ings[pref.to_u64()]
+                        if !alt_is_directly_active(st, tags, p_alt) {
+                            if alt_req_qty(p_alt, f.rem) is .Some(preq) {
+                                f.slot = pref
+                                f.phase = 4u8
+                                pick_idx = pref
+                                pick_req = preq
+                                pick_am = 1u8
+                                break
+                            }
+                        }
+                    }
+                    f.slot = NO_CURSOR
+                    f.phase = 5u8
+                    f.cursor = f.range_start
+                    continue
+                } else {
+                    while f.cursor < f.range_end {
+                        let ci_idx: u32 = f.cursor
+                        if !f.in_cycle_fallback && ci_idx == f.slot {
+                            f.cursor += 1u32
+                            continue
+                        }
+                        let alt: AltIng = st.alt_ings[ci_idx.to_u64()]
+                        let .Some(req) = alt_req_qty(alt, f.rem) else {
+                            f.saw_overflow = true
+                            f.cursor += 1u32
+                            continue
+                        }
+                        if alt_is_directly_active(st, tags, alt) {
+                            f.saw_cycle = true
+                            f.cursor += 1u32
+                            continue
+                        }
+                        pick_idx = ci_idx
+                        pick_req = req
+                        pick_am = 1u8
+                        break
+                    }
+                    if pick_idx == NO_CURSOR && !f.in_cycle_fallback && f.first_cycle_cursor != NO_CURSOR {
+                        let fc: u32 = f.first_cycle_cursor
+                        f.in_cycle_fallback = true
+                        f.cursor = fc
+                        f.range_end = fc + 1u32
+                        continue
+                    }
+                    break
+                }
+            }
+
+            if f.rem == 0i64 {
+                has_child_res = true
+                child_ok = true
+                child_cycle = false
+                child_overflow = false
+            } else if pick_idx != NO_CURSOR {
+                let alt: AltIng = st.alt_ings[pick_idx.to_u64()]
+                save_cp(mut f, st)
+                f.child_slot = pick_idx
+                f.child_need = pick_req
+                let re_bit: u8 = if alt.reusable { 1u8 } else { 0u8 }
+                let u_base: u32 = f.unlock_base
+                let pb_base: u32 = f.pin_borrow_base
+                let o_depth: u32 = f.owner_depth
+                if alt.is_tag {
+                    let tf: Frame = make_tag_frame(alt.key_or_tag, pick_req, pack_flags(1u8, pick_am, re_bit), o_depth)
+                    tf.unlock_base = u_base
+                    tf.pin_borrow_base = pb_base
+                    st.stack.push(move f)
+                    st.stack.push(move tf)
+                } else {
+                    let ms: u32 = intern_key(mut st, alt.key_or_tag)
+                    let itf: Frame = make_item_frame(ms, pick_req, pack_flags(1u8, pick_am, re_bit))
+                    itf.unlock_base = u_base
+                    itf.pin_borrow_base = pb_base
+                    st.stack.push(move f)
+                    st.stack.push(move itf)
+                }
+            } else {
+                has_child_res = true
+                child_ok = false
+                child_cycle = f.saw_cycle
+                child_overflow = f.saw_overflow
+            }
         }
     }
 
@@ -1981,6 +2739,9 @@ priv fn try_plan_dag_topo(
             let r: RecipeDef = recipes.recipes[first_r.to_u64()]
             let i_lo: u64 = r.in_off.to_u64()
             let i_hi: u64 = i_lo + r.in_len.to_u64()
+            if ings_have_alt_slot(recipes.ingredients.view_of(), i_lo, i_hi) {
+                return DAG_FALLBACK
+            }
             tmp_keys.clear()
             tmp_qtys.clear()
             let ii: u64 = i_lo

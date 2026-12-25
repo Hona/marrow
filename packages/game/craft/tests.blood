@@ -4214,3 +4214,450 @@ test "autocraft_promotes_past_earliest_competing_tag_and_reports_retry_budget" {
     assert !pb.ok && pb.err_code == CRAFT_ERR_BUDGET
     assert pb.nodes_visited < 200_000u32
 }
+
+test "issue_502_autocraft_slot_alternatives_selection_and_stock" {
+    let stone: u64 = 1u64
+    let dirt: u64 = 2u64
+    let stick: u64 = 3u64
+    let torch: u64 = 4u64
+    let cobble: u64 = 5u64
+    let gravel: u64 = 6u64
+    let pair: u64 = 7u64
+    let widget: u64 = 8u64
+    let combo: u64 = 9u64
+    let combo_ind: u64 = 10u64
+    let block2: u64 = 11u64
+    let tags: TagStore = TagStore.new()
+    let solver: AutocraftSolver = AutocraftSolver.default()
+
+    // (c) Picks in-stock dirt over missing stone, even when stone is craftable from cobble.
+    let idx_c: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_c, 1u32, RecipeKind.Shapeless,
+        [
+            Ingredient.item(stone, 1i64).with_slot(0u16),
+            Ingredient.item(dirt, 1i64).with_slot(0u16),
+            Ingredient.item(stick, 1i64).with_slot(1u16),
+        ],
+        [Output.guaranteed(torch, 1i64)],
+        "torch",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_c, 2u32, RecipeKind.Smelting,
+        [Ingredient.item(cobble, 1i64)],
+        [Output.guaranteed(stone, 1i64)],
+        "smelt_stone",
+    )
+    RecipeIndex.build(mut idx_c)
+    let pc: CraftPlan = AutocraftSolver.plan(
+        solver, idx_c, tags, [(cobble, 1i64), (dirt, 1i64), (stick, 1i64)], torch, 1i64,
+    )
+    assert pc.ok && CraftPlan.step_count(pc) == 1u32
+    assert CraftPlan.reserved_of(pc, dirt) == 1i64
+    assert CraftPlan.reserved_of(pc, cobble) == 0i64
+    assert CraftPlan.reserved_of(pc, stone) == 0i64
+    assert CraftPlan.reserved_of(pc, stick) == 1i64
+
+    // (d) Picks craftable dirt (from gravel) over uncraftable stone, and replays via CraftTask.
+    let idx_d: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_d, 1u32, RecipeKind.Shapeless,
+        [
+            Ingredient.item(stone, 1i64).with_slot(0u16),
+            Ingredient.item(dirt, 1i64).with_slot(0u16),
+            Ingredient.item(stick, 1i64).with_slot(1u16),
+        ],
+        [Output.guaranteed(torch, 1i64)],
+        "torch",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_d, 2u32, RecipeKind.Shapeless,
+        [Ingredient.item(gravel, 1i64)],
+        [Output.guaranteed(dirt, 1i64)],
+        "gravel_to_dirt",
+    )
+    RecipeIndex.build(mut idx_d)
+    let pd: CraftPlan = AutocraftSolver.plan(solver, idx_d, tags, [(gravel, 1i64), (stick, 1i64)], torch, 1i64)
+    assert pd.ok && CraftPlan.step_count(pd) == 2u32
+    assert CraftPlan.reserved_of(pd, gravel) == 1i64
+    assert CraftPlan.reserved_of(pd, stick) == 1i64
+    let td: CraftTask = CraftTask.from_plan(pd, torch, 1i64)
+    assert CraftTask.start(mut td)
+    let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    assert CraftTask.step(mut td, idx_d, mut disp) == 2u32
+    assert td.state == TaskState.Completed
+    assert find_item_count(CraftTask.take_outputs(mut td).view_of(), torch) == 1i64
+
+    // Preview does not falsely report stone missing when dirt is craftable and only stick is missing.
+    let pd_miss: CraftPlan = AutocraftSolver.plan(solver, idx_d, tags, [(gravel, 1i64)], torch, 1i64)
+    assert !pd_miss.ok && pd_miss.err_code == CRAFT_ERR_MISSING
+    assert CraftPlan.missing_of(pd_miss, stick) == 1i64
+    assert CraftPlan.missing_of(pd_miss, stone) == 0i64
+    assert CraftPlan.missing_of(pd_miss, dirt) == 0i64
+
+    // Multi-craft whole-craft split (2 torches with 1 stone + 1 dirt), full-alt preference, and split+craft.
+    let pm_split: CraftPlan = AutocraftSolver.plan(
+        solver, idx_d, tags, [(stone, 1i64), (dirt, 1i64), (stick, 2i64)], torch, 2i64,
+    )
+    assert pm_split.ok
+    assert CraftPlan.reserved_of(pm_split, stone) == 1i64
+    assert CraftPlan.reserved_of(pm_split, dirt) == 1i64
+    assert CraftPlan.reserved_of(pm_split, stick) == 2i64
+    let tm: CraftTask = CraftTask.from_plan(pm_split, torch, 2i64)
+    assert CraftTask.start(mut tm)
+    assert CraftTask.step(mut tm, idx_d, mut disp) == 1u32
+    assert tm.state == TaskState.Completed
+    assert find_item_count(CraftTask.take_outputs(mut tm).view_of(), torch) == 2i64
+
+    let pm_full: CraftPlan = AutocraftSolver.plan(
+        solver, idx_d, tags, [(stone, 1i64), (dirt, 2i64), (stick, 2i64)], torch, 2i64,
+    )
+    assert pm_full.ok
+    assert CraftPlan.reserved_of(pm_full, dirt) == 2i64
+    assert CraftPlan.reserved_of(pm_full, stone) == 0i64
+
+    let pm_craft: CraftPlan = AutocraftSolver.plan(
+        solver, idx_d, tags, [(stone, 1i64), (gravel, 1i64), (stick, 2i64)], torch, 2i64,
+    )
+    assert pm_craft.ok
+    assert CraftPlan.reserved_of(pm_craft, stone) == 1i64
+    assert CraftPlan.reserved_of(pm_craft, gravel) == 1i64
+    assert CraftPlan.reserved_of(pm_craft, stick) == 2i64
+
+    // Single-craft slot needing 2 of one alternative does not mix 1 stone + 1 dirt.
+    let idx_b2: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_b2, 1u32, RecipeKind.Processing,
+        [
+            Ingredient.item(stone, 2i64).with_slot(0u16),
+            Ingredient.item(dirt, 2i64).with_slot(0u16),
+        ],
+        [Output.guaranteed(block2, 1i64)],
+        "block2",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_b2, 2u32, RecipeKind.Shapeless,
+        [Ingredient.item(gravel, 1i64)],
+        [Output.guaranteed(dirt, 1i64)],
+        "gravel_to_dirt",
+    )
+    RecipeIndex.build(mut idx_b2)
+    let pb_half: CraftPlan = AutocraftSolver.plan(solver, idx_b2, tags, [(stone, 1i64), (dirt, 1i64)], block2, 1i64)
+    assert !pb_half.ok && pb_half.err_code == CRAFT_ERR_MISSING
+    assert CraftPlan.reserved_of(pb_half, stone) == 1i64
+    assert CraftPlan.missing_of(pb_half, stone) == 1i64
+    assert CraftPlan.reserved_of(pb_half, dirt) == 0i64
+    assert CraftPlan.missing_of(pb_half, dirt) == 0i64
+
+    let pb_dirt_part: CraftPlan = AutocraftSolver.plan(solver, idx_b2, tags, [(dirt, 1i64)], block2, 1i64)
+    assert !pb_dirt_part.ok && pb_dirt_part.err_code == CRAFT_ERR_MISSING
+    assert CraftPlan.reserved_of(pb_dirt_part, dirt) == 1i64
+    assert CraftPlan.missing_of(pb_dirt_part, gravel) == 1i64
+    assert CraftPlan.missing_of(pb_dirt_part, stone) == 0i64
+
+    let pb_dirt_ok: CraftPlan = AutocraftSolver.plan(
+        solver, idx_b2, tags, [(stone, 1i64), (dirt, 1i64), (gravel, 1i64)], block2, 1i64,
+    )
+    assert pb_dirt_ok.ok
+    assert CraftPlan.reserved_of(pb_dirt_ok, dirt) == 1i64
+    assert CraftPlan.reserved_of(pb_dirt_ok, gravel) == 1i64
+    assert CraftPlan.reserved_of(pb_dirt_ok, stone) == 0i64
+
+    // (e) Two slots sharing [stone | dirt] with 1 stone + 1 dirt in stock (no double-spend).
+    let idx_e: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_e, 1u32, RecipeKind.Shaped,
+        [
+            Ingredient.item(stone, 1i64).with_slot(0u16),
+            Ingredient.item(dirt, 1i64).with_slot(0u16),
+            Ingredient.item(stone, 1i64).with_slot(1u16),
+            Ingredient.item(dirt, 1i64).with_slot(1u16),
+        ],
+        [Output.guaranteed(pair, 1i64)],
+        "pair",
+    )
+    // Exact slot overlapping an earlier alternative slot (direct and indirect).
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_e, 2u32, RecipeKind.Shapeless,
+        [
+            Ingredient.item(stone, 1i64).with_slot(0u16),
+            Ingredient.item(dirt, 1i64).with_slot(0u16),
+            Ingredient.item(stone, 1i64).with_slot(1u16),
+        ],
+        [Output.guaranteed(combo, 1i64)],
+        "combo",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_e, 3u32, RecipeKind.Shapeless,
+        [Ingredient.item(stone, 1i64)],
+        [Output.guaranteed(widget, 1i64)],
+        "widget",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_e, 4u32, RecipeKind.Shapeless,
+        [
+            Ingredient.item(stone, 1i64).with_slot(0u16),
+            Ingredient.item(dirt, 1i64).with_slot(0u16),
+            Ingredient.item(widget, 1i64).with_slot(1u16),
+        ],
+        [Output.guaranteed(combo_ind, 1i64)],
+        "combo_ind",
+    )
+    RecipeIndex.build(mut idx_e)
+
+    let uses: Vec<u32> = Vec.new<u32>()
+    // stone is used in recipes 0, 1, 2, 3 (deduplicated despite appearing twice in 0 and 1).
+    assert RecipeIndex.recipes_using(idx_e, stone, tags, mut uses) == 4u32
+    assert RecipeIndex.recipes_using(idx_e, dirt, tags, mut uses) == 3u32
+
+    let pe_ok: CraftPlan = AutocraftSolver.plan(solver, idx_e, tags, [(stone, 1i64), (dirt, 1i64)], pair, 1i64)
+    assert pe_ok.ok
+    assert CraftPlan.reserved_of(pe_ok, stone) == 1i64
+    assert CraftPlan.reserved_of(pe_ok, dirt) == 1i64
+    let te: CraftTask = CraftTask.from_plan(pe_ok, pair, 1i64)
+    assert CraftTask.start(mut te)
+    assert CraftTask.step(mut te, idx_e, mut disp) == 1u32
+    assert te.state == TaskState.Completed
+
+    let pe_short: CraftPlan = AutocraftSolver.plan(solver, idx_e, tags, [(stone, 1i64)], pair, 1i64)
+    assert !pe_short.ok && pe_short.err_code == CRAFT_ERR_MISSING
+    assert CraftPlan.reserved_of(pe_short, stone) == 1i64
+    assert CraftPlan.missing_of(pe_short, stone) == 1i64
+    assert CraftPlan.missing_of(pe_short, dirt) == 0i64
+
+    let p_combo: CraftPlan = AutocraftSolver.plan(solver, idx_e, tags, [(stone, 1i64), (dirt, 1i64)], combo, 1i64)
+    assert p_combo.ok
+    assert CraftPlan.reserved_of(p_combo, stone) == 1i64
+    assert CraftPlan.reserved_of(p_combo, dirt) == 1i64
+
+    let p_ind: CraftPlan = AutocraftSolver.plan(solver, idx_e, tags, [(stone, 1i64), (dirt, 1i64)], combo_ind, 1i64)
+    assert p_ind.ok
+    assert CraftPlan.reserved_of(p_ind, stone) == 1i64
+    assert CraftPlan.reserved_of(p_ind, dirt) == 1i64
+}
+
+test "issue_502_auto_slots_cycles_missing_duplicates_tags_and_emc" {
+    let stone: u64 = 101u64
+    let dirt: u64 = 102u64
+    let stick: u64 = 103u64
+    let torch: u64 = 104u64
+    let gravel: u64 = 105u64
+    let cyc_a: u64 = 106u64
+    let cyc_b: u64 = 107u64
+    let mud: u64 = 108u64
+    let ham_a: u64 = 109u64
+    let ham_b: u64 = 110u64
+    let t_soil: u64 = 9001u64
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    let empty_tags: TagStore = TagStore.new()
+
+    // (f) Hand-built Ingredients without slot remain distinct AND-slots (including struct literals,
+    // mixed AUTO before explicit slot 0, raw INGREDIENT_SLOT_AUTO in pool, and slot >= 256).
+    let idx_f: RecipeIndex = RecipeIndex.new()
+    let lit_stone: Ingredient = Ingredient {
+        key_or_tag: stone, is_tag: false, match_meta: false, reusable: false, count: 1i64,
+    }
+    assert lit_stone.slot == INGREDIENT_SLOT_AUTO
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_f, 1u32, RecipeKind.Shapeless,
+        [lit_stone, Ingredient.item(dirt, 1i64)],
+        [Output.guaranteed(torch, 1i64)],
+        "and_torch",
+    )
+    RecipeIndex.build(mut idx_f)
+    assert idx_f.ingredients[0u64].slot == 0u16 && idx_f.ingredients[1u64].slot == 1u16
+    assert !AutocraftSolver.plan(solver, idx_f, empty_tags, [(stone, 1i64)], torch, 1i64).ok
+    assert AutocraftSolver.plan(solver, idx_f, empty_tags, [(stone, 1i64), (dirt, 1i64)], torch, 1i64).ok
+    let fp_and: u64 = recipe_fingerprint(idx_f, 0u32)
+
+    // Even if a caller leaves INGREDIENT_SLOT_AUTO directly in idx.ingredients, solver keeps them distinct.
+    idx_f.ingredients[0u64].slot = INGREDIENT_SLOT_AUTO
+    idx_f.ingredients[1u64].slot = INGREDIENT_SLOT_AUTO
+    assert !AutocraftSolver.plan(solver, idx_f, empty_tags, [(stone, 1i64)], torch, 1i64).ok
+    assert AutocraftSolver.plan(solver, idx_f, empty_tags, [(stone, 1i64), (dirt, 1i64)], torch, 1i64).ok
+
+    // Fingerprint distinguishes OR (0, 0) from AND (0, 1).
+    let idx_or: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_or, 1u32, RecipeKind.Shapeless,
+        [Ingredient.item(stone, 1i64).with_slot(0u16), Ingredient.item(dirt, 1i64).with_slot(0u16)],
+        [Output.guaranteed(torch, 1i64)],
+        "or_torch",
+    )
+    RecipeIndex.build(mut idx_or)
+    assert recipe_fingerprint(idx_or, 0u32) != fp_and
+
+    // Mixed AUTO before explicit slot 0 gets slot 1 (never collides with slot 0).
+    let idx_mix: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_mix, 1u32, RecipeKind.Shapeless,
+        [
+            Ingredient.item(stick, 1i64),
+            Ingredient.item(stone, 1i64).with_slot(0u16),
+            Ingredient.item(dirt, 1i64).with_slot(0u16),
+        ],
+        [Output.guaranteed(torch, 1i64)],
+        "mix_torch",
+    )
+    RecipeIndex.build(mut idx_mix)
+    assert idx_mix.ingredients[0u64].slot == 1u16
+    assert !AutocraftSolver.plan(solver, idx_mix, empty_tags, [(stick, 1i64)], torch, 1i64).ok
+    assert AutocraftSolver.plan(solver, idx_mix, empty_tags, [(stick, 1i64), (dirt, 1i64)], torch, 1i64).ok
+
+    // High slot index (>= 256) and non-contiguous slot entries.
+    let idx_hi: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_hi, 1u32, RecipeKind.Shapeless,
+        [
+            Ingredient.item(stone, 1i64).with_slot(300u16),
+            Ingredient.item(stick, 1i64).with_slot(301u16),
+            Ingredient.item(dirt, 1i64).with_slot(300u16),
+        ],
+        [Output.guaranteed(torch, 1i64)],
+        "hi_torch",
+    )
+    RecipeIndex.build(mut idx_hi)
+    let p_hi: CraftPlan = AutocraftSolver.plan(solver, idx_hi, empty_tags, [(dirt, 1i64), (stick, 1i64)], torch, 1i64)
+    assert p_hi.ok && CraftPlan.reserved_of(p_hi, dirt) == 1i64 && CraftPlan.reserved_of(p_hi, stone) == 0i64
+
+    // (g) Missing-item reporting (only 1 alternative reported missing, not all) + cycle safety.
+    let p_miss: CraftPlan = AutocraftSolver.plan(solver, idx_hi, empty_tags, [], torch, 1i64)
+    assert !p_miss.ok && p_miss.err_code == CRAFT_ERR_MISSING
+    assert p_miss.missing.len() == 2u64
+    assert CraftPlan.missing_of(p_miss, stone) == 1i64
+    assert CraftPlan.missing_of(p_miss, stick) == 1i64
+    assert CraftPlan.missing_of(p_miss, dirt) == 0i64
+
+    // Direct cycle on first alternative: [torch | dirt] + stick -> torch.
+    let idx_dc: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_dc, 1u32, RecipeKind.Shapeless,
+        [
+            Ingredient.item(torch, 1i64).with_slot(0u16),
+            Ingredient.item(dirt, 1i64).with_slot(0u16),
+            Ingredient.item(stick, 1i64).with_slot(1u16),
+        ],
+        [Output.guaranteed(torch, 1i64)],
+        "self_alt",
+    )
+    RecipeIndex.build(mut idx_dc)
+    assert AutocraftSolver.plan(solver, idx_dc, empty_tags, [(dirt, 1i64), (stick, 1i64)], torch, 1i64).ok
+    let p_dc_miss: CraftPlan = AutocraftSolver.plan(solver, idx_dc, empty_tags, [(stick, 1i64)], torch, 1i64)
+    assert !p_dc_miss.ok && p_dc_miss.err_code == CRAFT_ERR_MISSING
+    assert p_dc_miss.missing.len() == 1u64 && CraftPlan.missing_of(p_dc_miss, dirt) == 1i64
+
+    // All alternatives indirectly cyclic: [cyc_a | cyc_b] -> torch, both require torch.
+    let idx_ic: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_ic, 1u32, RecipeKind.Shapeless,
+        [Ingredient.item(cyc_a, 1i64).with_slot(0u16), Ingredient.item(cyc_b, 1i64).with_slot(0u16)],
+        [Output.guaranteed(torch, 1i64)],
+        "cyc_torch",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_ic, 2u32, RecipeKind.Shapeless,
+        [Ingredient.item(torch, 1i64)], [Output.guaranteed(cyc_a, 1i64)], "mk_a",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_ic, 3u32, RecipeKind.Shapeless,
+        [Ingredient.item(torch, 1i64)], [Output.guaranteed(cyc_b, 1i64)], "mk_b",
+    )
+    RecipeIndex.build(mut idx_ic)
+    let p_ic: CraftPlan = AutocraftSolver.plan(solver, idx_ic, empty_tags, [], torch, 1i64)
+    assert !p_ic.ok && p_ic.err_code == CRAFT_ERR_CYCLE
+    assert p_ic.missing.len() == 1u64 && CraftPlan.missing_of(p_ic, cyc_a) == 1i64
+
+    // Indirect cycle on first alt, craftable second alt.
+    let idx_ic2: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_ic2, 1u32, RecipeKind.Shapeless,
+        [Ingredient.item(cyc_a, 1i64).with_slot(0u16), Ingredient.item(dirt, 1i64).with_slot(0u16)],
+        [Output.guaranteed(torch, 1i64)],
+        "cyc_or_dirt",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_ic2, 2u32, RecipeKind.Shapeless,
+        [Ingredient.item(torch, 1i64)], [Output.guaranteed(cyc_a, 1i64)], "mk_a",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_ic2, 3u32, RecipeKind.Shapeless,
+        [Ingredient.item(gravel, 1i64)], [Output.guaranteed(dirt, 1i64)], "mk_dirt",
+    )
+    RecipeIndex.build(mut idx_ic2)
+    let p_ic2: CraftPlan = AutocraftSolver.plan(solver, idx_ic2, empty_tags, [(gravel, 1i64)], torch, 1i64)
+    assert p_ic2.ok && CraftPlan.reserved_of(p_ic2, gravel) == 1i64
+
+    // (h) Duplicate alternative in the same slot does not double-count.
+    let idx_dup: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_dup, 1u32, RecipeKind.Shapeless,
+        [
+            Ingredient.item(stone, 1i64).with_slot(0u16),
+            Ingredient.item(stone, 1i64).with_slot(0u16),
+            Ingredient.item(stick, 1i64).with_slot(1u16),
+        ],
+        [Output.guaranteed(torch, 1i64)],
+        "dup_only",
+    )
+    RecipeIndex.build(mut idx_dup)
+    let uses: Vec<u32> = Vec.new<u32>()
+    assert RecipeIndex.recipes_using(idx_dup, stone, empty_tags, mut uses) == 1u32
+    let p_dup: CraftPlan = AutocraftSolver.plan(solver, idx_dup, empty_tags, [(stone, 1i64), (stick, 1i64)], torch, 1i64)
+    assert p_dup.ok && CraftPlan.reserved_of(p_dup, stone) == 1i64
+
+    let idx_dup2: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_dup2, 1u32, RecipeKind.Shapeless,
+        [
+            Ingredient.item(stone, 1i64).with_slot(0u16),
+            Ingredient.item(dirt, 1i64).with_slot(0u16),
+            Ingredient.item(stone, 1i64).with_slot(0u16),
+            Ingredient.item(stick, 1i64).with_slot(1u16),
+        ],
+        [Output.guaranteed(torch, 1i64)],
+        "dup_mixed",
+    )
+    RecipeIndex.build(mut idx_dup2)
+    let p_dup2_ok: CraftPlan = AutocraftSolver.plan(solver, idx_dup2, empty_tags, [(stone, 1i64), (stick, 1i64)], torch, 1i64)
+    assert p_dup2_ok.ok && CraftPlan.reserved_of(p_dup2_ok, stone) == 1i64
+    let p_dup2_miss: CraftPlan = AutocraftSolver.plan(solver, idx_dup2, empty_tags, [], torch, 1i64)
+    assert !p_dup2_miss.ok && CraftPlan.missing_of(p_dup2_miss, stone) == 1i64 && CraftPlan.missing_of(p_dup2_miss, dirt) == 0i64
+
+    // Mixed item + tag alternative and reusable catalyst alternative.
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, t_soil, dirt)
+    TagStore.add_member(mut tags, t_soil, mud)
+    TagStore.build(mut tags)
+    let idx_tc: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx_tc, 1u32, RecipeKind.Shapeless,
+        [
+            Ingredient.item(stone, 1i64).with_slot(0u16),
+            Ingredient.tag(t_soil, 1i64).with_slot(0u16),
+            Ingredient.catalyst(ham_a, 1i64).with_slot(1u16),
+            Ingredient.catalyst(ham_b, 1i64).with_slot(1u16),
+        ],
+        [Output.guaranteed(torch, 1i64)],
+        "tag_and_cat",
+    )
+    RecipeIndex.build(mut idx_tc)
+    let p_tc: CraftPlan = AutocraftSolver.plan(solver, idx_tc, tags, [(mud, 1i64), (ham_b, 1i64)], torch, 1i64)
+    assert p_tc.ok
+    assert CraftPlan.reserved_of(p_tc, mud) == 1i64
+    assert CraftPlan.reserved_of(p_tc, ham_b) == 0i64
+    assert CraftPlan.reserved_of(p_tc, ham_a) == 0i64
+
+    // EmcSolver takes the minimum EMC across alternatives in the same slot (not the sum).
+    let emc: EmcSolver = EmcSolver.new()
+    EmcSolver.set_base_value(mut emc, stone, 10i64)
+    EmcSolver.set_base_value(mut emc, dirt, 4i64)
+    EmcSolver.set_base_value(mut emc, stick, 2i64)
+    let _: u32 = EmcSolver.solve(mut emc, idx_hi, 8u32)
+    assert EmcSolver.get(emc, torch) == .Some(6i64)
+
+    let emc_partial: EmcSolver = EmcSolver.new()
+    EmcSolver.set_base_value(mut emc_partial, dirt, 4i64)
+    EmcSolver.set_base_value(mut emc_partial, stick, 2i64)
+    let _: u32 = EmcSolver.solve(mut emc_partial, idx_hi, 8u32)
+    assert EmcSolver.get(emc_partial, torch) == .Some(6i64)
+}

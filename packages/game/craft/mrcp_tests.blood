@@ -1119,3 +1119,308 @@ test "mrcp_load_into_rejects_pool_overflow_and_rolls_back" {
     assert idx.outputs.len() == 3u64
     assert idx.names.len() == 3u64
 }
+
+priv fn mrcp_t_build_compact_two_slot(
+    slot0_atoms: [u64],
+    slot0_idx: u8,
+    slot1_atoms: [u64],
+    slot1_idx: u8,
+    out_key: u64,
+) -> Vec<u8> {
+    let rid: u64 = mrcp_t_hash("test:alt_torch")
+    let ty: u64 = mrcp_t_hash("minecraft:crafting_shapeless")
+    let in_keys: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < slot0_atoms.len() {
+        in_keys.push(slot0_atoms[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < slot1_atoms.len() {
+        in_keys.push(slot1_atoms[i])
+        i += 1u64
+    }
+    sort_dedup_u64(mut in_keys)
+    let sln: u64 = 2u64
+    let an: u64 = slot0_atoms.len() + slot1_atoms.len()
+    let ikn: u64 = in_keys.len()
+    let payload_off: u64 = 64u64
+        + 56u64
+        + sln * 8u64
+        + an * 16u64
+        + 16u64
+        + (8u64 + 8u64 + 4u64)
+        + (ikn * 8u64 + (ikn + 1u64) * 4u64 + ikn * 4u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_off)
+    out.push_u32_le(MRCP_MAGIC)
+    out.push_u32_le(MRCP_VERSION)
+    out.push_u32_le(1u32)
+    out.push_u32_le(sln.to_u32())
+    out.push_u32_le(an.to_u32())
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(ikn.to_u32())
+    out.push_u32_le(ikn.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(260401u32)
+    out.push_u32_le(64u32)
+    out.push_u32_le(payload_off.to_u32())
+    // Recipe (56 B): shapeless, 2 slots, 1 output.
+    out.push_u64_le(rid)
+    out.push_u64_le(ty)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(MRCP_NO_PATTERN)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_byte(1u8)
+    out.push_byte(2u8)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_u32_le(0u32)
+    // Slot 0 and Slot 1 (8 B each).
+    out.push_u32_le(0u32)
+    out.push_u16_le(slot0_atoms.len().to_u16())
+    out.push_byte(slot0_idx)
+    out.push_byte(0u8)
+    out.push_u32_le(slot0_atoms.len().to_u32())
+    out.push_u16_le(slot1_atoms.len().to_u16())
+    out.push_byte(slot1_idx)
+    out.push_byte(0u8)
+    // Atoms (16 B each).
+    i = 0u64
+    while i < slot0_atoms.len() {
+        out.push_u64_le(slot0_atoms[i])
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_u16_le(0u16)
+        out.push_u32_le(1u32)
+        i += 1u64
+    }
+    i = 0u64
+    while i < slot1_atoms.len() {
+        out.push_u64_le(slot1_atoms[i])
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_u16_le(0u16)
+        out.push_u32_le(1u32)
+        i += 1u64
+    }
+    // Output (16 B): guaranteed 1x out_key.
+    out.push_u64_le(out_key)
+    out.push_u32_le(1u32)
+    out.push_u16_le(65535u16)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    // Output CSR.
+    out.push_u64_le(out_key)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    // Input CSR.
+    i = 0u64
+    while i < ikn {
+        out.push_u64_le(in_keys[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i <= ikn {
+        out.push_u32_le(i.to_u32())
+        i += 1u64
+    }
+    i = 0u64
+    while i < ikn {
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_compact_alt_probe(raw: [u8]) -> (u16, u16, u64, u64) {
+    let .Ok(v) = MrcpView.open_compact(raw) else {
+        return (0u16, 0u16, 0u64, 0u64)
+    }
+    let c0: u16 = MrcpView.ingredient_alt_count(v, raw, 0u32)
+    let c1: u16 = MrcpView.ingredient_alt_count(v, raw, 1u32)
+    let k0: u64 = match MrcpView.ingredient_alt_at(v, raw, 0u32, 0u16) {
+        .Some(ing) => ing.key_or_tag
+        .None => 0u64
+    }
+    let k1: u64 = match MrcpView.ingredient_alt_at(v, raw, 0u32, 1u16) {
+        .Some(ing) => ing.key_or_tag
+        .None => 0u64
+    }
+    (c0, c1, k0, k1)
+}
+
+test "issue_502_compact_mrc2_preserves_all_slot_alternatives" {
+    let stone: u64 = mrcp_t_hash("minecraft:stone")
+    let dirt: u64 = mrcp_t_hash("minecraft:dirt")
+    let stick: u64 = mrcp_t_hash("minecraft:stick")
+    let torch: u64 = mrcp_t_hash("minecraft:torch")
+    let tags: TagStore = TagStore.new()
+    let solver: AutocraftSolver = AutocraftSolver.default()
+
+    // (a) Compact MRC2: [stone | dirt] + stick -> torch.
+    let blob: Vec<u8> = mrcp_t_build_compact_two_slot([stone, dirt], 0u8, [stick], 1u8, torch)
+    let raw: [u8] = blob.view_of()
+    let (c0, c1, k0, k1) = zero_alloc_compact_alt_probe(raw)
+    assert c0 == 2u16 && c1 == 1u16 && k0 == stone && k1 == dirt
+
+    let .Ok(view) = MrcpView.open_compact(raw) else { assert false; return }
+    assert MrcpView.ingredient_alt_count(view, raw, 2u32) == 0u16
+    assert MrcpView.ingredient_alt_at(view, raw, 0u32, 2u16).is_none()
+    let tiny: [u8; 2] = [0u8, 0u8]
+    assert MrcpView.ingredient_alt_count(view, tiny, 0u32) == 0u16
+    assert MrcpView.ingredient_alt_at(view, tiny, 0u32, 0u16).is_none()
+    // ingredient_at stays compatible and returns the first alternative.
+    let .Some(first) = MrcpView.ingredient_at(view, raw, 0u32) else { assert false; return }
+    assert first.key_or_tag == stone && first.slot_idx == 0u8
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    assert mrcp_load_any_into(raw, mut idx).is_ok()
+    assert idx.ingredients.len() == 3u64
+    assert idx.ingredients[0u64].slot == 0u16
+    assert idx.ingredients[1u64].slot == 0u16
+    assert idx.ingredients[2u64].slot == 1u16
+
+    let uses: Vec<u32> = Vec.new<u32>()
+    assert RecipeIndex.recipes_using(idx, stone, tags, mut uses) == 1u32
+    assert RecipeIndex.recipes_using(idx, dirt, tags, mut uses) == 1u32
+    assert RecipeIndex.recipes_using(idx, stick, tags, mut uses) == 1u32
+
+    // Solver accepts either alternative (not both) and executes cleanly through CraftTask.
+    let p_dirt: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(dirt, 1i64), (stick, 1i64)], torch, 1i64)
+    assert p_dirt.ok
+    assert CraftPlan.reserved_of(p_dirt, dirt) == 1i64
+    assert CraftPlan.reserved_of(p_dirt, stone) == 0i64
+    assert CraftPlan.reserved_of(p_dirt, stick) == 1i64
+    let task: CraftTask = CraftTask.from_plan(p_dirt, torch, 1i64)
+    assert CraftTask.start(mut task)
+    let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    assert CraftTask.step(mut task, idx, mut disp) == 1u32
+    assert task.state == TaskState.Completed
+    assert find_item_count(CraftTask.take_outputs(mut task).view_of(), torch) == 1i64
+
+    // Expanded alternative count respects pool limits and rolls back cleanly.
+    let idx_lim: RecipeIndex = RecipeIndex.new()
+    assert mrcp_load_into_with_limit(view, raw, mut idx_lim, 2u64) is .Err(MrcpError.TableOutOfBounds)
+    assert idx_lim.recipes.len() == 0u64 && idx_lim.ingredients.len() == 0u64
+
+    // Compact slot with MRCP_SLOT_ANY (0xFF) keeps its atoms grouped together without colliding with slot 0.
+    let blob_any: Vec<u8> = mrcp_t_build_compact_two_slot([stone, dirt], MRCP_SLOT_ANY, [stick], 0u8, torch)
+    let idx_any: RecipeIndex = RecipeIndex.new()
+    assert mrcp_load_any_into(blob_any.view_of(), mut idx_any).is_ok()
+    assert idx_any.ingredients[0u64].slot == idx_any.ingredients[1u64].slot
+    assert idx_any.ingredients[0u64].slot != 0u16
+    assert idx_any.ingredients[0u64].slot != INGREDIENT_SLOT_AUTO
+    assert idx_any.ingredients[2u64].slot == 0u16
+    assert AutocraftSolver.plan(solver, idx_any, tags, [(dirt, 1i64), (stick, 1i64)], torch, 1i64).ok
+    assert !AutocraftSolver.plan(solver, idx_any, tags, [(dirt, 1i64)], torch, 1i64).ok
+
+    // Two separate compact slot records sharing slot_idx = 0 stay distinct AND-slots, and
+    // recipes_using deduplicates an item appearing in both slots.
+    let blob_dup: Vec<u8> = mrcp_t_build_compact_two_slot([stone, dirt], 0u8, [stone, stick], 0u8, torch)
+    let idx_dup: RecipeIndex = RecipeIndex.new()
+    assert mrcp_load_any_into(blob_dup.view_of(), mut idx_dup).is_ok()
+    assert idx_dup.ingredients[0u64].slot == idx_dup.ingredients[1u64].slot
+    assert idx_dup.ingredients[2u64].slot == idx_dup.ingredients[3u64].slot
+    assert idx_dup.ingredients[0u64].slot != idx_dup.ingredients[2u64].slot
+    assert RecipeIndex.recipes_using(idx_dup, stone, tags, mut uses) == 1u32
+    assert !AutocraftSolver.plan(solver, idx_dup, tags, [(stone, 1i64)], torch, 1i64).ok
+    assert AutocraftSolver.plan(solver, idx_dup, tags, [(stone, 2i64)], torch, 1i64).ok
+}
+
+test "issue_502_signed_mrcp_preserves_slot_idx_and_or_semantics" {
+    let stone: u64 = mrcp_t_hash("minecraft:stone")
+    let dirt: u64 = mrcp_t_hash("minecraft:dirt")
+    let stick: u64 = mrcp_t_hash("minecraft:stick")
+    let torch: u64 = mrcp_t_hash("minecraft:torch")
+    let bundle: u64 = mrcp_t_hash("test:bundle")
+    let tags: TagStore = TagStore.new()
+    let solver: AutocraftSolver = AutocraftSolver.default()
+
+    // Direct to_ingredient check including MRCP_SLOT_ANY -> INGREDIENT_SLOT_AUTO.
+    let mi_any: MrcpIngredient = MrcpIngredient.from_ingredient(Ingredient.item(stone, 1i64), MRCP_SLOT_ANY, 0u64)
+    assert MrcpIngredient.to_ingredient(mi_any).slot == INGREDIENT_SLOT_AUTO
+    let mi_s2: MrcpIngredient = MrcpIngredient.from_ingredient(Ingredient.item(stone, 1i64), 2u8, 0u64)
+    assert MrcpIngredient.to_ingredient(mi_s2).slot == 2u16
+
+    // (b) Signed MRCP: [stone | dirt] + stick -> torch (via add_recipe_raw), plus a shapeless
+    // AND recipe (MRCP_SLOT_ANY) that must NOT collapse into slot 255.
+    let b: MrcpBuilder = MrcpBuilder.new()
+    let torch_ins: [MrcpIngredient; 3] = [
+        MrcpIngredient.from_ingredient(Ingredient.item(stone, 1i64), 0u8, 0u64),
+        MrcpIngredient.from_ingredient(Ingredient.item(dirt, 1i64), 0u8, 0u64),
+        MrcpIngredient.from_ingredient(Ingredient.item(stick, 1i64), 1u8, 0u64),
+    ]
+    let _: u32 = MrcpBuilder.add_recipe_raw(
+        mut b, 1u32, MRCP_TYPE_SHAPELESS, MRCP_MACHINE_CRAFTING, 0u32, 0i64, 0i16,
+        0u32, 0u64, torch_ins, [Output.guaranteed(torch, 1i64)], "test:torch",
+    )
+    let _: u32 = MrcpBuilder.add_shapeless(
+        mut b, 2u32,
+        [Ingredient.item(stone, 1i64), Ingredient.item(dirt, 1i64)],
+        [Output.guaranteed(bundle, 1i64)],
+        "test:bundle",
+    )
+    let blob: Vec<u8> = MrcpBuilder.finish(move b)
+    let raw: [u8] = blob.view_of()
+    let .Ok(view) = MrcpView.open(raw) else { assert false; return }
+    assert MrcpView.ingredient_alt_count(view, raw, 0u32) == 1u16
+    assert MrcpView.ingredient_alt_at(view, raw, 0u32, 1u16).is_none()
+
+    let .Ok(idx) = mrcp_load(raw) else { assert false; return }
+    let p_stone: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(stone, 1i64), (stick, 1i64)], torch, 1i64)
+    assert p_stone.ok
+    assert CraftPlan.reserved_of(p_stone, stone) == 1i64
+    assert CraftPlan.reserved_of(p_stone, dirt) == 0i64
+    assert CraftPlan.reserved_of(p_stone, stick) == 1i64
+
+    let p_dirt: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(dirt, 1i64), (stick, 1i64)], torch, 1i64)
+    assert p_dirt.ok
+    assert CraftPlan.reserved_of(p_dirt, dirt) == 1i64
+    assert CraftPlan.reserved_of(p_dirt, stone) == 0i64
+
+    let p_both: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags, [(stone, 1i64), (dirt, 1i64), (stick, 1i64)], torch, 1i64,
+    )
+    assert p_both.ok
+    assert CraftPlan.reserved_of(p_both, stone) == 1i64
+    assert CraftPlan.reserved_of(p_both, dirt) == 0i64
+    assert CraftPlan.reserved_of(p_both, stick) == 1i64
+
+    // Shapeless MRCP_SLOT_ANY ingredients stay AND.
+    assert !AutocraftSolver.plan(solver, idx, tags, [(stone, 1i64)], bundle, 1i64).ok
+    assert AutocraftSolver.plan(solver, idx, tags, [(stone, 1i64), (dirt, 1i64)], bundle, 1i64).ok
+
+    // Round-trip through MrcpBuilder.from_recipe_index preserves OR and AND slots.
+    let b2: MrcpBuilder = MrcpBuilder.from_recipe_index(idx)
+    let blob2: Vec<u8> = MrcpBuilder.finish(move b2)
+    let .Ok(idx2) = mrcp_load(blob2.view_of()) else { assert false; return }
+    assert AutocraftSolver.plan(solver, idx2, tags, [(dirt, 1i64), (stick, 1i64)], torch, 1i64).ok
+    assert !AutocraftSolver.plan(solver, idx2, tags, [(stone, 1i64)], bundle, 1i64).ok
+
+    // MrcpBuilder.add_shapeless preserves explicit Ingredient.with_slot alternatives.
+    let b3: MrcpBuilder = MrcpBuilder.new()
+    let _: u32 = MrcpBuilder.add_shapeless(
+        mut b3, 3u32,
+        [
+            Ingredient.item(stone, 1i64).with_slot(0u16),
+            Ingredient.item(dirt, 1i64).with_slot(0u16),
+            Ingredient.item(stick, 1i64).with_slot(1u16),
+        ],
+        [Output.guaranteed(torch, 1i64)],
+        "test:torch_with_slot",
+    )
+    let blob3: Vec<u8> = MrcpBuilder.finish(move b3)
+    let .Ok(idx3) = mrcp_load(blob3.view_of()) else { assert false; return }
+    assert AutocraftSolver.plan(solver, idx3, tags, [(dirt, 1i64), (stick, 1i64)], torch, 1i64).ok
+}
