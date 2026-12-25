@@ -1066,6 +1066,7 @@ public final class HostCoreRuntime {
     private final long startNs;
     private final long eventRingCap;
     private final long cmdRingCap;
+    private final long serverCmdRingCap;
     private final long diagRingCap;
     private volatile OffHeapRegion hostFrame;
     private final Object ringRebindLock = new Object();
@@ -1713,6 +1714,7 @@ public final class HostCoreRuntime {
     private long activeServerCmdTail;
     private int serverCmdDrainDepth;
     private int entityEventHitDepth;
+    private long appliedServerCmds;
     private int entityEventDamageCount;
     private DualSpscRing entityEventCmdRing;
     private long[] entityEventCmdStarts = new long[8];
@@ -1792,7 +1794,6 @@ public final class HostCoreRuntime {
     public static final int MAX_ENTITY_EVENT_DAMAGES_PER_DRAIN = 16;
     /** Diagnostic code emitted when an {@code .EntityEvent}-queued {@code CMD_APPLY_DAMAGE} is dropped. */
     public static final String DIAG_ENTITY_EVENT_DAMAGE_LIMIT = "ENTITY_EVENT_DAMAGE_LIMIT";
-    private static final int MAX_ENTITY_EVENT_CMD_RANGES = 1024;
     /** {@code EventContext.flags} bit 7 marking a finish-using-item {@link HostAbi#HOOK_ITEM_ACTION}. */
     public static final int EV_FLAG_ITEM_FINISH_USE = 1 << 7;
     /** {@code EventContext.flags} bit 8 marking an on-use-tick {@link HostAbi#HOOK_ITEM_ACTION}. */
@@ -2088,7 +2089,7 @@ public final class HostCoreRuntime {
         }
     };
 
-    /** Creates a runtime with default ring sizes (64 KiB event/cmd, 16 KiB diag) and a new {@link HostDiagRing}. */
+    /** Creates a runtime with default ring sizes (64 KiB event/client cmd, 8 MiB server cmd, 16 KiB diag) and a new {@link HostDiagRing}. */
     public HostCoreRuntime(
         NativeBackend backend,
         Path gameDir,
@@ -2106,8 +2107,28 @@ public final class HostCoreRuntime {
             dedicatedServer,
             DualSpscRing.DualDomainRings.DEFAULT_EVENT_CAP,
             DualSpscRing.DualDomainRings.DEFAULT_CMD_CAP,
+            DualSpscRing.DualDomainRings.DEFAULT_SERVER_CMD_CAP,
             DualSpscRing.DualDomainRings.DEFAULT_DIAG_CAP,
             new HostDiagRing()
+        );
+    }
+
+    /** Creates a runtime with explicit ring capacities, {@code cmdRingCap} for both command rings, and diagnostic ring. */
+    public HostCoreRuntime(
+        NativeBackend backend,
+        Path gameDir,
+        int mcVersion,
+        boolean headless,
+        boolean agentEnabled,
+        boolean dedicatedServer,
+        long eventRingCap,
+        long cmdRingCap,
+        long diagRingCap,
+        HostDiagRing diagRing
+    ) {
+        this(
+            backend, gameDir, mcVersion, headless, agentEnabled, dedicatedServer,
+            eventRingCap, cmdRingCap, cmdRingCap, diagRingCap, diagRing
         );
     }
 
@@ -2121,6 +2142,7 @@ public final class HostCoreRuntime {
         boolean dedicatedServer,
         long eventRingCap,
         long cmdRingCap,
+        long serverCmdRingCap,
         long diagRingCap,
         HostDiagRing diagRing
     ) {
@@ -2140,9 +2162,12 @@ public final class HostCoreRuntime {
 
         this.eventRingCap = eventRingCap;
         this.cmdRingCap = cmdRingCap;
+        this.serverCmdRingCap = serverCmdRingCap;
         this.diagRingCap = diagRingCap;
         this.hostFrame = backend.allocAligned(HostAbi.HOST_FRAME_BYTES, HostAbi.ALIGNMENT);
-        this.rings = DualSpscRing.DualDomainRings.allocate(backend, eventRingCap, cmdRingCap, diagRingCap);
+        this.rings = DualSpscRing.DualDomainRings.allocate(
+            backend, eventRingCap, cmdRingCap, serverCmdRingCap, diagRingCap
+        );
         this.queryBuf = backend.allocAligned(4096L, HostAbi.ALIGNMENT);
         this.offHeapAddressesReady =
             this.hostFrame.address() != 0L
@@ -2500,7 +2525,7 @@ public final class HostCoreRuntime {
         DualSpscRing.DualDomainRings curRings = this.rings;
         if (hasZeroRingAddress(curRings)) {
             DualSpscRing.DualDomainRings freshRings = DualSpscRing.DualDomainRings.allocate(
-                backend, eventRingCap, cmdRingCap, diagRingCap
+                backend, eventRingCap, cmdRingCap, serverCmdRingCap, diagRingCap
             );
             if (!hasZeroRingAddress(freshRings)) {
                 synchronized (ringRebindLock) {
@@ -6644,7 +6669,7 @@ public final class HostCoreRuntime {
      * {@link #onWorldUnload()}).
      */
     public void onServerStop() {
-        stopServerInternal(true, null, true);
+        onServerStop(null, true);
     }
 
     /**
@@ -6652,16 +6677,17 @@ public final class HostCoreRuntime {
      * once, then clears {@code world_dir} and all world-scoped host state on full server stop.
      */
     public void onServerStop(Path targetWorldDir) {
-        stopServerInternal(true, targetWorldDir, true);
+        onServerStop(targetWorldDir, true);
     }
 
     /**
      * Clears {@code world_dir} and all world-scoped host state on full server stop, optionally
      * flushing {@code HOOK_WORLD_SAVE} first when {@code saveAllChunks} did not already save
-     * during shutdown.
+     * during shutdown. Server commands that still wait are dropped.
      */
     public void onServerStop(Path targetWorldDir, boolean flushSave) {
         stopServerInternal(true, targetWorldDir, flushSave);
+        discardServerCommands();
     }
 
     /**
@@ -8335,24 +8361,18 @@ public final class HostCoreRuntime {
             entityEventCmdCount--;
         }
         if (entityEventCmdCount == cap) {
-            if (cap < MAX_ENTITY_EVENT_CMD_RANGES) {
-                int newCap = cap << 1;
-                long[] nextStarts = new long[newCap];
-                long[] nextEnds = new long[newCap];
-                for (int i = 0; i < entityEventCmdCount; i++) {
-                    int idx = (entityEventCmdHead + i) & mask;
-                    nextStarts[i] = entityEventCmdStarts[idx];
-                    nextEnds[i] = entityEventCmdEnds[idx];
-                }
-                entityEventCmdStarts = nextStarts;
-                entityEventCmdEnds = nextEnds;
-                entityEventCmdHead = 0;
-                mask = newCap - 1;
-            } else {
-                int last = (entityEventCmdHead + entityEventCmdCount - 1) & mask;
-                entityEventCmdEnds[last] = end;
-                return;
+            int newCap = cap << 1;
+            long[] nextStarts = new long[newCap];
+            long[] nextEnds = new long[newCap];
+            for (int i = 0; i < entityEventCmdCount; i++) {
+                int idx = (entityEventCmdHead + i) & mask;
+                nextStarts[i] = entityEventCmdStarts[idx];
+                nextEnds[i] = entityEventCmdEnds[idx];
             }
+            entityEventCmdStarts = nextStarts;
+            entityEventCmdEnds = nextEnds;
+            entityEventCmdHead = 0;
+            mask = newCap - 1;
         }
         int ins = (entityEventCmdHead + entityEventCmdCount) & mask;
         entityEventCmdStarts[ins] = start;
@@ -9524,6 +9544,9 @@ public final class HostCoreRuntime {
     /**
      * Drains pending commands from {@code rings.serverCmd} in strict FIFO order (server thread only).
      *
+     * <p>Applies everything issued before the call. Of the commands issued meanwhile it applies up to
+     * {@link #MAX_DRAIN_PER_CALL}, and the rest stays queued for the next call.
+     *
      * <p>Re-entrant calls (for example from {@link #dispatchCommandExec} fired by the {@code HEAD}
      * hook of {@code Commands.performCommand} while handling {@link HostAbi#CMD_EXEC}, or
      * from {@code onWorldSave} during {@code save-all}) return {@code 0} immediately so the active
@@ -9552,8 +9575,10 @@ public final class HostCoreRuntime {
             }
         }
         boolean drainedToEmpty = false;
+        long issuedUntil = rings.serverCmd.head();
+        int issuedMeanwhile = 0;
         try {
-            while (processed < MAX_DRAIN_PER_CALL) {
+            while (issuedMeanwhile < MAX_DRAIN_PER_CALL) {
                 DualSpscRing cmdRing = rings.serverCmd;
                 if (batchMetaPoisonCarryOver && batchMetaPoisonRing != cmdRing) {
                     clearBatchMetaPoison();
@@ -9591,6 +9616,9 @@ public final class HostCoreRuntime {
                         break;
                     }
                     fromEntityEvent = consumeEntityEventCmdRange(cmdRing, recTail);
+                }
+                if (recTail - issuedUntil >= 0L) {
+                    issuedMeanwhile++;
                 }
                 processed++;
                 activeServerCmdRing = cmdRing;
@@ -9637,6 +9665,36 @@ public final class HostCoreRuntime {
             }
         }
         return processed;
+    }
+
+    /** Returns {@code true} while {@link #drainServerCommands} applies commands or a hit holds them back. */
+    public boolean isDrainingServerCommands() {
+        return serverCmdDrainDepth > 0 || entityEventHitDepth > 0;
+    }
+
+    /** Returns how many server commands this runtime has applied so far. */
+    public long appliedServerCommands() {
+        return appliedServerCmds;
+    }
+
+    private void discardServerCommands() {
+        if (shutdownDone) {
+            return;
+        }
+        DualSpscRing ring = rings.serverCmd;
+        int dropped = deferredServerCmds.size();
+        this.pendingClearServerCmdAux = false;
+        deferredServerCmds.clear();
+        pendingSlotSnapshots.clear();
+        while (ring.peekLength() >= 0 && ring.tryPop() != null) {
+            dropped++;
+        }
+        clearEntityEventCmdRanges();
+        clearBatchMetaPoison();
+        if (dropped > 0) {
+            diagRing.warn("SERVER_CMDS_DROPPED",
+                "Dropped " + dropped + " server command(s) that were still waiting when the server stopped");
+        }
     }
 
     private void clearBatchMetaPoison() {
@@ -9720,6 +9778,7 @@ public final class HostCoreRuntime {
     }
 
     private void dispatchServerCommandRecord(byte[] buf, int len, boolean fromEntityEvent) {
+        appliedServerCmds++;
         if (len < HostAbi.CMD_HEADER_BYTES) {
             if (len < 2 || readU16Le(buf, 0) == HostAbi.CMD_COMPONENT_INTERN) {
                 poisonAllBatchMetaIds();
@@ -13056,7 +13115,7 @@ public final class HostCoreRuntime {
             deferredServerCmds.addLast(new DeferredServerCmd(buf, len, fromEe, cmdRing, recTail));
         }
         java.util.ArrayList<DeferredServerCmd> batch = new java.util.ArrayList<>();
-        while (batch.size() < MAX_DRAIN_PER_CALL && (postHead - cmdRing.tail()) > 0L) {
+        while ((postHead - cmdRing.tail()) > 0L) {
             int peek = cmdRing.peekLength();
             if (peek < 0) {
                 break;

@@ -6007,6 +6007,7 @@ priv fn flush_bridge_outputs(
     }
 
     queue_denial_logs(mut b_sl37[0u64])
+    rt_log_lost_blocks(mut b_sl37[0u64])
     let logs_diag_hint: u64 = b_sl37[0u64].diag_ring_addr
     let logs: Vec<PendingLog> = std.mem.replace<Vec<PendingLog>>(mut b_sl37[0u64].pending_logs, Vec.new<PendingLog>())
     rt_flush_pending_dev_events_from_bridge(mut core, mut b_sl37[0u64])

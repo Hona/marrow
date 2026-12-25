@@ -1203,6 +1203,8 @@ pub struct HostBridge {
     pub redstone_action_ring_len: u64
     /// Cached raw `CFG_REDSTONE_ACTION_RING` descriptor matching `(redstone_action_ring_addr, redstone_action_ring_len)`.
     pub redstone_action_ring_cfg: str
+    /// Blocks that found no room in the server command ring since the last hook: mod, `marrow` call, count.
+    pub lost_blocks: Vec<(str, str, u64)>
     /// Bounded FIFO queue of `MRS1` redstone actions awaiting flush to `CFG_REDSTONE_ACTION_RING`.
     pub pending_redstone_actions: Vec<PendingRedstoneAction>
     /// Distinct `(dim, x, y, z)` positions already sent an `RT_REDSTONE_OP_WATCH` subscription.
@@ -2144,6 +2146,7 @@ pub fn HostBridge.new() -> HostBridge {
         redstone_action_ring_addr: 0u64,
         redstone_action_ring_len: 0u64,
         redstone_action_ring_cfg: "",
+        lost_blocks: Vec.new<(str, str, u64)>(),
         pending_redstone_actions: Vec.new<PendingRedstoneAction>(),
         redstone_watched: world_mirror.RedstoneOverrides.with_capacity(4u64),
         redstone_watch_order: Vec.new<(i32, i32, i32, i32)>(),

@@ -21,6 +21,10 @@ priv const RT_PACK_XZ_MAX_F64: f64 = 33554431.0f64
 priv const RT_PACK_Y_MIN_F64: f64 = -2048.0f64
 priv const RT_PACK_Y_MAX_F64: f64 = 2047.0f64
 priv const RT_FILL_BATCH_MAX: u64 = 256u64
+priv const RT_FILL_BATCH_HEADER_BYTES: u64 = DUAL_RING_PREFIX_BYTES + wire.CMD_HEADER_BYTES + 16u64
+priv const RT_SET_BLOCK_BYTES: u64 = DUAL_RING_PREFIX_BYTES + wire.CMD_HEADER_BYTES + 20u64
+priv const RT_FILL_BATCH_BYTES: u64 = RT_FILL_BATCH_HEADER_BYTES + RT_FILL_BATCH_MAX * 16u64
+priv const RT_BLOCK_WRITES_MAX_BYTES: u64 = RT_MAX_FILL_BLOCKS.to_u64() / RT_FILL_BATCH_MAX * RT_FILL_BATCH_BYTES + 36_864u64
 priv const RT_MRCP_MAGIC: u32 = 0x5043524Du32
 
 priv fn rt_clamp_i64_abs_pos(v: i64) -> i64 {
@@ -747,7 +751,54 @@ priv fn rtw_is_loaded(b: HostBridge, dim: i32, cx: i32, cz: i32) -> bool {
     }
 }
 
+priv fn rt_block_write_room(b: HostBridge) -> u64 needs { sys.SysC } {
+    if !b.ring_routes.is_dual || b.sim_cmd_mode != SIM_CMD_LIVE {
+        return std.u64.MAX
+    }
+    let ring: u64 = b.ring_routes.server_cmd
+    let max: u64 = std.num.min<u64>(dual_ring_cap(ring), RT_BLOCK_WRITES_MAX_BYTES)
+    std.u64.saturating_sub(max, u64_wrap_sub(dual_ring_head(ring), dual_ring_tail(ring)))
+}
+
+priv fn rt_fill_room(b: HostBridge) -> i64 needs { sys.SysC } {
+    let room: u64 = rt_block_write_room(b)
+    let rest: u64 = std.u64.saturating_sub(room % RT_FILL_BATCH_BYTES, RT_FILL_BATCH_HEADER_BYTES) / 16u64
+    std.num.min<i64>((room / RT_FILL_BATCH_BYTES * RT_FILL_BATCH_MAX + rest).to_i64(), RT_MAX_FILL_BLOCKS)
+}
+
+priv fn rt_note_lost_blocks(mut b: HostBridge, call: str, count: u64) needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return
+    }
+    if dual_ring_hdr_valid_addr(b.ring_routes.server_cmd) {
+        dual_ring_inc_dropped(b.ring_routes.server_cmd)
+    }
+    for i in 0u64..b.lost_blocks.len() {
+        if b.lost_blocks[i].0 == b.active_mod_id && b.lost_blocks[i].1 == call {
+            b.lost_blocks[i].2 = std.u64.saturating_add(b.lost_blocks[i].2, count)
+            return
+        }
+    }
+    b.lost_blocks.push((b.active_mod_id.clone(), call.clone(), count))
+}
+
+priv fn rt_log_lost_blocks(mut b: HostBridge) {
+    for i in 0u64..b.lost_blocks.len() {
+        b.pending_logs.push(PendingLog {
+            level: DIAG_SEV_ERROR,
+            mod_id: b.lost_blocks[i].0.clone(),
+            msg: "${b.lost_blocks[i].1} lost ${b.lost_blocks[i].2} blocks. One fill_box places up to $RT_MAX_FILL_BLOCKS, and block writes stop once ${RT_BLOCK_WRITES_MAX_BYTES / 1024u64} KiB of server commands wait.",
+            diag_emitted: false,
+        })
+    }
+    b.lost_blocks.clear()
+}
+
 priv fn rtw_set_block(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, state_id: u32) needs { sys.SysC } {
+    if rt_block_write_room(b) < RT_SET_BLOCK_BYTES {
+        rt_note_lost_blocks(mut b, "set_block", 1u64)
+        return
+    }
     if rt_bridge_uses_live_world(b) {
         let mode: u8 = b.sim_cmd_mode
         let old_state: u32 = if mode != SIM_CMD_LIVE {
@@ -809,6 +860,7 @@ priv fn rtw_fill_box(
     } else {
         Vec.new<marrow.BlockEdit>()
     }
+    let room: i64 = rt_fill_room(b)
     let written: i64 = 0i64
     let yy: i64 = ly
     while yy <= hy {
@@ -816,8 +868,11 @@ priv fn rtw_fill_box(
         while zz <= hz {
             let xx: i64 = lx
             while xx <= hx {
-                if written >= RT_MAX_FILL_BLOCKS {
+                if written >= room {
                     flush_block_batch_bridge(b, dim, mut batch)
+                    let layer: u64 = std.u64.saturating_mul((hx - lx + 1i64).to_u64(), (hz - lz + 1i64).to_u64())
+                    let asked: u64 = std.u64.saturating_mul(layer, (hy - ly + 1i64).to_u64())
+                    rt_note_lost_blocks(mut b, "fill_box", asked - written.to_u64())
                     return
                 }
                 let xi: i32 = xx.to_i32()
