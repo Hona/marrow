@@ -135,6 +135,10 @@ priv fn is_data_ns_function_dir(dir_prefix: [u8]) -> bool {
     is_strict_ns_subdir(dir_prefix, "data/", "/function/")
 }
 
+priv fn is_data_ns_marrow_worldgen_dir(dir_prefix: [u8]) -> bool {
+    is_strict_ns_subdir(dir_prefix, "data/", "/marrow_worldgen/")
+}
+
 priv fn is_plain_asset_data_ext(base: [u8]) -> bool {
     has_nonempty_ext_ci(base, ".bin")
         || has_nonempty_ext_ci(base, ".dat")
@@ -656,8 +660,12 @@ priv fn classify_asset_entry_path(name: [u8]) -> Option<AssetPathReject> {
         return .Some(.McfunctionOutsideFunctionDir)
     }
     if is_plain_asset_data_ext(base) {
-        // Restrict raw/tabular read_asset data files strictly to assets/<ns>/data/.
+        // Restrict raw/tabular read_asset data files to assets/<ns>/data/, and allow
+        // raw .bin worldgen grids (marrow:grid) under data/<ns>/marrow_worldgen/.
         if is_asset_ns_data_dir(dir_prefix) {
+            return .None
+        }
+        if has_nonempty_ext_ci(base, ".bin") && is_data_ns_marrow_worldgen_dir(dir_prefix) {
             return .None
         }
         return .Some(.PlainDataOutsideDataDir)
@@ -674,7 +682,7 @@ pub fn asset_entry_path_error(name: [u8]) -> Option<str> {
     let .Some(reject) = classify_asset_entry_path(name) else {
         return .None
     }
-    let allowed_hint: str = "allowed: .png, .mcmeta, .json, .ogg, .md, .txt, .lang, .fsh, .vsh, .glsl, license/notice files, .obj/.mtl under assets/<ns>/models/, .bin/.dat/.csv/.tsv under assets/<ns>/data/, .nbt under data/<ns>/structure/, .mcfunction under data/<ns>/function/"
+    let allowed_hint: str = "allowed: .png, .mcmeta, .json, .ogg, .md, .txt, .lang, .fsh, .vsh, .glsl, license/notice files, .obj/.mtl under assets/<ns>/models/, .bin/.dat/.csv/.tsv under assets/<ns>/data/, .bin under data/<ns>/marrow_worldgen/, .nbt under data/<ns>/structure/, .mcfunction under data/<ns>/function/"
     let msg: str = match reject {
         .Unsafe { kind } => format_unsafe_path_reason(kind),
         .ForbiddenBinary => "forbidden precompiled binary extension (source-only policy: .dll, .so, .dylib, .exe, .class, .jar, .wasm)",
@@ -685,7 +693,7 @@ pub fn asset_entry_path_error(name: [u8]) -> Option<str> {
         .ModelOutsideModelsDir => ".obj and .mtl files are only allowed under assets/<ns>/models/",
         .NbtOutsideStructureDir => ".nbt files are only allowed under data/<ns>/structure/",
         .McfunctionOutsideFunctionDir => ".mcfunction files are only allowed under data/<ns>/function/ (lowercase namespace [a-z0-9_.-]+)",
-        .PlainDataOutsideDataDir => ".bin, .dat, .csv, and .tsv files are only allowed under assets/<ns>/data/ (lowercase namespace [a-z0-9_.-]+)",
+        .PlainDataOutsideDataDir => ".bin, .dat, .csv, and .tsv files are only allowed under assets/<ns>/data/ (and .bin worldgen grids under data/<ns>/marrow_worldgen/; lowercase namespace [a-z0-9_.-]+)",
         .DisallowedExtension => {
             let bstart: u64 = basename_start(name)
             let base: [u8] = name[bstart..name.len()]
@@ -739,7 +747,9 @@ priv fn marrow_entry_path_error(name: [u8]) -> str {
 /// Permits `.png`, `.mcmeta`, `.json`, `.ogg`, `.md`, `.txt`, `.lang`, `.fsh`,
 /// `.vsh`, and `.glsl` files, Wavefront `.obj`/`.mtl` 3D models strictly under
 /// `assets/<ns>/models/`, plain data files (`.bin`, `.dat`, `.csv`, `.tsv`) strictly
-/// under `assets/<ns>/data/` (lowercase namespace `[a-z0-9_.-]+`), vanilla structure
+/// under `assets/<ns>/data/` (lowercase namespace `[a-z0-9_.-]+`), raw `.bin`
+/// worldgen grids strictly under `data/<ns>/marrow_worldgen/` (lowercase namespace
+/// `[a-z0-9_.-]+`), vanilla structure
 /// `.nbt` templates strictly under `data/<ns>/structure/`, datapack `.mcfunction`
 /// files strictly under `data/<ns>/function/` (lowercase namespace `[a-z0-9_.-]+`),
 /// and extensionless or `.md`/`.txt` license/notice files (`LICENSE*`, `NOTICE*`,

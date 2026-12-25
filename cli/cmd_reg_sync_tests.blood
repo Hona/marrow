@@ -1330,6 +1330,15 @@ test "reg_sync_source_archive_security_and_extraction" {
         .Ok { .. } => assert false,
         .Err { error } => assert error.contains("data/demo_src/function/bad.mcfunction") && error.contains("UTF-8"),
     }
+    // Data-only .clot VFS allows raw non-UTF-8 .bin grids under data/<ns>/marrow_worldgen/ and rejects .dat there.
+    let cb_ok_grid: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_ok_grid.add_asset("data/demo_src/marrow_worldgen/world/heights.bin", [0x00u8, 0xFFu8, 0x80u8, 0x7Fu8])
+    let clot_ok_grid: Vec<u8> = pack.ClotBuilder.finish(move cb_ok_grid)
+    assert sync_verify_data_vfs(clot_ok_grid.view_of()) == .Ok(1u64)
+    let cb_bad_grid: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_bad_grid.add_asset("data/demo_src/marrow_worldgen/world/heights.dat", [0x01u8, 0x02u8])
+    let clot_bad_grid: Vec<u8> = pack.ClotBuilder.finish(move cb_bad_grid)
+    assert sync_verify_data_vfs(clot_bad_grid.view_of()) is .Err
 
     // Extraction rewrites package.blood to synthesized clean output and rejects collisions.
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {

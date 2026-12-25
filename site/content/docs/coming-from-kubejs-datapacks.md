@@ -16,6 +16,7 @@ Modpack authors reach for KubeJS and datapacks because they want fast edits with
 | data/\<ns>/recipes/\*.json | `RecipeIndex.add_simple` / `add_recipe` | Supports shaped, shapeless, smelting, processing, smithing, and brewing. |
 | data/\<ns>/tags/ & data/c/tags/ | `craft.TagStore` + `content.id_hash` | Cycle-safe nested subtags using the `#c:` convention; JSON also supported in `VirtualPack`. |
 | data/\<ns>/loot_table/\*.json | `content.LootTable` + `LootEntry` | Deterministic SplitMix64 rolls with Fortune, Silk Touch, and basis-point chances. |
+| Nested `interval_select` height/biome JSON | `marrow:grid` + `data/<ns>/marrow_worldgen/*.bin` | Compact, immutable `u8` / `i16_le` 2D density function; see [Biomes & ores](first-worldgen.md#grid). |
 | /reload stalls | `marrow dev` (fast native reload) | Rebuilds and swaps only the changed mod without freezing the server. |
 | Manual testing in-game | `marrow test` | Assert tags, recipes, and 1,000 deterministic loot rolls before launching. |
 

@@ -4,7 +4,13 @@ import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.VirtualPackV2;
 import com.marrow.hostcore.Xxh64;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 import com.mojang.datafixers.util.Pair;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.JsonOps;
 import com.mojang.serialization.Lifecycle;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -18,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -25,6 +32,7 @@ import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.RegistrationInfo;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.RegistrySynchronization;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
@@ -38,7 +46,16 @@ import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.server.packs.resources.IoSupplier;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
 import net.minecraft.server.packs.resources.Resource;
+import net.minecraft.util.Interval;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
+import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
+import net.minecraft.world.level.levelgen.densityfunction.DensityFunctionCompiler;
+import net.minecraft.world.level.levelgen.densityfunction.DensityFunctions;
+import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+import net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule;
+import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece;
@@ -108,6 +125,8 @@ public final class Mc264WorldgenAdditionsTest {
                 testMultiModPoolAndProcessorAdditions();
                 testGroupCapFilteringFixedZeroAndRanged();
                 testExtraDataLayerConfiguredFeatureRemap();
+                testGridDensityFunctionSamplingAndRange();
+                testGridDensityFunctionValidationErrors();
             } catch (IOException e) {
                 throw new AssertionError("Unexpected IOException", e);
             } finally {
@@ -367,6 +386,403 @@ public final class Mc264WorldgenAdditionsTest {
                 check(placed.containsKey(orePlacedId) && !placed.containsKey(danglingId),
                     "stacked ResourceManager keeps valid placed_feature and drops dangling placed_feature");
             }
+        }
+
+        private static void testGridDensityFunctionSamplingAndRange() throws IOException {
+            // Confirm DENSITY_FUNCTION_TYPE and DENSITY_FUNCTION are server-only (not synced to clients).
+            check(!RegistrySynchronization.isNetworkable(Registries.DENSITY_FUNCTION_TYPE),
+                "DENSITY_FUNCTION_TYPE is not networkable");
+            check(!RegistrySynchronization.isNetworkable(Registries.DENSITY_FUNCTION),
+                "DENSITY_FUNCTION is not networkable");
+
+            // 3x2 u8 row-major grid:
+            //   z=0: [0, 127, 128]
+            //   z=1: [255, 10, 42]
+            byte[] u8Grid = new byte[] { 0, 127, (byte) 128, (byte) 255, 10, 42 };
+            // 3x2 i16_le row-major grid (explicit little-endian bytes, incl. negative & extremes):
+            //   z=0: [-32768, -64, -1]
+            //   z=1: [0, 320, 32767]
+            byte[] i16Grid = new byte[] {
+                0x00, (byte) 0x80, // -32768 (0x8000 LE)
+                (byte) 0xC0, (byte) 0xFF, // -64 (0xFFC0 LE)
+                (byte) 0xFF, (byte) 0xFF, // -1 (0xFFFF LE)
+                0x00, 0x00, // 0
+                0x40, 0x01, // 320 (0x0140 LE; would be 16385 if misread as BE)
+                (byte) 0xFF, 0x7F  // 32767 (0x7FFF LE)
+            };
+            // 2x1 u8 grid for scale/offset/range tests: [10, 20].
+            byte[] smallU8 = new byte[] { 10, 20 };
+            // 2x1 u8 grid for extra-layer override test.
+            byte[] layer0Bin = new byte[] { 1, 2 };
+            byte[] layer1Bin = new byte[] { 99, 100 };
+            String dfJson = "{\"type\":\"marrow:grid\",\"file\":\"mymod:world/u8.bin\",\"width\":3,\"height\":2}";
+
+            VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            mountBinaryEntries(vp, 0, List.of(
+                Map.entry("data/mymod/marrow_worldgen/world/u8.bin", u8Grid),
+                Map.entry("data/mymod/marrow_worldgen/world/i16.bin", i16Grid),
+                Map.entry("data/mymod/marrow_worldgen/small.bin", smallU8),
+                Map.entry("data/mymod/marrow_worldgen/empty.bin", new byte[0]),
+                Map.entry("data/mymod/marrow_worldgen/layered.bin", layer0Bin),
+                Map.entry("marrow_layers/1/data/mymod/marrow_worldgen/layered.bin", layer1Bin),
+                Map.entry("data/mymod/marrow_worldgen/pool_additions.json", "{\"entries\":[]}".getBytes(StandardCharsets.UTF_8)),
+                Map.entry("data/mymod/worldgen/density_function/heights.json", dfJson.getBytes(StandardCharsets.UTF_8))
+            ));
+            MarrowPackResources.syncRuntimeRegistries(vp);
+
+            // MarrowPackResources serves the density_function JSON and keeps .bin out of worldgen/ listings.
+            PackLocationInfo loc = new PackLocationInfo(
+                MarrowPackResources.PACK_ID, Component.literal("Marrow"), PackSource.BUILT_IN, Optional.empty());
+            try (MultiPackResourceManager rm = new MultiPackResourceManager(
+                PackType.SERVER_DATA, List.of(new MarrowPackResources(loc, vp, 0)))) {
+                Identifier heightsId = Identifier.fromNamespaceAndPath("mymod", "worldgen/density_function/heights.json");
+                check(rm.getResource(heightsId).isPresent(), "MarrowPackResources serves marrow:grid density_function JSON");
+                Map<Identifier, Resource> wgAll = rm.listResources("worldgen", id -> true);
+                check(wgAll.containsKey(heightsId), "worldgen listing contains heights.json");
+                check(wgAll.keySet().stream().noneMatch(id -> id.getPath().endsWith(".bin")),
+                    "worldgen listing excludes marrow_worldgen .bin files");
+            }
+
+            Codec<MarrowGridDensityFunction> codec = MarrowGridDensityFunction.mapCodec(() -> vp).codec();
+            SamplerContext ctx = SamplerContext.EMPTY_UNCACHED;
+
+            // 1. Default u8 grid: origin [0, 0], cell 1, outside 0.0, scale 1.0, offset 0.0.
+            MarrowGridDensityFunction u8 = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:world/u8.bin\",\"width\":3,\"height\":2}"
+            )).getOrThrow();
+            check(u8.format() == MarrowGridDensityFunction.Format.U8, "default format is u8");
+            check(u8.cell() == 1 && u8.originX() == 0 && u8.originZ() == 0, "default cell/origin");
+            check(u8.outside() == 0.0 && u8.scale() == 1.0 && u8.offset() == 0.0, "default outside/scale/offset");
+            check(u8.domainAxes() == (DensityFunction.AXIS_X | DensityFunction.AXIS_Z), "domainAxes is AXIS_X | AXIS_Z");
+            check(u8.rewriteChildren(fn -> fn) == u8, "rewriteChildren returns this");
+            check(u8.compileSampler(null) == u8, "compileSampler returns immutable this without allocating");
+            check(u8.codec() == MarrowGridDensityFunction.MAP_CODEC, "codec() returns registered MAP_CODEC");
+            check(u8.range().equals(Interval.of(0.0f, 255.0f)), "u8 range is [0, 255], got " + u8.range());
+
+            check(u8.sampleValue(ctx, 0, 0, 0) == 0.0f, "u8 (0,0)=0");
+            check(u8.sampleValue(ctx, 1, 0, 0) == 127.0f, "u8 (1,0)=127");
+            check(u8.sampleValue(ctx, 2, 0, 0) == 128.0f, "u8 (2,0)=128 (unsigned)");
+            check(u8.sampleValue(ctx, 0, 0, 1) == 255.0f, "u8 (0,1)=255 (unsigned)");
+            check(u8.sampleValue(ctx, 1, 0, 1) == 10.0f, "u8 (1,1)=10");
+            check(u8.sampleValue(ctx, 2, 0, 1) == 42.0f, "u8 (2,1)=42");
+
+            // No off-by-one at -1 and outside on all 4 edges (with cell=4, origin=[0,0]).
+            MarrowGridDensityFunction u8Cell4 = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:world/u8.bin\",\"width\":3,\"height\":2,\"cell\":4,\"outside\":-7.5}"
+            )).getOrThrow();
+            check(u8Cell4.sampleValue(ctx, -1, 0, 0) == -7.5f, "west edge x=-1 is outside (no off-by-one)");
+            check(u8Cell4.sampleValue(ctx, 0, 0, -1) == -7.5f, "north edge z=-1 is outside (no off-by-one)");
+            check(u8Cell4.sampleValue(ctx, 12, 0, 0) == -7.5f, "east edge x=12 is outside");
+            check(u8Cell4.sampleValue(ctx, 0, 0, 8) == -7.5f, "south edge z=8 is outside");
+            check(u8Cell4.sampleValue(ctx, 11, 0, 7) == 42.0f, "in-bounds corner (11,7)=42");
+            check(u8Cell4.sampleValue(ctx, 3, 0, 3) == 0.0f, "cell (0,0) spans 0..3");
+            check(u8Cell4.sampleValue(ctx, 4, 0, 3) == 127.0f, "cell (1,0) starts at x=4");
+            check(u8Cell4.sampleValue(ctx, 0, 0, 4) == 255.0f, "cell (0,1) starts at z=4");
+            check(u8Cell4.range().equals(Interval.of(-7.5f, 255.0f)), "range includes negative outside");
+
+            // 2. i16_le with negative origin [-8, -4], cell 4 -> X in [-8, 4), Z in [-4, 4).
+            MarrowGridDensityFunction i16 = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:world/i16.bin\",\"width\":3,\"height\":2,\"format\":\"i16_le\","
+                    + "\"cell\":4,\"origin\":[-8,-4],\"outside\":-999.0}"
+            )).getOrThrow();
+            check(i16.range().equals(Interval.of(-32768.0f, 32767.0f)), "i16_le range, got " + i16.range());
+            // All 4 edges outside.
+            check(i16.sampleValue(ctx, -9, 64, -4) == -999.0f, "i16 west edge x=-9 outside");
+            check(i16.sampleValue(ctx, 4, 64, -4) == -999.0f, "i16 east edge x=4 outside");
+            check(i16.sampleValue(ctx, -8, 64, -5) == -999.0f, "i16 north edge z=-5 outside");
+            check(i16.sampleValue(ctx, -8, 64, 4) == -999.0f, "i16 south edge z=4 outside");
+            // Cell boundaries across negative coords and -1 -> 0 transition.
+            check(i16.sampleValue(ctx, -8, 0, -4) == -32768.0f, "i16 (-8,-4)=-32768");
+            check(i16.sampleValue(ctx, -5, 0, -1) == -32768.0f, "i16 (-5,-1)=-32768");
+            check(i16.sampleValue(ctx, -4, 0, -1) == -64.0f, "i16 (-4,-1)=-64");
+            check(i16.sampleValue(ctx, -1, 0, -1) == -64.0f, "i16 (-1,-1)=-64 (no off-by-one at -1)");
+            check(i16.sampleValue(ctx, 0, 0, -1) == -1.0f, "i16 (0,-1)=-1");
+            check(i16.sampleValue(ctx, 3, 0, -4) == -1.0f, "i16 (3,-4)=-1");
+            check(i16.sampleValue(ctx, -8, 0, 0) == 0.0f, "i16 (-8,0)=0");
+            check(i16.sampleValue(ctx, -1, 0, 0) == 320.0f, "i16 (-1,0)=320 (LE check)");
+            check(i16.sampleValue(ctx, 0, 0, 3) == 32767.0f, "i16 (0,3)=32767");
+            check(i16.sampleValue(ctx, 3, 0, 3) == 32767.0f, "i16 (3,3)=32767");
+
+            // Y-independence across full int range.
+            for (int y : new int[] { Integer.MIN_VALUE, -64, -1, 0, 64, 319, Integer.MAX_VALUE }) {
+                check(i16.sampleValue(ctx, -1, y, 0) == 320.0f, "y-independent at y=" + y);
+                check(i16.sampleValue(ctx, -9, y, 0) == -999.0f, "outside y-independent at y=" + y);
+            }
+
+            // Extreme int origins (no 32-bit subtraction overflow).
+            MarrowGridDensityFunction maxOrig = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"origin\":[2147483647,2147483647],\"outside\":-1}"
+            )).getOrThrow();
+            check(maxOrig.sampleValue(ctx, Integer.MIN_VALUE, 0, Integer.MAX_VALUE) == -1.0f,
+                "MIN_VALUE - MAX_VALUE does not overflow into bounds");
+            check(maxOrig.sampleValue(ctx, Integer.MAX_VALUE, 0, Integer.MAX_VALUE) == 10.0f,
+                "MAX_VALUE matches origin MAX_VALUE");
+            MarrowGridDensityFunction minOrig = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"origin\":[-2147483648,-2147483648],\"outside\":-1}"
+            )).getOrThrow();
+            check(minOrig.sampleValue(ctx, Integer.MAX_VALUE, 0, Integer.MIN_VALUE) == -1.0f,
+                "MAX_VALUE - MIN_VALUE does not overflow into bounds");
+            check(minOrig.sampleValue(ctx, Integer.MIN_VALUE, 0, Integer.MIN_VALUE) == 10.0f,
+                "MIN_VALUE matches origin MIN_VALUE");
+            check(minOrig.sampleValue(ctx, Integer.MIN_VALUE + 1, 0, Integer.MIN_VALUE) == 20.0f,
+                "MIN_VALUE+1 matches cell (1,0)");
+
+            // 3. scale and offset (positive, negative flipping min/max, and outside above/inside/below).
+            MarrowGridDensityFunction posScaled = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"scale\":0.25,\"offset\":-3.0,\"outside\":0.0}"
+            )).getOrThrow();
+            // raw [10, 20] -> [-0.5, 2.0], outside 0.0 (inside)
+            check(posScaled.sampleValue(ctx, 0, 0, 0) == -0.5f, "posScaled (0,0)=-0.5");
+            check(posScaled.sampleValue(ctx, 1, 0, 0) == 2.0f, "posScaled (1,0)=2.0");
+            check(posScaled.sampleValue(ctx, 2, 0, 0) == 0.0f, "posScaled outside is NOT scaled");
+            check(posScaled.range().equals(Interval.of(-0.5f, 2.0f)), "posScaled range [-0.5, 2.0]");
+
+            MarrowGridDensityFunction negScaled = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"scale\":-2.0,\"offset\":5.0,\"outside\":-20.0}"
+            )).getOrThrow();
+            // raw [10, 20] -> [-15.0, -35.0], outside -20.0 (inside)
+            check(negScaled.sampleValue(ctx, 0, 0, 0) == -15.0f, "negScaled (0,0)=-15");
+            check(negScaled.sampleValue(ctx, 1, 0, 0) == -35.0f, "negScaled (1,0)=-35");
+            check(negScaled.range().equals(Interval.of(-35.0f, -15.0f)),
+                "negScaled flips min/max to [-35, -15], got " + negScaled.range());
+
+            MarrowGridDensityFunction outsideHigh = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"scale\":-1.0,\"offset\":0.0,\"outside\":50.0}"
+            )).getOrThrow();
+            check(outsideHigh.range().equals(Interval.of(-20.0f, 50.0f)),
+                "range includes outside above mapped max, got " + outsideHigh.range());
+
+            // 4. sampleVolume (step=1 and step>1) spanning in-bounds and out-of-bounds slices.
+            DensityVolume[] vols = {
+                new DensityVolume(16, 4, 12, -10, -64, -6),
+                new DensityVolume(5, 3, 4, -10, 0, -5, 4, 8, 3)
+            };
+            for (DensityVolume vol : vols) {
+                DensityBuffer buf = DensityBuffer.createUnpooled(vol.size());
+                buf.fill(Float.NaN);
+                i16.sampleVolume(ctx, buf, vol);
+                for (int ix = 0; ix < vol.sizeX(); ix++) {
+                    for (int iz = 0; iz < vol.sizeZ(); iz++) {
+                        for (int iy = 0; iy < vol.sizeY(); iy++) {
+                            float got = buf.get(vol.indexUnchecked(ix, iy, iz));
+                            float want = i16.sampleValue(ctx, vol.blockX(ix), vol.blockY(iy), vol.blockZ(iz));
+                            check(Float.compare(got, want) == 0,
+                                "sampleVolume mismatch at (" + ix + "," + iy + "," + iz + "): got=" + got + " want=" + want);
+                        }
+                    }
+                }
+            }
+
+            // 5. Vanilla 26.4.1 DensityFunctionCompiler + SliceUniformAxes + minecraft:cache integration.
+            DensityFunction sliced = new DfRewriteRule.SliceUniformAxes(DensityFunction.ALL_AXES).rewrite(i16);
+            check(sliced.domainAxes() == (DensityFunction.AXIS_X | DensityFunction.AXIS_Z),
+                "SliceUniformAxes preserves XZ domainAxes");
+            DensityFunctionCompiler compiler = new DensityFunctionCompiler(null);
+            DensitySampler compiled = compiler.getSampler(DensityFunctions.cache(i16));
+            check(compiled.sampleValue(ctx, -1, 128, 0) == 320.0f, "compiled cached grid samples ( -1, 128, 0 ) = 320");
+            check(compiled.sampleValue(ctx, -9, 128, 0) == -999.0f, "compiled cached grid samples outside = -999");
+
+            // 6. Extra data layer precedence (layer 1 overrides layer 0).
+            MarrowGridDensityFunction layered = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:layered.bin\",\"width\":2,\"height\":1}"
+            )).getOrThrow();
+            check(layered.sampleValue(ctx, 0, 0, 0) == 99.0f && layered.sampleValue(ctx, 1, 0, 0) == 100.0f,
+                "extra data layer 1 overrides layer 0 grid");
+
+            // 7. Codec round-trip + equals/hashCode (including different bytes with same spec).
+            JsonElement encI16 = codec.encodeStart(JsonOps.INSTANCE, i16).getOrThrow();
+            MarrowGridDensityFunction decI16 = codec.parse(JsonOps.INSTANCE, encI16).getOrThrow();
+            check(i16.equals(decI16) && i16.hashCode() == decI16.hashCode(), "i16_le codec round-trip equals/hashCode");
+            check(decI16.range().equals(i16.range()), "i16_le round-trip preserves range");
+            JsonElement encU8 = codec.encodeStart(JsonOps.INSTANCE, u8).getOrThrow();
+            MarrowGridDensityFunction decU8 = codec.parse(JsonOps.INSTANCE, encU8).getOrThrow();
+            check(u8.equals(decU8) && u8.hashCode() == decU8.hashCode(), "default u8 codec round-trip equals/hashCode");
+            JsonElement encNeg = codec.encodeStart(JsonOps.INSTANCE, negScaled).getOrThrow();
+            MarrowGridDensityFunction decNeg = codec.parse(JsonOps.INSTANCE, encNeg).getOrThrow();
+            check(negScaled.equals(decNeg), "scaled codec round-trip equals");
+
+            VirtualPackV2 vpAlt = new VirtualPackV2(HostAbi.MC_26_4_1);
+            mountBinaryEntries(vpAlt, 0, List.of(
+                Map.entry("data/mymod/marrow_worldgen/small.bin", new byte[] { 10, 21 })
+            ));
+            MarrowGridDensityFunction altSmall = MarrowGridDensityFunction.mapCodec(() -> vpAlt).codec()
+                .parse(JsonOps.INSTANCE, JsonParser.parseString(
+                    "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"scale\":0.25,\"offset\":-3.0,\"outside\":0.0}"
+                )).getOrThrow();
+            check(!posScaled.equals(altSmall), "same spec with different grid bytes are not equal");
+
+            // 8. Concurrent lock-free sampling across worker threads.
+            int threads = 4;
+            AtomicReference<Throwable> threadErr = new AtomicReference<>();
+            Thread[] workers = new Thread[threads];
+            for (int t = 0; t < threads; t++) {
+                final int tid = t;
+                workers[t] = new Thread(() -> {
+                    try {
+                        for (int k = 0; k < 200; k++) {
+                            int y = (tid * 37) + k - 64;
+                            if (i16.sampleValue(ctx, -1, y, 0) != 320.0f
+                                || i16.sampleValue(ctx, -8, y, -4) != -32768.0f
+                                || i16.sampleValue(ctx, 4, y, 0) != -999.0f) {
+                                throw new AssertionError("concurrent sample mismatch");
+                            }
+                        }
+                    } catch (Throwable ex) {
+                        threadErr.compareAndSet(null, ex);
+                    }
+                });
+                workers[t].start();
+            }
+            for (Thread w : workers) {
+                try {
+                    w.join(10_000L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("interrupted waiting for worker", ie);
+                }
+            }
+            check(threadErr.get() == null, "concurrent sampling succeeded: " + threadErr.get());
+        }
+
+        private static void testGridDensityFunctionValidationErrors() {
+            VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            mountBinaryEntries(vp, 0, List.of(
+                Map.entry("data/mymod/marrow_worldgen/small.bin", new byte[] { 10, 20 }),
+                Map.entry("data/mymod/marrow_worldgen/empty.bin", new byte[0]),
+                Map.entry("data/mymod/marrow_worldgen/pool_additions.json", "{}".getBytes(StandardCharsets.UTF_8))
+            ));
+            Codec<MarrowGridDensityFunction> codec = MarrowGridDensityFunction.mapCodec(() -> vp).codec();
+
+            // Missing file names file, expected size, and actual 0 bytes.
+            DataResult<MarrowGridDensityFunction> missing = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:world/nope.bin\",\"width\":4,\"height\":5,\"format\":\"i16_le\"}"
+            ));
+            String missingMsg = missing.error().map(DataResult.Error::message).orElse("");
+            check(missing.isError() && missingMsg.contains("mymod:world/nope.bin")
+                    && missingMsg.contains("40 bytes") && missingMsg.contains("0 bytes"),
+                "missing file error names file + expected/actual sizes: " + missingMsg);
+
+            // Active MAP_CODEC with no mounted adapter/VirtualPackV2 fails closed with file + sizes.
+            DataResult<MarrowGridDensityFunction> noPack = MarrowGridDensityFunction.MAP_CODEC.codec().parse(
+                JsonOps.INSTANCE, JsonParser.parseString("{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1}")
+            );
+            String noPackMsg = noPack.error().map(DataResult.Error::message).orElse("");
+            check(noPack.isError() && noPackMsg.contains("mymod:small.bin")
+                    && noPackMsg.contains("2 bytes") && noPackMsg.contains("0 bytes"),
+                "unmounted MAP_CODEC error names file + expected/actual sizes: " + noPackMsg);
+
+            // Wrong size (too short, too long, and 0-byte) names file + both sizes.
+            DataResult<MarrowGridDensityFunction> tooShort = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":2}"
+            ));
+            String shortMsg = tooShort.error().map(DataResult.Error::message).orElse("");
+            check(tooShort.isError() && shortMsg.contains("mymod:small.bin")
+                    && shortMsg.contains("4 bytes") && shortMsg.contains("2 bytes"),
+                "too-short error names file + 4 and 2 bytes: " + shortMsg);
+
+            DataResult<MarrowGridDensityFunction> tooLong = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:small.bin\",\"width\":1,\"height\":1}"
+            ));
+            String longMsg = tooLong.error().map(DataResult.Error::message).orElse("");
+            check(tooLong.isError() && longMsg.contains("mymod:small.bin")
+                    && longMsg.contains("1 bytes") && longMsg.contains("2 bytes"),
+                "too-long error names file + 1 and 2 bytes: " + longMsg);
+
+            DataResult<MarrowGridDensityFunction> emptyFile = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"file\":\"mymod:empty.bin\",\"width\":1,\"height\":1,\"format\":\"i16_le\"}"
+            ));
+            String emptyMsg = emptyFile.error().map(DataResult.Error::message).orElse("");
+            check(emptyFile.isError() && emptyMsg.contains("mymod:empty.bin")
+                    && emptyMsg.contains("2 bytes") && emptyMsg.contains("0 bytes"),
+                "empty-file error names file + 2 and 0 bytes: " + emptyMsg);
+
+            // Dimension bounds, overflow / > 64 MiB, cell bounds, format, origin length, float overflow, traversal.
+            String[] badJsons = {
+                "{\"file\":\"mymod:small.bin\",\"width\":0,\"height\":1}",
+                "{\"file\":\"mymod:small.bin\",\"width\":-2,\"height\":1}",
+                "{\"file\":\"mymod:small.bin\",\"width\":1,\"height\":0}",
+                "{\"file\":\"mymod:small.bin\",\"width\":1,\"height\":-5}",
+                "{\"file\":\"mymod:small.bin\",\"width\":65537,\"height\":1}",
+                "{\"file\":\"mymod:small.bin\",\"width\":1,\"height\":65537}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2147483647,\"height\":2147483647}",
+                "{\"file\":\"mymod:small.bin\",\"width\":8193,\"height\":8192}",
+                "{\"file\":\"mymod:small.bin\",\"width\":8192,\"height\":4097,\"format\":\"i16_le\"}",
+                "{\"file\":\"mymod:small.bin\",\"width\":65536,\"height\":65536,\"format\":\"i16_le\"}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"cell\":0}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"cell\":-1}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"cell\":65537}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"format\":\"i16\"}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"format\":\"i16_be\"}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"format\":\"u16\"}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"format\":\"U8\"}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"format\":\"\"}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"origin\":[]}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"origin\":[0]}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"origin\":[0,0,0]}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"outside\":1e100}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"outside\":-1e100}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"scale\":1e38}",
+                "{\"file\":\"mymod:small.bin\",\"width\":2,\"height\":1,\"offset\":1e100}",
+                "{\"file\":\"mymod:../small.bin\",\"width\":2,\"height\":1}",
+                "{\"file\":\"mymod:a/../../small.bin\",\"width\":2,\"height\":1}",
+                "{\"file\":\"mymod:./small.bin\",\"width\":2,\"height\":1}",
+                "{\"file\":\"mymod:a//small.bin\",\"width\":2,\"height\":1}",
+                "{\"file\":\"mymod:/small.bin\",\"width\":2,\"height\":1}",
+                "{\"file\":\"mymod:small.bin/\",\"width\":2,\"height\":1}",
+                "{\"file\":\"mymod:.hidden.bin\",\"width\":2,\"height\":1}",
+                "{\"file\":\"mymod:sub/.bin\",\"width\":2,\"height\":1}",
+                "{\"file\":\"mymod:a..b/small.bin\",\"width\":2,\"height\":1}",
+                "{\"file\":\"a..b:small.bin\",\"width\":2,\"height\":1}",
+                "{\"file\":\".bad:small.bin\",\"width\":2,\"height\":1}",
+                "{\"file\":\"mymod:pool_additions.json\",\"width\":2,\"height\":1}",
+                "{\"file\":\"mymod:small\",\"width\":2,\"height\":1}",
+                "{\"file\":\"mymod:small.dat\",\"width\":2,\"height\":1}"
+            };
+            for (String bad : badJsons) {
+                DataResult<MarrowGridDensityFunction> res = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(bad));
+                check(res.isError(), "rejected invalid marrow:grid JSON: " + bad);
+            }
+
+            // Non-finite doubles (NaN, +Infinity, -Infinity) via JavaOps for outside, scale, and offset.
+            for (String field : new String[] { "outside", "scale", "offset" }) {
+                for (double badVal : new double[] { Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY }) {
+                    Map<String, Object> map = new LinkedHashMap<>();
+                    map.put("file", "mymod:small.bin");
+                    map.put("width", Integer.valueOf(2));
+                    map.put("height", Integer.valueOf(1));
+                    map.put(field, Double.valueOf(badVal));
+                    DataResult<MarrowGridDensityFunction> res = codec.parse(JavaOps.INSTANCE, map);
+                    check(res.isError(), "rejected non-finite " + field + "=" + badVal);
+                }
+            }
+        }
+
+        private static void mountBinaryEntries(VirtualPackV2 vp, int slot, List<Map.Entry<String, byte[]>> raw) {
+            record E(byte[] path, long hash, byte[] data) {}
+            List<E> sorted = new ArrayList<>(raw.size());
+            for (Map.Entry<String, byte[]> kv : raw) {
+                byte[] p = kv.getKey().getBytes(StandardCharsets.UTF_8);
+                sorted.add(new E(p, Xxh64.hash(p, 0, p.length, 0L), kv.getValue()));
+            }
+            sorted.sort((a, b) -> Long.compareUnsigned(a.hash(), b.hash()));
+            int n = sorted.size();
+            byte[] vfs = new byte[n * VirtualPackV2.ASSET_ENTRY_STRIDE];
+            ByteBuffer bb = ByteBuffer.wrap(vfs).order(ByteOrder.LITTLE_ENDIAN);
+            ByteArrayOutputStream arena = new ByteArrayOutputStream();
+            for (int i = 0; i < n; i++) {
+                E e = sorted.get(i);
+                int pOff = arena.size();
+                arena.writeBytes(e.path());
+                int dOff = arena.size();
+                arena.writeBytes(e.data());
+                bb.putLong(i * 8, e.hash());
+                bb.putInt(8 * n + i * 4, pOff);
+                bb.putInt(12 * n + i * 4, e.path().length);
+                bb.putLong(16 * n + i * 8, dOff);
+                bb.putInt(24 * n + i * 4, e.data().length);
+                bb.putInt(28 * n + i * 4, 0);
+            }
+            vp.mountSlot(slot, vfs, arena.toByteArray());
         }
 
         private static void mountEntries(VirtualPackV2 vp, int slot, List<Map.Entry<String, String>> raw) {
