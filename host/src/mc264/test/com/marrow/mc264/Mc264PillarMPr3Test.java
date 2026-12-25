@@ -33,7 +33,7 @@ public final class Mc264PillarMPr3Test {
 
     public static void main(String[] args) {
         check(EntityBase.KIND_ARROW == 2 && EntityBase.KIND_THROWN_WEAPON == 3 && EntityBase.KIND_FUSED_THROWN == 4, "MENB kinds");
-        check(EntityBase.KIND_MAX == 4 && EntityBase.FLAGS_MASK == 0x3F, "MENB max/mask");
+        check(EntityBase.KIND_MAX >= 4 && EntityBase.FLAGS_MASK == 0x3F, "MENB max/mask");
         check(McntExtDir.MPRJ_MAGIC == 0x4A52_504D && McntExtDir.STRIDE_PROJ_EXTRA == 40, "MPRJ");
         check(McntExtDir.MIT2_MAGIC == 0x3254_494D && McntExtDir.STRIDE_ITEM_EXT2 == 64, "MIT2");
         check(McntExtDir.MIAM_MAGIC == 0x4D41_494D && McntExtDir.STRIDE_ITEM_ATTR_MOD == 48, "MIAM");

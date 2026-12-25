@@ -1922,6 +1922,9 @@ public final class HostCoreRuntime {
     private volatile McntExtDir.BlockTintDef[] blockTintDefs = new McntExtDir.BlockTintDef[0];
     private volatile Map<Long, McntExtDir.BlockAnimParticleDef> blockAnimParticlesByHash = Collections.emptyMap();
     private volatile McntExtDir.BlockTintProcDef[] blockTintProcDefs = new McntExtDir.BlockTintProcDef[0];
+    private volatile McntExtDir.SpawnPlacementDef[] spawnPlacementDefs = new McntExtDir.SpawnPlacementDef[0];
+    private volatile Map<Long, McntExtDir.ZombieDef> zombiesByEntityHash = Collections.emptyMap();
+    private volatile Map<Long, McntExtDir.BlockExt2Def> blockExt2ByHash = Collections.emptyMap();
     private static final ThreadLocal<float[]> LAST_ARMOR_PIERCE_OUT = ThreadLocal.withInitial(() -> new float[] { -1.0f });
     private volatile McntDefs.FluidDef[] fluidDefs = new McntDefs.FluidDef[0];
     private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
@@ -5934,6 +5937,9 @@ public final class HostCoreRuntime {
         this.blockTintDefs = new McntExtDir.BlockTintDef[0];
         this.blockAnimParticlesByHash = Collections.emptyMap();
         this.blockTintProcDefs = new McntExtDir.BlockTintProcDef[0];
+        this.spawnPlacementDefs = new McntExtDir.SpawnPlacementDef[0];
+        this.zombiesByEntityHash = Collections.emptyMap();
+        this.blockExt2ByHash = Collections.emptyMap();
         this.fluidDefs = new McntDefs.FluidDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -6226,6 +6232,9 @@ public final class HostCoreRuntime {
         this.blockTintDefs = new McntExtDir.BlockTintDef[0];
         this.blockAnimParticlesByHash = Collections.emptyMap();
         this.blockTintProcDefs = new McntExtDir.BlockTintProcDef[0];
+        this.spawnPlacementDefs = new McntExtDir.SpawnPlacementDef[0];
+        this.zombiesByEntityHash = Collections.emptyMap();
+        this.blockExt2ByHash = Collections.emptyMap();
         this.fluidDefs = new McntDefs.FluidDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -15133,6 +15142,12 @@ public final class HostCoreRuntime {
     public McntExtDir.BlockTintDef[] blockTintDefs() { return blockTintDefs.clone(); }
     /** Returns a defensive copy of loaded {@code MEXT}/{@code MBTP} procedural HSB block-tint definitions. */
     public McntExtDir.BlockTintProcDef[] blockTintProcDefs() { return blockTintProcDefs.clone(); }
+    /** Returns a defensive copy of loaded {@code MEXT}/{@code MSPN} spawn-placement definitions. */
+    public McntExtDir.SpawnPlacementDef[] spawnPlacementDefs() { return spawnPlacementDefs.clone(); }
+    /** Returns the {@code MEXT}/{@code MZMB} custom {@code Zombie} descriptor for {@code entityHash}, or {@code null}. */
+    public McntExtDir.ZombieDef zombieDef(long entityHash) { return zombiesByEntityHash.get(Long.valueOf(entityHash)); }
+    /** Returns the {@code MEXT}/{@code MBX2} block extras v2 descriptor for {@code blockHash}, or {@code null}. */
+    public McntExtDir.BlockExt2Def blockExt2(long blockHash) { return blockExt2ByHash.get(Long.valueOf(blockHash)); }
     /** Returns {@code true} when at least one {@code MEXT}/{@code MBAP} {@code animateTick} particle binding is loaded. */
     public boolean hasBlockAnimParticles() { return !blockAnimParticlesByHash.isEmpty(); }
     /** Returns the {@code MEXT}/{@code MBAP} {@code animateTick} particle binding for {@code blockHash}, or {@code null}. */
@@ -15168,6 +15183,31 @@ public final class HostCoreRuntime {
                 System.arraycopy(addProc, 0, mergedProc, prevProc.length, addProc.length);
                 this.blockTintProcDefs = mergedProc;
             }
+        }
+        McntExtDir.SpawnPlacementDef[] addSp = ext.spawnPlacements();
+        if (addSp.length > 0) {
+            McntExtDir.SpawnPlacementDef[] prevSp = this.spawnPlacementDefs;
+            if (prevSp.length == 0) {
+                this.spawnPlacementDefs = addSp.clone();
+            } else {
+                McntExtDir.SpawnPlacementDef[] mergedSp = java.util.Arrays.copyOf(prevSp, prevSp.length + addSp.length);
+                System.arraycopy(addSp, 0, mergedSp, prevSp.length, addSp.length);
+                this.spawnPlacementDefs = mergedSp;
+            }
+        }
+        if (ext.zombies().length > 0) {
+            HashMap<Long, McntExtDir.ZombieDef> m = new HashMap<>(this.zombiesByEntityHash);
+            for (McntExtDir.ZombieDef z : ext.zombies()) {
+                if (z != null && z.entityHash() != 0L) m.put(Long.valueOf(z.entityHash()), z);
+            }
+            this.zombiesByEntityHash = Collections.unmodifiableMap(m);
+        }
+        if (ext.blockExt2().length > 0) {
+            HashMap<Long, McntExtDir.BlockExt2Def> m = new HashMap<>(this.blockExt2ByHash);
+            for (McntExtDir.BlockExt2Def b2 : ext.blockExt2()) {
+                if (b2 != null && b2.blockHash() != 0L) m.put(Long.valueOf(b2.blockHash()), b2);
+            }
+            this.blockExt2ByHash = Collections.unmodifiableMap(m);
         }
     }
     /** Merges {@code MPRJ}, {@code MIT2}, and {@code MIAM} sub-tables from a parsed {@code MEXT} bundle. */

@@ -156,6 +156,55 @@ public final class McntExtDir {
     public static final int STRIDE_BLOCK_TINT_PROC = 48;
     public static final int BLOCK_TINT_PROC_MAX_COUNT = 8192;
 
+    /** Little-endian {@code "MSPN"} magic word ({@code 0x4E50534D}) for declarative {@code SpawnPlacements}. */
+    public static final int MSPN_MAGIC = 0x4E50_534D;
+    public static final int MSPN_VERSION = 1;
+    public static final int STRIDE_SPAWN_PLACEMENT = 16;
+    public static final int SPAWN_PLACEMENT_MAX_COUNT = 4096;
+    public static final int SPAWN_PLACE_ON_GROUND = 0;
+    public static final int SPAWN_PLACE_IN_WATER = 1;
+    public static final int SPAWN_PLACE_IN_LAVA = 2;
+    public static final int SPAWN_PLACE_NO_RESTRICTIONS = 3;
+    public static final int SPAWN_PLACE_MAX = 3;
+    public static final int SPAWN_HM_MOTION_BLOCKING_NO_LEAVES = 0;
+    public static final int SPAWN_HM_MOTION_BLOCKING = 1;
+    public static final int SPAWN_HM_WORLD_SURFACE_WG = 2;
+    public static final int SPAWN_HM_WORLD_SURFACE = 3;
+    public static final int SPAWN_HM_OCEAN_FLOOR_WG = 4;
+    public static final int SPAWN_HM_OCEAN_FLOOR = 5;
+    public static final int SPAWN_HM_MAX = 5;
+    public static final int SPAWN_PRED_MOB = 0;
+    public static final int SPAWN_PRED_MONSTER = 1;
+    public static final int SPAWN_PRED_ANIMAL = 2;
+    public static final int SPAWN_PRED_WATER_CREATURE = 3;
+    public static final int SPAWN_PRED_ANY_LIGHT_MONSTER = 4;
+    public static final int SPAWN_PRED_SURFACE_MONSTER = 5;
+    public static final int SPAWN_PRED_MAX = 5;
+
+    /** Little-endian {@code "MZMB"} magic word ({@code 0x424D5A4D}) for {@code ENT_BASE_ZOMBIE} extras. */
+    public static final int MZMB_MAGIC = 0x424D_5A4D;
+    public static final int MZMB_VERSION = 1;
+    public static final int STRIDE_ZOMBIE_DEF = 32;
+    public static final int ZOMBIE_DEF_MAX_COUNT = 4096;
+    public static final int ZOMBIE_FLAG_NO_SUN_BURN = 1 << 0;
+    public static final int ZOMBIE_FLAG_NO_BABY = 1 << 1;
+    public static final int ZOMBIE_FLAG_NO_WATER_CONVERT = 1 << 2;
+    public static final int ZOMBIE_FLAGS_MASK = 7;
+    public static final int ZOMBIE_SOUND_ZOMBIE = 0;
+    public static final int ZOMBIE_SOUND_HUSK = 1;
+    public static final int ZOMBIE_SOUND_DROWNED = 2;
+    public static final int ZOMBIE_SOUND_ZOMBIFIED_PIGLIN = 3;
+    public static final int ZOMBIE_SOUND_MAX = 3;
+
+    /** Little-endian {@code "MBX2"} magic word ({@code 0x3258424D}) for block extras v2. */
+    public static final int MBX2_MAGIC = 0x3258_424D;
+    public static final int MBX2_VERSION = 1;
+    public static final int STRIDE_BLOCK_EXT2 = 48;
+    public static final int BLOCK_EXT2_MAX_COUNT = 8192;
+    public static final int MBX2_BEACON_BEAM_RAINBOW = 1 << 0;
+    public static final int MBX2_BEACON_BEAM_COLOR = 1 << 1;
+    public static final int MBX2_FLAGS_MASK = MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR;
+
     /** One validated {@code MEXT} directory entry. */
     public record DirEntry(int tagMagic, int offset, int length, int version, int flags) {}
 
@@ -271,6 +320,27 @@ public final class McntExtDir {
         float brightness
     ) {}
 
+    /** Decoded 16-byte {@code MSPN} declarative {@code SpawnPlacements} entry keyed by {@code entityHash}. */
+    public record SpawnPlacementDef(long entityHash, int placementType, int heightmap, int predicate) {}
+
+    /** Decoded 32-byte {@code MZMB} custom {@code Zombie} descriptor keyed by {@code entityHash}. */
+    public record ZombieDef(long entityHash, String texture, String eyesTexture, int flags, int soundPreset) {}
+
+    /** Decoded 48-byte {@code MBX2} block extras v2 entry keyed by {@code blockHash}. */
+    public record BlockExt2Def(
+        long blockHash,
+        int flags,
+        int beaconBeamArgb,
+        float speedFactor,
+        float stuckSpeedXz,
+        float stuckSpeedY,
+        String soundSetId,
+        long grazeRevertHash
+    ) {
+        public boolean beaconBeamRainbow() { return (flags & MBX2_BEACON_BEAM_RAINBOW) != 0; }
+        public boolean isBeaconBeam() { return (flags & (MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR)) != 0; }
+    }
+
     /** Parsed {@code MEXT} payload bundle (empty when {@link #MCNT_FLAG_EXT_DIR} is clear). */
     public record Parsed(
         Map<Integer, DirEntry> entries,
@@ -283,13 +353,17 @@ public final class McntExtDir {
         SmithingTemplateDef[] smithingTemplates,
         BlockTintDef[] blockTints,
         BlockAnimParticleDef[] blockAnimParticles,
-        BlockTintProcDef[] blockTintProcs
+        BlockTintProcDef[] blockTintProcs,
+        SpawnPlacementDef[] spawnPlacements,
+        ZombieDef[] zombies,
+        BlockExt2Def[] blockExt2
     ) {
         public static final Parsed EMPTY = new Parsed(
             Map.of(), new GameEventDef[0], new SpawnEggDef[0],
             new ProjectileExtraDef[0], new ItemExt2Def[0], new ItemAttrModDef[0],
             new SkullDef[0], new SmithingTemplateDef[0], new BlockTintDef[0],
-            new BlockAnimParticleDef[0], new BlockTintProcDef[0]);
+            new BlockAnimParticleDef[0], new BlockTintProcDef[0],
+            new SpawnPlacementDef[0], new ZombieDef[0], new BlockExt2Def[0]);
     }
 
     private record Range(long start, long end) {}
@@ -439,14 +513,119 @@ public final class McntExtDir {
         BlockAnimParticleDef[] blockAnimParticles = mbap != null ? parseBlockAnimParticles(mcnt, mbap) : new BlockAnimParticleDef[0];
         DirEntry mbtp = entries.get(Integer.valueOf(MBTP_MAGIC));
         BlockTintProcDef[] blockTintProcs = mbtp != null ? parseBlockTintProcs(mcnt, mbtp) : new BlockTintProcDef[0];
+        DirEntry mspn = entries.get(Integer.valueOf(MSPN_MAGIC));
+        SpawnPlacementDef[] spawnPlacements = mspn != null ? parseSpawnPlacements(mcnt, mspn) : new SpawnPlacementDef[0];
+        DirEntry mzmb = entries.get(Integer.valueOf(MZMB_MAGIC));
+        ZombieDef[] zombies = mzmb != null ? parseZombies(mcnt, mzmb, (int) poolOff, (int) poolLen) : new ZombieDef[0];
+        DirEntry mbx2 = entries.get(Integer.valueOf(MBX2_MAGIC));
+        BlockExt2Def[] blockExt2 = mbx2 != null ? parseBlockExt2(mcnt, mbx2, (int) poolOff, (int) poolLen) : new BlockExt2Def[0];
         return new Parsed(Collections.unmodifiableMap(entries), gameEvents, spawnEggs,
-            projExtras, itemExt2, itemAttrMods, skulls, smithingTemplates, blockTints, blockAnimParticles, blockTintProcs);
+            projExtras, itemExt2, itemAttrMods, skulls, smithingTemplates, blockTints, blockAnimParticles, blockTintProcs,
+            spawnPlacements, zombies, blockExt2);
     }
 
     private static boolean isKnownTag(int tag) {
         return tag == MGEV_MAGIC || tag == MSEG_MAGIC || tag == MPRJ_MAGIC
             || tag == MIT2_MAGIC || tag == MIAM_MAGIC || tag == MSKL_MAGIC || tag == MSMT_MAGIC
-            || tag == MBTN_MAGIC || tag == MBAP_MAGIC || tag == MBTP_MAGIC;
+            || tag == MBTN_MAGIC || tag == MBAP_MAGIC || tag == MBTP_MAGIC
+            || tag == MSPN_MAGIC || tag == MZMB_MAGIC || tag == MBX2_MAGIC;
+    }
+
+    private static SpawnPlacementDef[] parseSpawnPlacements(byte[] mcnt, DirEntry e) {
+        if (e.version() != MSPN_VERSION) {
+            throw new IllegalArgumentException("unsupported MSPN version: " + e.version());
+        }
+        int cnt = validateFixedHeader(mcnt, e, MSPN_MAGIC, STRIDE_SPAWN_PLACEMENT, MSPN_VERSION, SPAWN_PLACEMENT_MAX_COUNT, "MSPN");
+        SpawnPlacementDef[] out = new SpawnPlacementDef[cnt];
+        long prev = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_SPAWN_PLACEMENT;
+            long eh = le64(mcnt, at);
+            int pt = mcnt[at + 8] & 0xFF;
+            int hm = mcnt[at + 9] & 0xFF;
+            int pred = mcnt[at + 10] & 0xFF;
+            int rsv1 = mcnt[at + 11] & 0xFF;
+            int rsv2 = Xxh64.le32(mcnt, at + 12);
+            if (eh == 0L || pt > SPAWN_PLACE_MAX || hm > SPAWN_HM_MAX || pred > SPAWN_PRED_MAX || rsv1 != 0 || rsv2 != 0) {
+                throw new IllegalArgumentException("MSPN invalid record at " + i);
+            }
+            if (i > 0 && Long.compareUnsigned(eh, prev) <= 0) {
+                throw new IllegalArgumentException("MSPN entity_hash unsorted or duplicate at " + i);
+            }
+            out[i] = new SpawnPlacementDef(eh, pt, hm, pred);
+            prev = eh;
+        }
+        return out;
+    }
+
+    private static ZombieDef[] parseZombies(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        if (e.version() != MZMB_VERSION) {
+            throw new IllegalArgumentException("unsupported MZMB version: " + e.version());
+        }
+        int cnt = validateFixedHeader(mcnt, e, MZMB_MAGIC, STRIDE_ZOMBIE_DEF, MZMB_VERSION, ZOMBIE_DEF_MAX_COUNT, "MZMB");
+        ZombieDef[] out = new ZombieDef[cnt];
+        long prev = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_ZOMBIE_DEF;
+            long eh = le64(mcnt, at);
+            int tOff = Xxh64.le32(mcnt, at + 8);
+            int tLen = Xxh64.le32(mcnt, at + 12);
+            int eOff = Xxh64.le32(mcnt, at + 16);
+            int eLen = Xxh64.le32(mcnt, at + 20);
+            int flags = mcnt[at + 24] & 0xFF;
+            int sound = mcnt[at + 25] & 0xFF;
+            int rsv1 = le16u(mcnt, at + 26);
+            int rsv2 = Xxh64.le32(mcnt, at + 28);
+            if (eh == 0L || (flags & ~ZOMBIE_FLAGS_MASK) != 0 || sound > ZOMBIE_SOUND_MAX || rsv1 != 0 || rsv2 != 0) {
+                throw new IllegalArgumentException("MZMB invalid record at " + i);
+            }
+            if (i > 0 && Long.compareUnsigned(eh, prev) <= 0) {
+                throw new IllegalArgumentException("MZMB entity_hash unsorted or duplicate at " + i);
+            }
+            String tex = tLen > 0 ? readUtf8(mcnt, poolOff, poolLen, tOff, tLen) : "";
+            String eyes = eLen > 0 ? readUtf8(mcnt, poolOff, poolLen, eOff, eLen) : "";
+            out[i] = new ZombieDef(eh, tex, eyes, flags, sound);
+            prev = eh;
+        }
+        return out;
+    }
+
+    private static BlockExt2Def[] parseBlockExt2(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        if (e.version() != MBX2_VERSION) {
+            throw new IllegalArgumentException("unsupported MBX2 version: " + e.version());
+        }
+        int cnt = validateFixedHeader(mcnt, e, MBX2_MAGIC, STRIDE_BLOCK_EXT2, MBX2_VERSION, BLOCK_EXT2_MAX_COUNT, "MBX2");
+        BlockExt2Def[] out = new BlockExt2Def[cnt];
+        long prev = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_BLOCK_EXT2;
+            long bh = le64(mcnt, at);
+            int flags = Xxh64.le32(mcnt, at + 8);
+            int beamArgb = Xxh64.le32(mcnt, at + 12);
+            float speed = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 16));
+            float stuckXz = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 20));
+            float stuckY = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 24));
+            int sOff = Xxh64.le32(mcnt, at + 28);
+            int sLen = Xxh64.le32(mcnt, at + 32);
+            int rsv = Xxh64.le32(mcnt, at + 36);
+            long grazeHash = le64(mcnt, at + 40);
+            boolean floatsOk = Float.isFinite(speed) && speed >= 0.0f && speed <= 16.0f
+                && Float.isFinite(stuckXz) && stuckXz >= 0.0f && stuckXz <= 1.0f
+                && Float.isFinite(stuckY) && stuckY >= 0.0f && stuckY <= 1.0f;
+            if (bh == 0L || (flags & ~MBX2_FLAGS_MASK) != 0 || !floatsOk || rsv != 0) {
+                throw new IllegalArgumentException("MBX2 invalid record at " + i);
+            }
+            if (i > 0 && Long.compareUnsigned(bh, prev) <= 0) {
+                throw new IllegalArgumentException("MBX2 block_hash unsorted or duplicate at " + i);
+            }
+            String soundSet = sLen > 0 ? readUtf8(mcnt, poolOff, poolLen, sOff, sLen) : "";
+            out[i] = new BlockExt2Def(bh, flags, beamArgb, speed, stuckXz, stuckY, soundSet, grazeHash);
+            prev = bh;
+        }
+        return out;
     }
 
     private static BlockAnimParticleDef[] parseBlockAnimParticles(byte[] mcnt, DirEntry e) {

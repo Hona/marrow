@@ -500,6 +500,33 @@ pub const STRIDE_BLOCK_TINT_PROC: u32 = 48u32
 /// Maximum `MBTP` records in one sub-table (`8192`).
 pub const BLOCK_TINT_PROC_MAX_COUNT: u64 = 8192u64
 
+/// Little-endian 4-byte magic word (`"MSPN"`, `0x4E50534D`) for the `MEXT` `SpawnPlacements` sub-table.
+pub const SPAWN_PLACEMENT_MAGIC: u32 = 0x4E50_534Du32
+/// Binary format version of the `MSPN` sub-table (`1`).
+pub const SPAWN_PLACEMENT_VERSION: u32 = 1u32
+/// Fixed byte stride of one `MSPN` record (`16` bytes).
+pub const STRIDE_SPAWN_PLACEMENT: u32 = 16u32
+/// Maximum `MSPN` records in one sub-table (`4096`).
+pub const SPAWN_PLACEMENT_MAX_COUNT: u64 = 4096u64
+
+/// Little-endian 4-byte magic word (`"MZMB"`, `0x424D5A4D`) for the `MEXT` custom `Zombie` sub-table.
+pub const ZOMBIE_DEF_MAGIC: u32 = 0x424D_5A4Du32
+/// Binary format version of the `MZMB` sub-table (`1`).
+pub const ZOMBIE_DEF_VERSION: u32 = 1u32
+/// Fixed byte stride of one `MZMB` record (`32` bytes).
+pub const STRIDE_ZOMBIE_DEF: u32 = 32u32
+/// Maximum `MZMB` records in one sub-table (`4096`).
+pub const ZOMBIE_DEF_MAX_COUNT: u64 = 4096u64
+
+/// Little-endian 4-byte magic word (`"MBX2"`, `0x3258424D`) for the `MEXT` block extras v2 sub-table.
+pub const BLOCK_EXT2_MAGIC: u32 = 0x3258_424Du32
+/// Binary format version of the `MBX2` sub-table (`1`).
+pub const BLOCK_EXT2_VERSION: u32 = 1u32
+/// Fixed byte stride of one `MBX2` record (`48` bytes).
+pub const STRIDE_BLOCK_EXT2: u32 = 48u32
+/// Maximum `MBX2` records in one sub-table (`8192`).
+pub const BLOCK_EXT2_MAX_COUNT: u64 = 8192u64
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 

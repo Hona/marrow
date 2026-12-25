@@ -3529,7 +3529,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                             yield true;
                         }
                     }
-                    yield Mc264ThrownItem.spawnAt(lvl, defId, x, y, z);
+                    yield Mc264Boats.spawnAt(lvl, defId, x, y, z) || Mc264ThrownItem.spawnAt(lvl, defId, x, y, z);
                 }
                 McntDefs.EntityDef ed = registeredEntityDefsByType.get(type);
                 MarrowEntity ent = ed != null
@@ -6345,6 +6345,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (type == ParticleTypes.ENTITY_EFFECT) {
             return ColorParticleOption.create(ParticleTypes.ENTITY_EFFECT, argb);
         }
+        if (type instanceof Mc264BiomeClimate.MarrowColorParticleType ctype) {
+            return ColorParticleOption.create(ctype, rgba == 0 ? -1 : argb);
+        }
         if (type == ParticleTypes.TINTED_LEAVES) {
             return ColorParticleOption.create(ParticleTypes.TINTED_LEAVES, argb);
         }
@@ -7205,6 +7208,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         hasAnyMarrowAir = false;
         Mc264ThrownItem.reset();
         Mc264Projectiles.reset();
+        Mc264Boats.reset();
+        Mc264BlockPolish.reset();
         Mc264BlockEntityNbt.resetExtraSupportedEnchants();
         Mc264SpawnHooks.resetCache();
         registeredBlockDefsByHash.clear();
@@ -7332,6 +7337,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             } else if (ed.base != null && ed.base.isCustomProjectile()) {
                 Mc264Projectiles.register(ed, parsed, runtime);
                 nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
+            } else if (ed.base != null && ed.base.isAnyBoat()) {
+                Mc264Boats.registerBoat(ed, parsed);
+                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
+            } else if (ed.base != null && ed.base.isZombie()) {
+                Mc264Boats.registerZombie(ed, parsed, runtime);
+                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
             } else if ((ed.flags & McntDefs.ENT_NON_LIVING) != 0) {
                 MarrowPlainEntity.register(ed, parsed);
                 Mc264BlockExtras.markPlainEntityRegistered();
@@ -7341,6 +7352,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             registered++;
         }
+        Mc264Boats.applySpawnPlacements(runtime.spawnPlacementDefs(), runtime.diagnostics());
+        Mc264BlockPolish.loadRegistryAliases(runtime.getVirtualPack(), runtime.diagnostics());
         HashMap<Integer, Item> itemsByDefId = new HashMap<>(Math.max(16, items.length * 2));
         ArrayList<RegisteredModItem> registeredModItems = new ArrayList<>(items.length);
         // Register items without craft_remainder first so mod-item remainders resolve regardless of order.
@@ -7460,7 +7473,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ResourceKey<ParticleType<?>> key = ResourceKey.create(Registries.PARTICLE_TYPE, parsed);
         ParticleType<?> created = (pd.flags() & McntDefs.PART_FLAG_BLOCK_STATE) != 0
             ? new Mc264BiomeClimate.MarrowBlockParticleType(pd.overrideLimiter())
-            : new MarrowParticleType(pd.overrideLimiter());
+            : ((pd.flags() & McntDefs.PART_FLAG_COLORED) != 0
+                ? new Mc264BiomeClimate.MarrowColorParticleType(pd.overrideLimiter())
+                : new MarrowParticleType(pd.overrideLimiter()));
         ParticleType<?> type = Registry.register(BuiltInRegistries.PARTICLE_TYPE, key, created);
         registeredParticles.put(type, pd);
         registeredParticleDefsByHash.put(Mc264RegistrySwap.effectiveHash(pd.idHash(), pd.id()), pd);
@@ -7510,6 +7525,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
             }
             BlockBehaviour.Properties props = buildBlockProperties(bd, allColEmpty);
+            long blkHash = Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id());
+            Mc264BlockPolish.applyProperties(runtime, blkHash, props);
             if (allColEmpty) {
                 props.noCollision();
             } else if (anyNonFull) {
@@ -7528,10 +7545,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 blockShapes = null;
             }
             boolean bonemealable = bd.extras().hasFlag(McntDefs.MBLX_BONEMEALABLE);
-            MarrowBlock mb = MarrowBlock.create(
-                bd.defId(), bd.stateBits(), faceClicked, doubleTall, airLike, bonemealable, bd.stateProps(),
-                props.setId(key), signalSource, outline, collision, blockShapes, runtime);
-            mb.configureExtras(Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id()), bd.flags(), bd.extras());
+            com.marrow.hostcore.McntExtDir.BlockExt2Def ex2 = runtime != null ? runtime.blockExt2(blkHash) : null;
+            MarrowBlock mb = (ex2 != null && ex2.isBeaconBeam() && !bonemealable && (bd.stateBits() & McntDefs.STATE_WATERLOGGED) == 0)
+                ? MarrowBlock.createBeaconBeam(
+                    bd.defId(), bd.stateBits(), faceClicked, doubleTall, airLike, bd.stateProps(),
+                    props.setId(key), signalSource, outline, collision, blockShapes, runtime,
+                    ex2.beaconBeamArgb() != 0 ? ex2.beaconBeamArgb() : 0xFFFF_FFFF)
+                : MarrowBlock.create(
+                    bd.defId(), bd.stateBits(), faceClicked, doubleTall, airLike, bonemealable, bd.stateProps(),
+                    props.setId(key), signalSource, outline, collision, blockShapes, runtime);
+            mb.configureExtras(blkHash, bd.flags(), bd.extras());
+            if (ex2 != null && ex2.stuckSpeedXz() > 0.0f) {
+                mb.configureStuckSpeed(ex2.stuckSpeedXz(), ex2.stuckSpeedY());
+            }
             if ((bd.flags() & McntDefs.BLK_HAS_COMPARATOR) != 0) {
                 mb.markDynamicAnalogOutput();
             }
@@ -7542,6 +7568,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         } else {
             BlockBehaviour.Properties props = buildBlockProperties(bd);
+            Mc264BlockPolish.applyProperties(runtime, Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id()), props);
             BlockState stairBase = null;
             if (McntDefs.blockBaseRefsBlock(bd.base().kind())) {
                 String of = bd.base().of();
@@ -7568,6 +7595,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         long hash = Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id());
         Mc264CraftBlockOps.registerBlockMetadata(blk, hash, bd);
+        Mc264BlockPolish.registerBlock(blk, hash, runtime);
         registeredBlocksByHash.put(hash, blk);
         registeredBlockDefsByHash.put(hash, bd);
         nextBlockDefId = Math.max(nextBlockDefId, bd.defId() + 1);
@@ -7943,10 +7971,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     /** Redirect target for {@link DefaultAttributes#getSupplier(EntityType)} inside {@link LivingEntity}. */
     public static AttributeSupplier resolveEntityAttributes(EntityType<? extends LivingEntity> type) {
         Mc264Adapter ad = active;
-        if (ad != null && type != null) {
-            AttributeSupplier supplier = ad.attributesFor(type);
-            if (supplier != null) {
-                return supplier;
+        if (type != null) {
+            AttributeSupplier zAttr = Mc264Boats.zombieAttributesFor(type);
+            if (zAttr != null) return zAttr;
+            if (ad != null) {
+                AttributeSupplier supplier = ad.attributesFor(type);
+                if (supplier != null) return supplier;
             }
         }
         return DefaultAttributes.getSupplier(type);
@@ -7954,8 +7984,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     /** Head-veto target for {@link DefaultAttributes#hasSupplier(EntityType)} returning {@code true} for Marrow entities. */
     public static boolean hasMarrowEntityAttributes(EntityType<?> type) {
+        if (type == null) return false;
+        if (Mc264Boats.hasZombieAttributes(type)) return true;
         Mc264Adapter ad = active;
-        return ad != null && type != null && ad.registeredEntityDefsByType.containsKey(type);
+        return ad != null && ad.registeredEntityDefsByType.containsKey(type);
     }
 
     /**
@@ -7985,6 +8017,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         Mc264ThrownItem.ClientRenderers.registerAll(registry);
         Mc264ProjectilesClient.registerAll(registry);
+        Mc264BoatsClient.registerAll(registry);
         Mc264FluidsClient.registerPlainEntityRenderers(registry);
         if (registeredEntitiesByDefId.isEmpty()) {
             return;
@@ -8007,7 +8040,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         WritableRegistry<EntityRendererProvider<?>> registry,
         Iterable<EntityType<MarrowEntity>> types
     ) {
-        if (registry == null || types == null) {
+        if (registry == null) {
+            return;
+        }
+        Mc264BoatsClient.registerAll(registry);
+        if (types == null) {
             return;
         }
         for (EntityType<MarrowEntity> type : types) {
@@ -8039,6 +8076,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         Mc264ThrownItem.ClientRenderers.registerAll(registry);
         Mc264ProjectilesClient.registerAll(registry);
+        Mc264BoatsClient.registerAll(registry);
         Mc264FluidsClient.registerPlainEntityRenderers(registry);
     }
 
@@ -11012,6 +11050,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264BiomeRegions.apply(wgRegs, wgSeed, ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
             Mc264MaterialRules.apply(wgRegs, ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
             Mc264BiomeModifiers.apply(wgRegs, wgSeed, ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
+            Mc264BlockPolish.loadRegistryAliases(ad.runtime.getVirtualPack(), ad.runtime.diagnostics());
         }
         ad.runtime.onBeforeWorldLoad();
         ad.clientBlockAcks.markUnpublished();

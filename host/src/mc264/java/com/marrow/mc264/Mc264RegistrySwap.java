@@ -1552,9 +1552,16 @@ public final class Mc264RegistrySwap {
 
                 // 4c-pre. Entities (registered before items so MSEG SpawnEggItem can resolve EntityType).
                 for (PendingEntity pe : pendingEntities) {
-                    EntityType<MarrowEntity> type = adapter.registerEntityDef(pe.rebased(), pe.id());
-                    addedEntities.add(type);
-                    newValues.add(type);
+                    McntDefs.EntityDef ed = pe.rebased();
+                    if (ed.base != null && ed.base.isAnyBoat()) {
+                        newValues.add(Mc264Boats.registerBoat(ed, pe.id()));
+                    } else if (ed.base != null && ed.base.isZombie()) {
+                        newValues.add(Mc264Boats.registerZombie(ed, pe.id(), adapter.runtime()));
+                    } else {
+                        EntityType<MarrowEntity> type = adapter.registerEntityDef(ed, pe.id());
+                        addedEntities.add(type);
+                        newValues.add(type);
+                    }
                 }
 
                 // 4c. Items: resolve paired block_id by id_hash; keep slot-local tab_id for tab resolution below.

@@ -40,8 +40,14 @@ pub const ENT_BASE_ARROW: u8 = 2u8
 pub const ENT_BASE_THROWN_WEAPON: u8 = 3u8
 /// `EntityBaseDef.kind`: bouncing, fused `ThrowableItemProjectile` emitting sparks and firing `PROJ_EV_FUSE_EXPIRED`.
 pub const ENT_BASE_FUSED_THROWN: u8 = 4u8
+/// `EntityBaseDef.kind`: vanilla `Boat` paired with `BoatItem` (`default_item_hash`), dispenser behavior, and `AbstractBoatRenderer`.
+pub const ENT_BASE_BOAT: u8 = 5u8
+/// `EntityBaseDef.kind`: vanilla `ChestBoat` paired with `BoatItem` (`default_item_hash`), 27-slot chest inventory, dispenser behavior, and `AbstractBoatRenderer`.
+pub const ENT_BASE_CHEST_BOAT: u8 = 6u8
+/// `EntityBaseDef.kind`: vanilla `Zombie` subclass with optional `MEXT`/`MZMB` texture, emissive eyes, flags, and sound preset.
+pub const ENT_BASE_ZOMBIE: u8 = 7u8
 /// Highest valid `ENT_BASE_*` kind.
-pub const ENT_BASE_MAX: u8 = 4u8
+pub const ENT_BASE_MAX: u8 = 7u8
 
 /// `EntityBaseDef.flags` bit 0: render the thrown item at full brightness (`ThrownItemRenderer(..., fullBright=true)`).
 pub const ENT_BASE_FLAG_FULL_BRIGHT: u8 = 1u8 << 0u8
@@ -167,6 +173,26 @@ pub fn ContentPackBuilder.set_entity_thrown_item(
     })
 }
 
+/// Configures the most recently added `EntityDef` matching `ns:path` as a custom `Boat`
+/// (`ENT_BASE_BOAT`) paired with `drop_item_hash` (`BoatItem` + `DispenseBehaviorIds.BOAT`).
+pub fn ContentPackBuilder.set_entity_boat(mut b: ContentPackBuilder, ns: str, path: str, drop_item_hash: u64) -> bool {
+    b.set_entity_base(ns, path, EntityBaseDef {
+        kind: ENT_BASE_BOAT, break_particle_count: 0u8, flags: 0u8,
+        hit_damage: 0.0f32, gravity: 0.0f32, render_scale: 1.0f32,
+        default_item_hash: drop_item_hash, hit_sound_hash: 0u64,
+    })
+}
+
+/// Configures the most recently added `EntityDef` matching `ns:path` as a custom `ChestBoat`
+/// (`ENT_BASE_CHEST_BOAT`) paired with `drop_item_hash` (`BoatItem` + `DispenseBehaviorIds.BOAT`).
+pub fn ContentPackBuilder.set_entity_chest_boat(mut b: ContentPackBuilder, ns: str, path: str, drop_item_hash: u64) -> bool {
+    b.set_entity_base(ns, path, EntityBaseDef {
+        kind: ENT_BASE_CHEST_BOAT, break_particle_count: 0u8, flags: 0u8,
+        hit_damage: 0.0f32, gravity: 0.0f32, render_scale: 1.0f32,
+        default_item_hash: drop_item_hash, hit_sound_hash: 0u64,
+    })
+}
+
 priv fn menb_validate_def(d: EntityBaseDef) -> bool {
     if d.kind == ENT_BASE_NONE || d.kind > ENT_BASE_MAX {
         return false
@@ -186,7 +212,7 @@ priv fn menb_validate_def(d: EntityBaseDef) -> bool {
     if !std.f32.is_finite(d.render_scale) || d.render_scale < 0.0f32 || d.render_scale > 16.0f32 {
         return false
     }
-    if (d.kind == ENT_BASE_THROWN_ITEM || d.kind == ENT_BASE_FUSED_THROWN) && d.default_item_hash == 0u64 {
+    if (d.kind == ENT_BASE_THROWN_ITEM || d.kind == ENT_BASE_FUSED_THROWN || d.kind == ENT_BASE_BOAT || d.kind == ENT_BASE_CHEST_BOAT) && d.default_item_hash == 0u64 {
         return false
     }
     true

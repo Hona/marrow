@@ -72,7 +72,7 @@ import net.minecraft.world.phys.shapes.VoxelShape;
  * <p>Compiled directly against unobfuscated {@code 26.4.1} on JDK 25: zero runtime bytecode
  * emission, zero {@code MVMAP}, and zero reflection.
  */
-public sealed class MarrowBlock extends Block implements WorldlyContainerHolder, MarrowBlockBases.MarrowBlockRef permits MarrowBlock.Waterlogged, MarrowBlock.Bonemealable {
+public sealed class MarrowBlock extends Block implements WorldlyContainerHolder, MarrowBlockBases.MarrowBlockRef permits MarrowBlock.Waterlogged, MarrowBlock.Bonemealable, MarrowBlock.BeaconBeam {
     /** Custom {@code active} boolean property backing {@link McntDefs#STATE_ACTIVE}. */
     public static final BooleanProperty ACTIVE = BooleanProperty.create("active");
     /** Custom {@code tier} integer property ({@code 0..3}) backing {@link McntDefs#STATE_TIER}. */
@@ -239,6 +239,22 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             if (isAlwaysWaterlogged()) return ItemStack.EMPTY;
             return SimpleWaterloggedBlock.super.pickupBlock(entity, level, pos, state);
         }
+    }
+
+    /** {@link MarrowBlock} subclass implementing {@link net.minecraft.world.level.block.BeaconBeamBlock} for {@code MBX2} beacon tinting. */
+    public static final class BeaconBeam extends MarrowBlock implements net.minecraft.world.level.block.BeaconBeamBlock {
+        private final int beamColor;
+        BeaconBeam(
+            int defId, int stateBits, boolean faceClicked, boolean doubleTall, boolean airLike,
+            List<McntDefs.StatePropDef> stateProps, BlockBehaviour.Properties properties,
+            boolean signalSource, VoxelShape outlineShape, VoxelShape collisionShape,
+            Msh2ShapeReader shapes, HostCoreRuntime runtime, int beamColor
+        ) {
+            super(defId, stateBits, faceClicked, doubleTall, airLike, stateProps, properties,
+                signalSource, outlineShape, collisionShape, shapes, runtime);
+            this.beamColor = beamColor;
+        }
+        @Override public int getColor() { return this.beamColor; }
     }
 
     /** {@link MarrowBlock} subclass implementing {@link BonemealableBlock} when {@link McntDefs#MBLX_BONEMEALABLE} is set. */
@@ -515,6 +531,27 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         }
         return new MarrowBlock(defId, stateBits, faceClicked, doubleTall, airLike, stateProps, properties,
             signalSource, outlineShape, collisionShape, shapes, runtime);
+    }
+
+    private net.minecraft.world.phys.Vec3 stuckSpeed;
+
+    /** Configures optional {@code MBX2} {@code makeStuckInBlock} multiplier vector. */
+    void configureStuckSpeed(float xz, float y) {
+        if (xz > 0.0f) {
+            float ey = y > 0.0f ? y : xz;
+            this.stuckSpeed = new net.minecraft.world.phys.Vec3(xz, ey, xz);
+        }
+    }
+
+    /** Creates a {@link BeaconBeam} {@link MarrowBlock} implementing {@code BeaconBeamBlock}. */
+    static MarrowBlock createBeaconBeam(
+        int defId, int stateBits, boolean faceClicked, boolean doubleTall, boolean airLike,
+        List<McntDefs.StatePropDef> stateProps, BlockBehaviour.Properties properties,
+        boolean signalSource, VoxelShape outlineShape, VoxelShape collisionShape,
+        Msh2ShapeReader shapes, HostCoreRuntime runtime, int beamColor
+    ) {
+        return new BeaconBeam(defId, stateBits, faceClicked, doubleTall, airLike, stateProps, properties,
+            signalSource, outlineShape, collisionShape, shapes, runtime, beamColor);
     }
 
     /** Configures {@code MCNT} flags and optional {@code MBLX} extras immediately after construction. */
@@ -1874,6 +1911,9 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         net.minecraft.world.entity.InsideBlockEffectApplier applier, boolean intersects
     ) {
         super.entityInside(state, level, pos, entity, applier, intersects);
+        if (this.stuckSpeed != null && entity != null) {
+            entity.makeStuckInBlock(state, this.stuckSpeed);
+        }
         if (runtime != null && entity != null && this.extras.hasFlag(McntDefs.MBLX_ENTITY_INSIDE_EVENT)
             && level instanceof ServerLevel sl && runtime.hasActiveExtHooks()) {
             runtime.invokeBlockEvent(
