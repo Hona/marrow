@@ -8840,6 +8840,21 @@ test "v23_agent_mouse_mirror_in_world_and_panel_suppression" {
             assert (out9 & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
             assert (raw_read_u32(f_addr + wire.HF_MOUSE_BUTTONS) & 2u32) == 0u32
 
+            // 5. Middle-click is mirrored like the other buttons and releases cleanly.
+            let c_mid_down: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            c_mid_down.agent.pending_mouse.push(agent.PendingMouse { x: 10.0f32, y: 10.0f32, button: 2u8, action: agent.MOUSE_ACTION_DOWN })
+            rt_slot_put<RuntimeCore>(ch, move c_mid_down)
+            let out_mid_down: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out_mid_down & wire.OUT_MOVEMENT_OVERRIDE) != 0u32
+            assert (raw_read_u32(f_addr + wire.HF_MOUSE_BUTTONS) & 7u32) == 4u32
+
+            let c_mid_up: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            c_mid_up.agent.pending_mouse.push(agent.PendingMouse { x: 10.0f32, y: 10.0f32, button: 2u8, action: agent.MOUSE_ACTION_UP })
+            rt_slot_put<RuntimeCore>(ch, move c_mid_up)
+            let out_mid_up: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out_mid_up & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
+            assert (raw_read_u32(f_addr + wire.HF_MOUSE_BUTTONS) & 7u32) == 0u32
+
             // 5. Out-of-range buttons (> 7), mouse_move, and non-finite coordinates are ignored by the mirror.
             let c6: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
             c6.agent.pending_mouse.push(agent.PendingMouse { x: 10.0f32, y: 10.0f32, button: 8u8, action: agent.MOUSE_ACTION_DOWN })
