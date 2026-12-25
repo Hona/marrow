@@ -2439,6 +2439,10 @@ pub fn SimState.new() -> SimState {
     let dims: Vec<DimWorld> = Vec.with_capacity<DimWorld>(4u64)
     dims.push(DimWorld.new(0i32))
     let clip: Rect = full_clip_rect(1920i32, 1080i32)
+    // Reserved here, because a mod may set these in a frame that must not allocate.
+    let cam_ctrl: SimCameraCtrl = sim_camera_ctrl_new()
+    cam_ctrl.fov_scales.reserve(4u64)
+    cam_ctrl.smooth_modes.reserve(4u64)
     SimState {
         mc_version: wire.MC_1_21_1
         frame: 0u64
@@ -2518,7 +2522,7 @@ pub fn SimState.new() -> SimState {
         smooth_camera_override: SMOOTH_CAMERA_INHERIT
         hand_hidden: false
         block_outline_hidden: false
-        cam_ctrl: sim_camera_ctrl_new()
+        cam_ctrl: move cam_ctrl
         entity_pose_offsets: sim_entity_pose_table_new()
         camera_active: false
         camera_pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
