@@ -30,7 +30,7 @@ pub const CAP_SAVE: u64 = 1u64 << 12u32
 pub const CAP_AUDIO: u64 = 1u64 << 13u32
 /// Engine capability: capture 48 kHz mono 16-bit PCM audio from the microphone (client-only).
 pub const CAP_MIC: u64 = 1u64 << 14u32
-/// Engine capability: read player-edited files under `config/<mod_id>/` (client-only).
+/// Engine capability: read player-edited files under `<gameDir>/config/<mod_id>/` and read/write sandboxed exports under `<gameDir>/exports/<mod_id>/` (client-only).
 pub const CAP_FILES: u64 = 1u64 << 15u32
 
 /// Host capability (privileged): direct filesystem access outside `.clot` and config.

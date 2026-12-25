@@ -18,9 +18,11 @@ import {
   sortCapsForDisplay,
 } from "./capabilities";
 import {
+  getModFirstVersionBlocker,
   hasForbiddenBinaryExt,
   inspectMarrowArchive,
   inspectPackageBlood,
+  isAllowedReleaseUrl,
   MAX_ARCHIVE_ENTRIES,
   MAX_MANIFEST_BYTES,
   parseMarrowManifest,
@@ -211,7 +213,7 @@ describe("CAP_PERMISSION_LABELS and categories", () => {
   test("maps expected player-facing labels and never hides Mic", () => {
     expect(CAP_PERMISSION_LABELS.Mic).toBe("Use your microphone");
     expect(CAP_PERMISSION_LABELS.Audio).toBe("Play sound");
-    expect(CAP_PERMISSION_LABELS.Files).toBe("Read mod config files");
+    expect(CAP_PERMISSION_LABELS.Files).toBe("Read mod config & read/write mod exports");
     expect(CAP_PERMISSION_LABELS.Net).toBe("Multiplayer sync");
     expect(CAP_PERMISSION_LABELS.WorldRead).toBe("Read nearby world");
     expect(CAP_PERMISSION_LABELS.WorldWrite).toBe("Change blocks & world");
@@ -883,5 +885,101 @@ describe("inspectMarrowArchive", () => {
 
     const tiny = await inspectMarrowArchive(new Uint8Array([1, 2, 3]));
     expect(tiny.ok).toBe(false);
+  });
+});
+
+describe("mod submission first-version gate", () => {
+  test("isAllowedReleaseUrl matches registry HTTPS host rules", () => {
+    expect(isAllowedReleaseUrl("https://github.com/you/vein/releases/download/v0.0.1/vein-0.0.1.marrow")).toBe(true);
+    expect(isAllowedReleaseUrl("https://codeberg.org/you/vein/releases/download/v0.0.1/vein-0.0.1.marrow")).toBe(true);
+    expect(isAllowedReleaseUrl("https://gitlab.com/you/vein/-/releases/v0.0.1/downloads/vein-0.0.1.marrow")).toBe(true);
+    expect(isAllowedReleaseUrl("  https://GITHUB.COM/you/vein/releases/download/v0.0.1/a.marrow  ")).toBe(true);
+
+    for (const bad of [
+      "",
+      "   ",
+      "not-a-url",
+      "http://github.com/you/vein/releases/download/v0.0.1/a.marrow",
+      "https://github.com:443/you/vein/releases/download/v0.0.1/a.marrow",
+      "https://user:pass@github.com/you/vein/a.marrow",
+      "https://example.com/you/vein/a.marrow",
+      "https://github.com",
+      "https://github.com/",
+    ]) {
+      expect(isAllowedReleaseUrl(bad)).toBe(false);
+    }
+  });
+
+  test("getModFirstVersionBlocker blocks empty versions until archive and URL are valid", () => {
+    const goodUrl = "https://github.com/you/vein/releases/download/v0.0.1/vein-0.0.1.marrow";
+
+    expect(
+      getModFirstVersionBlocker({
+        readingFile: true,
+        hasBadFile: false,
+        hasValidArchive: true,
+        downloadUrl: goodUrl,
+        version: "0.0.1",
+      })?.label
+    ).toBe("Reading .marrow...");
+
+    expect(
+      getModFirstVersionBlocker({
+        readingFile: false,
+        hasBadFile: true,
+        hasValidArchive: false,
+        downloadUrl: goodUrl,
+        version: "0.0.1",
+      })?.label
+    ).toBe("Fix .marrow file");
+
+    const empty = getModFirstVersionBlocker({
+      readingFile: false,
+      hasBadFile: false,
+      hasValidArchive: false,
+      downloadUrl: "",
+      version: "0.0.1",
+    });
+    expect(empty?.label).toBe("Drop .marrow to verify");
+    expect(empty?.hint).toContain("first version");
+
+    const urlOnly = getModFirstVersionBlocker({
+      readingFile: false,
+      hasBadFile: false,
+      hasValidArchive: false,
+      downloadUrl: goodUrl,
+      version: "0.0.1",
+    });
+    expect(urlOnly?.label).toBe("Drop .marrow to verify");
+    expect(urlOnly?.hint).toContain("empty versions");
+
+    const archiveOnly = getModFirstVersionBlocker({
+      readingFile: false,
+      hasBadFile: false,
+      hasValidArchive: true,
+      downloadUrl: "",
+      version: "0.2.0",
+    });
+    expect(archiveOnly?.label).toBe("Add release URL");
+    expect(archiveOnly?.hint).toContain("v0.2.0");
+
+    const badUrl = getModFirstVersionBlocker({
+      readingFile: false,
+      hasBadFile: false,
+      hasValidArchive: true,
+      downloadUrl: "http://example.com/vein.marrow",
+      version: "0.0.1",
+    });
+    expect(badUrl?.label).toBe("Fix release URL");
+
+    expect(
+      getModFirstVersionBlocker({
+        readingFile: false,
+        hasBadFile: false,
+        hasValidArchive: true,
+        downloadUrl: goodUrl,
+        version: "0.0.1",
+      })
+    ).toBeNull();
   });
 });

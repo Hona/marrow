@@ -2128,3 +2128,76 @@ export async function inspectMarrowArchive(buf: Uint8Array): Promise<InspectedMa
     warnings,
   };
 }
+
+const ALLOWED_RELEASE_HOSTS = new Set(["github.com", "codeberg.org", "gitlab.com"]);
+
+/**
+ * Mirrors `isAllowedDownloadUrl` in `MarrowMC/registry/scripts/validate.ts`
+ * (HTTPS on github.com, codeberg.org, or gitlab.com, no port or credentials)
+ * and requires a non-empty path for a release download URL.
+ */
+export function isAllowedReleaseUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /^https:\/\/[^/?#]*:/i.test(trimmed)) return false;
+  try {
+    const u = new URL(trimmed);
+    return (
+      u.protocol === "https:" &&
+      !u.username &&
+      !u.password &&
+      ALLOWED_RELEASE_HOSTS.has(u.hostname.toLowerCase()) &&
+      u.pathname.length > 1
+    );
+  } catch {
+    return false;
+  }
+}
+
+export interface ModFirstVersionBlocker {
+  label: string;
+  hint: string;
+}
+
+/**
+ * Returns the disabled-button label and plain-English reason when a mod
+ * submission does not yet have a valid first version (verified `.marrow`
+ * archive plus an allowed HTTPS release download URL), or `null` when ready.
+ */
+export function getModFirstVersionBlocker(input: {
+  readingFile: boolean;
+  hasBadFile: boolean;
+  hasValidArchive: boolean;
+  downloadUrl: string;
+  version: string;
+}): ModFirstVersionBlocker | null {
+  const trimmedUrl = input.downloadUrl.trim();
+  const hasUrl = trimmedUrl.length > 0;
+  const ver = input.version.trim() || "0.0.1";
+  if (input.readingFile) {
+    return { label: "Reading .marrow...", hint: "Checking marrow.blood locally." };
+  }
+  if (input.hasBadFile) {
+    return { label: "Fix .marrow file", hint: "Drop a valid .marrow archive to include your first version." };
+  }
+  if (!input.hasValidArchive) {
+    return {
+      label: "Drop .marrow to verify",
+      hint: hasUrl
+        ? "Drop the matching .marrow file to verify your first version. Registry checks reject empty versions."
+        : "Every mod needs a first version. Drop a .marrow file and add its release download URL to open a PR.",
+    };
+  }
+  if (!hasUrl) {
+    return {
+      label: "Add release URL",
+      hint: `Paste the release download URL for v${ver}. Registry checks reject empty versions.`,
+    };
+  }
+  if (!isAllowedReleaseUrl(trimmedUrl)) {
+    return {
+      label: "Fix release URL",
+      hint: "Use an HTTPS release URL on github.com, codeberg.org, or gitlab.com.",
+    };
+  }
+  return null;
+}
