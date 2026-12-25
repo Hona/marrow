@@ -119,6 +119,8 @@ public final class LodBridgeCodec {
     public static final int CAM_DETACH_PICK_FROM_CAMERA = 1 << 8;
     public static final int CAM_DETACH_SNAP_ROTATION = 1 << 9;
     public static final int CAM_DETACH_FLAG_MASK = (1 << 10) - 1;
+    /** Largest absolute detached camera coordinate in blocks (mirrors {@code marrow.CAMERA_COORD_MAX}). */
+    public static final double CAMERA_COORD_MAX = 30_000_000.0;
 
     public static final int INPUT_CAP_MOVEMENT = 1;
     public static final int INPUT_CAP_KEEP_SNEAK = 1 << 1;
@@ -978,6 +980,10 @@ public final class LodBridgeCodec {
     /** Decoded {@link #MRHI_RES_CAMERA_EXT} payload. */
     public record CameraExtSpec(int inputCapFlags, float lightmapBrightness) {}
 
+    private static boolean isValidCameraCoord(double v) {
+        return Double.isFinite(v) && Math.abs(v) <= CAMERA_COORD_MAX;
+    }
+
     /** Encodes an 80-byte {@link #MRHI_RES_DETACHED_CAMERA} packet, returning {@code 80} or {@code -1}. */
     public static int encodeDetachedCamera(
         byte[] dst, int off, int flags,
@@ -999,8 +1005,8 @@ public final class LodBridgeCodec {
             putIntLE(dst, off, MRHI_RES_DETACHED_CAMERA);
             return MRHI_RES_DETACHED_CAMERA_BYTES;
         }
-        if (!Double.isFinite(prevX) || !Double.isFinite(prevY) || !Double.isFinite(prevZ)
-            || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+        if (!isValidCameraCoord(prevX) || !isValidCameraCoord(prevY) || !isValidCameraCoord(prevZ)
+            || !isValidCameraCoord(x) || !isValidCameraCoord(y) || !isValidCameraCoord(z)
             || !Float.isFinite(yaw) || !Float.isFinite(pitch)
             || !Float.isFinite(xBobO) || !Float.isFinite(yBobO)
             || !Float.isFinite(xBob) || !Float.isFinite(yBob)) {
@@ -1049,8 +1055,8 @@ public final class LodBridgeCodec {
         float ybo = Float.intBitsToFloat(getIntLE(src, off + 68));
         float xb = Float.intBitsToFloat(getIntLE(src, off + 72));
         float yb = Float.intBitsToFloat(getIntLE(src, off + 76));
-        if (!Double.isFinite(px) || !Double.isFinite(py) || !Double.isFinite(pz)
-            || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+        if (!isValidCameraCoord(px) || !isValidCameraCoord(py) || !isValidCameraCoord(pz)
+            || !isValidCameraCoord(x) || !isValidCameraCoord(y) || !isValidCameraCoord(z)
             || !Float.isFinite(yaw) || !Float.isFinite(pitch)
             || !Float.isFinite(xbo) || !Float.isFinite(ybo)
             || !Float.isFinite(xb) || !Float.isFinite(yb)) {

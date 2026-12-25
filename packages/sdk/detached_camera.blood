@@ -14,7 +14,7 @@ pub const CAM_DETACH_DISABLE_SMART_CULL: u32 = 1u32 << 2u32
 pub const CAM_DETACH_SHOW_LOCAL_PLAYER: u32 = 1u32 << 3u32
 /// `DetachedCameraSpec.flags` bit 4: render a glowing outline around the local player in their team color while detached.
 pub const CAM_DETACH_OUTLINE_LOCAL_PLAYER: u32 = 1u32 << 4u32
-/// `DetachedCameraSpec.flags` bit 5: orient, bob, and light first-person hands from the detached camera pose.
+/// `DetachedCameraSpec.flags` bit 5: orient, bob, and light first-person hands from the detached camera pose. When unset, the first-person hand is hidden while detached.
 pub const CAM_DETACH_HAND_FOLLOW_CAMERA: u32 = 1u32 << 5u32
 /// `DetachedCameraSpec.flags` bit 6: suppress submersion fog (`Camera.getFogType() -> FogType.NONE`) while detached.
 pub const CAM_DETACH_HIDE_SUBMERSION_FOG: u32 = 1u32 << 6u32
@@ -113,7 +113,7 @@ pub fn detached_camera_spec_from_pose(active: bool, x: f64, y: f64, z: f64, yaw:
             | CAM_DETACH_SHOW_LOCAL_PLAYER | CAM_DETACH_HIDE_IN_BLOCK_OVERLAY | CAM_DETACH_SNAP_ROTATION,
         prev_x: x, prev_y: y, prev_z: z,
         x, y, z,
-        yaw, pitch: clamp_camera_pitch(pitch),
+        yaw, pitch: if std.f32.is_finite(pitch) { clamp_camera_pitch(pitch) } else { pitch },
         x_bob_o: 0.0f32, y_bob_o: 0.0f32, x_bob: 0.0f32, y_bob: 0.0f32,
     }
 }
@@ -122,6 +122,12 @@ pub fn detached_camera_spec_from_pose(active: bool, x: f64, y: f64, z: f64, yaw:
 @budget(max_heap_allocs: 0)
 pub fn clamp_camera_pitch(pitch: f32) -> f32 {
     if pitch < -90.0f32 { -90.0f32 } else if pitch > 90.0f32 { 90.0f32 } else { pitch }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn camera_coord_valid(v: f64) -> bool {
+    std.f64.is_finite(v) && std.f64.abs(v) <= CAMERA_COORD_MAX
 }
 
 /// Returns `true` when `spec` has no unknown flag bits, all floats are finite, and every coordinate lies
@@ -134,9 +140,9 @@ pub fn detached_camera_spec_valid(spec: DetachedCameraSpec) -> bool {
     if (spec.flags & CAM_DETACH_ACTIVE) == 0u32 {
         return spec.flags == 0u32
     }
-    std.f64.abs(spec.prev_x) <= CAMERA_COORD_MAX && std.f64.abs(spec.prev_y) <= CAMERA_COORD_MAX
-        && std.f64.abs(spec.prev_z) <= CAMERA_COORD_MAX && std.f64.abs(spec.x) <= CAMERA_COORD_MAX
-        && std.f64.abs(spec.y) <= CAMERA_COORD_MAX && std.f64.abs(spec.z) <= CAMERA_COORD_MAX
+    camera_coord_valid(spec.prev_x) && camera_coord_valid(spec.prev_y)
+        && camera_coord_valid(spec.prev_z) && camera_coord_valid(spec.x)
+        && camera_coord_valid(spec.y) && camera_coord_valid(spec.z)
         && std.f32.is_finite(spec.yaw) && std.f32.is_finite(spec.pitch)
         && std.f32.is_finite(spec.x_bob_o) && std.f32.is_finite(spec.y_bob_o)
         && std.f32.is_finite(spec.x_bob) && std.f32.is_finite(spec.y_bob)

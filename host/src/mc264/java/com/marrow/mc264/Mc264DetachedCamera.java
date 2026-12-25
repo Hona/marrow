@@ -446,8 +446,9 @@ public final class Mc264DetachedCamera {
 
     /** Returns {@code true} while the camera is detached and the hand does not follow it. */
     public static boolean shouldHideHand() {
-        return (detachFlags & LodBridgeCodec.CAM_DETACH_ACTIVE) != 0
-            && (detachFlags & LodBridgeCodec.CAM_DETACH_HAND_FOLLOW_CAMERA) == 0;
+        int fl = detachFlags;
+        return (fl & LodBridgeCodec.CAM_DETACH_ACTIVE) != 0
+            && (fl & LodBridgeCodec.CAM_DETACH_HAND_FOLLOW_CAMERA) == 0;
     }
 
     private static boolean insidePlayer() {
@@ -676,7 +677,7 @@ public final class Mc264DetachedCamera {
         return (inputCapFlags & LodBridgeCodec.INPUT_CAP_BLOCK_INTERACT) != 0;
     }
 
-    /** {@code HEAD_OVERRIDE_REF} on {@code MultiPlayerGameMode.useItemOn}. */
+    /** {@code HEAD_OVERRIDE_REF} on {@code MultiPlayerGameMode.useItem} and {@code useItemOn}. */
     public static InteractionResult overrideUseItemOn() {
         return (inputCapFlags & LodBridgeCodec.INPUT_CAP_BLOCK_INTERACT) != 0
             ? InteractionResult.PASS : null;

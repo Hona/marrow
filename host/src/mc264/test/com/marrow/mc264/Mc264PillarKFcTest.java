@@ -33,6 +33,19 @@ public final class Mc264PillarKFcTest {
         check(LodBridgeCodec.encodeDetachedCamera(dbuf, 0, 1 << 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == -1, "bad flag rejected");
         check(LodBridgeCodec.encodeDetachedCamera(dbuf, 0, LodBridgeCodec.CAM_DETACH_SHOW_LOCAL_PLAYER, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == -1, "flags without ACTIVE rejected");
         check(LodBridgeCodec.encodeDetachedCamera(dbuf, 0, LodBridgeCodec.CAM_DETACH_ACTIVE, Double.NaN, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == -1, "NaN rejected");
+        check(LodBridgeCodec.encodeDetachedCamera(dbuf, 0, LodBridgeCodec.CAM_DETACH_ACTIVE, Double.POSITIVE_INFINITY, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == -1, "+Inf rejected");
+        check(LodBridgeCodec.encodeDetachedCamera(dbuf, 0, LodBridgeCodec.CAM_DETACH_ACTIVE, 0, 0, 0, 0, Double.NEGATIVE_INFINITY, 0, 0, 0, 0, 0, 0, 0) == -1, "-Inf rejected");
+        check(LodBridgeCodec.encodeDetachedCamera(dbuf, 0, LodBridgeCodec.CAM_DETACH_ACTIVE, 0, 0, 0, 1.0e20, 0, 0, 0, 0, 0, 0, 0, 0) == -1, "coord > CAMERA_COORD_MAX rejected");
+        check(LodBridgeCodec.encodeDetachedCamera(dbuf, 0, LodBridgeCodec.CAM_DETACH_ACTIVE, 0, 0, -(LodBridgeCodec.CAMERA_COORD_MAX + 1.0), 0, 0, 0, 0, 0, 0, 0, 0, 0) == -1, "prevZ < -CAMERA_COORD_MAX rejected");
+        check(LodBridgeCodec.encodeDetachedCamera(dbuf, 0, LodBridgeCodec.CAM_DETACH_ACTIVE,
+            LodBridgeCodec.CAMERA_COORD_MAX, -LodBridgeCodec.CAMERA_COORD_MAX, 0,
+            -LodBridgeCodec.CAMERA_COORD_MAX, LodBridgeCodec.CAMERA_COORD_MAX, 0,
+            0, 0, 0, 0, 0, 0) == 80, "exact +/-CAMERA_COORD_MAX accepted");
+        check(LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 80) != null, "decode exact +/-CAMERA_COORD_MAX");
+        ByteBuffer.wrap(dbuf).order(ByteOrder.LITTLE_ENDIAN).putDouble(32, 1.0e20);
+        check(LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 80) == null, "decode rejects x > CAMERA_COORD_MAX");
+        ByteBuffer.wrap(dbuf).order(ByteOrder.LITTLE_ENDIAN).putDouble(32, 0.0).putDouble(24, -(LodBridgeCodec.CAMERA_COORD_MAX + 1.0));
+        check(LodBridgeCodec.decodeDetachedCamera(dbuf, 0, 80) == null, "decode rejects prevZ < -CAMERA_COORD_MAX");
 
         byte[] ebuf = new byte[LodBridgeCodec.MRHI_RES_CAMERA_EXT_BYTES];
         check(LodBridgeCodec.encodeCameraExt(ebuf, 0, LodBridgeCodec.INPUT_CAP_FLAG_MASK, 16.0f) == 16, "encodeCameraExt 16 B");
