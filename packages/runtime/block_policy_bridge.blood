@@ -17,6 +17,8 @@ pub const HC_SET_BLOCK_BLAST_RESISTANCE: u32 = 132u32
 pub const HC_BLOCK_POLICY_CLEAR_SLOT: u32 = 133u32
 /// Host sync opcode: set or clear a per-block runtime `MBLX_*` flag-disable override.
 pub const HC_SET_BLOCK_FLAG_OVERRIDE: u32 = 144u32
+/// Host sync opcode: set or clear a per-position dynamic multi-AABB block shape and optional pick-item hash.
+pub const HC_SET_BLOCK_SHAPE: u32 = 151u32
 /// Host sync opcode: set or clear batched client-side per-position `0xRRGGBBAA` block tints.
 pub const SYNC_OP_SET_BLOCK_TINT_BATCH: u32 = 421u32
 
@@ -99,6 +101,7 @@ pub fn rt_block_policy_flush_pending(mut b: HostBridge) needs { sys.SysC } {
 pub fn rt_is_ww_block_policy_op(op: u32) -> bool {
     (op >= marrow.OP_WW_SET_COLLISION_POLICY && op <= marrow.OP_WW_SET_BLOCK_BLAST_RESISTANCE)
         || op == marrow.OP_WW_SET_BLOCK_FLAG_OVERRIDE
+        || op == marrow.OP_WW_SET_BLOCK_SHAPE
 }
 
 /// Returns `true` when `op` is `OP_GPU_SET_BLOCK_TINT_BATCH`.
@@ -257,6 +260,37 @@ priv fn rtw_set_block_flag_override(
     ok
 }
 
+/// Runtime implementation of `WorldWrite.set_block_shape`.
+pub fn rtw_set_block_shape(
+    mut b: HostBridge,
+    slot: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    channel_mask: u8,
+    boxes: [content.QuarterBox],
+    pick_item_hash: u64,
+) -> bool needs { sys.SysC } {
+    let raw: [u8; 416] = [0u8; 416]
+    wire.put_u32_le(mut raw, 0u64, slot)
+    let n: u64 = marrow.encode_set_block_shape_req(mut raw[4u64..416u64], dim, x, y, z, channel_mask, boxes, pick_item_hash)
+    if n == 0u64 { return false }
+    let has_data: bool = boxes.len() > 0u64 || pick_item_hash != 0u64
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        let ok: bool = marrow.sim_set_block_shape_locked(mut b.sim.block_policy, slot, dim, x, y, z, channel_mask, boxes, pick_item_hash)
+        if ok && has_data { rt_block_policy_mark_slot(mut b, slot) }
+        return ok
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, HC_SET_BLOCK_SHAPE, raw[0u64..(4u64 + n)], mut out)
+    let ok: bool = rc == 1i32 && out[0u64] == 1u8
+    if ok && has_data { rt_block_policy_mark_slot(mut b, slot) }
+    ok
+}
+
 /// Raw-pointer dispatcher for `OP_WW_SET_COLLISION_POLICY`, `OP_WW_SET_BLOCK_COLLISION_POLICY`,
 /// `OP_WW_SET_BLOCK_BLAST_RESISTANCE`, and `OP_WW_SET_BLOCK_FLAG_OVERRIDE`.
 pub fn rt_dispatch_ww_block_policy_raw(
@@ -374,6 +408,53 @@ pub fn rt_dispatch_ww_block_policy_raw(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         let ok: bool = rtw_set_block_flag_override(mut b_sl[0u64], mod_slot, block_hash, flag_mask, en_b == 1u8)
+        return bp_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_SET_BLOCK_SHAPE {
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if il < marrow.BLOCK_SHAPE_REQ_HDR_BYTES || il > marrow.BLOCK_SHAPE_REQ_MAX_BYTES || in_ptr == 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let raw: [u8; 416] = [0u8; 416]
+        wire.put_u32_le(mut raw, 0u64, mod_slot)
+        sys.SysC.msys_mem_copy(in_ptr, mut raw[4u64..(4u64 + il)])
+        let dim: i32 = wire.get_i32_le(raw, 4u64)
+        let x: i32 = wire.get_i32_le(raw, 8u64)
+        let y: i32 = wire.get_i32_le(raw, 12u64)
+        let z: i32 = wire.get_i32_le(raw, 16u64)
+        let cm: u8 = raw[20u64]
+        let bcnt: u64 = raw[21u64].to_u64()
+        let pad: u16 = wire.get_u16_le(raw, 22u64)
+        let pick: u64 = wire.get_u64_le(raw, 24u64)
+        if pad != 0u16
+            || (cm & (~marrow.BLOCK_SHAPE_CH_MASK)) != 0u8
+            || bcnt > marrow.DYN_SHAPE_MAX_BOXES
+            || (cm == 0u8 && bcnt > 0u64)
+            || il != marrow.BLOCK_SHAPE_REQ_HDR_BYTES + bcnt * marrow.DYN_SHAPE_BOX_BYTES
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let boxes: [content.QuarterBox; 32] = [content.QuarterBox { min_x: 0i16, min_y: 0i16, min_z: 0i16, max_x: 1i16, max_y: 1i16, max_z: 1i16 }; 32]
+        let i: u64 = 0u64
+        while i < bcnt {
+            let .Some(qb) = marrow.decode_quarter_box_le(raw, 32u64 + i * marrow.DYN_SHAPE_BOX_BYTES) else {
+                return bp_reply_bool(out_ptr, out_cap, false)
+            }
+            boxes[i] = qb
+            i += 1u64
+        }
+        let has_data: bool = bcnt > 0u64 || pick != 0u64
+        if b_sl[0u64].host_sync_call_fn == 0u64 {
+            if rt_bridge_uses_live_world(b_sl[0u64]) { return bp_reply_bool(out_ptr, out_cap, false) }
+            let ok: bool = marrow.sim_set_block_shape_locked(mut b_sl[0u64].sim.block_policy, mod_slot, dim, x, y, z, cm, boxes[0u64..bcnt], pick)
+            if ok && has_data { rt_block_policy_mark_slot(mut b_sl[0u64], mod_slot) }
+            return bp_reply_bool(out_ptr, out_cap, ok)
+        }
+        if !rt_host_sync_mut_allowed(b_sl[0u64]) { return bp_reply_bool(out_ptr, out_cap, false) }
+        let out: [u8; 1] = [0u8; 1]
+        let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], HC_SET_BLOCK_SHAPE, raw[0u64..(4u64 + il)], mut out)
+        let ok: bool = rc == 1i32 && out[0u64] == 1u8
+        if ok && has_data { rt_block_policy_mark_slot(mut b_sl[0u64], mod_slot) }
         return bp_reply_bool(out_ptr, out_cap, ok)
     }
     // OP_WW_SET_BLOCK_BLAST_RESISTANCE

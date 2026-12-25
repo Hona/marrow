@@ -46,7 +46,7 @@ public final class Mc264PillarOPr3Test {
 
         checkEq(1 << 21, McntDefs.BLK_CROP, "BLK_CROP");
         checkEq(1 << 22, McntDefs.BLK_EXPLOSION_IMMUNE, "BLK_EXPLOSION_IMMUNE");
-        checkEq((1 << 31) - 1, McntDefs.MBLX_FLAGS_MASK, "MBLX_FLAGS_MASK");
+        checkEq(0xFFFF_FFFF, McntDefs.MBLX_FLAGS_MASK, "MBLX_FLAGS_MASK");
 
         checkEq(1 << 14, HostCoreRuntime.EV_FLAG_ITEM_BROKEN, "EV_FLAG_ITEM_BROKEN");
         check((HostCoreRuntime.EV_FLAG_ITEM_BROKEN & HostCoreRuntime.EV_FLAG_ITEM_CRAFTED) == 0,

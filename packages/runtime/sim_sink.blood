@@ -1422,6 +1422,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == HC_SET_BLOCK_FLAG_OVERRIDE
         || op == HC_RANDOM_TICK_BLOCK
         || op == HC_APPLY_BONEMEAL_EX
+        || op == HC_SET_BLOCK_SHAPE
         // 200..299: DebugScreenCodec (6 mutating)
         || op == SYNC_OP_DEBUG_OVERLAY_CONTROL
         || op == SYNC_OP_DEBUG_REGISTER_ENTRY

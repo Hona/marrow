@@ -240,6 +240,246 @@ pub struct SimBlockPolicyState {
     pub tints: Vec<SimBlockTint>
     /// Active per-block runtime `MBLX_*` flag-disable overrides.
     pub flag_overrides: Vec<SimBlockFlagOverride>
+    /// Active per-position dynamic multi-AABB block shapes (`WorldWrite.set_block_shape`).
+    pub shapes: Vec<SimBlockShape>
+}
+
+/// `WorldWrite.set_block_shape` channel bit 0: outline shape (`BlockBehaviour.getShape`).
+pub const BLOCK_SHAPE_CH_OUTLINE: u8 = 1u8 << 0u8
+/// `WorldWrite.set_block_shape` channel bit 1: collision shape (`BlockBehaviour.getCollisionShape`).
+pub const BLOCK_SHAPE_CH_COLLISION: u8 = 1u8 << 1u8
+/// `WorldWrite.set_block_shape` channel bit 2: raycast/interaction shape (`BlockBehaviour.getInteractionShape`).
+pub const BLOCK_SHAPE_CH_RAYCAST: u8 = 1u8 << 2u8
+/// `WorldWrite.set_block_shape` convenience mask covering outline, collision, and raycast channels.
+pub const BLOCK_SHAPE_CH_ALL: u8 = BLOCK_SHAPE_CH_OUTLINE | BLOCK_SHAPE_CH_COLLISION | BLOCK_SHAPE_CH_RAYCAST
+/// Bitmask of all valid `BLOCK_SHAPE_CH_*` bits.
+pub const BLOCK_SHAPE_CH_MASK: u8 = BLOCK_SHAPE_CH_ALL
+/// Fixed wire header byte length of an `OP_WW_SET_BLOCK_SHAPE` request (`28` bytes).
+pub const BLOCK_SHAPE_REQ_HDR_BYTES: u64 = 28u64
+/// Fixed wire byte stride of one `content.QuarterBox` (`12` bytes, `6 x i16` LE).
+pub const DYN_SHAPE_BOX_BYTES: u64 = 12u64
+/// Maximum `content.QuarterBox` entries accepted per `WorldWrite.set_block_shape` call (`32`).
+pub const DYN_SHAPE_MAX_BOXES: u64 = 32u64
+/// Maximum total wire byte length of an `OP_WW_SET_BLOCK_SHAPE` request (`28 + 32 * 12 = 412`).
+pub const BLOCK_SHAPE_REQ_MAX_BYTES: u64 = 412u64
+/// Minimum allowed quarter-pixel coordinate (`-32` = `-8` px).
+pub const BLOCK_SHAPE_MIN_COORD: i16 = -32i16
+/// Maximum allowed quarter-pixel coordinate (`96` = `24` px).
+pub const BLOCK_SHAPE_MAX_COORD: i16 = 96i16
+/// Maximum retained per-position dynamic block shape entries (`65536`).
+pub const BLOCK_SHAPE_MAX_ENTRIES: u64 = 65_536u64
+
+/// One simulated per-position dynamic block shape stored in `SimBlockPolicyState.shapes`.
+pub struct SimBlockShape {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Outline channel boxes (empty when unset).
+    pub outline: Vec<content.QuarterBox>
+    /// Collision channel boxes (empty when unset).
+    pub collision: Vec<content.QuarterBox>
+    /// Raycast/interaction channel boxes (empty when unset).
+    pub raycast: Vec<content.QuarterBox>
+    /// Optional `getCloneItemStack` item registry ID hash (`0` when unset).
+    pub pick_item_hash: u64
+}
+
+priv fn bp_put_i16_le(mut out: [u8], off: u64, v: i16) {
+    let bits: u16 = if v < 0i16 { (v.to_i32() + 65536i32).to_u16() } else { v.to_u16() }
+    wire.put_u16_le(mut out, off, bits)
+}
+
+priv fn bp_get_i16_le(src: [u8], off: u64) -> i16 {
+    let bits: u16 = wire.get_u16_le(src, off)
+    if bits >= 32768u16 { (bits.to_i32() - 65536i32).to_i16() } else { bits.to_i16() }
+}
+
+/// Returns `true` when `b` is within `[-32, 96]` quarter-pixels and strictly non-empty on all axes.
+@budget(max_heap_allocs: 0)
+pub fn quarter_box_shape_valid(b: content.QuarterBox) -> bool {
+    b.min_x >= BLOCK_SHAPE_MIN_COORD && b.min_y >= BLOCK_SHAPE_MIN_COORD && b.min_z >= BLOCK_SHAPE_MIN_COORD
+        && b.max_x <= BLOCK_SHAPE_MAX_COORD && b.max_y <= BLOCK_SHAPE_MAX_COORD && b.max_z <= BLOCK_SHAPE_MAX_COORD
+        && b.min_x < b.max_x && b.min_y < b.max_y && b.min_z < b.max_z
+}
+
+/// Decodes and validates one 12-byte LE `content.QuarterBox` at `src[off..off+12]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_quarter_box_le(src: [u8], off: u64) -> Option<content.QuarterBox> {
+    if off > src.len() || src.len() - off < DYN_SHAPE_BOX_BYTES {
+        return .None
+    }
+    let b: content.QuarterBox = content.QuarterBox {
+        min_x: bp_get_i16_le(src, off),
+        min_y: bp_get_i16_le(src, off + 2u64),
+        min_z: bp_get_i16_le(src, off + 4u64),
+        max_x: bp_get_i16_le(src, off + 6u64),
+        max_y: bp_get_i16_le(src, off + 8u64),
+        max_z: bp_get_i16_le(src, off + 10u64),
+    }
+    if !quarter_box_shape_valid(b) { return .None }
+    .Some(b)
+}
+
+/// Encodes an `OP_WW_SET_BLOCK_SHAPE` request into `out`, returning the byte length (`0` if invalid).
+@budget(max_heap_allocs: 0)
+pub fn encode_set_block_shape_req(
+    mut out: [u8],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    channel_mask: u8,
+    boxes: [content.QuarterBox],
+    pick_item_hash: u64,
+) -> u64 {
+    if (channel_mask & (~BLOCK_SHAPE_CH_MASK)) != 0u8
+        || boxes.len() > DYN_SHAPE_MAX_BOXES
+        || (channel_mask == 0u8 && boxes.len() > 0u64)
+    {
+        return 0u64
+    }
+    let total: u64 = BLOCK_SHAPE_REQ_HDR_BYTES + boxes.len() * DYN_SHAPE_BOX_BYTES
+    if out.len() < total {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        if !quarter_box_shape_valid(boxes[i]) {
+            return 0u64
+        }
+        i += 1u64
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i32_le(mut out, 4u64, x)
+    wire.put_i32_le(mut out, 8u64, y)
+    wire.put_i32_le(mut out, 12u64, z)
+    out[16u64] = channel_mask
+    out[17u64] = boxes.len().to_u8()
+    wire.put_u16_le(mut out, 18u64, 0u16)
+    wire.put_u64_le(mut out, 20u64, pick_item_hash)
+    let j: u64 = 0u64
+    while j < boxes.len() {
+        let b: content.QuarterBox = boxes[j]
+        let at: u64 = BLOCK_SHAPE_REQ_HDR_BYTES + j * DYN_SHAPE_BOX_BYTES
+        bp_put_i16_le(mut out, at, b.min_x)
+        bp_put_i16_le(mut out, at + 2u64, b.min_y)
+        bp_put_i16_le(mut out, at + 4u64, b.min_z)
+        bp_put_i16_le(mut out, at + 6u64, b.max_x)
+        bp_put_i16_le(mut out, at + 8u64, b.max_y)
+        bp_put_i16_le(mut out, at + 10u64, b.max_z)
+        j += 1u64
+    }
+    total
+}
+
+priv fn bp_copy_boxes(boxes: [content.QuarterBox]) -> Vec<content.QuarterBox> {
+    let v: Vec<content.QuarterBox> = Vec.with_capacity<content.QuarterBox>(boxes.len())
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        v.push(boxes[i])
+        i += 1u64
+    }
+    v
+}
+
+priv fn bp_empty_sim_shape() -> SimBlockShape {
+    SimBlockShape {
+        owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32,
+        outline: Vec.new<content.QuarterBox>(),
+        collision: Vec.new<content.QuarterBox>(),
+        raycast: Vec.new<content.QuarterBox>(),
+        pick_item_hash: 0u64,
+    }
+}
+
+/// Applies `WorldWrite.set_block_shape` against `SimBlockPolicyState`.
+pub fn sim_set_block_shape_locked(
+    mut st: SimBlockPolicyState,
+    slot: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    channel_mask: u8,
+    boxes: [content.QuarterBox],
+    pick_item_hash: u64,
+) -> bool {
+    if (channel_mask & (~BLOCK_SHAPE_CH_MASK)) != 0u8
+        || boxes.len() > DYN_SHAPE_MAX_BOXES
+        || (channel_mask == 0u8 && boxes.len() > 0u64)
+    {
+        return false
+    }
+    let bi: u64 = 0u64
+    while bi < boxes.len() {
+        if !quarter_box_shape_valid(boxes[bi]) { return false }
+        bi += 1u64
+    }
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < st.shapes.len() {
+        if st.shapes[i].dim == dim && st.shapes[i].x == x && st.shapes[i].y == y && st.shapes[i].z == z {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let has_boxes: bool = boxes.len() > 0u64
+    if channel_mask == 0u8 && !has_boxes && pick_item_hash == 0u64 {
+        if found is .Some(idx) {
+            let _rm = st.shapes.swap_remove(idx) ?? bp_empty_sim_shape()
+        }
+        return true
+    }
+    let cur: SimBlockShape = if found is .Some(idx) {
+        std.mem.replace<SimBlockShape>(mut st.shapes[idx], bp_empty_sim_shape())
+    } else {
+        let e: SimBlockShape = bp_empty_sim_shape()
+        e.dim = dim
+        e.x = x
+        e.y = y
+        e.z = z
+        e
+    }
+    cur.owner_slot = slot
+    if channel_mask != 0u8 {
+        if (channel_mask & BLOCK_SHAPE_CH_OUTLINE) != 0u8 {
+            cur.outline = bp_copy_boxes(boxes)
+        }
+        if (channel_mask & BLOCK_SHAPE_CH_COLLISION) != 0u8 {
+            cur.collision = bp_copy_boxes(boxes)
+        }
+        if (channel_mask & BLOCK_SHAPE_CH_RAYCAST) != 0u8 {
+            cur.raycast = bp_copy_boxes(boxes)
+        }
+        if pick_item_hash != 0u64 {
+            cur.pick_item_hash = pick_item_hash
+        } else if !has_boxes && cur.outline.len() == 0u64 && cur.collision.len() == 0u64 && cur.raycast.len() == 0u64 {
+            cur.pick_item_hash = 0u64
+        }
+    } else {
+        cur.pick_item_hash = pick_item_hash
+    }
+    let empty_now: bool = cur.outline.len() == 0u64 && cur.collision.len() == 0u64 && cur.raycast.len() == 0u64 && cur.pick_item_hash == 0u64
+    if found is .Some(idx) {
+        if empty_now {
+            let _rm = st.shapes.swap_remove(idx) ?? bp_empty_sim_shape()
+        } else {
+            st.shapes[idx] = move cur
+        }
+        return true
+    }
+    if empty_now { return true }
+    if st.shapes.len() >= BLOCK_SHAPE_MAX_ENTRIES { return false }
+    st.shapes.push(move cur)
+    true
 }
 
 /// Returns an empty `SimBlockPolicyState`.
@@ -250,6 +490,7 @@ pub fn sim_block_policy_state_new() -> SimBlockPolicyState {
         blast_overrides: Vec.new<SimBlockBlastOverride>(),
         tints: Vec.new<SimBlockTint>(),
         flag_overrides: Vec.new<SimBlockFlagOverride>(),
+        shapes: Vec.new<SimBlockShape>(),
     }
 }
 
@@ -531,6 +772,15 @@ pub fn sim_block_policy_clear_slot_locked(mut st: SimBlockPolicyState, slot: u32
     while i < st.flag_overrides.len() {
         if st.flag_overrides[i].owner_slot == slot {
             let _rm = st.flag_overrides.swap_remove(i) ?? SimBlockFlagOverride { owner_slot: 0u32, block_hash: 0u64, disabled_mask: 0u32 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    i = 0u64
+    while i < st.shapes.len() {
+        if st.shapes[i].owner_slot == slot {
+            let _rm = st.shapes.swap_remove(i) ?? bp_empty_sim_shape()
             removed += 1u32
         } else {
             i += 1u64

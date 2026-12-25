@@ -57,7 +57,8 @@ public final class ItemExtras {
     public static final int FLAG_CAN_SWEEP = 1 << 15;
     public static final int FLAG_EXPLICIT_START_USE = 1 << 16;
     public static final int FLAG_LECTERN_BOOK = 1 << 17;
-    public static final int FLAGS_MASK = (1 << 18) - 1;
+    public static final int FLAG_NO_BREAK_RESET = 1 << 18;
+    public static final int FLAGS_MASK = (1 << 19) - 1;
 
     public static final int EFF_AMBIENT = 1 << 0;
     public static final int EFF_HIDE_PARTICLES = 1 << 1;

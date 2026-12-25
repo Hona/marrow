@@ -22,7 +22,7 @@ public final class HostCallCodec {
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
     //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..30 world/SNBT/item/shape/menu/container/team ops)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
-    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops; 151..199 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops, 151 dynamic block shape; 152..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
@@ -81,6 +81,20 @@ public final class HostCallCodec {
     public static final int HC_MATCH_STONECUTTING = 148;
     public static final int HC_RANDOM_TICK_BLOCK = 149;
     public static final int HC_APPLY_BONEMEAL_EX = 150;
+    public static final int HC_SET_BLOCK_SHAPE = 151;
+
+    // --- Per-position dynamic multi-AABB block shapes (HC_SET_BLOCK_SHAPE / MBS1_BLOCK_SHAPE_SET) ---
+    public static final int BLOCK_SHAPE_CH_OUTLINE = 1 << 0;
+    public static final int BLOCK_SHAPE_CH_COLLISION = 1 << 1;
+    public static final int BLOCK_SHAPE_CH_RAYCAST = 1 << 2;
+    public static final int BLOCK_SHAPE_CH_ALL =
+        BLOCK_SHAPE_CH_OUTLINE | BLOCK_SHAPE_CH_COLLISION | BLOCK_SHAPE_CH_RAYCAST;
+    public static final int BLOCK_SHAPE_CH_MASK = BLOCK_SHAPE_CH_ALL;
+    public static final int BLOCK_SHAPE_BOX_BYTES = 12;
+    public static final int BLOCK_SHAPE_MAX_BOXES = 32;
+    public static final int BLOCK_SHAPE_MIN_COORD = -32;
+    public static final int BLOCK_SHAPE_MAX_COORD = 96;
+    public static final int BLOCK_SHAPE_MAX_ENTRIES = 65_536;
 
     // --- Crop growth, item craft-property, enchantment, and stonecutting constants ---
     public static final int BONEMEAL_FORCE_SUCCESS = 1 << 0;
@@ -169,6 +183,7 @@ public final class HostCallCodec {
     public static final int MBS1_CLEAR_SLOT = 4;
     public static final int MBS1_RESET_ALL = 5;
     public static final int MBS1_BLOCK_FLAG_SET = 6;
+    public static final int MBS1_BLOCK_SHAPE_SET = 7;
 
     /** Returns {@code true} when {@code channel} is the reserved {@link #CHANNEL_BLOCK_SYNC} channel. */
     public static boolean isReservedChannel(String channel) {

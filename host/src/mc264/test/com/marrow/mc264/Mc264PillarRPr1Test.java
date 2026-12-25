@@ -47,8 +47,8 @@ public final class Mc264PillarRPr1Test {
         checkEq(1 << 28, McntDefs.MBLX_NO_WATERLOG_FULL_CUBE, "MBLX_NO_WATERLOG_FULL_CUBE");
         checkEq(1 << 29, McntDefs.MBLX_SUSTAIN_PLANT_WHEN_FULL, "MBLX_SUSTAIN_PLANT_WHEN_FULL");
         checkEq(1 << 30, McntDefs.MBLX_CLIMBABLE_PLAYER_DRY, "MBLX_CLIMBABLE_PLAYER_DRY");
-        checkEq((1 << 31) - 1, McntDefs.MBLX_FLAGS_MASK, "MBLX_FLAGS_MASK");
-        checkEq(0x7FFF_FFFF, McntDefs.MBLX_FLAGS_MASK, "MBLX_FLAGS_MASK hex");
+        checkEq(0x7FFF_FFFF, McntDefs.MBLX_FLAGS_MASK & 0x7FFF_FFFF, "MBLX_FLAGS_MASK keeps bits 0..30");
+        checkEq(0xFFFF_FFFF, McntDefs.MBLX_FLAGS_MASK, "MBLX_FLAGS_MASK hex");
 
         checkEq(10, HostCallCodec.BEV_NOTE_BLOCK_PLAY, "BEV_NOTE_BLOCK_PLAY");
         checkEq(11, HostCallCodec.BEV_FALL_ON, "BEV_FALL_ON");

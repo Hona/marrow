@@ -377,7 +377,7 @@ public final class Mc264ItemDisplay {
      * {@code minecraft:custom_data}), falling back to a 4- or 8-byte little-endian entry in
      * {@code custom_data["marrow:mcp1"]}.
      */
-    private static Long readNumeric(CompoundTag tag, String key) {
+    static Long readNumeric(CompoundTag tag, String key) {
         if (tag == null || key == null || key.isEmpty()) {
             return null;
         }

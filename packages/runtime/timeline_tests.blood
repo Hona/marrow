@@ -2051,7 +2051,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_MATCH_STONECUTTING,
             SYNC_OP_CLIPBOARD_GET,
         ]
-        let mut_ops: [u32; 93] = [
+        let mut_ops: [u32; 94] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2132,6 +2132,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_SET_BLOCK_FLAG_OVERRIDE,
             HC_RANDOM_TICK_BLOCK,
             HC_APPLY_BONEMEAL_EX,
+            HC_SET_BLOCK_SHAPE,
             SYNC_OP_CLIPBOARD_SET,
             SYNC_OP_EXPLODE,
             SYNC_OP_CREATIVE_TAB_SET_STACKS,

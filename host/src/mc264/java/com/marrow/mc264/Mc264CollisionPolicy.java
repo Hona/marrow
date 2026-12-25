@@ -133,6 +133,7 @@ public final class Mc264CollisionPolicy {
         blockPolicyCount = 0;
         blastCount = 0;
         noEntityDestroyCount = 0;
+        Mc264DynamicShapes.reset();
         resetRemoteClient();
     }
 
@@ -143,6 +144,7 @@ public final class Mc264CollisionPolicy {
         remoteBlockPolicyCount = 0;
         Mc264BlockExtras.resetRemoteClient();
         Mc264BlockLifecycle.resetRemoteClient();
+        Mc264DynamicShapes.resetRemoteClient();
     }
 
     static int handleHostCall(Mc264Adapter ad, int op, byte[] in, int inLen, byte[] out, int outCap) {
@@ -152,6 +154,7 @@ public final class Mc264CollisionPolicy {
             case HostCallCodec.HC_SET_BLOCK_BLAST_RESISTANCE -> hcSetBlockBlastResistance(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BLOCK_POLICY_CLEAR_SLOT -> hcClearSlot(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_SET_BLOCK_FLAG_OVERRIDE -> Mc264BlockLifecycle.hcSetBlockFlagOverride(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_SET_BLOCK_SHAPE -> Mc264DynamicShapes.handleSetBlockShape(ad, in, inLen, out, outCap);
             default -> Mc264FakePlayer.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
@@ -371,6 +374,9 @@ public final class Mc264CollisionPolicy {
         if (Mc264BlockLifecycle.clearFlagOverridesBySlot(slot)) {
             changed = true;
         }
+        if (Mc264DynamicShapes.clearSlot(slot)) {
+            changed = true;
+        }
         Mc264VirtualRedstone.clearSlot(ad, slot);
         if (changed && ad != null) {
             MinecraftServer srv = ad.server();
@@ -403,6 +409,7 @@ public final class Mc264CollisionPolicy {
         if (blastCount > 0 && BLAST_OVERRIDES.remove(dp) != null) {
             recountBlast();
         }
+        Mc264DynamicShapes.clearPos(level, dim, pos);
     }
 
     // -----------------------------------------------------------------------
@@ -644,6 +651,7 @@ public final class Mc264CollisionPolicy {
             }
             sendOne(player, frame);
         }
+        Mc264DynamicShapes.syncAllToPlayer(player);
         List<Mc264BlockLifecycle.FlagOverrideSnapshot> fos = Mc264BlockLifecycle.snapshotFlagOverrides();
         for (int i = 0; i < fos.size(); i++) {
             Mc264BlockLifecycle.FlagOverrideSnapshot f = fos.get(i);
@@ -759,6 +767,7 @@ public final class Mc264CollisionPolicy {
                 remoteBlockPolicyCount = REMOTE_BLOCK_POLICIES.size();
                 Mc264BlockExtras.clearRemoteImitatesBySlot(slot);
                 Mc264BlockLifecycle.clearRemoteFlagOverridesBySlot(slot);
+                Mc264DynamicShapes.clearRemoteBySlot(slot);
                 return true;
             }
             case HostCallCodec.MBS1_POLICY_SET -> {
@@ -833,6 +842,9 @@ public final class Mc264CollisionPolicy {
                 long blockHash = HostCallCodec.getLe64(data, 12);
                 int disabledMask = HostCallCodec.getLe32(data, 20);
                 return Mc264BlockLifecycle.applyRemoteFlagMask(slot, blockHash, disabledMask);
+            }
+            case HostCallCodec.MBS1_BLOCK_SHAPE_SET -> {
+                return Mc264DynamicShapes.onClientFrame(data, ad != null);
             }
             default -> {
                 return false;

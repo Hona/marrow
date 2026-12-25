@@ -5255,6 +5255,17 @@ pub shareable service WorldWrite {
     /// Scoped per mod slot, synced to remote clients over `marrow:block_sync`, and automatically
     /// cleared on mod disable, quarantine, trap, unload, disconnect, or server stop. Server-only.
     fn set_block_flag_override(block_hash: u64, flag_mask: u32, enabled: bool) -> bool
+    /// Sets or clears a per-position multi-AABB `VoxelShape` override (up to `DYN_SHAPE_MAX_BOXES`
+    /// = `32` strictly non-empty `content.QuarterBox`es in `[-32, 96]`, `64` = `1.0` block) and
+    /// optional `getCloneItemStack` `pick_item_hash` for a `MarrowBlock` declared with
+    /// `content.MBLX_DYNAMIC_SHAPE`. `channel_mask` selects `BLOCK_SHAPE_CH_OUTLINE` (`1`),
+    /// `BLOCK_SHAPE_CH_COLLISION` (`2`), and/or `BLOCK_SHAPE_CH_RAYCAST` (`4`). Empty `boxes`
+    /// clears the selected channels; `channel_mask == 0` with empty `boxes` updates only
+    /// `pick_item_hash` (or clears the entire entry when `pick_item_hash == 0`). Built and cached
+    /// once on write (zero FFM on collision/raycast), synced to remote clients via
+    /// `marrow:block_sync`, and auto-cleared on block removal, disable, quarantine, trap, unload,
+    /// disconnect, and shutdown. Server-only.
+    fn set_block_shape(dim: i32, x: i32, y: i32, z: i32, channel_mask: u8, boxes: [content.QuarterBox], pick_item_hash: u64) -> bool
     /// Triggers `BlockStateBase.randomTick` on a loaded, randomly ticking block (bounded per tick).
     /// `MarrowBlock` targets are queued to drain right after the current server tick outside native
     /// dispatch to avoid re-entry. Server-only.

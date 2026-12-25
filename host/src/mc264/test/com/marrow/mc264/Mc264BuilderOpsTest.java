@@ -65,7 +65,7 @@ public final class Mc264BuilderOpsTest {
         check((Mc264BlockExtras.SET_BLOCK_FLAGS_MASK & 256) == 256, "SET_BLOCK_SKIP_BE_SIDEEFFECTS=256");
         check((Mc264BlockExtras.SET_BLOCK_FLAGS_MASK & 512) == 512, "SET_BLOCK_SKIP_ON_PLACE=512");
         checkEq(1 << 18, McntDefs.MBLX_FULL_SHADE_BRIGHTNESS, "MBLX_FULL_SHADE_BRIGHTNESS");
-        checkEq((1 << 31) - 1, McntDefs.MBLX_FLAGS_MASK, "MBLX_FLAGS_MASK");
+        checkEq(0xFFFF_FFFF, McntDefs.MBLX_FLAGS_MASK, "MBLX_FLAGS_MASK");
         checkEq(0xFF, HostCallCodec.MINING_FLAGS_MASK, "MINING_FLAGS_MASK");
         checkEq(1 << 3, HostCallCodec.MINING_FLAG_CREATIVE_MINE_FRONT, "MINE_FRONT");
         checkEq(1 << 4, HostCallCodec.MINING_FLAG_CREATIVE_MINE_SIDE, "MINE_SIDE");

@@ -39,6 +39,7 @@ public class MarrowItem extends Item {
     /** 0 = static default, 1 = force allow, 2 = force deny. */
     private volatile byte containerNestOverride;
     private volatile boolean noReequipAnim;
+    private volatile boolean noBreakReset;
     private volatile boolean noBlockTransform;
     private volatile boolean uprightSpearHold;
     private volatile boolean defaultIndestructibleAtOne;
@@ -54,6 +55,15 @@ public class MarrowItem extends Item {
     /** Returns {@code true} when {@code MITX_FLAG_NO_REEQUIP_ANIM} suppresses same-item re-equip bob. */
     public boolean isNoReequipAnim() {
         return this.noReequipAnim;
+    }
+
+    void setNoBreakReset(boolean noBreakReset) {
+        this.noBreakReset = noBreakReset;
+    }
+
+    /** Returns {@code true} when {@code MITX_FLAG_NO_BREAK_RESET} keeps mining progress across component updates. */
+    public boolean isNoBreakReset() {
+        return this.noBreakReset;
     }
 
     void setExtraRenderAndDurabilityFlags(boolean noBlockTransform, boolean uprightSpearHold, boolean indestructibleAtOne) {

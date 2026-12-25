@@ -84,8 +84,10 @@ pub const MITX_FLAG_CAN_SWEEP: u32 = 1u32 << 15u32
 pub const MITX_FLAG_EXPLICIT_START_USE: u32 = 1u32 << 16u32
 /// `ItemExtras.flags` bit 17: allow placing on a vanilla `minecraft:lectern` (reads `marrow:page_count` `u16` LE `1..=1024`, skips vanilla `LecternMenu`).
 pub const MITX_FLAG_LECTERN_BOOK: u32 = 1u32 << 17u32
+/// `ItemExtras.flags` bit 18: preserve client block-breaking progress (`MultiPlayerGameMode.sameDestroyTarget`) when components update on the same held item.
+pub const MITX_FLAG_NO_BREAK_RESET: u32 = 1u32 << 18u32
 /// Bitmask of all defined `MITX_FLAG_*` bits.
-pub const MITX_FLAGS_MASK: u32 = (1u32 << 18u32) - 1u32
+pub const MITX_FLAGS_MASK: u32 = (1u32 << 19u32) - 1u32
 
 /// `ItemExtraEffect.flags` bit 0: ambient mob effect particles (beacon-style).
 pub const MITX_EFF_AMBIENT: u8 = 1u8 << 0u8

@@ -49,7 +49,7 @@ public final class Mc264PillarMPr2Test {
         check(ItemExtras.FLAG_NO_BLOCK_TRANSFORM == (1 << 12), "FLAG_NO_BLOCK_TRANSFORM");
         check(ItemExtras.FLAG_UPRIGHT_SPEAR_HOLD == (1 << 13), "FLAG_UPRIGHT_SPEAR_HOLD");
         check(ItemExtras.FLAG_INDESTRUCTIBLE_AT_ONE == (1 << 14), "FLAG_INDESTRUCTIBLE_AT_ONE");
-        check(ItemExtras.FLAGS_MASK == ((1 << 18) - 1), "ItemExtras.FLAGS_MASK");
+        check(ItemExtras.FLAGS_MASK == ((1 << 19) - 1), "ItemExtras.FLAGS_MASK");
         check(PlayerOpsCodec.ITEM_RT_INDESTRUCTIBLE_ON == 32 && PlayerOpsCodec.ITEM_RT_INDESTRUCTIBLE_OFF == 64, "ITEM_RT_INDESTRUCTIBLE");
         check(HostCoreRuntime.EXT_HOOK_ID_LIVING_DAMAGED == 11, "EXT_HOOK_ID_LIVING_DAMAGED == 11");
         check(HostCoreRuntime.LIVING_DAMAGED_MAGIC == 0x3144_4C4D, "MLD1 magic");

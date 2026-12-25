@@ -238,7 +238,8 @@ public final class McntDefs {
     public static final int MBLX_NO_WATERLOG_FULL_CUBE = 1 << 28;
     public static final int MBLX_SUSTAIN_PLANT_WHEN_FULL = 1 << 29;
     public static final int MBLX_CLIMBABLE_PLAYER_DRY = 1 << 30;
-    public static final int MBLX_FLAGS_MASK = (1 << 31) - 1;
+    public static final int MBLX_DYNAMIC_SHAPE = 1 << 31;
+    public static final int MBLX_FLAGS_MASK = 0xFFFF_FFFF;
     public static final int PUSH_DEFAULT = 0;
     public static final int PUSH_PULL = 1;
     public static final int PUSH_POPPED = 2;
