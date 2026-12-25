@@ -488,6 +488,21 @@ test "rt_copy_host_frame_for_hook_copies_only_needed_slices" {
         assert core.frame.bytes[wire.HF_UBO] == 0u8
         assert wire.get_u32_le(core.frame.bytes, wire.HF_STATUS_LEN) == 0u32
 
+        // Extended hooks (PlayerDeath / PlayerRespawn) copy 0x540..0x600 mailbox only.
+        core.frame.bytes = [0u8; 4096]
+        rt_copy_host_frame_for_hook(mut core, f_addr, wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_PLAYER_DEATH.to_u64())
+        assert wire.get_u64_le(core.frame.bytes, wire.HF_COMBAT_LOOT_ACTOR) == 0xBEEFu64
+        assert core.frame.bytes[wire.HF_COMBAT_LOOT_MAILBOX + wire.PLAYER_LIFE_BYTES - 1u64] == 0xA5u8
+        assert core.frame.bytes[wire.HF_PER_MOD_US_TOP32] == 0u8
+        assert core.frame.bytes[wire.HF_UBO] == 0u8
+        assert wire.get_u32_le(core.frame.bytes, wire.HF_STATUS_LEN) == 0u32
+
+        core.frame.bytes = [0u8; 4096]
+        rt_copy_host_frame_for_hook(mut core, f_addr, wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_PLAYER_RESPAWN.to_u64())
+        assert wire.get_u64_le(core.frame.bytes, wire.HF_COMBAT_LOOT_ACTOR) == 0xBEEFu64
+        assert core.frame.bytes[wire.HF_UBO] == 0u8
+        assert wire.get_u32_le(core.frame.bytes, wire.HF_STATUS_LEN) == 0u32
+
         // Command hook copies HF_STATUS_LEN and only the valid payload bytes (4 B, not all 764 B).
         rt_copy_host_frame_for_hook(mut core, f_addr, wire.HOOK_COMMAND_EXEC)
         assert wire.get_u32_le(core.frame.bytes, wire.HF_STATUS_LEN) == 4u32

@@ -1,0 +1,335 @@
+namespace runtime
+
+priv struct RtplCall {
+    pub slot_off: u32
+    pub tagged: bool
+    pub ext_id: u32
+    pub is_srv: bool
+    pub active_slot: u32
+    pub caps_during: u64
+    pub ctx: marrow.EventContext
+    pub death: Option<marrow.PlayerDeathEvent>
+    pub respawn: Option<marrow.PlayerRespawnEvent>
+    pub mirrored_name: str
+    pub mirrored_x: f64
+}
+
+priv struct RtplState {
+    pub calls: Vec<RtplCall>
+    pub trap_slot_off: u32
+    pub bad_bmh_mode: u32
+}
+
+priv fn rtpl_set_mode(sh: u64, mode: u32) {
+    let st: RtplState = std.hot.box_take<RtplState>(sh)
+    st.bad_bmh_mode = mode
+    std.hot.box_put<RtplState>(sh, move st)
+}
+
+priv fn rtpl_set_trap(sh: u64, off: u32) {
+    let st: RtplState = std.hot.box_take<RtplState>(sh)
+    st.trap_slot_off = off
+    std.hot.box_put<RtplState>(sh, move st)
+}
+
+priv layer RtplMockDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(_slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op == wire.BMOD_OP_ABI_VER {
+            let st0: RtplState = std.hot.box_take<RtplState>(sh)
+            let mode: u32 = st0.bad_bmh_mode
+            std.hot.box_put<RtplState>(sh, move st0)
+            if a0 == 4u64 {
+                // Slot 0: PlayerDeath; Slot 1: PlayerRespawn; Slot 2: legacy v0.3.6 (no BMF1).
+                if a1 == 0u64 || a1 == 1u64 {
+                    return (wire.BMOD_SLOT_FEAT_TAG | wire.BMOD_SLOT_FEAT_EXT_HOOKS).to_i64()
+                }
+                return abi_vtable.ABI_VTABLE_VERSION.to_i64()
+            }
+            if a0 == 5u64 {
+                if mode == 1u32 {
+                    // Missing BMH1 magic tag.
+                    return 4i64
+                }
+                if mode == 2u32 {
+                    // Unknown extended hook bit.
+                    return (wire.BMOD_EXT_HOOKS_TAG | (1u64 << 7u64)).to_i64()
+                }
+                if a1 == 0u64 {
+                    return (wire.BMOD_EXT_HOOKS_TAG | wire.EXT_HOOK_PLAYER_DEATH).to_i64()
+                }
+                if a1 == 1u64 {
+                    return (wire.BMOD_EXT_HOOKS_TAG | wire.EXT_HOOK_PLAYER_RESPAWN).to_i64()
+                }
+                return wire.BMOD_EXT_HOOKS_TAG.to_i64()
+            }
+            return abi_vtable.ABI_VTABLE_VERSION.to_i64()
+        }
+        if op != wire.BMOD_OP_EXT_HOOK {
+            return 0i64
+        }
+        let tagged: bool = (a1 & abi_vtable.BMOD_DISPATCH_SLOT_TAG) != 0u64
+        let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64).to_u32()
+        let ext_id: u32 = (a1 & wire.EXT_HOOK_ID_MASK).to_u32()
+        let st_chk: RtplState = std.hot.box_take<RtplState>(sh)
+        let should_trap: bool = st_chk.trap_slot_off == off
+        std.hot.box_put<RtplState>(sh, move st_chk)
+        if should_trap {
+            mock_write_trap(mut trap_out, "boom in ext hook")
+            return -1i64
+        }
+        let raw: [u8; 72] = [0u8; 72]
+        sys.SysC.msys_mem_copy(a0, mut raw)
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let is_srv: bool = b.is_server_hook
+        let active_slot: u32 = b.active_mod_slot
+        let ctx: marrow.EventContext = b.current_event
+        rt_slot_put<HostBridge>(bh, move b)
+        let caps_during: u64 = RtC.mrt_slot_caps_get(active_slot)
+        let death: Option<marrow.PlayerDeathEvent> = if ext_id == wire.EXT_HOOK_ID_PLAYER_DEATH {
+            marrow.decode_player_death_event(raw)
+        } else {
+            .None
+        }
+        let respawn: Option<marrow.PlayerRespawnEvent> = if ext_id == wire.EXT_HOOK_ID_PLAYER_RESPAWN {
+            marrow.decode_player_respawn_event(raw)
+        } else {
+            .None
+        }
+        provide { RuntimeWorldRead(bh) } {
+            let rec: RtplCall = RtplCall {
+                slot_off: off
+                tagged: tagged
+                ext_id: ext_id
+                is_srv: is_srv
+                active_slot: active_slot
+                caps_during: caps_during
+                ctx: ctx
+                death: death
+                respawn: respawn
+                mirrored_name: marrow.WorldRead.player_name(ctx.player_id)
+                mirrored_x: marrow.WorldRead.player_pos(ctx.player_id).x
+            }
+            let st: RtplState = std.hot.box_take<RtplState>(sh)
+            st.calls.push(move rec)
+            std.hot.box_put<RtplState>(sh, move st)
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn rtpl_run_case(host_flags: u32) needs {
+    sys.SysC,
+    RtC,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+    let se: u64 = test_glue_alloc_dual_ring(4096u64)
+    let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+    let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+    let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+    let em_cap: u64 = 2048u64
+    let em: u64 = test_glue_alloc_dual_ring(em_cap)
+    let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+    defer RtC.mrt_free(ce)
+    defer RtC.mrt_free(se)
+    defer RtC.mrt_free(cc)
+    defer RtC.mrt_free(sc)
+    defer RtC.mrt_free(dg)
+    defer RtC.mrt_free(em)
+    defer RtC.mrt_free(f_addr)
+
+    test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, host_flags)
+    raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+    raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+    raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+    raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+    raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+
+    rt_shutdown()
+    assert test_set_cfg(0u64, "game_dir", "") == 0i32
+    assert rt_init(f_addr, 0u64) == 0i32
+    defer rt_shutdown()
+    assert test_set_cfg(0u64, CFG_ENTITY_MIRROR_RING, "${em}:${dual_ring_total_bytes(em_cap)}") == 0i32
+
+    // Zero ext hooks subscribed initially -> EXT_HOOK_ACTIVE_BIT is clear.
+    assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.EXT_HOOK_ACTIVE_BIT) == 0u64
+
+    let sh: u64 = std.hot.box_new<RtplState>(RtplState {
+        calls: Vec.new<RtplCall>()
+        trap_slot_off: 0xFFFFu32
+        bad_bmh_mode: 0u32
+    })
+    let dyn_slot: u32 = 17u32
+    let base: u32 = BUILTIN_MOD_COUNT
+    let sibs: [FusedSiblingEntry; 3] = [
+        FusedSiblingEntry { id: "graves", caps_mask: manifest.CAP_WORLD_READ | manifest.CAP_HUD, hooks_mask: 0u64, version: "1.0.0" },
+        FusedSiblingEntry { id: "spawner", caps_mask: manifest.CAP_WORLD_READ | manifest.CAP_WORLD_WRITE, hooks_mask: 0u64, version: "1.0.0" },
+        FusedSiblingEntry { id: "legacy", caps_mask: 0u64, hooks_mask: 0u64, version: "0.3.6" },
+    ]
+    let bad_sibs: [FusedSiblingEntry; 1] = [
+        FusedSiblingEntry { id: "nocap", caps_mask: manifest.CAP_HUD, hooks_mask: 0u64, version: "1.0.0" },
+    ]
+    let empty_sibs: [FusedSiblingEntry; 0] = []
+
+    provide { RtplMockDyn(sh) } {
+        // 1. Load-time validation: missing cap, standalone cap, missing BMH1 tag, unknown bit, valid pack.
+        assert validate_slot_run_ext_hook_caps(dyn_slot, 1u32, bad_sibs, 0u64) is .Err
+        assert validate_slot_run_ext_hook_caps(dyn_slot, 1u32, empty_sibs, abi_vtable.SVC_BIT_CORE) is .Err
+        assert validate_slot_run_ext_hook_caps(dyn_slot, 1u32, empty_sibs, manifest.caps_to_svc_mask(manifest.CAP_WORLD_READ)) is .Ok
+        rtpl_set_mode(sh, 1u32)
+        assert validate_slot_run_ext_hook_caps(dyn_slot, 1u32, sibs, 0u64) is .Err
+        rtpl_set_mode(sh, 2u32)
+        assert validate_slot_run_ext_hook_caps(dyn_slot, 1u32, sibs, 0u64) is .Err
+        rtpl_set_mode(sh, 0u32)
+        assert validate_slot_run_ext_hook_caps(dyn_slot, 3u32, sibs, 0u64) is .Ok
+
+        // 2. Mount 3-slot per-slot fused pack and apply BMF1/BMH1 features.
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let full_svc0: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_UI
+        let full_svc1: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_WORLD_WRITE
+        {
+            let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c0, mut b0, (base + 3u32).to_u64())
+            c0.mod_count = base + 3u32
+            let _act: (u32, u32) = activate_fused_siblings_c_and_loader(mut c0.loader, base, sibs, abi_vtable.SVC_ALL_MASK)
+            c0.loader.per_slot_dispatch[base.to_u64()] = true
+            c0.loader.slots[base.to_u64()].dyn_slot = dyn_slot
+            let k: u32 = 0u32
+            while k < 3u32 {
+                let su: u64 = (base + k).to_u64()
+                c0.loader.slots[su].active = true
+                c0.loader.slots[su].enabled = true
+                c0.loader.slots[su].quarantined = false
+                c0.agent.mod_enabled[su] = true
+                k += 1u32
+            }
+            c0.loader.slots[base.to_u64()].granted_caps = full_svc0
+            c0.loader.slots[(base + 1u32).to_u64()].granted_caps = full_svc1
+            RtC.mrt_slot_caps_set(base, full_svc0, BMOD_SLOT_FLAG_ACTIVE)
+            RtC.mrt_slot_caps_set(base + 1u32, full_svc1, BMOD_SLOT_FLAG_ACTIVE)
+            apply_slot_run_job_features(mut c0.loader, base, 3u32, dyn_slot, sibs)
+            loader_refresh_hooks(mut c0.loader)
+            assert c0.loader.slots[base.to_u64()].ext_hooks_mask == wire.EXT_HOOK_PLAYER_DEATH
+            assert c0.loader.slots[(base + 1u32).to_u64()].ext_hooks_mask == wire.EXT_HOOK_PLAYER_RESPAWN
+            assert c0.loader.slots[(base + 2u32).to_u64()].ext_hooks_mask == 0u64
+            assert c0.loader.active_ext_hooks_mask == (wire.EXT_HOOK_PLAYER_DEATH | wire.EXT_HOOK_PLAYER_RESPAWN)
+            assert c0.loader.active_hooks_mask == 0u64
+            sync_mod_tables(mut c0, mut b0)
+            c0.active_hooks_mask = rt_compute_active_hooks_for_bridge(c0, b0)
+            c0.active_caps_mask = compute_active_caps(c0, b0.mods)
+            write_active_masks(f_addr, c0.active_hooks_mask, c0.active_caps_mask)
+            // EXT_HOOK_ACTIVE_BIT set; bit 47 untouched; server-only ext hook does not arm HOOK_INPUT.
+            assert (c0.active_hooks_mask & wire.EXT_HOOK_ACTIVE_BIT) != 0u64
+            assert (c0.active_hooks_mask & (1u64 << 47u64)) == 0u64
+            assert (c0.active_hooks_mask & wire.HOOK_INPUT) == 0u64
+            rt_slot_put<HostBridge>(bh, move b0)
+            rt_slot_put<RuntimeCore>(ch, move c0)
+        }
+
+        // 3. Invalid ext_hook_id, stray upper bits, and malformed MPL1 payload are dropped cleanly.
+        assert rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | 99u64) == 0u32
+        assert rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | (1u64 << 40u64) | 1u64) == 0u32
+        let zeros: [u8; 72] = [0u8; 72]
+        sys.SysC.msys_mem_write(f_addr + wire.HF_COMBAT_LOOT_MAILBOX, zeros)
+        assert rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_PLAYER_DEATH.to_u64()) == 0u32
+
+        // 4. Dispatch PlayerDeath (with freshly streamed MEM1 player) -> only slot 0 receives it.
+        assert pjt_push_player(em, (1u64 << 32u64) | 42u64, (0x11u64, 0x22u64), "Ada", 12.5f64, false)
+        let death: marrow.PlayerDeathEvent = marrow.PlayerDeathEvent {
+            player_id: 42u32
+            dim: -1i32
+            pos: marrow.Vec3d { x: 12.5f64, y: 31.25f64, z: -4.5f64 }
+            damage_type_hash: marrow.damage_type_hash("minecraft:arrow")
+            attacker: ai.EntityId { bits: (1u64 << 32u64) | 7u64 }
+            direct: ai.EntityId { bits: (1u64 << 32u64) | 88u64 }
+            is_direct: false
+            is_projectile: true
+            keep_inventory: false
+        }
+        let mbox: [u8; 72] = [0u8; 72]
+        assert marrow.encode_player_death_event(mut mbox, death)
+        sys.SysC.msys_mem_write(f_addr + wire.HF_COMBAT_LOOT_MAILBOX, mbox)
+        let _rd: u32 = rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_PLAYER_DEATH.to_u64())
+        // Client-only SVC_BIT_UI was restored after dispatch and current_event cleared.
+        assert RtC.mrt_slot_caps_get(base) == full_svc0
+        {
+            let b_after: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert b_after.current_event.hook_id == 0u16
+            rt_slot_put<HostBridge>(bh, move b_after)
+        }
+
+        // 5. Dispatch PlayerRespawn (End portal return) -> only slot 1 receives it.
+        assert pjt_push_player(em, (1u64 << 32u64) | 42u64, (0x11u64, 0x22u64), "Ada", 99.5f64, false)
+        let respawn: marrow.PlayerRespawnEvent = marrow.PlayerRespawnEvent {
+            player_id: 42u32
+            old_player_id: 42u32
+            dim: 0i32
+            from_dim: 1i32
+            pos: marrow.Vec3d { x: 99.5f64, y: 64.0f64, z: -8.5f64 }
+            alive: true
+            keep_inventory: true
+        }
+        assert marrow.encode_player_respawn_event(mut mbox, respawn)
+        sys.SysC.msys_mem_write(f_addr + wire.HF_COMBAT_LOOT_MAILBOX, mbox)
+        let _rr: u32 = rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_PLAYER_RESPAWN.to_u64())
+
+        let st_v: RtplState = std.hot.box_take<RtplState>(sh)
+        assert st_v.calls.len() == 2u64
+        assert st_v.calls[0u64].tagged && st_v.calls[0u64].slot_off == 0u32 && st_v.calls[0u64].ext_id == 1u32
+        assert st_v.calls[0u64].is_srv && st_v.calls[0u64].active_slot == base
+        assert (st_v.calls[0u64].caps_during & abi_vtable.SVC_BIT_UI) == 0u64
+        assert (st_v.calls[0u64].caps_during & abi_vtable.SVC_BIT_WORLD_READ) != 0u64
+        assert st_v.calls[0u64].death is .Some(got_d) && marrow.player_death_event_eq(got_d, death)
+        assert st_v.calls[0u64].ctx.hook_id == 1001u16 && st_v.calls[0u64].ctx.player_id == 42u32 && st_v.calls[0u64].ctx.z == -5i32
+        assert st_v.calls[0u64].mirrored_name == "Ada" && st_v.calls[0u64].mirrored_x == 12.5f64
+
+        assert st_v.calls[1u64].tagged && st_v.calls[1u64].slot_off == 1u32 && st_v.calls[1u64].ext_id == 2u32
+        assert st_v.calls[1u64].is_srv && st_v.calls[1u64].active_slot == base + 1u32
+        assert (st_v.calls[1u64].caps_during & abi_vtable.SVC_BIT_WORLD_WRITE) != 0u64
+        assert st_v.calls[1u64].respawn is .Some(got_r) && marrow.player_respawn_event_eq(got_r, respawn)
+        assert st_v.calls[1u64].ctx.hook_id == 1002u16 && st_v.calls[1u64].ctx.dim == 0i32
+        assert st_v.calls[1u64].mirrored_x == 99.5f64
+        st_v.trap_slot_off = 0u32
+        std.hot.box_put<RtplState>(sh, move st_v)
+
+        // 6. 3-in-60 trap isolation quarantines slot 0 only; EXT_HOOK_ACTIVE_BIT stays set for slot 1,
+        // then clears once slot 1 is also quarantined.
+        assert marrow.encode_player_death_event(mut mbox, death)
+        sys.SysC.msys_mem_write(f_addr + wire.HF_COMBAT_LOOT_MAILBOX, mbox)
+        let _t1: u32 = rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | 1u64)
+        let _t2: u32 = rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | 1u64)
+        let _t3: u32 = rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | 1u64)
+        {
+            let cq: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+            assert cq.loader.slots[base.to_u64()].quarantined
+            assert !cq.loader.slots[(base + 1u32).to_u64()].quarantined
+            assert cq.loader.active_ext_hooks_mask == wire.EXT_HOOK_PLAYER_RESPAWN
+            rt_slot_put<RuntimeCore>(ch, move cq)
+        }
+        assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.EXT_HOOK_ACTIVE_BIT) != 0u64
+
+        rtpl_set_trap(sh, 1u32)
+        assert marrow.encode_player_respawn_event(mut mbox, respawn)
+        sys.SysC.msys_mem_write(f_addr + wire.HF_COMBAT_LOOT_MAILBOX, mbox)
+        let _r1: u32 = rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | 2u64)
+        let _r2: u32 = rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | 2u64)
+        let _r3: u32 = rt_dispatch_inner(f_addr, wire.EXT_HOOK_DISPATCH_TAG | 2u64)
+        assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.EXT_HOOK_ACTIVE_BIT) == 0u64
+    }
+    let _drop: RtplState = std.hot.box_take<RtplState>(sh)
+}
+
+test "runtime dispatches PlayerDeath and PlayerRespawn via BMOD_OP_EXT_HOOK on integrated and dedicated servers" {
+    provide { sys.SysC, RtC, std.sys.Host } {
+        rtpl_run_case(0u32)
+        rtpl_run_case(wire.HOST_FLAG_SERVER)
+    }
+}

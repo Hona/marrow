@@ -1,0 +1,220 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn plt_roundtrip_zero_alloc(d: PlayerDeathEvent, r: PlayerRespawnEvent) -> bool {
+    let buf: [u8; 72] = [0u8; 72]
+    if !encode_player_death_event(mut buf, d) {
+        return false
+    }
+    let .Some(d2) = decode_player_death_event(buf) else {
+        return false
+    }
+    if !player_death_event_eq(d2, d) {
+        return false
+    }
+    if !encode_player_respawn_event(mut buf, r) {
+        return false
+    }
+    let .Some(r2) = decode_player_respawn_event(buf) else {
+        return false
+    }
+    let dc: EventContext = player_death_event_context(d2)
+    let rc: EventContext = player_respawn_event_context(r2)
+    player_respawn_event_eq(r2, r) && dc.hook_id == 1001u16 && rc.hook_id == 1002u16
+}
+
+test "player_life MPL1 encode and decode round-trip with zero heap allocs" {
+    assert PLAYER_LIFE_BYTES == 72u64
+    assert PLAYER_LIFE_BYTES <= wire.HF_COMBAT_LOOT_MAILBOX_BYTES
+    let dt_hash: u64 = damage_type_hash("minecraft:arrow")
+    assert dt_hash == channel_hash("minecraft:arrow") && dt_hash != 0u64
+
+    let death: PlayerDeathEvent = PlayerDeathEvent {
+        player_id: 42u32
+        dim: -1i32
+        pos: Vec3d { x: -12.25f64, y: 64.5f64, z: 1024.75f64 }
+        damage_type_hash: dt_hash
+        attacker: ai.EntityId { bits: (1u64 << 32u64) | 77u64 }
+        direct: ai.EntityId { bits: (1u64 << 32u64) | 901u64 }
+        is_direct: false
+        is_projectile: true
+        keep_inventory: true
+    }
+    let respawn: PlayerRespawnEvent = PlayerRespawnEvent {
+        player_id: 42u32
+        old_player_id: 42u32
+        dim: 0i32
+        from_dim: -1i32
+        pos: Vec3d { x: 0.5f64, y: 70.0f64, z: -0.5f64 }
+        alive: false
+        keep_inventory: true
+    }
+    assert plt_roundtrip_zero_alloc(death, respawn)
+
+    // Verify exact LE FourCC "MPL1" and all flag combinations.
+    let buf: [u8; 72] = [0u8; 72]
+    assert encode_player_death_event(mut buf, death)
+    assert buf[0u64] == 'M' && buf[1u64] == 'P' && buf[2u64] == 'L' && buf[3u64] == '1'
+    let mask: u32 = 0u32
+    while mask <= wire.PLAYER_DEATH_FLAG_MASK {
+        let d: PlayerDeathEvent = PlayerDeathEvent {
+            is_direct: (mask & wire.PLAYER_DEATH_FLAG_DIRECT) != 0u32
+            is_projectile: (mask & wire.PLAYER_DEATH_FLAG_PROJECTILE) != 0u32
+            keep_inventory: (mask & wire.PLAYER_DEATH_FLAG_KEEP_INVENTORY) != 0u32
+            ..player_death_event_empty()
+        }
+        assert encode_player_death_event(mut buf, d)
+        match decode_player_death_event(buf) {
+            .Some(dd) => assert player_death_event_eq(dd, d),
+            .None => assert false,
+        }
+        mask += 1u32
+    }
+    let rmask: u32 = 0u32
+    while rmask <= wire.PLAYER_RESPAWN_FLAG_MASK {
+        let r: PlayerRespawnEvent = PlayerRespawnEvent {
+            player_id: 9u32
+            old_player_id: 8u32
+            dim: 0i32
+            from_dim: 1i32
+            alive: (rmask & wire.PLAYER_RESPAWN_FLAG_ALIVE) != 0u32
+            keep_inventory: (rmask & wire.PLAYER_RESPAWN_FLAG_KEEP_INVENTORY) != 0u32
+            ..player_respawn_event_empty()
+        }
+        assert encode_player_respawn_event(mut buf, r)
+        match decode_player_respawn_event(buf) {
+            .Some(rr) => assert player_respawn_event_eq(rr, r),
+            .None => assert false,
+        }
+        rmask += 1u32
+    }
+
+    // EventContext floors negative coordinates and chunk indices cleanly.
+    let dc: EventContext = player_death_event_context(death)
+    assert dc.player_id == 42u32 && dc.dim == -1i32
+    assert dc.x == -13i32 && dc.y == 64i32 && dc.z == 1024i32
+    assert dc.cx == -1i32 && dc.cz == 64i32
+    assert dc.block_hash == dt_hash
+    let rc: EventContext = player_respawn_event_context(respawn)
+    assert rc.x == 0i32 && rc.y == 70i32 && rc.z == -1i32 && rc.cx == 0i32 && rc.cz == -1i32
+}
+
+test "player_life MPL1 codec rejects short, malformed, and non-finite inputs" {
+    let short: [u8; 71] = [0u8; 71]
+    assert !encode_player_death_event(mut short, player_death_event_empty())
+    assert !encode_player_respawn_event(mut short, player_respawn_event_empty())
+    assert decode_player_death_event(short) is .None
+    assert decode_player_respawn_event(short) is .None
+
+    let nan: f64 = 0.0f64 / 0.0f64
+    let inf: f64 = 1.0f64 / 0.0f64
+    let buf: [u8; 72] = [0u8; 72]
+    assert !encode_player_death_event(mut buf, PlayerDeathEvent { pos: Vec3d { x: nan, y: 0.0f64, z: 0.0f64 }, ..player_death_event_empty() })
+    assert !encode_player_respawn_event(mut buf, PlayerRespawnEvent { pos: Vec3d { x: 0.0f64, y: inf, z: 0.0f64 }, ..player_respawn_event_empty() })
+
+    assert encode_player_death_event(mut buf, player_death_event_empty())
+    // Cross-kind decode fails.
+    assert decode_player_respawn_event(buf) is .None
+    // Bad magic.
+    let bad: [u8; 72] = buf
+    bad[0u64] = 'X'
+    assert decode_player_death_event(bad) is .None
+    // Bad version.
+    bad = buf
+    wire.put_u16_le(mut bad, 4u64, 2u16)
+    assert decode_player_death_event(bad) is .None
+    // Unknown death flag bit.
+    bad = buf
+    wire.put_u32_le(mut bad, 8u64, 1u32 << 3u32)
+    assert decode_player_death_event(bad) is .None
+    // Non-zero reserved old_player_id on death.
+    bad = buf
+    wire.put_u32_le(mut bad, 20u64, 1u32)
+    assert decode_player_death_event(bad) is .None
+    // Non-finite z on wire.
+    bad = buf
+    wire.put_u64_le(mut bad, 40u64, 0x7FF8_0000_0000_0000u64)
+    assert decode_player_death_event(bad) is .None
+
+    assert encode_player_respawn_event(mut buf, player_respawn_event_empty())
+    assert decode_player_death_event(buf) is .None
+    // Unknown respawn flag bit.
+    bad = buf
+    wire.put_u32_le(mut buf, 8u64, 1u32 << 2u32)
+    assert decode_player_respawn_event(buf) is .None
+    // Non-zero reserved tail fields.
+    assert encode_player_respawn_event(mut buf, player_respawn_event_empty())
+    bad = buf
+    wire.put_u32_le(mut bad, 52u64, 7u32)
+    assert decode_player_respawn_event(bad) is .None
+    bad = buf
+    wire.put_u64_le(mut bad, 56u64, 1u64)
+    assert decode_player_respawn_event(bad) is .None
+    bad = buf
+    wire.put_u64_le(mut bad, 64u64, 1u64)
+    assert decode_player_respawn_event(bad) is .None
+    bad = buf
+    wire.put_u64_le(mut bad, 32u64, 0xFFF0_0000_0000_0000u64)
+    assert decode_player_respawn_event(bad) is .None
+}
+
+test "SimHost sim_player_death and sim_player_respawn model death, keepInventory, and End return" {
+    let sim = std.sync.Shared.new_mutex<SimState>(SimState.new())
+    let _peid: ai.EntityId = sim_add_player(sim, 7u32, -1i32, Vec3d { x: 10.5f64, y: 40.0f64, z: -20.25f64 })
+    let sword: StackHandle = StackHandle { key: resource.key_from_bits(0x555u64), amount: 1i64, aux_val: 0u64 }
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.players[0u64].inv[0u64] = sword
+        st.players[0u64].xp_level = 12i32
+    })
+
+    let killer: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 99u64 }
+    let d: PlayerDeathEvent = sim_player_death(
+        sim, 7u32, damage_type_hash("minecraft:mob_attack"), killer, killer, true, false, false,
+    )
+    assert d.player_id == 7u32 && d.dim == -1i32 && d.pos.x == 10.5f64
+    assert d.attacker == killer && d.direct == killer && d.is_direct && !d.is_projectile && !d.keep_inventory
+    provide { SimHost(sim) } {
+        let v: PlayerVitals = WorldRead.player_vitals(7u32) ?? player_vitals_empty()
+        assert v.health == 0.0f32 && (v.flags & PLAYER_FLAG_DEAD) != 0u32
+        // Inventory stays intact during on_player_death (before dropAllDeathLoot).
+        assert WorldRead.player_slot_get(7u32, 0u16).amount == 1i64 && !stack_handle_is_empty(WorldRead.player_slot_get(7u32, 0u16))
+        let ctx: EventContext = Core.event_context()
+        assert ctx.hook_id == 1001u16 && ctx.player_id == 7u32 && ctx.dim == -1i32
+        assert ctx.x == 10i32 && ctx.y == 40i32 && ctx.z == -21i32
+    }
+
+    // Death respawn without keepInventory clears inventory/XP and restores health.
+    let r1: PlayerRespawnEvent = sim_player_respawn(
+        sim, 7u32, 0i32, Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 }, false, false,
+    )
+    assert r1.player_id == 7u32 && r1.old_player_id == 7u32
+    assert r1.from_dim == -1i32 && r1.dim == 0i32 && !r1.alive && !r1.keep_inventory
+    provide { SimHost(sim) } {
+        let v: PlayerVitals = WorldRead.player_vitals(7u32) ?? player_vitals_empty()
+        assert v.health == 20.0f32 && (v.flags & PLAYER_FLAG_DEAD) == 0u32
+        assert WorldRead.player_dim(7u32) == 0i32
+        assert WorldRead.player_pos(7u32).y == 65.0f64
+        assert stack_handle_is_empty(WorldRead.player_slot_get(7u32, 0u16))
+        assert WorldRead.player_xp(7u32).0 == 0i32
+        assert Core.event_context().hook_id == 1002u16
+    }
+
+    // End portal return (alive = true) preserves health, inventory, and forces keep_inventory = true.
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.players[0u64].dim = 1i32
+        st.players[0u64].inv[0u64] = sword
+        st.players[0u64].xp_level = 30i32
+        let _ = sim_player_set_health_locked(mut st, 7u32, 11.0f32)
+    })
+    let r2: PlayerRespawnEvent = sim_player_respawn(
+        sim, 7u32, 0i32, Vec3d { x: 2.0f64, y: 64.0f64, z: 3.0f64 }, true, false,
+    )
+    assert r2.alive && r2.keep_inventory && r2.from_dim == 1i32 && r2.dim == 0i32
+    provide { SimHost(sim) } {
+        let v: PlayerVitals = WorldRead.player_vitals(7u32) ?? player_vitals_empty()
+        assert v.health == 11.0f32
+        assert WorldRead.player_slot_get(7u32, 0u16).amount == 1i64 && !stack_handle_is_empty(WorldRead.player_slot_get(7u32, 0u16))
+        assert WorldRead.player_xp(7u32).0 == 30i32
+    }
+    std.sync.Shared.release_mutex<SimState>(move sim)
+}

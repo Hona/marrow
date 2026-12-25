@@ -114,7 +114,7 @@ pub fn solve_topo_with_allow_caps(mods: Vec<ModManifest>, root_allow_caps: u64) 
         if denied_host != 0u64 {
             fail ManifestError.HostCapDenied { mod_idx: c.to_u32() }
         }
-        if has_unknown_hooks(mods[c].hooks_mask) {
+        if has_unknown_hooks(mods[c].hooks_mask) || has_unknown_ext_hooks(mods[c].ext_hooks_mask) {
             fail ManifestError.Syntax { line: 0u32 }
         }
         c += 1u64
@@ -848,6 +848,12 @@ priv fn check_manifest_v2(m: ModManifest, mod_idx: u32) -> Result<(), SolveError
             detail: "hooks_mask contains unassigned hook bits"
         })
     }
+    if has_unknown_ext_hooks(m.ext_hooks_mask) {
+        return .Err(SolveError.InvalidManifest {
+            mod_idx: mod_idx
+            detail: "ext_hooks_mask contains unassigned extended hook bits"
+        })
+    }
     .Ok(())
 }
 
@@ -871,6 +877,22 @@ pub fn check_hook_caps(m: ModManifest) -> Result<(), SolveError> {
             }
         }
         bit += 1u32
+    }
+    let ebit: u32 = 0u32
+    while ebit < EXT_HOOK_COUNT {
+        let emask: u64 = 1u64 << ebit.to_u64()
+        if (m.ext_hooks_mask & emask) != 0u64 {
+            let req: u64 = ext_hook_required_caps(ebit)
+            let missing: u64 = req & (~m.caps_mask)
+            if missing != 0u64 {
+                return .Err(SolveError.MissingHookCap {
+                    mod_id: m.id.clone()
+                    hook_name: ext_hook_name(ebit)
+                    required_cap: format_cap_names_csv(missing)
+                })
+            }
+        }
+        ebit += 1u32
     }
     if m.terrain_preview && (m.caps_mask & CAP_GEN) == 0u64 {
         return .Err(SolveError.InvalidManifest {

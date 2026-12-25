@@ -59,7 +59,7 @@ Mod {
 
 ## 2. Typed hooks and tick scheduling {#bukkit-events}
 
-Paper scans `@EventHandler` annotations at startup and allocates event objects on every interaction. Marrow dispatches statically using a 64-bit hook mask (`HOOK_BLOCK_INTERACT`, `HOOK_SERVER_TICK`, `HOOK_COMMAND_EXEC`, `HOOK_PLAYER_JOIN`, `HOOK_BLOCK_BREAK`, and 35 more). Instead of `BukkitScheduler.runTaskTimer(plugin, task, 0L, 100L)`, keep a `u64` counter in your mod state and step every `N` server ticks inside `on_server_tick` (20 ticks per second). Because ticks are explicit, your mod is deterministic and trivial to test with `marrow test`.
+Paper scans `@EventHandler` annotations at startup and allocates event objects on every interaction. Marrow dispatches statically using a 64-bit hook mask (`HOOK_BLOCK_INTERACT`, `HOOK_SERVER_TICK`, `HOOK_COMMAND_EXEC`, `HOOK_PLAYER_JOIN`, `HOOK_BLOCK_BREAK`, and 43 more) plus typed extended hooks such as `.PlayerDeath` (`on_player_death(ev: marrow.PlayerDeathEvent)`) and `.PlayerRespawn` (`on_player_respawn(ev: marrow.PlayerRespawnEvent)`). Instead of `BukkitScheduler.runTaskTimer(plugin, task, 0L, 100L)`, keep a `u64` counter in your mod state and step every `N` server ticks inside `on_server_tick` (20 ticks per second). Because ticks are explicit, your mod is deterministic and trivial to test with `marrow test`.
 
 :::compare
 ```java label=Paper

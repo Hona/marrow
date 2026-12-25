@@ -174,6 +174,19 @@ pub const HOOK_SCREEN_MOUSE: u64 = 1u64 << 46u64
 /// Hook bit: client-only callback at vanilla HUD and debug-overlay extraction phases.
 pub const HOOK_HUD_PHASE: u64 = 1u64 << 47u64
 
+/// Number of assigned extended hooks dispatched through `wire.BMOD_OP_EXT_HOOK` (0 canonical `HOOK_*` bits).
+pub const EXT_HOOK_COUNT: u32 = 2u32
+/// Extended hook bit `0`: server-side player death (`on_player_death(ev: marrow.PlayerDeathEvent)`).
+pub const EXT_HOOK_PLAYER_DEATH: u64 = wire.EXT_HOOK_PLAYER_DEATH
+/// Extended hook bit `1`: server-side player respawn (`on_player_respawn(ev: marrow.PlayerRespawnEvent)`).
+pub const EXT_HOOK_PLAYER_RESPAWN: u64 = wire.EXT_HOOK_PLAYER_RESPAWN
+/// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
+pub const EXT_HOOK_VALID_MASK: u64 = wire.EXT_HOOK_VALID_MASK
+/// Extended hook bits whose canonical domain is `.Server`.
+pub const EXT_HOOK_SERVER_MASK: u64 = EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN
+/// Extended hook bits whose canonical domain is `.Client`.
+pub const EXT_HOOK_CLIENT_MASK: u64 = 0u64
+
 /// Resolves a capability variant name (with or without a single leading `.`) to its bitmask.
 pub fn cap_from_name(name: str) -> Option<u64> {
     let raw: [u8] = name
@@ -299,6 +312,74 @@ pub fn has_unknown_caps(mask: u64) -> bool {
 /// Returns `true` if `mask` contains any unassigned hook bit outside `HOOK_VALID_MASK`.
 pub fn has_unknown_hooks(mask: u64) -> bool {
     (mask & (~HOOK_VALID_MASK)) != 0u64
+}
+
+/// Returns `true` if `mask` contains any unassigned extended hook bit outside `EXT_HOOK_VALID_MASK`.
+pub fn has_unknown_ext_hooks(mask: u64) -> bool {
+    (mask & (~EXT_HOOK_VALID_MASK)) != 0u64
+}
+
+/// Resolves an extended hook variant name (with or without a single leading `.`) to its `EXT_HOOK_*` bit.
+pub fn ext_hook_from_name(name: str) -> Option<u64> {
+    let raw: [u8] = name
+    let key: [u8] = if raw.len() > 0u64 && raw[0u64] == '.' { raw[1u64..] } else { raw }
+    if bytes_eq(key, "PlayerDeath") {
+        .Some(EXT_HOOK_PLAYER_DEATH)
+    } else if bytes_eq(key, "PlayerRespawn") {
+        .Some(EXT_HOOK_PLAYER_RESPAWN)
+    } else {
+        .None
+    }
+}
+
+/// Returns the canonical manifest variant name (without leading `.`) for extended hook `bit`, or `""`.
+pub fn ext_hook_name(bit: u32) -> str {
+    match bit {
+        0u32 => "PlayerDeath",
+        1u32 => "PlayerRespawn",
+        _ => "",
+    }
+}
+
+/// Returns the canonical mod entrypoint function name for extended hook `bit`, or `""`.
+pub fn ext_hook_fn_name(bit: u32) -> str {
+    match bit {
+        0u32 => "on_player_death",
+        1u32 => "on_player_respawn",
+        _ => "",
+    }
+}
+
+/// Returns the expected parameter list signature (without parentheses) for extended hook `bit`, or `""`.
+pub fn ext_hook_param_sig(bit: u32) -> str {
+    match bit {
+        0u32 => "ev: marrow.PlayerDeathEvent",
+        1u32 => "ev: marrow.PlayerRespawnEvent",
+        _ => "",
+    }
+}
+
+/// Returns the required capability bitmask (`CAP_*`) for extended hook `bit` (`0..EXT_HOOK_COUNT`).
+pub fn ext_hook_required_caps(bit: u32) -> u64 {
+    match bit {
+        0u32 => CAP_WORLD_READ,
+        1u32 => CAP_WORLD_READ,
+        _ => 0u64,
+    }
+}
+
+/// Returns the bitmask of extended hooks dispatched by the live host for packed Minecraft version `mc_code`.
+pub fn host_dispatched_ext_hooks_mask(mc_code: u32) -> u64 {
+    if mc_code == wire.MC_26_4_1 {
+        EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN
+    } else {
+        0u64
+    }
+}
+
+/// Returns the assigned extended hook bits in `ext_hooks_mask` not dispatched by the live host for `mc_code`.
+pub fn unwired_host_ext_hooks(ext_hooks_mask: u64, mc_code: u32) -> u64 {
+    (ext_hooks_mask & EXT_HOOK_VALID_MASK) & (~host_dispatched_ext_hooks_mask(mc_code))
 }
 
 /// Resolves a hook variant name (with or without a single leading `.`) to its bitmask.
@@ -577,6 +658,11 @@ pub fn hook_const_name(bit: u32) -> str {
 
 /// Formats a hook bitmask as a canonical Blood list literal such as `"[.Init, .Hud2d]"`.
 pub fn format_hooks(mask: u64) -> str {
+    format_hooks_all(mask, 0u64)
+}
+
+/// Formats canonical and extended hook bitmasks as one canonical Blood list literal.
+pub fn format_hooks_all(mask: u64, ext_mask: u64) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_byte('[')
     let first: bool = true
@@ -591,6 +677,18 @@ pub fn format_hooks(mask: u64) -> str {
             first = false
         }
         bit += 1u32
+    }
+    let ebit: u32 = 0u32
+    while ebit < EXT_HOOK_COUNT {
+        if (ext_mask & (1u64 << ebit.to_u64())) != 0u64 {
+            if !first {
+                b.push_str(", ")
+            }
+            b.push_byte('.')
+            b.push_str(ext_hook_name(ebit))
+            first = false
+        }
+        ebit += 1u32
     }
     b.push_byte(']')
     finish_utf8(b)
@@ -819,6 +917,22 @@ pub fn hook_allowed_svc_mask(hook_bit: u64) -> u64 {
 /// Translates `caps_mask` into the SDK service bitmask permitted inside `hook_bit`.
 pub fn caps_to_svc_mask_for_hook(caps_mask: u64, hook_bit: u64) -> u64 {
     caps_to_svc_mask(caps_mask) & hook_allowed_svc_mask(hook_bit)
+}
+
+/// Returns the SDK service bitmask allowed inside extended hook `ext_hook_bit` according to its side.
+pub fn ext_hook_allowed_svc_mask(ext_hook_bit: u64) -> u64 {
+    if (ext_hook_bit & EXT_HOOK_SERVER_MASK) != 0u64 && (ext_hook_bit & EXT_HOOK_CLIENT_MASK) == 0u64 {
+        SVC_MASK_COMMON | SVC_MASK_SERVER_ONLY
+    } else if (ext_hook_bit & EXT_HOOK_CLIENT_MASK) != 0u64 && (ext_hook_bit & EXT_HOOK_SERVER_MASK) == 0u64 {
+        SVC_MASK_COMMON | SVC_MASK_CLIENT_ONLY
+    } else {
+        SVC_MASK_COMMON | SVC_MASK_CLIENT_ONLY | SVC_MASK_SERVER_ONLY
+    }
+}
+
+/// Translates `caps_mask` into the SDK service bitmask permitted inside extended hook `ext_hook_bit`.
+pub fn caps_to_svc_mask_for_ext_hook(caps_mask: u64, ext_hook_bit: u64) -> u64 {
+    caps_to_svc_mask(caps_mask) & ext_hook_allowed_svc_mask(ext_hook_bit)
 }
 
 /// Translates a manifest `CAP_*` bitmask into the 13-bit capability-split SDK

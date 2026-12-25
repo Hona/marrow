@@ -85,6 +85,7 @@ public final class HostCoreRuntimeTest {
             testIssue336ClientCommandHookAndIsolation(tmp);
             testScreenMouseHookAndMenuScreenCodec(tmp);
             testHudPhaseAndStateRegions(tmp);
+            testIssue454PlayerDeathAndRespawnExtHooks(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             testIssue342ShaderZipErrorDiagnostics(tmp);
@@ -2721,6 +2722,123 @@ public final class HostCoreRuntimeTest {
             checkEq(0, rt.hudPhaseRegionForTest().getInt(0L), "hp: MHP1 magic cleared");
             rt.shutdown();
             check(rt.hudStateRegionForTest() == null && rt.hudPhaseRegionForTest() == null, "hp: cleared on shutdown");
+        }
+    }
+
+    private static void testIssue454PlayerDeathAndRespawnExtHooks(Path tmp) throws Exception {
+        checkEq(48, HostAbi.HOOK_ACTIVE_COUNT, "i454: HOOK_ACTIVE_COUNT stays 48");
+        checkEq(1L << 62, HostCoreRuntime.EXT_HOOK_ACTIVE_BIT, "i454: EXT_HOOK_ACTIVE_BIT");
+        checkEq(1L << 62, HostCoreRuntime.EXT_HOOK_DISPATCH_TAG, "i454: EXT_HOOK_DISPATCH_TAG");
+        checkEq(72, HostCoreRuntime.PLAYER_LIFE_BYTES, "i454: PLAYER_LIFE_BYTES");
+        check(HostCoreRuntime.PLAYER_LIFE_BYTES <= HostAbi.HF_COMBAT_LOOT_MAILBOX_BYTES, "i454: fits mailbox");
+
+        MockBackend be = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(
+            be, tmp.resolve("i454-srv"), HostAbi.MC_26_4_1, true, false, true
+        );
+        check(rt.init(0L), "i454: dedicated init");
+        try {
+            check(!rt.hasActiveExtHooks(), "i454: inactive by default");
+            int before = be.dispatchedHooks.size();
+            checkEq(0, rt.dispatchPlayerDeath((1L << 32) | 42L, 0, 1, 2, 3, 99L, 0L, 0L, 0),
+                "i454: death skipped when unsubscribed");
+            checkEq(0, rt.dispatchPlayerRespawn((1L << 32) | 42L, (1L << 32) | 42L, 0, 0, 1, 2, 3, 0),
+                "i454: respawn skipped when unsubscribed");
+            checkEq(before, be.dispatchedHooks.size(), "i454: zero FFM calls when unsubscribed");
+
+            OffHeapRegion frame = rt.hostFrame();
+            be.hooksMask = HostCoreRuntime.EXT_HOOK_ACTIVE_BIT;
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, be.hooksMask);
+            rt.syncHooksMask();
+            check(rt.hasActiveExtHooks(), "i454: active after sync");
+
+            // Ensure extended hook low ID bits never trip preGlDispatchHook (even for id == 16 == HOOK_FRAME_BEGIN).
+            final int[] preGlCalls = new int[1];
+            rt.setPreGlDispatchHook(() -> preGlCalls[0]++);
+            rt.dispatch(HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostAbi.HOOK_FRAME_BEGIN);
+            checkEq(0, preGlCalls[0], "i454: ext hook never triggers preGlDispatchHook");
+
+            // Seed all 72 mailbox bytes with a sentinel pattern to verify exact save/restore.
+            final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+            for (int i = 0; i < 9; i++) {
+                frame.putLong(base + i * 8L, 0xA500_0000_0000_0000L | (i + 1L));
+            }
+            final byte[] seen = new byte[HostCoreRuntime.PLAYER_LIFE_BYTES];
+            final long[] seenHook = new long[1];
+            be.onDispatch = () -> {
+                seenHook[0] = be.dispatchedHooks.get(be.dispatchedHooks.size() - 1);
+                frame.getBytes(base, seen, 0, seen.length);
+            };
+
+            long dtHash = Xxh64.hash("minecraft:arrow");
+            long attacker = (1L << 32) | 77L;
+            {
+                long direct = (1L << 32) | 901L;
+                int rawFlags = HostCoreRuntime.PLAYER_DEATH_FLAG_PROJECTILE
+                    | HostCoreRuntime.PLAYER_DEATH_FLAG_KEEP_INVENTORY
+                    | 0xFF00;
+                rt.dispatchPlayerDeath(
+                    (1L << 32) | 42L, -1, -12.25, Double.NaN, 1024.75, dtHash, attacker, direct, rawFlags
+                );
+                checkEq(HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostCoreRuntime.EXT_HOOK_ID_PLAYER_DEATH,
+                    seenHook[0], "i454: death dispatch tag+id");
+                ByteBuffer bb = ByteBuffer.wrap(seen).order(ByteOrder.LITTLE_ENDIAN);
+                checkEq(HostCoreRuntime.PLAYER_LIFE_MAGIC, bb.getInt(0), "i454: death magic");
+                checkEq('M', seen[0] & 0xFF, "i454: MPL1[0]");
+                checkEq('P', seen[1] & 0xFF, "i454: MPL1[1]");
+                checkEq('L', seen[2] & 0xFF, "i454: MPL1[2]");
+                checkEq('1', seen[3] & 0xFF, "i454: MPL1[3]");
+                checkEq(1, bb.getShort(4) & 0xFFFF, "i454: death version");
+                checkEq(1, bb.getShort(6) & 0xFFFF, "i454: death kind");
+                checkEq(HostCoreRuntime.PLAYER_DEATH_FLAG_PROJECTILE
+                    | HostCoreRuntime.PLAYER_DEATH_FLAG_KEEP_INVENTORY, bb.getInt(8), "i454: death flags masked");
+                checkEq(-1, bb.getInt(12), "i454: death dim");
+                checkEq(42, bb.getInt(16), "i454: death player_id");
+                checkEq(0, bb.getInt(20), "i454: death old_player_id zero");
+                check(bb.getDouble(24) == -12.25, "i454: death x");
+                check(bb.getDouble(32) == 0.0, "i454: death NaN y sanitized");
+                check(bb.getDouble(40) == 1024.75, "i454: death z");
+                checkEq(dtHash, bb.getLong(48), "i454: death damage_type_hash");
+                checkEq(attacker, bb.getLong(56), "i454: death attacker");
+                checkEq(direct, bb.getLong(64), "i454: death direct");
+                for (int i = 0; i < 9; i++) {
+                    checkEq(0xA500_0000_0000_0000L | (i + 1L), frame.getLong(base + i * 8L),
+                        "i454: death restores mailbox word " + i);
+                }
+            }
+
+            // Respawn from Nether (-1) to Overworld (0) checks from_dim and zeroed reserved tail.
+            rt.dispatchPlayerRespawn(
+                (1L << 32) | 42L, (1L << 32) | 41L, 0, -1, 0.5, 65.0, Double.POSITIVE_INFINITY,
+                HostCoreRuntime.PLAYER_RESPAWN_FLAG_ALIVE
+                    | HostCoreRuntime.PLAYER_RESPAWN_FLAG_KEEP_INVENTORY
+                    | 0x80
+            );
+            checkEq(HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostCoreRuntime.EXT_HOOK_ID_PLAYER_RESPAWN,
+                seenHook[0], "i454: respawn dispatch tag+id");
+            ByteBuffer rb = ByteBuffer.wrap(seen).order(ByteOrder.LITTLE_ENDIAN);
+            checkEq(HostCoreRuntime.PLAYER_LIFE_MAGIC, rb.getInt(0), "i454: respawn magic");
+            checkEq(1, rb.getShort(4) & 0xFFFF, "i454: respawn version");
+            checkEq(2, rb.getShort(6) & 0xFFFF, "i454: respawn kind");
+            checkEq(HostCoreRuntime.PLAYER_RESPAWN_FLAG_ALIVE
+                | HostCoreRuntime.PLAYER_RESPAWN_FLAG_KEEP_INVENTORY, rb.getInt(8), "i454: respawn flags masked");
+            checkEq(0, rb.getInt(12), "i454: respawn dim");
+            checkEq(42, rb.getInt(16), "i454: respawn player_id");
+            checkEq(41, rb.getInt(20), "i454: respawn old_player_id");
+            check(rb.getDouble(24) == 0.5 && rb.getDouble(32) == 65.0 && rb.getDouble(40) == 0.0,
+                "i454: respawn pos + Inf z sanitized");
+            checkEq(-1, rb.getInt(48), "i454: respawn from_dim");
+            checkEq(0, rb.getInt(52), "i454: respawn reserved0 zero");
+            checkEq(0L, rb.getLong(56), "i454: respawn reserved1 zero");
+            checkEq(0L, rb.getLong(64), "i454: respawn reserved2 zero");
+            for (int i = 0; i < 9; i++) {
+                checkEq(0xA500_0000_0000_0000L | (i + 1L), frame.getLong(base + i * 8L),
+                    "i454: respawn restores mailbox word " + i);
+            }
+            checkEq(0, preGlCalls[0], "i454: death/respawn never trigger preGlDispatchHook");
+            be.onDispatch = null;
+        } finally {
+            rt.shutdown();
         }
     }
 

@@ -308,9 +308,10 @@ priv fn parse_caps_list(src: str, mut pos: u64, mut line: u32, collect: bool, mu
     mask
 }
 
-priv fn parse_hooks_list(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> u64 fails { ManifestError } {
+priv fn parse_hooks_list(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> (u64, u64) fails { ManifestError } {
     expect_byte(src, mut pos, line, '[')?
     let mask: u64 = 0u64
+    let ext_mask: u64 = 0u64
     loop {
         skip_trivia(src, mut pos, mut line)
         if pos >= src.len() {
@@ -322,9 +323,10 @@ priv fn parse_hooks_list(src: str, mut pos: u64, mut line: u32, collect: bool, m
         }
         let item_line: u32 = line
         let variant: str = read_dot_variant(src, mut pos, item_line)?
-        let bit_opt: Option<u64> = hook_from_name(variant)
-        if bit_opt is .Some(bit) {
+        if hook_from_name(variant) is .Some(bit) {
             mask = mask | bit
+        } else if ext_hook_from_name(variant) is .Some(ebit) {
+            ext_mask = ext_mask | ebit
         } else {
             if collect {
                 detail = "unknown hook '.${variant}' at line ${item_line} (valid: ${valid_hooks_csv()})"
@@ -333,7 +335,7 @@ priv fn parse_hooks_list(src: str, mut pos: u64, mut line: u32, collect: bool, m
         }
         consume_opt_comma(src, mut pos, mut line)
     }
-    mask
+    (mask, ext_mask)
 }
 
 priv fn parse_dep_struct(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> DepSpec fails { ManifestError } {
@@ -505,6 +507,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let mc: Vec<str> = []
     let caps_mask: u64 = 0u64
     let hooks_mask: u64 = 0u64
+    let ext_hooks_mask: u64 = 0u64
     let deps: Vec<DepSpec> = []
     let kind: PkgKind = head_kind
     let provides: Vec<str> = []
@@ -607,7 +610,9 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
             if has_hooks {
                 fail_dup_field(collect, mut detail, head, "hooks", field_line)?
             }
-            hooks_mask = parse_hooks_list(src, mut pos, mut line, collect, mut detail)?
+            let parsed_hooks: (u64, u64) = parse_hooks_list(src, mut pos, mut line, collect, mut detail)?
+            hooks_mask = parsed_hooks.0
+            ext_hooks_mask = parsed_hooks.1
             has_hooks = true
         } else if key == "deps" {
             if has_deps {
@@ -808,6 +813,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
         mc: move mc
         caps_mask: caps_mask
         hooks_mask: hooks_mask
+        ext_hooks_mask: ext_hooks_mask
         deps: move deps
         kind: kind
         provides: move provides
@@ -843,7 +849,7 @@ pub fn format_manifest(m: ModManifest) -> str {
     b.push_str("\n    caps: ")
     b.push_str(format_caps(m.caps_mask))
     b.push_str("\n    hooks: ")
-    b.push_str(format_hooks(m.hooks_mask))
+    b.push_str(format_hooks_all(m.hooks_mask, m.ext_hooks_mask))
 
     b.push_str("\n    deps: ")
     push_deps_list(mut b, m.deps)
@@ -918,7 +924,7 @@ priv fn valid_caps_csv() -> str {
 }
 
 priv fn valid_hooks_csv() -> str {
-    strip_outer_brackets(format_hooks(HOOK_VALID_MASK))
+    strip_outer_brackets(format_hooks_all(HOOK_VALID_MASK, EXT_HOOK_VALID_MASK))
 }
 
 priv fn fail_dup_field(collect: bool, mut detail: str, head: str, key: str, line: u32) fails { ManifestError } {

@@ -323,10 +323,86 @@ priv fn validate_slot_run_preview_caps(
     .Ok(())
 }
 
+/// Queries `BMOD_OP_ABI_VER(5, slot_off)` (`BMH1` word 0) for a slot that advertised
+/// `BMOD_SLOT_FEAT_EXT_HOOKS`, returning `.None` on trap or missing `BMH1` tag.
+priv fn query_slot_ext_hooks_word0(dyn_slot: u32, slot_off: u32) -> Option<u64> needs { LoaderDyn } {
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 5u64, slot_off.to_u64() & 0xFFFFu64, mut trap_buf)
+    if trap_buf[0u64] != 0u8 || rc <= 0i64 {
+        return .None
+    }
+    let u: u64 = rc.to_u64()
+    if (u & 0xFFFF_FFFF_0000_0000u64) != wire.BMOD_EXT_HOOKS_TAG {
+        return .None
+    }
+    .Some(u & 0xFFFF_FFFFu64)
+}
+
+/// Rejects a staged `.bmod` when any slot advertises `BMOD_SLOT_FEAT_EXT_HOOKS` (`BMF1` bit `16`)
+/// with a malformed `BMH1` response, unassigned extended hook bits, or missing required capabilities.
+priv fn validate_slot_run_ext_hook_caps(
+    dyn_slot: u32,
+    run_len: u32,
+    mods: [FusedSiblingEntry],
+    granted_svc: u64,
+) -> Result<(), BmodLoadError> needs { LoaderDyn } {
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let k: u32 = 0u32
+    while k < run_len {
+        trap_buf[0u64] = 0u8
+        let rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 4u64, k.to_u64(), mut trap_buf)
+        if trap_buf[0u64] == 0u8 && rc > 0i64 {
+            let u: u64 = rc.to_u64()
+            if (u & 0xFFFF_FFFF_0000_0000u64) == wire.BMOD_SLOT_FEAT_TAG
+                && (u & wire.BMOD_SLOT_FEAT_EXT_HOOKS) != 0u64
+            {
+                let label: str = if k.to_u64() < mods.len() && mods[k.to_u64()].id.len() > 0u64 {
+                    mods[k.to_u64()].id.clone()
+                } else {
+                    "slot_off ${k}"
+                }
+                let .Some(ext_mask) = query_slot_ext_hooks_word0(dyn_slot, k) else {
+                    return .Err(BmodLoadError {
+                        code: LOADER_ERR_HEADER
+                        msg: "bmod rejected: '${label}' advertises extended hooks without a valid BMH1 mask"
+                    })
+                }
+                if manifest.has_unknown_ext_hooks(ext_mask) {
+                    return .Err(BmodLoadError {
+                        code: LOADER_ERR_HEADER
+                        msg: "bmod rejected: '${label}' advertises unknown extended hook bits"
+                    })
+                }
+                let ebit: u32 = 0u32
+                while ebit < manifest.EXT_HOOK_COUNT {
+                    if (ext_mask & (1u64 << ebit.to_u64())) != 0u64 {
+                        let req: u64 = manifest.ext_hook_required_caps(ebit)
+                        let ok: bool = if mods.len() > 0u64 {
+                            k.to_u64() < mods.len() && (mods[k.to_u64()].caps_mask & req) == req
+                        } else {
+                            let req_svc: u64 = manifest.caps_to_svc_mask(req)
+                            (granted_svc & req_svc) == req_svc
+                        }
+                        if !ok {
+                            return .Err(BmodLoadError {
+                                code: LOADER_ERR_HEADER
+                                msg: "bmod rejected: '${label}' subscribes to .${manifest.ext_hook_name(ebit)} without required capability"
+                            })
+                        }
+                    }
+                    ebit += 1u32
+                }
+            }
+        }
+        k += 1u32
+    }
+    .Ok(())
+}
+
 /// Queries `BMOD_OP_ABI_VER(4, slot_off)` for each slot in a newly bound run, sets
-/// `BMOD_SLOT_FLAG_HAS_JOBS` and `BMOD_SLOT_FLAG_GEN_PREVIEW` (requiring `CAP_GEN`) on
-/// opted-in slots, binds them in the job pool, and applies any configured
-/// `jobs.mod.<id>.max_threads` limit.
+/// `BMOD_SLOT_FLAG_HAS_JOBS`, `BMOD_SLOT_FLAG_GEN_PREVIEW` (requiring `CAP_GEN`), and
+/// `ext_hooks_mask` (`BMH1`, gated by required caps) on opted-in slots, binds worker slots
+/// in the job pool, and applies any configured `jobs.mod.<id>.max_threads` limit.
 priv fn apply_slot_run_job_features(
     mut ldr: BmodLoader,
     base_slot: u32,
@@ -353,16 +429,41 @@ priv fn apply_slot_run_job_features(
         } else {
             0u64
         }
+        let cur_caps: u64 = RtC.mrt_slot_caps_get(s)
         let has_jobs: bool = (bits & wire.BMOD_SLOT_FEAT_HAS_JOBS) != 0u64
         let gen_preview: bool = (bits & wire.BMOD_SLOT_FEAT_GEN_PREVIEW) != 0u64 && has_gen
+        let ext_hooks: u64 = if (bits & wire.BMOD_SLOT_FEAT_EXT_HOOKS) != 0u64 {
+            let raw_ext: u64 = (query_slot_ext_hooks_word0(dyn_slot, k) ?? 0u64) & wire.EXT_HOOK_VALID_MASK
+            let allowed_ext: u64 = 0u64
+            let ebit: u32 = 0u32
+            while ebit < manifest.EXT_HOOK_COUNT {
+                let em: u64 = 1u64 << ebit.to_u64()
+                if (raw_ext & em) != 0u64 {
+                    let req: u64 = manifest.ext_hook_required_caps(ebit)
+                    let ok: bool = if mods.len() > 0u64 {
+                        k.to_u64() < mods.len() && (mods[k.to_u64()].caps_mask & req) == req
+                    } else {
+                        let req_svc: u64 = manifest.caps_to_svc_mask(req)
+                        (cur_caps & req_svc) == req_svc
+                    }
+                    if ok {
+                        allowed_ext = allowed_ext | em
+                    }
+                }
+                ebit += 1u32
+            }
+            allowed_ext
+        } else {
+            0u64
+        }
         let topo_rank: u32 = if su < ldr.slots.len() { ldr.slots[su].topo_rank } else { TP_TOPO_RANK_DEFAULT }
         if su < ldr.slots.len() {
             ldr.slots[su].has_jobs = has_jobs
             ldr.slots[su].gen_preview = gen_preview
+            ldr.slots[su].ext_hooks_mask = ext_hooks
             ldr.slots[su].has_cap_gen = has_gen
             ldr.slots[su].version = mver.clone()
         }
-        let cur_caps: u64 = RtC.mrt_slot_caps_get(s)
         let cur_flags: u32 = RtC.mrt_slot_flags_get(s)
         let is_live: bool = (cur_flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (cur_flags & BMOD_SLOT_FLAG_QUARANTINED) == 0u32
         let want_bits: u32 = if is_live {

@@ -1483,7 +1483,7 @@ priv fn check_collect_unwired_hook_warnings(mod_dir: str, mut warnings: Vec<str>
     let .Some(m) = parsed_opt else {
         return
     }
-    if m.hooks_mask == 0u64 {
+    if m.hooks_mask == 0u64 && m.ext_hooks_mask == 0u64 {
         return
     }
     let single: Vec<manifest.ModManifest> = [manifest.clone_manifest(m)]
@@ -1496,7 +1496,7 @@ priv fn check_collect_unwired_hook_warnings(mod_dir: str, mut warnings: Vec<str>
                 if !manifest.has_host_hook_table(mc_code) {
                     warnings.push("no host hook-status table entry for Minecraft ${mc_ver} (code ${mc_code})")
                 } else {
-                    match format_unwired_hook_warning(m.id, m.hooks_mask, mc_code, mc_ver) {
+                    match format_unwired_hook_warning(m.id, m.hooks_mask, m.ext_hooks_mask, mc_code, mc_ver) {
                         .Some(msg) => warnings.push(move msg),
                         .None => (),
                     }
@@ -2481,6 +2481,7 @@ pub fn skill_markdown() -> str {
     b.push_str("\n")
     b.push_str("- **Player movement:** use `WorldWrite.player_set_move(player_id, flags, fly_speed, walk_mult, step_h, vx, vy, vz) -> bool` with `MOVE_SET_THRUST`, `MOVE_ADD_IMPULSE`, `MOVE_NO_FALL_DAMAGE`, `MOVE_ALLOW_FLIGHT`, `MOVE_FLYING`, `MOVE_UPDATE_FLIGHT`. Do **not** call `entity_set_velocity` on players (the host rejects players; it is for non-player entities only).\n")
     b.push_str("- **Client commands:** subscribe `.ClientCommand` (Client-only, requires `.Input`) and define `pub fn on_client_command()`. Read text (no leading `/`) via `marrow.Core.command_text()` or `marrow.current_command_event()`; call `marrow.Core.cancel_event()` to keep it local. Server commands use `.CommandExec` (`on_command_exec`).\n")
+    b.push_str("- **Player death & respawn:** subscribe `.PlayerDeath` and/or `.PlayerRespawn` in `hooks` (Server-only, requires `.WorldRead`; dispatched via `BMOD_OP_EXT_HOOK = 10` with zero canonical `HOOK_*` bits). Define `pub fn on_player_death(ev: marrow.PlayerDeathEvent)` (runs before `dropAllDeathLoot`; compare `ev.damage_type_hash` with `marrow.damage_type_hash(\"minecraft:...\")`, inspect `ev.attacker` and `ev.direct`) and `pub fn on_player_respawn(ev: marrow.PlayerRespawnEvent)` (`ev.alive` is `true` on End portal return). Test offline with `marrow.sim_player_death` and `marrow.sim_player_respawn`.\n")
     b.push_str("- **Shape raycast:** `WorldRead.raycast_shapes(dim, origin, dir, max_dist, flags) -> Option<BlockHit>` with `RAYCAST_COLLISION` (`0`), `RAYCAST_OUTLINE` (`1`), and `RAYCAST_HIT_FLUIDS` (`2`).\n")
     b.push_str("- **3D beams:** `Gpu.beam_draw(segments: [BeamSegment], additive: bool)` inside `.WorldRenderInstanced` (`on_world_render_instanced`), using camera-relative `rel_start`/`rel_end`, `width`, `glow_or_dash`, `rgba_start`, `rgba_end`, and `uv_flags`.\n")
     b.push_str("- **Live reload & `std.hot`:** each `--cdylib` owns a private `std.hot` table and reload resets the slot's state handle; never pass raw `std.hot` handles or pointers across reloads. Anchor resident state with `marrow.state_claim<T>` / `state_release` / `state_drop` (always release before returning; drop in `on_shutdown`). To keep state across reloads, set `keeps_state: true` in `marrow.blood` and implement `pub fn on_state_save() -> Vec<u8>` and `pub fn on_state_load(raw: [u8])` with a versioned byte format.\n")

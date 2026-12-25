@@ -1761,3 +1761,41 @@ test "MPS1, MCS1, and MXR1 wire constants match LE FourCCs, bounds, and frozen A
     assert compute_abi_schema_hash(s) == 0x91BB175C2DA2780Du64
     assert ABI_SCHEMA_HASH == 0x91BB175C2DA2780Du64
 }
+
+test "BMOD_OP_EXT_HOOK and MPL1 constants preserve HOOK_ACTIVE_COUNT=48 and ABI_SCHEMA_HASH" {
+    assert HOOK_ACTIVE_COUNT == 48u64
+    assert BMOD_OP_EXT_HOOK == 10u64
+    assert BMOD_SLOT_FEAT_EXT_HOOKS == 16u64
+    assert (BMOD_SLOT_FEAT_EXT_HOOKS & (BMOD_SLOT_FEAT_HAS_JOBS | BMOD_SLOT_FEAT_GEN_PREVIEW)) == 0u64
+    assert BMOD_EXT_HOOKS_TAG == 0x424D_4831_0000_0000u64
+    assert BMOD_EXT_HOOKS_TAG != BMOD_SLOT_FEAT_TAG
+    assert EXT_HOOK_ACTIVE_BIT == (1u64 << 62u64)
+    assert EXT_HOOK_DISPATCH_TAG == (1u64 << 62u64)
+    assert (EXT_HOOK_ACTIVE_BIT & ((1u64 << 48u64) - 1u64)) == 0u64
+    assert EXT_HOOK_COUNT == 2u64
+    assert EXT_HOOK_ID_PLAYER_DEATH == 1u32 && EXT_HOOK_ID_PLAYER_RESPAWN == 2u32
+    assert EXT_HOOK_PLAYER_DEATH == 1u64 && EXT_HOOK_PLAYER_RESPAWN == 2u64
+    assert EXT_HOOK_VALID_MASK == (EXT_HOOK_PLAYER_DEATH | EXT_HOOK_PLAYER_RESPAWN)
+    assert ext_hook_bit_for_id(0u32) == 0u64
+    assert ext_hook_bit_for_id(1u32) == EXT_HOOK_PLAYER_DEATH
+    assert ext_hook_bit_for_id(2u32) == EXT_HOOK_PLAYER_RESPAWN
+    assert ext_hook_bit_for_id(3u32) == 0u64
+    assert ext_hook_bit_for_id(0xFFFF_FFFFu32) == 0u64
+    assert is_ext_hook_dispatch(EXT_HOOK_DISPATCH_TAG | 1u64)
+    assert !is_ext_hook_dispatch(HOOK_PLAYER_JOIN)
+    assert !is_ext_hook_dispatch(1u64 << 47u64)
+
+    // MPL1 LE FourCC and mailbox fit.
+    let magic_buf: [u8; 4] = [0u8; 4]
+    put_u32_le(mut magic_buf, 0u64, PLAYER_LIFE_MAGIC)
+    assert magic_buf[0u64] == 'M' && magic_buf[1u64] == 'P' && magic_buf[2u64] == 'L' && magic_buf[3u64] == '1'
+    assert PLAYER_LIFE_VERSION == 1u16
+    assert PLAYER_LIFE_BYTES == 72u64 && PLAYER_LIFE_BYTES <= HF_COMBAT_LOOT_MAILBOX_BYTES
+    assert PLAYER_LIFE_KIND_DEATH == 1u16 && PLAYER_LIFE_KIND_RESPAWN == 2u16
+    assert PLAYER_DEATH_FLAG_MASK == 7u32 && PLAYER_RESPAWN_FLAG_MASK == 3u32
+
+    let s: AbiSchema = canonical_abi_schema()
+    assert s.hooks.len() == 48u64
+    assert compute_abi_schema_hash(s) == 0x91BB175C2DA2780Du64
+    assert ABI_SCHEMA_HASH == 0x91BB175C2DA2780Du64
+}

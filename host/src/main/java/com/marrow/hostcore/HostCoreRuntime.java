@@ -476,6 +476,48 @@ public final class HostCoreRuntime {
     /** Additive {@code HostFrame} offset ({@code 0x1FC..0x1FF}) publishing active {@code HostAbi.CAP_*} bits. */
     static final long HF_ACTIVE_CAPS_MASK = 0x1FCL;
 
+    /** Reserved {@code HF_ACTIVE_HOOKS_MASK} bit ({@code 1L << 62}) set when any extended hook is subscribed. */
+    public static final long EXT_HOOK_ACTIVE_BIT = 1L << 62;
+
+    /** Tag bit ({@code 1L << 62}) in {@code marrow_dispatch(frame, EXT_HOOK_DISPATCH_TAG | extHookId)}. */
+    public static final long EXT_HOOK_DISPATCH_TAG = 1L << 62;
+
+    /** 1-based extended hook ID for server-side {@code .PlayerDeath} ({@code on_player_death}). */
+    public static final int EXT_HOOK_ID_PLAYER_DEATH = 1;
+
+    /** 1-based extended hook ID for server-side {@code .PlayerRespawn} ({@code on_player_respawn}). */
+    public static final int EXT_HOOK_ID_PLAYER_RESPAWN = 2;
+
+    /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
+    public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
+
+    /** Wire format version for {@code MPL1} player death/respawn mailbox records. */
+    public static final int PLAYER_LIFE_VERSION = 1;
+
+    /** Fixed byte size of one {@code MPL1} record inside {@code HF_COMBAT_LOOT_MAILBOX} ({@code 72} bytes). */
+    public static final int PLAYER_LIFE_BYTES = 72;
+
+    /** {@code MPL1} {@code PlayerDeath} flag bit 0: {@code DamageSource.isDirect()}. */
+    public static final int PLAYER_DEATH_FLAG_DIRECT = 1 << 0;
+
+    /** {@code MPL1} {@code PlayerDeath} flag bit 1: {@code #minecraft:is_projectile}. */
+    public static final int PLAYER_DEATH_FLAG_PROJECTILE = 1 << 1;
+
+    /** {@code MPL1} {@code PlayerDeath} flag bit 2: {@code keepInventory} enabled or spectator. */
+    public static final int PLAYER_DEATH_FLAG_KEEP_INVENTORY = 1 << 2;
+
+    private static final int PLAYER_DEATH_FLAG_MASK =
+        PLAYER_DEATH_FLAG_DIRECT | PLAYER_DEATH_FLAG_PROJECTILE | PLAYER_DEATH_FLAG_KEEP_INVENTORY;
+
+    /** {@code MPL1} {@code PlayerRespawn} flag bit 0: respawned alive ({@code keepEverything}, e.g. End return). */
+    public static final int PLAYER_RESPAWN_FLAG_ALIVE = 1 << 0;
+
+    /** {@code MPL1} {@code PlayerRespawn} flag bit 1: inventory, XP, and score were preserved. */
+    public static final int PLAYER_RESPAWN_FLAG_KEEP_INVENTORY = 1 << 1;
+
+    private static final int PLAYER_RESPAWN_FLAG_MASK =
+        PLAYER_RESPAWN_FLAG_ALIVE | PLAYER_RESPAWN_FLAG_KEEP_INVENTORY;
+
     /** Bit 30 tag on {@code CMD_SET_BLOCK}/{@code CMD_BLOCK_BATCH} state IDs targeting a 0-based {@code MCNT} block def index. */
     public static final int MOD_BLOCK_STATE_BIT = 0x40000000;
 
@@ -5565,18 +5607,33 @@ public final class HostCoreRuntime {
         this.preGlDispatchHook = hook;
     }
 
+    private static boolean isExtServerHook(long hookBit) {
+        if ((hookBit & EXT_HOOK_DISPATCH_TAG) == 0L) {
+            return false;
+        }
+        long id = hookBit & 0xFFFF_FFFFL;
+        return id == EXT_HOOK_ID_PLAYER_DEATH || id == EXT_HOOK_ID_PLAYER_RESPAWN;
+    }
+
+    /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
+    public boolean hasActiveExtHooks() {
+        return (activeHooksMask & EXT_HOOK_ACTIVE_BIT) != 0L;
+    }
+
     private int dispatchCore(long hookBit) {
-        boolean serializeIngest = ((hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L
+        boolean isExt = (hookBit & EXT_HOOK_DISPATCH_TAG) != 0L;
+        boolean serializeIngest = (!isExt
+                && (hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L
                 && (chunkIngestRing != null || isTerrainIngestActive()))
             || ((activeCapsMask & HostAbi.CAP_WORLD_READ) != 0L
-                && (!isTerrainDrawActive() || hookBit == HostAbi.HOOK_CHUNK_GEN)
+                && (!isTerrainDrawActive() || (!isExt && hookBit == HostAbi.HOOK_CHUNK_GEN))
                 && chunkIngestRing != null
-                && (hookBit & RENDER_GL_HOOKS_MASK) == 0L
-                && hookBit != HostAbi.HOOK_FRAME_END
-                && hookBit != HostAbi.HOOK_SHUTDOWN
-                && hookBit != HostAbi.HOOK_INIT
-                && hookBit != HostAbi.HOOK_RESIZE
-                && hookBit != HostAbi.HOOK_WORLD_SAVE);
+                && (isExt || ((hookBit & RENDER_GL_HOOKS_MASK) == 0L
+                    && hookBit != HostAbi.HOOK_FRAME_END
+                    && hookBit != HostAbi.HOOK_SHUTDOWN
+                    && hookBit != HostAbi.HOOK_INIT
+                    && hookBit != HostAbi.HOOK_RESIZE
+                    && hookBit != HostAbi.HOOK_WORLD_SAVE)));
         if (serializeIngest) {
             synchronized (chunkIngestConsumerLock) {
                 return dispatchCoreLocked(hookBit);
@@ -5589,7 +5646,8 @@ public final class HostCoreRuntime {
         if (!initialized) {
             return 0;
         }
-        if ((hookBit & HostAbi.HOOK_DOMAIN_SERVER_MASK) != 0L) {
+        boolean isExt = (hookBit & EXT_HOOK_DISPATCH_TAG) != 0L;
+        if (isExt ? isExtServerHook(hookBit) : (hookBit & HostAbi.HOOK_DOMAIN_SERVER_MASK) != 0L) {
             syncS2cReadLimitForServer();
         }
         if (componentDeltaPublishPending && hookBit != HostAbi.HOOK_SHUTDOWN) {
@@ -5656,7 +5714,7 @@ public final class HostCoreRuntime {
             worldGbufferDispatchedThisFrame = true;
         }
         Runnable preGl = this.preGlDispatchHook;
-        if (preGl != null && (hookBit & RENDER_GL_HOOKS_MASK) != 0L) {
+        if (preGl != null && !isExt && (hookBit & RENDER_GL_HOOKS_MASK) != 0L) {
             preGl.run();
         }
         int out = backend.dispatch(hostFrame.address(), hookBit);
@@ -6294,6 +6352,141 @@ public final class HostCoreRuntime {
         }
         drainServerCommandsForActor(entityId);
         return out > 0 && (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+    }
+
+    /**
+     * Dispatches the server-side {@code .PlayerDeath} extended hook ({@link #EXT_HOOK_ID_PLAYER_DEATH})
+     * using a 72-byte {@code MPL1} record inside {@link HostAbi#HF_COMBAT_LOOT_MAILBOX}, saving and
+     * restoring the 72 mailbox bytes without heap allocation and draining server commands for the
+     * dying player before {@code ServerPlayer.die} runs {@code dropAllDeathLoot}.
+     */
+    public int dispatchPlayerDeath(
+        long playerEntityId,
+        int dim,
+        double x,
+        double y,
+        double z,
+        long damageTypeHash,
+        long attackerEntityId,
+        long directEntityId,
+        int flags
+    ) {
+        return dispatchPlayerLife(
+            EXT_HOOK_ID_PLAYER_DEATH,
+            playerEntityId,
+            0,
+            dim,
+            x,
+            y,
+            z,
+            flags & PLAYER_DEATH_FLAG_MASK,
+            damageTypeHash,
+            attackerEntityId,
+            directEntityId
+        );
+    }
+
+    /**
+     * Dispatches the server-side {@code .PlayerRespawn} extended hook ({@link #EXT_HOOK_ID_PLAYER_RESPAWN})
+     * using a 72-byte {@code MPL1} record inside {@link HostAbi#HF_COMBAT_LOOT_MAILBOX}, saving and
+     * restoring the 72 mailbox bytes without heap allocation and draining server commands for the
+     * respawned player.
+     */
+    public int dispatchPlayerRespawn(
+        long playerEntityId,
+        long oldPlayerEntityId,
+        int dim,
+        int fromDim,
+        double x,
+        double y,
+        double z,
+        int flags
+    ) {
+        return dispatchPlayerLife(
+            EXT_HOOK_ID_PLAYER_RESPAWN,
+            playerEntityId,
+            (int) oldPlayerEntityId,
+            dim,
+            x,
+            y,
+            z,
+            flags & PLAYER_RESPAWN_FLAG_MASK,
+            Integer.toUnsignedLong(fromDim),
+            0L,
+            0L
+        );
+    }
+
+    private int dispatchPlayerLife(
+        int extHookId,
+        long playerEntityId,
+        int oldPlayerId,
+        int dim,
+        double x,
+        double y,
+        double z,
+        int flags,
+        long tail0,
+        long tail1,
+        long tail2
+    ) {
+        if (shutdownDone) {
+            return 0;
+        }
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
+        if (!initialized || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return 0;
+        }
+        double sx = Double.isFinite(x) ? x : 0.0;
+        double sy = Double.isFinite(y) ? y : 0.0;
+        double sz = Double.isFinite(z) ? z : 0.0;
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return 0;
+            }
+            long s0 = frame.getLong(base);
+            long s1 = frame.getLong(base + 8L);
+            long s2 = frame.getLong(base + 16L);
+            long s3 = frame.getLong(base + 24L);
+            long s4 = frame.getLong(base + 32L);
+            long s5 = frame.getLong(base + 40L);
+            long s6 = frame.getLong(base + 48L);
+            long s7 = frame.getLong(base + 56L);
+            long s8 = frame.getLong(base + 64L);
+            try {
+                frame.putInt(base, PLAYER_LIFE_MAGIC);
+                frame.putShort(base + 4L, (short) PLAYER_LIFE_VERSION);
+                frame.putShort(base + 6L, (short) extHookId);
+                frame.putInt(base + 8L, flags);
+                frame.putInt(base + 12L, dim);
+                frame.putInt(base + 16L, (int) playerEntityId);
+                frame.putInt(base + 20L, oldPlayerId);
+                frame.putDouble(base + 24L, sx);
+                frame.putDouble(base + 32L, sy);
+                frame.putDouble(base + 40L, sz);
+                frame.putLong(base + 48L, tail0);
+                frame.putLong(base + 56L, tail1);
+                frame.putLong(base + 64L, tail2);
+                out = dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(extHookId));
+            } finally {
+                frame.putLong(base, s0);
+                frame.putLong(base + 8L, s1);
+                frame.putLong(base + 16L, s2);
+                frame.putLong(base + 24L, s3);
+                frame.putLong(base + 32L, s4);
+                frame.putLong(base + 40L, s5);
+                frame.putLong(base + 48L, s6);
+                frame.putLong(base + 56L, s7);
+                frame.putLong(base + 64L, s8);
+            }
+        }
+        drainServerCommandsForActor(playerEntityId);
+        return out;
     }
 
     int dispatchCombatDamageRaw(

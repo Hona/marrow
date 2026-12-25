@@ -2141,6 +2141,10 @@ priv fn rt_hook_bit_to_id(hook_bit: u64) -> u16 {
 }
 
 priv fn rt_is_server_hook(hook_bit: u64) -> bool {
+    if wire.is_ext_hook_dispatch(hook_bit) {
+        let ext_id: u32 = (hook_bit & wire.EXT_HOOK_ID_MASK).to_u32()
+        return (wire.ext_hook_bit_for_id(ext_id) & manifest.EXT_HOOK_SERVER_MASK) != 0u64
+    }
     hook_bit == wire.HOOK_SERVER_TICK
         || hook_bit == wire.HOOK_CHUNK_GEN
         || hook_bit == wire.HOOK_BLOCK_PLACE
@@ -4354,6 +4358,7 @@ priv fn rt_ensure_active_dyn_slots(mut core: RuntimeCore) {
     if !core.active_dyn_slots_valid
         || !core.loader.hook_subs_valid
         || core.active_dyn_slots_mask != core.loader.active_hooks_mask
+        || core.active_dyn_slots_ext_mask != core.loader.active_ext_hooks_mask
         || core.active_dyn_slots_quarantined != core.loader.quarantined_count
         || core.active_dyn_slots_subs_gen != core.loader.hook_subs_gen
     {
@@ -6102,6 +6107,9 @@ priv fn rt_dispatch_config_reload(mut core: RuntimeCore) needs { sys.SysC, RtC }
 }
 
 priv fn has_subscribed_dyn_mods_with(core: RuntimeCore, hook_bit: u64) -> bool {
+    if wire.is_ext_hook_dispatch(hook_bit) {
+        return false
+    }
     (core.loader.active_hooks_mask & hook_bit) != 0u64
 }
 
@@ -6423,32 +6431,183 @@ priv fn dispatch_dynamic_mods_mode(
     }
 
     if core.loader.quarantined_count != q_before {
-        rt_rebuild_active_dyn_slots(mut core)
-        let bh: u64 = bridge_handle()
-        if bh != 0u64 {
-            let b_bx49: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
-            defer rt_box_put<HostBridge>(bh, move b_bx49)
-            let b_sl49: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx49)
-            sync_loader_mods_into_tables(mut core, mut b_sl49[0u64])
-            if !rt_shader_host_active(core)
-                && (core.shader_host.drawer_open || core.shader_host.peek_vanilla)
-            {
-                let _was_open: bool = rt_clear_bs_transient_ui(mut core, mut b_sl49[0u64])
-                if frame_addr != 0u64 {
-                    raw_write_u32(frame_addr + wire.HF_DRAWER_OPEN, 0u32)
-                }
-            }
-            core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl49[0u64])
-            core.active_caps_mask = compute_active_caps(core, b_sl49[0u64].mods)
-        }
-        if frame_addr != 0u64 {
-            write_active_masks(frame_addr, core.active_hooks_mask, core.active_caps_mask)
-            raw_write_u32(frame_addr + wire.HF_TRAP_COUNT, core.agent.traps.total_traps)
-            raw_write_u32(frame_addr + wire.HF_QUARANTINED_COUNT, core.agent.traps.quarantined_count)
-        }
+        rt_sync_after_dyn_quarantine(mut core, frame_addr)
     }
     rt_slow_frame_add_dyn(dyn_ns)
     out_flags
+}
+
+priv fn rt_sync_after_dyn_quarantine(mut core: RuntimeCore, frame_addr: u64) needs { sys.SysC, RtC } {
+    rt_rebuild_active_dyn_slots(mut core)
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx49: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx49)
+        let b_sl49: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx49)
+        sync_loader_mods_into_tables(mut core, mut b_sl49[0u64])
+        if !rt_shader_host_active(core)
+            && (core.shader_host.drawer_open || core.shader_host.peek_vanilla)
+        {
+            let _was_open: bool = rt_clear_bs_transient_ui(mut core, mut b_sl49[0u64])
+            if frame_addr != 0u64 {
+                raw_write_u32(frame_addr + wire.HF_DRAWER_OPEN, 0u32)
+            }
+        }
+        core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl49[0u64])
+        core.active_caps_mask = compute_active_caps(core, b_sl49[0u64].mods)
+    }
+    if frame_addr != 0u64 {
+        write_active_masks(frame_addr, core.active_hooks_mask, core.active_caps_mask)
+        raw_write_u32(frame_addr + wire.HF_TRAP_COUNT, core.agent.traps.total_traps)
+        raw_write_u32(frame_addr + wire.HF_QUARANTINED_COUNT, core.agent.traps.quarantined_count)
+    }
+}
+
+priv fn dispatch_dynamic_ext_mods_with(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+    ext_id: u32,
+    ext_bit: u64,
+) -> u32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    if ext_bit == 0u64 || frame_addr == 0u64 || (core.loader.active_ext_hooks_mask & ext_bit) == 0u64 {
+        return 0u32
+    }
+    let hook_tag: u64 = wire.EXT_HOOK_DISPATCH_TAG | ext_id.to_u64()
+    let saved_combat: (bool, marrow.CombatEventInfo) = rt_hide_combat_info_for_hook(hook_tag)
+    defer {
+        if saved_combat.0 {
+            rt_set_bridge_combat_info(true, saved_combat.1)
+        }
+    }
+    clear_dynamic_mod_context(hook_tag)
+    let q_before: u32 = core.loader.quarantined_count
+    let out_flags: u32 = 0u32
+    let dyn_ns: u64 = 0u64
+    let allowed_svc: u64 = manifest.ext_hook_allowed_svc_mask(ext_bit)
+    let payload_ptr: u64 = frame_addr + wire.HF_COMBAT_LOOT_MAILBOX
+    let trap_buf: [u8; 256] = [0u8; 256]
+    rt_ensure_active_dyn_slots(mut core)
+    let an: u64 = core.active_dyn_slots.len()
+    let ai: u64 = 0u64
+    let has_t_prev: bool = false
+    let t_prev: u64 = 0u64
+    while ai < an {
+        let slot_u: u32 = core.active_dyn_slots[ai]
+        let li: u64 = slot_u.to_u64()
+        if li < core.loader.slots.len()
+            && ai < core.active_dyn_labels.len()
+            && core.loader.slots[li].active
+            && core.loader.slots[li].enabled
+            && !core.loader.slots[li].quarantined
+            && (core.loader.slots[li].ext_hooks_mask & ext_bit) != 0u64
+        {
+            let (dslot, dispatch_a1): (u32, u64) = loader_ext_dispatch_target(core.loader, slot_u, ext_id)
+            let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
+            let swapped: bool = rt_enter_dynamic_mod_context_cached(mut core, ai, slot_u, hook_tag)
+            let prev_caps: u64 = RtC.mrt_slot_caps_get(slot_u)
+            let side_caps: u64 = prev_caps & allowed_svc
+            if side_caps != prev_caps {
+                RtC.mrt_slot_caps_set(slot_u, side_caps, RtC.mrt_slot_flags_get(slot_u))
+            }
+            trap_buf[0u64] = 0u8
+            let t0: u64 = if has_t_prev { t_prev } else { std.sys.Clock.now() }
+            let rc: i64 = LoaderDyn.call(
+                dslot,
+                wire.BMOD_OP_EXT_HOOK,
+                payload_ptr,
+                dispatch_a1,
+                mut trap_buf,
+            )
+            let t1: u64 = std.sys.Clock.now()
+            t_prev = t1
+            has_t_prev = true
+            if side_caps != prev_caps {
+                RtC.mrt_slot_caps_set(slot_u, prev_caps, RtC.mrt_slot_flags_get(slot_u))
+            }
+            if t1 > t0 {
+                dyn_ns = std.u64.saturating_add(dyn_ns, t1 - t0)
+            }
+            let trapped: bool = trap_buf[0u64] != 0u8
+            rt_leave_dynamic_mod_context_cached_ex(mut core, ai, slot_u, swapped, hook_tag, clip_scope, trapped, false, 0u64, 0u64)
+            let dur: u64 = elapsed_us(t0, t1)
+            let dur_u32: u32 = if dur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { dur.to_u32() }
+            let has_srv_tick_hook: bool = (core.loader.slots[li].hooks_mask & wire.HOOK_SERVER_TICK) != 0u64
+                && (core.host_svc_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) != 0u64
+            if !has_srv_tick_hook {
+                core.loader.slots[li].last_us = dur_u32
+                if li < MAX_MOD_SLOTS.to_u64() {
+                    core.agent.mod_last_us[li] = dur_u32
+                }
+            }
+            if trapped {
+                let mid: str = resolve_dynamic_mod_label(core, slot_u)
+                let msg: str = cbuf_to_str(trap_buf)
+                core.last_error = msg.clone()
+                let was_q: bool = core.loader.slots[li].quarantined
+                let newly_q: bool = !was_q && record_slot_trap(mut core.loader, slot_u, t1, msg.clone())
+                agent.note_loader_trap(mut core.agent, slot_u, mid, msg, newly_q)
+                if newly_q {
+                    let _d: bool = rt_emit_diag(
+                        core,
+                        DIAG_SEV_ERROR,
+                        slot_u.to_i16(),
+                        "MOD_QUARANTINED",
+                        "${mid} quarantined after 3 traps in 60s: ${msg}",
+                    )
+                }
+                has_t_prev = false
+            } else if rc > 0i64 {
+                out_flags = out_flags | (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()
+            }
+        }
+        ai += 1u64
+    }
+    if core.loader.quarantined_count != q_before {
+        rt_sync_after_dyn_quarantine(mut core, frame_addr)
+    }
+    rt_slow_frame_add_dyn(dyn_ns)
+    out_flags
+}
+
+priv fn rt_dispatch_ext_hook_with_core(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+    ext_id: u32,
+    ext_bit: u64,
+) -> u32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
+    if (core.loader.active_ext_hooks_mask & ext_bit) == 0u64 {
+        return 0u32
+    }
+    let mbox: [u8] = core.frame.bytes[wire.HF_COMBAT_LOOT_MAILBOX..(wire.HF_COMBAT_LOOT_MAILBOX + wire.PLAYER_LIFE_BYTES)]
+    let ev_ctx_opt: Option<marrow.EventContext> = if ext_id == wire.EXT_HOOK_ID_PLAYER_DEATH {
+        match marrow.decode_player_death_event(mbox) {
+            .Some(ev) => .Some(marrow.player_death_event_context(ev)),
+            .None => .None,
+        }
+    } else if ext_id == wire.EXT_HOOK_ID_PLAYER_RESPAWN {
+        match marrow.decode_player_respawn_event(mbox) {
+            .Some(ev) => .Some(marrow.player_respawn_event_context(ev)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let .Some(ev_ctx) = ev_ctx_opt else {
+        let _d: bool = rt_emit_diag(
+            core,
+            DIAG_SEV_WARN,
+            -1i16,
+            "EXT_HOOK_BAD_PAYLOAD",
+            "Dropped malformed MPL1 mailbox payload for ext_hook_id=${ext_id}",
+        )
+        return 0u32
+    }
+    let is_srv: bool = (ext_bit & manifest.EXT_HOOK_SERVER_MASK) != 0u64
+    sync_bridge_from_core(mut core, is_srv, false, frame_addr)
+    rt_set_bridge_current_event(ev_ctx)
+    let out_flags: u32 = dispatch_dynamic_ext_mods_with(mut core, frame_addr, ext_id, ext_bit)
+    rt_set_bridge_current_event(marrow.event_context_empty())
+    out_flags | flush_bridge_outputs(mut core, frame_addr)
 }
 
 priv fn set_clot_slot_with_gen(
@@ -9597,7 +9756,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
 priv const RT_HOST_FRAME_BASE_BYTES: u64 = wire.HF_PER_MOD_US_TOP32
 
 priv fn rt_hook_reads_combat_mailbox(hook_bit: u64) -> bool {
-    hook_bit == wire.HOOK_CHUNK_GEN
+    wire.is_ext_hook_dispatch(hook_bit)
+        || hook_bit == wire.HOOK_CHUNK_GEN
         || hook_bit == wire.HOOK_CLIENT_COMMAND
         || rt_is_frame_event_hook(hook_bit)
         || rt_server_event_kind_for_hook(hook_bit) != 0u16
@@ -9644,6 +9804,14 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
     }
     if !core.dev_flags_locked && hook_bit != wire.HOOK_INIT {
         core.dev_flags_locked = true
+    }
+    if wire.is_ext_hook_dispatch(hook_bit) {
+        let extra_bits: u64 = hook_bit & (~(wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_MASK))
+        let ext_id: u32 = (hook_bit & wire.EXT_HOOK_ID_MASK).to_u32()
+        let ext_bit: u64 = if extra_bits == 0u64 { wire.ext_hook_bit_for_id(ext_id) } else { 0u64 }
+        if ext_bit == 0u64 || (core.loader.active_ext_hooks_mask & ext_bit) == 0u64 {
+            return if core.agent.quit_requested { wire.OUT_QUIT } else { 0u32 }
+        }
     }
     let is_world_stage_hook: bool = hook_bit == wire.HOOK_WORLD_SHADOW
         || hook_bit == wire.HOOK_WORLD_GBUFFER
@@ -10484,6 +10652,11 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             }
             rt_set_bridge_current_event(marrow.event_context_empty())
         }
+        dyn_dispatched = true
+    } else if wire.is_ext_hook_dispatch(hook_bit) {
+        let ext_id: u32 = (hook_bit & wire.EXT_HOOK_ID_MASK).to_u32()
+        let ext_bit: u64 = wire.ext_hook_bit_for_id(ext_id)
+        out_flags = out_flags | rt_dispatch_ext_hook_with_core(mut core, frame_addr, ext_id, ext_bit)
         dyn_dispatched = true
     } else if hook_bit == wire.HOOK_CLIENT_COMMAND {
         if ((core.host_flags | live_flags) & wire.HOST_FLAG_SERVER) == 0u32 {
